@@ -194,6 +194,7 @@ struct VellumHipInitOptions {
   bool enable_dspark = true;
   bool deterministic_math = false;
   VellumLoomAttentionPaths loom_paths{};
+  std::string catalyst_hsaco_path{};
 };
 
 struct VellumHipDeviceInfo {
@@ -441,6 +442,10 @@ class VellumHipBackend {
   }
 
   virtual void invalidate_graphs() noexcept = 0;
+  virtual bool repack_kv(std::string& err) {
+    (void)err;
+    return true;
+  }
   virtual bool synchronize(std::string& err) = 0;
 };
 

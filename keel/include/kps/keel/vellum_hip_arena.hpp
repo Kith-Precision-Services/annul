@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <new>
 #include <optional>
 #include <span>
@@ -24,8 +25,12 @@
 #include <utility>
 #include <vector>
 
+#if !defined(VELLUM_DEVICE_KERNELS_ONLY)
+#include "kps/keel/catalyst_aql_runtime.hpp"
+#include <mutex>
 #if defined(__HIP_PLATFORM_AMD__)
 #include <hip/hip_runtime_api.h>
+#endif
 #endif
 
 namespace kps::keel::hip_arena {
@@ -91,7 +96,65 @@ struct UmaMemoryOps {
   return ops;
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if !defined(VELLUM_DEVICE_KERNELS_ONLY)
+// Clean-room /dev/kfd coherent zero-copy UMA allocator ops (host_ptr == dev_ptr).
+[[nodiscard]] inline UmaMemoryOps make_kfd_uma_ops(catalyst::KfdRuntime& rt) {
+  struct KfdUmaRegistry {
+    std::mutex mu;
+    std::unordered_map<void*, catalyst::KfdBuffer> buffers;
+  };
+  auto registry = std::make_shared<KfdUmaRegistry>();
+
+  UmaMemoryOps ops{};
+  ops.alloc = [&rt, registry](size_t bytes, size_t alignment, bool /*coherent_uma*/) -> UmaBuffer {
+    if (bytes == 0 || !rt.is_initialized()) return {};
+    const size_t eff_align = std::max<size_t>(alignment, kDefaultUmaAlign);
+    const size_t padded = align_up(bytes, eff_align);
+    catalyst::KfdBuffer kbuf{};
+    std::string err;
+    if (!rt.alloc_coherent_uma(padded, eff_align, kbuf, err)) {
+      return {};
+    }
+    if (!kbuf.valid() || kbuf.cpu_ptr == nullptr) {
+      rt.free_buffer(kbuf);
+      return {};
+    }
+    void* const dev_ptr = reinterpret_cast<void*>(kbuf.va);
+    {
+      std::lock_guard<std::mutex> lock(registry->mu);
+      registry->buffers.emplace(dev_ptr, kbuf);
+    }
+    return UmaBuffer{kbuf.cpu_ptr, dev_ptr, kbuf.size, eff_align, true};
+  };
+  ops.free = [&rt, registry](UmaBuffer& buf) {
+    void* const key = buf.dev_ptr ? buf.dev_ptr : buf.host_ptr;
+    if (key != nullptr) {
+      catalyst::KfdBuffer kbuf{};
+      bool found = false;
+      {
+        std::lock_guard<std::mutex> lock(registry->mu);
+        auto it = registry->buffers.find(key);
+        if (it != registry->buffers.end()) {
+          kbuf = it->second;
+          registry->buffers.erase(it);
+          found = true;
+        }
+      }
+      if (found) {
+        rt.free_buffer(kbuf);
+      }
+    }
+    buf = {};
+  };
+  ops.memset_fn = [](UmaBuffer& buf, int value, size_t bytes) {
+    if (!buf.host_ptr || bytes == 0) return;
+    std::memset(buf.host_ptr, value, std::min(bytes, buf.bytes));
+  };
+  return ops;
+}
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(VELLUM_DEVICE_KERNELS_ONLY)
 [[nodiscard]] inline UmaMemoryOps make_hip_uma_ops() {
   UmaMemoryOps ops{};
   ops.alloc = [](size_t bytes, size_t alignment, bool coherent_uma) -> UmaBuffer {
@@ -365,6 +428,37 @@ struct PagedKvConfig {
     return page_elems_per_plane() * sizeof(uint16_t);
   }
 };
+
+enum class KvPoolKind : uint8_t {
+  Global = 0,
+  Swa = 1,
+};
+
+struct KvRepackReceipt {
+  size_t pages_moved = 0;
+  size_t pages_reclaimed = 0;
+  size_t slabs_freed = 0;  // Always 0: in-place repack never frees or reallocates slabs.
+  uint64_t old_ptr_gen = 0;
+  uint64_t new_ptr_gen = 0;
+  bool changed = false;
+};
+
+// Copies one physical KV page (both K and V planes, `bytes_per_plane` bytes each)
+// from `src_page_id` to `dst_page_id` within `pool`.
+using KvPageMoveFn = std::function<bool(
+    KvPoolKind pool,
+    uint32_t dst_page_id,
+    uint32_t src_page_id,
+    size_t bytes_per_plane,
+    std::string& err)>;
+
+// Zeroes one vacated physical KV page (both K and V planes, `bytes_per_plane` bytes each)
+// within `pool`.
+using KvPageZeroFn = std::function<bool(
+    KvPoolKind pool,
+    uint32_t page_id,
+    size_t bytes_per_plane,
+    std::string& err)>;
 
 class VellumPagedKvManager {
  public:
@@ -761,9 +855,86 @@ class VellumPagedKvManager {
     return out;
   }
 
+  [[nodiscard]] const PagedKvConfig& config() const noexcept { return cfg_; }
   [[nodiscard]] size_t swa_free_pages() const noexcept { return swa_free_.size(); }
   [[nodiscard]] size_t global_free_pages() const noexcept { return global_free_.size(); }
   [[nodiscard]] uint64_t ptr_gen() const noexcept { return ptr_gen_; }
+
+  [[nodiscard]] std::span<const uint16_t> global_page_k(int32_t phys_page) const noexcept {
+    return page_plane_span(global_k_data_, cfg_.global_pool_pages, phys_page);
+  }
+  [[nodiscard]] std::span<const uint16_t> global_page_v(int32_t phys_page) const noexcept {
+    return page_plane_span(global_v_data_, cfg_.global_pool_pages, phys_page);
+  }
+  [[nodiscard]] std::span<const uint16_t> swa_page_k(int32_t phys_page) const noexcept {
+    return page_plane_span(swa_k_data_, cfg_.swa_pool_pages, phys_page);
+  }
+  [[nodiscard]] std::span<const uint16_t> swa_page_v(int32_t phys_page) const noexcept {
+    return page_plane_span(swa_v_data_, cfg_.swa_pool_pages, phys_page);
+  }
+
+  // In-place KV repack across all allocated slots strictly within already-resident
+  // pool pages (never frees or reallocates backing slabs; slabs_freed == 0).
+  [[nodiscard]] bool compact_kv_pages(
+      KvRepackReceipt& receipt,
+      std::string& err,
+      KvPageMoveFn move_fn = {},
+      KvPageZeroFn zero_fn = {},
+      bool compact_swa = true) {
+    receipt = KvRepackReceipt{};
+    receipt.old_ptr_gen = ptr_gen_;
+    receipt.new_ptr_gen = ptr_gen_;
+    receipt.slabs_freed = 0;
+
+    std::vector<bool> slot_touched(slots_.size(), false);
+    bool ok = compact_pool_impl(
+        KvPoolKind::Global, std::nullopt, move_fn, zero_fn, receipt, slot_touched, err);
+    if (ok && compact_swa) {
+      ok = compact_pool_impl(
+          KvPoolKind::Swa, std::nullopt, move_fn, zero_fn, receipt, slot_touched, err);
+    }
+    finalize_repack_receipt(receipt, slot_touched);
+    return ok;
+  }
+
+  // In-place KV repack for a single slot under monotonic scope_id custody.
+  // Shared pages referenced by other slots are pinned (never corrupted).
+  [[nodiscard]] bool repack_slot_kv_in_place(
+      int32_t slot,
+      uint64_t expected_scope_id,
+      KvRepackReceipt& receipt,
+      std::string& err,
+      KvPageMoveFn move_fn = {},
+      KvPageZeroFn zero_fn = {},
+      bool compact_swa = true) {
+    receipt = KvRepackReceipt{};
+    receipt.old_ptr_gen = ptr_gen_;
+    receipt.new_ptr_gen = ptr_gen_;
+    receipt.slabs_freed = 0;
+
+    if (!valid_slot_idx(slot)) {
+      err = "paged_kv: slot out of range";
+      return false;
+    }
+    if (!slots_[static_cast<size_t>(slot)].allocated) {
+      err = "paged_kv: slot not allocated";
+      return false;
+    }
+    if (!verify_scope(slot, expected_scope_id)) {
+      err = "paged_kv: scope_id mismatch during repack";
+      return false;
+    }
+
+    std::vector<bool> slot_touched(slots_.size(), false);
+    bool ok = compact_pool_impl(
+        KvPoolKind::Global, slot, move_fn, zero_fn, receipt, slot_touched, err);
+    if (ok && compact_swa) {
+      ok = compact_pool_impl(
+          KvPoolKind::Swa, slot, move_fn, zero_fn, receipt, slot_touched, err);
+    }
+    finalize_repack_receipt(receipt, slot_touched);
+    return ok;
+  }
 
  private:
   struct SlotEntry {
@@ -823,6 +994,216 @@ class VellumPagedKvManager {
     if (trimmed) {
       st.kv_generation = ++global_gen_;
       ++ptr_gen_;
+    }
+  }
+
+  [[nodiscard]] std::span<const uint16_t> page_plane_span(
+      const std::vector<uint16_t>& pool,
+      uint32_t pool_pages,
+      int32_t phys_page) const noexcept {
+    if (!cfg_.allocate_data_backing || phys_page < 0 ||
+        static_cast<uint32_t>(phys_page) >= pool_pages) {
+      return {};
+    }
+    const size_t elems = cfg_.page_elems_per_plane();
+    const size_t off = static_cast<size_t>(phys_page) * elems;
+    if (off + elems > pool.size()) return {};
+    return std::span<const uint16_t>(pool.data() + off, elems);
+  }
+
+  [[nodiscard]] bool compact_pool_impl(
+      KvPoolKind pool,
+      std::optional<int32_t> only_slot,
+      const KvPageMoveFn& move_fn,
+      const KvPageZeroFn& zero_fn,
+      KvRepackReceipt& receipt,
+      std::vector<bool>& slot_touched,
+      std::string& err) {
+    const uint32_t pool_pages =
+        (pool == KvPoolKind::Global) ? cfg_.global_pool_pages : cfg_.swa_pool_pages;
+    auto& free_vec = (pool == KvPoolKind::Global) ? global_free_ : swa_free_;
+    if (pool_pages == 0u) return true;
+
+    struct PageRef {
+      int32_t slot = -1;
+      int32_t visit = -1;
+      uint32_t lp = 0;
+    };
+
+    std::vector<uint32_t> refcount(pool_pages, 0u);
+    std::vector<uint32_t> slot_refcount(only_slot.has_value() ? pool_pages : 0u, 0u);
+    std::vector<PageRef> first_ref(pool_pages);
+    std::unordered_map<int32_t, std::vector<PageRef>> extra_refs;
+
+    auto pt_for = [&](SlotEntry& st) -> std::vector<std::vector<int32_t>>& {
+      return (pool == KvPoolKind::Global) ? st.global_pt : st.swa_pt;
+    };
+
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      auto& st = slots_[static_cast<size_t>(s)];
+      if (!st.allocated) continue;
+      auto& pts = pt_for(st);
+      for (int32_t v = 0; v < static_cast<int32_t>(pts.size()); ++v) {
+        const auto& pt = pts[static_cast<size_t>(v)];
+        for (size_t lp = 0; lp < pt.size(); ++lp) {
+          const int32_t phys = pt[lp];
+          if (phys < 0 || static_cast<uint32_t>(phys) >= pool_pages) continue;
+          const uint32_t up = static_cast<uint32_t>(phys);
+          ++refcount[up];
+          if (only_slot.has_value() && s == *only_slot) {
+            ++slot_refcount[up];
+          }
+          if (refcount[up] == 1u) {
+            first_ref[up] = PageRef{s, v, static_cast<uint32_t>(lp)};
+          } else {
+            extra_refs[phys].push_back(PageRef{s, v, static_cast<uint32_t>(lp)});
+          }
+        }
+      }
+    }
+
+    std::vector<uint8_t> is_free(pool_pages, 0u);
+    for (int32_t fp : free_vec) {
+      if (fp >= 0 && static_cast<uint32_t>(fp) < pool_pages) {
+        is_free[static_cast<uint32_t>(fp)] = 1u;
+      }
+    }
+
+    auto is_movable = [&](uint32_t p) -> bool {
+      if (is_free[p] != 0u || refcount[p] == 0u) return false;
+      if (only_slot.has_value()) {
+        return slot_refcount[p] > 0u && slot_refcount[p] == refcount[p];
+      }
+      return true;
+    };
+
+    auto compute_hw = [&]() -> size_t {
+      for (uint32_t p = pool_pages; p > 0u; --p) {
+        const uint32_t idx = p - 1u;
+        if (only_slot.has_value()) {
+          if (slot_refcount[idx] > 0u) return static_cast<size_t>(idx) + 1u;
+        } else {
+          if (refcount[idx] > 0u) return static_cast<size_t>(idx) + 1u;
+        }
+      }
+      return 0u;
+    };
+
+    const size_t hw_before = compute_hw();
+
+    std::vector<uint32_t> free_asc;
+    free_asc.reserve(free_vec.size());
+    for (uint32_t p = 0u; p < pool_pages; ++p) {
+      if (is_free[p] != 0u) free_asc.push_back(p);
+    }
+
+    std::vector<uint32_t> active_desc;
+    for (uint32_t p = pool_pages; p > 0u; --p) {
+      const uint32_t idx = p - 1u;
+      if (is_movable(idx)) active_desc.push_back(idx);
+    }
+
+    const size_t page_bytes = cfg_.page_bytes_per_plane();
+    const size_t page_elems = cfg_.page_elems_per_plane();
+    size_t fi = 0;
+    size_t ai = 0;
+    bool any_moved_in_pool = false;
+
+    auto rebuild_free_and_reclaimed = [&]() {
+      free_vec.clear();
+      for (uint32_t p = pool_pages; p > 0u; --p) {
+        if (is_free[p - 1u] != 0u) {
+          free_vec.push_back(static_cast<int32_t>(p - 1u));
+        }
+      }
+      const size_t hw_after = compute_hw();
+      if (hw_before > hw_after) {
+        receipt.pages_reclaimed += (hw_before - hw_after);
+      }
+    };
+
+    while (fi < free_asc.size() && ai < active_desc.size()) {
+      const uint32_t dst = free_asc[fi];
+      const uint32_t src = active_desc[ai];
+      if (dst >= src) break;
+      ++fi;
+      ++ai;
+
+      if (cfg_.allocate_data_backing) {
+        const size_t src_off = static_cast<size_t>(src) * page_elems;
+        const size_t dst_off = static_cast<size_t>(dst) * page_elems;
+        auto& k_pool = (pool == KvPoolKind::Global) ? global_k_data_ : swa_k_data_;
+        auto& v_pool = (pool == KvPoolKind::Global) ? global_v_data_ : swa_v_data_;
+        std::memcpy(k_pool.data() + dst_off, k_pool.data() + src_off, page_bytes);
+        std::memcpy(v_pool.data() + dst_off, v_pool.data() + src_off, page_bytes);
+      }
+      if (move_fn) {
+        if (!move_fn(pool, dst, src, page_bytes, err)) {
+          if (any_moved_in_pool) rebuild_free_and_reclaimed();
+          return false;
+        }
+      }
+
+      auto apply_ref = [&](const PageRef& r) {
+        auto& st = slots_[static_cast<size_t>(r.slot)];
+        pt_for(st)[static_cast<size_t>(r.visit)][r.lp] = static_cast<int32_t>(dst);
+        slot_touched[static_cast<size_t>(r.slot)] = true;
+      };
+      apply_ref(first_ref[src]);
+      if (refcount[src] > 1u) {
+        auto eit = extra_refs.find(static_cast<int32_t>(src));
+        if (eit != extra_refs.end()) {
+          for (const auto& r : eit->second) apply_ref(r);
+        }
+      }
+
+      is_free[dst] = 0u;
+      is_free[src] = 1u;
+      refcount[dst] = refcount[src];
+      refcount[src] = 0u;
+      if (only_slot.has_value()) {
+        slot_refcount[dst] = slot_refcount[src];
+        slot_refcount[src] = 0u;
+      }
+      any_moved_in_pool = true;
+      ++receipt.pages_moved;
+
+      if (cfg_.allocate_data_backing) {
+        if (pool == KvPoolKind::Global) {
+          zero_global_page(static_cast<int32_t>(src));
+        } else {
+          zero_swa_page(static_cast<int32_t>(src));
+        }
+      }
+      if (zero_fn) {
+        if (!zero_fn(pool, src, page_bytes, err)) {
+          rebuild_free_and_reclaimed();
+          return false;
+        }
+      }
+    }
+
+    if (any_moved_in_pool) {
+      rebuild_free_and_reclaimed();
+    }
+    return true;
+  }
+
+  void finalize_repack_receipt(
+      KvRepackReceipt& receipt, const std::vector<bool>& slot_touched) noexcept {
+    receipt.slabs_freed = 0;
+    if (receipt.pages_moved > 0u) {
+      for (size_t s = 0; s < slots_.size(); ++s) {
+        if (slot_touched[s] && slots_[s].allocated) {
+          slots_[s].kv_generation = ++global_gen_;
+        }
+      }
+      ++ptr_gen_;
+      receipt.new_ptr_gen = ptr_gen_;
+      receipt.changed = true;
+    } else {
+      receipt.new_ptr_gen = receipt.old_ptr_gen;
+      receipt.changed = false;
     }
   }
 

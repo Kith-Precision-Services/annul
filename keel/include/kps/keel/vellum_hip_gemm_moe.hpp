@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -271,6 +272,7 @@ struct ExpertTileTicket {
   int32_t bucket_start = 0;
   int32_t count = 0;  // 1..tile_rows
 };
+static_assert(std::is_trivially_copyable_v<ExpertTileTicket>);
 
 struct ExpertBucketPlan {
   int32_t n_experts = 0;
@@ -502,6 +504,17 @@ inline bool host_moe_grouped_w13_situ_w2_reduce(
 // 4. AMD ROCm/HIP RDNA3.5 (gfx1151) Wave32 WMMA & MoE Kernels
 // ---------------------------------------------------------------------------
 
+namespace hip_kernels {
+// Shared by host Catalyst-AQL kernarg packing and device HIP kernels.
+struct FusedGemvSlabs6 {
+  const uint16_t* w[6];
+  float* y[6];
+  int32_t n[6];
+  int32_t off[7];  // prefix sum of n[0..5]
+};
+static_assert(std::is_trivially_copyable_v<FusedGemvSlabs6>);
+}  // namespace hip_kernels
+
 #if defined(__HIP_PLATFORM_AMD__)
 
 namespace hip_kernels {
@@ -517,6 +530,9 @@ __device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) noexcept {
 
 __device__ __forceinline__ uint16_t dev_f32_to_bf16(float f) noexcept {
   const uint32_t bits = __float_as_uint(f);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return static_cast<uint16_t>((bits >> 16u) | 0x0040u);
+  }
   const uint32_t bias = 0x7fffu + ((bits >> 16u) & 1u);
   return static_cast<uint16_t>((bits + bias) >> 16u);
 }
@@ -1040,13 +1056,6 @@ __global__ void __launch_bounds__(128) k_vellum_bf16_gemv_vec8_multirow(
 
 // 4C-fused6. Fused multi-slab BF16 GEMV for up to 6 projections sharing one X_in (Q, Gate, Rel, Sink, K, V).
 // Eliminates 5 launches/visit + tail-effect on small slabs (Rel/Sink) while keeping 100% CU saturation!
-struct FusedGemvSlabs6 {
-  const uint16_t* w[6];
-  float* y[6];
-  int32_t n[6];
-  int32_t off[7];  // prefix sum of n[0..5]
-};
-
 template <int32_t kMaxM>
 __global__ void __launch_bounds__(128) k_vellum_bf16_gemv_fused6(
     FusedGemvSlabs6 slabs,
@@ -1919,16 +1928,18 @@ __device__ __forceinline__ void dev_decode_iq2s_16_bf16(
   const uint8_t sc = blk[74 + ib];
   const float db = d * (0.5f + static_cast<float>((l0 == 0) ? (sc & 0x0fu) : (sc >> 4u))) * 0.25f;
   const uint32_t qh = blk[66 + ib];
+  const uint32_t qs2 = dev_ld_u16(blk + 2 + ib * 4 + l0);
+  const uint32_t sg2 = dev_ld_u16(blk + 34 + ib * 4 + l0);
 #pragma unroll
   for (int32_t sub = 0; sub < 2; ++sub) {
     const int32_t l = l0 + sub;
-    const uint32_t idx =
-        static_cast<uint32_t>(blk[2 + ib * 4 + l]) | ((qh << (8 - 2 * l)) & 0x300u);
+    const uint32_t q_byte = (sub == 0) ? (qs2 & 0xffu) : (qs2 >> 8u);
+    const uint32_t idx = q_byte | ((qh << (8 - 2 * l)) & 0x300u);
     const uint64_t g = iq2s_cb[idx];
-    const uint32_t sg = blk[34 + ib * 4 + l];
+    const uint32_t sg = (sub == 0) ? (sg2 & 0xffu) : (sg2 >> 8u);
     auto elem = [&](int32_t j) -> float {
-      const float mag = static_cast<float>((g >> (8 * j)) & 0xffu);
-      return (((sg & (1u << j)) != 0u) ? -db : db) * mag;
+      const float val = db * static_cast<float>((g >> (8 * j)) & 0xffu);
+      return __uint_as_float(__float_as_uint(val) ^ (((sg >> j) & 1u) << 31u));
     };
     *reinterpret_cast<uint4*>(dst16 + sub * 8) = make_uint4(
         dev_pack_bf16_pair(elem(0), elem(1)),
@@ -1954,22 +1965,23 @@ __device__ __forceinline__ void dev_decode_iq3s_16_bf16(
                                 : static_cast<uint32_t>(sb & 0x0fu);
   const float db = d * static_cast<float>(1u + 2u * nib);
   const uint32_t qh = blk[66 + ib];
+  const uint32_t sg2 = dev_ld_u16(blk + 74 + ib * 4 + l0);
 #pragma unroll
   for (int32_t sub = 0; sub < 2; ++sub) {
     const int32_t l = l0 + sub;
-    const uint32_t idx1 =
-        static_cast<uint32_t>(blk[2 + ib * 8 + 2 * l]) | ((qh << (8 - 2 * l)) & 0x100u);
-    const uint32_t idx2 =
-        static_cast<uint32_t>(blk[2 + ib * 8 + 2 * l + 1]) | ((qh << (7 - 2 * l)) & 0x100u);
+    const uint32_t qpair = dev_ld_u16(blk + 2 + ib * 8 + 2 * l);
+    const uint32_t idx1 = (qpair & 0xffu) | ((qh << (8 - 2 * l)) & 0x100u);
+    const uint32_t idx2 = (qpair >> 8u) | ((qh << (7 - 2 * l)) & 0x100u);
     const uint32_t g1 = iq3s_cb[idx1];
     const uint32_t g2 = iq3s_cb[idx2];
-    const uint32_t sg = blk[74 + ib * 4 + l];
+    const uint32_t sg = (sub == 0) ? (sg2 & 0xffu) : (sg2 >> 8u);
     auto e1 = [&](int32_t j) -> float {
-      return (((sg & (1u << j)) != 0u) ? -db : db) * static_cast<float>((g1 >> (8 * j)) & 0xffu);
+      const float val = db * static_cast<float>((g1 >> (8 * j)) & 0xffu);
+      return __uint_as_float(__float_as_uint(val) ^ (((sg >> j) & 1u) << 31u));
     };
     auto e2 = [&](int32_t j) -> float {
-      return (((sg & (1u << (j + 4))) != 0u) ? -db : db) *
-             static_cast<float>((g2 >> (8 * j)) & 0xffu);
+      const float val = db * static_cast<float>((g2 >> (8 * j)) & 0xffu);
+      return __uint_as_float(__float_as_uint(val) ^ (((sg >> (j + 4)) & 1u) << 31u));
     };
     *reinterpret_cast<uint4*>(dst16 + sub * 8) = make_uint4(
         dev_pack_bf16_pair(e1(0), e1(1)),
@@ -2487,10 +2499,10 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
   const uint16_t* x_ptr0 = (x_r0 < cnt) ? (X_bf16 + static_cast<size_t>(s_tok_m[x_r0]) * static_cast<size_t>(D)) : nullptr;
   const uint16_t* x_ptr1 = ((x_r0 + 64) < cnt) ? (X_bf16 + static_cast<size_t>(s_tok_m[x_r0 + 64]) * static_cast<size_t>(D)) : nullptr;
 
-  // Weight decoder: 256 threads = 64 rows x 2 halves x {Gate, Up} -> 1 decode16/thread!
-  const int32_t w_r = tid >> 2;
-  const int32_t w_c = ((tid >> 1) & 1) << 4;
-  const int32_t is_up = tid & 1;
+  // Weight decoder: warps 0..3 decode contiguous Gate[0..63], warps 4..7 decode contiguous Up[0..63]!
+  const int32_t is_up = tid >> 7;
+  const int32_t w_r = (tid & 127) >> 1;
+  const int32_t w_c = (tid & 1) << 4;
   const int32_t gr = tile_n + w_r;
   const bool w_valid = (gr < logical_inter);
   const size_t w_idx = is_up

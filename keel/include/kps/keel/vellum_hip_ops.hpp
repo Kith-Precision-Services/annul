@@ -24,6 +24,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -333,6 +334,7 @@ struct ShortConvSpanDesc {
   int32_t row_offset = 0;
   int32_t n_rows = 0;
 };
+static_assert(std::is_trivially_copyable_v<ShortConvSpanDesc>);
 
 // Exact left-to-right non-contracted 4-tap causal evaluation so parallel
 // prefill and token-by-token / batched decode agree to 0 ULP (bitwise identical).
@@ -551,6 +553,7 @@ struct QrkvRowMeta {
   int32_t slot = 0;
   int32_t pos = 0;
 };
+static_assert(std::is_trivially_copyable_v<QrkvRowMeta>);
 
 struct QrkvConfig {
   int32_t n_q_heads = 24;
@@ -901,32 +904,82 @@ __device__ __forceinline__ float dev_block_sum256(float v, float* smem_8) {
 }
 
 // Kernel 1a: Weighted or unit RMSNorm (1 block of 256 threads per row).
-__global__ void k_rmsnorm_f32(
+__device__ __forceinline__ uint16_t ops_f32_to_bf16(float v) noexcept {
+  const uint32_t bits = __float_as_uint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return static_cast<uint16_t>((bits >> 16u) | 0x0040u);
+  }
+  const uint32_t lsb = (bits >> 16u) & 1u;
+  return static_cast<uint16_t>((bits + 0x7fffu + lsb) >> 16u);
+}
+
+__global__ void __launch_bounds__(256) k_rmsnorm_f32(
     const float* __restrict__ x,
     const float* __restrict__ weight,
     float* __restrict__ out,
     int32_t n_rows,
     int32_t dim,
-    float eps) {
+    float eps,
+    uint16_t* __restrict__ out_bf16 = nullptr) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= n_rows) return;
   __shared__ float smem[8];
-  const float* xr = x + static_cast<size_t>(row) * static_cast<size_t>(dim);
-  float* yr = out + static_cast<size_t>(row) * static_cast<size_t>(dim);
+  const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(dim);
+  const float* xr = x + row_off;
+  float* yr = out + row_off;
+  uint16_t* ybf = out_bf16 ? (out_bf16 + row_off) : nullptr;
+  const bool vec4 = ((dim & 3) == 0);
 
   float local_sq = 0.0f;
-  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
-       j += static_cast<int32_t>(blockDim.x)) {
-    const float v = xr[j];
-    local_sq += v * v;
+  if (vec4) {
+    const int32_t d4 = dim >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+      const float4 v = x4[j];
+      local_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, local_sq))));
+    }
+  } else {
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+         j += static_cast<int32_t>(blockDim.x)) {
+      const float v = xr[j];
+      local_sq += v * v;
+    }
   }
   const float total_sq = dev_block_sum256(local_sq, smem);
   const float inv_rms = rsqrtf(total_sq / static_cast<float>(dim) + eps);
 
-  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
-       j += static_cast<int32_t>(blockDim.x)) {
-    const float w = weight ? weight[j] : 1.0f;
-    yr[j] = xr[j] * inv_rms * w;
+  if (vec4) {
+    const int32_t d4 = dim >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    const float4* w4 = weight ? reinterpret_cast<const float4*>(weight) : nullptr;
+    float4* y4 = reinterpret_cast<float4*>(yr);
+    uint2* ybf2 = ybf ? reinterpret_cast<uint2*>(ybf) : nullptr;
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+      const float4 v = x4[j];
+      const float4 w = w4 ? w4[j] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+      const float4 res = make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
+                                     v.z * inv_rms * w.z, v.w * inv_rms * w.w);
+      if (ybf2) {
+        ybf2[j] = make_uint2(
+            static_cast<uint32_t>(ops_f32_to_bf16(res.x)) |
+                (static_cast<uint32_t>(ops_f32_to_bf16(res.y)) << 16u),
+            static_cast<uint32_t>(ops_f32_to_bf16(res.z)) |
+                (static_cast<uint32_t>(ops_f32_to_bf16(res.w)) << 16u));
+      } else {
+        y4[j] = res;
+      }
+    }
+  } else {
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+         j += static_cast<int32_t>(blockDim.x)) {
+      const float w = weight ? weight[j] : 1.0f;
+      const float res = xr[j] * inv_rms * w;
+      if (ybf) {
+        ybf[j] = ops_f32_to_bf16(res);
+      } else {
+        yr[j] = res;
+      }
+    }
   }
 }
 

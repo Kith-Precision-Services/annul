@@ -20,6 +20,7 @@ if(NOT DEFINED ANNUL_REPO_ROOT)
 endif()
 
 option(ANNUL_BACKEND_HIP "Enable ROCm/HIP gfx1151 device compilation for Vellum kernels" OFF)
+option(ANNUL_BACKEND_CATALYST_AQL "Enable clean-room Catalyst-AQL direct /dev/kfd backend (zero HIP/HSA)" OFF)
 option(ANNUL_ENABLE_CACHE_AUTH "Enable optional OpenSSL 3.0+ HMAC cache-namespace auth" OFF)
 option(ANNUL_BUILD_VELLUM_PEER "Build annul_vellum_peer frontend executable when sources exist" ON)
 option(ANNUL_BUILD_VELLUM_EXECUTOR "Build annul_vellum_executor backend executable when sources exist" ON)
@@ -59,7 +60,7 @@ if(ANNUL_ENABLE_CACHE_AUTH)
   find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 endif()
 
-if(ANNUL_BACKEND_HIP)
+if(ANNUL_BACKEND_HIP AND NOT ANNUL_BACKEND_CATALYST_AQL)
   find_package(hip CONFIG QUIET)
 endif()
 
@@ -157,7 +158,9 @@ if(ANNUL_BUILD_VELLUM_EXECUTOR
   endif()
   target_link_libraries(annul_vellum_executor
     PRIVATE annul_keel_vellum Threads::Threads)
-  if(ANNUL_BACKEND_HIP AND TARGET hip::host)
+  if(ANNUL_BACKEND_CATALYST_AQL)
+    target_compile_definitions(annul_vellum_executor PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_HIP AND TARGET hip::host)
     target_link_libraries(annul_vellum_executor PRIVATE hip::host)
     target_compile_definitions(annul_vellum_executor PRIVATE __HIP_PLATFORM_AMD__=1)
     set_property(TARGET annul_vellum_executor PROPERTY HIP_ARCHITECTURES "${ANNUL_HIP_ARCH}")
@@ -231,6 +234,10 @@ if(ANNUL_BUILD_TESTS)
   # Wave 4A: Clean-room GGUF v3 mmap reader & Mix-a / DSpark weight binder
   annul_add_vellum_test(annul_vellum_gguf_loader_test
     "keel/tests/vellum_gguf_loader_test.cpp")
+
+  # Catalyst-AQL clean-room KFD UAPI, ELF64/MsgPack loader, and pre-baked ring tests
+  annul_add_vellum_test(annul_catalyst_aql_runtime_test
+    "keel/tests/catalyst_aql_runtime_test.cpp")
 
   # Wave 4B: Concrete VellumHipEngine end-to-end test (auto-enabled when present)
   annul_add_vellum_test(annul_vellum_hip_engine_test

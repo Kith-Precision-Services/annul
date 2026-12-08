@@ -7,10 +7,17 @@
 
 #include <array>
 #include <cassert>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <new>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -282,6 +289,657 @@ void test_graph_cache_slot_permutation_invariance_and_ptr_gen() {
   assert(!cache.lookup(VellumGraphKey{1, 2, VellumGraphMode::Greedy, 1}, ptr_gen).has_value());
 }
 
+// ---------------------------------------------------------------------------
+// Mock KFD Syscall Ops for Host ASan+UBSan make_kfd_uma_ops Verification
+// ---------------------------------------------------------------------------
+
+struct MockKfdUmaState {
+  static constexpr int kKfdFd = 200;
+  static constexpr int kDrmFd = 201;
+
+  struct Bo {
+    uint64_t handle = 0;
+    uint64_t va = 0;
+    size_t size = 0;
+    uint64_t mmap_offset = 0;
+    uint32_t flags = 0;
+    bool gpu_mapped = false;
+  };
+
+  std::mutex mu;
+  uint64_t next_handle = 1;
+  uint64_t next_mmap_off = 0x20000000ULL;
+  uint32_t queue_id = 3;
+  uint32_t event_id = 11;
+  uint64_t doorbell_offset = 0x40001000ULL;
+  std::vector<uint8_t> doorbell_page = std::vector<uint8_t>(4096u, 0u);
+  uint64_t event_page_offset = 0x50000000ULL;
+  std::vector<uint8_t> event_page = std::vector<uint8_t>(
+      kps::keel::catalyst::kfd::kSignalEventLimit * sizeof(uint64_t), 0u);
+
+  std::map<uint64_t, Bo> bos;
+  std::map<uint64_t, size_t> va_reservations;
+  uint64_t alloc_calls = 0;
+  uint64_t free_calls = 0;
+
+  [[nodiscard]] kps::keel::catalyst::KfdSyscallOps make_ops() {
+    using namespace kps::keel::catalyst;
+    KfdSyscallOps ops{};
+    ops.open_fn = [](const char* path, int /*flags*/, int& err_no) -> int {
+      std::string_view p(path);
+      err_no = 0;
+      if (p == "/dev/kfd") return kKfdFd;
+      if (p == "/dev/dri/renderD128") return kDrmFd;
+      err_no = ENOENT;
+      return -1;
+    };
+    ops.close_fn = [](int /*fd*/, int& err_no) -> int {
+      err_no = 0;
+      return 0;
+    };
+    ops.mmap_fn = [this](void* addr,
+                         size_t len,
+                         int prot,
+                         int flags,
+                         int fd,
+                         uint64_t offset,
+                         int& err_no) -> void* {
+      std::lock_guard<std::mutex> lk(mu);
+      err_no = 0;
+      if (fd == -1 && (flags & MAP_ANONYMOUS) != 0 && prot == PROT_NONE) {
+        void* p = ::operator new(len, std::align_val_t{4096}, std::nothrow);
+        if (!p) {
+          err_no = ENOMEM;
+          return MAP_FAILED;
+        }
+        std::memset(p, 0, len);
+        va_reservations[reinterpret_cast<uint64_t>(p)] = len;
+        return p;
+      }
+      if (fd == kDrmFd && (flags & MAP_FIXED) != 0 && addr != nullptr) {
+        return addr;
+      }
+      if (fd == kKfdFd) {
+        if (offset == (doorbell_offset & ~0xFFFull)) return doorbell_page.data();
+        if (offset == event_page_offset) return event_page.data();
+      }
+      err_no = EINVAL;
+      return MAP_FAILED;
+    };
+    ops.munmap_fn = [this](void* addr, size_t len, int& err_no) -> int {
+      std::lock_guard<std::mutex> lk(mu);
+      err_no = 0;
+      if (addr == doorbell_page.data() || addr == event_page.data()) return 0;
+      const uint64_t va = reinterpret_cast<uint64_t>(addr);
+      auto it = va_reservations.find(va);
+      if (it != va_reservations.end() && len == it->second) {
+        ::operator delete(addr, std::align_val_t{4096});
+        va_reservations.erase(it);
+        return 0;
+      }
+      for (auto vit = va_reservations.begin(); vit != va_reservations.end(); ++vit) {
+        if (va == vit->first && len * 2u == vit->second) return 0;
+        if (va == vit->first + len && len * 2u == vit->second) {
+          ::operator delete(reinterpret_cast<void*>(vit->first), std::align_val_t{4096});
+          va_reservations.erase(vit);
+          return 0;
+        }
+      }
+      return 0;
+    };
+    ops.ioctl_fn = [this](int fd, unsigned long req, void* arg, int& err_no) -> int {
+      std::lock_guard<std::mutex> lk(mu);
+      err_no = 0;
+      if (fd != kKfdFd) {
+        err_no = EBADF;
+        return -1;
+      }
+      if (req == kfd::kIocGetVersion) {
+        auto* a = static_cast<kfd::KfdGetVersionArgs*>(arg);
+        a->major_version = 1;
+        a->minor_version = 22;
+        return 0;
+      }
+      if (req == kfd::kIocAcquireVm) return 0;
+      if (req == kfd::kIocGetProcessAperturesNew) {
+        auto* a = static_cast<kfd::KfdGetProcessAperturesNewArgs*>(arg);
+        if (a->num_of_nodes == 0 || a->kfd_process_device_apertures_ptr == 0) {
+          a->num_of_nodes = 1u;
+          return 0;
+        }
+        auto* arr = reinterpret_cast<kfd::KfdProcessDeviceApertures*>(
+            a->kfd_process_device_apertures_ptr);
+        arr[0] = kfd::KfdProcessDeviceApertures{};
+        arr[0].gpu_id = 56699u;
+        arr[0].gpuvm_base = 0x1000ull;
+        arr[0].gpuvm_limit = 0xFFFFFFFFFFFF0000ull;
+        arr[0].lds_base = 0x0000100000000000ull;
+        arr[0].scratch_base = 0x0000200000000000ull;
+        a->num_of_nodes = 1u;
+        return 0;
+      }
+      if (req == kfd::kIocAllocMemoryOfGpu) {
+        auto* a = static_cast<kfd::KfdAllocMemoryOfGpuArgs*>(arg);
+        Bo bo{};
+        bo.handle = next_handle++;
+        bo.va = a->va_addr;
+        bo.size = a->size;
+        bo.mmap_offset = next_mmap_off;
+        next_mmap_off += 0x1000000ull;
+        bo.flags = a->flags;
+        bos[bo.handle] = bo;
+        a->handle = bo.handle;
+        a->mmap_offset = bo.mmap_offset;
+        ++alloc_calls;
+        return 0;
+      }
+      if (req == kfd::kIocMapMemoryToGpu) {
+        auto* a = static_cast<kfd::KfdMapMemoryToGpuArgs*>(arg);
+        auto it = bos.find(a->handle);
+        if (it == bos.end()) {
+          err_no = EINVAL;
+          return -1;
+        }
+        it->second.gpu_mapped = true;
+        a->n_success = a->n_devices;
+        return 0;
+      }
+      if (req == kfd::kIocUnmapMemoryFromGpu) {
+        auto* a = static_cast<kfd::KfdUnmapMemoryFromGpuArgs*>(arg);
+        auto it = bos.find(a->handle);
+        if (it != bos.end()) it->second.gpu_mapped = false;
+        a->n_success = a->n_devices;
+        return 0;
+      }
+      if (req == kfd::kIocFreeMemoryOfGpu) {
+        auto* a = static_cast<kfd::KfdFreeMemoryOfGpuArgs*>(arg);
+        bos.erase(a->handle);
+        ++free_calls;
+        return 0;
+      }
+      if (req == kfd::kIocCreateQueue) {
+        auto* a = static_cast<kfd::KfdCreateQueueArgs*>(arg);
+        a->queue_id = queue_id;
+        a->doorbell_offset = doorbell_offset;
+        return 0;
+      }
+      if (req == kfd::kIocDestroyQueue) return 0;
+      if (req == kfd::kIocCreateEvent) {
+        auto* a = static_cast<kfd::KfdCreateEventArgs*>(arg);
+        a->event_id = event_id;
+        a->event_page_offset = event_page_offset;
+        a->event_slot_index = 2u;
+        return 0;
+      }
+      if (req == kfd::kIocDestroyEvent) return 0;
+      if (req == kfd::kIocWaitEvents) {
+        auto* a = static_cast<kfd::KfdWaitEventsArgs*>(arg);
+        a->wait_result = kfd::kWaitResultComplete;
+        return 0;
+      }
+      err_no = ENOTTY;
+      return -1;
+    };
+    ops.discover_topology_fn = [](std::string& /*err*/) {
+      KfdTopologyNode n{};
+      n.node_id = 1;
+      n.gpu_id = 56699;
+      n.drm_render_minor = 128;
+      n.gfx_target_version = 110501;
+      n.simd_count = 80;
+      n.wave_front_size = 32;
+      n.lds_size_in_kb = 64;
+      n.cwsr_size = 65536;
+      n.ctl_stack_size = 4096;
+      n.local_mem_size = 0;
+      n.array_count = 4;
+      n.cu_per_simd_array = 10;
+      return std::vector<KfdTopologyNode>{n};
+    };
+    ops.sleep_us_fn = [](uint32_t us) {
+      std::this_thread::sleep_for(std::chrono::microseconds(us));
+    };
+    ops.now_ns_fn = []() -> uint64_t {
+      return static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+    };
+    ops.page_size_fn = []() -> size_t { return 4096u; };
+    return ops;
+  }
+};
+
+void test_make_kfd_uma_ops_and_zero_leaks() {
+  using namespace kps::keel::catalyst;
+  MockKfdUmaState mock;
+  KfdRuntimeConfig rcfg{};
+  rcfg.queue_ring_packets = 32;
+  rcfg.probe_ext_coherent = false;
+
+  KfdRuntime rt(rcfg, mock.make_ops());
+
+  // Uninitialized runtime must fail alloc cleanly.
+  auto uninit_ops = make_kfd_uma_ops(rt);
+  UmaBuffer fail_buf = uninit_ops.alloc(4096, 256, true);
+  assert(!fail_buf.valid());
+
+  std::string err;
+  assert(rt.init(err));
+  const size_t base_bos = mock.bos.size();
+  const size_t base_vas = mock.va_reservations.size();
+
+  auto kfd_ops = make_kfd_uma_ops(rt);
+
+  // Direct UmaBuffer test: host_ptr == dev_ptr, coherent_uma == true, memset_fn, double-free safe.
+  UmaBuffer raw = kfd_ops.alloc(10000, 4096, true);
+  assert(raw.valid());
+  assert(raw.host_ptr != nullptr);
+  assert(raw.host_ptr == raw.dev_ptr);
+  assert(raw.coherent_uma);
+  assert(raw.bytes >= 10000);
+  assert((reinterpret_cast<uintptr_t>(raw.dev_ptr) % 4096u) == 0u);
+  assert(mock.bos.size() == base_bos + 1u);
+
+  kfd_ops.memset_fn(raw, 0x5Au, 512u);
+  const auto* raw_bytes = static_cast<const uint8_t*>(raw.host_ptr);
+  for (size_t i = 0; i < 512u; ++i) assert(raw_bytes[i] == 0x5Au);
+
+  UmaBuffer raw_dup = raw;
+  const uint64_t frees_before = mock.free_calls;
+  kfd_ops.free(raw);
+  assert(!raw.valid());
+  assert(mock.free_calls == frees_before + 1u);
+  // Double-free on both cleared handle and stale duplicate copy must be no-op.
+  kfd_ops.free(raw);
+  kfd_ops.free(raw_dup);
+  assert(!raw_dup.valid());
+  assert(mock.free_calls == frees_before + 1u);
+  assert(mock.bos.size() == base_bos);
+  assert(mock.va_reservations.size() == base_vas);
+
+  // Full UmaSlabArena lifecycle over make_kfd_uma_ops.
+  {
+    UmaSlabArenaConfig acfg{};
+    acfg.slab_bytes = 32 * 1024;
+    acfg.max_total_bytes = 64 * 1024;
+    acfg.alignment = 256;
+    acfg.coherent_uma = true;
+
+    UmaSlabArena arena(acfg, make_kfd_uma_ops(rt));
+    auto s1 = arena.allocate(16 * 1024);
+    auto s2 = arena.allocate(16 * 1024);
+    auto s3 = arena.allocate(16 * 1024);
+    assert(s1 && s2 && s3);
+    assert(s1->host_ptr == s1->dev_ptr);
+    assert(s2->host_ptr == s2->dev_ptr);
+    assert(s3->host_ptr == s3->dev_ptr);
+    assert(arena.stats().slabs_allocated == 2);
+    assert(mock.bos.size() == base_bos + 2u);
+
+    std::memset(s1->host_bytes(), 0x3Cu, s1->bytes);
+    for (size_t i = 0; i < s1->bytes; ++i) {
+      assert(static_cast<const uint8_t*>(s1->dev_ptr)[i] == 0x3Cu);
+    }
+
+    arena.free(*s1, true);
+    auto s4 = arena.allocate(16 * 1024);
+    assert(s4 && s4->dev_ptr != nullptr && s4->host_ptr == s4->dev_ptr);
+    assert(arena.stats().reuse_hits == 1);
+    assert(arena.stats().slabs_allocated == 2);
+    for (size_t i = 0; i < s4->bytes; ++i) {
+      assert(s4->host_bytes()[i] == 0u);
+    }
+
+    arena.release_all();
+    assert(arena.stats().slabs_allocated == 0);
+    assert(mock.bos.size() == base_bos);
+    assert(mock.va_reservations.size() == base_vas);
+  }
+
+  rt.shutdown();
+  assert(mock.bos.empty());
+  assert(mock.va_reservations.empty());
+}
+
+void test_paged_kv_in_place_repack_data_backed_and_idempotent() {
+  PagedKvConfig cfg{};
+  cfg.max_slots = 4;
+  cfg.n_swa_visits = 2;
+  cfg.n_global_visits = 2;
+  cfg.swa_ring_tokens = 128;   // 2 pages per SWA visit
+  cfg.page_tokens = 64;
+  cfg.n_kv_heads = 2;
+  cfg.head_dim = 4;            // 8 uint16_t elems per token plane
+  cfg.max_global_ctx = 1024;
+  cfg.swa_pool_pages = 16;
+  cfg.global_pool_pages = 32;
+  cfg.allocate_data_backing = true;
+
+  VellumPagedKvManager kv(cfg);
+  std::string err;
+
+  assert(kv.alloc_slot(0, 1024, 100, err));
+  assert(kv.alloc_slot(1, 1024, 101, err));
+  assert(kv.alloc_slot(2, 1024, 102, err));
+
+  // Slot 0 consumes low global pages; slots 1 and 2 sit above it.
+  assert(kv.advance_tokens(0, 192, err));  // 3 pages/visit x 2 = 6 global pages
+  assert(kv.advance_tokens(1, 256, err));  // 4 pages/visit x 2 = 8 global pages
+  assert(kv.advance_tokens(2, 192, err));  // 3 pages/visit x 2 = 6 global pages
+
+  auto tag_slot_tokens = [&](int32_t slot, int32_t seq_len, uint16_t base) {
+    for (int32_t v = 0; v < cfg.n_global_visits; ++v) {
+      for (int32_t pos = 0; pos < seq_len; ++pos) {
+        uint16_t* k = kv.global_token_ptr(slot, v, pos, false);
+        uint16_t* vv = kv.global_token_ptr(slot, v, pos, true);
+        assert(k && vv);
+        k[0] = static_cast<uint16_t>(base + v * 1000 + pos);
+        vv[0] = static_cast<uint16_t>(base + 500 + v * 1000 + pos);
+      }
+    }
+    const int32_t swa_start = std::max(0, seq_len - cfg.swa_ring_tokens);
+    for (int32_t v = 0; v < cfg.n_swa_visits; ++v) {
+      for (int32_t pos = swa_start; pos < seq_len; ++pos) {
+        uint16_t* k = kv.swa_token_ptr(slot, v, pos, false);
+        uint16_t* vv = kv.swa_token_ptr(slot, v, pos, true);
+        assert(k && vv);
+        k[0] = static_cast<uint16_t>(base + 8000 + v * 1000 + pos);
+        vv[0] = static_cast<uint16_t>(base + 9000 + v * 1000 + pos);
+      }
+    }
+  };
+
+  auto verify_slot_tokens = [&](int32_t slot, int32_t glob_len, int32_t swa_seq_len, uint16_t base) {
+    for (int32_t v = 0; v < cfg.n_global_visits; ++v) {
+      for (int32_t pos = 0; pos < glob_len; ++pos) {
+        const uint16_t* k = kv.global_token_ptr(slot, v, pos, false);
+        const uint16_t* vv = kv.global_token_ptr(slot, v, pos, true);
+        assert(k && vv);
+        assert(k[0] == static_cast<uint16_t>(base + v * 1000 + pos));
+        assert(vv[0] == static_cast<uint16_t>(base + 500 + v * 1000 + pos));
+      }
+    }
+    const int32_t swa_start = std::max(0, swa_seq_len - cfg.swa_ring_tokens);
+    for (int32_t v = 0; v < cfg.n_swa_visits; ++v) {
+      for (int32_t pos = swa_start; pos < glob_len; ++pos) {
+        const uint16_t* k = kv.swa_token_ptr(slot, v, pos, false);
+        const uint16_t* vv = kv.swa_token_ptr(slot, v, pos, true);
+        assert(k && vv);
+        assert(k[0] == static_cast<uint16_t>(base + 8000 + v * 1000 + pos));
+        assert(vv[0] == static_cast<uint16_t>(base + 9000 + v * 1000 + pos));
+      }
+    }
+  };
+
+  tag_slot_tokens(1, 256, 10000);
+  tag_slot_tokens(2, 192, 20000);
+
+  // Snapshot slot 2 before freeing slot 0 and repacking.
+  assert(kv.snapshot_slot(2, 2, err));
+  assert(kv.advance_tokens(2, 194, err));
+  kv.swa_token_ptr(2, 0, 192, false)[0] = 0xBEE1u;
+  kv.swa_token_ptr(2, 0, 193, false)[0] = 0xBEE2u;
+
+  // Free slot 0 to fragment both Global [0..5] and SWA [0..3] lower physical pages.
+  kv.free_slot(0);
+  const size_t gfree_before = kv.global_free_pages();
+  const size_t sfree_before = kv.swa_free_pages();
+  const uint64_t gen_before = kv.ptr_gen();
+
+  // Custody enforcement: wrong scope_id or unallocated slot must fail.
+  KvRepackReceipt bad_receipt{};
+  assert(!kv.repack_slot_kv_in_place(1, 999, bad_receipt, err));
+  assert(!kv.repack_slot_kv_in_place(0, 100, bad_receipt, err));
+  assert(kv.ptr_gen() == gen_before);
+
+  // Repack slot 1 in place under scope_id=101.
+  KvRepackReceipt slot1_rcpt{};
+  assert(kv.repack_slot_kv_in_place(1, 101, slot1_rcpt, err));
+  assert(slot1_rcpt.changed);
+  assert(slot1_rcpt.slabs_freed == 0);
+  assert(slot1_rcpt.pages_moved > 0);
+  assert(slot1_rcpt.pages_reclaimed > 0);
+  assert(slot1_rcpt.old_ptr_gen == gen_before);
+  assert(slot1_rcpt.new_ptr_gen == gen_before + 1u);
+  assert(kv.ptr_gen() == slot1_rcpt.new_ptr_gen);
+  assert(kv.global_free_pages() == gfree_before);
+  assert(kv.swa_free_pages() == sfree_before);
+
+  // Data integrity across both slot 1 and untouched slot 2, plus slot 2 snapshot commit!
+  verify_slot_tokens(1, 256, 256, 10000);
+  verify_slot_tokens(2, 192, 194, 20000);
+  assert(kv.commit_slot(2, 1, err));
+  assert(kv.slot_state(2).seq_len == 193);
+  assert(kv.swa_token_ptr(2, 0, 192, false)[0] == 0xBEE1u);
+  verify_slot_tokens(2, 192, 193, 20000);
+
+  // Now compact across all active slots (moves slot 2's high pages down too).
+  KvRepackReceipt full_rcpt{};
+  assert(kv.compact_kv_pages(full_rcpt, err));
+  assert(full_rcpt.slabs_freed == 0);
+  assert(full_rcpt.changed);
+  assert(full_rcpt.pages_moved > 0);
+  assert(kv.global_free_pages() == gfree_before);
+  assert(kv.swa_free_pages() == sfree_before);
+  verify_slot_tokens(1, 256, 256, 10000);
+  verify_slot_tokens(2, 192, 193, 20000);
+  assert(kv.swa_token_ptr(2, 0, 192, false)[0] == 0xBEE1u);
+
+  // Verify all live Global pages occupy [0, live_global) and all vacated pages are zeroed.
+  // Slot 1 has 4 pages/visit * 2 = 8 pages; slot 2 (seq_len=193 -> 4 pages/visit) * 2 = 8 pages.
+  const int32_t live_global = 16;
+  const int32_t live_swa = 8;
+  std::set<int32_t> seen_global;
+  std::set<int32_t> seen_swa;
+  for (int32_t s : {1, 2}) {
+    for (int32_t v = 0; v < cfg.n_global_visits; ++v) {
+      for (int32_t pos = 0; pos < kv.slot_state(s).seq_len; pos += cfg.page_tokens) {
+        const int32_t p = kv.global_physical_page(s, v, pos);
+        assert(p >= 0 && p < live_global);
+        assert(seen_global.insert(p).second);
+      }
+    }
+    for (int32_t v = 0; v < cfg.n_swa_visits; ++v) {
+      for (int32_t lp = 0; lp < cfg.swa_pages_per_slot(); ++lp) {
+        const int32_t p = kv.swa_physical_page(s, v, lp * cfg.page_tokens);
+        assert(p >= 0 && p < live_swa);
+        assert(seen_swa.insert(p).second);
+      }
+    }
+  }
+  for (int32_t p = live_global; p < static_cast<int32_t>(cfg.global_pool_pages); ++p) {
+    for (uint16_t w : kv.global_page_k(p)) assert(w == 0u);
+    for (uint16_t w : kv.global_page_v(p)) assert(w == 0u);
+  }
+  for (int32_t p = live_swa; p < static_cast<int32_t>(cfg.swa_pool_pages); ++p) {
+    for (uint16_t w : kv.swa_page_k(p)) assert(w == 0u);
+    for (uint16_t w : kv.swa_page_v(p)) assert(w == 0u);
+  }
+
+  // Second compact_kv_pages call must be a strict no-op (ptr_gen unchanged!).
+  const uint64_t gen_compact = kv.ptr_gen();
+  KvRepackReceipt noop_rcpt{};
+  assert(kv.compact_kv_pages(noop_rcpt, err));
+  assert(!noop_rcpt.changed);
+  assert(noop_rcpt.pages_moved == 0);
+  assert(noop_rcpt.pages_reclaimed == 0);
+  assert(noop_rcpt.slabs_freed == 0);
+  assert(noop_rcpt.old_ptr_gen == gen_compact);
+  assert(noop_rcpt.new_ptr_gen == gen_compact);
+  assert(kv.ptr_gen() == gen_compact);
+}
+
+void test_paged_kv_repack_over_kfd_uma_slabs_and_error_safety() {
+  using namespace kps::keel::catalyst;
+  MockKfdUmaState mock;
+  KfdRuntimeConfig rcfg{};
+  rcfg.queue_ring_packets = 32;
+  rcfg.probe_ext_coherent = false;
+
+  KfdRuntime rt(rcfg, mock.make_ops());
+  std::string err;
+  assert(rt.init(err));
+
+  PagedKvConfig cfg{};
+  cfg.max_slots = 3;
+  cfg.n_swa_visits = 1;
+  cfg.n_global_visits = 2;
+  cfg.swa_ring_tokens = 128;
+  cfg.page_tokens = 64;
+  cfg.n_kv_heads = 2;
+  cfg.head_dim = 4;
+  cfg.max_global_ctx = 512;
+  cfg.swa_pool_pages = 8;
+  cfg.global_pool_pages = 16;
+  cfg.allocate_data_backing = false;  // Backed externally by UmaSlabArena!
+
+  const size_t page_bytes = cfg.page_bytes_per_plane();
+
+  UmaSlabArenaConfig acfg{};
+  acfg.slab_bytes = 64 * 1024;
+  acfg.max_total_bytes = 256 * 1024;
+  acfg.alignment = 256;
+  acfg.coherent_uma = true;
+  UmaSlabArena arena(acfg, make_kfd_uma_ops(rt));
+
+  auto glob_k = arena.allocate(cfg.global_pool_pages * page_bytes);
+  auto glob_v = arena.allocate(cfg.global_pool_pages * page_bytes);
+  auto swa_k = arena.allocate(cfg.swa_pool_pages * page_bytes);
+  auto swa_v = arena.allocate(cfg.swa_pool_pages * page_bytes);
+  assert(glob_k && glob_v && swa_k && swa_v);
+  const size_t slabs_before = arena.stats().slabs_allocated;
+  const size_t reserved_before = arena.stats().bytes_reserved;
+
+  VellumPagedKvManager kv(cfg);
+  assert(kv.alloc_slot(0, 512, 10, err));
+  assert(kv.alloc_slot(1, 512, 11, err));
+  assert(kv.advance_tokens(0, 128, err));  // 4 global pages (0..3)
+  assert(kv.advance_tokens(1, 192, err));  // 6 global pages (4..9)
+
+  // Write deterministic patterns into coherent UMA slices via host_bytes().
+  for (int32_t v = 0; v < cfg.n_global_visits; ++v) {
+    for (int32_t lp = 0; lp < 3; ++lp) {
+      const int32_t phys = kv.global_physical_page(1, v, lp * cfg.page_tokens);
+      const size_t off = static_cast<size_t>(phys) * page_bytes;
+      std::memset(glob_k->host_bytes() + off, static_cast<int>(0x20 + v * 10 + lp), page_bytes);
+      std::memset(glob_v->host_bytes() + off, static_cast<int>(0x70 + v * 10 + lp), page_bytes);
+    }
+  }
+  for (int32_t lp = 0; lp < cfg.swa_pages_per_slot(); ++lp) {
+    const int32_t phys = kv.swa_physical_page(1, 0, lp * cfg.page_tokens);
+    const size_t off = static_cast<size_t>(phys) * page_bytes;
+    std::memset(swa_k->host_bytes() + off, static_cast<int>(0xA0 + lp), page_bytes);
+    std::memset(swa_v->host_bytes() + off, static_cast<int>(0xB0 + lp), page_bytes);
+  }
+
+  // Free slot 0 to create holes, then repack via UMA KvPageMoveFn + KvPageZeroFn.
+  kv.free_slot(0);
+
+  auto move_fn = [&](KvPoolKind pool,
+                     uint32_t dst_id,
+                     uint32_t src_id,
+                     size_t bytes_per_plane,
+                     std::string& /*cb_err*/) -> bool {
+    assert(bytes_per_plane == page_bytes);
+    auto& k_sl = (pool == KvPoolKind::Global) ? *glob_k : *swa_k;
+    auto& v_sl = (pool == KvPoolKind::Global) ? *glob_v : *swa_v;
+    std::memcpy(k_sl.host_bytes() + dst_id * bytes_per_plane,
+                k_sl.host_bytes() + src_id * bytes_per_plane,
+                bytes_per_plane);
+    std::memcpy(v_sl.host_bytes() + dst_id * bytes_per_plane,
+                v_sl.host_bytes() + src_id * bytes_per_plane,
+                bytes_per_plane);
+    return true;
+  };
+  auto zero_fn = [&](KvPoolKind pool,
+                     uint32_t page_id,
+                     size_t bytes_per_plane,
+                     std::string& /*cb_err*/) -> bool {
+    auto& k_sl = (pool == KvPoolKind::Global) ? *glob_k : *swa_k;
+    auto& v_sl = (pool == KvPoolKind::Global) ? *glob_v : *swa_v;
+    std::memset(k_sl.host_bytes() + page_id * bytes_per_plane, 0, bytes_per_plane);
+    std::memset(v_sl.host_bytes() + page_id * bytes_per_plane, 0, bytes_per_plane);
+    return true;
+  };
+
+  KvRepackReceipt rcpt{};
+  assert(kv.compact_kv_pages(rcpt, err, move_fn, zero_fn));
+  assert(rcpt.changed);
+  assert(rcpt.slabs_freed == 0);
+  // Zero slab free/realloc verified!
+  assert(arena.stats().slabs_allocated == slabs_before);
+  assert(arena.stats().bytes_reserved == reserved_before);
+
+  // Verify coherent UMA data moved bit-exact and vacated pages are zeroed.
+  for (int32_t v = 0; v < cfg.n_global_visits; ++v) {
+    for (int32_t lp = 0; lp < 3; ++lp) {
+      const int32_t phys = kv.global_physical_page(1, v, lp * cfg.page_tokens);
+      assert(phys >= 0 && phys < 6);
+      const size_t off = static_cast<size_t>(phys) * page_bytes;
+      for (size_t b = 0; b < page_bytes; ++b) {
+        assert(glob_k->host_bytes()[off + b] == static_cast<uint8_t>(0x20 + v * 10 + lp));
+        assert(glob_v->host_bytes()[off + b] == static_cast<uint8_t>(0x70 + v * 10 + lp));
+      }
+    }
+  }
+  for (uint32_t p = 6; p < cfg.global_pool_pages; ++p) {
+    const size_t off = static_cast<size_t>(p) * page_bytes;
+    for (size_t b = 0; b < page_bytes; ++b) {
+      assert(glob_k->host_bytes()[off + b] == 0u);
+      assert(glob_v->host_bytes()[off + b] == 0u);
+    }
+  }
+  for (int32_t lp = 0; lp < cfg.swa_pages_per_slot(); ++lp) {
+    const int32_t phys = kv.swa_physical_page(1, 0, lp * cfg.page_tokens);
+    assert(phys >= 0 && phys < 2);
+    const size_t off = static_cast<size_t>(phys) * page_bytes;
+    for (size_t b = 0; b < page_bytes; ++b) {
+      assert(swa_k->host_bytes()[off + b] == static_cast<uint8_t>(0xA0 + lp));
+      assert(swa_v->host_bytes()[off + b] == static_cast<uint8_t>(0xB0 + lp));
+    }
+  }
+
+  // Test mid-repack move failure preserves page-table & free-list consistency.
+  assert(kv.alloc_slot(0, 512, 20, err));
+  assert(kv.advance_tokens(0, 128, err));  // takes pages 6..9
+  assert(kv.alloc_slot(2, 512, 21, err));
+  assert(kv.advance_tokens(2, 128, err));  // takes pages 10..13
+  kv.free_slot(0);                         // frees pages 6..9
+
+  size_t moves_before_fail = 0;
+  auto failing_move_fn = [&](KvPoolKind pool,
+                             uint32_t dst_id,
+                             uint32_t src_id,
+                             size_t bytes_per_plane,
+                             std::string& cb_err) -> bool {
+    if (moves_before_fail == 2u) {
+      cb_err = "injected copy failure";
+      return false;
+    }
+    ++moves_before_fail;
+    return move_fn(pool, dst_id, src_id, bytes_per_plane, cb_err);
+  };
+  KvRepackReceipt fail_rcpt{};
+  const uint64_t gen_pre_fail = kv.ptr_gen();
+  assert(!kv.compact_kv_pages(fail_rcpt, err, failing_move_fn, zero_fn));
+  assert(err == "injected copy failure");
+  assert(fail_rcpt.pages_moved == 2u);
+  assert(fail_rcpt.changed);
+  assert(kv.ptr_gen() == gen_pre_fail + 1u);
+  assert(kv.global_free_pages() == cfg.global_pool_pages - 10u);
+
+  // Subsequent recovery repack finishes cleanly with zero lost pages!
+  KvRepackReceipt rec_rcpt{};
+  assert(kv.compact_kv_pages(rec_rcpt, err, move_fn, zero_fn));
+  assert(kv.global_free_pages() == cfg.global_pool_pages - 10u);
+
+  arena.release_all();
+  rt.shutdown();
+  assert(mock.bos.empty());
+  assert(mock.va_reservations.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -289,6 +947,9 @@ int main() {
   test_paged_kv_4slot_and_8slot_1m_and_swa_wraparound();
   test_shortconv_history_snapshot_commit_and_wipe();
   test_graph_cache_slot_permutation_invariance_and_ptr_gen();
+  test_make_kfd_uma_ops_and_zero_leaks();
+  test_paged_kv_in_place_repack_data_backed_and_idempotent();
+  test_paged_kv_repack_over_kfd_uma_slabs_and_error_safety();
   std::puts("vellum_hip_arena_test: ALL PASS");
   return 0;
 }

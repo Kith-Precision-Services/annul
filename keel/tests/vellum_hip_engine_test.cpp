@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -386,15 +387,72 @@ void run_engine_end_to_end_tests() {
   assert(!mixed.upload_stats().dspark_uploaded);
   mixed.set_iq_codebooks(quant::e8_iq2s_codebook(), quant::d4_odd_iq3s_codebook());
 
+  // Coherent UMA KV compaction / repack_kv: preserves slabs_freed == 0 and keeps host-reference CPU-only.
+  assert(mixed.repack_kv(err));
+  assert(mixed.last_repack_receipt().slabs_freed == 0u);
+  assert(!mixed.hip_device_active());
+
+  VellumHipInitOptions abi_opts = opts;
+  abi_opts.catalyst_hsaco_path.clear();
   auto factory_eng = make_vellum_hip_engine();
   assert(factory_eng != nullptr);
-  assert(factory_eng->init(opts, err));
+  assert(factory_eng->init(abi_opts, err));
+  assert(!factory_eng->repack_kv(err));
+  err.clear();
   factory_eng->shutdown();
+}
+
+void test_wave7b_abi_and_bf16_parity() {
+  static_assert(std::is_trivially_copyable_v<engine_hip_kernels::EnginePtrs8>);
+  static_assert(sizeof(engine_hip_kernels::EnginePtrs8) == 8u * sizeof(const float*));
+  static_assert(std::is_trivially_copyable_v<hip_gemm_moe::hip_kernels::FusedGemvSlabs6>);
+  static_assert(std::is_trivially_copyable_v<hip_gemm_moe::ExpertTileTicket>);
+  static_assert(std::is_trivially_copyable_v<hip_ops::ShortConvSpanDesc>);
+  static_assert(std::is_trivially_copyable_v<hip_ops::QrkvRowMeta>);
+
+  // Verify host RMSNorm + F32->BF16 RNE conversion parity for Wave 7B fused norm-to-BF16 rows.
+  constexpr int32_t kRows = 2;
+  constexpr int32_t kD = 8;
+  const std::vector<float> x = {
+      1.0f, -2.0f, 3.0f, -4.0f, 0.5f, -0.5f, 1.25f, -1.25f,
+      -0.25f, 0.75f, 1.5f, -2.5f, 3.5f, -1.75f, 0.125f, 2.0f,
+  };
+  const std::vector<float> w(kD, 1.0f);
+  std::vector<float> y_f32(static_cast<size_t>(kRows * kD), 0.0f);
+  hip_ops::rmsnorm_host(x.data(), w.data(), y_f32.data(), kRows, kD, 1e-6f);
+  for (size_t i = 0; i < y_f32.size(); ++i) {
+    const uint16_t bf = quant::f32_to_bf16(y_f32[i]);
+    const float back = quant::bf16_to_f32(bf);
+    assert(std::isfinite(back));
+    assert(std::fabs(back - y_f32[i]) <= std::fabs(y_f32[i]) * 1e-2f + 1e-3f);
+  }
+
+  // Regression check: BF16 conversion must preserve quiet NaN (never collapse sNaN/qNaN to Inf or 0).
+  const std::array<uint32_t, 6> kNanPatterns = {
+      0x7f800001u,  // +sNaN (payload in low bits only)
+      0x7fffffffu,  // +qNaN max payload
+      0xffffffffu,  // -qNaN max payload
+      0x7fc00000u,  // +canonical qNaN
+      0xff800001u,  // -sNaN (payload in low bits only)
+      0xffc01234u,  // -qNaN
+  };
+  for (uint32_t bits : kNanPatterns) {
+    const float f = std::bit_cast<float>(bits);
+    const uint16_t bf = quant::f32_to_bf16(f);
+    assert((bf & 0x7fffu) > 0x7f80u);
+    assert((bf & 0x0040u) != 0u);
+    assert(std::isnan(quant::bf16_to_f32(bf)));
+  }
+  assert(quant::f32_to_bf16(std::bit_cast<float>(0x7f800000u)) == 0x7f80u);  // +Inf
+  assert(quant::f32_to_bf16(std::bit_cast<float>(0xff800000u)) == 0xff80u);  // -Inf
+  assert(quant::f32_to_bf16(std::bit_cast<float>(0x3f808000u)) == 0x3f80u);  // RNE tie to even
+  assert(quant::f32_to_bf16(std::bit_cast<float>(0x3f818000u)) == 0x3f82u);  // RNE tie to even
 }
 
 }  // namespace
 
 int main() {
+  test_wave7b_abi_and_bf16_parity();
   run_engine_end_to_end_tests();
   std::puts("vellum_hip_engine_test: ALL PASS");
   return 0;
