@@ -197,9 +197,18 @@ __global__ void __launch_bounds__(256) k_engine_unit_rmsnorm_f32(
   const float* xr = src + static_cast<size_t>(m) * static_cast<size_t>(D);
   float* yr = dst + static_cast<size_t>(m) * static_cast<size_t>(D);
   float ss = 0.0f;
-  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
-    const float v = xr[j];
-    ss += v * v;
+  if ((D & 3) == 0) {
+    const int32_t d4 = D >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+      const float4 v = x4[j];
+      ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+    }
+  } else {
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
+      const float v = xr[j];
+      ss += v * v;
+    }
   }
   ss = eng_warp_sum32(ss);
   if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
@@ -210,8 +219,18 @@ __global__ void __launch_bounds__(256) k_engine_unit_rmsnorm_f32(
   if (threadIdx.x == 0) smem[0] = rsqrtf(tot / static_cast<float>(D) + eps);
   __syncthreads();
   const float inv = smem[0];
-  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
-    yr[j] = xr[j] * inv;
+  if ((D & 3) == 0) {
+    const int32_t d4 = D >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    float4* y4 = reinterpret_cast<float4*>(yr);
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+      const float4 v = x4[j];
+      y4[j] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+    }
+  } else {
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
+      yr[j] = xr[j] * inv;
+    }
   }
 }
 
@@ -233,12 +252,24 @@ __global__ void __launch_bounds__(256) k_engine_attnres_depth_mix_f32(
   const float* q = queries + static_cast<size_t>(qi) * static_cast<size_t>(D);
   const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(D);
   const float scale = rsqrtf(static_cast<float>(D));
+  const bool vec4 = ((D & 3) == 0);
+  const int32_t d4 = D >> 2;
+  const float4* q4 = reinterpret_cast<const float4*>(q);
 
   for (int32_t s = 0; s < n_src; ++s) {
     const float* xs = sources.p[s] + row_off;
     float dot = 0.0f;
-    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
-      dot += xs[j] * q[j];
+    if (vec4) {
+      const float4* xs4 = reinterpret_cast<const float4*>(xs);
+      for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+        const float4 a = xs4[j];
+        const float4 b = q4[j];
+        dot = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, dot))));
+      }
+    } else {
+      for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
+        dot += xs[j] * q[j];
+      }
     }
     dot = eng_warp_sum32(dot);
     if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = dot;
@@ -262,10 +293,26 @@ __global__ void __launch_bounds__(256) k_engine_attnres_depth_mix_f32(
   __syncthreads();
   float* y = out + (static_cast<size_t>(qi) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
                        static_cast<size_t>(D);
-  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
-    float acc = 0.0f;
-    for (int32_t s = 0; s < n_src; ++s) acc += logits[s] * sources.p[s][row_off + j];
-    y[j] = acc;
+  if (vec4) {
+    float4* y4 = reinterpret_cast<float4*>(y);
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+      float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int32_t s = 0; s < n_src; ++s) {
+        const float w = logits[s];
+        const float4 v = reinterpret_cast<const float4*>(sources.p[s] + row_off)[j];
+        acc.x = fmaf(w, v.x, acc.x);
+        acc.y = fmaf(w, v.y, acc.y);
+        acc.z = fmaf(w, v.z, acc.z);
+        acc.w = fmaf(w, v.w, acc.w);
+      }
+      y4[j] = acc;
+    }
+  } else {
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
+      float acc = 0.0f;
+      for (int32_t s = 0; s < n_src; ++s) acc += logits[s] * sources.p[s][row_off + j];
+      y[j] = acc;
+    }
   }
 }
 
@@ -3371,9 +3418,10 @@ class VellumHipEngine final : public VellumHipBackend {
           static_cast<int32_t*>(dev_scratch_.topk_ids.dev_ptr),
           static_cast<float*>(dev_scratch_.topk_weights.dev_ptr),
           M, arch_.route_scale);
-      const bool use_moe_wmma64 = (M >= 64 && (D % 32) == 0 && (arch_.inter % 32) == 0);
-      const bool use_moe_wmma16 = (!use_moe_wmma64 && M >= 16 && (D % 32) == 0 && (arch_.inter % 32) == 0);
-      const int32_t moe_tile_rows = use_moe_wmma64 ? 64 : 16;
+      const bool use_moe_wmma128 = (M >= 1024 && (D % 32) == 0 && (arch_.inter % 32) == 0);
+      const bool use_moe_wmma64 = (!use_moe_wmma128 && M >= 64 && (D % 32) == 0 && (arch_.inter % 32) == 0);
+      const bool use_moe_wmma16 = (!use_moe_wmma128 && !use_moe_wmma64 && M >= 16 && (D % 32) == 0 && (arch_.inter % 32) == 0);
+      const int32_t moe_tile_rows = use_moe_wmma128 ? 128 : (use_moe_wmma64 ? 64 : 16);
       // Exact pigeonhole upper bound on non-empty tiles across n_experts:
       // at most 1 partial tail tile per expert + floor((M * top_k) / tile_rows) full tiles.
       const int32_t max_tickets = std::max(
@@ -3391,12 +3439,56 @@ class VellumHipEngine final : public VellumHipBackend {
 
       prof_end(PB_ROUTER_TKT);
       prof_begin();
-      const bool use_moe_wmma = use_moe_wmma64 || use_moe_wmma16;
+      const bool use_moe_wmma = use_moe_wmma128 || use_moe_wmma64 || use_moe_wmma16;
       {
         const dim3 w13_grid(static_cast<uint32_t>(use_moe_wmma ? ((arch_.inter + 63) / 64)
                                                                : ((arch_.inter + 3) / 4)),
                             static_cast<uint32_t>(max_tickets));
-        if (use_moe_wmma64) {
+        if (use_moe_wmma128) {
+          if (dl.gu_fmt == VellumQuantFormat::IQ2_S) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w13_situ_wmma128<
+                                static_cast<uint32_t>(VellumQuantFormat::IQ2_S)>),
+                w13_grid, dim3(256), 0, hip_stream_,
+                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm,
+                static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
+                static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
+                static_cast<float*>(dev_scratch_.moe_mid.dev_ptr),
+                D, arch_.inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta,
+                /*interleaved_gu=*/false);
+          } else if (dl.gu_fmt == VellumQuantFormat::IQ3_S) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w13_situ_wmma128<
+                                static_cast<uint32_t>(VellumQuantFormat::IQ3_S)>),
+                w13_grid, dim3(256), 0, hip_stream_,
+                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm,
+                static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
+                static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
+                static_cast<float*>(dev_scratch_.moe_mid.dev_ptr),
+                D, arch_.inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta,
+                /*interleaved_gu=*/false);
+          } else {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w13_situ_wmma128<
+                                static_cast<uint32_t>(VellumQuantFormat::MXFP4)>),
+                w13_grid, dim3(256), 0, hip_stream_,
+                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm,
+                static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
+                static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
+                static_cast<float*>(dev_scratch_.moe_mid.dev_ptr),
+                D, arch_.inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta,
+                /*interleaved_gu=*/false);
+          }
+        } else if (use_moe_wmma64) {
           if (dl.gu_fmt == VellumQuantFormat::IQ2_S) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w13_situ_wmma64<
@@ -3531,11 +3623,52 @@ class VellumHipEngine final : public VellumHipBackend {
       prof_end(PB_MOE_W13);
       prof_begin();
       {
-        const dim3 w2_grid(static_cast<uint32_t>(use_moe_wmma64
+        const dim3 w2_grid(static_cast<uint32_t>((use_moe_wmma128 || use_moe_wmma64)
                                                      ? ((D + 127) / 128)
                                                      : (use_moe_wmma ? ((D + 63) / 64) : ((D + 3) / 4))),
                            static_cast<uint32_t>(max_tickets));
-        if (use_moe_wmma64) {
+        if (use_moe_wmma128) {
+          if (dl.dn_fmt == VellumQuantFormat::IQ2_S) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w2_wmma128x128<
+                                static_cast<uint32_t>(VellumQuantFormat::IQ2_S)>),
+                w2_grid, dim3(256), 0, hip_stream_,
+                static_cast<const uint8_t*>(dl.dn_exps.dev_ptr), dl.dn_expert_stride,
+                static_cast<const float*>(dev_scratch_.moe_mid.dev_ptr),
+                static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
+                static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
+                static_cast<float*>(dev_scratch_.moe_slot_out.dev_ptr),
+                D, arch_.inter, arch_.stored_down_inter);
+          } else if (dl.dn_fmt == VellumQuantFormat::IQ3_S) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w2_wmma128x128<
+                                static_cast<uint32_t>(VellumQuantFormat::IQ3_S)>),
+                w2_grid, dim3(256), 0, hip_stream_,
+                static_cast<const uint8_t*>(dl.dn_exps.dev_ptr), dl.dn_expert_stride,
+                static_cast<const float*>(dev_scratch_.moe_mid.dev_ptr),
+                static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
+                static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
+                static_cast<float*>(dev_scratch_.moe_slot_out.dev_ptr),
+                D, arch_.inter, arch_.stored_down_inter);
+          } else {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w2_wmma128x128<
+                                static_cast<uint32_t>(VellumQuantFormat::MXFP4)>),
+                w2_grid, dim3(256), 0, hip_stream_,
+                static_cast<const uint8_t*>(dl.dn_exps.dev_ptr), dl.dn_expert_stride,
+                static_cast<const float*>(dev_scratch_.moe_mid.dev_ptr),
+                static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
+                static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
+                static_cast<float*>(dev_scratch_.moe_slot_out.dev_ptr),
+                D, arch_.inter, arch_.stored_down_inter);
+          }
+        } else if (use_moe_wmma64) {
           if (dl.dn_fmt == VellumQuantFormat::IQ2_S) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w2_wmma64x128<
@@ -3660,9 +3793,11 @@ class VellumHipEngine final : public VellumHipBackend {
       }
       prof_end(PB_MOE_W2);
       prof_begin();
+      const uint32_t mred_bx = static_cast<uint32_t>(((D & 3) == 0) ? (((D >> 2) + 255) / 256)
+                                                                    : ((D + 255) / 256));
       hipLaunchKernelGGL(
           hip_gemm_moe::hip_kernels::k_vellum_moe_weighted_reduce,
-          dim3(static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M)),
+          dim3(mred_bx, static_cast<uint32_t>(M)),
           dim3(256), 0, hip_stream_,
           static_cast<const float*>(dev_scratch_.moe_slot_out.dev_ptr),
           static_cast<const float*>(dev_scratch_.topk_weights.dev_ptr),
