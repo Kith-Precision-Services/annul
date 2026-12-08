@@ -853,6 +853,7 @@ __global__ void __launch_bounds__(256) k_vellum_bf16_wmma_gemm_128x128(
         acc[im][0] = wmma_bf16_16x16x16(fa, fb0, acc[im][0]);
         acc[im][1] = wmma_bf16_16x16x16(fa, fb1, acc[im][1]);
       }
+      __builtin_amdgcn_sched_barrier(0);
     }
     __syncthreads();
   }
@@ -874,6 +875,232 @@ __global__ void __launch_bounds__(256) k_vellum_bf16_wmma_gemm_128x128(
           }
         }
       }
+    }
+  }
+}
+
+// 4A4. Fused Multi-Slab 128x128 Wave32 BF16 WMMA Prefill GEMM with L2-Resident 2D Super-Tiling.
+// Runs up to 6 projections sharing one X_bf16 (e.g., Q + Gate + Rel + Sink + K + V) in ONE AQL
+// launch! Uses kGroupN=28 (~16.1 MB of W <= 32 MB L2/MALL) with n_tile varying fastest per m_tile:
+// every W tile stays 100% resident in L2 (read 1.0x!) while each m_tile of X is reused 28x in L2!
+// Grid: (n_m_tiles * min(28, total_n_tiles), ceil(total_n_tiles / 28), 1), Block: 256.
+// slabs.off[s] = cumulative 128-col N-tile count; slabs.n[s] = slab output columns.
+__global__ void __launch_bounds__(256) k_vellum_bf16_wmma_gemm_128x128_fused6(
+    FusedGemvSlabs6 slabs,
+    const uint16_t* __restrict__ X_bf16,
+    int32_t M,
+    int32_t K,
+    int32_t n_slabs) {
+  constexpr int32_t kBm = 128;
+  constexpr int32_t kBn = 128;
+  constexpr int32_t kBk = 32;
+  constexpr int32_t kGroupN = 28;
+
+  const int32_t n_m_tiles = (M + kBm - 1) / kBm;
+  const int32_t total_n_tiles = slabs.off[n_slabs];
+  const int32_t gn_start = static_cast<int32_t>(blockIdx.y) * kGroupN;
+  const int32_t gn_rem = total_n_tiles - gn_start;
+  const int32_t gn_len = (gn_rem < kGroupN) ? gn_rem : kGroupN;
+  const int32_t lin = static_cast<int32_t>(blockIdx.x);
+  if (gn_len <= 0 || lin >= n_m_tiles * gn_len) return;
+
+  // n_tile varies fastest inside each m_tile so each 576 KB X-tile is reused gn_len times in L2,
+  // while the gn_len <= 28 W-tiles (~16.1 MB) stay 100% resident in the 32 MB L2 across all M!
+  const int32_t m_tile = lin / gn_len;
+  const int32_t g_n_tile = gn_start + (lin - m_tile * gn_len);
+
+  int32_t si = 0;
+#pragma unroll
+  for (int32_t s = 0; s < 6; ++s) {
+    if (s < n_slabs && g_n_tile >= slabs.off[s]) si = s;
+  }
+  const uint16_t* __restrict__ W_bf16 = slabs.w[si];
+  float* __restrict__ Y = slabs.y[si];
+  const int32_t N = slabs.n[si];
+  const int32_t tile_n = (g_n_tile - slabs.off[si]) * kBn;
+  const int32_t tile_m = m_tile * kBm;
+
+  __shared__ alignas(16) uint16_t sX[kBm][kBk + 8];
+  __shared__ alignas(16) uint16_t sW[kBn][kBk + 8];
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t wm = (wave >> 2) * 64;   // 0 or 64 (4x16 along M)
+  const int32_t wn = (wave & 3) * 32;    // 0, 32, 64, 96 (2x16 along N)
+
+  f32_vec8_t acc[4][2]{};
+#pragma unroll
+  for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) acc[im][in][i] = 0.0f;
+    }
+  }
+
+  const int32_t ld_r0 = tid >> 2;        // 0..63
+  const int32_t ld_c = (tid & 3) << 3;   // 0, 8, 16, 24
+  const int32_t row_in_16 = lane & 15;
+  const int32_t gm0 = tile_m + ld_r0;
+  const int32_t gm1 = tile_m + ld_r0 + 64;
+  const int32_t gn0 = tile_n + ld_r0;
+  const int32_t gn1 = tile_n + ld_r0 + 64;
+  const uint16_t* x_r0 = (gm0 < M) ? (X_bf16 + static_cast<size_t>(gm0) * static_cast<size_t>(K) + ld_c) : nullptr;
+  const uint16_t* x_r1 = (gm1 < M) ? (X_bf16 + static_cast<size_t>(gm1) * static_cast<size_t>(K) + ld_c) : nullptr;
+  const uint16_t* w_r0 = (gn0 < N) ? (W_bf16 + static_cast<size_t>(gn0) * static_cast<size_t>(K) + ld_c) : nullptr;
+  const uint16_t* w_r1 = (gn1 < N) ? (W_bf16 + static_cast<size_t>(gn1) * static_cast<size_t>(K) + ld_c) : nullptr;
+
+  auto prefetch_tile = [&](int32_t k_base, uint4& px0, uint4& px1, uint4& pw0, uint4& pw1) __attribute__((always_inline)) {
+    const bool k_ok = (k_base + ld_c + 8 <= K);
+    px0 = (x_r0 && k_ok) ? *reinterpret_cast<const uint4*>(x_r0 + k_base) : make_uint4(0u, 0u, 0u, 0u);
+    px1 = (x_r1 && k_ok) ? *reinterpret_cast<const uint4*>(x_r1 + k_base) : make_uint4(0u, 0u, 0u, 0u);
+    pw0 = (w_r0 && k_ok) ? *reinterpret_cast<const uint4*>(w_r0 + k_base) : make_uint4(0u, 0u, 0u, 0u);
+    pw1 = (w_r1 && k_ok) ? *reinterpret_cast<const uint4*>(w_r1 + k_base) : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  uint4 px0{}, px1{}, pw0{}, pw1{};
+  if (0 < K) prefetch_tile(0, px0, px1, pw0, pw1);
+
+  for (int32_t k0 = 0; k0 < K; k0 += kBk) {
+    *reinterpret_cast<uint4*>(&sX[ld_r0][ld_c]) = px0;
+    *reinterpret_cast<uint4*>(&sX[ld_r0 + 64][ld_c]) = px1;
+    *reinterpret_cast<uint4*>(&sW[ld_r0][ld_c]) = pw0;
+    *reinterpret_cast<uint4*>(&sW[ld_r0 + 64][ld_c]) = pw1;
+    __syncthreads();
+
+    if (k0 + kBk < K) prefetch_tile(k0 + kBk, px0, px1, pw0, pw1);
+
+#pragma unroll
+    for (int32_t ks = 0; ks < kBk; ks += 16) {
+      const bf16_vec16_t fb0 = ld_bf16_frag16(&sW[wn + row_in_16][ks]);
+      const bf16_vec16_t fb1 = ld_bf16_frag16(&sW[wn + 16 + row_in_16][ks]);
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+        const bf16_vec16_t fa = ld_bf16_frag16(&sX[wm + im * 16 + row_in_16][ks]);
+        acc[im][0] = wmma_bf16_16x16x16(fa, fb0, acc[im][0]);
+        acc[im][1] = wmma_bf16_16x16x16(fa, fb1, acc[im][1]);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    __syncthreads();
+  }
+
+  const int32_t col = lane & 15;
+  const int32_t half_off = lane >> 4;
+#pragma unroll
+  for (int32_t in = 0; in < 2; ++in) {
+    const int32_t gn = tile_n + wn + in * 16 + col;
+    if (gn < N) {
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t gm = tile_m + wm + im * 16 + i * 2 + half_off;
+          if (gm < M) {
+            Y[static_cast<size_t>(gm) * static_cast<size_t>(N) + gn] = acc[im][in][i];
+          }
+        }
+      }
+    }
+  }
+}
+
+// 4A5. Low-M (M=16..127) Fused Multi-Slab 32x128 Wave32 BF16 WMMA GEMM (256 threads = 8 warps, 12.5 KB LDS).
+// Eliminates the M=16..31 C6/C8 verify cliff! All 8 warps map 1x8 along N (each computes 32x16 = 2 WMMAs)
+// so 100% of warps stay busy at M=16..32 while reading W once and sharing X across up to 6 slabs!
+// Grid: (total_n_tiles, ceil(M / 32), 1), Block: 256. Requires (K & 7) == 0.
+__global__ void __launch_bounds__(256) k_vellum_bf16_wmma_gemm_32x128_fused6(
+    FusedGemvSlabs6 slabs,
+    const uint16_t* __restrict__ X_bf16,
+    const float* __restrict__ single_bias,  // optional bias when n_slabs == 1 (e.g., router)
+    int32_t M,
+    int32_t K,
+    int32_t n_slabs) {
+  constexpr int32_t kBm = 32;
+  constexpr int32_t kBn = 128;
+  constexpr int32_t kBk = 32;
+
+  const int32_t g_n_tile = static_cast<int32_t>(blockIdx.x);
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * kBm;
+  if (g_n_tile >= slabs.off[n_slabs] || tile_m >= M) return;
+
+  int32_t si = 0;
+#pragma unroll
+  for (int32_t s = 0; s < 6; ++s) {
+    if (s < n_slabs && g_n_tile >= slabs.off[s]) si = s;
+  }
+  const uint16_t* __restrict__ W_bf16 = slabs.w[si];
+  float* __restrict__ Y = slabs.y[si];
+  const int32_t N = slabs.n[si];
+  const int32_t tile_n = (g_n_tile - slabs.off[si]) * kBn;
+
+  __shared__ alignas(16) uint16_t sX[kBm][kBk + 8];   //  2,560 B
+  __shared__ alignas(16) uint16_t sW[kBn][kBk + 8];   // 10,240 B (total 12.5 KB -> high occupancy!)
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t wn = wave * 16;          // 0, 16, 32, ..., 112 (all 8 warps along N!)
+  const int32_t row_in_16 = lane & 15;
+
+  f32_vec8_t acc0{};
+  f32_vec8_t acc1{};
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    acc0[i] = 0.0f;
+    acc1[i] = 0.0f;
+  }
+
+  const int32_t ld_r0 = tid >> 2;        // 0..63
+  const int32_t ld_c = (tid & 3) << 3;   // 0, 8, 16, 24
+  const int32_t gm_x = tile_m + ld_r0;
+  const int32_t gn0 = tile_n + ld_r0;
+  const int32_t gn1 = tile_n + ld_r0 + 64;
+  const uint16_t* x_ptr = (tid < 128 && gm_x < M) ? (X_bf16 + static_cast<size_t>(gm_x) * static_cast<size_t>(K) + ld_c) : nullptr;
+  const uint16_t* w_r0 = (gn0 < N) ? (W_bf16 + static_cast<size_t>(gn0) * static_cast<size_t>(K) + ld_c) : nullptr;
+  const uint16_t* w_r1 = (gn1 < N) ? (W_bf16 + static_cast<size_t>(gn1) * static_cast<size_t>(K) + ld_c) : nullptr;
+
+  auto prefetch_tile = [&](int32_t k_base, uint4& px, uint4& pw0, uint4& pw1) __attribute__((always_inline)) {
+    const bool k_ok = (k_base + ld_c + 8 <= K);
+    px = (x_ptr && k_ok) ? *reinterpret_cast<const uint4*>(x_ptr + k_base) : make_uint4(0u, 0u, 0u, 0u);
+    pw0 = (w_r0 && k_ok) ? *reinterpret_cast<const uint4*>(w_r0 + k_base) : make_uint4(0u, 0u, 0u, 0u);
+    pw1 = (w_r1 && k_ok) ? *reinterpret_cast<const uint4*>(w_r1 + k_base) : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  uint4 px{}, pw0{}, pw1{};
+  if (0 < K) prefetch_tile(0, px, pw0, pw1);
+
+  for (int32_t k0 = 0; k0 < K; k0 += kBk) {
+    if (tid < 128) *reinterpret_cast<uint4*>(&sX[ld_r0][ld_c]) = px;
+    *reinterpret_cast<uint4*>(&sW[ld_r0][ld_c]) = pw0;
+    *reinterpret_cast<uint4*>(&sW[ld_r0 + 64][ld_c]) = pw1;
+    __syncthreads();
+
+    if (k0 + kBk < K) prefetch_tile(k0 + kBk, px, pw0, pw1);
+
+#pragma unroll
+    for (int32_t ks = 0; ks < kBk; ks += 16) {
+      const bf16_vec16_t fb = ld_bf16_frag16(&sW[wn + row_in_16][ks]);
+      const bf16_vec16_t fa0 = ld_bf16_frag16(&sX[row_in_16][ks]);
+      const bf16_vec16_t fa1 = ld_bf16_frag16(&sX[16 + row_in_16][ks]);
+      acc0 = wmma_bf16_16x16x16(fa0, fb, acc0);
+      acc1 = wmma_bf16_16x16x16(fa1, fb, acc1);
+    }
+    __syncthreads();
+  }
+
+  const int32_t col = lane & 15;
+  const int32_t half_off = lane >> 4;
+  const int32_t gn = tile_n + wn + col;
+  if (gn < N) {
+    const float b_val = (n_slabs == 1 && single_bias) ? single_bias[gn] : 0.0f;
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const int32_t gm0 = tile_m + i * 2 + half_off;
+      const int32_t gm1 = gm0 + 16;
+      if (gm0 < M) Y[static_cast<size_t>(gm0) * static_cast<size_t>(N) + gn] = acc0[i] + b_val;
+      if (gm1 < M) Y[static_cast<size_t>(gm1) * static_cast<size_t>(N) + gn] = acc1[i] + b_val;
     }
   }
 }
@@ -1918,8 +2145,9 @@ __device__ __forceinline__ uint32_t dev_pack_bf16_pair(float a, float b) noexcep
          (static_cast<uint32_t>(dev_f32_to_bf16(b)) << 16u);
 }
 
-// Track A RDNA3.5 ISA fast finite BF16 RNE pair pack: zero NaN branch + 1x v_perm_b32!
-// Only for guaranteed-finite quant-dequantized weights (scale * small integer lattice byte).
+// Track A RDNA3.5 ISA fast finite BF16 pair pack + dual-sign XOR:
+// Packs 2 positive magnitudes with +0x8000u round + 1x v_perm_b32, then flips both BF16 sign bits
+// in one packed XOR (eliminates 56 VALU instructions per 16 weights vs per-element RNE + sign!).
 __device__ __forceinline__ uint32_t dev_pack_bf16_pair_finite(float a, float b) noexcept {
   uint32_t ua = __float_as_uint(a);
   uint32_t ub = __float_as_uint(b);
@@ -1932,22 +2160,32 @@ __device__ __forceinline__ uint32_t dev_pack_bf16_pair_finite(float a, float b) 
 #endif
 }
 
+__device__ __forceinline__ uint32_t dev_pack_bf16_pair_pos_sign(
+    float a, float b, uint32_t sign_mask) noexcept {
+  const uint32_t ua = __float_as_uint(a) + 0x8000u;
+  const uint32_t ub = __float_as_uint(b) + 0x8000u;
+#if defined(__HIP_DEVICE_COMPILE__)
+  return __builtin_amdgcn_perm(ub, ua, 0x07060302u) ^ sign_mask;
+#else
+  return ((ua >> 16u) | (ub & 0xffff0000u)) ^ sign_mask;
+#endif
+}
+
 // 4E-fast. 16-element half-sub-block BF16 decoders with 32-bit v_cvt_f32_ubyte0..3 +
-// v_perm_b32 finite BF16 pack + uint4 (ds_write_b128) stores!
-// Block-hoisted overloads accept preloaded (blk, d) to avoid 8x redundant FP16 scale reloads.
-__device__ __forceinline__ void dev_decode_iq2s_16_bf16_blk(
-    const uint8_t* __restrict__ blk,
+// v_perm_b32 packed-pair sign XOR + uint4 (ds_write_b128) stores!
+// Supports preloaded compact 2-VGPR quant words (for WMMA-overlapped software pipelining).
+__device__ __forceinline__ void dev_decode_iq2s_16_bf16_words(
+    uint32_t q_w0,  // qs2 | (sg2 << 16)
+    uint32_t q_w1,  // qh | (sc << 8)
     float d,
-    int32_t in_blk,
+    int32_t l0,
     const uint64_t* __restrict__ iq2s_cb,
     uint16_t* dst16) noexcept {
-  const int32_t ib = in_blk >> 5;
-  const int32_t l0 = (in_blk >> 3) & 2;
-  const uint8_t sc = blk[74 + ib];
+  const uint32_t sc = (q_w1 >> 8u) & 0xffu;
   const float db = d * (0.5f + static_cast<float>((l0 == 0) ? (sc & 0x0fu) : (sc >> 4u))) * 0.25f;
-  const uint32_t qh = blk[66 + ib];
-  const uint32_t qs2 = dev_ld_u16(blk + 2 + ib * 4 + l0);
-  const uint32_t sg2 = dev_ld_u16(blk + 34 + ib * 4 + l0);
+  const uint32_t qh = q_w1 & 0xffu;
+  const uint32_t qs2 = q_w0 & 0xffffu;
+  const uint32_t sg2 = q_w0 >> 16u;
 #pragma unroll
   for (int32_t sub = 0; sub < 2; ++sub) {
     const int32_t l = l0 + sub;
@@ -1957,16 +2195,46 @@ __device__ __forceinline__ void dev_decode_iq2s_16_bf16_blk(
     const uint32_t g0 = static_cast<uint32_t>(g);
     const uint32_t g1 = static_cast<uint32_t>(g >> 32u);
     const uint32_t sg = (sub == 0) ? (sg2 & 0xffu) : (sg2 >> 8u);
-    auto u8_to_f = [&](uint32_t word, int32_t b_idx, int32_t s_bit) -> float {
-      const float val = db * static_cast<float>((word >> (8 * b_idx)) & 0xffu);
-      return __uint_as_float(__float_as_uint(val) ^ (((sg >> s_bit) & 1u) << 31u));
+    auto u8_mag = [&](uint32_t word, int32_t b_idx) -> float {
+      return db * static_cast<float>((word >> (8 * b_idx)) & 0xffu);
     };
     *reinterpret_cast<uint4*>(dst16 + sub * 8) = make_uint4(
-        dev_pack_bf16_pair_finite(u8_to_f(g0, 0, 0), u8_to_f(g0, 1, 1)),
-        dev_pack_bf16_pair_finite(u8_to_f(g0, 2, 2), u8_to_f(g0, 3, 3)),
-        dev_pack_bf16_pair_finite(u8_to_f(g1, 0, 4), u8_to_f(g1, 1, 5)),
-        dev_pack_bf16_pair_finite(u8_to_f(g1, 2, 6), u8_to_f(g1, 3, 7)));
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g0, 0), u8_mag(g0, 1), ((sg & 1u) << 15u) | ((sg & 2u) << 30u)),
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g0, 2), u8_mag(g0, 3), ((sg & 4u) << 13u) | ((sg & 8u) << 28u)),
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g1, 0), u8_mag(g1, 1), ((sg & 16u) << 11u) | ((sg & 32u) << 26u)),
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g1, 2), u8_mag(g1, 3), ((sg & 64u) << 9u) | ((sg & 128u) << 24u)));
+    __builtin_amdgcn_sched_barrier(0);
   }
+}
+
+__device__ __forceinline__ void dev_prefetch_iq2s_16_words(
+    const uint8_t* __restrict__ blk,
+    int32_t in_blk,
+    uint32_t& q_w0,
+    uint32_t& q_w1) noexcept {
+  const int32_t ib = in_blk >> 5;
+  const int32_t l0 = (in_blk >> 3) & 2;
+  const uint32_t qs2 = dev_ld_u16(blk + 2 + ib * 4 + l0);
+  const uint32_t sg2 = dev_ld_u16(blk + 34 + ib * 4 + l0);
+  const uint32_t qh = blk[66 + ib];
+  const uint32_t sc = blk[74 + ib];
+  q_w0 = qs2 | (sg2 << 16u);
+  q_w1 = qh | (sc << 8u);
+}
+
+__device__ __forceinline__ void dev_decode_iq2s_16_bf16_blk(
+    const uint8_t* __restrict__ blk,
+    float d,
+    int32_t in_blk,
+    const uint64_t* __restrict__ iq2s_cb,
+    uint16_t* dst16) noexcept {
+  uint32_t q_w0, q_w1;
+  dev_prefetch_iq2s_16_words(blk, in_blk, q_w0, q_w1);
+  dev_decode_iq2s_16_bf16_words(q_w0, q_w1, d, (in_blk >> 3) & 2, iq2s_cb, dst16);
 }
 
 __device__ __forceinline__ void dev_decode_iq2s_16_bf16(
@@ -1979,39 +2247,69 @@ __device__ __forceinline__ void dev_decode_iq2s_16_bf16(
   dev_decode_iq2s_16_bf16_blk(blk, d, col & 255, iq2s_cb, dst16);
 }
 
+__device__ __forceinline__ void dev_decode_iq3s_16_bf16_words(
+    uint32_t q_w0,  // qpair0 | (qpair1 << 16)
+    uint32_t q_w1,  // sg2 | (qh << 16) | (sb << 24)
+    float d,
+    int32_t ib,
+    int32_t l0,
+    const uint32_t* __restrict__ iq3s_cb,
+    uint16_t* dst16) noexcept {
+  const uint32_t sb = q_w1 >> 24u;
+  const uint32_t nib = (ib & 1) ? (sb >> 4u) : (sb & 0x0fu);
+  const float db = d * static_cast<float>(1u + 2u * nib);
+  const uint32_t qh = (q_w1 >> 16u) & 0xffu;
+  const uint32_t sg2 = q_w1 & 0xffffu;
+#pragma unroll
+  for (int32_t sub = 0; sub < 2; ++sub) {
+    const int32_t l = l0 + sub;
+    const uint32_t qpair = (sub == 0) ? (q_w0 & 0xffffu) : (q_w0 >> 16u);
+    const uint32_t idx1 = (qpair & 0xffu) | ((qh << (8 - 2 * l)) & 0x100u);
+    const uint32_t idx2 = (qpair >> 8u) | ((qh << (7 - 2 * l)) & 0x100u);
+    const uint32_t g1 = iq3s_cb[idx1];
+    const uint32_t g2 = iq3s_cb[idx2];
+    const uint32_t sg = (sub == 0) ? (sg2 & 0xffu) : (sg2 >> 8u);
+    auto u8_mag = [&](uint32_t word, int32_t b_idx) -> float {
+      return db * static_cast<float>((word >> (8 * b_idx)) & 0xffu);
+    };
+    *reinterpret_cast<uint4*>(dst16 + sub * 8) = make_uint4(
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g1, 0), u8_mag(g1, 1), ((sg & 1u) << 15u) | ((sg & 2u) << 30u)),
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g1, 2), u8_mag(g1, 3), ((sg & 4u) << 13u) | ((sg & 8u) << 28u)),
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g2, 0), u8_mag(g2, 1), ((sg & 16u) << 11u) | ((sg & 32u) << 26u)),
+        dev_pack_bf16_pair_pos_sign(
+            u8_mag(g2, 2), u8_mag(g2, 3), ((sg & 64u) << 9u) | ((sg & 128u) << 24u)));
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+__device__ __forceinline__ void dev_prefetch_iq3s_16_words(
+    const uint8_t* __restrict__ blk,
+    int32_t in_blk,
+    uint32_t& q_w0,
+    uint32_t& q_w1) noexcept {
+  const int32_t ib = in_blk >> 5;
+  const int32_t l0 = (in_blk >> 3) & 2;
+  const uint32_t qp0 = dev_ld_u16(blk + 2 + ib * 8 + 2 * l0);
+  const uint32_t qp1 = dev_ld_u16(blk + 2 + ib * 8 + 2 * l0 + 2);
+  const uint32_t sg2 = dev_ld_u16(blk + 74 + ib * 4 + l0);
+  const uint32_t qh = blk[66 + ib];
+  const uint32_t sb = blk[106 + (ib >> 1)];
+  q_w0 = qp0 | (qp1 << 16u);
+  q_w1 = sg2 | (qh << 16u) | (sb << 24u);
+}
+
 __device__ __forceinline__ void dev_decode_iq3s_16_bf16_blk(
     const uint8_t* __restrict__ blk,
     float d,
     int32_t in_blk,
     const uint32_t* __restrict__ iq3s_cb,
     uint16_t* dst16) noexcept {
-  const int32_t ib = in_blk >> 5;
-  const int32_t l0 = (in_blk >> 3) & 2;
-  const uint8_t sb = blk[106 + (ib >> 1)];
-  const uint32_t nib = (ib & 1) ? static_cast<uint32_t>(sb >> 4u)
-                                : static_cast<uint32_t>(sb & 0x0fu);
-  const float db = d * static_cast<float>(1u + 2u * nib);
-  const uint32_t qh = blk[66 + ib];
-  const uint32_t sg2 = dev_ld_u16(blk + 74 + ib * 4 + l0);
-#pragma unroll
-  for (int32_t sub = 0; sub < 2; ++sub) {
-    const int32_t l = l0 + sub;
-    const uint32_t qpair = dev_ld_u16(blk + 2 + ib * 8 + 2 * l);
-    const uint32_t idx1 = (qpair & 0xffu) | ((qh << (8 - 2 * l)) & 0x100u);
-    const uint32_t idx2 = (qpair >> 8u) | ((qh << (7 - 2 * l)) & 0x100u);
-    const uint32_t g1 = iq3s_cb[idx1];
-    const uint32_t g2 = iq3s_cb[idx2];
-    const uint32_t sg = (sub == 0) ? (sg2 & 0xffu) : (sg2 >> 8u);
-    auto u8_to_f = [&](uint32_t word, int32_t b_idx, int32_t s_bit) -> float {
-      const float val = db * static_cast<float>((word >> (8 * b_idx)) & 0xffu);
-      return __uint_as_float(__float_as_uint(val) ^ (((sg >> s_bit) & 1u) << 31u));
-    };
-    *reinterpret_cast<uint4*>(dst16 + sub * 8) = make_uint4(
-        dev_pack_bf16_pair_finite(u8_to_f(g1, 0, 0), u8_to_f(g1, 1, 1)),
-        dev_pack_bf16_pair_finite(u8_to_f(g1, 2, 2), u8_to_f(g1, 3, 3)),
-        dev_pack_bf16_pair_finite(u8_to_f(g2, 0, 4), u8_to_f(g2, 1, 5)),
-        dev_pack_bf16_pair_finite(u8_to_f(g2, 2, 6), u8_to_f(g2, 3, 7)));
-  }
+  uint32_t q_w0, q_w1;
+  dev_prefetch_iq3s_16_words(blk, in_blk, q_w0, q_w1);
+  dev_decode_iq3s_16_bf16_words(q_w0, q_w1, d, in_blk >> 5, (in_blk >> 3) & 2, iq3s_cb, dst16);
 }
 
 __device__ __forceinline__ void dev_decode_iq3s_16_bf16(
@@ -2547,26 +2845,46 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128(
   uint16_t* w_lds_dst = is_up ? &sWu[w_r][w_c] : &sWg[w_r][w_c];
   const int32_t row_in_16 = lane & 15;
 
+  // Software-pipelined prefetch: overlap next k0+32 X_bf16 (uint4 x 2) and compact 2-VGPR
+  // quant-byte loads with all 16 WMMAs of the current k0 slice!
+  auto prefetch_w_words = [&](int32_t k_cur, const uint8_t*& blk_ptr, float& d_val,
+                              uint32_t& w0, uint32_t& w1) __attribute__((always_inline)) {
+    if (!blk_ptr) return;
+    if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ2_S)) {
+      if ((k_cur & 255) == 0) {
+        if (k_cur > 0) blk_ptr += quant::kIq2SBlockBytes;
+        d_val = dev_f16_to_f32(dev_ld_u16(blk_ptr));
+      }
+      dev_prefetch_iq2s_16_words(blk_ptr, (k_cur & 255) + w_c, w0, w1);
+    } else if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ3_S)) {
+      if ((k_cur & 255) == 0) {
+        if (k_cur > 0) blk_ptr += quant::kIq3SBlockBytes;
+        d_val = dev_f16_to_f32(dev_ld_u16(blk_ptr));
+      }
+      dev_prefetch_iq3s_16_words(blk_ptr, (k_cur & 255) + w_c, w0, w1);
+    }
+  };
+
   float cur_d = 0.0f;
+  uint32_t pf_w0 = 0u, pf_w1 = 0u;
+  uint4 pf_x0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 pf_x1 = make_uint4(0u, 0u, 0u, 0u);
+  const int32_t l0_const = (w_c >> 3) & 2;
+  if (0 < D) {
+    if (x_ptr0) pf_x0 = *reinterpret_cast<const uint4*>(x_ptr0 + x_c);
+    if (x_ptr1) pf_x1 = *reinterpret_cast<const uint4*>(x_ptr1 + x_c);
+    prefetch_w_words(0, cur_blk, cur_d, pf_w0, pf_w1);
+  }
+
   for (int32_t k0 = 0; k0 < D; k0 += 32) {
-    *reinterpret_cast<uint4*>(&sX[x_r0][x_c]) =
-        x_ptr0 ? *reinterpret_cast<const uint4*>(x_ptr0 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(&sX[x_r0 + 64][x_c]) =
-        x_ptr1 ? *reinterpret_cast<const uint4*>(x_ptr1 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(&sX[x_r0][x_c]) = pf_x0;
+    *reinterpret_cast<uint4*>(&sX[x_r0 + 64][x_c]) = pf_x1;
 
     if (cur_blk) {
       if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ2_S)) {
-        if ((k0 & 255) == 0) {
-          if (k0 > 0) cur_blk += quant::kIq2SBlockBytes;
-          cur_d = dev_f16_to_f32(dev_ld_u16(cur_blk));
-        }
-        dev_decode_iq2s_16_bf16_blk(cur_blk, cur_d, (k0 & 255) + w_c, s_cb2, w_lds_dst);
+        dev_decode_iq2s_16_bf16_words(pf_w0, pf_w1, cur_d, l0_const, s_cb2, w_lds_dst);
       } else if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ3_S)) {
-        if ((k0 & 255) == 0) {
-          if (k0 > 0) cur_blk += quant::kIq3SBlockBytes;
-          cur_d = dev_f16_to_f32(dev_ld_u16(cur_blk));
-        }
-        dev_decode_iq3s_16_bf16_blk(cur_blk, cur_d, (k0 & 255) + w_c, s_cb3, w_lds_dst);
+        dev_decode_iq3s_16_bf16_words(pf_w0, pf_w1, cur_d, (k0 & 255) >> 5, l0_const, s_cb3, w_lds_dst);
       } else {
         dev_decode_mxfp4_16_bf16(cur_blk, k0 + w_c, w_lds_dst);
       }
@@ -2575,6 +2893,12 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128(
       *reinterpret_cast<uint4*>(w_lds_dst + 8) = make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
+
+    if (k0 + 32 < D) {
+      if (x_ptr0) pf_x0 = *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 32 + x_c);
+      if (x_ptr1) pf_x1 = *reinterpret_cast<const uint4*>(x_ptr1 + k0 + 32 + x_c);
+      prefetch_w_words(k0 + 32, cur_blk, cur_d, pf_w0, pf_w1);
+    }
 
 #pragma unroll
     for (int32_t ks = 0; ks < 32; ks += 16) {
@@ -2592,6 +2916,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128(
       acc_u[0][1] = wmma_bf16_16x16x16(fa0, fu1, acc_u[0][1]);
       acc_u[1][0] = wmma_bf16_16x16x16(fa1, fu0, acc_u[1][0]);
       acc_u[1][1] = wmma_bf16_16x16x16(fa1, fu1, acc_u[1][1]);
+      __builtin_amdgcn_sched_barrier(0);
     }
     __syncthreads();
   }
@@ -2686,26 +3011,46 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128(
   const uint8_t* cur_blk = w_valid ? (exp_ptr + static_cast<size_t>(gr) * row_bytes) : nullptr;
   const int32_t row_in_16 = lane & 15;
 
+  // Software-pipelined prefetch: overlap next k0+32 mid_in_bf16 (uint4 x 2) and compact 2-VGPR
+  // quant-byte loads with all 16 WMMAs of the current k0 slice!
+  auto prefetch_w_words = [&](int32_t k_cur, const uint8_t*& blk_ptr, float& d_val,
+                              uint32_t& w0, uint32_t& w1) __attribute__((always_inline)) {
+    if (!blk_ptr) return;
+    if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ2_S)) {
+      if ((k_cur & 255) == 0) {
+        if (k_cur > 0) blk_ptr += quant::kIq2SBlockBytes;
+        d_val = dev_f16_to_f32(dev_ld_u16(blk_ptr));
+      }
+      dev_prefetch_iq2s_16_words(blk_ptr, (k_cur & 255) + w_c, w0, w1);
+    } else if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ3_S)) {
+      if ((k_cur & 255) == 0) {
+        if (k_cur > 0) blk_ptr += quant::kIq3SBlockBytes;
+        d_val = dev_f16_to_f32(dev_ld_u16(blk_ptr));
+      }
+      dev_prefetch_iq3s_16_words(blk_ptr, (k_cur & 255) + w_c, w0, w1);
+    }
+  };
+
   float cur_d = 0.0f;
+  uint32_t pf_w0 = 0u, pf_w1 = 0u;
+  uint4 pf_x0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 pf_x1 = make_uint4(0u, 0u, 0u, 0u);
+  const int32_t l0_const = (w_c >> 3) & 2;
+  if (0 < logical_inter) {
+    if (x_ptr0) pf_x0 = *reinterpret_cast<const uint4*>(x_ptr0 + x_c);
+    if (x_ptr1) pf_x1 = *reinterpret_cast<const uint4*>(x_ptr1 + x_c);
+    prefetch_w_words(0, cur_blk, cur_d, pf_w0, pf_w1);
+  }
+
   for (int32_t k0 = 0; k0 < logical_inter; k0 += 32) {
-    *reinterpret_cast<uint4*>(&sX[x_r0][x_c]) =
-        x_ptr0 ? *reinterpret_cast<const uint4*>(x_ptr0 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(&sX[x_r0 + 64][x_c]) =
-        x_ptr1 ? *reinterpret_cast<const uint4*>(x_ptr1 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(&sX[x_r0][x_c]) = pf_x0;
+    *reinterpret_cast<uint4*>(&sX[x_r0 + 64][x_c]) = pf_x1;
 
     if (cur_blk) {
       if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ2_S)) {
-        if ((k0 & 255) == 0) {
-          if (k0 > 0) cur_blk += quant::kIq2SBlockBytes;
-          cur_d = dev_f16_to_f32(dev_ld_u16(cur_blk));
-        }
-        dev_decode_iq2s_16_bf16_blk(cur_blk, cur_d, (k0 & 255) + w_c, s_cb2, &sW[w_r][w_c]);
+        dev_decode_iq2s_16_bf16_words(pf_w0, pf_w1, cur_d, l0_const, s_cb2, &sW[w_r][w_c]);
       } else if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ3_S)) {
-        if ((k0 & 255) == 0) {
-          if (k0 > 0) cur_blk += quant::kIq3SBlockBytes;
-          cur_d = dev_f16_to_f32(dev_ld_u16(cur_blk));
-        }
-        dev_decode_iq3s_16_bf16_blk(cur_blk, cur_d, (k0 & 255) + w_c, s_cb3, &sW[w_r][w_c]);
+        dev_decode_iq3s_16_bf16_words(pf_w0, pf_w1, cur_d, (k0 & 255) >> 5, l0_const, s_cb3, &sW[w_r][w_c]);
       } else {
         dev_decode_mxfp4_16_bf16(cur_blk, k0 + w_c, &sW[w_r][w_c]);
       }
@@ -2714,6 +3059,12 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128(
       *reinterpret_cast<uint4*>(&sW[w_r][w_c + 8]) = make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
+
+    if (k0 + 32 < logical_inter) {
+      if (x_ptr0) pf_x0 = *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 32 + x_c);
+      if (x_ptr1) pf_x1 = *reinterpret_cast<const uint4*>(x_ptr1 + k0 + 32 + x_c);
+      prefetch_w_words(k0 + 32, cur_blk, cur_d, pf_w0, pf_w1);
+    }
 
 #pragma unroll
     for (int32_t ks = 0; ks < 32; ks += 16) {
@@ -2725,6 +3076,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128(
         acc[im][0] = wmma_bf16_16x16x16(fa, fb0, acc[im][0]);
         acc[im][1] = wmma_bf16_16x16x16(fa, fb1, acc[im][1]);
       }
+      __builtin_amdgcn_sched_barrier(0);
     }
     __syncthreads();
   }

@@ -1638,19 +1638,19 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
       float s[32];
       _Float16 p[32];
     };
-    uint32_t pad[4];  // 144 B = 36 banks -> 0 bank conflict on ds_load_b128 for p[0..15]/[16..31]
+    float m;
+    float l;
+    float exp_old;
+    uint32_t pad_;  // 144 B = 36 banks -> 0-conflict ds_read_b128 + holds m/l/exp_old at ZERO extra LDS!
   };
 
-  // Total LDS = 19,200 B (18.75 KB) -> 3 blocks/CU (24 waves/CU = up to 12 waves/SIMD!).
-  __shared__ union {
-    alignas(16) _Float16 k[32][136];  // 8,704 B (K tile for QK^T)
-    alignas(8) _Float16 vt[128][36];  // 9,216 B (transposed V tile for P@V, 18 banks/row -> 0 conflict uint2)
-  } sKV;
-  __shared__ RowSP sSP[4][16];  // 9,216 B (QK^T cross-half scores -> in-place softmax P)
-  __shared__ float sM[4][16];   //   256 B
-  __shared__ float sL[4][16];   //   256 B
-  __shared__ float sExp[4][16]; //   256 B
-  __shared__ alignas(16) float sR[4][16][16];  // 4,096 B (inline kLog2E-scaled r_clipped -> zero 805MB d_rel_bias!)
+  // Total LDS = 8,704 + 10,240 + 9,216 + 4,096 = 32,256 B (31.5 KB <= 32 KB -> 2 WG/CU!).
+  // Separate sK + sVt[128][40] eliminates Barrier 4 (only 3 barriers/tile!) AND enables
+  // zero-bank-conflict 16-byte ds_read_b128 loads of V (halving LDS load instructions!).
+  __shared__ alignas(16) _Float16 sK[32][136];    //  8,704 B (K tile for QK^T)
+  __shared__ alignas(16) _Float16 sVt[128][40];   // 10,240 B (transposed V tile, 20 banks/row -> 0-conflict uint4!)
+  __shared__ RowSP sSP[4][16];                    //  9,216 B (QK^T -> P + m/l/exp_old in padding!)
+  __shared__ alignas(16) float sR[4][16][16];     //  4,096 B (inline kLog2E-scaled r_clipped)
 
   const int32_t gqa_group = n_q_heads / n_kv_heads;
   const int32_t kv_h = h / gqa_group;
@@ -1706,13 +1706,14 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
   if (dh == 1 && lane < 16) {
     if (lane < w_rows && sink_logits) {
       const int32_t r_abs = row_base + w_q + lane;
-      sM[qw][lane] = sink_logits[static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
-                                 static_cast<size_t>(h)] * kLog2E;
-      sL[qw][lane] = 1.0f;
+      sSP[qw][lane].m = sink_logits[static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
+                                    static_cast<size_t>(h)] * kLog2E;
+      sSP[qw][lane].l = 1.0f;
     } else {
-      sM[qw][lane] = -INFINITY;
-      sL[qw][lane] = 0.0f;
+      sSP[qw][lane].m = -INFINITY;
+      sSP[qw][lane].l = 0.0f;
     }
+    sSP[qw][lane].exp_old = 1.0f;
   }
 
   const bool inline_rel_bias = (rel_bias_preproj == nullptr && r_clipped != nullptr && rel_bias_w != nullptr);
@@ -1819,9 +1820,9 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
   for (int32_t kb = k_begin; kb < k_limit; kb += 32) {
     const int32_t kn = (k_limit - kb < 32) ? (k_limit - kb) : 32;
 
-    *reinterpret_cast<uint4*>(&sKV.k[ki0][kv_c]) = k_pf0;
-    *reinterpret_cast<uint4*>(&sKV.k[ki1][kv_c]) = k_pf1;
-    __syncthreads();  // Barrier 1: sKV.k ready
+    *reinterpret_cast<uint4*>(&sK[ki0][kv_c]) = k_pf0;
+    *reinterpret_cast<uint4*>(&sK[ki1][kv_c]) = k_pf1;
+    __syncthreads();  // Barrier 1: sK ready AND previous sVt & sSP.p dead!
 
     float8 c_frag0 = {0, 0, 0, 0, 0, 0, 0, 0};
     float8 c_frag1 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1832,13 +1833,13 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
       for (int32_t ks = 0; ks < 4; ++ks) {
         const int32_t k_off = d_base + ks * 16;
         half16 b_frag;
-        const uint4 b0lo = *reinterpret_cast<const uint4*>(&sKV.k[col][k_off]);
-        const uint4 b0hi = *reinterpret_cast<const uint4*>(&sKV.k[col][k_off + 8]);
+        const uint4 b0lo = *reinterpret_cast<const uint4*>(&sK[col][k_off]);
+        const uint4 b0hi = *reinterpret_cast<const uint4*>(&sK[col][k_off + 8]);
         __builtin_memcpy(&b_frag, &b0lo, 16);
         __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &b0hi, 16);
         c_frag0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ks], b_frag, c_frag0);
-        const uint4 b1lo = *reinterpret_cast<const uint4*>(&sKV.k[16 + col][k_off]);
-        const uint4 b1hi = *reinterpret_cast<const uint4*>(&sKV.k[16 + col][k_off + 8]);
+        const uint4 b1lo = *reinterpret_cast<const uint4*>(&sK[16 + col][k_off]);
+        const uint4 b1hi = *reinterpret_cast<const uint4*>(&sK[16 + col][k_off + 8]);
         __builtin_memcpy(&b_frag, &b1lo, 16);
         __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &b1hi, 16);
         c_frag1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ks], b_frag, c_frag1);
@@ -1863,7 +1864,7 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
         }
       }
     }
-    __syncthreads();  // Barrier 2: sSP cross-half scores ready AND sKV.k dead (free for sKV.vt!)
+    __syncthreads();  // Barrier 2: sSP cross-half scores ready AND sK dead (free for next kb!)
 
     // Issue V global loads right BEFORE softmax so global memory latency overlaps with softmax ALU!
     const uint4 v_lo =
@@ -1940,8 +1941,8 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
         tmax = fmaxf(tmax, __shfl_xor(tmax, 2, 16));
         tmax = fmaxf(tmax, __shfl_xor(tmax, 1, 16));
 
-        float m_old = sM[qw][r_local];
-        float l_old = sL[qw][r_local];
+        float m_old = sSP[qw][r_local].m;
+        float l_old = sSP[qw][r_local].l;
         float exp_old = 1.0f;
         if (tmax > m_old) {
           exp_old = isfinite(m_old) ? exp2f(m_old - tmax) : 0.0f;
@@ -1958,9 +1959,9 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
         tsum += __shfl_xor(tsum, 2, 16);
         tsum += __shfl_xor(tsum, 1, 16);
         if (col == 0) {
-          sM[qw][r_local] = m_old;
-          sL[qw][r_local] = l_old + tsum;
-          sExp[qw][r_local] = exp_old;
+          sSP[qw][r_local].m = m_old;
+          sSP[qw][r_local].l = l_old + tsum;
+          sSP[qw][r_local].exp_old = exp_old;
         }
         // Overwrite this warp's own row in-place (.s was fully consumed before shfl_xor above).
         sSP[qw][r_local].p[col] = static_cast<_Float16>(p0);
@@ -1980,7 +1981,7 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
       }
     }
 
-    // Store V transposed into sKV.vt[128][36] as 8 packed uint32_t (half2) writes (0 scratch!).
+    // Store V transposed into sVt[128][40] as 8 packed uint32_t (half2) writes (0 scratch!).
     {
       auto pack_lo = [](uint32_t a, uint32_t b) __attribute__((always_inline)) -> uint32_t {
         return (a & 0xFFFFu) | ((b & 0xFFFFu) << 16);
@@ -1988,16 +1989,16 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
       auto pack_hi = [](uint32_t a, uint32_t b) __attribute__((always_inline)) -> uint32_t {
         return (a >> 16) | (b & 0xFFFF0000u);
       };
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 0][ki0]) = pack_lo(v_lo.x, v_hi.x);
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 1][ki0]) = pack_hi(v_lo.x, v_hi.x);
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 2][ki0]) = pack_lo(v_lo.y, v_hi.y);
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 3][ki0]) = pack_hi(v_lo.y, v_hi.y);
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 4][ki0]) = pack_lo(v_lo.z, v_hi.z);
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 5][ki0]) = pack_hi(v_lo.z, v_hi.z);
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 6][ki0]) = pack_lo(v_lo.w, v_hi.w);
-      *reinterpret_cast<uint32_t*>(&sKV.vt[kv_c + 7][ki0]) = pack_hi(v_lo.w, v_hi.w);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 0][ki0]) = pack_lo(v_lo.x, v_hi.x);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 1][ki0]) = pack_hi(v_lo.x, v_hi.x);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 2][ki0]) = pack_lo(v_lo.y, v_hi.y);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 3][ki0]) = pack_hi(v_lo.y, v_hi.y);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 4][ki0]) = pack_lo(v_lo.z, v_hi.z);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 5][ki0]) = pack_hi(v_lo.z, v_hi.z);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 6][ki0]) = pack_lo(v_lo.w, v_hi.w);
+      *reinterpret_cast<uint32_t*>(&sVt[kv_c + 7][ki0]) = pack_hi(v_lo.w, v_hi.w);
     }
-    __syncthreads();  // Barrier 3: sSP.p, sExp, and sKV.vt ready
+    __syncthreads();  // Barrier 3: sSP.p, sExp, and sVt ready (sK already dead since Barrier 2!)
 
     // Issue NEXT K global loads right BEFORE P@V WMMAs so pool_k latency overlaps with P@V!
     __builtin_amdgcn_sched_barrier(0);
@@ -2011,12 +2012,12 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
       if (kv_off1 != 0xffffffffu) k_pf1 = *reinterpret_cast<const uint4*>(pool_k + kv_off1);
     }
 
-    // 4. Both D-halves rescale partner's 4 rows and run P0@V0 & P1@V1 via conflict-free uint2 loads!
+    // 4. Both D-halves rescale partner's 4 rows and run P0@V0 & P1@V1 via 0-conflict uint4 (ds_read_b128)!
     if (warp_active) {
       if (dh == 0) {
 #pragma unroll
         for (int32_t i = 4; i < 8; ++i) {
-          const float eo = sExp[qw][i * 2 + half_wave];
+          const float eo = sSP[qw][i * 2 + half_wave].exp_old;
           if (eo != 1.0f) {
 #pragma unroll
             for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= eo;
@@ -2025,7 +2026,7 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
       } else {
 #pragma unroll
         for (int32_t i = 0; i < 4; ++i) {
-          const float eo = sExp[qw][i * 2 + half_wave];
+          const float eo = sSP[qw][i * 2 + half_wave].exp_old;
           if (eo != 1.0f) {
 #pragma unroll
             for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= eo;
@@ -2042,14 +2043,10 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
         for (int32_t db = 0; db < 4; ++db) {
           half16 v_frag;
           const int32_t d_col = d_base + db * 16 + col;
-          const uint2 v0 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][0]);
-          const uint2 v1 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][4]);
-          const uint2 v2 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][8]);
-          const uint2 v3 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][12]);
-          __builtin_memcpy(&v_frag, &v0, 8);
-          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 8, &v1, 8);
-          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 16, &v2, 8);
-          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 24, &v3, 8);
+          const uint4 vlo = *reinterpret_cast<const uint4*>(&sVt[d_col][0]);
+          const uint4 vhi = *reinterpret_cast<const uint4*>(&sVt[d_col][8]);
+          __builtin_memcpy(&v_frag, &vlo, 16);
+          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 16, &vhi, 16);
           o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, v_frag, o_acc[db]);
           __builtin_amdgcn_sched_barrier(0);
         }
@@ -2064,20 +2061,16 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
         for (int32_t db = 0; db < 4; ++db) {
           half16 v_frag;
           const int32_t d_col = d_base + db * 16 + col;
-          const uint2 v0 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][16]);
-          const uint2 v1 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][20]);
-          const uint2 v2 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][24]);
-          const uint2 v3 = *reinterpret_cast<const uint2*>(&sKV.vt[d_col][28]);
-          __builtin_memcpy(&v_frag, &v0, 8);
-          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 8, &v1, 8);
-          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 16, &v2, 8);
-          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 24, &v3, 8);
+          const uint4 vlo = *reinterpret_cast<const uint4*>(&sVt[d_col][16]);
+          const uint4 vhi = *reinterpret_cast<const uint4*>(&sVt[d_col][24]);
+          __builtin_memcpy(&v_frag, &vlo, 16);
+          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 16, &vhi, 16);
           o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, v_frag, o_acc[db]);
           __builtin_amdgcn_sched_barrier(0);
         }
       }
     }
-    __syncthreads();  // Barrier 4: sKV.vt & sSP.p done before next kb
+    // NO Barrier 4 needed! sK was dead at Barrier 2, and sVt/sSP.p are protected by Barrier 1 of next kb!
   }
 
   // Final normalize + post-attention sigmoid gate store (both D-halves in parallel!).
@@ -2089,7 +2082,7 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
         const int32_t r_abs = row_base + w_q + r_local;
         const size_t qh_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
                                static_cast<size_t>(h)) * 128u;
-        const float lv = sL[qw][r_local];
+        const float lv = sSP[qw][r_local].l;
         const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
 #pragma unroll
         for (int32_t db = 0; db < 4; ++db) {
@@ -2110,6 +2103,7 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
     }
   }
 }
+
 
 #endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 
