@@ -62,6 +62,7 @@ inline constexpr size_t kMaxProposalSupport = 512u;
 inline constexpr size_t kPairedPrefixRows = 2048u;
 inline constexpr size_t kPairedPrefixHeaderWords = 8u;
 inline constexpr size_t kPairedPrefixWords = kPairedPrefixHeaderWords + 2u * kPairedPrefixRows;
+inline constexpr int32_t kMultiPrefillMagic = 0x4D505246;  // "MPRF"
 inline constexpr size_t kCacheAddressWords = 3u;
 inline constexpr int32_t kReadyPrefixVersion = 1;
 inline constexpr int32_t kMixedGpuFrameVersion = 2;
@@ -159,6 +160,45 @@ inline CacheAddress decode_cache_address(const int32_t* words) noexcept {
   return {std::bit_cast<uint32_t>(words[0]),
           static_cast<uint64_t>(std::bit_cast<uint32_t>(words[1])) |
               (static_cast<uint64_t>(std::bit_cast<uint32_t>(words[2])) << 32)};
+}
+
+struct MultiPrefillSpan {
+  uint64_t request_id;
+  uint32_t position;
+  uint32_t rows;
+};
+
+inline std::optional<std::vector<MultiPrefillSpan>> decode_multi_prefill(
+    std::span<const int32_t> words, uint64_t leading_request, uint32_t max_context = 1048576u) {
+  if (words.size() < 10u || words[0] != kMultiPrefillMagic || !leading_request) return std::nullopt;
+  const int32_t k_i32 = words[1];
+  if (k_i32 < 2 || k_i32 > static_cast<int32_t>(kMaxManagedLanes)) return std::nullopt;
+  const size_t k = static_cast<size_t>(k_i32);
+  if (words.size() != 2u + k * 4u) return std::nullopt;
+  const auto u = [&](size_t i) { return std::bit_cast<uint32_t>(words[i]); };
+  std::vector<MultiPrefillSpan> out;
+  out.reserve(k);
+  uint32_t total_rows = 0u;
+  for (size_t i = 0; i < k; ++i) {
+    const size_t base = 2u + i * 4u;
+    const uint64_t id = static_cast<uint64_t>(u(base)) | (static_cast<uint64_t>(u(base + 1u)) << 32);
+    const uint32_t pos = u(base + 2u);
+    const uint32_t rows = u(base + 3u);
+    if (!id || rows < 128u || rows > kPairedPrefixRows || (rows % 128u) != 0u ||
+        (pos % 128u) != 0u || pos >= max_context || rows > max_context - pos) {
+      return std::nullopt;
+    }
+    for (const auto& prev : out) {
+      if (prev.request_id == id) return std::nullopt;
+    }
+    total_rows += rows;
+    out.push_back({id, pos, rows});
+  }
+  if (out[0].request_id != leading_request ||
+      total_rows > static_cast<uint32_t>(kps::keel::kVellumMaxPurePrefillRows)) {
+    return std::nullopt;
+  }
+  return out;
 }
 
 inline std::optional<std::array<PairedPrefixSpan, 2>> decode_paired_prefix(
@@ -713,31 +753,27 @@ class VellumExecutorSession {
     write_frame(out, Kind::ready, words.data(), words.size(), kDefaultRequestId);
   }
 
-  // Forward an arbitrary token span on a single slot while strictly obeying
-  // VellumMixedFrame::validate() (128-aligned VellumPrefillSpan chunks + 1..4-row
-  // VellumDecodeSpan tail steps).
+  // Forward an arbitrary token span on a single slot in batched prefill chunks
+  // (up to kVellumMaxPurePrefillRows = 8192 per frame, avoiding 1..4-row tail loops).
   void forward_slot_span(Slot& slot, size_t start_pos, std::span<const int32_t> tokens,
                          bool emit_last_logit, std::vector<float>* logits_out) {
     require(!tokens.empty(), "cannot forward empty token span");
     size_t off = 0;
     std::string err;
 
-    // 1. 128-aligned prefill chunks (up to kVellumMaxPurePrefillRows = 8192).
-    while (tokens.size() - off >= static_cast<size_t>(kps::keel::kVellumPrefillAlign)) {
+    while (off < tokens.size()) {
       const size_t avail = tokens.size() - off;
-      const size_t max_chunk =
+      const size_t chunk =
           std::min<size_t>(avail, static_cast<size_t>(kps::keel::kVellumMaxPurePrefillRows));
-      const size_t aligned = (max_chunk / static_cast<size_t>(kps::keel::kVellumPrefillAlign)) *
-                             static_cast<size_t>(kps::keel::kVellumPrefillAlign);
-      const bool last_chunk = (off + aligned == tokens.size());
+      const bool last_chunk = (off + chunk == tokens.size());
       const bool want_logit = emit_last_logit && last_chunk;
 
       kps::keel::VellumMixedFrame frame{};
       frame.prefill_owners = 1;
       frame.prefill[0].slot = slot.slot_index;
       frame.prefill[0].first_pos = static_cast<int32_t>(start_pos + off);
-      frame.prefill[0].n_rows = static_cast<int32_t>(aligned);
-      frame.prefill[0].tokens = tokens.subspan(off, aligned);
+      frame.prefill[0].n_rows = static_cast<int32_t>(chunk);
+      frame.prefill[0].tokens = tokens.subspan(off, chunk);
       frame.prefill[0].emit_last_logit = want_logit;
       require(frame.validate(static_cast<int32_t>(cfg_.lanes)),
               "internal prefill frame validation failed");
@@ -751,37 +787,7 @@ class VellumExecutorSession {
       }
       require(backend_.forward_mixed_frame(frame, fout, err),
               "backend prefill forward failed: " + err);
-      off += aligned;
-    }
-
-    // 2. Tail (<128 tokens) processed in 1..4-row VellumDecodeSpan steps.
-    while (off < tokens.size()) {
-      const size_t step =
-          std::min<size_t>(tokens.size() - off, static_cast<size_t>(kps::keel::kVellumMaxDecodeRowsPerOwner));
-      const bool last_step = (off + step == tokens.size());
-
-      kps::keel::VellumMixedFrame frame{};
-      frame.decode_owners = 1;
-      frame.decode[0].slot = slot.slot_index;
-      frame.decode[0].first_pos = static_cast<int32_t>(start_pos + off);
-      frame.decode[0].n_rows = static_cast<int32_t>(step);
-      frame.decode[0].tokens = tokens.subspan(off, step);
-      frame.decode[0].speculative_verify = false;
-      require(frame.validate(static_cast<int32_t>(cfg_.lanes)),
-              "internal tail decode frame validation failed");
-
-      std::vector<float> tmp_logits(step * static_cast<size_t>(vocab_));
-      kps::keel::VellumForwardOutput fout{};
-      fout.capture_dspark_taps = cfg_.enable_dspark;
-      fout.logits = tmp_logits;
-      require(backend_.forward_mixed_frame(frame, fout, err),
-              "backend tail forward failed: " + err);
-      if (emit_last_logit && last_step) {
-        require(logits_out != nullptr, "missing logit buffer for tail");
-        logits_out->assign(tmp_logits.begin() + static_cast<std::ptrdiff_t>((step - 1u) * vocab_),
-                           tmp_logits.end());
-      }
-      off += step;
+      off += chunk;
     }
     slot.cursor = start_pos + tokens.size();
   }
@@ -953,6 +959,9 @@ class VellumExecutorSession {
             "invalid prefill_seal state");
     slot.sealed = true;
     slot.sealed_len = slot.cursor;
+    std::string err;
+    require(backend_.save_seal_checkpoint(slot.slot_index, static_cast<int32_t>(slot.sealed_len), err),
+            "backend save_seal_checkpoint failed: " + err);
     write_empty(out, Kind::prefix_ready, h.request_id);
   }
 
@@ -977,6 +986,10 @@ class VellumExecutorSession {
       if (slot.client_scope != 0 && !slot.sealed) {
         slot.sealed = true;
         slot.sealed_len = slot.cursor;
+        std::string err;
+        require(backend_.save_seal_checkpoint(
+                    slot.slot_index, static_cast<int32_t>(slot.sealed_len), err),
+                "backend save_seal_checkpoint failed: " + err);
       }
       std::vector<float> logits;
       forward_slot_span(slot, slot.cursor, ids, /*emit_last_logit=*/true, &logits);
@@ -994,6 +1007,49 @@ class VellumExecutorSession {
 
   void handle_paired_prefix(FILE* in, FILE* out, Header h) {
     const auto words = read_frame<int32_t>(in, h, Kind::paired_prefix, kPairedPrefixWords);
+    if (words.size() >= 10u && words[0] == kMultiPrefillMagic) {
+      const auto decoded =
+          decode_multi_prefill(words, h.request_id, static_cast<uint32_t>(cfg_.capacity));
+      require(decoded.has_value(), "malformed compact multi_prefill envelope");
+
+      std::vector<Slot*> multi_slots;
+      multi_slots.reserve(decoded->size());
+      kps::keel::VellumMixedFrame frame{};
+      frame.prefill_owners = static_cast<int32_t>(decoded->size());
+      for (size_t i = 0; i < decoded->size(); ++i) {
+        const auto& span = (*decoded)[i];
+        Slot* s = find_active_request(span.request_id);
+        require(s != nullptr && !s->ready && !s->ready_window.open() && s->client_scope != 0,
+                "multi_prefill references inactive, ready, or unscoped slot");
+        require(s->cursor == span.position && s->remaining_prompt > span.rows &&
+                    span.position + span.rows < s->prompt_tokens.size(),
+                "multi_prefill position/remaining mismatch");
+        multi_slots.push_back(s);
+        frame.prefill[i].slot = s->slot_index;
+        frame.prefill[i].first_pos = static_cast<int32_t>(span.position);
+        frame.prefill[i].n_rows = static_cast<int32_t>(span.rows);
+        frame.prefill[i].tokens =
+            std::span<const int32_t>(s->prompt_tokens).subspan(span.position, span.rows);
+        frame.prefill[i].emit_last_logit = false;
+      }
+      require(frame.validate(static_cast<int32_t>(cfg_.lanes)),
+              "multi_prefill failed VellumMixedFrame validation");
+
+      kps::keel::VellumForwardOutput fout{};
+      fout.capture_dspark_taps = cfg_.enable_dspark;
+      std::string err;
+      require(backend_.forward_mixed_frame(frame, fout, err),
+              "backend multi_prefill forward failed: " + err);
+
+      ++stats_.paired_prefix_frames;
+      for (size_t i = 0; i < decoded->size(); ++i) {
+        multi_slots[i]->cursor += (*decoded)[i].rows;
+        multi_slots[i]->remaining_prompt -= (*decoded)[i].rows;
+        write_empty(out, Kind::prefix_ready, multi_slots[i]->request_id);
+      }
+      return;
+    }
+
     const auto decoded = decode_paired_prefix(words, h.request_id, static_cast<uint32_t>(cfg_.capacity));
     require(decoded.has_value(), "malformed paired_prefix envelope");
 
@@ -1040,7 +1096,7 @@ class VellumExecutorSession {
   void handle_ready_prefix_pull(FILE* in, FILE* out, Header h, Slot& slot) {
     const auto args = read_frame<uint32_t>(in, h, Kind::ready_prefix_pull, 2u);
     require(args.size() == 2u, "ready_prefix_pull expects 2 uint32 words");
-    require(slot.client_scope != 0 && !slot.ready && slot.remaining_prompt > 1u,
+    require(slot.client_scope != 0 && !slot.ready && slot.remaining_prompt >= 1u,
             "ready_prefix_pull requires active scoped prefill slot");
     ++stats_.ready_prefix_pulls;
 
@@ -1051,7 +1107,8 @@ class VellumExecutorSession {
       return;
     }
 
-    require(cfg_.ready_prefix, "ready_prefix_pull received while ready_prefix mode disabled");
+    require(cfg_.ready_prefix && slot.remaining_prompt > 1u,
+            "ready_prefix_pull received while ready_prefix mode disabled");
     const uint32_t cur = slot.ready_window.pull(
         args[0], args[1], static_cast<uint32_t>(slot.cursor), slot.prompt_tokens.size(),
         [&](uint32_t pos, uint32_t n) {

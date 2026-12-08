@@ -1001,6 +1001,347 @@ __global__ void k_flash_attn_prefill_wmma_tile16_f16(
   }
 }
 
+// Kernel D: High-Throughput 64-Query-Row (4-Wave) Register-Resident RDNA3.5 WMMA FlashAttn-2.
+// Grid: (n_q_heads, ceil(span_rows / 64), 1), Block: 128 (4 Wave32 warps, 16 Q rows/wave).
+// All 64 Q rows share one uint4-staged 16x128 FP16 K tile and 16x128 FP16 V tile in LDS,
+// executing hardware Wave32 WMMA for BOTH QK^T and P@V with online softmax purely in registers.
+__global__ void __launch_bounds__(128) k_flash_attn_prefill_wmma_q64_f16(
+    const AttentionRowDesc* __restrict__ rows,
+    int32_t row_base,
+    int32_t span_rows,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ sink_logits,
+    const float* __restrict__ gate_in,
+    float* __restrict__ out,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,  // >0 for SWA, 0 for Global
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  const int32_t wg_q = static_cast<int32_t>(blockIdx.y) * 64;
+  const int32_t h = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  if (wg_q >= span_rows || h >= n_q_heads || head_dim != 128) return;
+
+  using half16 = _Float16 __attribute__((ext_vector_type(16)));
+  using float8 = float __attribute__((ext_vector_type(8)));
+
+  __shared__ _Float16 sQ[64][136];
+  __shared__ _Float16 sKV[32][136];
+  __shared__ _Float16 sP[4][16][24];
+
+  const int32_t gqa_group = n_q_heads / n_kv_heads;
+  const int32_t kv_h = h / gqa_group;
+  const bool is_global = (swa_ring_tokens <= 0);
+  constexpr float kLog2E = 1.4426950408889634074f;
+  const float scale_log2e = rsqrtf(128.0f) * kLog2E;
+
+  const int32_t wg_rows = (span_rows - wg_q < 64) ? (span_rows - wg_q) : 64;
+  const int32_t w_q = wg_q + wave * 16;
+  const int32_t w_rows = (w_q < span_rows) ? (((span_rows - w_q) < 16) ? (span_rows - w_q) : 16) : 0;
+
+  const AttentionRowDesc first_meta = rows[row_base + wg_q];
+  const AttentionRowDesc last_meta = rows[row_base + wg_q + wg_rows - 1];
+  const int32_t k_begin =
+      is_global ? 0 : ((first_meta.pos - swa_window + 1 > 0) ? (first_meta.pos - swa_window + 1) : 0);
+  const int32_t k_limit = last_meta.pos + 1;
+  const size_t pt_base =
+      static_cast<size_t>(first_meta.slot) * static_cast<size_t>(max_pages_per_slot);
+
+  // Stage 64x128 Q into LDS as FP16 (64 rows x 32 float4 = 2048 float4 -> 16 float4/thread).
+  for (int32_t idx = tid; idx < 64 * 32; idx += 128) {
+    const int32_t qi = idx >> 5;
+    const int32_t d4 = (idx & 31) << 2;
+    if (qi < wg_rows) {
+      const int32_t r_abs = row_base + wg_q + qi;
+      const size_t qh_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
+                             static_cast<size_t>(h)) * 128u;
+      const float4 qv = *reinterpret_cast<const float4*>(q_in + qh_off + static_cast<size_t>(d4));
+      sQ[qi][d4 + 0] = static_cast<_Float16>(qv.x);
+      sQ[qi][d4 + 1] = static_cast<_Float16>(qv.y);
+      sQ[qi][d4 + 2] = static_cast<_Float16>(qv.z);
+      sQ[qi][d4 + 3] = static_cast<_Float16>(qv.w);
+    } else {
+      sQ[qi][d4 + 0] = static_cast<_Float16>(0.0f);
+      sQ[qi][d4 + 1] = static_cast<_Float16>(0.0f);
+      sQ[qi][d4 + 2] = static_cast<_Float16>(0.0f);
+      sQ[qi][d4 + 3] = static_cast<_Float16>(0.0f);
+    }
+  }
+
+  const int32_t col = lane & 15;
+  const int32_t half_wave = lane >> 4;
+  float m_cur[8];
+  float l_cur[8];
+  int32_t row_qpos[8];
+  int32_t row_qkstart[8];
+  float8 o_acc[8];
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    const int32_t r_local = i * 2 + half_wave;
+    if (r_local < w_rows) {
+      const int32_t r_abs = row_base + w_q + r_local;
+      const int32_t qp = rows[r_abs].pos;
+      row_qpos[i] = qp;
+      row_qkstart[i] = is_global ? 0 : ((qp - swa_window + 1 > 0) ? (qp - swa_window + 1) : 0);
+      if (sink_logits) {
+        m_cur[i] = sink_logits[static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
+                               static_cast<size_t>(h)] * kLog2E;
+        l_cur[i] = 1.0f;
+      } else {
+        m_cur[i] = -INFINITY;
+        l_cur[i] = 0.0f;
+      }
+    } else {
+      row_qpos[i] = -1;
+      row_qkstart[i] = 0;
+      m_cur[i] = -INFINITY;
+      l_cur[i] = 0.0f;
+    }
+    o_acc[i] = {0, 0, 0, 0, 0, 0, 0, 0};
+  }
+  __syncthreads();
+
+  const int32_t w_first_qpos = (w_rows > 0) ? rows[row_base + w_q].pos : -1;
+  const int32_t w_first_kstart =
+      (w_rows > 0) ? (is_global ? 0 : ((w_first_qpos - swa_window + 1 > 0)
+                                           ? (w_first_qpos - swa_window + 1)
+                                           : 0))
+                   : 0;
+  const int32_t w_last_qpos = (w_rows > 0) ? rows[row_base + w_q + w_rows - 1].pos : -1;
+
+  // KV loader geometry: 32 rows x 16 uint4 (128 half) = 512 uint4 -> 4 uint4/thread.
+  const int32_t kv_r0 = tid >> 4;       // 0..7
+  const int32_t kv_c = (tid & 15) << 3; // 0, 8, ..., 120
+  const int32_t q_off = wave * 16 + col;
+
+  for (int32_t kb = k_begin; kb < k_limit; kb += 32) {
+    const int32_t kn = (k_limit - kb < 32) ? (k_limit - kb) : 32;
+    const int32_t phys_glob =
+        (is_global && page_tokens == 64) ? page_table[pt_base + static_cast<size_t>(kb >> 6)] : -1;
+    const int32_t within_glob0 = kb & 63;
+
+    // Phase 1: Stage 32x128 K into shared sKV[32][136] (single page lookup for Global!).
+#pragma unroll
+    for (int32_t p = 0; p < 4; ++p) {
+      const int32_t ki = kv_r0 + p * 8;
+      if (ki < kn) {
+        int32_t phys;
+        int32_t within;
+        if (is_global && page_tokens == 64) {
+          phys = phys_glob;
+          within = within_glob0 + ki;
+        } else {
+          const int32_t kp = kb + ki;
+          const int32_t eff = is_global ? kp : (kp % swa_ring_tokens);
+          phys = page_table[pt_base + static_cast<size_t>(eff / page_tokens)];
+          within = eff % page_tokens;
+        }
+        if (phys >= 0) {
+          const size_t kv_off =
+              ((static_cast<size_t>(phys) * static_cast<size_t>(page_tokens) +
+                static_cast<size_t>(within)) * static_cast<size_t>(n_kv_heads) +
+               static_cast<size_t>(kv_h)) * 128u + static_cast<size_t>(kv_c);
+          *reinterpret_cast<uint4*>(&sKV[ki][kv_c]) =
+              *reinterpret_cast<const uint4*>(pool_k + kv_off);
+        } else {
+          *reinterpret_cast<uint4*>(&sKV[ki][kv_c]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      } else {
+        *reinterpret_cast<uint4*>(&sKV[ki][kv_c]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    float8 c_frag0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 c_frag1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const bool warp_active = (w_rows > 0 && kb <= w_last_qpos && (kb + kn) > w_first_kstart);
+    if (warp_active) {
+      // 1. Two 16x16 QK^T tiles (keys 0..15 and 16..31) via Wave32 FP16 WMMA.
+#pragma unroll
+      for (int32_t ks = 0; ks < 128; ks += 16) {
+        half16 a_frag{};
+        half16 b_frag0{};
+        half16 b_frag1{};
+#pragma unroll
+        for (int32_t k = 0; k < 16; ++k) {
+          a_frag[k] = sQ[q_off][ks + k];
+          b_frag0[k] = sKV[col][ks + k];
+          b_frag1[k] = sKV[16 + col][ks + k];
+        }
+        c_frag0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag0, c_frag0);
+        c_frag1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag1, c_frag1);
+      }
+    }
+    __syncthreads();
+
+    // Phase 2: Reuse sKV[32][136] to stage 32x128 V!
+#pragma unroll
+    for (int32_t p = 0; p < 4; ++p) {
+      const int32_t ki = kv_r0 + p * 8;
+      if (ki < kn) {
+        int32_t phys;
+        int32_t within;
+        if (is_global && page_tokens == 64) {
+          phys = phys_glob;
+          within = within_glob0 + ki;
+        } else {
+          const int32_t kp = kb + ki;
+          const int32_t eff = is_global ? kp : (kp % swa_ring_tokens);
+          phys = page_table[pt_base + static_cast<size_t>(eff / page_tokens)];
+          within = eff % page_tokens;
+        }
+        if (phys >= 0) {
+          const size_t kv_off =
+              ((static_cast<size_t>(phys) * static_cast<size_t>(page_tokens) +
+                static_cast<size_t>(within)) * static_cast<size_t>(n_kv_heads) +
+               static_cast<size_t>(kv_h)) * 128u + static_cast<size_t>(kv_c);
+          *reinterpret_cast<uint4*>(&sKV[ki][kv_c]) =
+              *reinterpret_cast<const uint4*>(pool_v + kv_off);
+        } else {
+          *reinterpret_cast<uint4*>(&sKV[ki][kv_c]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      } else {
+        *reinterpret_cast<uint4*>(&sKV[ki][kv_c]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    if (warp_active) {
+      // 2. Fused 32-key online softmax in log2 space + skip O-rescale when tmax <= m_cur!
+      const bool far_unmasked_global =
+          is_global && (kn == 32) && !clamp_far_rel_bias &&
+          (kb + 31 <= w_first_qpos) && ((w_first_qpos - (kb + 31)) >= rel_extent);
+      const int32_t kp0 = kb + col;
+      const int32_t kp1 = kb + 16 + col;
+      float p_hi[8];
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t r_local = i * 2 + half_wave;
+        float s0 = -INFINITY;
+        float s1 = -INFINITY;
+        bool v0 = false;
+        bool v1 = false;
+        if (far_unmasked_global) {
+          if (r_local < w_rows) {
+            v0 = true;
+            v1 = true;
+            s0 = c_frag0[i] * scale_log2e;
+            s1 = c_frag1[i] * scale_log2e;
+          }
+        } else {
+          v0 = (r_local < w_rows) && (col < kn) && (kp0 >= row_qkstart[i]) && (kp0 <= row_qpos[i]);
+          v1 = (r_local < w_rows) && ((16 + col) < kn) && (kp1 >= row_qkstart[i]) && (kp1 <= row_qpos[i]);
+          const int32_t r_abs = row_base + w_q + r_local;
+          if (v0) {
+            const float rb0 = dev_eval_rel_bias(
+                r_abs, h, n_q_heads, row_qpos[i] - kp0, 0, rel_extent, clamp_far_rel_bias,
+                rel_bias_preproj, nullptr, nullptr);
+            s0 = c_frag0[i] * scale_log2e + rb0 * kLog2E;
+          }
+          if (v1) {
+            const float rb1 = dev_eval_rel_bias(
+                r_abs, h, n_q_heads, row_qpos[i] - kp1, 0, rel_extent, clamp_far_rel_bias,
+                rel_bias_preproj, nullptr, nullptr);
+            s1 = c_frag1[i] * scale_log2e + rb1 * kLog2E;
+          }
+        }
+
+        float tmax = fmaxf(s0, s1);
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 8, 16));
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 4, 16));
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 2, 16));
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 1, 16));
+
+        if (tmax > m_cur[i]) {
+          const float exp_old = isfinite(m_cur[i]) ? exp2f(m_cur[i] - tmax) : 0.0f;
+          l_cur[i] *= exp_old;
+#pragma unroll
+          for (int32_t db = 0; db < 8; ++db) o_acc[db][i] *= exp_old;
+          m_cur[i] = tmax;
+        }
+        const float p0 = (v0 && isfinite(m_cur[i])) ? exp2f(s0 - m_cur[i]) : 0.0f;
+        const float p1 = (v1 && isfinite(m_cur[i])) ? exp2f(s1 - m_cur[i]) : 0.0f;
+        float tsum = p0 + p1;
+        tsum += __shfl_xor(tsum, 8, 16);
+        tsum += __shfl_xor(tsum, 4, 16);
+        tsum += __shfl_xor(tsum, 2, 16);
+        tsum += __shfl_xor(tsum, 1, 16);
+        l_cur[i] += tsum;
+        sP[wave][r_local][col] = static_cast<_Float16>(p0);
+        p_hi[i] = p1;
+      }
+
+      // 3a. P0 @ V[0..15]
+      {
+        half16 p_frag{};
+#pragma unroll
+        for (int32_t k = 0; k < 16; ++k) p_frag[k] = sP[wave][col][k];
+#pragma unroll
+        for (int32_t db = 0; db < 8; ++db) {
+          half16 v_frag{};
+          const int32_t d_col = db * 16 + col;
+#pragma unroll
+          for (int32_t k = 0; k < 16; ++k) v_frag[k] = sKV[k][d_col];
+          o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, v_frag, o_acc[db]);
+        }
+      }
+
+      // 3b. P1 @ V[16..31]
+      if (kn > 16) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t r_local = i * 2 + half_wave;
+          sP[wave][r_local][col] = static_cast<_Float16>(p_hi[i]);
+        }
+        half16 p_frag{};
+#pragma unroll
+        for (int32_t k = 0; k < 16; ++k) p_frag[k] = sP[wave][col][k];
+#pragma unroll
+        for (int32_t db = 0; db < 8; ++db) {
+          half16 v_frag{};
+          const int32_t d_col = db * 16 + col;
+#pragma unroll
+          for (int32_t k = 0; k < 16; ++k) v_frag[k] = sKV[16 + k][d_col];
+          o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, v_frag, o_acc[db]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Final normalize + post-attention sigmoid gate store straight from registers!
+  if (w_rows > 0) {
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const int32_t r_local = i * 2 + half_wave;
+      if (r_local < w_rows) {
+        const int32_t r_abs = row_base + w_q + r_local;
+        const size_t qh_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
+                               static_cast<size_t>(h)) * 128u;
+        const float inv_l = (l_cur[i] > 0.0f) ? (1.0f / l_cur[i]) : 0.0f;
+#pragma unroll
+        for (int32_t db = 0; db < 8; ++db) {
+          const int32_t d = db * 16 + col;
+          float val = o_acc[db][i] * inv_l;
+          if (gate_in) val *= attn_sigmoid_f32(gate_in[qh_off + static_cast<size_t>(d)]);
+          out[qh_off + static_cast<size_t>(d)] = val;
+        }
+      }
+    }
+  }
+}
+
 #endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 
 }  // namespace kps::keel::hip_attn

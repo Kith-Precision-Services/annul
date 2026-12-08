@@ -295,6 +295,7 @@ struct VellumMixedFrame {
       }
     }
 
+    const bool pure_single_prefill = (decode_owners == 0 && prefill_owners == 1);
     int32_t prefill_total = 0;
     for (int32_t i = 0; i < prefill_owners; ++i) {
       const auto& p = prefill[static_cast<size_t>(i)];
@@ -302,8 +303,10 @@ struct VellumMixedFrame {
       const uint32_t bit = 1u << static_cast<uint32_t>(p.slot);
       if ((used_slot_mask & bit) != 0) return false;
       used_slot_mask |= bit;
-      if (p.first_pos < 0 || p.n_rows < kVellumPrefillAlign) return false;
-      if ((p.n_rows % kVellumPrefillAlign) != 0) return false;
+      if (p.first_pos < 0 || p.n_rows < 1) return false;
+      if (!pure_single_prefill) {
+        if (p.n_rows < kVellumPrefillAlign || (p.n_rows % kVellumPrefillAlign) != 0) return false;
+      }
       if (p.tokens.size() != static_cast<size_t>(p.n_rows)) return false;
       prefill_total += p.n_rows;
     }
@@ -404,6 +407,12 @@ class VellumHipBackend {
   virtual bool snapshot_slot(int32_t slot, std::string& err) = 0;
   virtual bool commit_slot(int32_t slot, int32_t accepted_tokens, std::string& err) = 0;
   virtual bool rollback_slot(int32_t slot, int32_t target_seq_len, std::string& err) = 0;
+  virtual bool save_seal_checkpoint(int32_t slot, int32_t seq_len, std::string& err) {
+    (void)slot;
+    (void)seq_len;
+    (void)err;
+    return true;
+  }
 
   // Unified single-dispatch forward for pure prefill, pure decode/verify, or mixed frames.
   virtual bool forward_mixed_frame(

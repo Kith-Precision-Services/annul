@@ -1335,6 +1335,59 @@ __global__ void k_relpos_bias_proj_f32(
                static_cast<size_t>(d)] = acc;
 }
 
+// Kernel 3b-fast: Tiled Relative Position Bias Projection for d_rel == 16.
+// Loads rel_bias_w[d, 0..15] ONCE per 32 (row, head) pairs (32x less global weight traffic!).
+// Grid: (ceil(rel_extent / 64), ceil(n_rows * n_q_heads / 32), 1), Block: 256.
+__global__ void __launch_bounds__(256) k_relpos_bias_proj_tiled16_f32(
+    const float* __restrict__ r_clipped,   // [n_rows * n_q_heads, 16]
+    const float* __restrict__ rel_bias_w,  // [rel_extent, 16]
+    float* __restrict__ rel_bias_out,      // [n_rows * n_q_heads, rel_extent]
+    int32_t total_rh,
+    int32_t rel_extent) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t rh0 = static_cast<int32_t>(blockIdx.y) * 32;
+  const int32_t d = static_cast<int32_t>(blockIdx.x) * 64 + (tid & 63);
+  const int32_t rg = tid >> 6;  // 0..3 -> 8 rows per thread
+
+  __shared__ alignas(16) float sR[32][16];
+  if (tid < 128) {
+    const int32_t lr = tid >> 2;         // 0..31
+    const int32_t lc = (tid & 3) << 2;   // 0, 4, 8, 12
+    const int32_t gr = rh0 + lr;
+    if (gr < total_rh) {
+      *reinterpret_cast<float4*>(&sR[lr][lc]) =
+          *reinterpret_cast<const float4*>(r_clipped + static_cast<size_t>(gr) * 16u + lc);
+    } else {
+      *reinterpret_cast<float4*>(&sR[lr][lc]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  }
+  __syncthreads();
+
+  if (d >= rel_extent) return;
+  const float* wd = rel_bias_w + static_cast<size_t>(d) * 16u;
+  const float4 w0 = *reinterpret_cast<const float4*>(wd + 0);
+  const float4 w1 = *reinterpret_cast<const float4*>(wd + 4);
+  const float4 w2 = *reinterpret_cast<const float4*>(wd + 8);
+  const float4 w3 = *reinterpret_cast<const float4*>(wd + 12);
+
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    const int32_t lr = rg * 8 + i;
+    const int32_t gr = rh0 + lr;
+    if (gr < total_rh) {
+      const float4 r0 = *reinterpret_cast<const float4*>(&sR[lr][0]);
+      const float4 r1 = *reinterpret_cast<const float4*>(&sR[lr][4]);
+      const float4 r2 = *reinterpret_cast<const float4*>(&sR[lr][8]);
+      const float4 r3 = *reinterpret_cast<const float4*>(&sR[lr][12]);
+      float acc = fmaf(r0.x, w0.x, fmaf(r0.y, w0.y, fmaf(r0.z, w0.z, r0.w * w0.w)));
+      acc = fmaf(r1.x, w1.x, fmaf(r1.y, w1.y, fmaf(r1.z, w1.z, fmaf(r1.w, w1.w, acc))));
+      acc = fmaf(r2.x, w2.x, fmaf(r2.y, w2.y, fmaf(r2.z, w2.z, fmaf(r2.w, w2.w, acc))));
+      acc = fmaf(r3.x, w3.x, fmaf(r3.y, w3.y, fmaf(r3.z, w3.z, fmaf(r3.w, w3.w, acc))));
+      rel_bias_out[static_cast<size_t>(gr) * static_cast<size_t>(rel_extent) + d] = acc;
+    }
+  }
+}
+
 // Kernel 4a: Final RMSNorm gathered ONLY on want_logits rows.
 __global__ void k_final_rmsnorm_gather_f32(
     const float* __restrict__ hidden_all,
@@ -1429,6 +1482,94 @@ __global__ void k_unembed_softcap_q8_0(
     logits_out[static_cast<size_t>(out_i) * static_cast<size_t>(vocab_unpadded) +
                static_cast<size_t>(v)] =
         (softcap > 0.0f) ? (softcap * tanhf(dot / softcap)) : dot;
+  }
+}
+
+// Kernel 4c-fast: 4-Wave Multi-Row Q8_0 Unembedding + softcap(30.0).
+// Reads each Q8_0 weight row ONCE and dots across all n_logit_rows (1..kMaxRows) simultaneously!
+// Grid: (ceil(vocab_unpadded / 4), 1, 1), Block: 128 (4 Wave32 warps).
+template <int32_t kMaxRows>
+__global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_multirow(
+    const float* __restrict__ h_norm,       // [n_logit_rows, hidden]
+    const uint8_t* __restrict__ w_out_q8,   // [vocab_unpadded, (hidden/32)*34]
+    float* __restrict__ logits_out,         // [n_logit_rows, vocab_unpadded]
+    int32_t n_logit_rows,
+    int32_t hidden,
+    int32_t vocab_unpadded,
+    float softcap) {
+  const int32_t wave = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t v = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+
+  const int32_t n_blocks = hidden >> 5;
+  const size_t row_bytes = static_cast<size_t>(n_blocks) * quant::kQ8_0BlockBytes;
+  const uint8_t* wr = (v < vocab_unpadded) ? (w_out_q8 + static_cast<size_t>(v) * row_bytes) : nullptr;
+
+  // 4 sub-groups of 8 lanes per wave process 4 Q8_0 blocks (128 elements) in parallel per iteration!
+  // Each lane loads 4 int8 quants (2x aligned uint16_t) + 1 float4 of h_norm -> 4x fewer iterations!
+  const int32_t b_sub = lane >> 3;        // 0..3
+  const int32_t q4 = (lane & 7) << 2;     // 0, 4, 8, ..., 28
+
+  __shared__ alignas(16) float sH[kMaxRows][128];
+  float dot[kMaxRows];
+#pragma unroll
+  for (int32_t r = 0; r < kMaxRows; ++r) dot[r] = 0.0f;
+
+  for (int32_t b0 = 0; b0 < n_blocks; b0 += 4) {
+    if constexpr (kMaxRows > 1) {
+      const int32_t tid = static_cast<int32_t>(threadIdx.x);
+      const int32_t col_in_128 = (tid & 31) << 2;  // 0, 4, ..., 124 (128 floats = 32 float4)
+      const size_t g_col = static_cast<size_t>(b0) * 32u + static_cast<size_t>(col_in_128);
+      for (int32_t r = wave; r < n_logit_rows && r < kMaxRows; r += 4) {
+        if (g_col + 4u <= static_cast<size_t>(hidden)) {
+          *reinterpret_cast<float4*>(&sH[r][col_in_128]) = *reinterpret_cast<const float4*>(
+              h_norm + static_cast<size_t>(r) * static_cast<size_t>(hidden) + g_col);
+        }
+      }
+      __syncthreads();
+    }
+    const int32_t b = b0 + b_sub;
+    if (wr && b < n_blocks) {
+      const uint8_t* blk = wr + static_cast<size_t>(b) * quant::kQ8_0BlockBytes;
+      const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(blk);
+      const float scale = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+      const uint16_t p0 = *reinterpret_cast<const uint16_t*>(blk + 2 + q4);
+      const uint16_t p1 = *reinterpret_cast<const uint16_t*>(blk + 4 + q4);
+      const float w0 = scale * static_cast<float>(static_cast<int8_t>(p0 & 0xffu));
+      const float w1 = scale * static_cast<float>(static_cast<int8_t>(p0 >> 8u));
+      const float w2 = scale * static_cast<float>(static_cast<int8_t>(p1 & 0xffu));
+      const float w3 = scale * static_cast<float>(static_cast<int8_t>(p1 >> 8u));
+      if constexpr (kMaxRows == 1) {
+        const size_t col = static_cast<size_t>(b) * 32u + static_cast<size_t>(q4);
+        const float4 hv = *reinterpret_cast<const float4*>(h_norm + col);
+        dot[0] = fmaf(hv.x, w0, fmaf(hv.y, w1, fmaf(hv.z, w2, fmaf(hv.w, w3, dot[0]))));
+      } else {
+        const int32_t loc = b_sub * 32 + q4;
+#pragma unroll
+        for (int32_t r = 0; r < kMaxRows; ++r) {
+          if (r < n_logit_rows) {
+            const float4 hv = *reinterpret_cast<const float4*>(&sH[r][loc]);
+            dot[r] = fmaf(hv.x, w0, fmaf(hv.y, w1, fmaf(hv.z, w2, fmaf(hv.w, w3, dot[r]))));
+          }
+        }
+      }
+    }
+    if constexpr (kMaxRows > 1) {
+      __syncthreads();
+    }
+  }
+  if (!wr) return;
+
+#pragma unroll
+  for (int32_t r = 0; r < kMaxRows; ++r) {
+    if (r < n_logit_rows) {
+      const float s = dev_warp_sum32(dot[r]);
+      if (lane == 0) {
+        logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
+                   static_cast<size_t>(v)] =
+            (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+      }
+    }
   }
 }
 
