@@ -1120,24 +1120,31 @@ class VellumExecutorSession {
   }
 
   // Collect open 128-aligned mixed-GPU-frame prefill partners not in `exclude`.
+  // Cap TOTAL piggybacked prefill rows to cfg_.mixed_slice_rows (preventing 4x2048=8192-row
+  // head-of-line decode stalls!) and round-robin across waiting prefillers for fair progress.
   std::vector<MixedPrefillPartner> collect_mixed_partners(std::span<Slot* const> exclude) {
     std::vector<MixedPrefillPartner> partners;
-    if (!cfg_.mixed_gpu_frame) return partners;
+    if (!cfg_.mixed_gpu_frame || slots_.empty()) return partners;
     uint32_t total_rows = 0u;
-    const uint32_t cap_rows = static_cast<uint32_t>(kps::keel::kVellumMaxMixedPrefillRows);
-    for (auto& s : slots_) {
+    const uint32_t cap_rows = std::min(
+        static_cast<uint32_t>(kps::keel::kVellumMaxMixedPrefillRows), cfg_.mixed_slice_rows);
+    const size_t n_slots = slots_.size();
+    const size_t start = mixed_rr_cursor_ % n_slots;
+    for (size_t off = 0u; off < n_slots; ++off) {
+      auto& s = slots_[(start + off) % n_slots];
       if (!s.active || s.ready || !s.ready_window.open()) continue;
       if (std::find(exclude.begin(), exclude.end(), &s) != exclude.end()) continue;
       const uint32_t avail_cap = cap_rows - total_rows;
       if (avail_cap < ReadyPrefixWindow::kMixedAlign) break;
       const uint32_t slice = s.ready_window.next_mixed_slice(
-          static_cast<uint32_t>(s.cursor), std::min(cfg_.mixed_slice_rows, avail_cap));
+          static_cast<uint32_t>(s.cursor), avail_cap);
       if (slice < ReadyPrefixWindow::kMixedAlign) continue;
       if (s.cursor + slice >= s.prompt_tokens.size()) continue;
       partners.push_back({&s, static_cast<uint32_t>(s.cursor), slice});
       total_rows += slice;
       if (partners.size() >= static_cast<size_t>(kps::keel::kVellumMaxPrefillOwners)) break;
     }
+    if (!partners.empty()) mixed_rr_cursor_ = (start + 1u) % n_slots;
     return partners;
   }
 
@@ -1592,6 +1599,7 @@ class VellumExecutorSession {
   int32_t vocab_{0};
   uint64_t next_scope_id_{0};
   uint64_t lru_tick_{0};
+  size_t mixed_rr_cursor_{0u};
   std::vector<Slot> slots_;
   ExecutorStats stats_{};
 };
@@ -1668,7 +1676,7 @@ int main(int argc, char** argv) try {
   }
   if (const char* sl = std::getenv("ANNUL_WIDE_MIXED_SLICE_ROWS"); sl && *sl) {
     cfg.mixed_slice_rows =
-        static_cast<uint32_t>(parse_bounded_int(sl, 128, 2048, "mixed_slice_rows"));
+        static_cast<uint32_t>(parse_bounded_int(sl, 128, 8192, "mixed_slice_rows"));
   }
   if (const char* mp = std::getenv("ANNUL_WIDE_MAPPED_ROWS"); mp && *mp) {
     cfg.mapped_rows_path = mp;

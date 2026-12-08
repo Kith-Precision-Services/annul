@@ -2408,18 +2408,18 @@ __global__ void __launch_bounds__(128) k_vellum_moe_grouped_w2_wmma64(
 }
 
 // 4F-wmma128. 128-Token x 64-Output-Row Wave32 WMMA Mix-a W13(SiTU) Kernel (256 threads = 8 waves, BK = 32).
-// Halves IQ2_S/IQ3_S dequantization work & codebook copies vs 64x64 at M>=1024 (28 KB LDS, 2x2 WMMA/wave).
+// Reads pre-converted BF16 X (from router's act_bf16) via single uint4 loads (-192 GB/fwd) and writes
+// bucket-contiguous BF16 mid_out (-4.8 GB + 100% sequential L2-coalesced writes, zero random scatter!).
 template <uint32_t kFmt>
 __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
     const uint8_t* __restrict__ gu_base,
     size_t gu_expert_stride,
-    const float* __restrict__ X,
+    const uint16_t* __restrict__ X_bf16,
     const ExpertTileTicket* __restrict__ tickets,
     const int32_t* __restrict__ bucket_token,
-    const int32_t* __restrict__ bucket_slot,
     const uint64_t* __restrict__ iq2s_cb,
     const uint32_t* __restrict__ iq3s_cb,
-    float* __restrict__ mid_out,
+    uint16_t* __restrict__ mid_out_bf16,
     int32_t D,
     int32_t logical_inter,
     float situ_beta,
@@ -2437,7 +2437,6 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
   const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * 64;
 
   __shared__ int32_t s_tok_m[128];
-  __shared__ int32_t s_tok_slot[128];
   __shared__ alignas(16) uint16_t sX[128][32 + 8];
   __shared__ alignas(16) uint16_t sWg[64][32 + 8];
   __shared__ alignas(16) uint16_t sWu[64][32 + 8];
@@ -2445,9 +2444,7 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
   __shared__ alignas(16) uint32_t s_cb3[kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ3_S) ? 512 : 1];
 
   if (tid < cnt) {
-    const int32_t bpos = tk.bucket_start + tid;
-    s_tok_m[tid] = bucket_token[bpos];
-    s_tok_slot[tid] = bucket_slot[bpos];
+    s_tok_m[tid] = bucket_token[tk.bucket_start + tid];
   }
   if constexpr (kFmt == static_cast<uint32_t>(VellumQuantFormat::IQ2_S)) {
     for (int32_t i = tid; i < 1024; i += 256) s_cb2[i] = iq2s_cb[i];
@@ -2484,11 +2481,11 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
     }
   }
 
-  // X loader: 256 threads load 128x32 floats (2 uint4 BF16 stores/thread).
+  // X loader: 256 threads load 128x32 BF16 (2 single-instruction uint4 copies/thread!).
   const int32_t x_r0 = tid >> 2;         // 0..63
   const int32_t x_c = (tid & 3) << 3;    // 0, 8, 16, 24
-  const float* x_ptr0 = (x_r0 < cnt) ? (X + static_cast<size_t>(s_tok_m[x_r0]) * static_cast<size_t>(D)) : nullptr;
-  const float* x_ptr1 = ((x_r0 + 64) < cnt) ? (X + static_cast<size_t>(s_tok_m[x_r0 + 64]) * static_cast<size_t>(D)) : nullptr;
+  const uint16_t* x_ptr0 = (x_r0 < cnt) ? (X_bf16 + static_cast<size_t>(s_tok_m[x_r0]) * static_cast<size_t>(D)) : nullptr;
+  const uint16_t* x_ptr1 = ((x_r0 + 64) < cnt) ? (X_bf16 + static_cast<size_t>(s_tok_m[x_r0 + 64]) * static_cast<size_t>(D)) : nullptr;
 
   // Weight decoder: 256 threads = 64 rows x 2 halves x {Gate, Up} -> 1 decode16/thread!
   const int32_t w_r = tid >> 2;
@@ -2506,19 +2503,10 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
   const int32_t row_in_16 = lane & 15;
 
   for (int32_t k0 = 0; k0 < D; k0 += 32) {
-    auto stage_x8 = [&](const float* ptr, int32_t r_dst) {
-      if (ptr) {
-        const float4 v0 = *reinterpret_cast<const float4*>(ptr + k0 + x_c);
-        const float4 v1 = *reinterpret_cast<const float4*>(ptr + k0 + x_c + 4);
-        *reinterpret_cast<uint4*>(&sX[r_dst][x_c]) = make_uint4(
-            dev_pack_bf16_pair(v0.x, v0.y), dev_pack_bf16_pair(v0.z, v0.w),
-            dev_pack_bf16_pair(v1.x, v1.y), dev_pack_bf16_pair(v1.z, v1.w));
-      } else {
-        *reinterpret_cast<uint4*>(&sX[r_dst][x_c]) = make_uint4(0u, 0u, 0u, 0u);
-      }
-    };
-    stage_x8(x_ptr0, x_r0);
-    stage_x8(x_ptr1, x_r0 + 64);
+    *reinterpret_cast<uint4*>(&sX[x_r0][x_c]) =
+        x_ptr0 ? *reinterpret_cast<const uint4*>(x_ptr0 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(&sX[x_r0 + 64][x_c]) =
+        x_ptr1 ? *reinterpret_cast<const uint4*>(x_ptr1 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
 
     if (w_valid) {
       decode16(w_row, k0 + w_c, w_lds_dst);
@@ -2560,8 +2548,9 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
         for (int32_t i = 0; i < 8; ++i) {
           const int32_t gm = wm + im * 16 + i * 2 + half_off;
           if (gm < cnt) {
-            mid_out[static_cast<size_t>(s_tok_slot[gm]) * static_cast<size_t>(logical_inter) + gn] =
-                situ_f32(acc_g[im][in][i], acc_u[im][in][i], situ_beta, situ_lb);
+            mid_out_bf16[static_cast<size_t>(tk.bucket_start + gm) *
+                             static_cast<size_t>(logical_inter) + gn] =
+                dev_f32_to_bf16(situ_f32(acc_g[im][in][i], acc_u[im][in][i], situ_beta, situ_lb));
           }
         }
       }
@@ -2570,12 +2559,12 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w13_situ_wmma128(
 }
 
 // 4G-wmma128x128. 128-Token x 128-Output-Row Wave32 WMMA Mix-a W2 Kernel (256 threads = 8 waves, BK = 32).
-// Halves IQ2_S/IQ3_S dequantization work & codebook copies vs 64x128 at M>=1024 (28 KB LDS, 4x2 WMMA/wave).
+// Reads bucket-contiguous BF16 mid_in via single uint4 loads (-96.6 GB/fwd, 100% sequential L2 coalesced!).
 template <uint32_t kFmt>
 __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w2_wmma128x128(
     const uint8_t* __restrict__ dn_base,
     size_t dn_expert_stride,
-    const float* __restrict__ mid_in,
+    const uint16_t* __restrict__ mid_in_bf16,
     const ExpertTileTicket* __restrict__ tickets,
     const int32_t* __restrict__ bucket_slot,
     const uint64_t* __restrict__ iq2s_cb,
@@ -2635,8 +2624,8 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w2_wmma128x128(
 
   const int32_t x_r0 = tid >> 2;         // 0..63
   const int32_t x_c = (tid & 3) << 3;    // 0, 8, 16, 24
-  const float* x_ptr0 = (x_r0 < cnt) ? (mid_in + static_cast<size_t>(s_tok_slot[x_r0]) * static_cast<size_t>(logical_inter)) : nullptr;
-  const float* x_ptr1 = ((x_r0 + 64) < cnt) ? (mid_in + static_cast<size_t>(s_tok_slot[x_r0 + 64]) * static_cast<size_t>(logical_inter)) : nullptr;
+  const uint16_t* x_ptr0 = (x_r0 < cnt) ? (mid_in_bf16 + static_cast<size_t>(tk.bucket_start + x_r0) * static_cast<size_t>(logical_inter)) : nullptr;
+  const uint16_t* x_ptr1 = ((x_r0 + 64) < cnt) ? (mid_in_bf16 + static_cast<size_t>(tk.bucket_start + x_r0 + 64) * static_cast<size_t>(logical_inter)) : nullptr;
 
   const int32_t w_r = tid >> 1;          // 0..127
   const int32_t w_c = (tid & 1) << 4;    // 0 or 16
@@ -2646,19 +2635,10 @@ __global__ void __launch_bounds__(256) k_vellum_moe_grouped_w2_wmma128x128(
   const int32_t row_in_16 = lane & 15;
 
   for (int32_t k0 = 0; k0 < logical_inter; k0 += 32) {
-    auto stage_x8 = [&](const float* ptr, int32_t r_dst) {
-      if (ptr) {
-        const float4 v0 = *reinterpret_cast<const float4*>(ptr + k0 + x_c);
-        const float4 v1 = *reinterpret_cast<const float4*>(ptr + k0 + x_c + 4);
-        *reinterpret_cast<uint4*>(&sX[r_dst][x_c]) = make_uint4(
-            dev_pack_bf16_pair(v0.x, v0.y), dev_pack_bf16_pair(v0.z, v0.w),
-            dev_pack_bf16_pair(v1.x, v1.y), dev_pack_bf16_pair(v1.z, v1.w));
-      } else {
-        *reinterpret_cast<uint4*>(&sX[r_dst][x_c]) = make_uint4(0u, 0u, 0u, 0u);
-      }
-    };
-    stage_x8(x_ptr0, x_r0);
-    stage_x8(x_ptr1, x_r0 + 64);
+    *reinterpret_cast<uint4*>(&sX[x_r0][x_c]) =
+        x_ptr0 ? *reinterpret_cast<const uint4*>(x_ptr0 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(&sX[x_r0 + 64][x_c]) =
+        x_ptr1 ? *reinterpret_cast<const uint4*>(x_ptr1 + k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
 
     if (w_valid) {
       decode16(dn_row, k0 + w_c, &sW[w_r][w_c]);

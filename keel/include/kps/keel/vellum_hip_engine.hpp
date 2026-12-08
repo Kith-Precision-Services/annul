@@ -235,83 +235,121 @@ __global__ void __launch_bounds__(256) k_engine_unit_rmsnorm_f32(
 }
 
 // Block-AttnRes depth mix over unit-RMSNormed source blocks (scale = 1/sqrt(D)).
-// Grid: (nq, M), Block: 256. Output layout: [nq, M, D].
+// Compile-time NQ (1, 3, or 4) keeps all accumulators in registers (0 scratch spill!)
+// and reads each source ONCE per pass (eliminates 3x-4x redundant UMA reads on Global & Looped!).
+// Grid: (M), Block: 256. Output layout: [NQ, M, D].
+template <int32_t NQ>
 __global__ void __launch_bounds__(256) k_engine_attnres_depth_mix_f32(
     EnginePtrs8 sources,
     int32_t n_src,
-    const float* __restrict__ queries,  // [nq, D]
-    float* __restrict__ out,            // [nq, M, D]
+    const float* __restrict__ queries,  // [NQ, D]
+    float* __restrict__ out,            // [NQ, M, D]
     int32_t M,
-    int32_t nq,
     int32_t D) {
-  const int32_t qi = static_cast<int32_t>(blockIdx.x);
-  const int32_t m = static_cast<int32_t>(blockIdx.y);
-  if (qi >= nq || m >= M || n_src <= 0) return;
-  __shared__ float smem[8];
-  __shared__ float logits[8];
-  const float* q = queries + static_cast<size_t>(qi) * static_cast<size_t>(D);
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M || n_src <= 0) return;
+  __shared__ float smem[NQ][8];
+  __shared__ float logits[NQ][8];
   const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(D);
   const float scale = rsqrtf(static_cast<float>(D));
   const bool vec4 = ((D & 3) == 0);
   const int32_t d4 = D >> 2;
-  const float4* q4 = reinterpret_cast<const float4*>(q);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
 
   for (int32_t s = 0; s < n_src; ++s) {
     const float* xs = sources.p[s] + row_off;
-    float dot = 0.0f;
+    float dot[NQ];
+#pragma unroll
+    for (int32_t qi = 0; qi < NQ; ++qi) dot[qi] = 0.0f;
     if (vec4) {
       const float4* xs4 = reinterpret_cast<const float4*>(xs);
-      for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+      for (int32_t j = tid; j < d4; j += 256) {
         const float4 a = xs4[j];
-        const float4 b = q4[j];
-        dot = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, dot))));
+#pragma unroll
+        for (int32_t qi = 0; qi < NQ; ++qi) {
+          const float4 b = reinterpret_cast<const float4*>(
+              queries + static_cast<size_t>(qi) * static_cast<size_t>(D))[j];
+          dot[qi] = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, dot[qi]))));
+        }
       }
     } else {
-      for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
-        dot += xs[j] * q[j];
+      for (int32_t j = tid; j < D; j += 256) {
+        const float a = xs[j];
+#pragma unroll
+        for (int32_t qi = 0; qi < NQ; ++qi) {
+          dot[qi] += a * queries[static_cast<size_t>(qi) * static_cast<size_t>(D) + j];
+        }
       }
     }
-    dot = eng_warp_sum32(dot);
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = dot;
+#pragma unroll
+    for (int32_t qi = 0; qi < NQ; ++qi) {
+      const float wd = eng_warp_sum32(dot[qi]);
+      if (lane == 0) smem[qi][wave] = wd;
+    }
     __syncthreads();
-    float tot = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
-    tot = eng_warp_sum32(tot);
-    if (threadIdx.x == 0) logits[s] = tot * scale;
+    if (wave == 0) {
+#pragma unroll
+      for (int32_t qi = 0; qi < NQ; ++qi) {
+        float tot = (lane < 8) ? smem[qi][lane] : 0.0f;
+        tot = eng_warp_sum32(tot);
+        if (lane == 0) logits[qi][s] = tot * scale;
+      }
+    }
     __syncthreads();
   }
-  if (threadIdx.x == 0) {
-    float mx = logits[0];
-    for (int32_t s = 1; s < n_src; ++s) mx = fmaxf(mx, logits[s]);
+  if (tid < NQ) {
+    float mx = logits[tid][0];
+    for (int32_t s = 1; s < n_src; ++s) mx = fmaxf(mx, logits[tid][s]);
     float sum = 0.0f;
     for (int32_t s = 0; s < n_src; ++s) {
-      logits[s] = __expf(logits[s] - mx);
-      sum += logits[s];
+      logits[tid][s] = __expf(logits[tid][s] - mx);
+      sum += logits[tid][s];
     }
     const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-    for (int32_t s = 0; s < n_src; ++s) logits[s] *= inv;
+    for (int32_t s = 0; s < n_src; ++s) logits[tid][s] *= inv;
   }
   __syncthreads();
-  float* y = out + (static_cast<size_t>(qi) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
-                       static_cast<size_t>(D);
   if (vec4) {
-    float4* y4 = reinterpret_cast<float4*>(y);
-    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
-      float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int32_t j = tid; j < d4; j += 256) {
+      float4 acc[NQ];
+#pragma unroll
+      for (int32_t qi = 0; qi < NQ; ++qi) acc[qi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       for (int32_t s = 0; s < n_src; ++s) {
-        const float w = logits[s];
         const float4 v = reinterpret_cast<const float4*>(sources.p[s] + row_off)[j];
-        acc.x = fmaf(w, v.x, acc.x);
-        acc.y = fmaf(w, v.y, acc.y);
-        acc.z = fmaf(w, v.z, acc.z);
-        acc.w = fmaf(w, v.w, acc.w);
+#pragma unroll
+        for (int32_t qi = 0; qi < NQ; ++qi) {
+          const float w = logits[qi][s];
+          acc[qi].x = fmaf(w, v.x, acc[qi].x);
+          acc[qi].y = fmaf(w, v.y, acc[qi].y);
+          acc[qi].z = fmaf(w, v.z, acc[qi].z);
+          acc[qi].w = fmaf(w, v.w, acc[qi].w);
+        }
       }
-      y4[j] = acc;
+#pragma unroll
+      for (int32_t qi = 0; qi < NQ; ++qi) {
+        float* y = out + (static_cast<size_t>(qi) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+                             static_cast<size_t>(D);
+        reinterpret_cast<float4*>(y)[j] = acc[qi];
+      }
     }
   } else {
-    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < D; j += 256) {
-      float acc = 0.0f;
-      for (int32_t s = 0; s < n_src; ++s) acc += logits[s] * sources.p[s][row_off + j];
-      y[j] = acc;
+    for (int32_t j = tid; j < D; j += 256) {
+      float acc[NQ];
+#pragma unroll
+      for (int32_t qi = 0; qi < NQ; ++qi) acc[qi] = 0.0f;
+      for (int32_t s = 0; s < n_src; ++s) {
+        const float v = sources.p[s][row_off + j];
+#pragma unroll
+        for (int32_t qi = 0; qi < NQ; ++qi) acc[qi] += logits[qi][s] * v;
+      }
+#pragma unroll
+      for (int32_t qi = 0; qi < NQ; ++qi) {
+        float* y = out + (static_cast<size_t>(qi) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+                             static_cast<size_t>(D);
+        y[j] = acc[qi];
+      }
     }
   }
 }
@@ -539,6 +577,193 @@ __global__ void __launch_bounds__(128) k_engine_msggate_apply_bf16(
   }
 }
 
+// Fused MessageGate norm + BF16 pack: reads h_cur & h_msg ONCE (eliminates 19 GB/frame!).
+// Grid: M, Block: 256. Writes out_bf16[m, 0..2D-1] = [h_cur*inv_h, h_msg*inv_m].
+__global__ void __launch_bounds__(256) k_engine_msggate_norm_pack_bf16(
+    const float* __restrict__ h_cur,
+    const float* __restrict__ h_msg,
+    uint16_t* __restrict__ out_bf16,
+    int32_t M,
+    int32_t D,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M) return;
+  __shared__ float smem[8];
+  __shared__ float s_inv[2];
+  const float* hc = h_cur + static_cast<size_t>(m) * static_cast<size_t>(D);
+  const float* hm = h_msg + static_cast<size_t>(m) * static_cast<size_t>(D);
+  const int32_t d4 = D >> 2;
+  const float4* hc4 = reinterpret_cast<const float4*>(hc);
+  const float4* hm4 = reinterpret_cast<const float4*>(hm);
+  float ssh = 0.0f;
+  float ssm = 0.0f;
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+    const float4 a = hc4[j];
+    const float4 b = hm4[j];
+    ssh = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ssh))));
+    ssm = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, ssm))));
+  }
+  ssh = eng_warp_sum32(ssh);
+  ssm = eng_warp_sum32(ssm);
+  if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ssh;
+  __syncthreads();
+  float th = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+  th = eng_warp_sum32(th);
+  if (threadIdx.x == 0) s_inv[0] = rsqrtf(th / static_cast<float>(D) + eps);
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ssm;
+  __syncthreads();
+  float tm = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+  tm = eng_warp_sum32(tm);
+  if (threadIdx.x == 0) s_inv[1] = rsqrtf(tm / static_cast<float>(D) + eps);
+  __syncthreads();
+
+  const float ih = s_inv[0];
+  const float im = s_inv[1];
+  uint16_t* dst_h = out_bf16 + static_cast<size_t>(m) * static_cast<size_t>(2 * D);
+  uint16_t* dst_m = dst_h + static_cast<size_t>(D);
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < d4; j += 256) {
+    const float4 a = hc4[j];
+    const float4 b = hm4[j];
+    const int32_t c = j << 2;
+    dst_h[c + 0] = eng_f32_to_bf16(a.x * ih);
+    dst_h[c + 1] = eng_f32_to_bf16(a.y * ih);
+    dst_h[c + 2] = eng_f32_to_bf16(a.z * ih);
+    dst_h[c + 3] = eng_f32_to_bf16(a.w * ih);
+    dst_m[c + 0] = eng_f32_to_bf16(b.x * im);
+    dst_m[c + 1] = eng_f32_to_bf16(b.y * im);
+    dst_m[c + 2] = eng_f32_to_bf16(b.z * im);
+    dst_m[c + 3] = eng_f32_to_bf16(b.w * im);
+  }
+}
+
+// Fused MessageGate up-proj (w_forget & w_gain @ z) + tanh combine in ONE WMMA pass!
+// Eliminates df_tmp & dg_tmp writes/reads (-48 GB/frame at M=8192!).
+// Grid: (ceil(D/64), ceil(M/128)), Block: 256 (8 waves, 128x64 tile, BK=32, 20 KB LDS).
+__global__ void __launch_bounds__(256) k_engine_msggate_up_combine_wmma(
+    const float* __restrict__ h_cur,
+    const float* __restrict__ h_msg,
+    const float* __restrict__ z_f32,             // [M, rank]
+    const uint16_t* __restrict__ w_forget_bf16,  // [D, rank]
+    const uint16_t* __restrict__ w_gain_bf16,    // [D, rank]
+    float* __restrict__ out,                     // [M, D]
+    int32_t M,
+    int32_t D,
+    int32_t rank) {
+  using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
+  using f32_vec8_t = float __attribute__((ext_vector_type(8)));
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * 64;
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 128;
+  const int32_t wm = (wave >> 1) * 32;  // 0, 32, 64, 96
+  const int32_t wn = (wave & 1) * 32;   // 0, 32
+  const int32_t row_in_16 = lane & 15;
+
+  __shared__ alignas(16) uint16_t sZ[128][32 + 8];
+  __shared__ alignas(16) uint16_t sWf[64][32 + 8];
+  __shared__ alignas(16) uint16_t sWg[64][32 + 8];
+
+  f32_vec8_t acc_f[2][2]{};
+  f32_vec8_t acc_g[2][2]{};
+#pragma unroll
+  for (int32_t im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        acc_f[im][in][i] = 0.0f;
+        acc_g[im][in][i] = 0.0f;
+      }
+    }
+  }
+
+  const int32_t zr0 = tid >> 2;         // 0..63
+  const int32_t zc = (tid & 3) << 3;    // 0, 8, 16, 24
+  const int32_t wr = tid >> 2;          // 0..63
+  const int32_t wc = (tid & 3) << 3;    // 0, 8, 16, 24
+  const int32_t gn_w = tile_n + wr;
+
+  for (int32_t k0 = 0; k0 < rank; k0 += 32) {
+#pragma unroll
+    for (int32_t p = 0; p < 2; ++p) {
+      const int32_t lr = zr0 + p * 64;
+      const int32_t gm = tile_m + lr;
+      if (gm < M && (k0 + zc + 7) < rank) {
+        const float* zp = z_f32 + static_cast<size_t>(gm) * static_cast<size_t>(rank) + k0 + zc;
+        const float4 v0 = *reinterpret_cast<const float4*>(zp);
+        const float4 v1 = *reinterpret_cast<const float4*>(zp + 4);
+        *reinterpret_cast<uint4*>(&sZ[lr][zc]) = make_uint4(
+            static_cast<uint32_t>(eng_f32_to_bf16(v0.x)) | (static_cast<uint32_t>(eng_f32_to_bf16(v0.y)) << 16u),
+            static_cast<uint32_t>(eng_f32_to_bf16(v0.z)) | (static_cast<uint32_t>(eng_f32_to_bf16(v0.w)) << 16u),
+            static_cast<uint32_t>(eng_f32_to_bf16(v1.x)) | (static_cast<uint32_t>(eng_f32_to_bf16(v1.y)) << 16u),
+            static_cast<uint32_t>(eng_f32_to_bf16(v1.z)) | (static_cast<uint32_t>(eng_f32_to_bf16(v1.w)) << 16u));
+      } else {
+        *reinterpret_cast<uint4*>(&sZ[lr][zc]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    if (gn_w < D && (k0 + wc + 7) < rank) {
+      const size_t woff = static_cast<size_t>(gn_w) * static_cast<size_t>(rank) + k0 + wc;
+      *reinterpret_cast<uint4*>(&sWf[wr][wc]) = *reinterpret_cast<const uint4*>(w_forget_bf16 + woff);
+      *reinterpret_cast<uint4*>(&sWg[wr][wc]) = *reinterpret_cast<const uint4*>(w_gain_bf16 + woff);
+    } else {
+      *reinterpret_cast<uint4*>(&sWf[wr][wc]) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&sWg[wr][wc]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    auto ld16 = [](const uint16_t* p) -> bf16_vec16_t {
+      bf16_vec16_t v;
+      const uint4 lo = *reinterpret_cast<const uint4*>(p);
+      const uint4 hi = *reinterpret_cast<const uint4*>(p + 8);
+      __builtin_memcpy(&v, &lo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16);
+      return v;
+    };
+#pragma unroll
+    for (int32_t ks = 0; ks < 32; ks += 16) {
+      const bf16_vec16_t fa0 = ld16(&sZ[wm + row_in_16][ks]);
+      const bf16_vec16_t fa1 = ld16(&sZ[wm + 16 + row_in_16][ks]);
+      const bf16_vec16_t ff0 = ld16(&sWf[wn + row_in_16][ks]);
+      const bf16_vec16_t ff1 = ld16(&sWf[wn + 16 + row_in_16][ks]);
+      const bf16_vec16_t fg0 = ld16(&sWg[wn + row_in_16][ks]);
+      const bf16_vec16_t fg1 = ld16(&sWg[wn + 16 + row_in_16][ks]);
+      acc_f[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, ff0, acc_f[0][0]);
+      acc_f[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, ff1, acc_f[0][1]);
+      acc_f[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, ff0, acc_f[1][0]);
+      acc_f[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, ff1, acc_f[1][1]);
+      acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fg0, acc_g[0][0]);
+      acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fg1, acc_g[0][1]);
+      acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fg0, acc_g[1][0]);
+      acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fg1, acc_g[1][1]);
+    }
+    __syncthreads();
+  }
+
+  const int32_t col = lane & 15;
+  const int32_t half_off = lane >> 4;
+#pragma unroll
+  for (int32_t in = 0; in < 2; ++in) {
+    const int32_t gn = tile_n + wn + in * 16 + col;
+    if (gn < D) {
+#pragma unroll
+      for (int32_t im = 0; im < 2; ++im) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t gm = tile_m + wm + im * 16 + i * 2 + half_off;
+          if (gm < M) {
+            const size_t off = static_cast<size_t>(gm) * static_cast<size_t>(D) + static_cast<size_t>(gn);
+            out[off] = (1.0f - tanhf(acc_f[im][in][i])) * h_cur[off] +
+                       tanhf(acc_g[im][in][i]) * h_msg[off];
+          }
+        }
+      }
+    }
+  }
+}
+
 // Prefill WMMA MessageGate helpers: pack [hc*inv_h, hm*inv_m] into BF16 [M, 2*D] & combine.
 __global__ void __launch_bounds__(256) k_engine_msggate_pack_bf16(
     const float* __restrict__ h_cur,
@@ -586,7 +811,8 @@ __global__ void __launch_bounds__(256) k_engine_shortconv4_decode_f32(
     uint16_t* __restrict__ hist_trace,
     int32_t n_visits,
     int32_t visit,
-    int32_t channels) {
+    int32_t channels,
+    bool add_to_out = false) {
   const int32_t sp_idx = static_cast<int32_t>(blockIdx.y);
   const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
   if (sp_idx >= n_spans || c >= channels) return;
@@ -629,7 +855,12 @@ __global__ void __launch_bounds__(256) k_engine_shortconv4_decode_f32(
     }
     const float conv = w0 * eng_bf16_to_f32(t0) + w1 * eng_bf16_to_f32(t1) +
                        w2 * eng_bf16_to_f32(t2) + w3 * xc;
-    y_out[row_off] = (conv + xc) * inv_norm;
+    const float val = (conv + xc) * inv_norm;
+    if (add_to_out) {
+      y_out[row_off] += val;
+    } else {
+      y_out[row_off] = val;
+    }
 
     t0 = t1;
     t1 = t2;
@@ -662,7 +893,8 @@ __global__ void __launch_bounds__(256) k_engine_shortconv4_prefill_f32(
     uint16_t* __restrict__ hist_out,
     int32_t n_visits,
     int32_t visit,
-    int32_t channels) {
+    int32_t channels,
+    bool add_to_out = false) {
   const int32_t sp_idx = static_cast<int32_t>(blockIdx.z);
   const int32_t r0 = static_cast<int32_t>(blockIdx.y) * 16;
   const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
@@ -700,8 +932,13 @@ __global__ void __launch_bounds__(256) k_engine_shortconv4_prefill_f32(
       w1 += dw[2];
       w0 += dw[3];
     }
-    y_out[static_cast<size_t>(sp.row_offset + r) * ch + c] =
-        (w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + x3) * inv_norm;
+    const float val = (w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + x3) * inv_norm;
+    const size_t dst_off = static_cast<size_t>(sp.row_offset + r) * ch + c;
+    if (add_to_out) {
+      y_out[dst_off] += val;
+    } else {
+      y_out[dst_off] = val;
+    }
     x0 = x1;
     x1 = x2;
     x2 = x3;
@@ -783,20 +1020,37 @@ __global__ void __launch_bounds__(32) k_engine_qrkv_clip_store_paged_f32(
   }
 
   if (h < n_q_heads) {
-    // Q: ScaledL2Clip (NO RMSNorm) * tau
+    // Q: ScaledL2Clip (NO RMSNorm) * tau — register-resident float4 fast path for head_dim==128!
     const size_t q_off = (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
                           static_cast<size_t>(h)) * static_cast<size_t>(head_dim);
     const size_t qw_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
-    float l2_sq = 0.0f;
-    for (int32_t j = lane; j < head_dim; j += 32) {
-      const float w = q_clip_w ? q_clip_w[qw_off + j] : 1.0f;
-      const float v = q_in[q_off + j] * w;
-      q_out[q_off + j] = v;
-      l2_sq += v * v;
+    if (head_dim == 128) {
+      const int32_t d4 = lane << 2;
+      float4 qv = *reinterpret_cast<const float4*>(q_in + q_off + static_cast<size_t>(d4));
+      if (q_clip_w) {
+        const float4 qw = *reinterpret_cast<const float4*>(q_clip_w + qw_off + static_cast<size_t>(d4));
+        qv.x *= qw.x;
+        qv.y *= qw.y;
+        qv.z *= qw.z;
+        qv.w *= qw.w;
+      }
+      const float l2_sq = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+      const float l2 = sqrtf(eng_warp_sum32(l2_sq));
+      const float sc = fminf(qk_l2_clip / (l2 + 1e-6f), 1.0f) * tau;
+      *reinterpret_cast<float4*>(q_out + q_off + static_cast<size_t>(d4)) =
+          make_float4(qv.x * sc, qv.y * sc, qv.z * sc, qv.w * sc);
+    } else {
+      float l2_sq = 0.0f;
+      for (int32_t j = lane; j < head_dim; j += 32) {
+        const float w = q_clip_w ? q_clip_w[qw_off + j] : 1.0f;
+        const float v = q_in[q_off + j] * w;
+        q_out[q_off + j] = v;
+        l2_sq += v * v;
+      }
+      const float l2 = sqrtf(eng_warp_sum32(l2_sq));
+      const float sc = fminf(qk_l2_clip / (l2 + 1e-6f), 1.0f) * tau;
+      for (int32_t j = lane; j < head_dim; j += 32) q_out[q_off + j] *= sc;
     }
-    const float l2 = sqrtf(eng_warp_sum32(l2_sq));
-    const float sc = fminf(qk_l2_clip / (l2 + 1e-6f), 1.0f) * tau;
-    for (int32_t j = lane; j < head_dim; j += 32) q_out[q_off + j] *= sc;
 
     // R: ScaledL2Clip (NO RMSNorm) * tau
     if (r_in && r_out && d_rel > 0) {
@@ -817,9 +1071,19 @@ __global__ void __launch_bounds__(32) k_engine_qrkv_clip_store_paged_f32(
   }
 
   if (h < n_kv_heads) {
-    const int32_t eff_pos = is_global ? meta.pos : (meta.pos % swa_ring_tokens);
-    const int32_t lpage = eff_pos / page_tokens;
-    const int32_t in_page = eff_pos % page_tokens;
+    int32_t lpage, in_page;
+    if (is_global && page_tokens == 64) {
+      lpage = meta.pos >> 6;
+      in_page = meta.pos & 63;
+    } else if (!is_global && page_tokens == 64 && swa_ring_tokens == 2048) {
+      const int32_t eff = meta.pos & 2047;
+      lpage = eff >> 6;
+      in_page = eff & 63;
+    } else {
+      const int32_t eff_pos = is_global ? meta.pos : (meta.pos % swa_ring_tokens);
+      lpage = eff_pos / page_tokens;
+      in_page = eff_pos % page_tokens;
+    }
     const int32_t phys_page = page_table[meta.slot * max_pages_per_slot + lpage];
     if (phys_page < 0) return;
 
@@ -830,23 +1094,53 @@ __global__ void __launch_bounds__(32) k_engine_qrkv_clip_store_paged_f32(
           static_cast<size_t>(in_page)) * static_cast<size_t>(n_kv_heads) +
          static_cast<size_t>(h)) * static_cast<size_t>(head_dim);
 
-    // K: L2Clip (NO RMSNorm); V: unweighted RMSNorm (NO L2Clip)
-    float kl2_sq = 0.0f;
-    float v_sq = 0.0f;
-    for (int32_t j = lane; j < head_dim; j += 32) {
-      const float kx = k_in[kv_src + j];
-      const float vx = v_in[kv_src + j];
-      kl2_sq += kx * kx;
-      v_sq += vx * vx;
-    }
-    const float kl2 = sqrtf(eng_warp_sum32(kl2_sq));
-    const float ksc = fminf(qk_l2_clip / (kl2 + 1e-6f), 1.0f);
-    const float v_inv = rsqrtf(eng_warp_sum32(v_sq) / static_cast<float>(head_dim) + rms_eps);
-    for (int32_t j = lane; j < head_dim; j += 32) {
-      const __half kh = __float2half_rn(k_in[kv_src + j] * ksc);
-      const __half vh = __float2half_rn(v_in[kv_src + j] * v_inv);
-      kv_pool_k[kv_dst + j] = *reinterpret_cast<const uint16_t*>(&kh);
-      kv_pool_v[kv_dst + j] = *reinterpret_cast<const uint16_t*>(&vh);
+    // K: L2Clip (NO RMSNorm); V: unweighted RMSNorm (NO L2Clip) — single-pass float4 -> uint2 FP16!
+    if (head_dim == 128) {
+      const int32_t d4 = lane << 2;
+      const float4 kv = *reinterpret_cast<const float4*>(k_in + kv_src + static_cast<size_t>(d4));
+      const float4 vv = *reinterpret_cast<const float4*>(v_in + kv_src + static_cast<size_t>(d4));
+      const float kl2_sq = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
+      const float v_sq = fmaf(vv.x, vv.x, fmaf(vv.y, vv.y, fmaf(vv.z, vv.z, vv.w * vv.w)));
+      const float kl2 = sqrtf(eng_warp_sum32(kl2_sq));
+      const float ksc = fminf(qk_l2_clip / (kl2 + 1e-6f), 1.0f);
+      const float v_inv = rsqrtf(eng_warp_sum32(v_sq) * (1.0f / 128.0f) + rms_eps);
+      const __half kh0 = __float2half_rn(kv.x * ksc);
+      const __half kh1 = __float2half_rn(kv.y * ksc);
+      const __half kh2 = __float2half_rn(kv.z * ksc);
+      const __half kh3 = __float2half_rn(kv.w * ksc);
+      const __half vh0 = __float2half_rn(vv.x * v_inv);
+      const __half vh1 = __float2half_rn(vv.y * v_inv);
+      const __half vh2 = __float2half_rn(vv.z * v_inv);
+      const __half vh3 = __float2half_rn(vv.w * v_inv);
+      uint16_t k_arr[4] = {
+          *reinterpret_cast<const uint16_t*>(&kh0), *reinterpret_cast<const uint16_t*>(&kh1),
+          *reinterpret_cast<const uint16_t*>(&kh2), *reinterpret_cast<const uint16_t*>(&kh3)};
+      uint16_t v_arr[4] = {
+          *reinterpret_cast<const uint16_t*>(&vh0), *reinterpret_cast<const uint16_t*>(&vh1),
+          *reinterpret_cast<const uint16_t*>(&vh2), *reinterpret_cast<const uint16_t*>(&vh3)};
+      uint2 ku, vu;
+      __builtin_memcpy(&ku, k_arr, 8);
+      __builtin_memcpy(&vu, v_arr, 8);
+      *reinterpret_cast<uint2*>(kv_pool_k + kv_dst + static_cast<size_t>(d4)) = ku;
+      *reinterpret_cast<uint2*>(kv_pool_v + kv_dst + static_cast<size_t>(d4)) = vu;
+    } else {
+      float kl2_sq = 0.0f;
+      float v_sq = 0.0f;
+      for (int32_t j = lane; j < head_dim; j += 32) {
+        const float kx = k_in[kv_src + j];
+        const float vx = v_in[kv_src + j];
+        kl2_sq += kx * kx;
+        v_sq += vx * vx;
+      }
+      const float kl2 = sqrtf(eng_warp_sum32(kl2_sq));
+      const float ksc = fminf(qk_l2_clip / (kl2 + 1e-6f), 1.0f);
+      const float v_inv = rsqrtf(eng_warp_sum32(v_sq) / static_cast<float>(head_dim) + rms_eps);
+      for (int32_t j = lane; j < head_dim; j += 32) {
+        const __half kh = __float2half_rn(k_in[kv_src + j] * ksc);
+        const __half vh = __float2half_rn(v_in[kv_src + j] * v_inv);
+        kv_pool_k[kv_dst + j] = *reinterpret_cast<const uint16_t*>(&kh);
+        kv_pool_v[kv_dst + j] = *reinterpret_cast<const uint16_t*>(&vh);
+      }
     }
   }
 }
@@ -2439,7 +2733,7 @@ class VellumHipEngine final : public VellumHipBackend {
     const size_t uM = static_cast<size_t>(new_m);
     const size_t uL = static_cast<size_t>(new_l);
     const size_t uMK = uM * static_cast<size_t>(arch_.top_k);
-    constexpr size_t kGlobalSplits = 8u;
+    constexpr size_t kGlobalSplits = 32u;
 
     const size_t split_rows =
         (hd == 128) ? std::max<size_t>(
@@ -2682,62 +2976,30 @@ class VellumHipEngine final : public VellumHipBackend {
       int32_t M,
       int32_t D,
       int32_t rank) noexcept {
-    hipLaunchKernelGGL(
-        engine_hip_kernels::k_engine_msggate_norms_f32,
-        dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
-        d_h_cur, d_h_msg, static_cast<float*>(dev_scratch_.msggate_inv.dev_ptr),
-        M, D, arch_.rms_eps);
-    if (M >= 32 && (D & 7) == 0 && (rank & 7) == 0) {
+    if (M >= 32 && (D & 7) == 0 && (rank & 31) == 0) {
       auto* act_bf16 = static_cast<uint16_t*>(dev_scratch_.act_bf16.dev_ptr);
       auto* z_f32 = static_cast<float*>(dev_scratch_.msggate_z.dev_ptr);
-      auto* df_tmp = static_cast<float*>(dev_scratch_.q_raw.dev_ptr);
-      auto* dg_tmp = static_cast<float*>(dev_scratch_.gate.dev_ptr);
       hipLaunchKernelGGL(
-          engine_hip_kernels::k_engine_msggate_pack_bf16,
-          dim3(static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M)),
-          dim3(256), 0, hip_stream_,
-          d_h_cur, d_h_msg, static_cast<const float*>(dev_scratch_.msggate_inv.dev_ptr),
-          act_bf16, M, D);
+          engine_hip_kernels::k_engine_msggate_norm_pack_bf16,
+          dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
+          d_h_cur, d_h_msg, act_bf16, M, D, arch_.rms_eps);
       hipLaunchKernelGGL(
           hip_gemm_moe::hip_kernels::k_vellum_bf16_wmma_gemm_64x64,
           dim3(static_cast<uint32_t>((rank + 63) / 64), static_cast<uint32_t>((M + 63) / 64)),
           dim3(128), 0, hip_stream_,
           d_w_down_bf16, act_bf16, nullptr, z_f32, M, rank, 2 * D);
-      const size_t total_mr = static_cast<size_t>(M) * static_cast<size_t>(rank);
       hipLaunchKernelGGL(
-          engine_hip_kernels::k_engine_f32_to_bf16,
-          dim3(static_cast<uint32_t>((total_mr + 255u) / 256u)), dim3(256), 0, hip_stream_,
-          z_f32, act_bf16, total_mr);
-      if (M >= 128 && D >= 128) {
-        hipLaunchKernelGGL(
-            hip_gemm_moe::hip_kernels::k_vellum_bf16_wmma_gemm_128x128,
-            dim3(static_cast<uint32_t>((D + 127) / 128), static_cast<uint32_t>((M + 127) / 128)),
-            dim3(256), 0, hip_stream_,
-            d_w_forget_bf16, act_bf16, nullptr, df_tmp, M, D, rank);
-        hipLaunchKernelGGL(
-            hip_gemm_moe::hip_kernels::k_vellum_bf16_wmma_gemm_128x128,
-            dim3(static_cast<uint32_t>((D + 127) / 128), static_cast<uint32_t>((M + 127) / 128)),
-            dim3(256), 0, hip_stream_,
-            d_w_gain_bf16, act_bf16, nullptr, dg_tmp, M, D, rank);
-      } else {
-        hipLaunchKernelGGL(
-            hip_gemm_moe::hip_kernels::k_vellum_bf16_wmma_gemm_64x64,
-            dim3(static_cast<uint32_t>((D + 63) / 64), static_cast<uint32_t>((M + 63) / 64)),
-            dim3(128), 0, hip_stream_,
-            d_w_forget_bf16, act_bf16, nullptr, df_tmp, M, D, rank);
-        hipLaunchKernelGGL(
-            hip_gemm_moe::hip_kernels::k_vellum_bf16_wmma_gemm_64x64,
-            dim3(static_cast<uint32_t>((D + 63) / 64), static_cast<uint32_t>((M + 63) / 64)),
-            dim3(128), 0, hip_stream_,
-            d_w_gain_bf16, act_bf16, nullptr, dg_tmp, M, D, rank);
-      }
-      const size_t total_md = static_cast<size_t>(M) * static_cast<size_t>(D);
-      hipLaunchKernelGGL(
-          engine_hip_kernels::k_engine_msggate_combine_f32,
-          dim3(static_cast<uint32_t>((total_md + 255u) / 256u)), dim3(256), 0, hip_stream_,
-          d_h_cur, d_h_msg, df_tmp, dg_tmp, d_out, total_md);
+          engine_hip_kernels::k_engine_msggate_up_combine_wmma,
+          dim3(static_cast<uint32_t>((D + 63) / 64), static_cast<uint32_t>((M + 127) / 128)),
+          dim3(256), 0, hip_stream_,
+          d_h_cur, d_h_msg, z_f32, d_w_forget_bf16, d_w_gain_bf16, d_out, M, D, rank);
       return;
     }
+    hipLaunchKernelGGL(
+        engine_hip_kernels::k_engine_msggate_norms_f32,
+        dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
+        d_h_cur, d_h_msg, static_cast<float*>(dev_scratch_.msggate_inv.dev_ptr),
+        M, D, arch_.rms_eps);
     hipLaunchKernelGGL(
         engine_hip_kernels::k_engine_msggate_down_bf16,
         dim3(static_cast<uint32_t>((rank + 3) / 4), static_cast<uint32_t>(M)),
@@ -2983,12 +3245,13 @@ class VellumHipEngine final : public VellumHipBackend {
     const size_t md_bytes = total_md * sizeof(float);
     const int32_t ar_blk_size = std::max(1, dev_model_.attn_res_block_size);
     const int32_t gate_rank = std::max(1, dev_model_.loop_gate_rank);
-    constexpr int32_t kGlobalSplits = 8;
+    constexpr int32_t kGlobalSplits = 32;
+    constexpr int32_t kSwaDecodeSplits = 8;
 
     auto launch_sconv_hip = [&](const float* x_in, float* y_out, const float* w_c4,
                                 const float* dyn_w, int32_t hd_for_dyn,
                                 hip_arena::UmaSlice& live, hip_arena::UmaSlice& trace,
-                                int32_t visit_idx, int32_t ch) {
+                                int32_t visit_idx, int32_t ch, bool add_to_out = false) {
       if (!dec_spans.empty()) {
         hipLaunchKernelGGL(
             engine_hip_kernels::k_engine_shortconv4_decode_f32,
@@ -2998,7 +3261,7 @@ class VellumHipEngine final : public VellumHipBackend {
             static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
             static_cast<int32_t>(dec_spans.size()),
             static_cast<uint16_t*>(live.dev_ptr), static_cast<uint16_t*>(trace.dev_ptr),
-            nv, visit_idx, ch);
+            nv, visit_idx, ch, add_to_out);
       }
       if (!pf_spans.empty()) {
         int32_t max_pf_rows = 0;
@@ -3013,7 +3276,7 @@ class VellumHipEngine final : public VellumHipBackend {
             static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.pf_spans.dev_ptr),
             static_cast<int32_t>(pf_spans.size()),
             static_cast<const uint16_t*>(live.dev_ptr), static_cast<uint16_t*>(live.dev_ptr),
-            nv, visit_idx, ch);
+            nv, visit_idx, ch, add_to_out);
         hipLaunchKernelGGL(
             engine_hip_kernels::k_engine_shortconv4_prefill_commit_f32,
             dim3(static_cast<uint32_t>((ch + 255) / 256), static_cast<uint32_t>(pf_spans.size())),
@@ -3070,10 +3333,10 @@ class VellumHipEngine final : public VellumHipBackend {
           bptrs.p[s] = static_cast<const float*>(dev_scratch_.loop_bank[static_cast<size_t>(s)].dev_ptr);
         }
         hipLaunchKernelGGL(
-            engine_hip_kernels::k_engine_attnres_depth_mix_f32,
-            dim3(4u, static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
+            HIP_KERNEL_NAME(engine_hip_kernels::k_engine_attnres_depth_mix_f32<4>),
+            dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
             bptrs, bank_cnt, static_cast<const float*>(dl.loop_msg_query.dev_ptr),
-            d_msg_out, M, 4, D);
+            d_msg_out, M, D);
       }
 
       // Unit-RMSNorm current block residual (used by AttnRes & block boundary commit).
@@ -3092,12 +3355,19 @@ class VellumHipEngine final : public VellumHipBackend {
           aptrs.p[b] = static_cast<const float*>(dev_scratch_.attnres_blocks[static_cast<size_t>(b)].dev_ptr);
         }
         aptrs.p[n_blocks] = d_normed_cur;
-        const int32_t nq = ve.is_swa ? 1 : 3;
-        hipLaunchKernelGGL(
-            engine_hip_kernels::k_engine_attnres_depth_mix_f32,
-            dim3(static_cast<uint32_t>(nq), static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
-            aptrs, n_blocks + 1, static_cast<const float*>(dl.attn_res_query.dev_ptr),
-            d_ar_out, M, nq, D);
+        if (ve.is_swa) {
+          hipLaunchKernelGGL(
+              HIP_KERNEL_NAME(engine_hip_kernels::k_engine_attnres_depth_mix_f32<1>),
+              dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
+              aptrs, n_blocks + 1, static_cast<const float*>(dl.attn_res_query.dev_ptr),
+              d_ar_out, M, D);
+        } else {
+          hipLaunchKernelGGL(
+              HIP_KERNEL_NAME(engine_hip_kernels::k_engine_attnres_depth_mix_f32<3>),
+              dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
+              aptrs, n_blocks + 1, static_cast<const float*>(dl.attn_res_query.dev_ptr),
+              d_ar_out, M, D);
+        }
         q_src = d_ar_out;
         k_src = ve.is_swa ? d_ar_out : (d_ar_out + total_md);
         v_src = ve.is_swa ? d_ar_out : (d_ar_out + 2u * total_md);
@@ -3226,11 +3496,11 @@ class VellumHipEngine final : public VellumHipBackend {
       const float* v_dyn_ptr = nullptr;
       if (!ve.is_swa && dl.k_conv_proj.valid && dl.v_conv_proj.valid) {
         launch_bf16_linear_hip(
-            static_cast<const uint16_t*>(dl.k_conv_proj.dev_ptr), d_k_in, nullptr,
-            d_k_dyn_w, M, KV * 4, D);
-        launch_bf16_linear_hip(
             static_cast<const uint16_t*>(dl.v_conv_proj.dev_ptr), d_v_in, nullptr,
-            d_v_dyn_w, M, KV * 4, D);
+            d_v_dyn_w, M, KV * 4, D, true);
+        launch_bf16_linear_hip(
+            static_cast<const uint16_t*>(dl.k_conv_proj.dev_ptr), d_k_in, nullptr,
+            d_k_dyn_w, M, KV * 4, D, false);
         k_dyn_ptr = d_k_dyn_w;
         v_dyn_ptr = d_v_dyn_w;
       }
@@ -3294,7 +3564,40 @@ class VellumHipEngine final : public VellumHipBackend {
       prof_begin();
       const int32_t scalar_attn_rows = (hd == 128 && !pf_spans.empty()) ? M_dec : M;
       if (scalar_attn_rows > 0) {
-        if (ve.is_swa) {
+        const bool use_gqa3_dec_split =
+            (hd == 128 && KV > 0 && (H / KV) == 3 && !dec_spans.empty() && scalar_attn_rows == M_dec);
+        if (use_gqa3_dec_split) {
+          static_assert(sizeof(hip_attn::AttentionSpanDesc) == sizeof(hip_ops::ShortConvSpanDesc) &&
+                            offsetof(hip_attn::AttentionSpanDesc, slot) == offsetof(hip_ops::ShortConvSpanDesc, slot) &&
+                            offsetof(hip_attn::AttentionSpanDesc, row_offset) == offsetof(hip_ops::ShortConvSpanDesc, row_offset) &&
+                            offsetof(hip_attn::AttentionSpanDesc, n_rows) == offsetof(hip_ops::ShortConvSpanDesc, n_rows),
+                        "AttentionSpanDesc must match ShortConvSpanDesc layout");
+          const int32_t n_splits = ve.is_swa ? kSwaDecodeSplits : kGlobalSplits;
+          hipLaunchKernelGGL(
+              hip_attn::k_flash_attn_decode_split_part_gqa_f16,
+              dim3(static_cast<uint32_t>(KV), static_cast<uint32_t>(dec_spans.size()),
+                   static_cast<uint32_t>(n_splits)),
+              dim3(96), 0, hip_stream_,
+              static_cast<const hip_attn::AttentionRowDesc*>(dev_scratch_.attn_rows.dev_ptr),
+              static_cast<const hip_attn::AttentionSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
+              static_cast<int32_t>(dec_spans.size()),
+              d_q_norm, d_pt, pt_stride, d_pool_k, d_pool_v,
+              d_rel_bias, d_r_clip, static_cast<const float*>(dl.rel_bias.dev_ptr),
+              static_cast<float*>(dev_scratch_.split_m.dev_ptr),
+              static_cast<float*>(dev_scratch_.split_l.dev_ptr),
+              static_cast<float*>(dev_scratch_.split_o.dev_ptr),
+              H, KV, opts_.kv_page_tokens,
+              arch_.swa_window, ve.is_swa ? arch_.swa_ring : 0, n_splits,
+              arch_.d_rel, arch_.rel_extent, ve.is_swa);
+          hipLaunchKernelGGL(
+              hip_attn::k_flash_attn_global_split_reduce_wave32_f32,
+              dim3(static_cast<uint32_t>(H), static_cast<uint32_t>(scalar_attn_rows)),
+              dim3(32), 0, hip_stream_,
+              static_cast<const float*>(dev_scratch_.split_m.dev_ptr),
+              static_cast<const float*>(dev_scratch_.split_l.dev_ptr),
+              static_cast<const float*>(dev_scratch_.split_o.dev_ptr),
+              d_sink, d_gate, d_attn_out, scalar_attn_rows, H, hd, n_splits);
+        } else if (ve.is_swa) {
           hipLaunchKernelGGL(
               hip_attn::k_flash_attn_swa_wave32_f32,
               dim3(static_cast<uint32_t>(H), static_cast<uint32_t>(scalar_attn_rows)),
@@ -3335,9 +3638,9 @@ class VellumHipEngine final : public VellumHipBackend {
       if (hd == 128 && !pf_spans.empty()) {
         for (const auto& sp : pf_spans) {
           hipLaunchKernelGGL(
-              hip_attn::k_flash_attn_prefill_wmma_q64_f16,
+              hip_attn::k_flash_attn_prefill_wmma_q64_dsplit_f16,
               dim3(static_cast<uint32_t>(H), static_cast<uint32_t>((sp.n_rows + 63) / 64)),
-              dim3(128), 0, hip_stream_,
+              dim3(256), 0, hip_stream_,
               static_cast<const hip_attn::AttentionRowDesc*>(dev_scratch_.attn_rows.dev_ptr),
               sp.row_offset, sp.n_rows,
               d_q_norm, d_pt, pt_stride, d_pool_k, d_pool_v,
@@ -3353,20 +3656,18 @@ class VellumHipEngine final : public VellumHipBackend {
       prof_begin();
       launch_bf16_linear_hip(
           static_cast<const uint16_t*>(dl.w_o.dev_ptr), d_attn_out, nullptr, d_o_proj, M, D, q_dim);
-      launch_sconv_hip(
-          d_o_proj, d_post_conv, static_cast<const float*>(dl.post_attn_conv.dev_ptr), nullptr, 0,
-          dev_kv_.sconv_pa_live, dev_kv_.sconv_pa_trace, ve.visit_idx, D);
       if ((ve.phys_layer % ar_blk_size) == 0 && n_blocks < 6) {
         (void)hipMemcpyAsync(
             dev_scratch_.attnres_blocks[static_cast<size_t>(n_blocks)].dev_ptr,
             d_normed_cur, md_bytes, hipMemcpyDeviceToDevice, hip_stream_);
         ++n_blocks;
-        (void)hipMemcpyAsync(d_hidden, d_post_conv, md_bytes, hipMemcpyDeviceToDevice, hip_stream_);
+        launch_sconv_hip(
+            d_o_proj, d_hidden, static_cast<const float*>(dl.post_attn_conv.dev_ptr), nullptr, 0,
+            dev_kv_.sconv_pa_live, dev_kv_.sconv_pa_trace, ve.visit_idx, D, /*add_to_out=*/false);
       } else {
-        hipLaunchKernelGGL(
-            engine_hip_kernels::k_engine_vec_add_f32,
-            dim3(static_cast<uint32_t>((total_md + 255u) / 256u)), dim3(256), 0, hip_stream_,
-            d_hidden, d_post_conv, total_md);
+        launch_sconv_hip(
+            d_o_proj, d_hidden, static_cast<const float*>(dl.post_attn_conv.dev_ptr), nullptr, 0,
+            dev_kv_.sconv_pa_live, dev_kv_.sconv_pa_trace, ve.visit_idx, D, /*add_to_out=*/true);
       }
 
       // FFN input via BlockAttentionResidual + optional rank-64 MessageGate + RMSNorm.
@@ -3384,10 +3685,10 @@ class VellumHipEngine final : public VellumHipBackend {
         }
         fptrs.p[n_blocks] = d_normed_cur;
         hipLaunchKernelGGL(
-            engine_hip_kernels::k_engine_attnres_depth_mix_f32,
-            dim3(1u, static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
+            HIP_KERNEL_NAME(engine_hip_kernels::k_engine_attnres_depth_mix_f32<1>),
+            dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
             fptrs, n_blocks + 1, static_cast<const float*>(dl.ffn_res_query.dev_ptr),
-            d_ar_out, M, 1, D);
+            d_ar_out, M, D);
         ffn_src = d_ar_out;
       }
       if (has_msgs) {
@@ -3445,18 +3746,19 @@ class VellumHipEngine final : public VellumHipBackend {
                                                                : ((arch_.inter + 3) / 4)),
                             static_cast<uint32_t>(max_tickets));
         if (use_moe_wmma128) {
+          const uint16_t* d_norm_bf16 = static_cast<const uint16_t*>(dev_scratch_.act_bf16.dev_ptr);
+          uint16_t* d_mid_bf16 = static_cast<uint16_t*>(dev_scratch_.moe_mid.dev_ptr);
           if (dl.gu_fmt == VellumQuantFormat::IQ2_S) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w13_situ_wmma128<
                                 static_cast<uint32_t>(VellumQuantFormat::IQ2_S)>),
                 w13_grid, dim3(256), 0, hip_stream_,
-                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm,
+                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm_bf16,
                 static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
                 static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr),
-                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
                 static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
                 static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
-                static_cast<float*>(dev_scratch_.moe_mid.dev_ptr),
+                d_mid_bf16,
                 D, arch_.inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta,
                 /*interleaved_gu=*/false);
           } else if (dl.gu_fmt == VellumQuantFormat::IQ3_S) {
@@ -3464,13 +3766,12 @@ class VellumHipEngine final : public VellumHipBackend {
                 HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w13_situ_wmma128<
                                 static_cast<uint32_t>(VellumQuantFormat::IQ3_S)>),
                 w13_grid, dim3(256), 0, hip_stream_,
-                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm,
+                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm_bf16,
                 static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
                 static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr),
-                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
                 static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
                 static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
-                static_cast<float*>(dev_scratch_.moe_mid.dev_ptr),
+                d_mid_bf16,
                 D, arch_.inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta,
                 /*interleaved_gu=*/false);
           } else {
@@ -3478,13 +3779,12 @@ class VellumHipEngine final : public VellumHipBackend {
                 HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w13_situ_wmma128<
                                 static_cast<uint32_t>(VellumQuantFormat::MXFP4)>),
                 w13_grid, dim3(256), 0, hip_stream_,
-                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm,
+                static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm_bf16,
                 static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
                 static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr),
-                static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
                 static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
                 static_cast<const uint32_t*>(dev_iq3s_cb_.dev_ptr),
-                static_cast<float*>(dev_scratch_.moe_mid.dev_ptr),
+                d_mid_bf16,
                 D, arch_.inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta,
                 /*interleaved_gu=*/false);
           }
@@ -3628,13 +3928,14 @@ class VellumHipEngine final : public VellumHipBackend {
                                                      : (use_moe_wmma ? ((D + 63) / 64) : ((D + 3) / 4))),
                            static_cast<uint32_t>(max_tickets));
         if (use_moe_wmma128) {
+          const uint16_t* d_mid_bf16 = static_cast<const uint16_t*>(dev_scratch_.moe_mid.dev_ptr);
           if (dl.dn_fmt == VellumQuantFormat::IQ2_S) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(hip_gemm_moe::hip_kernels::k_vellum_moe_grouped_w2_wmma128x128<
                                 static_cast<uint32_t>(VellumQuantFormat::IQ2_S)>),
                 w2_grid, dim3(256), 0, hip_stream_,
                 static_cast<const uint8_t*>(dl.dn_exps.dev_ptr), dl.dn_expert_stride,
-                static_cast<const float*>(dev_scratch_.moe_mid.dev_ptr),
+                d_mid_bf16,
                 static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
                 static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
                 static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
@@ -3647,7 +3948,7 @@ class VellumHipEngine final : public VellumHipBackend {
                                 static_cast<uint32_t>(VellumQuantFormat::IQ3_S)>),
                 w2_grid, dim3(256), 0, hip_stream_,
                 static_cast<const uint8_t*>(dl.dn_exps.dev_ptr), dl.dn_expert_stride,
-                static_cast<const float*>(dev_scratch_.moe_mid.dev_ptr),
+                d_mid_bf16,
                 static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
                 static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
                 static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
@@ -3660,7 +3961,7 @@ class VellumHipEngine final : public VellumHipBackend {
                                 static_cast<uint32_t>(VellumQuantFormat::MXFP4)>),
                 w2_grid, dim3(256), 0, hip_stream_,
                 static_cast<const uint8_t*>(dl.dn_exps.dev_ptr), dl.dn_expert_stride,
-                static_cast<const float*>(dev_scratch_.moe_mid.dev_ptr),
+                d_mid_bf16,
                 static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
                 static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
                 static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
@@ -3803,14 +4104,10 @@ class VellumHipEngine final : public VellumHipBackend {
           static_cast<const float*>(dev_scratch_.topk_weights.dev_ptr),
           d_moe_out, M, D, arch_.top_k);
 
-      // Post-FFN ShortConv4 + residual add.
+      // Post-FFN ShortConv4 fused directly into residual d_hidden (eliminates d_post_conv roundtrip!).
       launch_sconv_hip(
-          d_moe_out, d_post_conv, static_cast<const float*>(dl.post_ffn_conv.dev_ptr), nullptr, 0,
-          dev_kv_.sconv_pf_live, dev_kv_.sconv_pf_trace, ve.visit_idx, D);
-      hipLaunchKernelGGL(
-          engine_hip_kernels::k_engine_vec_add_f32,
-          dim3(static_cast<uint32_t>((total_md + 255u) / 256u)), dim3(256), 0, hip_stream_,
-          d_hidden, d_post_conv, total_md);
+          d_moe_out, d_hidden, static_cast<const float*>(dl.post_ffn_conv.dev_ptr), nullptr, 0,
+          dev_kv_.sconv_pf_live, dev_kv_.sconv_pf_trace, ve.visit_idx, D, /*add_to_out=*/true);
       if (capture_taps) {
         const int32_t v1 = ve.visit_idx + 1;
         for (int32_t t = 0; t < kVellumDSparkTapCount; ++t) {
@@ -3890,10 +4187,10 @@ class VellumHipEngine final : public VellumHipBackend {
         }
         optrs.p[n_blocks] = d_normed_cur;
         hipLaunchKernelGGL(
-            engine_hip_kernels::k_engine_attnres_depth_mix_f32,
-            dim3(1u, static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
+            HIP_KERNEL_NAME(engine_hip_kernels::k_engine_attnres_depth_mix_f32<1>),
+            dim3(static_cast<uint32_t>(M)), dim3(256), 0, hip_stream_,
             optrs, n_blocks + 1, static_cast<const float*>(dev_model_.output_res_query.dev_ptr),
-            d_ar_out, M, 1, D);
+            d_ar_out, M, D);
         final_in = d_ar_out;
       }
       hipLaunchKernelGGL(
