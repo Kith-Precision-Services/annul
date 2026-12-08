@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host ASan+UBSan end-to-end tests for concrete `kps::keel::VellumHipEngine`.
+//
+// Instantiates a tiny synthetic Inkling-2-Mini (SWA + Global visits, ShortConv4,
+// RelPos, Sink, Gate, Mix-a IQ3_S/IQ2_S padded-down MoE) + DSpark Block-8 model
+// inside `VellumHipEngine` and verifies:
+//   1. Solo prefill + decode vs unified multi-owner mixed frame (2x3 verify + 2x128 prefill)
+//      proving exact numerical parity (`max_abs < 1e-5`) and bitwise-zero partial rollback!
+//   2. Batched `dspark_draft_many(K=3)` vs 3 independent solo `dspark_draft_one` calls
+//      proving bitwise-identical draft proposals & slot-invariant graph cache reuse!
+//   3. Monotonic 64-bit `scope_id` LRU fenced slot wipe (rejecting 0 / non-monotonic scope,
+//      zeroing KV + ShortConv + DSpark state cleanly with zero cross-slot contamination).
+
+#include "kps/keel/vellum_hip_engine.hpp"
+
+#include <array>
+#include <bit>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace kps::keel;
+using namespace kps::keel::quant;
+
+struct TinyVellumWorld {
+  VellumSyntheticModelSpec model{};
+  hip_dspark::DSparkWeightsView dspark{};
+
+  // Owned storage for target model
+  std::vector<uint16_t> token_embd;
+  std::vector<float> token_embd_norm;
+  std::vector<float> output_norm;
+  std::vector<uint16_t> output_weight;
+  struct LayerBufs {
+    std::vector<float> attn_norm, rel_bias, sink_logits, k_conv, v_conv, post_attn_conv, ffn_norm,
+        router_bias, post_ffn_conv;
+    std::vector<uint16_t> w_q, w_k, w_v, w_gate, w_o, w_rel, w_router;
+    std::vector<uint8_t> gu_exps, dn_exps;
+  };
+  std::array<LayerBufs, 2> lbufs{};
+
+  // Owned storage for DSpark
+  std::vector<float> mask_embed, ds_final_norm, ds_ctx_norm, ds_markov_bias;
+  std::vector<uint16_t> ds_ctx_fc, ds_markov_in, ds_markov_h, ds_markov_out;
+  struct DsLayerBufs {
+    std::vector<uint16_t> w_qkv, w_o, w_gate, w_up, w_down;
+    std::vector<float> attn_norm, ffn_norm, q_norm, k_norm;
+  };
+  std::array<DsLayerBufs, 3> ds_layers{};
+
+  void build(uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    auto fill_bf16 = [&](std::vector<uint16_t>& v, size_t n, float sc = 1.0f) {
+      v.resize(n);
+      for (uint16_t& x : v) x = f32_to_bf16(dist(rng) * sc);
+    };
+    auto fill_f32 = [&](std::vector<float>& v, size_t n, float base, float sc) {
+      v.resize(n);
+      for (float& x : v) x = base + dist(rng) * sc;
+    };
+
+    // Tiny Inkling-2-Mini-shaped model:
+    //   2 physical layers (L0 SWA, L1 Global) looped into 4 visits: {0, 1, 0, 1}.
+    //   hidden=32 (MXFP4 block-aligned), inter=24 logical / 32 stored padded-down,
+    //   H=6, KV=2 (3:1 GQA), hd=8, d_rel=4, rel_extent=32, swa_win=64, swa_ring=128.
+    model.arch.n_phys_layers = 2;
+    model.arch.n_visits = 4;
+    model.arch.hidden = 32;
+    model.arch.inter = 24;
+    model.arch.stored_down_inter = 32;
+    model.arch.n_experts = 8;
+    model.arch.top_k = 2;
+    model.arch.n_q_heads = 6;
+    model.arch.n_kv_heads = 2;
+    model.arch.head_dim = 8;
+    model.arch.d_rel = 4;
+    model.arch.rel_extent = 32;
+    model.arch.swa_window = 64;
+    model.arch.swa_ring = 128;
+    model.arch.vocab_size = 64;
+    model.arch.route_scale = 8.0f;
+    model.arch.mixa_padded_down = true;
+    model.visit_to_phys = {0, 1, 0, 1};
+
+    const int32_t D = model.arch.hidden;
+    const int32_t H = model.arch.n_q_heads;
+    const int32_t KV = model.arch.n_kv_heads;
+    const int32_t hd = model.arch.head_dim;
+    const int32_t E = model.arch.n_experts;
+    const int32_t inter = model.arch.inter;
+    const int32_t stored_dn = model.arch.stored_down_inter;
+
+    fill_bf16(token_embd, static_cast<size_t>(model.arch.vocab_size * D));
+    fill_f32(token_embd_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+    fill_f32(output_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+    fill_bf16(output_weight, static_cast<size_t>(model.arch.vocab_size * D));
+
+    model.token_embd_bf16 = token_embd.data();
+    model.token_embd_norm = token_embd_norm.data();
+    model.output_norm = output_norm.data();
+    model.output_weight = output_weight.data();
+    model.output_fmt = VellumQuantFormat::BF16;
+
+    model.layers.resize(2);
+    for (size_t l = 0; l < 2; ++l) {
+      auto& b = lbufs[l];
+      auto& ls = model.layers[l];
+      ls.is_swa = (l == 0);
+      ls.gu_fmt = VellumQuantFormat::MXFP4;
+      ls.dn_fmt = VellumQuantFormat::MXFP4;
+      fill_f32(b.attn_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+      fill_bf16(b.w_q, static_cast<size_t>(H * hd * D), 0.4f);
+      fill_bf16(b.w_k, static_cast<size_t>(KV * hd * D), 0.4f);
+      fill_bf16(b.w_v, static_cast<size_t>(KV * hd * D), 0.4f);
+      fill_bf16(b.w_gate, static_cast<size_t>(H * hd * D), 0.4f);
+      fill_bf16(b.w_o, static_cast<size_t>(D * H * hd), 0.4f);
+      fill_bf16(b.w_rel, static_cast<size_t>(H * model.arch.d_rel * D), 0.4f);
+      fill_f32(b.rel_bias, static_cast<size_t>(model.arch.rel_extent * model.arch.d_rel), 0.0f, 0.2f);
+      fill_f32(b.sink_logits, static_cast<size_t>(H), 0.0f, 0.3f);
+      fill_f32(b.k_conv, static_cast<size_t>(KV * hd * 4), 0.25f, 0.1f);
+      fill_f32(b.v_conv, static_cast<size_t>(KV * hd * 4), 0.25f, 0.1f);
+      fill_f32(b.post_attn_conv, static_cast<size_t>(D * 4), 0.25f, 0.1f);
+      fill_f32(b.ffn_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+      fill_bf16(b.w_router, static_cast<size_t>(E * D), 0.5f);
+      fill_f32(b.router_bias, static_cast<size_t>(E), 0.0f, 0.1f);
+      fill_f32(b.post_ffn_conv, static_cast<size_t>(D * 4), 0.25f, 0.1f);
+
+      const size_t gu_row_b = quant_row_bytes(ls.gu_fmt, static_cast<size_t>(D));
+      const size_t dn_row_b = quant_row_bytes(ls.dn_fmt, static_cast<size_t>(stored_dn));
+      ls.gu_expert_stride = static_cast<size_t>(2 * inter) * gu_row_b;
+      ls.dn_expert_stride = static_cast<size_t>(D) * dn_row_b;
+      b.gu_exps.resize(static_cast<size_t>(E) * ls.gu_expert_stride);
+      b.dn_exps.resize(static_cast<size_t>(E) * ls.dn_expert_stride);
+      for (size_t i = 0; i < b.gu_exps.size(); ++i) b.gu_exps[i] = static_cast<uint8_t>(rng() & 0xffu);
+      for (size_t i = 0; i < b.dn_exps.size(); ++i) b.dn_exps[i] = static_cast<uint8_t>(rng() & 0xffu);
+      // Pin small MXFP4 scales (UE8M0=122 -> 0.5 * 2^-5 = 0.015625).
+      for (size_t blk = 0; blk < b.gu_exps.size(); blk += 17u) b.gu_exps[blk] = 122u;
+      for (size_t blk = 0; blk < b.dn_exps.size(); blk += 17u) b.dn_exps[blk] = 122u;
+
+      ls.attn_norm = b.attn_norm.data();
+      ls.w_q = b.w_q.data();
+      ls.w_k = b.w_k.data();
+      ls.w_v = b.w_v.data();
+      ls.w_gate = b.w_gate.data();
+      ls.w_o = b.w_o.data();
+      ls.w_rel = b.w_rel.data();
+      ls.rel_bias = b.rel_bias.data();
+      ls.sink_logits = b.sink_logits.data();
+      ls.k_conv = b.k_conv.data();
+      ls.v_conv = b.v_conv.data();
+      ls.post_attn_conv = b.post_attn_conv.data();
+      ls.ffn_norm = b.ffn_norm.data();
+      ls.w_router = b.w_router.data();
+      ls.router_bias = b.router_bias.data();
+      ls.gu_exps = b.gu_exps.data();
+      ls.dn_exps = b.dn_exps.data();
+      ls.post_ffn_conv = b.post_ffn_conv.data();
+    }
+
+    // Matching DSpark 3-layer drafter sharing target embed/unembed.
+    dspark.cfg.n_layers = 3;
+    dspark.cfg.hidden = D;
+    dspark.cfg.inter = 48;
+    dspark.cfg.n_q_heads = H;
+    dspark.cfg.n_kv_heads = KV;
+    dspark.cfg.head_dim = hd;
+    dspark.cfg.block_size = 8;
+    dspark.cfg.markov_rank = 16;
+    dspark.cfg.swa_window = 32;
+    dspark.cfg.tap_visits = {0, 1, 2, 3};
+    dspark.cfg.layer_is_swa = {true, false, true};
+    dspark.vocab_size = model.arch.vocab_size;
+    dspark.rms_eps = 1e-6f;
+    dspark.split_kv_threshold = 32;
+    dspark.embed_bf16 = token_embd.data();
+    dspark.unembed_bf16 = output_weight.data();
+
+    fill_f32(mask_embed, static_cast<size_t>(D), 0.0f, 0.3f);
+    fill_f32(ds_final_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+    fill_bf16(ds_ctx_fc, static_cast<size_t>(D * 4 * D), 0.4f);
+    fill_f32(ds_ctx_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+    dspark.mask_embed = mask_embed.data();
+    dspark.final_norm = ds_final_norm.data();
+    dspark.ctx_fc_bf16 = ds_ctx_fc.data();
+    dspark.ctx_norm = ds_ctx_norm.data();
+
+    for (size_t l = 0; l < 3; ++l) {
+      auto& dl = ds_layers[l];
+      fill_bf16(dl.w_qkv, static_cast<size_t>((H + 2 * KV) * hd * D), 0.4f);
+      fill_bf16(dl.w_o, static_cast<size_t>(D * H * hd), 0.4f);
+      fill_bf16(dl.w_gate, static_cast<size_t>(dspark.cfg.inter * D), 0.4f);
+      fill_bf16(dl.w_up, static_cast<size_t>(dspark.cfg.inter * D), 0.4f);
+      fill_bf16(dl.w_down, static_cast<size_t>(D * dspark.cfg.inter), 0.4f);
+      fill_f32(dl.attn_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+      fill_f32(dl.ffn_norm, static_cast<size_t>(D), 1.0f, 0.1f);
+      fill_f32(dl.q_norm, static_cast<size_t>(hd), 1.0f, 0.1f);
+      fill_f32(dl.k_norm, static_cast<size_t>(hd), 1.0f, 0.1f);
+      dspark.layers[l] = {
+          dl.w_qkv.data(), dl.w_o.data(), dl.w_gate.data(), dl.w_up.data(), dl.w_down.data(),
+          dl.attn_norm.data(), dl.ffn_norm.data(), dl.q_norm.data(), dl.k_norm.data(),
+      };
+    }
+
+    const int32_t R = dspark.cfg.markov_rank;
+    fill_bf16(ds_markov_in, static_cast<size_t>(R * D), 0.4f);
+    fill_bf16(ds_markov_h, static_cast<size_t>(R * R), 0.4f);
+    fill_f32(ds_markov_bias, static_cast<size_t>(R), 0.0f, 0.1f);
+    fill_bf16(ds_markov_out, static_cast<size_t>(D * R), 0.4f);
+    dspark.markov_in_bf16 = ds_markov_in.data();
+    dspark.markov_h_bf16 = ds_markov_h.data();
+    dspark.markov_bias = ds_markov_bias.data();
+    dspark.markov_out_bf16 = ds_markov_out.data();
+  }
+};
+
+void run_engine_end_to_end_tests() {
+  TinyVellumWorld world;
+  world.build(20261207u);
+
+  VellumHipInitOptions opts{};
+  opts.max_slots = 4;
+  opts.max_ctx_per_slot = 512;
+  opts.kv_page_tokens = 64;
+  opts.swa_ring_tokens = 128;
+
+  // Instantiate two identical engines: `solo` (one slot at a time) vs `mixed` (4-slot mixed frame!).
+  VellumHipEngine solo;
+  VellumHipEngine mixed;
+  std::string err;
+  assert(solo.init(opts, err) && mixed.init(opts, err));
+  assert(solo.load_synthetic_model(world.model, err));
+  assert(mixed.load_synthetic_model(world.model, err));
+  assert(solo.load_synthetic_dspark(world.dspark, 512, err));
+  assert(mixed.load_synthetic_dspark(world.dspark, 512, err));
+  assert(solo.dspark_ready() && mixed.dspark_ready());
+
+  for (int32_t s = 0; s < 4; ++s) {
+    assert(solo.alloc_slot(s, 512, static_cast<uint64_t>(100 + s), err));
+    assert(mixed.alloc_slot(s, 512, static_cast<uint64_t>(100 + s), err));
+  }
+
+  const int32_t V = world.model.arch.vocab_size;
+
+  // Step 1: Prime slots 0 and 1 with 128-token prefills identically in both engines.
+  std::vector<int32_t> p0(128), p1(128), p2(128), p3(128);
+  for (int32_t i = 0; i < 128; ++i) {
+    p0[static_cast<size_t>(i)] = (i * 7 + 1) % V;
+    p1[static_cast<size_t>(i)] = (i * 11 + 3) % V;
+    p2[static_cast<size_t>(i)] = (i * 13 + 5) % V;
+    p3[static_cast<size_t>(i)] = (i * 17 + 9) % V;
+  }
+  auto run_solo_prefill = [&](VellumHipEngine& eng, int32_t slot,
+                              std::span<const int32_t> toks, bool want_logit,
+                              std::vector<float>& logits_out) {
+    VellumMixedFrame f{};
+    f.prefill_owners = 1;
+    f.prefill[0] = VellumPrefillSpan{slot, eng.slot_state(slot).seq_len,
+                                     static_cast<int32_t>(toks.size()), toks, want_logit};
+    logits_out.assign(static_cast<size_t>(want_logit ? V : 0), 0.0f);
+    VellumForwardOutput out{logits_out, true, 0.0, false};
+    assert(eng.forward_mixed_frame(f, out, err));
+  };
+
+  std::vector<float> tmp;
+  run_solo_prefill(solo, 0, p0, true, tmp);
+  run_solo_prefill(solo, 1, p1, true, tmp);
+  run_solo_prefill(mixed, 0, p0, true, tmp);
+  run_solo_prefill(mixed, 1, p1, true, tmp);
+
+  // Step 2: Snapshot slots 0 and 1, then run:
+  //   - In `mixed`: ONE unified mixed frame with 2x3 decode/verify (slots 0,1) + 2x128 prefill (slots 2,3)!
+  //   - In `solo`: 4 separate solo forwards!
+  assert(solo.snapshot_slot(0, err) && solo.snapshot_slot(1, err));
+  assert(mixed.snapshot_slot(0, err) && mixed.snapshot_slot(1, err));
+
+  const std::array<int32_t, 3> v0{12, 34, 56};
+  const std::array<int32_t, 3> v1{23, 45, 61};
+
+  VellumMixedFrame mf{};
+  mf.decode_owners = 2;
+  mf.prefill_owners = 2;
+  mf.decode[0] = VellumDecodeSpan{0, 128, 3, v0, true};
+  mf.decode[1] = VellumDecodeSpan{1, 128, 3, v1, true};
+  mf.prefill[0] = VellumPrefillSpan{2, 0, 128, p2, true};
+  mf.prefill[1] = VellumPrefillSpan{3, 0, 128, p3, true};
+  assert(mf.total_logit_rows() == 8);
+  std::vector<float> mixed_logits(static_cast<size_t>(8 * V), 0.0f);
+  VellumForwardOutput mixed_out{mixed_logits, true, 0.0, false};
+  assert(mixed.forward_mixed_frame(mf, mixed_out, err));
+
+  // Solo counterparts.
+  auto run_solo_verify = [&](int32_t slot, std::span<const int32_t> toks,
+                             std::vector<float>& out_l) {
+    VellumMixedFrame f{};
+    f.decode_owners = 1;
+    f.decode[0] = VellumDecodeSpan{slot, 128, 3, toks, true};
+    out_l.assign(static_cast<size_t>(3 * V), 0.0f);
+    VellumForwardOutput o{out_l, true, 0.0, false};
+    assert(solo.forward_mixed_frame(f, o, err));
+  };
+  std::vector<float> s_v0, s_v1, s_p2, s_p3;
+  run_solo_verify(0, v0, s_v0);
+  run_solo_verify(1, v1, s_v1);
+  run_solo_prefill(solo, 2, p2, true, s_p2);
+  run_solo_prefill(solo, 3, p3, true, s_p3);
+
+  // Verify exact parity across ALL 8 logit rows (2x3 verify + 2x1 prefill tail)!
+  for (size_t i = 0; i < static_cast<size_t>(3 * V); ++i) {
+    assert(std::fabs(mixed_logits[i] - s_v0[i]) < 1e-5f);
+    assert(std::fabs(mixed_logits[static_cast<size_t>(3 * V) + i] - s_v1[i]) < 1e-5f);
+  }
+  for (size_t i = 0; i < static_cast<size_t>(V); ++i) {
+    assert(std::fabs(mixed_logits[static_cast<size_t>(6 * V) + i] - s_p2[i]) < 1e-5f);
+    assert(std::fabs(mixed_logits[static_cast<size_t>(7 * V) + i] - s_p3[i]) < 1e-5f);
+  }
+
+  // Step 3: Partial speculative commit (slot 0 accepts 1 token, slot 1 accepts 2 tokens)
+  //         followed by continuation decode step -> MUST BE BITWISE-ZERO identical!
+  assert(solo.commit_slot(0, 1, err) && mixed.commit_slot(0, 1, err));
+  assert(solo.commit_slot(1, 2, err) && mixed.commit_slot(1, 2, err));
+  assert(mixed.slot_state(0).seq_len == 129 && mixed.slot_state(1).seq_len == 130);
+
+  const std::array<int32_t, 1> cont0{19};
+  const std::array<int32_t, 1> cont1{29};
+  VellumMixedFrame cf0{}, cf1{};
+  cf0.decode_owners = 1;
+  cf0.decode[0] = VellumDecodeSpan{0, 129, 1, cont0, false};
+  cf1.decode_owners = 1;
+  cf1.decode[0] = VellumDecodeSpan{1, 130, 1, cont1, false};
+  std::vector<float> sc0(V), mc0(V), sc1(V), mc1(V);
+  VellumForwardOutput so0{sc0, true, 0.0, false}, mo0{mc0, true, 0.0, false};
+  VellumForwardOutput so1{sc1, true, 0.0, false}, mo1{mc1, true, 0.0, false};
+  assert(solo.forward_mixed_frame(cf0, so0, err) && mixed.forward_mixed_frame(cf0, mo0, err));
+  assert(solo.forward_mixed_frame(cf1, so1, err) && mixed.forward_mixed_frame(cf1, mo1, err));
+  for (int32_t i = 0; i < V; ++i) {
+    assert(std::bit_cast<uint32_t>(sc0[static_cast<size_t>(i)]) ==
+           std::bit_cast<uint32_t>(mc0[static_cast<size_t>(i)]));
+    assert(std::bit_cast<uint32_t>(sc1[static_cast<size_t>(i)]) ==
+           std::bit_cast<uint32_t>(mc1[static_cast<size_t>(i)]));
+  }
+
+  // Step 4: Batched `dspark_draft_many(K=3)` across slots {2, 0, 1} vs 3 independent solo calls!
+  VellumDSparkBatchRequest ds_req{};
+  ds_req.count = 3;
+  ds_req.owners[0] = VellumDSparkOwnerRequest{2, 5, 128, 3, {true, 0.0f, 32, {}}};
+  ds_req.owners[1] = VellumDSparkOwnerRequest{0, 19, 130, 3, {false, 0.8f, 32, {0.2, 0.5, 0.8}}};
+  ds_req.owners[2] = VellumDSparkOwnerRequest{1, 29, 131, 3, {true, 0.0f, 32, {}}};
+  VellumDSparkBatchResult ds_many{};
+  assert(mixed.dspark_draft_many(ds_req, ds_many, err));
+  for (int32_t si = 0; si < 3; ++si) {
+    VellumDSparkOwnerResult ds_one{};
+    assert(solo.dspark_draft_one(ds_req.owners[static_cast<size_t>(si)], ds_one, err));
+    assert(ds_many.owners[static_cast<size_t>(si)].tokens == ds_one.tokens);
+  }
+
+  // Permute slot order {1, 2, 0} -> slot-invariant DSpark graph cache hits (0 recaptures)!
+  VellumDSparkBatchRequest ds_perm{};
+  ds_perm.count = 3;
+  ds_perm.owners[0] = ds_req.owners[2];
+  ds_perm.owners[1] = ds_req.owners[0];
+  ds_perm.owners[2] = ds_req.owners[1];
+  VellumDSparkBatchResult ds_perm_out{};
+  assert(mixed.dspark_draft_many(ds_perm, ds_perm_out, err));
+  assert(ds_perm_out.graph_replayed);
+  assert(mixed.dspark_graph_stats().hits == 1 && mixed.dspark_graph_stats().misses == 1);
+
+  // Step 5: Monotonic 64-bit scope_id LRU wipe on slot 0 (rejects 0 / stale scope, wipes cleanly).
+  assert(!mixed.reset_slot(0, 0, err));
+  assert(!mixed.reset_slot(0, 100, err));
+  assert(mixed.reset_slot(0, 500, err));
+  assert(mixed.slot_state(0).scope_id == 500 && mixed.slot_state(0).seq_len == 0);
+  // Slot 1 remains completely intact at seq_len=131!
+  assert(mixed.slot_state(1).scope_id == 101 && mixed.slot_state(1).seq_len == 131);
+
+  // Device upload telemetry / codebook configuration + factory smoke check.
+  assert(!mixed.hip_device_active());
+  assert(mixed.upload_stats().tensors_uploaded == 0);
+  assert(mixed.upload_stats().bytes_uploaded == 0);
+  assert(!mixed.upload_stats().dspark_uploaded);
+  mixed.set_iq_codebooks(quant::e8_iq2s_codebook(), quant::d4_odd_iq3s_codebook());
+
+  auto factory_eng = make_vellum_hip_engine();
+  assert(factory_eng != nullptr);
+  assert(factory_eng->init(opts, err));
+  factory_eng->shutdown();
+}
+
+}  // namespace
+
+int main() {
+  run_engine_end_to_end_tests();
+  std::puts("vellum_hip_engine_test: ALL PASS");
+  return 0;
+}

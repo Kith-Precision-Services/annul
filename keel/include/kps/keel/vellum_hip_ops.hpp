@@ -1,0 +1,1437 @@
+// SPDX-License-Identifier: Apache-2.0
+// KPS Keel — Clean-Room Inkling-2-Mini Loop Controller, AttnRes, ShortConv4,
+// QRKV Norm/Clip/Paged-KV Store, and Softcap Unembed (Dual Host + HIP Kernels).
+//
+// Zero borrowed Strata/llama/ggml symbols or headers. Built directly over
+// vellum_hip_backend.hpp, vellum_hip_arena.hpp, and e8_lattice_quant.hpp.
+// Host-testable with zero ROCm SDK required; AMD RDNA3.5 (gfx1151) Wave32
+// HIP kernels enabled when compiled with __HIP_PLATFORM_AMD__.
+
+#pragma once
+
+#include "kps/keel/e8_lattice_quant.hpp"
+#include "kps/keel/vellum_hip_arena.hpp"
+#include "kps/keel/vellum_hip_backend.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#endif
+
+namespace kps::keel::hip_ops {
+
+inline constexpr int32_t kInklingPhysLayers = 24;
+inline constexpr int32_t kInklingLoopStart = 6;
+inline constexpr int32_t kInklingLoopEnd = 18;
+inline constexpr int32_t kInklingLoopCount = 3;
+inline constexpr int32_t kInklingTotalVisits = 48;
+inline constexpr int32_t kInklingAttnResBlockSize = 6;
+inline constexpr int32_t kInklingLoopGateRank = 64;
+inline constexpr int32_t kInklingShortConvTaps = 4;
+inline constexpr int32_t kInklingRelDim = 16;
+inline constexpr int32_t kInklingRelExtent = 1024;
+inline constexpr int32_t kInklingLogScaleFloor = 8192;
+inline constexpr float kInklingLogScaleAlpha = 0.1f;
+inline constexpr float kInklingRmsEps = 1e-6f;
+inline constexpr float kInklingQkL2Clip = 22.6274166f;
+inline constexpr float kInklingRelL2Clip = 8.0f;
+inline constexpr float kInklingFinalSoftcap = 30.0f;
+inline constexpr int32_t kInklingVocabUnpadded = 200058;
+
+// ---------------------------------------------------------------------------
+// 1. Inkling-2-Mini 24 -> 48 Looped Visit Schedule
+// ---------------------------------------------------------------------------
+
+struct VellumVisitInfo {
+  int32_t visit = 0;            // 0..47
+  int32_t phys_layer = 0;       // 0..23
+  int32_t loop_pass = 0;        // 0..2 inside loop, 0 outside
+  bool is_loop = false;         // true for visits 6..41 (phys 6..17 x 3)
+  bool is_global = false;       // true when phys_layer % 6 == 5 (8 global visits)
+  int32_t swa_visit_idx = -1;   // 0..39 for SWA visits, -1 for Global
+  int32_t global_visit_idx = -1;// 0..7 for Global visits, -1 for SWA
+  int32_t attnres_block = 0;    // visit / 6 (0..7)
+};
+
+[[nodiscard]] constexpr std::array<VellumVisitInfo, kInklingTotalVisits>
+make_inkling2_visit_schedule() noexcept {
+  std::array<VellumVisitInfo, kInklingTotalVisits> sched{};
+  int32_t v = 0;
+  int32_t swa_i = 0;
+  int32_t glob_i = 0;
+
+  auto emit = [&](int32_t phys, int32_t pass, bool in_loop) {
+    const bool is_glob = (phys % 6) == 5;
+    sched[static_cast<size_t>(v)] = VellumVisitInfo{
+        v,
+        phys,
+        pass,
+        in_loop,
+        is_glob,
+        is_glob ? -1 : swa_i++,
+        is_glob ? glob_i++ : -1,
+        v / kInklingAttnResBlockSize,
+    };
+    ++v;
+  };
+
+  for (int32_t l = 0; l < kInklingLoopStart; ++l) emit(l, 0, false);
+  for (int32_t pass = 0; pass < kInklingLoopCount; ++pass) {
+    for (int32_t l = kInklingLoopStart; l < kInklingLoopEnd; ++l) {
+      emit(l, pass, true);
+    }
+  }
+  for (int32_t l = kInklingLoopEnd; l < kInklingPhysLayers; ++l) emit(l, 0, false);
+  return sched;
+}
+
+// ---------------------------------------------------------------------------
+// 2. RMSNorm (eps=1e-6), AttnRes Depth Mix (block_size=6), & Rank-64 Loop Ctrl
+// ---------------------------------------------------------------------------
+
+inline void rmsnorm_host(
+    const float* x,
+    const float* weight,
+    float* out,
+    int32_t n_rows,
+    int32_t dim,
+    float eps = kInklingRmsEps) {
+  if (!x || !out || n_rows < 0 || dim <= 0) {
+    throw std::invalid_argument("rmsnorm_host: invalid arguments");
+  }
+  for (int32_t r = 0; r < n_rows; ++r) {
+    const float* xr = x + static_cast<size_t>(r) * static_cast<size_t>(dim);
+    float* yr = out + static_cast<size_t>(r) * static_cast<size_t>(dim);
+    double sum_sq = 0.0;
+    for (int32_t j = 0; j < dim; ++j) {
+      const double v = static_cast<double>(xr[j]);
+      sum_sq += v * v;
+    }
+    const float inv_rms = static_cast<float>(
+        1.0 / std::sqrt(sum_sq / static_cast<double>(dim) + static_cast<double>(eps)));
+    if (weight) {
+      for (int32_t j = 0; j < dim; ++j) {
+        yr[j] = xr[j] * inv_rms * weight[j];
+      }
+    } else {
+      for (int32_t j = 0; j < dim; ++j) {
+        yr[j] = xr[j] * inv_rms;
+      }
+    }
+  }
+}
+
+// Block Attention Residuals (AttnRes) depth mix across S depth sources
+// (completed block summaries + current intra-block partial sum).
+// For each row r:
+//   k_s = unit_rmsnorm(V_s[r], eps)
+//   alpha = softmax_s(<query, k_s>)
+//   out[r] = sum_s alpha_s * V_s[r]
+inline void attnres_depth_mix_host(
+    std::span<const float* const> sources,
+    const float* query,
+    float* out,
+    int32_t n_rows,
+    int32_t dim,
+    float eps = kInklingRmsEps) {
+  if (sources.empty() || !query || !out || n_rows < 0 || dim <= 0) {
+    throw std::invalid_argument("attnres_depth_mix_host: invalid arguments");
+  }
+  const size_t n_src = sources.size();
+  std::vector<double> logits(n_src);
+  std::vector<double> probs(n_src);
+
+  for (int32_t r = 0; r < n_rows; ++r) {
+    const size_t row_off = static_cast<size_t>(r) * static_cast<size_t>(dim);
+    double max_logit = -std::numeric_limits<double>::infinity();
+    for (size_t s = 0; s < n_src; ++s) {
+      const float* vs = sources[s] + row_off;
+      double sum_sq = 0.0;
+      double dot = 0.0;
+      for (int32_t j = 0; j < dim; ++j) {
+        const double v = static_cast<double>(vs[j]);
+        sum_sq += v * v;
+        dot += static_cast<double>(query[j]) * v;
+      }
+      const double inv_rms =
+          1.0 / std::sqrt(sum_sq / static_cast<double>(dim) + static_cast<double>(eps));
+      const double ell = dot * inv_rms;
+      logits[s] = ell;
+      if (ell > max_logit) max_logit = ell;
+    }
+
+    double exp_sum = 0.0;
+    for (size_t s = 0; s < n_src; ++s) {
+      probs[s] = std::exp(logits[s] - max_logit);
+      exp_sum += probs[s];
+    }
+    const double inv_sum = (exp_sum > 0.0) ? (1.0 / exp_sum) : 0.0;
+    for (size_t s = 0; s < n_src; ++s) probs[s] *= inv_sum;
+
+    float* yr = out + row_off;
+    for (int32_t j = 0; j < dim; ++j) {
+      double acc = 0.0;
+      for (size_t s = 0; s < n_src; ++s) {
+        acc += probs[s] * static_cast<double>(sources[s][row_off + static_cast<size_t>(j)]);
+      }
+      yr[j] = static_cast<float>(acc);
+    }
+  }
+}
+
+// Host helper tracking Block-AttnRes (block_size=6) completed blocks + partial sum.
+class AttnResBlockAccumulator {
+ public:
+  AttnResBlockAccumulator(
+      int32_t n_rows,
+      int32_t dim,
+      int32_t block_size = kInklingAttnResBlockSize)
+      : n_rows_(n_rows),
+        dim_(dim),
+        block_size_(std::max(1, block_size)),
+        partial_(static_cast<size_t>(std::max(0, n_rows)) * static_cast<size_t>(std::max(1, dim)),
+                 0.0f) {
+    if (n_rows <= 0 || dim <= 0) {
+      throw std::invalid_argument("AttnResBlockAccumulator: invalid shape");
+    }
+  }
+
+  // Initialize with embedding state as completed block 0 and zero partial sum.
+  void init_from_embedding(const float* embd) {
+    if (!embd) throw std::invalid_argument("AttnResBlockAccumulator: null embd");
+    const size_t total = static_cast<size_t>(n_rows_) * static_cast<size_t>(dim_);
+    completed_.clear();
+    completed_.emplace_back(embd, embd + total);
+    std::fill(partial_.begin(), partial_.end(), 0.0f);
+    has_partial_ = false;
+    sublayers_in_block_ = 0;
+  }
+
+  // Add a sublayer residual delta into the active block partial sum; commit as
+  // a new completed block every `block_size_` sublayers.
+  void add_sublayer_delta(const float* delta) {
+    if (!delta) throw std::invalid_argument("AttnResBlockAccumulator: null delta");
+    const size_t total = static_cast<size_t>(n_rows_) * static_cast<size_t>(dim_);
+    for (size_t i = 0; i < total; ++i) {
+      partial_[i] += delta[i];
+    }
+    has_partial_ = true;
+    ++sublayers_in_block_;
+    if (sublayers_in_block_ >= block_size_) {
+      completed_.push_back(partial_);
+      std::fill(partial_.begin(), partial_.end(), 0.0f);
+      has_partial_ = false;
+      sublayers_in_block_ = 0;
+    }
+  }
+
+  void depth_mix(const float* query, float* out, float eps = kInklingRmsEps) const {
+    std::vector<const float*> ptrs;
+    ptrs.reserve(completed_.size() + (has_partial_ ? 1u : 0u));
+    for (const auto& blk : completed_) ptrs.push_back(blk.data());
+    if (has_partial_) ptrs.push_back(partial_.data());
+    attnres_depth_mix_host(ptrs, query, out, n_rows_, dim_, eps);
+  }
+
+  [[nodiscard]] size_t num_completed_blocks() const noexcept { return completed_.size(); }
+  [[nodiscard]] bool has_active_partial() const noexcept { return has_partial_; }
+  [[nodiscard]] size_t num_sources() const noexcept {
+    return completed_.size() + (has_partial_ ? 1u : 0u);
+  }
+
+ private:
+  int32_t n_rows_ = 0;
+  int32_t dim_ = 0;
+  int32_t block_size_ = kInklingAttnResBlockSize;
+  std::vector<std::vector<float>> completed_{};
+  std::vector<float> partial_{};
+  bool has_partial_ = false;
+  int32_t sublayers_in_block_ = 0;
+};
+
+// Rank-64 tanh loop controller (loop_start=6, loop_end=18, loop_count=3).
+// Tensor layouts match GGUF contiguous row order:
+//   w_down   : [rank, 2 * dim]  (GGUF dims=[4608, 64])
+//   w_forget : [dim, rank]      (GGUF dims=[64, 2304])
+//   w_gain   : [dim, rank]      (GGUF dims=[64, 2304])
+// Per row:
+//   z[k]   = tanh(dot(w_down[k, 0..dim-1], h_cur) + dot(w_down[k, dim..2*dim-1], h_msg))
+//   f[j]   = sigmoid(dot(w_forget[j], z))
+//   g[j]   = tanh(dot(w_gain[j], z))
+//   out[j] = f[j] * h_cur[j] + g[j] * h_msg[j]
+inline void loop_controller_rank64_host(
+    const float* h_cur,
+    const float* h_msg,
+    const float* w_down,
+    const float* w_forget,
+    const float* w_gain,
+    float* out,
+    int32_t n_rows,
+    int32_t dim,
+    int32_t rank = kInklingLoopGateRank) {
+  if (!h_cur || !h_msg || !w_down || !w_forget || !w_gain || !out ||
+      n_rows < 0 || dim <= 0 || rank <= 0) {
+    throw std::invalid_argument("loop_controller_rank64_host: invalid arguments");
+  }
+  const size_t d = static_cast<size_t>(dim);
+  const size_t rdim = static_cast<size_t>(rank);
+  std::vector<float> z(rdim);
+
+  for (int32_t row = 0; row < n_rows; ++row) {
+    const float* hc = h_cur + static_cast<size_t>(row) * d;
+    const float* hm = h_msg + static_cast<size_t>(row) * d;
+    float* y = out + static_cast<size_t>(row) * d;
+
+    for (size_t k = 0; k < rdim; ++k) {
+      const float* wd = w_down + k * (2u * d);
+      double acc = 0.0;
+      for (size_t j = 0; j < d; ++j) {
+        acc += static_cast<double>(wd[j]) * static_cast<double>(hc[j]);
+        acc += static_cast<double>(wd[d + j]) * static_cast<double>(hm[j]);
+      }
+      z[k] = static_cast<float>(std::tanh(acc));
+    }
+
+    for (size_t j = 0; j < d; ++j) {
+      const float* wf = w_forget + j * rdim;
+      const float* wg = w_gain + j * rdim;
+      double acc_f = 0.0;
+      double acc_g = 0.0;
+      for (size_t k = 0; k < rdim; ++k) {
+        const double zk = static_cast<double>(z[k]);
+        acc_f += static_cast<double>(wf[k]) * zk;
+        acc_g += static_cast<double>(wg[k]) * zk;
+      }
+      const double f = 1.0 / (1.0 + std::exp(-acc_f));
+      const double g = std::tanh(acc_g);
+      y[j] = static_cast<float>(f * static_cast<double>(hc[j]) +
+                                g * static_cast<double>(hm[j]));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Owner-Local 4-Tap Causal ShortConv4 (Prefill K_p=1..8 + Decode K_d=1..8xL)
+//    Guaranteed 0-ULP Bitwise Equivalence Between Parallel Prefill and Decode
+// ---------------------------------------------------------------------------
+
+struct ShortConvSpanDesc {
+  int32_t slot = 0;
+  int32_t row_offset = 0;
+  int32_t n_rows = 0;
+};
+
+// Exact left-to-right non-contracted 4-tap causal evaluation so parallel
+// prefill and token-by-token / batched decode agree to 0 ULP (bitwise identical).
+[[nodiscard]] inline float shortconv4_eval_exact(
+    float h0,
+    float h1,
+    float h2,
+    float x_cur,
+    float w0,
+    float w1,
+    float w2,
+    float w3,
+    float bias = 0.0f) noexcept {
+  const float p0 = w0 * h0;
+  const float p1 = w1 * h1;
+  const float p2 = w2 * h2;
+  const float p3 = w3 * x_cur;
+  return (((p0 + p1) + p2) + p3) + bias;
+}
+
+// Optional per-visit speculative trace companion for visit-major batched verify
+// across all 48 visits (preserves per-(slot, visit, step) 3-tap BF16 rings when
+// each visit executes all L=1..4 rows before advancing to the next visit).
+class ShortConvVisitTrace {
+ public:
+  ShortConvVisitTrace(int32_t max_slots, int32_t n_visits, int32_t channels)
+      : max_slots_(max_slots),
+        n_visits_(n_visits),
+        channels_(channels),
+        visit_elems_(static_cast<size_t>(hip_arena::kShortConvHistoryTaps) *
+                     static_cast<size_t>(channels)) {
+    const size_t total = static_cast<size_t>(max_slots_) *
+                         static_cast<size_t>(n_visits_) *
+                         static_cast<size_t>(kVellumMaxDecodeRowsPerOwner) *
+                         visit_elems_;
+    trace_.assign(total, 0u);
+  }
+
+  void record(int32_t slot, int32_t visit, int32_t step_idx,
+              std::span<const uint16_t> ring_3tap) noexcept {
+    if (!valid(slot, visit, step_idx) || ring_3tap.size() != visit_elems_) return;
+    std::memcpy(trace_.data() + offset(slot, visit, step_idx),
+                ring_3tap.data(), visit_elems_ * sizeof(uint16_t));
+  }
+
+  [[nodiscard]] std::span<const uint16_t> view(
+      int32_t slot, int32_t visit, int32_t step_idx) const noexcept {
+    if (!valid(slot, visit, step_idx)) return {};
+    return std::span<const uint16_t>(
+        trace_.data() + offset(slot, visit, step_idx), visit_elems_);
+  }
+
+  // Restore `pool` for `slot` across all visits to exact post-`keep` state:
+  //   keep == 0    -> restores pre-batch snapshot via pool.rollback_slot(slot)
+  //   keep in 1..4 -> restores step (keep - 1) ring for every visit into pool
+  [[nodiscard]] bool commit_to_pool(
+      int32_t slot,
+      int32_t keep,
+      hip_arena::VellumShortConvHistoryPool& pool) const noexcept {
+    if (slot < 0 || slot >= max_slots_ || keep < 0 ||
+        keep > kVellumMaxDecodeRowsPerOwner) {
+      return false;
+    }
+    if (keep == 0) return pool.rollback_slot(slot);
+    if (!pool.rollback_slot(slot)) return false;
+    const size_t ch = static_cast<size_t>(channels_);
+    for (int32_t v = 0; v < n_visits_; ++v) {
+      const auto saved = view(slot, v, keep - 1);
+      if (saved.size() != 3u * ch) return false;
+      pool.push_step(slot, v, saved.subspan(0, ch));
+      pool.push_step(slot, v, saved.subspan(ch, ch));
+      pool.push_step(slot, v, saved.subspan(2u * ch, ch));
+    }
+    return true;
+  }
+
+ private:
+  [[nodiscard]] bool valid(int32_t slot, int32_t visit, int32_t step_idx) const noexcept {
+    return slot >= 0 && slot < max_slots_ && visit >= 0 && visit < n_visits_ &&
+           step_idx >= 0 && step_idx < kVellumMaxDecodeRowsPerOwner;
+  }
+  [[nodiscard]] size_t offset(int32_t slot, int32_t visit, int32_t step_idx) const noexcept {
+    return (((static_cast<size_t>(slot) * static_cast<size_t>(n_visits_) +
+              static_cast<size_t>(visit)) *
+                 static_cast<size_t>(kVellumMaxDecodeRowsPerOwner) +
+             static_cast<size_t>(step_idx)) *
+            visit_elems_);
+  }
+
+  int32_t max_slots_ = 0;
+  int32_t n_visits_ = 0;
+  int32_t channels_ = 0;
+  size_t visit_elems_ = 0;
+  std::vector<uint16_t> trace_{};
+};
+
+// Parallel multi-owner ShortConv4 prefill (K_p = 1..8 distinct owner spans).
+// Weight layout: weight_c4[c * 4 + tap] (GGUF contiguous dims=[4, channels]).
+// Every history tap (t-3, t-2, t-1) is BF16-rounded identically to decode so
+// parallel prefill and token-by-token decode are 0-ULP bitwise identical.
+inline void shortconv4_prefill_multi_host(
+    const float* x_in,
+    float* y_out,
+    const float* weight_c4,
+    const float* bias,
+    int32_t channels,
+    int32_t visit,
+    std::span<const ShortConvSpanDesc> spans,
+    hip_arena::VellumShortConvHistoryPool& pool) {
+  if (!x_in || !y_out || !weight_c4 || channels <= 0) {
+    throw std::invalid_argument("shortconv4_prefill_multi_host: invalid arguments");
+  }
+  const size_t ch = static_cast<size_t>(channels);
+  std::vector<uint16_t> init_hist(3u * ch);
+  std::vector<uint16_t> push_buf(ch);
+
+  for (const auto& sp : spans) {
+    if (sp.n_rows <= 0) continue;
+    const auto hist_view = pool.view_visit(sp.slot, visit);
+    if (hist_view.size() != 3u * ch) {
+      throw std::invalid_argument("shortconv4_prefill_multi_host: invalid slot/visit in pool");
+    }
+    std::memcpy(init_hist.data(), hist_view.data(), 3u * ch * sizeof(uint16_t));
+
+    const auto tap_f32 = [&](int32_t r_rel, size_t c) -> float {
+      if (r_rel < 0) {
+        const size_t idx = static_cast<size_t>(3 + r_rel);
+        return quant::bf16_to_f32(init_hist[idx * ch + c]);
+      }
+      const size_t src = static_cast<size_t>(sp.row_offset + r_rel) * ch + c;
+      return quant::bf16_to_f32(quant::f32_to_bf16(x_in[src]));
+    };
+
+    for (int32_t r = 0; r < sp.n_rows; ++r) {
+      const size_t row_base = static_cast<size_t>(sp.row_offset + r) * ch;
+      for (size_t c = 0; c < ch; ++c) {
+        const float h0 = tap_f32(r - 3, c);
+        const float h1 = tap_f32(r - 2, c);
+        const float h2 = tap_f32(r - 1, c);
+        const float xc = x_in[row_base + c];
+        const float* wc = weight_c4 + c * 4u;
+        const float b = bias ? bias[c] : 0.0f;
+        y_out[row_base + c] =
+            shortconv4_eval_exact(h0, h1, h2, xc, wc[0], wc[1], wc[2], wc[3], b);
+      }
+    }
+
+    // Advance slot's 3-tap BF16 ring with the final min(3, n_rows) rows.
+    const int32_t start_push = std::max(0, sp.n_rows - 3);
+    for (int32_t r = start_push; r < sp.n_rows; ++r) {
+      const size_t row_base = static_cast<size_t>(sp.row_offset + r) * ch;
+      for (size_t c = 0; c < ch; ++c) {
+        push_buf[c] = quant::f32_to_bf16(x_in[row_base + c]);
+      }
+      pool.push_step(sp.slot, visit, push_buf);
+    }
+  }
+}
+
+// Batched decode/verify ShortConv4 (K_d = 1..8 owners x L = 1..4 rows).
+// Updates BF16 3-tap history ring in `pool` and records per-step speculative
+// rollback traces (into `trace` if provided for multi-visit batches, or directly
+// via `pool.record_spec_step` for single-visit batches).
+inline void shortconv4_decode_verify_batch_host(
+    const float* x_in,
+    float* y_out,
+    const float* weight_c4,
+    const float* bias,
+    int32_t channels,
+    int32_t visit,
+    std::span<const ShortConvSpanDesc> spans,
+    hip_arena::VellumShortConvHistoryPool& pool,
+    ShortConvVisitTrace* trace = nullptr) {
+  if (!x_in || !y_out || !weight_c4 || channels <= 0) {
+    throw std::invalid_argument("shortconv4_decode_verify_batch_host: invalid arguments");
+  }
+  const size_t ch = static_cast<size_t>(channels);
+  std::vector<uint16_t> push_buf(ch);
+
+  for (const auto& sp : spans) {
+    if (sp.n_rows < 1 || sp.n_rows > kVellumMaxDecodeRowsPerOwner) {
+      throw std::invalid_argument("shortconv4_decode_verify_batch_host: invalid n_rows");
+    }
+    for (int32_t r = 0; r < sp.n_rows; ++r) {
+      const auto hist_view = pool.view_visit(sp.slot, visit);
+      if (hist_view.size() != 3u * ch) {
+        throw std::invalid_argument("shortconv4_decode_verify_batch_host: invalid slot/visit");
+      }
+      const size_t row_base = static_cast<size_t>(sp.row_offset + r) * ch;
+      for (size_t c = 0; c < ch; ++c) {
+        const float h0 = quant::bf16_to_f32(hist_view[c]);
+        const float h1 = quant::bf16_to_f32(hist_view[ch + c]);
+        const float h2 = quant::bf16_to_f32(hist_view[2u * ch + c]);
+        const float xc = x_in[row_base + c];
+        const float* wc = weight_c4 + c * 4u;
+        const float b = bias ? bias[c] : 0.0f;
+        y_out[row_base + c] =
+            shortconv4_eval_exact(h0, h1, h2, xc, wc[0], wc[1], wc[2], wc[3], b);
+        push_buf[c] = quant::f32_to_bf16(xc);
+      }
+      pool.push_step(sp.slot, visit, push_buf);
+      if (trace) {
+        trace->record(sp.slot, visit, r, pool.view_visit(sp.slot, visit));
+      } else {
+        pool.record_spec_step(sp.slot, r);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Fused QRKV Norm + L2 Q/K/R Clip + V-Norm + Tau + d_rel=16 + Paged KV
+// ---------------------------------------------------------------------------
+
+struct QrkvRowMeta {
+  int32_t slot = 0;
+  int32_t pos = 0;
+};
+
+struct QrkvConfig {
+  int32_t n_q_heads = 24;
+  int32_t n_kv_heads = 8;
+  int32_t head_dim = 128;
+  int32_t d_rel = kInklingRelDim;
+  int32_t rel_extent = kInklingRelExtent;
+  float rms_eps = kInklingRmsEps;
+  float qk_l2_clip = kInklingQkL2Clip;
+  float rel_l2_clip = kInklingRelL2Clip;
+  int32_t log_scale_floor = kInklingLogScaleFloor;
+  float log_scale_alpha = kInklingLogScaleAlpha;
+  bool is_global = false;
+  int32_t visit_pool_idx = 0;  // swa_visit_idx (0..39) or global_visit_idx (0..7)
+};
+
+// Position-dependent log-scale attention temperature tau(pos) for Global visits.
+[[nodiscard]] inline float compute_attention_tau(
+    int32_t pos,
+    bool is_global,
+    int32_t log_scale_floor = kInklingLogScaleFloor,
+    float log_scale_alpha = kInklingLogScaleAlpha) noexcept {
+  if (!is_global || log_scale_floor <= 0 || pos < log_scale_floor) {
+    return 1.0f;
+  }
+  const double ratio = static_cast<double>(pos + 1) / static_cast<double>(log_scale_floor);
+  return static_cast<float>(1.0 + static_cast<double>(log_scale_alpha) * std::log(ratio));
+}
+
+// Helper: per-head RMSNorm + optional weight + L2 norm clip + optional scale.
+inline void head_rmsnorm_l2clip_scale(
+    const float* src,
+    const float* weight,
+    float* dst,
+    int32_t dim,
+    float eps,
+    float l2_clip,
+    float post_scale) noexcept {
+  double sum_sq = 0.0;
+  for (int32_t j = 0; j < dim; ++j) {
+    const double v = static_cast<double>(src[j]);
+    sum_sq += v * v;
+  }
+  const double inv_rms =
+      1.0 / std::sqrt(sum_sq / static_cast<double>(dim) + static_cast<double>(eps));
+
+  double norm_sq = 0.0;
+  for (int32_t j = 0; j < dim; ++j) {
+    const double w = weight ? static_cast<double>(weight[j]) : 1.0;
+    const double val = static_cast<double>(src[j]) * inv_rms * w;
+    dst[j] = static_cast<float>(val);
+    norm_sq += val * val;
+  }
+
+  double scale = static_cast<double>(post_scale);
+  if (l2_clip > 0.0f) {
+    const double l2 = std::sqrt(norm_sq);
+    if (l2 > static_cast<double>(l2_clip)) {
+      scale *= static_cast<double>(l2_clip) / l2;
+    }
+  }
+  if (scale != 1.0) {
+    for (int32_t j = 0; j < dim; ++j) {
+      dst[j] = static_cast<float>(static_cast<double>(dst[j]) * scale);
+    }
+  }
+}
+
+// Fused QRKV norm + L2 Q/K/R clip + V-norm + tau + optional d_rel=16 relative
+// position bias projection + FP16 paged KV store into VellumPagedKvManager.
+inline void qrkv_norm_clip_store_host(
+    const QrkvConfig& cfg,
+    std::span<const QrkvRowMeta> rows,
+    const float* q_in,          // [N, n_q_heads * head_dim]
+    const float* k_in,          // [N, n_kv_heads * head_dim]
+    const float* v_in,          // [N, n_kv_heads * head_dim]
+    const float* r_in,          // [N, n_q_heads * d_rel] (optional if nullptr)
+    const float* q_clip_w,      // [n_q_heads * head_dim] (optional)
+    const float* r_clip_w,      // [n_q_heads * d_rel] (optional)
+    const float* k_norm_w,      // [n_kv_heads * head_dim] (optional)
+    const float* v_norm_w,      // [n_kv_heads * head_dim] (optional)
+    const float* rel_bias_w,    // [d_rel * rel_extent] row-major [rel_extent, d_rel] or [d_rel, rel_extent]
+    float* q_out,               // [N, n_q_heads * head_dim]
+    float* r_out,               // [N, n_q_heads * d_rel] (optional if r_in == nullptr)
+    float* rel_bias_out,        // [N, n_q_heads * rel_extent] (optional)
+    hip_arena::VellumPagedKvManager* kv_mgr) {
+  if (!q_in || !k_in || !v_in || !q_out || cfg.n_q_heads <= 0 ||
+      cfg.n_kv_heads <= 0 || cfg.head_dim <= 0) {
+    throw std::invalid_argument("qrkv_norm_clip_store_host: invalid arguments");
+  }
+  const size_t q_stride = static_cast<size_t>(cfg.n_q_heads) * static_cast<size_t>(cfg.head_dim);
+  const size_t kv_stride = static_cast<size_t>(cfg.n_kv_heads) * static_cast<size_t>(cfg.head_dim);
+  const size_t r_stride = static_cast<size_t>(cfg.n_q_heads) * static_cast<size_t>(cfg.d_rel);
+  const size_t rb_stride =
+      static_cast<size_t>(cfg.n_q_heads) * static_cast<size_t>(cfg.rel_extent);
+
+  std::vector<float> k_tmp(kv_stride);
+  std::vector<float> v_tmp(kv_stride);
+
+  for (size_t idx = 0; idx < rows.size(); ++idx) {
+    const auto& meta = rows[idx];
+    const float tau =
+        compute_attention_tau(meta.pos, cfg.is_global, cfg.log_scale_floor, cfg.log_scale_alpha);
+
+    // 1. Q heads: RMSNorm + q_clip_w + L2 clip + tau(pos)
+    for (int32_t h = 0; h < cfg.n_q_heads; ++h) {
+      const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(cfg.head_dim);
+      head_rmsnorm_l2clip_scale(
+          q_in + idx * q_stride + h_off,
+          q_clip_w ? (q_clip_w + h_off) : nullptr,
+          q_out + idx * q_stride + h_off,
+          cfg.head_dim,
+          cfg.rms_eps,
+          cfg.qk_l2_clip,
+          tau);
+    }
+
+    // 2. K heads: RMSNorm + L2 clip; V heads: RMSNorm (v-norm)
+    for (int32_t h = 0; h < cfg.n_kv_heads; ++h) {
+      const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(cfg.head_dim);
+      head_rmsnorm_l2clip_scale(
+          k_in + idx * kv_stride + h_off,
+          k_norm_w ? (k_norm_w + h_off) : nullptr,
+          k_tmp.data() + h_off,
+          cfg.head_dim,
+          cfg.rms_eps,
+          cfg.qk_l2_clip,
+          1.0f);
+      head_rmsnorm_l2clip_scale(
+          v_in + idx * kv_stride + h_off,
+          v_norm_w ? (v_norm_w + h_off) : nullptr,
+          v_tmp.data() + h_off,
+          cfg.head_dim,
+          cfg.rms_eps,
+          0.0f,  // V-norm has no L2 clip
+          1.0f);
+    }
+
+    // 3. Store FP16 K & V directly into VellumPagedKvManager (SWA ring or Global pool)
+    if (kv_mgr) {
+      uint16_t* k_dst = cfg.is_global
+                            ? kv_mgr->global_token_ptr(meta.slot, cfg.visit_pool_idx, meta.pos, false)
+                            : kv_mgr->swa_token_ptr(meta.slot, cfg.visit_pool_idx, meta.pos, false);
+      uint16_t* v_dst = cfg.is_global
+                            ? kv_mgr->global_token_ptr(meta.slot, cfg.visit_pool_idx, meta.pos, true)
+                            : kv_mgr->swa_token_ptr(meta.slot, cfg.visit_pool_idx, meta.pos, true);
+      if (!k_dst || !v_dst) {
+        throw std::runtime_error("qrkv_norm_clip_store_host: unmapped KV page for (slot, pos)");
+      }
+      for (size_t j = 0; j < kv_stride; ++j) {
+        k_dst[j] = quant::f32_to_f16(k_tmp[j]);
+        v_dst[j] = quant::f32_to_f16(v_tmp[j]);
+      }
+    }
+
+    // 4. R heads (d_rel=16): RMSNorm + r_clip_w + L2 clip + optional rel_bias projection
+    //    rel_bias_w layout: [rel_extent, d_rel] (GGUF dims=[16, 1024], d_rel contiguous).
+    if (r_in && r_out && cfg.d_rel > 0) {
+      for (int32_t h = 0; h < cfg.n_q_heads; ++h) {
+        const size_t rh_off = static_cast<size_t>(h) * static_cast<size_t>(cfg.d_rel);
+        float* r_dst = r_out + idx * r_stride + rh_off;
+        head_rmsnorm_l2clip_scale(
+            r_in + idx * r_stride + rh_off,
+            r_clip_w ? (r_clip_w + rh_off) : nullptr,
+            r_dst,
+            cfg.d_rel,
+            cfg.rms_eps,
+            cfg.rel_l2_clip,
+            1.0f);
+        if (rel_bias_w && rel_bias_out && cfg.rel_extent > 0) {
+          float* b_dst = rel_bias_out + idx * rb_stride +
+                         static_cast<size_t>(h) * static_cast<size_t>(cfg.rel_extent);
+          for (int32_t d = 0; d < cfg.rel_extent; ++d) {
+            const float* wd =
+                rel_bias_w + static_cast<size_t>(d) * static_cast<size_t>(cfg.d_rel);
+            double acc = 0.0;
+            for (int32_t k = 0; k < cfg.d_rel; ++k) {
+              acc += static_cast<double>(r_dst[k]) * static_cast<double>(wd[k]);
+            }
+            b_dst[d] = static_cast<float>(acc);
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Final RMSNorm + want_logits-Indexed Unembedding (200058) + Softcap(30)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline float apply_logit_softcap(
+    float x, float softcap = kInklingFinalSoftcap) noexcept {
+  if (softcap <= 0.0f) return x;
+  return softcap * std::tanh(x / softcap);
+}
+
+// Build exact compact row-index list for rows with want_logits==true from a
+// VellumMixedFrame (all decode/verify rows + only the last row of any prefill
+// span with emit_last_logit==true).
+[[nodiscard]] inline std::vector<int32_t> build_want_logits_indices(
+    const VellumMixedFrame& frame) {
+  std::vector<int32_t> indices;
+  indices.reserve(static_cast<size_t>(std::max(0, frame.total_logit_rows())));
+  int32_t row = 0;
+  for (int32_t i = 0; i < frame.decode_owners; ++i) {
+    const int32_t n = frame.decode[static_cast<size_t>(i)].n_rows;
+    for (int32_t r = 0; r < n; ++r) {
+      indices.push_back(row++);
+    }
+  }
+  for (int32_t i = 0; i < frame.prefill_owners; ++i) {
+    const auto& p = frame.prefill[static_cast<size_t>(i)];
+    if (p.emit_last_logit && p.n_rows > 0) {
+      indices.push_back(row + p.n_rows - 1);
+    }
+    row += p.n_rows;
+  }
+  return indices;
+}
+
+// Final RMSNorm + want_logits-indexed unembedding over vocab_unpadded (200058)
+// + final_logit_softcapping (30.0 * tanh(x / 30.0)).
+// Supports F32, BF16, F16, and Q8_0 (Vellum's output.weight format) weights.
+inline void final_norm_unembed_softcap_host(
+    const float* hidden_all,           // [total_rows, hidden]
+    int32_t total_rows,
+    std::span<const int32_t> want_logits_rows,
+    const float* output_norm_w,        // [hidden]
+    const void* output_weight,         // [vocab_unpadded, hidden] in `weight_fmt`
+    VellumQuantFormat weight_fmt,
+    int32_t hidden,
+    int32_t vocab_unpadded,
+    float* logits_out,                 // [want_logits_rows.size(), vocab_unpadded]
+    float rms_eps = kInklingRmsEps,
+    float softcap = kInklingFinalSoftcap) {
+  if (!hidden_all || !output_weight || !logits_out || total_rows <= 0 ||
+      hidden <= 0 || vocab_unpadded <= 0) {
+    throw std::invalid_argument("final_norm_unembed_softcap_host: invalid arguments");
+  }
+  if (weight_fmt != VellumQuantFormat::F32 &&
+      weight_fmt != VellumQuantFormat::BF16 &&
+      weight_fmt != VellumQuantFormat::F16 &&
+      weight_fmt != VellumQuantFormat::Q8_0) {
+    throw std::invalid_argument("final_norm_unembed_softcap_host: unsupported weight format");
+  }
+  const size_t row_bytes =
+      quant_row_bytes(weight_fmt, static_cast<size_t>(hidden));
+  if (row_bytes == 0) {
+    throw std::invalid_argument("final_norm_unembed_softcap_host: invalid hidden for weight format");
+  }
+
+  std::vector<float> h_norm(static_cast<size_t>(hidden));
+  std::vector<float> w_row(static_cast<size_t>(hidden));
+  const auto* w_bytes = static_cast<const uint8_t*>(output_weight);
+
+  for (size_t out_i = 0; out_i < want_logits_rows.size(); ++out_i) {
+    const int32_t src_row = want_logits_rows[out_i];
+    if (src_row < 0 || src_row >= total_rows) {
+      throw std::invalid_argument("final_norm_unembed_softcap_host: want_logits row out of range");
+    }
+    const float* h_src =
+        hidden_all + static_cast<size_t>(src_row) * static_cast<size_t>(hidden);
+    rmsnorm_host(h_src, output_norm_w, h_norm.data(), 1, hidden, rms_eps);
+
+    float* dst_row =
+        logits_out + out_i * static_cast<size_t>(vocab_unpadded);
+    for (int32_t v = 0; v < vocab_unpadded; ++v) {
+      const uint8_t* wr = w_bytes + static_cast<size_t>(v) * row_bytes;
+      double dot = 0.0;
+      if (weight_fmt == VellumQuantFormat::F32) {
+        const auto* wf = reinterpret_cast<const float*>(wr);
+        for (int32_t j = 0; j < hidden; ++j) {
+          dot += static_cast<double>(h_norm[static_cast<size_t>(j)]) *
+                 static_cast<double>(wf[j]);
+        }
+      } else if (weight_fmt == VellumQuantFormat::BF16) {
+        const auto* wb = reinterpret_cast<const uint16_t*>(wr);
+        for (int32_t j = 0; j < hidden; ++j) {
+          dot += static_cast<double>(h_norm[static_cast<size_t>(j)]) *
+                 static_cast<double>(quant::bf16_to_f32(wb[j]));
+        }
+      } else if (weight_fmt == VellumQuantFormat::F16) {
+        const auto* wh = reinterpret_cast<const uint16_t*>(wr);
+        for (int32_t j = 0; j < hidden; ++j) {
+          dot += static_cast<double>(h_norm[static_cast<size_t>(j)]) *
+                 static_cast<double>(quant::f16_to_f32(wh[j]));
+        }
+      } else {
+        // Q8_0 (32 elements per 34-byte block)
+        const int32_t n_blocks = hidden / 32;
+        for (int32_t b = 0; b < n_blocks; ++b) {
+          quant::dequant_q8_0_block(wr + static_cast<size_t>(b) * quant::kQ8_0BlockBytes,
+                                    w_row.data() + static_cast<size_t>(b) * 32u);
+        }
+        for (int32_t j = 0; j < hidden; ++j) {
+          dot += static_cast<double>(h_norm[static_cast<size_t>(j)]) *
+                 static_cast<double>(w_row[static_cast<size_t>(j)]);
+        }
+      }
+      dst_row[v] = apply_logit_softcap(static_cast<float>(dot), softcap);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Clean-Room AMD RDNA3.5 (gfx1151) Wave32 HIP Kernels
+// ---------------------------------------------------------------------------
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+
+__device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16u);
+}
+
+__device__ __forceinline__ uint16_t dev_f32_to_bf16_rne(float f) {
+  const uint32_t bits = __float_as_uint(f);
+  if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u) {
+    return static_cast<uint16_t>((bits >> 16u) | 0x0040u);
+  }
+  const uint32_t rounding = 0x7fffu + ((bits >> 16u) & 1u);
+  return static_cast<uint16_t>((bits + rounding) >> 16u);
+}
+
+__device__ __forceinline__ float dev_warp_sum32(float v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_xor(v, offset, 32);
+  }
+  return v;
+}
+
+__device__ __forceinline__ float dev_block_sum256(float v, float* smem_8) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  v = dev_warp_sum32(v);
+  if (lane == 0) smem_8[warp] = v;
+  __syncthreads();
+  float total = 0.0f;
+  if (warp == 0) {
+    total = (lane < 8) ? smem_8[lane] : 0.0f;
+    total = dev_warp_sum32(total);
+    if (lane == 0) smem_8[0] = total;
+  }
+  __syncthreads();
+  return smem_8[0];
+}
+
+// Kernel 1a: Weighted or unit RMSNorm (1 block of 256 threads per row).
+__global__ void k_rmsnorm_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int32_t n_rows,
+    int32_t dim,
+    float eps) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= n_rows) return;
+  __shared__ float smem[8];
+  const float* xr = x + static_cast<size_t>(row) * static_cast<size_t>(dim);
+  float* yr = out + static_cast<size_t>(row) * static_cast<size_t>(dim);
+
+  float local_sq = 0.0f;
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+       j += static_cast<int32_t>(blockDim.x)) {
+    const float v = xr[j];
+    local_sq += v * v;
+  }
+  const float total_sq = dev_block_sum256(local_sq, smem);
+  const float inv_rms = rsqrtf(total_sq / static_cast<float>(dim) + eps);
+
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+       j += static_cast<int32_t>(blockDim.x)) {
+    const float w = weight ? weight[j] : 1.0f;
+    yr[j] = xr[j] * inv_rms * w;
+  }
+}
+
+// Kernel 1b: Fused Block-AttnRes depth mix (up to 16 depth sources per block).
+__global__ void k_attnres_depth_mix_f32(
+    const float* const* __restrict__ sources,
+    int32_t n_sources,
+    const float* __restrict__ query,
+    float* __restrict__ out,
+    int32_t n_rows,
+    int32_t dim,
+    float eps) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= n_rows || n_sources <= 0 || n_sources > 16) return;
+  __shared__ float smem[8];
+  __shared__ float s_logits[16];
+  __shared__ float s_probs[16];
+
+  const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(dim);
+  for (int32_t s = 0; s < n_sources; ++s) {
+    const float* vs = sources[s] + row_off;
+    float local_sq = 0.0f;
+    float local_dot = 0.0f;
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+         j += static_cast<int32_t>(blockDim.x)) {
+      const float v = vs[j];
+      local_sq += v * v;
+      local_dot += query[j] * v;
+    }
+    const float sum_sq = dev_block_sum256(local_sq, smem);
+    const float sum_dot = dev_block_sum256(local_dot, smem);
+    if (threadIdx.x == 0) {
+      s_logits[s] = sum_dot * rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x == 0) {
+    float max_l = s_logits[0];
+    for (int32_t s = 1; s < n_sources; ++s) {
+      if (s_logits[s] > max_l) max_l = s_logits[s];
+    }
+    float sum_e = 0.0f;
+    for (int32_t s = 0; s < n_sources; ++s) {
+      const float e = expf(s_logits[s] - max_l);
+      s_probs[s] = e;
+      sum_e += e;
+    }
+    const float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+    for (int32_t s = 0; s < n_sources; ++s) s_probs[s] *= inv;
+  }
+  __syncthreads();
+
+  float* yr = out + row_off;
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+       j += static_cast<int32_t>(blockDim.x)) {
+    float acc = 0.0f;
+    for (int32_t s = 0; s < n_sources; ++s) {
+      acc += s_probs[s] * sources[s][row_off + static_cast<size_t>(j)];
+    }
+    yr[j] = acc;
+  }
+}
+
+// Kernel 1c: Fused rank-64 tanh loop controller (1 block of 256 threads per row).
+__global__ void k_loop_ctrl_rank64_f32(
+    const float* __restrict__ h_cur,
+    const float* __restrict__ h_msg,
+    const float* __restrict__ w_down,    // [rank, 2*dim]
+    const float* __restrict__ w_forget,  // [dim, rank]
+    const float* __restrict__ w_gain,    // [dim, rank]
+    float* __restrict__ out,
+    int32_t n_rows,
+    int32_t dim,
+    int32_t rank) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= n_rows || rank <= 0 || rank > kInklingLoopGateRank) return;
+  __shared__ float smem[8];
+  __shared__ float s_z[kInklingLoopGateRank];
+
+  const size_t d = static_cast<size_t>(dim);
+  const float* hc = h_cur + static_cast<size_t>(row) * d;
+  const float* hm = h_msg + static_cast<size_t>(row) * d;
+  float* y = out + static_cast<size_t>(row) * d;
+
+  for (int32_t k = 0; k < rank; ++k) {
+    const float* wd = w_down + static_cast<size_t>(k) * (2u * d);
+    float local = 0.0f;
+    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+         j += static_cast<int32_t>(blockDim.x)) {
+      local += wd[j] * hc[j] + wd[d + static_cast<size_t>(j)] * hm[j];
+    }
+    const float dot = dev_block_sum256(local, smem);
+    if (threadIdx.x == 0) s_z[k] = tanhf(dot);
+    __syncthreads();
+  }
+
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < dim;
+       j += static_cast<int32_t>(blockDim.x)) {
+    const float* wf = w_forget + static_cast<size_t>(j) * static_cast<size_t>(rank);
+    const float* wg = w_gain + static_cast<size_t>(j) * static_cast<size_t>(rank);
+    float af = 0.0f;
+    float ag = 0.0f;
+    for (int32_t k = 0; k < rank; ++k) {
+      const float zk = s_z[k];
+      af += wf[k] * zk;
+      ag += wg[k] * zk;
+    }
+    const float f = 1.0f / (1.0f + expf(-af));
+    const float g = tanhf(ag);
+    y[j] = f * hc[j] + g * hm[j];
+  }
+}
+
+// Kernel 2a: Owner-local parallel ShortConv4 prefill (grid.x = channels/256,
+// grid.y = max_span_rows, grid.z = K_p). Uses exact BF16 history rounding and
+// non-contracted arithmetic for 0-ULP parity with batched decode.
+__global__ void k_shortconv4_prefill_multi_f32(
+    const float* __restrict__ x_in,
+    float* __restrict__ y_out,
+    const float* __restrict__ weight_c4,
+    const float* __restrict__ bias,
+    const ShortConvSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    const uint16_t* __restrict__ hist_in,   // [max_slots, n_visits, 3, channels]
+    uint16_t* __restrict__ hist_out,        // [max_slots, n_visits, 3, channels]
+    int32_t n_visits,
+    int32_t visit,
+    int32_t channels) {
+  const int32_t sp_idx = static_cast<int32_t>(blockIdx.z);
+  if (sp_idx >= n_spans) return;
+  const ShortConvSpanDesc sp = spans[sp_idx];
+  const int32_t r = static_cast<int32_t>(blockIdx.y);
+  const int32_t c = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (r >= sp.n_rows || c >= channels) return;
+
+  const size_t ch = static_cast<size_t>(channels);
+  const size_t h_base =
+      (static_cast<size_t>(sp.slot) * static_cast<size_t>(n_visits) +
+       static_cast<size_t>(visit)) * 3u * ch;
+
+  auto tap = [&](int32_t rel) -> float {
+    if (rel < 0) {
+      return dev_bf16_to_f32(hist_in[h_base + static_cast<size_t>(3 + rel) * ch + static_cast<size_t>(c)]);
+    }
+    const float xv = x_in[static_cast<size_t>(sp.row_offset + rel) * ch + static_cast<size_t>(c)];
+    return dev_bf16_to_f32(dev_f32_to_bf16_rne(xv));
+  };
+
+  const float h0 = tap(r - 3);
+  const float h1 = tap(r - 2);
+  const float h2 = tap(r - 1);
+  const size_t row_off = static_cast<size_t>(sp.row_offset + r) * ch + static_cast<size_t>(c);
+  const float xc = x_in[row_off];
+  const float* wc = weight_c4 + static_cast<size_t>(c) * 4u;
+  const float b = bias ? bias[c] : 0.0f;
+
+  const float p0 = __fmul_rn(wc[0], h0);
+  const float p1 = __fmul_rn(wc[1], h1);
+  const float p2 = __fmul_rn(wc[2], h2);
+  const float p3 = __fmul_rn(wc[3], xc);
+  y_out[row_off] = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(p0, p1), p2), p3), b);
+
+  // Final row writes updated 3-tap BF16 ring to hist_out.
+  if (r == sp.n_rows - 1 && hist_out) {
+    auto out_tap = [&](int32_t rel) -> uint16_t {
+      if (rel < 0) {
+        return hist_in[h_base + static_cast<size_t>(3 + rel) * ch + static_cast<size_t>(c)];
+      }
+      return dev_f32_to_bf16_rne(
+          x_in[static_cast<size_t>(sp.row_offset + rel) * ch + static_cast<size_t>(c)]);
+    };
+    hist_out[h_base + 0u * ch + static_cast<size_t>(c)] = out_tap(sp.n_rows - 3);
+    hist_out[h_base + 1u * ch + static_cast<size_t>(c)] = out_tap(sp.n_rows - 2);
+    hist_out[h_base + 2u * ch + static_cast<size_t>(c)] = out_tap(sp.n_rows - 1);
+  }
+}
+
+// Kernel 2b: Batched decode/verify ShortConv4 (K_d=1..8 x L=1..4) with per-step
+// BF16 ring trace writeout for O(1) speculative rollback.
+__global__ void k_shortconv4_decode_verify_f32(
+    const float* __restrict__ x_in,
+    float* __restrict__ y_out,
+    const float* __restrict__ weight_c4,
+    const float* __restrict__ bias,
+    const ShortConvSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    uint16_t* __restrict__ hist_live,   // [max_slots, n_visits, 3, channels]
+    uint16_t* __restrict__ hist_trace,  // [max_slots, n_visits, 4, 3, channels]
+    int32_t n_visits,
+    int32_t visit,
+    int32_t channels) {
+  const int32_t sp_idx = static_cast<int32_t>(blockIdx.y);
+  const int32_t c = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (sp_idx >= n_spans || c >= channels) return;
+
+  const ShortConvSpanDesc sp = spans[sp_idx];
+  const size_t ch = static_cast<size_t>(channels);
+  const size_t h_base =
+      (static_cast<size_t>(sp.slot) * static_cast<size_t>(n_visits) +
+       static_cast<size_t>(visit)) * 3u * ch;
+
+  uint16_t t0 = hist_live[h_base + 0u * ch + static_cast<size_t>(c)];
+  uint16_t t1 = hist_live[h_base + 1u * ch + static_cast<size_t>(c)];
+  uint16_t t2 = hist_live[h_base + 2u * ch + static_cast<size_t>(c)];
+  const float* wc = weight_c4 + static_cast<size_t>(c) * 4u;
+  const float b = bias ? bias[c] : 0.0f;
+
+  for (int32_t r = 0; r < sp.n_rows; ++r) {
+    const size_t row_off = static_cast<size_t>(sp.row_offset + r) * ch + static_cast<size_t>(c);
+    const float xc = x_in[row_off];
+    const float p0 = __fmul_rn(wc[0], dev_bf16_to_f32(t0));
+    const float p1 = __fmul_rn(wc[1], dev_bf16_to_f32(t1));
+    const float p2 = __fmul_rn(wc[2], dev_bf16_to_f32(t2));
+    const float p3 = __fmul_rn(wc[3], xc);
+    y_out[row_off] = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(p0, p1), p2), p3), b);
+
+    t0 = t1;
+    t1 = t2;
+    t2 = dev_f32_to_bf16_rne(xc);
+
+    if (hist_trace) {
+      const size_t tr_base =
+          ((static_cast<size_t>(sp.slot) * static_cast<size_t>(n_visits) +
+            static_cast<size_t>(visit)) * 4u +
+           static_cast<size_t>(r)) * 3u * ch;
+      hist_trace[tr_base + 0u * ch + static_cast<size_t>(c)] = t0;
+      hist_trace[tr_base + 1u * ch + static_cast<size_t>(c)] = t1;
+      hist_trace[tr_base + 2u * ch + static_cast<size_t>(c)] = t2;
+    }
+  }
+
+  hist_live[h_base + 0u * ch + static_cast<size_t>(c)] = t0;
+  hist_live[h_base + 1u * ch + static_cast<size_t>(c)] = t1;
+  hist_live[h_base + 2u * ch + static_cast<size_t>(c)] = t2;
+}
+
+// Kernel 3: Fused QRKV norm + L2 clip + V-norm + tau + FP16 paged KV store.
+// One Wave32 (32 threads) per (row, head) across Q/K/V/R streams.
+__global__ void k_qrkv_norm_clip_store_paged_f32(
+    const QrkvRowMeta* __restrict__ rows,
+    int32_t n_rows,
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ r_in,
+    const float* __restrict__ q_clip_w,
+    const float* __restrict__ r_clip_w,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ v_norm_w,
+    float* __restrict__ q_out,
+    float* __restrict__ r_out,
+    const int32_t* __restrict__ page_table,  // [max_slots, max_pages_per_slot]
+    int32_t max_pages_per_slot,
+    uint16_t* __restrict__ kv_pool_k,
+    uint16_t* __restrict__ kv_pool_v,
+    int32_t page_tokens,
+    int32_t swa_ring_tokens,                 // >0 for SWA ring modulo, 0 for Global
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t d_rel,
+    float rms_eps,
+    float qk_l2_clip,
+    float rel_l2_clip,
+    int32_t log_scale_floor,
+    float log_scale_alpha) {
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t h = static_cast<int32_t>(blockIdx.x);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (row >= n_rows || lane >= 32) return;
+
+  const QrkvRowMeta meta = rows[row];
+  const bool is_global = (swa_ring_tokens <= 0);
+
+  // Q + R heads: h in [0, n_q_heads)
+  if (h < n_q_heads) {
+    float tau = 1.0f;
+    if (is_global && log_scale_floor > 0 && meta.pos >= log_scale_floor) {
+      tau = 1.0f + log_scale_alpha *
+                       logf(static_cast<float>(meta.pos + 1) /
+                            static_cast<float>(log_scale_floor));
+    }
+    const size_t q_off =
+        (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
+         static_cast<size_t>(h)) * static_cast<size_t>(head_dim);
+    const size_t qw_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+    float sq = 0.0f;
+    for (int32_t j = lane; j < head_dim; j += 32) {
+      const float x = q_in[q_off + static_cast<size_t>(j)];
+      sq += x * x;
+    }
+    const float inv_rms = rsqrtf(dev_warp_sum32(sq) / static_cast<float>(head_dim) + rms_eps);
+    float l2_sq = 0.0f;
+    for (int32_t j = lane; j < head_dim; j += 32) {
+      const float w = q_clip_w ? q_clip_w[qw_off + static_cast<size_t>(j)] : 1.0f;
+      const float v = q_in[q_off + static_cast<size_t>(j)] * inv_rms * w;
+      q_out[q_off + static_cast<size_t>(j)] = v;
+      l2_sq += v * v;
+    }
+    const float l2 = sqrtf(dev_warp_sum32(l2_sq));
+    float sc = tau;
+    if (qk_l2_clip > 0.0f && l2 > qk_l2_clip) sc *= (qk_l2_clip / l2);
+    for (int32_t j = lane; j < head_dim; j += 32) {
+      q_out[q_off + static_cast<size_t>(j)] *= sc;
+    }
+
+    if (r_in && r_out && d_rel > 0) {
+      const size_t r_off =
+          (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
+           static_cast<size_t>(h)) * static_cast<size_t>(d_rel);
+      const size_t rw_off = static_cast<size_t>(h) * static_cast<size_t>(d_rel);
+      float rsq = 0.0f;
+      if (lane < d_rel) {
+        const float x = r_in[r_off + static_cast<size_t>(lane)];
+        rsq = x * x;
+      }
+      const float r_inv = rsqrtf(dev_warp_sum32(rsq) / static_cast<float>(d_rel) + rms_eps);
+      float rl2_sq = 0.0f;
+      float rv = 0.0f;
+      if (lane < d_rel) {
+        const float w = r_clip_w ? r_clip_w[rw_off + static_cast<size_t>(lane)] : 1.0f;
+        rv = r_in[r_off + static_cast<size_t>(lane)] * r_inv * w;
+        rl2_sq = rv * rv;
+      }
+      const float rl2 = sqrtf(dev_warp_sum32(rl2_sq));
+      const float rsc = (rel_l2_clip > 0.0f && rl2 > rel_l2_clip) ? (rel_l2_clip / rl2) : 1.0f;
+      if (lane < d_rel) r_out[r_off + static_cast<size_t>(lane)] = rv * rsc;
+    }
+  }
+
+  // K + V heads + FP16 paged store: h in [0, n_kv_heads)
+  if (h < n_kv_heads && page_table && kv_pool_k && kv_pool_v) {
+    const int32_t eff_pos = is_global ? meta.pos : (meta.pos % swa_ring_tokens);
+    const int32_t page_idx = eff_pos / page_tokens;
+    const int32_t within = eff_pos % page_tokens;
+    const int32_t phys =
+        page_table[static_cast<size_t>(meta.slot) * static_cast<size_t>(max_pages_per_slot) +
+                   static_cast<size_t>(page_idx)];
+    if (phys < 0) return;
+
+    const size_t kv_src_off =
+        (static_cast<size_t>(row) * static_cast<size_t>(n_kv_heads) +
+         static_cast<size_t>(h)) * static_cast<size_t>(head_dim);
+    const size_t kw_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+    const size_t kv_dst_off =
+        ((static_cast<size_t>(phys) * static_cast<size_t>(page_tokens) +
+          static_cast<size_t>(within)) * static_cast<size_t>(n_kv_heads) +
+         static_cast<size_t>(h)) * static_cast<size_t>(head_dim);
+
+    // K norm + clip -> FP16 store
+    float ksq = 0.0f;
+    float vsq = 0.0f;
+    for (int32_t j = lane; j < head_dim; j += 32) {
+      const float kx = k_in[kv_src_off + static_cast<size_t>(j)];
+      const float vx = v_in[kv_src_off + static_cast<size_t>(j)];
+      ksq += kx * kx;
+      vsq += vx * vx;
+    }
+    const float k_inv = rsqrtf(dev_warp_sum32(ksq) / static_cast<float>(head_dim) + rms_eps);
+    const float v_inv = rsqrtf(dev_warp_sum32(vsq) / static_cast<float>(head_dim) + rms_eps);
+
+    float kl2_sq = 0.0f;
+    for (int32_t j = lane; j < head_dim; j += 32) {
+      const float kw = k_norm_w ? k_norm_w[kw_off + static_cast<size_t>(j)] : 1.0f;
+      const float kv = k_in[kv_src_off + static_cast<size_t>(j)] * k_inv * kw;
+      kl2_sq += kv * kv;
+    }
+    const float kl2 = sqrtf(dev_warp_sum32(kl2_sq));
+    const float ksc = (qk_l2_clip > 0.0f && kl2 > qk_l2_clip) ? (qk_l2_clip / kl2) : 1.0f;
+
+    for (int32_t j = lane; j < head_dim; j += 32) {
+      const float kw = k_norm_w ? k_norm_w[kw_off + static_cast<size_t>(j)] : 1.0f;
+      const float vw = v_norm_w ? v_norm_w[kw_off + static_cast<size_t>(j)] : 1.0f;
+      const float kf = k_in[kv_src_off + static_cast<size_t>(j)] * k_inv * kw * ksc;
+      const float vf = v_in[kv_src_off + static_cast<size_t>(j)] * v_inv * vw;
+      const __half kh = __float2half_rn(kf);
+      const __half vh = __float2half_rn(vf);
+      kv_pool_k[kv_dst_off + static_cast<size_t>(j)] = *reinterpret_cast<const uint16_t*>(&kh);
+      kv_pool_v[kv_dst_off + static_cast<size_t>(j)] = *reinterpret_cast<const uint16_t*>(&vh);
+    }
+  }
+}
+
+// Kernel 3b: Relative position bias projection (d_rel=16 -> rel_extent=1024).
+__global__ void k_relpos_bias_proj_f32(
+    const float* __restrict__ r_clipped,   // [n_rows, n_q_heads, d_rel]
+    const float* __restrict__ rel_bias_w,  // [rel_extent, d_rel]
+    float* __restrict__ rel_bias_out,      // [n_rows, n_q_heads, rel_extent]
+    int32_t n_rows,
+    int32_t n_q_heads,
+    int32_t d_rel,
+    int32_t rel_extent) {
+  const int32_t row = static_cast<int32_t>(blockIdx.z);
+  const int32_t h = static_cast<int32_t>(blockIdx.y);
+  const int32_t d = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= n_rows || h >= n_q_heads || d >= rel_extent) return;
+
+  const float* rv = r_clipped + (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
+                                 static_cast<size_t>(h)) * static_cast<size_t>(d_rel);
+  const float* wd = rel_bias_w + static_cast<size_t>(d) * static_cast<size_t>(d_rel);
+  float acc = 0.0f;
+  for (int32_t k = 0; k < d_rel; ++k) acc += rv[k] * wd[k];
+  rel_bias_out[(static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
+                static_cast<size_t>(h)) * static_cast<size_t>(rel_extent) +
+               static_cast<size_t>(d)] = acc;
+}
+
+// Kernel 4a: Final RMSNorm gathered ONLY on want_logits rows.
+__global__ void k_final_rmsnorm_gather_f32(
+    const float* __restrict__ hidden_all,
+    const int32_t* __restrict__ want_logits_rows,
+    const float* __restrict__ output_norm_w,
+    float* __restrict__ norm_out,
+    int32_t n_logit_rows,
+    int32_t hidden,
+    float eps) {
+  const int32_t out_i = static_cast<int32_t>(blockIdx.x);
+  if (out_i >= n_logit_rows) return;
+  __shared__ float smem[8];
+  const int32_t src_row = want_logits_rows[out_i];
+  const float* hr = hidden_all + static_cast<size_t>(src_row) * static_cast<size_t>(hidden);
+  float* yr = norm_out + static_cast<size_t>(out_i) * static_cast<size_t>(hidden);
+
+  float sq = 0.0f;
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < hidden;
+       j += static_cast<int32_t>(blockDim.x)) {
+    const float v = hr[j];
+    sq += v * v;
+  }
+  const float inv = rsqrtf(dev_block_sum256(sq, smem) / static_cast<float>(hidden) + eps);
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < hidden;
+       j += static_cast<int32_t>(blockDim.x)) {
+    const float w = output_norm_w ? output_norm_w[j] : 1.0f;
+    yr[j] = hr[j] * inv * w;
+  }
+}
+
+// Kernel 4b: Unembedding over vocab_unpadded (200058) + softcap(30.0) for F32 weights.
+// One Wave32 computes one vocab logit per (logit_row, v).
+__global__ void k_unembed_softcap_f32(
+    const float* __restrict__ h_norm,      // [n_logit_rows, hidden]
+    const float* __restrict__ w_out,       // [vocab_unpadded, hidden]
+    float* __restrict__ logits_out,        // [n_logit_rows, vocab_unpadded]
+    int32_t n_logit_rows,
+    int32_t hidden,
+    int32_t vocab_unpadded,
+    float softcap) {
+  const int32_t out_i = static_cast<int32_t>(blockIdx.y);
+  const int32_t v = static_cast<int32_t>(blockIdx.x);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (out_i >= n_logit_rows || v >= vocab_unpadded || lane >= 32) return;
+
+  const float* hr = h_norm + static_cast<size_t>(out_i) * static_cast<size_t>(hidden);
+  const float* wr = w_out + static_cast<size_t>(v) * static_cast<size_t>(hidden);
+  float dot = 0.0f;
+  for (int32_t j = lane; j < hidden; j += 32) {
+    dot += hr[j] * wr[j];
+  }
+  dot = dev_warp_sum32(dot);
+  if (lane == 0) {
+    logits_out[static_cast<size_t>(out_i) * static_cast<size_t>(vocab_unpadded) +
+               static_cast<size_t>(v)] =
+        (softcap > 0.0f) ? (softcap * tanhf(dot / softcap)) : dot;
+  }
+}
+
+// Kernel 4c: Unembedding over vocab_unpadded (200058) + softcap(30.0) for Q8_0
+// weights (34 bytes per 32-element block: FP16 scale + 32 int8 quants).
+__global__ void k_unembed_softcap_q8_0(
+    const float* __restrict__ h_norm,       // [n_logit_rows, hidden]
+    const uint8_t* __restrict__ w_out_q8,   // [vocab_unpadded, (hidden/32)*34]
+    float* __restrict__ logits_out,         // [n_logit_rows, vocab_unpadded]
+    int32_t n_logit_rows,
+    int32_t hidden,
+    int32_t vocab_unpadded,
+    float softcap) {
+  const int32_t out_i = static_cast<int32_t>(blockIdx.y);
+  const int32_t v = static_cast<int32_t>(blockIdx.x);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (out_i >= n_logit_rows || v >= vocab_unpadded || lane >= 32) return;
+
+  const int32_t n_blocks = hidden / 32;
+  const size_t row_bytes = static_cast<size_t>(n_blocks) * quant::kQ8_0BlockBytes;
+  const float* hr = h_norm + static_cast<size_t>(out_i) * static_cast<size_t>(hidden);
+  const uint8_t* wr = w_out_q8 + static_cast<size_t>(v) * row_bytes;
+
+  float dot = 0.0f;
+  for (int32_t b = 0; b < n_blocks; ++b) {
+    const uint8_t* blk = wr + static_cast<size_t>(b) * quant::kQ8_0BlockBytes;
+    const uint16_t d_bits = static_cast<uint16_t>(blk[0]) |
+                            (static_cast<uint16_t>(blk[1]) << 8u);
+    const float scale = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+    const int8_t q = static_cast<int8_t>(blk[2 + lane]);
+    dot += hr[static_cast<size_t>(b) * 32u + static_cast<size_t>(lane)] *
+           (scale * static_cast<float>(q));
+  }
+  dot = dev_warp_sum32(dot);
+  if (lane == 0) {
+    logits_out[static_cast<size_t>(out_i) * static_cast<size_t>(vocab_unpadded) +
+               static_cast<size_t>(v)] =
+        (softcap > 0.0f) ? (softcap * tanhf(dot / softcap)) : dot;
+  }
+}
+
+#endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+
+}  // namespace kps::keel::hip_ops

@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 KPS / Annul Contributors
+#
+# Standalone clean-room Apache-2.0 CMake module for the Annul Vellum stack:
+#   - annul_keel_vellum      : Native GGUF BPE v2 tokenizer + clean-room Keel headers
+#   - annul_serve_vellum_http: Native HttpEdge + optional OpenSSL 3.0+ VellumHopVerifier
+#   - annul_vellum_peer      : Clean-room frontend peer (tokenizer + prompt + parser +
+#                              Inkling tool FSM + Apache-2.0 sampler + HttpEdge)
+#   - annul_vellum_executor  : Clean-room VellumHipBackend executor (optional ROCm/HIP gfx1151)
+#   - CTest targets          : All clean-room Wave 1..4 unit and integration suites
+#
+# Usage from a top-level CMakeLists.txt:
+#   set(ANNUL_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+#   include(cmake/AnnulVellum.cmake)
+
+include_guard(GLOBAL)
+
+if(NOT DEFINED ANNUL_REPO_ROOT)
+  get_filename_component(ANNUL_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+endif()
+
+option(ANNUL_BACKEND_HIP "Enable ROCm/HIP gfx1151 device compilation for Vellum kernels" OFF)
+option(ANNUL_ENABLE_CACHE_AUTH "Enable optional OpenSSL 3.0+ HMAC cache-namespace auth" OFF)
+option(ANNUL_BUILD_VELLUM_PEER "Build annul_vellum_peer frontend executable when sources exist" ON)
+option(ANNUL_BUILD_VELLUM_EXECUTOR "Build annul_vellum_executor backend executable when sources exist" ON)
+option(ANNUL_BUILD_TESTS "Build and register Annul Vellum CTest targets" ON)
+option(ANNUL_ENABLE_SANITIZERS "Build Annul Vellum targets with ASan + UBSan" OFF)
+
+set(ANNUL_HIP_ARCH "gfx1151" CACHE STRING "Target AMD GPU architecture for HIP builds")
+set(ANNUL_WIDE_HEADERS_DIR
+    "${ANNUL_REPO_ROOT}/serve/include/kps/serve/wide"
+    CACHE PATH "Directory containing promoted Annul wide IPC/session headers")
+
+find_package(Threads REQUIRED)
+
+# Locate PCRE2 (8-bit library, BSD-3-Clause) via pkg-config or standard prefix search.
+if(NOT TARGET PCRE2::8BIT)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(ANNUL_PCRE2 QUIET IMPORTED_TARGET libpcre2-8)
+  endif()
+  if(TARGET PkgConfig::ANNUL_PCRE2)
+    add_library(PCRE2::8BIT ALIAS PkgConfig::ANNUL_PCRE2)
+  else()
+    find_path(ANNUL_PCRE2_INCLUDE_DIR NAMES pcre2.h)
+    find_library(ANNUL_PCRE2_LIBRARY NAMES pcre2-8)
+    if(NOT ANNUL_PCRE2_INCLUDE_DIR OR NOT ANNUL_PCRE2_LIBRARY)
+      message(FATAL_ERROR "AnnulVellum requires PCRE2 (pcre2.h and libpcre2-8). "
+                          "Provide CMAKE_PREFIX_PATH or install libpcre2-8.")
+    endif()
+    add_library(PCRE2::8BIT UNKNOWN IMPORTED)
+    set_target_properties(PCRE2::8BIT PROPERTIES
+      IMPORTED_LOCATION "${ANNUL_PCRE2_LIBRARY}"
+      INTERFACE_INCLUDE_DIRECTORIES "${ANNUL_PCRE2_INCLUDE_DIR}")
+  endif()
+endif()
+
+if(ANNUL_ENABLE_CACHE_AUTH)
+  find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+endif()
+
+if(ANNUL_BACKEND_HIP)
+  find_package(hip CONFIG QUIET)
+endif()
+
+function(annul_apply_common_flags target_name)
+  target_compile_features(${target_name} PUBLIC cxx_std_20)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(${target_name} PRIVATE -Wall -Wextra)
+    if(ANNUL_ENABLE_SANITIZERS)
+      target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+      target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+    endif()
+  endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# 1. Core Clean-Room Keel Vellum Library (Tokenizer + Headers)
+# ---------------------------------------------------------------------------
+if(NOT TARGET annul_keel_vellum)
+  add_library(annul_keel_vellum STATIC
+    "${ANNUL_REPO_ROOT}/keel/src/tokenizer.cpp")
+  target_include_directories(annul_keel_vellum
+    PUBLIC  "${ANNUL_REPO_ROOT}/keel/include"
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/src")
+  target_link_libraries(annul_keel_vellum
+    PUBLIC  Threads::Threads
+    PRIVATE PCRE2::8BIT)
+  annul_apply_common_flags(annul_keel_vellum)
+endif()
+
+# ---------------------------------------------------------------------------
+# 2. Native Serve HTTP Edge + Optional OpenSSL 3.0+ Cache Auth
+# ---------------------------------------------------------------------------
+if(NOT TARGET annul_serve_vellum_http AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/http_edge.cpp")
+  set(_annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/http_edge.cpp")
+  if(ANNUL_ENABLE_CACHE_AUTH AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
+    list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
+  endif()
+  add_library(annul_serve_vellum_http STATIC ${_annul_http_srcs})
+  target_include_directories(annul_serve_vellum_http
+    PUBLIC
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_serve_vellum_http
+    PUBLIC annul_keel_vellum Threads::Threads)
+  if(ANNUL_ENABLE_CACHE_AUTH)
+    target_link_libraries(annul_serve_vellum_http PUBLIC OpenSSL::Crypto)
+    target_compile_definitions(annul_serve_vellum_http PUBLIC ANNUL_WIDE_SIGNED_SCOPE=1)
+  endif()
+  annul_apply_common_flags(annul_serve_vellum_http)
+endif()
+
+# ---------------------------------------------------------------------------
+# 3. Clean-Room Vellum Frontend Peer (annul_vellum_peer)
+# ---------------------------------------------------------------------------
+if(ANNUL_BUILD_VELLUM_PEER
+   AND NOT TARGET annul_vellum_peer
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_peer.cpp"
+   AND EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.hpp")
+  set(_annul_peer_srcs "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_peer.cpp")
+  if(EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
+    list(APPEND _annul_peer_srcs "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
+  endif()
+  add_executable(annul_vellum_peer ${_annul_peer_srcs})
+  target_include_directories(annul_vellum_peer
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_WIDE_HEADERS_DIR}")
+  target_link_libraries(annul_vellum_peer
+    PRIVATE
+      annul_keel_vellum
+      Threads::Threads
+      PCRE2::8BIT)
+  if(TARGET annul_serve_vellum_http)
+    target_link_libraries(annul_vellum_peer PRIVATE annul_serve_vellum_http)
+  endif()
+  if(ANNUL_ENABLE_CACHE_AUTH)
+    target_link_libraries(annul_vellum_peer PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(annul_vellum_peer PRIVATE ANNUL_WIDE_SIGNED_SCOPE=1)
+  endif()
+  annul_apply_common_flags(annul_vellum_peer)
+endif()
+
+# ---------------------------------------------------------------------------
+# 4. Clean-Room Vellum Backend Executor (annul_vellum_executor)
+# ---------------------------------------------------------------------------
+if(ANNUL_BUILD_VELLUM_EXECUTOR
+   AND NOT TARGET annul_vellum_executor
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_executor.cpp")
+  add_executable(annul_vellum_executor
+    "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_executor.cpp")
+  target_include_directories(annul_vellum_executor
+    PRIVATE "${ANNUL_REPO_ROOT}/serve/include")
+  if(EXISTS "${ANNUL_WIDE_HEADERS_DIR}")
+    target_include_directories(annul_vellum_executor PRIVATE "${ANNUL_WIDE_HEADERS_DIR}")
+  endif()
+  target_link_libraries(annul_vellum_executor
+    PRIVATE annul_keel_vellum Threads::Threads)
+  if(ANNUL_BACKEND_HIP AND TARGET hip::host)
+    target_link_libraries(annul_vellum_executor PRIVATE hip::host)
+    target_compile_definitions(annul_vellum_executor PRIVATE __HIP_PLATFORM_AMD__=1)
+    set_property(TARGET annul_vellum_executor PROPERTY HIP_ARCHITECTURES "${ANNUL_HIP_ARCH}")
+  endif()
+  annul_apply_common_flags(annul_vellum_executor)
+endif()
+
+# ---------------------------------------------------------------------------
+# 5. Clean-Room Wave 1..4 CTest Unit & Integration Suites
+# ---------------------------------------------------------------------------
+function(annul_add_vellum_test test_name src_rel)
+  set(_src "${ANNUL_REPO_ROOT}/${src_rel}")
+  if(NOT EXISTS "${_src}" OR TARGET ${test_name})
+    return()
+  endif()
+  add_executable(${test_name} "${_src}")
+  target_include_directories(${test_name}
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/keel/include"
+      "${ANNUL_REPO_ROOT}/serve/include")
+  target_link_libraries(${test_name}
+    PRIVATE annul_keel_vellum Threads::Threads)
+  if(ARGN)
+    target_link_libraries(${test_name} PRIVATE ${ARGN})
+  endif()
+  annul_apply_common_flags(${test_name})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    # Keep assert() live in test executables regardless of Release/RelWithDebInfo -DNDEBUG.
+    target_compile_options(${test_name} PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endfunction()
+
+if(ANNUL_BUILD_TESTS)
+  enable_testing()
+
+  # Wave 1A: Deterministic Serve Vellum prompt renderer & O(N) streaming parser
+  annul_add_vellum_test(annul_vellum_prompt_parser_test
+    "serve/tests/vellum_prompt_parser_test.cpp")
+
+  # Wave 1B: Keel BPE v2 (Inkling2) + Inkling Tool FSM + Clean-Room Apache-2.0 Sampler
+  annul_add_vellum_test(annul_tokenizer_inkling2_test
+    "keel/tests/tokenizer_inkling2_test.cpp")
+  annul_add_vellum_test(annul_native_vellum_sampler_test
+    "keel/tests/native_vellum_sampler_test.cpp")
+
+  # Wave 1C: Algorithmic E8 lattice quantization & VellumHipBackend ABI
+  annul_add_vellum_test(annul_e8_lattice_quant_test
+    "keel/tests/e8_lattice_quant_test.cpp")
+
+  # Wave 2B: Coherent UMA slab arena, 64-tok FP16 paged KV, ShortConv pool & graph cache
+  annul_add_vellum_test(annul_vellum_hip_arena_test
+    "keel/tests/vellum_hip_arena_test.cpp")
+
+  # Wave 2C: Dense BF16/Q8_0 linear, co-issued K/V, Top-8 router & Mix-a IQ2_S/IQ3_S/MXFP4 MoE
+  annul_add_vellum_test(annul_vellum_hip_gemm_moe_test
+    "keel/tests/vellum_hip_gemm_moe_test.cpp")
+
+  # Wave 3A: Inkling-2-Mini loop controller, AttnRes, ShortConv4, QRKV & softcap unembed
+  annul_add_vellum_test(annul_vellum_hip_ops_test
+    "keel/tests/vellum_hip_ops_test.cpp")
+
+  # Wave 3B: Self-contained Wave32 WMMA SWA + Global Split-KV RelPos FlashAttn-2
+  annul_add_vellum_test(annul_vellum_hip_attention_test
+    "keel/tests/vellum_hip_attention_test.cpp")
+
+  # Wave 3C: Clean-room batched multi-owner DSpark Block-8 Markov drafter
+  annul_add_vellum_test(annul_vellum_hip_dspark_test
+    "keel/tests/vellum_hip_dspark_test.cpp")
+
+  # Wave 4A: Clean-room GGUF v3 mmap reader & Mix-a / DSpark weight binder
+  annul_add_vellum_test(annul_vellum_gguf_loader_test
+    "keel/tests/vellum_gguf_loader_test.cpp")
+
+  # Wave 4B: Concrete VellumHipEngine end-to-end test (auto-enabled when present)
+  annul_add_vellum_test(annul_vellum_hip_engine_test
+    "keel/tests/vellum_hip_engine_test.cpp")
+
+  # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)
+  if(EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.hpp")
+    if(EXISTS "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_peer_smoke_test.cpp"
+       AND NOT TARGET annul_vellum_peer_smoke_test)
+      add_executable(annul_vellum_peer_smoke_test
+        "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_peer_smoke_test.cpp")
+      target_include_directories(annul_vellum_peer_smoke_test
+        PRIVATE
+          "${ANNUL_REPO_ROOT}/serve/include"
+          "${ANNUL_WIDE_HEADERS_DIR}")
+      target_link_libraries(annul_vellum_peer_smoke_test
+        PRIVATE annul_keel_vellum Threads::Threads)
+      annul_apply_common_flags(annul_vellum_peer_smoke_test)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(annul_vellum_peer_smoke_test PRIVATE -UNDEBUG)
+      endif()
+      add_test(NAME annul_vellum_peer_smoke_test COMMAND annul_vellum_peer_smoke_test)
+    endif()
+    if(EXISTS "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_fullstack_test.cpp"
+       AND NOT TARGET annul_vellum_fullstack_test)
+      add_executable(annul_vellum_fullstack_test
+        "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_fullstack_test.cpp")
+      target_include_directories(annul_vellum_fullstack_test
+        PRIVATE
+          "${ANNUL_REPO_ROOT}/serve/include"
+          "${ANNUL_WIDE_HEADERS_DIR}")
+      target_link_libraries(annul_vellum_fullstack_test
+        PRIVATE annul_keel_vellum Threads::Threads)
+      annul_apply_common_flags(annul_vellum_fullstack_test)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(annul_vellum_fullstack_test PRIVATE -UNDEBUG)
+      endif()
+      add_test(NAME annul_vellum_fullstack_test COMMAND annul_vellum_fullstack_test)
+    endif()
+  endif()
+endif()

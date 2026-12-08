@@ -1,0 +1,64 @@
+KPS Annul (Keel, Serve, and Catalyst)
+Copyright 2026 KPS Authors
+
+This product is licensed under the Apache License, Version 2.0 (the "License").
+You may obtain a copy of the License in the root LICENSE file or at
+http://www.apache.org/licenses/LICENSE-2.0.
+
+================================================================================
+Third-Party Components and Notices
+================================================================================
+
+This software may link against or interoperate with the following third-party
+permissive open-source components (system-installed or optionally enabled at
+build time). All retained components are Apache-2.0 compatible:
+
+1. PCRE2 (Perl Compatible Regular Expressions)
+   Used by: Keel native BPE pre-tokenizer (libpcre2-8, dynamically linked)
+   License: BSD-3-Clause with PCRE2 exception
+   Copyright (c) 1997-2026 University of Cambridge
+   Copyright (c) 2009-2026 Zoltan Herczeg
+   All rights reserved.
+
+2. OpenAI tiktoken pre-tokenization regular expressions (if retained)
+   Used by: GPT-2 / GPT-4o Unicode pre-tokenization patterns in Keel tokenizer
+   License: MIT
+   Copyright (c) 2022 OpenAI, Shantanu Jain
+
+3. OpenSSL 3.0+ (libcrypto) — OPTIONAL (ANNUL_ENABLE_CACHE_AUTH)
+   Used by: Optional HMAC-SHA256 cache-namespace verifier
+   License: Apache License 2.0 (OpenSSL 3.0 and later required)
+   Copyright (c) 1998-2026 The OpenSSL Project Authors. All rights reserved.
+
+4. nlohmann/json — OPTIONAL (if enabled instead of native_json_wire)
+   Used by: JSON serialization/parsing (unmodified upstream header only)
+   License: MIT
+   Copyright (c) 2013-2026 Niels Lohmann <https://nlohmann.me>
+
+5. Khronos Vulkan Headers & Loader — OPTIONAL (ANNUL_BACKEND_VULKAN / Catalyst)
+   Used by: Native Vulkan compute backend and Catalyst observation layer
+   License: Apache-2.0 / MIT
+   Copyright (c) 2015-2026 The Khronos Group Inc.
+
+6. AMD ROCm / HIP Runtime SDK — OPTIONAL (ANNUL_BACKEND_HIP)
+   Used by: Native HIP compute backend (dynamically linked libamdhip64)
+   License: MIT / NCSA / Apache-2.0 WITH LLVM-exception
+   Copyright (c) Advanced Micro Devices, Inc.
+
+7. ROCm HRX Loom & Inkling Loom IR — OPTIONAL (reproducible HSACO build path)
+   Used by: Optional reproducibly compiled attention HSACO plug-in (not bundled
+   as opaque prebuilt binaries in source distributions)
+   - ROCm HRX Loom (https://github.com/ROCm/hrx-system):
+     License: Apache-2.0 WITH LLVM-exception
+     Copyright (c) Advanced Micro Devices, Inc.
+   - Inkling Loom program IR (llm.loom):
+     License: Apache-2.0
+
+8. GGUF v3 IQ2_S / IQ3_S Format Interoperability Codebooks
+   Used by: Standard GGUF v3 wire-format interoperability tables
+   (kGgufIq2SFormatCodebook, kGgufIq3SFormatCodebook) in
+   keel/include/kps/keel/e8_lattice_quant.hpp for decoding standard GGUF
+   IQ2_S (type 22) and IQ3_S (type 21) quantized checkpoints
+   License: MIT
+   Copyright (c) 2023-2026 The ggml authors
+
