@@ -76,7 +76,7 @@ template __global__ void k_vellum_bf16_gemv_fused6<15>(
 #define KPS_INSTANTIATE_W2(FMT)                                                          \
   template __global__ void k_vellum_moe_grouped_w2_wmma128x128<FMT>(                     \
       const uint8_t*, size_t, const uint16_t*, const ExpertTileTicket*, const int32_t*,  \
-      const uint64_t*, const uint32_t*, float*, int32_t, int32_t, int32_t);              \
+      const uint64_t*, const uint32_t*, uint16_t*, int32_t, int32_t, int32_t);           \
   template __global__ void k_vellum_moe_grouped_w2_wmma64x128<FMT>(                      \
       const uint8_t*, size_t, const float*, const ExpertTileTicket*, const int32_t*,     \
       const uint64_t*, const uint32_t*, float*, int32_t, int32_t, int32_t);              \

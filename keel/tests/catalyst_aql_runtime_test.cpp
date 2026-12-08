@@ -7,6 +7,7 @@
 
 #include "kps/keel/catalyst_aql_elf.hpp"
 #include "kps/keel/catalyst_aql_runtime.hpp"
+#include "kps/keel/catalyst_gov.hpp"
 #include "kps/keel/catalyst_kfd_uapi.hpp"
 
 #include <atomic>
@@ -1293,6 +1294,61 @@ void test_gate2_edge_case_regressions() {
   }
 }
 
+void test_catalyst_gov_telemetry() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "annul_catalyst_gov_test_sysfs";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  // Missing sysfs root degrades gracefully.
+  {
+    CatalystGov gov(root.string());
+    assert(!gov.available());
+    const auto s = gov.sample();
+    assert(!s.valid);
+    assert(!CatalystGov::is_clock_decayed(s));
+    assert(CatalystGov::format_sample(s) == "CATALYST_GOV unavailable=1");
+  }
+
+  // Synthetic Strix Halo DRM + hwmon tree.
+  const fs::path dev_dir = root / "card0" / "device";
+  const fs::path hw_dir = dev_dir / "hwmon" / "hwmon1";
+  fs::create_directories(hw_dir);
+  auto write_txt = [](const fs::path& p, const char* v) {
+    std::ofstream ofs(p);
+    ofs << v;
+  };
+  write_txt(hw_dir / "name", "amdgpu\n");
+  write_txt(hw_dir / "temp1_input", "64500\n");
+  write_txt(hw_dir / "power1_average", "114500000\n");
+  write_txt(hw_dir / "freq1_input", "2785000000\n");
+  write_txt(dev_dir / "gpu_busy_percent", "99\n");
+
+  {
+    CatalystGov gov(root.string());
+    assert(gov.available());
+    const auto s = gov.sample();
+    assert(s.valid);
+    assert(std::abs(s.temp_c - 64.5) < 1e-6);
+    assert(std::abs(s.power_w - 114.5) < 1e-6);
+    assert(s.sclk_mhz == 2785);
+    assert(s.gpu_busy_pct == 99);
+    assert(!CatalystGov::is_clock_decayed(s));
+    const std::string fmt = CatalystGov::format_sample(s);
+    assert(fmt.find("temp_c=64.5") != std::string::npos);
+    assert(fmt.find("power_w=114.5") != std::string::npos);
+    assert(fmt.find("sclk_mhz=2785") != std::string::npos);
+    assert(fmt.find("busy_pct=99") != std::string::npos);
+
+    write_txt(hw_dir / "freq1_input", "600000000\n");
+    const auto s_idle = gov.sample();
+    assert(s_idle.valid && s_idle.sclk_mhz == 600);
+    assert(CatalystGov::is_clock_decayed(s_idle));
+  }
+
+  fs::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1303,5 +1359,6 @@ int main() {
   test_bounded_wait_timeout_and_gpu_fault_propagation();
   test_reinit_acquire_vm_ebusy_retry_and_two_step_apertures();
   test_gate2_edge_case_regressions();
+  test_catalyst_gov_telemetry();
   return 0;
 }

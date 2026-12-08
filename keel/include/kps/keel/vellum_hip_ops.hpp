@@ -931,6 +931,47 @@ __global__ void __launch_bounds__(256) k_rmsnorm_f32(
   const bool vec4 = ((dim & 3) == 0);
 
   float local_sq = 0.0f;
+  if (vec4 && dim <= 3072) {
+    // Single-pass register-cached path (<= 3 float4/thread -> halves global DRAM reads!).
+    const int32_t d4 = dim >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    float4 cv[3];
+#pragma unroll
+    for (int32_t k = 0; k < 3; ++k) {
+      const int32_t j = tid + k * 256;
+      if (j < d4) {
+        const float4 v = x4[j];
+        cv[k] = v;
+        local_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, local_sq))));
+      }
+    }
+    const float total_sq = dev_block_sum256(local_sq, smem);
+    const float inv_rms = rsqrtf(total_sq / static_cast<float>(dim) + eps);
+    const float4* w4 = weight ? reinterpret_cast<const float4*>(weight) : nullptr;
+    float4* y4 = reinterpret_cast<float4*>(yr);
+    uint2* ybf2 = ybf ? reinterpret_cast<uint2*>(ybf) : nullptr;
+#pragma unroll
+    for (int32_t k = 0; k < 3; ++k) {
+      const int32_t j = tid + k * 256;
+      if (j < d4) {
+        const float4 v = cv[k];
+        const float4 w = w4 ? w4[j] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float4 res = make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
+                                       v.z * inv_rms * w.z, v.w * inv_rms * w.w);
+        if (ybf2) {
+          ybf2[j] = make_uint2(
+              static_cast<uint32_t>(ops_f32_to_bf16(res.x)) |
+                  (static_cast<uint32_t>(ops_f32_to_bf16(res.y)) << 16u),
+              static_cast<uint32_t>(ops_f32_to_bf16(res.z)) |
+                  (static_cast<uint32_t>(ops_f32_to_bf16(res.w)) << 16u));
+        } else {
+          y4[j] = res;
+        }
+      }
+    }
+    return;
+  }
   if (vec4) {
     const int32_t d4 = dim >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(xr);
