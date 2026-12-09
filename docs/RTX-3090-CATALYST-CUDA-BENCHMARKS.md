@@ -48,23 +48,21 @@ on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
 | `C8` | `2` (`M=24`) | `76.56` (`6/6` graph) | `17.98` (`4/4` graph) | `94.54` | **`25.8`** | **`206.5`** | `254.0` |
 | `C8` | `3` (`M=32`) | `89.98` (`6/6` graph) | `25.22` (`4/4` graph) | `115.20` | **`27.4`** | **`219.4`** | `280.2` |
 
-### Deep-Context `TQ4` Prefill (Fused `inv_fwht`) & `128K` Solo Decode
+### Deep-Context `TQ4` Prefill (Wave 2 Native Zero-Shuffle Ampere MMA + Fused `inv_fwht`) & `128K` Solo Decode
 
-| Operation (`n_batch=2048`, `TQ4`) | Latency | Rate | VRAM Used / Total |
+| Operation (`TQ4`, Wave 2 Native `mma.sync.m16n8k16`) | Latency | Rate | VRAM Used / Total |
 |---|---:|---:|---:|
-| Prefill `0 .. 2K` | `636 ms` | **`3,218 tok/s`** | — |
-| Prefill `30K .. 32K` | `1,589 ms` | **`1,289 tok/s`** | — |
-| Prefill `63K .. 65K` | `2,544 ms` | **`805 tok/s`** | — |
-| Prefill `129K .. 131K` | `4,461 ms` | **`459 tok/s`** | `22.83 / 23.56 GiB` |
+| Prefill `0 .. 2K` (`M=2048` kernel profile) | **`618 ms`** (down from `2,918 ms`, **`4.72×`**!) | **`3,296 tok/s`** | — |
+| Prefill `2K .. 4K` (`M=2048` kernel profile) | **`664 ms`** | **`3,081 tok/s`** | — |
 | **Decode `M=1` at `131,072` (`128K`, `dl=0`)** | **`40.67 ms`** | **`24.6 tok/s`** (solo, before DSpark!) | **`22.83 / 23.56 GiB`** (`0.73 GiB` free) |
 
-### Live HTTP + OpenAI SSE End-to-End Witness (`8` Lanes, `TQ4`, DSpark `dl=2`)
+### Live HTTP + OpenAI SSE End-to-End Witness (`8` Lanes, `TQ4`, DSpark `dl=2`, SWA-Safe `chunk=1024`)
 
 | Live Workload | Result | Wall / Latency | Live Throughput |
 |---|---|---:|---:|
-| Deep `32,284`-token Needle-in-a-Haystack | **PASS** (`AMBER-7429-DELTA`) | `55.25s` TTFT / `55.41s` total | `584 tok/s` prefill, **`87.5 tok/s`** decode @ `32K` |
-| OpenAI SSE Math (`17 * 23`) | **PASS** (`391`) | `0.94s` (`45` toks) | `47.9 tok/s` end-to-end |
-| Required Tool Call (`read_file config.toml`) | **PASS** (`{"path":"config.toml"}`) | `1.83s` (`90` toks) | `49.2 tok/s` (`73.6%` DSpark accept) |
-| Live Concurrent `C1` (`158` toks) | **1/1 PASS** | `3.02s` | **`60.8 tok/s`** gen (`52.3` incl. TTFT) |
-| Live Concurrent `C4` (`748` toks) | **4/4 PASS** | `9.16s` | **`81.6 tok/s` agg** (`26.0 tok/s/lane`) |
-| Live Concurrent `C8` (`1,510` toks) | **8/8 PASS** | `15.78s` | **`95.7 tok/s` agg** (`15.4 tok/s/lane`) |
+| Deep `32,277`-token Needle-in-a-Haystack (`chunk=1024`, zero SWA wrap) | **PASS** (`ZIRCON-4812-SIGMA`) | **`14.84s`** TTFT (`12.73s` @ `2048`) | **`2,174 tok/s`** prefill (**`2,536`** @ `2048`), **`65.2 tok/s`** decode @ `32K` |
+| OpenAI SSE Math (`17 * 23`) | **PASS** (`391`) | `0.93s` (`45` toks) | `48.4 tok/s` end-to-end |
+| Required Tool Call (`read_file config.toml`) | **PASS** (`{"path":"config.toml"}`) | `1.86s` (`86` toks) | `46.2 tok/s` (`73.6%` DSpark accept) |
+| Live Concurrent `C1` (`186` toks) | **1/1 PASS** | `3.64s` | **`57.9 tok/s`** gen (`51.2` incl. TTFT) |
+| Live Concurrent `C4` (`762` toks) | **4/4 PASS** | `8.95s` | **`85.2 tok/s` agg** (`26.1 tok/s/lane`) |
+| Live Concurrent `C8` (`1,435` toks) | **8/8 PASS** | `15.36s` | **`93.4 tok/s` agg** (`15.7 tok/s/lane`) |

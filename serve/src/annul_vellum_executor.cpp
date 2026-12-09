@@ -761,9 +761,12 @@ class VellumExecutorSession {
     size_t off = 0;
     std::string err;
 
+    // Never exceed swa_ring - swa_window (= 2048 - 1024 = 1024) in a single prefill frame,
+    // otherwise qrkv_scatter wraps the SWA ring and overwrites live history before SWA attn runs.
     const size_t max_rows = std::min<size_t>(
-        static_cast<size_t>(kps::keel::kVellumMaxPurePrefillRows),
-        static_cast<size_t>(cfg_.prefill_width));
+        {static_cast<size_t>(kps::keel::kVellumMaxPurePrefillRows),
+         static_cast<size_t>(cfg_.prefill_width),
+         size_t{1024u}});
     while (off < tokens.size()) {
       const size_t avail = tokens.size() - off;
       const size_t chunk = std::min<size_t>(avail, max_rows);

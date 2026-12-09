@@ -3192,6 +3192,25 @@ __global__ void __launch_bounds__(256, 2) k_engine_msggate_qkv_up_combine_bf16_w
     *reinterpret_cast<uint4*>(&sm.gemm.sWg[ld_r0 + 32][swz0]) = wg1;
     eng_lds_wg_barrier();
 
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t ks = 0; ks < 64; ks += 16) {
+      const auto fa0 = kps::keel::gpu_compat::ld_ampere_a_swiz64(sm.gemm.sZ, wm, ks, lane);
+      const auto fa1 = kps::keel::gpu_compat::ld_ampere_a_swiz64(sm.gemm.sZ, wm + 16, ks, lane);
+      const auto ff0 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sm.gemm.sWf, wn, ks, lane);
+      const auto ff1 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sm.gemm.sWf, wn + 16, ks, lane);
+      const auto fg0 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sm.gemm.sWg, wn, ks, lane);
+      const auto fg1 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sm.gemm.sWg, wn + 16, ks, lane);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, ff0, acc_f[0][0]);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, ff1, acc_f[0][1]);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, ff0, acc_f[1][0]);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, ff1, acc_f[1][1]);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg0, acc_g[0][0]);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg1, acc_g[0][1]);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg0, acc_g[1][0]);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg1, acc_g[1][1]);
+    }
+#else
 #pragma unroll
     for (int32_t ks = 0; ks < 64; ks += 16) {
       const int32_t ks0 = ks ^ row_swz;
@@ -3212,6 +3231,7 @@ __global__ void __launch_bounds__(256, 2) k_engine_msggate_qkv_up_combine_bf16_w
       acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fg1, acc_g[1][1]);
       __builtin_amdgcn_sched_barrier(0);
     }
+#endif
     eng_lds_wg_barrier();
   } else {
     const int32_t zr0 = tid >> 2;
@@ -3243,6 +3263,41 @@ __global__ void __launch_bounds__(256, 2) k_engine_msggate_qkv_up_combine_bf16_w
       }
       __syncthreads();
 
+#if defined(__CUDACC__)
+      const int32_t gid = lane >> 2;
+      const int32_t t4 = (lane & 3) << 1;
+      auto ld_lin_a = [&](const uint16_t (*arr)[64], int32_t rb, int32_t ks) __attribute__((always_inline))
+          -> kps::keel::gpu_compat::AmpereFragA {
+        return {
+            *reinterpret_cast<const uint32_t*>(&arr[rb + gid][ks + t4]),
+            *reinterpret_cast<const uint32_t*>(&arr[rb + gid + 8][ks + t4]),
+            *reinterpret_cast<const uint32_t*>(&arr[rb + gid][ks + 8 + t4]),
+            *reinterpret_cast<const uint32_t*>(&arr[rb + gid + 8][ks + 8 + t4]),
+        };
+      };
+      auto ld_lin_b = [&](const uint16_t (*arr)[64], int32_t rb, int32_t ks) __attribute__((always_inline))
+          -> kps::keel::gpu_compat::AmpereFragB {
+        const auto t = ld_lin_a(arr, rb, ks);
+        return {t.r0, t.r2, t.r1, t.r3};
+      };
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fa0 = ld_lin_a(sm.gemm.sZ, wm, ks);
+        const auto fa1 = ld_lin_a(sm.gemm.sZ, wm + 16, ks);
+        const auto ff0 = ld_lin_b(sm.gemm.sWf, wn, ks);
+        const auto ff1 = ld_lin_b(sm.gemm.sWf, wn + 16, ks);
+        const auto fg0 = ld_lin_b(sm.gemm.sWg, wn, ks);
+        const auto fg1 = ld_lin_b(sm.gemm.sWg, wn + 16, ks);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, ff0, acc_f[0][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, ff1, acc_f[0][1]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, ff0, acc_f[1][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, ff1, acc_f[1][1]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg0, acc_g[0][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg1, acc_g[0][1]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg0, acc_g[1][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg1, acc_g[1][1]);
+      }
+#else
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fa0 = ld16_2x8(&sm.gemm.sZ[wm + row_in_16][ks], &sm.gemm.sZ[wm + row_in_16][ks + 8]);
@@ -3260,6 +3315,7 @@ __global__ void __launch_bounds__(256, 2) k_engine_msggate_qkv_up_combine_bf16_w
         acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fg0, acc_g[1][0]);
         acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fg1, acc_g[1][1]);
       }
+#endif
       __syncthreads();
     }
   }
@@ -3278,12 +3334,17 @@ __global__ void __launch_bounds__(256, 2) k_engine_msggate_qkv_up_combine_bf16_w
     if (m_half_self == m_grp) {
 #pragma unroll
       for (int32_t in = 0; in < 2; ++in) {
-        const int32_t lc = wn + in * 16 + col;
 #pragma unroll
         for (int32_t im = 0; im < 2; ++im) {
 #pragma unroll
           for (int32_t i = 0; i < 8; ++i) {
+#if defined(__CUDACC__)
+            const int32_t lr_local = m_sub_self * 32 + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+            const int32_t lc = wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+#else
             const int32_t lr_local = m_sub_self * 32 + im * 16 + i * 2 + half_off;
+            const int32_t lc = wn + in * 16 + col;
+#endif
             const int32_t lc_swz = lc ^ ((lr_local & 3) << 2);
             sm.epi.sF[lr_local][lc_swz] = acc_f[im][in][i];
             sm.epi.sG[lr_local][lc_swz] = acc_g[im][in][i];
@@ -6708,6 +6769,19 @@ __global__ void __launch_bounds__(256, 2) k_engine_w_o_sconv_prefill(
   };
   auto run_k_tile = [&]() __attribute__((always_inline)) {
     const int32_t wn_base = wn_idx * 32;
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t ks = 0; ks < kBk; ks += 16) {
+      const auto fb0 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sm.gemm.sW, wn_base, ks, lane);
+      const auto fb1 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sm.gemm.sW, wn_base + 16, ks, lane);
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_swiz64(sm.gemm.sX, wm + im * 16, ks, lane);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb0, acc[im][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb1, acc[im][1]);
+      }
+    }
+#else
 #pragma unroll
     for (int32_t ks = 0; ks < kBk; ks += 16) {
       const int32_t ks0 = ks ^ row_swz;
@@ -6725,6 +6799,7 @@ __global__ void __launch_bounds__(256, 2) k_engine_w_o_sconv_prefill(
         __builtin_amdgcn_sched_barrier(0);
       }
     }
+#endif
   };
 
   if (tile_m + kBm <= M && tile_n + kBn <= D && (K & 63) == 0 && K >= kBk) {
@@ -6829,12 +6904,18 @@ __global__ void __launch_bounds__(256, 2) k_engine_w_o_sconv_prefill(
         const int32_t wn_base = wn_idx * 32;
 #pragma unroll
         for (int32_t in = 0; in < 2; ++in) {
-          const int32_t lc = wn_base + in * 16 + col16;
 #pragma unroll
           for (int32_t im = 0; im < 2; ++im) {
 #pragma unroll
             for (int32_t i = 0; i < 8; ++i) {
-              sm.epi.sY[im * 16 + i * 2 + half_off][lc] = acc[im_base + im][in][i];
+#if defined(__CUDACC__)
+              const int32_t lr = im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+              const int32_t lc = wn_base + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+#else
+              const int32_t lr = im * 16 + i * 2 + half_off;
+              const int32_t lc = wn_base + in * 16 + col16;
+#endif
+              sm.epi.sY[lr][lc] = acc[im_base + im][in][i];
             }
           }
         }

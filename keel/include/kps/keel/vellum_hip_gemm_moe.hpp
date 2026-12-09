@@ -837,6 +837,19 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128(
   const int32_t row_swz = (row_in_16 & 7) << 3;
 
   auto run_k_tile = [&]() __attribute__((always_inline)) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t ks = 0; ks < kBk; ks += 16) {
+      const auto fb0 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sW, wn, ks, lane);
+      const auto fb1 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sW, wn + 16, ks, lane);
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_swiz64(sX, wm + im * 16, ks, lane);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb0, acc[im][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb1, acc[im][1]);
+      }
+    }
+#else
 #pragma unroll
     for (int32_t ks = 0; ks < kBk; ks += 16) {
       const int32_t ks0 = ks ^ row_swz;
@@ -854,6 +867,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128(
         __builtin_amdgcn_sched_barrier(0);
       }
     }
+#endif
   };
 
   if (tile_m + kBm <= M && tile_n + kBn <= N && (K & 63) == 0 && K >= kBk) {
@@ -908,6 +922,20 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128(
     lds_wg_barrier();
     run_k_tile();
 
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t gm = tile_m + wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+          const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+          Y[static_cast<size_t>(gm) * static_cast<size_t>(N) + gn] = acc[im][in][i] + (bias ? bias[gn] : 0.0f);
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -923,6 +951,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128(
         }
       }
     }
+#endif
     return;
   }
 
@@ -955,6 +984,22 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128(
   }
 
   if (warp_active) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t gm = tile_m + wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+          const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+          if (gm < M && gn < N) {
+            Y[static_cast<size_t>(gm) * static_cast<size_t>(N) + gn] = acc[im][in][i] + (bias ? bias[gn] : 0.0f);
+          }
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -974,6 +1019,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128(
         }
       }
     }
+#endif
   }
 }
 
@@ -1044,6 +1090,19 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128_fused6
   const int32_t row_swz = (row_in_16 & 7) << 3;
 
   auto run_k_tile = [&]() __attribute__((always_inline)) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t ks = 0; ks < kBk; ks += 16) {
+      const auto fb0 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sW, wn, ks, lane);
+      const auto fb1 = kps::keel::gpu_compat::ld_ampere_b_swiz64(sW, wn + 16, ks, lane);
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_swiz64(sX, wm + im * 16, ks, lane);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb0, acc[im][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb1, acc[im][1]);
+      }
+    }
+#else
 #pragma unroll
     for (int32_t ks = 0; ks < kBk; ks += 16) {
       const int32_t ks0 = ks ^ row_swz;
@@ -1061,6 +1120,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128_fused6
         __builtin_amdgcn_sched_barrier(0);
       }
     }
+#endif
   };
 
   if (tile_m + kBm <= M && tile_n + kBn <= N && (K & 63) == 0 && K >= kBk) {
@@ -1115,6 +1175,20 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128_fused6
     lds_wg_barrier();
     run_k_tile();
 
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t gm = tile_m + wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+          const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+          Y[static_cast<size_t>(gm) * static_cast<size_t>(N) + gn] = acc[im][in][i];
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -1129,6 +1203,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128_fused6
         }
       }
     }
+#endif
     return;
   }
 
@@ -1161,6 +1236,22 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128_fused6
   }
 
   if (warp_active) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t gm = tile_m + wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+          const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+          if (gm < M && gn < N) {
+            Y[static_cast<size_t>(gm) * static_cast<size_t>(N) + gn] = acc[im][in][i];
+          }
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -1179,6 +1270,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_bf16_wmma_gemm_128x128_fused6
         }
       }
     }
+#endif
   }
 }
 
@@ -5345,6 +5437,29 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128_
     }
 
     if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fa0 = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm, ks, lane);
+        const auto fa1 = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm + 16, ks, lane);
+        {
+          const auto fg0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn, ks, lane);
+          const auto fg1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg0, acc_g[0][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg1, acc_g[0][1]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg0, acc_g[1][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg1, acc_g[1][1]);
+        }
+        {
+          const auto fu0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn, ks, lane);
+          const auto fu1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fu0, acc_u[0][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fu1, acc_u[0][1]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fu0, acc_u[1][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fu1, acc_u[1][1]);
+        }
+      }
+#else
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fa0 = ld_bf16_frag16_swiz32(sX, wm + row_in_16, ks);
@@ -5367,11 +5482,29 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128_
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+#endif
     }
     __syncthreads();
   }
   if (wm >= cnt) return;
 
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int32_t im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) * static_cast<size_t>(logical_inter) + gn] =
+              dev_f32_to_bf16(situ_f32(acc_g[im][in][i], acc_u[im][in][i], beta, linear_beta));
+        }
+      }
+    }
+  }
+#else
   const int32_t col = lane & 15;
   const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -5391,6 +5524,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128_
       }
     }
   }
+#endif
 }
 
 // 4I-pack64-iq2s. Specialized IQ2_S W13(SiTU) 64x64 packed kernel for 1 <= cnt <= 64
@@ -5499,6 +5633,24 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w13_situ_wmma128_
     }
 
     if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm, ks, lane);
+        {
+          const auto fg0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn, ks, lane);
+          const auto fg1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fg0, acc_g[0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fg1, acc_g[1]);
+        }
+        {
+          const auto fu0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn, ks, lane);
+          const auto fu1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fu0, acc_u[0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fu1, acc_u[1]);
+        }
+      }
+#else
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fa = ld_bf16_frag16_swiz32(sX, wm + row_in_16, ks);
@@ -5516,11 +5668,26 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w13_situ_wmma128_
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+#endif
     }
     __syncthreads();
   }
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) * static_cast<size_t>(logical_inter) + gn] =
+              dev_f32_to_bf16(situ_f32(acc_g[in][i], acc_u[in][i], beta, linear_beta));
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -5537,6 +5704,7 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w13_situ_wmma128_
         }
       }
     }
+#endif
   }
 }
 
@@ -5645,6 +5813,20 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128_ho
       if ((k0 & 127) == 96) load_w128(k0 + 32);
     }
 
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t ks = 0; ks < 32; ks += 16) {
+      const auto fb0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sW, wn, ks, lane);
+      const auto fb1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sW, wn + 16, ks, lane);
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+        if (wm + im * 16 >= cnt) continue;
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm + im * 16, ks, lane);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb0, acc[im][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb1, acc[im][1]);
+      }
+    }
+#else
 #pragma unroll
     for (int32_t ks = 0; ks < 32; ks += 16) {
       const bf16_vec16_t fb0 = ld_bf16_frag16_swiz32(sW, wn + row_in_16, ks);
@@ -5658,9 +5840,30 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128_ho
       }
       __builtin_amdgcn_sched_barrier(0);
     }
+#endif
     __syncthreads();
   }
 
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+      if (tm < cnt) {
+        const int32_t ds = s_tok_slot[tm];
+        const int32_t col_o = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+#pragma unroll
+        for (int32_t in = 0; in < 2; ++in) {
+          const int32_t gn = tile_n + wn + in * 16 + col_o;
+          if (gn < D) {
+            slot_out_bf16[static_cast<size_t>(ds) * static_cast<size_t>(D) + gn] = dev_f32_to_bf16(acc[im][in][i]);
+          }
+        }
+      }
+    }
+  }
+#else
   const int32_t col = lane & 15;
   const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -5680,6 +5883,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128_ho
       }
     }
   }
+#endif
 }
 
 // 4K-pack64-iq2s. Specialized IQ2_S W2 64x128 packed kernel for 1 <= cnt <= 64
@@ -5777,6 +5981,20 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
 
     if (wm < cnt) {
       const bool do_m1 = (wm + 16 < cnt);
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fa0 = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm, ks, lane);
+        const auto fa1 = do_m1 ? kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm + 16, ks, lane)
+                               : kps::keel::gpu_compat::AmpereFragA{0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int32_t in = 0; in < 2; ++in) {
+          const auto fb = kps::keel::gpu_compat::ld_ampere_b_swiz32(sW, wn + in * 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fb, acc[0][in]);
+          if (do_m1) kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fb, acc[1][in]);
+        }
+      }
+#else
 #pragma nounroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fa0 = ld_bf16_frag16_swiz32(sX, wm + row_in_16, ks);
@@ -5789,6 +6007,7 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+#endif
     }
     __syncthreads();
   }
@@ -5798,6 +6017,26 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
   __syncthreads();
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 2; ++im) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        if (tm < cnt) {
+          const int32_t ds = s_tok_slot[tm];
+          const int32_t col_o = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+#pragma unroll
+          for (int32_t in = 0; in < 2; ++in) {
+            const int32_t gn = tile_n + wn + in * 16 + col_o;
+            if (gn < D) {
+              slot_out_bf16[static_cast<size_t>(ds) * static_cast<size_t>(D) + gn] = dev_f32_to_bf16(acc[im][in][i]);
+            }
+          }
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -5817,6 +6056,7 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
         }
       }
     }
+#endif
   }
 }
 
@@ -5940,6 +6180,29 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128_
     }
 
     if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fa0 = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm, ks, lane);
+        const auto fa1 = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm + 16, ks, lane);
+        {
+          const auto fg0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn, ks, lane);
+          const auto fg1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg0, acc_g[0][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fg1, acc_g[0][1]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg0, acc_g[1][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fg1, acc_g[1][1]);
+        }
+        {
+          const auto fu0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn, ks, lane);
+          const auto fu1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fu0, acc_u[0][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fu1, acc_u[0][1]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fu0, acc_u[1][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fu1, acc_u[1][1]);
+        }
+      }
+#else
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fa0 = ld_bf16_frag16_swiz32(sX, wm + row_in_16, ks);
@@ -5962,11 +6225,29 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128_
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+#endif
     }
     __syncthreads();
   }
   if (wm >= cnt) return;
 
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int32_t im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) * static_cast<size_t>(logical_inter) + gn] =
+              dev_f32_to_bf16(situ_f32(acc_g[im][in][i], acc_u[im][in][i], beta, linear_beta));
+        }
+      }
+    }
+  }
+#else
   const int32_t col = lane & 15;
   const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -5986,6 +6267,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w13_situ_wmma128_
       }
     }
   }
+#endif
 }
 
 // 4M-pack64-iq3s. Specialized IQ3_S W13(SiTU) 64x64 packed kernel for 1 <= cnt <= 64
@@ -6098,6 +6380,24 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w13_situ_wmma128_
     }
 
     if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm, ks, lane);
+        {
+          const auto fg0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn, ks, lane);
+          const auto fg1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sG, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fg0, acc_g[0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fg1, acc_g[1]);
+        }
+        {
+          const auto fu0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn, ks, lane);
+          const auto fu1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sU, wn + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fu0, acc_u[0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fu1, acc_u[1]);
+        }
+      }
+#else
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fa = ld_bf16_frag16_swiz32(sX, wm + row_in_16, ks);
@@ -6115,11 +6415,26 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w13_situ_wmma128_
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+#endif
     }
     __syncthreads();
   }
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) * static_cast<size_t>(logical_inter) + gn] =
+              dev_f32_to_bf16(situ_f32(acc_g[in][i], acc_u[in][i], beta, linear_beta));
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -6136,6 +6451,7 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w13_situ_wmma128_
         }
       }
     }
+#endif
   }
 }
 
@@ -6247,6 +6563,20 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128_ho
         pf_x1 = (xp1 && k_ok) ? *reinterpret_cast<const uint4*>(xp1 + next_k0 + x_c) : make_uint4(0u, 0u, 0u, 0u);
       }
 
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fb0 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sW, wn, ks, lane);
+        const auto fb1 = kps::keel::gpu_compat::ld_ampere_b_swiz32(sW, wn + 16, ks, lane);
+#pragma unroll
+        for (int32_t im = 0; im < 4; ++im) {
+          if (wm + im * 16 >= cnt) continue;
+          const auto fa = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm + im * 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb0, acc[im][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb1, acc[im][1]);
+        }
+      }
+#else
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fb0 = ld_bf16_frag16_swiz32(sW, wn + row_in_16, ks);
@@ -6260,10 +6590,31 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128_ho
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+#endif
       __syncthreads();
     }
   }
 
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int32_t im = 0; im < 4; ++im) {
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+      if (tm < cnt) {
+        const int32_t ds = s_tok_slot[tm];
+        const int32_t col_o = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+#pragma unroll
+        for (int32_t in = 0; in < 2; ++in) {
+          const int32_t gn = tile_n + wn + in * 16 + col_o;
+          if (gn < D) {
+            slot_out_bf16[static_cast<size_t>(ds) * static_cast<size_t>(D) + gn] = dev_f32_to_bf16(acc[im][in][i]);
+          }
+        }
+      }
+    }
+  }
+#else
   const int32_t col = lane & 15;
   const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -6283,6 +6634,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_grouped_w2_wmma128x128_ho
       }
     }
   }
+#endif
 }
 
 // 4O-pack64-iq3s. Specialized IQ3_S W2 64x128 packed kernel for 1 <= cnt <= 64
@@ -6384,6 +6736,20 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
 
     if (wm < cnt) {
       const bool do_m1 = (wm + 16 < cnt);
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t ks = 0; ks < 32; ks += 16) {
+        const auto fa0 = kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm, ks, lane);
+        const auto fa1 = do_m1 ? kps::keel::gpu_compat::ld_ampere_a_swiz32(sX, wm + 16, ks, lane)
+                               : kps::keel::gpu_compat::AmpereFragA{0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int32_t in = 0; in < 2; ++in) {
+          const auto fb = kps::keel::gpu_compat::ld_ampere_b_swiz32(sW, wn + in * 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fb, acc[0][in]);
+          if (do_m1) kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fb, acc[1][in]);
+        }
+      }
+#else
 #pragma nounroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
         const bf16_vec16_t fa0 = ld_bf16_frag16_swiz32(sX, wm + row_in_16, ks);
@@ -6396,6 +6762,7 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
         }
         __builtin_amdgcn_sched_barrier(0);
       }
+#endif
     }
     __syncthreads();
   }
@@ -6405,6 +6772,26 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
   __syncthreads();
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 2; ++im) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        if (tm < cnt) {
+          const int32_t ds = s_tok_slot[tm];
+          const int32_t col_o = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+#pragma unroll
+          for (int32_t in = 0; in < 2; ++in) {
+            const int32_t gn = tile_n + wn + in * 16 + col_o;
+            if (gn < D) {
+              slot_out_bf16[static_cast<size_t>(ds) * static_cast<size_t>(D) + gn] = dev_f32_to_bf16(acc[im][in][i]);
+            }
+          }
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -6424,6 +6811,7 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_grouped_w2_wmma128x128_pa
         }
       }
     }
+#endif
   }
 }
 

@@ -3551,6 +3551,44 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
   const int32_t half_wave = lane >> 4;
   const int32_t d_base = dh * 64;
 
+#if defined(__CUDACC__)
+  kps::keel::gpu_compat::AmpereFragA q_reg_amp[4]{};
+  {
+    const int32_t gid = lane >> 2;
+    const int32_t t4 = (lane & 3) << 1;
+    auto pack2_f16 = [](float a, float b) __attribute__((always_inline)) -> uint32_t {
+      __half2 h2 = __halves2half2(__float2half(a), __float2half(b));
+      uint32_t u;
+      __builtin_memcpy(&u, &h2, 4);
+      return u;
+    };
+    const float* qp0 = (gid < w_rows)
+        ? (q_in + (static_cast<size_t>(row_base + w_q + gid) * static_cast<size_t>(n_q_heads) +
+                   static_cast<size_t>(h)) * 128u + static_cast<size_t>(d_base))
+        : nullptr;
+    const float* qp1 = (gid + 8 < w_rows)
+        ? (q_in + (static_cast<size_t>(row_base + w_q + gid + 8) * static_cast<size_t>(n_q_heads) +
+                   static_cast<size_t>(h)) * 128u + static_cast<size_t>(d_base))
+        : nullptr;
+#pragma unroll
+    for (int32_t ks = 0; ks < 4; ++ks) {
+      const int32_t k0 = ks * 16 + t4;
+      const int32_t k1 = k0 + 8;
+      if (qp0) {
+        const float2 a0 = *reinterpret_cast<const float2*>(qp0 + k0);
+        const float2 a2 = *reinterpret_cast<const float2*>(qp0 + k1);
+        q_reg_amp[ks].r0 = pack2_f16(a0.x, a0.y);
+        q_reg_amp[ks].r2 = pack2_f16(a2.x, a2.y);
+      }
+      if (qp1) {
+        const float2 a1 = *reinterpret_cast<const float2*>(qp1 + k0);
+        const float2 a3 = *reinterpret_cast<const float2*>(qp1 + k1);
+        q_reg_amp[ks].r1 = pack2_f16(a1.x, a1.y);
+        q_reg_amp[ks].r3 = pack2_f16(a3.x, a3.y);
+      }
+    }
+  }
+#else
   half16 q_reg[4];
   if (col < w_rows) {
     const int32_t r_abs = row_base + w_q + col;
@@ -3577,6 +3615,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
 #pragma unroll
     for (int32_t ks = 0; ks < 4; ++ks) q_reg[ks] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
   }
+#endif
 
   if (dh == 1 && lane < 16) {
     if (lane < w_rows && sink_logits) {
@@ -3790,6 +3829,34 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
       float8 c_frag2 = {0,0,0,0,0,0,0,0}, c_frag3 = {0,0,0,0,0,0,0,0};
       const bool warp_active = (w_rows > 0 && kb <= w_last_qpos && (kb + kn) > w_first_kstart);
       if (warp_active) {
+#if defined(__CUDACC__)
+        const int32_t gid = lane >> 2;
+        const int32_t t4 = (lane & 3) << 1;
+#pragma unroll
+        for (int32_t ks = 0; ks < 4; ++ks) {
+          const int32_t cu_lo = (dh * 4 + ks) << 1;
+          const int32_t cu_hi = cu_lo + 1;
+          auto load_bk = [&](int32_t k_base) __attribute__((always_inline))
+              -> kps::keel::gpu_compat::AmpereFragB {
+            const int32_t r0 = k_base + gid;
+            const int32_t r1 = r0 + 8;
+            return {
+                *reinterpret_cast<const uint32_t*>(&sK[r0][(gqa3_sk_u4_swiz(r0, cu_lo) << 3) + t4]),
+                *reinterpret_cast<const uint32_t*>(&sK[r0][(gqa3_sk_u4_swiz(r0, cu_hi) << 3) + t4]),
+                *reinterpret_cast<const uint32_t*>(&sK[r1][(gqa3_sk_u4_swiz(r1, cu_lo) << 3) + t4]),
+                *reinterpret_cast<const uint32_t*>(&sK[r1][(gqa3_sk_u4_swiz(r1, cu_hi) << 3) + t4]),
+            };
+          };
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(q_reg_amp[ks], load_bk(0), c_frag0);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(q_reg_amp[ks], load_bk(16), c_frag1);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(q_reg_amp[ks], load_bk(32), c_frag2);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(q_reg_amp[ks], load_bk(48), c_frag3);
+        }
+        c_frag0 = kps::keel::gpu_compat::ampere_c_to_rdna35(c_frag0, lane);
+        c_frag1 = kps::keel::gpu_compat::ampere_c_to_rdna35(c_frag1, lane);
+        c_frag2 = kps::keel::gpu_compat::ampere_c_to_rdna35(c_frag2, lane);
+        c_frag3 = kps::keel::gpu_compat::ampere_c_to_rdna35(c_frag3, lane);
+#else
 #pragma unroll
         for (int32_t ks = 0; ks < 4; ++ks) {
           const int32_t cu_lo = (dh * 4 + ks) << 1;
@@ -3811,6 +3878,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
           c_frag3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ks], b_frag, c_frag3);
           __builtin_amdgcn_sched_barrier(0);
         }
+#endif
 
         if (dh == 0) {
 #pragma unroll
@@ -3977,8 +4045,10 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
           if (tmax > m_old) {
             exp_old = isfinite(m_old) ? __builtin_amdgcn_exp2f(m_old - tmax) : 0.0f;
             l_old *= exp_old;
+#if !defined(__CUDACC__)
 #pragma unroll
             for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= exp_old;
+#endif
             m_old = tmax;
           }
           const float p0 = (v0 && isfinite(m_old)) ? __builtin_amdgcn_exp2f(s0 - m_old) : 0.0f;
@@ -4079,6 +4149,52 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
       }
 
       if (warp_active) {
+#if defined(__CUDACC__)
+        const int32_t gid = lane >> 2;
+        const int32_t t4 = (lane & 3) << 1;
+        const float eo0 = sSP[qt_g][gid].exp_old;
+        const float eo1 = sSP[qt_g][gid + 8].exp_old;
+        if (eo0 != 1.0f) {
+#pragma unroll
+          for (int32_t db = 0; db < 4; ++db) {
+            o_acc[db].v[0] *= eo0;
+            o_acc[db].v[1] *= eo0;
+            o_acc[db].v[4] *= eo0;
+            o_acc[db].v[5] *= eo0;
+          }
+        }
+        if (eo1 != 1.0f) {
+#pragma unroll
+          for (int32_t db = 0; db < 4; ++db) {
+            o_acc[db].v[2] *= eo1;
+            o_acc[db].v[3] *= eo1;
+            o_acc[db].v[6] *= eo1;
+            o_acc[db].v[7] *= eo1;
+          }
+        }
+        auto run_pv_sub = [&](int32_t k_sub) __attribute__((always_inline)) {
+          const int32_t p_base = k_sub * 16 + t4;
+          const int32_t ku_base = k_sub * 2;
+          const kps::keel::gpu_compat::AmpereFragA p_amp{
+              *reinterpret_cast<const uint32_t*>(&sSP[qt_g][gid].p[p_base]),
+              *reinterpret_cast<const uint32_t*>(&sSP[qt_g][gid + 8].p[p_base]),
+              *reinterpret_cast<const uint32_t*>(&sSP[qt_g][gid].p[p_base + 8]),
+              *reinterpret_cast<const uint32_t*>(&sSP[qt_g][gid + 8].p[p_base + 8]),
+          };
+#pragma unroll
+          for (int32_t db = 0; db < 4; ++db) {
+            const int32_t d0 = d_base + db * 16 + gid;
+            const int32_t d1 = d0 + 8;
+            const kps::keel::gpu_compat::AmpereFragB v_amp{
+                *reinterpret_cast<const uint32_t*>(&sVt[d0][(gqa3_svt64_u4_swiz(d0, ku_base) << 3) + t4]),
+                *reinterpret_cast<const uint32_t*>(&sVt[d0][(gqa3_svt64_u4_swiz(d0, ku_base + 1) << 3) + t4]),
+                *reinterpret_cast<const uint32_t*>(&sVt[d1][(gqa3_svt64_u4_swiz(d1, ku_base) << 3) + t4]),
+                *reinterpret_cast<const uint32_t*>(&sVt[d1][(gqa3_svt64_u4_swiz(d1, ku_base + 1) << 3) + t4]),
+            };
+            kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(p_amp, v_amp, o_acc[db]);
+          }
+        };
+#else
         if (dh == 0) {
 #pragma unroll
           for (int32_t i = 4; i < 8; ++i) {
@@ -4118,6 +4234,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
           }
           __builtin_amdgcn_sched_barrier(0);
         };
+#endif
         run_pv_sub(0);
         if (kn > 16) run_pv_sub(1);
         if (kn > 32) run_pv_sub(2);
@@ -4149,6 +4266,30 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     for (int32_t pass = 0; pass < 4; ++pass) {
       __syncthreads();
       if (w_rows > 0) {
+#if defined(__CUDACC__)
+        const int32_t gid = lane >> 2;
+        const int32_t t4 = (lane & 3) << 1;
+        const bool hi_rows = (pass >= 2);
+        const int32_t target_half = pass & 1;
+        if ((gid >> 2) == target_half) {
+          const int32_t r_in_4 = gid & 3;
+          const int32_t r_local = (hi_rows ? 8 : 0) + gid;
+          if (r_local < w_rows) {
+            const float lv = sSP[qt_g][r_local].l;
+            const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+            const int32_t slot = (qt_g << 2) + r_in_4;
+            const int32_t i0 = hi_rows ? 2 : 0;
+#pragma unroll
+            for (int32_t db = 0; db < 4; ++db) {
+              const int32_t d0 = d_base + (db << 4) + t4;
+              sO[slot * 128 + d0 + 0] = o_acc[db].v[i0 + 0] * inv_l;
+              sO[slot * 128 + d0 + 1] = o_acc[db].v[i0 + 1] * inv_l;
+              sO[slot * 128 + d0 + 8] = o_acc[db].v[i0 + 4] * inv_l;
+              sO[slot * 128 + d0 + 9] = o_acc[db].v[i0 + 5] * inv_l;
+            }
+          }
+        }
+#else
 #pragma unroll
         for (int32_t sub = 0; sub < 2; ++sub) {
           const int32_t i = (pass << 1) + sub;
@@ -4165,6 +4306,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
             }
           }
         }
+#endif
       }
       __syncthreads();
 #pragma unroll
@@ -4211,7 +4353,13 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
   } else if (w_rows > 0) {
 #pragma unroll
     for (int32_t i = 0; i < 8; ++i) {
+#if defined(__CUDACC__)
+      const int32_t r_local = kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+      const int32_t col_o = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+#else
       const int32_t r_local = i * 2 + half_wave;
+      const int32_t col_o = col;
+#endif
       if (r_local < w_rows) {
         const int32_t r_abs = row_base + w_q + r_local;
         const size_t qh_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
@@ -4220,7 +4368,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
         const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
 #pragma unroll
         for (int32_t db = 0; db < 4; ++db) {
-          const int32_t d = d_base + db * 16 + col;
+          const int32_t d = d_base + db * 16 + col_o;
           float val = o_acc[db][i] * inv_l;
           if (gate_in) val *= attn_sigmoid_f32(gate_in[qh_off + static_cast<size_t>(d)]);
           if (out_bf16) {

@@ -240,6 +240,129 @@ __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
   return annul_cuda_wmma_16x16x16_w32<false>(au, bu, c);
 }
 
+namespace kps::keel::gpu_compat {
+
+// Native zero-shuffle Ampere m16n8k16x2 (16x16x16) MMA primitives.
+// Accumulates directly in Ampere's native 8-float register layout:
+//   acc[0]=(gid, 2*t4),   acc[1]=(gid, 2*t4+1),
+//   acc[2]=(gid+8, 2*t4), acc[3]=(gid+8, 2*t4+1),
+//   acc[4]=(gid, 2*t4+8), acc[5]=(gid, 2*t4+9),
+//   acc[6]=(gid+8,2*t4+8),acc[7]=(gid+8, 2*t4+9),
+// where gid = lane >> 2 (0..7), t4 = lane & 3 (0..3).
+struct AmpereFragA {
+  uint32_t r0, r1, r2, r3;
+};
+struct AmpereFragB {
+  uint32_t lo0, lo1, hi0, hi1;
+};
+
+__device__ __forceinline__ int32_t ampere_d_row_off(int32_t lane, int32_t i) noexcept {
+  return ((i & 2) << 2) + (lane >> 2);
+}
+
+__device__ __forceinline__ int32_t ampere_d_col_off(int32_t lane, int32_t i) noexcept {
+  return ((i & 4) << 1) + ((lane & 3) << 1) + (i & 1);
+}
+
+template <bool kIsBf16 = true>
+__device__ __forceinline__ void ampere_mma_16x16x16_acc(
+    AmpereFragA a, AmpereFragB b, f32_vec8_t& c) noexcept {
+  if constexpr (kIsBf16) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c.v[0]), "+f"(c.v[1]), "+f"(c.v[2]), "+f"(c.v[3])
+        : "r"(a.r0), "r"(a.r1), "r"(a.r2), "r"(a.r3), "r"(b.lo0), "r"(b.lo1));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c.v[4]), "+f"(c.v[5]), "+f"(c.v[6]), "+f"(c.v[7])
+        : "r"(a.r0), "r"(a.r1), "r"(a.r2), "r"(a.r3), "r"(b.hi0), "r"(b.hi1));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c.v[0]), "+f"(c.v[1]), "+f"(c.v[2]), "+f"(c.v[3])
+        : "r"(a.r0), "r"(a.r1), "r"(a.r2), "r"(a.r3), "r"(b.lo0), "r"(b.lo1));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c.v[4]), "+f"(c.v[5]), "+f"(c.v[6]), "+f"(c.v[7])
+        : "r"(a.r0), "r"(a.r1), "r"(a.r2), "r"(a.r3), "r"(b.hi0), "r"(b.hi1));
+  }
+}
+
+__device__ __forceinline__ AmpereFragA ld_ampere_a_swiz64(
+    const uint16_t (*arr)[64], int32_t row_base, int32_t ks, int32_t lane) noexcept {
+  const int32_t gid = lane >> 2;
+  const int32_t t4 = (lane & 3) << 1;
+  const int32_t sw = gid << 3;
+  const int32_t c0 = (ks ^ sw) + t4;
+  const int32_t c1 = ((ks + 8) ^ sw) + t4;
+  return {
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid][c0]),
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid + 8][c0]),
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid][c1]),
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid + 8][c1]),
+  };
+}
+
+__device__ __forceinline__ AmpereFragB ld_ampere_b_swiz64(
+    const uint16_t (*arr)[64], int32_t row_base, int32_t ks, int32_t lane) noexcept {
+  const AmpereFragA t = ld_ampere_a_swiz64(arr, row_base, ks, lane);
+  return {t.r0, t.r2, t.r1, t.r3};
+}
+
+__device__ __forceinline__ AmpereFragA ld_ampere_a_swiz32(
+    const uint16_t (*arr)[32], int32_t row_base, int32_t ks, int32_t lane) noexcept {
+  const int32_t gid = lane >> 2;
+  const int32_t t4 = (lane & 3) << 1;
+  const int32_t sw = (gid & 6) << 2;
+  const int32_t c0 = (ks ^ sw) + t4;
+  const int32_t c1 = ((ks + 8) ^ sw) + t4;
+  return {
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid][c0]),
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid + 8][c0]),
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid][c1]),
+      *reinterpret_cast<const uint32_t*>(&arr[row_base + gid + 8][c1]),
+  };
+}
+
+__device__ __forceinline__ AmpereFragB ld_ampere_b_swiz32(
+    const uint16_t (*arr)[32], int32_t row_base, int32_t ks, int32_t lane) noexcept {
+  const AmpereFragA t = ld_ampere_a_swiz32(arr, row_base, ks, lane);
+  return {t.r0, t.r2, t.r1, t.r3};
+}
+
+// One-shot conversion from Ampere native D layout to RDNA3.5 C layout (used after QK loop).
+__device__ __forceinline__ f32_vec8_t ampere_c_to_rdna35(f32_vec8_t d, int32_t lane) noexcept {
+  const int32_t col = lane & 15;
+  const int32_t hi_half = lane >> 4;
+  const int32_t t_src = (col & 7) >> 1;
+  const bool is_hi = (col >= 8);
+  const bool odd_c = ((col & 1) != 0);
+  f32_vec8_t out{};
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    const int32_t g_src = (i << 1) | hi_half;
+    const int32_t src_lane = (g_src << 2) | t_src;
+    const float v_l0 = __shfl_sync(0xFFFFFFFFu, d.v[0], src_lane);
+    const float v_l1 = __shfl_sync(0xFFFFFFFFu, d.v[1], src_lane);
+    const float v_h0 = __shfl_sync(0xFFFFFFFFu, d.v[4], src_lane);
+    const float v_h1 = __shfl_sync(0xFFFFFFFFu, d.v[5], src_lane);
+    out.v[i] = is_hi ? (odd_c ? v_h1 : v_h0) : (odd_c ? v_l1 : v_l0);
+
+    const float w_l2 = __shfl_sync(0xFFFFFFFFu, d.v[2], src_lane);
+    const float w_l3 = __shfl_sync(0xFFFFFFFFu, d.v[3], src_lane);
+    const float w_h2 = __shfl_sync(0xFFFFFFFFu, d.v[6], src_lane);
+    const float w_h3 = __shfl_sync(0xFFFFFFFFu, d.v[7], src_lane);
+    out.v[i + 4] = is_hi ? (odd_c ? w_h3 : w_h2) : (odd_c ? w_l3 : w_l2);
+  }
+  return out;
+}
+
+}  // namespace kps::keel::gpu_compat
+
 #else
 #define ANNUL_GPU_DEVICE_COMPILE 0
 #endif
