@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Apache-2.0 Catalyst-AQL Hearth (gpt-oss-120b) Serving Binary.
+// Zero llama.cpp, zero ggml, zero Vulkan, zero ROCm/HIP host linkage.
+
+#include "kps/keel/hearth_aql_backend.hpp"
+#include "kps/keel/tokenizer.hpp"
+#include "kps/serve/hearth_server.hpp"
+#include "kps/serve/http_edge.hpp"
+
+#if __has_include("kps/keel/hearth_aql_engine.hpp")
+#include "kps/keel/hearth_aql_engine.hpp"
+#define KPS_HAS_HEARTH_AQL_ENGINE 1
+#else
+#define KPS_HAS_HEARTH_AQL_ENGINE 0
+#endif
+
+#include <atomic>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace {
+
+#if KPS_HAS_HEARTH_AQL_ENGINE
+std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
+std::atomic<bool> g_signal_stop{false};
+
+void handle_shutdown_signal(int) noexcept {
+  g_signal_stop.store(true, std::memory_order_release);
+  if (auto* edge = g_active_edge.load(std::memory_order_acquire)) {
+    edge->stop();
+  }
+}
+#endif
+
+struct CliOptions {
+  std::string model_path;
+  std::string host{"127.0.0.1"};
+  uint16_t port{8140};
+  std::string alias{"hearth-v6"};
+  int32_t slots{28};
+  int32_t ctx{131072};
+  kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
+  int64_t kv_pool_tokens{0};
+  std::string hsaco_path;
+  kps::serve::HearthSpeculativeMode speculative{kps::serve::HearthSpeculativeMode::NgramMapK};
+  int32_t draft_max{8};
+  int32_t prefill_chunk{2048};
+  bool enable_aql_rings{true};
+  int32_t device_ordinal{0};
+  bool show_help{false};
+};
+
+void print_usage(const char* argv0) {
+  std::cerr
+      << "Usage: " << argv0 << " --model <gguf-path> [options]\n"
+      << "Options:\n"
+      << "  --model <path>                 Path to Hearth GGUF (single or shard 1)\n"
+      << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
+      << "  --port <port>                  TCP listen port (default: 8140)\n"
+      << "  --alias <name>                 Served model ID alias (default: hearth-v6)\n"
+      << "  --slots <N>                    Concurrent KV slots 1..64 (default: 28)\n"
+      << "  --ctx <N>                      Max context tokens per slot (default: 131072)\n"
+      << "  --kv-quant <tq4|tq8|fp16>      Global KV cache quantization (default: tq4)\n"
+      << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
+      << "  --hsaco <path>                 Path to Catalyst HSACO kernel bundle\n"
+      << "  --speculative <ngram-map-k|none> Speculative decoding mode (default: ngram-map-k)\n"
+      << "  --draft-max <N>                Max draft tokens per lane (default: 8)\n"
+      << "  --prefill-chunk <N>            Max prefill chunk rows per frame (default: 2048)\n"
+      << "  --no-aql-rings                 Disable Catalyst AQL replay rings\n"
+      << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
+      << "  -h, --help                     Show this message\n";
+}
+
+bool parse_i64(std::string_view s, int64_t& out) {
+  if (s.empty()) return false;
+  char* end = nullptr;
+  std::string tmp(s);
+  out = std::strtoll(tmp.c_str(), &end, 10);
+  return end != nullptr && *end == '\0';
+}
+
+bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    auto need_val = [&](std::string_view flag) -> std::string_view {
+      if (i + 1 >= argc) {
+        err = "missing value for " + std::string(flag);
+        return {};
+      }
+      return std::string_view(argv[++i]);
+    };
+
+    if (arg == "-h" || arg == "--help") {
+      opts.show_help = true;
+      return true;
+    } else if (arg == "--model") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.model_path = std::string(v);
+    } else if (arg == "--host") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.host = std::string(v);
+    } else if (arg == "--port") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 65535) {
+        err = "invalid --port: " + std::string(v);
+        return false;
+      }
+      opts.port = static_cast<uint16_t>(n);
+    } else if (arg == "--alias") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.alias = std::string(v);
+    } else if (arg == "--slots") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 1 || n > kps::keel::kHearthMaxSlots) {
+        err = "invalid --slots (expected 1..64): " + std::string(v);
+        return false;
+      }
+      opts.slots = static_cast<int32_t>(n);
+    } else if (arg == "--ctx") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 64 || n > 1048576) {
+        err = "invalid --ctx: " + std::string(v);
+        return false;
+      }
+      opts.ctx = static_cast<int32_t>(n);
+    } else if (arg == "--kv-quant") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (v == "tq4") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+      else if (v == "tq8") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ8;
+      else if (v == "fp16") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+      else {
+        err = "invalid --kv-quant (expected tq4|tq8|fp16): " + std::string(v);
+        return false;
+      }
+    } else if (arg == "--kv-pool-tokens") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0) {
+        err = "invalid --kv-pool-tokens: " + std::string(v);
+        return false;
+      }
+      opts.kv_pool_tokens = n;
+    } else if (arg == "--hsaco") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.hsaco_path = std::string(v);
+    } else if (arg == "--speculative") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (v == "ngram-map-k") opts.speculative = kps::serve::HearthSpeculativeMode::NgramMapK;
+      else if (v == "none") opts.speculative = kps::serve::HearthSpeculativeMode::None;
+      else {
+        err = "invalid --speculative (expected ngram-map-k|none): " + std::string(v);
+        return false;
+      }
+    } else if (arg == "--draft-max") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n >= kps::keel::kHearthMaxVerifyRowsPerOwner) {
+        err = "invalid --draft-max (expected 0..15): " + std::string(v);
+        return false;
+      }
+      opts.draft_max = static_cast<int32_t>(n);
+    } else if (arg == "--prefill-chunk") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 1 || n > kps::keel::kHearthMaxPurePrefillRows) {
+        err = "invalid --prefill-chunk (expected 1..2048): " + std::string(v);
+        return false;
+      }
+      opts.prefill_chunk = static_cast<int32_t>(n);
+    } else if (arg == "--no-aql-rings") {
+      opts.enable_aql_rings = false;
+    } else if (arg == "--device") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 64) {
+        err = "invalid --device: " + std::string(v);
+        return false;
+      }
+      opts.device_ordinal = static_cast<int32_t>(n);
+    } else {
+      err = "unknown argument: " + std::string(arg);
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  CliOptions opts;
+  std::string err;
+  if (!parse_cli(argc, argv, opts, err)) {
+    std::cerr << "annul_hearth_serve: " << err << "\n";
+    print_usage(argv[0]);
+    return 2;
+  }
+  if (opts.show_help) {
+    print_usage(argv[0]);
+    return 0;
+  }
+  if (opts.model_path.empty()) {
+    std::cerr << "annul_hearth_serve: --model <path> is required\n";
+    print_usage(argv[0]);
+    return 2;
+  }
+
+#if !KPS_HAS_HEARTH_AQL_ENGINE
+  std::cerr << "annul_hearth_serve: built without kps/keel/hearth_aql_engine.hpp; "
+               "Catalyst-AQL Hearth engine is unavailable in this build.\n";
+  return 1;
+#else
+  std::unique_ptr<kps::keel::HearthAqlBackend> backend =
+      std::make_unique<kps::keel::HearthAqlEngine>();
+
+  kps::keel::HearthInitOptions init_opts;
+  init_opts.device_ordinal = opts.device_ordinal;
+  init_opts.max_slots = opts.slots;
+  init_opts.max_ctx_per_slot = opts.ctx;
+  init_opts.total_global_kv_tokens = opts.kv_pool_tokens;
+  init_opts.enable_aql_rings = opts.enable_aql_rings;
+  init_opts.global_kv_quant = opts.kv_quant;
+  init_opts.catalyst_hsaco_path = opts.hsaco_path;
+
+  if (!backend->init(init_opts, err)) {
+    std::cerr << "annul_hearth_serve: backend init failed: " << err << "\n";
+    return 1;
+  }
+
+  std::cerr << "annul_hearth_serve: loading model " << opts.model_path << "...\n";
+  if (!backend->load_model(opts.model_path, err)) {
+    std::cerr << "annul_hearth_serve: model load failed: " << err << "\n";
+    backend->shutdown();
+    return 1;
+  }
+
+  const auto tokenizer = kps::keel::load_tokenizer_from_gguf(opts.model_path);
+  if (!tokenizer.loaded || !tokenizer.encode_ready) {
+    std::cerr << "annul_hearth_serve: tokenizer load failed: " << tokenizer.note << "\n";
+    backend->shutdown();
+    return 1;
+  }
+
+  kps::serve::HearthServerConfig srv_cfg;
+  srv_cfg.model_alias = opts.alias;
+  srv_cfg.model_path = opts.model_path;
+  srv_cfg.serve_id = opts.alias;
+  srv_cfg.max_slots = opts.slots;
+  srv_cfg.max_ctx_per_slot = opts.ctx;
+  srv_cfg.prefill_chunk_size = opts.prefill_chunk;
+  srv_cfg.speculative_mode = opts.speculative;
+  srv_cfg.draft_max = opts.draft_max;
+
+  kps::serve::HearthServer server(*backend, tokenizer, srv_cfg);
+  if (!server.start(err)) {
+    std::cerr << "annul_hearth_serve: HearthServer start failed: " << err << "\n";
+    backend->shutdown();
+    return 1;
+  }
+
+  kps::serve::HttpEdgeConfig edge_cfg;
+  edge_cfg.host = opts.host;
+  edge_cfg.port = opts.port;
+  edge_cfg.workers = static_cast<uint64_t>(std::max<int32_t>(64, opts.slots * 2));
+  edge_cfg.max_body_bytes = 16ull * 1024ull * 1024ull;
+  edge_cfg.backlog = 128;
+  edge_cfg.read_timeout_ms = 60000;
+  edge_cfg.keep_alive_idle_ms = 30000;
+
+  kps::serve::HttpEdge edge(edge_cfg);
+  server.bind_http_edge(edge);
+
+  if (!edge.start(&err)) {
+    std::cerr << "annul_hearth_serve: HttpEdge bind failed: " << err << "\n";
+    server.stop();
+    backend->shutdown();
+    return 1;
+  }
+
+  g_active_edge.store(&edge, std::memory_order_release);
+  std::signal(SIGINT, handle_shutdown_signal);
+  std::signal(SIGTERM, handle_shutdown_signal);
+
+  const auto kv = backend->kv_pool_stats();
+  std::cerr << "annul_hearth_serve: listening on http://" << opts.host << ":" << edge.bound_port()
+            << " model=" << opts.alias
+            << " slots=" << opts.slots
+            << " ctx=" << opts.ctx
+            << " kv_quant=" << kps::keel::tq_kv::kv_quant_mode_name(kv.global_kv_quant)
+            << " kv_pool_tokens=" << kv.total_token_capacity
+            << " speculative=" << kps::serve::hearth_speculative_mode_name(opts.speculative)
+            << " draft_max=" << opts.draft_max
+            << "\n";
+
+  edge.serve_forever();
+
+  g_active_edge.store(nullptr, std::memory_order_release);
+  server.stop();
+  backend->shutdown();
+  std::cerr << "annul_hearth_serve: shutdown complete.\n";
+  return 0;
+#endif
+}

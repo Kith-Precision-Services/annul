@@ -1,0 +1,2078 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// KPS Keel — Clean-Room Catalyst-AQL Hearth (`gpt-oss-120b`) Engine.
+//
+// Concrete implementation of `kps::keel::HearthAqlBackend`:
+//   - Direct /dev/kfd user-mode AQL execution (`ANNUL_HAS_CATALYST_AQL=1`) with
+//     offline-compiled zero-spill `gfx1151` HSACO, single-doorbell bursts,
+//     pre-baked AQL ring cache for decode/verify shapes, 2 MiB-aligned weight slabs,
+//     and huge shared paged Global KV pool (FP16 / TQ8 / TQ4) + wrap-safe SWA-128 ring.
+//   - Full C++20 host reference path when `ANNUL_HAS_CATALYST_AQL` is not enabled
+//     (enables bit-exact ASan+UBSan unit testing on macOS/Linux without GPU).
+//
+// Zero borrowed runtime, zero llama.cpp, zero ggml, zero Vulkan, zero ROCm/HIP/HSA.
+
+#pragma once
+
+#include "kps/keel/e8_lattice_quant.hpp"
+#include "kps/keel/hearth_aql_backend.hpp"
+#include "kps/keel/hearth_aql_kernels.hpp"
+#include "kps/keel/hearth_gguf_loader.hpp"
+#include "kps/keel/turboquant_kv.hpp"
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#include "kps/keel/catalyst_aql_runtime.hpp"
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#endif
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace kps::keel {
+
+namespace hearth_detail {
+
+inline constexpr double kTwoPi = 6.283185307179586476925286766559;
+
+// Compute exact gpt-oss YaRN inverse frequencies (32 pairs for head_dim=64) and mscale.
+inline void compute_hearth_yarn_table(
+    const HearthArchConfig& arch,
+    std::array<float, 32>& inv_freq_out,
+    float& mscale_out) noexcept {
+  const double hd = static_cast<double>(arch.head_dim);
+  const double base = static_cast<double>(arch.rope_freq_base);
+  const double log_base = std::log(base);
+  const double s = static_cast<double>(arch.yarn_scale_factor);
+  const double orig = static_cast<double>(arch.yarn_orig_ctx);
+
+  auto corr_dim = [&](double beta) -> double {
+    return hd * std::log(orig / (beta * kTwoPi)) / (2.0 * log_base);
+  };
+  const double low = std::max(0.0, std::floor(corr_dim(static_cast<double>(arch.yarn_beta_fast))));
+  const double high = std::min(hd / 2.0 - 1.0, std::ceil(corr_dim(static_cast<double>(arch.yarn_beta_slow))));
+  const double span = std::max(high - low, 1e-3);
+
+  for (int32_t i = 0; i < 32; ++i) {
+    const double theta_extrap = std::exp(-2.0 * static_cast<double>(i) * log_base / hd);
+    const double theta_interp = theta_extrap / s;
+    const double r = std::clamp((static_cast<double>(i) - low) / span, 0.0, 1.0);
+    const double extrap_w = 1.0 - r;
+    const double theta = theta_interp + (theta_extrap - theta_interp) * extrap_w;
+    inv_freq_out[static_cast<size_t>(i)] = static_cast<float>(theta);
+  }
+  mscale_out = arch.yarn_apply_mscale
+                   ? static_cast<float>(1.0 + 0.1 * std::log(std::max(1.0, s)))
+                   : 1.0f;
+}
+
+inline size_t align_up(size_t v, size_t a) noexcept {
+  return (v + (a - 1u)) & ~(a - 1u);
+}
+
+inline uint64_t read_linux_mem_available_bytes() noexcept {
+  std::ifstream ifs("/proc/meminfo");
+  if (!ifs) return 0;
+  std::string key;
+  uint64_t kb = 0;
+  std::string unit;
+  while (ifs >> key >> kb >> unit) {
+    if (key == "MemAvailable:") return kb * 1024ull;
+  }
+  return 0;
+}
+
+inline float host_mxfp4_half_scale(uint8_t e) noexcept {
+  const uint32_t bits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23u);
+  float r = 0.0f;
+  std::memcpy(&r, &bits, 4);
+  return r;
+}
+
+inline float host_mxfp4_val(uint8_t nib) noexcept {
+  static constexpr int8_t kLut[16] = {
+      0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  return static_cast<float>(kLut[nib & 0x0fu]);
+}
+
+inline float host_swiglu(float g, float u, float alpha, float limit) noexcept {
+  g = std::min(g, limit);
+  u = std::clamp(u, -limit, limit);
+  return (g / (1.0f + std::exp(-alpha * g))) * (u + 1.0f);
+}
+
+}  // namespace hearth_detail
+
+class HearthAqlEngine final : public HearthAqlBackend {
+ public:
+  HearthAqlEngine() = default;
+  ~HearthAqlEngine() override { shutdown(); }
+
+  HearthAqlEngine(const HearthAqlEngine&) = delete;
+  HearthAqlEngine& operator=(const HearthAqlEngine&) = delete;
+
+  // Toggle YaRN mscale at runtime (e.g., for parity verification against live oracle).
+  void set_yarn_apply_mscale(bool enable) {
+    arch_.yarn_apply_mscale = enable;
+    hearth_detail::compute_hearth_yarn_table(arch_, yarn_inv_freq_, yarn_mscale_);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (yarn_freq_buf_.cpu_ptr) {
+      std::memcpy(yarn_freq_buf_.cpu_ptr, yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
+    }
+    invalidate_rings();
+#endif
+  }
+
+  bool init(const HearthInitOptions& options, std::string& err) override {
+    shutdown();
+    if (options.max_slots <= 0 || options.max_slots > kHearthMaxSlots) {
+      err = "HearthInitOptions::max_slots must be in 1..64";
+      return false;
+    }
+    if (options.max_ctx_per_slot <= 0 || options.kv_page_tokens <= 0 ||
+        (options.kv_page_tokens % 16) != 0) {
+      err = "HearthInitOptions invalid max_ctx_per_slot or kv_page_tokens";
+      return false;
+    }
+    opts_ = options;
+    max_pages_per_slot_ = (opts_.max_ctx_per_slot + opts_.kv_page_tokens - 1) / opts_.kv_page_tokens;
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    catalyst::KfdRuntimeConfig rcfg{};
+    rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
+    rcfg.queue_ring_packets = 2048u;
+    rcfg.max_wait_total_ms = 60000u;
+    kfd_ = std::make_unique<catalyst::KfdRuntime>(rcfg);
+    if (!kfd_->init(err)) {
+      kfd_.reset();
+      return false;
+    }
+    const auto& node = kfd_->node();
+    dev_info_.device_ordinal = opts_.device_ordinal;
+    dev_info_.gcn_arch_name = node.gcn_arch_name();
+    dev_info_.compute_units = static_cast<int32_t>(node.compute_units());
+    dev_info_.wavefront_size = static_cast<int32_t>(node.wave_front_size);
+    dev_info_.is_uma = true;
+    dev_info_.total_vram_bytes = node.local_mem_size;
+    dev_info_.free_vram_bytes = hearth_detail::read_linux_mem_available_bytes();
+
+    if (opts_.catalyst_hsaco_path.empty()) {
+      err = "HearthInitOptions::catalyst_hsaco_path is required for Catalyst-AQL";
+      shutdown();
+      return false;
+    }
+    if (!kfd_->load_hsaco_file(opts_.catalyst_hsaco_path, hsaco_, err)) {
+      shutdown();
+      return false;
+    }
+    if (!resolve_kernels(err)) {
+      shutdown();
+      return false;
+    }
+#else
+    dev_info_.device_ordinal = opts_.device_ordinal;
+    dev_info_.gcn_arch_name = "host-ref";
+    dev_info_.compute_units = 1;
+    dev_info_.wavefront_size = 32;
+    dev_info_.is_uma = true;
+#endif
+
+    slots_.assign(static_cast<size_t>(opts_.max_slots), SlotBook{});
+    initialized_ = true;
+    return true;
+  }
+
+  bool load_model(std::string_view gguf_path, std::string& err) override {
+    if (!initialized_) {
+      err = "HearthAqlEngine::init must be called before load_model";
+      return false;
+    }
+    try {
+      auto bundle = HearthGgufBundle::open(std::string(gguf_path));
+      return load_from_bundle(std::move(bundle), err);
+    } catch (const std::exception& ex) {
+      err = std::string("Hearth load_model failed: ") + ex.what();
+      return false;
+    }
+  }
+
+  // Load directly from in-memory shard buffers (for host ASan+UBSan unit tests).
+  bool load_model_from_memory(std::vector<std::span<const uint8_t>> shards, std::string& err) {
+    if (!initialized_) {
+      err = "HearthAqlEngine::init must be called before load_model_from_memory";
+      return false;
+    }
+    try {
+      auto bundle = HearthGgufBundle::from_memory_shards(std::move(shards));
+      return load_from_bundle(std::move(bundle), err);
+    } catch (const std::exception& ex) {
+      err = std::string("Hearth load_model_from_memory failed: ") + ex.what();
+      return false;
+    }
+  }
+
+  void shutdown() noexcept override {
+    invalidate_rings();
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (kfd_) {
+      for (auto& b : weight_slabs_) kfd_->free_buffer(b);
+      weight_slabs_.clear();
+      kfd_->free_buffer(yarn_freq_buf_);
+      kfd_->free_buffer(swa_k_buf_);
+      kfd_->free_buffer(swa_v_buf_);
+      kfd_->free_buffer(glob_k_buf_);
+      kfd_->free_buffer(glob_v_buf_);
+      kfd_->free_buffer(glob_k_sc_buf_);
+      kfd_->free_buffer(glob_v_sc_buf_);
+      kfd_->free_buffer(page_table_buf_);
+      kfd_->free_buffer(scratch_buf_);
+      kfd_->free_buffer(kernarg_ring_buf_);
+      kfd_->free_buffer(logits_buf_);
+      kfd_->unload_hsaco(hsaco_);
+      kfd_->shutdown();
+      kfd_.reset();
+    }
+#endif
+    host_bundle_.reset();
+    host_weights_ = {};
+    host_swa_k_.clear();
+    host_swa_v_.clear();
+    host_glob_k_.clear();
+    host_glob_v_.clear();
+    host_glob_k_sc_.clear();
+    host_glob_v_sc_.clear();
+    host_page_table_.clear();
+    host_logits_.clear();
+    free_pages_.clear();
+    slots_.clear();
+    model_loaded_ = false;
+    initialized_ = false;
+  }
+
+  [[nodiscard]] const HearthArchConfig& arch() const noexcept override { return arch_; }
+  [[nodiscard]] const HearthDeviceInfo& device_info() const noexcept override { return dev_info_; }
+
+  [[nodiscard]] HearthKvPoolStats kv_pool_stats() const noexcept override {
+    HearthKvPoolStats st{};
+    st.total_pages = total_global_pages_;
+    st.free_pages = static_cast<uint32_t>(free_pages_.size());
+    st.active_pages = (total_global_pages_ >= st.free_pages) ? (total_global_pages_ - st.free_pages) : 0u;
+    st.page_tokens = opts_.kv_page_tokens;
+    st.total_token_capacity = static_cast<int64_t>(total_global_pages_) * opts_.kv_page_tokens;
+    int64_t active_toks = 0;
+    for (const auto& s : slots_) {
+      if (s.state.allocated) active_toks += s.state.seq_len;
+    }
+    st.active_tokens = active_toks;
+    st.global_kv_bytes = global_kv_bytes_;
+    st.swa_kv_bytes = swa_kv_bytes_;
+    st.global_kv_quant = opts_.global_kv_quant;
+    return st;
+  }
+
+  bool alloc_slot(int32_t slot, int32_t max_ctx, uint64_t scope_id, std::string& err) override {
+    if (!model_loaded_) {
+      err = "Hearth model not loaded";
+      return false;
+    }
+    if (slot < 0 || slot >= opts_.max_slots) {
+      err = "slot index out of range";
+      return false;
+    }
+    auto& sb = slots_[static_cast<size_t>(slot)];
+    if (sb.state.allocated) {
+      err = "slot already allocated";
+      return false;
+    }
+    if (max_ctx <= 0 || max_ctx > opts_.max_ctx_per_slot) {
+      max_ctx = opts_.max_ctx_per_slot;
+    }
+    sb.state = {};
+    sb.state.allocated = true;
+    sb.state.scope_id = scope_id;
+    sb.state.seq_len = 0;
+    sb.state.max_ctx = max_ctx;
+    sb.state.kv_generation = ++kv_gen_counter_;
+    sb.pages.clear();
+    clear_slot_page_table(slot);
+    return true;
+  }
+
+  bool reset_slot(int32_t slot, uint64_t new_scope_id, std::string& err) override {
+    if (slot < 0 || slot >= opts_.max_slots) {
+      err = "slot index out of range";
+      return false;
+    }
+    auto& sb = slots_[static_cast<size_t>(slot)];
+    if (!sb.state.allocated) {
+      err = "slot is not allocated";
+      return false;
+    }
+    release_slot_pages(slot, 0);
+    sb.state.scope_id = new_scope_id;
+    sb.state.seq_len = 0;
+    sb.state.kv_generation = ++kv_gen_counter_;
+    sb.state.kv_pages_resident = 0;
+    return true;
+  }
+
+  void free_slot(int32_t slot) noexcept override {
+    if (slot < 0 || slot >= static_cast<int32_t>(slots_.size())) return;
+    release_slot_pages(slot, 0);
+    slots_[static_cast<size_t>(slot)].state = {};
+  }
+
+  [[nodiscard]] HearthSlotState slot_state(int32_t slot) const noexcept override {
+    if (slot < 0 || slot >= static_cast<int32_t>(slots_.size())) return {};
+    return slots_[static_cast<size_t>(slot)].state;
+  }
+
+  bool commit_slot(int32_t slot, int32_t new_seq_len, std::string& err) override {
+    if (slot < 0 || slot >= opts_.max_slots) {
+      err = "slot index out of range";
+      return false;
+    }
+    auto& sb = slots_[static_cast<size_t>(slot)];
+    if (!sb.state.allocated) {
+      err = "slot not allocated";
+      return false;
+    }
+    if (new_seq_len < 0 || new_seq_len > sb.state.max_ctx) {
+      err = "commit_slot seq_len out of range";
+      return false;
+    }
+    if (new_seq_len < sb.state.seq_len) {
+      return rollback_slot(slot, new_seq_len, err);
+    }
+    sb.state.seq_len = new_seq_len;
+    return true;
+  }
+
+  bool rollback_slot(int32_t slot, int32_t target_seq_len, std::string& err) override {
+    if (slot < 0 || slot >= opts_.max_slots) {
+      err = "slot index out of range";
+      return false;
+    }
+    auto& sb = slots_[static_cast<size_t>(slot)];
+    if (!sb.state.allocated) {
+      err = "slot not allocated";
+      return false;
+    }
+    if (target_seq_len < 0 || target_seq_len > sb.state.max_ctx) {
+      err = "rollback_slot target_seq_len out of range";
+      return false;
+    }
+    const size_t keep_pages =
+        (target_seq_len > 0)
+            ? static_cast<size_t>((target_seq_len + opts_.kv_page_tokens - 1) / opts_.kv_page_tokens)
+            : 0u;
+    release_slot_pages(slot, keep_pages);
+    sb.state.seq_len = target_seq_len;
+    sb.state.kv_pages_resident = static_cast<uint32_t>(sb.pages.size());
+    return true;
+  }
+
+  void invalidate_rings() noexcept override {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (kfd_) {
+      for (auto& [k, seq] : prebaked_decode_rings_) {
+        kfd_->free_buffer(seq.owned_kernarg_slab);
+      }
+    }
+    prebaked_decode_rings_.clear();
+#endif
+  }
+
+  bool synchronize(std::string& err) override {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (!kfd_) return true;
+    return kfd_->synchronize(err);
+#else
+    (void)err;
+    return true;
+#endif
+  }
+
+  bool forward_mixed_frame(
+      const HearthMixedFrame& frame,
+      HearthForwardOutput& out,
+      std::string& err) override {
+    if (!model_loaded_) {
+      err = "Hearth model not loaded";
+      return false;
+    }
+    if (!frame.validate(opts_.max_slots, arch_.swa_ring, arch_.sliding_window)) {
+      err = "HearthMixedFrame validation failed";
+      return false;
+    }
+
+    // Ensure KV pages are allocated for every touched slot & position.
+    for (int32_t i = 0; i < frame.decode_owners; ++i) {
+      const auto& d = frame.decode[static_cast<size_t>(i)];
+      if (!ensure_slot_pages(d.slot, d.first_pos + d.n_rows, err)) return false;
+    }
+    for (int32_t i = 0; i < frame.prefill_owners; ++i) {
+      const auto& p = frame.prefill[static_cast<size_t>(i)];
+      if (!ensure_slot_pages(p.slot, p.first_pos + p.n_rows, err)) return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    ok = forward_catalyst_aql(frame, out, err);
+#else
+    ok = forward_host_reference(frame, out, err);
+#endif
+    const auto t1 = std::chrono::steady_clock::now();
+    out.gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (ok) {
+      // Advance slot seq_len to the highest written position (caller may rollback rejected drafts).
+      for (int32_t i = 0; i < frame.decode_owners; ++i) {
+        const auto& d = frame.decode[static_cast<size_t>(i)];
+        auto& st = slots_[static_cast<size_t>(d.slot)].state;
+        st.seq_len = std::max(st.seq_len, d.first_pos + d.n_rows);
+      }
+      for (int32_t i = 0; i < frame.prefill_owners; ++i) {
+        const auto& p = frame.prefill[static_cast<size_t>(i)];
+        auto& st = slots_[static_cast<size_t>(p.slot)].state;
+        st.seq_len = std::max(st.seq_len, p.first_pos + p.n_rows);
+      }
+    }
+    return ok;
+  }
+
+ private:
+  struct SlotBook {
+    HearthSlotState state{};
+    std::vector<int32_t> pages;
+  };
+
+  bool load_from_bundle(HearthGgufBundle bundle, std::string& err) {
+    HearthModelWeights weights = bundle.bind_weights();
+    arch_ = weights.arch;
+    arch_.swa_ring = std::max(opts_.swa_ring_tokens, arch_.sliding_window + 64);
+    hearth_detail::compute_hearth_yarn_table(arch_, yarn_inv_freq_, yarn_mscale_);
+
+    // Compute huge shared Global KV pool capacity.
+    const size_t head_payload =
+        tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
+    const size_t head_scale = tq_kv::kv_head_scale_bytes(opts_.global_kv_quant);
+    const size_t bytes_per_token_global =
+        static_cast<size_t>(arch_.n_global_layers()) * 2u *
+        static_cast<size_t>(arch_.n_kv_heads) * (head_payload + head_scale);
+
+    int64_t target_tokens = opts_.total_global_kv_tokens;
+    const int64_t full_logical =
+        static_cast<int64_t>(opts_.max_slots) * static_cast<int64_t>(opts_.max_ctx_per_slot);
+    if (target_tokens <= 0) {
+      target_tokens = full_logical;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      const uint64_t avail = hearth_detail::read_linux_mem_available_bytes();
+      const size_t swa_bytes =
+          static_cast<size_t>(arch_.n_swa_layers()) * 2u * static_cast<size_t>(opts_.max_slots) *
+          static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.swa_ring) *
+          static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
+      const uint64_t fixed_need =
+          weights.total_tensor_bytes + swa_bytes + (8ull << 30);  // 8 GiB OS/scratch headroom
+      if (avail > fixed_need) {
+        const int64_t fit_tokens =
+            static_cast<int64_t>((avail - fixed_need) / std::max<size_t>(1u, bytes_per_token_global));
+        target_tokens = std::min(target_tokens, std::max<int64_t>(opts_.kv_page_tokens * 64, fit_tokens));
+      } else {
+        target_tokens = std::min<int64_t>(target_tokens, 524288);
+      }
+#endif
+    }
+    total_global_pages_ = static_cast<uint32_t>(
+        std::max<int64_t>(1, (target_tokens + opts_.kv_page_tokens - 1) / opts_.kv_page_tokens));
+    free_pages_.resize(total_global_pages_);
+    for (uint32_t p = 0; p < total_global_pages_; ++p) {
+      free_pages_[p] = static_cast<int32_t>(total_global_pages_ - 1u - p);
+    }
+
+    swa_kv_bytes_ = static_cast<uint64_t>(arch_.n_swa_layers()) * 2ull *
+                    static_cast<uint64_t>(opts_.max_slots) *
+                    static_cast<uint64_t>(arch_.n_kv_heads) *
+                    static_cast<uint64_t>(arch_.swa_ring) *
+                    static_cast<uint64_t>(arch_.head_dim) * sizeof(uint16_t);
+    global_kv_bytes_ =
+        static_cast<uint64_t>(total_global_pages_) * static_cast<uint64_t>(opts_.kv_page_tokens) *
+        static_cast<uint64_t>(bytes_per_token_global);
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (!upload_weights_and_alloc_pools_kfd(weights, err)) return false;
+    // Immediately release host GGUF mmap so Linux frees the 60 GiB page cache!
+    bundle = {};
+#else
+    (void)err;
+    host_bundle_ = std::make_unique<HearthGgufBundle>(std::move(bundle));
+    host_weights_ = host_bundle_->bind_weights();
+    alloc_host_pools();
+#endif
+
+    model_loaded_ = true;
+    return true;
+  }
+
+  void clear_slot_page_table(int32_t slot) noexcept {
+    int32_t* pt = page_table_host_ptr();
+    if (!pt) return;
+    int32_t* row = pt + static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot_);
+    std::fill(row, row + max_pages_per_slot_, -1);
+  }
+
+  void release_slot_pages(int32_t slot, size_t keep_pages) noexcept {
+    auto& sb = slots_[static_cast<size_t>(slot)];
+    int32_t* pt = page_table_host_ptr();
+    while (sb.pages.size() > keep_pages) {
+      const size_t lp = sb.pages.size() - 1u;
+      const int32_t pp = sb.pages.back();
+      sb.pages.pop_back();
+      if (pt) {
+        pt[static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot_) + lp] = -1;
+      }
+      if (pp >= 0) free_pages_.push_back(pp);
+    }
+    sb.state.kv_pages_resident = static_cast<uint32_t>(sb.pages.size());
+  }
+
+  bool ensure_slot_pages(int32_t slot, int32_t required_seq_len, std::string& err) {
+    auto& sb = slots_[static_cast<size_t>(slot)];
+    if (!sb.state.allocated) {
+      err = "frame references unallocated slot " + std::to_string(slot);
+      return false;
+    }
+    if (required_seq_len > sb.state.max_ctx) {
+      err = "slot " + std::to_string(slot) + " exceeded max_ctx=" + std::to_string(sb.state.max_ctx);
+      return false;
+    }
+    const size_t need_pages =
+        (required_seq_len > 0)
+            ? static_cast<size_t>((required_seq_len + opts_.kv_page_tokens - 1) / opts_.kv_page_tokens)
+            : 0u;
+    int32_t* pt = page_table_host_ptr();
+    while (sb.pages.size() < need_pages) {
+      if (free_pages_.empty()) {
+        err = "shared Hearth Global KV pool exhausted (" + std::to_string(total_global_pages_) + " pages)";
+        return false;
+      }
+      const int32_t pp = free_pages_.back();
+      free_pages_.pop_back();
+      const size_t lp = sb.pages.size();
+      sb.pages.push_back(pp);
+      if (pt) {
+        pt[static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot_) + lp] = pp;
+      }
+    }
+    sb.state.kv_pages_resident = static_cast<uint32_t>(sb.pages.size());
+    return true;
+  }
+
+  int32_t* page_table_host_ptr() noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return static_cast<int32_t*>(page_table_buf_.cpu_ptr);
+#else
+    return host_page_table_.empty() ? nullptr : host_page_table_.data();
+#endif
+  }
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  // =========================================================================
+  // Direct /dev/kfd Catalyst-AQL Backend Path
+  // =========================================================================
+
+  struct DevLayerPtrs {
+    bool is_swa = false;
+    bool o_is_f32 = false;
+    int32_t pool_idx = 0;
+    uint64_t attn_norm = 0;
+    uint64_t q_w = 0, q_b = 0;
+    uint64_t k_w = 0, k_b = 0;
+    uint64_t v_w = 0, v_b = 0;
+    uint64_t sinks = 0;
+    uint64_t o_w = 0, o_b = 0;
+    uint64_t post_attn_norm = 0;
+    uint64_t router_w = 0, router_b = 0;
+    uint64_t gate_qs = 0, gate_sc = 0, gate_b = 0;
+    uint64_t up_qs = 0, up_sc = 0, up_b = 0;
+    uint64_t down_qs = 0, down_sc = 0, down_b = 0;
+    size_t gate_qs_stride = 0, gate_sc_stride = 0;
+    size_t down_qs_stride = 0, down_sc_stride = 0;
+    int32_t gate_sc_row_stride = 0, down_sc_row_stride = 0;
+  };
+
+  struct KernelSet {
+    const catalyst::AqlKernelInfo* embed_q8 = nullptr;
+    const catalyst::AqlKernelInfo* rmsnorm = nullptr;
+    const catalyst::AqlKernelInfo* qkv_gemv_m1 = nullptr;
+    const catalyst::AqlKernelInfo* qkv_gemv = nullptr;
+    const catalyst::AqlKernelInfo* q8_gemv_m1 = nullptr;
+    const catalyst::AqlKernelInfo* q8_gemv = nullptr;
+    const catalyst::AqlKernelInfo* q8_wmma = nullptr;
+    const catalyst::AqlKernelInfo* bf16_gemv_m1 = nullptr;
+    const catalyst::AqlKernelInfo* bf16_gemv = nullptr;
+    const catalyst::AqlKernelInfo* bf16_wmma = nullptr;
+    const catalyst::AqlKernelInfo* rope_scatter = nullptr;
+    const catalyst::AqlKernelInfo* attn_dec_split = nullptr;
+    const catalyst::AqlKernelInfo* attn_dec_red = nullptr;
+    const catalyst::AqlKernelInfo* attn_prefill = nullptr;
+    const catalyst::AqlKernelInfo* router_top4 = nullptr;
+    const catalyst::AqlKernelInfo* router_gemv = nullptr;
+    const catalyst::AqlKernelInfo* router_soft = nullptr;
+    const catalyst::AqlKernelInfo* bucket_build = nullptr;
+    const catalyst::AqlKernelInfo* moe_w13_m1 = nullptr;
+    const catalyst::AqlKernelInfo* moe_w2_m1 = nullptr;
+    const catalyst::AqlKernelInfo* moe_w13_gemv = nullptr;
+    const catalyst::AqlKernelInfo* moe_w2_gemv = nullptr;
+    const catalyst::AqlKernelInfo* moe_w13_wmma = nullptr;
+    const catalyst::AqlKernelInfo* moe_w2_wmma = nullptr;
+    const catalyst::AqlKernelInfo* moe_reduce = nullptr;
+    const catalyst::AqlKernelInfo* gather_rows = nullptr;
+  };
+
+  bool resolve_kernels(std::string& err) {
+    auto grab = [&](std::string_view sub, const catalyst::AqlKernelInfo*& dst) -> bool {
+      auto hits = hsaco_.parsed.find_kernels_containing(sub);
+      if (hits.empty()) {
+        err = "HSACO missing Hearth kernel matching: " + std::string(sub);
+        return false;
+      }
+      dst = hits.front();
+      if (dst->private_segment_fixed_size != 0) {
+        err = "Hearth kernel has register spill: " + dst->name;
+        return false;
+      }
+      return true;
+    };
+    return grab("k_hearth_embed_q8_0", k_.embed_q8) &&
+           grab("k_hearth_rmsnorm_f32_bf16", k_.rmsnorm) &&
+           grab("k_hearth_q8_0_qkv_gemv_m1", k_.qkv_gemv_m1) &&
+           grab("k_hearth_q8_0_qkv_gemv_multi", k_.qkv_gemv) &&
+           grab("k_hearth_q8_0_gemv_m1", k_.q8_gemv_m1) &&
+           grab("k_hearth_q8_0_gemv_multi", k_.q8_gemv) &&
+           grab("k_hearth_q8_0_wmma64", k_.q8_wmma) &&
+           grab("k_hearth_bf16_gemv_m1", k_.bf16_gemv_m1) &&
+           grab("k_hearth_bf16_gemv_multi", k_.bf16_gemv) &&
+           grab("k_hearth_bf16_wmma64", k_.bf16_wmma) &&
+           grab("k_hearth_rope_yarn_kv_scatter", k_.rope_scatter) &&
+           grab("k_hearth_attn_decode_splitkv", k_.attn_dec_split) &&
+           grab("k_hearth_attn_decode_reduce", k_.attn_dec_red) &&
+           grab("k_hearth_attn_prefill_flash", k_.attn_prefill) &&
+           grab("k_hearth_router_f32_top4", k_.router_top4) &&
+           grab("k_hearth_router_f32_gemv", k_.router_gemv) &&
+           grab("k_hearth_router_top4_softmax", k_.router_soft) &&
+           grab("k_hearth_moe_bucket_build", k_.bucket_build) &&
+           grab("k_hearth_moe_w13_mxfp4_soa_m1", k_.moe_w13_m1) &&
+           grab("k_hearth_moe_w2_mxfp4_soa_m1", k_.moe_w2_m1) &&
+           grab("k_hearth_moe_w13_mxfp4_soa_gemv", k_.moe_w13_gemv) &&
+           grab("k_hearth_moe_w2_mxfp4_soa_gemv", k_.moe_w2_gemv) &&
+           grab("k_hearth_moe_w13_mxfp4_soa_wmma64", k_.moe_w13_wmma) &&
+           grab("k_hearth_moe_w2_mxfp4_soa_wmma64", k_.moe_w2_wmma) &&
+           grab("k_hearth_moe_reduce_add", k_.moe_reduce) &&
+           grab("k_hearth_gather_rows", k_.gather_rows);
+  }
+
+  // Pack weights into 2 MiB-aligned 4 GiB-chunked coherent UMA slabs (low TLB misses, fast ioctl).
+  bool upload_weights_and_alloc_pools_kfd(const HearthModelWeights& w, std::string& err) {
+    constexpr size_t kSlabCap = 4ull << 30;  // 4 GiB per KFD BO slab
+    constexpr size_t kAlign = 256u;
+
+    enum class CopyKind : uint8_t { Raw = 0, F32ToBf16 = 1, Mxfp4Soa = 2 };
+    struct CopyItem {
+      const uint8_t* src = nullptr;
+      size_t src_bytes = 0;
+      size_t bytes = 0;
+      uint64_t* dst_va = nullptr;
+      uint64_t* dst_sc_va = nullptr;
+      size_t sc_off_in_item = 0;
+      size_t n_rows_total = 0;
+      size_t nblk = 0;
+      size_t sc_row_stride = 0;
+      CopyKind kind = CopyKind::Raw;
+    };
+    std::vector<CopyItem> items;
+    items.reserve(700);
+
+    auto add = [&](const GgufTensorView& tv, uint64_t* out_va, bool to_bf16 = false) {
+      CopyItem it{};
+      it.src = tv.data;
+      it.src_bytes = tv.n_bytes;
+      it.bytes = to_bf16 ? (tv.n_bytes / 2u) : tv.n_bytes;
+      it.dst_va = out_va;
+      it.kind = to_bf16 ? CopyKind::F32ToBf16 : CopyKind::Raw;
+      items.push_back(it);
+    };
+    auto add_mxfp4_soa = [&](const GgufTensorView& tv,
+                             int32_t E,
+                             int32_t rows,
+                             int32_t K,
+                             uint64_t* out_qs_va,
+                             uint64_t* out_sc_va,
+                             size_t* out_qs_stride,
+                             size_t* out_sc_stride,
+                             int32_t* out_sc_row_stride) {
+      const size_t nblk = static_cast<size_t>(K) / 32u;
+      const size_t sc_rs = hearth_detail::align_up(nblk, 16u);
+      const size_t qs_e_stride = static_cast<size_t>(rows) * nblk * 16u;
+      const size_t sc_e_stride = static_cast<size_t>(rows) * sc_rs;
+      const size_t qs_total = static_cast<size_t>(E) * qs_e_stride;
+      const size_t sc_off = hearth_detail::align_up(qs_total, kAlign);
+      const size_t sc_total = static_cast<size_t>(E) * sc_e_stride;
+      if (out_qs_stride) *out_qs_stride = qs_e_stride;
+      if (out_sc_stride) *out_sc_stride = sc_e_stride;
+      if (out_sc_row_stride) *out_sc_row_stride = static_cast<int32_t>(sc_rs);
+      CopyItem it{};
+      it.src = tv.data;
+      it.src_bytes = tv.n_bytes;
+      it.bytes = sc_off + sc_total;
+      it.dst_va = out_qs_va;
+      it.dst_sc_va = out_sc_va;
+      it.sc_off_in_item = sc_off;
+      it.n_rows_total = static_cast<size_t>(E) * static_cast<size_t>(rows);
+      it.nblk = nblk;
+      it.sc_row_stride = sc_rs;
+      it.kind = CopyKind::Mxfp4Soa;
+      items.push_back(it);
+    };
+
+    add(w.token_embd, &dev_token_embd_);
+    add(w.output_norm, &dev_output_norm_);
+    add(w.output_weight, &dev_output_weight_);
+
+    dev_layers_.resize(w.layers.size());
+    int32_t swa_i = 0, glob_i = 0;
+    for (size_t l = 0; l < w.layers.size(); ++l) {
+      const auto& lw = w.layers[l];
+      auto& dl = dev_layers_[l];
+      dl.is_swa = lw.is_swa;
+      dl.o_is_f32 = (lw.attn_output_weight.format == VellumQuantFormat::F32);
+      dl.pool_idx = lw.is_swa ? (swa_i++) : (glob_i++);
+      add(lw.attn_norm, &dl.attn_norm);
+      add(lw.attn_q_weight, &dl.q_w);
+      add(lw.attn_q_bias, &dl.q_b);
+      add(lw.attn_k_weight, &dl.k_w);
+      add(lw.attn_k_bias, &dl.k_b);
+      add(lw.attn_v_weight, &dl.v_w);
+      add(lw.attn_v_bias, &dl.v_b);
+      add(lw.attn_sinks, &dl.sinks);
+      add(lw.attn_output_weight, &dl.o_w, dl.o_is_f32);
+      add(lw.attn_output_bias, &dl.o_b);
+      add(lw.post_attn_norm, &dl.post_attn_norm);
+      add(lw.router_weight, &dl.router_w);
+      add(lw.router_bias, &dl.router_b);
+      add_mxfp4_soa(lw.gate_exps_weight, arch_.n_experts, arch_.inter, arch_.hidden,
+                    &dl.gate_qs, &dl.gate_sc,
+                    &dl.gate_qs_stride, &dl.gate_sc_stride, &dl.gate_sc_row_stride);
+      add(lw.gate_exps_bias, &dl.gate_b);
+      add_mxfp4_soa(lw.up_exps_weight, arch_.n_experts, arch_.inter, arch_.hidden,
+                    &dl.up_qs, &dl.up_sc, nullptr, nullptr, nullptr);
+      add(lw.up_exps_bias, &dl.up_b);
+      add_mxfp4_soa(lw.down_exps_weight, arch_.n_experts, arch_.hidden, arch_.inter,
+                    &dl.down_qs, &dl.down_sc,
+                    &dl.down_qs_stride, &dl.down_sc_stride, &dl.down_sc_row_stride);
+      add(lw.down_exps_bias, &dl.down_b);
+    }
+
+    size_t idx = 0;
+    while (idx < items.size()) {
+      size_t slab_sz = 0;
+      size_t end = idx;
+      while (end < items.size()) {
+        const size_t next_sz = hearth_detail::align_up(slab_sz, kAlign) + items[end].bytes;
+        if (end > idx && next_sz > kSlabCap) break;
+        slab_sz = next_sz;
+        ++end;
+      }
+      catalyst::KfdBuffer slab{};
+      if (!kfd_->alloc_coherent_uma(slab_sz, 2ull << 20, slab, err)) return false;
+      std::vector<size_t> offs(end - idx);
+      size_t off = 0;
+      for (size_t i = idx; i < end; ++i) {
+        off = hearth_detail::align_up(off, kAlign);
+        offs[i - idx] = off;
+        *items[i].dst_va = slab.va + off;
+        if (items[i].dst_sc_va) *items[i].dst_sc_va = slab.va + off + items[i].sc_off_in_item;
+        off += items[i].bytes;
+      }
+      auto copy_one = [&](size_t i) {
+        const auto& it = items[idx + i];
+        uint8_t* dst = slab.cpu_bytes() + offs[i];
+        if (it.kind == CopyKind::Raw) {
+          std::memcpy(dst, it.src, it.bytes);
+        } else if (it.kind == CopyKind::F32ToBf16) {
+          const float* sf = reinterpret_cast<const float*>(it.src);
+          uint16_t* db = reinterpret_cast<uint16_t*>(dst);
+          const size_t n = it.bytes / sizeof(uint16_t);
+          for (size_t j = 0; j < n; ++j) db[j] = quant::f32_to_bf16(sf[j]);
+        } else {
+          uint8_t* dst_qs = dst;
+          uint8_t* dst_sc = dst + it.sc_off_in_item;
+          const uint8_t* s = it.src;
+          for (size_t r = 0; r < it.n_rows_total; ++r) {
+            uint8_t* rq = dst_qs + r * it.nblk * 16u;
+            uint8_t* rs = dst_sc + r * it.sc_row_stride;
+            for (size_t b = 0; b < it.nblk; ++b) {
+              rs[b] = s[0];
+              std::memcpy(rq + b * 16u, s + 1, 16u);
+              s += 17u;
+            }
+            if (it.sc_row_stride > it.nblk) {
+              std::memset(rs + it.nblk, 0, it.sc_row_stride - it.nblk);
+            }
+          }
+        }
+#if defined(__linux__)
+        // Drop read-only GGUF page-cache pages immediately after copying into KFD UMA
+        // so Linux never balloons to 60 GiB page cache and stalls in direct reclaim.
+        if (it.src && it.src_bytes >= 65536u) {
+          const uintptr_t p0 = (reinterpret_cast<uintptr_t>(it.src) + 4095u) & ~uintptr_t(4095u);
+          const uintptr_t p1 = (reinterpret_cast<uintptr_t>(it.src) + it.src_bytes) & ~uintptr_t(4095u);
+          if (p1 > p0) {
+            (void)::madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_DONTNEED);
+          }
+        }
+#endif
+      };
+      // Parallel multi-threaded copy into GTT slab (saturates UMA bandwidth for fast 60 GiB load).
+      const size_t n_items = end - idx;
+      const size_t n_thr = std::min<size_t>(8u, n_items);
+      if (n_thr <= 1u || slab_sz < (16ull << 20)) {
+        for (size_t i = 0; i < n_items; ++i) copy_one(i);
+      } else {
+        std::atomic<size_t> next_i{0};
+        std::vector<std::thread> workers;
+        workers.reserve(n_thr);
+        for (size_t t = 0; t < n_thr; ++t) {
+          workers.emplace_back([&]() {
+            for (;;) {
+              const size_t i = next_i.fetch_add(1u, std::memory_order_relaxed);
+              if (i >= n_items) break;
+              copy_one(i);
+            }
+          });
+        }
+        for (auto& th : workers) th.join();
+      }
+      weight_slabs_.push_back(slab);
+      idx = end;
+    }
+
+    // YaRN inv_freq table.
+    if (!kfd_->alloc_coherent_uma(4096u, 4096u, yarn_freq_buf_, err)) return false;
+    std::memcpy(yarn_freq_buf_.cpu_ptr, yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
+
+    // SWA-128 ring pool (FP16 K & V).
+    const size_t swa_half_bytes = swa_kv_bytes_ / 2u;
+    if (!kfd_->alloc_coherent_uma(swa_half_bytes, 2ull << 20, swa_k_buf_, err)) return false;
+    if (!kfd_->alloc_coherent_uma(swa_half_bytes, 2ull << 20, swa_v_buf_, err)) return false;
+
+    // Huge shared Global Paged KV pool (FP16 / TQ8 / TQ4).
+    const size_t total_head_slots =
+        static_cast<size_t>(arch_.n_global_layers()) * static_cast<size_t>(total_global_pages_) *
+        static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(opts_.kv_page_tokens);
+    const size_t head_payload =
+        tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
+    if (!kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_k_buf_, err)) {
+      return false;
+    }
+    if (!kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_v_buf_, err)) {
+      return false;
+    }
+    if (opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+      if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_k_sc_buf_, err)) {
+        return false;
+      }
+      if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_v_sc_buf_, err)) {
+        return false;
+      }
+    }
+
+    // Page table [max_slots * max_pages_per_slot].
+    const size_t pt_bytes =
+        static_cast<size_t>(opts_.max_slots) * static_cast<size_t>(max_pages_per_slot_) * sizeof(int32_t);
+    if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, pt_bytes), 4096u, page_table_buf_, err)) {
+      return false;
+    }
+    std::fill_n(static_cast<int32_t*>(page_table_buf_.cpu_ptr),
+                static_cast<size_t>(opts_.max_slots) * static_cast<size_t>(max_pages_per_slot_),
+                -1);
+
+    // Scratch activation buffers (supports up to M_max = 2176 rows in one frame!).
+    max_decode_splits_ = 16;
+    max_decode_rows_cap_ = std::max<int32_t>(
+        256, opts_.max_slots * kHearthMaxVerifyRowsPerOwner + kHearthMaxPrefillOwners);
+    max_frame_rows_ = std::max<int32_t>(
+        kHearthMaxPurePrefillRows + 128, kHearthMaxMixedPrefillRows + max_decode_rows_cap_);
+    const size_t M = static_cast<size_t>(max_frame_rows_);
+    const size_t D = static_cast<size_t>(arch_.hidden);
+    const size_t I = static_cast<size_t>(arch_.inter);
+    const size_t Qdim = static_cast<size_t>(arch_.n_q_heads) * static_cast<size_t>(arch_.head_dim);
+    const size_t KVdim = static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.head_dim);
+
+    size_t off = 0;
+    auto carve = [&](size_t bytes, size_t& out_off) {
+      off = hearth_detail::align_up(off, 256u);
+      out_off = off;
+      off += bytes;
+    };
+    carve(M * sizeof(int32_t), sc_.tokens_off);
+    carve(M * sizeof(hearth_kernels::HearthRowMeta), sc_.row_meta_off);
+    carve(M * sizeof(hearth_kernels::HearthPrefillTile), sc_.prefill_tiles_off);
+    carve(M * sizeof(int32_t), sc_.logit_row_idx_off);
+    carve(M * D * sizeof(float), sc_.h_off);
+    carve(M * D * sizeof(float), sc_.h_norm_off);
+    carve(M * D * sizeof(uint16_t), sc_.h_norm_bf16_off);
+    carve(M * Qdim * sizeof(float), sc_.q_off);
+    carve(M * KVdim * sizeof(float), sc_.k_off);
+    carve(M * KVdim * sizeof(float), sc_.v_off);
+    carve(M * Qdim * sizeof(float), sc_.attn_o_off);
+    carve(M * Qdim * sizeof(uint16_t), sc_.attn_o_bf16_off);
+    carve(static_cast<size_t>(max_decode_rows_cap_) * arch_.n_q_heads * max_decode_splits_ * 64u * sizeof(float),
+          sc_.split_o_off);
+    carve(static_cast<size_t>(max_decode_rows_cap_) * arch_.n_q_heads * max_decode_splits_ * 2u * sizeof(float),
+          sc_.split_ml_off);
+    carve(M * static_cast<size_t>(arch_.n_experts) * sizeof(float), sc_.router_logits_off);
+    carve(M * 4u * sizeof(int32_t), sc_.topk_ids_off);
+    carve(M * 4u * sizeof(float), sc_.topk_weights_off);
+    carve((M * 4u + 128u) * sizeof(hearth_kernels::HearthMoeTicket), sc_.tickets_off);
+    carve(M * 4u * sizeof(int32_t), sc_.bucket_tok_off);
+    carve(M * 4u * sizeof(int32_t), sc_.bucket_slot_off);
+    carve(256u, sc_.num_tickets_off);
+    carve(M * 4u * I * sizeof(float), sc_.moe_mid_f32_off);
+    carve(M * 4u * I * sizeof(uint16_t), sc_.moe_mid_bf16_off);
+    carve(M * 4u * D * sizeof(float), sc_.moe_down_off);
+    carve(static_cast<size_t>(max_decode_rows_cap_) * D * sizeof(float), sc_.logit_h_off);
+    carve(static_cast<size_t>(max_decode_rows_cap_) * D * sizeof(float), sc_.logit_h_norm_off);
+    carve(static_cast<size_t>(max_decode_rows_cap_) * D * sizeof(uint16_t), sc_.logit_h_norm_bf16_off);
+
+    if (!kfd_->alloc_coherent_uma(off, 2ull << 20, scratch_buf_, err)) return false;
+
+    // Pinned coherent logits output buffer (up to 256 logit rows x 201088 vocab = ~205 MiB).
+    const size_t logit_bytes =
+        static_cast<size_t>(max_decode_rows_cap_) * static_cast<size_t>(arch_.vocab_size) * sizeof(float);
+    if (!kfd_->alloc_coherent_uma(logit_bytes, 2ull << 20, logits_buf_, err)) return false;
+
+    // Dynamic kernarg ring buffer (4 MiB holds >8000 kernel argument blocks).
+    if (!kfd_->alloc_coherent_uma(4ull << 20, 4096u, kernarg_ring_buf_, err)) return false;
+    return true;
+  }
+
+  bool forward_catalyst_aql(
+      const HearthMixedFrame& frame,
+      HearthForwardOutput& out,
+      std::string& err) {
+    const int32_t M_decode = frame.total_decode_rows();
+    const int32_t M_prefill = frame.total_prefill_rows();
+    const int32_t M_total = M_decode + M_prefill;
+    const int32_t M_logit = frame.total_logit_rows();
+    if (M_total > max_frame_rows_ || M_decode > max_decode_rows_cap_ ||
+        M_logit > max_decode_rows_cap_) {
+      err = "HearthMixedFrame exceeds allocated scratch rows";
+      return false;
+    }
+
+    // 1. Populate tokens, row_meta, prefill_tiles, and logit_row_indices in coherent scratch.
+    auto* tok_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.tokens_off);
+    auto* meta_ptr =
+        reinterpret_cast<hearth_kernels::HearthRowMeta*>(scratch_buf_.cpu_bytes() + sc_.row_meta_off);
+    auto* tile_ptr = reinterpret_cast<hearth_kernels::HearthPrefillTile*>(
+        scratch_buf_.cpu_bytes() + sc_.prefill_tiles_off);
+    auto* lidx_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.logit_row_idx_off);
+
+    int32_t r = 0;
+    int32_t l_out = 0;
+    int32_t max_dec_pos = 0;
+    for (int32_t i = 0; i < frame.decode_owners; ++i) {
+      const auto& d = frame.decode[static_cast<size_t>(i)];
+      for (int32_t j = 0; j < d.n_rows; ++j) {
+        tok_ptr[r] = d.tokens[static_cast<size_t>(j)];
+        meta_ptr[r] = {d.slot, d.first_pos + j, 0, 0};
+        max_dec_pos = std::max(max_dec_pos, d.first_pos + j);
+        if (d.emit_all_logits || j == d.n_rows - 1) lidx_ptr[l_out++] = r;
+        ++r;
+      }
+    }
+    int32_t num_prefill_tiles = 0;
+    for (int32_t i = 0; i < frame.prefill_owners; ++i) {
+      const auto& p = frame.prefill[static_cast<size_t>(i)];
+      const int32_t span_start = r;
+      for (int32_t j = 0; j < p.n_rows; ++j) {
+        tok_ptr[r] = p.tokens[static_cast<size_t>(j)];
+        meta_ptr[r] = {p.slot, p.first_pos + j, 1, 0};
+        ++r;
+      }
+      for (int32_t off = 0; off < p.n_rows; off += 64) {
+        tile_ptr[num_prefill_tiles++] = {
+            span_start + off, std::min(64, p.n_rows - off), p.slot, p.first_pos + off};
+      }
+      if (p.emit_last_logit) lidx_ptr[l_out++] = r - 1;
+    }
+
+    const int32_t glob_splits =
+        (max_dec_pos < 512) ? 1 : ((max_dec_pos < 4096) ? 4 : ((max_dec_pos < 16384) ? 8 : 16));
+
+    // Check pre-baked ring cache for pure decode frames!
+    const bool can_prebake =
+        opts_.enable_aql_rings && M_prefill == 0 && M_decode > 0 && M_decode == M_logit;
+    const uint64_t ring_key =
+        (static_cast<uint64_t>(M_decode) << 16u) | static_cast<uint64_t>(glob_splits);
+
+    std::atomic_thread_fence(std::memory_order_release);
+
+    if (can_prebake) {
+      auto it = prebaked_decode_rings_.find(ring_key);
+      if (it == prebaked_decode_rings_.end()) {
+        catalyst::PrebakedAqlSequence seq{};
+        if (!build_frame_sequence(M_decode, 0, M_logit, 0, glob_splits, /*prebaked=*/true, &seq, nullptr, err)) {
+          return false;
+        }
+        it = prebaked_decode_rings_.emplace(ring_key, std::move(seq)).first;
+      }
+      if (!kfd_->submit_prebaked(it->second, /*wait_completion=*/true, err)) return false;
+      out.ring_replayed = true;
+    } else {
+      std::vector<catalyst::AqlKernelDispatchPacket> pkts;
+      pkts.reserve(600);
+      if (!build_frame_sequence(
+              M_decode, M_prefill, M_logit, num_prefill_tiles, glob_splits,
+              /*prebaked=*/false, nullptr, &pkts, err)) {
+        return false;
+      }
+      if (!kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err)) return false;
+      out.ring_replayed = false;
+    }
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    out.logits = std::span<float>(
+        static_cast<float*>(logits_buf_.cpu_ptr),
+        static_cast<size_t>(M_logit) * static_cast<size_t>(arch_.vocab_size));
+    return true;
+  }
+
+  bool build_frame_sequence(
+      int32_t M_decode,
+      int32_t M_prefill,
+      int32_t M_logit,
+      int32_t num_prefill_tiles,
+      int32_t glob_splits,
+      bool prebaked,
+      catalyst::PrebakedAqlSequence* out_seq,
+      std::vector<catalyst::AqlKernelDispatchPacket>* out_pkts,
+      std::string& err) {
+    const int32_t M = M_decode + M_prefill;
+    const int32_t D = arch_.hidden;
+    const int32_t I = arch_.inter;
+    const int32_t Qdim = arch_.n_q_heads * arch_.head_dim;
+    const int32_t KVdim = arch_.n_kv_heads * arch_.head_dim;
+    const int32_t kv_qmode = static_cast<int32_t>(opts_.global_kv_quant);
+    const bool use_wmma_dense = (M >= 9);
+    const bool use_wmma_moe = (M >= 256);
+    const int32_t moe_tile_max = use_wmma_moe ? 64 : 8;
+    const int32_t moe_max_tickets =
+        use_wmma_moe ? std::min(M * 4, 128 + (M * 4) / 64 + 128)
+                     : std::min(M * 4, 128 + (M * 4) / 8 + 128);
+
+    uint8_t* ka_host = nullptr;
+    uint64_t ka_va = 0;
+    size_t ka_cap = 0;
+    size_t ka_off = 0;
+
+    if (prebaked) {
+      constexpr size_t kPrebakeSlab = 512u * 1024u;
+      if (!kfd_->alloc_coherent_uma(kPrebakeSlab, 4096u, out_seq->owned_kernarg_slab, err)) {
+        return false;
+      }
+      out_seq->bind_owned_slab();
+      ka_host = out_seq->slab_host_ptr;
+      ka_va = out_seq->slab_dev_va;
+      ka_cap = out_seq->slab_bytes;
+    } else {
+      ka_host = kernarg_ring_buf_.cpu_bytes();
+      ka_va = kernarg_ring_buf_.va;
+      ka_cap = kernarg_ring_buf_.size;
+    }
+
+    const auto hctx = kfd_->hidden_kernarg_context();
+    auto sc_va = [&](size_t off) -> uint64_t { return scratch_buf_.va + off; };
+
+    auto emit = [&](const catalyst::AqlKernelInfo* ki,
+                    uint32_t gx, uint32_t gy, uint32_t gz,
+                    uint16_t bx, uint16_t by, uint16_t bz,
+                    auto&& pack_fn) -> bool {
+      const size_t align = std::max<size_t>(16u, ki->kernarg_segment_align);
+      ka_off = hearth_detail::align_up(ka_off, align);
+      if (ka_off + ki->kernarg_segment_size > ka_cap) {
+        err = "Hearth kernarg slab overflow";
+        return false;
+      }
+      catalyst::KernargPacker kp(*ki, std::span<uint8_t>(ka_host + ka_off, ki->kernarg_segment_size));
+      if (!pack_fn(kp)) return false;
+      if (!kp.finalize(gx, gy, gz, bx, by, bz, err, hctx)) return false;
+
+      catalyst::AqlKernelDispatchPacket pkt{};
+      if (!kfd_->make_dispatch_packet(
+              hsaco_, *ki, ka_va + ka_off, gx, gy, gz, bx, by, bz, pkt, err)) {
+        return false;
+      }
+      if (prebaked) {
+        out_seq->dispatches.push_back({pkt, ka_off, ki->kernarg_segment_size});
+      } else {
+        out_pkts->push_back(pkt);
+      }
+      ka_off += ki->kernarg_segment_size;
+      return true;
+    };
+
+    // 1. Token embedding lookup.
+    if (!emit(k_.embed_q8, (D + 127) / 128, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(dev_token_embd_, err) &&
+                 kp.push_ptr(sc_va(sc_.tokens_off), err) &&
+                 kp.push_ptr(sc_va(sc_.h_off), err) &&
+                 kp.push<int32_t>(M, err) &&
+                 kp.push<int32_t>(D, err) &&
+                 kp.push<int32_t>(arch_.vocab_size, err);
+        })) {
+      return false;
+    }
+
+    // 2. All 36 Transformer layers.
+    for (int32_t l = 0; l < arch_.n_layers; ++l) {
+      const auto& dl = dev_layers_[static_cast<size_t>(l)];
+      const int32_t is_swa = dl.is_swa ? 1 : 0;
+
+      // 2a. Attention RMSNorm -> h_norm (F32 + BF16).
+      if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+            return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                   kp.push_ptr(dl.attn_norm, err) &&
+                   kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                   kp.push_ptr(use_wmma_dense ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
+                   kp.push<int32_t>(M, err) &&
+                   kp.push<int32_t>(D, err) &&
+                   kp.push<float>(arch_.rms_eps, err);
+          })) {
+        return false;
+      }
+
+      // 2b. QKV Projection (lean M=1 GEMV, M=2..8 weight-shared GEMV, M>=9 Wave32 WMMA).
+      if (M == 1) {
+        if (!emit(k_.qkv_gemv_m1, (Qdim + KVdim + KVdim + 3) / 4, 1, 1, 128, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_b, err) &&
+                           kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_b, err) &&
+                           kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_b, err) &&
+                           kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                           kp.push_ptr(sc_va(sc_.q_off), err) &&
+                           kp.push_ptr(sc_va(sc_.k_off), err) &&
+                           kp.push_ptr(sc_va(sc_.v_off), err) &&
+                           kp.push<int32_t>(Qdim, err) &&
+                           kp.push<int32_t>(KVdim, err) && kp.push<int32_t>(KVdim, err) &&
+                           kp.push<int32_t>(D, err);
+                  })) {
+          return false;
+        }
+      } else if (!use_wmma_dense) {
+        if (!emit(k_.qkv_gemv, (Qdim + KVdim + KVdim + 3) / 4, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_b, err) &&
+                     kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_b, err) &&
+                     kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_b, err) &&
+                     kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                     kp.push_ptr(sc_va(sc_.q_off), err) &&
+                     kp.push_ptr(sc_va(sc_.k_off), err) &&
+                     kp.push_ptr(sc_va(sc_.v_off), err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(Qdim, err) &&
+                     kp.push<int32_t>(KVdim, err) && kp.push<int32_t>(KVdim, err) &&
+                     kp.push<int32_t>(D, err);
+            })) {
+          return false;
+        }
+      } else {
+        auto launch_wmma = [&](uint64_t W, uint64_t B, uint64_t Xb, uint64_t Y,
+                               int32_t N_out, int32_t K_in, int32_t add_res) -> bool {
+          return emit(k_.q8_wmma, (N_out + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+            return kp.push_ptr(W, err) && kp.push_ptr(B, err) && kp.push_ptr(Xb, err) &&
+                   kp.push_ptr(Y, err) && kp.push<int32_t>(M, err) &&
+                   kp.push<int32_t>(N_out, err) && kp.push<int32_t>(K_in, err) &&
+                   kp.push<int32_t>(add_res, err);
+          });
+        };
+        if (!launch_wmma(dl.q_w, dl.q_b, sc_va(sc_.h_norm_bf16_off), sc_va(sc_.q_off), Qdim, D, 0) ||
+            !launch_wmma(dl.k_w, dl.k_b, sc_va(sc_.h_norm_bf16_off), sc_va(sc_.k_off), KVdim, D, 0) ||
+            !launch_wmma(dl.v_w, dl.v_b, sc_va(sc_.h_norm_bf16_off), sc_va(sc_.v_off), KVdim, D, 0)) {
+          return false;
+        }
+      }
+
+      // 2c. NeoX YaRN RoPE + Q-FWHT + SWA/Global KV Scatter.
+      if (!emit(k_.rope_scatter, M, arch_.n_q_heads + arch_.n_kv_heads, 1, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+            return kp.push_ptr(sc_va(sc_.q_off), err) &&
+                   kp.push_ptr(sc_va(sc_.k_off), err) &&
+                   kp.push_ptr(sc_va(sc_.v_off), err) &&
+                   kp.push_ptr(yarn_freq_buf_.va, err) &&
+                   kp.push_ptr(sc_va(sc_.row_meta_off), err) &&
+                   kp.push_ptr(page_table_buf_.va, err) &&
+                   kp.push_ptr(swa_k_buf_.va, err) &&
+                   kp.push_ptr(swa_v_buf_.va, err) &&
+                   kp.push_ptr(glob_k_buf_.va, err) &&
+                   kp.push_ptr(glob_v_buf_.va, err) &&
+                   kp.push_ptr(glob_k_sc_buf_.va, err) &&
+                   kp.push_ptr(glob_v_sc_buf_.va, err) &&
+                   kp.push<int32_t>(M, err) &&
+                   kp.push<int32_t>(arch_.n_q_heads, err) &&
+                   kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                   kp.push<int32_t>(is_swa, err) &&
+                   kp.push<int32_t>(dl.pool_idx, err) &&
+                   kp.push<int32_t>(opts_.max_slots, err) &&
+                   kp.push<int32_t>(arch_.swa_ring, err) &&
+                   kp.push<int32_t>(max_pages_per_slot_, err) &&
+                   kp.push<int32_t>(static_cast<int32_t>(total_global_pages_), err) &&
+                   kp.push<int32_t>(opts_.kv_page_tokens, err) &&
+                   kp.push<int32_t>(kv_qmode, err) &&
+                   kp.push<float>(yarn_mscale_, err);
+          })) {
+        return false;
+      }
+
+      // 2d. Decode / Ragged Verify Split-KV + Reduce (Attention Sinks + Fused inv_fwht64).
+      if (M_decode > 0) {
+        const int32_t n_splits = dl.is_swa ? 1 : glob_splits;
+        if (!emit(k_.attn_dec_split, arch_.n_q_heads, M_decode, n_splits, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.q_off), err) &&
+                     kp.push_ptr(sc_va(sc_.row_meta_off), err) &&
+                     kp.push_ptr(page_table_buf_.va, err) &&
+                     kp.push_ptr(swa_k_buf_.va, err) &&
+                     kp.push_ptr(swa_v_buf_.va, err) &&
+                     kp.push_ptr(glob_k_buf_.va, err) &&
+                     kp.push_ptr(glob_v_buf_.va, err) &&
+                     kp.push_ptr(glob_k_sc_buf_.va, err) &&
+                     kp.push_ptr(glob_v_sc_buf_.va, err) &&
+                     kp.push_ptr(sc_va(sc_.split_o_off), err) &&
+                     kp.push_ptr(sc_va(sc_.split_ml_off), err) &&
+                     kp.push<int32_t>(M_decode, err) &&
+                     kp.push<int32_t>(arch_.n_q_heads, err) &&
+                     kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                     kp.push<int32_t>(is_swa, err) &&
+                     kp.push<int32_t>(dl.pool_idx, err) &&
+                     kp.push<int32_t>(opts_.max_slots, err) &&
+                     kp.push<int32_t>(arch_.sliding_window, err) &&
+                     kp.push<int32_t>(arch_.swa_ring, err) &&
+                     kp.push<int32_t>(max_pages_per_slot_, err) &&
+                     kp.push<int32_t>(static_cast<int32_t>(total_global_pages_), err) &&
+                     kp.push<int32_t>(opts_.kv_page_tokens, err) &&
+                     kp.push<int32_t>(kv_qmode, err) &&
+                     kp.push<int32_t>(n_splits, err);
+            })) {
+          return false;
+        }
+        const int32_t apply_inv = (!dl.is_swa && kv_qmode != 0) ? 1 : 0;
+        if (!emit(k_.attn_dec_red, arch_.n_q_heads, M_decode, 1, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.split_o_off), err) &&
+                     kp.push_ptr(sc_va(sc_.split_ml_off), err) &&
+                     kp.push_ptr(dl.sinks, err) &&
+                     kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
+                     kp.push_ptr(use_wmma_dense ? sc_va(sc_.attn_o_bf16_off) : 0ull, err) &&
+                     kp.push<int32_t>(M_decode, err) &&
+                     kp.push<int32_t>(arch_.n_q_heads, err) &&
+                     kp.push<int32_t>(n_splits, err) &&
+                     kp.push<int32_t>(apply_inv, err);
+            })) {
+          return false;
+        }
+      }
+
+      // 2e. Prefill Wave32 BF16 WMMA FlashAttn-2 (64-row tiles, Attention Sinks, Fused inv_fwht64).
+      if (num_prefill_tiles > 0) {
+        if (!emit(k_.attn_prefill, num_prefill_tiles, arch_.n_q_heads, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.q_off), err) &&
+                     kp.push_ptr(sc_va(sc_.prefill_tiles_off), err) &&
+                     kp.push_ptr(page_table_buf_.va, err) &&
+                     kp.push_ptr(swa_k_buf_.va, err) &&
+                     kp.push_ptr(swa_v_buf_.va, err) &&
+                     kp.push_ptr(glob_k_buf_.va, err) &&
+                     kp.push_ptr(glob_v_buf_.va, err) &&
+                     kp.push_ptr(glob_k_sc_buf_.va, err) &&
+                     kp.push_ptr(glob_v_sc_buf_.va, err) &&
+                     kp.push_ptr(dl.sinks, err) &&
+                     kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
+                     kp.push_ptr(use_wmma_dense ? sc_va(sc_.attn_o_bf16_off) : 0ull, err) &&
+                     kp.push<int32_t>(num_prefill_tiles, err) &&
+                     kp.push<int32_t>(arch_.n_q_heads, err) &&
+                     kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                     kp.push<int32_t>(is_swa, err) &&
+                     kp.push<int32_t>(dl.pool_idx, err) &&
+                     kp.push<int32_t>(opts_.max_slots, err) &&
+                     kp.push<int32_t>(arch_.sliding_window, err) &&
+                     kp.push<int32_t>(arch_.swa_ring, err) &&
+                     kp.push<int32_t>(max_pages_per_slot_, err) &&
+                     kp.push<int32_t>(static_cast<int32_t>(total_global_pages_), err) &&
+                     kp.push<int32_t>(opts_.kv_page_tokens, err) &&
+                     kp.push<int32_t>(kv_qmode, err);
+            })) {
+          return false;
+        }
+      }
+
+      // 2f. O-Projection + Residual Add into h (Q8_0 or F32->BF16 Magic Loom layers, 2 rows/wave).
+      if (M == 1) {
+        const auto* okern = dl.o_is_f32 ? k_.bf16_gemv_m1 : k_.q8_gemv_m1;
+        if (!emit(okern, (D + 7) / 8, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_b, err) &&
+                     kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
+                     kp.push_ptr(sc_va(sc_.h_off), err) &&
+                     kp.push<int32_t>(D, err) && kp.push<int32_t>(Qdim, err) &&
+                     kp.push<int32_t>(1, err);
+            })) {
+          return false;
+        }
+      } else if (!use_wmma_dense) {
+        const auto* okern = dl.o_is_f32 ? k_.bf16_gemv : k_.q8_gemv;
+        if (!emit(okern, (D + 7) / 8, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_b, err) &&
+                     kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
+                     kp.push_ptr(sc_va(sc_.h_off), err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                     kp.push<int32_t>(Qdim, err) && kp.push<int32_t>(1, err);
+            })) {
+          return false;
+        }
+      } else {
+        const auto* okern = dl.o_is_f32 ? k_.bf16_wmma : k_.q8_wmma;
+        if (!emit(okern, (D + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_b, err) &&
+                     kp.push_ptr(sc_va(sc_.attn_o_bf16_off), err) &&
+                     kp.push_ptr(sc_va(sc_.h_off), err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                     kp.push<int32_t>(Qdim, err) && kp.push<int32_t>(1, err);
+            })) {
+          return false;
+        }
+      }
+
+      // 2g. Post-Attention RMSNorm -> h_norm (F32 + BF16).
+      if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+            return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                   kp.push_ptr(dl.post_attn_norm, err) &&
+                   kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                   kp.push_ptr(use_wmma_moe ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
+                   kp.push<int32_t>(M, err) &&
+                   kp.push<int32_t>(D, err) &&
+                   kp.push<float>(arch_.rms_eps, err);
+          })) {
+        return false;
+      }
+
+      // 2h. F32 Router + Top-4 Softmax (multi-CU parallel GEMV at M<=8, fused at M>8).
+      if (M <= 8) {
+        if (!emit(k_.router_gemv, (arch_.n_experts + 3) / 4, M, 1, 128, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                           kp.push_ptr(dl.router_w, err) &&
+                           kp.push_ptr(dl.router_b, err) &&
+                           kp.push_ptr(sc_va(sc_.router_logits_off), err) &&
+                           kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(arch_.n_experts, err);
+                  }) ||
+            !emit(k_.router_soft, M, 1, 1, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.router_logits_off), err) &&
+                     kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                     kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_experts, err);
+            })) {
+          return false;
+        }
+      } else {
+        if (!emit(k_.router_top4, M, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                     kp.push_ptr(dl.router_w, err) &&
+                     kp.push_ptr(dl.router_b, err) &&
+                     kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                     kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                     kp.push<int32_t>(arch_.n_experts, err);
+            })) {
+          return false;
+        }
+      }
+
+      // 2i-2j. Grouped SOA MXFP4 MoE W13 (SwiGLU) + W2 (Down + Bias) via sPair[256] + fdot2.
+      // For M==1: skip bucket builder entirely and dispatch ultra-lean M=1 SOA kernels directly!
+      if (M == 1) {
+        if (!emit(k_.moe_w13_m1, (I + 3) / 4, 4, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(dl.gate_qs, err) && kp.push_ptr(dl.gate_sc, err) &&
+                     kp.push_ptr(dl.gate_b, err) &&
+                     kp.push_ptr(dl.up_qs, err) && kp.push_ptr(dl.up_sc, err) &&
+                     kp.push_ptr(dl.up_b, err) &&
+                     kp.push<uint64_t>(dl.gate_qs_stride, err) &&
+                     kp.push<uint64_t>(dl.gate_sc_stride, err) &&
+                     kp.push<int32_t>(dl.gate_sc_row_stride, err) &&
+                     kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                     kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                     kp.push_ptr(sc_va(sc_.moe_mid_f32_off), err) &&
+                     kp.push<int32_t>(D, err) && kp.push<int32_t>(I, err) &&
+                     kp.push<float>(arch_.swiglu_alpha, err) &&
+                     kp.push<float>(arch_.swiglu_limit, err);
+            })) {
+          return false;
+        }
+        if (!emit(k_.moe_w2_m1, (D + 7) / 8, 4, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(dl.down_qs, err) && kp.push_ptr(dl.down_sc, err) &&
+                     kp.push_ptr(dl.down_b, err) &&
+                     kp.push<uint64_t>(dl.down_qs_stride, err) &&
+                     kp.push<uint64_t>(dl.down_sc_stride, err) &&
+                     kp.push<int32_t>(dl.down_sc_row_stride, err) &&
+                     kp.push_ptr(sc_va(sc_.moe_mid_f32_off), err) &&
+                     kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                     kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
+                     kp.push<int32_t>(I, err) && kp.push<int32_t>(D, err);
+            })) {
+          return false;
+        }
+      } else {
+        if (!emit(k_.bucket_build, 1, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                     kp.push_ptr(sc_va(sc_.tickets_off), err) &&
+                     kp.push_ptr(sc_va(sc_.bucket_tok_off), err) &&
+                     kp.push_ptr(sc_va(sc_.bucket_slot_off), err) &&
+                     kp.push_ptr(sc_va(sc_.num_tickets_off), err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_experts, err) &&
+                     kp.push<int32_t>(moe_tile_max, err);
+            })) {
+          return false;
+        }
+
+        if (!use_wmma_moe) {
+          if (!emit(k_.moe_w13_gemv, (I + 3) / 4, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+                return kp.push_ptr(dl.gate_qs, err) && kp.push_ptr(dl.gate_sc, err) &&
+                       kp.push_ptr(dl.gate_b, err) &&
+                       kp.push_ptr(dl.up_qs, err) && kp.push_ptr(dl.up_sc, err) &&
+                       kp.push_ptr(dl.up_b, err) &&
+                       kp.push<uint64_t>(dl.gate_qs_stride, err) &&
+                       kp.push<uint64_t>(dl.gate_sc_stride, err) &&
+                       kp.push<int32_t>(dl.gate_sc_row_stride, err) &&
+                       kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                       kp.push_ptr(sc_va(sc_.tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.num_tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.bucket_tok_off), err) &&
+                       kp.push_ptr(sc_va(sc_.bucket_slot_off), err) &&
+                       kp.push_ptr(sc_va(sc_.moe_mid_f32_off), err) &&
+                       kp.push<int32_t>(D, err) && kp.push<int32_t>(I, err) &&
+                       kp.push<float>(arch_.swiglu_alpha, err) &&
+                       kp.push<float>(arch_.swiglu_limit, err);
+              })) {
+            return false;
+          }
+          if (!emit(k_.moe_w2_gemv, (D + 7) / 8, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+                return kp.push_ptr(dl.down_qs, err) && kp.push_ptr(dl.down_sc, err) &&
+                       kp.push_ptr(dl.down_b, err) &&
+                       kp.push<uint64_t>(dl.down_qs_stride, err) &&
+                       kp.push<uint64_t>(dl.down_sc_stride, err) &&
+                       kp.push<int32_t>(dl.down_sc_row_stride, err) &&
+                       kp.push_ptr(sc_va(sc_.moe_mid_f32_off), err) &&
+                       kp.push_ptr(sc_va(sc_.tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.num_tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.bucket_slot_off), err) &&
+                       kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
+                       kp.push<int32_t>(I, err) && kp.push<int32_t>(D, err);
+              })) {
+            return false;
+          }
+        } else {
+          if (!emit(k_.moe_w13_wmma, (I + 63) / 64, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+                return kp.push_ptr(dl.gate_qs, err) && kp.push_ptr(dl.gate_sc, err) &&
+                       kp.push_ptr(dl.gate_b, err) &&
+                       kp.push_ptr(dl.up_qs, err) && kp.push_ptr(dl.up_sc, err) &&
+                       kp.push_ptr(dl.up_b, err) &&
+                       kp.push<uint64_t>(dl.gate_qs_stride, err) &&
+                       kp.push<uint64_t>(dl.gate_sc_stride, err) &&
+                       kp.push<int32_t>(dl.gate_sc_row_stride, err) &&
+                       kp.push_ptr(sc_va(sc_.h_norm_bf16_off), err) &&
+                       kp.push_ptr(sc_va(sc_.tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.num_tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.bucket_tok_off), err) &&
+                       kp.push_ptr(sc_va(sc_.bucket_slot_off), err) &&
+                       kp.push_ptr(sc_va(sc_.moe_mid_bf16_off), err) &&
+                       kp.push<int32_t>(D, err) && kp.push<int32_t>(I, err) &&
+                       kp.push<float>(arch_.swiglu_alpha, err) &&
+                       kp.push<float>(arch_.swiglu_limit, err);
+              })) {
+            return false;
+          }
+          if (!emit(k_.moe_w2_wmma, (D + 63) / 64, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+                return kp.push_ptr(dl.down_qs, err) && kp.push_ptr(dl.down_sc, err) &&
+                       kp.push_ptr(dl.down_b, err) &&
+                       kp.push<uint64_t>(dl.down_qs_stride, err) &&
+                       kp.push<uint64_t>(dl.down_sc_stride, err) &&
+                       kp.push<int32_t>(dl.down_sc_row_stride, err) &&
+                       kp.push_ptr(sc_va(sc_.moe_mid_bf16_off), err) &&
+                       kp.push_ptr(sc_va(sc_.tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.num_tickets_off), err) &&
+                       kp.push_ptr(sc_va(sc_.bucket_slot_off), err) &&
+                       kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
+                       kp.push<int32_t>(I, err) && kp.push<int32_t>(D, err);
+              })) {
+            return false;
+          }
+        }
+      }
+
+      // 2k. Weighted Top-4 MoE Residual Scatter-Add.
+      if (!emit(k_.moe_reduce, (D + 127) / 128, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+            return kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
+                   kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
+                   kp.push_ptr(sc_va(sc_.h_off), err) &&
+                   kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err);
+          })) {
+        return false;
+      }
+    }
+
+    // 3. Gather requested logit rows + Final RMSNorm + Q8_0 Unembed.
+    if (M_logit > 0) {
+      uint64_t final_in_va = sc_va(sc_.h_off);
+      if (M_logit != M || M_prefill > 0) {
+        if (!emit(k_.gather_rows, (D + 127) / 128, M_logit, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                     kp.push_ptr(sc_va(sc_.logit_row_idx_off), err) &&
+                     kp.push_ptr(sc_va(sc_.logit_h_off), err) &&
+                     kp.push<int32_t>(M_logit, err) && kp.push<int32_t>(D, err);
+            })) {
+          return false;
+        }
+        final_in_va = sc_va(sc_.logit_h_off);
+      }
+
+      const bool use_wmma_unembed = (M_logit >= 9);
+      if (!emit(k_.rmsnorm, M_logit, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+            return kp.push_ptr(final_in_va, err) &&
+                   kp.push_ptr(dev_output_norm_, err) &&
+                   kp.push_ptr(sc_va(sc_.logit_h_norm_off), err) &&
+                   kp.push_ptr(use_wmma_unembed ? sc_va(sc_.logit_h_norm_bf16_off) : 0ull, err) &&
+                   kp.push<int32_t>(M_logit, err) && kp.push<int32_t>(D, err) &&
+                   kp.push<float>(arch_.rms_eps, err);
+          })) {
+        return false;
+      }
+
+      if (M_logit == 1) {
+        if (!emit(k_.q8_gemv_m1, (arch_.vocab_size + 7) / 8, 1, 1, 128, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(dev_output_weight_, err) &&
+                           kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(sc_va(sc_.logit_h_norm_off), err) &&
+                           kp.push_ptr(logits_buf_.va, err) &&
+                           kp.push<int32_t>(arch_.vocab_size, err) &&
+                           kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(0, err);
+                  })) {
+          return false;
+        }
+      } else if (!use_wmma_unembed) {
+        if (!emit(k_.q8_gemv, (arch_.vocab_size + 7) / 8, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(dev_output_weight_, err) &&
+                     kp.push_ptr(0ull, err) &&
+                     kp.push_ptr(sc_va(sc_.logit_h_norm_off), err) &&
+                     kp.push_ptr(logits_buf_.va, err) &&
+                     kp.push<int32_t>(M_logit, err) &&
+                     kp.push<int32_t>(arch_.vocab_size, err) &&
+                     kp.push<int32_t>(D, err) &&
+                     kp.push<int32_t>(0, err);
+            })) {
+          return false;
+        }
+      } else {
+        if (!emit(k_.q8_wmma, (arch_.vocab_size + 63) / 64, (M_logit + 63) / 64, 1, 128, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(dev_output_weight_, err) &&
+                           kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(sc_va(sc_.logit_h_norm_bf16_off), err) &&
+                           kp.push_ptr(logits_buf_.va, err) &&
+                           kp.push<int32_t>(M_logit, err) &&
+                           kp.push<int32_t>(arch_.vocab_size, err) &&
+                           kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(0, err);
+                  })) {
+          return false;
+        }
+      }
+    }
+
+    if (prebaked) {
+      if (!out_seq->finalize_fence_scopes(0ull, err)) return false;
+    }
+    return true;
+  }
+
+  struct ScratchLayout {
+    size_t tokens_off = 0, row_meta_off = 0, prefill_tiles_off = 0, logit_row_idx_off = 0;
+    size_t h_off = 0, h_norm_off = 0, h_norm_bf16_off = 0;
+    size_t q_off = 0, k_off = 0, v_off = 0;
+    size_t attn_o_off = 0, attn_o_bf16_off = 0;
+    size_t split_o_off = 0, split_ml_off = 0, router_logits_off = 0;
+    size_t topk_ids_off = 0, topk_weights_off = 0;
+    size_t tickets_off = 0, bucket_tok_off = 0, bucket_slot_off = 0, num_tickets_off = 0;
+    size_t moe_mid_f32_off = 0, moe_mid_bf16_off = 0, moe_down_off = 0;
+    size_t logit_h_off = 0, logit_h_norm_off = 0, logit_h_norm_bf16_off = 0;
+  };
+
+  std::unique_ptr<catalyst::KfdRuntime> kfd_;
+  catalyst::HsacoModule hsaco_{};
+  KernelSet k_{};
+  std::vector<catalyst::KfdBuffer> weight_slabs_;
+  uint64_t dev_token_embd_ = 0, dev_output_norm_ = 0, dev_output_weight_ = 0;
+  std::vector<DevLayerPtrs> dev_layers_;
+  catalyst::KfdBuffer yarn_freq_buf_{};
+  catalyst::KfdBuffer swa_k_buf_{}, swa_v_buf_{};
+  catalyst::KfdBuffer glob_k_buf_{}, glob_v_buf_{}, glob_k_sc_buf_{}, glob_v_sc_buf_{};
+  catalyst::KfdBuffer page_table_buf_{};
+  catalyst::KfdBuffer scratch_buf_{};
+  catalyst::KfdBuffer kernarg_ring_buf_{};
+  catalyst::KfdBuffer logits_buf_{};
+  ScratchLayout sc_{};
+  int32_t max_frame_rows_ = 0;
+  int32_t max_decode_splits_ = 16;
+  int32_t max_decode_rows_cap_ = 256;
+  std::unordered_map<uint64_t, catalyst::PrebakedAqlSequence> prebaked_decode_rings_;
+#endif
+
+  // =========================================================================
+  // Host C++20 Reference Path (Exact Math Mirror for Host ASan+UBSan Tests)
+  // =========================================================================
+
+  void alloc_host_pools() {
+    const size_t swa_elems =
+        static_cast<size_t>(arch_.n_swa_layers()) * static_cast<size_t>(opts_.max_slots) *
+        static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.swa_ring) * 64u;
+    host_swa_k_.assign(swa_elems, 0u);
+    host_swa_v_.assign(swa_elems, 0u);
+
+    const size_t glob_slots =
+        static_cast<size_t>(arch_.n_global_layers()) * static_cast<size_t>(total_global_pages_) *
+        static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(opts_.kv_page_tokens);
+    const size_t head_payload =
+        tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
+    host_glob_k_.assign(glob_slots * head_payload, 0u);
+    host_glob_v_.assign(glob_slots * head_payload, 0u);
+    if (opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+      host_glob_k_sc_.assign(glob_slots, 0u);
+      host_glob_v_sc_.assign(glob_slots, 0u);
+    }
+    host_page_table_.assign(
+        static_cast<size_t>(opts_.max_slots) * static_cast<size_t>(max_pages_per_slot_), -1);
+  }
+
+  bool forward_host_reference(
+      const HearthMixedFrame& frame,
+      HearthForwardOutput& out,
+      std::string& err) {
+    (void)err;
+    const int32_t M = frame.total_rows();
+    const int32_t D = arch_.hidden;
+    const int32_t I = arch_.inter;
+    const int32_t H = arch_.n_q_heads;
+    const int32_t KV = arch_.n_kv_heads;
+    const int32_t Qdim = H * 64;
+    const int32_t KVdim = KV * 64;
+
+    std::vector<int32_t> tokens;
+    std::vector<hearth_kernels::HearthRowMeta> metas;
+    std::vector<int32_t> logit_rows;
+    tokens.reserve(static_cast<size_t>(M));
+    metas.reserve(static_cast<size_t>(M));
+    for (int32_t i = 0; i < frame.decode_owners; ++i) {
+      const auto& d = frame.decode[static_cast<size_t>(i)];
+      for (int32_t j = 0; j < d.n_rows; ++j) {
+        if (d.emit_all_logits || j == d.n_rows - 1) logit_rows.push_back(static_cast<int32_t>(tokens.size()));
+        tokens.push_back(d.tokens[static_cast<size_t>(j)]);
+        metas.push_back({d.slot, d.first_pos + j, 0, 0});
+      }
+    }
+    for (int32_t i = 0; i < frame.prefill_owners; ++i) {
+      const auto& p = frame.prefill[static_cast<size_t>(i)];
+      for (int32_t j = 0; j < p.n_rows; ++j) {
+        tokens.push_back(p.tokens[static_cast<size_t>(j)]);
+        metas.push_back({p.slot, p.first_pos + j, 1, 0});
+      }
+      if (p.emit_last_logit) logit_rows.push_back(static_cast<int32_t>(tokens.size()) - 1);
+    }
+
+    auto q8_matvec = [](const uint8_t* W, const float* bias, const float* X, float* Y,
+                        int32_t M_rows, int32_t N_out, int32_t K_in, bool add_res) {
+      const size_t nblk = static_cast<size_t>(K_in) / 32u;
+      const size_t rbytes = nblk * 34u;
+      for (int32_t m = 0; m < M_rows; ++m) {
+        const float* xr = X + static_cast<size_t>(m) * K_in;
+        float* yr = Y + static_cast<size_t>(m) * N_out;
+        for (int32_t n = 0; n < N_out; ++n) {
+          const uint8_t* wr = W + static_cast<size_t>(n) * rbytes;
+          float acc = bias ? bias[n] : 0.0f;
+          for (size_t b = 0; b < nblk; ++b) {
+            const uint8_t* blk = wr + b * 34u;
+            const float d = quant::f16_to_f32(quant::load_le16(blk));
+            const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
+            float bs = 0.0f;
+            for (size_t i = 0; i < 32u; ++i) bs += static_cast<float>(qs[i]) * xr[b * 32u + i];
+            acc += d * bs;
+          }
+          yr[n] = add_res ? (yr[n] + acc) : acc;
+        }
+      }
+    };
+
+    auto rmsnorm = [&](const float* x, const float* w, float* y, int32_t M_rows) {
+      for (int32_t m = 0; m < M_rows; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * D;
+        float* yr = y + static_cast<size_t>(m) * D;
+        float ss = 0.0f;
+        for (int32_t c = 0; c < D; ++c) ss += xr[c] * xr[c];
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(D) + arch_.rms_eps);
+        for (int32_t c = 0; c < D; ++c) yr[c] = xr[c] * inv * w[c];
+      }
+    };
+
+    std::vector<float> h(static_cast<size_t>(M) * D, 0.0f);
+    {
+      const size_t rbytes = static_cast<size_t>(D / 32) * 34u;
+      for (int32_t m = 0; m < M; ++m) {
+        const int32_t tok = std::clamp(tokens[static_cast<size_t>(m)], 0, arch_.vocab_size - 1);
+        const uint8_t* row = host_weights_.token_embd.data + static_cast<size_t>(tok) * rbytes;
+        for (int32_t b = 0; b < D / 32; ++b) {
+          const uint8_t* blk = row + static_cast<size_t>(b) * 34u;
+          const float d = quant::f16_to_f32(quant::load_le16(blk));
+          for (int32_t j = 0; j < 32; ++j) {
+            h[static_cast<size_t>(m) * D + b * 32 + j] =
+                d * static_cast<float>(static_cast<int8_t>(blk[2 + j]));
+          }
+        }
+      }
+    }
+
+    std::vector<float> hn(static_cast<size_t>(M) * D);
+    std::vector<float> q(static_cast<size_t>(M) * Qdim);
+    std::vector<float> k(static_cast<size_t>(M) * KVdim);
+    std::vector<float> v(static_cast<size_t>(M) * KVdim);
+    std::vector<float> attn_o(static_cast<size_t>(M) * Qdim);
+
+    int32_t swa_i = 0, glob_i = 0;
+    for (int32_t l = 0; l < arch_.n_layers; ++l) {
+      const auto& lw = host_weights_.layers[static_cast<size_t>(l)];
+      const int32_t pool_idx = lw.is_swa ? (swa_i++) : (glob_i++);
+      rmsnorm(h.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
+      q8_matvec(lw.attn_q_weight.data, reinterpret_cast<const float*>(lw.attn_q_bias.data), hn.data(), q.data(), M, Qdim, D, false);
+      q8_matvec(lw.attn_k_weight.data, reinterpret_cast<const float*>(lw.attn_k_bias.data), hn.data(), k.data(), M, KVdim, D, false);
+      q8_matvec(lw.attn_v_weight.data, reinterpret_cast<const float*>(lw.attn_v_bias.data), hn.data(), v.data(), M, KVdim, D, false);
+
+      // YaRN RoPE + KV scatter.
+      for (int32_t m = 0; m < M; ++m) {
+        const auto rm = metas[static_cast<size_t>(m)];
+        for (int32_t qh = 0; qh < H; ++qh) {
+          float* qp = q.data() + (static_cast<size_t>(m) * H + qh) * 64u;
+          for (int32_t i = 0; i < 32; ++i) {
+            const float ang = static_cast<float>(rm.pos) * yarn_inv_freq_[static_cast<size_t>(i)];
+            const float cs = std::cos(ang) * yarn_mscale_;
+            const float sn = std::sin(ang) * yarn_mscale_;
+            const float x0 = qp[i], x1 = qp[i + 32];
+            qp[i] = x0 * cs - x1 * sn;
+            qp[i + 32] = x0 * sn + x1 * cs;
+          }
+          if (!lw.is_swa && opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+            tq_kv::fwht64_host(qp, false);
+          }
+        }
+        for (int32_t kvh = 0; kvh < KV; ++kvh) {
+          float kh[64], vh[64];
+          std::memcpy(kh, k.data() + (static_cast<size_t>(m) * KV + kvh) * 64u, sizeof(kh));
+          std::memcpy(vh, v.data() + (static_cast<size_t>(m) * KV + kvh) * 64u, sizeof(vh));
+          for (int32_t i = 0; i < 32; ++i) {
+            const float ang = static_cast<float>(rm.pos) * yarn_inv_freq_[static_cast<size_t>(i)];
+            const float cs = std::cos(ang) * yarn_mscale_;
+            const float sn = std::sin(ang) * yarn_mscale_;
+            const float x0 = kh[i], x1 = kh[i + 32];
+            kh[i] = x0 * cs - x1 * sn;
+            kh[i + 32] = x0 * sn + x1 * cs;
+          }
+          if (lw.is_swa) {
+            const int32_t rp = rm.pos % arch_.swa_ring;
+            const size_t base =
+                (((static_cast<size_t>(pool_idx) * opts_.max_slots + rm.slot) * KV + kvh) *
+                     arch_.swa_ring +
+                 rp) *
+                64u;
+            for (int32_t d = 0; d < 64; ++d) {
+              host_swa_k_[base + d] = quant::f32_to_f16(kh[d]);
+              host_swa_v_[base + d] = quant::f32_to_f16(vh[d]);
+            }
+          } else {
+            const int32_t lp = rm.pos / opts_.kv_page_tokens;
+            const int32_t ip = rm.pos - lp * opts_.kv_page_tokens;
+            const int32_t pp = host_page_table_[static_cast<size_t>(rm.slot) * max_pages_per_slot_ + lp];
+            const size_t hs =
+                ((static_cast<size_t>(pool_idx) * total_global_pages_ + pp) * KV + kvh) *
+                    opts_.kv_page_tokens +
+                ip;
+            if (opts_.global_kv_quant == tq_kv::VellumKvQuantMode::FP16) {
+              auto* kd = reinterpret_cast<uint16_t*>(host_glob_k_.data() + hs * 128u);
+              auto* vd = reinterpret_cast<uint16_t*>(host_glob_v_.data() + hs * 128u);
+              for (int32_t d = 0; d < 64; ++d) {
+                kd[d] = quant::f32_to_f16(kh[d]);
+                vd[d] = quant::f32_to_f16(vh[d]);
+              }
+            } else if (opts_.global_kv_quant == tq_kv::VellumKvQuantMode::TQ8) {
+              tq_kv::tq8_quantize_64_host(
+                  kh, reinterpret_cast<int8_t*>(host_glob_k_.data() + hs * 64u), &host_glob_k_sc_[hs]);
+              tq_kv::tq8_quantize_64_host(
+                  vh, reinterpret_cast<int8_t*>(host_glob_v_.data() + hs * 64u), &host_glob_v_sc_[hs]);
+            } else {
+              tq_kv::tq4_quantize_64_host(kh, true, host_glob_k_.data() + hs * 32u, &host_glob_k_sc_[hs]);
+              tq_kv::tq4_quantize_64_host(vh, false, host_glob_v_.data() + hs * 32u, &host_glob_v_sc_[hs]);
+            }
+          }
+        }
+      }
+
+      // Attention with Attention Sinks & GQA 8:1.
+      const float* sinks = reinterpret_cast<const float*>(lw.attn_sinks.data);
+      const int32_t gqa = H / KV;
+      for (int32_t m = 0; m < M; ++m) {
+        const auto rm = metas[static_cast<size_t>(m)];
+        const int32_t t_end = rm.pos + 1;
+        const int32_t t_start = lw.is_swa ? std::max(0, t_end - arch_.sliding_window) : 0;
+        for (int32_t qh = 0; qh < H; ++qh) {
+          const int32_t kvh = qh / gqa;
+          const float* qp = q.data() + (static_cast<size_t>(m) * H + qh) * 64u;
+          float mx = sinks[qh];
+          float den = 1.0f;
+          float acc[64] = {};
+          for (int32_t t = t_start; t < t_end; ++t) {
+            float kh[64], vh[64];
+            if (lw.is_swa) {
+              const int32_t rp = t % arch_.swa_ring;
+              const size_t base =
+                  (((static_cast<size_t>(pool_idx) * opts_.max_slots + rm.slot) * KV + kvh) *
+                       arch_.swa_ring +
+                   rp) *
+                  64u;
+              for (int32_t d = 0; d < 64; ++d) {
+                kh[d] = quant::f16_to_f32(host_swa_k_[base + d]);
+                vh[d] = quant::f16_to_f32(host_swa_v_[base + d]);
+              }
+            } else {
+              const int32_t lp = t / opts_.kv_page_tokens;
+              const int32_t ip = t - lp * opts_.kv_page_tokens;
+              const int32_t pp = host_page_table_[static_cast<size_t>(rm.slot) * max_pages_per_slot_ + lp];
+              const size_t hs =
+                  ((static_cast<size_t>(pool_idx) * total_global_pages_ + pp) * KV + kvh) *
+                      opts_.kv_page_tokens +
+                  ip;
+              if (opts_.global_kv_quant == tq_kv::VellumKvQuantMode::FP16) {
+                const auto* kd = reinterpret_cast<const uint16_t*>(host_glob_k_.data() + hs * 128u);
+                const auto* vd = reinterpret_cast<const uint16_t*>(host_glob_v_.data() + hs * 128u);
+                for (int32_t d = 0; d < 64; ++d) {
+                  kh[d] = quant::f16_to_f32(kd[d]);
+                  vh[d] = quant::f16_to_f32(vd[d]);
+                }
+              } else if (opts_.global_kv_quant == tq_kv::VellumKvQuantMode::TQ8) {
+                tq_kv::tq8_dequantize_64_host(
+                    reinterpret_cast<const int8_t*>(host_glob_k_.data() + hs * 64u),
+                    host_glob_k_sc_[hs], kh);
+                tq_kv::tq8_dequantize_64_host(
+                    reinterpret_cast<const int8_t*>(host_glob_v_.data() + hs * 64u),
+                    host_glob_v_sc_[hs], vh);
+              } else {
+                tq_kv::tq4_dequantize_64_host(host_glob_k_.data() + hs * 32u, host_glob_k_sc_[hs], kh);
+                tq_kv::tq4_dequantize_64_host(host_glob_v_.data() + hs * 32u, host_glob_v_sc_[hs], vh);
+              }
+            }
+            float dot = 0.0f;
+            for (int32_t d = 0; d < 64; ++d) dot += qp[d] * kh[d];
+            dot *= 0.125f;
+            const float new_mx = std::max(mx, dot);
+            const float a = std::exp(mx - new_mx);
+            const float p = std::exp(dot - new_mx);
+            for (int32_t d = 0; d < 64; ++d) acc[d] = acc[d] * a + p * vh[d];
+            den = den * a + p;
+            mx = new_mx;
+          }
+          for (int32_t d = 0; d < 64; ++d) acc[d] /= den;
+          if (!lw.is_swa && opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+            tq_kv::fwht64_host(acc, true);
+          }
+          std::memcpy(attn_o.data() + (static_cast<size_t>(m) * H + qh) * 64u, acc, sizeof(acc));
+        }
+      }
+
+      // O-proj + residual add (Q8_0 or F32).
+      if (lw.attn_output_weight.format == VellumQuantFormat::F32) {
+        const float* wf = reinterpret_cast<const float*>(lw.attn_output_weight.data);
+        const float* bf = reinterpret_cast<const float*>(lw.attn_output_bias.data);
+        for (int32_t m = 0; m < M; ++m) {
+          const float* xr = attn_o.data() + static_cast<size_t>(m) * Qdim;
+          float* yr = h.data() + static_cast<size_t>(m) * D;
+          for (int32_t n = 0; n < D; ++n) {
+            float acc = bf[n];
+            const float* wr = wf + static_cast<size_t>(n) * Qdim;
+            for (int32_t k_i = 0; k_i < Qdim; ++k_i) acc += wr[k_i] * xr[k_i];
+            yr[n] += acc;
+          }
+        }
+      } else {
+        q8_matvec(lw.attn_output_weight.data, reinterpret_cast<const float*>(lw.attn_output_bias.data),
+                  attn_o.data(), h.data(), M, D, Qdim, true);
+      }
+
+      // Post-attention RMSNorm + Router Top-4 Softmax + MXFP4 MoE + residual add.
+      rmsnorm(h.data(), reinterpret_cast<const float*>(lw.post_attn_norm.data), hn.data(), M);
+      const float* rw = reinterpret_cast<const float*>(lw.router_weight.data);
+      const float* rb = reinterpret_cast<const float*>(lw.router_bias.data);
+      const float* gb = reinterpret_cast<const float*>(lw.gate_exps_bias.data);
+      const float* ub = reinterpret_cast<const float*>(lw.up_exps_bias.data);
+      const float* db = reinterpret_cast<const float*>(lw.down_exps_bias.data);
+
+      std::vector<float> mid(static_cast<size_t>(I));
+      for (int32_t m = 0; m < M; ++m) {
+        const float* xr = hn.data() + static_cast<size_t>(m) * D;
+        std::vector<float> rlogits(static_cast<size_t>(arch_.n_experts));
+        for (int32_t e = 0; e < arch_.n_experts; ++e) {
+          float s = rb[e];
+          const float* wr = rw + static_cast<size_t>(e) * D;
+          for (int32_t c = 0; c < D; ++c) s += wr[c] * xr[c];
+          rlogits[static_cast<size_t>(e)] = s;
+        }
+        std::array<int32_t, 4> ids{};
+        std::array<float, 4> vals{};
+        std::vector<uint8_t> used(static_cast<size_t>(arch_.n_experts), 0u);
+        for (int k_i = 0; k_i < arch_.top_k; ++k_i) {
+          int32_t best = -1;
+          float bv = -1e30f;
+          for (int32_t e = 0; e < arch_.n_experts; ++e) {
+            if (used[static_cast<size_t>(e)]) continue;
+            if (best < 0 || rlogits[static_cast<size_t>(e)] > bv) {
+              best = e;
+              bv = rlogits[static_cast<size_t>(e)];
+            }
+          }
+          used[static_cast<size_t>(best)] = 1u;
+          ids[static_cast<size_t>(k_i)] = best;
+          vals[static_cast<size_t>(k_i)] = bv;
+        }
+        float mxv = vals[0];
+        for (int k_i = 1; k_i < arch_.top_k; ++k_i) mxv = std::max(mxv, vals[static_cast<size_t>(k_i)]);
+        std::array<float, 4> wts{};
+        float sum = 0.0f;
+        for (int k_i = 0; k_i < arch_.top_k; ++k_i) {
+          wts[static_cast<size_t>(k_i)] = std::exp(vals[static_cast<size_t>(k_i)] - mxv);
+          sum += wts[static_cast<size_t>(k_i)];
+        }
+        for (int k_i = 0; k_i < arch_.top_k; ++k_i) wts[static_cast<size_t>(k_i)] /= sum;
+
+        const size_t nblk_d = static_cast<size_t>(D) / 32u;
+        const size_t nblk_i = static_cast<size_t>(I) / 32u;
+        for (int k_i = 0; k_i < arch_.top_k; ++k_i) {
+          const int32_t e = ids[static_cast<size_t>(k_i)];
+          const float wt = wts[static_cast<size_t>(k_i)];
+          const uint8_t* wg_e = lw.gate_exps_weight.data + static_cast<size_t>(e) * lw.gate_expert_stride_bytes;
+          const uint8_t* wu_e = lw.up_exps_weight.data + static_cast<size_t>(e) * lw.up_expert_stride_bytes;
+          const uint8_t* wd_e = lw.down_exps_weight.data + static_cast<size_t>(e) * lw.down_expert_stride_bytes;
+          for (int32_t ri = 0; ri < I; ++ri) {
+            float sg = gb[static_cast<size_t>(e) * I + ri];
+            float su = ub[static_cast<size_t>(e) * I + ri];
+            const uint8_t* gr = wg_e + static_cast<size_t>(ri) * nblk_d * 17u;
+            const uint8_t* ur = wu_e + static_cast<size_t>(ri) * nblk_d * 17u;
+            for (size_t b = 0; b < nblk_d; ++b) {
+              const float scg = hearth_detail::host_mxfp4_half_scale(gr[b * 17u]);
+              const float scu = hearth_detail::host_mxfp4_half_scale(ur[b * 17u]);
+              for (int j = 0; j < 16; ++j) {
+                const uint8_t gby = gr[b * 17u + 1u + j];
+                const uint8_t uby = ur[b * 17u + 1u + j];
+                sg += scg * hearth_detail::host_mxfp4_val(gby & 0x0fu) * xr[b * 32u + j];
+                sg += scg * hearth_detail::host_mxfp4_val(gby >> 4u) * xr[b * 32u + 16u + j];
+                su += scu * hearth_detail::host_mxfp4_val(uby & 0x0fu) * xr[b * 32u + j];
+                su += scu * hearth_detail::host_mxfp4_val(uby >> 4u) * xr[b * 32u + 16u + j];
+              }
+            }
+            mid[static_cast<size_t>(ri)] =
+                hearth_detail::host_swiglu(sg, su, arch_.swiglu_alpha, arch_.swiglu_limit);
+          }
+          for (int32_t c = 0; c < D; ++c) {
+            float sd = db[static_cast<size_t>(e) * D + c];
+            const uint8_t* dr = wd_e + static_cast<size_t>(c) * nblk_i * 17u;
+            for (size_t b = 0; b < nblk_i; ++b) {
+              const float scd = hearth_detail::host_mxfp4_half_scale(dr[b * 17u]);
+              for (int j = 0; j < 16; ++j) {
+                const uint8_t dby = dr[b * 17u + 1u + j];
+                sd += scd * hearth_detail::host_mxfp4_val(dby & 0x0fu) * mid[b * 32u + j];
+                sd += scd * hearth_detail::host_mxfp4_val(dby >> 4u) * mid[b * 32u + 16u + j];
+              }
+            }
+            h[static_cast<size_t>(m) * D + c] += wt * sd;
+          }
+        }
+      }
+    }
+
+    // Final RMSNorm + Unembed for requested logit rows.
+    const int32_t M_logit = static_cast<int32_t>(logit_rows.size());
+    host_logits_.assign(static_cast<size_t>(M_logit) * static_cast<size_t>(arch_.vocab_size), 0.0f);
+    if (M_logit > 0) {
+      std::vector<float> lh(static_cast<size_t>(M_logit) * D);
+      std::vector<float> lhn(static_cast<size_t>(M_logit) * D);
+      for (int32_t i = 0; i < M_logit; ++i) {
+        std::memcpy(lh.data() + static_cast<size_t>(i) * D,
+                    h.data() + static_cast<size_t>(logit_rows[static_cast<size_t>(i)]) * D,
+                    static_cast<size_t>(D) * sizeof(float));
+      }
+      rmsnorm(lh.data(), reinterpret_cast<const float*>(host_weights_.output_norm.data), lhn.data(), M_logit);
+      q8_matvec(host_weights_.output_weight.data, nullptr, lhn.data(), host_logits_.data(),
+                M_logit, arch_.vocab_size, D, false);
+    }
+    out.logits = std::span<float>(host_logits_.data(), host_logits_.size());
+    out.ring_replayed = false;
+    return true;
+  }
+
+  HearthInitOptions opts_{};
+  HearthArchConfig arch_{};
+  HearthDeviceInfo dev_info_{};
+  std::array<float, 32> yarn_inv_freq_{};
+  float yarn_mscale_ = 1.0f;
+
+  bool initialized_ = false;
+  bool model_loaded_ = false;
+  int32_t max_pages_per_slot_ = 0;
+  uint32_t total_global_pages_ = 0;
+  uint64_t global_kv_bytes_ = 0;
+  uint64_t swa_kv_bytes_ = 0;
+  uint64_t kv_gen_counter_ = 0;
+
+  std::vector<SlotBook> slots_;
+  std::vector<int32_t> free_pages_;
+
+  // Host reference buffers (unused when Catalyst-AQL is active).
+  std::unique_ptr<HearthGgufBundle> host_bundle_;
+  HearthModelWeights host_weights_{};
+  std::vector<uint16_t> host_swa_k_, host_swa_v_;
+  std::vector<uint8_t> host_glob_k_, host_glob_v_;
+  std::vector<uint16_t> host_glob_k_sc_, host_glob_v_sc_;
+  std::vector<int32_t> host_page_table_;
+  std::vector<float> host_logits_;
+};
+
+}  // namespace kps::keel

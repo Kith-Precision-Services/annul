@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Host ASan+UBSan end-to-end test for HearthAqlEngine:
+//   - Multi-shard synthetic gpt-oss model load
+//   - Prefill + ragged decode/verify + rollback parity across FP16, TQ8, and TQ4
+//   - Huge shared Global KV pool page accounting & scope fencing.
+
+#include "kps/keel/hearth_aql_engine.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace kps::keel;
+
+struct MiniGguf {
+  std::vector<uint8_t> out;
+  void u32(uint32_t v) { size_t p = out.size(); out.resize(p + 4); std::memcpy(out.data() + p, &v, 4); }
+  void u64(uint64_t v) { size_t p = out.size(); out.resize(p + 8); std::memcpy(out.data() + p, &v, 8); }
+  void f32(float v) { size_t p = out.size(); out.resize(p + 4); std::memcpy(out.data() + p, &v, 4); }
+  void str(std::string_view s) { u64(s.size()); out.insert(out.end(), s.begin(), s.end()); }
+  void kv_str(std::string_view k, std::string_view v) { str(k); u32(8); str(v); }
+  void kv_u32(std::string_view k, uint32_t v) { str(k); u32(4); u32(v); }
+  void kv_f32(std::string_view k, float v) { str(k); u32(6); f32(v); }
+  void align32() { while (out.size() % 32) out.push_back(0); }
+};
+
+struct TSpec {
+  std::string name;
+  uint32_t raw_type;
+  std::vector<uint64_t> ne;
+  std::vector<uint8_t> payload;
+};
+
+std::vector<uint8_t> make_q8_matrix(size_t rows, size_t cols, float scale, int8_t seed) {
+  const size_t nb = cols / 32u;
+  std::vector<uint8_t> buf(rows * nb * 34u, 0u);
+  const uint16_t f16s = quant::f32_to_f16(scale);
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t b = 0; b < nb; ++b) {
+      uint8_t* p = buf.data() + (r * nb + b) * 34u;
+      std::memcpy(p, &f16s, 2);
+      for (size_t j = 0; j < 32u; ++j) {
+        p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 13 + b * 7 + j * 3 + seed) % 19) - 9));
+      }
+    }
+  }
+  return buf;
+}
+
+std::vector<uint8_t> make_mxfp4_exps(size_t experts, size_t rows, size_t cols) {
+  const size_t nb = cols / 32u;
+  std::vector<uint8_t> buf(experts * rows * nb * 17u, 0u);
+  for (size_t e = 0; e < experts; ++e) {
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t b = 0; b < nb; ++b) {
+        uint8_t* p = buf.data() + ((e * rows + r) * nb + b) * 17u;
+        p[0] = 123u;  // modest scale
+        for (size_t j = 0; j < 16u; ++j) {
+          const uint8_t lo = static_cast<uint8_t>((e + r + j) & 0x0fu);
+          const uint8_t hi = static_cast<uint8_t>((e * 3 + r + j + 5) & 0x0fu);
+          p[1 + j] = static_cast<uint8_t>(lo | (hi << 4u));
+        }
+      }
+    }
+  }
+  return buf;
+}
+
+std::vector<uint8_t> make_f32_vec(size_t n, float val) {
+  std::vector<uint8_t> buf(n * 4u);
+  for (size_t i = 0; i < n; ++i) {
+    float v = val + 0.001f * static_cast<float>(i % 17);
+    std::memcpy(buf.data() + i * 4u, &v, 4);
+  }
+  return buf;
+}
+
+std::vector<uint8_t> emit_gguf(
+    const std::vector<std::pair<std::string, uint32_t>>& u32s,
+    const std::vector<std::pair<std::string, float>>& f32s,
+    const std::vector<std::pair<std::string, std::string>>& strs,
+    const std::vector<TSpec>& tensors) {
+  MiniGguf g;
+  g.out.insert(g.out.end(), {'G', 'G', 'U', 'F'});
+  g.u32(3);
+  g.u64(tensors.size());
+  g.u64(u32s.size() + f32s.size() + strs.size());
+  for (const auto& [k, v] : strs) g.kv_str(k, v);
+  for (const auto& [k, v] : u32s) g.kv_u32(k, v);
+  for (const auto& [k, v] : f32s) g.kv_f32(k, v);
+
+  uint64_t off = 0;
+  for (const auto& t : tensors) {
+    g.str(t.name);
+    g.u32(static_cast<uint32_t>(t.ne.size()));
+    for (uint64_t d : t.ne) g.u64(d);
+    g.u32(t.raw_type);
+    g.u64(off);
+    off += ((t.payload.size() + 31u) / 32u) * 32u;
+  }
+  g.align32();
+  const size_t base = g.out.size();
+  g.out.resize(base + static_cast<size_t>(off), 0u);
+  uint64_t cur = 0;
+  for (const auto& t : tensors) {
+    std::memcpy(g.out.data() + base + cur, t.payload.data(), t.payload.size());
+    cur += ((t.payload.size() + 31u) / 32u) * 32u;
+  }
+  return g.out;
+}
+
+void build_synthetic_shards(std::vector<uint8_t>& s0, std::vector<uint8_t>& s1) {
+  constexpr uint32_t kL = 2, kD = 64, kI = 64, kE = 4, kH = 4, kKV = 2, kHd = 64, kV = 32;
+  constexpr uint32_t kQ = kH * kHd, kK = kKV * kHd;
+
+  std::vector<TSpec> t0;
+  for (uint32_t l = 0; l < kL; ++l) {
+    std::string p = "blk." + std::to_string(l) + ".";
+    t0.push_back({p + "ffn_gate_exps.weight", 39, {kD, kI, kE}, make_mxfp4_exps(kE, kI, kD)});
+    t0.push_back({p + "ffn_up_exps.weight", 39, {kD, kI, kE}, make_mxfp4_exps(kE, kI, kD)});
+    t0.push_back({p + "ffn_down_exps.weight", 39, {kI, kD, kE}, make_mxfp4_exps(kE, kD, kI)});
+  }
+  s0 = emit_gguf(
+      {{"gpt-oss.block_count", kL}, {"gpt-oss.embedding_length", kD},
+       {"gpt-oss.expert_feed_forward_length", kI}, {"gpt-oss.expert_count", kE},
+       {"gpt-oss.expert_used_count", 2}, {"gpt-oss.attention.head_count", kH},
+       {"gpt-oss.attention.head_count_kv", kKV}, {"gpt-oss.attention.key_length", kHd},
+       {"gpt-oss.context_length", 131072}, {"gpt-oss.attention.sliding_window", 128},
+       {"gpt-oss.rope.scaling.original_context_length", 4096},
+       {"split.no", 0}, {"split.count", 2}},
+      {{"gpt-oss.attention.layer_norm_rms_epsilon", 1e-5f},
+       {"gpt-oss.rope.freq_base", 150000.0f},
+       {"gpt-oss.rope.scaling.factor", 32.0f},
+       {"gpt-oss.rope.scaling.yarn_beta_fast", 32.0f},
+       {"gpt-oss.rope.scaling.yarn_beta_slow", 1.0f}},
+      {{"general.architecture", "gpt-oss"}},
+      t0);
+
+  std::vector<TSpec> t1;
+  t1.push_back({"token_embd.weight", 8, {kD, kV}, make_q8_matrix(kV, kD, 0.05f, 1)});
+  t1.push_back({"output_norm.weight", 0, {kD}, make_f32_vec(kD, 1.0f)});
+  t1.push_back({"output.weight", 8, {kD, kV}, make_q8_matrix(kV, kD, 0.04f, 7)});
+  for (uint32_t l = 0; l < kL; ++l) {
+    std::string p = "blk." + std::to_string(l) + ".";
+    t1.push_back({p + "attn_norm.weight", 0, {kD}, make_f32_vec(kD, 1.0f)});
+    t1.push_back({p + "attn_q.weight", 8, {kD, kQ}, make_q8_matrix(kQ, kD, 0.02f, 2)});
+    t1.push_back({p + "attn_q.bias", 0, {kQ}, make_f32_vec(kQ, 0.01f)});
+    t1.push_back({p + "attn_k.weight", 8, {kD, kK}, make_q8_matrix(kK, kD, 0.02f, 3)});
+    t1.push_back({p + "attn_k.bias", 0, {kK}, make_f32_vec(kK, 0.01f)});
+    t1.push_back({p + "attn_v.weight", 8, {kD, kK}, make_q8_matrix(kK, kD, 0.02f, 4)});
+    t1.push_back({p + "attn_v.bias", 0, {kK}, make_f32_vec(kK, 0.01f)});
+    t1.push_back({p + "attn_sinks.weight", 0, {kH}, make_f32_vec(kH, 0.5f)});
+    t1.push_back({p + "attn_output.weight", 8, {kQ, kD}, make_q8_matrix(kD, kQ, 0.02f, 5)});
+    t1.push_back({p + "attn_output.bias", 0, {kD}, make_f32_vec(kD, 0.0f)});
+    t1.push_back({p + "post_attention_norm.weight", 0, {kD}, make_f32_vec(kD, 1.0f)});
+    t1.push_back({p + "ffn_gate_inp.weight", 0, {kD, kE}, make_f32_vec(kD * kE, 0.02f)});
+    t1.push_back({p + "ffn_gate_inp.bias", 0, {kE}, make_f32_vec(kE, 0.0f)});
+    t1.push_back({p + "ffn_gate_exps.bias", 0, {kI, kE}, make_f32_vec(kI * kE, 0.0f)});
+    t1.push_back({p + "ffn_up_exps.bias", 0, {kI, kE}, make_f32_vec(kI * kE, 0.0f)});
+    t1.push_back({p + "ffn_down_exps.bias", 0, {kD, kE}, make_f32_vec(kD * kE, 0.0f)});
+  }
+  s1 = emit_gguf({{"split.no", 1}, {"split.count", 2}}, {}, {}, t1);
+}
+
+std::vector<float> run_mode(
+    const std::vector<uint8_t>& s0,
+    const std::vector<uint8_t>& s1,
+    tq_kv::VellumKvQuantMode qmode) {
+  HearthAqlEngine eng;
+  HearthInitOptions opts{};
+  opts.max_slots = 4;
+  opts.max_ctx_per_slot = 512;
+  opts.total_global_kv_tokens = 1024;
+  opts.global_kv_quant = qmode;
+  std::string err;
+  assert(eng.init(opts, err));
+  assert(eng.load_model_from_memory({s0, s1}, err));
+
+  assert(eng.alloc_slot(0, 512, 1001, err));
+  assert(eng.alloc_slot(1, 512, 1002, err));
+
+  // Prefill 4 tokens on slot 0.
+  std::array<int32_t, 4> prompt{1, 5, 11, 19};
+  HearthMixedFrame pf{};
+  pf.prefill_owners = 1;
+  pf.prefill[0] = {0, 0, 4, prompt, true};
+  HearthForwardOutput out{};
+  assert(eng.forward_mixed_frame(pf, out, err));
+  assert(out.logits.size() == 32u);
+  for (float v : out.logits) assert(std::isfinite(v));
+
+  // Ragged decode/verify: slot 0 verifies 3 tokens, slot 1 decodes 1 token in the SAME frame!
+  std::array<int32_t, 3> ver0{7, 9, 13};
+  std::array<int32_t, 1> dec1{2};
+  HearthMixedFrame df{};
+  df.decode_owners = 2;
+  df.decode[0] = {0, 4, 3, ver0, true};
+  df.decode[1] = {1, 0, 1, dec1, true};
+  assert(eng.forward_mixed_frame(df, out, err));
+  assert(out.logits.size() == 4u * 32u);
+  std::vector<float> row0(out.logits.begin(), out.logits.begin() + 32);
+
+  // Rollback slot 0 from 7 back to 5 and verify page accounting stays consistent.
+  assert(eng.rollback_slot(0, 5, err));
+  assert(eng.slot_state(0).seq_len == 5);
+  const auto st = eng.kv_pool_stats();
+  assert(st.active_pages == 2);  // 1 page for slot 0 + 1 page for slot 1
+
+  eng.free_slot(0);
+  eng.free_slot(1);
+  assert(eng.kv_pool_stats().active_pages == 0);
+  return row0;
+}
+
+}  // namespace
+
+int main() {
+  std::vector<uint8_t> s0, s1;
+  build_synthetic_shards(s0, s1);
+
+  const auto fp16 = run_mode(s0, s1, tq_kv::VellumKvQuantMode::FP16);
+  const auto tq8 = run_mode(s0, s1, tq_kv::VellumKvQuantMode::TQ8);
+  const auto tq4 = run_mode(s0, s1, tq_kv::VellumKvQuantMode::TQ4);
+
+  auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+    float md = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+    return md;
+  };
+  const float d8 = max_diff(fp16, tq8);
+  const float d4 = max_diff(fp16, tq4);
+  assert(d8 < 0.05f);
+  assert(d4 < 0.25f);
+  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify & rollback\n",
+              d8, d4);
+  return 0;
+}

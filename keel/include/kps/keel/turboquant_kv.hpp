@@ -77,6 +77,7 @@ inline constexpr uint32_t kFwhtSignMask2 = 0xf39cc060u;
 inline constexpr uint32_t kFwhtSignMask3 = 0x4b9ace1du;
 
 inline constexpr float kInvSqrt128 = 0.08838834764831844f;
+inline constexpr float kInvSqrt64 = 0.125f;  // Exact 1 / sqrt(64) = 1 / 8.
 
 // Exact 16-level optimal Gaussian N(0,1) Lloyd-Max centroids (MSE = 0.009501, SNR = 20.22 dB),
 // derived analytically from truncated-normal fixed-point iteration E[X | t_i < X < t_{i+1}].
@@ -233,6 +234,112 @@ inline void tq8_dequantize_128_host(
 }
 
 // ---------------------------------------------------------------------------
+// Host Reference Implementation (64-dim FWHT, TQ4, TQ8 — e.g. Hearth head_dim=64)
+// ---------------------------------------------------------------------------
+
+inline void fwht64_host(float* x, bool inverse) noexcept {
+  if (!inverse) {
+    for (int32_t d = 0; d < 64; ++d) x[d] *= fwht_sign_for_dim(d);
+  }
+  for (int32_t h = 1; h < 64; h <<= 1) {
+    for (int32_t i = 0; i < 64; i += (h << 1)) {
+      for (int32_t j = i; j < i + h; ++j) {
+        const float a = x[j];
+        const float b = x[j + h];
+        x[j] = a + b;
+        x[j + h] = a - b;
+      }
+    }
+  }
+  for (int32_t d = 0; d < 64; ++d) {
+    x[d] *= kInvSqrt64;
+    if (inverse) x[d] *= fwht_sign_for_dim(d);
+  }
+}
+
+inline void tq4_quantize_64_host(
+    const float* x_in,
+    bool is_key,
+    uint8_t* out32,
+    uint16_t* out_scale_f16) noexcept {
+  float u[64];
+  std::memcpy(u, x_in, sizeof(u));
+  fwht64_host(u, /*inverse=*/false);
+
+  float uu = 0.0f;
+  for (int32_t d = 0; d < 64; ++d) uu += u[d] * u[d];
+  const float rms = std::sqrt(uu * (1.0f / 64.0f));
+  if (!(rms > 1e-12f)) {
+    std::memset(out32, 0, 32);
+    *out_scale_f16 = 0u;
+    return;
+  }
+  const float inv_rms = 1.0f / rms;
+  uint8_t q[64];
+  float uz = 0.0f;
+  float zz = 0.0f;
+  for (int32_t d = 0; d < 64; ++d) {
+    const uint8_t qi = tq4_quantize_scalar(u[d] * inv_rms);
+    q[d] = qi;
+    const float c = kTq4Centroids[qi];
+    uz += u[d] * c;
+    zz += c * c;
+  }
+  const float alpha = is_key ? ((uz > 1e-12f) ? (uu / uz) : rms)
+                             : ((zz > 1e-12f) ? (uz / zz) : rms);
+  for (int32_t i = 0; i < 32; ++i) {
+    out32[i] = static_cast<uint8_t>((q[2 * i] & 0x0fu) | ((q[2 * i + 1] & 0x0fu) << 4u));
+  }
+  *out_scale_f16 = quant::f32_to_f16(alpha);
+}
+
+inline void tq4_dequantize_64_host(
+    const uint8_t* in32,
+    uint16_t scale_f16,
+    float* out_rot) noexcept {
+  const float sc = quant::f16_to_f32(scale_f16);
+  for (int32_t i = 0; i < 32; ++i) {
+    const uint8_t b = in32[i];
+    out_rot[2 * i] = kTq4Centroids[b & 0x0fu] * sc;
+    out_rot[2 * i + 1] = kTq4Centroids[(b >> 4u) & 0x0fu] * sc;
+  }
+}
+
+inline void tq8_quantize_64_host(
+    const float* x_in,
+    int8_t* out64,
+    uint16_t* out_scale_f16) noexcept {
+  float u[64];
+  std::memcpy(u, x_in, sizeof(u));
+  fwht64_host(u, /*inverse=*/false);
+
+  float amax = 0.0f;
+  for (int32_t d = 0; d < 64; ++d) amax = std::max(amax, std::fabs(u[d]));
+  if (!(amax > 1e-12f)) {
+    std::memset(out64, 0, 64);
+    *out_scale_f16 = 0u;
+    return;
+  }
+  const float sc = amax / 127.0f;
+  const float inv_sc = 127.0f / amax;
+  for (int32_t d = 0; d < 64; ++d) {
+    const int32_t qi = std::clamp(static_cast<int32_t>(std::lrintf(u[d] * inv_sc)), -127, 127);
+    out64[d] = static_cast<int8_t>(qi);
+  }
+  *out_scale_f16 = quant::f32_to_f16(sc);
+}
+
+inline void tq8_dequantize_64_host(
+    const int8_t* in64,
+    uint16_t scale_f16,
+    float* out_rot) noexcept {
+  const float sc = quant::f16_to_f32(scale_f16);
+  for (int32_t d = 0; d < 64; ++d) {
+    out_rot[d] = static_cast<float>(in64[d]) * sc;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // AMD RDNA3.5 (gfx1151) Wave32 Device Helpers (Zero Spill, ~15 Instructions)
 // ---------------------------------------------------------------------------
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
@@ -352,6 +459,106 @@ __device__ __forceinline__ void dev_fwht128_wave32_strided(
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] *= dev_fwht_sign(lane + i * 32);
   }
+}
+
+// In-place Wave32 64-dim FWHT for contiguous float2 layout (lane holds d = lane*2 + {0,1}).
+__device__ __forceinline__ void dev_fwht64_wave32_contig(
+    float2& v, int32_t lane, bool inverse) noexcept {
+  const int32_t d2 = lane << 1;
+  if (!inverse) {
+    v.x *= dev_fwht_sign(d2 + 0);
+    v.y *= dev_fwht_sign(d2 + 1);
+  }
+  // Stage 0 (stride 1): pure in-register, zero shuffles.
+  {
+    const float a = v.x + v.y;
+    const float b = v.x - v.y;
+    v.x = a;
+    v.y = b;
+  }
+  // Stages 1..5 (strides 2, 4, 8, 16, 32): 5 Wave32 XOR butterflies.
+#pragma unroll
+  for (int32_t mask = 1; mask < 32; mask <<= 1) {
+    const float sgn = (lane & mask) ? -1.0f : 1.0f;
+    const float px = __shfl_xor(v.x, mask, 32);
+    const float py = __shfl_xor(v.y, mask, 32);
+    v.x = px + sgn * v.x;
+    v.y = py + sgn * v.y;
+  }
+  v.x *= kInvSqrt64;
+  v.y *= kInvSqrt64;
+  if (inverse) {
+    v.x *= dev_fwht_sign(d2 + 0);
+    v.y *= dev_fwht_sign(d2 + 1);
+  }
+}
+
+// In-place Wave32 64-dim FWHT for strided layout (lane holds d = lane + i*32, i in 0..1).
+// Used directly inside Hearth split-KV reduce and prefill writeback with zero transposes!
+__device__ __forceinline__ void dev_fwht64_wave32_strided(
+    float o[2], int32_t lane, bool inverse) noexcept {
+  if (!inverse) {
+    o[0] *= dev_fwht_sign(lane);
+    o[1] *= dev_fwht_sign(lane + 32);
+  }
+  // Stages 0..4 (strides 1, 2, 4, 8, 16): 5 Wave32 XOR butterflies.
+#pragma unroll
+  for (int32_t mask = 1; mask < 32; mask <<= 1) {
+    const float sgn = (lane & mask) ? -1.0f : 1.0f;
+    const float p0 = __shfl_xor(o[0], mask, 32);
+    const float p1 = __shfl_xor(o[1], mask, 32);
+    o[0] = p0 + sgn * o[0];
+    o[1] = p1 + sgn * o[1];
+  }
+  // Stage 5 (stride 32): pure in-register across o[0..1].
+  {
+    const float a = (o[0] + o[1]) * kInvSqrt64;
+    const float b = (o[0] - o[1]) * kInvSqrt64;
+    o[0] = a;
+    o[1] = b;
+  }
+  if (inverse) {
+    o[0] *= dev_fwht_sign(lane);
+    o[1] *= dev_fwht_sign(lane + 32);
+  }
+}
+
+// 1-instruction Wave32 permute LUT for TQ4 centroids (ZERO .rodata global loads!).
+// Call `dev_tq4_lut_init(lane)` ONCE outside the KV loop; each centroid lookup is
+// a single `ds_bpermute_b32` (`__shfl` width=16).
+__device__ __forceinline__ float dev_tq4_lut_init(int32_t lane) noexcept {
+  const uint32_t i = static_cast<uint32_t>(lane & 15);
+  const uint32_t m = (i < 8u) ? (7u - i) : (i - 8u);
+  float v = 0.1283950f;
+  if (m == 1u) v = 0.3880483f;
+  else if (m == 2u) v = 0.6567591f;
+  else if (m == 3u) v = 0.9423405f;
+  else if (m == 4u) v = 1.2562312f;
+  else if (m == 5u) v = 1.6180464f;
+  else if (m == 6u) v = 2.0690172f;
+  else if (m == 7u) v = 2.7325896f;
+  return (i < 8u) ? -v : v;
+}
+
+__device__ __forceinline__ float2 dev_tq4_unpack2_lut_f32(
+    uint8_t packed2, float lut_reg, float sc) noexcept {
+  const float c0 = __shfl(lut_reg, static_cast<int>(packed2 & 0x0fu), 16);
+  const float c1 = __shfl(lut_reg, static_cast<int>((packed2 >> 4u) & 0x0fu), 16);
+  return make_float2(c0 * sc, c1 * sc);
+}
+
+// Unpack 2 consecutive 4-bit nibbles (1 byte) into float2 scaled by `sc`.
+__device__ __forceinline__ float2 dev_tq4_unpack2_f32(uint8_t packed2, float sc) noexcept {
+  return make_float2(
+      dev_tq4_centroid(packed2 & 0x0fu) * sc,
+      dev_tq4_centroid((packed2 >> 4u) & 0x0fu) * sc);
+}
+
+// Unpack 2 consecutive int8 values (uint16_t) into float2 scaled by `sc`.
+__device__ __forceinline__ float2 dev_tq8_unpack2_f32(uint16_t packed2, float sc) noexcept {
+  return make_float2(
+      static_cast<float>(static_cast<int8_t>(packed2 & 0xffu)) * sc,
+      static_cast<float>(static_cast<int8_t>((packed2 >> 8u) & 0xffu)) * sc);
 }
 
 // Unpack 4 consecutive 4-bit nibbles (2 bytes) into float4 scaled by `sc`.

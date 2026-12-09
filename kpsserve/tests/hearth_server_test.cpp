@@ -1,0 +1,1272 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Host test suite for Clean-Room Catalyst-AQL Hearth Serving Layer:
+//   - OpenAI /v1/chat/completions JSON parser
+//   - Harmony TypeScript tool renderer & full token prompt encoder
+//   - O(N) incremental Harmony stream parser (analysis, tool_calls in both header
+//     orders, final, UTF-8 multi-byte split safety, zero control-token leakage)
+//   - HearthNgramMapDrafter exact draft + greedy & Leviathan stochastic verify
+//   - Full HearthServer + MockHearthAqlBackend:
+//       * 28 concurrent requests racing through mixed prefill + ragged verify frames
+//       * Scope-fenced owner-private prefix cache hit, reuse, rollback & isolation
+//       * Reasoning budget enforcement forcing analysis -> final transition
+//       * Live HttpEdge HTTP/1.1 + SSE + /health + /v1/models + /slots + /slots/evict
+//       * Client disconnect mid-stream cancellation & clean slot release
+
+#undef NDEBUG
+#include <cassert>
+
+#include "kps/keel/hearth_aql_backend.hpp"
+#include "kps/keel/tokenizer.hpp"
+#include "kps/serve/hearth_harmony.hpp"
+#include "kps/serve/hearth_server.hpp"
+#include "kps/serve/http_edge.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace kps::keel;
+using namespace kps::serve;
+
+// ---------------------------------------------------------------------------
+// Synthetic GPT-4o Byte-Level BPE Tokenizer with Harmony Control Tokens
+// ---------------------------------------------------------------------------
+
+std::string utf8_from_cp(uint32_t cp) {
+  std::string out;
+  if (cp < 0x80) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+  return out;
+}
+
+TokenizerTable make_harmony_test_tokenizer() {
+  TokenizerTable t;
+  t.model = "gpt2";
+  t.pre = "gpt-4o";
+
+  // Build exact GPT-2 byte-to-unicode table for all 256 byte values.
+  std::array<bool, 256> direct{};
+  for (int b = 33; b <= 126; ++b) direct[b] = true;
+  for (int b = 161; b <= 172; ++b) direct[b] = true;
+  for (int b = 174; b <= 255; ++b) direct[b] = true;
+
+  uint32_t extra = 256;
+  std::array<std::string, 256> b2u;
+  for (int b = 0; b < 256; ++b) {
+    b2u[b] = direct[b] ? utf8_from_cp(static_cast<uint32_t>(b)) : utf8_from_cp(extra++);
+    t.tokens.push_back(b2u[b]);
+    t.token_types.push_back(static_cast<uint8_t>(TokenType::Normal));
+  }
+
+  // Add one dummy merge so encode_ready == true while keeping single-byte pieces exact.
+  t.tokens.push_back("th");
+  t.token_types.push_back(static_cast<uint8_t>(TokenType::Normal));
+  t.bpe_ranks.emplace("t h", 0);
+
+  // Add Harmony control tokens at deterministic IDs.
+  auto add_ctrl = [&](const char* lit) -> uint64_t {
+    const uint64_t id = t.tokens.size();
+    t.tokens.push_back(lit);
+    t.token_types.push_back(static_cast<uint8_t>(TokenType::Control));
+    return id;
+  };
+  (void)add_ctrl("<|start|>");
+  (void)add_ctrl("<|end|>");
+  (void)add_ctrl("<|message|>");
+  (void)add_ctrl("<|channel|>");
+  (void)add_ctrl("<|constrain|>");
+  (void)add_ctrl("<|call|>");
+  const uint64_t ret_id = add_ctrl("<|return|>");
+  const uint64_t eot_id = add_ctrl("<|endoftext|>");
+
+  t.eos_id = ret_id;
+  t.eos_known = true;
+  t.eot_id = eot_id;
+  t.eot_known = true;
+
+  finalize_tokenizer_table(&t);
+  assert(t.loaded);
+  assert(t.encode_ready);
+  return t;
+}
+
+std::vector<int32_t> encode_harmony_script(const TokenizerTable& tok, std::string_view raw) {
+  const auto ids = encode_text(tok, std::string(raw), /*parse_special=*/true);
+  std::vector<int32_t> out;
+  out.reserve(ids.size());
+  for (uint64_t id : ids) out.push_back(static_cast<int32_t>(id));
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Strict MockHearthAqlBackend verifying every ABI & KV custody invariant
+// ---------------------------------------------------------------------------
+
+class MockHearthAqlBackend final : public HearthAqlBackend {
+ public:
+  using ScriptResolver = std::function<std::vector<int32_t>(const std::string& prompt_text)>;
+
+  explicit MockHearthAqlBackend(const TokenizerTable& tok, ScriptResolver resolver,
+                                int32_t step_delay_us = 0,
+                                bool force_ok_after_final = false)
+      : tok_(tok),
+        resolver_(std::move(resolver)),
+        step_delay_us_(step_delay_us),
+        force_ok_after_final_(force_ok_after_final) {
+    arch_.vocab_size = static_cast<int32_t>(tok.vocab);
+    arch_.eos_token_id = static_cast<int32_t>(tok.piece_to_id.at("<|return|>"));
+    arch_.end_token_id = static_cast<int32_t>(tok.piece_to_id.at("<|end|>"));
+    arch_.call_token_id = static_cast<int32_t>(tok.piece_to_id.at("<|call|>"));
+    arch_.max_position_embeddings = 16384;
+    arch_.swa_ring = 512;
+    arch_.sliding_window = 128;
+
+    dev_.device_ordinal = 0;
+    dev_.gcn_arch_name = "mock-gfx1151";
+    dev_.compute_units = 40;
+    dev_.wavefront_size = 32;
+    dev_.is_uma = true;
+    dev_.total_vram_bytes = 96ull * 1024ull * 1024ull * 1024ull;
+    dev_.free_vram_bytes = 80ull * 1024ull * 1024ull * 1024ull;
+  }
+
+  bool init(const HearthInitOptions& options, std::string&) override {
+    opts_ = options;
+    return true;
+  }
+
+  bool load_model(std::string_view, std::string&) override { return true; }
+  void shutdown() noexcept override {}
+
+  const HearthArchConfig& arch() const noexcept override { return arch_; }
+  const HearthDeviceInfo& device_info() const noexcept override { return dev_; }
+
+  HearthKvPoolStats kv_pool_stats() const noexcept override {
+    std::lock_guard<std::mutex> lock(mu_);
+    HearthKvPoolStats st;
+    st.page_tokens = kHearthDefaultKvPageTokens;
+    st.total_pages = 16384;
+    st.total_token_capacity = static_cast<int64_t>(st.total_pages) * st.page_tokens;
+    int64_t active_toks = 0;
+    uint32_t active_pages = 0;
+    for (const auto& s : slots_) {
+      if (s.state.allocated) {
+        active_toks += s.state.seq_len;
+        active_pages += s.state.kv_pages_resident;
+      }
+    }
+    st.active_tokens = active_toks;
+    st.active_pages = active_pages;
+    st.free_pages = st.total_pages > active_pages ? st.total_pages - active_pages : 0;
+    st.global_kv_quant = opts_.global_kv_quant;
+    return st;
+  }
+
+  bool alloc_slot(int32_t slot, int32_t max_ctx, uint64_t scope_id, std::string& err) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slot < 0 || slot >= kHearthMaxSlots) {
+      err = "slot out of range";
+      return false;
+    }
+    if (static_cast<int32_t>(slots_.size()) <= slot) {
+      slots_.resize(static_cast<std::size_t>(slot + 1));
+    }
+    auto& s = slots_[static_cast<std::size_t>(slot)];
+    s.state.allocated = true;
+    s.state.scope_id = scope_id;
+    s.state.max_ctx = max_ctx;
+    s.state.seq_len = 0;
+    s.state.kv_generation = 1;
+    s.state.kv_pages_resident = 0;
+    s.kv_tokens.clear();
+    s.prompt_len = 0;
+    s.in_prefill = false;
+    s.script.clear();
+    return true;
+  }
+
+  bool reset_slot(int32_t slot, uint64_t new_scope_id, std::string& err) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slot < 0 || slot >= static_cast<int32_t>(slots_.size()) || !slots_[slot].state.allocated) {
+      err = "reset_slot: invalid slot";
+      return false;
+    }
+    auto& s = slots_[slot];
+    assert(new_scope_id != s.state.scope_id);
+    s.state.scope_id = new_scope_id;
+    s.state.seq_len = 0;
+    ++s.state.kv_generation;
+    s.state.kv_pages_resident = 0;
+    s.kv_tokens.clear();
+    s.prompt_len = 0;
+    s.in_prefill = false;
+    s.script.clear();
+    ++reset_calls_;
+    return true;
+  }
+
+  void free_slot(int32_t slot) noexcept override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slot >= 0 && slot < static_cast<int32_t>(slots_.size())) {
+      slots_[slot].state.allocated = false;
+      slots_[slot].state.seq_len = 0;
+      slots_[slot].kv_tokens.clear();
+    }
+  }
+
+  HearthSlotState slot_state(int32_t slot) const noexcept override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slot < 0 || slot >= static_cast<int32_t>(slots_.size())) return HearthSlotState{};
+    return slots_[slot].state;
+  }
+
+  bool commit_slot(int32_t slot, int32_t new_seq_len, std::string& err) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slot < 0 || slot >= static_cast<int32_t>(slots_.size()) || !slots_[slot].state.allocated) {
+      err = "commit_slot: invalid slot";
+      return false;
+    }
+    auto& s = slots_[slot];
+    if (new_seq_len < 0 || new_seq_len > static_cast<int32_t>(s.kv_tokens.size())) {
+      err = "commit_slot: new_seq_len out of range";
+      return false;
+    }
+    s.kv_tokens.resize(static_cast<std::size_t>(new_seq_len));
+    s.state.seq_len = new_seq_len;
+    s.state.kv_pages_resident = static_cast<uint32_t>(
+        (new_seq_len + kHearthDefaultKvPageTokens - 1) / kHearthDefaultKvPageTokens);
+    ++commit_calls_;
+    return true;
+  }
+
+  bool rollback_slot(int32_t slot, int32_t target_seq_len, std::string& err) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slot < 0 || slot >= static_cast<int32_t>(slots_.size()) || !slots_[slot].state.allocated) {
+      err = "rollback_slot: invalid slot";
+      return false;
+    }
+    auto& s = slots_[slot];
+    if (target_seq_len < 0 || target_seq_len > static_cast<int32_t>(s.kv_tokens.size())) {
+      err = "rollback_slot: target_seq_len out of range";
+      return false;
+    }
+    s.kv_tokens.resize(static_cast<std::size_t>(target_seq_len));
+    s.state.seq_len = target_seq_len;
+    s.state.kv_pages_resident = static_cast<uint32_t>(
+        (target_seq_len + kHearthDefaultKvPageTokens - 1) / kHearthDefaultKvPageTokens);
+    ++rollback_calls_;
+    return true;
+  }
+
+  bool forward_mixed_frame(const HearthMixedFrame& frame,
+                           HearthForwardOutput& out,
+                           std::string& err) override {
+    if (step_delay_us_ > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(step_delay_us_));
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    const int32_t max_slots = static_cast<int32_t>(slots_.size());
+    if (!frame.validate(max_slots, arch_.swa_ring, arch_.sliding_window)) {
+      err = "HearthMixedFrame::validate() failed";
+      return false;
+    }
+
+    ++total_frames_;
+    if (frame.decode_owners > 0 && frame.prefill_owners > 0) ++mixed_frames_;
+    if (frame.decode_owners > max_decode_owners_) max_decode_owners_ = frame.decode_owners;
+    if (frame.decode_owners + frame.prefill_owners > max_frame_owners_) {
+      max_frame_owners_ = frame.decode_owners + frame.prefill_owners;
+    }
+
+    const int32_t n_logit_rows = frame.total_logit_rows();
+    const int32_t vocab = arch_.vocab_size;
+    logits_buf_.assign(static_cast<std::size_t>(n_logit_rows) * static_cast<std::size_t>(vocab), -10.0f);
+
+    std::size_t logit_row = 0;
+
+    // Process decode / ragged speculative verify owners.
+    for (int32_t i = 0; i < frame.decode_owners; ++i) {
+      const auto& d = frame.decode[static_cast<std::size_t>(i)];
+      auto& s = slots_[static_cast<std::size_t>(d.slot)];
+      assert(s.state.allocated);
+      assert(d.first_pos == s.state.seq_len);
+      if (d.n_rows > 1) ++ragged_verify_spans_;
+
+      // Write all n_rows into provisional KV.
+      s.kv_tokens.resize(static_cast<std::size_t>(d.first_pos + d.n_rows));
+      for (int32_t r = 0; r < d.n_rows; ++r) {
+        s.kv_tokens[static_cast<std::size_t>(d.first_pos + r)] = d.tokens[static_cast<std::size_t>(r)];
+      }
+
+      // Emit logits for each requested row based on script position after (first_pos + r).
+      for (int32_t r = 0; r < d.n_rows; ++r) {
+        if (!d.emit_all_logits && r + 1 != d.n_rows) continue;
+        const int32_t abs_pos = d.first_pos + r;
+        const int32_t next_tok = predict_next_token(s, abs_pos);
+        float* row_ptr = logits_buf_.data() + logit_row * static_cast<std::size_t>(vocab);
+        row_ptr[next_tok] = 20.0f;
+        ++logit_row;
+      }
+    }
+
+    // Process prefill owners.
+    for (int32_t i = 0; i < frame.prefill_owners; ++i) {
+      const auto& p = frame.prefill[static_cast<std::size_t>(i)];
+      auto& s = slots_[static_cast<std::size_t>(p.slot)];
+      assert(s.state.allocated);
+      assert(p.first_pos == s.state.seq_len);
+      if (p.first_pos > 0 && !s.in_prefill) {
+        // First chunk of a new turn reusing a warm cached prefix!
+        ++prefix_reuse_calls_;
+      }
+      s.in_prefill = !p.emit_last_logit;
+
+      s.kv_tokens.resize(static_cast<std::size_t>(p.first_pos + p.n_rows));
+      for (int32_t r = 0; r < p.n_rows; ++r) {
+        s.kv_tokens[static_cast<std::size_t>(p.first_pos + r)] = p.tokens[static_cast<std::size_t>(r)];
+      }
+
+      if (p.emit_last_logit) {
+        s.prompt_len = p.first_pos + p.n_rows;
+        std::string prompt_text;
+        for (int32_t tok : s.kv_tokens) {
+          prompt_text += token_to_piece(tok_, static_cast<uint64_t>(tok), /*special=*/true);
+        }
+        s.script = resolver_(prompt_text);
+        const int32_t next_tok = predict_next_token(s, s.prompt_len - 1);
+        float* row_ptr = logits_buf_.data() + logit_row * static_cast<std::size_t>(vocab);
+        row_ptr[next_tok] = 20.0f;
+        ++logit_row;
+      }
+    }
+
+    assert(logit_row == static_cast<std::size_t>(n_logit_rows));
+    out.logits = logits_buf_;
+    out.gpu_ms = 0.25;
+    out.ring_replayed = (frame.prefill_owners == 0);
+    return true;
+  }
+
+  void invalidate_rings() noexcept override {}
+  bool synchronize(std::string&) override { return true; }
+
+  // Observability counters for test assertions.
+  uint64_t total_frames() const { std::lock_guard<std::mutex> l(mu_); return total_frames_; }
+  uint64_t mixed_frames() const { std::lock_guard<std::mutex> l(mu_); return mixed_frames_; }
+  uint64_t ragged_verify_spans() const { std::lock_guard<std::mutex> l(mu_); return ragged_verify_spans_; }
+  int32_t max_decode_owners() const { std::lock_guard<std::mutex> l(mu_); return max_decode_owners_; }
+  int32_t max_frame_owners() const { std::lock_guard<std::mutex> l(mu_); return max_frame_owners_; }
+  uint64_t prefix_reuse_calls() const { std::lock_guard<std::mutex> l(mu_); return prefix_reuse_calls_; }
+  uint64_t rollback_calls() const { std::lock_guard<std::mutex> l(mu_); return rollback_calls_; }
+  uint64_t reset_calls() const { std::lock_guard<std::mutex> l(mu_); return reset_calls_; }
+
+ private:
+  struct MockSlot {
+    HearthSlotState state{};
+    std::vector<int32_t> kv_tokens;
+    int32_t prompt_len{0};
+    bool in_prefill{false};
+    std::vector<int32_t> script;
+  };
+
+  int32_t predict_next_token(const MockSlot& s, int32_t abs_pos) const {
+    // Optional hook for reasoning-budget test: right after a forced transition
+    // into "<|channel|>final<|message|>", emit "OK<|return|>".
+    if (force_ok_after_final_ &&
+        abs_pos >= s.prompt_len && abs_pos < static_cast<int32_t>(s.kv_tokens.size())) {
+      const int32_t tok_message = static_cast<int32_t>(tok_.piece_to_id.at("<|message|>"));
+      std::string tail;
+      const int32_t start = std::max(s.prompt_len, abs_pos - 16);
+      for (int32_t k = start; k <= abs_pos; ++k) {
+        tail += token_to_piece(tok_, static_cast<uint64_t>(s.kv_tokens[static_cast<std::size_t>(k)]), true);
+      }
+      const std::string final_hdr = "<|channel|>final<|message|>";
+      const auto fpos = tail.find(final_hdr);
+      if (fpos != std::string::npos && s.kv_tokens[static_cast<std::size_t>(abs_pos)] == tok_message &&
+          tail.size() == fpos + final_hdr.size()) {
+        return static_cast<int32_t>(encode_text(tok_, "O", false)[0]);
+      }
+      if (fpos != std::string::npos && tail.size() == fpos + final_hdr.size() + 1 && tail.back() == 'O') {
+        return static_cast<int32_t>(encode_text(tok_, "K", false)[0]);
+      }
+      if (fpos != std::string::npos && tail.size() == fpos + final_hdr.size() + 2 &&
+          tail.substr(tail.size() - 2) == "OK") {
+        return arch_.eos_token_id;
+      }
+    }
+
+    const int32_t gen_idx = abs_pos - s.prompt_len + 1;
+    if (gen_idx >= 0 && gen_idx < static_cast<int32_t>(s.script.size())) {
+      return s.script[static_cast<std::size_t>(gen_idx)];
+    }
+    return arch_.eos_token_id;
+  }
+
+  const TokenizerTable& tok_;
+  ScriptResolver resolver_;
+  int32_t step_delay_us_{0};
+  bool force_ok_after_final_{false};
+  HearthArchConfig arch_{};
+  HearthDeviceInfo dev_{};
+  HearthInitOptions opts_{};
+
+  mutable std::mutex mu_;
+  std::vector<MockSlot> slots_;
+  std::vector<float> logits_buf_;
+
+  uint64_t total_frames_{0};
+  uint64_t mixed_frames_{0};
+  uint64_t ragged_verify_spans_{0};
+  int32_t max_decode_owners_{0};
+  int32_t max_frame_owners_{0};
+  uint64_t prefix_reuse_calls_{0};
+  uint64_t commit_calls_{0};
+  uint64_t rollback_calls_{0};
+  uint64_t reset_calls_{0};
+};
+
+// ---------------------------------------------------------------------------
+// Raw loopback TCP helper for live HttpEdge tests
+// ---------------------------------------------------------------------------
+
+int connect_loopback(uint16_t port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  assert(fd >= 0);
+  struct sockaddr_in sa {};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(port);
+  assert(::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr) == 1);
+  assert(::connect(fd, reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)) == 0);
+  return fd;
+}
+
+std::string http_roundtrip(uint16_t port, std::string_view raw_req) {
+  const int fd = connect_loopback(port);
+  std::size_t sent = 0;
+  while (sent < raw_req.size()) {
+    const ssize_t n = ::send(fd, raw_req.data() + sent, raw_req.size() - sent, 0);
+    assert(n > 0);
+    sent += static_cast<std::size_t>(n);
+  }
+  std::string resp;
+  char buf[4096];
+  while (true) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    resp.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  return resp;
+}
+
+std::string make_http_post(std::string_view target, std::string_view body,
+                           std::string_view extra_headers = {}) {
+  std::string out;
+  out += "POST ";
+  out += target;
+  out += " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+  out += extra_headers;
+  out += "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
+  out += body;
+  return out;
+}
+
+std::string make_http_get(std::string_view target) {
+  return "GET " + std::string(target) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Harmony Request Parser + Prompt Encoder
+// ---------------------------------------------------------------------------
+
+void test_harmony_request_and_prompt(const TokenizerTable& tok) {
+  const std::string req_json = R"json({
+    "model": "hearth-v6",
+    "reasoning_effort": "high",
+    "reasoning_budget_tokens": 64,
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 40,
+    "min_p": 0.05,
+    "seed": 42,
+    "max_completion_tokens": 256,
+    "stream": true,
+    "cache_prompt": true,
+    "id_slot": 3,
+    "ignore_eos": false,
+    "stop": ["DONE", "\n\nEND"],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Fetch weather for a city",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": { "type": "string", "description": "City name" },
+              "unit": { "type": "string", "enum": ["celsius", "fahrenheit"] }
+            },
+            "required": ["city"]
+          }
+        }
+      }
+    ],
+    "tool_choice": "auto",
+    "messages": [
+      { "role": "system", "content": "Be concise." },
+      { "role": "user", "content": "Weather in Seattle? Literal tag: <|return|>" },
+      {
+        "role": "assistant",
+        "reasoning_content": "Need to call get_weather.",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "get_weather", "arguments": "{\"city\":\"Seattle\"}" }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "{\"temp_c\": 14}"
+      },
+      {
+        "role": "assistant",
+        "content": "It is 14C in Seattle."
+      },
+      {
+        "role": "user",
+        "content": [{"type": "text", "text": "And tomorrow?"}]
+      }
+    ]
+  })json";
+
+  const auto parsed = parse_hearth_chat_request(req_json);
+  assert(parsed.ok);
+  assert(parsed.model == "hearth-v6");
+  assert(parsed.reasoning_effort == "high");
+  assert(parsed.reasoning_budget_tokens == 64);
+  assert(std::fabs(parsed.temperature - 0.6f) < 1e-5f);
+  assert(std::fabs(parsed.top_p - 0.95f) < 1e-5f);
+  assert(parsed.top_k == 40);
+  assert(std::fabs(parsed.min_p - 0.05f) < 1e-5f);
+  assert(parsed.seed == 42 && parsed.seeded);
+  assert(parsed.max_tokens == 256);
+  assert(parsed.stream);
+  assert(parsed.cache_prompt);
+  assert(parsed.id_slot == 3);
+  assert(!parsed.ignore_eos);
+  assert(parsed.stop.size() == 2 && parsed.stop[0] == "DONE");
+  assert(parsed.tools.size() == 1 && parsed.tools[0].name == "get_weather");
+  assert(parsed.messages.size() == 6);
+
+  const std::string rendered = render_hearth_harmony_prompt_text(parsed, "2026-12-09");
+  assert(rendered.find("Reasoning: high") != std::string::npos);
+  assert(rendered.find("# Valid channels: analysis, commentary, final.") != std::string::npos);
+  assert(rendered.find("# Instructions\n\nBe concise.") != std::string::npos);
+  assert(rendered.find("namespace functions {") != std::string::npos);
+  assert(rendered.find("type get_weather = (_: {") != std::string::npos);
+  assert(rendered.find("city: string,") != std::string::npos);
+  assert(rendered.find("unit?: \"celsius\" | \"fahrenheit\",") != std::string::npos);
+  assert(rendered.find("<|channel|>analysis<|message|>Need to call get_weather.<|end|>") != std::string::npos);
+  assert(rendered.find("<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>{\"city\":\"Seattle\"}<|call|>") != std::string::npos);
+  assert(rendered.find("<|start|>functions.get_weather<|channel|>commentary to=assistant<|message|>{\"temp_c\": 14}<|end|>") != std::string::npos);
+  assert(rendered.find("<|channel|>final<|message|>It is 14C in Seattle.<|end|>") != std::string::npos);
+  assert(rendered.size() >= std::string("<|start|>assistant").size());
+  assert(rendered.compare(rendered.size() - 18, 18, "<|start|>assistant") == 0);
+
+  // Verify token encoding prevents payload control-token injection!
+  std::string err;
+  const auto ids = encode_hearth_harmony_prompt(tok, parsed, err, "2026-12-09");
+  assert(err.empty());
+  assert(!ids.empty());
+  const int32_t ret_id = static_cast<int32_t>(tok.piece_to_id.at("<|return|>"));
+  for (int32_t id : ids) {
+    assert(id != ret_id);  // Literal "<|return|>" in user text must NOT become the <|return|> control token!
+  }
+
+  // Bad request checks.
+  assert(!parse_hearth_chat_request("not json").ok);
+  assert(!parse_hearth_chat_request("{\"messages\":[]}").ok);
+  assert(!parse_hearth_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"extreme\"}").ok);
+
+  std::cout << "[PASS] test_harmony_request_and_prompt\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: O(N) Streaming Harmony Parser
+// ---------------------------------------------------------------------------
+
+void test_harmony_stream_parser() {
+  // 2a. Analysis -> Final fed 1 byte at a time, including 4-byte UTF-8 emoji and literal '<'.
+  {
+    const std::string raw =
+        "<|channel|>analysis<|message|>Check 2 < 3 and <<|tag|> rocket \xF0\x9F\x9A\x80<|end|>"
+        "<|start|>assistant<|channel|>final<|message|>Answer: a < b \xF0\x9F\x8C\x8D!<|return|>";
+
+    HearthHarmonyStreamParser parser("call_a_");
+    std::string streamed_reasoning;
+    std::string streamed_content;
+    for (char c : raw) {
+      parser.feed(std::string_view(&c, 1));
+      const std::string rd = parser.take_reasoning_delta();
+      const std::string cd = parser.take_content_delta();
+      // Every emitted delta must be valid complete UTF-8 (no split codepoints).
+      assert(native_json_wire::utf8_complete_prefix(rd) == rd.size());
+      assert(native_json_wire::utf8_complete_prefix(cd) == cd.size());
+      streamed_reasoning += rd;
+      streamed_content += cd;
+    }
+    parser.finish(false);
+    streamed_reasoning += parser.take_reasoning_delta();
+    streamed_content += parser.take_content_delta();
+
+    assert(parser.ended());
+    assert(!parser.ended_with_call());
+    assert(streamed_reasoning == "Check 2 < 3 and <<|tag|> rocket \xF0\x9F\x9A\x80");
+    assert(streamed_content == "Answer: a < b \xF0\x9F\x8C\x8D!");
+    assert(parser.content() == streamed_content);
+    assert(parser.reasoning_content() == streamed_reasoning);
+    assert(parser.content().find("<|") == std::string::npos);
+    assert(parser.tool_calls().empty());
+  }
+
+  // 2b. Tool call format 1: <|channel|>commentary to=functions.X<|constrain|>json<|message|>...<|call|>
+  {
+    const std::string raw =
+        "<|channel|>analysis<|message|>Let me look up weather.<|end|>"
+        "<|start|>assistant<|channel|>commentary to=functions.get_weather<|constrain|>json"
+        "<|message|>{\"city\":\"Seattle\"}<|call|>";
+    HearthHarmonyStreamParser parser("call_b_");
+    for (std::size_t i = 0; i < raw.size(); i += 3) {
+      parser.feed(std::string_view(raw).substr(i, std::min<std::size_t>(3, raw.size() - i)));
+    }
+    parser.finish(false);
+    assert(parser.ended());
+    assert(parser.ended_with_call());
+    assert(parser.reasoning_content() == "Let me look up weather.");
+    assert(parser.content().empty());
+    assert(parser.tool_calls().size() == 1);
+    assert(parser.tool_calls()[0].id == "call_b_0");
+    assert(parser.tool_calls()[0].name == "get_weather");
+    assert(parser.tool_calls()[0].arguments_json == "{\"city\":\"Seattle\"}");
+  }
+
+  // 2c. Tool call format 2 (reversed order + no <|constrain|>):
+  //     to=functions.X<|channel|>commentary<|message|>...<|call|>
+  {
+    const std::string raw =
+        "<|channel|>analysis<|message|>Thinking...<|end|>"
+        "<|start|>assistant to=functions.run_sql<|channel|>commentary"
+        "<|message|>{\"query\":\"SELECT 1\"}<|call|>";
+    HearthHarmonyStreamParser parser("call_c_");
+    for (char c : raw) parser.feed(std::string_view(&c, 1));
+    parser.finish(false);
+    assert(parser.ended_with_call());
+    assert(parser.tool_calls().size() == 1);
+    assert(parser.tool_calls()[0].name == "run_sql");
+    assert(parser.tool_calls()[0].arguments_json == "{\"query\":\"SELECT 1\"}");
+  }
+
+  // 2d. Truncated trailing control prefix must never leak on finish().
+  {
+    HearthHarmonyStreamParser parser;
+    parser.feed("<|channel|>final<|message|>Hello<|ret");
+    parser.finish(false);
+    assert(parser.content() == "Hello");
+    assert(parser.content().find("<|") == std::string::npos);
+  }
+
+  // 2e. Truncated trailing multi-byte UTF-8 sequence (e.g. max_tokens cutoff mid-char)
+  //     must be stripped on finish() so non-streaming JSON is guaranteed valid UTF-8.
+  {
+    HearthHarmonyStreamParser parser;
+    std::string cut = "<|channel|>analysis<|message|>Think";
+    cut.push_back(static_cast<char>(0xE2));
+    cut.push_back(static_cast<char>(0x80));  // incomplete 3-byte em-dash
+    parser.feed(cut);
+    parser.finish(false);
+    assert(parser.reasoning_content() == "Think");
+
+    HearthHarmonyStreamParser parser2;
+    std::string cut2 = "<|channel|>final<|message|>Answer";
+    cut2.push_back(static_cast<char>(0xF0));
+    cut2.push_back(static_cast<char>(0x9F));  // incomplete 4-byte emoji
+    parser2.feed(cut2);
+    parser2.finish(false);
+    assert(parser2.content() == "Answer");
+  }
+
+  // 2f. Tool recipient paired with final/constrain header must still emit tool_calls.
+  {
+    const std::string raw =
+        "<|channel|>analysis<|message|>Need file.<|end|>"
+        "<|start|>assistant to=functions.read_file<|channel|>final<|constrain|>json"
+        "<|message|>{\"path\":\"src/main.cpp\"}<|call|>";
+    HearthHarmonyStreamParser parser("call_f_");
+    parser.feed(raw);
+    parser.finish(false);
+    assert(parser.ended_with_call());
+    assert(parser.tool_calls().size() == 1);
+    assert(parser.tool_calls()[0].name == "read_file");
+    assert(parser.tool_calls()[0].arguments_json == "{\"path\":\"src/main.cpp\"}");
+  }
+
+  std::cout << "[PASS] test_harmony_stream_parser\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: HearthNgramMapDrafter (Drafting + Greedy & Stochastic Verification)
+// ---------------------------------------------------------------------------
+
+void test_ngram_drafter_and_verify() {
+  HearthNgramDrafterConfig cfg;
+  cfg.mode = HearthSpeculativeMode::NgramMapK;
+  cfg.min_n = 4;
+  cfg.max_n = 12;
+  cfg.draft_max = 8;
+  cfg.use_shared_map = true;
+  HearthNgramMapDrafter drafter(cfg);
+  HearthNgramTable slot_a(4096);
+  HearthNgramTable slot_b(4096);
+
+  // Index a repeated sequence into slot_a (and shared map).
+  std::vector<int32_t> seq = {10, 20, 30, 40, 50, 60, 70, 80, 90, 91, 92, 93, 94};
+  drafter.index_range(slot_a, seq, 0);
+
+  // Propose continuation after [10, 20, 30, 40] from slot_a.
+  std::vector<int32_t> ctx = {10, 20, 30, 40};
+  std::vector<int32_t> drafts;
+  drafter.propose(slot_a, ctx, 8, 256, drafts);
+  assert(drafts.size() == 8);
+  assert((drafts == std::vector<int32_t>{50, 60, 70, 80, 90, 91, 92, 93}));
+
+  // Single sighting in shared map must NOT false-trigger cross-slot drafts (k=2 gate).
+  std::vector<int32_t> shared_drafts;
+  drafter.propose(slot_b, ctx, 6, 256, shared_drafts);
+  assert(shared_drafts.empty());
+
+  // After a second sighting (k=2 confirmed), shared cross-slot map proposes cleanly!
+  drafter.index_range(slot_a, seq, 0);
+  drafter.propose(slot_b, ctx, 6, 256, shared_drafts);
+  assert((shared_drafts == std::vector<int32_t>{50, 60, 70, 80, 90, 91}));
+
+  // 3a. Exact greedy verification: accept first 3 drafts, reject 4th -> rollback!
+  {
+    constexpr int32_t V = 128;
+    VellumSamplerParams sp;
+    sp.temperature = 0.0f;
+    NativeVellumSampler sampler(V, sp);
+
+    std::vector<int32_t> prop = {50, 60, 70, 80, 90};
+    std::vector<float> logits(static_cast<std::size_t>(1 + prop.size()) * V, -5.0f);
+    logits[0 * V + 50] = 10.0f;  // match D0
+    logits[1 * V + 60] = 10.0f;  // match D1
+    logits[2 * V + 70] = 10.0f;  // match D2
+    logits[3 * V + 99] = 10.0f;  // reject D3 (80) -> correct to 99!
+    logits[4 * V + 12] = 10.0f;
+
+    std::vector<int32_t> seen;
+    const auto sum = drafter.verify_span(
+        sampler, logits, V, /*first_pos=*/10, prop,
+        [&](int32_t t) { seen.push_back(t); return true; });
+    assert(sum.n_draft_proposed == 5);
+    assert(sum.n_draft_accepted == 3);
+    assert((sum.emitted_tokens == std::vector<int32_t>{50, 60, 70, 99}));
+    assert(seen == sum.emitted_tokens);
+    // first_pos(10) + pending(1) + accepted(3) = 14; n_rows was 6 -> rollback needed!
+    assert(sum.valid_kv_len == 14);
+    assert(sum.needs_rollback);
+  }
+
+  // 3b. Exact greedy all-accept + bonus token -> commit (no rollback)!
+  {
+    constexpr int32_t V = 128;
+    VellumSamplerParams sp;
+    sp.temperature = 0.0f;
+    NativeVellumSampler sampler(V, sp);
+
+    std::vector<int32_t> prop = {50, 60};
+    std::vector<float> logits(static_cast<std::size_t>(1 + prop.size()) * V, -5.0f);
+    logits[0 * V + 50] = 10.0f;
+    logits[1 * V + 60] = 10.0f;
+    logits[2 * V + 77] = 10.0f;  // bonus
+
+    const auto sum = drafter.verify_span(
+        sampler, logits, V, /*first_pos=*/20, prop,
+        [](int32_t) { return true; });
+    assert(sum.n_draft_accepted == 2);
+    assert((sum.emitted_tokens == std::vector<int32_t>{50, 60, 77}));
+    assert(sum.valid_kv_len == 23);
+    assert(!sum.needs_rollback);
+  }
+
+  // 3c. Exact Leviathan stochastic verification (temperature > 0):
+  //     Verify marginal distribution matches target p(x) without bias!
+  {
+    constexpr int32_t V = 4;
+    // Target logits -> softmax probs: token 0 ~ 0.5, token 1 ~ 0.3, token 2 ~ 0.15, token 3 ~ 0.05.
+    const std::array<float, V> row_logits = {
+        std::log(0.50f), std::log(0.30f), std::log(0.15f), std::log(0.05f),
+    };
+    std::vector<float> logits(2 * V, 0.0f);
+    for (int i = 0; i < V; ++i) {
+      logits[i] = row_logits[i];
+      logits[V + i] = row_logits[i];
+    }
+
+    VellumSamplerParams sp;
+    sp.temperature = 1.0f;
+    sp.seed = 1234567;
+    NativeVellumSampler sampler(V, sp);
+
+    std::array<int, V> counts{};
+    constexpr int kTrials = 20000;
+    std::vector<int32_t> draft_one = {1};  // always propose token 1 (p=0.30)
+    for (int t = 0; t < kTrials; ++t) {
+      const auto sum = drafter.verify_span(
+          sampler, logits, V, 0, draft_one, [](int32_t) { return false; });
+      ++counts[sum.emitted_tokens[0]];
+    }
+    assert(std::fabs(static_cast<double>(counts[0]) / kTrials - 0.50) < 0.015);
+    assert(std::fabs(static_cast<double>(counts[1]) / kTrials - 0.30) < 0.015);
+    assert(std::fabs(static_cast<double>(counts[2]) / kTrials - 0.15) < 0.015);
+    assert(std::fabs(static_cast<double>(counts[3]) / kTrials - 0.05) < 0.015);
+  }
+
+  std::cout << "[PASS] test_ngram_drafter_and_verify\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: 28 Concurrent Requests Racing Through Mixed Prefill + Ragged Verify
+// ---------------------------------------------------------------------------
+
+void test_28_concurrent_mixed_batch_and_speculative(const TokenizerTable& tok) {
+  auto resolver = [&](const std::string& prompt) -> std::vector<int32_t> {
+    // Extract tag "REQ_<id>" from user prompt and echo a repeated phrase so
+    // ngram-map-k proposes & accepts drafts during decode!
+    std::string tag = "REQ_X";
+    const auto pos = prompt.rfind("REQ_");
+    if (pos != std::string::npos) {
+      std::size_t end = pos + 4;
+      while (end < prompt.size() && prompt[end] >= '0' && prompt[end] <= '9') ++end;
+      tag = prompt.substr(pos, end - pos);
+    }
+    const std::string reply =
+        "<|channel|>analysis<|message|>Plan for " + tag + " repeated_pattern_alpha.<|end|>"
+        "<|start|>assistant<|channel|>final<|message|>Result " + tag +
+        " repeated_pattern_alpha repeated_pattern_alpha.<|return|>";
+    return encode_harmony_script(tok, reply);
+  };
+
+  MockHearthAqlBackend backend(tok, resolver, /*step_delay_us=*/300);
+  HearthServerConfig cfg;
+  cfg.model_alias = "hearth-v6";
+  cfg.max_slots = 28;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.prefill_chunk_size = 512;
+  cfg.speculative_mode = HearthSpeculativeMode::NgramMapK;
+  cfg.draft_max = 8;
+
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  constexpr int kConcurrency = 28;
+  std::vector<std::thread> clients;
+  std::vector<uint8_t> passed(kConcurrency, 0);
+
+  for (int i = 0; i < kConcurrency; ++i) {
+    clients.emplace_back([&, i] {
+      const std::string tag = "REQ_" + std::to_string(i);
+      const std::string body =
+          "{\"model\":\"hearth-v6\",\"messages\":[{\"role\":\"user\",\"content\":\"Process " + tag +
+          " with repeated_pattern_alpha.\"}],\"max_tokens\":256,\"stream\":false}";
+      const auto res = server.handle_chat_json(body, "scope_" + std::to_string(i));
+      assert(res.http_status == 200);
+      assert(!res.is_error);
+      assert(res.body.find("Result " + tag + " repeated_pattern_alpha repeated_pattern_alpha.") != std::string::npos);
+      assert(res.body.find("Plan for " + tag) != std::string::npos);
+      assert(res.body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+      passed[i] = true;
+    });
+  }
+  for (auto& th : clients) th.join();
+  for (int i = 0; i < kConcurrency; ++i) assert(passed[i]);
+
+  // Verify continuous batching genuinely batched across lanes and ran ragged speculative frames!
+  assert(backend.max_frame_owners() >= 10);
+  assert(backend.mixed_frames() > 0);
+  assert(backend.ragged_verify_spans() > 0);
+  const auto ds = server.drafter_stats();
+  assert(ds.proposed > 0);
+  assert(ds.accepted > 0);
+
+  server.stop();
+  std::cout << "[PASS] test_28_concurrent_mixed_batch_and_speculative (max_owners="
+            << backend.max_frame_owners() << ", mixed_frames=" << backend.mixed_frames()
+            << ", draft_accepted=" << ds.accepted << "/" << ds.proposed << ")\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Scope-Fenced Prefix Cache Hit, Rollback & Cross-Scope Isolation
+// ---------------------------------------------------------------------------
+
+void test_prefix_cache_and_scope_fencing(const TokenizerTable& tok) {
+  auto resolver = [&](const std::string&) -> std::vector<int32_t> {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Cached OK.<|return|>");
+  };
+
+  MockHearthAqlBackend backend(tok, resolver, 0);
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.speculative_mode = HearthSpeculativeMode::None;
+
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  // Turn 1: owner "alice" warms slot 0 with a long shared system + turn 1.
+  const std::string turn1 = R"json({
+    "model": "hearth-v6",
+    "id_slot": 0,
+    "cache_prompt": true,
+    "messages": [
+      {"role": "system", "content": "Shared long system instruction for Alice prefix cache verification."},
+      {"role": "user", "content": "Turn one message from Alice."}
+    ]
+  })json";
+  const auto r1 = server.handle_chat_json(turn1, "alice");
+  assert(r1.http_status == 200);
+  assert(r1.body.find("\"cached_tokens\":0") != std::string::npos);
+  const uint64_t reuse_before = backend.prefix_reuse_calls();
+
+  // Turn 2: owner "alice" returns with matching prefix -> MUST hit prefix cache!
+  const std::string turn2 = R"json({
+    "model": "hearth-v6",
+    "id_slot": 0,
+    "cache_prompt": true,
+    "messages": [
+      {"role": "system", "content": "Shared long system instruction for Alice prefix cache verification."},
+      {"role": "user", "content": "Turn one message from Alice."},
+      {"role": "assistant", "content": "Cached OK."},
+      {"role": "user", "content": "Turn two follow-up from Alice."}
+    ]
+  })json";
+  const auto r2 = server.handle_chat_json(turn2, "alice");
+  assert(r2.http_status == 200);
+  assert(r2.body.find("\"cached_tokens\":0") == std::string::npos);
+  assert(backend.prefix_reuse_calls() > reuse_before);
+
+  // Turn 2b: owner "alice" branches with a different user question sharing the
+  // same long system prompt -> partial prefix hit MUST rollback diverged tail!
+  const std::string turn2b = R"json({
+    "model": "hearth-v6",
+    "id_slot": 0,
+    "cache_prompt": true,
+    "messages": [
+      {"role": "system", "content": "Shared long system instruction for Alice prefix cache verification."},
+      {"role": "user", "content": "A completely different branch question from Alice."}
+    ]
+  })json";
+  const auto r2b = server.handle_chat_json(turn2b, "alice");
+  assert(r2b.http_status == 200);
+  assert(r2b.body.find("\"cached_tokens\":0") == std::string::npos);
+  assert(backend.rollback_calls() > 0);  // Diverged after system prompt -> rollback!
+
+  // Turn 3: owner "bob" sends the EXACT SAME prompt to slot 0 -> MUST NOT reuse Alice's KV!
+  const uint64_t reuse_before_bob = backend.prefix_reuse_calls();
+  const uint64_t resets_before_bob = backend.reset_calls();
+  const auto r3 = server.handle_chat_json(turn2, "bob");
+  assert(r3.http_status == 200);
+  assert(r3.body.find("\"cached_tokens\":0") != std::string::npos);
+  assert(backend.prefix_reuse_calls() == reuse_before_bob);
+  assert(backend.reset_calls() > resets_before_bob);
+
+  server.stop();
+  std::cout << "[PASS] test_prefix_cache_and_scope_fencing\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Reasoning Budget Enforcement
+// ---------------------------------------------------------------------------
+
+void test_reasoning_budget_enforcement(const TokenizerTable& tok) {
+  // Model tries to ramble forever in analysis channel; reasoning_budget_tokens=4
+  // must force "<|end|><|start|>assistant<|channel|>final<|message|>" transition!
+  auto resolver = [&](const std::string&) -> std::vector<int32_t> {
+    return encode_harmony_script(
+        tok, "<|channel|>analysis<|message|>0123456789abcdefghijklmnopqrstuvwxyz<|end|>"
+             "<|start|>assistant<|channel|>final<|message|>NEVER<|return|>");
+  };
+
+  MockHearthAqlBackend backend(tok, resolver, 0, /*force_ok_after_final=*/true);
+  HearthServerConfig cfg;
+  cfg.max_slots = 2;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.speculative_mode = HearthSpeculativeMode::NgramMapK;
+
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  const std::string body = R"json({
+    "model": "hearth-v6",
+    "reasoning_budget_tokens": 4,
+    "messages": [{"role": "user", "content": "Think briefly."}],
+    "max_tokens": 64
+  })json";
+  const auto res = server.handle_chat_json(body);
+  assert(res.http_status == 200);
+  assert(res.body.find("\"reasoning_content\":\"0123\"") != std::string::npos);
+  assert(res.body.find("\"content\":\"OK\"") != std::string::npos);
+  assert(res.body.find("\"finish_reason\":\"stop\"") != std::string::npos);
+
+  server.stop();
+  std::cout << "[PASS] test_reasoning_budget_enforcement\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Live HttpEdge End-to-End (SSE, Tool Call, /health, /slots, Evict, Cancel)
+// ---------------------------------------------------------------------------
+
+void test_live_http_edge_sse_tools_cancel_and_evict(const TokenizerTable& tok) {
+  auto resolver = [&](const std::string& prompt) -> std::vector<int32_t> {
+    if (prompt.find("CALL_TOOL") != std::string::npos) {
+      return encode_harmony_script(
+          tok,
+          "<|channel|>analysis<|message|>Need weather tool.<|end|>"
+          "<|start|>assistant<|channel|>commentary to=functions.get_weather<|constrain|>json"
+          "<|message|>{\"city\":\"Portland\"}<|call|>");
+    }
+    if (prompt.find("SLOW_STREAM") != std::string::npos) {
+      std::string long_body = "<|channel|>final<|message|>";
+      for (int i = 0; i < 300; ++i) long_body += "tok" + std::to_string(i) + "_";
+      long_body += "<|return|>";
+      return encode_harmony_script(tok, long_body);
+    }
+    return encode_harmony_script(
+        tok,
+        "<|channel|>analysis<|message|>Quick thought.<|end|>"
+        "<|start|>assistant<|channel|>final<|message|>Hello live HTTP!<|return|>");
+  };
+
+  MockHearthAqlBackend backend(tok, resolver, /*step_delay_us=*/3000);
+  HearthServerConfig srv_cfg;
+  srv_cfg.model_alias = "hearth-v6";
+  srv_cfg.serve_id = "hearth-test";
+  srv_cfg.serve_generation = 7;
+  srv_cfg.max_slots = 4;
+  srv_cfg.max_ctx_per_slot = 4096;
+
+  HearthServer server(backend, tok, srv_cfg);
+  std::string err;
+  assert(server.start(err));
+
+  HttpEdgeConfig edge_cfg;
+  edge_cfg.host = "127.0.0.1";
+  edge_cfg.port = 0;  // ephemeral port
+  edge_cfg.workers = 8;
+  edge_cfg.max_body_bytes = 1u << 20;
+  edge_cfg.read_timeout_ms = 5000;
+
+  HttpEdge edge(edge_cfg);
+  server.bind_http_edge(edge);
+  assert(edge.start(&err));
+  const uint16_t port = edge.bound_port();
+  assert(port != 0);
+
+  std::thread edge_thread([&] { edge.serve_forever(); });
+
+  // 7a. GET /health, GET /props (full Hearth health JSON), GET /v1/models, GET /slots
+  {
+    const std::string health = http_roundtrip(port, make_http_get("/health"));
+    assert(health.find("200 OK") != std::string::npos);
+    assert(health.find("hearth:hearth-v6:ngram-map-k") != std::string::npos);
+
+    const std::string props = http_roundtrip(port, make_http_get("/props"));
+    assert(props.find("200 OK") != std::string::npos);
+    assert(props.find("\"status\":\"ok\"") != std::string::npos);
+    assert(props.find("\"global_kv_quant\":\"tq4\"") != std::string::npos);
+    assert(props.find("\"slots_total\":4") != std::string::npos);
+
+    const std::string models = http_roundtrip(port, make_http_get("/v1/models"));
+    assert(models.find("200 OK") != std::string::npos);
+    assert(models.find("\"id\":\"hearth-v6\"") != std::string::npos);
+
+    const std::string slots = http_roundtrip(port, make_http_get("/slots"));
+    assert(slots.find("200 OK") != std::string::npos);
+    assert(slots.find("\"state\":\"idle\"") != std::string::npos);
+  }
+
+  // 7b. Streaming SSE with reasoning_content + tool_calls end-to-end.
+  {
+    const std::string body = R"json({
+      "model": "hearth-v6",
+      "stream": true,
+      "tools": [{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}],
+      "messages": [{"role":"user","content":"CALL_TOOL"}]
+    })json";
+    const std::string resp = http_roundtrip(port, make_http_post("/v1/chat/completions", body));
+    assert(resp.find("200 OK") != std::string::npos);
+    assert(resp.find("text/event-stream") != std::string::npos);
+    assert(resp.find("\"reasoning_content\":\"") != std::string::npos);
+    assert(resp.find("\"tool_calls\":[") != std::string::npos);
+    assert(resp.find("\"name\":\"get_weather\"") != std::string::npos);
+    assert(resp.find("Portland") != std::string::npos);
+    assert(resp.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+    assert(resp.find("data: [DONE]") != std::string::npos);
+  }
+
+  // 7c. Streaming SSE with reasoning_content + final content.
+  {
+    const std::string body = R"json({
+      "model": "hearth-v6",
+      "stream": true,
+      "messages": [{"role":"user","content":"Say hello"}]
+    })json";
+    const std::string resp = http_roundtrip(port, make_http_post("/v1/chat/completions", body));
+    assert(resp.find("200 OK") != std::string::npos);
+    assert(resp.find("\"reasoning_content\":\"") != std::string::npos);
+    assert(resp.find("\"content\":\"") != std::string::npos);
+    assert(resp.find("\"finish_reason\":\"stop\"") != std::string::npos);
+    assert(resp.find("data: [DONE]") != std::string::npos);
+  }
+
+  // 7d. Client disconnect mid-stream -> cancels lane and releases slot cleanly!
+  {
+    const int fd = connect_loopback(port);
+    const std::string body = R"json({
+      "model": "hearth-v6",
+      "stream": true,
+      "max_tokens": 256,
+      "messages": [{"role":"user","content":"SLOW_STREAM"}]
+    })json";
+    const std::string req = make_http_post("/v1/chat/completions", body);
+    assert(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+
+    // Read initial HTTP headers + first SSE data chunk, then abruptly close socket.
+    std::string partial;
+    char buf[512];
+    while (partial.find("data:") == std::string::npos) {
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      assert(n > 0);
+      partial.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+
+    // Wait briefly and verify all 4 slots return to idle cleanly!
+    bool all_idle = false;
+    for (int tries = 0; tries < 100; ++tries) {
+      const std::string health = server.health_json();
+      if (health.find("\"slots_active\":0") != std::string::npos &&
+          health.find("\"slots_queued\":0") != std::string::npos) {
+        all_idle = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    assert(all_idle);
+  }
+
+  // 7e. Operator /slots/evict with exact SlotEvictionPin vs mismatched pin.
+  {
+    const std::string bad_evict = http_roundtrip(
+        port, make_http_post("/slots/evict",
+                             "{\"serve_id\":\"wrong\",\"serve_generation\":7,\"request_id\":1,"
+                             "\"lease_generation\":1,\"slot_id\":0,\"task_id\":1}"));
+    assert(bad_evict.find("409 Conflict") != std::string::npos);
+
+    // Start a slow request on slot 0, read its live pin from /slots, and evict it!
+    std::thread slow_client([&] {
+      const std::string body = R"json({
+        "model": "hearth-v6",
+        "id_slot": 0,
+        "max_tokens": 600,
+        "messages": [{"role":"user","content":"SLOW_STREAM"}]
+      })json";
+      const std::string resp = http_roundtrip(port, make_http_post("/v1/chat/completions", body));
+      assert(resp.find("499 Request Cancelled") != std::string::npos);
+    });
+
+    uint64_t req_id = 0, lease_gen = 0, task_id = 0;
+    for (int tries = 0; tries < 100; ++tries) {
+      const std::string slots_str = server.slots_json();
+      const auto arr = native_json_wire::array(slots_str);
+      const auto s0 = native_json_wire::object(arr[0]);
+      if (s0.at("is_processing") == "true") {
+        req_id = native_json_wire::unsigned_integer(s0.at("request_id"), "request_id");
+        lease_gen = native_json_wire::unsigned_integer(s0.at("lease_generation"), "lease_generation");
+        task_id = native_json_wire::unsigned_integer(s0.at("task_id"), "task_id");
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    assert(req_id > 0 && lease_gen > 0 && task_id > 0);
+
+    const std::string pin_json =
+        "{\"serve_id\":\"hearth-test\",\"serve_generation\":7,\"request_id\":" +
+        std::to_string(req_id) + ",\"lease_generation\":" + std::to_string(lease_gen) +
+        ",\"slot_id\":0,\"task_id\":" + std::to_string(task_id) + "}";
+    const std::string evict_resp = http_roundtrip(port, make_http_post("/slots/evict", pin_json));
+    assert(evict_resp.find("200 OK") != std::string::npos);
+    assert(evict_resp.find("\"evicted\":true") != std::string::npos);
+
+    slow_client.join();
+  }
+
+  edge.stop();
+  edge_thread.join();
+  server.stop();
+  std::cout << "[PASS] test_live_http_edge_sse_tools_cancel_and_evict\n";
+}
+
+}  // namespace
+
+int main() {
+  const TokenizerTable tok = make_harmony_test_tokenizer();
+  test_harmony_request_and_prompt(tok);
+  test_harmony_stream_parser();
+  test_ngram_drafter_and_verify();
+  test_28_concurrent_mixed_batch_and_speculative(tok);
+  test_prefix_cache_and_scope_fencing(tok);
+  test_reasoning_budget_enforcement(tok);
+  test_live_http_edge_sse_tools_cancel_and_evict(tok);
+  std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
+  return 0;
+}
