@@ -1671,11 +1671,12 @@ class HearthServer {
             cfg_.draft_max,
             std::min<int32_t>(std::max<int32_t>(0, rem_gen - 1), std::max<int32_t>(0, rem_ctx)));
 
-        // Solo adaptive draft cost guard: at C<=2, jumping from fast M=1 to M>1
-        // costs ~6-10 ms when cold prose misses. Back off exponentially on consecutive
-        // misses so cold C=1 runs at raw M=1 speed (~50 tok/s) while keeping full
-        // draft_max for repeating solo turns and all concurrent batches (C>=3).
-        if (active_decode_lanes <= 2 && max_draft_now > 0) {
+        // Per-slot MoE speculative cost guard across ALL concurrencies (C=1..28):
+        // On a 128-expert top-4 MoE, unaccepted draft rows multiply unique experts
+        // read per step (e.g. 6 slots x 13 rows reads ~91% of all 60 GiB MoE weights!).
+        // Exponentially cool down cold prose slots that fail to accept >=2 drafts,
+        // while keeping full draft_max unlocked for repeating / returning slots.
+        if (max_draft_now > 0) {
           if (s.draft_cooldown > 0) {
             --s.draft_cooldown;
             max_draft_now = 0;
@@ -1692,9 +1693,8 @@ class HearthServer {
               vocab_size,
               s.draft_buf,
               [&](int32_t tok) { return !s.task->req.ignore_eos && is_eog_token(tok); });
-          // At C<=2, leaving fast M=1 (~20 ms) for M>1 (~32 ms) only beats M=1 if
-          // we have a multi-token continuation (>=3 tokens); drop 1..2-token blips.
-          if (active_decode_lanes <= 2 && s.draft_buf.size() < 3u) {
+          // Drop weak 1..2-token blips unless already hot at high concurrency.
+          if (s.draft_buf.size() < 3u && !(active_decode_lanes >= 16 && s.draft_miss_streak == 0)) {
             s.draft_buf.clear();
           }
         }
@@ -1813,16 +1813,14 @@ class HearthServer {
         s.draft_accepted += static_cast<uint64_t>(summary.n_draft_accepted);
         if (summary.n_draft_proposed > 0) {
           const bool profitable =
-              (active_decode_lanes <= 2) ? (summary.n_draft_accepted >= 2)
-                                         : (summary.n_draft_accepted > 0);
+              (active_decode_lanes >= 16) ? (summary.n_draft_accepted >= 1)
+                                          : (summary.n_draft_accepted >= 2);
           if (profitable) {
             s.draft_miss_streak = 0;
             s.draft_cooldown = 0;
           } else {
             s.draft_miss_streak = std::min<int32_t>(s.draft_miss_streak + 1, 6);
-            if (active_decode_lanes <= 2) {
-              s.draft_cooldown = std::min<int32_t>(32, 2 << std::min<int32_t>(s.draft_miss_streak, 4));
-            }
+            s.draft_cooldown = std::min<int32_t>(32, 2 << std::min<int32_t>(s.draft_miss_streak, 4));
           }
         }
         s.kv_len = summary.valid_kv_len;
