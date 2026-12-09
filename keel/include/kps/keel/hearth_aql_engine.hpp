@@ -208,7 +208,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
     }
     try {
       auto bundle = HearthGgufBundle::open(std::string(gguf_path));
-      return load_from_bundle(std::move(bundle), err);
+      auto loras = HearthLoraSet::load(opts_.lora_adapters);
+      return load_from_bundle(std::move(bundle), loras, err);
     } catch (const std::exception& ex) {
       err = std::string("Hearth load_model failed: ") + ex.what();
       return false;
@@ -216,14 +217,19 @@ class HearthAqlEngine final : public HearthAqlBackend {
   }
 
   // Load directly from in-memory shard buffers (for host ASan+UBSan unit tests).
-  bool load_model_from_memory(std::vector<std::span<const uint8_t>> shards, std::string& err) {
+  bool load_model_from_memory(
+      std::vector<std::span<const uint8_t>> shards,
+      std::string& err,
+      const std::vector<std::pair<std::span<const uint8_t>, float>>& memory_loras = {}) {
     if (!initialized_) {
       err = "HearthAqlEngine::init must be called before load_model_from_memory";
       return false;
     }
     try {
       auto bundle = HearthGgufBundle::from_memory_shards(std::move(shards));
-      return load_from_bundle(std::move(bundle), err);
+      auto loras = memory_loras.empty() ? HearthLoraSet::load(opts_.lora_adapters)
+                                        : HearthLoraSet::from_memory(memory_loras);
+      return load_from_bundle(std::move(bundle), loras, err);
     } catch (const std::exception& ex) {
       err = std::string("Hearth load_model_from_memory failed: ") + ex.what();
       return false;
@@ -254,6 +260,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
 #endif
     host_bundle_.reset();
     host_weights_ = {};
+    host_merged_tensors_.clear();
     host_swa_k_.clear();
     host_swa_v_.clear();
     host_glob_k_.clear();
@@ -467,7 +474,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     std::vector<int32_t> pages;
   };
 
-  bool load_from_bundle(HearthGgufBundle bundle, std::string& err) {
+  bool load_from_bundle(HearthGgufBundle bundle, const HearthLoraSet& loras, std::string& err) {
     HearthModelWeights weights = bundle.bind_weights();
     arch_ = weights.arch;
     arch_.swa_ring = std::max(opts_.swa_ring_tokens, arch_.sliding_window + 64);
@@ -520,13 +527,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
         static_cast<uint64_t>(bytes_per_token_global);
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    if (!upload_weights_and_alloc_pools_kfd(weights, err)) return false;
+    if (!upload_weights_and_alloc_pools_kfd(weights, loras, err)) return false;
     // Immediately release host GGUF mmap so Linux frees the 60 GiB page cache!
     bundle = {};
 #else
-    (void)err;
     host_bundle_ = std::make_unique<HearthGgufBundle>(std::move(bundle));
     host_weights_ = host_bundle_->bind_weights();
+    if (!apply_loras_host(host_weights_, loras, err)) return false;
     alloc_host_pools();
 #endif
 
@@ -693,12 +700,17 @@ class HearthAqlEngine final : public HearthAqlBackend {
   }
 
   // Pack weights into 2 MiB-aligned 4 GiB-chunked coherent UMA slabs (low TLB misses, fast ioctl).
-  bool upload_weights_and_alloc_pools_kfd(const HearthModelWeights& w, std::string& err) {
+  // Any configured LoRA adapters are merged cleanly into matching dense/Q8_0 weights during slab copy
+  // so runtime inference pays zero LoRA overhead.
+  bool upload_weights_and_alloc_pools_kfd(
+      const HearthModelWeights& w, const HearthLoraSet& loras, std::string& err) {
     constexpr size_t kSlabCap = 4ull << 30;  // 4 GiB per KFD BO slab
     constexpr size_t kAlign = 256u;
 
     enum class CopyKind : uint8_t { Raw = 0, F32ToBf16 = 1, Mxfp4Soa = 2 };
     struct CopyItem {
+      const GgufTensorView* tv = nullptr;
+      const std::vector<HearthLoraContribution>* lora = nullptr;
       const uint8_t* src = nullptr;
       size_t src_bytes = 0;
       size_t bytes = 0;
@@ -712,9 +724,18 @@ class HearthAqlEngine final : public HearthAqlBackend {
     };
     std::vector<CopyItem> items;
     items.reserve(700);
+    size_t matched_lora_tensors = 0;
 
     auto add = [&](const GgufTensorView& tv, uint64_t* out_va, bool to_bf16 = false) {
       CopyItem it{};
+      it.tv = &tv;
+      it.lora = loras.empty() ? nullptr : loras.find(tv.name);
+      if (it.lora) {
+        if (tv.format != VellumQuantFormat::Q8_0 && tv.format != VellumQuantFormat::F32) {
+          throw std::runtime_error("LoRA merge unsupported for tensor format of " + tv.name);
+        }
+        ++matched_lora_tensors;
+      }
       it.src = tv.data;
       it.src_bytes = tv.n_bytes;
       it.bytes = to_bf16 ? (tv.n_bytes / 2u) : tv.n_bytes;
@@ -793,6 +814,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
       add(lw.down_exps_bias, &dl.down_b);
     }
 
+    if (!loras.empty() && matched_lora_tensors != loras.target_tensor_count()) {
+      err = "LoRA adapter referenced " + std::to_string(loras.target_tensor_count()) +
+            " tensor(s) but only " + std::to_string(matched_lora_tensors) +
+            " matched Hearth dense/Q8_0 base weights";
+      return false;
+    }
+
     size_t idx = 0;
     while (idx < items.size()) {
       size_t slab_sz = 0;
@@ -817,7 +845,15 @@ class HearthAqlEngine final : public HearthAqlBackend {
       auto copy_one = [&](size_t i) {
         const auto& it = items[idx + i];
         uint8_t* dst = slab.cpu_bytes() + offs[i];
-        if (it.kind == CopyKind::Raw) {
+        if (it.lora != nullptr) {
+          if (it.kind == CopyKind::F32ToBf16) {
+            HearthLoraSet::merge_into_f32_to_bf16(*it.tv, *it.lora, reinterpret_cast<uint16_t*>(dst));
+          } else if (it.tv->format == VellumQuantFormat::Q8_0) {
+            HearthLoraSet::merge_into_q8_0(*it.tv, *it.lora, dst);
+          } else {
+            HearthLoraSet::merge_into_f32(*it.tv, *it.lora, reinterpret_cast<float*>(dst));
+          }
+        } else if (it.kind == CopyKind::Raw) {
           std::memcpy(dst, it.src, it.bytes);
         } else if (it.kind == CopyKind::F32ToBf16) {
           const float* sf = reinterpret_cast<const float*>(it.src);
@@ -1657,6 +1693,43 @@ class HearthAqlEngine final : public HearthAqlBackend {
   // Host C++20 Reference Path (Exact Math Mirror for Host ASan+UBSan Tests)
   // =========================================================================
 
+  bool apply_loras_host(HearthModelWeights& w, const HearthLoraSet& loras, std::string& err) {
+    host_merged_tensors_.clear();
+    if (loras.empty()) return true;
+    size_t matched = 0;
+    auto maybe_merge = [&](GgufTensorView& tv) {
+      const auto* contribs = loras.find(tv.name);
+      if (!contribs) return;
+      ++matched;
+      std::vector<uint8_t> buf(tv.n_bytes);
+      if (tv.format == VellumQuantFormat::Q8_0) {
+        HearthLoraSet::merge_into_q8_0(tv, *contribs, buf.data());
+      } else if (tv.format == VellumQuantFormat::F32) {
+        HearthLoraSet::merge_into_f32(tv, *contribs, reinterpret_cast<float*>(buf.data()));
+      } else {
+        throw std::runtime_error("LoRA merge unsupported for host tensor format of " + tv.name);
+      }
+      host_merged_tensors_.push_back(std::move(buf));
+      tv.data = host_merged_tensors_.back().data();
+    };
+
+    maybe_merge(w.token_embd);
+    maybe_merge(w.output_weight);
+    for (auto& lw : w.layers) {
+      maybe_merge(lw.attn_q_weight);
+      maybe_merge(lw.attn_k_weight);
+      maybe_merge(lw.attn_v_weight);
+      maybe_merge(lw.attn_output_weight);
+      maybe_merge(lw.router_weight);
+    }
+    if (matched != loras.target_tensor_count()) {
+      err = "host LoRA adapter referenced " + std::to_string(loras.target_tensor_count()) +
+            " tensor(s) but only " + std::to_string(matched) + " matched Hearth base weights";
+      return false;
+    }
+    return true;
+  }
+
   void alloc_host_pools() {
     const size_t swa_elems =
         static_cast<size_t>(arch_.n_swa_layers()) * static_cast<size_t>(opts_.max_slots) *
@@ -2068,6 +2141,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
   // Host reference buffers (unused when Catalyst-AQL is active).
   std::unique_ptr<HearthGgufBundle> host_bundle_;
   HearthModelWeights host_weights_{};
+  std::vector<std::vector<uint8_t>> host_merged_tensors_;
   std::vector<uint16_t> host_swa_k_, host_swa_v_;
   std::vector<uint8_t> host_glob_k_, host_glob_v_;
   std::vector<uint16_t> host_glob_k_sc_, host_glob_v_sc_;

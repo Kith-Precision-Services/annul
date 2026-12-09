@@ -17,6 +17,7 @@
 #endif
 
 #include <atomic>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -54,6 +56,7 @@ struct CliOptions {
   int32_t prefill_chunk{2048};
   bool enable_aql_rings{true};
   int32_t device_ordinal{0};
+  std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
   bool show_help{false};
 };
 
@@ -62,6 +65,7 @@ void print_usage(const char* argv0) {
       << "Usage: " << argv0 << " --model <gguf-path> [options]\n"
       << "Options:\n"
       << "  --model <path>                 Path to Hearth GGUF (single or shard 1)\n"
+      << "  --lora <path>[:scale]          LoRA GGUF merged at load time (repeatable; default scale 1.0)\n"
       << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
       << "  --port <port>                  TCP listen port (default: 8140)\n"
       << "  --alias <name>                 Served model ID alias (default: hearth-v6)\n"
@@ -104,6 +108,27 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.model_path = std::string(v);
+    } else if (arg == "--lora") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      kps::keel::HearthLoraSpec spec{};
+      spec.path = std::string(v);
+      spec.scale = 1.0f;
+      const auto colon = v.rfind(':');
+      if (colon != std::string_view::npos && colon > 0 && colon + 1 < v.size()) {
+        std::string scale_str(v.substr(colon + 1));
+        char* end = nullptr;
+        const float parsed = std::strtof(scale_str.c_str(), &end);
+        if (end != nullptr && *end == '\0' && std::isfinite(parsed)) {
+          spec.path = std::string(v.substr(0, colon));
+          spec.scale = parsed;
+        }
+      }
+      if (spec.path.empty()) {
+        err = "invalid --lora value: " + std::string(v);
+        return false;
+      }
+      opts.lora_adapters.push_back(std::move(spec));
     } else if (arg == "--host") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -244,6 +269,7 @@ int main(int argc, char** argv) {
   init_opts.enable_aql_rings = opts.enable_aql_rings;
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.catalyst_hsaco_path = opts.hsaco_path;
+  init_opts.lora_adapters = opts.lora_adapters;
 
   if (!backend->init(init_opts, err)) {
     std::cerr << "annul_hearth_serve: backend init failed: " << err << "\n";
@@ -273,6 +299,7 @@ int main(int argc, char** argv) {
   srv_cfg.prefill_chunk_size = opts.prefill_chunk;
   srv_cfg.speculative_mode = opts.speculative;
   srv_cfg.draft_max = opts.draft_max;
+  srv_cfg.lora_adapters = opts.lora_adapters;
 
   kps::serve::HearthServer server(*backend, tokenizer, srv_cfg);
   if (!server.start(err)) {
@@ -313,6 +340,7 @@ int main(int argc, char** argv) {
             << " kv_pool_tokens=" << kv.total_token_capacity
             << " speculative=" << kps::serve::hearth_speculative_mode_name(opts.speculative)
             << " draft_max=" << opts.draft_max
+            << " loras=" << opts.lora_adapters.size()
             << "\n";
 
   edge.serve_forever();

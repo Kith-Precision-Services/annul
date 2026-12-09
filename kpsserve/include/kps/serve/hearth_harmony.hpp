@@ -779,6 +779,20 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
     if (!s.empty()) segs.push_back(HearthRenderedSegment{false, std::string(s)});
   };
 
+  // Filter tools based on tool_choice up front so the canonical Harmony system
+  // header includes the commentary-channel routing rule whenever tools are active.
+  std::vector<HearthToolSpec> active_tools;
+  if (req.tool_choice.mode != HearthToolChoiceMode::None) {
+    if (req.tool_choice.mode == HearthToolChoiceMode::Named) {
+      for (const auto& t : req.tools) {
+        if (t.name == req.tool_choice.named_function) active_tools.push_back(t);
+      }
+      if (active_tools.empty()) active_tools = req.tools;
+    } else {
+      active_tools = req.tools;
+    }
+  }
+
   // 1. Canonical Harmony system message.
   const std::string effort = req.reasoning_effort.empty() ? "medium" : req.reasoning_effort;
   std::string sys_text =
@@ -787,6 +801,9 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
       "Current date: " + std::string(current_date) + "\n\n"
       "Reasoning: " + effort + "\n\n"
       "# Valid channels: analysis, commentary, final. Channel must be included for every message.";
+  if (!active_tools.empty()) {
+    sys_text += "\nCalls to these tools must go to the commentary channel: 'functions'.";
+  }
   special("<|start|>");
   text("system");
   special("<|message|>");
@@ -804,19 +821,6 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
       dev_instructions += req.messages[idx].content;
     }
     ++idx;
-  }
-
-  // Filter tools based on tool_choice.
-  std::vector<HearthToolSpec> active_tools;
-  if (req.tool_choice.mode != HearthToolChoiceMode::None) {
-    if (req.tool_choice.mode == HearthToolChoiceMode::Named) {
-      for (const auto& t : req.tools) {
-        if (t.name == req.tool_choice.named_function) active_tools.push_back(t);
-      }
-      if (active_tools.empty()) active_tools = req.tools;
-    } else {
-      active_tools = req.tools;
-    }
   }
 
   if (req.tool_choice.mode == HearthToolChoiceMode::Required && !active_tools.empty()) {

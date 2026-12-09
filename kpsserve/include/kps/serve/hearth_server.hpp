@@ -419,6 +419,7 @@ struct HearthServerConfig {
   int32_t ngram_max{12};
   bool shared_ngram_map{true};
   std::string current_date{"2026-01-01"};
+  std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
 };
 
 class HearthServer {
@@ -512,7 +513,8 @@ class HearthServer {
     });
     edge.set_slots_handler([this]() { return slots_json(); });
     edge.set_models_handler([this]() { return models_json(); });
-    edge.set_props_handler([this]() { return health_json(); });
+    edge.set_props_handler([this]() { return props_json(); });
+    edge.set_lora_adapters_handler([this]() { return lora_adapters_json(); });
     edge.set_interweave_handler([this]() { return health_json(); });
     edge.set_model_utility_handler([this](HttpRequest&& req) {
       return handle_utility_request(std::move(req));
@@ -670,6 +672,44 @@ class HearthServer {
     out += ",\"draft_accept_rate\":";
     out += rate_buf;
     out += "}";
+    return out;
+  }
+
+  // GET /props JSON payload (compatible with kps-engine / kps-alias-queue serveWindowFromModels).
+  [[nodiscard]] std::string props_json() const {
+    const std::string health = health_json();
+    // Inject props-specific keys cleanly before the closing brace of health_json().
+    std::string out;
+    out.reserve(health.size() + 384);
+    out.append(health.data(), health.size() - 1);
+    out += ",\"total_slots\":" + std::to_string(cfg_.max_slots);
+    out += ",\"model_path\":";
+    out += hearth_json::quote(cfg_.model_path.empty() ? cfg_.model_alias : cfg_.model_path);
+    out += ",\"default_generation_settings\":{\"n_ctx\":" + std::to_string(cfg_.max_ctx_per_slot);
+    out += ",\"params\":{\"n_predict\":-1,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":0}}";
+    out += ",\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false}";
+    out += ",\"lora_adapters_count\":" + std::to_string(cfg_.lora_adapters.size());
+    out += "}";
+    return out;
+  }
+
+  // GET /lora-adapters JSON array payload.
+  [[nodiscard]] std::string lora_adapters_json() const {
+    std::string out = "[";
+    out.reserve(cfg_.lora_adapters.size() * 160 + 8);
+    for (std::size_t i = 0; i < cfg_.lora_adapters.size(); ++i) {
+      if (i != 0) out.push_back(',');
+      char scale_buf[32];
+      std::snprintf(scale_buf, sizeof(scale_buf), "%.6g",
+                    static_cast<double>(cfg_.lora_adapters[i].scale));
+      out += "{\"id\":" + std::to_string(i);
+      out += ",\"path\":";
+      out += hearth_json::quote(cfg_.lora_adapters[i].path);
+      out += ",\"scale\":";
+      out += scale_buf;
+      out += ",\"task_name\":\"\",\"prompt_prefix\":\"\"}";
+    }
+    out.push_back(']');
     return out;
   }
 
@@ -969,6 +1009,8 @@ class HearthServer {
 
     uint64_t draft_proposed{0};
     uint64_t draft_accepted{0};
+    int32_t draft_miss_streak{0};
+    int32_t draft_cooldown{0};
     std::chrono::steady_clock::time_point t_start{};
     std::chrono::steady_clock::time_point t_prefill_done{};
     bool sse_role_emitted{false};
@@ -1293,6 +1335,8 @@ class HearthServer {
     drafter_.index_range(s.local_ngram, s.history, 0);
     s.draft_proposed = 0;
     s.draft_accepted = 0;
+    s.draft_miss_streak = 0;
+    s.draft_cooldown = 0;
     s.t_start = std::chrono::steady_clock::now();
     s.t_prefill_done = s.t_start;
     s.sse_role_emitted = false;
@@ -1609,6 +1653,11 @@ class HearthServer {
       std::array<SlotRuntime*, kps::keel::kHearthMaxDecodeOwners> decode_slots{};
       std::array<SlotRuntime*, kps::keel::kHearthMaxPrefillOwners> prefill_slots{};
 
+      int32_t active_decode_lanes = 0;
+      for (const auto& sp : slots_) {
+        if (sp->phase == SlotPhase::Decode) ++active_decode_lanes;
+      }
+
       for (auto& sp : slots_) {
         auto& s = *sp;
         if (s.phase != SlotPhase::Decode) continue;
@@ -1618,9 +1667,22 @@ class HearthServer {
         const bool forced_active = s.sampler && s.sampler->reasoning_fsm().forced_token().has_value();
         const int32_t rem_gen = s.max_new_tokens - s.generated_tokens;
         const int32_t rem_ctx = cfg_.max_ctx_per_slot - s.kv_len - 1;
-        const int32_t max_draft_now = std::min<int32_t>(
+        int32_t max_draft_now = std::min<int32_t>(
             cfg_.draft_max,
             std::min<int32_t>(std::max<int32_t>(0, rem_gen - 1), std::max<int32_t>(0, rem_ctx)));
+
+        // Solo adaptive draft cost guard: at C<=2, jumping from fast M=1 to M>1
+        // costs ~6-10 ms when cold prose misses. Back off exponentially on consecutive
+        // misses so cold C=1 runs at raw M=1 speed (~50 tok/s) while keeping full
+        // draft_max for repeating solo turns and all concurrent batches (C>=3).
+        if (active_decode_lanes <= 2 && max_draft_now > 0) {
+          if (s.draft_cooldown > 0) {
+            --s.draft_cooldown;
+            max_draft_now = 0;
+          } else if (s.draft_miss_streak > 0) {
+            max_draft_now = std::min<int32_t>(max_draft_now, 4);
+          }
+        }
 
         if (drafter_.enabled() && !forced_active && max_draft_now > 0) {
           drafter_.propose(
@@ -1630,6 +1692,11 @@ class HearthServer {
               vocab_size,
               s.draft_buf,
               [&](int32_t tok) { return !s.task->req.ignore_eos && is_eog_token(tok); });
+          // At C<=2, leaving fast M=1 (~20 ms) for M>1 (~32 ms) only beats M=1 if
+          // we have a multi-token continuation (>=3 tokens); drop 1..2-token blips.
+          if (active_decode_lanes <= 2 && s.draft_buf.size() < 3u) {
+            s.draft_buf.clear();
+          }
         }
 
         s.step_n_draft = static_cast<int32_t>(s.draft_buf.size());
@@ -1744,6 +1811,20 @@ class HearthServer {
 
         s.draft_proposed += static_cast<uint64_t>(summary.n_draft_proposed);
         s.draft_accepted += static_cast<uint64_t>(summary.n_draft_accepted);
+        if (summary.n_draft_proposed > 0) {
+          const bool profitable =
+              (active_decode_lanes <= 2) ? (summary.n_draft_accepted >= 2)
+                                         : (summary.n_draft_accepted > 0);
+          if (profitable) {
+            s.draft_miss_streak = 0;
+            s.draft_cooldown = 0;
+          } else {
+            s.draft_miss_streak = std::min<int32_t>(s.draft_miss_streak + 1, 6);
+            if (active_decode_lanes <= 2) {
+              s.draft_cooldown = std::min<int32_t>(32, 2 << std::min<int32_t>(s.draft_miss_streak, 4));
+            }
+          }
+        }
         s.kv_len = summary.valid_kv_len;
 
         std::string kv_err;

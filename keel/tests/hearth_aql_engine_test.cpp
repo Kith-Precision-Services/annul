@@ -239,7 +239,96 @@ int main() {
   const float d4 = max_diff(fp16, tq4);
   assert(d8 < 0.05f);
   assert(d4 < 0.25f);
-  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify & rollback\n",
+
+  // Verify load-time GGUF LoRA merge (F16 rank-4 adapter with alpha=8.0, stacked + scale=0 skip).
+  {
+    constexpr uint64_t kD = 64, kQ = 256, kR = 4;
+    auto make_f16_mat = [](size_t count, float val) {
+      std::vector<uint8_t> out(count * 2u);
+      const uint16_t h = quant::f32_to_f16(val);
+      for (size_t i = 0; i < count; ++i) quant::store_le16(out.data() + i * 2u, h);
+      return out;
+    };
+    std::vector<TSpec> lt;
+    lt.push_back({"blk.0.attn_q.weight.lora_a", 1, {kD, kR}, make_f16_mat(kD * kR, 0.25f)});
+    lt.push_back({"blk.0.attn_q.weight.lora_b", 1, {kR, kQ}, make_f16_mat(kR * kQ, 0.50f)});
+    const auto lora_buf = emit_gguf({}, {{"adapter.lora.alpha", 8.0f}}, {}, lt);
+
+    // Zero-scale adapter must be a bit-exact no-op vs base FP16 run.
+    {
+      HearthAqlEngine eng;
+      HearthInitOptions opts{};
+      opts.max_slots = 4;
+      opts.max_ctx_per_slot = 512;
+      opts.total_global_kv_tokens = 1024;
+      opts.global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+      std::string err;
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({s0, s1}, err, {{lora_buf, 0.0f}}));
+      assert(eng.alloc_slot(0, 512, 2001, err));
+      assert(eng.alloc_slot(1, 512, 2002, err));
+      std::array<int32_t, 4> prompt{1, 5, 11, 19};
+      HearthMixedFrame pf{};
+      pf.prefill_owners = 1;
+      pf.prefill[0] = {0, 0, 4, prompt, true};
+      HearthForwardOutput out{};
+      assert(eng.forward_mixed_frame(pf, out, err));
+      std::array<int32_t, 3> ver0{7, 9, 13};
+      std::array<int32_t, 1> dec1{2};
+      HearthMixedFrame df{};
+      df.decode_owners = 2;
+      df.decode[0] = {0, 4, 3, ver0, true};
+      df.decode[1] = {1, 0, 1, dec1, true};
+      assert(eng.forward_mixed_frame(df, out, err));
+      std::vector<float> zero_row(out.logits.begin(), out.logits.begin() + 32);
+      assert(max_diff(fp16, zero_row) < 1e-6f);
+    }
+
+    // Active stacked LoRA (scale=1.0 + scale=0.5) must shift weights & produce finite, distinct logits.
+    {
+      HearthAqlEngine eng;
+      HearthInitOptions opts{};
+      opts.max_slots = 4;
+      opts.max_ctx_per_slot = 512;
+      opts.total_global_kv_tokens = 1024;
+      opts.global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+      std::string err;
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({s0, s1}, err, {{lora_buf, 1.0f}, {lora_buf, 0.5f}}));
+      assert(eng.alloc_slot(0, 512, 3001, err));
+      std::array<int32_t, 4> prompt{1, 5, 11, 19};
+      HearthMixedFrame pf{};
+      pf.prefill_owners = 1;
+      pf.prefill[0] = {0, 0, 4, prompt, true};
+      HearthForwardOutput out{};
+      assert(eng.forward_mixed_frame(pf, out, err));
+      for (float v : out.logits) assert(std::isfinite(v));
+      std::vector<float> lora_row(out.logits.begin(), out.logits.begin() + 32);
+      assert(max_diff(fp16, lora_row) > 1e-3f);
+    }
+
+    // Exact numeric check of F32->BF16 merge: alpha=8, rank=4, scale=1.5 => eff_scale=3.0;
+    // delta = 3.0 * sum_{j=0..3} (0.5 * 0.25) = 3.0 * 0.5 = 1.5 added to base 0.25 => 1.75.
+    {
+      const auto lset = HearthLoraSet::from_memory({{lora_buf, 1.5f}});
+      const auto* contribs = lset.find("blk.0.attn_q.weight");
+      assert(contribs != nullptr && contribs->size() == 1);
+      std::vector<float> base_f32(kD * kQ, 0.25f);
+      GgufTensorView base_tv{};
+      base_tv.name = "blk.0.attn_q.weight";
+      base_tv.format = VellumQuantFormat::F32;
+      base_tv.n_dims = 2;
+      base_tv.ne = {kD, kQ, 1, 1};
+      base_tv.n_bytes = base_f32.size() * sizeof(float);
+      base_tv.data = reinterpret_cast<const uint8_t*>(base_f32.data());
+      std::vector<uint16_t> out_bf16(kD * kQ, 0u);
+      HearthLoraSet::merge_into_f32_to_bf16(base_tv, *contribs, out_bf16.data());
+      assert(std::fabs(quant::bf16_to_f32(out_bf16[0]) - 1.75f) < 1e-4f);
+      assert(std::fabs(quant::bf16_to_f32(out_bf16.back()) - 1.75f) < 1e-4f);
+    }
+  }
+
+  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify, rollback & LoRA merge\n",
               d8, d4);
   return 0;
 }

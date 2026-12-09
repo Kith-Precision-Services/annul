@@ -190,6 +190,9 @@ struct VellumHipInitOptions {
   int32_t max_ctx_per_slot = 1048576;
   int32_t kv_page_tokens = 64;
   int32_t swa_ring_tokens = 1024;
+  // Optional explicit shared Global KV pool capacity in tokens across all active lanes.
+  // 0 = auto-size from max_slots * compute_glob_ctx_cap(global_kv_quant).
+  int64_t total_global_kv_tokens = 0;
   size_t uma_slab_bytes = 256ull * 1024ull * 1024ull;
   bool enable_hip_graphs = true;
   bool allow_mixa_padded_down = true;

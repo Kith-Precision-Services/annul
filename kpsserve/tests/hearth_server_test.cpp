@@ -1089,10 +1089,12 @@ void test_live_http_edge_sse_tools_cancel_and_evict(const TokenizerTable& tok) {
   MockHearthAqlBackend backend(tok, resolver, /*step_delay_us=*/3000);
   HearthServerConfig srv_cfg;
   srv_cfg.model_alias = "hearth-v6";
+  srv_cfg.model_path = "/models/hearth-v6.gguf";
   srv_cfg.serve_id = "hearth-test";
   srv_cfg.serve_generation = 7;
   srv_cfg.max_slots = 4;
   srv_cfg.max_ctx_per_slot = 4096;
+  srv_cfg.lora_adapters = {{"/adapters/aiml.gguf", 1.0f}, {"/adapters/family.gguf", 1.5f}};
 
   HearthServer server(backend, tok, srv_cfg);
   std::string err;
@@ -1124,6 +1126,16 @@ void test_live_http_edge_sse_tools_cancel_and_evict(const TokenizerTable& tok) {
     assert(props.find("\"status\":\"ok\"") != std::string::npos);
     assert(props.find("\"global_kv_quant\":\"tq4\"") != std::string::npos);
     assert(props.find("\"slots_total\":4") != std::string::npos);
+    assert(props.find("\"total_slots\":4") != std::string::npos);
+    assert(props.find("\"model_path\":\"/models/hearth-v6.gguf\"") != std::string::npos);
+    assert(props.find("\"n_ctx\":4096") != std::string::npos);
+    assert(props.find("\"lora_adapters_count\":2") != std::string::npos);
+
+    const std::string loras = http_roundtrip(port, make_http_get("/lora-adapters"));
+    assert(loras.find("200 OK") != std::string::npos);
+    assert(loras.find("\"/adapters/aiml.gguf\"") != std::string::npos);
+    assert(loras.find("\"/adapters/family.gguf\"") != std::string::npos);
+    assert(loras.find("\"scale\":1.5") != std::string::npos);
 
     const std::string models = http_roundtrip(port, make_http_get("/v1/models"));
     assert(models.find("200 OK") != std::string::npos);

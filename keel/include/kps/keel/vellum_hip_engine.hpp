@@ -8413,7 +8413,7 @@ class VellumHipEngine final : public VellumHipBackend {
 
     hip_arena::UmaSlabArenaConfig arena_cfg{};
     arena_cfg.slab_bytes = options.uma_slab_bytes;
-    arena_cfg.max_total_bytes = 96ull * 1024ull * 1024ull * 1024ull;
+    arena_cfg.max_total_bytes = 112ull * 1024ull * 1024ull * 1024ull;
     arena_cfg.coherent_uma = true;
 #if ANNUL_VELLUM_LEGACY_HIP
     if (hip_device_active_) {
@@ -9748,13 +9748,20 @@ class VellumHipEngine final : public VellumHipBackend {
     kv_cfg.swa_pool_pages =
         static_cast<uint32_t>(kv_cfg.max_slots) * static_cast<uint32_t>(kv_cfg.n_swa_visits) *
         swa_pages_each;
-    const int32_t max_g_ctx_cap = data_backed ? 4096 : compute_glob_ctx_cap(opts_.global_kv_quant);
-    const uint32_t max_g_pages_per_slot =
-        static_cast<uint32_t>((std::min(opts_.max_ctx_per_slot, max_g_ctx_cap) +
-                               kv_cfg.page_tokens - 1) / kv_cfg.page_tokens);
-    kv_cfg.global_pool_pages =
-        static_cast<uint32_t>(kv_cfg.max_slots) * static_cast<uint32_t>(kv_cfg.n_global_visits) *
-        std::max<uint32_t>(max_g_pages_per_slot, 8u);
+    if (data_backed) {
+      const uint32_t max_g_pages_per_slot =
+          static_cast<uint32_t>((std::min(opts_.max_ctx_per_slot, 4096) +
+                                 kv_cfg.page_tokens - 1) / kv_cfg.page_tokens);
+      kv_cfg.global_pool_pages =
+          static_cast<uint32_t>(kv_cfg.max_slots) * static_cast<uint32_t>(kv_cfg.n_global_visits) *
+          std::max<uint32_t>(max_g_pages_per_slot, 8u);
+    } else {
+      const int64_t total_g_tokens = compute_total_global_kv_tokens(opts_.global_kv_quant);
+      const uint32_t total_g_pages_per_visit = static_cast<uint32_t>(std::max<int64_t>(
+          64, (total_g_tokens + kv_cfg.page_tokens - 1) / kv_cfg.page_tokens));
+      kv_cfg.global_pool_pages =
+          static_cast<uint32_t>(kv_cfg.n_global_visits) * total_g_pages_per_visit;
+    }
     kv_cfg.allocate_data_backing = data_backed;
     kv_mgr_ = std::make_unique<hip_arena::VellumPagedKvManager>(kv_cfg);
 
@@ -9777,9 +9784,11 @@ class VellumHipEngine final : public VellumHipBackend {
 
   void init_dspark_slots(int32_t max_ctx_tokens) {
     dspark_slots_.resize(static_cast<size_t>(opts_.max_slots));
-    const int32_t kv_dim = dspark_arch_.n_kv_heads * dspark_arch_.head_dim;
-    for (auto& sl : dspark_slots_) {
-      sl.allocate(max_ctx_tokens, kv_dim, dspark_arch_.markov_rank);
+    if (!hip_device_active_) {
+      const int32_t kv_dim = dspark_arch_.n_kv_heads * dspark_arch_.head_dim;
+      for (auto& sl : dspark_slots_) {
+        sl.allocate(max_ctx_tokens, kv_dim, dspark_arch_.markov_rank);
+      }
     }
     sync_ptr_gen();
   }
@@ -9853,6 +9862,19 @@ class VellumHipEngine final : public VellumHipBackend {
     return (gq == tq_kv::VellumKvQuantMode::TQ4)
                ? 262144
                : ((gq == tq_kv::VellumKvQuantMode::TQ8) ? 131072 : 65536);
+  }
+
+  [[nodiscard]] int64_t compute_total_global_kv_tokens(tq_kv::VellumKvQuantMode gq) const noexcept {
+    if (opts_.total_global_kv_tokens >= 4096) {
+      return opts_.total_global_kv_tokens;
+    }
+    if (const char* ov = std::getenv("ANNUL_TOTAL_GLOB_KV_TOKENS"); ov && *ov) {
+      const int64_t v = std::strtoll(ov, nullptr, 10);
+      if (v >= 4096) return v;
+    }
+    const int32_t per_slot = std::min(opts_.max_ctx_per_slot, compute_glob_ctx_cap(gq));
+    return static_cast<int64_t>(std::max(1, opts_.max_slots)) *
+           static_cast<int64_t>(std::max(4096, per_slot));
   }
 
   [[nodiscard]] bool upload_slice_h2d(
@@ -9975,11 +9997,11 @@ class VellumHipEngine final : public VellumHipBackend {
     dev_info_.compute_units = static_cast<int32_t>(node.compute_units());
     dev_info_.wavefront_size = node.wave_front_size > 0 ? static_cast<int32_t>(node.wave_front_size) : 32;
     dev_info_.is_uma = (node.local_mem_size == 0);
-    dev_info_.total_vram_bytes = 96ull * 1024ull * 1024ull * 1024ull;
+    dev_info_.total_vram_bytes = 112ull * 1024ull * 1024ull * 1024ull;
 
     hip_arena::UmaSlabArenaConfig arena_cfg{};
     arena_cfg.slab_bytes = opts_.uma_slab_bytes;
-    arena_cfg.max_total_bytes = 96ull * 1024ull * 1024ull * 1024ull;
+    arena_cfg.max_total_bytes = 112ull * 1024ull * 1024ull * 1024ull;
     arena_cfg.coherent_uma = true;
     uma_arena_ = std::make_unique<hip_arena::UmaSlabArena>(
         arena_cfg, hip_arena::make_kfd_uma_ops(*kfd_rt_));
@@ -10153,18 +10175,17 @@ class VellumHipEngine final : public VellumHipBackend {
       const size_t swa_pages =
           static_cast<size_t>(opts_.max_slots) * static_cast<size_t>(std::max(1, n_swa_visits_)) *
           static_cast<size_t>(swa_pages_each);
-      const int32_t glob_ctx_cap = compute_glob_ctx_cap(gq);
-      const int32_t pool_pages_per_slot =
-          std::max(64, std::min(opts_.max_ctx_per_slot, glob_ctx_cap) / opts_.kv_page_tokens);
+      const int64_t total_g_tokens = compute_total_global_kv_tokens(gq);
+      const size_t total_g_pages_per_visit = static_cast<size_t>(std::max<int64_t>(
+          64, (total_g_tokens + opts_.kv_page_tokens - 1) / opts_.kv_page_tokens));
       const size_t glob_pages =
-          static_cast<size_t>(opts_.max_slots) * static_cast<size_t>(std::max(1, n_global_visits_)) *
-          static_cast<size_t>(pool_pages_per_slot);
-      // Allow a single slot's page table to address the full shared pool (up to max_ctx_per_slot,
-      // e.g. 512K..1M on a 24 GiB GPU when other lanes are idle; page table overhead is <= 4 MiB).
+          static_cast<size_t>(std::max(1, n_global_visits_)) * total_g_pages_per_visit;
+      // Allow any single slot's page table to address the full shared pool up to max_ctx_per_slot
+      // (e.g. 1M tokens per slot drawing elastically from an 8M shared TQ4 pool on Strix Halo!).
       const int32_t max_shared_pages = static_cast<int32_t>(std::min<size_t>(
           static_cast<size_t>(std::max(64, opts_.max_ctx_per_slot / opts_.kv_page_tokens)),
-          static_cast<size_t>(pool_pages_per_slot) * static_cast<size_t>(std::max(1, opts_.max_slots))));
-      const int32_t glob_pages_per_slot = std::max(pool_pages_per_slot, max_shared_pages);
+          total_g_pages_per_visit));
+      const int32_t glob_pages_per_slot = std::max(64, max_shared_pages);
       dev_kv_.max_glob_pages_per_slot = glob_pages_per_slot;
       dev_kv_.glob_page_bytes = glob_page_bytes;
       dev_kv_.glob_scale_page_bytes = glob_scale_page_bytes;
@@ -10363,11 +10384,15 @@ class VellumHipEngine final : public VellumHipBackend {
 
     if (!dev_kv_.ds_allocated) {
       const int32_t swa_cap = std::max(2048, dspark_arch_.swa_window + 1024);
-      const int32_t ds_full_cap_limit =
+      int32_t ds_full_cap_limit =
           (dev_info_.total_vram_bytes > 0u &&
            dev_info_.total_vram_bytes < 32ull * 1024ull * 1024ull * 1024ull)
               ? 16384
-              : 65536;
+              : (opts_.max_slots > 12 ? 32768 : 65536);
+      if (const char* ds_ov = std::getenv("ANNUL_DSPARK_FULL_CAP"); ds_ov && *ds_ov) {
+        const int32_t v = std::atoi(ds_ov);
+        if (v >= 4096) ds_full_cap_limit = v;
+      }
       const int32_t full_cap = std::max(4096, std::min(opts_.max_ctx_per_slot, ds_full_cap_limit));
       dev_kv_.ds_swa_ring_cap = swa_cap;
       dev_kv_.ds_full_ring_cap = full_cap;

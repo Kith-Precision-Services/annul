@@ -11,7 +11,10 @@
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/vellum_gguf_loader.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -323,6 +326,247 @@ class HearthGgufBundle {
   std::vector<std::string> shard_paths_;
   std::vector<GgufDocument> shards_;
   std::unordered_map<std::string, std::pair<size_t, size_t>> tensor_index_;
+};
+
+// ---------------------------------------------------------------------------
+// Clean-Room GGUF LoRA Adapter Loader & Load-Time Zero-Overhead Merger
+// ---------------------------------------------------------------------------
+
+struct HearthLoraContribution {
+  uint64_t k_in = 0;
+  uint64_t n_out = 0;
+  uint64_t rank = 0;
+  float eff_scale = 0.0f;
+  std::vector<float> a_f32;  // [rank, k_in] row-major (ne[0]=k_in, ne[1]=rank)
+  std::vector<float> b_f32;  // [n_out, rank] row-major (ne[0]=rank, ne[1]=n_out)
+};
+
+class HearthLoraSet {
+ public:
+  static HearthLoraSet load(const std::vector<HearthLoraSpec>& specs) {
+    HearthLoraSet set;
+    for (const auto& spec : specs) {
+      if (spec.path.empty() || spec.scale == 0.0f) continue;
+      auto doc = GgufDocument::open(spec.path);
+      set.add_document(doc, spec.scale, spec.path);
+    }
+    return set;
+  }
+
+  static HearthLoraSet from_memory(
+      const std::vector<std::pair<std::span<const uint8_t>, float>>& buffers) {
+    HearthLoraSet set;
+    for (size_t i = 0; i < buffers.size(); ++i) {
+      if (buffers[i].second == 0.0f) continue;
+      auto doc = GgufDocument::from_memory(buffers[i].first);
+      set.add_document(doc, buffers[i].second, "memory-lora-" + std::to_string(i));
+    }
+    return set;
+  }
+
+  [[nodiscard]] bool empty() const noexcept { return by_tensor_.empty(); }
+  [[nodiscard]] size_t target_tensor_count() const noexcept { return by_tensor_.size(); }
+
+  [[nodiscard]] const std::vector<HearthLoraContribution>* find(
+      std::string_view base_tensor_name) const {
+    const auto it = by_tensor_.find(std::string(base_tensor_name));
+    if (it == by_tensor_.end() || it->second.empty()) return nullptr;
+    return &it->second;
+  }
+
+  // Merge all LoRA deltas for `base` directly into a Q8_0 destination buffer:
+  // dequantize 32-elem Q8_0 block -> add sum_i eff_scale_i * (B_i @ A_i) -> requantize Q8_0.
+  static void merge_into_q8_0(const GgufTensorView& base,
+                              const std::vector<HearthLoraContribution>& contribs,
+                              uint8_t* dst) {
+    const size_t K = static_cast<size_t>(base.ne[0]);
+    const size_t N = static_cast<size_t>(base.ne[1]);
+    const size_t nblk = K / 32u;
+    const size_t rbytes = nblk * quant::kQ8_0BlockBytes;
+
+    for (const auto& c : contribs) {
+      if (c.k_in != K || c.n_out != N) {
+        throw std::runtime_error("LoRA shape mismatch for Q8_0 tensor " + base.name);
+      }
+    }
+
+    std::vector<float> row_delta(K, 0.0f);
+    for (size_t n = 0; n < N; ++n) {
+      std::fill(row_delta.begin(), row_delta.end(), 0.0f);
+      for (const auto& c : contribs) {
+        const size_t R = static_cast<size_t>(c.rank);
+        const float* b_row = c.b_f32.data() + n * R;
+        for (size_t j = 0; j < R; ++j) {
+          const float coeff = c.eff_scale * b_row[j];
+          if (coeff == 0.0f) continue;
+          const float* a_row = c.a_f32.data() + j * K;
+          for (size_t k = 0; k < K; ++k) {
+            row_delta[k] += coeff * a_row[k];
+          }
+        }
+      }
+
+      const uint8_t* src_row = base.data + n * rbytes;
+      uint8_t* dst_row = dst + n * rbytes;
+      for (size_t b = 0; b < nblk; ++b) {
+        const uint8_t* sb = src_row + b * quant::kQ8_0BlockBytes;
+        uint8_t* db = dst_row + b * quant::kQ8_0BlockBytes;
+        const float d_old = quant::f16_to_f32(quant::load_le16(sb));
+        const auto* qs_old = reinterpret_cast<const int8_t*>(sb + 2u);
+
+        float vals[32];
+        float amax = 0.0f;
+        for (size_t i = 0; i < 32u; ++i) {
+          const float v = d_old * static_cast<float>(qs_old[i]) + row_delta[b * 32u + i];
+          vals[i] = v;
+          const float av = std::fabs(v);
+          if (av > amax) amax = av;
+        }
+        const float d_new = amax / 127.0f;
+        const uint16_t d_f16 = quant::f32_to_f16(d_new);
+        const float d_eff = quant::f16_to_f32(d_f16);
+        const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+        quant::store_le16(db, d_f16);
+        auto* qs_new = reinterpret_cast<int8_t*>(db + 2u);
+        for (size_t i = 0; i < 32u; ++i) {
+          const long q = std::lrintf(vals[i] * inv_d);
+          qs_new[i] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+        }
+      }
+    }
+  }
+
+  // Merge all LoRA deltas for an F32 base tensor and emit BF16 rows directly.
+  static void merge_into_f32_to_bf16(const GgufTensorView& base,
+                                     const std::vector<HearthLoraContribution>& contribs,
+                                     uint16_t* dst) {
+    const size_t K = static_cast<size_t>(base.ne[0]);
+    const size_t N = static_cast<size_t>(base.ne[1]);
+    for (const auto& c : contribs) {
+      if (c.k_in != K || c.n_out != N) {
+        throw std::runtime_error("LoRA shape mismatch for F32->BF16 tensor " + base.name);
+      }
+    }
+    const float* src = reinterpret_cast<const float*>(base.data);
+    std::vector<float> row_delta(K, 0.0f);
+    for (size_t n = 0; n < N; ++n) {
+      std::fill(row_delta.begin(), row_delta.end(), 0.0f);
+      for (const auto& c : contribs) {
+        const size_t R = static_cast<size_t>(c.rank);
+        const float* b_row = c.b_f32.data() + n * R;
+        for (size_t j = 0; j < R; ++j) {
+          const float coeff = c.eff_scale * b_row[j];
+          if (coeff == 0.0f) continue;
+          const float* a_row = c.a_f32.data() + j * K;
+          for (size_t k = 0; k < K; ++k) {
+            row_delta[k] += coeff * a_row[k];
+          }
+        }
+      }
+      const float* sr = src + n * K;
+      uint16_t* dr = dst + n * K;
+      for (size_t k = 0; k < K; ++k) {
+        dr[k] = quant::f32_to_bf16(sr[k] + row_delta[k]);
+      }
+    }
+  }
+
+  // Merge all LoRA deltas for an F32 base tensor into an F32 destination buffer.
+  static void merge_into_f32(const GgufTensorView& base,
+                             const std::vector<HearthLoraContribution>& contribs,
+                             float* dst) {
+    const size_t K = static_cast<size_t>(base.ne[0]);
+    const size_t N = static_cast<size_t>(base.ne[1]);
+    for (const auto& c : contribs) {
+      if (c.k_in != K || c.n_out != N) {
+        throw std::runtime_error("LoRA shape mismatch for F32 tensor " + base.name);
+      }
+    }
+    const float* src = reinterpret_cast<const float*>(base.data);
+    std::memcpy(dst, src, N * K * sizeof(float));
+    for (size_t n = 0; n < N; ++n) {
+      float* dr = dst + n * K;
+      for (const auto& c : contribs) {
+        const size_t R = static_cast<size_t>(c.rank);
+        const float* b_row = c.b_f32.data() + n * R;
+        for (size_t j = 0; j < R; ++j) {
+          const float coeff = c.eff_scale * b_row[j];
+          if (coeff == 0.0f) continue;
+          const float* a_row = c.a_f32.data() + j * K;
+          for (size_t k = 0; k < K; ++k) {
+            dr[k] += coeff * a_row[k];
+          }
+        }
+      }
+    }
+  }
+
+ private:
+  static std::vector<float> decode_dense_to_f32(const GgufTensorView& tv) {
+    const size_t count = static_cast<size_t>(tv.ne[0]) * static_cast<size_t>(tv.ne[1]);
+    std::vector<float> out(count);
+    if (tv.format == VellumQuantFormat::F32) {
+      std::memcpy(out.data(), tv.data, count * sizeof(float));
+    } else if (tv.format == VellumQuantFormat::F16) {
+      for (size_t i = 0; i < count; ++i) {
+        out[i] = quant::f16_to_f32(quant::load_le16(tv.data + i * 2u));
+      }
+    } else if (tv.format == VellumQuantFormat::BF16) {
+      for (size_t i = 0; i < count; ++i) {
+        out[i] = quant::bf16_to_f32(quant::load_le16(tv.data + i * 2u));
+      }
+    } else {
+      throw std::runtime_error("unsupported LoRA tensor dtype for " + tv.name +
+                               " (raw_type=" + std::to_string(tv.raw_type_id) + ")");
+    }
+    return out;
+  }
+
+  void add_document(const GgufDocument& doc, float user_scale, const std::string& label) {
+    const auto alpha_opt = doc.kv_f64("adapter.lora.alpha");
+    std::unordered_map<std::string, const GgufTensorView*> a_map;
+    std::unordered_map<std::string, const GgufTensorView*> b_map;
+
+    constexpr std::string_view kSuffixA = ".lora_a";
+    constexpr std::string_view kSuffixB = ".lora_b";
+    for (const auto& tv : doc.tensors()) {
+      if (tv.name.size() > kSuffixA.size() &&
+          tv.name.compare(tv.name.size() - kSuffixA.size(), kSuffixA.size(), kSuffixA) == 0) {
+        a_map.emplace(tv.name.substr(0, tv.name.size() - kSuffixA.size()), &tv);
+      } else if (tv.name.size() > kSuffixB.size() &&
+                 tv.name.compare(tv.name.size() - kSuffixB.size(), kSuffixB.size(), kSuffixB) == 0) {
+        b_map.emplace(tv.name.substr(0, tv.name.size() - kSuffixB.size()), &tv);
+      }
+    }
+
+    if (a_map.empty()) {
+      throw std::runtime_error("LoRA adapter contains no *.lora_a tensors: " + label);
+    }
+
+    for (const auto& [base_name, ta] : a_map) {
+      const auto it_b = b_map.find(base_name);
+      if (it_b == b_map.end()) {
+        throw std::runtime_error("LoRA adapter missing matching .lora_b for " + base_name +
+                                 " in " + label);
+      }
+      const GgufTensorView* tb = it_b->second;
+      if (ta->n_dims != 2 || tb->n_dims != 2 || ta->ne[1] == 0 || ta->ne[1] != tb->ne[0]) {
+        throw std::runtime_error("LoRA rank/shape mismatch for " + base_name + " in " + label);
+      }
+      HearthLoraContribution c{};
+      c.k_in = ta->ne[0];
+      c.rank = ta->ne[1];
+      c.n_out = tb->ne[1];
+      const double alpha = alpha_opt.value_or(static_cast<double>(c.rank));
+      c.eff_scale = static_cast<float>(
+          static_cast<double>(user_scale) * alpha / static_cast<double>(c.rank));
+      c.a_f32 = decode_dense_to_f32(*ta);
+      c.b_f32 = decode_dense_to_f32(*tb);
+      by_tensor_[base_name].push_back(std::move(c));
+    }
+  }
+
+  std::unordered_map<std::string, std::vector<HearthLoraContribution>> by_tensor_;
 };
 
 }  // namespace kps::keel

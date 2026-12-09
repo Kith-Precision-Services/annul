@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace kps::keel {
 
@@ -96,6 +97,11 @@ struct HearthArchConfig {
   }
 };
 
+struct HearthLoraSpec {
+  std::string path;
+  float scale = 1.0f;
+};
+
 struct HearthInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_slots = 28;
@@ -113,6 +119,7 @@ struct HearthInitOptions {
   bool deterministic_math = false;
   tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
   std::string catalyst_hsaco_path{};
+  std::vector<HearthLoraSpec> lora_adapters{};
 };
 
 struct HearthDeviceInfo {
