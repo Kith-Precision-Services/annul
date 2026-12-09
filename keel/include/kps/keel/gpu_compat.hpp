@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Shared Wave32 / Warp32 GPU portability layer for Annul Vellum kernels.
+// Define once here and compose across all device headers so one clean-room
+// kernel codebase compiles identically for:
+//   - AMD RDNA3.5 (gfx1151, __HIPCC__)  -> zero-overhead native pass-through
+//   - NVIDIA Ampere+ (sm_86+, __CUDACC__) -> native Warp32 & Tensor Core MMA
+
+#pragma once
+
+#include <cstdint>
+
+#if defined(__HIPCC__)
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#define ANNUL_GPU_DEVICE_COMPILE 1
+
+namespace kps::keel::gpu_compat {
+using fp16_t = _Float16;
+using fp16_vec2_t = _Float16 __attribute__((ext_vector_type(2)));
+using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
+using fp16_vec16_t = _Float16 __attribute__((ext_vector_type(16)));
+using f32_vec8_t = float __attribute__((ext_vector_type(8)));
+}  // namespace kps::keel::gpu_compat
+
+#elif defined(__CUDACC__)
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#define ANNUL_GPU_DEVICE_COMPILE 1
+
+namespace kps::keel::gpu_compat {
+
+using fp16_t = __half;
+using fp16_vec2_t = __half2;
+
+struct alignas(16) bf16_vec16_t {
+  short v[16];
+  __device__ __forceinline__ short& operator[](int i) noexcept { return v[i]; }
+  __device__ __forceinline__ const short& operator[](int i) const noexcept { return v[i]; }
+};
+
+struct alignas(16) fp16_vec16_t {
+  __half v[16];
+  __device__ __forceinline__ __half& operator[](int i) noexcept { return v[i]; }
+  __device__ __forceinline__ const __half& operator[](int i) const noexcept { return v[i]; }
+};
+
+struct alignas(16) f32_vec8_t {
+  float v[8];
+  __device__ __forceinline__ float& operator[](int i) noexcept { return v[i]; }
+  __device__ __forceinline__ const float& operator[](int i) const noexcept { return v[i]; }
+};
+
+}  // namespace kps::keel::gpu_compat
+
+// Warp32 shuffle shims matching HIP's EXEC-mask semantics (safe for half-warp
+// early exits such as width=16 softmax reductions where only 16 lanes are active).
+template <typename T>
+__device__ __forceinline__ T __shfl(T var, int src_lane, int width = 32) {
+  return __shfl_sync(__activemask(), var, src_lane, width);
+}
+
+template <typename T>
+__device__ __forceinline__ T __shfl_xor(T var, int lane_mask, int width = 32) {
+  return __shfl_xor_sync(__activemask(), var, lane_mask, width);
+}
+
+template <typename T>
+__device__ __forceinline__ T __shfl_up(T var, unsigned int delta, int width = 32) {
+  return __shfl_up_sync(__activemask(), var, delta, width);
+}
+
+template <typename T>
+__device__ __forceinline__ T __shfl_down(T var, unsigned int delta, int width = 32) {
+  return __shfl_down_sync(__activemask(), var, delta, width);
+}
+
+// Scheduling hint (AMD-only compiler barrier -> no-op on NVCC).
+__device__ __forceinline__ void __builtin_amdgcn_sched_barrier(int) {}
+
+// Fast base-2 exponential -> native SFU exp2f on CUDA.
+__device__ __forceinline__ float __builtin_amdgcn_exp2f(float x) {
+  return exp2f(x);
+}
+
+// AMD v_perm_b32(src0=hi, src1=lo, sel) -> NVIDIA PTX prmt.b32(lo, hi, sel4).
+// Each byte of sel (b0..b3) picks a byte index in [0..7] from (hi << 32) | lo.
+__device__ __forceinline__ uint32_t __builtin_amdgcn_perm(
+    uint32_t hi, uint32_t lo, uint32_t sel) {
+  const uint32_t s4 = ((sel & 0x0Fu)) |
+                      (((sel >> 8u) & 0x0Fu) << 4u) |
+                      (((sel >> 16u) & 0x0Fu) << 8u) |
+                      (((sel >> 24u) & 0x0Fu) << 12u);
+  return __byte_perm(lo, hi, s4);
+}
+
+// FP16x2 -> FP32 dot product accumulate (a.x*b.x + a.y*b.y + acc).
+__device__ __forceinline__ float __builtin_amdgcn_fdot2(
+    __half2 a, __half2 b, float acc, bool /*clamp*/) {
+  const float2 fa = __half22float2(a);
+  const float2 fb = __half22float2(b);
+  return fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, acc));
+}
+
+// Drop-in Wave32 16x16x16 Tensor Core MMA matching RDNA3.5 fragment layout:
+//   Input a: lane l holds A[l & 15, 0..15] (8 x uint32_t packed pairs)
+//   Input b: lane l holds B[0..15, l & 15] (8 x uint32_t packed pairs)
+//   Acc   c: lane l holds C[2*i + (l >> 4), l & 15] for i = 0..7
+// Executes two native Ampere+ mma.sync.aligned.m16n8k16 instructions (cols 0..7, 8..15)
+// and accumulates the result directly into c without an input-C shuffle.
+template <bool kIsBf16>
+__device__ __forceinline__ kps::keel::gpu_compat::f32_vec8_t annul_cuda_wmma_16x16x16_w32(
+    const uint32_t a_u32[8],
+    const uint32_t b_u32[8],
+    kps::keel::gpu_compat::f32_vec8_t c) {
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int gid = lane >> 2;    // 0..7
+  const int tid4 = lane & 3;    // 0..3
+
+  // Gather Ampere m16n8k16 A fragments:
+  //   a0=(gid, 2*tid4..+1), a1=(gid+8, 2*tid4..+1),
+  //   a2=(gid, 2*tid4+8..+9), a3=(gid+8, 2*tid4+8..+9)
+  uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const uint32_t t0 = __shfl_sync(0xFFFFFFFFu, a_u32[p], gid);
+    const uint32_t t1 = __shfl_sync(0xFFFFFFFFu, a_u32[p], gid + 8);
+    const uint32_t t2 = __shfl_sync(0xFFFFFFFFu, a_u32[p + 4], gid);
+    const uint32_t t3 = __shfl_sync(0xFFFFFFFFu, a_u32[p + 4], gid + 8);
+    if (tid4 == p) {
+      a0 = t0;
+      a1 = t1;
+      a2 = t2;
+      a3 = t3;
+    }
+  }
+
+  // Gather Ampere m16n8k16 B fragments for cols 0..7 (lo) and cols 8..15 (hi).
+  uint32_t b0_lo = 0u, b1_lo = 0u, b0_hi = 0u, b1_hi = 0u;
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, b_u32[p], gid);
+    const uint32_t u1 = __shfl_sync(0xFFFFFFFFu, b_u32[p + 4], gid);
+    const uint32_t u2 = __shfl_sync(0xFFFFFFFFu, b_u32[p], gid + 8);
+    const uint32_t u3 = __shfl_sync(0xFFFFFFFFu, b_u32[p + 4], gid + 8);
+    if (tid4 == p) {
+      b0_lo = u0;
+      b1_lo = u1;
+      b0_hi = u2;
+      b1_hi = u3;
+    }
+  }
+
+  float d_lo0 = 0.0f, d_lo1 = 0.0f, d_lo2 = 0.0f, d_lo3 = 0.0f;
+  float d_hi0 = 0.0f, d_hi1 = 0.0f, d_hi2 = 0.0f, d_hi3 = 0.0f;
+  if constexpr (kIsBf16) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d_lo0), "=f"(d_lo1), "=f"(d_lo2), "=f"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b1_lo),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d_hi0), "=f"(d_hi1), "=f"(d_hi2), "=f"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_hi), "r"(b1_hi),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d_lo0), "=f"(d_lo1), "=f"(d_lo2), "=f"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b1_lo),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d_hi0), "=f"(d_hi1), "=f"(d_hi2), "=f"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_hi), "r"(b1_hi),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f));
+  }
+
+  // Scatter-gather Ampere D into RDNA3.5 C layout:
+  // lane holds C[2*i + (lane >> 4), col], col = lane & 15.
+  const int col = lane & 15;
+  const int hi_half = lane >> 4;
+  const int t_src = (col & 7) >> 1;
+  const bool is_hi = (col >= 8);
+  const bool odd_c = ((col & 1) != 0);
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int g_src = (i << 1) | hi_half;
+    const int src_lane = (g_src << 2) | t_src;
+    const float v_l0 = __shfl_sync(0xFFFFFFFFu, d_lo0, src_lane);
+    const float v_l1 = __shfl_sync(0xFFFFFFFFu, d_lo1, src_lane);
+    const float v_h0 = __shfl_sync(0xFFFFFFFFu, d_hi0, src_lane);
+    const float v_h1 = __shfl_sync(0xFFFFFFFFu, d_hi1, src_lane);
+    c.v[i] += is_hi ? (odd_c ? v_h1 : v_h0) : (odd_c ? v_l1 : v_l0);
+
+    const float w_l2 = __shfl_sync(0xFFFFFFFFu, d_lo2, src_lane);
+    const float w_l3 = __shfl_sync(0xFFFFFFFFu, d_lo3, src_lane);
+    const float w_h2 = __shfl_sync(0xFFFFFFFFu, d_hi2, src_lane);
+    const float w_h3 = __shfl_sync(0xFFFFFFFFu, d_hi3, src_lane);
+    c.v[i + 4] += is_hi ? (odd_c ? w_h3 : w_h2) : (odd_c ? w_l3 : w_l2);
+  }
+  return c;
+}
+
+__device__ __forceinline__ kps::keel::gpu_compat::f32_vec8_t
+__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+    kps::keel::gpu_compat::bf16_vec16_t a,
+    kps::keel::gpu_compat::bf16_vec16_t b,
+    kps::keel::gpu_compat::f32_vec8_t c) {
+  uint32_t au[8], bu[8];
+  __builtin_memcpy(au, a.v, 32);
+  __builtin_memcpy(bu, b.v, 32);
+  return annul_cuda_wmma_16x16x16_w32<true>(au, bu, c);
+}
+
+__device__ __forceinline__ kps::keel::gpu_compat::f32_vec8_t
+__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+    kps::keel::gpu_compat::fp16_vec16_t a,
+    kps::keel::gpu_compat::fp16_vec16_t b,
+    kps::keel::gpu_compat::f32_vec8_t c) {
+  uint32_t au[8], bu[8];
+  __builtin_memcpy(au, a.v, 32);
+  __builtin_memcpy(bu, b.v, 32);
+  return annul_cuda_wmma_16x16x16_w32<false>(au, bu, c);
+}
+
+#else
+#define ANNUL_GPU_DEVICE_COMPILE 0
+#endif

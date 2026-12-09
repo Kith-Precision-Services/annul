@@ -27,6 +27,7 @@
 
 #if !defined(VELLUM_DEVICE_KERNELS_ONLY)
 #include "kps/keel/catalyst_aql_runtime.hpp"
+#include "kps/keel/catalyst_cuda_runtime.hpp"
 #include <mutex>
 #if defined(__HIP_PLATFORM_AMD__)
 #include <hip/hip_runtime_api.h>
@@ -149,6 +150,57 @@ struct UmaMemoryOps {
   ops.memset_fn = [](UmaBuffer& buf, int value, size_t bytes) {
     if (!buf.host_ptr || bytes == 0) return;
     std::memset(buf.host_ptr, value, std::min(bytes, buf.bytes));
+  };
+  return ops;
+}
+
+[[nodiscard]] inline UmaMemoryOps make_cuda_device_ops(catalyst_cuda::CudaRuntime& rt) {
+  struct CudaBufRegistry {
+    std::mutex mu;
+    std::unordered_map<void*, catalyst_cuda::CudaDeviceBuffer> buffers;
+  };
+  auto registry = std::make_shared<CudaBufRegistry>();
+
+  UmaMemoryOps ops{};
+  ops.alloc = [&rt, registry](size_t bytes, size_t alignment, bool /*coherent_uma*/) -> UmaBuffer {
+    if (bytes == 0 || !rt.is_initialized()) return {};
+    const size_t eff_align = std::max<size_t>(alignment, kDefaultUmaAlign);
+    const size_t padded = align_up(bytes, eff_align);
+    catalyst_cuda::CudaDeviceBuffer cbuf{};
+    std::string err;
+    if (!rt.alloc_device(padded, cbuf, err)) {
+      return {};
+    }
+    void* const dev_ptr = cbuf.dev_void_ptr();
+    {
+      std::lock_guard<std::mutex> lock(registry->mu);
+      registry->buffers.emplace(dev_ptr, cbuf);
+    }
+    return UmaBuffer{nullptr, dev_ptr, cbuf.size, eff_align, false};
+  };
+  ops.free = [&rt, registry](UmaBuffer& buf) {
+    if (buf.dev_ptr != nullptr) {
+      catalyst_cuda::CudaDeviceBuffer cbuf{};
+      bool found = false;
+      {
+        std::lock_guard<std::mutex> lock(registry->mu);
+        auto it = registry->buffers.find(buf.dev_ptr);
+        if (it != registry->buffers.end()) {
+          cbuf = it->second;
+          registry->buffers.erase(it);
+          found = true;
+        }
+      }
+      if (found) {
+        rt.free_device(cbuf);
+      }
+    }
+    buf = {};
+  };
+  ops.memset_fn = [&rt](UmaBuffer& buf, int value, size_t bytes) {
+    if (!buf.dev_ptr || bytes == 0 || !rt.is_initialized()) return;
+    std::string err;
+    (void)rt.memset_d8(buf.dev_ptr, static_cast<uint8_t>(value), std::min(bytes, buf.bytes), err);
   };
   return ops;
 }

@@ -23,8 +23,8 @@
 #include <type_traits>
 #include <vector>
 
-#if defined(__HIP_PLATFORM_AMD__)
-#include <hip/hip_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
+#include "kps/keel/gpu_compat.hpp"
 #endif
 
 namespace kps::keel::hip_gemm_moe {
@@ -44,7 +44,7 @@ inline constexpr std::array<int8_t, 16> kOcpMxfp4E2M1Doubled{
     0, -1, -2, -3, -4, -6, -8, -12,
 };
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 #define KPS_VELLUM_HD __host__ __device__ inline
 #else
 #define KPS_VELLUM_HD inline
@@ -58,7 +58,7 @@ inline constexpr std::array<int8_t, 16> kOcpMxfp4E2M1Doubled{
   } else {
     bits = static_cast<uint32_t>(e - 1u) << 23u;
   }
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if (defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)) || defined(__CUDA_ARCH__)
   return __uint_as_float(bits);
 #else
   return std::bit_cast<float>(bits);
@@ -73,7 +73,7 @@ inline constexpr std::array<int8_t, 16> kOcpMxfp4E2M1Doubled{
     float u,
     float beta = kDefaultSituBeta,
     float linear_beta = kDefaultSituLinearBeta) noexcept {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if (defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)) || defined(__CUDA_ARCH__)
   const float sig = 1.0f / (1.0f + __expf(-g));
   const float g_act = beta * tanhf(g / beta) * sig;
   const float u_act = linear_beta * tanhf(u / linear_beta);
@@ -515,14 +515,14 @@ struct FusedGemvSlabs6 {
 static_assert(std::is_trivially_copyable_v<FusedGemvSlabs6>);
 }  // namespace hip_kernels
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 namespace hip_kernels {
 
-using fp16_t = _Float16;
-using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
-using fp16_vec16_t = _Float16 __attribute__((ext_vector_type(16)));
-using f32_vec8_t = float __attribute__((ext_vector_type(8)));
+using fp16_t = kps::keel::gpu_compat::fp16_t;
+using bf16_vec16_t = kps::keel::gpu_compat::bf16_vec16_t;
+using fp16_vec16_t = kps::keel::gpu_compat::fp16_vec16_t;
+using f32_vec8_t = kps::keel::gpu_compat::f32_vec8_t;
 
 __device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) noexcept {
   return __uint_as_float(static_cast<uint32_t>(b) << 16u);

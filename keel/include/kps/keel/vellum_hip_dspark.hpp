@@ -32,8 +32,8 @@
 #include <string>
 #include <vector>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#include <hip/hip_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
+#include "kps/keel/gpu_compat.hpp"
 #endif
 
 namespace kps::keel::hip_dspark {
@@ -717,7 +717,7 @@ class DSparkBatchRunner {
 // 4. AMD ROCm/HIP RDNA3.5 (gfx1151) Batched DSpark Kernels
 // ---------------------------------------------------------------------------
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 namespace hip_kernels {
 

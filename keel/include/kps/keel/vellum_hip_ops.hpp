@@ -27,9 +27,8 @@
 #include <type_traits>
 #include <vector>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
+#include "kps/keel/gpu_compat.hpp"
 #endif
 
 namespace kps::keel::hip_ops {
@@ -863,7 +862,7 @@ inline void final_norm_unembed_softcap_host(
 // 6. Clean-Room AMD RDNA3.5 (gfx1151) Wave32 HIP Kernels
 // ---------------------------------------------------------------------------
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 __device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) {
   return __uint_as_float(static_cast<uint32_t>(b) << 16u);
@@ -1688,8 +1687,8 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
     int32_t vocab_unpadded,
     float softcap) {
   static_assert(kBm == 16 || kBm == 32, "kBm must be 16 or 32");
-  using half16 = _Float16 __attribute__((ext_vector_type(16)));
-  using float8 = float __attribute__((ext_vector_type(8)));
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
@@ -1700,8 +1699,8 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
   const int32_t n_blocks = hidden >> 5;
   const size_t row_bytes = static_cast<size_t>(n_blocks) * quant::kQ8_0BlockBytes;
 
-  __shared__ alignas(16) _Float16 sH[kBm][64 + 8];
-  __shared__ alignas(16) _Float16 sW[32][64 + 8];
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sH[kBm][64 + 8];
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sW[32][64 + 8];
   __shared__ float sRed[kBm == 16 ? 2 : 1][16][16];
 
   float8 acc = float8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -1714,10 +1713,10 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
           ? (w_out_q8 + static_cast<size_t>(v0 + wr_idx) * row_bytes)
           : nullptr;
 
-  auto store_f16_16 = [&](_Float16* dst, const float* vals) __attribute__((always_inline)) {
-    _Float16 hbuf[16];
+  auto store_f16_16 = [&](kps::keel::gpu_compat::fp16_t* dst, const float* vals) __attribute__((always_inline)) {
+    kps::keel::gpu_compat::fp16_t hbuf[16];
 #pragma unroll
-    for (int32_t i = 0; i < 16; ++i) hbuf[i] = static_cast<_Float16>(vals[i]);
+    for (int32_t i = 0; i < 16; ++i) hbuf[i] = static_cast<kps::keel::gpu_compat::fp16_t>(vals[i]);
     uint4 u0, u1;
     __builtin_memcpy(&u0, hbuf, 16);
     __builtin_memcpy(&u1, hbuf + 8, 16);
@@ -1750,19 +1749,19 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
     } else {
       const int32_t hr = tid >> 3;          // 0..15
       const int32_t hc = (tid & 7) << 3;    // 0, 8, ..., 56
-      _Float16 hbuf[8];
+      kps::keel::gpu_compat::fp16_t hbuf[8];
       if (hr < n_logit_rows) {
         const float* hp = h_norm + static_cast<size_t>(hr) * static_cast<size_t>(hidden) +
                           static_cast<size_t>(k_off + hc);
         const float4 h0 = *reinterpret_cast<const float4*>(hp);
         const float4 h1 = *reinterpret_cast<const float4*>(hp + 4);
-        hbuf[0] = static_cast<_Float16>(h0.x); hbuf[1] = static_cast<_Float16>(h0.y);
-        hbuf[2] = static_cast<_Float16>(h0.z); hbuf[3] = static_cast<_Float16>(h0.w);
-        hbuf[4] = static_cast<_Float16>(h1.x); hbuf[5] = static_cast<_Float16>(h1.y);
-        hbuf[6] = static_cast<_Float16>(h1.z); hbuf[7] = static_cast<_Float16>(h1.w);
+        hbuf[0] = static_cast<kps::keel::gpu_compat::fp16_t>(h0.x); hbuf[1] = static_cast<kps::keel::gpu_compat::fp16_t>(h0.y);
+        hbuf[2] = static_cast<kps::keel::gpu_compat::fp16_t>(h0.z); hbuf[3] = static_cast<kps::keel::gpu_compat::fp16_t>(h0.w);
+        hbuf[4] = static_cast<kps::keel::gpu_compat::fp16_t>(h1.x); hbuf[5] = static_cast<kps::keel::gpu_compat::fp16_t>(h1.y);
+        hbuf[6] = static_cast<kps::keel::gpu_compat::fp16_t>(h1.z); hbuf[7] = static_cast<kps::keel::gpu_compat::fp16_t>(h1.w);
       } else {
 #pragma unroll
-        for (int32_t i = 0; i < 8; ++i) hbuf[i] = static_cast<_Float16>(0.0f);
+        for (int32_t i = 0; i < 8; ++i) hbuf[i] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
       }
       uint4 u0;
       __builtin_memcpy(&u0, hbuf, 16);

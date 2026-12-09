@@ -35,9 +35,8 @@
 #include <string>
 #include <vector>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
+#include "kps/keel/gpu_compat.hpp"
 #endif
 
 namespace kps::keel::hip_attn {
@@ -465,7 +464,7 @@ inline void flash_attn_mixed_frame_host(
 // 2. Clean-Room AMD RDNA3.5 (gfx1151) Wave32 FlashAttn-2 + WMMA HIP Kernels
 // ---------------------------------------------------------------------------
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 __device__ __forceinline__ float attn_warp_sum32(float v) {
 #pragma unroll
@@ -985,7 +984,7 @@ struct AttentionSpanDesc {
 
 __device__ __forceinline__ float4 attn_half4_load(const uint16_t* p) noexcept {
   const uint2 u = *reinterpret_cast<const uint2*>(p);
-  const _Float16* h = reinterpret_cast<const _Float16*>(&u);
+  const kps::keel::gpu_compat::fp16_t* h = reinterpret_cast<const kps::keel::gpu_compat::fp16_t*>(&u);
   return make_float4(static_cast<float>(h[0]), static_cast<float>(h[1]),
                      static_cast<float>(h[2]), static_cast<float>(h[3]));
 }
@@ -1443,19 +1442,19 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
     return;
   }
 
-  using half16 = _Float16 __attribute__((ext_vector_type(16)));
-  using float8 = float __attribute__((ext_vector_type(8)));
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
   struct alignas(16) DecodeWmmaSoftmaxRow {
     float s[16];
-    _Float16 p[16];
+    kps::keel::gpu_compat::fp16_t p[16];
     float m;
     float l;
     float exp_old;
     float rb_far_log2;
   };
-  __shared__ alignas(16) _Float16 sK[16][128 + 8];
-  __shared__ alignas(16) _Float16 sVt[128][16 + 8];
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sK[16][128 + 8];
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sVt[128][16 + 8];
   __shared__ DecodeWmmaSoftmaxRow sSP[16];
 
   // Stage Q[n_q <= 12, 128] into sK temporarily as FP16 and init sSP.
@@ -1468,17 +1467,17 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
           (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
            static_cast<size_t>(h)) * 128u + static_cast<size_t>(lane << 2);
       const float4 qv = *reinterpret_cast<const float4*>(q_in + qh_off);
-      sK[q_idx][(lane << 2) + 0] = static_cast<_Float16>(qv.x);
-      sK[q_idx][(lane << 2) + 1] = static_cast<_Float16>(qv.y);
-      sK[q_idx][(lane << 2) + 2] = static_cast<_Float16>(qv.z);
-      sK[q_idx][(lane << 2) + 3] = static_cast<_Float16>(qv.w);
+      sK[q_idx][(lane << 2) + 0] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.x);
+      sK[q_idx][(lane << 2) + 1] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.y);
+      sK[q_idx][(lane << 2) + 2] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.z);
+      sK[q_idx][(lane << 2) + 3] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.w);
     } else {
-      sK[q_idx][(lane << 2) + 0] = static_cast<_Float16>(0.0f);
-      sK[q_idx][(lane << 2) + 1] = static_cast<_Float16>(0.0f);
-      sK[q_idx][(lane << 2) + 2] = static_cast<_Float16>(0.0f);
-      sK[q_idx][(lane << 2) + 3] = static_cast<_Float16>(0.0f);
+      sK[q_idx][(lane << 2) + 0] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
+      sK[q_idx][(lane << 2) + 1] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
+      sK[q_idx][(lane << 2) + 2] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
+      sK[q_idx][(lane << 2) + 3] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
     }
-    if (lane < 16) sSP[q_idx].p[lane] = static_cast<_Float16>(0.0f);
+    if (lane < 16) sSP[q_idx].p[lane] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
     if (lane == 0) {
       sSP[q_idx].m = -INFINITY;
       sSP[q_idx].l = 0.0f;
@@ -1720,7 +1719,7 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
         sSP[r_local].l = l_old + tsum;
         sSP[r_local].exp_old = exp_old;
       }
-      sSP[r_local].p[col] = static_cast<_Float16>(p_val);
+      sSP[r_local].p[col] = static_cast<kps::keel::gpu_compat::fp16_t>(p_val);
       __builtin_amdgcn_sched_barrier(0);
     };
 
@@ -1919,11 +1918,11 @@ __global__ void k_flash_attn_prefill_wmma_tile16_f16(
   const int32_t lane = static_cast<int32_t>(threadIdx.x);
   if (tile_q >= span_rows || h >= n_q_heads || lane >= 32 || head_dim != 128) return;
 
-  using half16 = _Float16 __attribute__((ext_vector_type(16)));
-  using float8 = float __attribute__((ext_vector_type(8)));
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
-  __shared__ _Float16 sQ[16][128];
-  __shared__ _Float16 sK[16][128];
+  __shared__ kps::keel::gpu_compat::fp16_t sQ[16][128];
+  __shared__ kps::keel::gpu_compat::fp16_t sK[16][128];
   __shared__ float sS[16][16];
   __shared__ float sM[16];
   __shared__ float sL[16];
@@ -1947,8 +1946,8 @@ __global__ void k_flash_attn_prefill_wmma_tile16_f16(
     const size_t qh_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
                            static_cast<size_t>(h)) * 128u;
     for (int32_t d = lane; d < 128; d += 32) {
-      sQ[qi][d] = (qi < tile_n) ? static_cast<_Float16>(q_in[qh_off + static_cast<size_t>(d)])
-                                : static_cast<_Float16>(0.0f);
+      sQ[qi][d] = (qi < tile_n) ? static_cast<kps::keel::gpu_compat::fp16_t>(q_in[qh_off + static_cast<size_t>(d)])
+                                : static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
       sO[qi][d] = 0.0f;
     }
     if (lane == qi) {
@@ -1981,11 +1980,11 @@ __global__ void k_flash_attn_prefill_wmma_tile16_f16(
                                 static_cast<size_t>(within)) * static_cast<size_t>(n_kv_heads) +
                                static_cast<size_t>(kv_h)) * 128u;
         for (int32_t d = lane; d < 128; d += 32) {
-          sK[ki][d] = (phys >= 0) ? static_cast<_Float16>(attn_half_load(pool_k[kv_off + static_cast<size_t>(d)]))
-                                  : static_cast<_Float16>(0.0f);
+          sK[ki][d] = (phys >= 0) ? static_cast<kps::keel::gpu_compat::fp16_t>(attn_half_load(pool_k[kv_off + static_cast<size_t>(d)]))
+                                  : static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
         }
       } else {
-        for (int32_t d = lane; d < 128; d += 32) sK[ki][d] = static_cast<_Float16>(0.0f);
+        for (int32_t d = lane; d < 128; d += 32) sK[ki][d] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
       }
     }
     __syncthreads();
@@ -2100,12 +2099,12 @@ __global__ void __launch_bounds__(128) k_flash_attn_prefill_wmma_q64_f16(
   const int32_t lane = tid & 31;
   if (wg_q >= span_rows || h >= n_q_heads || head_dim != 128) return;
 
-  using half16 = _Float16 __attribute__((ext_vector_type(16)));
-  using float8 = float __attribute__((ext_vector_type(8)));
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
-  __shared__ _Float16 sQ[64][136];
-  __shared__ _Float16 sKV[32][136];
-  __shared__ _Float16 sP[4][16][24];
+  __shared__ kps::keel::gpu_compat::fp16_t sQ[64][136];
+  __shared__ kps::keel::gpu_compat::fp16_t sKV[32][136];
+  __shared__ kps::keel::gpu_compat::fp16_t sP[4][16][24];
 
   const int32_t gqa_group = n_q_heads / n_kv_heads;
   const int32_t kv_h = h / gqa_group;
@@ -2134,15 +2133,15 @@ __global__ void __launch_bounds__(128) k_flash_attn_prefill_wmma_q64_f16(
       const size_t qh_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
                              static_cast<size_t>(h)) * 128u;
       const float4 qv = *reinterpret_cast<const float4*>(q_in + qh_off + static_cast<size_t>(d4));
-      sQ[qi][d4 + 0] = static_cast<_Float16>(qv.x);
-      sQ[qi][d4 + 1] = static_cast<_Float16>(qv.y);
-      sQ[qi][d4 + 2] = static_cast<_Float16>(qv.z);
-      sQ[qi][d4 + 3] = static_cast<_Float16>(qv.w);
+      sQ[qi][d4 + 0] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.x);
+      sQ[qi][d4 + 1] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.y);
+      sQ[qi][d4 + 2] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.z);
+      sQ[qi][d4 + 3] = static_cast<kps::keel::gpu_compat::fp16_t>(qv.w);
     } else {
-      sQ[qi][d4 + 0] = static_cast<_Float16>(0.0f);
-      sQ[qi][d4 + 1] = static_cast<_Float16>(0.0f);
-      sQ[qi][d4 + 2] = static_cast<_Float16>(0.0f);
-      sQ[qi][d4 + 3] = static_cast<_Float16>(0.0f);
+      sQ[qi][d4 + 0] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
+      sQ[qi][d4 + 1] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
+      sQ[qi][d4 + 2] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
+      sQ[qi][d4 + 3] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
     }
   }
 
@@ -2345,7 +2344,7 @@ __global__ void __launch_bounds__(128) k_flash_attn_prefill_wmma_q64_f16(
         tsum += __shfl_xor(tsum, 2, 16);
         tsum += __shfl_xor(tsum, 1, 16);
         l_cur[i] += tsum;
-        sP[wave][r_local][col] = static_cast<_Float16>(p0);
+        sP[wave][r_local][col] = static_cast<kps::keel::gpu_compat::fp16_t>(p0);
         p_hi[i] = p1;
       }
 
@@ -2369,7 +2368,7 @@ __global__ void __launch_bounds__(128) k_flash_attn_prefill_wmma_q64_f16(
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
           const int32_t r_local = i * 2 + half_wave;
-          sP[wave][r_local][col] = static_cast<_Float16>(p_hi[i]);
+          sP[wave][r_local][col] = static_cast<kps::keel::gpu_compat::fp16_t>(p_hi[i]);
         }
         half16 p_frag{};
 #pragma unroll
@@ -2449,13 +2448,13 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
   const int32_t dh = wave & 1;     // 0 (d=0..63, softmax i=0..3) or 1 (d=64..127, softmax i=4..7)
   if (wg_q >= span_rows || h >= n_q_heads || head_dim != 128) return;
 
-  using half16 = _Float16 __attribute__((ext_vector_type(16)));
-  using float8 = float __attribute__((ext_vector_type(8)));
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
   struct alignas(16) RowSP {
     union {
       float s[32];
-      _Float16 p[32];
+      kps::keel::gpu_compat::fp16_t p[32];
     };
     float m;
     float l;
@@ -2466,8 +2465,8 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
   // Total LDS = 8,704 + 10,240 + 9,216 + 4,096 = 32,256 B (31.5 KB <= 32 KB -> 2 WG/CU!).
   // Separate sK + sVt[128][40] eliminates Barrier 4 (only 3 barriers/tile!) AND enables
   // zero-bank-conflict 16-byte ds_read_b128 loads of V (halving LDS load instructions!).
-  __shared__ alignas(16) _Float16 sK[32][136];    //  8,704 B (K tile for QK^T)
-  __shared__ alignas(16) _Float16 sVt[128][40];   // 10,240 B (transposed V tile, 20 banks/row -> 0-conflict uint4!)
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sK[32][136];    //  8,704 B (K tile for QK^T)
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sVt[128][40];   // 10,240 B (transposed V tile, 20 banks/row -> 0-conflict uint4!)
   __shared__ RowSP sSP[4][16];                    //  9,216 B (QK^T -> P + m/l/exp_old in padding!)
   __shared__ alignas(16) float sR[4][16][16];     //  4,096 B (inline kLog2E-scaled r_clipped)
 
@@ -2506,14 +2505,14 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
       const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 4);
       const float4 q2 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 8);
       const float4 q3 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 12);
-      q_reg[ks] = {static_cast<_Float16>(q0.x), static_cast<_Float16>(q0.y),
-                   static_cast<_Float16>(q0.z), static_cast<_Float16>(q0.w),
-                   static_cast<_Float16>(q1.x), static_cast<_Float16>(q1.y),
-                   static_cast<_Float16>(q1.z), static_cast<_Float16>(q1.w),
-                   static_cast<_Float16>(q2.x), static_cast<_Float16>(q2.y),
-                   static_cast<_Float16>(q2.z), static_cast<_Float16>(q2.w),
-                   static_cast<_Float16>(q3.x), static_cast<_Float16>(q3.y),
-                   static_cast<_Float16>(q3.z), static_cast<_Float16>(q3.w)};
+      q_reg[ks] = {static_cast<kps::keel::gpu_compat::fp16_t>(q0.x), static_cast<kps::keel::gpu_compat::fp16_t>(q0.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q0.z), static_cast<kps::keel::gpu_compat::fp16_t>(q0.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q1.x), static_cast<kps::keel::gpu_compat::fp16_t>(q1.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q1.z), static_cast<kps::keel::gpu_compat::fp16_t>(q1.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q2.x), static_cast<kps::keel::gpu_compat::fp16_t>(q2.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q2.z), static_cast<kps::keel::gpu_compat::fp16_t>(q2.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q3.x), static_cast<kps::keel::gpu_compat::fp16_t>(q3.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q3.z), static_cast<kps::keel::gpu_compat::fp16_t>(q3.w)};
     }
   } else {
 #pragma unroll
@@ -2783,8 +2782,8 @@ __global__ void __launch_bounds__(256, 2) k_flash_attn_prefill_wmma_q64_dsplit_f
           sSP[qw][r_local].exp_old = exp_old;
         }
         // Overwrite this warp's own row in-place (.s was fully consumed before shfl_xor above).
-        sSP[qw][r_local].p[col] = static_cast<_Float16>(p0);
-        sSP[qw][r_local].p[16 + col] = static_cast<_Float16>(p1);
+        sSP[qw][r_local].p[col] = static_cast<kps::keel::gpu_compat::fp16_t>(p0);
+        sSP[qw][r_local].p[16 + col] = static_cast<kps::keel::gpu_compat::fp16_t>(p1);
         __builtin_amdgcn_sched_barrier(0);
       };
       if (dh == 0) {
@@ -2970,13 +2969,13 @@ __global__ void __launch_bounds__(384, 1) k_flash_attn_prefill_gqa3_q32_dsplit_f
   const int32_t h = kv_h * 3 + g;
   if (wg_q >= span_rows || kv_h >= n_kv_heads || h >= n_q_heads || head_dim != 128) return;
 
-  using half16 = _Float16 __attribute__((ext_vector_type(16)));
-  using float8 = float __attribute__((ext_vector_type(8)));
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
   struct alignas(16) RowSP {
     union {
       float s[32];
-      _Float16 p[32];
+      kps::keel::gpu_compat::fp16_t p[32];
     };
     float m;
     float l;
@@ -2985,8 +2984,8 @@ __global__ void __launch_bounds__(384, 1) k_flash_attn_prefill_gqa3_q32_dsplit_f
   };
 
   // Total LDS = 8,192 + 8,192 + 13,824 + 6,144 = 36,352 B (1 WG/CU -> 64 KB available, 0 cross-WG contention).
-  __shared__ alignas(16) _Float16 sK[32][128];    //  8,192 B (XOR-swizzled)
-  __shared__ alignas(16) _Float16 sVt[128][32];   //  8,192 B (transposed V, XOR-swizzled)
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sK[32][128];    //  8,192 B (XOR-swizzled)
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sVt[128][32];   //  8,192 B (transposed V, XOR-swizzled)
   __shared__ RowSP sSP[6][16];                    // 13,824 B (QK^T -> P + m/l/exp_old)
   __shared__ alignas(16) float sR[3][32][16];     //  6,144 B (kLog2E-scaled r_clipped)
 
@@ -3024,14 +3023,14 @@ __global__ void __launch_bounds__(384, 1) k_flash_attn_prefill_gqa3_q32_dsplit_f
       const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 4);
       const float4 q2 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 8);
       const float4 q3 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 12);
-      q_reg[ks] = {static_cast<_Float16>(q0.x), static_cast<_Float16>(q0.y),
-                   static_cast<_Float16>(q0.z), static_cast<_Float16>(q0.w),
-                   static_cast<_Float16>(q1.x), static_cast<_Float16>(q1.y),
-                   static_cast<_Float16>(q1.z), static_cast<_Float16>(q1.w),
-                   static_cast<_Float16>(q2.x), static_cast<_Float16>(q2.y),
-                   static_cast<_Float16>(q2.z), static_cast<_Float16>(q2.w),
-                   static_cast<_Float16>(q3.x), static_cast<_Float16>(q3.y),
-                   static_cast<_Float16>(q3.z), static_cast<_Float16>(q3.w)};
+      q_reg[ks] = {static_cast<kps::keel::gpu_compat::fp16_t>(q0.x), static_cast<kps::keel::gpu_compat::fp16_t>(q0.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q0.z), static_cast<kps::keel::gpu_compat::fp16_t>(q0.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q1.x), static_cast<kps::keel::gpu_compat::fp16_t>(q1.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q1.z), static_cast<kps::keel::gpu_compat::fp16_t>(q1.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q2.x), static_cast<kps::keel::gpu_compat::fp16_t>(q2.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q2.z), static_cast<kps::keel::gpu_compat::fp16_t>(q2.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q3.x), static_cast<kps::keel::gpu_compat::fp16_t>(q3.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q3.z), static_cast<kps::keel::gpu_compat::fp16_t>(q3.w)};
     }
   } else {
 #pragma unroll
@@ -3303,8 +3302,8 @@ __global__ void __launch_bounds__(384, 1) k_flash_attn_prefill_gqa3_q32_dsplit_f
           sSP[qt_g][r_local].l = l_old + tsum;
           sSP[qt_g][r_local].exp_old = exp_old;
         }
-        sSP[qt_g][r_local].p[col] = static_cast<_Float16>(p0);
-        sSP[qt_g][r_local].p[16 + col] = static_cast<_Float16>(p1);
+        sSP[qt_g][r_local].p[col] = static_cast<kps::keel::gpu_compat::fp16_t>(p0);
+        sSP[qt_g][r_local].p[16 + col] = static_cast<kps::keel::gpu_compat::fp16_t>(p1);
         __builtin_amdgcn_sched_barrier(0);
       };
       if (dh == 0) {
@@ -3489,14 +3488,14 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
   const int32_t h = kv_h * 3 + g;
   if (wg_q >= span_rows || kv_h >= n_kv_heads || h >= n_q_heads || head_dim != 128) return;
 
-  using half2 = _Float16 __attribute__((ext_vector_type(2)));
-  using half16 = _Float16 __attribute__((ext_vector_type(16)));
-  using float8 = float __attribute__((ext_vector_type(8)));
+  using half2 = kps::keel::gpu_compat::fp16_vec2_t;
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
   struct alignas(16) RowSP64 {
     union {
       float s[64];
-      _Float16 p[64];
+      kps::keel::gpu_compat::fp16_t p[64];
     };
     float m;
     float l;
@@ -3504,15 +3503,32 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     uint32_t pad_;  // 272 B -> 68 banks (0-conflict for 8-lane ds_read_b128)
   };
 
-  // Total LDS = 16,384 + 16,384 + 26,112 + (3,072 or 6,144) (+ 3,104 sRW for SWA f16rb) <= 65,056 B (<= 64 KB/CU).
-  __shared__ alignas(16) _Float16 sK[64][128];     // 16,384 B (XOR-swizzled)
-  __shared__ alignas(16) _Float16 sVt[128][64];    // 16,384 B (XOR-swizzled, 0-conflict)
-  __shared__ RowSP64 sSP[6][16];                   // 26,112 B
-  using SRType = std::conditional_t<kF16Inline, _Float16, float>;
-  __shared__ alignas(16) SRType sR[3][32][16];     //  3,072 B (FP16) or 6,144 B (FP32)
+  using SRType = std::conditional_t<kF16Inline, kps::keel::gpu_compat::fp16_t, float>;
   constexpr bool kSwaSrw = (!kGlobal && kF16Inline);
   using SRWType = std::conditional_t<kSwaSrw, uint2, uint8_t>;
+  // Total LDS = 16,384 + 16,384 + 26,112 + (3,072 or 6,144) (+ 3,104 sRW for SWA f16rb) <= 65,056 B.
+#if defined(__CUDACC__)
+  struct alignas(16) Gqa3K64DynSmem {
+    kps::keel::gpu_compat::fp16_t sK[64][128];
+    kps::keel::gpu_compat::fp16_t sVt[128][64];
+    RowSP64 sSP[6][16];
+    SRType sR[3][32][16];
+    SRWType sRW[kSwaSrw ? 4 : 1][kSwaSrw ? 97 : 1];
+  };
+  extern __shared__ uint8_t gqa3_dyn_smem_raw[];
+  auto& smem_blk = *reinterpret_cast<Gqa3K64DynSmem*>(gqa3_dyn_smem_raw);
+  auto& sK = smem_blk.sK;
+  auto& sVt = smem_blk.sVt;
+  auto& sSP = smem_blk.sSP;
+  auto& sR = smem_blk.sR;
+  auto& sRW = smem_blk.sRW;
+#else
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sK[64][128];     // 16,384 B (XOR-swizzled)
+  __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sVt[128][64];    // 16,384 B (XOR-swizzled, 0-conflict)
+  __shared__ RowSP64 sSP[6][16];                   // 26,112 B
+  __shared__ alignas(16) SRType sR[3][32][16];     //  3,072 B (FP16) or 6,144 B (FP32)
   __shared__ SRWType sRW[kSwaSrw ? 4 : 1][kSwaSrw ? 97 : 1];  // 3,104 B (0-conflict half-warp reads)
+#endif
 
   constexpr bool is_global = kGlobal;
   constexpr float kLog2E = 1.4426950408889634074f;
@@ -3547,14 +3563,14 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
       const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 4);
       const float4 q2 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 8);
       const float4 q3 = *reinterpret_cast<const float4*>(q_ptr + ks * 16 + 12);
-      q_reg[ks] = {static_cast<_Float16>(q0.x), static_cast<_Float16>(q0.y),
-                   static_cast<_Float16>(q0.z), static_cast<_Float16>(q0.w),
-                   static_cast<_Float16>(q1.x), static_cast<_Float16>(q1.y),
-                   static_cast<_Float16>(q1.z), static_cast<_Float16>(q1.w),
-                   static_cast<_Float16>(q2.x), static_cast<_Float16>(q2.y),
-                   static_cast<_Float16>(q2.z), static_cast<_Float16>(q2.w),
-                   static_cast<_Float16>(q3.x), static_cast<_Float16>(q3.y),
-                   static_cast<_Float16>(q3.z), static_cast<_Float16>(q3.w)};
+      q_reg[ks] = {static_cast<kps::keel::gpu_compat::fp16_t>(q0.x), static_cast<kps::keel::gpu_compat::fp16_t>(q0.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q0.z), static_cast<kps::keel::gpu_compat::fp16_t>(q0.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q1.x), static_cast<kps::keel::gpu_compat::fp16_t>(q1.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q1.z), static_cast<kps::keel::gpu_compat::fp16_t>(q1.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q2.x), static_cast<kps::keel::gpu_compat::fp16_t>(q2.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q2.z), static_cast<kps::keel::gpu_compat::fp16_t>(q2.w),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q3.x), static_cast<kps::keel::gpu_compat::fp16_t>(q3.y),
+                   static_cast<kps::keel::gpu_compat::fp16_t>(q3.z), static_cast<kps::keel::gpu_compat::fp16_t>(q3.w)};
       __builtin_amdgcn_sched_barrier(0);
     }
   } else {
@@ -3821,7 +3837,9 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
       if (warp_active) {
         int32_t hw_sm = half_wave;
         int32_t col_sm = col;
+#if defined(__HIPCC__)
         __asm__ volatile("" : "+v"(hw_sm), "+v"(col_sm));
+#endif
         const bool far_unmasked_global =
             kGlobal && (kn == 64) && !clamp_far_rel_bias &&
             (kb + 63 <= w_first_qpos) && ((w_first_qpos - (kb + 63)) >= rel_extent);
@@ -3977,10 +3995,10 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
             sSP[qt_g][r_local].l = l_old + tsum;
             sSP[qt_g][r_local].exp_old = exp_old;
           }
-          sSP[qt_g][r_local].p[0 + col_sm] = static_cast<_Float16>(p0);
-          sSP[qt_g][r_local].p[16 + col_sm] = static_cast<_Float16>(p1);
-          sSP[qt_g][r_local].p[32 + col_sm] = static_cast<_Float16>(p2);
-          sSP[qt_g][r_local].p[48 + col_sm] = static_cast<_Float16>(p3);
+          sSP[qt_g][r_local].p[0 + col_sm] = static_cast<kps::keel::gpu_compat::fp16_t>(p0);
+          sSP[qt_g][r_local].p[16 + col_sm] = static_cast<kps::keel::gpu_compat::fp16_t>(p1);
+          sSP[qt_g][r_local].p[32 + col_sm] = static_cast<kps::keel::gpu_compat::fp16_t>(p2);
+          sSP[qt_g][r_local].p[48 + col_sm] = static_cast<kps::keel::gpu_compat::fp16_t>(p3);
           __builtin_amdgcn_sched_barrier(0);
         };
         if (dh == 0) {
@@ -4122,7 +4140,75 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
       }
   }
 
-  if (w_rows > 0) {
+  if constexpr (kKvBits != 16) {
+    // Fused Wave32 inverse FWHT + sigmoid(gate) + vectorized BF16/FP32 store
+    // reusing dead sK (16,384 B = 32 x 128 floats; 4 passes x 24 rows = 12,288 B).
+    float* sO = reinterpret_cast<float*>(&sK[0][0]);
+    const int32_t d4 = lane << 2;
+#pragma unroll
+    for (int32_t pass = 0; pass < 4; ++pass) {
+      __syncthreads();
+      if (w_rows > 0) {
+#pragma unroll
+        for (int32_t sub = 0; sub < 2; ++sub) {
+          const int32_t i = (pass << 1) + sub;
+          const int32_t r_in_4 = (sub << 1) + half_wave;
+          const int32_t r_local = (pass << 2) + r_in_4;
+          if (r_local < w_rows) {
+            const float lv = sSP[qt_g][r_local].l;
+            const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+            const int32_t slot = (qt_g << 2) + r_in_4;
+#pragma unroll
+            for (int32_t db = 0; db < 4; ++db) {
+              const int32_t d = d_base + (db << 4) + col;
+              sO[slot * 128 + d] = o_acc[db][i] * inv_l;
+            }
+          }
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int32_t s = 0; s < 2; ++s) {
+        const int32_t slot = (wave << 1) + s;
+        const int32_t r_qt_g = slot >> 2;
+        const int32_t r_g = r_qt_g >> 1;
+        const int32_t r_qt = r_qt_g & 1;
+        const int32_t r_local = (pass << 2) + (slot & 3);
+        const int32_t r_row = wg_q + (r_qt << 4) + r_local;
+        const int32_t r_h = kv_h * 3 + r_g;
+        if (r_row < span_rows && r_h < n_q_heads) {
+          float4 v = *reinterpret_cast<const float4*>(sO + slot * 128 + d4);
+          tq_kv::dev_fwht128_wave32_contig(v, lane, /*inverse=*/true);
+          const size_t qh_off = (static_cast<size_t>(row_base + r_row) *
+                                     static_cast<size_t>(n_q_heads) +
+                                 static_cast<size_t>(r_h)) * 128u;
+          if (gate_in) {
+            const float4 g4 = *reinterpret_cast<const float4*>(
+                gate_in + qh_off + static_cast<size_t>(d4));
+            v.x *= attn_sigmoid_f32(g4.x);
+            v.y *= attn_sigmoid_f32(g4.y);
+            v.z *= attn_sigmoid_f32(g4.z);
+            v.w *= attn_sigmoid_f32(g4.w);
+          }
+          if (out_bf16) {
+            auto f2b = [](float x) __attribute__((always_inline)) -> uint16_t {
+              const uint32_t u = __float_as_uint(x);
+              const uint32_t r = ((u & 0x7fffffffu) > 0x7f800000u)
+                                     ? ((u >> 16u) | 0x0040u)
+                                     : ((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+              return static_cast<uint16_t>(r);
+            };
+            uint16_t b4[4] = {f2b(v.x), f2b(v.y), f2b(v.z), f2b(v.w)};
+            uint2 bu;
+            __builtin_memcpy(&bu, b4, 8);
+            *reinterpret_cast<uint2*>(out_bf16 + qh_off + static_cast<size_t>(d4)) = bu;
+          } else {
+            *reinterpret_cast<float4*>(out + qh_off + static_cast<size_t>(d4)) = v;
+          }
+        }
+      }
+    }
+  } else if (w_rows > 0) {
 #pragma unroll
     for (int32_t i = 0; i < 8; ++i) {
       const int32_t r_local = i * 2 + half_wave;
@@ -4136,19 +4222,15 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
         for (int32_t db = 0; db < 4; ++db) {
           const int32_t d = d_base + db * 16 + col;
           float val = o_acc[db][i] * inv_l;
-          if constexpr (kKvBits != 16) {
-            out[qh_off + static_cast<size_t>(d)] = val;
+          if (gate_in) val *= attn_sigmoid_f32(gate_in[qh_off + static_cast<size_t>(d)]);
+          if (out_bf16) {
+            const uint32_t u = __float_as_uint(val);
+            const uint32_t r = ((u & 0x7fffffffu) > 0x7f800000u)
+                                   ? ((u >> 16u) | 0x0040u)
+                                   : ((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+            out_bf16[qh_off + static_cast<size_t>(d)] = static_cast<uint16_t>(r);
           } else {
-            if (gate_in) val *= attn_sigmoid_f32(gate_in[qh_off + static_cast<size_t>(d)]);
-            if (out_bf16) {
-              const uint32_t u = __float_as_uint(val);
-              const uint32_t r = ((u & 0x7fffffffu) > 0x7f800000u)
-                                     ? ((u >> 16u) | 0x0040u)
-                                     : ((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
-              out_bf16[qh_off + static_cast<size_t>(d)] = static_cast<uint16_t>(r);
-            } else {
-              out[qh_off + static_cast<size_t>(d)] = val;
-            }
+            out[qh_off + static_cast<size_t>(d)] = val;
           }
         }
       }

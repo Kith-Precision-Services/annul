@@ -28,9 +28,8 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
+#include "kps/keel/gpu_compat.hpp"
 #endif
 
 namespace kps::keel::tq_kv {
@@ -236,7 +235,7 @@ inline void tq8_dequantize_128_host(
 // ---------------------------------------------------------------------------
 // AMD RDNA3.5 (gfx1151) Wave32 Device Helpers (Zero Spill, ~15 Instructions)
 // ---------------------------------------------------------------------------
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 __device__ __forceinline__ float dev_fwht_sign(int32_t d) noexcept {
   const uint32_t word = (d < 32)   ? kFwhtSignMask0
@@ -364,17 +363,17 @@ __device__ __forceinline__ float4 dev_tq4_unpack4_f32(uint16_t packed4, float sc
       dev_tq4_centroid((packed4 >> 12u) & 0x0fu) * sc);
 }
 
-// Unpack 8 consecutive 4-bit nibbles (4 bytes) into uint4 (8 x _Float16) scaled by `sc`.
+// Unpack 8 consecutive 4-bit nibbles (4 bytes) into uint4 (8 x kps::keel::gpu_compat::fp16_t) scaled by `sc`.
 __device__ __forceinline__ uint4 dev_tq4_unpack8_f16(uint32_t packed8, float sc) noexcept {
-  _Float16 h[8];
-  h[0] = static_cast<_Float16>(dev_tq4_centroid(packed8 & 0x0fu) * sc);
-  h[1] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 4u) & 0x0fu) * sc);
-  h[2] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 8u) & 0x0fu) * sc);
-  h[3] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 12u) & 0x0fu) * sc);
-  h[4] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 16u) & 0x0fu) * sc);
-  h[5] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 20u) & 0x0fu) * sc);
-  h[6] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 24u) & 0x0fu) * sc);
-  h[7] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 28u) & 0x0fu) * sc);
+  kps::keel::gpu_compat::fp16_t h[8];
+  h[0] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid(packed8 & 0x0fu) * sc);
+  h[1] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid((packed8 >> 4u) & 0x0fu) * sc);
+  h[2] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid((packed8 >> 8u) & 0x0fu) * sc);
+  h[3] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid((packed8 >> 12u) & 0x0fu) * sc);
+  h[4] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid((packed8 >> 16u) & 0x0fu) * sc);
+  h[5] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid((packed8 >> 20u) & 0x0fu) * sc);
+  h[6] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid((packed8 >> 24u) & 0x0fu) * sc);
+  h[7] = static_cast<kps::keel::gpu_compat::fp16_t>(dev_tq4_centroid((packed8 >> 28u) & 0x0fu) * sc);
   uint4 out;
   __builtin_memcpy(&out, h, 16);
   return out;
@@ -389,17 +388,17 @@ __device__ __forceinline__ float4 dev_tq8_unpack4_f32(uint32_t packed4, float sc
       static_cast<float>(static_cast<int8_t>((packed4 >> 24u) & 0xffu)) * sc);
 }
 
-// Unpack 8 consecutive int8 values (uint2) into uint4 (8 x _Float16) scaled by `sc`.
+// Unpack 8 consecutive int8 values (uint2) into uint4 (8 x kps::keel::gpu_compat::fp16_t) scaled by `sc`.
 __device__ __forceinline__ uint4 dev_tq8_unpack8_f16(uint2 packed8, float sc) noexcept {
-  _Float16 h[8];
-  h[0] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(packed8.x & 0xffu)) * sc);
-  h[1] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.x >> 8u) & 0xffu)) * sc);
-  h[2] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.x >> 16u) & 0xffu)) * sc);
-  h[3] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.x >> 24u) & 0xffu)) * sc);
-  h[4] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(packed8.y & 0xffu)) * sc);
-  h[5] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.y >> 8u) & 0xffu)) * sc);
-  h[6] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.y >> 16u) & 0xffu)) * sc);
-  h[7] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.y >> 24u) & 0xffu)) * sc);
+  kps::keel::gpu_compat::fp16_t h[8];
+  h[0] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>(packed8.x & 0xffu)) * sc);
+  h[1] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>((packed8.x >> 8u) & 0xffu)) * sc);
+  h[2] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>((packed8.x >> 16u) & 0xffu)) * sc);
+  h[3] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>((packed8.x >> 24u) & 0xffu)) * sc);
+  h[4] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>(packed8.y & 0xffu)) * sc);
+  h[5] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>((packed8.y >> 8u) & 0xffu)) * sc);
+  h[6] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>((packed8.y >> 16u) & 0xffu)) * sc);
+  h[7] = static_cast<kps::keel::gpu_compat::fp16_t>(static_cast<float>(static_cast<int8_t>((packed8.y >> 24u) & 0xffu)) * sc);
   uint4 out;
   __builtin_memcpy(&out, h, 16);
   return out;
