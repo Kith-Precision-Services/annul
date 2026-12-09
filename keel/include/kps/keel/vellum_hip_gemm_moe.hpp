@@ -558,9 +558,7 @@ __device__ __forceinline__ uint32_t dev_ld_u32(const uint8_t* p) noexcept {
 // Wave32 RDNA3 / RDNA3.5 (gfx11xx) 16x16x16 BF16->FP32 WMMA primitive.
 __device__ __forceinline__ f32_vec8_t wmma_bf16_16x16x16(
     bf16_vec16_t a, bf16_vec16_t b, f32_vec8_t c) noexcept {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1152__) || defined(__gfx1153__)
+#if ANNUL_HAS_WMMA_W32
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
   (void)a;
@@ -569,12 +567,10 @@ __device__ __forceinline__ f32_vec8_t wmma_bf16_16x16x16(
 #endif
 }
 
-// Wave32 RDNA3 / RDNA3.5 (gfx11xx) 16x16x16 FP16->FP32 WMMA primitive.
+// Wave32 RDNA3 / RDNA3.5 (gfx11xx) + Ampere (sm_86) 16x16x16 FP16->FP32 WMMA primitive.
 __device__ __forceinline__ f32_vec8_t wmma_f16_16x16x16(
     fp16_vec16_t a, fp16_vec16_t b, f32_vec8_t c) noexcept {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1152__) || defined(__gfx1153__)
+#if ANNUL_HAS_WMMA_W32
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
   (void)a;

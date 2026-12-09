@@ -57,7 +57,7 @@ cmake --build build-hip -j
 
 ```sh
 # 1. Compile the 250-kernel sm_86 CUBIN (0 local spills)
-nvcc -cubin -arch=sm_86 -std=c++20 -O3 --use_fast_math \
+nvcc -cubin -arch=sm_86 -std=c++20 -O3 --use_fast_math --expt-relaxed-constexpr \
   -I keel/include keel/src/catalyst_vellum_kernels.cu -o vellum_sm86.cubin
 
 # 2. Build the zero-cudart/zero-cublas Catalyst-CUDA executor & peer

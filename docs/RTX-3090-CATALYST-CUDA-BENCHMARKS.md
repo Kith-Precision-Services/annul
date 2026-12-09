@@ -57,3 +57,14 @@ on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
 | Prefill `63K .. 65K` | `2,544 ms` | **`805 tok/s`** | — |
 | Prefill `129K .. 131K` | `4,461 ms` | **`459 tok/s`** | `22.83 / 23.56 GiB` |
 | **Decode `M=1` at `131,072` (`128K`, `dl=0`)** | **`40.67 ms`** | **`24.6 tok/s`** (solo, before DSpark!) | **`22.83 / 23.56 GiB`** (`0.73 GiB` free) |
+
+### Live HTTP + OpenAI SSE End-to-End Witness (`8` Lanes, `TQ4`, DSpark `dl=2`)
+
+| Live Workload | Result | Wall / Latency | Live Throughput |
+|---|---|---:|---:|
+| Deep `32,284`-token Needle-in-a-Haystack | **PASS** (`AMBER-7429-DELTA`) | `55.25s` TTFT / `55.41s` total | `584 tok/s` prefill, **`87.5 tok/s`** decode @ `32K` |
+| OpenAI SSE Math (`17 * 23`) | **PASS** (`391`) | `0.94s` (`45` toks) | `47.9 tok/s` end-to-end |
+| Required Tool Call (`read_file config.toml`) | **PASS** (`{"path":"config.toml"}`) | `1.83s` (`90` toks) | `49.2 tok/s` (`73.6%` DSpark accept) |
+| Live Concurrent `C1` (`158` toks) | **1/1 PASS** | `3.02s` | **`60.8 tok/s`** gen (`52.3` incl. TTFT) |
+| Live Concurrent `C4` (`748` toks) | **4/4 PASS** | `9.16s` | **`81.6 tok/s` agg** (`26.0 tok/s/lane`) |
+| Live Concurrent `C8` (`1,510` toks) | **8/8 PASS** | `15.78s` | **`95.7 tok/s` agg** (`15.4 tok/s/lane`) |

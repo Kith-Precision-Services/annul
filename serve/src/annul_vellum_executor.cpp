@@ -761,10 +761,12 @@ class VellumExecutorSession {
     size_t off = 0;
     std::string err;
 
+    const size_t max_rows = std::min<size_t>(
+        static_cast<size_t>(kps::keel::kVellumMaxPurePrefillRows),
+        static_cast<size_t>(cfg_.prefill_width));
     while (off < tokens.size()) {
       const size_t avail = tokens.size() - off;
-      const size_t chunk =
-          std::min<size_t>(avail, static_cast<size_t>(kps::keel::kVellumMaxPurePrefillRows));
+      const size_t chunk = std::min<size_t>(avail, max_rows);
       const bool last_chunk = (off + chunk == tokens.size());
       const bool want_logit = emit_last_logit && last_chunk;
 
@@ -967,8 +969,11 @@ class VellumExecutorSession {
 
   void handle_prefill_step(FILE* in, FILE* out, Header h, Slot& slot, bool is_last) {
     require(!slot.ready && slot.remaining_prompt > 0, "prefill step on ready or empty slot");
-    const auto ids = read_frame<int32_t>(in, h, is_last ? Kind::prefill_last : Kind::prefill_more,
-                                         is_last ? 1u : static_cast<size_t>(cfg_.prefill_width));
+    const auto ids = read_frame<int32_t>(
+        in, h, is_last ? Kind::prefill_last : Kind::prefill_more,
+        is_last ? 1u
+                : std::max<size_t>(static_cast<size_t>(cfg_.prefill_width),
+                                   static_cast<size_t>(kps::keel::kVellumMaxPurePrefillRows)));
     require(!ids.empty() && ids.size() <= slot.remaining_prompt, "prefill chunk exceeds remaining");
     for (int32_t tok : ids) {
       require(tok >= 0 && tok < vocab_, "prefill token out of vocabulary range");

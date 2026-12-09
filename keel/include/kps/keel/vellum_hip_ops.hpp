@@ -1804,9 +1804,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
       __builtin_memcpy(reinterpret_cast<char*>(&a_frag) + 16, &ahi, 16);
       __builtin_memcpy(&b_frag, &blo, 16);
       __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &bhi, 16);
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1152__) || defined(__gfx1153__)
+#if ANNUL_HAS_WMMA_W32
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
 #else
       (void)a_frag;

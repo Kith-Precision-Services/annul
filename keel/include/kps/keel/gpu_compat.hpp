@@ -11,6 +11,14 @@
 
 #include <cstdint>
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__CUDA_ARCH__)
+#define ANNUL_HAS_WMMA_W32 1
+#else
+#define ANNUL_HAS_WMMA_W32 0
+#endif
+
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
