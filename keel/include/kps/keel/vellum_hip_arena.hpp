@@ -399,7 +399,7 @@ class UmaSlabArena {
 // ---------------------------------------------------------------------------
 
 struct PagedKvConfig {
-  int32_t max_slots = kVellumMaxSlots;
+  int32_t max_slots = 8;
   int32_t n_swa_visits = kDefaultSwaVisits;
   int32_t n_global_visits = kDefaultGlobalVisits;
   int32_t swa_ring_tokens = kDefaultSwaRingTokens;

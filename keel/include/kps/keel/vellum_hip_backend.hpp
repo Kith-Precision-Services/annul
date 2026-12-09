@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include "kps/keel/turboquant_kv.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -24,9 +26,9 @@
 
 namespace kps::keel {
 
-inline constexpr int32_t kVellumMaxSlots = 8;
-inline constexpr int32_t kVellumMaxDecodeOwners = 8;
-inline constexpr int32_t kVellumMaxPrefillOwners = 8;
+inline constexpr int32_t kVellumMaxSlots = 64;
+inline constexpr int32_t kVellumMaxDecodeOwners = 64;
+inline constexpr int32_t kVellumMaxPrefillOwners = 16;
 inline constexpr int32_t kVellumMaxDecodeRowsPerOwner = 4;
 inline constexpr int32_t kVellumPrefillAlign = 128;
 inline constexpr int32_t kVellumMaxPurePrefillRows = 8192;
@@ -184,7 +186,7 @@ struct VellumLoomAttentionPaths {
 
 struct VellumHipInitOptions {
   int32_t device_ordinal = 0;
-  int32_t max_slots = kVellumMaxSlots;
+  int32_t max_slots = 8;
   int32_t max_ctx_per_slot = 1048576;
   int32_t kv_page_tokens = 64;
   int32_t swa_ring_tokens = 1024;
@@ -193,6 +195,7 @@ struct VellumHipInitOptions {
   bool allow_mixa_padded_down = true;
   bool enable_dspark = true;
   bool deterministic_math = false;
+  tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
   VellumLoomAttentionPaths loom_paths{};
   std::string catalyst_hsaco_path{};
 };
@@ -277,12 +280,12 @@ struct VellumMixedFrame {
     if (prefill_owners < 0 || prefill_owners > kVellumMaxPrefillOwners) return false;
     if (decode_owners == 0 && prefill_owners == 0) return false;
 
-    uint32_t used_slot_mask = 0;
+    uint64_t used_slot_mask = 0;
     int32_t uniform_decode_rows = 0;
     for (int32_t i = 0; i < decode_owners; ++i) {
       const auto& d = decode[static_cast<size_t>(i)];
       if (d.slot < 0 || d.slot >= max_slots) return false;
-      const uint32_t bit = 1u << static_cast<uint32_t>(d.slot);
+      const uint64_t bit = 1ull << static_cast<uint64_t>(d.slot);
       if ((used_slot_mask & bit) != 0) return false;
       used_slot_mask |= bit;
       if (d.first_pos < 0 || d.n_rows < 1 || d.n_rows > kVellumMaxDecodeRowsPerOwner) {
@@ -301,7 +304,7 @@ struct VellumMixedFrame {
     for (int32_t i = 0; i < prefill_owners; ++i) {
       const auto& p = prefill[static_cast<size_t>(i)];
       if (p.slot < 0 || p.slot >= max_slots) return false;
-      const uint32_t bit = 1u << static_cast<uint32_t>(p.slot);
+      const uint64_t bit = 1ull << static_cast<uint64_t>(p.slot);
       if ((used_slot_mask & bit) != 0) return false;
       used_slot_mask |= bit;
       if (p.first_pos < 0 || p.n_rows < 1) return false;
@@ -360,11 +363,11 @@ struct VellumDSparkBatchRequest {
   [[nodiscard]] constexpr bool validate(int32_t max_slots) const noexcept {
     if (max_slots <= 0 || max_slots > kVellumMaxSlots) return false;
     if (count < 1 || count > kVellumMaxDecodeOwners) return false;
-    uint32_t used_slot_mask = 0;
+    uint64_t used_slot_mask = 0;
     for (int32_t i = 0; i < count; ++i) {
       const auto& o = owners[static_cast<size_t>(i)];
       if (o.slot < 0 || o.slot >= max_slots) return false;
-      const uint32_t bit = 1u << static_cast<uint32_t>(o.slot);
+      const uint64_t bit = 1ull << static_cast<uint64_t>(o.slot);
       if ((used_slot_mask & bit) != 0) return false;
       used_slot_mask |= bit;
       if (o.anchor_pos < 0 || o.max_draft < 1 || o.max_draft > kVellumMaxDSparkDraft) {

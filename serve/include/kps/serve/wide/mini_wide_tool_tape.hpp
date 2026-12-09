@@ -25,7 +25,7 @@ namespace kps::serve::borrowed::tool_tape {
 // frame is unbound; the prompt establishes the generation's request ID.
 inline constexpr uint64_t generation = 0x57494445;
 inline constexpr uint64_t request = 1;
-inline constexpr unsigned managed_lane_ceiling=8;
+inline constexpr unsigned managed_lane_ceiling=64;
 [[nodiscard]] inline unsigned managed_lane_limit() {
     const auto* flag=std::getenv("ANNUL_WIDE_ELASTIC_LANES");
     return flag && std::string_view(flag)=="on" ? managed_lane_ceiling : 2u;

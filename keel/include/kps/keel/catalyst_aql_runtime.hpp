@@ -328,8 +328,10 @@ inline void apply_burst_fence_scopes(
       kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, kAqlFenceScopeAgent);
   pkts[0].completion_signal = 0;
   for (size_t i = 1; i + 1u < n; ++i) {
+    const bool bar = ((pkts[i].header >> 8u) & 1u) != 0u;
     pkts[i].header = make_aql_header(
-        kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeAgent, kAqlFenceScopeAgent);
+        kAqlPacketTypeKernelDispatch, bar,
+        bar ? kAqlFenceScopeAgent : kAqlFenceScopeNone, kAqlFenceScopeAgent);
     pkts[i].completion_signal = 0;
   }
   pkts[n - 1u].header = make_aql_header(
@@ -387,8 +389,10 @@ struct PrebakedAqlSequence {
         kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, kAqlFenceScopeAgent);
     dispatches[0].packet.completion_signal = 0;
     for (size_t i = 1; i + 1u < n; ++i) {
+      const bool bar = ((dispatches[i].packet.header >> 8u) & 1u) != 0u;
       dispatches[i].packet.header = make_aql_header(
-          kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeAgent, kAqlFenceScopeAgent);
+          kAqlPacketTypeKernelDispatch, bar,
+          bar ? kAqlFenceScopeAgent : kAqlFenceScopeNone, kAqlFenceScopeAgent);
       dispatches[i].packet.completion_signal = 0;
     }
     dispatches[n - 1u].packet.header = make_aql_header(
@@ -779,7 +783,7 @@ class KfdRuntime {
     if (!parse_hsaco_bytes(elf_bytes, out.parsed, err)) {
       return false;
     }
-    if (!alloc_buffer(out.parsed.load_image.size(),
+    if (!alloc_buffer(out.parsed.load_image.size() + 4096u,
                       4096u,
                       KfdMemKind::ExecutableCode,
                       true,
@@ -792,6 +796,11 @@ class KfdRuntime {
     std::memcpy(out.code_bo.cpu_ptr,
                 out.parsed.load_image.data(),
                 out.parsed.load_image.size());
+    if (out.code_bo.size > out.parsed.load_image.size()) {
+      std::memset(out.code_bo.cpu_bytes() + out.parsed.load_image.size(),
+                  0,
+                  out.code_bo.size - out.parsed.load_image.size());
+    }
     std::atomic_thread_fence(std::memory_order_release);
     return true;
   }

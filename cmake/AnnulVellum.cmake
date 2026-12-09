@@ -95,6 +95,11 @@ endif()
 # ---------------------------------------------------------------------------
 if(NOT TARGET annul_serve_vellum_http AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/http_edge.cpp")
   set(_annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/http_edge.cpp")
+  foreach(_extra_src serve_slots.cpp edge_workers.cpp batch_pack.cpp)
+    if(EXISTS "${ANNUL_REPO_ROOT}/serve/src/${_extra_src}")
+      list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/${_extra_src}")
+    endif()
+  endforeach()
   if(ANNUL_ENABLE_CACHE_AUTH AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
     list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
   endif()
@@ -135,6 +140,7 @@ if(ANNUL_BUILD_VELLUM_PEER
       PCRE2::8BIT)
   if(TARGET annul_serve_vellum_http)
     target_link_libraries(annul_vellum_peer PRIVATE annul_serve_vellum_http)
+    target_compile_definitions(annul_vellum_peer PRIVATE ANNUL_WIDE_HTTP_LAB=1)
   endif()
   if(ANNUL_ENABLE_CACHE_AUTH)
     target_link_libraries(annul_vellum_peer PRIVATE OpenSSL::Crypto)
@@ -210,6 +216,10 @@ if(ANNUL_BUILD_TESTS)
   # Wave 1C: Algorithmic E8 lattice quantization & VellumHipBackend ABI
   annul_add_vellum_test(annul_e8_lattice_quant_test
     "keel/tests/e8_lattice_quant_test.cpp")
+
+  # Clean-room zero-upcode FWHT-TurboQuant 4-bit & 8-bit KV compression
+  annul_add_vellum_test(annul_turboquant_kv_test
+    "keel/tests/turboquant_kv_test.cpp")
 
   # Wave 2B: Coherent UMA slab arena, 64-tok FP16 paged KV, ShortConv pool & graph cache
   annul_add_vellum_test(annul_vellum_hip_arena_test

@@ -53,7 +53,7 @@ namespace kps::serve::vellum_exec {
 
 inline constexpr uint64_t kTapeGeneration = 0x57494445ULL;
 inline constexpr uint64_t kDefaultRequestId = 1ULL;
-inline constexpr uint32_t kMaxManagedLanes = 8u;
+inline constexpr uint32_t kMaxManagedLanes = 64u;
 inline constexpr size_t kMaxTapeElements = 1u << 20;
 inline constexpr size_t kMaxProposals = 7u;
 inline constexpr size_t kMiniVocab = 200058u;
@@ -1658,7 +1658,7 @@ int main(int argc, char** argv) try {
   cfg.capacity = parse_bounded_int(argv[3], 64, 1048576, "context");
   cfg.prefill_width = argc >= 5 ? parse_bounded_int(argv[4], 128, 16384, "chunk") : 8192;
   cfg.lanes = signed_cache && argc >= 7
-                  ? static_cast<uint32_t>(parse_bounded_int(argv[6], 1, 8, "lanes"))
+                  ? static_cast<uint32_t>(parse_bounded_int(argv[6], 1, static_cast<int>(kMaxManagedLanes), "lanes"))
                   : ((multi || dual_cache) ? 2u : 1u);
   cfg.draw_limit =
       managed ? parse_bounded_int(argv[7], 1, kMaxManagedDrawLimit, "draw_limit") : kDefaultDrawLimit;

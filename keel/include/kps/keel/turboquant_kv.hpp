@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: Apache-2.0
+// KPS Keel — Clean-Room Zero-Upcode FWHT-TurboQuant 4-Bit & 8-Bit KV Compression.
+//
+// Implements orthogonal Randomized Fast Walsh-Hadamard Transform (FWHT) preconditioning
+// on head_dim = 128 coupled with:
+//   - TQ4 (4.125 bits/elem): 16-level optimal Gaussian Lloyd-Max quantization (64 B/head)
+//     + 1 FP16 scale/head (2 B/head = 66 B/head, 3.88x smaller than FP16's 256 B/head).
+//     Keys use exact inner-product-unbiased projection scale alpha_K = ||u||^2 / <u, z_hat>
+//     (zero needle-logit bias); Values use exact MSE-optimal scale alpha_V = <u, z_hat> / ||z_hat||^2.
+//   - TQ8 (8.125 bits/elem): FWHT-preconditioned symmetric int8 quantization (128 B/head)
+//     + 1 FP16 scale/head (2 B/head = 130 B/head, 1.97x smaller than FP16, >40 dB SNR).
+//
+// Zero-Upcode Attention Invariance:
+//   For orthogonal R = (1/sqrt(128)) * H_128 * diag(s), (R q)^T (R k) = q^T k and
+//   R^T (sum_j p_j (R v_j)) = sum_j p_j v_j. Q is rotated once on entry and O is inverse-
+//   rotated once on exit (~15 Wave32 ops), requiring zero per-token un-rotation in the KV loop.
+//
+// Host-testable with zero ROCm SDK required; AMD RDNA3.5 (gfx1151) Wave32 helpers enabled
+// under __HIP_PLATFORM_AMD__ / __HIPCC__.
+
+#pragma once
+
+#include "kps/keel/e8_lattice_quant.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#endif
+
+namespace kps::keel::tq_kv {
+
+// Global KV cache quantization mode.
+enum class VellumKvQuantMode : uint8_t {
+  FP16 = 0,  // 256 B/head (16.000 bits/elem)
+  TQ8 = 1,   // 128 B/head + 2 B FP16 scale (8.125 bits/elem, FWHT-Q8)
+  TQ4 = 2,   //  64 B/head + 2 B FP16 scale (4.125 bits/elem, FWHT-TurboQuant 4-bit)
+};
+
+[[nodiscard]] constexpr size_t kv_head_payload_bytes(VellumKvQuantMode mode, int32_t head_dim = 128) noexcept {
+  switch (mode) {
+    case VellumKvQuantMode::FP16:
+      return static_cast<size_t>(head_dim) * sizeof(uint16_t);
+    case VellumKvQuantMode::TQ8:
+      return static_cast<size_t>(head_dim);
+    case VellumKvQuantMode::TQ4:
+      return static_cast<size_t>(head_dim / 2);
+  }
+  return static_cast<size_t>(head_dim) * sizeof(uint16_t);
+}
+
+[[nodiscard]] constexpr size_t kv_head_scale_bytes(VellumKvQuantMode mode) noexcept {
+  return (mode == VellumKvQuantMode::FP16) ? 0u : sizeof(uint16_t);
+}
+
+[[nodiscard]] constexpr const char* kv_quant_mode_name(VellumKvQuantMode mode) noexcept {
+  switch (mode) {
+    case VellumKvQuantMode::FP16:
+      return "fp16";
+    case VellumKvQuantMode::TQ8:
+      return "tq8";
+    case VellumKvQuantMode::TQ4:
+      return "tq4";
+  }
+  return "fp16";
+}
+
+// Deterministic splitmix64-derived 128-bit sign vector for R = (1/sqrt(128)) * H_128 * diag(s).
+// Bit (d & 31) of kFwhtSignMask[d >> 5] selects +1 (1) or -1 (0) for dimension d in [0, 128).
+inline constexpr uint32_t kFwhtSignMask0 = 0x9e3779b9u;
+inline constexpr uint32_t kFwhtSignMask1 = 0x7f4a7c15u;
+inline constexpr uint32_t kFwhtSignMask2 = 0xf39cc060u;
+inline constexpr uint32_t kFwhtSignMask3 = 0x4b9ace1du;
+
+inline constexpr float kInvSqrt128 = 0.08838834764831844f;
+
+// Exact 16-level optimal Gaussian N(0,1) Lloyd-Max centroids (MSE = 0.009501, SNR = 20.22 dB),
+// derived analytically from truncated-normal fixed-point iteration E[X | t_i < X < t_{i+1}].
+inline constexpr std::array<float, 16> kTq4Centroids = {
+    -2.7325896f, -2.0690172f, -1.6180464f, -1.2562312f,
+    -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
+     0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
+     1.2562312f,  1.6180464f,  2.0690172f,  2.7325896f,
+};
+
+// Exact 15 midpoints between consecutive kTq4Centroids for nearest-centroid search.
+inline constexpr std::array<float, 15> kTq4Thresholds = {
+    -2.4008034f, -1.8435318f, -1.4371388f, -1.0992858f,
+    -0.7995498f, -0.5224037f, -0.2582216f,  0.0000000f,
+     0.2582216f,  0.5224037f,  0.7995498f,  1.0992858f,
+     1.4371388f,  1.8435318f,  2.4008034f,
+};
+
+[[nodiscard]] constexpr float fwht_sign_for_dim(int32_t d) noexcept {
+  const uint32_t word = (d < 32)   ? kFwhtSignMask0
+                        : (d < 64) ? kFwhtSignMask1
+                        : (d < 96) ? kFwhtSignMask2
+                                   : kFwhtSignMask3;
+  return ((word >> static_cast<uint32_t>(d & 31)) & 1u) ? 1.0f : -1.0f;
+}
+
+// Branchless 4-step binary search into kTq4Centroids (0..15).
+[[nodiscard]] constexpr uint8_t tq4_quantize_scalar(float xn) noexcept {
+  uint32_t idx = (xn >= 0.0f) ? 8u : 0u;
+  if (idx == 8u) {
+    if (xn >= kTq4Thresholds[11]) {
+      idx = (xn >= kTq4Thresholds[13]) ? ((xn >= kTq4Thresholds[14]) ? 15u : 14u)
+                                       : ((xn >= kTq4Thresholds[12]) ? 13u : 12u);
+    } else {
+      idx = (xn >= kTq4Thresholds[9]) ? ((xn >= kTq4Thresholds[10]) ? 11u : 10u)
+                                      : ((xn >= kTq4Thresholds[8]) ? 9u : 8u);
+    }
+  } else {
+    if (xn >= kTq4Thresholds[3]) {
+      idx = (xn >= kTq4Thresholds[5]) ? ((xn >= kTq4Thresholds[6]) ? 7u : 6u)
+                                      : ((xn >= kTq4Thresholds[4]) ? 5u : 4u);
+    } else {
+      idx = (xn >= kTq4Thresholds[1]) ? ((xn >= kTq4Thresholds[2]) ? 3u : 2u)
+                                      : ((xn >= kTq4Thresholds[0]) ? 1u : 0u);
+    }
+  }
+  return static_cast<uint8_t>(idx);
+}
+
+// ---------------------------------------------------------------------------
+// Host Reference Implementation (128-dim FWHT, TQ4, TQ8)
+// ---------------------------------------------------------------------------
+
+inline void fwht128_host(float* x, bool inverse) noexcept {
+  if (!inverse) {
+    for (int32_t d = 0; d < 128; ++d) x[d] *= fwht_sign_for_dim(d);
+  }
+  for (int32_t h = 1; h < 128; h <<= 1) {
+    for (int32_t i = 0; i < 128; i += (h << 1)) {
+      for (int32_t j = i; j < i + h; ++j) {
+        const float a = x[j];
+        const float b = x[j + h];
+        x[j] = a + b;
+        x[j + h] = a - b;
+      }
+    }
+  }
+  for (int32_t d = 0; d < 128; ++d) {
+    x[d] *= kInvSqrt128;
+    if (inverse) x[d] *= fwht_sign_for_dim(d);
+  }
+}
+
+inline void tq4_quantize_128_host(
+    const float* x_in,
+    bool is_key,
+    uint8_t* out64,
+    uint16_t* out_scale_f16) noexcept {
+  float u[128];
+  std::memcpy(u, x_in, sizeof(u));
+  fwht128_host(u, /*inverse=*/false);
+
+  float uu = 0.0f;
+  for (int32_t d = 0; d < 128; ++d) uu += u[d] * u[d];
+  const float rms = std::sqrt(uu * (1.0f / 128.0f));
+  if (!(rms > 1e-12f)) {
+    std::memset(out64, 0, 64);
+    *out_scale_f16 = 0u;
+    return;
+  }
+  const float inv_rms = 1.0f / rms;
+  uint8_t q[128];
+  float uz = 0.0f;
+  float zz = 0.0f;
+  for (int32_t d = 0; d < 128; ++d) {
+    const uint8_t qi = tq4_quantize_scalar(u[d] * inv_rms);
+    q[d] = qi;
+    const float c = kTq4Centroids[qi];
+    uz += u[d] * c;
+    zz += c * c;
+  }
+  const float alpha = is_key ? ((uz > 1e-12f) ? (uu / uz) : rms)
+                             : ((zz > 1e-12f) ? (uz / zz) : rms);
+  for (int32_t i = 0; i < 64; ++i) {
+    out64[i] = static_cast<uint8_t>((q[2 * i] & 0x0fu) | ((q[2 * i + 1] & 0x0fu) << 4u));
+  }
+  *out_scale_f16 = quant::f32_to_f16(alpha);
+}
+
+inline void tq4_dequantize_128_host(
+    const uint8_t* in64,
+    uint16_t scale_f16,
+    float* out_rot) noexcept {
+  const float sc = quant::f16_to_f32(scale_f16);
+  for (int32_t i = 0; i < 64; ++i) {
+    const uint8_t b = in64[i];
+    out_rot[2 * i] = kTq4Centroids[b & 0x0fu] * sc;
+    out_rot[2 * i + 1] = kTq4Centroids[(b >> 4u) & 0x0fu] * sc;
+  }
+}
+
+inline void tq8_quantize_128_host(
+    const float* x_in,
+    int8_t* out128,
+    uint16_t* out_scale_f16) noexcept {
+  float u[128];
+  std::memcpy(u, x_in, sizeof(u));
+  fwht128_host(u, /*inverse=*/false);
+
+  float amax = 0.0f;
+  for (int32_t d = 0; d < 128; ++d) amax = std::max(amax, std::fabs(u[d]));
+  if (!(amax > 1e-12f)) {
+    std::memset(out128, 0, 128);
+    *out_scale_f16 = 0u;
+    return;
+  }
+  const float sc = amax / 127.0f;
+  const float inv_sc = 127.0f / amax;
+  for (int32_t d = 0; d < 128; ++d) {
+    const int32_t qi = std::clamp(static_cast<int32_t>(std::lrintf(u[d] * inv_sc)), -127, 127);
+    out128[d] = static_cast<int8_t>(qi);
+  }
+  *out_scale_f16 = quant::f32_to_f16(sc);
+}
+
+inline void tq8_dequantize_128_host(
+    const int8_t* in128,
+    uint16_t scale_f16,
+    float* out_rot) noexcept {
+  const float sc = quant::f16_to_f32(scale_f16);
+  for (int32_t d = 0; d < 128; ++d) {
+    out_rot[d] = static_cast<float>(in128[d]) * sc;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AMD RDNA3.5 (gfx1151) Wave32 Device Helpers (Zero Spill, ~15 Instructions)
+// ---------------------------------------------------------------------------
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+
+__device__ __forceinline__ float dev_fwht_sign(int32_t d) noexcept {
+  const uint32_t word = (d < 32)   ? kFwhtSignMask0
+                        : (d < 64) ? kFwhtSignMask1
+                        : (d < 96) ? kFwhtSignMask2
+                                   : kFwhtSignMask3;
+  return ((word >> static_cast<uint32_t>(d & 31)) & 1u) ? 1.0f : -1.0f;
+}
+
+__device__ __forceinline__ float dev_tq4_centroid(uint32_t idx) noexcept {
+  static constexpr float kC[16] = {
+      -2.7325896f, -2.0690172f, -1.6180464f, -1.2562312f,
+      -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
+       0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
+       1.2562312f,  1.6180464f,  2.0690172f,  2.7325896f,
+  };
+  return kC[idx & 15u];
+}
+
+__device__ __forceinline__ uint32_t dev_tq4_quantize(float xn) noexcept {
+  if (xn >= 0.0f) {
+    if (xn >= 1.0992858f) {
+      return (xn >= 1.8435318f) ? ((xn >= 2.4008034f) ? 15u : 14u)
+                                : ((xn >= 1.4371388f) ? 13u : 12u);
+    } else {
+      return (xn >= 0.5224037f) ? ((xn >= 0.7995498f) ? 11u : 10u)
+                                : ((xn >= 0.2582216f) ? 9u : 8u);
+    }
+  } else {
+    if (xn >= -1.0992858f) {
+      return (xn >= -0.5224037f) ? ((xn >= -0.2582216f) ? 7u : 6u)
+                                 : ((xn >= -0.7995498f) ? 5u : 4u);
+    } else {
+      return (xn >= -1.8435318f) ? ((xn >= -1.4371388f) ? 3u : 2u)
+                                 : ((xn >= -2.4008034f) ? 1u : 0u);
+    }
+  }
+}
+
+// In-place Wave32 128-dim FWHT for contiguous float4 layout (lane holds d = lane*4 + {0,1,2,3}).
+__device__ __forceinline__ void dev_fwht128_wave32_contig(
+    float4& v, int32_t lane, bool inverse) noexcept {
+  const int32_t d4 = lane << 2;
+  if (!inverse) {
+    v.x *= dev_fwht_sign(d4 + 0);
+    v.y *= dev_fwht_sign(d4 + 1);
+    v.z *= dev_fwht_sign(d4 + 2);
+    v.w *= dev_fwht_sign(d4 + 3);
+  }
+  // Stage 0 (stride 1) & Stage 1 (stride 2): pure in-register, zero shuffles.
+  {
+    const float a0 = v.x + v.y, b0 = v.x - v.y;
+    const float a1 = v.z + v.w, b1 = v.z - v.w;
+    v.x = a0 + a1;
+    v.y = b0 + b1;
+    v.z = a0 - a1;
+    v.w = b0 - b1;
+  }
+  // Stages 2..6 (strides 4, 8, 16, 32, 64): 5 Wave32 XOR butterflies.
+#pragma unroll
+  for (int32_t mask = 1; mask < 32; mask <<= 1) {
+    const float sgn = (lane & mask) ? -1.0f : 1.0f;
+    const float px = __shfl_xor(v.x, mask, 32);
+    const float py = __shfl_xor(v.y, mask, 32);
+    const float pz = __shfl_xor(v.z, mask, 32);
+    const float pw = __shfl_xor(v.w, mask, 32);
+    v.x = px + sgn * v.x;
+    v.y = py + sgn * v.y;
+    v.z = pz + sgn * v.z;
+    v.w = pw + sgn * v.w;
+    // Correct sign when (lane & mask) == 1: want (partner - self) = px - v.x (already px + (-1)*v.x).
+    // When (lane & mask) == 0: want (self + partner) = v.x + px (already px + (+1)*v.x).
+  }
+  v.x *= kInvSqrt128;
+  v.y *= kInvSqrt128;
+  v.z *= kInvSqrt128;
+  v.w *= kInvSqrt128;
+  if (inverse) {
+    v.x *= dev_fwht_sign(d4 + 0);
+    v.y *= dev_fwht_sign(d4 + 1);
+    v.z *= dev_fwht_sign(d4 + 2);
+    v.w *= dev_fwht_sign(d4 + 3);
+  }
+}
+
+// In-place Wave32 128-dim FWHT for strided layout (lane holds d = lane + i*32, i in 0..3).
+// Used directly inside split-KV reduce with zero transposes!
+__device__ __forceinline__ void dev_fwht128_wave32_strided(
+    float o[4], int32_t lane, bool inverse) noexcept {
+  if (!inverse) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] *= dev_fwht_sign(lane + i * 32);
+  }
+  // Stages 0..4 (strides 1, 2, 4, 8, 16): 5 Wave32 XOR butterflies on lane.
+#pragma unroll
+  for (int32_t mask = 1; mask < 32; mask <<= 1) {
+    const float sgn = (lane & mask) ? -1.0f : 1.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float p = __shfl_xor(o[i], mask, 32);
+      o[i] = p + sgn * o[i];
+    }
+  }
+  // Stages 5..6 (strides 32, 64): pure in-register across o[0..3].
+  {
+    const float a0 = o[0] + o[1], b0 = o[0] - o[1];
+    const float a1 = o[2] + o[3], b1 = o[2] - o[3];
+    o[0] = (a0 + a1) * kInvSqrt128;
+    o[1] = (b0 + b1) * kInvSqrt128;
+    o[2] = (a0 - a1) * kInvSqrt128;
+    o[3] = (b0 - b1) * kInvSqrt128;
+  }
+  if (inverse) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] *= dev_fwht_sign(lane + i * 32);
+  }
+}
+
+// Unpack 4 consecutive 4-bit nibbles (2 bytes) into float4 scaled by `sc`.
+__device__ __forceinline__ float4 dev_tq4_unpack4_f32(uint16_t packed4, float sc) noexcept {
+  return make_float4(
+      dev_tq4_centroid(packed4 & 0x0fu) * sc,
+      dev_tq4_centroid((packed4 >> 4u) & 0x0fu) * sc,
+      dev_tq4_centroid((packed4 >> 8u) & 0x0fu) * sc,
+      dev_tq4_centroid((packed4 >> 12u) & 0x0fu) * sc);
+}
+
+// Unpack 8 consecutive 4-bit nibbles (4 bytes) into uint4 (8 x _Float16) scaled by `sc`.
+__device__ __forceinline__ uint4 dev_tq4_unpack8_f16(uint32_t packed8, float sc) noexcept {
+  _Float16 h[8];
+  h[0] = static_cast<_Float16>(dev_tq4_centroid(packed8 & 0x0fu) * sc);
+  h[1] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 4u) & 0x0fu) * sc);
+  h[2] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 8u) & 0x0fu) * sc);
+  h[3] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 12u) & 0x0fu) * sc);
+  h[4] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 16u) & 0x0fu) * sc);
+  h[5] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 20u) & 0x0fu) * sc);
+  h[6] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 24u) & 0x0fu) * sc);
+  h[7] = static_cast<_Float16>(dev_tq4_centroid((packed8 >> 28u) & 0x0fu) * sc);
+  uint4 out;
+  __builtin_memcpy(&out, h, 16);
+  return out;
+}
+
+// Unpack 4 consecutive int8 values (uint32_t) into float4 scaled by `sc`.
+__device__ __forceinline__ float4 dev_tq8_unpack4_f32(uint32_t packed4, float sc) noexcept {
+  return make_float4(
+      static_cast<float>(static_cast<int8_t>(packed4 & 0xffu)) * sc,
+      static_cast<float>(static_cast<int8_t>((packed4 >> 8u) & 0xffu)) * sc,
+      static_cast<float>(static_cast<int8_t>((packed4 >> 16u) & 0xffu)) * sc,
+      static_cast<float>(static_cast<int8_t>((packed4 >> 24u) & 0xffu)) * sc);
+}
+
+// Unpack 8 consecutive int8 values (uint2) into uint4 (8 x _Float16) scaled by `sc`.
+__device__ __forceinline__ uint4 dev_tq8_unpack8_f16(uint2 packed8, float sc) noexcept {
+  _Float16 h[8];
+  h[0] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(packed8.x & 0xffu)) * sc);
+  h[1] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.x >> 8u) & 0xffu)) * sc);
+  h[2] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.x >> 16u) & 0xffu)) * sc);
+  h[3] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.x >> 24u) & 0xffu)) * sc);
+  h[4] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>(packed8.y & 0xffu)) * sc);
+  h[5] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.y >> 8u) & 0xffu)) * sc);
+  h[6] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.y >> 16u) & 0xffu)) * sc);
+  h[7] = static_cast<_Float16>(static_cast<float>(static_cast<int8_t>((packed8.y >> 24u) & 0xffu)) * sc);
+  uint4 out;
+  __builtin_memcpy(&out, h, 16);
+  return out;
+}
+
+#endif  // __HIP_PLATFORM_AMD__ || __HIPCC__
+
+}  // namespace kps::keel::tq_kv

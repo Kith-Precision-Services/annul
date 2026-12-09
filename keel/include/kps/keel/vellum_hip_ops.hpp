@@ -926,7 +926,7 @@ __global__ void __launch_bounds__(256) k_rmsnorm_f32(
   __shared__ float smem[8];
   const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(dim);
   const float* xr = x + row_off;
-  float* yr = out + row_off;
+  float* yr = out ? (out + row_off) : nullptr;
   uint16_t* ybf = out_bf16 ? (out_bf16 + row_off) : nullptr;
   const bool vec4 = ((dim & 3) == 0);
 
@@ -965,7 +965,8 @@ __global__ void __launch_bounds__(256) k_rmsnorm_f32(
                   (static_cast<uint32_t>(ops_f32_to_bf16(res.y)) << 16u),
               static_cast<uint32_t>(ops_f32_to_bf16(res.z)) |
                   (static_cast<uint32_t>(ops_f32_to_bf16(res.w)) << 16u));
-        } else {
+        }
+        if (y4) {
           y4[j] = res;
         }
       }
@@ -1006,7 +1007,8 @@ __global__ void __launch_bounds__(256) k_rmsnorm_f32(
                 (static_cast<uint32_t>(ops_f32_to_bf16(res.y)) << 16u),
             static_cast<uint32_t>(ops_f32_to_bf16(res.z)) |
                 (static_cast<uint32_t>(ops_f32_to_bf16(res.w)) << 16u));
-      } else {
+      }
+      if (y4) {
         y4[j] = res;
       }
     }
@@ -1017,7 +1019,8 @@ __global__ void __launch_bounds__(256) k_rmsnorm_f32(
       const float res = xr[j] * inv_rms * w;
       if (ybf) {
         ybf[j] = ops_f32_to_bf16(res);
-      } else {
+      }
+      if (yr) {
         yr[j] = res;
       }
     }
@@ -1604,7 +1607,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_multirow(
   const int32_t b_sub = lane >> 3;        // 0..3
   const int32_t q4 = (lane & 7) << 2;     // 0, 4, 8, ..., 28
 
-  __shared__ alignas(16) float sH[kMaxRows][128];
+  __shared__ alignas(16) float sH[kMaxRows > 1 ? kMaxRows : 1][kMaxRows > 1 ? 128 : 1];
   float dot[kMaxRows];
 #pragma unroll
   for (int32_t r = 0; r < kMaxRows; ++r) dot[r] = 0.0f;
@@ -1629,15 +1632,20 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_multirow(
       const float scale = __half2float(*reinterpret_cast<const __half*>(&d_bits));
       const uint16_t p0 = *reinterpret_cast<const uint16_t*>(blk + 2 + q4);
       const uint16_t p1 = *reinterpret_cast<const uint16_t*>(blk + 4 + q4);
-      const float w0 = scale * static_cast<float>(static_cast<int8_t>(p0 & 0xffu));
-      const float w1 = scale * static_cast<float>(static_cast<int8_t>(p0 >> 8u));
-      const float w2 = scale * static_cast<float>(static_cast<int8_t>(p1 & 0xffu));
-      const float w3 = scale * static_cast<float>(static_cast<int8_t>(p1 >> 8u));
+      const float q0 = static_cast<float>(static_cast<int8_t>(p0 & 0xffu));
+      const float q1 = static_cast<float>(static_cast<int8_t>(p0 >> 8u));
+      const float q2 = static_cast<float>(static_cast<int8_t>(p1 & 0xffu));
+      const float q3 = static_cast<float>(static_cast<int8_t>(p1 >> 8u));
       if constexpr (kMaxRows == 1) {
         const size_t col = static_cast<size_t>(b) * 32u + static_cast<size_t>(q4);
         const float4 hv = *reinterpret_cast<const float4*>(h_norm + col);
-        dot[0] = fmaf(hv.x, w0, fmaf(hv.y, w1, fmaf(hv.z, w2, fmaf(hv.w, w3, dot[0]))));
+        const float idot = fmaf(hv.x, q0, fmaf(hv.y, q1, fmaf(hv.z, q2, hv.w * q3)));
+        dot[0] = fmaf(scale, idot, dot[0]);
       } else {
+        const float w0 = scale * q0;
+        const float w1 = scale * q1;
+        const float w2 = scale * q2;
+        const float w3 = scale * q3;
         const int32_t loc = b_sub * 32 + q4;
 #pragma unroll
         for (int32_t r = 0; r < kMaxRows; ++r) {
@@ -1662,6 +1670,208 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_multirow(
         logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
                    static_cast<size_t>(v)] =
             (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+      }
+    }
+  }
+}
+
+// Fast RDNA3.5 FP16-WMMA Q8_0 Softcap Unembed (kBm = 16 or 32, kBn = 32, kBk = 64).
+// Reads output_weight ONCE across up to 32 logit rows with 9 KB LDS (2x less DRAM than mr16!).
+// Grid: (ceil(vocab_unpadded / 32), 1, 1), Block: 128. Requires (hidden & 63) == 0.
+template <int32_t kBm>
+__global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
+    const float* __restrict__ h_norm,       // [n_logit_rows, hidden]
+    const uint8_t* __restrict__ w_out_q8,   // [vocab_unpadded, (hidden/32)*34]
+    float* __restrict__ logits_out,         // [n_logit_rows, vocab_unpadded]
+    int32_t n_logit_rows,
+    int32_t hidden,
+    int32_t vocab_unpadded,
+    float softcap) {
+  static_assert(kBm == 16 || kBm == 32, "kBm must be 16 or 32");
+  using half16 = _Float16 __attribute__((ext_vector_type(16)));
+  using float8 = float __attribute__((ext_vector_type(8)));
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t col = lane & 15;
+  const int32_t half_wave = lane >> 4;
+  const int32_t v0 = static_cast<int32_t>(blockIdx.x) * 32;
+  const int32_t n_blocks = hidden >> 5;
+  const size_t row_bytes = static_cast<size_t>(n_blocks) * quant::kQ8_0BlockBytes;
+
+  __shared__ alignas(16) _Float16 sH[kBm][64 + 8];
+  __shared__ alignas(16) _Float16 sW[32][64 + 8];
+  __shared__ float sRed[kBm == 16 ? 2 : 1][16][16];
+
+  float8 acc = float8{0, 0, 0, 0, 0, 0, 0, 0};
+
+  const int32_t wr_idx = tid >> 2;          // 0..31
+  const int32_t wb = (tid >> 1) & 1;        // 0 or 1
+  const int32_t wh = (tid & 1) << 4;        // 0 or 16
+  const uint8_t* w_row =
+      (v0 + wr_idx < vocab_unpadded)
+          ? (w_out_q8 + static_cast<size_t>(v0 + wr_idx) * row_bytes)
+          : nullptr;
+
+  auto store_f16_16 = [&](_Float16* dst, const float* vals) __attribute__((always_inline)) {
+    _Float16 hbuf[16];
+#pragma unroll
+    for (int32_t i = 0; i < 16; ++i) hbuf[i] = static_cast<_Float16>(vals[i]);
+    uint4 u0, u1;
+    __builtin_memcpy(&u0, hbuf, 16);
+    __builtin_memcpy(&u1, hbuf + 8, 16);
+    *reinterpret_cast<uint4*>(dst) = u0;
+    *reinterpret_cast<uint4*>(dst + 8) = u1;
+  };
+
+  for (int32_t b0 = 0; b0 < n_blocks; b0 += 2) {
+    const int32_t k_off = b0 << 5;
+    if constexpr (kBm == 32) {
+      const int32_t hr = tid >> 2;          // 0..31
+      const int32_t hc = (tid & 3) << 4;    // 0, 16, 32, 48
+      float hvals[16];
+      if (hr < n_logit_rows) {
+        const float* hp = h_norm + static_cast<size_t>(hr) * static_cast<size_t>(hidden) +
+                          static_cast<size_t>(k_off + hc);
+        const float4 h0 = *reinterpret_cast<const float4*>(hp);
+        const float4 h1 = *reinterpret_cast<const float4*>(hp + 4);
+        const float4 h2 = *reinterpret_cast<const float4*>(hp + 8);
+        const float4 h3 = *reinterpret_cast<const float4*>(hp + 12);
+        hvals[0] = h0.x; hvals[1] = h0.y; hvals[2] = h0.z; hvals[3] = h0.w;
+        hvals[4] = h1.x; hvals[5] = h1.y; hvals[6] = h1.z; hvals[7] = h1.w;
+        hvals[8] = h2.x; hvals[9] = h2.y; hvals[10] = h2.z; hvals[11] = h2.w;
+        hvals[12] = h3.x; hvals[13] = h3.y; hvals[14] = h3.z; hvals[15] = h3.w;
+      } else {
+#pragma unroll
+        for (int32_t i = 0; i < 16; ++i) hvals[i] = 0.0f;
+      }
+      store_f16_16(&sH[hr][hc], hvals);
+    } else {
+      const int32_t hr = tid >> 3;          // 0..15
+      const int32_t hc = (tid & 7) << 3;    // 0, 8, ..., 56
+      _Float16 hbuf[8];
+      if (hr < n_logit_rows) {
+        const float* hp = h_norm + static_cast<size_t>(hr) * static_cast<size_t>(hidden) +
+                          static_cast<size_t>(k_off + hc);
+        const float4 h0 = *reinterpret_cast<const float4*>(hp);
+        const float4 h1 = *reinterpret_cast<const float4*>(hp + 4);
+        hbuf[0] = static_cast<_Float16>(h0.x); hbuf[1] = static_cast<_Float16>(h0.y);
+        hbuf[2] = static_cast<_Float16>(h0.z); hbuf[3] = static_cast<_Float16>(h0.w);
+        hbuf[4] = static_cast<_Float16>(h1.x); hbuf[5] = static_cast<_Float16>(h1.y);
+        hbuf[6] = static_cast<_Float16>(h1.z); hbuf[7] = static_cast<_Float16>(h1.w);
+      } else {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) hbuf[i] = static_cast<_Float16>(0.0f);
+      }
+      uint4 u0;
+      __builtin_memcpy(&u0, hbuf, 16);
+      *reinterpret_cast<uint4*>(&sH[hr][hc]) = u0;
+    }
+
+    {
+      float wvals[16];
+      if (w_row) {
+        const uint8_t* blk = w_row + static_cast<size_t>(b0 + wb) * quant::kQ8_0BlockBytes;
+        uint16_t d_bits;
+        __builtin_memcpy(&d_bits, blk, 2);
+        const float scale = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+        uint4 q16;
+        __builtin_memcpy(&q16, blk + 2 + wh, 16);
+        const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
+#pragma unroll
+        for (int32_t u = 0; u < 4; ++u) {
+          const uint32_t w = words[u];
+          wvals[u * 4 + 0] = scale * static_cast<float>(static_cast<int8_t>(w & 0xffu));
+          wvals[u * 4 + 1] = scale * static_cast<float>(static_cast<int8_t>((w >> 8u) & 0xffu));
+          wvals[u * 4 + 2] = scale * static_cast<float>(static_cast<int8_t>((w >> 16u) & 0xffu));
+          wvals[u * 4 + 3] = scale * static_cast<float>(static_cast<int8_t>(w >> 24u));
+        }
+      } else {
+#pragma unroll
+        for (int32_t i = 0; i < 16; ++i) wvals[i] = 0.0f;
+      }
+      store_f16_16(&sW[wr_idx][(wb << 5) + wh], wvals);
+    }
+    __syncthreads();
+
+    auto wmma_step = [&](int32_t wm, int32_t wn, int32_t ks) __attribute__((always_inline)) {
+      half16 a_frag, b_frag;
+      const uint4 alo = *reinterpret_cast<const uint4*>(&sH[wm + col][ks]);
+      const uint4 ahi = *reinterpret_cast<const uint4*>(&sH[wm + col][ks + 8]);
+      const uint4 blo = *reinterpret_cast<const uint4*>(&sW[wn + col][ks]);
+      const uint4 bhi = *reinterpret_cast<const uint4*>(&sW[wn + col][ks + 8]);
+      __builtin_memcpy(&a_frag, &alo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&a_frag) + 16, &ahi, 16);
+      __builtin_memcpy(&b_frag, &blo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &bhi, 16);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__)
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
+#else
+      (void)a_frag;
+      (void)b_frag;
+#endif
+    };
+
+    if constexpr (kBm == 32) {
+      const int32_t wm = (wave >> 1) * 16;
+      const int32_t wn = (wave & 1) * 16;
+#pragma unroll
+      for (int32_t ks = 0; ks < 64; ks += 16) {
+        wmma_step(wm, wn, ks);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    } else {
+      const int32_t wn = (wave & 1) * 16;
+      const int32_t wk = (wave >> 1) * 32;
+      wmma_step(0, wn, wk);
+      wmma_step(0, wn, wk + 16);
+    }
+    __syncthreads();
+  }
+
+  if constexpr (kBm == 32) {
+    const int32_t wm = (wave >> 1) * 16;
+    const int32_t wn = (wave & 1) * 16;
+    const int32_t v = v0 + wn + col;
+    if (v < vocab_unpadded) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t r = wm + i * 2 + half_wave;
+        if (r < n_logit_rows) {
+          const float s = acc[i];
+          logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
+                     static_cast<size_t>(v)] =
+              (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+        }
+      }
+    }
+  } else {
+    const int32_t wn_idx = wave & 1;
+    const int32_t wn = wn_idx * 16;
+    const int32_t wk = (wave >> 1) * 32;
+    if (wk != 0) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        sRed[wn_idx][i * 2 + half_wave][col] = acc[i];
+      }
+    }
+    __syncthreads();
+    if (wk == 0) {
+      const int32_t v = v0 + wn + col;
+      if (v < vocab_unpadded) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t r = i * 2 + half_wave;
+          if (r < n_logit_rows) {
+            const float s = acc[i] + sRed[wn_idx][r][col];
+            logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
+                       static_cast<size_t>(v)] =
+                (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+          }
+        }
       }
     }
   }

@@ -585,7 +585,7 @@ using WideNamespaceKey = std::array<uint8_t, 32>;
 // ephemeral non-parked scope so they safely coexist with active scoped lanes.
 class WideNamespaceLruAdmission {
 public:
-    static constexpr unsigned max_lanes = 8;
+    static constexpr unsigned max_lanes = 64;
 
     enum class Result { admitted, full, exhausted };
 
@@ -671,7 +671,7 @@ public:
         out = {};
         if (!request_id) return Result::full;
         std::lock_guard lock(mu_);
-        if (active_ == capacity_ || (principal && (legacy_marks_ & (1u << principal)))) return Result::full;
+        if (active_ == capacity_ || (principal && (legacy_marks_ & (1ull << principal)))) return Result::full;
         if (limit_ && issued_ == limit_) return Result::exhausted;
         unsigned slot = 0;
         if (principal && capacity_ > 1 && principal <= capacity_) {
@@ -682,7 +682,7 @@ public:
             if (slot == capacity_) return Result::full;
         }
         slots_[slot].active_request_id = request_id;
-        if (principal) legacy_marks_ |= (1u << principal);
+        if (principal) legacy_marks_ |= (1ull << principal);
         ++active_;
         if (limit_) ++issued_;
         out.slot_index = slot;
@@ -709,7 +709,7 @@ public:
         auto& slot = slots_[lease.slot_index];
         slot.active_request_id = 0;
         if (lease.legacy_principal) {
-            legacy_marks_ &= ~(1u << lease.legacy_principal);
+            legacy_marks_ &= ~(1ull << lease.legacy_principal);
         } else if (slot.ns) {
             if (succeeded && lease.placement.park) {
                 slot.last_used_seq = ++lru_clock_;
@@ -751,7 +751,8 @@ private:
 
     std::mutex mu_;
     const unsigned capacity_, limit_;
-    unsigned active_{}, issued_{}, succeeded_{}, legacy_marks_{};
+    unsigned active_{}, issued_{}, succeeded_{};
+    uint64_t legacy_marks_{};
     uint64_t next_scope_{0}, lru_clock_{0};
     std::array<Slot, max_lanes> slots_{};
 };
