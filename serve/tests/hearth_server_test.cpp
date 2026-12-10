@@ -1268,6 +1268,73 @@ void test_live_http_edge_sse_tools_cancel_and_evict(const TokenizerTable& tok) {
   std::cout << "[PASS] test_live_http_edge_sse_tools_cancel_and_evict\n";
 }
 
+void test_swa_wrap_prefix_guard_and_chat_template_kwargs(const TokenizerTable& tok) {
+  // Bug 2: chat_template_kwargs.reasoning_effort fallback (and top-level precedence).
+  {
+    const auto req_ctk = parse_hearth_chat_request(R"json({
+      "model": "gpt-oss-120b",
+      "chat_template_kwargs": {"reasoning_effort": "low"},
+      "messages": [{"role":"user","content":"Hi"}]
+    })json");
+    assert(req_ctk.reasoning_effort == "low");
+
+    const auto req_top = parse_hearth_chat_request(R"json({
+      "model": "gpt-oss-120b",
+      "reasoning_effort": "high",
+      "chat_template_kwargs": {"reasoning_effort": "low"},
+      "messages": [{"role":"user","content":"Hi"}]
+    })json");
+    assert(req_top.reasoning_effort == "high");
+  }
+
+  // Bug 1: SWA ring-wrap fallback on HearthServer::pick_idle_slot / admit_task_to_slot.
+  {
+    MockHearthAqlBackend backend(tok, [&](const std::string&) {
+      return encode_harmony_script(tok, "<|channel|>final<|message|>3 edges<|return|>");
+    }, 0);
+    HearthServerConfig cfg{};
+    cfg.max_slots = 2;
+    cfg.max_ctx_per_slot = 4096;
+    cfg.speculative_mode = HearthSpeculativeMode::None;
+    HearthServer server(backend, tok, cfg);
+    std::string err;
+    assert(server.start(err));
+
+    // Turn 1 on pinned slot 0: > 2304 tokens (byte-level test tokenizer -> 900 * "ok " = 2700+ tokens, < 4096).
+    std::string long_msg;
+    long_msg.reserve(3000);
+    for (int i = 0; i < 900; ++i) long_msg += "ok ";
+    {
+      const std::string body =
+          std::string(R"({"model":"hearth-v6","id_slot":0,"cache_prompt":true,"max_tokens":16,"messages":[{"role":"user","content":")") +
+          long_msg + R"("}]})";
+      const auto r1 = server.handle_chat_json(body, "scope-a");
+      assert(r1.http_status == 200);
+    }
+
+    // Turn 2 on pinned slot 0 with cache_prompt=true: shares system prefix, MUST NOT reuse wrapped SWA KV!
+    const uint64_t resets_before = backend.reset_calls();
+    const uint64_t reuse_before = backend.prefix_reuse_calls();
+    {
+      const std::string body = R"json({
+        "model": "hearth-v6",
+        "id_slot": 0,
+        "cache_prompt": true,
+        "max_tokens": 16,
+        "messages": [{"role":"user","content":"How many edges does a triangle have?"}]
+      })json";
+      const auto r2 = server.handle_chat_json(body, "scope-a");
+      assert(r2.http_status == 200);
+      assert(r2.body.find("\"cached_tokens\":0") != std::string::npos);
+    }
+    assert(backend.reset_calls() == resets_before + 1);
+    assert(backend.prefix_reuse_calls() == reuse_before);
+
+    server.stop();
+  }
+  std::cout << "[PASS] test_swa_wrap_prefix_guard_and_chat_template_kwargs\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1279,6 +1346,7 @@ int main() {
   test_prefix_cache_and_scope_fencing(tok);
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
+  test_swa_wrap_prefix_guard_and_chat_template_kwargs(tok);
   std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
   return 0;
 }

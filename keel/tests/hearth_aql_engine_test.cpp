@@ -328,7 +328,40 @@ int main() {
     }
   }
 
-  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify, rollback & LoRA merge\n",
+  // Verify SWA ring-wrap rollback guard (prevents stale SWA ring reads on short-prefix reuse).
+  {
+    HearthAqlEngine eng;
+    HearthInitOptions opts{};
+    opts.max_slots = 2;
+    opts.max_ctx_per_slot = 4096;
+    opts.total_global_kv_tokens = 4096;
+    opts.global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+    std::string err;
+    assert(eng.init(opts, err));
+    assert(eng.load_model_from_memory({s0, s1}, err));
+    assert(eng.alloc_slot(0, 4096, 4001, err));
+
+    const auto& arch = eng.arch();
+    assert(arch.swa_ring_intact_for_rollback(2304, 64));
+    assert(!arch.swa_ring_intact_for_rollback(2305, 64));
+    assert(arch.swa_ring_intact_for_rollback(2588, 2500));
+    assert(!arch.swa_ring_intact_for_rollback(2588, 64));
+    assert(arch.swa_ring_intact_for_rollback(2588, 0));
+
+    // Simulate a wrapped slot past swa_ring (2304) and confirm rollback to 64 is refused,
+    // while rollback near the tip (2500) and full wipe (0) succeed cleanly.
+    assert(eng.commit_slot(0, 2588, err));
+    err.clear();
+    assert(!eng.rollback_slot(0, 64, err));
+    assert(err.find("SWA ring overwritten") != std::string::npos);
+    assert(eng.slot_state(0).seq_len == 2588);
+    assert(eng.rollback_slot(0, 2500, err));
+    assert(eng.slot_state(0).seq_len == 2500);
+    assert(eng.rollback_slot(0, 0, err));
+    assert(eng.slot_state(0).seq_len == 0);
+  }
+
+  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify, rollback, SWA-wrap guard & LoRA merge\n",
               d8, d4);
   return 0;
 }

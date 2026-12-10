@@ -689,6 +689,15 @@ inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view js
               hearth_detail::normalize_reasoning_effort(parse_string(ro.at("effort"), "reasoning.effort"));
         }
       }
+    } else if (fields.count("chat_template_kwargs") && trim_ws(fields.at("chat_template_kwargs")) != "null") {
+      const auto cv = trim_ws(fields.at("chat_template_kwargs"));
+      if (!cv.empty() && cv.front() == '{') {
+        const auto co = object(cv);
+        if (co.count("reasoning_effort") && trim_ws(co.at("reasoning_effort")) != "null") {
+          req.reasoning_effort = hearth_detail::normalize_reasoning_effort(
+              parse_string(co.at("reasoning_effort"), "chat_template_kwargs.reasoning_effort"));
+        }
+      }
     }
 
     if (fields.count("reasoning_budget_tokens") && trim_ws(fields.at("reasoning_budget_tokens")) != "null") {

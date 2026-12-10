@@ -84,6 +84,17 @@ struct HearthArchConfig {
     return (n_kv_heads > 0) ? (n_q_heads / n_kv_heads) : 0;
   }
 
+  // True iff rolling back a slot from current_seq_len to target_seq_len leaves
+  // every token in [max(0, target_seq_len - sliding_window), target_seq_len)
+  // intact in the circular SWA ring buffer (no wrap-around overwrite).
+  [[nodiscard]] constexpr bool swa_ring_intact_for_rollback(
+      int32_t current_seq_len, int32_t target_seq_len) const noexcept {
+    if (target_seq_len <= 0 || swa_ring <= 0) return true;
+    const int32_t oldest_needed =
+        (target_seq_len > sliding_window) ? (target_seq_len - sliding_window) : 0;
+    return current_seq_len <= oldest_needed + swa_ring;
+  }
+
   [[nodiscard]] constexpr bool valid() const noexcept {
     if (n_layers <= 0 || hidden <= 0 || inter <= 0) return false;
     if ((hidden % 32) != 0 || (inter % 32) != 0) return false;

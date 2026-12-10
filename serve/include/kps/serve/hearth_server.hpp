@@ -1223,13 +1223,25 @@ class HearthServer {
   // Choose an idle slot: pinned id_slot -> scope-matched longest prefix -> empty -> LRU.
   int32_t pick_idle_slot(const LaneTask& task, int32_t& out_prefix_match) const {
     out_prefix_match = 0;
+    const auto& arch = backend_.arch();
+    auto reusable_prefix = [&](const SlotRuntime& s) -> int32_t {
+      if (!task.req.cache_prompt || s.cached_scope_key != task.scope_key ||
+          s.cached_tokens.empty()) {
+        return 0;
+      }
+      const int32_t lcp = std::min<int32_t>(
+          common_prefix_len(s.cached_tokens, task.prompt_tokens),
+          static_cast<int32_t>(task.prompt_tokens.size()) - 1);
+      if (lcp <= 0) return 0;
+      if (!arch.swa_ring_intact_for_rollback(static_cast<int32_t>(s.cached_tokens.size()), lcp)) {
+        return 0;
+      }
+      return lcp;
+    };
     if (task.req.id_slot >= 0) {
       const auto& s = *slots_[static_cast<std::size_t>(task.req.id_slot)];
       if (s.phase != SlotPhase::Idle) return -1;
-      if (task.req.cache_prompt && s.cached_scope_key == task.scope_key && !s.cached_tokens.empty()) {
-        const int32_t lcp = common_prefix_len(s.cached_tokens, task.prompt_tokens);
-        out_prefix_match = std::min<int32_t>(lcp, static_cast<int32_t>(task.prompt_tokens.size()) - 1);
-      }
+      out_prefix_match = reusable_prefix(s);
       return s.id;
     }
 
@@ -1244,15 +1256,11 @@ class HearthServer {
     for (const auto& sp : slots_) {
       const auto& s = *sp;
       if (s.phase != SlotPhase::Idle) continue;
-      if (task.req.cache_prompt && s.cached_scope_key == task.scope_key && !s.cached_tokens.empty()) {
-        const int32_t lcp = std::min<int32_t>(
-            common_prefix_len(s.cached_tokens, task.prompt_tokens),
-            static_cast<int32_t>(task.prompt_tokens.size()) - 1);
-        if (lcp > best_prefix || (lcp > 0 && lcp == best_prefix && s.last_used_seq > best_prefix_lru)) {
-          best_prefix = lcp;
-          best_prefix_slot = s.id;
-          best_prefix_lru = s.last_used_seq;
-        }
+      const int32_t lcp = reusable_prefix(s);
+      if (lcp > best_prefix || (lcp > 0 && lcp == best_prefix && s.last_used_seq > best_prefix_lru)) {
+        best_prefix = lcp;
+        best_prefix_slot = s.id;
+        best_prefix_lru = s.last_used_seq;
       }
       if (s.cached_tokens.empty() && empty_slot < 0) {
         empty_slot = s.id;

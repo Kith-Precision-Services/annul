@@ -389,6 +389,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
       err = "rollback_slot target_seq_len out of range";
       return false;
     }
+    if (!arch_.swa_ring_intact_for_rollback(sb.state.seq_len, target_seq_len)) {
+      err = "rollback_slot: SWA ring overwritten past target_seq_len";
+      return false;
+    }
     const size_t keep_pages =
         (target_seq_len > 0)
             ? static_cast<size_t>((target_seq_len + opts_.kv_page_tokens - 1) / opts_.kv_page_tokens)
