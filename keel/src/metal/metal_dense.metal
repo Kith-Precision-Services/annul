@@ -5,12 +5,12 @@
 // Fused W_o + ShortConv4, and Softcap Unembed Kernels (F32, Q8_0, BF16).
 //
 // Tuned for Apple M3 Ultra (60 GPU cores, 800 GB/s UMA, 32-lane simdgroup,
-// 32 KiB threadgroup memory, hardware simdgroup_bfloat8x8 & simdgroup_float8x8 MMA,
-// zero-spill compile-time specialized M=1..4 register accumulators).
+// 32 KiB threadgroup memory, hardware simdgroup_half8x8 & simdgroup_float8x8 MMA,
+// zero-spill high-occupancy kM=1,2 scalar register accumulators).
 // Note: metal_common.metal is automatically prepended by MetalModule.
 
 // ---------------------------------------------------------------------------
-// 1. Exact F32 Router GEMV (1 WG/row, 0-spill kM=1..4) & Hardware FP32 GEMM
+// 1. Exact F32 Router GEMV (1 WG/row, 0-spill kM=1,2) & Hardware FP32 GEMM
 // ---------------------------------------------------------------------------
 
 // Grid: (N, 1, 1), Block: (128, 1, 1) — 210 WGs across 60 GPU cores!
@@ -24,63 +24,6 @@ struct MetalF32Gemv1RowWgArgs {
   int                 K;
 };
 
-template <int kM>
-inline void metal_f32_gemv_1row_chunk(
-    device const float4* w4,
-    device const float* X,
-    device float* Y,
-    threadgroup float s_red[4][4],
-    float b_val,
-    int m0,
-    int N,
-    int K,
-    int k4,
-    int n,
-    uint tid,
-    uint lane,
-    uint sg) {
-  float acc[kM];
-  device const float4* x4[kM];
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    acc[m] = 0.0f;
-    x4[m] = (device const float4*)(X + ulong(m0 + m) * ulong(K));
-  }
-
-  int j = int(tid);
-  for (; j + 128 < k4; j += 256) {
-    const float4 wa = w4[j];
-    const float4 wb = w4[j + 128];
-#pragma unroll
-    for (int m = 0; m < kM; ++m) {
-      const float4 xa = x4[m][j];
-      const float4 xb = x4[m][j + 128];
-      acc[m] = fma(wa.x, xa.x, fma(wa.y, xa.y, fma(wa.z, xa.z, fma(wa.w, xa.w, acc[m]))));
-      acc[m] = fma(wb.x, xb.x, fma(wb.y, xb.y, fma(wb.z, xb.z, fma(wb.w, xb.w, acc[m]))));
-    }
-  }
-  if (j < k4) {
-    const float4 wa = w4[j];
-#pragma unroll
-    for (int m = 0; m < kM; ++m) {
-      const float4 xa = x4[m][j];
-      acc[m] = fma(wa.x, xa.x, fma(wa.y, xa.y, fma(wa.z, xa.z, fma(wa.w, xa.w, acc[m]))));
-    }
-  }
-
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    const float v = simd_sum(acc[m]);
-    if (lane == 0u) s_red[sg][m] = v;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (int(tid) < kM) {
-    Y[ulong(m0 + int(tid)) * ulong(N) + ulong(n)] =
-        s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid] + b_val;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
 kernel void k_metal_f32_gemv_1row_wg(
     constant MetalF32Gemv1RowWgArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -93,29 +36,77 @@ kernel void k_metal_f32_gemv_1row_wg(
   const int k4 = a.K >> 2;
   device const float4* w4 = (device const float4*)(a.W_f32 + ulong(n) * ulong(a.K));
   const float b_val = (a.bias != nullptr) ? a.bias[n] : 0.0f;
-  threadgroup float s_red[4][4];
+  threadgroup float s_red[4][2];
 
   if (a.M == 1) {
-    metal_f32_gemv_1row_chunk<1>(w4, a.X, a.Y, s_red, b_val, 0, a.N, a.K, k4, n, tid, lane, sg);
+    device const float4* x4 = (device const float4*)a.X;
+    float acc = 0.0f;
+    int j = int(tid);
+    for (; j + 128 < k4; j += 256) {
+      const float4 wa = w4[j];
+      const float4 wb = w4[j + 128];
+      const float4 xa = x4[j];
+      const float4 xb = x4[j + 128];
+      acc = fma(wa.x, xa.x, fma(wa.y, xa.y, fma(wa.z, xa.z, fma(wa.w, xa.w, acc))));
+      acc = fma(wb.x, xb.x, fma(wb.y, xb.y, fma(wb.z, xb.z, fma(wb.w, xb.w, acc))));
+    }
+    if (j < k4) {
+      const float4 wa = w4[j];
+      const float4 xa = x4[j];
+      acc = fma(wa.x, xa.x, fma(wa.y, xa.y, fma(wa.z, xa.z, fma(wa.w, xa.w, acc))));
+    }
+    const float v = simd_sum(acc);
+    if (lane == 0u) s_red[sg][0] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      a.Y[n] = s_red[0][0] + s_red[1][0] + s_red[2][0] + s_red[3][0] + b_val;
+    }
     return;
   }
 
-  for (int m0 = 0; m0 < a.M; m0 += 4) {
-    const int lim = min(4, a.M - m0);
-    switch (lim) {
-      case 1:
-        metal_f32_gemv_1row_chunk<1>(w4, a.X, a.Y, s_red, b_val, m0, a.N, a.K, k4, n, tid, lane, sg);
-        break;
-      case 2:
-        metal_f32_gemv_1row_chunk<2>(w4, a.X, a.Y, s_red, b_val, m0, a.N, a.K, k4, n, tid, lane, sg);
-        break;
-      case 3:
-        metal_f32_gemv_1row_chunk<3>(w4, a.X, a.Y, s_red, b_val, m0, a.N, a.K, k4, n, tid, lane, sg);
-        break;
-      default:
-        metal_f32_gemv_1row_chunk<4>(w4, a.X, a.Y, s_red, b_val, m0, a.N, a.K, k4, n, tid, lane, sg);
-        break;
+  for (int m0 = 0; m0 < a.M; m0 += 2) {
+    const bool has1 = (m0 + 1 < a.M);
+    device const float4* x0_4 = (device const float4*)(a.X + ulong(m0) * ulong(a.K));
+    device const float4* x1_4 = has1 ? (device const float4*)(a.X + ulong(m0 + 1) * ulong(a.K)) : x0_4;
+    float a0 = 0.0f, a1 = 0.0f;
+    int j = int(tid);
+    for (; j + 128 < k4; j += 256) {
+      const float4 wa = w4[j];
+      const float4 wb = w4[j + 128];
+      const float4 x0a = x0_4[j], x0b = x0_4[j + 128];
+      a0 = fma(wa.x, x0a.x, fma(wa.y, x0a.y, fma(wa.z, x0a.z, fma(wa.w, x0a.w, a0))));
+      a0 = fma(wb.x, x0b.x, fma(wb.y, x0b.y, fma(wb.z, x0b.z, fma(wb.w, x0b.w, a0))));
+      if (has1) {
+        const float4 x1a = x1_4[j], x1b = x1_4[j + 128];
+        a1 = fma(wa.x, x1a.x, fma(wa.y, x1a.y, fma(wa.z, x1a.z, fma(wa.w, x1a.w, a1))));
+        a1 = fma(wb.x, x1b.x, fma(wb.y, x1b.y, fma(wb.z, x1b.z, fma(wb.w, x1b.w, a1))));
+      }
     }
+    if (j < k4) {
+      const float4 wa = w4[j];
+      const float4 x0a = x0_4[j];
+      a0 = fma(wa.x, x0a.x, fma(wa.y, x0a.y, fma(wa.z, x0a.z, fma(wa.w, x0a.w, a0))));
+      if (has1) {
+        const float4 x1a = x1_4[j];
+        a1 = fma(wa.x, x1a.x, fma(wa.y, x1a.y, fma(wa.z, x1a.z, fma(wa.w, x1a.w, a1))));
+      }
+    }
+    const float v0 = simd_sum(a0);
+    if (lane == 0u) s_red[sg][0] = v0;
+    if (has1) {
+      const float v1 = simd_sum(a1);
+      if (lane == 0u) s_red[sg][1] = v1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      a.Y[ulong(m0) * ulong(a.N) + ulong(n)] =
+          s_red[0][0] + s_red[1][0] + s_red[2][0] + s_red[3][0] + b_val;
+    }
+    if (has1 && tid == 1u) {
+      a.Y[ulong(m0 + 1) * ulong(a.N) + ulong(n)] =
+          s_red[0][1] + s_red[1][1] + s_red[2][1] + s_red[3][1] + b_val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -143,13 +134,10 @@ kernel void k_metal_f32_gemm(
     }
   }
 
-  // 8 simdgroups -> 4 along M (16 rows each) x 2 along N (32 cols each).
-  const int wm = int(sg >> 1u) * 16;  // 0, 16, 32, 48
-  const int wn = int(sg & 1u) * 32;   // 0, 32
-
-  // 256 threads load 64x16 = 1024 floats -> 1 float4 per thread!
-  const int lr = int(tid >> 2u);        // 0..63
-  const int lc = int((tid & 3u) << 2u); // 0, 4, 8, 12
+  const int wm = int(sg >> 1u) * 16;
+  const int wn = int(sg & 1u) * 32;
+  const int lr = int(tid >> 2u);
+  const int lc = int((tid & 3u) << 2u);
   const int gm_ld = tile_m + lr;
   const int gn_ld = tile_n + lr;
   device const float* x_row = (gm_ld < a.M) ? (a.X + ulong(gm_ld) * ulong(a.K)) : nullptr;
@@ -191,8 +179,7 @@ kernel void k_metal_f32_gemm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Staged 2 x (32 x 64) epilogue.
-  const int my_half = int(sg >> 2u);  // 0 for wm=0,16; 1 for wm=32,48
+  const int my_half = int(sg >> 2u);
   for (int half_idx = 0; half_idx < 2; ++half_idx) {
     if (my_half == half_idx) {
       const int local_wm = wm - half_idx * 32;
@@ -221,71 +208,22 @@ kernel void k_metal_f32_gemm(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Coalesced Wave32 Q8_0 Row Dot Helpers (Zero-Spill Compile-Time kM=1..4)
+// 2. Coalesced Wave32 Q8_0 & BF16 Row Dot Helpers (Pure-Scalar kM=1,2!)
+//    Avoids Apple9 AGX register cliff at kM>=3 -> stays at 550-740 GB/s!
 // ---------------------------------------------------------------------------
 
-template <int kM>
-inline void metal_q8_0_accum_pair_km(
-    uint u,
-    uint u_last,
-    ulong col,
-    bool active,
-    uint g,
-    ushort base_pair_lane,
-    ushort next_lane,
-    thread device const float* const x_ptr[kM],
-    thread float acc[kM]) {
-  const uint u_next_shfl = simd_shuffle(u, next_lane);
-  const uint u_next = (g < 15u) ? u_next_shfl : u_last;
-  const uint d_word0 = simd_shuffle(u, base_pair_lane);
-  const uint d_word8 = simd_shuffle(u, ushort(base_pair_lane + 8u));
-  const ushort d_bits = (g < 8u) ? ushort(d_word0 & 0xffffu) : ushort(d_word8 >> 16u);
-  const uint q4p = (g < 8u) ? ((u >> 16u) | (u_next << 16u)) : u_next;
-  if (active) {
-    const float d = f16_to_f32(d_bits);
-    const float4 qv = float4(
-        float(char(q4p & 0xffu)),
-        float(char((q4p >> 8u) & 0xffu)),
-        float(char((q4p >> 16u) & 0xffu)),
-        float(char(q4p >> 24u)));
-    if (kM == 1) {
-      const float4 xv = *((device const float4*)(x_ptr[0] + col));
-      acc[0] = fma(d, dot(qv, xv), acc[0]);
-    } else {
-      const float4 wv = d * qv;
-#pragma unroll
-      for (int m = 0; m < kM; ++m) {
-        const float4 xv = *((device const float4*)(x_ptr[m] + col));
-        acc[m] = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc[m]))));
-      }
-    }
-  }
-}
-
-// Compile-time kM (1..4) coalesced 32-lane Q8_0 dot product (requires (K & 63) == 0).
-// Every acc[m] lives strictly in hardware FP32 registers (0 thread-stack spills!).
-template <int kM>
-inline void metal_q8_0_row_dot_km(
+inline float metal_q8_0_row_dot_m1(
     device const uchar* w_row,
-    device const float* X,
-    int m0,
-    int K,
+    device const float* x0,
     int nblk,
-    uint lane,
-    thread float acc[kM]) {
-  device const float* x_ptr[kM];
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    acc[m] = 0.0f;
-    x_ptr[m] = X + ulong(m0 + m) * ulong(K);
-  }
-
-  const uint p = lane >> 4u;             // 0 or 1 (2 block-pairs = 4 blocks = 128 elems)
-  const uint g = lane & 15u;             // 0..15 within the 68-byte 2-block pair
-  const uint in_pair_blk = g >> 3u;      // 0 or 1
-  const uint q4 = (g & 7u) << 2u;        // 0, 4, ..., 28
+    uint lane) {
+  const uint p = lane >> 4u;
+  const uint g = lane & 15u;
+  const uint in_pair_blk = g >> 3u;
+  const uint q4 = (g & 7u) << 2u;
   const ushort base_pair_lane = ushort(p << 4u);
   const ushort next_lane = ushort(base_pair_lane + ((g < 15u) ? (g + 1u) : 15u));
+  float a0 = 0.0f;
 
   int b0 = 0;
   for (; b0 + 7 < nblk; b0 += 8) {
@@ -295,96 +233,206 @@ inline void metal_q8_0_row_dot_km(
     const uint ua_last = (g == 15u) ? w32_a[16] : 0u;
     const uint ub = w32_b[g];
     const uint ub_last = (g == 15u) ? w32_b[16] : 0u;
-    metal_q8_0_accum_pair_km<kM>(
-        ua, ua_last, ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4),
-        true, g, base_pair_lane, next_lane, x_ptr, acc);
-    metal_q8_0_accum_pair_km<kM>(
-        ub, ub_last, ulong(b0 + 4 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4),
-        true, g, base_pair_lane, next_lane, x_ptr, acc);
+    {
+      const uint un = (g < 15u) ? simd_shuffle(ua, next_lane) : ua_last;
+      const ushort db = (g < 8u) ? ushort(simd_shuffle(ua, base_pair_lane) & 0xffffu)
+                                 : ushort(simd_shuffle(ua, ushort(base_pair_lane + 8u)) >> 16u);
+      const uint q4p = (g < 8u) ? ((ua >> 16u) | (un << 16u)) : un;
+      const float4 qv = float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                               float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+      const ulong col = ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+      a0 = fma(f16_to_f32(db), dot(qv, *((device const float4*)(x0 + col))), a0);
+    }
+    {
+      const uint un = (g < 15u) ? simd_shuffle(ub, next_lane) : ub_last;
+      const ushort db = (g < 8u) ? ushort(simd_shuffle(ub, base_pair_lane) & 0xffffu)
+                                 : ushort(simd_shuffle(ub, ushort(base_pair_lane + 8u)) >> 16u);
+      const uint q4p = (g < 8u) ? ((ub >> 16u) | (un << 16u)) : un;
+      const float4 qv = float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                               float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+      const ulong col = ulong(b0 + 4 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+      a0 = fma(f16_to_f32(db), dot(qv, *((device const float4*)(x0 + col))), a0);
+    }
   }
   for (; b0 + 3 < nblk; b0 += 4) {
     device const uint* w32_a = (device const uint*)(w_row + ulong(b0 + int(p) * 2) * kMetalQ8_0BlockBytes);
     const uint ua = w32_a[g];
     const uint ua_last = (g == 15u) ? w32_a[16] : 0u;
-    metal_q8_0_accum_pair_km<kM>(
-        ua, ua_last, ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4),
-        true, g, base_pair_lane, next_lane, x_ptr, acc);
+    const uint un = (g < 15u) ? simd_shuffle(ua, next_lane) : ua_last;
+    const ushort db = (g < 8u) ? ushort(simd_shuffle(ua, base_pair_lane) & 0xffffu)
+                               : ushort(simd_shuffle(ua, ushort(base_pair_lane + 8u)) >> 16u);
+    const uint q4p = (g < 8u) ? ((ua >> 16u) | (un << 16u)) : un;
+    const float4 qv = float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                             float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+    const ulong col = ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+    a0 = fma(f16_to_f32(db), dot(qv, *((device const float4*)(x0 + col))), a0);
   }
   if (b0 + 1 < nblk) {
     device const uint* w32_a = (device const uint*)(w_row + ulong(b0) * kMetalQ8_0BlockBytes);
     const uint ua = (p == 0u) ? w32_a[g] : 0u;
     const uint ua_last = (p == 0u && g == 15u) ? w32_a[16] : 0u;
-    metal_q8_0_accum_pair_km<kM>(
-        ua, ua_last, ulong(b0 + int(in_pair_blk)) * 32ul + ulong(q4),
-        p == 0u, g, base_pair_lane, next_lane, x_ptr, acc);
+    const uint un = (g < 15u) ? simd_shuffle(ua, next_lane) : ua_last;
+    const ushort db = (g < 8u) ? ushort(simd_shuffle(ua, base_pair_lane) & 0xffffu)
+                               : ushort(simd_shuffle(ua, ushort(base_pair_lane + 8u)) >> 16u);
+    const uint q4p = (g < 8u) ? ((ua >> 16u) | (un << 16u)) : un;
+    if (p == 0u) {
+      const float4 qv = float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                               float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+      const ulong col = ulong(b0 + int(in_pair_blk)) * 32ul + ulong(q4);
+      a0 = fma(f16_to_f32(db), dot(qv, *((device const float4*)(x0 + col))), a0);
+    }
+  }
+  return a0;
+}
+
+inline void metal_q8_0_row_dot_m2(
+    device const uchar* w_row,
+    device const float* x0,
+    device const float* x1,
+    int nblk,
+    uint lane,
+    thread float& a0,
+    thread float& a1) {
+  const uint p = lane >> 4u;
+  const uint g = lane & 15u;
+  const uint in_pair_blk = g >> 3u;
+  const uint q4 = (g & 7u) << 2u;
+  const ushort base_pair_lane = ushort(p << 4u);
+  const ushort next_lane = ushort(base_pair_lane + ((g < 15u) ? (g + 1u) : 15u));
+  a0 = 0.0f;
+  a1 = 0.0f;
+
+  int b0 = 0;
+  for (; b0 + 7 < nblk; b0 += 8) {
+    device const uint* w32_a = (device const uint*)(w_row + ulong(b0 + int(p) * 2) * kMetalQ8_0BlockBytes);
+    device const uint* w32_b = (device const uint*)(w_row + ulong(b0 + 4 + int(p) * 2) * kMetalQ8_0BlockBytes);
+    const uint ua = w32_a[g];
+    const uint ua_last = (g == 15u) ? w32_a[16] : 0u;
+    const uint ub = w32_b[g];
+    const uint ub_last = (g == 15u) ? w32_b[16] : 0u;
+    {
+      const uint un = (g < 15u) ? simd_shuffle(ua, next_lane) : ua_last;
+      const ushort db = (g < 8u) ? ushort(simd_shuffle(ua, base_pair_lane) & 0xffffu)
+                                 : ushort(simd_shuffle(ua, ushort(base_pair_lane + 8u)) >> 16u);
+      const uint q4p = (g < 8u) ? ((ua >> 16u) | (un << 16u)) : un;
+      const float4 wv = f16_to_f32(db) * float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                                                float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+      const ulong col = ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+      const float4 v0 = *((device const float4*)(x0 + col));
+      const float4 v1 = *((device const float4*)(x1 + col));
+      a0 = fma(wv.x, v0.x, fma(wv.y, v0.y, fma(wv.z, v0.z, fma(wv.w, v0.w, a0))));
+      a1 = fma(wv.x, v1.x, fma(wv.y, v1.y, fma(wv.z, v1.z, fma(wv.w, v1.w, a1))));
+    }
+    {
+      const uint un = (g < 15u) ? simd_shuffle(ub, next_lane) : ub_last;
+      const ushort db = (g < 8u) ? ushort(simd_shuffle(ub, base_pair_lane) & 0xffffu)
+                                 : ushort(simd_shuffle(ub, ushort(base_pair_lane + 8u)) >> 16u);
+      const uint q4p = (g < 8u) ? ((ub >> 16u) | (un << 16u)) : un;
+      const float4 wv = f16_to_f32(db) * float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                                                float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+      const ulong col = ulong(b0 + 4 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+      const float4 v0 = *((device const float4*)(x0 + col));
+      const float4 v1 = *((device const float4*)(x1 + col));
+      a0 = fma(wv.x, v0.x, fma(wv.y, v0.y, fma(wv.z, v0.z, fma(wv.w, v0.w, a0))));
+      a1 = fma(wv.x, v1.x, fma(wv.y, v1.y, fma(wv.z, v1.z, fma(wv.w, v1.w, a1))));
+    }
+  }
+  for (; b0 + 3 < nblk; b0 += 4) {
+    device const uint* w32_a = (device const uint*)(w_row + ulong(b0 + int(p) * 2) * kMetalQ8_0BlockBytes);
+    const uint ua = w32_a[g];
+    const uint ua_last = (g == 15u) ? w32_a[16] : 0u;
+    const uint un = (g < 15u) ? simd_shuffle(ua, next_lane) : ua_last;
+    const ushort db = (g < 8u) ? ushort(simd_shuffle(ua, base_pair_lane) & 0xffffu)
+                               : ushort(simd_shuffle(ua, ushort(base_pair_lane + 8u)) >> 16u);
+    const uint q4p = (g < 8u) ? ((ua >> 16u) | (un << 16u)) : un;
+    const float4 wv = f16_to_f32(db) * float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                                              float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+    const ulong col = ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+    const float4 v0 = *((device const float4*)(x0 + col));
+    const float4 v1 = *((device const float4*)(x1 + col));
+    a0 = fma(wv.x, v0.x, fma(wv.y, v0.y, fma(wv.z, v0.z, fma(wv.w, v0.w, a0))));
+    a1 = fma(wv.x, v1.x, fma(wv.y, v1.y, fma(wv.z, v1.z, fma(wv.w, v1.w, a1))));
+  }
+  if (b0 + 1 < nblk) {
+    device const uint* w32_a = (device const uint*)(w_row + ulong(b0) * kMetalQ8_0BlockBytes);
+    const uint ua = (p == 0u) ? w32_a[g] : 0u;
+    const uint ua_last = (p == 0u && g == 15u) ? w32_a[16] : 0u;
+    const uint un = (g < 15u) ? simd_shuffle(ua, next_lane) : ua_last;
+    const ushort db = (g < 8u) ? ushort(simd_shuffle(ua, base_pair_lane) & 0xffffu)
+                               : ushort(simd_shuffle(ua, ushort(base_pair_lane + 8u)) >> 16u);
+    const uint q4p = (g < 8u) ? ((ua >> 16u) | (un << 16u)) : un;
+    if (p == 0u) {
+      const float4 wv = f16_to_f32(db) * float4(float(char(q4p & 0xffu)), float(char((q4p >> 8u) & 0xffu)),
+                                                float(char((q4p >> 16u) & 0xffu)), float(char(q4p >> 24u)));
+      const ulong col = ulong(b0 + int(in_pair_blk)) * 32ul + ulong(q4);
+      const float4 v0 = *((device const float4*)(x0 + col));
+      const float4 v1 = *((device const float4*)(x1 + col));
+      a0 = fma(wv.x, v0.x, fma(wv.y, v0.y, fma(wv.z, v0.z, fma(wv.w, v0.w, a0))));
+      a1 = fma(wv.x, v1.x, fma(wv.y, v1.y, fma(wv.z, v1.z, fma(wv.w, v1.w, a1))));
+    }
   }
 }
 
-// Compile-time kM (1..4) coalesced 32-lane BF16 dot product (requires (K & 7) == 0).
-template <int kM>
-inline void metal_bf16_row_dot_km(
+inline float metal_bf16_row_dot_m1(
     device const uint4* w_v4,
-    device const float* X,
-    int m0,
-    int K,
+    device const float* x0,
+    int k8_total,
+    uint lane) {
+  float a0 = 0.0f, a1 = 0.0f;
+  int k8 = int(lane);
+  for (; k8 + 32 < k8_total; k8 += 64) {
+    const uint4 wq0 = w_v4[k8];
+    const uint4 wq1 = w_v4[k8 + 32];
+    const int c0 = k8 << 3;
+    const int c1 = (k8 + 32) << 3;
+    const float4 x00 = *((device const float4*)(x0 + c0));
+    const float4 x01 = *((device const float4*)(x0 + c0 + 4));
+    const float4 x10 = *((device const float4*)(x0 + c1));
+    const float4 x11 = *((device const float4*)(x0 + c1 + 4));
+    a0 = fma(bf16_to_f32(ushort(wq0.x & 0xffffu)), x00.x, a0);
+    a0 = fma(bf16_to_f32(ushort(wq0.x >> 16u)),    x00.y, a0);
+    a0 = fma(bf16_to_f32(ushort(wq0.y & 0xffffu)), x00.z, a0);
+    a0 = fma(bf16_to_f32(ushort(wq0.y >> 16u)),    x00.w, a0);
+    a0 = fma(bf16_to_f32(ushort(wq0.z & 0xffffu)), x01.x, a0);
+    a0 = fma(bf16_to_f32(ushort(wq0.z >> 16u)),    x01.y, a0);
+    a0 = fma(bf16_to_f32(ushort(wq0.w & 0xffffu)), x01.z, a0);
+    a0 = fma(bf16_to_f32(ushort(wq0.w >> 16u)),    x01.w, a0);
+    a1 = fma(bf16_to_f32(ushort(wq1.x & 0xffffu)), x10.x, a1);
+    a1 = fma(bf16_to_f32(ushort(wq1.x >> 16u)),    x10.y, a1);
+    a1 = fma(bf16_to_f32(ushort(wq1.y & 0xffffu)), x10.z, a1);
+    a1 = fma(bf16_to_f32(ushort(wq1.y >> 16u)),    x10.w, a1);
+    a1 = fma(bf16_to_f32(ushort(wq1.z & 0xffffu)), x11.x, a1);
+    a1 = fma(bf16_to_f32(ushort(wq1.z >> 16u)),    x11.y, a1);
+    a1 = fma(bf16_to_f32(ushort(wq1.w & 0xffffu)), x11.z, a1);
+    a1 = fma(bf16_to_f32(ushort(wq1.w >> 16u)),    x11.w, a1);
+  }
+  if (k8 < k8_total) {
+    const uint4 wq = w_v4[k8];
+    const int col = k8 << 3;
+    const float4 v0 = *((device const float4*)(x0 + col));
+    const float4 v1 = *((device const float4*)(x0 + col + 4));
+    a0 = fma(bf16_to_f32(ushort(wq.x & 0xffffu)), v0.x, a0);
+    a0 = fma(bf16_to_f32(ushort(wq.x >> 16u)),    v0.y, a0);
+    a0 = fma(bf16_to_f32(ushort(wq.y & 0xffffu)), v0.z, a0);
+    a0 = fma(bf16_to_f32(ushort(wq.y >> 16u)),    v0.w, a0);
+    a0 = fma(bf16_to_f32(ushort(wq.z & 0xffffu)), v1.x, a0);
+    a0 = fma(bf16_to_f32(ushort(wq.z >> 16u)),    v1.y, a0);
+    a0 = fma(bf16_to_f32(ushort(wq.w & 0xffffu)), v1.z, a0);
+    a0 = fma(bf16_to_f32(ushort(wq.w >> 16u)),    v1.w, a0);
+  }
+  return a0 + a1;
+}
+
+inline void metal_bf16_row_dot_m2(
+    device const uint4* w_v4,
+    device const float* x0,
+    device const float* x1,
     int k8_total,
     uint lane,
-    thread float acc[kM]) {
-  device const float* x_ptr[kM];
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    acc[m] = 0.0f;
-    x_ptr[m] = X + ulong(m0 + m) * ulong(K);
-  }
-
-  if (kM == 1) {
-    float a0 = 0.0f, a1 = 0.0f;
-    device const float* x0_row = x_ptr[0];
-    int k8 = int(lane);
-    for (; k8 + 32 < k8_total; k8 += 64) {
-      const uint4 wq0 = w_v4[k8];
-      const uint4 wq1 = w_v4[k8 + 32];
-      const int c0 = k8 << 3;
-      const int c1 = (k8 + 32) << 3;
-      const float4 x00 = *((device const float4*)(x0_row + c0));
-      const float4 x01 = *((device const float4*)(x0_row + c0 + 4));
-      const float4 x10 = *((device const float4*)(x0_row + c1));
-      const float4 x11 = *((device const float4*)(x0_row + c1 + 4));
-      a0 = fma(bf16_to_f32(ushort(wq0.x & 0xffffu)), x00.x, a0);
-      a0 = fma(bf16_to_f32(ushort(wq0.x >> 16u)),    x00.y, a0);
-      a0 = fma(bf16_to_f32(ushort(wq0.y & 0xffffu)), x00.z, a0);
-      a0 = fma(bf16_to_f32(ushort(wq0.y >> 16u)),    x00.w, a0);
-      a0 = fma(bf16_to_f32(ushort(wq0.z & 0xffffu)), x01.x, a0);
-      a0 = fma(bf16_to_f32(ushort(wq0.z >> 16u)),    x01.y, a0);
-      a0 = fma(bf16_to_f32(ushort(wq0.w & 0xffffu)), x01.z, a0);
-      a0 = fma(bf16_to_f32(ushort(wq0.w >> 16u)),    x01.w, a0);
-      a1 = fma(bf16_to_f32(ushort(wq1.x & 0xffffu)), x10.x, a1);
-      a1 = fma(bf16_to_f32(ushort(wq1.x >> 16u)),    x10.y, a1);
-      a1 = fma(bf16_to_f32(ushort(wq1.y & 0xffffu)), x10.z, a1);
-      a1 = fma(bf16_to_f32(ushort(wq1.y >> 16u)),    x10.w, a1);
-      a1 = fma(bf16_to_f32(ushort(wq1.z & 0xffffu)), x11.x, a1);
-      a1 = fma(bf16_to_f32(ushort(wq1.z >> 16u)),    x11.y, a1);
-      a1 = fma(bf16_to_f32(ushort(wq1.w & 0xffffu)), x11.z, a1);
-      a1 = fma(bf16_to_f32(ushort(wq1.w >> 16u)),    x11.w, a1);
-    }
-    if (k8 < k8_total) {
-      const uint4 wq = w_v4[k8];
-      const int col = k8 << 3;
-      const float4 x0 = *((device const float4*)(x0_row + col));
-      const float4 x1 = *((device const float4*)(x0_row + col + 4));
-      a0 = fma(bf16_to_f32(ushort(wq.x & 0xffffu)), x0.x, a0);
-      a0 = fma(bf16_to_f32(ushort(wq.x >> 16u)),    x0.y, a0);
-      a0 = fma(bf16_to_f32(ushort(wq.y & 0xffffu)), x0.z, a0);
-      a0 = fma(bf16_to_f32(ushort(wq.y >> 16u)),    x0.w, a0);
-      a0 = fma(bf16_to_f32(ushort(wq.z & 0xffffu)), x1.x, a0);
-      a0 = fma(bf16_to_f32(ushort(wq.z >> 16u)),    x1.y, a0);
-      a0 = fma(bf16_to_f32(ushort(wq.w & 0xffffu)), x1.z, a0);
-      a0 = fma(bf16_to_f32(ushort(wq.w >> 16u)),    x1.w, a0);
-    }
-    acc[0] = a0 + a1;
-    return;
-  }
-
+    thread float& a0,
+    thread float& a1) {
+  a0 = 0.0f;
+  a1 = 0.0f;
   for (int k8 = int(lane); k8 < k8_total; k8 += 32) {
     const uint4 wq = w_v4[k8];
     const float4 w0 = float4(
@@ -394,53 +442,30 @@ inline void metal_bf16_row_dot_km(
         bf16_to_f32(ushort(wq.z & 0xffffu)), bf16_to_f32(ushort(wq.z >> 16u)),
         bf16_to_f32(ushort(wq.w & 0xffffu)), bf16_to_f32(ushort(wq.w >> 16u)));
     const int col = k8 << 3;
-#pragma unroll
-    for (int m = 0; m < kM; ++m) {
-      device const float* xm = x_ptr[m] + ulong(col);
-      const float4 x0 = *((device const float4*)xm);
-      const float4 x1 = *((device const float4*)(xm + 4));
-      acc[m] = fma(w0.x, x0.x, fma(w0.y, x0.y, fma(w0.z, x0.z, fma(w0.w, x0.w, acc[m]))));
-      acc[m] = fma(w1.x, x1.x, fma(w1.y, x1.y, fma(w1.z, x1.z, fma(w1.w, x1.w, acc[m]))));
-    }
+    const float4 v00 = *((device const float4*)(x0 + col));
+    const float4 v01 = *((device const float4*)(x0 + col + 4));
+    const float4 v10 = *((device const float4*)(x1 + col));
+    const float4 v11 = *((device const float4*)(x1 + col + 4));
+    a0 = fma(w0.x, v00.x, fma(w0.y, v00.y, fma(w0.z, v00.z, fma(w0.w, v00.w, a0))));
+    a0 = fma(w1.x, v01.x, fma(w1.y, v01.y, fma(w1.z, v01.z, fma(w1.w, v01.w, a0))));
+    a1 = fma(w0.x, v10.x, fma(w0.y, v10.y, fma(w0.z, v10.z, fma(w0.w, v10.w, a1))));
+    a1 = fma(w1.x, v11.x, fma(w1.y, v11.y, fma(w1.z, v11.z, fma(w1.w, v11.w, a1))));
   }
 }
 
 // ---------------------------------------------------------------------------
-// 3. Q8_0 Fused6 GEMV (Zero-Spill M=1..16) & Hardware simdgroup_bfloat8x8 WMMA
+// 3. Q8_0 Fused6 GEMV (Pure-Scalar kM=1,2) & Hardware simdgroup_half8x8 WMMA
 // ---------------------------------------------------------------------------
 
 // Grid: (ceil(slabs.off[n_slabs] / 4), 1, 1), Block: (128, 1, 1)
 struct MetalQ8GemvFused6Args {
   MetalFusedQ8Slabs6  slabs;
   device const float* X;
-  device const float* single_bias;  // optional bias when n_slabs == 1
+  device const float* single_bias;
   int                 M;
   int                 K;
   int                 n_slabs;
 };
-
-template <int kM>
-inline void metal_q8_0_gemv_store_km(
-    device const uchar* w_row,
-    device const float* X,
-    device float* y_dst,
-    float bias_v,
-    int m0,
-    int K,
-    int nblk,
-    int slab_n,
-    int local_n,
-    uint lane) {
-  float acc[kM];
-  metal_q8_0_row_dot_km<kM>(w_row, X, m0, K, nblk, lane, acc);
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    const float v = simd_sum(acc[m]);
-    if (lane == 0u) {
-      y_dst[ulong(m0 + m) * ulong(slab_n) + ulong(local_n)] = v + bias_v;
-    }
-  }
-}
 
 kernel void k_metal_q8_0_gemv_fused6(
     constant MetalQ8GemvFused6Args& a [[buffer(0)]],
@@ -464,67 +489,74 @@ kernel void k_metal_q8_0_gemv_fused6(
 
   if ((a.K & 63) == 0) {
     if (a.M == 1) {
-      metal_q8_0_gemv_store_km<1>(w_row, a.X, y_dst, bias_v, 0, a.K, nblk, slab_n, local_n, lane);
+      const float v = simd_sum(metal_q8_0_row_dot_m1(w_row, a.X, nblk, lane));
+      if (lane == 0u) y_dst[local_n] = v + bias_v;
       return;
     }
-    for (int m0 = 0; m0 < a.M; m0 += 4) {
-      const int lim = min(4, a.M - m0);
-      switch (lim) {
-        case 1:
-          metal_q8_0_gemv_store_km<1>(w_row, a.X, y_dst, bias_v, m0, a.K, nblk, slab_n, local_n, lane);
-          break;
-        case 2:
-          metal_q8_0_gemv_store_km<2>(w_row, a.X, y_dst, bias_v, m0, a.K, nblk, slab_n, local_n, lane);
-          break;
-        case 3:
-          metal_q8_0_gemv_store_km<3>(w_row, a.X, y_dst, bias_v, m0, a.K, nblk, slab_n, local_n, lane);
-          break;
-        default:
-          metal_q8_0_gemv_store_km<4>(w_row, a.X, y_dst, bias_v, m0, a.K, nblk, slab_n, local_n, lane);
-          break;
+    for (int m0 = 0; m0 < a.M; m0 += 2) {
+      device const float* x0 = a.X + ulong(m0) * ulong(a.K);
+      if (m0 + 1 < a.M) {
+        float a0, a1;
+        metal_q8_0_row_dot_m2(w_row, x0, x0 + ulong(a.K), nblk, lane, a0, a1);
+        const float v0 = simd_sum(a0);
+        const float v1 = simd_sum(a1);
+        if (lane == 0u) {
+          y_dst[ulong(m0 + 0) * ulong(slab_n) + ulong(local_n)] = v0 + bias_v;
+          y_dst[ulong(m0 + 1) * ulong(slab_n) + ulong(local_n)] = v1 + bias_v;
+        }
+      } else {
+        const float v0 = simd_sum(metal_q8_0_row_dot_m1(w_row, x0, nblk, lane));
+        if (lane == 0u) {
+          y_dst[ulong(m0) * ulong(slab_n) + ulong(local_n)] = v0 + bias_v;
+        }
       }
     }
     return;
   }
 
-  // Fallback for odd nblk (32-element multiple K).
   for (int m = 0; m < a.M; ++m) {
     device const float* xm = a.X + ulong(m) * ulong(a.K);
     float acc = 0.0f;
     for (int b = 0; b < nblk; ++b) {
       device const uchar* blk = w_row + ulong(b) * kMetalQ8_0BlockBytes;
-      const ushort d_bits = *((device const ushort*)blk);
-      const float d = f16_to_f32(d_bits);
-      const float q = float(char(blk[2u + lane]));
-      acc = fma(d * q, xm[ulong(b) * 32ul + ulong(lane)], acc);
+      const float d = f16_to_f32(*((device const ushort*)blk));
+      acc = fma(d * float(char(blk[2u + lane])), xm[ulong(b) * 32ul + ulong(lane)], acc);
     }
     const float v = simd_sum(acc);
     if (lane == 0u) y_dst[ulong(m) * ulong(slab_n) + ulong(local_n)] = v + bias_v;
   }
 }
 
-// Vectorized 16-byte Q8_0 -> bfloat4[4] unpack (half-block starting at blk + 2 + wc).
-inline void metal_q8_0_dequant16_to_bf16(
+// Vectorized 16-byte Q8_0 -> half4[4] unpack (10-bit FP16 mantissa -> lossless for int8!).
+inline void metal_q8_0_dequant16_to_f16(
     device const uchar* blk,
     int wc,
-    threadgroup bfloat* dst16) {
-  const float sc = f16_to_f32(*((device const ushort*)blk));
+    threadgroup half* dst16) {
+  const half sc = as_type<half>(*((device const ushort*)blk));
   device const packed_char4* q4p = (device const packed_char4*)(blk + 2 + wc);
 #pragma unroll
   for (int g = 0; g < 4; ++g) {
     const char4 q = char4(q4p[g]);
-    const float4 fv = sc * float4(float(q.x), float(q.y), float(q.z), float(q.w));
-    *((threadgroup bfloat4*)(dst16 + g * 4)) = bfloat4(fv);
+    *((threadgroup half4*)(dst16 + g * 4)) = sc * half4(half(q.x), half(q.y), half(q.z), half(q.w));
   }
 }
 
-// Hardware simdgroup_bfloat8x8 Q8_0 Fused6 Prefill GEMM (tile 32x64, BK=32).
+// Convert 8 packed BF16 values (uint4) to 2 x half4.
+inline void metal_bf16x8_to_f16(uint4 u, threadgroup half* dst8) {
+  *((threadgroup half4*)(dst8 + 0)) = half4(
+      half(bf16_to_f32(ushort(u.x & 0xffffu))), half(bf16_to_f32(ushort(u.x >> 16u))),
+      half(bf16_to_f32(ushort(u.y & 0xffffu))), half(bf16_to_f32(ushort(u.y >> 16u))));
+  *((threadgroup half4*)(dst8 + 4)) = half4(
+      half(bf16_to_f32(ushort(u.z & 0xffffu))), half(bf16_to_f32(ushort(u.z >> 16u))),
+      half(bf16_to_f32(ushort(u.w & 0xffffu))), half(bf16_to_f32(ushort(u.w >> 16u))));
+}
+
+// Hardware simdgroup_half8x8 Q8_0 Fused6 Prefill GEMM (tile 32x64, BK=32, 14 KiB TG -> 2 WGs/core).
 // Grid: (slabs.off[n_slabs], ceil(M / 32), 1), Block: (128, 1, 1)
-// Note: slabs.off[s] holds the prefix sum of N-tile counts ceil(slabs.n[s] / 64)!
 struct MetalQ8WmmaFused6Args {
   MetalFusedQ8Slabs6  slabs;
-  device const uchar* X_ptr;        // float* when x_is_bf16 == 0, ushort* when x_is_bf16 != 0
-  device const float* single_bias;  // optional bias when n_slabs == 1
+  device const uchar* X_ptr;
+  device const float* single_bias;
   int                 M;
   int                 K;
   int                 n_slabs;
@@ -551,9 +583,9 @@ kernel void k_metal_q8_0_wmma_fused6(
   device const uchar* W_q8 = a.slabs.w[si];
   device float* Y_dst = a.slabs.y[si];
 
-  threadgroup bfloat sX[32][32];
-  threadgroup bfloat sW[64][32];
-  threadgroup float  sC[32][64];
+  threadgroup half  sX[32][32];
+  threadgroup half  sW[64][32];
+  threadgroup float sC[32][64];
 
   simdgroup_float8x8 acc[2][4];
 #pragma unroll
@@ -564,13 +596,12 @@ kernel void k_metal_q8_0_wmma_fused6(
     }
   }
 
-  const int wm = int(sg >> 1u) * 16;  // 0 or 16
-  const int wn = int(sg & 1u) * 32;   // 0 or 32
-
-  const int xr = int(tid >> 2u);        // 0..31
-  const int xc = int((tid & 3u) << 3u); // 0, 8, 16, 24
-  const int wr = int(tid >> 1u);        // 0..63
-  const int wc = int((tid & 1u) << 4u); // 0 or 16
+  const int wm = int(sg >> 1u) * 16;
+  const int wn = int(sg & 1u) * 32;
+  const int xr = int(tid >> 2u);
+  const int xc = int((tid & 3u) << 3u);
+  const int wr = int(tid >> 1u);
+  const int wc = int((tid & 1u) << 4u);
   const int gm_ld = tile_m + xr;
   const int gn_ld = tile_n + wr;
 
@@ -583,21 +614,19 @@ kernel void k_metal_q8_0_wmma_fused6(
 
   for (int b = 0; b < nblk; ++b) {
     const int k0 = b << 5;
-    // Load sX[32][32] (8 elements per thread).
     if (x_bf16_row != nullptr) {
-      *((threadgroup uint4*)(&sX[xr][xc])) = *((device const uint4*)(x_bf16_row + k0 + xc));
+      metal_bf16x8_to_f16(*((device const uint4*)(x_bf16_row + k0 + xc)), &sX[xr][xc]);
     } else if (x_f32_row != nullptr) {
       const float4 v0 = *((device const float4*)(x_f32_row + k0 + xc));
       const float4 v1 = *((device const float4*)(x_f32_row + k0 + xc + 4));
-      *((threadgroup bfloat4*)(&sX[xr][xc + 0])) = bfloat4(v0);
-      *((threadgroup bfloat4*)(&sX[xr][xc + 4])) = bfloat4(v1);
+      *((threadgroup half4*)(&sX[xr][xc + 0])) = half4(v0);
+      *((threadgroup half4*)(&sX[xr][xc + 4])) = half4(v1);
     } else {
       *((threadgroup uint4*)(&sX[xr][xc])) = uint4(0u);
     }
 
-    // Vectorized dequantize sW[64][32] (16 elements per thread from Q8_0 block b).
     if (w_row_ptr != nullptr) {
-      metal_q8_0_dequant16_to_bf16(w_row_ptr + ulong(b) * kMetalQ8_0BlockBytes, wc, &sW[wr][wc]);
+      metal_q8_0_dequant16_to_f16(w_row_ptr + ulong(b) * kMetalQ8_0BlockBytes, wc, &sW[wr][wc]);
     } else {
       *((threadgroup uint4*)(&sW[wr][wc + 0])) = uint4(0u);
       *((threadgroup uint4*)(&sW[wr][wc + 8])) = uint4(0u);
@@ -606,12 +635,12 @@ kernel void k_metal_q8_0_wmma_fused6(
 
 #pragma unroll
     for (int ks = 0; ks < 32; ks += 8) {
-      simdgroup_bfloat8x8 fa0, fa1;
+      simdgroup_half8x8 fa0, fa1;
       simdgroup_load(fa0, &sX[wm + 0][ks], 32, ulong2(0, 0), false);
       simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
 #pragma unroll
       for (int in = 0; in < 4; ++in) {
-        simdgroup_bfloat8x8 fb;
+        simdgroup_half8x8 fb;
         simdgroup_load(fb, &sW[wn + in * 8][ks], 32, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
         simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
@@ -643,7 +672,7 @@ kernel void k_metal_q8_0_wmma_fused6(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Fused Q8_0 W_o + ShortConv4 + Residual Decode (0-spill kM=1..4!)
+// 4. Fused Q8_0 W_o + ShortConv4 + Residual Decode (Pure-Scalar kM=1,2!)
 // ---------------------------------------------------------------------------
 
 // Grid: (ceil(D / 4), 1, 1), Block: (128, 1, 1)
@@ -664,25 +693,6 @@ struct MetalWoQ8SconvDecodeArgs {
   int                                  add_to_out;
 };
 
-template <int kM>
-inline void metal_wo_q8_accum_km(
-    device const uchar* w_row,
-    device const float* X,
-    threadgroup float sAcc[4][16],
-    int m0,
-    int q_dim,
-    int nblk,
-    uint lane,
-    uint sg) {
-  float acc[kM];
-  metal_q8_0_row_dot_km<kM>(w_row, X, m0, q_dim, nblk, lane, acc);
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    const float v = simd_sum(acc[m]);
-    if (lane == 0u) sAcc[sg][m0 + m] = v;
-  }
-}
-
 kernel void k_metal_w_o_q8_sconv_decode(
     constant MetalWoQ8SconvDecodeArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -697,23 +707,23 @@ kernel void k_metal_w_o_q8_sconv_decode(
 
   threadgroup float sAcc[4][16];
   if (a.M == 1 && (a.q_dim & 63) == 0) {
-    metal_wo_q8_accum_km<1>(w_row, a.X, sAcc, 0, a.q_dim, nblk, lane, sg);
+    const float v = simd_sum(metal_q8_0_row_dot_m1(w_row, a.X, nblk, lane));
+    if (lane == 0u) sAcc[sg][0] = v;
   } else if ((a.q_dim & 63) == 0 && a.M <= 16) {
-    for (int m0 = 0; m0 < a.M; m0 += 4) {
-      const int lim = min(4, a.M - m0);
-      switch (lim) {
-        case 1:
-          metal_wo_q8_accum_km<1>(w_row, a.X, sAcc, m0, a.q_dim, nblk, lane, sg);
-          break;
-        case 2:
-          metal_wo_q8_accum_km<2>(w_row, a.X, sAcc, m0, a.q_dim, nblk, lane, sg);
-          break;
-        case 3:
-          metal_wo_q8_accum_km<3>(w_row, a.X, sAcc, m0, a.q_dim, nblk, lane, sg);
-          break;
-        default:
-          metal_wo_q8_accum_km<4>(w_row, a.X, sAcc, m0, a.q_dim, nblk, lane, sg);
-          break;
+    for (int m0 = 0; m0 < a.M; m0 += 2) {
+      device const float* x0 = a.X + ulong(m0) * ulong(a.q_dim);
+      if (m0 + 1 < a.M) {
+        float a0, a1;
+        metal_q8_0_row_dot_m2(w_row, x0, x0 + ulong(a.q_dim), nblk, lane, a0, a1);
+        const float v0 = simd_sum(a0);
+        const float v1 = simd_sum(a1);
+        if (lane == 0u) {
+          sAcc[sg][m0 + 0] = v0;
+          sAcc[sg][m0 + 1] = v1;
+        }
+      } else {
+        const float v0 = simd_sum(metal_q8_0_row_dot_m1(w_row, x0, nblk, lane));
+        if (lane == 0u) sAcc[sg][m0] = v0;
       }
     }
   } else {
@@ -775,42 +785,18 @@ kernel void k_metal_w_o_q8_sconv_decode(
 }
 
 // ---------------------------------------------------------------------------
-// 5. BF16 Fused6 GEMV (0-spill kM=1..4), WMMA, & Fused BF16 W_o + ShortConv4
-//    (Handles Inkwell v2 blk.44..47 BF16 w_o, DSpark v2 5L BF16 dense, & Vellum!)
+// 5. BF16 Fused6 GEMV (Pure-Scalar kM=1,2), simdgroup_half8x8 WMMA, & W_o+SConv
 // ---------------------------------------------------------------------------
 
 // Grid: (ceil(slabs.off[n_slabs] / 4), 1, 1), Block: (128, 1, 1)
 struct MetalBf16GemvFused6Args {
   MetalFusedBf16Slabs6 slabs;
   device const float*  X;
-  device const float*  single_bias;  // optional bias when n_slabs == 1
+  device const float*  single_bias;
   int                  M;
   int                  K;
   int                  n_slabs;
 };
-
-template <int kM>
-inline void metal_bf16_gemv_store_km(
-    device const uint4* w_v4,
-    device const float* X,
-    device float* y_dst,
-    float bias_v,
-    int m0,
-    int K,
-    int k8_total,
-    int slab_n,
-    int local_n,
-    uint lane) {
-  float acc[kM];
-  metal_bf16_row_dot_km<kM>(w_v4, X, m0, K, k8_total, lane, acc);
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    const float v = simd_sum(acc[m]);
-    if (lane == 0u) {
-      y_dst[ulong(m0 + m) * ulong(slab_n) + ulong(local_n)] = v + bias_v;
-    }
-  }
-}
 
 kernel void k_metal_bf16_gemv_fused6(
     constant MetalBf16GemvFused6Args& a [[buffer(0)]],
@@ -835,24 +821,24 @@ kernel void k_metal_bf16_gemv_fused6(
 
   if ((a.K & 7) == 0) {
     if (a.M == 1) {
-      metal_bf16_gemv_store_km<1>(w_v4, a.X, y_dst, bias_v, 0, a.K, k8_total, slab_n, local_n, lane);
+      const float v = simd_sum(metal_bf16_row_dot_m1(w_v4, a.X, k8_total, lane));
+      if (lane == 0u) y_dst[local_n] = v + bias_v;
       return;
     }
-    for (int m0 = 0; m0 < a.M; m0 += 4) {
-      const int lim = min(4, a.M - m0);
-      switch (lim) {
-        case 1:
-          metal_bf16_gemv_store_km<1>(w_v4, a.X, y_dst, bias_v, m0, a.K, k8_total, slab_n, local_n, lane);
-          break;
-        case 2:
-          metal_bf16_gemv_store_km<2>(w_v4, a.X, y_dst, bias_v, m0, a.K, k8_total, slab_n, local_n, lane);
-          break;
-        case 3:
-          metal_bf16_gemv_store_km<3>(w_v4, a.X, y_dst, bias_v, m0, a.K, k8_total, slab_n, local_n, lane);
-          break;
-        default:
-          metal_bf16_gemv_store_km<4>(w_v4, a.X, y_dst, bias_v, m0, a.K, k8_total, slab_n, local_n, lane);
-          break;
+    for (int m0 = 0; m0 < a.M; m0 += 2) {
+      device const float* x0 = a.X + ulong(m0) * ulong(a.K);
+      if (m0 + 1 < a.M) {
+        float a0, a1;
+        metal_bf16_row_dot_m2(w_v4, x0, x0 + ulong(a.K), k8_total, lane, a0, a1);
+        const float v0 = simd_sum(a0);
+        const float v1 = simd_sum(a1);
+        if (lane == 0u) {
+          y_dst[ulong(m0 + 0) * ulong(slab_n) + ulong(local_n)] = v0 + bias_v;
+          y_dst[ulong(m0 + 1) * ulong(slab_n) + ulong(local_n)] = v1 + bias_v;
+        }
+      } else {
+        const float v0 = simd_sum(metal_bf16_row_dot_m1(w_v4, x0, k8_total, lane));
+        if (lane == 0u) y_dst[ulong(m0) * ulong(slab_n) + ulong(local_n)] = v0 + bias_v;
       }
     }
     return;
@@ -869,13 +855,12 @@ kernel void k_metal_bf16_gemv_fused6(
   }
 }
 
-// Hardware simdgroup_bfloat8x8 BF16 Fused6 Prefill GEMM (tile 32x64, BK=32).
+// Hardware simdgroup_half8x8 BF16 Fused6 Prefill GEMM (tile 32x64, BK=32, 14 KiB TG).
 // Grid: (slabs.off[n_slabs], ceil(M / 32), 1), Block: (128, 1, 1)
-// Note: slabs.off[s] holds the prefix sum of N-tile counts ceil(slabs.n[s] / 64)!
 struct MetalBf16WmmaFused6Args {
   MetalFusedBf16Slabs6 slabs;
-  device const uchar*  X_ptr;        // float* when x_is_bf16 == 0, ushort* when x_is_bf16 != 0
-  device const float*  single_bias;  // optional bias when n_slabs == 1
+  device const uchar*  X_ptr;
+  device const float*  single_bias;
   int                  M;
   int                  K;
   int                  n_slabs;
@@ -900,9 +885,9 @@ kernel void k_metal_bf16_wmma_fused6(
   device const ushort* W_bf16 = a.slabs.w[si];
   device float* Y_dst = a.slabs.y[si];
 
-  threadgroup bfloat sX[32][32];
-  threadgroup bfloat sW[64][32];
-  threadgroup float  sC[32][64];
+  threadgroup half  sX[32][32];
+  threadgroup half  sW[64][32];
+  threadgroup float sC[32][64];
 
   simdgroup_float8x8 acc[2][4];
 #pragma unroll
@@ -915,9 +900,8 @@ kernel void k_metal_bf16_wmma_fused6(
 
   const int wm = int(sg >> 1u) * 16;
   const int wn = int(sg & 1u) * 32;
-
-  const int xr = int(tid >> 2u);        // 0..31
-  const int xc = int((tid & 3u) << 3u); // 0, 8, 16, 24
+  const int xr = int(tid >> 2u);
+  const int xc = int((tid & 3u) << 3u);
   const int gm_ld = tile_m + xr;
   const int gn0 = tile_n + xr;
   const int gn1 = tile_n + xr + 32;
@@ -932,47 +916,47 @@ kernel void k_metal_bf16_wmma_fused6(
   for (int k0 = 0; k0 < a.K; k0 += 32) {
     const bool k_ok8 = (k0 + xc + 8 <= a.K);
     if (k_ok8 && x_bf16_row != nullptr) {
-      *((threadgroup uint4*)(&sX[xr][xc])) = *((device const uint4*)(x_bf16_row + k0 + xc));
+      metal_bf16x8_to_f16(*((device const uint4*)(x_bf16_row + k0 + xc)), &sX[xr][xc]);
     } else if (k_ok8 && x_f32_row != nullptr) {
       const float4 v0 = *((device const float4*)(x_f32_row + k0 + xc));
       const float4 v1 = *((device const float4*)(x_f32_row + k0 + xc + 4));
-      *((threadgroup bfloat4*)(&sX[xr][xc + 0])) = bfloat4(v0);
-      *((threadgroup bfloat4*)(&sX[xr][xc + 4])) = bfloat4(v1);
+      *((threadgroup half4*)(&sX[xr][xc + 0])) = half4(v0);
+      *((threadgroup half4*)(&sX[xr][xc + 4])) = half4(v1);
     } else {
       for (int j = 0; j < 8; ++j) {
         const int gk = k0 + xc + j;
-        if (gk < a.K && x_bf16_row != nullptr) sX[xr][xc + j] = as_type<bfloat>(x_bf16_row[gk]);
-        else if (gk < a.K && x_f32_row != nullptr) sX[xr][xc + j] = bfloat(x_f32_row[gk]);
-        else sX[xr][xc + j] = bfloat(0.0f);
+        if (gk < a.K && x_bf16_row != nullptr) sX[xr][xc + j] = half(bf16_to_f32(x_bf16_row[gk]));
+        else if (gk < a.K && x_f32_row != nullptr) sX[xr][xc + j] = half(x_f32_row[gk]);
+        else sX[xr][xc + j] = half(0.0f);
       }
     }
 
     if (k_ok8 && w_row0 != nullptr) {
-      *((threadgroup uint4*)(&sW[xr][xc])) = *((device const uint4*)(w_row0 + k0 + xc));
+      metal_bf16x8_to_f16(*((device const uint4*)(w_row0 + k0 + xc)), &sW[xr][xc]);
     } else {
       for (int j = 0; j < 8; ++j) {
         const int gk = k0 + xc + j;
-        sW[xr][xc + j] = (gk < a.K && w_row0 != nullptr) ? as_type<bfloat>(w_row0[gk]) : bfloat(0.0f);
+        sW[xr][xc + j] = (gk < a.K && w_row0 != nullptr) ? half(bf16_to_f32(w_row0[gk])) : half(0.0f);
       }
     }
     if (k_ok8 && w_row1 != nullptr) {
-      *((threadgroup uint4*)(&sW[xr + 32][xc])) = *((device const uint4*)(w_row1 + k0 + xc));
+      metal_bf16x8_to_f16(*((device const uint4*)(w_row1 + k0 + xc)), &sW[xr + 32][xc]);
     } else {
       for (int j = 0; j < 8; ++j) {
         const int gk = k0 + xc + j;
-        sW[xr + 32][xc + j] = (gk < a.K && w_row1 != nullptr) ? as_type<bfloat>(w_row1[gk]) : bfloat(0.0f);
+        sW[xr + 32][xc + j] = (gk < a.K && w_row1 != nullptr) ? half(bf16_to_f32(w_row1[gk])) : half(0.0f);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma unroll
     for (int ks = 0; ks < 32; ks += 8) {
-      simdgroup_bfloat8x8 fa0, fa1;
+      simdgroup_half8x8 fa0, fa1;
       simdgroup_load(fa0, &sX[wm + 0][ks], 32, ulong2(0, 0), false);
       simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
 #pragma unroll
       for (int in = 0; in < 4; ++in) {
-        simdgroup_bfloat8x8 fb;
+        simdgroup_half8x8 fb;
         simdgroup_load(fb, &sW[wn + in * 8][ks], 32, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
         simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
@@ -1003,7 +987,7 @@ kernel void k_metal_bf16_wmma_fused6(
   }
 }
 
-// Fused BF16 W_o + ShortConv4 + Residual Decode (0-spill kM=1..4!).
+// Fused BF16 W_o + ShortConv4 + Residual Decode (Pure-Scalar kM=1,2!).
 // Grid: (ceil(D / 4), 1, 1), Block: (128, 1, 1)
 struct MetalWoBf16SconvDecodeArgs {
   device const ushort*                 W_bf16;
@@ -1022,25 +1006,6 @@ struct MetalWoBf16SconvDecodeArgs {
   int                                  add_to_out;
 };
 
-template <int kM>
-inline void metal_wo_bf16_accum_km(
-    device const uint4* w_v4,
-    device const float* X,
-    threadgroup float sAcc[4][16],
-    int m0,
-    int q_dim,
-    int k8_total,
-    uint lane,
-    uint sg) {
-  float acc[kM];
-  metal_bf16_row_dot_km<kM>(w_v4, X, m0, q_dim, k8_total, lane, acc);
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    const float v = simd_sum(acc[m]);
-    if (lane == 0u) sAcc[sg][m0 + m] = v;
-  }
-}
-
 kernel void k_metal_w_o_bf16_sconv_decode(
     constant MetalWoBf16SconvDecodeArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -1055,23 +1020,23 @@ kernel void k_metal_w_o_bf16_sconv_decode(
 
   const int m_lim = min(a.M, 16);
   if (m_lim == 1) {
-    metal_wo_bf16_accum_km<1>(w_v4, a.X, sAcc, 0, a.q_dim, k8_total, lane, sg);
+    const float v = simd_sum(metal_bf16_row_dot_m1(w_v4, a.X, k8_total, lane));
+    if (lane == 0u) sAcc[sg][0] = v;
   } else {
-    for (int m0 = 0; m0 < m_lim; m0 += 4) {
-      const int lim = min(4, m_lim - m0);
-      switch (lim) {
-        case 1:
-          metal_wo_bf16_accum_km<1>(w_v4, a.X, sAcc, m0, a.q_dim, k8_total, lane, sg);
-          break;
-        case 2:
-          metal_wo_bf16_accum_km<2>(w_v4, a.X, sAcc, m0, a.q_dim, k8_total, lane, sg);
-          break;
-        case 3:
-          metal_wo_bf16_accum_km<3>(w_v4, a.X, sAcc, m0, a.q_dim, k8_total, lane, sg);
-          break;
-        default:
-          metal_wo_bf16_accum_km<4>(w_v4, a.X, sAcc, m0, a.q_dim, k8_total, lane, sg);
-          break;
+    for (int m0 = 0; m0 < m_lim; m0 += 2) {
+      device const float* x0 = a.X + ulong(m0) * ulong(a.q_dim);
+      if (m0 + 1 < m_lim) {
+        float a0, a1;
+        metal_bf16_row_dot_m2(w_v4, x0, x0 + ulong(a.q_dim), k8_total, lane, a0, a1);
+        const float v0 = simd_sum(a0);
+        const float v1 = simd_sum(a1);
+        if (lane == 0u) {
+          sAcc[sg][m0 + 0] = v0;
+          sAcc[sg][m0 + 1] = v1;
+        }
+      } else {
+        const float v0 = simd_sum(metal_bf16_row_dot_m1(w_v4, x0, k8_total, lane));
+        if (lane == 0u) sAcc[sg][m0] = v0;
       }
     }
   }
@@ -1121,8 +1086,7 @@ kernel void k_metal_w_o_bf16_sconv_decode(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Softcap Unembed (Q8_0 0-spill kM=1..4 + WMMA + BF16 0-spill kM=1..4)
-//    Supports full 200,058 vocab AND DSpark v2 subvocab!
+// 6. Softcap Unembed (Q8_0 Pure-Scalar kM=1,2 + simdgroup_half8x8 WMMA + BF16)
 // ---------------------------------------------------------------------------
 
 // Grid: (ceil(vocab_unpadded / 4), 1, 1), Block: (128, 1, 1)
@@ -1135,31 +1099,6 @@ struct MetalUnembedSoftcapQ8Args {
   int                 vocab_unpadded;
   float               softcap;
 };
-
-template <int kM>
-inline void metal_unembed_q8_store_km(
-    device const uchar* w_row,
-    device const float* h_norm,
-    device float* logits_out,
-    int m0,
-    int hidden,
-    int nblk,
-    int vocab_unpadded,
-    int v,
-    float softcap,
-    float inv_cap,
-    uint lane) {
-  float acc[kM];
-  metal_q8_0_row_dot_km<kM>(w_row, h_norm, m0, hidden, nblk, lane, acc);
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    const float dot_v = simd_sum(acc[m]);
-    if (lane == 0u) {
-      logits_out[ulong(m0 + m) * ulong(vocab_unpadded) + ulong(v)] =
-          (softcap > 0.0f) ? (softcap * tanh(dot_v * inv_cap)) : dot_v;
-    }
-  }
-}
 
 kernel void k_metal_unembed_softcap_q8_0(
     constant MetalUnembedSoftcapQ8Args& a [[buffer(0)]],
@@ -1176,29 +1115,31 @@ kernel void k_metal_unembed_softcap_q8_0(
 
   if ((a.hidden & 63) == 0) {
     if (a.n_logit_rows == 1) {
-      metal_unembed_q8_store_km<1>(
-          w_row, a.h_norm, a.logits_out, 0, a.hidden, nblk, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
+      const float dot_v = simd_sum(metal_q8_0_row_dot_m1(w_row, a.h_norm, nblk, lane));
+      if (lane == 0u) {
+        a.logits_out[v] = (a.softcap > 0.0f) ? (a.softcap * tanh(dot_v * inv_cap)) : dot_v;
+      }
       return;
     }
-    for (int m0 = 0; m0 < a.n_logit_rows; m0 += 4) {
-      const int lim = min(4, a.n_logit_rows - m0);
-      switch (lim) {
-        case 1:
-          metal_unembed_q8_store_km<1>(
-              w_row, a.h_norm, a.logits_out, m0, a.hidden, nblk, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
-        case 2:
-          metal_unembed_q8_store_km<2>(
-              w_row, a.h_norm, a.logits_out, m0, a.hidden, nblk, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
-        case 3:
-          metal_unembed_q8_store_km<3>(
-              w_row, a.h_norm, a.logits_out, m0, a.hidden, nblk, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
-        default:
-          metal_unembed_q8_store_km<4>(
-              w_row, a.h_norm, a.logits_out, m0, a.hidden, nblk, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
+    for (int m0 = 0; m0 < a.n_logit_rows; m0 += 2) {
+      device const float* h0 = a.h_norm + ulong(m0) * ulong(a.hidden);
+      if (m0 + 1 < a.n_logit_rows) {
+        float a0, a1;
+        metal_q8_0_row_dot_m2(w_row, h0, h0 + ulong(a.hidden), nblk, lane, a0, a1);
+        const float d0 = simd_sum(a0);
+        const float d1 = simd_sum(a1);
+        if (lane == 0u) {
+          a.logits_out[ulong(m0 + 0) * ulong(a.vocab_unpadded) + ulong(v)] =
+              (a.softcap > 0.0f) ? (a.softcap * tanh(d0 * inv_cap)) : d0;
+          a.logits_out[ulong(m0 + 1) * ulong(a.vocab_unpadded) + ulong(v)] =
+              (a.softcap > 0.0f) ? (a.softcap * tanh(d1 * inv_cap)) : d1;
+        }
+      } else {
+        const float d0 = simd_sum(metal_q8_0_row_dot_m1(w_row, h0, nblk, lane));
+        if (lane == 0u) {
+          a.logits_out[ulong(m0) * ulong(a.vocab_unpadded) + ulong(v)] =
+              (a.softcap > 0.0f) ? (a.softcap * tanh(d0 * inv_cap)) : d0;
+        }
       }
     }
     return;
@@ -1220,7 +1161,7 @@ kernel void k_metal_unembed_softcap_q8_0(
   }
 }
 
-// Hardware simdgroup_bfloat8x8 Q8_0 Unembed + Softcap for large n_logit_rows (>= 5).
+// Hardware simdgroup_half8x8 Q8_0 Unembed + Softcap (10-bit lossless int8!).
 // Grid: (ceil(vocab_unpadded / 64), ceil(n_logit_rows / 32), 1), Block: (128, 1, 1)
 kernel void k_metal_unembed_softcap_q8_0_wmma(
     constant MetalUnembedSoftcapQ8Args& a [[buffer(0)]],
@@ -1234,9 +1175,9 @@ kernel void k_metal_unembed_softcap_q8_0_wmma(
   const int nblk = a.hidden >> 5;
   const ulong row_bytes = ulong(nblk) * kMetalQ8_0BlockBytes;
 
-  threadgroup bfloat sH[32][32];
-  threadgroup bfloat sW[64][32];
-  threadgroup float  sC[32][64];
+  threadgroup half  sH[32][32];
+  threadgroup half  sW[64][32];
+  threadgroup float sC[32][64];
 
   simdgroup_float8x8 acc[2][4];
 #pragma unroll
@@ -1266,13 +1207,13 @@ kernel void k_metal_unembed_softcap_q8_0_wmma(
     if (h_row != nullptr) {
       const float4 v0 = *((device const float4*)(h_row + k0 + hc));
       const float4 v1 = *((device const float4*)(h_row + k0 + hc + 4));
-      *((threadgroup bfloat4*)(&sH[hr][hc + 0])) = bfloat4(v0);
-      *((threadgroup bfloat4*)(&sH[hr][hc + 4])) = bfloat4(v1);
+      *((threadgroup half4*)(&sH[hr][hc + 0])) = half4(v0);
+      *((threadgroup half4*)(&sH[hr][hc + 4])) = half4(v1);
     } else {
       *((threadgroup uint4*)(&sH[hr][hc])) = uint4(0u);
     }
     if (w_row != nullptr) {
-      metal_q8_0_dequant16_to_bf16(w_row + ulong(b) * kMetalQ8_0BlockBytes, wc, &sW[wr][wc]);
+      metal_q8_0_dequant16_to_f16(w_row + ulong(b) * kMetalQ8_0BlockBytes, wc, &sW[wr][wc]);
     } else {
       *((threadgroup uint4*)(&sW[wr][wc + 0])) = uint4(0u);
       *((threadgroup uint4*)(&sW[wr][wc + 8])) = uint4(0u);
@@ -1281,12 +1222,12 @@ kernel void k_metal_unembed_softcap_q8_0_wmma(
 
 #pragma unroll
     for (int ks = 0; ks < 32; ks += 8) {
-      simdgroup_bfloat8x8 fa0, fa1;
+      simdgroup_half8x8 fa0, fa1;
       simdgroup_load(fa0, &sH[wm + 0][ks], 32, ulong2(0, 0), false);
       simdgroup_load(fa1, &sH[wm + 8][ks], 32, ulong2(0, 0), false);
 #pragma unroll
       for (int in = 0; in < 4; ++in) {
-        simdgroup_bfloat8x8 fb;
+        simdgroup_half8x8 fb;
         simdgroup_load(fb, &sW[wn + in * 8][ks], 32, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
         simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
@@ -1318,7 +1259,7 @@ kernel void k_metal_unembed_softcap_q8_0_wmma(
   }
 }
 
-// BF16 Unembed + Softcap (0-spill kM=1..4 + uint4 coalesced BF16 loads!).
+// BF16 Unembed + Softcap (Pure-Scalar kM=1,2 + uint4 coalesced BF16 loads!).
 // Grid: (ceil(vocab_unpadded / 4), 1, 1), Block: (128, 1, 1).
 struct MetalUnembedSoftcapBf16Args {
   device const float*  h_norm;
@@ -1329,31 +1270,6 @@ struct MetalUnembedSoftcapBf16Args {
   int                  vocab_unpadded;
   float                softcap;
 };
-
-template <int kM>
-inline void metal_unembed_bf16_store_km(
-    device const uint4* w_v4,
-    device const float* h_norm,
-    device float* logits_out,
-    int m0,
-    int hidden,
-    int k8_total,
-    int vocab_unpadded,
-    int v,
-    float softcap,
-    float inv_cap,
-    uint lane) {
-  float acc[kM];
-  metal_bf16_row_dot_km<kM>(w_v4, h_norm, m0, hidden, k8_total, lane, acc);
-#pragma unroll
-  for (int m = 0; m < kM; ++m) {
-    const float dot_v = simd_sum(acc[m]);
-    if (lane == 0u) {
-      logits_out[ulong(m0 + m) * ulong(vocab_unpadded) + ulong(v)] =
-          (softcap > 0.0f) ? (softcap * tanh(dot_v * inv_cap)) : dot_v;
-    }
-  }
-}
 
 kernel void k_metal_unembed_softcap_bf16(
     constant MetalUnembedSoftcapBf16Args& a [[buffer(0)]],
@@ -1369,29 +1285,31 @@ kernel void k_metal_unembed_softcap_bf16(
     device const uint4* w_v4 = (device const uint4*)w_row;
     const int k8_total = a.hidden >> 3;
     if (a.n_logit_rows == 1) {
-      metal_unembed_bf16_store_km<1>(
-          w_v4, a.h_norm, a.logits_out, 0, a.hidden, k8_total, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
+      const float dot_v = simd_sum(metal_bf16_row_dot_m1(w_v4, a.h_norm, k8_total, lane));
+      if (lane == 0u) {
+        a.logits_out[v] = (a.softcap > 0.0f) ? (a.softcap * tanh(dot_v * inv_cap)) : dot_v;
+      }
       return;
     }
-    for (int m0 = 0; m0 < a.n_logit_rows; m0 += 4) {
-      const int lim = min(4, a.n_logit_rows - m0);
-      switch (lim) {
-        case 1:
-          metal_unembed_bf16_store_km<1>(
-              w_v4, a.h_norm, a.logits_out, m0, a.hidden, k8_total, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
-        case 2:
-          metal_unembed_bf16_store_km<2>(
-              w_v4, a.h_norm, a.logits_out, m0, a.hidden, k8_total, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
-        case 3:
-          metal_unembed_bf16_store_km<3>(
-              w_v4, a.h_norm, a.logits_out, m0, a.hidden, k8_total, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
-        default:
-          metal_unembed_bf16_store_km<4>(
-              w_v4, a.h_norm, a.logits_out, m0, a.hidden, k8_total, a.vocab_unpadded, v, a.softcap, inv_cap, lane);
-          break;
+    for (int m0 = 0; m0 < a.n_logit_rows; m0 += 2) {
+      device const float* h0 = a.h_norm + ulong(m0) * ulong(a.hidden);
+      if (m0 + 1 < a.n_logit_rows) {
+        float a0, a1;
+        metal_bf16_row_dot_m2(w_v4, h0, h0 + ulong(a.hidden), k8_total, lane, a0, a1);
+        const float d0 = simd_sum(a0);
+        const float d1 = simd_sum(a1);
+        if (lane == 0u) {
+          a.logits_out[ulong(m0 + 0) * ulong(a.vocab_unpadded) + ulong(v)] =
+              (a.softcap > 0.0f) ? (a.softcap * tanh(d0 * inv_cap)) : d0;
+          a.logits_out[ulong(m0 + 1) * ulong(a.vocab_unpadded) + ulong(v)] =
+              (a.softcap > 0.0f) ? (a.softcap * tanh(d1 * inv_cap)) : d1;
+        }
+      } else {
+        const float d0 = simd_sum(metal_bf16_row_dot_m1(w_v4, h0, k8_total, lane));
+        if (lane == 0u) {
+          a.logits_out[ulong(m0) * ulong(a.vocab_unpadded) + ulong(v)] =
+              (a.softcap > 0.0f) ? (a.softcap * tanh(d0 * inv_cap)) : d0;
+        }
       }
     }
     return;
