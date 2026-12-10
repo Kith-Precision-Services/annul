@@ -9503,9 +9503,11 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* q8_0_gemv_fused6 = nullptr;
   const CatalystKernelInfo* q8_0_wmma_fused6 = nullptr;
   const CatalystKernelInfo* w_o_q8_sconv_decode = nullptr;
+  const CatalystKernelInfo* w_o_q8_wmma_sconv_decode = nullptr;
   const CatalystKernelInfo* bf16_gemv_fused6 = nullptr;
   const CatalystKernelInfo* bf16_wmma_fused6 = nullptr;
   const CatalystKernelInfo* w_o_bf16_sconv_decode = nullptr;
+  const CatalystKernelInfo* w_o_bf16_wmma_sconv_decode = nullptr;
   const CatalystKernelInfo* unembed_softcap_q8_0 = nullptr;
   const CatalystKernelInfo* unembed_softcap_q8_0_wmma = nullptr;
   const CatalystKernelInfo* unembed_softcap_bf16 = nullptr;
@@ -9610,9 +9612,11 @@ struct CatalystKernelTable {
            r("k_metal_q8_0_gemv_fused6", q8_0_gemv_fused6) &&
            r("k_metal_q8_0_wmma_fused6", q8_0_wmma_fused6) &&
            r("k_metal_w_o_q8_sconv_decode", w_o_q8_sconv_decode) &&
+           r("k_metal_w_o_q8_wmma_sconv_decode", w_o_q8_wmma_sconv_decode) &&
            r("k_metal_bf16_gemv_fused6", bf16_gemv_fused6) &&
            r("k_metal_bf16_wmma_fused6", bf16_wmma_fused6) &&
            r("k_metal_w_o_bf16_sconv_decode", w_o_bf16_sconv_decode) &&
+           r("k_metal_w_o_bf16_wmma_sconv_decode", w_o_bf16_wmma_sconv_decode) &&
            r("k_metal_unembed_softcap_q8_0", unembed_softcap_q8_0) &&
            r("k_metal_unembed_softcap_q8_0_wmma", unembed_softcap_q8_0_wmma) &&
            r("k_metal_unembed_softcap_bf16", unembed_softcap_bf16) &&
@@ -17296,34 +17300,63 @@ class VellumHipEngine final : public VellumHipBackend {
       const bool w_o_bf16 = (dl.w_o_fmt == VellumQuantFormat::BF16);
 #if defined(ANNUL_HAS_CATALYST_METAL)
       if (dl.w_o_fmt == VellumQuantFormat::Q8_0 &&
-          M < metal_wmma_m && !dec_spans.empty() && pf_spans.empty() && max_dec_rows <= 4 &&
+          M <= 16 && !dec_spans.empty() && pf_spans.empty() && max_dec_rows <= 4 &&
           (q_dim & 63) == 0) {
-        const uint32_t w_gx = static_cast<uint32_t>((D + 3) / 4);
         const int32_t add_res = !save_block_here ? 1 : 0;
-        VELLUM_GPU_LAUNCH(
-            w_o_q8_sconv_decode, engine_hip_kernels::k_engine_w_o_q8_sconv_decode<1>,
-            w_gx, 1, 1, 128, 1, 1,
-            static_cast<const uint8_t*>(dl.w_o.dev_ptr), d_attn_out, d_hidden,
-            static_cast<const float*>(dl.post_attn_conv.dev_ptr),
-            static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
-            static_cast<int32_t>(dec_spans.size()),
-            static_cast<uint16_t*>(dev_kv_.sconv_pa_live.dev_ptr),
-            d_sconv_pa_trace,
-            nv, ve.visit_idx, M, D, q_dim, add_res);
-      } else if (w_o_bf16 && M < metal_wmma_m && !dec_spans.empty() && pf_spans.empty() &&
-                 (q_dim & 7) == 0) {
-        const uint32_t w_gx = static_cast<uint32_t>((D + 3) / 4);
+        if (M < metal_wmma_m) {
+          const uint32_t w_gx = static_cast<uint32_t>((D + 3) / 4);
+          VELLUM_GPU_LAUNCH(
+              w_o_q8_sconv_decode, engine_hip_kernels::k_engine_w_o_q8_sconv_decode<1>,
+              w_gx, 1, 1, 128, 1, 1,
+              static_cast<const uint8_t*>(dl.w_o.dev_ptr), d_attn_out, d_hidden,
+              static_cast<const float*>(dl.post_attn_conv.dev_ptr),
+              static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
+              static_cast<int32_t>(dec_spans.size()),
+              static_cast<uint16_t*>(dev_kv_.sconv_pa_live.dev_ptr),
+              d_sconv_pa_trace,
+              nv, ve.visit_idx, M, D, q_dim, add_res);
+        } else {
+          const uint32_t w_gx = static_cast<uint32_t>((D + 63) / 64);
+          VELLUM_GPU_LAUNCH(
+              w_o_q8_wmma_sconv_decode, engine_hip_kernels::k_engine_w_o_q8_sconv_decode<1>,
+              w_gx, 1, 1, 128, 1, 1,
+              static_cast<const uint8_t*>(dl.w_o.dev_ptr), d_attn_out, d_hidden,
+              static_cast<const float*>(dl.post_attn_conv.dev_ptr),
+              static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
+              static_cast<int32_t>(dec_spans.size()),
+              static_cast<uint16_t*>(dev_kv_.sconv_pa_live.dev_ptr),
+              d_sconv_pa_trace,
+              nv, ve.visit_idx, M, D, q_dim, add_res);
+        }
+      } else if (w_o_bf16 && M <= 16 && !dec_spans.empty() && pf_spans.empty() &&
+                 ((M < metal_wmma_m && (q_dim & 7) == 0) ||
+                  (M >= metal_wmma_m && (q_dim & 63) == 0))) {
         const int32_t add_res = !save_block_here ? 1 : 0;
-        VELLUM_GPU_LAUNCH(
-            w_o_bf16_sconv_decode, engine_hip_kernels::k_engine_w_o_sconv_decode<1>,
-            w_gx, 1, 1, 128, 1, 1,
-            static_cast<const uint16_t*>(dl.w_o.dev_ptr), d_attn_out, d_hidden,
-            static_cast<const float*>(dl.post_attn_conv.dev_ptr),
-            static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
-            static_cast<int32_t>(dec_spans.size()),
-            static_cast<uint16_t*>(dev_kv_.sconv_pa_live.dev_ptr),
-            d_sconv_pa_trace,
-            nv, ve.visit_idx, M, D, q_dim, add_res);
+        if (M < metal_wmma_m) {
+          const uint32_t w_gx = static_cast<uint32_t>((D + 3) / 4);
+          VELLUM_GPU_LAUNCH(
+              w_o_bf16_sconv_decode, engine_hip_kernels::k_engine_w_o_sconv_decode<1>,
+              w_gx, 1, 1, 128, 1, 1,
+              static_cast<const uint16_t*>(dl.w_o.dev_ptr), d_attn_out, d_hidden,
+              static_cast<const float*>(dl.post_attn_conv.dev_ptr),
+              static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
+              static_cast<int32_t>(dec_spans.size()),
+              static_cast<uint16_t*>(dev_kv_.sconv_pa_live.dev_ptr),
+              d_sconv_pa_trace,
+              nv, ve.visit_idx, M, D, q_dim, add_res);
+        } else {
+          const uint32_t w_gx = static_cast<uint32_t>((D + 63) / 64);
+          VELLUM_GPU_LAUNCH(
+              w_o_bf16_wmma_sconv_decode, engine_hip_kernels::k_engine_w_o_sconv_decode<1>,
+              w_gx, 1, 1, 128, 1, 1,
+              static_cast<const uint16_t*>(dl.w_o.dev_ptr), d_attn_out, d_hidden,
+              static_cast<const float*>(dl.post_attn_conv.dev_ptr),
+              static_cast<const hip_ops::ShortConvSpanDesc*>(dev_scratch_.dec_spans.dev_ptr),
+              static_cast<int32_t>(dec_spans.size()),
+              static_cast<uint16_t*>(dev_kv_.sconv_pa_live.dev_ptr),
+              d_sconv_pa_trace,
+              nv, ve.visit_idx, M, D, q_dim, add_res);
+        }
       } else {
         launch_linear_hip(
             dl.w_o_fmt, dl.w_o.dev_ptr, d_attn_out, nullptr, d_o_proj, M, D, q_dim,

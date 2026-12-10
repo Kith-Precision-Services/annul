@@ -433,11 +433,11 @@ void test_device_arena_burst_and_simdgroup() {
     std::filesystem::remove_all(tmp_dir, ec);
   }
 
-  // 8. Verify full production keel/src/metal/ directory compile & 95/95 kernel table resolve!
+  // 8. Verify full production keel/src/metal/ directory compile & 97/97 kernel table resolve!
   {
     MetalModule prod_mod;
     assert(prod_mod.load_default_directory(dev, err));
-    assert(prod_mod.kernel_count() >= 95u);
+    assert(prod_mod.kernel_count() >= 97u);
     kps::keel::detail::CatalystKernelTable kt{};
     assert(kt.resolve_all(prod_mod, err));
     std::printf("[catalyst_metal_runtime_test] production MetalModule resolved %zu kernels OK\n",
