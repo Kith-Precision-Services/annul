@@ -220,13 +220,18 @@ class HearthNgramMapDrafter {
 
   // Propose up to `max_tokens` continuation tokens for `history`.
   // Prefers longest n-gram match, prioritizing per-slot map over shared map.
+  // Optionally writes the first-step matched n-gram length into `out_first_match_k`.
   void propose(const HearthNgramTable& slot_table,
                std::span<const int32_t> history,
                int32_t max_tokens,
                int32_t vocab_size,
                std::vector<int32_t>& out_drafts,
-               const std::function<bool(int32_t)>& is_stop_token = {}) const {
+               const std::function<bool(int32_t)>& is_stop_token = {},
+               int32_t* out_first_match_k = nullptr,
+               bool* out_first_match_local = nullptr) const {
     out_drafts.clear();
+    if (out_first_match_k) *out_first_match_k = 0;
+    if (out_first_match_local) *out_first_match_local = false;
     if (!enabled() || max_tokens <= 0 ||
         history.size() < static_cast<std::size_t>(cfg_.min_n)) {
       return;
@@ -238,7 +243,7 @@ class HearthNgramMapDrafter {
 
     // Copy tail of history into a small stack scratch buffer so chained
     // proposals require zero heap allocations.
-    constexpr std::size_t kMaxScratch = 32;
+    constexpr std::size_t kMaxScratch = 64;
     std::array<int32_t, kMaxScratch> scratch{};
     const std::size_t tail_len =
         std::min<std::size_t>(history.size(), static_cast<std::size_t>(cfg_.max_n));
@@ -271,12 +276,22 @@ class HearthNgramMapDrafter {
       }
 
       int32_t chosen = -1;
+      int32_t chosen_k = 0;
+      bool chosen_local = false;
       if (best_k_slot > 0 && best_k_slot >= best_k_shared) {
         chosen = best_tok;
+        chosen_k = best_k_slot;
+        chosen_local = true;
       } else if (best_k_shared > 0) {
         chosen = shared_tok;
+        chosen_k = best_k_shared;
+        chosen_local = false;
       }
       if (chosen < 0 || chosen >= vocab_size) break;
+      if (step == 0) {
+        if (out_first_match_k) *out_first_match_k = chosen_k;
+        if (out_first_match_local) *out_first_match_local = chosen_local;
+      }
 
       out_drafts.push_back(chosen);
       if (is_stop_token && is_stop_token(chosen)) break;
@@ -301,20 +316,32 @@ class HearthNgramMapDrafter {
       int32_t vocab_size,
       int32_t first_pos,
       std::span<const int32_t> draft_tokens,
-      OnTokenFn&& on_token_accepted) {
+      OnTokenFn&& on_token_accepted,
+      std::span<const int32_t> gpu_argmax_ids = {}) {
     HearthDraftVerifySummary res;
     const int32_t n_draft = static_cast<int32_t>(draft_tokens.size());
     const int32_t n_rows = 1 + n_draft;
     res.n_draft_proposed = n_draft;
 
+    const bool fast_gpu_greedy =
+        (static_cast<int32_t>(gpu_argmax_ids.size()) >= n_rows) &&
+        (sampler.params().temperature <= 0.0f) &&
+        !sampler.reasoning_fsm().enabled();
+
     std::vector<kps::keel::VellumProposalEntry> point_q(1);
     bool stopped = false;
 
     for (int32_t j = 0; j < n_draft; ++j) {
-      const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
       const uint32_t draft_tok = static_cast<uint32_t>(draft_tokens[static_cast<std::size_t>(j)]);
-      point_q[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
-      const auto vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, point_q);
+      kps::keel::VellumVerifyResult vr{};
+      if (fast_gpu_greedy) {
+        const uint32_t target_id = static_cast<uint32_t>(gpu_argmax_ids[static_cast<std::size_t>(j)]);
+        vr = kps::keel::VellumVerifyResult{target_id, target_id == draft_tok};
+      } else {
+        const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
+        point_q[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
+        vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, point_q);
+      }
       const int32_t tok = static_cast<int32_t>(vr.token);
       (void)sampler.accept(vr.token, /*apply_constraints=*/true);
       res.emitted_tokens.push_back(tok);
@@ -341,9 +368,14 @@ class HearthNgramMapDrafter {
 
     if (!stopped) {
       // All K drafts accepted (including K == 0): sample bonus token from row[K].
-      const float* bonus_row =
-          logits_span.data() + static_cast<std::size_t>(n_draft) * static_cast<std::size_t>(vocab_size);
-      const uint32_t bonus_tok = sampler.sample_logits(bonus_row, static_cast<std::size_t>(vocab_size));
+      uint32_t bonus_tok = 0;
+      if (fast_gpu_greedy) {
+        bonus_tok = static_cast<uint32_t>(gpu_argmax_ids[static_cast<std::size_t>(n_draft)]);
+      } else {
+        const float* bonus_row =
+            logits_span.data() + static_cast<std::size_t>(n_draft) * static_cast<std::size_t>(vocab_size);
+        bonus_tok = sampler.sample_logits(bonus_row, static_cast<std::size_t>(vocab_size));
+      }
       (void)sampler.accept(bonus_tok, /*apply_constraints=*/true);
       res.emitted_tokens.push_back(static_cast<int32_t>(bonus_tok));
       (void)on_token_accepted(static_cast<int32_t>(bonus_tok));
@@ -1009,6 +1041,7 @@ class HearthServer {
 
     uint64_t draft_proposed{0};
     uint64_t draft_accepted{0};
+    int32_t draft_hit_streak{0};
     int32_t draft_miss_streak{0};
     int32_t draft_cooldown{0};
     std::chrono::steady_clock::time_point t_start{};
@@ -1331,10 +1364,16 @@ class HearthServer {
     s.fallback_analysis_tokens = 0;
     s.sampler = make_sampler(s.task->req, s.use_fallback_reasoning_budget);
     s.parser = HearthHarmonyStreamParser("call_" + std::to_string(s.task->request_id) + "_");
-    s.local_ngram.clear();
-    drafter_.index_range(s.local_ngram, s.history, 0);
+    if (prefix_match == 0) {
+      s.local_ngram.clear();
+      drafter_.index_range(s.local_ngram, s.history, 0);
+    } else {
+      // Preserve prior turn n-grams on warm same-scope return; only index new prompt suffix.
+      drafter_.index_range(s.local_ngram, s.history, static_cast<std::size_t>(prefix_match));
+    }
     s.draft_proposed = 0;
     s.draft_accepted = 0;
+    s.draft_hit_streak = 0;
     s.draft_miss_streak = 0;
     s.draft_cooldown = 0;
     s.t_start = std::chrono::steady_clock::now();
@@ -1377,12 +1416,22 @@ class HearthServer {
   bool on_generated_token(SlotRuntime& s, int32_t tok, std::string& finish_reason_out) {
     const std::size_t new_pos = s.history.size();
     s.history.push_back(tok);
-    drafter_.index_position(s.local_ngram, s.history, new_pos);
     ++s.generated_tokens;
 
+    const bool was_final = s.parser.in_final();
     const std::string piece = kps::keel::token_to_piece(tokenizer_, static_cast<uint64_t>(tok), /*special=*/true);
     if (!piece.empty()) {
       s.parser.feed(piece);
+    }
+    // Index generated tokens into n-gram tables only outside Harmony analysis so
+    // transient reasoning paraphrases never trigger false-positive drafts in final.
+    if (!s.parser.in_analysis()) {
+      drafter_.index_position(s.local_ngram, s.history, new_pos);
+    }
+    if (!was_final && s.parser.in_final()) {
+      // Entering final channel after cold analysis: immediately unlock speculative drafting.
+      s.draft_cooldown = 0;
+      s.draft_miss_streak = 0;
     }
 
     // Check stop sequences against accumulated visible content.
@@ -1667,36 +1716,61 @@ class HearthServer {
         const bool forced_active = s.sampler && s.sampler->reasoning_fsm().forced_token().has_value();
         const int32_t rem_gen = s.max_new_tokens - s.generated_tokens;
         const int32_t rem_ctx = cfg_.max_ctx_per_slot - s.kv_len - 1;
+        const int32_t conc_draft_cap =
+            (active_decode_lanes <= 2) ? std::min<int32_t>(cfg_.draft_max, 15)
+            : (active_decode_lanes <= 8) ? std::min<int32_t>(cfg_.draft_max, 8)
+                                         : cfg_.draft_max;
         int32_t max_draft_now = std::min<int32_t>(
-            cfg_.draft_max,
+            conc_draft_cap,
             std::min<int32_t>(std::max<int32_t>(0, rem_gen - 1), std::max<int32_t>(0, rem_ctx)));
 
-        // Per-slot MoE speculative cost guard across ALL concurrencies (C=1..28):
-        // On a 128-expert top-4 MoE, unaccepted draft rows multiply unique experts
-        // read per step (e.g. 6 slots x 13 rows reads ~91% of all 60 GiB MoE weights!).
-        // Exponentially cool down cold prose slots that fail to accept >=2 drafts,
-        // while keeping full draft_max unlocked for repeating / returning slots.
-        if (max_draft_now > 0) {
-          if (s.draft_cooldown > 0) {
-            --s.draft_cooldown;
-            max_draft_now = 0;
-          } else if (s.draft_miss_streak > 0) {
-            max_draft_now = std::min<int32_t>(max_draft_now, 4);
-          }
-        }
-
+        // Universal MoE speculative cost guard across ALL concurrencies (C=1..28):
+        //   - Concurrency-adaptive cap: C<=2 caps at 15 (M<=16 fast GEMV sweet spot),
+        //     C=3..8 caps at 8, C>=9 unlocks full draft_max (up to 31) on flat WMMA32.
+        //   - Inside Harmony <|channel|>analysis, skip speculative drafting unless >=10-tok match.
+        //   - At C<=8 outside analysis, require local k>=6 (initial 8-tok probe -> full cap on hit)
+        //     or active hit_streak with k>=4 so cold prose stays at pure M=1 / C=6 speed.
         if (drafter_.enabled() && !forced_active && max_draft_now > 0) {
+          int32_t first_match_k = 0;
+          bool first_match_local = false;
           drafter_.propose(
               s.local_ngram,
               s.history,
               max_draft_now,
               vocab_size,
               s.draft_buf,
-              [&](int32_t tok) { return !s.task->req.ignore_eos && is_eog_token(tok); });
-          // Drop weak 1..2-token blips unless already hot at high concurrency.
-          if (s.draft_buf.size() < 3u && !(active_decode_lanes >= 16 && s.draft_miss_streak == 0)) {
-            s.draft_buf.clear();
+              [&](int32_t tok) { return !s.task->req.ignore_eos && is_eog_token(tok); },
+              &first_match_k,
+              &first_match_local);
+          if (s.parser.in_analysis()) {
+            if (first_match_k >= 10) {
+              s.draft_cooldown = 0;
+              s.draft_miss_streak = 0;
+            } else {
+              if (s.draft_cooldown > 0) --s.draft_cooldown;
+              s.draft_buf.clear();
+            }
+          } else if (active_decode_lanes <= 8) {
+            if (s.draft_hit_streak > 0 && first_match_k >= 4) {
+              // Active warm streak: keep full conc_draft_cap!
+            } else if (first_match_local && first_match_k >= 6) {
+              s.draft_cooldown = 0;
+              s.draft_miss_streak = 0;
+            } else {
+              if (s.draft_cooldown > 0) --s.draft_cooldown;
+              s.draft_buf.clear();
+            }
+          } else {
+            if (first_match_k >= 6 || (s.draft_hit_streak > 0 && first_match_k >= 4)) {
+              s.draft_cooldown = 0;
+              s.draft_miss_streak = 0;
+            } else {
+              if (s.draft_cooldown > 0) --s.draft_cooldown;
+              s.draft_buf.clear();
+            }
           }
+        } else if (s.draft_cooldown > 0) {
+          --s.draft_cooldown;
         }
 
         s.step_n_draft = static_cast<int32_t>(s.draft_buf.size());
@@ -1788,6 +1862,10 @@ class HearthServer {
             static_cast<std::size_t>(span.n_rows) * static_cast<std::size_t>(vocab_size);
         const std::span<const float> slot_logits(
             out.logits.data() + logit_row * static_cast<std::size_t>(vocab_size), span_floats);
+        const std::span<const int32_t> slot_argmax =
+            (out.argmax_ids.size() >= logit_row + static_cast<std::size_t>(span.n_rows))
+                ? out.argmax_ids.subspan(logit_row, static_cast<std::size_t>(span.n_rows))
+                : std::span<const int32_t>{};
         logit_row += static_cast<std::size_t>(span.n_rows);
 
         if (s.task->is_cancelled()) {
@@ -1807,18 +1885,21 @@ class HearthServer {
               const bool cont = on_generated_token(s, tok, finish_reason);
               if (!cont) finished = true;
               return cont;
-            });
+            },
+            slot_argmax);
 
         s.draft_proposed += static_cast<uint64_t>(summary.n_draft_proposed);
         s.draft_accepted += static_cast<uint64_t>(summary.n_draft_accepted);
         if (summary.n_draft_proposed > 0) {
           const bool profitable =
-              (active_decode_lanes >= 16) ? (summary.n_draft_accepted >= 1)
-                                          : (summary.n_draft_accepted >= 2);
+              (active_decode_lanes >= 9) ? (summary.n_draft_accepted >= 1)
+                                         : (summary.n_draft_accepted >= 2);
           if (profitable) {
+            s.draft_hit_streak = std::min<int32_t>(s.draft_hit_streak + 1, 16);
             s.draft_miss_streak = 0;
             s.draft_cooldown = 0;
           } else {
+            s.draft_hit_streak = 0;
             s.draft_miss_streak = std::min<int32_t>(s.draft_miss_streak + 1, 6);
             s.draft_cooldown = std::min<int32_t>(32, 2 << std::min<int32_t>(s.draft_miss_streak, 4));
           }
@@ -1850,8 +1931,12 @@ class HearthServer {
         const auto& span = frame.prefill[static_cast<std::size_t>(i)];
 
         const float* last_logit_ptr = nullptr;
+        int32_t last_argmax_id = -1;
         if (span.emit_last_logit) {
           last_logit_ptr = out.logits.data() + logit_row * static_cast<std::size_t>(vocab_size);
+          if (logit_row < out.argmax_ids.size()) {
+            last_argmax_id = out.argmax_ids[logit_row];
+          }
           ++logit_row;
         }
 
@@ -1871,7 +1956,10 @@ class HearthServer {
         if (span.emit_last_logit) {
           s.t_prefill_done = std::chrono::steady_clock::now();
           const uint32_t first_tok =
-              s.sampler->sample_logits(last_logit_ptr, static_cast<std::size_t>(vocab_size));
+              (last_argmax_id >= 0 && s.sampler->params().temperature <= 0.0f &&
+               !s.sampler->reasoning_fsm().enabled())
+                  ? static_cast<uint32_t>(last_argmax_id)
+                  : s.sampler->sample_logits(last_logit_ptr, static_cast<std::size_t>(vocab_size));
           (void)s.sampler->accept(first_tok, /*apply_constraints=*/true);
 
           std::string finish_reason;

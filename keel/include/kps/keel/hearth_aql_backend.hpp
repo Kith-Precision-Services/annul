@@ -35,7 +35,7 @@ namespace kps::keel {
 inline constexpr int32_t kHearthMaxSlots = 64;
 inline constexpr int32_t kHearthMaxDecodeOwners = 64;
 inline constexpr int32_t kHearthMaxPrefillOwners = 16;
-inline constexpr int32_t kHearthMaxVerifyRowsPerOwner = 16;
+inline constexpr int32_t kHearthMaxVerifyRowsPerOwner = 32;
 inline constexpr int32_t kHearthMaxPurePrefillRows = 2048;
 inline constexpr int32_t kHearthMaxMixedPrefillRows = 2048;
 inline constexpr int32_t kHearthDefaultKvPageTokens = 64;
@@ -261,6 +261,9 @@ struct HearthForwardOutput {
   // all prefill owners with emit_last_logit=true (in prefill_owners order).
   // Points into coherent pinned UMA buffer when supported (zero extra host copy).
   std::span<float> logits{};
+  // Optional GPU-computed greedy argmax token IDs [total_logit_rows()] for O(1)
+  // greedy sampling/verification without CPU GTT scans of 201K-float rows.
+  std::span<const int32_t> argmax_ids{};
   double gpu_ms = 0.0;
   bool ring_replayed = false;
 };

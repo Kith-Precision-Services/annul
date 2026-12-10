@@ -374,11 +374,13 @@ class HearthLoraSet {
     return &it->second;
   }
 
-  // Merge all LoRA deltas for `base` directly into a Q8_0 destination buffer:
-  // dequantize 32-elem Q8_0 block -> add sum_i eff_scale_i * (B_i @ A_i) -> requantize Q8_0.
-  static void merge_into_q8_0(const GgufTensorView& base,
-                              const std::vector<HearthLoraContribution>& contribs,
-                              uint8_t* dst) {
+  // Shared Q8_0 row-delta + block requantization helper (writes either AOS or 32B-aligned SOA).
+  static void merge_into_q8_0_impl(const GgufTensorView& base,
+                                   const std::vector<HearthLoraContribution>& contribs,
+                                   uint8_t* dst_aos,
+                                   uint8_t* dst_qs,
+                                   uint16_t* dst_d,
+                                   size_t d_row_stride) {
     const size_t K = static_cast<size_t>(base.ne[0]);
     const size_t N = static_cast<size_t>(base.ne[1]);
     const size_t nblk = K / 32u;
@@ -407,10 +409,8 @@ class HearthLoraSet {
       }
 
       const uint8_t* src_row = base.data + n * rbytes;
-      uint8_t* dst_row = dst + n * rbytes;
       for (size_t b = 0; b < nblk; ++b) {
         const uint8_t* sb = src_row + b * quant::kQ8_0BlockBytes;
-        uint8_t* db = dst_row + b * quant::kQ8_0BlockBytes;
         const float d_old = quant::f16_to_f32(quant::load_le16(sb));
         const auto* qs_old = reinterpret_cast<const int8_t*>(sb + 2u);
 
@@ -426,14 +426,41 @@ class HearthLoraSet {
         const uint16_t d_f16 = quant::f32_to_f16(d_new);
         const float d_eff = quant::f16_to_f32(d_f16);
         const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
-        quant::store_le16(db, d_f16);
-        auto* qs_new = reinterpret_cast<int8_t*>(db + 2u);
+        int8_t* qs_new = nullptr;
+        if (dst_aos) {
+          uint8_t* db = dst_aos + n * rbytes + b * quant::kQ8_0BlockBytes;
+          quant::store_le16(db, d_f16);
+          qs_new = reinterpret_cast<int8_t*>(db + 2u);
+        } else {
+          dst_d[n * d_row_stride + b] = d_f16;
+          qs_new = reinterpret_cast<int8_t*>(dst_qs + n * K + b * 32u);
+        }
         for (size_t i = 0; i < 32u; ++i) {
           const long q = std::lrintf(vals[i] * inv_d);
           qs_new[i] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
         }
       }
+      if (!dst_aos && d_row_stride > nblk) {
+        std::memset(dst_d + n * d_row_stride + nblk, 0, (d_row_stride - nblk) * sizeof(uint16_t));
+      }
     }
+  }
+
+  // Merge all LoRA deltas for `base` directly into a packed AOS Q8_0 destination buffer.
+  static void merge_into_q8_0(const GgufTensorView& base,
+                              const std::vector<HearthLoraContribution>& contribs,
+                              uint8_t* dst) {
+    merge_into_q8_0_impl(base, contribs, dst, nullptr, nullptr, 0);
+  }
+
+  // Merge all LoRA deltas for `base` directly into a 32-byte-aligned SOA Q8_0 buffer
+  // (dst_qs: [N, K] int8_t contiguous; dst_d: [N, d_row_stride] FP16 scales).
+  static void merge_into_q8_0_soa(const GgufTensorView& base,
+                                  const std::vector<HearthLoraContribution>& contribs,
+                                  uint8_t* dst_qs,
+                                  uint16_t* dst_d,
+                                  size_t d_row_stride) {
+    merge_into_q8_0_impl(base, contribs, nullptr, dst_qs, dst_d, d_row_stride);
   }
 
   // Merge all LoRA deltas for an F32 base tensor and emit BF16 rows directly.
@@ -467,6 +494,60 @@ class HearthLoraSet {
       uint16_t* dr = dst + n * K;
       for (size_t k = 0; k < K; ++k) {
         dr[k] = quant::f32_to_bf16(sr[k] + row_delta[k]);
+      }
+    }
+  }
+
+  // Convert an F32 base tensor (with optional LoRA deltas) into 32-byte-aligned SOA Q8_0:
+  //   dst_qs: [N, K] int8_t, dst_d: [N, d_row_stride] fp16.
+  static void quantize_f32_to_q8_0_soa(const GgufTensorView& base,
+                                       const std::vector<HearthLoraContribution>* contribs,
+                                       uint8_t* dst_qs,
+                                       uint16_t* dst_d,
+                                       size_t d_row_stride) {
+    const size_t K = static_cast<size_t>(base.ne[0]);
+    const size_t N = static_cast<size_t>(base.ne[1]);
+    const size_t nblk = K / 32u;
+    if (contribs) {
+      for (const auto& c : *contribs) {
+        if (c.k_in != K || c.n_out != N) {
+          throw std::runtime_error("LoRA shape mismatch for F32->Q8_0 tensor " + base.name);
+        }
+      }
+    }
+    const float* src = reinterpret_cast<const float*>(base.data);
+    std::vector<float> row_buf(K);
+    for (size_t n = 0; n < N; ++n) {
+      std::memcpy(row_buf.data(), src + n * K, K * sizeof(float));
+      if (contribs) {
+        for (const auto& c : *contribs) {
+          const size_t R = static_cast<size_t>(c.rank);
+          const float* b_row = c.b_f32.data() + n * R;
+          for (size_t j = 0; j < R; ++j) {
+            const float coeff = c.eff_scale * b_row[j];
+            if (coeff == 0.0f) continue;
+            const float* a_row = c.a_f32.data() + j * K;
+            for (size_t k = 0; k < K; ++k) row_buf[k] += coeff * a_row[k];
+          }
+        }
+      }
+      uint8_t* rq = dst_qs + n * K;
+      uint16_t* rd = dst_d + n * d_row_stride;
+      for (size_t b = 0; b < nblk; ++b) {
+        const float* blk = row_buf.data() + b * 32u;
+        float amax = 0.0f;
+        for (size_t k = 0; k < 32u; ++k) amax = std::max(amax, std::fabs(blk[k]));
+        const float d = amax / 127.0f;
+        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        rd[b] = quant::f32_to_f16(d);
+        int8_t* qb = reinterpret_cast<int8_t*>(rq + b * 32u);
+        for (size_t k = 0; k < 32u; ++k) {
+          const int v = static_cast<int>(std::lround(blk[k] * inv));
+          qb[k] = static_cast<int8_t>(std::clamp(v, -127, 127));
+        }
+      }
+      if (d_row_stride > nblk) {
+        std::memset(rd + nblk, 0, (d_row_stride - nblk) * sizeof(uint16_t));
       }
     }
   }
