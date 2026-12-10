@@ -82,15 +82,14 @@ inline half4 attn_load_f16_4(device const ushort* pool, ulong head_idx, int d4) 
 inline half4 attn_unpack_tq4_4(
     device const uchar* pool,
     ulong head_idx,
-    int lane,
-    const threadgroup half* s_tq4) {
+    int lane) {
   const ushort pk =
       *reinterpret_cast<device const ushort*>(pool + head_idx * 64ul + ulong(lane * 2));
   return half4(
-      s_tq4[pk & 15u],
-      s_tq4[(pk >> 4u) & 15u],
-      s_tq4[(pk >> 8u) & 15u],
-      s_tq4[(pk >> 12u) & 15u]);
+      kAttnTq4CentroidsH[pk & 15u],
+      kAttnTq4CentroidsH[(pk >> 4u) & 15u],
+      kAttnTq4CentroidsH[(pk >> 8u) & 15u],
+      kAttnTq4CentroidsH[(pk >> 12u) & 15u]);
 }
 
 inline half4 attn_unpack_tq8_4(device const uchar* pool, ulong head_idx, int lane) {
@@ -114,7 +113,6 @@ inline void attn_load_kv_token(
     ulong                head_idx,
     int                  d4,
     int                  lane,
-    const threadgroup half* s_tq4,
     thread float4&       kf,
     thread half4&        vh,
     thread float&        sc_k,
@@ -130,8 +128,8 @@ inline void attn_load_kv_token(
     sc_k = f16_to_f32(scale_k[head_idx]);
     sc_v = f16_to_f32(scale_v[head_idx]);
   } else {
-    kf = float4(attn_unpack_tq4_4(pool_k_u8, head_idx, lane, s_tq4));
-    vh = attn_unpack_tq4_4(pool_v_u8, head_idx, lane, s_tq4);
+    kf = float4(attn_unpack_tq4_4(pool_k_u8, head_idx, lane));
+    vh = attn_unpack_tq4_4(pool_v_u8, head_idx, lane);
     sc_k = f16_to_f32(scale_k[head_idx]);
     sc_v = f16_to_f32(scale_v[head_idx]);
   }
@@ -387,7 +385,6 @@ inline void attn_decode_gqa_1row(
     int                  d_rel,
     int                  rel_extent,
     bool                 clamp_far_rel_bias,
-    const threadgroup half* s_tq4,
     uint                 lane) {
   const bool is_global = (swa_ring_tokens <= 0);
   const int d4 = int(lane << 2u);
@@ -456,7 +453,7 @@ inline void attn_decode_gqa_1row(
         float4 kf; half4 vh; float sc_k, sc_v;
         attn_load_kv_token<kKvBits>(
             pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
-            head_idx, d4, int(lane), s_tq4, kf, vh, sc_k, sc_v);
+            head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
         const float d = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
         const float score = fma(simd_sum(d) * sc_k, scale_log2e, rb_far0);
         attn_online_step_kv<kKvBits>(score, vh, sc_v, m0, l0, o0);
@@ -476,7 +473,7 @@ inline void attn_decode_gqa_1row(
           float4 kf; half4 vh; float sc_k, sc_v;
           attn_load_kv_token<kKvBits>(
               pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
-              head_idx, d4, int(lane), s_tq4, kf, vh, sc_k, sc_v);
+              head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
           const float d = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
           const float rb_l2 = simd_shuffle(rb_lane, ushort(t));
           const float score = fma(simd_sum(d) * sc_k, scale_log2e, rb_l2);
@@ -489,7 +486,7 @@ inline void attn_decode_gqa_1row(
         float4 kf; half4 vh; float sc_k, sc_v;
         attn_load_kv_token<kKvBits>(
             pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
-            head_idx, d4, int(lane), s_tq4, kf, vh, sc_k, sc_v);
+            head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
         const float d = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
         const float rb = attn_eval_rel_bias(
             row0, h, n_q_heads, pos0 - kp, d_rel, rel_extent, clamp_far_rel_bias,
@@ -544,7 +541,6 @@ inline void attn_decode_gqa_multi(
     int                  d_rel,
     int                  rel_extent,
     bool                 clamp_far_rel_bias,
-    const threadgroup half* s_tq4,
     uint                 lane) {
   const bool is_global = (swa_ring_tokens <= 0);
   const int d4 = int(lane << 2u);
@@ -563,7 +559,7 @@ inline void attn_decode_gqa_multi(
           rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
           sink_logits, gate_in, direct_out, direct_out_bf16,
           n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens,
-          num_splits, d_rel, rel_extent, clamp_far_rel_bias, s_tq4, lane);
+          num_splits, d_rel, rel_extent, clamp_far_rel_bias, lane);
       continue;
     }
 
@@ -679,7 +675,7 @@ inline void attn_decode_gqa_multi(
           float4 kf; half4 vh; float sc_k, sc_v;
           attn_load_kv_token<kKvBits>(
               pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
-              head_idx, d4, int(lane), s_tq4, kf, vh, sc_k, sc_v);
+              head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
           const float ks = sc_k * scale_log2e;
           {
             const float d = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
@@ -729,7 +725,7 @@ inline void attn_decode_gqa_multi(
             float4 kf; half4 vh; float sc_k, sc_v;
             attn_load_kv_token<kKvBits>(
                 pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
-                head_idx, d4, int(lane), s_tq4, kf, vh, sc_k, sc_v);
+                head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
             const float ks = sc_k * scale_log2e;
             {
               const float d = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
@@ -755,7 +751,7 @@ inline void attn_decode_gqa_multi(
           float4 kf; half4 vh; float sc_k, sc_v;
           attn_load_kv_token<kKvBits>(
               pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
-              head_idx, d4, int(lane), s_tq4, kf, vh, sc_k, sc_v);
+              head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
           const float ks = sc_k * scale_log2e;
           if (kp >= qks0 && kp <= qpos0) {
             const float d = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
@@ -808,6 +804,193 @@ inline void attn_decode_gqa_multi(
   }
 }
 
+// Pure 2-row scalar-register specialization (dl=1 / n_rows==2 fast path: half the registers
+// of 4-row and zero n_r>=3/4 branches inside the KV loop!).
+template <int kKvBits, bool kDirectOut>
+inline void attn_decode_gqa_2row(
+    int                  row0,
+    int                  qpos0,
+    int                  qpos1,
+    int                  slot,
+    int                  kv_h,
+    int                  h,
+    int                  sp,
+    device const float*  q_in,
+    device const int*    page_table,
+    int                  max_pages_per_slot,
+    device const ushort* pool_k_u16,
+    device const ushort* pool_v_u16,
+    device const uchar*  pool_k_u8,
+    device const uchar*  pool_v_u8,
+    device const ushort* scale_k,
+    device const ushort* scale_v,
+    device const float*  rel_bias_preproj,
+    device const float*  r_clipped,
+    device const float*  rel_bias_w,
+    device float*        part_m,
+    device float*        part_l,
+    device float*        part_o,
+    device const float*  sink_logits,
+    device const float*  gate_in,
+    device float*        direct_out,
+    device ushort*       direct_out_bf16,
+    int                  n_q_heads,
+    int                  n_kv_heads,
+    int                  page_tokens,
+    int                  swa_window,
+    int                  swa_ring_tokens,
+    int                  num_splits,
+    int                  d_rel,
+    int                  rel_extent,
+    bool                 clamp_far_rel_bias,
+    uint                 lane) {
+  const bool is_global = (swa_ring_tokens <= 0);
+  const int d4 = int(lane << 2u);
+  const int k_start = is_global ? 0 : max(0, qpos0 - swa_window + 1);
+  const int k_end = qpos1 + 1;
+  const int k_span = max(0, k_end - k_start);
+
+  int chunk_start = k_start + int((long(k_span) * long(sp)) / long(num_splits));
+  int chunk_end = k_start + int((long(k_span) * long(sp + 1)) / long(num_splits));
+  if (!kDirectOut && page_tokens == 64 && k_span >= num_splits * 64) {
+    if (sp > 0) chunk_start = (chunk_start + 63) & ~63;
+    if (sp + 1 < num_splits) chunk_end = (chunk_end + 63) & ~63;
+    if (chunk_start > k_end) chunk_start = k_end;
+    if (chunk_end > k_end) chunk_end = k_end;
+  }
+
+  if (chunk_start >= chunk_end) {
+    attn_decode_finish_row<kKvBits, kDirectOut>(
+        row0 + 0, h, n_q_heads, num_splits, sp, d4, lane, kAttnNegInf, 0.0f, float4(0.0f),
+        part_m, part_l, part_o, sink_logits, gate_in, direct_out, direct_out_bf16);
+    attn_decode_finish_row<kKvBits, kDirectOut>(
+        row0 + 1, h, n_q_heads, num_splits, sp, d4, lane, kAttnNegInf, 0.0f, float4(0.0f),
+        part_m, part_l, part_o, sink_logits, gate_in, direct_out, direct_out_bf16);
+    return;
+  }
+
+  const ulong rh0 = ulong(row0 + 0) * ulong(n_q_heads) + ulong(h);
+  const ulong rh1 = ulong(row0 + 1) * ulong(n_q_heads) + ulong(h);
+  const float4 q0 = *reinterpret_cast<device const float4*>(q_in + rh0 * 128ul + ulong(d4));
+  const float4 q1 = *reinterpret_cast<device const float4*>(q_in + rh1 * 128ul + ulong(d4));
+  float4 o0 = float4(0.0f), o1 = float4(0.0f);
+  float m0 = kAttnNegInf, m1 = kAttnNegInf;
+  float l0 = 0.0f, l1 = 0.0f;
+  const float scale_log2e = rsqrt(128.0f) * kAttnLog2E;
+
+  float rb_far0 = 0.0f, rb_far1 = 0.0f;
+  if (clamp_far_rel_bias && rel_extent > 0) {
+    rb_far0 = attn_eval_rel_bias(row0 + 0, h, n_q_heads, rel_extent, d_rel, rel_extent, true,
+                                 rel_bias_preproj, r_clipped, rel_bias_w) * kAttnLog2E;
+    rb_far1 = attn_eval_rel_bias(row0 + 1, h, n_q_heads, rel_extent, d_rel, rel_extent, true,
+                                 rel_bias_preproj, r_clipped, rel_bias_w) * kAttnLog2E;
+  }
+  const ulong rb_base0 = (rel_bias_preproj != nullptr && rel_extent > 0) ? (rh0 * ulong(rel_extent)) : 0ul;
+  const ulong rb_base1 = (rel_bias_preproj != nullptr && rel_extent > 0) ? (rh1 * ulong(rel_extent)) : 0ul;
+  const int qks0 = is_global ? 0 : max(0, qpos0 - swa_window + 1);
+  const int qks1 = is_global ? 0 : max(0, qpos1 - swa_window + 1);
+  const ulong pt_base = ulong(slot) * ulong(max_pages_per_slot);
+  const bool fast_pow2 = (page_tokens == 64 && (is_global || swa_ring_tokens == 2048));
+  const ulong head_stride = ulong(n_kv_heads);
+
+  const int first_pg = chunk_start / page_tokens;
+  const int last_pg = (chunk_end - 1) / page_tokens;
+
+  for (int pg = first_pg; pg <= last_pg; ++pg) {
+    const int page_k0 = pg * page_tokens;
+    const int w_lo = max(0, chunk_start - page_k0);
+    const int w_hi = min(page_tokens, chunk_end - page_k0);
+    int phys;
+    if (is_global) {
+      phys = page_table[pt_base + ulong(pg)];
+    } else if (fast_pow2) {
+      phys = page_table[pt_base + ulong((page_k0 & 2047) >> 6)];
+    } else {
+      phys = page_table[pt_base + ulong((page_k0 % swa_ring_tokens) / page_tokens)];
+    }
+    if (phys < 0) continue;
+
+    const bool far_page =
+        ((page_k0 + w_lo) >= qks1) && ((page_k0 + w_hi - 1) <= (qpos0 - rel_extent));
+    const bool int_page =
+        !far_page && (rel_bias_preproj != nullptr) && (rel_extent > 0) &&
+        ((page_k0 + w_lo) >= qks1) && ((page_k0 + w_hi - 1) <= qpos0);
+    ulong head_idx =
+        (ulong(phys) * ulong(page_tokens) + ulong(w_lo)) * ulong(n_kv_heads) + ulong(kv_h);
+
+    if (far_page) {
+      for (int within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
+        float4 kf; half4 vh; float sc_k, sc_v;
+        attn_load_kv_token<kKvBits>(
+            pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
+            head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
+        const float ks = sc_k * scale_log2e;
+        const float d0 = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
+        const float d1 = fma(q1.x, kf.x, fma(q1.y, kf.y, fma(q1.z, kf.z, q1.w * kf.w)));
+        attn_online_step_kv<kKvBits>(fma(simd_sum(d0), ks, rb_far0), vh, sc_v, m0, l0, o0);
+        attn_online_step_kv<kKvBits>(fma(simd_sum(d1), ks, rb_far1), vh, sc_v, m1, l1, o1);
+      }
+    } else if (int_page) {
+      for (int t0 = w_lo; t0 < w_hi; t0 += 32) {
+        const int nt = min(32, w_hi - t0);
+        const int kp_lane = page_k0 + t0 + int(lane);
+        float rbl0 = 0.0f, rbl1 = 0.0f;
+        if (int(lane) < nt) {
+          const int dist0 = qpos0 - kp_lane;
+          if (dist0 >= 0 && (dist0 < rel_extent || clamp_far_rel_bias)) {
+            rbl0 = rel_bias_preproj[rb_base0 + ulong(min(dist0, rel_extent - 1))] * kAttnLog2E;
+          }
+          const int dist1 = qpos1 - kp_lane;
+          if (dist1 >= 0 && (dist1 < rel_extent || clamp_far_rel_bias)) {
+            rbl1 = rel_bias_preproj[rb_base1 + ulong(min(dist1, rel_extent - 1))] * kAttnLog2E;
+          }
+        }
+        for (int t = 0; t < nt; ++t, head_idx += head_stride) {
+          float4 kf; half4 vh; float sc_k, sc_v;
+          attn_load_kv_token<kKvBits>(
+              pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
+              head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
+          const float ks = sc_k * scale_log2e;
+          const float d0 = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
+          const float d1 = fma(q1.x, kf.x, fma(q1.y, kf.y, fma(q1.z, kf.z, q1.w * kf.w)));
+          attn_online_step_kv<kKvBits>(fma(simd_sum(d0), ks, simd_shuffle(rbl0, ushort(t))), vh, sc_v, m0, l0, o0);
+          attn_online_step_kv<kKvBits>(fma(simd_sum(d1), ks, simd_shuffle(rbl1, ushort(t))), vh, sc_v, m1, l1, o1);
+        }
+      }
+    } else {
+      for (int within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
+        const int kp = page_k0 + within;
+        float4 kf; half4 vh; float sc_k, sc_v;
+        attn_load_kv_token<kKvBits>(
+            pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
+            head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
+        const float ks = sc_k * scale_log2e;
+        if (kp >= qks0 && kp <= qpos0) {
+          const float d0 = fma(q0.x, kf.x, fma(q0.y, kf.y, fma(q0.z, kf.z, q0.w * kf.w)));
+          const float rb = attn_eval_rel_bias(
+              row0 + 0, h, n_q_heads, qpos0 - kp, d_rel, rel_extent, clamp_far_rel_bias,
+              rel_bias_preproj, r_clipped, rel_bias_w);
+          attn_online_step_kv<kKvBits>(fma(simd_sum(d0), ks, rb * kAttnLog2E), vh, sc_v, m0, l0, o0);
+        }
+        if (kp >= qks1 && kp <= qpos1) {
+          const float d1 = fma(q1.x, kf.x, fma(q1.y, kf.y, fma(q1.z, kf.z, q1.w * kf.w)));
+          const float rb = attn_eval_rel_bias(
+              row0 + 1, h, n_q_heads, qpos1 - kp, d_rel, rel_extent, clamp_far_rel_bias,
+              rel_bias_preproj, r_clipped, rel_bias_w);
+          attn_online_step_kv<kKvBits>(fma(simd_sum(d1), ks, rb * kAttnLog2E), vh, sc_v, m1, l1, o1);
+        }
+      }
+    }
+  }
+
+  attn_decode_finish_row<kKvBits, kDirectOut>(
+      row0 + 0, h, n_q_heads, num_splits, sp, d4, lane, m0, l0, o0,
+      part_m, part_l, part_o, sink_logits, gate_in, direct_out, direct_out_bf16);
+  attn_decode_finish_row<kKvBits, kDirectOut>(
+      row0 + 1, h, n_q_heads, num_splits, sp, d4, lane, m1, l1, o1,
+      part_m, part_l, part_o, sink_logits, gate_in, direct_out, direct_out_bf16);
+}
+
 template <int kKvBits, bool kDirectOut>
 inline void attn_decode_gqa_core(
     device const MetalQrkvRowMeta*       rows,
@@ -841,7 +1024,6 @@ inline void attn_decode_gqa_core(
     int                                  d_rel,
     int                                  rel_extent,
     bool                                 clamp_far_rel_bias,
-    const threadgroup half*              s_tq4,
     uint3                                tgid,
     uint                                 sg,
     uint                                 lane) {
@@ -866,7 +1048,16 @@ inline void attn_decode_gqa_core(
         rel_bias_preproj, r_clipped, rel_bias_w,
         part_m, part_l, part_o, sink_logits, gate_in, direct_out, direct_out_bf16,
         n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens,
-        num_splits, d_rel, rel_extent, clamp_far_rel_bias, s_tq4, lane);
+        num_splits, d_rel, rel_extent, clamp_far_rel_bias, lane);
+  } else if (span.n_rows == 2) {
+    attn_decode_gqa_2row<kKvBits, kDirectOut>(
+        span.row_offset, rows[span.row_offset].pos, rows[span.row_offset + 1].pos,
+        span.slot, kv_h, h, sp, q_in, page_table, max_pages_per_slot,
+        pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
+        rel_bias_preproj, r_clipped, rel_bias_w,
+        part_m, part_l, part_o, sink_logits, gate_in, direct_out, direct_out_bf16,
+        n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens,
+        num_splits, d_rel, rel_extent, clamp_far_rel_bias, lane);
   } else {
     attn_decode_gqa_multi<kKvBits, kDirectOut>(
         rows, span.row_offset, span.n_rows, span.slot, kv_h, h, sp,
@@ -875,7 +1066,7 @@ inline void attn_decode_gqa_core(
         rel_bias_preproj, r_clipped, rel_bias_w,
         part_m, part_l, part_o, sink_logits, gate_in, direct_out, direct_out_bf16,
         n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens,
-        num_splits, d_rel, rel_extent, clamp_far_rel_bias, s_tq4, lane);
+        num_splits, d_rel, rel_extent, clamp_far_rel_bias, lane);
   }
 }
 
@@ -892,18 +1083,14 @@ kernel void k_metal_flash_attn_decode_split_part_f16(
       nullptr, nullptr, nullptr, nullptr,
       a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
       a.num_splits, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
-      nullptr, tgid, sg, lane);
+      tgid, sg, lane);
 }
 
 kernel void k_metal_flash_attn_decode_split_part_tq4(
     constant MetalFlashAttnDecodeSplitPartTqArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]]) {
-  threadgroup half s_tq4[16];
-  if (tid < 16u) s_tq4[tid] = kAttnTq4CentroidsH[tid];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   attn_decode_gqa_core<4, false>(
       a.rows, a.spans, a.n_spans, a.q_in, a.page_table, a.max_pages_per_slot,
       nullptr, nullptr, a.pool_k, a.pool_v, a.scale_k, a.scale_v,
@@ -912,7 +1099,7 @@ kernel void k_metal_flash_attn_decode_split_part_tq4(
       nullptr, nullptr, nullptr, nullptr,
       a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
       a.num_splits, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
-      s_tq4, tgid, sg, lane);
+      tgid, sg, lane);
 }
 
 kernel void k_metal_flash_attn_decode_split_part_tq8(
@@ -928,7 +1115,7 @@ kernel void k_metal_flash_attn_decode_split_part_tq8(
       nullptr, nullptr, nullptr, nullptr,
       a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
       a.num_splits, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
-      nullptr, tgid, sg, lane);
+      tgid, sg, lane);
 }
 
 kernel void k_metal_flash_attn_decode_direct_f16(
@@ -944,18 +1131,14 @@ kernel void k_metal_flash_attn_decode_direct_f16(
       a.sink_logits, a.gate_in, a.out, a.out_bf16,
       a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
       1, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
-      nullptr, tgid, sg, lane);
+      tgid, sg, lane);
 }
 
 kernel void k_metal_flash_attn_decode_direct_tq4(
     constant MetalFlashAttnDecodeDirectTqArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]]) {
-  threadgroup half s_tq4[16];
-  if (tid < 16u) s_tq4[tid] = kAttnTq4CentroidsH[tid];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   attn_decode_gqa_core<4, true>(
       a.rows, a.spans, a.n_spans, a.q_in, a.page_table, a.max_pages_per_slot,
       nullptr, nullptr, a.pool_k, a.pool_v, a.scale_k, a.scale_v,
@@ -964,7 +1147,7 @@ kernel void k_metal_flash_attn_decode_direct_tq4(
       a.sink_logits, a.gate_in, a.out, a.out_bf16,
       a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
       1, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
-      s_tq4, tgid, sg, lane);
+      tgid, sg, lane);
 }
 
 kernel void k_metal_flash_attn_decode_direct_tq8(
@@ -980,7 +1163,7 @@ kernel void k_metal_flash_attn_decode_direct_tq8(
       a.sink_logits, a.gate_in, a.out, a.out_bf16,
       a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
       1, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
-      nullptr, tgid, sg, lane);
+      tgid, sg, lane);
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,15 +1349,13 @@ struct MetalFlashAttnPrefillTqArgs {
 //   sS[32][32]   float =  4,096 B (QK^T scores + O rescale/epilogue staging)
 //   sP[32][32]   half  =  2,048 B (softmax weights for P@V)
 //   sR[32][16]   float =  2,048 B (optional inline d_rel=16 r_clipped cache)
-//   sTq4[16]     half  =     32 B
-// Total = 24,608 B (~24.0 KiB <= 32 KiB Apple Silicon limit).
+// Total = 24,576 B (24.0 KiB <= 32 KiB Apple Silicon limit).
 struct AttnPrefillSmem {
   half  sQ[32][128];
   half  sKV[32][128];
   float sS[32][32];
   half  sP[32][32];
   float sR[32][16];
-  half  sTq4[16];
 };
 
 template <bool kIsGlobal, int kKvBits>
@@ -1230,10 +1411,6 @@ inline void attn_prefill_wmma_core(
   const bool use_inline_rb =
       (rel_bias_preproj == nullptr && r_clipped != nullptr && rel_bias_w != nullptr && rel_extent > 0);
   const bool fast_pow2 = (page_tokens == 64 && (kIsGlobal || swa_ring_tokens == 2048));
-
-  if (kKvBits == 4 && tid < 16u) {
-    smem.sTq4[tid] = kAttnTq4CentroidsH[tid];
-  }
 
   // Stage 32x128 Q into sQ as FP16 (vectorized half4 TG writes).
   const int d4 = int(lane << 2u);
@@ -1322,7 +1499,7 @@ inline void attn_prefill_wmma_core(
             kh = attn_unpack_tq8_4(pool_k_u8, head_idx, int(lane)) * sc;
           } else {
             const half sc = as_type<half>(scale_k[head_idx]);
-            kh = attn_unpack_tq4_4(pool_k_u8, head_idx, int(lane), smem.sTq4) * sc;
+            kh = attn_unpack_tq4_4(pool_k_u8, head_idx, int(lane)) * sc;
           }
         }
       }
@@ -1446,7 +1623,7 @@ inline void attn_prefill_wmma_core(
             vh = attn_unpack_tq8_4(pool_v_u8, head_idx, int(lane)) * sc;
           } else {
             const half sc = as_type<half>(scale_v[head_idx]);
-            vh = attn_unpack_tq4_4(pool_v_u8, head_idx, int(lane), smem.sTq4) * sc;
+            vh = attn_unpack_tq4_4(pool_v_u8, head_idx, int(lane)) * sc;
           }
         }
       }

@@ -906,15 +906,14 @@ struct DSparkPairAttnTqSmem {
   float  s_m[4][2];
   float  s_l[4][2];
   float4 s_o[4][2][32];
-  float  s_tq4[16];
 };
 
-inline float4 ds_tq4_unpack4_tg(ushort pk, const threadgroup float* s_tq4) {
+inline float4 ds_tq4_unpack4_raw(ushort pk) {
   return float4(
-      s_tq4[pk & 15u],
-      s_tq4[(pk >> 4u) & 15u],
-      s_tq4[(pk >> 8u) & 15u],
-      s_tq4[(pk >> 12u) & 15u]);
+      kTq4Centroids[pk & 15u],
+      kTq4Centroids[(pk >> 4u) & 15u],
+      kTq4Centroids[(pk >> 8u) & 15u],
+      kTq4Centroids[(pk >> 12u) & 15u]);
 }
 
 inline float4 ds_tq8_unpack4_raw(uint pk) {
@@ -930,11 +929,8 @@ inline void ds_pair_attn_multi_tq_core(
     constant MetalDSparkPairAttnTqArgs& a,
     threadgroup DSparkPairAttnTqSmem& smem,
     uint3 tgid,
-    uint  tid,
     uint  sg,
     uint  lane) {
-  if (kKvBits == 4 && tid < 16u) smem.s_tq4[tid] = kTq4Centroids[tid];
-  if (kKvBits == 4) threadgroup_barrier(mem_flags::mem_threadgroup);
   constexpr int kHd = 128;
   const int splits = max(1, a.num_splits);
   const int h = int(tgid.x) / splits;
@@ -988,8 +984,8 @@ inline void ds_pair_attn_multi_tq_core(
     if (kKvBits == 4) {
       const ushort pk = *reinterpret_cast<device const ushort*>(a.pool_k + head_idx * 64ul + ulong(lane * 2u));
       const ushort pv = *reinterpret_cast<device const ushort*>(a.pool_v + head_idx * 64ul + ulong(lane * 2u));
-      kv_f = ds_tq4_unpack4_tg(pk, smem.s_tq4);
-      vv_f = ds_tq4_unpack4_tg(pv, smem.s_tq4);
+      kv_f = ds_tq4_unpack4_raw(pk);
+      vv_f = ds_tq4_unpack4_raw(pv);
     } else {
       const uint pk = *reinterpret_cast<device const uint*>(a.pool_k + head_idx * 128ul + ulong(lane * 4u));
       const uint pv = *reinterpret_cast<device const uint*>(a.pool_v + head_idx * 128ul + ulong(lane * 4u));
@@ -1109,21 +1105,19 @@ inline void ds_pair_attn_multi_tq_core(
 kernel void k_metal_dspark_pair_attn_multi_tq4(
     constant MetalDSparkPairAttnTqArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]]) {
   threadgroup DSparkPairAttnTqSmem smem;
-  ds_pair_attn_multi_tq_core<4>(a, smem, tgid, tid, sg, lane);
+  ds_pair_attn_multi_tq_core<4>(a, smem, tgid, sg, lane);
 }
 
 kernel void k_metal_dspark_pair_attn_multi_tq8(
     constant MetalDSparkPairAttnTqArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]]) {
   threadgroup DSparkPairAttnTqSmem smem;
-  ds_pair_attn_multi_tq_core<8>(a, smem, tgid, tid, sg, lane);
+  ds_pair_attn_multi_tq_core<8>(a, smem, tgid, sg, lane);
 }
 
 // Args for k_metal_dspark_pair_attn_reduce.
