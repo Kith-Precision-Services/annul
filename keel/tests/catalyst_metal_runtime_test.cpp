@@ -12,6 +12,7 @@
 
 #include "kps/keel/catalyst_metal_runtime.hpp"
 #include "kps/keel/vellum_hip_arena.hpp"
+#include "kps/keel/vellum_hip_engine.hpp"
 #include "kps/keel/vellum_hip_gemm_moe.hpp"
 
 #include <cassert>
@@ -430,6 +431,17 @@ void test_device_arena_burst_and_simdgroup() {
     assert(std::fabs(out[1] - 31.0f) < 1e-4f);
     dev.free_shared(buf);
     std::filesystem::remove_all(tmp_dir, ec);
+  }
+
+  // 8. Verify full production keel/src/metal/ directory compile & 95/95 kernel table resolve!
+  {
+    MetalModule prod_mod;
+    assert(prod_mod.load_default_directory(dev, err));
+    assert(prod_mod.kernel_count() >= 95u);
+    kps::keel::detail::CatalystKernelTable kt{};
+    assert(kt.resolve_all(prod_mod, err));
+    std::printf("[catalyst_metal_runtime_test] production MetalModule resolved %zu kernels OK\n",
+                prod_mod.kernel_count());
   }
 
   dev.shutdown();
