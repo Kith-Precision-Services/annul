@@ -14316,6 +14316,16 @@ class VellumHipEngine final : public VellumHipBackend {
       const int32_t max_kspan =
           is_swa ? std::min(arch_.swa_window, max_dec_pos + 1) : (max_dec_pos + 1);
       const int32_t n_sp = std::max(1, static_cast<int32_t>(dec_spans.size()));
+#if defined(ANNUL_HAS_CATALYST_METAL)
+      static const int32_t direct_min_c = []() {
+        const char* v = std::getenv("ANNUL_METAL_DEC_DIRECT_C");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        return 6;
+      }();
+      if (n_sp >= direct_min_c && max_dec_rows == 1 && max_kspan <= 2048) {
+        return 1;
+      }
+#endif
       const int32_t eff_head_blks =
           (gqa_ratio_sel == 6 && M_dec >= 3 && max_dec_rows <= 4) ? (KV * 2) : KV;
       const int32_t min_splits_cus = (40 + eff_head_blks * n_sp - 1) / (eff_head_blks * n_sp);
