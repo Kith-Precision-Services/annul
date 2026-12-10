@@ -13564,7 +13564,7 @@ class VellumHipEngine final : public VellumHipBackend {
         const int parsed = std::atoi(v);
         if (parsed >= 1 && parsed <= 64) return static_cast<int32_t>(parsed);
       }
-      return int32_t{5};
+      return int32_t{4};
     }();
     return thresh;
   }
