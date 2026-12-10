@@ -1559,46 +1559,38 @@ inline void metal_moe_w13_soa_chunk_km(
     const uint  dp1 = d1[b];
     const ulong off = ulong(b) * 256ul;
 
-    // Split row 0 vs row 1 weight decode to halve peak live weight registers in mc4/mc8!
-    {
-      const float dg0 = f16_to_f32(ushort(dp0 & 0xffffu)) * 0.25f * (0.5f + float(gu0.y >> 28u));
-      const float du0 = f16_to_f32(ushort(dp0 >> 16u))    * 0.25f * (0.5f + float(gu0.w >> 28u));
-      const uint ig0 = (gu0.x >> sh8) & 0xffu;
-      const uint iu0 = (gu0.z >> sh8) & 0xffu;
-      const uint sg_g0 = dev_iq2xs_sign8(gu0.y >> sh7);
-      const uint sg_u0 = dev_iq2xs_sign8(gu0.w >> sh7);
-      const half4 wg0_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][0], sg_g0 & 0x0fu);
-      const half4 wg0_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][1], sg_g0 >> 4u);
-      const half4 wu0_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][0], sg_u0 & 0x0fu);
-      const half4 wu0_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][1], sg_u0 >> 4u);
+    const float dg0 = f16_to_f32(ushort(dp0 & 0xffffu)) * 0.25f * (0.5f + float(gu0.y >> 28u));
+    const float du0 = f16_to_f32(ushort(dp0 >> 16u))    * 0.25f * (0.5f + float(gu0.w >> 28u));
+    const float dg1 = f16_to_f32(ushort(dp1 & 0xffffu)) * 0.25f * (0.5f + float(gu1.y >> 28u));
+    const float du1 = f16_to_f32(ushort(dp1 >> 16u))    * 0.25f * (0.5f + float(gu1.w >> 28u));
+
+    const uint ig0 = (gu0.x >> sh8) & 0xffu;
+    const uint iu0 = (gu0.z >> sh8) & 0xffu;
+    const uint ig1 = (gu1.x >> sh8) & 0xffu;
+    const uint iu1 = (gu1.z >> sh8) & 0xffu;
+    const uint sg_g0 = dev_iq2xs_sign8(gu0.y >> sh7);
+    const uint sg_u0 = dev_iq2xs_sign8(gu0.w >> sh7);
+    const uint sg_g1 = dev_iq2xs_sign8(gu1.y >> sh7);
+    const uint sg_u1 = dev_iq2xs_sign8(gu1.w >> sh7);
+
+    const half4 wg0_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][0], sg_g0 & 0x0fu);
+    const half4 wg0_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][1], sg_g0 >> 4u);
+    const half4 wu0_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][0], sg_u0 & 0x0fu);
+    const half4 wu0_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][1], sg_u0 >> 4u);
+    const half4 wg1_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][0], sg_g1 & 0x0fu);
+    const half4 wg1_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][1], sg_g1 >> 4u);
+    const half4 wu1_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][0], sg_u1 & 0x0fu);
+    const half4 wu1_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][1], sg_u1 >> 4u);
+
 #pragma unroll
-      for (int t = 0; t < kCnt; ++t) {
-        device const float* xb = x_ptr[t] + off;
-        const float4 x0 = *((device const float4*)xb);
-        const float4 x1 = *((device const float4*)(xb + 4));
-        ag0[t] = fma(dg0, metal_dot_h4lut_f32(wg0_a, wg0_b, x0, x1), ag0[t]);
-        au0[t] = fma(du0, metal_dot_h4lut_f32(wu0_a, wu0_b, x0, x1), au0[t]);
-      }
-    }
-    {
-      const float dg1 = f16_to_f32(ushort(dp1 & 0xffffu)) * 0.25f * (0.5f + float(gu1.y >> 28u));
-      const float du1 = f16_to_f32(ushort(dp1 >> 16u))    * 0.25f * (0.5f + float(gu1.w >> 28u));
-      const uint ig1 = (gu1.x >> sh8) & 0xffu;
-      const uint iu1 = (gu1.z >> sh8) & 0xffu;
-      const uint sg_g1 = dev_iq2xs_sign8(gu1.y >> sh7);
-      const uint sg_u1 = dev_iq2xs_sign8(gu1.w >> sh7);
-      const half4 wg1_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][0], sg_g1 & 0x0fu);
-      const half4 wg1_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][1], sg_g1 >> 4u);
-      const half4 wu1_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][0], sg_u1 & 0x0fu);
-      const half4 wu1_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][1], sg_u1 >> 4u);
-#pragma unroll
-      for (int t = 0; t < kCnt; ++t) {
-        device const float* xb = x_ptr[t] + off;
-        const float4 x0 = *((device const float4*)xb);
-        const float4 x1 = *((device const float4*)(xb + 4));
-        ag1[t] = fma(dg1, metal_dot_h4lut_f32(wg1_a, wg1_b, x0, x1), ag1[t]);
-        au1[t] = fma(du1, metal_dot_h4lut_f32(wu1_a, wu1_b, x0, x1), au1[t]);
-      }
+    for (int t = 0; t < kCnt; ++t) {
+      device const float* xb = x_ptr[t] + off;
+      const float4 x0 = *((device const float4*)xb);
+      const float4 x1 = *((device const float4*)(xb + 4));
+      ag0[t] = fma(dg0, metal_dot_h4lut_f32(wg0_a, wg0_b, x0, x1), ag0[t]);
+      au0[t] = fma(du0, metal_dot_h4lut_f32(wu0_a, wu0_b, x0, x1), au0[t]);
+      ag1[t] = fma(dg1, metal_dot_h4lut_f32(wg1_a, wg1_b, x0, x1), ag1[t]);
+      au1[t] = fma(du1, metal_dot_h4lut_f32(wu1_a, wu1_b, x0, x1), au1[t]);
     }
   }
 
@@ -1885,30 +1877,20 @@ inline void metal_moe_w2_soa_chunk_km(
     const uint2 d4    = d_ptr[b];
     const int col = (b << 8) + int(lane << 3u);
 
-    // Split rows 0..1 vs rows 2..3 to halve live weight registers in mc4/mc8!
-    {
-      half4 w0a, w0b, w1a, w1b;
-      const float db0 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu, qh_shift, hi_sc, w0a, w0b);
-      const float db1 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, qh_shift, hi_sc, w1a, w1b);
+    half4 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b;
+    const float db0 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu, qh_shift, hi_sc, w0a, w0b);
+    const float db1 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, qh_shift, hi_sc, w1a, w1b);
+    const float db2 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu, qh_shift, hi_sc, w2a, w2b);
+    const float db3 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, qh_shift, hi_sc, w3a, w3b);
+
 #pragma unroll
-      for (int t = 0; t < kCnt; ++t) {
-        float4 x0, x1;
-        metal_moe_load_x_f4x2(m_ptr[t], col, a.logical_inter, x0, x1);
-        acc0[t] = fma(db0, metal_dot_h4lut_f32(w0a, w0b, x0, x1), acc0[t]);
-        acc1[t] = fma(db1, metal_dot_h4lut_f32(w1a, w1b, x0, x1), acc1[t]);
-      }
-    }
-    {
-      half4 w2a, w2b, w3a, w3b;
-      const float db2 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu, qh_shift, hi_sc, w2a, w2b);
-      const float db3 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, qh_shift, hi_sc, w3a, w3b);
-#pragma unroll
-      for (int t = 0; t < kCnt; ++t) {
-        float4 x0, x1;
-        metal_moe_load_x_f4x2(m_ptr[t], col, a.logical_inter, x0, x1);
-        acc2[t] = fma(db2, metal_dot_h4lut_f32(w2a, w2b, x0, x1), acc2[t]);
-        acc3[t] = fma(db3, metal_dot_h4lut_f32(w3a, w3b, x0, x1), acc3[t]);
-      }
+    for (int t = 0; t < kCnt; ++t) {
+      float4 x0, x1;
+      metal_moe_load_x_f4x2(m_ptr[t], col, a.logical_inter, x0, x1);
+      acc0[t] = fma(db0, metal_dot_h4lut_f32(w0a, w0b, x0, x1), acc0[t]);
+      acc1[t] = fma(db1, metal_dot_h4lut_f32(w1a, w1b, x0, x1), acc1[t]);
+      acc2[t] = fma(db2, metal_dot_h4lut_f32(w2a, w2b, x0, x1), acc2[t]);
+      acc3[t] = fma(db3, metal_dot_h4lut_f32(w3a, w3b, x0, x1), acc3[t]);
     }
   }
 

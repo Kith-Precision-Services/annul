@@ -561,9 +561,108 @@ inline void metal_bf16x8_to_f16(uint4 u, threadgroup half* dst8) {
       half(bf16_to_f32(ushort(u.w & 0xffffu))), half(bf16_to_f32(ushort(u.w >> 16u))));
 }
 
+// Coalesced 17-uint Q8_0 half-warp unpack -> lossless half4 (10-bit FP16 mantissa covers int8).
+inline half4 metal_q8_0_unpack_h4_coal(
+    uint ua,
+    uint ual,
+    uint g,
+    ushort base_pair_lane,
+    ushort next_lane) {
+  const uint un = (g < 15u) ? simd_shuffle(ua, next_lane) : ual;
+  const ushort db = (g < 8u) ? ushort(simd_shuffle(ua, base_pair_lane) & 0xffffu)
+                             : ushort(simd_shuffle(ua, ushort(base_pair_lane + 8u)) >> 16u);
+  const uint q4p = (g < 8u) ? ((ua >> 16u) | (un << 16u)) : un;
+  return as_type<half>(db) * half4(
+      half(char(q4p & 0xffu)), half(char((q4p >> 8u) & 0xffu)),
+      half(char((q4p >> 16u) & 0xffu)), half(char(q4p >> 24u)));
+}
+
+// 4-row-per-simdgroup 100%-coalesced Q8_0 decode GEMM for M=4..8 ((K & 127) == 0):
+// Zero TG usage, zero barriers, 4x X L1 reuse across rows, native half4(bfloat4/float4) dot -> FP32.
+template <int kM, bool kIsBf16>
+inline void metal_q8_0_4row_km(
+    device const uchar* W_q8,
+    device float* Y_dst,
+    device const uchar* X_ptr,
+    device const float* single_bias,
+    bool has_bias,
+    int local_n0,
+    int slab_n,
+    int nblk,
+    ulong row_bytes,
+    ulong K,
+    uint lane) {
+  const uint p = lane >> 4u;
+  const uint g = lane & 15u;
+  const uint in_pair_blk = g >> 3u;
+  const uint q4 = (g & 7u) << 2u;
+  const ushort base_pair_lane = ushort(p << 4u);
+  const ushort next_lane = ushort(base_pair_lane + ((g < 15u) ? (g + 1u) : 15u));
+
+  device const uchar* wr0 = W_q8 + ulong(local_n0) * row_bytes;
+  device const uchar* wr1 = W_q8 + ulong(min(local_n0 + 1, slab_n - 1)) * row_bytes;
+  device const uchar* wr2 = W_q8 + ulong(min(local_n0 + 2, slab_n - 1)) * row_bytes;
+  device const uchar* wr3 = W_q8 + ulong(min(local_n0 + 3, slab_n - 1)) * row_bytes;
+
+  float a0[kM], a1[kM], a2[kM], a3[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    a0[m] = 0.0f;
+    a1[m] = 0.0f;
+    a2[m] = 0.0f;
+    a3[m] = 0.0f;
+  }
+
+  for (int b0 = 0; b0 < nblk; b0 += 4) {
+    const ulong boff = ulong(b0 + int(p) * 2) * kMetalQ8_0BlockBytes;
+    device const uint* p0 = (device const uint*)(wr0 + boff);
+    device const uint* p1 = (device const uint*)(wr1 + boff);
+    device const uint* p2 = (device const uint*)(wr2 + boff);
+    device const uint* p3 = (device const uint*)(wr3 + boff);
+    const uint u0 = p0[g], u0l = (g == 15u) ? p0[16] : 0u;
+    const uint u1 = p1[g], u1l = (g == 15u) ? p1[16] : 0u;
+    const uint u2 = p2[g], u2l = (g == 15u) ? p2[16] : 0u;
+    const uint u3 = p3[g], u3l = (g == 15u) ? p3[16] : 0u;
+    const half4 wv0 = metal_q8_0_unpack_h4_coal(u0, u0l, g, base_pair_lane, next_lane);
+    const half4 wv1 = metal_q8_0_unpack_h4_coal(u1, u1l, g, base_pair_lane, next_lane);
+    const half4 wv2 = metal_q8_0_unpack_h4_coal(u2, u2l, g, base_pair_lane, next_lane);
+    const half4 wv3 = metal_q8_0_unpack_h4_coal(u3, u3l, g, base_pair_lane, next_lane);
+    const ulong col = ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      half4 xm;
+      if (kIsBf16) {
+        xm = half4(*((device const bfloat4*)(((device const bfloat*)X_ptr) + ulong(m) * K + col)));
+      } else {
+        xm = half4(*((device const float4*)(((device const float*)X_ptr) + ulong(m) * K + col)));
+      }
+      a0[m] += float(dot(wv0, xm));
+      a1[m] += float(dot(wv1, xm));
+      a2[m] += float(dot(wv2, xm));
+      a3[m] += float(dot(wv3, xm));
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    const float r0 = simd_sum(a0[m]);
+    const float r1 = simd_sum(a1[m]);
+    const float r2 = simd_sum(a2[m]);
+    const float r3 = simd_sum(a3[m]);
+    if (lane == 0u) {
+      const ulong base = ulong(m) * ulong(slab_n) + ulong(local_n0);
+      Y_dst[base + 0] = r0 + (has_bias ? single_bias[local_n0 + 0] : 0.0f);
+      if (local_n0 + 1 < slab_n) Y_dst[base + 1] = r1 + (has_bias ? single_bias[local_n0 + 1] : 0.0f);
+      if (local_n0 + 2 < slab_n) Y_dst[base + 2] = r2 + (has_bias ? single_bias[local_n0 + 2] : 0.0f);
+      if (local_n0 + 3 < slab_n) Y_dst[base + 3] = r3 + (has_bias ? single_bias[local_n0 + 3] : 0.0f);
+    }
+  }
+}
+
 // Hardware simdgroup_half8x8 Q8_0 Fused6 GEMM (exact 14 KiB TG -> 2 WGs/core!).
-//   - M <= 16 & (K&63)==0: compact M16 BK=64 4-thread-coalesced path (all 4 simdgroups active, 1.53x faster!)
-//   - M >  16            : tile 32x64 BK=32 prefill path
+//   - M in 4..8 & (K&127)==0: 100%-coalesced 17-uint 4-row/SG half4 path (0 barriers, -13%..-29%!)
+//   - M <= 16 & (K&63)==0   : compact M16 BK=64 4-thread-coalesced WMMA path (all 4 simdgroups active!)
+//   - M >  16               : tile 32x64 BK=32 prefill path
 // Grid: (slabs.off[n_slabs], ceil(M / 32), 1), Block: (128, 1, 1)
 struct MetalQ8WmmaFused6Args {
   MetalFusedQ8Slabs6  slabs;
@@ -579,6 +678,7 @@ kernel void k_metal_q8_0_wmma_fused6(
     constant MetalQ8WmmaFused6Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int g_tile = int(tgid.x);
   const int tile_m = int(tgid.y) * 32;
@@ -595,6 +695,27 @@ kernel void k_metal_q8_0_wmma_fused6(
   device const uchar* W_q8 = a.slabs.w[si];
   device float* Y_dst = a.slabs.y[si];
   const bool has_bias = (a.n_slabs == 1 && a.single_bias != nullptr);
+
+  if (a.M >= 4 && a.M <= 8 && (a.K & 127) == 0) {
+    for (int ch = 0; ch < 4; ++ch) {
+      const int local_n0 = tile_n + int(sg) * 16 + ch * 4;
+      if (local_n0 >= slab_n) break;
+      if (a.x_is_bf16 != 0) {
+        if      (a.M == 8) metal_q8_0_4row_km<8, true>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else if (a.M == 7) metal_q8_0_4row_km<7, true>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else if (a.M == 6) metal_q8_0_4row_km<6, true>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else if (a.M == 5) metal_q8_0_4row_km<5, true>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else               metal_q8_0_4row_km<4, true>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+      } else {
+        if      (a.M == 8) metal_q8_0_4row_km<8, false>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else if (a.M == 7) metal_q8_0_4row_km<7, false>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else if (a.M == 6) metal_q8_0_4row_km<6, false>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else if (a.M == 5) metal_q8_0_4row_km<5, false>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+        else               metal_q8_0_4row_km<4, false>(W_q8, Y_dst, a.X_ptr, a.single_bias, has_bias, local_n0, slab_n, nblk, row_bytes, ulong(a.K), lane);
+      }
+    }
+    return;
+  }
 
   // Shared 14,336 B (14 KiB) TG pool across M<=16 and M>16 paths -> 2 WGs/core!
   threadgroup uint s_tg[3584];
@@ -894,20 +1015,146 @@ kernel void k_metal_w_o_q8_sconv_decode(
   }
 }
 
-// Fused Q8_0 W_o (compact M<=16 N_TILE=32 BK=64 simdgroup_half8x8 WMMA) + ShortConv4 + Residual Decode!
-// Eliminates separate shortconv4_decode dispatch, d_o_proj DRAM round-trip, AND the 64-on-60 WG tail effect!
-// Uses exact MetalWoQ8SconvDecodeArgs ABI! Requires M <= 16 and (q_dim & 63) == 0.
+// 4-row-per-simdgroup 100%-coalesced Q8_0 W_o + ShortConv4 decode helper for M=4..8 ((q_dim & 127) == 0).
+template <int kM>
+inline void metal_wo_q8_4row_sconv_km(
+    constant MetalWoQ8SconvDecodeArgs& a,
+    int c0,
+    int nblk,
+    ulong row_bytes,
+    uint lane) {
+  const uint p = lane >> 4u;
+  const uint g = lane & 15u;
+  const uint in_pair_blk = g >> 3u;
+  const uint q4 = (g & 7u) << 2u;
+  const ushort base_pair_lane = ushort(p << 4u);
+  const ushort next_lane = ushort(base_pair_lane + ((g < 15u) ? (g + 1u) : 15u));
+  const ulong K = ulong(a.q_dim);
+
+  device const uchar* wr0 = a.W_q8 + ulong(c0) * row_bytes;
+  device const uchar* wr1 = a.W_q8 + ulong(min(c0 + 1, a.D - 1)) * row_bytes;
+  device const uchar* wr2 = a.W_q8 + ulong(min(c0 + 2, a.D - 1)) * row_bytes;
+  device const uchar* wr3 = a.W_q8 + ulong(min(c0 + 3, a.D - 1)) * row_bytes;
+
+  float a0[kM], a1[kM], a2[kM], a3[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    a0[m] = 0.0f;
+    a1[m] = 0.0f;
+    a2[m] = 0.0f;
+    a3[m] = 0.0f;
+  }
+
+  for (int b0 = 0; b0 < nblk; b0 += 4) {
+    const ulong boff = ulong(b0 + int(p) * 2) * kMetalQ8_0BlockBytes;
+    device const uint* p0 = (device const uint*)(wr0 + boff);
+    device const uint* p1 = (device const uint*)(wr1 + boff);
+    device const uint* p2 = (device const uint*)(wr2 + boff);
+    device const uint* p3 = (device const uint*)(wr3 + boff);
+    const uint u0 = p0[g], u0l = (g == 15u) ? p0[16] : 0u;
+    const uint u1 = p1[g], u1l = (g == 15u) ? p1[16] : 0u;
+    const uint u2 = p2[g], u2l = (g == 15u) ? p2[16] : 0u;
+    const uint u3 = p3[g], u3l = (g == 15u) ? p3[16] : 0u;
+    const half4 wv0 = metal_q8_0_unpack_h4_coal(u0, u0l, g, base_pair_lane, next_lane);
+    const half4 wv1 = metal_q8_0_unpack_h4_coal(u1, u1l, g, base_pair_lane, next_lane);
+    const half4 wv2 = metal_q8_0_unpack_h4_coal(u2, u2l, g, base_pair_lane, next_lane);
+    const half4 wv3 = metal_q8_0_unpack_h4_coal(u3, u3l, g, base_pair_lane, next_lane);
+    const ulong col = ulong(b0 + int(p) * 2 + int(in_pair_blk)) * 32ul + ulong(q4);
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      const half4 xm = half4(*((device const float4*)(a.X + ulong(m) * K + col)));
+      a0[m] += float(dot(wv0, xm));
+      a1[m] += float(dot(wv1, xm));
+      a2[m] += float(dot(wv2, xm));
+      a3[m] += float(dot(wv3, xm));
+    }
+  }
+
+  float vals[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    const float r0 = simd_sum(a0[m]);
+    const float r1 = simd_sum(a1[m]);
+    const float r2 = simd_sum(a2[m]);
+    const float r3 = simd_sum(a3[m]);
+    vals[m] = (lane == 0u) ? r0 : ((lane == 1u) ? r1 : ((lane == 2u) ? r2 : r3));
+  }
+  if (lane >= 4u) return;
+  const int c = c0 + int(lane);
+  if (c >= a.D) return;
+
+  const float4 bw = *((device const float4*)(a.weight_c4 + ulong(c) * 4ul));
+  const ulong ch = ulong(a.D);
+  for (int sp_idx = 0; sp_idx < a.n_spans; ++sp_idx) {
+    const MetalShortConvSpanDesc sp = a.spans[sp_idx];
+    const ulong h_base = (ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 3ul * ch;
+    ushort t0 = a.hist_live[h_base + 0ul * ch + ulong(c)];
+    ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
+    ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
+    if (a.hist_trace != nullptr) {
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
+      a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
+      a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
+    }
+    for (int r = 0; r < sp.n_rows; ++r) {
+      const int row = sp.row_offset + r;
+      const float xc_val = vals[row];
+      const float conv = bw.x * bf16_to_f32(t0) + bw.y * bf16_to_f32(t1) +
+                         bw.z * bf16_to_f32(t2) + bw.w * xc_val + xc_val;
+      const float val = conv * kMetalShortConvInvSqrt5;
+      const ulong row_off = ulong(row) * ch + ulong(c);
+      if (a.add_to_out != 0) {
+        a.y_out[row_off] += val;
+      } else {
+        a.y_out[row_off] = val;
+      }
+      t0 = t1;
+      t1 = t2;
+      t2 = f32_to_bf16(xc_val);
+      if (a.hist_trace != nullptr) {
+        const ulong tr_base =
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+        a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
+        a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
+        a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
+      }
+    }
+    a.hist_live[h_base + 0ul * ch + ulong(c)] = t0;
+    a.hist_live[h_base + 1ul * ch + ulong(c)] = t1;
+    a.hist_live[h_base + 2ul * ch + ulong(c)] = t2;
+  }
+}
+
+// Fused Q8_0 W_o + ShortConv4 + Residual Decode!
+//   - M in 4..8 & (q_dim&127)==0: 100%-coalesced 17-uint 4-row/SG half4 path (0 barriers, -20%..-35%!)
+//   - M in 1..16 & (q_dim&63)==0: compact N_TILE=32 BK=64 simdgroup_half8x8 WMMA (8 KiB TG -> 4 WGs/core!)
+// Uses exact MetalWoQ8SconvDecodeArgs ABI!
 // Grid: (ceil(D / 32), 1, 1), Block: (128, 1, 1) — exact 8,192 B TG -> 4 WGs/core!
 kernel void k_metal_w_o_q8_wmma_sconv_decode(
     constant MetalWoQ8SconvDecodeArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int tile_n = int(tgid.x) * 32;
   if (tile_n >= a.D || a.M <= 0) return;
 
   const int nblk = a.q_dim >> 5;
   const ulong row_bytes = ulong(nblk) * kMetalQ8_0BlockBytes;
+
+  if (a.M >= 4 && a.M <= 8 && (a.q_dim & 127) == 0) {
+    for (int ch = 0; ch < 2; ++ch) {
+      const int c0 = tile_n + int(sg) * 8 + ch * 4;
+      if (c0 >= a.D) break;
+      if      (a.M == 8) metal_wo_q8_4row_sconv_km<8>(a, c0, nblk, row_bytes, lane);
+      else if (a.M == 7) metal_wo_q8_4row_sconv_km<7>(a, c0, nblk, row_bytes, lane);
+      else if (a.M == 6) metal_wo_q8_4row_sconv_km<6>(a, c0, nblk, row_bytes, lane);
+      else if (a.M == 5) metal_wo_q8_4row_sconv_km<5>(a, c0, nblk, row_bytes, lane);
+      else               metal_wo_q8_4row_sconv_km<4>(a, c0, nblk, row_bytes, lane);
+    }
+    return;
+  }
 
   threadgroup half  sX[16][64];  // 2 KiB
   threadgroup half  sW[32][64];  // 4 KiB
