@@ -103,6 +103,61 @@ inline half4 attn_unpack_tq8_4(device const uchar* pool, ulong head_idx, int lan
 }
 
 template <int kKvBits>
+inline half4 attn_load_kv_half4(
+    device const ushort* pool_u16,
+    device const uchar*  pool_u8,
+    ulong                head_idx,
+    int                  d4,
+    int                  lane) {
+  if (kKvBits == 16) return attn_load_f16_4(pool_u16, head_idx, d4);
+  if (kKvBits == 8) return attn_unpack_tq8_4(pool_u8, head_idx, lane);
+  return attn_unpack_tq4_4(pool_u8, head_idx, lane);
+}
+
+inline float attn_dot4_f32_h4(float4 q, half4 k) {
+  return fma(q.x, float(k.x), fma(q.y, float(k.y), fma(q.z, float(k.z), q.w * float(k.w))));
+}
+
+template <int kKvBits>
+inline void attn_online_step4_kv(
+    float s0,
+    float s1,
+    float s2,
+    float s3,
+    half4 v0,
+    half4 v1,
+    half4 v2,
+    half4 v3,
+    float sv0,
+    float sv1,
+    float sv2,
+    float sv3,
+    thread float&  m_cur,
+    thread float&  l_cur,
+    thread float4& o_reg) {
+  const float bmax = max(max(s0, s1), max(s2, s3));
+  const float m_new = (l_cur > 0.0f) ? max(m_cur, bmax) : bmax;
+  const float eo = (l_cur > 0.0f) ? exp2(m_cur - m_new) : 0.0f;
+  const float w0 = exp2(s0 - m_new);
+  const float w1 = exp2(s1 - m_new);
+  const float w2 = exp2(s2 - m_new);
+  const float w3 = exp2(s3 - m_new);
+  l_cur = fma(l_cur, eo, (w0 + w1) + (w2 + w3));
+  m_cur = m_new;
+  if (kKvBits == 16) {
+    o_reg = fma(o_reg, float4(eo),
+                fma(float4(w0), float4(v0),
+                    fma(float4(w1), float4(v1),
+                        fma(float4(w2), float4(v2), float4(w3) * float4(v3)))));
+  } else {
+    o_reg = fma(o_reg, float4(eo),
+                fma(float4(w0 * sv0), float4(v0),
+                    fma(float4(w1 * sv1), float4(v1),
+                        fma(float4(w2 * sv2), float4(v2), float4(w3 * sv3) * float4(v3)))));
+  }
+}
+
+template <int kKvBits>
 inline void attn_load_kv_token(
     device const ushort* pool_k_u16,
     device const ushort* pool_v_u16,
@@ -449,7 +504,39 @@ inline void attn_decode_gqa_1row(
         (ulong(phys) * ulong(page_tokens) + ulong(w_lo)) * ulong(n_kv_heads) + ulong(kv_h);
 
     if (far_page) {
-      for (int within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
+      int within = w_lo;
+      for (; within + 3 < w_hi; within += 4, head_idx += 4ul * head_stride) {
+        const ulong i0 = head_idx;
+        const ulong i1 = head_idx + head_stride;
+        const ulong i2 = head_idx + 2ul * head_stride;
+        const ulong i3 = head_idx + 3ul * head_stride;
+        const half4 k0 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i0, d4, int(lane));
+        const half4 k1 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i1, d4, int(lane));
+        const half4 k2 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i2, d4, int(lane));
+        const half4 k3 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i3, d4, int(lane));
+        const float d0 = attn_dot4_f32_h4(q0, k0);
+        const float d1 = attn_dot4_f32_h4(q0, k1);
+        const float d2 = attn_dot4_f32_h4(q0, k2);
+        const float d3 = attn_dot4_f32_h4(q0, k3);
+        const half4 v0 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i0, d4, int(lane));
+        const half4 v1 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i1, d4, int(lane));
+        const half4 v2 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i2, d4, int(lane));
+        const half4 v3 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i3, d4, int(lane));
+        const float sk0 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i0]) * scale_log2e);
+        const float sk1 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i1]) * scale_log2e);
+        const float sk2 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i2]) * scale_log2e);
+        const float sk3 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i3]) * scale_log2e);
+        const float s0 = fma(simd_sum(d0), sk0, rb_far0);
+        const float s1 = fma(simd_sum(d1), sk1, rb_far0);
+        const float s2 = fma(simd_sum(d2), sk2, rb_far0);
+        const float s3 = fma(simd_sum(d3), sk3, rb_far0);
+        const float sv0 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i0]);
+        const float sv1 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i1]);
+        const float sv2 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i2]);
+        const float sv3 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i3]);
+        attn_online_step4_kv<kKvBits>(s0, s1, s2, s3, v0, v1, v2, v3, sv0, sv1, sv2, sv3, m0, l0, o0);
+      }
+      for (; within < w_hi; ++within, head_idx += head_stride) {
         float4 kf; half4 vh; float sc_k, sc_v;
         attn_load_kv_token<kKvBits>(
             pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
@@ -469,7 +556,39 @@ inline void attn_decode_gqa_1row(
             rb_lane = rel_bias_preproj[rb_base0 + ulong(min(dist, rel_extent - 1))] * kAttnLog2E;
           }
         }
-        for (int t = 0; t < nt; ++t, head_idx += head_stride) {
+        int t = 0;
+        for (; t + 3 < nt; t += 4, head_idx += 4ul * head_stride) {
+          const ulong i0 = head_idx;
+          const ulong i1 = head_idx + head_stride;
+          const ulong i2 = head_idx + 2ul * head_stride;
+          const ulong i3 = head_idx + 3ul * head_stride;
+          const half4 k0 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i0, d4, int(lane));
+          const half4 k1 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i1, d4, int(lane));
+          const half4 k2 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i2, d4, int(lane));
+          const half4 k3 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i3, d4, int(lane));
+          const float d0 = attn_dot4_f32_h4(q0, k0);
+          const float d1 = attn_dot4_f32_h4(q0, k1);
+          const float d2 = attn_dot4_f32_h4(q0, k2);
+          const float d3 = attn_dot4_f32_h4(q0, k3);
+          const half4 v0 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i0, d4, int(lane));
+          const half4 v1 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i1, d4, int(lane));
+          const half4 v2 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i2, d4, int(lane));
+          const half4 v3 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i3, d4, int(lane));
+          const float sk0 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i0]) * scale_log2e);
+          const float sk1 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i1]) * scale_log2e);
+          const float sk2 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i2]) * scale_log2e);
+          const float sk3 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i3]) * scale_log2e);
+          const float s0 = fma(simd_sum(d0), sk0, simd_shuffle(rb_lane, ushort(t + 0)));
+          const float s1 = fma(simd_sum(d1), sk1, simd_shuffle(rb_lane, ushort(t + 1)));
+          const float s2 = fma(simd_sum(d2), sk2, simd_shuffle(rb_lane, ushort(t + 2)));
+          const float s3 = fma(simd_sum(d3), sk3, simd_shuffle(rb_lane, ushort(t + 3)));
+          const float sv0 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i0]);
+          const float sv1 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i1]);
+          const float sv2 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i2]);
+          const float sv3 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i3]);
+          attn_online_step4_kv<kKvBits>(s0, s1, s2, s3, v0, v1, v2, v3, sv0, sv1, sv2, sv3, m0, l0, o0);
+        }
+        for (; t < nt; ++t, head_idx += head_stride) {
           float4 kf; half4 vh; float sc_k, sc_v;
           attn_load_kv_token<kKvBits>(
               pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
@@ -671,7 +790,58 @@ inline void attn_decode_gqa_multi(
           (ulong(phys) * ulong(page_tokens) + ulong(w_lo)) * ulong(n_kv_heads) + ulong(kv_h);
 
       if (far_unmasked_page) {
-        for (int within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
+        int within = w_lo;
+        for (; within + 3 < w_hi; within += 4, head_idx += 4ul * head_stride) {
+          const ulong i0 = head_idx;
+          const ulong i1 = head_idx + head_stride;
+          const ulong i2 = head_idx + 2ul * head_stride;
+          const ulong i3 = head_idx + 3ul * head_stride;
+          const half4 k0 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i0, d4, int(lane));
+          const half4 k1 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i1, d4, int(lane));
+          const half4 k2 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i2, d4, int(lane));
+          const half4 k3 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i3, d4, int(lane));
+          const float sk0 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i0]) * scale_log2e);
+          const float sk1 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i1]) * scale_log2e);
+          const float sk2 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i2]) * scale_log2e);
+          const float sk3 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i3]) * scale_log2e);
+          const half4 v0 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i0, d4, int(lane));
+          const half4 v1 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i1, d4, int(lane));
+          const half4 v2 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i2, d4, int(lane));
+          const half4 v3 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i3, d4, int(lane));
+          const float sv0 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i0]);
+          const float sv1 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i1]);
+          const float sv2 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i2]);
+          const float sv3 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i3]);
+          attn_online_step4_kv<kKvBits>(
+              fma(simd_sum(attn_dot4_f32_h4(q0, k0)), sk0, rb_far0),
+              fma(simd_sum(attn_dot4_f32_h4(q0, k1)), sk1, rb_far0),
+              fma(simd_sum(attn_dot4_f32_h4(q0, k2)), sk2, rb_far0),
+              fma(simd_sum(attn_dot4_f32_h4(q0, k3)), sk3, rb_far0),
+              v0, v1, v2, v3, sv0, sv1, sv2, sv3, m0, l0, o0);
+          attn_online_step4_kv<kKvBits>(
+              fma(simd_sum(attn_dot4_f32_h4(q1, k0)), sk0, rb_far1),
+              fma(simd_sum(attn_dot4_f32_h4(q1, k1)), sk1, rb_far1),
+              fma(simd_sum(attn_dot4_f32_h4(q1, k2)), sk2, rb_far1),
+              fma(simd_sum(attn_dot4_f32_h4(q1, k3)), sk3, rb_far1),
+              v0, v1, v2, v3, sv0, sv1, sv2, sv3, m1, l1, o1);
+          if (n_r >= 3) {
+            attn_online_step4_kv<kKvBits>(
+                fma(simd_sum(attn_dot4_f32_h4(q2, k0)), sk0, rb_far2),
+                fma(simd_sum(attn_dot4_f32_h4(q2, k1)), sk1, rb_far2),
+                fma(simd_sum(attn_dot4_f32_h4(q2, k2)), sk2, rb_far2),
+                fma(simd_sum(attn_dot4_f32_h4(q2, k3)), sk3, rb_far2),
+                v0, v1, v2, v3, sv0, sv1, sv2, sv3, m2, l2, o2);
+          }
+          if (n_r >= 4) {
+            attn_online_step4_kv<kKvBits>(
+                fma(simd_sum(attn_dot4_f32_h4(q3, k0)), sk0, rb_far3),
+                fma(simd_sum(attn_dot4_f32_h4(q3, k1)), sk1, rb_far3),
+                fma(simd_sum(attn_dot4_f32_h4(q3, k2)), sk2, rb_far3),
+                fma(simd_sum(attn_dot4_f32_h4(q3, k3)), sk3, rb_far3),
+                v0, v1, v2, v3, sv0, sv1, sv2, sv3, m3, l3, o3);
+          }
+        }
+        for (; within < w_hi; ++within, head_idx += head_stride) {
           float4 kf; half4 vh; float sc_k, sc_v;
           attn_load_kv_token<kKvBits>(
               pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
@@ -721,7 +891,58 @@ inline void attn_decode_gqa_multi(
               }
             }
           }
-          for (int t = 0; t < nt; ++t, head_idx += head_stride) {
+          int t = 0;
+          for (; t + 3 < nt; t += 4, head_idx += 4ul * head_stride) {
+            const ulong i0 = head_idx;
+            const ulong i1 = head_idx + head_stride;
+            const ulong i2 = head_idx + 2ul * head_stride;
+            const ulong i3 = head_idx + 3ul * head_stride;
+            const half4 k0 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i0, d4, int(lane));
+            const half4 k1 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i1, d4, int(lane));
+            const half4 k2 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i2, d4, int(lane));
+            const half4 k3 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i3, d4, int(lane));
+            const float sk0 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i0]) * scale_log2e);
+            const float sk1 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i1]) * scale_log2e);
+            const float sk2 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i2]) * scale_log2e);
+            const float sk3 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i3]) * scale_log2e);
+            const half4 v0 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i0, d4, int(lane));
+            const half4 v1 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i1, d4, int(lane));
+            const half4 v2 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i2, d4, int(lane));
+            const half4 v3 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i3, d4, int(lane));
+            const float sv0 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i0]);
+            const float sv1 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i1]);
+            const float sv2 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i2]);
+            const float sv3 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i3]);
+            attn_online_step4_kv<kKvBits>(
+                fma(simd_sum(attn_dot4_f32_h4(q0, k0)), sk0, simd_shuffle(rbl0, ushort(t + 0))),
+                fma(simd_sum(attn_dot4_f32_h4(q0, k1)), sk1, simd_shuffle(rbl0, ushort(t + 1))),
+                fma(simd_sum(attn_dot4_f32_h4(q0, k2)), sk2, simd_shuffle(rbl0, ushort(t + 2))),
+                fma(simd_sum(attn_dot4_f32_h4(q0, k3)), sk3, simd_shuffle(rbl0, ushort(t + 3))),
+                v0, v1, v2, v3, sv0, sv1, sv2, sv3, m0, l0, o0);
+            attn_online_step4_kv<kKvBits>(
+                fma(simd_sum(attn_dot4_f32_h4(q1, k0)), sk0, simd_shuffle(rbl1, ushort(t + 0))),
+                fma(simd_sum(attn_dot4_f32_h4(q1, k1)), sk1, simd_shuffle(rbl1, ushort(t + 1))),
+                fma(simd_sum(attn_dot4_f32_h4(q1, k2)), sk2, simd_shuffle(rbl1, ushort(t + 2))),
+                fma(simd_sum(attn_dot4_f32_h4(q1, k3)), sk3, simd_shuffle(rbl1, ushort(t + 3))),
+                v0, v1, v2, v3, sv0, sv1, sv2, sv3, m1, l1, o1);
+            if (n_r >= 3) {
+              attn_online_step4_kv<kKvBits>(
+                  fma(simd_sum(attn_dot4_f32_h4(q2, k0)), sk0, simd_shuffle(rbl2, ushort(t + 0))),
+                  fma(simd_sum(attn_dot4_f32_h4(q2, k1)), sk1, simd_shuffle(rbl2, ushort(t + 1))),
+                  fma(simd_sum(attn_dot4_f32_h4(q2, k2)), sk2, simd_shuffle(rbl2, ushort(t + 2))),
+                  fma(simd_sum(attn_dot4_f32_h4(q2, k3)), sk3, simd_shuffle(rbl2, ushort(t + 3))),
+                  v0, v1, v2, v3, sv0, sv1, sv2, sv3, m2, l2, o2);
+            }
+            if (n_r >= 4) {
+              attn_online_step4_kv<kKvBits>(
+                  fma(simd_sum(attn_dot4_f32_h4(q3, k0)), sk0, simd_shuffle(rbl3, ushort(t + 0))),
+                  fma(simd_sum(attn_dot4_f32_h4(q3, k1)), sk1, simd_shuffle(rbl3, ushort(t + 1))),
+                  fma(simd_sum(attn_dot4_f32_h4(q3, k2)), sk2, simd_shuffle(rbl3, ushort(t + 2))),
+                  fma(simd_sum(attn_dot4_f32_h4(q3, k3)), sk3, simd_shuffle(rbl3, ushort(t + 3))),
+                  v0, v1, v2, v3, sv0, sv1, sv2, sv3, m3, l3, o3);
+            }
+          }
+          for (; t < nt; ++t, head_idx += head_stride) {
             float4 kf; half4 vh; float sc_k, sc_v;
             attn_load_kv_token<kKvBits>(
                 pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
@@ -919,7 +1140,40 @@ inline void attn_decode_gqa_2row(
         (ulong(phys) * ulong(page_tokens) + ulong(w_lo)) * ulong(n_kv_heads) + ulong(kv_h);
 
     if (far_page) {
-      for (int within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
+      int within = w_lo;
+      for (; within + 3 < w_hi; within += 4, head_idx += 4ul * head_stride) {
+        const ulong i0 = head_idx;
+        const ulong i1 = head_idx + head_stride;
+        const ulong i2 = head_idx + 2ul * head_stride;
+        const ulong i3 = head_idx + 3ul * head_stride;
+        const half4 k0 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i0, d4, int(lane));
+        const half4 k1 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i1, d4, int(lane));
+        const half4 k2 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i2, d4, int(lane));
+        const half4 k3 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i3, d4, int(lane));
+        const float sk0 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i0]) * scale_log2e);
+        const float sk1 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i1]) * scale_log2e);
+        const float sk2 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i2]) * scale_log2e);
+        const float sk3 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i3]) * scale_log2e);
+        const float s00 = fma(simd_sum(attn_dot4_f32_h4(q0, k0)), sk0, rb_far0);
+        const float s01 = fma(simd_sum(attn_dot4_f32_h4(q0, k1)), sk1, rb_far0);
+        const float s02 = fma(simd_sum(attn_dot4_f32_h4(q0, k2)), sk2, rb_far0);
+        const float s03 = fma(simd_sum(attn_dot4_f32_h4(q0, k3)), sk3, rb_far0);
+        const float s10 = fma(simd_sum(attn_dot4_f32_h4(q1, k0)), sk0, rb_far1);
+        const float s11 = fma(simd_sum(attn_dot4_f32_h4(q1, k1)), sk1, rb_far1);
+        const float s12 = fma(simd_sum(attn_dot4_f32_h4(q1, k2)), sk2, rb_far1);
+        const float s13 = fma(simd_sum(attn_dot4_f32_h4(q1, k3)), sk3, rb_far1);
+        const half4 v0 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i0, d4, int(lane));
+        const half4 v1 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i1, d4, int(lane));
+        const half4 v2 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i2, d4, int(lane));
+        const half4 v3 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i3, d4, int(lane));
+        const float sv0 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i0]);
+        const float sv1 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i1]);
+        const float sv2 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i2]);
+        const float sv3 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i3]);
+        attn_online_step4_kv<kKvBits>(s00, s01, s02, s03, v0, v1, v2, v3, sv0, sv1, sv2, sv3, m0, l0, o0);
+        attn_online_step4_kv<kKvBits>(s10, s11, s12, s13, v0, v1, v2, v3, sv0, sv1, sv2, sv3, m1, l1, o1);
+      }
+      for (; within < w_hi; ++within, head_idx += head_stride) {
         float4 kf; half4 vh; float sc_k, sc_v;
         attn_load_kv_token<kKvBits>(
             pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
@@ -945,7 +1199,40 @@ inline void attn_decode_gqa_2row(
             rbl1 = rel_bias_preproj[rb_base1 + ulong(min(dist1, rel_extent - 1))] * kAttnLog2E;
           }
         }
-        for (int t = 0; t < nt; ++t, head_idx += head_stride) {
+        int t = 0;
+        for (; t + 3 < nt; t += 4, head_idx += 4ul * head_stride) {
+          const ulong i0 = head_idx;
+          const ulong i1 = head_idx + head_stride;
+          const ulong i2 = head_idx + 2ul * head_stride;
+          const ulong i3 = head_idx + 3ul * head_stride;
+          const half4 k0 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i0, d4, int(lane));
+          const half4 k1 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i1, d4, int(lane));
+          const half4 k2 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i2, d4, int(lane));
+          const half4 k3 = attn_load_kv_half4<kKvBits>(pool_k_u16, pool_k_u8, i3, d4, int(lane));
+          const float sk0 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i0]) * scale_log2e);
+          const float sk1 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i1]) * scale_log2e);
+          const float sk2 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i2]) * scale_log2e);
+          const float sk3 = (kKvBits == 16) ? scale_log2e : (f16_to_f32(scale_k[i3]) * scale_log2e);
+          const float s00 = fma(simd_sum(attn_dot4_f32_h4(q0, k0)), sk0, simd_shuffle(rbl0, ushort(t + 0)));
+          const float s01 = fma(simd_sum(attn_dot4_f32_h4(q0, k1)), sk1, simd_shuffle(rbl0, ushort(t + 1)));
+          const float s02 = fma(simd_sum(attn_dot4_f32_h4(q0, k2)), sk2, simd_shuffle(rbl0, ushort(t + 2)));
+          const float s03 = fma(simd_sum(attn_dot4_f32_h4(q0, k3)), sk3, simd_shuffle(rbl0, ushort(t + 3)));
+          const float s10 = fma(simd_sum(attn_dot4_f32_h4(q1, k0)), sk0, simd_shuffle(rbl1, ushort(t + 0)));
+          const float s11 = fma(simd_sum(attn_dot4_f32_h4(q1, k1)), sk1, simd_shuffle(rbl1, ushort(t + 1)));
+          const float s12 = fma(simd_sum(attn_dot4_f32_h4(q1, k2)), sk2, simd_shuffle(rbl1, ushort(t + 2)));
+          const float s13 = fma(simd_sum(attn_dot4_f32_h4(q1, k3)), sk3, simd_shuffle(rbl1, ushort(t + 3)));
+          const half4 v0 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i0, d4, int(lane));
+          const half4 v1 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i1, d4, int(lane));
+          const half4 v2 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i2, d4, int(lane));
+          const half4 v3 = attn_load_kv_half4<kKvBits>(pool_v_u16, pool_v_u8, i3, d4, int(lane));
+          const float sv0 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i0]);
+          const float sv1 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i1]);
+          const float sv2 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i2]);
+          const float sv3 = (kKvBits == 16) ? 1.0f : f16_to_f32(scale_v[i3]);
+          attn_online_step4_kv<kKvBits>(s00, s01, s02, s03, v0, v1, v2, v3, sv0, sv1, sv2, sv3, m0, l0, o0);
+          attn_online_step4_kv<kKvBits>(s10, s11, s12, s13, v0, v1, v2, v3, sv0, sv1, sv2, sv3, m1, l1, o1);
+        }
+        for (; t < nt; ++t, head_idx += head_stride) {
           float4 kf; half4 vh; float sc_k, sc_v;
           attn_load_kv_token<kKvBits>(
               pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
