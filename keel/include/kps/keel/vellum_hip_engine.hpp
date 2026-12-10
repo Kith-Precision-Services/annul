@@ -17316,7 +17316,7 @@ class VellumHipEngine final : public VellumHipBackend {
               d_sconv_pa_trace,
               nv, ve.visit_idx, M, D, q_dim, add_res);
         } else {
-          const uint32_t w_gx = static_cast<uint32_t>((D + 63) / 64);
+          const uint32_t w_gx = static_cast<uint32_t>((D + 31) / 32);
           VELLUM_GPU_LAUNCH(
               w_o_q8_wmma_sconv_decode, engine_hip_kernels::k_engine_w_o_q8_sconv_decode<1>,
               w_gx, 1, 1, 128, 1, 1,
@@ -17345,7 +17345,7 @@ class VellumHipEngine final : public VellumHipBackend {
               d_sconv_pa_trace,
               nv, ve.visit_idx, M, D, q_dim, add_res);
         } else {
-          const uint32_t w_gx = static_cast<uint32_t>((D + 63) / 64);
+          const uint32_t w_gx = static_cast<uint32_t>((D + 31) / 32);
           VELLUM_GPU_LAUNCH(
               w_o_bf16_wmma_sconv_decode, engine_hip_kernels::k_engine_w_o_sconv_decode<1>,
               w_gx, 1, 1, 128, 1, 1,
@@ -17677,8 +17677,13 @@ class VellumHipEngine final : public VellumHipBackend {
             D, layer_inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta,
             int32_t{1}, int32_t{1});
       } else if (dl.gu_soa) {
+        static const int32_t moe_w13_mc1_max_m = []() {
+          const char* v = std::getenv("ANNUL_METAL_MOE_MC1_MAX_M");
+          if (v != nullptr && v[0] != '\0') return std::atoi(v);
+          return 1;
+        }();
         const uint32_t w13_soa_gx = static_cast<uint32_t>((layer_inter + 7) / 8);
-        if (M == 1) {
+        if (M <= moe_w13_mc1_max_m) {
           VELLUM_GPU_LAUNCH(
               moe_w13_iq2xxs_soa_decode_mc1,
               inkwell_moe_soa::hip_kernels::k_inkwell_moe_w13_iq2xxs_soa_fdot2<1>,
@@ -17751,8 +17756,15 @@ class VellumHipEngine final : public VellumHipBackend {
             D, layer_inter, layer_stored_dn_inter,
             int32_t{1}, int32_t{1});
       } else if (dl.dn_soa) {
+        static const int32_t moe_w2_mc1_max_m = []() {
+          const char* v = std::getenv("ANNUL_METAL_MOE_W2_MC1_MAX_M");
+          if (v != nullptr && v[0] != '\0') return std::atoi(v);
+          const char* v_all = std::getenv("ANNUL_METAL_MOE_MC1_MAX_M");
+          if (v_all != nullptr && v_all[0] != '\0') return std::atoi(v_all);
+          return 1;
+        }();
         const uint32_t w2_soa_gx = static_cast<uint32_t>((D + 15) / 16);
-        if (M == 1) {
+        if (M <= moe_w2_mc1_max_m) {
           VELLUM_GPU_LAUNCH(
               moe_w2_iq2s_soa_decode_mc1,
               inkwell_moe_soa::hip_kernels::k_inkwell_moe_w2_iq2s_soa_fdot2<1>,
