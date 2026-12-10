@@ -31,7 +31,7 @@ option(ANNUL_ENABLE_SANITIZERS "Build Annul Vellum targets with ASan + UBSan" OF
 
 set(ANNUL_HIP_ARCH "gfx1151" CACHE STRING "Target AMD GPU architecture for HIP builds")
 set(ANNUL_WIDE_HEADERS_DIR
-    "${ANNUL_REPO_ROOT}/kpsserve/include/kps/serve/wide"
+    "${ANNUL_REPO_ROOT}/serve/include/kps/serve/wide"
     CACHE PATH "Directory containing promoted Annul wide IPC/session headers")
 
 find_package(Threads REQUIRED)
@@ -95,20 +95,20 @@ endif()
 # ---------------------------------------------------------------------------
 # 2. Native Serve HTTP Edge + Optional OpenSSL 3.0+ Cache Auth
 # ---------------------------------------------------------------------------
-if(NOT TARGET annul_serve_vellum_http AND EXISTS "${ANNUL_REPO_ROOT}/kpsserve/src/http_edge.cpp")
-  set(_annul_http_srcs "${ANNUL_REPO_ROOT}/kpsserve/src/http_edge.cpp")
+if(NOT TARGET annul_serve_vellum_http AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/http_edge.cpp")
+  set(_annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/http_edge.cpp")
   foreach(_extra_src serve_slots.cpp edge_workers.cpp batch_pack.cpp)
-    if(EXISTS "${ANNUL_REPO_ROOT}/kpsserve/src/${_extra_src}")
-      list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/kpsserve/src/${_extra_src}")
+    if(EXISTS "${ANNUL_REPO_ROOT}/serve/src/${_extra_src}")
+      list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/${_extra_src}")
     endif()
   endforeach()
-  if(ANNUL_ENABLE_CACHE_AUTH AND EXISTS "${ANNUL_REPO_ROOT}/kpsserve/src/vellum_hop_identity.cpp")
-    list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/kpsserve/src/vellum_hop_identity.cpp")
+  if(ANNUL_ENABLE_CACHE_AUTH AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
+    list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
   endif()
   add_library(annul_serve_vellum_http STATIC ${_annul_http_srcs})
   target_include_directories(annul_serve_vellum_http
     PUBLIC
-      "${ANNUL_REPO_ROOT}/kpsserve/include"
+      "${ANNUL_REPO_ROOT}/serve/include"
       "${ANNUL_REPO_ROOT}/keel/include")
   target_link_libraries(annul_serve_vellum_http
     PUBLIC annul_keel_vellum Threads::Threads)
@@ -124,23 +124,23 @@ endif()
 # ---------------------------------------------------------------------------
 if(ANNUL_BUILD_VELLUM_PEER
    AND NOT TARGET annul_vellum_peer
-   AND EXISTS "${ANNUL_REPO_ROOT}/kpsserve/src/annul_vellum_peer.cpp"
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_peer.cpp"
    AND EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.hpp")
-  set(_annul_peer_srcs "${ANNUL_REPO_ROOT}/kpsserve/src/annul_vellum_peer.cpp")
+  set(_annul_peer_srcs "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_peer.cpp")
   if(EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
     list(APPEND _annul_peer_srcs "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
   endif()
   add_executable(annul_vellum_peer ${_annul_peer_srcs})
   target_include_directories(annul_vellum_peer
     PRIVATE
-      "${ANNUL_REPO_ROOT}/kpsserve/include"
+      "${ANNUL_REPO_ROOT}/serve/include"
       "${ANNUL_WIDE_HEADERS_DIR}")
   target_link_libraries(annul_vellum_peer
     PRIVATE
       annul_keel_vellum
       Threads::Threads
       PCRE2::8BIT)
-  if(TARGET annul_serve_vellum_http)
+  if(TARGET annul_serve_vellum_http AND EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
     target_link_libraries(annul_vellum_peer PRIVATE annul_serve_vellum_http)
     target_compile_definitions(annul_vellum_peer PRIVATE ANNUL_WIDE_HTTP_LAB=1)
   endif()
@@ -156,11 +156,11 @@ endif()
 # ---------------------------------------------------------------------------
 if(ANNUL_BUILD_VELLUM_EXECUTOR
    AND NOT TARGET annul_vellum_executor
-   AND EXISTS "${ANNUL_REPO_ROOT}/kpsserve/src/annul_vellum_executor.cpp")
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_executor.cpp")
   add_executable(annul_vellum_executor
-    "${ANNUL_REPO_ROOT}/kpsserve/src/annul_vellum_executor.cpp")
+    "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_executor.cpp")
   target_include_directories(annul_vellum_executor
-    PRIVATE "${ANNUL_REPO_ROOT}/kpsserve/include")
+    PRIVATE "${ANNUL_REPO_ROOT}/serve/include")
   if(EXISTS "${ANNUL_WIDE_HEADERS_DIR}")
     target_include_directories(annul_vellum_executor PRIVATE "${ANNUL_WIDE_HEADERS_DIR}")
   endif()
@@ -185,12 +185,12 @@ endif()
 if(ANNUL_BUILD_HEARTH_SERVE
    AND NOT TARGET annul_hearth_serve
    AND TARGET annul_serve_vellum_http
-   AND EXISTS "${ANNUL_REPO_ROOT}/kpsserve/src/annul_hearth_serve.cpp")
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_hearth_serve.cpp")
   add_executable(annul_hearth_serve
-    "${ANNUL_REPO_ROOT}/kpsserve/src/annul_hearth_serve.cpp")
+    "${ANNUL_REPO_ROOT}/serve/src/annul_hearth_serve.cpp")
   target_include_directories(annul_hearth_serve
     PRIVATE
-      "${ANNUL_REPO_ROOT}/kpsserve/include"
+      "${ANNUL_REPO_ROOT}/serve/include"
       "${ANNUL_REPO_ROOT}/keel/include")
   target_link_libraries(annul_hearth_serve
     PRIVATE
@@ -216,7 +216,7 @@ function(annul_add_vellum_test test_name src_rel)
   target_include_directories(${test_name}
     PRIVATE
       "${ANNUL_REPO_ROOT}/keel/include"
-      "${ANNUL_REPO_ROOT}/kpsserve/include")
+      "${ANNUL_REPO_ROOT}/serve/include")
   target_link_libraries(${test_name}
     PRIVATE annul_keel_vellum Threads::Threads)
   if(ARGN)
@@ -235,7 +235,7 @@ if(ANNUL_BUILD_TESTS)
 
   # Wave 1A: Deterministic Serve Vellum prompt renderer & O(N) streaming parser
   annul_add_vellum_test(annul_vellum_prompt_parser_test
-    "kpsserve/tests/vellum_prompt_parser_test.cpp")
+    "serve/tests/vellum_prompt_parser_test.cpp")
 
   # Wave 1B: Keel BPE v2 (Inkling2) + Inkling Tool FSM + Clean-Room Apache-2.0 Sampler
   annul_add_vellum_test(annul_tokenizer_inkling2_test
@@ -290,19 +290,19 @@ if(ANNUL_BUILD_TESTS)
     "keel/tests/hearth_aql_engine_test.cpp")
   if(TARGET annul_serve_vellum_http)
     annul_add_vellum_test(annul_hearth_server_test
-      "kpsserve/tests/hearth_server_test.cpp"
+      "serve/tests/hearth_server_test.cpp"
       annul_serve_vellum_http)
   endif()
 
   # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)
   if(EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.hpp")
-    if(EXISTS "${ANNUL_REPO_ROOT}/kpsserve/tests/annul_vellum_peer_smoke_test.cpp"
+    if(EXISTS "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_peer_smoke_test.cpp"
        AND NOT TARGET annul_vellum_peer_smoke_test)
       add_executable(annul_vellum_peer_smoke_test
-        "${ANNUL_REPO_ROOT}/kpsserve/tests/annul_vellum_peer_smoke_test.cpp")
+        "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_peer_smoke_test.cpp")
       target_include_directories(annul_vellum_peer_smoke_test
         PRIVATE
-          "${ANNUL_REPO_ROOT}/kpsserve/include"
+          "${ANNUL_REPO_ROOT}/serve/include"
           "${ANNUL_WIDE_HEADERS_DIR}")
       target_link_libraries(annul_vellum_peer_smoke_test
         PRIVATE annul_keel_vellum Threads::Threads)
@@ -312,13 +312,13 @@ if(ANNUL_BUILD_TESTS)
       endif()
       add_test(NAME annul_vellum_peer_smoke_test COMMAND annul_vellum_peer_smoke_test)
     endif()
-    if(EXISTS "${ANNUL_REPO_ROOT}/kpsserve/tests/annul_vellum_fullstack_test.cpp"
+    if(EXISTS "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_fullstack_test.cpp"
        AND NOT TARGET annul_vellum_fullstack_test)
       add_executable(annul_vellum_fullstack_test
-        "${ANNUL_REPO_ROOT}/kpsserve/tests/annul_vellum_fullstack_test.cpp")
+        "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_fullstack_test.cpp")
       target_include_directories(annul_vellum_fullstack_test
         PRIVATE
-          "${ANNUL_REPO_ROOT}/kpsserve/include"
+          "${ANNUL_REPO_ROOT}/serve/include"
           "${ANNUL_WIDE_HEADERS_DIR}")
       target_link_libraries(annul_vellum_fullstack_test
         PRIVATE annul_keel_vellum Threads::Threads)

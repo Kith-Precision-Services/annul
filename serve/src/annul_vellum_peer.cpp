@@ -574,7 +574,7 @@ inline MiniWideToolResult generate_turn(
                                          static_cast<uint32_t>(mp_n)};
               wire.unlock();
               const bool joined = ctx.multi_prefix_cohort->submit_coalesced(
-                  part, std::min(active_prefillers, 4u), std::min(ctx.max_lanes, 8u), 8192u,
+                  part, std::min(active_prefillers, 4u), std::min(ctx.max_lanes, 16u), 8192u,
                   ctx.tape_mutex,
                   [&](const std::vector<MultiPrefixSpan>& spans) {
                     const auto encoded = encode_multi_prefill(spans);

@@ -5,29 +5,54 @@
 inference and continuous-batching serving runtime by Kith Precision Services, verified live on
 **AMD Strix Halo (`gfx1151`, direct `/dev/kfd` Catalyst-AQL with zero ROCm/HIP/HSA host linkage)**,
 **NVIDIA Ampere RTX 3090 (`sm_86`, direct `libcuda.so.1` Catalyst-CUDA with zero `libcudart`/`libcublas` linkage)**,
-and **Apple Silicon Metal/MLX**, organized into three clean layers:
+and **Apple Silicon Metal/MLX**.
 
-- **`keel/`** — Core compute & scheduling engine: GGUF v3 mmap weight loader, native
-  PCRE2-backed BPE v2 tokenizer, incremental typed JSON tool-constraint FSM,
-  SIMD-accelerated constrained sampler & Leviathan speculative verifier, UMA / discrete-VRAM
-  slab arena, paged SWA + 1M global KV cache with **zero-upcode 4-bit FWHT-TurboQuant (`TQ4`)
-  and 8-bit (`TQ8`) KV compression + fused `inv_fwht` prefill epilogue** (`ANNUL_KV_QUANT=tq4|tq8|fp16`,
-  `3.88×` smaller KV), E8 lattice / GGUF IQ2_S/IQ3_S/MXFP4 dequantizer, **64-lane elastic scaling**,
-  and a single shared 250-kernel GPU codebase (`gpu_compat.hpp`) compiling with 0 spills to both
-  **AMD RDNA3.5 (`gfx1151` HSACO)** and **NVIDIA Ampere (`sm_86` CUBIN)** (`VellumHipEngine`).
-- **`serve/`** — Native HTTP/OpenAI serving frontend (`annul_vellum_peer` +
-  `annul_vellum_executor`), deterministic prompt renderer and O(N) streaming
-  tool/thinking parser, fenced idle-slot LRU prefix cache, multi-owner continuous
-  batching (up to 64 elastic lanes), and optional OpenSSL 3.0+ HMAC cache-namespace auth.
+## Supported Model Families
+
+- **`Inkling 2 Mini` & Leaned `Inkling 2 Small`** (`annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
+  24-physical / 48-looped hybrid SWA + 1M Global RelPos MoE with DSpark Block-8 Markov
+  speculative drafter, `TQ4`/`TQ8` zero-upcode 128-dim FWHT-TurboQuant KV (`3.88×` smaller),
+  64-lane elastic scaling, and one shared 250-kernel zero-spill codebase across AMD `gfx1151`,
+  NVIDIA `sm_86`, and Apple Silicon MLX.
+- **`gpt-oss-120b` Family** (`annul_hearth_serve`):
+  36-layer alternating SWA-128 / Global YaRN-RoPE + attention sinks + 128-expert top-4 MXFP4
+  MoE with 31/31 zero-spill `gfx1151` HSACO kernels (SOA `Q8_0` hardware `sudot4`, `K_TILE=128`
+  64B-coalesced FP16 `WMMA32`/`WMMA64` with Gate-then-Up reuse, 4-wave cooperative decode
+  attention), `28 × 128K` (`3.67M` tokens) shared `TQ4` Global KV pool on 128 GB Strix Halo
+  UMA, streaming **Harmony** (`analysis` / `commentary` tools / `final`) SSE parser,
+  concurrency-adaptive `ngram-map-k` speculative decoding (`--draft-max 31`), and zero-overhead
+  load-time GGUF LoRA merging (`--lora <path>[:scale]`). Compatible out of the box with stock
+  `gpt-oss-120b` GGUFs and standard Hugging Face fine-tunes.
+
+## Repository Layers
+
+- **`keel/`** — Core compute & scheduling engine: single/multi-shard GGUF v3 mmap weight
+  loaders (Vellum & `gpt-oss-120b` + load-time GGUF LoRA merge), native PCRE2-backed BPE v2
+  tokenizer, incremental typed JSON tool-constraint FSM, SIMD-accelerated constrained sampler
+  & Leviathan speculative verifier, UMA / discrete-VRAM slab arena, paged SWA + Global KV
+  cache with **zero-upcode 4-bit FWHT-TurboQuant (`TQ4`) and 8-bit (`TQ8`) KV compression +
+  fused `inv_fwht` prefill epilogue**, E8 lattice / IQ2_S / IQ3_S / MXFP4 dequantizers,
+  64-lane elastic scaling, and zero-spill GPU kernels (`catalyst_vellum_kernels.{hip,cu}`,
+  `catalyst_hearth_kernels.hip`).
+- **`serve/`** — Native HTTP/OpenAI serving frontends (`annul_hearth_serve`,
+  `annul_vellum_peer`, `annul_vellum_executor`), native HTTP/1.1 edge (`HttpEdge`),
+  deterministic prompt renderers & O(N) streaming tool/thinking/Harmony parsers, fenced
+  idle-slot LRU prefix cache, multi-owner continuous batching, `/props`, `/slots`,
+  `/lora-adapters`, and optional OpenSSL 3.0+ HMAC cache-namespace auth.
 - **`catalyst/`** — Hardware substrate adapters:
   - `catalyst/hip/` — AMD Strix Halo (`gfx1151`) Catalyst-AQL (`/dev/kfd`) & ROCm/HIP build flags.
   - `catalyst/mlx/` — Apple Silicon Metal / MLX executor, hybrid prefix-cache snapshot
     rollback, supervisor, and 2-process tape tests.
 
 > **Benchmarks & Silicon Witness:**
-> - AMD Strix Halo Catalyst-AQL (`gfx1151`): [`docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md`](docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md)
+> - **`gpt-oss-120b` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
+>   [`docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md`](docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md)
+>   (`31/31` zero-spill HSACO, `28 × 128K` `3.67M` `TQ4` pool, `50.1 tok/s` `M=1`, `90.4–93.8 tok/s` warm `C=1`, `427.0 dec_agg` at `C=16`, `565.1 dec_agg` at `C=28`, Harmony SSE tools, `32K` needle recall).
+> - **`Inkling 2 Mini` / Leaned `Inkling 2 Small` on AMD Strix Halo Catalyst-AQL (`gfx1151`):**
+>   [`docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md`](docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md)
 >   (Wave 10 deep `1M` TUI tool slates, 4-bit TurboQuant KV `32K..240K` parity & scaling, and `C1..C48` elastic curves).
-> - NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X): [`docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md`](docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md)
+> - **`Inkling 2 Mini` on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
+>   [`docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md`](docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md)
 >   (0-spill 250-kernel CUBIN, zero `libcudart`/`libcublas`, `TQ4` + DSpark `77.5–95.2 tok/s` solo & `206.5 tok/s` 8-lane aggregate in 24 GB VRAM).
 >
 > **Sibling Repository:** Standalone Apache-2.0 Cerebras CSL kernels live separately in
@@ -35,7 +60,7 @@ and **Apple Silicon Metal/MLX**, organized into three clean layers:
 
 ## Quickstart
 
-### 1. Build Core & Unit Tests (CPU / Host, Linux or macOS)
+### 1. Build Core, `annul_hearth_serve` & Full CTest Suite (CPU / Host, Linux or macOS)
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANNUL_BUILD_TESTS=ON
@@ -43,17 +68,40 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-### 2. AMD Strix Halo (ROCm / HIP `gfx1151`)
+### 2. `gpt-oss-120b` on AMD Strix Halo (Clean-Room Catalyst-AQL `gfx1151`, Zero ROCm/HIP/HSA)
 
 ```sh
-cmake -S . -B build-hip \
+# 1. Compile the 31-kernel gfx1151 HSACO offline (0 register spills)
+clang++ -x hip --cuda-device-only --offload-arch=gfx1151 --no-gpu-bundle-output \
+  -O3 -std=c++20 -ffast-math -I keel/include \
+  keel/src/catalyst_hearth_kernels.hip -o catalyst_hearth_gfx1151.hsaco
+
+# 2. Build annul_hearth_serve with Catalyst-AQL + native host AVX2
+cmake -S . -B build-hearth \
   -DCMAKE_BUILD_TYPE=Release \
-  -DANNUL_BACKEND_HIP=ON \
-  -DANNUL_HIP_ARCH=gfx1151
-cmake --build build-hip -j
+  -DCMAKE_CXX_FLAGS="-march=native" \
+  -DANNUL_BACKEND_CATALYST_AQL=ON \
+  -DANNUL_BUILD_HEARTH_SERVE=ON
+cmake --build build-hearth --target annul_hearth_serve -j
+
+# 3. Serve a stock gpt-oss-120b GGUF or Hugging Face fine-tune (28x128K TQ4 pool)
+./build-hearth/annul_hearth_serve \
+  --model /path/to/gpt-oss-120b-mxfp4-00001-of-00003.gguf \
+  --hsaco ./catalyst_hearth_gfx1151.hsaco \
+  --port 8081 --slots 28 --ctx 131072 --kv-quant tq4 --kv-pool-tokens 3670016 \
+  --speculative ngram-map-k --draft-max 31
 ```
 
-### 3. NVIDIA Ampere RTX 3090 (Clean-Room Catalyst-CUDA `sm_86`, Zero `libcudart`/`libcublas`)
+### 3. `Inkling 2 Mini` / Leaned `Inkling 2 Small` on AMD Strix Halo (Catalyst-AQL / HIP `gfx1151`)
+
+```sh
+cmake -S . -B build-aql \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_AQL=ON
+cmake --build build-aql --target annul_vellum_executor annul_vellum_peer -j
+```
+
+### 4. NVIDIA Ampere RTX 3090 (Clean-Room Catalyst-CUDA `sm_86`, Zero `libcudart`/`libcublas`)
 
 ```sh
 # 1. Compile the 250-kernel sm_86 CUBIN (0 local spills)
@@ -68,7 +116,7 @@ cmake -S . -B build-cuda \
 cmake --build build-cuda --target annul_vellum_executor annul_vellum_peer -j
 ```
 
-### 4. Apple Silicon (macOS arm64 + MLX)
+### 5. Apple Silicon (macOS arm64 + MLX)
 
 ```sh
 cmake -S . -B build-mlx -DCMAKE_BUILD_TYPE=Release -DANNUL_BACKEND_MLX=ON
