@@ -3458,6 +3458,291 @@ __global__ void __launch_bounds__(256) k_hearth_argmax_f32(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 15. Hearth v9 / Airy v3 Gated Loop-Sidecar Kernels (Zero Spill, <= 32 VGPRs)
+// ---------------------------------------------------------------------------
+
+// 15a. Copy src -> dst_copy (optional) and/or write unweighted RMSNorm(src, eps) into dst_state[state_idx].
+// Grid: (M, 1, 1), Block: 256.
+__global__ void __launch_bounds__(256) k_hearth_loop_copy_rms(
+    const float* __restrict__ src,       // [M, D]
+    float* __restrict__ dst_copy,        // [M, D] or nullptr
+    float* __restrict__ dst_state,       // [S, M, D] or nullptr
+    int32_t state_idx,
+    int32_t M,
+    int32_t D,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (m >= M) return;
+
+  const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(D);
+  const float* x = src + row_off;
+  const int32_t d4 = D >> 2;
+  const float4* x4 = reinterpret_cast<const float4*>(x);
+
+  float ss = 0.0f;
+  if (dst_copy) {
+    float4* c4 = reinterpret_cast<float4*>(dst_copy + row_off);
+    for (int32_t c = tid; c < d4; c += 256) {
+      const float4 v = x4[c];
+      c4[c] = v;
+      ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+    }
+  } else if (dst_state) {
+    for (int32_t c = tid; c < d4; c += 256) {
+      const float4 v = x4[c];
+      ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+    }
+  }
+  if (!dst_state) return;
+
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+  __shared__ float sSum[8];
+  if (lane == 0) sSum[wave] = ss;
+  __syncthreads();
+  __shared__ float sInv;
+  if (tid == 0) {
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += sSum[w];
+    sInv = rsqrtf(tot / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+
+  const float inv = sInv;
+  float4* st4 = reinterpret_cast<float4*>(
+      dst_state + (static_cast<size_t>(state_idx) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+                      static_cast<size_t>(D));
+  for (int32_t c = tid; c < d4; c += 256) {
+    const float4 v = x4[c];
+    st4[c] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+  }
+}
+
+// 15b. Mix S previous-pass RMS-normed states [S, M, D] using query [4, D] -> msgs [4, M, D].
+// scores[c, s] = dot(query[c], states[s, m]) / sqrt(D), softmax over s, weighted sum.
+// Grid: (M, 1, 1), Block: 256.
+__global__ void __launch_bounds__(256) k_hearth_loop_messages(
+    const float* __restrict__ states,    // [S, M, D]
+    const float* __restrict__ query,     // [4, D]
+    float* __restrict__ out_msgs,        // [4, M, D]
+    int32_t M,
+    int32_t S,
+    int32_t D) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+  if (m >= M) return;
+
+  const int32_t d4 = D >> 2;
+  const float scale = rsqrtf(static_cast<float>(D));
+  __shared__ float sRed[8];
+  __shared__ float sW[4][16];  // up to S <= 16 looped layers
+
+  for (int32_t s = 0; s < S; ++s) {
+    const float4* st4 = reinterpret_cast<const float4*>(
+        states + (static_cast<size_t>(s) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+                     static_cast<size_t>(D));
+    for (int32_t c = 0; c < 4; ++c) {
+      const float4* q4 = reinterpret_cast<const float4*>(
+          query + static_cast<size_t>(c) * static_cast<size_t>(D));
+      float dot = 0.0f;
+      for (int32_t i = tid; i < d4; i += 256) {
+        const float4 sv = st4[i];
+        const float4 qv = q4[i];
+        dot = fmaf(sv.x, qv.x, fmaf(sv.y, qv.y, fmaf(sv.z, qv.z, fmaf(sv.w, qv.w, dot))));
+      }
+#pragma unroll
+      for (int32_t off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+      if (lane == 0) sRed[wave] = dot;
+      __syncthreads();
+      if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sRed[w];
+        sW[c][s] = tot * scale;
+      }
+      __syncthreads();
+    }
+  }
+
+  if (tid < 4) {
+    const int32_t c = tid;
+    float mx = sW[c][0];
+    for (int32_t s = 1; s < S; ++s) mx = fmaxf(mx, sW[c][s]);
+    float sum = 0.0f;
+    for (int32_t s = 0; s < S; ++s) {
+      const float e = expf(sW[c][s] - mx);
+      sW[c][s] = e;
+      sum += e;
+    }
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(S));
+    for (int32_t s = 0; s < S; ++s) sW[c][s] *= inv;
+  }
+  __syncthreads();
+
+  for (int32_t i = tid; i < d4; i += 256) {
+    float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int32_t s = 0; s < S; ++s) {
+      const float4* st4 = reinterpret_cast<const float4*>(
+          states + (static_cast<size_t>(s) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+                       static_cast<size_t>(D));
+      const float4 v = st4[i];
+      const float w0 = sW[0][s], w1 = sW[1][s], w2 = sW[2][s], w3 = sW[3][s];
+      acc0.x = fmaf(w0, v.x, acc0.x); acc0.y = fmaf(w0, v.y, acc0.y);
+      acc0.z = fmaf(w0, v.z, acc0.z); acc0.w = fmaf(w0, v.w, acc0.w);
+      acc1.x = fmaf(w1, v.x, acc1.x); acc1.y = fmaf(w1, v.y, acc1.y);
+      acc1.z = fmaf(w1, v.z, acc1.z); acc1.w = fmaf(w1, v.w, acc1.w);
+      acc2.x = fmaf(w2, v.x, acc2.x); acc2.y = fmaf(w2, v.y, acc2.y);
+      acc2.z = fmaf(w2, v.z, acc2.z); acc2.w = fmaf(w2, v.w, acc2.w);
+      acc3.x = fmaf(w3, v.x, acc3.x); acc3.y = fmaf(w3, v.y, acc3.y);
+      acc3.z = fmaf(w3, v.z, acc3.z); acc3.w = fmaf(w3, v.w, acc3.w);
+    }
+    reinterpret_cast<float4*>(out_msgs + (0u * static_cast<size_t>(M) + m) * D)[i] = acc0;
+    reinterpret_cast<float4*>(out_msgs + (1u * static_cast<size_t>(M) + m) * D)[i] = acc1;
+    reinterpret_cast<float4*>(out_msgs + (2u * static_cast<size_t>(M) + m) * D)[i] = acc2;
+    reinterpret_cast<float4*>(out_msgs + (3u * static_cast<size_t>(M) + m) * D)[i] = acc3;
+  }
+}
+
+// 15c. Prepare concatenated RMS-normed inputs cat[m, 0..2D) = [rms(x, eps); rms(msg, eps)].
+// Grid: (M, 1, 1), Block: 256.
+__global__ void __launch_bounds__(256) k_hearth_loop_ctrl_prep(
+    const float* __restrict__ x,         // [M, D]
+    const float* __restrict__ msg,       // [M, D]
+    float* __restrict__ out_cat,         // [M, 2*D]
+    int32_t M,
+    int32_t D,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+  if (m >= M) return;
+
+  const int32_t d4 = D >> 2;
+  const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * D);
+  const float4* m4 = reinterpret_cast<const float4*>(msg + static_cast<size_t>(m) * D);
+  float ssx = 0.0f, ssm = 0.0f;
+  for (int32_t i = tid; i < d4; i += 256) {
+    const float4 xv = x4[i];
+    const float4 mv = m4[i];
+    ssx = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ssx))));
+    ssm = fmaf(mv.x, mv.x, fmaf(mv.y, mv.y, fmaf(mv.z, mv.z, fmaf(mv.w, mv.w, ssm))));
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    ssx += __shfl_xor(ssx, off, 32);
+    ssm += __shfl_xor(ssm, off, 32);
+  }
+  __shared__ float sX[8], sM[8], sInvX, sInvM;
+  if (lane == 0) { sX[wave] = ssx; sM[wave] = ssm; }
+  __syncthreads();
+  if (tid == 0) {
+    float tx = 0.0f, tm = 0.0f;
+    for (int w = 0; w < 8; ++w) { tx += sX[w]; tm += sM[w]; }
+    sInvX = rsqrtf(tx / static_cast<float>(D) + eps);
+    sInvM = rsqrtf(tm / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+
+  const float ix = sInvX, im = sInvM;
+  float4* c0 = reinterpret_cast<float4*>(out_cat + static_cast<size_t>(m) * (2u * D));
+  float4* c1 = reinterpret_cast<float4*>(out_cat + static_cast<size_t>(m) * (2u * D) + D);
+  for (int32_t i = tid; i < d4; i += 256) {
+    const float4 xv = x4[i];
+    const float4 mv = m4[i];
+    c0[i] = make_float4(xv.x * ix, xv.y * ix, xv.z * ix, xv.w * ix);
+    c1[i] = make_float4(mv.x * im, mv.y * im, mv.z * im, mv.w * im);
+  }
+}
+
+// 15d. Bottleneck projection z[m, r] = dot(cat[m, 0..2D), down_w[r, 0..2D)).
+// Grid: (R, M, 1), Block: 128.
+__global__ void __launch_bounds__(128) k_hearth_loop_ctrl_down(
+    const float* __restrict__ cat,       // [M, 2*D]
+    const float* __restrict__ down_w,    // [R, 2*D]
+    float* __restrict__ out_z,           // [M, R]
+    int32_t M,
+    int32_t R,
+    int32_t two_D) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+  if (r >= R || m >= M) return;
+
+  const int32_t k4 = two_D >> 2;
+  const float4* c4 = reinterpret_cast<const float4*>(cat + static_cast<size_t>(m) * two_D);
+  const float4* w4 = reinterpret_cast<const float4*>(down_w + static_cast<size_t>(r) * two_D);
+  float acc = 0.0f;
+  for (int32_t i = tid; i < k4; i += 128) {
+    const float4 cv = c4[i];
+    const float4 wv = w4[i];
+    acc = fmaf(cv.x, wv.x, fmaf(cv.y, wv.y, fmaf(cv.z, wv.z, fmaf(cv.w, wv.w, acc))));
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+  __shared__ float sRed[4];
+  if (lane == 0) sRed[wave] = acc;
+  __syncthreads();
+  if (tid == 0) {
+    out_z[static_cast<size_t>(m) * R + r] = sRed[0] + sRed[1] + sRed[2] + sRed[3];
+  }
+}
+
+// 15e. Apply gain & forget gates:
+//   g = tanh(dot(z[m], gain_w[d])), f = tanh(dot(z[m], forget_w[d]))
+//   out[m, d] = x[m, d] - f * x[m, d] + g * msg[m, d]
+// Grid: ((D + 3) / 4, M, 1), Block: 128 (4 waves = 4 output dims per WG).
+__global__ void __launch_bounds__(128) k_hearth_loop_ctrl_apply(
+    const float* __restrict__ x,         // [M, D]
+    const float* __restrict__ msg,       // [M, D]
+    const float* __restrict__ z,         // [M, R]
+    const float* __restrict__ gain_w,    // [D, R]
+    const float* __restrict__ forget_w,  // [D, R]
+    float* __restrict__ out,             // [M, D]
+    int32_t M,
+    int32_t D,
+    int32_t R) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+  const int32_t d = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (d >= D || m >= M) return;
+
+  const float* zm = z + static_cast<size_t>(m) * R;
+  const float* gw = gain_w + static_cast<size_t>(d) * R;
+  const float* fw = forget_w + static_cast<size_t>(d) * R;
+  float g_lin = 0.0f, f_lin = 0.0f;
+  for (int32_t r = lane; r < R; r += 32) {
+    const float zv = zm[r];
+    g_lin = fmaf(zv, gw[r], g_lin);
+    f_lin = fmaf(zv, fw[r], f_lin);
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    g_lin += __shfl_xor(g_lin, off, 32);
+    f_lin += __shfl_xor(f_lin, off, 32);
+  }
+  if (lane == 0) {
+    const size_t idx = static_cast<size_t>(m) * D + d;
+    const float xv = x[idx];
+    const float mv = msg[idx];
+    const float g = tanhf(g_lin);
+    const float f = tanhf(f_lin);
+    out[idx] = xv - f * xv + g * mv;
+  }
+}
+
 #endif  // __HIP_PLATFORM_AMD__ || __HIPCC__ || __CUDACC__
 
 }  // namespace kps::keel::hearth_kernels

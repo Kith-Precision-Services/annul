@@ -131,6 +131,10 @@ struct HearthInitOptions {
   tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
   std::string catalyst_hsaco_path{};
   std::vector<HearthLoraSpec> lora_adapters{};
+  // Optional Hearth v9 / Airy v3 gated loop sidecar GGUF (controllers-only).
+  std::string loop_sidecar_path{};
+  // Runtime override for loop passes (0 = use sidecar's loop.count, 1 = bare, >= 2 = gated).
+  int32_t loop_passes = 0;
 };
 
 struct HearthDeviceInfo {

@@ -210,7 +210,12 @@ class HearthAqlEngine final : public HearthAqlBackend {
     try {
       auto bundle = HearthGgufBundle::open(std::string(gguf_path));
       auto loras = HearthLoraSet::load(opts_.lora_adapters);
-      return load_from_bundle(std::move(bundle), loras, err);
+      std::optional<HearthLoopSidecar> loop_sc;
+      if (!opts_.loop_sidecar_path.empty()) {
+        const auto peek_arch = bundle.bind_weights().arch;
+        loop_sc = HearthLoopSidecar::from_file(opts_.loop_sidecar_path, peek_arch);
+      }
+      return load_from_bundle(std::move(bundle), loras, loop_sc ? &*loop_sc : nullptr, err);
     } catch (const std::exception& ex) {
       err = std::string("Hearth load_model failed: ") + ex.what();
       return false;
@@ -221,7 +226,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
   bool load_model_from_memory(
       std::vector<std::span<const uint8_t>> shards,
       std::string& err,
-      const std::vector<std::pair<std::span<const uint8_t>, float>>& memory_loras = {}) {
+      const std::vector<std::pair<std::span<const uint8_t>, float>>& memory_loras = {},
+      const std::vector<uint8_t>* memory_loop_sidecar = nullptr) {
     if (!initialized_) {
       err = "HearthAqlEngine::init must be called before load_model_from_memory";
       return false;
@@ -230,7 +236,15 @@ class HearthAqlEngine final : public HearthAqlBackend {
       auto bundle = HearthGgufBundle::from_memory_shards(std::move(shards));
       auto loras = memory_loras.empty() ? HearthLoraSet::load(opts_.lora_adapters)
                                         : HearthLoraSet::from_memory(memory_loras);
-      return load_from_bundle(std::move(bundle), loras, err);
+      std::optional<HearthLoopSidecar> loop_sc;
+      if (memory_loop_sidecar && !memory_loop_sidecar->empty()) {
+        const auto peek_arch = bundle.bind_weights().arch;
+        loop_sc = HearthLoopSidecar::from_memory(*memory_loop_sidecar, peek_arch);
+      } else if (!opts_.loop_sidecar_path.empty()) {
+        const auto peek_arch = bundle.bind_weights().arch;
+        loop_sc = HearthLoopSidecar::from_file(opts_.loop_sidecar_path, peek_arch);
+      }
+      return load_from_bundle(std::move(bundle), loras, loop_sc ? &*loop_sc : nullptr, err);
     } catch (const std::exception& ex) {
       err = std::string("Hearth load_model_from_memory failed: ") + ex.what();
       return false;
@@ -243,6 +257,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
     if (kfd_) {
       for (auto& b : weight_slabs_) kfd_->free_buffer(b);
       weight_slabs_.clear();
+      kfd_->free_buffer(loop_weights_buf_);
+      dev_loop_layers_.clear();
       kfd_->free_buffer(yarn_freq_buf_);
       kfd_->free_buffer(swa_k_buf_);
       kfd_->free_buffer(swa_v_buf_);
@@ -262,6 +278,12 @@ class HearthAqlEngine final : public HearthAqlBackend {
     host_bundle_.reset();
     host_weights_ = {};
     host_merged_tensors_.clear();
+    loop_sidecar_ = {};
+    loop_active_ = false;
+    loop_passes_ = 1;
+    visits_.clear();
+    n_swa_kv_slots_ = 0;
+    n_glob_kv_slots_ = 0;
     host_swa_k_.clear();
     host_swa_v_.clear();
     host_glob_k_.clear();
@@ -479,18 +501,97 @@ class HearthAqlEngine final : public HearthAqlBackend {
     std::vector<int32_t> pages;
   };
 
-  bool load_from_bundle(HearthGgufBundle bundle, const HearthLoraSet& loras, std::string& err) {
+  struct LayerVisit {
+    int32_t layer = 0;
+    int32_t pass = 1;
+    int32_t pool_idx = 0;
+    bool save_prelude = false;
+    bool load_prelude = false;
+    bool record_state = false;
+    bool swap_states = false;
+    bool apply_ctrl = false;
+  };
+
+  void build_visit_schedule(const HearthLoopSidecar* loop_sc) {
+    visits_.clear();
+    loop_active_ = false;
+    loop_passes_ = 1;
+    loop_sidecar_ = {};
+    if (loop_sc && loop_sc->valid()) {
+      loop_sidecar_ = *loop_sc;
+      const int32_t eff_passes =
+          (opts_.loop_passes > 0) ? opts_.loop_passes : loop_sc->default_passes;
+      loop_passes_ = std::max<int32_t>(1, eff_passes);
+      loop_active_ = (loop_passes_ >= 2);
+    }
+
+    int32_t swa_i = 0, glob_i = 0;
+    auto push_visit = [&](int32_t l, int32_t pass, bool save_pre, bool load_pre,
+                          bool rec_st, bool swap_st, bool ctrl) {
+      LayerVisit v{};
+      v.layer = l;
+      v.pass = pass;
+      v.pool_idx = arch_.layer_is_swa(l) ? (swa_i++) : (glob_i++);
+      v.save_prelude = save_pre;
+      v.load_prelude = load_pre;
+      v.record_state = rec_st;
+      v.swap_states = swap_st;
+      v.apply_ctrl = ctrl;
+      visits_.push_back(v);
+    };
+
+    if (!loop_active_) {
+      for (int32_t l = 0; l < arch_.n_layers; ++l) {
+        push_visit(l, 1, false, false, false, false, false);
+      }
+    } else {
+      const int32_t ls = loop_sidecar_.start;
+      const int32_t le = loop_sidecar_.end;
+      for (int32_t l = 0; l < ls; ++l) {
+        push_visit(l, 1, false, false, false, false, false);
+      }
+      for (int32_t p = 1; p <= loop_passes_; ++p) {
+        const bool is_last = (p == loop_passes_);
+        for (int32_t l = ls; l < le; ++l) {
+          push_visit(l, p,
+                     /*save_pre=*/(p == 1 && l == ls),
+                     /*load_pre=*/(p >= 2 && l == ls),
+                     /*rec_st=*/!is_last,
+                     /*swap_st=*/(!is_last && l == le - 1),
+                     /*ctrl=*/(p >= 2));
+        }
+      }
+      for (int32_t l = le; l < arch_.n_layers; ++l) {
+        push_visit(l, 1, false, false, false, false, false);
+      }
+    }
+    n_swa_kv_slots_ = swa_i;
+    n_glob_kv_slots_ = glob_i;
+  }
+
+  [[nodiscard]] bool fuse_next_attn_norm(size_t vi) const noexcept {
+    if (vi + 1u >= visits_.size()) return false;
+    const auto& nxt = visits_[vi + 1u];
+    return !nxt.load_prelude && !nxt.apply_ctrl;
+  }
+
+  bool load_from_bundle(
+      HearthGgufBundle bundle,
+      const HearthLoraSet& loras,
+      const HearthLoopSidecar* loop_sc,
+      std::string& err) {
     HearthModelWeights weights = bundle.bind_weights();
     arch_ = weights.arch;
     arch_.swa_ring = std::max(opts_.swa_ring_tokens, arch_.sliding_window + 64);
     hearth_detail::compute_hearth_yarn_table(arch_, yarn_inv_freq_, yarn_mscale_);
+    build_visit_schedule(loop_sc);
 
-    // Compute huge shared Global KV pool capacity.
+    // Compute huge shared Global KV pool capacity (accounts for per-pass KV on looped layers!).
     const size_t head_payload =
         tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
     const size_t head_scale = tq_kv::kv_head_scale_bytes(opts_.global_kv_quant);
     const size_t bytes_per_token_global =
-        static_cast<size_t>(arch_.n_global_layers()) * 2u *
+        static_cast<size_t>(n_glob_kv_slots_) * 2u *
         static_cast<size_t>(arch_.n_kv_heads) * (head_payload + head_scale);
 
     int64_t target_tokens = opts_.total_global_kv_tokens;
@@ -501,7 +602,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       const uint64_t avail = hearth_detail::read_linux_mem_available_bytes();
       const size_t swa_bytes =
-          static_cast<size_t>(arch_.n_swa_layers()) * 2u * static_cast<size_t>(opts_.max_slots) *
+          static_cast<size_t>(n_swa_kv_slots_) * 2u * static_cast<size_t>(opts_.max_slots) *
           static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.swa_ring) *
           static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
       const uint64_t fixed_need =
@@ -522,7 +623,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       free_pages_[p] = static_cast<int32_t>(total_global_pages_ - 1u - p);
     }
 
-    swa_kv_bytes_ = static_cast<uint64_t>(arch_.n_swa_layers()) * 2ull *
+    swa_kv_bytes_ = static_cast<uint64_t>(n_swa_kv_slots_) * 2ull *
                     static_cast<uint64_t>(opts_.max_slots) *
                     static_cast<uint64_t>(arch_.n_kv_heads) *
                     static_cast<uint64_t>(arch_.swa_ring) *
@@ -667,6 +768,18 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const catalyst::AqlKernelInfo* moe_reduce_rmsnorm = nullptr;
     const catalyst::AqlKernelInfo* gather_rows = nullptr;
     const catalyst::AqlKernelInfo* argmax_f32 = nullptr;
+    const catalyst::AqlKernelInfo* loop_copy_rms = nullptr;
+    const catalyst::AqlKernelInfo* loop_messages = nullptr;
+    const catalyst::AqlKernelInfo* loop_ctrl_prep = nullptr;
+    const catalyst::AqlKernelInfo* loop_ctrl_down = nullptr;
+    const catalyst::AqlKernelInfo* loop_ctrl_apply = nullptr;
+  };
+
+  struct DevLoopLayerPtrs {
+    uint64_t query = 0;
+    std::array<uint64_t, 4> down{};
+    std::array<uint64_t, 4> gain{};
+    std::array<uint64_t, 4> forget{};
   };
 
   bool resolve_kernels(std::string& err) {
@@ -675,6 +788,19 @@ class HearthAqlEngine final : public HearthAqlBackend {
       if (hits.empty()) {
         err = "HSACO missing Hearth kernel matching: " + std::string(sub);
         return false;
+      }
+      dst = hits.front();
+      if (dst->private_segment_fixed_size != 0) {
+        err = "Hearth kernel has register spill: " + dst->name;
+        return false;
+      }
+      return true;
+    };
+    auto grab_opt = [&](std::string_view sub, const catalyst::AqlKernelInfo*& dst) -> bool {
+      auto hits = hsaco_.parsed.find_kernels_containing(sub);
+      if (hits.empty()) {
+        dst = nullptr;
+        return true;
       }
       dst = hits.front();
       if (dst->private_segment_fixed_size != 0) {
@@ -713,7 +839,12 @@ class HearthAqlEngine final : public HearthAqlBackend {
            grab("k_hearth_moe_reduce_add", k_.moe_reduce) &&
            grab("k_hearth_moe_reduce_rmsnorm", k_.moe_reduce_rmsnorm) &&
            grab("k_hearth_gather_rows", k_.gather_rows) &&
-           grab("k_hearth_argmax_f32", k_.argmax_f32);
+           grab("k_hearth_argmax_f32", k_.argmax_f32) &&
+           grab_opt("k_hearth_loop_copy_rms", k_.loop_copy_rms) &&
+           grab_opt("k_hearth_loop_messages", k_.loop_messages) &&
+           grab_opt("k_hearth_loop_ctrl_prep", k_.loop_ctrl_prep) &&
+           grab_opt("k_hearth_loop_ctrl_down", k_.loop_ctrl_down) &&
+           grab_opt("k_hearth_loop_ctrl_apply", k_.loop_ctrl_apply);
   }
 
   // Pack weights into 2 MiB-aligned 4 GiB-chunked coherent UMA slabs (low TLB misses, fast ioctl).
@@ -989,6 +1120,52 @@ class HearthAqlEngine final : public HearthAqlBackend {
       idx = end;
     }
 
+    // Upload optional loop-sidecar controller weights (~36 MB F32) into one coherent UMA buffer.
+    dev_loop_layers_.clear();
+    if (loop_active_) {
+      if (!k_.loop_copy_rms || !k_.loop_messages || !k_.loop_ctrl_prep ||
+          !k_.loop_ctrl_down || !k_.loop_ctrl_apply) {
+        err = "HSACO missing Hearth v9 loop-sidecar kernels (recompile catalyst_hearth_kernels.hip)";
+        return false;
+      }
+      size_t loop_off = 0;
+      const size_t n_ll = loop_sidecar_.layers.size();
+      dev_loop_layers_.resize(n_ll);
+      auto plan = [&](const std::vector<float>& vec, uint64_t& out_off) {
+        loop_off = hearth_detail::align_up(loop_off, 256u);
+        out_off = static_cast<uint64_t>(loop_off);
+        loop_off += vec.size() * sizeof(float);
+      };
+      for (size_t i = 0; i < n_ll; ++i) {
+        const auto& lw = loop_sidecar_.layers[i];
+        auto& dl = dev_loop_layers_[i];
+        plan(lw.query, dl.query);
+        for (size_t c = 0; c < 4u; ++c) {
+          plan(lw.down[c], dl.down[c]);
+          plan(lw.gain[c], dl.gain[c]);
+          plan(lw.forget[c], dl.forget[c]);
+        }
+      }
+      if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, loop_off), 2ull << 20, loop_weights_buf_, err)) {
+        return false;
+      }
+      auto copy_f32 = [&](const std::vector<float>& vec, uint64_t& va_field) {
+        const size_t off_b = static_cast<size_t>(va_field);
+        std::memcpy(loop_weights_buf_.cpu_bytes() + off_b, vec.data(), vec.size() * sizeof(float));
+        va_field = loop_weights_buf_.va + static_cast<uint64_t>(off_b);
+      };
+      for (size_t i = 0; i < n_ll; ++i) {
+        const auto& lw = loop_sidecar_.layers[i];
+        auto& dl = dev_loop_layers_[i];
+        copy_f32(lw.query, dl.query);
+        for (size_t c = 0; c < 4u; ++c) {
+          copy_f32(lw.down[c], dl.down[c]);
+          copy_f32(lw.gain[c], dl.gain[c]);
+          copy_f32(lw.forget[c], dl.forget[c]);
+        }
+      }
+    }
+
     // YaRN inv_freq table.
     if (!kfd_->alloc_coherent_uma(4096u, 4096u, yarn_freq_buf_, err)) return false;
     std::memcpy(yarn_freq_buf_.cpu_ptr, yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
@@ -998,9 +1175,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
     if (!kfd_->alloc_coherent_uma(swa_half_bytes, 2ull << 20, swa_k_buf_, err)) return false;
     if (!kfd_->alloc_coherent_uma(swa_half_bytes, 2ull << 20, swa_v_buf_, err)) return false;
 
-    // Huge shared Global Paged KV pool (FP16 / TQ8 / TQ4).
+    // Huge shared Global Paged KV pool (FP16 / TQ8 / TQ4; includes per-pass KV on looped layers).
     const size_t total_head_slots =
-        static_cast<size_t>(arch_.n_global_layers()) * static_cast<size_t>(total_global_pages_) *
+        static_cast<size_t>(n_glob_kv_slots_) * static_cast<size_t>(total_global_pages_) *
         static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(opts_.kv_page_tokens);
     const size_t head_payload =
         tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
@@ -1084,6 +1261,17 @@ class HearthAqlEngine final : public HearthAqlBackend {
     carve(static_cast<size_t>(max_decode_rows_cap_) * D * sizeof(int8_t), sc_.logit_h_norm_q8_qs_off);
     carve(static_cast<size_t>(max_decode_rows_cap_) * (D / 32u) * sizeof(float), sc_.logit_h_norm_q8_d_off);
     carve(static_cast<size_t>(max_decode_rows_cap_) * sizeof(int32_t), sc_.argmax_ids_off);
+    if (loop_active_) {
+      const size_t S = static_cast<size_t>(loop_sidecar_.end - loop_sidecar_.start);
+      const size_t R = static_cast<size_t>(loop_sidecar_.rank);
+      carve(M * D * sizeof(float), sc_.loop_prelude_off);
+      carve(S * M * D * sizeof(float), sc_.loop_states_a_off);
+      carve(S * M * D * sizeof(float), sc_.loop_states_b_off);
+      carve(4u * M * D * sizeof(float), sc_.loop_msgs_off);
+      carve(M * 2u * D * sizeof(float), sc_.loop_cat_off);
+      carve(M * R * sizeof(float), sc_.loop_z_off);
+      carve(M * D * sizeof(float), sc_.loop_x_ctrl_off);
+    }
 
     if (!kfd_->alloc_coherent_uma(off, 2ull << 20, scratch_buf_, err)) return false;
 
@@ -1293,84 +1481,204 @@ class HearthAqlEngine final : public HearthAqlBackend {
       return false;
     }
 
-    // 2. All 36 Transformer layers (layers 1..35 fuse attn_norm into previous layer's moe_reduce_rmsnorm!).
+    // 2. All Transformer visits (bare: 36 layers; loop sidecar: prelude + passes * [start, end) + tail).
     const bool fuse_final_norm = (M_logit > 0 && M_logit == M && M_prefill == 0);
     const bool use_wmma_unembed = (M_logit >= 17);
-    for (int32_t l = 0; l < arch_.n_layers; ++l) {
+    const int32_t loop_S = loop_active_ ? (loop_sidecar_.end - loop_sidecar_.start) : 0;
+    const int32_t loop_R = loop_active_ ? loop_sidecar_.rank : 0;
+    uint64_t prev_states_va = loop_active_ ? sc_va(sc_.loop_states_a_off) : 0ull;
+    uint64_t cur_states_va = loop_active_ ? sc_va(sc_.loop_states_b_off) : 0ull;
+
+    auto emit_q8_single = [&](uint64_t Wq, uint64_t Wd, int32_t drs, uint64_t B,
+                              uint64_t Y, int32_t N_out) -> bool {
+      if (M == 1 && !use_wmma_dense) {
+        return emit(k_.q8_gemv_m1, (N_out + 7) / 8, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
+                 kp.push_ptr(B, err) &&
+                 kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
+                 kp.push_ptr(sc_va(sc_.h_norm_q8_d_off), err) &&
+                 kp.push_ptr(Y, err) && kp.push<int32_t>(N_out, err) &&
+                 kp.push<int32_t>(D, err) && kp.push<int32_t>(0, err);
+        });
+      }
+      if (!use_wmma_dense) {
+        return emit(k_.q8_gemv, (N_out + 3) / 4, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
+                 kp.push_ptr(B, err) &&
+                 kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
+                 kp.push_ptr(sc_va(sc_.h_norm_q8_d_off), err) &&
+                 kp.push_ptr(Y, err) && kp.push<int32_t>(M, err) &&
+                 kp.push<int32_t>(N_out, err) && kp.push<int32_t>(D, err) && kp.push<int32_t>(0, err);
+        });
+      }
+      return emit(k_.q8_wmma, (N_out + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
+               kp.push_ptr(B, err) && kp.push_ptr(sc_va(sc_.h_norm_bf16_off), err) &&
+               kp.push_ptr(Y, err) && kp.push<int32_t>(M, err) &&
+               kp.push<int32_t>(N_out, err) && kp.push<int32_t>(D, err) && kp.push<int32_t>(0, err);
+      });
+    };
+
+    auto emit_loop_ctrl = [&](const DevLoopLayerPtrs& ll, int32_t site, uint64_t x_va, uint64_t out_va) -> bool {
+      const uint64_t msg_va = sc_va(sc_.loop_msgs_off) +
+                              static_cast<uint64_t>(site) * static_cast<uint64_t>(M) *
+                                  static_cast<uint64_t>(D) * sizeof(float);
+      return emit(k_.loop_ctrl_prep, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+               return kp.push_ptr(x_va, err) && kp.push_ptr(msg_va, err) &&
+                      kp.push_ptr(sc_va(sc_.loop_cat_off), err) &&
+                      kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                      kp.push<float>(1e-6f, err);
+             }) &&
+             emit(k_.loop_ctrl_down, loop_R, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+               return kp.push_ptr(sc_va(sc_.loop_cat_off), err) &&
+                      kp.push_ptr(ll.down[static_cast<size_t>(site)], err) &&
+                      kp.push_ptr(sc_va(sc_.loop_z_off), err) &&
+                      kp.push<int32_t>(M, err) && kp.push<int32_t>(loop_R, err) &&
+                      kp.push<int32_t>(2 * D, err);
+             }) &&
+             emit(k_.loop_ctrl_apply, (D + 3) / 4, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+               return kp.push_ptr(x_va, err) && kp.push_ptr(msg_va, err) &&
+                      kp.push_ptr(sc_va(sc_.loop_z_off), err) &&
+                      kp.push_ptr(ll.gain[static_cast<size_t>(site)], err) &&
+                      kp.push_ptr(ll.forget[static_cast<size_t>(site)], err) &&
+                      kp.push_ptr(out_va, err) &&
+                      kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                      kp.push<int32_t>(loop_R, err);
+             });
+    };
+
+    for (size_t vi = 0; vi < visits_.size(); ++vi) {
+      const auto& v = visits_[vi];
+      const int32_t l = v.layer;
       const auto& dl = dev_layers_[static_cast<size_t>(l)];
       const int32_t is_swa = dl.is_swa ? 1 : 0;
+      const int32_t kv_pool_idx = v.pool_idx;
+      const bool prev_fused_norm = (vi > 0u) && fuse_next_attn_norm(vi - 1u);
 
-      // 2a. Layer 0 Attention RMSNorm only (layers 1..35 fused into previous layer's moe_reduce_rmsnorm!).
-      if (l == 0) {
-        if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+      if (v.save_prelude) {
+        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
               return kp.push_ptr(sc_va(sc_.h_off), err) &&
-                     kp.push_ptr(dl.attn_norm, err) &&
-                     kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
-                     kp.push_ptr(use_wmma_dense ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
-                     kp.push_ptr(0ull, err) &&
-                     kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
-                     kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
-                     kp.push_ptr(0ull, err) &&
-                     kp.push<int32_t>(M, err) &&
-                     kp.push<int32_t>(D, err) &&
-                     kp.push<float>(arch_.rms_eps, err);
+                     kp.push_ptr(sc_va(sc_.loop_prelude_off), err) &&
+                     kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                     kp.push<float>(1e-6f, err);
+            })) {
+          return false;
+        }
+      }
+      if (v.load_prelude) {
+        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.loop_prelude_off), err) &&
+                     kp.push_ptr(sc_va(sc_.h_off), err) &&
+                     kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                     kp.push<float>(1e-6f, err);
             })) {
           return false;
         }
       }
 
-      // 2b. QKV Projection (SOA Q8_0 x Q8_1 sdot4: M=1 2-row, M=2..16 single-pass, M>=17 WMMA64).
-      if (M == 1 && !use_wmma_dense) {
-        if (!emit(k_.qkv_gemv_m1, (Qdim + KVdim + KVdim + 7) / 8, 1, 1, 128, 1, 1,
-                  [&](catalyst::KernargPacker& kp) {
-                    return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_d, err) && kp.push_ptr(dl.q_b, err) &&
-                           kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_d, err) && kp.push_ptr(dl.k_b, err) &&
-                           kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_d, err) && kp.push_ptr(dl.v_b, err) &&
-                           kp.push<int32_t>(dl.qkv_d_row_stride, err) &&
-                           kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
-                           kp.push_ptr(sc_va(sc_.h_norm_q8_d_off), err) &&
-                           kp.push_ptr(sc_va(sc_.q_off), err) &&
-                           kp.push_ptr(sc_va(sc_.k_off), err) &&
-                           kp.push_ptr(sc_va(sc_.v_off), err) &&
-                           kp.push<int32_t>(Qdim, err) &&
-                           kp.push<int32_t>(KVdim, err) && kp.push<int32_t>(KVdim, err) &&
-                           kp.push<int32_t>(D, err);
-                  })) {
+      if (v.apply_ctrl) {
+        const auto& ll = dev_loop_layers_[static_cast<size_t>(l - loop_sidecar_.start)];
+        // Mix previous-pass RMS-normed states into msgs[0..3] (q, k, v, ffn).
+        if (!emit(k_.loop_messages, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(prev_states_va, err) &&
+                     kp.push_ptr(ll.query, err) &&
+                     kp.push_ptr(sc_va(sc_.loop_msgs_off), err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(loop_S, err) &&
+                     kp.push<int32_t>(D, err);
+            })) {
           return false;
         }
-      } else if (!use_wmma_dense) {
-        if (!emit(k_.qkv_gemv, (Qdim + KVdim + KVdim + 3) / 4, 1, 1, 128, 1, 1,
-                  [&](catalyst::KernargPacker& kp) {
-                    return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_d, err) && kp.push_ptr(dl.q_b, err) &&
-                           kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_d, err) && kp.push_ptr(dl.k_b, err) &&
-                           kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_d, err) && kp.push_ptr(dl.v_b, err) &&
-                           kp.push<int32_t>(dl.qkv_d_row_stride, err) &&
-                           kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
-                           kp.push_ptr(sc_va(sc_.h_norm_q8_d_off), err) &&
-                           kp.push_ptr(sc_va(sc_.q_off), err) &&
-                           kp.push_ptr(sc_va(sc_.k_off), err) &&
-                           kp.push_ptr(sc_va(sc_.v_off), err) &&
-                           kp.push<int32_t>(M, err) && kp.push<int32_t>(Qdim, err) &&
-                           kp.push<int32_t>(KVdim, err) && kp.push<int32_t>(KVdim, err) &&
-                           kp.push<int32_t>(D, err);
-                  })) {
+        auto emit_attn_norm_ctrl = [&]() -> bool {
+          return emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+            return kp.push_ptr(sc_va(sc_.loop_x_ctrl_off), err) &&
+                   kp.push_ptr(dl.attn_norm, err) &&
+                   kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                   kp.push_ptr(use_wmma_dense ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
+                   kp.push_ptr(0ull, err) &&
+                   kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
+                   kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
+                   kp.push_ptr(0ull, err) &&
+                   kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                   kp.push<float>(arch_.rms_eps, err);
+          });
+        };
+        // Controlled Q, K, V projections (exact pre-attn_norm control matching kith-incubator body.rs).
+        if (!emit_loop_ctrl(ll, 0, sc_va(sc_.h_off), sc_va(sc_.loop_x_ctrl_off)) ||
+            !emit_attn_norm_ctrl() ||
+            !emit_q8_single(dl.q_w, dl.q_d, dl.qkv_d_row_stride, dl.q_b, sc_va(sc_.q_off), Qdim) ||
+            !emit_loop_ctrl(ll, 1, sc_va(sc_.h_off), sc_va(sc_.loop_x_ctrl_off)) ||
+            !emit_attn_norm_ctrl() ||
+            !emit_q8_single(dl.k_w, dl.k_d, dl.qkv_d_row_stride, dl.k_b, sc_va(sc_.k_off), KVdim) ||
+            !emit_loop_ctrl(ll, 2, sc_va(sc_.h_off), sc_va(sc_.loop_x_ctrl_off)) ||
+            !emit_attn_norm_ctrl() ||
+            !emit_q8_single(dl.v_w, dl.v_d, dl.qkv_d_row_stride, dl.v_b, sc_va(sc_.v_off), KVdim)) {
           return false;
         }
       } else {
-        auto launch_wmma = [&](uint64_t Wq, uint64_t Wd, int32_t drs, uint64_t B, uint64_t Xb, uint64_t Y,
-                               int32_t N_out, int32_t K_in, int32_t add_res) -> bool {
-          return emit(k_.q8_wmma, (N_out + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
-            return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
-                   kp.push_ptr(B, err) && kp.push_ptr(Xb, err) &&
-                   kp.push_ptr(Y, err) && kp.push<int32_t>(M, err) &&
-                   kp.push<int32_t>(N_out, err) && kp.push<int32_t>(K_in, err) &&
-                   kp.push<int32_t>(add_res, err);
-          });
-        };
-        if (!launch_wmma(dl.q_w, dl.q_d, dl.qkv_d_row_stride, dl.q_b, sc_va(sc_.h_norm_bf16_off), sc_va(sc_.q_off), Qdim, D, 0) ||
-            !launch_wmma(dl.k_w, dl.k_d, dl.qkv_d_row_stride, dl.k_b, sc_va(sc_.h_norm_bf16_off), sc_va(sc_.k_off), KVdim, D, 0) ||
-            !launch_wmma(dl.v_w, dl.v_d, dl.qkv_d_row_stride, dl.v_b, sc_va(sc_.h_norm_bf16_off), sc_va(sc_.v_off), KVdim, D, 0)) {
-          return false;
+        // 2a. Bare Attention RMSNorm when not fused into previous visit's moe_reduce_rmsnorm.
+        if (!prev_fused_norm) {
+          if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+                return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                       kp.push_ptr(dl.attn_norm, err) &&
+                       kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
+                       kp.push_ptr(use_wmma_dense ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
+                       kp.push_ptr(0ull, err) &&
+                       kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
+                       kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
+                       kp.push_ptr(0ull, err) &&
+                       kp.push<int32_t>(M, err) &&
+                       kp.push<int32_t>(D, err) &&
+                       kp.push<float>(arch_.rms_eps, err);
+              })) {
+            return false;
+          }
+        }
+
+        // 2b. Bare QKV Projection (SOA Q8_0 x Q8_1 sdot4: M=1 2-row, M=2..16 single-pass, M>=17 WMMA64).
+        if (M == 1 && !use_wmma_dense) {
+          if (!emit(k_.qkv_gemv_m1, (Qdim + KVdim + KVdim + 7) / 8, 1, 1, 128, 1, 1,
+                    [&](catalyst::KernargPacker& kp) {
+                      return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_d, err) && kp.push_ptr(dl.q_b, err) &&
+                             kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_d, err) && kp.push_ptr(dl.k_b, err) &&
+                             kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_d, err) && kp.push_ptr(dl.v_b, err) &&
+                             kp.push<int32_t>(dl.qkv_d_row_stride, err) &&
+                             kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
+                             kp.push_ptr(sc_va(sc_.h_norm_q8_d_off), err) &&
+                             kp.push_ptr(sc_va(sc_.q_off), err) &&
+                             kp.push_ptr(sc_va(sc_.k_off), err) &&
+                             kp.push_ptr(sc_va(sc_.v_off), err) &&
+                             kp.push<int32_t>(Qdim, err) &&
+                             kp.push<int32_t>(KVdim, err) && kp.push<int32_t>(KVdim, err) &&
+                             kp.push<int32_t>(D, err);
+                    })) {
+            return false;
+          }
+        } else if (!use_wmma_dense) {
+          if (!emit(k_.qkv_gemv, (Qdim + KVdim + KVdim + 3) / 4, 1, 1, 128, 1, 1,
+                    [&](catalyst::KernargPacker& kp) {
+                      return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_d, err) && kp.push_ptr(dl.q_b, err) &&
+                             kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_d, err) && kp.push_ptr(dl.k_b, err) &&
+                             kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_d, err) && kp.push_ptr(dl.v_b, err) &&
+                             kp.push<int32_t>(dl.qkv_d_row_stride, err) &&
+                             kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
+                             kp.push_ptr(sc_va(sc_.h_norm_q8_d_off), err) &&
+                             kp.push_ptr(sc_va(sc_.q_off), err) &&
+                             kp.push_ptr(sc_va(sc_.k_off), err) &&
+                             kp.push_ptr(sc_va(sc_.v_off), err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(Qdim, err) &&
+                             kp.push<int32_t>(KVdim, err) && kp.push<int32_t>(KVdim, err) &&
+                             kp.push<int32_t>(D, err);
+                    })) {
+            return false;
+          }
+        } else {
+          if (!emit_q8_single(dl.q_w, dl.q_d, dl.qkv_d_row_stride, dl.q_b, sc_va(sc_.q_off), Qdim) ||
+              !emit_q8_single(dl.k_w, dl.k_d, dl.qkv_d_row_stride, dl.k_b, sc_va(sc_.k_off), KVdim) ||
+              !emit_q8_single(dl.v_w, dl.v_d, dl.qkv_d_row_stride, dl.v_b, sc_va(sc_.v_off), KVdim)) {
+            return false;
+          }
         }
       }
 
@@ -1392,7 +1700,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
                    kp.push<int32_t>(arch_.n_q_heads, err) &&
                    kp.push<int32_t>(arch_.n_kv_heads, err) &&
                    kp.push<int32_t>(is_swa, err) &&
-                   kp.push<int32_t>(dl.pool_idx, err) &&
+                   kp.push<int32_t>(kv_pool_idx, err) &&
                    kp.push<int32_t>(opts_.max_slots, err) &&
                    kp.push<int32_t>(arch_.swa_ring, err) &&
                    kp.push<int32_t>(max_pages_per_slot_, err) &&
@@ -1428,7 +1736,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
                        kp.push<int32_t>(arch_.n_q_heads, err) &&
                        kp.push<int32_t>(arch_.n_kv_heads, err) &&
                        kp.push<int32_t>(is_swa, err) &&
-                       kp.push<int32_t>(dl.pool_idx, err) &&
+                       kp.push<int32_t>(kv_pool_idx, err) &&
                        kp.push<int32_t>(opts_.max_slots, err) &&
                        kp.push<int32_t>(arch_.sliding_window, err) &&
                        kp.push<int32_t>(arch_.swa_ring, err) &&
@@ -1459,7 +1767,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
                        kp.push<int32_t>(arch_.n_q_heads, err) &&
                        kp.push<int32_t>(arch_.n_kv_heads, err) &&
                        kp.push<int32_t>(is_swa, err) &&
-                       kp.push<int32_t>(dl.pool_idx, err) &&
+                       kp.push<int32_t>(kv_pool_idx, err) &&
                        kp.push<int32_t>(opts_.max_slots, err) &&
                        kp.push<int32_t>(arch_.sliding_window, err) &&
                        kp.push<int32_t>(arch_.swa_ring, err) &&
@@ -1509,7 +1817,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
                      kp.push<int32_t>(arch_.n_q_heads, err) &&
                      kp.push<int32_t>(arch_.n_kv_heads, err) &&
                      kp.push<int32_t>(is_swa, err) &&
-                     kp.push<int32_t>(dl.pool_idx, err) &&
+                     kp.push<int32_t>(kv_pool_idx, err) &&
                      kp.push<int32_t>(opts_.max_slots, err) &&
                      kp.push<int32_t>(arch_.sliding_window, err) &&
                      kp.push<int32_t>(arch_.swa_ring, err) &&
@@ -1596,9 +1904,17 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
       }
 
-      // 2g. Post-Attention RMSNorm -> h_norm (F32 + FP16 for FP16-WMMA MoE or FP16-paired for GEMV MoE!).
+      // 2g. Optional FFN Loop Controller + Post-Attention RMSNorm -> h_norm.
+      uint64_t ffn_norm_in_va = sc_va(sc_.h_off);
+      if (v.apply_ctrl) {
+        const auto& ll = dev_loop_layers_[static_cast<size_t>(l - loop_sidecar_.start)];
+        if (!emit_loop_ctrl(ll, 3, sc_va(sc_.h_off), sc_va(sc_.loop_x_ctrl_off))) {
+          return false;
+        }
+        ffn_norm_in_va = sc_va(sc_.loop_x_ctrl_off);
+      }
       if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
-            return kp.push_ptr(sc_va(sc_.h_off), err) &&
+            return kp.push_ptr(ffn_norm_in_va, err) &&
                    kp.push_ptr(dl.post_attn_norm, err) &&
                    kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
                    kp.push_ptr(0ull, err) &&
@@ -1769,9 +2085,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
       }
 
-      // 2k. Fused MoE Residual Reduce-Add + Next Layer (or Final) RMSNorm!
-      if (l + 1 < arch_.n_layers) {
-        const auto& next_dl = dev_layers_[static_cast<size_t>(l + 1)];
+      // 2k. Fused MoE Residual Reduce-Add + Next Visit (or Final) RMSNorm!
+      const bool is_last_visit = (vi + 1u == visits_.size());
+      if (fuse_next_attn_norm(vi)) {
+        const auto& next_dl = dev_layers_[static_cast<size_t>(visits_[vi + 1u].layer)];
         if (!emit(k_.moe_reduce_rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
               return kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
                      kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
@@ -1786,7 +2103,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
             })) {
           return false;
         }
-      } else if (fuse_final_norm) {
+      } else if (is_last_visit && fuse_final_norm) {
         if (!emit(k_.moe_reduce_rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
               return kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
                      kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
@@ -1810,6 +2127,23 @@ class HearthAqlEngine final : public HearthAqlBackend {
             })) {
           return false;
         }
+      }
+
+      if (v.record_state) {
+        const int32_t st_idx = loop_sidecar_.end - 1 - l;
+        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                     kp.push_ptr(0ull, err) &&
+                     kp.push_ptr(cur_states_va, err) &&
+                     kp.push<int32_t>(st_idx, err) &&
+                     kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                     kp.push<float>(1e-6f, err);
+            })) {
+          return false;
+        }
+      }
+      if (v.swap_states) {
+        std::swap(prev_states_va, cur_states_va);
       }
     }
 
@@ -1916,12 +2250,17 @@ class HearthAqlEngine final : public HearthAqlBackend {
     size_t logit_h_off = 0, logit_h_norm_off = 0, logit_h_norm_bf16_off = 0;
     size_t logit_h_norm_q8_qs_off = 0, logit_h_norm_q8_d_off = 0;
     size_t argmax_ids_off = 0;
+    size_t loop_prelude_off = 0;
+    size_t loop_states_a_off = 0, loop_states_b_off = 0;
+    size_t loop_msgs_off = 0, loop_cat_off = 0, loop_z_off = 0, loop_x_ctrl_off = 0;
   };
 
   std::unique_ptr<catalyst::KfdRuntime> kfd_;
   catalyst::HsacoModule hsaco_{};
   KernelSet k_{};
   std::vector<catalyst::KfdBuffer> weight_slabs_;
+  catalyst::KfdBuffer loop_weights_buf_{};
+  std::vector<DevLoopLayerPtrs> dev_loop_layers_;
   uint64_t dev_token_embd_ = 0, dev_output_norm_ = 0;
   uint64_t dev_output_weight_ = 0, dev_output_weight_d_ = 0;
   int32_t dev_output_d_row_stride_ = 0;
@@ -1983,13 +2322,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
 
   void alloc_host_pools() {
     const size_t swa_elems =
-        static_cast<size_t>(arch_.n_swa_layers()) * static_cast<size_t>(opts_.max_slots) *
+        static_cast<size_t>(n_swa_kv_slots_) * static_cast<size_t>(opts_.max_slots) *
         static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.swa_ring) * 64u;
     host_swa_k_.assign(swa_elems, 0u);
     host_swa_v_.assign(swa_elems, 0u);
 
     const size_t glob_slots =
-        static_cast<size_t>(arch_.n_global_layers()) * static_cast<size_t>(total_global_pages_) *
+        static_cast<size_t>(n_glob_kv_slots_) * static_cast<size_t>(total_global_pages_) *
         static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(opts_.kv_page_tokens);
     const size_t head_payload =
         tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
@@ -2095,14 +2434,122 @@ class HearthAqlEngine final : public HearthAqlBackend {
     std::vector<float> v(static_cast<size_t>(M) * KVdim);
     std::vector<float> attn_o(static_cast<size_t>(M) * Qdim);
 
-    int32_t swa_i = 0, glob_i = 0;
-    for (int32_t l = 0; l < arch_.n_layers; ++l) {
+    const int32_t loop_S = loop_active_ ? (loop_sidecar_.end - loop_sidecar_.start) : 0;
+    const int32_t loop_R = loop_active_ ? loop_sidecar_.rank : 0;
+    std::vector<float> loop_prelude;
+    std::vector<float> prev_states, cur_states;
+    std::vector<float> loop_msgs, loop_x_ctrl;
+    if (loop_active_) {
+      loop_prelude.resize(static_cast<size_t>(M) * D);
+      prev_states.resize(static_cast<size_t>(loop_S) * M * D);
+      cur_states.resize(static_cast<size_t>(loop_S) * M * D);
+      loop_msgs.resize(4u * static_cast<size_t>(M) * D);
+      loop_x_ctrl.resize(static_cast<size_t>(M) * D);
+    }
+
+    auto host_unit_rms = [&](const float* src, float* dst, int32_t rows, float eps) {
+      for (int32_t m = 0; m < rows; ++m) {
+        const float* xr = src + static_cast<size_t>(m) * D;
+        float* yr = dst + static_cast<size_t>(m) * D;
+        double ss = 0.0;
+        for (int32_t d = 0; d < D; ++d) ss += static_cast<double>(xr[d]) * xr[d];
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / D + static_cast<double>(eps)));
+        for (int32_t d = 0; d < D; ++d) yr[d] = xr[d] * inv;
+      }
+    };
+    auto host_loop_messages = [&](const HearthLoopLayerWeights& ll) {
+      const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+      std::vector<float> sc(static_cast<size_t>(loop_S));
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t c = 0; c < 4; ++c) {
+          const float* qc = ll.query.data() + static_cast<size_t>(c) * D;
+          float mx = -1e30f;
+          for (int32_t s = 0; s < loop_S; ++s) {
+            const float* st = prev_states.data() + (static_cast<size_t>(s) * M + m) * D;
+            float dot = 0.0f;
+            for (int32_t d = 0; d < D; ++d) dot += qc[d] * st[d];
+            sc[static_cast<size_t>(s)] = dot * scale;
+            mx = std::max(mx, sc[static_cast<size_t>(s)]);
+          }
+          float sum = 0.0f;
+          for (int32_t s = 0; s < loop_S; ++s) {
+            sc[static_cast<size_t>(s)] = std::exp(sc[static_cast<size_t>(s)] - mx);
+            sum += sc[static_cast<size_t>(s)];
+          }
+          const float inv = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(loop_S));
+          float* dst = loop_msgs.data() + (static_cast<size_t>(c) * M + m) * D;
+          std::fill_n(dst, D, 0.0f);
+          for (int32_t s = 0; s < loop_S; ++s) {
+            const float wt = sc[static_cast<size_t>(s)] * inv;
+            const float* st = prev_states.data() + (static_cast<size_t>(s) * M + m) * D;
+            for (int32_t d = 0; d < D; ++d) dst[d] += wt * st[d];
+          }
+        }
+      }
+    };
+    auto host_loop_ctrl = [&](const HearthLoopLayerWeights& ll, int32_t site,
+                              const float* x_in, float* y_out) {
+      std::vector<float> cat(2u * static_cast<size_t>(D));
+      std::vector<float> z(static_cast<size_t>(loop_R));
+      const float* dw = ll.down[static_cast<size_t>(site)].data();
+      const float* gw = ll.gain[static_cast<size_t>(site)].data();
+      const float* fw = ll.forget[static_cast<size_t>(site)].data();
+      for (int32_t m = 0; m < M; ++m) {
+        const float* xm = x_in + static_cast<size_t>(m) * D;
+        const float* mm = loop_msgs.data() + (static_cast<size_t>(site) * M + m) * D;
+        host_unit_rms(xm, cat.data(), 1, 1e-6f);
+        host_unit_rms(mm, cat.data() + D, 1, 1e-6f);
+        for (int32_t r = 0; r < loop_R; ++r) {
+          const float* wr = dw + static_cast<size_t>(r) * (2u * D);
+          float acc = 0.0f;
+          for (int32_t j = 0; j < 2 * D; ++j) acc += cat[static_cast<size_t>(j)] * wr[j];
+          z[static_cast<size_t>(r)] = acc;
+        }
+        float* ym = y_out + static_cast<size_t>(m) * D;
+        for (int32_t d = 0; d < D; ++d) {
+          float gl = 0.0f, fl = 0.0f;
+          const float* gdr = gw + static_cast<size_t>(d) * loop_R;
+          const float* fdr = fw + static_cast<size_t>(d) * loop_R;
+          for (int32_t r = 0; r < loop_R; ++r) {
+            gl += z[static_cast<size_t>(r)] * gdr[r];
+            fl += z[static_cast<size_t>(r)] * fdr[r];
+          }
+          const float g = std::tanh(gl);
+          const float f = std::tanh(fl);
+          ym[d] = xm[d] - f * xm[d] + g * mm[d];
+        }
+      }
+    };
+
+    for (size_t vi = 0; vi < visits_.size(); ++vi) {
+      const auto& vis = visits_[vi];
+      const int32_t l = vis.layer;
       const auto& lw = host_weights_.layers[static_cast<size_t>(l)];
-      const int32_t pool_idx = lw.is_swa ? (swa_i++) : (glob_i++);
-      rmsnorm(h.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
-      q8_matvec(lw.attn_q_weight.data, reinterpret_cast<const float*>(lw.attn_q_bias.data), hn.data(), q.data(), M, Qdim, D, false);
-      q8_matvec(lw.attn_k_weight.data, reinterpret_cast<const float*>(lw.attn_k_bias.data), hn.data(), k.data(), M, KVdim, D, false);
-      q8_matvec(lw.attn_v_weight.data, reinterpret_cast<const float*>(lw.attn_v_bias.data), hn.data(), v.data(), M, KVdim, D, false);
+      const int32_t pool_idx = vis.pool_idx;
+      if (vis.save_prelude) {
+        std::memcpy(loop_prelude.data(), h.data(), h.size() * sizeof(float));
+      }
+      if (vis.load_prelude) {
+        std::memcpy(h.data(), loop_prelude.data(), h.size() * sizeof(float));
+      }
+      if (vis.apply_ctrl) {
+        const auto& ll = loop_sidecar_.layers[static_cast<size_t>(l - loop_sidecar_.start)];
+        host_loop_messages(ll);
+        host_loop_ctrl(ll, 0, h.data(), loop_x_ctrl.data());
+        rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
+        q8_matvec(lw.attn_q_weight.data, reinterpret_cast<const float*>(lw.attn_q_bias.data), hn.data(), q.data(), M, Qdim, D, false);
+        host_loop_ctrl(ll, 1, h.data(), loop_x_ctrl.data());
+        rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
+        q8_matvec(lw.attn_k_weight.data, reinterpret_cast<const float*>(lw.attn_k_bias.data), hn.data(), k.data(), M, KVdim, D, false);
+        host_loop_ctrl(ll, 2, h.data(), loop_x_ctrl.data());
+        rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
+        q8_matvec(lw.attn_v_weight.data, reinterpret_cast<const float*>(lw.attn_v_bias.data), hn.data(), v.data(), M, KVdim, D, false);
+      } else {
+        rmsnorm(h.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
+        q8_matvec(lw.attn_q_weight.data, reinterpret_cast<const float*>(lw.attn_q_bias.data), hn.data(), q.data(), M, Qdim, D, false);
+        q8_matvec(lw.attn_k_weight.data, reinterpret_cast<const float*>(lw.attn_k_bias.data), hn.data(), k.data(), M, KVdim, D, false);
+        q8_matvec(lw.attn_v_weight.data, reinterpret_cast<const float*>(lw.attn_v_bias.data), hn.data(), v.data(), M, KVdim, D, false);
+      }
 
       // YaRN RoPE + KV scatter.
       for (int32_t m = 0; m < M; ++m) {
@@ -2262,8 +2709,14 @@ class HearthAqlEngine final : public HearthAqlBackend {
                   attn_o.data(), h.data(), M, D, Qdim, true);
       }
 
-      // Post-attention RMSNorm + Router Top-4 Softmax + MXFP4 MoE + residual add.
-      rmsnorm(h.data(), reinterpret_cast<const float*>(lw.post_attn_norm.data), hn.data(), M);
+      // Post-attention RMSNorm (with optional FFN loop controller) + Router Top-4 Softmax + MXFP4 MoE.
+      if (vis.apply_ctrl) {
+        const auto& ll = loop_sidecar_.layers[static_cast<size_t>(l - loop_sidecar_.start)];
+        host_loop_ctrl(ll, 3, h.data(), loop_x_ctrl.data());
+        rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.post_attn_norm.data), hn.data(), M);
+      } else {
+        rmsnorm(h.data(), reinterpret_cast<const float*>(lw.post_attn_norm.data), hn.data(), M);
+      }
       const float* rw = reinterpret_cast<const float*>(lw.router_weight.data);
       const float* rb = reinterpret_cast<const float*>(lw.router_bias.data);
       const float* gb = reinterpret_cast<const float*>(lw.gate_exps_bias.data);
@@ -2350,6 +2803,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
           }
         }
       }
+      if (vis.record_state) {
+        const int32_t st_idx = loop_sidecar_.end - 1 - l;
+        host_unit_rms(h.data(), cur_states.data() + static_cast<size_t>(st_idx) * M * D, M, 1e-6f);
+      }
+      if (vis.swap_states) {
+        std::swap(prev_states, cur_states);
+      }
     }
 
     // Final RMSNorm + Unembed for requested logit rows.
@@ -2385,6 +2845,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
   uint64_t global_kv_bytes_ = 0;
   uint64_t swa_kv_bytes_ = 0;
   uint64_t kv_gen_counter_ = 0;
+
+  HearthLoopSidecar loop_sidecar_{};
+  bool loop_active_ = false;
+  int32_t loop_passes_ = 1;
+  int32_t n_swa_kv_slots_ = 0;
+  int32_t n_glob_kv_slots_ = 0;
+  std::vector<LayerVisit> visits_;
 
   std::vector<SlotBook> slots_;
   std::vector<int32_t> free_pages_;

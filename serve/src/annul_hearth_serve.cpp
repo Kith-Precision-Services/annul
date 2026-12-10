@@ -57,6 +57,8 @@ struct CliOptions {
   bool enable_aql_rings{true};
   int32_t device_ordinal{0};
   std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
+  std::string loop_sidecar_path;
+  int32_t loop_passes{0};
   bool show_help{false};
 };
 
@@ -66,6 +68,8 @@ void print_usage(const char* argv0) {
       << "Options:\n"
       << "  --model <path>                 Path to Hearth GGUF (single or shard 1)\n"
       << "  --lora <path>[:scale]          LoRA GGUF merged at load time (repeatable; default scale 1.0)\n"
+      << "  --loop-sidecar <path>          Optional gated loop-sidecar GGUF (Hearth v9 / Airy v3)\n"
+      << "  --passes <N>                   Override loop pass count (0 = sidecar default, 1 = bare, >= 2 = gated)\n"
       << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
       << "  --port <port>                  TCP listen port (default: 8140)\n"
       << "  --alias <name>                 Served model ID alias (default: hearth-v6)\n"
@@ -129,6 +133,19 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.lora_adapters.push_back(std::move(spec));
+    } else if (arg == "--loop-sidecar") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.loop_sidecar_path = std::string(v);
+    } else if (arg == "--passes") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 16) {
+        err = "invalid --passes (expected 0..16): " + std::string(v);
+        return false;
+      }
+      opts.loop_passes = static_cast<int32_t>(n);
     } else if (arg == "--host") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -270,6 +287,8 @@ int main(int argc, char** argv) {
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.catalyst_hsaco_path = opts.hsaco_path;
   init_opts.lora_adapters = opts.lora_adapters;
+  init_opts.loop_sidecar_path = opts.loop_sidecar_path;
+  init_opts.loop_passes = opts.loop_passes;
 
   if (!backend->init(init_opts, err)) {
     std::cerr << "annul_hearth_serve: backend init failed: " << err << "\n";

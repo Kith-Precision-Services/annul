@@ -361,7 +361,89 @@ int main() {
     assert(eng.slot_state(0).seq_len == 0);
   }
 
-  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify, rollback, SWA-wrap guard & LoRA merge\n",
+  // Verify Hearth v9 / Airy v3 gated loop-sidecar:
+  //   1) Zero-init identity (query=0, gain=0, forget=0, down!=0) must match bare pass-1 bit-for-bit at @2 & @3!
+  //   2) Non-zero controllers (query/gain/forget != 0) must shift logits cleanly with per-pass KV partitioning.
+  {
+    constexpr uint64_t kD = 64, kR = 8;
+    auto make_loop_sidecar = [&](bool zero_init) -> std::vector<uint8_t> {
+      auto f32_bytes = [](size_t count, float val) {
+        std::vector<uint8_t> out(count * sizeof(float));
+        for (size_t i = 0; i < count; ++i) {
+          const float v = val * (1.0f + 0.01f * static_cast<float>(i % 7u));
+          std::memcpy(out.data() + i * sizeof(float), &v, sizeof(float));
+        }
+        return out;
+      };
+      static constexpr std::array<const char*, 4> kSites{"q", "k", "v", "ffn"};
+      std::vector<TSpec> lt;
+      // Loop layers [0, 2) on the 2-layer synthetic model (covers both SWA layer 0 and Global layer 1!).
+      for (int il = 0; il < 2; ++il) {
+        const std::string pfx = "blk." + std::to_string(il) + ".";
+        lt.push_back({pfx + "loop_msg_query.weight", 0, {kD, 4},
+                      f32_bytes(4 * kD, zero_init ? 0.0f : 0.15f)});
+        for (const char* s : kSites) {
+          const std::string sp = pfx + "loop_" + s + "_ctrl_";
+          lt.push_back({sp + "down.weight", 0, {2 * kD, kR}, f32_bytes(kR * 2 * kD, 0.08f)});
+          lt.push_back({sp + "gain.weight", 0, {kR, kD},
+                        f32_bytes(kD * kR, zero_init ? 0.0f : 0.12f)});
+          lt.push_back({sp + "forget.weight", 0, {kR, kD},
+                        f32_bytes(kD * kR, zero_init ? 0.0f : 0.06f)});
+        }
+      }
+      return emit_gguf(
+          {{"gpt-oss.loop.start", 0u}, {"gpt-oss.loop.end", 2u},
+           {"gpt-oss.loop.count", 3u}, {"gpt-oss.loop.gate_rank", static_cast<uint32_t>(kR)}},
+          {},
+          {{"general.architecture", "gpt-oss"}, {"general.type", "loop"}},
+          lt);
+    };
+
+    auto run_loop = [&](const std::vector<uint8_t>& sc_bytes, int32_t passes) -> std::vector<float> {
+      HearthAqlEngine eng;
+      HearthInitOptions opts{};
+      opts.max_slots = 4;
+      opts.max_ctx_per_slot = 512;
+      opts.total_global_kv_tokens = 1024;
+      opts.global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+      opts.loop_passes = passes;
+      std::string err;
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({s0, s1}, err, {}, &sc_bytes));
+      assert(eng.alloc_slot(0, 512, 5001, err));
+      assert(eng.alloc_slot(1, 512, 5002, err));
+      std::array<int32_t, 4> prompt{1, 5, 11, 19};
+      HearthMixedFrame pf{};
+      pf.prefill_owners = 1;
+      pf.prefill[0] = {0, 0, 4, prompt, true};
+      HearthForwardOutput out{};
+      assert(eng.forward_mixed_frame(pf, out, err));
+      std::array<int32_t, 3> ver0{7, 9, 13};
+      std::array<int32_t, 1> dec1{2};
+      HearthMixedFrame df{};
+      df.decode_owners = 2;
+      df.decode[0] = {0, 4, 3, ver0, true};
+      df.decode[1] = {1, 0, 1, dec1, true};
+      assert(eng.forward_mixed_frame(df, out, err));
+      for (float v : out.logits) assert(std::isfinite(v));
+      return std::vector<float>(out.logits.begin(), out.logits.begin() + 32);
+    };
+
+    const auto zero_sc = make_loop_sidecar(/*zero_init=*/true);
+    const auto active_sc = make_loop_sidecar(/*zero_init=*/false);
+
+    const auto z_p2 = run_loop(zero_sc, 2);
+    const auto z_p3 = run_loop(zero_sc, 3);
+    assert(max_diff(fp16, z_p2) < 1e-6f);
+    assert(max_diff(fp16, z_p3) < 1e-6f);
+
+    const auto act_p1 = run_loop(active_sc, 1);
+    const auto act_p3 = run_loop(active_sc, 3);
+    assert(max_diff(fp16, act_p1) < 1e-6f);
+    assert(max_diff(fp16, act_p3) > 1e-3f);
+  }
+
+  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify, rollback, SWA-wrap guard, LoRA merge & gated loop-sidecar\n",
               d8, d4);
   return 0;
 }

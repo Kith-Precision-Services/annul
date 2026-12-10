@@ -650,4 +650,128 @@ class HearthLoraSet {
   std::unordered_map<std::string, std::vector<HearthLoraContribution>> by_tensor_;
 };
 
+// ---------------------------------------------------------------------------
+// Clean-room Hearth v9 / Airy v3 Gated Loop-Sidecar GGUF Loader
+// ---------------------------------------------------------------------------
+// Loads a controllers-only loop sidecar GGUF (e.g. loop-gated-16-20.gguf, ~36 MB F32):
+//   KV: general.architecture = "gpt-oss", general.type = "loop",
+//       <arch>.loop.start, <arch>.loop.end, <arch>.loop.count, <arch>.loop.gate_rank
+//   Per looped layer il in [start, end) and site c in {q, k, v, ffn}:
+//       blk.{il}.loop_msg_query.weight       ne = [H, 4]    -> row-major [4, H]
+//       blk.{il}.loop_{c}_ctrl_down.weight   ne = [2*H, R]  -> row-major [R, 2*H]
+//       blk.{il}.loop_{c}_ctrl_gain.weight   ne = [R, H]    -> row-major [H, R]
+//       blk.{il}.loop_{c}_ctrl_forget.weight ne = [R, H]    -> row-major [H, R]
+struct HearthLoopLayerWeights {
+  int32_t layer = -1;
+  std::vector<float> query;                   // [4, H]
+  std::array<std::vector<float>, 4> down;     // each [R, 2*H]
+  std::array<std::vector<float>, 4> gain;     // each [H, R]
+  std::array<std::vector<float>, 4> forget;   // each [H, R]
+};
+
+struct HearthLoopSidecar {
+  std::string arch_name;
+  int32_t start = 0;
+  int32_t end = 0;
+  int32_t default_passes = 1;
+  int32_t rank = 0;
+  int32_t hidden = 0;
+  std::vector<HearthLoopLayerWeights> layers;  // size = end - start, indexed by (il - start)
+
+  [[nodiscard]] bool valid() const noexcept {
+    return start >= 0 && end > start && rank > 0 && hidden > 0 &&
+           layers.size() == static_cast<size_t>(end - start);
+  }
+
+  static HearthLoopSidecar from_file(const std::string& path, const HearthArchConfig& arch) {
+    const auto doc = GgufDocument::open(path);
+    return parse_document(doc, arch, path);
+  }
+
+  static HearthLoopSidecar from_memory(const std::vector<uint8_t>& bytes, const HearthArchConfig& arch) {
+    const auto doc = GgufDocument::from_memory(bytes);
+    return parse_document(doc, arch, "<memory-loop-sidecar>");
+  }
+
+ private:
+  static std::vector<float> decode_2d_f32(const GgufTensorView& tv, uint64_t exp_ne0, uint64_t exp_ne1,
+                                          const std::string& label) {
+    if (tv.n_dims != 2 || tv.ne[0] != exp_ne0 || tv.ne[1] != exp_ne1) {
+      throw std::runtime_error("Loop sidecar tensor shape mismatch for " + tv.name + " in " + label +
+                               ": expected [" + std::to_string(exp_ne0) + "," + std::to_string(exp_ne1) +
+                               "], got [" + std::to_string(tv.ne[0]) + "," + std::to_string(tv.ne[1]) + "]");
+    }
+    const size_t count = static_cast<size_t>(exp_ne0) * static_cast<size_t>(exp_ne1);
+    std::vector<float> out(count);
+    if (tv.format == VellumQuantFormat::F32) {
+      std::memcpy(out.data(), tv.data, count * sizeof(float));
+    } else if (tv.format == VellumQuantFormat::F16) {
+      for (size_t i = 0; i < count; ++i) out[i] = quant::f16_to_f32(quant::load_le16(tv.data + i * 2u));
+    } else if (tv.format == VellumQuantFormat::BF16) {
+      for (size_t i = 0; i < count; ++i) out[i] = quant::bf16_to_f32(quant::load_le16(tv.data + i * 2u));
+    } else {
+      throw std::runtime_error("Unsupported loop sidecar tensor dtype for " + tv.name + " in " + label);
+    }
+    return out;
+  }
+
+  static HearthLoopSidecar parse_document(const GgufDocument& doc, const HearthArchConfig& arch,
+                                          const std::string& label) {
+    HearthLoopSidecar out{};
+    out.arch_name = doc.kv_string("general.architecture").value_or("gpt-oss");
+    const std::string gtype(doc.kv_string("general.type").value_or(""));
+    if (gtype != "loop") {
+      throw std::runtime_error("Loop sidecar " + label + " has general.type='" + gtype + "' (expected 'loop')");
+    }
+    auto req_u32 = [&](const std::string& key) -> int32_t {
+      const auto v = doc.kv_u64(key);
+      if (!v.has_value()) {
+        throw std::runtime_error("Loop sidecar " + label + " missing required KV key: " + key);
+      }
+      return static_cast<int32_t>(*v);
+    };
+    out.start = req_u32(out.arch_name + ".loop.start");
+    out.end = req_u32(out.arch_name + ".loop.end");
+    out.default_passes = req_u32(out.arch_name + ".loop.count");
+    out.rank = req_u32(out.arch_name + ".loop.gate_rank");
+    out.hidden = arch.hidden;
+
+    if (out.start < 0 || out.end <= out.start || out.end > arch.n_layers) {
+      throw std::runtime_error("Loop sidecar " + label + " invalid layer range [" +
+                               std::to_string(out.start) + ", " + std::to_string(out.end) +
+                               ") for n_layers=" + std::to_string(arch.n_layers));
+    }
+    if (out.rank <= 0 || out.rank > 512) {
+      throw std::runtime_error("Loop sidecar " + label + " invalid gate_rank=" + std::to_string(out.rank));
+    }
+    if (out.default_passes < 1 || out.default_passes > 16) {
+      throw std::runtime_error("Loop sidecar " + label + " invalid loop.count=" + std::to_string(out.default_passes));
+    }
+
+    auto find_t = [&](const std::string& name) -> const GgufTensorView& {
+      const auto* tv = doc.find_tensor(name);
+      if (!tv) throw std::runtime_error("Loop sidecar " + label + " missing tensor: " + name);
+      return *tv;
+    };
+
+    static constexpr std::array<const char*, 4> kSites{"q", "k", "v", "ffn"};
+    const uint64_t H = static_cast<uint64_t>(arch.hidden);
+    const uint64_t R = static_cast<uint64_t>(out.rank);
+    out.layers.resize(static_cast<size_t>(out.end - out.start));
+    for (int32_t il = out.start; il < out.end; ++il) {
+      auto& lw = out.layers[static_cast<size_t>(il - out.start)];
+      lw.layer = il;
+      const std::string pfx = "blk." + std::to_string(il) + ".";
+      lw.query = decode_2d_f32(find_t(pfx + "loop_msg_query.weight"), H, 4u, label);
+      for (size_t c = 0; c < 4u; ++c) {
+        const std::string sp = pfx + "loop_" + kSites[c] + "_ctrl_";
+        lw.down[c] = decode_2d_f32(find_t(sp + "down.weight"), 2u * H, R, label);
+        lw.gain[c] = decode_2d_f32(find_t(sp + "gain.weight"), R, H, label);
+        lw.forget[c] = decode_2d_f32(find_t(sp + "forget.weight"), R, H, label);
+      }
+    }
+    return out;
+  }
+};
+
 }  // namespace kps::keel
