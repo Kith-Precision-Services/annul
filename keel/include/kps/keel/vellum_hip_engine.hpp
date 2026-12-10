@@ -13941,7 +13941,7 @@ class VellumHipEngine final : public VellumHipBackend {
       int32_t N,
       int32_t K) noexcept {
 #if defined(ANNUL_HAS_CATALYST_METAL)
-    if (M <= 16 && N <= 256 && (K & 3) == 0) {
+    if (M <= 64 && N <= 256 && (K & 3) == 0) {
       VELLUM_GPU_LAUNCH(
           f32_gemv_1row_wg, engine_hip_kernels::k_engine_f32_gemv_1row_wg<1>,
           static_cast<uint32_t>(N), 1, 1, 128, 1, 1,

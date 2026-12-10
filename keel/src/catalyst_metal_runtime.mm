@@ -63,19 +63,29 @@ std::filesystem::path current_executable_dir() {
 MTLCompileOptions* make_msl31_compile_options() {
   MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
   opts.languageVersion = MTLLanguageVersion3_1;
+  const char* fm_env = std::getenv("ANNUL_METAL_FAST_MATH");
+  const bool fast_math = !(fm_env != nullptr && fm_env[0] == '0');
 #if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
   if (@available(macOS 15.0, *)) {
-    opts.mathMode = MTLMathModeFast;
+    opts.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
   } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    opts.fastMathEnabled = YES;
+    opts.fastMathEnabled = fast_math ? YES : NO;
 #pragma clang diagnostic pop
   }
 #else
-  opts.fastMathEnabled = YES;
+  opts.fastMathEnabled = fast_math ? YES : NO;
 #endif
   return opts;
+}
+
+bool use_serial_compute_encoder() noexcept {
+  static const bool serial = []() {
+    const char* v = std::getenv("ANNUL_METAL_SERIAL_ENC");
+    return v != nullptr && v[0] == '1';
+  }();
+  return serial;
 }
 
 }  // namespace
@@ -92,6 +102,7 @@ struct MetalDevice::Impl {
 
   mutable std::mutex slabs_mu;
   std::vector<void*> active_slabs;  // non-owning pointers to live MetalUmaAlloc handles
+  std::vector<__unsafe_unretained id<MTLResource>> cached_resources;
 
   std::string device_name;
   std::string arch_name = "apple-metal3.1";
@@ -176,6 +187,7 @@ void MetalDevice::shutdown() noexcept {
     {
       std::lock_guard<std::mutex> lock(impl_->slabs_mu);
       impl_->active_slabs.clear();
+      impl_->cached_resources.clear();
     }
     impl_->queue = nil;
     impl_->device = nil;
@@ -227,6 +239,7 @@ bool MetalDevice::alloc_shared(size_t bytes, MetalUmaAlloc& out, std::string& er
     {
       std::lock_guard<std::mutex> lock(impl_->slabs_mu);
       impl_->active_slabs.push_back(retained);
+      impl_->cached_resources.push_back((__bridge id<MTLResource>)retained);
     }
     out.handle = retained;
     out.host_ptr = host_p;
@@ -247,8 +260,11 @@ void MetalDevice::free_shared(MetalUmaAlloc& alloc) noexcept {
       std::lock_guard<std::mutex> lock(impl_->slabs_mu);
       auto it = std::find(impl_->active_slabs.begin(), impl_->active_slabs.end(), alloc.handle);
       if (it != impl_->active_slabs.end()) {
-        *it = impl_->active_slabs.back();
+        const size_t idx = static_cast<size_t>(it - impl_->active_slabs.begin());
+        impl_->active_slabs[idx] = impl_->active_slabs.back();
         impl_->active_slabs.pop_back();
+        impl_->cached_resources[idx] = impl_->cached_resources.back();
+        impl_->cached_resources.pop_back();
       }
     }
     id<MTLBuffer> buf = (__bridge_transfer id<MTLBuffer>)alloc.handle;
@@ -274,14 +290,9 @@ void MetalDevice::bind_active_slabs_to_encoder(void* raw_compute_encoder) const 
   if (!raw_compute_encoder || !impl_) return;
   id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)raw_compute_encoder;
   std::lock_guard<std::mutex> lock(impl_->slabs_mu);
-  if (impl_->active_slabs.empty()) return;
-  std::vector<__unsafe_unretained id<MTLResource>> resources;
-  resources.reserve(impl_->active_slabs.size());
-  for (void* h : impl_->active_slabs) {
-    resources.push_back((__bridge id<MTLResource>)h);
-  }
-  [enc useResources:resources.data()
-              count:resources.size()
+  if (impl_->cached_resources.empty()) return;
+  [enc useResources:impl_->cached_resources.data()
+              count:impl_->cached_resources.size()
               usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
 }
 
@@ -328,10 +339,12 @@ bool MetalDevice::replay_sequence(
       err = "Catalyst-Metal: commandBuffer creation failed";
       return false;
     }
+    const bool serial_enc = use_serial_compute_encoder();
     id<MTLComputeCommandEncoder> enc =
-        [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [cb computeCommandEncoderWithDispatchType:(serial_enc ? MTLDispatchTypeSerial
+                                                              : MTLDispatchTypeConcurrent)];
     if (enc == nil) {
-      err = "Catalyst-Metal: concurrent computeCommandEncoder creation failed";
+      err = "Catalyst-Metal: computeCommandEncoder creation failed";
       return false;
     }
 
@@ -352,7 +365,7 @@ bool MetalDevice::replay_sequence(
         err = "Catalyst-Metal: replay_sequence arg slice out of bounds for " + d.kernel->name;
         return false;
       }
-      if (d.barrier && executed > 0u) {
+      if (!serial_enc && d.barrier && executed > 0u) {
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       }
       if (d.kernel->pso != last_pso) {
@@ -659,10 +672,12 @@ bool MetalBurstBuilder::begin(std::string& err) {
       err = "Catalyst-Metal: commandBuffer creation failed";
       return false;
     }
+    const bool serial_enc = use_serial_compute_encoder();
     id<MTLComputeCommandEncoder> enc =
-        [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [cb computeCommandEncoderWithDispatchType:(serial_enc ? MTLDispatchTypeSerial
+                                                              : MTLDispatchTypeConcurrent)];
     if (enc == nil) {
-      err = "Catalyst-Metal: concurrent computeCommandEncoder creation failed";
+      err = "Catalyst-Metal: computeCommandEncoder creation failed";
       return false;
     }
     impl_->dev.bind_active_slabs_to_encoder((__bridge void*)enc);
@@ -716,7 +731,7 @@ bool MetalBurstBuilder::push(
   }
 
   @autoreleasepool {
-    if (barrier && impl_->dispatches > 0u) {
+    if (!use_serial_compute_encoder() && barrier && impl_->dispatches > 0u) {
       [impl_->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     if (k.pso != impl_->last_pso) {
