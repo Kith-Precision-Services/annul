@@ -55,6 +55,12 @@ struct AttentionRowDesc {
   int32_t pos = 0;
 };
 
+struct AttentionSpanDesc {
+  int32_t slot = 0;
+  int32_t row_offset = 0;
+  int32_t n_rows = 0;
+};
+
 struct VellumAttentionConfig {
   int32_t n_q_heads = kDefaultQHeads;
   int32_t n_kv_heads = kDefaultKvHeads;
@@ -976,12 +982,6 @@ __device__ __forceinline__ uint4 attn_load_kv8_f16(
   }
 }
 
-struct AttentionSpanDesc {
-  int32_t slot;
-  int32_t row_offset;
-  int32_t n_rows;
-};
-
 __device__ __forceinline__ float4 attn_half4_load(const uint16_t* p) noexcept {
   const uint2 u = *reinterpret_cast<const uint2*>(p);
   const kps::keel::gpu_compat::fp16_t* h = reinterpret_cast<const kps::keel::gpu_compat::fp16_t*>(&u);
@@ -994,7 +994,7 @@ __device__ __forceinline__ float4 attn_half4_load(const uint16_t* p) noexcept {
 // Grid: (n_kv_heads, n_dec_spans, num_splits), Block: 96 (3 Wave32 warps = 3 GQA Q heads sharing kv_h).
 // All 3 GQA warps + up to 4 verify rows per owner share each 32 KB physical KV page in CU L1 cache
 // (up to 12x fewer UMA reads!), with uint2 coalesced 256B loads, 0 divisions, and fast exp2f online softmax.
-template <int32_t kMaxRows, int32_t kKvBits = 16>
+template <int32_t kMaxRows, int32_t kKvBits = 16, int32_t kGqaGroup = 3, bool kDirectOut = false>
 __device__ __forceinline__ void decode_split_part_gqa_impl(
     const AttentionRowDesc* __restrict__ rows,
     const AttentionSpanDesc* __restrict__ spans,
@@ -1020,14 +1020,17 @@ __device__ __forceinline__ void decode_split_part_gqa_impl(
     int32_t rel_extent,
     bool clamp_far_rel_bias,
     const uint16_t* __restrict__ scale_k = nullptr,
-    const uint16_t* __restrict__ scale_v = nullptr) {
+    const uint16_t* __restrict__ scale_v = nullptr,
+    const float* __restrict__ sink_logits = nullptr,
+    const float* __restrict__ gate_in = nullptr,
+    float* __restrict__ direct_out = nullptr) {
   const int32_t kv_h = static_cast<int32_t>(blockIdx.x);
   const int32_t sp_idx = static_cast<int32_t>(blockIdx.y);
   const int32_t sp = static_cast<int32_t>(blockIdx.z);
-  const int32_t g = static_cast<int32_t>(threadIdx.x) >> 5;     // 0..2
+  const int32_t g = static_cast<int32_t>(threadIdx.x) >> 5;     // 0..(kGqaGroup-1)
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;   // 0..31
-  const int32_t h = kv_h * 3 + g;
-  if (kv_h >= n_kv_heads || sp_idx >= n_spans || sp >= num_splits || g >= 3 || h >= n_q_heads) {
+  const int32_t h = kv_h * kGqaGroup + g;
+  if (kv_h >= n_kv_heads || sp_idx >= n_spans || sp >= num_splits || g >= kGqaGroup || h >= n_q_heads) {
     return;
   }
 
@@ -1060,16 +1063,23 @@ __device__ __forceinline__ void decode_split_part_gqa_impl(
 #pragma unroll
     for (int32_t r = 0; r < kMaxRows; ++r) {
       if (r < n_r) {
-        const size_t p_idx =
-            (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
-             static_cast<size_t>(h)) * static_cast<size_t>(num_splits) +
-            static_cast<size_t>(sp);
-        if (lane == 0) {
-          part_m[p_idx] = -INFINITY;
-          part_l[p_idx] = 0.0f;
+        if constexpr (kDirectOut) {
+          const size_t rh = static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
+                            static_cast<size_t>(h);
+          *reinterpret_cast<float4*>(direct_out + rh * 128u + static_cast<size_t>(d4)) =
+              make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+          const size_t p_idx =
+              (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
+               static_cast<size_t>(h)) * static_cast<size_t>(num_splits) +
+              static_cast<size_t>(sp);
+          if (lane == 0) {
+            part_m[p_idx] = -INFINITY;
+            part_l[p_idx] = 0.0f;
+          }
+          *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) =
+              make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) =
-            make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       }
     }
     return;
@@ -1105,7 +1115,6 @@ __device__ __forceinline__ void decode_split_part_gqa_impl(
   }
 
   const size_t pt_base = static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot);
-  const size_t kv_stride = static_cast<size_t>(n_kv_heads) * 128u;
   const int32_t swa_last_kstart =
       is_global ? 0 : ((pos_last - swa_window + 1 > 0) ? (pos_last - swa_window + 1) : 0);
   const bool fast_pow2 = (page_tokens == 64 && (is_global || swa_ring_tokens == 2048));
@@ -1277,15 +1286,42 @@ __device__ __forceinline__ void decode_split_part_gqa_impl(
 #pragma unroll
   for (int32_t r = 0; r < kMaxRows; ++r) {
     if (r < n_r) {
-      const size_t p_idx =
-          (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
-           static_cast<size_t>(h)) * static_cast<size_t>(num_splits) +
-          static_cast<size_t>(sp);
-      if (lane == 0) {
-        part_m[p_idx] = isfinite(m_cur[r]) ? (m_cur[r] * kLn2) : -INFINITY;
-        part_l[p_idx] = l_cur[r];
+      if constexpr (kDirectOut) {
+        const size_t rh = static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
+                          static_cast<size_t>(h);
+        const float pm = isfinite(m_cur[r]) ? (m_cur[r] * kLn2) : -INFINITY;
+        float m_glob = sink_logits ? sink_logits[rh] : -INFINITY;
+        if (isfinite(pm) && pm > m_glob) m_glob = pm;
+        float l_glob = sink_logits ? expf(sink_logits[rh] - m_glob) : 0.0f;
+        const float sc = (l_cur[r] > 0.0f && isfinite(pm)) ? expf(pm - m_glob) : 0.0f;
+        l_glob += l_cur[r] * sc;
+        const float o_scale = (l_glob > 0.0f) ? (sc / l_glob) : 0.0f;
+        float4 ov = make_float4(
+            o_reg[r].x * o_scale, o_reg[r].y * o_scale,
+            o_reg[r].z * o_scale, o_reg[r].w * o_scale);
+        if constexpr (kKvBits != 16) {
+          tq_kv::dev_fwht128_wave32_contig(ov, lane, /*inverse=*/true);
+        }
+        const size_t qh_off = rh * 128u + static_cast<size_t>(d4);
+        if (gate_in) {
+          const float4 gv = *reinterpret_cast<const float4*>(gate_in + qh_off);
+          ov.x *= attn_sigmoid_f32(gv.x);
+          ov.y *= attn_sigmoid_f32(gv.y);
+          ov.z *= attn_sigmoid_f32(gv.z);
+          ov.w *= attn_sigmoid_f32(gv.w);
+        }
+        *reinterpret_cast<float4*>(direct_out + qh_off) = ov;
+      } else {
+        const size_t p_idx =
+            (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
+             static_cast<size_t>(h)) * static_cast<size_t>(num_splits) +
+            static_cast<size_t>(sp);
+        if (lane == 0) {
+          part_m[p_idx] = isfinite(m_cur[r]) ? (m_cur[r] * kLn2) : -INFINITY;
+          part_l[p_idx] = l_cur[r];
+        }
+        *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) = o_reg[r];
       }
-      *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) = o_reg[r];
     }
   }
 }
@@ -1348,11 +1384,143 @@ __global__ void __launch_bounds__(96) k_flash_attn_decode_split_part_gqa_tq(
     int32_t d_rel,
     int32_t rel_extent,
     bool clamp_far_rel_bias) {
-  decode_split_part_gqa_impl<kMaxRows, kKvBits>(
+  decode_split_part_gqa_impl<kMaxRows, kKvBits, 3>(
       rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
       rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o, n_q_heads, n_kv_heads,
       page_tokens, swa_window, swa_ring_tokens, num_splits, d_rel, rel_extent, clamp_far_rel_bias,
       scale_k, scale_v);
+}
+
+// GQA-6 decode split-KV (Inkwell: 6 Wave32 warps = 192 threads sharing 1 KV page in L1!).
+template <int32_t kMaxRows>
+__global__ void __launch_bounds__(192) k_flash_attn_decode_split_part_gqa6_f16(
+    const AttentionRowDesc* __restrict__ rows,
+    const AttentionSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  decode_split_part_gqa_impl<kMaxRows, 16, 6>(
+      rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o, n_q_heads, n_kv_heads,
+      page_tokens, swa_window, swa_ring_tokens, num_splits, d_rel, rel_extent, clamp_far_rel_bias);
+}
+
+template <int32_t kMaxRows, int32_t kKvBits>
+__global__ void __launch_bounds__(192) k_flash_attn_decode_split_part_gqa6_tq(
+    const AttentionRowDesc* __restrict__ rows,
+    const AttentionSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  decode_split_part_gqa_impl<kMaxRows, kKvBits, 6>(
+      rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o, n_q_heads, n_kv_heads,
+      page_tokens, swa_window, swa_ring_tokens, num_splits, d_rel, rel_extent, clamp_far_rel_bias,
+      scale_k, scale_v);
+}
+
+// Single-pass GQA-6 decode (num_splits == 1): fuses sink softmax + optional inverse FWHT +
+// sigmoid gate + direct float4 write to d_attn_out, eliminating split_o DRAM traffic and 48 reduce barriers.
+template <int32_t kMaxRows>
+__global__ void __launch_bounds__(192) k_flash_attn_decode_direct_gqa6_f16(
+    const AttentionRowDesc* __restrict__ rows,
+    const AttentionSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    const float* __restrict__ sink_logits,
+    const float* __restrict__ gate_in,
+    float* __restrict__ out,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  decode_split_part_gqa_impl<kMaxRows, 16, 6, true>(
+      rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      rel_bias_preproj, r_clipped, rel_bias_w, nullptr, nullptr, nullptr, n_q_heads, n_kv_heads,
+      page_tokens, swa_window, swa_ring_tokens, /*num_splits=*/1, d_rel, rel_extent,
+      clamp_far_rel_bias, nullptr, nullptr, sink_logits, gate_in, out);
+}
+
+template <int32_t kMaxRows, int32_t kKvBits>
+__global__ void __launch_bounds__(192) k_flash_attn_decode_direct_gqa6_tq(
+    const AttentionRowDesc* __restrict__ rows,
+    const AttentionSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    const float* __restrict__ sink_logits,
+    const float* __restrict__ gate_in,
+    float* __restrict__ out,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  decode_split_part_gqa_impl<kMaxRows, kKvBits, 6, true>(
+      rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      rel_bias_preproj, r_clipped, rel_bias_w, nullptr, nullptr, nullptr, n_q_heads, n_kv_heads,
+      page_tokens, swa_window, swa_ring_tokens, /*num_splits=*/1, d_rel, rel_extent,
+      clamp_far_rel_bias, scale_k, scale_v, sink_logits, gate_in, out);
 }
 
 // Kernel B2: RDNA3.5 (gfx1151) GQA-3 FP16 WMMA Decode/Verify Split-KV Kernel
@@ -1387,13 +1555,16 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
     bool clamp_far_rel_bias,
     const uint16_t* __restrict__ scale_k = nullptr,
     const uint16_t* __restrict__ scale_v = nullptr) {
-  const int32_t kv_h = static_cast<int32_t>(blockIdx.x);
+  const int32_t q_grp = static_cast<int32_t>(blockIdx.x);
+  const int32_t gqa_sub = (n_q_heads > n_kv_heads * 3) ? (n_q_heads / (n_kv_heads * 3)) : 1;
+  const int32_t kv_h = (gqa_sub == 1) ? q_grp : (q_grp / gqa_sub);
+  const int32_t q_head_base = q_grp * 3;
   const int32_t sp_idx = static_cast<int32_t>(blockIdx.y);
   const int32_t sp = static_cast<int32_t>(blockIdx.z);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t dh = tid >> 5;
   const int32_t lane = tid & 31;
-  if (kv_h >= n_kv_heads || sp_idx >= n_spans || sp >= num_splits || tid >= 64) return;
+  if (kv_h >= n_kv_heads || q_head_base >= n_q_heads || sp_idx >= n_spans || sp >= num_splits || tid >= 64) return;
 
   const AttentionSpanDesc span = spans[sp_idx];
   const int32_t slot = span.slot;
@@ -1427,7 +1598,7 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
     for (int32_t q_idx = dh; q_idx < n_q; q_idx += 2) {
       const int32_t r = q_idx / 3;
       const int32_t g = q_idx - r * 3;
-      const int32_t h = kv_h * 3 + g;
+      const int32_t h = q_head_base + g;
       const size_t p_idx =
           (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
            static_cast<size_t>(h)) * static_cast<size_t>(num_splits) +
@@ -1462,7 +1633,7 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
     if (q_idx < n_q) {
       const int32_t r = q_idx / 3;
       const int32_t g = q_idx - r * 3;
-      const int32_t h = kv_h * 3 + g;
+      const int32_t h = q_head_base + g;
       const size_t qh_off =
           (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
            static_cast<size_t>(h)) * 128u + static_cast<size_t>(lane << 2);
@@ -1486,7 +1657,7 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
       if (q_idx < n_q && clamp_far_rel_bias && rel_extent > 0) {
         const int32_t r = q_idx / 3;
         const int32_t g = q_idx - r * 3;
-        const int32_t h = kv_h * 3 + g;
+        const int32_t h = q_head_base + g;
         rbf = dev_eval_rel_bias(
                   row0 + r, h, n_q_heads, rel_extent, d_rel, rel_extent, true,
                   rel_bias_preproj, r_clipped, rel_bias_w) *
@@ -1672,7 +1843,7 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
       } else {
         const int32_t r = r_local / 3;
         const int32_t g = r_local - r * 3;
-        const int32_t h = kv_h * 3 + g;
+        const int32_t h = q_head_base + g;
         const int32_t qpos = pos0 + r;
         const int32_t qkstart =
             is_global ? 0 : ((qpos - swa_window + 1 > 0) ? (qpos - swa_window + 1) : 0);
@@ -1806,7 +1977,7 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
     if (r_local < n_q) {
       const int32_t r = r_local / 3;
       const int32_t g = r_local - r * 3;
-      const int32_t h = kv_h * 3 + g;
+      const int32_t h = q_head_base + g;
       const size_t p_idx =
           (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
            static_cast<size_t>(h)) * static_cast<size_t>(num_splits) +
@@ -2957,7 +3128,10 @@ __global__ void __launch_bounds__(384, 1) k_flash_attn_prefill_gqa3_q32_dsplit_f
     const float* __restrict__ r_clipped = nullptr,
     const float* __restrict__ rel_bias_w = nullptr,
     uint16_t* __restrict__ out_bf16 = nullptr) {
-  const int32_t kv_h = static_cast<int32_t>(blockIdx.x);
+  const int32_t q_grp = static_cast<int32_t>(blockIdx.x);
+  const int32_t gqa_sub = (n_q_heads > n_kv_heads * 3) ? (n_q_heads / (n_kv_heads * 3)) : 1;
+  const int32_t kv_h = (gqa_sub == 1) ? q_grp : (q_grp / gqa_sub);
+  const int32_t q_head_base = q_grp * 3;
   const int32_t wg_q = static_cast<int32_t>(blockIdx.y) * 32;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;   // 0..11
@@ -2966,7 +3140,7 @@ __global__ void __launch_bounds__(384, 1) k_flash_attn_prefill_gqa3_q32_dsplit_f
   const int32_t dh = wave & 1;     // 0 (d=0..63) or 1 (d=64..127)
   const int32_t g = qt_g >> 1;     // 0..2 (GQA head within group)
   const int32_t qt = qt_g & 1;     // 0..1 (16-row tile within 32-row WG tile)
-  const int32_t h = kv_h * 3 + g;
+  const int32_t h = q_head_base + g;
   if (wg_q >= span_rows || kv_h >= n_kv_heads || h >= n_q_heads || head_dim != 128) return;
 
   using half16 = kps::keel::gpu_compat::fp16_vec16_t;
@@ -3061,7 +3235,7 @@ __global__ void __launch_bounds__(384, 1) k_flash_attn_prefill_gqa3_q32_dsplit_f
     float4 rv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (rr < wg_rows) {
       const int32_t r_abs = row_base + wg_q + rr;
-      const int32_t h_r = kv_h * 3 + g_r;
+      const int32_t h_r = q_head_base + g_r;
       const size_t r_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
                             static_cast<size_t>(h_r)) * 16u + static_cast<size_t>(rc);
       rv = *reinterpret_cast<const float4*>(r_clipped + r_off);
@@ -3476,7 +3650,10 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     const uint16_t* __restrict__ rel_bias_w_f16 = nullptr,
     const uint16_t* __restrict__ scale_k = nullptr,
     const uint16_t* __restrict__ scale_v = nullptr) {
-  const int32_t kv_h = static_cast<int32_t>(blockIdx.x);
+  const int32_t q_grp = static_cast<int32_t>(blockIdx.x);
+  const int32_t gqa_sub = (n_q_heads > n_kv_heads * 3) ? (n_q_heads / (n_kv_heads * 3)) : 1;
+  const int32_t kv_h = (gqa_sub == 1) ? q_grp : (q_grp / gqa_sub);
+  const int32_t q_head_base = q_grp * 3;
   const int32_t wg_q = static_cast<int32_t>(blockIdx.y) * 32;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;   // 0..11
@@ -3485,7 +3662,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
   const int32_t dh = wave & 1;     // 0..1
   const int32_t g = qt_g >> 1;     // 0..2
   const int32_t qt = qt_g & 1;     // 0..1
-  const int32_t h = kv_h * 3 + g;
+  const int32_t h = q_head_base + g;
   if (wg_q >= span_rows || kv_h >= n_kv_heads || h >= n_q_heads || head_dim != 128) return;
 
   using half2 = kps::keel::gpu_compat::fp16_vec2_t;
@@ -3639,7 +3816,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     float4 rv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (rr < wg_rows) {
       const int32_t r_abs = row_base + wg_q + rr;
-      const int32_t h_r = kv_h * 3 + g_r;
+      const int32_t h_r = q_head_base + g_r;
       const size_t r_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
                             static_cast<size_t>(h_r)) * 16u + static_cast<size_t>(rc);
       rv = *reinterpret_cast<const float4*>(r_clipped + r_off);

@@ -107,6 +107,15 @@ struct SyntheticGgufBuilder {
     kvs.push_back({std::move(key), std::move(b)});
   }
 
+  void add_str_array(std::string key, const std::vector<std::string>& vals) {
+    std::vector<uint8_t> b;
+    push_le<uint32_t>(b, static_cast<uint32_t>(GgufValueType::Array));
+    push_le<uint32_t>(b, static_cast<uint32_t>(GgufValueType::String));
+    push_le<uint64_t>(b, static_cast<uint64_t>(vals.size()));
+    for (const auto& s : vals) push_str(b, s);
+    kvs.push_back({std::move(key), std::move(b)});
+  }
+
   void add_tensor(std::string name, std::vector<uint64_t> dims, VellumQuantFormat fmt,
                   uint8_t fill = 0x5A) {
     std::array<uint64_t, 4> ne{1, 1, 1, 1};
@@ -522,6 +531,257 @@ void test_malformed_gguf_refusals() {
   }
 }
 
+void populate_inkling2_synthetic(SyntheticGgufBuilder& b, bool sparse_full_4608,
+                                 const std::vector<uint32_t>& expert_counts) {
+  const uint32_t n_layers = static_cast<uint32_t>(expert_counts.size());
+  const uint32_t H = sparse_full_4608 ? 4608 : 256;
+  const uint32_t I = sparse_full_4608 ? 2304 : 256;
+  const uint32_t HQ = sparse_full_4608 ? 48 : 6;
+  const uint32_t HKV = sparse_full_4608 ? 8 : 1;
+  const uint32_t HD = sparse_full_4608 ? 128 : 64;
+  const uint32_t VP = sparse_full_4608 ? 201024 : 512;
+  const uint32_t VU = sparse_full_4608 ? 200058 : 500;
+  const uint32_t DR = 16;
+  const uint32_t RE = sparse_full_4608 ? 1024 : 64;
+  const uint32_t SWA = sparse_full_4608 ? 1024 : 128;
+
+  std::vector<int32_t> q_arr(n_layers, static_cast<int32_t>(HQ));
+  std::vector<int32_t> kv_arr(n_layers, static_cast<int32_t>(HKV));
+  std::vector<bool> swa_pat(n_layers, true);
+  for (uint32_t l = 5; l < n_layers; l += 6) swa_pat[l] = false;
+
+  b.add_string("general.architecture", "inkling2");
+  b.add_u32("inkling2.block_count", n_layers);
+  b.add_u32("inkling2.context_length", 1048576);
+  b.add_u32("inkling2.embedding_length", H);
+  b.add_u32("inkling2.expert_feed_forward_length", I);
+  b.add_u32_array("inkling2.expert_count", expert_counts);
+  b.add_u32("inkling2.expert_used_count", 8);
+  b.add_i32_array("inkling2.attention.head_count", q_arr);
+  b.add_i32_array("inkling2.attention.head_count_kv", kv_arr);
+  b.add_u32("inkling2.attention.key_length", HD);
+  b.add_u32("inkling2.attention.sliding_window", SWA);
+  b.add_bool_array("inkling2.attention.sliding_window_pattern", swa_pat);
+  b.add_u32("inkling2.shortconv.l_cache", 4);
+  b.add_u32("inkling2.attention.relative_length", DR);
+  b.add_u32("inkling2.attention.relative_extent", RE);
+  b.add_u32("inkling2.attn_res.block_size", 6);
+  b.add_u32("inkling2.vocab_size", VP);
+  b.add_u32("inkling2.vocab_size_unpadded", VU);
+  b.add_f32("inkling2.expert_weights_scale", 8.0f);
+  b.add_f32("inkling2.final_logit_softcapping", 30.0f);
+
+  auto add_t = [&](std::string name, std::vector<uint64_t> dims, VellumQuantFormat fmt) {
+    if (sparse_full_4608) {
+      b.add_sparse_tensor(std::move(name), std::move(dims), fmt);
+    } else {
+      b.add_tensor(std::move(name), std::move(dims), fmt);
+    }
+  };
+
+  add_t("token_embd.weight", {H, VP}, VellumQuantFormat::Q8_0);
+  add_t("token_embd_norm.weight", {H}, VellumQuantFormat::F32);
+  add_t("output.weight", {H, VP}, VellumQuantFormat::Q8_0);
+  add_t("output_norm.weight", {H}, VellumQuantFormat::F32);
+  add_t("output_res_query.weight", {H}, VellumQuantFormat::F32);
+
+  for (uint32_t l = 0; l < n_layers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    const bool is_swa = swa_pat[l];
+    const uint32_t E_l = expert_counts[l];
+    if (is_swa) {
+      add_t(p + "attn_norm.weight", {H}, VellumQuantFormat::F32);
+    }
+    add_t(p + "attn_q.weight", {H, uint64_t(HQ) * HD}, VellumQuantFormat::Q8_0);
+    add_t(p + "attn_k.weight", {H, uint64_t(HKV) * HD}, VellumQuantFormat::Q8_0);
+    add_t(p + "attn_v.weight", {H, uint64_t(HKV) * HD}, VellumQuantFormat::Q8_0);
+    add_t(p + "attn_gate.weight", {H, uint64_t(HQ) * HD}, VellumQuantFormat::Q8_0);
+    add_t(p + "attn_output.weight", {uint64_t(HQ) * HD, H}, VellumQuantFormat::Q8_0);
+    add_t(p + "attn_k_conv.weight", {4, uint64_t(HKV) * HD}, VellumQuantFormat::F32);
+    add_t(p + "attn_v_conv.weight", {4, uint64_t(HKV) * HD}, VellumQuantFormat::F32);
+    add_t(p + "attn_post_conv.weight", {4, H}, VellumQuantFormat::F32);
+    add_t(p + "attn_q_clip.weight", {HD, HQ}, VellumQuantFormat::F32);
+    add_t(p + "attn_rel.weight", {H, uint64_t(DR) * HQ}, VellumQuantFormat::Q8_0);
+    add_t(p + "attn_rel_bias.weight", {DR, is_swa ? SWA : RE}, VellumQuantFormat::F32);
+    add_t(p + "attn_rel_clip.weight", {DR, HQ}, VellumQuantFormat::F32);
+    add_t(p + "attn_sink_proj.weight", {H, HQ}, VellumQuantFormat::Q8_0);
+    if (l > 0) {
+      if (is_swa) {
+        add_t(p + "attn_res_query.weight", (l % 2 == 0) ? std::vector<uint64_t>{H, 1}
+                                                        : std::vector<uint64_t>{H},
+              VellumQuantFormat::F32);
+      } else {
+        add_t(p + "attn_res_query.weight", {H, 3}, VellumQuantFormat::F32);
+      }
+    }
+    if (!is_swa) {
+      add_t(p + "attn_q_inp_norm.weight", {H}, VellumQuantFormat::F32);
+      add_t(p + "attn_k_inp_norm.weight", {H}, VellumQuantFormat::F32);
+      add_t(p + "attn_v_inp_norm.weight", {H}, VellumQuantFormat::F32);
+      add_t(p + "attn_k_conv_proj.weight", {H, 4 * uint64_t(HKV)}, VellumQuantFormat::Q8_0);
+      add_t(p + "attn_v_conv_proj.weight", {H, 4 * uint64_t(HKV)}, VellumQuantFormat::Q8_0);
+    }
+    add_t(p + "ffn_norm.weight", {H}, VellumQuantFormat::F32);
+    add_t(p + "ffn_gate_inp.weight", {H, E_l}, VellumQuantFormat::F32);
+    add_t(p + "exp_probs_b.bias", {E_l}, VellumQuantFormat::F32);
+    add_t(p + "ffn_gate_up_exps.weight", {H, 2 * uint64_t(I), E_l}, VellumQuantFormat::IQ2_XXS);
+    add_t(p + "ffn_down_exps.weight", {I, H, E_l}, VellumQuantFormat::IQ2_S);
+    add_t(p + "ffn_post_conv.weight", {4, H}, VellumQuantFormat::F32);
+    add_t(p + "ffn_res_query.weight", {H}, VellumQuantFormat::F32);
+  }
+}
+
+void test_synthetic_inkling2_ragged_and_inkwell_dspark() {
+  // 1. In-memory non-looped inkling2 with ragged experts + IQ2_XXS W13 + IQ2_S W2.
+  {
+    const std::vector<uint32_t> counts{16, 23, 19, 31, 25, 29};
+    SyntheticGgufBuilder b;
+    populate_inkling2_synthetic(b, false, counts);
+    const auto raw = b.build_bytes();
+    const auto doc = GgufDocument::from_memory(raw);
+    const auto weights = bind_vellum_model_weights(doc);
+
+    assert(weights.config.arch_name == "inkling2");
+    assert(!weights.config.arch.is_looped);
+    assert(weights.config.arch.n_phys_layers == 6);
+    assert(weights.config.arch.n_visits == 6);
+    assert(weights.config.arch.has_ragged_experts);
+    assert(weights.config.arch.n_experts == 31);
+    assert(weights.config.vocab_padded == 512);
+    assert(weights.config.arch.vocab_unpadded == 500);
+    assert(weights.bound_tensor_count == doc.tensors().size());
+    for (size_t l = 0; l < counts.size(); ++l) {
+      const auto& lw = weights.layers[l];
+      assert(!lw.is_loop_layer);
+      assert(!lw.loop_ctrl.has_value());
+      assert(lw.is_swa == (l != 5));
+      assert(lw.n_experts == static_cast<int32_t>(counts[l]));
+      assert(lw.ffn_gate_inp.format == VellumQuantFormat::F32);
+      assert(lw.ffn_gate_up_exps.format == VellumQuantFormat::IQ2_XXS);
+      assert(lw.ffn_down_exps.format == VellumQuantFormat::IQ2_S);
+      assert(lw.gu_expert_stride_bytes == lw.ffn_gate_up_exps.n_bytes / counts[l]);
+      assert(lw.dn_expert_stride_bytes == lw.ffn_down_exps.n_bytes / counts[l]);
+    }
+  }
+
+  // 2. Full-scale sparse inkling2 (D=4608, I=2304, GQA-6, 48 layers, ragged up to 256, vocab 201024/200058).
+  const std::string sparse_path =
+      "/tmp/annul_inkling2_recut_test_" + std::to_string(::getpid()) + ".gguf";
+  {
+    std::vector<uint32_t> counts(48);
+    for (uint32_t l = 0; l < 48; ++l) {
+      counts[l] = (l == 17) ? 256u : (183u + ((l * 13u) % 70u));
+    }
+    SyntheticGgufBuilder b;
+    populate_inkling2_synthetic(b, true, counts);
+    b.write_sparse_file(sparse_path);
+    const auto doc = GgufDocument::open(sparse_path);
+    const auto weights = bind_vellum_model_weights(doc);
+    assert(weights.config.arch.n_phys_layers == 48);
+    assert(weights.config.arch.n_visits == 48);
+    assert(weights.config.arch.hidden == 4608);
+    assert(weights.config.arch.inter == 2304);
+    assert(weights.config.arch.n_q_heads == 48);
+    assert(weights.config.arch.n_kv_heads == 8);
+    assert(weights.config.arch.n_experts == 256);
+    assert(weights.config.arch.vocab_padded == 201024);
+    assert(weights.config.arch.vocab_unpadded == 200058);
+    assert(weights.bound_tensor_count == 1092u);
+    ::unlink(sparse_path.c_str());
+  }
+
+  // 3. Negative checks: ragged > 256 experts and stray loop tensor on inkling2 refused.
+  {
+    SyntheticGgufBuilder b;
+    populate_inkling2_synthetic(b, false, {16, 257, 16, 16, 16, 16});
+    const auto raw = b.build_bytes();
+    const auto doc = GgufDocument::from_memory(raw);
+    expect_throws([&] { (void)bind_vellum_model_weights(doc); }, "inkling2 >256 experts");
+  }
+  {
+    SyntheticGgufBuilder b;
+    populate_inkling2_synthetic(b, false, {16, 16, 16, 16, 16, 16});
+    b.add_tensor("blk.0.loop_msg_query.weight", {256, 4}, VellumQuantFormat::F32);
+    const auto raw = b.build_bytes();
+    const auto doc = GgufDocument::from_memory(raw);
+    expect_throws([&] { (void)bind_vellum_model_weights(doc); }, "inkling2 stray loop tensor");
+  }
+
+  // 4. Inkwell DSpark v2 (5 layers [T,T,F,T,T], 8 taps [5,11,17,23,29,35,41,48], Full RoPE 128, Markov head).
+  {
+    SyntheticGgufBuilder b;
+    const uint32_t H = 64, I = 256, HQ = 6, HKV = 1, HD = 16, MR = 16, V = 128;
+    b.add_string("general.architecture", "dflash");
+    b.add_string("general.basename", "Inkling-2");
+    b.add_string("general.size_label", "Small");
+    b.add_u32("dflash.block_count", 5);
+    b.add_u32("dflash.context_length", 1048576);
+    b.add_u32("dflash.embedding_length", H);
+    b.add_u32("dflash.feed_forward_length", I);
+    b.add_u32("dflash.attention.head_count", HQ);
+    b.add_u32("dflash.attention.head_count_kv", HKV);
+    b.add_u32("dflash.attention.key_length", HD);
+    b.add_u32("dflash.block_size", 8);
+    b.add_u32("dflash.attention.sliding_window", 1025);
+    b.add_u32("dflash.rope.dimension_count", HD);
+    b.add_f32("dflash.rope.freq_base", 1000000.0f);
+    b.add_f32("dflash.final_logit_softcapping", 30.0f);
+    b.add_u32_array("dflash.target_layers", {5, 11, 17, 23, 29, 35, 41, 48});
+    b.add_bool_array("dflash.attention.sliding_window_pattern", {true, true, false, true, true});
+    b.add_bool("dflash.has_markov_context", true);
+    b.add_bool("dflash.has_confidence_head", false);
+    b.add_bool("dflash.sample_from_anchor", false);
+    b.add_str_array("tokenizer.ggml.tokens", std::vector<std::string>(V, "t"));
+
+    b.add_tensor("token_embd_norm.weight", {H}, VellumQuantFormat::F32);
+    b.add_tensor("output_norm.weight", {H}, VellumQuantFormat::F32);
+    b.add_tensor("markov_ctx_mix.weight", {8}, VellumQuantFormat::F32);
+    b.add_tensor("markov_ctx_norm.weight", {H}, VellumQuantFormat::F32);
+    b.add_tensor("mask_embd.weight", {H, 7}, VellumQuantFormat::BF16);
+    b.add_tensor("joint_proj.weight", {2 * H + 2 * MR, 3 * MR}, VellumQuantFormat::BF16);
+    b.add_tensor("joint_proj.bias", {3 * MR}, VellumQuantFormat::F32);
+    b.add_tensor("markov_w1.weight", {MR, V}, VellumQuantFormat::BF16);
+    b.add_tensor("markov_w2.weight", {MR, V}, VellumQuantFormat::BF16);
+    b.add_tensor("markov_w2.bias", {V}, VellumQuantFormat::F32);
+
+    for (int l = 0; l < 5; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      b.add_tensor(p + "attn_norm.weight", {H}, VellumQuantFormat::F32);
+      b.add_tensor(p + "attn_q.weight", {H, uint64_t(HQ) * HD}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "attn_k.weight", {H, uint64_t(HKV) * HD}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "attn_v.weight", {H, uint64_t(HKV) * HD}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "attn_output.weight", {uint64_t(HQ) * HD, H}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "attn_k_ctx.weight", {H, uint64_t(HKV) * HD}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "attn_v_ctx.weight", {H, uint64_t(HKV) * HD}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "attn_q_norm.weight", {HD}, VellumQuantFormat::F32);
+      b.add_tensor(p + "attn_k_norm.weight", {HD}, VellumQuantFormat::F32);
+      b.add_tensor(p + "attn_k_ctx_norm.weight", {HD}, VellumQuantFormat::F32);
+      b.add_tensor(p + "ffn_norm.weight", {H}, VellumQuantFormat::F32);
+      b.add_tensor(p + "ffn_gate.weight", {H, I}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "ffn_up.weight", {H, I}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "ffn_down.weight", {I, H}, VellumQuantFormat::BF16);
+      b.add_tensor(p + "ctx_norm.weight", {H}, VellumQuantFormat::F32);
+      b.add_tensor(p + "ctx_mix.weight", {8}, VellumQuantFormat::F32);
+    }
+
+    const auto raw = b.build_bytes();
+    const auto doc = GgufDocument::from_memory(raw);
+    const auto dw = bind_vellum_dspark_weights(doc);
+    assert(dw.bound_tensor_count == 90u);
+    assert(dw.config.arch.is_inkwell_v2);
+    assert(dw.config.arch.n_layers == 5);
+    assert(dw.config.arch.n_taps == 8);
+    assert(dw.config.arch.markov_rank == static_cast<int32_t>(MR));
+    assert(dw.config.arch.rope_dims == static_cast<int32_t>(HD));
+    assert(dw.config.arch.rope_theta == 1000000.0f);
+    assert(dw.config.arch.vocab_unpadded == static_cast<int32_t>(V));
+    assert(dw.config.arch.is_swa_layer(0) && dw.config.arch.is_swa_layer(1) &&
+           !dw.config.arch.is_swa_layer(2) && dw.config.arch.is_swa_layer(3) &&
+           dw.config.arch.is_swa_layer(4));
+    assert(dw.config.target_layers == (std::vector<int32_t>{5, 11, 17, 23, 29, 35, 41, 48}));
+  }
+}
+
 int verify_real_gguf(const std::string& path) {
   const auto doc = GgufDocument::open(path);
   const auto arch = doc.kv_string("general.architecture");
@@ -529,12 +789,15 @@ int verify_real_gguf(const std::string& path) {
     std::cerr << "FAIL: missing general.architecture in " << path << '\n';
     return 1;
   }
-  if (*arch == "inkling2_loop") {
+  if (*arch == "inkling2_loop" || *arch == "inkling2") {
     const auto w = bind_vellum_model_weights(doc);
-    std::cout << "GGUF_VELLUM_BIND_PASS path=" << path
+    std::cout << "GGUF_VELLUM_BIND_PASS arch=" << *arch
+              << " path=" << path
               << " tensors=" << w.bound_tensor_count << "/" << doc.tensors().size()
               << " layers=" << w.layers.size()
               << " visits=" << w.config.arch.n_visits
+              << " ragged=" << (w.config.arch.has_ragged_experts ? 1 : 0)
+              << " max_experts=" << w.config.arch.n_experts
               << " mixa_padded_layers=" << w.mixa_padded_down_layers
               << " stored_down_inter=" << w.config.arch.stored_down_inter
               << " total_weight_bytes=" << w.total_weight_bytes << '\n';
@@ -563,7 +826,8 @@ int main(int argc, char** argv) {
   }
   test_synthetic_vellum_in_memory_and_mixa_1280();
   test_synthetic_dspark_v1_and_v2();
+  test_synthetic_inkling2_ragged_and_inkwell_dspark();
   test_malformed_gguf_refusals();
-  std::cout << "VELLUM_GGUF_LOADER_PASS all=3\n";
+  std::cout << "VELLUM_GGUF_LOADER_PASS all=4\n";
   return 0;
 }

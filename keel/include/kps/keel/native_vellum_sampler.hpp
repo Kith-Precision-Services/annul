@@ -900,6 +900,13 @@ class NativeVellumSampler {
             params_.min_p_before_temp ? 1.0f : params_.temperature;
         cutoff = max_logit + scale * std::log(params_.min_p);
       }
+    } else if (params_.top_k <= 0 && params_.temperature > 0.0f) {
+      // Prune negligible-mass tail before sorting/exp over 200K vocab:
+      // exp(-32) * 200K ~= 2.5e-9 << 1e-4 (guaranteed below top_p < 0.9999);
+      // exp(-44) * 200K ~= 1.5e-14 (below double precision for top_p == 1.0).
+      const float margin =
+          (params_.top_p > 0.0f && params_.top_p < 0.9999f) ? 32.0f : 44.0f;
+      cutoff = max_logit - margin * params_.temperature;
     }
 
     if (!mask_words) {

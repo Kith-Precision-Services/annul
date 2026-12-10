@@ -403,8 +403,8 @@ void run_engine_end_to_end_tests() {
 }
 
 void test_wave7b_abi_and_bf16_parity() {
-  static_assert(std::is_trivially_copyable_v<engine_hip_kernels::EnginePtrs8>);
-  static_assert(sizeof(engine_hip_kernels::EnginePtrs8) == 8u * sizeof(const float*));
+  static_assert(std::is_trivially_copyable_v<engine_hip_kernels::EnginePtrs16>);
+  static_assert(sizeof(engine_hip_kernels::EnginePtrs16) == 16u * sizeof(const float*));
   static_assert(std::is_trivially_copyable_v<hip_gemm_moe::hip_kernels::FusedGemvSlabs6>);
   static_assert(std::is_trivially_copyable_v<hip_gemm_moe::ExpertTileTicket>);
   static_assert(std::is_trivially_copyable_v<hip_ops::ShortConvSpanDesc>);
@@ -449,10 +449,108 @@ void test_wave7b_abi_and_bf16_parity() {
   assert(quant::f32_to_bf16(std::bit_cast<float>(0x3f818000u)) == 0x3f82u);  // RNE tie to even
 }
 
+void test_inkwell_wave10_unified_memory_and_gates() {
+  // 1. Elastic 500k/1M global pool + <= 120 GiB UMA arena budget.
+  {
+    hip_arena::PagedKvConfig pcfg{};
+    pcfg.page_tokens = 64;
+    pcfg.n_global_visits = 8;
+    assert(pcfg.elastic_global_pool_pages_for_tokens(499968) == 7812u * 8u);
+  }
+  assert(hip_arena::compute_uma_arena_budget_bytes(124ull * 1024ull * 1024ull * 1024ull) ==
+         116ull * 1024ull * 1024ull * 1024ull);
+  assert(hip_arena::compute_uma_arena_budget_bytes(256ull * 1024ull * 1024ull * 1024ull) ==
+         hip_arena::kMaxUmaArenaBytes);
+
+  // 2. Inkwell non-looped scratch footprint stays <= 1.05 GiB at M=2080.
+  VellumArchConfig ink{};
+  ink.n_phys_layers = 48;
+  ink.n_visits = 48;
+  ink.is_looped = false;
+  ink.hidden = 4608;
+  ink.inter = 2304;
+  ink.stored_down_inter = 2304;
+  ink.n_experts = 256;
+  ink.top_k = 8;
+  ink.n_q_heads = 48;
+  ink.n_kv_heads = 8;
+  ink.head_dim = 128;
+  ink.d_rel = 16;
+  ink.rel_extent = 1024;
+  ink.vocab_size = 201024;
+  const size_t ink_bytes = VellumHipEngine::estimate_scratch_main_bytes(
+      ink, 2080, 32, 32, 256, 2304, 64, 18432, /*max_slots=*/8);
+  assert(ink_bytes <= 1050ull * 1024ull * 1024ull);
+
+  VellumArchConfig vellum = ink;
+  vellum.is_looped = true;
+  const size_t vellum_bytes = VellumHipEngine::estimate_scratch_main_bytes(
+      vellum, 2080, 32, 2080, 256, 2304, 64, 9216, /*max_slots=*/8);
+  assert(vellum_bytes > 2u * ink_bytes);
+
+  // 3. Unified turboquant_kv.hpp TQ4/TQ8 on Inkwell with kv_pool_tokens decoupling!
+  {
+    VellumHipEngine tq_eng;
+    VellumHipInitOptions tq_opts{};
+    tq_opts.max_slots = 8;
+    tq_opts.max_ctx_per_slot = 65536;
+    tq_opts.kv_pool_tokens = 1048576;
+    tq_opts.swa_ring_tokens = 2048;
+    tq_opts.kv_page_tokens = 64;
+    tq_opts.global_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+    std::string kverr;
+    assert(tq_eng.init(tq_opts, kverr));
+    VellumSyntheticModelSpec spec{};
+    spec.arch = ink;
+    spec.arch.is_looped = false;
+    spec.arch.n_visits = 6;
+    spec.arch.n_phys_layers = 6;
+    spec.layers.resize(6);
+    for (int32_t l = 0; l < 6; ++l) spec.layers[static_cast<size_t>(l)].is_swa = (l != 5);
+    std::vector<uint16_t> dummy_emb(16, 0u);
+    spec.token_embd_bf16 = dummy_emb.data();
+    spec.output_weight = dummy_emb.data();
+    assert(tq_eng.load_synthetic_model(spec, kverr));
+    assert(tq_eng.kv_manager() != nullptr);
+    assert(tq_eng.kv_manager()->config().global_kv_quant == tq_kv::VellumKvQuantMode::TQ4);
+    assert(tq_eng.kv_manager()->config().global_page_payload_bytes_per_plane() ==
+           64u * static_cast<size_t>(spec.arch.n_kv_heads) * 64u);
+    assert(tq_eng.kv_manager()->config().global_scale_page_bytes_per_plane() ==
+           64u * static_cast<size_t>(spec.arch.n_kv_heads) * 2u);
+    assert(tq_eng.kv_manager()->config().elastic_global_pool_pages_for_tokens(1048576) ==
+           16384u * 1u);
+    assert(tq_eng.kv_manager()->config().shared_global_token_capacity() == 8 * 4096);
+  }
+
+  // 4. Gate 1: Catalyst wait timeout & adaptive subframe chunks.
+  assert(VellumHipEngine::select_catalyst_wait_timeout_ms(true, 131072, nullptr) == 30000U);
+  assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 65536, nullptr) == 300000U);
+  assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, nullptr) == 300000U);
+  assert(VellumHipEngine::select_catalyst_wait_timeout_ms(true, 131072, "45000") == 45000U);
+  assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "500") == 10000U);
+  assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "99999999") == 3600000U);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(0) == 2048);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(262144) == 512);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(524288) == 256);
+
+  // 5. Gate 2: kInkwellSconvTailCap == 256 + rollback floor clamp.
+  static_assert(VellumHipEngine::inkwell_sconv_tail_cap() == 256,
+                "Gate 2 requires kInkwellSconvTailCap == 256");
+  int32_t flr = 8192;
+  int32_t end = 8448;
+  VellumHipEngine::clamp_sconv_tail_bounds(flr, end, 8248);
+  assert(end == 8248 && flr == 8192);
+  VellumHipEngine::clamp_sconv_tail_bounds(flr, end, 7000);
+  assert(end == 7000 && flr == 7000);
+  VellumHipEngine::clamp_sconv_tail_bounds(flr, end, 0);
+  assert(end == 0 && flr == 0);
+}
+
 }  // namespace
 
 int main() {
   test_wave7b_abi_and_bf16_parity();
+  test_inkwell_wave10_unified_memory_and_gates();
   run_engine_end_to_end_tests();
   std::puts("vellum_hip_engine_test: ALL PASS");
   return 0;

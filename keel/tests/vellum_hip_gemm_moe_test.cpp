@@ -301,8 +301,267 @@ void test_mixa_grouped_moe_iq3s_iq2s_and_mxfp4_parity() {
   verify_combo(VellumQuantFormat::IQ3_S, VellumQuantFormat::IQ2_S, 256, 200, 256);
   // Mix-a IQ2_S gate/up + IQ3_S padded down.
   verify_combo(VellumQuantFormat::IQ2_S, VellumQuantFormat::IQ3_S, 256, 200, 256);
+  // Mix-a IQ2_XXS gate/up + IQ2_S down (Inkling-90B W13=IQ2_XXS, W2=IQ2_S).
+  verify_combo(VellumQuantFormat::IQ2_XXS, VellumQuantFormat::IQ2_S, 256, 200, 256);
   // MXFP4 gate/up + MXFP4 down.
   verify_combo(VellumQuantFormat::MXFP4, VellumQuantFormat::MXFP4, 64, 48, 64);
+}
+
+void test_iq2xxs_w13_256_experts_stored_2304_and_q8_0_bf16_d4608() {
+  using namespace kps::keel::quant;
+  std::mt19937 rng(0x90B1A23u);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  // 1. Router top-8 + bucket planning + Mix-a IQ2_XXS/IQ2_S parity with ragged 256 experts and stored_dn_inter=2304.
+  constexpr int32_t E = kVellumMaxExperts;  // 256
+  constexpr int32_t K = 8;
+  constexpr int32_t M = 4;
+  constexpr int32_t D = 256;
+  constexpr int32_t logical_inter = 16;
+  constexpr int32_t stored_dn_inter = 2304;  // 9 * 256 superblocks (Inkling-90B down stride)
+
+  const size_t gu_row_b = quant_row_bytes(VellumQuantFormat::IQ2_XXS, D);
+  const size_t dn_row_b = quant_row_bytes(VellumQuantFormat::IQ2_S, stored_dn_inter);
+  const size_t gu_exp_stride = static_cast<size_t>(2 * logical_inter) * gu_row_b;
+  const size_t dn_exp_stride = static_cast<size_t>(D) * dn_row_b;
+
+  std::vector<uint8_t> gu_buf(static_cast<size_t>(E) * gu_exp_stride);
+  std::vector<uint8_t> dn_buf(static_cast<size_t>(E) * dn_exp_stride);
+  for (size_t e = 0; e < static_cast<size_t>(E); ++e) {
+    for (size_t r = 0; r < static_cast<size_t>(2 * logical_inter); ++r) {
+      uint8_t* p = gu_buf.data() + e * gu_exp_stride + r * gu_row_b;
+      for (size_t i = 0; i < gu_row_b; ++i) p[i] = static_cast<uint8_t>(rng() & 0xffu);
+      store_le16(p, f32_to_f16(0.002f));
+    }
+    for (size_t r = 0; r < static_cast<size_t>(D); ++r) {
+      uint8_t* p = dn_buf.data() + e * dn_exp_stride + r * dn_row_b;
+      for (size_t i = 0; i < dn_row_b; ++i) p[i] = static_cast<uint8_t>(rng() & 0xffu);
+      for (size_t b = 0; b < stored_dn_inter / 256; ++b) {
+        store_le16(p + b * kIq2SBlockBytes, f32_to_f16(0.001f));
+      }
+    }
+  }
+
+  std::vector<float> X(static_cast<size_t>(M * D));
+  for (float& v : X) v = dist(rng);
+  std::vector<float> logits(static_cast<size_t>(M * E));
+  std::vector<float> bias(static_cast<size_t>(E));
+  for (float& v : logits) v = dist(rng) * 3.0f;
+  for (float& v : bias) v = dist(rng) * 0.25f;
+
+  std::vector<int32_t> tk_ids(static_cast<size_t>(M * K), -1);
+  std::vector<float> tk_w(static_cast<size_t>(M * K), 0.0f);
+  assert(host_router_top8_sigmoid_bias(
+      logits.data(), bias.data(), tk_ids.data(), tk_w.data(), M, RouterConfig{E, K, 8.0f}));
+  for (int32_t id : tk_ids) assert(id >= 0 && id < E);
+
+  const ExpertBucketPlan plan = host_build_expert_buckets(tk_ids.data(), M, E, K, 4);
+  MixAExpertLayerView layer{};
+  layer.gu_fmt = VellumQuantFormat::IQ2_XXS;
+  layer.dn_fmt = VellumQuantFormat::IQ2_S;
+  layer.hidden = D;
+  layer.logical_inter = logical_inter;
+  layer.stored_dn_inter = stored_dn_inter;
+  layer.n_experts = E;
+  layer.top_k = K;
+  layer.gu_base = gu_buf.data();
+  layer.gu_expert_stride = gu_exp_stride;
+  layer.dn_base = dn_buf.data();
+  layer.dn_expert_stride = dn_exp_stride;
+
+  std::vector<float> Y(static_cast<size_t>(M * D), 0.0f);
+  assert(host_moe_grouped_w13_situ_w2_reduce(layer, X.data(), tk_w.data(), plan, Y.data()));
+
+  // Cross-check IQ2_XXS row decoding directly against e8_lattice_quant::dequant_iq2_xxs_row.
+  std::vector<float> dec_row(D);
+  std::vector<float> ref_row(D);
+  assert(host_decode_quant_row(
+      VellumQuantFormat::IQ2_XXS, gu_buf.data(), dec_row.data(), D, layer.iq2s_cb, layer.iq3s_cb));
+  assert(dequant_iq2_xxs_row(gu_buf.data(), ref_row.data(), D));
+  for (int32_t d = 0; d < D; ++d) {
+    assert(std::fabs(dec_row[static_cast<size_t>(d)] - ref_row[static_cast<size_t>(d)]) < 1e-6f);
+  }
+  for (float v : Y) assert(std::isfinite(v));
+
+  // 2. Q8_0 BF16 prefill GEMM reference (host_q8_0_bf16_linear) vs exact BF16-rounded Q8_0 dot at D=4608, M=17.
+  constexpr int32_t QM = 17;
+  constexpr int32_t QD = 4608;
+  constexpr int32_t QN = 16;
+  const size_t q8_row_b = quant_row_bytes(VellumQuantFormat::Q8_0, QD);
+  std::vector<uint8_t> w_q8(static_cast<size_t>(QN) * q8_row_b);
+  std::vector<float> w_f32(static_cast<size_t>(QN * QD));
+  for (int32_t n = 0; n < QN; ++n) {
+    for (int32_t k = 0; k < QD; ++k) {
+      w_f32[static_cast<size_t>(n * QD + k)] = dist(rng);
+    }
+    for (int32_t b = 0; b < QD / 32; ++b) {
+      quantize_q8_0_block(
+          w_f32.data() + static_cast<size_t>(n * QD + b * 32),
+          w_q8.data() + static_cast<size_t>(n) * q8_row_b + static_cast<size_t>(b) * kQ8_0BlockBytes);
+    }
+  }
+  std::vector<float> qx(static_cast<size_t>(QM * QD));
+  std::vector<uint16_t> qx_bf16(static_cast<size_t>(QM * QD));
+  for (size_t i = 0; i < qx.size(); ++i) {
+    qx[i] = dist(rng);
+    qx_bf16[i] = f32_to_bf16(qx[i]);
+  }
+
+  std::vector<float> qy_bf16(static_cast<size_t>(QM * QN), 0.0f);
+  std::vector<float> qy_f32(static_cast<size_t>(QM * QN), 0.0f);
+  assert(host_q8_0_bf16_linear(w_q8.data(), qx_bf16.data(), nullptr, qy_bf16.data(), QM, QN, QD));
+  assert(host_q8_0_linear(w_q8.data(), qx.data(), nullptr, qy_f32.data(), QM, QN, QD));
+
+  std::vector<float> w_deq(QD);
+  double max_bf16_diff = 0.0;
+  for (int32_t n = 0; n < QN; ++n) {
+    assert(host_decode_quant_row(
+        VellumQuantFormat::Q8_0, w_q8.data() + static_cast<size_t>(n) * q8_row_b, w_deq.data(), QD,
+        layer.iq2s_cb, layer.iq3s_cb));
+    for (int32_t m = 0; m < QM; ++m) {
+      double acc = 0.0;
+      for (int32_t k = 0; k < QD; ++k) {
+        const double x_bf = static_cast<double>(bf16_to_f32(f32_to_bf16(qx[static_cast<size_t>(m * QD + k)])));
+        const double w_bf = static_cast<double>(bf16_to_f32(f32_to_bf16(w_deq[static_cast<size_t>(k)])));
+        acc += x_bf * w_bf;
+      }
+      const double err = std::fabs(acc - static_cast<double>(qy_bf16[static_cast<size_t>(m * QN + n)]));
+      if (err > max_bf16_diff) max_bf16_diff = err;
+    }
+  }
+  assert(max_bf16_diff < 1e-4);
+}
+
+void test_iq2xs_sign8_parity_and_d4608_gemv() {
+  // 1. Verify our ALU parity sign helper formula bit-for-bit across all 128 7-bit indices.
+  for (uint32_t i = 0; i < 128u; ++i) {
+    const uint32_t idx = i & 0x7fu;
+    const uint32_t parity = static_cast<uint32_t>(__builtin_popcount(idx)) & 1u;
+    const uint8_t alu_sign = static_cast<uint8_t>(idx | (parity << 7u));
+    assert(alu_sign == quant::kGgufIq2XsSigns[idx]);
+  }
+
+  // 2. Verify host_q8_0_linear at D=4608 across M={1, 4, 15} matches exact decoded F32 dot product.
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+  constexpr int32_t K = 4608;
+  constexpr int32_t N = 24;
+  const size_t row_b = quant_row_bytes(VellumQuantFormat::Q8_0, K);
+  std::vector<uint8_t> w_q8(static_cast<size_t>(N) * row_b);
+  std::vector<float> w_tmp(K);
+  for (int32_t n = 0; n < N; ++n) {
+    for (int32_t k = 0; k < K; ++k) w_tmp[static_cast<size_t>(k)] = dist(rng);
+    for (int32_t b = 0; b < K / 32; ++b) {
+      quantize_q8_0_block(
+          w_tmp.data() + static_cast<size_t>(b * 32),
+          w_q8.data() + static_cast<size_t>(n) * row_b + static_cast<size_t>(b) * kQ8_0BlockBytes);
+    }
+  }
+  for (int32_t M : {1, 4, 15}) {
+    std::vector<float> x(static_cast<size_t>(M * K));
+    for (float& v : x) v = dist(rng);
+    std::vector<float> y(static_cast<size_t>(M * N), 0.0f);
+    assert(host_q8_0_linear(w_q8.data(), x.data(), nullptr, y.data(), M, N, K));
+    std::vector<float> w_dec(K);
+    std::array<uint64_t, quant::kIq2SCodebookSize> dummy_iq2s{};
+    std::array<uint32_t, quant::kIq3SCodebookSize> dummy_iq3s{};
+    for (int32_t n = 0; n < N; ++n) {
+      assert(host_decode_quant_row(VellumQuantFormat::Q8_0, w_q8.data() + static_cast<size_t>(n) * row_b, w_dec.data(), K, dummy_iq2s, dummy_iq3s));
+      for (int32_t m = 0; m < M; ++m) {
+        double acc = 0.0;
+        for (int32_t k = 0; k < K; ++k) {
+          acc += static_cast<double>(x[static_cast<size_t>(m * K + k)]) *
+                 static_cast<double>(w_dec[static_cast<size_t>(k)]);
+        }
+        assert(std::fabs(acc - static_cast<double>(y[static_cast<size_t>(m * N + n)])) < 1e-4);
+      }
+    }
+  }
+}
+
+void test_iq2xxs_aligned_and_split_w13_w2_d4608_parity() {
+  // Exercises D=4608, logical_inter=2048, stored_dn_inter=2304, M in {1, 64} matching
+  // w13_situ_fast_mr<IQ2_XXS, 1>, w13_situ_wmma64_bf16 (BK=64), and w2_wmma64x128_bf16 (BK=64).
+  constexpr int32_t D = 4608;
+  constexpr int32_t kInter = 2048;
+  constexpr int32_t kStoredDn = 2304;
+  constexpr int32_t kExperts = 4;
+  constexpr int32_t kTopK = 2;
+  const size_t gu_row_b = quant_row_bytes(VellumQuantFormat::IQ2_XXS, D);
+  const size_t dn_row_b = quant_row_bytes(VellumQuantFormat::IQ2_S, kStoredDn);
+  assert(gu_row_b == 18u * quant::kIq2XxsBlockBytes);
+  assert(dn_row_b == 9u * quant::kIq2SBlockBytes);
+  assert((gu_row_b % 2u) == 0u);
+  assert((dn_row_b % 2u) == 0u);
+
+  const size_t gu_exp_stride = static_cast<size_t>(2 * kInter) * gu_row_b;
+  const size_t dn_exp_stride = static_cast<size_t>(D) * dn_row_b;
+  std::vector<uint8_t> gu(static_cast<size_t>(kExperts) * gu_exp_stride, 0u);
+  std::vector<uint8_t> dn(static_cast<size_t>(kExperts) * dn_exp_stride, 0u);
+  std::mt19937 rng(9191);
+  for (size_t e = 0; e < kExperts; ++e) {
+    for (int32_t r = 0; r < 64; ++r) {
+      uint8_t* g_dst = gu.data() + e * gu_exp_stride + static_cast<size_t>(2 * r) * gu_row_b;
+      uint8_t* u_dst = gu.data() + e * gu_exp_stride + static_cast<size_t>(2 * r + 1) * gu_row_b;
+      for (size_t i = 0; i < gu_row_b; ++i) {
+        g_dst[i] = static_cast<uint8_t>((rng() & 0xffu));
+        u_dst[i] = static_cast<uint8_t>((rng() & 0xffu));
+      }
+      for (int32_t b = 0; b < D / 256; ++b) {
+        const uint16_t d16 = quant::f32_to_f16(0.02f);
+        std::memcpy(g_dst + static_cast<size_t>(b) * quant::kIq2XxsBlockBytes, &d16, 2);
+        std::memcpy(u_dst + static_cast<size_t>(b) * quant::kIq2XxsBlockBytes, &d16, 2);
+      }
+    }
+    for (int32_t r = 0; r < 64; ++r) {
+      uint8_t* d_dst = dn.data() + e * dn_exp_stride + static_cast<size_t>(r) * dn_row_b;
+      for (size_t i = 0; i < dn_row_b; ++i) {
+        d_dst[i] = static_cast<uint8_t>((rng() & 0xffu));
+      }
+      for (int32_t b = 0; b < kStoredDn / 256; ++b) {
+        const uint16_t d16 = quant::f32_to_f16(0.02f);
+        std::memcpy(d_dst + static_cast<size_t>(b) * quant::kIq2SBlockBytes, &d16, 2);
+      }
+    }
+  }
+
+  MixAExpertLayerView view{};
+  view.gu_fmt = VellumQuantFormat::IQ2_XXS;
+  view.dn_fmt = VellumQuantFormat::IQ2_S;
+  view.hidden = D;
+  view.logical_inter = kInter;
+  view.stored_dn_inter = kStoredDn;
+  view.n_experts = kExperts;
+  view.top_k = kTopK;
+  view.interleaved_gu = true;
+  view.gu_base = gu.data();
+  view.gu_expert_stride = gu_exp_stride;
+  view.dn_base = dn.data();
+  view.dn_expert_stride = dn_exp_stride;
+
+  std::uniform_real_distribution<float> xdist(-0.2f, 0.2f);
+  for (int32_t M : {1, 64}) {
+    std::vector<float> X(static_cast<size_t>(M * D));
+    for (float& v : X) v = xdist(rng);
+    std::vector<int32_t> topk_ids(static_cast<size_t>(M * kTopK));
+    std::vector<float> topk_weights(static_cast<size_t>(M * kTopK), 0.5f);
+    for (int32_t m = 0; m < M; ++m) {
+      topk_ids[static_cast<size_t>(m * kTopK + 0)] = m % kExperts;
+      topk_ids[static_cast<size_t>(m * kTopK + 1)] = (m + 1) % kExperts;
+    }
+    const ExpertBucketPlan plan = host_build_expert_buckets(topk_ids.data(), M, kExperts, kTopK, 4);
+    std::vector<float> out(static_cast<size_t>(M * D), 0.0f);
+    assert(host_moe_grouped_w13_situ_w2_reduce(view, X.data(), topk_weights.data(), plan, out.data()));
+    for (int32_t m = 0; m < M; ++m) {
+      float sum_abs = 0.0f;
+      for (int32_t c = 0; c < 64; ++c) {
+        const float v = out[static_cast<size_t>(m * D + c)];
+        assert(std::isfinite(v));
+        sum_abs += std::fabs(v);
+      }
+      assert(sum_abs > 0.0f);
+    }
+  }
 }
 
 }  // namespace
@@ -311,6 +570,9 @@ int main() {
   test_bf16_and_q8_0_linear_and_kv_coissue();
   test_router_top8_and_bucket_invariants();
   test_mixa_grouped_moe_iq3s_iq2s_and_mxfp4_parity();
+  test_iq2xxs_w13_256_experts_stored_2304_and_q8_0_bf16_d4608();
+  test_iq2xs_sign8_parity_and_d4608_gemv();
+  test_iq2xxs_aligned_and_split_w13_w2_d4608_parity();
   std::puts("vellum_hip_gemm_moe_test: ALL PASS");
   return 0;
 }

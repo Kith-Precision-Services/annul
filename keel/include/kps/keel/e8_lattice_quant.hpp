@@ -33,6 +33,11 @@ namespace kps::keel::quant {
 inline constexpr size_t kQ8_0BlockElems = 32;
 inline constexpr size_t kQ8_0BlockBytes = 34;
 
+inline constexpr size_t kIq2XxsBlockElems = 256;
+inline constexpr size_t kIq2XxsBlockBytes = 66;
+inline constexpr size_t kIq2XxsCodebookSize = 256;
+inline constexpr size_t kIq2XsSignTableSize = 128;
+
 inline constexpr size_t kIq2SBlockElems = 256;
 inline constexpr size_t kIq2SBlockBytes = 82;
 inline constexpr size_t kIq2SCodebookSize = 1024;
@@ -54,6 +59,20 @@ inline constexpr std::array<uint8_t, 3> kE8Iq2SMagnitudes{8u, 25u, 43u};
 constexpr void store_le16(uint8_t* p, uint16_t v) noexcept {
   p[0] = static_cast<uint8_t>(v & 0xffu);
   p[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+}
+
+[[nodiscard]] constexpr uint32_t load_le32(const uint8_t* p) noexcept {
+  return static_cast<uint32_t>(p[0]) |
+         (static_cast<uint32_t>(p[1]) << 8u) |
+         (static_cast<uint32_t>(p[2]) << 16u) |
+         (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+constexpr void store_le32(uint8_t* p, uint32_t v) noexcept {
+  p[0] = static_cast<uint8_t>(v & 0xffu);
+  p[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+  p[2] = static_cast<uint8_t>((v >> 16u) & 0xffu);
+  p[3] = static_cast<uint8_t>((v >> 24u) & 0xffu);
 }
 
 // ---------------------------------------------------------------------------
@@ -257,13 +276,13 @@ constexpr void store_le16(uint8_t* p, uint16_t v) noexcept {
   return kGrid;
 }
 
-// Validates mathematical invariants of any 1024-entry E8 IQ2_S codebook:
-//   - Strictly increasing packed uint64_t (guarantees 1024 unique vectors)
+// Validates mathematical invariants of any E8 {8, 25, 43}^8 codebook:
+//   - Strictly increasing packed uint64_t (guarantees unique vectors)
 //   - All 8 coordinates in {8, 25, 43}
 //   - Even E8 coset parity: count of coordinate 25 (k=1) is even
-[[nodiscard]] inline bool validate_e8_iq2s_codebook(
-    std::span<const uint64_t, kIq2SCodebookSize> grid) noexcept {
-  for (size_t i = 0; i < kIq2SCodebookSize; ++i) {
+[[nodiscard]] inline bool validate_e8_codebook_span(
+    std::span<const uint64_t> grid) noexcept {
+  for (size_t i = 0; i < grid.size(); ++i) {
     const uint64_t entry = grid[i];
     if (i > 0 && entry <= grid[i - 1]) return false;
     uint32_t parity = 0;
@@ -279,6 +298,16 @@ constexpr void store_le16(uint8_t* p, uint16_t v) noexcept {
     if (parity != 0u) return false;
   }
   return true;
+}
+
+[[nodiscard]] inline bool validate_e8_iq2s_codebook(
+    std::span<const uint64_t, kIq2SCodebookSize> grid) noexcept {
+  return validate_e8_codebook_span(grid);
+}
+
+[[nodiscard]] inline bool validate_e8_iq2xxs_codebook(
+    std::span<const uint64_t, kIq2XxsCodebookSize> grid) noexcept {
+  return validate_e8_codebook_span(grid);
 }
 
 // Validates mathematical invariants of any 512-entry 4D odd-integer IQ3_S codebook:
@@ -800,6 +829,207 @@ gguf_iq2s_format_codebook() noexcept {
 [[nodiscard]] inline const std::array<uint32_t, kIq3SCodebookSize>&
 gguf_iq3s_format_codebook() noexcept {
   return kGgufIq3SFormatCodebook;
+}
+
+// ---------------------------------------------------------------------------
+// Standard GGUF v3 IQ2_XXS (type 16) Format Codebook, Sign Table & Reference
+// ---------------------------------------------------------------------------
+// 256-entry E8 even-parity grid (iq2xxs_grid), 128-entry even-parity sign
+// table (ksigns_iq2xs), and bitmask (kmask_iq2xs) per GGUF v3 / ggml-common.h.
+inline constexpr std::array<uint8_t, 8> kGgufIq2XsMask = {
+    1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+};
+
+inline constexpr std::array<uint8_t, kIq2XsSignTableSize> kGgufIq2XsSigns = {
+      0u, 129u, 130u,   3u, 132u,   5u,   6u, 135u, 136u,   9u,  10u, 139u,  12u, 141u, 142u,  15u,
+    144u,  17u,  18u, 147u,  20u, 149u, 150u,  23u,  24u, 153u, 154u,  27u, 156u,  29u,  30u, 159u,
+    160u,  33u,  34u, 163u,  36u, 165u, 166u,  39u,  40u, 169u, 170u,  43u, 172u,  45u,  46u, 175u,
+     48u, 177u, 178u,  51u, 180u,  53u,  54u, 183u, 184u,  57u,  58u, 187u,  60u, 189u, 190u,  63u,
+    192u,  65u,  66u, 195u,  68u, 197u, 198u,  71u,  72u, 201u, 202u,  75u, 204u,  77u,  78u, 207u,
+     80u, 209u, 210u,  83u, 212u,  85u,  86u, 215u, 216u,  89u,  90u, 219u,  92u, 221u, 222u,  95u,
+     96u, 225u, 226u,  99u, 228u, 101u, 102u, 231u, 232u, 105u, 106u, 235u, 108u, 237u, 238u, 111u,
+    240u, 113u, 114u, 243u, 116u, 245u, 246u, 119u, 120u, 249u, 250u, 123u, 252u, 125u, 126u, 255u,
+};
+
+inline constexpr std::array<uint64_t, kIq2XxsCodebookSize> kGgufIq2XxsFormatCodebook = {
+    0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull,
+    0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x08080808082b0808ull,
+    0x08080808082b082bull, 0x08080808082b2b08ull, 0x08080808082b2b2bull, 0x0808080819080819ull,
+    0x0808080819081908ull, 0x0808080819190808ull, 0x0808080819192b08ull, 0x08080808192b0819ull,
+    0x08080808192b1908ull, 0x080808082b080808ull, 0x080808082b08082bull, 0x080808082b082b2bull,
+    0x080808082b2b082bull, 0x0808081908080819ull, 0x0808081908081908ull, 0x0808081908190808ull,
+    0x0808081908191919ull, 0x0808081919080808ull, 0x080808192b081908ull, 0x080808192b192b08ull,
+    0x0808082b08080808ull, 0x0808082b0808082bull, 0x0808082b082b082bull, 0x0808082b2b08082bull,
+    0x0808190808080819ull, 0x0808190808081908ull, 0x0808190808190808ull, 0x08081908082b0819ull,
+    0x08081908082b1908ull, 0x0808190819080808ull, 0x080819081908082bull, 0x0808190819082b08ull,
+    0x08081908192b0808ull, 0x080819082b080819ull, 0x080819082b081908ull, 0x080819082b190808ull,
+    0x080819082b2b1908ull, 0x0808191908080808ull, 0x080819190808082bull, 0x0808191908082b08ull,
+    0x08081919082b0808ull, 0x080819191908192bull, 0x08081919192b2b19ull, 0x080819192b080808ull,
+    0x080819192b190819ull, 0x0808192b08082b19ull, 0x0808192b08190808ull, 0x0808192b19080808ull,
+    0x0808192b2b081908ull, 0x0808192b2b2b1908ull, 0x08082b0808080808ull, 0x08082b0808081919ull,
+    0x08082b0808082b08ull, 0x08082b0808191908ull, 0x08082b08082b2b08ull, 0x08082b0819080819ull,
+    0x08082b0819081908ull, 0x08082b0819190808ull, 0x08082b081919082bull, 0x08082b082b082b08ull,
+    0x08082b1908081908ull, 0x08082b1919080808ull, 0x08082b2b0808082bull, 0x08082b2b08191908ull,
+    0x0819080808080819ull, 0x0819080808081908ull, 0x0819080808190808ull, 0x08190808082b0819ull,
+    0x0819080819080808ull, 0x08190808192b0808ull, 0x081908082b081908ull, 0x081908082b190808ull,
+    0x081908082b191919ull, 0x0819081908080808ull, 0x0819081908082b08ull, 0x08190819082b0808ull,
+    0x0819081919190808ull, 0x0819081919192b2bull, 0x081908192b080808ull, 0x0819082b082b1908ull,
+    0x0819082b19081919ull, 0x0819190808080808ull, 0x0819190808082b08ull, 0x08191908082b0808ull,
+    0x08191908082b1919ull, 0x0819190819082b19ull, 0x081919082b080808ull, 0x0819191908192b08ull,
+    0x08191919192b082bull, 0x0819192b08080808ull, 0x0819192b0819192bull, 0x08192b0808080819ull,
+    0x08192b0808081908ull, 0x08192b0808190808ull, 0x08192b0819080808ull, 0x08192b082b080819ull,
+    0x08192b1908080808ull, 0x08192b1908081919ull, 0x08192b192b2b0808ull, 0x08192b2b19190819ull,
+    0x082b080808080808ull, 0x082b08080808082bull, 0x082b080808082b2bull, 0x082b080819081908ull,
+    0x082b0808192b0819ull, 0x082b08082b080808ull, 0x082b08082b08082bull, 0x082b0819082b2b19ull,
+    0x082b081919082b08ull, 0x082b082b08080808ull, 0x082b082b0808082bull, 0x082b190808080819ull,
+    0x082b190808081908ull, 0x082b190808190808ull, 0x082b190819080808ull, 0x082b19081919192bull,
+    0x082b191908080808ull, 0x082b191919080819ull, 0x082b1919192b1908ull, 0x082b192b2b190808ull,
+    0x082b2b0808082b08ull, 0x082b2b08082b0808ull, 0x082b2b082b191908ull, 0x082b2b2b19081908ull,
+    0x1908080808080819ull, 0x1908080808081908ull, 0x1908080808190808ull, 0x1908080808192b08ull,
+    0x19080808082b0819ull, 0x19080808082b1908ull, 0x1908080819080808ull, 0x1908080819082b08ull,
+    0x190808081919192bull, 0x19080808192b0808ull, 0x190808082b080819ull, 0x190808082b081908ull,
+    0x190808082b190808ull, 0x1908081908080808ull, 0x19080819082b0808ull, 0x19080819192b0819ull,
+    0x190808192b080808ull, 0x190808192b081919ull, 0x1908082b08080819ull, 0x1908082b08190808ull,
+    0x1908082b19082b08ull, 0x1908082b1919192bull, 0x1908082b192b2b08ull, 0x1908190808080808ull,
+    0x1908190808082b08ull, 0x19081908082b0808ull, 0x190819082b080808ull, 0x190819082b192b19ull,
+    0x190819190819082bull, 0x19081919082b1908ull, 0x1908192b08080808ull, 0x19082b0808080819ull,
+    0x19082b0808081908ull, 0x19082b0808190808ull, 0x19082b0819080808ull, 0x19082b0819081919ull,
+    0x19082b1908080808ull, 0x19082b1919192b08ull, 0x19082b19192b0819ull, 0x19082b192b08082bull,
+    0x19082b2b19081919ull, 0x19082b2b2b190808ull, 0x1919080808080808ull, 0x1919080808082b08ull,
+    0x1919080808190819ull, 0x1919080808192b19ull, 0x19190808082b0808ull, 0x191908082b080808ull,
+    0x191908082b082b08ull, 0x1919081908081908ull, 0x191908191908082bull, 0x191908192b2b1908ull,
+    0x1919082b2b190819ull, 0x191919082b190808ull, 0x191919082b19082bull, 0x1919191908082b2bull,
+    0x1919192b08080819ull, 0x1919192b19191908ull, 0x19192b0808080808ull, 0x19192b0808190819ull,
+    0x19192b0808192b19ull, 0x19192b08192b1908ull, 0x19192b1919080808ull, 0x19192b2b08082b08ull,
+    0x192b080808081908ull, 0x192b080808190808ull, 0x192b080819080808ull, 0x192b0808192b2b08ull,
+    0x192b081908080808ull, 0x192b081919191919ull, 0x192b082b08192b08ull, 0x192b082b192b0808ull,
+    0x192b190808080808ull, 0x192b190808081919ull, 0x192b191908190808ull, 0x192b19190819082bull,
+    0x192b19192b081908ull, 0x192b2b081908082bull, 0x2b08080808080808ull, 0x2b0808080808082bull,
+    0x2b08080808082b2bull, 0x2b08080819080819ull, 0x2b0808082b08082bull, 0x2b08081908081908ull,
+    0x2b08081908192b08ull, 0x2b08081919080808ull, 0x2b08082b08190819ull, 0x2b08190808080819ull,
+    0x2b08190808081908ull, 0x2b08190808190808ull, 0x2b08190808191919ull, 0x2b08190819080808ull,
+    0x2b081908192b0808ull, 0x2b08191908080808ull, 0x2b0819191908192bull, 0x2b0819192b191908ull,
+    0x2b08192b08082b19ull, 0x2b08192b19080808ull, 0x2b08192b192b0808ull, 0x2b082b080808082bull,
+    0x2b082b1908081908ull, 0x2b082b2b08190819ull, 0x2b19080808081908ull, 0x2b19080808190808ull,
+    0x2b190808082b1908ull, 0x2b19080819080808ull, 0x2b1908082b2b0819ull, 0x2b1908190819192bull,
+    0x2b1908192b080808ull, 0x2b19082b19081919ull, 0x2b19190808080808ull, 0x2b191908082b082bull,
+    0x2b19190819081908ull, 0x2b19191919190819ull, 0x2b192b082b080819ull, 0x2b192b19082b0808ull,
+    0x2b2b08080808082bull, 0x2b2b080819190808ull, 0x2b2b08082b081919ull, 0x2b2b081908082b19ull,
+    0x2b2b082b08080808ull, 0x2b2b190808192b08ull, 0x2b2b2b0819190808ull, 0x2b2b2b1908081908ull,
+};
+
+[[nodiscard]] inline const std::array<uint64_t, kIq2XxsCodebookSize>&
+gguf_iq2xxs_format_codebook() noexcept {
+  return kGgufIq2XxsFormatCodebook;
+}
+
+struct Q8KBlock {
+  float d = 0.0f;
+  int8_t qs[kIq2XxsBlockElems]{};
+  int16_t bsums[kIq2XxsBlockElems / 16]{};
+};
+static_assert(sizeof(Q8KBlock) == sizeof(float) + kIq2XxsBlockElems + (kIq2XxsBlockElems / 16) * sizeof(int16_t));
+
+// IQ2_XXS (GGUF type 16): 256 elements = 66 bytes:
+//   [0..1]  fp16 d
+//   [2..65] qs[32] uint16_t (8 sub-blocks of 32 elements = 8 bytes each:
+//            bytes 0..3 = 4 grid indices aux8[0..3],
+//            uint32 aux32[1] = 4 x 7-bit ksigns_iq2xs indices + 4-bit scale)
+inline void dequant_iq2_xxs_block(
+    const uint8_t* src,
+    float* dst,
+    std::span<const uint64_t, kIq2XxsCodebookSize> codebook = gguf_iq2xxs_format_codebook()) noexcept {
+  const float d = f16_to_f32(load_le16(src));
+  const uint8_t* qs = src + 2;
+
+  for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+    const uint8_t* sub = qs + ib32 * 8u;
+    const uint32_t aux32_1 = load_le32(sub + 4u);
+    const float db = d * (0.5f + static_cast<float>(aux32_1 >> 28u)) * 0.25f;
+
+    for (uint32_t l = 0; l < 4u; ++l) {
+      const uint64_t grid_entry = codebook[sub[l]];
+      const uint8_t signs = kGgufIq2XsSigns[(aux32_1 >> (7u * l)) & 127u];
+      float* out = dst + (ib32 * 4u + l) * 8u;
+      for (uint32_t j = 0; j < 8u; ++j) {
+        const float mag = static_cast<float>((grid_entry >> (8u * j)) & 0xffu);
+        out[j] = db * mag * ((signs & kGgufIq2XsMask[j]) ? -1.0f : 1.0f);
+      }
+    }
+  }
+}
+
+inline bool dequant_iq2_xxs_row(
+    const uint8_t* src,
+    float* dst,
+    size_t n,
+    std::span<const uint64_t, kIq2XxsCodebookSize> codebook = gguf_iq2xxs_format_codebook()) noexcept {
+  if ((n % kIq2XxsBlockElems) != 0) return false;
+  const size_t nb = n / kIq2XxsBlockElems;
+  for (size_t b = 0; b < nb; ++b) {
+    dequant_iq2_xxs_block(src + b * kIq2XxsBlockBytes, dst + b * kIq2XxsBlockElems, codebook);
+  }
+  return true;
+}
+
+// Reference IQ2_XXS x Q8_K dot product matching ggml_vec_dot_iq2_xxs_q8_K_generic bit-for-bit.
+inline bool vec_dot_iq2_xxs_q8_k(
+    const uint8_t* vx,
+    const Q8KBlock* vy,
+    size_t n,
+    float& out_sum,
+    std::span<const uint64_t, kIq2XxsCodebookSize> codebook = gguf_iq2xxs_format_codebook()) noexcept {
+  if ((n % kIq2XxsBlockElems) != 0) return false;
+  const size_t nb = n / kIq2XxsBlockElems;
+  float sumf = 0.0f;
+  for (size_t b = 0; b < nb; ++b) {
+    const uint8_t* blk = vx + b * kIq2XxsBlockBytes;
+    const float d = f16_to_f32(load_le16(blk)) * vy[b].d;
+    const uint8_t* qs = blk + 2;
+    const int8_t* q8 = vy[b].qs;
+    int32_t bsum = 0;
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+      const uint8_t* sub = qs + ib32 * 8u;
+      const uint32_t aux32_1 = load_le32(sub + 4u);
+      const uint32_t ls = 2u * (aux32_1 >> 28u) + 1u;
+      int32_t sumi = 0;
+      for (uint32_t l = 0; l < 4u; ++l) {
+        const uint64_t grid_entry = codebook[sub[l]];
+        const uint8_t signs = kGgufIq2XsSigns[(aux32_1 >> (7u * l)) & 127u];
+        for (uint32_t j = 0; j < 8u; ++j) {
+          const int32_t mag = static_cast<int32_t>((grid_entry >> (8u * j)) & 0xffu);
+          sumi += mag * static_cast<int32_t>(q8[j]) * ((signs & kGgufIq2XsMask[j]) ? -1 : 1);
+        }
+        q8 += 8;
+      }
+      bsum += sumi * static_cast<int32_t>(ls);
+    }
+    sumf += d * static_cast<float>(bsum);
+  }
+  out_sum = 0.125f * sumf;
+  return true;
+}
+
+// Reference IQ2_XXS x FP32 dot product.
+inline bool vec_dot_iq2_xxs_f32(
+    const uint8_t* vx,
+    const float* vy,
+    size_t n,
+    float& out_sum,
+    std::span<const uint64_t, kIq2XxsCodebookSize> codebook = gguf_iq2xxs_format_codebook()) noexcept {
+  if ((n % kIq2XxsBlockElems) != 0) return false;
+  const size_t nb = n / kIq2XxsBlockElems;
+  double acc = 0.0;
+  std::array<float, kIq2XxsBlockElems> tmp{};
+  for (size_t b = 0; b < nb; ++b) {
+    dequant_iq2_xxs_block(vx + b * kIq2XxsBlockBytes, tmp.data(), codebook);
+    const float* y = vy + b * kIq2XxsBlockElems;
+    for (size_t i = 0; i < kIq2XxsBlockElems; ++i) {
+      acc += static_cast<double>(tmp[i]) * static_cast<double>(y[i]);
+    }
+  }
+  out_sum = static_cast<float>(acc);
+  return true;
 }
 
 }  // namespace kps::keel::quant

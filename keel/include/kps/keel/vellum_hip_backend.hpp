@@ -36,12 +36,17 @@ inline constexpr int32_t kVellumMaxMixedPrefillRows = 2048;
 inline constexpr int32_t kVellumMaxDSparkDraft = 7;
 inline constexpr int32_t kVellumDSparkBlockSize = 8;
 inline constexpr int32_t kVellumDSparkTapCount = 4;
+inline constexpr int32_t kVellumMaxPhysLayers = 48;
+inline constexpr int32_t kVellumMaxExperts = 256;
+inline constexpr int32_t kVellumMaxDSparkLayers = 8;
+inline constexpr int32_t kVellumMaxDSparkTaps = 8;
 
 // GGUF numeric quantization format IDs used by Vellum checkpoints.
 enum class VellumQuantFormat : uint32_t {
   F32 = 0,
   F16 = 1,
   Q8_0 = 8,
+  IQ2_XXS = 16,
   IQ3_S = 21,
   IQ2_S = 22,
   BF16 = 30,
@@ -49,7 +54,8 @@ enum class VellumQuantFormat : uint32_t {
 };
 
 [[nodiscard]] constexpr bool is_iq_expert_format(VellumQuantFormat fmt) noexcept {
-  return fmt == VellumQuantFormat::IQ2_S || fmt == VellumQuantFormat::IQ3_S;
+  return fmt == VellumQuantFormat::IQ2_XXS || fmt == VellumQuantFormat::IQ2_S ||
+         fmt == VellumQuantFormat::IQ3_S;
 }
 
 [[nodiscard]] constexpr size_t quant_block_elements(VellumQuantFormat fmt) noexcept {
@@ -61,6 +67,7 @@ enum class VellumQuantFormat : uint32_t {
     case VellumQuantFormat::Q8_0:
     case VellumQuantFormat::MXFP4:
       return 32;
+    case VellumQuantFormat::IQ2_XXS:
     case VellumQuantFormat::IQ3_S:
     case VellumQuantFormat::IQ2_S:
       return 256;
@@ -79,6 +86,8 @@ enum class VellumQuantFormat : uint32_t {
       return 34;
     case VellumQuantFormat::MXFP4:
       return 17;
+    case VellumQuantFormat::IQ2_XXS:
+      return 66;
     case VellumQuantFormat::IQ3_S:
       return 110;
     case VellumQuantFormat::IQ2_S:
@@ -148,19 +157,59 @@ struct VellumArchConfig {
   float logit_softcap = 30.0f;
   float route_scale = 1.0f;
   bool mixa_padded_down = false;
+  bool is_looped = true;
+  int32_t attn_res_block_size = 6;
+  int32_t vocab_padded = 201024;
+  int32_t vocab_unpadded = 200058;
+  uint32_t log_scale_floor = 8192;
+  float log_scale_alpha = 0.1f;
+  float situ_beta = 4.0f;
+  float situ_linear_beta = 25.0f;
+  bool has_ragged_experts = false;
+  std::array<int32_t, kVellumMaxPhysLayers> layer_n_experts{};
+  std::array<int32_t, kVellumMaxPhysLayers> layer_inter{};
+  std::array<int32_t, kVellumMaxPhysLayers> layer_n_q_heads{};
+  std::array<int32_t, kVellumMaxPhysLayers> layer_n_kv_heads{};
+  std::array<bool, kVellumMaxPhysLayers> layer_is_swa{};
+
+  [[nodiscard]] constexpr int32_t experts_for_layer(int32_t layer) const noexcept {
+    if (layer >= 0 && layer < kVellumMaxPhysLayers &&
+        layer_n_experts[static_cast<size_t>(layer)] > 0) {
+      return layer_n_experts[static_cast<size_t>(layer)];
+    }
+    return n_experts;
+  }
+
+  [[nodiscard]] constexpr int32_t inter_for_layer(int32_t layer) const noexcept {
+    if (layer >= 0 && layer < kVellumMaxPhysLayers &&
+        layer_inter[static_cast<size_t>(layer)] > 0) {
+      return layer_inter[static_cast<size_t>(layer)];
+    }
+    return inter;
+  }
 
   [[nodiscard]] constexpr bool valid() const noexcept {
-    if (n_phys_layers <= 0 || n_visits < n_phys_layers) return false;
+    if (n_phys_layers <= 0 || n_phys_layers > kVellumMaxPhysLayers) return false;
+    if (is_looped ? (n_visits < n_phys_layers) : (n_visits != n_phys_layers)) return false;
     if (hidden <= 0 || inter <= 0 || stored_down_inter < inter) return false;
-    if (n_experts <= 0 || top_k <= 0 || top_k > n_experts) return false;
+    if (n_experts <= 0 || n_experts > kVellumMaxExperts || top_k <= 0 || top_k > n_experts) {
+      return false;
+    }
+    if (has_ragged_experts) {
+      for (int32_t l = 0; l < n_phys_layers; ++l) {
+        const int32_t e = layer_n_experts[static_cast<size_t>(l)];
+        if (e < top_k || e > n_experts || e > kVellumMaxExperts) return false;
+      }
+    }
     if (n_q_heads <= 0 || n_kv_heads <= 0 || (n_q_heads % n_kv_heads) != 0) return false;
-    if (head_dim <= 0 || vocab_size <= 0) return false;
+    if (head_dim <= 0 || vocab_size <= 0 || attn_res_block_size <= 0) return false;
+    if (vocab_padded > 0 && vocab_unpadded > 0 && vocab_unpadded > vocab_padded) return false;
     if (swa_window <= 0 || swa_ring < swa_window || (swa_ring % 64) != 0) return false;
     return true;
   }
 };
 
-// DSpark Block-8 Recurrent Markov drafter geometry.
+// DSpark Block-8 Recurrent Markov drafter geometry (supports Vellum v1/v2 and Inkwell v2).
 struct VellumDSparkConfig {
   int32_t n_layers = 3;
   int32_t hidden = 2304;
@@ -174,6 +223,25 @@ struct VellumDSparkConfig {
   float rope_theta = 10000.0f;
   std::array<int32_t, kVellumDSparkTapCount> tap_visits{5, 23, 41, 47};
   std::array<bool, 3> layer_is_swa{true, false, true};
+
+  // Extended Inkwell DSpark v2 metadata (5 layers, 8 taps, full RoPE 128, Markov head).
+  bool is_inkwell_v2 = false;
+  bool has_markov_context = false;
+  bool has_confidence_head = false;
+  bool sample_from_anchor = false;
+  int32_t rope_dims = 64;
+  int32_t n_taps = kVellumDSparkTapCount;
+  std::array<int32_t, kVellumMaxDSparkTaps> target_taps{5, 23, 41, 47};
+  std::array<bool, kVellumMaxDSparkLayers> all_layer_is_swa{true, false, true};
+  int32_t vocab_padded = 201024;
+  int32_t vocab_unpadded = 200058;
+  float logit_softcap = 30.0f;
+
+  [[nodiscard]] constexpr bool is_swa_layer(int32_t l) const noexcept {
+    if (l < 0 || l >= n_layers || l >= kVellumMaxDSparkLayers) return false;
+    if (!is_inkwell_v2 && n_layers <= 3) return layer_is_swa[static_cast<size_t>(l)];
+    return all_layer_is_swa[static_cast<size_t>(l)];
+  }
 };
 
 // Optional precompiled Apache-2.0 Loom attention HSACO module paths.
@@ -188,6 +256,7 @@ struct VellumHipInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_slots = 8;
   int32_t max_ctx_per_slot = 1048576;
+  uint32_t kv_pool_tokens = 0;  // 0 = default sizing from max_ctx_per_slot; >0 = shared global KV pool token override
   int32_t kv_page_tokens = 64;
   int32_t swa_ring_tokens = 1024;
   // Optional explicit shared Global KV pool capacity in tokens across all active lanes.
@@ -302,7 +371,7 @@ struct VellumMixedFrame {
       }
     }
 
-    const bool pure_single_prefill = (decode_owners == 0 && prefill_owners == 1);
+    const bool pure_prefill = (decode_owners == 0);
     int32_t prefill_total = 0;
     for (int32_t i = 0; i < prefill_owners; ++i) {
       const auto& p = prefill[static_cast<size_t>(i)];
@@ -311,7 +380,7 @@ struct VellumMixedFrame {
       if ((used_slot_mask & bit) != 0) return false;
       used_slot_mask |= bit;
       if (p.first_pos < 0 || p.n_rows < 1) return false;
-      if (!pure_single_prefill) {
+      if (!pure_prefill) {
         if (p.n_rows < kVellumPrefillAlign || (p.n_rows % kVellumPrefillAlign) != 0) return false;
       }
       if (p.tokens.size() != static_cast<size_t>(p.n_rows)) return false;

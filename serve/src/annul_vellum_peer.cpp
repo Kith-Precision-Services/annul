@@ -26,8 +26,49 @@
 #ifdef ANNUL_WIDE_SIGNED_SCOPE
 #include "kps/serve/vellum_hop_identity.hpp"
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <poll.h>
 #endif
+
+#ifdef ANNUL_WIDE_HTTP_LAB
+#include <iomanip>
+#include <sstream>
+namespace kps::serve::borrowed {
+struct WideSeatProps {
+  int32_t n_ctx{0};
+  int32_t n_vocab{0};
+  std::string model_path;
+  std::string chat_template;
+  std::string chat_template_sha256;
+  bool speculative{false};
+  std::function<std::vector<int32_t>(std::string_view, bool)> tokenize;
+};
+void set_wide_seat_props(WideSeatProps props);
+struct WideTurnExtras {
+  bool ignore_eos{false};
+  bool raw_completion{false};
+  std::string raw_prompt;
+  std::string reasoning_content;
+  std::function<bool(std::string_view)> emit_reasoning{};
+  uint64_t draft_n{0};
+  uint64_t draft_n_accepted{0};
+  double decode_seconds{0.0};
+};
+const WideTurnExtras& current_wide_turn_extras() noexcept;
+void record_wide_turn_timings(uint64_t draft_n, uint64_t draft_n_accepted,
+                              double decode_seconds,
+                              std::string_view reasoning_content = {});
+}  // namespace kps::serve::borrowed
+#endif
+
+#include <stdexcept>
+namespace kps::serve::borrowed {
+struct WideHttpStatusError : std::runtime_error {
+  int http_status;
+  WideHttpStatusError(int status, const std::string& msg)
+      : std::runtime_error(msg), http_status(status) {}
+};
+}  // namespace kps::serve::borrowed
 
 #include <algorithm>
 #include <array>
@@ -36,6 +77,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -66,14 +108,25 @@ using kps::serve::borrowed::WidePrefixCohort;
 using kps::serve::borrowed::WidePrefixPair;
 using kps::serve::borrowed::WideReadyPrefix;
 using kps::serve::borrowed::encode_multi_prefill;
+using kps::serve::borrowed::encode_multi_prefill_last;
+using kps::serve::borrowed::encode_multi_prefill_tail;
+
+struct MultiDraftPacket {
+  uint64_t request_id{};
+  CohortToken wire{};
+  std::vector<float>* rows_dst{nullptr};
+};
 
 struct MultiDraftReply {
   std::vector<int32_t> proposals;
   std::vector<std::vector<kps::keel::VellumProposalEntry>> proposal_q;
   std::vector<float> rows;
+  unsigned cohort_size{1};
+  int32_t error_status{0};
+  std::string error_message;
 };
 
-using WideMultiDraftCohort = WideDecodeCohort<CohortToken, MultiDraftReply>;
+using WideMultiDraftCohort = WideDecodeCohort<MultiDraftPacket, MultiDraftReply>;
 
 // FIFO command custody so yielding prefills cannot cut ahead of waiting
 // siblings or cancellations.
@@ -147,6 +200,29 @@ class MixedTurns {
     std::lock_guard lock(mu_);
     return prefilling_;
   }
+  void begin_prepare() {
+    {
+      std::lock_guard lock(mu_);
+      ++preparing_;
+    }
+    cv_.notify_all();
+  }
+  void end_prepare() {
+    {
+      std::lock_guard lock(mu_);
+      if (preparing_) --preparing_;
+    }
+    cv_.notify_all();
+  }
+  unsigned preparing_count() {
+    std::lock_guard lock(mu_);
+    return preparing_;
+  }
+  void wait_for_preparing_clear(std::chrono::milliseconds limit) {
+    std::unique_lock lock(mu_);
+    if (!preparing_) return;
+    cv_.wait_for(lock, limit, [&] { return preparing_ == 0; });
+  }
   void wait_for_decoder_change(std::chrono::milliseconds limit) {
     std::unique_lock lock(mu_);
     if (!ready_) return;
@@ -178,7 +254,7 @@ class MixedTurns {
   std::mutex mu_;
   std::condition_variable cv_;
   std::uint64_t decode_steps_{}, return_steps_{};
-  unsigned warm_ready_{}, ready_{}, prefilling_{};
+  unsigned warm_ready_{}, ready_{}, prefilling_{}, preparing_{};
 };
 
 // Stream-parameterized binary tape readers (identical wire format to
@@ -200,6 +276,57 @@ std::vector<T> read_frame_from(FILE* in, Header h, Kind expected, std::size_t li
   require(out.empty() || std::fread(out.data(), sizeof(T), out.size(), in) == out.size(),
           "tool tape short frame");
   return out;
+}
+
+template <class T>
+void read_frame_into(FILE* in, Header h, Kind expected, std::size_t limit, std::vector<T>& out) {
+  require(h.kind == uint32_t(expected) && h.count <= limit, "tool tape unexpected frame");
+  out.resize(h.count);
+  require(out.empty() || std::fread(out.data(), sizeof(T), out.size(), in) == out.size(),
+          "tool tape short frame");
+}
+
+inline constexpr uint32_t kTapeErrorKind = 31u;
+
+struct WideTapeError : std::runtime_error {
+  int32_t http_status;
+  WideTapeError(int32_t status, const std::string& msg)
+      : std::runtime_error(msg), http_status(status) {}
+};
+
+inline std::pair<int32_t, std::string> read_tape_error_payload(FILE* in, Header h) {
+  std::vector<uint8_t> raw(h.count);
+  require(raw.empty() || std::fread(raw.data(), 1, raw.size(), in) == raw.size(),
+          "tool tape short error payload");
+  int32_t status = 500;
+  std::string msg = "executor request failed";
+  if (raw.size() >= sizeof(int32_t)) {
+    std::memcpy(&status, raw.data(), sizeof(status));
+    if (raw.size() > sizeof(int32_t)) {
+      msg.assign(reinterpret_cast<const char*>(raw.data() + sizeof(int32_t)),
+                 raw.size() - sizeof(int32_t));
+    }
+  }
+  return {status, std::move(msg)};
+}
+
+[[noreturn]] inline void throw_wide_status_error(int32_t status, const std::string& msg) {
+#ifdef ANNUL_WIDE_HTTP_LAB
+  throw kps::serve::borrowed::WideHttpStatusError(status, msg);
+#else
+  throw WideTapeError(status, msg);
+#endif
+}
+
+template <class T>
+std::vector<T> read_frame_or_error_from(FILE* in, Header h, Kind expected, std::size_t limit,
+                                        bool& reply_due) {
+  if (h.kind == kTapeErrorKind) {
+    const auto [status, msg] = read_tape_error_payload(in, h);
+    reply_due = false;
+    throw_wide_status_error(status, msg);
+  }
+  return read_frame_from<T>(in, h, expected, limit);
 }
 
 inline std::vector<ProposalMass> read_proposal_support_from(FILE* in, uint64_t request_id) {
@@ -227,12 +354,23 @@ struct TurnContext {
   bool mixed_gpu_frame{false};
   unsigned max_lanes{2};
   WidePrefixCohort* multi_prefix_cohort{nullptr};
+  int32_t draw_budget{0};
+  bool dynamic_prompt_budget{false};
+  WideMultiDraftCohort* prefill_last_cohort{nullptr};
+};
+
+struct TurnExtras {
+  bool ignore_eos{false};
+  bool raw_completion{false};
+  std::string raw_prompt;
+  std::function<bool(std::string_view)> emit_reasoning{};
+  std::string* reasoning_out{nullptr};
 };
 
 inline MiniWideToolResult generate_turn(
     TurnContext& ctx, MiniWideToolInput input, bool long_case, uint64_t request_id,
     const std::function<bool()>& cancelled, const std::function<bool()>& solo,
-    CacheAddress placement = {}, bool park_cache = true) {
+    CacheAddress placement = {}, bool park_cache = true, TurnExtras extras = {}) {
   const auto& tok = ctx.tokenizer;
   const std::size_t count = tok.tokens.size();
   require(tok.loaded && tok.encode_ready && count > 0, "native tokenizer is not ready");
@@ -240,16 +378,36 @@ inline MiniWideToolResult generate_turn(
   require(ctx.ink_vocab && ctx.ink_vocab->base.pieces.size() == count,
           "Inkling constraint vocabulary mismatch");
 
-  const bool tool_required = input.tool_choice == MiniWideToolChoice::required;
-  const bool automatic = input.tool_choice == MiniWideToolChoice::automatic;
+#ifdef ANNUL_WIDE_HTTP_LAB
+  {
+    const auto& http_extras = kps::serve::borrowed::current_wide_turn_extras();
+    if (!extras.ignore_eos && !extras.raw_completion) {
+      extras.ignore_eos = http_extras.ignore_eos;
+      extras.raw_completion = http_extras.raw_completion;
+      extras.raw_prompt = http_extras.raw_prompt;
+    }
+    if (!extras.emit_reasoning) extras.emit_reasoning = http_extras.emit_reasoning;
+  }
+#endif
+
+  const bool raw_completion = extras.raw_completion;
+  const bool ignore_eos = extras.ignore_eos;
+  const bool tool_required = !raw_completion && input.tool_choice == MiniWideToolChoice::required;
+  const bool automatic = !raw_completion && input.tool_choice == MiniWideToolChoice::automatic;
   const bool tools_allowed = tool_required || automatic;
 
   // 1. Render Vellum prompt deterministically (zero Jinja runtime).
-  VellumPromptOptions prompt_opts;
-  prompt_opts.model_identity = input.model_identity;
-  prompt_opts.reasoning_effort = input.reasoning_effort;
-  const std::string prompt_text =
-      render_vellum_oaicompat_prompt(input.messages_json, input.tools_json, prompt_opts);
+  std::string prompt_text;
+  if (raw_completion) {
+    require(!extras.raw_prompt.empty(), "raw completion requires non-empty prompt");
+    prompt_text = extras.raw_prompt;
+  } else {
+    VellumPromptOptions prompt_opts;
+    prompt_opts.model_identity = input.model_identity;
+    prompt_opts.reasoning_effort = input.reasoning_effort;
+    prompt_text =
+        render_vellum_oaicompat_prompt(input.messages_json, input.tools_json, prompt_opts);
+  }
 
   // 2. Build native Inkling tool-constraint owner & allowed-tool set when tools enabled.
   std::optional<kps::keel::NativeInklingConstraintOwner> constraint_owner;
@@ -303,6 +461,22 @@ inline MiniWideToolResult generate_turn(
   kps::keel::NativeVellumSampler sampler(
       count, sampler_params, constraint_owner ? &*constraint_owner : nullptr);
 
+  struct PrepareGuard {
+    MixedTurns& t;
+    bool active{false};
+    PrepareGuard(MixedTurns& turns, bool on) : t(turns), active(on) {
+      if (active) t.begin_prepare();
+    }
+    void release() {
+      if (active) {
+        active = false;
+        t.end_prepare();
+      }
+    }
+    ~PrepareGuard() { release(); }
+  } prepare_guard{ctx.turns, ctx.dynamic_prompt_budget && ctx.multi_prefix_cohort &&
+                                 ctx.mixed_gpu_frame && placement.scope != 0 && solo && !solo()};
+
   // 4. Native GGUF BPE v2 tokenization (parse_special=true, ignore_merges=true for inkling2).
   const auto raw_ids =
       kps::keel::tokenize(tok, prompt_text, /*add_special=*/false, /*parse_special=*/true);
@@ -312,8 +486,20 @@ inline MiniWideToolResult generate_turn(
     require(id < count, "tokenized ID out of vocabulary bounds");
     ids.push_back(static_cast<int32_t>(id));
   }
-  require(ids.size() > 1 && (!ctx.prompt_budget || ids.size() <= ctx.prompt_budget),
-          "rendered tool prompt exceeds the admitted wide context after decode reserve");
+  std::size_t effective_prompt_budget = ctx.prompt_budget;
+  if (ctx.dynamic_prompt_budget && ctx.prompt_budget > 0 && ctx.draw_budget > 0) {
+    const std::size_t total_ctx = ctx.prompt_budget + static_cast<std::size_t>(ctx.draw_budget);
+    if (static_cast<std::size_t>(input.draw_limit) >= total_ctx) {
+      throw_wide_status_error(400, "max_tokens meets or exceeds admitted wide context");
+    }
+    effective_prompt_budget = total_ctx - static_cast<std::size_t>(input.draw_limit);
+  }
+  if (ids.size() <= 1) {
+    throw_wide_status_error(400, "rendered prompt is too short");
+  }
+  if (effective_prompt_budget && ids.size() > effective_prompt_budget) {
+    throw_wide_status_error(400, "rendered tool prompt exceeds the admitted wide context after decode reserve");
+  }
   if (long_case) {
     require(ids.size() >= 32720, "rendered tool prompt missed the 32k benchmark floor");
   }
@@ -323,14 +509,28 @@ inline MiniWideToolResult generate_turn(
   }
   require(!cancelled || !cancelled(), "peer closed before prefill");
 
-  // 5. O(N) incremental streaming Inkling parser.
+  std::vector<int32_t> masked_eog_ids;
+  if (ignore_eos && !tool_required) {
+    for (std::size_t v = 0; v < count; ++v) {
+      if (kps::keel::is_eog(tok, static_cast<std::uint64_t>(v)) &&
+          tok.tokens[v] != "<|end_message|>") {
+        masked_eog_ids.push_back(static_cast<int32_t>(v));
+      }
+    }
+  }
+  const auto is_masked_eog = [&](int32_t tok_id) -> bool {
+    return std::find(masked_eog_ids.begin(), masked_eog_ids.end(), tok_id) != masked_eog_ids.end();
+  };
+
+  // 5. O(N) incremental streaming Inkling parser (skipped in raw /completion mode).
   VellumParseOptions parse_opts;
-  parse_opts.extract_reasoning = !tool_required;
+  parse_opts.extract_reasoning = true;
   parse_opts.tools_allowed = tools_allowed;
   parse_opts.tool_required = tool_required;
   parse_opts.parallel_tool_calls = false;
   parse_opts.allowed_tools = std::move(allowed_tools);
   VellumStreamParser parser(std::move(parse_opts));
+  std::string raw_completion_text;
 
   using clock = std::chrono::steady_clock;
   const auto prompt_sent = clock::now();
@@ -344,9 +544,18 @@ inline MiniWideToolResult generate_turn(
 
   struct Progress {
     MixedTurns& turns;
+    WideMultiDraftCohort* cohort{nullptr};
     bool warm{}, ready{};
-    ~Progress() { turns.done(warm, ready); }
-  } progress{ctx.turns};
+    void finish_decode() {
+      if (ready) {
+        turns.done(warm, ready);
+        ready = false;
+        warm = false;
+        if (cohort) cohort->notify_target_change();
+      }
+    }
+    ~Progress() { finish_decode(); }
+  } progress{ctx.turns, ctx.multi_cohort};
 
   bool peer_lost = false;
   std::size_t fenced_prefix = 0;
@@ -357,6 +566,7 @@ inline MiniWideToolResult generate_turn(
     }
   };
   auto release = [&](bool park = false) {
+    progress.finish_decode();
     if (!wire.owns_lock()) wire.lock();
     if (park) check_peer("peer closed before cache checkpoint publication");
     reply_due = false;
@@ -365,6 +575,10 @@ inline MiniWideToolResult generate_turn(
                                    Kind::released, 0);
     wire.unlock();
   };
+
+  std::vector<float> rows;
+  rows.reserve(count);
+  unsigned mprl_cohort_size = 0;
 
   try {
     wire.lock();
@@ -376,8 +590,8 @@ inline MiniWideToolResult generate_turn(
       std::vector<int32_t> scoped(address.begin(), address.end());
       scoped.insert(scoped.end(), ids.begin(), ids.end());
       write(ctx.output, Kind::cache_prompt, scoped.data(), scoped.size(), request_id);
-      const auto info = read_frame_from<int32_t>(
-          ctx.input, read_header_from(ctx.input, request_id), Kind::cache_info, 1);
+      const auto info = read_frame_or_error_from<int32_t>(
+          ctx.input, read_header_from(ctx.input, request_id), Kind::cache_info, 1, reply_due);
       require(info.size() == 1 && info.front() >= 0 && std::size_t(info.front()) < ids.size(),
               "invalid private cache reuse report");
       cached = static_cast<std::size_t>(info.front());
@@ -385,9 +599,72 @@ inline MiniWideToolResult generate_turn(
     } else if (ctx.cohort) {
       const auto all = static_cast<int32_t>(ids.size());
       write(ctx.output, Kind::prefill_begin, &all, 1, request_id);
-      (void)read_frame_from<uint8_t>(ctx.input, read_header_from(ctx.input, request_id),
-                                     Kind::prefix_ready, 0);
+      (void)read_frame_or_error_from<uint8_t>(ctx.input, read_header_from(ctx.input, request_id),
+                                              Kind::prefix_ready, 0, reply_due);
     }
+
+    const auto read_step_reply = [&](uint64_t owner_id, bool allow_deferred_error,
+                                     std::vector<float>* rows_dst = nullptr) {
+      MultiDraftReply out{};
+      std::vector<float>& dst = rows_dst ? *rows_dst : out.rows;
+      const auto h = read_header_from(ctx.input, owner_id);
+      if (h.kind == kTapeErrorKind) {
+        const auto [status, msg] = read_tape_error_payload(ctx.input, h);
+        if (!allow_deferred_error) {
+          reply_due = false;
+          throw_wide_status_error(status, msg);
+        }
+        out.error_status = status;
+        out.error_message = msg;
+        return out;
+      }
+      const bool sampled = h.kind == uint32_t(Kind::sampled_proposals);
+      if (sampled || h.kind == uint32_t(Kind::proposals)) {
+        out.proposals = read_frame_from<int32_t>(
+            ctx.input, h, sampled ? Kind::sampled_proposals : Kind::proposals,
+            kps::serve::borrowed::wide_max_proposals);
+        require(!out.proposals.empty(), "empty verified proposal list");
+        if (sampled) {
+          out.proposal_q.resize(out.proposals.size());
+          for (auto& q : out.proposal_q) {
+            const auto wire_q = read_proposal_support_from(ctx.input, owner_id);
+            q.reserve(wire_q.size());
+            for (const auto& entry : wire_q) {
+              require(entry.token >= 0 && std::size_t(entry.token) < count,
+                      "proposal support token out of bounds");
+              q.push_back(kps::keel::VellumProposalEntry{
+                  static_cast<std::uint32_t>(entry.token), entry.probability});
+            }
+          }
+        }
+        const auto frame = read_header_from(ctx.input, owner_id);
+        const auto extent = count * (out.proposals.size() + 1);
+        if (frame.kind == uint32_t(Kind::mapped_verify_rows)) {
+          require(sampled && ctx.mapped && (frame.count == 1 || frame.count == 2),
+                  "unexpected mapped verify frame");
+          const auto ref = read_frame_from<uint64_t>(ctx.input, frame, Kind::mapped_verify_rows, 2);
+          const unsigned slot_idx = ref.size() == 2 ? static_cast<unsigned>(ref[1]) : 0u;
+          const auto view = ctx.mapped.view_slot(slot_idx, owner_id, ref[0], extent);
+          dst.resize(extent);
+          std::memcpy(dst.data(), view.data(), view.size_bytes());
+        } else {
+          read_frame_into<float>(ctx.input, frame, Kind::verify_rows, extent, dst);
+        }
+      } else if (h.kind == uint32_t(Kind::mapped_verify_rows)) {
+        require(ctx.mapped && (h.count == 1 || h.count == 2),
+                "unexpected standalone mapped logits frame");
+        const auto ref = read_frame_from<uint64_t>(ctx.input, h, Kind::mapped_verify_rows, 2);
+        const unsigned slot_idx = ref.size() == 2 ? static_cast<unsigned>(ref[1]) : 0u;
+        const auto view = ctx.mapped.view_slot(slot_idx, owner_id, ref[0], count);
+        dst.resize(count);
+        std::memcpy(dst.data(), view.data(), view.size_bytes());
+      } else {
+        read_frame_into<float>(ctx.input, h, Kind::logits, count, dst);
+      }
+      require(dst.size() == count * (out.proposals.size() + 1),
+              "wrong verified logit row extent");
+      return out;
+    };
 
     if (scoped_request || ctx.cohort) {
       reply_due = true;
@@ -442,17 +719,30 @@ inline MiniWideToolResult generate_turn(
       {
       struct PrefillGuard {
         MixedTurns& t;
+        WideMultiDraftCohort* last_cohort{nullptr};
         bool active;
-        PrefillGuard(MixedTurns& turns, bool on) : t(turns), active(on) {
+        PrefillGuard(MixedTurns& turns, WideMultiDraftCohort* lc, bool on)
+            : t(turns), last_cohort(lc), active(on) {
           if (active) t.start_prefill();
         }
-        ~PrefillGuard() {
-          if (active) t.end_prefill();
+        void release() {
+          if (active) {
+            active = false;
+            t.end_prefill();
+            if (last_cohort) last_cohort->notify_target_change();
+          }
         }
-      } prefill_guard{ctx.turns, scoped_request && cached + 1 < ids.size()};
+        ~PrefillGuard() { release(); }
+      } prefill_guard{ctx.turns, ctx.prefill_last_cohort, scoped_request && cached + 1 < ids.size()};
+      prepare_guard.release();
       for (std::size_t offset = cached; offset + 1 < ids.size();) {
         wire.unlock();
         std::this_thread::yield();
+        if (ctx.dynamic_prompt_budget && ctx.multi_prefix_cohort && ctx.mixed_gpu_frame &&
+            scoped_request && solo && !solo() && ctx.turns.preparing_count() > 0 &&
+            (ids.size() - offset) > 1) {
+          ctx.turns.wait_for_preparing_clear(std::chrono::milliseconds(15));
+        }
         if (scoped_request && !cold_work && !ctx.mixed_gpu_frame && (!cached || large_return)) {
           ctx.turns.before_prefill_chunk(large_return);
         }
@@ -476,8 +766,8 @@ inline MiniWideToolResult generate_turn(
                                          : (scoped_request && ctx.cohort && !offset ? 2048 : 8192);
         if (anchor && offset == anchor) {
           empty(ctx.output, Kind::prefill_seal, request_id);
-          (void)read_frame_from<uint8_t>(ctx.input, read_header_from(ctx.input, request_id),
-                                         Kind::prefix_ready, 0);
+          (void)read_frame_or_error_from<uint8_t>(
+              ctx.input, read_header_from(ctx.input, request_id), Kind::prefix_ready, 0, reply_due);
           if (ctx.seed_cut) {
             std::size_t unset = 0;
             ctx.seed_cut->compare_exchange_strong(unset, offset, std::memory_order_relaxed);
@@ -495,8 +785,8 @@ inline MiniWideToolResult generate_turn(
               edge - offset, static_cast<std::size_t>(WideReadyPrefix::mixed_align -
                                                       (offset % WideReadyPrefix::mixed_align)));
           write(ctx.output, Kind::prefill_more, ids.data() + offset, align_n, request_id);
-          (void)read_frame_from<uint8_t>(ctx.input, read_header_from(ctx.input, request_id),
-                                         Kind::prefix_ready, 0);
+          (void)read_frame_or_error_from<uint8_t>(
+              ctx.input, read_header_from(ctx.input, request_id), Kind::prefix_ready, 0, reply_due);
           offset += align_n;
           fenced_prefix = offset;
           continue;
@@ -504,7 +794,14 @@ inline MiniWideToolResult generate_turn(
 
         // Mixed GPU frame offer for BOTH cold and warm returning prefillers whenever a sibling
         // decoder is active, with a bounded stall guard so zero-budget configs never livelock.
-        if (ctx.mixed_gpu_frame && scoped_request && shared &&
+        // For Inkwell when >=2 prefillers are simultaneously active, prefer packed multi-prefill
+        // below instead of spinning in mixed-frame polling.
+        const bool prefer_packed_multi_prefill =
+            ctx.dynamic_prompt_budget && ctx.multi_prefix_cohort && ctx.mixed_gpu_frame &&
+            scoped_request && shared && ctx.turns.prefill_count() >= 2 &&
+            (offset % WideReadyPrefix::mixed_align) == 0 &&
+            (edge - offset) >= WideReadyPrefix::mixed_align;
+        if (!prefer_packed_multi_prefill && ctx.mixed_gpu_frame && scoped_request && shared &&
             (offset % WideReadyPrefix::mixed_align) == 0 && (edge - offset) >= 1024 &&
             ctx.turns.has_decoder()) {
           const auto raw_end = std::min(edge, offset + WideReadyPrefix::mixed_window);
@@ -518,8 +815,9 @@ inline MiniWideToolResult generate_turn(
               const std::array<uint32_t, 2> offer{static_cast<uint32_t>(offset),
                                                   static_cast<uint32_t>(aligned_end)};
               write(ctx.output, Kind::ready_prefix_pull, offer.data(), offer.size(), request_id);
-              const auto receipt = read_frame_from<uint32_t>(
-                  ctx.input, read_header_from(ctx.input, request_id), Kind::ready_prefix_cursor, 1);
+              const auto receipt = read_frame_or_error_from<uint32_t>(
+                  ctx.input, read_header_from(ctx.input, request_id), Kind::ready_prefix_cursor, 1,
+                  reply_due);
               require(receipt.size() == 1 && receipt[0] >= offset && receipt[0] <= aligned_end,
                       "invalid mixed ready prefix receipt");
               const bool moved = receipt[0] > offset;
@@ -545,8 +843,9 @@ inline MiniWideToolResult generate_turn(
                                                       static_cast<uint32_t>(offset)};
               write(ctx.output, Kind::ready_prefix_pull, close_req.data(), close_req.size(),
                     request_id);
-              const auto receipt = read_frame_from<uint32_t>(
-                  ctx.input, read_header_from(ctx.input, request_id), Kind::ready_prefix_cursor, 1);
+              const auto receipt = read_frame_or_error_from<uint32_t>(
+                  ctx.input, read_header_from(ctx.input, request_id), Kind::ready_prefix_cursor, 1,
+                  reply_due);
               require(receipt.size() == 1 && receipt[0] >= offset && receipt[0] <= aligned_end,
                       "invalid mixed ready prefix close receipt");
               offset = fenced_prefix = receipt[0];
@@ -556,38 +855,70 @@ inline MiniWideToolResult generate_turn(
           }
         }
 
-        // Pure multi-prefill coalescing (K_p in 2..4, 2048 rows/owner up to B <= 8192:
-        // 2x2048=4096, 3x2048=6144, 4x2048=8192) minimizes BOTH 10.75 GB weight loads
-        // AND per-owner Loom 44K-55K KV cache reads on cold (incl. offset==0) and warm turns!
+        // Pure multi-prefill coalescing (K_p in 2..4, 2048 rows/owner up to B <= 8192 for Vellum;
+        // K_p * chunk <= 2048 packed subframes such as 4x512 / 3x640 / 2x1024 AND arbitrary
+        // unaligned short tails < 128 for Inkwell so simultaneous prompts never serialize!).
+        const bool can_aligned_mp =
+            (offset % WideReadyPrefix::mixed_align) == 0 &&
+            (edge - offset) >= WideReadyPrefix::mixed_align;
+        const bool can_tail_mp = ctx.dynamic_prompt_budget && (edge > offset);
         if (ctx.multi_prefix_cohort && ctx.mixed_gpu_frame && scoped_request && shared &&
-            !ctx.turns.has_decoder() && (offset % WideReadyPrefix::mixed_align) == 0 &&
-            (edge - offset) >= WideReadyPrefix::mixed_align) {
+            (ctx.dynamic_prompt_budget || !ctx.turns.has_decoder()) &&
+            (can_aligned_mp || can_tail_mp)) {
           const unsigned active_prefillers = ctx.turns.prefill_count();
           if (active_prefillers >= 2) {
-            const std::size_t target_chunk = 2048u;
-            const std::size_t aligned_rem =
-                ((edge - offset) / WideReadyPrefix::mixed_align) * WideReadyPrefix::mixed_align;
-            const std::size_t mp_n = std::min(target_chunk, aligned_rem);
-            if (mp_n >= WideReadyPrefix::mixed_align) {
+            const unsigned k_pack = std::clamp(active_prefillers, 2u, std::min(ctx.max_lanes, 4u));
+            const std::size_t target_chunk =
+                ctx.dynamic_prompt_budget
+                    ? std::max<std::size_t>(
+                          WideReadyPrefix::mixed_align,
+                          ((2048u / k_pack) / WideReadyPrefix::mixed_align) *
+                              WideReadyPrefix::mixed_align)
+                    : 2048u;
+            const std::size_t max_batch_rows = ctx.dynamic_prompt_budget ? 2048u : 8192u;
+            const std::size_t mp_n =
+                can_aligned_mp
+                    ? std::min(target_chunk,
+                               ((edge - offset) / WideReadyPrefix::mixed_align) *
+                                   WideReadyPrefix::mixed_align)
+                    : std::min(target_chunk, edge - offset);
+            if (mp_n >= 1u) {
               check_peer("peer closed before multi-prefill rendezvous");
               const MultiPrefixSpan part{request_id, static_cast<uint32_t>(offset),
                                          static_cast<uint32_t>(mp_n)};
               wire.unlock();
               const bool joined = ctx.multi_prefix_cohort->submit_coalesced(
-                  part, std::min(active_prefillers, 4u), std::min(ctx.max_lanes, 16u), 8192u,
+                  part, k_pack, std::min(ctx.max_lanes, 16u), static_cast<uint32_t>(max_batch_rows),
                   ctx.tape_mutex,
                   [&](const std::vector<MultiPrefixSpan>& spans) {
-                    const auto encoded = encode_multi_prefill(spans);
+                    const bool all_aligned = std::all_of(
+                        spans.begin(), spans.end(), [](const MultiPrefixSpan& s) {
+                          return s.rows >= WideReadyPrefix::mixed_align &&
+                                 (s.rows % WideReadyPrefix::mixed_align) == 0u &&
+                                 (s.position % WideReadyPrefix::mixed_align) == 0u;
+                        });
+                    const auto encoded = all_aligned ? encode_multi_prefill(spans)
+                                                     : encode_multi_prefill_tail(spans);
                     require(bool(encoded), "invalid multi-prefill envelope");
                     write(ctx.output, Kind::paired_prefix, encoded->data(), encoded->size(),
                           spans[0].request_id);
+                    int32_t err_status = 0;
+                    std::string err_msg;
                     for (const auto& s : spans) {
-                      (void)read_frame_from<uint8_t>(
-                          ctx.input, read_header_from(ctx.input, s.request_id),
-                          Kind::prefix_ready, 0);
+                      const auto hdr = read_header_from(ctx.input, s.request_id);
+                      if (hdr.kind == kTapeErrorKind) {
+                        auto [st, msg] = read_tape_error_payload(ctx.input, hdr);
+                        if (err_status == 0) {
+                          err_status = st;
+                          err_msg = std::move(msg);
+                        }
+                      } else {
+                        (void)read_frame_from<uint8_t>(ctx.input, hdr, Kind::prefix_ready, 0);
+                      }
                     }
+                    if (err_status != 0) throw_wide_status_error(err_status, err_msg);
                   },
-                  std::chrono::milliseconds(12));
+                  std::chrono::milliseconds(can_aligned_mp ? 12 : 6));
               wire.lock();
               if (joined) {
                 offset += mp_n;
@@ -609,8 +940,9 @@ inline MiniWideToolResult generate_turn(
             const std::array<uint32_t, 2> offer{static_cast<uint32_t>(offset),
                                                 static_cast<uint32_t>(end)};
             write(ctx.output, Kind::ready_prefix_pull, offer.data(), offer.size(), request_id);
-            const auto receipt = read_frame_from<uint32_t>(
-                ctx.input, read_header_from(ctx.input, request_id), Kind::ready_prefix_cursor, 1);
+            const auto receipt = read_frame_or_error_from<uint32_t>(
+                ctx.input, read_header_from(ctx.input, request_id), Kind::ready_prefix_cursor, 1,
+                reply_due);
             require(receipt.size() == 1 && receipt[0] > offset && receipt[0] <= end &&
                         receipt[0] - offset <= WideReadyPrefix::quantum,
                     "invalid ready prefix receipt");
@@ -673,11 +1005,21 @@ inline MiniWideToolResult generate_turn(
                 require(bool(encoded), "invalid paired prefix envelope");
                 write(ctx.output, Kind::paired_prefix, encoded->data(), encoded->size(),
                       parts[0].request_id);
+                int32_t err_status = 0;
+                std::string err_msg;
                 for (const auto& span : parts) {
-                  (void)read_frame_from<uint8_t>(
-                      ctx.input, read_header_from(ctx.input, span.request_id), Kind::prefix_ready,
-                      0);
+                  const auto hdr = read_header_from(ctx.input, span.request_id);
+                  if (hdr.kind == kTapeErrorKind) {
+                    auto [st, msg] = read_tape_error_payload(ctx.input, hdr);
+                    if (err_status == 0) {
+                      err_status = st;
+                      err_msg = std::move(msg);
+                    }
+                  } else {
+                    (void)read_frame_from<uint8_t>(ctx.input, hdr, Kind::prefix_ready, 0);
+                  }
                 }
+                if (err_status != 0) throw_wide_status_error(err_status, err_msg);
                 return std::array<bool, 2>{true, true};
               },
               std::chrono::milliseconds(ctx.max_lanes > 2 ? 12 : 4));
@@ -696,16 +1038,68 @@ inline MiniWideToolResult generate_turn(
         }
 
         write(ctx.output, Kind::prefill_more, ids.data() + offset, n, request_id);
-        (void)read_frame_from<uint8_t>(ctx.input, read_header_from(ctx.input, request_id),
-                                       Kind::prefix_ready, 0);
+        (void)read_frame_or_error_from<uint8_t>(ctx.input, read_header_from(ctx.input, request_id),
+                                                Kind::prefix_ready, 0, reply_due);
         offset += n;
         fenced_prefix = offset;
       }
-      }
       check_peer("peer closed before final prefill row");
-      reply_due = false;
-      write(ctx.output, Kind::prefill_last, &ids.back(), 1, request_id);
+      const bool coalesce_last =
+          ctx.prefill_last_cohort && ctx.dynamic_prompt_budget && ctx.mixed_gpu_frame &&
+          scoped_request && solo && !solo() && ctx.turns.prefill_count() >= 2;
+      if (coalesce_last) {
+        reply_due = false;
+        wire.unlock();
+        auto reply = ctx.prefill_last_cohort->submit_coalesced_live(
+            MultiDraftPacket{request_id,
+                             CohortToken{request_id, ids.back(),
+                                         static_cast<uint32_t>(ids.size() - 1)},
+                             &rows},
+            [&] { return ctx.turns.prefill_count(); }, ctx.max_lanes, ctx.tape_mutex,
+            [&](const std::vector<MultiDraftPacket>& packets) {
+              std::vector<MultiDraftReply> batch_out;
+              batch_out.reserve(packets.size());
+              if (packets.size() >= 2) {
+                std::vector<MultiPrefixSpan> spans;
+                spans.reserve(packets.size());
+                for (const auto& p : packets) {
+                  spans.push_back(MultiPrefixSpan{p.request_id, p.wire.reserved, 1u});
+                }
+                const auto encoded = encode_multi_prefill_last(spans);
+                require(bool(encoded), "invalid multi-prefill-last envelope");
+                write(ctx.output, Kind::paired_prefix, encoded->data(), encoded->size(),
+                      packets.front().request_id);
+                for (const auto& p : packets) {
+                  auto r = read_step_reply(p.request_id, /*allow_deferred_error=*/true, p.rows_dst);
+                  r.cohort_size = static_cast<unsigned>(packets.size());
+                  batch_out.push_back(std::move(r));
+                }
+              } else {
+                write(ctx.output, Kind::prefill_last, &packets[0].wire.token, 1,
+                      packets[0].request_id);
+                auto r = read_step_reply(packets[0].request_id, /*allow_deferred_error=*/true,
+                                         packets[0].rows_dst);
+                r.cohort_size = 1u;
+                batch_out.push_back(std::move(r));
+              }
+              return batch_out;
+            },
+            std::chrono::milliseconds(6), std::chrono::milliseconds(3));
+        prefill_guard.release();
+        if (reply.error_status != 0) {
+          reply_due = false;
+          throw_wide_status_error(reply.error_status, reply.error_message);
+        }
+        mprl_cohort_size = reply.cohort_size;
+        reply_due = true;
+      } else {
+        prefill_guard.release();
+        reply_due = false;
+        write(ctx.output, Kind::prefill_last, &ids.back(), 1, request_id);
+      }
+      }
     } else {
+      prepare_guard.release();
       write(ctx.output, Kind::prompt, ids.data(), ids.size(), request_id);
     }
 
@@ -716,62 +1110,26 @@ inline MiniWideToolResult generate_turn(
         throw std::runtime_error("peer closed during text delivery");
       }
     };
+    const auto emit_reasoning_delta = [&](std::string_view delta) {
+      if (!extras.emit_reasoning || delta.empty()) return;
+      if (!extras.emit_reasoning(delta)) {
+        peer_lost = true;
+        throw std::runtime_error("peer closed during reasoning delivery");
+      }
+    };
 
     std::vector<int32_t> proposals;
     std::vector<std::vector<kps::keel::VellumProposalEntry>> proposal_q;
-    std::vector<float> rows;
     std::size_t row_index = 0, proposed = 0, accepted = 0;
     uint64_t token_fold = 14695981039346656037ULL;
     DecodeTime sample_time;
 
-    const auto read_step_reply = [&](uint64_t owner_id) {
-      MultiDraftReply out{};
-      const auto h = read_header_from(ctx.input, owner_id);
-      const bool sampled = h.kind == uint32_t(Kind::sampled_proposals);
-      if (sampled || h.kind == uint32_t(Kind::proposals)) {
-        out.proposals = read_frame_from<int32_t>(
-            ctx.input, h, sampled ? Kind::sampled_proposals : Kind::proposals,
-            kps::serve::borrowed::wide_max_proposals);
-        require(!out.proposals.empty(), "empty verified proposal list");
-        if (sampled) {
-          out.proposal_q.resize(out.proposals.size());
-          for (auto& q : out.proposal_q) {
-            const auto wire_q = read_proposal_support_from(ctx.input, owner_id);
-            q.reserve(wire_q.size());
-            for (const auto& entry : wire_q) {
-              require(entry.token >= 0 && std::size_t(entry.token) < count,
-                      "proposal support token out of bounds");
-              q.push_back(kps::keel::VellumProposalEntry{
-                  static_cast<std::uint32_t>(entry.token), entry.probability});
-            }
-          }
-        }
-        const auto frame = read_header_from(ctx.input, owner_id);
-        const auto extent = count * (out.proposals.size() + 1);
-        if (frame.kind == uint32_t(Kind::mapped_verify_rows)) {
-          require(sampled && ctx.mapped && (frame.count == 1 || frame.count == 2),
-                  "unexpected mapped verify frame");
-          const auto ref = read_frame_from<uint64_t>(ctx.input, frame, Kind::mapped_verify_rows, 2);
-          const unsigned slot_idx = ref.size() == 2 ? static_cast<unsigned>(ref[1]) : 0u;
-          const auto view = ctx.mapped.view_slot(slot_idx, owner_id, ref[0], extent);
-          out.rows.assign(view.begin(), view.end());
-        } else {
-          out.rows = read_frame_from<float>(ctx.input, frame, Kind::verify_rows, extent);
-        }
-      } else {
-        out.rows = read_frame_from<float>(ctx.input, h, Kind::logits, count);
-      }
-      require(out.rows.size() == count * (out.proposals.size() + 1),
-              "wrong verified logit row extent");
-      return out;
-    };
-
+    std::vector<float> masked_logits_buf;
     for (int step = 0; step < input.draw_limit; ++step) {
       if (rows.empty()) {
-        auto step_reply = read_step_reply(request_id);
+        auto step_reply = read_step_reply(request_id, /*allow_deferred_error=*/false, &rows);
         proposals = std::move(step_reply.proposals);
         proposal_q = std::move(step_reply.proposal_q);
-        rows = std::move(step_reply.rows);
         proposed += proposals.size();
         reply_due = true;
         wire.unlock();
@@ -785,10 +1143,21 @@ inline MiniWideToolResult generate_turn(
                   << " prompt_to_logits_s=" << prefill_s << '\n';
       }
 
-      const float* logits = rows.data() + row_index * count;
+      const float* raw_logits = rows.data() + row_index * count;
+      const float* logits = raw_logits;
+      if (!masked_eog_ids.empty()) {
+        masked_logits_buf.assign(raw_logits, raw_logits + count);
+        for (int32_t eog_id : masked_eog_ids) {
+          masked_logits_buf[static_cast<std::size_t>(eog_id)] =
+              -std::numeric_limits<float>::infinity();
+        }
+        logits = masked_logits_buf.data();
+      }
       const bool proposal_row = row_index < proposals.size();
       bool matched = false;
-      const bool sampled_row = proposal_row && !proposal_q.empty() && input.temperature > 0.f;
+      const bool proposed_masked_eog = proposal_row && is_masked_eog(proposals[row_index]);
+      const bool sampled_row =
+          proposal_row && !proposed_masked_eog && !proposal_q.empty() && input.temperature > 0.f;
       int32_t id = 0;
       {
         DecodeTime::Scope measured(sample_time);
@@ -802,7 +1171,7 @@ inline MiniWideToolResult generate_turn(
           matched = vr.accepted;
         } else {
           id = static_cast<int32_t>(sampler.sample_logits(logits, count));
-          if (proposal_row) matched = (id == proposals[row_index]);
+          if (proposal_row && !proposed_masked_eog) matched = (id == proposals[row_index]);
         }
       }
 
@@ -813,74 +1182,190 @@ inline MiniWideToolResult generate_turn(
 
       const std::string piece =
           kps::keel::token_to_piece(tok, static_cast<std::uint64_t>(id), /*special=*/true);
-      require(parser.feed(piece), "Inkling stream parser refused model output");
-
       const bool eog = kps::keel::is_eog(tok, static_cast<std::uint64_t>(id));
-      const bool stopping = (piece != "<|end_message|>") && eog;
+      const bool stopping = !ignore_eos && (piece != "<|end_message|>") && eog;
 
-      if (tools_allowed && (piece == "<|end_message|>" || eog)) {
-        if (!parser.tool_calls().empty()) {
-          require(parser.tool_calls().size() == 1, "parallel tool calls are unsupported");
-          const auto& call = parser.tool_calls().front();
-          require(input.accepts_arguments(call.name, call.arguments_json),
-                  "model tool arguments did not satisfy the admitted schema");
-          const auto first_tool_s =
-              std::chrono::duration<double>(clock::now() - prompt_sent).count();
-          release(scoped_request && park_cache);
-          std::cerr << "WIDE_REAL_TOOL_PASS name=" << call.name << " request_id=" << request_id
-                    << " prompt_tokens=" << ids.size() << " sampled_tokens=" << step + 1
-                    << " prompt_to_logits_s=" << prefill_s << " prompt_to_tool_s=" << first_tool_s
-                    << " proposed=" << proposed << " accepted=" << accepted
-                    << " token_fold=" << token_fold << '\n';
-          if (DecodeTime::enabled()) {
-            std::cerr << "WIDE_SAMPLER_COST request_id=" << request_id
-                      << " calls=" << sample_time.calls
-                      << " sample_ms=" << sample_time.total.count() << '\n';
-          }
-          return {call.arguments_json, ids.size(), step + 1, prefill_s, first_tool_s, cached,
-                  call.name};
+      if (raw_completion) {
+        if (!stopping) {
+          const std::string text_piece =
+              kps::keel::token_to_piece(tok, static_cast<std::uint64_t>(id), /*special=*/false);
+          raw_completion_text += text_piece;
+          emit_delta(text_piece);
         }
-      }
-
-      if (!tool_required) {
         if (stopping || step + 1 == input.draw_limit) {
-          require(parser.finish(!stopping), "Inkling stream parser failed at turn end");
-          if (parser.content().empty() && !input.reasoning_effort.empty()) {
-            std::cerr << "WIDE_NO_VISIBLE_END request_id=" << request_id
-                      << " sampled=" << step + 1
-                      << " reasoning_bytes=" << parser.reasoning_content().size()
-                      << " ended=" << stopping << '\n';
-          }
-          require(parser.tool_calls().empty() && (!stopping || !parser.content().empty()),
-                  "model stopped without a visible text completion");
-          emit_delta(parser.take_content_delta());
           const auto elapsed = std::chrono::duration<double>(clock::now() - prompt_sent).count();
-          if (DecodeTime::enabled()) {
-            std::fprintf(stderr, "WIDE_TEXT_DRAFT request_id=%llu proposed=%zu accepted=%zu fold=%llu\n",
-                         static_cast<unsigned long long>(request_id), proposed,
-                         accepted + std::size_t(matched),
-                         static_cast<unsigned long long>(token_fold));
-          }
+#ifdef ANNUL_WIDE_HTTP_LAB
+          const uint64_t acc_total = accepted + static_cast<uint64_t>(matched ? 1u : 0u);
+          kps::serve::borrowed::record_wide_turn_timings(
+              proposed, acc_total, (elapsed > prefill_s) ? (elapsed - prefill_s) : 0.0);
+#endif
           release(scoped_request && park_cache);
           return {{}, ids.size(), step + 1, prefill_s, elapsed, cached, {},
-                  parser.content(), stopping ? "stop" : "length"};
+                  raw_completion_text, stopping ? "stop" : "length"};
         }
-        if (input.emit_text && (!automatic || parser.in_text_block()) &&
-            parser.tool_calls().empty()) {
-          emit_delta(parser.take_content_delta());
+        require(step + 1 < input.draw_limit, "model did not complete within the draw limit");
+        if (matched) {
+          ++accepted;
+          ++row_index;
+          continue;
+        }
+      } else {
+        require(parser.feed(piece), "Inkling stream parser refused model output");
+
+        if (tools_allowed && (piece == "<|end_message|>" || eog)) {
+          if (!parser.tool_calls().empty()) {
+            require(parser.tool_calls().size() == 1, "parallel tool calls are unsupported");
+            const auto& call = parser.tool_calls().front();
+            require(input.accepts_arguments(call.name, call.arguments_json),
+                    "model tool arguments did not satisfy the admitted schema");
+            if (extras.reasoning_out) *extras.reasoning_out = parser.reasoning_content();
+            const auto first_tool_s =
+                std::chrono::duration<double>(clock::now() - prompt_sent).count();
+#ifdef ANNUL_WIDE_HTTP_LAB
+            const uint64_t acc_total = accepted + static_cast<uint64_t>(matched ? 1u : 0u);
+            kps::serve::borrowed::record_wide_turn_timings(
+                proposed, acc_total,
+                (first_tool_s > prefill_s) ? (first_tool_s - prefill_s) : 0.0,
+                parser.reasoning_content());
+#endif
+            release(scoped_request && park_cache);
+            std::cerr << "WIDE_REAL_TOOL_PASS name=" << call.name << " request_id=" << request_id
+                      << " prompt_tokens=" << ids.size() << " sampled_tokens=" << step + 1
+                      << " prompt_to_logits_s=" << prefill_s << " prompt_to_tool_s=" << first_tool_s
+                      << " proposed=" << proposed << " accepted=" << accepted
+                      << " token_fold=" << token_fold << '\n';
+            if (DecodeTime::enabled()) {
+              std::cerr << "WIDE_SAMPLER_COST request_id=" << request_id
+                        << " calls=" << sample_time.calls
+                        << " sample_ms=" << sample_time.total.count() << '\n';
+            }
+            return {call.arguments_json, ids.size(), step + 1, prefill_s, first_tool_s, cached,
+                    call.name};
+          }
+        }
+
+        if (!tool_required) {
+          if (stopping || step + 1 == input.draw_limit) {
+            require(parser.finish(!stopping), "Inkling stream parser failed at turn end");
+            if (parser.content().empty() && !input.reasoning_effort.empty()) {
+              std::cerr << "WIDE_NO_VISIBLE_END request_id=" << request_id
+                        << " sampled=" << step + 1
+                        << " reasoning_bytes=" << parser.reasoning_content().size()
+                        << " ended=" << stopping << '\n';
+            }
+            require(parser.tool_calls().empty() &&
+                        (!stopping || !parser.content().empty() ||
+                         !parser.reasoning_content().empty()),
+                    "model stopped without a visible text completion");
+            emit_reasoning_delta(parser.take_reasoning_delta());
+            emit_delta(parser.take_content_delta());
+            if (extras.reasoning_out) *extras.reasoning_out = parser.reasoning_content();
+            const auto elapsed = std::chrono::duration<double>(clock::now() - prompt_sent).count();
+#ifdef ANNUL_WIDE_HTTP_LAB
+            const uint64_t acc_total = accepted + static_cast<uint64_t>(matched ? 1u : 0u);
+            kps::serve::borrowed::record_wide_turn_timings(
+                proposed, acc_total, (elapsed > prefill_s) ? (elapsed - prefill_s) : 0.0,
+                parser.reasoning_content());
+#endif
+            if (DecodeTime::enabled()) {
+              std::fprintf(stderr, "WIDE_TEXT_DRAFT request_id=%llu proposed=%zu accepted=%zu fold=%llu\n",
+                           static_cast<unsigned long long>(request_id), proposed,
+                           accepted + std::size_t(matched),
+                           static_cast<unsigned long long>(token_fold));
+            }
+            release(scoped_request && park_cache);
+            return {{}, ids.size(), step + 1, prefill_s, elapsed, cached, {},
+                    parser.content(), stopping ? "stop" : "length"};
+          }
+          if (parser.tool_calls().empty()) {
+            emit_reasoning_delta(parser.take_reasoning_delta());
+          }
+          if (input.emit_text && (!automatic || parser.in_text_block()) &&
+              parser.tool_calls().empty()) {
+            emit_delta(parser.take_content_delta());
+          }
+        }
+
+        if (tool_required) require(!eog, "model stopped before a valid tool call");
+        require(step + 1 < input.draw_limit, "model did not complete within the draw limit");
+        if (matched) {
+          ++accepted;
+          ++row_index;
+          continue;
         }
       }
 
-      if (tool_required) require(!eog, "model stopped before a valid tool call");
-      require(step + 1 < input.draw_limit, "model did not complete within the draw limit");
-      if (matched) {
-        ++accepted;
-        ++row_index;
+      const bool plain = solo && !solo();
+      static const bool mixed_draft = [] {
+        const auto* flag = std::getenv("ANNUL_WIDE_DSPARK_MIXED");
+        return flag && std::string_view(flag) == "on";
+      }();
+      const unsigned active_decoders =
+          std::max(ctx.turns.decoder_count(), (step == 0) ? mprl_cohort_size : 0u);
+      const bool use_multi_cohort =
+          ctx.multi_cohort && ctx.mixed_gpu_frame && plain && scoped_request &&
+          active_decoders >= 2;
+
+      if (use_multi_cohort && (join_settle || proposals.empty())) {
+        check_peer("peer closed before multi_draft");
+        const uint32_t pending_keep =
+            (join_settle && !proposals.empty()) ? static_cast<uint32_t>(row_index + 1) : 0u;
+        rows.clear();
+        proposals.clear();
+        proposal_q.clear();
+        row_index = 0;
+        reply_due = false;
+        auto reply = ctx.multi_cohort->submit_coalesced_live(
+            MultiDraftPacket{request_id, CohortToken{request_id, id, pending_keep}, &rows},
+            [&] { return std::max(ctx.turns.decoder_count(), (step == 0) ? mprl_cohort_size : 0u); },
+            ctx.max_lanes, ctx.tape_mutex,
+            [&](const std::vector<MultiDraftPacket>& packets) {
+              std::vector<MultiDraftReply> batch_out;
+              batch_out.reserve(packets.size());
+              if (packets.size() >= 2) {
+                std::vector<CohortToken> wire_tokens;
+                wire_tokens.reserve(packets.size());
+                for (const auto& p : packets) wire_tokens.push_back(p.wire);
+                write(ctx.output, Kind::multi_draft, wire_tokens.data(), wire_tokens.size(),
+                      wire_tokens.front().request_id);
+                for (const auto& p : packets) {
+                  batch_out.push_back(
+                      read_step_reply(p.request_id, /*allow_deferred_error=*/true, p.rows_dst));
+                }
+              } else {
+                const auto& w = packets[0].wire;
+                if (w.reserved > 0u) {
+                  const std::array<int32_t, 2> settle_frame{static_cast<int32_t>(w.reserved),
+                                                            w.token};
+                  write(ctx.output, Kind::settle_token, settle_frame.data(), settle_frame.size(),
+                        w.request_id);
+                } else {
+                  write(ctx.output, Kind::token, &w.token, 1, w.request_id);
+                }
+                batch_out.push_back(read_step_reply(w.request_id, /*allow_deferred_error=*/true,
+                                                    packets[0].rows_dst));
+              }
+              return batch_out;
+            },
+            std::chrono::milliseconds(8),
+            std::chrono::milliseconds(join_settle ? 8 : 0));
+        if (reply.error_status != 0) {
+          reply_due = false;
+          throw_wide_status_error(reply.error_status, reply.error_message);
+        }
+        proposals = std::move(reply.proposals);
+        proposal_q = std::move(reply.proposal_q);
+        proposed += proposals.size();
+        reply_due = true;
         continue;
       }
 
       wire.lock();
-      if (join_settle && !proposals.empty() && solo && solo()) {
+      const bool solo_or_mixed_settle =
+          (solo && solo()) ||
+          (ctx.mixed_gpu_frame && scoped_request && active_decoders < 2 &&
+           (ctx.dynamic_prompt_budget || mixed_draft));
+      if (join_settle && !proposals.empty() && solo_or_mixed_settle) {
         check_peer("peer closed before speculative settlement");
         const std::array<int32_t, 2> frame{static_cast<int32_t>(row_index + 1), id};
         write(ctx.output, Kind::settle_token, frame.data(), frame.size(), request_id);
@@ -895,8 +1380,8 @@ inline MiniWideToolResult generate_turn(
         const int32_t keep = static_cast<int32_t>(row_index + 1);
         reply_due = false;
         write(ctx.output, Kind::keep, &keep, 1, request_id);
-        (void)read_frame_from<uint8_t>(ctx.input, read_header_from(ctx.input, request_id),
-                                       Kind::settled, 0);
+        (void)read_frame_or_error_from<uint8_t>(
+            ctx.input, read_header_from(ctx.input, request_id), Kind::settled, 0, reply_due);
       }
       rows.clear();
       proposals.clear();
@@ -904,35 +1389,42 @@ inline MiniWideToolResult generate_turn(
       row_index = 0;
       reply_due = false;
 
-      const bool plain = solo && !solo();
-      static const bool mixed_draft = [] {
-        const auto* flag = std::getenv("ANNUL_WIDE_DSPARK_MIXED");
-        return flag && std::string_view(flag) == "on";
-      }();
-      const unsigned active_decoders = ctx.turns.decoder_count();
       const bool two_decoders = plain && active_decoders >= 2;
 
-      if (ctx.multi_cohort && ctx.mixed_gpu_frame && plain && scoped_request &&
-          active_decoders >= 2) {
+      if (use_multi_cohort) {
         wire.unlock();
-        auto reply = ctx.multi_cohort->submit_coalesced(
-            {request_id, id, 0}, active_decoders, ctx.max_lanes, ctx.tape_mutex,
-            [&](const std::vector<CohortToken>& tokens) {
+        auto reply = ctx.multi_cohort->submit_coalesced_live(
+            MultiDraftPacket{request_id, CohortToken{request_id, id, 0}, &rows},
+            [&] { return std::max(ctx.turns.decoder_count(), (step == 0) ? mprl_cohort_size : 0u); },
+            ctx.max_lanes, ctx.tape_mutex,
+            [&](const std::vector<MultiDraftPacket>& packets) {
               std::vector<MultiDraftReply> batch_out;
-              batch_out.reserve(tokens.size());
-              if (tokens.size() >= 2) {
-                write(ctx.output, Kind::multi_draft, tokens.data(), tokens.size(),
-                      tokens.front().request_id);
-                for (const auto& t : tokens) batch_out.push_back(read_step_reply(t.request_id));
+              batch_out.reserve(packets.size());
+              if (packets.size() >= 2) {
+                std::vector<CohortToken> wire_tokens;
+                wire_tokens.reserve(packets.size());
+                for (const auto& p : packets) wire_tokens.push_back(p.wire);
+                write(ctx.output, Kind::multi_draft, wire_tokens.data(), wire_tokens.size(),
+                      wire_tokens.front().request_id);
+                for (const auto& p : packets) {
+                  batch_out.push_back(
+                      read_step_reply(p.request_id, /*allow_deferred_error=*/true, p.rows_dst));
+                }
               } else {
-                write(ctx.output, Kind::token, &tokens[0].token, 1, tokens[0].request_id);
-                batch_out.push_back(read_step_reply(tokens[0].request_id));
+                const auto& w = packets[0].wire;
+                write(ctx.output, Kind::token, &w.token, 1, w.request_id);
+                batch_out.push_back(read_step_reply(w.request_id, /*allow_deferred_error=*/true,
+                                                    packets[0].rows_dst));
               }
               return batch_out;
-            });
+            },
+            std::chrono::milliseconds(8), std::chrono::milliseconds(8));
+        if (reply.error_status != 0) {
+          reply_due = false;
+          throw_wide_status_error(reply.error_status, reply.error_message);
+        }
         proposals = std::move(reply.proposals);
         proposal_q = std::move(reply.proposal_q);
-        rows = std::move(reply.rows);
         proposed += proposals.size();
         reply_due = true;
         continue;
@@ -945,11 +1437,22 @@ inline MiniWideToolResult generate_turn(
           write(ctx.output, Kind::cohort, tokens.data(), tokens.size(),
                 tokens.front().request_id);
           std::array<std::vector<float>, 2> result;
+          int32_t err_status = 0;
+          std::string err_msg;
           for (std::size_t i = 0; i < tokens.size(); ++i) {
-            result[i] = read_frame_from<float>(
-                ctx.input, read_header_from(ctx.input, tokens[i].request_id), Kind::logits, count);
-            require(result[i].size() == count, "missing cohort row");
+            const auto hdr = read_header_from(ctx.input, tokens[i].request_id);
+            if (hdr.kind == kTapeErrorKind) {
+              auto [st, msg] = read_tape_error_payload(ctx.input, hdr);
+              if (err_status == 0) {
+                err_status = st;
+                err_msg = std::move(msg);
+              }
+            } else {
+              result[i] = read_frame_from<float>(ctx.input, hdr, Kind::logits, count);
+              require(result[i].size() == count, "missing cohort row");
+            }
           }
+          if (err_status != 0) throw_wide_status_error(err_status, err_msg);
           return result;
         });
         if (batch_row) {
@@ -960,10 +1463,17 @@ inline MiniWideToolResult generate_turn(
         wire.lock();
       }
 
-      const bool direct = plain && (!mixed_draft || !scoped_request || two_decoders);
+      const bool allow_mixed_spec = mixed_draft || (ctx.mixed_gpu_frame && ctx.dynamic_prompt_budget);
+      const bool direct = plain && (!allow_mixed_spec || !scoped_request || two_decoders);
       write(ctx.output, direct ? Kind::plain_token : Kind::token, &id, 1, request_id);
     }
     throw std::runtime_error("model did not produce a valid tool within the draw limit");
+  } catch (const WideTapeError&) {
+    throw;
+#ifdef ANNUL_WIDE_HTTP_LAB
+  } catch (const kps::serve::borrowed::WideHttpStatusError&) {
+    throw;
+#endif
   } catch (...) {
     if (reply_due) {
       release();
@@ -1036,8 +1546,12 @@ int main(int argc, char** argv) try {
     const std::string count_text = argv[9];
     std::size_t end = 0;
     const auto value = std::stoul(count_text, &end);
-    const auto limit = managed ? managed_lane_limit() : 3u;
-    require(end == count_text.size() && value >= (managed ? 2u : 1u) && value <= limit,
+    const std::string_view model_arg = (managed && argc >= 6) ? std::string_view(argv[5]) : std::string_view{};
+    const bool is_inkwell_model =
+        model_arg.starts_with("inkwell-");
+    const auto limit =
+        managed ? (is_inkwell_model ? managed_lane_ceiling : managed_lane_limit()) : 3u;
+    require(end == count_text.size() && value >= 1u && value <= limit,
             "invalid signed wide lane count");
     signed_lanes = static_cast<unsigned>(value);
   }
@@ -1065,15 +1579,36 @@ int main(int argc, char** argv) try {
   const auto ink_vocab = std::make_shared<const kps::keel::NativeInklingVocabulary>(
       kps::keel::build_inkling_constraint_vocabulary(tokenizer));
 
-  // Verify the CLI template path is readable if supplied (rendering is 100% native).
+  // Read the CLI template path if supplied (rendering is 100% native; /props exposes content + SHA-256).
+  std::string template_text;
+  std::string template_sha256;
   if (std::string_view(argv[2]) != "-") {
-    std::ifstream source(argv[2]);
+    std::ifstream source(argv[2], std::ios::binary | std::ios::ate);
     require(bool(source), "cannot open Vellum template path");
+    const auto sz = static_cast<std::size_t>(source.tellg());
+    source.seekg(0);
+    template_text.resize(sz);
+    if (sz > 0) source.read(template_text.data(), static_cast<std::streamsize>(sz));
+#ifdef ANNUL_WIDE_SIGNED_SCOPE
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int digest_len = 0;
+    if (EVP_Digest(template_text.data(), template_text.size(), digest.data(), &digest_len,
+                   EVP_sha256(), nullptr) == 1 &&
+        digest_len == 32u) {
+      std::ostringstream hex;
+      hex << std::hex << std::setfill('0');
+      for (unsigned int i = 0; i < digest_len; ++i) {
+        hex << std::setw(2) << static_cast<unsigned>(digest[i]);
+      }
+      template_sha256 = hex.str();
+    }
+#endif
   }
 
   FairTape tape_mutex;
   WideDecodePair cohort;
   WideMultiDraftCohort multi_cohort;
+  WideMultiDraftCohort prefill_last_cohort;
   WidePrefixPair prefix_cohort;
   WidePrefixCohort multi_prefix_cohort;
   const char* pair_flag = std::getenv("ANNUL_WIDE_MIXA_PAIRED_GPU_PREFILL");
@@ -1086,7 +1621,7 @@ int main(int argc, char** argv) try {
           "ready prefix and mixed GPU frame are mutually exclusive");
   require(!ready_prefix || (managed && signed_cache && lanes == 2),
           "ready prefix requires signed managed two-lane mode");
-  require(!mixed_gpu_frame || (managed && signed_cache && lanes >= 2 && lanes <= managed_lane_ceiling),
+  require(!mixed_gpu_frame || (managed && signed_cache && lanes >= 1 && lanes <= managed_lane_ceiling),
           "mixed GPU frame requires signed managed multi-lane mode");
 
   std::size_t prompt_budget = 0;
@@ -1155,6 +1690,8 @@ int main(int argc, char** argv) try {
     const auto* match_cut = std::getenv("ANNUL_WIDE_CACHE_MATCH_PREFILL_CUT");
     const bool match_seed = signed_cache && match_cut && std::string_view(match_cut) == "seed";
 
+    const bool is_inkwell_seat =
+        managed && argc >= 6 && std::string_view(argv[5]).starts_with("inkwell-");
     TurnContext turn_ctx{
         tokenizer,
         ink_vocab,
@@ -1173,7 +1710,28 @@ int main(int argc, char** argv) try {
         mixed_gpu_frame,
         lanes,
         (mixed_gpu_frame && run_prefix_pair && lanes >= 2) ? &multi_prefix_cohort : nullptr,
+        static_cast<int32_t>(draw_budget),
+        managed && (is_inkwell_seat || (prompt_budget + static_cast<std::size_t>(draw_budget) == 499968u)),
+        (mixed_gpu_frame && lanes >= 2) ? &prefill_last_cohort : nullptr,
     };
+
+    const char* dspark_flag = std::getenv("ANNUL_WIDE_DSPARK_SAMPLED");
+    kps::serve::borrowed::WideSeatProps seat_props{};
+    seat_props.n_ctx = static_cast<int32_t>(prompt_budget + static_cast<std::size_t>(draw_budget));
+    seat_props.n_vocab = static_cast<int32_t>(tokenizer.tokens.size());
+    seat_props.model_path = argv[1];
+    seat_props.chat_template = template_text;
+    seat_props.chat_template_sha256 = template_sha256;
+    seat_props.speculative = (dspark_flag && std::string_view(dspark_flag) == "on");
+    seat_props.tokenize = [&tokenizer](std::string_view text, bool add_special) {
+      const auto raw =
+          kps::keel::tokenize(tokenizer, std::string(text), add_special, /*parse_special=*/true);
+      std::vector<int32_t> out;
+      out.reserve(raw.size());
+      for (const auto id : raw) out.push_back(static_cast<int32_t>(id));
+      return out;
+    };
+    kps::serve::borrowed::set_wide_seat_props(std::move(seat_props));
 
     const auto result = kps::serve::borrowed::serve_mini_wide_tool_lab(
         static_cast<unsigned>(port), lanes, limit,

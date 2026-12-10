@@ -123,6 +123,29 @@ void test_e8_iq2s_lattice_invariants() {
   assert(!validate_e8_iq2s_codebook(bad));
 }
 
+void test_e8_iq2xxs_lattice_invariants() {
+  const auto& grid = gguf_iq2xxs_format_codebook();
+  assert(grid.size() == 256u);
+  assert(validate_e8_iq2xxs_codebook(grid));
+  assert(grid[0] == 0x0808080808080808ull);
+
+  std::set<uint64_t> unique_vals(grid.begin(), grid.end());
+  assert(unique_vals.size() == 256u);
+
+  // Verify every entry in kGgufIq2XsSigns has even bit-parity and low 7 bits equal to its index.
+  for (uint32_t i = 0; i < kIq2XsSignTableSize; ++i) {
+    const uint8_t s = kGgufIq2XsSigns[i];
+    assert((s & 0x7fu) == i);
+    uint32_t pop = 0;
+    for (uint32_t b = 0; b < 8u; ++b) pop += (s >> b) & 1u;
+    assert((pop & 1u) == 0u);
+  }
+
+  auto bad = grid;
+  bad[0] = 0x0808080808080819ull;
+  assert(!validate_e8_iq2xxs_codebook(bad));
+}
+
 void test_d4_odd_iq3s_lattice_invariants() {
   const auto& grid = d4_odd_iq3s_codebook();
   assert(grid.size() == 512u);
@@ -273,12 +296,117 @@ void test_q8_0_iq2_s_iq3_s_dequant_bit_exact() {
     assert(!dequant_iq3_s_row(blk.data(), out.data(), 128));
     assert(dequant_iq3_s_row(blk.data(), out.data(), 256));
   }
+
+  // 4. IQ2_XXS bit-exact dequantization & dot-product test (vs ggml_vec_dot_iq2_xxs_q8_K_generic).
+  {
+    const auto& cb = gguf_iq2xxs_format_codebook();
+    std::array<uint8_t, 2 * kIq2XxsBlockBytes> blocks{};
+    std::array<Q8KBlock, 2> q8k{};
+    std::array<float, 2 * kIq2XxsBlockElems> yf32{};
+
+    for (size_t b = 0; b < 2; ++b) {
+      uint8_t* blk = blocks.data() + b * kIq2XxsBlockBytes;
+      const uint16_t d_bits = f32_to_f16(b == 0 ? 0.3125f : -0.1875f);
+      store_le16(blk, d_bits);
+      for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        uint8_t* sub = blk + 2u + ib32 * 8u;
+        for (uint32_t l = 0; l < 4u; ++l) {
+          sub[l] = static_cast<uint8_t>((b * 97u + ib32 * 29u + l * 43u + 7u) & 0xffu);
+        }
+        const uint32_t s0 = (b * 13u + ib32 * 17u + 1u) & 127u;
+        const uint32_t s1 = (b * 31u + ib32 * 23u + 3u) & 127u;
+        const uint32_t s2 = (b * 47u + ib32 * 37u + 5u) & 127u;
+        const uint32_t s3 = (b * 61u + ib32 * 41u + 9u) & 127u;
+        const uint32_t sc = (b * 5u + ib32 * 3u + 2u) & 15u;
+        const uint32_t aux32_1 = s0 | (s1 << 7u) | (s2 << 14u) | (s3 << 21u) | (sc << 28u);
+        store_le32(sub + 4u, aux32_1);
+      }
+
+      q8k[b].d = (b == 0) ? 0.25f : 0.125f;
+      for (size_t i = 0; i < kIq2XxsBlockElems; ++i) {
+        const int8_t qv = static_cast<int8_t>(static_cast<int>((i * 19u + b * 41u) % 201u) - 100);
+        q8k[b].qs[i] = qv;
+        yf32[b * kIq2XxsBlockElems + i] = q8k[b].d * static_cast<float>(qv);
+      }
+    }
+
+    std::array<float, 2 * kIq2XxsBlockElems> out{};
+    assert(!dequant_iq2_xxs_row(blocks.data(), out.data(), 128));
+    assert(dequant_iq2_xxs_row(blocks.data(), out.data(), 2 * kIq2XxsBlockElems));
+
+    // Independent mathematical check matching ggml dequantize_row_iq2_xxs & ggml_vec_dot_iq2_xxs_q8_K_generic.
+    float expected_q8k_sumf = 0.0f;
+    double expected_f32_dot = 0.0;
+    for (size_t b = 0; b < 2; ++b) {
+      const uint8_t* blk = blocks.data() + b * kIq2XxsBlockBytes;
+      const float dx = f16_to_f32(load_le16(blk));
+      int32_t bsum = 0;
+      for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const uint8_t* sub = blk + 2u + ib32 * 8u;
+        const uint32_t aux1 = load_le32(sub + 4u);
+        const uint32_t sc = aux1 >> 28u;
+        const float db = dx * (0.5f + static_cast<float>(sc)) * 0.25f;
+        const uint32_t ls = 2u * sc + 1u;
+        int32_t sumi = 0;
+        for (uint32_t l = 0; l < 4u; ++l) {
+          const uint64_t g = cb[sub[l]];
+          const uint8_t sg = kGgufIq2XsSigns[(aux1 >> (7u * l)) & 127u];
+          for (uint32_t j = 0; j < 8u; ++j) {
+            const uint8_t mag = static_cast<uint8_t>((g >> (8u * j)) & 0xffu);
+            const int sign_i = (sg & kGgufIq2XsMask[j]) ? -1 : 1;
+            const float expected_w = db * static_cast<float>(mag) * static_cast<float>(sign_i);
+            const size_t elem_idx = b * kIq2XxsBlockElems + (ib32 * 4u + l) * 8u + j;
+            assert_bit_exact(out[elem_idx], expected_w, "iq2_xxs");
+            sumi += static_cast<int32_t>(mag) * static_cast<int32_t>(q8k[b].qs[(ib32 * 4u + l) * 8u + j]) * sign_i;
+            expected_f32_dot += static_cast<double>(expected_w) * static_cast<double>(yf32[elem_idx]);
+          }
+        }
+        bsum += sumi * static_cast<int32_t>(ls);
+      }
+      expected_q8k_sumf += (dx * q8k[b].d) * static_cast<float>(bsum);
+    }
+    const float expected_q8k_dot = 0.125f * expected_q8k_sumf;
+
+    float actual_q8k_dot = 0.0f;
+    assert(!vec_dot_iq2_xxs_q8_k(blocks.data(), q8k.data(), 128, actual_q8k_dot));
+    assert(vec_dot_iq2_xxs_q8_k(blocks.data(), q8k.data(), 2 * kIq2XxsBlockElems, actual_q8k_dot));
+    assert_bit_exact(actual_q8k_dot, expected_q8k_dot, "iq2_xxs_q8k_dot");
+
+    float actual_f32_dot = 0.0f;
+    assert(vec_dot_iq2_xxs_f32(blocks.data(), yf32.data(), 2 * kIq2XxsBlockElems, actual_f32_dot));
+    assert_bit_exact(actual_f32_dot, static_cast<float>(expected_f32_dot), "iq2_xxs_f32_dot");
+    // Q8_K integer path and FP32 dequant path must agree closely (within FP32 rounding).
+    assert(std::fabs(actual_q8k_dot - actual_f32_dot) < 1e-3f);
+  }
 }
 
 void test_vellum_hip_backend_abi_contracts() {
   // Architecture & Mix-a padded-down contract checks.
   VellumArchConfig arch{};
   assert(arch.valid());
+  assert(quant_block_elements(VellumQuantFormat::IQ2_XXS) == 256u);
+  assert(quant_block_bytes(VellumQuantFormat::IQ2_XXS) == 66u);
+  assert(is_iq_expert_format(VellumQuantFormat::IQ2_XXS));
+
+  // Non-looped ragged Inkwell (inkling2) config check.
+  VellumArchConfig ink{};
+  ink.is_looped = false;
+  ink.n_phys_layers = 48;
+  ink.n_visits = 48;
+  ink.hidden = 4608;
+  ink.inter = 2304;
+  ink.stored_down_inter = 2304;
+  ink.n_experts = 256;
+  ink.has_ragged_experts = true;
+  for (int32_t l = 0; l < 48; ++l) {
+    ink.layer_n_experts[static_cast<size_t>(l)] = 183 + (l % 74);
+  }
+  ink.n_q_heads = 48;
+  ink.n_kv_heads = 8;
+  assert(ink.valid());
+  assert(ink.experts_for_layer(0) == 183);
+  assert(ink.experts_for_layer(47) == 183 + (47 % 74));
+
   VellumMixADownContract mixa{};
   assert(mixa.matches_down_tensor(
       VellumQuantFormat::IQ3_S, VellumQuantFormat::IQ2_S,
@@ -355,6 +483,7 @@ void test_vellum_hip_backend_abi_contracts() {
 int main() {
   test_f16_bf16_conversions();
   test_e8_iq2s_lattice_invariants();
+  test_e8_iq2xxs_lattice_invariants();
   test_d4_odd_iq3s_lattice_invariants();
   test_q8_0_iq2_s_iq3_s_dequant_bit_exact();
   test_vellum_hip_backend_abi_contracts();

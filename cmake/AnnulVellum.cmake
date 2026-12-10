@@ -222,6 +222,9 @@ function(annul_add_vellum_test test_name src_rel)
   if(ARGN)
     target_link_libraries(${test_name} PRIVATE ${ARGN})
   endif()
+  if(ANNUL_BACKEND_CATALYST_AQL)
+    target_compile_definitions(${test_name} PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  endif()
   annul_apply_common_flags(${test_name})
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     # Keep assert() live in test executables regardless of Release/RelWithDebInfo -DNDEBUG.
@@ -258,6 +261,14 @@ if(ANNUL_BUILD_TESTS)
   # Wave 2C: Dense BF16/Q8_0 linear, co-issued K/V, Top-8 router & Mix-a IQ2_S/IQ3_S/MXFP4 MoE
   annul_add_vellum_test(annul_vellum_hip_gemm_moe_test
     "keel/tests/vellum_hip_gemm_moe_test.cpp")
+
+  # Wave 11: Zero-overhead 16B-aligned SOA repack & fdot2 parity for Inkwell IQ2_XXS/IQ2_S MoE
+  annul_add_vellum_test(annul_inkwell_moe_soa_fdot2_test
+    "keel/tests/inkwell_moe_soa_fdot2_test.cpp")
+
+  # Wave 12: Raw inline Q8_0 hardware sdot4 + exact-BF16 fused W_o+ShortConv4 decode kernels
+  annul_add_vellum_test(annul_inkwell_q8_raw_fast_test
+    "keel/tests/inkwell_q8_raw_fast_test.cpp")
 
   # Wave 3A: Inkling-2-Mini loop controller, AttnRes, ShortConv4, QRKV & softcap unembed
   annul_add_vellum_test(annul_vellum_hip_ops_test

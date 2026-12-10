@@ -9,6 +9,8 @@
 
 #include "kps/keel/vellum_hip_ops.hpp"
 #include "kps/keel/vellum_hip_gemm_moe.hpp"
+#include "kps/keel/inkwell_moe_soa_fdot2.hpp"
+#include "kps/keel/inkwell_q8_raw_fast.hpp"
 #include "kps/keel/vellum_hip_attention.hpp"
 #include "kps/keel/vellum_hip_dspark.hpp"
 #include "kps/keel/vellum_hip_engine.hpp"
@@ -16,29 +18,29 @@
 namespace kps::keel::engine_hip_kernels {
 
 template __global__ void k_engine_attnres_depth_mix_f32<1>(
-    EnginePtrs8, int32_t, const float*, float*, int32_t, int32_t);
+    EnginePtrs16, int32_t, const float*, float*, int32_t, int32_t);
 template __global__ void k_engine_attnres_depth_mix_f32<3>(
-    EnginePtrs8, int32_t, const float*, float*, int32_t, int32_t);
+    EnginePtrs16, int32_t, const float*, float*, int32_t, int32_t);
 template __global__ void k_engine_attnres_depth_mix_f32<4>(
-    EnginePtrs8, int32_t, const float*, float*, int32_t, int32_t);
+    EnginePtrs16, int32_t, const float*, float*, int32_t, int32_t);
 template __global__ void k_engine_attnres_depth_mix_cur_f32<1>(
-    EnginePtrs8, int32_t, const float*, const float*, float*, int32_t, int32_t, float);
+    EnginePtrs16, int32_t, const float*, const float*, float*, int32_t, int32_t, float);
 template __global__ void k_engine_attnres_depth_mix_cur_f32<3>(
-    EnginePtrs8, int32_t, const float*, const float*, float*, int32_t, int32_t, float);
+    EnginePtrs16, int32_t, const float*, const float*, float*, int32_t, int32_t, float);
 template __global__ void k_engine_attnres_depth_mix_bf16<1>(
-    EnginePtrs8, int32_t, const float*, float*, int32_t, int32_t, bool);
+    EnginePtrs16, int32_t, const float*, float*, int32_t, int32_t, bool);
 template __global__ void k_engine_attnres_depth_mix_bf16<3>(
-    EnginePtrs8, int32_t, const float*, float*, int32_t, int32_t, bool);
+    EnginePtrs16, int32_t, const float*, float*, int32_t, int32_t, bool);
 template __global__ void k_engine_attnres_depth_mix_bf16<4>(
-    EnginePtrs8, int32_t, const float*, float*, int32_t, int32_t, bool);
+    EnginePtrs16, int32_t, const float*, float*, int32_t, int32_t, bool);
 template __global__ void k_engine_attnres_depth_mix_cur_bf16<1>(
-    EnginePtrs8, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
+    EnginePtrs16, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
 template __global__ void k_engine_attnres_depth_mix_cur_bf16<3>(
-    EnginePtrs8, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
+    EnginePtrs16, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
 template __global__ void k_engine_attnres_depth_mix_cur_bf16_lds<1>(
-    EnginePtrs8, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
+    EnginePtrs16, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
 template __global__ void k_engine_attnres_depth_mix_cur_bf16_lds<3>(
-    EnginePtrs8, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
+    EnginePtrs16, int32_t, const float*, const float*, float*, int32_t, int32_t, float, bool, const int32_t*);
 template __global__ void k_engine_msggate_down_slabs_bf16<1>(
     MsgGateDownSlabs, int32_t, int32_t, int32_t, int32_t);
 template __global__ void k_engine_msggate_down_slabs_bf16<4>(
@@ -63,6 +65,48 @@ template __global__ void k_engine_w_o_sconv_decode<8>(
 template __global__ void k_engine_w_o_sconv_decode<15>(
     const uint16_t*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
     int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_engine_w_o_q8_sconv_decode<1>(
+    const uint8_t*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
+    int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_engine_w_o_q8_sconv_decode<2>(
+    const uint8_t*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
+    int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_engine_w_o_q8_sconv_decode<3>(
+    const uint8_t*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
+    int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_engine_w_o_q8_sconv_decode<4>(
+    const uint8_t*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
+    int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_engine_w_o_q8_sconv_decode<6>(
+    const uint8_t*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
+    int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_engine_w_o_q8_sconv_decode<8>(
+    const uint8_t*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
+    int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_engine_q8_0_gemv_vec32_fused6<1>(
+    hip_gemm_moe::hip_kernels::FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_q8_0_gemv_vec32_fused6<2>(
+    hip_gemm_moe::hip_kernels::FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_q8_0_gemv_vec32_fused6<3>(
+    hip_gemm_moe::hip_kernels::FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_q8_0_gemv_vec32_fused6<4>(
+    hip_gemm_moe::hip_kernels::FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_q8_0_gemv_vec32_fused6<6>(
+    hip_gemm_moe::hip_kernels::FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_q8_0_gemv_vec32_fused6<8>(
+    hip_gemm_moe::hip_kernels::FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_unembed_softcap_q8_0_vec32<1>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
+template __global__ void k_engine_unembed_softcap_q8_0_vec32<2>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
+template __global__ void k_engine_unembed_softcap_q8_0_vec32<3>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
+template __global__ void k_engine_unembed_softcap_q8_0_vec32<4>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
+template __global__ void k_engine_unembed_softcap_q8_0_vec32<6>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
+template __global__ void k_engine_unembed_softcap_q8_0_vec32<8>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
 template __global__ void k_engine_moe_reduce_sconv_decode<false>(
     const void*, const float*, float*, const float*, const hip_ops::ShortConvSpanDesc*,
     int32_t, uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t);
@@ -108,6 +152,23 @@ template __global__ void k_engine_qrkv_clip_store_paged_tq_f32<8>(
     const hip_ops::QrkvRowMeta*, int32_t, const float*, const float*, const float*, const float*,
     const float*, const float*, float*, float*, const int32_t*, int32_t, uint8_t*, uint8_t*,
     uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, float, float, float, int32_t, float);
+
+template __global__ void k_engine_f32_gemv_multirow<1>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_f32_gemv_multirow<4>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_f32_gemv_multirow<8>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_f32_gemv_multirow<15>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_f32_gemv_1row_wg<1>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_f32_gemv_1row_wg<4>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_f32_gemv_1row_wg<8>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_engine_f32_gemv_1row_wg<16>(
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
 
 }  // namespace kps::keel::engine_hip_kernels
 
@@ -156,6 +217,50 @@ template __global__ void k_vellum_bf16_gemv_1row_wg_multirow<16>(
     const uint16_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
 template __global__ void k_vellum_bf16_gemv_1row_wg_multirow<32>(
     const uint16_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+
+template __global__ void k_vellum_q8_0_gemv_multirow<1>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_multirow<2>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_multirow<3>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_multirow<4>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_multirow<8>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_multirow<15>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+
+template __global__ void k_vellum_q8_0_gemv_lds_multirow<1>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_multirow<2>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_multirow<3>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_multirow<4>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_multirow<8>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_multirow<15>(
+    const uint8_t*, const float*, const float*, float*, int32_t, int32_t, int32_t);
+
+template __global__ void k_vellum_q8_0_gemv_fused6<1>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_fused6<4>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_fused6<8>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_fused6<15>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+
+template __global__ void k_vellum_q8_0_gemv_lds_fused6<1>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_fused6<4>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_fused6<8>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_q8_0_gemv_lds_fused6<15>(
+    FusedQ8Slabs6, const float*, int32_t, int32_t, int32_t);
 
 #define KPS_INSTANTIATE_W13(FMT)                                                         \
   template __global__ void k_vellum_moe_grouped_w13_situ_wmma128<FMT>(                   \
@@ -218,34 +323,104 @@ template __global__ void k_vellum_bf16_gemv_1row_wg_multirow<32>(
 KPS_INSTANTIATE_W13(static_cast<uint32_t>(VellumQuantFormat::IQ3_S));
 KPS_INSTANTIATE_W13(static_cast<uint32_t>(VellumQuantFormat::IQ2_S));
 KPS_INSTANTIATE_W13(static_cast<uint32_t>(VellumQuantFormat::MXFP4));
+KPS_INSTANTIATE_W13(static_cast<uint32_t>(VellumQuantFormat::IQ2_XXS));
 
 KPS_INSTANTIATE_W2(static_cast<uint32_t>(VellumQuantFormat::IQ3_S));
 KPS_INSTANTIATE_W2(static_cast<uint32_t>(VellumQuantFormat::IQ2_S));
 KPS_INSTANTIATE_W2(static_cast<uint32_t>(VellumQuantFormat::MXFP4));
+KPS_INSTANTIATE_W2(static_cast<uint32_t>(VellumQuantFormat::IQ2_XXS));
 
 #undef KPS_INSTANTIATE_W13
 #undef KPS_INSTANTIATE_W2
 
 }  // namespace kps::keel::hip_gemm_moe::hip_kernels
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+namespace kps::keel::inkwell_moe_soa::hip_kernels {
+
+template __global__ void k_inkwell_moe_w13_iq2xxs_soa_fdot2<1>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, float*, int32_t, int32_t, float, float);
+template __global__ void k_inkwell_moe_w13_iq2xxs_soa_fdot2<4>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, float*, int32_t, int32_t, float, float);
+template __global__ void k_inkwell_moe_w13_iq2xxs_soa_fdot2<8>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, float*, int32_t, int32_t, float, float);
+
+template __global__ void k_inkwell_moe_w2_iq2s_soa_fdot2<1>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint64_t*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_inkwell_moe_w2_iq2s_soa_fdot2<4>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint64_t*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_inkwell_moe_w2_iq2s_soa_fdot2<8>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint64_t*, float*, int32_t, int32_t, int32_t);
+
+}  // namespace kps::keel::inkwell_moe_soa::hip_kernels
+#endif
+
 namespace kps::keel::hip_dspark::hip_kernels {
 
+template __global__ void k_dspark_ctx_kv_norm_rope_scatter_paged_tq<4>(
+    const float*, const float*, uint8_t*, uint8_t*, uint16_t*, uint16_t*,
+    const int32_t* const*, const int32_t*, int32_t, int32_t, int32_t, int32_t,
+    int32_t, float, float);
+template __global__ void k_dspark_ctx_kv_norm_rope_scatter_paged_tq<8>(
+    const float*, const float*, uint8_t*, uint8_t*, uint16_t*, uint16_t*,
+    const int32_t* const*, const int32_t*, int32_t, int32_t, int32_t, int32_t,
+    int32_t, float, float);
+
 template __global__ void k_dspark_pair_attn_multi<1>(
-    const float*, uint16_t* const*, uint16_t* const*, const float*, const float*,
-    const int32_t*, const int32_t*, float*, float*, float*, int32_t, int32_t, int32_t,
-    int32_t);
+    const float*, uint16_t* const*, uint16_t* const*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 template __global__ void k_dspark_pair_attn_multi<4>(
-    const float*, uint16_t* const*, uint16_t* const*, const float*, const float*,
-    const int32_t*, const int32_t*, float*, float*, float*, int32_t, int32_t, int32_t,
-    int32_t);
+    const float*, uint16_t* const*, uint16_t* const*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 template __global__ void k_dspark_pair_attn_multi<8>(
-    const float*, uint16_t* const*, uint16_t* const*, const float*, const float*,
-    const int32_t*, const int32_t*, float*, float*, float*, int32_t, int32_t, int32_t,
-    int32_t);
+    const float*, uint16_t* const*, uint16_t* const*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 template __global__ void k_dspark_pair_attn_multi<16>(
-    const float*, uint16_t* const*, uint16_t* const*, const float*, const float*,
-    const int32_t*, const int32_t*, float*, float*, float*, int32_t, int32_t, int32_t,
-    int32_t);
+    const float*, uint16_t* const*, uint16_t* const*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+
+template __global__ void k_dspark_pair_attn_multi_tq<1, 4>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_dspark_pair_attn_multi_tq<4, 4>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_dspark_pair_attn_multi_tq<8, 4>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_dspark_pair_attn_multi_tq<16, 4>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_dspark_pair_attn_multi_tq<1, 8>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_dspark_pair_attn_multi_tq<4, 8>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_dspark_pair_attn_multi_tq<8, 8>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_dspark_pair_attn_multi_tq<16, 8>(
+    const float*, const uint8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
+    const int32_t* const*, const float*, const float*, const int32_t*, const int32_t*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 
 template __global__ void k_dspark_pair_attn_reduce<1>(
     const float*, const float*, const float*, float*, int32_t);
@@ -295,6 +470,81 @@ template __global__ void k_flash_attn_decode_split_part_gqa_tq<4, 8>(
     int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
     const float*, const float*, const float*, float*, float*, float*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_split_part_gqa6_f16<1>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, bool);
+template __global__ void k_flash_attn_decode_split_part_gqa6_f16<4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*,
+    float*, float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, bool);
+template __global__ void k_flash_attn_decode_split_part_gqa6_tq<1, 4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_split_part_gqa6_tq<4, 4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_split_part_gqa6_tq<1, 8>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_split_part_gqa6_tq<4, 8>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_f16<1>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*,
+    const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_f16<2>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*,
+    const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_f16<4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const float*, const float*, const float*,
+    const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t,
+    int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_tq<1, 4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, const float*, const float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_tq<2, 4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, const float*, const float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_tq<4, 4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, const float*, const float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_tq<1, 8>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, const float*, const float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_tq<2, 8>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, const float*, const float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_decode_direct_gqa6_tq<4, 8>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
+    int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, const float*, const float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 template __global__ void k_flash_attn_decode_wmma_gqa3_tq<4>(
     const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*,
     int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,

@@ -930,14 +930,14 @@ __global__ void __launch_bounds__(256) k_rmsnorm_f32(
   const bool vec4 = ((dim & 3) == 0);
 
   float local_sq = 0.0f;
-  if (vec4 && dim <= 3072) {
-    // Single-pass register-cached path (<= 3 float4/thread -> halves global DRAM reads!).
+  if (vec4 && dim <= 5120) {
+    // Single-pass register-cached path (<= 5 float4/thread -> covers D<=5120 incl. 4608!).
     const int32_t d4 = dim >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(xr);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-    float4 cv[3];
+    float4 cv[5];
 #pragma unroll
-    for (int32_t k = 0; k < 3; ++k) {
+    for (int32_t k = 0; k < 5; ++k) {
       const int32_t j = tid + k * 256;
       if (j < d4) {
         const float4 v = x4[j];
@@ -951,7 +951,7 @@ __global__ void __launch_bounds__(256) k_rmsnorm_f32(
     float4* y4 = reinterpret_cast<float4*>(yr);
     uint2* ybf2 = ybf ? reinterpret_cast<uint2*>(ybf) : nullptr;
 #pragma unroll
-    for (int32_t k = 0; k < 3; ++k) {
+    for (int32_t k = 0; k < 5; ++k) {
       const int32_t j = tid + k * 256;
       if (j < d4) {
         const float4 v = cv[k];
@@ -1501,6 +1501,35 @@ __global__ void k_final_rmsnorm_gather_f32(
   float* yr = norm_out + static_cast<size_t>(out_i) * static_cast<size_t>(hidden);
 
   float sq = 0.0f;
+  if ((hidden & 3) == 0 && hidden <= 5120) {
+    const int32_t h4 = hidden >> 2;
+    const float4* h4p = reinterpret_cast<const float4*>(hr);
+    const float4* w4p = output_norm_w ? reinterpret_cast<const float4*>(output_norm_w) : nullptr;
+    float4* y4p = reinterpret_cast<float4*>(yr);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    float4 cv[5];
+#pragma unroll
+    for (int32_t k = 0; k < 5; ++k) {
+      const int32_t j = tid + k * 256;
+      if (j < h4) {
+        const float4 v = h4p[j];
+        cv[k] = v;
+        sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+      }
+    }
+    const float inv = rsqrtf(dev_block_sum256(sq, smem) / static_cast<float>(hidden) + eps);
+#pragma unroll
+    for (int32_t k = 0; k < 5; ++k) {
+      const int32_t j = tid + k * 256;
+      if (j < h4) {
+        const float4 v = cv[k];
+        const float4 w = w4p ? w4p[j] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        y4p[j] = make_float4(v.x * inv * w.x, v.y * inv * w.y,
+                             v.z * inv * w.z, v.w * inv * w.w);
+      }
+    }
+    return;
+  }
   for (int32_t j = static_cast<int32_t>(threadIdx.x); j < hidden;
        j += static_cast<int32_t>(blockDim.x)) {
     const float v = hr[j];

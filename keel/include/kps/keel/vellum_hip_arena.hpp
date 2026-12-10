@@ -261,12 +261,25 @@ struct UmaSlice {
   }
 };
 
+inline constexpr size_t kDefaultMaxUmaBytes = 96ull * 1024ull * 1024ull * 1024ull;
+inline constexpr size_t kMaxUmaArenaBytes = 120ull * 1024ull * 1024ull * 1024ull;
+
 struct UmaSlabArenaConfig {
   size_t slab_bytes = kDefaultUmaSlabBytes;
-  size_t max_total_bytes = 96ull * 1024ull * 1024ull * 1024ull;
+  size_t max_total_bytes = kDefaultMaxUmaBytes;
   size_t alignment = kDefaultUmaAlign;
   bool coherent_uma = true;
 };
+
+[[nodiscard]] constexpr size_t compute_uma_arena_budget_bytes(
+    uint64_t total_gtt_bytes,
+    size_t os_reserve_bytes = 8ull * 1024ull * 1024ull * 1024ull,
+    size_t cap_bytes = kMaxUmaArenaBytes) noexcept {
+  if (total_gtt_bytes <= static_cast<uint64_t>(os_reserve_bytes)) return 0u;
+  const uint64_t avail = total_gtt_bytes - static_cast<uint64_t>(os_reserve_bytes);
+  return static_cast<size_t>(
+      avail < static_cast<uint64_t>(cap_bytes) ? avail : static_cast<uint64_t>(cap_bytes));
+}
 
 struct UmaSlabStats {
   size_t slabs_allocated = 0;
@@ -459,6 +472,7 @@ struct PagedKvConfig {
   int32_t n_kv_heads = 8;
   int32_t head_dim = 128;
   int32_t max_global_ctx = kDefaultMaxGlobalCtx;
+  tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
   // Physical pool capacities (in pages per plane, shared across all slots and visits).
   uint32_t swa_pool_pages = 4096;
   uint32_t global_pool_pages = 65536;
@@ -469,6 +483,29 @@ struct PagedKvConfig {
 
   [[nodiscard]] constexpr int32_t swa_pages_per_slot() const noexcept {
     return (page_tokens > 0) ? (swa_ring_tokens / page_tokens) : 0;
+  }
+  [[nodiscard]] constexpr uint32_t elastic_global_pool_pages_for_tokens(
+      int32_t total_shared_tokens) const noexcept {
+    if (total_shared_tokens <= 0 || page_tokens <= 0 || n_global_visits <= 0) return 0u;
+    const int64_t logical_pages =
+        (static_cast<int64_t>(total_shared_tokens) + page_tokens - 1) / page_tokens;
+    return static_cast<uint32_t>(logical_pages * n_global_visits);
+  }
+  [[nodiscard]] constexpr int32_t shared_global_token_capacity() const noexcept {
+    if (page_tokens <= 0 || n_global_visits <= 0) return 0;
+    return static_cast<int32_t>(
+        (static_cast<int64_t>(global_pool_pages) / n_global_visits) * page_tokens);
+  }
+  [[nodiscard]] constexpr size_t global_head_payload_bytes() const noexcept {
+    return tq_kv::kv_head_payload_bytes(global_kv_quant, head_dim);
+  }
+  [[nodiscard]] constexpr size_t global_page_payload_bytes_per_plane() const noexcept {
+    return static_cast<size_t>(page_tokens) * static_cast<size_t>(n_kv_heads) *
+           global_head_payload_bytes();
+  }
+  [[nodiscard]] constexpr size_t global_scale_page_bytes_per_plane() const noexcept {
+    return static_cast<size_t>(page_tokens) * static_cast<size_t>(n_kv_heads) *
+           tq_kv::kv_head_scale_bytes(global_kv_quant);
   }
   [[nodiscard]] constexpr size_t token_elems_per_plane() const noexcept {
     return static_cast<size_t>(n_kv_heads) * static_cast<size_t>(head_dim);
@@ -583,6 +620,8 @@ class VellumPagedKvManager {
     st.snap_seq_len = 0;
     st.dspark_ctx_len = 0;
     st.kv_generation = ++global_gen_;
+    st.parked = false;
+    st.last_used_seq = ++use_clock_;
     max_issued_scope_id_ = scope_id;
     ++ptr_gen_;
     return true;
@@ -632,6 +671,8 @@ class VellumPagedKvManager {
     st.snap_seq_len = 0;
     st.dspark_ctx_len = 0;
     st.kv_generation = ++global_gen_;
+    st.parked = false;
+    st.last_used_seq = ++use_clock_;
     max_issued_scope_id_ = new_scope_id;
     ++ptr_gen_;
     return true;
@@ -669,8 +710,135 @@ class VellumPagedKvManager {
     return st.allocated && st.scope_id == expected_scope_id;
   }
 
+  [[nodiscard]] bool park_slot(int32_t slot, uint64_t override_seq = 0) noexcept {
+    if (!valid_slot_idx(slot)) return false;
+    auto& st = slots_[static_cast<size_t>(slot)];
+    if (!st.allocated) return false;
+    st.parked = true;
+    if (override_seq != 0) {
+      st.last_used_seq = override_seq;
+      if (override_seq > use_clock_) use_clock_ = override_seq;
+    } else if (st.last_used_seq == 0) {
+      st.last_used_seq = ++use_clock_;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool unpark_slot(int32_t slot) noexcept {
+    if (!valid_slot_idx(slot)) return false;
+    auto& st = slots_[static_cast<size_t>(slot)];
+    if (!st.allocated) return false;
+    st.parked = false;
+    st.last_used_seq = ++use_clock_;
+    return true;
+  }
+
+  void touch_slot(int32_t slot) noexcept {
+    if (!valid_slot_idx(slot)) return;
+    auto& st = slots_[static_cast<size_t>(slot)];
+    if (!st.allocated) return;
+    st.last_used_seq = ++use_clock_;
+  }
+
+  [[nodiscard]] bool is_slot_parked(int32_t slot) const noexcept {
+    if (!valid_slot_idx(slot)) return false;
+    const auto& st = slots_[static_cast<size_t>(slot)];
+    return st.allocated && st.parked;
+  }
+
+  [[nodiscard]] uint64_t slot_last_used_seq(int32_t slot) const noexcept {
+    if (!valid_slot_idx(slot)) return 0;
+    const auto& st = slots_[static_cast<size_t>(slot)];
+    return st.allocated ? st.last_used_seq : 0;
+  }
+
+  [[nodiscard]] size_t global_pages_needed(int32_t slot, int32_t target_len) const noexcept {
+    if (!valid_slot_idx(slot) || target_len <= 0) return 0u;
+    const auto& st = slots_[static_cast<size_t>(slot)];
+    if (!st.allocated) return 0u;
+    const size_t pages_needed =
+        static_cast<size_t>((target_len + cfg_.page_tokens - 1) / cfg_.page_tokens);
+    const size_t current_pages = st.global_pt.empty() ? 0u : st.global_pt[0].size();
+    if (pages_needed <= current_pages) return 0u;
+    return (pages_needed - current_pages) * static_cast<size_t>(cfg_.n_global_visits);
+  }
+
+  [[nodiscard]] size_t evictable_parked_global_pages(int32_t exclude_slot = -1) const noexcept {
+    size_t pages = 0u;
+    for (size_t s = 0; s < slots_.size(); ++s) {
+      if (static_cast<int32_t>(s) == exclude_slot) continue;
+      const auto& st = slots_[s];
+      if (!st.allocated || !st.parked) continue;
+      for (const auto& pt : st.global_pt) {
+        for (int32_t phys : pt) {
+          if (phys >= 0) ++pages;
+        }
+      }
+    }
+    return pages;
+  }
+
+  [[nodiscard]] int32_t find_lru_parked_slot(
+      int32_t exclude_slot = -1, bool require_global_pages = false) const noexcept {
+    int32_t best_slot = -1;
+    uint64_t best_seq = UINT64_MAX;
+    for (size_t s = 0; s < slots_.size(); ++s) {
+      const int32_t si = static_cast<int32_t>(s);
+      if (si == exclude_slot) continue;
+      const auto& st = slots_[s];
+      if (!st.allocated || !st.parked) continue;
+      if (require_global_pages) {
+        bool has_global = false;
+        for (const auto& pt : st.global_pt) {
+          for (int32_t phys : pt) {
+            if (phys >= 0) {
+              has_global = true;
+              break;
+            }
+          }
+          if (has_global) break;
+        }
+        if (!has_global) continue;
+      }
+      if (best_slot < 0 || st.last_used_seq < best_seq) {
+        best_slot = si;
+        best_seq = st.last_used_seq;
+      }
+    }
+    return best_slot;
+  }
+
+  [[nodiscard]] bool evict_lru_parked_slot(
+      int32_t& evicted_slot_out,
+      std::string& err,
+      int32_t exclude_slot = -1,
+      std::optional<uint64_t> new_scope_id = std::nullopt,
+      bool require_global_pages = true) {
+    evicted_slot_out = -1;
+    const int32_t victim = find_lru_parked_slot(exclude_slot, require_global_pages);
+    if (victim < 0) {
+      err = "paged_kv: no evictable parked slot available";
+      return false;
+    }
+    if (new_scope_id.has_value()) {
+      if (!reset_slot_for_scope(victim, *new_scope_id, err)) return false;
+    } else {
+      free_slot(victim);
+    }
+    evicted_slot_out = victim;
+    return true;
+  }
+
   // Ensure global KV page tables cover positions [0, target_len).
-  [[nodiscard]] bool ensure_global_capacity(int32_t slot, int32_t target_len, std::string& err) {
+  // When `evict_parked` is true and the free pool is insufficient, pre-verifies that
+  // evicting LRU parked slots can satisfy the deficit before evicting any slot;
+  // otherwise leaves parked slots intact and returns false cleanly.
+  [[nodiscard]] bool ensure_global_capacity(
+      int32_t slot,
+      int32_t target_len,
+      std::string& err,
+      bool evict_parked = false,
+      std::vector<int32_t>* evicted_slots = nullptr) {
     if (!valid_slot_idx(slot)) {
       err = "paged_kv: slot out of range";
       return false;
@@ -694,8 +862,22 @@ class VellumPagedKvManager {
     const size_t delta_per_visit = pages_needed - current_pages;
     const size_t total_need = delta_per_visit * static_cast<size_t>(cfg_.n_global_visits);
     if (global_free_.size() < total_need) {
-      err = "paged_kv: global physical page pool exhausted";
-      return false;
+      if (!evict_parked) {
+        err = "paged_kv: global physical page pool exhausted";
+        return false;
+      }
+      const size_t avail_with_evict = global_free_.size() + evictable_parked_global_pages(slot);
+      if (avail_with_evict < total_need) {
+        err = "paged_kv: active global physical page pool exhausted";
+        return false;
+      }
+      while (global_free_.size() < total_need) {
+        int32_t victim = -1;
+        if (!evict_lru_parked_slot(victim, err, slot, std::nullopt, true)) {
+          return false;
+        }
+        if (evicted_slots) evicted_slots->push_back(victim);
+      }
     }
 
     for (int32_t v = 0; v < cfg_.n_global_visits; ++v) {
@@ -713,8 +895,15 @@ class VellumPagedKvManager {
   }
 
   // Advance slot seq_len after writing [old_len, new_len) tokens (allocating global pages).
-  [[nodiscard]] bool advance_tokens(int32_t slot, int32_t new_seq_len, std::string& err) {
-    if (!ensure_global_capacity(slot, new_seq_len, err)) return false;
+  [[nodiscard]] bool advance_tokens(
+      int32_t slot,
+      int32_t new_seq_len,
+      std::string& err,
+      bool evict_parked = false,
+      std::vector<int32_t>* evicted_slots = nullptr) {
+    if (!ensure_global_capacity(slot, new_seq_len, err, evict_parked, evicted_slots)) {
+      return false;
+    }
     auto& st = slots_[static_cast<size_t>(slot)];
     if (new_seq_len < st.seq_len) {
       err = "paged_kv: advance_tokens cannot shrink (use rollback_slot)";
@@ -722,6 +911,8 @@ class VellumPagedKvManager {
     }
     st.seq_len = new_seq_len;
     st.dspark_ctx_len = new_seq_len;
+    st.parked = false;
+    st.last_used_seq = ++use_clock_;
     return true;
   }
 
@@ -1000,6 +1191,8 @@ class VellumPagedKvManager {
     int32_t snap_spec_rows = 0;
     int32_t dspark_ctx_len = 0;
     uint64_t kv_generation = 0;
+    bool parked = false;
+    uint64_t last_used_seq = 0;
     std::vector<std::vector<int32_t>> swa_pt{};
     std::vector<std::vector<int32_t>> global_pt{};
     std::vector<uint16_t> swa_rollback_k{};
@@ -1270,6 +1463,7 @@ class VellumPagedKvManager {
   uint64_t global_gen_ = 0;
   uint64_t max_issued_scope_id_ = 0;
   uint64_t ptr_gen_ = 1;
+  uint64_t use_clock_ = 0;
 };
 
 // ---------------------------------------------------------------------------

@@ -940,6 +940,103 @@ void test_paged_kv_repack_over_kfd_uma_slabs_and_error_safety() {
   assert(mock.va_reservations.empty());
 }
 
+void test_uma_120gib_budget_and_shared_500k_elastic_kv_lru_eviction() {
+  static_assert(kDefaultMaxUmaBytes == 96ull * 1024ull * 1024ull * 1024ull);
+  static_assert(kMaxUmaArenaBytes == 120ull * 1024ull * 1024ull * 1024ull);
+  UmaSlabArenaConfig default_cfg{};
+  assert(default_cfg.max_total_bytes == kDefaultMaxUmaBytes);
+  assert(compute_uma_arena_budget_bytes(128ull * 1024ull * 1024ull * 1024ull) ==
+         120ull * 1024ull * 1024ull * 1024ull);
+  assert(compute_uma_arena_budget_bytes(64ull * 1024ull * 1024ull * 1024ull) ==
+         56ull * 1024ull * 1024ull * 1024ull);
+  assert(compute_uma_arena_budget_bytes(4ull * 1024ull * 1024ull * 1024ull) == 0u);
+
+  uintptr_t next_va = 0x100000000ull;
+  UmaSlabArenaConfig big_cfg{};
+  big_cfg.slab_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+  big_cfg.max_total_bytes = kMaxUmaArenaBytes;
+  UmaMemoryOps virtual_ops{};
+  virtual_ops.alloc = [&](size_t bytes, size_t align, bool coherent) -> UmaBuffer {
+    void* dev_p = reinterpret_cast<void*>(next_va);
+    next_va += bytes;
+    return UmaBuffer{nullptr, dev_p, bytes, align, coherent};
+  };
+  virtual_ops.free = [](UmaBuffer& buf) noexcept { buf = {}; };
+
+  UmaSlabArena big_arena(big_cfg, virtual_ops);
+  const auto a100 = big_arena.allocate(100ull * 1024ull * 1024ull * 1024ull);
+  assert(a100.has_value() && a100->valid);
+  assert(big_arena.stats().bytes_live == 100ull * 1024ull * 1024ull * 1024ull);
+  const auto a19 = big_arena.allocate(19ull * 1024ull * 1024ull * 1024ull);
+  assert(a19.has_value() && a19->valid);
+  const auto over = big_arena.allocate(2ull * 1024ull * 1024ull * 1024ull);
+  assert(!over.has_value());
+  assert(big_arena.stats().exhaustion_failures == 1u);
+
+  PagedKvConfig kv_cfg{};
+  kv_cfg.max_slots = 4;
+  kv_cfg.n_swa_visits = 20;
+  kv_cfg.n_global_visits = 8;
+  kv_cfg.swa_ring_tokens = 2048;
+  kv_cfg.page_tokens = 64;
+  kv_cfg.n_kv_heads = 8;
+  kv_cfg.head_dim = 128;
+  kv_cfg.max_global_ctx = 499968;
+  kv_cfg.swa_pool_pages = 4u * 20u * 32u;
+  kv_cfg.global_pool_pages = kv_cfg.elastic_global_pool_pages_for_tokens(499968);
+  kv_cfg.global_kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+  kv_cfg.allocate_data_backing = false;
+
+  assert(kv_cfg.global_pool_pages == 7812u * 8u);
+  assert(kv_cfg.shared_global_token_capacity() == 499968);
+  // Unified TQ4 page geometry: 64 bytes/head payload + 2 bytes/head FP16 scale!
+  assert(kv_cfg.global_page_payload_bytes_per_plane() == 64u * 8u * 64u);
+  assert(kv_cfg.global_scale_page_bytes_per_plane() == 64u * 8u * 2u);
+
+  VellumPagedKvManager kv(kv_cfg);
+  std::string err;
+  assert(kv.alloc_slot(0, 499968, 1001, err));
+  assert(kv.alloc_slot(1, 499968, 1002, err));
+  assert(kv.alloc_slot(2, 499968, 1003, err));
+  assert(kv.alloc_slot(3, 499968, 1004, err));
+
+  assert(kv.advance_tokens(0, 150016, err));
+  assert(kv.advance_tokens(1, 150016, err));
+  assert(kv.advance_tokens(2, 150016, err));
+  assert(kv.advance_tokens(3, 20032, err));
+
+  assert(kv.park_slot(1, 10));
+  assert(kv.park_slot(0, 20));
+  assert(kv.park_slot(2, 30));
+  assert(kv.is_slot_parked(1) && kv.is_slot_parked(0) && kv.is_slot_parked(2) && !kv.is_slot_parked(3));
+
+  assert(!kv.ensure_global_capacity(3, 100032, err, /*evict_parked=*/false));
+  assert(!err.empty());
+  assert(kv.slot_state(1).allocated && kv.slot_state(0).allocated && kv.slot_state(2).allocated);
+
+  std::vector<int32_t> evicted;
+  assert(kv.advance_tokens(3, 100032, err, /*evict_parked=*/true, &evicted));
+  assert(evicted.size() == 1u && evicted[0] == 1);
+  assert(!kv.slot_state(1).allocated);
+  assert(kv.slot_state(0).allocated && kv.slot_state(2).allocated);
+
+  assert(kv.unpark_slot(0));
+  assert(kv.unpark_slot(2));
+  evicted.clear();
+  assert(!kv.ensure_global_capacity(3, 300000, err, /*evict_parked=*/true, &evicted));
+  assert(!err.empty());
+  assert(evicted.empty());
+
+  assert(kv.park_slot(2, 40));
+  assert(kv.park_slot(0, 50));
+  int32_t reuse_slot = -1;
+  assert(kv.evict_lru_parked_slot(reuse_slot, err, /*exclude_slot=*/3, /*new_scope_id=*/2000));
+  assert(reuse_slot == 2);
+  assert(kv.verify_scope(2, 2000));
+  assert(!kv.is_slot_parked(2));
+  assert(kv.slot_state(2).seq_len == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -950,6 +1047,7 @@ int main() {
   test_make_kfd_uma_ops_and_zero_leaks();
   test_paged_kv_in_place_repack_data_backed_and_idempotent();
   test_paged_kv_repack_over_kfd_uma_slabs_and_error_safety();
+  test_uma_120gib_budget_and_shared_500k_elastic_kv_lru_eviction();
   std::puts("vellum_hip_arena_test: ALL PASS");
   return 0;
 }

@@ -272,10 +272,237 @@ void test_batched_vs_solo_bitwise_identical_and_split_kv() {
   assert(perm_runner.graph_stats().ptr_gen_invalidations == 1);
 }
 
+void test_inkwell_dspark_v2_markov_swa_and_paged_global() {
+  using namespace kps::keel;
+  using namespace kps::keel::hip_dspark;
+
+  {
+    DSparkGlobalKvPool default_pool;
+    default_pool.allocate(kDSparkDefaultGlobalPoolTokens, 16, kDSparkGlobalPageSize);
+    assert(default_pool.total_pages == 7812);
+    assert(default_pool.free_page_count() == 7812);
+  }
+
+  constexpr int32_t D = 16;
+  constexpr int32_t H = 4;
+  constexpr int32_t KV = 2;
+  constexpr int32_t hd = 16;
+  constexpr int32_t inter = 24;
+  constexpr int32_t R = 8;
+  constexpr int32_t V_padded = 40;
+  constexpr int32_t V_unpadded = 32;
+  constexpr int32_t n_layers = 5;
+  constexpr int32_t n_taps = 8;
+  constexpr int32_t max_draft = 3;
+
+  struct V2Fixture {
+    DSparkWeightsView w{};
+    std::vector<uint16_t> embed, unembed, joint_proj, markov_w1, markov_w2;
+    std::vector<float> token_embd_norm, mask_embed, final_norm, markov_ctx_norm, markov_ctx_mix;
+    std::vector<float> joint_proj_bias, markov_w2_bias;
+    struct LBuf {
+      std::vector<uint16_t> w_qkv, w_k_ctx, w_v_ctx, w_o, w_gate, w_up, w_down;
+      std::vector<float> attn_norm, ffn_norm, q_norm, k_norm, k_ctx_norm, ctx_norm, ctx_mix;
+    };
+    std::array<LBuf, 5> lbufs{};
+  } fx;
+
+  auto fill_bf16 = [](std::vector<uint16_t>& buf, size_t n, uint32_t seed, float scale) {
+    buf.resize(n);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    for (size_t i = 0; i < n; ++i) buf[i] = quant::f32_to_bf16(dist(rng));
+  };
+
+  fx.w.cfg.n_layers = n_layers;
+  fx.w.cfg.hidden = D;
+  fx.w.cfg.inter = inter;
+  fx.w.cfg.n_q_heads = H;
+  fx.w.cfg.n_kv_heads = KV;
+  fx.w.cfg.head_dim = hd;
+  fx.w.cfg.rope_dims = hd;
+  fx.w.cfg.swa_window = 5;
+  fx.w.cfg.block_size = 8;
+  fx.w.cfg.markov_rank = R;
+  fx.w.cfg.rope_theta = 1000000.0f;
+  fx.w.cfg.is_inkwell_v2 = true;
+  fx.w.cfg.has_markov_context = true;
+  fx.w.cfg.n_taps = n_taps;
+  fx.w.cfg.vocab_padded = V_padded;
+  fx.w.cfg.vocab_unpadded = V_unpadded;
+  fx.w.cfg.logit_softcap = 30.0f;
+  fx.w.cfg.all_layer_is_swa = {true, true, false, true, true, true, true, true};
+  fx.w.cfg.target_taps = {5, 11, 17, 23, 29, 35, 41, 48};
+  fx.w.vocab_size = V_padded;
+  fx.w.markov_w2_vocab = V_unpadded;
+  fx.w.rms_eps = 1e-6f;
+  fx.w.split_kv_threshold = 4;
+
+  fill_bf16(fx.embed, static_cast<size_t>(V_padded * D), 101, 0.3f);
+  fill_bf16(fx.unembed, static_cast<size_t>(V_padded * D), 102, 0.3f);
+  fill_bf16(fx.joint_proj, static_cast<size_t>(3 * R * (2 * R + 2 * D)), 103, 0.1f);
+  fill_bf16(fx.markov_w1, static_cast<size_t>(V_padded * R), 104, 0.25f);
+  fill_bf16(fx.markov_w2, static_cast<size_t>(V_unpadded * R), 105, 0.2f);
+  fx.token_embd_norm.assign(D, 1.15f);
+  fx.final_norm.assign(D, 1.0f);
+  fx.markov_ctx_norm.assign(D, 1.0f);
+  fx.markov_ctx_mix.assign(n_taps, 1.0f / static_cast<float>(n_taps));
+  fx.joint_proj_bias.assign(static_cast<size_t>(3 * R), 0.05f);
+  fx.markov_w2_bias.assign(V_unpadded, 0.0f);
+  fx.mask_embed.resize(static_cast<size_t>(7 * D));
+  for (int32_t r = 0; r < 7; ++r) {
+    for (int32_t d = 0; d < D; ++d) {
+      fx.mask_embed[static_cast<size_t>(r * D + d)] = 0.05f * static_cast<float>(r + 1);
+    }
+  }
+
+  fx.w.embed_bf16 = fx.embed.data();
+  fx.w.unembed_bf16 = fx.unembed.data();
+  fx.w.token_embd_norm = fx.token_embd_norm.data();
+  fx.w.mask_embed = fx.mask_embed.data();
+  fx.w.final_norm = fx.final_norm.data();
+  fx.w.markov_ctx_norm = fx.markov_ctx_norm.data();
+  fx.w.markov_ctx_mix = fx.markov_ctx_mix.data();
+  fx.w.joint_proj_bf16 = fx.joint_proj.data();
+  fx.w.joint_proj_bias = fx.joint_proj_bias.data();
+  fx.w.markov_w1_bf16 = fx.markov_w1.data();
+  fx.w.markov_w2_bf16 = fx.markov_w2.data();
+  fx.w.markov_w2_bias = fx.markov_w2_bias.data();
+
+  const int32_t q_dim = H * hd;
+  const int32_t kv_dim = KV * hd;
+  for (int32_t l = 0; l < n_layers; ++l) {
+    auto& lb = fx.lbufs[static_cast<size_t>(l)];
+    fill_bf16(lb.w_qkv, static_cast<size_t>((q_dim + 2 * kv_dim) * D), 200u + l * 10u, 0.12f);
+    fill_bf16(lb.w_k_ctx, static_cast<size_t>(kv_dim * D), 201u + l * 10u, 0.12f);
+    fill_bf16(lb.w_v_ctx, static_cast<size_t>(kv_dim * D), 202u + l * 10u, 0.12f);
+    fill_bf16(lb.w_o, static_cast<size_t>(D * q_dim), 203u + l * 10u, 0.12f);
+    fill_bf16(lb.w_gate, static_cast<size_t>(inter * D), 204u + l * 10u, 0.12f);
+    fill_bf16(lb.w_up, static_cast<size_t>(inter * D), 205u + l * 10u, 0.12f);
+    fill_bf16(lb.w_down, static_cast<size_t>(D * inter), 206u + l * 10u, 0.12f);
+    lb.attn_norm.assign(D, 1.0f);
+    lb.ffn_norm.assign(D, 1.0f);
+    lb.q_norm.assign(hd, 1.0f);
+    lb.k_norm.assign(hd, 1.0f);
+    lb.k_ctx_norm.assign(hd, 1.0f);
+    lb.ctx_norm.assign(D, 1.0f);
+    lb.ctx_mix.resize(n_taps);
+    for (int32_t t = 0; t < n_taps; ++t) {
+      lb.ctx_mix[static_cast<size_t>(t)] = (t % 2 == 0) ? 0.3f : -0.1f;
+    }
+
+    auto& lw = fx.w.layers[static_cast<size_t>(l)];
+    lw.w_qkv = lb.w_qkv.data();
+    lw.w_k_ctx = lb.w_k_ctx.data();
+    lw.w_v_ctx = lb.w_v_ctx.data();
+    lw.w_o = lb.w_o.data();
+    lw.w_gate = lb.w_gate.data();
+    lw.w_up = lb.w_up.data();
+    lw.w_down = lb.w_down.data();
+    lw.attn_norm = lb.attn_norm.data();
+    lw.ffn_norm = lb.ffn_norm.data();
+    lw.q_norm = lb.q_norm.data();
+    lw.k_norm = lb.k_norm.data();
+    lw.k_ctx_norm = lb.k_ctx_norm.data();
+    lw.ctx_norm = lb.ctx_norm.data();
+    lw.ctx_mix = lb.ctx_mix.data();
+  }
+
+  DSparkGlobalKvPool gpool;
+  gpool.allocate(64, kv_dim, /*page_sz=*/4);
+  const int32_t init_free = gpool.free_page_count();
+  assert(init_free == 16);
+
+  std::vector<DSparkSlotContext> slots(2);
+  const std::span<const bool> is_swa(fx.w.cfg.all_layer_is_swa.data(), n_layers);
+  for (auto& sl : slots) {
+    sl.allocate_v2(/*max_ctx_tokens=*/64, /*swa_cap=*/12, kv_dim, D, R, n_layers, is_swa, &gpool);
+    assert(sl.ctx_k_bf16[2].empty() && sl.ctx_v_bf16[2].empty());
+    assert(!sl.ctx_k_bf16[0].empty() && !sl.ctx_k_bf16[4].empty());
+  }
+
+  std::array<std::vector<float>, n_taps> tap_vecs;
+  for (int32_t t = 0; t < n_taps; ++t) tap_vecs[static_cast<size_t>(t)].resize(D);
+  for (int32_t si = 0; si < 2; ++si) {
+    const int32_t len = (si == 0) ? 15 : 10;
+    for (int32_t pos = 0; pos < len; ++pos) {
+      std::array<const float*, n_taps> tptrs{};
+      for (int32_t t = 0; t < n_taps; ++t) {
+        for (int32_t d = 0; d < D; ++d) {
+          tap_vecs[static_cast<size_t>(t)][static_cast<size_t>(d)] =
+              std::sin(0.13f * static_cast<float>((si + 1) * 31 + pos * 7 + t * 3 + d));
+        }
+        tptrs[static_cast<size_t>(t)] = tap_vecs[static_cast<size_t>(t)].data();
+      }
+      assert(host_scatter_dspark_context_v2(fx.w, slots[static_cast<size_t>(si)], pos, tptrs));
+    }
+  }
+  assert(gpool.free_page_count() == init_free - 7);
+
+  DSparkBatchRunner runner;
+  VellumDSparkBatchRequest breq{};
+  breq.count = 2;
+  breq.owners[0] = VellumDSparkOwnerRequest{0, 5, 15, max_draft, {false, 0.7f, 64, {0.15, 0.45, 0.75}}};
+  breq.owners[1] = VellumDSparkOwnerRequest{1, 9, 10, max_draft, {true, 0.0f, 64, {}}};
+  std::string err;
+  VellumDSparkBatchResult bout{};
+  std::vector<std::vector<DSparkCandidateDist>> bdist;
+  assert(runner.dspark_draft_many(fx.w, slots, breq, bout, err, &bdist, 1));
+  assert(bout.count == 2);
+
+  for (int32_t si = 0; si < 2; ++si) {
+    VellumDSparkBatchRequest sreq{};
+    sreq.count = 1;
+    sreq.owners[0] = breq.owners[static_cast<size_t>(si)];
+    VellumDSparkBatchResult sout{};
+    std::vector<std::vector<DSparkCandidateDist>> sdist;
+    assert(runner.dspark_draft_many(fx.w, slots, sreq, sout, err, &sdist, 1));
+    assert(sout.owners[0].tokens == bout.owners[static_cast<size_t>(si)].tokens);
+    assert(sdist[0][0].cand_ids.size() <= 64);
+    for (int32_t t = 0; t < max_draft; ++t) {
+      assert(sdist[0][static_cast<size_t>(t)].cand_ids ==
+             bdist[static_cast<size_t>(si)][static_cast<size_t>(t)].cand_ids);
+      for (size_t c = 0; c < sdist[0][static_cast<size_t>(t)].probs.size(); ++c) {
+        assert(std::fabs(sdist[0][static_cast<size_t>(t)].probs[c] -
+                         bdist[static_cast<size_t>(si)][static_cast<size_t>(t)].probs[c]) < 1e-6f);
+      }
+    }
+  }
+  VellumDSparkBatchResult bout8{};
+  assert(runner.dspark_draft_many(fx.w, slots, breq, bout8, err, nullptr, 8));
+  assert(bout8.owners[0].tokens == bout.owners[0].tokens);
+  assert(bout8.owners[1].tokens == bout.owners[1].tokens);
+
+  {
+    std::fill(fx.unembed.begin(), fx.unembed.end(), quant::f32_to_bf16(0.0f));
+    std::fill(fx.markov_w2.begin(), fx.markov_w2.end(), quant::f32_to_bf16(0.0f));
+    std::fill(fx.markov_w2_bias.begin(), fx.markov_w2_bias.end(), -100.0f);
+    fx.markov_w2_bias[7] = -39.0f;
+    fx.markov_w2_bias[9] = 15.0f;
+    VellumDSparkBatchRequest greq{};
+    greq.count = 1;
+    greq.owners[0] = VellumDSparkOwnerRequest{1, 2, 10, 1, {true, 0.0f, 64, {}}};
+    VellumDSparkBatchResult gout{};
+    std::vector<std::vector<DSparkCandidateDist>> gdist;
+    assert(runner.dspark_draft_many(fx.w, slots, greq, gout, err, &gdist, 1));
+    assert(gout.owners[0].tokens[0] == 9);
+    for (int32_t id : gdist[0][0].cand_ids) {
+      assert(id >= 0 && id < V_unpadded);
+    }
+  }
+
+  slots[0].trim_and_free_pages(4);
+  assert(gpool.free_page_count() == init_free - 4);
+  slots[0].reset();
+  slots[1].reset();
+  assert(gpool.free_page_count() == init_free);
+}
+
 }  // namespace
 
 int main() {
   test_batched_vs_solo_bitwise_identical_and_split_kv();
+  test_inkwell_dspark_v2_markov_swa_and_paged_global();
   std::puts("vellum_hip_dspark_test: ALL PASS");
   return 0;
 }
