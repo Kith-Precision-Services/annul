@@ -22,6 +22,7 @@ endif()
 option(ANNUL_BACKEND_HIP "Enable ROCm/HIP gfx1151 device compilation for Vellum kernels" OFF)
 option(ANNUL_BACKEND_CATALYST_AQL "Enable clean-room Catalyst-AQL direct /dev/kfd backend (zero HIP/HSA)" OFF)
 option(ANNUL_BACKEND_CATALYST_CUDA "Enable clean-room Catalyst-CUDA direct libcuda.so.1 backend (zero cudart/cublas)" OFF)
+option(ANNUL_BACKEND_CATALYST_METAL "Build clean-room Apple Silicon Catalyst-Metal backend" OFF)
 option(ANNUL_ENABLE_CACHE_AUTH "Enable optional OpenSSL 3.0+ HMAC cache-namespace auth" OFF)
 option(ANNUL_BUILD_VELLUM_PEER "Build annul_vellum_peer frontend executable when sources exist" ON)
 option(ANNUL_BUILD_VELLUM_EXECUTOR "Build annul_vellum_executor backend executable when sources exist" ON)
@@ -66,6 +67,17 @@ if(ANNUL_BACKEND_HIP AND NOT ANNUL_BACKEND_CATALYST_AQL)
   find_package(hip CONFIG QUIET)
 endif()
 
+if(ANNUL_BACKEND_CATALYST_METAL)
+  if(NOT APPLE)
+    message(FATAL_ERROR "ANNUL_BACKEND_CATALYST_METAL requires macOS / Apple Silicon")
+  endif()
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  find_library(ANNUL_METAL_FRAMEWORK Metal REQUIRED)
+  find_library(ANNUL_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+endif()
+
 function(annul_apply_common_flags target_name)
   target_compile_features(${target_name} PUBLIC cxx_std_20)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -81,14 +93,31 @@ endfunction()
 # 1. Core Clean-Room Keel Vellum Library (Tokenizer + Headers)
 # ---------------------------------------------------------------------------
 if(NOT TARGET annul_keel_vellum)
-  add_library(annul_keel_vellum STATIC
-    "${ANNUL_REPO_ROOT}/keel/src/tokenizer.cpp")
+  set(_annul_keel_srcs "${ANNUL_REPO_ROOT}/keel/src/tokenizer.cpp")
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    list(APPEND _annul_keel_srcs "${ANNUL_REPO_ROOT}/keel/src/catalyst_metal_runtime.mm")
+    set_source_files_properties(
+      "${ANNUL_REPO_ROOT}/keel/src/catalyst_metal_runtime.mm"
+      PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  endif()
+  add_library(annul_keel_vellum STATIC ${_annul_keel_srcs})
   target_include_directories(annul_keel_vellum
     PUBLIC  "${ANNUL_REPO_ROOT}/keel/include"
     PRIVATE "${ANNUL_REPO_ROOT}/keel/src")
   target_link_libraries(annul_keel_vellum
     PUBLIC  Threads::Threads
     PRIVATE PCRE2::8BIT)
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_keel_vellum
+      PUBLIC
+        ANNUL_HAS_CATALYST_METAL=1
+      PRIVATE
+        ANNUL_CATALYST_METAL_DEFAULT_DIR="${ANNUL_REPO_ROOT}/keel/src/metal")
+    target_link_libraries(annul_keel_vellum
+      PUBLIC
+        "${ANNUL_METAL_FRAMEWORK}"
+        "${ANNUL_FOUNDATION_FRAMEWORK}")
+  endif()
   annul_apply_common_flags(annul_keel_vellum)
 endif()
 
@@ -171,6 +200,8 @@ if(ANNUL_BUILD_VELLUM_EXECUTOR
   elseif(ANNUL_BACKEND_CATALYST_CUDA)
     target_compile_definitions(annul_vellum_executor PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
     target_link_libraries(annul_vellum_executor PRIVATE ${CMAKE_DL_LIBS})
+  elseif(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_vellum_executor PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   elseif(ANNUL_BACKEND_HIP AND TARGET hip::host)
     target_link_libraries(annul_vellum_executor PRIVATE hip::host)
     target_compile_definitions(annul_vellum_executor PRIVATE __HIP_PLATFORM_AMD__=1)
@@ -289,6 +320,12 @@ if(ANNUL_BUILD_TESTS)
   # Catalyst-AQL clean-room KFD UAPI, ELF64/MsgPack loader, and pre-baked ring tests
   annul_add_vellum_test(annul_catalyst_aql_runtime_test
     "keel/tests/catalyst_aql_runtime_test.cpp")
+
+  # Catalyst-Metal clean-room Apple Silicon runtime, UMA slab, burst & simdgroup tests
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    annul_add_vellum_test(annul_catalyst_metal_runtime_test
+      "keel/tests/catalyst_metal_runtime_test.cpp")
+  endif()
 
   # Wave 4B: Concrete VellumHipEngine end-to-end test (auto-enabled when present)
   annul_add_vellum_test(annul_vellum_hip_engine_test

@@ -28,6 +28,9 @@
 #if !defined(VELLUM_DEVICE_KERNELS_ONLY)
 #include "kps/keel/catalyst_aql_runtime.hpp"
 #include "kps/keel/catalyst_cuda_runtime.hpp"
+#if defined(ANNUL_HAS_CATALYST_METAL)
+#include "kps/keel/catalyst_metal_runtime.hpp"
+#endif
 #include <mutex>
 #if defined(__HIP_PLATFORM_AMD__)
 #include <hip/hip_runtime_api.h>
@@ -204,6 +207,64 @@ struct UmaMemoryOps {
   };
   return ops;
 }
+#if defined(ANNUL_HAS_CATALYST_METAL)
+// Clean-room Apple Silicon Metal zero-copy UMA allocator ops (host_ptr = contents,
+// dev_ptr = MTLBuffer.gpuAddress).
+[[nodiscard]] inline UmaMemoryOps make_metal_uma_ops(catalyst_metal::MetalDevice& dev) {
+  struct MetalBufRegistry {
+    std::mutex mu;
+    std::unordered_map<void*, catalyst_metal::MetalUmaAlloc> buffers;
+  };
+  auto registry = std::make_shared<MetalBufRegistry>();
+
+  UmaMemoryOps ops{};
+  ops.alloc = [&dev, registry](size_t bytes, size_t alignment, bool /*coherent_uma*/) -> UmaBuffer {
+    if (bytes == 0 || !dev.is_initialized()) return {};
+    const size_t eff_align = std::max<size_t>(alignment, kDefaultUmaAlign);
+    const size_t padded = align_up(bytes, eff_align);
+    catalyst_metal::MetalUmaAlloc mbuf{};
+    std::string err;
+    if (!dev.alloc_shared(padded, mbuf, err)) {
+      return {};
+    }
+    if (!mbuf.valid()) {
+      dev.free_shared(mbuf);
+      return {};
+    }
+    void* const key = mbuf.dev_ptr;
+    {
+      std::lock_guard<std::mutex> lock(registry->mu);
+      registry->buffers.emplace(key, mbuf);
+    }
+    return UmaBuffer{mbuf.host_ptr, mbuf.dev_ptr, mbuf.size, eff_align, true};
+  };
+  ops.free = [&dev, registry](UmaBuffer& buf) {
+    void* const key = buf.dev_ptr ? buf.dev_ptr : buf.host_ptr;
+    if (key != nullptr) {
+      catalyst_metal::MetalUmaAlloc mbuf{};
+      bool found = false;
+      {
+        std::lock_guard<std::mutex> lock(registry->mu);
+        auto it = registry->buffers.find(key);
+        if (it != registry->buffers.end()) {
+          mbuf = it->second;
+          registry->buffers.erase(it);
+          found = true;
+        }
+      }
+      if (found) {
+        dev.free_shared(mbuf);
+      }
+    }
+    buf = {};
+  };
+  ops.memset_fn = [](UmaBuffer& buf, int value, size_t bytes) {
+    if (!buf.host_ptr || bytes == 0) return;
+    std::memset(buf.host_ptr, value, std::min(bytes, buf.bytes));
+  };
+  return ops;
+}
+#endif
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(VELLUM_DEVICE_KERNELS_ONLY)
