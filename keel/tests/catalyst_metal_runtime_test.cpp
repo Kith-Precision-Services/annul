@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room unit tests for Apple Silicon Catalyst-Metal runtime:
+//   1. MetalDevice init, unified memory & capabilities
+//   2. MetalUmaAlloc & UmaSlabArena (make_metal_uma_ops) host_ptr + gpuAddress
+//   3. MetalModule runtime MSL 3.1 compilation (inline + directory with metal_common.metal)
+//   4. MetalArgPacker byte-for-byte ABI lockstep (including FusedQ8Slabs6 == 152 B)
+//   5. MetalBurstBuilder concurrent dispatches + MTLBarrierScopeBuffers hazard barrier
+//   6. PrebakedMetalSequence async replay + synchronize
+//   7. Native hardware simdgroup_half8x8 and simdgroup_bfloat8x8 8x8 matmul verification
+
+#include "kps/keel/catalyst_metal_runtime.hpp"
+#include "kps/keel/vellum_hip_arena.hpp"
+#include "kps/keel/vellum_hip_engine.hpp"
+#include "kps/keel/vellum_hip_gemm_moe.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace kps::keel::catalyst_metal;
+using namespace kps::keel::hip_arena;
+using kps::keel::hip_gemm_moe::hip_kernels::FusedGemvSlabs6;
+using kps::keel::hip_gemm_moe::hip_kernels::FusedQ8Slabs6;
+
+uint16_t f32_to_bf16_rne(float f) noexcept {
+  uint32_t bits = 0u;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const uint32_t lsb = (bits >> 16u) & 1u;
+  bits += 0x7fffu + lsb;
+  return static_cast<uint16_t>(bits >> 16u);
+}
+
+uint16_t f32_to_f16_simple(float f) noexcept {
+  // Exact conversion for small integers and halves used in matmul tests.
+  uint32_t bits = 0u;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const uint32_t sign = (bits >> 16u) & 0x8000u;
+  const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xffu) - 127;
+  const uint32_t mant = bits & 0x7fffffu;
+  if (exp < -14) return static_cast<uint16_t>(sign);
+  const uint32_t h_exp = static_cast<uint32_t>(exp + 15) << 10u;
+  const uint32_t h_mant = mant >> 13u;
+  return static_cast<uint16_t>(sign | h_exp | h_mant);
+}
+
+const char* kTestMslSource = R"MSL(
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+struct MetalFusedQ8Slabs6 {
+  device const uchar* w[6];
+  device float*       y[6];
+  int                 n[6];
+  int                 off[7];
+};
+
+struct ScaleArgs {
+  device const float* src;
+  device float*       dst;
+  int                 n;
+  float               scale;
+};
+
+kernel void k_test_scale_f32(
+    constant ScaleArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x) * 64 + int(tid);
+  if (i < a.n) {
+    a.dst[i] = a.src[i] * a.scale;
+  }
+}
+
+struct AddArgs {
+  device const float* x;
+  device const float* y;
+  device float*       out;
+  int                 n;
+};
+
+kernel void k_test_add_f32(
+    constant AddArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x) * 64 + int(tid);
+  if (i < a.n) {
+    a.out[i] = a.x[i] + a.y[i];
+  }
+}
+
+struct SlabAbiArgs {
+  MetalFusedQ8Slabs6 slabs;
+  device uint*       meta_out;
+  int                active_slabs;
+};
+
+kernel void k_test_slabs6_abi(
+    constant SlabAbiArgs& a [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  if (tid != 0u) return;
+  a.meta_out[0] = uint(sizeof(MetalFusedQ8Slabs6));
+  a.meta_out[1] = uint(alignof(MetalFusedQ8Slabs6));
+  a.meta_out[2] = uint(a.active_slabs);
+  a.meta_out[3] = uint(a.slabs.off[a.active_slabs]);
+  for (int s = 0; s < a.active_slabs; ++s) {
+    const float wv = float(a.slabs.w[s][0]);
+    a.slabs.y[s][0] = wv + float(a.slabs.n[s]);
+  }
+}
+
+struct Matmul8x8Args {
+  device const half* a_ptr;
+  device const half* b_ptr;
+  device float*      c_ptr;
+};
+
+kernel void k_test_simdgroup_half8x8(
+    constant Matmul8x8Args& a [[buffer(0)]]) {
+  simdgroup_half8x8 ma;
+  simdgroup_half8x8 mb;
+  simdgroup_float8x8 mc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_load(ma, a.a_ptr, 8);
+  simdgroup_load(mb, a.b_ptr, 8);
+  simdgroup_multiply_accumulate(mc, ma, mb, mc);
+  simdgroup_store(mc, a.c_ptr, 8);
+}
+
+struct Bf16Matmul8x8Args {
+  device const bfloat* a_ptr;
+  device const bfloat* b_ptr;
+  device float*        c_ptr;
+};
+
+kernel void k_test_simdgroup_bfloat8x8(
+    constant Bf16Matmul8x8Args& a [[buffer(0)]]) {
+  simdgroup_bfloat8x8 ma;
+  simdgroup_bfloat8x8 mb;
+  simdgroup_float8x8 mc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_load(ma, a.a_ptr, 8);
+  simdgroup_load(mb, a.b_ptr, 8);
+  simdgroup_multiply_accumulate(mc, ma, mb, mc);
+  simdgroup_store(mc, a.c_ptr, 8);
+}
+)MSL";
+
+void test_packer_layout() {
+  static_assert(sizeof(FusedQ8Slabs6) == 152u);
+  static_assert(alignof(FusedQ8Slabs6) == 8u);
+  static_assert(sizeof(FusedGemvSlabs6) == 152u);
+  static_assert(alignof(FusedGemvSlabs6) == 8u);
+
+  MetalArgPacker p;
+  void* ptr1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1122334455667788ull));
+  void* ptr2 = nullptr;
+  const int32_t n = 42;
+  const float s = 2.5f;
+  p.pack_all(ptr1, ptr2, n, s);
+  assert(p.size() == 24u);
+
+  uint64_t r1 = 0, r2 = 1;
+  int32_t rn = 0;
+  float rs = 0.0f;
+  std::memcpy(&r1, p.data() + 0u, 8u);
+  std::memcpy(&r2, p.data() + 8u, 8u);
+  std::memcpy(&rn, p.data() + 16u, 4u);
+  std::memcpy(&rs, p.data() + 20u, 4u);
+  assert(r1 == 0x1122334455667788ull);
+  assert(r2 == 0ull);
+  assert(rn == 42);
+  assert(rs == 2.5f);
+
+  // Verify trailing padding to 8 bytes when pointer + single int32 are packed.
+  p.pack_all(ptr1, n);
+  assert(p.size() == 16u);
+}
+
+void test_device_arena_burst_and_simdgroup() {
+  MetalDevice dev;
+  std::string err;
+  assert(dev.init(0, err));
+  assert(dev.is_initialized());
+  assert(!dev.device_name().empty());
+  assert(dev.recommended_max_working_set_bytes() > 0u);
+  assert(dev.max_buffer_bytes() > 0u);
+  assert(dev.max_threadgroup_memory_bytes() >= 16384u);
+  assert(dev.simd_width() == 32u);
+
+  std::printf("[catalyst_metal_runtime_test] device='%s' arch='%s' unified=%d "
+              "working_set=%.2f GiB max_buf=%.2f GiB tg_mem=%u B\n",
+              dev.device_name().c_str(),
+              dev.arch_name().c_str(),
+              dev.has_unified_memory() ? 1 : 0,
+              static_cast<double>(dev.recommended_max_working_set_bytes()) / (1024.0 * 1024.0 * 1024.0),
+              static_cast<double>(dev.max_buffer_bytes()) / (1024.0 * 1024.0 * 1024.0),
+              dev.max_threadgroup_memory_bytes());
+
+  // 1. Compile inline MSL 3.1 kernels.
+  MetalModule mod;
+  assert(mod.load_from_source(dev, kTestMslSource, "inline_test.metal", err));
+  assert(mod.valid());
+  assert(mod.kernel_count() == 5u);
+
+  const MetalKernelInfo* k_scale = nullptr;
+  const MetalKernelInfo* k_add = nullptr;
+  const MetalKernelInfo* k_slabs = nullptr;
+  const MetalKernelInfo* k_h8x8 = nullptr;
+  const MetalKernelInfo* k_bf8x8 = nullptr;
+  assert(mod.resolve("k_test_scale_f32", k_scale, err));
+  assert(mod.resolve("k_test_add_f32", k_add, err));
+  assert(mod.resolve("k_test_slabs6_abi", k_slabs, err));
+  assert(mod.resolve("k_test_simdgroup_half8x8", k_h8x8, err));
+  assert(mod.resolve("k_test_simdgroup_bfloat8x8", k_bf8x8, err));
+  assert(k_scale->thread_execution_width == 32u);
+
+  // 2. Allocate slabs through UmaSlabArena + make_metal_uma_ops.
+  {
+    UmaSlabArenaConfig cfg{};
+    cfg.slab_bytes = 64u * 1024u;
+    cfg.max_total_bytes = 4u * 1024u * 1024u;
+    cfg.coherent_uma = true;
+    UmaSlabArena arena(cfg, make_metal_uma_ops(dev));
+
+    constexpr int32_t kN = 1024;
+    auto s_in = arena.allocate(static_cast<size_t>(kN) * sizeof(float));
+    auto s_a = arena.allocate(static_cast<size_t>(kN) * sizeof(float));
+    auto s_b = arena.allocate(static_cast<size_t>(kN) * sizeof(float));
+    auto s_out = arena.allocate(static_cast<size_t>(kN) * sizeof(float));
+    assert(s_in && s_a && s_b && s_out);
+    assert(s_in->host_ptr != nullptr && s_in->dev_ptr != nullptr);
+    assert(dev.active_slab_count() >= 1u);
+
+    auto* h_in = static_cast<float*>(s_in->host_ptr);
+    for (int32_t i = 0; i < kN; ++i) {
+      h_in[i] = static_cast<float>(i) * 0.25f - 10.0f;
+    }
+
+    // 3. Concurrent dispatches (scale x2 and scale x3) followed by barrier + add!
+    MetalBurstBuilder burst(dev);
+    const uint32_t gx = static_cast<uint32_t>((kN + 63) / 64);
+    assert(burst.push_args(
+        *k_scale, gx, 1, 1, 64, 1, 1, /*barrier=*/false, err,
+        static_cast<const float*>(s_in->dev_ptr),
+        static_cast<float*>(s_a->dev_ptr), kN, 2.0f));
+    assert(burst.push_args(
+        *k_scale, gx, 1, 1, 64, 1, 1, /*barrier=*/false, err,
+        static_cast<const float*>(s_in->dev_ptr),
+        static_cast<float*>(s_b->dev_ptr), kN, 3.0f));
+    assert(burst.push_args(
+        *k_add, gx, 1, 1, 64, 1, 1, /*barrier=*/true, err,
+        static_cast<const float*>(s_a->dev_ptr),
+        static_cast<const float*>(s_b->dev_ptr),
+        static_cast<float*>(s_out->dev_ptr), kN));
+    assert(burst.dispatch_count() == 3u);
+    assert(burst.submit_and_wait(err));
+
+    const auto* h_out = static_cast<const float*>(s_out->host_ptr);
+    for (int32_t i = 0; i < kN; ++i) {
+      const float expected = h_in[i] * 5.0f;
+      assert(std::fabs(h_out[i] - expected) < 1e-4f);
+    }
+
+    // 4. Verify PrebakedMetalSequence async replay + synchronize.
+    PrebakedMetalSequence seq{};
+    MetalArgPacker pk;
+    pk.pack_all(static_cast<const float*>(s_in->dev_ptr),
+                static_cast<float*>(s_a->dev_ptr), kN, 4.0f);
+    seq.dispatches.push_back(MetalDispatch{
+        k_scale, gx, 1, 1, 64, 1, 1,
+        static_cast<uint32_t>(seq.arg_blob.size()),
+        static_cast<uint32_t>(pk.size()),
+        false});
+    seq.arg_blob.insert(seq.arg_blob.end(), pk.data(), pk.data() + pk.size());
+
+    pk.pack_all(static_cast<const float*>(s_a->dev_ptr),
+                static_cast<const float*>(s_b->dev_ptr),
+                static_cast<float*>(s_out->dev_ptr), kN);
+    seq.dispatches.push_back(MetalDispatch{
+        k_add, gx, 1, 1, 64, 1, 1,
+        static_cast<uint32_t>(seq.arg_blob.size()),
+        static_cast<uint32_t>(pk.size()),
+        true});
+    seq.arg_blob.insert(seq.arg_blob.end(), pk.data(), pk.data() + pk.size());
+
+    assert(dev.replay_sequence(seq, /*wait_completion=*/false, err));
+    assert(dev.synchronize(err));
+    for (int32_t i = 0; i < kN; ++i) {
+      const float expected = h_in[i] * 7.0f;
+      assert(std::fabs(h_out[i] - expected) < 1e-4f);
+    }
+
+    // 5. Verify FusedQ8Slabs6 C++ <-> MSL struct ABI lockstep on live GPU.
+    auto s_w0 = arena.allocate(256u);
+    auto s_w1 = arena.allocate(256u);
+    auto s_y0 = arena.allocate(256u);
+    auto s_y1 = arena.allocate(256u);
+    auto s_meta = arena.allocate(256u);
+    assert(s_w0 && s_w1 && s_y0 && s_y1 && s_meta);
+    s_w0->host_bytes()[0] = 17u;
+    s_w1->host_bytes()[0] = 29u;
+
+    FusedQ8Slabs6 slabs{};
+    slabs.w[0] = static_cast<const uint8_t*>(s_w0->dev_ptr);
+    slabs.w[1] = static_cast<const uint8_t*>(s_w1->dev_ptr);
+    slabs.y[0] = static_cast<float*>(s_y0->dev_ptr);
+    slabs.y[1] = static_cast<float*>(s_y1->dev_ptr);
+    slabs.n[0] = 100;
+    slabs.n[1] = 200;
+    slabs.off[0] = 0;
+    slabs.off[1] = 100;
+    slabs.off[2] = 300;
+
+    assert(burst.push_args(
+        *k_slabs, 1, 1, 1, 32, 1, 1, /*barrier=*/true, err,
+        slabs, static_cast<uint32_t*>(s_meta->dev_ptr), int32_t{2}));
+    assert(burst.submit_and_wait(err));
+
+    const auto* h_meta = static_cast<const uint32_t*>(s_meta->host_ptr);
+    assert(h_meta[0] == sizeof(FusedQ8Slabs6));
+    assert(h_meta[1] == alignof(FusedQ8Slabs6));
+    assert(h_meta[2] == 2u);
+    assert(h_meta[3] == 300u);
+    assert(std::fabs(*static_cast<const float*>(s_y0->host_ptr) - 117.0f) < 1e-4f);
+    assert(std::fabs(*static_cast<const float*>(s_y1->host_ptr) - 229.0f) < 1e-4f);
+
+    // 6. Verify native simdgroup_half8x8 and simdgroup_bfloat8x8 8x8 matrix multiply.
+    auto s_ma_f16 = arena.allocate(64u * sizeof(uint16_t));
+    auto s_mb_f16 = arena.allocate(64u * sizeof(uint16_t));
+    auto s_mc_f16 = arena.allocate(64u * sizeof(float));
+    auto s_ma_bf16 = arena.allocate(64u * sizeof(uint16_t));
+    auto s_mb_bf16 = arena.allocate(64u * sizeof(uint16_t));
+    auto s_mc_bf16 = arena.allocate(64u * sizeof(float));
+    assert(s_ma_f16 && s_mb_f16 && s_mc_f16 && s_ma_bf16 && s_mb_bf16 && s_mc_bf16);
+
+    float ref_a[64]{}, ref_b[64]{}, ref_c[64]{};
+    auto* ha_f16 = static_cast<uint16_t*>(s_ma_f16->host_ptr);
+    auto* hb_f16 = static_cast<uint16_t*>(s_mb_f16->host_ptr);
+    auto* ha_bf = static_cast<uint16_t*>(s_ma_bf16->host_ptr);
+    auto* hb_bf = static_cast<uint16_t*>(s_mb_bf16->host_ptr);
+    for (int r = 0; r < 8; ++r) {
+      for (int c = 0; c < 8; ++c) {
+        const float va = static_cast<float>((r * 3 + c) % 7 - 3) * 0.5f;
+        const float vb = static_cast<float>((r + c * 5) % 5 - 2) * 0.5f;
+        ref_a[r * 8 + c] = va;
+        ref_b[r * 8 + c] = vb;
+        ha_f16[r * 8 + c] = f32_to_f16_simple(va);
+        hb_f16[r * 8 + c] = f32_to_f16_simple(vb);
+        ha_bf[r * 8 + c] = f32_to_bf16_rne(va);
+        hb_bf[r * 8 + c] = f32_to_bf16_rne(vb);
+      }
+    }
+    for (int r = 0; r < 8; ++r) {
+      for (int c = 0; c < 8; ++c) {
+        float acc = 0.0f;
+        for (int k = 0; k < 8; ++k) acc += ref_a[r * 8 + k] * ref_b[k * 8 + c];
+        ref_c[r * 8 + c] = acc;
+      }
+    }
+
+    assert(burst.push_args(
+        *k_h8x8, 1, 1, 1, 32, 1, 1, /*barrier=*/false, err,
+        s_ma_f16->dev_ptr, s_mb_f16->dev_ptr, s_mc_f16->dev_ptr));
+    assert(burst.push_args(
+        *k_bf8x8, 1, 1, 1, 32, 1, 1, /*barrier=*/false, err,
+        s_ma_bf16->dev_ptr, s_mb_bf16->dev_ptr, s_mc_bf16->dev_ptr));
+    assert(burst.submit_and_wait(err));
+
+    const auto* hc_f16 = static_cast<const float*>(s_mc_f16->host_ptr);
+    const auto* hc_bf = static_cast<const float*>(s_mc_bf16->host_ptr);
+    for (int i = 0; i < 64; ++i) {
+      assert(std::fabs(hc_f16[i] - ref_c[i]) < 1e-3f);
+      assert(std::fabs(hc_bf[i] - ref_c[i]) < 1e-3f);
+    }
+
+    arena.release_all();
+    assert(dev.active_slab_count() == 0u);
+  }
+
+  // 7. Test load_directory with metal_common.metal + two module files.
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_catalyst_metal_dir_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    {
+      std::ofstream f(tmp_dir / "metal_common.metal");
+      f << "#include <metal_stdlib>\nusing namespace metal;\n"
+           "inline float helper_mul2(float x) { return x * 2.0f; }\n";
+    }
+    {
+      std::ofstream f(tmp_dir / "mod_a.metal");
+      f << "struct ModAArgs { device float* out; float v; };\n"
+           "kernel void k_dir_a(constant ModAArgs& a [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "  if (tid == 0u) a.out[0] = helper_mul2(a.v);\n"
+           "}\n";
+    }
+    {
+      std::ofstream f(tmp_dir / "mod_b.metal");
+      f << "struct ModBArgs { device float* out; float v; };\n"
+           "kernel void k_dir_b(constant ModBArgs& a [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "  if (tid == 0u) a.out[1] = helper_mul2(a.v) + 1.0f;\n"
+           "}\n";
+    }
+
+    MetalModule dir_mod;
+    assert(dir_mod.load_directory(dev, tmp_dir.string(), err));
+    assert(dir_mod.kernel_count() == 2u);
+    const MetalKernelInfo* ka = nullptr;
+    const MetalKernelInfo* kb = nullptr;
+    assert(dir_mod.resolve("k_dir_a", ka, err));
+    assert(dir_mod.resolve("k_dir_b", kb, err));
+
+    MetalUmaAlloc buf{};
+    assert(dev.alloc_shared(256u, buf, err));
+    MetalBurstBuilder burst(dev);
+    assert(burst.push_args(*ka, 1, 1, 1, 32, 1, 1, false, err, buf.dev_ptr, 11.0f));
+    assert(burst.push_args(*kb, 1, 1, 1, 32, 1, 1, false, err, buf.dev_ptr, 15.0f));
+    assert(burst.submit_and_wait(err));
+    const auto* out = static_cast<const float*>(buf.host_ptr);
+    assert(std::fabs(out[0] - 22.0f) < 1e-4f);
+    assert(std::fabs(out[1] - 31.0f) < 1e-4f);
+    dev.free_shared(buf);
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+
+  // 8. Verify full production keel/src/metal/ directory compile & 97/97 kernel table resolve!
+  {
+    MetalModule prod_mod;
+    assert(prod_mod.load_default_directory(dev, err));
+    assert(prod_mod.kernel_count() >= 97u);
+    kps::keel::detail::CatalystKernelTable kt{};
+    assert(kt.resolve_all(prod_mod, err));
+    std::printf("[catalyst_metal_runtime_test] production MetalModule resolved %zu kernels OK\n",
+                prod_mod.kernel_count());
+  }
+
+  dev.shutdown();
+  assert(!dev.is_initialized());
+  std::printf("[catalyst_metal_runtime_test] ALL PASS\n");
+}
+
+}  // namespace
+
+int main() {
+  test_packer_layout();
+  test_device_arena_burst_and_simdgroup();
+  return 0;
+}

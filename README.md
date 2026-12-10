@@ -1,21 +1,22 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Annul (`Kith-Precision-Services/annul`)
 
-**Annul** is a clean-room, Apache-2.0 C++20 / Catalyst-AQL / Catalyst-CUDA / HIP / MLX
+**Annul** is a clean-room, Apache-2.0 C++20 / Catalyst-AQL / Catalyst-CUDA / Catalyst-Metal / HIP / MLX
 inference and continuous-batching serving runtime by Kith Precision Services, verified live on
 **AMD Strix Halo (`gfx1151`, direct `/dev/kfd` Catalyst-AQL with zero ROCm/HIP/HSA host linkage)**,
 **NVIDIA Ampere RTX 3090 (`sm_86`, direct `libcuda.so.1` Catalyst-CUDA with zero `libcudart`/`libcublas` linkage)**,
-and **Apple Silicon Metal/MLX**.
+and **Apple Silicon (`arm64`, direct `Metal.framework` Catalyst-Metal with zero Xcode/llama/ggml/MLX linkage)**.
 
 ## Supported Model Families
 
-- **`Inkling 2 Mini` & `Inkling 2 Small Lean v2`** (`annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
+- **`Inkling 2 Mini` (`Vellum`) & `Inkling 2 Small Lean v2` (`Inkwell`)** (`annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
   24-physical / 48-looped (`Inkling 2 Mini`) and 48-layer ragged-MoE `326.81B / 18.85B` active
   (`Inkling 2 Small Lean v2`, `10,053` `IQ2_XXS`/`IQ2_S` experts, SOA `fdot2`/WMMA MoE) hybrid
-  SWA + 1M Global RelPos MoE with DSpark Block-8 Markov speculative drafter, `TQ4`/`TQ8`
-  zero-upcode 128-dim FWHT-TurboQuant KV (`3.88×` smaller), 64-lane elastic scaling, and one
-  shared `367`-kernel zero-spill codebase across AMD `gfx1151`, NVIDIA `sm_86`, and Apple
-  Silicon MLX.
+  ShortConv4 + 1M Global RelPos MoE with DSpark Block-8 Markov speculative drafter, `TQ4`/`TQ8`
+  zero-upcode 128-dim FWHT-TurboQuant KV (`3.88×` smaller), 64-lane elastic scaling, and
+  clean-room zero-spill GPU kernels across AMD `gfx1151` (`367` Catalyst-AQL kernels), NVIDIA
+  `sm_86` (Catalyst-CUDA), and Apple Silicon `arm64` (`97` native MSL 3.1 Catalyst-Metal
+  kernels + MLX).
 - **`gpt-oss-120b` Family** (`annul_hearth_serve`):
   36-layer alternating SWA-128 / Global YaRN-RoPE + attention sinks + 128-expert top-4 MXFP4
   MoE with 31/31 zero-spill `gfx1151` HSACO kernels (SOA `Q8_0` hardware `sudot4`, `K_TILE=128`
@@ -35,7 +36,7 @@ and **Apple Silicon Metal/MLX**.
   cache with **zero-upcode 4-bit FWHT-TurboQuant (`TQ4`) and 8-bit (`TQ8`) KV compression +
   fused `inv_fwht` prefill epilogue**, E8 lattice / IQ2_S / IQ3_S / MXFP4 dequantizers,
   64-lane elastic scaling, and zero-spill GPU kernels (`catalyst_vellum_kernels.{hip,cu}`,
-  `catalyst_hearth_kernels.hip`).
+  `catalyst_hearth_kernels.hip`, `keel/src/metal/metal_*.metal`).
 - **`serve/`** — Native HTTP/OpenAI serving frontends (`annul_hearth_serve`,
   `annul_vellum_peer`, `annul_vellum_executor`), native HTTP/1.1 edge (`HttpEdge`),
   deterministic prompt renderers & O(N) streaming tool/thinking/Harmony parsers, fenced
@@ -56,9 +57,12 @@ and **Apple Silicon Metal/MLX**.
 > - **`Inkling 2 Mini` on AMD Strix Halo Catalyst-AQL (`gfx1151`):**
 >   [`docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md`](docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md)
 >   (Wave 10 deep `1M` TUI tool slates, 4-bit TurboQuant KV `32K..240K` parity & scaling, and `C1..C48` elastic curves).
-> - **`Inkling 2 Mini` on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
+> - **`Inkling 2 Mini` (`Vellum`) on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
 >   [`docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md`](docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md)
 >   (0-spill 250-kernel CUBIN, zero `libcudart`/`libcublas`, `TQ4` + DSpark `77.5–95.2 tok/s` solo & `206.5 tok/s` 8-lane aggregate in 24 GB VRAM).
+> - **Leaned `Inkling 2 Small` (`Inkwell v2`, 326.8B / 18.85B active, 96.74 GB) on Apple Silicon Catalyst-Metal (`arm64` M3 Ultra, 256 GiB UMA):**
+>   [`docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md`](docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md)
+>   (`97/97` native MSL 3.1 kernels, zero Xcode/llama/ggml/MLX, `8 × 1M` lanes sharing a `4M` unified `TQ4` KV pool in `142.5 GiB` wired, `32.38 tok/s` `C=1`, `16.34/lane` `C=4`, **`10.54/lane` (`84.36` agg) `C=8`**, `80.6×` signed prefix-cache warmth).
 >
 > **Sibling Repository:** Standalone Apache-2.0 Cerebras CSL kernels live separately in
 > [`Kith-Precision-Services/annul-cerebras`](https://github.com/Kith-Precision-Services/annul-cerebras).
@@ -128,7 +132,21 @@ cmake -S . -B build-cuda \
 cmake --build build-cuda --target annul_vellum_executor annul_vellum_peer -j
 ```
 
-### 5. Apple Silicon (macOS arm64 + MLX)
+### 5. Apple Silicon (`arm64` Clean-Room Catalyst-Metal — Zero Xcode / llama / ggml / MLX)
+
+```sh
+cmake -S . -B build-metal \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_METAL=ON \
+  -DANNUL_BUILD_TESTS=ON
+cmake --build build-metal -j
+ctest --test-dir build-metal --output-on-failure
+```
+
+See [`docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md`](docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md)
+for the full `8 × 1M` (`4M` unified `TQ4` pool) Inkwell v2 serving guide and live M3 Ultra benchmarks.
+
+### 6. Apple Silicon (macOS `arm64` + MLX)
 
 ```sh
 cmake -S . -B build-mlx -DCMAKE_BUILD_TYPE=Release -DANNUL_BACKEND_MLX=ON
