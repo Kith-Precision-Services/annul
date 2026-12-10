@@ -9,11 +9,13 @@ and **Apple Silicon Metal/MLX**.
 
 ## Supported Model Families
 
-- **`Inkling 2 Mini` & Leaned `Inkling 2 Small`** (`annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
-  24-physical / 48-looped hybrid SWA + 1M Global RelPos MoE with DSpark Block-8 Markov
-  speculative drafter, `TQ4`/`TQ8` zero-upcode 128-dim FWHT-TurboQuant KV (`3.88×` smaller),
-  64-lane elastic scaling, and one shared 250-kernel zero-spill codebase across AMD `gfx1151`,
-  NVIDIA `sm_86`, and Apple Silicon MLX.
+- **`Inkling 2 Mini` & `Inkling 2 Small Lean v2`** (`annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
+  24-physical / 48-looped (`Inkling 2 Mini`) and 48-layer ragged-MoE `326.81B / 18.85B` active
+  (`Inkling 2 Small Lean v2`, `10,053` `IQ2_XXS`/`IQ2_S` experts, SOA `fdot2`/WMMA MoE) hybrid
+  SWA + 1M Global RelPos MoE with DSpark Block-8 Markov speculative drafter, `TQ4`/`TQ8`
+  zero-upcode 128-dim FWHT-TurboQuant KV (`3.88×` smaller), 64-lane elastic scaling, and one
+  shared `367`-kernel zero-spill codebase across AMD `gfx1151`, NVIDIA `sm_86`, and Apple
+  Silicon MLX.
 - **`gpt-oss-120b` Family** (`annul_hearth_serve`):
   36-layer alternating SWA-128 / Global YaRN-RoPE + attention sinks + 128-expert top-4 MXFP4
   MoE with 31/31 zero-spill `gfx1151` HSACO kernels (SOA `Q8_0` hardware `sudot4`, `K_TILE=128`
@@ -48,7 +50,10 @@ and **Apple Silicon Metal/MLX**.
 > - **`gpt-oss-120b` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md`](docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md)
 >   (`31/31` zero-spill HSACO, `28 × 128K` `3.67M` `TQ4` pool, `50.1 tok/s` `M=1`, `90.4–93.8 tok/s` warm `C=1`, `427.0 dec_agg` at `C=16`, `565.1 dec_agg` at `C=28`, Harmony SSE tools, `32K` needle recall).
-> - **`Inkling 2 Mini` / Leaned `Inkling 2 Small` on AMD Strix Halo Catalyst-AQL (`gfx1151`):**
+> - **`Inkling 2 Small Lean v2` (`326.81B` / `18.85B`) on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
+>   [`docs/STRIX-HALO-INKWELL-V2.md`](docs/STRIX-HALO-INKWELL-V2.md)
+>   (`367/367` zero-spill HSACO, SOA `fdot2` `IQ2_XXS`/`IQ2_S` MoE, `4 × 1M` unified `TQ4` pool in `106.7 GiB` UMA, `C1` `18.2–21.8 tok/s`, lockstepped `C4` `36.4–37.9 dec agg`, `492,568`-tok `ctx500k` needle recall @ `213.9 tok/s` prefill).
+> - **`Inkling 2 Mini` on AMD Strix Halo Catalyst-AQL (`gfx1151`):**
 >   [`docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md`](docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md)
 >   (Wave 10 deep `1M` TUI tool slates, 4-bit TurboQuant KV `32K..240K` parity & scaling, and `C1..C48` elastic curves).
 > - **`Inkling 2 Mini` on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
@@ -92,13 +97,20 @@ cmake --build build-hearth --target annul_hearth_serve -j
   --speculative ngram-map-k --draft-max 31
 ```
 
-### 3. `Inkling 2 Mini` / Leaned `Inkling 2 Small` on AMD Strix Halo (Catalyst-AQL / HIP `gfx1151`)
+### 3. `Inkling 2 Mini` & `Inkling 2 Small Lean v2` on AMD Strix Halo (Catalyst-AQL / HIP `gfx1151`)
 
 ```sh
-cmake -S . -B build-aql \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DANNUL_BACKEND_CATALYST_AQL=ON
+# 1. Compile the 367-kernel gfx1151 HSACO offline (0 register spills) & build Catalyst-AQL
+hipcc --genco --offload-arch=gfx1151 -O3 -std=c++20 -DVELLUM_DEVICE_KERNELS_ONLY=1 \
+  -I keel/include keel/src/catalyst_vellum_kernels.hip -o catalyst_vellum_gfx1151.hsaco
+cmake -S . -B build-aql -DCMAKE_BUILD_TYPE=Release -DANNUL_BACKEND_CATALYST_AQL=ON
 cmake --build build-aql --target annul_vellum_executor annul_vellum_peer -j
+
+# 2. Serve Inkling 2 Small Lean v2 (4x1M unified TQ4 pool, 106.7 GiB peak UMA)
+ANNUL_KV_QUANT=tq4 ANNUL_CATALYST_HSACO=./catalyst_vellum_gfx1151.hsaco \
+  ANNUL_WIDE_DRAFT_LIMIT=2 ANNUL_WIDE_MULTI_DRAFT_LIMIT=0 \
+  ./build-aql/annul_vellum_executor --model /path/to/Inkling-2-Small-Lean-v2.gguf \
+  --dspark /path/to/dspark-Inkling-2-Small-Lean-r1.gguf --lanes 4 --ctx 1048576 --kv-pool-tokens 1048576
 ```
 
 ### 4. NVIDIA Ampere RTX 3090 (Clean-Room Catalyst-CUDA `sm_86`, Zero `libcudart`/`libcublas`)

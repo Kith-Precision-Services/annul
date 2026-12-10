@@ -4439,7 +4439,6 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     // reusing dead sK (16,384 B = 32 x 128 floats; 4 passes x 24 rows = 12,288 B).
     float* sO = reinterpret_cast<float*>(&sK[0][0]);
     const int32_t d4 = lane << 2;
-#pragma unroll
     for (int32_t pass = 0; pass < 4; ++pass) {
       __syncthreads();
       if (w_rows > 0) {
@@ -4494,7 +4493,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
         const int32_t r_qt = r_qt_g & 1;
         const int32_t r_local = (pass << 2) + (slot & 3);
         const int32_t r_row = wg_q + (r_qt << 4) + r_local;
-        const int32_t r_h = kv_h * 3 + r_g;
+        const int32_t r_h = static_cast<int32_t>(blockIdx.x) * 3 + r_g;
         if (r_row < span_rows && r_h < n_q_heads) {
           float4 v = *reinterpret_cast<const float4*>(sO + slot * 128 + d4);
           tq_kv::dev_fwht128_wave32_contig(v, lane, /*inverse=*/true);
