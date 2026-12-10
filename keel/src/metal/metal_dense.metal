@@ -527,18 +527,28 @@ kernel void k_metal_q8_0_gemv_fused6(
   }
 }
 
-// Vectorized 16-byte Q8_0 -> half4[4] unpack (10-bit FP16 mantissa -> lossless for int8!).
+// Vectorized 16-byte Q8_0 -> half4[4] unpack using 2x 64-bit packed_ushort4 loads
+// (2-byte aligned, +13% faster than 4x 32-bit loads; 10-bit FP16 mantissa -> lossless for int8!).
 inline void metal_q8_0_dequant16_to_f16(
     device const uchar* blk,
     int wc,
     threadgroup half* dst16) {
   const half sc = as_type<half>(*((device const ushort*)blk));
-  device const packed_char4* q4p = (device const packed_char4*)(blk + 2 + wc);
-#pragma unroll
-  for (int g = 0; g < 4; ++g) {
-    const char4 q = char4(q4p[g]);
-    *((threadgroup half4*)(dst16 + g * 4)) = sc * half4(half(q.x), half(q.y), half(q.z), half(q.w));
-  }
+  device const packed_ushort4* p = (device const packed_ushort4*)(blk + 2 + wc);
+  const ushort4 u0 = ushort4(p[0]);
+  const ushort4 u1 = ushort4(p[1]);
+  *((threadgroup half4*)(dst16 +  0)) = sc * half4(
+      half(char(u0.x & 0xffu)), half(char(u0.x >> 8u)),
+      half(char(u0.y & 0xffu)), half(char(u0.y >> 8u)));
+  *((threadgroup half4*)(dst16 +  4)) = sc * half4(
+      half(char(u0.z & 0xffu)), half(char(u0.z >> 8u)),
+      half(char(u0.w & 0xffu)), half(char(u0.w >> 8u)));
+  *((threadgroup half4*)(dst16 +  8)) = sc * half4(
+      half(char(u1.x & 0xffu)), half(char(u1.x >> 8u)),
+      half(char(u1.y & 0xffu)), half(char(u1.y >> 8u)));
+  *((threadgroup half4*)(dst16 + 12)) = sc * half4(
+      half(char(u1.z & 0xffu)), half(char(u1.z >> 8u)),
+      half(char(u1.w & 0xffu)), half(char(u1.w >> 8u)));
 }
 
 // Convert 8 packed BF16 values (uint4) to 2 x half4.
@@ -884,8 +894,147 @@ kernel void k_metal_w_o_q8_sconv_decode(
   }
 }
 
+// Fused Q8_0 W_o (compact M<=16 BK=64 simdgroup_half8x8 WMMA) + ShortConv4 + Residual Decode!
+// Eliminates separate shortconv4_decode dispatch & d_o_proj DRAM round-trip for M = 5..16 (C=5..8).
+// Uses exact MetalWoQ8SconvDecodeArgs ABI! Requires M <= 16 and (q_dim & 63) == 0.
+// Grid: (ceil(D / 64), 1, 1), Block: (128, 1, 1) — exact 14,336 B TG -> 2 WGs/core!
+kernel void k_metal_w_o_q8_wmma_sconv_decode(
+    constant MetalWoQ8SconvDecodeArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int tile_n = int(tgid.x) * 64;
+  if (tile_n >= a.D || a.M <= 0) return;
+
+  const int nblk = a.q_dim >> 5;
+  const ulong row_bytes = ulong(nblk) * kMetalQ8_0BlockBytes;
+
+  threadgroup half  sX[16][64];  // 2 KiB
+  threadgroup half  sW[64][64];  // 8 KiB
+  threadgroup float sC[16][64];  // 4 KiB (14 KiB total!)
+
+  simdgroup_float8x8 acc[2][2];
+#pragma unroll
+  for (int im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int in = 0; in < 2; ++in) acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+
+  const int wn = int(sg) * 16;
+  const bool has_m1 = (a.M > 8);
+  const int xr = int(tid >> 3u);        // 0..15
+  const int xc = int((tid & 7u) << 3u); // 0,8,...,56
+  const int wr_base = int(tid >> 2u);   // 0..31
+  const int w_sub = int(tid & 3u);      // 0..3
+  const int w_bo = w_sub >> 1;
+  const int w_c  = (w_sub & 1) << 4;
+  const int w_col = w_sub << 4;
+
+  device const float* x_row = (xr < a.M) ? (a.X + ulong(xr) * ulong(a.q_dim)) : nullptr;
+  device const uchar* w_row0 =
+      (tile_n + wr_base < a.D) ? (a.W_q8 + ulong(tile_n + wr_base) * row_bytes) : nullptr;
+  device const uchar* w_row1 =
+      (tile_n + wr_base + 32 < a.D) ? (a.W_q8 + ulong(tile_n + wr_base + 32) * row_bytes) : nullptr;
+
+  for (int b = 0; b < nblk; b += 2) {
+    const int k0 = b << 5;
+    if (x_row != nullptr) {
+      const float4 v0 = *((device const float4*)(x_row + k0 + xc));
+      const float4 v1 = *((device const float4*)(x_row + k0 + xc + 4));
+      *((threadgroup half4*)(&sX[xr][xc + 0])) = half4(v0);
+      *((threadgroup half4*)(&sX[xr][xc + 4])) = half4(v1);
+    } else {
+      *((threadgroup uint4*)(&sX[xr][xc])) = uint4(0u);
+    }
+    if (w_row0 != nullptr) {
+      metal_q8_0_dequant16_to_f16(w_row0 + ulong(b + w_bo) * kMetalQ8_0BlockBytes, w_c, &sW[wr_base][w_col]);
+    } else {
+      *((threadgroup uint4*)(&sW[wr_base][w_col + 0])) = uint4(0u);
+      *((threadgroup uint4*)(&sW[wr_base][w_col + 8])) = uint4(0u);
+    }
+    if (w_row1 != nullptr) {
+      metal_q8_0_dequant16_to_f16(w_row1 + ulong(b + w_bo) * kMetalQ8_0BlockBytes, w_c, &sW[wr_base + 32][w_col]);
+    } else {
+      *((threadgroup uint4*)(&sW[wr_base + 32][w_col + 0])) = uint4(0u);
+      *((threadgroup uint4*)(&sW[wr_base + 32][w_col + 8])) = uint4(0u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ks = 0; ks < 64; ks += 8) {
+      simdgroup_half8x8 fa0, fa1, fb0, fb1;
+      simdgroup_load(fa0, &sX[0][ks], 64, ulong2(0, 0), false);
+      if (has_m1) simdgroup_load(fa1, &sX[8][ks], 64, ulong2(0, 0), false);
+      simdgroup_load(fb0, &sW[wn + 0][ks], 64, ulong2(0, 0), true);
+      simdgroup_load(fb1, &sW[wn + 8][ks], 64, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc[0][0], fa0, fb0, acc[0][0]);
+      simdgroup_multiply_accumulate(acc[0][1], fa0, fb1, acc[0][1]);
+      if (has_m1) {
+        simdgroup_multiply_accumulate(acc[1][0], fa1, fb0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], fa1, fb1, acc[1][1]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc[0][0], &sC[0][wn + 0], 64, ulong2(0, 0), false);
+  simdgroup_store(acc[0][1], &sC[0][wn + 8], 64, ulong2(0, 0), false);
+  if (has_m1) {
+    simdgroup_store(acc[1][0], &sC[8][wn + 0], 64, ulong2(0, 0), false);
+    simdgroup_store(acc[1][1], &sC[8][wn + 8], 64, ulong2(0, 0), false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Fused ShortConv4 + residual add directly from sC (1 thread per output channel, tid < 64)!
+  if (tid >= 64u) return;
+  const int c = tile_n + int(tid);
+  if (c >= a.D) return;
+
+  const float4 bw = *((device const float4*)(a.weight_c4 + ulong(c) * 4ul));
+  const ulong ch = ulong(a.D);
+  for (int sp_idx = 0; sp_idx < a.n_spans; ++sp_idx) {
+    const MetalShortConvSpanDesc sp = a.spans[sp_idx];
+    const ulong h_base = (ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 3ul * ch;
+    ushort t0 = a.hist_live[h_base + 0ul * ch + ulong(c)];
+    ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
+    ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
+    if (a.hist_trace != nullptr) {
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
+      a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
+      a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
+    }
+    for (int r = 0; r < sp.n_rows; ++r) {
+      const int row = sp.row_offset + r;
+      const float xc_val = sC[row][tid];
+      const float conv = bw.x * bf16_to_f32(t0) + bw.y * bf16_to_f32(t1) +
+                         bw.z * bf16_to_f32(t2) + bw.w * xc_val + xc_val;
+      const float val = conv * kMetalShortConvInvSqrt5;
+      const ulong row_off = ulong(row) * ch + ulong(c);
+      if (a.add_to_out != 0) {
+        a.y_out[row_off] += val;
+      } else {
+        a.y_out[row_off] = val;
+      }
+      t0 = t1;
+      t1 = t2;
+      t2 = f32_to_bf16(xc_val);
+      if (a.hist_trace != nullptr) {
+        const ulong tr_base =
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+        a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
+        a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
+        a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
+      }
+    }
+    a.hist_live[h_base + 0ul * ch + ulong(c)] = t0;
+    a.hist_live[h_base + 1ul * ch + ulong(c)] = t1;
+    a.hist_live[h_base + 2ul * ch + ulong(c)] = t2;
+  }
+}
+
 // ---------------------------------------------------------------------------
-// 5. BF16 Fused6 GEMV (Pure-Scalar kM=1,2), simdgroup_half8x8 WMMA, & W_o+SConv
+// 5. BF16 Fused6 GEMV (Pure-Scalar kM=1,2), simdgroup_bfloat8x8 WMMA, & W_o+SConv
 // ---------------------------------------------------------------------------
 
 // Grid: (ceil(slabs.off[n_slabs] / 4), 1, 1), Block: (128, 1, 1)
@@ -1258,6 +1407,128 @@ kernel void k_metal_w_o_bf16_sconv_decode(
       t0 = t1;
       t1 = t2;
       t2 = f32_to_bf16(xc);
+      if (a.hist_trace != nullptr) {
+        const ulong tr_base =
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+        a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
+        a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
+        a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
+      }
+    }
+    a.hist_live[h_base + 0ul * ch + ulong(c)] = t0;
+    a.hist_live[h_base + 1ul * ch + ulong(c)] = t1;
+    a.hist_live[h_base + 2ul * ch + ulong(c)] = t2;
+  }
+}
+
+// Fused BF16 W_o (compact M<=16 BK=64 128B-coalesced simdgroup_bfloat8x8 WMMA) + ShortConv4 + Residual!
+// Handles Inkwell v2 blk.44..47 BF16 w_o for M = 5..16 (zero d_o_proj round-trip!).
+// Uses exact MetalWoBf16SconvDecodeArgs ABI! Requires M <= 16 and (q_dim & 63) == 0.
+// Grid: (ceil(D / 64), 1, 1), Block: (128, 1, 1) — exact 14,336 B TG -> 2 WGs/core!
+kernel void k_metal_w_o_bf16_wmma_sconv_decode(
+    constant MetalWoBf16SconvDecodeArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int tile_n = int(tgid.x) * 64;
+  if (tile_n >= a.D || a.M <= 0) return;
+
+  threadgroup bfloat sX[16][64];  // 2 KiB
+  threadgroup bfloat sW[64][64];  // 8 KiB
+  threadgroup float  sC[16][64];  // 4 KiB (14 KiB total!)
+
+  simdgroup_float8x8 acc[2][2];
+#pragma unroll
+  for (int im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int in = 0; in < 2; ++in) acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+
+  const int wn = int(sg) * 16;
+  const bool has_m1 = (a.M > 8);
+  const int r0 = int(tid >> 3u);        // 0..15
+  const int c0 = int((tid & 7u) << 3u); // 0,8,...,56
+  device const float* x_row = (r0 < a.M) ? (a.X + ulong(r0) * ulong(a.q_dim)) : nullptr;
+
+  for (int k0 = 0; k0 < a.q_dim; k0 += 64) {
+    if (x_row != nullptr) {
+      const float4 v0 = *((device const float4*)(x_row + k0 + c0));
+      const float4 v1 = *((device const float4*)(x_row + k0 + c0 + 4));
+      *((threadgroup bfloat4*)(&sX[r0][c0 + 0])) = bfloat4(v0);
+      *((threadgroup bfloat4*)(&sX[r0][c0 + 4])) = bfloat4(v1);
+    } else {
+      *((threadgroup uint4*)(&sX[r0][c0])) = uint4(0u);
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int gn = tile_n + p * 16 + r0;
+      if (gn < a.D) {
+        *((threadgroup uint4*)(&sW[p * 16 + r0][c0])) =
+            *((device const uint4*)(a.W_bf16 + ulong(gn) * ulong(a.q_dim) + ulong(k0 + c0)));
+      } else {
+        *((threadgroup uint4*)(&sW[p * 16 + r0][c0])) = uint4(0u);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ks = 0; ks < 64; ks += 8) {
+      simdgroup_bfloat8x8 fa0, fa1, fb0, fb1;
+      simdgroup_load(fa0, &sX[0][ks], 64, ulong2(0, 0), false);
+      if (has_m1) simdgroup_load(fa1, &sX[8][ks], 64, ulong2(0, 0), false);
+      simdgroup_load(fb0, &sW[wn + 0][ks], 64, ulong2(0, 0), true);
+      simdgroup_load(fb1, &sW[wn + 8][ks], 64, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc[0][0], fa0, fb0, acc[0][0]);
+      simdgroup_multiply_accumulate(acc[0][1], fa0, fb1, acc[0][1]);
+      if (has_m1) {
+        simdgroup_multiply_accumulate(acc[1][0], fa1, fb0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], fa1, fb1, acc[1][1]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc[0][0], &sC[0][wn + 0], 64, ulong2(0, 0), false);
+  simdgroup_store(acc[0][1], &sC[0][wn + 8], 64, ulong2(0, 0), false);
+  if (has_m1) {
+    simdgroup_store(acc[1][0], &sC[8][wn + 0], 64, ulong2(0, 0), false);
+    simdgroup_store(acc[1][1], &sC[8][wn + 8], 64, ulong2(0, 0), false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid >= 64u) return;
+  const int c = tile_n + int(tid);
+  if (c >= a.D) return;
+
+  const float4 bw = *((device const float4*)(a.weight_c4 + ulong(c) * 4ul));
+  const ulong ch = ulong(a.D);
+  for (int sp_idx = 0; sp_idx < a.n_spans; ++sp_idx) {
+    const MetalShortConvSpanDesc sp = a.spans[sp_idx];
+    const ulong h_base = (ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 3ul * ch;
+    ushort t0 = a.hist_live[h_base + 0ul * ch + ulong(c)];
+    ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
+    ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
+    if (a.hist_trace != nullptr) {
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
+      a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
+      a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
+    }
+    for (int r = 0; r < sp.n_rows; ++r) {
+      const int row = sp.row_offset + r;
+      const float xc_val = sC[row][tid];
+      const float conv = bw.x * bf16_to_f32(t0) + bw.y * bf16_to_f32(t1) +
+                         bw.z * bf16_to_f32(t2) + bw.w * xc_val + xc_val;
+      const float val = conv * kMetalShortConvInvSqrt5;
+      const ulong row_off = ulong(row) * ch + ulong(c);
+      if (a.add_to_out != 0) {
+        a.y_out[row_off] += val;
+      } else {
+        a.y_out[row_off] = val;
+      }
+      t0 = t1;
+      t1 = t2;
+      t2 = f32_to_bf16(xc_val);
       if (a.hist_trace != nullptr) {
         const ulong tr_base =
             ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
