@@ -13552,6 +13552,20 @@ class VellumHipEngine final : public VellumHipBackend {
 #endif
   }
 
+#if defined(ANNUL_HAS_CATALYST_METAL)
+  static int32_t metal_wmma_m_threshold() noexcept {
+    static const int32_t thresh = []() {
+      const char* v = std::getenv("ANNUL_METAL_WMMA_M");
+      if (v != nullptr && v[0] != '\0') {
+        const int parsed = std::atoi(v);
+        if (parsed >= 1 && parsed <= 64) return static_cast<int32_t>(parsed);
+      }
+      return int32_t{5};
+    }();
+    return thresh;
+  }
+#endif
+
   void launch_bf16_linear_hip(
       const uint16_t* d_w_bf16,
       const float* d_x_f32,
@@ -13563,7 +13577,7 @@ class VellumHipEngine final : public VellumHipBackend {
       bool reuse_act_bf16 = false,
       const uint16_t* override_act_bf16 = nullptr) noexcept {
 #if defined(ANNUL_HAS_CATALYST_METAL)
-    if ((M >= 17 || override_act_bf16 != nullptr) && (K & 31) == 0) {
+    if ((M >= metal_wmma_m_threshold() || override_act_bf16 != nullptr) && (K & 31) == 0) {
       const uint16_t* d_x_bf16 =
           override_act_bf16 ? override_act_bf16
                             : static_cast<const uint16_t*>(dev_scratch_.act_bf16.dev_ptr);
@@ -13766,7 +13780,7 @@ class VellumHipEngine final : public VellumHipBackend {
       bool reuse_act_bf16 = false,
       const uint16_t* override_act_bf16 = nullptr) noexcept {
 #if defined(ANNUL_HAS_CATALYST_METAL)
-    if ((M >= 17 || override_act_bf16 != nullptr) && (K & 31) == 0) {
+    if ((M >= metal_wmma_m_threshold() || override_act_bf16 != nullptr) && (K & 31) == 0) {
       const uint16_t* d_x_bf16 =
           override_act_bf16 ? override_act_bf16
                             : static_cast<const uint16_t*>(dev_scratch_.act_bf16.dev_ptr);
@@ -14655,7 +14669,13 @@ class VellumHipEngine final : public VellumHipBackend {
           (dl.w_q_fmt == VellumQuantFormat::Q8_0 && dl.w_k_fmt == VellumQuantFormat::Q8_0 &&
            dl.w_v_fmt == VellumQuantFormat::Q8_0 && dl.w_gate_fmt == VellumQuantFormat::Q8_0 &&
            dl.w_rel_fmt == VellumQuantFormat::Q8_0 && dl.sink_proj_fmt == VellumQuantFormat::Q8_0);
+#if defined(ANNUL_HAS_CATALYST_METAL)
+      const int32_t metal_wmma_m = metal_wmma_m_threshold();
+      const bool fused_q_bf16 =
+          (D & 31) == 0 && (qkv_all_bf16 || qkv_all_q8) && (M >= metal_wmma_m);
+#else
       const bool fused_q_bf16 = qkv_all_bf16 ? (M >= 8) : (qkv_all_q8 && M >= 17);
+#endif
       const bool skip_attn_f32 =
           (qkv_all_bf16 && fused_q_bf16 && (D & 7) == 0) ||
           (qkv_all_q8 && fused_q_bf16 && (D & 31) == 0 &&
@@ -15102,7 +15122,7 @@ class VellumHipEngine final : public VellumHipBackend {
           dst.off[cnt + 1] = dst.off[cnt] + (n_rows + div - 1) / div;
           ++cnt;
         };
-        if (M <= 16) {
+        if (M < metal_wmma_m) {
           auto fire_q8 = [&](const hip_gemm_moe::hip_kernels::FusedQ8Slabs6& sl,
                              int32_t ns_cnt, const float* x_ptr, bool concurrent) {
             const uint32_t fgx = static_cast<uint32_t>((sl.off[ns_cnt] + 3) / 4);
@@ -15269,7 +15289,7 @@ class VellumHipEngine final : public VellumHipBackend {
           dst.off[cnt + 1] = dst.off[cnt] + (n_rows + div - 1) / div;
           ++cnt;
         };
-        const bool use_bf_wmma = (M >= 17 || fused_q_bf16);
+        const bool use_bf_wmma = (M >= metal_wmma_m || fused_q_bf16);
         const int32_t div = use_bf_wmma ? 64 : 1;
         auto fire_bf = [&](const hip_gemm_moe::hip_kernels::FusedGemvSlabs6& sl,
                            int32_t ns_cnt, const float* x_f32, const uint16_t* x_b16, bool concurrent) {
@@ -16262,7 +16282,7 @@ class VellumHipEngine final : public VellumHipBackend {
         }
       }
       const bool fused_attn_bf16 =
-          (hd == 128 && !pf_spans.empty() && scalar_attn_rows == 0 && M >= 17);
+          (hd == 128 && !pf_spans.empty() && scalar_attn_rows == 0 && M >= metal_wmma_m);
       if (hd == 128 && !pf_spans.empty()) {
         for (const auto& sp : pf_spans) {
           const uint32_t pf_gy = static_cast<uint32_t>((sp.n_rows + 31) / 32);
@@ -17266,7 +17286,7 @@ class VellumHipEngine final : public VellumHipBackend {
       const bool w_o_bf16 = (dl.w_o_fmt == VellumQuantFormat::BF16);
 #if defined(ANNUL_HAS_CATALYST_METAL)
       if (dl.w_o_fmt == VellumQuantFormat::Q8_0 &&
-          M <= 16 && !dec_spans.empty() && pf_spans.empty() && max_dec_rows <= 4 &&
+          M < metal_wmma_m && !dec_spans.empty() && pf_spans.empty() && max_dec_rows <= 4 &&
           (q_dim & 63) == 0) {
         const uint32_t w_gx = static_cast<uint32_t>((D + 3) / 4);
         const int32_t add_res = !save_block_here ? 1 : 0;
@@ -17280,7 +17300,7 @@ class VellumHipEngine final : public VellumHipBackend {
             static_cast<uint16_t*>(dev_kv_.sconv_pa_live.dev_ptr),
             d_sconv_pa_trace,
             nv, ve.visit_idx, M, D, q_dim, add_res);
-      } else if (w_o_bf16 && M <= 16 && !dec_spans.empty() && pf_spans.empty() &&
+      } else if (w_o_bf16 && M < metal_wmma_m && !dec_spans.empty() && pf_spans.empty() &&
                  (q_dim & 7) == 0) {
         const uint32_t w_gx = static_cast<uint32_t>((D + 3) / 4);
         const int32_t add_res = !save_block_here ? 1 : 0;
@@ -17511,8 +17531,12 @@ class VellumHipEngine final : public VellumHipBackend {
       const bool use_moe_wmma128 = (M >= 512 && (D % 32) == 0 && (layer_inter % 32) == 0);
       const bool use_moe_wmma64 = (!use_moe_wmma128 && M >= wmma64_thresh && (D % 32) == 0 && (layer_inter % 32) == 0);
       const bool use_moe_bf16 = (use_moe_wmma128 || use_moe_wmma64) && fused_ffn_bf16 && dl.gu_soa && dl.dn_soa;
+#if defined(ANNUL_HAS_CATALYST_METAL)
+      const int32_t moe_tile_rows = use_moe_bf16 ? 64 : ((M <= 4) ? 4 : 8);
+#else
       const int32_t moe_tile_rows =
           use_moe_bf16 ? (use_moe_wmma128 ? 128 : 64) : ((M <= 4) ? 4 : 8);
+#endif
       const int32_t max_tickets = std::max(
           1, std::min(M * arch_.top_k, layer_n_experts + (M * arch_.top_k) / moe_tile_rows));
       if (M == 1 && arch_.top_k == 8 && layer_n_experts <= 256 && !use_moe_bf16) {
@@ -19495,7 +19519,7 @@ class VellumHipEngine final : public VellumHipBackend {
 #if defined(ANNUL_HAS_CATALYST_METAL)
         const auto* fn_base = static_cast<const float*>(dev_scratch_.final_norm.dev_ptr);
         auto* lg_base = static_cast<float*>(dev_scratch_.logits.dev_ptr);
-        if (logit_rows >= 9 && (D & 31) == 0) {
+        if (logit_rows >= metal_wmma_m_threshold() && (D & 31) == 0) {
           VELLUM_GPU_LAUNCH(
               unembed_softcap_q8_0_wmma,
               hip_ops::k_unembed_softcap_q8_0_wmma<32>,
@@ -20412,7 +20436,7 @@ class VellumHipEngine final : public VellumHipBackend {
         }
         if (dev_model_.output_fmt == VellumQuantFormat::Q8_0) {
 #if defined(ANNUL_HAS_CATALYST_METAL)
-          if (M_scr >= 9 && (D & 31) == 0) {
+          if (M_scr >= metal_wmma_m_threshold() && (D & 31) == 0) {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_wmma,
                 hip_ops::k_unembed_softcap_q8_0_wmma<32>,

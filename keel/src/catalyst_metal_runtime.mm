@@ -83,7 +83,7 @@ MTLCompileOptions* make_msl31_compile_options() {
 bool use_serial_compute_encoder() noexcept {
   static const bool serial = []() {
     const char* v = std::getenv("ANNUL_METAL_SERIAL_ENC");
-    return v != nullptr && v[0] == '1';
+    return !(v != nullptr && v[0] == '0');
   }();
   return serial;
 }
@@ -334,7 +334,9 @@ bool MetalDevice::replay_sequence(
     return wait_completion ? synchronize(err) : true;
   }
   @autoreleasepool {
-    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+    id<MTLCommandBuffer> cb = wait_completion
+                                  ? [impl_->queue commandBufferWithUnretainedReferences]
+                                  : [impl_->queue commandBuffer];
     if (cb == nil) {
       err = "Catalyst-Metal: commandBuffer creation failed";
       return false;
@@ -730,23 +732,21 @@ bool MetalBurstBuilder::push(
     return false;
   }
 
-  @autoreleasepool {
-    if (!use_serial_compute_encoder() && barrier && impl_->dispatches > 0u) {
-      [impl_->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
-    if (k.pso != impl_->last_pso) {
-      id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)k.pso;
-      [impl_->enc setComputePipelineState:pso];
-      impl_->last_pso = k.pso;
-    }
-    if (arg_size > 0u) {
-      [impl_->enc setBytes:arg_bytes length:arg_size atIndex:0];
-    }
-    [impl_->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
-               threadsPerThreadgroup:MTLSizeMake(bx, by, bz)];
-    ++impl_->dispatches;
-    return true;
+  if (!use_serial_compute_encoder() && barrier && impl_->dispatches > 0u) {
+    [impl_->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
   }
+  if (k.pso != impl_->last_pso) {
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)k.pso;
+    [impl_->enc setComputePipelineState:pso];
+    impl_->last_pso = k.pso;
+  }
+  if (arg_size > 0u) {
+    [impl_->enc setBytes:arg_bytes length:arg_size atIndex:0];
+  }
+  [impl_->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+             threadsPerThreadgroup:MTLSizeMake(bx, by, bz)];
+  ++impl_->dispatches;
+  return true;
 }
 
 bool MetalBurstBuilder::submit_and_wait(std::string& err) {
