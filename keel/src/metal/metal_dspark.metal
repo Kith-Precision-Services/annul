@@ -906,15 +906,35 @@ struct DSparkPairAttnTqSmem {
   float  s_m[4][2];
   float  s_l[4][2];
   float4 s_o[4][2][32];
+  float  s_tq4[16];
 };
+
+inline float4 ds_tq4_unpack4_tg(ushort pk, const threadgroup float* s_tq4) {
+  return float4(
+      s_tq4[pk & 15u],
+      s_tq4[(pk >> 4u) & 15u],
+      s_tq4[(pk >> 8u) & 15u],
+      s_tq4[(pk >> 12u) & 15u]);
+}
+
+inline float4 ds_tq8_unpack4_raw(uint pk) {
+  return float4(
+      float(char(pk & 0xffu)),
+      float(char((pk >> 8u) & 0xffu)),
+      float(char((pk >> 16u) & 0xffu)),
+      float(char((pk >> 24u) & 0xffu)));
+}
 
 template <int kKvBits>
 inline void ds_pair_attn_multi_tq_core(
     constant MetalDSparkPairAttnTqArgs& a,
     threadgroup DSparkPairAttnTqSmem& smem,
     uint3 tgid,
+    uint  tid,
     uint  sg,
     uint  lane) {
+  if (kKvBits == 4 && tid < 16u) smem.s_tq4[tid] = kTq4Centroids[tid];
+  if (kKvBits == 4) threadgroup_barrier(mem_flags::mem_threadgroup);
   constexpr int kHd = 128;
   const int splits = max(1, a.num_splits);
   const int h = int(tgid.x) / splits;
@@ -968,35 +988,36 @@ inline void ds_pair_attn_multi_tq_core(
     if (kKvBits == 4) {
       const ushort pk = *reinterpret_cast<device const ushort*>(a.pool_k + head_idx * 64ul + ulong(lane * 2u));
       const ushort pv = *reinterpret_cast<device const ushort*>(a.pool_v + head_idx * 64ul + ulong(lane * 2u));
-      kv_f = ds_tq4_unpack4_f32(pk, sc_k);
-      vv_f = ds_tq4_unpack4_f32(pv, sc_v);
+      kv_f = ds_tq4_unpack4_tg(pk, smem.s_tq4);
+      vv_f = ds_tq4_unpack4_tg(pv, smem.s_tq4);
     } else {
       const uint pk = *reinterpret_cast<device const uint*>(a.pool_k + head_idx * 128ul + ulong(lane * 4u));
       const uint pv = *reinterpret_cast<device const uint*>(a.pool_v + head_idx * 128ul + ulong(lane * 4u));
-      kv_f = ds_tq8_unpack4_f32(pk, sc_k);
-      vv_f = ds_tq8_unpack4_f32(pv, sc_v);
+      kv_f = ds_tq8_unpack4_raw(pk);
+      vv_f = ds_tq8_unpack4_raw(pv);
     }
 
+    const float k_sc = sc_k * scale;
     const bool m0_mask = (a.is_inkwell_v2 && a.swa_win > 0 && ((apos + r0_local - p) >= a.swa_win));
     const bool m1_mask = (!has_r1) || (a.is_inkwell_v2 && a.swa_win > 0 && ((apos + r1_local - p) >= a.swa_win));
     if (!m0_mask) {
       const float d0 = fma(q0_rot.x, kv_f.x, fma(q0_rot.y, kv_f.y, fma(q0_rot.z, kv_f.z, q0_rot.w * kv_f.w)));
-      const float sc0 = simd_sum(d0) * scale;
+      const float sc0 = simd_sum(d0) * k_sc;
       const float nm0 = (l0 > 0.0f) ? max(m0, sc0) : sc0;
       const float a0 = (l0 > 0.0f) ? exp(m0 - nm0) : 0.0f;
       const float b0 = exp(sc0 - nm0);
       l0 = fma(l0, a0, b0);
-      o0_rot = fma(o0_rot, float4(a0), vv_f * b0);
+      o0_rot = fma(o0_rot, float4(a0), vv_f * (b0 * sc_v));
       m0 = nm0;
     }
     if (!m1_mask) {
       const float d1 = fma(q1_rot.x, kv_f.x, fma(q1_rot.y, kv_f.y, fma(q1_rot.z, kv_f.z, q1_rot.w * kv_f.w)));
-      const float sc1 = simd_sum(d1) * scale;
+      const float sc1 = simd_sum(d1) * k_sc;
       const float nm1 = (l1 > 0.0f) ? max(m1, sc1) : sc1;
       const float a1 = (l1 > 0.0f) ? exp(m1 - nm1) : 0.0f;
       const float b1 = exp(sc1 - nm1);
       l1 = fma(l1, a1, b1);
-      o1_rot = fma(o1_rot, float4(a1), vv_f * b1);
+      o1_rot = fma(o1_rot, float4(a1), vv_f * (b1 * sc_v));
       m1 = nm1;
     }
   }
@@ -1088,19 +1109,21 @@ inline void ds_pair_attn_multi_tq_core(
 kernel void k_metal_dspark_pair_attn_multi_tq4(
     constant MetalDSparkPairAttnTqArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]]) {
   threadgroup DSparkPairAttnTqSmem smem;
-  ds_pair_attn_multi_tq_core<4>(a, smem, tgid, sg, lane);
+  ds_pair_attn_multi_tq_core<4>(a, smem, tgid, tid, sg, lane);
 }
 
 kernel void k_metal_dspark_pair_attn_multi_tq8(
     constant MetalDSparkPairAttnTqArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]]) {
   threadgroup DSparkPairAttnTqSmem smem;
-  ds_pair_attn_multi_tq_core<8>(a, smem, tgid, sg, lane);
+  ds_pair_attn_multi_tq_core<8>(a, smem, tgid, tid, sg, lane);
 }
 
 // Args for k_metal_dspark_pair_attn_reduce.
@@ -1233,28 +1256,31 @@ struct MetalDSparkMarkovGruStepBf16Args {
   int                  rank;
 };
 
-kernel void k_metal_dspark_markov_gru_step_bf16(
-    constant MetalDSparkMarkovGruStepBf16Args& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]]) {
-  const int r = int(tgid.x) * 8 + int(sg);
-  if (r >= a.rank) return;
-
-  const int K = min(a.K, 8);
+template <int kK>
+inline void ds_markov_gru_step_k(
+    constant MetalDSparkMarkovGruStepBf16Args& a,
+    int  r,
+    int  K_actual,
+    uint lane) {
   const int in_dim = 2 * a.rank + 2 * a.D;
   device const ushort* w0 = a.rnn_proj_w + ulong(r) * ulong(in_dim);
   device const ushort* w1 = a.rnn_proj_w + ulong(a.rank + r) * ulong(in_dim);
   device const ushort* w2 = a.rnn_proj_w + ulong(2 * a.rank + r) * ulong(in_dim);
 
-  device const ushort* mw_rows[8];
-  for (int si = 0; si < K; ++si) {
-    mw_rows[si] = a.markov_w1_bf16 + ulong(a.prev_toks[si]) * ulong(a.rank);
+  device const ushort* mw_rows[kK];
+  #pragma unroll
+  for (int si = 0; si < kK; ++si) {
+    const int s_clamped = (si < K_actual) ? si : 0;
+    mw_rows[si] = a.markov_w1_bf16 + ulong(a.prev_toks[s_clamped]) * ulong(a.rank);
   }
 
-  float d0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  float d1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  float d2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float d0[kK], d1[kK], d2[kK];
+  #pragma unroll
+  for (int si = 0; si < kK; ++si) {
+    d0[si] = 0.0f;
+    d1[si] = 0.0f;
+    d2[si] = 0.0f;
+  }
 
   for (int i = int(lane) * 4; i < a.rank; i += 128) {
     const ushort4 a0 = *reinterpret_cast<device const ushort4*>(w0 + i);
@@ -1263,13 +1289,16 @@ kernel void k_metal_dspark_markov_gru_step_bf16(
     const ushort4 b1 = *reinterpret_cast<device const ushort4*>(w1 + a.rank + i);
     const ushort4 a2 = *reinterpret_cast<device const ushort4*>(w2 + i);
     const ushort4 b2 = *reinterpret_cast<device const ushort4*>(w2 + a.rank + i);
-    for (int si = 0; si < K; ++si) {
-      const float4 sv = *reinterpret_cast<device const float4*>(
-          a.state_in + ulong(si) * ulong(a.rank) + ulong(i));
-      const ushort4 mv = *reinterpret_cast<device const ushort4*>(mw_rows[si] + i);
-      d0[si] = ds_dot4_bf16_f32(a0, sv, ds_dot4_bf16_bf16(b0, mv, d0[si]));
-      d1[si] = ds_dot4_bf16_f32(a1, sv, ds_dot4_bf16_bf16(b1, mv, d1[si]));
-      d2[si] = ds_dot4_bf16_f32(a2, sv, ds_dot4_bf16_bf16(b2, mv, d2[si]));
+    #pragma unroll
+    for (int si = 0; si < kK; ++si) {
+      if (kK < 8 || si < K_actual) {
+        const float4 sv = *reinterpret_cast<device const float4*>(
+            a.state_in + ulong(si) * ulong(a.rank) + ulong(i));
+        const ushort4 mv = *reinterpret_cast<device const ushort4*>(mw_rows[si] + i);
+        d0[si] = ds_dot4_bf16_f32(a0, sv, ds_dot4_bf16_bf16(b0, mv, d0[si]));
+        d1[si] = ds_dot4_bf16_f32(a1, sv, ds_dot4_bf16_bf16(b1, mv, d1[si]));
+        d2[si] = ds_dot4_bf16_f32(a2, sv, ds_dot4_bf16_bf16(b2, mv, d2[si]));
+      }
     }
   }
 
@@ -1282,31 +1311,55 @@ kernel void k_metal_dspark_markov_gru_step_bf16(
     const ushort4 b1 = *reinterpret_cast<device const ushort4*>(w1 + off_c + i);
     const ushort4 a2 = *reinterpret_cast<device const ushort4*>(w2 + off_h + i);
     const ushort4 b2 = *reinterpret_cast<device const ushort4*>(w2 + off_c + i);
-    for (int si = 0; si < K; ++si) {
-      const float4 hv = *reinterpret_cast<device const float4*>(
-          a.cur_batch + ulong(si * a.cur_row_stride + a.cur_row_off) * ulong(a.D) + ulong(i));
-      const float4 cv = *reinterpret_cast<device const float4*>(
-          a.frnn_batch + ulong(si) * ulong(a.D) + ulong(i));
-      d0[si] = ds_dot4_bf16_f32(a0, hv, ds_dot4_bf16_f32(b0, cv, d0[si]));
-      d1[si] = ds_dot4_bf16_f32(a1, hv, ds_dot4_bf16_f32(b1, cv, d1[si]));
-      d2[si] = ds_dot4_bf16_f32(a2, hv, ds_dot4_bf16_f32(b2, cv, d2[si]));
+    #pragma unroll
+    for (int si = 0; si < kK; ++si) {
+      if (kK < 8 || si < K_actual) {
+        const float4 hv = *reinterpret_cast<device const float4*>(
+            a.cur_batch + ulong(si * a.cur_row_stride + a.cur_row_off) * ulong(a.D) + ulong(i));
+        const float4 cv = *reinterpret_cast<device const float4*>(
+            a.frnn_batch + ulong(si) * ulong(a.D) + ulong(i));
+        d0[si] = ds_dot4_bf16_f32(a0, hv, ds_dot4_bf16_f32(b0, cv, d0[si]));
+        d1[si] = ds_dot4_bf16_f32(a1, hv, ds_dot4_bf16_f32(b1, cv, d1[si]));
+        d2[si] = ds_dot4_bf16_f32(a2, hv, ds_dot4_bf16_f32(b2, cv, d2[si]));
+      }
     }
   }
 
   const float rb0 = (a.rnn_proj_b != nullptr) ? a.rnn_proj_b[r] : 0.0f;
   const float rb1 = (a.rnn_proj_b != nullptr) ? a.rnn_proj_b[a.rank + r] : 0.0f;
   const float rb2 = (a.rnn_proj_b != nullptr) ? a.rnn_proj_b[2 * a.rank + r] : 0.0f;
-  for (int si = 0; si < K; ++si) {
-    const float s0 = simd_sum(d0[si]) + rb0;
-    const float s1 = simd_sum(d1[si]) + rb1;
-    const float s2 = simd_sum(d2[si]) + rb2;
-    if (lane == 0u) {
-      const float gate = 1.0f / (1.0f + exp(-s0));
-      const float cand = tanh(s1);
-      const ulong idx = ulong(si) * ulong(a.rank) + ulong(r);
-      a.state_out[idx] = fma(gate, a.state_in[idx] - cand, cand);
-      a.latent_out[idx] = tanh(s2);
+  #pragma unroll
+  for (int si = 0; si < kK; ++si) {
+    if (kK < 8 || si < K_actual) {
+      const float s0 = simd_sum(d0[si]) + rb0;
+      const float s1 = simd_sum(d1[si]) + rb1;
+      const float s2 = simd_sum(d2[si]) + rb2;
+      if (lane == 0u) {
+        const float gate = 1.0f / (1.0f + exp(-s0));
+        const float cand = tanh(s1);
+        const ulong idx = ulong(si) * ulong(a.rank) + ulong(r);
+        a.state_out[idx] = fma(gate, a.state_in[idx] - cand, cand);
+        a.latent_out[idx] = tanh(s2);
+      }
     }
+  }
+}
+
+kernel void k_metal_dspark_markov_gru_step_bf16(
+    constant MetalDSparkMarkovGruStepBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int r = int(tgid.x) * 8 + int(sg);
+  if (r >= a.rank) return;
+  const int K = min(a.K, 8);
+  if (K <= 0) return;
+  switch (K) {
+    case 1: ds_markov_gru_step_k<1>(a, r, 1, lane); break;
+    case 2: ds_markov_gru_step_k<2>(a, r, 2, lane); break;
+    case 3: ds_markov_gru_step_k<3>(a, r, 3, lane); break;
+    case 4: ds_markov_gru_step_k<4>(a, r, 4, lane); break;
+    default: ds_markov_gru_step_k<8>(a, r, K, lane); break;
   }
 }
 
@@ -1322,6 +1375,39 @@ struct MetalDSparkMarkovHiddenOutBf16Args {
   int                  rank;
 };
 
+template <int kK>
+inline void ds_markov_hidden_out_k(
+    constant MetalDSparkMarkovHiddenOutBf16Args& a,
+    int  d,
+    int  K_actual,
+    uint lane) {
+  device const ushort* wh = a.hidden_out_w + ulong(d) * ulong(a.rank);
+  float acc[kK];
+  #pragma unroll
+  for (int si = 0; si < kK; ++si) acc[si] = 0.0f;
+  for (int r = int(lane) * 8; r < a.rank; r += 256) {
+    const ushort4 w0 = *reinterpret_cast<device const ushort4*>(wh + r);
+    const ushort4 w1 = *reinterpret_cast<device const ushort4*>(wh + r + 4);
+    #pragma unroll
+    for (int si = 0; si < kK; ++si) {
+      if (kK < 8 || si < K_actual) {
+        device const float* lat = a.latent_batch + ulong(si) * ulong(a.rank) + ulong(r);
+        const float4 l0 = *reinterpret_cast<device const float4*>(lat);
+        const float4 l1 = *reinterpret_cast<device const float4*>(lat + 4);
+        acc[si] = ds_dot4_bf16_f32(w1, l1, ds_dot4_bf16_f32(w0, l0, acc[si]));
+      }
+    }
+  }
+  const float hb = (a.hidden_out_b != nullptr) ? a.hidden_out_b[d] : 0.0f;
+  #pragma unroll
+  for (int si = 0; si < kK; ++si) {
+    if (kK < 8 || si < K_actual) {
+      const float v = simd_sum(acc[si]) + hb;
+      if (lane == 0u) a.corr_batch[ulong(si) * ulong(a.D) + ulong(d)] = v;
+    }
+  }
+}
+
 kernel void k_metal_dspark_markov_hidden_out_bf16(
     constant MetalDSparkMarkovHiddenOutBf16Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -1329,24 +1415,14 @@ kernel void k_metal_dspark_markov_hidden_out_bf16(
     uint  lane [[thread_index_in_simdgroup]]) {
   const int d = int(tgid.x) * 8 + int(sg);
   if (d >= a.D) return;
-
   const int K = min(a.K, 8);
-  device const ushort* wh = a.hidden_out_w + ulong(d) * ulong(a.rank);
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  for (int r = int(lane) * 8; r < a.rank; r += 256) {
-    const ushort4 w0 = *reinterpret_cast<device const ushort4*>(wh + r);
-    const ushort4 w1 = *reinterpret_cast<device const ushort4*>(wh + r + 4);
-    for (int si = 0; si < K; ++si) {
-      device const float* lat = a.latent_batch + ulong(si) * ulong(a.rank) + ulong(r);
-      const float4 l0 = *reinterpret_cast<device const float4*>(lat);
-      const float4 l1 = *reinterpret_cast<device const float4*>(lat + 4);
-      acc[si] = ds_dot4_bf16_f32(w1, l1, ds_dot4_bf16_f32(w0, l0, acc[si]));
-    }
-  }
-  const float hb = (a.hidden_out_b != nullptr) ? a.hidden_out_b[d] : 0.0f;
-  for (int si = 0; si < K; ++si) {
-    const float v = simd_sum(acc[si]) + hb;
-    if (lane == 0u) a.corr_batch[ulong(si) * ulong(a.D) + ulong(d)] = v;
+  if (K <= 0) return;
+  switch (K) {
+    case 1: ds_markov_hidden_out_k<1>(a, d, 1, lane); break;
+    case 2: ds_markov_hidden_out_k<2>(a, d, 2, lane); break;
+    case 3: ds_markov_hidden_out_k<3>(a, d, 3, lane); break;
+    case 4: ds_markov_hidden_out_k<4>(a, d, 4, lane); break;
+    default: ds_markov_hidden_out_k<8>(a, d, K, lane); break;
   }
 }
 
@@ -1366,6 +1442,46 @@ struct MetalDSparkV2AddMarkovBiasSoftcapArgs {
   float                softcap;
 };
 
+template <int kK>
+inline void ds_v2_add_markov_bias_k(
+    constant MetalDSparkV2AddMarkovBiasSoftcapArgs& a,
+    int  v,
+    int  K_actual,
+    uint lane) {
+  device const ushort* w_row = a.markov_w2_bf16 + ulong(v) * ulong(a.rank);
+  float acc[kK];
+  #pragma unroll
+  for (int si = 0; si < kK; ++si) acc[si] = 0.0f;
+  for (int r = int(lane) * 8; r < a.rank; r += 256) {
+    const ushort4 w0 = *reinterpret_cast<device const ushort4*>(w_row + r);
+    const ushort4 w1 = *reinterpret_cast<device const ushort4*>(w_row + r + 4);
+    #pragma unroll
+    for (int si = 0; si < kK; ++si) {
+      if (kK < 8 || si < K_actual) {
+        device const float* lat = a.latent_batch + ulong(si) * ulong(a.rank) + ulong(r);
+        const float4 l0 = *reinterpret_cast<device const float4*>(lat);
+        const float4 l1 = *reinterpret_cast<device const float4*>(lat + 4);
+        acc[si] = ds_dot4_bf16_f32(w1, l1, ds_dot4_bf16_f32(w0, l0, acc[si]));
+      }
+    }
+  }
+
+  const float mb = (a.markov_w2_bias != nullptr) ? a.markov_w2_bias[v] : 0.0f;
+  const float inv_cap = (a.softcap > 0.0f) ? (1.0f / a.softcap) : 0.0f;
+  #pragma unroll
+  for (int si = 0; si < kK; ++si) {
+    if (kK < 8 || si < K_actual) {
+      const float bias = simd_sum(acc[si]) + mb;
+      if (lane == 0u) {
+        const ulong base_idx = ulong(si * a.n_draft + a.step_idx) * ulong(a.V) + ulong(v);
+        const float raw = a.base_logits[base_idx] + bias;
+        const float out_v = (a.softcap > 0.0f) ? (a.softcap * tanh(raw * inv_cap)) : raw;
+        a.final_logits[ulong(si) * ulong(a.V) + ulong(v)] = out_v;
+      }
+    }
+  }
+}
+
 kernel void k_metal_dspark_v2_add_markov_bias_softcap_bf16(
     constant MetalDSparkV2AddMarkovBiasSoftcapArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -1373,31 +1489,14 @@ kernel void k_metal_dspark_v2_add_markov_bias_softcap_bf16(
     uint  lane [[thread_index_in_simdgroup]]) {
   const int v = int(tgid.x) * 8 + int(sg);
   if (v >= a.V) return;
-
   const int K = min(a.K, 8);
-  device const ushort* w_row = a.markov_w2_bf16 + ulong(v) * ulong(a.rank);
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  for (int r = int(lane) * 8; r < a.rank; r += 256) {
-    const ushort4 w0 = *reinterpret_cast<device const ushort4*>(w_row + r);
-    const ushort4 w1 = *reinterpret_cast<device const ushort4*>(w_row + r + 4);
-    for (int si = 0; si < K; ++si) {
-      device const float* lat = a.latent_batch + ulong(si) * ulong(a.rank) + ulong(r);
-      const float4 l0 = *reinterpret_cast<device const float4*>(lat);
-      const float4 l1 = *reinterpret_cast<device const float4*>(lat + 4);
-      acc[si] = ds_dot4_bf16_f32(w1, l1, ds_dot4_bf16_f32(w0, l0, acc[si]));
-    }
-  }
-
-  const float mb = (a.markov_w2_bias != nullptr) ? a.markov_w2_bias[v] : 0.0f;
-  const float inv_cap = (a.softcap > 0.0f) ? (1.0f / a.softcap) : 0.0f;
-  for (int si = 0; si < K; ++si) {
-    const float bias = simd_sum(acc[si]) + mb;
-    if (lane == 0u) {
-      const ulong base_idx = ulong(si * a.n_draft + a.step_idx) * ulong(a.V) + ulong(v);
-      const float raw = a.base_logits[base_idx] + bias;
-      const float out_v = (a.softcap > 0.0f) ? (a.softcap * tanh(raw * inv_cap)) : raw;
-      a.final_logits[ulong(si) * ulong(a.V) + ulong(v)] = out_v;
-    }
+  if (K <= 0) return;
+  switch (K) {
+    case 1: ds_v2_add_markov_bias_k<1>(a, v, 1, lane); break;
+    case 2: ds_v2_add_markov_bias_k<2>(a, v, 2, lane); break;
+    case 3: ds_v2_add_markov_bias_k<3>(a, v, 3, lane); break;
+    case 4: ds_v2_add_markov_bias_k<4>(a, v, 4, lane); break;
+    default: ds_v2_add_markov_bias_k<8>(a, v, K, lane); break;
   }
 }
 
