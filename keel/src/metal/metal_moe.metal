@@ -1527,6 +1527,87 @@ inline void metal_moe_w13_soa_chunk2(
   }
 }
 
+template <int kCnt>
+inline void metal_moe_w13_soa_chunk_km(
+    constant MetalMoeW13Iq2XxsSoaDecodeArgs& a,
+    device const uint4* p0,
+    device const uint4* p1,
+    device const uint*  d0,
+    device const uint*  d1,
+    int bucket_idx,
+    int r0,
+    bool has1,
+    int nb,
+    uint lane,
+    uint sh8,
+    uint sh7) {
+  int slot_reg[kCnt];
+  device const float* x_ptr[kCnt];
+  float ag0[kCnt], au0[kCnt], ag1[kCnt], au1[kCnt];
+#pragma unroll
+  for (int t = 0; t < kCnt; ++t) {
+    const int tok = a.bucket_token[bucket_idx + t];
+    slot_reg[t] = a.bucket_slot[bucket_idx + t];
+    x_ptr[t] = a.X + ulong(tok) * ulong(a.D) + ulong(lane * 8u);
+    ag0[t] = 0.0f; au0[t] = 0.0f; ag1[t] = 0.0f; au1[t] = 0.0f;
+  }
+
+  for (int b = 0; b < nb; ++b) {
+    const uint4 gu0 = p0[ulong(b) * 8ul];
+    const uint4 gu1 = p1[ulong(b) * 8ul];
+    const uint  dp0 = d0[b];
+    const uint  dp1 = d1[b];
+    const ulong off = ulong(b) * 256ul;
+
+    const float dg0 = f16_to_f32(ushort(dp0 & 0xffffu)) * 0.25f * (0.5f + float(gu0.y >> 28u));
+    const float du0 = f16_to_f32(ushort(dp0 >> 16u))    * 0.25f * (0.5f + float(gu0.w >> 28u));
+    const float dg1 = f16_to_f32(ushort(dp1 & 0xffffu)) * 0.25f * (0.5f + float(gu1.y >> 28u));
+    const float du1 = f16_to_f32(ushort(dp1 >> 16u))    * 0.25f * (0.5f + float(gu1.w >> 28u));
+
+    const uint ig0 = (gu0.x >> sh8) & 0xffu;
+    const uint iu0 = (gu0.z >> sh8) & 0xffu;
+    const uint ig1 = (gu1.x >> sh8) & 0xffu;
+    const uint iu1 = (gu1.z >> sh8) & 0xffu;
+    const uint sg_g0 = dev_iq2xs_sign8(gu0.y >> sh7);
+    const uint sg_u0 = dev_iq2xs_sign8(gu0.w >> sh7);
+    const uint sg_g1 = dev_iq2xs_sign8(gu1.y >> sh7);
+    const uint sg_u1 = dev_iq2xs_sign8(gu1.w >> sh7);
+
+    const half4 wg0_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][0], sg_g0 & 0x0fu);
+    const half4 wg0_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][1], sg_g0 >> 4u);
+    const half4 wu0_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][0], sg_u0 & 0x0fu);
+    const half4 wu0_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][1], sg_u0 >> 4u);
+    const half4 wg1_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][0], sg_g1 & 0x0fu);
+    const half4 wg1_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][1], sg_g1 >> 4u);
+    const half4 wu1_a = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][0], sg_u1 & 0x0fu);
+    const half4 wu1_b = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][1], sg_u1 >> 4u);
+
+#pragma unroll
+    for (int t = 0; t < kCnt; ++t) {
+      device const float* xb = x_ptr[t] + off;
+      const float4 x0 = *((device const float4*)xb);
+      const float4 x1 = *((device const float4*)(xb + 4));
+      ag0[t] = fma(dg0, metal_dot_h4lut_f32(wg0_a, wg0_b, x0, x1), ag0[t]);
+      au0[t] = fma(du0, metal_dot_h4lut_f32(wu0_a, wu0_b, x0, x1), au0[t]);
+      ag1[t] = fma(dg1, metal_dot_h4lut_f32(wg1_a, wg1_b, x0, x1), ag1[t]);
+      au1[t] = fma(du1, metal_dot_h4lut_f32(wu1_a, wu1_b, x0, x1), au1[t]);
+    }
+  }
+
+#pragma unroll
+  for (int t = 0; t < kCnt; ++t) {
+    const float g0v = simd_sum(ag0[t]);
+    const float u0v = simd_sum(au0[t]);
+    const float g1v = simd_sum(ag1[t]);
+    const float u1v = simd_sum(au1[t]);
+    if (lane == 0u) {
+      const ulong base = ulong(slot_reg[t]) * ulong(a.logical_inter) + ulong(r0);
+      a.mid_out[base] = situ_f32(g0v, u0v, a.situ_beta, a.situ_lb);
+      if (has1) a.mid_out[base + 1ul] = situ_f32(g1v, u1v, a.situ_beta, a.situ_lb);
+    }
+  }
+}
+
 template <int kMaxCnt>
 inline void metal_moe_w13_iq2xxs_soa_decode_impl(
     constant MetalMoeW13Iq2XxsSoaDecodeArgs& a,
@@ -1564,11 +1645,21 @@ inline void metal_moe_w13_iq2xxs_soa_decode_impl(
     return;
   }
 
-  for (int t = 0; t < cnt; t += 2) {
-    if (t + 1 < cnt) {
-      metal_moe_w13_soa_chunk2(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
-    } else {
-      metal_moe_w13_soa_chunk1(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+  for (int t = 0; t < cnt; t += 4) {
+    const int lim = min(4, cnt - t);
+    switch (lim) {
+      case 1:
+        metal_moe_w13_soa_chunk1(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+        break;
+      case 2:
+        metal_moe_w13_soa_chunk2(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+        break;
+      case 3:
+        metal_moe_w13_soa_chunk_km<3>(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+        break;
+      default:
+        metal_moe_w13_soa_chunk_km<4>(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+        break;
     }
   }
 }
@@ -1578,7 +1669,7 @@ kernel void k_metal_moe_w13_iq2xxs_soa_decode(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w13_iq2xxs_soa_decode_impl<2>(a, tgid, lane, sg);
+  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc1(
@@ -1594,7 +1685,7 @@ kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc4(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w13_iq2xxs_soa_decode_impl<2>(a, tgid, lane, sg);
+  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc8(
@@ -1602,7 +1693,7 @@ kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc8(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w13_iq2xxs_soa_decode_impl<2>(a, tgid, lane, sg);
+  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, tgid, lane, sg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,6 +1847,69 @@ inline void metal_moe_w2_soa_chunk2(
   }
 }
 
+template <int kCnt>
+inline void metal_moe_w2_soa_chunk_km(
+    constant MetalMoeW2Iq2SSoaDecodeArgs& a,
+    bool use_const_cb,
+    device const uchar* grp_ptr,
+    device const uint2* d_ptr,
+    int bucket_idx,
+    int r0,
+    int nb_logic,
+    uint lane,
+    uint ib,
+    uint qh_shift,
+    bool hi_sc) {
+  int slot_reg[kCnt];
+  device const float* m_ptr[kCnt];
+  float acc0[kCnt], acc1[kCnt], acc2[kCnt], acc3[kCnt];
+#pragma unroll
+  for (int t = 0; t < kCnt; ++t) {
+    slot_reg[t] = a.bucket_slot[bucket_idx + t];
+    m_ptr[t] = a.mid_in + ulong(slot_reg[t]) * ulong(a.logical_inter);
+    acc0[t] = 0.0f; acc1[t] = 0.0f; acc2[t] = 0.0f; acc3[t] = 0.0f;
+  }
+
+  for (int b = 0; b < nb_logic; ++b) {
+    device const uchar* blk = grp_ptr + ulong(b) * kMetalIq2SW2SoaGrp320Bytes;
+    const uint2 qsg4  = ((device const uint2*)blk)[lane];
+    const uint2 meta4 = ((device const uint2*)(blk + 256))[ib];
+    const uint2 d4    = d_ptr[b];
+    const int col = (b << 8) + int(lane << 3u);
+
+    half4 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b;
+    const float db0 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu, qh_shift, hi_sc, w0a, w0b);
+    const float db1 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, qh_shift, hi_sc, w1a, w1b);
+    const float db2 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu, qh_shift, hi_sc, w2a, w2b);
+    const float db3 = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, qh_shift, hi_sc, w3a, w3b);
+
+#pragma unroll
+    for (int t = 0; t < kCnt; ++t) {
+      float4 x0, x1;
+      metal_moe_load_x_f4x2(m_ptr[t], col, a.logical_inter, x0, x1);
+      acc0[t] = fma(db0, metal_dot_h4lut_f32(w0a, w0b, x0, x1), acc0[t]);
+      acc1[t] = fma(db1, metal_dot_h4lut_f32(w1a, w1b, x0, x1), acc1[t]);
+      acc2[t] = fma(db2, metal_dot_h4lut_f32(w2a, w2b, x0, x1), acc2[t]);
+      acc3[t] = fma(db3, metal_dot_h4lut_f32(w3a, w3b, x0, x1), acc3[t]);
+    }
+  }
+
+#pragma unroll
+  for (int t = 0; t < kCnt; ++t) {
+    const float v0 = simd_sum(acc0[t]);
+    const float v1 = simd_sum(acc1[t]);
+    const float v2 = simd_sum(acc2[t]);
+    const float v3 = simd_sum(acc3[t]);
+    if (lane == 0u) {
+      const ulong base = ulong(slot_reg[t]) * ulong(a.D) + ulong(r0);
+      a.slot_out[base + 0ul] = v0;
+      if (r0 + 1 < a.D) a.slot_out[base + 1ul] = v1;
+      if (r0 + 2 < a.D) a.slot_out[base + 2ul] = v2;
+      if (r0 + 3 < a.D) a.slot_out[base + 3ul] = v3;
+    }
+  }
+}
+
 template <int kMaxCnt>
 inline void metal_moe_w2_iq2s_soa_decode_impl(
     constant MetalMoeW2Iq2SSoaDecodeArgs& a,
@@ -1792,11 +1946,21 @@ inline void metal_moe_w2_iq2s_soa_decode_impl(
     return;
   }
 
-  for (int t = 0; t < cnt; t += 2) {
-    if (t + 1 < cnt) {
-      metal_moe_w2_soa_chunk2(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
-    } else {
-      metal_moe_w2_soa_chunk1(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+  for (int t = 0; t < cnt; t += 4) {
+    const int lim = min(4, cnt - t);
+    switch (lim) {
+      case 1:
+        metal_moe_w2_soa_chunk1(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+        break;
+      case 2:
+        metal_moe_w2_soa_chunk2(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+        break;
+      case 3:
+        metal_moe_w2_soa_chunk_km<3>(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+        break;
+      default:
+        metal_moe_w2_soa_chunk_km<4>(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+        break;
     }
   }
 }
@@ -1806,7 +1970,7 @@ kernel void k_metal_moe_w2_iq2s_soa_decode(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w2_iq2s_soa_decode_impl<2>(a, tgid, lane, sg);
+  metal_moe_w2_iq2s_soa_decode_impl<4>(a, tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w2_iq2s_soa_decode_mc1(
@@ -1822,7 +1986,7 @@ kernel void k_metal_moe_w2_iq2s_soa_decode_mc4(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w2_iq2s_soa_decode_impl<2>(a, tgid, lane, sg);
+  metal_moe_w2_iq2s_soa_decode_impl<4>(a, tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w2_iq2s_soa_decode_mc8(
@@ -1830,7 +1994,7 @@ kernel void k_metal_moe_w2_iq2s_soa_decode_mc8(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w2_iq2s_soa_decode_impl<2>(a, tgid, lane, sg);
+  metal_moe_w2_iq2s_soa_decode_impl<4>(a, tgid, lane, sg);
 }
 
 // ---------------------------------------------------------------------------
