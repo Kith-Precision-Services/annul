@@ -233,6 +233,7 @@ struct HearthChatCompletionRequest {
   std::vector<std::string> stop;
 
   std::string reasoning_effort{"medium"};  // low | medium | high
+  std::string model_identity;              // optional chat_template_kwargs.model_identity override
   int32_t reasoning_budget_tokens{-1};     // < 0 disables ceiling
 
   bool cache_prompt{true};
@@ -677,9 +678,11 @@ inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view js
       }
     }
 
+    bool has_explicit_effort = false;
     if (fields.count("reasoning_effort") && trim_ws(fields.at("reasoning_effort")) != "null") {
       req.reasoning_effort =
           hearth_detail::normalize_reasoning_effort(parse_string(fields.at("reasoning_effort"), "reasoning_effort"));
+      has_explicit_effort = true;
     } else if (fields.count("reasoning") && trim_ws(fields.at("reasoning")) != "null") {
       const auto rv = trim_ws(fields.at("reasoning"));
       if (!rv.empty() && rv.front() == '{') {
@@ -687,15 +690,20 @@ inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view js
         if (ro.count("effort") && trim_ws(ro.at("effort")) != "null") {
           req.reasoning_effort =
               hearth_detail::normalize_reasoning_effort(parse_string(ro.at("effort"), "reasoning.effort"));
+          has_explicit_effort = true;
         }
       }
-    } else if (fields.count("chat_template_kwargs") && trim_ws(fields.at("chat_template_kwargs")) != "null") {
+    }
+    if (fields.count("chat_template_kwargs") && trim_ws(fields.at("chat_template_kwargs")) != "null") {
       const auto cv = trim_ws(fields.at("chat_template_kwargs"));
       if (!cv.empty() && cv.front() == '{') {
         const auto co = object(cv);
-        if (co.count("reasoning_effort") && trim_ws(co.at("reasoning_effort")) != "null") {
+        if (!has_explicit_effort && co.count("reasoning_effort") && trim_ws(co.at("reasoning_effort")) != "null") {
           req.reasoning_effort = hearth_detail::normalize_reasoning_effort(
               parse_string(co.at("reasoning_effort"), "chat_template_kwargs.reasoning_effort"));
+        }
+        if (co.count("model_identity") && trim_ws(co.at("model_identity")) != "null") {
+          req.model_identity = parse_string(co.at("model_identity"), "chat_template_kwargs.model_identity");
         }
       }
     }
@@ -802,10 +810,32 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
     }
   }
 
-  // 1. Canonical Harmony system message.
+  // 1. Extract leading role:"system" (Public Harmony Template Extension) and
+  //    leading role:"developer" separately.
+  std::string leading_system;
+  std::size_t idx = 0;
+  while (idx < req.messages.size() && req.messages[idx].role == "system") {
+    if (!req.messages[idx].content.empty()) {
+      if (!leading_system.empty()) leading_system += "\n\n";
+      leading_system += req.messages[idx].content;
+    }
+    ++idx;
+  }
+
+  // Canonical Harmony system message (byte-identical to stock when no leading system
+  // message or model_identity override is supplied).
   const std::string effort = req.reasoning_effort.empty() ? "medium" : req.reasoning_effort;
-  std::string sys_text =
-      "You are ChatGPT, a large language model trained by OpenAI.\n"
+  const std::string identity =
+      req.model_identity.empty() ? "You are ChatGPT, a large language model trained by OpenAI." : req.model_identity;
+  std::string sys_text = identity;
+  if (!leading_system.empty()) {
+    sys_text += "\n\n";
+    sys_text += leading_system;
+    sys_text += "\n\n";
+  } else {
+    sys_text += "\n";
+  }
+  sys_text +=
       "Knowledge cutoff: 2024-06\n"
       "Current date: " + std::string(current_date) + "\n\n"
       "Reasoning: " + effort + "\n\n"
@@ -819,12 +849,10 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
   text(sys_text);
   special("<|end|>");
 
-  // 2. Collect leading system/developer instructions + active tools block into
+  // 2. Collect leading developer instructions + active tools block into
   //    the canonical Harmony developer message.
   std::string dev_instructions;
-  std::size_t idx = 0;
-  while (idx < req.messages.size() &&
-         (req.messages[idx].role == "system" || req.messages[idx].role == "developer")) {
+  while (idx < req.messages.size() && req.messages[idx].role == "developer") {
     if (!req.messages[idx].content.empty()) {
       if (!dev_instructions.empty()) dev_instructions += "\n\n";
       dev_instructions += req.messages[idx].content;
@@ -880,11 +908,9 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
       if (!m.tool_calls.empty()) {
         for (const auto& tc : m.tool_calls) {
           special("<|start|>");
-          text("assistant");
+          text("assistant to=functions." + tc.name);
           special("<|channel|>");
-          text("commentary to=functions." + tc.name);
-          special("<|constrain|>");
-          text("json");
+          text("commentary json");
           special("<|message|>");
           text(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
           special("<|call|>");
@@ -903,9 +929,9 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
       std::string tname = hearth_detail::resolve_tool_name_for_message(req.messages, m);
       if (tname.empty()) tname = "unknown";
       special("<|start|>");
-      text("functions." + tname);
+      text("functions." + tname + " to=assistant");
       special("<|channel|>");
-      text("commentary to=assistant");
+      text("commentary");
       special("<|message|>");
       text(m.content);
       special("<|end|>");

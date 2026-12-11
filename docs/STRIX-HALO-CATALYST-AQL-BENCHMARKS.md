@@ -1,7 +1,13 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # AMD Strix Halo (`gfx1151`) Catalyst-AQL Benchmark & Scaling Witness
 
-This document records verified end-to-end measurements of **Annul's clean-room Apache-2.0 Catalyst-AQL direct `/dev/kfd` runtime** (zero ROCm/HIP/HSA host linkage, `250/250` zero-spill `gfx1151` HSACO kernels) on **AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, unified LPDDR5X UMA)** serving **Inkling-2-Mini / Vellum-v1 (`IQ2_M` GGUF + DSpark `Q8_0` speculative drafter, 24 physical -> 48 looped layers, 200,058 vocab)**.
+This document records verified end-to-end measurements of **Annul's clean-room Apache-2.0 Catalyst-AQL direct `/dev/kfd` runtime** (zero ROCm/HIP/HSA host linkage, `250/250` zero-spill `gfx1151` HSACO kernels) on **AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X UMA)** serving **Inkling-2-Mini (`IQ2_M` GGUF + DSpark `Q8_0` speculative drafter, 24 physical -> 48 looped layers, 200,058 vocab)**.
+
+> **Measured Live vs. Step-Time Estimate Summary (At a Glance)**
+> - **Measured Live HTTP+SSE (`24 × 1M` lanes, `8M` shared `TQ4` Global KV pool, `6 s` boot, `2.1 GiB` host RSS):**
+>   - `C=1`: **`34.6–34.7 tok/s`** · `C=8`: **`57.5 agg tok/s`** (`96.2 agg` on `~495`-tok 160-gen short bursts) · `C=16`: **`65.3–75.9 agg tok/s`** (`139.0 agg` short burst) · **`C=24` (peak): `82.8 agg tok/s`** (`2,304` tok in `27.84 s`, `24/24` PASS; `103.6 agg` on `~6.8K`-tok medium callers) · `C=48` short burst: **`168.0` diverse / `201.7` identical agg tok/s** (`48/48` PASS).
+> - **Step-Time Estimates (AQL Prebaked Replay, raw GPU step ceiling without HTTP/SSE/scheduler overhead):**
+>   - `C=1 dl=2`: **`64.9 tok/s`** (`30.82 ms`) · `C=8 dl=2`: **`271.2 agg tok/s`** (`58.99 ms`) · `C=32 dl=3`: **`592.4 agg tok/s`** (`162.06 ms`) · `C=48 dl=3`: **`637.6 agg tok/s`** (`225.85 ms`).
 
 ---
 
@@ -50,7 +56,9 @@ Because Inkling-2-Mini uses `d_rel=16` additive relative positional bias (no RoP
 
 ## 3. Elastic Short & Medium Caller Scaling (`C1 .. C48`, 64-Lane Ceiling)
 
-### 3A. Raw Catalyst-AQL Silicon Ceiling (`AQL` Prebaked Replay, `6/6` Replayed)
+### 3A. Step-Time Estimates: Raw Catalyst-AQL Silicon Ceiling (`AQL` Prebaked Replay, `6/6` Replayed)
+
+*Note: Table 3A reports raw GPU step-time ceiling estimates (`(dl + 1) × C / step_time`) assuming `100%` DSpark acceptance and excluding HTTP/SSE framing, tokenization, and host scheduling. See Tables 3B and 4 for measured live end-to-end HTTP+SSE throughput.*
 
 | Workload | `C` | `dl` | `M` | Step Time | Per-Caller `tok/s` | **Aggregate `tok/s`** |
 |---|---:|---:|---:|---:|---:|---:|
@@ -70,3 +78,25 @@ Because Inkling-2-Mini uses `d_rel=16` additive relative positional bias (no RoP
   - `C1`: `36.3 tok/s` (`0.49 s` TTFT) -> `C8`: `96.2 tok/s` -> `C16`: `139.0 tok/s` -> `C32`: `162.2 tok/s` -> **`C48`: `168.0 tok/s` diverse / `201.7 tok/s` identical (`48/48` completed, `4.01 s` boot)**.
 - **Medium diverse callers (`~6.8K` tok prompt, `24/24` completed):** `C24`: **`103.6 tok/s` aggregate decode**.
 - **Dynamic `updown` elastic ramp (`C1 -> C8 -> C16 -> C32 -> C16 -> C8 -> C1`):** `37.8 -> 95.7 -> 147.0 -> 192.9 -> 157.7 -> 103.4 -> 34.4 tok/s` (`100%` completion, zero hysteresis).
+
+---
+
+## 4. Production `8M` Shared `TQ4` Global KV Pool (`24 × 1M` Elastic Lanes, Wave 12 — Measured Live HTTP+SSE)
+
+Eliminating `~15.6 GiB` of unused host-side `dspark_slots_` backing on GPU builds dropped executor host RSS from `17.7 GiB` to **`2.1 GiB`**, enabling an **`8,388,608`-token (`8M`) shared `TQ4` Global KV pool** across **`24` concurrent `1M`-context elastic lanes** (`95.46 GiB` GTT used, `14 GiB` free host RAM on a 128 GB Strix Halo UMA box, `6 s` cold boot, `KFD_MAPS=1`, `BAD_MAPPED_LIBS=0`).
+
+### 4A. Measured Live Concurrency Curve (`8M` Shared `TQ4` Pool, `~574`-tok Short Callers, DSpark `dl=2`)
+
+| Concurrency | Measurement Type | Live Aggregate `tok/s` | Notes |
+|---:|---|---:|---|
+| `C=1` | **Measured Live HTTP+SSE** | **`34.6–34.7`** | Solo baseline (`100%` PASS) |
+| `C=8` | **Measured Live HTTP+SSE** | **`57.5`** | `8/8` PASS (`96.2` on `~495`-tok 160-gen elastic burst in §3B) |
+| `C=16` | **Measured Live HTTP+SSE** | **`65.3–75.9`** | `16/16` PASS (`139.0` on `~495`-tok 160-gen elastic burst in §3B) |
+| **`C=24` (peak)** | **Measured Live HTTP+SSE** | **`82.8`** | **`2,304` tok in `27.84 s`, `24/24` PASS, zero errors** (`76.3` sweep box) |
+| `C=28` | **Measured Live HTTP+SSE** | `71.7` | Rollover past `C=24` — establishes `24` lanes as the optimal elastic cap |
+
+### 4B. Live Deep-Context & Functional Qualification (`24 × 1M` `TQ4` Serving Door)
+
+- **Exact math (`17 * 23`):** **PASS** (`391`).
+- **Required structured tool call (`read_file config.toml`):** **PASS** (`finish_reason=tool_calls`, `1.54 s`).
+- **Deep `TQ4` needle-in-a-haystack (`26,053` tokens & `38,047` tokens):** **PASS** (exact recall at `26K` and `38K`, `0` SWA wrap corruption).

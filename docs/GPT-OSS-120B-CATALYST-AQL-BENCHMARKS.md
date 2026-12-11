@@ -14,9 +14,10 @@ direct `/dev/kfd` AQL doorbells).
 
 ## 1. Architecture Highlights
 
-- **31/31 Zero-Spill `gfx1151` HSACO Kernels (`keel/src/catalyst_hearth_kernels.hip`)**:
+- **36/36 Zero-Spill `gfx1151` HSACO Kernels (`keel/src/catalyst_hearth_kernels.hip`)**:
   Compiled strictly offline via `clang++ -x hip --cuda-device-only --offload-arch=gfx1151`
-  with zero host HIP/HSA libraries and zero register spills across all 31 kernels.
+  with zero host HIP/HSA libraries and zero register spills across all 36 kernels (31 core
+  `gpt-oss` kernels + 5 gated loop-sidecar kernels).
 - **36-Layer Alternating SWA-128 / Global YaRN-RoPE + Attention Sinks + 128-Expert Top-4 MXFP4 MoE**:
   - **32B-Aligned SOA `Q8_0 × Q8_1` Hardware `sudot4`**: QKV, O-proj, and unembed weights
     are uploaded in 32-byte-aligned SOA `Q8_0` blocks and executed via RDNA3.5
@@ -44,6 +45,15 @@ direct `/dev/kfd` AQL doorbells).
   - **Concurrency-Adaptive `ngram-map-k` Speculative Decoding (`--draft-max 31`)**:
     adapts per-slot draft depth to active concurrency (`C=1..28`), preserves per-slot n-gram
     tables across warm returns, and avoids indexing transient Harmony `analysis` tokens.
+  - **Gated Loop-Sidecar Support (`--loop-sidecar <path>`, `--passes <N>`)**:
+    Supports `general.type="loop"` GGUF sidecars for both `gpt-oss-120b` (36L, 128E, e.g.
+    `[16,20)`) and `gpt-oss-20b` (24L, 32E, e.g. `[10,14)`), with zero-init `@2`/`@3` exact
+    parity against bare `@1`, per-pass SWA/Global KV cache partitioning, and zero extra
+    memory allocation when inactive.
+  - **Recommended KV Quantization by Model Size**:
+    Use `--kv-quant tq4` on `gpt-oss-120b` (enabling `28 × 128K = 3.67M` shared Global KV
+    tokens in 128 GB UMA); for `gpt-oss-20b` (`24L × 32E`), **`--kv-quant fp16`** is
+    recommended as the default (tiny KV footprint, zero quantization loss across coding/SWE).
 
 ---
 
@@ -114,8 +124,11 @@ cmake --build build-hearth --target annul_hearth_serve -j
   --draft-max 31
 ```
 
-Optional load-time LoRA merge (repeatable, zero decode overhead):
+Optional load-time LoRA merge (repeatable, zero decode overhead) and gated loop-sidecar:
 
 ```sh
-  --lora /path/to/adapter-f16.gguf:1.0
+  --lora /path/to/adapter-f16.gguf:1.0 \
+  --loop-sidecar /path/to/loop-gated-16-20.gguf --passes 3
 ```
+
+For `gpt-oss-20b` (`24L × 32E`), pass `--kv-quant fp16` for full-precision Global KV cache.

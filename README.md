@@ -17,15 +17,18 @@ and **Apple Silicon (`arm64`, direct `Metal.framework` Catalyst-Metal with zero 
   clean-room zero-spill GPU kernels across AMD `gfx1151` (`367` Catalyst-AQL kernels), NVIDIA
   `sm_86` (Catalyst-CUDA), and Apple Silicon `arm64` (`97` native MSL 3.1 Catalyst-Metal
   kernels + MLX).
-- **`gpt-oss-120b` Family** (`annul_hearth_serve`):
-  36-layer alternating SWA-128 / Global YaRN-RoPE + attention sinks + 128-expert top-4 MXFP4
-  MoE with 31/31 zero-spill `gfx1151` HSACO kernels (SOA `Q8_0` hardware `sudot4`, `K_TILE=128`
-  64B-coalesced FP16 `WMMA32`/`WMMA64` with Gate-then-Up reuse, 4-wave cooperative decode
-  attention), `28 × 128K` (`3.67M` tokens) shared `TQ4` Global KV pool on 128 GB Strix Halo
-  UMA, streaming **Harmony** (`analysis` / `commentary` tools / `final`) SSE parser,
-  concurrency-adaptive `ngram-map-k` speculative decoding (`--draft-max 31`), and zero-overhead
-  load-time GGUF LoRA merging (`--lora <path>[:scale]`). Compatible out of the box with stock
-  `gpt-oss-120b` GGUFs and standard Hugging Face fine-tunes.
+- **`gpt-oss-120b` & `gpt-oss-20b` Family** (`annul_hearth_serve`):
+  Alternating SWA-128 / Global YaRN-RoPE + attention sinks + top-4 MXFP4 MoE (36L × 128E
+  and 24L × 32E) with 36/36 zero-spill `gfx1151` HSACO kernels (SOA `Q8_0` hardware
+  `sudot4`, `K_TILE=128` 64B-coalesced FP16 `WMMA32`/`WMMA64` with Gate-then-Up reuse,
+  4-wave cooperative decode attention, plus 5 gated loop-sidecar kernels), `28 × 128K`
+  (`3.67M` tokens) shared `TQ4` Global KV pool on 128 GB Strix Halo UMA (`--kv-quant fp16`
+  recommended for 20B), streaming **Harmony** (`analysis` / `commentary` tools / `final`)
+  SSE parser with Public Harmony Template Extension (`chat_template_kwargs.model_identity` +
+  separate leading `system` / `developer` blocks), concurrency-adaptive `ngram-map-k`
+  speculative decoding (`--draft-max 31`), load-time GGUF LoRA merging (`--lora`), and
+  gated loop-sidecar inference (`--loop-sidecar`, `--passes`). Compatible out of the box
+  with stock `gpt-oss` GGUFs and standard Hugging Face fine-tunes.
 
 ## Repository Layers
 
@@ -48,18 +51,18 @@ and **Apple Silicon (`arm64`, direct `Metal.framework` Catalyst-Metal with zero 
     rollback, supervisor, and 2-process tape tests.
 
 > **Benchmarks & Silicon Witness:**
-> - **`gpt-oss-120b` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
+> - **`gpt-oss-120b` & `gpt-oss-20b` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md`](docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md)
->   (`31/31` zero-spill HSACO, `28 × 128K` `3.67M` `TQ4` pool, `50.1 tok/s` `M=1`, `90.4–93.8 tok/s` warm `C=1`, `427.0 dec_agg` at `C=16`, `565.1 dec_agg` at `C=28`, Harmony SSE tools, `32K` needle recall).
+>   (`36/36` zero-spill HSACO incl. `--loop-sidecar`, `28 × 128K` `3.67M` `TQ4` pool, `50.1 tok/s` `M=1` step, `90.4–93.8 tok/s` warm `C=1`, `427.0 dec_agg` at `C=16`, `565.1 dec_agg` at `C=28`, Harmony SSE tools, `32K` needle recall).
 > - **`Inkling 2 Small Lean v2` (`326.81B` / `18.85B`) on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/STRIX-HALO-INKWELL-V2.md`](docs/STRIX-HALO-INKWELL-V2.md)
 >   (`367/367` zero-spill HSACO, SOA `fdot2` `IQ2_XXS`/`IQ2_S` MoE, `4 × 1M` unified `TQ4` pool in `106.7 GiB` UMA, `C1` `18.2–21.8 tok/s`, lockstepped `C4` `36.4–37.9 dec agg`, `492,568`-tok `ctx500k` needle recall @ `213.9 tok/s` prefill).
-> - **`Inkling 2 Mini` on AMD Strix Halo Catalyst-AQL (`gfx1151`):**
+> - **`Inkling 2 Mini` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md`](docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md)
->   (Wave 10 deep `1M` TUI tool slates, 4-bit TurboQuant KV `32K..240K` parity & scaling, and `C1..C48` elastic curves).
-> - **`Inkling 2 Mini` (`Vellum`) on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
+>   (`24 × 1M` lanes sharing an `8M` `TQ4` pool in `2.1 GiB` host RSS; live HTTP+SSE `34.6 tok/s` `C=1`, `57.5–96.2` agg `C=8`, **`82.8` agg `C=24`** (`103.6` medium), **`201.7` agg `C=48`**; step-time ceiling `271.2` `C=8` / `637.6` `C=48`).
+> - **`Inkling 2 Mini` on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
 >   [`docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md`](docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md)
->   (0-spill 250-kernel CUBIN, zero `libcudart`/`libcublas`, `TQ4` + DSpark `77.5–95.2 tok/s` solo & `206.5 tok/s` 8-lane aggregate in 24 GB VRAM).
+>   (`250/250` zero-spill CUBIN, zero `libcudart`/`libcublas`, `8` lanes `~736K` `TQ4` pool + DSpark in `22.83 GiB`; live HTTP+SSE **`57.9 tok/s` solo** / **`65.2 tok/s` @ `32K`** / **`93.4` agg `C=8`**; CUDA Graph step-time estimates **`77.5 tok/s` solo** & **`206.5` agg `C=8`**).
 > - **Leaned `Inkling 2 Small` (`Inkwell v2`, 326.8B / 18.85B active, 96.74 GB) on Apple Silicon Catalyst-Metal (`arm64` M3 Ultra, 256 GiB UMA):**
 >   [`docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md`](docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md)
 >   (`97/97` native MSL 3.1 kernels, zero Xcode/llama/ggml/MLX, `8 × 1M` lanes sharing a `4M` unified `TQ4` KV pool in `142.5 GiB` wired, `32.38 tok/s` `C=1`, `16.34/lane` `C=4`, **`10.54/lane` (`84.36` agg) `C=8`**, `80.6×` signed prefix-cache warmth).

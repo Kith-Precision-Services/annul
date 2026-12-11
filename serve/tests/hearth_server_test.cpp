@@ -595,19 +595,55 @@ void test_harmony_request_and_prompt(const TokenizerTable& tok) {
   assert(parsed.messages.size() == 6);
 
   const std::string rendered = render_hearth_harmony_prompt_text(parsed, "2026-12-09");
+  assert(rendered.find("You are ChatGPT, a large language model trained by OpenAI.\n\nBe concise.\n\nKnowledge cutoff: 2024-06") != std::string::npos);
   assert(rendered.find("Reasoning: high") != std::string::npos);
   assert(rendered.find("# Valid channels: analysis, commentary, final.") != std::string::npos);
-  assert(rendered.find("# Instructions\n\nBe concise.") != std::string::npos);
+  assert(rendered.find("# Instructions") == std::string::npos);  // leading role:system stays in system block, not developer
   assert(rendered.find("namespace functions {") != std::string::npos);
   assert(rendered.find("type get_weather = (_: {") != std::string::npos);
   assert(rendered.find("city: string,") != std::string::npos);
   assert(rendered.find("unit?: \"celsius\" | \"fahrenheit\",") != std::string::npos);
   assert(rendered.find("<|channel|>analysis<|message|>Need to call get_weather.<|end|>") != std::string::npos);
-  assert(rendered.find("<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>{\"city\":\"Seattle\"}<|call|>") != std::string::npos);
-  assert(rendered.find("<|start|>functions.get_weather<|channel|>commentary to=assistant<|message|>{\"temp_c\": 14}<|end|>") != std::string::npos);
+  assert(rendered.find("<|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\":\"Seattle\"}<|call|>") != std::string::npos);
+  assert(rendered.find("<|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>{\"temp_c\": 14}<|end|>") != std::string::npos);
   assert(rendered.find("<|channel|>final<|message|>It is 14C in Seattle.<|end|>") != std::string::npos);
   assert(rendered.size() >= std::string("<|start|>assistant").size());
   assert(rendered.compare(rendered.size() - 18, 18, "<|start|>assistant") == 0);
+
+  // Verify Public Harmony Template Extension:
+  // 1) Stock byte-identical when no leading system or model_identity override is given;
+  // 2) chat_template_kwargs.model_identity + separate leading system & developer blocks.
+  {
+    const auto stock_req = parse_hearth_chat_request(R"json({
+      "messages": [
+        {"role": "developer", "content": "Use metric units."},
+        {"role": "user", "content": "Hi"}
+      ]
+    })json");
+    assert(stock_req.ok);
+    const std::string stock_prompt = render_hearth_harmony_prompt_text(stock_req, "2026-12-09");
+    assert(stock_prompt.find("<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06") != std::string::npos);
+    assert(stock_prompt.find("<|start|>developer<|message|># Instructions\n\nUse metric units.<|end|>") != std::string::npos);
+
+    const auto ext_req = parse_hearth_chat_request(R"json({
+      "reasoning_effort": "low",
+      "chat_template_kwargs": {
+        "model_identity": "You are Hearth, an assistant.",
+        "reasoning_effort": "high"
+      },
+      "messages": [
+        {"role": "system", "content": "Core persona rule."},
+        {"role": "developer", "content": "Follow JSON output."},
+        {"role": "user", "content": "Go"}
+      ]
+    })json");
+    assert(ext_req.ok);
+    assert(ext_req.reasoning_effort == "low");  // top-level reasoning_effort takes precedence
+    assert(ext_req.model_identity == "You are Hearth, an assistant.");
+    const std::string ext_prompt = render_hearth_harmony_prompt_text(ext_req, "2026-12-09");
+    assert(ext_prompt.find("<|start|>system<|message|>You are Hearth, an assistant.\n\nCore persona rule.\n\nKnowledge cutoff: 2024-06") != std::string::npos);
+    assert(ext_prompt.find("<|start|>developer<|message|># Instructions\n\nFollow JSON output.<|end|>") != std::string::npos);
+  }
 
   // Verify token encoding prevents payload control-token injection!
   std::string err;

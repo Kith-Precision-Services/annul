@@ -2,8 +2,19 @@
 # NVIDIA RTX 3090 (`sm_86`, 24 GB GDDR6X) — Clean-Room Catalyst-CUDA + `TQ4` + DSpark Witness
 
 This document records verified silicon results for **Annul Catalyst-CUDA** running
-**Vellum Mix-a (`Vellum-v1-house-IQ2_M.gguf`, 10.01 GiB)** + **DSpark (`dspark-Inkling-2-Mini-Q8_0_Old.gguf`, 384 MiB)**
+**Inkling-2-Mini (`IQ2_M`, 10.01 GiB)** + **DSpark (`Q8_0`, 384 MiB)**
 on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
+
+> **Measured Live vs. Step-Time Estimate Summary (At a Glance)**
+> - **Measured Live End-to-End HTTP+SSE (`8` lanes, `~736K` `TQ4` pool in `22.83 / 23.56 GiB`, DSpark `dl=2`):**
+>   - Solo `C=1` short (`186` tok): **`57.9 tok/s`** live decode (`51.2 tok/s` wall incl. TTFT)
+>   - Solo `C=1` deep (`32,277`-tok needle, `chunk=1024`): **`65.2 tok/s`** live decode (`2,174 tok/s` prefill @ `chunk=1024`, `2,536 tok/s` @ `chunk=2048`)
+>   - Concurrent `C=4`: **`85.2 agg tok/s`** (`26.1 tok/s/lane`, `4/4` PASS)
+>   - Concurrent `C=8`: **`93.4 agg tok/s`** (`15.7 tok/s/lane`, `8/8` PASS)
+> - **Step-Time Estimates (CUDA Graph Replay, raw GPU step without HTTP/SSE/scheduler overhead):**
+>   - Solo `C=1 dl=0 (M=1)`: **`51.2 tok/s`** (`19.54 ms` measured GPU step, no DSpark)
+>   - Solo `C=1 dl=2 (M=3)`: **`77.5 tok/s`** estimate @ `~81%` DSpark accept (`95.2 tok/s` raw max @ `100%` accept; `31.50 ms` step)
+>   - Concurrent `C=8 dl=2 (M=24)`: **`206.5 agg tok/s`** estimate @ `~81%` accept (`254.0` raw max; `94.54 ms` step; `219.4` / `280.2` at `dl=3`)
 
 ## Architecture Highlights
 
@@ -38,7 +49,9 @@ on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
 
 ## Verified RTX 3090 Throughput (`TQ4`, `8` Lanes, `~736K` Pool, `n_batch=2048`)
 
-### Decode & DSpark Speculative Scaling (CUDA Graph Replay)
+### Step-Time Estimates: Decode & DSpark Speculative Scaling (CUDA Graph Replay)
+
+*Note: This table reports **step-time estimates** computed from measured CUDA Graph GPU step latencies (`6/6` main + `4/4` DSpark graph) at `~81%` typical DSpark acceptance (`raw max` = `100%` acceptance), excluding HTTP/SSE, tokenization, and host scheduling overhead. See the Live HTTP + OpenAI SSE table below for measured end-to-end serving throughput.*
 
 | Concurrency | Draft Limit (`dl`) | Main Step (ms) | DSpark Step (ms) | Total Step (ms) | Realistic tok/s/lane (~81% accept) | Realistic Aggregate tok/s | Raw Max Aggregate tok/s |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -56,7 +69,7 @@ on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
 | Prefill `2K .. 4K` (`M=2048` kernel profile) | **`664 ms`** | **`3,081 tok/s`** | — |
 | **Decode `M=1` at `131,072` (`128K`, `dl=0`)** | **`40.67 ms`** | **`24.6 tok/s`** (solo, before DSpark!) | **`22.83 / 23.56 GiB`** (`0.73 GiB` free) |
 
-### Live HTTP + OpenAI SSE End-to-End Witness (`8` Lanes, `TQ4`, DSpark `dl=2`, SWA-Safe `chunk=1024`)
+### Measured Live HTTP + OpenAI SSE End-to-End Witness (`8` Lanes, `TQ4`, DSpark `dl=2`, SWA-Safe `chunk=1024`)
 
 | Live Workload | Result | Wall / Latency | Live Throughput |
 |---|---|---:|---:|
