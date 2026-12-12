@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <list>
 #include <map>
@@ -78,6 +79,17 @@ struct NativeToolGrammarVocab {
   std::vector<std::uint8_t> is_turn_eog;   // True turn-ending EOG (NOT <|end|> or <|call|>)
   std::vector<std::uint8_t> is_control;    // Protocol control tokens (forbidden inside JSON strings)
   std::array<std::vector<std::uint32_t>, 256> tokens_by_first_byte;
+  // Pre-indexed acceleration tables built once at server startup:
+  //   - plain_json_string_words: bitset of non-control, non-EOG tokens whose piece
+  //     is valid complete UTF-8 with no '"', '\\', or byte < 0x20 (legal in O(1)
+  //     inside any unbounded JSON string body!).
+  //   - special_json_string_tokens: small complement (~5% of vocab) needing FSM check.
+  //   - pure_ws_tokens & tokens_by_first_non_ws_byte: lets JSON Lex::None skip
+  //     ~100K leading-space prose tokens and inspect only structural candidates!
+  std::vector<std::uint32_t> plain_json_string_words;
+  std::vector<std::uint32_t> special_json_string_tokens;
+  std::vector<std::uint32_t> pure_ws_tokens;
+  std::array<std::vector<std::uint32_t>, 256> tokens_by_first_non_ws_byte;
 
   // Harmony special token IDs (UINT32_MAX if absent).
   std::uint32_t harmony_start_id{UINT32_MAX};
@@ -189,10 +201,66 @@ struct NativeToolGrammarVocab {
       }
     }
 
+    auto is_plain_json_str = [](std::string_view s) noexcept -> bool {
+      if (s.empty()) return false;
+      std::size_t i = 0;
+      const std::size_t len = s.size();
+      while (i < len) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x20 || c == '"' || c == '\\') return false;
+        if (c < 0x80) {
+          ++i;
+          continue;
+        }
+        unsigned need = 0;
+        unsigned char min1 = 0x80, max1 = 0xbf;
+        if (c >= 0xc2 && c <= 0xdf) {
+          need = 1;
+        } else if (c >= 0xe0 && c <= 0xef) {
+          need = 2;
+          if (c == 0xe0) min1 = 0xa0;
+          if (c == 0xed) max1 = 0x9f;
+        } else if (c >= 0xf0 && c <= 0xf4) {
+          need = 3;
+          if (c == 0xf0) min1 = 0x90;
+          if (c == 0xf4) max1 = 0x8f;
+        } else {
+          return false;
+        }
+        if (i + need >= len) return false;
+        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        if (c1 < min1 || c1 > max1) return false;
+        for (unsigned k = 2; k <= need; ++k) {
+          const unsigned char ck = static_cast<unsigned char>(s[i + k]);
+          if (ck < 0x80 || ck > 0xbf) return false;
+        }
+        i += 1 + need;
+      }
+      return true;
+    };
+
+    v->plain_json_string_words.assign((n + 31) / 32, 0u);
     for (std::uint32_t id = 0; id < n_tok; ++id) {
       if (v->is_turn_eog[id]) continue;
       if (v->pieces[id] && !v->pieces[id]->empty()) {
-        v->tokens_by_first_byte[static_cast<unsigned char>((*v->pieces[id])[0])].push_back(id);
+        const std::string& p = *v->pieces[id];
+        v->tokens_by_first_byte[static_cast<unsigned char>(p[0])].push_back(id);
+        if (!v->is_control[id]) {
+          if (is_plain_json_str(p)) {
+            v->plain_json_string_words[id / 32] |= (1u << (id % 32));
+          } else {
+            v->special_json_string_tokens.push_back(id);
+          }
+          std::size_t pos = 0;
+          while (pos < p.size() && (p[pos] == ' ' || p[pos] == '\t' || p[pos] == '\n' || p[pos] == '\r')) {
+            ++pos;
+          }
+          if (pos == p.size()) {
+            v->pure_ws_tokens.push_back(id);
+          } else {
+            v->tokens_by_first_non_ws_byte[static_cast<unsigned char>(p[pos])].push_back(id);
+          }
+        }
       }
     }
     return v;
@@ -343,6 +411,15 @@ class HarmonyToolFsm {
 
   bool ended() const noexcept { return phase_ == Phase::Ended; }
   bool in_json_args() const noexcept { return phase_ == Phase::Args; }
+  bool is_unbounded_json_string_body() const noexcept {
+    return phase_ == Phase::Args && args_state_ && args_state_->is_unbounded_string_body();
+  }
+  bool is_json_lex_none() const noexcept {
+    return phase_ == Phase::Args && args_state_ && args_state_->is_lex_none();
+  }
+  bool may_accept_json_non_ws_byte(unsigned char c) const {
+    return phase_ == Phase::Args && args_state_ && args_state_->may_accept_first_non_ws_byte(c);
+  }
 
   // Zero-overhead fast check: true ONLY when this step must mask tokens.
   bool is_active() const noexcept {
@@ -452,7 +529,7 @@ class HarmonyToolFsm {
             return true;
           }
           if (t.name == buf_) {
-            if (phase_ == Phase::HeaderRecipName && c == '<') return true;
+            if (phase_ == Phase::HeaderRecipName && (c == '<' || c == ' ')) return true;
             if (phase_ == Phase::HeaderChanRecipName && (c == '<' || c == ' ')) return true;
           }
         }
@@ -741,25 +818,54 @@ class HarmonyToolFsm {
       }
 
       case Phase::HeaderRecipName: {
-        // Order A: matching offered tool name, terminated by "<|channel|>".
-        if (c == '<' || (!buf_.empty() && buf_.find('<') != std::string::npos)) {
-          const auto lt = buf_.find('<');
+        // Order A: matching offered tool name, terminated by "<|channel|>"
+        // (with optional space) or directly "<|constrain|>" / "<|message|>".
+        if (c == '<' || c == ' ' ||
+            (!buf_.empty() && (buf_.find('<') != std::string::npos || buf_.find(' ') != std::string::npos))) {
+          const auto sep = buf_.find_first_of("< ");
           const std::string_view name_part =
-              (lt == std::string::npos) ? std::string_view(buf_) : std::string_view(buf_).substr(0, lt);
+              (sep == std::string::npos) ? std::string_view(buf_) : std::string_view(buf_).substr(0, sep);
           const auto idx = exact_tool_index(name_part);
           if (!idx) return false;
-          std::string tag = (lt == std::string::npos) ? std::string() : buf_.substr(lt);
+          std::string tag = (sep == std::string::npos) ? std::string() : buf_.substr(sep);
           tag.push_back(c);
-          if (!is_prefix("<|channel|>", tag)) return false;
-          if (tag == "<|channel|>") {
-            selected_tool_ = *idx;
-            buf_.clear();
-            phase_ = Phase::HeaderPostNameChannel;
-            expect_pos_ = 0;
+          if (tag == " ") {
+            buf_.push_back(c);
             return true;
           }
-          buf_.push_back(c);
-          return true;
+          std::string_view tview = tag;
+          if (!tview.empty() && tview.front() == ' ') tview.remove_prefix(1);
+          if (is_prefix("<|channel|>", tview)) {
+            if (tview == "<|channel|>") {
+              selected_tool_ = *idx;
+              buf_.clear();
+              phase_ = Phase::HeaderPostNameChannel;
+              expect_pos_ = 0;
+              return true;
+            }
+            buf_.push_back(c);
+            return true;
+          }
+          if (is_prefix("<|constrain|>", tview)) {
+            if (tview == "<|constrain|>") {
+              selected_tool_ = *idx;
+              buf_.clear();
+              phase_ = Phase::HeaderConstrain;
+              return true;
+            }
+            buf_.push_back(c);
+            return true;
+          }
+          if (is_prefix("<|message|>", tview)) {
+            if (tview == "<|message|>") {
+              selected_tool_ = *idx;
+              enter_args();
+              return true;
+            }
+            buf_.push_back(c);
+            return true;
+          }
+          return false;
         }
         buf_.push_back(c);
         return has_tool_prefix(buf_);
@@ -889,6 +995,15 @@ class InklingToolFsm {
            phase_ == Phase::Comma || phase_ == Phase::ArgsKey ||
            phase_ == Phase::ArgsColon || phase_ == Phase::Args ||
            phase_ == Phase::OuterClose;
+  }
+  bool is_unbounded_json_string_body() const noexcept {
+    return phase_ == Phase::Args && args_state_ && args_state_->is_unbounded_string_body();
+  }
+  bool is_json_lex_none() const noexcept {
+    return phase_ == Phase::Args && args_state_ && args_state_->is_lex_none();
+  }
+  bool may_accept_json_non_ws_byte(unsigned char c) const {
+    return phase_ == Phase::Args && args_state_ && args_state_->may_accept_first_non_ws_byte(c);
   }
 
   bool is_active() const noexcept {
@@ -1313,16 +1428,38 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
 
   std::size_t vocabulary_size() const override { return vocab_->size(); }
 
+  bool is_released() const override { return released_; }
+  const char* release_reason() const override { return release_reason_; }
+  void release(const char* reason) override {
+    if (released_) return;
+    released_ = true;
+    release_reason_ = (reason && *reason) ? reason : "unknown";
+    std::fprintf(stderr,
+                 "annul: [tool-grammar] safety-net release reason=%s\n",
+                 release_reason_);
+  }
+
   bool is_active() const override {
+    if (released_) return false;
     return harmony_ ? harmony_->is_active() : inkling_->is_active();
+  }
+
+  bool is_fast_body_phase() const override {
+    if (released_) return true;
+    return harmony_ ? harmony_->is_fast_body_phase() : inkling_->is_fast_body_phase();
   }
 
   bool is_token_allowed(std::uint32_t id) const override {
     if (id >= vocab_->size()) return false;
+    if (released_) return true;
     if (harmony_) {
       if (harmony_->ended()) return false;
       if (harmony_->is_fast_body_phase()) {
         return harmony_->is_token_allowed_fast(id, *vocab_);
+      }
+      if (harmony_->is_unbounded_json_string_body() &&
+          (vocab_->plain_json_string_words[id / 32] & (1u << (id % 32))) != 0u) {
+        return true;
       }
       if (vocab_->is_turn_eog[id]) return harmony_->accepts_turn_eog();
       const bool is_ctrl = vocab_->is_control[id] != 0u;
@@ -1333,6 +1470,10 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
     if (inkling_->ended()) return false;
     if (inkling_->is_fast_body_phase()) {
       return inkling_->is_token_allowed_fast(id, *vocab_);
+    }
+    if (inkling_->is_unbounded_json_string_body() &&
+        (vocab_->plain_json_string_words[id / 32] & (1u << (id % 32))) != 0u) {
+      return true;
     }
     if (vocab_->is_turn_eog[id]) return inkling_->accepts_turn_eog();
     const bool is_ctrl = vocab_->is_control[id] != 0u;
@@ -1345,6 +1486,13 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
     const std::size_t n = vocab_->size();
     const std::size_t n_words = (n + 31) / 32;
     std::vector<std::uint32_t> out(n_words, 0u);
+
+    if (released_) {
+      std::fill(out.begin(), out.end(), 0xFFFFFFFFu);
+      const std::size_t rem = n % 32;
+      if (rem != 0) out.back() = (1u << rem) - 1u;
+      return out;
+    }
 
     const bool ended = harmony_ ? harmony_->ended() : inkling_->ended();
     if (ended) return out;
@@ -1373,34 +1521,71 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
       }
     }
 
-    const bool accept_eog = harmony_ ? harmony_->accepts_turn_eog() : inkling_->accepts_turn_eog();
-    if (accept_eog) {
-      for (std::uint32_t id = 0; id < n; ++id) {
-        if (vocab_->is_turn_eog[id]) out[id / 32] |= (1u << (id % 32));
-      }
-    }
+    const bool unbounded_str = harmony_ ? harmony_->is_unbounded_json_string_body()
+                                        : inkling_->is_unbounded_json_string_body();
+    const bool json_lex_none = harmony_ ? harmony_->is_json_lex_none()
+                                        : inkling_->is_json_lex_none();
 
-    const bool in_json = harmony_ ? harmony_->in_json_args() : inkling_->in_json_args();
-    for (unsigned b = 0; b < 256u; ++b) {
-      const bool may = harmony_
-                           ? harmony_->may_accept_first_byte(static_cast<unsigned char>(b))
-                           : inkling_->may_accept_first_byte(static_cast<unsigned char>(b));
-      if (!may) continue;
-      for (const std::uint32_t id : vocab_->tokens_by_first_byte[b]) {
-        const bool is_ctrl = vocab_->is_control[id] != 0u;
-        if (in_json && is_ctrl) continue;
+    if (unbounded_str) {
+      // O(1) memcpy of ~95% plain UTF-8 JSON string tokens; only test the small
+      // complement containing '"', '\\', control bytes, or partial UTF-8!
+      out = vocab_->plain_json_string_words;
+      for (const std::uint32_t id : vocab_->special_json_string_tokens) {
         const auto& p = vocab_->pieces[id];
         if (!p) continue;
-        const bool ok = harmony_ ? harmony_->can_advance(*p, is_ctrl)
-                                 : inkling_->can_advance(*p, is_ctrl);
+        const bool ok = harmony_ ? harmony_->can_advance(*p, false)
+                                 : inkling_->can_advance(*p, false);
         if (ok) out[id / 32] |= (1u << (id % 32));
+      }
+    } else if (json_lex_none) {
+      // Between JSON tokens: test ~60 pure-whitespace tokens plus only tokens
+      // whose FIRST NON-WHITESPACE BYTE is structurally legal (skips ~100K prose words!).
+      for (const std::uint32_t id : vocab_->pure_ws_tokens) {
+        out[id / 32] |= (1u << (id % 32));
+      }
+      for (unsigned b = 0; b < 256u; ++b) {
+        const bool may = harmony_
+                             ? harmony_->may_accept_json_non_ws_byte(static_cast<unsigned char>(b))
+                             : inkling_->may_accept_json_non_ws_byte(static_cast<unsigned char>(b));
+        if (!may) continue;
+        for (const std::uint32_t id : vocab_->tokens_by_first_non_ws_byte[b]) {
+          const auto& p = vocab_->pieces[id];
+          if (!p) continue;
+          const bool ok = harmony_ ? harmony_->can_advance(*p, false)
+                                   : inkling_->can_advance(*p, false);
+          if (ok) out[id / 32] |= (1u << (id % 32));
+        }
+      }
+    } else {
+      const bool accept_eog = harmony_ ? harmony_->accepts_turn_eog() : inkling_->accepts_turn_eog();
+      if (accept_eog) {
+        for (std::uint32_t id = 0; id < n; ++id) {
+          if (vocab_->is_turn_eog[id]) out[id / 32] |= (1u << (id % 32));
+        }
+      }
+
+      const bool in_json = harmony_ ? harmony_->in_json_args() : inkling_->in_json_args();
+      for (unsigned b = 0; b < 256u; ++b) {
+        const bool may = harmony_
+                             ? harmony_->may_accept_first_byte(static_cast<unsigned char>(b))
+                             : inkling_->may_accept_first_byte(static_cast<unsigned char>(b));
+        if (!may) continue;
+        for (const std::uint32_t id : vocab_->tokens_by_first_byte[b]) {
+          const bool is_ctrl = vocab_->is_control[id] != 0u;
+          if (in_json && is_ctrl) continue;
+          const auto& p = vocab_->pieces[id];
+          if (!p) continue;
+          const bool ok = harmony_ ? harmony_->can_advance(*p, is_ctrl)
+                                   : inkling_->can_advance(*p, is_ctrl);
+          if (ok) out[id / 32] |= (1u << (id % 32));
+        }
       }
     }
 
     if (!ckey.empty()) {
       std::lock_guard<std::mutex> lock(compiled_->memo->mu);
       ++compiled_->memo->builds;
-      if (compiled_->memo->masks.size() < 256) {
+      if (compiled_->memo->masks.size() < 1024) {
         compiled_->memo->masks.emplace(ckey, out);
       }
     }
@@ -1408,14 +1593,22 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
   }
 
   bool accept_token(std::uint32_t id) override {
-    if (harmony_) return harmony_->advance_token(id, *vocab_);
-    return inkling_->advance_token(id, *vocab_);
+    if (released_) return true;
+    const bool ok = harmony_ ? harmony_->advance_token(id, *vocab_)
+                             : inkling_->advance_token(id, *vocab_);
+    if (!ok) {
+      release("accept_mismatch");
+      return true;
+    }
+    return true;
   }
 
   std::unique_ptr<NativeToolConstraint> clone_probe() const override {
     auto copy = std::make_unique<NativeToolGrammarOwner>(vocab_, compiled_);
     copy->harmony_ = harmony_;
     copy->inkling_ = inkling_;
+    copy->released_ = released_;
+    copy->release_reason_ = release_reason_;
     return copy;
   }
 
@@ -1430,13 +1623,14 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
   // tokens are never sent to GPU batch verification.
   std::size_t filter_draft_prefix(const std::vector<std::int32_t>& draft) const {
     if (draft.empty()) return 0;
+    if (released_) return draft.size();
     auto probe = clone_probe();
     std::size_t keep = 0;
     for (const std::int32_t tok : draft) {
       if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_->size()) break;
       const auto id = static_cast<std::uint32_t>(tok);
       if (probe->is_active() && !probe->is_token_allowed(id)) break;
-      if (!probe->accept_token(id)) break;
+      if (!probe->accept_token(id) || probe->is_released()) break;
       ++keep;
     }
     return keep;
@@ -1447,6 +1641,8 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
   std::shared_ptr<const NativeCompiledToolSet> compiled_;
   std::optional<HarmonyToolFsm> harmony_;
   std::optional<InklingToolFsm> inkling_;
+  bool released_{false};
+  const char* release_reason_{""};
   mutable std::atomic<std::uint64_t> mask_fires_{0};
 };
 

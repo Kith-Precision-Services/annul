@@ -275,8 +275,10 @@ class NativeVellumSampler {
     if (token_id >= vocab_size_) return false;
     if (!apply_constraints) return true;
     reasoning_.accept(token_id);
-    if (constraint_) {
-      return constraint_->accept_token(token_id);
+    if (constraint_ && !constraint_->is_released()) {
+      if (!constraint_->accept_token(token_id)) {
+        constraint_->release("accept_mismatch");
+      }
     }
     return true;
   }
@@ -603,10 +605,10 @@ class NativeVellumSampler {
     collect_above_cutoff_noforbid(logits, begin, end, cutoff);
   }
 
-  void find_max(const float* logits,
-                const std::vector<std::uint32_t>* mask_words,
-                std::optional<std::uint32_t> forbidden, float* max_logit,
-                std::uint32_t* max_id) const {
+  bool try_find_max(const float* logits,
+                    const std::vector<std::uint32_t>* mask_words,
+                    std::optional<std::uint32_t> forbidden, float* max_logit,
+                    std::uint32_t* max_id) const {
     float best = -std::numeric_limits<float>::infinity();
     std::uint32_t best_id = 0;
     bool found = false;
@@ -641,11 +643,19 @@ class NativeVellumSampler {
       }
     }
 
-    if (!found) {
-      throw std::runtime_error("no finite legal token available for sampling");
-    }
+    if (!found) return false;
     *max_logit = best;
     *max_id = best_id;
+    return true;
+  }
+
+  void find_max(const float* logits,
+                const std::vector<std::uint32_t>* mask_words,
+                std::optional<std::uint32_t> forbidden, float* max_logit,
+                std::uint32_t* max_id) const {
+    if (!try_find_max(logits, mask_words, forbidden, max_logit, max_id)) {
+      throw std::runtime_error("no finite legal token available for sampling");
+    }
   }
 
   std::uint32_t select_greedy(const float* logits,
@@ -752,7 +762,18 @@ class NativeVellumSampler {
     }
     constraint_->record_mask_fire();
     const auto mask_words = constraint_->allowed_words();
-    return select_greedy(logits, &mask_words, forbidden);
+    float g_max = 0.0f;
+    std::uint32_t g_id = 0;
+    if (!try_find_max(logits, &mask_words, forbidden, &g_max, &g_id)) {
+      // Hard dead-end safety net: release grammar and continue unconstrained.
+      constraint_->release("zero_legal_tokens_greedy");
+      compact_.clear();
+      compact_.push_back(Candidate{u_id, u_max, 1.0});
+      return u_id;
+    }
+    compact_.clear();
+    compact_.push_back(Candidate{g_id, g_max, 1.0});
+    return g_id;
   }
 
   void prepare_target_distribution(const float* logits, bool use_grammar,
@@ -762,64 +783,85 @@ class NativeVellumSampler {
       return;
     }
     if (params_.grammar_first) {
-      // Exact lazy grammar-first min-p: avoid building a 200K-token grammar bitmask
-      // whenever at least one grammar-legal token lies above the unconstrained min-p
-      // cutoff. Mathematically bit-exact identical to full-mask build_distribution().
-      if (params_.min_p > 0.0f) {
-        float u_max = 0.0f;
-        std::uint32_t u_id = 0;
-        find_max(logits, nullptr, forbidden, &u_max, &u_id);
-        const float scale =
-            params_.min_p_before_temp ? 1.0f : params_.temperature;
-        const float tau0 = (params_.min_p >= 1.0f)
-                               ? u_max
-                               : (u_max + scale * std::log(params_.min_p));
+      // Exact lazy grammar-first path for ALL temp > 0 (both min_p > 0 and min_p == 0!):
+      //   - Fast-body phases (thinking / prose) ALWAYS filter O(1) without bitmask scans.
+      //   - Structural/Args phases filter compact_ directly whenever the unconstrained
+      //     candidate band is compact (<= 4096 tokens), avoiding any 200K mask build.
+      //   - Otherwise falls back to the cached allowed_words() bitset, with a hard
+      //     dead-end safety net that releases the constraint if 0 legal tokens exist.
+      float u_max = 0.0f;
+      std::uint32_t u_id = 0;
+      find_max(logits, nullptr, forbidden, &u_max, &u_id);
+
+      const bool fast_body = constraint_->is_fast_body_phase();
+      const bool use_min_p = params_.min_p > 0.0f;
+      const float scale =
+          params_.min_p_before_temp ? 1.0f : params_.temperature;
+      const float margin =
+          (params_.top_p > 0.0f && params_.top_p < 0.9999f) ? 24.0f : 28.0f;
+
+      const bool has_cutoff = use_min_p || (params_.top_k <= 0);
+      bool mask_fire_recorded = false;
+      if (has_cutoff || fast_body) {
+        float tau0 = -std::numeric_limits<float>::infinity();
+        if (use_min_p) {
+          tau0 = (params_.min_p >= 1.0f)
+                     ? u_max
+                     : (u_max + scale * std::log(params_.min_p));
+        } else if (params_.top_k <= 0) {
+          tau0 = u_max - margin * params_.temperature;
+        }
         compact_.clear();
         collect_above_cutoff_range(logits, 0, vocab_size_, tau0, forbidden);
 
-        std::size_t kept = 0;
-        const std::size_t raw_candidates = compact_.size();
-        float legal_max = -std::numeric_limits<float>::infinity();
-        std::uint32_t legal_max_id = 0;
-        for (std::size_t i = 0; i < compact_.size(); ++i) {
-          const auto c = compact_[i];
-          if (constraint_->is_token_allowed(c.token)) {
-            compact_[kept++] = c;
-            if (kept == 1 || c.logit > legal_max ||
-                (c.logit == legal_max && c.token < legal_max_id)) {
-              legal_max = c.logit;
-              legal_max_id = c.token;
+        if (fast_body || compact_.size() <= 4096) {
+          const bool u_allowed = constraint_->is_token_allowed(u_id);
+          if (!u_allowed) {
+            constraint_->record_mask_fire();
+            mask_fire_recorded = true;
+          }
+          std::size_t kept = 0;
+          float legal_max = -std::numeric_limits<float>::infinity();
+          std::uint32_t legal_max_id = 0;
+          for (std::size_t i = 0; i < compact_.size(); ++i) {
+            const auto c = compact_[i];
+            if (constraint_->is_token_allowed(c.token)) {
+              compact_[kept++] = c;
+              if (kept == 1 || c.logit > legal_max ||
+                  (c.logit == legal_max && c.token < legal_max_id)) {
+                legal_max = c.logit;
+                legal_max_id = c.token;
+              }
             }
           }
-        }
-        if (kept < raw_candidates) {
-          constraint_->record_mask_fire();
-        }
-        compact_.resize(kept);
-        if (kept > 0) {
-          const float tau_legal =
-              (params_.min_p >= 1.0f)
-                  ? legal_max
-                  : (legal_max + scale * std::log(params_.min_p));
-          if (tau_legal < tau0) {
-            collect_band_legal_range(logits, 0, vocab_size_, tau_legal, tau0,
-                                     forbidden);
+          compact_.resize(kept);
+          if (kept > 0) {
+            if (has_cutoff) {
+              const float tau_legal = use_min_p
+                  ? ((params_.min_p >= 1.0f)
+                         ? legal_max
+                         : (legal_max + scale * std::log(params_.min_p)))
+                  : (legal_max - margin * params_.temperature);
+              if (tau_legal < tau0) {
+                collect_band_legal_range(logits, 0, vocab_size_, tau_legal, tau0,
+                                         forbidden);
+              }
+            }
+            finalize_compact_distribution(legal_max, legal_max_id);
+            return;
           }
-          finalize_compact_distribution(legal_max, legal_max_id);
-          return;
         }
       }
-      // Check whether unconstrained argmax is illegal to accurately count mask fires.
-      {
-        float u_max = 0.0f;
-        std::uint32_t u_id = 0;
-        find_max(logits, nullptr, forbidden, &u_max, &u_id);
-        if (!constraint_->is_token_allowed(u_id)) {
-          constraint_->record_mask_fire();
-        }
+
+      if (!mask_fire_recorded && !constraint_->is_token_allowed(u_id)) {
+        constraint_->record_mask_fire();
       }
       const auto mask_words = constraint_->allowed_words();
-      build_distribution(logits, &mask_words, forbidden);
+      if (!try_build_distribution(logits, &mask_words, forbidden)) {
+        // Hard dead-end safety net: release grammar and continue unconstrained.
+        constraint_->release("zero_legal_tokens");
+        build_distribution(logits, nullptr, forbidden);
+      }
       return;
     }
 
@@ -843,7 +885,10 @@ class NativeVellumSampler {
       for (auto& c : compact_) c.prob *= inv;
     } else {
       const auto mask_words = constraint_->allowed_words();
-      build_distribution(logits, &mask_words, forbidden);
+      if (!try_build_distribution(logits, &mask_words, forbidden)) {
+        constraint_->release("zero_legal_tokens");
+        build_distribution(logits, nullptr, forbidden);
+      }
     }
   }
 
@@ -858,9 +903,11 @@ class NativeVellumSampler {
       return a.token < b.token;
     };
 
+    const bool need_top_p = (params_.top_p > 0.0f && params_.top_p < 1.0f && compact_.size() > 1);
+    const bool need_top_k = (params_.top_k > 0 && static_cast<std::size_t>(params_.top_k) < compact_.size());
+
     // Apply top_k truncation before full sort when candidate set is larger than k.
-    if (params_.top_k > 0 &&
-        static_cast<std::size_t>(params_.top_k) < compact_.size()) {
+    if (need_top_k) {
       const std::size_t k = static_cast<std::size_t>(params_.top_k);
       std::nth_element(compact_.begin(),
                        compact_.begin() + static_cast<std::ptrdiff_t>(k),
@@ -868,11 +915,15 @@ class NativeVellumSampler {
       compact_.resize(k);
     }
 
-    std::sort(compact_.begin(), compact_.end(), desc);
+    // Skip expensive O(V log V) full sort when top_p == 1.0 and candidate set is large
+    // (small sets <= 1024 stay sorted for deterministic tests & introspection).
+    if (need_top_p || need_top_k || compact_.size() <= 1024) {
+      std::sort(compact_.begin(), compact_.end(), desc);
+    }
 
     // Numerically stable softmax with temperature scaling.
     const double inv_temp = 1.0 / static_cast<double>(params_.temperature);
-    const double top_logit = static_cast<double>(compact_.front().logit);
+    const double top_logit = static_cast<double>(max_logit);
     double sum = 0.0;
     for (auto& c : compact_) {
       c.prob = std::exp((static_cast<double>(c.logit) - top_logit) * inv_temp);
@@ -882,7 +933,7 @@ class NativeVellumSampler {
     for (auto& c : compact_) c.prob *= inv_sum;
 
     // Apply top_p nucleus truncation (always preserving at least 1 candidate).
-    if (params_.top_p > 0.0f && params_.top_p < 1.0f && compact_.size() > 1) {
+    if (need_top_p) {
       double cum = 0.0;
       std::size_t keep = compact_.size();
       for (std::size_t i = 0; i < compact_.size(); ++i) {
@@ -904,12 +955,14 @@ class NativeVellumSampler {
     }
   }
 
-  void build_distribution(const float* logits,
-                          const std::vector<std::uint32_t>* mask_words,
-                          std::optional<std::uint32_t> forbidden) {
+  bool try_build_distribution(const float* logits,
+                              const std::vector<std::uint32_t>* mask_words,
+                              std::optional<std::uint32_t> forbidden) {
     float max_logit = 0.0f;
     std::uint32_t max_id = 0;
-    find_max(logits, mask_words, forbidden, &max_logit, &max_id);
+    if (!try_find_max(logits, mask_words, forbidden, &max_logit, &max_id)) {
+      return false;
+    }
 
     compact_.clear();
     const bool use_min_p = params_.min_p > 0.0f;
@@ -927,10 +980,9 @@ class NativeVellumSampler {
       }
     } else if (params_.top_k <= 0 && params_.temperature > 0.0f) {
       // Prune negligible-mass tail before sorting/exp over 200K vocab:
-      // exp(-32) * 200K ~= 2.5e-9 << 1e-4 (guaranteed below top_p < 0.9999);
-      // exp(-44) * 200K ~= 1.5e-14 (below double precision for top_p == 1.0).
+      // exp(-24) ~= 3.8e-11; exp(-28) * 200K ~= 1.4e-7.
       const float margin =
-          (params_.top_p > 0.0f && params_.top_p < 0.9999f) ? 32.0f : 44.0f;
+          (params_.top_p > 0.0f && params_.top_p < 0.9999f) ? 24.0f : 28.0f;
       cutoff = max_logit - margin * params_.temperature;
     }
 
@@ -963,6 +1015,15 @@ class NativeVellumSampler {
     }
 
     finalize_compact_distribution(max_logit, max_id);
+    return true;
+  }
+
+  void build_distribution(const float* logits,
+                          const std::vector<std::uint32_t>* mask_words,
+                          std::optional<std::uint32_t> forbidden) {
+    if (!try_build_distribution(logits, mask_words, forbidden)) {
+      throw std::runtime_error("no finite legal token available for sampling");
+    }
   }
 
   std::uint32_t draw_from_compact(double u) const {

@@ -28,6 +28,18 @@ class NativeToolConstraint {
   // Exact per-token legality test for the current state (O(1) on fast paths).
   virtual bool is_token_allowed(std::uint32_t id) const = 0;
 
+  // True when the constraint is in an unconstrained body phase (e.g. Harmony
+  // analysis/final or Inkling thinking/dormant) where only 1-3 control/EOG IDs
+  // are forbidden and is_token_allowed() is O(1) without bitmask scans.
+  virtual bool is_fast_body_phase() const { return false; }
+
+  // Hard dead-end safety net: if a constraint mask ever yields zero finite
+  // legal tokens or encounters an unexpected transition, release the constraint
+  // for the rest of the call so generation continues unconstrained cleanly.
+  virtual bool is_released() const { return false; }
+  virtual const char* release_reason() const { return ""; }
+  virtual void release(const char* /*reason*/) {}
+
   // Packed 32-bit bitset of legal token IDs (bit id%32 of word id/32).
   // Only called when the model's unconstrained top candidates are illegal.
   virtual std::vector<std::uint32_t> allowed_words() const = 0;

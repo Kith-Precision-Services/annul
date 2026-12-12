@@ -1601,12 +1601,17 @@ class HearthServer {
 
     if (s.tool_constraint) {
       const uint64_t fires = s.tool_constraint->mask_fire_count();
+      const bool released = s.tool_constraint->is_released();
       if (fires > 0) {
         total_tool_grammar_mask_fires_.fetch_add(fires, std::memory_order_relaxed);
+      }
+      if (fires > 0 || released) {
         std::fprintf(stderr,
-                     "annul_hearth_serve: [tool-grammar] req=%llu mask_fires=%llu\n",
+                     "annul_hearth_serve: [tool-grammar] req=%llu mask_fires=%llu released=%d reason=%s\n",
                      static_cast<unsigned long long>(task->request_id),
-                     static_cast<unsigned long long>(fires));
+                     static_cast<unsigned long long>(fires),
+                     released ? 1 : 0,
+                     released ? s.tool_constraint->release_reason() : "none");
       }
     }
 
@@ -1960,18 +1965,24 @@ class HearthServer {
 
         std::string finish_reason;
         bool finished = false;
-        const auto summary = drafter_.verify_span(
-            *s.sampler,
-            slot_logits,
-            vocab_size,
-            span.first_pos,
-            s.draft_buf,
-            [&](int32_t tok) {
-              const bool cont = on_generated_token(s, tok, finish_reason);
-              if (!cont) finished = true;
-              return cont;
-            },
-            slot_argmax);
+        HearthDraftVerifySummary summary;
+        try {
+          summary = drafter_.verify_span(
+              *s.sampler,
+              slot_logits,
+              vocab_size,
+              span.first_pos,
+              s.draft_buf,
+              [&](int32_t tok) {
+                const bool cont = on_generated_token(s, tok, finish_reason);
+                if (!cont) finished = true;
+                return cont;
+              },
+              slot_argmax);
+        } catch (const std::exception& ex) {
+          abort_slot(s, 500, std::string("decode sampler exception: ") + ex.what(), false);
+          continue;
+        }
 
         s.draft_proposed += static_cast<uint64_t>(summary.n_draft_proposed);
         s.draft_accepted += static_cast<uint64_t>(summary.n_draft_accepted);
@@ -2040,13 +2051,19 @@ class HearthServer {
 
         if (span.emit_last_logit) {
           s.t_prefill_done = std::chrono::steady_clock::now();
-          const uint32_t first_tok =
-              (last_argmax_id >= 0 && s.sampler->params().temperature <= 0.0f &&
-               !s.sampler->reasoning_fsm().enabled() &&
-               s.sampler->is_token_allowed_by_constraint(static_cast<uint32_t>(last_argmax_id)))
-                  ? static_cast<uint32_t>(last_argmax_id)
-                  : s.sampler->sample_logits(last_logit_ptr, static_cast<std::size_t>(vocab_size));
-          (void)s.sampler->accept(first_tok, /*apply_constraints=*/true);
+          uint32_t first_tok = 0;
+          try {
+            first_tok =
+                (last_argmax_id >= 0 && s.sampler->params().temperature <= 0.0f &&
+                 !s.sampler->reasoning_fsm().enabled() &&
+                 s.sampler->is_token_allowed_by_constraint(static_cast<uint32_t>(last_argmax_id)))
+                    ? static_cast<uint32_t>(last_argmax_id)
+                    : s.sampler->sample_logits(last_logit_ptr, static_cast<std::size_t>(vocab_size));
+            (void)s.sampler->accept(first_tok, /*apply_constraints=*/true);
+          } catch (const std::exception& ex) {
+            abort_slot(s, 500, std::string("prefill sampler exception: ") + ex.what(), false);
+            continue;
+          }
 
           std::string finish_reason;
           const bool keep_going = on_generated_token(s, static_cast<int32_t>(first_tok), finish_reason);

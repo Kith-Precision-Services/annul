@@ -196,7 +196,7 @@ void test_harmony_required_card_asks() {
   assert(!owner.is_token_allowed(m.id["123"]));     // asks must be array!
   assert(owner.is_token_allowed(m.id["["]));
   assert(sampler.accept(m.id["["]));
-  assert(!owner.is_token_allowed(m.id["]"]));       // minItems: 1!
+  assert(owner.is_token_allowed(m.id["]"]));        // minItems relaxed ("less is more")
   assert(sampler.accept(m.id["\""]));
   assert(sampler.accept(m.id["fix bug"]));
   assert(sampler.accept(m.id["\""]));
@@ -450,6 +450,285 @@ void test_inkling_unified_organ_all_modes() {
   std::cout << "[PASS] test_inkling_unified_organ_all_modes\n";
 }
 
+void test_real_card_asks_write_plan_and_safety_net() {
+  MiniTok m = make_harmony_tok();
+  const char* extra_pieces[] = {
+      "\"n\"", "\"file\"", "\"verdict\"", "\"line\"", "\"steps\"", "\"id\"",
+      "\"title\"", "\"action\"", "\"hand\"", "\"deps\"", "\"why\"",
+      "0", "1", "2", "5", "6",
+      "\"src/loop.ts\"", "\"src/cli.ts\"", "\"bogus.ts\"",
+      "\"met\"", "\"unmet\"", "\"unsure\"", "\"bad\"",
+      "\"write_plan\"", "write_plan", " to=functions.write_plan",
+      "\"apply_edits\"", "\"write_file\"", "\"invented_hand\"",
+      "\"export const askJson\"", "\"add helper\"", "\"needed\"",
+  };
+  for (const char* p : extra_pieces) m.add(p);
+  m.finalize();
+
+  auto vocab = NativeToolGrammarVocab::build(m.table, ToolGrammarFamily::Harmony);
+  NativeToolGrammarCache cache;
+
+  // 1. Real numbered card_asks schema: honors n >= 1 (blocks 0 and 6!),
+  //    holds file/verdict enums, relaxes minItems/pattern/format cleanly.
+  {
+    ToolGrammarSpec card_asks;
+    card_asks.name = "card_asks";
+    card_asks.schema_json = R"({
+      "type": "object",
+      "properties": {
+        "asks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "n": {"type": "integer", "minimum": 1, "maximum": 5},
+              "ask": {"type": "string", "minLength": 1, "pattern": "^.+$"},
+              "file": {"type": "string", "enum": ["src/loop.ts", "src/cli.ts"]},
+              "verdict": {"type": "string", "enum": ["met", "unmet", "unsure"]},
+              "line": {"type": "string", "format": "code"}
+            },
+            "required": ["n", "file", "verdict", "line"]
+          }
+        }
+      },
+      "required": ["asks"]
+    })";
+    auto compiled = cache.get_or_compile(
+        ToolGrammarFamily::Harmony, ToolChoicePolicy::Required, "", {card_asks});
+    NativeToolGrammarOwner owner(vocab, compiled);
+
+    assert(owner.accept_token(m.id[" to=functions.card_asks"]));
+    assert(owner.accept_token(m.id["<|channel|>"]));
+    assert(owner.accept_token(m.id["commentary"]));
+    assert(owner.accept_token(m.id[" json"]));
+    assert(owner.accept_token(m.id["<|message|>"]));
+    assert(owner.accept_token(m.id["{"]));
+    assert(owner.accept_token(m.id["\"asks\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(owner.accept_token(m.id["["]));
+    assert(owner.accept_token(m.id["{"]));
+    assert(owner.accept_token(m.id["\"n\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(!owner.is_token_allowed(m.id["0"]));  // minimum: 1 blocks 0!
+    assert(!owner.is_token_allowed(m.id["6"]));  // maximum: 5 blocks 6!
+    assert(owner.is_token_allowed(m.id["1"]));
+    assert(owner.is_token_allowed(m.id["5"]));
+    assert(owner.accept_token(m.id["1"]));
+    assert(owner.accept_token(m.id[","]));
+    assert(owner.accept_token(m.id["\"file\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(!owner.is_token_allowed(m.id["\"bogus.ts\""]));
+    assert(owner.is_token_allowed(m.id["\"src/loop.ts\""]));
+    assert(owner.accept_token(m.id["\"src/loop.ts\""]));
+    assert(owner.accept_token(m.id[","]));
+    assert(owner.accept_token(m.id["\"verdict\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(!owner.is_token_allowed(m.id["\"bad\""]));
+    assert(owner.is_token_allowed(m.id["\"met\""]));
+    assert(owner.accept_token(m.id["\"met\""]));
+    assert(owner.accept_token(m.id[","]));
+    assert(owner.accept_token(m.id["\"line\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(owner.accept_token(m.id["\"export const askJson\""]));
+    assert(owner.accept_token(m.id["}"]));
+    assert(owner.accept_token(m.id["]"]));
+    assert(owner.accept_token(m.id["}"]));
+    assert(owner.accept_token(m.id["<|call|>"]));
+    assert(!owner.is_released());
+  }
+
+  // 1b. Numbered + handed card_asks variant (n optional, required: file/verdict/line)
+  //     and unnumbered card_asks variant (required: ask/file/verdict/line).
+  {
+    ToolGrammarSpec handed;
+    handed.name = "card_asks";
+    handed.schema_json = R"({
+      "type": "object",
+      "properties": {
+        "asks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "n": {"type": "integer", "minimum": 1, "maximum": 5},
+              "ask": {"type": "string"},
+              "file": {"type": "string", "enum": ["src/loop.ts", "src/cli.ts"]},
+              "verdict": {"type": "string", "enum": ["met", "unmet", "unsure"]},
+              "line": {"type": "string"}
+            },
+            "required": ["file", "verdict", "line"]
+          }
+        }
+      },
+      "required": ["asks"]
+    })";
+    auto compiled = cache.get_or_compile(
+        ToolGrammarFamily::Harmony, ToolChoicePolicy::Required, "", {handed});
+    NativeToolGrammarOwner owner(vocab, compiled);
+    assert(owner.accept_token(m.id[" to=functions.card_asks"]));
+    assert(owner.accept_token(m.id["<|channel|>"]));
+    assert(owner.accept_token(m.id["commentary"]));
+    assert(owner.accept_token(m.id["<|message|>"]));
+    assert(owner.accept_token(m.id["{"]));
+    assert(owner.accept_token(m.id["\"asks\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(owner.accept_token(m.id["["]));
+    assert(owner.accept_token(m.id["{"]));
+    assert(owner.accept_token(m.id["\"file\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(owner.accept_token(m.id["\"src/cli.ts\""]));
+    assert(owner.accept_token(m.id[","]));
+    assert(owner.accept_token(m.id["\"verdict\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(owner.accept_token(m.id["\"unmet\""]));
+    assert(owner.accept_token(m.id[","]));
+    assert(owner.accept_token(m.id["\"line\""]));
+    assert(owner.accept_token(m.id[":"]));
+    assert(owner.accept_token(m.id["\"add helper\""]));
+    assert(owner.accept_token(m.id["}"]));  // valid without n!
+    assert(owner.accept_token(m.id["]"]));
+    assert(owner.accept_token(m.id["}"]));
+    assert(owner.accept_token(m.id["<|call|>"]));
+    assert(!owner.is_released());
+  }
+
+  // 2. Real nested write_plan schema with temp=1.0, top_p=1.0, min_p=0.0 sampling.
+  {
+    ToolGrammarSpec wp;
+    wp.name = "write_plan";
+    wp.schema_json = R"({
+      "type": "object",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "integer"},
+              "title": {"type": "string"},
+              "action": {
+                "type": "object",
+                "properties": {
+                  "hand": {"type": "string", "enum": ["write_file", "apply_edits", "delete_file"]},
+                  "path": {"type": "string"}
+                },
+                "required": ["hand", "path"]
+              },
+              "deps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {"type": "string"},
+                    "why": {"type": "string"}
+                  },
+                  "required": ["path", "why"]
+                }
+              }
+            },
+            "required": ["id", "title", "action", "deps"]
+          }
+        }
+      },
+      "required": ["steps"]
+    })";
+    auto compiled = cache.get_or_compile(
+        ToolGrammarFamily::Harmony, ToolChoicePolicy::Required, "", {wp});
+    NativeToolGrammarOwner owner(vocab, compiled);
+    VellumSamplerParams sp;
+    sp.temperature = 1.0f;
+    sp.top_p = 1.0f;
+    sp.min_p = 0.0f;
+    sp.seed = 42;
+    NativeVellumSampler sampler(vocab->size(), sp, &owner);
+
+    assert(sampler.accept(m.id[" to=functions.write_plan"]));
+    assert(sampler.accept(m.id["<|channel|>"]));
+    assert(sampler.accept(m.id["commentary"]));
+    assert(sampler.accept(m.id["<|message|>"]));
+    assert(sampler.accept(m.id["{"]));
+    assert(sampler.accept(m.id["\"steps\""]));
+    assert(sampler.accept(m.id[":"]));
+    assert(sampler.accept(m.id["["]));
+    assert(sampler.accept(m.id["{"]));
+    assert(sampler.accept(m.id["\"id\""]));
+    assert(sampler.accept(m.id[":"]));
+    assert(sampler.accept(m.id["1"]));
+    assert(sampler.accept(m.id[","]));
+    assert(sampler.accept(m.id["\"title\""]));
+    assert(sampler.accept(m.id[":"]));
+    assert(sampler.accept(m.id["\"add helper\""]));
+    assert(sampler.accept(m.id[","]));
+    assert(sampler.accept(m.id["\"action\""]));
+    assert(sampler.accept(m.id[":"]));
+    assert(sampler.accept(m.id["{"]));
+    assert(sampler.accept(m.id["\"hand\""]));
+    assert(sampler.accept(m.id[":"]));
+    // Force logits onto illegal hand "invented_hand" vs legal "apply_edits" at temp=1, min_p=0!
+    std::vector<float> logits(vocab->size(), -30.0f);
+    logits[m.id["\"invented_hand\""]] = 20.0f;
+    logits[m.id["\"apply_edits\""]] = 5.0f;
+    const uint32_t picked = sampler.sample_logits(logits.data(), logits.size());
+    assert(picked == m.id["\"apply_edits\""]);
+    assert(owner.mask_fire_count() >= 1u);
+    assert(sampler.accept(picked));
+    assert(sampler.accept(m.id[","]));
+    assert(sampler.accept(m.id["\"path\""]));
+    assert(sampler.accept(m.id[":"]));
+    assert(sampler.accept(m.id["\"src/loop.ts\""]));
+    assert(sampler.accept(m.id["}"]));
+    assert(sampler.accept(m.id[","]));
+    assert(sampler.accept(m.id["\"deps\""]));
+    assert(sampler.accept(m.id[":"]));
+    assert(sampler.accept(m.id["["]));
+    assert(sampler.accept(m.id["]"]));
+    assert(sampler.accept(m.id["}"]));
+    assert(sampler.accept(m.id["]"]));
+    assert(sampler.accept(m.id["}"]));
+    assert(sampler.accept(m.id["<|call|>"]));
+    assert(!owner.is_released());
+  }
+
+  // 3. Hard dead-end safety net: a constraint that allows 0 tokens must NEVER throw,
+  //    hang, or crash — it releases cleanly and lets sampling continue unconstrained!
+  struct DeadEndConstraint final : public NativeToolConstraint {
+    std::size_t n_{0};
+    bool released_{false};
+    const char* reason_{""};
+    explicit DeadEndConstraint(std::size_t n) : n_(n) {}
+    std::size_t vocabulary_size() const override { return n_; }
+    bool is_active() const override { return !released_; }
+    bool is_token_allowed(std::uint32_t) const override { return released_; }
+    bool is_released() const override { return released_; }
+    const char* release_reason() const override { return reason_; }
+    void release(const char* r) override { released_ = true; reason_ = r ? r : "dead"; }
+    std::vector<std::uint32_t> allowed_words() const override {
+      return std::vector<std::uint32_t>((n_ + 31) / 32, released_ ? 0xFFFFFFFFu : 0u);
+    }
+    bool accept_token(std::uint32_t) override { return true; }
+  };
+
+  for (float temp : {0.0f, 1.0f}) {
+    DeadEndConstraint dead(vocab->size());
+    VellumSamplerParams sp;
+    sp.temperature = temp;
+    sp.top_p = 1.0f;
+    sp.min_p = 0.0f;
+    sp.seed = 7;
+    NativeVellumSampler sampler(vocab->size(), sp, &dead);
+    std::vector<float> logits(vocab->size(), -10.0f);
+    logits[m.id["Plain prose answer."]] = 15.0f;
+    const uint32_t tok = sampler.sample_logits(logits.data(), logits.size());
+    assert(dead.is_released());
+    assert(tok == m.id["Plain prose answer."]);
+  }
+
+  std::cout << "[PASS] test_real_card_asks_write_plan_and_safety_net\n";
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +736,7 @@ int main() {
   test_harmony_auto_lazy_and_blocks_unoffered();
   test_harmony_named_none_enum_parallel_and_drafts();
   test_inkling_unified_organ_all_modes();
+  test_real_card_asks_write_plan_and_safety_net();
   std::cout << "ALL_NATIVE_TOOL_GRAMMAR_TESTS_PASS\n";
   return 0;
 }

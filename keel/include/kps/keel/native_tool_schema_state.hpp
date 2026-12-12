@@ -12,6 +12,54 @@ class NativeToolSchemaState {
     if(!root_||!(root_->types&NativeToolSchema::Object))throw std::invalid_argument("tool arguments require an object schema");
   }
   bool accepting()const{return done_&&syntax_.accepting();}
+  // True when inside an unbounded JSON string (value string with no enum/length
+  // caps, OR object key when additionalProperties is true), at a clean UTF-8/escape
+  // boundary: every plain non-quote, non-backslash, non-control UTF-8 token is
+  // unconditionally legal in O(1)!
+  bool is_unbounded_string_body()const noexcept{
+    if(done_||lex_!=Lex::String||escape_!=Escape::None||!syntax_.utf8_complete())return false;
+    if(key_){
+      return !frames_.empty()&&frames_.back().schema->additional;
+    }
+    return scalar_&&scalar_->enum_literals.empty()&&scalar_->min_length==0&&scalar_->max_length==SIZE_MAX;
+  }
+  // True when positioned between JSON tokens (leading whitespace is skipped so
+  // masks can index by first non-whitespace byte instead of scanning 100K space tokens!).
+  bool is_lex_none()const noexcept{
+    return !done_&&lex_==Lex::None;
+  }
+  bool may_accept_first_non_ws_byte(unsigned char c)const{
+    if(done_||lex_!=Lex::None||ws(c))return false;
+    if(!started_)return c=='{';
+    if(frames_.empty())return false;
+    const auto& frame=frames_.back();
+    switch(frame.want){
+      case Want::KeyOrEnd: return c=='"'||(c=='}'&&object_complete(frame));
+      case Want::Key: return c=='"';
+      case Want::Colon: return c==':';
+      case Want::ObjectComma: return (c==','&&more_keys(frame))||(c=='}'&&object_complete(frame));
+      case Want::ArrayComma: return c==','||c==']';
+      case Want::Value:
+      case Want::ArrayValueOrEnd:
+      case Want::ArrayValue: {
+        if(frame.want==Want::ArrayValueOrEnd&&c==']')return true;
+        const auto& sc=(frame.want==Want::Value)?frame.current:(frame.schema->items?frame.schema->items:native_any_tool_schema());
+        if(!sc)return true;
+        if(!sc->enum_literals.empty()){
+          for(const auto& lit:sc->enum_literals)if(!lit.empty()&&static_cast<unsigned char>(lit[0])==c)return true;
+          return false;
+        }
+        if(c=='{')return (sc->types&Schema::Object)!=0;
+        if(c=='[')return (sc->types&Schema::Array)!=0;
+        if(c=='"')return (sc->types&Schema::String)!=0;
+        if(c=='t'||c=='f')return (sc->types&Schema::Boolean)!=0;
+        if(c=='n')return (sc->types&Schema::Null)!=0;
+        if(c=='-'||(c>='0'&&c<='9'))return (sc->types&(Schema::Integer|Schema::Number))!=0;
+        return false;
+      }
+    }
+    return false;
+  }
   bool may_accept_first_byte(unsigned char c)const{
     if(done_)return false;
     if(lex_==Lex::String){
@@ -42,51 +90,35 @@ class NativeToolSchemaState {
       return (c>='0'&&c<='9')||c=='-'||c=='+'||c=='.'||c=='e'||c=='E'||ws(c)||c==','||c=='}'||c==']';
     }
     if(ws(c))return true;
-    if(!started_)return c=='{';
-    if(frames_.empty())return false;
-    const auto& frame=frames_.back();
-    switch(frame.want){
-      case Want::KeyOrEnd: return c=='"'||c=='}';
-      case Want::Key: return c=='"';
-      case Want::Colon: return c==':';
-      case Want::ObjectComma: return c==','||c=='}';
-      case Want::ArrayComma: return c==','||c==']';
-      case Want::Value:
-      case Want::ArrayValueOrEnd:
-      case Want::ArrayValue: {
-        if(frame.want==Want::ArrayValueOrEnd&&c==']')return true;
-        const auto& sc=(frame.want==Want::Value)?frame.current:(frame.schema->items?frame.schema->items:native_any_tool_schema());
-        if(!sc)return true;
-        if(!sc->enum_literals.empty()){
-          for(const auto& lit:sc->enum_literals)if(!lit.empty()&&static_cast<unsigned char>(lit[0])==c)return true;
-          return false;
-        }
-        if(c=='{')return (sc->types&Schema::Object)!=0;
-        if(c=='[')return (sc->types&Schema::Array)!=0;
-        if(c=='"')return (sc->types&Schema::String)!=0;
-        if(c=='t'||c=='f')return (sc->types&Schema::Boolean)!=0;
-        if(c=='n')return (sc->types&Schema::Null)!=0;
-        if(c=='-'||(c>='0'&&c<='9'))return (sc->types&(Schema::Integer|Schema::Number))!=0;
-        return false;
-      }
-    }
-    return true;
+    return may_accept_first_non_ws_byte(c);
   }
   std::string word_cache_key()const{
-    // Only unbounded value strings erase their character count. Keys, bounded
-    // strings and partial escapes/UTF8 stay on the exact uncached scan path.
-    if(lex_!=Lex::String||key_||escape_!=Escape::None||!syntax_.utf8_complete()||
-        !scalar_||!scalar_->enum_literals.empty()||scalar_->min_length||scalar_->max_length!=SIZE_MAX)return {};
-    std::string out="typed-string-v1";
+    // Cache ALL stable states (structural Lex::None, unbounded strings, open keys,
+    // closed keys, enums, literals, numbers) while erasing irrelevant array counts
+    // so every element in an array of objects hits the mask cache in O(1)!
+    if(done_)return {};
+    if(lex_==Lex::String&&(escape_!=Escape::None||!syntax_.utf8_complete()))return {};
+    if(lex_==Lex::String&&!key_&&scalar_&&(scalar_->min_length||scalar_->max_length!=SIZE_MAX))return {};
+    // Open additional key strings share one mask once started if seen set is identical,
+    // except if a closing '"' could duplicate an already-seen key (keep key_bytes_ when short).
+    if(lex_==Lex::String&&key_&&key_bytes_.size()>32)return {};
+    if(lex_==Lex::Number&&number_.size()>16)return {};
+    std::string out="typed-v2";
     const auto put=[&](std::uint64_t n){for(unsigned i=0;i<8;++i){out+=char(n&255);n>>=8;}};
     const auto text=[&](const std::string& s){put(s.size());out+=s;};
     const auto node=[&](const Node& n){put(reinterpret_cast<std::uintptr_t>(n.get()));};
     node(root_);node(scalar_);put(frames_.size());
-    for(const auto& f:frames_){node(f.schema);node(f.current);put(static_cast<unsigned>(f.want));
-      put(f.count);put(f.seen.size());for(const auto& s:f.seen)text(s);}
+    for(const auto& f:frames_){
+      node(f.schema);node(f.current);put(static_cast<unsigned>(f.want));
+      if(f.schema->min_items||f.schema->max_items!=SIZE_MAX)put(f.count);
+      put(f.seen.size());for(const auto& s:f.seen)text(s);
+    }
     put(static_cast<unsigned>(lex_));put(static_cast<unsigned>(escape_));
     put(started_);put(done_);put(key_);
-    text(key_bytes_);text(number_);text(literal_);put(literal_at_);put(unicode_);put(digits_);
+    if(lex_==Lex::String&&key_)text(key_bytes_);
+    if(lex_==Lex::String&&!key_&&scalar_&&!scalar_->enum_literals.empty())text(value_bytes_);
+    if(lex_==Lex::Number)text(number_);
+    if(lex_==Lex::Literal){text(literal_);put(literal_at_);}
     text(syntax_.mask_state_key());return out;
   }
   bool advance(std::string_view piece){
