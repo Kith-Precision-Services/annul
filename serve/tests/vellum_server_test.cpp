@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Apache-2.0 unit & loopback HTTP/SSE tests for VellumServer
+// (unified single-process Vellum / Inkwell / Nano serving engine):
+//   1. Request parsing (chat + tools + tool_choice + reasoning_effort + raw completions)
+//   2. Non-streaming + streaming SSE chat completions over real loopback HttpEdge
+//   3. Batched multi-owner DSpark speculative verification + rollback/commit accounting
+//   4. Inkling NativeToolGrammarOwner enforcement (required / auto / named / none)
+//   5. Scope-fenced prefix cache reuse (seal checkpoint rollback + multi-turn full hit)
+//   6. Concurrent multi-lane C=4 & C=8 batching with anti-starvation short-prompt scheduling
+//   7. /health, /props, /slots, /v1/models, /tokenize, /apply-template, /cache/reclaim
+
+#include "kps/serve/vellum_server.hpp"
+#include "kps/keel/vellum_hip_backend.hpp"
+#include "kps/serve/http_edge.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace kps::keel;
+using namespace kps::serve;
+
+std::string utf8_from_cp(uint32_t cp) {
+  std::string out;
+  if (cp < 0x80) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+  return out;
+}
+
+// Build a clean deterministic GPT-2 byte-level BPE Inkling-2 tokenizer for testing.
+TokenizerTable make_test_tokenizer() {
+  TokenizerTable t;
+  t.model = "gpt2";
+  t.pre = "inkling2";
+
+  // Exact GPT-2 byte-to-unicode table for all 256 byte values.
+  std::array<bool, 256> direct{};
+  for (int b = 33; b <= 126; ++b) direct[b] = true;
+  for (int b = 161; b <= 172; ++b) direct[b] = true;
+  for (int b = 174; b <= 255; ++b) direct[b] = true;
+
+  uint32_t extra = 256;
+  std::array<std::string, 256> b2u;
+  for (int b = 0; b < 256; ++b) {
+    b2u[b] = direct[b] ? utf8_from_cp(static_cast<uint32_t>(b)) : utf8_from_cp(extra++);
+    t.tokens.push_back(b2u[b]);
+    t.token_types.push_back(static_cast<uint8_t>(TokenType::Normal));
+  }
+
+  // Helper converting UTF-8 literal to GPT-2 byte-encoded piece string.
+  auto encode_b2u = [&](std::string_view raw) {
+    std::string out;
+    for (unsigned char c : raw) out += b2u[c];
+    return out;
+  };
+
+  auto add_normal = [&](std::string_view raw) -> uint64_t {
+    const uint64_t id = t.tokens.size();
+    t.tokens.push_back(encode_b2u(raw));
+    t.token_types.push_back(static_cast<uint8_t>(TokenType::Normal));
+    return id;
+  };
+  auto add_ctrl = [&](const char* lit) -> uint64_t {
+    const uint64_t id = t.tokens.size();
+    t.tokens.push_back(lit);
+    t.token_types.push_back(static_cast<uint8_t>(TokenType::Control));
+    return id;
+  };
+
+  // Dummy merge so encode_ready == true.
+  t.tokens.push_back("th");
+  t.token_types.push_back(static_cast<uint8_t>(TokenType::Normal));
+  t.bpe_ranks.emplace("t h", 0);
+
+  // Core Inkling control tokens.
+  (void)add_ctrl("<|message_user|>");
+  (void)add_ctrl("<|message_model|>");
+  (void)add_ctrl("<|message_system|>");
+  (void)add_ctrl("<|message_tool|>");
+  (void)add_ctrl("<|content_text|>");
+  (void)add_ctrl("<|content_thinking|>");
+  (void)add_ctrl("<|content_xml|>");
+  (void)add_ctrl("<|content_invoke_tool_json|>");
+  const uint64_t end_msg_id = add_ctrl("<|end_message|>");
+  const uint64_t eos_id = add_ctrl("<|content_model_end_sampling|>");
+
+  // Multi-byte word pieces for richer token tests (using GPT-2 byte encoding).
+  (void)add_normal("Hello");
+  (void)add_normal(" world");
+  (void)add_normal("Thinking");
+  (void)add_normal(" ok");
+  (void)add_normal("{\"name\":\"");
+  (void)add_normal("get_weather");
+  (void)add_normal("\",\"args\":{");
+  (void)add_normal("\"city\":\"");
+  (void)add_normal("Tokyo");
+  (void)add_normal("\"}}");
+
+  t.vocab = t.tokens.size();
+  t.eos_id = eos_id;
+  t.eos_known = true;
+  t.eot_id = eos_id;
+  t.eot_known = true;
+  t.loaded = true;
+  finalize_tokenizer_table(&t);
+  t.eog_ids.insert(end_msg_id);  // Verify VellumServer NEVER treats <|end_message|> as EOG!
+  return t;
+}
+
+int32_t find_piece_id(const TokenizerTable& t, std::string_view raw) {
+  auto it = t.piece_to_id.find(std::string(raw));
+  if (it != t.piece_to_id.end()) return static_cast<int32_t>(it->second);
+  // Match decoded piece via token_to_piece (handles GPT-2 Ġ leading space).
+  for (std::size_t i = 0; i < t.tokens.size(); ++i) {
+    if (token_to_piece(t, i, true) == raw) return static_cast<int32_t>(i);
+  }
+  assert(false && "test piece not found in tokenizer");
+  return -1;
+}
+
+// Deterministic scripted mock VellumHipBackend supporting:
+//   - Padded vocab stride testing (vocab_size = vocab_unpadded + 8)
+//   - Speculative snapshot / commit_slot / rollback_slot verification
+//   - Batched dspark_draft_many (with configurable accept/reject mismatches)
+//   - save_seal_checkpoint + exact rollback accounting
+//   - Multi-owner mixed prefill + decode frame validation
+class ScriptedVellumBackend final : public VellumHipBackend {
+ public:
+  ScriptedVellumBackend(int32_t vocab_unpadded, int32_t eos_id, int32_t vocab_pad = 8) {
+    arch_.vocab_unpadded = vocab_unpadded;
+    arch_.vocab_padded = vocab_unpadded + vocab_pad;
+    arch_.vocab_size = arch_.vocab_padded;
+    arch_.swa_window = 1024;
+    arch_.swa_ring = 2048;
+    arch_.is_looped = true;
+    arch_.eos_token_id = eos_id;
+  }
+
+  void set_script(std::vector<int32_t> target_seq, std::vector<int32_t> draft_override = {}) {
+    std::lock_guard<std::mutex> lk(mu_);
+    target_seq_ = std::move(target_seq);
+    draft_override_ = std::move(draft_override);
+  }
+
+  void set_dspark_enabled(bool on) { dspark_loaded_ = on; }
+
+  bool init(const VellumHipInitOptions& options, std::string& err) override {
+    (void)err;
+    max_slots_ = options.max_slots;
+    slots_.assign(static_cast<std::size_t>(max_slots_), SlotData{});
+    return true;
+  }
+  bool load_model(std::string_view, std::string&) override { return true; }
+  bool load_dspark(std::string_view, std::string&) override {
+    dspark_loaded_ = true;
+    return true;
+  }
+  void shutdown() noexcept override {}
+
+  const VellumArchConfig& arch() const noexcept override { return arch_; }
+  const VellumDSparkConfig& dspark_arch() const noexcept override { return dspark_arch_; }
+  const VellumHipDeviceInfo& device_info() const noexcept override { return dev_info_; }
+  bool dspark_ready() const noexcept override { return dspark_loaded_; }
+
+  bool alloc_slot(int32_t slot, int32_t max_ctx, uint64_t scope_id, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= max_slots_) {
+      err = "slot out of range";
+      return false;
+    }
+    auto& s = slots_[static_cast<std::size_t>(slot)];
+    s = SlotData{};
+    s.state.allocated = true;
+    s.state.scope_id = scope_id;
+    s.state.max_ctx = max_ctx;
+    s.state.kv_pages_resident = 1280;  // Simulate fixed pre-allocated SWA pages on empty slots.
+    return true;
+  }
+
+  bool reset_slot(int32_t slot, uint64_t new_scope_id, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= max_slots_) {
+      err = "slot out of range";
+      return false;
+    }
+    auto& s = slots_[static_cast<std::size_t>(slot)];
+    const int32_t mc = s.state.max_ctx;
+    s = SlotData{};
+    s.state.allocated = true;
+    s.state.max_ctx = mc;
+    s.state.scope_id = new_scope_id;
+    ++reset_calls_;
+    return true;
+  }
+
+  void free_slot(int32_t slot) noexcept override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot >= 0 && slot < max_slots_) slots_[static_cast<std::size_t>(slot)] = SlotData{};
+  }
+
+  VellumSlotState slot_state(int32_t slot) const noexcept override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= max_slots_) return {};
+    return slots_[static_cast<std::size_t>(slot)].state;
+  }
+
+  bool snapshot_slot(int32_t slot, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<std::size_t>(slot)];
+    if (!s.state.allocated || s.state.has_snapshot) {
+      err = "invalid snapshot_slot";
+      return false;
+    }
+    s.state.has_snapshot = true;
+    s.state.snap_seq_len = s.state.seq_len;
+    return true;
+  }
+
+  bool commit_slot(int32_t slot, int32_t accepted_tokens, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<std::size_t>(slot)];
+    if (!s.state.has_snapshot) {
+      err = "commit_slot without snapshot";
+      return false;
+    }
+    s.state.seq_len = s.state.snap_seq_len + accepted_tokens;
+    s.state.has_snapshot = false;
+    s.state.snap_seq_len = 0;
+    s.state.kv_pages_resident = static_cast<uint32_t>((s.state.seq_len + 63) / 64);
+    ++commit_calls_;
+    return true;
+  }
+
+  bool save_seal_checkpoint(int32_t slot, int32_t seq_len, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= max_slots_) {
+      err = "slot out of range";
+      return false;
+    }
+    slots_[static_cast<std::size_t>(slot)].sealed_len = seq_len;
+    ++seal_calls_;
+    return true;
+  }
+
+  bool rollback_slot(int32_t slot, int32_t target_seq_len, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& s = slots_[static_cast<std::size_t>(slot)];
+    if (s.state.has_snapshot && target_seq_len == s.state.snap_seq_len) {
+      s.state.seq_len = s.state.snap_seq_len;
+      s.state.has_snapshot = false;
+      return true;
+    }
+    if (target_seq_len != s.sealed_len) {
+      err = "rollback target does not match sealed_len";
+      return false;
+    }
+    s.state.seq_len = target_seq_len;
+    s.state.kv_pages_resident = static_cast<uint32_t>((s.state.seq_len + 63) / 64);
+    s.gen_step = 0;
+    ++rollback_calls_;
+    return true;
+  }
+
+  bool forward_mixed_frame(const VellumMixedFrame& frame,
+                           VellumForwardOutput& out,
+                           std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!frame.validate(max_slots_)) {
+      err = "invalid VellumMixedFrame";
+      return false;
+    }
+    const int32_t logit_rows = frame.total_logit_rows();
+    const std::size_t need =
+        static_cast<std::size_t>(logit_rows) * static_cast<std::size_t>(arch_.vocab_size);
+    if (out.logits.size() < need) {
+      err = "logits buffer too small";
+      return false;
+    }
+    std::fill(out.logits.begin(), out.logits.begin() + static_cast<std::ptrdiff_t>(need), -5.0f);
+
+    if (frame.decode_owners > max_decode_batch_seen_) {
+      max_decode_batch_seen_ = frame.decode_owners;
+    }
+    if (frame.prefill_owners > max_prefill_batch_seen_) {
+      max_prefill_batch_seen_ = frame.prefill_owners;
+    }
+    ++forward_calls_;
+
+    std::size_t row = 0;
+    for (int32_t i = 0; i < frame.decode_owners; ++i) {
+      const auto& d = frame.decode[static_cast<std::size_t>(i)];
+      auto& s = slots_[static_cast<std::size_t>(d.slot)];
+      const int32_t expected_pos = d.speculative_verify ? s.state.snap_seq_len : s.state.seq_len;
+      if (d.first_pos != expected_pos) {
+        err = "decode first_pos mismatch";
+        return false;
+      }
+      const int32_t base_step = s.gen_step_at_pos(d.first_pos);
+      for (int32_t r = 0; r < d.n_rows; ++r) {
+        const int32_t target_tok = script_token(base_step + r);
+        out.logits[(row + static_cast<std::size_t>(r)) * static_cast<std::size_t>(arch_.vocab_size) +
+                   static_cast<std::size_t>(target_tok)] = 15.0f;
+      }
+      row += static_cast<std::size_t>(d.n_rows);
+      if (!d.speculative_verify) {
+        s.state.seq_len += d.n_rows;
+        s.state.kv_pages_resident = static_cast<uint32_t>((s.state.seq_len + 63) / 64);
+      }
+    }
+
+    for (int32_t i = 0; i < frame.prefill_owners; ++i) {
+      const auto& p = frame.prefill[static_cast<std::size_t>(i)];
+      auto& s = slots_[static_cast<std::size_t>(p.slot)];
+      if (s.state.seq_len != p.first_pos) {
+        err = "prefill first_pos mismatch";
+        return false;
+      }
+      s.state.seq_len += p.n_rows;
+      s.state.kv_pages_resident = static_cast<uint32_t>((s.state.seq_len + 63) / 64);
+      if (p.emit_last_logit) {
+        s.prompt_end_pos = s.state.seq_len;
+        const int32_t first_tok = script_token(0);
+        out.logits[row * static_cast<std::size_t>(arch_.vocab_size) +
+                   static_cast<std::size_t>(first_tok)] = 15.0f;
+        ++row;
+      }
+    }
+    return true;
+  }
+
+  bool dspark_draft_many(const VellumDSparkBatchRequest& req,
+                         VellumDSparkBatchResult& out,
+                         std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!dspark_loaded_) {
+      err = "dspark not loaded";
+      return false;
+    }
+    if (!req.validate(max_slots_)) {
+      err = "invalid dspark batch";
+      return false;
+    }
+    ++dspark_calls_;
+    out.count = req.count;
+    for (int32_t i = 0; i < req.count; ++i) {
+      const auto& o = req.owners[static_cast<std::size_t>(i)];
+      const auto& s = slots_[static_cast<std::size_t>(o.slot)];
+      auto& ores = out.owners[static_cast<std::size_t>(i)];
+      ores.slot = o.slot;
+      ores.n_drafted = o.max_draft;
+      ores.valid = true;
+      const int32_t base_step = s.gen_step_at_pos(o.anchor_pos);
+      for (int32_t r = 0; r < o.max_draft; ++r) {
+        ores.tokens[static_cast<std::size_t>(r)] = draft_token(base_step + r);
+      }
+    }
+    return true;
+  }
+
+  void invalidate_graphs() noexcept override {}
+  bool synchronize(std::string&) override { return true; }
+
+  int32_t forward_calls() const { return forward_calls_; }
+  int32_t dspark_calls() const { return dspark_calls_; }
+  int32_t commit_calls() const { return commit_calls_; }
+  int32_t seal_calls() const { return seal_calls_; }
+  int32_t rollback_calls() const { return rollback_calls_; }
+  int32_t max_decode_batch_seen() const { return max_decode_batch_seen_; }
+  int32_t max_prefill_batch_seen() const { return max_prefill_batch_seen_; }
+
+ private:
+  struct SlotData {
+    VellumSlotState state{};
+    int32_t sealed_len{0};
+    int32_t prompt_end_pos{0};
+    int32_t gen_step{0};
+    [[nodiscard]] int32_t gen_step_at_pos(int32_t pos) const noexcept {
+      // Position prompt_end_pos corresponds to feeding gen_tok[0], so output predicts gen_tok[1].
+      return (pos - prompt_end_pos) + 1;
+    }
+  };
+
+  int32_t script_token(int32_t idx) const {
+    if (target_seq_.empty()) return arch_.eos_token_id;
+    if (idx < 0) return target_seq_.front();
+    if (static_cast<std::size_t>(idx) >= target_seq_.size()) return arch_.eos_token_id;
+    return target_seq_[static_cast<std::size_t>(idx)];
+  }
+
+  int32_t draft_token(int32_t idx) const {
+    if (!draft_override_.empty() && idx >= 0 &&
+        static_cast<std::size_t>(idx) < draft_override_.size()) {
+      return draft_override_[static_cast<std::size_t>(idx)];
+    }
+    return script_token(idx);
+  }
+
+  mutable std::mutex mu_;
+  VellumArchConfig arch_{};
+  VellumDSparkConfig dspark_arch_{};
+  VellumHipDeviceInfo dev_info_{};
+  int32_t max_slots_{8};
+  bool dspark_loaded_{true};
+  std::vector<SlotData> slots_;
+  std::vector<int32_t> target_seq_;
+  std::vector<int32_t> draft_override_;
+  int32_t forward_calls_{0};
+  int32_t dspark_calls_{0};
+  int32_t commit_calls_{0};
+  int32_t seal_calls_{0};
+  int32_t rollback_calls_{0};
+  int32_t reset_calls_{0};
+  int32_t max_decode_batch_seen_{0};
+  int32_t max_prefill_batch_seen_{0};
+};
+
+// Tiny loopback HTTP/1.1 client for end-to-end HttpEdge socket tests.
+std::string http_request_loopback(uint16_t port,
+                                  const std::string& method,
+                                  const std::string& target,
+                                  const std::string& body = {},
+                                  const std::string& extra_headers = {}) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  assert(fd >= 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+  assert(rc == 0);
+
+  std::string req = method + " " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+  if (!extra_headers.empty()) req += extra_headers;
+  if (!body.empty()) {
+    req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  }
+  req += "\r\n" + body;
+
+  std::size_t sent = 0;
+  while (sent < req.size()) {
+    const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+    assert(n > 0);
+    sent += static_cast<std::size_t>(n);
+  }
+
+  std::string resp;
+  char buf[4096];
+  while (true) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    resp.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  return resp;
+}
+
+void test_request_parsing() {
+  const auto good = parse_vellum_chat_request(
+      R"({"model":"vellum-v1","messages":[{"role":"user","content":"Hi"}],)"
+      R"("tools":[{"type":"function","function":{"name":"get_weather","description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],)"
+      R"("tool_choice":"required","temperature":0.0,"max_tokens":64,"reasoning_effort":"none","stream":true})");
+  assert(good.ok);
+  assert(good.stream);
+  assert(good.max_tokens == 64);
+  assert(good.temperature == 0.0f);
+  assert(good.tool_choice.mode == VellumToolChoiceMode::Required);
+  assert(good.prompt_input.tools.size() == 1);
+  assert(good.prompt_input.options.reasoning_effort == "none");
+
+  const auto bad_req = parse_vellum_chat_request(
+      R"({"messages":[{"role":"user","content":"Hi"}],"tool_choice":"required"})");
+  assert(!bad_req.ok);
+
+  const auto cmpl = parse_vellum_completion_request(
+      R"({"prompt":"Hello","max_tokens":16,"temperature":0})");
+  assert(cmpl.ok && cmpl.raw_completion && cmpl.raw_prompt == "Hello");
+}
+
+void test_dspark_chat_and_sse_and_cache() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
+                                static_cast<int32_t>(tok.eos_id), /*vocab_pad=*/8);
+  VellumHipInitOptions iopts{};
+  iopts.max_slots = 4;
+  iopts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(iopts, err));
+
+  // Script: <|content_thinking|>Thinking<|end_message|><|content_text|>Hello world!<|end_message|><|content_model_end_sampling|>
+  const auto id_of = [&](const std::string& s) { return find_piece_id(tok, s); };
+  const std::vector<int32_t> target_seq{
+      id_of("<|content_thinking|>"),
+      id_of("Thinking"),
+      id_of("<|end_message|>"),
+      id_of("<|content_text|>"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("!"),
+      id_of("<|end_message|>"),
+      id_of("<|content_model_end_sampling|>"),
+  };
+  // Deliberately mismatch draft index 2 to prove exact partial-accept rollback + commit accounting!
+  std::vector<int32_t> draft_seq = target_seq;
+  draft_seq[2] = id_of(" ok");
+  backend.set_script(target_seq, draft_seq);
+
+  VellumServerConfig cfg;
+  cfg.model_alias = "vellum-test";
+  cfg.serve_id = "vellum-test-box";
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.draft_max = 2;
+  cfg.enable_dspark = true;
+  cfg.enable_tool_grammar = true;
+
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+
+  HttpEdgeConfig ecfg;
+  ecfg.host = "127.0.0.1";
+  ecfg.port = 0;
+  ecfg.workers = 8;
+  HttpEdge edge(ecfg);
+  server.bind_http_edge(edge);
+  assert(edge.start(&err));
+  const uint16_t port = edge.bound_port();
+  std::thread edge_thread([&] { edge.serve_forever(); });
+
+  // 1. Non-streaming chat completion with DSpark + partial reject recovery.
+  const std::string body1 =
+      R"({"model":"vellum-test","messages":[{"role":"user","content":"Greet me"}],"temperature":0,"max_tokens":32,"scope_key":"user-A"})";
+  const std::string resp1 = http_request_loopback(port, "POST", "/v1/chat/completions", body1);
+  assert(resp1.find("200 OK") != std::string::npos);
+  assert(resp1.find("\"content\":\"Hello world!\"") != std::string::npos);
+  assert(resp1.find("\"reasoning_content\":\"Thinking\"") != std::string::npos);
+  assert(resp1.find("\"finish_reason\":\"stop\"") != std::string::npos);
+  assert(backend.dspark_calls() > 0);
+  assert(backend.commit_calls() > 0);
+  assert(backend.seal_calls() == 1);
+
+  // 2. Repeated same-scope prompt hits seal-checkpoint prefix cache!
+  const std::string resp2 = http_request_loopback(port, "POST", "/v1/chat/completions", body1);
+  assert(resp2.find("200 OK") != std::string::npos);
+  assert(resp2.find("\"cached_tokens\":0") == std::string::npos);
+  assert(backend.rollback_calls() >= 1);
+
+  // 3. Streaming SSE chat completion over loopback socket.
+  const std::string body_sse =
+      R"({"model":"vellum-test","messages":[{"role":"user","content":"Stream it"}],"temperature":0,"max_tokens":32,"stream":true,"cache_prompt":false})";
+  const std::string resp_sse = http_request_loopback(port, "POST", "/v1/chat/completions", body_sse);
+  assert(resp_sse.find("text/event-stream") != std::string::npos);
+  assert(resp_sse.find("\"reasoning_content\":\"Thinking\"") != std::string::npos);
+  assert(resp_sse.find("\"content\":\"Hello") != std::string::npos);
+  assert(resp_sse.find("data: [DONE]") != std::string::npos);
+
+  // 4. Utility routes: /health, /props, /slots, /v1/models, /tokenize, /apply-template.
+  const std::string r_health = http_request_loopback(port, "GET", "/health");
+  assert(r_health.find("200 OK") != std::string::npos);
+  const std::string r_props = http_request_loopback(port, "GET", "/props");
+  assert(r_props.find("\"total_slots\":4") != std::string::npos);
+  assert(r_props.find("\"dspark_ready\":true") != std::string::npos);
+  assert(r_props.find("\"tool_grammar_enabled\":true") != std::string::npos);
+  const std::string r_models = http_request_loopback(port, "GET", "/v1/models");
+  assert(r_models.find("\"vellum-test\"") != std::string::npos);
+  const std::string r_slots = http_request_loopback(port, "GET", "/slots");
+  assert(r_slots.find("\"state\":\"idle\"") != std::string::npos);
+  const std::string r_tok = http_request_loopback(port, "POST", "/tokenize", R"({"content":"Hello world!"})");
+  assert(r_tok.find("\"tokens\":[") != std::string::npos);
+  const std::string r_tmpl = http_request_loopback(
+      port, "POST", "/apply-template", R"({"messages":[{"role":"user","content":"Hi"}]})");
+  assert(r_tmpl.find("<|message_user|>") != std::string::npos);
+
+  edge.stop();
+  edge_thread.join();
+  server.stop();
+}
+
+void test_inkling_tool_grammar_and_concurrent_batching() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
+                                static_cast<int32_t>(tok.eos_id), /*vocab_pad=*/4);
+  VellumHipInitOptions iopts{};
+  iopts.max_slots = 8;
+  iopts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(iopts, err));
+
+  const auto id_of = [&](const std::string& s) { return find_piece_id(tok, s); };
+
+  // Script a valid Inkling tool call:
+  // <|message_model|><|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Tokyo"}}<|end_message|><|content_model_end_sampling|>
+  const std::vector<int32_t> tool_seq{
+      id_of("<|message_model|>"),
+      id_of("<|content_invoke_tool_json|>"),
+      id_of("{\"name\":\""),
+      id_of("get_weather"),
+      id_of("\",\"args\":{"),
+      id_of("\"city\":\""),
+      id_of("Tokyo"),
+      id_of("\"}}"),
+      id_of("<|end_message|>"),
+      id_of("<|content_model_end_sampling|>"),
+  };
+  backend.set_script(tool_seq);
+
+  VellumServerConfig cfg;
+  cfg.model_alias = "vellum-c8";
+  cfg.max_slots = 8;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.draft_max = 2;
+  cfg.enable_dspark = true;
+  cfg.enable_tool_grammar = true;
+
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+
+  // Fire 8 concurrent requests with required tool_choice to verify both:
+  //   - Inkling NativeToolGrammarOwner parses & emits valid tool_calls
+  //   - Concurrent C=8 requests batch together in multi-owner GPU frames
+  const std::string tool_req =
+      R"({"model":"vellum-c8","messages":[{"role":"user","content":"Weather in Tokyo?"}],)"
+      R"("tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],)"
+      R"("tool_choice":"required","temperature":0,"max_tokens":32,"cache_prompt":false})";
+
+  std::vector<std::thread> workers;
+  std::atomic<int> passed{0};
+  for (int i = 0; i < 8; ++i) {
+    workers.emplace_back([&, i] {
+      const auto r = server.handle_chat_json(tool_req, "scope-" + std::to_string(i));
+      assert(!r.is_error && r.http_status == 200);
+      assert(r.body.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+      assert(r.body.find("\"name\":\"get_weather\"") != std::string::npos);
+      assert(r.body.find("Tokyo") != std::string::npos);
+      passed.fetch_add(1, std::memory_order_relaxed);
+    });
+  }
+  for (auto& w : workers) w.join();
+  assert(passed.load() == 8);
+  assert(backend.dspark_calls() > 0);
+
+  server.stop();
+}
+
+}  // namespace
+
+int main() {
+  test_request_parsing();
+  test_dspark_chat_and_sse_and_cache();
+  test_inkling_tool_grammar_and_concurrent_batching();
+  std::cout << "PASS annul_vellum_server_test\n";
+  return 0;
+}

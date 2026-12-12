@@ -26,6 +26,7 @@ option(ANNUL_BACKEND_CATALYST_METAL "Build clean-room Apple Silicon Catalyst-Met
 option(ANNUL_ENABLE_CACHE_AUTH "Enable optional OpenSSL 3.0+ HMAC cache-namespace auth" OFF)
 option(ANNUL_BUILD_VELLUM_PEER "Build annul_vellum_peer frontend executable when sources exist" ON)
 option(ANNUL_BUILD_VELLUM_EXECUTOR "Build annul_vellum_executor backend executable when sources exist" ON)
+option(ANNUL_BUILD_VELLUM_SERVE "Build annul_vellum_serve unified single-process Vellum/Inkwell server when sources exist" ON)
 option(ANNUL_BUILD_HEARTH_SERVE "Build annul_hearth_serve unified Hearth server when sources exist" ON)
 option(ANNUL_BUILD_TESTS "Build and register Annul Vellum CTest targets" ON)
 option(ANNUL_ENABLE_SANITIZERS "Build Annul Vellum targets with ASan + UBSan" OFF)
@@ -211,6 +212,40 @@ if(ANNUL_BUILD_VELLUM_EXECUTOR
 endif()
 
 # ---------------------------------------------------------------------------
+# 4A. Clean-Room Unified Single-Process Vellum/Inkwell Server (annul_vellum_serve)
+# ---------------------------------------------------------------------------
+if(ANNUL_BUILD_VELLUM_SERVE
+   AND NOT TARGET annul_vellum_serve
+   AND TARGET annul_serve_vellum_http
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_serve.cpp")
+  add_executable(annul_vellum_serve
+    "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_serve.cpp")
+  target_include_directories(annul_vellum_serve
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_vellum_serve
+    PRIVATE
+      annul_serve_vellum_http
+      annul_keel_vellum
+      Threads::Threads
+      PCRE2::8BIT)
+  if(ANNUL_BACKEND_CATALYST_AQL)
+    target_compile_definitions(annul_vellum_serve PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_vellum_serve PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_vellum_serve PRIVATE ${CMAKE_DL_LIBS})
+  elseif(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_vellum_serve PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  elseif(ANNUL_BACKEND_HIP AND TARGET hip::host)
+    target_link_libraries(annul_vellum_serve PRIVATE hip::host)
+    target_compile_definitions(annul_vellum_serve PRIVATE __HIP_PLATFORM_AMD__=1)
+    set_property(TARGET annul_vellum_serve PROPERTY HIP_ARCHITECTURES "${ANNUL_HIP_ARCH}")
+  endif()
+  annul_apply_common_flags(annul_vellum_serve)
+endif()
+
+# ---------------------------------------------------------------------------
 # 4B. Clean-Room Unified Hearth Server (annul_hearth_serve)
 # ---------------------------------------------------------------------------
 if(ANNUL_BUILD_HEARTH_SERVE
@@ -341,6 +376,9 @@ if(ANNUL_BUILD_TESTS)
   if(TARGET annul_serve_vellum_http)
     annul_add_vellum_test(annul_hearth_server_test
       "serve/tests/hearth_server_test.cpp"
+      annul_serve_vellum_http)
+    annul_add_vellum_test(annul_vellum_server_test
+      "serve/tests/vellum_server_test.cpp"
       annul_serve_vellum_http)
   endif()
 

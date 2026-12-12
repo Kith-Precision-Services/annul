@@ -93,13 +93,34 @@ class VellumStreamParser {
   }
 
   // Return newly finalized UTF-8-complete visible content bytes since the
-  // previous call. Never exposes partial '<|' control tags or split UTF-8.
-  std::string take_content_delta() {
+  // previous call, optionally holding back up to `holdback_bytes` for stop-sequence checks.
+  std::string take_content_delta(std::size_t holdback_bytes = 0) {
     const std::size_t safe = kps::keel::native_json_wire::utf8_complete_prefix(content_);
-    if (safe <= published_content_) return {};
-    std::string delta = content_.substr(published_content_, safe - published_content_);
-    published_content_ = safe;
+    const std::size_t limit = (safe > holdback_bytes) ? (safe - holdback_bytes) : 0;
+    if (limit <= published_content_) return {};
+    std::string delta = content_.substr(published_content_, limit - published_content_);
+    published_content_ = limit;
     return delta;
+  }
+
+  void trim_content_tail(std::size_t n) {
+    if (n >= content_.size()) {
+      content_.clear();
+    } else {
+      content_.resize(content_.size() - n);
+    }
+    if (published_content_ > content_.size()) {
+      published_content_ = content_.size();
+    }
+  }
+
+  // Return newly finalized tool calls since the previous call.
+  std::vector<VellumParsedToolCall> take_new_tool_calls() {
+    if (published_tools_ >= tool_calls_.size()) return {};
+    std::vector<VellumParsedToolCall> out(
+        tool_calls_.begin() + static_cast<std::ptrdiff_t>(published_tools_), tool_calls_.end());
+    published_tools_ = tool_calls_.size();
+    return out;
   }
 
   // Return newly finalized UTF-8-complete reasoning bytes since the previous call.
@@ -435,6 +456,7 @@ class VellumStreamParser {
   std::string reasoning_;
   std::size_t published_content_{0};
   std::size_t published_reasoning_{0};
+  std::size_t published_tools_{0};
   std::vector<VellumParsedToolCall> tool_calls_;
 };
 

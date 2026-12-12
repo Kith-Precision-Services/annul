@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -979,10 +980,13 @@ void HttpEdge::serve_forever() {
     catch (...) { ::close(cfd); continue; }
     set_fd_timeout(cfd, cfg_.read_timeout_ms, SO_RCVTIMEO);
     set_fd_timeout(cfd, cfg_.read_timeout_ms, SO_SNDTIMEO);
+    {
+      const int one = 1;
+      (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
-    const int one = 1;
-    (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+      (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+    }
     submit(std::move(wire), max_turns);
   }
 
