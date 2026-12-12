@@ -221,15 +221,21 @@ void test_harmony_auto_lazy_and_blocks_unoffered() {
     assert(owner.accept_token(m.id["<|channel|>"]));
     assert(owner.accept_token(m.id["analysis"]));
     assert(owner.accept_token(m.id["<|message|>"]));
-    assert(!owner.is_active());  // dormant during thinking!
+    // BodyAnalysis runs on O(1) fast-body path in Auto/None too: blocks stray <|call|>
+    // (eliminating selection/commit accept_mismatch) while keeping thinking prose free!
+    assert(owner.is_active());
+    assert(owner.is_fast_body_phase());
+    assert(!owner.is_token_allowed(m.id["<|call|>"]));
+    assert(owner.is_token_allowed(m.id["Let me search first."]));
     assert(owner.accept_token(m.id["Let me search first."]));
+    assert(!owner.is_released());
     assert(owner.accept_token(m.id["<|end|>"]));
     assert(owner.accept_token(m.id["<|start|>"]));
     assert(owner.accept_token(m.id["assistant"]));
     assert(owner.accept_token(m.id["<|channel|>"]));
     assert(owner.accept_token(m.id["final"]));
     assert(owner.accept_token(m.id["<|message|>"]));
-    assert(!owner.is_active());  // dormant during prose!
+    assert(!owner.is_active());  // dormant during final prose!
     assert(owner.accept_token(m.id["Plain prose answer."]));
     assert(owner.accept_token(m.id["<|return|>"]));
     assert(owner.mask_fire_count() == 0u);
@@ -249,6 +255,17 @@ void test_harmony_auto_lazy_and_blocks_unoffered() {
     assert(owner.accept_token(m.id[" json"]));
     assert(owner.accept_token(m.id["<|message|>"]));
     assert(owner.accept_token(m.id["{"]));
+    // Declared-property objects default closed: prevents flat item keys like {"n":1,...}
+    // from slipping past the root {"asks":[...]} wrapper and stalling at '}'!
+    assert(!owner.is_token_allowed(m.id["\"n\""]));
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
+    // Inter-token whitespace is bounded (max 16 bytes) so whitespace loops cannot happen!
+    for (int w = 0; w < 16; ++w) {
+      assert(owner.is_token_allowed(m.id[" "]));
+      assert(owner.accept_token(m.id[" "]));
+    }
+    assert(!owner.is_token_allowed(m.id[" "]));  // 17th consecutive space blocked!
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
     assert(owner.accept_token(m.id["\"asks\""]));
     assert(owner.accept_token(m.id[":"]));
     assert(owner.accept_token(m.id["["]));
@@ -402,6 +419,17 @@ void test_inkling_unified_organ_all_modes() {
     assert(owner.accept_token(m.id["\"args\""]));
     assert(owner.accept_token(m.id[":"]));
     assert(owner.accept_token(m.id["{"]));
+    // Declared-property objects default closed: prevents flat item keys like {"n":1,...}
+    // from slipping past the root {"asks":[...]} wrapper and stalling at '}'!
+    assert(!owner.is_token_allowed(m.id["\"n\""]));
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
+    // Inter-token whitespace is bounded (max 16 bytes) so whitespace loops cannot happen!
+    for (int w = 0; w < 16; ++w) {
+      assert(owner.is_token_allowed(m.id[" "]));
+      assert(owner.accept_token(m.id[" "]));
+    }
+    assert(!owner.is_token_allowed(m.id[" "]));  // 17th consecutive space blocked!
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
     assert(owner.accept_token(m.id["\"asks\""]));
     assert(owner.accept_token(m.id[":"]));
     assert(owner.accept_token(m.id["["]));
@@ -504,6 +532,17 @@ void test_real_card_asks_write_plan_and_safety_net() {
     assert(owner.accept_token(m.id[" json"]));
     assert(owner.accept_token(m.id["<|message|>"]));
     assert(owner.accept_token(m.id["{"]));
+    // Declared-property objects default closed: prevents flat item keys like {"n":1,...}
+    // from slipping past the root {"asks":[...]} wrapper and stalling at '}'!
+    assert(!owner.is_token_allowed(m.id["\"n\""]));
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
+    // Inter-token whitespace is bounded (max 16 bytes) so whitespace loops cannot happen!
+    for (int w = 0; w < 16; ++w) {
+      assert(owner.is_token_allowed(m.id[" "]));
+      assert(owner.accept_token(m.id[" "]));
+    }
+    assert(!owner.is_token_allowed(m.id[" "]));  // 17th consecutive space blocked!
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
     assert(owner.accept_token(m.id["\"asks\""]));
     assert(owner.accept_token(m.id[":"]));
     assert(owner.accept_token(m.id["["]));
@@ -572,6 +611,17 @@ void test_real_card_asks_write_plan_and_safety_net() {
     assert(owner.accept_token(m.id["commentary"]));
     assert(owner.accept_token(m.id["<|message|>"]));
     assert(owner.accept_token(m.id["{"]));
+    // Declared-property objects default closed: prevents flat item keys like {"n":1,...}
+    // from slipping past the root {"asks":[...]} wrapper and stalling at '}'!
+    assert(!owner.is_token_allowed(m.id["\"n\""]));
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
+    // Inter-token whitespace is bounded (max 16 bytes) so whitespace loops cannot happen!
+    for (int w = 0; w < 16; ++w) {
+      assert(owner.is_token_allowed(m.id[" "]));
+      assert(owner.accept_token(m.id[" "]));
+    }
+    assert(!owner.is_token_allowed(m.id[" "]));  // 17th consecutive space blocked!
+    assert(owner.is_token_allowed(m.id["\"asks\""]));
     assert(owner.accept_token(m.id["\"asks\""]));
     assert(owner.accept_token(m.id[":"]));
     assert(owner.accept_token(m.id["["]));
@@ -724,6 +774,34 @@ void test_real_card_asks_write_plan_and_safety_net() {
     const uint32_t tok = sampler.sample_logits(logits.data(), logits.size());
     assert(dead.is_released());
     assert(tok == m.id["Plain prose answer."]);
+  }
+
+  // 4. Auto/None BodyAnalysis <|call|> guard: sampler masks <|call|> cleanly with 0 releases!
+  for (ToolChoicePolicy pol : {ToolChoicePolicy::Auto, ToolChoicePolicy::None}) {
+    auto compiled = cache.get_or_compile(
+        ToolGrammarFamily::Harmony, pol, "", {make_card_asks_spec()});
+    NativeToolGrammarOwner owner(vocab, compiled);
+    VellumSamplerParams sp;
+    sp.temperature = 0.0f;
+    NativeVellumSampler sampler(vocab->size(), sp, &owner);
+    assert(sampler.accept(m.id["<|channel|>"]));
+    assert(sampler.accept(m.id["analysis"]));
+    assert(sampler.accept(m.id["<|message|>"]));
+    assert(owner.is_active() && owner.is_fast_body_phase());
+    assert(!owner.is_token_allowed(m.id["<|call|>"]));
+    std::vector<float> logits(vocab->size(), -10.0f);
+    logits[m.id["<|call|>"]] = 20.0f;
+    logits[m.id["Let me search first."]] = 5.0f;
+    const uint32_t tok = sampler.sample_logits(logits.data(), logits.size());
+    assert(tok == m.id["Let me search first."]);
+    assert(sampler.accept(tok));
+    assert(!owner.is_released());
+    // Also verify draft prefilter stops at <|call|> in BodyAnalysis!
+    const std::vector<int32_t> draft = {
+        static_cast<int32_t>(m.id["Let me search first."]),
+        static_cast<int32_t>(m.id["<|call|>"]),
+    };
+    assert(owner.filter_draft_prefix(draft) == 1u);
   }
 
   std::cout << "[PASS] test_real_card_asks_write_plan_and_safety_net\n";

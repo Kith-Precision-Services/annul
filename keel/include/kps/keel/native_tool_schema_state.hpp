@@ -11,7 +11,19 @@ class NativeToolSchemaState {
   explicit NativeToolSchemaState(std::shared_ptr<const NativeToolSchema> root):root_(std::move(root)){
     if(!root_||!(root_->types&NativeToolSchema::Object))throw std::invalid_argument("tool arguments require an object schema");
   }
+  static constexpr std::size_t kMaxWsStreak = 16;
   bool accepting()const{return done_&&syntax_.accepting();}
+  std::size_t ws_remaining()const noexcept{return ws_streak_<kMaxWsStreak?(kMaxWsStreak-ws_streak_):0;}
+  const char* diagnostic_lex()const noexcept{
+    switch(lex_){
+      case Lex::None: return "none";
+      case Lex::String: return key_ ? "key" : "string";
+      case Lex::Number: return "number";
+      case Lex::Literal: return "literal";
+    }
+    return "unknown";
+  }
+  std::size_t ws_streak()const noexcept{return ws_streak_;}
   // True when inside an unbounded JSON string (value string with no enum/length
   // caps, OR object key when additionalProperties is true), at a clean UTF-8/escape
   // boundary: every plain non-quote, non-backslash, non-control UTF-8 token is
@@ -89,7 +101,7 @@ class NativeToolSchemaState {
     if(lex_==Lex::Number){
       return (c>='0'&&c<='9')||c=='-'||c=='+'||c=='.'||c=='e'||c=='E'||ws(c)||c==','||c=='}'||c==']';
     }
-    if(ws(c))return true;
+    if(ws(c))return ws_streak_<kMaxWsStreak;
     return may_accept_first_non_ws_byte(c);
   }
   std::string word_cache_key()const{
@@ -115,6 +127,7 @@ class NativeToolSchemaState {
     }
     put(static_cast<unsigned>(lex_));put(static_cast<unsigned>(escape_));
     put(started_);put(done_);put(key_);
+    if(lex_==Lex::None)put(ws_streak_);
     if(lex_==Lex::String&&key_)text(key_bytes_);
     if(lex_==Lex::String&&!key_&&scalar_&&!scalar_->enum_literals.empty())text(value_bytes_);
     if(lex_==Lex::Number)text(number_);
@@ -136,7 +149,7 @@ class NativeToolSchemaState {
   struct Frame {Node schema,current;Want want;std::set<std::string> seen;std::size_t count{0};};
   Node root_,scalar_;std::vector<Frame> frames_;NativeJsonObjectState syntax_;
   Lex lex_{Lex::None};Escape escape_{Escape::None};
-  bool started_{false},done_{false},key_{false};std::size_t characters_{0};
+  bool started_{false},done_{false},key_{false};std::size_t characters_{0},ws_streak_{0};
   std::string key_bytes_,value_bytes_,number_,literal_;std::size_t literal_at_{0};unsigned unicode_{0},digits_{0};
   static bool ws(unsigned char c){return native_json_wire::space(char(c));}
   bool enum_prefix(std::string_view prefix)const{
@@ -278,7 +291,8 @@ class NativeToolSchemaState {
       // The same delimiter now belongs to the enclosing typed frame. The JSON
       // syntax engine already consumed it once; do not advance syntax twice.
     }
-    if(ws(c))return true;
+    if(ws(c)){if(ws_streak_>=kMaxWsStreak)return false;++ws_streak_;return true;}
+    ws_streak_=0;
     if(done_)return false;
     if(!started_){started_=true;return c=='{'&&start_value(root_,c);}
     if(frames_.empty())return false;auto& frame=frames_.back();

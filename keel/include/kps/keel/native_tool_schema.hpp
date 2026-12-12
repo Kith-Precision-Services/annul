@@ -157,6 +157,12 @@ inline std::shared_ptr<const NativeToolSchema> native_compile_tool_schema(std::s
       try{node->additional_schema=native_compile_tool_schema(value,depth+1,budget);}
       catch(const std::exception&){node->additional_schema=native_any_tool_schema();}
     }
+  } else if(!node->properties.empty()){
+    // Close tool-call objects that declare explicit properties when additionalProperties
+    // is omitted: prevents models from skipping wrapper keys (e.g. emitting flat item keys
+    // instead of {"asks":[...]}) and stalling at '}' because a required key is still missing.
+    // Open schemas with empty properties ({}) or explicit additionalProperties:true stay open.
+    node->additional=false;
   }
   if(fields.count("items")){
     try{node->items=native_compile_tool_schema(fields.at("items"),depth+1,budget);}

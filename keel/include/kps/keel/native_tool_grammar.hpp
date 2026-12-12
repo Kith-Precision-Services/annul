@@ -417,8 +417,38 @@ class HarmonyToolFsm {
   bool is_json_lex_none() const noexcept {
     return phase_ == Phase::Args && args_state_ && args_state_->is_lex_none();
   }
+  std::size_t json_ws_remaining() const noexcept {
+    return (phase_ == Phase::Args && args_state_) ? args_state_->ws_remaining() : 0;
+  }
   bool may_accept_json_non_ws_byte(unsigned char c) const {
     return phase_ == Phase::Args && args_state_ && args_state_->may_accept_first_non_ws_byte(c);
+  }
+  std::string diagnostic_state() const {
+    const char* p = "unknown";
+    switch (phase_) {
+      case Phase::HeaderStart: p = "HeaderStart"; break;
+      case Phase::HeaderChannel: p = "HeaderChannel"; break;
+      case Phase::HeaderRecipName: p = "HeaderRecipName"; break;
+      case Phase::HeaderPostNameChannel: p = "HeaderPostNameChannel"; break;
+      case Phase::HeaderChanRecipName: p = "HeaderChanRecipName"; break;
+      case Phase::HeaderPreMessage: p = "HeaderPreMessage"; break;
+      case Phase::HeaderConstrain: p = "HeaderConstrain"; break;
+      case Phase::BodyAnalysis: p = "BodyAnalysis"; break;
+      case Phase::BodyFinal: p = "BodyFinal"; break;
+      case Phase::Args: p = "Args"; break;
+      case Phase::AfterArgs: p = "AfterArgs"; break;
+      case Phase::BetweenMessages: p = "BetweenMessages"; break;
+      case Phase::ExpectAssistant: p = "ExpectAssistant"; break;
+      case Phase::Ended: p = "Ended"; break;
+    }
+    std::string out = std::string("phase=") + p;
+    if (phase_ == Phase::Args && args_state_) {
+      out += " lex=";
+      out += args_state_->diagnostic_lex();
+      out += " ws=";
+      out += std::to_string(args_state_->ws_streak());
+    }
+    return out;
   }
 
   // Zero-overhead fast check: true ONLY when this step must mask tokens.
@@ -426,10 +456,10 @@ class HarmonyToolFsm {
     if (phase_ == Phase::Ended) return false;
     const auto pol = compiled_->policy;
     if (phase_ == Phase::BodyAnalysis) {
-      // Thinking body is NEVER constrained except blocking premature EOG/<|call|>
-      // when a required call has not yet been emitted.
-      return (pol == ToolChoicePolicy::Required || pol == ToolChoicePolicy::Named) &&
-             calls_completed_ == 0;
+      // Thinking text is 100% unconstrained on the O(1) fast-body path, while
+      // always blocking stray <|call|> (invalid inside analysis in every mode)
+      // and premature EOG in Required/Named so selection and commit never disagree.
+      return true;
     }
     if (phase_ == Phase::BodyFinal) {
       // Visible prose is completely unconstrained in Auto/Required(post-call);
@@ -491,7 +521,7 @@ class HarmonyToolFsm {
       return "h-between:" + std::to_string(compiled_->hash) + ":" +
              std::to_string(calls_completed_ > 0);
     }
-    if (phase_ == Phase::AfterArgs) {
+    if (phase_ == Phase::AfterArgs && after_ws_ == 0) {
       return "h-after-args:" + std::to_string(compiled_->hash);
     }
     return {};
@@ -546,7 +576,7 @@ class HarmonyToolFsm {
       case Phase::Args:
         return args_state_ ? args_state_->may_accept_first_byte(c) : false;
       case Phase::AfterArgs:
-        return c == '<' || c == ' ' || c == '\n' || c == '\r' || c == '\t';
+        return c == '<' || (after_ws_ < 8 && (c == ' ' || c == '\n' || c == '\r' || c == '\t'));
     }
     return false;
   }
@@ -618,6 +648,7 @@ class HarmonyToolFsm {
   std::size_t calls_completed_{0};
   std::size_t selected_tool_{0};
   std::size_t expect_pos_{0};
+  std::size_t after_ws_{0};
   std::string buf_;
   std::optional<NativeToolSchemaState> args_state_;
 
@@ -678,6 +709,7 @@ class HarmonyToolFsm {
         i = end;
         if (args_state_->accepting()) {
           phase_ = Phase::AfterArgs;
+          after_ws_ = 0;
           buf_.clear();
         }
         continue;
@@ -940,7 +972,11 @@ class HarmonyToolFsm {
       }
 
       case Phase::AfterArgs: {
-        if (buf_.empty() && (c == ' ' || c == '\n' || c == '\r' || c == '\t')) return true;
+        if (buf_.empty() && (c == ' ' || c == '\n' || c == '\r' || c == '\t')) {
+          if (after_ws_ >= 8) return false;
+          ++after_ws_;
+          return true;
+        }
         buf_.push_back(c);
         if (is_prefix("<|call|>", buf_)) {
           if (buf_ == "<|call|>") {
@@ -1002,8 +1038,21 @@ class InklingToolFsm {
   bool is_json_lex_none() const noexcept {
     return phase_ == Phase::Args && args_state_ && args_state_->is_lex_none();
   }
+  std::size_t json_ws_remaining() const noexcept {
+    return (phase_ == Phase::Args && args_state_) ? args_state_->ws_remaining() : 0;
+  }
   bool may_accept_json_non_ws_byte(unsigned char c) const {
     return phase_ == Phase::Args && args_state_ && args_state_->may_accept_first_non_ws_byte(c);
+  }
+  std::string diagnostic_state() const {
+    std::string out = "phase=" + std::to_string(static_cast<int>(phase_));
+    if (phase_ == Phase::Args && args_state_) {
+      out += " lex=";
+      out += args_state_->diagnostic_lex();
+      out += " ws=";
+      out += std::to_string(args_state_->ws_streak());
+    }
+    return out;
   }
 
   bool is_active() const noexcept {
@@ -1538,10 +1587,18 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
         if (ok) out[id / 32] |= (1u << (id % 32));
       }
     } else if (json_lex_none) {
-      // Between JSON tokens: test ~60 pure-whitespace tokens plus only tokens
-      // whose FIRST NON-WHITESPACE BYTE is structurally legal (skips ~100K prose words!).
-      for (const std::uint32_t id : vocab_->pure_ws_tokens) {
-        out[id / 32] |= (1u << (id % 32));
+      // Between JSON tokens: test ~60 pure-whitespace tokens (bounded by remaining
+      // consecutive whitespace budget) plus only tokens whose FIRST NON-WHITESPACE BYTE
+      // is structurally legal (skips ~100K prose words!).
+      const std::size_t ws_rem = harmony_ ? harmony_->json_ws_remaining()
+                                          : inkling_->json_ws_remaining();
+      if (ws_rem > 0) {
+        for (const std::uint32_t id : vocab_->pure_ws_tokens) {
+          const auto& p = vocab_->pieces[id];
+          if (p && p->size() <= ws_rem) {
+            out[id / 32] |= (1u << (id % 32));
+          }
+        }
       }
       for (unsigned b = 0; b < 256u; ++b) {
         const bool may = harmony_
@@ -1617,6 +1674,9 @@ class NativeToolGrammarOwner : public NativeToolConstraint {
   }
   void record_mask_fire() const override {
     mask_fires_.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::string diagnostic_state() const override {
+    return harmony_ ? harmony_->diagnostic_state() : inkling_->diagnostic_state();
   }
 
   // Filter a speculative draft prefix against a probe copy so illegal draft

@@ -1606,12 +1606,15 @@ class HearthServer {
         total_tool_grammar_mask_fires_.fetch_add(fires, std::memory_order_relaxed);
       }
       if (fires > 0 || released) {
+        const std::string diag = (released || fires >= 16) ? s.tool_constraint->diagnostic_state() : std::string();
         std::fprintf(stderr,
-                     "annul_hearth_serve: [tool-grammar] req=%llu mask_fires=%llu released=%d reason=%s\n",
+                     "annul_hearth_serve: [tool-grammar] req=%llu mask_fires=%llu released=%d reason=%s%s%s\n",
                      static_cast<unsigned long long>(task->request_id),
                      static_cast<unsigned long long>(fires),
                      released ? 1 : 0,
-                     released ? s.tool_constraint->release_reason() : "none");
+                     released ? s.tool_constraint->release_reason() : "none",
+                     diag.empty() ? "" : " ",
+                     diag.c_str());
       }
     }
 

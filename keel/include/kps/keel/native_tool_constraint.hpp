@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace kps::keel {
@@ -53,9 +54,11 @@ class NativeToolConstraint {
   virtual std::unique_ptr<NativeToolConstraint> clone_probe() const { return nullptr; }
 
   // Observability: count how many decode steps actually had an illegal
-  // unconstrained top candidate masked by this constraint.
+  // unconstrained top candidate masked by this constraint, and expose a
+  // content-free structural state summary (phase/lex/ws_streak — never user text).
   virtual std::uint64_t mask_fire_count() const { return 0; }
   virtual void record_mask_fire() const {}
+  virtual std::string diagnostic_state() const { return {}; }
 };
 
 }  // namespace kps::keel
