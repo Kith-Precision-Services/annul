@@ -3371,7 +3371,12 @@ __global__ void __launch_bounds__(256) k_vellum_router_top8_sigmoid_bias_ragged(
 }
 
 // 4E. Device-side IQ2_XXS / IQ2_S / IQ3_S / MXFP4 decoders (branchless sign XOR + unscaled scale hoist).
-inline constexpr uint64_t kDevIq2XxsGrid[256] = {
+#if defined(__CUDACC__)
+__device__ __constant__
+#else
+inline
+#endif
+constexpr uint64_t kDevIq2XxsGrid[256] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull,
     0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x08080808082b0808ull,
     0x08080808082b082bull, 0x08080808082b2b08ull, 0x08080808082b2b2bull, 0x0808080819080819ull,

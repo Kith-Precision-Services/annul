@@ -8212,8 +8212,8 @@ __global__ void __launch_bounds__(128) k_engine_q8_0_wmma16x64_fused6_f32(
   constexpr int32_t kBm = 16;
   constexpr int32_t kBn = 64;
   constexpr int32_t kBk = 64;
-  using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
-  using f32_vec8_t = float __attribute__((ext_vector_type(8)));
+  using bf16_vec16_t = kps::keel::gpu_compat::bf16_vec16_t;
+  using f32_vec8_t = kps::keel::gpu_compat::f32_vec8_t;
 
   const int32_t g_n_tile = static_cast<int32_t>(blockIdx.x);
   const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * kBm;
@@ -8389,8 +8389,8 @@ __global__ void __launch_bounds__(128) k_engine_w_o_q8_wmma16x64_sconv_decode(
   constexpr int32_t kBm = 16;
   constexpr int32_t kBn = 64;
   constexpr int32_t kBk = 64;
-  using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
-  using f32_vec8_t = float __attribute__((ext_vector_type(8)));
+  using bf16_vec16_t = kps::keel::gpu_compat::bf16_vec16_t;
+  using f32_vec8_t = kps::keel::gpu_compat::f32_vec8_t;
 
   const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * kBn;
   if (tile_n >= D) return;
