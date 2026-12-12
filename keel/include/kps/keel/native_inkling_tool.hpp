@@ -9,6 +9,7 @@
 #pragma GCC diagnostic ignored "-Wmisleading-indentation"
 #endif
 #include "kps/keel/native_constraint_owner.hpp"
+#include "kps/keel/native_tool_constraint.hpp"
 #include "kps/keel/native_tool_schema.hpp"
 #include "kps/keel/native_tool_schema_state.hpp"
 #if defined(__GNUC__) || defined(__clang__)
@@ -817,7 +818,7 @@ class NativeInklingToolChoiceState {
 // Request-owned Inkling tool constraint owner with MaskMemo + speculative MaskPlan.
 // Directly parallels NativeJsonConstraintOwner while supporting both eager Required
 // and lazy Auto modes over Vellum's 200,058-token Inkling vocabulary.
-class NativeInklingConstraintOwner {
+class NativeInklingConstraintOwner : public NativeToolConstraint {
   struct MaskMemo {
     mutable std::mutex mutex;
     std::optional<std::vector<std::uint32_t>> all_allowed;
@@ -883,15 +884,25 @@ class NativeInklingConstraintOwner {
   NativeInklingConstraintOwner(const NativeInklingConstraintOwner&) = delete;
   NativeInklingConstraintOwner& operator=(const NativeInklingConstraintOwner&) = delete;
 
-  unsigned vocabulary_size() const {
-    return static_cast<unsigned>(vocabulary_->base.pieces.size());
+  std::size_t vocabulary_size() const override {
+    return vocabulary_->base.pieces.size();
   }
   std::uint64_t revision() const { return revision_; }
   const Binding& binding() const { return binding_; }
   InklingToolMode mode() const { return state_.mode(); }
-  bool is_active() const { return !ended_ && state_.is_active(); }
+  bool is_active() const override { return !ended_ && state_.is_active(); }
   bool accepting() const { return state_.accepting(); }
   bool ended() const { return ended_; }
+  std::uint64_t mask_fire_count() const override {
+    return mask_fires_.load(std::memory_order_relaxed);
+  }
+  void record_mask_fire() const override {
+    mask_fires_.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::unique_ptr<NativeToolConstraint> clone_probe() const override {
+    return std::unique_ptr<NativeInklingConstraintOwner>(
+        new NativeInklingConstraintOwner(*this, Snapshot{}));
+  }
 
   std::string selected_name() const { return state_.selected_name(); }
   std::string arguments() const { return state_.arguments(); }
@@ -915,7 +926,7 @@ class NativeInklingConstraintOwner {
     return id < vocabulary_->is_control.size() && vocabulary_->is_control[id] != 0u;
   }
 
-  bool is_token_allowed(std::uint32_t id) const {
+  bool is_token_allowed(std::uint32_t id) const override {
     if (ended_ || id >= vocabulary_->base.pieces.size()) return false;
     if (!state_.is_active()) return true;
     if (is_eog_token(id)) return state_.accepting();
@@ -963,7 +974,7 @@ class NativeInklingConstraintOwner {
   }
 
   // Convenience single-token accept (used by NativeVellumSampler).
-  bool accept_token(std::uint32_t id) {
+  bool accept_token(std::uint32_t id) override {
     auto trial = prepare({id});
     if (!trial) return false;
     return commit(*trial);
@@ -982,7 +993,7 @@ class NativeInklingConstraintOwner {
     MaskPlan out;
     out.owner_ = owner_;
     out.revision_ = revision_;
-    out.vocabulary_ = vocabulary_size();
+    out.vocabulary_ = static_cast<unsigned>(vocabulary_size());
     out.words_ = snapshot.allowed_words();
     const auto limit = std::min<std::size_t>(
         proposal.size(),
@@ -1018,7 +1029,7 @@ class NativeInklingConstraintOwner {
 
   // Compute packed bitset of allowed tokens (bit id%32 of word id/32), backed
   // by request-scoped MaskMemo for thinking and unbounded schema string states.
-  std::vector<std::uint32_t> allowed_words() const {
+  std::vector<std::uint32_t> allowed_words() const override {
     const std::size_t n = vocabulary_->base.pieces.size();
     const std::size_t n_words = (n + 31) / 32;
     std::vector<std::uint32_t> out(n_words, 0);
@@ -1118,6 +1129,7 @@ class NativeInklingConstraintOwner {
   std::uint64_t revision_{1};
   NativeInklingToolChoiceState state_;
   bool ended_{false};
+  mutable std::atomic<std::uint64_t> mask_fires_{0};
 };
 
 }  // namespace kps::keel

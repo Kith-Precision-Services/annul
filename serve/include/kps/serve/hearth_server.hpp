@@ -13,6 +13,7 @@
 #pragma once
 
 #include "kps/keel/hearth_aql_backend.hpp"
+#include "kps/keel/native_tool_grammar.hpp"
 #include "kps/keel/native_vellum_sampler.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/hearth_harmony.hpp"
@@ -336,7 +337,13 @@ class HearthNgramMapDrafter {
       kps::keel::VellumVerifyResult vr{};
       if (fast_gpu_greedy) {
         const uint32_t target_id = static_cast<uint32_t>(gpu_argmax_ids[static_cast<std::size_t>(j)]);
-        vr = kps::keel::VellumVerifyResult{target_id, target_id == draft_tok};
+        if (sampler.is_token_allowed_by_constraint(target_id)) {
+          vr = kps::keel::VellumVerifyResult{target_id, target_id == draft_tok};
+        } else {
+          const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
+          point_q[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
+          vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, point_q);
+        }
       } else {
         const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
         point_q[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
@@ -370,7 +377,14 @@ class HearthNgramMapDrafter {
       // All K drafts accepted (including K == 0): sample bonus token from row[K].
       uint32_t bonus_tok = 0;
       if (fast_gpu_greedy) {
-        bonus_tok = static_cast<uint32_t>(gpu_argmax_ids[static_cast<std::size_t>(n_draft)]);
+        const uint32_t cand = static_cast<uint32_t>(gpu_argmax_ids[static_cast<std::size_t>(n_draft)]);
+        if (sampler.is_token_allowed_by_constraint(cand)) {
+          bonus_tok = cand;
+        } else {
+          const float* bonus_row =
+              logits_span.data() + static_cast<std::size_t>(n_draft) * static_cast<std::size_t>(vocab_size);
+          bonus_tok = sampler.sample_logits(bonus_row, static_cast<std::size_t>(vocab_size));
+        }
       } else {
         const float* bonus_row =
             logits_span.data() + static_cast<std::size_t>(n_draft) * static_cast<std::size_t>(vocab_size);
@@ -450,6 +464,7 @@ struct HearthServerConfig {
   int32_t ngram_min{4};
   int32_t ngram_max{12};
   bool shared_ngram_map{true};
+  bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
   std::string current_date{"2026-01-01"};
   std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
 };
@@ -486,6 +501,12 @@ class HearthServer {
     if (!tokenizer_.loaded || !tokenizer_.encode_ready) {
       err = "HearthServer requires a loaded, encode-ready tokenizer";
       return false;
+    }
+    if (cfg_.enable_tool_grammar && !tool_vocab_) {
+      tool_vocab_ = kps::keel::NativeToolGrammarVocab::build(
+          tokenizer_,
+          kps::keel::ToolGrammarFamily::Harmony,
+          static_cast<std::size_t>(backend_.arch().vocab_size));
     }
 
     slots_.clear();
@@ -721,6 +742,10 @@ class HearthServer {
     out += ",\"params\":{\"n_predict\":-1,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":0}}";
     out += ",\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false}";
     out += ",\"lora_adapters_count\":" + std::to_string(cfg_.lora_adapters.size());
+    out += ",\"tool_grammar_enabled\":";
+    out += cfg_.enable_tool_grammar ? "true" : "false";
+    out += ",\"tool_grammar_mask_fires\":" +
+           std::to_string(total_tool_grammar_mask_fires_.load(std::memory_order_relaxed));
     out += "}";
     return out;
   }
@@ -1025,6 +1050,7 @@ class HearthServer {
     int32_t max_new_tokens{0};
     int32_t pending_input_token{-1};
     std::vector<int32_t> history;
+    std::unique_ptr<kps::keel::NativeToolGrammarOwner> tool_constraint;
     std::unique_ptr<kps::keel::NativeVellumSampler> sampler;
     HearthHarmonyStreamParser parser;
     HearthNgramTable local_ngram;
@@ -1279,8 +1305,39 @@ class HearthServer {
     return lru_slot;
   }
 
+  std::unique_ptr<kps::keel::NativeToolGrammarOwner> make_tool_constraint(
+      const HearthChatCompletionRequest& req) const {
+    if (!cfg_.enable_tool_grammar || !tool_vocab_) return nullptr;
+    if (req.tools.empty() && req.tool_choice.mode != HearthToolChoiceMode::None) {
+      return nullptr;
+    }
+    kps::keel::ToolChoicePolicy policy = kps::keel::ToolChoicePolicy::Auto;
+    switch (req.tool_choice.mode) {
+      case HearthToolChoiceMode::Auto: policy = kps::keel::ToolChoicePolicy::Auto; break;
+      case HearthToolChoiceMode::Required: policy = kps::keel::ToolChoicePolicy::Required; break;
+      case HearthToolChoiceMode::Named: policy = kps::keel::ToolChoicePolicy::Named; break;
+      case HearthToolChoiceMode::None: policy = kps::keel::ToolChoicePolicy::None; break;
+    }
+    std::vector<kps::keel::ToolGrammarSpec> specs;
+    specs.reserve(req.tools.size());
+    for (const auto& t : req.tools) {
+      kps::keel::ToolGrammarSpec sp;
+      sp.name = t.name;
+      sp.schema_json = t.parameters_json.empty() ? std::string("{}") : t.parameters_json;
+      specs.push_back(std::move(sp));
+    }
+    auto compiled = tool_grammar_cache_.get_or_compile(
+        kps::keel::ToolGrammarFamily::Harmony,
+        policy,
+        req.tool_choice.named_function,
+        specs);
+    return std::make_unique<kps::keel::NativeToolGrammarOwner>(tool_vocab_, std::move(compiled));
+  }
+
   std::unique_ptr<kps::keel::NativeVellumSampler> make_sampler(
-      const HearthChatCompletionRequest& req, bool& out_fallback_budget) const {
+      const HearthChatCompletionRequest& req,
+      bool& out_fallback_budget,
+      kps::keel::NativeToolConstraint* tool_constraint = nullptr) const {
     out_fallback_budget = false;
     kps::keel::VellumSamplerParams p;
     p.temperature = req.temperature;
@@ -1329,7 +1386,7 @@ class HearthServer {
     }
 
     return std::make_unique<kps::keel::NativeVellumSampler>(
-        static_cast<std::size_t>(backend_.arch().vocab_size), std::move(p), nullptr);
+        static_cast<std::size_t>(backend_.arch().vocab_size), std::move(p), tool_constraint);
   }
 
   bool admit_task_to_slot(SlotRuntime& s, std::shared_ptr<LaneTask> task, int32_t prefix_match) {
@@ -1370,7 +1427,10 @@ class HearthServer {
     s.history = s.task->prompt_tokens;
     s.use_fallback_reasoning_budget = false;
     s.fallback_analysis_tokens = 0;
-    s.sampler = make_sampler(s.task->req, s.use_fallback_reasoning_budget);
+    s.sampler.reset();
+    s.tool_constraint = make_tool_constraint(s.task->req);
+    s.sampler = make_sampler(
+        s.task->req, s.use_fallback_reasoning_budget, s.tool_constraint.get());
     s.parser = HearthHarmonyStreamParser("call_" + std::to_string(s.task->request_id) + "_");
     if (prefix_match == 0) {
       s.local_ngram.clear();
@@ -1539,8 +1599,20 @@ class HearthServer {
       s.last_used_seq = 0;
     }
 
+    if (s.tool_constraint) {
+      const uint64_t fires = s.tool_constraint->mask_fire_count();
+      if (fires > 0) {
+        total_tool_grammar_mask_fires_.fetch_add(fires, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "annul_hearth_serve: [tool-grammar] req=%llu mask_fires=%llu\n",
+                     static_cast<unsigned long long>(task->request_id),
+                     static_cast<unsigned long long>(fires));
+      }
+    }
+
     s.phase = SlotPhase::Idle;
     s.sampler.reset();
+    s.tool_constraint.reset();
     s.history.clear();
     s.pending_input_token = -1;
     s.kv_len = static_cast<int32_t>(s.cached_tokens.size());
@@ -1564,6 +1636,7 @@ class HearthServer {
     s.last_used_seq = 0;
     s.phase = SlotPhase::Idle;
     s.sampler.reset();
+    s.tool_constraint.reset();
     s.history.clear();
     s.pending_input_token = -1;
     s.kv_len = 0;
@@ -1777,6 +1850,10 @@ class HearthServer {
               s.draft_buf.clear();
             }
           }
+          if (s.tool_constraint && !s.draft_buf.empty() && s.tool_constraint->is_active()) {
+            const std::size_t legal_n = s.tool_constraint->filter_draft_prefix(s.draft_buf);
+            s.draft_buf.resize(legal_n);
+          }
         } else if (s.draft_cooldown > 0) {
           --s.draft_cooldown;
         }
@@ -1965,7 +2042,8 @@ class HearthServer {
           s.t_prefill_done = std::chrono::steady_clock::now();
           const uint32_t first_tok =
               (last_argmax_id >= 0 && s.sampler->params().temperature <= 0.0f &&
-               !s.sampler->reasoning_fsm().enabled())
+               !s.sampler->reasoning_fsm().enabled() &&
+               s.sampler->is_token_allowed_by_constraint(static_cast<uint32_t>(last_argmax_id)))
                   ? static_cast<uint32_t>(last_argmax_id)
                   : s.sampler->sample_logits(last_logit_ptr, static_cast<std::size_t>(vocab_size));
           (void)s.sampler->accept(first_tok, /*apply_constraints=*/true);
@@ -1989,6 +2067,9 @@ class HearthServer {
   const kps::keel::TokenizerTable& tokenizer_;
   HearthServerConfig cfg_;
   HearthNgramMapDrafter drafter_;
+  std::shared_ptr<const kps::keel::NativeToolGrammarVocab> tool_vocab_;
+  mutable kps::keel::NativeToolGrammarCache tool_grammar_cache_;
+  std::atomic<uint64_t> total_tool_grammar_mask_fires_{0};
   uint64_t created_epoch_{0};
 
   std::mutex lifecycle_mu_;

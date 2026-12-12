@@ -16,7 +16,7 @@ namespace kps::serve::borrowed {
 inline constexpr char mini_wide_tool_description[] = "Read a file by relative path";
 inline constexpr char mini_wide_tool_schema[] =
     R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false})";
-enum class MiniWideToolChoice { none, required, automatic };
+enum class MiniWideToolChoice { none, required, automatic, named };
 struct MiniWideToolInput {
     std::string messages_json;
     std::string tools_json;
@@ -29,6 +29,7 @@ struct MiniWideToolInput {
     std::string reasoning_effort{};
     std::string model_identity{};
     bool stream{true};
+    std::string named_tool{};
 };
 struct MiniWideToolResult {
     std::string arguments;

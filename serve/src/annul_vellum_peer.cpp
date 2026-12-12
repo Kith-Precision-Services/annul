@@ -10,6 +10,7 @@
 
 #include "kps/keel/native_inkling_tool.hpp"
 #include "kps/keel/native_json_wire.hpp"
+#include "kps/keel/native_tool_grammar.hpp"
 #include "kps/keel/native_tool_schema.hpp"
 #include "kps/keel/native_vellum_sampler.hpp"
 #include "kps/keel/tokenizer.hpp"
@@ -357,6 +358,8 @@ struct TurnContext {
   int32_t draw_budget{0};
   bool dynamic_prompt_budget{false};
   WideMultiDraftCohort* prefill_last_cohort{nullptr};
+  std::shared_ptr<const kps::keel::NativeToolGrammarVocab> grammar_vocab{};
+  kps::keel::NativeToolGrammarCache* grammar_cache{nullptr};
 };
 
 struct TurnExtras {
@@ -392,7 +395,9 @@ inline MiniWideToolResult generate_turn(
 
   const bool raw_completion = extras.raw_completion;
   const bool ignore_eos = extras.ignore_eos;
-  const bool tool_required = !raw_completion && input.tool_choice == MiniWideToolChoice::required;
+  const bool tool_named = !raw_completion && input.tool_choice == MiniWideToolChoice::named;
+  const bool tool_required =
+      !raw_completion && (input.tool_choice == MiniWideToolChoice::required || tool_named);
   const bool automatic = !raw_completion && input.tool_choice == MiniWideToolChoice::automatic;
   const bool tools_allowed = tool_required || automatic;
 
@@ -409,28 +414,43 @@ inline MiniWideToolResult generate_turn(
         render_vellum_oaicompat_prompt(input.messages_json, input.tools_json, prompt_opts);
   }
 
-  // 2. Build native Inkling tool-constraint owner & allowed-tool set when tools enabled.
-  std::optional<kps::keel::NativeInklingConstraintOwner> constraint_owner;
+  // 2. Build shared Keel tool-call grammar owner (Inkling family) & allowed-tool set.
+  std::unique_ptr<kps::keel::NativeToolGrammarOwner> constraint_owner;
   std::unordered_set<std::string> allowed_tools;
-  if (tools_allowed) {
-    const auto parsed_tools = parse_vellum_oaicompat_input({}, input.tools_json);
-    require(!parsed_tools.tools.empty(), "tools_allowed requires at least one tool declaration");
-    std::vector<kps::keel::NativeInklingToolSpec> specs;
-    specs.reserve(parsed_tools.tools.size());
-    for (const auto& t : parsed_tools.tools) {
-      kps::keel::NativeInklingToolSpec spec;
-      spec.name = t.name;
-      spec.schema_json = t.parameters_json.empty() ? std::string("{}") : t.parameters_json;
-      spec.schema = kps::keel::native_compile_tool_schema(spec.schema_json);
-      allowed_tools.insert(t.name);
-      specs.push_back(std::move(spec));
+  const bool grammar_enabled = !raw_completion && kps::keel::tool_grammar_env_enabled();
+  if (tools_allowed || grammar_enabled) {
+    std::vector<kps::keel::ToolGrammarSpec> specs;
+    if (tools_allowed) {
+      const auto parsed_tools = parse_vellum_oaicompat_input({}, input.tools_json);
+      require(!parsed_tools.tools.empty(), "tools_allowed requires at least one tool declaration");
+      specs.reserve(parsed_tools.tools.size());
+      for (const auto& t : parsed_tools.tools) {
+        if (tool_named && !input.named_tool.empty() && t.name != input.named_tool) continue;
+        kps::keel::ToolGrammarSpec spec;
+        spec.name = t.name;
+        spec.schema_json = t.parameters_json.empty() ? std::string("{}") : t.parameters_json;
+        allowed_tools.insert(t.name);
+        specs.push_back(std::move(spec));
+      }
+      require(!specs.empty(), "named tool_choice not found in offered tools");
     }
-    const kps::keel::NativeInklingConstraintOwner::Binding binding{
-        "vellum", request_id ? request_id : 1u, 1u};
-    constraint_owner.emplace(
-        binding, ctx.ink_vocab, std::move(specs),
-        tool_required ? kps::keel::InklingToolMode::Required : kps::keel::InklingToolMode::Auto,
-        /*allow_thinking=*/true);
+    if (grammar_enabled && (tools_allowed || input.tool_choice == MiniWideToolChoice::none)) {
+      auto gv = ctx.grammar_vocab;
+      if (!gv) {
+        gv = kps::keel::NativeToolGrammarVocab::build(
+            tok, kps::keel::ToolGrammarFamily::Inkling, count);
+      }
+      static kps::keel::NativeToolGrammarCache fallback_cache;
+      auto* cache = ctx.grammar_cache ? ctx.grammar_cache : &fallback_cache;
+      kps::keel::ToolChoicePolicy policy = kps::keel::ToolChoicePolicy::None;
+      if (tool_named) policy = kps::keel::ToolChoicePolicy::Named;
+      else if (tool_required) policy = kps::keel::ToolChoicePolicy::Required;
+      else if (automatic) policy = kps::keel::ToolChoicePolicy::Auto;
+      auto compiled = cache->get_or_compile(
+          kps::keel::ToolGrammarFamily::Inkling, policy, input.named_tool, specs);
+      constraint_owner = std::make_unique<kps::keel::NativeToolGrammarOwner>(
+          std::move(gv), std::move(compiled));
+    }
   }
 
   // 3. Configure clean-room Apache-2.0 CPU sampler + reasoning budget + speculative verifier.
@@ -459,7 +479,7 @@ inline MiniWideToolResult generate_turn(
   }
 
   kps::keel::NativeVellumSampler sampler(
-      count, sampler_params, constraint_owner ? &*constraint_owner : nullptr);
+      count, sampler_params, constraint_owner.get());
 
   struct PrepareGuard {
     MixedTurns& t;
@@ -1578,6 +1598,9 @@ int main(int argc, char** argv) try {
           "wrong vocabulary for Vellum");
   const auto ink_vocab = std::make_shared<const kps::keel::NativeInklingVocabulary>(
       kps::keel::build_inkling_constraint_vocabulary(tokenizer));
+  const auto grammar_vocab = kps::keel::NativeToolGrammarVocab::build(
+      tokenizer, kps::keel::ToolGrammarFamily::Inkling);
+  kps::keel::NativeToolGrammarCache grammar_cache;
 
   // Read the CLI template path if supplied (rendering is 100% native; /props exposes content + SHA-256).
   std::string template_text;
@@ -1713,6 +1736,8 @@ int main(int argc, char** argv) try {
         static_cast<int32_t>(draw_budget),
         managed && (is_inkwell_seat || (prompt_budget + static_cast<std::size_t>(draw_budget) == 499968u)),
         (mixed_gpu_frame && lanes >= 2) ? &prefill_last_cohort : nullptr,
+        grammar_vocab,
+        &grammar_cache,
     };
 
     const char* dspark_flag = std::getenv("ANNUL_WIDE_DSPARK_SAMPLED");

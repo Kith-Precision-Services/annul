@@ -12,11 +12,71 @@ class NativeToolSchemaState {
     if(!root_||!(root_->types&NativeToolSchema::Object))throw std::invalid_argument("tool arguments require an object schema");
   }
   bool accepting()const{return done_&&syntax_.accepting();}
+  bool may_accept_first_byte(unsigned char c)const{
+    if(done_)return false;
+    if(lex_==Lex::String){
+      if(key_){
+        const std::size_t n=key_bytes_.size();
+        const auto& frame=frames_.back();
+        if(frame.schema->additional)return true;
+        for(const auto& [name,unused]:frame.schema->properties){
+          if(frame.seen.count(name))continue;
+          const auto enc=native_schema_quote(name);
+          if(n<enc.size()&&enc.compare(0,n,key_bytes_)==0&&static_cast<unsigned char>(enc[n])==c)return true;
+        }
+        return false;
+      }
+      if(!scalar_->enum_literals.empty()){
+        const std::size_t n=value_bytes_.size();
+        for(const auto& lit:scalar_->enum_literals){
+          if(n<lit.size()&&lit.compare(0,n,value_bytes_)==0&&static_cast<unsigned char>(lit[n])==c)return true;
+        }
+        return false;
+      }
+      return c>=0x20;
+    }
+    if(lex_==Lex::Literal){
+      return literal_at_<literal_.size()&&c==static_cast<unsigned char>(literal_[literal_at_]);
+    }
+    if(lex_==Lex::Number){
+      return (c>='0'&&c<='9')||c=='-'||c=='+'||c=='.'||c=='e'||c=='E'||ws(c)||c==','||c=='}'||c==']';
+    }
+    if(ws(c))return true;
+    if(!started_)return c=='{';
+    if(frames_.empty())return false;
+    const auto& frame=frames_.back();
+    switch(frame.want){
+      case Want::KeyOrEnd: return c=='"'||c=='}';
+      case Want::Key: return c=='"';
+      case Want::Colon: return c==':';
+      case Want::ObjectComma: return c==','||c=='}';
+      case Want::ArrayComma: return c==','||c==']';
+      case Want::Value:
+      case Want::ArrayValueOrEnd:
+      case Want::ArrayValue: {
+        if(frame.want==Want::ArrayValueOrEnd&&c==']')return true;
+        const auto& sc=(frame.want==Want::Value)?frame.current:(frame.schema->items?frame.schema->items:native_any_tool_schema());
+        if(!sc)return true;
+        if(!sc->enum_literals.empty()){
+          for(const auto& lit:sc->enum_literals)if(!lit.empty()&&static_cast<unsigned char>(lit[0])==c)return true;
+          return false;
+        }
+        if(c=='{')return (sc->types&Schema::Object)!=0;
+        if(c=='[')return (sc->types&Schema::Array)!=0;
+        if(c=='"')return (sc->types&Schema::String)!=0;
+        if(c=='t'||c=='f')return (sc->types&Schema::Boolean)!=0;
+        if(c=='n')return (sc->types&Schema::Null)!=0;
+        if(c=='-'||(c>='0'&&c<='9'))return (sc->types&(Schema::Integer|Schema::Number))!=0;
+        return false;
+      }
+    }
+    return true;
+  }
   std::string word_cache_key()const{
     // Only unbounded value strings erase their character count. Keys, bounded
     // strings and partial escapes/UTF8 stay on the exact uncached scan path.
     if(lex_!=Lex::String||key_||escape_!=Escape::None||!syntax_.utf8_complete()||
-        !scalar_||scalar_->min_length||scalar_->max_length!=SIZE_MAX)return {};
+        !scalar_||!scalar_->enum_literals.empty()||scalar_->min_length||scalar_->max_length!=SIZE_MAX)return {};
     std::string out="typed-string-v1";
     const auto put=[&](std::uint64_t n){for(unsigned i=0;i<8;++i){out+=char(n&255);n>>=8;}};
     const auto text=[&](const std::string& s){put(s.size());out+=s;};
@@ -45,8 +105,22 @@ class NativeToolSchemaState {
   Node root_,scalar_;std::vector<Frame> frames_;NativeJsonObjectState syntax_;
   Lex lex_{Lex::None};Escape escape_{Escape::None};
   bool started_{false},done_{false},key_{false};std::size_t characters_{0};
-  std::string key_bytes_,number_,literal_;std::size_t literal_at_{0};unsigned unicode_{0},digits_{0};
+  std::string key_bytes_,value_bytes_,number_,literal_;std::size_t literal_at_{0};unsigned unicode_{0},digits_{0};
   static bool ws(unsigned char c){return native_json_wire::space(char(c));}
+  bool enum_prefix(std::string_view prefix)const{
+    if(!scalar_||scalar_->enum_literals.empty())return true;
+    for(const auto& lit:scalar_->enum_literals){
+      if(lit.compare(0,prefix.size(),prefix)==0)return true;
+    }
+    return false;
+  }
+  bool enum_exact(std::string_view value)const{
+    if(!scalar_||scalar_->enum_literals.empty())return true;
+    for(const auto& lit:scalar_->enum_literals){
+      if(lit==value)return true;
+    }
+    return false;
+  }
   bool finish_value(){
     if(frames_.empty()){done_=true;return true;}
     auto& frame=frames_.back();
@@ -66,7 +140,8 @@ class NativeToolSchemaState {
     for(const auto& [name,unused]:frame.schema->properties)if(!frame.seen.count(name)){
       const auto encoded=native_schema_quote(name);
       if(encoded.compare(0,key_bytes_.size(),key_bytes_)==0)return true;
-    }return false;
+    }
+    return false;
   }
   bool integer_prefix()const{
     if((scalar_->types&Schema::Number)||!(scalar_->types&Schema::Integer))return true;
@@ -86,6 +161,7 @@ class NativeToolSchemaState {
     }return false;
   }
   bool number_complete()const{
+    if(!enum_exact(number_))return false;
     try{const auto value=native_json_wire::number(number_,"tool number");
       if(!(scalar_->types&Schema::Number)&&std::floor(value)!=value)return false;
       return (!scalar_->minimum||value>=*scalar_->minimum)&&(!scalar_->maximum||value<=*scalar_->maximum);
@@ -93,30 +169,37 @@ class NativeToolSchemaState {
   }
   bool start_string(bool key,Node schema){
     key_=key;scalar_=std::move(schema);lex_=Lex::String;escape_=Escape::None;characters_=0;
-    key_bytes_=key?"\"":"";return !key||key_prefix();
+    key_bytes_=key?"\"":"";
+    value_bytes_=(!key&&!scalar_->enum_literals.empty())?"\"":"";
+    if(key)return key_prefix();
+    return scalar_->enum_literals.empty()||enum_prefix(value_bytes_);
   }
   bool start_value(Node schema,unsigned char c){
     scalar_=std::move(schema);
     if(c=='{'){
-      if(!(scalar_->types&Schema::Object))return false;
+      if(!(scalar_->types&Schema::Object)||!scalar_->enum_literals.empty())return false;
       frames_.push_back({scalar_,{},Want::KeyOrEnd,{}});return true;
     }
     if(c=='['){
-      if(!(scalar_->types&Schema::Array))return false;
+      if(!(scalar_->types&Schema::Array)||!scalar_->enum_literals.empty())return false;
       frames_.push_back({scalar_,{},Want::ArrayValueOrEnd,{}});return true;
     }
     if(c=='"')return (scalar_->types&Schema::String)&&start_string(false,scalar_);
     if(c=='t'||c=='f'||c=='n'){
       if(!(scalar_->types&(c=='n'?Schema::Null:Schema::Boolean)))return false;
-      literal_=c=='t'?"true":c=='f'?"false":"null";literal_at_=1;lex_=Lex::Literal;return true;
+      literal_=c=='t'?"true":c=='f'?"false":"null";
+      if(!enum_exact(literal_))return false;
+      literal_at_=1;lex_=Lex::Literal;return true;
     }
     if(c=='-'||(c>='0'&&c<='9')){
       if(!(scalar_->types&(Schema::Integer|Schema::Number)))return false;
-      number_=char(c);lex_=Lex::Number;return integer_prefix();
+      number_=char(c);lex_=Lex::Number;
+      return enum_prefix(number_)&&integer_prefix();
     }return false;
   }
   bool string_byte(unsigned char c){
     if(key_){key_bytes_+=char(c);if(!key_prefix())return false;}
+    else if(!scalar_->enum_literals.empty()){value_bytes_+=char(c);if(!enum_prefix(value_bytes_))return false;}
     if(escape_==Escape::None){
       if(c=='"'){
         lex_=Lex::None;
@@ -128,6 +211,7 @@ class NativeToolSchemaState {
           frame.current=found!=frame.schema->properties.end()?found->second:frame.schema->additional_schema?frame.schema->additional_schema:native_any_tool_schema();
           frame.want=Want::Colon;return true;
         }
+        if(!scalar_->enum_literals.empty()&&!enum_exact(value_bytes_))return false;
         return characters_>=scalar_->min_length&&finish_value();
       }
       if(!key_&&characters_>=scalar_->max_length&&(c&0xc0)!=0x80)return false;
@@ -156,7 +240,7 @@ class NativeToolSchemaState {
     if(lex_==Lex::Number){
       if((c>='0'&&c<='9')||c=='-'||c=='+'||c=='.'||c=='e'||c=='E'){
         if(!(scalar_->types&Schema::Number)&&(c=='.'||c=='e'||c=='E'||c=='+'))return false;
-        number_+=char(c);return integer_prefix();
+        number_+=char(c);return enum_prefix(number_)&&integer_prefix();
       }
       if(!number_complete())return false;lex_=Lex::None;if(!finish_value())return false;
       // The same delimiter now belongs to the enclosing typed frame. The JSON

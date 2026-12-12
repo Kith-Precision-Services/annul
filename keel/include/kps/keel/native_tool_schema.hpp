@@ -17,6 +17,8 @@ struct NativeToolSchema {
   std::shared_ptr<const NativeToolSchema> additional_schema,items;
   std::optional<double> minimum,maximum;
   std::size_t min_length{0},max_length{SIZE_MAX},min_items{0},max_items{SIZE_MAX};
+  // Canonical JSON literals permitted by "enum" or "const" (empty => unconstrained).
+  std::vector<std::string> enum_literals;
 };
 inline std::shared_ptr<const NativeToolSchema> native_any_tool_schema(){
   static const auto any=std::make_shared<const NativeToolSchema>();return any;
@@ -27,20 +29,46 @@ inline std::string native_schema_quote(const std::string& text){
     else if(c<32){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}else out+=char(c);}
   return out+'"';
 }
-// Compile only implemented keywords. Unknown constraints refuse before grant;
-// annotations are retained by the caller in the original prompt schema bytes.
+inline std::string native_canonical_scalar_literal(std::string_view raw,unsigned* out_type=nullptr){
+  using namespace native_json_wire;
+  while(!raw.empty()&&space(raw.front()))raw.remove_prefix(1);
+  while(!raw.empty()&&space(raw.back()))raw.remove_suffix(1);
+  if(raw.empty())return {};
+  if(raw.front()=='"'){
+    if(out_type)*out_type=NativeToolSchema::String;
+    return native_schema_quote(string(raw));
+  }
+  if(raw=="true"||raw=="false"){
+    if(out_type)*out_type=NativeToolSchema::Boolean;
+    return std::string(raw);
+  }
+  if(raw=="null"){
+    if(out_type)*out_type=NativeToolSchema::Null;
+    return "null";
+  }
+  if(raw.front()=='-'||(raw.front()>='0'&&raw.front()<='9')){
+    const double v=number(raw,"schema enum number");
+    if(out_type)*out_type=(std::floor(v)==v)?(NativeToolSchema::Integer|NativeToolSchema::Number):NativeToolSchema::Number;
+    return std::string(raw);
+  }
+  return {};
+}
+// Compile JSON Schema into a NativeToolSchema tree.
+// Enforces: type, properties, required, additionalProperties, items, enum, const,
+// nullable, anyOf/oneOf (union merge), minimum, maximum, minLength, maxLength,
+// minItems, maxItems. Unknown annotation keywords (format, pattern, $defs, etc.)
+// are safely ignored rather than failing request admission.
 inline std::shared_ptr<const NativeToolSchema> native_compile_tool_schema(std::string_view raw,unsigned depth=0,unsigned* budget=nullptr){
   using namespace native_json_wire;
   unsigned local=0;if(!budget)budget=&local;
+  while(!raw.empty()&&space(raw.front()))raw.remove_prefix(1);
+  while(!raw.empty()&&space(raw.back()))raw.remove_suffix(1);
   if(depth==0){NativeJsonObjectState syntax;const auto document="{\"schema\":"+std::string(raw)+"}";
     if(!syntax.advance(document)||!syntax.accepting())throw std::invalid_argument("invalid schema JSON");}
   if(depth>=64||++*budget>4096)throw std::invalid_argument("native schema depth/node bound exceeded");
   if(raw=="true")return native_any_tool_schema();
   if(raw=="false")throw std::invalid_argument("false/unsatisfiable tool schema unsupported");
   const auto fields=object(raw);auto node=std::make_shared<NativeToolSchema>();
-  const std::set<std::string> implemented={"type","properties","required","additionalProperties","items","minimum","maximum","minLength","maxLength","minItems","maxItems"};
-  const std::set<std::string> annotations={"description","title","default","examples","$schema","$comment"};
-  for(const auto& [key,value]:fields)if(!implemented.count(key)&&!annotations.count(key))throw std::invalid_argument("unsupported native schema keyword: "+key);
   if(fields.count("type")){
     auto type=[](const std::string& name)->unsigned{
       if(name=="object")return NativeToolSchema::Object;if(name=="array")return NativeToolSchema::Array;
@@ -53,16 +81,64 @@ inline std::shared_ptr<const NativeToolSchema> native_compile_tool_schema(std::s
     else node->types=type(string(value));
     if(!node->types)throw std::invalid_argument("empty schema type union");
   }
+  if(fields.count("nullable")&&fields.at("nullable")=="true"){
+    node->types|=NativeToolSchema::Null;
+  }
+  for(const char* comb:{"anyOf","oneOf"}){
+    if(!fields.count(comb))continue;
+    const auto branches=array(fields.at(comb));
+    if(branches.empty())continue;
+    unsigned merged_types=0;
+    bool all_have_enum=true;
+    std::vector<std::string> merged_enums;
+    for(auto br:branches){
+      const auto sub=native_compile_tool_schema(br,depth+1,budget);
+      merged_types|=sub->types;
+      if(sub->enum_literals.empty())all_have_enum=false;
+      else for(const auto& lit:sub->enum_literals)merged_enums.push_back(lit);
+      if(sub->types&NativeToolSchema::Object){
+        for(const auto& [k,v]:sub->properties)node->properties.emplace(k,v);
+      }
+      if((sub->types&NativeToolSchema::Array)&&sub->items&&!node->items)node->items=sub->items;
+    }
+    if(merged_types)node->types=merged_types;
+    if(all_have_enum&&!merged_enums.empty())node->enum_literals=std::move(merged_enums);
+  }
+  if(fields.count("enum")){
+    const auto items=array(fields.at("enum"));
+    unsigned enum_types=0;
+    bool all_scalar=true;
+    std::vector<std::string> lits;
+    for(auto it:items){
+      unsigned t=0;
+      const auto lit=native_canonical_scalar_literal(it,&t);
+      if(lit.empty()){all_scalar=false;break;}
+      enum_types|=t;
+      if(std::find(lits.begin(),lits.end(),lit)==lits.end())lits.push_back(lit);
+    }
+    if(all_scalar&&!lits.empty()){
+      node->enum_literals=std::move(lits);
+      if(!fields.count("type"))node->types=enum_types;
+      else node->types&=enum_types;
+      if(!node->types)node->types=enum_types;
+    }
+  }
+  if(fields.count("const")){
+    unsigned t=0;
+    const auto lit=native_canonical_scalar_literal(fields.at("const"),&t);
+    if(!lit.empty()){
+      node->enum_literals={lit};
+      if(!fields.count("type"))node->types=t;
+    }
+  }
   if(fields.count("properties"))for(const auto& [key,value]:object(fields.at("properties")))
     node->properties.emplace(key,native_compile_tool_schema(value,depth+1,budget));
   if(fields.count("required"))for(auto value:array(fields.at("required")))
-    if(!node->required.insert(string(value)).second)throw std::invalid_argument("duplicate required property");
+    node->required.insert(string(value));
   if(fields.count("additionalProperties")){
     const auto value=fields.at("additionalProperties");node->additional=value!="false";
     if(value!="true"&&value!="false")node->additional_schema=native_compile_tool_schema(value,depth+1,budget);
   }
-  for(const auto& key:node->required)if(!node->properties.count(key)&&!node->additional)
-    throw std::invalid_argument("required property forbidden by additionalProperties:false");
   if(fields.count("items"))node->items=native_compile_tool_schema(fields.at("items"),depth+1,budget);
   if(fields.count("minimum"))node->minimum=number(fields.at("minimum"),"schema minimum");
   if(fields.count("maximum"))node->maximum=number(fields.at("maximum"),"schema maximum");
@@ -97,6 +173,10 @@ inline bool native_tool_schema_value(const NativeToolSchema& schema,std::string_
     if(values.size()<schema.min_items||values.size()>schema.max_items)return false;
     const auto child=schema.items?schema.items:native_any_tool_schema();
     for(auto value:values)if(!native_tool_schema_value(*child,value,depth+1))return false;return true;
+  }
+  if(!schema.enum_literals.empty()){
+    const auto lit=native_canonical_scalar_literal(raw);
+    if(lit.empty()||std::find(schema.enum_literals.begin(),schema.enum_literals.end(),lit)==schema.enum_literals.end())return false;
   }
   if(raw.front()=='"'){
     if(!(schema.types&NativeToolSchema::String))return false;const auto text=string(raw);

@@ -276,6 +276,8 @@ if(ANNUL_BUILD_TESTS)
     "keel/tests/tokenizer_inkling2_test.cpp")
   annul_add_vellum_test(annul_native_vellum_sampler_test
     "keel/tests/native_vellum_sampler_test.cpp")
+  annul_add_vellum_test(annul_native_tool_grammar_test
+    "keel/tests/native_tool_grammar_test.cpp")
 
   # Wave 1C: Algorithmic E8 lattice quantization & VellumHipBackend ABI
   annul_add_vellum_test(annul_e8_lattice_quant_test

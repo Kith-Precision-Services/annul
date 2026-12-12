@@ -55,6 +55,7 @@ struct CliOptions {
   int32_t draft_max{8};
   int32_t prefill_chunk{2048};
   bool enable_aql_rings{true};
+  bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
   int32_t device_ordinal{0};
   std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
   std::string loop_sidecar_path;
@@ -82,6 +83,7 @@ void print_usage(const char* argv0) {
       << "  --draft-max <N>                Max draft tokens per lane (default: 8)\n"
       << "  --prefill-chunk <N>            Max prefill chunk rows per frame (default: 2048)\n"
       << "  --no-aql-rings                 Disable Catalyst AQL replay rings\n"
+      << "  --no-tool-grammar              Disable grammar-enforced tool calling (lab probe; default: on)\n"
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
       << "  -h, --help                     Show this message\n";
 }
@@ -233,6 +235,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.prefill_chunk = static_cast<int32_t>(n);
     } else if (arg == "--no-aql-rings") {
       opts.enable_aql_rings = false;
+    } else if (arg == "--no-tool-grammar") {
+      opts.enable_tool_grammar = false;
     } else if (arg == "--device") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -318,6 +322,7 @@ int main(int argc, char** argv) {
   srv_cfg.prefill_chunk_size = opts.prefill_chunk;
   srv_cfg.speculative_mode = opts.speculative;
   srv_cfg.draft_max = opts.draft_max;
+  srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
   srv_cfg.lora_adapters = opts.lora_adapters;
 
   kps::serve::HearthServer server(*backend, tokenizer, srv_cfg);
@@ -358,6 +363,7 @@ int main(int argc, char** argv) {
             << " kv_quant=" << kps::keel::tq_kv::kv_quant_mode_name(kv.global_kv_quant)
             << " kv_pool_tokens=" << kv.total_token_capacity
             << " speculative=" << kps::serve::hearth_speculative_mode_name(opts.speculative)
+            << " tool_grammar=" << (opts.enable_tool_grammar ? "on" : "off")
             << " draft_max=" << opts.draft_max
             << " loras=" << opts.lora_adapters.size()
             << "\n";

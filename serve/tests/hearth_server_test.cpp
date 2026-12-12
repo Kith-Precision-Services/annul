@@ -1371,6 +1371,87 @@ void test_swa_wrap_prefix_guard_and_chat_template_kwargs(const TokenizerTable& t
   std::cout << "[PASS] test_swa_wrap_prefix_guard_and_chat_template_kwargs\n";
 }
 
+void test_tool_grammar_enforcement_and_props(const TokenizerTable& tok) {
+  // End-to-end HearthServer test: offered ONLY {card_asks}, tool_choice="required".
+  // Even when the backend's preferred script tries to call un-offered "search",
+  // the shared NativeToolGrammarOwner masks the illegal token so "search" can NEVER
+  // be emitted, increments tool_grammar_mask_fires in /props, and respects the
+  // lab kill-switch (enable_tool_grammar = false).
+  {
+    MockHearthAqlBackend backend(tok, [&](const std::string&) {
+      // Model tries to think freely then emit un-offered "search" tool call.
+      return encode_harmony_script(
+          tok,
+          "<|channel|>analysis<|message|>Need to inspect.<|end|>"
+          "<|start|>assistant to=functions.search<|channel|>commentary<|message|>{\"q\":\"x\"}<|call|>");
+    }, 0);
+
+    HearthServerConfig cfg{};
+    cfg.max_slots = 2;
+    cfg.max_ctx_per_slot = 4096;
+    cfg.speculative_mode = HearthSpeculativeMode::None;
+    cfg.enable_tool_grammar = true;
+    HearthServer server(backend, tok, cfg);
+    std::string err;
+    assert(server.start(err));
+    assert(server.props_json().find("\"tool_grammar_enabled\":true") != std::string::npos);
+
+    const std::string body = R"json({
+      "model": "hearth-v6",
+      "max_tokens": 96,
+      "temperature": 0.0,
+      "tools": [{
+        "type": "function",
+        "function": {
+          "name": "card_asks",
+          "description": "Record card asks",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "asks": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+            },
+            "required": ["asks"],
+            "additionalProperties": false
+          }
+        }
+      }],
+      "tool_choice": "required",
+      "messages": [{"role": "user", "content": "Extract asks."}]
+    })json";
+
+    const auto r = server.handle_chat_json(body, "scope-grammar");
+    assert(r.http_status == 200);
+    // Un-offered "search" MUST NEVER appear as a tool_call name!
+    assert(r.body.find("\"name\":\"search\"") == std::string::npos);
+    // Mask MUST have fired at least once when blocking "search"!
+    assert(server.props_json().find("\"tool_grammar_mask_fires\":0") == std::string::npos);
+
+    server.stop();
+  }
+
+  // Lab kill-switch (--no-tool-grammar / enable_tool_grammar = false)
+  {
+    MockHearthAqlBackend backend(tok, [&](const std::string&) {
+      return encode_harmony_script(
+          tok,
+          "<|channel|>analysis<|message|>Free.<|end|>"
+          "<|start|>assistant to=functions.search<|channel|>commentary<|message|>{\"q\":\"x\"}<|call|>");
+    }, 0);
+    HearthServerConfig cfg{};
+    cfg.max_slots = 2;
+    cfg.max_ctx_per_slot = 4096;
+    cfg.speculative_mode = HearthSpeculativeMode::None;
+    cfg.enable_tool_grammar = false;
+    HearthServer server(backend, tok, cfg);
+    std::string err;
+    assert(server.start(err));
+    assert(server.props_json().find("\"tool_grammar_enabled\":false") != std::string::npos);
+    server.stop();
+  }
+
+  std::cout << "[PASS] test_tool_grammar_enforcement_and_props\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1383,6 +1464,7 @@ int main() {
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
   test_swa_wrap_prefix_guard_and_chat_template_kwargs(tok);
+  test_tool_grammar_enforcement_and_props(tok);
   std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
   return 0;
 }

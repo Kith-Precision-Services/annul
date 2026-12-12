@@ -7,6 +7,7 @@
 #pragma once
 
 #include "kps/keel/native_inkling_tool.hpp"
+#include "kps/keel/native_tool_constraint.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -234,7 +235,7 @@ class NativeVellumSampler {
   };
 
   NativeVellumSampler(std::size_t vocab_size, VellumSamplerParams params,
-                      NativeInklingConstraintOwner* constraint = nullptr)
+                      NativeToolConstraint* constraint = nullptr)
       : vocab_size_(vocab_size),
         params_(std::move(params)),
         rng_(params_.seed),
@@ -260,6 +261,12 @@ class NativeVellumSampler {
   const VellumSamplerParams& params() const { return params_; }
   const VellumReasoningBudgetFsm& reasoning_fsm() const { return reasoning_; }
   const std::vector<Candidate>& last_distribution() const { return compact_; }
+  bool has_active_constraint() const noexcept {
+    return constraint_ != nullptr && constraint_->is_active();
+  }
+  bool is_token_allowed_by_constraint(std::uint32_t id) const {
+    return !has_active_constraint() || constraint_->is_token_allowed(id);
+  }
 
   // Advance sampler state on an accepted token.
   // Prompt tokens should pass apply_constraints=false so they do not advance
@@ -743,6 +750,7 @@ class NativeVellumSampler {
       compact_.push_back(Candidate{u_id, u_max, 1.0});
       return u_id;
     }
+    constraint_->record_mask_fire();
     const auto mask_words = constraint_->allowed_words();
     return select_greedy(logits, &mask_words, forbidden);
   }
@@ -770,6 +778,7 @@ class NativeVellumSampler {
         collect_above_cutoff_range(logits, 0, vocab_size_, tau0, forbidden);
 
         std::size_t kept = 0;
+        const std::size_t raw_candidates = compact_.size();
         float legal_max = -std::numeric_limits<float>::infinity();
         std::uint32_t legal_max_id = 0;
         for (std::size_t i = 0; i < compact_.size(); ++i) {
@@ -782,6 +791,9 @@ class NativeVellumSampler {
               legal_max_id = c.token;
             }
           }
+        }
+        if (kept < raw_candidates) {
+          constraint_->record_mask_fire();
         }
         compact_.resize(kept);
         if (kept > 0) {
@@ -797,6 +809,15 @@ class NativeVellumSampler {
           return;
         }
       }
+      // Check whether unconstrained argmax is illegal to accurately count mask fires.
+      {
+        float u_max = 0.0f;
+        std::uint32_t u_id = 0;
+        find_max(logits, nullptr, forbidden, &u_max, &u_id);
+        if (!constraint_->is_token_allowed(u_id)) {
+          constraint_->record_mask_fire();
+        }
+      }
       const auto mask_words = constraint_->allowed_words();
       build_distribution(logits, &mask_words, forbidden);
       return;
@@ -805,12 +826,16 @@ class NativeVellumSampler {
     // Grammar-after-filter retry: filter compact_ directly via is_token_allowed.
     build_distribution(logits, nullptr, forbidden);
     std::size_t kept = 0;
+    const std::size_t raw_candidates = compact_.size();
     double sum = 0.0;
     for (std::size_t i = 0; i < compact_.size(); ++i) {
       if (constraint_->is_token_allowed(compact_[i].token)) {
         compact_[kept++] = compact_[i];
         sum += compact_[i].prob;
       }
+    }
+    if (kept < raw_candidates) {
+      constraint_->record_mask_fire();
     }
     if (kept > 0 && sum > 0.0) {
       compact_.resize(kept);
@@ -953,7 +978,7 @@ class NativeVellumSampler {
   VellumSamplerParams params_;
   VellumDeterministicRng rng_;
   VellumReasoningBudgetFsm reasoning_;
-  NativeInklingConstraintOwner* constraint_{nullptr};
+  NativeToolConstraint* constraint_{nullptr};
   std::vector<Candidate> compact_;
   std::vector<ResidualEntry> residual_;
 };
