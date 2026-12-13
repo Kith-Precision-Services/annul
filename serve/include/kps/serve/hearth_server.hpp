@@ -329,7 +329,7 @@ class HearthNgramMapDrafter {
         (sampler.params().temperature <= 0.0f) &&
         !sampler.reasoning_fsm().enabled();
 
-    std::vector<kps::keel::VellumProposalEntry> point_q(1);
+    if (verify_point_q_.empty()) verify_point_q_.resize(1);
     bool stopped = false;
 
     for (int32_t j = 0; j < n_draft; ++j) {
@@ -341,13 +341,13 @@ class HearthNgramMapDrafter {
           vr = kps::keel::VellumVerifyResult{target_id, target_id == draft_tok};
         } else {
           const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
-          point_q[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
-          vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, point_q);
+          verify_point_q_[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
+          vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, verify_point_q_);
         }
       } else {
         const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
-        point_q[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
-        vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, point_q);
+        verify_point_q_[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
+        vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, verify_point_q_);
       }
       const int32_t tok = static_cast<int32_t>(vr.token);
       (void)sampler.accept(vr.token, /*apply_constraints=*/true);
@@ -442,6 +442,7 @@ class HearthNgramMapDrafter {
 
   HearthNgramDrafterConfig cfg_;
   HearthNgramTable shared_table_;
+  std::vector<kps::keel::VellumProposalEntry> verify_point_q_;
   std::atomic<uint64_t> total_proposed_{0};
   std::atomic<uint64_t> total_accepted_{0};
 };

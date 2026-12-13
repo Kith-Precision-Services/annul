@@ -800,7 +800,8 @@ class NativeVellumSampler {
       const float margin =
           (params_.top_p > 0.0f && params_.top_p < 0.9999f) ? 24.0f : 28.0f;
 
-      const bool has_cutoff = use_min_p || (params_.top_k <= 0);
+      const bool use_tail_cutoff = !use_min_p && (params_.temperature > 0.0f);
+      const bool has_cutoff = use_min_p || use_tail_cutoff;
       bool mask_fire_recorded = false;
       if (has_cutoff || fast_body) {
         float tau0 = -std::numeric_limits<float>::infinity();
@@ -808,7 +809,7 @@ class NativeVellumSampler {
           tau0 = (params_.min_p >= 1.0f)
                      ? u_max
                      : (u_max + scale * std::log(params_.min_p));
-        } else if (params_.top_k <= 0) {
+        } else if (use_tail_cutoff) {
           tau0 = u_max - margin * params_.temperature;
         }
         compact_.clear();
@@ -835,8 +836,11 @@ class NativeVellumSampler {
             }
           }
           compact_.resize(kept);
-          if (kept > 0) {
-            if (has_cutoff) {
+          const bool top_k_satisfied =
+              (params_.top_k <= 0) || use_min_p ||
+              (kept >= static_cast<std::size_t>(params_.top_k));
+          if (kept > 0 && top_k_satisfied) {
+            if (has_cutoff && (params_.top_k <= 0 || use_min_p)) {
               const float tau_legal = use_min_p
                   ? ((params_.min_p >= 1.0f)
                          ? legal_max
@@ -970,6 +974,7 @@ class NativeVellumSampler {
     //   p_i / p_max = exp((z_i - z_max) / scale) >= min_p
     //   <=> z_i >= z_max + scale * log(min_p).
     float cutoff = -std::numeric_limits<float>::infinity();
+    bool top_k_tail_cutoff = false;
     if (use_min_p) {
       if (params_.min_p >= 1.0f) {
         cutoff = max_logit;
@@ -978,40 +983,52 @@ class NativeVellumSampler {
             params_.min_p_before_temp ? 1.0f : params_.temperature;
         cutoff = max_logit + scale * std::log(params_.min_p);
       }
-    } else if (params_.top_k <= 0 && params_.temperature > 0.0f) {
+    } else if (params_.temperature > 0.0f) {
       // Prune negligible-mass tail before sorting/exp over 200K vocab:
       // exp(-24) ~= 3.8e-11; exp(-28) * 200K ~= 1.4e-7.
+      // When top_k > 0, if >= top_k candidates survive above cutoff, the exact
+      // top_k set is guaranteed to be a subset; otherwise we fall back to -inf.
       const float margin =
           (params_.top_p > 0.0f && params_.top_p < 0.9999f) ? 24.0f : 28.0f;
       cutoff = max_logit - margin * params_.temperature;
+      top_k_tail_cutoff = (params_.top_k > 0);
     }
 
-    if (!mask_words) {
-      collect_above_cutoff_range(logits, 0, vocab_size_, cutoff, forbidden);
-    } else {
-      const std::size_t n_words = mask_words->size();
-      for (std::size_t w = 0; w < n_words; ++w) {
-        std::uint32_t bits = (*mask_words)[w];
-        if (bits == 0u) continue;
-        const std::size_t base = w * 32;
-        if (bits == 0xFFFFFFFFu && base + 32 <= vocab_size_) {
-          collect_above_cutoff_range(logits, base, base + 32, cutoff,
-                                     forbidden);
-          continue;
-        }
-        while (bits != 0u) {
-          const unsigned bit = ctz32(bits);
-          bits &= (bits - 1u);
-          const std::size_t id = base + bit;
-          if (id >= vocab_size_) break;
-          if (forbidden && id == *forbidden) continue;
-          const float val = logits[id];
-          if (std::isfinite(val) && val >= cutoff) {
-            compact_.push_back(
-                Candidate{static_cast<std::uint32_t>(id), val, 0.0});
+    auto collect_all = [&](float c_thresh) {
+      compact_.clear();
+      if (!mask_words) {
+        collect_above_cutoff_range(logits, 0, vocab_size_, c_thresh, forbidden);
+      } else {
+        const std::size_t n_words = mask_words->size();
+        for (std::size_t w = 0; w < n_words; ++w) {
+          std::uint32_t bits = (*mask_words)[w];
+          if (bits == 0u) continue;
+          const std::size_t base = w * 32;
+          if (bits == 0xFFFFFFFFu && base + 32 <= vocab_size_) {
+            collect_above_cutoff_range(logits, base, base + 32, c_thresh,
+                                       forbidden);
+            continue;
+          }
+          while (bits != 0u) {
+            const unsigned bit = ctz32(bits);
+            bits &= (bits - 1u);
+            const std::size_t id = base + bit;
+            if (id >= vocab_size_) break;
+            if (forbidden && id == *forbidden) continue;
+            const float val = logits[id];
+            if (std::isfinite(val) && val >= c_thresh) {
+              compact_.push_back(
+                  Candidate{static_cast<std::uint32_t>(id), val, 0.0});
+            }
           }
         }
       }
+    };
+
+    collect_all(cutoff);
+    if (top_k_tail_cutoff &&
+        compact_.size() < static_cast<std::size_t>(params_.top_k)) {
+      collect_all(-std::numeric_limits<float>::infinity());
     }
 
     finalize_compact_distribution(max_logit, max_id);

@@ -105,6 +105,110 @@ kernel void k_metal_copy_f32(
   if (i < a.n) a.dst[i] = a.src[i];
 }
 
+// Deterministic FP32 row-wise argmax over [0, vocab_unpadded) with smallest-ID tie-break.
+// Grid: (n_rows, 1, 1), Block: (256, 1, 1) (8 SIMD32 groups).
+struct MetalRowArgmaxF32Args {
+  device const float* logits;
+  device int*         argmax_out;
+  int                 n_rows;
+  int                 row_stride;
+  int                 vocab_unpadded;
+};
+
+kernel void k_metal_row_argmax_f32(
+    constant MetalRowArgmaxF32Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int row = int(tgid.x);
+  if (row >= a.n_rows) return;
+  device const float* src = a.logits + ulong(row) * ulong(a.row_stride);
+
+  const int wave = int(tid >> 5u);
+  const int lane = int(tid & 31u);
+  const int v_unpad = a.vocab_unpadded;
+
+  float best_v = 0.0f;
+  int best_i = v_unpad;
+
+  // Bit-level finite check so Metal fast-math (-ffinite-math-only) never drops NaN/Inf guards.
+  if ((ulong(src) & 15ul) == 0ul) {
+    const int n4 = v_unpad >> 2;
+    device const float4* src4 = (device const float4*)src;
+    for (int i4 = int(tid); i4 < n4; i4 += 256) {
+      const float4 v = src4[i4];
+      const int base = i4 << 2;
+      if ((as_type<uint>(v.x) & 0x7fffffffu) < 0x7f800000u &&
+          (best_i == v_unpad || v.x > best_v || (v.x == best_v && base < best_i))) {
+        best_v = v.x;
+        best_i = base;
+      }
+      if ((as_type<uint>(v.y) & 0x7fffffffu) < 0x7f800000u &&
+          (best_i == v_unpad || v.y > best_v || (v.y == best_v && (base + 1) < best_i))) {
+        best_v = v.y;
+        best_i = base + 1;
+      }
+      if ((as_type<uint>(v.z) & 0x7fffffffu) < 0x7f800000u &&
+          (best_i == v_unpad || v.z > best_v || (v.z == best_v && (base + 2) < best_i))) {
+        best_v = v.z;
+        best_i = base + 2;
+      }
+      if ((as_type<uint>(v.w) & 0x7fffffffu) < 0x7f800000u &&
+          (best_i == v_unpad || v.w > best_v || (v.w == best_v && (base + 3) < best_i))) {
+        best_v = v.w;
+        best_i = base + 3;
+      }
+    }
+    for (int i = (n4 << 2) + int(tid); i < v_unpad; i += 256) {
+      const float val = src[i];
+      if ((as_type<uint>(val) & 0x7fffffffu) < 0x7f800000u &&
+          (best_i == v_unpad || val > best_v || (val == best_v && i < best_i))) {
+        best_v = val;
+        best_i = i;
+      }
+    }
+  } else {
+    for (int i = int(tid); i < v_unpad; i += 256) {
+      const float val = src[i];
+      if ((as_type<uint>(val) & 0x7fffffffu) < 0x7f800000u &&
+          (best_i == v_unpad || val > best_v || (val == best_v && i < best_i))) {
+        best_v = val;
+        best_i = i;
+      }
+    }
+  }
+
+  for (ushort off = 16; off > 0; off >>= 1) {
+    const float ov = simd_shuffle_xor(best_v, off);
+    const int oi = simd_shuffle_xor(best_i, off);
+    if (oi < v_unpad && (best_i == v_unpad || ov > best_v || (ov == best_v && oi < best_i))) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+
+  threadgroup float s_v[8];
+  threadgroup int s_i[8];
+  if (lane == 0) {
+    s_v[wave] = best_v;
+    s_i[wave] = best_i;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    float gv = 0.0f;
+    int gi = v_unpad;
+    for (int w = 0; w < 8; ++w) {
+      const float wv = s_v[w];
+      const int wi = s_i[w];
+      if (wi < v_unpad && (gi == v_unpad || wv > gv || (wv == gv && wi < gi))) {
+        gv = wv;
+        gi = wi;
+      }
+    }
+    a.argmax_out[row] = (gi < v_unpad) ? gi : 0;
+  }
+}
+
 struct MetalCopyU16Args {
   device const ushort* src;
   device ushort*       dst;

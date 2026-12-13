@@ -426,6 +426,17 @@ int main() {
       df.decode[1] = {1, 0, 1, dec1, true};
       assert(eng.forward_mixed_frame(df, out, err));
       for (float v : out.logits) assert(std::isfinite(v));
+      assert(static_cast<int32_t>(out.argmax_ids.size()) == df.total_logit_rows());
+      const int32_t V = eng.arch().vocab_size;
+      for (int32_t r = 0; r < df.total_logit_rows(); ++r) {
+        const float* row = out.logits.data() + static_cast<size_t>(r) * static_cast<size_t>(V);
+        int32_t ref_i = 0;
+        float ref_v = row[0];
+        for (int32_t v = 1; v < V; ++v) {
+          if (row[v] > ref_v) { ref_v = row[v]; ref_i = v; }
+        }
+        assert(out.argmax_ids[static_cast<size_t>(r)] == ref_i);
+      }
       return std::vector<float>(out.logits.begin(), out.logits.begin() + 32);
     };
 

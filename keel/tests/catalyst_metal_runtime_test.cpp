@@ -433,14 +433,50 @@ void test_device_arena_burst_and_simdgroup() {
     std::filesystem::remove_all(tmp_dir, ec);
   }
 
-  // 8. Verify full production keel/src/metal/ directory compile & 97/97 kernel table resolve!
+  // 8. Verify full production keel/src/metal/ directory compile & kernel table resolve + live GPU argmax!
   {
     MetalModule prod_mod;
     assert(prod_mod.load_default_directory(dev, err));
-    assert(prod_mod.kernel_count() >= 97u);
+    assert(prod_mod.kernel_count() >= 98u);
     kps::keel::detail::CatalystKernelTable kt{};
     assert(kt.resolve_all(prod_mod, err));
-    std::printf("[catalyst_metal_runtime_test] production MetalModule resolved %zu kernels OK\n",
+    assert(kt.row_argmax_f32 != nullptr);
+
+    // Live Apple Silicon Metal GPU test of k_metal_row_argmax_f32:
+    // Tests unaligned row stride (1026 -> row 1 is 8B not 16B aligned!), NaN/Inf skip,
+    // all-negative row, and smallest-ID tie-break across 3 rows.
+    const int32_t n_rows = 3;
+    const int32_t row_stride = 1026;
+    const int32_t vocab_unpadded = 1025;
+    MetalUmaAlloc log_buf{};
+    MetalUmaAlloc out_buf{};
+    assert(dev.alloc_shared(static_cast<size_t>(n_rows * row_stride) * sizeof(float), log_buf, err));
+    assert(dev.alloc_shared(static_cast<size_t>(n_rows) * sizeof(int32_t), out_buf, err));
+    auto* lp = static_cast<float*>(log_buf.host_ptr);
+    for (int32_t i = 0; i < n_rows * row_stride; ++i) lp[i] = -50.0f;
+    // Row 0 (16B aligned): tie at 7.5 between id=513 and id=900, plus NaN at id=10, plus huge padded tail at 1025.
+    lp[0 * row_stride + 10] = std::numeric_limits<float>::quiet_NaN();
+    lp[0 * row_stride + 513] = 7.5f;
+    lp[0 * row_stride + 900] = 7.5f;
+    lp[0 * row_stride + 1025] = 999.0f;  // padded beyond vocab_unpadded: must be ignored!
+    // Row 1 (8B aligned, exercises scalar path): peak at id=1024 (-2.5f among -50.0f), +Inf at id=3 ignored.
+    lp[1 * row_stride + 3] = std::numeric_limits<float>::infinity();
+    lp[1 * row_stride + 1024] = -2.5f;
+    // Row 2 (16B aligned): peak at id=0 (-10.0f).
+    lp[2 * row_stride + 0] = -10.0f;
+
+    MetalBurstBuilder burst(dev);
+    assert(burst.push_args(*kt.row_argmax_f32, static_cast<uint32_t>(n_rows), 1, 1, 256, 1, 1, false, err,
+                           log_buf.dev_ptr, out_buf.dev_ptr, n_rows, row_stride, vocab_unpadded));
+    assert(burst.submit_and_wait(err));
+    const auto* ids = static_cast<const int32_t*>(out_buf.host_ptr);
+    assert(ids[0] == 513);
+    assert(ids[1] == 1024);
+    assert(ids[2] == 0);
+    dev.free_shared(out_buf);
+    dev.free_shared(log_buf);
+
+    std::printf("[catalyst_metal_runtime_test] production MetalModule resolved %zu kernels + GPU row_argmax_f32 OK\n",
                 prod_mod.kernel_count());
   }
 

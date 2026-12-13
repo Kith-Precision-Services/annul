@@ -3408,53 +3408,67 @@ __global__ void __launch_bounds__(256) k_hearth_argmax_f32(
   const int32_t lane = tid & 31;
 
   const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
-  float bv = -1e38f;
-  int32_t bi = 0;
-  bool found = false;
+  float bv = -INFINITY;
+  int32_t bi = V;
 
-  const int32_t v4 = V >> 2;
-  const float4* row4 = reinterpret_cast<const float4*>(row);
-  for (int32_t c = tid; c < v4; c += 256) {
-    const float4 x = row4[c];
-    const int32_t base = c << 2;
-    if (x.x == x.x && (!found || x.x > bv)) { bv = x.x; bi = base; found = true; }
-    if (x.y == x.y && (!found || x.y > bv)) { bv = x.y; bi = base + 1; found = true; }
-    if (x.z == x.z && (!found || x.z > bv)) { bv = x.z; bi = base + 2; found = true; }
-    if (x.w == x.w && (!found || x.w > bv)) { bv = x.w; bi = base + 3; found = true; }
-  }
-  for (int32_t c = (v4 << 2) + tid; c < V; c += 256) {
-    const float val = row[c];
-    if (val == val && (!found || val > bv)) { bv = val; bi = c; found = true; }
+  auto consider = [&](float val, int32_t idx) __attribute__((always_inline)) {
+    if (val == val && (val > bv || (val == bv && idx < bi))) {
+      bv = val;
+      bi = idx;
+    }
+  };
+
+  if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u) {
+    const int32_t v4 = V >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (int32_t c = tid; c < v4; c += 256) {
+      const float4 x = row4[c];
+      const int32_t base = c << 2;
+      consider(x.x, base);
+      consider(x.y, base + 1);
+      consider(x.z, base + 2);
+      consider(x.w, base + 3);
+    }
+    for (int32_t c = (v4 << 2) + tid; c < V; c += 256) {
+      consider(row[c], c);
+    }
+  } else {
+    for (int32_t c = tid; c < V; c += 256) {
+      consider(row[c], c);
+    }
   }
 
 #pragma unroll
   for (int32_t off = 16; off > 0; off >>= 1) {
     const float ov = __shfl_xor(bv, off, 32);
     const int32_t oi = __shfl_xor(bi, off, 32);
-    const bool of = (__shfl_xor(found ? 1 : 0, off, 32) != 0);
-    if (of && (!found || ov > bv || (ov == bv && oi < bi))) {
-      bv = ov; bi = oi; found = true;
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
     }
   }
 
   __shared__ float sVal[8];
   __shared__ int32_t sId[8];
   if (lane == 0) {
-    sVal[wave] = found ? bv : -1e38f;
-    sId[wave] = found ? bi : 0;
+    sVal[wave] = bv;
+    sId[wave] = bi;
   }
   __syncthreads();
 
   if (wave == 0) {
-    float wv = (lane < 8) ? sVal[lane] : -1e38f;
-    int32_t wi = (lane < 8) ? sId[lane] : 0;
+    float wv = (lane < 8) ? sVal[lane] : -INFINITY;
+    int32_t wi = (lane < 8) ? sId[lane] : V;
 #pragma unroll
     for (int32_t off = 4; off > 0; off >>= 1) {
       const float ov = __shfl_xor(wv, off, 32);
       const int32_t oi = __shfl_xor(wi, off, 32);
-      if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+      if (ov > wv || (ov == wv && oi < wi)) {
+        wv = ov;
+        wi = oi;
+      }
     }
-    if (lane == 0) out_ids[m] = wi;
+    if (lane == 0) out_ids[m] = (wi < V) ? wi : 0;
   }
 }
 

@@ -1376,7 +1376,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
     out.logits = std::span<float>(
         static_cast<float*>(logits_buf_.cpu_ptr),
         static_cast<size_t>(M_logit) * static_cast<size_t>(arch_.vocab_size));
-    out.argmax_ids = {};
+    out.argmax_ids = (M_logit > 0)
+        ? std::span<const int32_t>(
+              reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.argmax_ids_off),
+              static_cast<size_t>(M_logit))
+        : std::span<const int32_t>{};
     return true;
   }
 
@@ -2229,6 +2233,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
       }
+
+      if (!emit(k_.argmax_f32, M_logit, 1, 1, 256, 1, 1,
+                [&](catalyst::KernargPacker& kp) {
+                  return kp.push_ptr(logits_buf_.va, err) &&
+                         kp.push_ptr(sc_va(sc_.argmax_ids_off), err) &&
+                         kp.push<int32_t>(M_logit, err) &&
+                         kp.push<int32_t>(arch_.vocab_size, err);
+                })) {
+        return false;
+      }
     }
 
     if (prebaked) {
@@ -2815,6 +2829,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     // Final RMSNorm + Unembed for requested logit rows.
     const int32_t M_logit = static_cast<int32_t>(logit_rows.size());
     host_logits_.assign(static_cast<size_t>(M_logit) * static_cast<size_t>(arch_.vocab_size), 0.0f);
+    host_argmax_ids_.assign(static_cast<size_t>(M_logit), 0);
     if (M_logit > 0) {
       std::vector<float> lh(static_cast<size_t>(M_logit) * D);
       std::vector<float> lhn(static_cast<size_t>(M_logit) * D);
@@ -2826,8 +2841,22 @@ class HearthAqlEngine final : public HearthAqlBackend {
       rmsnorm(lh.data(), reinterpret_cast<const float*>(host_weights_.output_norm.data), lhn.data(), M_logit);
       q8_matvec(host_weights_.output_weight.data, nullptr, lhn.data(), host_logits_.data(),
                 M_logit, arch_.vocab_size, D, false);
+      for (int32_t m = 0; m < M_logit; ++m) {
+        const float* row = host_logits_.data() + static_cast<size_t>(m) * static_cast<size_t>(arch_.vocab_size);
+        float bv = -std::numeric_limits<float>::infinity();
+        int32_t bi = arch_.vocab_size;
+        for (int32_t v = 0; v < arch_.vocab_size; ++v) {
+          const float val = row[v];
+          if (val == val && (val > bv || (val == bv && v < bi))) {
+            bv = val;
+            bi = v;
+          }
+        }
+        host_argmax_ids_[static_cast<size_t>(m)] = (bi < arch_.vocab_size) ? bi : 0;
+      }
     }
     out.logits = std::span<float>(host_logits_.data(), host_logits_.size());
+    out.argmax_ids = std::span<const int32_t>(host_argmax_ids_.data(), host_argmax_ids_.size());
     out.ring_replayed = false;
     return true;
   }
@@ -2865,6 +2894,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
   std::vector<uint16_t> host_glob_k_sc_, host_glob_v_sc_;
   std::vector<int32_t> host_page_table_;
   std::vector<float> host_logits_;
+  std::vector<int32_t> host_argmax_ids_;
 };
 
 }  // namespace kps::keel

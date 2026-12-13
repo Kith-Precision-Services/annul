@@ -678,6 +678,61 @@ void test_vellum_200k_scale_fast_path() {
             << " ms for 2 full steps)\n";
 }
 
+void test_top_k_two_stage_cutoff_exactness() {
+  // 1. Realistic 201K-vocab Hearth Ballroom profile (temp=1.0, top_p=1.0, top_k=100, min_p=0.0)
+  //    where >= 100 tokens lie above max_logit - 28*temp: verifies exact top-100 retention.
+  {
+    VellumSamplerParams params;
+    params.temperature = 1.0f;
+    params.top_p = 1.0f;
+    params.top_k = 100;
+    params.min_p = 0.0f;
+    params.seed = 42;
+    NativeVellumSampler sampler(201088, params);
+
+    std::vector<float> logits(201088, -40.0f);
+    for (int i = 0; i < 150; ++i) {
+      logits[static_cast<std::size_t>(1000 + i * 7)] = 10.0f - 0.05f * static_cast<float>(i);
+    }
+    const std::uint32_t tok = sampler.sample_logits(logits.data(), logits.size());
+    require(sampler.last_distribution().size() == 100u,
+            "top_k=100 must keep exactly 100 candidates on 201K vocab");
+    require(sampler.last_distribution().front().token == 1000u,
+            "top_k=100 highest candidate must be token 1000");
+    require(sampler.last_distribution().back().token == 1000u + 99u * 7u,
+            "top_k=100 100th candidate must be token 1693");
+    require(tok >= 1000u && tok <= 1000u + 99u * 7u, "sampled token must be in top-100");
+  }
+
+  // 2. Extreme synthetic fallback where fewer than top_k tokens exceed max - 28*temp:
+  //    verifies exact fallback collects the full top-k set without truncation.
+  {
+    VellumSamplerParams params;
+    params.temperature = 1.0f;
+    params.top_p = 1.0f;
+    params.top_k = 5;
+    params.min_p = 0.0f;
+    params.seed = 7;
+    NativeVellumSampler sampler(64, params);
+
+    std::vector<float> logits(64, -100.0f);
+    logits[3] = 50.0f;    // only 1 token above 50 - 28 = 22
+    logits[11] = -10.0f;  // below cutoff, still must be in top-5!
+    logits[17] = -20.0f;
+    logits[23] = -30.0f;
+    logits[29] = -40.0f;
+    (void)sampler.sample_logits(logits.data(), logits.size());
+    require(sampler.last_distribution().size() == 5u,
+            "top_k=5 extreme tail fallback must still retain all 5 top tokens");
+    require(sampler.last_distribution()[0].token == 3u &&
+                sampler.last_distribution()[1].token == 11u &&
+                sampler.last_distribution()[4].token == 29u,
+            "top_k=5 extreme tail fallback order must be exact");
+  }
+
+  std::cout << "PASS top_k two-stage cutoff exactness (201K fast path + extreme fallback)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -689,6 +744,7 @@ int main() {
     test_reasoning_budget_zero_and_positive();
     test_leviathan_speculative_unbiasedness();
     test_vellum_200k_scale_fast_path();
+    test_top_k_two_stage_cutoff_exactness();
     std::cout << "ALL NATIVE VELLUM SAMPLER + INKLING TOOL TESTS PASSED\n";
     return 0;
   } catch (const std::exception& e) {

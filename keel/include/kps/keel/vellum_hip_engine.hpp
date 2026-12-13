@@ -9799,6 +9799,7 @@ struct CatalystKernelTable {
            r("k_metal_embed_bf16", embed_lookup_bf16) &&
            r("k_metal_f32_to_bf16", f32_to_bf16) &&
            r("k_metal_copy_f32", copy_f32) &&
+           r("k_metal_row_argmax_f32", row_argmax_f32) &&
            r("k_metal_copy_u16", copy_u16) &&
            r("k_metal_zero_f32", zero_f32) &&
            r("k_metal_add_f32", vec_add_f32) &&
@@ -20332,7 +20333,6 @@ class VellumHipEngine final : public VellumHipBackend {
             logit_rows, D, arch_.vocab_size, arch_.logit_softcap);
 #endif
       }
-#if !defined(ANNUL_HAS_CATALYST_METAL)
       const int32_t v_unpad =
           (arch_.vocab_unpadded > 0 && arch_.vocab_unpadded <= arch_.vocab_size)
               ? arch_.vocab_unpadded
@@ -20344,7 +20344,6 @@ class VellumHipEngine final : public VellumHipBackend {
           static_cast<const float*>(dev_scratch_.logits.dev_ptr),
           static_cast<int32_t*>(dev_scratch_.argmax_ids.dev_ptr),
           logit_rows, arch_.vocab_size, v_unpad);
-#endif
     }
     prof_end(PB_UNEMBED);
     };  // end launch_forward_body
@@ -20436,7 +20435,6 @@ class VellumHipEngine final : public VellumHipBackend {
     out.argmax_ready = false;
     if (logit_rows > 0) {
       std::atomic_thread_fence(std::memory_order_acquire);
-#if !defined(ANNUL_HAS_CATALYST_METAL)
       if (static_cast<int32_t>(out.argmax_ids.size()) >= logit_rows) {
         if (!download_slice_d2h(out.argmax_ids.data(), dev_scratch_.argmax_ids,
                                 static_cast<size_t>(logit_rows) * sizeof(int32_t), err)) {
@@ -20444,7 +20442,6 @@ class VellumHipEngine final : public VellumHipBackend {
         }
         out.argmax_ready = true;
       }
-#endif
       if (!out.skip_logits_d2h || !out.argmax_ready) {
         const size_t copy_bytes =
             static_cast<size_t>(logit_rows) * static_cast<size_t>(arch_.vocab_size) * sizeof(float);
