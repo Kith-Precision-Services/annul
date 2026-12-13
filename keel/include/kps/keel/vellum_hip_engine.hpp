@@ -315,31 +315,32 @@ __global__ void __launch_bounds__(256) k_engine_row_argmax_f32(
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
 
-  float best_v = -INFINITY;
+  float best_v = 0.0f;
   int32_t best_i = vocab_unpadded;
+  auto consider = [&](float val, int32_t idx) __attribute__((always_inline)) {
+    uint32_t bits = 0u;
+    __builtin_memcpy(&bits, &val, 4);
+    if ((bits & 0x7fffffffu) < 0x7f800000u &&
+        (best_i == vocab_unpadded || val > best_v || (val == best_v && idx < best_i))) {
+      best_v = val;
+      best_i = idx;
+    }
+  };
   if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
     const int32_t v4 = vocab_unpadded & ~3;
     for (int32_t col = tid * 4; col < v4; col += 1024) {
       const float4 v = *reinterpret_cast<const float4*>(src + col);
-      if (v.x > best_v || (v.x == best_v && col < best_i)) { best_v = v.x; best_i = col; }
-      if (v.y > best_v || (v.y == best_v && (col + 1) < best_i)) { best_v = v.y; best_i = col + 1; }
-      if (v.z > best_v || (v.z == best_v && (col + 2) < best_i)) { best_v = v.z; best_i = col + 2; }
-      if (v.w > best_v || (v.w == best_v && (col + 3) < best_i)) { best_v = v.w; best_i = col + 3; }
+      consider(v.x, col);
+      consider(v.y, col + 1);
+      consider(v.z, col + 2);
+      consider(v.w, col + 3);
     }
     for (int32_t col = v4 + tid; col < vocab_unpadded; col += 256) {
-      const float val = src[col];
-      if (val > best_v || (val == best_v && col < best_i)) {
-        best_v = val;
-        best_i = col;
-      }
+      consider(src[col], col);
     }
   } else {
     for (int32_t col = tid; col < vocab_unpadded; col += 256) {
-      const float val = src[col];
-      if (val > best_v || (val == best_v && col < best_i)) {
-        best_v = val;
-        best_i = col;
-      }
+      consider(src[col], col);
     }
   }
 
@@ -347,7 +348,8 @@ __global__ void __launch_bounds__(256) k_engine_row_argmax_f32(
   for (int32_t off = 16; off > 0; off >>= 1) {
     const float ov = __shfl_xor(best_v, off, 32);
     const int32_t oi = __shfl_xor(best_i, off, 32);
-    if (ov > best_v || (ov == best_v && oi < best_i)) {
+    if (oi < vocab_unpadded &&
+        (best_i == vocab_unpadded || ov > best_v || (ov == best_v && oi < best_i))) {
       best_v = ov;
       best_i = oi;
     }
@@ -366,7 +368,8 @@ __global__ void __launch_bounds__(256) k_engine_row_argmax_f32(
     int32_t gi = s_i[0];
 #pragma unroll
     for (int32_t w = 1; w < 8; ++w) {
-      if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) {
+      if (s_i[w] < vocab_unpadded &&
+          (gi == vocab_unpadded || s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi))) {
         gv = s_v[w];
         gi = s_i[w];
       }

@@ -3408,11 +3408,15 @@ __global__ void __launch_bounds__(256) k_hearth_argmax_f32(
   const int32_t lane = tid & 31;
 
   const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
-  float bv = -INFINITY;
+  float bv = 0.0f;
   int32_t bi = V;
 
+  // Bit-level finite check so -ffast-math (-ffinite-math-only) never drops NaN/Inf guards.
   auto consider = [&](float val, int32_t idx) __attribute__((always_inline)) {
-    if (val == val && (val > bv || (val == bv && idx < bi))) {
+    uint32_t bits = 0u;
+    __builtin_memcpy(&bits, &val, 4);
+    if ((bits & 0x7fffffffu) < 0x7f800000u &&
+        (bi == V || val > bv || (val == bv && idx < bi))) {
       bv = val;
       bi = idx;
     }
@@ -3442,7 +3446,7 @@ __global__ void __launch_bounds__(256) k_hearth_argmax_f32(
   for (int32_t off = 16; off > 0; off >>= 1) {
     const float ov = __shfl_xor(bv, off, 32);
     const int32_t oi = __shfl_xor(bi, off, 32);
-    if (ov > bv || (ov == bv && oi < bi)) {
+    if (oi < V && (bi == V || ov > bv || (ov == bv && oi < bi))) {
       bv = ov;
       bi = oi;
     }
@@ -3457,13 +3461,13 @@ __global__ void __launch_bounds__(256) k_hearth_argmax_f32(
   __syncthreads();
 
   if (wave == 0) {
-    float wv = (lane < 8) ? sVal[lane] : -INFINITY;
+    float wv = (lane < 8) ? sVal[lane] : 0.0f;
     int32_t wi = (lane < 8) ? sId[lane] : V;
 #pragma unroll
     for (int32_t off = 4; off > 0; off >>= 1) {
       const float ov = __shfl_xor(wv, off, 32);
       const int32_t oi = __shfl_xor(wi, off, 32);
-      if (ov > wv || (ov == wv && oi < wi)) {
+      if (oi < V && (wi == V || ov > wv || (ov == wv && oi < wi))) {
         wv = ov;
         wi = oi;
       }
