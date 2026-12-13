@@ -4,7 +4,9 @@
 This document records verified end-to-end measurements of **Annul's clean-room Apache-2.0 Catalyst-AQL direct `/dev/kfd` runtime** (zero ROCm/HIP/HSA host linkage, `250/250` zero-spill `gfx1151` HSACO kernels) on **AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X UMA)** serving **Inkling-2-Mini (`IQ2_M` GGUF + DSpark `Q8_0` speculative drafter, 24 physical -> 48 looped layers, 200,058 vocab)**.
 
 > **Measured Live vs. Step-Time Estimate Summary (At a Glance)**
-> - **Measured Live HTTP+SSE (`24 × 1M` lanes, `8M` shared `TQ4` Global KV pool, `6 s` boot, `2.1 GiB` host RSS):**
+> - **Measured Live HTTP+SSE — Latest (`annul` `d4b510b`, 2026-12-12, `24` lanes × `1M` logical slot ctx in `8M` shared `TQ4` Global KV pool, DSpark `dl=2`, `temp=0`, merge-sort `256` tok):**
+>   - `C=1`: **`44.7 tok/s`** (`TTFT 305 ms`) · `C=4`: **`90.8 agg tok/s`** (`22.70` agg÷4, `24.3` mean req rate) · `C=8`: **`129.9 agg tok/s`** (`16.24` agg÷8, `16.7` mean req rate, `TTFT 367 ms`) · `C=16`: **`195.1 agg tok/s`** (`12.19` agg÷16, `12.7` mean req rate) · **`C=24` (full lanes): `236.5 agg tok/s`** (`9.85` agg÷24, `10.5` mean req rate, `TTFT 626 ms`, `59.4%` DSpark accept) · Deep `47,552`-tok needle: **PASS** (`1,485 tok/s` prefill).
+> - **Measured Live HTTP+SSE — Wave 12 Baseline (`24 × 1M` logical lanes, `8M` shared `TQ4` Global KV pool, `6 s` boot, `2.1 GiB` host RSS):**
 >   - `C=1`: **`34.6–34.7 tok/s`** · `C=8`: **`57.5 agg tok/s`** (`96.2 agg` on `~495`-tok 160-gen short bursts) · `C=16`: **`65.3–75.9 agg tok/s`** (`139.0 agg` short burst) · **`C=24` (peak): `82.8 agg tok/s`** (`2,304` tok in `27.84 s`, `24/24` PASS; `103.6 agg` on `~6.8K`-tok medium callers) · `C=48` short burst: **`168.0` diverse / `201.7` identical agg tok/s** (`48/48` PASS).
 > - **Step-Time Estimates (AQL Prebaked Replay, raw GPU step ceiling without HTTP/SSE/scheduler overhead):**
 >   - `C=1 dl=2`: **`64.9 tok/s`** (`30.82 ms`) · `C=8 dl=2`: **`271.2 agg tok/s`** (`58.99 ms`) · `C=32 dl=3`: **`592.4 agg tok/s`** (`162.06 ms`) · `C=48 dl=3`: **`637.6 agg tok/s`** (`225.85 ms`).
@@ -100,3 +102,35 @@ Eliminating `~15.6 GiB` of unused host-side `dspark_slots_` backing on GPU build
 - **Exact math (`17 * 23`):** **PASS** (`391`).
 - **Required structured tool call (`read_file config.toml`):** **PASS** (`finish_reason=tool_calls`, `1.54 s`).
 - **Deep `TQ4` needle-in-a-haystack (`26,053` tokens & `38,047` tokens):** **PASS** (exact recall at `26K` and `38K`, `0` SWA wrap corruption).
+
+---
+
+## 5. Live HTTP+SSE Update (`annul` `d4b510b`, 2026-12-12) — 24-Layer SOA MoE (`fdot2`), Zero-Spill WMMA DSpark, GPU Argmax
+
+- **Commit & Date:** `annul` `main` `d4b510ba52cdd7fdc84d997c73d04ec7b96bd8a6` (`d4b510b`), measured live `2026-12-12`.
+- **Hardware & Runtime:** AMD Ryzen AI Max+ 395 Strix Halo (`gfx1151`, 128 GB UMA), unified single-process `annul_vellum_serve` (`TCP_NODELAY`), Catalyst-AQL direct `/dev/kfd` (`KFD_MAPS=1`, `BAD_MAPPED_LIBS=0`, `ZERO_SPILLS_OK` — `0 B` private scratch across entire HSACO).
+- **Model & Serving Shape:** `Vellum v3` (`Vellum-v3-house-IQ2_M.gguf`) + `DSpark` (`Q8_0`, `dl=2`), `--slots 24`, `--ctx 1048576` (`1M` logical per-slot context ceiling), `--kv-quant tq4 --kv-pool-tokens 8388608` (`8M` shared physical Global KV token pool shared elastically across all `24` lanes; gateway/caller concurrency caps are configured separately).
+- **What Changed in `d4b510b`:**
+  1. Zero-extra-VRAM 16B-aligned SOA MoE decode (`fdot2`) and prefill (Wave32 WMMA) across all 24 Vellum layers (`IQ2_S`/`IQ3_S` W13+W2), `0 B` stack spills.
+  2. Single-pass FP16 Wave32-WMMA DSpark unembed screen (`k_dspark_unembed_screen_q8_0_wmma<16/32>`) with LDS top-2 merge (`0 B` private scratch spill on `gfx1151`).
+  3. Alignment-safe GPU row argmax (`skip_logits_d2h`) with O(1) grammar constraint check + on-demand `read_logits_row` fallback, batched `commit_slots_many`, and dead CPU `sconv` shadow-copy skip.
+- **Exact Reproducible Workload:** Streaming `POST /v1/chat/completions` (`stream=true`, `stream_options={"include_usage":true}`, `temperature=0.0`, `max_tokens=256`), prompt:
+  `"[Request #i] Write a clean Python implementation of merge sort with brief inline comments explaining each step, followed by a short complexity analysis."` (distinct `[Request #i]` prefix per concurrent lane).
+- **Metric Definitions:**
+  - **Wall Aggregate `tok/s`** = `sum(completion_tokens) / batch_wall_seconds` (wall clock including TTFT).
+  - **Agg ÷ C** = `Wall Aggregate tok/s / C` (wall-clock average per lane).
+  - **Mean Req Rate** = `mean_i(completion_tokens_i / request_wall_i)` (independently averaged per-request rate).
+
+| Concurrency | Gen Tokens / Req | Measurement Type | Wall Aggregate `tok/s` | Agg ÷ `C` (`tok/s`) | Mean Req Rate (`tok/s`) | Mean TTFT | Notes |
+|---:|---:|---|---:|---:|---:|---:|---|
+| `C=1` | `256` | **Measured Live HTTP+SSE** | **`44.7`** | `44.70` | `44.7` | `305 ms` | Up from `39.4 tok/s` (`8caa942`) |
+| `C=4` | `256` | **Measured Live HTTP+SSE** | **`90.8`** | `22.70` | `24.3` | `537 ms` | `4/4` PASS |
+| `C=8` | `256` | **Measured Live HTTP+SSE** | **`129.9`** | `16.24` | `16.7` | `367 ms` | `8/8` PASS (+33% vs `98` on `8caa942`) |
+| `C=16` | `256` | **Measured Live HTTP+SSE** | **`195.1`** | `12.19` | `12.7` | `666 ms` | `16/16` PASS |
+| **`C=24`** | **`256`** | **Measured Live HTTP+SSE** | **`236.5`** | **`9.85`** | **`10.5`** | **`626 ms`** | **`24/24` PASS, `59.4%` DSpark accept (+60% vs `148` on `8caa942`)** |
+
+- **Live Functional & Deep-Context Witness (`d4b510b`, `2026-12-12`):**
+  - Math (`17 * 23`): **PASS** (`'391'`).
+  - Forced structured tool call (`get_weather("Tokyo")`): **PASS**.
+  - Prefix cache hit (`640` cached tokens, answer `'42'`): **PASS**.
+  - Deep **`47,552`-token needle-in-a-haystack**: **PASS** (`'Indigo Kingfisher'`, `32.03 s` = **`1,485 tok/s`** live prefill).

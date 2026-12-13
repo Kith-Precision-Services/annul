@@ -6,12 +6,20 @@ This document records verified silicon results for **Annul Catalyst-CUDA** runni
 on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
 
 > **Measured Live vs. Step-Time Estimate Summary (At a Glance)**
-> - **Measured Live End-to-End HTTP+SSE (`8` lanes, `~736K` `TQ4` pool in `22.83 / 23.56 GiB`, DSpark `dl=2`):**
+> - **Measured Live End-to-End HTTP+SSE — Latest (`annul` `d4b510b`, 2026-12-12, `8` lanes, `1M` logical slot ctx in shared `TQ4` KV pool, DSpark `dl=2`, `temp=0`, merge-sort `256` tok unless noted):**
+>   - Solo `C=1` short (`64` tok): **`91.4 tok/s`** (`TTFT 150 ms`)
+>   - Solo `C=1` (`256` tok): **`82.8 tok/s`** (`TTFT 212 ms`; post-systemd warm check **`82.3 tok/s`**, up from `57.9`)
+>   - Concurrent `C=2` (`256` tok): **`120.6 agg tok/s`** (`60.30` agg÷2, `60.3` mean req rate)
+>   - Concurrent `C=4` (`256` tok): **`184.0 agg tok/s`** (`46.00` agg÷4, `46.7` mean req rate)
+>   - Concurrent `C=8` (`256` tok): **`238.9 agg tok/s`** (`29.86` agg÷8, `30.9` mean req rate, `TTFT 276 ms`; post-systemd check **`235.6 agg tok/s`**, **2.32×** over `103` baseline)
+>   - Concurrent `C=8` JSON (`256` tok): **`231.4 agg tok/s`** (`28.93` agg÷8, `30.4` mean req rate)
+>   - Deep `47,552`-token needle-in-a-haystack: **PASS** (`'Indigo Kingfisher'`, `26.83 s` = **`1,772 tok/s`** prefill)
+> - **Measured Live End-to-End HTTP+SSE — Earlier Baseline (`8` lanes, `~736K` `TQ4` pool in `22.83 / 23.56 GiB`, DSpark `dl=2`):**
 >   - Solo `C=1` short (`186` tok): **`57.9 tok/s`** live decode (`51.2 tok/s` wall incl. TTFT)
 >   - Solo `C=1` deep (`32,277`-tok needle, `chunk=1024`): **`65.2 tok/s`** live decode (`2,174 tok/s` prefill @ `chunk=1024`, `2,536 tok/s` @ `chunk=2048`)
->   - Concurrent `C=4`: **`85.2 agg tok/s`** (`26.1 tok/s/lane`, `4/4` PASS)
->   - Concurrent `C=8`: **`93.4 agg tok/s`** (`15.7 tok/s/lane`, `8/8` PASS)
-> - **Step-Time Estimates (CUDA Graph Replay, raw GPU step without HTTP/SSE/scheduler overhead):**
+>   - Concurrent `C=4`: **`85.2 agg tok/s`** (`26.1` mean req rate, `4/4` PASS)
+>   - Concurrent `C=8`: **`93.4 agg tok/s`** (`15.7` mean req rate, `8/8` PASS)
+> - **Step-Time Estimates (Pre-`d4b510b` CUDA Graph Replay, raw GPU step without HTTP/SSE/scheduler overhead):**
 >   - Solo `C=1 dl=0 (M=1)`: **`51.2 tok/s`** (`19.54 ms` measured GPU step, no DSpark)
 >   - Solo `C=1 dl=2 (M=3)`: **`77.5 tok/s`** estimate @ `~81%` DSpark accept (`95.2 tok/s` raw max @ `100%` accept; `31.50 ms` step)
 >   - Concurrent `C=8 dl=2 (M=24)`: **`206.5 agg tok/s`** estimate @ `~81%` accept (`254.0` raw max; `94.54 ms` step; `219.4` / `280.2` at `dl=3`)
@@ -78,4 +86,38 @@ on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
 | Required Tool Call (`read_file config.toml`) | **PASS** (`{"path":"config.toml"}`) | `1.86s` (`86` toks) | `46.2 tok/s` (`73.6%` DSpark accept) |
 | Live Concurrent `C1` (`186` toks) | **1/1 PASS** | `3.64s` | **`57.9 tok/s`** gen (`51.2` incl. TTFT) |
 | Live Concurrent `C4` (`762` toks) | **4/4 PASS** | `8.95s` | **`85.2 tok/s` agg** (`26.1 tok/s/lane`) |
-| Live Concurrent `C8` (`1,435` toks) | **8/8 PASS** | `15.36s` | **`93.4 tok/s` agg** (`15.7 tok/s/lane`) |
+| Live Concurrent `C8` (`1,435` toks) | **8/8 PASS** | `15.36s` | **`93.4 tok/s` agg** (`15.7` mean req rate) |
+
+---
+
+## Live HTTP+SSE Update (`annul` `d4b510b`, 2026-12-12) — SOA MoE, Native Ampere MMA, WMMA DSpark, GPU Argmax
+
+- **Commit & Date:** `annul` `main` `d4b510ba52cdd7fdc84d997c73d04ec7b96bd8a6` (`d4b510b`), measured live `2026-12-12`.
+- **Hardware & Runtime:** Single NVIDIA GeForce RTX 3090 24 GB (`sm_86`), unified single-process `annul_vellum_serve` (`TCP_NODELAY`), Catalyst-CUDA loading `libcuda.so.595.112.07` only (zero `libcudart`, zero `libcublas`).
+- **Model & Serving Shape:** `Vellum` / `Inkling-2-Mini Mix-a` (`IQ2_M`) + `DSpark` (`Q8_0`, `dl=2`), `--slots 8`, `--ctx 1048576` (`1M` logical slot ceiling; actual live shared `TQ4` Global KV pool fits `~736K` active tokens in 24 GB GDDR6X; gateway/caller concurrency caps are configured separately per lane).
+- **What Changed in `d4b510b`:**
+  1. Zero-extra-VRAM 16B-aligned SOA MoE across all 24 Vellum layers (`IQ2_S`/`IQ3_S` W13+W2).
+  2. Zero-shuffle native Ampere MMA (`mma.sync.m16n8k16`) + direct D epilogue + aligned 2B/4B `Q8_0` loads (zero `LDG.E.U8`) across BF16/`Q8_0` WMMA GEMM, unembed, and message-gate prefill kernels.
+  3. Single-pass FP16 Tensor-Core WMMA DSpark unembed screen (`k_dspark_unembed_screen_q8_0_wmma<16/32>`).
+  4. Alignment-safe GPU row argmax (`skip_logits_d2h`) with O(1) grammar constraint check + on-demand `read_logits_row` fallback, batched `commit_slots_many`, and dead CPU `sconv` shadow-copy skip.
+- **Exact Reproducible Workload:** Streaming `POST /v1/chat/completions` (`stream=true`, `stream_options={"include_usage":true}`, `temperature=0.0`, `max_tokens=256` or `64`), prompt:
+  `"[Request #i] Write a clean Python implementation of merge sort with brief inline comments explaining each step, followed by a short complexity analysis."` (with distinct `[Request #i]` prefix per concurrent lane to prevent shared-prefix collapse).
+- **Metric Definitions:**
+  - **Wall Aggregate `tok/s`** = `sum(completion_tokens) / batch_wall_seconds` (from first request launch to final `[DONE]`, including TTFT).
+  - **Agg ÷ C** = `Wall Aggregate tok/s / C` (true wall-clock average per lane).
+  - **Mean Req Rate** = `mean_i(completion_tokens_i / request_wall_i)` (independently averaged per-request rate; slightly higher than `Agg ÷ C` when faster lanes finish ahead of the straggler).
+
+| Concurrency | Gen Tokens / Req | Measurement Type | Wall Aggregate `tok/s` | Agg ÷ `C` (`tok/s`) | Mean Req Rate (`tok/s`) | Mean TTFT | Notes |
+|---:|---:|---|---:|---:|---:|---:|---|
+| `C=1` | `64` | **Measured Live HTTP+SSE** | **`91.4`** | `91.40` | `91.4` | `150 ms` | Short-response burst |
+| `C=1` | `256` | **Measured Live HTTP+SSE** | **`82.8`** | `82.80` | `82.8` | `212 ms` | Post-systemd warm check: `82.3 tok/s` (`TTFT 286 ms`) |
+| `C=2` | `256` | **Measured Live HTTP+SSE** | **`120.6`** | `60.30` | `60.3` | `239 ms` | `2/2` PASS |
+| `C=4` | `256` | **Measured Live HTTP+SSE** | **`184.0`** | `46.00` | `46.7` | `344 ms` | `4/4` PASS |
+| **`C=8`** | **`256`** | **Measured Live HTTP+SSE** | **`238.9`** | **`29.86`** | **`30.9`** | **`276 ms`** | **`8/8` PASS, `56.4%` DSpark accept** (post-systemd check: `235.6 agg`, `29.45` agg÷8, `33.0` mean req) |
+| `C=8` (JSON) | `256` | **Measured Live HTTP+SSE** | **`231.4`** | `28.93` | `30.4` | `321 ms` | Structured JSON prompt (`8/8` PASS) |
+
+- **Live Functional & Deep-Context Witness (`d4b510b`, `2026-12-12`):**
+  - Math (`17 * 23`): **PASS** (`'391'`).
+  - Forced structured tool call (`get_weather("Tokyo")`): **PASS**.
+  - Prefix cache hit (`640` cached tokens, answer `'42'`): **PASS**.
+  - Deep **`47,552`-token needle-in-a-haystack**: **PASS** (`'Indigo Kingfisher'`, `26.83 s` = **`1,772 tok/s`** live prefill).
