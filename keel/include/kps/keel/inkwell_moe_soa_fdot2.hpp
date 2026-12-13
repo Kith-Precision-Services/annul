@@ -677,12 +677,12 @@ inline bool host_w2_iq2s_soa_fdot2_ref(
 // 4. AMDGPU RDNA3.5 (gfx1151) Wave32 Hardware fdot2 & SOA WMMA Kernels
 // ---------------------------------------------------------------------------
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 namespace hip_kernels {
 
-using fp16_t = _Float16;
-using fp16_vec2_t = _Float16 __attribute__((ext_vector_type(2)));
+using fp16_t = kps::keel::gpu_compat::fp16_t;
+using fp16_vec2_t = kps::keel::gpu_compat::fp16_vec2_t;
 using bf16_vec16_t = hip_gemm_moe::hip_kernels::bf16_vec16_t;
 using f32_vec8_t = hip_gemm_moe::hip_kernels::f32_vec8_t;
 
@@ -695,10 +695,45 @@ __device__ __forceinline__ float dev_fdot2(
     defined(__gfx1032__) || defined(__gfx906__) || defined(__gfx908__) || \
     defined(__gfx90a__) || defined(__gfx942__)
   return __builtin_amdgcn_fdot2(a, b, acc, false);
+#elif defined(__CUDACC__)
+  return __builtin_amdgcn_fdot2(a, b, acc, false);
 #else
   return fmaf(static_cast<float>(a[0]), static_cast<float>(b[0]),
               fmaf(static_cast<float>(a[1]), static_cast<float>(b[1]), acc));
 #endif
+}
+
+__device__ __forceinline__ fp16_vec2_t dev_make_fp16x2(float a, float b) noexcept {
+#if defined(__CUDACC__)
+  return __floats2half2_rn(a, b);
+#else
+  return fp16_vec2_t{static_cast<fp16_t>(a), static_cast<fp16_t>(b)};
+#endif
+}
+
+// Direct FP32 dot product of 8 signed uint8 magnitudes (packed as two uint32 words)
+// against 8 FP32 activations (2 x float4). Zero FP16 conversion overhead on CUDA!
+__device__ __forceinline__ float dev_dot_u32x2_signed_f32(
+    uint32_t lo, uint32_t hi, uint32_t sg, float4 x0, float4 x1) noexcept {
+  auto sgn = [&](uint32_t byte, int32_t bit) noexcept -> float {
+    const uint32_t fb = __float_as_uint(static_cast<float>(byte));
+    return __uint_as_float(fb ^ ((sg << (31 - bit)) & 0x80000000u));
+  };
+  float s = sgn(lo & 0xffu, 0) * x0.x;
+  s = fmaf(sgn((lo >> 8u) & 0xffu, 1), x0.y, s);
+  s = fmaf(sgn((lo >> 16u) & 0xffu, 2), x0.z, s);
+  s = fmaf(sgn(lo >> 24u, 3), x0.w, s);
+  s = fmaf(sgn(hi & 0xffu, 4), x1.x, s);
+  s = fmaf(sgn((hi >> 8u) & 0xffu, 5), x1.y, s);
+  s = fmaf(sgn((hi >> 16u) & 0xffu, 6), x1.z, s);
+  s = fmaf(sgn(hi >> 24u, 7), x1.w, s);
+  return s;
+}
+
+__device__ __forceinline__ float dev_dot_u64_signed_f32(
+    uint64_t g, uint32_t sg, float4 x0, float4 x1) noexcept {
+  return dev_dot_u32x2_signed_f32(
+      static_cast<uint32_t>(g), static_cast<uint32_t>(g >> 32u), sg, x0, x1);
 }
 
 // Expand 8 unsigned byte magnitudes packed in a uint64_t codebook entry into
@@ -707,8 +742,7 @@ __device__ __forceinline__ uint4 dev_u64_bytes_to_fp16x8(uint64_t g) noexcept {
   const uint32_t lo = static_cast<uint32_t>(g);
   const uint32_t hi = static_cast<uint32_t>(g >> 32u);
   auto pack2 = [](uint32_t a, uint32_t b) noexcept -> uint32_t {
-    const fp16_vec2_t v{static_cast<fp16_t>(static_cast<float>(a)),
-                        static_cast<fp16_t>(static_cast<float>(b))};
+    const fp16_vec2_t v = dev_make_fp16x2(static_cast<float>(a), static_cast<float>(b));
     uint32_t out;
     __builtin_memcpy(&out, &v, 4);
     return out;
@@ -723,10 +757,10 @@ __device__ __forceinline__ uint4 dev_u64_bytes_to_fp16x8(uint64_t g) noexcept {
 // Convert 8 contiguous FP32 activations (2 x float4) into 4 packed FP16x2 pairs.
 __device__ __forceinline__ void dev_pack_f4x2_seq_to_fp16x2(
     float4 x0, float4 x1, fp16_vec2_t xp[4]) noexcept {
-  xp[0] = fp16_vec2_t{static_cast<fp16_t>(x0.x), static_cast<fp16_t>(x0.y)};
-  xp[1] = fp16_vec2_t{static_cast<fp16_t>(x0.z), static_cast<fp16_t>(x0.w)};
-  xp[2] = fp16_vec2_t{static_cast<fp16_t>(x1.x), static_cast<fp16_t>(x1.y)};
-  xp[3] = fp16_vec2_t{static_cast<fp16_t>(x1.z), static_cast<fp16_t>(x1.w)};
+  xp[0] = dev_make_fp16x2(x0.x, x0.y);
+  xp[1] = dev_make_fp16x2(x0.z, x0.w);
+  xp[2] = dev_make_fp16x2(x1.x, x1.y);
+  xp[3] = dev_make_fp16x2(x1.z, x1.w);
 }
 
 // Apply 8 sign bits `sg` (0..255, bit j == 1 -> negative) to 4 positive FP16x2 pairs.
@@ -1111,24 +1145,43 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
           exp_ptr + static_cast<size_t>(D) * static_cast<size_t>(nb_stored) * kIq2SW2SoaBlk80Bytes) +
       static_cast<size_t>(rg) * static_cast<size_t>(nb_stored);
 
-  auto load_x_fp16x2 = [&](const float* m_row, int32_t col, fp16_vec2_t xp[4]) noexcept {
+  auto load_x_f4 = [&](const float* m_row, int32_t col, float4& x0, float4& x1) noexcept {
     if (col + 8 <= logical_inter) {
-      const float4 x0 = *reinterpret_cast<const float4*>(m_row + col);
-      const float4 x1 = *reinterpret_cast<const float4*>(m_row + col + 4);
-      dev_pack_f4x2_seq_to_fp16x2(x0, x1, xp);
+      x0 = *reinterpret_cast<const float4*>(m_row + col);
+      x1 = *reinterpret_cast<const float4*>(m_row + col + 4);
     } else {
       float tmp[8];
 #pragma unroll
       for (int32_t j = 0; j < 8; ++j) {
         tmp[j] = (col + j < logical_inter) ? m_row[col + j] : 0.0f;
       }
-      xp[0] = fp16_vec2_t{static_cast<fp16_t>(tmp[0]), static_cast<fp16_t>(tmp[1])};
-      xp[1] = fp16_vec2_t{static_cast<fp16_t>(tmp[2]), static_cast<fp16_t>(tmp[3])};
-      xp[2] = fp16_vec2_t{static_cast<fp16_t>(tmp[4]), static_cast<fp16_t>(tmp[5])};
-      xp[3] = fp16_vec2_t{static_cast<fp16_t>(tmp[6]), static_cast<fp16_t>(tmp[7])};
+      x0 = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+      x1 = make_float4(tmp[4], tmp[5], tmp[6], tmp[7]);
     }
   };
 
+  auto load_x_fp16x2 = [&](const float* m_row, int32_t col, fp16_vec2_t xp[4]) noexcept {
+    float4 x0, x1;
+    load_x_f4(m_row, col, x0, x1);
+    dev_pack_f4x2_seq_to_fp16x2(x0, x1, xp);
+  };
+
+#if defined(__CUDACC__)
+  struct DecRowU64 {
+    uint64_t g;
+    uint32_t sg;
+    float db;
+  };
+  auto decode_row_u64 = [&](uint32_t qsg16, uint32_t meta16, uint32_t d16) noexcept -> DecRowU64 {
+    const uint32_t qh = meta16 & 0xffu;
+    const uint32_t sc = (meta16 >> 8u) & 0xffu;
+    const float db = hip_gemm_moe::hip_kernels::dev_f16_to_f32(static_cast<uint16_t>(d16)) *
+                     0.25f * (0.5f + static_cast<float>(hi_sc ? (sc >> 4u) : (sc & 0x0fu)));
+    const uint32_t idx = (qsg16 & 0xffu) | ((qh << qh_shift) & 0x300u);
+    const uint32_t sg = (qsg16 >> 8u) & 0xffu;
+    return {s_cb2[idx], sg, db};
+  };
+#else
   auto decode_row_u16 = [&](uint32_t qsg16, uint32_t meta16, uint32_t d16,
                             fp16_vec2_t wd_out[4]) noexcept -> float {
     const uint32_t qh = meta16 & 0xffu;
@@ -1141,6 +1194,7 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
     dev_apply_sign8_fp16x8(w4, sg, wd_out);
     return db;
   };
+#endif
 
   if (kMaxCnt == 1 || lim == 1) {
     const int32_t slot0 = bucket_slot[tk.bucket_start];
@@ -1155,6 +1209,18 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
       const uint2 d4 = d_ptr[b];
 
       const int32_t col = (b << 8) + (lane << 3);
+#if defined(__CUDACC__)
+      float4 x0, x1;
+      load_x_f4(m0, col, x0, x1);
+      const auto r0d = decode_row_u64(qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu);
+      acc[0] = fmaf(r0d.db, dev_dot_u64_signed_f32(r0d.g, r0d.sg, x0, x1), acc[0]);
+      const auto r1d = decode_row_u64(qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u);
+      acc[1] = fmaf(r1d.db, dev_dot_u64_signed_f32(r1d.g, r1d.sg, x0, x1), acc[1]);
+      const auto r2d = decode_row_u64(qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu);
+      acc[2] = fmaf(r2d.db, dev_dot_u64_signed_f32(r2d.g, r2d.sg, x0, x1), acc[2]);
+      const auto r3d = decode_row_u64(qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u);
+      acc[3] = fmaf(r3d.db, dev_dot_u64_signed_f32(r3d.g, r3d.sg, x0, x1), acc[3]);
+#else
       fp16_vec2_t xp[4];
       load_x_fp16x2(m0, col, xp);
 
@@ -1167,6 +1233,7 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
       acc[2] = fmaf(db, dev_dot_fp16x8_fdot2(wd, xp), acc[2]);
       db = decode_row_u16(qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, wd);
       acc[3] = fmaf(db, dev_dot_fp16x8_fdot2(wd, xp), acc[3]);
+#endif
     }
 
 #pragma unroll
@@ -1204,6 +1271,24 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
         const uint2 d4 = d_ptr[b];
         const int32_t col = (b << 8) + (lane << 3);
 
+#if defined(__CUDACC__)
+        const auto r0d = decode_row_u64(qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu);
+        const auto r1d = decode_row_u64(qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u);
+        const auto r2d = decode_row_u64(qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu);
+        const auto r3d = decode_row_u64(qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u);
+#pragma unroll
+        for (int32_t t = 0; t < 4; ++t) {
+          if (t < lim) {
+            const float* mt = mid_in + static_cast<size_t>(tok_slot[t]) * static_cast<size_t>(logical_inter);
+            float4 x0, x1;
+            load_x_f4(mt, col, x0, x1);
+            acc[0][t] = fmaf(r0d.db, dev_dot_u64_signed_f32(r0d.g, r0d.sg, x0, x1), acc[0][t]);
+            acc[1][t] = fmaf(r1d.db, dev_dot_u64_signed_f32(r1d.g, r1d.sg, x0, x1), acc[1][t]);
+            acc[2][t] = fmaf(r2d.db, dev_dot_u64_signed_f32(r2d.g, r2d.sg, x0, x1), acc[2][t]);
+            acc[3][t] = fmaf(r3d.db, dev_dot_u64_signed_f32(r3d.g, r3d.sg, x0, x1), acc[3][t]);
+          }
+        }
+#else
         // Process 2 rows at a time to stay <= 88 VGPRs (16 waves/SIMD, 0 spill!).
         {
           fp16_vec2_t wd0[4], wd1[4];
@@ -1235,6 +1320,7 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
             }
           }
         }
+#endif
       }
 
 #pragma unroll
@@ -1277,6 +1363,24 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
       const uint2 d4 = d_ptr[b];
       const int32_t col = (b << 8) + (lane << 3);
 
+#if defined(__CUDACC__)
+      const auto r0d = decode_row_u64(qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu);
+      const auto r1d = decode_row_u64(qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u);
+      const auto r2d = decode_row_u64(qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu);
+      const auto r3d = decode_row_u64(qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u);
+#pragma unroll
+      for (int32_t t = 0; t < kMaxCnt; ++t) {
+        if (t < lim) {
+          const float* mt = mid_in + static_cast<size_t>(tok_slot[t]) * static_cast<size_t>(logical_inter);
+          float4 x0, x1;
+          load_x_f4(mt, col, x0, x1);
+          acc[0][t] = fmaf(r0d.db, dev_dot_u64_signed_f32(r0d.g, r0d.sg, x0, x1), acc[0][t]);
+          acc[1][t] = fmaf(r1d.db, dev_dot_u64_signed_f32(r1d.g, r1d.sg, x0, x1), acc[1][t]);
+          acc[2][t] = fmaf(r2d.db, dev_dot_u64_signed_f32(r2d.g, r2d.sg, x0, x1), acc[2][t]);
+          acc[3][t] = fmaf(r3d.db, dev_dot_u64_signed_f32(r3d.g, r3d.sg, x0, x1), acc[3][t]);
+        }
+      }
+#else
       {
         fp16_vec2_t wd0[4], wd1[4];
         const float db0 = decode_row_u16(qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu, wd0);
@@ -1307,6 +1411,7 @@ __global__ void __launch_bounds__(128) k_inkwell_moe_w2_iq2s_soa_fdot2(
           }
         }
       }
+#endif
     }
 
 #pragma unroll
@@ -1943,6 +2048,18 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w2_iq2s_soa_wmma64_bf16(
       const bool do_m1 = (wm + 16 < cnt);
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
+#if defined(__CUDACC__)
+        const auto fb0 = kps::keel::gpu_compat::ld_ampere_b_strided(&sW[0][0], 40, wn, ks, lane);
+        const auto fb1 = kps::keel::gpu_compat::ld_ampere_b_strided(&sW[0][0], 40, wn + 16, ks, lane);
+        const auto fa0 = kps::keel::gpu_compat::ld_ampere_a_strided(&sX[0][0], 40, wm, ks, lane);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fb0, acc[0][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fb1, acc[0][1]);
+        if (do_m1) {
+          const auto fa1 = kps::keel::gpu_compat::ld_ampere_a_strided(&sX[0][0], 40, wm + 16, ks, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fb0, acc[1][0]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fb1, acc[1][1]);
+        }
+#else
         const bf16_vec16_t fb0 = hip_gemm_moe::hip_kernels::ld_bf16_frag16(&sW[wn + row_in_16][ks]);
         const bf16_vec16_t fb1 = hip_gemm_moe::hip_kernels::ld_bf16_frag16(&sW[wn + 16 + row_in_16][ks]);
         const bf16_vec16_t fa0 = hip_gemm_moe::hip_kernels::ld_bf16_frag16(&sX[wm + row_in_16][ks]);
@@ -1954,12 +2071,31 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w2_iq2s_soa_wmma64_bf16(
           acc[1][1] = hip_gemm_moe::hip_kernels::wmma_bf16_16x16x16(fa1, fb1, acc[1][1]);
         }
         __builtin_amdgcn_sched_barrier(0);
+#endif
       }
     }
     __syncthreads();
   }
   if (wm >= cnt) return;
 
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+    for (int32_t im = 0; im < 2; ++im) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t gm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (gm < cnt && gn < D) {
+          slot_out_bf16[static_cast<size_t>(s_tok_slot[gm]) * static_cast<size_t>(D) +
+                        static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(acc[im][in].v[i]);
+        }
+      }
+    }
+  }
+#else
   const int32_t col = lane & 15;
   const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -1980,6 +2116,7 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w2_iq2s_soa_wmma64_bf16(
       }
     }
   }
+#endif
 }
 
 // 4C-4. Prefill W2 IQ2_S SOA WMMA 128x128 / 64x256 BF16 (M >= 512).
@@ -2101,6 +2238,22 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
       if (do_m0) {
 #pragma unroll
         for (int32_t ks = 0; ks < 32; ks += 16) {
+#if defined(__CUDACC__)
+          const auto fa0 = kps::keel::gpu_compat::ld_ampere_a_swiz32(u_lds.b64.sX, wm, ks, lane);
+#pragma unroll
+          for (int32_t in = 0; in < 4; ++in) {
+            const auto fb = kps::keel::gpu_compat::ld_ampere_b_swiz32(u_lds.b64.sW, wn + in * 16, ks, lane);
+            kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa0, fb, acc[0][in]);
+          }
+          if (do_m1) {
+            const auto fa1 = kps::keel::gpu_compat::ld_ampere_a_swiz32(u_lds.b64.sX, wm + 16, ks, lane);
+#pragma unroll
+            for (int32_t in = 0; in < 4; ++in) {
+              const auto fb = kps::keel::gpu_compat::ld_ampere_b_swiz32(u_lds.b64.sW, wn + in * 16, ks, lane);
+              kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa1, fb, acc[1][in]);
+            }
+          }
+#else
           const bf16_vec16_t fa0 = hip_gemm_moe::hip_kernels::ld_bf16_frag16_swiz32(u_lds.b64.sX, wm + row_in_16, ks);
 #pragma unroll
           for (int32_t in = 0; in < 4; ++in) {
@@ -2116,12 +2269,32 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
             }
           }
           __builtin_amdgcn_sched_barrier(0);
+#endif
         }
       }
       __syncthreads();
     }
     if (!do_m0) return;
 
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t in = 0; in < 4; ++in) {
+#pragma unroll
+      for (int32_t im = 0; im < 2; ++im) {
+        if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t gm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+          const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+          if (gm < cnt && gn < D) {
+            slot_out_bf16[static_cast<size_t>(u_lds.b64.s_tok_slot[gm]) * static_cast<size_t>(D) +
+                          static_cast<size_t>(gn)] =
+                hip_gemm_moe::hip_kernels::dev_f32_to_bf16(acc[im][in].v[i]);
+          }
+        }
+      }
+    }
+#else
     const int32_t col = lane & 15;
     const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -2143,6 +2316,7 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
         }
       }
     }
+#endif
     return;
   }
 
@@ -2210,6 +2384,16 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
 
 #pragma unroll
     for (int32_t ks = 0; ks < 32; ks += 16) {
+#if defined(__CUDACC__)
+      const auto fb0 = kps::keel::gpu_compat::ld_ampere_b_strided(&u_lds.b128.sW[0][0], 40, wn, ks, lane);
+      const auto fb1 = kps::keel::gpu_compat::ld_ampere_b_strided(&u_lds.b128.sW[0][0], 40, wn + 16, ks, lane);
+#pragma unroll
+      for (int32_t im = 0; im < 4; ++im) {
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_strided(&u_lds.b128.sX[0][0], 40, wm + im * 16, ks, lane);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb0, acc[im][0]);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(fa, fb1, acc[im][1]);
+      }
+#else
       const bf16_vec16_t fb0 = hip_gemm_moe::hip_kernels::ld_bf16_frag16(&u_lds.b128.sW[wn + row_in_16][ks]);
       const bf16_vec16_t fb1 = hip_gemm_moe::hip_kernels::ld_bf16_frag16(&u_lds.b128.sW[wn + 16 + row_in_16][ks]);
 #pragma unroll
@@ -2219,10 +2403,30 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
         acc[im][1] = hip_gemm_moe::hip_kernels::wmma_bf16_16x16x16(fa, fb1, acc[im][1]);
       }
       __builtin_amdgcn_sched_barrier(0);
+#endif
     }
     __syncthreads();
   }
 
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int32_t in = 0; in < 2; ++in) {
+#pragma unroll
+    for (int32_t im = 0; im < 4; ++im) {
+      if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t gm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + in * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (gm < cnt && gn < D) {
+          slot_out_bf16[static_cast<size_t>(u_lds.b128.s_tok_slot[gm]) * static_cast<size_t>(D) +
+                        static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(acc[im][in].v[i]);
+        }
+      }
+    }
+  }
+#else
   const int32_t col = lane & 15;
   const int32_t half_off = lane >> 4;
 #pragma unroll
@@ -2244,10 +2448,11 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
       }
     }
   }
+#endif
 }
 
 }  // namespace hip_kernels
 
-#endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 }  // namespace kps::keel::inkwell_moe_soa

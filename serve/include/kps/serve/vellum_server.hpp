@@ -1954,10 +1954,12 @@ class VellumServer {
     }
   }
 
-  // Forward a VellumMixedFrame into preallocated logits_scratch_, evicting idle parked
-  // slots if the global KV pool needs headroom.
+  // Forward a VellumMixedFrame into preallocated logits_scratch_ / argmax_scratch_,
+  // evicting idle parked slots if the global KV pool needs headroom.
   bool try_forward_with_eviction(const kps::keel::VellumMixedFrame& frame,
                                  bool capture_dspark_taps,
+                                 bool skip_logits_d2h,
+                                 bool& argmax_ready_out,
                                  std::string& err) {
     const int32_t logit_rows = frame.total_logit_rows();
     const std::size_t need_floats =
@@ -1965,14 +1967,21 @@ class VellumServer {
     if (logits_scratch_.size() < need_floats) {
       logits_scratch_.resize(need_floats);
     }
+    if (argmax_scratch_.size() < static_cast<std::size_t>(logit_rows)) {
+      argmax_scratch_.resize(static_cast<std::size_t>(logit_rows));
+    }
 
     kps::keel::VellumForwardOutput fout{};
     fout.capture_dspark_taps = capture_dspark_taps;
     fout.logits = std::span<float>(logits_scratch_.data(), need_floats);
+    fout.argmax_ids = std::span<int32_t>(argmax_scratch_.data(), static_cast<std::size_t>(logit_rows));
+    fout.skip_logits_d2h = skip_logits_d2h;
+    argmax_ready_out = false;
 
     std::size_t evictions = 0;
     while (true) {
       if (backend_.forward_mixed_frame(frame, fout, err)) {
+        argmax_ready_out = fout.argmax_ready;
         return true;
       }
       if (is_unrecoverable_kfd_fault(err)) {
@@ -2401,18 +2410,65 @@ class VellumServer {
       }
 
       const bool capture_taps = cfg_.enable_dspark && backend_.dspark_ready();
+      bool all_logit_owners_greedy = (frame.total_logit_rows() > 0);
+      for (int32_t i = 0; i < frame.decode_owners && all_logit_owners_greedy; ++i) {
+        if (decode_slots[static_cast<std::size_t>(i)]->task->req.temperature > 0.0f) {
+          all_logit_owners_greedy = false;
+        }
+      }
+      for (int32_t i = 0; i < frame.prefill_owners && all_logit_owners_greedy; ++i) {
+        if (frame.prefill[static_cast<std::size_t>(i)].emit_last_logit &&
+            prefill_slots[static_cast<std::size_t>(i)]->task->req.temperature > 0.0f) {
+          all_logit_owners_greedy = false;
+        }
+      }
+      bool argmax_ready = false;
       std::string fwd_err;
       const auto t_fw0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      bool fwd_ok = try_forward_with_eviction(frame, capture_taps, fwd_err);
+      bool fwd_ok = try_forward_with_eviction(frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err);
       if (!fwd_ok && frame.decode_owners > 0 && frame.prefill_owners > 0 &&
           !fatal_fault_.load(std::memory_order_acquire)) {
         // Retry decode-only if piggybacked mixed prefill pushed past KV pool headroom.
         frame.prefill_owners = 0;
-        fwd_ok = try_forward_with_eviction(frame, capture_taps, fwd_err);
+        fwd_ok = try_forward_with_eviction(frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err);
       }
       if (step_prof) {
         fwd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fw0).count();
       }
+      const bool logits_skipped = all_logit_owners_greedy && argmax_ready;
+      auto sample_row_greedy_or_full = [&](SlotRuntime& s, std::size_t row_idx) -> int32_t {
+        if (argmax_ready && s.task->req.temperature <= 0.0f) {
+          if (const auto forced = s.sampler->reasoning_fsm().forced_token()) {
+            return static_cast<int32_t>(*forced);
+          }
+          const int32_t cand = argmax_scratch_[row_idx];
+          const auto forbidden = s.sampler->reasoning_fsm().forbidden_token();
+          const bool eog_blocked =
+              s.mask_eog_active &&
+              std::find(all_eog_ids_.begin(), all_eog_ids_.end(), cand) != all_eog_ids_.end();
+          if (cand >= 0 && cand < vocab_unpadded_ && !eog_blocked &&
+              !(forbidden && static_cast<int32_t>(*forbidden) == cand) &&
+              s.sampler->is_token_allowed_by_constraint(static_cast<uint32_t>(cand))) {
+            return cand;
+          }
+        }
+        const float* raw_row = nullptr;
+        if (logits_skipped) {
+          if (row_fallback_scratch_.size() < static_cast<std::size_t>(backend_logit_vocab_)) {
+            row_fallback_scratch_.resize(static_cast<std::size_t>(backend_logit_vocab_));
+          }
+          std::string rerr;
+          if (!backend_.read_logits_row(static_cast<int32_t>(row_idx), row_fallback_scratch_, rerr)) {
+            throw std::runtime_error("read_logits_row fallback failed: " + rerr);
+          }
+          raw_row = row_fallback_scratch_.data();
+        } else {
+          raw_row = logits_scratch_.data() + row_idx * static_cast<std::size_t>(backend_logit_vocab_);
+        }
+        const float* row_logits = prepare_row_logits(s, raw_row);
+        return static_cast<int32_t>(
+            s.sampler->sample_logits(row_logits, static_cast<std::size_t>(vocab_unpadded_)));
+      };
 
       if (!fwd_ok) {
         const std::string msg = "backend forward_mixed_frame failed: " + fwd_err;
@@ -2428,6 +2484,14 @@ class VellumServer {
 
       // 6. Process decode / speculative verify owners in frame order.
       std::size_t logit_row = 0;
+      struct DeferredCommit {
+        SlotRuntime* slot = nullptr;
+        int32_t keep_count = 1;
+        bool finished = false;
+        std::string finish_reason;
+      };
+      std::vector<DeferredCommit> deferred_commits;
+      deferred_commits.reserve(static_cast<std::size_t>(frame.decode_owners));
       for (int32_t i = 0; i < frame.decode_owners; ++i) {
         auto& s = *decode_slots[static_cast<std::size_t>(i)];
         const auto& span = frame.decode[static_cast<std::size_t>(i)];
@@ -2450,12 +2514,7 @@ class VellumServer {
           const auto t_sm0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
           try {
             for (int32_t r = 0; r <= s.step_n_draft; ++r) {
-              const float* raw_row =
-                  logits_scratch_.data() +
-                  (owner_base_row + static_cast<std::size_t>(r)) *
-                      static_cast<std::size_t>(backend_logit_vocab_);
-              const float* row_logits = prepare_row_logits(s, raw_row);
-
+              const std::size_t row_idx = owner_base_row + static_cast<std::size_t>(r);
               int32_t sampled_tok = 0;
               bool matched = false;
               if (r < s.step_n_draft) {
@@ -2464,6 +2523,9 @@ class VellumServer {
                     s.mask_eog_active &&
                     std::find(all_eog_ids_.begin(), all_eog_ids_.end(), draft_tok) != all_eog_ids_.end();
                 if (s.task->req.temperature > 0.0f && !draft_masked) {
+                  const float* raw_row =
+                      logits_scratch_.data() + row_idx * static_cast<std::size_t>(backend_logit_vocab_);
+                  const float* row_logits = prepare_row_logits(s, raw_row);
                   single_proposal_q_[0] = kps::keel::VellumProposalEntry{
                       static_cast<uint32_t>(draft_tok), 1.0f};
                   const auto vr = s.sampler->verify_draft(
@@ -2472,13 +2534,11 @@ class VellumServer {
                   sampled_tok = static_cast<int32_t>(vr.token);
                   matched = vr.accepted;
                 } else {
-                  sampled_tok = static_cast<int32_t>(
-                      s.sampler->sample_logits(row_logits, static_cast<std::size_t>(vocab_unpadded_)));
+                  sampled_tok = sample_row_greedy_or_full(s, row_idx);
                   matched = (!draft_masked && sampled_tok == draft_tok);
                 }
               } else {
-                sampled_tok = static_cast<int32_t>(
-                    s.sampler->sample_logits(row_logits, static_cast<std::size_t>(vocab_unpadded_)));
+                sampled_tok = sample_row_greedy_or_full(s, row_idx);
                 matched = false;
               }
 
@@ -2513,45 +2573,22 @@ class VellumServer {
             abort_slot(s, 500, "decode verify sampler exception: " + sampler_err, false);
             continue;
           }
-
-          std::string commit_err;
-          const auto t_cm0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-          const bool commit_ok = backend_.commit_slot(s.id, keep_count, commit_err);
-          if (step_prof) {
-            commit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cm0).count();
-          }
-          if (!commit_ok) {
-            if (is_unrecoverable_kfd_fault(commit_err)) {
-              fatal_fault_.store(true, std::memory_order_release);
-            }
-            abort_slot(s, 503, "backend commit_slot failed: " + commit_err, false);
-            continue;
-          }
-          s.kv_len = s.snapshot_base_pos + keep_count;
-          s.snapshot_active = false;
-          s.dspark_taps_stale = !capture_taps;
-
-          if (finished) {
-            complete_slot(s, std::move(finish_reason), /*retain_cache=*/true);
-          } else {
-            s.pending_input_token = s.history.back();
-          }
+          deferred_commits.push_back(DeferredCommit{&s, keep_count, finished, std::move(finish_reason)});
         } else {
           // Plain 1-row decode step (kv_mgr_ already advanced seq_len by 1).
           s.kv_len += 1;
           s.dspark_taps_stale = !capture_taps;
-          const float* raw_row =
-              logits_scratch_.data() + owner_base_row * static_cast<std::size_t>(backend_logit_vocab_);
-          const float* row_logits = prepare_row_logits(s, raw_row);
-
+          const auto t_sm0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
           int32_t tok = 0;
           try {
-            tok = static_cast<int32_t>(
-                s.sampler->sample_logits(row_logits, static_cast<std::size_t>(vocab_unpadded_)));
+            tok = sample_row_greedy_or_full(s, owner_base_row);
             (void)s.sampler->accept(static_cast<uint32_t>(tok), /*apply_constraints=*/true);
           } catch (const std::exception& ex) {
             abort_slot(s, 500, std::string("decode sampler exception: ") + ex.what(), false);
             continue;
+          }
+          if (step_prof) {
+            sample_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sm0).count();
           }
 
           std::string finish_reason;
@@ -2564,15 +2601,47 @@ class VellumServer {
         }
       }
 
+      if (!deferred_commits.empty()) {
+        std::vector<kps::keel::VellumSlotCommit> batch_commits;
+        batch_commits.reserve(deferred_commits.size());
+        for (const auto& dc : deferred_commits) {
+          batch_commits.push_back(kps::keel::VellumSlotCommit{dc.slot->id, dc.keep_count});
+        }
+        std::string commit_err;
+        const auto t_cm0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool batch_ok = backend_.commit_slots_many(batch_commits, commit_err);
+        if (step_prof) {
+          commit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cm0).count();
+        }
+        if (batch_ok) {
+          for (auto& dc : deferred_commits) {
+            auto& s = *dc.slot;
+            s.kv_len = s.snapshot_base_pos + dc.keep_count;
+            s.snapshot_active = false;
+            s.dspark_taps_stale = !capture_taps;
+            if (dc.finished) {
+              complete_slot(s, std::move(dc.finish_reason), /*retain_cache=*/true);
+            } else {
+              s.pending_input_token = s.history.back();
+            }
+          }
+        } else {
+          if (is_unrecoverable_kfd_fault(commit_err)) {
+            fatal_fault_.store(true, std::memory_order_release);
+          }
+          for (auto& dc : deferred_commits) {
+            abort_slot(*dc.slot, 503, "backend commit_slots_many failed: " + commit_err, false);
+          }
+        }
+      }
+
       // 7. Process prefill owners in frame order.
       for (int32_t i = 0; i < frame.prefill_owners; ++i) {
         auto& s = *prefill_slots[static_cast<std::size_t>(i)];
         const auto& span = frame.prefill[static_cast<std::size_t>(i)];
-        const float* last_logit_ptr = nullptr;
+        std::size_t prefill_logit_row = 0;
         if (span.emit_last_logit) {
-          last_logit_ptr =
-              logits_scratch_.data() + logit_row * static_cast<std::size_t>(backend_logit_vocab_);
-          ++logit_row;
+          prefill_logit_row = logit_row++;
         }
 
         if (s.task->is_cancelled()) {
@@ -2586,11 +2655,9 @@ class VellumServer {
 
         if (span.emit_last_logit) {
           s.t_prefill_done = std::chrono::steady_clock::now();
-          const float* row_logits = prepare_row_logits(s, last_logit_ptr);
           int32_t first_tok = 0;
           try {
-            first_tok = static_cast<int32_t>(
-                s.sampler->sample_logits(row_logits, static_cast<std::size_t>(vocab_unpadded_)));
+            first_tok = sample_row_greedy_or_full(s, prefill_logit_row);
             (void)s.sampler->accept(static_cast<uint32_t>(first_tok), /*apply_constraints=*/true);
           } catch (const std::exception& ex) {
             abort_slot(s, 500, std::string("prefill sampler exception: ") + ex.what(), false);
@@ -2654,6 +2721,8 @@ class VellumServer {
 
   std::vector<float> logits_scratch_;
   std::vector<float> masked_logits_scratch_;
+  std::vector<float> row_fallback_scratch_;
+  std::vector<int32_t> argmax_scratch_;
   std::vector<kps::keel::VellumProposalEntry> single_proposal_q_{1};
 
   int32_t prefill_rr_cursor_{0};

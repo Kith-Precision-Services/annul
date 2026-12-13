@@ -2647,6 +2647,325 @@ __global__ void __launch_bounds__(256) k_dspark_unembed_screen_q8_0_multi(
   }
 }
 
+// 4E2b. Single-pass FP16 Tensor-Core / Wave32-WMMA Q8_0 Top-2-per-WG Base Unembed Screen.
+// Reads 491 MB Q8_0 output_weight ONCE across up to kBm (16 or 32) draft rows simultaneously!
+// Grid: (256,), Block: 128 (4 warps). Requires (D & 63) == 0.
+template <int32_t kBm>
+__global__ void __launch_bounds__(128) k_dspark_unembed_screen_q8_0_wmma(
+    const uint8_t* __restrict__ unembed_q8,
+    const float* __restrict__ cur_rows,   // [n_rows, D]
+    float* __restrict__ cand_base,        // [n_rows, gridDim.x * 2]
+    int32_t* __restrict__ cand_ids,       // [n_rows, gridDim.x * 2]
+    int32_t n_rows,
+    int32_t D,
+    int32_t V) {
+  static_assert(kBm == 16 || kBm == 32, "kBm must be 16 or 32");
+  using fp16_t = kps::keel::gpu_compat::fp16_t;
+  using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+  using float8 = kps::keel::gpu_compat::f32_vec8_t;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t col = lane & 15;
+  const int32_t half_wave = lane >> 4;
+  const int32_t n_blocks = D >> 5;
+  const size_t row_bytes = static_cast<size_t>(n_blocks) * quant::kQ8_0BlockBytes;
+
+  __shared__ alignas(16) fp16_t sH[kBm][64 + 8];
+  __shared__ alignas(16) fp16_t sW[32][64 + 8];
+  __shared__ alignas(16) float sScores[kBm][32];
+  __shared__ float sRed[kBm == 16 ? 2 : 1][16][16];
+  __shared__ float sTopV1[128];
+  __shared__ float sTopV2[128];
+  __shared__ int32_t sTopI1[128];
+  __shared__ int32_t sTopI2[128];
+
+  // Top-2 reduction geometry: 128 threads split across kBm rows.
+  constexpr int32_t kThPerRow = 128 / kBm;  // 8 for kBm=16, 4 for kBm=32
+  constexpr int32_t kColsPerTh = 32 / kThPerRow;  // 4 for kBm=16, 8 for kBm=32
+  const int32_t my_row = tid / kThPerRow;
+  const int32_t my_sub = tid - my_row * kThPerRow;
+
+  sTopV1[tid] = -1e30f;
+  sTopV2[tid] = -1e30f;
+  sTopI1[tid] = V;
+  sTopI2[tid] = V;
+
+  const int32_t wr_idx = tid >> 2;          // 0..31
+  const int32_t wb = (tid >> 1) & 1;        // 0 or 1
+  const int32_t wh = (tid & 1) << 4;        // 0 or 16
+  const int32_t v_stride = static_cast<int32_t>(gridDim.x) * 32;
+
+  auto pack_f16x4 = [](float a, float b, float c, float d) __attribute__((always_inline)) -> uint2 {
+    const fp16_t h0 = static_cast<fp16_t>(a);
+    const fp16_t h1 = static_cast<fp16_t>(b);
+    const fp16_t h2 = static_cast<fp16_t>(c);
+    const fp16_t h3 = static_cast<fp16_t>(d);
+    uint16_t b0, b1, b2, b3;
+    __builtin_memcpy(&b0, &h0, 2);
+    __builtin_memcpy(&b1, &h1, 2);
+    __builtin_memcpy(&b2, &h2, 2);
+    __builtin_memcpy(&b3, &h3, 2);
+    return make_uint2(static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u),
+                      static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u));
+  };
+
+  for (int32_t v0 = static_cast<int32_t>(blockIdx.x) * 32; v0 < V; v0 += v_stride) {
+    float8 acc{};
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+    const uint8_t* w_row =
+        (v0 + wr_idx < V) ? (unembed_q8 + static_cast<size_t>(v0 + wr_idx) * row_bytes) : nullptr;
+
+    for (int32_t b0 = 0; b0 < n_blocks; b0 += 2) {
+      const int32_t k_off = b0 << 5;
+      if constexpr (kBm == 32) {
+        const int32_t hr = tid >> 2;
+        const int32_t hc = (tid & 3) << 4;
+        if (hr < n_rows) {
+          const float* hp = cur_rows + static_cast<size_t>(hr) * static_cast<size_t>(D) +
+                            static_cast<size_t>(k_off + hc);
+          const float4 h0 = *reinterpret_cast<const float4*>(hp);
+          const float4 h1 = *reinterpret_cast<const float4*>(hp + 4);
+          const float4 h2 = *reinterpret_cast<const float4*>(hp + 8);
+          const float4 h3 = *reinterpret_cast<const float4*>(hp + 12);
+          const uint2 p0 = pack_f16x4(h0.x, h0.y, h0.z, h0.w);
+          const uint2 p1 = pack_f16x4(h1.x, h1.y, h1.z, h1.w);
+          const uint2 p2 = pack_f16x4(h2.x, h2.y, h2.z, h2.w);
+          const uint2 p3 = pack_f16x4(h3.x, h3.y, h3.z, h3.w);
+          *reinterpret_cast<uint4*>(&sH[hr][hc]) = make_uint4(p0.x, p0.y, p1.x, p1.y);
+          *reinterpret_cast<uint4*>(&sH[hr][hc + 8]) = make_uint4(p2.x, p2.y, p3.x, p3.y);
+        } else {
+          *reinterpret_cast<uint4*>(&sH[hr][hc]) = make_uint4(0u, 0u, 0u, 0u);
+          *reinterpret_cast<uint4*>(&sH[hr][hc + 8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      } else {
+        const int32_t hr = tid >> 3;
+        const int32_t hc = (tid & 7) << 3;
+        if (hr < n_rows) {
+          const float* hp = cur_rows + static_cast<size_t>(hr) * static_cast<size_t>(D) +
+                            static_cast<size_t>(k_off + hc);
+          const float4 h0 = *reinterpret_cast<const float4*>(hp);
+          const float4 h1 = *reinterpret_cast<const float4*>(hp + 4);
+          const uint2 p0 = pack_f16x4(h0.x, h0.y, h0.z, h0.w);
+          const uint2 p1 = pack_f16x4(h1.x, h1.y, h1.z, h1.w);
+          *reinterpret_cast<uint4*>(&sH[hr][hc]) = make_uint4(p0.x, p0.y, p1.x, p1.y);
+        } else {
+          *reinterpret_cast<uint4*>(&sH[hr][hc]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+
+      {
+        fp16_t* wdst = &sW[wr_idx][(wb << 5) + wh];
+        if (w_row) {
+          const uint8_t* blk = w_row + static_cast<size_t>(b0 + wb) * quant::kQ8_0BlockBytes;
+          const uint16_t d_bits = kps::keel::gpu_compat::dev_ld_q8_0_u16(blk);
+          const float scale = ds_f16_to_f32(d_bits);
+          uint32_t w0, w1, w2, w3;
+          const uint8_t* qp = blk + 2 + wh;
+          if ((reinterpret_cast<uintptr_t>(qp) & 3u) == 0u) {
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(qp);
+            w0 = p32[0]; w1 = p32[1]; w2 = p32[2]; w3 = p32[3];
+          } else {
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(qp - 2);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(qp + 2);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(qp + 6);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(qp + 10);
+            const uint32_t h4 = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(qp + 14));
+            w0 = (a0 >> 16u) | (a1 << 16u);
+            w1 = (a1 >> 16u) | (a2 << 16u);
+            w2 = (a2 >> 16u) | (a3 << 16u);
+            w3 = (a3 >> 16u) | (h4 << 16u);
+          }
+          auto pack_w4 = [&](uint32_t w) __attribute__((always_inline)) -> uint2 {
+            return pack_f16x4(
+                scale * static_cast<float>(static_cast<int8_t>(w & 0xffu)),
+                scale * static_cast<float>(static_cast<int8_t>((w >> 8u) & 0xffu)),
+                scale * static_cast<float>(static_cast<int8_t>((w >> 16u) & 0xffu)),
+                scale * static_cast<float>(static_cast<int8_t>(w >> 24u)));
+          };
+          const uint2 p0 = pack_w4(w0);
+          const uint2 p1 = pack_w4(w1);
+          const uint2 p2 = pack_w4(w2);
+          const uint2 p3 = pack_w4(w3);
+          *reinterpret_cast<uint4*>(wdst) = make_uint4(p0.x, p0.y, p1.x, p1.y);
+          *reinterpret_cast<uint4*>(wdst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
+        } else {
+          *reinterpret_cast<uint4*>(wdst) = make_uint4(0u, 0u, 0u, 0u);
+          *reinterpret_cast<uint4*>(wdst + 8) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      __syncthreads();
+
+      auto wmma_step = [&](int32_t wm, int32_t wn, int32_t ks) __attribute__((always_inline)) {
+#if defined(__CUDACC__)
+        const auto fa = kps::keel::gpu_compat::ld_ampere_a_strided(&sH[0][0], 72, wm, ks, lane);
+        const auto fb = kps::keel::gpu_compat::ld_ampere_b_strided(&sW[0][0], 72, wn, ks, lane);
+        kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(fa, fb, acc);
+#else
+        half16 a_frag, b_frag;
+        const uint4 alo = *reinterpret_cast<const uint4*>(&sH[wm + col][ks]);
+        const uint4 ahi = *reinterpret_cast<const uint4*>(&sH[wm + col][ks + 8]);
+        const uint4 blo = *reinterpret_cast<const uint4*>(&sW[wn + col][ks]);
+        const uint4 bhi = *reinterpret_cast<const uint4*>(&sW[wn + col][ks + 8]);
+        __builtin_memcpy(&a_frag, &alo, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&a_frag) + 16, &ahi, 16);
+        __builtin_memcpy(&b_frag, &blo, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &bhi, 16);
+#if ANNUL_HAS_WMMA_W32
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
+#else
+        (void)a_frag;
+        (void)b_frag;
+#endif
+#endif
+      };
+
+      if constexpr (kBm == 32) {
+        const int32_t wm = (wave >> 1) * 16;
+        const int32_t wn = (wave & 1) * 16;
+#pragma unroll
+        for (int32_t ks = 0; ks < 64; ks += 16) {
+          wmma_step(wm, wn, ks);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      } else {
+        const int32_t wn = (wave & 1) * 16;
+        const int32_t wk = (wave >> 1) * 32;
+        wmma_step(0, wn, wk);
+        wmma_step(0, wn, wk + 16);
+      }
+      __syncthreads();
+    }
+
+    // Write tile scores [kBm][32] to sScores.
+    if constexpr (kBm == 32) {
+      const int32_t wm = (wave >> 1) * 16;
+      const int32_t wn = (wave & 1) * 16;
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t r = wm + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t c = wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        sScores[r][c] = acc.v[i];
+      }
+#else
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        sScores[wm + i * 2 + half_wave][wn + col] = acc[i];
+      }
+#endif
+    } else {
+      const int32_t wn_idx = wave & 1;
+      const int32_t wn = wn_idx * 16;
+      const int32_t wk = (wave >> 1) * 32;
+#if defined(__CUDACC__)
+      if (wk != 0) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          sRed[wn_idx][kps::keel::gpu_compat::ampere_d_row_off(lane, i)]
+              [kps::keel::gpu_compat::ampere_d_col_off(lane, i)] = acc.v[i];
+        }
+      }
+      __syncthreads();
+      if (wk == 0) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t r = kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+          const int32_t c = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+          sScores[r][wn + c] = acc.v[i] + sRed[wn_idx][r][c];
+        }
+      }
+#else
+      if (wk != 0) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          sRed[wn_idx][i * 2 + half_wave][col] = acc[i];
+        }
+      }
+      __syncthreads();
+      if (wk == 0) {
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t r = i * 2 + half_wave;
+          sScores[r][wn + col] = acc[i] + sRed[wn_idx][r][col];
+        }
+      }
+#endif
+    }
+    __syncthreads();
+
+    // Update per-thread running top-2 over its kColsPerTh columns of my_row.
+    if (my_row < n_rows) {
+      float b1_v = sTopV1[tid];
+      float b2_v = sTopV2[tid];
+      int32_t b1_i = sTopI1[tid];
+      int32_t b2_i = sTopI2[tid];
+      const int32_t c0 = my_sub * kColsPerTh;
+#pragma unroll
+      for (int32_t j = 0; j < kColsPerTh; ++j) {
+        const int32_t vid = v0 + c0 + j;
+        if (vid < V) {
+          const float z = sScores[my_row][c0 + j];
+          if (z > b1_v || (z == b1_v && vid < b1_i)) {
+            b2_v = b1_v;
+            b2_i = b1_i;
+            b1_v = z;
+            b1_i = vid;
+          } else if (z > b2_v || (z == b2_v && vid < b2_i)) {
+            b2_v = z;
+            b2_i = vid;
+          }
+        }
+      }
+      sTopV1[tid] = b1_v;
+      sTopV2[tid] = b2_v;
+      sTopI1[tid] = b1_i;
+      sTopI2[tid] = b2_i;
+    }
+    __syncthreads();
+  }
+
+  // Final intra-row warp-shuffle top-2 reduction across kThPerRow contiguous lanes.
+  float b1_v = sTopV1[tid];
+  float b2_v = sTopV2[tid];
+  int32_t b1_i = sTopI1[tid];
+  int32_t b2_i = sTopI2[tid];
+#pragma unroll
+  for (int32_t off = kThPerRow >> 1; off > 0; off >>= 1) {
+    const float o1_v = __shfl_xor(b1_v, off, 32);
+    const int32_t o1_i = __shfl_xor(b1_i, off, 32);
+    const float o2_v = __shfl_xor(b2_v, off, 32);
+    const int32_t o2_i = __shfl_xor(b2_i, off, 32);
+    if (o1_i != b1_i && o1_i != b2_i) {
+      const bool beat1 = (o1_v > b1_v) || (o1_v == b1_v && o1_i < b1_i);
+      const bool beat2 = !beat1 && ((o1_v > b2_v) || (o1_v == b2_v && o1_i < b2_i));
+      b2_v = beat1 ? b1_v : (beat2 ? o1_v : b2_v);
+      b2_i = beat1 ? b1_i : (beat2 ? o1_i : b2_i);
+      b1_v = beat1 ? o1_v : b1_v;
+      b1_i = beat1 ? o1_i : b1_i;
+    }
+    if (o2_i != b1_i && o2_i != b2_i) {
+      const bool beat1 = (o2_v > b1_v) || (o2_v == b1_v && o2_i < b1_i);
+      const bool beat2 = !beat1 && ((o2_v > b2_v) || (o2_v == b2_v && o2_i < b2_i));
+      b2_v = beat1 ? b1_v : (beat2 ? o2_v : b2_v);
+      b2_i = beat1 ? b1_i : (beat2 ? o2_i : b2_i);
+      b1_v = beat1 ? o2_v : b1_v;
+      b1_i = beat1 ? o2_i : b1_i;
+    }
+  }
+
+  if (my_row < n_rows && my_sub == 0) {
+    const int32_t out_stride = static_cast<int32_t>(gridDim.x) * 2;
+    cand_base[static_cast<size_t>(my_row) * out_stride + static_cast<size_t>(blockIdx.x) * 2u + 0u] = b1_v;
+    cand_ids[static_cast<size_t>(my_row) * out_stride + static_cast<size_t>(blockIdx.x) * 2u + 0u] = b1_i;
+    cand_base[static_cast<size_t>(my_row) * out_stride + static_cast<size_t>(blockIdx.x) * 2u + 1u] = b2_v;
+    cand_ids[static_cast<size_t>(my_row) * out_stride + static_cast<size_t>(blockIdx.x) * 2u + 1u] = b2_i;
+  }
+}
+
 // 4E3. Batched Rank-R Markov GRU step (reads joint_proj.weight [3*R, 2*R+2*D] BF16 ONCE across K owners!).
 // Grid: (ceil(rank / 8),), Block: 256 (8 Wave32 warps).
 __global__ void __launch_bounds__(256) k_dspark_markov_gru_step_bf16(

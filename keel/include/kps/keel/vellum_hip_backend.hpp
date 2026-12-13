@@ -401,6 +401,15 @@ struct VellumForwardOutput {
   bool capture_dspark_taps = true;
   double gpu_ms = 0.0;
   bool graph_replayed = false;
+  // Optional [total_logit_rows()] device-computed argmax token IDs over [0, vocab_unpadded).
+  std::span<int32_t> argmax_ids{};
+  bool skip_logits_d2h = false;
+  bool argmax_ready = false;
+};
+
+struct VellumSlotCommit {
+  int32_t slot = -1;
+  int32_t accepted_tokens = 0;
 };
 
 // Per-owner DSpark sampling control for stochastic or greedy screened draws.
@@ -482,6 +491,18 @@ class VellumHipBackend {
   // Speculative KV + ShortConv state custody.
   virtual bool snapshot_slot(int32_t slot, std::string& err) = 0;
   virtual bool commit_slot(int32_t slot, int32_t accepted_tokens, std::string& err) = 0;
+  virtual bool commit_slots_many(std::span<const VellumSlotCommit> commits, std::string& err) {
+    for (const auto& c : commits) {
+      if (!commit_slot(c.slot, c.accepted_tokens, err)) return false;
+    }
+    return true;
+  }
+  virtual bool read_logits_row(int32_t row_idx, std::span<float> dst, std::string& err) {
+    (void)row_idx;
+    (void)dst;
+    err = "VellumHipBackend::read_logits_row: not supported by backend";
+    return false;
+  }
   virtual bool rollback_slot(int32_t slot, int32_t target_seq_len, std::string& err) = 0;
   virtual bool save_seal_checkpoint(int32_t slot, int32_t seq_len, std::string& err) {
     (void)slot;

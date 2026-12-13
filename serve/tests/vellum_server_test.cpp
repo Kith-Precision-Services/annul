@@ -168,6 +168,10 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   }
 
   void set_dspark_enabled(bool on) { dspark_loaded_ = on; }
+  void set_gpu_argmax_mode(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    gpu_argmax_mode_ = on;
+  }
 
   bool init(const VellumHipInitOptions& options, std::string& err) override {
     (void)err;
@@ -256,6 +260,28 @@ class ScriptedVellumBackend final : public VellumHipBackend {
     return true;
   }
 
+  bool commit_slots_many(std::span<const VellumSlotCommit> commits, std::string& err) override {
+    ++commit_many_calls_;
+    for (const auto& c : commits) {
+      if (!commit_slot(c.slot, c.accepted_tokens, err)) return false;
+    }
+    return true;
+  }
+
+  bool read_logits_row(int32_t row_idx, std::span<float> dst, std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::size_t vs = static_cast<std::size_t>(arch_.vocab_size);
+    if (row_idx < 0 || static_cast<std::size_t>(row_idx + 1) * vs > last_dev_logits_.size() ||
+        dst.size() < vs) {
+      err = "read_logits_row out of bounds";
+      return false;
+    }
+    std::memcpy(dst.data(), last_dev_logits_.data() + static_cast<std::size_t>(row_idx) * vs,
+                vs * sizeof(float));
+    ++read_logits_row_calls_;
+    return true;
+  }
+
   bool save_seal_checkpoint(int32_t slot, int32_t seq_len, std::string& err) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (slot < 0 || slot >= max_slots_) {
@@ -297,11 +323,20 @@ class ScriptedVellumBackend final : public VellumHipBackend {
     const int32_t logit_rows = frame.total_logit_rows();
     const std::size_t need =
         static_cast<std::size_t>(logit_rows) * static_cast<std::size_t>(arch_.vocab_size);
-    if (out.logits.size() < need) {
+    const bool use_gpu_argmax =
+        gpu_argmax_mode_ && out.argmax_ids.size() >= static_cast<std::size_t>(logit_rows);
+    const bool skip_d2h = use_gpu_argmax && out.skip_logits_d2h;
+    if (!skip_d2h && out.logits.size() < need) {
       err = "logits buffer too small";
       return false;
     }
-    std::fill(out.logits.begin(), out.logits.begin() + static_cast<std::ptrdiff_t>(need), -5.0f);
+    last_dev_logits_.assign(need, -5.0f);
+    if (!skip_d2h) {
+      std::fill(out.logits.begin(), out.logits.begin() + static_cast<std::ptrdiff_t>(need), -5.0f);
+    } else if (out.logits.size() >= need) {
+      // Poison host logits buffer so any unintended read without read_logits_row() fails loudly.
+      std::fill(out.logits.begin(), out.logits.begin() + static_cast<std::ptrdiff_t>(need), -999.0f);
+    }
 
     if (frame.decode_owners > max_decode_batch_seen_) {
       max_decode_batch_seen_ = frame.decode_owners;
@@ -323,8 +358,14 @@ class ScriptedVellumBackend final : public VellumHipBackend {
       const int32_t base_step = s.gen_step_at_pos(d.first_pos);
       for (int32_t r = 0; r < d.n_rows; ++r) {
         const int32_t target_tok = script_token(base_step + r);
-        out.logits[(row + static_cast<std::size_t>(r)) * static_cast<std::size_t>(arch_.vocab_size) +
-                   static_cast<std::size_t>(target_tok)] = 15.0f;
+        const std::size_t rr = row + static_cast<std::size_t>(r);
+        last_dev_logits_[rr * static_cast<std::size_t>(arch_.vocab_size) +
+                         static_cast<std::size_t>(target_tok)] = 15.0f;
+        if (!skip_d2h) {
+          out.logits[rr * static_cast<std::size_t>(arch_.vocab_size) +
+                     static_cast<std::size_t>(target_tok)] = 15.0f;
+        }
+        if (use_gpu_argmax) out.argmax_ids[rr] = target_tok;
       }
       row += static_cast<std::size_t>(d.n_rows);
       if (!d.speculative_verify) {
@@ -345,11 +386,18 @@ class ScriptedVellumBackend final : public VellumHipBackend {
       if (p.emit_last_logit) {
         s.prompt_end_pos = s.state.seq_len;
         const int32_t first_tok = script_token(0);
-        out.logits[row * static_cast<std::size_t>(arch_.vocab_size) +
-                   static_cast<std::size_t>(first_tok)] = 15.0f;
+        last_dev_logits_[row * static_cast<std::size_t>(arch_.vocab_size) +
+                         static_cast<std::size_t>(first_tok)] = 15.0f;
+        if (!skip_d2h) {
+          out.logits[row * static_cast<std::size_t>(arch_.vocab_size) +
+                     static_cast<std::size_t>(first_tok)] = 15.0f;
+        }
+        if (use_gpu_argmax) out.argmax_ids[row] = first_tok;
         ++row;
       }
     }
+    out.argmax_ready = use_gpu_argmax;
+    if (skip_d2h) ++skip_d2h_calls_;
     return true;
   }
 
@@ -388,6 +436,9 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   int32_t forward_calls() const { return forward_calls_; }
   int32_t dspark_calls() const { return dspark_calls_; }
   int32_t commit_calls() const { return commit_calls_; }
+  int32_t commit_many_calls() const { return commit_many_calls_; }
+  int32_t skip_d2h_calls() const { return skip_d2h_calls_; }
+  int32_t read_logits_row_calls() const { return read_logits_row_calls_; }
   int32_t seal_calls() const { return seal_calls_; }
   int32_t rollback_calls() const { return rollback_calls_; }
   int32_t max_decode_batch_seen() const { return max_decode_batch_seen_; }
@@ -426,12 +477,17 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   VellumHipDeviceInfo dev_info_{};
   int32_t max_slots_{8};
   bool dspark_loaded_{true};
+  bool gpu_argmax_mode_{false};
   std::vector<SlotData> slots_;
   std::vector<int32_t> target_seq_;
   std::vector<int32_t> draft_override_;
+  std::vector<float> last_dev_logits_;
   int32_t forward_calls_{0};
   int32_t dspark_calls_{0};
   int32_t commit_calls_{0};
+  int32_t commit_many_calls_{0};
+  int32_t skip_d2h_calls_{0};
+  int32_t read_logits_row_calls_{0};
   int32_t seal_calls_{0};
   int32_t rollback_calls_{0};
   int32_t reset_calls_{0};
@@ -662,6 +718,63 @@ void test_inkling_tool_grammar_and_concurrent_batching() {
   for (auto& w : workers) w.join();
   assert(passed.load() == 8);
   assert(backend.dspark_calls() > 0);
+  assert(backend.commit_many_calls() > 0);
+
+  server.stop();
+}
+
+void test_gpu_argmax_skip_d2h_and_constraint_fallback() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
+                                static_cast<int32_t>(tok.eos_id), /*vocab_pad=*/4);
+  backend.set_gpu_argmax_mode(true);
+  VellumHipInitOptions iopts{};
+  iopts.max_slots = 4;
+  iopts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(iopts, err));
+
+  const auto id_of = [&](const std::string& s) { return find_piece_id(tok, s); };
+  const std::vector<int32_t> text_seq{
+      id_of("<|message_model|>"),
+      id_of("<|content_text|>"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("<|end_message|>"),
+      id_of("<|content_model_end_sampling|>"),
+  };
+  backend.set_script(text_seq);
+
+  VellumServerConfig cfg;
+  cfg.model_alias = "vellum-argmax";
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.draft_max = 2;
+  cfg.enable_dspark = true;
+  cfg.enable_tool_grammar = true;
+
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+
+  // Pure greedy text generation: MUST use zero-copy GPU argmax (skip_logits_d2h) with 0 row fallbacks.
+  const std::string req =
+      R"({"model":"vellum-argmax","messages":[{"role":"user","content":"Hi"}],"temperature":0,"max_tokens":16,"cache_prompt":false})";
+  const auto r = server.handle_chat_json(req, "argmax-scope");
+  assert(!r.is_error && r.http_status == 200);
+  assert(r.body.find("Hello world") != std::string::npos);
+  assert(backend.skip_d2h_calls() > 0);
+  assert(backend.commit_many_calls() > 0);
+  assert(backend.read_logits_row_calls() == 0);
+
+  // Required tool_choice when model tries to emit <|content_text|>: constraint masks argmax token,
+  // triggering seamless read_logits_row() fallback instead of accepting the forbidden token!
+  const std::string tool_req =
+      R"({"model":"vellum-argmax","messages":[{"role":"user","content":"Weather?"}],)"
+      R"("tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],)"
+      R"("tool_choice":"required","temperature":0,"max_tokens":8,"cache_prompt":false})";
+  const auto r2 = server.handle_chat_json(tool_req, "argmax-fallback-scope");
+  assert(!r2.is_error && r2.http_status == 200);
+  assert(backend.read_logits_row_calls() > 0);
 
   server.stop();
 }
@@ -672,6 +785,7 @@ int main() {
   test_request_parsing();
   test_dspark_chat_and_sse_and_cache();
   test_inkling_tool_grammar_and_concurrent_batching();
+  test_gpu_argmax_skip_d2h_and_constraint_fallback();
   std::cout << "PASS annul_vellum_server_test\n";
   return 0;
 }

@@ -5,6 +5,7 @@
 // hardware fdot2 numerical parity (IQ2_XXS W13 + IQ2_S W2).
 
 #include "kps/keel/inkwell_moe_soa_fdot2.hpp"
+#include "kps/keel/vellum_moe_soa.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -462,6 +463,65 @@ void test_inkwell_v2_full_expert_dimensions() {
   }
 }
 
+void test_vellum_moe_soa_roundtrip_and_dimensions() {
+  using namespace kps::keel::vellum_moe_soa;
+  // Full Vellum Mix-a dimensions: D=2304, logical_inter=1152, stored_dn_inter=1280.
+  constexpr int32_t D = 2304;
+  constexpr int32_t inter = 1152;
+  constexpr int32_t stored_inter = 1280;
+
+  const size_t iq2s_w13_bytes =
+      static_cast<size_t>(2 * inter) * static_cast<size_t>(D / 256) * quant::kIq2SBlockBytes;
+  const size_t iq3s_w13_bytes =
+      static_cast<size_t>(2 * inter) * static_cast<size_t>(D / 256) * quant::kIq3SBlockBytes;
+  const size_t iq3s_w2_bytes =
+      static_cast<size_t>(D) * static_cast<size_t>(stored_inter / 256) * quant::kIq3SBlockBytes;
+
+  assert(can_repack_iq2s_w13_soa(D, inter, iq2s_w13_bytes));
+  assert(can_repack_iq3s_w13_soa(D, inter, iq3s_w13_bytes));
+  assert(can_repack_iq3s_w2_soa(D, stored_inter, iq3s_w2_bytes));
+  assert(!can_repack_iq2s_w13_soa(250, inter, iq2s_w13_bytes));
+  assert(!can_repack_iq3s_w2_soa(D, 1152, iq3s_w2_bytes));  // stored_inter must be multiple of 256
+
+  auto fill_bytes = [](std::vector<uint8_t>& buf, size_t n, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<uint32_t> bd(0u, 255u);
+    buf.resize(n);
+    for (size_t i = 0; i < n; ++i) buf[i] = static_cast<uint8_t>(bd(rng));
+  };
+
+  // 1. IQ2_S W13 (interleaved_gu=false and true) — 0 extra VRAM bytes, lossless roundtrip.
+  for (bool interleaved : {false, true}) {
+    assert(iq2s_w13_soa_expert_bytes(D, inter) == iq2s_w13_bytes);
+    std::vector<uint8_t> raw, soa(iq2s_w13_bytes, 0u), back(iq2s_w13_bytes, 0u);
+    fill_bytes(raw, iq2s_w13_bytes, interleaved ? 1101u : 1102u);
+    assert(repack_iq2s_w13_expert_soa(raw.data(), soa.data(), D, inter, interleaved));
+    assert(unrepack_iq2s_w13_expert_soa(soa.data(), back.data(), D, inter, interleaved));
+    assert(std::memcmp(raw.data(), back.data(), iq2s_w13_bytes) == 0);
+  }
+
+  // 2. IQ3_S W13 (interleaved_gu=false and true) — 0 extra VRAM bytes, lossless roundtrip.
+  for (bool interleaved : {false, true}) {
+    assert(iq3s_4row_soa_expert_bytes(2 * inter, D) == iq3s_w13_bytes);
+    std::vector<uint8_t> raw, soa(iq3s_w13_bytes, 0u), back(iq3s_w13_bytes, 0u);
+    fill_bytes(raw, iq3s_w13_bytes, interleaved ? 2201u : 2202u);
+    assert(repack_iq3s_w13_expert_soa(raw.data(), soa.data(), D, inter, interleaved));
+    assert(unrepack_iq3s_w13_expert_soa(soa.data(), back.data(), D, inter, interleaved));
+    assert(std::memcmp(raw.data(), back.data(), iq3s_w13_bytes) == 0);
+  }
+
+  // 3. IQ3_S W2 (Vellum Mix-a padded stored_inter=1280, D=2304) — 0 extra VRAM bytes, lossless.
+  {
+    assert(iq3s_4row_soa_expert_bytes(D, stored_inter) == iq3s_w2_bytes);
+    std::vector<uint8_t> raw, soa(iq3s_w2_bytes, 0u), back(iq3s_w2_bytes, 0u);
+    fill_bytes(raw, iq3s_w2_bytes, 3301u);
+    assert(repack_iq3s_w2_expert_soa(raw.data(), soa.data(), D, stored_inter));
+    assert(unrepack_iq3s_w2_expert_soa(soa.data(), back.data(), D, stored_inter));
+    assert(std::memcmp(raw.data(), back.data(), iq3s_w2_bytes) == 0);
+  }
+  std::puts("[Vellum Mix-a SOA IQ2_S/IQ3_S W13+W2] zero-overhead lossless roundtrip PASS");
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +532,7 @@ int main() {
   test_iq2s_w2_repack_decode_and_fdot2_parity(/*logical_inter=*/1024, /*stored_dn_inter=*/1024);
   test_iq2s_w2_repack_decode_and_fdot2_parity(/*logical_inter=*/1152, /*stored_dn_inter=*/1280);
   test_inkwell_v2_full_expert_dimensions();
+  test_vellum_moe_soa_roundtrip_and_dimensions();
   std::puts("inkwell_moe_soa_fdot2_test: ALL PASS");
   return 0;
 }

@@ -1801,12 +1801,10 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
       float wvals[16];
       if (w_row) {
         const uint8_t* blk = w_row + static_cast<size_t>(b0 + wb) * quant::kQ8_0BlockBytes;
-        uint16_t d_bits;
-        __builtin_memcpy(&d_bits, blk, 2);
+        const uint16_t d_bits = kps::keel::gpu_compat::dev_ld_q8_0_u16(blk);
         const float scale = __half2float(*reinterpret_cast<const __half*>(&d_bits));
-        uint4 q16;
-        __builtin_memcpy(&q16, blk + 2 + wh, 16);
-        const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
+        uint32_t words[4];
+        kps::keel::gpu_compat::dev_ld_q8_0_16b(blk + 2 + wh, words);
 #pragma unroll
         for (int32_t u = 0; u < 4; ++u) {
           const uint32_t w = words[u];
@@ -1824,6 +1822,11 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
     __syncthreads();
 
     auto wmma_step = [&](int32_t wm, int32_t wn, int32_t ks) __attribute__((always_inline)) {
+#if defined(__CUDACC__)
+      const auto fa = kps::keel::gpu_compat::ld_ampere_a_strided(&sH[0][0], 72, wm, ks, lane);
+      const auto fb = kps::keel::gpu_compat::ld_ampere_b_strided(&sW[0][0], 72, wn, ks, lane);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(fa, fb, acc);
+#else
       half16 a_frag, b_frag;
       const uint4 alo = *reinterpret_cast<const uint4*>(&sH[wm + col][ks]);
       const uint4 ahi = *reinterpret_cast<const uint4*>(&sH[wm + col][ks + 8]);
@@ -1838,6 +1841,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
 #else
       (void)a_frag;
       (void)b_frag;
+#endif
 #endif
     };
 
@@ -1861,6 +1865,19 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
   if constexpr (kBm == 32) {
     const int32_t wm = (wave >> 1) * 16;
     const int32_t wn = (wave & 1) * 16;
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const int32_t r = wm + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+      const int32_t v = v0 + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+      if (r < n_logit_rows && v < vocab_unpadded) {
+        const float s = acc.v[i];
+        logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
+                   static_cast<size_t>(v)] =
+            (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+      }
+    }
+#else
     const int32_t v = v0 + wn + col;
     if (v < vocab_unpadded) {
 #pragma unroll
@@ -1874,10 +1891,35 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
         }
       }
     }
+#endif
   } else {
     const int32_t wn_idx = wave & 1;
     const int32_t wn = wn_idx * 16;
     const int32_t wk = (wave >> 1) * 32;
+#if defined(__CUDACC__)
+    if (wk != 0) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        sRed[wn_idx][kps::keel::gpu_compat::ampere_d_row_off(lane, i)]
+            [kps::keel::gpu_compat::ampere_d_col_off(lane, i)] = acc.v[i];
+      }
+    }
+    __syncthreads();
+    if (wk == 0) {
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t r = kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t c = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        const int32_t v = v0 + wn + c;
+        if (r < n_logit_rows && v < vocab_unpadded) {
+          const float s = acc.v[i] + sRed[wn_idx][r][c];
+          logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
+                     static_cast<size_t>(v)] =
+              (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+        }
+      }
+    }
+#else
     if (wk != 0) {
 #pragma unroll
       for (int32_t i = 0; i < 8; ++i) {
@@ -1900,6 +1942,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
         }
       }
     }
+#endif
   }
 }
 

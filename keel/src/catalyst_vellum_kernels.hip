@@ -10,6 +10,7 @@
 #include "kps/keel/vellum_hip_ops.hpp"
 #include "kps/keel/vellum_hip_gemm_moe.hpp"
 #include "kps/keel/inkwell_moe_soa_fdot2.hpp"
+#include "kps/keel/vellum_moe_soa.hpp"
 #include "kps/keel/inkwell_q8_raw_fast.hpp"
 #include "kps/keel/vellum_hip_attention.hpp"
 #include "kps/keel/vellum_hip_dspark.hpp"
@@ -335,7 +336,7 @@ KPS_INSTANTIATE_W2(static_cast<uint32_t>(VellumQuantFormat::IQ2_XXS));
 
 }  // namespace kps::keel::hip_gemm_moe::hip_kernels
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 namespace kps::keel::inkwell_moe_soa::hip_kernels {
 
 template __global__ void k_inkwell_moe_w13_iq2xxs_soa_fdot2<1>(
@@ -359,6 +360,64 @@ template __global__ void k_inkwell_moe_w2_iq2s_soa_fdot2<8>(
     const int32_t*, const uint64_t*, float*, int32_t, int32_t, int32_t);
 
 }  // namespace kps::keel::inkwell_moe_soa::hip_kernels
+
+namespace kps::keel::vellum_moe_soa::hip_kernels {
+
+template __global__ void k_vellum_moe_w13_iq2s_soa_fdot2<1>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, const uint64_t*, float*, int32_t, int32_t, float, float);
+template __global__ void k_vellum_moe_w13_iq2s_soa_fdot2<4>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, const uint64_t*, float*, int32_t, int32_t, float, float);
+template __global__ void k_vellum_moe_w13_iq2s_soa_fdot2<8>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, const uint64_t*, float*, int32_t, int32_t, float, float);
+
+template __global__ void k_vellum_moe_w13_iq3s_soa_fdot2<1>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, const uint32_t*, float*, int32_t, int32_t, float, float);
+template __global__ void k_vellum_moe_w13_iq3s_soa_fdot2<4>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, const uint32_t*, float*, int32_t, int32_t, float, float);
+template __global__ void k_vellum_moe_w13_iq3s_soa_fdot2<8>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const int32_t*, const uint32_t*, float*, int32_t, int32_t, float, float);
+
+template __global__ void k_vellum_moe_w2_iq3s_soa_fdot2<1>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint32_t*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_moe_w2_iq3s_soa_fdot2<4>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint32_t*, float*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_moe_w2_iq3s_soa_fdot2<8>(
+    const uint8_t*, size_t, const float*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint32_t*, float*, int32_t, int32_t, int32_t);
+
+template __global__ void k_vellum_moe_w13_soa_wmma_bf16<
+    static_cast<uint32_t>(VellumQuantFormat::IQ2_S), 64>(
+    const uint8_t*, size_t, const uint16_t*, const hip_gemm_moe::ExpertTileTicket*,
+    const uint64_t*, const uint32_t*, uint16_t*, int32_t, int32_t, float, float);
+template __global__ void k_vellum_moe_w13_soa_wmma_bf16<
+    static_cast<uint32_t>(VellumQuantFormat::IQ2_S), 128>(
+    const uint8_t*, size_t, const uint16_t*, const hip_gemm_moe::ExpertTileTicket*,
+    const uint64_t*, const uint32_t*, uint16_t*, int32_t, int32_t, float, float);
+template __global__ void k_vellum_moe_w13_soa_wmma_bf16<
+    static_cast<uint32_t>(VellumQuantFormat::IQ3_S), 64>(
+    const uint8_t*, size_t, const uint16_t*, const hip_gemm_moe::ExpertTileTicket*,
+    const uint64_t*, const uint32_t*, uint16_t*, int32_t, int32_t, float, float);
+template __global__ void k_vellum_moe_w13_soa_wmma_bf16<
+    static_cast<uint32_t>(VellumQuantFormat::IQ3_S), 128>(
+    const uint8_t*, size_t, const uint16_t*, const hip_gemm_moe::ExpertTileTicket*,
+    const uint64_t*, const uint32_t*, uint16_t*, int32_t, int32_t, float, float);
+
+template __global__ void k_vellum_moe_w2_iq3s_soa_wmma_bf16<64>(
+    const uint8_t*, size_t, const uint16_t*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint32_t*, uint16_t*, int32_t, int32_t, int32_t);
+template __global__ void k_vellum_moe_w2_iq3s_soa_wmma_bf16<128>(
+    const uint8_t*, size_t, const uint16_t*, const hip_gemm_moe::ExpertTileTicket*,
+    const int32_t*, const uint32_t*, uint16_t*, int32_t, int32_t, int32_t);
+
+}  // namespace kps::keel::vellum_moe_soa::hip_kernels
 #endif
 
 namespace kps::keel::hip_dspark::hip_kernels {
@@ -434,6 +493,10 @@ template __global__ void k_dspark_pair_attn_reduce<16>(
 template __global__ void k_dspark_unembed_screen_q8_0_multi<4>(
     const uint8_t*, const float*, float*, int32_t*, int32_t, int32_t, int32_t);
 template __global__ void k_dspark_unembed_screen_q8_0_multi<8>(
+    const uint8_t*, const float*, float*, int32_t*, int32_t, int32_t, int32_t);
+template __global__ void k_dspark_unembed_screen_q8_0_wmma<16>(
+    const uint8_t*, const float*, float*, int32_t*, int32_t, int32_t, int32_t);
+template __global__ void k_dspark_unembed_screen_q8_0_wmma<32>(
     const uint8_t*, const float*, float*, int32_t*, int32_t, int32_t, int32_t);
 
 }  // namespace kps::keel::hip_dspark::hip_kernels
