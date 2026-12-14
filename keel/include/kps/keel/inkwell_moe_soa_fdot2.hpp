@@ -1571,6 +1571,7 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma64_bf
   __shared__ alignas(16) uint16_t sX[64][32 + 8];
   __shared__ alignas(16) uint16_t sWg[64][32 + 8];
   __shared__ alignas(16) uint16_t sWu[64][32 + 8];
+  __shared__ alignas(16) uint4 s_sub[64][4];
   __shared__ alignas(16) uint64_t s_cb2[256];
 
   s_cb2[tid] = hip_gemm_moe::hip_kernels::kDevIq2XxsGrid[tid];
@@ -1601,6 +1602,11 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma64_bf
           ? (X_bucket_bf16 + static_cast<size_t>(tk.bucket_start + x_r) * static_cast<size_t>(D))
           : nullptr;
 
+  // Coalesced 64B superblock staging: 256 threads = 64 rows x 4 contiguous uint4s (1 full 64B line/row)!
+  const int32_t sub_r = tid >> 2;      // 0..63
+  const int32_t sub_ib = tid & 3;      // 0..3
+  const int32_t gr_sub = tile_n + sub_r;
+
   const int32_t is_up = tid >> 7;
   const int32_t w_r = (tid & 127) >> 1;  // 0..63
   const int32_t w_c = (tid & 1) << 4;    // 0 or 16
@@ -1611,26 +1617,40 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma64_bf
   const int32_t l0_const = (w_c >> 3) & 2;
 
   uint4 pf_x = make_uint4(0u, 0u, 0u, 0u);
-  uint2 pf_qa = make_uint2(0u, 0u);
-  float pf_d = 0.0f;
-  if (0 < D) {
-    if (x_ptr) pf_x = *reinterpret_cast<const uint4*>(x_ptr + x_c);
-    dev_prefetch_w13_iq2xxs_soa_32(sub_slab, d_slab, gr, nb, is_up, 0, w_valid, pf_qa, pf_d);
-  }
+  if (0 < D && x_ptr) pf_x = *reinterpret_cast<const uint4*>(x_ptr + x_c);
+  float d_reg = 0.0f;
 
   for (int32_t k0 = 0; k0 < D; k0 += 32) {
+    const int32_t b = k0 >> 8;
+    const int32_t ib = (k0 >> 5) & 7;
+    if ((ib & 3) == 0) {
+      if (gr_sub < logical_inter) {
+        const size_t rb = static_cast<size_t>(gr_sub) * static_cast<size_t>(nb) + static_cast<size_t>(b);
+        s_sub[sub_r][sub_ib] = sub_slab[rb * 8u + static_cast<size_t>(ib + sub_ib)];
+      } else {
+        s_sub[sub_r][sub_ib] = make_uint4(0u, 0u, 0u, 0u);
+      }
+      if (ib == 0 && w_valid) {
+        const uint32_t dp = d_slab[static_cast<size_t>(gr) * static_cast<size_t>(nb) + static_cast<size_t>(b)];
+        d_reg = hip_gemm_moe::hip_kernels::dev_f16_to_f32(
+            static_cast<uint16_t>(is_up ? (dp >> 16u) : (dp & 0xffffu)));
+      }
+      __syncthreads();
+    }
+
     *reinterpret_cast<uint4*>(&sX[x_r][x_c]) = pf_x;
     if (w_valid) {
-      dev_decode_w13_iq2xxs_soa_16(pf_qa, pf_d, l0_const, s_cb2, w_lds_dst);
+      const uint4 sub = s_sub[w_r][ib & 3];
+      const uint2 qa = is_up ? make_uint2(sub.z, sub.w) : make_uint2(sub.x, sub.y);
+      dev_decode_w13_iq2xxs_soa_16(qa, d_reg, l0_const, s_cb2, w_lds_dst);
     } else {
       *reinterpret_cast<uint4*>(w_lds_dst) = make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(w_lds_dst + 8) = make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
 
-    if (k0 + 32 < D) {
-      if (x_ptr) pf_x = *reinterpret_cast<const uint4*>(x_ptr + k0 + 32 + x_c);
-      dev_prefetch_w13_iq2xxs_soa_32(sub_slab, d_slab, gr, nb, is_up, k0 + 32, w_valid, pf_qa, pf_d);
+    if (k0 + 32 < D && x_ptr) {
+      pf_x = *reinterpret_cast<const uint4*>(x_ptr + k0 + 32 + x_c);
     }
 
     if (wm < cnt) {
@@ -1698,11 +1718,13 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w13_iq2xxs_soa_wmma128_bf16
     alignas(16) uint16_t sX[128][32 + 8];
     alignas(16) uint16_t sWg[64][32 + 8];
     alignas(16) uint16_t sWu[64][32 + 8];
+    alignas(16) uint4 s_sub[64][4];
   };
   struct Lds64x128 {
     alignas(16) uint16_t sX[64][32];
     alignas(16) uint16_t sWg[128][32];
     alignas(16) uint16_t sWu[128][32];
+    alignas(16) uint4 s_sub[128][4];
   };
   __shared__ union {
     Lds128 b128;
@@ -1758,24 +1780,50 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w13_iq2xxs_soa_wmma128_bf16
     const int32_t w_sc2 = hip_gemm_moe::hip_kernels::dev_swiz32(w_r, 16);
     const int32_t w_sc3 = hip_gemm_moe::hip_kernels::dev_swiz32(w_r, 24);
 
+    const int32_t sub_r0 = tid >> 2;      // 0..63 (each thread loads 2 rows: sub_r0 and sub_r0 + 64!)
+    const int32_t sub_ib = tid & 3;       // 0..3 (coalesced 64B line per row!)
+    const int32_t gr_sub0 = tile_n + sub_r0;
+    const int32_t gr_sub1 = tile_n + sub_r0 + 64;
+
     uint4 pf_x = make_uint4(0u, 0u, 0u, 0u);
-    uint2 pf_qa = make_uint2(0u, 0u);
-    float pf_d = 0.0f;
-    if (0 < D) {
-      if (x_ptr) pf_x = *reinterpret_cast<const uint4*>(x_ptr + x_c);
-      dev_prefetch_w13_iq2xxs_soa_32(sub_slab, d_slab, gr, nb, is_up, 0, w_valid, pf_qa, pf_d);
-    }
+    if (0 < D && x_ptr) pf_x = *reinterpret_cast<const uint4*>(x_ptr + x_c);
+    float d_reg = 0.0f;
 
     const bool do_m0 = (wm < cnt);
     const bool do_m1 = (wm + 16 < cnt);
     for (int32_t k0 = 0; k0 < D; k0 += 32) {
+      const int32_t b = k0 >> 8;
+      const int32_t ib = (k0 >> 5) & 7;
+      if ((ib & 3) == 0) {
+        if (gr_sub0 < logical_inter) {
+          const size_t rb = static_cast<size_t>(gr_sub0) * static_cast<size_t>(nb) + static_cast<size_t>(b);
+          u_lds.b64.s_sub[sub_r0][sub_ib] = sub_slab[rb * 8u + static_cast<size_t>(ib + sub_ib)];
+        } else {
+          u_lds.b64.s_sub[sub_r0][sub_ib] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (gr_sub1 < logical_inter) {
+          const size_t rb = static_cast<size_t>(gr_sub1) * static_cast<size_t>(nb) + static_cast<size_t>(b);
+          u_lds.b64.s_sub[sub_r0 + 64][sub_ib] = sub_slab[rb * 8u + static_cast<size_t>(ib + sub_ib)];
+        } else {
+          u_lds.b64.s_sub[sub_r0 + 64][sub_ib] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (ib == 0 && w_valid) {
+          const uint32_t dp = d_slab[static_cast<size_t>(gr) * static_cast<size_t>(nb) + static_cast<size_t>(b)];
+          d_reg = hip_gemm_moe::hip_kernels::dev_f16_to_f32(
+              static_cast<uint16_t>(is_up ? (dp >> 16u) : (dp & 0xffffu)));
+        }
+        __syncthreads();
+      }
+
       *reinterpret_cast<uint4*>(&u_lds.b64.sX[x_r][x_sc]) = pf_x;
       if (w_valid) {
+        const uint4 sub = u_lds.b64.s_sub[w_r][ib & 3];
+        const uint2 qa = is_up ? make_uint2(sub.z, sub.w) : make_uint2(sub.x, sub.y);
         uint16_t tmp16[16];
-        dev_decode_w13_iq2xxs_soa_16(pf_qa, pf_d, 0, s_cb2, tmp16);
+        dev_decode_w13_iq2xxs_soa_16(qa, d_reg, 0, s_cb2, tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc0]) = *reinterpret_cast<const uint4*>(tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc1]) = *reinterpret_cast<const uint4*>(tmp16 + 8);
-        dev_decode_w13_iq2xxs_soa_16(pf_qa, pf_d, 2, s_cb2, tmp16);
+        dev_decode_w13_iq2xxs_soa_16(qa, d_reg, 2, s_cb2, tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc2]) = *reinterpret_cast<const uint4*>(tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc3]) = *reinterpret_cast<const uint4*>(tmp16 + 8);
       } else {
@@ -1787,9 +1835,8 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w13_iq2xxs_soa_wmma128_bf16
       }
       __syncthreads();
 
-      if (k0 + 32 < D) {
-        if (x_ptr) pf_x = *reinterpret_cast<const uint4*>(x_ptr + k0 + 32 + x_c);
-        dev_prefetch_w13_iq2xxs_soa_32(sub_slab, d_slab, gr, nb, is_up, k0 + 32, w_valid, pf_qa, pf_d);
+      if (k0 + 32 < D && x_ptr) {
+        pf_x = *reinterpret_cast<const uint4*>(x_ptr + k0 + 32 + x_c);
       }
 
       if (do_m0) {
@@ -1877,23 +1924,44 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w13_iq2xxs_soa_wmma128_bf16
   uint16_t* w_lds_dst = is_up ? &u_lds.b128.sWu[w_r][w_c] : &u_lds.b128.sWg[w_r][w_c];
   const int32_t l0_const = (w_c >> 3) & 2;
 
+  const int32_t sub_r = tid >> 2;
+  const int32_t sub_ib = tid & 3;
+  const int32_t gr_sub = tile_n + sub_r;
+
   uint4 pf_x0 = make_uint4(0u, 0u, 0u, 0u);
   uint4 pf_x1 = make_uint4(0u, 0u, 0u, 0u);
-  uint2 pf_qa = make_uint2(0u, 0u);
-  float pf_d = 0.0f;
   if (0 < D) {
     if (x_ptr0) pf_x0 = *reinterpret_cast<const uint4*>(x_ptr0 + x_c);
     if (x_ptr1) pf_x1 = *reinterpret_cast<const uint4*>(x_ptr1 + x_c);
-    dev_prefetch_w13_iq2xxs_soa_32(sub_slab, d_slab, gr, nb, is_up, 0, w_valid, pf_qa, pf_d);
   }
+  float d_reg = 0.0f;
 
   const bool do_m0 = (wm < cnt);
   const bool do_m1 = (wm + 16 < cnt);
   for (int32_t k0 = 0; k0 < D; k0 += 32) {
+    const int32_t b = k0 >> 8;
+    const int32_t ib = (k0 >> 5) & 7;
+    if ((ib & 3) == 0) {
+      if (gr_sub < logical_inter) {
+        const size_t rb = static_cast<size_t>(gr_sub) * static_cast<size_t>(nb) + static_cast<size_t>(b);
+        u_lds.b128.s_sub[sub_r][sub_ib] = sub_slab[rb * 8u + static_cast<size_t>(ib + sub_ib)];
+      } else {
+        u_lds.b128.s_sub[sub_r][sub_ib] = make_uint4(0u, 0u, 0u, 0u);
+      }
+      if (ib == 0 && w_valid) {
+        const uint32_t dp = d_slab[static_cast<size_t>(gr) * static_cast<size_t>(nb) + static_cast<size_t>(b)];
+        d_reg = hip_gemm_moe::hip_kernels::dev_f16_to_f32(
+            static_cast<uint16_t>(is_up ? (dp >> 16u) : (dp & 0xffffu)));
+      }
+      __syncthreads();
+    }
+
     *reinterpret_cast<uint4*>(&u_lds.b128.sX[x_r0][x_c]) = pf_x0;
     *reinterpret_cast<uint4*>(&u_lds.b128.sX[x_r0 + 64][x_c]) = pf_x1;
     if (w_valid) {
-      dev_decode_w13_iq2xxs_soa_16(pf_qa, pf_d, l0_const, s_cb2, w_lds_dst);
+      const uint4 sub = u_lds.b128.s_sub[w_r][ib & 3];
+      const uint2 qa = is_up ? make_uint2(sub.z, sub.w) : make_uint2(sub.x, sub.y);
+      dev_decode_w13_iq2xxs_soa_16(qa, d_reg, l0_const, s_cb2, w_lds_dst);
     } else {
       *reinterpret_cast<uint4*>(w_lds_dst) = make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(w_lds_dst + 8) = make_uint4(0u, 0u, 0u, 0u);
@@ -1903,7 +1971,6 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w13_iq2xxs_soa_wmma128_bf16
     if (k0 + 32 < D) {
       if (x_ptr0) pf_x0 = *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 32 + x_c);
       if (x_ptr1) pf_x1 = *reinterpret_cast<const uint4*>(x_ptr1 + k0 + 32 + x_c);
-      dev_prefetch_w13_iq2xxs_soa_32(sub_slab, d_slab, gr, nb, is_up, k0 + 32, w_valid, pf_qa, pf_d);
     }
 
     if (do_m0) {

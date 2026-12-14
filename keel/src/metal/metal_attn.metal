@@ -478,7 +478,9 @@ inline void attn_decode_gqa_1row(
                             : 0.0f;
   const ulong rb_base0 = (rel_bias_preproj != nullptr && rel_extent > 0) ? (rh0 * ulong(rel_extent)) : 0ul;
   const ulong pt_base = ulong(slot) * ulong(max_pages_per_slot);
-  const bool fast_pow2 = (page_tokens == 64 && (is_global || swa_ring_tokens == 2048));
+  const bool fast_pow2 =
+      (page_tokens == 64 && (is_global || (swa_ring_tokens > 0 && (swa_ring_tokens & (swa_ring_tokens - 1)) == 0)));
+  const int swa_mask = swa_ring_tokens - 1;
   const ulong head_stride = ulong(n_kv_heads);
 
   const int first_pg = chunk_start / page_tokens;
@@ -492,7 +494,7 @@ inline void attn_decode_gqa_1row(
     if (is_global) {
       phys = page_table[pt_base + ulong(pg)];
     } else if (fast_pow2) {
-      phys = page_table[pt_base + ulong((page_k0 & 2047) >> 6)];
+      phys = page_table[pt_base + ulong((page_k0 & swa_mask) >> 6)];
     } else {
       phys = page_table[pt_base + ulong((page_k0 % swa_ring_tokens) / page_tokens)];
     }
@@ -665,7 +667,9 @@ inline void attn_decode_gqa_multi(
   const int d4 = int(lane << 2u);
   const float scale_log2e = rsqrt(128.0f) * kAttnLog2E;
   const ulong pt_base = ulong(slot) * ulong(max_pages_per_slot);
-  const bool fast_pow2 = (page_tokens == 64 && (is_global || swa_ring_tokens == 2048));
+  const bool fast_pow2 =
+      (page_tokens == 64 && (is_global || (swa_ring_tokens > 0 && (swa_ring_tokens & (swa_ring_tokens - 1)) == 0)));
+  const int swa_mask = swa_ring_tokens - 1;
   const ulong head_stride = ulong(n_kv_heads);
 
   for (int r_chunk = 0; r_chunk < span_n_rows; r_chunk += 4) {
@@ -773,7 +777,7 @@ inline void attn_decode_gqa_multi(
       if (is_global) {
         phys = page_table[pt_base + ulong(pg)];
       } else if (fast_pow2) {
-        phys = page_table[pt_base + ulong((page_k0 & 2047) >> 6)];
+        phys = page_table[pt_base + ulong((page_k0 & swa_mask) >> 6)];
       } else {
         phys = page_table[pt_base + ulong((page_k0 % swa_ring_tokens) / page_tokens)];
       }
@@ -1111,7 +1115,9 @@ inline void attn_decode_gqa_2row(
   const int qks0 = is_global ? 0 : max(0, qpos0 - swa_window + 1);
   const int qks1 = is_global ? 0 : max(0, qpos1 - swa_window + 1);
   const ulong pt_base = ulong(slot) * ulong(max_pages_per_slot);
-  const bool fast_pow2 = (page_tokens == 64 && (is_global || swa_ring_tokens == 2048));
+  const bool fast_pow2 =
+      (page_tokens == 64 && (is_global || (swa_ring_tokens > 0 && (swa_ring_tokens & (swa_ring_tokens - 1)) == 0)));
+  const int swa_mask = swa_ring_tokens - 1;
   const ulong head_stride = ulong(n_kv_heads);
 
   const int first_pg = chunk_start / page_tokens;
@@ -1125,7 +1131,7 @@ inline void attn_decode_gqa_2row(
     if (is_global) {
       phys = page_table[pt_base + ulong(pg)];
     } else if (fast_pow2) {
-      phys = page_table[pt_base + ulong((page_k0 & 2047) >> 6)];
+      phys = page_table[pt_base + ulong((page_k0 & swa_mask) >> 6)];
     } else {
       phys = page_table[pt_base + ulong((page_k0 % swa_ring_tokens) / page_tokens)];
     }
@@ -1697,7 +1703,9 @@ inline void attn_prefill_wmma_core(
   const ulong pt_base = ulong(first_meta.slot) * ulong(max_pages_per_slot);
   const bool use_inline_rb =
       (rel_bias_preproj == nullptr && r_clipped != nullptr && rel_bias_w != nullptr && rel_extent > 0);
-  const bool fast_pow2 = (page_tokens == 64 && (kIsGlobal || swa_ring_tokens == 2048));
+  const bool fast_pow2 =
+      (page_tokens == 64 && (kIsGlobal || (swa_ring_tokens > 0 && (swa_ring_tokens & (swa_ring_tokens - 1)) == 0)));
+  const int swa_mask = swa_ring_tokens - 1;
 
   // Stage 32x128 Q into sQ as FP16 (vectorized half4 TG writes).
   const int d4 = int(lane << 2u);
@@ -1772,7 +1780,7 @@ inline void attn_prefill_wmma_core(
       half4 kh = half4(0.0h);
       if (ki < kn) {
         const int kp = kb + ki;
-        const int eff = kIsGlobal ? kp : (fast_pow2 ? (kp & 2047) : (kp % swa_ring_tokens));
+        const int eff = kIsGlobal ? kp : (fast_pow2 ? (kp & swa_mask) : (kp % swa_ring_tokens));
         const int p_idx = fast_pow2 ? (eff >> 6) : (eff / page_tokens);
         const int within = fast_pow2 ? (eff & 63) : (eff % page_tokens);
         const int phys = page_table[pt_base + ulong(p_idx)];
@@ -1896,7 +1904,7 @@ inline void attn_prefill_wmma_core(
       half4 vh = half4(0.0h);
       if (ki < kn) {
         const int kp = kb + ki;
-        const int eff = kIsGlobal ? kp : (fast_pow2 ? (kp & 2047) : (kp % swa_ring_tokens));
+        const int eff = kIsGlobal ? kp : (fast_pow2 ? (kp & swa_mask) : (kp % swa_ring_tokens));
         const int p_idx = fast_pow2 ? (eff >> 6) : (eff / page_tokens);
         const int within = fast_pow2 ? (eff & 63) : (eff % page_tokens);
         const int phys = page_table[pt_base + ulong(p_idx)];
@@ -2048,4 +2056,249 @@ kernel void k_metal_flash_attn_prefill_global_tq8(
       a.swa_window, a.swa_ring_tokens, a.rel_extent, a.clamp_far_rel_bias,
       a.r_clipped, a.rel_bias_w, a.out_bf16,
       smem, tgid, tid, sg, lane);
+}
+
+// ---------------------------------------------------------------------------
+// 5. SoloSpec Bidirectional-Block Draft & Tree-Ancestry Verify Attention
+//    Zero-spill 32-lane SIMD (head_dim=128 -> 4 float regs/lane), supports
+//    FP16 SWA, FP16 Global, TQ4 Global, and TQ8 Global via kKvBits in {16, 4, 8}.
+//    Grid: (n_q_heads, n_rows, num_splits), Block: (32, 1, 1).
+//    Feeds directly into k_metal_flash_attn_decode_split_reduce_{f16,tq}!
+// ---------------------------------------------------------------------------
+
+struct MetalFlashAttnSoloSpecSplitPartF16Args {
+  device const MetalSoloSpecAttnRowDesc* rows;
+  int                                    n_rows;
+  device const float*                    q_in;
+  device const int*                      page_table;
+  int                                    max_pages_per_slot;
+  device const ushort*                   pool_k;
+  device const ushort*                   pool_v;
+  device const ushort*                   scale_k;
+  device const ushort*                   scale_v;
+  device const float*                    rel_bias_preproj;
+  device const float*                    r_clipped;
+  device const float*                    rel_bias_w;
+  device float*                          part_m;
+  device float*                          part_l;
+  device float*                          part_o;
+  int                                    n_q_heads;
+  int                                    n_kv_heads;
+  int                                    page_tokens;
+  int                                    swa_window;
+  int                                    swa_ring_tokens;
+  int                                    num_splits;
+  int                                    d_rel;
+  int                                    rel_extent;
+  bool                                   clamp_far_rel_bias;
+};
+
+struct MetalFlashAttnSoloSpecSplitPartTqArgs {
+  device const MetalSoloSpecAttnRowDesc* rows;
+  int                                    n_rows;
+  device const float*                    q_in;
+  device const int*                      page_table;
+  int                                    max_pages_per_slot;
+  device const uchar*                    pool_k;
+  device const uchar*                    pool_v;
+  device const ushort*                   scale_k;
+  device const ushort*                   scale_v;
+  device const float*                    rel_bias_preproj;
+  device const float*                    r_clipped;
+  device const float*                    rel_bias_w;
+  device float*                          part_m;
+  device float*                          part_l;
+  device float*                          part_o;
+  int                                    n_q_heads;
+  int                                    n_kv_heads;
+  int                                    page_tokens;
+  int                                    swa_window;
+  int                                    swa_ring_tokens;
+  int                                    num_splits;
+  int                                    d_rel;
+  int                                    rel_extent;
+  bool                                   clamp_far_rel_bias;
+};
+
+template <int kKvBits>
+inline void attn_solospec_split_part_core(
+    device const MetalSoloSpecAttnRowDesc* rows,
+    int                                    n_rows,
+    device const float*                    q_in,
+    device const int*                      page_table,
+    int                                    max_pages_per_slot,
+    device const ushort*                   pool_k_u16,
+    device const ushort*                   pool_v_u16,
+    device const uchar*                    pool_k_u8,
+    device const uchar*                    pool_v_u8,
+    device const ushort*                   scale_k,
+    device const ushort*                   scale_v,
+    device const float*                    rel_bias_preproj,
+    device const float*                    r_clipped,
+    device const float*                    rel_bias_w,
+    device float*                          part_m,
+    device float*                          part_l,
+    device float*                          part_o,
+    int                                    n_q_heads,
+    int                                    n_kv_heads,
+    int                                    page_tokens,
+    int                                    swa_window,
+    int                                    swa_ring_tokens,
+    int                                    num_splits,
+    int                                    d_rel,
+    int                                    rel_extent,
+    bool                                   clamp_far_rel_bias,
+    uint3                                  tgid,
+    uint                                   lane) {
+  const int row = int(tgid.y);
+  const int h = int(tgid.x);
+  const int sp = int(tgid.z);
+  if (row >= n_rows || h >= n_q_heads || sp >= num_splits || lane >= 32u || n_kv_heads <= 0) return;
+
+  const MetalSoloSpecAttnRowDesc meta = rows[row];
+  const int gqa_group = n_q_heads / n_kv_heads;
+  const int kv_h = h / gqa_group;
+  const bool is_global = (swa_ring_tokens <= 0);
+  const int k_start = is_global ? 0 : max(0, meta.logical_pos - swa_window + 1);
+  const int k_end = meta.block_base_pos + meta.block_len;
+  const int k_span = k_end - k_start;
+
+  int chunk_start =
+      (k_span > 0) ? (k_start + int((long(k_span) * long(sp)) / long(num_splits))) : 0;
+  int chunk_end =
+      (k_span > 0) ? (k_start + int((long(k_span) * long(sp + 1)) / long(num_splits))) : 0;
+  if (page_tokens == 64 && k_span >= num_splits * 64) {
+    if (sp > 0) chunk_start = (chunk_start + 63) & ~63;
+    if (sp + 1 < num_splits) chunk_end = (chunk_end + 63) & ~63;
+    if (chunk_start > k_end) chunk_start = k_end;
+    if (chunk_end > k_end) chunk_end = k_end;
+  }
+
+  const ulong rh = ulong(row) * ulong(n_q_heads) + ulong(h);
+  const ulong p_idx = rh * ulong(num_splits) + ulong(sp);
+  const int d4 = int(lane << 2u);
+
+  if (chunk_start >= chunk_end) {
+    if (lane == 0u) {
+      part_m[p_idx] = kAttnNegInf;
+      part_l[p_idx] = 0.0f;
+    }
+    *reinterpret_cast<device float4*>(part_o + p_idx * 128ul + ulong(d4)) = float4(0.0f);
+    return;
+  }
+
+  const float4 q_reg = *reinterpret_cast<device const float4*>(q_in + rh * 128ul + ulong(d4));
+  float4 o_reg = float4(0.0f);
+  float m_cur = kAttnNegInf;
+  float l_cur = 0.0f;
+  const float scale = rsqrt(128.0f);
+  const ulong pt_base = ulong(meta.slot) * ulong(max_pages_per_slot);
+  const bool abs_rel = (meta.flags & 1u) != 0u;
+
+  for (int kp = chunk_start; kp < chunk_end; ++kp) {
+    int dist = 0;
+    if (kp < meta.block_base_pos) {
+      dist = meta.logical_pos - kp;
+      if (!is_global && dist >= swa_window) continue;
+    } else {
+      const int u = kp - meta.block_base_pos;
+      if (meta.ancestry_mask != 0u && ((meta.ancestry_mask >> uint(u)) & 1u) == 0u) continue;
+      const int k_lpos = rows[meta.row_block_base + u].logical_pos;
+      dist = meta.logical_pos - k_lpos;
+      if (!is_global && dist >= swa_window) continue;
+    }
+
+    const int phys_pos = is_global ? kp : (kp % swa_ring_tokens);
+    const int p_idx_tbl = phys_pos / page_tokens;
+    const int within = phys_pos % page_tokens;
+    const int phys = page_table[pt_base + ulong(p_idx_tbl)];
+    if (phys < 0) continue;
+
+    const ulong head_idx =
+        (ulong(phys) * ulong(page_tokens) + ulong(within)) * ulong(n_kv_heads) + ulong(kv_h);
+    float4 kf;
+    half4 vh;
+    float sc_k, sc_v;
+    attn_load_kv_token<kKvBits>(
+        pool_k_u16, pool_v_u16, pool_k_u8, pool_v_u8, scale_k, scale_v,
+        head_idx, d4, int(lane), kf, vh, sc_k, sc_v);
+
+    float dot = fma(q_reg.x, kf.x, fma(q_reg.y, kf.y, fma(q_reg.z, kf.z, q_reg.w * kf.w)));
+    dot = simd_sum(dot) * sc_k;
+
+    float rb = 0.0f;
+    if (dist >= 0) {
+      rb = attn_eval_rel_bias(
+          row, h, n_q_heads, dist, d_rel, rel_extent, clamp_far_rel_bias,
+          rel_bias_preproj, r_clipped, rel_bias_w);
+    } else if (abs_rel) {
+      rb = attn_eval_rel_bias(
+          row, h, n_q_heads, -dist, d_rel, rel_extent, clamp_far_rel_bias,
+          rel_bias_preproj, r_clipped, rel_bias_w);
+    }
+    const float score = fma(dot, scale, rb);
+    const float4 vv = (kKvBits == 16) ? float4(vh) : (float4(vh) * sc_v);
+    if (l_cur == 0.0f) {
+      m_cur = score;
+      l_cur = 1.0f;
+      o_reg = vv;
+    } else if (score > m_cur) {
+      const float exp_old = exp(m_cur - score);
+      l_cur = fma(l_cur, exp_old, 1.0f);
+      o_reg = fma(o_reg, float4(exp_old), vv);
+      m_cur = score;
+    } else {
+      const float exp_cur = exp(score - m_cur);
+      l_cur += exp_cur;
+      o_reg = fma(float4(exp_cur), vv, o_reg);
+    }
+  }
+
+  if (lane == 0u) {
+    part_m[p_idx] = (l_cur > 0.0f) ? m_cur : kAttnNegInf;
+    part_l[p_idx] = l_cur;
+  }
+  *reinterpret_cast<device float4*>(part_o + p_idx * 128ul + ulong(d4)) = o_reg;
+}
+
+kernel void k_metal_flash_attn_solospec_split_part_f16(
+    constant MetalFlashAttnSoloSpecSplitPartF16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  attn_solospec_split_part_core<16>(
+      a.rows, a.n_rows, a.q_in, a.page_table, a.max_pages_per_slot,
+      a.pool_k, a.pool_v, nullptr, nullptr, nullptr, nullptr,
+      a.rel_bias_preproj, a.r_clipped, a.rel_bias_w,
+      a.part_m, a.part_l, a.part_o,
+      a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
+      a.num_splits, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
+      tgid, lane);
+}
+
+kernel void k_metal_flash_attn_solospec_split_part_tq4(
+    constant MetalFlashAttnSoloSpecSplitPartTqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  attn_solospec_split_part_core<4>(
+      a.rows, a.n_rows, a.q_in, a.page_table, a.max_pages_per_slot,
+      nullptr, nullptr, a.pool_k, a.pool_v, a.scale_k, a.scale_v,
+      a.rel_bias_preproj, a.r_clipped, a.rel_bias_w,
+      a.part_m, a.part_l, a.part_o,
+      a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
+      a.num_splits, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
+      tgid, lane);
+}
+
+kernel void k_metal_flash_attn_solospec_split_part_tq8(
+    constant MetalFlashAttnSoloSpecSplitPartTqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  attn_solospec_split_part_core<8>(
+      a.rows, a.n_rows, a.q_in, a.page_table, a.max_pages_per_slot,
+      nullptr, nullptr, a.pool_k, a.pool_v, a.scale_k, a.scale_v,
+      a.rel_bias_preproj, a.r_clipped, a.rel_bias_w,
+      a.part_m, a.part_l, a.part_o,
+      a.n_q_heads, a.n_kv_heads, a.page_tokens, a.swa_window, a.swa_ring_tokens,
+      a.num_splits, a.d_rel, a.rel_extent, a.clamp_far_rel_bias,
+      tgid, lane);
 }

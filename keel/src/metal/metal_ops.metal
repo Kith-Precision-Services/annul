@@ -1252,7 +1252,7 @@ kernel void k_metal_shortconv4_decode(
   const float inv_norm = (a.dyn_w != nullptr) ? (1.0f / 3.0f) : kMetalShortConvInvSqrt5;
 
   if (a.hist_trace != nullptr) {
-    const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+    const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
     a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
     a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
     a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
@@ -1286,7 +1286,7 @@ kernel void k_metal_shortconv4_decode(
 
     if (a.hist_trace != nullptr) {
       const ulong tr_base =
-          ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+          ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
       a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
       a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
       a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
@@ -1510,7 +1510,7 @@ kernel void k_metal_shortconv_commit_trace(
   const ulong ch = ulong(a.channels);
   const ulong live_base = (ulong(a.slot) * ulong(a.n_visits) + ulong(v)) * 3ul * ch;
   const ulong trace_base =
-      ((ulong(a.slot) * ulong(a.n_visits) + ulong(v)) * 5ul + ulong(a.accepted_idx)) * 3ul * ch;
+      ((ulong(a.slot) * ulong(a.n_visits) + ulong(v)) * kMetalSconvTraceSlots + ulong(a.accepted_idx)) * 3ul * ch;
   a.hist_live[live_base + 0ul * ch + ulong(c)] = a.hist_trace[trace_base + 0ul * ch + ulong(c)];
   a.hist_live[live_base + 1ul * ch + ulong(c)] = a.hist_trace[trace_base + 1ul * ch + ulong(c)];
   a.hist_live[live_base + 2ul * ch + ulong(c)] = a.hist_trace[trace_base + 2ul * ch + ulong(c)];
@@ -1593,7 +1593,7 @@ kernel void k_metal_sconv_kv_decode_store_f32(
   uint2 vt2 = *((device const uint2*)(a.hist_v_live + h_base + 2ul * ch + ulong(c0)));
 
   if (a.hist_k_trace != nullptr) {
-    const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+    const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
     *((device uint2*)(a.hist_k_trace + tr0 + 0ul * ch + ulong(c0))) = kt0;
     *((device uint2*)(a.hist_k_trace + tr0 + 1ul * ch + ulong(c0))) = kt1;
     *((device uint2*)(a.hist_k_trace + tr0 + 2ul * ch + ulong(c0))) = kt2;
@@ -1687,7 +1687,7 @@ kernel void k_metal_sconv_kv_decode_store_f32(
 
     if (a.hist_k_trace != nullptr) {
       const ulong tr_base =
-          ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+          ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
       *((device uint2*)(a.hist_k_trace + tr_base + 0ul * ch + ulong(c0))) = kt0;
       *((device uint2*)(a.hist_k_trace + tr_base + 1ul * ch + ulong(c0))) = kt1;
       *((device uint2*)(a.hist_k_trace + tr_base + 2ul * ch + ulong(c0))) = kt2;
@@ -2203,7 +2203,7 @@ kernel void k_metal_moe_reduce_sconv_decode_f32(
   ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
   ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
   if (a.hist_trace != nullptr) {
-    const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+    const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
     a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
     a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
     a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
@@ -2230,7 +2230,7 @@ kernel void k_metal_moe_reduce_sconv_decode_f32(
     t2 = f32_to_bf16(xc);
     if (a.hist_trace != nullptr) {
       const ulong tr_base =
-          ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+          ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
       a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
       a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
       a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
@@ -2938,4 +2938,622 @@ kernel void k_metal_moe_build_tickets(
   for (int i = nt + itid; i < a.max_tickets; i += 256) {
     a.tickets[i] = MetalExpertTileTicket{0, 0, 0};
   }
+}
+
+// ---------------------------------------------------------------------------
+// 7. SoloSpec Self-Speculative Diffusion Drafting & Tree-Verify Kernels
+// ---------------------------------------------------------------------------
+
+// Grid: (ceil(D / 256), M, 1), Block: (256, 1, 1)
+struct MetalSoloSpecEmbedBf16Args {
+  device const ushort* embd_bf16;
+  device const int*    tokens;
+  device const int*    carry_counts;
+  device const int*    carry_toks;
+  device const float*  carry_probs;
+  device float*        out;
+  int                  M;
+  int                  D;
+};
+
+kernel void k_metal_solospec_embed_bf16(
+    constant MetalSoloSpecEmbedBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int m = int(tgid.y);
+  const int d = int(tgid.x) * 256 + int(tid);
+  if (m >= a.M || d >= a.D) return;
+  const int ck = (a.carry_counts != nullptr) ? a.carry_counts[m] : 0;
+  float val = 0.0f;
+  if (ck > 0) {
+    const int base = m * kMetalMaxSoloSpecCarryK;
+    for (int c = 0; c < ck && c < kMetalMaxSoloSpecCarryK; ++c) {
+      const float p = a.carry_probs[base + c];
+      if (p > 0.0f) {
+        const int tok = a.carry_toks[base + c];
+        val = fma(p, bf16_to_f32(a.embd_bf16[ulong(tok) * ulong(a.D) + ulong(d)]), val);
+      }
+    }
+  } else {
+    const int tok = a.tokens[m];
+    val = bf16_to_f32(a.embd_bf16[ulong(tok) * ulong(a.D) + ulong(d)]);
+  }
+  a.out[ulong(m) * ulong(a.D) + ulong(d)] = val;
+}
+
+// Grid: (ceil(D / 256), M, 1), Block: (256, 1, 1)
+struct MetalSoloSpecEmbedQ8Args {
+  device const uchar* embd_q8;
+  device const int*   tokens;
+  device const int*   carry_counts;
+  device const int*   carry_toks;
+  device const float* carry_probs;
+  device float*       out;
+  int                 M;
+  int                 D;
+};
+
+inline float metal_solospec_load_q8_elem(
+    device const uchar* embd_q8,
+    ulong               row_bytes,
+    ulong               blk_off,
+    int                 sub,
+    int                 tok) {
+  device const uchar* blk = embd_q8 + ulong(tok) * row_bytes + blk_off;
+  const ushort dbits = ushort(blk[0]) | (ushort(blk[1]) << 8u);
+  const float sc = f16_to_f32(dbits);
+  return sc * float(char(blk[2 + sub]));
+}
+
+kernel void k_metal_solospec_embed_q8_0(
+    constant MetalSoloSpecEmbedQ8Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int m = int(tgid.y);
+  const int d = int(tgid.x) * 256 + int(tid);
+  if (m >= a.M || d >= a.D) return;
+  const ulong row_bytes = ulong(a.D >> 5) * kMetalQ8_0BlockBytes;
+  const ulong blk_off = ulong(d >> 5) * kMetalQ8_0BlockBytes;
+  const int sub = d & 31;
+  const int ck = (a.carry_counts != nullptr) ? a.carry_counts[m] : 0;
+  float val = 0.0f;
+  if (ck > 0) {
+    const int base = m * kMetalMaxSoloSpecCarryK;
+    for (int c = 0; c < ck && c < kMetalMaxSoloSpecCarryK; ++c) {
+      const float p = a.carry_probs[base + c];
+      if (p > 0.0f) {
+        val = fma(p, metal_solospec_load_q8_elem(a.embd_q8, row_bytes, blk_off, sub,
+                                                 a.carry_toks[base + c]),
+                  val);
+      }
+    }
+  } else {
+    val = metal_solospec_load_q8_elem(a.embd_q8, row_bytes, blk_off, sub, a.tokens[m]);
+  }
+  a.out[ulong(m) * ulong(a.D) + ulong(d)] = val;
+}
+
+// SoloSpec ShortConv4 kernel supporting TWO exact modes:
+//   mode == 0 (Draft read-only): reads committed hist_live[slot, read_visit], runs causal
+//     conv over the B-token draft block, writes y_out, NEVER mutates hist_live or hist_trace.
+//   mode == 1 (Tree verify): reads committed hist_live[slot, read_visit], saves rollback slot 0,
+//     walks tree_parents[row0 + u] for branch-isolated 4-tap conv per node u, and saves each
+//     node's post-node 3-tap ring into hist_trace[slot, write_visit, u + 1].
+// Grid: (ceil(channels / 256), n_spans, 1), Block: (256, 1, 1)
+struct MetalShortConv4SoloSpecArgs {
+  device const float*                  x_in;
+  device float*                        y_out;
+  device const float*                  weight_c4;
+  device const float*                  dyn_w;
+  int                                  head_dim;
+  device const MetalShortConvSpanDesc* spans;
+  device const char*                   tree_parents;
+  int                                  n_spans;
+  device const ushort*                 hist_live;
+  device ushort*                       hist_trace;
+  int                                  n_visits;
+  int                                  read_visit;
+  int                                  write_visit;
+  int                                  channels;
+  int                                  mode;
+  int                                  add_to_out;
+};
+
+kernel void k_metal_shortconv4_solospec_f32(
+    constant MetalShortConv4SoloSpecArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int sp_idx = int(tgid.y);
+  const int c = int(tgid.x) * 256 + int(tid);
+  if (sp_idx >= a.n_spans || c >= a.channels) return;
+
+  const MetalShortConvSpanDesc sp = a.spans[sp_idx];
+  const ulong ch = ulong(a.channels);
+  const ulong h_base =
+      (ulong(sp.slot) * ulong(a.n_visits) + ulong(a.read_visit)) * 3ul * ch;
+  const ushort init_t0 = a.hist_live[h_base + 0ul * ch + ulong(c)];
+  const ushort init_t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
+  const ushort init_t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
+  const float4 bw = *((device const float4*)(a.weight_c4 + ulong(c) * 4ul));
+  const int kv_h = (a.dyn_w != nullptr && a.head_dim > 0) ? (c / a.head_dim) : 0;
+  const int n_kv = (a.dyn_w != nullptr && a.head_dim > 0) ? (a.channels / a.head_dim) : 0;
+  const float inv_norm = (a.dyn_w != nullptr) ? (1.0f / 3.0f) : kMetalShortConvInvSqrt5;
+
+  if (a.mode == 1 && a.hist_trace != nullptr) {
+    const ulong tr0 =
+        ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.write_visit)) * kMetalSconvTraceSlots + 0ul) *
+        3ul * ch;
+    a.hist_trace[tr0 + 0ul * ch + ulong(c)] = init_t0;
+    a.hist_trace[tr0 + 1ul * ch + ulong(c)] = init_t1;
+    a.hist_trace[tr0 + 2ul * ch + ulong(c)] = init_t2;
+  }
+
+  if (a.mode == 0) {
+    ushort t0 = init_t0, t1 = init_t1, t2 = init_t2;
+    for (int r = 0; r < sp.n_rows; ++r) {
+      const int row = sp.row_offset + r;
+      const ulong row_off = ulong(row) * ch + ulong(c);
+      const float xc = a.x_in[row_off];
+      float w0 = bw.x, w1 = bw.y, w2 = bw.z, w3 = bw.w;
+      if (a.dyn_w != nullptr) {
+        const float4 dw = *((device const float4*)(
+            a.dyn_w + (ulong(row) * ulong(n_kv) + ulong(kv_h)) * 4ul));
+        w3 += dw.x; w2 += dw.y; w1 += dw.z; w0 += dw.w;
+      }
+      const float conv = w0 * bf16_to_f32(t0) + w1 * bf16_to_f32(t1) +
+                         w2 * bf16_to_f32(t2) + w3 * xc;
+      const float val = (conv + xc) * inv_norm;
+      if (a.add_to_out != 0) a.y_out[row_off] += val;
+      else a.y_out[row_off] = val;
+      t0 = t1;
+      t1 = t2;
+      t2 = f32_to_bf16(xc);
+    }
+    return;
+  }
+
+  // mode == 1: exact branch-isolated tree ShortConv4.
+  for (int u = 0; u < sp.n_rows; ++u) {
+    const int p1 = (a.tree_parents != nullptr) ? int(a.tree_parents[sp.row_offset + u]) : (u - 1);
+    const int p2 = (p1 >= 0)
+                       ? ((a.tree_parents != nullptr) ? int(a.tree_parents[sp.row_offset + p1]) : (p1 - 1))
+                       : -1;
+    const int p3 = (p2 >= 0)
+                       ? ((a.tree_parents != nullptr) ? int(a.tree_parents[sp.row_offset + p2]) : (p2 - 1))
+                       : -1;
+    ushort t0 = init_t0, t1 = init_t1, t2 = init_t2;
+    if (p1 < 0) {
+      // Root node: uses committed (init_t0, init_t1, init_t2).
+    } else if (p2 < 0) {
+      t0 = init_t1;
+      t1 = init_t2;
+      t2 = f32_to_bf16(a.x_in[ulong(sp.row_offset + p1) * ch + ulong(c)]);
+    } else if (p3 < 0) {
+      t0 = init_t2;
+      t1 = f32_to_bf16(a.x_in[ulong(sp.row_offset + p2) * ch + ulong(c)]);
+      t2 = f32_to_bf16(a.x_in[ulong(sp.row_offset + p1) * ch + ulong(c)]);
+    } else {
+      t0 = f32_to_bf16(a.x_in[ulong(sp.row_offset + p3) * ch + ulong(c)]);
+      t1 = f32_to_bf16(a.x_in[ulong(sp.row_offset + p2) * ch + ulong(c)]);
+      t2 = f32_to_bf16(a.x_in[ulong(sp.row_offset + p1) * ch + ulong(c)]);
+    }
+    const int row = sp.row_offset + u;
+    const ulong row_off = ulong(row) * ch + ulong(c);
+    const float xc = a.x_in[row_off];
+    float w0 = bw.x, w1 = bw.y, w2 = bw.z, w3 = bw.w;
+    if (a.dyn_w != nullptr) {
+      const float4 dw = *((device const float4*)(
+          a.dyn_w + (ulong(row) * ulong(n_kv) + ulong(kv_h)) * 4ul));
+      w3 += dw.x; w2 += dw.y; w1 += dw.z; w0 += dw.w;
+    }
+    const float conv = w0 * bf16_to_f32(t0) + w1 * bf16_to_f32(t1) +
+                       w2 * bf16_to_f32(t2) + w3 * xc;
+    const float val = (conv + xc) * inv_norm;
+    if (a.add_to_out != 0) a.y_out[row_off] += val;
+    else a.y_out[row_off] = val;
+
+    if (a.hist_trace != nullptr) {
+      const ulong tr_base =
+          ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.write_visit)) * kMetalSconvTraceSlots +
+           ulong(u + 1)) * 3ul * ch;
+      a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t1;
+      a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t2;
+      a.hist_trace[tr_base + 2ul * ch + ulong(c)] = f32_to_bf16(xc);
+    }
+  }
+}
+
+// Block-shared MoE routing for SoloSpec draft pass (depth-weighted pool + early-row reserve
+// + eta gate renormalization). Supports up to 512 experts within ~2.1 KiB threadgroup memory.
+// Grid: (n_spans, 1, 1), Block: (256, 1, 1)
+struct MetalSoloSpecSharedRouteArgs {
+  device const float*                  router_logits;
+  device const float*                  router_bias;
+  device const MetalShortConvSpanDesc* spans;
+  int                                  n_spans;
+  int                                  n_experts;
+  int                                  top_k;
+  float                                eta;
+  float                                route_scale;
+  device int*                          topk_ids;
+  device float*                        topk_weights;
+};
+
+inline void metal_solospec_pick_parallel(
+    int                 row_idx,
+    bool                use_pool,
+    int                 want,
+    int                 B,
+    int                 Ke,
+    int                 itid,
+    int                 e0,
+    int                 e1,
+    int                 n_experts,
+    float               b0,
+    float               b1,
+    float               pool0,
+    float               pool1,
+    float4              rho0,
+    float4              rho1,
+    thread bool&        used0,
+    thread bool&        used1,
+    threadgroup float*  s_red_v,
+    threadgroup int*    s_red_i,
+    threadgroup int*    s_sel,
+    threadgroup int&    s_cnt) {
+  if (!use_pool && row_idx >= B) return;
+  const float r0_val = (row_idx == 0) ? rho0.x : ((row_idx == 1) ? rho0.y : ((row_idx == 2) ? rho0.z : rho0.w));
+  const float r1_val = (row_idx == 0) ? rho1.x : ((row_idx == 1) ? rho1.y : ((row_idx == 2) ? rho1.z : rho1.w));
+  for (int w = 0; w < want; ++w) {
+    if (s_cnt >= Ke) break;
+    float v = -1e30f;
+    int ei = -1;
+    if (e0 < n_experts && !used0) {
+      const float cand = use_pool ? pool0 : (r0_val + b0);
+      v = cand;
+      ei = e0;
+    }
+    if (e1 < n_experts && !used1) {
+      const float cand = use_pool ? pool1 : (r1_val + b1);
+      if (ei < 0 || cand > v || (cand == v && e1 < ei)) {
+        v = cand;
+        ei = e1;
+      }
+    }
+    s_red_v[itid] = v;
+    s_red_i[itid] = ei;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int off = 128; off > 0; off >>= 1) {
+      if (itid < off) {
+        const int oi = s_red_i[itid + off];
+        const float ov = s_red_v[itid + off];
+        if (oi >= 0 && (s_red_i[itid] < 0 || ov > s_red_v[itid] ||
+                        (ov == s_red_v[itid] && oi < s_red_i[itid]))) {
+          s_red_v[itid] = ov;
+          s_red_i[itid] = oi;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int best_e = s_red_i[0];
+    if (best_e >= 0) {
+      if (best_e == e0) used0 = true;
+      if (best_e == e1) used1 = true;
+      if (itid == 0) {
+        s_sel[s_cnt++] = best_e;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+kernel void k_metal_solospec_shared_route_f32(
+    constant MetalSoloSpecSharedRouteArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int sp_idx = int(tgid.x);
+  const int itid = int(tid);
+  if (sp_idx >= a.n_spans) return;
+
+  const MetalShortConvSpanDesc sp = a.spans[sp_idx];
+  const int B = min(sp.n_rows, kMetalMaxSoloSpecBlock);
+  if (B <= 0 || a.n_experts <= 0 || a.n_experts > 512) return;
+
+  threadgroup int   s_sel[16];
+  threadgroup float s_red_v[256];
+  threadgroup int   s_red_i[256];
+  threadgroup int   s_cnt;
+  if (itid < 16) s_sel[itid] = 0;
+  if (itid == 0) s_cnt = 0;
+
+  // Exact SoloSpec depth weights nu_0 = 0, nu_r = B - r + 1 for r = 1..B-1 (linspace(B, 2, B-1)).
+  float nu[kMetalMaxSoloSpecBlock];
+  nu[0] = 0.0f;
+  float nu_sum = 0.0f;
+  for (int r = 1; r < B; ++r) {
+    nu[r] = float(B - r + 1);
+    nu_sum += nu[r];
+  }
+  if (nu_sum <= 0.0f) nu_sum = 1.0f;
+
+  const int e0 = itid;
+  const int e1 = itid + 256;
+  const float b0 = (a.router_bias != nullptr && e0 < a.n_experts) ? a.router_bias[e0] : 0.0f;
+  const float b1 = (a.router_bias != nullptr && e1 < a.n_experts) ? a.router_bias[e1] : 0.0f;
+  float4 rho0 = float4(0.0f);
+  float4 rho1 = float4(0.0f);
+  float pool0 = -1e30f;
+  float pool1 = -1e30f;
+  bool used0 = false;
+  bool used1 = false;
+
+  if (e0 < a.n_experts) {
+    float acc = 0.0f;
+    for (int r = 0; r < B; ++r) {
+      const float z = a.router_logits[ulong(sp.row_offset + r) * ulong(a.n_experts) + ulong(e0)];
+      const float p = 1.0f / (1.0f + exp(-z));
+      if (r == 0) rho0.x = p;
+      else if (r == 1) rho0.y = p;
+      else if (r == 2) rho0.z = p;
+      else if (r == 3) rho0.w = p;
+      acc = fma(nu[r], p, acc);
+    }
+    pool0 = acc / nu_sum + b0;
+  }
+  if (e1 < a.n_experts) {
+    float acc = 0.0f;
+    for (int r = 0; r < B; ++r) {
+      const float z = a.router_logits[ulong(sp.row_offset + r) * ulong(a.n_experts) + ulong(e1)];
+      const float p = 1.0f / (1.0f + exp(-z));
+      if (r == 0) rho1.x = p;
+      else if (r == 1) rho1.y = p;
+      else if (r == 2) rho1.z = p;
+      else if (r == 3) rho1.w = p;
+      acc = fma(nu[r], p, acc);
+    }
+    pool1 = acc / nu_sum + b1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int Ke = min(a.top_k, 16);
+  // Early-position reserve: top-2 of first draft row (1), top-2 of pending (0), top-1 of (2, 3), then pool.
+  metal_solospec_pick_parallel(1, false, 2, B, Ke, itid, e0, e1, a.n_experts, b0, b1,
+                               pool0, pool1, rho0, rho1, used0, used1, s_red_v, s_red_i, s_sel, s_cnt);
+  metal_solospec_pick_parallel(0, false, 2, B, Ke, itid, e0, e1, a.n_experts, b0, b1,
+                               pool0, pool1, rho0, rho1, used0, used1, s_red_v, s_red_i, s_sel, s_cnt);
+  metal_solospec_pick_parallel(2, false, 1, B, Ke, itid, e0, e1, a.n_experts, b0, b1,
+                               pool0, pool1, rho0, rho1, used0, used1, s_red_v, s_red_i, s_sel, s_cnt);
+  metal_solospec_pick_parallel(3, false, 1, B, Ke, itid, e0, e1, a.n_experts, b0, b1,
+                               pool0, pool1, rho0, rho1, used0, used1, s_red_v, s_red_i, s_sel, s_cnt);
+  metal_solospec_pick_parallel(0, true, Ke, B, Ke, itid, e0, e1, a.n_experts, b0, b1,
+                               pool0, pool1, rho0, rho1, used0, used1, s_red_v, s_red_i, s_sel, s_cnt);
+
+  if (itid < B) {
+    const int r = itid;
+    float w_pow[16];
+    float sum = 0.0f;
+    for (int k = 0; k < Ke; ++k) {
+      const int se = s_sel[k];
+      const float z = a.router_logits[ulong(sp.row_offset + r) * ulong(a.n_experts) + ulong(se)];
+      const float p = max(1.0f / (1.0f + exp(-z)), 1e-7f);
+      w_pow[k] = pow(p, a.eta);
+      sum += w_pow[k];
+    }
+    const float inv = (sum > 0.0f) ? (a.route_scale / sum) : 0.0f;
+    const ulong dst = ulong(sp.row_offset + r) * ulong(a.top_k);
+    for (int k = 0; k < a.top_k; ++k) {
+      a.topk_ids[dst + ulong(k)] = (k < Ke) ? s_sel[k] : 0;
+      a.topk_weights[dst + ulong(k)] = (k < Ke) ? (w_pow[k] * inv) : 0.0f;
+    }
+  }
+}
+
+// Single-pass GPU online log-softmax + top-K candidate extractor for SoloSpec draft logits.
+// Grid: (M, 1, 1), Block: (256, 1, 1).
+struct MetalSoloSpecTopkArgs {
+  device const float* logits;
+  int                 M;
+  int                 vocab_stride;
+  int                 vocab_unpadded;
+  int                 K;
+  device int*         top1_out;
+  device int*         cand_tok_out;
+  device float*       cand_lp_out;
+};
+
+kernel void k_metal_solospec_topk_f32(
+    constant MetalSoloSpecTopkArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  const int itid = int(tid);
+  const int vocab = a.vocab_unpadded;
+  if (m >= a.M || vocab <= 0 || a.vocab_stride < vocab) return;
+  const int keff = min(a.K, kMetalMaxSoloSpecTopK);
+  device const float* row = a.logits + ulong(m) * ulong(a.vocab_stride);
+
+  threadgroup float s_val[256];
+  threadgroup int   s_idx[256];
+  threadgroup float s_cv[1024];
+  threadgroup int   s_ci[1024];
+  threadgroup float s_lse;
+
+  float tmax = -3.402823466e38f;
+  float tsum = 0.0f;
+  float lv0 = -3.402823466e38f, lv1 = -3.402823466e38f, lv2 = -3.402823466e38f, lv3 = -3.402823466e38f;
+  int li0 = -1, li1 = -1, li2 = -1, li3 = -1;
+
+  for (int v = itid; v < vocab; v += 256) {
+    const float x = row[v];
+    const uint bits = as_type<uint>(x);
+    if ((bits & 0x7fffffffu) >= 0x7f800000u) continue;
+    if (x > tmax) {
+      tsum = (tsum > 0.0f) ? (tsum * exp(tmax - x) + 1.0f) : 1.0f;
+      tmax = x;
+    } else {
+      tsum += exp(x - tmax);
+    }
+    if (x > lv3) {
+      if (x > lv0) {
+        lv3 = lv2; li3 = li2;
+        lv2 = lv1; li2 = li1;
+        lv1 = lv0; li1 = li0;
+        lv0 = x;   li0 = v;
+      } else if (x > lv1) {
+        lv3 = lv2; li3 = li2;
+        lv2 = lv1; li2 = li1;
+        lv1 = x;   li1 = v;
+      } else if (x > lv2) {
+        lv3 = lv2; li3 = li2;
+        lv2 = x;   li2 = v;
+      } else {
+        lv3 = x;   li3 = v;
+      }
+    }
+  }
+
+  // Exact block-level log-sum-exp reduction from per-thread (tmax, tsum).
+  s_val[itid] = tmax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int off = 128; off > 0; off >>= 1) {
+    if (itid < off && s_val[itid + off] > s_val[itid]) s_val[itid] = s_val[itid + off];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float row_max = s_val[0];
+  s_val[itid] = (tsum > 0.0f) ? (tsum * exp(tmax - row_max)) : 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int off = 128; off > 0; off >>= 1) {
+    if (itid < off) s_val[itid] += s_val[itid + off];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (itid == 0) s_lse = row_max + log(max(s_val[0], 1e-30f));
+
+  // Publish 4 local candidates per thread (1024 total) into threadgroup memory.
+  s_cv[itid * 4 + 0] = lv0; s_ci[itid * 4 + 0] = li0;
+  s_cv[itid * 4 + 1] = lv1; s_ci[itid * 4 + 1] = li1;
+  s_cv[itid * 4 + 2] = lv2; s_ci[itid * 4 + 2] = li2;
+  s_cv[itid * 4 + 3] = lv3; s_ci[itid * 4 + 3] = li3;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float lse = s_lse;
+
+  int my_head = 0;
+  for (int k = 0; k < keff; ++k) {
+    const int slot = itid * 4 + my_head;
+    s_val[itid] = (my_head < 4 && s_ci[slot] >= 0) ? s_cv[slot] : -3.402823466e38f;
+    s_idx[itid] = (my_head < 4) ? s_ci[slot] : -1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int off = 128; off > 0; off >>= 1) {
+      if (itid < off) {
+        const bool take = (s_idx[itid + off] >= 0) &&
+                          (s_idx[itid] < 0 || s_val[itid + off] > s_val[itid] ||
+                           (s_val[itid + off] == s_val[itid] && s_idx[itid + off] < s_idx[itid]));
+        if (take) {
+          s_val[itid] = s_val[itid + off];
+          s_idx[itid] = s_idx[itid + off];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int chosen = (s_idx[0] >= 0) ? s_idx[0] : 0;
+    if (my_head < 4 && s_ci[slot] == chosen) ++my_head;
+    if (itid == 0) {
+      if (k == 0 && a.top1_out != nullptr) a.top1_out[m] = chosen;
+      a.cand_tok_out[ulong(m) * ulong(a.K) + ulong(k)] = chosen;
+      a.cand_lp_out[ulong(m) * ulong(a.K) + ulong(k)] = s_val[0] - lse;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Compact one accepted tree KV position from src_pos -> dst_pos across FP16 (SWA/Global) pool.
+// Grid: (ceil(kv_dim / 256), 1, 1), Block: (256, 1, 1)
+struct MetalSoloSpecKvCopyF16Args {
+  device const int* page_table;
+  int               max_pages_per_slot;
+  device ushort*    pool_k;
+  device ushort*    pool_v;
+  int               slot;
+  int               src_pos;
+  int               dst_pos;
+  int               swa_ring_tokens;
+  int               page_tokens;
+  int               kv_dim;
+};
+
+kernel void k_metal_solospec_kv_copy_f16(
+    constant MetalSoloSpecKvCopyF16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int c = int(tgid.x) * 256 + int(tid);
+  if (c >= a.kv_dim) return;
+  const int sp = (a.swa_ring_tokens > 0) ? (a.src_pos % a.swa_ring_tokens) : a.src_pos;
+  const int dp = (a.swa_ring_tokens > 0) ? (a.dst_pos % a.swa_ring_tokens) : a.dst_pos;
+  const ulong pt_base = ulong(a.slot) * ulong(a.max_pages_per_slot);
+  const int s_pg = a.page_table[pt_base + ulong(sp / a.page_tokens)];
+  const int d_pg = a.page_table[pt_base + ulong(dp / a.page_tokens)];
+  if (s_pg < 0 || d_pg < 0) return;
+  const ulong s_off =
+      (ulong(s_pg) * ulong(a.page_tokens) + ulong(sp % a.page_tokens)) * ulong(a.kv_dim) + ulong(c);
+  const ulong d_off =
+      (ulong(d_pg) * ulong(a.page_tokens) + ulong(dp % a.page_tokens)) * ulong(a.kv_dim) + ulong(c);
+  a.pool_k[d_off] = a.pool_k[s_off];
+  a.pool_v[d_off] = a.pool_v[s_off];
+}
+
+// Compact one accepted tree KV position from src_pos -> dst_pos across TQ4/TQ8 Global pool.
+// Grid: (ceil(total_bytes / 256), 1, 1), Block: (256, 1, 1)
+struct MetalSoloSpecKvCopyTqArgs {
+  device const int* page_table;
+  int               max_pages_per_slot;
+  device uchar*     pool_k;
+  device uchar*     pool_v;
+  device ushort*    scale_k;
+  device ushort*    scale_v;
+  int               slot;
+  int               src_pos;
+  int               dst_pos;
+  int               page_tokens;
+  int               n_kv_heads;
+};
+
+template <int kKvBits>
+inline void solospec_kv_copy_tq_core(
+    constant MetalSoloSpecKvCopyTqArgs& a,
+    uint3 tgid,
+    uint  tid) {
+  const int gtid = int(tgid.x) * 256 + int(tid);
+  const int head_bytes = (kKvBits == 4) ? 64 : 128;
+  const int total_bytes = a.n_kv_heads * head_bytes;
+  const ulong pt_base = ulong(a.slot) * ulong(a.max_pages_per_slot);
+  const int s_pg = a.page_table[pt_base + ulong(a.src_pos / a.page_tokens)];
+  const int d_pg = a.page_table[pt_base + ulong(a.dst_pos / a.page_tokens)];
+  if (s_pg < 0 || d_pg < 0) return;
+  const ulong s_tok = ulong(s_pg) * ulong(a.page_tokens) + ulong(a.src_pos % a.page_tokens);
+  const ulong d_tok = ulong(d_pg) * ulong(a.page_tokens) + ulong(a.dst_pos % a.page_tokens);
+  if (gtid < total_bytes) {
+    a.pool_k[d_tok * ulong(total_bytes) + ulong(gtid)] =
+        a.pool_k[s_tok * ulong(total_bytes) + ulong(gtid)];
+    a.pool_v[d_tok * ulong(total_bytes) + ulong(gtid)] =
+        a.pool_v[s_tok * ulong(total_bytes) + ulong(gtid)];
+  }
+  if (gtid < a.n_kv_heads) {
+    a.scale_k[d_tok * ulong(a.n_kv_heads) + ulong(gtid)] =
+        a.scale_k[s_tok * ulong(a.n_kv_heads) + ulong(gtid)];
+    a.scale_v[d_tok * ulong(a.n_kv_heads) + ulong(gtid)] =
+        a.scale_v[s_tok * ulong(a.n_kv_heads) + ulong(gtid)];
+  }
+}
+
+kernel void k_metal_solospec_kv_copy_tq4(
+    constant MetalSoloSpecKvCopyTqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  solospec_kv_copy_tq_core<4>(a, tgid, tid);
+}
+
+kernel void k_metal_solospec_kv_copy_tq8(
+    constant MetalSoloSpecKvCopyTqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  solospec_kv_copy_tq_core<8>(a, tgid, tid);
 }

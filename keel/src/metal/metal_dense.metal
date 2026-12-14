@@ -981,7 +981,7 @@ kernel void k_metal_w_o_q8_sconv_decode(
     ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
     ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
     if (a.hist_trace != nullptr) {
-      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
       a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
       a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
       a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
@@ -1003,7 +1003,7 @@ kernel void k_metal_w_o_q8_sconv_decode(
       t2 = f32_to_bf16(xc);
       if (a.hist_trace != nullptr) {
         const ulong tr_base =
-            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
         a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
         a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
         a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
@@ -1092,7 +1092,7 @@ inline void metal_wo_q8_4row_sconv_km(
     ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
     ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
     if (a.hist_trace != nullptr) {
-      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
       a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
       a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
       a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
@@ -1114,7 +1114,7 @@ inline void metal_wo_q8_4row_sconv_km(
       t2 = f32_to_bf16(xc_val);
       if (a.hist_trace != nullptr) {
         const ulong tr_base =
-            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
         a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
         a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
         a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
@@ -1225,7 +1225,7 @@ kernel void k_metal_w_o_q8_wmma_sconv_decode(
     ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
     ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
     if (a.hist_trace != nullptr) {
-      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
       a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
       a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
       a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
@@ -1247,7 +1247,7 @@ kernel void k_metal_w_o_q8_wmma_sconv_decode(
       t2 = f32_to_bf16(xc_val);
       if (a.hist_trace != nullptr) {
         const ulong tr_base =
-            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
         a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
         a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
         a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
@@ -1613,7 +1613,7 @@ kernel void k_metal_w_o_bf16_sconv_decode(
     ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
     ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
     if (a.hist_trace != nullptr) {
-      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
       a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
       a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
       a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
@@ -1635,7 +1635,7 @@ kernel void k_metal_w_o_bf16_sconv_decode(
       t2 = f32_to_bf16(xc);
       if (a.hist_trace != nullptr) {
         const ulong tr_base =
-            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
         a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
         a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
         a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;
@@ -1722,7 +1722,7 @@ kernel void k_metal_w_o_bf16_wmma_sconv_decode(
     ushort t1 = a.hist_live[h_base + 1ul * ch + ulong(c)];
     ushort t2 = a.hist_live[h_base + 2ul * ch + ulong(c)];
     if (a.hist_trace != nullptr) {
-      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + 0ul) * 3ul * ch;
+      const ulong tr0 = ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + 0ul) * 3ul * ch;
       a.hist_trace[tr0 + 0ul * ch + ulong(c)] = t0;
       a.hist_trace[tr0 + 1ul * ch + ulong(c)] = t1;
       a.hist_trace[tr0 + 2ul * ch + ulong(c)] = t2;
@@ -1744,7 +1744,7 @@ kernel void k_metal_w_o_bf16_wmma_sconv_decode(
       t2 = f32_to_bf16(xc_val);
       if (a.hist_trace != nullptr) {
         const ulong tr_base =
-            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 5ul + ulong(r + 1)) * 3ul * ch;
+            ((ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * kMetalSconvTraceSlots + ulong(r + 1)) * 3ul * ch;
         a.hist_trace[tr_base + 0ul * ch + ulong(c)] = t0;
         a.hist_trace[tr_base + 1ul * ch + ulong(c)] = t1;
         a.hist_trace[tr_base + 2ul * ch + ulong(c)] = t2;

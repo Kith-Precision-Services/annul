@@ -433,14 +433,25 @@ void test_device_arena_burst_and_simdgroup() {
     std::filesystem::remove_all(tmp_dir, ec);
   }
 
-  // 8. Verify full production keel/src/metal/ directory compile & kernel table resolve + live GPU argmax!
+  // 8. Verify full production keel/src/metal/ directory compile & kernel table resolve + live GPU argmax & SoloSpec!
   {
     MetalModule prod_mod;
     assert(prod_mod.load_default_directory(dev, err));
-    assert(prod_mod.kernel_count() >= 98u);
+    assert(prod_mod.kernel_count() >= 109u);
     kps::keel::detail::CatalystKernelTable kt{};
     assert(kt.resolve_all(prod_mod, err));
     assert(kt.row_argmax_f32 != nullptr);
+    assert(kt.solospec_embed_bf16 != nullptr);
+    assert(kt.solospec_embed_q8_0 != nullptr);
+    assert(kt.shortconv4_solospec_f32 != nullptr);
+    assert(kt.solospec_shared_route_f32 != nullptr);
+    assert(kt.solospec_topk_f32 != nullptr);
+    assert(kt.solospec_kv_copy_f16 != nullptr);
+    assert(kt.solospec_kv_copy_tq4 != nullptr);
+    assert(kt.solospec_kv_copy_tq8 != nullptr);
+    assert(kt.flash_attn_solospec_split_part_f16 != nullptr);
+    assert(kt.flash_attn_solospec_split_part_tq4 != nullptr);
+    assert(kt.flash_attn_solospec_split_part_tq8 != nullptr);
 
     // Live Apple Silicon Metal GPU test of k_metal_row_argmax_f32:
     // Tests unaligned row stride (1026 -> row 1 is 8B not 16B aligned!), NaN/Inf skip,
@@ -473,10 +484,253 @@ void test_device_arena_burst_and_simdgroup() {
     assert(ids[0] == 513);
     assert(ids[1] == 1024);
     assert(ids[2] == 0);
+
+    // 8b. Live GPU test of k_metal_solospec_topk_f32 on the same logits buffer (NaN/Inf/tie/padding).
+    {
+      const int32_t K = 4;
+      MetalUmaAlloc top1_buf{}, ctok_buf{}, clp_buf{};
+      assert(dev.alloc_shared(static_cast<size_t>(n_rows) * sizeof(int32_t), top1_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_rows * K) * sizeof(int32_t), ctok_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_rows * K) * sizeof(float), clp_buf, err));
+      assert(burst.push_args(*kt.solospec_topk_f32, static_cast<uint32_t>(n_rows), 1, 1, 256, 1, 1, true, err,
+                             log_buf.dev_ptr, n_rows, row_stride, vocab_unpadded, K,
+                             top1_buf.dev_ptr, ctok_buf.dev_ptr, clp_buf.dev_ptr));
+      assert(burst.submit_and_wait(err));
+      const auto* t1 = static_cast<const int32_t*>(top1_buf.host_ptr);
+      const auto* ct = static_cast<const int32_t*>(ctok_buf.host_ptr);
+      const auto* clp = static_cast<const float*>(clp_buf.host_ptr);
+      assert(t1[0] == 513 && ct[0] == 513 && ct[1] == 900);
+      assert(std::fabs(clp[0] - (-std::log(2.0f))) < 1e-3f);
+      assert(std::fabs(clp[1] - (-std::log(2.0f))) < 1e-3f);
+      assert(t1[1] == 1024 && ct[K + 0] == 1024 && std::fabs(clp[K + 0]) < 1e-3f);
+      assert(t1[2] == 0 && ct[2 * K + 0] == 0 && std::fabs(clp[2 * K + 0]) < 1e-3f);
+      dev.free_shared(clp_buf);
+      dev.free_shared(ctok_buf);
+      dev.free_shared(top1_buf);
+    }
+
+    // 8c. Live GPU test of k_metal_solospec_shared_route_f32 across 300 experts (> 256).
+    {
+      const int32_t B = 4;
+      const int32_t n_exp = 300;
+      const int32_t top_k = 6;
+      MetalUmaAlloc rlog_buf{}, rbias_buf{}, span_buf{}, tid_buf{}, tw_buf{};
+      assert(dev.alloc_shared(static_cast<size_t>(B * n_exp) * sizeof(float), rlog_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_exp) * sizeof(float), rbias_buf, err));
+      assert(dev.alloc_shared(sizeof(kps::keel::hip_ops::ShortConvSpanDesc), span_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(B * top_k) * sizeof(int32_t), tid_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(B * top_k) * sizeof(float), tw_buf, err));
+      auto* rl = static_cast<float*>(rlog_buf.host_ptr);
+      auto* rb = static_cast<float*>(rbias_buf.host_ptr);
+      for (int32_t i = 0; i < B * n_exp; ++i) rl[i] = -10.0f;
+      for (int32_t e = 0; e < n_exp; ++e) rb[e] = 0.0f;
+      // Row 1 top-2: 270, 271; Row 0 top-2: 10, 11; Row 2 top-1: 299; Row 3 top-1: 42.
+      rl[1 * n_exp + 270] = 6.0f;
+      rl[1 * n_exp + 271] = 5.0f;
+      rl[0 * n_exp + 10] = 6.0f;
+      rl[0 * n_exp + 11] = 5.0f;
+      rl[2 * n_exp + 299] = 6.0f;
+      rl[3 * n_exp + 42] = 6.0f;
+      *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(span_buf.host_ptr) = {0, 0, B};
+      assert(burst.push_args(*kt.solospec_shared_route_f32, 1, 1, 1, 256, 1, 1, true, err,
+                             rlog_buf.dev_ptr, rbias_buf.dev_ptr, span_buf.dev_ptr,
+                             int32_t{1}, n_exp, top_k, 1.0f, 1.0f,
+                             tid_buf.dev_ptr, tw_buf.dev_ptr));
+      assert(burst.submit_and_wait(err));
+      const auto* tids = static_cast<const int32_t*>(tid_buf.host_ptr);
+      const auto* tws = static_cast<const float*>(tw_buf.host_ptr);
+      const int32_t expect[6] = {270, 271, 10, 11, 299, 42};
+      for (int32_t r = 0; r < B; ++r) {
+        float wsum = 0.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+          assert(tids[r * top_k + k] == expect[k]);
+          wsum += tws[r * top_k + k];
+        }
+        assert(std::fabs(wsum - 1.0f) < 1e-3f);
+      }
+      dev.free_shared(tw_buf);
+      dev.free_shared(tid_buf);
+      dev.free_shared(span_buf);
+      dev.free_shared(rbias_buf);
+      dev.free_shared(rlog_buf);
+    }
+
+    // 8d. Live GPU test of k_metal_shortconv4_solospec_f32 (draft read-only + tree verify + commit trace).
+    {
+      const int32_t ch = 4;
+      const int32_t n_rows_sc = 3;
+      const int32_t n_visits = 1;
+      MetalUmaAlloc x_buf{}, y_buf{}, w_buf{}, sp_buf{}, par_buf{}, live_buf{}, tr_buf{};
+      assert(dev.alloc_shared(static_cast<size_t>(n_rows_sc * ch) * sizeof(float), x_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_rows_sc * ch) * sizeof(float), y_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(ch * 4) * sizeof(float), w_buf, err));
+      assert(dev.alloc_shared(sizeof(kps::keel::hip_ops::ShortConvSpanDesc), sp_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_rows_sc) * sizeof(int8_t), par_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(3 * ch) * sizeof(uint16_t), live_buf, err));
+      assert(dev.alloc_shared(kps::keel::kVellumSconvTraceSlots * 3u * static_cast<size_t>(ch) * sizeof(uint16_t),
+                              tr_buf, err));
+      auto* xp = static_cast<float*>(x_buf.host_ptr);
+      auto* wp = static_cast<float*>(w_buf.host_ptr);
+      auto* lv = static_cast<uint16_t*>(live_buf.host_ptr);
+      auto* par = static_cast<int8_t*>(par_buf.host_ptr);
+      // Branching tree: node 0 is root (-1), node 1 and node 2 are BOTH children of node 0!
+      par[0] = -1; par[1] = 0; par[2] = 0;
+      for (int32_t c = 0; c < ch; ++c) {
+        lv[0 * ch + c] = f32_to_bf16_rne(0.0f);
+        lv[1 * ch + c] = f32_to_bf16_rne(0.0f);
+        lv[2 * ch + c] = f32_to_bf16_rne(1.0f);
+        wp[c * 4 + 0] = 0.0f; wp[c * 4 + 1] = 0.0f; wp[c * 4 + 2] = 1.0f; wp[c * 4 + 3] = 0.0f;
+        xp[0 * ch + c] = 2.0f;
+        xp[1 * ch + c] = 10.0f;
+        xp[2 * ch + c] = 4.0f;
+      }
+      *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(sp_buf.host_ptr) = {0, 0, n_rows_sc};
+      // Mode 1 (tree verify): node 2 must see parent node 0 (2.0f), NOT sibling node 1 (10.0f)!
+      assert(burst.push_args(*kt.shortconv4_solospec_f32, 1, 1, 1, 256, 1, 1, true, err,
+                             x_buf.dev_ptr, y_buf.dev_ptr, w_buf.dev_ptr,
+                             static_cast<const float*>(nullptr), int32_t{0},
+                             sp_buf.dev_ptr, par_buf.dev_ptr, int32_t{1},
+                             live_buf.dev_ptr, tr_buf.dev_ptr,
+                             n_visits, int32_t{0}, int32_t{0}, ch, int32_t{1}, int32_t{0}));
+      // Commit trace slot 3 (node 2 + 1) back to hist_live!
+      assert(burst.push_args(*kt.shortconv_commit_trace, 1, 1, 1, 256, 1, 1, true, err,
+                             live_buf.dev_ptr, tr_buf.dev_ptr,
+                             int32_t{0}, n_visits, int32_t{3}, ch));
+      assert(burst.submit_and_wait(err));
+      const auto* yp = static_cast<const float*>(y_buf.host_ptr);
+      const float inv5 = 0.4472135955f;
+      // Node 2 output: (w2 * node0 + xc2) * inv5 = (1.0 * 2.0 + 4.0) * inv5 = 6.0 * inv5
+      assert(std::fabs(yp[2 * ch + 0] - 6.0f * inv5) < 1e-3f);
+      // Committed hist_live after node 2: t0=1.0, t1=2.0, t2=4.0 (NOT 10.0!)
+      assert(lv[0 * ch + 0] == f32_to_bf16_rne(1.0f));
+      assert(lv[1 * ch + 0] == f32_to_bf16_rne(2.0f));
+      assert(lv[2 * ch + 0] == f32_to_bf16_rne(4.0f));
+      dev.free_shared(tr_buf);
+      dev.free_shared(live_buf);
+      dev.free_shared(par_buf);
+      dev.free_shared(sp_buf);
+      dev.free_shared(w_buf);
+      dev.free_shared(y_buf);
+      dev.free_shared(x_buf);
+    }
+
+    // 8e. Live GPU test of k_metal_solospec_embed_bf16 (soft-carry), k_metal_solospec_kv_copy_f16,
+    //     and k_metal_flash_attn_solospec_split_part_f16 -> k_metal_flash_attn_decode_split_reduce_f16!
+    {
+      // (i) Soft-carry BF16 embedding: row 0 single token 1 (=2.0f), row 1 soft carry 0.25*tok0(=4.0f)+0.75*tok2(=8.0f)=7.0f
+      const int32_t M_e = 2, D_e = 16, V_e = 4;
+      MetalUmaAlloc emb_buf{}, tok_buf{}, cc_buf{}, ct_buf{}, cp_buf{}, eout_buf{};
+      assert(dev.alloc_shared(static_cast<size_t>(V_e * D_e) * sizeof(uint16_t), emb_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_e) * sizeof(int32_t), tok_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_e) * sizeof(int32_t), cc_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_e * kps::keel::kVellumMaxSoloSpecCarryK) * sizeof(int32_t), ct_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_e * kps::keel::kVellumMaxSoloSpecCarryK) * sizeof(float), cp_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_e * D_e) * sizeof(float), eout_buf, err));
+      auto* eb = static_cast<uint16_t*>(emb_buf.host_ptr);
+      for (int32_t d = 0; d < D_e; ++d) {
+        eb[0 * D_e + d] = f32_to_bf16_rne(4.0f);
+        eb[1 * D_e + d] = f32_to_bf16_rne(2.0f);
+        eb[2 * D_e + d] = f32_to_bf16_rne(8.0f);
+        eb[3 * D_e + d] = f32_to_bf16_rne(0.0f);
+      }
+      auto* tk = static_cast<int32_t*>(tok_buf.host_ptr);
+      auto* cc = static_cast<int32_t*>(cc_buf.host_ptr);
+      auto* ct = static_cast<int32_t*>(ct_buf.host_ptr);
+      auto* cp = static_cast<float*>(cp_buf.host_ptr);
+      tk[0] = 1; tk[1] = 3;
+      cc[0] = 0; cc[1] = 2;
+      ct[1 * kps::keel::kVellumMaxSoloSpecCarryK + 0] = 0;
+      ct[1 * kps::keel::kVellumMaxSoloSpecCarryK + 1] = 2;
+      cp[1 * kps::keel::kVellumMaxSoloSpecCarryK + 0] = 0.25f;
+      cp[1 * kps::keel::kVellumMaxSoloSpecCarryK + 1] = 0.75f;
+      assert(burst.push_args(*kt.solospec_embed_bf16, 1, static_cast<uint32_t>(M_e), 1, 256, 1, 1, true, err,
+                             emb_buf.dev_ptr, tok_buf.dev_ptr, cc_buf.dev_ptr, ct_buf.dev_ptr, cp_buf.dev_ptr,
+                             eout_buf.dev_ptr, M_e, D_e));
+      assert(burst.submit_and_wait(err));
+      const auto* eo = static_cast<const float*>(eout_buf.host_ptr);
+      assert(std::fabs(eo[0 * D_e + 0] - 2.0f) < 1e-3f);
+      assert(std::fabs(eo[1 * D_e + 0] - 7.0f) < 1e-3f);
+      dev.free_shared(eout_buf);
+      dev.free_shared(cp_buf);
+      dev.free_shared(ct_buf);
+      dev.free_shared(cc_buf);
+      dev.free_shared(tok_buf);
+      dev.free_shared(emb_buf);
+
+      // (ii) Tree-ancestry SoloSpec split attention + split reduce + KV copy:
+      // 3 nodes at block_base_pos=0: node 0 (root, V=1.0), node 1 (child of 0, V=10.0), node 2 (child of 0, V=3.0).
+      // Node 2 ancestry_mask = (1<<0)|(1<<2) = 0x5 => must attend ONLY to nodes 0 and 2 (avg V = 2.0, NOT 10.0!).
+      // Then copy node 2 (src_pos=2) -> dst_pos=1 via k_metal_solospec_kv_copy_f16 and verify pool_v[pos=1] == 3.0!
+      const int32_t n_r = 3, H_a = 1, KV_a = 1, hd_a = 128, pt_tok = 64, n_sp = 2;
+      MetalUmaAlloc r_buf{}, q_buf{}, pt_buf{}, pk_buf{}, pv_buf{}, pm_buf{}, pl_buf{}, po_buf{}, ao_buf{};
+      assert(dev.alloc_shared(static_cast<size_t>(n_r) * sizeof(kps::keel::hip_attn::SoloSpecAttnRowDesc), r_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_r * H_a * hd_a) * sizeof(float), q_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(2) * sizeof(int32_t), pt_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(pt_tok * KV_a * hd_a) * sizeof(uint16_t), pk_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(pt_tok * KV_a * hd_a) * sizeof(uint16_t), pv_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_r * H_a * n_sp) * sizeof(float), pm_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_r * H_a * n_sp) * sizeof(float), pl_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_r * H_a * n_sp * hd_a) * sizeof(float), po_buf, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_r * H_a * hd_a) * sizeof(float), ao_buf, err));
+      auto* rdesc = static_cast<kps::keel::hip_attn::SoloSpecAttnRowDesc*>(r_buf.host_ptr);
+      rdesc[0] = {0, 0, 0, n_r, 0, 0x1u, 0u};
+      rdesc[1] = {0, 1, 0, n_r, 0, 0x3u, 0u};
+      rdesc[2] = {0, 1, 0, n_r, 0, 0x5u, 0u};
+      static_cast<int32_t*>(pt_buf.host_ptr)[0] = 0;
+      auto* qp = static_cast<float*>(q_buf.host_ptr);
+      auto* pk = static_cast<uint16_t*>(pk_buf.host_ptr);
+      auto* pv = static_cast<uint16_t*>(pv_buf.host_ptr);
+      for (int32_t i = 0; i < n_r * hd_a; ++i) qp[i] = 0.0f;
+      for (int32_t d = 0; d < hd_a; ++d) {
+        pk[0 * hd_a + d] = f32_to_f16_simple(0.0f);
+        pk[1 * hd_a + d] = f32_to_f16_simple(0.0f);
+        pk[2 * hd_a + d] = f32_to_f16_simple(0.0f);
+        pv[0 * hd_a + d] = f32_to_f16_simple(1.0f);
+        pv[1 * hd_a + d] = f32_to_f16_simple(10.0f);
+        pv[2 * hd_a + d] = f32_to_f16_simple(3.0f);
+      }
+      assert(burst.push_args(*kt.flash_attn_solospec_split_part_f16,
+                             static_cast<uint32_t>(H_a), static_cast<uint32_t>(n_r), static_cast<uint32_t>(n_sp),
+                             32, 1, 1, true, err,
+                             r_buf.dev_ptr, n_r, q_buf.dev_ptr, pt_buf.dev_ptr, int32_t{2},
+                             pk_buf.dev_ptr, pv_buf.dev_ptr,
+                             static_cast<const uint16_t*>(nullptr), static_cast<const uint16_t*>(nullptr),
+                             static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
+                             static_cast<const float*>(nullptr),
+                             pm_buf.dev_ptr, pl_buf.dev_ptr, po_buf.dev_ptr,
+                             H_a, KV_a, pt_tok, int32_t{1024}, int32_t{0}, n_sp,
+                             int32_t{0}, int32_t{0}, false));
+      assert(burst.push_args(*kt.flash_attn_decode_split_reduce_f16,
+                             static_cast<uint32_t>(H_a), static_cast<uint32_t>(n_r), 1,
+                             32, 1, 1, true, err,
+                             pm_buf.dev_ptr, pl_buf.dev_ptr, po_buf.dev_ptr,
+                             static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
+                             ao_buf.dev_ptr, static_cast<uint16_t*>(nullptr),
+                             n_r, H_a, hd_a, n_sp));
+      assert(burst.push_args(*kt.solospec_kv_copy_f16, 1, 1, 1, 256, 1, 1, true, err,
+                             pt_buf.dev_ptr, int32_t{2}, pk_buf.dev_ptr, pv_buf.dev_ptr,
+                             int32_t{0}, int32_t{2}, int32_t{1}, int32_t{0}, pt_tok, hd_a));
+      assert(burst.submit_and_wait(err));
+      const auto* ao = static_cast<const float*>(ao_buf.host_ptr);
+      assert(std::fabs(ao[0 * hd_a + 0] - 1.0f) < 1e-3f);
+      assert(std::fabs(ao[1 * hd_a + 0] - 5.5f) < 1e-3f);
+      assert(std::fabs(ao[2 * hd_a + 0] - 2.0f) < 1e-3f);
+      assert(pv[1 * hd_a + 0] == f32_to_f16_simple(3.0f));
+      dev.free_shared(ao_buf);
+      dev.free_shared(po_buf);
+      dev.free_shared(pl_buf);
+      dev.free_shared(pm_buf);
+      dev.free_shared(pv_buf);
+      dev.free_shared(pk_buf);
+      dev.free_shared(pt_buf);
+      dev.free_shared(q_buf);
+      dev.free_shared(r_buf);
+    }
+
     dev.free_shared(out_buf);
     dev.free_shared(log_buf);
 
-    std::printf("[catalyst_metal_runtime_test] production MetalModule resolved %zu kernels + GPU row_argmax_f32 OK\n",
+    std::printf("[catalyst_metal_runtime_test] production MetalModule resolved %zu kernels + GPU row_argmax_f32 & SoloSpec OK\n",
                 prod_mod.kernel_count());
   }
 
