@@ -1654,6 +1654,8 @@ enum class VellumGraphMode : uint8_t {
   SplitKv4 = 2,
   SplitKv8 = 3,
   SplitKv16 = 4,
+  SoloSpecDraft = 5,
+  SoloSpecTree = 6,
 };
 
 // Notice: NO slot IDs in the key! Slot permutations {2,0,1} -> {1,2,0} -> {3,0,2}

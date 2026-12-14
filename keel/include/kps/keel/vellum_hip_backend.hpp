@@ -29,7 +29,12 @@ namespace kps::keel {
 inline constexpr int32_t kVellumMaxSlots = 64;
 inline constexpr int32_t kVellumMaxDecodeOwners = 64;
 inline constexpr int32_t kVellumMaxPrefillOwners = 16;
-inline constexpr int32_t kVellumMaxDecodeRowsPerOwner = 4;
+inline constexpr int32_t kVellumMaxDecodeRowsPerOwner = 16;
+inline constexpr size_t kVellumSconvTraceSlots =
+    static_cast<size_t>(kVellumMaxDecodeRowsPerOwner) + 1u;
+inline constexpr int32_t kVellumMaxSoloSpecBlock = 16;
+inline constexpr int32_t kVellumMaxSoloSpecCarryK = 8;
+inline constexpr int32_t kVellumMaxSoloSpecTopK = 20;
 inline constexpr int32_t kVellumPrefillAlign = 128;
 inline constexpr int32_t kVellumMaxPurePrefillRows = 8192;
 inline constexpr int32_t kVellumMaxMixedPrefillRows = 2048;
@@ -301,6 +306,13 @@ struct VellumDecodeSpan {
   int32_t n_rows = 0;
   std::span<const int32_t> tokens{};
   bool speculative_verify = false;
+  // Optional SoloSpec tree-verification topology (active only when is_tree == true).
+  // Node 0 is always the pending root (tree_parent[0] = -1, tree_pos[0] = first_pos,
+  // tree_ancestry[0] = 1u). Every node u > 0 has tree_parent[u] in [0, u - 1].
+  bool is_tree = false;
+  std::array<int8_t, kVellumMaxDecodeRowsPerOwner> tree_parent{};
+  std::array<int32_t, kVellumMaxDecodeRowsPerOwner> tree_pos{};
+  std::array<uint32_t, kVellumMaxDecodeRowsPerOwner> tree_ancestry{};
 };
 
 // One 128-aligned prefill owner span inside a mixed GPU frame.
@@ -410,6 +422,82 @@ struct VellumForwardOutput {
 struct VellumSlotCommit {
   int32_t slot = -1;
   int32_t accepted_tokens = 0;
+  // Optional tree-verify commit metadata:
+  //   commit_trace_idx < 0 => linear chain (trace slot == accepted_tokens)
+  //   commit_trace_idx >= 0 => tree node trace slot (0 = rollback, 1 + node_idx)
+  //   path_len > 0 => compact KV entries from snap_seq_len + path_nodes[d] to snap_seq_len + d
+  //   spec_rows_written > 0 => restore SWA rollback across [accepted_tokens, spec_rows_written)
+  int32_t commit_trace_idx = -1;
+  int32_t path_len = 0;
+  int32_t spec_rows_written = 0;
+  std::array<int8_t, kVellumMaxDecodeRowsPerOwner> path_nodes{};
+};
+
+// Clean-room SoloSpec self-speculative diffusion draft request/result ABI.
+struct VellumSoloSpecOwnerRequest {
+  int32_t slot = -1;
+  int32_t anchor_token = 0;
+  int32_t anchor_pos = 0;
+  int32_t block_size = kVellumMaxSoloSpecBlock;
+  int32_t mask_token_id = 0;
+  int32_t top_k_return = kVellumMaxSoloSpecTopK;
+  // Optional verifier prediction carry for local rows 1 .. carry_rows (each up to carry_k entries).
+  int32_t carry_rows = 0;
+  int32_t carry_k = 0;
+  std::array<int32_t, (kVellumMaxSoloSpecBlock - 1) * kVellumMaxSoloSpecCarryK> carry_token_ids{};
+  std::array<float, (kVellumMaxSoloSpecBlock - 1) * kVellumMaxSoloSpecCarryK> carry_probs{};
+};
+
+struct VellumSoloSpecOwnerResult {
+  int32_t slot = -1;
+  int32_t block_size = 0;
+  int32_t top_k = 0;
+  bool valid = false;
+  // Top-1 argmax token for each row 0..block_size-1 (row 0 predicts pos+1, row j predicts pos+j+1).
+  std::array<int32_t, kVellumMaxSoloSpecBlock> top1_tokens{};
+  // Top-K candidate token IDs & log-probabilities per row [block_size * top_k].
+  std::array<int32_t, kVellumMaxSoloSpecBlock * kVellumMaxSoloSpecTopK> cand_tokens{};
+  std::array<float, kVellumMaxSoloSpecBlock * kVellumMaxSoloSpecTopK> cand_logprobs{};
+};
+
+struct VellumSoloSpecBatchRequest {
+  int32_t count = 0;
+  bool return_final_hidden = false;
+  std::array<VellumSoloSpecOwnerRequest, kVellumMaxDecodeOwners> owners{};
+
+  [[nodiscard]] constexpr bool validate(int32_t max_slots) const noexcept {
+    if (max_slots <= 0 || max_slots > kVellumMaxSlots) return false;
+    if (count < 1 || count > kVellumMaxDecodeOwners) return false;
+    uint64_t used_slot_mask = 0;
+    int32_t uniform_block = 0;
+    for (int32_t i = 0; i < count; ++i) {
+      const auto& o = owners[static_cast<size_t>(i)];
+      if (o.slot < 0 || o.slot >= max_slots) return false;
+      const uint64_t bit = 1ull << static_cast<uint64_t>(o.slot);
+      if ((used_slot_mask & bit) != 0) return false;
+      used_slot_mask |= bit;
+      if (o.anchor_pos < 0 || o.block_size < 2 || o.block_size > kVellumMaxSoloSpecBlock) {
+        return false;
+      }
+      if (o.carry_rows < 0 || o.carry_rows >= o.block_size) return false;
+      if (o.carry_k < 0 || o.carry_k > kVellumMaxSoloSpecCarryK) return false;
+      if (o.top_k_return < 1 || o.top_k_return > kVellumMaxSoloSpecTopK) return false;
+      if (i == 0) {
+        uniform_block = o.block_size;
+      } else if (o.block_size != uniform_block) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+struct VellumSoloSpecBatchResult {
+  int32_t count = 0;
+  std::array<VellumSoloSpecOwnerResult, kVellumMaxDecodeOwners> owners{};
+  // Optional packed final hidden states [count * block_size * hidden] when requested for LiteTree.
+  std::vector<float> final_hidden{};
+  double gpu_ms = 0.0;
 };
 
 // Per-owner DSpark sampling control for stochastic or greedy screened draws.
@@ -475,12 +563,28 @@ class VellumHipBackend {
   virtual bool init(const VellumHipInitOptions& options, std::string& err) = 0;
   virtual bool load_model(std::string_view gguf_path, std::string& err) = 0;
   virtual bool load_dspark(std::string_view dspark_gguf_path, std::string& err) = 0;
+  virtual bool load_solospec(
+      std::string_view adapter_path,
+      std::string_view litetree_path,
+      std::string& err) {
+    (void)adapter_path;
+    (void)litetree_path;
+    err = "VellumHipBackend::load_solospec: not supported by backend";
+    return false;
+  }
   virtual void shutdown() noexcept = 0;
 
   [[nodiscard]] virtual const VellumArchConfig& arch() const noexcept = 0;
   [[nodiscard]] virtual const VellumDSparkConfig& dspark_arch() const noexcept = 0;
   [[nodiscard]] virtual const VellumHipDeviceInfo& device_info() const noexcept = 0;
   [[nodiscard]] virtual bool dspark_ready() const noexcept = 0;
+  [[nodiscard]] virtual bool solospec_ready() const noexcept { return false; }
+  [[nodiscard]] virtual bool read_token_embedding_f32(
+      int32_t token_id, std::span<float> dst) const noexcept {
+    (void)token_id;
+    (void)dst;
+    return false;
+  }
 
   // Slot lifecycle with explicit monotonic 64-bit scope fencing.
   virtual bool alloc_slot(int32_t slot, int32_t max_ctx, uint64_t scope_id, std::string& err) = 0;
@@ -522,6 +626,18 @@ class VellumHipBackend {
       const VellumDSparkBatchRequest& req,
       VellumDSparkBatchResult& out,
       std::string& err) = 0;
+
+  // Batched multi-owner SoloSpec self-speculative diffusion draft pass (LoRA ON, 1-loop lossy
+  // on looped models, bidirectional block attention, block-shared top-8 MoE routing, top-8 carry).
+  virtual bool solospec_draft_many(
+      const VellumSoloSpecBatchRequest& req,
+      VellumSoloSpecBatchResult& out,
+      std::string& err) {
+    (void)req;
+    (void)out;
+    err = "VellumHipBackend::solospec_draft_many: not supported by backend";
+    return false;
+  }
 
   // Convenience single-owner wrapper over dspark_draft_many.
   bool dspark_draft_one(

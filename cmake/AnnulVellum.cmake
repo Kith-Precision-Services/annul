@@ -350,6 +350,10 @@ if(ANNUL_BUILD_TESTS)
   annul_add_vellum_test(annul_vellum_hip_dspark_test
     "keel/tests/vellum_hip_dspark_test.cpp")
 
+  # Clean-room SoloSpec speculative decoding (LoRA adapter, block-shared MoE, carry, LiteTree, tree verify)
+  annul_add_vellum_test(annul_vellum_solospec_test
+    "keel/tests/vellum_solospec_test.cpp")
+
   # Wave 4A: Clean-room GGUF v3 mmap reader & Mix-a / DSpark weight binder
   annul_add_vellum_test(annul_vellum_gguf_loader_test
     "keel/tests/vellum_gguf_loader_test.cpp")

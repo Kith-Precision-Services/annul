@@ -40,6 +40,11 @@ constant float kMetalDefaultSituLinearBeta = 25.0f;
 constant float kMetalShortConvInvSqrt5     = 0.4472135955f;
 constant float kMetalShortConvInvSqrt9     = 0.3333333333f;
 
+constant ulong kMetalSconvTraceSlots       = 17ul;  // kVellumMaxDecodeRowsPerOwner (16) + 1
+constant int   kMetalMaxSoloSpecBlock      = 16;
+constant int   kMetalMaxSoloSpecCarryK     = 8;
+constant int   kMetalMaxSoloSpecTopK       = 20;
+
 // ---------------------------------------------------------------------------
 // 2. Shared C++ <-> MSL ABI Structs (Natural arm64 / Metal 3.1 Alignment)
 // ---------------------------------------------------------------------------
@@ -78,6 +83,17 @@ struct MetalShortConvSpanDesc {
 struct MetalQrkvRowMeta {
   int slot;
   int pos;
+};
+
+// Matches C++ hip_attn::SoloSpecAttnRowDesc (sizeof=28, alignof=4).
+struct MetalSoloSpecAttnRowDesc {
+  int  slot;
+  int  logical_pos;
+  int  block_base_pos;
+  int  block_len;
+  int  row_block_base;
+  uint ancestry_mask;
+  uint flags;
 };
 
 // Matches C++ engine_hip_kernels::EnginePtrs16 (sizeof=128, alignof=8).

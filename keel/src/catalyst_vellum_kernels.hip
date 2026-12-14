@@ -153,6 +153,12 @@ template __global__ void k_engine_qrkv_clip_store_paged_tq_f32<8>(
     const hip_ops::QrkvRowMeta*, int32_t, const float*, const float*, const float*, const float*,
     const float*, const float*, float*, float*, const int32_t*, int32_t, uint8_t*, uint8_t*,
     uint16_t*, uint16_t*, int32_t, int32_t, int32_t, int32_t, float, float, float, int32_t, float);
+template __global__ void k_engine_solospec_kv_copy_tq<4>(
+    const int32_t*, int32_t, uint8_t*, uint8_t*, uint16_t*, uint16_t*,
+    int32_t, int32_t, int32_t, int32_t, int32_t);
+template __global__ void k_engine_solospec_kv_copy_tq<8>(
+    const int32_t*, int32_t, uint8_t*, uint8_t*, uint16_t*, uint16_t*,
+    int32_t, int32_t, int32_t, int32_t, int32_t);
 
 template __global__ void k_engine_f32_gemv_multirow<1>(
     const float*, const float*, const float*, float*, int32_t, int32_t, int32_t);
@@ -628,5 +634,20 @@ template __global__ void k_flash_attn_prefill_gqa3_q32_k64_global_tq<8>(
     const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
     const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t,
     int32_t, int32_t, int32_t, bool, const float*, const float*, uint16_t*);
+template __global__ void k_flash_attn_solospec_split_part_wave32<16>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_split_part_wave32<4>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_split_part_wave32<8>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 
 }  // namespace kps::keel::hip_attn

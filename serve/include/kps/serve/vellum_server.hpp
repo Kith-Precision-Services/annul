@@ -25,6 +25,7 @@
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_hip_backend.hpp"
+#include "kps/keel/vellum_solospec.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/slot_eviction.hpp"
 #include "kps/serve/vellum_parser.hpp"
@@ -509,6 +510,14 @@ struct VellumServerConfig {
   int32_t mixed_prefill_budget{1024};
   int32_t draft_max{2};
   bool enable_dspark{true};
+  bool enable_solospec{false};
+  int32_t solospec_block{16};
+  int32_t solospec_verify_nodes{12};
+  int32_t solospec_mask_token_id{0};
+  int32_t solospec_carry_top_k{8};
+  int32_t solospec_max_batch{4};
+  bool solospec_tree_mode{true};
+  const kps::keel::solospec::SoloSpecLiteTreeHead* solospec_litetree{nullptr};
   bool enable_tool_grammar{true};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   int64_t kv_pool_tokens{0};
@@ -628,8 +637,11 @@ class VellumServer {
     edge.set_models_handler([this]() { return models_json(); });
     edge.set_slots_handler([this]() { return slots_json(); });
     edge.set_props_handler([this]() { return props_json(); });
-    edge.set_health_note("vellum:" + cfg_.model_alias + ":" +
-                         (cfg_.enable_dspark && backend_.dspark_ready() ? "dspark" : "plain"));
+    const char* spec_mode =
+        (cfg_.enable_solospec && backend_.solospec_ready())
+            ? "solospec"
+            : (cfg_.enable_dspark && backend_.dspark_ready() ? "dspark" : "plain");
+    edge.set_health_note("vellum:" + cfg_.model_alias + ":" + spec_mode);
   }
 
   ChatPathResult handle_chat_request(HttpRequest&& http_req) {
@@ -731,6 +743,10 @@ class VellumServer {
     out += ",\"kv_pool_tokens\":" + std::to_string(cfg_.kv_pool_tokens);
     out += ",\"dspark_ready\":";
     out += (cfg_.enable_dspark && backend_.dspark_ready()) ? "true" : "false";
+    out += ",\"solospec_ready\":";
+    out += (cfg_.enable_solospec && backend_.solospec_ready()) ? "true" : "false";
+    out += ",\"solospec_block\":" + std::to_string(cfg_.solospec_block);
+    out += ",\"solospec_verify\":" + std::to_string(cfg_.solospec_verify_nodes);
     out += ",\"draft_max\":" + std::to_string(cfg_.draft_max);
     out += ",\"draft_proposed\":" + std::to_string(proposed);
     out += ",\"draft_accepted\":" + std::to_string(accepted);
@@ -1060,6 +1076,10 @@ class VellumServer {
     std::vector<int32_t> span_tokens;
     std::vector<int32_t> draft_buf;
     int32_t step_n_draft{0};
+    bool step_is_solospec{false};
+    bool step_is_tree{false};
+    kps::keel::solospec::VellumTreePlan step_tree{};
+    kps::keel::solospec::SoloSpecCarryState carry_state{};
     bool mask_eog_active{false};
 
     uint64_t draft_proposed{0};
@@ -1655,6 +1675,9 @@ class VellumServer {
 
     s.draft_proposed = 0;
     s.draft_accepted = 0;
+    s.step_is_solospec = false;
+    s.step_is_tree = false;
+    s.carry_state.clear();
     s.draft_rng.seed(s.task->request_id ^ 0x764c4d4452414654ULL);
     s.t_start = std::chrono::steady_clock::now();
     s.t_prefill_done = s.t_start;
@@ -2227,11 +2250,195 @@ class VellumServer {
           decode_slots[static_cast<std::size_t>(K++)] = sp.get();
         }
 
-        // Attempt batched multi-owner DSpark proposals across the entire decode cohort.
+        // Attempt batched multi-owner speculative proposals (SoloSpec or DSpark).
         int32_t uniform_n_draft = 0;
+        bool step_used_solospec = false;
+        const bool solospec_enabled = (K > 0 && cfg_.enable_solospec && backend_.solospec_ready());
+        if (solospec_enabled) {
+          // Adaptive batch-width narrowing so C=1 gets full speed and C=4..16/24 stays optimal.
+          int32_t target_block = cfg_.solospec_block;
+          int32_t target_verify = cfg_.solospec_verify_nodes;
+          if (K > cfg_.solospec_max_batch) {
+            target_block = 0;
+            target_verify = 0;
+          } else if (K == 1) {
+            // Full configured width (e.g. B=8..16, N=6..12).
+          } else if (K <= 4) {
+            target_block = std::min(target_block, 8);
+            target_verify = std::min(target_verify, 6);
+          } else if (K <= 8) {
+            target_block = std::min(target_block, 6);
+            target_verify = std::min(target_verify, 4);
+          } else if (K <= 16) {
+            target_block = std::min(target_block, 4);
+            target_verify = std::min(target_verify, 3);
+          } else {
+            target_block = 0;
+            target_verify = 0;
+          }
+          target_block = std::min(target_block, kps::keel::kVellumMaxSoloSpecBlock);
+          target_verify = std::min(target_verify, kps::keel::kVellumMaxDecodeRowsPerOwner);
+          target_verify = std::min(target_verify, target_block);
+
+          bool eligible = (target_block >= 2 && target_verify >= 2);
+          int32_t max_rem_ctx = target_block;
+          for (int32_t i = 0; i < K && eligible; ++i) {
+            auto& s = *decode_slots[static_cast<std::size_t>(i)];
+            const bool forced = s.sampler && s.sampler->reasoning_fsm().forced_token().has_value();
+            const int32_t rem_ctx = cfg_.max_ctx_per_slot - s.kv_len - 1;
+            if (forced || rem_ctx < 2) {
+              eligible = false;
+              break;
+            }
+            max_rem_ctx = std::min(max_rem_ctx, rem_ctx);
+          }
+          if (eligible && max_rem_ctx >= 2) {
+            const int32_t eff_block = std::min(target_block, max_rem_ctx);
+            const int32_t eff_verify = std::min(target_verify, eff_block);
+            kps::keel::VellumSoloSpecBatchRequest sreq{};
+            sreq.count = K;
+            sreq.return_final_hidden = (cfg_.solospec_litetree != nullptr && cfg_.solospec_litetree->loaded);
+            const int32_t k_ret =
+                cfg_.solospec_tree_mode ? kps::keel::kVellumMaxSoloSpecTopK : 1;
+            for (int32_t i = 0; i < K; ++i) {
+              auto& s = *decode_slots[static_cast<std::size_t>(i)];
+              auto& oreq = sreq.owners[static_cast<std::size_t>(i)];
+              oreq.slot = s.id;
+              oreq.anchor_token = s.pending_input_token;
+              oreq.anchor_pos = s.kv_len;
+              oreq.block_size = eff_block;
+              oreq.mask_token_id = cfg_.solospec_mask_token_id;
+              oreq.top_k_return = k_ret;
+              const int32_t max_carry_rows = std::min<int32_t>(
+                  eff_block - 1, s.carry_state.valid_len);
+              oreq.carry_rows = max_carry_rows;
+              oreq.carry_k = std::min<int32_t>(cfg_.solospec_carry_top_k, kps::keel::kVellumMaxSoloSpecCarryK);
+              for (int32_t cr = 0; cr < max_carry_rows; ++cr) {
+                const auto& cslot = s.carry_state.slots[static_cast<std::size_t>(cr)];
+                for (int32_t ck = 0; ck < oreq.carry_k; ++ck) {
+                  const std::size_t dst_i =
+                      static_cast<std::size_t>(cr) * kps::keel::kVellumMaxSoloSpecCarryK +
+                      static_cast<std::size_t>(ck);
+                  if (ck < cslot.count) {
+                    oreq.carry_token_ids[dst_i] = cslot.entries[static_cast<std::size_t>(ck)].token_id;
+                    oreq.carry_probs[dst_i] = cslot.entries[static_cast<std::size_t>(ck)].prob;
+                  } else {
+                    oreq.carry_token_ids[dst_i] = cfg_.solospec_mask_token_id;
+                    oreq.carry_probs[dst_i] = 0.0f;
+                  }
+                }
+              }
+            }
+            kps::keel::VellumSoloSpecBatchResult sres{};
+            std::string derr;
+            const auto t_ds0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool ss_ok = backend_.solospec_draft_many(sreq, sres, derr);
+            if (step_prof) {
+              dspark_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count();
+            }
+            if (!ss_ok && is_unrecoverable_kfd_fault(derr)) {
+              fatal_fault_.store(true, std::memory_order_release);
+              for (int32_t i = 0; i < K; ++i) {
+                abort_slot(*decode_slots[static_cast<std::size_t>(i)], 503,
+                           "backend solospec KFD fault: " + derr, false);
+              }
+              publish_snapshots();
+              continue;
+            }
+            if (ss_ok && sres.count == K) {
+              bool all_ok = true;
+              const int32_t n_depths = eff_block - 1;
+              for (int32_t i = 0; i < K && all_ok; ++i) {
+                auto& s = *decode_slots[static_cast<std::size_t>(i)];
+                const auto& ores = sres.owners[static_cast<std::size_t>(i)];
+                if (!ores.valid || ores.block_size < 2) {
+                  all_ok = false;
+                  break;
+                }
+                if (cfg_.solospec_tree_mode) {
+                  std::vector<kps::keel::solospec::DraftDepthCandidates> dcands(static_cast<std::size_t>(n_depths));
+                  for (int32_t d = 0; d < n_depths; ++d) {
+                    dcands[static_cast<std::size_t>(d)].token_ids.reserve(static_cast<std::size_t>(ores.top_k));
+                    dcands[static_cast<std::size_t>(d)].log_probs.reserve(static_cast<std::size_t>(ores.top_k));
+                    for (int32_t k = 0; k < ores.top_k; ++k) {
+                      const std::size_t idx =
+                          static_cast<std::size_t>(d) * static_cast<std::size_t>(ores.top_k) +
+                          static_cast<std::size_t>(k);
+                      const int32_t tid = ores.cand_tokens[idx];
+                      if (tid >= 0 && tid < vocab_unpadded_) {
+                        dcands[static_cast<std::size_t>(d)].token_ids.push_back(tid);
+                        dcands[static_cast<std::size_t>(d)].log_probs.push_back(ores.cand_logprobs[idx]);
+                      }
+                    }
+                  }
+                  kps::keel::solospec::VellumTreePlan plan{};
+                  const int32_t hidden_d = backend_.arch().hidden;
+                  const float* owner_h = nullptr;
+                  if (cfg_.solospec_litetree != nullptr && cfg_.solospec_litetree->loaded &&
+                      hidden_d > 0 &&
+                      sres.final_hidden.size() >=
+                          static_cast<std::size_t>(K) * static_cast<std::size_t>(eff_block) *
+                              static_cast<std::size_t>(hidden_d)) {
+                    owner_h = sres.final_hidden.data() +
+                              static_cast<std::size_t>(i) * static_cast<std::size_t>(eff_block) *
+                                  static_cast<std::size_t>(hidden_d);
+                  }
+                  kps::keel::solospec::TokenEmbedLookup emb_lookup{};
+                  if (cfg_.solospec_litetree != nullptr && cfg_.solospec_litetree->loaded) {
+                    emb_lookup.ctx = &backend_;
+                    emb_lookup.read_row = [](const void* ctx, int32_t tok, float* dst,
+                                             int32_t dim) noexcept -> bool {
+                      const auto* bk = static_cast<const kps::keel::VellumHipBackend*>(ctx);
+                      return bk && bk->read_token_embedding_f32(
+                                       tok, std::span<float>(dst, static_cast<std::size_t>(dim)));
+                    };
+                  }
+                  if (!kps::keel::solospec::build_verify_tree(
+                          s.pending_input_token, s.kv_len, eff_verify, dcands, plan,
+                          cfg_.solospec_litetree, nullptr, vocab_unpadded_,
+                          owner_h, hidden_d, {}, emb_lookup) ||
+                      plan.n_nodes != eff_verify) {
+                    all_ok = false;
+                    break;
+                  }
+                  s.step_tree = plan;
+                  s.step_is_tree = true;
+                  s.step_is_solospec = true;
+                } else {
+                  // Linear chain verification (N = eff_verify nodes: pending + eff_verify - 1 draft tokens).
+                  s.step_tree = kps::keel::solospec::VellumTreePlan{};
+                  s.step_tree.base_pos = s.kv_len;
+                  s.step_tree.n_nodes = eff_verify;
+                  s.step_tree.token_ids[0] = s.pending_input_token;
+                  s.step_tree.parent_idx[0] = -1;
+                  for (int32_t r = 1; r < eff_verify; ++r) {
+                    const int32_t dt = ores.top1_tokens[static_cast<std::size_t>(r - 1)];
+                    if (dt < 0 || dt >= vocab_unpadded_) {
+                      all_ok = false;
+                      break;
+                    }
+                    s.step_tree.token_ids[static_cast<std::size_t>(r)] = dt;
+                    s.step_tree.parent_idx[static_cast<std::size_t>(r)] = r - 1;
+                  }
+                  if (!all_ok || !s.step_tree.rebuild_metadata()) {
+                    all_ok = false;
+                    break;
+                  }
+                  s.step_is_tree = false;
+                  s.step_is_solospec = true;
+                }
+              }
+              if (all_ok) {
+                uniform_n_draft = eff_verify - 1;
+                step_used_solospec = true;
+              }
+            }
+          }
+        }
+
         const int32_t max_draft_cap =
             std::min<int32_t>(cfg_.draft_max, kps::keel::kVellumMaxDecodeRowsPerOwner - 1);
-        if (K > 0 && cfg_.enable_dspark && backend_.dspark_ready() && max_draft_cap >= 1) {
+        if (!step_used_solospec && K > 0 && cfg_.enable_dspark && backend_.dspark_ready() && max_draft_cap >= 1) {
           int32_t cohort_max_draft = max_draft_cap;
           bool eligible = true;
           for (int32_t i = 0; i < K; ++i) {
@@ -2352,18 +2559,38 @@ class VellumServer {
         for (int32_t i = 0; i < K; ++i) {
           auto& s = *decode_slots[static_cast<std::size_t>(i)];
           s.step_n_draft = uniform_n_draft;
-          s.span_tokens.clear();
-          s.span_tokens.reserve(static_cast<std::size_t>(1 + uniform_n_draft));
-          s.span_tokens.push_back(s.pending_input_token);
-          for (int32_t r = 0; r < uniform_n_draft; ++r) {
-            s.span_tokens.push_back(s.draft_buf[static_cast<std::size_t>(r)]);
-          }
           auto& span = frame.decode[static_cast<std::size_t>(i)];
+          span = kps::keel::VellumDecodeSpan{};
           span.slot = s.id;
           span.first_pos = s.kv_len;
-          span.n_rows = 1 + uniform_n_draft;
-          span.tokens = s.span_tokens;
-          span.speculative_verify = (uniform_n_draft > 0);
+          s.span_tokens.clear();
+          if (step_used_solospec && uniform_n_draft > 0) {
+            const int32_t n_nodes = s.step_tree.n_nodes;
+            s.span_tokens.reserve(static_cast<std::size_t>(n_nodes));
+            for (int32_t u = 0; u < n_nodes; ++u) {
+              s.span_tokens.push_back(s.step_tree.token_ids[static_cast<std::size_t>(u)]);
+              span.tree_parent[static_cast<std::size_t>(u)] =
+                  static_cast<int8_t>(s.step_tree.parent_idx[static_cast<std::size_t>(u)]);
+              span.tree_pos[static_cast<std::size_t>(u)] = s.step_tree.logical_pos[static_cast<std::size_t>(u)];
+              span.tree_ancestry[static_cast<std::size_t>(u)] = s.step_tree.ancestry_mask[static_cast<std::size_t>(u)];
+            }
+            span.n_rows = n_nodes;
+            span.tokens = s.span_tokens;
+            span.speculative_verify = true;
+            span.is_tree = s.step_is_tree;
+          } else {
+            s.step_is_solospec = false;
+            s.step_is_tree = false;
+            s.span_tokens.reserve(static_cast<std::size_t>(1 + uniform_n_draft));
+            s.span_tokens.push_back(s.pending_input_token);
+            for (int32_t r = 0; r < uniform_n_draft; ++r) {
+              s.span_tokens.push_back(s.draft_buf[static_cast<std::size_t>(r)]);
+            }
+            span.n_rows = 1 + uniform_n_draft;
+            span.tokens = s.span_tokens;
+            span.speculative_verify = (uniform_n_draft > 0);
+            span.is_tree = false;
+          }
         }
 
         // Piggyback 128-aligned prefill chunks into the same GPU dispatch (bounded so decode stays snappy).
@@ -2487,6 +2714,9 @@ class VellumServer {
       struct DeferredCommit {
         SlotRuntime* slot = nullptr;
         int32_t keep_count = 1;
+        int32_t commit_trace_idx = -1;
+        int32_t path_len = 0;
+        std::array<int8_t, kps::keel::kVellumMaxDecodeRowsPerOwner> path_nodes{};
         bool finished = false;
         std::string finish_reason;
       };
@@ -2506,6 +2736,9 @@ class VellumServer {
         if (s.snapshot_active) {
           int32_t n_accepted = 0;
           int32_t keep_count = 1;
+          int32_t commit_trace_idx = -1;
+          int32_t path_len = 0;
+          std::array<int8_t, kps::keel::kVellumMaxDecodeRowsPerOwner> path_nodes{};
           bool finished = false;
           std::string finish_reason;
           bool sampler_failed = false;
@@ -2513,47 +2746,133 @@ class VellumServer {
 
           const auto t_sm0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
           try {
-            for (int32_t r = 0; r <= s.step_n_draft; ++r) {
-              const std::size_t row_idx = owner_base_row + static_cast<std::size_t>(r);
-              int32_t sampled_tok = 0;
-              bool matched = false;
-              if (r < s.step_n_draft) {
-                const int32_t draft_tok = s.draft_buf[static_cast<std::size_t>(r)];
-                const bool draft_masked =
-                    s.mask_eog_active &&
-                    std::find(all_eog_ids_.begin(), all_eog_ids_.end(), draft_tok) != all_eog_ids_.end();
-                if (s.task->req.temperature > 0.0f && !draft_masked) {
-                  const float* raw_row =
-                      logits_scratch_.data() + row_idx * static_cast<std::size_t>(backend_logit_vocab_);
-                  const float* row_logits = prepare_row_logits(s, raw_row);
-                  single_proposal_q_[0] = kps::keel::VellumProposalEntry{
-                      static_cast<uint32_t>(draft_tok), 1.0f};
-                  const auto vr = s.sampler->verify_draft(
-                      row_logits, static_cast<std::size_t>(vocab_unpadded_),
-                      static_cast<uint32_t>(draft_tok), single_proposal_q_);
-                  sampled_tok = static_cast<int32_t>(vr.token);
-                  matched = vr.accepted;
-                } else {
-                  sampled_tok = sample_row_greedy_or_full(s, row_idx);
-                  matched = (!draft_masked && sampled_tok == draft_tok);
+            if (s.step_is_solospec) {
+              // Exact lossless tree/chain verification preserving NativeVellumSampler + tool grammar.
+              int32_t cur_node = 0;
+              path_nodes[0] = 0;
+              path_len = 1;
+              while (true) {
+                const std::size_t row_idx = owner_base_row + static_cast<std::size_t>(cur_node);
+                const int32_t sampled_tok = sample_row_greedy_or_full(s, row_idx);
+                (void)s.sampler->accept(static_cast<uint32_t>(sampled_tok), /*apply_constraints=*/true);
+                const bool cont = on_generated_token(s, sampled_tok, finish_reason);
+                keep_count = path_len;
+                commit_trace_idx = 1 + cur_node;
+                if (!cont) {
+                  finished = true;
+                  break;
                 }
-              } else {
-                sampled_tok = sample_row_greedy_or_full(s, row_idx);
-                matched = false;
-              }
-
-              (void)s.sampler->accept(static_cast<uint32_t>(sampled_tok), /*apply_constraints=*/true);
-              const bool cont = on_generated_token(s, sampled_tok, finish_reason);
-              keep_count = 1 + r;
-              if (!cont) {
-                finished = true;
+                const int32_t child = s.step_tree.find_child_by_token(cur_node, sampled_tok);
+                if (child >= 0 && path_len < kps::keel::kVellumMaxDecodeRowsPerOwner) {
+                  ++n_accepted;
+                  cur_node = child;
+                  path_nodes[static_cast<std::size_t>(path_len++)] = static_cast<int8_t>(child);
+                  continue;
+                }
                 break;
               }
-              if (r < s.step_n_draft && matched) {
-                ++n_accepted;
-                continue;
+              // Update top-K soft-embedding prediction carry from rejected suffix chain beyond cur_node.
+              s.carry_state.clear();
+              if (!finished && cfg_.solospec_carry_top_k > 0) {
+                const int32_t ck = std::min(cfg_.solospec_carry_top_k, kps::keel::kVellumMaxSoloSpecCarryK);
+                int32_t walk = cur_node;
+                int32_t cpos = 0;
+                while (s.step_tree.child_count[static_cast<std::size_t>(walk)] > 0 &&
+                       cpos < kps::keel::kVellumMaxSoloSpecBlock - 1) {
+                  const int32_t nxt = s.step_tree.children[static_cast<std::size_t>(walk)][0];
+                  const std::size_t ridx = owner_base_row + static_cast<std::size_t>(nxt);
+                  auto& cslot = s.carry_state.slots[static_cast<std::size_t>(cpos)];
+                  if (logits_skipped) {
+                    const int32_t top1 =
+                        (ridx < argmax_scratch_.size()) ? argmax_scratch_[ridx] : -1;
+                    if (top1 >= 0 && top1 < vocab_unpadded_) {
+                      cslot.count = 1;
+                      cslot.entries[0] = {top1, 1.0f};
+                      ++cpos;
+                    } else {
+                      break;
+                    }
+                  } else {
+                    const float* raw_row =
+                        logits_scratch_.data() + ridx * static_cast<std::size_t>(backend_logit_vocab_);
+                    std::array<int32_t, kps::keel::kVellumMaxSoloSpecCarryK> top_id{};
+                    std::array<float, kps::keel::kVellumMaxSoloSpecCarryK> top_v{};
+                    top_v.fill(-1e30f);
+                    for (int32_t v = 0; v < vocab_unpadded_; ++v) {
+                      const float lv = raw_row[v];
+                      if (lv <= top_v[static_cast<std::size_t>(ck - 1)]) continue;
+                      int32_t pos_ins = ck - 1;
+                      while (pos_ins > 0 && lv > top_v[static_cast<std::size_t>(pos_ins - 1)]) {
+                        top_v[static_cast<std::size_t>(pos_ins)] = top_v[static_cast<std::size_t>(pos_ins - 1)];
+                        top_id[static_cast<std::size_t>(pos_ins)] = top_id[static_cast<std::size_t>(pos_ins - 1)];
+                        --pos_ins;
+                      }
+                      top_v[static_cast<std::size_t>(pos_ins)] = lv;
+                      top_id[static_cast<std::size_t>(pos_ins)] = v;
+                    }
+                    cslot.count = ck;
+                    const double max_l = static_cast<double>(top_v[0]);
+                    double sum_p = 0.0;
+                    for (int32_t m = 0; m < ck; ++m) {
+                      const double p = std::exp(static_cast<double>(top_v[static_cast<std::size_t>(m)]) - max_l);
+                      cslot.entries[static_cast<std::size_t>(m)] = {top_id[static_cast<std::size_t>(m)], static_cast<float>(p)};
+                      sum_p += p;
+                    }
+                    if (sum_p > 0.0) {
+                      for (int32_t m = 0; m < ck; ++m) {
+                        cslot.entries[static_cast<std::size_t>(m)].prob =
+                            static_cast<float>(static_cast<double>(cslot.entries[static_cast<std::size_t>(m)].prob) / sum_p);
+                      }
+                    }
+                    ++cpos;
+                  }
+                  walk = nxt;
+                }
+                s.carry_state.valid_len = cpos;
               }
-              break;
+            } else {
+              for (int32_t r = 0; r <= s.step_n_draft; ++r) {
+                const std::size_t row_idx = owner_base_row + static_cast<std::size_t>(r);
+                int32_t sampled_tok = 0;
+                bool matched = false;
+                if (r < s.step_n_draft) {
+                  const int32_t draft_tok = s.draft_buf[static_cast<std::size_t>(r)];
+                  const bool draft_masked =
+                      s.mask_eog_active &&
+                      std::find(all_eog_ids_.begin(), all_eog_ids_.end(), draft_tok) != all_eog_ids_.end();
+                  if (s.task->req.temperature > 0.0f && !draft_masked) {
+                    const float* raw_row =
+                        logits_scratch_.data() + row_idx * static_cast<std::size_t>(backend_logit_vocab_);
+                    const float* row_logits = prepare_row_logits(s, raw_row);
+                    single_proposal_q_[0] = kps::keel::VellumProposalEntry{
+                        static_cast<uint32_t>(draft_tok), 1.0f};
+                    const auto vr = s.sampler->verify_draft(
+                        row_logits, static_cast<std::size_t>(vocab_unpadded_),
+                        static_cast<uint32_t>(draft_tok), single_proposal_q_);
+                    sampled_tok = static_cast<int32_t>(vr.token);
+                    matched = vr.accepted;
+                  } else {
+                    sampled_tok = sample_row_greedy_or_full(s, row_idx);
+                    matched = (!draft_masked && sampled_tok == draft_tok);
+                  }
+                } else {
+                  sampled_tok = sample_row_greedy_or_full(s, row_idx);
+                  matched = false;
+                }
+
+                (void)s.sampler->accept(static_cast<uint32_t>(sampled_tok), /*apply_constraints=*/true);
+                const bool cont = on_generated_token(s, sampled_tok, finish_reason);
+                keep_count = 1 + r;
+                if (!cont) {
+                  finished = true;
+                  break;
+                }
+                if (r < s.step_n_draft && matched) {
+                  ++n_accepted;
+                  continue;
+                }
+                break;
+              }
             }
           } catch (const std::exception& ex) {
             sampler_failed = true;
@@ -2573,7 +2892,15 @@ class VellumServer {
             abort_slot(s, 500, "decode verify sampler exception: " + sampler_err, false);
             continue;
           }
-          deferred_commits.push_back(DeferredCommit{&s, keep_count, finished, std::move(finish_reason)});
+          DeferredCommit dc{};
+          dc.slot = &s;
+          dc.keep_count = keep_count;
+          dc.commit_trace_idx = s.step_is_tree ? commit_trace_idx : -1;
+          dc.path_len = s.step_is_tree ? path_len : 0;
+          dc.path_nodes = path_nodes;
+          dc.finished = finished;
+          dc.finish_reason = std::move(finish_reason);
+          deferred_commits.push_back(std::move(dc));
         } else {
           // Plain 1-row decode step (kv_mgr_ already advanced seq_len by 1).
           s.kv_len += 1;
@@ -2605,7 +2932,13 @@ class VellumServer {
         std::vector<kps::keel::VellumSlotCommit> batch_commits;
         batch_commits.reserve(deferred_commits.size());
         for (const auto& dc : deferred_commits) {
-          batch_commits.push_back(kps::keel::VellumSlotCommit{dc.slot->id, dc.keep_count});
+          kps::keel::VellumSlotCommit vc{};
+          vc.slot = dc.slot->id;
+          vc.accepted_tokens = dc.keep_count;
+          vc.commit_trace_idx = dc.commit_trace_idx;
+          vc.path_len = dc.path_len;
+          vc.path_nodes = dc.path_nodes;
+          batch_commits.push_back(vc);
         }
         std::string commit_err;
         const auto t_cm0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

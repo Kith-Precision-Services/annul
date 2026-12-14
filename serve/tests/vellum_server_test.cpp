@@ -168,6 +168,8 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   }
 
   void set_dspark_enabled(bool on) { dspark_loaded_ = on; }
+  void set_solospec_enabled(bool on) { solospec_loaded_ = on; }
+  void set_solospec_decoy_branch(bool on) { solospec_decoy_branch_ = on; }
   void set_gpu_argmax_mode(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
     gpu_argmax_mode_ = on;
@@ -190,6 +192,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   const VellumDSparkConfig& dspark_arch() const noexcept override { return dspark_arch_; }
   const VellumHipDeviceInfo& device_info() const noexcept override { return dev_info_; }
   bool dspark_ready() const noexcept override { return dspark_loaded_; }
+  bool solospec_ready() const noexcept override { return solospec_loaded_; }
 
   bool alloc_slot(int32_t slot, int32_t max_ctx, uint64_t scope_id, std::string& err) override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -263,6 +266,23 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   bool commit_slots_many(std::span<const VellumSlotCommit> commits, std::string& err) override {
     ++commit_many_calls_;
     for (const auto& c : commits) {
+      if (c.path_len > 0) {
+        ++solospec_tree_commits_;
+        if (c.accepted_tokens != c.path_len) {
+          err = "solospec commit accepted_tokens != path_len";
+          return false;
+        }
+        if (c.commit_trace_idx != 1 + static_cast<int32_t>(c.path_nodes[static_cast<std::size_t>(c.path_len - 1)])) {
+          err = "solospec commit_trace_idx mismatch";
+          return false;
+        }
+        for (int32_t p = 1; p < c.path_len; ++p) {
+          if (c.path_nodes[static_cast<std::size_t>(p)] != p) {
+            ++solospec_nonchain_compactions_;
+            break;
+          }
+        }
+      }
       if (!commit_slot(c.slot, c.accepted_tokens, err)) return false;
     }
     return true;
@@ -357,7 +377,8 @@ class ScriptedVellumBackend final : public VellumHipBackend {
       }
       const int32_t base_step = s.gen_step_at_pos(d.first_pos);
       for (int32_t r = 0; r < d.n_rows; ++r) {
-        const int32_t target_tok = script_token(base_step + r);
+        const int32_t logical_off = d.is_tree ? (d.tree_pos[static_cast<std::size_t>(r)] - d.first_pos) : r;
+        const int32_t target_tok = script_token(base_step + logical_off);
         const std::size_t rr = row + static_cast<std::size_t>(r);
         last_dev_logits_[rr * static_cast<std::size_t>(arch_.vocab_size) +
                          static_cast<std::size_t>(target_tok)] = 15.0f;
@@ -430,11 +451,71 @@ class ScriptedVellumBackend final : public VellumHipBackend {
     return true;
   }
 
+  bool solospec_draft_many(const VellumSoloSpecBatchRequest& req,
+                           VellumSoloSpecBatchResult& out,
+                           std::string& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!solospec_loaded_) {
+      err = "solospec not loaded";
+      return false;
+    }
+    if (!req.validate(max_slots_)) {
+      err = "invalid solospec batch";
+      return false;
+    }
+    ++solospec_calls_;
+    out.count = req.count;
+    for (int32_t i = 0; i < req.count; ++i) {
+      const auto& o = req.owners[static_cast<std::size_t>(i)];
+      const auto& s = slots_[static_cast<std::size_t>(o.slot)];
+      if (o.carry_rows > 0) {
+        ++solospec_carry_seen_;
+        solospec_max_carry_rows_ = std::max(solospec_max_carry_rows_, o.carry_rows);
+      }
+      auto& ores = out.owners[static_cast<std::size_t>(i)];
+      ores.slot = o.slot;
+      ores.block_size = o.block_size;
+      ores.top_k = std::max(1, std::min(o.top_k_return, kVellumMaxSoloSpecTopK));
+      ores.valid = true;
+      const int32_t base_step = s.gen_step_at_pos(o.anchor_pos);
+      const int32_t n_depths = o.block_size - 1;
+      for (int32_t d = 0; d < n_depths; ++d) {
+        const int32_t true_tok = draft_token(base_step + d);
+        const int32_t decoy_tok = (true_tok + 1) % arch_.vocab_unpadded;
+        const bool put_decoy_first = solospec_decoy_branch_ && (d == 0);
+        const int32_t t0 = put_decoy_first ? decoy_tok : true_tok;
+        const int32_t t1 = put_decoy_first ? true_tok : decoy_tok;
+        ores.top1_tokens[static_cast<std::size_t>(d)] = t0;
+        for (int32_t k = 0; k < ores.top_k; ++k) {
+          const std::size_t idx =
+              static_cast<std::size_t>(d) * static_cast<std::size_t>(ores.top_k) +
+              static_cast<std::size_t>(k);
+          if (k == 0) {
+            ores.cand_tokens[idx] = t0;
+            ores.cand_logprobs[idx] = -0.35f;
+          } else if (k == 1) {
+            ores.cand_tokens[idx] = t1;
+            ores.cand_logprobs[idx] = -0.60f;
+          } else {
+            ores.cand_tokens[idx] = (true_tok + k + 2) % arch_.vocab_unpadded;
+            ores.cand_logprobs[idx] = -3.0f - static_cast<float>(k);
+          }
+        }
+      }
+    }
+    return true;
+  }
+
   void invalidate_graphs() noexcept override {}
   bool synchronize(std::string&) override { return true; }
 
   int32_t forward_calls() const { return forward_calls_; }
   int32_t dspark_calls() const { return dspark_calls_; }
+  int32_t solospec_calls() const { return solospec_calls_; }
+  int32_t solospec_tree_commits() const { return solospec_tree_commits_; }
+  int32_t solospec_nonchain_compactions() const { return solospec_nonchain_compactions_; }
+  int32_t solospec_carry_seen() const { return solospec_carry_seen_; }
+  int32_t solospec_max_carry_rows() const { return solospec_max_carry_rows_; }
   int32_t commit_calls() const { return commit_calls_; }
   int32_t commit_many_calls() const { return commit_many_calls_; }
   int32_t skip_d2h_calls() const { return skip_d2h_calls_; }
@@ -477,6 +558,8 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   VellumHipDeviceInfo dev_info_{};
   int32_t max_slots_{8};
   bool dspark_loaded_{true};
+  bool solospec_loaded_{false};
+  bool solospec_decoy_branch_{false};
   bool gpu_argmax_mode_{false};
   std::vector<SlotData> slots_;
   std::vector<int32_t> target_seq_;
@@ -484,6 +567,11 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   std::vector<float> last_dev_logits_;
   int32_t forward_calls_{0};
   int32_t dspark_calls_{0};
+  int32_t solospec_calls_{0};
+  int32_t solospec_tree_commits_{0};
+  int32_t solospec_nonchain_compactions_{0};
+  int32_t solospec_carry_seen_{0};
+  int32_t solospec_max_carry_rows_{0};
   int32_t commit_calls_{0};
   int32_t commit_many_calls_{0};
   int32_t skip_d2h_calls_{0};
@@ -779,6 +867,96 @@ void test_gpu_argmax_skip_d2h_and_constraint_fallback() {
   server.stop();
 }
 
+void test_solospec_tree_carry_and_tool_grammar() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
+                                static_cast<int32_t>(tok.eos_id), /*vocab_pad=*/8);
+  backend.set_dspark_enabled(false);
+  backend.set_solospec_enabled(true);
+  backend.set_solospec_decoy_branch(true);
+  VellumHipInitOptions iopts{};
+  iopts.max_slots = 4;
+  iopts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(iopts, err));
+
+  const auto id_of = [&](const std::string& s) { return find_piece_id(tok, s); };
+  // Multi-token text sequence with a mid-sequence draft override mismatch so prediction carry activates.
+  const std::vector<int32_t> text_seq{
+      id_of("<|message_model|>"),
+      id_of("<|content_text|>"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("<|end_message|>"),
+      id_of("<|content_model_end_sampling|>"),
+  };
+  std::vector<int32_t> draft_seq = text_seq;
+  draft_seq[2] = id_of("Thinking");  // Force early rejection with rejected suffix beneath cur_node so carry activates!
+  backend.set_script(text_seq, draft_seq);
+
+  VellumServerConfig cfg;
+  cfg.model_alias = "vellum-solospec";
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  cfg.enable_solospec = true;
+  cfg.solospec_block = 8;
+  cfg.solospec_verify_nodes = 8;
+  cfg.solospec_carry_top_k = 4;
+  cfg.solospec_tree_mode = true;
+  cfg.enable_tool_grammar = true;
+
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+
+  // Verify /props advertises SoloSpec mode cleanly.
+  const std::string props = server.props_json();
+  assert(props.find("\"solospec_ready\":true") != std::string::npos);
+  assert(props.find("\"solospec_block\":8") != std::string::npos);
+  assert(props.find("\"solospec_verify\":8") != std::string::npos);
+
+  // 1. Greedy SoloSpec tree verification: exact lossless output, non-chain branch compaction, and prediction carry.
+  const std::string req =
+      R"({"model":"vellum-solospec","messages":[{"role":"user","content":"Say hello twice"}],"temperature":0,"max_tokens":32,"cache_prompt":false})";
+  const auto r = server.handle_chat_json(req, "ss-tree-scope");
+  assert(!r.is_error && r.http_status == 200);
+  assert(r.body.find("Hello worldHello world") != std::string::npos);
+  assert(backend.solospec_calls() >= 2);
+  assert(backend.solospec_tree_commits() >= 2);
+  assert(backend.solospec_nonchain_compactions() >= 1);
+  assert(backend.solospec_carry_seen() >= 1);
+  assert(backend.solospec_max_carry_rows() >= 1);
+  assert(backend.dspark_calls() == 0);
+
+  // 2. SoloSpec + Inkling NativeToolGrammar required tool_choice compatibility.
+  const std::vector<int32_t> tool_seq{
+      id_of("<|message_model|>"),
+      id_of("<|content_invoke_tool_json|>"),
+      id_of("{\"name\":\""),
+      id_of("get_weather"),
+      id_of("\",\"args\":{"),
+      id_of("\"city\":\""),
+      id_of("Tokyo"),
+      id_of("\"}}"),
+      id_of("<|end_message|>"),
+      id_of("<|content_model_end_sampling|>"),
+  };
+  backend.set_script(tool_seq);
+  const std::string tool_req =
+      R"({"model":"vellum-solospec","messages":[{"role":"user","content":"Weather in Tokyo?"}],)"
+      R"("tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],)"
+      R"("tool_choice":"required","temperature":0,"max_tokens":32,"cache_prompt":false})";
+  const auto rt = server.handle_chat_json(tool_req, "ss-tool-scope");
+  assert(!rt.is_error && rt.http_status == 200);
+  assert(rt.body.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+  assert(rt.body.find("\"name\":\"get_weather\"") != std::string::npos);
+  assert(rt.body.find("Tokyo") != std::string::npos);
+
+  server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -786,6 +964,7 @@ int main() {
   test_dspark_chat_and_sse_and_cache();
   test_inkling_tool_grammar_and_concurrent_batching();
   test_gpu_argmax_skip_d2h_and_constraint_fallback();
+  test_solospec_tree_carry_and_tool_grammar();
   std::cout << "PASS annul_vellum_server_test\n";
   return 0;
 }

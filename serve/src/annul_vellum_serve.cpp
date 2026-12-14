@@ -69,6 +69,12 @@ bool parse_i64(std::string_view s, int64_t& out) {
 struct CliOptions {
   std::string model_path;
   std::string dspark_path;
+  std::string solospec_adapter_path;
+  std::string solospec_litetree_path;
+  int32_t solospec_block{16};
+  int32_t solospec_verify{12};
+  int32_t solospec_max_batch{4};
+  bool solospec_tree_mode{true};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8104};
@@ -84,6 +90,7 @@ struct CliOptions {
   bool kv_pool_set{false};
   int32_t draft_max{2};
   int32_t prefill_chunk{1024};
+  int32_t swa_ring{0};
   int32_t mixed_prefill_budget{1024};
   bool enable_graphs{true};
   bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
@@ -97,6 +104,12 @@ void print_usage(const char* argv0) {
       << "Options:\n"
       << "  --model <path>                 Path to Vellum/Inkwell/Nano GGUF\n"
       << "  --dspark <path|off>            Path to DSpark drafter GGUF (default: off)\n"
+      << "  --solospec-adapter <path>      Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
+      << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors\n"
+      << "  --solospec-block <N>           SoloSpec draft block width 2..16 (default: 16)\n"
+      << "  --solospec-verify <N>          SoloSpec verify tree/chain width 2..16 (default: 12)\n"
+      << "  --solospec-max-batch <K>       Max concurrent decode lanes using SoloSpec (default: 4)\n"
+      << "  --solospec-chain               Use linear chain verify instead of best-first tree\n"
       << "  --hsaco <path>                 Path to Catalyst HSACO (AQL) or CUBIN (CUDA) bundle\n"
       << "  --cubin <path>                 Alias for --hsaco (Catalyst-CUDA SM86 CUBIN)\n"
       << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
@@ -111,6 +124,7 @@ void print_usage(const char* argv0) {
       << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
       << "  --draft-max <N>                Max DSpark draft tokens per lane 0..3 (default: 2)\n"
       << "  --prefill-chunk <N>            Max prefill chunk rows per slot (default: 1024)\n"
+      << "  --swa-ring <N>                 SWA KV ring capacity per slot (default: 0 = auto)\n"
       << "  --mixed-prefill-budget <N>     Max piggybacked prefill rows in mixed frames (default: 1024)\n"
       << "  --no-graphs                    Disable GPU graph/ring replay\n"
       << "  --no-tool-grammar              Disable Inkling tool-call grammar enforcement (default: on)\n"
@@ -140,6 +154,43 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.dspark_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--solospec-adapter") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.solospec_adapter_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--solospec-litetree") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.solospec_litetree_path = std::string(v);
+    } else if (arg == "--solospec-block") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 2 || n > kps::keel::kVellumMaxSoloSpecBlock) {
+        err = "invalid --solospec-block: " + std::string(v);
+        return false;
+      }
+      opts.solospec_block = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-verify") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 2 || n > kps::keel::kVellumMaxDecodeRowsPerOwner) {
+        err = "invalid --solospec-verify: " + std::string(v);
+        return false;
+      }
+      opts.solospec_verify = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-max-batch") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 1 || n > 64) {
+        err = "invalid --solospec-max-batch: " + std::string(v);
+        return false;
+      }
+      opts.solospec_max_batch = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-chain") {
+      opts.solospec_tree_mode = false;
     } else if (arg == "--hsaco" || arg == "--cubin") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -232,6 +283,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_chunk = static_cast<int32_t>(n);
+    } else if (arg == "--swa-ring") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 65536 || (n > 0 && (n % 64) != 0)) {
+        err = "invalid --swa-ring (expected 0 or multiple of 64 up to 65536): " + std::string(v);
+        return false;
+      }
+      opts.swa_ring = static_cast<int32_t>(n);
     } else if (arg == "--mixed-prefill-budget") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -322,7 +382,8 @@ int main(int argc, char** argv) {
   std::unique_ptr<kps::keel::VellumHipBackend> backend =
       std::make_unique<kps::keel::VellumHipEngine>();
 
-  const bool use_dspark = !opts.dspark_path.empty() && opts.draft_max > 0;
+  const bool use_solospec = !opts.solospec_adapter_path.empty();
+  const bool use_dspark = !use_solospec && !opts.dspark_path.empty() && opts.draft_max > 0;
 
   kps::keel::VellumHipInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
@@ -337,6 +398,17 @@ int main(int argc, char** argv) {
   init_opts.enable_hip_graphs = opts.enable_graphs;
   init_opts.enable_dspark = use_dspark;
   init_opts.catalyst_hsaco_path = opts.hsaco_path;
+  if (opts.swa_ring > 0) {
+    init_opts.swa_ring_tokens = opts.swa_ring;
+  } else if (opts.prefill_chunk > 1024) {
+    // Auto-scale SWA ring to the smallest power of 2 >= 1024 + prefill_chunk so
+    // safe_prefill_chunk() does not silently clamp larger prefill chunks to 1024
+    // while keeping power-of-2 bitmask indexing in attention/KV kernels.
+    int32_t ring = 2048;
+    const int32_t need = 1024 + opts.prefill_chunk;
+    while (ring < need && ring < 32768) ring <<= 1;
+    init_opts.swa_ring_tokens = ring;
+  }
 
   if (!backend->init(init_opts, err)) {
     std::cerr << "annul_vellum_serve: backend init failed: " << err << "\n";
@@ -350,7 +422,14 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  if (use_dspark) {
+  if (use_solospec) {
+    std::cerr << "annul_vellum_serve: loading SoloSpec adapter " << opts.solospec_adapter_path << "...\n";
+    if (!backend->load_solospec(opts.solospec_adapter_path, opts.solospec_litetree_path, err)) {
+      std::cerr << "annul_vellum_serve: SoloSpec load failed: " << err << "\n";
+      backend->shutdown();
+      return 1;
+    }
+  } else if (use_dspark) {
     std::cerr << "annul_vellum_serve: loading DSpark drafter " << opts.dspark_path << "...\n";
     if (!backend->load_dspark(opts.dspark_path, err)) {
       std::cerr << "annul_vellum_serve: DSpark load failed: " << err << "\n";
@@ -378,9 +457,30 @@ int main(int argc, char** argv) {
   srv_cfg.mixed_prefill_budget = opts.mixed_prefill_budget;
   srv_cfg.draft_max = use_dspark ? opts.draft_max : 0;
   srv_cfg.enable_dspark = use_dspark;
+  srv_cfg.enable_solospec = use_solospec;
+  if (use_solospec) {
+    auto* eng = dynamic_cast<kps::keel::VellumHipEngine*>(backend.get());
+    const auto ss_cfg = eng ? eng->solospec_config() : kps::keel::solospec::SoloSpecConfig{};
+    srv_cfg.solospec_block = opts.solospec_block > 0 ? opts.solospec_block : ss_cfg.block_size;
+    srv_cfg.solospec_verify_nodes = opts.solospec_verify > 0 ? opts.solospec_verify : ss_cfg.verify_nodes;
+    srv_cfg.solospec_mask_token_id = ss_cfg.mask_token_id;
+    srv_cfg.solospec_carry_top_k = ss_cfg.carry_top_k;
+    srv_cfg.solospec_max_batch = opts.solospec_max_batch;
+    srv_cfg.solospec_tree_mode = opts.solospec_tree_mode;
+    srv_cfg.solospec_litetree = eng ? eng->solospec_litetree() : nullptr;
+  }
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
   srv_cfg.kv_quant = opts.kv_quant;
   srv_cfg.kv_pool_tokens = opts.kv_pool_tokens;
+
+  if (use_solospec) {
+    auto* eng = dynamic_cast<kps::keel::VellumHipEngine*>(backend.get());
+    std::cerr << "annul_vellum_serve: SoloSpec ready (merged="
+              << ((eng && eng->solospec_merged()) ? "on" : "off")
+              << " litetree="
+              << ((eng && eng->solospec_litetree() != nullptr) ? "on" : "off")
+              << " max_batch=" << opts.solospec_max_batch << ")\n";
+  }
 
   kps::serve::VellumServer server(*backend, tokenizer, srv_cfg);
   if (!server.start(err)) {
@@ -420,6 +520,7 @@ int main(int argc, char** argv) {
             << " kv_quant=" << kps::keel::tq_kv::kv_quant_mode_name(opts.kv_quant)
             << " kv_pool_tokens=" << opts.kv_pool_tokens
             << " dspark=" << (backend->dspark_ready() ? "on" : "off")
+            << " solospec=" << (backend->solospec_ready() ? "on" : "off")
             << " draft_max=" << srv_cfg.draft_max
             << " tool_grammar=" << (opts.enable_tool_grammar ? "on" : "off")
             << "\n";

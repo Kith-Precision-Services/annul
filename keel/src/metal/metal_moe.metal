@@ -2030,42 +2030,38 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
   const int total_cnt = tk.count;
   if (total_cnt <= 0) return;
 
-  // Exact 16,384 B (16 KiB) TG memory -> 2 concurrent WGs/core on M3 Ultra!
-  //   s_sub[64][4] (4 KiB) + sX[64][32] (4 KiB) + s_pool (8 KiB)
-  threadgroup uint4 s_sub[64][4];   // 4 KiB: 100% coalesced 64B loads (4 ibs = 128 K-elems)
-  threadgroup half  sX[64][32];     // 4 KiB
-  threadgroup uint  s_pool[2048];   // 8 KiB: sWg[64][32] + sWu[64][32], reused as sCg + sCu in epilogue!
+  // Zero-spill 4-SG (128-thread) 32x32 (32 gate + 32 up) kernel:
+  // Exact 8,192 B (8 KiB) TG memory -> 4 concurrent WGs/core on M3 Ultra!
+  // Keeping <= 8 simdgroup_float8x8 accumulators (2x2 gate + 2x2 up) eliminates
+  // Apple AGX register spills (3.3x faster than 16-acc 64x64!).
+  threadgroup uint4 s_sub[32][4];   // 2 KiB: 100% coalesced 64B loads (32 rows x 4 ibs = 128 threads!)
+  threadgroup half  sX[32][32];     // 2 KiB
+  threadgroup uint  s_pool[1024];   // 4 KiB: sWg[32][32] + sWu[32][32], reused as sCg[16][32] + sCu[16][32]!
 
-  threadgroup half*  sWg_flat = (threadgroup half*)(s_pool + 0);     // 64 x 32 half (4 KiB)
-  threadgroup half*  sWu_flat = (threadgroup half*)(s_pool + 1024);  // 64 x 32 half (4 KiB)
-  threadgroup float* sCg_flat = (threadgroup float*)(s_pool + 0);    // 16 x 64 float (4 KiB)
-  threadgroup float* sCu_flat = (threadgroup float*)(s_pool + 1024); // 16 x 64 float (4 KiB)
+  threadgroup half*  sWg_flat = (threadgroup half*)(s_pool + 0);    // 32 x 32 half (2 KiB)
+  threadgroup half*  sWu_flat = (threadgroup half*)(s_pool + 512);  // 32 x 32 half (2 KiB)
+  threadgroup float* sCg_flat = (threadgroup float*)(s_pool + 0);   // 16 x 32 float (2 KiB)
+  threadgroup float* sCu_flat = (threadgroup float*)(s_pool + 512); // 16 x 32 float (2 KiB)
 
-  const int tile_n = int(tgid.x) * 64;
+  const int tile_n = int(tgid.x) * 32;
   const int nb = a.D >> 8;
   device const uchar* exp_ptr = a.gu_soa_base + ulong(tk.expert_id) * a.gu_expert_stride;
   device const uint4* sub_slab = (device const uint4*)exp_ptr;
   device const uint* d_slab = (device const uint*)(
       exp_ptr + ulong(a.logical_inter) * ulong(nb) * kMetalIq2XxsW13SoaSubBytesPerBlk);
 
-  const int wm = int(sg >> 1u) * 16;  // 0, 16, 32, 48
-  const int wn = int(sg & 1u) * 32;   // 0 or 32
-
-  // 256 threads decode 64 gate + 64 up rows x 16 cols each = 4096 half weights/step.
-  const int is_up = int(tid >> 7u);           // 0 or 1
-  const int w_r = int((tid & 127u) >> 1u);    // 0..63
+  const int is_up = int(tid >> 6u);           // 0 or 1
+  const int w_r = int((tid & 63u) >> 1u);     // 0..31
   const int w_c = int((tid & 1u) << 4u);      // 0 or 16
   const int l0 = (w_c >> 3) & 2;              // 0 or 2
   const int gr_w = tile_n + w_r;
   const bool w_valid = (gr_w < a.logical_inter);
 
-  // Coalesced 64B superblock load mapping: 256 threads = 64 rows x 4 ibs!
-  const int sub_r  = int(tid >> 2u);          // 0..63
-  const int sub_ib = int(tid & 3u);           // 0..3 (4 contiguous uint4s = 64B cache line!)
+  const int sub_r  = int(tid >> 2u);          // 0..31
+  const int sub_ib = int(tid & 3u);           // 0..3
   const int gr_sub = tile_n + sub_r;
 
-  // All 256 threads load sX[64][32] (8 elements per thread).
-  const int x_r = int(tid >> 2u);             // 0..63
+  const int x_r = int(tid >> 2u);             // 0..31
   const int x_c = int((tid & 3u) << 3u);      // 0, 8, 16, 24
 
   device const ushort* X_bf16 = (device const ushort*)a.X_ptr;
@@ -2073,33 +2069,32 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
   device ushort* mid_bf16 = (device ushort*)a.mid_out_ptr;
   device float*  mid_f32  = (device float*)a.mid_out_ptr;
 
-  for (int m0 = 0; m0 < total_cnt; m0 += 64) {
-    const int cnt = min(64, total_cnt - m0);
+  const int my_m_band = int(sg >> 1u);
+  const int wm = my_m_band * 16;  // 0 or 16
+  const int wn = int(sg & 1u) * 16;  // 0 or 16
 
-    simdgroup_float8x8 acc_g[2][4];
-    simdgroup_float8x8 acc_u[2][4];
+  for (int m0 = 0; m0 < total_cnt; m0 += 32) {
+    const int cnt = min(32, total_cnt - m0);
+    const int x_src0 = (x_r < cnt)
+        ? ((a.x_is_bf16 != 0) ? (tk.bucket_start + m0 + x_r)
+                              : a.bucket_token[tk.bucket_start + m0 + x_r])
+        : -1;
+
+    simdgroup_float8x8 acc_g[2][2];
+    simdgroup_float8x8 acc_u[2][2];
 #pragma unroll
     for (int im = 0; im < 2; ++im) {
 #pragma unroll
-      for (int in = 0; in < 4; ++in) {
+      for (int in = 0; in < 2; ++in) {
         acc_g[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         acc_u[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
       }
-    }
-
-    int x_src_row = -1;
-    if (x_r < cnt) {
-      x_src_row = (a.x_is_bf16 != 0)
-          ? (tk.bucket_start + m0 + x_r)
-          : a.bucket_token[tk.bucket_start + m0 + x_r];
     }
 
     uint dp_reg = 0u;
     for (int k0 = 0; k0 < a.D; k0 += 32) {
       const int b = k0 >> 8;
       const int ib = (k0 >> 5) & 7;
-
-      // Coalesced 64-byte load of 4 ibs (128 K-elements) ONCE every 4 k0 steps!
       if ((ib & 3) == 0) {
         if (gr_sub < a.logical_inter) {
           const ulong rb = ulong(gr_sub) * ulong(nb) + ulong(b);
@@ -2107,48 +2102,38 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
         } else {
           s_sub[sub_r][sub_ib] = uint4(0u);
         }
-        if (ib == 0 && w_valid) {
-          dp_reg = d_slab[ulong(gr_w) * ulong(nb) + ulong(b)];
-        }
+        if (ib == 0 && w_valid) dp_reg = d_slab[ulong(gr_w) * ulong(nb) + ulong(b)];
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
 
-      // 1. Load sX[64][32] -> half.
-      if (x_src_row >= 0) {
+      if (x_src0 >= 0) {
         if (a.x_is_bf16 != 0) {
           metal_moe_bf16x8_to_f16(
-              *((device const uint4*)(X_bf16 + ulong(x_src_row) * ulong(a.D) + ulong(k0 + x_c))),
+              *((device const uint4*)(X_bf16 + ulong(x_src0) * ulong(a.D) + ulong(k0 + x_c))),
               &sX[x_r][x_c]);
         } else {
-          device const float* xp = X_f32 + ulong(x_src_row) * ulong(a.D) + ulong(k0 + x_c);
-          const float4 v0 = *((device const float4*)xp);
-          const float4 v1 = *((device const float4*)(xp + 4));
-          *((threadgroup half4*)(&sX[x_r][x_c + 0])) = half4(v0);
-          *((threadgroup half4*)(&sX[x_r][x_c + 4])) = half4(v1);
+          device const float* xp = X_f32 + ulong(x_src0) * ulong(a.D) + ulong(k0 + x_c);
+          *((threadgroup half4*)(&sX[x_r][x_c + 0])) = half4(*((device const float4*)xp));
+          *((threadgroup half4*)(&sX[x_r][x_c + 4])) = half4(*((device const float4*)(xp + 4)));
         }
       } else {
         *((threadgroup uint4*)(&sX[x_r][x_c])) = uint4(0u);
       }
 
-      // 2. Native half4 decode from TG-staged s_sub + constant half4 LUT!
       threadgroup half* w_dst = ((is_up != 0) ? sWu_flat : sWg_flat) + w_r * 32 + w_c;
       if (w_valid) {
         const uint4 sub = s_sub[w_r][ib & 3];
         const uint q4  = (is_up != 0) ? sub.z : sub.x;
         const uint aux = (is_up != 0) ? sub.w : sub.y;
-        const uint dp  = dp_reg;
-        const half d   = as_type<half>(ushort((is_up != 0) ? (dp >> 16u) : (dp & 0xffffu)));
+        const half d   = as_type<half>(ushort((is_up != 0) ? (dp_reg >> 16u) : (dp_reg & 0xffffu)));
         const half db  = d * half((0.5f + float(aux >> 28u)) * 0.25f);
-
 #pragma unroll
         for (int dl = 0; dl < 2; ++dl) {
           const uint ll  = uint(l0 + dl);
           const uint idx = (q4 >> (8u * ll)) & 0xffu;
           const uint sg8 = dev_iq2xs_sign8(aux >> (7u * ll));
-          const half4 sw0 = metal_apply_sign4_h4(kDevIq2XxsHalf4[idx][0], sg8 & 0x0fu);
-          const half4 sw1 = metal_apply_sign4_h4(kDevIq2XxsHalf4[idx][1], sg8 >> 4u);
-          *((threadgroup half4*)(w_dst + dl * 8 + 0)) = db * sw0;
-          *((threadgroup half4*)(w_dst + dl * 8 + 4)) = db * sw1;
+          *((threadgroup half4*)(w_dst + dl * 8 + 0)) = db * metal_apply_sign4_h4(kDevIq2XxsHalf4[idx][0], sg8 & 0x0fu);
+          *((threadgroup half4*)(w_dst + dl * 8 + 4)) = db * metal_apply_sign4_h4(kDevIq2XxsHalf4[idx][1], sg8 >> 4u);
         }
       } else {
         *((threadgroup uint4*)(w_dst + 0)) = uint4(0u);
@@ -2156,57 +2141,52 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      // 3. Hardware simdgroup_half8x8 -> float MMA over K=32 (65.5 TFLOP/s on M3 Ultra!).
       if (wm < cnt) {
-        const bool has_m1 = (wm + 8 < cnt);
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 8) {
-          simdgroup_half8x8 fa0, fa1;
+          simdgroup_half8x8 fa0, fa1, fg0, fg1, fu0, fu1;
           simdgroup_load(fa0, &sX[wm + 0][ks], 32, ulong2(0, 0), false);
-          if (has_m1) simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
-#pragma unroll
-          for (int in = 0; in < 4; ++in) {
-            simdgroup_half8x8 fg, fu;
-            simdgroup_load(fg, sWg_flat + (wn + in * 8) * 32 + ks, 32, ulong2(0, 0), true);
-            simdgroup_load(fu, sWu_flat + (wn + in * 8) * 32 + ks, 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc_g[0][in], fa0, fg, acc_g[0][in]);
-            simdgroup_multiply_accumulate(acc_u[0][in], fa0, fu, acc_u[0][in]);
-            if (has_m1) {
-              simdgroup_multiply_accumulate(acc_g[1][in], fa1, fg, acc_g[1][in]);
-              simdgroup_multiply_accumulate(acc_u[1][in], fa1, fu, acc_u[1][in]);
-            }
-          }
+          simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
+          simdgroup_load(fg0, sWg_flat + (wn + 0) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_load(fg1, sWg_flat + (wn + 8) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc_g[0][0], fa0, fg0, acc_g[0][0]);
+          simdgroup_multiply_accumulate(acc_g[0][1], fa0, fg1, acc_g[0][1]);
+          simdgroup_multiply_accumulate(acc_g[1][0], fa1, fg0, acc_g[1][0]);
+          simdgroup_multiply_accumulate(acc_g[1][1], fa1, fg1, acc_g[1][1]);
+          simdgroup_load(fu0, sWu_flat + (wn + 0) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_load(fu1, sWu_flat + (wn + 8) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc_u[0][0], fa0, fu0, acc_u[0][0]);
+          simdgroup_multiply_accumulate(acc_u[0][1], fa0, fu1, acc_u[0][1]);
+          simdgroup_multiply_accumulate(acc_u[1][0], fa1, fu0, acc_u[1][0]);
+          simdgroup_multiply_accumulate(acc_u[1][1], fa1, fu1, acc_u[1][1]);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 4. Staged 16x64 SiTU epilogue reusing s_pool.
-    const int my_m_band = int(sg >> 1u);
-    for (int band = 0; band < 4; ++band) {
+    for (int band = 0; band < 2; ++band) {
       if (band * 16 >= cnt) break;
       if (my_m_band == band) {
 #pragma unroll
         for (int im = 0; im < 2; ++im) {
 #pragma unroll
-          for (int in = 0; in < 4; ++in) {
-            simdgroup_store(acc_g[im][in], sCg_flat + (im * 8) * 64 + (wn + in * 8), 64, ulong2(0, 0), false);
-            simdgroup_store(acc_u[im][in], sCu_flat + (im * 8) * 64 + (wn + in * 8), 64, ulong2(0, 0), false);
+          for (int in = 0; in < 2; ++in) {
+            simdgroup_store(acc_g[im][in], sCg_flat + (im * 8) * 32 + (wn + in * 8), 32, ulong2(0, 0), false);
+            simdgroup_store(acc_u[im][in], sCu_flat + (im * 8) * 32 + (wn + in * 8), 32, ulong2(0, 0), false);
           }
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      for (int idx = int(tid); idx < 16 * 64; idx += 256) {
-        const int lr = idx >> 6;
-        const int lc = idx & 63;
+      for (int idx = int(tid); idx < 16 * 32; idx += 128) {
+        const int lr = idx >> 5;
+        const int lc = idx & 31;
         const int lm = band * 16 + lr;
         const int gn = tile_n + lc;
         if (lm < cnt && gn < a.logical_inter) {
           const float sv = situ_f32(sCg_flat[idx], sCu_flat[idx], a.situ_beta, a.situ_lb);
           if (a.out_is_bf16 != 0) {
-            mid_bf16[ulong(tk.bucket_start + m0 + lm) * ulong(a.logical_inter) + ulong(gn)] =
-                f32_to_bf16(sv);
+            mid_bf16[ulong(tk.bucket_start + m0 + lm) * ulong(a.logical_inter) + ulong(gn)] = f32_to_bf16(sv);
           } else {
             const int slot = a.bucket_slot[tk.bucket_start + m0 + lm];
             mid_f32[ulong(slot) * ulong(a.logical_inter) + ulong(gn)] = sv;
@@ -2218,7 +2198,7 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
   }
 }
 
-// Grid: (ceil(D / 64), max_tickets, 1), Block: (256, 1, 1)
+// Grid: (ceil(D / 64), max_tickets, 1), Block: (128, 1, 1)
 struct MetalMoeW2Iq2SSoaPrefillArgs {
   device const uchar*                 dn_soa_base;
   ulong                               dn_expert_stride;
@@ -2243,13 +2223,12 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
   const int total_cnt = tk.count;
   if (total_cnt <= 0) return;
 
-  // 13.5 KiB TG memory -> 2 concurrent WGs/core on M3 Ultra!
-  // s_blk[16][80]: 100% coalesced load of 16 x 320B groups (full 256-K superblock) ONCE every 8 k0 steps!
+  // Zero-spill 4-SG (128-thread) 32x64 kernel (11.5 KiB TG, 2x4 = 8 accs ONLY!):
   threadgroup uint   s_blk[16][80];  // 5,120 B
   threadgroup ushort s_d[64];        //   128 B
-  threadgroup half   sX[64][32];     // 4,096 B
+  threadgroup half   sX[32][32];     // 2,048 B
   threadgroup uint   s_pool[1024];   // 4,096 B: sW[64][32] half during K-loop, reused as sC[16][64] float in epilogue!
-  threadgroup int    s_slot[64];     //   256 B
+  threadgroup int    s_slot[32];     //   128 B
 
   threadgroup half*  sW_flat = (threadgroup half*)s_pool;
   threadgroup float* sC_flat = (threadgroup float*)s_pool;
@@ -2263,15 +2242,12 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
   device const ushort* d_slab = (device const ushort*)(
       exp_ptr + ulong(a.D) * ulong(nb_stored) * kMetalIq2SW2SoaBlk80Bytes);
 
-  const int wm = int(sg >> 1u) * 16;  // 0, 16, 32, 48
-  const int wn = int(sg & 1u) * 32;   // 0 or 32
-
-  const int w_r = int(tid >> 2u);     // 0..63
-  const int w_l = int(tid & 3u);      // 0..3
+  const int w_r = int(tid >> 1u);     // 0..63
+  const int w_h = int(tid & 1u);      // 0 -> l=0,1; 1 -> l=2,3
   const int gr = tile_n + w_r;
   const bool w_valid = (gr < a.D);
 
-  const int x_r = int(tid >> 2u);
+  const int x_r = int(tid >> 2u);     // 0..31
   const int x_c = int((tid & 3u) << 3u);
 
   device const ushort* mid_bf16 = (device const ushort*)a.mid_in_ptr;
@@ -2279,31 +2255,31 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
   device ushort* out_bf16 = (device ushort*)a.slot_out_ptr;
   device float*  out_f32  = (device float*)a.slot_out_ptr;
 
-  for (int m0 = 0; m0 < total_cnt; m0 += 64) {
-    const int cnt = min(64, total_cnt - m0);
+  const int my_m_band = int(sg >> 1u);
+  const int wm = my_m_band * 16;  // 0 or 16
+  const int wn = int(sg & 1u) * 32;  // 0 or 32
+
+  for (int m0 = 0; m0 < total_cnt; m0 += 32) {
+    const int cnt = min(32, total_cnt - m0);
     if (int(tid) < cnt) s_slot[tid] = a.bucket_slot[tk.bucket_start + m0 + int(tid)];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int x_src0 = (x_r < cnt)
+        ? ((a.x_is_bf16 != 0) ? (tk.bucket_start + m0 + x_r) : s_slot[x_r])
+        : -1;
 
     simdgroup_float8x8 acc[2][4];
 #pragma unroll
     for (int im = 0; im < 2; ++im) {
 #pragma unroll
-      for (int in = 0; in < 4; ++in) {
-        acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-      }
+      for (int in = 0; in < 4; ++in) acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
-
-    const int x_src_row = (x_r < cnt)
-        ? ((a.x_is_bf16 != 0) ? (tk.bucket_start + m0 + x_r) : s_slot[x_r])
-        : -1;
 
     for (int k0 = 0; k0 < a.logical_inter; k0 += 32) {
       const int b = k0 >> 8;
       const int ib = (k0 >> 5) & 7;
-
-      // Coalesced load of all 16 x 320B groups (1280 uints = 5 uints/thread) ONCE per 256-K superblock!
       if (ib == 0) {
-        for (int idx = int(tid); idx < 16 * 80; idx += 256) {
+        for (int idx = int(tid); idx < 16 * 80; idx += 128) {
           const int lg = idx / 80;
           const int lw = idx - lg * 80;
           const int rg = rg_base + lg;
@@ -2327,97 +2303,96 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
 
-      // 1. Load sX[64][32] -> half.
-      if (x_src_row >= 0 && k0 + x_c + 8 <= a.logical_inter) {
+      if (x_src0 >= 0 && k0 + x_c + 8 <= a.logical_inter) {
         if (a.x_is_bf16 != 0) {
           metal_moe_bf16x8_to_f16(
-              *((device const uint4*)(mid_bf16 + ulong(x_src_row) * ulong(a.logical_inter) + ulong(k0 + x_c))),
+              *((device const uint4*)(mid_bf16 + ulong(x_src0) * ulong(a.logical_inter) + ulong(k0 + x_c))),
               &sX[x_r][x_c]);
         } else {
-          device const float* xp = mid_f32 + ulong(x_src_row) * ulong(a.logical_inter) + ulong(k0 + x_c);
-          const float4 v0 = *((device const float4*)xp);
-          const float4 v1 = *((device const float4*)(xp + 4));
-          *((threadgroup half4*)(&sX[x_r][x_c + 0])) = half4(v0);
-          *((threadgroup half4*)(&sX[x_r][x_c + 4])) = half4(v1);
+          device const float* xp = mid_f32 + ulong(x_src0) * ulong(a.logical_inter) + ulong(k0 + x_c);
+          *((threadgroup half4*)(&sX[x_r][x_c + 0])) = half4(*((device const float4*)xp));
+          *((threadgroup half4*)(&sX[x_r][x_c + 4])) = half4(*((device const float4*)(xp + 4)));
         }
       } else {
         for (int j = 0; j < 8; ++j) {
           const int gk = k0 + x_c + j;
-          if (x_src_row >= 0 && gk < a.logical_inter) {
-            sX[x_r][x_c + j] = (a.x_is_bf16 != 0)
-                ? half(bf16_to_f32(mid_bf16[ulong(x_src_row) * ulong(a.logical_inter) + ulong(gk)]))
-                : half(mid_f32[ulong(x_src_row) * ulong(a.logical_inter) + ulong(gk)]);
-          } else {
-            sX[x_r][x_c + j] = half(0.0f);
-          }
+          sX[x_r][x_c + j] = (x_src0 >= 0 && gk < a.logical_inter)
+              ? ((a.x_is_bf16 != 0)
+                     ? half(bf16_to_f32(mid_bf16[ulong(x_src0) * ulong(a.logical_inter) + ulong(gk)]))
+                     : half(mid_f32[ulong(x_src0) * ulong(a.logical_inter) + ulong(gk)]))
+              : half(0.0f);
         }
       }
 
-      // 2. Native half4 decode of 8 IQ2_S weights per thread from TG-staged s_blk + constant half4 LUT!
-      const int col0 = k0 + w_l * 8;
-      threadgroup half* w_dst = sW_flat + w_r * 32 + w_l * 8;
-      if (w_valid && col0 < a.logical_inter) {
-        const int lg = w_r >> 2;
-        const int sr = w_r & 3;
-        threadgroup const ushort* blk16 = (threadgroup const ushort*)(s_blk[lg]);
-        const uint qsg  = uint(blk16[(ib * 4 + w_l) * 4 + sr]);
-        const uint meta = uint(blk16[128 + ib * 4 + sr]);
-        const half d    = as_type<half>(s_d[w_r]);
-        const uint qh   = meta & 0xffu;
-        const uint sc   = meta >> 8u;
-        const half db   = d * half((0.5f + float((w_l < 2) ? (sc & 0x0fu) : (sc >> 4u))) * 0.25f);
-        const uint idx  = (qsg & 0xffu) | ((qh << uint(8 - 2 * w_l)) & 0x300u);
-        const uint sg8  = qsg >> 8u;
-        half4 w0, w1;
-        if (use_const_cb) {
-          w0 = kDevIq2SHalf4[idx][0];
-          w1 = kDevIq2SHalf4[idx][1];
+      const int lg = w_r >> 2;
+      const int sr = w_r & 3;
+      threadgroup const ushort* blk16 = (threadgroup const ushort*)(s_blk[lg]);
+      const uint meta = w_valid ? uint(blk16[128 + ib * 4 + sr]) : 0u;
+      const half d    = w_valid ? as_type<half>(s_d[w_r]) : half(0.0f);
+      const uint qh   = meta & 0xffu;
+      const uint sc   = meta >> 8u;
+      const half db   = d * half((0.5f + float((w_h == 0) ? (sc & 0x0fu) : (sc >> 4u))) * 0.25f);
+#pragma unroll
+      for (int dl = 0; dl < 2; ++dl) {
+        const int w_l = w_h * 2 + dl;
+        const int col0 = k0 + w_l * 8;
+        threadgroup half* w_dst = sW_flat + w_r * 32 + w_l * 8;
+        if (w_valid && col0 < a.logical_inter) {
+          const uint qsg = uint(blk16[(ib * 4 + w_l) * 4 + sr]);
+          const uint idx = (qsg & 0xffu) | ((qh << uint(8 - 2 * w_l)) & 0x300u);
+          const uint sg8 = qsg >> 8u;
+          half4 w0, w1;
+          if (use_const_cb) {
+            w0 = kDevIq2SHalf4[idx][0];
+            w1 = kDevIq2SHalf4[idx][1];
+          } else {
+            metal_u64_to_h4x2(a.iq2s_cb[idx], w0, w1);
+          }
+          const half4 sw0 = db * metal_apply_sign4_h4(w0, sg8 & 0x0fu);
+          const half4 sw1 = db * metal_apply_sign4_h4(w1, sg8 >> 4u);
+          if (col0 + 8 <= a.logical_inter) {
+            *((threadgroup half4*)(w_dst + 0)) = sw0;
+            *((threadgroup half4*)(w_dst + 4)) = sw1;
+          } else {
+            w_dst[0] = (col0 + 0 < a.logical_inter) ? sw0.x : half(0.0f);
+            w_dst[1] = (col0 + 1 < a.logical_inter) ? sw0.y : half(0.0f);
+            w_dst[2] = (col0 + 2 < a.logical_inter) ? sw0.z : half(0.0f);
+            w_dst[3] = (col0 + 3 < a.logical_inter) ? sw0.w : half(0.0f);
+            w_dst[4] = (col0 + 4 < a.logical_inter) ? sw1.x : half(0.0f);
+            w_dst[5] = (col0 + 5 < a.logical_inter) ? sw1.y : half(0.0f);
+            w_dst[6] = (col0 + 6 < a.logical_inter) ? sw1.z : half(0.0f);
+            w_dst[7] = (col0 + 7 < a.logical_inter) ? sw1.w : half(0.0f);
+          }
         } else {
-          metal_u64_to_h4x2(a.iq2s_cb[idx], w0, w1);
+          *((threadgroup uint4*)w_dst) = uint4(0u);
         }
-        const half4 sw0 = db * metal_apply_sign4_h4(w0, sg8 & 0x0fu);
-        const half4 sw1 = db * metal_apply_sign4_h4(w1, sg8 >> 4u);
-        if (col0 + 8 <= a.logical_inter) {
-          *((threadgroup half4*)(w_dst + 0)) = sw0;
-          *((threadgroup half4*)(w_dst + 4)) = sw1;
-        } else {
-          w_dst[0] = (col0 + 0 < a.logical_inter) ? sw0.x : half(0.0f);
-          w_dst[1] = (col0 + 1 < a.logical_inter) ? sw0.y : half(0.0f);
-          w_dst[2] = (col0 + 2 < a.logical_inter) ? sw0.z : half(0.0f);
-          w_dst[3] = (col0 + 3 < a.logical_inter) ? sw0.w : half(0.0f);
-          w_dst[4] = (col0 + 4 < a.logical_inter) ? sw1.x : half(0.0f);
-          w_dst[5] = (col0 + 5 < a.logical_inter) ? sw1.y : half(0.0f);
-          w_dst[6] = (col0 + 6 < a.logical_inter) ? sw1.z : half(0.0f);
-          w_dst[7] = (col0 + 7 < a.logical_inter) ? sw1.w : half(0.0f);
-        }
-      } else {
-        *((threadgroup uint4*)w_dst) = uint4(0u);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      // 3. Hardware simdgroup_half8x8 -> float MMA over K=32.
       if (wm < cnt) {
-        const bool has_m1 = (wm + 8 < cnt);
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 8) {
-          simdgroup_half8x8 fa0, fa1;
+          simdgroup_half8x8 fa0, fa1, fb0, fb1, fb2, fb3;
           simdgroup_load(fa0, &sX[wm + 0][ks], 32, ulong2(0, 0), false);
-          if (has_m1) simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
-#pragma unroll
-          for (int in = 0; in < 4; ++in) {
-            simdgroup_half8x8 fb;
-            simdgroup_load(fb, sW_flat + (wn + in * 8) * 32 + ks, 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
-            if (has_m1) simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
-          }
+          simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
+          simdgroup_load(fb0, sW_flat + (wn +  0) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_load(fb1, sW_flat + (wn +  8) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_load(fb2, sW_flat + (wn + 16) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_load(fb3, sW_flat + (wn + 24) * 32 + ks, 32, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc[0][0], fa0, fb0, acc[0][0]);
+          simdgroup_multiply_accumulate(acc[0][1], fa0, fb1, acc[0][1]);
+          simdgroup_multiply_accumulate(acc[0][2], fa0, fb2, acc[0][2]);
+          simdgroup_multiply_accumulate(acc[0][3], fa0, fb3, acc[0][3]);
+          simdgroup_multiply_accumulate(acc[1][0], fa1, fb0, acc[1][0]);
+          simdgroup_multiply_accumulate(acc[1][1], fa1, fb1, acc[1][1]);
+          simdgroup_multiply_accumulate(acc[1][2], fa1, fb2, acc[1][2]);
+          simdgroup_multiply_accumulate(acc[1][3], fa1, fb3, acc[1][3]);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 4. Staged 4 x (16x64) epilogue reusing s_pool.
-    const int my_m_band = int(sg >> 1u);
-    for (int band = 0; band < 4; ++band) {
+    for (int band = 0; band < 2; ++band) {
       if (band * 16 >= cnt) break;
       if (my_m_band == band) {
 #pragma unroll
@@ -2430,7 +2405,7 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      for (int idx = int(tid); idx < 16 * 64; idx += 256) {
+      for (int idx = int(tid); idx < 16 * 64; idx += 128) {
         const int lr = idx >> 6;
         const int lc = idx & 63;
         const int lm = band * 16 + lr;
