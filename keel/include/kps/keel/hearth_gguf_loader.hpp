@@ -265,11 +265,11 @@ class HearthGgufBundle {
       const std::string p = "blk." + std::to_string(l) + ".";
 
       lw.attn_norm = req(p + "attn_norm.weight", VellumQuantFormat::F32, 1, D);
-      lw.attn_q_weight = req(p + "attn_q.weight", VellumQuantFormat::Q8_0, 2, D, Q);
+      lw.attn_q_weight = req_q8_or_f32(p + "attn_q.weight", 2, D, Q);
       lw.attn_q_bias = req(p + "attn_q.bias", VellumQuantFormat::F32, 1, Q);
-      lw.attn_k_weight = req(p + "attn_k.weight", VellumQuantFormat::Q8_0, 2, D, KV);
+      lw.attn_k_weight = req_q8_or_f32(p + "attn_k.weight", 2, D, KV);
       lw.attn_k_bias = req(p + "attn_k.bias", VellumQuantFormat::F32, 1, KV);
-      lw.attn_v_weight = req(p + "attn_v.weight", VellumQuantFormat::Q8_0, 2, D, KV);
+      lw.attn_v_weight = req_q8_or_f32(p + "attn_v.weight", 2, D, KV);
       lw.attn_v_bias = req(p + "attn_v.bias", VellumQuantFormat::F32, 1, KV);
       lw.attn_sinks = req(p + "attn_sinks.weight", VellumQuantFormat::F32, 1,
                           static_cast<uint64_t>(a.n_q_heads));

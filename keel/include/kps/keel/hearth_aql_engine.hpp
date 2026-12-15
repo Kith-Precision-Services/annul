@@ -2535,6 +2535,28 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
     };
 
+    auto dense_matvec = [&](const GgufTensorView& w, const GgufTensorView& b,
+                            const float* x, float* y, int32_t rows, int32_t N, int32_t K,
+                            bool add_to_y) {
+      const float* bf = reinterpret_cast<const float*>(b.data);
+      if (w.format == VellumQuantFormat::F32) {
+        const float* wf = reinterpret_cast<const float*>(w.data);
+        for (int32_t m = 0; m < rows; ++m) {
+          const float* xr = x + static_cast<size_t>(m) * K;
+          float* yr = y + static_cast<size_t>(m) * N;
+          for (int32_t n = 0; n < N; ++n) {
+            float acc = bf[n];
+            const float* wr = wf + static_cast<size_t>(n) * K;
+            for (int32_t k_i = 0; k_i < K; ++k_i) acc += wr[k_i] * xr[k_i];
+            if (add_to_y) yr[n] += acc;
+            else yr[n] = acc;
+          }
+        }
+      } else {
+        q8_matvec(w.data, bf, x, y, rows, N, K, add_to_y);
+      }
+    };
+
     for (size_t vi = 0; vi < visits_.size(); ++vi) {
       const auto& vis = visits_[vi];
       const int32_t l = vis.layer;
@@ -2551,18 +2573,18 @@ class HearthAqlEngine final : public HearthAqlBackend {
         host_loop_messages(ll);
         host_loop_ctrl(ll, 0, h.data(), loop_x_ctrl.data());
         rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
-        q8_matvec(lw.attn_q_weight.data, reinterpret_cast<const float*>(lw.attn_q_bias.data), hn.data(), q.data(), M, Qdim, D, false);
+        dense_matvec(lw.attn_q_weight, lw.attn_q_bias, hn.data(), q.data(), M, Qdim, D, false);
         host_loop_ctrl(ll, 1, h.data(), loop_x_ctrl.data());
         rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
-        q8_matvec(lw.attn_k_weight.data, reinterpret_cast<const float*>(lw.attn_k_bias.data), hn.data(), k.data(), M, KVdim, D, false);
+        dense_matvec(lw.attn_k_weight, lw.attn_k_bias, hn.data(), k.data(), M, KVdim, D, false);
         host_loop_ctrl(ll, 2, h.data(), loop_x_ctrl.data());
         rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
-        q8_matvec(lw.attn_v_weight.data, reinterpret_cast<const float*>(lw.attn_v_bias.data), hn.data(), v.data(), M, KVdim, D, false);
+        dense_matvec(lw.attn_v_weight, lw.attn_v_bias, hn.data(), v.data(), M, KVdim, D, false);
       } else {
         rmsnorm(h.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
-        q8_matvec(lw.attn_q_weight.data, reinterpret_cast<const float*>(lw.attn_q_bias.data), hn.data(), q.data(), M, Qdim, D, false);
-        q8_matvec(lw.attn_k_weight.data, reinterpret_cast<const float*>(lw.attn_k_bias.data), hn.data(), k.data(), M, KVdim, D, false);
-        q8_matvec(lw.attn_v_weight.data, reinterpret_cast<const float*>(lw.attn_v_bias.data), hn.data(), v.data(), M, KVdim, D, false);
+        dense_matvec(lw.attn_q_weight, lw.attn_q_bias, hn.data(), q.data(), M, Qdim, D, false);
+        dense_matvec(lw.attn_k_weight, lw.attn_k_bias, hn.data(), k.data(), M, KVdim, D, false);
+        dense_matvec(lw.attn_v_weight, lw.attn_v_bias, hn.data(), v.data(), M, KVdim, D, false);
       }
 
       // YaRN RoPE + KV scatter.
@@ -2705,23 +2727,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
 
       // O-proj + residual add (Q8_0 or F32).
-      if (lw.attn_output_weight.format == VellumQuantFormat::F32) {
-        const float* wf = reinterpret_cast<const float*>(lw.attn_output_weight.data);
-        const float* bf = reinterpret_cast<const float*>(lw.attn_output_bias.data);
-        for (int32_t m = 0; m < M; ++m) {
-          const float* xr = attn_o.data() + static_cast<size_t>(m) * Qdim;
-          float* yr = h.data() + static_cast<size_t>(m) * D;
-          for (int32_t n = 0; n < D; ++n) {
-            float acc = bf[n];
-            const float* wr = wf + static_cast<size_t>(n) * Qdim;
-            for (int32_t k_i = 0; k_i < Qdim; ++k_i) acc += wr[k_i] * xr[k_i];
-            yr[n] += acc;
-          }
-        }
-      } else {
-        q8_matvec(lw.attn_output_weight.data, reinterpret_cast<const float*>(lw.attn_output_bias.data),
-                  attn_o.data(), h.data(), M, D, Qdim, true);
-      }
+      dense_matvec(lw.attn_output_weight, lw.attn_output_bias, attn_o.data(), h.data(), M, D, Qdim, true);
 
       // Post-attention RMSNorm (with optional FFN loop controller) + Router Top-4 Softmax + MXFP4 MoE.
       if (vis.apply_ctrl) {

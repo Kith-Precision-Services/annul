@@ -216,15 +216,16 @@ void test_multishard_hearth_gguf_loader() {
   s1_tensors.push_back({"output.weight", 8, {kD, kV}, q8_dv});
   for (uint32_t l = 0; l < kLayers; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
+    const bool f32_attn = (l == 1);
     s1_tensors.push_back({p + "attn_norm.weight", 0, {kD}, kD * 4});
-    s1_tensors.push_back({p + "attn_q.weight", 8, {kD, kQ}, q8_dq});
+    s1_tensors.push_back({p + "attn_q.weight", f32_attn ? 0u : 8u, {kD, kQ}, f32_attn ? static_cast<size_t>(kD) * kQ * 4 : q8_dq});
     s1_tensors.push_back({p + "attn_q.bias", 0, {kQ}, kQ * 4});
-    s1_tensors.push_back({p + "attn_k.weight", 8, {kD, kK}, q8_dk});
+    s1_tensors.push_back({p + "attn_k.weight", f32_attn ? 0u : 8u, {kD, kK}, f32_attn ? static_cast<size_t>(kD) * kK * 4 : q8_dk});
     s1_tensors.push_back({p + "attn_k.bias", 0, {kK}, kK * 4});
-    s1_tensors.push_back({p + "attn_v.weight", 8, {kD, kK}, q8_dk});
+    s1_tensors.push_back({p + "attn_v.weight", f32_attn ? 0u : 8u, {kD, kK}, f32_attn ? static_cast<size_t>(kD) * kK * 4 : q8_dk});
     s1_tensors.push_back({p + "attn_v.bias", 0, {kK}, kK * 4});
     s1_tensors.push_back({p + "attn_sinks.weight", 0, {kH}, kH * 4});
-    s1_tensors.push_back({p + "attn_output.weight", 8, {kQ, kD}, q8_qd});
+    s1_tensors.push_back({p + "attn_output.weight", f32_attn ? 0u : 8u, {kQ, kD}, f32_attn ? static_cast<size_t>(kQ) * kD * 4 : q8_qd});
     s1_tensors.push_back({p + "attn_output.bias", 0, {kD}, kD * 4});
     s1_tensors.push_back({p + "post_attention_norm.weight", 0, {kD}, kD * 4});
     s1_tensors.push_back({p + "ffn_gate_inp.weight", 0, {kD, kE}, kD * kE * 4});
