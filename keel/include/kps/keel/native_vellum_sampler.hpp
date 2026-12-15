@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -38,6 +39,15 @@ struct VellumVerifyResult {
   bool accepted{false};
 };
 
+struct VellumDry {
+  float multiplier{0.0f};
+  float base{1.75f};
+  int32_t allowed{2};
+  int32_t last_n{-1};
+  std::vector<std::string> breakers{"\n", ":", "\"", "*"};
+  bool enabled() const { return multiplier > 0 && last_n != 0; }
+};
+
 struct VellumSamplerParams {
   float temperature{0.0f};        // <= 0.0f selects exact greedy argmax
   std::int32_t top_k{0};          // <= 0 disables top-k truncation
@@ -55,6 +65,8 @@ struct VellumSamplerParams {
   std::vector<std::uint32_t> reasoning_forced_tokens;  // e.g. {<|end_message|>} or {<|end_message|>, <|content_text|>}
   bool reasoning_single_use{true};
   bool forbid_thinking_reentry{false};  // after closing first thinking block, mask start token
+  VellumDry dry;
+  std::function<std::string(uint32_t)> piece;
 };
 
 // Cross-platform deterministic PRNG (SplitMix64 + xoshiro256**), producing
@@ -251,6 +263,11 @@ class NativeVellumSampler {
         std::isnan(params_.min_p)) {
       throw std::invalid_argument("NaN sampling parameter");
     }
+    const auto& d = params_.dry;
+    if (!std::isfinite(d.multiplier) || d.multiplier < 0 || !std::isfinite(d.base) ||
+        d.base < 1 || d.allowed < 1 || d.last_n < -1) {
+      throw std::invalid_argument("invalid DRY configuration");
+    }
     compact_.reserve(256);
   }
 
@@ -273,6 +290,7 @@ class NativeVellumSampler {
   // the generated-turn reasoning budget or tool grammar FSM.
   bool accept(std::uint32_t token_id, bool apply_constraints = true) {
     if (token_id >= vocab_size_) return false;
+    if (params_.dry.enabled()) remember(token_id);
     if (!apply_constraints) return true;
     reasoning_.accept(token_id);
     if (constraint_ && !constraint_->is_released()) {
@@ -298,6 +316,7 @@ class NativeVellumSampler {
       return id;
     }
 
+    logits = penalize_extensions(logits);
     const bool use_grammar = constraint_ && constraint_->is_active();
     const auto forbidden = reasoning_.forbidden_token();
 
@@ -340,6 +359,7 @@ class NativeVellumSampler {
     }
 
     // Build exact target distribution p in compact_ (identical to sample_logits).
+    logits = penalize_extensions(logits);
     const bool use_grammar = constraint_ && constraint_->is_active();
     const auto forbidden = reasoning_.forbidden_token();
     prepare_target_distribution(logits, use_grammar, forbidden);
@@ -416,6 +436,72 @@ class NativeVellumSampler {
   }
 
  private:
+  // Per-request postings for suffix endpoints. A breaker ends a match, not
+  // the search: repeated sentences in earlier segments still count.
+  struct DryEntry { uint32_t id; int32_t previous; int32_t start; };
+  std::vector<DryEntry> dry_history_;
+  std::unordered_map<uint64_t, int32_t> dry_last_;
+  std::string dry_tail_;
+  std::vector<float> dry_logits_;
+
+  void remember(uint32_t id) {
+    const auto& d = params_.dry;
+    const auto n = static_cast<int32_t>(dry_history_.size());
+    int32_t start = n ? dry_history_.back().start : 0;
+    if (params_.piece && !d.breakers.empty()) {
+      dry_tail_ += params_.piece(id);
+      size_t keep = 0;
+      for (const auto& b : d.breakers) {
+        if (b.empty()) continue;
+        keep = std::max(keep, b.size() - 1);
+        if (dry_tail_.find(b) != std::string::npos) {
+          start = n + 1;
+          dry_tail_.clear();
+          break;
+        }
+      }
+      if (dry_tail_.size() > keep) dry_tail_.erase(0, dry_tail_.size() - keep);
+    }
+    int32_t prev = -1;
+    if (n - start + 1 >= std::min(2, d.allowed)) {
+      uint64_t key = id;
+      if (d.allowed >= 2) key |= uint64_t(dry_history_.back().id) << 32;
+      auto& last = dry_last_[key];
+      prev = last - 1;
+      last = n + 1;
+    }
+    dry_history_.push_back({id, prev, start});
+  }
+
+  const float* penalize_extensions(const float* raw) {
+    if (dry_history_.empty()) return raw;
+    const auto& d = params_.dry;
+    const auto end = static_cast<int32_t>(dry_history_.size()) - 1;
+    const int32_t floor = d.last_n < 0 ? 0 : std::max(0, end + 1 - d.last_n);
+    const int32_t suffix = end + 1 - std::max(floor, dry_history_.back().start);
+    if (suffix < d.allowed) return raw;
+    // A longer match cannot increase the penalty once it saturates.
+    const auto cap = d.base == 1 ? d.allowed : static_cast<int32_t>(std::min<double>(
+        suffix, d.allowed + std::ceil(std::log(1e6 / d.multiplier) / std::log(double(d.base)))));
+    bool changed = false;
+    for (int32_t i = dry_history_.back().previous; i >= floor; i = dry_history_[i].previous) {
+      const auto& next = dry_history_[i + 1];
+      if (next.start > i) continue;
+      const int32_t limit = std::min(cap, i + 1 - std::max(floor, dry_history_[i].start));
+      if (limit < d.allowed) continue;
+      int32_t len = 1;
+      while (len < limit && dry_history_[i-len].id == dry_history_[end-len].id) ++len;
+      if (len < d.allowed) continue;
+      if (!changed) {
+        dry_logits_.assign(raw, raw + vocab_size_);
+        changed = true;
+      }
+      const float penalty = static_cast<float>(std::min(1e6, d.multiplier * std::pow(double(d.base), len - d.allowed)));
+      dry_logits_[next.id] = std::min(dry_logits_[next.id], raw[next.id] - penalty);
+    }
+    return changed ? dry_logits_.data() : raw;
+  }
+
   struct ResidualEntry {
     std::uint32_t token{0};
     double weight{0.0};
