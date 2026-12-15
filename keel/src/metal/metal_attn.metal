@@ -14,7 +14,7 @@
 //   - Split-KV Online Log-Sum-Exp Reduce (FP16 & FWHT-TQ) with sink, 128-dim 32-lane
 //     simd_shuffle_xor inverse FWHT, sigmoid post-attention gate, and optional BF16 output.
 //   - Tiled Causal Prefill FlashAttention (SWA FP16, Global FP16, Global TQ4, Global TQ8)
-//     using hardware simdgroup_half8x8 / simdgroup_float8x8 within <= 25 KiB threadgroup
+//     using hardware simdgroup_half8x8 / simdgroup_float8x8 within threadgroup
 //     memory (<= 32 KiB Apple Silicon limit), supporting pre-projected or inline d_rel=16
 //     relative positional bias, query sink, sigmoid gate, fused inv_fwht, and optional BF16.
 //
@@ -1574,7 +1574,7 @@ kernel void k_metal_flash_attn_decode_split_reduce_tq(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Tiled Causal Prefill FlashAttention (simdgroup_half8x8, <= 25 KiB TG Mem)
+// 4. Tiled Causal Prefill FlashAttention (simdgroup_half8x8, <= 32 KiB TG Mem)
 // ---------------------------------------------------------------------------
 
 // Args for k_metal_flash_attn_prefill_swa_f16 / k_metal_flash_attn_prefill_global_f16.
@@ -1636,7 +1636,7 @@ struct MetalFlashAttnPrefillTqArgs {
   device ushort*                 out_bf16;
 };
 
-// Zero-spill Bank-Conflict-Free 2x4 SG TG layout for BQ=32, BK=32, D=128 (23.5 KiB <= 24 KiB):
+// 2x4 SG TG layout for BQ=32, BK=32, D=128:
 //   - 8 SGs = 2 Q-bands (16 Q-rows each) x 4 D-quarters (32 D-cols each)
 //   - Each SG owns 16 Q-rows x 32 D-cols = EXACTLY 8 o_acc[2][4] -> 2x K & V register reuse!
 //   - ONE single pass over KV for all 32 Q-rows (HALF the KV loads of BQ=16)!
@@ -1645,10 +1645,12 @@ struct MetalFlashAttnPrefillTqArgs {
 //   - sSP[1024]     uint  =  4,096 B (float sS[32][32] -> in-place half sP[qi][0..31] stride=64 + exp_old at +64B)
 //   - sR[32][16]    half  =  1,024 B (pre-scaled by log2(e))
 //   - sRBW[64][16]  half  =  2,048 B (staged alongside K -> 0 extra barriers!)
-// Total = 24,064 B (23.5 KiB <= 24 KiB).
+//   - sV[32][132]   half  =  8,448 B (same physical lookup as K)
+// Total = 32,512 B (< 32 KiB).
 struct AttnPrefillSmem16x8SG {
   half  sQ[32][132];
   uint  sKV_O[2112];
+  half  sV[32][132];
   uint  sSP[1024];    // float sS[32][32]; after softmax: half sP[qi][0..31] at qi*64, float exp_old at sS[qi*32+16], uint flag at sSP[sg*128+17]
   half  sR[32][16];
   half  sRBW[64][16];
@@ -1799,11 +1801,13 @@ inline void attn_prefill_dsplit8_wmma_core(
     const int kn = min(32, k_limit - kb);
     const int d_lo = max(0, pos_min - (kb + 31));
 
-    // 1. Stage 32x128 K into sKV[32][132] (4 rows/SG) AND sRBW[64][16] (1 float4/thread!).
+    // Resolve each physical row once. Keep V independent of the K/rescale alias so its
+    // stores can complete in parallel with K and it needs no post-softmax staging fence.
     #pragma unroll
     for (int step = 0; step < 4; ++step) {
       const int ki = int(sg) + step * 8;
       half4 kh = half4(0.0h);
+      half4 vh = half4(0.0h);
       if (ki < kn) {
         const int kp = kb + ki;
         const int eff = kIsGlobal ? kp : (fast_pow2 ? (kp & swa_mask) : (kp % swa_ring_tokens));
@@ -1815,18 +1819,25 @@ inline void attn_prefill_dsplit8_wmma_core(
               (ulong(phys) * ulong(page_tokens) + ulong(within)) * ulong(n_kv_heads) + ulong(kv_h);
           if (kKvBits == 16) {
             kh = attn_load_f16_4(pool_k_u16, head_idx, d4);
+            vh = attn_load_f16_4(pool_v_u16, head_idx, d4);
           } else if (kKvBits == 8) {
             const half sc = as_type<half>(scale_k[head_idx]);
             kh = attn_unpack_tq8_4(pool_k_u8, head_idx, int(lane)) * sc;
+            vh = attn_unpack_tq8_4(pool_v_u8, head_idx, int(lane)) * as_type<half>(scale_v[head_idx]);
           } else {
             const half sc = as_type<half>(scale_k[head_idx]);
             kh = attn_unpack_tq4_4(pool_k_u8, head_idx, int(lane)) * sc;
+            vh = attn_unpack_tq4_4(pool_v_u8, head_idx, int(lane)) * as_type<half>(scale_v[head_idx]);
           }
         }
       }
       *reinterpret_cast<threadgroup half4*>(sKV + ki * 132 + d4) = kh;
+      *reinterpret_cast<threadgroup half4*>(&smem.sV[ki][d4]) = vh;
     }
-    if (rb_can_tile) {
+    // The smallest distance in this tile bounds every lane. Global attention has
+    // zero bias outside its extent; SWA can still clamp to the last bucket.
+    const bool has_bias = clamp_far_rel_bias || d_lo < rel_extent;
+    if (rb_can_tile && has_bias) {
       const int rd = int(tid >> 2u);
       const int c4 = int((tid & 3u) << 2u);
       const int eff = (rd == 63) ? (rel_extent - 1) : min(d_lo + rd, rel_extent - 1);
@@ -1867,7 +1878,7 @@ inline void attn_prefill_dsplit8_wmma_core(
       if (valid) {
         float rb = 0.0f;
         const int dist = q_pos_row[sr] - kp_lane;
-        if (rel_extent > 0 && dist >= 0 && (dist < rel_extent || clamp_far_rel_bias)) {
+        if (has_bias && rel_extent > 0 && dist >= 0 && (dist < rel_extent || clamp_far_rel_bias)) {
           const int eff = min(dist, rel_extent - 1);
           if (rel_bias_preproj != nullptr) {
             const int r_abs = row_base + wg_q + qi;
@@ -1948,39 +1959,8 @@ inline void attn_prefill_dsplit8_wmma_core(
           }
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    // 5. Stage 32x128 V into sKV[32][132] (4 rows/SG).
-    #pragma unroll
-    for (int step = 0; step < 4; ++step) {
-      const int ki = int(sg) + step * 8;
-      half4 vh = half4(0.0h);
-      if (ki < kn) {
-        const int kp = kb + ki;
-        const int eff = kIsGlobal ? kp : (fast_pow2 ? (kp & swa_mask) : (kp % swa_ring_tokens));
-        const int p_idx = fast_pow2 ? (eff >> 6) : (eff / page_tokens);
-        const int within = fast_pow2 ? (eff & 63) : (eff % page_tokens);
-        const int phys = page_table[pt_base + ulong(p_idx)];
-        if (phys >= 0) {
-          const ulong head_idx =
-              (ulong(phys) * ulong(page_tokens) + ulong(within)) * ulong(n_kv_heads) + ulong(kv_h);
-          if (kKvBits == 16) {
-            vh = attn_load_f16_4(pool_v_u16, head_idx, d4);
-          } else if (kKvBits == 8) {
-            const half sc = as_type<half>(scale_v[head_idx]);
-            vh = attn_unpack_tq8_4(pool_v_u8, head_idx, int(lane)) * sc;
-          } else {
-            const half sc = as_type<half>(scale_v[head_idx]);
-            vh = attn_unpack_tq4_4(pool_v_u8, head_idx, int(lane)) * sc;
-          }
-        }
-      }
-      *reinterpret_cast<threadgroup half4*>(sKV + ki * 132 + d4) = vh;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 6. Accumulate O += P @ V with 2x V register reuse across p0 & p1 into 8 o_acc[2][4]!
+    // 5. Accumulate O += P @ V with 2x V register reuse across p0 & p1.
     #pragma unroll
     for (int ks = 0; ks < 32; ks += 8) {
       simdgroup_half8x8 p0, p1;
@@ -1989,7 +1969,7 @@ inline void attn_prefill_dsplit8_wmma_core(
       #pragma unroll
       for (int db = 0; db < 4; ++db) {
         simdgroup_half8x8 v_mat;
-        simdgroup_load(v_mat, sKV + ks * 132 + sg_d + db * 8, 132);
+        simdgroup_load(v_mat, &smem.sV[ks][sg_d + db * 8], 132);
         simdgroup_multiply_accumulate(o_acc[0][db], p0, v_mat, o_acc[0][db]);
         simdgroup_multiply_accumulate(o_acc[1][db], p1, v_mat, o_acc[1][db]);
       }
@@ -1998,7 +1978,7 @@ inline void attn_prefill_dsplit8_wmma_core(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // 7. Epilogue in 2 halves of 16 Q-rows via sO[16][128].
+  // 6. Epilogue in 2 halves of 16 Q-rows via sO[16][128].
   for (int qh = 0; qh < 2; ++qh) {
     if (qh * 16 >= wg_rows) break;
     if (q_band == qh) {
@@ -2497,7 +2477,7 @@ kernel void k_metal_flash_attn_prefill_global_tq8(
       smem, tgid, tid, sg, lane);
 }
 
-// Zero-spill 8-SG (256-thread) 2x4 D-split prefill variants (EXACTLY 8 o_acc/SG, 23.5 KiB TG!):
+// 8-SG (256-thread) 2x4 D-split prefill variants (8 o_acc/SG):
 // Grid: (n_q_heads, ceil(span_rows / 32), 1), Block: (256, 1, 1).
 kernel void k_metal_flash_attn_prefill_dsplit8_swa_f16(
     constant MetalFlashAttnPrefillF16Args& a [[buffer(0)]],

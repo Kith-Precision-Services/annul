@@ -826,9 +826,8 @@ void test_roofline_kernels_correctness_and_bench() {
   // =========================================================================
   // 1. Prefill FlashAttention (SWA FP16 & Global TQ4) with inline rel_bias_w
   // =========================================================================
-  {
-    const int32_t H = 6, KV = 2, hd = 128, seq = 96, pt_tok = 64, swa_win = 48, swa_ring = 128;
-    const int32_t rel_extent = 64, max_pages = 4;
+  const auto check_prefill = [&](int32_t H, int32_t seq, int32_t rel_extent) {
+    const int32_t KV = 2, hd = 128, pt_tok = 64, swa_win = 48, swa_ring = 128, max_pages = 4;
     std::mt19937 rng(12345);
     std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
 
@@ -1004,6 +1003,7 @@ void test_roofline_kernels_correctness_and_bench() {
       assert(burst.submit_and_wait(err));
       float e_d8_swa = 0.0f, e_d8_tq4 = 0.0f;
       for (int32_t i = 0; i < seq * H * hd; ++i) {
+        assert(std::isfinite(gpu_swa[i]) && std::isfinite(gpu_tq4[i]));
         e_d8_swa = std::max(e_d8_swa, std::fabs(gpu_swa[i] - ref_swa[i]));
         e_d8_tq4 = std::max(e_d8_tq4, std::fabs(gpu_tq4[i] - ref_tq4[i]));
       }
@@ -1054,7 +1054,10 @@ void test_roofline_kernels_correctness_and_bench() {
     dev.free_shared(pv4_b); dev.free_shared(pk4_b);
     dev.free_shared(pv16_b); dev.free_shared(pk16_b);
     dev.free_shared(pt_b); dev.free_shared(q_b); dev.free_shared(rows_b);
-  }
+  };
+  check_prefill(6, 96, 64);
+  // GQA-6: full far tiles, clamped SWA distances, a page crossing and a partial final tile.
+  check_prefill(12, 125, 32);
 
   // =========================================================================
   // 2. Q8_0 Dense GEMV/WMMA (M=1,4,8,16,64), W_o+SConv, Unembed Softcap
