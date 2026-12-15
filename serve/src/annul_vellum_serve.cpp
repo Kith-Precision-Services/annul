@@ -95,6 +95,7 @@ struct CliOptions {
   bool enable_graphs{true};
   bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
   bool dry{false};
+  bool ink_house{false};
   int32_t device_ordinal{0};
   bool show_help{false};
 };
@@ -130,6 +131,7 @@ void print_usage(const char* argv0) {
       << "  --mixed-prefill-budget <N>     Max piggybacked prefill rows in mixed frames (default: 1024)\n"
       << "  --no-graphs                    Disable GPU graph/ring replay\n"
       << "  --dry                          DRY 0.8, allowed 4, last 2048 (request 0 disables)\n"
+      << "  --ink-house                    Default temperature 0.85 and min_p 0.05 when omitted\n"
       << "  --no-tool-grammar              Disable Inkling tool-call grammar enforcement (default: on)\n"
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
       << "  -h, --help                     Show this message\n";
@@ -309,6 +311,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.mixed_prefill_budget = static_cast<int32_t>(n);
     } else if (arg == "--no-graphs") {
       opts.enable_graphs = false;
+    } else if (arg == "--ink-house") {
+      opts.ink_house = true;
     } else if (arg == "--dry") {
       opts.dry = true;
     } else if (arg == "--no-tool-grammar") {
@@ -484,6 +488,7 @@ int main(int argc, char** argv) {
   }
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
   srv_cfg.dry_default = opts.dry ? 0.8f : 0.0f;
+  srv_cfg.ink_house = opts.ink_house;
   srv_cfg.kv_quant = opts.kv_quant;
   srv_cfg.kv_pool_tokens = opts.kv_pool_tokens;
 
