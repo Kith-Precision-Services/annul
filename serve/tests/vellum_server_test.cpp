@@ -168,6 +168,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   }
 
   void set_dspark_enabled(bool on) { dspark_loaded_ = on; }
+  void set_looped(bool on) { arch_.is_looped = on; }
   void set_solospec_enabled(bool on) { solospec_loaded_ = on; }
   void set_solospec_decoy_branch(bool on) { solospec_decoy_branch_ = on; }
   void set_gpu_argmax_mode(bool on) {
@@ -909,6 +910,45 @@ void test_gpu_argmax_skip_d2h_and_constraint_fallback() {
   server.stop();
 }
 
+void test_ink_prompt_reuse() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(tok.tokens.size(), tok.eos_id);
+  backend.set_dspark_enabled(false);
+  backend.set_looped(false);
+  VellumHipInitOptions opts{};
+  opts.max_slots = 1;
+  opts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(opts, err));
+  const std::string source = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  std::string target = source;
+  target[23] = '!';
+  std::vector<int32_t> script{find_piece_id(tok, "<|message_model|>"), find_piece_id(tok, "<|content_text|>")};
+  script.insert(script.end(), target.begin(), target.end());
+  script.push_back(find_piece_id(tok, "<|end_message|>"));
+  script.push_back(find_piece_id(tok, "<|content_model_end_sampling|>"));
+  backend.set_script(script);
+  VellumServerConfig cfg;
+  cfg.max_slots = 1;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  cfg.ink_prompt_reuse = true;
+  VellumServer server(backend,tok,cfg);
+  assert(server.start(err));
+  auto ask = [&](std::string prompt) {
+    return server.handle_chat_json("{\"messages\":[{\"role\":\"user\",\"content\":\"" + prompt +
+        "\"}],\"temperature\":0,\"max_tokens\":64,\"cache_prompt\":false}");
+  };
+  const auto hit = ask(source);
+  assert(hit.http_status == 200 && hit.body.find(target) != std::string::npos);
+  assert(hit.body.find("\"reuse_accepted\":0") == std::string::npos);
+  assert(backend.solospec_calls() == 0 && backend.solospec_tree_commits() > 0);
+  const auto next = ask("unrelated");
+  assert(next.http_status == 200 && next.body.find(target) != std::string::npos);
+  assert(next.body.find("\"reuse_proposed\":0") != std::string::npos);
+  server.stop();
+}
+
 void test_solospec_tree_carry_and_tool_grammar() {
   const auto tok = make_test_tokenizer();
   ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
@@ -1019,6 +1059,7 @@ void test_solospec_tree_carry_and_tool_grammar() {
 }  // namespace
 
 int main() {
+  test_ink_prompt_reuse();
   test_request_parsing();
   test_dspark_chat_and_sse_and_cache();
   test_inkling_tool_grammar_and_concurrent_batching();

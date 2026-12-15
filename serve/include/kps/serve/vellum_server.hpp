@@ -549,7 +549,66 @@ inline VellumChatRequest parse_vellum_completion_request(std::string_view json_b
   return req;
 }
 
+// Index only this request's immutable prompt. A collision loses a proposal,
+// never establishes a match. No generated suffix can seed its own feedback.
+class InkwellPromptIndex {
+ public:
+  static constexpr int kMatch = 8;
+  void reset(std::span<const int32_t> prompt) {
+    ends_.clear();
+    width_ = 4;
+    retry_at_ = kMatch;
+    if (prompt.size() < kMatch + 3) return;
+    size_t cap = 64;
+    while (cap < prompt.size() * 2 && cap < (1u << 18)) cap *= 2;
+    ends_.assign(cap, 0);
+    for (size_t end = kMatch; end + 3 <= prompt.size(); ++end)
+      ends_[bucket(prompt.subspan(end - kMatch, kMatch))] = static_cast<int32_t>(end);
+  }
+
+  int propose(std::span<const int32_t> prompt, std::span<const int32_t> history,
+              int remaining, kps::keel::solospec::VellumTreePlan& plan) const {
+    if (ends_.empty() || remaining < 3 || history.size() < prompt.size() + retry_at_) return 0;
+    const auto tail = history.last(kMatch);
+    const int end = ends_[bucket(tail)];
+    if (end < kMatch || static_cast<size_t>(end) >= prompt.size() ||
+        !std::equal(tail.begin(), tail.end(), prompt.begin() + (end - kMatch))) return 0;
+    const int count = std::min({width_ - 1, remaining, static_cast<int>(prompt.size()) - end});
+    if (count < 3) return 0;
+    plan = {};
+    plan.base_pos = static_cast<int32_t>(history.size()) - 1;
+    plan.n_nodes = count + 1;
+    plan.token_ids[0] = history.back();
+    plan.parent_idx[0] = -1;
+    for (int i = 1; i <= count; ++i) {
+      plan.token_ids[i] = prompt[end + i - 1];
+      plan.parent_idx[i] = i - 1;
+    }
+    return plan.rebuild_metadata() && plan.validate() ? count : 0;
+  }
+
+  void settle(int accepted, int proposed, int generated) {
+    if (accepted == proposed) {
+      width_ = std::min(width_ * 2, kps::keel::kVellumMaxDecodeRowsPerOwner);
+    } else {
+      width_ = 4;
+      retry_at_ = generated + (accepted == 0 ? kMatch : 1);
+    }
+  }
+
+ private:
+  size_t bucket(std::span<const int32_t> ids) const {
+    uint64_t h = 14695981039346656037ULL;
+    for (auto id : ids) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
+    return (h ^ (h >> 32)) & (ends_.size() - 1);
+  }
+  std::vector<int32_t> ends_;
+  int width_{4};
+  int retry_at_{kMatch};
+};
+
 struct VellumServerConfig {
+  bool ink_prompt_reuse{false};
   std::string model_alias{"vellum-v1"};
   std::string model_path{};
   std::string serve_id{"vellum-serve"};
@@ -1005,6 +1064,8 @@ class VellumServer {
     int32_t prompt_tokens_count{0};
     int32_t cached_tokens_count{0};
     int32_t completion_tokens_count{0};
+    InkwellPromptIndex prompt_index;
+    uint64_t reuse_proposed{0}, reuse_accepted{0};
     uint64_t draft_proposed{0};
     uint64_t draft_accepted{0};
     double prompt_ms{0.0};
@@ -1346,6 +1407,8 @@ class VellumServer {
     out += std::to_string(task.draft_proposed);
     out += ",\"draft_accepted\":";
     out += std::to_string(task.draft_accepted);
+    out += ",\"reuse_proposed\":" + std::to_string(task.reuse_proposed);
+    out += ",\"reuse_accepted\":" + std::to_string(task.reuse_accepted);
     out += ",";
     out += timing_buf;
     out += "}}";
@@ -1705,6 +1768,8 @@ class VellumServer {
     s.snapshot_base_pos = 0;
     s.dspark_taps_stale = false;
     s.history = s.task->prompt_tokens;
+    if (cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark)
+      s.task->prompt_index.reset(s.task->prompt_tokens);
 
     s.sampler.reset();
     s.tool_constraint = make_tool_constraint(s.task->req);
@@ -2257,6 +2322,7 @@ class VellumServer {
 
       const auto t_step0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       double dspark_ms = 0.0;
+      bool reuse_step = false;
       double snap_ms = 0.0;
       double fwd_ms = 0.0;
       double sample_ms = 0.0;
@@ -2339,7 +2405,21 @@ class VellumServer {
         // Attempt batched multi-owner speculative proposals (SoloSpec or DSpark).
         int32_t uniform_n_draft = 0;
         bool step_used_solospec = false;
-        const bool solospec_enabled = (K > 0 && cfg_.enable_solospec && backend_.solospec_ready());
+        if (K == 1 && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
+          auto& s = *decode_slots[0];
+          const int room = std::min(cfg_.max_ctx_per_slot - s.kv_len - 1,
+                                    s.max_new_tokens - s.generated_tokens - 1);
+          if (!s.sampler->reasoning_fsm().forced_token()) {
+            uniform_n_draft = s.task->prompt_index.propose(
+                s.task->prompt_tokens, s.history, room, s.step_tree);
+            if (uniform_n_draft > 0) {
+              reuse_step = step_used_solospec = true;
+              s.step_is_solospec = s.step_is_tree = true;
+            }
+          }
+        }
+        const bool solospec_enabled =
+            (!reuse_step && K > 0 && cfg_.enable_solospec && backend_.solospec_ready());
         if (solospec_enabled) {
           // Adaptive batch-width narrowing so C=1 gets full speed and C=4..16/24 stays optimal.
           int32_t target_block = cfg_.solospec_block;
@@ -2776,7 +2856,7 @@ class VellumServer {
         }
       }
       const int32_t verify_carry_k =
-          (any_step_solospec && cfg_.solospec_carry_top_k > 0)
+          (!reuse_step && any_step_solospec && cfg_.solospec_carry_top_k > 0)
               ? std::min(cfg_.solospec_carry_top_k, kps::keel::kVellumMaxSoloSpecCarryK)
               : 0;
       std::string fwd_err;
@@ -2921,7 +3001,7 @@ class VellumServer {
               }
               // Update top-K soft-embedding prediction carry from rejected suffix chain beyond cur_node.
               s.carry_state.clear();
-              if (!finished && cfg_.solospec_carry_top_k > 0) {
+              if (!reuse_step && !finished && cfg_.solospec_carry_top_k > 0) {
                 const int32_t ck = std::min(cfg_.solospec_carry_top_k, kps::keel::kVellumMaxSoloSpecCarryK);
                 int32_t walk = cur_node;
                 int32_t cpos = 0;
@@ -3058,6 +3138,11 @@ class VellumServer {
             step_acc_total += n_accepted;
           }
 
+          if (reuse_step) {
+            s.task->reuse_proposed += s.step_n_draft;
+            s.task->reuse_accepted += n_accepted;
+            s.task->prompt_index.settle(n_accepted, s.step_n_draft, s.generated_tokens);
+          }
           s.draft_proposed += static_cast<uint64_t>(s.step_n_draft);
           s.draft_accepted += static_cast<uint64_t>(n_accepted);
           total_draft_proposed_.fetch_add(static_cast<uint64_t>(s.step_n_draft), std::memory_order_relaxed);
