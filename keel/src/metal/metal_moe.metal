@@ -1320,31 +1320,40 @@ inline half4 metal_apply_sign4_h4(half4 w, uint sg4) {
   return as_type<half4>(u);
 }
 
-// Exact FP32 dot product of 8 signed E8 magnitudes (exact half4) with 2 x FP32 float4 activations.
-inline float metal_dot_h4lut_f32_signed(half4 w0, half4 w1, uint sg8, float4 x0, float4 x1) {
+// Fast native half4 FMA dot product of 8 signed E8 magnitudes (exact half4) with 2 x half4 activations.
+// Runs at 2x Apple9 FP16 ALU rate (2 vector FP16 ops vs 8 scalar FP32 FMAs + 8 half->float converts!),
+// returning FP32 sum per superblock so outer accumulation retains full FP32 dynamic range.
+inline float metal_dot_h4_h4(half4 sw0, half4 sw1, half4 x0h, half4 x1h) {
+  const half4 p = fma(sw0, x0h, sw1 * x1h);
+  return (float(p.x) + float(p.y)) + (float(p.z) + float(p.w));
+}
+
+inline float metal_dot_h4lut_h4_signed(half4 w0, half4 w1, uint sg8, half4 x0h, half4 x1h) {
   const half4 sw0 = metal_apply_sign4_h4(w0, sg8 & 0x0fu);
   const half4 sw1 = metal_apply_sign4_h4(w1, sg8 >> 4u);
-  return fma(float(sw0.x), x0.x, fma(float(sw0.y), x0.y, fma(float(sw0.z), x0.z, fma(float(sw0.w), x0.w,
-         fma(float(sw1.x), x1.x, fma(float(sw1.y), x1.y, fma(float(sw1.z), x1.z, float(sw1.w) * x1.w)))))));
+  return metal_dot_h4_h4(sw0, sw1, x0h, x1h);
+}
+
+inline float metal_dot_h4lut_f32_signed(half4 w0, half4 w1, uint sg8, float4 x0, float4 x1) {
+  return metal_dot_h4lut_h4_signed(w0, w1, sg8, half4(x0), half4(x1));
 }
 
 inline float metal_dot_h4lut_f32(half4 sw0, half4 sw1, float4 x0, float4 x1) {
-  return fma(float(sw0.x), x0.x, fma(float(sw0.y), x0.y, fma(float(sw0.z), x0.z, fma(float(sw0.w), x0.w,
-         fma(float(sw1.x), x1.x, fma(float(sw1.y), x1.y, fma(float(sw1.z), x1.z, float(sw1.w) * x1.w)))))));
+  return metal_dot_h4_h4(sw0, sw1, half4(x0), half4(x1));
 }
 
-inline void metal_moe_load_x_f4x2(
+inline void metal_moe_load_x_h4x2(
     device const float* m_row,
     int col,
     int logical_inter,
-    thread float4& x0,
-    thread float4& x1) {
+    thread half4& x0h,
+    thread half4& x1h) {
   if (col + 8 <= logical_inter) {
-    x0 = *((device const float4*)(m_row + col));
-    x1 = *((device const float4*)(m_row + col + 4));
+    x0h = half4(*((device const float4*)(m_row + col)));
+    x1h = half4(*((device const float4*)(m_row + col + 4)));
   } else {
-    x0 = float4(0.0f);
-    x1 = float4(0.0f);
+    float4 x0 = float4(0.0f);
+    float4 x1 = float4(0.0f);
     if (col < logical_inter) {
       if (col + 0 < logical_inter) x0.x = m_row[col + 0];
       if (col + 1 < logical_inter) x0.y = m_row[col + 1];
@@ -1355,6 +1364,8 @@ inline void metal_moe_load_x_f4x2(
       if (col + 6 < logical_inter) x1.z = m_row[col + 6];
       if (col + 7 < logical_inter) x1.w = m_row[col + 7];
     }
+    x0h = half4(x0);
+    x1h = half4(x1);
   }
 }
 
@@ -1410,8 +1421,8 @@ inline void metal_moe_w13_soa_chunk1(
     const uint  dp0 = d0[b];
     const uint  dp1 = d1[b];
     device const float* xb = xm + ulong(b) * 256ul;
-    const float4 x0 = *((device const float4*)xb);
-    const float4 x1 = *((device const float4*)(xb + 4));
+    const half4 x0h = half4(*((device const float4*)xb));
+    const half4 x1h = half4(*((device const float4*)(xb + 4)));
 
     const float dg0 = f16_to_f32(ushort(dp0 & 0xffffu)) * 0.25f * (0.5f + float(gu0.y >> 28u));
     const float du0 = f16_to_f32(ushort(dp0 >> 16u))    * 0.25f * (0.5f + float(gu0.w >> 28u));
@@ -1423,10 +1434,10 @@ inline void metal_moe_w13_soa_chunk1(
     const uint ig1 = (gu1.x >> sh8) & 0xffu;
     const uint iu1 = (gu1.z >> sh8) & 0xffu;
 
-    ag0 = fma(dg0, metal_dot_h4lut_f32_signed(kDevIq2XxsHalf4[ig0][0], kDevIq2XxsHalf4[ig0][1], dev_iq2xs_sign8(gu0.y >> sh7), x0, x1), ag0);
-    au0 = fma(du0, metal_dot_h4lut_f32_signed(kDevIq2XxsHalf4[iu0][0], kDevIq2XxsHalf4[iu0][1], dev_iq2xs_sign8(gu0.w >> sh7), x0, x1), au0);
-    ag1 = fma(dg1, metal_dot_h4lut_f32_signed(kDevIq2XxsHalf4[ig1][0], kDevIq2XxsHalf4[ig1][1], dev_iq2xs_sign8(gu1.y >> sh7), x0, x1), ag1);
-    au1 = fma(du1, metal_dot_h4lut_f32_signed(kDevIq2XxsHalf4[iu1][0], kDevIq2XxsHalf4[iu1][1], dev_iq2xs_sign8(gu1.w >> sh7), x0, x1), au1);
+    ag0 = fma(dg0, metal_dot_h4lut_h4_signed(kDevIq2XxsHalf4[ig0][0], kDevIq2XxsHalf4[ig0][1], dev_iq2xs_sign8(gu0.y >> sh7), x0h, x1h), ag0);
+    au0 = fma(du0, metal_dot_h4lut_h4_signed(kDevIq2XxsHalf4[iu0][0], kDevIq2XxsHalf4[iu0][1], dev_iq2xs_sign8(gu0.w >> sh7), x0h, x1h), au0);
+    ag1 = fma(dg1, metal_dot_h4lut_h4_signed(kDevIq2XxsHalf4[ig1][0], kDevIq2XxsHalf4[ig1][1], dev_iq2xs_sign8(gu1.y >> sh7), x0h, x1h), ag1);
+    au1 = fma(du1, metal_dot_h4lut_h4_signed(kDevIq2XxsHalf4[iu1][0], kDevIq2XxsHalf4[iu1][1], dev_iq2xs_sign8(gu1.w >> sh7), x0h, x1h), au1);
   }
 
   ag0 = simd_sum(ag0); au0 = simd_sum(au0);
@@ -1467,10 +1478,10 @@ inline void metal_moe_w13_soa_chunk2(
     const uint  dp1 = d1[b];
     const ulong off = ulong(b) * 256ul;
 
-    const float4 x0a = *((device const float4*)(xm0 + off));
-    const float4 x0b = *((device const float4*)(xm0 + off + 4));
-    const float4 x1a = *((device const float4*)(xm1 + off));
-    const float4 x1b = *((device const float4*)(xm1 + off + 4));
+    const half4 x0a = half4(*((device const float4*)(xm0 + off)));
+    const half4 x0b = half4(*((device const float4*)(xm0 + off + 4)));
+    const half4 x1a = half4(*((device const float4*)(xm1 + off)));
+    const half4 x1b = half4(*((device const float4*)(xm1 + off + 4)));
 
     const float dg0 = f16_to_f32(ushort(dp0 & 0xffffu)) * 0.25f * (0.5f + float(gu0.y >> 28u));
     const float du0 = f16_to_f32(ushort(dp0 >> 16u))    * 0.25f * (0.5f + float(gu0.w >> 28u));
@@ -1482,32 +1493,32 @@ inline void metal_moe_w13_soa_chunk2(
       const uint sg0 = dev_iq2xs_sign8(gu0.y >> sh7);
       const half4 wa = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][0], sg0 & 0x0fu);
       const half4 wb = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig0][1], sg0 >> 4u);
-      ag0_0 = fma(dg0, metal_dot_h4lut_f32(wa, wb, x0a, x0b), ag0_0);
-      ag0_1 = fma(dg0, metal_dot_h4lut_f32(wa, wb, x1a, x1b), ag0_1);
+      ag0_0 = fma(dg0, metal_dot_h4_h4(wa, wb, x0a, x0b), ag0_0);
+      ag0_1 = fma(dg0, metal_dot_h4_h4(wa, wb, x1a, x1b), ag0_1);
     }
     {
       const uint iu0 = (gu0.z >> sh8) & 0xffu;
       const uint su0 = dev_iq2xs_sign8(gu0.w >> sh7);
       const half4 wa = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][0], su0 & 0x0fu);
       const half4 wb = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu0][1], su0 >> 4u);
-      au0_0 = fma(du0, metal_dot_h4lut_f32(wa, wb, x0a, x0b), au0_0);
-      au0_1 = fma(du0, metal_dot_h4lut_f32(wa, wb, x1a, x1b), au0_1);
+      au0_0 = fma(du0, metal_dot_h4_h4(wa, wb, x0a, x0b), au0_0);
+      au0_1 = fma(du0, metal_dot_h4_h4(wa, wb, x1a, x1b), au0_1);
     }
     {
       const uint ig1 = (gu1.x >> sh8) & 0xffu;
       const uint sg1 = dev_iq2xs_sign8(gu1.y >> sh7);
       const half4 wa = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][0], sg1 & 0x0fu);
       const half4 wb = metal_apply_sign4_h4(kDevIq2XxsHalf4[ig1][1], sg1 >> 4u);
-      ag1_0 = fma(dg1, metal_dot_h4lut_f32(wa, wb, x0a, x0b), ag1_0);
-      ag1_1 = fma(dg1, metal_dot_h4lut_f32(wa, wb, x1a, x1b), ag1_1);
+      ag1_0 = fma(dg1, metal_dot_h4_h4(wa, wb, x0a, x0b), ag1_0);
+      ag1_1 = fma(dg1, metal_dot_h4_h4(wa, wb, x1a, x1b), ag1_1);
     }
     {
       const uint iu1 = (gu1.z >> sh8) & 0xffu;
       const uint su1 = dev_iq2xs_sign8(gu1.w >> sh7);
       const half4 wa = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][0], su1 & 0x0fu);
       const half4 wb = metal_apply_sign4_h4(kDevIq2XxsHalf4[iu1][1], su1 >> 4u);
-      au1_0 = fma(du1, metal_dot_h4lut_f32(wa, wb, x0a, x0b), au1_0);
-      au1_1 = fma(du1, metal_dot_h4lut_f32(wa, wb, x1a, x1b), au1_1);
+      au1_0 = fma(du1, metal_dot_h4_h4(wa, wb, x0a, x0b), au1_0);
+      au1_1 = fma(du1, metal_dot_h4_h4(wa, wb, x1a, x1b), au1_1);
     }
   }
 
@@ -1527,6 +1538,11 @@ inline void metal_moe_w13_soa_chunk2(
   }
 }
 
+// Zero-spill kCnt=4,8 single-pass W13 SOA decode:
+//   - Token IDs in tiny TG scratch (frees 24 live regs of x_ptr[8]+slot_reg[8]!)
+//   - Clamped padding (lim <= kCnt) handles cnt=5..8 with ONE unrolled kCnt=8 body (zero switch bloat!)
+//   - Native half4 FMA (FP16 pipe) + FP32 outer FMA (FP32 pipe) -> Apple9 dual-issue!
+//   - For kCnt==8: 2-superblock software prefetch hides DRAM latency behind 32 dots/superblock!
 template <int kCnt>
 inline void metal_moe_w13_soa_chunk_km(
     constant MetalMoeW13Iq2XxsSoaDecodeArgs& a,
@@ -1534,30 +1550,52 @@ inline void metal_moe_w13_soa_chunk_km(
     device const uint4* p1,
     device const uint*  d0,
     device const uint*  d1,
+    threadgroup int*    s_tok,
     int bucket_idx,
+    int lim,
     int r0,
     bool has1,
     int nb,
     uint lane,
     uint sh8,
     uint sh7) {
-  int slot_reg[kCnt];
-  device const float* x_ptr[kCnt];
+  if (lane < uint(kCnt)) {
+    const int idx = (int(lane) < lim) ? int(lane) : 0;
+    s_tok[lane] = a.bucket_token[bucket_idx + idx];
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ulong lane_off = ulong(lane * 8u);
+  const ulong D_u = ulong(a.D);
+
   float ag0[kCnt], au0[kCnt], ag1[kCnt], au1[kCnt];
 #pragma unroll
   for (int t = 0; t < kCnt; ++t) {
-    const int tok = a.bucket_token[bucket_idx + t];
-    slot_reg[t] = a.bucket_slot[bucket_idx + t];
-    x_ptr[t] = a.X + ulong(tok) * ulong(a.D) + ulong(lane * 8u);
     ag0[t] = 0.0f; au0[t] = 0.0f; ag1[t] = 0.0f; au1[t] = 0.0f;
   }
 
+  uint4 gu0 = (kCnt == 8 && nb > 0) ? p0[0] : uint4(0u);
+  uint4 gu1 = (kCnt == 8 && nb > 0) ? p1[0] : uint4(0u);
+  uint  dp0 = (kCnt == 8 && nb > 0) ? d0[0] : 0u;
+  uint  dp1 = (kCnt == 8 && nb > 0) ? d1[0] : 0u;
+
   for (int b = 0; b < nb; ++b) {
-    const uint4 gu0 = p0[ulong(b) * 8ul];
-    const uint4 gu1 = p1[ulong(b) * 8ul];
-    const uint  dp0 = d0[b];
-    const uint  dp1 = d1[b];
-    const ulong off = ulong(b) * 256ul;
+    uint4 next_gu0 = uint4(0u), next_gu1 = uint4(0u);
+    uint  next_dp0 = 0u, next_dp1 = 0u;
+    if (kCnt == 8) {
+      if (b + 1 < nb) {
+        next_gu0 = p0[ulong(b + 1) * 8ul];
+        next_gu1 = p1[ulong(b + 1) * 8ul];
+        next_dp0 = d0[b + 1];
+        next_dp1 = d1[b + 1];
+      }
+    } else {
+      gu0 = p0[ulong(b) * 8ul];
+      gu1 = p1[ulong(b) * 8ul];
+      dp0 = d0[b];
+      dp1 = d1[b];
+    }
+    const ulong off = ulong(b) * 256ul + lane_off;
 
     const float dg0 = f16_to_f32(ushort(dp0 & 0xffffu)) * 0.25f * (0.5f + float(gu0.y >> 28u));
     const float du0 = f16_to_f32(ushort(dp0 >> 16u))    * 0.25f * (0.5f + float(gu0.w >> 28u));
@@ -1584,26 +1622,34 @@ inline void metal_moe_w13_soa_chunk_km(
 
 #pragma unroll
     for (int t = 0; t < kCnt; ++t) {
-      device const float* xb = x_ptr[t] + off;
-      const float4 x0 = *((device const float4*)xb);
-      const float4 x1 = *((device const float4*)(xb + 4));
-      ag0[t] = fma(dg0, metal_dot_h4lut_f32(wg0_a, wg0_b, x0, x1), ag0[t]);
-      au0[t] = fma(du0, metal_dot_h4lut_f32(wu0_a, wu0_b, x0, x1), au0[t]);
-      ag1[t] = fma(dg1, metal_dot_h4lut_f32(wg1_a, wg1_b, x0, x1), ag1[t]);
-      au1[t] = fma(du1, metal_dot_h4lut_f32(wu1_a, wu1_b, x0, x1), au1[t]);
+      device const float* xb = a.X + ulong(s_tok[t]) * D_u + off;
+      const half4 x0h = half4(*((device const float4*)xb));
+      const half4 x1h = half4(*((device const float4*)(xb + 4)));
+      ag0[t] = fma(dg0, metal_dot_h4_h4(wg0_a, wg0_b, x0h, x1h), ag0[t]);
+      au0[t] = fma(du0, metal_dot_h4_h4(wu0_a, wu0_b, x0h, x1h), au0[t]);
+      ag1[t] = fma(dg1, metal_dot_h4_h4(wg1_a, wg1_b, x0h, x1h), ag1[t]);
+      au1[t] = fma(du1, metal_dot_h4_h4(wu1_a, wu1_b, x0h, x1h), au1[t]);
+    }
+
+    if (kCnt == 8) {
+      gu0 = next_gu0; gu1 = next_gu1;
+      dp0 = next_dp0; dp1 = next_dp1;
     }
   }
 
 #pragma unroll
   for (int t = 0; t < kCnt; ++t) {
-    const float g0v = simd_sum(ag0[t]);
-    const float u0v = simd_sum(au0[t]);
-    const float g1v = simd_sum(ag1[t]);
-    const float u1v = simd_sum(au1[t]);
-    if (lane == 0u) {
-      const ulong base = ulong(slot_reg[t]) * ulong(a.logical_inter) + ulong(r0);
-      a.mid_out[base] = situ_f32(g0v, u0v, a.situ_beta, a.situ_lb);
-      if (has1) a.mid_out[base + 1ul] = situ_f32(g1v, u1v, a.situ_beta, a.situ_lb);
+    if (t < lim) {
+      const float g0v = simd_sum(ag0[t]);
+      const float u0v = simd_sum(au0[t]);
+      const float g1v = simd_sum(ag1[t]);
+      const float u1v = simd_sum(au1[t]);
+      if (lane == 0u) {
+        const int slot = a.bucket_slot[bucket_idx + t];
+        const ulong base = ulong(slot) * ulong(a.logical_inter) + ulong(r0);
+        a.mid_out[base] = situ_f32(g0v, u0v, a.situ_beta, a.situ_lb);
+        if (has1) a.mid_out[base + 1ul] = situ_f32(g1v, u1v, a.situ_beta, a.situ_lb);
+      }
     }
   }
 }
@@ -1611,6 +1657,7 @@ inline void metal_moe_w13_soa_chunk_km(
 template <int kMaxCnt>
 inline void metal_moe_w13_iq2xxs_soa_decode_impl(
     constant MetalMoeW13Iq2XxsSoaDecodeArgs& a,
+    threadgroup int* s_tok,
     uint3 tgid,
     uint  lane,
     uint  sg) {
@@ -1645,21 +1692,30 @@ inline void metal_moe_w13_iq2xxs_soa_decode_impl(
     return;
   }
 
+  if (kMaxCnt == 8) {
+    for (int t = 0; t < cnt; t += 8) {
+      const int lim = min(8, cnt - t);
+      if (lim == 1) {
+        metal_moe_w13_soa_chunk1(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+      } else if (lim == 2) {
+        metal_moe_w13_soa_chunk2(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+      } else if (lim <= 4) {
+        metal_moe_w13_soa_chunk_km<4>(a, p0, p1, d0, d1, s_tok, tk.bucket_start + t, lim, r0, has1, nb, lane, sh8, sh7);
+      } else {
+        metal_moe_w13_soa_chunk_km<8>(a, p0, p1, d0, d1, s_tok, tk.bucket_start + t, lim, r0, has1, nb, lane, sh8, sh7);
+      }
+    }
+    return;
+  }
+
   for (int t = 0; t < cnt; t += 4) {
     const int lim = min(4, cnt - t);
-    switch (lim) {
-      case 1:
-        metal_moe_w13_soa_chunk1(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
-        break;
-      case 2:
-        metal_moe_w13_soa_chunk2(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
-        break;
-      case 3:
-        metal_moe_w13_soa_chunk_km<3>(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
-        break;
-      default:
-        metal_moe_w13_soa_chunk_km<4>(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
-        break;
+    if (lim == 1) {
+      metal_moe_w13_soa_chunk1(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+    } else if (lim == 2) {
+      metal_moe_w13_soa_chunk2(a, p0, p1, d0, d1, tk.bucket_start + t, r0, has1, nb, lane, sh8, sh7);
+    } else {
+      metal_moe_w13_soa_chunk_km<4>(a, p0, p1, d0, d1, s_tok, tk.bucket_start + t, lim, r0, has1, nb, lane, sh8, sh7);
     }
   }
 }
@@ -1669,7 +1725,8 @@ kernel void k_metal_moe_w13_iq2xxs_soa_decode(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, tgid, lane, sg);
+  threadgroup int s_tok_all[4][4];
+  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, s_tok_all[sg], tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc1(
@@ -1677,7 +1734,7 @@ kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc1(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w13_iq2xxs_soa_decode_impl<1>(a, tgid, lane, sg);
+  metal_moe_w13_iq2xxs_soa_decode_impl<1>(a, nullptr, tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc4(
@@ -1685,7 +1742,8 @@ kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc4(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, tgid, lane, sg);
+  threadgroup int s_tok_all[4][4];
+  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, s_tok_all[sg], tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc8(
@@ -1693,7 +1751,8 @@ kernel void k_metal_moe_w13_iq2xxs_soa_decode_mc8(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w13_iq2xxs_soa_decode_impl<4>(a, tgid, lane, sg);
+  threadgroup int s_tok_all[4][8];
+  metal_moe_w13_iq2xxs_soa_decode_impl<8>(a, s_tok_all[sg], tgid, lane, sg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1758,25 +1817,38 @@ inline void metal_moe_w2_soa_chunk1(
   device const float* m0 = a.mid_in + ulong(slot0) * ulong(a.logical_inter);
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
+  // 2-superblock software prefetch + native half4 FMA!
+  uint2 qsg4  = uint2(0u), meta4 = uint2(0u), d4 = uint2(0u);
+  if (nb_logic > 0) {
+    qsg4  = ((device const uint2*)grp_ptr)[lane];
+    meta4 = ((device const uint2*)(grp_ptr + 256))[ib];
+    d4    = d_ptr[0];
+  }
+
   for (int b = 0; b < nb_logic; ++b) {
-    device const uchar* blk = grp_ptr + ulong(b) * kMetalIq2SW2SoaGrp320Bytes;
-    const uint2 qsg4  = ((device const uint2*)blk)[lane];
-    const uint2 meta4 = ((device const uint2*)(blk + 256))[ib];
-    const uint2 d4    = d_ptr[b];
+    uint2 next_qsg4 = uint2(0u), next_meta4 = uint2(0u), next_d4 = uint2(0u);
+    if (b + 1 < nb_logic) {
+      device const uchar* nblk = grp_ptr + ulong(b + 1) * kMetalIq2SW2SoaGrp320Bytes;
+      next_qsg4  = ((device const uint2*)nblk)[lane];
+      next_meta4 = ((device const uint2*)(nblk + 256))[ib];
+      next_d4    = d_ptr[b + 1];
+    }
     const int col = (b << 8) + int(lane << 3u);
 
-    float4 x0, x1;
-    metal_moe_load_x_f4x2(m0, col, a.logical_inter, x0, x1);
+    half4 x0h, x1h;
+    metal_moe_load_x_h4x2(m0, col, a.logical_inter, x0h, x1h);
 
     half4 sw0, sw1;
     float db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu, qh_shift, hi_sc, sw0, sw1);
-    acc0 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0, x1), acc0);
+    acc0 = fma(db, metal_dot_h4_h4(sw0, sw1, x0h, x1h), acc0);
     db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, qh_shift, hi_sc, sw0, sw1);
-    acc1 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0, x1), acc1);
+    acc1 = fma(db, metal_dot_h4_h4(sw0, sw1, x0h, x1h), acc1);
     db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu, qh_shift, hi_sc, sw0, sw1);
-    acc2 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0, x1), acc2);
+    acc2 = fma(db, metal_dot_h4_h4(sw0, sw1, x0h, x1h), acc2);
     db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, qh_shift, hi_sc, sw0, sw1);
-    acc3 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0, x1), acc3);
+    acc3 = fma(db, metal_dot_h4_h4(sw0, sw1, x0h, x1h), acc3);
+
+    qsg4 = next_qsg4; meta4 = next_meta4; d4 = next_d4;
   }
 
   acc0 = simd_sum(acc0); acc1 = simd_sum(acc1);
@@ -1809,30 +1881,42 @@ inline void metal_moe_w2_soa_chunk2(
   float a0_0 = 0.0f, a1_0 = 0.0f, a2_0 = 0.0f, a3_0 = 0.0f;
   float a0_1 = 0.0f, a1_1 = 0.0f, a2_1 = 0.0f, a3_1 = 0.0f;
 
+  uint2 qsg4 = uint2(0u), meta4 = uint2(0u), d4 = uint2(0u);
+  if (nb_logic > 0) {
+    qsg4  = ((device const uint2*)grp_ptr)[lane];
+    meta4 = ((device const uint2*)(grp_ptr + 256))[ib];
+    d4    = d_ptr[0];
+  }
+
   for (int b = 0; b < nb_logic; ++b) {
-    device const uchar* blk = grp_ptr + ulong(b) * kMetalIq2SW2SoaGrp320Bytes;
-    const uint2 qsg4  = ((device const uint2*)blk)[lane];
-    const uint2 meta4 = ((device const uint2*)(blk + 256))[ib];
-    const uint2 d4    = d_ptr[b];
+    uint2 next_qsg4 = uint2(0u), next_meta4 = uint2(0u), next_d4 = uint2(0u);
+    if (b + 1 < nb_logic) {
+      device const uchar* nblk = grp_ptr + ulong(b + 1) * kMetalIq2SW2SoaGrp320Bytes;
+      next_qsg4  = ((device const uint2*)nblk)[lane];
+      next_meta4 = ((device const uint2*)(nblk + 256))[ib];
+      next_d4    = d_ptr[b + 1];
+    }
     const int col = (b << 8) + int(lane << 3u);
 
-    float4 x0a, x0b, x1a, x1b;
-    metal_moe_load_x_f4x2(m0, col, a.logical_inter, x0a, x0b);
-    metal_moe_load_x_f4x2(m1, col, a.logical_inter, x1a, x1b);
+    half4 x0a, x0b, x1a, x1b;
+    metal_moe_load_x_h4x2(m0, col, a.logical_inter, x0a, x0b);
+    metal_moe_load_x_h4x2(m1, col, a.logical_inter, x1a, x1b);
 
     half4 sw0, sw1;
     float db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x & 0xffffu, meta4.x & 0xffffu, d4.x & 0xffffu, qh_shift, hi_sc, sw0, sw1);
-    a0_0 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0a, x0b), a0_0);
-    a0_1 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x1a, x1b), a0_1);
+    a0_0 = fma(db, metal_dot_h4_h4(sw0, sw1, x0a, x0b), a0_0);
+    a0_1 = fma(db, metal_dot_h4_h4(sw0, sw1, x1a, x1b), a0_1);
     db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, qh_shift, hi_sc, sw0, sw1);
-    a1_0 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0a, x0b), a1_0);
-    a1_1 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x1a, x1b), a1_1);
+    a1_0 = fma(db, metal_dot_h4_h4(sw0, sw1, x0a, x0b), a1_0);
+    a1_1 = fma(db, metal_dot_h4_h4(sw0, sw1, x1a, x1b), a1_1);
     db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y & 0xffffu, meta4.y & 0xffffu, d4.y & 0xffffu, qh_shift, hi_sc, sw0, sw1);
-    a2_0 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0a, x0b), a2_0);
-    a2_1 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x1a, x1b), a2_1);
+    a2_0 = fma(db, metal_dot_h4_h4(sw0, sw1, x0a, x0b), a2_0);
+    a2_1 = fma(db, metal_dot_h4_h4(sw0, sw1, x1a, x1b), a2_1);
     db = metal_moe_iq2s_decode_row_fast(use_const_cb, a.iq2s_cb, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, qh_shift, hi_sc, sw0, sw1);
-    a3_0 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x0a, x0b), a3_0);
-    a3_1 = fma(db, metal_dot_h4lut_f32(sw0, sw1, x1a, x1b), a3_1);
+    a3_0 = fma(db, metal_dot_h4_h4(sw0, sw1, x0a, x0b), a3_0);
+    a3_1 = fma(db, metal_dot_h4_h4(sw0, sw1, x1a, x1b), a3_1);
+
+    qsg4 = next_qsg4; meta4 = next_meta4; d4 = next_d4;
   }
 
   a0_0 = simd_sum(a0_0); a1_0 = simd_sum(a1_0); a2_0 = simd_sum(a2_0); a3_0 = simd_sum(a3_0);
@@ -1847,34 +1931,54 @@ inline void metal_moe_w2_soa_chunk2(
   }
 }
 
+// Zero-spill kCnt=4,8 single-pass W2 SOA decode:
+//   - Slot IDs in tiny 128B TG scratch (frees 24 live regs of m_ptr[8]+slot_reg[8]!)
+//   - Clamped padding (lim <= kCnt) handles cnt=5..8 with ONE unrolled kCnt=8 body (zero switch bloat!)
+//   - Native half4 FMA (FP16 pipe) + FP32 outer FMA (FP32 pipe) + 2-superblock prefetch -> Apple9 dual-issue!
 template <int kCnt>
 inline void metal_moe_w2_soa_chunk_km(
     constant MetalMoeW2Iq2SSoaDecodeArgs& a,
     bool use_const_cb,
     device const uchar* grp_ptr,
     device const uint2* d_ptr,
+    threadgroup int*    s_slot,
     int bucket_idx,
+    int lim,
     int r0,
     int nb_logic,
     uint lane,
     uint ib,
     uint qh_shift,
     bool hi_sc) {
-  int slot_reg[kCnt];
-  device const float* m_ptr[kCnt];
+  if (lane < uint(kCnt)) {
+    const int idx = (int(lane) < lim) ? int(lane) : 0;
+    s_slot[lane] = a.bucket_slot[bucket_idx + idx];
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ulong inter_u = ulong(a.logical_inter);
+
   float acc0[kCnt], acc1[kCnt], acc2[kCnt], acc3[kCnt];
 #pragma unroll
   for (int t = 0; t < kCnt; ++t) {
-    slot_reg[t] = a.bucket_slot[bucket_idx + t];
-    m_ptr[t] = a.mid_in + ulong(slot_reg[t]) * ulong(a.logical_inter);
     acc0[t] = 0.0f; acc1[t] = 0.0f; acc2[t] = 0.0f; acc3[t] = 0.0f;
   }
 
+  uint2 qsg4 = uint2(0u), meta4 = uint2(0u), d4 = uint2(0u);
+  if (nb_logic > 0) {
+    qsg4  = ((device const uint2*)grp_ptr)[lane];
+    meta4 = ((device const uint2*)(grp_ptr + 256))[ib];
+    d4    = d_ptr[0];
+  }
+
   for (int b = 0; b < nb_logic; ++b) {
-    device const uchar* blk = grp_ptr + ulong(b) * kMetalIq2SW2SoaGrp320Bytes;
-    const uint2 qsg4  = ((device const uint2*)blk)[lane];
-    const uint2 meta4 = ((device const uint2*)(blk + 256))[ib];
-    const uint2 d4    = d_ptr[b];
+    uint2 next_qsg4 = uint2(0u), next_meta4 = uint2(0u), next_d4 = uint2(0u);
+    if (b + 1 < nb_logic) {
+      device const uchar* nblk = grp_ptr + ulong(b + 1) * kMetalIq2SW2SoaGrp320Bytes;
+      next_qsg4  = ((device const uint2*)nblk)[lane];
+      next_meta4 = ((device const uint2*)(nblk + 256))[ib];
+      next_d4    = d_ptr[b + 1];
+    }
     const int col = (b << 8) + int(lane << 3u);
 
     half4 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b;
@@ -1885,27 +1989,31 @@ inline void metal_moe_w2_soa_chunk_km(
 
 #pragma unroll
     for (int t = 0; t < kCnt; ++t) {
-      float4 x0, x1;
-      metal_moe_load_x_f4x2(m_ptr[t], col, a.logical_inter, x0, x1);
-      acc0[t] = fma(db0, metal_dot_h4lut_f32(w0a, w0b, x0, x1), acc0[t]);
-      acc1[t] = fma(db1, metal_dot_h4lut_f32(w1a, w1b, x0, x1), acc1[t]);
-      acc2[t] = fma(db2, metal_dot_h4lut_f32(w2a, w2b, x0, x1), acc2[t]);
-      acc3[t] = fma(db3, metal_dot_h4lut_f32(w3a, w3b, x0, x1), acc3[t]);
+      half4 x0h, x1h;
+      metal_moe_load_x_h4x2(a.mid_in + ulong(s_slot[t]) * inter_u, col, a.logical_inter, x0h, x1h);
+      acc0[t] = fma(db0, metal_dot_h4_h4(w0a, w0b, x0h, x1h), acc0[t]);
+      acc1[t] = fma(db1, metal_dot_h4_h4(w1a, w1b, x0h, x1h), acc1[t]);
+      acc2[t] = fma(db2, metal_dot_h4_h4(w2a, w2b, x0h, x1h), acc2[t]);
+      acc3[t] = fma(db3, metal_dot_h4_h4(w3a, w3b, x0h, x1h), acc3[t]);
     }
+
+    qsg4 = next_qsg4; meta4 = next_meta4; d4 = next_d4;
   }
 
 #pragma unroll
   for (int t = 0; t < kCnt; ++t) {
-    const float v0 = simd_sum(acc0[t]);
-    const float v1 = simd_sum(acc1[t]);
-    const float v2 = simd_sum(acc2[t]);
-    const float v3 = simd_sum(acc3[t]);
-    if (lane == 0u) {
-      const ulong base = ulong(slot_reg[t]) * ulong(a.D) + ulong(r0);
-      a.slot_out[base + 0ul] = v0;
-      if (r0 + 1 < a.D) a.slot_out[base + 1ul] = v1;
-      if (r0 + 2 < a.D) a.slot_out[base + 2ul] = v2;
-      if (r0 + 3 < a.D) a.slot_out[base + 3ul] = v3;
+    if (t < lim) {
+      const float v0 = simd_sum(acc0[t]);
+      const float v1 = simd_sum(acc1[t]);
+      const float v2 = simd_sum(acc2[t]);
+      const float v3 = simd_sum(acc3[t]);
+      if (lane == 0u) {
+        const ulong base = ulong(s_slot[t]) * ulong(a.D) + ulong(r0);
+        a.slot_out[base + 0ul] = v0;
+        if (r0 + 1 < a.D) a.slot_out[base + 1ul] = v1;
+        if (r0 + 2 < a.D) a.slot_out[base + 2ul] = v2;
+        if (r0 + 3 < a.D) a.slot_out[base + 3ul] = v3;
+      }
     }
   }
 }
@@ -1913,6 +2021,7 @@ inline void metal_moe_w2_soa_chunk_km(
 template <int kMaxCnt>
 inline void metal_moe_w2_iq2s_soa_decode_impl(
     constant MetalMoeW2Iq2SSoaDecodeArgs& a,
+    threadgroup int* s_slot,
     uint3 tgid,
     uint  lane,
     uint  sg) {
@@ -1946,21 +2055,30 @@ inline void metal_moe_w2_iq2s_soa_decode_impl(
     return;
   }
 
+  if (kMaxCnt == 8) {
+    for (int t = 0; t < cnt; t += 8) {
+      const int lim = min(8, cnt - t);
+      if (lim == 1) {
+        metal_moe_w2_soa_chunk1(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+      } else if (lim == 2) {
+        metal_moe_w2_soa_chunk2(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+      } else if (lim <= 4) {
+        metal_moe_w2_soa_chunk_km<4>(a, use_const_cb, grp_ptr, d_ptr, s_slot, tk.bucket_start + t, lim, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+      } else {
+        metal_moe_w2_soa_chunk_km<8>(a, use_const_cb, grp_ptr, d_ptr, s_slot, tk.bucket_start + t, lim, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+      }
+    }
+    return;
+  }
+
   for (int t = 0; t < cnt; t += 4) {
     const int lim = min(4, cnt - t);
-    switch (lim) {
-      case 1:
-        metal_moe_w2_soa_chunk1(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
-        break;
-      case 2:
-        metal_moe_w2_soa_chunk2(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
-        break;
-      case 3:
-        metal_moe_w2_soa_chunk_km<3>(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
-        break;
-      default:
-        metal_moe_w2_soa_chunk_km<4>(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
-        break;
+    if (lim == 1) {
+      metal_moe_w2_soa_chunk1(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+    } else if (lim == 2) {
+      metal_moe_w2_soa_chunk2(a, use_const_cb, grp_ptr, d_ptr, tk.bucket_start + t, r0, nb_logic, lane, ib, qh_shift, hi_sc);
+    } else {
+      metal_moe_w2_soa_chunk_km<4>(a, use_const_cb, grp_ptr, d_ptr, s_slot, tk.bucket_start + t, lim, r0, nb_logic, lane, ib, qh_shift, hi_sc);
     }
   }
 }
@@ -1970,7 +2088,8 @@ kernel void k_metal_moe_w2_iq2s_soa_decode(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w2_iq2s_soa_decode_impl<4>(a, tgid, lane, sg);
+  threadgroup int s_slot_all[4][4];
+  metal_moe_w2_iq2s_soa_decode_impl<4>(a, s_slot_all[sg], tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w2_iq2s_soa_decode_mc1(
@@ -1978,7 +2097,7 @@ kernel void k_metal_moe_w2_iq2s_soa_decode_mc1(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w2_iq2s_soa_decode_impl<1>(a, tgid, lane, sg);
+  metal_moe_w2_iq2s_soa_decode_impl<1>(a, nullptr, tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w2_iq2s_soa_decode_mc4(
@@ -1986,7 +2105,8 @@ kernel void k_metal_moe_w2_iq2s_soa_decode_mc4(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w2_iq2s_soa_decode_impl<4>(a, tgid, lane, sg);
+  threadgroup int s_slot_all[4][4];
+  metal_moe_w2_iq2s_soa_decode_impl<4>(a, s_slot_all[sg], tgid, lane, sg);
 }
 
 kernel void k_metal_moe_w2_iq2s_soa_decode_mc8(
@@ -1994,7 +2114,8 @@ kernel void k_metal_moe_w2_iq2s_soa_decode_mc8(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  metal_moe_w2_iq2s_soa_decode_impl<4>(a, tgid, lane, sg);
+  threadgroup int s_slot_all[4][8];
+  metal_moe_w2_iq2s_soa_decode_impl<8>(a, s_slot_all[sg], tgid, lane, sg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2031,17 +2152,16 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
   if (total_cnt <= 0) return;
 
   // Zero-spill 4-SG (128-thread) 32x32 (32 gate + 32 up) kernel:
-  // Exact 8,192 B (8 KiB) TG memory -> 4 concurrent WGs/core on M3 Ultra!
-  // Keeping <= 8 simdgroup_float8x8 accumulators (2x2 gate + 2x2 up) eliminates
-  // Apple AGX register spills (3.3x faster than 16-acc 64x64!).
-  threadgroup uint4 s_sub[32][4];   // 2 KiB: 100% coalesced 64B loads (32 rows x 4 ibs = 128 threads!)
-  threadgroup half  sX[32][32];     // 2 KiB
-  threadgroup uint  s_pool[1024];   // 4 KiB: sWg[32][32] + sWu[32][32], reused as sCg[16][32] + sCu[16][32]!
+  // Exact 8,960 B (8.75 KiB <= 10.6 KiB -> 3 WGs/core!) with bank-conflict-free +4 half padding!
+  // Keeping <= 8 simdgroup_float8x8 accumulators (2x2 gate + 2x2 up) eliminates Apple AGX register spills.
+  threadgroup uint4 s_sub[32][4];   // 2,048 B: 100% coalesced 64B loads (32 rows x 4 ibs = 128 threads!)
+  threadgroup half  sX[32][36];     // 2,304 B (+4 half pad -> zero TG bank conflicts!)
+  threadgroup uint  s_pool[1152];   // 4,608 B: sWg[32][36] + sWu[32][36], reused as sCg[16][32] + sCu[16][32]!
 
-  threadgroup half*  sWg_flat = (threadgroup half*)(s_pool + 0);    // 32 x 32 half (2 KiB)
-  threadgroup half*  sWu_flat = (threadgroup half*)(s_pool + 512);  // 32 x 32 half (2 KiB)
-  threadgroup float* sCg_flat = (threadgroup float*)(s_pool + 0);   // 16 x 32 float (2 KiB)
-  threadgroup float* sCu_flat = (threadgroup float*)(s_pool + 512); // 16 x 32 float (2 KiB)
+  threadgroup half*  sWg_flat = (threadgroup half*)(s_pool + 0);    // 32 x 36 half (2,304 B)
+  threadgroup half*  sWu_flat = (threadgroup half*)(s_pool + 576);  // 32 x 36 half (2,304 B)
+  threadgroup float* sCg_flat = (threadgroup float*)(s_pool + 0);   // 16 x 32 float (2,048 B)
+  threadgroup float* sCu_flat = (threadgroup float*)(s_pool + 512); // 16 x 32 float (2,048 B)
 
   const int tile_n = int(tgid.x) * 32;
   const int nb = a.D >> 8;
@@ -2117,10 +2237,11 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
           *((threadgroup half4*)(&sX[x_r][x_c + 4])) = half4(*((device const float4*)(xp + 4)));
         }
       } else {
-        *((threadgroup uint4*)(&sX[x_r][x_c])) = uint4(0u);
+        *((threadgroup half4*)(&sX[x_r][x_c + 0])) = half4(0.0h);
+        *((threadgroup half4*)(&sX[x_r][x_c + 4])) = half4(0.0h);
       }
 
-      threadgroup half* w_dst = ((is_up != 0) ? sWu_flat : sWg_flat) + w_r * 32 + w_c;
+      threadgroup half* w_dst = ((is_up != 0) ? sWu_flat : sWg_flat) + w_r * 36 + w_c;
       if (w_valid) {
         const uint4 sub = s_sub[w_r][ib & 3];
         const uint q4  = (is_up != 0) ? sub.z : sub.x;
@@ -2136,29 +2257,31 @@ kernel void k_metal_moe_w13_iq2xxs_soa_prefill(
           *((threadgroup half4*)(w_dst + dl * 8 + 4)) = db * metal_apply_sign4_h4(kDevIq2XxsHalf4[idx][1], sg8 >> 4u);
         }
       } else {
-        *((threadgroup uint4*)(w_dst + 0)) = uint4(0u);
-        *((threadgroup uint4*)(w_dst + 8)) = uint4(0u);
+        *((threadgroup half4*)(w_dst +  0)) = half4(0.0h);
+        *((threadgroup half4*)(w_dst +  4)) = half4(0.0h);
+        *((threadgroup half4*)(w_dst +  8)) = half4(0.0h);
+        *((threadgroup half4*)(w_dst + 12)) = half4(0.0h);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (wm < cnt) {
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 8) {
-          simdgroup_half8x8 fa0, fa1, fg0, fg1, fu0, fu1;
-          simdgroup_load(fa0, &sX[wm + 0][ks], 32, ulong2(0, 0), false);
-          simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
-          simdgroup_load(fg0, sWg_flat + (wn + 0) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_load(fg1, sWg_flat + (wn + 8) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(acc_g[0][0], fa0, fg0, acc_g[0][0]);
-          simdgroup_multiply_accumulate(acc_g[0][1], fa0, fg1, acc_g[0][1]);
-          simdgroup_multiply_accumulate(acc_g[1][0], fa1, fg0, acc_g[1][0]);
-          simdgroup_multiply_accumulate(acc_g[1][1], fa1, fg1, acc_g[1][1]);
-          simdgroup_load(fu0, sWu_flat + (wn + 0) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_load(fu1, sWu_flat + (wn + 8) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(acc_u[0][0], fa0, fu0, acc_u[0][0]);
-          simdgroup_multiply_accumulate(acc_u[0][1], fa0, fu1, acc_u[0][1]);
-          simdgroup_multiply_accumulate(acc_u[1][0], fa1, fu0, acc_u[1][0]);
-          simdgroup_multiply_accumulate(acc_u[1][1], fa1, fu1, acc_u[1][1]);
+          simdgroup_half8x8 fa0, fa1, fw;
+          simdgroup_load(fa0, &sX[wm + 0][ks], 36, ulong2(0, 0), false);
+          simdgroup_load(fa1, &sX[wm + 8][ks], 36, ulong2(0, 0), false);
+          simdgroup_load(fw, sWg_flat + (wn + 0) * 36 + ks, 36, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc_g[0][0], fa0, fw, acc_g[0][0]);
+          simdgroup_multiply_accumulate(acc_g[1][0], fa1, fw, acc_g[1][0]);
+          simdgroup_load(fw, sWg_flat + (wn + 8) * 36 + ks, 36, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc_g[0][1], fa0, fw, acc_g[0][1]);
+          simdgroup_multiply_accumulate(acc_g[1][1], fa1, fw, acc_g[1][1]);
+          simdgroup_load(fw, sWu_flat + (wn + 0) * 36 + ks, 36, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc_u[0][0], fa0, fw, acc_u[0][0]);
+          simdgroup_multiply_accumulate(acc_u[1][0], fa1, fw, acc_u[1][0]);
+          simdgroup_load(fw, sWu_flat + (wn + 8) * 36 + ks, 36, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc_u[0][1], fa0, fw, acc_u[0][1]);
+          simdgroup_multiply_accumulate(acc_u[1][1], fa1, fw, acc_u[1][1]);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2223,11 +2346,12 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
   const int total_cnt = tk.count;
   if (total_cnt <= 0) return;
 
-  // Zero-spill 4-SG (128-thread) 32x64 kernel (11.5 KiB TG, 2x4 = 8 accs ONLY!):
+  // Zero-spill 4-SG (128-thread) 32x64 kernel (12.0 KiB <= 16 KiB -> 2 WGs/core!, 2x4 = 8 accs ONLY!):
+  // Bank-conflict-free +4 half padding on sX[32][36] and sW[64][36]!
   threadgroup uint   s_blk[16][80];  // 5,120 B
   threadgroup ushort s_d[64];        //   128 B
-  threadgroup half   sX[32][32];     // 2,048 B
-  threadgroup uint   s_pool[1024];   // 4,096 B: sW[64][32] half during K-loop, reused as sC[16][64] float in epilogue!
+  threadgroup half   sX[32][36];     // 2,304 B (+4 half pad!)
+  threadgroup uint   s_pool[1152];   // 4,608 B: sW[64][36] half during K-loop, reused as sC[16][64] float in epilogue!
   threadgroup int    s_slot[32];     //   128 B
 
   threadgroup half*  sW_flat = (threadgroup half*)s_pool;
@@ -2336,7 +2460,7 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
       for (int dl = 0; dl < 2; ++dl) {
         const int w_l = w_h * 2 + dl;
         const int col0 = k0 + w_l * 8;
-        threadgroup half* w_dst = sW_flat + w_r * 32 + w_l * 8;
+        threadgroup half* w_dst = sW_flat + w_r * 36 + w_l * 8;
         if (w_valid && col0 < a.logical_inter) {
           const uint qsg = uint(blk16[(ib * 4 + w_l) * 4 + sr]);
           const uint idx = (qsg & 0xffu) | ((qh << uint(8 - 2 * w_l)) & 0x300u);
@@ -2364,7 +2488,8 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
             w_dst[7] = (col0 + 7 < a.logical_inter) ? sw1.w : half(0.0f);
           }
         } else {
-          *((threadgroup uint4*)w_dst) = uint4(0u);
+          *((threadgroup half4*)(w_dst + 0)) = half4(0.0h);
+          *((threadgroup half4*)(w_dst + 4)) = half4(0.0h);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2372,21 +2497,16 @@ kernel void k_metal_moe_w2_iq2s_soa_prefill(
       if (wm < cnt) {
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 8) {
-          simdgroup_half8x8 fa0, fa1, fb0, fb1, fb2, fb3;
-          simdgroup_load(fa0, &sX[wm + 0][ks], 32, ulong2(0, 0), false);
-          simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
-          simdgroup_load(fb0, sW_flat + (wn +  0) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_load(fb1, sW_flat + (wn +  8) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_load(fb2, sW_flat + (wn + 16) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_load(fb3, sW_flat + (wn + 24) * 32 + ks, 32, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(acc[0][0], fa0, fb0, acc[0][0]);
-          simdgroup_multiply_accumulate(acc[0][1], fa0, fb1, acc[0][1]);
-          simdgroup_multiply_accumulate(acc[0][2], fa0, fb2, acc[0][2]);
-          simdgroup_multiply_accumulate(acc[0][3], fa0, fb3, acc[0][3]);
-          simdgroup_multiply_accumulate(acc[1][0], fa1, fb0, acc[1][0]);
-          simdgroup_multiply_accumulate(acc[1][1], fa1, fb1, acc[1][1]);
-          simdgroup_multiply_accumulate(acc[1][2], fa1, fb2, acc[1][2]);
-          simdgroup_multiply_accumulate(acc[1][3], fa1, fb3, acc[1][3]);
+          simdgroup_half8x8 fa0, fa1;
+          simdgroup_load(fa0, &sX[wm + 0][ks], 36, ulong2(0, 0), false);
+          simdgroup_load(fa1, &sX[wm + 8][ks], 36, ulong2(0, 0), false);
+#pragma unroll
+          for (int in = 0; in < 4; ++in) {
+            simdgroup_half8x8 fb;
+            simdgroup_load(fb, sW_flat + (wn + in * 8) * 36 + ks, 36, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
+            simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
+          }
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -71,10 +71,10 @@ struct CliOptions {
   std::string dspark_path;
   std::string solospec_adapter_path;
   std::string solospec_litetree_path;
-  int32_t solospec_block{16};
-  int32_t solospec_verify{12};
-  int32_t solospec_max_batch{4};
-  bool solospec_tree_mode{true};
+  int32_t solospec_block{0};
+  int32_t solospec_verify{0};
+  int32_t solospec_max_batch{16};
+  int32_t solospec_tree_override{-1};  // -1 = auto (tree if litetree or N<=8, else chain), 0 = chain, 1 = tree
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8104};
@@ -106,10 +106,11 @@ void print_usage(const char* argv0) {
       << "  --dspark <path|off>            Path to DSpark drafter GGUF (default: off)\n"
       << "  --solospec-adapter <path>      Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
       << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors\n"
-      << "  --solospec-block <N>           SoloSpec draft block width 2..16 (default: 16)\n"
-      << "  --solospec-verify <N>          SoloSpec verify tree/chain width 2..16 (default: 12)\n"
-      << "  --solospec-max-batch <K>       Max concurrent decode lanes using SoloSpec (default: 4)\n"
-      << "  --solospec-chain               Use linear chain verify instead of best-first tree\n"
+      << "  --solospec-block <N>           SoloSpec draft block width 2..16 (default: 0 = adapter config)\n"
+      << "  --solospec-verify <N>          SoloSpec verify tree/chain width 2..16 (default: 0 = adapter config)\n"
+      << "  --solospec-max-batch <K>       Max concurrent decode lanes using SoloSpec (default: 16)\n"
+      << "  --solospec-chain               Force linear chain verify\n"
+      << "  --solospec-tree                Force best-first tree verify\n"
       << "  --hsaco <path>                 Path to Catalyst HSACO (AQL) or CUBIN (CUDA) bundle\n"
       << "  --cubin <path>                 Alias for --hsaco (Catalyst-CUDA SM86 CUBIN)\n"
       << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
@@ -190,7 +191,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
       opts.solospec_max_batch = static_cast<int32_t>(n);
     } else if (arg == "--solospec-chain") {
-      opts.solospec_tree_mode = false;
+      opts.solospec_tree_override = 0;
+    } else if (arg == "--solospec-tree") {
+      opts.solospec_tree_override = 1;
     } else if (arg == "--hsaco" || arg == "--cubin") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -466,8 +469,14 @@ int main(int argc, char** argv) {
     srv_cfg.solospec_mask_token_id = ss_cfg.mask_token_id;
     srv_cfg.solospec_carry_top_k = ss_cfg.carry_top_k;
     srv_cfg.solospec_max_batch = opts.solospec_max_batch;
-    srv_cfg.solospec_tree_mode = opts.solospec_tree_mode;
     srv_cfg.solospec_litetree = eng ? eng->solospec_litetree() : nullptr;
+    if (opts.solospec_tree_override >= 0) {
+      srv_cfg.solospec_tree_mode = (opts.solospec_tree_override != 0);
+    } else {
+      // Without a LiteTree head, narrow trees (N<=8) benefit from branching while wide blocks
+      // (N>8) avoid shallow marginal splits by using linear chain verification.
+      srv_cfg.solospec_tree_mode = (srv_cfg.solospec_litetree != nullptr) || (srv_cfg.solospec_verify_nodes <= 8);
+    }
   }
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
   srv_cfg.kv_quant = opts.kv_quant;
@@ -479,6 +488,10 @@ int main(int argc, char** argv) {
               << ((eng && eng->solospec_merged()) ? "on" : "off")
               << " litetree="
               << ((eng && eng->solospec_litetree() != nullptr) ? "on" : "off")
+              << " mode=" << (srv_cfg.solospec_tree_mode ? "tree" : "chain")
+              << " B=" << srv_cfg.solospec_block
+              << " N=" << srv_cfg.solospec_verify_nodes
+              << " carry_k=" << srv_cfg.solospec_carry_top_k
               << " max_batch=" << opts.solospec_max_batch << ")\n";
   }
 

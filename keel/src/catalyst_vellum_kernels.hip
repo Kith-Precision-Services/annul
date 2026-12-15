@@ -649,5 +649,35 @@ template __global__ void k_flash_attn_solospec_split_part_wave32<8>(
     const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
     const float*, const float*, const float*, float*, float*, float*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_gqa_split_part_wave32<16, 3>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_gqa_split_part_wave32<4, 3>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_gqa_split_part_wave32<8, 3>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_gqa_split_part_wave32<16, 6>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_gqa_split_part_wave32<4, 6>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_solospec_gqa_split_part_wave32<8, 6>(
+    const SoloSpecAttnRowDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 
 }  // namespace kps::keel::hip_attn

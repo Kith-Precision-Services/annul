@@ -593,11 +593,40 @@ inline bool parse_solospec_config_json(
   if (!read_i32("carry_top_k", out.carry_top_k)) return false;
   if (!read_i32("draft_shared_experts", out.draft_shared_experts)) return false;
   if (!read_f32("draft_shared_eta", out.draft_shared_eta)) return false;
+  // Support nested Incubator schema: moe: { top_ke, renorm_eta }.
+  if (const auto* moe_obj = root.find("moe")) {
+    if (moe_obj->is_object()) {
+      if (root.find("draft_shared_experts") == nullptr) {
+        if (const auto* tk = moe_obj->find("top_ke")) {
+          if (tk->is_null()) {
+            out.draft_shared_experts = 0;
+          } else if (const auto iv = tk->as_i64()) {
+            out.draft_shared_experts = static_cast<int32_t>(*iv);
+          } else {
+            err = "invalid integer for solospec_config key 'moe.top_ke'";
+            return false;
+          }
+        }
+      }
+      if (root.find("draft_shared_eta") == nullptr) {
+        if (const auto* eta = moe_obj->find("renorm_eta")) {
+          if (const auto dv = eta->as_double(); dv && std::isfinite(*dv)) {
+            out.draft_shared_eta = static_cast<float>(*dv);
+          } else {
+            err = "invalid float for solospec_config key 'moe.renorm_eta'";
+            return false;
+          }
+        }
+      }
+    }
+  }
   if (!read_bool("draft_single_loop", out.draft_single_loop)) return false;
   if (!read_i32("litetree_top_k", out.litetree_top_k)) return false;
   if (!read_f32("hedge_weight", out.hedge_weight)) return false;
 
-  if (const auto* bm = root.find("bidir_rel_bias_mode")) {
+  const auto* bm = root.find("bidir_rel_bias_mode");
+  if (!bm) bm = root.find("rel_bias_neg_mode");
+  if (bm) {
     if (const auto s = bm->as_string()) {
       if (*s == "zero" || *s == "Zero" || *s == "ZERO") {
         out.bidir_rel_bias_mode = BidirRelBiasMode::Zero;
@@ -1326,7 +1355,8 @@ inline std::optional<ParsedLoraTensorName> parse_lora_tensor_name(std::string_vi
       proj = LoraTargetProj::V;
     } else if (tok == "attn_output" || tok == "o_proj" || tok == "wo_ud") {
       proj = LoraTargetProj::O;
-    } else if (tok == "attn_rel" || tok == "r_proj" || tok == "rel_proj" || tok == "wr_du") {
+    } else if (tok == "attn_rel" || tok == "r_proj" || tok == "rel_proj" || tok == "wr_du" ||
+               tok == "relative_position_bias") {
       proj = LoraTargetProj::Rel;
     } else if (tok == "attn_gate" || tok == "gate_attn" || tok == "gate_proj") {
       proj = LoraTargetProj::Gate;
@@ -1626,12 +1656,26 @@ struct SoloSpecAdapter {
     }
     if (const auto ke = doc.kv_u64("solospec.draft_shared_experts")) {
       config.draft_shared_experts = static_cast<int32_t>(*ke);
+    } else if (const auto ke2 = doc.kv_u64("solospec.moe_top_ke")) {
+      config.draft_shared_experts = static_cast<int32_t>(*ke2);
     }
     if (const auto eta = doc.kv_f64("solospec.draft_shared_eta")) {
       config.draft_shared_eta = static_cast<float>(*eta);
+    } else if (const auto eta2 = doc.kv_f64("solospec.moe_renorm_eta")) {
+      config.draft_shared_eta = static_cast<float>(*eta2);
     }
     if (const auto sl = doc.kv_bool("solospec.draft_single_loop")) {
       config.draft_single_loop = *sl;
+    }
+    const auto bm_str = doc.kv_string("solospec.bidir_rel_bias_mode")
+                            ? doc.kv_string("solospec.bidir_rel_bias_mode")
+                            : doc.kv_string("solospec.rel_bias_neg_mode");
+    if (bm_str) {
+      if (*bm_str == "abs_dist" || *bm_str == "AbsDist" || *bm_str == "abs" || *bm_str == "ABS_DIST") {
+        config.bidir_rel_bias_mode = BidirRelBiasMode::AbsDist;
+      } else if (*bm_str == "zero" || *bm_str == "Zero" || *bm_str == "ZERO") {
+        config.bidir_rel_bias_mode = BidirRelBiasMode::Zero;
+      }
     }
 
     layers.clear();
@@ -1699,12 +1743,7 @@ struct SoloSpecAdapter {
                 " proj " + std::string(lora_target_proj_name(static_cast<LoraTargetProj>(p)));
           return false;
         }
-        if (peft.rank > 0 && site.rank != peft.rank) {
-          // Honor tensor's true rank while preserving alpha / r ratio if alpha was specified.
-          site.scale = (peft.lora_alpha > 0.0f)
-                           ? (peft.lora_alpha / static_cast<float>(site.rank))
-                           : 1.0f;
-        } else if (peft.lora_alpha > 0.0f) {
+        if (peft.lora_alpha > 0.0f) {
           site.scale = peft.use_rslora
                            ? (peft.lora_alpha / std::sqrt(static_cast<float>(site.rank)))
                            : (peft.lora_alpha / static_cast<float>(site.rank));

@@ -1315,19 +1315,89 @@ struct MetalShortConv4PrefillArgs {
   int                                  rows_per_wg;
 };
 
+inline float4 metal_bf16x4_to_f32x4(device const ushort* p) {
+  const uint2 u = *((device const uint2*)p);
+  return float4(
+      bf16_to_f32(ushort(u.x & 0xffffu)),
+      bf16_to_f32(ushort(u.x >> 16u)),
+      bf16_to_f32(ushort(u.y & 0xffffu)),
+      bf16_to_f32(ushort(u.y >> 16u)));
+}
+
 kernel void k_metal_shortconv4_prefill(
     constant MetalShortConv4PrefillArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]]) {
   const int sp_idx = int(tgid.z);
   const int r0 = int(tgid.y) * a.rows_per_wg;
-  const int c = int(tgid.x) * 256 + int(tid);
-  if (sp_idx >= a.n_spans || c >= a.channels) return;
+  if (sp_idx >= a.n_spans) return;
   const MetalShortConvSpanDesc sp = a.spans[sp_idx];
   if (r0 >= sp.n_rows) return;
 
   const ulong ch = ulong(a.channels);
   const ulong h_base = (ulong(sp.slot) * ulong(a.n_visits) + ulong(a.visit)) * 3ul * ch;
+  const float inv_norm = (a.dyn_w != nullptr) ? (1.0f / 3.0f) : kMetalShortConvInvSqrt5;
+  const int r_end = min(r0 + a.rows_per_wg, sp.n_rows);
+
+  // Vectorized float4 fast path (4x wider coalesced memory transactions & FMA throughput!).
+  // Drop-in compatible with both existing Grid.x=ceil(ch/256) and shrunk Grid.x=ceil(ch/1024).
+  if ((a.channels & 3) == 0 && (a.dyn_w == nullptr || a.head_dim <= 0 || (a.head_dim & 3) == 0)) {
+    const int c0 = (int(tgid.x) * 256 + int(tid)) * 4;
+    if (c0 >= a.channels) return;
+
+    float4 x0 = (r0 - 3 < 0)
+        ? metal_bf16x4_to_f32x4(a.hist_in + h_base + ulong(r0) * ch + ulong(c0))
+        : *((device const float4*)(a.x_in + ulong(sp.row_offset + r0 - 3) * ch + ulong(c0)));
+    float4 x1 = (r0 - 2 < 0)
+        ? metal_bf16x4_to_f32x4(a.hist_in + h_base + ulong(r0 + 1) * ch + ulong(c0))
+        : *((device const float4*)(a.x_in + ulong(sp.row_offset + r0 - 2) * ch + ulong(c0)));
+    float4 x2 = (r0 - 1 < 0)
+        ? metal_bf16x4_to_f32x4(a.hist_in + h_base + ulong(r0 + 2) * ch + ulong(c0))
+        : *((device const float4*)(a.x_in + ulong(sp.row_offset + r0 - 1) * ch + ulong(c0)));
+
+    // Load 4x float4 static weights for channels c0..c0+3 and transpose to tap vectors w0_s..w3_s.
+    device const float4* wp4 = (device const float4*)(a.weight_c4 + ulong(c0) * 4ul);
+    const float4 bw0 = wp4[0];
+    const float4 bw1 = wp4[1];
+    const float4 bw2 = wp4[2];
+    const float4 bw3 = wp4[3];
+    const float4 w0_s = float4(bw0.x, bw1.x, bw2.x, bw3.x);
+    const float4 w1_s = float4(bw0.y, bw1.y, bw2.y, bw3.y);
+    const float4 w2_s = float4(bw0.z, bw1.z, bw2.z, bw3.z);
+    const float4 w3_s = float4(bw0.w, bw1.w, bw2.w, bw3.w);
+
+    const bool has_dyn = (a.dyn_w != nullptr && a.head_dim > 0);
+    const int kv_h = has_dyn ? (c0 / a.head_dim) : 0;
+    const int n_kv = has_dyn ? (a.channels / a.head_dim) : 0;
+
+    for (int r = r0; r < r_end; ++r) {
+      const ulong row_off = ulong(sp.row_offset + r) * ch + ulong(c0);
+      const float4 x3 = *((device const float4*)(a.x_in + row_off));
+      float4 w0 = w0_s, w1 = w1_s, w2 = w2_s, w3 = w3_s;
+      if (has_dyn) {
+        const float4 dw = *((device const float4*)(
+            a.dyn_w + (ulong(sp.row_offset + r) * ulong(n_kv) + ulong(kv_h)) * 4ul));
+        w3 += dw.x;
+        w2 += dw.y;
+        w1 += dw.z;
+        w0 += dw.w;
+      }
+      const float4 val = fma(w0, x0, fma(w1, x1, fma(w2, x2, fma(w3, x3, x3)))) * inv_norm;
+      if (a.add_to_out != 0) {
+        *((device float4*)(a.y_out + row_off)) += val;
+      } else {
+        *((device float4*)(a.y_out + row_off)) = val;
+      }
+      x0 = x1;
+      x1 = x2;
+      x2 = x3;
+    }
+    return;
+  }
+
+  // Scalar fallback for unaligned channels / head_dim.
+  const int c = int(tgid.x) * 256 + int(tid);
+  if (c >= a.channels) return;
 
   float x0 = (r0 - 3 < 0)
       ? bf16_to_f32(a.hist_in[h_base + ulong(r0) * ch + ulong(c)])
@@ -1340,10 +1410,8 @@ kernel void k_metal_shortconv4_prefill(
       : a.x_in[ulong(sp.row_offset + r0 - 1) * ch + ulong(c)];
 
   const float4 bw = *((device const float4*)(a.weight_c4 + ulong(c) * 4ul));
-  const float inv_norm = (a.dyn_w != nullptr) ? (1.0f / 3.0f) : kMetalShortConvInvSqrt5;
   const int kv_h = (a.dyn_w != nullptr && a.head_dim > 0) ? (c / a.head_dim) : 0;
   const int n_kv = (a.dyn_w != nullptr && a.head_dim > 0) ? (a.channels / a.head_dim) : 0;
-  const int r_end = min(r0 + a.rows_per_wg, sp.n_rows);
 
   for (int r = r0; r < r_end; ++r) {
     const float x3 = a.x_in[ulong(sp.row_offset + r) * ch + ulong(c)];
@@ -2166,6 +2234,130 @@ kernel void k_metal_relpos_bias_proj_f32(
   a.rel_bias_out[(ulong(row) * ulong(a.n_q_heads) + ulong(h)) * ulong(a.rel_extent) + ulong(d)] = acc;
 }
 
+// Tiled d_rel=16 RelPos Bias Projection: 32 (row,head) x 64 dist per WG in 6 KiB TG (4 WGs/core!).
+// Stages BOTH sR[32][16] (2 KiB) AND sW[64][16] (4 KiB, 1 coalesced float4/thread!) -> 32x less rel_bias_w DRAM traffic!
+inline void metal_relpos_bias_proj_tiled16_core(
+    device const float* r_clipped,
+    device const float* rel_bias_w,
+    device float*       rel_bias_out,
+    int                 total_rh,
+    int                 rel_extent,
+    int                 active_extent,
+    threadgroup float4* sR,  // 32 * 4 = 128 float4 (2,048 B)
+    threadgroup float4* sW,  // 64 * 4 = 256 float4 (4,096 B)
+    uint3               tgid,
+    uint                tid) {
+  const int d_base = int(tgid.x) * 64;
+  const int rh_base = int(tgid.y) * 32;
+  if (d_base >= active_extent || rh_base >= total_rh) return;
+
+  // 256 threads load 64 x 16 = 256 float4 of rel_bias_w (1 coalesced float4/thread!).
+  {
+    const int ld = int(tid >> 2u);
+    const int k4 = int(tid & 3u);
+    const int gd = d_base + ld;
+    sW[ld * 4 + k4] = (gd < active_extent)
+        ? *((device const float4*)(rel_bias_w + ulong(gd) * 16ul + ulong(k4 * 4)))
+        : float4(0.0f);
+  }
+  // First 128 threads load 32 x 16 = 128 float4 of r_clipped.
+  if (tid < 128u) {
+    const int lrh = int(tid >> 2u);
+    const int k4  = int(tid & 3u);
+    const int grh = rh_base + lrh;
+    sR[lrh * 4 + k4] = (grh < total_rh)
+        ? *((device const float4*)(r_clipped + ulong(grh) * 16ul + ulong(k4 * 4)))
+        : float4(0.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 256 threads = 16 (rh pairs) x 16 (dist quads) -> each thread computes 2x4 = 8 outputs!
+  const int tr = int(tid >> 4u) * 2;   // 0, 2, ..., 30
+  const int td = int(tid & 15u) * 4;   // 0, 4, ..., 60
+  const int grh0 = rh_base + tr;
+  const int grh1 = grh0 + 1;
+
+  const float4 r0_0 = sR[(tr + 0) * 4 + 0];
+  const float4 r0_1 = sR[(tr + 0) * 4 + 1];
+  const float4 r0_2 = sR[(tr + 0) * 4 + 2];
+  const float4 r0_3 = sR[(tr + 0) * 4 + 3];
+  const float4 r1_0 = sR[(tr + 1) * 4 + 0];
+  const float4 r1_1 = sR[(tr + 1) * 4 + 1];
+  const float4 r1_2 = sR[(tr + 1) * 4 + 2];
+  const float4 r1_3 = sR[(tr + 1) * 4 + 3];
+
+  float4 o0, o1;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float4 w0 = sW[(td + j) * 4 + 0];
+    const float4 w1 = sW[(td + j) * 4 + 1];
+    const float4 w2 = sW[(td + j) * 4 + 2];
+    const float4 w3 = sW[(td + j) * 4 + 3];
+    o0[j] = (dot(r0_0, w0) + dot(r0_1, w1)) + (dot(r0_2, w2) + dot(r0_3, w3));
+    o1[j] = (dot(r1_0, w0) + dot(r1_1, w1)) + (dot(r1_2, w2) + dot(r1_3, w3));
+  }
+
+  const int gd0 = d_base + td;
+  if (gd0 + 4 <= active_extent) {
+    if (grh0 < total_rh) {
+      *((device float4*)(rel_bias_out + ulong(grh0) * ulong(rel_extent) + ulong(gd0))) = o0;
+    }
+    if (grh1 < total_rh) {
+      *((device float4*)(rel_bias_out + ulong(grh1) * ulong(rel_extent) + ulong(gd0))) = o1;
+    }
+  } else {
+    for (int j = 0; j < 4; ++j) {
+      if (gd0 + j < active_extent) {
+        if (grh0 < total_rh) rel_bias_out[ulong(grh0) * ulong(rel_extent) + ulong(gd0 + j)] = o0[j];
+        if (grh1 < total_rh) rel_bias_out[ulong(grh1) * ulong(rel_extent) + ulong(gd0 + j)] = o1[j];
+      }
+    }
+  }
+}
+
+// Grid: (ceil(rel_extent / 64), ceil(total_rh / 32), 1), Block: (256, 1, 1)
+struct MetalRelPosBiasProjTiled16Args {
+  device const float* r_clipped;
+  device const float* rel_bias_w;
+  device float*       rel_bias_out;
+  int                 total_rh;
+  int                 rel_extent;
+};
+
+kernel void k_metal_relpos_bias_proj_tiled16_f32(
+    constant MetalRelPosBiasProjTiled16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  threadgroup float4 sR[128]; // 2,048 B
+  threadgroup float4 sW[256]; // 4,096 B -> 6 KiB total (4 WGs/core!)
+  metal_relpos_bias_proj_tiled16_core(
+      a.r_clipped, a.rel_bias_w, a.rel_bias_out,
+      a.total_rh, a.rel_extent, a.rel_extent, sR, sW, tgid, tid);
+}
+
+// Bounded Tiled d_rel=16 RelPos Bias Projection: bounds decode extent to min(rel_extent, max_pos + 1)!
+// Grid: (ceil(active_extent / 64), ceil(total_rh / 32), 1), Block: (256, 1, 1)
+struct MetalRelPosBiasProjTiled16BoundedArgs {
+  device const float* r_clipped;
+  device const float* rel_bias_w;
+  device float*       rel_bias_out;
+  int                 total_rh;
+  int                 rel_extent;
+  int                 active_extent;
+};
+
+kernel void k_metal_relpos_bias_proj_tiled16_bounded_f32(
+    constant MetalRelPosBiasProjTiled16BoundedArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  threadgroup float4 sR[128]; // 2,048 B
+  threadgroup float4 sW[256]; // 4,096 B -> 6 KiB total (4 WGs/core!)
+  const int act = min(a.active_extent, a.rel_extent);
+  metal_relpos_bias_proj_tiled16_core(
+      a.r_clipped, a.rel_bias_w, a.rel_bias_out,
+      a.total_rh, a.rel_extent, act, sR, sW, tgid, tid);
+}
+
 // ---------------------------------------------------------------------------
 // 5. MoE Weighted Reduce & Fused MoE Reduce + ShortConv4 (+ Residual)
 // ---------------------------------------------------------------------------
@@ -2937,6 +3129,191 @@ kernel void k_metal_moe_build_tickets(
   const int nt = s_nt;
   for (int i = nt + itid; i < a.max_tickets; i += 256) {
     a.tickets[i] = MetalExpertTileTicket{0, 0, 0};
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6b. 40-WG Parallel MoE Ticket Builder (exact HIP ABI match!)
+//     Pass 1: k_metal_moe_hist_blocks   Grid (40, 1, 1), Block (256, 1, 1)
+//     Pass 2: k_metal_moe_scan_tickets  Grid (1, 1, 1),  Block (256, 1, 1)
+//     Pass 3: k_metal_moe_scatter_slots Grid (40, 1, 1), Block (256, 1, 1)
+// ---------------------------------------------------------------------------
+constant int kMetalMoeParTicketBlocks = 40;
+
+struct MetalMoeHistBlocksArgs {
+  device const int* topk_ids;
+  int               total;
+  int               n_experts;
+  device int*       blk_cnts;  // [40 * 256]
+};
+
+kernel void k_metal_moe_hist_blocks(
+    constant MetalMoeHistBlocksArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int b = int(tgid.x);
+  if (b >= kMetalMoeParTicketBlocks) return;
+  const int itid = int(tid);
+
+  threadgroup atomic_int s_cnt[256];
+  atomic_store_explicit(&s_cnt[itid], 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int chunk = (a.total + kMetalMoeParTicketBlocks - 1) / kMetalMoeParTicketBlocks;
+  const int s_beg = b * chunk;
+  const int s_end = min(s_beg + chunk, a.total);
+  for (int i = s_beg + itid; i < s_end; i += 256) {
+    const int e = a.topk_ids[i];
+    if (e >= 0 && e < a.n_experts && e < 256) {
+      atomic_fetch_add_explicit(&s_cnt[e], 1, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  a.blk_cnts[b * 256 + itid] = atomic_load_explicit(&s_cnt[itid], memory_order_relaxed);
+}
+
+struct MetalMoeScanTicketsArgs {
+  device int*                   blk_cnts;        // in: [40 * 256] counts, out: [40 * 256] per-block offsets
+  int                           n_experts;
+  int                           tile_rows;
+  int                           max_tickets;
+  device int*                   expert_offsets;  // [n_experts + 1] (nullable)
+  device MetalExpertTileTicket* tickets;         // [max_tickets]
+  device int*                   num_tickets;     // [1]
+};
+
+kernel void k_metal_moe_scan_tickets(
+    constant MetalMoeScanTicketsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  if (tgid.x != 0u) return;
+  const int itid = int(tid);
+
+  threadgroup int s_wsum[8];
+  threadgroup int s_twsum[8];
+  threadgroup int s_nt;
+
+  int c = 0;
+  if (itid < a.n_experts) {
+    for (int b = 0; b < kMetalMoeParTicketBlocks; ++b) {
+      c += a.blk_cnts[b * 256 + itid];
+    }
+  }
+
+  int v = c;
+  for (ushort off = 1u; off < 32u; off <<= 1u) {
+    const int up = simd_shuffle_up(v, off);
+    if (lane >= uint(off)) v += up;
+  }
+  if (lane == 31u) s_wsum[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (itid == 0) {
+    int acc = 0;
+    for (int w = 0; w < 8; ++w) {
+      const int cur = s_wsum[w];
+      s_wsum[w] = acc;
+      acc += cur;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int end = v + s_wsum[sg];
+  const int beg = end - c;
+
+  if (a.expert_offsets != nullptr) {
+    if (itid < a.n_experts) a.expert_offsets[itid] = beg;
+    if (itid == a.n_experts) a.expert_offsets[itid] = beg;
+    if (itid == 255 && a.n_experts == 256) a.expert_offsets[256] = end;
+  }
+
+  if (itid < a.n_experts) {
+    int run = beg;
+    for (int b = 0; b < kMetalMoeParTicketBlocks; ++b) {
+      const int cnt_b = a.blk_cnts[b * 256 + itid];
+      a.blk_cnts[b * 256 + itid] = run;
+      run += cnt_b;
+    }
+  }
+
+  const int t_cnt = (itid < a.n_experts && c > 0) ? ((c + a.tile_rows - 1) / a.tile_rows) : 0;
+  int tv = t_cnt;
+  for (ushort off = 1u; off < 32u; off <<= 1u) {
+    const int up = simd_shuffle_up(tv, off);
+    if (lane >= uint(off)) tv += up;
+  }
+  if (lane == 31u) s_twsum[sg] = tv;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (itid == 0) {
+    int acc = 0;
+    for (int w = 0; w < 8; ++w) {
+      const int cur = s_twsum[w];
+      s_twsum[w] = acc;
+      acc += cur;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int t_end = tv + s_twsum[sg];
+  const int t_beg = t_end - t_cnt;
+  if (itid == 255) {
+    const int nt = min(t_end, a.max_tickets);
+    s_nt = nt;
+    a.num_tickets[0] = nt;
+  }
+  for (int k = 0; k < t_cnt; ++k) {
+    if (t_beg + k < a.max_tickets) {
+      const int pos = beg + k * a.tile_rows;
+      const int cnt = min(end - pos, a.tile_rows);
+      a.tickets[t_beg + k] = MetalExpertTileTicket{itid, pos, cnt};
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int nt = s_nt;
+  for (int i = nt + itid; i < a.max_tickets; i += 256) {
+    a.tickets[i] = MetalExpertTileTicket{0, 0, 0};
+  }
+}
+
+struct MetalMoeScatterSlotsArgs {
+  device const int* topk_ids;
+  int               total;
+  int               n_experts;
+  int               top_k;
+  device const int* blk_offs;        // [40 * 256]
+  device int*       bucket_token;
+  device int*       bucket_slot;
+  device int*       slot_to_bucket;  // nullable
+};
+
+kernel void k_metal_moe_scatter_slots(
+    constant MetalMoeScatterSlotsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int b = int(tgid.x);
+  if (b >= kMetalMoeParTicketBlocks) return;
+  const int itid = int(tid);
+
+  threadgroup atomic_int s_cur[256];
+  atomic_store_explicit(&s_cur[itid], a.blk_offs[b * 256 + itid], memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int chunk = (a.total + kMetalMoeParTicketBlocks - 1) / kMetalMoeParTicketBlocks;
+  const int s_beg = b * chunk;
+  const int s_end = min(s_beg + chunk, a.total);
+  for (int slot = s_beg + itid; slot < s_end; slot += 256) {
+    const int e = a.topk_ids[slot];
+    if (e >= 0 && e < a.n_experts && e < 256) {
+      const int dst = atomic_fetch_add_explicit(&s_cur[e], 1, memory_order_relaxed);
+      a.bucket_token[dst] = slot / a.top_k;
+      a.bucket_slot[dst] = slot;
+      if (a.slot_to_bucket != nullptr) a.slot_to_bucket[slot] = dst;
+    }
   }
 }
 

@@ -11,17 +11,23 @@
 //   7. Native hardware simdgroup_half8x8 and simdgroup_bfloat8x8 8x8 matmul verification
 
 #include "kps/keel/catalyst_metal_runtime.hpp"
+#include "kps/keel/inkwell_moe_soa_fdot2.hpp"
+#include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_hip_arena.hpp"
 #include "kps/keel/vellum_hip_engine.hpp"
 #include "kps/keel/vellum_hip_gemm_moe.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -739,10 +745,1190 @@ void test_device_arena_burst_and_simdgroup() {
   std::printf("[catalyst_metal_runtime_test] ALL PASS\n");
 }
 
+// ---------------------------------------------------------------------------
+// Roofline GPU Correctness & Microbenchmark Suite (FlashAttn, Q8_0, MoE, Ops)
+// ---------------------------------------------------------------------------
+
+template <typename Fn>
+double bench_gpu_us(int warmup, int iters, Fn&& fn) {
+  for (int i = 0; i < warmup; ++i) fn();
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters; ++i) fn();
+  const auto t1 = std::chrono::steady_clock::now();
+  return std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(iters);
+}
+
+// Batched GPU kernel timer: dispatches `batch` back-to-back kernels inside one Metal command buffer
+// to amortize macOS Metal submit_and_wait roundtrip overhead (~120 us) and reveal true GPU time.
+template <typename PushFn>
+double bench_gpu_batched_us(MetalBurstBuilder& burst, std::string& err, int warmup, int iters, int batch, PushFn&& push_fn) {
+  for (int i = 0; i < warmup; ++i) {
+    for (int b = 0; b < batch; ++b) push_fn();
+    assert(burst.submit_and_wait(err));
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters; ++i) {
+    for (int b = 0; b < batch; ++b) push_fn();
+    assert(burst.submit_and_wait(err));
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  return std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(iters * batch);
+}
+
+void pack_q8_0_row(const float* src, uint8_t* dst, int32_t K) {
+  const int32_t nblk = K / 32;
+  for (int32_t b = 0; b < nblk; ++b) {
+    float amax = 0.0f;
+    for (int32_t i = 0; i < 32; ++i) {
+      amax = std::max(amax, std::fabs(src[b * 32 + i]));
+    }
+    const float d = amax / 127.0f;
+    const float inv_d = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+    uint8_t* blk = dst + static_cast<size_t>(b) * 34u;
+    const uint16_t d16 = kps::keel::inkwell_moe_soa::detail::host_f32_to_f16_bits(d);
+    blk[0] = static_cast<uint8_t>(d16 & 0xffu);
+    blk[1] = static_cast<uint8_t>(d16 >> 8u);
+    for (int32_t i = 0; i < 32; ++i) {
+      int32_t q = static_cast<int32_t>(std::lround(src[b * 32 + i] * inv_d));
+      q = std::max(-127, std::min(127, q));
+      blk[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    }
+  }
+}
+
+float dequant_q8_0_dot(const uint8_t* w_row, const float* x_row, int32_t K) {
+  const int32_t nblk = K / 32;
+  double acc = 0.0;
+  for (int32_t b = 0; b < nblk; ++b) {
+    const uint8_t* blk = w_row + static_cast<size_t>(b) * 34u;
+    const uint16_t d16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8u);
+    const double d = static_cast<double>(kps::keel::quant::f16_to_f32(d16));
+    for (int32_t i = 0; i < 32; ++i) {
+      const int8_t q = static_cast<int8_t>(blk[2 + i]);
+      acc += d * static_cast<double>(q) * static_cast<double>(x_row[b * 32 + i]);
+    }
+  }
+  return static_cast<float>(acc);
+}
+
+void test_roofline_kernels_correctness_and_bench() {
+  const bool run_bench = (std::getenv("ANNUL_METAL_BENCH") != nullptr &&
+                          std::string(std::getenv("ANNUL_METAL_BENCH")) == "1");
+  MetalDevice dev;
+  std::string err;
+  assert(dev.init(0, err));
+  MetalModule mod;
+  assert(mod.load_default_directory(dev, err));
+  kps::keel::detail::CatalystKernelTable kt{};
+  assert(kt.resolve_all(mod, err));
+  MetalBurstBuilder burst(dev);
+
+  // =========================================================================
+  // 1. Prefill FlashAttention (SWA FP16 & Global TQ4) with inline rel_bias_w
+  // =========================================================================
+  {
+    const int32_t H = 6, KV = 2, hd = 128, seq = 96, pt_tok = 64, swa_win = 48, swa_ring = 128;
+    const int32_t rel_extent = 64, max_pages = 4;
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+    MetalUmaAlloc rows_b{}, q_b{}, pt_b{}, pk16_b{}, pv16_b{}, pk4_b{}, pv4_b{}, sk_b{}, sv_b{};
+    MetalUmaAlloc rclip_b{}, rbw_b{}, sink_b{}, gate_b{}, out_swa_b{}, out_tq4_b{};
+    assert(dev.alloc_shared(seq * sizeof(kps::keel::hip_ops::QrkvRowMeta), rows_b, err));
+    assert(dev.alloc_shared(seq * H * hd * sizeof(float), q_b, err));
+    assert(dev.alloc_shared(max_pages * sizeof(int32_t), pt_b, err));
+    assert(dev.alloc_shared(max_pages * pt_tok * KV * hd * sizeof(uint16_t), pk16_b, err));
+    assert(dev.alloc_shared(max_pages * pt_tok * KV * hd * sizeof(uint16_t), pv16_b, err));
+    assert(dev.alloc_shared(max_pages * pt_tok * KV * 64, pk4_b, err));
+    assert(dev.alloc_shared(max_pages * pt_tok * KV * 64, pv4_b, err));
+    assert(dev.alloc_shared(max_pages * pt_tok * KV * sizeof(uint16_t), sk_b, err));
+    assert(dev.alloc_shared(max_pages * pt_tok * KV * sizeof(uint16_t), sv_b, err));
+    assert(dev.alloc_shared(seq * H * 16 * sizeof(float), rclip_b, err));
+    assert(dev.alloc_shared(rel_extent * 16 * sizeof(float), rbw_b, err));
+    assert(dev.alloc_shared(seq * H * sizeof(float), sink_b, err));
+    assert(dev.alloc_shared(seq * H * hd * sizeof(float), gate_b, err));
+    assert(dev.alloc_shared(seq * H * hd * sizeof(float), out_swa_b, err));
+    assert(dev.alloc_shared(seq * H * hd * sizeof(float), out_tq4_b, err));
+
+    auto* rows = static_cast<kps::keel::hip_ops::QrkvRowMeta*>(rows_b.host_ptr);
+    for (int32_t i = 0; i < seq; ++i) rows[i] = {0, i};
+    auto* pt = static_cast<int32_t*>(pt_b.host_ptr);
+    for (int32_t p = 0; p < max_pages; ++p) pt[p] = p;
+
+    auto* q = static_cast<float*>(q_b.host_ptr);
+    auto* rclip = static_cast<float*>(rclip_b.host_ptr);
+    auto* rbw = static_cast<float*>(rbw_b.host_ptr);
+    auto* sink = static_cast<float*>(sink_b.host_ptr);
+    auto* gate = static_cast<float*>(gate_b.host_ptr);
+    for (int32_t i = 0; i < seq * H * hd; ++i) { q[i] = dist(rng); gate[i] = dist(rng); }
+    for (int32_t i = 0; i < seq * H * 16; ++i) rclip[i] = dist(rng);
+    for (int32_t i = 0; i < rel_extent * 16; ++i) rbw[i] = dist(rng) * 0.5f;
+    for (int32_t i = 0; i < seq * H; ++i) sink[i] = -0.5f + dist(rng);
+
+    auto* pk16 = static_cast<uint16_t*>(pk16_b.host_ptr);
+    auto* pv16 = static_cast<uint16_t*>(pv16_b.host_ptr);
+    auto* pk4 = static_cast<uint8_t*>(pk4_b.host_ptr);
+    auto* pv4 = static_cast<uint8_t*>(pv4_b.host_ptr);
+    auto* sk = static_cast<uint16_t*>(sk_b.host_ptr);
+    auto* sv = static_cast<uint16_t*>(sv_b.host_ptr);
+    std::vector<float> k_f16_ref(seq * KV * hd), v_f16_ref(seq * KV * hd);
+    std::vector<float> k_tq4_ref(seq * KV * hd), v_tq4_ref(seq * KV * hd);
+    for (int32_t t = 0; t < seq; ++t) {
+      for (int32_t kh = 0; kh < KV; ++kh) {
+        const size_t head_idx = static_cast<size_t>(t) * KV + kh;
+        float kvec[128], vvec[128];
+        for (int32_t d = 0; d < 128; ++d) {
+          kvec[d] = dist(rng);
+          vvec[d] = dist(rng);
+          const uint16_t kf = kps::keel::quant::f32_to_f16(kvec[d]);
+          const uint16_t vf = kps::keel::quant::f32_to_f16(vvec[d]);
+          pk16[head_idx * 128 + d] = kf;
+          pv16[head_idx * 128 + d] = vf;
+          k_f16_ref[head_idx * 128 + d] = kps::keel::quant::f16_to_f32(kf);
+          v_f16_ref[head_idx * 128 + d] = kps::keel::quant::f16_to_f32(vf);
+        }
+        kps::keel::tq_kv::tq4_quantize_128_host(kvec, true, pk4 + head_idx * 64, &sk[head_idx]);
+        kps::keel::tq_kv::tq4_quantize_128_host(vvec, false, pv4 + head_idx * 64, &sv[head_idx]);
+        kps::keel::tq_kv::tq4_dequantize_128_host(pk4 + head_idx * 64, sk[head_idx], &k_tq4_ref[head_idx * 128]);
+        kps::keel::tq_kv::tq4_dequantize_128_host(pv4 + head_idx * 64, sv[head_idx], &v_tq4_ref[head_idx * 128]);
+      }
+    }
+
+    auto compute_attn_ref = [&](bool is_global, bool is_tq4, bool clamp_far, std::vector<float>& out_ref) {
+      out_ref.assign(seq * H * hd, 0.0f);
+      const float scale = 1.0f / std::sqrt(128.0f);
+      const int32_t gqa = H / KV;
+      for (int32_t r = 0; r < seq; ++r) {
+        for (int32_t h = 0; h < H; ++h) {
+          const int32_t kh = h / gqa;
+          const int32_t k0 = is_global ? 0 : std::max(0, r - swa_win + 1);
+          double m = sink[r * H + h];
+          double l = 1.0;
+          std::vector<double> scores(r - k0 + 1);
+          for (int32_t k = k0; k <= r; ++k) {
+            double dot_v = 0.0;
+            const auto& Kref = is_tq4 ? k_tq4_ref : k_f16_ref;
+            for (int32_t d = 0; d < 128; ++d) {
+              dot_v += static_cast<double>(q[(r * H + h) * 128 + d]) *
+                       static_cast<double>(Kref[(k * KV + kh) * 128 + d]);
+            }
+            const int32_t dist_k = r - k;
+            double rb = 0.0;
+            if (dist_k < rel_extent || clamp_far) {
+              const int32_t eff = std::min(dist_k, rel_extent - 1);
+              for (int32_t j = 0; j < 16; ++j) {
+                rb += static_cast<double>(rclip[(r * H + h) * 16 + j]) *
+                      static_cast<double>(rbw[eff * 16 + j]);
+              }
+            }
+            const double sc = dot_v * scale + rb;
+            scores[k - k0] = sc;
+            if (sc > m) m = sc;
+          }
+          l = std::exp(static_cast<double>(sink[r * H + h]) - m);
+          float o_acc[128]{};
+          const auto& Vref = is_tq4 ? v_tq4_ref : v_f16_ref;
+          for (int32_t k = k0; k <= r; ++k) {
+            const double p = std::exp(scores[k - k0] - m);
+            l += p;
+            for (int32_t d = 0; d < 128; ++d) {
+              o_acc[d] += static_cast<float>(p * static_cast<double>(Vref[(k * KV + kh) * 128 + d]));
+            }
+          }
+          for (int32_t d = 0; d < 128; ++d) o_acc[d] /= static_cast<float>(l);
+          if (is_tq4) kps::keel::tq_kv::fwht128_host(o_acc, /*inverse=*/true);
+          for (int32_t d = 0; d < 128; ++d) {
+            const float g = 1.0f / (1.0f + std::exp(-gate[(r * H + h) * 128 + d]));
+            out_ref[(r * H + h) * 128 + d] = o_acc[d] * g;
+          }
+        }
+      }
+    };
+
+    const uint32_t gy = static_cast<uint32_t>((seq + 31) / 32);
+    assert(burst.push_args(
+        *kt.flash_attn_prefill_swa_f16, static_cast<uint32_t>(H), gy, 1, 128, 1, 1, true, err,
+        rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+        pk16_b.dev_ptr, pv16_b.dev_ptr, static_cast<const float*>(nullptr),
+        sink_b.dev_ptr, gate_b.dev_ptr, out_swa_b.dev_ptr,
+        H, KV, hd, pt_tok, swa_win, swa_ring, rel_extent, true,
+        rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+    assert(burst.push_args(
+        *kt.flash_attn_prefill_global_tq4, static_cast<uint32_t>(H), gy, 1, 128, 1, 1, true, err,
+        rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+        pk4_b.dev_ptr, pv4_b.dev_ptr, sk_b.dev_ptr, sv_b.dev_ptr,
+        static_cast<const float*>(nullptr),
+        sink_b.dev_ptr, gate_b.dev_ptr, out_tq4_b.dev_ptr,
+        H, KV, hd, pt_tok, swa_win, int32_t{0}, rel_extent, false,
+        rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+    assert(burst.submit_and_wait(err));
+
+    std::vector<float> ref_swa, ref_tq4;
+    compute_attn_ref(false, false, true, ref_swa);
+    compute_attn_ref(true, true, false, ref_tq4);
+    const auto* gpu_swa = static_cast<const float*>(out_swa_b.host_ptr);
+    const auto* gpu_tq4 = static_cast<const float*>(out_tq4_b.host_ptr);
+    float max_err_swa = 0.0f, max_err_tq4 = 0.0f;
+    for (int32_t i = 0; i < seq * H * hd; ++i) {
+      max_err_swa = std::max(max_err_swa, std::fabs(gpu_swa[i] - ref_swa[i]));
+      max_err_tq4 = std::max(max_err_tq4, std::fabs(gpu_tq4[i] - ref_tq4[i]));
+    }
+    std::printf("[roofline_verify] flash_attn_prefill swa_f16 max_err=%.6f | global_tq4 max_err=%.6f\n",
+                max_err_swa, max_err_tq4);
+    assert(max_err_swa < 2e-3f);
+    assert(max_err_tq4 < 2e-3f);
+
+    // Also verify optional 8-SG zero-spill D-split & GQA-shared prefill variants if present.
+    const MetalKernelInfo* k_d8_swa = nullptr;
+    const MetalKernelInfo* k_d8_tq4 = nullptr;
+    if (mod.resolve("k_metal_flash_attn_prefill_dsplit8_swa_f16", k_d8_swa, err) &&
+        mod.resolve("k_metal_flash_attn_prefill_dsplit8_global_tq4", k_d8_tq4, err)) {
+      std::memset(out_swa_b.host_ptr, 0, seq * H * hd * sizeof(float));
+      std::memset(out_tq4_b.host_ptr, 0, seq * H * hd * sizeof(float));
+      const uint32_t d8_gy = static_cast<uint32_t>((seq + 31) / 32);
+      assert(burst.push_args(
+          *k_d8_swa, static_cast<uint32_t>(H), d8_gy, 1, 256, 1, 1, true, err,
+          rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+          pk16_b.dev_ptr, pv16_b.dev_ptr, static_cast<const float*>(nullptr),
+          sink_b.dev_ptr, gate_b.dev_ptr, out_swa_b.dev_ptr,
+          H, KV, hd, pt_tok, swa_win, swa_ring, rel_extent, true,
+          rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+      assert(burst.push_args(
+          *k_d8_tq4, static_cast<uint32_t>(H), d8_gy, 1, 256, 1, 1, true, err,
+          rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+          pk4_b.dev_ptr, pv4_b.dev_ptr, sk_b.dev_ptr, sv_b.dev_ptr,
+          static_cast<const float*>(nullptr),
+          sink_b.dev_ptr, gate_b.dev_ptr, out_tq4_b.dev_ptr,
+          H, KV, hd, pt_tok, swa_win, int32_t{0}, rel_extent, false,
+          rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+      assert(burst.submit_and_wait(err));
+      float e_d8_swa = 0.0f, e_d8_tq4 = 0.0f;
+      for (int32_t i = 0; i < seq * H * hd; ++i) {
+        e_d8_swa = std::max(e_d8_swa, std::fabs(gpu_swa[i] - ref_swa[i]));
+        e_d8_tq4 = std::max(e_d8_tq4, std::fabs(gpu_tq4[i] - ref_tq4[i]));
+      }
+      std::printf("[roofline_verify] flash_attn_prefill_dsplit8 swa_f16 max_err=%.6f | global_tq4 max_err=%.6f\n",
+                  e_d8_swa, e_d8_tq4);
+      assert(e_d8_swa < 2e-3f);
+      assert(e_d8_tq4 < 2e-3f);
+    }
+
+    const MetalKernelInfo* k_gqa_swa = nullptr;
+    const MetalKernelInfo* k_gqa_tq4 = nullptr;
+    if (mod.resolve("k_metal_flash_attn_prefill_gqa_swa_f16", k_gqa_swa, err) &&
+        mod.resolve("k_metal_flash_attn_prefill_gqa_global_tq4", k_gqa_tq4, err)) {
+      std::memset(out_swa_b.host_ptr, 0, seq * H * hd * sizeof(float));
+      std::memset(out_tq4_b.host_ptr, 0, seq * H * hd * sizeof(float));
+      const uint32_t gqa_gy = static_cast<uint32_t>((seq + 15) / 16);
+      assert(burst.push_args(
+          *k_gqa_swa, static_cast<uint32_t>(KV), gqa_gy, 1, 128, 1, 1, true, err,
+          rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+          pk16_b.dev_ptr, pv16_b.dev_ptr, static_cast<const float*>(nullptr),
+          sink_b.dev_ptr, gate_b.dev_ptr, out_swa_b.dev_ptr,
+          H, KV, hd, pt_tok, swa_win, swa_ring, rel_extent, true,
+          rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+      assert(burst.push_args(
+          *k_gqa_tq4, static_cast<uint32_t>(KV), gqa_gy, 1, 128, 1, 1, true, err,
+          rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+          pk4_b.dev_ptr, pv4_b.dev_ptr, sk_b.dev_ptr, sv_b.dev_ptr,
+          static_cast<const float*>(nullptr),
+          sink_b.dev_ptr, gate_b.dev_ptr, out_tq4_b.dev_ptr,
+          H, KV, hd, pt_tok, swa_win, int32_t{0}, rel_extent, false,
+          rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+      assert(burst.submit_and_wait(err));
+      float e_gqa_swa = 0.0f, e_gqa_tq4 = 0.0f;
+      for (int32_t i = 0; i < seq * H * hd; ++i) {
+        e_gqa_swa = std::max(e_gqa_swa, std::fabs(gpu_swa[i] - ref_swa[i]));
+        e_gqa_tq4 = std::max(e_gqa_tq4, std::fabs(gpu_tq4[i] - ref_tq4[i]));
+      }
+      std::printf("[roofline_verify] flash_attn_prefill_gqa swa_f16 max_err=%.6f | global_tq4 max_err=%.6f\n",
+                  e_gqa_swa, e_gqa_tq4);
+      assert(e_gqa_swa < 2e-3f);
+      assert(e_gqa_tq4 < 2e-3f);
+    }
+
+    dev.free_shared(out_tq4_b); dev.free_shared(out_swa_b);
+    dev.free_shared(gate_b); dev.free_shared(sink_b);
+    dev.free_shared(rbw_b); dev.free_shared(rclip_b);
+    dev.free_shared(sv_b); dev.free_shared(sk_b);
+    dev.free_shared(pv4_b); dev.free_shared(pk4_b);
+    dev.free_shared(pv16_b); dev.free_shared(pk16_b);
+    dev.free_shared(pt_b); dev.free_shared(q_b); dev.free_shared(rows_b);
+  }
+
+  // =========================================================================
+  // 2. Q8_0 Dense GEMV/WMMA (M=1,4,8,16,64), W_o+SConv, Unembed Softcap
+  // =========================================================================
+  {
+    const int32_t K = 512, N = 256, M_max = 64;
+    std::mt19937 rng(23456);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    const size_t row_bytes = static_cast<size_t>(K / 32) * 34u;
+
+    MetalUmaAlloc w_b{}, x_b{}, bias_b{}, y_b{};
+    assert(dev.alloc_shared(static_cast<size_t>(N) * row_bytes, w_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_max * K) * sizeof(float), x_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(N) * sizeof(float), bias_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_max * N) * sizeof(float), y_b, err));
+
+    std::vector<float> wf(static_cast<size_t>(N * K));
+    for (auto& v : wf) v = dist(rng);
+    for (int32_t n = 0; n < N; ++n) {
+      pack_q8_0_row(wf.data() + n * K, w_b.host_bytes() + n * row_bytes, K);
+    }
+    auto* x = static_cast<float*>(x_b.host_ptr);
+    auto* bias = static_cast<float*>(bias_b.host_ptr);
+    for (int32_t i = 0; i < M_max * K; ++i) x[i] = dist(rng);
+    for (int32_t i = 0; i < N; ++i) bias[i] = dist(rng);
+
+    std::vector<float> y_ref(M_max * N);
+    for (int32_t m = 0; m < M_max; ++m) {
+      for (int32_t n = 0; n < N; ++n) {
+        y_ref[m * N + n] = dequant_q8_0_dot(w_b.host_bytes() + n * row_bytes, x + m * K, K) + bias[n];
+      }
+    }
+
+    // Test M=1 via k_metal_q8_0_gemv_fused6
+    {
+      FusedQ8Slabs6 sl{};
+      sl.w[0] = w_b.dev_ptr ? static_cast<const uint8_t*>(w_b.dev_ptr) : nullptr;
+      sl.y[0] = static_cast<float*>(y_b.dev_ptr);
+      sl.n[0] = N; sl.off[0] = 0; sl.off[1] = N;
+      assert(burst.push_args(*kt.q8_0_gemv_fused6, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, true, err,
+                             sl, x_b.dev_ptr, bias_b.dev_ptr, int32_t{1}, K, int32_t{1}));
+      assert(burst.submit_and_wait(err));
+      const auto* y = static_cast<const float*>(y_b.host_ptr);
+      float em1 = 0.0f;
+      for (int32_t n = 0; n < N; ++n) em1 = std::max(em1, std::fabs(y[n] - y_ref[n]));
+      std::printf("[roofline_verify] q8_0_gemv_fused6 M=1 max_err=%.6f\n", em1);
+      assert(em1 < 2e-3f);
+    }
+
+    // Test M=4, 8, 16, 64 via k_metal_q8_0_wmma_fused6
+    for (int32_t M_cur : {4, 8, 16, 64}) {
+      FusedQ8Slabs6 sl{};
+      sl.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+      sl.y[0] = static_cast<float*>(y_b.dev_ptr);
+      sl.n[0] = N; sl.off[0] = 0; sl.off[1] = (N + 63) / 64;
+      assert(burst.push_args(*kt.q8_0_wmma_fused6, static_cast<uint32_t>(sl.off[1]),
+                             static_cast<uint32_t>((M_cur + 31) / 32), 1, 128, 1, 1, true, err,
+                             sl, x_b.dev_ptr, bias_b.dev_ptr, M_cur, K, int32_t{1}, int32_t{0}));
+      assert(burst.submit_and_wait(err));
+      const auto* y = static_cast<const float*>(y_b.host_ptr);
+      float em = 0.0f;
+      for (int32_t i = 0; i < M_cur * N; ++i) em = std::max(em, std::fabs(y[i] - y_ref[i]));
+      std::printf("[roofline_verify] q8_0_wmma_fused6 M=%d max_err=%.6f\n", M_cur, em);
+      assert(em < 5e-3f);
+    }
+
+    // Optional 64x64 8-SG k_metal_q8_0_wmma64_fused6
+    const MetalKernelInfo* k_q8_64 = nullptr;
+    if (mod.resolve("k_metal_q8_0_wmma64_fused6", k_q8_64, err)) {
+      FusedQ8Slabs6 sl{};
+      sl.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+      sl.y[0] = static_cast<float*>(y_b.dev_ptr);
+      sl.n[0] = N; sl.off[0] = 0; sl.off[1] = (N + 63) / 64;
+      assert(burst.push_args(*k_q8_64, static_cast<uint32_t>(sl.off[1]),
+                             static_cast<uint32_t>((M_max + 63) / 64), 1, 256, 1, 1, true, err,
+                             sl, x_b.dev_ptr, bias_b.dev_ptr, M_max, K, int32_t{1}, int32_t{0}));
+      assert(burst.submit_and_wait(err));
+      const auto* y = static_cast<const float*>(y_b.host_ptr);
+      float em = 0.0f;
+      for (int32_t i = 0; i < M_max * N; ++i) em = std::max(em, std::fabs(y[i] - y_ref[i]));
+      std::printf("[roofline_verify] q8_0_wmma64_fused6 M=%d max_err=%.6f\n", M_max, em);
+      assert(em < 5e-3f);
+    }
+
+    // Test k_metal_unembed_softcap_q8_0 (M=1) & k_metal_unembed_softcap_q8_0_wmma (M=8, 64)
+    {
+      const float softcap = 30.0f;
+      assert(burst.push_args(*kt.unembed_softcap_q8_0, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, true, err,
+                             x_b.dev_ptr, w_b.dev_ptr, y_b.dev_ptr, int32_t{1}, K, N, softcap));
+      assert(burst.submit_and_wait(err));
+      const auto* y = static_cast<const float*>(y_b.host_ptr);
+      float em = 0.0f;
+      for (int32_t n = 0; n < N; ++n) {
+        const float exp_v = softcap * std::tanh((y_ref[n] - bias[n]) / softcap);
+        em = std::max(em, std::fabs(y[n] - exp_v));
+      }
+      std::printf("[roofline_verify] unembed_softcap_q8_0 M=1 max_err=%.6f\n", em);
+      assert(em < 2e-3f);
+
+      assert(burst.push_args(*kt.unembed_softcap_q8_0_wmma, static_cast<uint32_t>((N + 63) / 64),
+                             static_cast<uint32_t>((M_max + 31) / 32), 1, 128, 1, 1, true, err,
+                             x_b.dev_ptr, w_b.dev_ptr, y_b.dev_ptr, M_max, K, N, softcap));
+      assert(burst.submit_and_wait(err));
+      float emw = 0.0f;
+      for (int32_t m = 0; m < M_max; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          const float exp_v = softcap * std::tanh((y_ref[m * N + n] - bias[n]) / softcap);
+          emw = std::max(emw, std::fabs(y[m * N + n] - exp_v));
+        }
+      }
+      std::printf("[roofline_verify] unembed_softcap_q8_0_wmma M=%d max_err=%.6f\n", M_max, emw);
+      assert(emw < 5e-3f);
+    }
+
+    // Test k_metal_w_o_q8_wmma_sconv_decode (M=4, 8, 16)
+    {
+      MetalUmaAlloc wc4_b{}, sp_b{}, hlive_b{};
+      assert(dev.alloc_shared(static_cast<size_t>(N * 4) * sizeof(float), wc4_b, err));
+      assert(dev.alloc_shared(sizeof(kps::keel::hip_ops::ShortConvSpanDesc), sp_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(3 * N) * sizeof(uint16_t), hlive_b, err));
+      auto* wc4 = static_cast<float*>(wc4_b.host_ptr);
+      for (int32_t i = 0; i < N * 4; ++i) wc4[i] = dist(rng);
+
+      for (int32_t M_cur : {4, 8, 16}) {
+        std::memset(hlive_b.host_ptr, 0, static_cast<size_t>(3 * N) * sizeof(uint16_t));
+        *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(sp_b.host_ptr) = {0, 0, M_cur};
+        assert(burst.push_args(*kt.w_o_q8_wmma_sconv_decode, static_cast<uint32_t>((N + 31) / 32), 1, 1, 128, 1, 1, true, err,
+                               w_b.dev_ptr, x_b.dev_ptr, y_b.dev_ptr, wc4_b.dev_ptr, sp_b.dev_ptr, int32_t{1},
+                               hlive_b.dev_ptr, static_cast<uint16_t*>(nullptr), int32_t{1}, int32_t{0},
+                               M_cur, N, K, int32_t{0}));
+        assert(burst.submit_and_wait(err));
+        const auto* y = static_cast<const float*>(y_b.host_ptr);
+        float em = 0.0f;
+        const float inv5 = 0.4472135955f;
+        for (int32_t c = 0; c < N; ++c) {
+          float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+          for (int32_t m = 0; m < M_cur; ++m) {
+            const float xc = y_ref[m * N + c] - bias[c];
+            const float conv = wc4[c * 4 + 0] * h0 + wc4[c * 4 + 1] * h1 +
+                               wc4[c * 4 + 2] * h2 + wc4[c * 4 + 3] * xc + xc;
+            em = std::max(em, std::fabs(y[m * N + c] - conv * inv5));
+            h0 = h1; h1 = h2;
+            const uint16_t bf = f32_to_bf16_rne(xc);
+            uint32_t u = static_cast<uint32_t>(bf) << 16u;
+            std::memcpy(&h2, &u, 4u);
+          }
+        }
+        std::printf("[roofline_verify] w_o_q8_wmma_sconv_decode M=%d max_err=%.6f\n", M_cur, em);
+        assert(em < 1e-2f);
+      }
+      dev.free_shared(hlive_b); dev.free_shared(sp_b); dev.free_shared(wc4_b);
+    }
+
+    dev.free_shared(y_b); dev.free_shared(bias_b); dev.free_shared(x_b); dev.free_shared(w_b);
+  }
+
+  // =========================================================================
+  // 3. MoE SOA IQ2_XXS W13 & IQ2_S W2 (Decode cnt=1,4,8 & Prefill)
+  // =========================================================================
+  {
+    using namespace kps::keel::inkwell_moe_soa;
+    const int32_t D = 512, inter = 256, M_moe = 32;
+    std::mt19937 rng(34567);
+    std::uniform_int_distribution<uint32_t> bdist(0u, 255u);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> s13(0.0001f, 0.0005f);
+    std::uniform_real_distribution<float> s2(0.00005f, 0.0002f);
+
+    const size_t w13_bytes = iq2xxs_w13_soa_expert_bytes(D, inter);
+    const size_t w2_bytes = iq2s_w2_soa_expert_bytes(D, inter);
+    std::vector<uint8_t> raw_w13(w13_bytes), soa_w13(w13_bytes);
+    std::vector<uint8_t> raw_w2(w2_bytes), soa_w2(w2_bytes);
+    for (int32_t r = 0; r < 2 * inter; ++r) {
+      for (int32_t b = 0; b < D / 256; ++b) {
+        uint8_t* blk = raw_w13.data() + (static_cast<size_t>(r) * (D / 256) + b) * 66u;
+        detail::host_store_u16(blk, detail::host_f32_to_f16_bits(s13(rng)));
+        for (int32_t k = 2; k < 66; ++k) blk[k] = static_cast<uint8_t>(bdist(rng));
+      }
+    }
+    for (int32_t r = 0; r < D; ++r) {
+      for (int32_t b = 0; b < inter / 256; ++b) {
+        uint8_t* blk = raw_w2.data() + (static_cast<size_t>(r) * (inter / 256) + b) * 82u;
+        detail::host_store_u16(blk, detail::host_f32_to_f16_bits(s2(rng)));
+        for (int32_t k = 2; k < 82; ++k) blk[k] = static_cast<uint8_t>(bdist(rng));
+      }
+    }
+    assert(repack_iq2xxs_w13_expert_soa(raw_w13.data(), soa_w13.data(), D, inter));
+    assert(repack_iq2s_w2_expert_soa(raw_w2.data(), soa_w2.data(), D, inter));
+
+    MetalUmaAlloc gu_b{}, dn_b{}, x_b{}, mid_b{}, out_b{}, tk_b{}, btok_b{}, bslot_b{}, cb_b{};
+    assert(dev.alloc_shared(w13_bytes, gu_b, err));
+    assert(dev.alloc_shared(w2_bytes, dn_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_moe * D) * sizeof(float), x_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_moe * inter) * sizeof(float), mid_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_moe * D) * sizeof(float), out_b, err));
+    assert(dev.alloc_shared(sizeof(kps::keel::hip_gemm_moe::ExpertTileTicket), tk_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_moe) * sizeof(int32_t), btok_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_moe) * sizeof(int32_t), bslot_b, err));
+    const auto& iq2s_cb = kps::keel::quant::gguf_iq2s_format_codebook();
+    assert(dev.alloc_shared(iq2s_cb.size() * sizeof(uint64_t), cb_b, err));
+    std::memcpy(gu_b.host_ptr, soa_w13.data(), w13_bytes);
+    std::memcpy(dn_b.host_ptr, soa_w2.data(), w2_bytes);
+    std::memcpy(cb_b.host_ptr, iq2s_cb.data(), iq2s_cb.size() * sizeof(uint64_t));
+
+    auto* xp = static_cast<float*>(x_b.host_ptr);
+    for (int32_t i = 0; i < M_moe * D; ++i) xp[i] = xdist(rng);
+    auto* btok = static_cast<int32_t*>(btok_b.host_ptr);
+    auto* bslot = static_cast<int32_t*>(bslot_b.host_ptr);
+    for (int32_t i = 0; i < M_moe; ++i) { btok[i] = i; bslot[i] = i; }
+
+    std::vector<float> mid_ref(M_moe * inter), out_ref(M_moe * D);
+    for (int32_t m = 0; m < M_moe; ++m) {
+      assert(host_w13_iq2xxs_soa_fdot2_ref(
+          soa_w13.data(), xp + m * D, mid_ref.data() + m * inter, D, inter,
+          kps::keel::hip_gemm_moe::kDefaultSituBeta, kps::keel::hip_gemm_moe::kDefaultSituLinearBeta));
+      assert(host_w2_iq2s_soa_fdot2_ref(
+          soa_w2.data(), mid_ref.data() + m * inter, out_ref.data() + m * D,
+          D, inter, inter));
+    }
+
+    for (int32_t cnt : {1, 4, 8}) {
+      *static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr) = {0, 0, cnt};
+      const MetalKernelInfo* kw13 = (cnt == 1) ? kt.moe_w13_iq2xxs_soa_decode_mc1
+                                               : ((cnt <= 4) ? kt.moe_w13_iq2xxs_soa_decode_mc4
+                                                             : kt.moe_w13_iq2xxs_soa_decode_mc8);
+      const MetalKernelInfo* kw2 = (cnt == 1) ? kt.moe_w2_iq2s_soa_decode_mc1
+                                              : ((cnt <= 4) ? kt.moe_w2_iq2s_soa_decode_mc4
+                                                            : kt.moe_w2_iq2s_soa_decode_mc8);
+      assert(burst.push_args(*kw13, static_cast<uint32_t>((inter + 7) / 8), 1, 1, 128, 1, 1, true, err,
+                             gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,
+                             btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
+                             kps::keel::hip_gemm_moe::kDefaultSituBeta,
+                             kps::keel::hip_gemm_moe::kDefaultSituLinearBeta));
+      assert(burst.push_args(*kw2, static_cast<uint32_t>((D + 15) / 16), 1, 1, 128, 1, 1, true, err,
+                             dn_b.dev_ptr, static_cast<uint64_t>(w2_bytes), mid_b.dev_ptr, tk_b.dev_ptr,
+                             bslot_b.dev_ptr, cb_b.dev_ptr, out_b.dev_ptr, D, inter, inter));
+      assert(burst.submit_and_wait(err));
+      const auto* gm = static_cast<const float*>(mid_b.host_ptr);
+      const auto* go = static_cast<const float*>(out_b.host_ptr);
+      float em13 = 0.0f, em2 = 0.0f;
+      for (int32_t i = 0; i < cnt * inter; ++i) em13 = std::max(em13, std::fabs(gm[i] - mid_ref[i]));
+      for (int32_t i = 0; i < cnt * D; ++i) em2 = std::max(em2, std::fabs(go[i] - out_ref[i]));
+      std::printf("[roofline_verify] moe_soa_decode cnt=%d w13_err=%.6f w2_err=%.6f\n", cnt, em13, em2);
+      assert(em13 < 2e-2f);
+      assert(em2 < 2e-2f);
+    }
+
+    // Prefill W13 & W2 (M=32)
+    {
+      *static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr) = {0, 0, M_moe};
+      assert(burst.push_args(*kt.moe_w13_iq2xxs_soa_prefill, static_cast<uint32_t>((inter + 31) / 32), 1, 1, 128, 1, 1, true, err,
+                             gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,
+                             btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
+                             kps::keel::hip_gemm_moe::kDefaultSituBeta,
+                             kps::keel::hip_gemm_moe::kDefaultSituLinearBeta,
+                             int32_t{0}, int32_t{0}));
+      assert(burst.push_args(*kt.moe_w2_iq2s_soa_prefill, static_cast<uint32_t>((D + 63) / 64), 1, 1, 128, 1, 1, true, err,
+                             dn_b.dev_ptr, static_cast<uint64_t>(w2_bytes), mid_b.dev_ptr, tk_b.dev_ptr,
+                             bslot_b.dev_ptr, cb_b.dev_ptr, out_b.dev_ptr, D, inter, inter,
+                             int32_t{0}, int32_t{0}));
+      assert(burst.submit_and_wait(err));
+      const auto* gm = static_cast<const float*>(mid_b.host_ptr);
+      const auto* go = static_cast<const float*>(out_b.host_ptr);
+      float em13 = 0.0f, em2 = 0.0f;
+      for (int32_t i = 0; i < M_moe * inter; ++i) em13 = std::max(em13, std::fabs(gm[i] - mid_ref[i]));
+      for (int32_t i = 0; i < M_moe * D; ++i) em2 = std::max(em2, std::fabs(go[i] - out_ref[i]));
+      std::printf("[roofline_verify] moe_soa_prefill M=%d w13_err=%.6f w2_err=%.6f\n", M_moe, em13, em2);
+      assert(em13 < 2e-2f);
+      assert(em2 < 2e-2f);
+    }
+
+    dev.free_shared(cb_b); dev.free_shared(bslot_b); dev.free_shared(btok_b); dev.free_shared(tk_b);
+    dev.free_shared(out_b); dev.free_shared(mid_b); dev.free_shared(x_b); dev.free_shared(dn_b); dev.free_shared(gu_b);
+  }
+
+  // =========================================================================
+  // 4. Metal Ops: ShortConv4 Prefill, RelPos Bias Proj, Parallel Tickets
+  // =========================================================================
+  {
+    // 4a. ShortConv4 prefill (static & dyn_w)
+    const int32_t ch = 512, n_rows = 64, hd_dyn = 128, n_kv = ch / hd_dyn, rows_per_wg = 32;
+    std::mt19937 rng(45678);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    MetalUmaAlloc x_b{}, y_b{}, w_b{}, dw_b{}, sp_b{}, h_b{};
+    assert(dev.alloc_shared(n_rows * ch * sizeof(float), x_b, err));
+    assert(dev.alloc_shared(n_rows * ch * sizeof(float), y_b, err));
+    assert(dev.alloc_shared(ch * 4 * sizeof(float), w_b, err));
+    assert(dev.alloc_shared(n_rows * n_kv * 4 * sizeof(float), dw_b, err));
+    assert(dev.alloc_shared(sizeof(kps::keel::hip_ops::ShortConvSpanDesc), sp_b, err));
+    assert(dev.alloc_shared(3 * ch * sizeof(uint16_t), h_b, err));
+    auto* xp = static_cast<float*>(x_b.host_ptr);
+    auto* wp = static_cast<float*>(w_b.host_ptr);
+    auto* dwp = static_cast<float*>(dw_b.host_ptr);
+    auto* hp = static_cast<uint16_t*>(h_b.host_ptr);
+    for (int32_t i = 0; i < n_rows * ch; ++i) xp[i] = dist(rng);
+    for (int32_t i = 0; i < ch * 4; ++i) wp[i] = dist(rng);
+    for (int32_t i = 0; i < n_rows * n_kv * 4; ++i) dwp[i] = dist(rng);
+    for (int32_t i = 0; i < 3 * ch; ++i) hp[i] = f32_to_bf16_rne(dist(rng));
+    *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(sp_b.host_ptr) = {0, 0, n_rows};
+
+    for (int use_dyn : {0, 1}) {
+      assert(burst.push_args(*kt.shortconv4_prefill_f32,
+                             static_cast<uint32_t>((ch + 255) / 256),
+                             static_cast<uint32_t>((n_rows + rows_per_wg - 1) / rows_per_wg), 1, 256, 1, 1, true, err,
+                             x_b.dev_ptr, y_b.dev_ptr, w_b.dev_ptr,
+                             use_dyn ? dw_b.dev_ptr : static_cast<const float*>(nullptr),
+                             use_dyn ? hd_dyn : int32_t{0},
+                             sp_b.dev_ptr, int32_t{1}, h_b.dev_ptr, h_b.dev_ptr,
+                             int32_t{1}, int32_t{0}, ch, int32_t{0}, rows_per_wg));
+      assert(burst.submit_and_wait(err));
+      const auto* yp = static_cast<const float*>(y_b.host_ptr);
+      float em = 0.0f;
+      const float inv_n = use_dyn ? (1.0f / 3.0f) : 0.4472135955f;
+      for (int32_t c = 0; c < ch; ++c) {
+        auto h_val = [&](int idx) {
+          uint32_t u = static_cast<uint32_t>(hp[idx * ch + c]) << 16u;
+          float f; std::memcpy(&f, &u, 4u); return f;
+        };
+        float x0 = h_val(0), x1 = h_val(1), x2 = h_val(2);
+        const int32_t kvh = c / hd_dyn;
+        for (int32_t r = 0; r < n_rows; ++r) {
+          const float x3 = xp[r * ch + c];
+          float w0 = wp[c * 4 + 0], w1 = wp[c * 4 + 1], w2 = wp[c * 4 + 2], w3 = wp[c * 4 + 3];
+          if (use_dyn) {
+            const float* dw = dwp + (r * n_kv + kvh) * 4;
+            w3 += dw[0]; w2 += dw[1]; w1 += dw[2]; w0 += dw[3];
+          }
+          const float ref = (w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3 + x3) * inv_n;
+          em = std::max(em, std::fabs(yp[r * ch + c] - ref));
+          x0 = x1; x1 = x2; x2 = x3;
+        }
+      }
+      std::printf("[roofline_verify] shortconv4_prefill dyn=%d max_err=%.6f\n", use_dyn, em);
+      assert(em < 1e-4f);
+    }
+    dev.free_shared(h_b); dev.free_shared(sp_b); dev.free_shared(dw_b);
+    dev.free_shared(w_b); dev.free_shared(y_b); dev.free_shared(x_b);
+
+    // 4b. RelPos bias projection (+ optional tiled16 & bounded)
+    {
+      const int32_t M_r = 4, H_r = 24, d_rel = 16, rel_ext = 512, active_ext = 192;
+      MetalUmaAlloc rc_b{}, rw_b{}, ro_b{}, ro2_b{};
+      assert(dev.alloc_shared(M_r * H_r * d_rel * sizeof(float), rc_b, err));
+      assert(dev.alloc_shared(rel_ext * d_rel * sizeof(float), rw_b, err));
+      assert(dev.alloc_shared(M_r * H_r * rel_ext * sizeof(float), ro_b, err));
+      assert(dev.alloc_shared(M_r * H_r * rel_ext * sizeof(float), ro2_b, err));
+      auto* rc = static_cast<float*>(rc_b.host_ptr);
+      auto* rw = static_cast<float*>(rw_b.host_ptr);
+      for (int32_t i = 0; i < M_r * H_r * d_rel; ++i) rc[i] = dist(rng);
+      for (int32_t i = 0; i < rel_ext * d_rel; ++i) rw[i] = dist(rng);
+
+      assert(burst.push_args(*kt.relpos_bias_proj_f32,
+                             static_cast<uint32_t>((rel_ext + 255) / 256),
+                             static_cast<uint32_t>(H_r), static_cast<uint32_t>(M_r), 256, 1, 1, true, err,
+                             rc_b.dev_ptr, rw_b.dev_ptr, ro_b.dev_ptr, M_r, H_r, d_rel, rel_ext));
+      assert(burst.submit_and_wait(err));
+      const auto* ro = static_cast<const float*>(ro_b.host_ptr);
+      float em = 0.0f;
+      for (int32_t rh = 0; rh < M_r * H_r; ++rh) {
+        for (int32_t d = 0; d < rel_ext; ++d) {
+          float acc = 0.0f;
+          for (int32_t k = 0; k < d_rel; ++k) acc += rc[rh * d_rel + k] * rw[d * d_rel + k];
+          em = std::max(em, std::fabs(ro[rh * rel_ext + d] - acc));
+        }
+      }
+      assert(em < 1e-4f);
+
+      const MetalKernelInfo* k_tiled = nullptr;
+      if (mod.resolve("k_metal_relpos_bias_proj_tiled16_f32", k_tiled, err)) {
+        const int32_t total_rh = M_r * H_r;
+        assert(burst.push_args(*k_tiled, static_cast<uint32_t>((rel_ext + 63) / 64),
+                               static_cast<uint32_t>((total_rh + 31) / 32), 1, 256, 1, 1, true, err,
+                               rc_b.dev_ptr, rw_b.dev_ptr, ro2_b.dev_ptr, total_rh, rel_ext));
+        assert(burst.submit_and_wait(err));
+        const auto* ro2 = static_cast<const float*>(ro2_b.host_ptr);
+        float em2 = 0.0f;
+        for (int32_t i = 0; i < total_rh * rel_ext; ++i) em2 = std::max(em2, std::fabs(ro2[i] - ro[i]));
+        std::printf("[roofline_verify] relpos_bias_proj_tiled16 max_err=%.6f\n", em2);
+        assert(em2 < 1e-4f);
+      }
+
+      const MetalKernelInfo* k_bounded = nullptr;
+      if (mod.resolve("k_metal_relpos_bias_proj_tiled16_bounded_f32", k_bounded, err)) {
+        std::memset(ro2_b.host_ptr, 0, M_r * H_r * rel_ext * sizeof(float));
+        const int32_t total_rh = M_r * H_r;
+        assert(burst.push_args(*k_bounded, static_cast<uint32_t>((active_ext + 63) / 64),
+                               static_cast<uint32_t>((total_rh + 31) / 32), 1, 256, 1, 1, true, err,
+                               rc_b.dev_ptr, rw_b.dev_ptr, ro2_b.dev_ptr, total_rh, rel_ext, active_ext));
+        assert(burst.submit_and_wait(err));
+        const auto* ro2 = static_cast<const float*>(ro2_b.host_ptr);
+        float em2 = 0.0f;
+        for (int32_t rh = 0; rh < total_rh; ++rh) {
+          for (int32_t d = 0; d < active_ext; ++d) {
+            em2 = std::max(em2, std::fabs(ro2[rh * rel_ext + d] - ro[rh * rel_ext + d]));
+          }
+        }
+        std::printf("[roofline_verify] relpos_bias_proj_tiled16_bounded max_err=%.6f\n", em2);
+        assert(em2 < 1e-4f);
+      }
+      dev.free_shared(ro2_b); dev.free_shared(ro_b); dev.free_shared(rw_b); dev.free_shared(rc_b);
+    }
+
+    // 4c. Parallel moe_build_tickets parity (when present)
+    {
+      const MetalKernelInfo *k_hist = nullptr, *k_scan = nullptr, *k_scat = nullptr;
+      if (mod.resolve("k_metal_moe_hist_blocks", k_hist, err) &&
+          mod.resolve("k_metal_moe_scan_tickets", k_scan, err) &&
+          mod.resolve("k_metal_moe_scatter_slots", k_scat, err)) {
+        const int32_t M_t = 512, n_exp = 128, top_k = 8, total = M_t * top_k, tile_rows = 64, max_tk = 256;
+        MetalUmaAlloc ids_b{}, blk_b{}, eoff1_b{}, eoff2_b{}, btok1_b{}, btok2_b{}, bsl1_b{}, bsl2_b{};
+        MetalUmaAlloc tk1_b{}, tk2_b{}, nt1_b{}, nt2_b{}, s2b1_b{}, s2b2_b{};
+        assert(dev.alloc_shared(total * sizeof(int32_t), ids_b, err));
+        assert(dev.alloc_shared(40 * 256 * sizeof(int32_t), blk_b, err));
+        assert(dev.alloc_shared((n_exp + 1) * sizeof(int32_t), eoff1_b, err));
+        assert(dev.alloc_shared((n_exp + 1) * sizeof(int32_t), eoff2_b, err));
+        assert(dev.alloc_shared(total * sizeof(int32_t), btok1_b, err));
+        assert(dev.alloc_shared(total * sizeof(int32_t), btok2_b, err));
+        assert(dev.alloc_shared(total * sizeof(int32_t), bsl1_b, err));
+        assert(dev.alloc_shared(total * sizeof(int32_t), bsl2_b, err));
+        assert(dev.alloc_shared(max_tk * sizeof(kps::keel::hip_gemm_moe::ExpertTileTicket), tk1_b, err));
+        assert(dev.alloc_shared(max_tk * sizeof(kps::keel::hip_gemm_moe::ExpertTileTicket), tk2_b, err));
+        assert(dev.alloc_shared(sizeof(int32_t), nt1_b, err));
+        assert(dev.alloc_shared(sizeof(int32_t), nt2_b, err));
+        assert(dev.alloc_shared(total * sizeof(int32_t), s2b1_b, err));
+        assert(dev.alloc_shared(total * sizeof(int32_t), s2b2_b, err));
+
+        auto* ids = static_cast<int32_t*>(ids_b.host_ptr);
+        for (int32_t i = 0; i < total; ++i) ids[i] = static_cast<int32_t>(rng() % n_exp);
+
+        assert(burst.push_args(*kt.moe_build_tickets, 1, 1, 1, 256, 1, 1, true, err,
+                               ids_b.dev_ptr, M_t, n_exp, top_k, tile_rows, max_tk,
+                               eoff1_b.dev_ptr, btok1_b.dev_ptr, bsl1_b.dev_ptr,
+                               tk1_b.dev_ptr, nt1_b.dev_ptr, s2b1_b.dev_ptr));
+        assert(burst.push_args(*k_hist, 40, 1, 1, 256, 1, 1, true, err,
+                               ids_b.dev_ptr, total, n_exp, blk_b.dev_ptr));
+        assert(burst.push_args(*k_scan, 1, 1, 1, 256, 1, 1, true, err,
+                               blk_b.dev_ptr, n_exp, tile_rows, max_tk,
+                               eoff2_b.dev_ptr, tk2_b.dev_ptr, nt2_b.dev_ptr));
+        assert(burst.push_args(*k_scat, 40, 1, 1, 256, 1, 1, true, err,
+                               ids_b.dev_ptr, total, n_exp, top_k, blk_b.dev_ptr,
+                               btok2_b.dev_ptr, bsl2_b.dev_ptr, s2b2_b.dev_ptr));
+        assert(burst.submit_and_wait(err));
+
+        const int32_t nt1 = *static_cast<const int32_t*>(nt1_b.host_ptr);
+        const int32_t nt2 = *static_cast<const int32_t*>(nt2_b.host_ptr);
+        assert(nt1 == nt2 && nt1 > 0);
+        assert(std::memcmp(eoff1_b.host_ptr, eoff2_b.host_ptr, (n_exp + 1) * sizeof(int32_t)) == 0);
+        assert(std::memcmp(tk1_b.host_ptr, tk2_b.host_ptr, max_tk * sizeof(kps::keel::hip_gemm_moe::ExpertTileTicket)) == 0);
+        // Verify every slot mapped into its expert's exact bucket range uniquely.
+        const auto* eoff = static_cast<const int32_t*>(eoff2_b.host_ptr);
+        const auto* btok2 = static_cast<const int32_t*>(btok2_b.host_ptr);
+        const auto* bsl2 = static_cast<const int32_t*>(bsl2_b.host_ptr);
+        const auto* s2b2 = static_cast<const int32_t*>(s2b2_b.host_ptr);
+        std::vector<uint8_t> seen(total, 0u);
+        for (int32_t s = 0; s < total; ++s) {
+          const int32_t dst = s2b2[s];
+          const int32_t e = ids[s];
+          assert(dst >= eoff[e] && dst < eoff[e + 1]);
+          assert(seen[dst] == 0u);
+          seen[dst] = 1u;
+          assert(bsl2[dst] == s && btok2[dst] == s / top_k);
+        }
+        std::printf("[roofline_verify] parallel moe_hist/scan/scatter tickets=%d exact parity OK\n", nt2);
+
+        dev.free_shared(s2b2_b); dev.free_shared(s2b1_b);
+        dev.free_shared(nt2_b); dev.free_shared(nt1_b);
+        dev.free_shared(tk2_b); dev.free_shared(tk1_b);
+        dev.free_shared(bsl2_b); dev.free_shared(bsl1_b);
+        dev.free_shared(btok2_b); dev.free_shared(btok1_b);
+        dev.free_shared(eoff2_b); dev.free_shared(eoff1_b);
+        dev.free_shared(blk_b); dev.free_shared(ids_b);
+      }
+    }
+  }
+
+  // =========================================================================
+  // 5. Realistic Inkling-2 Microbenchmarks (enabled via ANNUL_METAL_BENCH=1)
+  // =========================================================================
+  if (run_bench) {
+    std::printf("\n=== APPLE SILICON METAL 3.1 ROOFLINE MICROBENCH (%s) ===\n", dev.device_name().c_str());
+
+    // 5a. FlashAttention Prefill (H=24, KV=8, seq=512, hd=128, swa_win=512, rel_extent=512)
+    {
+      const int32_t H = 24, KV = 8, hd = 128, seq = 512, pt_tok = 64, max_pages = 16, rel_ext = 512;
+      MetalUmaAlloc rows_b{}, q_b{}, pt_b{}, pk16_b{}, pv16_b{}, pk4_b{}, pv4_b{}, sk_b{}, sv_b{};
+      MetalUmaAlloc rclip_b{}, rbw_b{}, sink_b{}, gate_b{}, out_b{};
+      assert(dev.alloc_shared(seq * sizeof(kps::keel::hip_ops::QrkvRowMeta), rows_b, err));
+      assert(dev.alloc_shared(seq * H * hd * sizeof(float), q_b, err));
+      assert(dev.alloc_shared(max_pages * sizeof(int32_t), pt_b, err));
+      assert(dev.alloc_shared(max_pages * pt_tok * KV * hd * sizeof(uint16_t), pk16_b, err));
+      assert(dev.alloc_shared(max_pages * pt_tok * KV * hd * sizeof(uint16_t), pv16_b, err));
+      assert(dev.alloc_shared(max_pages * pt_tok * KV * 64, pk4_b, err));
+      assert(dev.alloc_shared(max_pages * pt_tok * KV * 64, pv4_b, err));
+      assert(dev.alloc_shared(max_pages * pt_tok * KV * sizeof(uint16_t), sk_b, err));
+      assert(dev.alloc_shared(max_pages * pt_tok * KV * sizeof(uint16_t), sv_b, err));
+      assert(dev.alloc_shared(seq * H * 16 * sizeof(float), rclip_b, err));
+      assert(dev.alloc_shared(rel_ext * 16 * sizeof(float), rbw_b, err));
+      assert(dev.alloc_shared(seq * H * sizeof(float), sink_b, err));
+      assert(dev.alloc_shared(seq * H * hd * sizeof(float), gate_b, err));
+      assert(dev.alloc_shared(seq * H * hd * sizeof(float), out_b, err));
+      auto* rows = static_cast<kps::keel::hip_ops::QrkvRowMeta*>(rows_b.host_ptr);
+      for (int32_t i = 0; i < seq; ++i) rows[i] = {0, i};
+      auto* pt = static_cast<int32_t*>(pt_b.host_ptr);
+      for (int32_t p = 0; p < max_pages; ++p) pt[p] = p;
+      // Fill with realistic non-zero random activations so online softmax rescale triggers realistically!
+      {
+        std::mt19937 brng(999);
+        std::uniform_real_distribution<float> bdist(-0.5f, 0.5f);
+        auto* qp = static_cast<float*>(q_b.host_ptr);
+        for (int32_t i = 0; i < seq * H * hd; ++i) qp[i] = bdist(brng);
+        auto* pk16 = static_cast<uint16_t*>(pk16_b.host_ptr);
+        auto* pv16 = static_cast<uint16_t*>(pv16_b.host_ptr);
+        for (int32_t i = 0; i < seq * KV * hd; ++i) {
+          pk16[i] = f32_to_f16_simple(bdist(brng));
+          pv16[i] = f32_to_f16_simple(bdist(brng));
+        }
+        auto* rcp = static_cast<float*>(rclip_b.host_ptr);
+        for (int32_t i = 0; i < seq * H * 16; ++i) rcp[i] = bdist(brng);
+        auto* rwp = static_cast<float*>(rbw_b.host_ptr);
+        for (int32_t i = 0; i < rel_ext * 16; ++i) rwp[i] = bdist(brng);
+      }
+      const uint32_t gy = static_cast<uint32_t>((seq + 31) / 32);
+
+      const double us_swa = bench_gpu_batched_us(burst, err, 2, 6, 4, [&] {
+        assert(burst.push_args(*kt.flash_attn_prefill_swa_f16, static_cast<uint32_t>(H), gy, 1, 128, 1, 1, true, err,
+                               rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+                               pk16_b.dev_ptr, pv16_b.dev_ptr, static_cast<const float*>(nullptr),
+                               sink_b.dev_ptr, gate_b.dev_ptr, out_b.dev_ptr,
+                               H, KV, hd, pt_tok, int32_t{512}, int32_t{512}, rel_ext, true,
+                               rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+      });
+      const double us_tq4 = bench_gpu_batched_us(burst, err, 2, 6, 4, [&] {
+        assert(burst.push_args(*kt.flash_attn_prefill_global_tq4, static_cast<uint32_t>(H), gy, 1, 128, 1, 1, true, err,
+                               rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+                               pk4_b.dev_ptr, pv4_b.dev_ptr, sk_b.dev_ptr, sv_b.dev_ptr,
+                               static_cast<const float*>(nullptr),
+                               sink_b.dev_ptr, gate_b.dev_ptr, out_b.dev_ptr,
+                               H, KV, hd, pt_tok, int32_t{512}, int32_t{0}, rel_ext, false,
+                               rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+      });
+      std::printf("[BENCH] flash_attn_prefill (H=24,KV=8,seq=512,maxThr=%u/%u): swa_f16=%.1f us | global_tq4=%.1f us\n",
+                  kt.flash_attn_prefill_swa_f16->max_threads_per_threadgroup,
+                  kt.flash_attn_prefill_global_tq4->max_threads_per_threadgroup,
+                  us_swa, us_tq4);
+
+      const MetalKernelInfo *k_d8_swa = nullptr, *k_d8_tq4 = nullptr;
+      if (mod.resolve("k_metal_flash_attn_prefill_dsplit8_swa_f16", k_d8_swa, err) &&
+          mod.resolve("k_metal_flash_attn_prefill_dsplit8_global_tq4", k_d8_tq4, err)) {
+        const uint32_t d8_gy = static_cast<uint32_t>((seq + 31) / 32);
+        const double us_d8_swa = bench_gpu_batched_us(burst, err, 2, 6, 4, [&] {
+          assert(burst.push_args(*k_d8_swa, static_cast<uint32_t>(H), d8_gy, 1, 256, 1, 1, true, err,
+                                 rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+                                 pk16_b.dev_ptr, pv16_b.dev_ptr, static_cast<const float*>(nullptr),
+                                 sink_b.dev_ptr, gate_b.dev_ptr, out_b.dev_ptr,
+                                 H, KV, hd, pt_tok, int32_t{512}, int32_t{512}, rel_ext, true,
+                                 rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+        });
+        const double us_d8_tq4 = bench_gpu_batched_us(burst, err, 2, 6, 4, [&] {
+          assert(burst.push_args(*k_d8_tq4, static_cast<uint32_t>(H), d8_gy, 1, 256, 1, 1, true, err,
+                                 rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+                                 pk4_b.dev_ptr, pv4_b.dev_ptr, sk_b.dev_ptr, sv_b.dev_ptr,
+                                 static_cast<const float*>(nullptr),
+                                 sink_b.dev_ptr, gate_b.dev_ptr, out_b.dev_ptr,
+                                 H, KV, hd, pt_tok, int32_t{512}, int32_t{0}, rel_ext, false,
+                                 rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+        });
+        std::printf("[BENCH] flash_attn_prefill_dsplit8 (H=24,KV=8,seq=512,maxThr=%u/%u): swa_f16=%.1f us | global_tq4=%.1f us\n",
+                    k_d8_swa->max_threads_per_threadgroup, k_d8_tq4->max_threads_per_threadgroup,
+                    us_d8_swa, us_d8_tq4);
+      }
+
+      const MetalKernelInfo *k_gqa_swa = nullptr, *k_gqa_tq4 = nullptr;
+      if (mod.resolve("k_metal_flash_attn_prefill_gqa_swa_f16", k_gqa_swa, err) &&
+          mod.resolve("k_metal_flash_attn_prefill_gqa_global_tq4", k_gqa_tq4, err)) {
+        const uint32_t gqa_gy = static_cast<uint32_t>((seq + 15) / 16);
+        const double us_gqa_swa = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*k_gqa_swa, static_cast<uint32_t>(KV), gqa_gy, 1, 128, 1, 1, false, err,
+                                 rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+                                 pk16_b.dev_ptr, pv16_b.dev_ptr, static_cast<const float*>(nullptr),
+                                 sink_b.dev_ptr, gate_b.dev_ptr, out_b.dev_ptr,
+                                 H, KV, hd, pt_tok, int32_t{512}, int32_t{512}, rel_ext, true,
+                                 rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+          assert(burst.submit_and_wait(err));
+        });
+        const double us_gqa_tq4 = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*k_gqa_tq4, static_cast<uint32_t>(KV), gqa_gy, 1, 128, 1, 1, false, err,
+                                 rows_b.dev_ptr, int32_t{0}, seq, q_b.dev_ptr, pt_b.dev_ptr, max_pages,
+                                 pk4_b.dev_ptr, pv4_b.dev_ptr, sk_b.dev_ptr, sv_b.dev_ptr,
+                                 static_cast<const float*>(nullptr),
+                                 sink_b.dev_ptr, gate_b.dev_ptr, out_b.dev_ptr,
+                                 H, KV, hd, pt_tok, int32_t{512}, int32_t{0}, rel_ext, false,
+                                 rclip_b.dev_ptr, rbw_b.dev_ptr, static_cast<uint16_t*>(nullptr)));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] flash_attn_prefill_gqa (H=24,KV=8,seq=512): swa_f16=%.1f us | global_tq4=%.1f us\n",
+                    us_gqa_swa, us_gqa_tq4);
+      }
+
+      dev.free_shared(out_b); dev.free_shared(gate_b); dev.free_shared(sink_b);
+      dev.free_shared(rbw_b); dev.free_shared(rclip_b);
+      dev.free_shared(sv_b); dev.free_shared(sk_b);
+      dev.free_shared(pv4_b); dev.free_shared(pk4_b);
+      dev.free_shared(pv16_b); dev.free_shared(pk16_b);
+      dev.free_shared(pt_b); dev.free_shared(q_b); dev.free_shared(rows_b);
+    }
+
+    // 5b. Q8_0 Dense GEMV/WMMA (K=2880, N=3072, M=1,4,8,16,64,256) + W_o SConv + Unembed (V=32768)
+    {
+      const int32_t K = 2880, N = 3072, M_max = 256;
+      const size_t row_bytes = static_cast<size_t>(K / 32) * 34u;
+      MetalUmaAlloc w_b{}, x_b{}, y_b{}, wc4_b{}, sp_b{}, hlive_b{};
+      assert(dev.alloc_shared(static_cast<size_t>(N) * row_bytes, w_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_max * K) * sizeof(float), x_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_max * N) * sizeof(float), y_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(N * 4) * sizeof(float), wc4_b, err));
+      assert(dev.alloc_shared(sizeof(kps::keel::hip_ops::ShortConvSpanDesc), sp_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(3 * N) * sizeof(uint16_t), hlive_b, err));
+
+      // M=1 GEMV
+      FusedQ8Slabs6 sl1{};
+      sl1.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+      sl1.y[0] = static_cast<float*>(y_b.dev_ptr);
+      sl1.n[0] = N; sl1.off[0] = 0; sl1.off[1] = N;
+      const double us_m1 = bench_gpu_us(4, 20, [&] {
+        assert(burst.push_args(*kt.q8_0_gemv_fused6, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, false, err,
+                               sl1, x_b.dev_ptr, static_cast<const float*>(nullptr), int32_t{1}, K, int32_t{1}));
+        assert(burst.submit_and_wait(err));
+      });
+      std::printf("[BENCH] q8_0_gemv_fused6 (K=2880,N=3072) M=1: %.1f us\n", us_m1);
+
+      FusedQ8Slabs6 slw{};
+      slw.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+      slw.y[0] = static_cast<float*>(y_b.dev_ptr);
+      slw.n[0] = N; slw.off[0] = 0; slw.off[1] = (N + 63) / 64;
+      for (int32_t M_cur : {4, 8, 16, 64, 256}) {
+        const double us_w = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*kt.q8_0_wmma_fused6, static_cast<uint32_t>(slw.off[1]),
+                                 static_cast<uint32_t>((M_cur + 31) / 32), 1, 128, 1, 1, false, err,
+                                 slw, x_b.dev_ptr, static_cast<const float*>(nullptr), M_cur, K, int32_t{1}, int32_t{0}));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] q8_0_wmma_fused6 (K=2880,N=3072) M=%d: %.1f us\n", M_cur, us_w);
+      }
+
+      const MetalKernelInfo* k_q8_64 = nullptr;
+      if (mod.resolve("k_metal_q8_0_wmma64_fused6", k_q8_64, err)) {
+        for (int32_t M_cur : {64, 256}) {
+          const double us_w = bench_gpu_us(4, 15, [&] {
+            assert(burst.push_args(*k_q8_64, static_cast<uint32_t>(slw.off[1]),
+                                   static_cast<uint32_t>((M_cur + 63) / 64), 1, 256, 1, 1, false, err,
+                                   slw, x_b.dev_ptr, static_cast<const float*>(nullptr), M_cur, K, int32_t{1}, int32_t{0}));
+            assert(burst.submit_and_wait(err));
+          });
+          std::printf("[BENCH] q8_0_wmma64_fused6 (K=2880,N=3072) M=%d: %.1f us\n", M_cur, us_w);
+        }
+      }
+
+      for (int32_t M_cur : {4, 8, 16}) {
+        *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(sp_b.host_ptr) = {0, 0, M_cur};
+        const double us_wo = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*kt.w_o_q8_wmma_sconv_decode, static_cast<uint32_t>((N + 31) / 32), 1, 1, 128, 1, 1, false, err,
+                                 w_b.dev_ptr, x_b.dev_ptr, y_b.dev_ptr, wc4_b.dev_ptr, sp_b.dev_ptr, int32_t{1},
+                                 hlive_b.dev_ptr, static_cast<uint16_t*>(nullptr), int32_t{1}, int32_t{0},
+                                 M_cur, N, K, int32_t{0}));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] w_o_q8_wmma_sconv_decode (K=2880,D=3072) M=%d: %.1f us\n", M_cur, us_wo);
+      }
+
+      // Unembed Q8_0 M=1 (V=32768, K=2880)
+      {
+        const int32_t V = 32768;
+        MetalUmaAlloc wu_b{}, lo_b{};
+        assert(dev.alloc_shared(static_cast<size_t>(V) * row_bytes, wu_b, err));
+        assert(dev.alloc_shared(static_cast<size_t>(V) * sizeof(float), lo_b, err));
+        const double us_un = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*kt.unembed_softcap_q8_0, static_cast<uint32_t>((V + 3) / 4), 1, 1, 128, 1, 1, false, err,
+                                 x_b.dev_ptr, wu_b.dev_ptr, lo_b.dev_ptr, int32_t{1}, K, V, 30.0f));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] unembed_softcap_q8_0 (V=32768,K=2880) M=1: %.1f us\n", us_un);
+        dev.free_shared(lo_b); dev.free_shared(wu_b);
+      }
+
+      dev.free_shared(hlive_b); dev.free_shared(sp_b); dev.free_shared(wc4_b);
+      dev.free_shared(y_b); dev.free_shared(x_b); dev.free_shared(w_b);
+    }
+
+    // 5c. MoE SOA IQ2_XXS W13 & IQ2_S W2 (D=4608, inter=2304, 8 experts/tickets)
+    {
+      using namespace kps::keel::inkwell_moe_soa;
+      const int32_t D = 4608, inter = 2304, n_tk = 8, max_cnt = 64;
+      const size_t w13_bytes = iq2xxs_w13_soa_expert_bytes(D, inter);
+      const size_t w2_bytes = iq2s_w2_soa_expert_bytes(D, inter);
+      MetalUmaAlloc gu_b{}, dn_b{}, x_b{}, mid_b{}, out_b{}, tk_b{}, btok_b{}, bslot_b{}, cb_b{};
+      assert(dev.alloc_shared(w13_bytes * n_tk, gu_b, err));
+      assert(dev.alloc_shared(w2_bytes * n_tk, dn_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(max_cnt * D) * sizeof(float), x_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_tk * max_cnt * inter) * sizeof(float), mid_b, err));
+      assert(dev.alloc_shared(static_cast<size_t>(n_tk * max_cnt * D) * sizeof(float), out_b, err));
+      assert(dev.alloc_shared(n_tk * sizeof(kps::keel::hip_gemm_moe::ExpertTileTicket), tk_b, err));
+      assert(dev.alloc_shared(n_tk * max_cnt * sizeof(int32_t), btok_b, err));
+      assert(dev.alloc_shared(n_tk * max_cnt * sizeof(int32_t), bslot_b, err));
+      const auto& iq2s_cb = kps::keel::quant::gguf_iq2s_format_codebook();
+      assert(dev.alloc_shared(iq2s_cb.size() * sizeof(uint64_t), cb_b, err));
+      std::memcpy(cb_b.host_ptr, iq2s_cb.data(), iq2s_cb.size() * sizeof(uint64_t));
+      auto* btok = static_cast<int32_t*>(btok_b.host_ptr);
+      auto* bslot = static_cast<int32_t*>(bslot_b.host_ptr);
+      for (int32_t i = 0; i < n_tk * max_cnt; ++i) { btok[i] = i % max_cnt; bslot[i] = i; }
+
+      for (int32_t cnt : {1, 4, 8}) {
+        auto* tks = static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr);
+        for (int32_t e = 0; e < n_tk; ++e) tks[e] = {e, e * max_cnt, cnt};
+        const MetalKernelInfo* kw13 = (cnt == 1) ? kt.moe_w13_iq2xxs_soa_decode_mc1
+                                                 : ((cnt <= 4) ? kt.moe_w13_iq2xxs_soa_decode_mc4
+                                                               : kt.moe_w13_iq2xxs_soa_decode_mc8);
+        const MetalKernelInfo* kw2 = (cnt == 1) ? kt.moe_w2_iq2s_soa_decode_mc1
+                                                : ((cnt <= 4) ? kt.moe_w2_iq2s_soa_decode_mc4
+                                                              : kt.moe_w2_iq2s_soa_decode_mc8);
+        const double us13 = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*kw13, static_cast<uint32_t>((inter + 7) / 8), static_cast<uint32_t>(n_tk), 1, 128, 1, 1, false, err,
+                                 gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,
+                                 btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
+                                 kps::keel::hip_gemm_moe::kDefaultSituBeta,
+                                 kps::keel::hip_gemm_moe::kDefaultSituLinearBeta));
+          assert(burst.submit_and_wait(err));
+        });
+        const double us2 = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*kw2, static_cast<uint32_t>((D + 15) / 16), static_cast<uint32_t>(n_tk), 1, 128, 1, 1, false, err,
+                                 dn_b.dev_ptr, static_cast<uint64_t>(w2_bytes), mid_b.dev_ptr, tk_b.dev_ptr,
+                                 bslot_b.dev_ptr, cb_b.dev_ptr, out_b.dev_ptr, D, inter, inter));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] moe_soa_decode (D=4608,inter=2304,8exp) cnt=%d: w13=%.1f us | w2=%.1f us\n",
+                    cnt, us13, us2);
+      }
+
+      // Prefill (cnt=64 per expert x 8 experts)
+      {
+        auto* tks = static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr);
+        for (int32_t e = 0; e < n_tk; ++e) tks[e] = {e, e * max_cnt, max_cnt};
+        const double us13 = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*kt.moe_w13_iq2xxs_soa_prefill, static_cast<uint32_t>((inter + 31) / 32),
+                                 static_cast<uint32_t>(n_tk), 1, 128, 1, 1, false, err,
+                                 gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,
+                                 btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
+                                 kps::keel::hip_gemm_moe::kDefaultSituBeta,
+                                 kps::keel::hip_gemm_moe::kDefaultSituLinearBeta,
+                                 int32_t{0}, int32_t{0}));
+          assert(burst.submit_and_wait(err));
+        });
+        const double us2 = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*kt.moe_w2_iq2s_soa_prefill, static_cast<uint32_t>((D + 63) / 64),
+                                 static_cast<uint32_t>(n_tk), 1, 128, 1, 1, false, err,
+                                 dn_b.dev_ptr, static_cast<uint64_t>(w2_bytes), mid_b.dev_ptr, tk_b.dev_ptr,
+                                 bslot_b.dev_ptr, cb_b.dev_ptr, out_b.dev_ptr, D, inter, inter,
+                                 int32_t{0}, int32_t{0}));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] moe_soa_prefill (D=4608,inter=2304,8exp,cnt=64): w13=%.1f us | w2=%.1f us\n",
+                    us13, us2);
+      }
+
+      dev.free_shared(cb_b); dev.free_shared(bslot_b); dev.free_shared(btok_b); dev.free_shared(tk_b);
+      dev.free_shared(out_b); dev.free_shared(mid_b); dev.free_shared(x_b); dev.free_shared(dn_b); dev.free_shared(gu_b);
+    }
+
+    // 5d. Metal Ops Bench (batched GPU kernel time, amortizing command-buffer submit overhead!):
+    {
+      const int32_t ch = 4608, n_rows = 512, rows_per_wg = 32;
+      MetalUmaAlloc x_b{}, y_b{}, w_b{}, sp_b{}, h_b{};
+      assert(dev.alloc_shared(n_rows * ch * sizeof(float), x_b, err));
+      assert(dev.alloc_shared(n_rows * ch * sizeof(float), y_b, err));
+      assert(dev.alloc_shared(ch * 4 * sizeof(float), w_b, err));
+      assert(dev.alloc_shared(sizeof(kps::keel::hip_ops::ShortConvSpanDesc), sp_b, err));
+      assert(dev.alloc_shared(3 * ch * sizeof(uint16_t), h_b, err));
+      *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(sp_b.host_ptr) = {0, 0, n_rows};
+      const double us_sc = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+        assert(burst.push_args(*kt.shortconv4_prefill_f32,
+                               static_cast<uint32_t>(((ch / 4) + 255) / 256),
+                               static_cast<uint32_t>((n_rows + rows_per_wg - 1) / rows_per_wg), 1, 256, 1, 1, true, err,
+                               x_b.dev_ptr, y_b.dev_ptr, w_b.dev_ptr,
+                               static_cast<const float*>(nullptr), int32_t{0},
+                               sp_b.dev_ptr, int32_t{1}, h_b.dev_ptr, h_b.dev_ptr,
+                               int32_t{1}, int32_t{0}, ch, int32_t{0}, rows_per_wg));
+      });
+      std::printf("[BENCH] shortconv4_prefill float4 (ch=4608,rows=512,batched): %.1f us\n", us_sc);
+      dev.free_shared(h_b); dev.free_shared(sp_b); dev.free_shared(w_b); dev.free_shared(y_b); dev.free_shared(x_b);
+
+      const int32_t M_r = 8, H_r = 24, d_rel = 16, rel_ext = 4096, active_ext = 256;
+      MetalUmaAlloc rc_b{}, rw_b{}, ro_b{};
+      assert(dev.alloc_shared(M_r * H_r * d_rel * sizeof(float), rc_b, err));
+      assert(dev.alloc_shared(rel_ext * d_rel * sizeof(float), rw_b, err));
+      assert(dev.alloc_shared(M_r * H_r * rel_ext * sizeof(float), ro_b, err));
+      const double us_rp = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+        assert(burst.push_args(*kt.relpos_bias_proj_f32,
+                               static_cast<uint32_t>((rel_ext + 255) / 256),
+                               static_cast<uint32_t>(H_r), static_cast<uint32_t>(M_r), 256, 1, 1, true, err,
+                               rc_b.dev_ptr, rw_b.dev_ptr, ro_b.dev_ptr, M_r, H_r, d_rel, rel_ext));
+      });
+      std::printf("[BENCH] relpos_bias_proj_f32 (M=8,H=24,ext=4096,batched): %.1f us\n", us_rp);
+      const MetalKernelInfo *k_tiled = nullptr, *k_bounded = nullptr;
+      if (mod.resolve("k_metal_relpos_bias_proj_tiled16_f32", k_tiled, err)) {
+        const int32_t total_rh = M_r * H_r;
+        const double us_t = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+          assert(burst.push_args(*k_tiled, static_cast<uint32_t>((rel_ext + 63) / 64),
+                                 static_cast<uint32_t>((total_rh + 31) / 32), 1, 256, 1, 1, true, err,
+                                 rc_b.dev_ptr, rw_b.dev_ptr, ro_b.dev_ptr, total_rh, rel_ext));
+        });
+        std::printf("[BENCH] relpos_bias_proj_tiled16_f32 (M=8,H=24,ext=4096,batched): %.1f us\n", us_t);
+      }
+      if (mod.resolve("k_metal_relpos_bias_proj_tiled16_bounded_f32", k_bounded, err)) {
+        const int32_t total_rh = M_r * H_r;
+        const double us_b = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+          assert(burst.push_args(*k_bounded, static_cast<uint32_t>((active_ext + 63) / 64),
+                                 static_cast<uint32_t>((total_rh + 31) / 32), 1, 256, 1, 1, true, err,
+                                 rc_b.dev_ptr, rw_b.dev_ptr, ro_b.dev_ptr, total_rh, rel_ext, active_ext));
+        });
+        std::printf("[BENCH] relpos_bias_proj_tiled16_bounded_f32 (active=256/4096,batched): %.1f us\n", us_b);
+      }
+      dev.free_shared(ro_b); dev.free_shared(rw_b); dev.free_shared(rc_b);
+
+      // Parallel moe_build_tickets bench (M=2048, top_k=8 -> 16384 slots)
+      const int32_t M_t = 2048, n_exp = 128, top_k = 8, total = M_t * top_k, tile_rows = 64, max_tk = 512;
+      MetalUmaAlloc ids_b{}, blk_b{}, eoff_b{}, btok_b{}, bsl_b{}, tk_b{}, nt_b{}, s2b_b{};
+      assert(dev.alloc_shared(total * sizeof(int32_t), ids_b, err));
+      assert(dev.alloc_shared(40 * 256 * sizeof(int32_t), blk_b, err));
+      assert(dev.alloc_shared((n_exp + 1) * sizeof(int32_t), eoff_b, err));
+      assert(dev.alloc_shared(total * sizeof(int32_t), btok_b, err));
+      assert(dev.alloc_shared(total * sizeof(int32_t), bsl_b, err));
+      assert(dev.alloc_shared(max_tk * sizeof(kps::keel::hip_gemm_moe::ExpertTileTicket), tk_b, err));
+      assert(dev.alloc_shared(sizeof(int32_t), nt_b, err));
+      assert(dev.alloc_shared(total * sizeof(int32_t), s2b_b, err));
+      auto* ids = static_cast<int32_t*>(ids_b.host_ptr);
+      for (int32_t i = 0; i < total; ++i) ids[i] = (i * 37) % n_exp;
+
+      const double us_tk1 = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+        assert(burst.push_args(*kt.moe_build_tickets, 1, 1, 1, 256, 1, 1, true, err,
+                               ids_b.dev_ptr, M_t, n_exp, top_k, tile_rows, max_tk,
+                               eoff_b.dev_ptr, btok_b.dev_ptr, bsl_b.dev_ptr,
+                               tk_b.dev_ptr, nt_b.dev_ptr, s2b_b.dev_ptr));
+      });
+      std::printf("[BENCH] moe_build_tickets 1-WG (M=2048,top8=16384,batched): %.1f us\n", us_tk1);
+
+      const MetalKernelInfo *k_hist = nullptr, *k_scan = nullptr, *k_scat = nullptr;
+      if (mod.resolve("k_metal_moe_hist_blocks", k_hist, err) &&
+          mod.resolve("k_metal_moe_scan_tickets", k_scan, err) &&
+          mod.resolve("k_metal_moe_scatter_slots", k_scat, err)) {
+        const double us_tkp = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+          assert(burst.push_args(*k_hist, 40, 1, 1, 256, 1, 1, true, err,
+                                 ids_b.dev_ptr, total, n_exp, blk_b.dev_ptr));
+          assert(burst.push_args(*k_scan, 1, 1, 1, 256, 1, 1, true, err,
+                                 blk_b.dev_ptr, n_exp, tile_rows, max_tk,
+                                 eoff_b.dev_ptr, tk_b.dev_ptr, nt_b.dev_ptr));
+          assert(burst.push_args(*k_scat, 40, 1, 1, 256, 1, 1, true, err,
+                                 ids_b.dev_ptr, total, n_exp, top_k, blk_b.dev_ptr,
+                                 btok_b.dev_ptr, bsl_b.dev_ptr, s2b_b.dev_ptr));
+        });
+        std::printf("[BENCH] moe_hist+scan+scatter 40-WG (M=2048,top8=16384,batched): %.1f us\n", us_tkp);
+      }
+      dev.free_shared(s2b_b); dev.free_shared(nt_b); dev.free_shared(tk_b);
+      dev.free_shared(bsl_b); dev.free_shared(btok_b); dev.free_shared(eoff_b);
+      dev.free_shared(blk_b); dev.free_shared(ids_b);
+    }
+  }
+
+  dev.shutdown();
+}
+
 }  // namespace
 
 int main() {
   test_packer_layout();
   test_device_arena_burst_and_simdgroup();
+  test_roofline_kernels_correctness_and_bench();
   return 0;
 }
