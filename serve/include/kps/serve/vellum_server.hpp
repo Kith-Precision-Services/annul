@@ -569,6 +569,7 @@ struct VellumServerConfig {
   int32_t solospec_carry_top_k{8};
   int32_t solospec_max_batch{4};
   bool solospec_tree_mode{true};
+  bool adaptive_b4{false};
   const kps::keel::solospec::SoloSpecLiteTreeHead* solospec_litetree{nullptr};
   bool enable_tool_grammar{true};
   float dry_default{0};
@@ -1102,6 +1103,7 @@ class VellumServer {
   enum class SlotPhase : uint8_t { Idle = 0, Prefill = 1, Decode = 2 };
 
   struct SlotRuntime {
+    kps::keel::solospec::B4VerifyCosts b4_costs{};
     int32_t id{0};
     uint64_t scope_id{0};
     uint64_t lease_generation{0};
@@ -1750,6 +1752,7 @@ class VellumServer {
     s.step_is_tree = false;
     s.carry_state.clear();
     s.draft_rng.seed(s.task->request_id ^ 0x764c4d4452414654ULL);
+    s.b4_costs = {};
     s.t_start = std::chrono::steady_clock::now();
     s.t_prefill_done = s.t_start;
     s.sse_role_emitted = false;
@@ -2254,7 +2257,11 @@ class VellumServer {
           (n_decode_ready == 0) ||
           (any_pure_prefill_waiting && decode_steps_since_pure_prefill_ >= 1);
 
-      const auto t_step0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      const bool adaptive_b4 = cfg_.adaptive_b4 && !backend_.arch().is_looped &&
+                               cfg_.solospec_tree_mode && cfg_.solospec_block == 4 &&
+                               cfg_.solospec_verify_nodes == 4;
+      const auto t_step0 = (step_prof || adaptive_b4) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      bool measure_b4 = false;
       double dspark_ms = 0.0;
       double snap_ms = 0.0;
       double fwd_ms = 0.0;
@@ -2506,11 +2513,12 @@ class VellumServer {
                     hedge.seed = (s.task->request_id * 0x9e3779b97f4a7c15ull) ^
                                  (static_cast<uint64_t>(s.kv_len) * 0xd6e8feb86659fd93ull);
                   }
+                  measure_b4 = adaptive_b4 && K == 1 && eff_block == 4 && eff_verify == 4;
                   if (!kps::keel::solospec::build_verify_tree(
                           s.pending_input_token, s.kv_len, eff_verify, dcands, plan,
                           cfg_.solospec_litetree, nullptr, vocab_unpadded_,
-                          owner_h, hidden_d, hedge, emb_lookup) ||
-                      plan.n_nodes != eff_verify) {
+                          owner_h, hidden_d, hedge, emb_lookup, measure_b4 ? &s.b4_costs : nullptr) ||
+                      (measure_b4 ? (plan.n_nodes < 2 || plan.n_nodes > eff_verify) : plan.n_nodes != eff_verify)) {
                     all_ok = false;
                     break;
                   }
@@ -2542,7 +2550,7 @@ class VellumServer {
                 }
               }
               if (all_ok) {
-                uniform_n_draft = eff_verify - 1;
+                uniform_n_draft = measure_b4 ? decode_slots[0]->step_tree.n_nodes - 1 : eff_verify - 1;
                 step_used_solospec = true;
               }
             }
@@ -2777,6 +2785,7 @@ class VellumServer {
               : 0;
       std::string fwd_err;
       const auto t_fw0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      measure_b4 = measure_b4 && any_step_solospec && frame.prefill_owners == 0;
       bool fwd_ok = try_forward_with_eviction(
           frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err,
           verify_carry_k, &carry_topk_ready);
@@ -3121,6 +3130,10 @@ class VellumServer {
           for (auto& dc : deferred_commits) {
             auto& s = *dc.slot;
             s.kv_len = s.snapshot_base_pos + dc.keep_count;
+            if (measure_b4 && !dc.cancelled && !dc.finished) {
+              s.b4_costs.observe(s.step_tree.n_nodes, std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t_step0).count());
+            }
             s.snapshot_active = false;
             s.dspark_taps_stale = !capture_taps;
             if (dc.cancelled) {

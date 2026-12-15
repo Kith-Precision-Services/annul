@@ -2647,6 +2647,41 @@ struct GumbelHedgeParams {
   return true;
 }
 
+// One owner's B4 verify costs. A topological prefix remains a complete
+// verification tree; its expected progress is the sum of node reach masses.
+struct B4VerifyCosts {
+  std::array<double, 5> ms{};
+  std::array<int, 5> observations{};
+
+  void observe(int n, double elapsed_ms) noexcept {
+    if (n < 2 || n > 4 || !std::isfinite(elapsed_ms) || elapsed_ms <= 0) return;
+    const auto i = static_cast<size_t>(n);
+    // Discard first-use graph setup once a second sample is available.
+    ms[i] = observations[i] < 2 ? elapsed_ms : ms[i] + 0.125 * (elapsed_ms - ms[i]);
+    if (observations[i] < 2) ++observations[i];
+  }
+
+  int width(const std::array<double, 4>& reach) const noexcept {
+    for (int n = 4; n >= 2; --n) {
+      if (observations[n] < 2) return n;
+    }
+    double progress = 1.0;
+    double best = 0.0;
+    int chosen = 4;
+    for (int n = 2; n <= 4; ++n) {
+      const double mass = reach[n - 1];
+      if (!std::isfinite(mass) || mass < 0 || mass > 1.0) return 4;
+      progress += mass;
+      const double rate = progress / ms[n];
+      if (rate >= best) {
+        best = rate;
+        chosen = n;
+      }
+    }
+    return chosen;
+  }
+};
+
 // Per-depth drafter candidate list (top-K token IDs and log probabilities).
 struct DraftDepthCandidates {
   std::vector<int32_t> token_ids;
@@ -2668,7 +2703,8 @@ struct DraftDepthCandidates {
     const float* depth_hidden_states = nullptr,  // optional [depth_candidates.size(), hidden_dim]
     int32_t hidden_dim = 0,
     const GumbelHedgeParams& hedge = {},
-    TokenEmbedLookup embed_lookup = {}) {
+    TokenEmbedLookup embed_lookup = {},
+    const B4VerifyCosts* b4_costs = nullptr) {
   if (max_nodes < 1 || max_nodes > kMaxTreeNodes || base_pos < 0) return false;
 
   out_plan = VellumTreePlan{};
@@ -2798,9 +2834,13 @@ struct DraftDepthCandidates {
     out_plan.depth[static_cast<size_t>(u)] = top.depth;
     out_plan.logical_pos[static_cast<size_t>(u)] = base_pos + top.depth;
     node_cum_logp[static_cast<size_t>(u)] = top.cum_log_prob;
-    expand_node(u);
+    if (out_plan.n_nodes < max_nodes) expand_node(u);
   }
 
+  if (b4_costs && max_nodes == 4 && out_plan.n_nodes == 4) {
+    out_plan.n_nodes = b4_costs->width({1.0, std::exp(node_cum_logp[1]),
+                                        std::exp(node_cum_logp[2]), std::exp(node_cum_logp[3])});
+  }
   return out_plan.rebuild_metadata() && out_plan.validate();
 }
 
