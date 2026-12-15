@@ -735,8 +735,37 @@ void test_top_k_two_stage_cutoff_exactness() {
 
 }  // namespace
 
+static void test_dry() {
+  const float raw[] = {-8, -8, -8, 3, 2};
+  auto check = [&](VellumSamplerParams p, uint32_t want) {
+    NativeVellumSampler s(5, p);
+    for (auto id : {0,1,2,3}) s.accept(id, false);
+    for (auto id : {0,1,2}) s.accept(id);
+    require(s.sample_logits(raw, 5) == want, "DRY target");
+    const auto vr = s.verify_draft(raw, 5, 3, {{3,1}});
+    require(vr.token == want && vr.accepted == (want == 3), "DRY verifier");
+    require(s.sample_logits(raw, 5) == want && raw[3] == 3, "no speculative history or logit mutation");
+  };
+  VellumSamplerParams p;
+  check(p,3);
+  p.dry.multiplier = 0.8f;
+  check(p,4);
+  p.temperature = 1;
+  p.top_k = 1;
+  check(p,4);
+  p.dry.last_n = 4;
+  check(p,3);
+  p.dry.last_n = -1;
+  p.piece = [](uint32_t i) { return std::to_string(i); };
+  p.dry.breakers = {"12"};
+  check(p,3);
+  p.dry.breakers.clear();
+  check(p,4);
+}
+
 int main() {
   try {
+    test_dry();
     test_inkling_tool_required_and_memo();
     test_inkling_tool_auto_lazy();
     test_sampler_validation_greedy_and_clone();
