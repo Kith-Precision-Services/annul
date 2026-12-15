@@ -12402,6 +12402,7 @@ class VellumHipEngine final : public VellumHipBackend {
         return false;
       }
 #endif
+      if (arch_.is_looped && !transfer_sealed_window(slot,seq_len,false,err)) return false;
       dev_kv_.sealed_seq_len[static_cast<size_t>(slot)] = seq_len;
     }
 #else
