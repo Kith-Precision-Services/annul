@@ -2775,6 +2775,7 @@ class VellumServer {
             span.tokens = s.span_tokens;
             span.speculative_verify = true;
             span.is_tree = s.step_is_tree;
+            span.prompt_reuse = reuse_step;
           } else {
             s.step_is_solospec = false;
             s.step_is_tree = false;

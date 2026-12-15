@@ -313,6 +313,17 @@ struct VellumDecodeSpan {
   std::array<int8_t, kVellumMaxDecodeRowsPerOwner> tree_parent{};
   std::array<int32_t, kVellumMaxDecodeRowsPerOwner> tree_pos{};
   std::array<uint32_t, kVellumMaxDecodeRowsPerOwner> tree_ancestry{};
+  bool prompt_reuse = false;
+
+  [[nodiscard]] constexpr bool linear_prompt_chain() const noexcept {
+    if (!prompt_reuse || !is_tree || !speculative_verify || n_rows < 2 ||
+        n_rows > kVellumMaxDecodeRowsPerOwner) return false;
+    for (int32_t i = 0; i < n_rows; ++i) {
+      if (tree_parent[i] != i - 1 || int64_t(tree_pos[i]) != int64_t(first_pos) + i ||
+          tree_ancestry[i] != (1u << (i + 1)) - 1u) return false;
+    }
+    return true;
+  }
 };
 
 // One 128-aligned prefill owner span inside a mixed GPU frame.
@@ -376,6 +387,7 @@ struct VellumMixedFrame {
         return false;
       }
       if (d.tokens.size() != static_cast<size_t>(d.n_rows)) return false;
+      if (d.prompt_reuse && (decode_owners != 1 || !d.linear_prompt_chain())) return false;
       if (i == 0) {
         uniform_decode_rows = d.n_rows;
       } else if (d.n_rows != uniform_decode_rows) {

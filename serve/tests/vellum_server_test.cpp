@@ -911,6 +911,24 @@ void test_gpu_argmax_skip_d2h_and_constraint_fallback() {
 }
 
 void test_ink_prompt_reuse() {
+  VellumMixedFrame f{};
+  f.decode_owners = 1;
+  std::array<int32_t,4> tokens{1,2,3,4};
+  auto& span = f.decode[0];
+  span = VellumDecodeSpan{0, 10, 4, tokens, true};
+  span.prompt_reuse = span.is_tree = true;
+  span.tree_parent = {-1,0,1,2};
+  span.tree_pos = {10,11,12,13};
+  span.tree_ancestry = {1,3,7,15};
+  assert(f.validate(1));
+  span.tree_parent[3] = 1;
+  assert(!f.validate(1));
+  span.tree_parent[3] = 2;
+  span.tree_ancestry[3] = 11;
+  assert(!f.validate(1));
+  span.tree_ancestry[3] = 15;
+  span.tree_pos[3] = 12;
+  assert(!f.validate(1));
   const auto tok = make_test_tokenizer();
   ScriptedVellumBackend backend(tok.tokens.size(), tok.eos_id);
   backend.set_dspark_enabled(false);

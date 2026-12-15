@@ -16096,6 +16096,7 @@ class VellumHipEngine final : public VellumHipBackend {
       }
     }
     const bool ss_tree = (!ss_draft && any_tree);
+    const bool prompt_verify = ss_tree && frame.decode_owners == 1 && frame.decode[0].linear_prompt_chain();
     const bool ss_active = (ss_draft || ss_tree);
     const int32_t M_dec = frame.total_decode_rows();
     const int32_t M_pf = frame.total_prefill_rows();
@@ -18841,7 +18842,10 @@ class VellumHipEngine final : public VellumHipBackend {
         const int32_t gqa_ratio = (KV > 0 && (H % KV) == 0) ? (H / KV) : 1;
         const uint16_t dec_bx = static_cast<uint16_t>(gqa_ratio * 32);
         const int32_t n_splits = ve.is_swa ? dec_swa_splits : dec_glob_splits;
-        if (use_solospec_attn && scalar_attn_rows == M_dec && hd == 128) {
+        // Prompt chains have causal positions and no siblings. Metal's grouped
+        // decoder shares K/V loads across four rows. Keep tree state for commit.
+        if (use_solospec_attn && !(prompt_verify && !arch_.is_looped && gqa_ratio == 6) &&
+            scalar_attn_rows == M_dec && hd == 128) {
           if (use_global_tq_attn) {
             if (use_global_tq4_attn) {
               VELLUM_GPU_LAUNCH(
@@ -23084,6 +23088,7 @@ class VellumHipEngine final : public VellumHipBackend {
         !prof_on && opts_.enable_hip_graphs &&
         frame.prefill_owners == 0 && homogeneous_decode;
     const hip_arena::VellumGraphMode fwd_graph_mode =
+        prompt_verify ? hip_arena::VellumGraphMode::PromptVerify :
         ss_draft ? hip_arena::VellumGraphMode::SoloSpecDraft
                  : (ss_tree ? hip_arena::VellumGraphMode::SoloSpecTree
                             : (verify_carry_k > 0 ? hip_arena::VellumGraphMode::SoloSpecChain
