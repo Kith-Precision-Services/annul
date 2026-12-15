@@ -1983,7 +1983,9 @@ class VellumServer {
                                  bool capture_dspark_taps,
                                  bool skip_logits_d2h,
                                  bool& argmax_ready_out,
-                                 std::string& err) {
+                                 std::string& err,
+                                 int32_t carry_top_k_req = 0,
+                                 bool* carry_topk_ready_out = nullptr) {
     const int32_t logit_rows = frame.total_logit_rows();
     const std::size_t need_floats =
         static_cast<std::size_t>(logit_rows) * static_cast<std::size_t>(backend_logit_vocab_);
@@ -1999,12 +2001,25 @@ class VellumServer {
     fout.logits = std::span<float>(logits_scratch_.data(), need_floats);
     fout.argmax_ids = std::span<int32_t>(argmax_scratch_.data(), static_cast<std::size_t>(logit_rows));
     fout.skip_logits_d2h = skip_logits_d2h;
+    const int32_t eff_ck =
+        std::clamp(carry_top_k_req, 0, kps::keel::kVellumMaxSoloSpecCarryK);
+    if (eff_ck > 0 && logit_rows > 0) {
+      const std::size_t need_ck =
+          static_cast<std::size_t>(logit_rows) * static_cast<std::size_t>(eff_ck);
+      if (carry_tok_scratch_.size() < need_ck) carry_tok_scratch_.resize(need_ck);
+      if (carry_lp_scratch_.size() < need_ck) carry_lp_scratch_.resize(need_ck);
+      fout.carry_top_k_req = eff_ck;
+      fout.carry_tok_ids = std::span<int32_t>(carry_tok_scratch_.data(), need_ck);
+      fout.carry_logprobs = std::span<float>(carry_lp_scratch_.data(), need_ck);
+    }
     argmax_ready_out = false;
+    if (carry_topk_ready_out) *carry_topk_ready_out = false;
 
     std::size_t evictions = 0;
     while (true) {
       if (backend_.forward_mixed_frame(frame, fout, err)) {
         argmax_ready_out = fout.argmax_ready;
+        if (carry_topk_ready_out) *carry_topk_ready_out = fout.carry_topk_ready;
         return true;
       }
       if (is_unrecoverable_kfd_fault(err)) {
@@ -2272,6 +2287,9 @@ class VellumServer {
           } else if (K <= 16) {
             target_block = std::min(target_block, 4);
             target_verify = std::min(target_verify, 3);
+          } else if (K <= 24) {
+            target_block = std::min(target_block, 4);
+            target_verify = std::min(target_verify, 3);
           } else {
             target_block = 0;
             target_verify = 0;
@@ -2393,10 +2411,35 @@ class VellumServer {
                                        tok, std::span<float>(dst, static_cast<std::size_t>(dim)));
                     };
                   }
+                  kps::keel::solospec::GumbelHedgeParams hedge{};
+                  if (s.task && s.task->req.temperature > 0.0f) {
+                    const float inv_t = 1.0f / std::max(0.05f, s.task->req.temperature);
+                    for (auto& dc : dcands) {
+                      if (dc.log_probs.empty()) continue;
+                      double max_v = -1e300;
+                      for (float lp : dc.log_probs) {
+                        const double v = static_cast<double>(lp) * static_cast<double>(inv_t);
+                        if (v > max_v) max_v = v;
+                      }
+                      double sum_e = 0.0;
+                      for (float lp : dc.log_probs) {
+                        sum_e += std::exp(static_cast<double>(lp) * static_cast<double>(inv_t) - max_v);
+                      }
+                      const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
+                      for (float& lp : dc.log_probs) {
+                        lp = static_cast<float>(static_cast<double>(lp) * static_cast<double>(inv_t) - log_z);
+                      }
+                    }
+                    hedge.enabled = true;
+                    hedge.temperature = s.task->req.temperature;
+                    hedge.hedge_weight = 0.35f;
+                    hedge.seed = (s.task->request_id * 0x9e3779b97f4a7c15ull) ^
+                                 (static_cast<uint64_t>(s.kv_len) * 0xd6e8feb86659fd93ull);
+                  }
                   if (!kps::keel::solospec::build_verify_tree(
                           s.pending_input_token, s.kv_len, eff_verify, dcands, plan,
                           cfg_.solospec_litetree, nullptr, vocab_unpadded_,
-                          owner_h, hidden_d, {}, emb_lookup) ||
+                          owner_h, hidden_d, hedge, emb_lookup) ||
                       plan.n_nodes != eff_verify) {
                     all_ok = false;
                     break;
@@ -2650,14 +2693,30 @@ class VellumServer {
         }
       }
       bool argmax_ready = false;
+      bool carry_topk_ready = false;
+      bool any_step_solospec = false;
+      for (int32_t i = 0; i < frame.decode_owners; ++i) {
+        if (decode_slots[static_cast<std::size_t>(i)]->step_is_solospec) {
+          any_step_solospec = true;
+          break;
+        }
+      }
+      const int32_t verify_carry_k =
+          (any_step_solospec && cfg_.solospec_carry_top_k > 0)
+              ? std::min(cfg_.solospec_carry_top_k, kps::keel::kVellumMaxSoloSpecCarryK)
+              : 0;
       std::string fwd_err;
       const auto t_fw0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      bool fwd_ok = try_forward_with_eviction(frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err);
+      bool fwd_ok = try_forward_with_eviction(
+          frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err,
+          verify_carry_k, &carry_topk_ready);
       if (!fwd_ok && frame.decode_owners > 0 && frame.prefill_owners > 0 &&
           !fatal_fault_.load(std::memory_order_acquire)) {
         // Retry decode-only if piggybacked mixed prefill pushed past KV pool headroom.
         frame.prefill_owners = 0;
-        fwd_ok = try_forward_with_eviction(frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err);
+        fwd_ok = try_forward_with_eviction(
+            frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err,
+            verify_carry_k, &carry_topk_ready);
       }
       if (step_prof) {
         fwd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fw0).count();
@@ -2782,16 +2841,43 @@ class VellumServer {
                   const int32_t nxt = s.step_tree.children[static_cast<std::size_t>(walk)][0];
                   const std::size_t ridx = owner_base_row + static_cast<std::size_t>(nxt);
                   auto& cslot = s.carry_state.slots[static_cast<std::size_t>(cpos)];
-                  if (logits_skipped) {
-                    const int32_t top1 =
-                        (ridx < argmax_scratch_.size()) ? argmax_scratch_[ridx] : -1;
-                    if (top1 >= 0 && top1 < vocab_unpadded_) {
-                      cslot.count = 1;
-                      cslot.entries[0] = {top1, 1.0f};
-                      ++cpos;
+                  if (carry_topk_ready && verify_carry_k > 0) {
+                    const std::size_t base_ck = ridx * static_cast<std::size_t>(verify_carry_k);
+                    const int32_t take = std::min(ck, verify_carry_k);
+                    if (base_ck + static_cast<std::size_t>(take) <= carry_tok_scratch_.size()) {
+                      double max_lp = -1e300;
+                      int32_t valid_n = 0;
+                      for (int32_t m = 0; m < take; ++m) {
+                        const int32_t tid = carry_tok_scratch_[base_ck + static_cast<std::size_t>(m)];
+                        if (tid < 0 || tid >= vocab_unpadded_) continue;
+                        const double lp = static_cast<double>(carry_lp_scratch_[base_ck + static_cast<std::size_t>(m)]);
+                        if (lp > max_lp) max_lp = lp;
+                        cslot.entries[static_cast<std::size_t>(valid_n++)] = {tid, static_cast<float>(lp)};
+                      }
+                      if (valid_n > 0) {
+                        double sum_p = 0.0;
+                        for (int32_t m = 0; m < valid_n; ++m) {
+                          const double p = std::exp(static_cast<double>(cslot.entries[static_cast<std::size_t>(m)].prob) - max_lp);
+                          cslot.entries[static_cast<std::size_t>(m)].prob = static_cast<float>(p);
+                          sum_p += p;
+                        }
+                        if (sum_p > 0.0) {
+                          for (int32_t m = 0; m < valid_n; ++m) {
+                            cslot.entries[static_cast<std::size_t>(m)].prob =
+                                static_cast<float>(static_cast<double>(cslot.entries[static_cast<std::size_t>(m)].prob) / sum_p);
+                          }
+                        }
+                        cslot.count = valid_n;
+                        ++cpos;
+                      } else {
+                        break;
+                      }
                     } else {
                       break;
                     }
+                  } else if (logits_skipped) {
+                    // Never poison carry with hard top-1 wrong-branch tokens when GPU top-K is absent.
+                    break;
                   } else {
                     const float* raw_row =
                         logits_scratch_.data() + ridx * static_cast<std::size_t>(backend_logit_vocab_);
@@ -3056,6 +3142,8 @@ class VellumServer {
   std::vector<float> masked_logits_scratch_;
   std::vector<float> row_fallback_scratch_;
   std::vector<int32_t> argmax_scratch_;
+  std::vector<int32_t> carry_tok_scratch_;
+  std::vector<float> carry_lp_scratch_;
   std::vector<kps::keel::VellumProposalEntry> single_proposal_q_{1};
 
   int32_t prefill_rr_cursor_{0};

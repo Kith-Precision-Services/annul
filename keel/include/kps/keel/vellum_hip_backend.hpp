@@ -417,6 +417,12 @@ struct VellumForwardOutput {
   std::span<int32_t> argmax_ids{};
   bool skip_logits_d2h = false;
   bool argmax_ready = false;
+  // Optional GPU-computed top-K soft-carry for SoloSpec verify rows (eliminates both
+  // greedy hard-carry poisoning and host full-vocab scans in sampled mode).
+  int32_t carry_top_k_req = 0;
+  std::span<int32_t> carry_tok_ids{};
+  std::span<float> carry_logprobs{};
+  bool carry_topk_ready = false;
 };
 
 struct VellumSlotCommit {

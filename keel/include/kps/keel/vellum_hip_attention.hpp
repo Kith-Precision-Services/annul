@@ -3828,16 +3828,17 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     sSP[qt_g][lane].exp_old = 1.0f;
   }
 
+  const bool use_f16_rb = kF16Inline && (r_clipped != nullptr) && (rel_bias_w_f16 != nullptr);
   const bool inline_rel_bias =
-      kF16Inline ? true : (rel_bias_preproj == nullptr && r_clipped != nullptr && rel_bias_w != nullptr);
+      use_f16_rb || (rel_bias_preproj == nullptr && r_clipped != nullptr && rel_bias_w != nullptr);
   if (inline_rel_bias) {
     const int32_t g_r = tid >> 7;
     const int32_t rr = (tid >> 2) & 31;
     const int32_t rc = (tid & 3) << 2;
     float4 rv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (rr < wg_rows) {
+    const int32_t h_r = q_head_base + g_r;
+    if (rr < wg_rows && h_r < n_q_heads) {
       const int32_t r_abs = row_base + wg_q + rr;
-      const int32_t h_r = q_head_base + g_r;
       const size_t r_off = (static_cast<size_t>(r_abs) * static_cast<size_t>(n_q_heads) +
                             static_cast<size_t>(h_r)) * 16u + static_cast<size_t>(rc);
       rv = *reinterpret_cast<const float4*>(r_clipped + r_off);
@@ -3860,7 +3861,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
   const int32_t w_first_qpos = (w_rows > 0) ? rows[row_base + w_q].pos : -1;
   const int32_t w_last_qpos = (w_rows > 0) ? (w_first_qpos + w_rows - 1) : -1;
   const bool contig_q = (last_meta.pos - first_meta.pos) == (wg_rows - 1);
-  const bool swa_use_srw = kSwaSrw && (swa_window <= rel_extent) && contig_q;
+  const bool swa_use_srw = kSwaSrw && use_f16_rb && (swa_window <= rel_extent) && contig_q;
   const int32_t w_first_kstart =
       (w_rows > 0) ? (is_global ? 0 : ((w_first_qpos - swa_window + 1 > 0)
                                            ? (w_first_qpos - swa_window + 1)
@@ -4183,26 +4184,28 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
               const float dot = cf_val + sSP[qt_g][r_local].s[k_local];
               float rb = 0.0f;
               if constexpr (kF16Inline) {
-                const int32_t dist = qpos - kp;
-                if (dist >= 0 && (clamp_far_rel_bias || dist < rel_extent)) {
-                  const int32_t d_idx = (dist < rel_extent) ? dist : (rel_extent - 1);
-                  const uint16_t* wf = rel_bias_w_f16 + static_cast<size_t>(d_idx) * 16u;
-                  const uint4 rw0 = *reinterpret_cast<const uint4*>(wf + 0);
-                  const uint4 rw1 = *reinterpret_cast<const uint4*>(wf + 8);
-                  auto fdot = [](uint32_t a, uint32_t b, float acc) __attribute__((always_inline)) -> float {
-                    half2 ha, hb;
-                    __builtin_memcpy(&ha, &a, 4);
-                    __builtin_memcpy(&hb, &b, 4);
-                    return __builtin_amdgcn_fdot2(ha, hb, acc, false);
-                  };
-                  rb = fdot(sr0_h.x, rw0.x, rb);
-                  rb = fdot(sr0_h.y, rw0.y, rb);
-                  rb = fdot(sr0_h.z, rw0.z, rb);
-                  rb = fdot(sr0_h.w, rw0.w, rb);
-                  rb = fdot(sr1_h.x, rw1.x, rb);
-                  rb = fdot(sr1_h.y, rw1.y, rb);
-                  rb = fdot(sr1_h.z, rw1.z, rb);
-                  rb = fdot(sr1_h.w, rw1.w, rb);
+                if (use_f16_rb) {
+                  const int32_t dist = qpos - kp;
+                  if (dist >= 0 && (clamp_far_rel_bias || dist < rel_extent)) {
+                    const int32_t d_idx = (dist < rel_extent) ? dist : (rel_extent - 1);
+                    const uint16_t* wf = rel_bias_w_f16 + static_cast<size_t>(d_idx) * 16u;
+                    const uint4 rw0 = *reinterpret_cast<const uint4*>(wf + 0);
+                    const uint4 rw1 = *reinterpret_cast<const uint4*>(wf + 8);
+                    auto fdot = [](uint32_t a, uint32_t b, float acc) __attribute__((always_inline)) -> float {
+                      half2 ha, hb;
+                      __builtin_memcpy(&ha, &a, 4);
+                      __builtin_memcpy(&hb, &b, 4);
+                      return __builtin_amdgcn_fdot2(ha, hb, acc, false);
+                    };
+                    rb = fdot(sr0_h.x, rw0.x, rb);
+                    rb = fdot(sr0_h.y, rw0.y, rb);
+                    rb = fdot(sr0_h.z, rw0.z, rb);
+                    rb = fdot(sr0_h.w, rw0.w, rb);
+                    rb = fdot(sr1_h.x, rw1.x, rb);
+                    rb = fdot(sr1_h.y, rw1.y, rb);
+                    rb = fdot(sr1_h.z, rw1.z, rb);
+                    rb = fdot(sr1_h.w, rw1.w, rb);
+                  }
                 }
               } else if (inline_rel_bias) {
                 const int32_t dist = qpos - kp;
@@ -4752,11 +4755,323 @@ k_flash_attn_prefill_gqa3_q32_k64_global_f16rb_f16(
 
 // ---------------------------------------------------------------------------
 // SoloSpec Bidirectional-Block Draft & Tree-Ancestry Verify Attention Kernel
-// Zero-spill Wave32 (head_dim=128 -> 4 float regs/lane), supports FP16 SWA,
-// FP16 Global, TQ4 Global, and TQ8 Global via kKvBits in {16, 4, 8}.
-// Grid: blockIdx.x = q_head, blockIdx.y = row, blockIdx.z = split (0..num_splits-1).
-// Feeds directly into k_flash_attn_global_split_reduce[_tq]_wave32_f32!
+// Zero-spill Wave32 (0 B LDS, 0 barriers), supports FP16 SWA, FP16 Global,
+// TQ4 Global, and TQ8 Global via kKvBits in {16, 4, 8}.
+//
+// Shared implementation parameterized by kGqaGroup in {1, 3, 6}:
+//   - kGqaGroup == 1: Grid (n_q_heads, n_rows, num_splits), Block 32
+//     (`k_flash_attn_solospec_split_part_wave32<kKvBits>`)
+//   - kGqaGroup in {3, 6}: Grid (n_kv_heads, n_rows, num_splits), Block 32
+//     (`k_flash_attn_solospec_gqa_split_part_wave32<kKvBits, kGqaGroup>`)
+//     Loads and dequantizes each K/V token (FP16 or TQ4/TQ8) ONCE into registers
+//     and reuses it across all kGqaGroup Q heads sharing that KV head (3x-6x less
+//     KV DRAM traffic & dequant work on every SoloSpec draft & verify pass!).
+// Both feed directly into k_flash_attn_global_split_reduce[_tq]_wave32_f32!
 // ---------------------------------------------------------------------------
+template <int32_t kKvBits, int32_t kGqaGroup>
+__device__ __forceinline__ void solospec_split_part_wave32_impl(
+    const SoloSpecAttnRowDesc* __restrict__ rows,
+    int32_t n_rows,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) noexcept {
+  static_assert(kGqaGroup == 1 || kGqaGroup == 3 || kGqaGroup == 6,
+                "kGqaGroup must be 1, 3, or 6");
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t sp = static_cast<int32_t>(blockIdx.z);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (row >= n_rows || sp >= num_splits || lane >= 32) return;
+
+  int32_t kv_h = 0;
+  int32_t h0 = 0;
+  if constexpr (kGqaGroup == 1) {
+    h0 = static_cast<int32_t>(blockIdx.x);
+    if (h0 >= n_q_heads) return;
+    const int32_t gqa_group = n_q_heads / n_kv_heads;
+    kv_h = h0 / gqa_group;
+  } else {
+    kv_h = static_cast<int32_t>(blockIdx.x);
+    if (kv_h >= n_kv_heads) return;
+    h0 = kv_h * kGqaGroup;
+    if (h0 >= n_q_heads) return;
+  }
+
+  const SoloSpecAttnRowDesc meta = rows[row];
+  const bool is_global = (swa_ring_tokens <= 0);
+  const int32_t swa_kstart =
+      is_global ? 0 : ((meta.logical_pos - swa_window + 1 > 0) ? (meta.logical_pos - swa_window + 1) : 0);
+  const int32_t k_start = swa_kstart;
+  const int32_t k_end = meta.block_base_pos + meta.block_len;
+  const int32_t k_span = k_end - k_start;
+
+  int32_t chunk_start =
+      (k_span > 0) ? (k_start + static_cast<int32_t>((static_cast<int64_t>(k_span) * sp) / num_splits)) : 0;
+  int32_t chunk_end =
+      (k_span > 0) ? (k_start + static_cast<int32_t>((static_cast<int64_t>(k_span) * (sp + 1)) / num_splits)) : 0;
+  if (page_tokens == 64 && k_span >= num_splits * 64) {
+    if (sp > 0) chunk_start = (chunk_start + 63) & ~63;
+    if (sp + 1 < num_splits) chunk_end = (chunk_end + 63) & ~63;
+    if (chunk_start > k_end) chunk_start = k_end;
+    if (chunk_end > k_end) chunk_end = k_end;
+  }
+
+  const int32_t d4 = lane << 2;
+  const size_t row_h_base = static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
+                            static_cast<size_t>(h0);
+
+  if (chunk_start >= chunk_end) {
+#pragma unroll
+    for (int32_t g = 0; g < kGqaGroup; ++g) {
+      if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+        const size_t p_idx = (row_h_base + static_cast<size_t>(g)) * static_cast<size_t>(num_splits) +
+                             static_cast<size_t>(sp);
+        if (lane == 0) {
+          part_m[p_idx] = -INFINITY;
+          part_l[p_idx] = 0.0f;
+        }
+        *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) =
+            make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+    }
+    return;
+  }
+
+  constexpr float kLog2E = 1.4426950408889634074f;
+  constexpr float kLn2 = 0.6931471805599453094f;
+  const float scale_log2e = rsqrtf(128.0f) * kLog2E;
+
+  float4 q_reg[kGqaGroup];
+  float4 o_reg[kGqaGroup];
+  float m_cur[kGqaGroup];
+  float l_cur[kGqaGroup];
+  float rb_far_log2[kGqaGroup];
+#pragma unroll
+  for (int32_t g = 0; g < kGqaGroup; ++g) {
+    q_reg[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    o_reg[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    m_cur[g] = -INFINITY;
+    l_cur[g] = 0.0f;
+    rb_far_log2[g] = 0.0f;
+    if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+      q_reg[g] = *reinterpret_cast<const float4*>(
+          q_in + (row_h_base + static_cast<size_t>(g)) * 128u + static_cast<size_t>(d4));
+      if (clamp_far_rel_bias && rel_extent > 0) {
+        rb_far_log2[g] = dev_eval_rel_bias(
+                             row, h0 + g, n_q_heads, rel_extent, d_rel, rel_extent, true,
+                             rel_bias_preproj, r_clipped, rel_bias_w) * kLog2E;
+      }
+    }
+  }
+
+  const size_t pt_base = static_cast<size_t>(meta.slot) * static_cast<size_t>(max_pages_per_slot);
+  const bool abs_rel = (meta.flags & 1u) != 0u;
+  const bool page_aligned_ring = is_global || ((swa_ring_tokens % page_tokens) == 0);
+  const bool fast_pow2 =
+      (page_tokens == 64 &&
+       (is_global || (swa_ring_tokens > 0 && (swa_ring_tokens & (swa_ring_tokens - 1)) == 0)));
+  const int32_t swa_mask = swa_ring_tokens - 1;
+  const size_t rb_base0 = row_h_base * static_cast<size_t>(rel_extent);
+
+  auto accum_head = [&](int32_t g, const float4& kv, const float4& vv, float rb_log2)
+      __attribute__((always_inline)) {
+    float dot = fmaf(q_reg[g].x, kv.x,
+                     fmaf(q_reg[g].y, kv.y,
+                          fmaf(q_reg[g].z, kv.z, q_reg[g].w * kv.w)));
+    dot = attn_warp_sum32(dot);
+    const float score = fmaf(dot, scale_log2e, rb_log2);
+    if (score > m_cur[g]) {
+      const float exp_old = isfinite(m_cur[g]) ? exp2f(m_cur[g] - score) : 0.0f;
+      l_cur[g] = fmaf(l_cur[g], exp_old, 1.0f);
+      o_reg[g].x = fmaf(o_reg[g].x, exp_old, vv.x);
+      o_reg[g].y = fmaf(o_reg[g].y, exp_old, vv.y);
+      o_reg[g].z = fmaf(o_reg[g].z, exp_old, vv.z);
+      o_reg[g].w = fmaf(o_reg[g].w, exp_old, vv.w);
+      m_cur[g] = score;
+    } else {
+      const float w = exp2f(score - m_cur[g]);
+      l_cur[g] += w;
+      o_reg[g].x = fmaf(w, vv.x, o_reg[g].x);
+      o_reg[g].y = fmaf(w, vv.y, o_reg[g].y);
+      o_reg[g].z = fmaf(w, vv.z, o_reg[g].z);
+      o_reg[g].w = fmaf(w, vv.w, o_reg[g].w);
+    }
+  };
+
+  if (page_aligned_ring) {
+    const int32_t first_pg = chunk_start / page_tokens;
+    const int32_t last_pg = (chunk_end - 1) / page_tokens;
+    const size_t head_stride = static_cast<size_t>(n_kv_heads);
+
+    for (int32_t pg = first_pg; pg <= last_pg; ++pg) {
+      const int32_t page_k0 = pg * page_tokens;
+      const int32_t w_lo = (chunk_start > page_k0) ? (chunk_start - page_k0) : 0;
+      const int32_t w_hi = (chunk_end < page_k0 + page_tokens) ? (chunk_end - page_k0) : page_tokens;
+      int32_t phys;
+      if (is_global) {
+        phys = page_table[pt_base + static_cast<size_t>(pg)];
+      } else if (fast_pow2) {
+        phys = page_table[pt_base + static_cast<size_t>((page_k0 & swa_mask) >> 6)];
+      } else {
+        phys = page_table[pt_base + static_cast<size_t>((page_k0 % swa_ring_tokens) / page_tokens)];
+      }
+      if (phys < 0) continue;
+
+      size_t head_idx =
+          (static_cast<size_t>(phys) * static_cast<size_t>(page_tokens) +
+           static_cast<size_t>(w_lo)) * static_cast<size_t>(n_kv_heads) +
+          static_cast<size_t>(kv_h);
+
+      const bool prefix_page = (page_k0 + w_hi <= meta.block_base_pos) &&
+                               (page_k0 + w_lo >= swa_kstart);
+      const bool prefix_far_unmasked =
+          prefix_page && (page_k0 + w_hi - 1 <= meta.logical_pos - rel_extent);
+      const bool prefix_interior_unmasked =
+          prefix_page && !prefix_far_unmasked && (rel_bias_preproj != nullptr) &&
+          (rel_extent > 0) && (page_k0 + w_hi - 1 <= meta.logical_pos);
+
+      if (prefix_far_unmasked) {
+        for (int32_t within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
+          const float4 kv = attn_load_kv4_f32<kKvBits>(pool_k, scale_k, head_idx, d4);
+          const float4 vv = attn_load_kv4_f32<kKvBits>(pool_v, scale_v, head_idx, d4);
+#pragma unroll
+          for (int32_t g = 0; g < kGqaGroup; ++g) {
+            if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+              accum_head(g, kv, vv, rb_far_log2[g]);
+            }
+          }
+        }
+      } else if (prefix_interior_unmasked) {
+        for (int32_t t0 = w_lo; t0 < w_hi; t0 += 32) {
+          const int32_t nt = ((w_hi - t0) < 32) ? (w_hi - t0) : 32;
+          const int32_t kp_lane = page_k0 + t0 + lane;
+          float rb_lane_log2[kGqaGroup]{};
+          if (lane < nt) {
+            const int32_t dist = meta.logical_pos - kp_lane;
+            if (dist >= 0 && (dist < rel_extent || clamp_far_rel_bias)) {
+              const int32_t eff = (dist < rel_extent) ? dist : (rel_extent - 1);
+#pragma unroll
+              for (int32_t g = 0; g < kGqaGroup; ++g) {
+                if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+                  rb_lane_log2[g] =
+                      rel_bias_preproj[rb_base0 +
+                                       static_cast<size_t>(g) * static_cast<size_t>(rel_extent) +
+                                       static_cast<size_t>(eff)] * kLog2E;
+                }
+              }
+            }
+          }
+          for (int32_t t = 0; t < nt; ++t, head_idx += head_stride) {
+            const float4 kv = attn_load_kv4_f32<kKvBits>(pool_k, scale_k, head_idx, d4);
+            const float4 vv = attn_load_kv4_f32<kKvBits>(pool_v, scale_v, head_idx, d4);
+#pragma unroll
+            for (int32_t g = 0; g < kGqaGroup; ++g) {
+              if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+                accum_head(g, kv, vv, __shfl(rb_lane_log2[g], t, 32));
+              }
+            }
+          }
+        }
+      } else {
+        for (int32_t within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
+          const int32_t kp = page_k0 + within;
+          int32_t dist = 0;
+          if (kp < meta.block_base_pos) {
+            dist = meta.logical_pos - kp;
+            if (!is_global && dist >= swa_window) continue;
+          } else {
+            const int32_t u = kp - meta.block_base_pos;
+            if (meta.ancestry_mask != 0u && ((meta.ancestry_mask >> u) & 1u) == 0u) continue;
+            const int32_t k_lpos = rows[meta.row_block_base + u].logical_pos;
+            dist = meta.logical_pos - k_lpos;
+            if (!is_global && dist >= swa_window) continue;
+          }
+          const float4 kv = attn_load_kv4_f32<kKvBits>(pool_k, scale_k, head_idx, d4);
+          const float4 vv = attn_load_kv4_f32<kKvBits>(pool_v, scale_v, head_idx, d4);
+          const int32_t eff_dist = (dist >= 0) ? dist : (abs_rel ? -dist : -1);
+#pragma unroll
+          for (int32_t g = 0; g < kGqaGroup; ++g) {
+            if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+              const float rb = (eff_dist >= 0)
+                                   ? dev_eval_rel_bias(
+                                         row, h0 + g, n_q_heads, eff_dist, d_rel, rel_extent,
+                                         clamp_far_rel_bias, rel_bias_preproj, r_clipped, rel_bias_w)
+                                   : 0.0f;
+              accum_head(g, kv, vv, rb * kLog2E);
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (int32_t kp = chunk_start; kp < chunk_end; ++kp) {
+      int32_t dist = 0;
+      if (kp < meta.block_base_pos) {
+        dist = meta.logical_pos - kp;
+        if (!is_global && dist >= swa_window) continue;
+      } else {
+        const int32_t u = kp - meta.block_base_pos;
+        if (meta.ancestry_mask != 0u && ((meta.ancestry_mask >> u) & 1u) == 0u) continue;
+        const int32_t k_lpos = rows[meta.row_block_base + u].logical_pos;
+        dist = meta.logical_pos - k_lpos;
+        if (!is_global && dist >= swa_window) continue;
+      }
+      const int32_t phys_pos = kp % swa_ring_tokens;
+      const int32_t phys = page_table[pt_base + static_cast<size_t>(phys_pos / page_tokens)];
+      if (phys < 0) continue;
+      const size_t head_idx =
+          (static_cast<size_t>(phys) * static_cast<size_t>(page_tokens) +
+           static_cast<size_t>(phys_pos % page_tokens)) * static_cast<size_t>(n_kv_heads) +
+          static_cast<size_t>(kv_h);
+      const float4 kv = attn_load_kv4_f32<kKvBits>(pool_k, scale_k, head_idx, d4);
+      const float4 vv = attn_load_kv4_f32<kKvBits>(pool_v, scale_v, head_idx, d4);
+      const int32_t eff_dist = (dist >= 0) ? dist : (abs_rel ? -dist : -1);
+#pragma unroll
+      for (int32_t g = 0; g < kGqaGroup; ++g) {
+        if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+          const float rb = (eff_dist >= 0)
+                               ? dev_eval_rel_bias(
+                                     row, h0 + g, n_q_heads, eff_dist, d_rel, rel_extent,
+                                     clamp_far_rel_bias, rel_bias_preproj, r_clipped, rel_bias_w)
+                               : 0.0f;
+          accum_head(g, kv, vv, rb * kLog2E);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int32_t g = 0; g < kGqaGroup; ++g) {
+    if (kGqaGroup == 1 || (h0 + g) < n_q_heads) {
+      const size_t p_idx = (row_h_base + static_cast<size_t>(g)) * static_cast<size_t>(num_splits) +
+                           static_cast<size_t>(sp);
+      if (lane == 0) {
+        part_m[p_idx] = isfinite(m_cur[g]) ? (m_cur[g] * kLn2) : -INFINITY;
+        part_l[p_idx] = l_cur[g];
+      }
+      *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) = o_reg[g];
+    }
+  }
+}
+
 template <int32_t kKvBits>
 __global__ void __launch_bounds__(32) k_flash_attn_solospec_split_part_wave32(
     const SoloSpecAttnRowDesc* __restrict__ rows,
@@ -4783,111 +5098,46 @@ __global__ void __launch_bounds__(32) k_flash_attn_solospec_split_part_wave32(
     int32_t d_rel,
     int32_t rel_extent,
     bool clamp_far_rel_bias) {
-  const int32_t row = static_cast<int32_t>(blockIdx.y);
-  const int32_t h = static_cast<int32_t>(blockIdx.x);
-  const int32_t sp = static_cast<int32_t>(blockIdx.z);
-  const int32_t lane = static_cast<int32_t>(threadIdx.x);
-  if (row >= n_rows || h >= n_q_heads || sp >= num_splits || lane >= 32) return;
+  solospec_split_part_wave32_impl<kKvBits, 1>(
+      rows, n_rows, q_in, page_table, max_pages_per_slot, pool_k, pool_v, scale_k, scale_v,
+      rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
+      n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens, num_splits,
+      d_rel, rel_extent, clamp_far_rel_bias);
+}
 
-  const SoloSpecAttnRowDesc meta = rows[row];
-  const int32_t gqa_group = n_q_heads / n_kv_heads;
-  const int32_t kv_h = h / gqa_group;
-  const bool is_global = (swa_ring_tokens <= 0);
-  const int32_t k_start =
-      is_global ? 0 : ((meta.logical_pos - swa_window + 1 > 0) ? (meta.logical_pos - swa_window + 1) : 0);
-  const int32_t k_end = meta.block_base_pos + meta.block_len;
-  const int32_t k_span = k_end - k_start;
-
-  int32_t chunk_start =
-      (k_span > 0) ? (k_start + static_cast<int32_t>((static_cast<int64_t>(k_span) * sp) / num_splits)) : 0;
-  int32_t chunk_end =
-      (k_span > 0) ? (k_start + static_cast<int32_t>((static_cast<int64_t>(k_span) * (sp + 1)) / num_splits)) : 0;
-  if (page_tokens == 64 && k_span >= num_splits * 64) {
-    if (sp > 0) chunk_start = (chunk_start + 63) & ~63;
-    if (sp + 1 < num_splits) chunk_end = (chunk_end + 63) & ~63;
-    if (chunk_start > k_end) chunk_start = k_end;
-    if (chunk_end > k_end) chunk_end = k_end;
-  }
-
-  const size_t rh = static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
-                    static_cast<size_t>(h);
-  const size_t p_idx = rh * static_cast<size_t>(num_splits) + static_cast<size_t>(sp);
-  const int32_t d4 = lane << 2;
-
-  if (chunk_start >= chunk_end) {
-    if (lane == 0) {
-      part_m[p_idx] = -INFINITY;
-      part_l[p_idx] = 0.0f;
-    }
-    *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) =
-        make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    return;
-  }
-
-  const float4 q_reg = *reinterpret_cast<const float4*>(q_in + rh * 128u + static_cast<size_t>(d4));
-  float4 o_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float m_cur = -INFINITY;
-  float l_cur = 0.0f;
-  const float scale = rsqrtf(128.0f);
-  const size_t pt_base = static_cast<size_t>(meta.slot) * static_cast<size_t>(max_pages_per_slot);
-  const bool abs_rel = (meta.flags & 1u) != 0u;
-
-  for (int32_t kp = chunk_start; kp < chunk_end; ++kp) {
-    int32_t dist = 0;
-    if (kp < meta.block_base_pos) {
-      dist = meta.logical_pos - kp;
-      if (!is_global && dist >= swa_window) continue;
-    } else {
-      const int32_t u = kp - meta.block_base_pos;
-      if (meta.ancestry_mask != 0u && ((meta.ancestry_mask >> u) & 1u) == 0u) continue;
-      const int32_t k_lpos = rows[meta.row_block_base + u].logical_pos;
-      dist = meta.logical_pos - k_lpos;
-      if (!is_global && dist >= swa_window) continue;
-    }
-
-    const int32_t phys_pos = is_global ? kp : (kp % swa_ring_tokens);
-    const int32_t p_idx_tbl = phys_pos / page_tokens;
-    const int32_t within = phys_pos % page_tokens;
-    const int32_t phys = page_table[pt_base + static_cast<size_t>(p_idx_tbl)];
-    if (phys < 0) continue;
-
-    const size_t head_idx =
-        (static_cast<size_t>(phys) * static_cast<size_t>(page_tokens) +
-         static_cast<size_t>(within)) * static_cast<size_t>(n_kv_heads) +
-        static_cast<size_t>(kv_h);
-    const float4 kv = attn_load_kv4_f32<kKvBits>(pool_k, scale_k, head_idx, d4);
-    const float4 vv = attn_load_kv4_f32<kKvBits>(pool_v, scale_v, head_idx, d4);
-
-    float dot = fmaf(q_reg.x, kv.x, fmaf(q_reg.y, kv.y, fmaf(q_reg.z, kv.z, q_reg.w * kv.w)));
-    dot = attn_warp_sum32(dot);
-
-    float rb = 0.0f;
-    if (dist >= 0) {
-      rb = dev_eval_rel_bias(
-          row, h, n_q_heads, dist, d_rel, rel_extent, clamp_far_rel_bias,
-          rel_bias_preproj, r_clipped, rel_bias_w);
-    } else if (abs_rel) {
-      rb = dev_eval_rel_bias(
-          row, h, n_q_heads, -dist, d_rel, rel_extent, clamp_far_rel_bias,
-          rel_bias_preproj, r_clipped, rel_bias_w);
-    }
-    const float score = fmaf(dot, scale, rb);
-    const float m_new = (l_cur > 0.0f) ? fmaxf(m_cur, score) : score;
-    const float exp_old = (l_cur > 0.0f) ? expf(m_cur - m_new) : 0.0f;
-    const float exp_cur = expf(score - m_new);
-    l_cur = fmaf(l_cur, exp_old, exp_cur);
-    o_reg.x = fmaf(o_reg.x, exp_old, exp_cur * vv.x);
-    o_reg.y = fmaf(o_reg.y, exp_old, exp_cur * vv.y);
-    o_reg.z = fmaf(o_reg.z, exp_old, exp_cur * vv.z);
-    o_reg.w = fmaf(o_reg.w, exp_old, exp_cur * vv.w);
-    m_cur = m_new;
-  }
-
-  if (lane == 0) {
-    part_m[p_idx] = m_cur;
-    part_l[p_idx] = l_cur;
-  }
-  *reinterpret_cast<float4*>(part_o + p_idx * 128u + static_cast<size_t>(d4)) = o_reg;
+// GQA-grouped SoloSpec Split-KV kernel: Grid (n_kv_heads, n_rows, num_splits), Block 32.
+// Instantiate with kGqaGroup in {3, 6} and kKvBits in {16, 4, 8}.
+template <int32_t kKvBits, int32_t kGqaGroup>
+__global__ void __launch_bounds__(32) k_flash_attn_solospec_gqa_split_part_wave32(
+    const SoloSpecAttnRowDesc* __restrict__ rows,
+    int32_t n_rows,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  solospec_split_part_wave32_impl<kKvBits, kGqaGroup>(
+      rows, n_rows, q_in, page_table, max_pages_per_slot, pool_k, pool_v, scale_k, scale_v,
+      rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
+      n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens, num_splits,
+      d_rel, rel_extent, clamp_far_rel_bias);
 }
 
 
