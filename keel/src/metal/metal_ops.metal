@@ -2015,7 +2015,7 @@ kernel void k_metal_qr_clip_f32(
 
 // Unified QR clip + Paged KV Scatter supporting FP16 (kv_bits=16), TQ8 (kv_bits=8), and TQ4 (kv_bits=4).
 // Uses exact turboquant_kv.hpp FWHT-128 + Lloyd-Max codebook + unbiased alpha_K & MSE alpha_V.
-// Grid: (max(n_q_heads, n_kv_heads), n_rows, 1), Block: (32, 1, 1)
+// Grid: (ceil(max(n_q_heads, n_kv_heads) / 8), n_rows, 1), Block: (256, 1, 1) (8 heads/WG!)
 struct MetalQrClipKvScatterArgs {
   device const MetalQrkvRowMeta* rows;
   int                            n_rows;
@@ -2057,10 +2057,11 @@ inline uint metal_tq8_pack4(float4 x, float inv_s) {
 kernel void k_metal_qr_clip_kv_scatter(
     constant MetalQrClipKvScatterArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  lane [[thread_index_in_simdgroup]]) {
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int row = int(tgid.y);
-  const int h = int(tgid.x);
-  if (row >= a.n_rows) return;
+  const int h = int(tgid.x) * 8 + int(sg);
+  if (row >= a.n_rows || (h >= a.n_q_heads && h >= a.n_kv_heads)) return;
 
   const MetalQrkvRowMeta meta = a.rows[row];
   const bool is_global = (a.swa_ring_tokens <= 0);
@@ -2466,6 +2467,24 @@ inline float4 metal_moe_sconv_eval_row4(
   }
   const int row = row_offset + rel;
   float4 xc = float4(0.0f);
+  if (a.top_k == 8) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int slot = row * 8 + k;
+      const float w = a.topk_weights[slot];
+      const ulong off = ulong(slot) * ch + ulong(c0);
+      if (a.slot_is_bf16 != 0) {
+        const uint2 sv = *((device const uint2*)(slot_bf16 + off));
+        xc.x = fma(w, bf16_to_f32(ushort(sv.x & 0xffffu)), xc.x);
+        xc.y = fma(w, bf16_to_f32(ushort(sv.x >> 16u)), xc.y);
+        xc.z = fma(w, bf16_to_f32(ushort(sv.y & 0xffffu)), xc.z);
+        xc.w = fma(w, bf16_to_f32(ushort(sv.y >> 16u)), xc.w);
+      } else {
+        xc = fma(float4(w), *((device const float4*)(slot_f32 + off)), xc);
+      }
+    }
+    return xc;
+  }
   for (int k = 0; k < a.top_k; ++k) {
     const int slot = row * a.top_k + k;
     const float w = a.topk_weights[slot];
@@ -2524,12 +2543,16 @@ kernel void k_metal_moe_reduce_sconv_prefill_f32(
 }
 
 // Grid: (ceil(D / 256), n_spans, 1), Block: (256, 1, 1)
+// Commits both hist_live (last 3 taps) and optional prefix-cache ring buffer tail_hist!
 struct MetalMoeReduceSconvCommitArgs {
   device const uchar*                  slot_out_ptr;
   device const float*                  topk_weights;
   device const MetalShortConvSpanDesc* spans;
+  device const MetalQrkvRowMeta*       row_meta;
   int                                  n_spans;
   device ushort*                       hist_live;
+  device ushort*                       tail_hist;
+  int                                  tail_cap;
   int                                  n_visits;
   int                                  visit;
   int                                  D;
@@ -2579,6 +2602,18 @@ kernel void k_metal_moe_reduce_sconv_commit_f32(
   a.hist_live[h_base + 0ul * ch + ulong(c)] = t0;
   a.hist_live[h_base + 1ul * ch + ulong(c)] = t1;
   a.hist_live[h_base + 2ul * ch + ulong(c)] = t2;
+
+  if (a.tail_hist == nullptr || a.tail_cap <= 0 || a.row_meta == nullptr) return;
+  const int first_pos = a.row_meta[sp.row_offset].pos;
+  const int r_beg = (sp.n_rows > a.tail_cap) ? (sp.n_rows - a.tail_cap) : 0;
+  for (int r = r_beg; r < sp.n_rows; ++r) {
+    const int pos = first_pos + r;
+    const int t_idx = pos % a.tail_cap;
+    const ulong dst =
+        ((ulong(sp.slot) * ulong(a.tail_cap) + ulong(t_idx)) * ulong(a.n_visits) +
+         ulong(a.visit)) * ch + ulong(c);
+    a.tail_hist[dst] = metal_moe_sconv_commit_tap(a, slot_f32, slot_bf16, h_base, ch, sp.row_offset, c, r);
+  }
 }
 
 // Standalone MoE weighted reduce (no ShortConv4): Y[m, d] = sum_k w[m, k] * slot_out[m*K+k, d].

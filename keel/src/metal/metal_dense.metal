@@ -207,6 +207,155 @@ kernel void k_metal_f32_gemm(
   }
 }
 
+// Fast BF16-WMMA F32-Weight GEMM (tile 64x32, BK=64, 12.75 KiB aliased TG -> 2 WGs/core!, 8 accs/SG).
+// Supports both FP32 and pre-converted BF16 X (x_is_bf16 != 0) so MoE routers reuse act_bf16 at 2x less DRAM BW!
+// Grid: (ceil(N / 32), ceil(M / 64), 1), Block: (128, 1, 1)
+struct MetalF32WmmaGemmArgs {
+  device const float* W_f32;
+  device const uchar* X_ptr;
+  device const float* bias;
+  device float*       Y;
+  int                 M;
+  int                 N;
+  int                 K;
+  int                 x_is_bf16;
+};
+
+kernel void k_metal_f32_wmma_gemm(
+    constant MetalF32WmmaGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int tile_n = int(tgid.x) * 32;
+  const int tile_m = int(tgid.y) * 64;
+  if (tile_n >= a.N || tile_m >= a.M) return;
+
+  // 13,056 B (12.75 KiB <= 16 KiB -> 2 WGs/core!) aliased TG pool with +4 bfloat bank-conflict padding:
+  //   - K-loop  : sX[64][68] (8,704 B) + sW[32][68] (4,352 B)
+  //   - Epilogue: sC[32][32] (4,096 B, 2-half aliased!)
+  threadgroup uint s_tg[3264];
+  threadgroup bfloat* sX = (threadgroup bfloat*)(s_tg + 0);
+  threadgroup bfloat* sW = (threadgroup bfloat*)(s_tg + 2176);
+  threadgroup float*  sC = (threadgroup float*)(s_tg + 0);
+
+  // 4 SGs arranged 4 (M) x 1 (N): each SG owns 16x32 = EXACTLY 8 simdgroup_float8x8 accs (zero spill!).
+  simdgroup_float8x8 acc[2][4];
+#pragma unroll
+  for (int im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int in = 0; in < 4; ++in) {
+      acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+  }
+
+  const int wm = int(sg) * 16;          // 0, 16, 32, 48
+  const int lr = int(tid >> 3u);        // 0..15
+  const int lc = int((tid & 7u) << 3u); // 0, 8, ..., 56
+  const bool k_mult8 = ((a.K & 7) == 0);
+
+  device const float*  X_f32  = (device const float*)a.X_ptr;
+  device const ushort* X_bf16 = (device const ushort*)a.X_ptr;
+
+  for (int k0 = 0; k0 < a.K; k0 += 64) {
+    const int gk = k0 + lc;
+    const bool k_ok8 = k_mult8 && (gk + 8 <= a.K);
+
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int row_l = p * 16 + lr;
+      const int gm = tile_m + row_l;
+      threadgroup bfloat* dst = sX + row_l * 68 + lc;
+      if (gm < a.M) {
+        if (k_ok8) {
+          if (a.x_is_bf16 != 0) {
+            *((threadgroup uint4*)dst) = *((device const uint4*)(X_bf16 + ulong(gm) * ulong(a.K) + ulong(gk)));
+          } else {
+            device const float* xp = X_f32 + ulong(gm) * ulong(a.K) + ulong(gk);
+            *((threadgroup bfloat4*)(dst + 0)) = bfloat4(*((device const float4*)xp));
+            *((threadgroup bfloat4*)(dst + 4)) = bfloat4(*((device const float4*)(xp + 4)));
+          }
+        } else {
+          for (int j = 0; j < 8; ++j) {
+            if (gk + j < a.K) {
+              dst[j] = (a.x_is_bf16 != 0)
+                  ? as_type<bfloat>(X_bf16[ulong(gm) * ulong(a.K) + ulong(gk + j)])
+                  : bfloat(X_f32[ulong(gm) * ulong(a.K) + ulong(gk + j)]);
+            } else {
+              dst[j] = bfloat(0.0f);
+            }
+          }
+        }
+      } else {
+        *((threadgroup uint4*)dst) = uint4(0u);
+      }
+    }
+
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int row_l = p * 16 + lr;
+      const int gn = tile_n + row_l;
+      threadgroup bfloat* dst = sW + row_l * 68 + lc;
+      if (gn < a.N) {
+        if (k_ok8) {
+          device const float* wp = a.W_f32 + ulong(gn) * ulong(a.K) + ulong(gk);
+          *((threadgroup bfloat4*)(dst + 0)) = bfloat4(*((device const float4*)wp));
+          *((threadgroup bfloat4*)(dst + 4)) = bfloat4(*((device const float4*)(wp + 4)));
+        } else {
+          for (int j = 0; j < 8; ++j) {
+            dst[j] = (gk + j < a.K) ? bfloat(a.W_f32[ulong(gn) * ulong(a.K) + ulong(gk + j)]) : bfloat(0.0f);
+          }
+        }
+      } else {
+        *((threadgroup uint4*)dst) = uint4(0u);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ks = 0; ks < 64; ks += 8) {
+      simdgroup_bfloat8x8 fa0, fa1;
+      simdgroup_load(fa0, sX + (wm + 0) * 68 + ks, 68, ulong2(0, 0), false);
+      simdgroup_load(fa1, sX + (wm + 8) * 68 + ks, 68, ulong2(0, 0), false);
+#pragma unroll
+      for (int in = 0; in < 4; ++in) {
+        simdgroup_bfloat8x8 fb;
+        simdgroup_load(fb, sW + (in * 8) * 68 + ks, 68, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
+        simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int my_half = int(sg >> 1u);       // 0 (rows 0..31) or 1 (rows 32..63)
+  const int local_wm = int(sg & 1u) * 16;  // 0 or 16 within half
+  for (int half_idx = 0; half_idx < 2; ++half_idx) {
+    if (tile_m + half_idx * 32 >= a.M) break;
+    if (my_half == half_idx) {
+#pragma unroll
+      for (int im = 0; im < 2; ++im) {
+#pragma unroll
+        for (int in = 0; in < 4; ++in) {
+          simdgroup_store(acc[im][in], sC + (local_wm + im * 8) * 32 + in * 8, 32, ulong2(0, 0), false);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < 32 * 32; idx += 128) {
+      const int r = idx >> 5;
+      const int c = idx & 31;
+      const int gm = tile_m + half_idx * 32 + r;
+      const int gn = tile_n + c;
+      if (gm < a.M && gn < a.N) {
+        const float b = (a.bias != nullptr) ? a.bias[gn] : 0.0f;
+        a.Y[ulong(gm) * ulong(a.N) + ulong(gn)] = sC[idx] + b;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Coalesced Wave32 Q8_0 & BF16 Row Dot Helpers (Pure-Scalar kM=1,2!)
 //    Avoids Apple9 AGX register cliff at kM>=3 -> stays at 550-740 GB/s!
@@ -500,6 +649,38 @@ inline void metal_bf16_row_dot_m2(
     a0 = fma(w1.x, v01.x, fma(w1.y, v01.y, fma(w1.z, v01.z, fma(w1.w, v01.w, a0))));
     a1 = fma(w0.x, v10.x, fma(w0.y, v10.y, fma(w0.z, v10.z, fma(w0.w, v10.w, a1))));
     a1 = fma(w1.x, v11.x, fma(w1.y, v11.y, fma(w1.z, v11.z, fma(w1.w, v11.w, a1))));
+  }
+}
+
+template <int kM>
+inline void metal_bf16_row_dot_km(
+    device const uint4* w_v4,
+    device const float* x_base,
+    int K,
+    int k8_total,
+    int lim,
+    uint lane,
+    thread float (&acc)[kM]) {
+#pragma unroll
+  for (int m = 0; m < kM; ++m) acc[m] = 0.0f;
+  for (int k8 = int(lane); k8 < k8_total; k8 += 32) {
+    const uint4 wq = w_v4[k8];
+    const float4 w0 = float4(
+        bf16_to_f32(ushort(wq.x & 0xffffu)), bf16_to_f32(ushort(wq.x >> 16u)),
+        bf16_to_f32(ushort(wq.y & 0xffffu)), bf16_to_f32(ushort(wq.y >> 16u)));
+    const float4 w1 = float4(
+        bf16_to_f32(ushort(wq.z & 0xffffu)), bf16_to_f32(ushort(wq.z >> 16u)),
+        bf16_to_f32(ushort(wq.w & 0xffffu)), bf16_to_f32(ushort(wq.w >> 16u)));
+    const ulong col = ulong(k8 << 3);
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      const int rm = (m < lim) ? m : 0;
+      device const float* xm = x_base + ulong(rm) * ulong(K) + col;
+      const float4 v0 = *((device const float4*)(xm + 0));
+      const float4 v1 = *((device const float4*)(xm + 4));
+      acc[m] = fma(w0.x, v0.x, fma(w0.y, v0.y, fma(w0.z, v0.z, fma(w0.w, v0.w, acc[m]))));
+      acc[m] = fma(w1.x, v1.x, fma(w1.y, v1.y, fma(w1.z, v1.z, fma(w1.w, v1.w, acc[m]))));
+    }
   }
 }
 
@@ -1393,9 +1574,24 @@ kernel void k_metal_bf16_gemv_fused6(
       if (lane == 0u) y_dst[local_n] = v + bias_v;
       return;
     }
-    for (int m0 = 0; m0 < a.M; m0 += 2) {
+    if (a.M == 2) {
+      float a0, a1;
+      metal_bf16_row_dot_m2(w_v4, a.X, a.X + ulong(a.K), k8_total, lane, a0, a1);
+      const float v0 = simd_sum(a0);
+      const float v1 = simd_sum(a1);
+      if (lane == 0u) {
+        y_dst[local_n] = v0 + bias_v;
+        y_dst[ulong(slab_n) + ulong(local_n)] = v1 + bias_v;
+      }
+      return;
+    }
+    for (int m0 = 0; m0 < a.M; m0 += 8) {
+      const int lim = min(8, a.M - m0);
       device const float* x0 = a.X + ulong(m0) * ulong(a.K);
-      if (m0 + 1 < a.M) {
+      if (lim == 1) {
+        const float v0 = simd_sum(metal_bf16_row_dot_m1(w_v4, x0, k8_total, lane));
+        if (lane == 0u) y_dst[ulong(m0) * ulong(slab_n) + ulong(local_n)] = v0 + bias_v;
+      } else if (lim == 2) {
         float a0, a1;
         metal_bf16_row_dot_m2(w_v4, x0, x0 + ulong(a.K), k8_total, lane, a0, a1);
         const float v0 = simd_sum(a0);
@@ -1404,9 +1600,30 @@ kernel void k_metal_bf16_gemv_fused6(
           y_dst[ulong(m0 + 0) * ulong(slab_n) + ulong(local_n)] = v0 + bias_v;
           y_dst[ulong(m0 + 1) * ulong(slab_n) + ulong(local_n)] = v1 + bias_v;
         }
+      } else if (lim <= 4) {
+        float acc[4];
+        metal_bf16_row_dot_km<4>(w_v4, x0, a.K, k8_total, lim, lane, acc);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          const float vm = simd_sum(acc[m]);
+          if (lane == 0u && m < lim) y_dst[ulong(m0 + m) * ulong(slab_n) + ulong(local_n)] = vm + bias_v;
+        }
+      } else if (lim <= 6) {
+        float acc[6];
+        metal_bf16_row_dot_km<6>(w_v4, x0, a.K, k8_total, lim, lane, acc);
+#pragma unroll
+        for (int m = 0; m < 6; ++m) {
+          const float vm = simd_sum(acc[m]);
+          if (lane == 0u && m < lim) y_dst[ulong(m0 + m) * ulong(slab_n) + ulong(local_n)] = vm + bias_v;
+        }
       } else {
-        const float v0 = simd_sum(metal_bf16_row_dot_m1(w_v4, x0, k8_total, lane));
-        if (lane == 0u) y_dst[ulong(m0) * ulong(slab_n) + ulong(local_n)] = v0 + bias_v;
+        float acc[8];
+        metal_bf16_row_dot_km<8>(w_v4, x0, a.K, k8_total, lim, lane, acc);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+          const float vm = simd_sum(acc[m]);
+          if (lane == 0u && m < lim) y_dst[ulong(m0 + m) * ulong(slab_n) + ulong(local_n)] = vm + bias_v;
+        }
       }
     }
     return;
@@ -1420,6 +1637,102 @@ kernel void k_metal_bf16_gemv_fused6(
     }
     const float v = simd_sum(acc);
     if (lane == 0u) y_dst[ulong(m) * ulong(slab_n) + ulong(local_n)] = v + bias_v;
+  }
+}
+
+// Fused BF16 LoRA Up-Projection + In-Place Residual Add across up to 6 slabs (Y[si] += B[si] @ Z[si])!
+// Eliminates d_tmp round-trip and vec_add_f32 across all SoloSpec draft projections in ONE dispatch.
+// Requires 1 <= M <= 16, 8 <= rank <= 64, (rank & 7) == 0.
+// Grid: (slabs.off[n_slabs], 1, 1) where slabs.off counts 128-row tiles per slab, Block: (128, 1, 1)
+struct MetalBf16LoraUpAddFused6Args {
+  MetalFusedBf16Slabs6 slabs;
+  device const float*  Z_all;
+  int                  M;
+  int                  rank;
+  int                  n_slabs;
+};
+
+template <int kM>
+inline void metal_bf16_lora_up_add_km(
+    device const uint4* b_v4,
+    threadgroup const float* sZ,
+    device float* y_dst,
+    int slab_n,
+    int local_n,
+    int rank,
+    int M_actual) {
+  float acc[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) acc[m] = 0.0f;
+  const int r8 = rank >> 3;
+  for (int k8 = 0; k8 < r8; ++k8) {
+    const uint4 wq = b_v4[k8];
+    const float4 w0 = float4(
+        bf16_to_f32(ushort(wq.x & 0xffffu)), bf16_to_f32(ushort(wq.x >> 16u)),
+        bf16_to_f32(ushort(wq.y & 0xffffu)), bf16_to_f32(ushort(wq.y >> 16u)));
+    const float4 w1 = float4(
+        bf16_to_f32(ushort(wq.z & 0xffffu)), bf16_to_f32(ushort(wq.z >> 16u)),
+        bf16_to_f32(ushort(wq.w & 0xffffu)), bf16_to_f32(ushort(wq.w >> 16u)));
+    const int c = k8 << 3;
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      if (m < M_actual) {
+        threadgroup const float* zm = sZ + m * rank + c;
+        acc[m] = fma(w0.x, zm[0], fma(w0.y, zm[1], fma(w0.z, zm[2], fma(w0.w, zm[3], acc[m]))));
+        acc[m] = fma(w1.x, zm[4], fma(w1.y, zm[5], fma(w1.z, zm[6], fma(w1.w, zm[7], acc[m]))));
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    if (m < M_actual) {
+      y_dst[ulong(m) * ulong(slab_n) + ulong(local_n)] += acc[m];
+    }
+  }
+}
+
+kernel void k_metal_bf16_lora_up_add_fused6(
+    constant MetalBf16LoraUpAddFused6Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int g_tile = int(tgid.x);
+  if (g_tile >= a.slabs.off[a.n_slabs] || a.M <= 0 || a.rank <= 0) return;
+
+  int si = 0;
+  for (int s = 0; s < 6; ++s) {
+    if (s < a.n_slabs && g_tile >= a.slabs.off[s]) si = s;
+  }
+  const int local_n = (g_tile - a.slabs.off[si]) * 128 + int(tid);
+  const int slab_n = a.slabs.n[si];
+
+  // Stage 8-row Z[si] tiles (8 x 64 float = 2 KiB -> 4 WGs/core!) to support arbitrary M with zero spill.
+  threadgroup float sZ[8 * 64];
+  const ulong z_slab_off = ulong(si) * ulong(a.M) * ulong(a.rank);
+  device const uint4* b_v4 = (local_n < slab_n)
+      ? (device const uint4*)(a.slabs.w[si] + ulong(local_n) * ulong(a.rank))
+      : nullptr;
+  device float* y_base = a.slabs.y[si];
+
+  for (int m0 = 0; m0 < a.M; m0 += 8) {
+    const int lim = min(8, a.M - m0);
+    const int z_elems = lim * a.rank;
+    device const float* z_src = a.Z_all + z_slab_off + ulong(m0) * ulong(a.rank);
+    for (int i = int(tid); i < z_elems; i += 128) {
+      sZ[i] = z_src[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (b_v4 != nullptr) {
+      device float* y_dst = y_base + ulong(m0) * ulong(slab_n);
+      if (lim <= 4) {
+        metal_bf16_lora_up_add_km<4>(b_v4, sZ, y_dst, slab_n, local_n, a.rank, lim);
+      } else if (lim <= 6) {
+        metal_bf16_lora_up_add_km<6>(b_v4, sZ, y_dst, slab_n, local_n, a.rank, lim);
+      } else {
+        metal_bf16_lora_up_add_km<8>(b_v4, sZ, y_dst, slab_n, local_n, a.rank, lim);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

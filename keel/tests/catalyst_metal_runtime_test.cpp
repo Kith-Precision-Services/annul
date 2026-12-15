@@ -1212,11 +1212,148 @@ void test_roofline_kernels_correctness_and_bench() {
   }
 
   // =========================================================================
-  // 3. MoE SOA IQ2_XXS W13 & IQ2_S W2 (Decode cnt=1,4,8 & Prefill)
+  // 2b. F32 Router BF16-WMMA GEMM (k_metal_f32_wmma_gemm, F32 & BF16 X)
+  // =========================================================================
+  {
+    const int32_t M_f = 70, N_f = 210, K_f = 512;
+    std::mt19937 rng(24680);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    MetalUmaAlloc w_b{}, xf_b{}, xb_b{}, bias_b{}, y_b{};
+    assert(dev.alloc_shared(static_cast<size_t>(N_f * K_f) * sizeof(float), w_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_f * K_f) * sizeof(float), xf_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_f * K_f) * sizeof(uint16_t), xb_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(N_f) * sizeof(float), bias_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M_f * N_f) * sizeof(float), y_b, err));
+    auto* wf = static_cast<float*>(w_b.host_ptr);
+    auto* xf = static_cast<float*>(xf_b.host_ptr);
+    auto* xb = static_cast<uint16_t*>(xb_b.host_ptr);
+    auto* bf = static_cast<float*>(bias_b.host_ptr);
+    for (int32_t i = 0; i < N_f * K_f; ++i) wf[i] = dist(rng);
+    for (int32_t i = 0; i < M_f * K_f; ++i) {
+      xf[i] = dist(rng);
+      xb[i] = f32_to_bf16_rne(xf[i]);
+    }
+    for (int32_t i = 0; i < N_f; ++i) bf[i] = dist(rng);
+    std::vector<float> ref(M_f * N_f);
+    for (int32_t m = 0; m < M_f; ++m) {
+      for (int32_t n = 0; n < N_f; ++n) {
+        double acc = bf[n];
+        for (int32_t k = 0; k < K_f; ++k) acc += static_cast<double>(wf[n * K_f + k]) * static_cast<double>(xf[m * K_f + k]);
+        ref[m * N_f + n] = static_cast<float>(acc);
+      }
+    }
+    for (int32_t x_is_bf16 : {0, 1}) {
+      std::memset(y_b.host_ptr, 0, static_cast<size_t>(M_f * N_f) * sizeof(float));
+      assert(burst.push_args(
+          *kt.f32_wmma_gemm,
+          static_cast<uint32_t>((N_f + 31) / 32), static_cast<uint32_t>((M_f + 63) / 64), 1, 128, 1, 1, true, err,
+          w_b.dev_ptr, x_is_bf16 ? xb_b.dev_ptr : xf_b.dev_ptr, bias_b.dev_ptr, y_b.dev_ptr,
+          M_f, N_f, K_f, x_is_bf16));
+      assert(burst.submit_and_wait(err));
+      const auto* y = static_cast<const float*>(y_b.host_ptr);
+      float em = 0.0f;
+      for (int32_t i = 0; i < M_f * N_f; ++i) em = std::max(em, std::fabs(y[i] - ref[i]));
+      std::printf("[roofline_verify] f32_wmma_gemm (M=%d,N=%d,K=%d,x_bf16=%d) max_err=%.6f\n",
+                  M_f, N_f, K_f, x_is_bf16, em);
+      assert(em < 2e-2f);
+    }
+    dev.free_shared(y_b); dev.free_shared(bias_b); dev.free_shared(xb_b);
+    dev.free_shared(xf_b); dev.free_shared(w_b);
+  }
+
+  // =========================================================================
+  // 2d. BF16 GEMV multi-row (M=4,6,8) & Fused BF16 LoRA Up+Add (multi-slab)
+  // =========================================================================
+  {
+    const int32_t K_a = 512, rank = 32, n0 = 260, n1 = 135;
+    std::mt19937 rng(77123);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    MetalUmaAlloc a0_b{}, a1_b{}, b0_b{}, b1_b{}, x_b{}, z_b{}, y0_b{}, y1_b{};
+    assert(dev.alloc_shared(static_cast<size_t>(rank * K_a) * sizeof(uint16_t), a0_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(rank * K_a) * sizeof(uint16_t), a1_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(n0 * rank) * sizeof(uint16_t), b0_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(n1 * rank) * sizeof(uint16_t), b1_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(12 * K_a) * sizeof(float), x_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(2 * 12 * rank) * sizeof(float), z_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(12 * n0) * sizeof(float), y0_b, err));
+    assert(dev.alloc_shared(static_cast<size_t>(12 * n1) * sizeof(float), y1_b, err));
+    auto bf16_f = [](uint16_t b) { uint32_t u = uint32_t(b) << 16u; float f; std::memcpy(&f, &u, 4u); return f; };
+    auto* a0 = static_cast<uint16_t*>(a0_b.host_ptr);
+    auto* a1 = static_cast<uint16_t*>(a1_b.host_ptr);
+    auto* b0 = static_cast<uint16_t*>(b0_b.host_ptr);
+    auto* b1 = static_cast<uint16_t*>(b1_b.host_ptr);
+    auto* xf = static_cast<float*>(x_b.host_ptr);
+    for (int32_t i = 0; i < rank * K_a; ++i) { a0[i] = f32_to_bf16_rne(dist(rng)); a1[i] = f32_to_bf16_rne(dist(rng)); }
+    for (int32_t i = 0; i < n0 * rank; ++i) b0[i] = f32_to_bf16_rne(dist(rng));
+    for (int32_t i = 0; i < n1 * rank; ++i) b1[i] = f32_to_bf16_rne(dist(rng));
+    for (int32_t i = 0; i < 12 * K_a; ++i) xf[i] = dist(rng);
+
+    for (int32_t M_l : {4, 6, 8, 11}) {
+      auto* y0 = static_cast<float*>(y0_b.host_ptr);
+      auto* y1 = static_cast<float*>(y1_b.host_ptr);
+      std::vector<float> y0_init(M_l * n0), y1_init(M_l * n1);
+      for (int32_t i = 0; i < M_l * n0; ++i) y0[i] = y0_init[i] = dist(rng);
+      for (int32_t i = 0; i < M_l * n1; ++i) y1[i] = y1_init[i] = dist(rng);
+
+      kps::keel::hip_gemm_moe::hip_kernels::FusedGemvSlabs6 sl_dn{}, sl_up{};
+      sl_dn.w[0] = static_cast<const uint16_t*>(a0_b.dev_ptr);
+      sl_dn.w[1] = static_cast<const uint16_t*>(a1_b.dev_ptr);
+      sl_dn.y[0] = static_cast<float*>(z_b.dev_ptr);
+      sl_dn.y[1] = static_cast<float*>(z_b.dev_ptr) + static_cast<size_t>(M_l * rank);
+      sl_dn.n[0] = rank; sl_dn.n[1] = rank;
+      sl_dn.off[0] = 0; sl_dn.off[1] = rank; sl_dn.off[2] = 2 * rank;
+
+      sl_up.w[0] = static_cast<const uint16_t*>(b0_b.dev_ptr);
+      sl_up.w[1] = static_cast<const uint16_t*>(b1_b.dev_ptr);
+      sl_up.y[0] = static_cast<float*>(y0_b.dev_ptr);
+      sl_up.y[1] = static_cast<float*>(y1_b.dev_ptr);
+      sl_up.n[0] = n0; sl_up.n[1] = n1;
+      sl_up.off[0] = 0;
+      sl_up.off[1] = (n0 + 127) / 128;
+      sl_up.off[2] = sl_up.off[1] + (n1 + 127) / 128;
+
+      assert(burst.push_args(*kt.bf16_gemv_fused6, static_cast<uint32_t>((sl_dn.off[2] + 3) / 4),
+                             1, 1, 128, 1, 1, true, err,
+                             sl_dn, x_b.dev_ptr, static_cast<const float*>(nullptr), M_l, K_a, int32_t{2}));
+      assert(burst.push_args(*kt.bf16_lora_up_add_fused6, static_cast<uint32_t>(sl_up.off[2]),
+                             1, 1, 128, 1, 1, true, err,
+                             sl_up, z_b.dev_ptr, M_l, rank, int32_t{2}));
+      assert(burst.submit_and_wait(err));
+
+      float em = 0.0f;
+      for (int32_t s = 0; s < 2; ++s) {
+        const uint16_t* ap = (s == 0) ? a0 : a1;
+        const uint16_t* bp = (s == 0) ? b0 : b1;
+        const int32_t ns = (s == 0) ? n0 : n1;
+        const float* yg = (s == 0) ? y0 : y1;
+        const auto& yi = (s == 0) ? y0_init : y1_init;
+        for (int32_t m = 0; m < M_l; ++m) {
+          std::vector<float> zr(rank, 0.0f);
+          for (int32_t r = 0; r < rank; ++r) {
+            float acc = 0.0f;
+            for (int32_t k = 0; k < K_a; ++k) acc += bf16_f(ap[r * K_a + k]) * xf[m * K_a + k];
+            zr[r] = acc;
+          }
+          for (int32_t n = 0; n < ns; ++n) {
+            float acc = yi[m * ns + n];
+            for (int32_t r = 0; r < rank; ++r) acc += bf16_f(bp[n * rank + r]) * zr[r];
+            em = std::max(em, std::fabs(yg[m * ns + n] - acc));
+          }
+        }
+      }
+      std::printf("[roofline_verify] bf16_lora_fused6 (M=%d,rank=%d) max_err=%.6f\n", M_l, rank, em);
+      assert(em < 1e-4f);
+    }
+    dev.free_shared(y1_b); dev.free_shared(y0_b); dev.free_shared(z_b); dev.free_shared(x_b);
+    dev.free_shared(b1_b); dev.free_shared(b0_b); dev.free_shared(a1_b); dev.free_shared(a0_b);
+  }
+
+  // =========================================================================
+  // 3. MoE SOA IQ2_XXS W13 & IQ2_S W2 (Decode cnt=1,4,8 & Prefill 8-SG 64x64)
   // =========================================================================
   {
     using namespace kps::keel::inkwell_moe_soa;
-    const int32_t D = 512, inter = 256, M_moe = 32;
+    const int32_t D = 512, inter = 256, M_moe = 64;
     std::mt19937 rng(34567);
     std::uniform_int_distribution<uint32_t> bdist(0u, 255u);
     std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
@@ -1302,28 +1439,34 @@ void test_roofline_kernels_correctness_and_bench() {
       assert(em2 < 2e-2f);
     }
 
-    // Prefill W13 & W2 (M=32)
-    {
-      *static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr) = {0, 0, M_moe};
-      assert(burst.push_args(*kt.moe_w13_iq2xxs_soa_prefill, static_cast<uint32_t>((inter + 31) / 32), 1, 1, 128, 1, 1, true, err,
-                             gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,
-                             btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
-                             kps::keel::hip_gemm_moe::kDefaultSituBeta,
-                             kps::keel::hip_gemm_moe::kDefaultSituLinearBeta,
-                             int32_t{0}, int32_t{0}));
-      assert(burst.push_args(*kt.moe_w2_iq2s_soa_prefill, static_cast<uint32_t>((D + 63) / 64), 1, 1, 128, 1, 1, true, err,
-                             dn_b.dev_ptr, static_cast<uint64_t>(w2_bytes), mid_b.dev_ptr, tk_b.dev_ptr,
-                             bslot_b.dev_ptr, cb_b.dev_ptr, out_b.dev_ptr, D, inter, inter,
-                             int32_t{0}, int32_t{0}));
-      assert(burst.submit_and_wait(err));
-      const auto* gm = static_cast<const float*>(mid_b.host_ptr);
-      const auto* go = static_cast<const float*>(out_b.host_ptr);
-      float em13 = 0.0f, em2 = 0.0f;
-      for (int32_t i = 0; i < M_moe * inter; ++i) em13 = std::max(em13, std::fabs(gm[i] - mid_ref[i]));
-      for (int32_t i = 0; i < M_moe * D; ++i) em2 = std::max(em2, std::fabs(go[i] - out_ref[i]));
-      std::printf("[roofline_verify] moe_soa_prefill M=%d w13_err=%.6f w2_err=%.6f\n", M_moe, em13, em2);
-      assert(em13 < 2e-2f);
-      assert(em2 < 2e-2f);
+    // Prefill W13 & W2 (4-SG BK=64 W13 & uint4 s_blk W2: test small tail M=12, full M=32, multi-tile M=45, and FP16 d_mid!)
+    for (int32_t m_test : {12, 32, 45}) {
+      *static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr) = {0, 0, m_test};
+      for (int32_t mid_fmt : {0, 2}) {
+        std::memset(mid_b.host_ptr, 0, static_cast<size_t>(M_moe * inter) * sizeof(float));
+        std::memset(out_b.host_ptr, 0, static_cast<size_t>(M_moe * D) * sizeof(float));
+        assert(burst.push_args(*kt.moe_w13_iq2xxs_soa_prefill, static_cast<uint32_t>((inter + 31) / 32), 1, 1, 128, 1, 1, true, err,
+                               gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,
+                               btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
+                               kps::keel::hip_gemm_moe::kDefaultSituBeta,
+                               kps::keel::hip_gemm_moe::kDefaultSituLinearBeta,
+                               int32_t{0}, mid_fmt));
+        assert(burst.push_args(*kt.moe_w2_iq2s_soa_prefill, static_cast<uint32_t>((D + 63) / 64), 1, 1, 128, 1, 1, true, err,
+                               dn_b.dev_ptr, static_cast<uint64_t>(w2_bytes), mid_b.dev_ptr, tk_b.dev_ptr,
+                               bslot_b.dev_ptr, cb_b.dev_ptr, out_b.dev_ptr, D, inter, inter,
+                               mid_fmt, int32_t{0}));
+        assert(burst.submit_and_wait(err));
+        const auto* go = static_cast<const float*>(out_b.host_ptr);
+        float em13 = 0.0f, em2 = 0.0f;
+        if (mid_fmt == 0) {
+          const auto* gm = static_cast<const float*>(mid_b.host_ptr);
+          for (int32_t i = 0; i < m_test * inter; ++i) em13 = std::max(em13, std::fabs(gm[i] - mid_ref[i]));
+        }
+        for (int32_t i = 0; i < m_test * D; ++i) em2 = std::max(em2, std::fabs(go[i] - out_ref[i]));
+        std::printf("[roofline_verify] moe_soa_prefill M=%d mid_fmt=%d w13_err=%.6f w2_err=%.6f\n", m_test, mid_fmt, em13, em2);
+        assert(em13 < 2e-2f);
+        assert(em2 < 2e-2f);
+      }
     }
 
     dev.free_shared(cb_b); dev.free_shared(bslot_b); dev.free_shared(btok_b); dev.free_shared(tk_b);
@@ -1792,10 +1935,10 @@ void test_roofline_kernels_correctness_and_bench() {
                     cnt, us13, us2);
       }
 
-      // Prefill (cnt=64 per expert x 8 experts)
+      // Prefill (cnt=32 per expert x 8 experts, 4-SG BK=64 W13 & uint4 s_blk W2)
       {
         auto* tks = static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr);
-        for (int32_t e = 0; e < n_tk; ++e) tks[e] = {e, e * max_cnt, max_cnt};
+        for (int32_t e = 0; e < n_tk; ++e) tks[e] = {e, e * max_cnt, 32};
         const double us13 = bench_gpu_us(4, 15, [&] {
           assert(burst.push_args(*kt.moe_w13_iq2xxs_soa_prefill, static_cast<uint32_t>((inter + 31) / 32),
                                  static_cast<uint32_t>(n_tk), 1, 128, 1, 1, false, err,
@@ -1803,7 +1946,7 @@ void test_roofline_kernels_correctness_and_bench() {
                                  btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
                                  kps::keel::hip_gemm_moe::kDefaultSituBeta,
                                  kps::keel::hip_gemm_moe::kDefaultSituLinearBeta,
-                                 int32_t{0}, int32_t{0}));
+                                 int32_t{0}, int32_t{2}));
           assert(burst.submit_and_wait(err));
         });
         const double us2 = bench_gpu_us(4, 15, [&] {
@@ -1811,10 +1954,10 @@ void test_roofline_kernels_correctness_and_bench() {
                                  static_cast<uint32_t>(n_tk), 1, 128, 1, 1, false, err,
                                  dn_b.dev_ptr, static_cast<uint64_t>(w2_bytes), mid_b.dev_ptr, tk_b.dev_ptr,
                                  bslot_b.dev_ptr, cb_b.dev_ptr, out_b.dev_ptr, D, inter, inter,
-                                 int32_t{0}, int32_t{0}));
+                                 int32_t{2}, int32_t{0}));
           assert(burst.submit_and_wait(err));
         });
-        std::printf("[BENCH] moe_soa_prefill (D=4608,inter=2304,8exp,cnt=64): w13=%.1f us | w2=%.1f us\n",
+        std::printf("[BENCH] moe_soa_prefill 4-SG (D=4608,inter=2304,8exp,cnt=32): w13=%.1f us | w2=%.1f us\n",
                     us13, us2);
       }
 
