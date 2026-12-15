@@ -240,6 +240,7 @@ struct HearthChatCompletionRequest {
   int32_t id_slot{-1};     // -1 => automatic slot selection
   bool ignore_eos{false};
   std::string scope_key;   // optional owner scope key for prefix fencing
+  std::string lora_adapter;  // optional dynamic LoRA adapter selector ("off" / "none" / <name>)
 
   bool ok{false};
   std::string error;
@@ -731,6 +732,9 @@ inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view js
     }
     if (fields.count("user") && trim_ws(fields.at("user")) != "null") {
       req.scope_key = parse_string(fields.at("user"), "user");
+    }
+    if (fields.count("lora_adapter") && trim_ws(fields.at("lora_adapter")) != "null") {
+      req.lora_adapter = parse_string(fields.at("lora_adapter"), "lora_adapter");
     }
 
     req.ok = true;

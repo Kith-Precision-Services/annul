@@ -210,12 +210,17 @@ class HearthAqlEngine final : public HearthAqlBackend {
     try {
       auto bundle = HearthGgufBundle::open(std::string(gguf_path));
       auto loras = HearthLoraSet::load(opts_.lora_adapters);
+      std::vector<HearthLoraSet> dyn_loras;
+      dyn_loras.reserve(opts_.dynamic_loras.size());
+      for (const auto& dspec : opts_.dynamic_loras) {
+        dyn_loras.push_back(HearthLoraSet::load({HearthLoraSpec{dspec.path, dspec.scale}}));
+      }
       std::optional<HearthLoopSidecar> loop_sc;
       if (!opts_.loop_sidecar_path.empty()) {
         const auto peek_arch = bundle.bind_weights().arch;
         loop_sc = HearthLoopSidecar::from_file(opts_.loop_sidecar_path, peek_arch);
       }
-      return load_from_bundle(std::move(bundle), loras, loop_sc ? &*loop_sc : nullptr, err);
+      return load_from_bundle(std::move(bundle), loras, dyn_loras, loop_sc ? &*loop_sc : nullptr, err);
     } catch (const std::exception& ex) {
       err = std::string("Hearth load_model failed: ") + ex.what();
       return false;
@@ -227,7 +232,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
       std::vector<std::span<const uint8_t>> shards,
       std::string& err,
       const std::vector<std::pair<std::span<const uint8_t>, float>>& memory_loras = {},
-      const std::vector<uint8_t>* memory_loop_sidecar = nullptr) {
+      const std::vector<uint8_t>* memory_loop_sidecar = nullptr,
+      const std::vector<std::pair<std::span<const uint8_t>, float>>& memory_dynamic_loras = {}) {
     if (!initialized_) {
       err = "HearthAqlEngine::init must be called before load_model_from_memory";
       return false;
@@ -236,6 +242,18 @@ class HearthAqlEngine final : public HearthAqlBackend {
       auto bundle = HearthGgufBundle::from_memory_shards(std::move(shards));
       auto loras = memory_loras.empty() ? HearthLoraSet::load(opts_.lora_adapters)
                                         : HearthLoraSet::from_memory(memory_loras);
+      std::vector<HearthLoraSet> dyn_loras;
+      if (!memory_dynamic_loras.empty()) {
+        dyn_loras.reserve(memory_dynamic_loras.size());
+        for (const auto& ml : memory_dynamic_loras) {
+          dyn_loras.push_back(HearthLoraSet::from_memory({ml}));
+        }
+      } else {
+        dyn_loras.reserve(opts_.dynamic_loras.size());
+        for (const auto& dspec : opts_.dynamic_loras) {
+          dyn_loras.push_back(HearthLoraSet::load({HearthLoraSpec{dspec.path, dspec.scale}}));
+        }
+      }
       std::optional<HearthLoopSidecar> loop_sc;
       if (memory_loop_sidecar && !memory_loop_sidecar->empty()) {
         const auto peek_arch = bundle.bind_weights().arch;
@@ -244,7 +262,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         const auto peek_arch = bundle.bind_weights().arch;
         loop_sc = HearthLoopSidecar::from_file(opts_.loop_sidecar_path, peek_arch);
       }
-      return load_from_bundle(std::move(bundle), loras, loop_sc ? &*loop_sc : nullptr, err);
+      return load_from_bundle(std::move(bundle), loras, dyn_loras, loop_sc ? &*loop_sc : nullptr, err);
     } catch (const std::exception& ex) {
       err = std::string("Hearth load_model_from_memory failed: ") + ex.what();
       return false;
@@ -259,6 +277,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
       weight_slabs_.clear();
       kfd_->free_buffer(loop_weights_buf_);
       dev_loop_layers_.clear();
+      kfd_->free_buffer(dyn_lora_buf_);
+      dev_dyn_loras_.clear();
       kfd_->free_buffer(yarn_freq_buf_);
       kfd_->free_buffer(swa_k_buf_);
       kfd_->free_buffer(swa_v_buf_);
@@ -278,6 +298,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
     host_bundle_.reset();
     host_weights_ = {};
     host_merged_tensors_.clear();
+    host_dyn_loras_.clear();
+    num_dyn_loras_ = 0;
+    max_dyn_lora_rank_ = 0;
     loop_sidecar_ = {};
     loop_active_ = false;
     loop_passes_ = 1;
@@ -575,9 +598,109 @@ class HearthAqlEngine final : public HearthAqlBackend {
     return !nxt.load_prelude && !nxt.apply_ctrl;
   }
 
+  struct HostDynLoraProj {
+    int32_t rank = 0;
+    int32_t k_in = 0;
+    int32_t n_out = 0;
+    std::vector<float> a_f32;         // [num_dyn, rank, k_in]
+    std::vector<float> b_scaled_f32;  // [num_dyn, n_out, rank] (eff_scale pre-folded)
+  };
+
+  bool build_dynamic_loras(const HearthModelWeights& weights,
+                           const std::vector<HearthLoraSet>& dyn_loras,
+                           std::string& err) {
+    host_dyn_loras_.clear();
+    num_dyn_loras_ = static_cast<int32_t>(dyn_loras.size());
+    max_dyn_lora_rank_ = 0;
+    if (dyn_loras.empty()) return true;
+    if (num_dyn_loras_ > kHearthMaxDynamicLoras) {
+      err = "configured dynamic LoRAs (" + std::to_string(num_dyn_loras_) +
+            ") exceed kHearthMaxDynamicLoras=" + std::to_string(kHearthMaxDynamicLoras);
+      return false;
+    }
+
+    host_dyn_loras_.resize(static_cast<size_t>(arch_.n_layers));
+    std::vector<size_t> matched(dyn_loras.size(), 0u);
+
+    auto pack_proj = [&](int32_t layer, int32_t proj_idx, const GgufTensorView& tv) -> bool {
+      const int32_t K = static_cast<int32_t>(tv.ne[0]);
+      const int32_t N = static_cast<int32_t>(tv.ne[1]);
+      int32_t r_max = 0;
+      for (size_t aid = 0; aid < dyn_loras.size(); ++aid) {
+        const auto* cs = dyn_loras[aid].find(tv.name);
+        if (!cs) continue;
+        ++matched[aid];
+        int32_t r_sum = 0;
+        for (const auto& c : *cs) {
+          if (static_cast<int32_t>(c.k_in) != K || static_cast<int32_t>(c.n_out) != N) {
+            err = "dynamic LoRA[" + std::to_string(aid) + "] shape mismatch for " + tv.name;
+            return false;
+          }
+          r_sum += static_cast<int32_t>(c.rank);
+        }
+        r_max = std::max(r_max, r_sum);
+      }
+      if (r_max <= 0) return true;
+
+      auto& dst = host_dyn_loras_[static_cast<size_t>(layer)][static_cast<size_t>(proj_idx)];
+      dst.rank = r_max;
+      dst.k_in = K;
+      dst.n_out = N;
+      dst.a_f32.assign(static_cast<size_t>(num_dyn_loras_) * r_max * K, 0.0f);
+      dst.b_scaled_f32.assign(static_cast<size_t>(num_dyn_loras_) * N * r_max, 0.0f);
+
+      for (size_t aid = 0; aid < dyn_loras.size(); ++aid) {
+        const auto* cs = dyn_loras[aid].find(tv.name);
+        if (!cs) continue;
+        int32_t r_off = 0;
+        for (const auto& c : *cs) {
+          const int32_t R = static_cast<int32_t>(c.rank);
+          for (int32_t r = 0; r < R; ++r) {
+            const float* a_src = c.a_f32.data() + static_cast<size_t>(r) * K;
+            float* a_dst = dst.a_f32.data() +
+                           (aid * static_cast<size_t>(r_max) + static_cast<size_t>(r_off + r)) * K;
+            std::memcpy(a_dst, a_src, static_cast<size_t>(K) * sizeof(float));
+          }
+          for (int32_t n = 0; n < N; ++n) {
+            const float* b_src = c.b_f32.data() + static_cast<size_t>(n) * R;
+            float* b_dst = dst.b_scaled_f32.data() +
+                           (aid * static_cast<size_t>(N) + static_cast<size_t>(n)) * r_max + r_off;
+            for (int32_t r = 0; r < R; ++r) {
+              b_dst[r] = c.eff_scale * b_src[r];
+            }
+          }
+          r_off += R;
+        }
+      }
+      max_dyn_lora_rank_ = std::max(max_dyn_lora_rank_, r_max);
+      return true;
+    };
+
+    for (int32_t l = 0; l < arch_.n_layers; ++l) {
+      const auto& lw = weights.layers[static_cast<size_t>(l)];
+      if (!pack_proj(l, 0, lw.attn_q_weight) ||
+          !pack_proj(l, 1, lw.attn_k_weight) ||
+          !pack_proj(l, 2, lw.attn_v_weight) ||
+          !pack_proj(l, 3, lw.attn_output_weight)) {
+        return false;
+      }
+    }
+
+    for (size_t aid = 0; aid < dyn_loras.size(); ++aid) {
+      if (matched[aid] != dyn_loras[aid].target_tensor_count()) {
+        err = "dynamic LoRA[" + std::to_string(aid) + "] referenced " +
+              std::to_string(dyn_loras[aid].target_tensor_count()) + " tensor(s) but only " +
+              std::to_string(matched[aid]) + " matched Hearth attention Q/K/V/O weights";
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool load_from_bundle(
       HearthGgufBundle bundle,
       const HearthLoraSet& loras,
+      const std::vector<HearthLoraSet>& dyn_loras,
       const HearthLoopSidecar* loop_sc,
       std::string& err) {
     HearthModelWeights weights = bundle.bind_weights();
@@ -585,6 +708,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     arch_.swa_ring = std::max(opts_.swa_ring_tokens, arch_.sliding_window + 64);
     hearth_detail::compute_hearth_yarn_table(arch_, yarn_inv_freq_, yarn_mscale_);
     build_visit_schedule(loop_sc);
+    if (!build_dynamic_loras(weights, dyn_loras, err)) return false;
 
     // Compute huge shared Global KV pool capacity (accounts for per-pass KV on looped layers!).
     const size_t head_payload =
@@ -773,6 +897,14 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const catalyst::AqlKernelInfo* loop_ctrl_prep = nullptr;
     const catalyst::AqlKernelInfo* loop_ctrl_down = nullptr;
     const catalyst::AqlKernelInfo* loop_ctrl_apply = nullptr;
+    const catalyst::AqlKernelInfo* dyn_lora_down = nullptr;
+    const catalyst::AqlKernelInfo* dyn_lora_up_add = nullptr;
+  };
+
+  struct DevDynLoraProj {
+    int32_t rank = 0;
+    uint64_t a_va = 0;
+    uint64_t b_va = 0;
   };
 
   struct DevLoopLayerPtrs {
@@ -844,7 +976,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
            grab_opt("k_hearth_loop_messages", k_.loop_messages) &&
            grab_opt("k_hearth_loop_ctrl_prep", k_.loop_ctrl_prep) &&
            grab_opt("k_hearth_loop_ctrl_down", k_.loop_ctrl_down) &&
-           grab_opt("k_hearth_loop_ctrl_apply", k_.loop_ctrl_apply);
+           grab_opt("k_hearth_loop_ctrl_apply", k_.loop_ctrl_apply) &&
+           grab_opt("k_hearth_dyn_lora_down", k_.dyn_lora_down) &&
+           grab_opt("k_hearth_dyn_lora_up_add", k_.dyn_lora_up_add);
   }
 
   // Pack weights into 2 MiB-aligned 4 GiB-chunked coherent UMA slabs (low TLB misses, fast ioctl).
@@ -1166,6 +1300,52 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
     }
 
+    // Upload optional per-request dynamic LoRA adapters (A + scale-folded B, FP32) into one UMA buffer.
+    dev_dyn_loras_.clear();
+    if (num_dyn_loras_ > 0 && max_dyn_lora_rank_ > 0) {
+      if (!k_.dyn_lora_down || !k_.dyn_lora_up_add) {
+        err = "HSACO missing Hearth dynamic LoRA kernels (recompile catalyst_hearth_kernels.hip)";
+        return false;
+      }
+      dev_dyn_loras_.resize(static_cast<size_t>(arch_.n_layers));
+      size_t dyn_off = 0;
+      auto plan_dyn = [&](const std::vector<float>& vec, uint64_t& out_off) {
+        dyn_off = hearth_detail::align_up(dyn_off, 256u);
+        out_off = static_cast<uint64_t>(dyn_off);
+        dyn_off += vec.size() * sizeof(float);
+      };
+      for (int32_t l = 0; l < arch_.n_layers; ++l) {
+        for (size_t p = 0; p < 4u; ++p) {
+          const auto& hp = host_dyn_loras_[static_cast<size_t>(l)][p];
+          if (hp.rank <= 0) continue;
+          auto& dp = dev_dyn_loras_[static_cast<size_t>(l)][p];
+          dp.rank = hp.rank;
+          plan_dyn(hp.a_f32, dp.a_va);
+          plan_dyn(hp.b_scaled_f32, dp.b_va);
+        }
+      }
+      if (dyn_off > 0) {
+        if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, dyn_off), 2ull << 20, dyn_lora_buf_, err)) {
+          return false;
+        }
+        auto copy_dyn = [&](const std::vector<float>& vec, uint64_t& va_field) {
+          const size_t off_b = static_cast<size_t>(va_field);
+          std::memcpy(dyn_lora_buf_.cpu_bytes() + off_b, vec.data(), vec.size() * sizeof(float));
+          va_field = dyn_lora_buf_.va + static_cast<uint64_t>(off_b);
+        };
+        for (int32_t l = 0; l < arch_.n_layers; ++l) {
+          for (size_t p = 0; p < 4u; ++p) {
+            const auto& hp = host_dyn_loras_[static_cast<size_t>(l)][p];
+            if (hp.rank <= 0) continue;
+            auto& dp = dev_dyn_loras_[static_cast<size_t>(l)][p];
+            copy_dyn(hp.a_f32, dp.a_va);
+            copy_dyn(hp.b_scaled_f32, dp.b_va);
+          }
+        }
+      }
+      host_dyn_loras_.clear();
+    }
+
     // YaRN inv_freq table.
     if (!kfd_->alloc_coherent_uma(4096u, 4096u, yarn_freq_buf_, err)) return false;
     std::memcpy(yarn_freq_buf_.cpu_ptr, yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
@@ -1225,6 +1405,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       off += bytes;
     };
     carve(M * sizeof(int32_t), sc_.tokens_off);
+    carve(M * sizeof(int32_t), sc_.row_adapter_off);
     carve(M * sizeof(hearth_kernels::HearthRowMeta), sc_.row_meta_off);
     carve(M * sizeof(hearth_kernels::HearthPrefillTile), sc_.prefill_tiles_off);
     carve(M * sizeof(int32_t), sc_.logit_row_idx_off);
@@ -1272,6 +1453,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
       carve(M * R * sizeof(float), sc_.loop_z_off);
       carve(M * D * sizeof(float), sc_.loop_x_ctrl_off);
     }
+    if (max_dyn_lora_rank_ > 0) {
+      carve(M * static_cast<size_t>(max_dyn_lora_rank_) * sizeof(float), sc_.dyn_lora_z_off);
+    }
 
     if (!kfd_->alloc_coherent_uma(off, 2ull << 20, scratch_buf_, err)) return false;
 
@@ -1299,8 +1483,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
       return false;
     }
 
-    // 1. Populate tokens, row_meta, prefill_tiles, and logit_row_indices in coherent scratch.
+    // 1. Populate tokens, row_adapter_ids, row_meta, prefill_tiles, and logit_row_indices in coherent scratch.
     auto* tok_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.tokens_off);
+    auto* aid_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.row_adapter_off);
     auto* meta_ptr =
         reinterpret_cast<hearth_kernels::HearthRowMeta*>(scratch_buf_.cpu_bytes() + sc_.row_meta_off);
     auto* tile_ptr = reinterpret_cast<hearth_kernels::HearthPrefillTile*>(
@@ -1310,10 +1495,18 @@ class HearthAqlEngine final : public HearthAqlBackend {
     int32_t r = 0;
     int32_t l_out = 0;
     int32_t max_dec_pos = 0;
+    bool any_dyn_lora = false;
     for (int32_t i = 0; i < frame.decode_owners; ++i) {
       const auto& d = frame.decode[static_cast<size_t>(i)];
+      if (d.adapter_id < 0 || d.adapter_id > num_dyn_loras_) {
+        err = "decode span adapter_id=" + std::to_string(d.adapter_id) +
+              " out of range [0, " + std::to_string(num_dyn_loras_) + "]";
+        return false;
+      }
+      if (d.adapter_id > 0) any_dyn_lora = true;
       for (int32_t j = 0; j < d.n_rows; ++j) {
         tok_ptr[r] = d.tokens[static_cast<size_t>(j)];
+        aid_ptr[r] = d.adapter_id;
         meta_ptr[r] = {d.slot, d.first_pos + j, 0, 0};
         max_dec_pos = std::max(max_dec_pos, d.first_pos + j);
         if (d.emit_all_logits || j == d.n_rows - 1) lidx_ptr[l_out++] = r;
@@ -1323,9 +1516,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
     int32_t num_prefill_tiles = 0;
     for (int32_t i = 0; i < frame.prefill_owners; ++i) {
       const auto& p = frame.prefill[static_cast<size_t>(i)];
+      if (p.adapter_id < 0 || p.adapter_id > num_dyn_loras_) {
+        err = "prefill span adapter_id=" + std::to_string(p.adapter_id) +
+              " out of range [0, " + std::to_string(num_dyn_loras_) + "]";
+        return false;
+      }
+      if (p.adapter_id > 0) any_dyn_lora = true;
       const int32_t span_start = r;
       for (int32_t j = 0; j < p.n_rows; ++j) {
         tok_ptr[r] = p.tokens[static_cast<size_t>(j)];
+        aid_ptr[r] = p.adapter_id;
         meta_ptr[r] = {p.slot, p.first_pos + j, 1, 0};
         ++r;
       }
@@ -1345,7 +1545,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const bool can_prebake =
         opts_.enable_aql_rings && M_prefill == 0 && M_decode > 0 && M_decode <= 32 && M_decode == M_logit;
     const uint64_t ring_key =
-        (static_cast<uint64_t>(M_decode) << 16u) | static_cast<uint64_t>(glob_splits);
+        (static_cast<uint64_t>(M_decode) << 16u) | static_cast<uint64_t>(glob_splits) |
+        (any_dyn_lora ? (1ull << 32u) : 0ull);
 
     std::atomic_thread_fence(std::memory_order_release);
 
@@ -1353,7 +1554,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
       auto it = prebaked_decode_rings_.find(ring_key);
       if (it == prebaked_decode_rings_.end()) {
         catalyst::PrebakedAqlSequence seq{};
-        if (!build_frame_sequence(M_decode, 0, M_logit, 0, glob_splits, /*prebaked=*/true, &seq, nullptr, err)) {
+        if (!build_frame_sequence(M_decode, 0, M_logit, 0, glob_splits, any_dyn_lora,
+                                  /*prebaked=*/true, &seq, nullptr, err)) {
           return false;
         }
         it = prebaked_decode_rings_.emplace(ring_key, std::move(seq)).first;
@@ -1362,9 +1564,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
       out.ring_replayed = true;
     } else {
       std::vector<catalyst::AqlKernelDispatchPacket> pkts;
-      pkts.reserve(600);
+      pkts.reserve(768);
       if (!build_frame_sequence(
-              M_decode, M_prefill, M_logit, num_prefill_tiles, glob_splits,
+              M_decode, M_prefill, M_logit, num_prefill_tiles, glob_splits, any_dyn_lora,
               /*prebaked=*/false, nullptr, &pkts, err)) {
         return false;
       }
@@ -1390,6 +1592,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       int32_t M_logit,
       int32_t num_prefill_tiles,
       int32_t glob_splits,
+      bool any_dyn_lora,
       bool prebaked,
       catalyst::PrebakedAqlSequence* out_seq,
       std::vector<catalyst::AqlKernelDispatchPacket>* out_pkts,
@@ -1551,6 +1754,29 @@ class HearthAqlEngine final : public HearthAqlBackend {
              });
     };
 
+    auto emit_dyn_lora = [&](int32_t layer, int32_t proj_idx, uint64_t x_va, uint64_t y_va,
+                             int32_t K, int32_t N) -> bool {
+      if (!any_dyn_lora || num_dyn_loras_ <= 0 ||
+          static_cast<size_t>(layer) >= dev_dyn_loras_.size()) {
+        return true;
+      }
+      const auto& dp = dev_dyn_loras_[static_cast<size_t>(layer)][static_cast<size_t>(proj_idx)];
+      if (dp.rank <= 0) return true;
+      return emit(k_.dyn_lora_down, dp.rank, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+               return kp.push_ptr(x_va, err) && kp.push_ptr(dp.a_va, err) &&
+                      kp.push_ptr(sc_va(sc_.row_adapter_off), err) &&
+                      kp.push_ptr(sc_va(sc_.dyn_lora_z_off), err) &&
+                      kp.push<int32_t>(M, err) && kp.push<int32_t>(dp.rank, err) &&
+                      kp.push<int32_t>(K, err) && kp.push<int32_t>(num_dyn_loras_, err);
+             }) &&
+             emit(k_.dyn_lora_up_add, (N + 3) / 4, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+               return kp.push_ptr(sc_va(sc_.dyn_lora_z_off), err) && kp.push_ptr(dp.b_va, err) &&
+                      kp.push_ptr(sc_va(sc_.row_adapter_off), err) && kp.push_ptr(y_va, err) &&
+                      kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                      kp.push<int32_t>(dp.rank, err) && kp.push<int32_t>(num_dyn_loras_, err);
+             });
+    };
+
     for (size_t vi = 0; vi < visits_.size(); ++vi) {
       const auto& v = visits_[vi];
       const int32_t l = v.layer;
@@ -1612,12 +1838,15 @@ class HearthAqlEngine final : public HearthAqlBackend {
         if (!emit_loop_ctrl(ll, 0, sc_va(sc_.h_off), sc_va(sc_.loop_x_ctrl_off)) ||
             !emit_attn_norm_ctrl() ||
             !emit_q8_single(dl.q_w, dl.q_d, dl.qkv_d_row_stride, dl.q_b, sc_va(sc_.q_off), Qdim) ||
+            !emit_dyn_lora(l, 0, sc_va(sc_.h_norm_off), sc_va(sc_.q_off), D, Qdim) ||
             !emit_loop_ctrl(ll, 1, sc_va(sc_.h_off), sc_va(sc_.loop_x_ctrl_off)) ||
             !emit_attn_norm_ctrl() ||
             !emit_q8_single(dl.k_w, dl.k_d, dl.qkv_d_row_stride, dl.k_b, sc_va(sc_.k_off), KVdim) ||
+            !emit_dyn_lora(l, 1, sc_va(sc_.h_norm_off), sc_va(sc_.k_off), D, KVdim) ||
             !emit_loop_ctrl(ll, 2, sc_va(sc_.h_off), sc_va(sc_.loop_x_ctrl_off)) ||
             !emit_attn_norm_ctrl() ||
-            !emit_q8_single(dl.v_w, dl.v_d, dl.qkv_d_row_stride, dl.v_b, sc_va(sc_.v_off), KVdim)) {
+            !emit_q8_single(dl.v_w, dl.v_d, dl.qkv_d_row_stride, dl.v_b, sc_va(sc_.v_off), KVdim) ||
+            !emit_dyn_lora(l, 2, sc_va(sc_.h_norm_off), sc_va(sc_.v_off), D, KVdim)) {
           return false;
         }
       } else {
@@ -1683,6 +1912,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
               !emit_q8_single(dl.v_w, dl.v_d, dl.qkv_d_row_stride, dl.v_b, sc_va(sc_.v_off), KVdim)) {
             return false;
           }
+        }
+        if (!emit_dyn_lora(l, 0, sc_va(sc_.h_norm_off), sc_va(sc_.q_off), D, Qdim) ||
+            !emit_dyn_lora(l, 1, sc_va(sc_.h_norm_off), sc_va(sc_.k_off), D, KVdim) ||
+            !emit_dyn_lora(l, 2, sc_va(sc_.h_norm_off), sc_va(sc_.v_off), D, KVdim)) {
+          return false;
         }
       }
 
@@ -1906,6 +2140,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
             return false;
           }
         }
+      }
+
+      if (!emit_dyn_lora(l, 3, sc_va(sc_.attn_o_off), sc_va(sc_.h_off), Qdim, D)) {
+        return false;
       }
 
       // 2g. Optional FFN Loop Controller + Post-Attention RMSNorm -> h_norm.
@@ -2252,7 +2490,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
   }
 
   struct ScratchLayout {
-    size_t tokens_off = 0, row_meta_off = 0, prefill_tiles_off = 0, logit_row_idx_off = 0;
+    size_t tokens_off = 0, row_adapter_off = 0, row_meta_off = 0, prefill_tiles_off = 0, logit_row_idx_off = 0;
     size_t h_off = 0, h_norm_off = 0, h_norm_bf16_off = 0;
     size_t h_norm_q8_qs_off = 0, h_norm_q8_d_off = 0, h_norm_fp16_paired_off = 0;
     size_t q_off = 0, k_off = 0, v_off = 0;
@@ -2267,6 +2505,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     size_t loop_prelude_off = 0;
     size_t loop_states_a_off = 0, loop_states_b_off = 0;
     size_t loop_msgs_off = 0, loop_cat_off = 0, loop_z_off = 0, loop_x_ctrl_off = 0;
+    size_t dyn_lora_z_off = 0;
   };
 
   std::unique_ptr<catalyst::KfdRuntime> kfd_;
@@ -2275,6 +2514,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
   std::vector<catalyst::KfdBuffer> weight_slabs_;
   catalyst::KfdBuffer loop_weights_buf_{};
   std::vector<DevLoopLayerPtrs> dev_loop_layers_;
+  catalyst::KfdBuffer dyn_lora_buf_{};
+  std::vector<std::array<DevDynLoraProj, 4>> dev_dyn_loras_;
   uint64_t dev_token_embd_ = 0, dev_output_norm_ = 0;
   uint64_t dev_output_weight_ = 0, dev_output_weight_d_ = 0;
   int32_t dev_output_d_row_stride_ = 0;
@@ -2370,22 +2611,36 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const int32_t KVdim = KV * 64;
 
     std::vector<int32_t> tokens;
+    std::vector<int32_t> row_aids;
     std::vector<hearth_kernels::HearthRowMeta> metas;
     std::vector<int32_t> logit_rows;
     tokens.reserve(static_cast<size_t>(M));
+    row_aids.reserve(static_cast<size_t>(M));
     metas.reserve(static_cast<size_t>(M));
     for (int32_t i = 0; i < frame.decode_owners; ++i) {
       const auto& d = frame.decode[static_cast<size_t>(i)];
+      if (d.adapter_id < 0 || d.adapter_id > num_dyn_loras_) {
+        err = "decode span adapter_id=" + std::to_string(d.adapter_id) +
+              " out of range [0, " + std::to_string(num_dyn_loras_) + "]";
+        return false;
+      }
       for (int32_t j = 0; j < d.n_rows; ++j) {
         if (d.emit_all_logits || j == d.n_rows - 1) logit_rows.push_back(static_cast<int32_t>(tokens.size()));
         tokens.push_back(d.tokens[static_cast<size_t>(j)]);
+        row_aids.push_back(d.adapter_id);
         metas.push_back({d.slot, d.first_pos + j, 0, 0});
       }
     }
     for (int32_t i = 0; i < frame.prefill_owners; ++i) {
       const auto& p = frame.prefill[static_cast<size_t>(i)];
+      if (p.adapter_id < 0 || p.adapter_id > num_dyn_loras_) {
+        err = "prefill span adapter_id=" + std::to_string(p.adapter_id) +
+              " out of range [0, " + std::to_string(num_dyn_loras_) + "]";
+        return false;
+      }
       for (int32_t j = 0; j < p.n_rows; ++j) {
         tokens.push_back(p.tokens[static_cast<size_t>(j)]);
+        row_aids.push_back(p.adapter_id);
         metas.push_back({p.slot, p.first_pos + j, 1, 0});
       }
       if (p.emit_last_logit) logit_rows.push_back(static_cast<int32_t>(tokens.size()) - 1);
@@ -2557,6 +2812,35 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
     };
 
+    auto apply_dyn_lora_host = [&](int32_t layer, int32_t proj_idx, const float* x, float* y) {
+      if (num_dyn_loras_ <= 0 || static_cast<size_t>(layer) >= host_dyn_loras_.size()) return;
+      const auto& hp = host_dyn_loras_[static_cast<size_t>(layer)][static_cast<size_t>(proj_idx)];
+      if (hp.rank <= 0) return;
+      const int32_t R = hp.rank;
+      const int32_t K = hp.k_in;
+      const int32_t N = hp.n_out;
+      std::vector<float> z(static_cast<size_t>(R));
+      for (int32_t m = 0; m < M; ++m) {
+        const int32_t aid = row_aids[static_cast<size_t>(m)];
+        if (aid <= 0 || aid > num_dyn_loras_) continue;
+        const size_t a_idx = static_cast<size_t>(aid - 1);
+        const float* xm = x + static_cast<size_t>(m) * K;
+        for (int32_t r = 0; r < R; ++r) {
+          const float* ar = hp.a_f32.data() + (a_idx * static_cast<size_t>(R) + r) * K;
+          float acc = 0.0f;
+          for (int32_t k_i = 0; k_i < K; ++k_i) acc += xm[k_i] * ar[k_i];
+          z[static_cast<size_t>(r)] = acc;
+        }
+        float* ym = y + static_cast<size_t>(m) * N;
+        for (int32_t n = 0; n < N; ++n) {
+          const float* bn = hp.b_scaled_f32.data() + (a_idx * static_cast<size_t>(N) + n) * R;
+          float acc = 0.0f;
+          for (int32_t r = 0; r < R; ++r) acc += z[static_cast<size_t>(r)] * bn[r];
+          ym[n] += acc;
+        }
+      }
+    };
+
     for (size_t vi = 0; vi < visits_.size(); ++vi) {
       const auto& vis = visits_[vi];
       const int32_t l = vis.layer;
@@ -2574,17 +2858,23 @@ class HearthAqlEngine final : public HearthAqlBackend {
         host_loop_ctrl(ll, 0, h.data(), loop_x_ctrl.data());
         rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
         dense_matvec(lw.attn_q_weight, lw.attn_q_bias, hn.data(), q.data(), M, Qdim, D, false);
+        apply_dyn_lora_host(l, 0, hn.data(), q.data());
         host_loop_ctrl(ll, 1, h.data(), loop_x_ctrl.data());
         rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
         dense_matvec(lw.attn_k_weight, lw.attn_k_bias, hn.data(), k.data(), M, KVdim, D, false);
+        apply_dyn_lora_host(l, 1, hn.data(), k.data());
         host_loop_ctrl(ll, 2, h.data(), loop_x_ctrl.data());
         rmsnorm(loop_x_ctrl.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
         dense_matvec(lw.attn_v_weight, lw.attn_v_bias, hn.data(), v.data(), M, KVdim, D, false);
+        apply_dyn_lora_host(l, 2, hn.data(), v.data());
       } else {
         rmsnorm(h.data(), reinterpret_cast<const float*>(lw.attn_norm.data), hn.data(), M);
         dense_matvec(lw.attn_q_weight, lw.attn_q_bias, hn.data(), q.data(), M, Qdim, D, false);
+        apply_dyn_lora_host(l, 0, hn.data(), q.data());
         dense_matvec(lw.attn_k_weight, lw.attn_k_bias, hn.data(), k.data(), M, KVdim, D, false);
+        apply_dyn_lora_host(l, 1, hn.data(), k.data());
         dense_matvec(lw.attn_v_weight, lw.attn_v_bias, hn.data(), v.data(), M, KVdim, D, false);
+        apply_dyn_lora_host(l, 2, hn.data(), v.data());
       }
 
       // YaRN RoPE + KV scatter.
@@ -2728,6 +3018,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
 
       // O-proj + residual add (Q8_0 or F32).
       dense_matvec(lw.attn_output_weight, lw.attn_output_bias, attn_o.data(), h.data(), M, D, Qdim, true);
+      apply_dyn_lora_host(l, 3, attn_o.data(), h.data());
 
       // Post-attention RMSNorm (with optional FFN loop controller) + Router Top-4 Softmax + MXFP4 MoE.
       if (vis.apply_ctrl) {
@@ -2884,6 +3175,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
   HearthLoopSidecar loop_sidecar_{};
   bool loop_active_ = false;
   int32_t loop_passes_ = 1;
+  int32_t num_dyn_loras_ = 0;
+  int32_t max_dyn_lora_rank_ = 0;
+  std::vector<std::array<HostDynLoraProj, 4>> host_dyn_loras_;
   int32_t n_swa_kv_slots_ = 0;
   int32_t n_glob_kv_slots_ = 0;
   std::vector<LayerVisit> visits_;

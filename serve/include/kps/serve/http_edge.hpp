@@ -57,6 +57,7 @@ struct HttpRequest {
   std::uint64_t request_id{0}; // edge-issued lifecycle identity, scoped by the serve generation
   std::string caller_request_id; // optional correlation only; never an owner/lease identity
   std::string vellum_hop_envelope; // unverified; never log or forward; empty on duplicate/oversized
+  std::string adapter_header; // optional X-Annul-Adapter dynamic LoRA selector
   bool ok{false};
   std::string refusal;        // non-empty => reject with refusal_status
   int refusal_status{400};

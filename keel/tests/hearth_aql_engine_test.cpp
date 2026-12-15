@@ -452,9 +452,120 @@ int main() {
     const auto act_p3 = run_loop(active_sc, 3);
     assert(max_diff(fp16, act_p1) < 1e-6f);
     assert(max_diff(fp16, act_p3) > 1e-3f);
+
+    // Verify per-request dynamic LoRA adapters (both bare and combined with 3-pass loop sidecar):
+    //   1) adapter_id=0 matches base bit-for-bit.
+    //   2) adapter_id=1 & adapter_id=2 match static merged LoRA closely and differ cleanly from each other.
+    //   3) ONE mixed frame with slot0=off, slot1=alpha, slot2=beta yields exact independent per-slot outputs.
+    {
+      constexpr uint64_t kQ = 256, kKV = 128, kRdyn = 4;
+      auto make_dyn_lora = [&](float a_val, float b_val) -> std::vector<uint8_t> {
+        auto f32_fill = [](size_t n, float v) {
+          std::vector<uint8_t> out(n * sizeof(float));
+          for (size_t i = 0; i < n; ++i) {
+            const float x = v * (1.0f + 0.05f * static_cast<float>(i % 5u));
+            std::memcpy(out.data() + i * sizeof(float), &x, sizeof(float));
+          }
+          return out;
+        };
+        std::vector<TSpec> lt;
+        // Target Q, K, V, O on layer 1 (Global) and Q on layer 0 (SWA).
+        lt.push_back({"blk.0.attn_q.weight.lora_a", 0, {kD, kRdyn}, f32_fill(kD * kRdyn, a_val)});
+        lt.push_back({"blk.0.attn_q.weight.lora_b", 0, {kRdyn, kQ}, f32_fill(kRdyn * kQ, b_val)});
+        lt.push_back({"blk.1.attn_q.weight.lora_a", 0, {kD, kRdyn}, f32_fill(kD * kRdyn, a_val)});
+        lt.push_back({"blk.1.attn_q.weight.lora_b", 0, {kRdyn, kQ}, f32_fill(kRdyn * kQ, b_val)});
+        lt.push_back({"blk.1.attn_k.weight.lora_a", 0, {kD, kRdyn}, f32_fill(kD * kRdyn, a_val)});
+        lt.push_back({"blk.1.attn_k.weight.lora_b", 0, {kRdyn, kKV}, f32_fill(kRdyn * kKV, b_val)});
+        lt.push_back({"blk.1.attn_v.weight.lora_a", 0, {kD, kRdyn}, f32_fill(kD * kRdyn, a_val)});
+        lt.push_back({"blk.1.attn_v.weight.lora_b", 0, {kRdyn, kKV}, f32_fill(kRdyn * kKV, b_val)});
+        lt.push_back({"blk.1.attn_output.weight.lora_a", 0, {kQ, kRdyn}, f32_fill(kQ * kRdyn, a_val)});
+        lt.push_back({"blk.1.attn_output.weight.lora_b", 0, {kRdyn, kD}, f32_fill(kRdyn * kD, b_val)});
+        return emit_gguf({}, {{"adapter.lora.alpha", 8.0f}},
+                         {{"general.architecture", "gpt-oss"}, {"general.type", "adapter"}}, lt);
+      };
+      const auto lora_alpha = make_dyn_lora(0.08f, 0.06f);
+      const auto lora_beta = make_dyn_lora(-0.07f, 0.09f);
+
+      // Reference static-merged runs for alpha and beta (with 3-pass active loop sidecar!).
+      auto run_static = [&](const std::vector<uint8_t>* static_lora) -> std::vector<float> {
+        HearthAqlEngine eng;
+        HearthInitOptions opts{};
+        opts.max_slots = 2;
+        opts.max_ctx_per_slot = 512;
+        opts.total_global_kv_tokens = 1024;
+        opts.global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+        opts.loop_passes = 3;
+        std::string err;
+        assert(eng.init(opts, err));
+        std::vector<std::pair<std::span<const uint8_t>, float>> sl;
+        if (static_lora) sl.push_back({*static_lora, 1.0f});
+        assert(eng.load_model_from_memory({s0, s1}, err, sl, &active_sc));
+        assert(eng.alloc_slot(0, 512, 6001, err));
+        std::array<int32_t, 4> prompt{1, 5, 11, 19};
+        HearthMixedFrame pf{};
+        pf.prefill_owners = 1;
+        pf.prefill[0] = {0, 0, 4, prompt, true, 0};
+        HearthForwardOutput out{};
+        assert(eng.forward_mixed_frame(pf, out, err));
+        return std::vector<float>(out.logits.begin(), out.logits.begin() + 32);
+      };
+      const auto ref_off = run_static(nullptr);
+      const auto ref_alpha = run_static(&lora_alpha);
+      const auto ref_beta = run_static(&lora_beta);
+      assert(max_diff(ref_off, ref_alpha) > 1e-2f);
+      assert(max_diff(ref_off, ref_beta) > 1e-2f);
+      assert(max_diff(ref_alpha, ref_beta) > 1e-2f);
+
+      // Single engine with BOTH dynamic LoRAs loaded + 3-pass active loop sidecar!
+      HearthAqlEngine eng;
+      HearthInitOptions opts{};
+      opts.max_slots = 4;
+      opts.max_ctx_per_slot = 512;
+      opts.total_global_kv_tokens = 1024;
+      opts.global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+      opts.loop_passes = 3;
+      std::string err;
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory(
+          {s0, s1}, err, {}, &active_sc,
+          {{lora_alpha, 1.0f}, {lora_beta, 1.0f}}));
+      assert(eng.alloc_slot(0, 512, 6100, err));
+      assert(eng.alloc_slot(1, 512, 6101, err));
+      assert(eng.alloc_slot(2, 512, 6102, err));
+
+      // ONE mixed frame running slot0=off, slot1=alpha, slot2=beta simultaneously!
+      std::array<int32_t, 4> prompt{1, 5, 11, 19};
+      HearthMixedFrame mf{};
+      mf.prefill_owners = 3;
+      mf.prefill[0] = {0, 0, 4, prompt, true, 0};
+      mf.prefill[1] = {1, 0, 4, prompt, true, 1};
+      mf.prefill[2] = {2, 0, 4, prompt, true, 2};
+      HearthForwardOutput out{};
+      assert(eng.forward_mixed_frame(mf, out, err));
+      const int32_t V = eng.arch().vocab_size;
+      std::vector<float> got_off(out.logits.begin(), out.logits.begin() + 32);
+      std::vector<float> got_alpha(out.logits.begin() + V, out.logits.begin() + V + 32);
+      std::vector<float> got_beta(out.logits.begin() + 2 * V, out.logits.begin() + 2 * V + 32);
+
+      // slot 0 (off) MUST be bit-identical to no-LoRA reference!
+      assert(max_diff(ref_off, got_off) < 1e-6f);
+      // slot 1 (alpha) & slot 2 (beta) MUST closely match static Q8_0-merged LoRAs (tolerance for Q8_0 requant)!
+      assert(max_diff(ref_alpha, got_alpha) < 0.05f);
+      assert(max_diff(ref_beta, got_beta) < 0.05f);
+      assert(max_diff(got_off, got_alpha) > 1e-2f);
+      assert(max_diff(got_alpha, got_beta) > 1e-2f);
+
+      // Out-of-range adapter_id must fail cleanly.
+      HearthMixedFrame bad{};
+      bad.prefill_owners = 1;
+      bad.prefill[0] = {0, 0, 4, prompt, true, 9};
+      err.clear();
+      assert(!eng.forward_mixed_frame(bad, out, err));
+      assert(err.find("adapter_id") != std::string::npos);
+    }
   }
 
-  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify, rollback, SWA-wrap guard, LoRA merge & gated loop-sidecar\n",
+  std::printf("[PASS] HearthAqlEngine host ASan+UBSan: FP16/TQ8 (max_diff=%.5f) / TQ4 (max_diff=%.5f), ragged verify, rollback, SWA-wrap guard, LoRA merge, gated loop-sidecar & mixed-batch dynamic LoRA\n",
               d8, d4);
   return 0;
 }

@@ -3761,6 +3761,91 @@ __global__ void __launch_bounds__(128) k_hearth_loop_ctrl_apply(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 16. Per-Request Dynamic LoRA Kernels (Zero-Spill Wave32, Mixed-Batch Safe)
+//     Applies y[m] += B_scaled[aid-1] @ (A[aid-1] @ x[m]) only on rows with
+//     row_adapter_ids[m] in [1, num_adapters], leaving adapter_id == 0 untouched.
+// ---------------------------------------------------------------------------
+
+// 16a. Down projection: z[m, r] = dot(x[m, 0..K), A[aid-1, r, 0..K)) (0 if aid <= 0).
+// Grid: (R, M, 1), Block: 128 (4 Wave32s). K must be a multiple of 4.
+__global__ void __launch_bounds__(128) k_hearth_dyn_lora_down(
+    const float* __restrict__ x,          // [M, K]
+    const float* __restrict__ A,          // [num_adapters, R, K]
+    const int32_t* __restrict__ row_aid,  // [M] (0 = off, 1..num_adapters)
+    float* __restrict__ out_z,            // [M, R]
+    int32_t M,
+    int32_t R,
+    int32_t K,
+    int32_t num_adapters) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+  if (r >= R || m >= M) return;
+
+  const int32_t aid = row_aid[m];
+  if (aid <= 0 || aid > num_adapters) {
+    if (tid == 0) out_z[static_cast<size_t>(m) * R + r] = 0.0f;
+    return;
+  }
+
+  const int32_t k4 = K >> 2;
+  const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
+  const size_t a_row_off = (static_cast<size_t>(aid - 1) * static_cast<size_t>(R) + r) * K;
+  const float4* a4 = reinterpret_cast<const float4*>(A + a_row_off);
+  float acc = 0.0f;
+  for (int32_t i = tid; i < k4; i += 128) {
+    const float4 xv = x4[i];
+    const float4 av = a4[i];
+    acc = fmaf(xv.x, av.x, fmaf(xv.y, av.y, fmaf(xv.z, av.z, fmaf(xv.w, av.w, acc))));
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+  __shared__ float sRed[4];
+  if (lane == 0) sRed[wave] = acc;
+  __syncthreads();
+  if (tid == 0) {
+    out_z[static_cast<size_t>(m) * R + r] = sRed[0] + sRed[1] + sRed[2] + sRed[3];
+  }
+}
+
+// 16b. Up projection + accumulate: y[m, n] += dot(z[m, 0..R), B_scaled[aid-1, n, 0..R)).
+// Grid: ((N + 3) / 4, M, 1), Block: 128 (4 Wave32s = 4 output dims per WG).
+__global__ void __launch_bounds__(128) k_hearth_dyn_lora_up_add(
+    const float* __restrict__ z,          // [M, R]
+    const float* __restrict__ B_scaled,   // [num_adapters, N, R] (eff_scale pre-folded)
+    const int32_t* __restrict__ row_aid,  // [M] (0 = off, 1..num_adapters)
+    float* __restrict__ y,                // [M, N] (in-place +=)
+    int32_t M,
+    int32_t N,
+    int32_t R,
+    int32_t num_adapters) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+  const int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (n >= N || m >= M) return;
+
+  const int32_t aid = row_aid[m];
+  if (aid <= 0 || aid > num_adapters) return;
+
+  const float* zm = z + static_cast<size_t>(m) * R;
+  const size_t b_row_off = (static_cast<size_t>(aid - 1) * static_cast<size_t>(N) + n) * R;
+  const float* bn = B_scaled + b_row_off;
+  float acc = 0.0f;
+  for (int32_t r = lane; r < R; r += 32) {
+    acc = fmaf(zm[r], bn[r], acc);
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+  if (lane == 0) {
+    y[static_cast<size_t>(m) * N + n] += acc;
+  }
+}
+
 #endif  // __HIP_PLATFORM_AMD__ || __HIPCC__ || __CUDACC__
 
 }  // namespace kps::keel::hearth_kernels
