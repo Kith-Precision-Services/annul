@@ -643,6 +643,16 @@ void test_request_parsing() {
   const auto cmpl = parse_vellum_completion_request(
       R"({"prompt":"Hello","max_tokens":16,"temperature":0})");
   assert(cmpl.ok && cmpl.raw_completion && cmpl.raw_prompt == "Hello");
+  const auto dry = parse_vellum_chat_request(
+      R"({"messages":[{"role":"user","content":"Hi"}],"dry_multiplier":0.8,"dry_base":2,"dry_allowed_length":3,"dry_penalty_last_n":-1,"dry_sequence_breakers":["\n"]})");
+  assert(dry.ok && dry.dry.enabled() && dry.dry.base == 2 && dry.dry.allowed == 3 &&
+         dry.dry.breakers.size() == 1 && dry.dry.breakers.front() == "\n");
+  assert(!cmpl.dry.enabled());
+  assert(parse_vellum_completion_request(R"({"prompt":"a"})", 0.8f).dry.enabled());
+  assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_multiplier":0})", 0.8f).dry.enabled());
+  assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_penalty_last_n":-2})").ok);
+  assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_sequence_breakers":[5]})").ok);
+  assert(parse_vellum_completion_request(R"({"prompt":"a","dry_multiplier":1})").dry.enabled());
 }
 
 void test_dspark_chat_and_sse_and_cache() {

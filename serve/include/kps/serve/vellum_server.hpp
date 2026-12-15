@@ -155,6 +155,7 @@ struct VellumChatRequest {
   float top_p{1.0f};
   int32_t top_k{0};
   float min_p{0.0f};
+  kps::keel::VellumDry dry;
   bool seeded{false};
   uint64_t seed{0};
   std::vector<std::string> stop;
@@ -165,9 +166,44 @@ struct VellumChatRequest {
   bool parallel_tool_calls{false};
 };
 
+template <class Fields>
+inline void parse_vellum_dry(const Fields& fields, kps::keel::VellumDry& d) {
+  auto present = [&](const char* k) { return fields.count(k) && fields.at(k) != "null"; };
+  auto number = [&](const char* k, float& out, double lo, double hi) {
+    if (!present(k)) return;
+    const double v = vellum_json::parse_number(fields.at(k), k);
+    if (v < lo || v > hi) throw std::invalid_argument(std::string(k) + " out of range");
+    out = static_cast<float>(v);
+  };
+  auto length = [&](const char* k, int32_t& out, int32_t lo) {
+    if (!present(k)) return;
+    const auto v = vellum_json::parse_int64(fields.at(k), k);
+    if (v < lo || v > INT32_MAX) throw std::invalid_argument(std::string(k) + " out of range");
+    out = static_cast<int32_t>(v);
+  };
+  number("dry_multiplier", d.multiplier, 0, 1e6);
+  number("dry_base", d.base, 1, 1e6);
+  length("dry_allowed_length", d.allowed, 1);
+  length("dry_penalty_last_n", d.last_n, -1);
+  if (present("dry_sequence_breakers")) {
+    const auto raw = vellum_json::trim_ws(fields.at("dry_sequence_breakers"));
+    if (raw.empty() || raw.front() != '[') throw std::invalid_argument("dry_sequence_breakers must be an array");
+    d.breakers.clear();
+    size_t bytes = 0;
+    for (auto item : kps::keel::native_json_wire::array(raw)) {
+      auto s = vellum_json::parse_string(item, "dry_sequence_breakers[]");
+      bytes += s.size();
+      if (s.empty() || bytes > 1024) throw std::invalid_argument("invalid DRY breaker size");
+      d.breakers.push_back(std::move(s));
+    }
+  }
+}
+
 inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
-                                                   std::string_view default_model_identity = {}) {
+                                                   std::string_view default_model_identity = {},
+                                                   float dry_default = 0) {
   VellumChatRequest req;
+  req.dry.multiplier = dry_default;
   const std::string_view trimmed = vellum_json::trim_ws(json_body);
   if (!vellum_json::validate_json_object(trimmed)) {
     req.error = "request body must be a valid JSON object";
@@ -176,6 +212,7 @@ inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
 
   try {
     const auto fields = kps::keel::native_json_wire::object(trimmed);
+    parse_vellum_dry(fields, req.dry);
 
     if (fields.count("model") && fields.at("model") != "null") {
       req.model = vellum_json::parse_string(fields.at("model"), "model");
@@ -405,8 +442,9 @@ inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
   return req;
 }
 
-inline VellumChatRequest parse_vellum_completion_request(std::string_view json_body) {
+inline VellumChatRequest parse_vellum_completion_request(std::string_view json_body, float dry_default = 0) {
   VellumChatRequest req;
+  req.dry.multiplier = dry_default;
   req.raw_completion = true;
   req.tool_choice.mode = VellumToolChoiceMode::None;
   const std::string_view trimmed = vellum_json::trim_ws(json_body);
@@ -417,6 +455,7 @@ inline VellumChatRequest parse_vellum_completion_request(std::string_view json_b
 
   try {
     const auto fields = kps::keel::native_json_wire::object(trimmed);
+    parse_vellum_dry(fields, req.dry);
     if (fields.count("model") && fields.at("model") != "null") {
       req.model = vellum_json::parse_string(fields.at("model"), "model");
     }
@@ -519,6 +558,7 @@ struct VellumServerConfig {
   bool solospec_tree_mode{true};
   const kps::keel::solospec::SoloSpecLiteTreeHead* solospec_litetree{nullptr};
   bool enable_tool_grammar{true};
+  float dry_default{0};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   int64_t kv_pool_tokens{0};
 };
@@ -649,7 +689,7 @@ class VellumServer {
       return error_result(503, "VellumServer is unavailable", "service_unavailable");
     }
 
-    auto parsed = parse_vellum_chat_request(http_req.body_view(), cfg_.default_model_identity);
+    auto parsed = parse_vellum_chat_request(http_req.body_view(), cfg_.default_model_identity, cfg_.dry_default);
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
@@ -673,7 +713,7 @@ class VellumServer {
       return error_result(503, "VellumServer is unavailable", "service_unavailable");
     }
 
-    auto parsed = parse_vellum_completion_request(http_req.body_view());
+    auto parsed = parse_vellum_completion_request(http_req.body_view(), cfg_.dry_default);
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
@@ -1552,6 +1592,10 @@ class VellumServer {
     p.top_k = req.top_k;
     p.top_p = req.top_p;
     p.min_p = req.min_p;
+    p.dry = req.dry;
+    if (p.dry.enabled()) p.piece = [this](uint32_t id) {
+      return kps::keel::token_to_piece(tokenizer_, id, /*special=*/true);
+    };
     p.seed = req.seeded ? req.seed : 0x5EED12345678ULL;
     p.grammar_first = true;
     p.min_p_before_temp = true;
@@ -2723,7 +2767,7 @@ class VellumServer {
       }
       const bool logits_skipped = all_logit_owners_greedy && argmax_ready;
       auto sample_row_greedy_or_full = [&](SlotRuntime& s, std::size_t row_idx) -> int32_t {
-        if (argmax_ready && s.task->req.temperature <= 0.0f) {
+        if (argmax_ready && s.task->req.temperature <= 0.0f && !s.task->req.dry.enabled()) {
           if (const auto forced = s.sampler->reasoning_fsm().forced_token()) {
             return static_cast<int32_t>(*forced);
           }
