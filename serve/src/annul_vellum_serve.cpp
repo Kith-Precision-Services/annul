@@ -416,6 +416,9 @@ int main(int argc, char** argv) {
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.enable_hip_graphs = opts.enable_graphs;
   init_opts.enable_dspark = use_dspark;
+#if defined(ANNUL_HAS_CATALYST_METAL)
+  init_opts.ink_prefill_rows = opts.prefill_chunk;
+#endif
   init_opts.catalyst_hsaco_path = opts.hsaco_path;
   if (opts.swa_ring > 0) {
     init_opts.swa_ring_tokens = opts.swa_ring;
