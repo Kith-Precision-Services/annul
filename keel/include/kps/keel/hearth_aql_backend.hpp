@@ -40,6 +40,7 @@ inline constexpr int32_t kHearthMaxPurePrefillRows = 2048;
 inline constexpr int32_t kHearthMaxMixedPrefillRows = 2048;
 inline constexpr int32_t kHearthDefaultKvPageTokens = 64;
 inline constexpr int32_t kHearthDefaultSwaRingTokens = 2304;
+inline constexpr int32_t kHearthMaxDynamicLoras = 8;
 
 // Target Hearth (gpt-oss-120b) model geometry.
 struct HearthArchConfig {
@@ -113,6 +114,12 @@ struct HearthLoraSpec {
   float scale = 1.0f;
 };
 
+struct HearthDynamicLoraSpec {
+  std::string name;
+  std::string path;
+  float scale = 1.0f;
+};
+
 struct HearthInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_slots = 28;
@@ -131,6 +138,8 @@ struct HearthInitOptions {
   tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
   std::string catalyst_hsaco_path{};
   std::vector<HearthLoraSpec> lora_adapters{};
+  // Named per-request dynamic LoRA adapters (scale 0.0 at rest; selected by adapter_id 1..N).
+  std::vector<HearthDynamicLoraSpec> dynamic_loras{};
   // Optional Hearth v9 / Airy v3 gated loop sidecar GGUF (controllers-only).
   std::string loop_sidecar_path{};
   // Runtime override for loop passes (0 = use sidecar's loop.count, 1 = bare, >= 2 = gated).
@@ -175,6 +184,7 @@ struct HearthDecodeSpan {
   int32_t n_rows = 0;
   std::span<const int32_t> tokens{};
   bool emit_all_logits = true;  // true => emit logits for all n_rows; false => only last row
+  int32_t adapter_id = 0;       // 0 = none/off; 1..N = dynamic_loras[adapter_id - 1]
 };
 
 // One chunked prefill owner span inside a mixed frame.
@@ -184,6 +194,7 @@ struct HearthPrefillSpan {
   int32_t n_rows = 0;
   std::span<const int32_t> tokens{};
   bool emit_last_logit = false;
+  int32_t adapter_id = 0;       // 0 = none/off; 1..N = dynamic_loras[adapter_id - 1]
 };
 
 // Unified single-dispatch frame supporting:

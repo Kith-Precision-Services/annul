@@ -323,6 +323,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
       assert(s.state.allocated);
       assert(d.first_pos == s.state.seq_len);
       if (d.n_rows > 1) ++ragged_verify_spans_;
+      seen_adapter_ids_.push_back(d.adapter_id);
 
       // Write all n_rows into provisional KV.
       s.kv_tokens.resize(static_cast<std::size_t>(d.first_pos + d.n_rows));
@@ -352,6 +353,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
         ++prefix_reuse_calls_;
       }
       s.in_prefill = !p.emit_last_logit;
+      seen_adapter_ids_.push_back(p.adapter_id);
 
       s.kv_tokens.resize(static_cast<std::size_t>(p.first_pos + p.n_rows));
       for (int32_t r = 0; r < p.n_rows; ++r) {
@@ -391,6 +393,8 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
   uint64_t prefix_reuse_calls() const { std::lock_guard<std::mutex> l(mu_); return prefix_reuse_calls_; }
   uint64_t rollback_calls() const { std::lock_guard<std::mutex> l(mu_); return rollback_calls_; }
   uint64_t reset_calls() const { std::lock_guard<std::mutex> l(mu_); return reset_calls_; }
+  std::vector<int32_t> seen_adapter_ids() const { std::lock_guard<std::mutex> l(mu_); return seen_adapter_ids_; }
+  void clear_seen_adapter_ids() { std::lock_guard<std::mutex> l(mu_); seen_adapter_ids_.clear(); }
 
  private:
   struct MockSlot {
@@ -455,6 +459,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
   uint64_t commit_calls_{0};
   uint64_t rollback_calls_{0};
   uint64_t reset_calls_{0};
+  std::vector<int32_t> seen_adapter_ids_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1452,6 +1457,111 @@ void test_tool_grammar_enforcement_and_props(const TokenizerTable& tok) {
   std::cout << "[PASS] test_tool_grammar_enforcement_and_props\n";
 }
 
+void test_dynamic_lora_routing_isolation_and_http_header(const TokenizerTable& tok) {
+  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>OK<|return|>");
+  }, 0);
+
+  HearthServerConfig cfg{};
+  cfg.max_slots = 2;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.speculative_mode = HearthSpeculativeMode::None;
+  cfg.dynamic_loras = {
+      {"alpha", "/tmp/alpha.gguf", 1.0f},
+      {"beta", "/tmp/beta.gguf", 0.75f},
+  };
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  // /lora-adapters reports dynamic adapters at scale=0 (at rest) with active_scale.
+  const std::string la = server.lora_adapters_json();
+  assert(la.find("\"mode\":\"dynamic\"") != std::string::npos);
+  assert(la.find("\"name\":\"alpha\"") != std::string::npos);
+  assert(la.find("\"name\":\"beta\"") != std::string::npos);
+  assert(la.find("\"scale\":0") != std::string::npos);
+  assert(server.props_json().find("\"dynamic_loras_count\":2") != std::string::npos);
+
+  const std::string base_body = R"json({
+    "model": "hearth-v6",
+    "id_slot": 0,
+    "cache_prompt": true,
+    "max_tokens": 8,
+    "messages": [{"role": "user", "content": "Dynamic adapter check."}]
+  })json";
+
+  // 1) Default (off) -> adapter_id=0.
+  backend.clear_seen_adapter_ids();
+  {
+    const auto r = server.handle_chat_json(base_body, "scope-dyn");
+    assert(r.http_status == 200);
+    const auto ids = backend.seen_adapter_ids();
+    assert(!ids.empty());
+    for (int32_t id : ids) assert(id == 0);
+  }
+
+  // 2) Same prompt + same scope_key via X-Annul-Adapter: alpha -> adapter_id=1 AND MUST NOT reuse off KV!
+  backend.clear_seen_adapter_ids();
+  {
+    const auto r = server.handle_chat_json(base_body, "scope-dyn", {}, "alpha");
+    assert(r.http_status == 200);
+    assert(r.body.find("\"cached_tokens\":0") != std::string::npos);
+    const auto ids = backend.seen_adapter_ids();
+    assert(!ids.empty());
+    for (int32_t id : ids) assert(id == 1);
+  }
+
+  // 3) Same prompt + same scope_key + same adapter alpha -> MUST hit warm prefix cache!
+  {
+    const auto r = server.handle_chat_json(base_body, "scope-dyn", {}, "alpha");
+    assert(r.http_status == 200);
+    assert(r.body.find("\"cached_tokens\":0") == std::string::npos);
+  }
+
+  // 4) JSON lora_adapter overrides header -> adapter_id=2 (beta) AND MUST NOT reuse alpha KV!
+  backend.clear_seen_adapter_ids();
+  {
+    const std::string beta_body = R"json({
+      "model": "hearth-v6",
+      "id_slot": 0,
+      "cache_prompt": true,
+      "lora_adapter": "beta",
+      "max_tokens": 8,
+      "messages": [{"role": "user", "content": "Dynamic adapter check."}]
+    })json";
+    const auto r = server.handle_chat_json(beta_body, "scope-dyn", {}, "alpha");
+    assert(r.http_status == 200);
+    assert(r.body.find("\"cached_tokens\":0") != std::string::npos);
+    const auto ids = backend.seen_adapter_ids();
+    assert(!ids.empty());
+    for (int32_t id : ids) assert(id == 2);
+  }
+
+  // 5) Unknown adapter -> HTTP 400.
+  {
+    const auto r = server.handle_chat_json(base_body, "scope-dyn", {}, "nonexistent");
+    assert(r.http_status == 400);
+    assert(r.body.find("unknown lora_adapter") != std::string::npos);
+  }
+
+  // 6) HttpEdge framing parses X-Annul-Adapter cleanly while preserving X-KPS-Freeform: raw!
+  {
+    const std::string raw_http =
+        "POST /v1/chat/completions HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "X-Annul-Adapter: beta\r\n"
+        "X-KPS-Freeform: raw\r\n"
+        "Content-Length: 2\r\n\r\n{}";
+    const auto req = parse_http_request(raw_http, 65536);
+    assert(req.ok);
+    assert(req.adapter_header == "beta");
+    assert(req.freeform_raw);
+  }
+
+  server.stop();
+  std::cout << "[PASS] test_dynamic_lora_routing_isolation_and_http_header\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1465,6 +1575,7 @@ int main() {
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
   test_swa_wrap_prefix_guard_and_chat_template_kwargs(tok);
   test_tool_grammar_enforcement_and_props(tok);
+  test_dynamic_lora_routing_isolation_and_http_header(tok);
   std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
   return 0;
 }

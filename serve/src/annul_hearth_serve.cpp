@@ -58,6 +58,7 @@ struct CliOptions {
   bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
   int32_t device_ordinal{0};
   std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
+  std::vector<kps::keel::HearthDynamicLoraSpec> dynamic_loras{};
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
   bool show_help{false};
@@ -69,6 +70,7 @@ void print_usage(const char* argv0) {
       << "Options:\n"
       << "  --model <path>                 Path to Hearth GGUF (single or shard 1)\n"
       << "  --lora <path>[:scale]          LoRA GGUF merged at load time (repeatable; default scale 1.0)\n"
+      << "  --dynamic-lora <name>:<path>[:scale] Named per-request dynamic LoRA (repeatable; scale 0 at rest)\n"
       << "  --loop-sidecar <path>          Optional gated loop-sidecar GGUF (Hearth v9 / Airy v3)\n"
       << "  --passes <N>                   Override loop pass count (0 = sidecar default, 1 = bare, >= 2 = gated)\n"
       << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
@@ -135,6 +137,58 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.lora_adapters.push_back(std::move(spec));
+    } else if (arg == "--dynamic-lora") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      const auto first_colon = v.find(':');
+      if (first_colon == std::string_view::npos || first_colon == 0 || first_colon + 1 >= v.size()) {
+        err = "invalid --dynamic-lora (expected <name>:<path>[:scale]): " + std::string(v);
+        return false;
+      }
+      kps::keel::HearthDynamicLoraSpec dspec{};
+      dspec.name = std::string(v.substr(0, first_colon));
+      std::string name_low = dspec.name;
+      for (char& c : name_low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+          err = "invalid --dynamic-lora name (use [a-z0-9_-]): " + dspec.name;
+          return false;
+        }
+      }
+      if (name_low == "off" || name_low == "none") {
+        err = "reserved --dynamic-lora name: " + dspec.name;
+        return false;
+      }
+      dspec.name = name_low;
+      for (const auto& existing : opts.dynamic_loras) {
+        if (existing.name == dspec.name) {
+          err = "duplicate --dynamic-lora name: " + dspec.name;
+          return false;
+        }
+      }
+      const std::string_view rest = v.substr(first_colon + 1);
+      dspec.path = std::string(rest);
+      dspec.scale = 1.0f;
+      const auto last_colon = rest.rfind(':');
+      if (last_colon != std::string_view::npos && last_colon > 0 && last_colon + 1 < rest.size()) {
+        std::string scale_str(rest.substr(last_colon + 1));
+        char* end = nullptr;
+        const float parsed = std::strtof(scale_str.c_str(), &end);
+        if (end != nullptr && *end == '\0' && std::isfinite(parsed)) {
+          dspec.path = std::string(rest.substr(0, last_colon));
+          dspec.scale = parsed;
+        }
+      }
+      if (dspec.path.empty()) {
+        err = "invalid --dynamic-lora path: " + std::string(v);
+        return false;
+      }
+      if (static_cast<int32_t>(opts.dynamic_loras.size()) >= kps::keel::kHearthMaxDynamicLoras) {
+        err = "too many --dynamic-lora adapters (max " +
+              std::to_string(kps::keel::kHearthMaxDynamicLoras) + ")";
+        return false;
+      }
+      opts.dynamic_loras.push_back(std::move(dspec));
     } else if (arg == "--loop-sidecar") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -291,6 +345,7 @@ int main(int argc, char** argv) {
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.catalyst_hsaco_path = opts.hsaco_path;
   init_opts.lora_adapters = opts.lora_adapters;
+  init_opts.dynamic_loras = opts.dynamic_loras;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
   init_opts.loop_passes = opts.loop_passes;
 
@@ -324,6 +379,7 @@ int main(int argc, char** argv) {
   srv_cfg.draft_max = opts.draft_max;
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
   srv_cfg.lora_adapters = opts.lora_adapters;
+  srv_cfg.dynamic_loras = opts.dynamic_loras;
 
   kps::serve::HearthServer server(*backend, tokenizer, srv_cfg);
   if (!server.start(err)) {
@@ -366,6 +422,7 @@ int main(int argc, char** argv) {
             << " tool_grammar=" << (opts.enable_tool_grammar ? "on" : "off")
             << " draft_max=" << opts.draft_max
             << " loras=" << opts.lora_adapters.size()
+            << " dynamic_loras=" << opts.dynamic_loras.size()
             << "\n";
 
   edge.serve_forever();

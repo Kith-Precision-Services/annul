@@ -468,6 +468,7 @@ struct HearthServerConfig {
   bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
   std::string current_date{"2026-01-01"};
   std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
+  std::vector<kps::keel::HearthDynamicLoraSpec> dynamic_loras{};
 };
 
 class HearthServer {
@@ -596,6 +597,27 @@ class HearthServer {
       return error_result(400, "id_slot exceeds configured max_slots", "invalid_request_error");
     }
 
+    int32_t resolved_adapter_id = 0;
+    {
+      const std::string_view raw_sel =
+          !parsed.lora_adapter.empty() ? std::string_view(parsed.lora_adapter)
+                                       : std::string_view(http_req.adapter_header);
+      const std::string sel = hearth_detail::ascii_lower(hearth_json::trim_ws(raw_sel));
+      if (!sel.empty() && sel != "off" && sel != "none") {
+        bool found = false;
+        for (std::size_t i = 0; i < cfg_.dynamic_loras.size(); ++i) {
+          if (hearth_detail::ascii_lower(cfg_.dynamic_loras[i].name) == sel) {
+            resolved_adapter_id = static_cast<int32_t>(i + 1u);
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return error_result(400, "unknown lora_adapter: " + sel, "invalid_request_error");
+        }
+      }
+    }
+
     std::string encode_err;
     auto prompt_tokens = encode_hearth_harmony_prompt(tokenizer_, parsed, encode_err, cfg_.current_date);
     if (prompt_tokens.empty()) {
@@ -616,6 +638,10 @@ class HearthServer {
     task->scope_key = !http_req.vellum_hop_envelope.empty()
                           ? http_req.vellum_hop_envelope
                           : parsed.scope_key;
+    task->adapter_id = resolved_adapter_id;
+    if (!cfg_.dynamic_loras.empty() || resolved_adapter_id != 0) {
+      task->scope_key += "|lora=" + std::to_string(resolved_adapter_id);
+    }
     task->req = std::move(parsed);
     task->prompt_tokens = std::move(prompt_tokens);
     task->transport_cancelled = std::move(http_req.transport_cancelled);
@@ -663,13 +689,15 @@ class HearthServer {
   // Convenience overload for direct in-process testing without constructing HttpRequest.
   ChatPathResult handle_chat_json(std::string_view json_body,
                                   std::string scope_key = {},
-                                  std::function<bool()> transport_cancelled = {}) {
+                                  std::function<bool()> transport_cancelled = {},
+                                  std::string adapter_header = {}) {
     HttpRequest req;
     req.method = "POST";
     req.target = "/v1/chat/completions";
     req.body.assign(json_body.data(), json_body.size());
     req.request_id = next_local_req_id_.fetch_add(1);
     req.vellum_hop_envelope = std::move(scope_key);
+    req.adapter_header = std::move(adapter_header);
     req.transport_cancelled = std::move(transport_cancelled);
     req.ok = true;
     return handle_chat_request(std::move(req));
@@ -743,6 +771,7 @@ class HearthServer {
     out += ",\"params\":{\"n_predict\":-1,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":0}}";
     out += ",\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false}";
     out += ",\"lora_adapters_count\":" + std::to_string(cfg_.lora_adapters.size());
+    out += ",\"dynamic_loras_count\":" + std::to_string(cfg_.dynamic_loras.size());
     out += ",\"tool_grammar_enabled\":";
     out += cfg_.enable_tool_grammar ? "true" : "false";
     out += ",\"tool_grammar_mask_fires\":" +
@@ -754,16 +783,33 @@ class HearthServer {
   // GET /lora-adapters JSON array payload.
   [[nodiscard]] std::string lora_adapters_json() const {
     std::string out = "[";
-    out.reserve(cfg_.lora_adapters.size() * 160 + 8);
+    out.reserve((cfg_.lora_adapters.size() + cfg_.dynamic_loras.size()) * 192 + 8);
+    bool first = true;
     for (std::size_t i = 0; i < cfg_.lora_adapters.size(); ++i) {
-      if (i != 0) out.push_back(',');
+      if (!first) out.push_back(',');
+      first = false;
       char scale_buf[32];
       std::snprintf(scale_buf, sizeof(scale_buf), "%.6g",
                     static_cast<double>(cfg_.lora_adapters[i].scale));
       out += "{\"id\":" + std::to_string(i);
-      out += ",\"path\":";
+      out += ",\"mode\":\"static\",\"path\":";
       out += hearth_json::quote(cfg_.lora_adapters[i].path);
       out += ",\"scale\":";
+      out += scale_buf;
+      out += ",\"task_name\":\"\",\"prompt_prefix\":\"\"}";
+    }
+    for (std::size_t i = 0; i < cfg_.dynamic_loras.size(); ++i) {
+      if (!first) out.push_back(',');
+      first = false;
+      char scale_buf[32];
+      std::snprintf(scale_buf, sizeof(scale_buf), "%.6g",
+                    static_cast<double>(cfg_.dynamic_loras[i].scale));
+      out += "{\"id\":" + std::to_string(i + 1u);
+      out += ",\"mode\":\"dynamic\",\"name\":";
+      out += hearth_json::quote(cfg_.dynamic_loras[i].name);
+      out += ",\"path\":";
+      out += hearth_json::quote(cfg_.dynamic_loras[i].path);
+      out += ",\"scale\":0,\"active_scale\":";
       out += scale_buf;
       out += ",\"task_name\":\"\",\"prompt_prefix\":\"\"}";
     }
@@ -911,6 +957,7 @@ class HearthServer {
     std::string completion_id;
     std::string model_name;
     std::string scope_key;
+    int32_t adapter_id{0};
     HearthChatCompletionRequest req;
     std::vector<int32_t> prompt_tokens;
     std::function<bool()> transport_cancelled;
@@ -1879,6 +1926,7 @@ class HearthServer {
         span.n_rows = static_cast<int32_t>(s.span_tokens.size());
         span.tokens = s.span_tokens;
         span.emit_all_logits = true;
+        span.adapter_id = s.task ? s.task->adapter_id : 0;
         decode_slots[static_cast<std::size_t>(frame.decode_owners)] = &s;
         ++frame.decode_owners;
       }
@@ -1907,6 +1955,7 @@ class HearthServer {
         span.tokens = std::span<const int32_t>(
             s.task->prompt_tokens.data() + s.prefill_pos, static_cast<std::size_t>(chunk));
         span.emit_last_logit = (s.prefill_pos + chunk == s.prompt_len);
+        span.adapter_id = s.task ? s.task->adapter_id : 0;
         prefill_slots[static_cast<std::size_t>(frame.prefill_owners)] = &s;
         ++frame.prefill_owners;
         prefill_budget_rem -= chunk;

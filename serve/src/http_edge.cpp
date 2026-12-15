@@ -149,6 +149,8 @@ struct HeaderView {
   bool has_caller_request_id{false};
   bool has_vellum_hop_envelope{false};
   std::string vellum_hop_envelope;
+  bool has_adapter_header{false};
+  std::string adapter_header;
   std::string caller_request_id;
   bool has_content_length{false};
   bool content_length_bad{false};
@@ -320,6 +322,17 @@ HeaderView scan_headers(std::string_view raw) {
         h.vellum_hop_envelope = value;
       }
       h.has_vellum_hop_envelope = true;
+    } else if (name == "x-annul-adapter") {
+      if (h.has_adapter_header) {
+        fail(h, "duplicate X-Annul-Adapter header is ambiguous", 400);
+        return h;
+      }
+      if (value.size() > 64 || std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+        fail(h, "X-Annul-Adapter must be at most 64 printable bytes", 400);
+        return h;
+      }
+      h.has_adapter_header = true;
+      h.adapter_header = value;
     } else if (name == "x-request-id") {
       if (h.has_caller_request_id) { fail(h, "duplicate X-Request-ID correlation header is ambiguous", 400); return h; }
       if (value.empty() || value.size() > 256 || std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
@@ -502,7 +515,7 @@ ChunkFrame scan_chunked(std::string_view raw, std::size_t start,
       const std::string name = ascii_lower(line.substr(0, colon));
       if (name == "content-length" || name == "transfer-encoding" ||
           name == "host" || name == "trailer" || name == "connection" || name == "x-kps-freeform" ||
-          name == "x-request-id") {
+          name == "x-annul-adapter" || name == "x-request-id") {
         fail_chunk("framing or routing field is forbidden in chunked trailer", 400);
         return out;
       }
@@ -631,6 +644,7 @@ static HttpRequest parse_ingress(std::string_view raw, std::uint64_t max_body_by
   req.freeform_raw = h.freeform_raw;
   req.caller_request_id = h.caller_request_id;
   req.vellum_hop_envelope = h.vellum_hop_envelope;
+  req.adapter_header = h.adapter_header;
 
   const auto refuse = [&req](std::string why, int status) {
     req.ok = false;
