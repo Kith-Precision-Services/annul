@@ -530,6 +530,11 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "500") == 10000U);
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "99999999") == 3600000U);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(0) == 2048);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(32905, 4096) == 4096);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(65536, 8192) == 4096);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(65537, 4096) == 2048);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(262144, 4096) == 512);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(524288, 4096) == 256);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(262144) == 512);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(524288) == 256);
 

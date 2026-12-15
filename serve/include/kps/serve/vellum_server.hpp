@@ -2336,6 +2336,11 @@ class VellumServer {
 
       if (run_pure_prefill) {
         decode_steps_since_pure_prefill_ = 0;
+        auto chunk_limit = max_safe_chunk;
+#if defined(ANNUL_HAS_CATALYST_METAL)
+        if (active_count > 1 && !backend_.arch().is_looped)
+          chunk_limit = std::min(chunk_limit, kps::keel::kVellumMaxMixedPrefillRows);
+#endif
         int32_t prefill_budget_rem = kps::keel::kVellumMaxPurePrefillRows;
         for (int32_t offset = 0; offset < n_slots && prefill_budget_rem > 0; ++offset) {
           if (frame.prefill_owners >= kps::keel::kVellumMaxPrefillOwners) break;
@@ -2352,7 +2357,7 @@ class VellumServer {
             const int32_t to_seal = (s.prompt_len - 1) - s.prefill_pos;
             if (to_seal > 0) {
               // Advance up to prompt_len - 1 so we can save a seal checkpoint before final token.
-              chunk = std::min<int32_t>(to_seal, std::min<int32_t>(max_safe_chunk, prefill_budget_rem));
+              chunk = std::min<int32_t>(to_seal, std::min<int32_t>(chunk_limit, prefill_budget_rem));
               emit_last = false;
             } else {
               // At prompt_len - 1: save seal checkpoint right before forwarding final prompt token.
@@ -2374,7 +2379,7 @@ class VellumServer {
               emit_last = true;
             }
           } else {
-            chunk = std::min<int32_t>(remaining, std::min<int32_t>(max_safe_chunk, prefill_budget_rem));
+            chunk = std::min<int32_t>(remaining, std::min<int32_t>(chunk_limit, prefill_budget_rem));
             emit_last = (s.prefill_pos + chunk == s.prompt_len);
           }
 

@@ -275,6 +275,7 @@ struct VellumHipInitOptions {
   tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
   VellumLoomAttentionPaths loom_paths{};
   std::string catalyst_hsaco_path{};
+  int32_t ink_prefill_rows = 0;
 };
 
 struct VellumHipDeviceInfo {

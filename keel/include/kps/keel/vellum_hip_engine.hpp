@@ -11234,14 +11234,20 @@ class VellumHipEngine final : public VellumHipBackend {
     return (!is_looped || max_ctx_per_slot > 131072) ? 300000U : 30000U;
   }
 
-  static int32_t select_inkwell_subframe_max_rows(int32_t max_pos) {
+  static int32_t select_inkwell_subframe_max_rows(int32_t max_pos, int32_t solo_rows = 0) {
     if (max_pos >= 524288) {
       return 256;
     }
     if (max_pos >= 262144) {
       return 512;
     }
+    if (max_pos <= 65536 && solo_rows >= kInkwellSoloPrefillRows) return kInkwellSoloPrefillRows;
     return kInkwellSubframeMaxRows;
+  }
+
+  int32_t inkwell_prefill_limit(int32_t end_pos, bool solo) const noexcept {
+    const int32_t safe = std::min(opts_.ink_prefill_rows, arch_.swa_ring - arch_.swa_window);
+    return select_inkwell_subframe_max_rows(end_pos, solo ? safe : 0);
   }
 
   bool init(const VellumHipInitOptions& options, std::string& err) override {
@@ -11369,7 +11375,7 @@ class VellumHipEngine final : public VellumHipBackend {
           const int32_t pre_logits =
               std::max(32, opts_.max_slots * kVellumMaxDecodeRowsPerOwner);
           const int32_t pre_rows = std::max(
-              32, std::min(kInkwellSubframeMaxRows + pre_logits,
+              32, std::min(inkwell_prefill_limit(0, true) + pre_logits,
                            opts_.max_ctx_per_slot + pre_logits));
           const int32_t pre_rel =
               (arch_.head_dim == 128 && arch_.d_rel == 16) ? pre_logits : pre_rows;
@@ -11411,7 +11417,7 @@ class VellumHipEngine final : public VellumHipBackend {
           const int32_t pre_logits =
               std::max(32, opts_.max_slots * kVellumMaxDecodeRowsPerOwner);
           const int32_t pre_rows = std::max(
-              32, std::min(kInkwellSubframeMaxRows + pre_logits,
+              32, std::min(inkwell_prefill_limit(0, true) + pre_logits,
                            opts_.max_ctx_per_slot + pre_logits));
           if (!ensure_dspark_device_state(pre_rows, err)) {
             return false;
@@ -12685,7 +12691,7 @@ class VellumHipEngine final : public VellumHipBackend {
           const auto& p = frame.prefill[static_cast<size_t>(oi)];
           max_pos = std::max(max_pos, p.first_pos + p.n_rows);
         }
-        const int32_t row_cap = select_inkwell_subframe_max_rows(max_pos);
+        const int32_t row_cap = inkwell_prefill_limit(max_pos, frame.prefill_owners == 1);
         if (frame.total_prefill_rows() > row_cap) {
           return run_inkwell_pure_prefill_subframed(frame, out, err, row_cap);
         }
@@ -16014,7 +16020,7 @@ class VellumHipEngine final : public VellumHipBackend {
       VellumForwardOutput& out,
       std::string& err,
       int32_t max_subframe_rows = kInkwellSubframeMaxRows) {
-    const int32_t row_cap = std::clamp(max_subframe_rows, 1, kInkwellSubframeMaxRows);
+    const int32_t row_cap = std::clamp(max_subframe_rows, 1, kInkwellSoloPrefillRows);
     out.gpu_ms = 0.0;
     out.graph_replayed = false;
     int32_t owner_idx = 0;
@@ -24652,6 +24658,7 @@ class VellumHipEngine final : public VellumHipBackend {
   bool dspark_loaded_ = false;
 
   static constexpr int32_t kInkwellSubframeMaxRows = kVellumMaxMixedPrefillRows;
+  static constexpr int32_t kInkwellSoloPrefillRows = 4096;
   static constexpr int32_t kInkwellSconvTailCap = 256;
 
   static void release_gguf_page_cache(std::string_view gguf_path) noexcept {
