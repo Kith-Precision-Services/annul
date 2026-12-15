@@ -651,6 +651,13 @@ void test_request_parsing() {
   assert(dry.ok && dry.dry.enabled() && dry.dry.base == 2 && dry.dry.allowed == 3 &&
          dry.dry.breakers.size() == 1 && dry.dry.breakers.front() == "\n");
   assert(!cmpl.dry.enabled());
+  const auto house = parse_vellum_chat_request(
+      R"({"messages":[{"role":"user","content":"Hi"}]})", {}, 0.8f, true);
+  assert(house.ok && house.temperature == 0.85f && house.min_p == 0.05f &&
+         house.dry.multiplier == 0.8f && house.dry.allowed == 4 && house.dry.last_n == 2048);
+  const auto override = parse_vellum_completion_request(
+      R"({"prompt":"test","temperature":0,"min_p":0,"dry_multiplier":0})", 0.8f, true);
+  assert(override.ok && override.temperature == 0 && override.min_p == 0 && !override.dry.enabled());
   const auto bounded = parse_vellum_completion_request(R"({"prompt":"a"})", 0.8f).dry;
   assert(bounded.enabled() && bounded.allowed == 4 && bounded.last_n == 2048);
   const auto full = parse_vellum_completion_request(
