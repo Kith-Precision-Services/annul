@@ -569,6 +569,7 @@ struct VellumServerConfig {
   int32_t solospec_carry_top_k{8};
   int32_t solospec_max_batch{4};
   bool solospec_tree_mode{true};
+  bool calibrated_tree{false};
   const kps::keel::solospec::SoloSpecLiteTreeHead* solospec_litetree{nullptr};
   bool enable_tool_grammar{true};
   float dry_default{0};
@@ -2483,21 +2484,24 @@ class VellumServer {
                   }
                   kps::keel::solospec::GumbelHedgeParams hedge{};
                   if (s.task && s.task->req.temperature > 0.0f) {
-                    const float inv_t = 1.0f / std::max(0.05f, s.task->req.temperature);
-                    for (auto& dc : dcands) {
-                      if (dc.log_probs.empty()) continue;
-                      double max_v = -1e300;
-                      for (float lp : dc.log_probs) {
-                        const double v = static_cast<double>(lp) * static_cast<double>(inv_t);
-                        if (v > max_v) max_v = v;
-                      }
-                      double sum_e = 0.0;
-                      for (float lp : dc.log_probs) {
-                        sum_e += std::exp(static_cast<double>(lp) * static_cast<double>(inv_t) - max_v);
-                      }
-                      const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
-                      for (float& lp : dc.log_probs) {
-                        lp = static_cast<float>(static_cast<double>(lp) * static_cast<double>(inv_t) - log_z);
+                    hedge.preserve_draft_mass = cfg_.calibrated_tree && !backend_.arch().is_looped;
+                    if (!hedge.preserve_draft_mass) {
+                      const float inv_t = 1.0f / std::max(0.05f, s.task->req.temperature);
+                      for (auto& dc : dcands) {
+                        if (dc.log_probs.empty()) continue;
+                        double max_v = -1e300;
+                        for (float lp : dc.log_probs) {
+                          const double v = static_cast<double>(lp) * static_cast<double>(inv_t);
+                          if (v > max_v) max_v = v;
+                        }
+                        double sum_e = 0.0;
+                        for (float lp : dc.log_probs) {
+                          sum_e += std::exp(static_cast<double>(lp) * static_cast<double>(inv_t) - max_v);
+                        }
+                        const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
+                        for (float& lp : dc.log_probs) {
+                          lp = static_cast<float>(static_cast<double>(lp) * static_cast<double>(inv_t) - log_z);
+                        }
                       }
                     }
                     hedge.enabled = true;

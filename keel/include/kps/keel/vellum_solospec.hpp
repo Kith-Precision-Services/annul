@@ -2592,6 +2592,7 @@ struct GumbelHedgeParams {
   float temperature = 0.0f;
   float hedge_weight = 0.5f;
   uint64_t seed = 0;
+  bool preserve_draft_mass = false;
 };
 
 // Applies Gumbel hedge within the drafter's candidate nucleus:
@@ -2756,10 +2757,21 @@ struct DraftDepthCandidates {
     if (hedge.enabled && hedge.temperature > 0.0f && hedge.hedge_weight > 0.0f) {
       double max_lp = -std::numeric_limits<double>::infinity();
       for (float lp : cond_logp) max_lp = std::max(max_lp, static_cast<double>(lp));
+      // The head is fitted to full-vocabulary log probabilities. Temperature
+      // and hedging redistribute the shortlisted mass, not the unseen tail.
+      double log_mass = 0.0;
+      double scale = 1.0;
+      if (hedge.preserve_draft_mass) {
+        if (!std::isfinite(max_lp)) return;
+        double mass = 0.0;
+        for (float lp : cond_logp) mass += std::exp(static_cast<double>(lp) - max_lp);
+        log_mass = std::min(0.0, max_lp + std::log(mass));
+        scale = 1.0 / std::max(0.05, static_cast<double>(hedge.temperature));
+      }
       std::vector<float> pi(U, 0.0f);
       double sum = 0.0;
       for (size_t i = 0; i < U; ++i) {
-        const double p = std::exp(static_cast<double>(cond_logp[i]) - max_lp);
+        const double p = std::exp((static_cast<double>(cond_logp[i]) - max_lp) * scale);
         pi[i] = static_cast<float>(p);
         sum += p;
       }
@@ -2771,7 +2783,7 @@ struct DraftDepthCandidates {
               uniq_toks, pi, hedge.seed, base_pos + d + 1,
               hedge.temperature, hedge.hedge_weight, hedged)) {
         for (size_t i = 0; i < U; ++i) {
-          cond_logp[i] = static_cast<float>(std::log(std::max(static_cast<double>(hedged[i]), 1e-30)));
+          cond_logp[i] = static_cast<float>(log_mass + std::log(std::max(static_cast<double>(hedged[i]), 1e-30)));
         }
       }
     }

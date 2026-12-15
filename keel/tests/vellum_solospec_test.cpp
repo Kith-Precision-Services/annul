@@ -800,6 +800,24 @@ void test_litetree_gumbel_and_tree_builder() {
   // Node 1 must be highest-prob depth-1 child (token 10), and root must branch (child_count[0] >= 2).
   assert(plan.token_ids[1] == 10);
   assert(plan.child_count[0] >= 2);
+  // With a weak second depth, a second root child beats the first grandchild.
+  // Changing only coverage must affect tree shape, not just local ranking.
+  std::vector<DraftDepthCandidates> shortlists{
+      {{1,2}, {std::log(.65f),std::log(.35f)}},
+      {{3,4}, {std::log(.09f),std::log(.01f)}}};
+  GumbelHedgeParams hedge{true, .85f, .001f, 42};
+  VellumTreePlan branch{};
+  auto choose = [&] {
+    assert(build_verify_tree(5, 100, 3, shortlists, branch, &zero_head, emb.data(), vocab,
+                             nullptr, hidden_dim, hedge));
+    assert(branch.validate());
+    return branch.parent_idx[2];
+  };
+  assert(choose() == 1);
+  hedge.preserve_draft_mass = true;
+  assert(choose() == 0);
+  shortlists[1].log_probs = {std::log(.9f),std::log(.1f)};
+  assert(choose() == 1);
   for (int32_t u = 1; u < plan.n_nodes; ++u) {
     assert(plan.parent_idx[static_cast<size_t>(u)] < u);
     assert(plan.logical_pos[static_cast<size_t>(u)] == 100 + plan.depth[static_cast<size_t>(u)]);
