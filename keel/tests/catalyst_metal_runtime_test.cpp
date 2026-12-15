@@ -1104,6 +1104,42 @@ void test_roofline_kernels_correctness_and_bench() {
       assert(em1 < 2e-3f);
     }
 
+    // Test M=2, 3, 4, 5, 6, 7, 8 via coalesced multi-row k_metal_q8_0_gemv_fused6_mr4/6/8
+    for (int32_t M_cur : {2, 3, 4, 5, 6, 7, 8}) {
+      FusedQ8Slabs6 sl{};
+      sl.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+      sl.y[0] = static_cast<float*>(y_b.dev_ptr);
+      sl.n[0] = N; sl.off[0] = 0; sl.off[1] = N;
+      const MetalKernelInfo* km = (M_cur <= 4) ? kt.q8_0_gemv_fused6_mr4
+                                               : ((M_cur <= 6) ? kt.q8_0_gemv_fused6_mr6
+                                                               : kt.q8_0_gemv_fused6_mr8);
+      assert(burst.push_args(*km, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, true, err,
+                             sl, x_b.dev_ptr, bias_b.dev_ptr, M_cur, K, int32_t{1}));
+      assert(burst.submit_and_wait(err));
+      const auto* y = static_cast<const float*>(y_b.host_ptr);
+      float em = 0.0f;
+      for (int32_t i = 0; i < M_cur * N; ++i) em = std::max(em, std::fabs(y[i] - y_ref[i]));
+      std::printf("[roofline_verify] q8_0_gemv_fused6_mr M=%d max_err=%.6f\n", M_cur, em);
+      assert(em < 2e-3f);
+    }
+
+    // Test M=4, 6, 8 via ultra-lean 8x32 k_metal_q8_0_wmma8_fused6 (5.3 KiB TG, 1 acc/SG)
+    for (int32_t M_cur : {4, 6, 8}) {
+      FusedQ8Slabs6 sl{};
+      sl.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+      sl.y[0] = static_cast<float*>(y_b.dev_ptr);
+      sl.n[0] = N; sl.off[0] = 0; sl.off[1] = (N + 31) / 32;
+      assert(burst.push_args(*kt.q8_0_wmma8_fused6, static_cast<uint32_t>(sl.off[1]),
+                             1, 1, 128, 1, 1, true, err,
+                             sl, x_b.dev_ptr, bias_b.dev_ptr, M_cur, K, int32_t{1}, int32_t{0}));
+      assert(burst.submit_and_wait(err));
+      const auto* y = static_cast<const float*>(y_b.host_ptr);
+      float em = 0.0f;
+      for (int32_t i = 0; i < M_cur * N; ++i) em = std::max(em, std::fabs(y[i] - y_ref[i]));
+      std::printf("[roofline_verify] q8_0_wmma8_fused6 M=%d max_err=%.6f\n", M_cur, em);
+      assert(em < 5e-3f);
+    }
+
     // Test M=4, 8, 16, 64 via k_metal_q8_0_wmma_fused6
     for (int32_t M_cur : {4, 8, 16, 64}) {
       FusedQ8Slabs6 sl{};
@@ -1203,6 +1239,37 @@ void test_roofline_kernels_correctness_and_bench() {
           }
         }
         std::printf("[roofline_verify] w_o_q8_wmma_sconv_decode M=%d max_err=%.6f\n", M_cur, em);
+        assert(em < 1e-2f);
+      }
+
+      for (int32_t M_cur : {3, 4, 6, 8}) {
+        std::memset(hlive_b.host_ptr, 0, static_cast<size_t>(3 * N) * sizeof(uint16_t));
+        *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(sp_b.host_ptr) = {0, 0, M_cur};
+        const MetalKernelInfo* km = (M_cur <= 4) ? kt.w_o_q8_sconv_decode_mr4
+                                                 : ((M_cur <= 6) ? kt.w_o_q8_sconv_decode_mr6
+                                                                 : kt.w_o_q8_sconv_decode_mr8);
+        assert(burst.push_args(*km, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, true, err,
+                               w_b.dev_ptr, x_b.dev_ptr, y_b.dev_ptr, wc4_b.dev_ptr, sp_b.dev_ptr, int32_t{1},
+                               hlive_b.dev_ptr, static_cast<uint16_t*>(nullptr), int32_t{1}, int32_t{0},
+                               M_cur, N, K, int32_t{0}));
+        assert(burst.submit_and_wait(err));
+        const auto* y = static_cast<const float*>(y_b.host_ptr);
+        float em = 0.0f;
+        const float inv5 = 0.4472135955f;
+        for (int32_t c = 0; c < N; ++c) {
+          float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+          for (int32_t m = 0; m < M_cur; ++m) {
+            const float xc = y_ref[m * N + c] - bias[c];
+            const float conv = wc4[c * 4 + 0] * h0 + wc4[c * 4 + 1] * h1 +
+                               wc4[c * 4 + 2] * h2 + wc4[c * 4 + 3] * xc + xc;
+            em = std::max(em, std::fabs(y[m * N + c] - conv * inv5));
+            h0 = h1; h1 = h2;
+            const uint16_t bf = f32_to_bf16_rne(xc);
+            uint32_t u = static_cast<uint32_t>(bf) << 16u;
+            std::memcpy(&h2, &u, 4u);
+          }
+        }
+        std::printf("[roofline_verify] w_o_q8_sconv_decode_mr M=%d max_err=%.6f\n", M_cur, em);
         assert(em < 1e-2f);
       }
       dev.free_shared(hlive_b); dev.free_shared(sp_b); dev.free_shared(wc4_b);
@@ -1412,14 +1479,16 @@ void test_roofline_kernels_correctness_and_bench() {
           D, inter, inter));
     }
 
-    for (int32_t cnt : {1, 4, 8}) {
+    for (int32_t cnt : {1, 3, 4, 5, 6, 8, 10}) {
       *static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr) = {0, 0, cnt};
       const MetalKernelInfo* kw13 = (cnt == 1) ? kt.moe_w13_iq2xxs_soa_decode_mc1
                                                : ((cnt <= 4) ? kt.moe_w13_iq2xxs_soa_decode_mc4
-                                                             : kt.moe_w13_iq2xxs_soa_decode_mc8);
+                                                             : ((cnt <= 6) ? kt.moe_w13_iq2xxs_soa_decode_mc6
+                                                                           : kt.moe_w13_iq2xxs_soa_decode_mc8));
       const MetalKernelInfo* kw2 = (cnt == 1) ? kt.moe_w2_iq2s_soa_decode_mc1
                                               : ((cnt <= 4) ? kt.moe_w2_iq2s_soa_decode_mc4
-                                                            : kt.moe_w2_iq2s_soa_decode_mc8);
+                                                            : ((cnt <= 6) ? kt.moe_w2_iq2s_soa_decode_mc6
+                                                                          : kt.moe_w2_iq2s_soa_decode_mc8));
       assert(burst.push_args(*kw13, static_cast<uint32_t>((inter + 7) / 8), 1, 1, 128, 1, 1, true, err,
                              gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,
                              btok_b.dev_ptr, bslot_b.dev_ptr, mid_b.dev_ptr, D, inter,
@@ -1828,6 +1897,48 @@ void test_roofline_kernels_correctness_and_bench() {
       });
       std::printf("[BENCH] q8_0_gemv_fused6 (K=2880,N=3072) M=1: %.1f us\n", us_m1);
 
+      for (int32_t M_cur : {4, 6, 8}) {
+        const MetalKernelInfo* km = (M_cur <= 4) ? kt.q8_0_gemv_fused6_mr4
+                                                 : ((M_cur <= 6) ? kt.q8_0_gemv_fused6_mr6
+                                                                 : kt.q8_0_gemv_fused6_mr8);
+        const double us_mr = bench_gpu_us(4, 20, [&] {
+          assert(burst.push_args(*km, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, false, err,
+                                 sl1, x_b.dev_ptr, static_cast<const float*>(nullptr), M_cur, K, int32_t{1}));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] q8_0_gemv_fused6_mr (K=2880,N=3072) M=%d: %.1f us\n", M_cur, us_mr);
+      }
+
+      FusedQ8Slabs6 slw8{};
+      slw8.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+      slw8.y[0] = static_cast<float*>(y_b.dev_ptr);
+      slw8.n[0] = N; slw8.off[0] = 0; slw8.off[1] = (N + 31) / 32;
+      for (int32_t M_cur : {4, 6, 8}) {
+        const double us_w8 = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+          assert(burst.push_args(*kt.q8_0_wmma8_fused6, static_cast<uint32_t>(slw8.off[1]),
+                                 1, 1, 128, 1, 1, true, err,
+                                 slw8, x_b.dev_ptr, static_cast<const float*>(nullptr), M_cur, K, int32_t{1}, int32_t{0}));
+        });
+        const double us_w64 = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+          FusedQ8Slabs6 slw64{};
+          slw64.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
+          slw64.y[0] = static_cast<float*>(y_b.dev_ptr);
+          slw64.n[0] = N; slw64.off[0] = 0; slw64.off[1] = (N + 63) / 64;
+          assert(burst.push_args(*kt.q8_0_wmma_fused6, static_cast<uint32_t>(slw64.off[1]),
+                                 1, 1, 128, 1, 1, true, err,
+                                 slw64, x_b.dev_ptr, static_cast<const float*>(nullptr), M_cur, K, int32_t{1}, int32_t{0}));
+        });
+        const MetalKernelInfo* km = (M_cur <= 4) ? kt.q8_0_gemv_fused6_mr4
+                                                 : ((M_cur <= 6) ? kt.q8_0_gemv_fused6_mr6
+                                                                 : kt.q8_0_gemv_fused6_mr8);
+        const double us_mr = bench_gpu_batched_us(burst, err, 2, 10, 16, [&] {
+          assert(burst.push_args(*km, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, true, err,
+                                 sl1, x_b.dev_ptr, static_cast<const float*>(nullptr), M_cur, K, int32_t{1}));
+        });
+        std::printf("[BENCH_BATCHED] Q8 (K=2880,N=3072) M=%d: wmma8_32=%.1f us | wmma16_64=%.1f us | gemv_mr=%.1f us\n",
+                    M_cur, us_w8, us_w64, us_mr);
+      }
+
       FusedQ8Slabs6 slw{};
       slw.w[0] = static_cast<const uint8_t*>(w_b.dev_ptr);
       slw.y[0] = static_cast<float*>(y_b.dev_ptr);
@@ -1865,6 +1976,21 @@ void test_roofline_kernels_correctness_and_bench() {
           assert(burst.submit_and_wait(err));
         });
         std::printf("[BENCH] w_o_q8_wmma_sconv_decode (K=2880,D=3072) M=%d: %.1f us\n", M_cur, us_wo);
+      }
+
+      for (int32_t M_cur : {4, 6, 8}) {
+        *static_cast<kps::keel::hip_ops::ShortConvSpanDesc*>(sp_b.host_ptr) = {0, 0, M_cur};
+        const MetalKernelInfo* km = (M_cur <= 4) ? kt.w_o_q8_sconv_decode_mr4
+                                                 : ((M_cur <= 6) ? kt.w_o_q8_sconv_decode_mr6
+                                                                 : kt.w_o_q8_sconv_decode_mr8);
+        const double us_wo = bench_gpu_us(4, 15, [&] {
+          assert(burst.push_args(*km, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, false, err,
+                                 w_b.dev_ptr, x_b.dev_ptr, y_b.dev_ptr, wc4_b.dev_ptr, sp_b.dev_ptr, int32_t{1},
+                                 hlive_b.dev_ptr, static_cast<uint16_t*>(nullptr), int32_t{1}, int32_t{0},
+                                 M_cur, N, K, int32_t{0}));
+          assert(burst.submit_and_wait(err));
+        });
+        std::printf("[BENCH] w_o_q8_sconv_decode_mr (K=2880,D=3072) M=%d: %.1f us\n", M_cur, us_wo);
       }
 
       // Unembed Q8_0 M=1 (V=32768, K=2880)
@@ -1908,15 +2034,17 @@ void test_roofline_kernels_correctness_and_bench() {
       auto* bslot = static_cast<int32_t*>(bslot_b.host_ptr);
       for (int32_t i = 0; i < n_tk * max_cnt; ++i) { btok[i] = i % max_cnt; bslot[i] = i; }
 
-      for (int32_t cnt : {1, 4, 8}) {
+      for (int32_t cnt : {1, 4, 6, 8}) {
         auto* tks = static_cast<kps::keel::hip_gemm_moe::ExpertTileTicket*>(tk_b.host_ptr);
         for (int32_t e = 0; e < n_tk; ++e) tks[e] = {e, e * max_cnt, cnt};
         const MetalKernelInfo* kw13 = (cnt == 1) ? kt.moe_w13_iq2xxs_soa_decode_mc1
                                                  : ((cnt <= 4) ? kt.moe_w13_iq2xxs_soa_decode_mc4
-                                                               : kt.moe_w13_iq2xxs_soa_decode_mc8);
+                                                               : ((cnt <= 6) ? kt.moe_w13_iq2xxs_soa_decode_mc6
+                                                                             : kt.moe_w13_iq2xxs_soa_decode_mc8));
         const MetalKernelInfo* kw2 = (cnt == 1) ? kt.moe_w2_iq2s_soa_decode_mc1
                                                 : ((cnt <= 4) ? kt.moe_w2_iq2s_soa_decode_mc4
-                                                              : kt.moe_w2_iq2s_soa_decode_mc8);
+                                                              : ((cnt <= 6) ? kt.moe_w2_iq2s_soa_decode_mc6
+                                                                            : kt.moe_w2_iq2s_soa_decode_mc8));
         const double us13 = bench_gpu_us(4, 15, [&] {
           assert(burst.push_args(*kw13, static_cast<uint32_t>((inter + 7) / 8), static_cast<uint32_t>(n_tk), 1, 128, 1, 1, false, err,
                                  gu_b.dev_ptr, static_cast<uint64_t>(w13_bytes), x_b.dev_ptr, tk_b.dev_ptr,

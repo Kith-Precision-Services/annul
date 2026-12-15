@@ -484,6 +484,7 @@ int main(int argc, char** argv) {
 
   if (use_solospec) {
     auto* eng = dynamic_cast<kps::keel::VellumHipEngine*>(backend.get());
+    const auto ss_cfg = eng ? eng->solospec_config() : kps::keel::solospec::SoloSpecConfig{};
     std::cerr << "annul_vellum_serve: SoloSpec ready (merged="
               << ((eng && eng->solospec_merged()) ? "on" : "off")
               << " litetree="
@@ -492,7 +493,12 @@ int main(int argc, char** argv) {
               << " B=" << srv_cfg.solospec_block
               << " N=" << srv_cfg.solospec_verify_nodes
               << " carry_k=" << srv_cfg.solospec_carry_top_k
-              << " max_batch=" << opts.solospec_max_batch << ")\n";
+              << " max_batch=" << opts.solospec_max_batch;
+    if (!ss_cfg.draft_layer_ids.empty()) {
+      std::cerr << " draft_layers=" << ss_cfg.draft_layer_ids.size()
+                << "/" << (eng ? eng->arch().n_phys_layers : 0);
+    }
+    std::cerr << ")\n";
   }
 
   kps::serve::VellumServer server(*backend, tokenizer, srv_cfg);

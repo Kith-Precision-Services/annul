@@ -506,7 +506,31 @@ struct SoloSpecConfig {
   BidirRelBiasMode bidir_rel_bias_mode = BidirRelBiasMode::Zero;
   int32_t litetree_top_k = 20;
   float hedge_weight = 0.5f;
-  std::vector<float> depth_weights{};  // Optional explicit depth weights nu[0..B-1]
+  std::vector<float> depth_weights{};    // Optional explicit depth weights nu[0..B-1]
+  std::vector<int32_t> draft_layer_ids{};  // Optional subset of physical layer IDs for draft pass (empty = all layers)
+
+  [[nodiscard]] bool validate_draft_layer_ids(int32_t num_layers, std::string& err) const {
+    if (draft_layer_ids.empty()) return true;
+    if (num_layers <= 0) {
+      err = "draft_layer_ids requires num_layers > 0";
+      return false;
+    }
+    int32_t prev = -1;
+    for (size_t i = 0; i < draft_layer_ids.size(); ++i) {
+      const int32_t id = draft_layer_ids[i];
+      if (id < 0 || id >= num_layers) {
+        err = "draft_layer_ids[" + std::to_string(i) + "]=" + std::to_string(id) +
+              " out of range [0, " + std::to_string(num_layers - 1) + "]";
+        return false;
+      }
+      if (id <= prev) {
+        err = "draft_layer_ids must be strictly increasing";
+        return false;
+      }
+      prev = id;
+    }
+    return true;
+  }
 
   [[nodiscard]] bool valid() const noexcept {
     if (block_size < 2 || block_size > kMaxBlockSize) return false;
@@ -519,6 +543,11 @@ struct SoloSpecConfig {
     if (!std::isfinite(hedge_weight) || hedge_weight < 0.0f || hedge_weight > 1.0f) return false;
     if (!depth_weights.empty() && static_cast<int32_t>(depth_weights.size()) < block_size) {
       return false;
+    }
+    int32_t prev_layer = -1;
+    for (int32_t id : draft_layer_ids) {
+      if (id < 0 || id <= prev_layer) return false;
+      prev_layer = id;
     }
     return true;
   }
@@ -664,6 +693,33 @@ inline bool parse_solospec_config_json(
         return false;
       }
       out.depth_weights.push_back(static_cast<float>(*d));
+    }
+  }
+
+  if (const auto* dl = root.find("draft_layer_ids")) {
+    out.draft_layer_ids.clear();
+    if (!dl->is_null()) {
+      const auto* arr = dl->as_array();
+      if (!arr) {
+        err = "draft_layer_ids must be a JSON array";
+        return false;
+      }
+      out.draft_layer_ids.reserve(arr->size());
+      int32_t prev = -1;
+      for (const auto& elem : *arr) {
+        const auto iv = elem.as_i64();
+        if (!iv || *iv < 0 || *iv > std::numeric_limits<int32_t>::max()) {
+          err = "draft_layer_ids elements must be non-negative 32-bit integers";
+          return false;
+        }
+        const auto id = static_cast<int32_t>(*iv);
+        if (id <= prev) {
+          err = "draft_layer_ids must be strictly increasing";
+          return false;
+        }
+        out.draft_layer_ids.push_back(id);
+        prev = id;
+      }
     }
   }
 
@@ -1666,6 +1722,42 @@ struct SoloSpecAdapter {
     }
     if (const auto sl = doc.kv_bool("solospec.draft_single_loop")) {
       config.draft_single_loop = *sl;
+    }
+    if (const auto* dl_kv = doc.find_kv("solospec.draft_layer_ids")) {
+      config.draft_layer_ids.clear();
+      int32_t prev = -1;
+      auto push_layer_id = [&](int64_t raw_id) -> bool {
+        if (raw_id < 0 || raw_id > std::numeric_limits<int32_t>::max()) {
+          err = "GGUF KV solospec.draft_layer_ids contains out-of-range layer id";
+          return false;
+        }
+        const auto id = static_cast<int32_t>(raw_id);
+        if (id <= prev) {
+          err = "GGUF KV solospec.draft_layer_ids must be strictly increasing";
+          return false;
+        }
+        config.draft_layer_ids.push_back(id);
+        prev = id;
+        return true;
+      };
+      if (const auto* uarr = std::get_if<std::vector<uint64_t>>(&dl_kv->data)) {
+        config.draft_layer_ids.reserve(uarr->size());
+        for (uint64_t v : *uarr) {
+          if (v > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+              !push_layer_id(static_cast<int64_t>(v))) {
+            err = "GGUF KV solospec.draft_layer_ids contains invalid or non-increasing layer id";
+            return false;
+          }
+        }
+      } else if (const auto* iarr = std::get_if<std::vector<int64_t>>(&dl_kv->data)) {
+        config.draft_layer_ids.reserve(iarr->size());
+        for (int64_t v : *iarr) {
+          if (!push_layer_id(v)) return false;
+        }
+      } else {
+        err = "GGUF KV solospec.draft_layer_ids must be an integer array";
+        return false;
+      }
     }
     const auto bm_str = doc.kv_string("solospec.bidir_rel_bias_mode")
                             ? doc.kv_string("solospec.bidir_rel_bias_mode")

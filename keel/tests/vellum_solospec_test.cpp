@@ -179,6 +179,15 @@ struct SyntheticLoraGgufBuilder {
     kvs.push_back({std::move(key), std::move(b)});
   }
 
+  void add_u32_array_kv(std::string key, const std::vector<uint32_t>& vals) {
+    std::vector<uint8_t> b;
+    push_le<uint32_t>(b, static_cast<uint32_t>(GgufValueType::Array));
+    push_le<uint32_t>(b, static_cast<uint32_t>(GgufValueType::Uint32));
+    push_le<uint64_t>(b, static_cast<uint64_t>(vals.size()));
+    for (uint32_t v : vals) push_le<uint32_t>(b, v);
+    kvs.push_back({std::move(key), std::move(b)});
+  }
+
   void add_f32_tensor(std::string name, uint64_t ne0, uint64_t ne1, const std::vector<float>& vals) {
     assert(vals.size() == static_cast<size_t>(ne0 * ne1));
     std::vector<uint8_t> p(vals.size() * sizeof(float));
@@ -281,6 +290,41 @@ void test_configs_and_json() {
   assert(cfg.litetree_top_k == 16);
   assert(std::fabs(cfg.hedge_weight - 0.35f) < 1e-6f);
   assert(cfg.depth_weights.size() == 12u);
+  assert(cfg.draft_layer_ids.empty());  // backwards-compatible default when omitted
+
+  // Parse explicit 24-layer strided draft_layer_ids and validate against num_layers=48.
+  {
+    const std::string stride_json = R"({
+      "block_size": 6,
+      "verify_nodes": 4,
+      "draft_layer_ids": [0, 3, 5, 6, 9, 11, 12, 15, 17, 18, 21, 23, 24, 27, 29, 30, 33, 35, 36, 39, 41, 42, 45, 47]
+    })";
+    SoloSpecConfig stride_cfg{};
+    assert(parse_solospec_config_json(stride_json, stride_cfg, err));
+    assert(stride_cfg.draft_layer_ids.size() == 24u);
+    assert(stride_cfg.draft_layer_ids.front() == 0);
+    assert(stride_cfg.draft_layer_ids.back() == 47);
+    assert(stride_cfg.validate_draft_layer_ids(48, err));
+    assert(!stride_cfg.validate_draft_layer_ids(47, err));
+
+    // Null or empty draft_layer_ids stays backwards-compatible (all layers).
+    SoloSpecConfig null_cfg{};
+    assert(parse_solospec_config_json(R"({"draft_layer_ids": null})", null_cfg, err));
+    assert(null_cfg.draft_layer_ids.empty());
+    assert(null_cfg.validate_draft_layer_ids(48, err));
+
+    SoloSpecConfig empty_cfg{};
+    assert(parse_solospec_config_json(R"({"draft_layer_ids": []})", empty_cfg, err));
+    assert(empty_cfg.draft_layer_ids.empty());
+
+    // Non-increasing, duplicate, negative, or non-array draft_layer_ids must fail cleanly.
+    SoloSpecConfig bad_dl{};
+    assert(!parse_solospec_config_json(R"({"draft_layer_ids": [0, 5, 5, 11]})", bad_dl, err));
+    assert(!parse_solospec_config_json(R"({"draft_layer_ids": [0, 6, 3]})", bad_dl, err));
+    assert(!parse_solospec_config_json(R"({"draft_layer_ids": [-1, 0, 5]})", bad_dl, err));
+    assert(!parse_solospec_config_json(R"({"draft_layer_ids": [0, 1.5, 5]})", bad_dl, err));
+    assert(!parse_solospec_config_json(R"({"draft_layer_ids": "0,3,5"})", bad_dl, err));
+  }
 
   // Bidirectional relative bias mode lookup.
   assert(compute_rel_bias_index(10, 7, 1024, BidirRelBiasMode::Zero) == 3);
@@ -468,6 +512,7 @@ void test_safetensors_and_gguf_lora_adapter() {
   gguf.add_u32_kv("solospec.block_size", 16u);
   gguf.add_u32_kv("solospec.mask_token_id", 77u);
   gguf.add_bool_kv("solospec.draft_single_loop", true);
+  gguf.add_u32_array_kv("solospec.draft_layer_ids", {0u, 3u, 5u, 6u, 11u});
   gguf.add_f32_tensor("blk.0.attn_q.lora_a", in_dim, rank, a_f32);
   gguf.add_f32_tensor("blk.0.attn_q.lora_b", rank, out_dim, b_f32);
   gguf.add_q8_0_tensor("blk.0.attn_rel.lora_a", rank, in_dim, a_f32);
@@ -479,6 +524,9 @@ void test_safetensors_and_gguf_lora_adapter() {
   SoloSpecAdapter gguf_adapter{};
   assert(SoloSpecAdapter::load_from_gguf_memory(gguf_bytes, gguf_adapter, err));
   assert(gguf_adapter.config.mask_token_id == 77);
+  assert(gguf_adapter.config.draft_layer_ids == (std::vector<int32_t>{0, 3, 5, 6, 11}));
+  assert(gguf_adapter.config.validate_draft_layer_ids(12, err));
+  assert(!gguf_adapter.config.validate_draft_layer_ids(11, err));
   assert(gguf_adapter.loaded_sites == 3u);
   check_site_err(gguf_adapter.find_site(0, LoraTargetProj::Q), 1e-5f, "gguf_F32_Q");
   check_site_err(gguf_adapter.find_site(0, LoraTargetProj::Rel), 8e-2f, "gguf_Q8_0_Rel");
