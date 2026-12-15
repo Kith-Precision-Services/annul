@@ -129,7 +129,7 @@ void print_usage(const char* argv0) {
       << "  --swa-ring <N>                 SWA KV ring capacity per slot (default: 0 = auto)\n"
       << "  --mixed-prefill-budget <N>     Max piggybacked prefill rows in mixed frames (default: 1024)\n"
       << "  --no-graphs                    Disable GPU graph/ring replay\n"
-      << "  --dry                          Default DRY multiplier to 0.8 (request 0 disables)\n"
+      << "  --dry                          DRY 0.8, allowed 4, last 2048 (request 0 disables)\n"
       << "  --no-tool-grammar              Disable Inkling tool-call grammar enforcement (default: on)\n"
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
       << "  -h, --help                     Show this message\n";

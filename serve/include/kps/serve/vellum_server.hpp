@@ -168,6 +168,10 @@ struct VellumChatRequest {
 
 template <class Fields>
 inline void parse_vellum_dry(const Fields& fields, kps::keel::VellumDry& d) {
+  if (d.enabled()) {
+    d.allowed = 4;
+    d.last_n = 2048;
+  }
   auto present = [&](const char* k) { return fields.count(k) && fields.at(k) != "null"; };
   auto number = [&](const char* k, float& out, double lo, double hi) {
     if (!present(k)) return;
@@ -1688,8 +1692,12 @@ class VellumServer {
     s.sampler.reset();
     s.tool_constraint = make_tool_constraint(s.task->req);
     s.sampler = make_sampler(s.task->req, s.tool_constraint.get());
-    for (int32_t tok : s.task->prompt_tokens) {
-      (void)s.sampler->accept(static_cast<uint32_t>(tok), /*apply_constraints=*/false);
+    const auto& dry = s.task->req.dry;
+    if (dry.enabled()) {
+      const int32_t start = dry.last_n < 0 ? 0 : std::max(0, prompt_len - dry.last_n);
+      for (int32_t i = start; i < prompt_len; ++i) {
+        (void)s.sampler->accept(static_cast<uint32_t>(s.task->prompt_tokens[i]), false);
+      }
     }
 
     const bool tools_allowed = !s.task->req.raw_completion &&

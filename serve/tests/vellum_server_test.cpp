@@ -651,7 +651,11 @@ void test_request_parsing() {
   assert(dry.ok && dry.dry.enabled() && dry.dry.base == 2 && dry.dry.allowed == 3 &&
          dry.dry.breakers.size() == 1 && dry.dry.breakers.front() == "\n");
   assert(!cmpl.dry.enabled());
-  assert(parse_vellum_completion_request(R"({"prompt":"a"})", 0.8f).dry.enabled());
+  const auto bounded = parse_vellum_completion_request(R"({"prompt":"a"})", 0.8f).dry;
+  assert(bounded.enabled() && bounded.allowed == 4 && bounded.last_n == 2048);
+  const auto full = parse_vellum_completion_request(
+      R"({"prompt":"a","dry_allowed_length":2,"dry_penalty_last_n":-1})", 0.8f).dry;
+  assert(full.allowed == 2 && full.last_n == -1);
   assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_multiplier":0})", 0.8f).dry.enabled());
   assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_penalty_last_n":-2})").ok);
   assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_sequence_breakers":[5]})").ok);
