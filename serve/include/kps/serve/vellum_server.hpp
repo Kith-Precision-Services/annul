@@ -166,12 +166,20 @@ struct VellumChatRequest {
   bool parallel_tool_calls{false};
 };
 
+inline void set_sampler_defaults(VellumChatRequest& req, float dry_default, bool ink_house) {
+  if (ink_house) {
+    req.temperature = 0.85f;
+    req.min_p = 0.05f;
+  }
+  req.dry.multiplier = dry_default;
+  if (req.dry.enabled()) {
+    req.dry.allowed = 4;
+    req.dry.last_n = 2048;
+  }
+}
+
 template <class Fields>
 inline void parse_vellum_dry(const Fields& fields, kps::keel::VellumDry& d) {
-  if (d.enabled()) {
-    d.allowed = 4;
-    d.last_n = 2048;
-  }
   auto present = [&](const char* k) { return fields.count(k) && fields.at(k) != "null"; };
   auto number = [&](const char* k, float& out, double lo, double hi) {
     if (!present(k)) return;
@@ -205,9 +213,9 @@ inline void parse_vellum_dry(const Fields& fields, kps::keel::VellumDry& d) {
 
 inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
                                                    std::string_view default_model_identity = {},
-                                                   float dry_default = 0) {
+                                                   float dry_default = 0, bool ink_house = false) {
   VellumChatRequest req;
-  req.dry.multiplier = dry_default;
+  set_sampler_defaults(req, dry_default, ink_house);
   const std::string_view trimmed = vellum_json::trim_ws(json_body);
   if (!vellum_json::validate_json_object(trimmed)) {
     req.error = "request body must be a valid JSON object";
@@ -446,9 +454,10 @@ inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
   return req;
 }
 
-inline VellumChatRequest parse_vellum_completion_request(std::string_view json_body, float dry_default = 0) {
+inline VellumChatRequest parse_vellum_completion_request(std::string_view json_body, float dry_default = 0,
+                                                         bool ink_house = false) {
   VellumChatRequest req;
-  req.dry.multiplier = dry_default;
+  set_sampler_defaults(req, dry_default, ink_house);
   req.raw_completion = true;
   req.tool_choice.mode = VellumToolChoiceMode::None;
   const std::string_view trimmed = vellum_json::trim_ws(json_body);
@@ -563,6 +572,7 @@ struct VellumServerConfig {
   const kps::keel::solospec::SoloSpecLiteTreeHead* solospec_litetree{nullptr};
   bool enable_tool_grammar{true};
   float dry_default{0};
+  bool ink_house{false};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   int64_t kv_pool_tokens{0};
 };
@@ -693,7 +703,7 @@ class VellumServer {
       return error_result(503, "VellumServer is unavailable", "service_unavailable");
     }
 
-    auto parsed = parse_vellum_chat_request(http_req.body_view(), cfg_.default_model_identity, cfg_.dry_default);
+    auto parsed = parse_vellum_chat_request(http_req.body_view(), cfg_.default_model_identity, cfg_.dry_default, cfg_.ink_house);
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
@@ -717,7 +727,7 @@ class VellumServer {
       return error_result(503, "VellumServer is unavailable", "service_unavailable");
     }
 
-    auto parsed = parse_vellum_completion_request(http_req.body_view(), cfg_.dry_default);
+    auto parsed = parse_vellum_completion_request(http_req.body_view(), cfg_.dry_default, cfg_.ink_house);
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
@@ -809,7 +819,13 @@ class VellumServer {
     out += ",\"model_path\":";
     out += vellum_json::quote(cfg_.model_path.empty() ? cfg_.model_alias : cfg_.model_path);
     out += ",\"default_generation_settings\":{\"n_ctx\":" + std::to_string(cfg_.max_ctx_per_slot);
-    out += ",\"params\":{\"n_predict\":-1,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":0}}";
+    VellumChatRequest defaults;
+    set_sampler_defaults(defaults, cfg_.dry_default, cfg_.ink_house);
+    out += ",\"params\":{\"n_predict\":-1,\"temperature\":" + std::to_string(defaults.temperature);
+    out += ",\"top_p\":1.0,\"top_k\":0,\"min_p\":" + std::to_string(defaults.min_p);
+    out += ",\"dry_multiplier\":" + std::to_string(defaults.dry.multiplier);
+    out += ",\"dry_allowed_length\":" + std::to_string(defaults.dry.allowed);
+    out += ",\"dry_penalty_last_n\":" + std::to_string(defaults.dry.last_n) + "}}";
     out += ",\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false}";
     out += ",\"tool_grammar_enabled\":";
     out += cfg_.enable_tool_grammar ? "true" : "false";
