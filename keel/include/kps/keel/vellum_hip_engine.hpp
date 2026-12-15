@@ -12336,6 +12336,20 @@ class VellumHipEngine final : public VellumHipBackend {
 #endif
   }
 
+  bool has_sealed_window(int32_t slot, int32_t pos) const noexcept override {
+#if ANNUL_HAS_CATALYST_BACKEND
+    if (kv_mgr_ && slot >= 0 && slot < opts_.max_slots && pos > 0) {
+      const auto& window = dev_kv_.sealed_windows[slot];
+      const auto state = kv_mgr_->slot_state(slot);
+      return state.allocated && state.scope_id == window.scope &&
+             dev_kv_.sealed_seq_len[slot] == pos && window.pos == pos;
+    }
+#else
+    (void)slot; (void)pos;
+#endif
+    return false;
+  }
+
   bool save_seal_checkpoint(int32_t slot, int32_t seq_len, std::string& err) override {
     if (slot < 0 || slot >= opts_.max_slots) {
       err = "VellumHipEngine::save_seal_checkpoint: slot out of range";
@@ -12343,6 +12357,10 @@ class VellumHipEngine final : public VellumHipBackend {
     }
 #if ANNUL_VELLUM_HAS_GPU
     if (hip_device_active_ && dev_kv_.allocated && dev_kv_.sconv_k_sealed.valid) {
+      dev_kv_.sealed_seq_len[slot] = -1;
+#if ANNUL_HAS_CATALYST_BACKEND
+      dev_kv_.sealed_windows[slot] = {};
+#endif
 #if defined(ANNUL_HAS_CATALYST_AQL)
       if (kfd_faulted_) {
         err = "VellumHipEngine::save_seal_checkpoint: KFD runtime previously faulted";
@@ -12414,8 +12432,9 @@ class VellumHipEngine final : public VellumHipBackend {
         const int32_t sealed_len = dev_kv_.sealed_seq_len[static_cast<size_t>(slot)];
         const int32_t delta = pre.seq_len - target_seq_len;
         const int32_t swa_guard = arch_.swa_ring - arch_.swa_window;
+        const bool saved = has_sealed_window(slot, target_seq_len);
         const bool exact_seal_hit =
-            (target_seq_len == sealed_len && dev_kv_.sconv_k_sealed.valid && delta <= swa_guard);
+            (target_seq_len == sealed_len && dev_kv_.sconv_k_sealed.valid && (delta <= swa_guard || saved));
         const int32_t t_flr = dev_kv_.sconv_tail_floor_pos[static_cast<size_t>(slot)];
         const int32_t t_end = dev_kv_.sconv_tail_end_pos[static_cast<size_t>(slot)];
         const bool tail_ring_hit =
@@ -12435,6 +12454,7 @@ class VellumHipEngine final : public VellumHipBackend {
         const size_t off_kv = static_cast<size_t>(slot) * slot_kv_bytes;
         const size_t off_d = static_cast<size_t>(slot) * slot_d_bytes;
 #if ANNUL_HAS_CATALYST_BACKEND
+        if (saved && exact_seal_hit && !transfer_sealed_window(slot, sealed_len, true, err)) return false;
         auto cb = make_catalyst_burst();
         active_burst_ = &cb;
 #endif
@@ -12542,6 +12562,21 @@ class VellumHipEngine final : public VellumHipBackend {
         err = "VellumHipEngine::forward_mixed_frame: decode first_pos mismatch";
         return false;
       }
+#if ANNUL_HAS_CATALYST_BACKEND
+      // A verify burst can overwrite ring rows even when none of its children commit.
+      if (hip_device_active_ && arch_.is_looped && dev_kv_.allocated) {
+        const int32_t seal = dev_kv_.sealed_seq_len[d.slot];
+        const int32_t guard = arch_.swa_ring - arch_.swa_window;
+        if (seal > 0 && d.first_pos - seal > guard - d.n_rows &&
+            !has_sealed_window(d.slot, seal)) {
+          if (d.first_pos - seal > guard) {
+            err = "SWA seal already outside ring";
+            return false;
+          }
+          if (!transfer_sealed_window(d.slot, seal, false, err)) return false;
+        }
+      }
+#endif
       std::vector<int32_t> step_evicted;
       if (!kv_mgr_->ensure_global_capacity(
               d.slot, d.first_pos + d.n_rows, err, /*evict_parked=*/true, &step_evicted)) {
@@ -13038,6 +13073,14 @@ class VellumHipEngine final : public VellumHipBackend {
     hip_arena::UmaSlice sconv_pf_sealed{};
     hip_arena::UmaSlice sconv_pf_tail{};
     std::array<int32_t, kVellumMaxSlots> sealed_seq_len{};
+#if ANNUL_HAS_CATALYST_BACKEND
+    struct Window {
+      uint64_t scope = 0;
+      int32_t pos = -1;
+      std::vector<uint16_t> planes;
+    };
+    std::array<Window, kVellumMaxSlots> sealed_windows{};
+#endif
     std::array<int32_t, kVellumMaxSlots> sconv_tail_floor_pos{};
     std::array<int32_t, kVellumMaxSlots> sconv_tail_end_pos{};
     std::array<hip_arena::UmaSlice, hip_dspark::kMaxDSparkLayers> ds_k_ptrs{};
@@ -14119,6 +14162,9 @@ class VellumHipEngine final : public VellumHipBackend {
 #endif
 #if ANNUL_VELLUM_HAS_GPU
     if (hip_device_active_ && dev_kv_.allocated && slot >= 0 && slot < opts_.max_slots) {
+#if ANNUL_HAS_CATALYST_BACKEND
+      dev_kv_.sealed_windows[slot] = {};
+#endif
       if (!dev_kv_.sconv_k_live.valid || !dev_kv_.sconv_k_live.dev_ptr ||
           !dev_kv_.sconv_v_live.valid || !dev_kv_.sconv_v_live.dev_ptr ||
           !dev_kv_.sconv_pa_live.valid || !dev_kv_.sconv_pa_live.dev_ptr ||
@@ -14487,6 +14533,55 @@ class VellumHipEngine final : public VellumHipBackend {
   }
 
 #if ANNUL_HAS_CATALYST_BACKEND
+  // Logical rows, not physical page IDs: a repack may move pages while idle.
+  bool transfer_sealed_window(int32_t slot, int32_t pos, bool restore, std::string& err) {
+    auto& w = dev_kv_.sealed_windows[slot];
+    const int32_t rows = std::min(pos, arch_.swa_window);
+    const size_t stride = size_t(arch_.n_kv_heads) * arch_.head_dim;
+    const size_t plane = size_t(rows) * stride * n_swa_visits_;
+    const int32_t page = opts_.kv_page_tokens;
+    if (!synchronize(err)) return false;
+    if (!restore) {
+      w = {};
+      try { w.planes.resize(2 * plane); }
+      catch (const std::bad_alloc&) { err = "SWA seal allocation failed"; return false; }
+    }
+    if (!plane || w.planes.size() != 2 * plane) {
+      err = "invalid SWA seal size";
+      return false;
+    }
+    for (int32_t v = 0; v < n_swa_visits_; ++v) {
+      for (int32_t row = 0; row < rows;) {
+        const int32_t logical = pos - rows + row;
+        const int32_t phys = kv_mgr_->swa_physical_page(slot, v, logical);
+        if (phys < 0) { err = "missing SWA seal page"; return false; }
+        const int32_t in_page = logical % page;
+        const int32_t count = std::min(rows - row, page - in_page);
+        const size_t off = (size_t(phys) * page + in_page) * stride * sizeof(uint16_t);
+        const size_t bytes = size_t(count) * stride * sizeof(uint16_t);
+        for (int i = 0; i < 2; ++i) {
+          auto sl = i ? dev_kv_.swa_pool_v : dev_kv_.swa_pool_k;
+          if (!sl.valid || off > sl.bytes || bytes > sl.bytes - off) {
+            err = "SWA seal slice out of bounds";
+            return false;
+          }
+          if (sl.host_ptr) sl.host_ptr = sl.host_bytes() + off;
+          sl.dev_ptr = static_cast<uint8_t*>(sl.dev_ptr) + off;
+          sl.bytes = bytes;
+          auto* ptr = w.planes.data() + i * plane + (size_t(v) * rows + row) * stride;
+          if (!(restore ? upload_slice_h2d(sl, ptr, bytes, err)
+                        : download_slice_d2h(ptr, sl, bytes, err))) return false;
+        }
+        row += count;
+      }
+    }
+    if (!restore) {
+      w.scope = kv_mgr_->slot_state(slot).scope_id;
+      w.pos = pos;
+    }
+    return true;
+  }
+
   void emit_copy_u16(const uint16_t* src, uint16_t* dst, size_t n) noexcept {
     if (n == 0) return;
     const size_t work = ((n & 7u) == 0u &&

@@ -614,6 +614,7 @@ class VellumHipBackend {
     return false;
   }
   virtual bool rollback_slot(int32_t slot, int32_t target_seq_len, std::string& err) = 0;
+  virtual bool has_sealed_window(int32_t, int32_t) const noexcept { return false; }
   virtual bool save_seal_checkpoint(int32_t slot, int32_t seq_len, std::string& err) {
     (void)slot;
     (void)seq_len;

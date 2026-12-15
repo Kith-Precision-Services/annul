@@ -1458,10 +1458,11 @@ class VellumServer {
     // 1. Exact full continuation (zero rollback needed).
     if (lcp == cached_len) return lcp;
 
-    // 2. Exact seal-checkpoint hit within SWA/ShortConv rollback guard.
+    // 2. The recurrent seal needs either the original ring or its exact saved window.
     const int32_t guard = swa_guard_tokens();
     if (s.cached_sealed_len > 0 && lcp >= s.cached_sealed_len &&
-        cached_len - s.cached_sealed_len <= guard) {
+        (cached_len - s.cached_sealed_len <= guard ||
+         backend_.has_sealed_window(s.id, s.cached_sealed_len))) {
       return s.cached_sealed_len;
     }
 
