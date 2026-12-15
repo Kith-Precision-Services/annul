@@ -12451,6 +12451,12 @@ class VellumHipEngine final : public VellumHipBackend {
         return false;
       }
 #endif
+#if defined(ANNUL_HAS_CATALYST_METAL)
+      // Inkwell's tail ring covers nearby edits, not a full return to the
+      // prompt after a long generation. Pair its SWA rows with this exact seal.
+      if (!arch_.is_looped && n_swa_visits_ > 0 &&
+          !transfer_sealed_window(slot, seq_len, false, err)) return false;
+#endif
       dev_kv_.sealed_seq_len[static_cast<size_t>(slot)] = seq_len;
     }
 #else
