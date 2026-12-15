@@ -268,6 +268,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
     for (const auto& c : commits) {
       if (c.path_len > 0) {
         ++solospec_tree_commits_;
+        last_tree_rows_ = c.accepted_tokens;
         if (c.accepted_tokens != c.path_len) {
           err = "solospec commit accepted_tokens != path_len";
           return false;
@@ -513,6 +514,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   int32_t dspark_calls() const { return dspark_calls_; }
   int32_t solospec_calls() const { return solospec_calls_; }
   int32_t solospec_tree_commits() const { return solospec_tree_commits_; }
+  int32_t last_tree_rows() const { return last_tree_rows_; }
   int32_t solospec_nonchain_compactions() const { return solospec_nonchain_compactions_; }
   int32_t solospec_carry_seen() const { return solospec_carry_seen_; }
   int32_t solospec_max_carry_rows() const { return solospec_max_carry_rows_; }
@@ -565,10 +567,11 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   std::vector<int32_t> target_seq_;
   std::vector<int32_t> draft_override_;
   std::vector<float> last_dev_logits_;
-  int32_t forward_calls_{0};
+  std::atomic<int32_t> forward_calls_{0};
   int32_t dspark_calls_{0};
   int32_t solospec_calls_{0};
   int32_t solospec_tree_commits_{0};
+  int32_t last_tree_rows_{0};
   int32_t solospec_nonchain_compactions_{0};
   int32_t solospec_carry_seen_{0};
   int32_t solospec_max_carry_rows_{0};
@@ -722,6 +725,24 @@ void test_dspark_chat_and_sse_and_cache() {
   assert(resp2.find("200 OK") != std::string::npos);
   assert(resp2.find("\"cached_tokens\":0") == std::string::npos);
   assert(backend.rollback_calls() >= 1);
+
+  // Cold prefix, final prompt row and a speculative frame are distinct
+  // cancellation boundaries. A retry may only see committed input rows.
+  for (int cut : {3, 1, 2}) {
+    const std::string scope = "cancel-" + std::to_string(cut);
+    const int stop = backend.forward_calls() + cut;
+    const auto cancelled = server.handle_chat_json(body1, scope, [&] {
+      return backend.forward_calls() >= stop;
+    });
+    assert(cancelled.http_status == 499);
+    const auto retry = server.handle_chat_json(body1, scope);
+    assert(retry.http_status == 200);
+    assert(retry.body.find("\"cached_tokens\":") != std::string::npos);
+    assert(retry.body.find("\"cached_tokens\":0") == std::string::npos);
+    assert(retry.body.find("Hello world!") != std::string::npos);
+  }
+  const auto other = server.handle_chat_json(body1, "another-owner");
+  assert(other.http_status == 200 && other.body.find("\"cached_tokens\":0") != std::string::npos);
 
   // 3. Streaming SSE chat completion over loopback socket.
   const std::string body_sse =
@@ -939,6 +960,23 @@ void test_solospec_tree_carry_and_tool_grammar() {
   assert(backend.solospec_carry_seen() >= 1);
   assert(backend.solospec_max_carry_rows() >= 1);
   assert(backend.dspark_calls() == 0);
+
+  const std::string cached =
+      R"({"model":"vellum-solospec","messages":[{"role":"user","content":"Say hello twice"}],"temperature":0,"max_tokens":32})";
+  for (bool cache : {false, true}) {
+    const auto scope = cache ? "tree-keep" : "tree-drop";
+    const int trees = backend.solospec_tree_commits();
+    const int stop = backend.forward_calls() + (cache ? 3 : 2);
+    const auto cut = server.handle_chat_json(cache ? cached : req, scope, [&] {
+      return backend.forward_calls() >= stop;
+    });
+    assert(cut.http_status == 499);
+    assert(backend.solospec_tree_commits() == trees + 1 && backend.last_tree_rows() == 1);
+    const auto again = server.handle_chat_json(cached, scope);
+    assert(again.http_status == 200 && again.body.find("Hello worldHello world") != std::string::npos);
+    assert(again.body.find("\"cached_tokens\":") != std::string::npos);
+    assert((again.body.find("\"cached_tokens\":0") == std::string::npos) == cache);
+  }
 
   // 2. SoloSpec + Inkling NativeToolGrammar required tool_choice compatibility.
   const std::vector<int32_t> tool_seq{

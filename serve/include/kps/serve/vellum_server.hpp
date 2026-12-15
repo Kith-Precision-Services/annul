@@ -882,6 +882,7 @@ class VellumServer {
     }
 
     if (target_task) {
+      target_task->evicted.store(true, std::memory_order_release);
       target_task->cancelled.store(true, std::memory_order_release);
       wake_scheduler();
       return HttpRouteResponse{
@@ -966,6 +967,7 @@ class VellumServer {
     std::function<bool()> transport_cancelled;
 
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> evicted{false};
 
     std::mutex mu;
     std::condition_variable cv;
@@ -1944,9 +1946,14 @@ class VellumServer {
       }
     }
 
+    retire_slot(s, task.get(), retain_cache);
+  }
+
+  void retire_slot(SlotRuntime& s, const LaneTask* task, bool retain_cache) {
     // Prefix cache custody: retain KV-resident tokens [0..kv_len) plus sealed checkpoint
     // under the owner's scope_key if cache_prompt was enabled.
-    if (retain_cache && task->req.cache_prompt && s.kv_len > 0 &&
+    if (retain_cache && task && !task->evicted.load(std::memory_order_acquire) &&
+        task->req.cache_prompt && s.kv_len > 0 &&
         s.kv_len <= static_cast<int32_t>(s.history.size())) {
       s.cached_scope_key = task->scope_key;
       s.cached_tokens.assign(s.history.begin(), s.history.begin() + s.kv_len);
@@ -1979,19 +1986,13 @@ class VellumServer {
       }
       task->finish_error(status, std::move(reason), std::move(err_sse));
     }
-    std::string err;
-    (void)reset_idle_slot_with_fence(s, err);
-    s.phase = SlotPhase::Idle;
-    s.sampler.reset();
-    s.tool_constraint.reset();
-    s.history.clear();
-    s.raw_text.clear();
-    s.emitted_tools.clear();
-    s.pending_input_token = -1;
-    s.snapshot_active = false;
-    s.sealed = false;
-    s.sealed_len = 0;
-    s.kv_len = 0;
+    bool settled = false;
+    if (is_cancel && !s.snapshot_active) {
+      const auto state = backend_.slot_state(s.id);
+      settled = state.allocated && !state.has_snapshot &&
+                state.scope_id == s.scope_id && state.seq_len == s.kv_len;
+    }
+    retire_slot(s, task.get(), settled);
   }
 
   void publish_snapshots() {
@@ -2816,6 +2817,7 @@ class VellumServer {
       std::size_t logit_row = 0;
       struct DeferredCommit {
         SlotRuntime* slot = nullptr;
+        bool cancelled = false;
         int32_t keep_count = 1;
         int32_t commit_trace_idx = -1;
         int32_t path_len = 0;
@@ -2832,7 +2834,21 @@ class VellumServer {
         logit_row += static_cast<std::size_t>(span.n_rows);
 
         if (s.task->is_cancelled()) {
-          abort_slot(s, 499, "request cancelled", true);
+          if (s.snapshot_active) {
+            // Only row zero (the previously sampled input) belongs to the
+            // caller. Settle it with the other owners, never a draft child.
+            DeferredCommit dc{};
+            dc.slot = &s;
+            dc.cancelled = true;
+            if (s.step_is_tree) {
+              dc.path_len = 1;
+              dc.commit_trace_idx = 1;
+            }
+            deferred_commits.push_back(std::move(dc));
+          } else {
+            ++s.kv_len;
+            abort_slot(s, 499, "request cancelled", true);
+          }
           continue;
         }
 
@@ -3082,7 +3098,9 @@ class VellumServer {
             s.kv_len = s.snapshot_base_pos + dc.keep_count;
             s.snapshot_active = false;
             s.dspark_taps_stale = !capture_taps;
-            if (dc.finished) {
+            if (dc.cancelled) {
+              abort_slot(s, 499, "request cancelled", true);
+            } else if (dc.finished) {
               complete_slot(s, std::move(dc.finish_reason), /*retain_cache=*/true);
             } else {
               s.pending_input_token = s.history.back();
@@ -3107,14 +3125,13 @@ class VellumServer {
           prefill_logit_row = logit_row++;
         }
 
+        s.prefill_pos += span.n_rows;
+        s.kv_len = s.prefill_pos;
+        s.dspark_taps_stale = !capture_taps;
         if (s.task->is_cancelled()) {
           abort_slot(s, 499, "request cancelled", true);
           continue;
         }
-
-        s.prefill_pos += span.n_rows;
-        s.kv_len = s.prefill_pos;
-        s.dspark_taps_stale = !capture_taps;
 
         if (span.emit_last_logit) {
           s.t_prefill_done = std::chrono::steady_clock::now();
