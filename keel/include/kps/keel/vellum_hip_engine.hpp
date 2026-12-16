@@ -16264,6 +16264,14 @@ class VellumHipEngine final : public VellumHipBackend {
     const int32_t M_dec = frame.total_decode_rows();
     const int32_t M_pf = frame.total_prefill_rows();
     const int32_t M = M_dec + M_pf;
+    // Match the ordinary decoder's Q8 reduction order on short verifier
+    // trees. Keep learned draft, prompt reuse and mixed frames unchanged.
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    const bool ink_b4_vec = !arch_.is_looped && ss_tree && !prompt_verify &&
+                            frame.decode_owners == 1 && M_pf == 0 && M_dec >= 2 && M_dec <= 4;
+#else
+    constexpr bool ink_b4_vec = false;
+#endif
     const int32_t logit_rows = frame.total_logit_rows();
     const int32_t need_rel_rows =
         (arch_.head_dim == 128 && arch_.d_rel == 16 && M_pf > 0) ? std::max(32, M_dec) : M;
@@ -17871,11 +17879,17 @@ class VellumHipEngine final : public VellumHipBackend {
           dst.off[cnt + 1] = dst.off[cnt] + (n_rows + div - 1) / div;
           ++cnt;
         };
-        if (!arch_.is_looped && M == 1 && (D & 63) == 0) {
+        if (!arch_.is_looped && (M == 1 || ink_b4_vec) && (D & 63) == 0) {
           auto fire_q8_vec32 = [&](const hip_gemm_moe::hip_kernels::FusedQ8Slabs6& sl,
                                    int32_t ns_cnt, const float* x_ptr, bool concurrent) {
             const uint32_t fgx = static_cast<uint32_t>((sl.off[ns_cnt] + 3) / 4);
-            if (concurrent) {
+            if (ink_b4_vec) {
+              if (concurrent) {
+                VELLUM_GPU_LAUNCH_CONCURRENT(q8_0_gemv_vec32_fused6_mr4, engine_hip_kernels::k_engine_q8_0_gemv_vec32_fused6<4>, fgx, 1, 1, 128, 1, 1, sl, x_ptr, M, D, ns_cnt);
+              } else {
+                VELLUM_GPU_LAUNCH(q8_0_gemv_vec32_fused6_mr4, engine_hip_kernels::k_engine_q8_0_gemv_vec32_fused6<4>, fgx, 1, 1, 128, 1, 1, sl, x_ptr, M, D, ns_cnt);
+              }
+            } else if (concurrent) {
               VELLUM_GPU_LAUNCH_CONCURRENT(q8_0_gemv_vec32_fused6_mr1, engine_hip_kernels::k_engine_q8_0_gemv_vec32_fused6<1>, fgx, 1, 1, 128, 1, 1, sl, x_ptr, M, D, ns_cnt);
             } else {
               VELLUM_GPU_LAUNCH(q8_0_gemv_vec32_fused6_mr1, engine_hip_kernels::k_engine_q8_0_gemv_vec32_fused6<1>, fgx, 1, 1, 128, 1, 1, sl, x_ptr, M, D, ns_cnt);
@@ -20673,6 +20687,14 @@ class VellumHipEngine final : public VellumHipBackend {
               static_cast<uint32_t>(n_m_tiles_o * gn_cap_o),
               static_cast<uint32_t>(n_n_groups_o), 1, 256, 1, 1,
               sl_o, static_cast<const uint16_t*>(dev_scratch_.act_bf16.dev_ptr), M, q_dim, 1);
+        } else if (ink_b4_vec && dl.w_o_fmt == VellumQuantFormat::Q8_0 && (q_dim & 63) == 0) {
+          hip_gemm_moe::hip_kernels::FusedQ8Slabs6 sl_o{};
+          sl_o.w[0] = static_cast<const uint8_t*>(dl.w_o.dev_ptr);
+          sl_o.y[0] = d_o_proj;
+          sl_o.n[0] = D;
+          sl_o.off[1] = D;
+          VELLUM_GPU_LAUNCH(q8_0_gemv_vec32_fused6_mr4, engine_hip_kernels::k_engine_q8_0_gemv_vec32_fused6<4>,
+                            (D + 3) / 4, 1, 1, 128, 1, 1, sl_o, d_attn_out, M, q_dim, 1);
         } else {
           launch_linear_hip(
               dl.w_o_fmt, dl.w_o.dev_ptr, d_attn_out, nullptr, d_o_proj, M, D, q_dim,
@@ -23183,7 +23205,13 @@ class VellumHipEngine final : public VellumHipBackend {
           const int32_t chunk = std::min(step, eff_logit_rows - row_off);
           const float* fn_ptr = fn_base + static_cast<size_t>(row_off) * static_cast<size_t>(D);
           float* lg_ptr = lg_base + static_cast<size_t>(row_off) * static_cast<size_t>(arch_.vocab_size);
-          if (!arch_.is_looped && chunk == 1 && (D & 63) == 0) {
+          if (ink_b4_vec && chunk >= 2 && chunk <= 4 && (D & 63) == 0) {
+            VELLUM_GPU_LAUNCH(
+                unembed_softcap_q8_0_vec32_mr4,
+                engine_hip_kernels::k_engine_unembed_softcap_q8_0_vec32<4>,
+                ugx, 1, 1, 128, 1, 1, fn_ptr, static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
+                lg_ptr, chunk, D, arch_.vocab_size, arch_.logit_softcap);
+          } else if (!arch_.is_looped && chunk == 1 && (D & 63) == 0) {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_vec32_mr1,
                 engine_hip_kernels::k_engine_unembed_softcap_q8_0_vec32<1>,

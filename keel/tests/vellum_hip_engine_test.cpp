@@ -600,7 +600,8 @@ void test_inkwell_wave10_unified_memory_and_gates() {
 // Opt-in on an isolated test seat only. Identical prefixes, identical
 // logical paths, opposite sibling order. Both compact the grandchild;
 // only slot 1 also moves the chosen sibling.
-int check_tree_parity(const char* model, const char* hsaco, const char* ids, int fixed_steps) {
+int check_tree_parity(const char* model, const char* hsaco, const char* ids, int fixed_steps,
+                      const char* schedule) {
   std::ifstream input(ids);
   std::vector<int32_t> prefix;
   int32_t token;
@@ -666,6 +667,64 @@ int check_tree_parity(const char* model, const char* hsaco, const char* ids, int
     }
     int32_t pending = winner(initial);
     bool matches = true;
+    if (schedule) {
+      // Replay observed (width, committed rows) pairs. Force the reference
+      // tokens onto the accepted path so even a flip cannot alter history.
+      std::ifstream plan(schedule);
+      if (!plan) return 2;
+      int step = 0, width = 0, keep = 0;
+      bool saw_accept = false;
+      while (plan >> width) {
+        if (!(plan >> keep) || width < 1 || width > 4 || keep < 1 || keep > width ||
+            step + keep > fixed_steps) return 2;
+        saw_accept |= keep > 1;
+        const int pos = n + step;
+        std::array<int32_t, 4> forced{17, 29, 43, 55};
+        std::array<std::vector<float>, 4> reference;
+        for (int i = 0; i < keep; ++i) {
+          forced[i] = pending;
+          VellumMixedFrame f{};
+          f.decode_owners = 1;
+          f.decode[0] = {0, pos + i, 1, std::span<const int32_t>(forced).subspan(i, 1), false};
+          reference[i] = run(f);
+          pending = winner(reference[i]);
+        }
+        VellumMixedFrame f{};
+        f.decode_owners = 1;
+        auto& d = f.decode[0];
+        d = {1, pos, width, std::span<const int32_t>(forced).first(width), width > 1};
+        VellumSlotCommit c{};
+        if (width > 1) {
+          check(eng.snapshot_slot(1, err));
+          d.is_tree = true;
+          c.slot = 1;
+          c.accepted_tokens = c.commit_trace_idx = c.path_len = keep;
+          c.spec_rows_written = width;
+          for (int i = 0; i < width; ++i) {
+            const int parent = i < keep ? i - 1 : keep - 1;
+            d.tree_parent[i] = static_cast<int8_t>(parent);
+            d.tree_pos[i] = pos + std::min(i, keep);
+            d.tree_ancestry[i] = (1u << i) | ((1u << (parent + 1)) - 1);
+            if (i < keep) c.path_nodes[i] = static_cast<int8_t>(i);
+          }
+        }
+        const auto scores = run(f);
+        for (int i = 0; i < keep; ++i) {
+          auto row = std::span<const float>(scores).subspan(size_t(i) * vocab, vocab);
+          const int expected = winner(reference[i]), got = winner(row);
+          std::printf("step=%d pos=%d path=commit%d target=%d got=%d max_diff=%.9g margin=%.9g\n",
+                      step + i, pos + i, width, expected, got, delta(reference[i], row),
+                      reference[i][expected] - reference[i][got]);
+          matches &= expected == got;
+        }
+        if (width > 1) check(eng.commit_slots_many(std::span<const VellumSlotCommit>(&c, 1), err));
+        step += keep;
+        if (eng.slot_state(0).seq_len != n + step || eng.slot_state(1).seq_len != n + step)
+          throw std::runtime_error("accepted history length drift");
+      }
+      if (!plan.eof() || !saw_accept || step != fixed_steps) return 2;
+      return matches ? 0 : 1;
+    }
     for (int step = 0; step < fixed_steps; ++step) {
       const int pos = n + step;
       const std::array<int32_t, 4> tokens{pending, 29, 43, 55};
@@ -764,11 +823,13 @@ int check_tree_parity(const char* model, const char* hsaco, const char* ids, int
 
 int main(int argc, char** argv) {
 #if defined(ANNUL_HAS_CATALYST_AQL)
-  if (argc == 5 && (std::string_view(argv[1]) == "--tree-parity" ||
-                    std::string_view(argv[1]) == "--fixed-history")) {
+  const bool commit = argc == 6 && std::string_view(argv[1]) == "--commit-history";
+  if (commit || (argc == 5 && (std::string_view(argv[1]) == "--tree-parity" ||
+                               std::string_view(argv[1]) == "--fixed-history"))) {
     if (!std::getenv("ANNUL_AQL_RESERVE_MIB")) return 2;
     try { return check_tree_parity(argv[2], argv[3], argv[4],
-                                  std::string_view(argv[1]) == "--fixed-history" ? 96 : 0); }
+                                  std::string_view(argv[1]) == "--tree-parity" ? 0 : 96,
+                                  commit ? argv[5] : nullptr); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
   }
 #else
