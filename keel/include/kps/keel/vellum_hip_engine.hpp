@@ -11247,6 +11247,7 @@ class CatalystBurstBuilder {
 #endif
 
 class VellumHipEngine final : public VellumHipBackend {
+  friend struct InkwellStateComparison;
  public:
   VellumHipEngine() = default;
   ~VellumHipEngine() override { shutdown(); }

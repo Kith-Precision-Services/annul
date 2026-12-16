@@ -25,6 +25,73 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(ANNUL_HAS_CATALYST_AQL)
+namespace kps::keel {
+// Compare only committed rows. Physical pages need not match between slots.
+struct InkwellStateComparison {
+  static void compare(VellumHipEngine& e, int pos, int keep) {
+    std::string err;
+    if (!e.synchronize(err)) throw std::runtime_error(err);
+    const auto& kv = e.dev_kv_;
+    const size_t page = e.opts_.kv_page_tokens;
+    const size_t heads = e.arch_.n_kv_heads;
+    const size_t dim = heads * e.arch_.head_dim;
+    if (e.arch_.head_dim != 128 || e.opts_.global_kv_quant != tq_kv::VellumKvQuantMode::TQ4)
+      throw std::runtime_error("expected TQ4/128");
+    int mismatches = 0;
+    for (const auto& v : e.visits_) {
+      auto diff = [&](const char* name, const hip_arena::UmaSlice& s,
+                      size_t a, size_t b, size_t bytes, int row) {
+        if (!s.valid || !s.host_ptr || bytes > s.bytes ||
+            std::max(a, b) > s.bytes - bytes) throw std::runtime_error("invalid state slice");
+        const auto* data = static_cast<const uint8_t*>(s.host_ptr);
+        if (!std::memcmp(data + a, data + b, bytes)) return;
+        size_t first = bytes, count = 0;
+        for (size_t i = 0; i < bytes; ++i) if (data[a+i] != data[b+i]) {
+          first = std::min(first, i);
+          ++count;
+        }
+        std::printf("state pos=%d visit=%d row=%d plane=%s first_byte=%zu changed=%zu/%zu\n",
+                    pos, v.visit_idx, row, name, first, count, bytes);
+        ++mismatches;
+      };
+      auto history = [&](const char* name, const hip_arena::UmaSlice& s, size_t channels) {
+        const size_t bytes = 3 * channels * sizeof(uint16_t);
+        diff(name, s, v.visit_idx * bytes, (e.arch_.n_visits + v.visit_idx) * bytes, bytes, -1);
+      };
+      history("convK", kv.sconv_k_live, dim);
+      history("convV", kv.sconv_v_live, dim);
+      for (int i = 0; i < keep; ++i) {
+        auto row = [&](int slot) {
+          const auto p = v.is_swa
+              ? e.kv_mgr_->swa_physical_page(slot, v.pool_visit_idx, pos+i)
+              : e.kv_mgr_->global_physical_page(slot, v.pool_visit_idx, pos+i);
+          if (p < 0) throw std::runtime_error("unmapped committed row");
+          return size_t(p) * page + (pos+i) % page;
+        };
+        const auto a = row(0), b = row(1);
+        auto plane = [&](const char* name, const hip_arena::UmaSlice& s, size_t bytes) {
+          diff(name, s, a * bytes, b * bytes, bytes, i);
+        };
+        if (v.is_swa) {
+          plane("swaK", kv.swa_pool_k, dim * 2);
+          plane("swaV", kv.swa_pool_v, dim * 2);
+        } else {
+          plane("tqK", kv.glob_pool_k, heads * 64);
+          plane("tqV", kv.glob_pool_v, heads * 64);
+          plane("scaleK", kv.glob_scale_k, heads * 2);
+          plane("scaleV", kv.glob_scale_v, heads * 2);
+        }
+      }
+      history("convAttn", kv.sconv_pa_live, e.arch_.hidden);
+      history("convFFN", kv.sconv_pf_live, e.arch_.hidden);
+    }
+    std::printf("state pos=%d keep=%d mismatches=%d\n", pos, keep, mismatches);
+  }
+};
+}  // namespace kps::keel
+#endif
+
 namespace {
 
 using namespace kps::keel;
@@ -718,6 +785,7 @@ int check_tree_parity(const char* model, const char* hsaco, const char* ids, int
           matches &= expected == got;
         }
         if (width > 1) check(eng.commit_slots_many(std::span<const VellumSlotCommit>(&c, 1), err));
+        if (width > 1 || !saw_accept) InkwellStateComparison::compare(eng, pos, keep);
         step += keep;
         if (eng.slot_state(0).seq_len != n + step || eng.slot_state(1).seq_len != n + step)
           throw std::runtime_error("accepted history length drift");
