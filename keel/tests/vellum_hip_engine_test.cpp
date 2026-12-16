@@ -530,6 +530,18 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "500") == 10000U);
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "99999999") == 3600000U);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(0) == 2048);
+  for (const int cap : {6144, 7168, 8192}) {
+    for (int left = 1; left <= 65536; ++left) {
+      const int rows = kps::keel::inkwell_solo_chunk(left, cap);
+      assert(rows > 0 && rows <= cap && rows <= left);
+      assert((left + cap - 1) / cap == 1 + (left - rows + cap - 1) / cap);
+      if (rows < left) {
+        assert(rows % kps::keel::kVellumPrefillAlign == 0);
+        assert(left - rows >= 1024);
+      }
+      if (left <= cap || left >= cap + 1024) assert(rows == std::min(left, cap));
+    }
+  }
   {
     kps::keel::VellumArchConfig a{};
     a.is_looped = false;

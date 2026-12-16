@@ -38,6 +38,15 @@ inline constexpr int32_t kVellumMaxSoloSpecTopK = 20;
 inline constexpr int32_t kVellumPrefillAlign = 128;
 inline constexpr int32_t kVellumMaxPurePrefillRows = 8192;
 inline constexpr int32_t kVellumMaxMixedPrefillRows = 2048;
+
+// Split only the last pair of leased chunks. A tiny final batch would
+// have to fetch the routed expert weights for very few useful rows.
+[[nodiscard]] constexpr int32_t inkwell_solo_chunk(int32_t left, int32_t cap) noexcept {
+  if (left <= cap) return left;
+  if (cap < 2 * kVellumMaxMixedPrefillRows || left - cap >= kVellumMaxMixedPrefillRows / 2)
+    return cap;
+  return (left / (2 * kVellumPrefillAlign)) * kVellumPrefillAlign;
+}
 inline constexpr int32_t kVellumMaxDSparkDraft = 7;
 inline constexpr int32_t kVellumDSparkBlockSize = 8;
 inline constexpr int32_t kVellumDSparkTapCount = 4;

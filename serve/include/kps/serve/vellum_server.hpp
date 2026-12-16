@@ -2351,13 +2351,19 @@ class VellumServer {
           const int32_t remaining = s.prompt_len - s.prefill_pos;
           if (remaining <= 0) continue;
 
+          const int32_t cap = std::min(chunk_limit, prefill_budget_rem);
+          auto take = [&](int32_t left) {
+            if (active_count == 1 && s.prompt_len <= 65536 && backend_.solo_prefill_workspace_rows() >= cap)
+              return kps::keel::inkwell_solo_chunk(left, cap);
+            return std::min(left, cap);
+          };
           int32_t chunk = 0;
           bool emit_last = false;
           if (s.task->req.cache_prompt && s.prompt_len > 1 && !s.sealed) {
             const int32_t to_seal = (s.prompt_len - 1) - s.prefill_pos;
             if (to_seal > 0) {
               // Advance up to prompt_len - 1 so we can save a seal checkpoint before final token.
-              chunk = std::min<int32_t>(to_seal, std::min<int32_t>(chunk_limit, prefill_budget_rem));
+              chunk = take(to_seal);
               emit_last = false;
             } else {
               // At prompt_len - 1: save seal checkpoint right before forwarding final prompt token.
@@ -2379,7 +2385,7 @@ class VellumServer {
               emit_last = true;
             }
           } else {
-            chunk = std::min<int32_t>(remaining, std::min<int32_t>(chunk_limit, prefill_budget_rem));
+            chunk = take(remaining);
             emit_last = (s.prefill_pos + chunk == s.prompt_len);
           }
 

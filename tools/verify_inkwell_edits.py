@@ -34,7 +34,7 @@ def fixture(n):
     )
 
 
-def conversation(base, model, reuse, lane, count_lanes):
+def conversation(base, model, reuse, lane, count_lanes, target):
     def post(route, **fields):
         request = urllib.request.Request(base + route, json.dumps(fields).encode(),
                                          {"Content-Type": "application/json"})
@@ -54,9 +54,9 @@ def conversation(base, model, reuse, lane, count_lanes):
     n = 1250
     for _ in range(4):
         count = len(post("/tokenize", content=fixture(n) + edit)["tokens"])
-        if abs(count - 32900) < 40:
+        if abs(count - target) < 40:
             break
-        n = round(n * 32900 / count)
+        n = round(n * target / count)
 
     turns = [
         (prefix + fixture(n) + "\n" + edit, "age < 18", "age < 21"),
@@ -86,8 +86,8 @@ def conversation(base, model, reuse, lane, count_lanes):
                               finish=choice["finish_reason"])), flush=True)
         if choice["finish_reason"] != "stop" or text.strip() != expected:
             raise RuntimeError("incorrect or unfinished edit")
-        if not i and (tokens < 32000 or tokens > 34000 or t["cache_n"]):
-            raise RuntimeError("not a cold 32K start")
+        if not i and (abs(tokens - target) > 128 or t["cache_n"]):
+            raise RuntimeError("not a cold start at the requested length")
         if i and (tokens <= previous or t["cache_n"] < previous - 1):
             raise RuntimeError("follow-up lost prompt prefix")
         if reuse and not 0 < t["reuse_accepted"] <= t["reuse_proposed"]:
@@ -99,9 +99,9 @@ def conversation(base, model, reuse, lane, count_lanes):
         yield
 
 
-def verify(base, model, reuse, interleave=1):
+def verify(base, model, reuse, interleave=1, target=32900):
     # Run one request at a time; each prefix must survive the other owners.
-    owners = [conversation(base, model, reuse, i, interleave) for i in range(interleave)]
+    owners = [conversation(base, model, reuse, i, interleave, target) for i in range(interleave)]
     for _ in zip(*owners, strict=True):
         pass
 
@@ -113,5 +113,7 @@ if __name__ == "__main__":
     parser.add_argument("--reuse", action="store_true", help="require active --ink-prompt-reuse")
     parser.add_argument("--interleave", type=int, choices=(1, 2, 4), default=1,
                         help="rotate independent conversations between turns (not simultaneous)")
+    parser.add_argument("--target", type=int, choices=(32900, 35968), default=32900,
+                        help="cold prompt target; 35968 exercises the 7168-row tail")
     args = parser.parse_args()
-    verify(args.base.rstrip("/"), args.model, args.reuse, args.interleave)
+    verify(args.base.rstrip("/"), args.model, args.reuse, args.interleave, args.target)
