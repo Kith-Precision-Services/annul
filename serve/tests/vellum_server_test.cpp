@@ -921,6 +921,19 @@ void test_ink_prompt_reuse() {
   span.tree_pos = {10,11,12,13};
   span.tree_ancestry = {1,3,7,15};
   assert(f.validate(1));
+  {
+    auto pair = f;
+    pair.decode_owners = 2;
+    pair.decode[1] = span;
+    assert(!pair.validate(2));
+    pair.decode[1].slot = 1;
+    assert(pair.validate(2));
+    pair.decode[1].prompt_reuse = false;
+    assert(!pair.validate(2));
+    pair.decode[1].prompt_reuse = true;
+    pair.decode[1].tree_parent[3] = 1;
+    assert(!pair.validate(2));
+  }
   span.tree_parent[3] = 1;
   assert(!f.validate(1));
   span.tree_parent[3] = 2;

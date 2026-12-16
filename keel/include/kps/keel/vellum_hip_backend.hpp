@@ -15,6 +15,7 @@
 
 #include "kps/keel/turboquant_kv.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +39,14 @@ inline constexpr int32_t kVellumMaxSoloSpecTopK = 20;
 inline constexpr int32_t kVellumPrefillAlign = 128;
 inline constexpr int32_t kVellumMaxPurePrefillRows = 8192;
 inline constexpr int32_t kVellumMaxMixedPrefillRows = 2048;
+// Share the projection budget, never the owners' resident SWA histories.
+[[nodiscard]] constexpr int32_t inkwell_group_rows(int32_t capacity, int32_t owners,
+                                                   int32_t guard) noexcept {
+  if (owners < 2 || owners > 4 || capacity < owners * kVellumPrefillAlign || guard <= 0)
+    return 0;
+  return std::min({kVellumMaxMixedPrefillRows, guard, capacity / owners}) /
+         kVellumPrefillAlign * kVellumPrefillAlign;
+}
 inline constexpr int32_t kVellumMaxDSparkDraft = 7;
 inline constexpr int32_t kVellumDSparkBlockSize = 8;
 inline constexpr int32_t kVellumDSparkTapCount = 4;
@@ -388,7 +397,9 @@ struct VellumMixedFrame {
         return false;
       }
       if (d.tokens.size() != static_cast<size_t>(d.n_rows)) return false;
-      if (d.prompt_reuse && (decode_owners != 1 || !d.linear_prompt_chain())) return false;
+      if (d.prompt_reuse != decode[0].prompt_reuse) return false;
+      if (d.prompt_reuse && (decode_owners > 2 || !d.linear_prompt_chain() ||
+                             (decode_owners == 2 && prefill_owners != 0))) return false;
       if (i == 0) {
         uniform_decode_rows = d.n_rows;
       } else if (d.n_rows != uniform_decode_rows) {

@@ -2340,6 +2340,11 @@ class VellumServer {
 #if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
         if (active_count > 1 && !backend_.arch().is_looped)
           chunk_limit = std::min(chunk_limit, kps::keel::kVellumMaxMixedPrefillRows);
+        if (active_count > 1 && n_decode_ready == 0) {
+          const auto share = kps::keel::inkwell_group_rows(
+              backend_.solo_prefill_workspace_rows(), active_count, swa_guard_tokens());
+          if (share > 0) chunk_limit = std::min(chunk_limit, share);
+        }
 #endif
         int32_t prefill_budget_rem = kps::keel::kVellumMaxPurePrefillRows;
         for (int32_t offset = 0; offset < n_slots && prefill_budget_rem > 0; ++offset) {
@@ -2410,15 +2415,31 @@ class VellumServer {
         // Attempt batched multi-owner speculative proposals (SoloSpec or DSpark).
         int32_t uniform_n_draft = 0;
         bool step_used_solospec = false;
-        if (K == 1 && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
-          auto& s = *decode_slots[0];
-          const int room = std::min(cfg_.max_ctx_per_slot - s.kv_len - 1,
-                                    s.max_new_tokens - s.generated_tokens - 1);
-          if (!s.sampler->reasoning_fsm().forced_token()) {
-            uniform_n_draft = s.task->prompt_index.propose(
+        const bool pair = K == 2 && active_count == K && !cfg_.enable_solospec &&
+                          backend_.solo_prefill_workspace_rows() > 0;
+        if ((K == 1 || pair) && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
+          // Only the width is shared. Every token, index, tree and decision
+          // belongs to its original slot. A miss falls back to ordinary decode.
+          int width = kps::keel::kVellumMaxDecodeRowsPerOwner - 1;
+          for (int i = 0; i < K && width > 0; ++i) {
+            auto& s = *decode_slots[i];
+            const int room = std::min({width, cfg_.max_ctx_per_slot - s.kv_len - 1,
+                                        s.max_new_tokens - s.generated_tokens - 1});
+            width = s.sampler->reasoning_fsm().forced_token() ? 0 : s.task->prompt_index.propose(
                 s.task->prompt_tokens, s.history, room, s.step_tree);
-            if (uniform_n_draft > 0) {
-              reuse_step = step_used_solospec = true;
+          }
+          for (int i = 0; i < K && width > 0; ++i) {
+            auto& plan = decode_slots[i]->step_tree;
+            if (plan.n_nodes != width + 1) {
+              plan.n_nodes = width + 1;
+              if (!plan.rebuild_metadata() || !plan.validate()) width = 0;
+            }
+          }
+          if (width > 0) {
+            uniform_n_draft = width;
+            reuse_step = step_used_solospec = true;
+            for (int i = 0; i < K; ++i) {
+              auto& s = *decode_slots[i];
               s.step_is_solospec = s.step_is_tree = true;
             }
           }

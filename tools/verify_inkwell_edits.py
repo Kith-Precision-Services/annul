@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in Inkwell 32K edit witness. Use an idle isolated seat, not a production endpoint."""
 import argparse
+import concurrent.futures
 import hashlib
 import json
+import threading
 import time
 import urllib.request
 import uuid
@@ -34,7 +36,7 @@ def fixture(n):
     )
 
 
-def conversation(base, model, reuse, lane, count_lanes):
+def conversation(base, model, reuse, lane, count_lanes, barrier=None):
     def post(route, **fields):
         request = urllib.request.Request(base + route, json.dumps(fields).encode(),
                                          {"Content-Type": "application/json"})
@@ -73,6 +75,8 @@ def conversation(base, model, reuse, lane, count_lanes):
     for i, (prompt, old, new) in enumerate(turns):
         messages.append(dict(role="user", content=prompt))
         expected = expected.replace(old, new)
+        if barrier is not None:
+            barrier.wait(timeout=60)
         start = time.monotonic()
         response = post("/v1/chat/completions", model=model, messages=messages, max_tokens=384,
                         temperature=0, seed=42, cache_prompt=True, scope_key=scope, reasoning_effort="none")
@@ -90,7 +94,8 @@ def conversation(base, model, reuse, lane, count_lanes):
             raise RuntimeError("not a cold 32K start")
         if i and (tokens <= previous or t["cache_n"] < previous - 1):
             raise RuntimeError("follow-up lost prompt prefix")
-        if reuse and not 0 < t["reuse_accepted"] <= t["reuse_proposed"]:
+        # Reuse proposals are solo-only; overlapping decoders may never run solo.
+        if reuse and (barrier is None or t["reuse_proposed"]) and not 0 < t["reuse_accepted"] <= t["reuse_proposed"]:
             raise RuntimeError("prompt verification did not advance")
         if not reuse and t.get("reuse_proposed", 0):
             raise RuntimeError("unexpected reuse on control")
@@ -99,8 +104,14 @@ def conversation(base, model, reuse, lane, count_lanes):
         yield
 
 
-def verify(base, model, reuse, interleave=1):
-    # Run one request at a time; each prefix must survive the other owners.
+def verify(base, model, reuse, interleave=1, parallel=1):
+    if parallel > 1:
+        barrier = threading.Barrier(parallel)
+        owners = [conversation(base, model, reuse, i, parallel, barrier) for i in range(parallel)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+            for _ in range(3):
+                list(pool.map(next, owners))
+        return
     owners = [conversation(base, model, reuse, i, interleave) for i in range(interleave)]
     for _ in zip(*owners, strict=True):
         pass
@@ -111,7 +122,10 @@ if __name__ == "__main__":
     parser.add_argument("--base", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--reuse", action="store_true", help="require active --ink-prompt-reuse")
-    parser.add_argument("--interleave", type=int, choices=(1, 2, 4), default=1,
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--interleave", type=int, choices=(1, 2, 4), default=1,
                         help="rotate independent conversations between turns (not simultaneous)")
+    mode.add_argument("--parallel", type=int, choices=(2, 4), default=1,
+                      help="start independent conversations simultaneously on every turn")
     args = parser.parse_args()
-    verify(args.base.rstrip("/"), args.model, args.reuse, args.interleave)
+    verify(args.base.rstrip("/"), args.model, args.reuse, args.interleave, args.parallel)

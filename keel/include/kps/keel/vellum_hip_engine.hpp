@@ -12754,7 +12754,15 @@ class VellumHipEngine final : public VellumHipBackend {
           const auto& p = frame.prefill[static_cast<size_t>(oi)];
           max_pos = std::max(max_pos, p.first_pos + p.n_rows);
         }
-        const int32_t row_cap = inkwell_prefill_limit(max_pos, frame.prefill_owners == 1);
+        int32_t row_cap = inkwell_prefill_limit(max_pos, frame.prefill_owners == 1);
+        if (frame.prefill_owners > 1 && max_pos <= 65536 && !dspark_loaded_) {
+          const int32_t share = inkwell_group_rows(solo_prefill_workspace_rows(), frame.prefill_owners,
+                                                   arch_.swa_ring - arch_.swa_window);
+          bool fits = share > 0;
+          for (int32_t i = 0; i < frame.prefill_owners; ++i)
+            fits = fits && frame.prefill[static_cast<size_t>(i)].n_rows <= share;
+          if (fits) row_cap = share * frame.prefill_owners;
+        }
         if (frame.total_prefill_rows() > row_cap) {
           return run_inkwell_pure_prefill_subframed(frame, out, err, row_cap);
         }
@@ -16182,7 +16190,7 @@ class VellumHipEngine final : public VellumHipBackend {
       }
     }
     const bool ss_tree = (!ss_draft && any_tree);
-    const bool prompt_verify = ss_tree && frame.decode_owners == 1 && frame.decode[0].linear_prompt_chain();
+    const bool prompt_verify = ss_tree && frame.decode_owners > 0 && frame.decode[0].linear_prompt_chain();
     const bool ss_active = (ss_draft || ss_tree);
     const int32_t M_dec = frame.total_decode_rows();
     const int32_t M_pf = frame.total_prefill_rows();
