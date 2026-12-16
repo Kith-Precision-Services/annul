@@ -35,6 +35,18 @@ inline constexpr size_t kVellumSconvTraceSlots =
     static_cast<size_t>(kVellumMaxDecodeRowsPerOwner) + 1u;
 inline constexpr int32_t kVellumMaxSoloSpecBlock = 16;
 inline constexpr int32_t kVellumMaxSoloSpecCarryK = 8;
+
+// Optional draft fusion must leave room for the OS, arena slab rounding
+// and worker scratch. Missing memory information cannot authorize a copy.
+[[nodiscard]] constexpr bool solospec_merge_fits(uint64_t available, uint64_t slab,
+                                                 uint64_t output, uint64_t workers) noexcept {
+  constexpr uint64_t reserve = 2ull << 30;
+  if (!slab || available <= reserve) return false;
+  available -= reserve;
+  if (slab >= available) return false;
+  available -= slab;
+  return workers < available && output <= available - workers;
+}
 inline constexpr int32_t kVellumMaxSoloSpecTopK = 20;
 inline constexpr int32_t kVellumPrefillAlign = 128;
 inline constexpr int32_t kVellumMaxPurePrefillRows = 8192;

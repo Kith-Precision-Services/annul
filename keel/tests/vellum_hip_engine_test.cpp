@@ -450,6 +450,16 @@ void test_wave7b_abi_and_bf16_parity() {
 }
 
 void test_inkwell_wave10_unified_memory_and_gates() {
+  constexpr uint64_t mib = 1ull << 20;
+  constexpr uint64_t slab = 256 * mib, workers = 64 * mib;
+  constexpr uint64_t draft_bytes = 16ull * 4608 * (3 * 6144 + 2 * 1024 + 768 + 48) / 32 * 34;
+  constexpr uint64_t need = (2ull << 30) + slab + draft_bytes + workers;
+  static_assert(!solospec_merge_fits(0, slab, draft_bytes, workers));
+  static_assert(!solospec_merge_fits(2828236ull * 1024, slab, draft_bytes, workers));
+  static_assert(!solospec_merge_fits(need - 1, slab, draft_bytes, workers));
+  static_assert(solospec_merge_fits(need, slab, draft_bytes, workers));
+  static_assert(!solospec_merge_fits(need, slab, UINT64_MAX, workers));
+  static_assert(!solospec_merge_fits(need, slab, draft_bytes, UINT64_MAX));
   // 1. Elastic 500k/1M global pool + <= 120 GiB UMA arena budget.
   {
     hip_arena::PagedKvConfig pcfg{};

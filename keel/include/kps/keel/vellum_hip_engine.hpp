@@ -11808,8 +11808,10 @@ class VellumHipEngine final : public VellumHipBackend {
           int32_t layer;
           size_t proj;
           VellumQuantFormat fmt;
-          const hip_arena::UmaSlice* base_sl;
           const solospec::LoraSiteWeights* src;
+          size_t bytes = 0;
+          const uint8_t* input = nullptr;
+          uint8_t* output = nullptr;
           std::vector<uint8_t> raw_base;
           std::vector<uint8_t> encoded_out;
           bool ok = false;
@@ -11844,7 +11846,8 @@ class VellumHipEngine final : public VellumHipBackend {
             }
             const size_t row_bytes = quant_row_bytes(bfmt, static_cast<size_t>(src->in_dim));
             const size_t need_bytes = row_bytes * static_cast<size_t>(src->out_dim);
-            if (row_bytes == 0 || need_bytes > bsl->bytes) {
+            if (row_bytes == 0 || !need_bytes || need_bytes / row_bytes != static_cast<size_t>(src->out_dim) ||
+                need_bytes > bsl->bytes) {
               prep_ok = false;
               break;
             }
@@ -11852,17 +11855,67 @@ class VellumHipEngine final : public VellumHipBackend {
             job.layer = l;
             job.proj = p;
             job.fmt = bfmt;
-            job.base_sl = bsl;
             job.src = src;
+            job.bytes = need_bytes;
+#if defined(ANNUL_HAS_CATALYST_AQL)
+            // The source is already CPU-addressable coherent memory. Workers
+            // read it in place and write disjoint draft-only destinations.
+            job.input = static_cast<const uint8_t*>(bsl->host_ptr);
+            if (!job.input) {
+              prep_ok = false;
+              break;
+            }
+#else
             job.raw_base.resize(need_bytes);
             std::string dl_err;
             if (!download_slice_d2h(job.raw_base.data(), *bsl, need_bytes, dl_err)) {
               prep_ok = false;
               break;
             }
+            job.input = job.raw_base.data();
+#endif
             jobs.push_back(std::move(job));
           }
         }
+        const size_t n_threads = std::min<size_t>(
+            jobs.size(), std::max<size_t>(1u, std::min<size_t>(8u, std::thread::hardware_concurrency())));
+        auto discard_merge = [&]() {
+          for (auto& layer : dev_solospec_.layers) {
+            for (auto& sl : layer.merged_w) {
+              if (sl.valid && uma_arena_) uma_arena_->free(sl);
+              sl = {};
+            }
+          }
+          dev_solospec_.merged_ready = false;
+        };
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        if (prep_ok && !jobs.empty()) {
+          uint64_t remaining = 0;
+          size_t max_a = 0, max_b = 0, max_row = 0;
+          for (const auto& job : jobs) {
+            const auto& s = *job.src;
+            max_a = std::max(max_a, static_cast<size_t>(s.rank) * s.in_dim);
+            max_b = std::max(max_b, static_cast<size_t>(s.rank) * s.out_dim);
+            max_row = std::max(max_row, static_cast<size_t>(s.in_dim));
+            if (job.bytes > UINT64_MAX - remaining) { prep_ok = false; break; }
+            remaining += job.bytes;
+          }
+          const size_t scratch = n_threads * (max_a + max_b + max_row) * sizeof(float);
+          std::string reason;
+          for (auto& job : jobs) {
+            auto& dst = dev_solospec_.layers[static_cast<size_t>(job.layer)].merged_w[job.proj];
+            if (!prep_ok || !solospec_merge_fits(catalyst::read_linux_mem_available_bytes(),
+                                                 opts_.uma_slab_bytes, remaining, scratch) ||
+                !alloc_device_slice(job.bytes, dst, reason) || !dst.host_ptr) {
+              prep_ok = false;
+              break;
+            }
+            job.output = static_cast<uint8_t*>(dst.host_ptr);
+            remaining -= job.bytes;
+          }
+          if (!prep_ok) discard_merge();
+        }
+#endif
         if (prep_ok && !jobs.empty()) {
           auto decode_lora_f32 = [](const uint8_t* raw, size_t n, solospec::LoraWeightDtype dt,
                                     float sc, std::vector<float>& out) {
@@ -11884,8 +11937,6 @@ class VellumHipEngine final : public VellumHipBackend {
             }
           };
           std::atomic<size_t> next_job{0};
-          const size_t n_threads = std::min<size_t>(
-              jobs.size(), std::max<size_t>(1u, std::min<size_t>(8u, std::thread::hardware_concurrency())));
           std::vector<std::thread> pool;
           pool.reserve(n_threads);
           for (size_t ti = 0; ti < n_threads; ++ti) {
@@ -11902,12 +11953,15 @@ class VellumHipEngine final : public VellumHipBackend {
                 decode_lora_f32(src.a_data, R * I, src.a_dtype, 1.0f, a_f32);
                 decode_lora_f32(src.b_data, O * R, src.b_dtype, src.scale, b_f32);
                 const size_t row_bytes = quant_row_bytes(job.fmt, I);
-                job.encoded_out.resize(O * row_bytes);
+#if !defined(ANNUL_HAS_CATALYST_AQL)
+                job.encoded_out.resize(job.bytes);
+                job.output = job.encoded_out.data();
+#endif
                 row_f32.resize(I);
                 bool job_ok = true;
                 for (size_t o = 0; o < O; ++o) {
                   if (!hip_gemm_moe::host_decode_quant_row(
-                          job.fmt, job.raw_base.data() + o * row_bytes, row_f32.data(), I,
+                          job.fmt, job.input + o * row_bytes, row_f32.data(), I,
                           iq2s_cb_, iq3s_cb_)) {
                     job_ok = false;
                     break;
@@ -11919,7 +11973,7 @@ class VellumHipEngine final : public VellumHipBackend {
                     const float* arow = a_f32.data() + r * I;
                     for (size_t k = 0; k < I; ++k) row_f32[k] += bv * arow[k];
                   }
-                  uint8_t* dst_row = job.encoded_out.data() + o * row_bytes;
+                  uint8_t* dst_row = job.output + o * row_bytes;
                   if (job.fmt == VellumQuantFormat::BF16) {
                     auto* dst_b16 = reinterpret_cast<uint16_t*>(dst_row);
                     for (size_t k = 0; k < I; ++k) dst_b16[k] = quant::f32_to_bf16(row_f32[k]);
@@ -11941,20 +11995,25 @@ class VellumHipEngine final : public VellumHipBackend {
           for (auto& th : pool) th.join();
 
           bool upload_ok = true;
+#if !defined(ANNUL_HAS_CATALYST_AQL)
           std::string up_err;
+#endif
           for (auto& job : jobs) {
             if (!job.ok) {
               upload_ok = false;
               break;
             }
+#if !defined(ANNUL_HAS_CATALYST_AQL)
             auto& dst_mw = dev_solospec_.layers[static_cast<size_t>(job.layer)].merged_w[job.proj];
             if (!alloc_device_slice(job.encoded_out.size(), dst_mw, up_err) ||
                 !upload_slice_h2d(dst_mw, job.encoded_out.data(), job.encoded_out.size(), up_err)) {
               upload_ok = false;
               break;
             }
+#endif
           }
           if (upload_ok) {
+            std::atomic_thread_fence(std::memory_order_release);
             dev_solospec_.merged_ready = true;
             // Free redundant unmerged LoRA slices when merged draft weights are resident!
             for (auto& dl_ss : dev_solospec_.layers) {
@@ -11967,13 +12026,7 @@ class VellumHipEngine final : public VellumHipBackend {
             }
           } else {
             // Tight VRAM fallback: free partial merged slices and keep dynamic fused-6 LoRA.
-            for (auto& dl_ss : dev_solospec_.layers) {
-              for (auto& mw : dl_ss.merged_w) {
-                if (mw.valid && uma_arena_) uma_arena_->free(mw);
-                mw = {};
-              }
-            }
-            dev_solospec_.merged_ready = false;
+            discard_merge();
           }
         }
       }

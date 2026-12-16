@@ -90,18 +90,6 @@ inline size_t align_up(size_t v, size_t a) noexcept {
   return (v + (a - 1u)) & ~(a - 1u);
 }
 
-inline uint64_t read_linux_mem_available_bytes() noexcept {
-  std::ifstream ifs("/proc/meminfo");
-  if (!ifs) return 0;
-  std::string key;
-  uint64_t kb = 0;
-  std::string unit;
-  while (ifs >> key >> kb >> unit) {
-    if (key == "MemAvailable:") return kb * 1024ull;
-  }
-  return 0;
-}
-
 inline float host_mxfp4_half_scale(uint8_t e) noexcept {
   const uint32_t bits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23u);
   float r = 0.0f;
@@ -174,7 +162,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     dev_info_.wavefront_size = static_cast<int32_t>(node.wave_front_size);
     dev_info_.is_uma = true;
     dev_info_.total_vram_bytes = node.local_mem_size;
-    dev_info_.free_vram_bytes = hearth_detail::read_linux_mem_available_bytes();
+    dev_info_.free_vram_bytes = catalyst::read_linux_mem_available_bytes();
 
     if (opts_.catalyst_hsaco_path.empty()) {
       err = "HearthInitOptions::catalyst_hsaco_path is required for Catalyst-AQL";
@@ -724,7 +712,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     if (target_tokens <= 0) {
       target_tokens = full_logical;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      const uint64_t avail = hearth_detail::read_linux_mem_available_bytes();
+      const uint64_t avail = catalyst::read_linux_mem_available_bytes();
       const size_t swa_bytes =
           static_cast<size_t>(n_swa_kv_slots_) * 2u * static_cast<size_t>(opts_.max_slots) *
           static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.swa_ring) *

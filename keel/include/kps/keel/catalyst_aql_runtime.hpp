@@ -47,6 +47,16 @@
 
 namespace kps::keel::catalyst {
 
+inline uint64_t read_linux_mem_available_bytes() noexcept {
+  std::ifstream ifs("/proc/meminfo");
+  std::string key, unit;
+  uint64_t kb = 0;
+  while (ifs >> key >> kb >> unit) {
+    if (key == "MemAvailable:" && unit == "kB") return kb * 1024ull;
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Topology Discovery & Injectable Syscall Interface
 // ---------------------------------------------------------------------------
