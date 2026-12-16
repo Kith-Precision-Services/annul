@@ -1929,7 +1929,7 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
     uint4 pf_sub1 = make_uint4(0u, 0u, 0u, 0u);
     uint32_t pf_d = 0u;
 #if defined(__gfx1151__)
-#pragma unroll 4
+#pragma unroll 1
 #endif
     for (int32_t k0 = 0; k0 < D; k0 += 32) {
       const int32_t ib = (k0 >> 5) & 7;
@@ -2115,7 +2115,7 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
   uint4 pf_sub = make_uint4(0u, 0u, 0u, 0u);
   uint32_t pf_d = 0u;
 #if defined(__gfx1151__)
-#pragma unroll 4
+#pragma unroll 1
 #endif
   for (int32_t k0 = 0; k0 < D; k0 += 32) {
     const int32_t ib = (k0 >> 5) & 7;
