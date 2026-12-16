@@ -3397,6 +3397,26 @@ __device__ __forceinline__ void dev_vellum_q8_0_wmma_128x128_impl(
   uint4 px1 = make_uint4(0u, 0u, 0u, 0u);
   uint4 px2 = make_uint4(0u, 0u, 0u, 0u);
   uint4 px3 = make_uint4(0u, 0u, 0u, 0u);
+#if defined(__gfx1151__)
+  // For full Inkwell projection tiles each lane consumes eight Q8 values.
+  // The packed block starts on a two-byte boundary, not necessarily four.
+  const bool stream_q8 = M >= 512 && (K == 4608 || K == 6144) && tile_n + kBn <= N;
+  struct PackedLane {
+    uint16_t scale;
+    uint2 words;
+  };
+  PackedLane next_w[4];
+  auto fetch_w = [&](int32_t b) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const auto* blk = W_q8 + static_cast<size_t>(tile_n + ld_r0 + 32 * r) * row_bytes +
+                        static_cast<size_t>(b + (ld_c >> 5)) * quant::kQ8_0BlockBytes;
+      __builtin_memcpy(&next_w[r].scale, blk, sizeof(uint16_t));
+      __builtin_memcpy(&next_w[r].words, blk + 2 + (ld_c & 31), sizeof(uint2));
+    }
+  };
+  if (stream_q8) fetch_w(0);
+#endif
   if (nblk > 0) {
     const bool k_ok0 = (ld_c + 8 <= K);
     px0 = load_x_row(0, 0, k_ok0);
@@ -3411,18 +3431,32 @@ __device__ __forceinline__ void dev_vellum_q8_0_wmma_128x128_impl(
     *reinterpret_cast<uint4*>(&sX[ld_r0 + 64][swz_x]) = px2;
     *reinterpret_cast<uint4*>(&sX[ld_r0 + 96][swz_x]) = px3;
 
-    // Stream 2 row-pairs (4 rows) per unrolled pass via coalesced 17-uint wave loads (0 B spill!).
-    const bool aligned_68 = ((b0 + 1) < nblk) && w_aligned_68;
+#if defined(__gfx1151__)
+    if (stream_q8) {
 #pragma unroll
-    for (int32_t ri = 0; ri < 16; ri += 4) {
-      dev_q8_0_wave_load_store_2pairs<kBk, true>(
-          W_q8, row_bytes, N, tile_n, w_row_base + ri, b0, nblk, aligned_68,
-          p, g, base_pair_lane, next_lane, sW);
+      for (int r = 0; r < 4; ++r) {
+        const auto v = next_w[r];
+        *reinterpret_cast<uint4*>(&sW[ld_r0 + 32 * r][swz_x]) =
+            dev_decode_q8_0_8_bf16_words(dev_f16_to_f32(v.scale), v.words.x, v.words.y);
+      }
+    } else
+#endif
+    {
+      const bool aligned_68 = ((b0 + 1) < nblk) && w_aligned_68;
+#pragma unroll
+      for (int32_t ri = 0; ri < 16; ri += 4) {
+        dev_q8_0_wave_load_store_2pairs<kBk, true>(
+            W_q8, row_bytes, N, tile_n, w_row_base + ri, b0, nblk, aligned_68,
+            p, g, base_pair_lane, next_lane, sW);
+      }
     }
     lds_wg_barrier();
 
     const bool has_next = (b0 + 2 < nblk);
     if (has_next) {
+#if defined(__gfx1151__)
+      if (stream_q8) fetch_w(b0 + 2);
+#endif
       const int32_t next_k0 = (b0 + 2) << 5;
       const bool next_k_ok = (next_k0 + ld_c + 8 <= K);
       px0 = load_x_row(0, next_k0, next_k_ok);
