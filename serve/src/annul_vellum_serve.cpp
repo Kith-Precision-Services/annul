@@ -98,6 +98,7 @@ struct CliOptions {
   bool ink_house{false};
   bool calibrated_tree{false};
   bool ink_prompt_reuse{false};
+  bool adaptive_b4{false};
   int32_t device_ordinal{0};
   bool show_help{false};
 };
@@ -117,6 +118,7 @@ void print_usage(const char* argv0) {
       << "  --solospec-tree                Force best-first tree verify\n"
       << "  --ink-tree-mass                Preserve Inkwell shortlist mass in sampled trees\n"
       << "  --ink-prompt-reuse             Verify matched Inkwell prompt spans before neural drafting\n"
+      << "  --solospec-adaptive-b4         Inkwell solo B4/N4: measure plain decode, adapt width, retire losing drafts\n"
       << "  --hsaco <path>                 Path to Catalyst HSACO (AQL) or CUBIN (CUDA) bundle\n"
       << "  --cubin <path>                 Alias for --hsaco (Catalyst-CUDA SM86 CUBIN)\n"
       << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
@@ -206,6 +208,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.calibrated_tree = true;
     } else if (arg == "--ink-prompt-reuse") {
       opts.ink_prompt_reuse = true;
+    } else if (arg == "--solospec-adaptive-b4") {
+      opts.adaptive_b4 = true;
     } else if (arg == "--hsaco" || arg == "--cubin") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -502,6 +506,7 @@ int main(int argc, char** argv) {
   srv_cfg.ink_house = opts.ink_house;
   srv_cfg.calibrated_tree = opts.calibrated_tree;
   srv_cfg.ink_prompt_reuse = opts.ink_prompt_reuse;
+  srv_cfg.adaptive_b4 = opts.adaptive_b4;
   srv_cfg.kv_quant = opts.kv_quant;
   srv_cfg.kv_pool_tokens = opts.kv_pool_tokens;
 

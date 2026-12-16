@@ -818,6 +818,38 @@ void test_litetree_gumbel_and_tree_builder() {
   assert(choose() == 0);
   shortlists[1].log_probs = {std::log(.9f),std::log(.1f)};
   assert(choose() == 1);
+  B4VerifyCosts costs{};
+  {
+    B4VerifyCosts local{};
+    assert(!local.permit());
+    local.settle(1, 1, 200);
+    local.settle(1, 1, 67);
+    assert(local.permit());
+    for (int i = 0; i < 6; ++i) local.settle(4, 3, 193);
+    assert(local.permit());
+    for (int i = 0; i < 6; ++i) local.settle(4, 1 + i % 2, 193);
+    assert(!local.permit() && local.retired);
+    local = {};
+    assert(!local.retired && !local.permit());
+  }
+  const std::array<double, 4> weak{1, 0.85, 0.06, 0.03};
+  for (int width : {4, 4, 3, 3, 2, 2}) {
+    assert(costs.width(weak) == width);
+    costs.observe(width, 60 + 10 * width);
+  }
+  assert(costs.width(weak) == 2);
+  assert(costs.width({1, .95, .72, .04}) == 3);
+  assert(costs.width({1, .95, .72, .51}) == 4);
+  assert(costs.width({1, .95, NAN, .51}) == 4);
+  VellumTreePlan prefix{};
+  costs.observe(4, 1000);
+  assert(build_verify_tree(5, 100, 4, dc, prefix, nullptr, nullptr, 0, nullptr, 0, {}, {}, &costs));
+  assert(prefix.validate() && prefix.n_nodes == 3);
+  for (int i = 0; i < prefix.n_nodes; ++i) {
+    assert(prefix.token_ids[i] == plan.token_ids[i]);
+    assert(prefix.parent_idx[i] == plan.parent_idx[i]);
+    for (int j = 0; j < prefix.child_count[i]; ++j) assert(prefix.children[i][j] < prefix.n_nodes);
+  }
   for (int32_t u = 1; u < plan.n_nodes; ++u) {
     assert(plan.parent_idx[static_cast<size_t>(u)] < u);
     assert(plan.logical_pos[static_cast<size_t>(u)] == 100 + plan.depth[static_cast<size_t>(u)]);
