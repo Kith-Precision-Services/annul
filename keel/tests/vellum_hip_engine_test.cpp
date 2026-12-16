@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -595,9 +596,111 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(end == 0 && flr == 0);
 }
 
+#if defined(ANNUL_HAS_CATALYST_AQL)
+// Opt-in on an isolated test seat only. Identical prefixes, identical
+// logical paths, opposite sibling order. Both compact the grandchild;
+// only slot 1 also moves the chosen sibling.
+int check_tree_parity(const char* model, const char* hsaco, const char* ids) {
+  std::ifstream input(ids);
+  std::vector<int32_t> prefix;
+  int32_t token;
+  while (input >> token) {
+    if (prefix.size() == 32768 || token < 0) return 2;
+    prefix.push_back(token);
+  }
+  if (!input.eof() || prefix.empty()) return 2;
+  VellumHipInitOptions opts{};
+  opts.max_slots = 2;
+  opts.max_ctx_per_slot = 65536;
+  opts.total_global_kv_tokens = opts.kv_pool_tokens = 131072;
+  opts.swa_ring_tokens = 2048;
+  opts.ink_prefill_rows = 1024;
+  opts.enable_dspark = false;
+  opts.global_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+  opts.catalyst_hsaco_path = hsaco;
+  VellumHipEngine eng;
+  std::string err;
+  auto check = [&](bool ok) { if (!ok) throw std::runtime_error(err); };
+  check(eng.init(opts, err));
+  check(eng.load_model(model, err));
+  if (eng.arch().is_looped || eng.arch().hidden != 4608) return 2;
+  const int vocab = eng.arch().vocab_size;
+  for (auto id : prefix) if (id >= eng.arch().vocab_unpadded) return 2;
+  for (int s = 0; s < 2; ++s) check(eng.alloc_slot(s, opts.max_ctx_per_slot, s + 1, err));
+  auto run = [&](const VellumMixedFrame& f) {
+    std::vector<float> scores(size_t(f.total_logit_rows()) * vocab);
+    VellumForwardOutput result{scores, false};
+    check(eng.forward_mixed_frame(f, result, err));
+    return scores;
+  };
+  const int n = static_cast<int>(prefix.size());
+  for (int p = 0; p < n; p += 1024) {
+    VellumMixedFrame f{};
+    f.prefill_owners = 2;
+    const int count = std::min(n - p, 1024);
+    for (int s = 0; s < 2; ++s)
+      f.prefill[s] = {s, p, count, std::span<const int32_t>(prefix).subspan(p, count), false};
+    run(f);
+  }
+  VellumMixedFrame tree{};
+  tree.decode_owners = 2;
+  const int32_t paths[2][4] = {{17, 29, 43, 55}, {17, 43, 29, 55}};
+  std::array<VellumSlotCommit, 2> commits{};
+  for (int s = 0; s < 2; ++s) {
+    check(eng.snapshot_slot(s, err));
+    auto& d = tree.decode[s];
+    d = VellumDecodeSpan{s, n, 4, paths[s], true};
+    d.is_tree = true;
+    d.tree_parent = {-1, 0, 0, static_cast<int8_t>(1 + s)};
+    d.tree_pos = {n, n + 1, n + 1, n + 2};
+    d.tree_ancestry = {1, 3, 5, s ? 13u : 11u};
+    auto& c = commits[s];
+    c.slot = s;
+    c.accepted_tokens = c.path_len = 3;
+    c.spec_rows_written = 4;
+    c.commit_trace_idx = 4;
+    c.path_nodes = {0, static_cast<int8_t>(1 + s), 3};
+  }
+  auto compare = [&](const std::vector<float>& logits, int a, int b) {
+    float delta = 0;
+    for (int j = 0; j < eng.arch().vocab_unpadded; ++j) {
+      const float x = logits[size_t(a) * vocab + j], y = logits[size_t(b) * vocab + j];
+      if (!std::isfinite(x) || !std::isfinite(y)) throw std::runtime_error("nonfinite verifier logits");
+      delta = std::max(delta, std::abs(x - y));
+    }
+    std::printf("rows=%d,%d max_abs_diff=%.9g\n", a, b, delta);
+    return delta == 0;
+  };
+  auto scores = run(tree);
+  bool ok = true;
+  constexpr std::array<int, 4> sibling_order{0, 2, 1, 3};
+  for (int i = 0; i < 4; ++i) ok &= compare(scores, i, 4 + sibling_order[i]);
+  check(eng.commit_slots_many(commits, err));
+  const std::array<int32_t,1> next{61};
+  VellumMixedFrame continuation{};
+  continuation.decode_owners = 2;
+  for (int s = 0; s < 2; ++s) {
+    if (eng.slot_state(s).seq_len != n + 3) return 1;
+    continuation.decode[s] = {s, n + 3, 1, next, false};
+  }
+  ok &= compare(run(continuation), 0, 1);
+  return ok ? 0 : 1;
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+  if (argc == 5 && std::string_view(argv[1]) == "--tree-parity") {
+    if (!std::getenv("ANNUL_AQL_RESERVE_MIB")) return 2;
+    try { return check_tree_parity(argv[2], argv[3], argv[4]); }
+    catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
+  }
+#else
+  (void)argv;
+#endif
+  if (argc != 1) return 2;
   test_wave7b_abi_and_bf16_parity();
   test_inkwell_wave10_unified_memory_and_gates();
   run_engine_end_to_end_tests();
