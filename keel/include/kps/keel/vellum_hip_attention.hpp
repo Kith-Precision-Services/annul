@@ -3694,11 +3694,27 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     const uint16_t* __restrict__ rel_bias_w_f16 = nullptr,
     const uint16_t* __restrict__ scale_k = nullptr,
     const uint16_t* __restrict__ scale_v = nullptr) {
-  const int32_t q_grp = static_cast<int32_t>(blockIdx.x);
+  int32_t q_grp = static_cast<int32_t>(blockIdx.x);
+  int32_t q_tile = static_cast<int32_t>(blockIdx.y);
+#if defined(__gfx1151__)
+  if constexpr (kGlobal && kKvBits == kStagedTq4) {
+    // Group adjacent queries on the same KV head. Schedule long causal
+    // spans first; leave a partial group in head-major order.
+    if (n_q_heads == 48 && n_kv_heads == 8 && gridDim.x == 16 && gridDim.y >= 16) {
+      const int32_t tiles = static_cast<int32_t>(gridDim.y);
+      if (q_tile < (tiles & ~15)) {
+        const int32_t group = q_tile & 15;
+        q_tile = (q_tile & ~15) + q_grp;
+        q_grp = group;
+      }
+      q_tile = tiles - 1 - q_tile;
+    }
+  }
+#endif
   const int32_t gqa_sub = (n_q_heads > n_kv_heads * 3) ? (n_q_heads / (n_kv_heads * 3)) : 1;
   const int32_t kv_h = (gqa_sub == 1) ? q_grp : (q_grp / gqa_sub);
   const int32_t q_head_base = q_grp * 3;
-  const int32_t wg_q = static_cast<int32_t>(blockIdx.y) * 32;
+  const int32_t wg_q = q_tile * 32;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;   // 0..11
   const int32_t lane = tid & 31;   // 0..31
@@ -4548,7 +4564,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
         const int32_t r_qt = r_qt_g & 1;
         const int32_t r_local = (pass << 2) + (slot & 3);
         const int32_t r_row = wg_q + (r_qt << 4) + r_local;
-        const int32_t r_h = static_cast<int32_t>(blockIdx.x) * 3 + r_g;
+        const int32_t r_h = q_head_base + r_g;
         if (r_row < span_rows && r_h < n_q_heads) {
           float4 v = *reinterpret_cast<const float4*>(sO + slot * 128 + d4);
           tq_kv::dev_fwht128_wave32_contig(v, lane, /*inverse=*/true);
