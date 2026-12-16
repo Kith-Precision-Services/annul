@@ -416,7 +416,7 @@ int main(int argc, char** argv) {
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.enable_hip_graphs = opts.enable_graphs;
   init_opts.enable_dspark = use_dspark;
-#if defined(ANNUL_HAS_CATALYST_METAL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
   init_opts.ink_prefill_rows = opts.prefill_chunk;
 #endif
   init_opts.catalyst_hsaco_path = opts.hsaco_path;

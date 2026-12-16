@@ -2337,7 +2337,7 @@ class VellumServer {
       if (run_pure_prefill) {
         decode_steps_since_pure_prefill_ = 0;
         auto chunk_limit = max_safe_chunk;
-#if defined(ANNUL_HAS_CATALYST_METAL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
         if (active_count > 1 && !backend_.arch().is_looped)
           chunk_limit = std::min(chunk_limit, kps::keel::kVellumMaxMixedPrefillRows);
 #endif
