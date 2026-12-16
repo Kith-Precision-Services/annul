@@ -1797,6 +1797,47 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma64_bf
   }
 }
 
+#if defined(__gfx1151__)
+// Each selector addresses the same low byte for either sign. Bit 2
+// selects the sign-flipped bank for the high byte.
+struct PackedIq2 {
+  uint2 grid[256];
+  uint2 signs[128];
+  __device__ void init(int t) {
+    const uint64_t g = hip_gemm_moe::hip_kernels::kDevIq2XxsGrid[t];
+    const uint64_t indices = (g >> 4) & 0x0303030303030303ull;
+    grid[t] = make_uint2(uint32_t(indices), uint32_t(indices >> 32));
+    if (t < 128) {
+      const unsigned s = hip_gemm_moe::hip_kernels::dev_iq2xs_sign8(t);
+      auto spread = [](unsigned bits) { return ((bits * 0x204081u) & 0x01010101u) << 2; };
+      signs[t] = make_uint2(spread(s & 15), spread(s >> 4));
+    }
+  }
+  __device__ __forceinline__ void unpack(uint2 q, float d, int l, uint16_t* dst) const {
+    const float scale = d * (0.5f + float(q.y >> 28)) * 0.25f;
+    const unsigned a = hip_gemm_moe::hip_kernels::dev_pack_bf16_pair_pos_sign(
+        scale * 8.f, scale * 25.f, 0u);
+    const unsigned b = (__float_as_uint(scale * 43.f) + 0x8000u) >> 16;
+    const unsigned lo = __builtin_amdgcn_perm(b, a, 0x00040200u);
+    const unsigned hi = __builtin_amdgcn_perm(b, a, 0x01050301u);
+    auto four = [&](unsigned sel) {
+      const unsigned low = __builtin_amdgcn_perm(lo, lo, sel);
+      const unsigned high = __builtin_amdgcn_perm(hi ^ 0x80808080u, hi, sel);
+      return make_uint2(__builtin_amdgcn_perm(high, low, 0x05010400u),
+                        __builtin_amdgcn_perm(high, low, 0x07030602u));
+    };
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uint2 g = grid[(q.x >> (8 * (l + i))) & 255u];
+      const uint2 s = signs[(q.y >> (7 * (l + i))) & 127u];
+      const uint2 x = four(g.x | s.x);
+      const uint2 y = four(g.y | s.y);
+      reinterpret_cast<uint4*>(dst)[i] = make_uint4(x.x, x.y, y.x, y.y);
+    }
+  }
+};
+#endif
+
 // 4C-2. Prefill W13 IQ2_XXS SOA WMMA 128x64 / 64x128 BF16 (M >= 512).
 // Grid: ((logical_inter + 63) / 64, max_tickets, 1), Block: 256.
 // Software-pipelined s_sub + once-per-superblock s_d + lds_wg_barrier() (zero vmcnt(0) stalls!),
@@ -1843,9 +1884,21 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
     Lds128 b128;
     Lds64x128 b64;
   } u_lds;
+#if defined(__gfx1151__)
+  __shared__ PackedIq2 packed;
+  static_assert(sizeof(u_lds) + sizeof(packed) <= 32768);
+  packed.init(tid);
+  auto unpack = [&](uint2 q, float d, int l, uint16_t* dst) {
+    packed.unpack(q, d, l, dst);
+  };
+#else
   __shared__ alignas(16) uint64_t s_cb2[256];
 
   s_cb2[tid] = hip_gemm_moe::hip_kernels::kDevIq2XxsGrid[tid];
+  auto unpack = [&](uint2 q, float d, int l, uint16_t* dst) {
+    dev_decode_w13_iq2xxs_soa_16(q, d, l, s_cb2, dst);
+  };
+#endif
 
   const int32_t nb = D >> 8;
   const uint8_t* exp_ptr = gu_soa_base + static_cast<size_t>(tk.expert_id) * gu_expert_stride;
@@ -1944,10 +1997,10 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
         const uint4 sub = u_lds.b64.s_sub[w_r][(ib & 3) ^ (w_r & 3)];
         const uint2 qa = is_up ? make_uint2(sub.z, sub.w) : make_uint2(sub.x, sub.y);
         uint16_t tmp16[16];
-        dev_decode_w13_iq2xxs_soa_16(qa, d_reg, 0, s_cb2, tmp16);
+        unpack(qa, d_reg, 0, tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc0]) = *reinterpret_cast<const uint4*>(tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc1]) = *reinterpret_cast<const uint4*>(tmp16 + 8);
-        dev_decode_w13_iq2xxs_soa_16(qa, d_reg, 2, s_cb2, tmp16);
+        unpack(qa, d_reg, 2, tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc2]) = *reinterpret_cast<const uint4*>(tmp16);
         *reinterpret_cast<uint4*>(&w_lds[w_r][w_sc3]) = *reinterpret_cast<const uint4*>(tmp16 + 8);
       } else {
@@ -2130,7 +2183,7 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
     if (w_valid) {
       const uint4 sub = u_lds.b128.s_sub[w_r][ib & 3];
       const uint2 qa = is_up ? make_uint2(sub.z, sub.w) : make_uint2(sub.x, sub.y);
-      dev_decode_w13_iq2xxs_soa_16(qa, d_reg, l0_const, s_cb2, w_lds_dst);
+      unpack(qa, d_reg, l0_const, w_lds_dst);
     } else {
       *reinterpret_cast<uint4*>(w_lds_dst) = make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(w_lds_dst + 8) = make_uint4(0u, 0u, 0u, 0u);
