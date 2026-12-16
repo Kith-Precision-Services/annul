@@ -1516,7 +1516,7 @@ class VellumServer {
   }
 
   [[nodiscard]] int32_t safe_prefill_chunk() const noexcept {
-    const int32_t guard = swa_guard_tokens();
+    const int32_t guard = std::max(swa_guard_tokens(), backend_.solo_prefill_workspace_rows());
     return std::max<int32_t>(1, std::min<int32_t>(cfg_.prefill_chunk_size, guard));
   }
 
@@ -2336,7 +2336,7 @@ class VellumServer {
 
       if (run_pure_prefill) {
         decode_steps_since_pure_prefill_ = 0;
-        auto chunk_limit = max_safe_chunk;
+        auto chunk_limit = active_count == 1 ? max_safe_chunk : std::min(max_safe_chunk, swa_guard_tokens());
 #if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
         if (active_count > 1 && !backend_.arch().is_looped)
           chunk_limit = std::min(chunk_limit, kps::keel::kVellumMaxMixedPrefillRows);

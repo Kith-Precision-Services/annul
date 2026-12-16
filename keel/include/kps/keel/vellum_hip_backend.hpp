@@ -594,6 +594,8 @@ class VellumHipBackend {
   virtual void shutdown() noexcept = 0;
 
   [[nodiscard]] virtual const VellumArchConfig& arch() const noexcept = 0;
+  // Temporary capacity is never rollback history or a mixed-frame allowance.
+  [[nodiscard]] virtual int32_t solo_prefill_workspace_rows() const noexcept { return 0; }
   [[nodiscard]] virtual const VellumDSparkConfig& dspark_arch() const noexcept = 0;
   [[nodiscard]] virtual const VellumHipDeviceInfo& device_info() const noexcept = 0;
   [[nodiscard]] virtual bool dspark_ready() const noexcept = 0;
