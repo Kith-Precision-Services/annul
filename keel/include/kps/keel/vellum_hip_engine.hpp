@@ -11283,7 +11283,8 @@ class VellumHipEngine final : public VellumHipBackend {
     if (!a.is_looped && a.hidden == 4608 && a.n_q_heads == 48 &&
         a.head_dim == 128 && a.n_kv_heads == 8 && a.swa_window == 1024 &&
         a.swa_ring == 3072 && opts.kv_page_tokens == 64 && opts.max_slots >= 1 && opts.max_slots <= 4 &&
-        (opts.ink_prefill_rows == kInkwellWideRows || opts.ink_prefill_rows == kVellumMaxPurePrefillRows))
+        opts.ink_prefill_rows >= kInkwellWideRows && opts.ink_prefill_rows <= kVellumMaxPurePrefillRows &&
+        opts.ink_prefill_rows % a.swa_window == 0)
       return opts.ink_prefill_rows;
     return 0;
   }

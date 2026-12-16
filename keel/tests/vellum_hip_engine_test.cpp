@@ -542,10 +542,15 @@ void test_inkwell_wave10_unified_memory_and_gates() {
     kps::keel::VellumHipInitOptions opts{};
     opts.max_slots = 4;
     opts.kv_page_tokens = 64;
-    for (int rows : {6144, 8192}) {
+    for (int rows : {6144, 7168, 8192}) {
       opts.ink_prefill_rows = rows;
       assert(VellumHipEngine::inkwell_lease_rows(a, opts) == rows);
     }
+    for (int rows : {4096, 6145, 8193, 9216}) {
+      opts.ink_prefill_rows = rows;
+      assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+    }
+    opts.ink_prefill_rows = 7168;
     opts.max_slots = 5;
     assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
     opts.max_slots = 4;
