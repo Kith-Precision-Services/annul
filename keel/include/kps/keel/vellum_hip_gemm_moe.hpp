@@ -3400,7 +3400,7 @@ __device__ __forceinline__ void dev_vellum_q8_0_wmma_128x128_impl(
 #if defined(__gfx1151__)
   // For full Inkwell projection tiles each lane consumes eight Q8 values.
   // The packed block starts on a two-byte boundary, not necessarily four.
-  const bool stream_q8 = M >= 512 && (K == 4608 || K == 6144) && tile_n + kBn <= N;
+  const bool stream_q8 = M >= kBm && (K == 4608 || K == 6144) && tile_n + kBn <= N;
   struct PackedLane {
     uint16_t scale;
     uint2 words;
