@@ -335,6 +335,34 @@ void test_shortconv4_bitwise_prefill_vs_decode_and_rollback() {
   std::cout << "PASS shortconv4 bitwise-zero prefill==decode (K_p=8) + exact rollback keep={1,2,3,0}\n";
 }
 
+void test_tree_query_positions() {
+  VellumMixedFrame f{};
+  f.decode_owners = 2;
+  auto& tree = f.decode[0];
+  tree.slot = 3;
+  tree.first_pos = 8190;
+  tree.n_rows = 4;
+  tree.is_tree = tree.speculative_verify = true;
+  tree.tree_parent = {-1, 0, 0, 2};
+  tree.tree_pos = {8190, 8191, 8191, 8192};
+  tree.tree_ancestry = {1, 3, 5, 13};
+  auto& other = f.decode[1];
+  other.slot = 1;
+  other.first_pos = 32768;
+  other.n_rows = 1;
+  std::vector<QrkvRowMeta> rows{{3,8190}, {3,8191}, {3,8192}, {3,8193}, {1,32768}};
+  tree.tree_pos[2] = 8192;
+  require(!append_query_positions(f, rows) && rows.size() == 5, "reject physical sibling depth");
+  tree.tree_pos[2] = 8191;
+  require(append_query_positions(f, rows) && rows.size() == 10, "bind both planes");
+  require(rows[1].pos != rows[2].pos && rows[3].pos == 8193, "distinct KV addresses");
+  require(compute_attention_tau(rows[1].pos, true) != compute_attention_tau(rows[2].pos, true),
+          "fixture must distinguish physical scaling");
+  require(compute_attention_tau(rows[6].pos, true) == compute_attention_tau(rows[7].pos, true) &&
+          rows[8].pos == 8192, "equal sibling scale, depth-two child at threshold");
+  require(rows[9].slot == 1 && rows[9].pos == 32768, "independent owner preserved");
+}
+
 void test_qrkv_norm_clip_tau_and_paged_kv() {
   TestRng rng{0x3333};
 
@@ -475,6 +503,28 @@ void test_qrkv_norm_clip_tau_and_paged_kv() {
   }
   require(kv.global_token_ptr(0, 1, 100, false) != kv.global_token_ptr(0, 1, 32768, false),
           "Global pages for pos=100 and pos=32768 must be distinct");
+  const std::vector<QrkvRowMeta> physical{{0,32768}, {0,32769}};
+  const std::vector<QrkvRowMeta> logical{{0,32768}, {0,32768}};
+  const size_t r_stride = static_cast<size_t>(glob_cfg.n_q_heads * glob_cfg.d_rel);
+  std::copy_n(r_in.begin(), r_stride, r_in.begin() + r_stride);
+  auto run_siblings = [&](std::span<const QrkvRowMeta> positions) {
+    qrkv_norm_clip_store_host(glob_cfg, physical, q_in.data(), k_in.data(), v_in.data(), r_in.data(),
+        q_clip_w.data(), nullptr, k_norm_w.data(), nullptr, nullptr, q_out.data(), r_out.data(),
+        nullptr, &kv, positions);
+  };
+  run_siblings({});
+  require(q_out[0] != q_out[q_row_elems] && r_out[0] != r_out[r_stride],
+          "storage positions must expose the sibling scaling error");
+  run_siblings(logical);
+  require(std::equal(q_out.begin(), q_out.begin() + q_row_elems, q_out.begin() + q_row_elems) &&
+          std::equal(r_out.begin(), r_out.begin() + r_stride, r_out.begin() + r_stride),
+          "sibling queries must share Q and relative scale");
+  for (bool value : {false, true}) {
+    const auto* left = kv.global_token_ptr(0, 1, 32768, value);
+    const auto* right = kv.global_token_ptr(0, 1, 32769, value);
+    require(left && right && left != right && !std::equal(left, left + 128, right),
+            "sibling KV payloads must remain distinct");
+  }
 
   std::cout << "PASS qrkv_norm_clip_store (L2 Q/K/R clip, V-norm, tau=" << expected_tau
             << ", d_rel=16, SWA wraparound + Global FP16 paged KV)\n";
@@ -625,6 +675,7 @@ int main() {
     test_visit_schedule();
     test_rmsnorm_attnres_and_loop_controller();
     test_shortconv4_bitwise_prefill_vs_decode_and_rollback();
+    test_tree_query_positions();
     test_qrkv_norm_clip_tau_and_paged_kv();
     test_want_logits_softcap_unembed();
     std::cout << "vellum_hip_ops_test: ALL PASS\n";

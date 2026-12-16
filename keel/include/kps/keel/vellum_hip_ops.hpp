@@ -554,6 +554,41 @@ struct QrkvRowMeta {
 };
 static_assert(std::is_trivially_copyable_v<QrkvRowMeta>);
 
+// The first plane addresses distinct KV rows. The optional second plane
+// addresses the logical path for global Q/R scaling, including siblings.
+[[nodiscard]] inline bool append_query_positions(const VellumMixedFrame& frame,
+                                                  std::vector<QrkvRowMeta>& rows) {
+  const size_t physical = rows.size();
+  if (frame.decode_owners < 1 || frame.decode_owners > kVellumMaxDecodeOwners) return false;
+  size_t cursor = 0;
+  for (int i = 0; i < frame.decode_owners; ++i) {
+    const auto& d = frame.decode[i];
+    if (d.n_rows < 1 || d.n_rows > kVellumMaxDecodeRowsPerOwner ||
+        static_cast<size_t>(d.n_rows) > physical - cursor) return false;
+    for (int r = 0; r < d.n_rows; ++r, ++cursor) {
+      if (rows[cursor].slot != d.slot || rows[cursor].pos != int64_t(d.first_pos) + r) return false;
+      if (!d.is_tree) continue;
+      const int p = d.tree_parent[r];
+      if (r == 0) {
+        if (p != -1 || d.tree_pos[r] != d.first_pos) return false;
+      } else if (p < 0 || p >= r || d.tree_pos[r] != int64_t(d.tree_pos[p]) + 1) {
+        return false;
+      }
+    }
+  }
+  rows.resize(physical * 2);
+  std::copy_n(rows.begin(), physical, rows.begin() + physical);
+  size_t base = physical;
+  for (int i = 0; i < frame.decode_owners; ++i) {
+    const auto& span = frame.decode[i];
+    if (span.is_tree) {
+      for (int r = 0; r < span.n_rows; ++r) rows[base + r].pos = span.tree_pos[r];
+    }
+    base += span.n_rows;
+  }
+  return true;
+}
+
 struct QrkvConfig {
   int32_t n_q_heads = 24;
   int32_t n_kv_heads = 8;
@@ -638,7 +673,16 @@ inline void qrkv_norm_clip_store_host(
     float* q_out,               // [N, n_q_heads * head_dim]
     float* r_out,               // [N, n_q_heads * d_rel] (optional if r_in == nullptr)
     float* rel_bias_out,        // [N, n_q_heads * rel_extent] (optional)
-    hip_arena::VellumPagedKvManager* kv_mgr) {
+    hip_arena::VellumPagedKvManager* kv_mgr,
+    std::span<const QrkvRowMeta> query_rows = {}) {
+  if (!query_rows.empty()) {
+    if (query_rows.size() != rows.size()) throw std::invalid_argument("QRKV query count mismatch");
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (query_rows[i].slot != rows[i].slot || query_rows[i].pos < 0 ||
+          query_rows[i].pos > rows[i].pos)
+        throw std::invalid_argument("QRKV invalid logical owner or position");
+    }
+  }
   if (!q_in || !k_in || !v_in || !q_out || cfg.n_q_heads <= 0 ||
       cfg.n_kv_heads <= 0 || cfg.head_dim <= 0) {
     throw std::invalid_argument("qrkv_norm_clip_store_host: invalid arguments");
@@ -654,8 +698,8 @@ inline void qrkv_norm_clip_store_host(
 
   for (size_t idx = 0; idx < rows.size(); ++idx) {
     const auto& meta = rows[idx];
-    const float tau =
-        compute_attention_tau(meta.pos, cfg.is_global, cfg.log_scale_floor, cfg.log_scale_alpha);
+    const int32_t pos = query_rows.empty() ? meta.pos : query_rows[idx].pos;
+    const float tau = compute_attention_tau(pos, cfg.is_global, cfg.log_scale_floor, cfg.log_scale_alpha);
 
     // 1. Q heads: RMSNorm + q_clip_w + L2 clip + tau(pos)
     for (int32_t h = 0; h < cfg.n_q_heads; ++h) {
@@ -721,7 +765,7 @@ inline void qrkv_norm_clip_store_host(
             cfg.d_rel,
             cfg.rms_eps,
             cfg.rel_l2_clip,
-            1.0f);
+            tau);
         if (rel_bias_w && rel_bias_out && cfg.rel_extent > 0) {
           float* b_dst = rel_bias_out + idx * rb_stride +
                          static_cast<size_t>(h) * static_cast<size_t>(cfg.rel_extent);

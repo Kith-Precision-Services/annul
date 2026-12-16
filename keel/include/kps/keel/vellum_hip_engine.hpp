@@ -13447,7 +13447,11 @@ class VellumHipEngine final : public VellumHipBackend {
     };
 
     bind(uM * sizeof(int32_t), dst_state ? &dst_state->tokens : nullptr, cursor);
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    bind(2u * uM * sizeof(hip_ops::QrkvRowMeta), dst_state ? &dst_state->row_meta : nullptr, cursor);
+#else
     bind(uM * sizeof(hip_ops::QrkvRowMeta), dst_state ? &dst_state->row_meta : nullptr, cursor);
+#endif
     bind(uM * sizeof(hip_attn::AttentionRowDesc), dst_state ? &dst_state->attn_rows : nullptr, cursor);
     bind(uL * sizeof(int32_t), dst_state ? &dst_state->want_rows : nullptr, cursor);
     bind(kVellumMaxDecodeOwners * sizeof(hip_ops::ShortConvSpanDesc),
@@ -16404,6 +16408,15 @@ class VellumHipEngine final : public VellumHipBackend {
             std::chrono::steady_clock::now() - prof_t_start).count();
       }
     };
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    // Graphs replay across different tree shapes and sequence positions.
+    // Use the same two-plane layout for every non-copy verification tree.
+    const bool split_positions = ss_tree && !prompt_verify && !arch_.is_looped;
+    if (split_positions && !hip_ops::append_query_positions(frame, row_meta)) {
+      err = "SoloSpec query positions do not match tree topology or physical slots";
+      return false;
+    }
+#endif
     if (!synchronize(err)) return false;
     prof_begin();
     if (!upload_slice_h2d(dev_scratch_.tokens, flat_tokens.data(),
@@ -19413,58 +19426,75 @@ class VellumHipEngine final : public VellumHipBackend {
         const bool use_global_tq =
             (!ve.is_swa && hd == 128 && opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16);
         const bool use_global_tq4 = (opts_.global_kv_quant == tq_kv::VellumKvQuantMode::TQ4);
-        if (use_global_tq) {
-          if (use_global_tq4) {
-            VELLUM_GPU_LAUNCH(
-                qrkv_clip_store_paged_tq4_f32,
-                engine_hip_kernels::k_engine_qrkv_clip_store_paged_tq_f32<4>,
-                H, M, 1, 32, 1, 1,
-                static_cast<const hip_ops::QrkvRowMeta*>(dev_scratch_.row_meta.dev_ptr), M,
-                d_q, d_k_conv, d_v_conv, d_r,
-                static_cast<const float*>(dl.q_clip.dev_ptr),
-                static_cast<const float*>(dl.rel_clip.dev_ptr),
-                d_q_norm, d_r_clip,
-                d_pt, pt_stride,
-                static_cast<uint8_t*>(dev_kv_.glob_pool_k.dev_ptr),
-                static_cast<uint8_t*>(dev_kv_.glob_pool_v.dev_ptr),
-                static_cast<uint16_t*>(dev_kv_.glob_scale_k.dev_ptr),
-                static_cast<uint16_t*>(dev_kv_.glob_scale_v.dev_ptr),
-                opts_.kv_page_tokens,
-                H, KV, arch_.d_rel, arch_.rms_eps, arch_.qk_l2_clip, arch_.rel_l2_clip,
-                hip_ops::kInklingLogScaleFloor, hip_ops::kInklingLogScaleAlpha);
+        const auto* storage_rows = static_cast<const hip_ops::QrkvRowMeta*>(dev_scratch_.row_meta.dev_ptr);
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        const bool separate = split_positions && !ve.is_swa;
+#else
+        constexpr bool separate = false;
+#endif
+        // Both variants retain the existing HSACO ABI. Zero query heads
+        // selects KV-only; zero KV heads selects Q/R-only.
+        auto launch_qrkv = [&](const hip_ops::QrkvRowMeta* positions, int32_t q_heads, int32_t kv_heads) {
+          const int32_t groups = std::max(q_heads, kv_heads);
+          if (use_global_tq) {
+            if (use_global_tq4) {
+              VELLUM_GPU_LAUNCH(
+                  qrkv_clip_store_paged_tq4_f32,
+                  engine_hip_kernels::k_engine_qrkv_clip_store_paged_tq_f32<4>,
+                  groups, M, 1, 32, 1, 1,
+                  positions, M,
+                  d_q, d_k_conv, d_v_conv, d_r,
+                  static_cast<const float*>(dl.q_clip.dev_ptr),
+                  static_cast<const float*>(dl.rel_clip.dev_ptr),
+                  d_q_norm, d_r_clip,
+                  d_pt, pt_stride,
+                  static_cast<uint8_t*>(dev_kv_.glob_pool_k.dev_ptr),
+                  static_cast<uint8_t*>(dev_kv_.glob_pool_v.dev_ptr),
+                  static_cast<uint16_t*>(dev_kv_.glob_scale_k.dev_ptr),
+                  static_cast<uint16_t*>(dev_kv_.glob_scale_v.dev_ptr),
+                  opts_.kv_page_tokens,
+                  q_heads, kv_heads, arch_.d_rel, arch_.rms_eps, arch_.qk_l2_clip, arch_.rel_l2_clip,
+                  hip_ops::kInklingLogScaleFloor, hip_ops::kInklingLogScaleAlpha);
+            } else {
+              VELLUM_GPU_LAUNCH(
+                  qrkv_clip_store_paged_tq8_f32,
+                  engine_hip_kernels::k_engine_qrkv_clip_store_paged_tq_f32<8>,
+                  groups, M, 1, 32, 1, 1,
+                  positions, M,
+                  d_q, d_k_conv, d_v_conv, d_r,
+                  static_cast<const float*>(dl.q_clip.dev_ptr),
+                  static_cast<const float*>(dl.rel_clip.dev_ptr),
+                  d_q_norm, d_r_clip,
+                  d_pt, pt_stride,
+                  static_cast<uint8_t*>(dev_kv_.glob_pool_k.dev_ptr),
+                  static_cast<uint8_t*>(dev_kv_.glob_pool_v.dev_ptr),
+                  static_cast<uint16_t*>(dev_kv_.glob_scale_k.dev_ptr),
+                  static_cast<uint16_t*>(dev_kv_.glob_scale_v.dev_ptr),
+                  opts_.kv_page_tokens,
+                  q_heads, kv_heads, arch_.d_rel, arch_.rms_eps, arch_.qk_l2_clip, arch_.rel_l2_clip,
+                  hip_ops::kInklingLogScaleFloor, hip_ops::kInklingLogScaleAlpha);
+            }
           } else {
             VELLUM_GPU_LAUNCH(
-                qrkv_clip_store_paged_tq8_f32,
-                engine_hip_kernels::k_engine_qrkv_clip_store_paged_tq_f32<8>,
-                H, M, 1, 32, 1, 1,
-                static_cast<const hip_ops::QrkvRowMeta*>(dev_scratch_.row_meta.dev_ptr), M,
+                qrkv_clip_store_paged_f32,
+                engine_hip_kernels::k_engine_qrkv_clip_store_paged_f32,
+                groups, M, 1, 32, 1, 1,
+                positions, M,
                 d_q, d_k_conv, d_v_conv, d_r,
                 static_cast<const float*>(dl.q_clip.dev_ptr),
                 static_cast<const float*>(dl.rel_clip.dev_ptr),
                 d_q_norm, d_r_clip,
-                d_pt, pt_stride,
-                static_cast<uint8_t*>(dev_kv_.glob_pool_k.dev_ptr),
-                static_cast<uint8_t*>(dev_kv_.glob_pool_v.dev_ptr),
-                static_cast<uint16_t*>(dev_kv_.glob_scale_k.dev_ptr),
-                static_cast<uint16_t*>(dev_kv_.glob_scale_v.dev_ptr),
-                opts_.kv_page_tokens,
-                H, KV, arch_.d_rel, arch_.rms_eps, arch_.qk_l2_clip, arch_.rel_l2_clip,
+                d_pt, pt_stride, d_pool_k, d_pool_v,
+                opts_.kv_page_tokens, visit_ring,
+                q_heads, kv_heads, hd, arch_.d_rel, arch_.rms_eps, arch_.qk_l2_clip, arch_.rel_l2_clip,
                 hip_ops::kInklingLogScaleFloor, hip_ops::kInklingLogScaleAlpha);
           }
+        };
+        if (separate) {
+          launch_qrkv(storage_rows, 0, KV);
+          launch_qrkv(storage_rows + M, H, 0);
         } else {
-          VELLUM_GPU_LAUNCH(
-              qrkv_clip_store_paged_f32,
-              engine_hip_kernels::k_engine_qrkv_clip_store_paged_f32,
-              H, M, 1, 32, 1, 1,
-              static_cast<const hip_ops::QrkvRowMeta*>(dev_scratch_.row_meta.dev_ptr), M,
-              d_q, d_k_conv, d_v_conv, d_r,
-              static_cast<const float*>(dl.q_clip.dev_ptr),
-              static_cast<const float*>(dl.rel_clip.dev_ptr),
-              d_q_norm, d_r_clip,
-              d_pt, pt_stride, d_pool_k, d_pool_v,
-              opts_.kv_page_tokens, visit_ring,
-              H, KV, hd, arch_.d_rel, arch_.rms_eps, arch_.qk_l2_clip, arch_.rel_l2_clip,
-              hip_ops::kInklingLogScaleFloor, hip_ops::kInklingLogScaleAlpha);
+          launch_qrkv(storage_rows, H, KV);
         }
       }
 
@@ -24610,6 +24640,14 @@ class VellumHipEngine final : public VellumHipBackend {
       row_cursor += p.n_rows;
     }
 
+    const bool verify_tree = !arch_.is_looped && std::any_of(
+        frame.decode.begin(), frame.decode.begin() + frame.decode_owners,
+        [](const auto& d) { return d.is_tree && !d.prompt_reuse; });
+    if (verify_tree && !hip_ops::append_query_positions(frame, row_meta)) {
+      err = "Synthetic SoloSpec positions do not match tree topology or physical slots";
+      return false;
+    }
+    const std::span<const hip_ops::QrkvRowMeta> planes(row_meta);
     std::vector<float> hidden(static_cast<size_t>(M * D), 0.0f);
     for (int32_t m = 0; m < M; ++m) {
       const int32_t tok = flat_tokens[static_cast<size_t>(m)];
@@ -24704,9 +24742,9 @@ class VellumHipEngine final : public VellumHipBackend {
       qrkv_cfg.is_global = !ve.is_swa;
       qrkv_cfg.visit_pool_idx = ve.pool_visit_idx;
       hip_ops::qrkv_norm_clip_store_host(
-          qrkv_cfg, row_meta, q_raw.data(), k_for_kv, v_for_kv, r_in_ptr,
+          qrkv_cfg, planes.first(M), q_raw.data(), k_for_kv, v_for_kv, r_in_ptr,
           nullptr, nullptr, nullptr, nullptr, nullptr,
-          q_normed.data(), r_out_ptr, nullptr, kv_mgr_.get());
+          q_normed.data(), r_out_ptr, nullptr, kv_mgr_.get(), planes.subspan(M));
 
       hip_attn::VellumAttentionConfig attn_cfg{};
       attn_cfg.n_q_heads = H;
