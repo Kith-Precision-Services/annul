@@ -9897,6 +9897,8 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* flash_attn_prefill_gqa3_q32_k64_swa_f16 = nullptr;
   const CatalystKernelInfo* flash_attn_prefill_gqa3_q32_k64_global_f16 = nullptr;
   const CatalystKernelInfo* flash_attn_prefill_gqa3_q32_k64_global_tq4 = nullptr;
+  const CatalystKernelInfo* stage_tq4_heads = nullptr;
+  const CatalystKernelInfo* attend_staged_tq4 = nullptr;
   const CatalystKernelInfo* flash_attn_prefill_gqa3_q32_k64_global_tq8 = nullptr;
   const CatalystKernelInfo* flash_attn_prefill_gqa3_q32_k64_swa_f16rb_f16 = nullptr;
   const CatalystKernelInfo* flash_attn_prefill_gqa3_q32_k64_global_f16rb_f16 = nullptr;
@@ -10325,6 +10327,8 @@ struct CatalystKernelTable {
       ro("engine_hip_kernels", "k_engine_solospec_topk_f32", "E", solospec_topk_f32);
       ro("engine_hip_kernels", "k_engine_solospec_kv_copy_f16", "E", solospec_kv_copy_f16);
       ro("engine_hip_kernels", "k_engine_swa_lease", "E", swa_lease);
+      ro("hip_attn", "k_stage_tq4_heads", "E", stage_tq4_heads);
+      ro("hip_attn", "k_flash_attn_prefill_gqa3_q32_k64_global_tq", "ILi0E", attend_staged_tq4);
       ro("engine_hip_kernels", "k_engine_solospec_kv_copy_tq", "ILi4E", solospec_kv_copy_tq4);
       ro("engine_hip_kernels", "k_engine_solospec_kv_copy_tq", "ILi8E", solospec_kv_copy_tq8);
     }
@@ -20178,9 +20182,34 @@ class VellumHipEngine final : public VellumHipBackend {
             const bool use_k64_f16rb = inline_pf_rel_bias && (rel_f16_ptr != nullptr) && (sp.n_rows > 512);
             if (use_global_tq_attn) {
               if (use_global_tq4_attn) {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+                const auto* kernel = k_.flash_attn_prefill_gqa3_q32_k64_global_tq4;
+                // The ordered QRKV dispatch consumed q_raw. Borrow it for one
+                // owner's current visit only, never for persistent KV.
+                if (k_.stage_tq4_heads && k_.attend_staged_tq4 && !arch_.is_looped &&
+                    H == 48 && KV == 8 && opts_.kv_page_tokens == 64 &&
+                    M_dec == 0 && frame.prefill_owners == 1 && sp.n_rows >= 4096) {
+                  const auto& owner = frame.prefill[0];
+                  const int32_t tokens = owner.first_pos + sp.n_rows;
+                  const size_t plane = static_cast<size_t>(tokens) * kv_dim;
+                  if (tokens <= 65536 && plane * 2 * sizeof(uint16_t) <= dev_scratch_.q_raw.bytes) {
+                    auto* tmp = reinterpret_cast<uint16_t*>(d_q);
+                    VELLUM_GPU_LAUNCH(stage_tq4_heads, hip_attn::k_stage_tq4_heads,
+                        (tokens + 7) / 8, KV, 1, 128, 1, 1,
+                        d_pt + owner.slot * pt_stride, d_pool_k, d_pool_v, d_glob_sc_k, d_glob_sc_v,
+                        tmp, tmp + plane, tokens);
+                    d_pool_k = tmp;
+                    d_pool_v = tmp + plane;
+                    pt_stride = tokens;
+                    kernel = k_.attend_staged_tq4;
+                  }
+                }
+                (void)active_burst_->emit(kernel,
+#else
                 VELLUM_GPU_LAUNCH(
                     flash_attn_prefill_gqa3_q32_k64_global_tq4,
                     hip_attn::k_flash_attn_prefill_gqa3_q32_k64_global_tq<4>,
+#endif
                     KV * pf_gqa_sub, (sp.n_rows + 31) / 32, 1, 384, 1, 1,
                     static_cast<const hip_attn::AttentionRowDesc*>(dev_scratch_.attn_rows.dev_ptr),
                     sp.row_offset, sp.n_rows,

@@ -624,6 +624,13 @@ template __global__ void k_flash_attn_decode_wmma_gqa3_tq<8>(
     int32_t, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
     const float*, const float*, const float*, float*, float*, float*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+#if defined(__gfx1151__)
+template __global__ void k_flash_attn_prefill_gqa3_q32_k64_global_tq<kStagedTq4>(
+    const AttentionRowDesc*, int32_t, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t,
+    int32_t, int32_t, int32_t, bool, const float*, const float*, uint16_t*);
+#endif
 template __global__ void k_flash_attn_prefill_gqa3_q32_k64_global_tq<4>(
     const AttentionRowDesc*, int32_t, int32_t, const float*, const int32_t*, int32_t,
     const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,

@@ -3643,6 +3643,29 @@ __device__ __forceinline__ int32_t gqa3_svt64_u4_swiz(int32_t d, int32_t k_u4) n
 
 // Shared implementation for GQA-3 K64 D-Split Prefill WMMA FlashAttn-2 (3 Q heads x 32 Q rows, K_TILE=64).
 // Parameterized by kGlobal (double-prefetch for DRAM-bound Global) and kF16Inline (pure L1-cached FP16 fdot2 rel_bias).
+// A staged head is already dequantized but still in the TQ basis.
+// Retain the inverse transform in the attention epilogue.
+inline constexpr int32_t kStagedTq4 = 0;
+#if defined(__gfx1151__)
+__global__ void __launch_bounds__(128) k_stage_tq4_heads(
+    const int32_t* pt, const uint16_t* keys, const uint16_t* vals,
+    const uint16_t* sk, const uint16_t* sv, uint4* dst_k, uint4* dst_v, int32_t tokens) {
+  const int t = blockIdx.x * 8 + (threadIdx.x >> 4);
+  if (t >= tokens) return;
+  const int h = blockIdx.y;
+  const int lane = threadIdx.x & 15;
+  const int phys = pt[t >> 6];
+  const size_t dst = (static_cast<size_t>(h) * tokens + t) * 16 + lane;
+  if (phys < 0) {
+    dst_k[dst] = dst_v[dst] = make_uint4(0, 0, 0, 0);
+    return;
+  }
+  const auto src = (static_cast<uint32_t>(phys) * 64u + (t & 63)) * gridDim.y + h;
+  dst_k[dst] = attn_load_kv8_f16<4>(keys, sk, src, lane * 8);
+  dst_v[dst] = attn_load_kv8_f16<4>(vals, sv, src, lane * 8);
+}
+#endif
+
 template <bool kGlobal, bool kF16Inline = false, int32_t kKvBits = 16>
 __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     const AttentionRowDesc* __restrict__ rows,
@@ -3906,6 +3929,12 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
     const int32_t ki0 = (pair >> 4) << 1;
     const int32_t ki1 = ki0 + 1;
     const int32_t c_u4 = pair & 15;
+    if constexpr (kKvBits == kStagedTq4) {
+      const uint32_t base = (kv_h * max_pages_per_slot + kb_cur + ki0) * 128u + c_u4 * 8u;
+      off0 = kb_cur + ki0 < k_limit ? base : 0xffffffffu;
+      off1 = kb_cur + ki1 < k_limit ? base + 128u : 0xffffffffu;
+      return;
+    }
     if (fast_page_64) {
       const int32_t eff_kb = is_global ? kb_cur : (fast_swa_pow2 ? (kb_cur & swa_mask) : (kb_cur % swa_ring_tokens));
       const int32_t phys = page_table[pt_base + static_cast<size_t>(eff_kb >> 6)];
@@ -3942,7 +3971,7 @@ __device__ __forceinline__ void gqa3_q32_k64_dsplit_impl(
   auto load_pf_kv = [&](const uint16_t* pool, const uint16_t* scales, uint32_t o, int32_t elem_c)
       __attribute__((always_inline)) -> uint4 {
     if (o == 0xffffffffu) return make_uint4(0u, 0u, 0u, 0u);
-    if constexpr (kKvBits == 16) {
+    if constexpr (kKvBits == 16 || kKvBits == kStagedTq4) {
       return *reinterpret_cast<const uint4*>(pool + o);
     } else {
       return attn_load_kv8_f16<kKvBits>(pool, scales, o, elem_c);
