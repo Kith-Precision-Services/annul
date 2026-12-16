@@ -822,6 +822,17 @@ void test_synthetic_hsaco_elf_msgpack_and_kernarg_packing() {
 }
 
 void test_mock_kfd_init_aql_mirror_cwsr_and_ext_coherent_fallback() {
+  {
+    MockKfdState limited;
+    KfdRuntimeConfig cfg{};
+    cfg.host_reserve_bytes = UINT64_MAX;
+    cfg.probe_ext_coherent = false;
+    KfdRuntime rt(cfg, limited.make_ops());
+    std::string err;
+    assert(!rt.init(err));
+    assert(err.find("host reserve") != std::string::npos);
+    assert(!limited.queue_created);
+  }
   MockKfdState mock;
   mock.reject_ext_coherent = true;     // Force EXT_COHERENT probe fallback!
   mock.require_2page_doorbell = true;  // Force 4096 EINVAL -> 8192 doorbell mmap fallback!

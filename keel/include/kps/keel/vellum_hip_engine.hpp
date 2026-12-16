@@ -14529,6 +14529,16 @@ class VellumHipEngine final : public VellumHipBackend {
     if (hsaco_path.empty()) return false;
 
     catalyst::KfdRuntimeConfig kcfg{};
+    if (const char* reserve = std::getenv("ANNUL_AQL_RESERVE_MIB")) {
+      char* end = nullptr;
+      const auto mib = std::strtoull(reserve, &end, 10);
+      if (end == reserve || *end || !mib || mib > (UINT64_MAX >> 20) ||
+          std::string_view(reserve).find_first_not_of("0123456789") != std::string_view::npos) {
+        err = "ANNUL_AQL_RESERVE_MIB must be a positive MiB count";
+        return false;
+      }
+      kcfg.host_reserve_bytes = mib << 20;
+    }
     kcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
     kcfg.max_wait_total_ms = select_catalyst_wait_timeout_ms(
         arch_.is_looped,
@@ -14546,7 +14556,9 @@ class VellumHipEngine final : public VellumHipBackend {
       kfd_rt_->shutdown();
     }
     kfd_rt_ = std::make_unique<catalyst::KfdRuntime>(kcfg);
-    if (!kfd_rt_->init(err)) {
+    // Check a real queue completion before the first model allocation.
+    if (!kfd_rt_->init(err) ||
+        (kcfg.host_reserve_bytes && !kfd_rt_->synchronize(err, true))) {
       kfd_rt_.reset();
       return false;
     }
