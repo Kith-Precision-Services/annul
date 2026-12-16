@@ -530,6 +530,31 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "500") == 10000U);
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "99999999") == 3600000U);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(0) == 2048);
+  {
+    kps::keel::VellumArchConfig a{};
+    a.is_looped = false;
+    a.hidden = 4608;
+    a.n_q_heads = 48;
+    a.head_dim = 128;
+    a.n_kv_heads = 8;
+    a.swa_window = 1024;
+    a.swa_ring = 3072;
+    kps::keel::VellumHipInitOptions opts{};
+    opts.max_slots = 4;
+    opts.kv_page_tokens = 64;
+    for (int rows : {6144, 8192}) {
+      opts.ink_prefill_rows = rows;
+      assert(VellumHipEngine::inkwell_lease_rows(a, opts) == rows);
+    }
+    opts.max_slots = 5;
+    assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+    opts.max_slots = 4;
+    a.is_looped = true;
+    assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+    a.is_looped = false;
+    a.swa_ring = 2048;
+    assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+  }
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(32905, 4096) == 4096);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(65536, 8192) == 4096);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(65537, 4096) == 2048);

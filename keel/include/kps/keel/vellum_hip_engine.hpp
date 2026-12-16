@@ -11278,19 +11278,27 @@ class VellumHipEngine final : public VellumHipBackend {
     return kInkwellSubframeMaxRows;
   }
 
+  static constexpr int32_t inkwell_lease_rows(const VellumArchConfig& a,
+                                               const VellumHipInitOptions& opts) noexcept {
+    if (!a.is_looped && a.hidden == 4608 && a.n_q_heads == 48 &&
+        a.head_dim == 128 && a.n_kv_heads == 8 && a.swa_window == 1024 &&
+        a.swa_ring == 3072 && opts.kv_page_tokens == 64 && opts.max_slots >= 1 && opts.max_slots <= 4 &&
+        (opts.ink_prefill_rows == kInkwellWideRows || opts.ink_prefill_rows == kVellumMaxPurePrefillRows))
+      return opts.ink_prefill_rows;
+    return 0;
+  }
+
   int32_t solo_prefill_workspace_rows() const noexcept override {
 #if defined(ANNUL_HAS_CATALYST_AQL)
-    if (!arch_.is_looped && arch_.hidden == 4608 && arch_.n_q_heads == 48 &&
-        arch_.head_dim == 128 && arch_.n_kv_heads == 8 && arch_.swa_window == 1024 &&
-        arch_.swa_ring == 3072 && opts_.kv_page_tokens == 64 && opts_.max_slots <= 4 &&
-        opts_.ink_prefill_rows == kInkwellWideRows && k_.swa_lease)
-      return kInkwellWideRows;
+    if (k_.swa_lease) return inkwell_lease_rows(arch_, opts_);
 #endif
     return 0;
   }
 
   int32_t inkwell_prefill_limit(int32_t end_pos, bool solo) const noexcept {
-    if (solo && end_pos <= 65536 && solo_prefill_workspace_rows()) return kInkwellWideRows;
+    if (solo && end_pos <= 65536) {
+      if (const auto rows = solo_prefill_workspace_rows()) return rows;
+    }
     const int32_t safe = std::min(opts_.ink_prefill_rows, arch_.swa_ring - arch_.swa_window);
 #if defined(ANNUL_HAS_CATALYST_AQL)
     if (solo && end_pos <= 65536 && opts_.max_slots <= 2 && arch_.hidden == 4608 &&
@@ -16087,7 +16095,7 @@ class VellumHipEngine final : public VellumHipBackend {
       VellumForwardOutput& out,
       std::string& err,
       int32_t max_subframe_rows = kInkwellSubframeMaxRows) {
-    const int32_t row_cap = std::clamp(max_subframe_rows, 1, kInkwellWideRows);
+    const int32_t row_cap = std::clamp(max_subframe_rows, 1, kVellumMaxPurePrefillRows);
     out.gpu_ms = 0.0;
     out.graph_replayed = false;
     int32_t owner_idx = 0;
@@ -18699,26 +18707,27 @@ class VellumHipEngine final : public VellumHipBackend {
           ve.is_swa ? dev_kv_.swa_pool_v.dev_ptr : dev_kv_.glob_pool_v.dev_ptr);
       int32_t visit_ring = ve.is_swa ? arch_.swa_ring : 0;
 #if defined(ANNUL_HAS_CATALYST_AQL)
+      const int lease_rows = solo_prefill_workspace_rows();
+      const int lease_capacity = lease_rows + arch_.swa_window;
       const bool lease = ve.is_swa && M_dec == 0 && frame.prefill_owners == 1 &&
-                         M > arch_.swa_ring - arch_.swa_window && solo_prefill_workspace_rows() >= M;
+                         M > arch_.swa_ring - arch_.swa_window && lease_rows >= M;
       const auto* resident_pt = d_pt;
       auto transfer_window = [&](bool publish) {
         const auto& owner = frame.prefill[0];
-        const int capacity = kInkwellWideRows + arch_.swa_window;
         const int count = publish ? std::min(M, arch_.swa_ring)
                                   : std::min(owner.first_pos, arch_.swa_window);
         const int first = owner.first_pos + (publish ? M : 0) - count;
         VELLUM_GPU_LAUNCH(
             swa_lease, engine_hip_kernels::k_engine_swa_lease,
-            capacity, 1, 1, 128, 1, 1,
+            lease_capacity, 1, 1, 128, 1, 1,
             resident_pt + owner.slot * swa_pages_each,
             dev_kv_.swa_pool_k.dev_ptr, dev_kv_.swa_pool_v.dev_ptr,
             dev_kv_.lease_k.dev_ptr, dev_kv_.lease_v.dev_ptr,
-            first, count, arch_.swa_ring, capacity, opts_.kv_page_tokens, static_cast<int32_t>(publish));
+            first, count, arch_.swa_ring, lease_capacity, opts_.kv_page_tokens, static_cast<int32_t>(publish));
       };
       if (lease) {
         transfer_window(false);
-        visit_ring = kInkwellWideRows + arch_.swa_window;
+        visit_ring = lease_capacity;
         d_pt = static_cast<const int32_t*>(dev_kv_.lease_pt.dev_ptr);
         pt_stride = 0;  // Only one owner; the linear scratch table has no slot dimension.
         d_pool_k = static_cast<uint16_t*>(dev_kv_.lease_k.dev_ptr);
