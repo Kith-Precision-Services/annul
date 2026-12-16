@@ -1925,6 +1925,12 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
 
     const bool do_m0 = (wm < cnt);
     const bool do_m1 = (wm + 16 < cnt);
+    uint4 pf_sub0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 pf_sub1 = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t pf_d = 0u;
+#if defined(__gfx1151__)
+#pragma unroll 4
+#endif
     for (int32_t k0 = 0; k0 < D; k0 += 32) {
       const int32_t ib = (k0 >> 5) & 7;
       if (ib == 0 && w_valid) {
@@ -1957,13 +1963,11 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
       if (has_next && x_ptr) {
         pf_x = *reinterpret_cast<const uint4*>(x_ptr + next_k0 + x_c);
       }
-      const bool prefetch_sub = has_next && ((ib & 3) == 3);
-      uint4 pf_sub0 = make_uint4(0u, 0u, 0u, 0u);
-      uint4 pf_sub1 = make_uint4(0u, 0u, 0u, 0u);
-      uint32_t pf_d = 0u;
-      if (prefetch_sub) {
-        const int32_t nb_next = next_k0 >> 8;
-        const int32_t ib_next = (next_k0 >> 5) & 7;
+      // Fetch the next four subblocks while the current four are consumed.
+      // Publish only after the last reader has crossed the WG barrier.
+      if ((ib & 3) == 0 && k0 + 128 < D) {
+        const int32_t nb_next = (k0 + 128) >> 8;
+        const int32_t ib_next = ib ^ 4;
         if (gr_sub0 < logical_inter) {
           const size_t rb = static_cast<size_t>(gr_sub0) * static_cast<size_t>(nb) + static_cast<size_t>(nb_next);
           pf_sub0 = sub_slab[rb * 8u + static_cast<size_t>(ib_next + sub_ib)];
@@ -2012,7 +2016,7 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
         }
       }
 
-      if (prefetch_sub) {
+      if (has_next && (ib & 3) == 3) {
         u_lds.b64.s_sub[sub_r0][sub_swz0] = pf_sub0;
         u_lds.b64.s_sub[sub_r0 + 64][sub_swz1] = pf_sub1;
         if (ib == 7 && tid < 128) {
@@ -2108,6 +2112,11 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
 
   const bool do_m0 = (wm < cnt);
   const bool do_m1 = (wm + 16 < cnt);
+  uint4 pf_sub = make_uint4(0u, 0u, 0u, 0u);
+  uint32_t pf_d = 0u;
+#if defined(__gfx1151__)
+#pragma unroll 4
+#endif
   for (int32_t k0 = 0; k0 < D; k0 += 32) {
     const int32_t ib = (k0 >> 5) & 7;
     if (ib == 0 && w_valid) {
@@ -2134,12 +2143,11 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
       if (x_ptr0) pf_x0 = *reinterpret_cast<const uint4*>(x_ptr0 + next_k0 + x_c);
       if (x_ptr1) pf_x1 = *reinterpret_cast<const uint4*>(x_ptr1 + next_k0 + x_c);
     }
-    const bool prefetch_sub = has_next && ((ib & 3) == 3);
-    uint4 pf_sub = make_uint4(0u, 0u, 0u, 0u);
-    uint32_t pf_d = 0u;
-    if (prefetch_sub) {
-      const int32_t nb_next = next_k0 >> 8;
-      const int32_t ib_next = (next_k0 >> 5) & 7;
+    // Fetch the next four subblocks while the current four are consumed.
+    // Publish only after the last reader has crossed the WG barrier.
+    if ((ib & 3) == 0 && k0 + 128 < D) {
+      const int32_t nb_next = (k0 + 128) >> 8;
+      const int32_t ib_next = ib ^ 4;
       if (gr_sub < logical_inter) {
         const size_t rb = static_cast<size_t>(gr_sub) * static_cast<size_t>(nb) + static_cast<size_t>(nb_next);
         pf_sub = sub_slab[rb * 8u + static_cast<size_t>(ib_next + sub_ib)];
@@ -2184,7 +2192,7 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma128_b
       }
     }
 
-    if (prefetch_sub) {
+    if (has_next && (ib & 3) == 3) {
       u_lds.b128.s_sub[sub_r][sub_ib] = pf_sub;
       if (ib == 7 && tid < 64) {
         u_lds.b128.s_d[tid] = pf_d;
