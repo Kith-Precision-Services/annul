@@ -102,6 +102,9 @@
 #include <vector>
 
 namespace kps::keel {
+// Static ShortConv has no dynamic-weight head dimension. Reserve this
+// value for matching the fused MoE residual while retaining the device ABI.
+inline constexpr int32_t kInkwellFusedResidual = -1;
 
 // Lightweight descriptor for loading an in-memory synthetic Vellum model
 // (used by host ASan+UBSan tests and full-stack loopback verification).
@@ -5733,9 +5736,14 @@ __global__ void __launch_bounds__(256) k_engine_shortconv4_solospec_f32(
     }
     const float conv = w0 * eng_bf16_to_f32(t0) + w1 * eng_bf16_to_f32(t1) +
                        w2 * eng_bf16_to_f32(t2) + w3 * xc;
-    const float val = (conv + xc) * inv_norm;
-    if (add_to_out) y_out[row_off] += val;
-    else y_out[row_off] = val;
+    // The vector MoE epilogue fuses normalization into the residual add.
+    if (add_to_out && !dyn_w && head_dim == kInkwellFusedResidual) {
+      y_out[row_off] = fmaf(conv + xc, inv_norm, y_out[row_off]);
+    } else {
+      const float val = (conv + xc) * inv_norm;
+      if (add_to_out) y_out[row_off] += val;
+      else y_out[row_off] = val;
+    }
 
     if (hist_trace) {
       const size_t tr_base =
@@ -22776,8 +22784,9 @@ class VellumHipEngine final : public VellumHipBackend {
       }
       prof_end(PB_MOE_W2);
       prof_begin();
-      if (!ss_active && !arch_.is_looped && !dec_spans.empty() && pf_spans.empty() && max_dec_rows <= 4 &&
-          !use_moe_bf16 && (D & 3) == 0 && arch_.top_k == 8) {
+      const bool vector_moe_residual = !arch_.is_looped && !dec_spans.empty() &&
+          pf_spans.empty() && max_dec_rows <= 4 && !use_moe_bf16 && (D & 3) == 0 && arch_.top_k == 8;
+      if (!ss_active && vector_moe_residual) {
         VELLUM_GPU_LAUNCH(
             moe_red_sconv_dec_v4_f32,
             engine_hip_kernels::k_engine_moe_reduce_sconv_decode_v4_f32,
@@ -22895,8 +22904,10 @@ class VellumHipEngine final : public VellumHipBackend {
         }
 
         // Post-FFN ShortConv4 fused directly into residual d_hidden (eliminates d_post_conv roundtrip!).
+        const bool match_moe_residual = ink_b4_vec && vector_moe_residual;
         launch_sconv_hip(
-            d_moe_out, d_hidden, static_cast<const float*>(dl.post_ffn_conv.dev_ptr), nullptr, 0,
+            d_moe_out, d_hidden, static_cast<const float*>(dl.post_ffn_conv.dev_ptr), nullptr,
+            match_moe_residual ? kInkwellFusedResidual : 0,
             dev_kv_.sconv_pf_live, dev_kv_.sconv_pf_trace, ve.visit_idx, D, /*add_to_out=*/true,
             /*concurrent_decode=*/false, &dev_kv_.sconv_pf_tail);
       }
