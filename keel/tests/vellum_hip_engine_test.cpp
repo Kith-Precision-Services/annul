@@ -600,12 +600,12 @@ void test_inkwell_wave10_unified_memory_and_gates() {
 // Opt-in on an isolated test seat only. Identical prefixes, identical
 // logical paths, opposite sibling order. Both compact the grandchild;
 // only slot 1 also moves the chosen sibling.
-int check_tree_parity(const char* model, const char* hsaco, const char* ids) {
+int check_tree_parity(const char* model, const char* hsaco, const char* ids, int fixed_steps) {
   std::ifstream input(ids);
   std::vector<int32_t> prefix;
   int32_t token;
   while (input >> token) {
-    if (prefix.size() == 32768 || token < 0) return 2;
+    if (prefix.size() >= 65536u - 132 || token < 0) return 2;
     prefix.push_back(token);
   }
   if (!input.eof() || prefix.empty()) return 2;
@@ -634,6 +634,78 @@ int check_tree_parity(const char* model, const char* hsaco, const char* ids) {
     return scores;
   };
   const int n = static_cast<int>(prefix.size());
+  if (fixed_steps) {
+    // Mirror the cacheable chat boundary: prefill to n-1 and seal before
+    // forwarding the last input token. Only slot 1 receives speculative rows.
+    const int limit = eng.arch().vocab_unpadded;
+    auto winner = [&](const auto& scores) {
+      return int(std::max_element(scores.begin(), scores.begin() + limit) - scores.begin());
+    };
+    auto delta = [&](const auto& a, const auto& b) {
+      float diff = 0;
+      for (int j = 0; j < limit; ++j) {
+        if (!std::isfinite(a[j]) || !std::isfinite(b[j])) throw std::runtime_error("nonfinite score");
+        diff = std::max(diff, std::abs(a[j] - b[j]));
+      }
+      return diff;
+    };
+    std::vector<float> initial;
+    for (int s = 0; s < 2; ++s) {
+      VellumMixedFrame f{};
+      f.prefill_owners = 1;
+      for (int p = 0; p < n - 1; p += 1024) {
+        const int m = std::min(1024, n - 1 - p);
+        f.prefill[0] = {s, p, m, std::span<const int32_t>(prefix).subspan(p, m), false};
+        run(f);
+      }
+      check(eng.save_seal_checkpoint(s, n - 1, err));
+      f.prefill[0] = {s, n - 1, 1, std::span<const int32_t>(prefix).last(1), true};
+      auto scores = run(f);
+      if (s && delta(initial, scores) != 0) throw std::runtime_error("prefix control mismatch");
+      initial = std::move(scores);
+    }
+    int32_t pending = winner(initial);
+    bool matches = true;
+    for (int step = 0; step < fixed_steps; ++step) {
+      const int pos = n + step;
+      const std::array<int32_t, 4> tokens{pending, 29, 43, 55};
+      auto score = [&](int slot, int width, bool tree) {
+        if (eng.slot_state(slot).seq_len != pos) throw std::runtime_error("prefix length drift");
+        const bool probe = width > 1 || tree;
+        if (probe) check(eng.snapshot_slot(slot, err));
+        VellumMixedFrame f{};
+        f.decode_owners = 1;
+        auto& d = f.decode[0];
+        d = VellumDecodeSpan{slot, pos, width, std::span<const int32_t>(tokens).first(width), probe};
+        if (tree) {
+          d.is_tree = true;
+          d.tree_parent = {-1, 0, 0, 2};
+          d.tree_pos = {pos, pos + 1, pos + 1, pos + 2};
+          d.tree_ancestry = {1, 3, 5, 13};
+        }
+        auto logits = run(f);
+        if (probe) check(eng.commit_slot(slot, 0, err));
+        return logits;
+      };
+      auto ar = score(0, 1, false);
+      const int expected = winner(ar);
+      auto report = [&](const char* name, const auto& scores) {
+        const auto diff = delta(ar, scores);
+        const int got = winner(scores);
+        std::printf("step=%d pos=%d path=%s target=%d got=%d max_diff=%.9g margin=%.9g\n",
+                    step, pos, name, expected, got, diff, ar[expected] - ar[got]);
+        matches &= got == expected;
+        return diff;
+      };
+      report("tree1", score(1, 1, true));
+      report("chain4", score(1, 4, false));
+      report("tree4", score(1, 4, true));
+      if (report("rollback", score(1, 1, false)) != 0)
+        throw std::runtime_error("rejected proposal changed ordinary decode");
+      pending = expected;
+    }
+    return matches ? 0 : 1;
+  }
   for (int p = 0; p < n; p += 1024) {
     VellumMixedFrame f{};
     f.prefill_owners = 2;
@@ -692,9 +764,11 @@ int check_tree_parity(const char* model, const char* hsaco, const char* ids) {
 
 int main(int argc, char** argv) {
 #if defined(ANNUL_HAS_CATALYST_AQL)
-  if (argc == 5 && std::string_view(argv[1]) == "--tree-parity") {
+  if (argc == 5 && (std::string_view(argv[1]) == "--tree-parity" ||
+                    std::string_view(argv[1]) == "--fixed-history")) {
     if (!std::getenv("ANNUL_AQL_RESERVE_MIB")) return 2;
-    try { return check_tree_parity(argv[2], argv[3], argv[4]); }
+    try { return check_tree_parity(argv[2], argv[3], argv[4],
+                                  std::string_view(argv[1]) == "--fixed-history" ? 96 : 0); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
   }
 #else
