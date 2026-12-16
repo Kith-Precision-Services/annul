@@ -2837,6 +2837,11 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
       const bf16_vec16_t fb1 = hip_gemm_moe::hip_kernels::ld_bf16_frag16_swiz32(u_lds.b128.sW, wn + 16 + row_in_16, ks);
 #pragma unroll
       for (int32_t im = 0; im < 4; ++im) {
+#if defined(__gfx1151__)
+        // No row of this fragment is live. Skip the matrix work only;
+        // the wave still participates in tile loading and WG barriers.
+        if (wm + im * 16 >= cnt) continue;
+#endif
         const bf16_vec16_t fa = hip_gemm_moe::hip_kernels::ld_bf16_frag16_swiz32(u_lds.b128.sX, wm + im * 16 + row_in_16, ks);
         acc[im][0] = hip_gemm_moe::hip_kernels::wmma_bf16_16x16x16(fa, fb0, acc[im][0]);
         acc[im][1] = hip_gemm_moe::hip_kernels::wmma_bf16_16x16x16(fa, fb1, acc[im][1]);
