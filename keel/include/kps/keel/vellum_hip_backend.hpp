@@ -326,7 +326,7 @@ struct VellumDecodeSpan {
   bool prompt_reuse = false;
 
   [[nodiscard]] constexpr bool linear_prompt_chain() const noexcept {
-    if (!prompt_reuse || !is_tree || !speculative_verify || n_rows < 2 ||
+    if (!prompt_reuse || !is_tree || !speculative_verify || n_rows < 1 ||
         n_rows > kVellumMaxDecodeRowsPerOwner) return false;
     for (int32_t i = 0; i < n_rows; ++i) {
       if (tree_parent[i] != i - 1 || int64_t(tree_pos[i]) != int64_t(first_pos) + i ||
@@ -386,7 +386,7 @@ struct VellumMixedFrame {
     if (decode_owners == 0 && prefill_owners == 0) return false;
 
     uint64_t used_slot_mask = 0;
-    int32_t uniform_decode_rows = 0;
+    bool any_proposal = false;
     for (int32_t i = 0; i < decode_owners; ++i) {
       const auto& d = decode[static_cast<size_t>(i)];
       if (d.slot < 0 || d.slot >= max_slots) return false;
@@ -398,14 +398,15 @@ struct VellumMixedFrame {
       }
       if (d.tokens.size() != static_cast<size_t>(d.n_rows)) return false;
       if (d.prompt_reuse != decode[0].prompt_reuse) return false;
-      if (d.prompt_reuse && (decode_owners > 2 || !d.linear_prompt_chain() ||
-                             (decode_owners == 2 && prefill_owners != 0))) return false;
-      if (i == 0) {
-        uniform_decode_rows = d.n_rows;
-      } else if (d.n_rows != uniform_decode_rows) {
+      if (d.prompt_reuse) {
+        if (decode_owners > 4 || !d.linear_prompt_chain() ||
+            (decode_owners > 1 && prefill_owners != 0)) return false;
+        any_proposal |= d.n_rows > 1;
+      } else if (d.n_rows != decode[0].n_rows) {
         return false;
       }
     }
+    if (decode_owners && decode[0].prompt_reuse && !any_proposal) return false;
 
     const bool pure_prefill = (decode_owners == 0);
     int32_t prefill_total = 0;

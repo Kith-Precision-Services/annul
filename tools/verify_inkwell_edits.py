@@ -9,6 +9,8 @@ import time
 import urllib.request
 import uuid
 
+_output_lock = threading.Lock()
+
 SOURCE = '''def normalize_rows(rows):
     result = []
     for row in rows:
@@ -85,16 +87,17 @@ def conversation(base, model, reuse, lane, count_lanes, barrier=None):
         text = choice["message"]["content"] or ""
         tokens = response["usage"]["prompt_tokens"]
         t = response["timings"]
-        print(json.dumps(dict(conversation=lane, turn=i, prompt_tokens=tokens, wall_s=elapsed, timings=t,
-                              raw_sha256=hashlib.sha256(text.encode()).hexdigest(),
-                              finish=choice["finish_reason"])), flush=True)
+        record = dict(conversation=lane, turn=i, prompt_tokens=tokens, wall_s=elapsed, timings=t,
+                      raw_sha256=hashlib.sha256(text.encode()).hexdigest(), finish=choice["finish_reason"])
+        with _output_lock:
+            print(json.dumps(record), flush=True)
         if choice["finish_reason"] != "stop" or text.strip() != expected:
             raise RuntimeError("incorrect or unfinished edit")
         if not i and (tokens < 32000 or tokens > 34000 or t["cache_n"]):
             raise RuntimeError("not a cold 32K start")
         if i and (tokens <= previous or t["cache_n"] < previous - 1):
             raise RuntimeError("follow-up lost prompt prefix")
-        # Reuse proposals are solo-only; overlapping decoders may never run solo.
+        # Older controls may not propose while requests overlap.
         if reuse and (barrier is None or t["reuse_proposed"]) and not 0 < t["reuse_accepted"] <= t["reuse_proposed"]:
             raise RuntimeError("prompt verification did not advance")
         if not reuse and t.get("reuse_proposed", 0):
@@ -125,7 +128,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--interleave", type=int, choices=(1, 2, 4), default=1,
                         help="rotate independent conversations between turns (not simultaneous)")
-    mode.add_argument("--parallel", type=int, choices=(2, 4), default=1,
+    mode.add_argument("--parallel", type=int, choices=(2, 3, 4), default=1,
                       help="start independent conversations simultaneously on every turn")
     args = parser.parse_args()
     verify(args.base.rstrip("/"), args.model, args.reuse, args.interleave, args.parallel)

@@ -933,6 +933,21 @@ void test_ink_prompt_reuse() {
     pair.decode[1].prompt_reuse = true;
     pair.decode[1].tree_parent[3] = 1;
     assert(!pair.validate(2));
+    pair.decode[1].n_rows = 1;
+    pair.decode[1].tokens = std::span<const int32_t>(tokens).first(1);
+    assert(pair.validate(2));
+    pair.decode[1].tree_ancestry[0] = 0;
+    assert(!pair.validate(2));
+    pair.decode[1].tree_ancestry[0] = 1;
+    for (int i = 2; i < 4; ++i) {
+      pair.decode[i] = span;
+      pair.decode[i].slot = i;
+      pair.decode_owners = i + 1;
+      assert(pair.validate(4));
+    }
+    pair.decode_owners = 1;
+    pair.decode[0] = pair.decode[1];
+    assert(!pair.validate(4));
   }
   span.tree_parent[3] = 1;
   assert(!f.validate(1));

@@ -2415,24 +2415,30 @@ class VellumServer {
         // Attempt batched multi-owner speculative proposals (SoloSpec or DSpark).
         int32_t uniform_n_draft = 0;
         bool step_used_solospec = false;
-        const bool pair = K == 2 && active_count == K && !cfg_.enable_solospec &&
-                          backend_.solo_prefill_workspace_rows() > 0;
-        if ((K == 1 || pair) && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
-          // Only the width is shared. Every token, index, tree and decision
-          // belongs to its original slot. A miss falls back to ordinary decode.
-          int width = kps::keel::kVellumMaxDecodeRowsPerOwner - 1;
-          for (int i = 0; i < K && width > 0; ++i) {
+        const bool group = K >= 2 && K <= 4 && active_count == K && !cfg_.enable_solospec &&
+                           backend_.solo_prefill_workspace_rows() > 0;
+        if ((K == 1 || group) && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
+          // A miss contributes just its own pending token. The maximum
+          // controls snapshot admission, never another owner's span.
+          int width = 0;
+          for (int i = 0; i < K; ++i) {
             auto& s = *decode_slots[i];
-            const int room = std::min({width, cfg_.max_ctx_per_slot - s.kv_len - 1,
-                                        s.max_new_tokens - s.generated_tokens - 1});
-            width = s.sampler->reasoning_fsm().forced_token() ? 0 : s.task->prompt_index.propose(
+            const int room = std::min(cfg_.max_ctx_per_slot - s.kv_len - 1,
+                                      s.max_new_tokens - s.generated_tokens - 1);
+            const int offered = s.sampler->reasoning_fsm().forced_token() ? 0 : s.task->prompt_index.propose(
                 s.task->prompt_tokens, s.history, room, s.step_tree);
-          }
-          for (int i = 0; i < K && width > 0; ++i) {
-            auto& plan = decode_slots[i]->step_tree;
-            if (plan.n_nodes != width + 1) {
-              plan.n_nodes = width + 1;
-              if (!plan.rebuild_metadata() || !plan.validate()) width = 0;
+            width = std::max(width, offered);
+            if (!offered && group) {
+              auto& plan = s.step_tree;
+              plan = {};
+              plan.n_nodes = 1;
+              plan.base_pos = s.kv_len;
+              plan.token_ids[0] = s.pending_input_token;
+              plan.parent_idx[0] = -1;
+              if (!plan.rebuild_metadata() || !plan.validate()) {
+                width = 0;
+                break;
+              }
             }
           }
           if (width > 0) {
@@ -2789,6 +2795,7 @@ class VellumServer {
           s.span_tokens.clear();
           if (step_used_solospec && uniform_n_draft > 0) {
             const int32_t n_nodes = s.step_tree.n_nodes;
+            if (reuse_step) s.step_n_draft = n_nodes - 1;
             s.span_tokens.reserve(static_cast<std::size_t>(n_nodes));
             for (int32_t u = 0; u < n_nodes; ++u) {
               s.span_tokens.push_back(s.step_tree.token_ids[static_cast<std::size_t>(u)]);
@@ -3165,7 +3172,7 @@ class VellumServer {
             step_acc_total += n_accepted;
           }
 
-          if (reuse_step) {
+          if (reuse_step && s.step_n_draft > 0) {
             s.task->reuse_proposed += s.step_n_draft;
             s.task->reuse_accepted += n_accepted;
             s.task->prompt_index.settle(n_accepted, s.step_n_draft, s.generated_tokens);
