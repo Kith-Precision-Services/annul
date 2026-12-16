@@ -7329,7 +7329,7 @@ __device__ __forceinline__ float eng_f16_bits_to_f32(uint16_t h) noexcept {
 // 4-byte-aligned coalesced Wave32 Q8_0 row dot-product (17 uint32 loads per 2-block pair + __shfl,
 // 2x K-unrolled for LPDDR5X latency hiding, zero ushort loads, zero redundant scale loads).
 // Requires (K & 63) == 0 so nblk is even and every row/pair starts on a 4-byte boundary.
-template <int32_t kMaxM>
+template <int32_t kMaxM, bool match_decode = false>
 __device__ __forceinline__ void eng_q8_0_row_dot_vec32(
     const uint8_t* __restrict__ w_row,
     const float* __restrict__ X,
@@ -7363,9 +7363,17 @@ __device__ __forceinline__ void eng_q8_0_row_dot_vec32(
       const float q1 = static_cast<float>(static_cast<int8_t>((q4p >> 8u) & 0xffu));
       const float q2 = static_cast<float>(static_cast<int8_t>((q4p >> 16u) & 0xffu));
       const float q3 = static_cast<float>(static_cast<int8_t>(q4p >> 24u));
-      if constexpr (kMaxM == 1) {
-        const float4 xv = *reinterpret_cast<const float4*>(X + col);
-        acc[0] = fmaf(d, fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w))), acc[0]);
+      if constexpr (kMaxM == 1 || match_decode) {
+        // Keep the single-row rounding order for verifier projections.
+        // The four rows still share the weight load and unpack.
+#pragma unroll
+        for (int32_t m = 0; m < kMaxM; ++m) {
+          if (kMaxM == 1 || m < M) {
+            const float4 xv = *reinterpret_cast<const float4*>(
+                X + static_cast<size_t>(m) * static_cast<size_t>(K) + col);
+            acc[m] = fmaf(d, fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w))), acc[m]);
+          }
+        }
       } else {
         const float w0 = d * q0;
         const float w1 = d * q1;
@@ -7537,7 +7545,7 @@ __global__ void __launch_bounds__(128) k_engine_q8_0_gemv_vec32_fused6(
   float* y_dst = slabs.y[si];
 
   float acc[kMaxM];
-  eng_q8_0_row_dot_vec32<kMaxM>(w_row, X, M, K, nblk, lane, acc);
+  eng_q8_0_row_dot_vec32<kMaxM, kMaxM == 4>(w_row, X, M, K, nblk, lane, acc);
 
 #pragma unroll
   for (int32_t m = 0; m < kMaxM; ++m) {
@@ -7571,7 +7579,7 @@ __global__ void __launch_bounds__(128) k_engine_unembed_softcap_q8_0_vec32(
   const uint8_t* w_row = w_out_q8 + static_cast<size_t>(v) * row_bytes;
 
   float acc[kMaxM];
-  eng_q8_0_row_dot_vec32<kMaxM>(w_row, h_norm, n_logit_rows, hidden, nblk, lane, acc);
+  eng_q8_0_row_dot_vec32<kMaxM, kMaxM == 4>(w_row, h_norm, n_logit_rows, hidden, nblk, lane, acc);
 
   const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
 #pragma unroll
