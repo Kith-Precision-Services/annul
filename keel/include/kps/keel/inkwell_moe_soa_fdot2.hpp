@@ -1803,18 +1803,20 @@ __global__ void __launch_bounds__(256, 2) k_inkwell_moe_w13_iq2xxs_soa_wmma64_bf
 struct PackedIq2 {
   uint2 grid[256];
   uint2 signs[128];
-  __device__ void init(int t) {
-    const uint64_t g = hip_gemm_moe::hip_kernels::kDevIq2XxsGrid[t];
-    const uint64_t indices = (g >> 4) & 0x0303030303030303ull;
-    grid[t] = make_uint2(uint32_t(indices), uint32_t(indices >> 32));
-    if (t < 128) {
-      const unsigned s = hip_gemm_moe::hip_kernels::dev_iq2xs_sign8(t);
-      auto spread = [](unsigned bits) { return ((bits * 0x204081u) & 0x01010101u) << 2; };
-      signs[t] = make_uint2(spread(s & 15), spread(s >> 4));
-    }
+  static __device__ __forceinline__ uint2 indices(uint64_t g) {
+    const uint64_t v = (g >> 4) & 0x0303030303030303ull;
+    return make_uint2(uint32_t(v), uint32_t(v >> 32));
   }
-  __device__ __forceinline__ void unpack(uint2 q, float d, int l, uint16_t* dst) const {
-    const float scale = d * (0.5f + float(q.y >> 28)) * 0.25f;
+  static __device__ __forceinline__ uint2 sign_bank(unsigned s) {
+    auto spread = [](unsigned bits) { return ((bits * 0x204081u) & 0x01010101u) << 2; };
+    return make_uint2(spread(s & 15), spread(s >> 4));
+  }
+  __device__ void init(int t) {
+    grid[t] = indices(hip_gemm_moe::hip_kernels::kDevIq2XxsGrid[t]);
+    if (t < 128) signs[t] = sign_bank(hip_gemm_moe::hip_kernels::dev_iq2xs_sign8(t));
+  }
+  template<class Grid, class Signs>
+  static __device__ __forceinline__ void emit(float scale, Grid at, Signs sign, uint16_t* dst) {
     const unsigned a = hip_gemm_moe::hip_kernels::dev_pack_bf16_pair_pos_sign(
         scale * 8.f, scale * 25.f, 0u);
     const unsigned b = (__float_as_uint(scale * 43.f) + 0x8000u) >> 16;
@@ -1828,12 +1830,26 @@ struct PackedIq2 {
     };
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-      const uint2 g = grid[(q.x >> (8 * (l + i))) & 255u];
-      const uint2 s = signs[(q.y >> (7 * (l + i))) & 127u];
+      const uint2 g = at(i);
+      const uint2 s = sign(i);
       const uint2 x = four(g.x | s.x);
       const uint2 y = four(g.y | s.y);
       reinterpret_cast<uint4*>(dst)[i] = make_uint4(x.x, x.y, y.x, y.y);
     }
+  }
+  __device__ __forceinline__ void unpack(uint2 q, float d, int l, uint16_t* dst) const {
+    emit(d * (0.5f + float(q.y >> 28)) * 0.25f,
+         [&](int i){ return grid[(q.x >> (8 * (l + i))) & 255u]; },
+         [&](int i){ return signs[(q.y >> (7 * (l + i))) & 127u]; }, dst);
+  }
+  static __device__ __forceinline__ void down(uint32_t q, uint32_t aux, float d, int l,
+                                              const uint2* table, uint16_t* dst) {
+    // IQ2_S carries two extra index bits and an explicit sign byte per group.
+    const float scale = d * (0.5f + float((aux >> (8 + 2 * l)) & 15u)) * 0.25f;
+    emit(scale, [&](int i) {
+      const unsigned hi = (aux >> (2 * (l + i))) & 3u;
+      return table[((q >> (8 * i)) & 255u) | (hi << 8)];
+    }, [&](int i) { return sign_bank((q >> (16 + 8 * i)) & 255u); }, dst);
   }
 };
 #endif
@@ -2533,9 +2549,21 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
     Lds128 b128;
     Lds64x256 b64;
   } u_lds;
+#if defined(__gfx1151__)
+  __shared__ alignas(16) uint2 s_cb2[1024];
+  for (int i = tid; i < 1024; i += 256) s_cb2[i] = PackedIq2::indices(iq2s_cb[i]);
+#else
   __shared__ alignas(16) uint64_t s_cb2[1024];
 
   for (int32_t i = tid; i < 1024; i += 256) s_cb2[i] = iq2s_cb[i];
+#endif
+  auto unpack_down = [&](uint32_t q, uint32_t aux, float d, int l, uint16_t* dst) {
+#if defined(__gfx1151__)
+    PackedIq2::down(q, aux, d, l, s_cb2, dst);
+#else
+    hip_gemm_moe::hip_kernels::dev_decode_iq2s_16_bf16_words(q, aux, d, l, s_cb2, dst);
+#endif
+  };
   __syncthreads();
 
   const int32_t nb_stored = stored_dn_inter >> 8;
@@ -2656,10 +2684,10 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
             (mj == 0) ? meta_reg0 : ((mj == 1) ? meta_reg1 : ((mj == 2) ? meta_reg2 : meta_reg3));
         const uint32_t qw1 = (ib & 1) ? (mp >> 16u) : (mp & 0xffffu);
         uint16_t tmp16[16];
-        hip_gemm_moe::hip_kernels::dev_decode_iq2s_16_bf16_words(qw0_lo, qw1, d_reg, 0, s_cb2, tmp16);
+        unpack_down(qw0_lo, qw1, d_reg, 0, tmp16);
         *reinterpret_cast<uint4*>(&u_lds.b64.sW[w_r][w_sc0]) = *reinterpret_cast<const uint4*>(tmp16);
         *reinterpret_cast<uint4*>(&u_lds.b64.sW[w_r][w_sc1]) = *reinterpret_cast<const uint4*>(tmp16 + 8);
-        hip_gemm_moe::hip_kernels::dev_decode_iq2s_16_bf16_words(qw0_hi, qw1, d_reg, 2, s_cb2, tmp16);
+        unpack_down(qw0_hi, qw1, d_reg, 2, tmp16);
         *reinterpret_cast<uint4*>(&u_lds.b64.sW[w_r][w_sc2]) = *reinterpret_cast<const uint4*>(tmp16);
         *reinterpret_cast<uint4*>(&u_lds.b64.sW[w_r][w_sc3]) = *reinterpret_cast<const uint4*>(tmp16 + 8);
       } else {
@@ -2859,7 +2887,7 @@ __global__ void __launch_bounds__(256) k_inkwell_moe_w2_iq2s_soa_wmma128_bf16(
           &u_lds.b128.s_meta[w_rg_loc][ib ^ (w_rg_loc & 7)]);
       const uint32_t qw1 = static_cast<uint32_t>(m16[w_sr]);
       uint16_t tmp16[16];
-      hip_gemm_moe::hip_kernels::dev_decode_iq2s_16_bf16_words(qw0, qw1, d_reg, l0_const, s_cb2, tmp16);
+      unpack_down(qw0, qw1, d_reg, l0_const, tmp16);
       *reinterpret_cast<uint4*>(&u_lds.b128.sW[w_r][w_sc0]) = *reinterpret_cast<const uint4*>(tmp16);
       *reinterpret_cast<uint4*>(&u_lds.b128.sW[w_r][w_sc1]) = *reinterpret_cast<const uint4*>(tmp16 + 8);
     } else {
