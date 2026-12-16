@@ -11241,12 +11241,19 @@ class VellumHipEngine final : public VellumHipBackend {
     if (max_pos >= 262144) {
       return 512;
     }
-    if (max_pos <= 65536 && solo_rows >= kInkwellSoloPrefillRows) return kInkwellSoloPrefillRows;
+    if (max_pos <= 65536 && solo_rows >= kInkwellSoloPrefillRows) {
+      return kInkwellSoloPrefillRows;
+    }
     return kInkwellSubframeMaxRows;
   }
 
   int32_t inkwell_prefill_limit(int32_t end_pos, bool solo) const noexcept {
     const int32_t safe = std::min(opts_.ink_prefill_rows, arch_.swa_ring - arch_.swa_window);
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    if (solo && end_pos <= 65536 && opts_.max_slots <= 2 && arch_.hidden == 4608 &&
+        opts_.ink_prefill_rows == kInkwellWideRows && safe >= kInkwellWideRows)
+      return kInkwellWideRows;
+#endif
     return select_inkwell_subframe_max_rows(end_pos, solo ? safe : 0);
   }
 
@@ -16020,7 +16027,7 @@ class VellumHipEngine final : public VellumHipBackend {
       VellumForwardOutput& out,
       std::string& err,
       int32_t max_subframe_rows = kInkwellSubframeMaxRows) {
-    const int32_t row_cap = std::clamp(max_subframe_rows, 1, kInkwellSoloPrefillRows);
+    const int32_t row_cap = std::clamp(max_subframe_rows, 1, kInkwellWideRows);
     out.gpu_ms = 0.0;
     out.graph_replayed = false;
     int32_t owner_idx = 0;
@@ -24659,6 +24666,7 @@ class VellumHipEngine final : public VellumHipBackend {
 
   static constexpr int32_t kInkwellSubframeMaxRows = kVellumMaxMixedPrefillRows;
   static constexpr int32_t kInkwellSoloPrefillRows = 4096;
+  static constexpr int32_t kInkwellWideRows = 6144;
   static constexpr int32_t kInkwellSconvTailCap = 256;
 
   static void release_gguf_page_cache(std::string_view gguf_path) noexcept {
