@@ -2415,7 +2415,9 @@ class VellumServer {
         // Attempt batched multi-owner speculative proposals (SoloSpec or DSpark).
         int32_t uniform_n_draft = 0;
         bool step_used_solospec = false;
-        const bool group = K >= 2 && K <= 4 && active_count == K && !cfg_.enable_solospec &&
+        // A resident adapter is a fallback, not a reason to discard a
+        // verified prompt match. Never mix learned and copy trees in a frame.
+        const bool group = K >= 2 && K <= 4 && active_count == K &&
                            backend_.solo_prefill_workspace_rows() > 0;
         if ((K == 1 || group) && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
           // A miss contributes just its own pending token. The maximum
