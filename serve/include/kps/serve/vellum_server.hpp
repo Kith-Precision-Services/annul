@@ -1854,7 +1854,7 @@ class VellumServer {
     s.snapshot_base_pos = 0;
     s.dspark_taps_stale = false;
     s.history = s.task->prompt_tokens;
-    if (cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark)
+    if (cfg_.ink_prompt_reuse && !cfg_.enable_dspark)
       s.task->prompt_index.reset(s.task->prompt_tokens);
 
     s.sampler.reset();
@@ -2516,7 +2516,7 @@ class VellumServer {
         // verified prompt match. Never mix learned and copy trees in a frame.
         const bool group = K >= 2 && K <= 4 && active_count == K &&
                            backend_.solo_prefill_workspace_rows() > 0;
-        if ((K == 1 || group) && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
+        if ((K == 1 || group) && cfg_.ink_prompt_reuse && !cfg_.enable_dspark) {
           // A miss contributes just its own pending token. The maximum
           // controls snapshot admission, never another owner's span.
           int width = 0;

@@ -657,6 +657,63 @@ __device__ __forceinline__ uint32_t dev_e8_scale_sign_i4(
   return (mag ^ (sm1 * 15u)) + sm1;
 }
 
+// D4 odd-lattice (IQ3_S) per-128 INT4 scale multiplier: max odd coord in the 512-entry
+// IQ3_S codebook is 11 ({1,3,5,7,9,11}), mapped onto signed INT4 [-7..+7].
+inline constexpr float kD4Iq3sBlk128Int4SubScale = 11.0f / 7.0f;
+
+// Convert 4 packed IQ3_S odd coordinates (each byte in {1,3,5,7,9,11}) into a 4-byte
+// v_perm_b32 selector with each byte (c >> 1) in {0,1,2,3,4,5}.
+__device__ __forceinline__ uint32_t dev_d4_iq3s_u32_to_perm_sel(uint32_t g32) noexcept {
+  return (g32 >> 1u) & 0x07070707u;
+}
+
+// Compute the 6 quantized INT4 magnitude levels q[0..5] in [0..7] for an IQ3_S sub-block
+// with relative scale ratio r = (1 + 2*nib) / (1 + 2*max_nib) in (0, 1], packed as 6 bytes
+// into uint2 { q0|(q1<<8)|(q2<<16)|(q3<<24), q4|(q5<<8) } for single-cycle v_perm_b32.
+__device__ __forceinline__ uint2 dev_d4_iq3s_qlevels(float r) noexcept {
+  const float s = r * (7.0f / 11.0f);
+  const uint32_t q0 = static_cast<uint32_t>(__float2int_rn(s * 1.0f)) & 7u;
+  const uint32_t q1 = static_cast<uint32_t>(__float2int_rn(s * 3.0f)) & 7u;
+  const uint32_t q2 = static_cast<uint32_t>(__float2int_rn(s * 5.0f)) & 7u;
+  const uint32_t q3 = static_cast<uint32_t>(__float2int_rn(s * 7.0f)) & 7u;
+  const uint32_t q4 = static_cast<uint32_t>(__float2int_rn(s * 9.0f)) & 7u;
+  const uint32_t q5 = static_cast<uint32_t>(__float2int_rn(s * 11.0f)) & 7u;
+  return make_uint2(
+      q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u),
+      q4 | (q5 << 8u));
+}
+
+// Map two 4-coord IQ3_S perm selectors (sel0, sel1) + 6-byte quantized magnitude LUT qlut
+// + 8-nibble sign mask smask1 into 8 signed 2's-complement INT4 nibbles in [-7..+7].
+__device__ __forceinline__ uint32_t dev_d4_iq3s_scale_sign_i4(
+    uint32_t sel0, uint32_t sel1, uint2 qlut, uint32_t smask1) noexcept {
+#if defined(__gfx1151__)
+  const uint32_t m0 = __builtin_amdgcn_perm(qlut.y, qlut.x, sel0);
+  const uint32_t m1 = __builtin_amdgcn_perm(qlut.y, qlut.x, sel1);
+#else
+  auto pick4 = [&](uint32_t sel) noexcept -> uint32_t {
+    uint32_t out = 0u;
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      const uint32_t idx = (sel >> (i * 8)) & 7u;
+      const uint32_t v = (idx < 4u) ? ((qlut.x >> (idx * 8u)) & 0xffu)
+                                    : ((qlut.y >> ((idx - 4u) * 8u)) & 0xffu);
+      out |= (v << (i * 8));
+    }
+    return out;
+  };
+  const uint32_t m0 = pick4(sel0);
+  const uint32_t m1 = pick4(sel1);
+#endif
+  const uint32_t lo4 = (m0 & 0x000f000fu) | ((m0 & 0x0f000f00u) >> 4u);
+  const uint32_t hi4 = (m1 & 0x000f000fu) | ((m1 & 0x0f000f00u) >> 4u);
+  const uint32_t mag = (lo4 & 0xffu) | ((lo4 >> 8u) & 0xff00u) |
+                       ((hi4 & 0xffu) << 16u) | ((hi4 & 0xff0000u) << 8u);
+  const uint32_t nz1 = (mag | (mag >> 1u) | (mag >> 2u)) & 0x11111111u;
+  const uint32_t sm1 = smask1 & nz1;
+  return (mag ^ (sm1 * 15u)) + sm1;
+}
+
 // Wave32 plain (no-FWHT) per-128 symmetric INT4 [-7..+7] quantizer with least-squares scale.
 __device__ __forceinline__ void dev_i4_blk128_quant_wave32(
     float4 v, int32_t lane, uint16_t& out_u16, float& out_scale) noexcept {

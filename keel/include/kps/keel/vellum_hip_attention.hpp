@@ -2297,9 +2297,11 @@ __global__ void __launch_bounds__(64, 5) k_flash_attn_solospec_draft_wmma_gqa3_t
 
 // 6-wave (192-thread) GQA-6 FP16 WMMA Split-KV kernel for linear causal prompt-reuse chains
 // (M = 5..16). All 6 Q-heads of a KV group x up to 16 query rows (96 queries) share one single
-// cooperative K/V load per 16-key tile with in-wave online softmax (zero cross-wave reduction).
-template <int32_t kKvBits>
-__global__ void __launch_bounds__(192) k_flash_attn_prompt_chain_wmma_gqa6_tq(
+// Shared GQA-{3,6} FP16 WMMA Split-KV kernel implementation for linear causal prompt-reuse chains
+// (M = 5..16). All kGqa Q-heads of a KV group x up to 16 query rows share one single cooperative
+// K/V load per 16-key tile with in-wave online softmax (zero cross-wave reduction).
+template <int32_t kKvBits, int32_t kGqa>
+__device__ __forceinline__ void prompt_chain_wmma_gqa_tq_impl(
     const AttentionRowDesc* __restrict__ rows,
     const AttentionSpanDesc* __restrict__ spans,
     int32_t n_spans,
@@ -2325,17 +2327,19 @@ __global__ void __launch_bounds__(192) k_flash_attn_prompt_chain_wmma_gqa6_tq(
     int32_t d_rel,
     int32_t rel_extent,
     bool clamp_far_rel_bias) {
+  static_assert(kGqa == 3 || kGqa == 6, "prompt_chain_wmma_gqa_tq_impl supports kGqa 3 or 6");
+  constexpr int32_t kThreads = kGqa * 32;
   const int32_t kv_h = static_cast<int32_t>(blockIdx.x);
   const int32_t sp_idx = static_cast<int32_t>(blockIdx.y);
   const int32_t sp = static_cast<int32_t>(blockIdx.z);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t g = tid >> 5;       // 0..5 (Q-head within GQA-6 group)
-  const int32_t lane = tid & 31;    // 0..31
-  const int32_t col = lane & 15;    // 0..15
+  const int32_t g = tid >> 5;           // 0..kGqa-1 (Q-head within GQA group)
+  const int32_t lane = tid & 31;        // 0..31
+  const int32_t col = lane & 15;        // 0..15
   const int32_t half_wave = lane >> 4;  // 0 or 1
-  if (kv_h >= n_kv_heads || sp_idx >= n_spans || sp >= num_splits || tid >= 192) return;
+  if (kv_h >= n_kv_heads || sp_idx >= n_spans || sp >= num_splits || tid >= kThreads) return;
 
-  const int32_t h = kv_h * 6 + g;
+  const int32_t h = kv_h * kGqa + g;
   const bool active_head = (h < n_q_heads);
   const float tq4_lut = (kKvBits == 4) ? tq_kv::dev_tq4_lut_init(lane) : 0.0f;
 
@@ -2387,9 +2391,9 @@ __global__ void __launch_bounds__(192) k_flash_attn_prompt_chain_wmma_gqa6_tq(
 
   alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sK[16][128 + 8];
   alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sVt[128][16 + 8];
-  alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sP[6][16][16 + 8];
-  alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sQ_hi[6][16][64 + 8];
-  alignas(16) __shared__ float s_rb_far[6][16];
+  alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sP[kGqa][16][16 + 8];
+  alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sQ_hi[kGqa][16][64 + 8];
+  alignas(16) __shared__ float s_rb_far[kGqa][16];
 
   constexpr float kLog2E = 1.4426950408889634074f;
   constexpr float kLn2 = 0.6931471805599453094f;
@@ -2519,17 +2523,17 @@ __global__ void __launch_bounds__(192) k_flash_attn_prompt_chain_wmma_gqa6_tq(
     }
   };
 
-  // Precompute fixed cooperative load indices for 192 threads across 512 chunks (256 K + 256 V).
-  // Zero intra-wave divergence: waves 0..5 each execute uniform K or V loads.
+  // Precompute fixed cooperative load indices for kThreads across 512 chunks (256 K + 256 V).
+  // Zero intra-wave divergence for both kGqa=6 (192 threads) and kGqa=3 (96 threads).
   const int32_t c0_ki = tid >> 4;
   const int32_t c0_kv_c = (tid & 15) << 3;
-  const int32_t c1_idx = tid + 192;
+  const int32_t c1_idx = tid + kThreads;
   const bool c1_is_k = (c1_idx < 256);
   const int32_t c1_loc = c1_is_k ? c1_idx : (c1_idx - 256);
   const int32_t c1_ki = c1_loc >> 4;
   const int32_t c1_kv_c = (c1_loc & 15) << 3;
-  const bool has_c2 = (tid < 128);
-  const int32_t c2_loc = tid + 128;  // 384 - 256 = 128 .. 255 (V rows 8..15)
+  const bool has_c2 = (kGqa == 6) ? (tid < 128) : (tid < 64);
+  const int32_t c2_loc = (kGqa == 6) ? (tid + 128) : (tid + 192);
   const int32_t c2_ki = c2_loc >> 4;
   const int32_t c2_kv_c = (c2_loc & 15) << 3;
 
@@ -2555,25 +2559,45 @@ __global__ void __launch_bounds__(192) k_flash_attn_prompt_chain_wmma_gqa6_tq(
       }
     }
 
-    // Issue all 2-3 global K/V loads per thread before LDS stores to maximize memory MLP.
-    const uint4 ld0 = load_chunk8(pool_k, scale_k, kb, kn, c0_ki, c0_kv_c, single_pg, base_h);
-    const uint4 ld1 = c1_is_k
-        ? load_chunk8(pool_k, scale_k, kb, kn, c1_ki, c1_kv_c, single_pg, base_h)
-        : load_chunk8(pool_v, scale_v, kb, kn, c1_ki, c1_kv_c, single_pg, base_h);
-    const uint4 ld2 = has_c2
-        ? load_chunk8(pool_v, scale_v, kb, kn, c2_ki, c2_kv_c, single_pg, base_h)
-        : make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (kGqa == 6) {
+      // Issue all 2-3 global K/V loads per thread before LDS stores to maximize memory MLP.
+      const uint4 ld0 = load_chunk8(pool_k, scale_k, kb, kn, c0_ki, c0_kv_c, single_pg, base_h);
+      const uint4 ld1 = c1_is_k
+          ? load_chunk8(pool_k, scale_k, kb, kn, c1_ki, c1_kv_c, single_pg, base_h)
+          : load_chunk8(pool_v, scale_v, kb, kn, c1_ki, c1_kv_c, single_pg, base_h);
+      const uint4 ld2 = has_c2
+          ? load_chunk8(pool_v, scale_v, kb, kn, c2_ki, c2_kv_c, single_pg, base_h)
+          : make_uint4(0u, 0u, 0u, 0u);
 
-    *reinterpret_cast<uint4*>(&sK[c0_ki][c0_kv_c]) = ld0;
-    if (c1_is_k) {
-      *reinterpret_cast<uint4*>(&sK[c1_ki][c1_kv_c]) = ld1;
+      *reinterpret_cast<uint4*>(&sK[c0_ki][c0_kv_c]) = ld0;
+      if (c1_is_k) {
+        *reinterpret_cast<uint4*>(&sK[c1_ki][c1_kv_c]) = ld1;
+      } else {
+        store_v_chunk8(c1_ki, c1_kv_c, ld1);
+      }
+      if (has_c2) {
+        store_v_chunk8(c2_ki, c2_kv_c, ld2);
+      }
     } else {
-      store_v_chunk8(c1_ki, c1_kv_c, ld1);
+      // kGqa == 3 (96 threads = 3 waves): waves 0..2 load 0..95 and 96..191; waves 0..1 load 192..255.
+      const uint4 lk0 = load_chunk8(pool_k, scale_k, kb, kn, c0_ki, c0_kv_c, single_pg, base_h);
+      const uint4 lk1 = load_chunk8(pool_k, scale_k, kb, kn, c1_ki, c1_kv_c, single_pg, base_h);
+      const uint4 lk2 = has_c2
+          ? load_chunk8(pool_k, scale_k, kb, kn, c2_ki, c2_kv_c, single_pg, base_h)
+          : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 lv0 = load_chunk8(pool_v, scale_v, kb, kn, c0_ki, c0_kv_c, single_pg, base_h);
+      const uint4 lv1 = load_chunk8(pool_v, scale_v, kb, kn, c1_ki, c1_kv_c, single_pg, base_h);
+      const uint4 lv2 = has_c2
+          ? load_chunk8(pool_v, scale_v, kb, kn, c2_ki, c2_kv_c, single_pg, base_h)
+          : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&sK[c0_ki][c0_kv_c]) = lk0;
+      *reinterpret_cast<uint4*>(&sK[c1_ki][c1_kv_c]) = lk1;
+      if (has_c2) *reinterpret_cast<uint4*>(&sK[c2_ki][c2_kv_c]) = lk2;
+      store_v_chunk8(c0_ki, c0_kv_c, lv0);
+      store_v_chunk8(c1_ki, c1_kv_c, lv1);
+      if (has_c2) store_v_chunk8(c2_ki, c2_kv_c, lv2);
     }
-    if (has_c2) {
-      store_v_chunk8(c2_ki, c2_kv_c, ld2);
-    }
-    __syncthreads();  // Barrier 1: sK and sVt ready for all 6 waves.
+    __syncthreads();  // Barrier 1: sK and sVt ready for all kGqa waves.
 
     if (active_head) {
       // 1) QK^T [16 rows x 16 keys] via 8 hardware FP16 WMMAs (complete dot product in wave!).
@@ -2711,13 +2735,83 @@ __global__ void __launch_bounds__(192) k_flash_attn_prompt_chain_wmma_gqa6_tq(
   }
 }
 
-// 4-wave (128-thread) GQA-6 FP16 WMMA Split-KV kernel for SoloSpec verification trees & chains
-// (M = 2..4). Two head-triples (g_half = 0..1 -> Q-heads 0..2 and 3..5) x two D-halves (dh = 0..1)
-// share ONE cooperative 16-key K/V load per KV head (1x DRAM read across all 24 queries!),
-// software-pipelined K & V prefetch overlapped with 8 hardware FP16 WMMAs, 14.3 KiB LDS (4 WGs/WGP),
-// and exact SoloSpecAttnRowDesc tree ancestry + kVisibleHistorySplits semantics.
 template <int32_t kKvBits>
-__global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6_tq(
+__global__ void __launch_bounds__(192) k_flash_attn_prompt_chain_wmma_gqa6_tq(
+    const AttentionRowDesc* __restrict__ rows,
+    const AttentionSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  prompt_chain_wmma_gqa_tq_impl<kKvBits, 6>(
+      rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      scale_k, scale_v, rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
+      n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens, num_splits,
+      d_rel, rel_extent, clamp_far_rel_bias);
+}
+
+template <int32_t kKvBits>
+__global__ void __launch_bounds__(96) k_flash_attn_prompt_chain_wmma_gqa3_tq(
+    const AttentionRowDesc* __restrict__ rows,
+    const AttentionSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  prompt_chain_wmma_gqa_tq_impl<kKvBits, 3>(
+      rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      scale_k, scale_v, rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
+      n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens, num_splits,
+      d_rel, rel_extent, clamp_far_rel_bias);
+}
+
+// 4-wave (128-thread) GQA-{3,6} FP16 WMMA Split-KV kernel implementation for SoloSpec verification
+// trees, chains, and M<=8 bidirectional draft blocks:
+//   - kGqa == 6 (M=2..4): half_id splits Q-heads 0..2 vs 3..5 (up to 4 rows x 3 heads = 12 q/half)
+//   - kGqa == 3 (M=2..8): half_id splits rows 0..3 vs 4..7 (up to 4 rows x 3 heads = 12 q/half)
+//   - kPrimeDraft == true: optional {5, 7} coprime reciprocal-prime far-history sampling for draft.
+// All 4 waves share ONE cooperative 16-key K/V load per KV head (1x DRAM read across 24 queries!),
+// software-pipelined K & V prefetch overlapped with 8 hardware FP16 WMMAs, 14.4 KiB LDS (4 WGs/WGP).
+template <int32_t kKvBits, int32_t kGqa, bool kPrimeDraft = false>
+__device__ __forceinline__ void solospec_wmma_gqa_tq_impl(
     const SoloSpecAttnRowDesc* __restrict__ rows,
     int32_t n_rows,
     const float* __restrict__ q_in,
@@ -2741,21 +2835,28 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
     int32_t num_splits,
     int32_t d_rel,
     int32_t rel_extent,
-    bool clamp_far_rel_bias) {
+    bool clamp_far_rel_bias,
+    bool prime_far_attn = false) {
+  static_assert(kGqa == 3 || kGqa == 6, "solospec_wmma_gqa_tq_impl supports kGqa 3 or 6");
+  constexpr int32_t kMaxRows = (kGqa == 6) ? 4 : 8;
   const int32_t kv_h = static_cast<int32_t>(blockIdx.x);
   const int32_t sp = static_cast<int32_t>(blockIdx.z);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;         // 0..3
-  const int32_t g_half = wave >> 1;      // 0: Q-heads 0..2, 1: Q-heads 3..5
+  const int32_t g_half = wave >> 1;      // GQA-6: Q-heads 0..2 / 3..5; GQA-3: rows 0..3 / 4..7
   const int32_t dh = wave & 1;           // 0: d[0..63], 1: d[64..127]
   const int32_t lane = tid & 31;
   const int32_t col = lane & 15;
   const int32_t half_wave = lane >> 4;
   if (kv_h >= n_kv_heads || n_rows <= 0 || sp >= num_splits || tid >= 128) return;
 
-  const int32_t n_r = (n_rows < 4) ? n_rows : 4;
-  const int32_t n_q = n_r * 3;  // <= 12 queries per g_half
-  const int32_t q_head_base = kv_h * 6 + g_half * 3;
+  const int32_t n_r = (n_rows < kMaxRows) ? n_rows : kMaxRows;
+  const int32_t row_base = (kGqa == 6) ? 0 : (g_half * 4);
+  const int32_t n_r_half = (kGqa == 6)
+      ? n_r
+      : ((n_r > row_base) ? ((n_r - row_base < 4) ? (n_r - row_base) : 4) : 0);
+  const int32_t n_q = n_r_half * 3;  // <= 12 queries per g_half
+  const int32_t q_head_base = (kGqa == 6) ? (kv_h * 6 + g_half * 3) : (kv_h * 3);
   const int32_t d_base = dh * 64;
   const bool is_global = (swa_ring_tokens <= 0);
   const float tq4_lut = (kKvBits == 4) ? tq_kv::dev_tq4_lut_init(lane) : 0.0f;
@@ -2781,10 +2882,10 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
   alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sK[16][128 + 8];
   alignas(16) __shared__ kps::keel::gpu_compat::fp16_t sVt[128][16 + 8];
   alignas(16) __shared__ SharedSP sSP[2][16];
-  __shared__ SharedMetaPod s_meta[4];
-  __shared__ int32_t s_swa_kstart[4];
-  __shared__ int32_t s_start[4];
-  __shared__ int32_t s_end[4];
+  __shared__ SharedMetaPod s_meta[kMaxRows];
+  __shared__ int32_t s_swa_kstart[kMaxRows];
+  __shared__ int32_t s_start[kMaxRows];
+  __shared__ int32_t s_end[kMaxRows];
   __shared__ int32_t s_union_start;
   __shared__ int32_t s_union_end;
   __shared__ int32_t s_max_start;
@@ -2799,7 +2900,7 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
     int32_t min_en = 0x7fffffff;
     int32_t min_lp = 0x7fffffff;
     int32_t max_sk = 0;
-    for (int32_t r = 0; r < 4; ++r) {
+    for (int32_t r = 0; r < kMaxRows; ++r) {
       if (r < n_r) {
         const SoloSpecAttnRowDesc md = rows[r];
         s_meta[r] = {md.slot, md.logical_pos, md.block_base_pos, md.block_len,
@@ -2851,12 +2952,32 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
 
   const int32_t union_start = s_union_start;
   const int32_t union_end = s_union_end;
+  const int32_t min_lpos = s_min_lpos;
 
-  if (union_start >= union_end) {
+  const bool use_prime_far = (kPrimeDraft && prime_far_attn && is_global && min_lpos >= 4096);
+  const int32_t prime_stride = (kv_h & 1) ? 7 : 5;
+  const int32_t prime_phase = (kv_h & 1) ? ((kv_h >> 1) * 2) : (kv_h >> 1);
+  const float prime_log2_w = (kv_h & 1) ? 2.807354924889012f : 2.321928094887362f;
+
+  auto advance_kb = [&](int32_t kb) __attribute__((always_inline)) -> int32_t {
+    if constexpr (kPrimeDraft) {
+      if (use_prime_far) {
+        while (kb < union_end && kb >= 256 && (kb + 16) <= (min_lpos - 2048)) {
+          if ((((kb >> 4) + prime_phase) % prime_stride) == 0) break;
+          kb += 16;
+        }
+      }
+    }
+    return kb;
+  };
+
+  const int32_t kb_first = (union_start < union_end) ? advance_kb(union_start) : union_end;
+  if (kb_first >= union_end) {
     if (dh == 0) {
       for (int32_t r_local = 0; r_local < n_q; ++r_local) {
-        const int32_t r = r_local / 3;
-        const int32_t h = q_head_base + (r_local - r * 3);
+        const int32_t r_off = r_local / 3;
+        const int32_t r = row_base + r_off;
+        const int32_t h = q_head_base + (r_local - r_off * 3);
         if (h < n_q_heads) {
           const size_t p_idx =
               (static_cast<size_t>(r) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(h)) *
@@ -2881,15 +3002,16 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
   constexpr float kLn2 = 0.6931471805599453094f;
   const float scale_log2e = rsqrtf(128.0f) * kLog2E;
 
-  // Initialize sSP[g_half][0..15] (including zero padding for unused rows 12..15).
+  // Initialize sSP[g_half][0..15] (including zero padding for unused rows n_q..15).
   if (dh == 0 && lane < 16) {
     sSP[g_half][lane].m = -INFINITY;
     sSP[g_half][lane].l = 0.0f;
     sSP[g_half][lane].exp_old = 1.0f;
     float rbf = 0.0f;
     if (lane < n_q && clamp_far_rel_bias && rel_extent > 0) {
-      const int32_t r = lane / 3;
-      const int32_t h = q_head_base + (lane - r * 3);
+      const int32_t r_off = lane / 3;
+      const int32_t r = row_base + r_off;
+      const int32_t h = q_head_base + (lane - r_off * 3);
       if (h < n_q_heads) {
         rbf = dev_eval_rel_bias(
                   r, h, n_q_heads, rel_extent, d_rel, rel_extent, true,
@@ -2907,8 +3029,9 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
   // Load 64 dims of Q for col = r_local (0..n_q-1) into registers (32 VGPRs, zero LDS).
   half16 q_reg[4];
   if (col < n_q) {
-    const int32_t r = col / 3;
-    const int32_t h = q_head_base + (col - r * 3);
+    const int32_t r_off = col / 3;
+    const int32_t r = row_base + r_off;
+    const int32_t h = q_head_base + (col - r_off * 3);
     if (h < n_q_heads) {
       const size_t qh_base =
           (static_cast<size_t>(r) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(h)) * 128u +
@@ -2948,8 +3071,6 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
   const int32_t block_base_pos = s_meta[0].block_base_pos;
   const int32_t max_start = s_max_start;
   const int32_t min_end = s_min_end;
-  const int32_t min_lpos = s_min_lpos;
-  const int32_t max_swa_ks = s_max_swa_ks;
 
   const size_t pt_base = static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot);
   const bool fast_pow2 =
@@ -3020,15 +3141,21 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
   const int32_t ki1 = ki0 + 1;
   const int32_t kv_c = (tid & 15) << 3;
 
-  // Preload tile 0 K before entering main loop.
+  // Preload first active tile's K before entering main loop.
   uint32_t cur_base_h = 0xffffffffu;
-  const int32_t kn0 = (union_end - union_start < 16) ? (union_end - union_start) : 16;
-  bool cur_single_pg = check_single_pg(union_start, kn0, cur_base_h);
-  uint4 k_pf0 = load_chunk8(pool_k, scale_k, union_start, kn0, ki0, kv_c, cur_single_pg, cur_base_h);
-  uint4 k_pf1 = load_chunk8(pool_k, scale_k, union_start, kn0, ki1, kv_c, cur_single_pg, cur_base_h);
+  const int32_t kn0 = (union_end - kb_first < 16) ? (union_end - kb_first) : 16;
+  bool cur_single_pg = check_single_pg(kb_first, kn0, cur_base_h);
+  uint4 k_pf0 = load_chunk8(pool_k, scale_k, kb_first, kn0, ki0, kv_c, cur_single_pg, cur_base_h);
+  uint4 k_pf1 = load_chunk8(pool_k, scale_k, kb_first, kn0, ki1, kv_c, cur_single_pg, cur_base_h);
 
-  for (int32_t kb = union_start; kb < union_end; kb += 16) {
+  for (int32_t kb = kb_first; kb < union_end; ) {
     const int32_t kn = (union_end - kb < 16) ? (union_end - kb) : 16;
+    float far_log2_w = 0.0f;
+    if constexpr (kPrimeDraft) {
+      if (use_prime_far && kb >= 256 && (kb + 16) <= (min_lpos - 2048)) {
+        far_log2_w = prime_log2_w;
+      }
+    }
 
     // 1) Publish prefetched K into sK (already dead since Barrier 2 of previous tile).
     *reinterpret_cast<uint4*>(&sK[ki0][kv_c]) = k_pf0;
@@ -3041,30 +3168,32 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
 
     // 2) QK^T [12 queries x 16 keys] via 4 hardware FP16 WMMAs (64 dims per dh wave).
     float8 c_frag = float8{0, 0, 0, 0, 0, 0, 0, 0};
+    if (n_q > 0) {
 #pragma unroll
-    for (int32_t ks = 0; ks < 4; ++ks) {
-      half16 b_frag;
-      const uint4 blo = *reinterpret_cast<const uint4*>(&sK[col][d_base + ks * 16]);
-      const uint4 bhi = *reinterpret_cast<const uint4*>(&sK[col][d_base + ks * 16 + 8]);
-      __builtin_memcpy(&b_frag, &blo, 16);
-      __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &bhi, 16);
-      c_frag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ks], b_frag, c_frag);
-      __builtin_amdgcn_sched_barrier(0);
-    }
+      for (int32_t ks = 0; ks < 4; ++ks) {
+        half16 b_frag;
+        const uint4 blo = *reinterpret_cast<const uint4*>(&sK[col][d_base + ks * 16]);
+        const uint4 bhi = *reinterpret_cast<const uint4*>(&sK[col][d_base + ks * 16 + 8]);
+        __builtin_memcpy(&b_frag, &blo, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &bhi, 16);
+        c_frag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ks], b_frag, c_frag);
+        __builtin_amdgcn_sched_barrier(0);
+      }
 
-    if (dh == 0) {
-      sSP[g_half][6 + half_wave].s[col] = c_frag[3];
-      sSP[g_half][8 + half_wave].s[col] = c_frag[4];
-      sSP[g_half][10 + half_wave].s[col] = c_frag[5];
-    } else {
-      sSP[g_half][0 + half_wave].s[col] = c_frag[0];
-      sSP[g_half][2 + half_wave].s[col] = c_frag[1];
-      sSP[g_half][4 + half_wave].s[col] = c_frag[2];
+      if (dh == 0) {
+        sSP[g_half][6 + half_wave].s[col] = c_frag[3];
+        sSP[g_half][8 + half_wave].s[col] = c_frag[4];
+        sSP[g_half][10 + half_wave].s[col] = c_frag[5];
+      } else {
+        sSP[g_half][0 + half_wave].s[col] = c_frag[0];
+        sSP[g_half][2 + half_wave].s[col] = c_frag[1];
+        sSP[g_half][4 + half_wave].s[col] = c_frag[2];
+      }
     }
     __syncthreads();  // Barrier 2: partial QK^T scores ready AND all waves done reading sK.
 
-    // Prefetch next tile's K overlapped with softmax + Barrier 3 + P*V WMMA!
-    const int32_t kb_next = kb + 16;
+    // Prefetch next active tile's K overlapped with softmax + Barrier 3 + P*V WMMA!
+    const int32_t kb_next = advance_kb(kb + 16);
     if (kb_next < union_end) {
       const int32_t kn_next = (union_end - kb_next < 16) ? (union_end - kb_next) : 16;
       cur_single_pg = check_single_pg(kb_next, kn_next, cur_base_h);
@@ -3073,103 +3202,106 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
     }
 
     // 3) Split-wave online softmax (dh=0 owns r_local 0..5, dh=1 owns r_local 6..11).
-    const bool all_prefix_far =
-        is_global && !clamp_far_rel_bias && (kn == 16) &&
-        (kb >= max_start) && (kb + 16 <= min_end) &&
-        (kb + 16 <= block_base_pos) && (min_lpos - (kb + 15) >= rel_extent);
+    if (n_q > 0) {
+      const bool all_prefix_far =
+          is_global && !clamp_far_rel_bias && (kn == 16) &&
+          (kb >= max_start) && (kb + 16 <= min_end) &&
+          (kb + 16 <= block_base_pos) && (min_lpos - (kb + 15) >= rel_extent);
 
-    auto run_softmax_row = [&](auto idx_tag) __attribute__((always_inline)) {
-      constexpr int32_t i = decltype(idx_tag)::value;
-      const int32_t r_local = i * 2 + half_wave;
-      if (r_local >= n_q) return;
-      const int32_t r = r_local / 3;
-      const int32_t h = q_head_base + (r_local - r * 3);
-      if (h >= n_q_heads) {
-        sSP[g_half][r_local].p[col] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
-        return;
-      }
+      auto run_softmax_row = [&](auto idx_tag) __attribute__((always_inline)) {
+        constexpr int32_t i = decltype(idx_tag)::value;
+        const int32_t r_local = i * 2 + half_wave;
+        if (r_local >= n_q) return;
+        const int32_t r_off = r_local / 3;
+        const int32_t r = row_base + r_off;
+        const int32_t h = q_head_base + (r_local - r_off * 3);
+        if (h >= n_q_heads) {
+          sSP[g_half][r_local].p[col] = static_cast<kps::keel::gpu_compat::fp16_t>(0.0f);
+          return;
+        }
 
-      const float dot = c_frag[i] + sSP[g_half][r_local].s[col];
-      bool valid = false;
-      float s_val = -INFINITY;
-      if (all_prefix_far) {
-        valid = true;
-        s_val = dot * scale_log2e;
-      } else {
-        const int32_t kp = kb + col;
-        if (col < kn && kp >= s_start[r] && kp < s_end[r]) {
-          const SharedMetaPod md = s_meta[r];
-          int32_t dist = 0;
-          bool vis = true;
-          if (kp < md.block_base_pos) {
-            dist = md.logical_pos - kp;
-            if (!is_global && dist >= swa_window) vis = false;
-          } else {
-            const int32_t u = kp - md.block_base_pos;
-            if (md.ancestry_mask != 0u && ((md.ancestry_mask >> u) & 1u) == 0u) {
-              vis = false;
-            } else {
-              const int32_t k_lpos = rows[md.row_block_base + u].logical_pos;
-              dist = md.logical_pos - k_lpos;
+        const float dot = c_frag[i] + sSP[g_half][r_local].s[col];
+        bool valid = false;
+        float s_val = -INFINITY;
+        if (all_prefix_far) {
+          valid = true;
+          s_val = kPrimeDraft ? fmaf(dot, scale_log2e, far_log2_w) : (dot * scale_log2e);
+        } else {
+          const int32_t kp = kb + col;
+          if (col < kn && kp >= s_start[r] && kp < s_end[r]) {
+            const SharedMetaPod md = s_meta[r];
+            int32_t dist = 0;
+            bool vis = true;
+            if (kp < md.block_base_pos) {
+              dist = md.logical_pos - kp;
               if (!is_global && dist >= swa_window) vis = false;
+            } else {
+              const int32_t u = kp - md.block_base_pos;
+              if (md.ancestry_mask != 0u && ((md.ancestry_mask >> u) & 1u) == 0u) {
+                vis = false;
+              } else {
+                const int32_t k_lpos = rows[md.row_block_base + u].logical_pos;
+                dist = md.logical_pos - k_lpos;
+                if (!is_global && dist >= swa_window) vis = false;
+              }
             }
-          }
-          if (vis) {
-            valid = true;
-            const bool abs_rel = (md.flags & 1u) != 0u;
-            const int32_t eff_dist = (dist >= 0) ? dist : (abs_rel ? -dist : -1);
-            float rb_log2 = 0.0f;
-            if (eff_dist >= rel_extent) {
-              rb_log2 = clamp_far_rel_bias ? sSP[g_half][r_local].rb_far_log2 : 0.0f;
-            } else if (eff_dist >= 0) {
-              rb_log2 = dev_eval_rel_bias(
-                            r, h, n_q_heads, eff_dist, d_rel, rel_extent, clamp_far_rel_bias,
-                            rel_bias_preproj, r_clipped, rel_bias_w) *
-                        kLog2E;
+            if (vis) {
+              valid = true;
+              const bool abs_rel = (md.flags & 1u) != 0u;
+              const int32_t eff_dist = (dist >= 0) ? dist : (abs_rel ? -dist : -1);
+              float rb_log2 = 0.0f;
+              if (eff_dist >= rel_extent) {
+                rb_log2 = clamp_far_rel_bias ? sSP[g_half][r_local].rb_far_log2 : 0.0f;
+              } else if (eff_dist >= 0) {
+                rb_log2 = dev_eval_rel_bias(
+                              r, h, n_q_heads, eff_dist, d_rel, rel_extent, clamp_far_rel_bias,
+                              rel_bias_preproj, r_clipped, rel_bias_w) *
+                          kLog2E;
+              }
+              s_val = fmaf(dot, scale_log2e, kPrimeDraft ? (rb_log2 + far_log2_w) : rb_log2);
             }
-            s_val = fmaf(dot, scale_log2e, rb_log2);
           }
         }
-      }
 
-      float tmax = s_val;
-      tmax = fmaxf(tmax, __shfl_xor(tmax, 8, 16));
-      tmax = fmaxf(tmax, __shfl_xor(tmax, 4, 16));
-      tmax = fmaxf(tmax, __shfl_xor(tmax, 2, 16));
-      tmax = fmaxf(tmax, __shfl_xor(tmax, 1, 16));
-      float m_old = sSP[g_half][r_local].m;
-      float l_old = sSP[g_half][r_local].l;
-      float exp_old = 1.0f;
-      if (tmax > m_old) {
-        exp_old = isfinite(m_old) ? exp2f(m_old - tmax) : 0.0f;
-        l_old *= exp_old;
+        float tmax = s_val;
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 8, 16));
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 4, 16));
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 2, 16));
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 1, 16));
+        float m_old = sSP[g_half][r_local].m;
+        float l_old = sSP[g_half][r_local].l;
+        float exp_old = 1.0f;
+        if (tmax > m_old) {
+          exp_old = isfinite(m_old) ? exp2f(m_old - tmax) : 0.0f;
+          l_old *= exp_old;
 #pragma unroll
-        for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= exp_old;
-        m_old = tmax;
-      }
-      const float p_val = (valid && isfinite(m_old)) ? exp2f(s_val - m_old) : 0.0f;
-      float tsum = p_val;
-      tsum += __shfl_xor(tsum, 8, 16);
-      tsum += __shfl_xor(tsum, 4, 16);
-      tsum += __shfl_xor(tsum, 2, 16);
-      tsum += __shfl_xor(tsum, 1, 16);
-      if (col == 0) {
-        sSP[g_half][r_local].m = m_old;
-        sSP[g_half][r_local].l = l_old + tsum;
-        sSP[g_half][r_local].exp_old = exp_old;
-      }
-      sSP[g_half][r_local].p[col] = static_cast<kps::keel::gpu_compat::fp16_t>(p_val);
-      __builtin_amdgcn_sched_barrier(0);
-    };
+          for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= exp_old;
+          m_old = tmax;
+        }
+        const float p_val = (valid && isfinite(m_old)) ? exp2f(s_val - m_old) : 0.0f;
+        float tsum = p_val;
+        tsum += __shfl_xor(tsum, 8, 16);
+        tsum += __shfl_xor(tsum, 4, 16);
+        tsum += __shfl_xor(tsum, 2, 16);
+        tsum += __shfl_xor(tsum, 1, 16);
+        if (col == 0) {
+          sSP[g_half][r_local].m = m_old;
+          sSP[g_half][r_local].l = l_old + tsum;
+          sSP[g_half][r_local].exp_old = exp_old;
+        }
+        sSP[g_half][r_local].p[col] = static_cast<kps::keel::gpu_compat::fp16_t>(p_val);
+        __builtin_amdgcn_sched_barrier(0);
+      };
 
-    if (dh == 0) {
-      run_softmax_row(std::integral_constant<int32_t, 0>{});
-      run_softmax_row(std::integral_constant<int32_t, 1>{});
-      run_softmax_row(std::integral_constant<int32_t, 2>{});
-    } else {
-      run_softmax_row(std::integral_constant<int32_t, 3>{});
-      run_softmax_row(std::integral_constant<int32_t, 4>{});
-      run_softmax_row(std::integral_constant<int32_t, 5>{});
+      if (dh == 0) {
+        run_softmax_row(std::integral_constant<int32_t, 0>{});
+        run_softmax_row(std::integral_constant<int32_t, 1>{});
+        run_softmax_row(std::integral_constant<int32_t, 2>{});
+      } else {
+        run_softmax_row(std::integral_constant<int32_t, 3>{});
+        run_softmax_row(std::integral_constant<int32_t, 4>{});
+        run_softmax_row(std::integral_constant<int32_t, 5>{});
+      }
     }
 
     // Transpose-store V into sVt[128][24] via packed half2 stores (sVt dead since Barrier 1!).
@@ -3192,51 +3324,56 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
     __syncthreads();  // Barrier 3: sSP.p, sSP.exp_old, and sVt ready.
 
     // 4) Rescale the other half's 3 rows and accumulate P @ V via 4 hardware FP16 WMMAs.
-    if (dh == 0) {
+    if (n_q > 0) {
+      if (dh == 0) {
 #pragma unroll
-      for (int32_t i = 3; i < 6; ++i) {
-        const float eo = sSP[g_half][i * 2 + half_wave].exp_old;
-        if (eo != 1.0f) {
+        for (int32_t i = 3; i < 6; ++i) {
+          const float eo = sSP[g_half][i * 2 + half_wave].exp_old;
+          if (eo != 1.0f) {
 #pragma unroll
-          for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= eo;
+            for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= eo;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int32_t i = 0; i < 3; ++i) {
+          const float eo = sSP[g_half][i * 2 + half_wave].exp_old;
+          if (eo != 1.0f) {
+#pragma unroll
+            for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= eo;
+          }
         }
       }
-    } else {
+      {
+        half16 p_frag;
+        const uint4 plo = *reinterpret_cast<const uint4*>(&sSP[g_half][col].p[0]);
+        const uint4 phi = *reinterpret_cast<const uint4*>(&sSP[g_half][col].p[8]);
+        __builtin_memcpy(&p_frag, &plo, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&p_frag) + 16, &phi, 16);
 #pragma unroll
-      for (int32_t i = 0; i < 3; ++i) {
-        const float eo = sSP[g_half][i * 2 + half_wave].exp_old;
-        if (eo != 1.0f) {
-#pragma unroll
-          for (int32_t db = 0; db < 4; ++db) o_acc[db][i] *= eo;
+        for (int32_t db = 0; db < 4; ++db) {
+          half16 v_frag;
+          const int32_t d_col = d_base + db * 16 + col;
+          const uint4 vlo = *reinterpret_cast<const uint4*>(&sVt[d_col][0]);
+          const uint4 vhi = *reinterpret_cast<const uint4*>(&sVt[d_col][8]);
+          __builtin_memcpy(&v_frag, &vlo, 16);
+          __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 16, &vhi, 16);
+          o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, v_frag, o_acc[db]);
+          __builtin_amdgcn_sched_barrier(0);
         }
       }
     }
-    {
-      half16 p_frag;
-      const uint4 plo = *reinterpret_cast<const uint4*>(&sSP[g_half][col].p[0]);
-      const uint4 phi = *reinterpret_cast<const uint4*>(&sSP[g_half][col].p[8]);
-      __builtin_memcpy(&p_frag, &plo, 16);
-      __builtin_memcpy(reinterpret_cast<char*>(&p_frag) + 16, &phi, 16);
-#pragma unroll
-      for (int32_t db = 0; db < 4; ++db) {
-        half16 v_frag;
-        const int32_t d_col = d_base + db * 16 + col;
-        const uint4 vlo = *reinterpret_cast<const uint4*>(&sVt[d_col][0]);
-        const uint4 vhi = *reinterpret_cast<const uint4*>(&sVt[d_col][8]);
-        __builtin_memcpy(&v_frag, &vlo, 16);
-        __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 16, &vhi, 16);
-        o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, v_frag, o_acc[db]);
-        __builtin_amdgcn_sched_barrier(0);
-      }
-    }
+    kb = kb_next;
   }
 
+  if (n_q <= 0) return;
 #pragma unroll
   for (int32_t i = 0; i < 6; ++i) {
     const int32_t r_local = i * 2 + half_wave;
     if (r_local < n_q) {
-      const int32_t r = r_local / 3;
-      const int32_t h = q_head_base + (r_local - r * 3);
+      const int32_t r_off = r_local / 3;
+      const int32_t r = row_base + r_off;
+      const int32_t h = q_head_base + (r_local - r_off * 3);
       if (h < n_q_heads) {
         const size_t p_idx =
             (static_cast<size_t>(r) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(h)) *
@@ -3254,6 +3391,106 @@ __global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6
       }
     }
   }
+}
+
+template <int32_t kKvBits>
+__global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa6_tq(
+    const SoloSpecAttnRowDesc* __restrict__ rows,
+    int32_t n_rows,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  solospec_wmma_gqa_tq_impl<kKvBits, 6, false>(
+      rows, n_rows, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      scale_k, scale_v, rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
+      n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens, num_splits,
+      d_rel, rel_extent, clamp_far_rel_bias, false);
+}
+
+template <int32_t kKvBits>
+__global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_verify_wmma_gqa3_tq(
+    const SoloSpecAttnRowDesc* __restrict__ rows,
+    int32_t n_rows,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias) {
+  solospec_wmma_gqa_tq_impl<kKvBits, 3, false>(
+      rows, n_rows, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      scale_k, scale_v, rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
+      n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens, num_splits,
+      d_rel, rel_extent, clamp_far_rel_bias, false);
+}
+
+template <int32_t kKvBits>
+__global__ void __launch_bounds__(128, 4) k_flash_attn_solospec_draft_wmma_gqa3_m8_tq(
+    const SoloSpecAttnRowDesc* __restrict__ rows,
+    int32_t n_rows,
+    const float* __restrict__ q_in,
+    const int32_t* __restrict__ page_table,
+    int32_t max_pages_per_slot,
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t page_tokens,
+    int32_t swa_window,
+    int32_t swa_ring_tokens,
+    int32_t num_splits,
+    int32_t d_rel,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias,
+    bool prime_far_attn) {
+  solospec_wmma_gqa_tq_impl<kKvBits, 3, true>(
+      rows, n_rows, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
+      scale_k, scale_v, rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o,
+      n_q_heads, n_kv_heads, page_tokens, swa_window, swa_ring_tokens, num_splits,
+      d_rel, rel_extent, clamp_far_rel_bias, prime_far_attn);
 }
 
 // Kernel C: RDNA3.5 (gfx1151) Wave32 WMMA 16x16x16 FP16 tiled FlashAttn-2
@@ -4967,11 +5204,12 @@ __global__ void __launch_bounds__(256) k_stage_tq4_heads_i4(
 }
 
 // Full-INT4 GQA-6 (6 Q-heads x 16 Q-rows = 6 Wave32 warps = 192 threads, K-tile = 64) Global Prefill Attention.
-// Zero pmax/pack8 shuffles (-128 ds_bpermutes/tile!), 0 in-loop V transpose, 0-conflict 8B sVt reads,
-// 20.25 KiB LDS (3 full WGs/WGP!) via 2-nibbles/byte packed sP[6][16][48], and BOTH QK^T (i4 x i4)
-// + PV (u4 x i4) on 110.8 TOPS INT4 WMMA!
-__global__ void __launch_bounds__(192, 2)
-k_flash_attn_prefill_gqa6_q32_k64_tq4_i4(
+// Shared 6-wave (192-thread) Full-INT4 Global Prefill Attention implementation for both
+// GQA-6 (6 Q-heads x 16 Q-rows/WG) and GQA-3 (3 Q-heads x 32 Q-rows/WG).
+// Zero pmax/pack8 shuffles, 0 in-loop V transpose, 0-conflict 8B sVt reads,
+// 20,736 B LDS (3 full WGs/WGP!), and BOTH QK^T (i4 x i4) + PV (u4 x i4) on 110.8 TOPS INT4 WMMA!
+template <int32_t kGqa>
+__device__ __forceinline__ void flash_attn_prefill_gqa_q32_k64_tq4_i4_impl(
     const AttentionRowDesc* __restrict__ rows,
     int32_t row_base,
     int32_t span_rows,
@@ -4993,9 +5231,11 @@ k_flash_attn_prefill_gqa6_q32_k64_tq4_i4(
     const float* __restrict__ r_clipped,
     const float* __restrict__ rel_bias_w,
     uint16_t* __restrict__ out_bf16) {
+  static_assert(kGqa == 3 || kGqa == 6, "kGqa must be 3 or 6");
+  constexpr int32_t kWgQRows = (kGqa == 3) ? 32 : 16;
   int32_t kv_h = static_cast<int32_t>(blockIdx.x);
   int32_t q_tile = static_cast<int32_t>(blockIdx.y);
-  if (n_q_heads == 48 && n_kv_heads == 8 && gridDim.x == 8 && gridDim.y >= 8) {
+  if (n_q_heads == kGqa * 8 && n_kv_heads == 8 && gridDim.x == 8 && gridDim.y >= 8) {
     const int32_t tiles = static_cast<int32_t>(gridDim.y);
     if (q_tile < (tiles & ~7)) {
       const int32_t group = q_tile & 7;
@@ -5004,12 +5244,15 @@ k_flash_attn_prefill_gqa6_q32_k64_tq4_i4(
     }
     q_tile = tiles - 1 - q_tile;
   }
-  const int32_t w_q = q_tile * 16;
+  const int32_t wg_q = q_tile * kWgQRows;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t wave = tid >> 5;   // 0..5 (6 Q-heads of kv_h)
+  const int32_t wave = tid >> 5;   // 0..5
   const int32_t lane = tid & 31;   // 0..31
-  const int32_t h = kv_h * 6 + wave;
-  if (w_q >= span_rows || kv_h >= n_kv_heads || h >= n_q_heads) return;
+  const int32_t q_sub = (kGqa == 3) ? (wave / 3) : 0;
+  const int32_t g_head = (kGqa == 3) ? (wave - q_sub * 3) : wave;
+  const int32_t w_q = wg_q + q_sub * 16;
+  const int32_t h = kv_h * kGqa + g_head;
+  if (wg_q >= span_rows || kv_h >= n_kv_heads) return;
 
   using float8 = kps::keel::gpu_compat::f32_vec8_t;
   using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
@@ -5032,10 +5275,12 @@ k_flash_attn_prefill_gqa6_q32_k64_tq4_i4(
   constexpr float kLog2E = 1.4426950408889634074f;
   const float scale_log2e = rsqrtf(128.0f) * kLog2E;
 
-  const int32_t w_rows = ((span_rows - w_q) < 16) ? (span_rows - w_q) : 16;
-  const int32_t w_first_qpos = rows[row_base + w_q].pos;
-  const int32_t w_last_qpos = w_first_qpos + w_rows - 1;
-  const int32_t k_limit = w_last_qpos + 1;
+  const int32_t wg_rows = ((span_rows - wg_q) < kWgQRows) ? (span_rows - wg_q) : kWgQRows;
+  const int32_t w_rows =
+      (h < n_q_heads && w_q < span_rows) ? (((span_rows - w_q) < 16) ? (span_rows - w_q) : 16) : 0;
+  const int32_t w_first_qpos = (w_rows > 0) ? rows[row_base + w_q].pos : 0;
+  const int32_t wg_last_qpos = rows[row_base + wg_q + wg_rows - 1].pos;
+  const int32_t k_limit = wg_last_qpos + 1;
   const int32_t col = lane & 15;
   const int32_t half_wave = lane >> 4;
 
@@ -5193,7 +5438,7 @@ k_flash_attn_prefill_gqa6_q32_k64_tq4_i4(
 
     // 2) Online softmax with tile-local u4 [0..15] quantization — ZERO pmax shuffles, ZERO pack8 shuffles!
     const bool far_unmasked =
-        (kn == 64) && !clamp_far_rel_bias &&
+        (w_rows > 0) && (kn == 64) && !clamp_far_rel_bias &&
         (kb + 63 <= w_first_qpos) && ((w_first_qpos - (kb + 63)) >= rel_extent);
 
     int32_t hw_sm = half_wave;
@@ -5446,6 +5691,64 @@ k_flash_attn_prefill_gqa6_q32_k64_tq4_i4(
       __builtin_amdgcn_sched_barrier(0);
     }
   }
+}
+
+__global__ void __launch_bounds__(192, 2)
+k_flash_attn_prefill_gqa6_q32_k64_tq4_i4(
+    const AttentionRowDesc* __restrict__ rows,
+    int32_t row_base,
+    int32_t span_rows,
+    const float* __restrict__ q_in,
+    const uint4* __restrict__ k_i4,
+    const float* __restrict__ k_sc,
+    const uint4* __restrict__ vt_i4,
+    const float* __restrict__ v_blk_sc,
+    int32_t kv_tokens_stride,
+    int32_t kv_blk64_stride,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ sink_logits,
+    const float* __restrict__ gate_in,
+    float* __restrict__ out,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    uint16_t* __restrict__ out_bf16) {
+  flash_attn_prefill_gqa_q32_k64_tq4_i4_impl<6>(
+      rows, row_base, span_rows, q_in, k_i4, k_sc, vt_i4, v_blk_sc,
+      kv_tokens_stride, kv_blk64_stride, rel_bias_preproj, sink_logits, gate_in, out,
+      n_q_heads, n_kv_heads, rel_extent, clamp_far_rel_bias, r_clipped, rel_bias_w, out_bf16);
+}
+
+__global__ void __launch_bounds__(192, 2)
+k_flash_attn_prefill_gqa3_q32_k64_tq4_i4(
+    const AttentionRowDesc* __restrict__ rows,
+    int32_t row_base,
+    int32_t span_rows,
+    const float* __restrict__ q_in,
+    const uint4* __restrict__ k_i4,
+    const float* __restrict__ k_sc,
+    const uint4* __restrict__ vt_i4,
+    const float* __restrict__ v_blk_sc,
+    int32_t kv_tokens_stride,
+    int32_t kv_blk64_stride,
+    const float* __restrict__ rel_bias_preproj,
+    const float* __restrict__ sink_logits,
+    const float* __restrict__ gate_in,
+    float* __restrict__ out,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t rel_extent,
+    bool clamp_far_rel_bias,
+    const float* __restrict__ r_clipped,
+    const float* __restrict__ rel_bias_w,
+    uint16_t* __restrict__ out_bf16) {
+  flash_attn_prefill_gqa_q32_k64_tq4_i4_impl<3>(
+      rows, row_base, span_rows, q_in, k_i4, k_sc, vt_i4, v_blk_sc,
+      kv_tokens_stride, kv_blk64_stride, rel_bias_preproj, sink_logits, gate_in, out,
+      n_q_heads, n_kv_heads, rel_extent, clamp_far_rel_bias, r_clipped, rel_bias_w, out_bf16);
 }
 #endif
 
