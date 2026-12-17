@@ -858,6 +858,35 @@ void test_litetree_gumbel_and_tree_builder() {
     local = {};
     assert(!local.retired && !local.permit());
   }
+  {
+    // Sunk-cost split-timing mode: skips verify (N=1) on weak drafts, picks N=2 on
+    // d1-only drafts, N=3/4 only when marginal verify cost beats marginal expected tokens.
+    B4VerifyCosts split{};
+    split.settle_split(1, 1, 0.0, 60.0);
+    split.settle_split(1, 1, 0.0, 60.0);
+    assert(split.permit());
+    // Cold warmup skips N=2 on dead draft (p1 < 0.20), probes N=2 on decent draft.
+    assert(split.width({1.0, 0.12, 0.05, 0.02}) == 1);
+    assert(split.width({1.0, 0.85, 0.10, 0.05}) == 2);
+    // Skipping verify still accounts sunk draft_ms honestly against budget without polluting ord_ms.
+    split.settle_split(1, 1, 20.0, 60.0);
+    assert(split.verify_ms[1] == 60.0 && split.paid_steps == 1 && split.paid_tokens == 1);
+    // Warm N=2 verify_ms = 75 ms (marginal +15 ms = 0.25 * ord_ms).
+    split.settle_split(2, 2, 20.0, 95.0);  // cold graph
+    split.settle_split(2, 2, 20.0, 75.0);  // warm graph replaces cold
+    assert(split.width({1.0, 0.18, 0.05, 0.02}) == 1);   // 0.18*60 = 10.8 < 15 -> skip!
+    assert(split.width({1.0, 0.90, 0.10, 0.05}) == 2);   // 0.90*60 = 54 > 15; d2 6 < 15 -> N=2
+    assert(split.width({1.0, 0.90, 0.50, 0.05}) == 3);   // d2 30 > 15; d3 3 < 15 -> N=3
+    assert(split.width({1.0, 0.90, 0.70, 0.45}) == 4);   // d3 27 > 15 -> N=4
+    // Once N=3/4 are observed with higher marginal cost, selector respects actual timings.
+    split.observe_verify(3, 95.0);
+    split.observe_verify(3, 95.0);  // +20 ms over N=2
+    split.observe_verify(4, 120.0);
+    split.observe_verify(4, 120.0); // +25 ms over N=3
+    assert(split.width({1.0, 0.90, 0.30, 0.10}) == 2);   // 0.30*60=18 < 20 -> stays N=2
+    assert(split.width({1.0, 0.90, 0.50, 0.30}) == 3);   // 0.50*60=30 > 20; 0.30*60=18 < 25 -> N=3
+    assert(split.width({1.0, 0.90, 0.50, 0.50}) == 4);   // 0.50*60=30 > 25 -> N=4
+  }
   const std::array<double, 4> weak{1, 0.85, 0.06, 0.03};
   for (int width : {4, 4, 3, 3, 2, 2}) {
     assert(costs.width(weak) == width);

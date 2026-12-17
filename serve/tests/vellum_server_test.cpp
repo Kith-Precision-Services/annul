@@ -171,6 +171,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   void set_looped(bool on) { arch_.is_looped = on; }
   void set_solospec_enabled(bool on) { solospec_loaded_ = on; }
   void set_solospec_decoy_branch(bool on) { solospec_decoy_branch_ = on; }
+  void set_solospec_weak_draft(bool on) { solospec_weak_draft_ = on; }
   void set_gpu_argmax_mode(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
     gpu_argmax_mode_ = on;
@@ -494,10 +495,10 @@ class ScriptedVellumBackend final : public VellumHipBackend {
               static_cast<std::size_t>(k);
           if (k == 0) {
             ores.cand_tokens[idx] = t0;
-            ores.cand_logprobs[idx] = -0.35f;
+            ores.cand_logprobs[idx] = solospec_weak_draft_ ? -2.30f : -0.35f;
           } else if (k == 1) {
             ores.cand_tokens[idx] = t1;
-            ores.cand_logprobs[idx] = -0.60f;
+            ores.cand_logprobs[idx] = solospec_weak_draft_ ? -2.60f : -0.60f;
           } else {
             ores.cand_tokens[idx] = (true_tok + k + 2) % arch_.vocab_unpadded;
             ores.cand_logprobs[idx] = -3.0f - static_cast<float>(k);
@@ -563,6 +564,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   bool dspark_loaded_{true};
   bool solospec_loaded_{false};
   bool solospec_decoy_branch_{false};
+  bool solospec_weak_draft_{false};
   bool gpu_argmax_mode_{false};
   std::vector<SlotData> slots_;
   std::vector<int32_t> target_seq_;
@@ -1102,6 +1104,57 @@ void test_solospec_tree_carry_and_tool_grammar() {
   server.stop();
 }
 
+void test_solospec_adaptive_b4_skip_verify() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
+                                static_cast<int32_t>(tok.eos_id), /*vocab_pad=*/8);
+  backend.set_looped(false);
+  backend.set_dspark_enabled(false);
+  backend.set_solospec_enabled(true);
+  backend.set_solospec_weak_draft(true);
+  VellumHipInitOptions iopts{};
+  iopts.max_slots = 2;
+  iopts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(iopts, err));
+
+  const auto id_of = [&](const std::string& s) { return find_piece_id(tok, s); };
+  const std::vector<int32_t> text_seq{
+      id_of("<|message_model|>"),
+      id_of("<|content_text|>"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("<|end_message|>"),
+      id_of("<|content_model_end_sampling|>"),
+  };
+  backend.set_script(text_seq);
+
+  VellumServerConfig cfg;
+  cfg.model_alias = "vellum-solospec";
+  cfg.max_slots = 2;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  cfg.enable_solospec = true;
+  cfg.solospec_block = 4;
+  cfg.solospec_verify_nodes = 4;
+  cfg.solospec_tree_mode = true;
+  cfg.adaptive_b4 = true;
+
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+  const std::string req =
+      R"({"model":"vellum-solospec","messages":[{"role":"user","content":"Say hello twice"}],"temperature":0,"max_tokens":32,"cache_prompt":false})";
+  const auto r = server.handle_chat_json(req, "ss-skip-verify-scope");
+  assert(!r.is_error && r.http_status == 200);
+  assert(r.body.find("Hello worldHello world") != std::string::npos);
+  // Weak drafts (p1 ~ 0.10) should trigger N=1 skip-verify without ever launching a tree commit.
+  assert(backend.solospec_calls() >= 1);
+  assert(backend.solospec_tree_commits() == 0);
+  server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1111,6 +1164,7 @@ int main() {
   test_inkling_tool_grammar_and_concurrent_batching();
   test_gpu_argmax_skip_d2h_and_constraint_fallback();
   test_solospec_tree_carry_and_tool_grammar();
+  test_solospec_adaptive_b4_skip_verify();
   std::cout << "PASS annul_vellum_server_test\n";
   return 0;
 }

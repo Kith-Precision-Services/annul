@@ -2329,6 +2329,7 @@ class VellumServer {
                                cfg_.solospec_verify_nodes == 4;
       const auto t_step0 = (step_prof || adaptive_b4) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       bool measure_b4 = false;
+      double b4_draft_ms = 0.0;
       const auto elapsed_step = [&] {
         return std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_step0).count();
@@ -2547,10 +2548,12 @@ class VellumServer {
             }
             kps::keel::VellumSoloSpecBatchResult sres{};
             std::string derr;
-            const auto t_ds0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto t_ds0 = (step_prof || adaptive_b4) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const bool ss_ok = backend_.solospec_draft_many(sreq, sres, derr);
-            if (step_prof) {
-              dspark_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count();
+            if (step_prof || adaptive_b4) {
+              const double dm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count();
+              if (step_prof) dspark_ms = dm;
+              if (adaptive_b4) b4_draft_ms = dm;
             }
             if (!ss_ok && is_unrecoverable_kfd_fault(derr)) {
               fatal_fault_.store(true, std::memory_order_release);
@@ -2642,7 +2645,12 @@ class VellumServer {
                           s.pending_input_token, s.kv_len, eff_verify, dcands, plan,
                           cfg_.solospec_litetree, nullptr, vocab_unpadded_,
                           owner_h, hidden_d, hedge, emb_lookup, measure_b4 ? &s.b4_costs : nullptr) ||
-                      (measure_b4 ? (plan.n_nodes < 2 || plan.n_nodes > eff_verify) : plan.n_nodes != eff_verify)) {
+                      (measure_b4 ? (plan.n_nodes < 1 || plan.n_nodes > eff_verify) : plan.n_nodes != eff_verify)) {
+                    all_ok = false;
+                    break;
+                  }
+                  if (measure_b4 && plan.n_nodes == 1) {
+                    // Post-draft sunk-cost pricing chose N=1: skip speculative verify and run ordinary decode.
                     all_ok = false;
                     break;
                   }
@@ -2683,7 +2691,7 @@ class VellumServer {
 
         const int32_t max_draft_cap =
             std::min<int32_t>(cfg_.draft_max, kps::keel::kVellumMaxDecodeRowsPerOwner - 1);
-        if (!step_used_solospec && K > 0 && cfg_.enable_dspark && backend_.dspark_ready() && max_draft_cap >= 1) {
+        if (!step_used_solospec && b4_draft_ms == 0.0 && K > 0 && cfg_.enable_dspark && backend_.dspark_ready() && max_draft_cap >= 1) {
           int32_t cohort_max_draft = max_draft_cap;
           bool eligible = true;
           for (int32_t i = 0; i < K; ++i) {
@@ -3232,7 +3240,12 @@ class VellumServer {
           std::string finish_reason;
           const bool cont = on_generated_token(s, tok, finish_reason);
           if (adaptive_b4 && !s.step_is_solospec && frame.prefill_owners == 0) {
-            s.b4_costs.settle(1, 1, elapsed_step());
+            const double step_ms = elapsed_step();
+            if (b4_draft_ms > 0.0) {
+              s.b4_costs.settle_split(1, 1, b4_draft_ms, std::max(0.001, step_ms - b4_draft_ms));
+            } else {
+              s.b4_costs.settle_split(1, 1, 0.0, step_ms);
+            }
             s.carry_state.clear();
           }
           if (!cont) {
@@ -3266,7 +3279,10 @@ class VellumServer {
             auto& s = *dc.slot;
             s.kv_len = s.snapshot_base_pos + dc.keep_count;
             if (measure_b4 && !dc.cancelled && !dc.finished) {
-              s.b4_costs.settle(s.step_tree.n_nodes, dc.keep_count, elapsed_step());
+              const double step_ms = elapsed_step();
+              s.b4_costs.settle_split(
+                  s.step_tree.n_nodes, dc.keep_count, b4_draft_ms,
+                  std::max(0.001, step_ms - b4_draft_ms));
             }
             s.snapshot_active = false;
             s.dspark_taps_stale = !capture_taps;

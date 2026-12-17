@@ -547,6 +547,33 @@ __device__ __forceinline__ float2 dev_tq4_unpack2_lut_f32(
   return make_float2(c0 * sc, c1 * sc);
 }
 
+// Unpack 4 consecutive 4-bit nibbles into float4 via 1-instruction Wave32 permute LUT (0 .rodata loads).
+__device__ __forceinline__ float4 dev_tq4_unpack4_lut_f32(
+    uint16_t packed4, float lut_reg, float sc) noexcept {
+  const float c0 = __shfl(lut_reg, static_cast<int>(packed4 & 0x0fu), 16);
+  const float c1 = __shfl(lut_reg, static_cast<int>((packed4 >> 4u) & 0x0fu), 16);
+  const float c2 = __shfl(lut_reg, static_cast<int>((packed4 >> 8u) & 0x0fu), 16);
+  const float c3 = __shfl(lut_reg, static_cast<int>((packed4 >> 12u) & 0x0fu), 16);
+  return make_float4(c0 * sc, c1 * sc, c2 * sc, c3 * sc);
+}
+
+// Unpack 8 consecutive 4-bit nibbles into 8 x fp16_t (uint4) via Wave32 permute LUT (0 .rodata loads).
+__device__ __forceinline__ uint4 dev_tq4_unpack8_lut_f16(
+    uint32_t packed8, float lut_reg, float sc) noexcept {
+  kps::keel::gpu_compat::fp16_t h[8];
+  h[0] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>(packed8 & 0x0fu), 16) * sc);
+  h[1] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 4u) & 0x0fu), 16) * sc);
+  h[2] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 8u) & 0x0fu), 16) * sc);
+  h[3] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 12u) & 0x0fu), 16) * sc);
+  h[4] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 16u) & 0x0fu), 16) * sc);
+  h[5] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 20u) & 0x0fu), 16) * sc);
+  h[6] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 24u) & 0x0fu), 16) * sc);
+  h[7] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 28u) & 0x0fu), 16) * sc);
+  uint4 out;
+  __builtin_memcpy(&out, h, 16);
+  return out;
+}
+
 // Unpack 2 consecutive 4-bit nibbles (1 byte) into float2 scaled by `sc`.
 __device__ __forceinline__ float2 dev_tq4_unpack2_f32(uint8_t packed2, float sc) noexcept {
   return make_float2(
