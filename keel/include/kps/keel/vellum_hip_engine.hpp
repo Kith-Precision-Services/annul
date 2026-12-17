@@ -10408,6 +10408,12 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_fdot2_c1 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_fdot2_c4 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_fdot2_c8 = nullptr;
+  const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c1 = nullptr;
+  const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c4 = nullptr;
+  const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c8 = nullptr;
+  const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_fdot2_lds8_c1 = nullptr;
+  const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_fdot2_lds8_c4 = nullptr;
+  const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_fdot2_lds8_c8 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_wmma64_bf16 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_wmma128_bf16 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_wmma64_bf16 = nullptr;
@@ -10928,6 +10934,19 @@ struct CatalystKernelTable {
       ro("hip_attn", "k_flash_attn_solospec_gqa6_6w_direct_wave32", "ILi8ELi2E", flash_attn_solospec_gqa6_6w_direct_tq8_mr2);
       ro("hip_attn", "k_flash_attn_solospec_draft_wmma_gqa3_tq", "ILi4E", flash_attn_solospec_draft_wmma_gqa3_tq4);
       ro("hip_attn", "k_flash_attn_solospec_draft_wmma_gqa3_tq", "ILi8E", flash_attn_solospec_draft_wmma_gqa3_tq8);
+      {
+        std::string opt_e3;
+        auto ro_ink = [&](std::string_view fn, std::string_view sfx, const CatalystKernelInfo*& dst) {
+          opt_e3.clear();
+          (void)resolve_hsaco_kernel(mod, "inkwell_moe_soa", "hip_kernels", fn, sfx, dst, opt_e3);
+        };
+        ro_ink("k_inkwell_moe_w13_iq2xxs_soa_fdot2_lds8", "ILi1E", inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c1);
+        ro_ink("k_inkwell_moe_w13_iq2xxs_soa_fdot2_lds8", "ILi4E", inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c4);
+        ro_ink("k_inkwell_moe_w13_iq2xxs_soa_fdot2_lds8", "ILi8E", inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c8);
+        ro_ink("k_inkwell_moe_w2_iq2s_soa_fdot2_lds8", "ILi1E", inkwell_moe_w2_iq2s_soa_fdot2_lds8_c1);
+        ro_ink("k_inkwell_moe_w2_iq2s_soa_fdot2_lds8", "ILi4E", inkwell_moe_w2_iq2s_soa_fdot2_lds8_c4);
+        ro_ink("k_inkwell_moe_w2_iq2s_soa_fdot2_lds8", "ILi8E", inkwell_moe_w2_iq2s_soa_fdot2_lds8_c8);
+      }
       ro("engine_hip_kernels", "k_engine_solospec_embed_bf16", "E", solospec_embed_bf16);
       ro("engine_hip_kernels", "k_engine_solospec_embed_q8_0", "E", solospec_embed_q8_0);
       ro("engine_hip_kernels", "k_engine_lora_down_f16", "E", lora_down_f16);
@@ -17258,13 +17277,17 @@ class VellumHipEngine final : public VellumHipBackend {
     const int32_t dec_swa_splits = dec_spans.empty() ? 1 : select_dec_splits(true);
     int32_t dec_glob_splits = dec_spans.empty() ? 1 : select_dec_splits(false);
 #if defined(ANNUL_HAS_CATALYST_AQL)
-    if (ss_draft && k_.flash_attn_solospec_draft_wmma_gqa3_tq4 == nullptr &&
-        !arch_.is_looped && arch_.hidden == 4608 && H == 48 && KV == 8 &&
-        hd == 128 && frame.decode_owners == 1 && M_pf == 0 &&
+    if (!arch_.is_looped && arch_.hidden == 4608 && H == 48 && KV == 8 &&
+        hd == 128 && frame.decode_owners == 1 && M_pf == 0 && M_dec >= 1 && M_dec <= 4 &&
         opts_.global_kv_quant == tq_kv::VellumKvQuantMode::TQ4) {
       const size_t capacity = std::min({dev_scratch_.split_m.bytes, dev_scratch_.split_l.bytes,
                                         dev_scratch_.split_o.bytes / 128}) / (sizeof(float) * 48);
-      dec_glob_splits = inkwell_draft_partitions(max_dec_pos + 1, M_dec, capacity, dec_glob_splits);
+      if (ss_draft && k_.flash_attn_solospec_draft_wmma_gqa3_tq4 == nullptr) {
+        dec_glob_splits = inkwell_draft_partitions(max_dec_pos + 1, M_dec, capacity, dec_glob_splits);
+      } else if ((max_dec_pos + 1) >= 16384 && capacity >= static_cast<size_t>(M_dec) * 64u) {
+        // Uniform 64 splits across M=1..4 at >=16k ctx (512 WGs across 40 CUs, bit-exact M=1..4 parity).
+        dec_glob_splits = 64;
+      }
     }
 #endif
     const bool dec_swa_wmma =
@@ -22793,6 +22816,22 @@ class VellumHipEngine final : public VellumHipBackend {
         } else if (dl.gu_soa) {
           const uint32_t w13_soa_gx = static_cast<uint32_t>((layer_inter + 7) / 8);
           if (dl.gu_fmt == VellumQuantFormat::IQ2_XXS) {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+            const auto* lds8_w13 =
+                (M == 1) ? k_.inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c1
+                         : ((moe_tile_rows <= 4) ? k_.inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c4
+                                                 : k_.inkwell_moe_w13_iq2xxs_soa_fdot2_lds8_c8);
+            if (lds8_w13 != nullptr) {
+              (void)active_burst_->emit(
+                  lds8_w13, static_cast<uint32_t>((layer_inter + 15) / 16), w13_gy, 1u, 256u, 1u, 1u,
+                  static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride, d_norm,
+                  static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                  static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr),
+                  static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                  static_cast<float*>(dev_scratch_.moe_mid.dev_ptr),
+                  D, layer_inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta);
+            } else
+#endif
             if (M == 1) {
               VELLUM_GPU_LAUNCH(
                   inkwell_moe_w13_iq2xxs_soa_fdot2_c1,
@@ -23433,6 +23472,23 @@ class VellumHipEngine final : public VellumHipBackend {
         } else if (dl.dn_soa) {
           const uint32_t w2_soa_gx = static_cast<uint32_t>((D + 15) / 16);
           if (dl.dn_fmt == VellumQuantFormat::IQ2_S) {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+            const auto* lds8_w2 =
+                (M == 1) ? k_.inkwell_moe_w2_iq2s_soa_fdot2_lds8_c1
+                         : ((moe_tile_rows <= 4) ? k_.inkwell_moe_w2_iq2s_soa_fdot2_lds8_c4
+                                                 : k_.inkwell_moe_w2_iq2s_soa_fdot2_lds8_c8);
+            if (lds8_w2 != nullptr) {
+              (void)active_burst_->emit(
+                  lds8_w2, static_cast<uint32_t>((D + 31) / 32), w2_gy, 1u, 256u, 1u, 1u,
+                  static_cast<const uint8_t*>(dl.dn_exps.dev_ptr), dl.dn_expert_stride,
+                  static_cast<const float*>(dev_scratch_.moe_mid.dev_ptr),
+                  static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                  static_cast<const int32_t*>(dev_scratch_.bucket_slot.dev_ptr),
+                  static_cast<const uint64_t*>(dev_iq2s_cb_.dev_ptr),
+                  static_cast<float*>(dev_scratch_.moe_slot_out.dev_ptr),
+                  D, layer_inter, layer_stored_dn_inter);
+            } else
+#endif
             if (M == 1) {
               VELLUM_GPU_LAUNCH(
                   inkwell_moe_w2_iq2s_soa_fdot2_c1,

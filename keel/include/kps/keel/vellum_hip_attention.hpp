@@ -1104,6 +1104,65 @@ __device__ __forceinline__ float4 attn_half4_load(const uint16_t* p) noexcept {
                      static_cast<float>(h[2]), static_cast<float>(h[3]));
 }
 
+// Shared double-buffered 6-wave cooperative far-page KV loop:
+// Overlaps DRAM load + TQ4 LUT unpack of tile t0+6 with compute on tile t0,
+// halving __syncthreads() barriers (1 per 6 tokens) with bit-exact FMA order.
+template <int32_t kKvBits, typename AccumFn>
+__device__ __forceinline__ void attn_far_page_6w_db(
+    const uint16_t* __restrict__ pool_k,
+    const uint16_t* __restrict__ pool_v,
+    const uint16_t* __restrict__ scale_k,
+    const uint16_t* __restrict__ scale_v,
+    size_t page_head_base,
+    size_t head_stride,
+    int32_t w_lo,
+    int32_t w_hi,
+    int32_t g,
+    int32_t lane,
+    int32_t d4,
+    float tq4_lut,
+    bool active_head,
+    float4 (&s_k)[2][6][32],
+    float4 (&s_v)[2][6][32],
+    AccumFn&& accum_fn) noexcept {
+  if (w_lo >= w_hi) return;
+  int32_t cur = 0;
+  const int32_t nt0 = ((w_hi - w_lo) < 6) ? (w_hi - w_lo) : 6;
+  if (g < nt0) {
+    const size_t h_idx = page_head_base + static_cast<size_t>(w_lo + g) * head_stride;
+    s_k[0][g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_k, scale_k, h_idx, d4, tq4_lut);
+    s_v[0][g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_v, scale_v, h_idx, d4, tq4_lut);
+  }
+  __syncthreads();
+  for (int32_t t0 = w_lo; t0 < w_hi; t0 += 6) {
+    const int32_t nt = ((w_hi - t0) < 6) ? (w_hi - t0) : 6;
+    const int32_t t_next = t0 + 6;
+    const int32_t nt_next = (t_next < w_hi) ? (((w_hi - t_next) < 6) ? (w_hi - t_next) : 6) : 0;
+    const int32_t nxt = cur ^ 1;
+    float4 nk = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 nv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (g < nt_next) {
+      const size_t h_idx = page_head_base + static_cast<size_t>(t_next + g) * head_stride;
+      nk = attn_load_kv4_f32_lut<kKvBits>(pool_k, scale_k, h_idx, d4, tq4_lut);
+      nv = attn_load_kv4_f32_lut<kKvBits>(pool_v, scale_v, h_idx, d4, tq4_lut);
+    }
+    if (active_head) {
+      for (int32_t j = 0; j < nt; ++j) {
+        accum_fn(s_k[cur][j][lane], s_v[cur][j][lane]);
+      }
+    }
+    if (nt_next > 0) {
+      if (g < nt_next) {
+        s_k[nxt][g][lane] = nk;
+        s_v[nxt][g][lane] = nv;
+      }
+      __syncthreads();
+      cur = nxt;
+    }
+  }
+  __syncthreads();
+}
+
 // Kernel B3: GQA-3 + Multi-Row-Span Vectorized Split-KV Decode/Verify FlashAttn-2 (head_dim=128).
 // Handles BOTH Global (swa_ring_tokens=0, num_splits=32) and SWA (swa_ring_tokens=2048, num_splits=8)!
 // Grid: (n_kv_heads, n_dec_spans, num_splits), Block: 96 (3 Wave32 warps = 3 GQA Q heads sharing kv_h).
@@ -1306,24 +1365,14 @@ __device__ __forceinline__ void decode_split_part_gqa_impl(
         };
         if constexpr (kGqaGroup == 6 && kKvBits != 16) {
           if ((kv_h + 1) * 6 <= n_q_heads) {
-            alignas(16) __shared__ float4 s_k[6][32];
-            alignas(16) __shared__ float4 s_v[6][32];
+            alignas(16) __shared__ float4 s_k[2][6][32];
+            alignas(16) __shared__ float4 s_v[2][6][32];
             const size_t page_head_base =
                 static_cast<size_t>(phys) * static_cast<size_t>(page_tokens) * head_stride +
                 static_cast<size_t>(kv_h);
-            for (int32_t t0 = w_lo; t0 < w_hi; t0 += 6) {
-              const int32_t nt = ((w_hi - t0) < 6) ? (w_hi - t0) : 6;
-              if (g < nt) {
-                const size_t h_idx = page_head_base + static_cast<size_t>(t0 + g) * head_stride;
-                s_k[g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_k, scale_k, h_idx, d4, tq4_lut);
-                s_v[g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_v, scale_v, h_idx, d4, tq4_lut);
-              }
-              __syncthreads();
-              for (int32_t j = 0; j < nt; ++j) {
-                accum_far(s_k[j][lane], s_v[j][lane]);
-              }
-              __syncthreads();
-            }
+            attn_far_page_6w_db<kKvBits>(
+                pool_k, pool_v, scale_k, scale_v, page_head_base, head_stride,
+                w_lo, w_hi, g, lane, d4, tq4_lut, true, s_k, s_v, accum_far);
           } else {
             for (int32_t within = w_lo; within < w_hi; ++within, head_idx += head_stride) {
               const float4 kv = attn_load_kv4_f32_lut<kKvBits>(pool_k, scale_k, head_idx, d4, tq4_lut);
@@ -5541,8 +5590,8 @@ __device__ __forceinline__ void solospec_gqa6_6w_wave32_impl(
       }
     };
 
-    alignas(16) __shared__ float4 s_k[6][32];
-    alignas(16) __shared__ float4 s_v[6][32];
+    alignas(16) __shared__ float4 s_k[2][6][32];
+    alignas(16) __shared__ float4 s_v[2][6][32];
 
     const int32_t first_pg = union_start / page_tokens;
     const int32_t last_pg = (union_end - 1) / page_tokens;
@@ -5580,33 +5629,35 @@ __device__ __forceinline__ void solospec_gqa6_6w_wave32_impl(
           }
         }
       }
-      if (all_prefix_far) all_prefix_interior = false;
+      if (all_prefix_far) {
+        attn_far_page_6w_db<kKvBits>(
+            pool_k, pool_v, scale_k, scale_v, page_head_base, head_stride,
+            w_lo, w_hi, g, lane, d4, tq4_lut, active_head, s_k, s_v,
+            [&](const float4& kv, const float4& vv) __attribute__((always_inline)) {
+#pragma unroll
+              for (int32_t r = 0; r < kMaxRows; ++r) {
+                if (r < n_r) accum_row(r, kv, vv, rb_far_log2[r]);
+              }
+            });
+        continue;
+      }
 
       for (int32_t t0 = w_lo; t0 < w_hi; t0 += 6) {
         const int32_t nt = ((w_hi - t0) < 6) ? (w_hi - t0) : 6;
         if (g < nt) {
           const size_t h_idx = page_head_base + static_cast<size_t>(t0 + g) * head_stride;
-          s_k[g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_k, scale_k, h_idx, d4, tq4_lut);
-          s_v[g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_v, scale_v, h_idx, d4, tq4_lut);
+          s_k[0][g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_k, scale_k, h_idx, d4, tq4_lut);
+          s_v[0][g][lane] = attn_load_kv4_f32_lut<kKvBits>(pool_v, scale_v, h_idx, d4, tq4_lut);
         }
         __syncthreads();
 
         if (active_head) {
           const int32_t tile_k0 = page_k0 + t0;
           const int32_t tile_k1 = tile_k0 + nt;
-          if (all_prefix_far) {
+          if (all_prefix_interior) {
             for (int32_t j = 0; j < nt; ++j) {
-              const float4 kv = s_k[j][lane];
-              const float4 vv = s_v[j][lane];
-#pragma unroll
-              for (int32_t r = 0; r < kMaxRows; ++r) {
-                if (r < n_r) accum_row(r, kv, vv, rb_far_log2[r]);
-              }
-            }
-          } else if (all_prefix_interior) {
-            for (int32_t j = 0; j < nt; ++j) {
-              const float4 kv = s_k[j][lane];
-              const float4 vv = s_v[j][lane];
+              const float4 kv = s_k[0][j][lane];
+              const float4 vv = s_v[0][j][lane];
               const int32_t kp = tile_k0 + j;
 #pragma unroll
               for (int32_t r = 0; r < kMaxRows; ++r) {
@@ -5637,8 +5688,8 @@ __device__ __forceinline__ void solospec_gqa6_6w_wave32_impl(
             }
             if (tile_prefix_interior) {
               for (int32_t j = 0; j < nt; ++j) {
-                const float4 kv = s_k[j][lane];
-                const float4 vv = s_v[j][lane];
+                const float4 kv = s_k[0][j][lane];
+                const float4 vv = s_v[0][j][lane];
                 const int32_t kp = tile_k0 + j;
 #pragma unroll
                 for (int32_t r = 0; r < kMaxRows; ++r) {
@@ -5658,8 +5709,8 @@ __device__ __forceinline__ void solospec_gqa6_6w_wave32_impl(
             } else {
               for (int32_t j = 0; j < nt; ++j) {
                 const int32_t kp = tile_k0 + j;
-                const float4 kv = s_k[j][lane];
-                const float4 vv = s_v[j][lane];
+                const float4 kv = s_k[0][j][lane];
+                const float4 vv = s_v[0][j][lane];
 #pragma unroll
                 for (int32_t r = 0; r < kMaxRows; ++r) {
                   if (r < n_r && kp >= s_start[r] && kp < s_end[r]) {
