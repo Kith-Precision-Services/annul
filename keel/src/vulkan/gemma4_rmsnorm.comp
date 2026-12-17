@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Scaled & unscaled RMSNorm (eps = 1e-6).
+// mode == 0: scaled RMSNorm with F32 weights
+// mode == 1: unscaled RMSNorm (v_norm / embed_vision / embed_audio)
+// mode == 2: scaled RMSNorm with BF16 weights
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    float x_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    uint w_words[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint mode; // 0 = F32 weight, 1 = unscaled, 2 = BF16 weight
+    float eps;
+} pc;
+
+shared float s_sum[256];
+
+float read_weight(uint j) {
+    if (pc.mode == 1u) return 1.0;
+    if (pc.mode == 0u) return uintBitsToFloat(w_words[j]);
+    uint p = w_words[j >> 1u];
+    uint h = ((j & 1u) == 0u) ? (p & 0xFFFFu) : (p >> 16u);
+    return uintBitsToFloat(h << 16u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.rows) return;
+
+    uint base = row * pc.cols;
+    float sq = 0.0;
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        float v = x_data[base + j];
+        sq += v * v;
+    }
+    s_sum[tid] = sq;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(s_sum[0] / float(pc.cols) + pc.eps);
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        float v = x_data[base + j] * inv_rms * read_weight(j);
+        y_data[base + j] = v;
+    }
+}

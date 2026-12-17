@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Opt-in physical Vellum check. Run only on a reserved idle test seat."""
 
 import argparse

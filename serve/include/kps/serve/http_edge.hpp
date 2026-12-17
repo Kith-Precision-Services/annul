@@ -37,7 +37,7 @@ struct HttpEdgeConfig {
   std::string host{"127.0.0.1"};   // loopback by default; a dark side-port is not a public service
   std::uint16_t port{8140};
   std::uint64_t workers{4};
-  std::uint64_t max_body_bytes{1u << 20};
+  std::uint64_t max_body_bytes{32ull << 20};
   int backlog{64};
   // Read timeout in ms. A client that opens a socket and never speaks must not hold a slot forever;
   // that is a denial of service we would have written ourselves.
@@ -101,6 +101,8 @@ class HttpEdge {
   void set_chat_handler(ChatHandler h) { chat_ = std::move(h); chat_request_ = {}; }
   void set_chat_request_handler(ChatRequestHandler h) { chat_request_ = std::move(h); chat_ = {}; }
   void set_completion_request_handler(ChatRequestHandler h) { completion_request_ = std::move(h); }
+  void set_decide_request_handler(ChatRequestHandler h) { decide_request_ = std::move(h); }
+  void set_advise_request_handler(ChatRequestHandler h) { advise_request_ = std::move(h); }
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
@@ -109,6 +111,7 @@ class HttpEdge {
   void set_props_handler(TextHandler h) { props_ = std::move(h); }
   void set_models_handler(TextHandler h) { models_ = std::move(h); }
   void set_lora_adapters_handler(TextHandler h) { lora_adapters_ = std::move(h); }
+  void set_health_handler(TextHandler h) { health_ = std::move(h); }
   // These diagnostic control routes are wired only by the isolated borrowed
   // qualification profile; the edge itself owns no model/lease policy.
   void set_qualification_handlers(QualificationHandlers h) { qualification_ = std::move(h); }
@@ -139,12 +142,15 @@ class HttpEdge {
   ChatHandler chat_;
   ChatRequestHandler chat_request_;
   ChatRequestHandler completion_request_;
+  ChatRequestHandler decide_request_;
+  ChatRequestHandler advise_request_;
   ModelUtilityHandler model_utility_;
   TextHandler interweave_;
   TextHandler slots_;
   TextHandler props_;
   TextHandler models_;
   TextHandler lora_adapters_;
+  TextHandler health_;
   QualificationHandlers qualification_;
   std::string health_note_;
   int listen_fd_{-1};

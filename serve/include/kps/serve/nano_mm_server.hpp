@@ -1,0 +1,2987 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Apache-2.0 Annul Multimodal Nano Server (`NanoMmServer`):
+//   - Endpoints on HttpEdge:
+//       POST /v1/decide
+//       POST /v1/advise
+//       POST /v1/chat/completions  (text + multimodal image/audio + SSE + return_logits)
+//       GET  /health               (honest memory breakdown + tolerance-qualified mode)
+//       GET  /props
+//       GET  /slots
+//       GET  /v1/models
+//       POST /tokenize
+//       POST /cache/reclaim
+//   - Preserves all 5 operational organs (score, ns, noul, choice, urgency)
+//     and all 6 existing pre-serve substrates (default_temps + caller overrides,
+//     score_trim tilt, triggers outage/calm routing, structured facts,
+//     journal_rules -> JournalFacts, route_profile marginalization & substitutes)
+//     plus the 7th latent loop-depth dial substrate (T=1 layers 15..34).
+//   - Multimodal media[] (image png/rgb24/rgbf32, audio wav/pcm_f32), fail-closed
+//     400 Unsupported Media Codec & bounds enforcement, literal marker rule,
+//     authenticated scope check before prefix-cache lookup, cache key with
+//     media_content_sha256 + loop_passes, and transport_cancelled() SWA-ring-safe
+//     checkpoint rollback.
+
+#pragma once
+
+#include "kps/keel/catalyst_cuda_runtime.hpp"
+#include "kps/keel/gemma4_arch.hpp"
+#include "kps/keel/gemma4_audio.hpp"
+#include "kps/keel/gemma4_engine.hpp"
+#include "kps/keel/gemma4_loader.hpp"
+#include "kps/keel/gemma4_media_ingest.hpp"
+#include "kps/keel/gemma4_mm_cache.hpp"
+#include "kps/keel/gemma4_preproc.hpp"
+#include "kps/keel/gemma4_vision.hpp"
+#include "kps/keel/gemma4_vulkan_runtime.hpp"
+#include "kps/keel/native_json_wire.hpp"
+#include "kps/serve/http_edge.hpp"
+#include "kps/serve/nano_substrates.hpp"
+#include "kps/serve/vellum_hop_identity.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
+namespace kps::serve::nano_mm {
+
+// ---------------------------------------------------------------------------
+// Live Host RSS Probe (separated from mmap virtual footprint & GPU allocs)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline uint64_t query_process_rss_bytes() noexcept {
+#if defined(__APPLE__)
+  mach_task_basic_info_data_t info{};
+  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+    return static_cast<uint64_t>(info.resident_size);
+  }
+  return 0u;
+#elif defined(__linux__)
+  std::ifstream ifs("/proc/self/statm");
+  uint64_t size_pages = 0, resident_pages = 0;
+  if (ifs >> size_pages >> resident_pages) {
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (page_sz > 0) {
+      return resident_pages * static_cast<uint64_t>(page_sz);
+    }
+  }
+  return 0u;
+#else
+  return 0u;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Hex Digest & Scope HMAC Key Helpers
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline std::array<uint8_t, 32> hex_to_sha256(std::string_view hex) noexcept {
+  std::array<uint8_t, 32> out{};
+  if (hex.size() < 64u) return out;
+  auto nib = [](char c) noexcept -> uint8_t {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+    return 0u;
+  };
+  for (size_t i = 0; i < 32u; ++i) {
+    out[i] = static_cast<uint8_t>((nib(hex[i * 2u]) << 4u) | nib(hex[i * 2u + 1u]));
+  }
+  return out;
+}
+
+[[nodiscard]] inline bool parse_scope_hmac_key_spec(std::string_view spec,
+                                                    std::vector<uint8_t>& out_key,
+                                                    std::string& err) {
+  out_key.clear();
+  auto is_hex_str = [](std::string_view sv) noexcept {
+    if (sv.empty() || (sv.size() % 2u) != 0u) return false;
+    for (char c : sv) {
+      const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+      if (!ok) return false;
+    }
+    return true;
+  };
+  auto decode_hex_or_raw = [&](std::string_view val) {
+    if (is_hex_str(val)) {
+      out_key.resize(val.size() / 2u);
+      auto hex_val = [](char c) noexcept -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+        return 0u;
+      };
+      for (size_t i = 0; i < out_key.size(); ++i) {
+        out_key[i] = static_cast<uint8_t>((hex_val(val[i * 2u]) << 4) | hex_val(val[i * 2u + 1u]));
+      }
+    } else {
+      out_key.assign(val.begin(), val.end());
+    }
+  };
+
+  if (spec.empty()) {
+    err = "scope HMAC key must be non-empty";
+    return false;
+  }
+  if (spec.rfind("env:", 0) == 0) {
+    const std::string var_name(spec.substr(4));
+    if (var_name.empty()) {
+      err = "scope HMAC env: specification missing variable name";
+      return false;
+    }
+    const char* ev = std::getenv(var_name.c_str());
+    if (!ev || *ev == '\0') {
+      err = "scope HMAC environment variable '" + var_name + "' is not set or empty";
+      return false;
+    }
+    decode_hex_or_raw(ev);
+    return !out_key.empty();
+  }
+  if (is_hex_str(spec)) {
+    decode_hex_or_raw(spec);
+    return !out_key.empty();
+  }
+  const std::string spec_str(spec);
+  if (const char* ev = std::getenv(spec_str.c_str()); ev && *ev != '\0') {
+    decode_hex_or_raw(ev);
+    return !out_key.empty();
+  }
+  if (spec == "ANNUL_SCOPE_HMAC_KEY") {
+    err = "ANNUL_SCOPE_HMAC_KEY environment variable is not set or empty";
+    return false;
+  }
+  out_key.assign(spec.begin(), spec.end());
+  return !out_key.empty();
+}
+
+// ---------------------------------------------------------------------------
+// Media Parsing Helpers
+// ---------------------------------------------------------------------------
+
+struct ParsedMediaRequest {
+  std::vector<kps::keel::gemma4::MediaInputPayload> payloads;
+  std::vector<kps::keel::gemma4::MediaKind> kinds_order;
+  std::vector<uint32_t> target_soft_tokens;
+  std::string extracted_text;  // sanitized PDF text (via sanitize_untrusted_mm_delimiters)
+  std::string prompt_markers;  // concatenated <|image|>/<|audio|> markers in exact payload order
+};
+
+[[nodiscard]] inline bool parse_one_media_object(
+    const kps::keel::gemma4::JsonValue& item,
+    size_t idx,
+    kps::keel::gemma4::MediaInputPayload& payload,
+    int& http_status,
+    std::string& err,
+    size_t max_decoded_bytes = kps::keel::gemma4::kMaxHttpMediaBytes) {
+  if (!item.as_object()) {
+    http_status = 400;
+    err = "media[" + std::to_string(idx) + "] must be a JSON object";
+    return false;
+  }
+
+  auto type_sv = item.get_str("type");
+  if (!type_sv) type_sv = item.get_str("modality");
+  if (!type_sv) {
+    http_status = 400;
+    err = "media[" + std::to_string(idx) + "] missing 'type' (image|audio)";
+    return false;
+  }
+  const std::string kind_s = ascii_lower(*type_sv);
+
+  auto fmt_sv = item.get_str("format");
+  if (!fmt_sv) fmt_sv = item.get_str("mime_type");
+  if (!fmt_sv) fmt_sv = item.get_str("encoding");
+  std::string fmt = fmt_sv ? ascii_lower(*fmt_sv) : std::string("auto");
+
+  auto data_sv = item.get_str("data");
+  if (!data_sv) data_sv = item.get_str("base64");
+  if (!data_sv || data_sv->empty()) {
+    http_status = 400;
+    err = "media[" + std::to_string(idx) + "] missing non-empty 'data' base64 string";
+    return false;
+  }
+
+  if (kind_s == "image") {
+    payload.kind = kps::keel::gemma4::MediaKind::Image;
+  } else if (kind_s == "audio") {
+    payload.kind = kps::keel::gemma4::MediaKind::Audio;
+  } else {
+    http_status = 400;
+    err = "Unsupported Media Codec/Type: " + kind_s;
+    return false;
+  }
+
+  std::string detected_mime;
+  std::string b64_err;
+  if (!kps::keel::gemma4::decode_data_uri_or_base64(
+          *data_sv, detected_mime, payload.bytes, http_status, b64_err, max_decoded_bytes)) {
+    err = "media[" + std::to_string(idx) + "]: " + b64_err;
+    return false;
+  }
+  if ((fmt == "auto" || fmt.empty()) && !detected_mime.empty()) {
+    if (detected_mime == "image/png") fmt = "png";
+    else if (detected_mime == "audio/wav" || detected_mime == "audio/x-wav") fmt = "wav";
+  }
+
+  if (fmt == "jpeg" || fmt == "jpg" || fmt == "webp" || fmt == "gif" ||
+      fmt == "bmp" || fmt == "tiff" || fmt == "heic" || fmt == "avif" ||
+      fmt == "mp3" || fmt == "ogg" || fmt == "opus" || fmt == "flac" ||
+      fmt == "aac" || fmt == "m4a" || fmt == "webm") {
+    http_status = 400;
+    err = "Unsupported Media Codec: " + fmt;
+    return false;
+  }
+
+  payload.format = fmt;
+  if (const auto w = item.get_i64("width")) {
+    if (*w <= 0) {
+      http_status = 400;
+      err = "media[" + std::to_string(idx) + "] width must be positive";
+      return false;
+    }
+    payload.width = static_cast<uint32_t>(*w);
+  }
+  if (const auto h = item.get_i64("height")) {
+    if (*h <= 0) {
+      http_status = 400;
+      err = "media[" + std::to_string(idx) + "] height must be positive";
+      return false;
+    }
+    payload.height = static_cast<uint32_t>(*h);
+  }
+  if (const auto sr = item.get_i64("sample_rate")) {
+    if (*sr <= 0) {
+      http_status = 400;
+      err = "media[" + std::to_string(idx) + "] sample_rate must be positive";
+      return false;
+    }
+    payload.sample_rate = static_cast<uint32_t>(*sr);
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool ingest_one_media_object(
+    const kps::keel::gemma4::JsonValue& item,
+    size_t idx,
+    ParsedMediaRequest& out,
+    int& http_status,
+    std::string& err,
+    size_t max_decoded_bytes = kps::keel::gemma4::kMaxHttpMediaBytes,
+    const kps::keel::gemma4::IngestToolRegistry* tools = nullptr,
+    bool allow_video_audio = true,
+    bool allow_vision = true,
+    size_t* out_raw_decoded_bytes = nullptr) {
+  if (out_raw_decoded_bytes) *out_raw_decoded_bytes = 0u;
+  if (!item.as_object()) {
+    http_status = 400;
+    err = "media[" + std::to_string(idx) + "] must be a JSON object";
+    return false;
+  }
+  auto type_sv = item.get_str("type");
+  if (!type_sv) type_sv = item.get_str("modality");
+  const std::string kind_s = type_sv ? ascii_lower(*type_sv) : std::string{};
+
+  if (kind_s == "video" || kind_s == "pdf" || kind_s == "document") {
+    if (!allow_vision) {
+      http_status = 400;
+      err = "vision_tower weights are not loaded in this model archive";
+      return false;
+    }
+    if (kind_s == "video" && !allow_video_audio) {
+      if (const auto* inc_v = item.get("include_audio"); inc_v && !inc_v->is_null()) {
+        const bool* b = inc_v->as_bool();
+        if (!b) {
+          http_status = 400;
+          err = "media[" + std::to_string(idx) + "] 'include_audio' must be a boolean";
+          return false;
+        }
+        if (*b) {
+          http_status = 400;
+          err = "audio_tower weights are not loaded in this model archive";
+          return false;
+        }
+      }
+    }
+    kps::keel::gemma4::IngestLimits lim;
+    lim.max_bytes = std::min<size_t>(max_decoded_bytes, kps::keel::gemma4::IngestLimits::kHardMaxBytes);
+    lim.extract_video_audio = allow_video_audio;
+    const kps::keel::gemma4::IngestToolRegistry empty_tools;
+    const auto& eff_tools = tools ? *tools : empty_tools;
+    kps::keel::gemma4::HttpMediaIngestResult ing;
+    kps::keel::gemma4::IngestStatus ist;
+    if (!kps::keel::gemma4::ingest_http_media_json(item, lim, eff_tools, ing, ist)) {
+      http_status = ist.http_status;
+      err = ist.message;
+      return false;
+    }
+    if (out_raw_decoded_bytes) *out_raw_decoded_bytes = ing.total_decoded_bytes;
+    for (size_t i = 0; i < ing.payloads.size(); ++i) {
+      out.kinds_order.push_back(ing.kinds_order[i]);
+      out.payloads.push_back(std::move(ing.payloads[i]));
+      out.target_soft_tokens.push_back(
+          i < ing.target_soft_tokens.size() ? ing.target_soft_tokens[i] : 0u);
+    }
+    out.prompt_markers += ing.prompt_markers;
+    for (const auto& b : ing.bundles) {
+      for (size_t p = 0; p < b.pdf_page_texts.size(); ++p) {
+        const std::string cleaned =
+            trim_ws(kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
+                b.pdf_page_texts[p]));
+        if (!cleaned.empty()) {
+          if (!out.extracted_text.empty()) out.extracted_text.push_back('\n');
+          out.extracted_text += "[PDF Page " + std::to_string(p + 1u) + "]\n" + cleaned;
+        }
+      }
+    }
+    http_status = 200;
+    return true;
+  }
+
+  kps::keel::gemma4::MediaInputPayload payload;
+  if (!parse_one_media_object(item, idx, payload, http_status, err, max_decoded_bytes)) {
+    return false;
+  }
+  const size_t raw_sz = payload.bytes.size();
+  if (out_raw_decoded_bytes) *out_raw_decoded_bytes = raw_sz;
+  const auto k = payload.kind;
+  out.kinds_order.push_back(k);
+  out.payloads.push_back(std::move(payload));
+  out.target_soft_tokens.push_back(0u);
+  out.prompt_markers += (k == kps::keel::gemma4::MediaKind::Audio) ? "<|audio|>" : "<|image|>";
+  return true;
+}
+
+[[nodiscard]] inline bool parse_media_array_json(
+    const kps::keel::gemma4::JsonValue* media_val,
+    ParsedMediaRequest& out,
+    int& http_status,
+    std::string& err,
+    size_t max_decoded_bytes = kps::keel::gemma4::kMaxHttpMediaBytes,
+    const kps::keel::gemma4::IngestToolRegistry* tools = nullptr,
+    bool allow_video_audio = true,
+    bool allow_vision = true,
+    size_t existing_items = 0u,
+    size_t existing_raw_bytes = 0u) {
+  out = {};
+  if (!media_val || media_val->is_null()) return true;
+  const auto* arr = media_val->as_array();
+  if (!arr) {
+    http_status = 400;
+    err = "'media' must be a JSON array";
+    return false;
+  }
+  if (existing_items > kps::keel::gemma4::kMaxHttpMediaItems ||
+      arr->size() > kps::keel::gemma4::kMaxHttpMediaItems - existing_items) {
+    http_status = 400;
+    err = "media item count exceeds maximum allowed items (" +
+          std::to_string(kps::keel::gemma4::kMaxHttpMediaItems) + ")";
+    return false;
+  }
+  size_t consumed_bytes = existing_raw_bytes;
+  for (size_t idx = 0; idx < arr->size(); ++idx) {
+    if (consumed_bytes >= max_decoded_bytes) {
+      http_status = 400;
+      err = "cumulative decoded media bytes exceeded limit";
+      return false;
+    }
+    size_t raw_item_bytes = 0u;
+    if (!ingest_one_media_object((*arr)[idx], existing_items + idx, out, http_status, err,
+                                 max_decoded_bytes - consumed_bytes, tools, allow_video_audio,
+                                 allow_vision, &raw_item_bytes)) {
+      return false;
+    }
+    consumed_bytes += raw_item_bytes;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Server Configuration & Multimodal Gemma-4 Serving Engine
+// ---------------------------------------------------------------------------
+
+enum class RequestedDevice : uint8_t {
+  Auto = 0,
+  Cpu = 1,
+  Metal = 2,
+  Vulkan = 3,
+  Cuda = 4,
+};
+
+[[nodiscard]] inline const char* requested_device_name(RequestedDevice d) noexcept {
+  switch (d) {
+    case RequestedDevice::Auto: return "auto";
+    case RequestedDevice::Cpu: return "cpu";
+    case RequestedDevice::Metal: return "metal";
+    case RequestedDevice::Vulkan: return "vulkan";
+    case RequestedDevice::Cuda: return "cuda";
+  }
+  return "auto";
+}
+
+struct NanoMmServerConfig {
+  std::string model_alias{"kith-nano-v3"};
+  std::string model_path;
+  std::string serve_id{"annul-nano-serve"};
+  std::string bind_host{"127.0.0.1"};
+  std::string assets_dir;
+  std::string route_profile_path;
+  std::string route_profile_variant;
+  std::string route_path{"profile"};
+  std::optional<std::string> route_substitutes;
+  std::string triggers_path;
+  std::optional<double> score_trim_tilt;
+  std::optional<double> abstain_threshold;
+  std::string cubin_path;
+  RequestedDevice device{RequestedDevice::Auto};
+  int32_t device_ordinal{0};
+  kps::keel::gemma4::Gemma4VramProfile vram_profile{
+      kps::keel::gemma4::Gemma4VramProfile::ProfileA_Bf16};
+  kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
+  int32_t max_slots{4};
+  int32_t max_ctx{4096};
+  int32_t prefill_chunk{64};
+  int32_t lm_head_tile_rows{8192};
+  int32_t default_loop_passes{1};
+  bool loop_passes_explicit{false};
+  uint64_t max_body_bytes{32ull << 20};
+  std::vector<uint8_t> scope_hmac_key;
+  bool require_authenticated_scope{false};
+  std::shared_ptr<VellumHopVerifier> hop_verifier;  // active when ANNUL_WIDE_SIGNED_SCOPE=1
+};
+
+class NanoMmServer {
+ public:
+  explicit NanoMmServer(NanoMmServerConfig cfg = {})
+      : cfg_(std::move(cfg)),
+        created_epoch_(unix_now_seconds()),
+        prefix_cache_(64u),
+        media_lru_(128u * 1024u * 1024u, 128u) {}
+
+  ~NanoMmServer() { shutdown(); }
+
+  NanoMmServer(const NanoMmServer&) = delete;
+  NanoMmServer& operator=(const NanoMmServer&) = delete;
+
+  [[nodiscard]] bool init(std::string& err) {
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    if (initialized_) return true;
+    if (cfg_.model_path.empty()) {
+      err = "NanoMmServer: model_path is required";
+      return false;
+    }
+    if (cfg_.route_path != "profile" && cfg_.route_path != "direct") {
+      err = "NanoMmServer: route_path must be 'profile' or 'direct', got '" + cfg_.route_path + "'";
+      return false;
+    }
+    if (cfg_.score_trim_tilt && !std::isfinite(*cfg_.score_trim_tilt)) {
+      err = "NanoMmServer: score_trim_tilt must be finite";
+      return false;
+    }
+    if (cfg_.abstain_threshold &&
+        (!std::isfinite(*cfg_.abstain_threshold) || *cfg_.abstain_threshold < 0.0 ||
+         *cfg_.abstain_threshold > 1.0)) {
+      err = "NanoMmServer: abstain_threshold must be in [0.0, 1.0]";
+      return false;
+    }
+
+    if (cfg_.scope_hmac_key.empty()) {
+      if (const char* env_k = std::getenv("ANNUL_SCOPE_HMAC_KEY"); env_k && *env_k != '\0') {
+        if (!parse_scope_hmac_key_spec(env_k, cfg_.scope_hmac_key, err)) {
+          return false;
+        }
+      }
+    }
+    if (cfg_.require_authenticated_scope && cfg_.scope_hmac_key.empty() && !cfg_.hop_verifier) {
+      err = "NanoMmServer: --require-auth-scope requires --scope-hmac-key / "
+            "ANNUL_SCOPE_HMAC_KEY or hop_verifier";
+      return false;
+    }
+
+    if (!archive_.open(cfg_.model_path, err)) return false;
+    if (!archive_.has_tokenizer()) {
+      err = "NanoMmServer: model archive has no loaded Gemma-4 tokenizer";
+      return false;
+    }
+
+    // Load optional pre-serve substrate files (triggers.json, route_profile.json, config.json).
+    if (!load_substrates(err)) return false;
+
+    // Validate static --route-substitutes spec eagerly at startup.
+    if (cfg_.route_substitutes) {
+      std::map<std::string, RouteProfileSubstrate::SubSpec> dummy_subs;
+      if (!route_profile_.effective_substitutes(
+              cfg_.route_substitutes,
+              cfg_.route_profile_variant.empty()
+                  ? std::nullopt
+                  : std::optional<std::string>(cfg_.route_profile_variant),
+              dummy_subs, err)) {
+        return false;
+      }
+    }
+
+    // Validate default_loop_passes against archive config.
+    const int32_t max_passes = std::max(1, archive_.arch().upper_loop.max_passes);
+    if (cfg_.default_loop_passes < 1 || cfg_.default_loop_passes > max_passes) {
+      err = "NanoMmServer: --loop-passes (" + std::to_string(cfg_.default_loop_passes) +
+            ") out of bounds [1, " + std::to_string(max_passes) + "]";
+      return false;
+    }
+
+    // Initialize requested hardware runtime.
+    kps::keel::gemma4::Gemma4BackendKind engine_backend =
+        kps::keel::gemma4::Gemma4BackendKind::Auto;
+    if (cfg_.device == RequestedDevice::Cpu) {
+      engine_backend = kps::keel::gemma4::Gemma4BackendKind::Cpu;
+    } else if (cfg_.device == RequestedDevice::Metal) {
+      engine_backend = kps::keel::gemma4::Gemma4BackendKind::Metal;
+    } else if (cfg_.device == RequestedDevice::Vulkan) {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (!vulkan_rt_.init(cfg_.device_ordinal, err)) {
+        return false;
+      }
+      engine_backend = kps::keel::gemma4::Gemma4BackendKind::Vulkan;
+#else
+      err = "NanoMmServer: Vulkan backend requested but ANNUL_BACKEND_VULKAN is disabled";
+      return false;
+#endif
+    } else if (cfg_.device == RequestedDevice::Cuda) {
+      if (!cuda_rt_.init(cfg_.device_ordinal, err)) {
+        return false;
+      }
+      if (!cfg_.cubin_path.empty()) {
+        if (!cuda_rt_.load_cubin_file(cfg_.cubin_path, cuda_mod_, err)) {
+          cuda_rt_.shutdown();
+          return false;
+        }
+      }
+      engine_backend = kps::keel::gemma4::Gemma4BackendKind::Cpu;
+    } else {
+      // Auto: prefer Metal on Apple Silicon; on non-Apple Vulkan builds, prefer a
+      // discrete Vulkan GPU when present.
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN && !defined(__APPLE__)
+      std::string vk_probe_err;
+      if (vulkan_rt_.init(cfg_.device_ordinal, vk_probe_err)) {
+        if (vulkan_rt_.device_info().is_discrete) {
+          engine_backend = kps::keel::gemma4::Gemma4BackendKind::Vulkan;
+        } else {
+          vulkan_rt_.shutdown();
+        }
+      }
+#endif
+    }
+
+    kps::keel::gemma4::Gemma4EngineOptions eng_opts;
+    eng_opts.backend = engine_backend;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (engine_backend == kps::keel::gemma4::Gemma4BackendKind::Vulkan) {
+      eng_opts.vulkan_rt = &vulkan_rt_;
+    }
+#endif
+    eng_opts.vram_profile = cfg_.vram_profile;
+    eng_opts.kv_mode = cfg_.kv_quant;
+    eng_opts.max_slots = std::max(1, cfg_.max_slots);
+    eng_opts.max_full_ctx = std::max(64, cfg_.max_ctx);
+    eng_opts.prefill_chunk_size = std::clamp(cfg_.prefill_chunk, 1, 64);
+    eng_opts.lm_head_tile_rows = std::max(256, cfg_.lm_head_tile_rows);
+    eng_opts.default_loop_passes = cfg_.default_loop_passes;
+
+    if (!engine_.init(archive_, eng_opts, err)) return false;
+
+    // Probe optional Vision and Audio encoders without keeping encoder weights or
+    // conv arenas resident (encode_staged binds/runs one layer at a time).
+    if (archive_.find_tensor("model.vision_tower.patch_embedder.input_proj.weight") ||
+        archive_.find_tensor("vision.patch_embedder.input_proj.weight")) {
+      kps::keel::gemma4::Gemma4VisionWeights probe_vw;
+      if (!probe_vw.bind_top_level(kps::keel::gemma4::make_archive_lookup(archive_),
+                                   archive_.arch().vision,
+                                   archive_.arch().hidden_size, err)) {
+        return false;
+      }
+      vision_ready_ = true;
+    }
+    if (archive_.find_tensor("model.audio_tower.subsample_conv_projection.layer0.conv.weight") ||
+        archive_.find_tensor("audio.subsample_conv.layer0.conv.weight")) {
+      kps::keel::gemma4::Gemma4AudioWeights probe_aw;
+      if (!probe_aw.bind_top_level(kps::keel::gemma4::make_archive_lookup(archive_),
+                                   archive_.arch().audio,
+                                   archive_.arch().hidden_size, err)) {
+        return false;
+      }
+      audio_ready_ = true;
+    }
+    ingest_tools_ = kps::keel::gemma4::IngestToolRegistry::discover();
+
+    // Optional score_trim 4-element residual tilt vector & route_attr.3.bias [20].
+    if (const auto* st_tv = archive_.find_tensor("score_trim.weight")) {
+      std::vector<float> tmp;
+      if (st_tv->read_f32(tmp, err) && tmp.size() == 4u) {
+        score_trim_weights_ = std::move(tmp);
+      }
+    }
+    if (const auto* rb_tv = archive_.find_tensor("route_attr.3.bias")) {
+      std::vector<float> tmp;
+      if (rb_tv->read_f32(tmp, err) && tmp.size() == 20u) {
+        route_attr_bias_ = std::move(tmp);
+      }
+    }
+
+    if (!cfg_.scope_hmac_key.empty()) {
+      prefix_cache_.set_hmac_key(cfg_.scope_hmac_key);
+    }
+
+    model_weights_sha256_ = hex_to_sha256(archive_.weights_sha256_hex());
+    // Probe whether the bundle tokenizer supports UTF-8 em-dash (all real Gemma-4
+    // tokenizers have byte fallback; minimal ASCII-only synthetic tokenizers do not).
+    {
+      std::vector<uint32_t> probe_ids;
+      std::string probe_err;
+      try {
+        tokenizer_supports_emdash_ =
+            archive_.tokenize("\xe2\x80\x94", probe_ids, false, false, probe_err) &&
+            !probe_ids.empty();
+      } catch (const std::exception&) {
+        tokenizer_supports_emdash_ = false;
+      }
+    }
+    slot_states_.resize(static_cast<size_t>(eng_opts.max_slots));
+    for (int32_t s = 0; s < eng_opts.max_slots; ++s) {
+      slot_states_[static_cast<size_t>(s)].slot_id = s;
+    }
+
+    device_peak_high_water_bytes_.store(0u, std::memory_order_release);
+    live_media_scratch_bytes_.store(0u, std::memory_order_release);
+    record_device_high_water(current_device_alloc_bytes());
+
+    initialized_ = true;
+    return true;
+  }
+
+  void shutdown() noexcept {
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    if (cuda_mod_.valid()) cuda_rt_.unload_module(cuda_mod_);
+    cuda_rt_.shutdown();
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    vulkan_rt_.shutdown();
+#endif
+    initialized_ = false;
+  }
+
+  void bind_http_edge(HttpEdge& edge) {
+    edge.set_decide_request_handler([this](HttpRequest&& req) {
+      return handle_decide_request(std::move(req));
+    });
+    edge.set_advise_request_handler([this](HttpRequest&& req) {
+      return handle_advise_request(std::move(req));
+    });
+    edge.set_chat_request_handler([this](HttpRequest&& req) {
+      return handle_chat_request(std::move(req));
+    });
+    edge.set_health_handler([this]() { return health_json(); });
+    edge.set_props_handler([this]() { return props_json(); });
+    edge.set_slots_handler([this]() { return slots_json(); });
+    edge.set_models_handler([this]() { return models_json(); });
+    edge.set_model_utility_handler([this](HttpRequest&& req) {
+      return handle_utility_request(std::move(req));
+    });
+    edge.set_health_note("nano-mm:" + cfg_.model_alias + ":" + active_backend_label());
+  }
+
+  // -------------------------------------------------------------------------
+  // Telemetry & Discovery Routes (/health, /props, /slots, /v1/models)
+  // -------------------------------------------------------------------------
+
+  [[nodiscard]] std::string active_backend_label() const noexcept {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (engine_.active_backend() == kps::keel::gemma4::Gemma4BackendKind::Vulkan ||
+        vulkan_rt_.is_initialized()) {
+      return "vulkan";
+    }
+#endif
+    if (cuda_rt_.is_initialized()) return "cuda";
+    return (engine_.active_backend() == kps::keel::gemma4::Gemma4BackendKind::Metal)
+               ? "metal"
+               : "cpu";
+  }
+
+  [[nodiscard]] std::string health_json() const {
+    const auto& arch = engine_.arch();
+    const auto& vram = engine_.vram_usage();
+    const uint64_t rss = query_process_rss_bytes();
+    const bool is_q8 = (cfg_.vram_profile == kps::keel::gemma4::Gemma4VramProfile::ProfileB_HybridQ8);
+    const char* qual_mode =
+        is_q8 ? "tolerance_qualified_q8_0" : "bf16_weights_fp16_kv_tolerance";
+    const char* weight_dtype = is_q8 ? "q8_0" : "bf16";
+    const char* limit_key = is_q8 ? "max_delta_p_limit" : "max_delta_logit_limit";
+    const uint64_t dev_alloc = current_device_alloc_bytes();
+    const uint64_t live_scratch = live_media_scratch_bytes_.load(std::memory_order_acquire);
+    const uint64_t media_scratch = std::max<uint64_t>(vram.media_scratch_bytes, live_scratch);
+    const uint64_t dev_peak =
+        std::max<uint64_t>(dev_alloc + live_scratch,
+                           device_peak_high_water_bytes_.load(std::memory_order_acquire));
+
+    std::string out;
+    out.reserve(1024);
+    out += "{\"status\":\"ok\"";
+    out += ",\"form\":\"nano-mm\"";
+    out += ",\"model\":" + json_quote(cfg_.model_alias);
+    out += ",\"serve_id\":" + json_quote(cfg_.serve_id);
+    out += ",\"bind_host\":" + json_quote(cfg_.bind_host);
+    out += ",\"loopback_default_scope\":" +
+           std::string(is_loopback_bind_host(cfg_.bind_host) ? "true" : "false");
+    out += ",\"backend\":" + json_quote(active_backend_label());
+    out += ",\"weight_dtype\":" + json_quote(weight_dtype);
+    out += ",\"staged_encoders\":true";
+    out += ",\"qualification_mode\":" + json_quote(qual_mode);
+    out += ",\"" + std::string(limit_key) + "\":0.05";
+    out += ",\"zero_q4\":true";
+    out += ",\"loop_passes\":" + std::to_string(cfg_.default_loop_passes);
+    out += ",\"loop_max_passes\":" + std::to_string(arch.upper_loop.max_passes);
+    out += ",\"max_seq\":" + std::to_string(cfg_.max_ctx);
+    out += ",\"max_body_bytes\":" + std::to_string(cfg_.max_body_bytes);
+    out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
+    out += ",\"prompt_style\":" + json_quote(prompt_style_);
+    out += ",\"route_path\":" + json_quote(cfg_.route_path);
+    out += ",\"route_profile_loaded\":" + std::string(route_profile_.loaded() ? "true" : "false");
+    out += ",\"route_profile_full\":" + std::string(route_profile_.has_full_profile() ? "true" : "false");
+    if (!cfg_.route_profile_variant.empty()) {
+      out += ",\"route_profile_variant\":" + json_quote(cfg_.route_profile_variant);
+    }
+    out += ",\"triggers_loaded\":" + std::string(triggers_.loaded_from_file() ? "true" : "false");
+    if (score_trim_tilt_) {
+      out += ",\"score_trim_tilt\":" + json_double(*score_trim_tilt_);
+    }
+    if (cfg_.abstain_threshold) {
+      out += ",\"abstain_threshold\":" + json_double(*cfg_.abstain_threshold);
+    }
+    const bool video_ready = vision_ready_ && ingest_tools_.has_ffmpeg();
+    const bool pdf_ready =
+        vision_ready_ && (ingest_tools_.has_pdftoppm() || ingest_tools_.has_mutool());
+    out += ",\"modalities\":{\"vision\":" + std::string(vision_ready_ ? "true" : "false") +
+           ",\"audio\":" + std::string(audio_ready_ ? "true" : "false") +
+           ",\"video\":" + std::string(video_ready ? "true" : "false") +
+           ",\"pdf\":" + std::string(pdf_ready ? "true" : "false") + "}";
+    out += ",\"organs\":[\"score\",\"ns\",\"noul\",\"choice\",\"urgency\"]";
+    out += ",\"substrates\":[\"default_temps\",\"score_trim\",\"triggers\",\"facts\","
+           "\"journal_rules\",\"route_profile\",\"upper_loop\"]";
+    out += ",\"memory\":{";
+    out += "\"host_mapped_bytes\":" + std::to_string(vram.host_mapped_bytes);
+    out += ",\"host_rss_bytes\":" + std::to_string(rss);
+    out += ",\"host_staging_bytes\":" + std::to_string(vram.host_staging_bytes);
+    out += ",\"device_alloc_bytes\":" + std::to_string(dev_alloc);
+    out += ",\"device_peak_high_water_bytes\":" + std::to_string(dev_peak);
+    out += ",\"device_kv_bytes\":" + std::to_string(vram.device_kv_bytes);
+    out += ",\"device_scratch_bytes\":" + std::to_string(vram.device_scratch_bytes);
+    out += ",\"media_scratch_bytes\":" + std::to_string(media_scratch);
+    out += ",\"media_cache_bytes\":" + std::to_string(media_lru_.current_bytes());
+    out += ",\"unified_memory\":" + std::string(vram.unified_memory ? "true" : "false");
+    out += "}}";
+    return out;
+  }
+
+  [[nodiscard]] std::string props_json() const {
+    const std::string h = health_json();
+    std::string out = h.substr(0, h.size() - 1);
+    out += ",\"total_slots\":" + std::to_string(cfg_.max_slots);
+    out += ",\"prefix_cache_entries\":" + std::to_string(prefix_cache_.size());
+    out += "}";
+    return out;
+  }
+
+  [[nodiscard]] std::string slots_json() const {
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    std::string out = "[";
+    for (size_t i = 0; i < slot_states_.size(); ++i) {
+      if (i > 0) out.push_back(',');
+      const auto& s = slot_states_[i];
+      out += "{\"id\":" + std::to_string(s.slot_id) +
+             ",\"seq_len\":" + std::to_string(s.seq_len) +
+             ",\"in_use\":" + std::string(s.in_use ? "true" : "false") +
+             ",\"scope_id\":" + std::to_string(s.scope_id) + "}";
+    }
+    out += "]";
+    return out;
+  }
+
+  [[nodiscard]] std::string models_json() const {
+    return "{\"object\":\"list\",\"data\":[{\"id\":" + json_quote(cfg_.model_alias) +
+           ",\"object\":\"model\",\"created\":" + std::to_string(created_epoch_) +
+           ",\"owned_by\":\"kps-annul\"}]}";
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP Endpoints
+  // -------------------------------------------------------------------------
+
+  ChatPathResult handle_decide_request(HttpRequest&& req) {
+    return handle_decide_or_advise(std::move(req), false);
+  }
+
+  ChatPathResult handle_advise_request(HttpRequest&& req) {
+    return handle_decide_or_advise(std::move(req), true);
+  }
+
+  ChatPathResult handle_chat_request(HttpRequest&& http_req) {
+    if (!initialized_) {
+      return error_result(503, "NanoMmServer is not initialized", "service_unavailable");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+
+    kps::keel::gemma4::JsonValue root;
+    std::string jerr;
+    if (!kps::keel::gemma4::parse_json(http_req.body_view(), root, jerr) || !root.as_object()) {
+      return error_result(400, "request body must be a valid JSON object", "invalid_request_error");
+    }
+
+    // Extract scope authentication BEFORE cache lookup.
+    kps::keel::gemma4::ScopeAuthContext scope;
+    std::string scope_ns;
+    bool allow_shared_cache = false;
+    int auth_status = 200;
+    std::string auth_err;
+    if (!resolve_scope_auth(http_req, root, scope, scope_ns, allow_shared_cache, auth_status,
+                            auth_err)) {
+      return error_result(auth_status, auth_err, "scope_auth_failed");
+    }
+
+    // Validate loop_passes / upper_loop_depth.
+    int32_t loop_passes = cfg_.default_loop_passes;
+    int lp_status = 200;
+    std::string lp_err;
+    if (!parse_loop_passes(root, loop_passes, lp_status, lp_err)) {
+      return error_result(lp_status, lp_err, "invalid_request_error");
+    }
+
+    int32_t max_tokens = 128;
+    if (const auto mt = root.get_i64("max_tokens")) {
+      if (*mt < 1 || *mt > cfg_.max_ctx) {
+        return error_result(400, "max_tokens out of range", "invalid_request_error");
+      }
+      max_tokens = static_cast<int32_t>(*mt);
+    }
+    const bool return_logits = root.get_bool("return_logits").value_or(false);
+    const bool want_stream = root.get_bool("stream").value_or(false);
+
+    // Parse messages[] (supporting string content AND OpenAI multimodal content-part arrays).
+    const auto* msgs_v = root.get("messages");
+    if (!msgs_v || !msgs_v->as_array() || msgs_v->as_array()->empty()) {
+      return error_result(400, "missing non-empty 'messages' array", "invalid_request_error");
+    }
+
+    // Non-blocking capacity admission BEFORE expensive media ingest/encode (never spin/queue).
+    std::optional<AdmissionLease> admission;
+    if (!try_admit_request(admission)) {
+      return busy_result();
+    }
+
+    std::string prompt_text;
+    ParsedMediaRequest parsed_media;
+    const size_t max_media_bytes =
+        std::min<size_t>(cfg_.max_body_bytes, kps::keel::gemma4::kMaxHttpMediaBytes);
+    size_t total_media_items = 0u;
+    size_t total_media_raw_bytes = 0u;
+    auto check_media_budget = [&](std::string& berr) -> bool {
+      if (total_media_items >= kps::keel::gemma4::kMaxHttpMediaItems) {
+        berr = "media item count exceeds maximum allowed items (" +
+               std::to_string(kps::keel::gemma4::kMaxHttpMediaItems) + ")";
+        return false;
+      }
+      if (total_media_raw_bytes >= max_media_bytes) {
+        berr = "cumulative decoded media bytes exceeded limit";
+        return false;
+      }
+      return true;
+    };
+
+    for (const auto& m : *msgs_v->as_array()) {
+      const auto role_raw = m.get_str("role").value_or("user");
+      const std::string_view role =
+          (role_raw == "assistant") ? std::string_view("model") : role_raw;
+      prompt_text += "<|turn>" + std::string(role) + "\n";
+      if (const auto* c_str = m.get_str("content") ? nullptr : m.get("content")) {
+        if (const auto* arr = c_str->as_array()) {
+          for (const auto& part : *arr) {
+            const auto pt = part.get_str("type").value_or("");
+            if (pt == "text") {
+              if (const auto txt = part.get_str("text")) prompt_text += *txt;
+            } else if (pt == "image_url") {
+              std::string berr;
+              if (!check_media_budget(berr)) {
+                return error_result(400, berr, "invalid_request_error");
+              }
+              const auto* iu = part.get("image_url");
+              const auto url = iu ? iu->get_str("url") : std::nullopt;
+              if (!url) {
+                return error_result(400, "image_url part missing url", "invalid_request_error");
+              }
+              kps::keel::gemma4::MediaInputPayload mp;
+              mp.kind = kps::keel::gemma4::MediaKind::Image;
+              std::string mime, dec_err;
+              int dec_st = 200;
+              if (!kps::keel::gemma4::decode_data_uri_or_base64(
+                      *url, mime, mp.bytes, dec_st, dec_err,
+                      max_media_bytes - total_media_raw_bytes)) {
+                return error_result(dec_st, dec_err, "invalid_request_error");
+              }
+              total_media_items += 1u;
+              total_media_raw_bytes += mp.bytes.size();
+              mp.format = (mime == "image/png") ? "png" : "auto";
+              parsed_media.kinds_order.push_back(mp.kind);
+              parsed_media.payloads.push_back(std::move(mp));
+              parsed_media.target_soft_tokens.push_back(0u);
+              prompt_text += "<|image|>";
+            } else if (pt == "input_audio" ||
+                       (pt == "audio" && (part.get("input_audio") || part.get("audio")))) {
+              std::string berr;
+              if (!check_media_budget(berr)) {
+                return error_result(400, berr, "invalid_request_error");
+              }
+              const auto* ia = part.get("input_audio") ? part.get("input_audio") : part.get("audio");
+              const auto b64 = ia ? (ia->get_str("data") ? ia->get_str("data") : ia->get_str("base64"))
+                                  : std::nullopt;
+              if (!b64) {
+                return error_result(400, std::string(pt) + " part missing data", "invalid_request_error");
+              }
+              kps::keel::gemma4::MediaInputPayload mp;
+              mp.kind = kps::keel::gemma4::MediaKind::Audio;
+              mp.format = std::string(ia->get_str("format").value_or("wav"));
+              std::string mime, dec_err;
+              int dec_st = 200;
+              if (!kps::keel::gemma4::decode_data_uri_or_base64(
+                      *b64, mime, mp.bytes, dec_st, dec_err,
+                      max_media_bytes - total_media_raw_bytes)) {
+                return error_result(dec_st, dec_err, "invalid_request_error");
+              }
+              total_media_items += 1u;
+              total_media_raw_bytes += mp.bytes.size();
+              parsed_media.kinds_order.push_back(mp.kind);
+              parsed_media.payloads.push_back(std::move(mp));
+              parsed_media.target_soft_tokens.push_back(0u);
+              prompt_text += "<|audio|>";
+            } else if (pt == "image" || pt == "audio" || pt == "video" || pt == "pdf" ||
+                       pt == "document") {
+              std::string berr;
+              if (!check_media_budget(berr)) {
+                return error_result(400, berr, "invalid_request_error");
+              }
+              ParsedMediaRequest part_res;
+              int st = 200;
+              std::string perr;
+              size_t raw_item_bytes = 0u;
+              if (!ingest_one_media_object(part, total_media_items, part_res, st, perr,
+                                           max_media_bytes - total_media_raw_bytes, &ingest_tools_,
+                                           audio_ready_, vision_ready_, &raw_item_bytes)) {
+                return error_result(st, perr, "invalid_request_error");
+              }
+              total_media_items += 1u;
+              total_media_raw_bytes += raw_item_bytes;
+              for (size_t pi = 0; pi < part_res.payloads.size(); ++pi) {
+                parsed_media.kinds_order.push_back(part_res.kinds_order[pi]);
+                parsed_media.payloads.push_back(std::move(part_res.payloads[pi]));
+                parsed_media.target_soft_tokens.push_back(
+                    pi < part_res.target_soft_tokens.size() ? part_res.target_soft_tokens[pi] : 0u);
+              }
+              prompt_text += part_res.prompt_markers;
+              if (!part_res.extracted_text.empty()) {
+                prompt_text += "\n" + part_res.extracted_text + "\n";
+              }
+            } else {
+              return error_result(400, "unsupported content part type: " + std::string(pt),
+                                  "invalid_request_error");
+            }
+          }
+        }
+      } else if (const auto txt = m.get_str("content")) {
+        prompt_text += *txt;
+      }
+      prompt_text += "<turn|>\n";
+    }
+
+    // Optional top-level media[] field (inserted inside final user turn BEFORE <turn|>\n<|turn>model\n).
+    if (const auto* top_m = root.get("media"); top_m && !top_m->is_null()) {
+      const bool had_inline_media = !parsed_media.payloads.empty();
+      const bool has_existing_markers =
+          (prompt_text.find("<|image|>") != std::string::npos) ||
+          (prompt_text.find("<|audio|>") != std::string::npos);
+      ParsedMediaRequest extra;
+      int st = 200;
+      std::string merr;
+      if (!parse_media_array_json(top_m, extra, st, merr, max_media_bytes,
+                                  &ingest_tools_, audio_ready_, vision_ready_,
+                                  total_media_items, total_media_raw_bytes)) {
+        return error_result(st, merr, "invalid_request_error");
+      }
+      for (size_t i = 0; i < extra.payloads.size(); ++i) {
+        parsed_media.kinds_order.push_back(extra.kinds_order[i]);
+        parsed_media.payloads.push_back(std::move(extra.payloads[i]));
+        parsed_media.target_soft_tokens.push_back(
+            i < extra.target_soft_tokens.size() ? extra.target_soft_tokens[i] : 0u);
+      }
+      std::string top_insert;
+      if (!extra.prompt_markers.empty() && (had_inline_media || !has_existing_markers)) {
+        top_insert += extra.prompt_markers;
+      }
+      if (!extra.extracted_text.empty()) {
+        top_insert += "\n" + extra.extracted_text + "\n";
+      }
+      if (!top_insert.empty()) {
+        static constexpr std::string_view kTurnEnd = "<turn|>\n";
+        if (prompt_text.size() >= kTurnEnd.size() &&
+            prompt_text.compare(prompt_text.size() - kTurnEnd.size(), kTurnEnd.size(), kTurnEnd) ==
+                0) {
+          prompt_text.insert(prompt_text.size() - kTurnEnd.size(), top_insert);
+        } else {
+          prompt_text += top_insert;
+        }
+      }
+    }
+    prompt_text += "<|turn>model\n";
+
+    // Preprocess & encode media lock-free before acquiring any engine slot.
+    kps::keel::gemma4::MultimodalSequence mm_seq;
+    std::vector<kps::keel::gemma4::MediaInsertionItem> media_items;
+    int prep_status = 200;
+    std::string prep_err;
+    if (!prepare_sequence(prompt_text, parsed_media, mm_seq, media_items, prep_status, prep_err)) {
+      return error_result(prep_status, prep_err, "invalid_request_error");
+    }
+
+    const uint32_t prompt_toks = static_cast<uint32_t>(mm_seq.token_ids.size());
+    if (prompt_toks + static_cast<uint32_t>(max_tokens) > static_cast<uint32_t>(cfg_.max_ctx)) {
+      max_tokens = std::max<int32_t>(1, cfg_.max_ctx - static_cast<int32_t>(prompt_toks));
+    }
+
+    kps::keel::gemma4::Gemma4ForwardResult fwd;
+    uint32_t cached_tokens = 0;
+    int exec_status = 200;
+    std::string exec_err;
+    int32_t slot = -1;
+    std::optional<SlotLease> lease;
+    if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, mm_seq, media_items,
+                                      loop_passes, return_logits, false,
+                                      http_req.transport_cancelled, slot, lease, fwd,
+                                      cached_tokens, exec_status, exec_err)) {
+      if (exec_status == 503) return busy_result();
+      return error_result(exec_status, exec_err,
+                          exec_status == 499 ? "request_cancelled" : "engine_error");
+    }
+
+    std::vector<uint32_t> generated;
+    if (!return_logits) {
+      int32_t next_tok = fwd.argmax_token;
+      for (int32_t step = 0; step < max_tokens && next_tok >= 0; ++step) {
+        if (http_req.transport_cancelled && http_req.transport_cancelled()) {
+          (void)rollback_slot_safe(slot, scope.scope_id);
+          return error_result(499, "client disconnected during generation", "request_cancelled");
+        }
+        const uint32_t tok_u = static_cast<uint32_t>(next_tok);
+        if (tok_u == engine_.arch().tokens.eos_token_id) break;
+        generated.push_back(tok_u);
+        if (step + 1 >= max_tokens) break;
+        kps::keel::gemma4::Gemma4ForwardResult step_out;
+        if (!engine_.decode_step(slot, tok_u, loop_passes, true, false, step_out, exec_err)) {
+          (void)rollback_slot_safe(slot, scope.scope_id);
+          return error_result(500, exec_err, "engine_error");
+        }
+        next_tok = step_out.argmax_token;
+      }
+    }
+    if (!allow_shared_cache) {
+      clear_ephemeral_slot(slot);
+    } else {
+      const int32_t post_decode_len = engine_.slot_seq_len(slot);
+      {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        slot_states_[static_cast<size_t>(slot)].seq_len = post_decode_len;
+      }
+    }
+    lease.reset();
+
+    std::vector<uint64_t> gen64(generated.begin(), generated.end());
+    const std::string reply_text = kps::keel::detokenize_ids(archive_.tokenizer(), gen64);
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+
+    if (want_stream) {
+      // Single-chunk clean SSE wrapper over completed reply.
+      class SingleSseStream final : public ChatPathResult::Stream {
+       public:
+        SingleSseStream(std::string model, std::string text)
+            : model_(std::move(model)), text_(std::move(text)) {}
+        bool next(std::string* out) override {
+          if (cancelled_ || step_ >= 2) return false;
+          if (step_ == 0) {
+            *out = "data: {\"object\":\"chat.completion.chunk\",\"model\":" +
+                   json_quote(model_) + ",\"choices\":[{\"index\":0,\"delta\":{\"role\":"
+                   "\"assistant\",\"content\":" + json_quote(text_) +
+                   "},\"finish_reason\":\"stop\"}]}\n\n";
+          } else {
+            *out = "data: [DONE]\n\n";
+          }
+          ++step_;
+          return true;
+        }
+        void cancel() override { cancelled_ = true; }
+       private:
+        std::string model_;
+        std::string text_;
+        int step_{0};
+        bool cancelled_{false};
+      };
+      ChatPathResult res;
+      res.http_status = 200;
+      res.stream = std::make_shared<SingleSseStream>(cfg_.model_alias, reply_text);
+      return res;
+    }
+
+    std::string body;
+    body.reserve(512 + reply_text.size());
+    body += "{\"id\":\"chatcmpl-nano-mm\",\"object\":\"chat.completion\"";
+    body += ",\"created\":" + std::to_string(created_epoch_);
+    body += ",\"model\":" + json_quote(cfg_.model_alias);
+    body += ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+            json_quote(reply_text) + "},\"finish_reason\":\"stop\"}]";
+    body += ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_toks) +
+            ",\"completion_tokens\":" + std::to_string(generated.size()) +
+            ",\"total_tokens\":" + std::to_string(prompt_toks + generated.size()) +
+            ",\"cached_tokens\":" + std::to_string(cached_tokens) +
+            ",\"loop_passes\":" + std::to_string(loop_passes) +
+            ",\"latency_ms\":" + json_double(ms) + "}";
+    if (return_logits && !fwd.logits.empty()) {
+      // Return top-16 logits + optional requested probe token IDs for HF parity verification.
+      std::vector<std::pair<uint32_t, float>> top;
+      top.reserve(fwd.logits.size());
+      for (uint32_t i = 0; i < static_cast<uint32_t>(fwd.logits.size()); ++i) {
+        top.emplace_back(i, fwd.logits[i]);
+      }
+      const size_t k = std::min<size_t>(16u, top.size());
+      std::partial_sort(top.begin(), top.begin() + static_cast<ptrdiff_t>(k), top.end(),
+                        [](const auto& a, const auto& b) { return a.second > b.second; });
+      body += ",\"top_logits\":[";
+      for (size_t i = 0; i < k; ++i) {
+        if (i > 0) body.push_back(',');
+        body += "{\"id\":" + std::to_string(top[i].first) +
+                ",\"logit\":" + json_double(top[i].second) + "}";
+      }
+      body += "]";
+      if (const auto* probe_ids = root.get("probe_token_ids")) {
+        if (const auto* parr = probe_ids->as_array()) {
+          body += ",\"probe_logits\":{";
+          bool first = true;
+          for (const auto& pid_v : *parr) {
+            if (const auto* num = pid_v.as_number()) {
+              const auto pid = static_cast<int64_t>(std::llround(*num));
+              if (pid >= 0 && static_cast<size_t>(pid) < fwd.logits.size()) {
+                if (!first) body.push_back(',');
+                first = false;
+                body += json_quote(std::to_string(pid)) + ":" +
+                        json_double(fwd.logits[static_cast<size_t>(pid)]);
+              }
+            }
+          }
+          body += "}";
+        }
+      }
+    }
+    body += "}";
+
+    ChatPathResult res;
+    res.http_status = 200;
+    res.body = std::move(body);
+    return res;
+  }
+
+  HttpRouteResponse handle_utility_request(HttpRequest&& req) {
+    if (req.target == "/cache/reclaim") {
+      std::unique_lock<std::mutex> lk(slot_mu_);
+      if (reclaiming_ || active_requests_ > 0) {
+        return {503,
+                "{\"error\":{\"code\":\"server_busy\",\"type\":\"capacity\",\"message\":\"all slots busy\"}}",
+                "application/json"};
+      }
+      for (const auto& s : slot_states_) {
+        if (s.in_use) {
+          return {503,
+                  "{\"error\":{\"code\":\"server_busy\",\"type\":\"capacity\",\"message\":\"all slots busy\"}}",
+                  "application/json"};
+        }
+      }
+      reclaiming_ = true;
+      for (int32_t s = 0; s < cfg_.max_slots; ++s) {
+        engine_.reset_slot(s);
+        prefix_cache_.invalidate_slot(static_cast<uint32_t>(s));
+        auto& sb = slot_states_[static_cast<size_t>(s)];
+        sb.has_checkpoint = false;
+        sb.has_last_fwd = false;
+        sb.last_fwd_has_choice = false;
+        sb.last_fwd = {};
+        sb.seq_len = 0;
+        sb.last_used_seq = 0;
+        sb.scope_id = 0;
+      }
+      reclaiming_ = false;
+      slot_cv_.notify_all();
+      return {200, "{\"ok\":true,\"reclaimed\":true}", "application/json"};
+    }
+    if (req.target == "/tokenize") {
+      kps::keel::gemma4::JsonValue root;
+      std::string err;
+      if (!kps::keel::gemma4::parse_json(req.body_view(), root, err) || !root.as_object()) {
+        return {400, "{\"error\":\"invalid JSON\"}", "application/json"};
+      }
+      const auto content = root.get_str("content");
+      if (!content) return {400, "{\"error\":\"missing 'content'\"}", "application/json"};
+      std::vector<uint32_t> ids;
+      try {
+        if (!archive_.tokenize(*content, ids, false, true, err)) {
+          return {400, "{\"error\":" + json_quote(err) + "}", "application/json"};
+        }
+      } catch (const std::exception& ex) {
+        return {400, "{\"error\":" + json_quote(ex.what()) + "}", "application/json"};
+      }
+      std::string out = "{\"tokens\":[";
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += std::to_string(ids[i]);
+      }
+      out += "]}";
+      return {200, std::move(out), "application/json"};
+    }
+    return {404, "{\"error\":\"unknown utility route\"}", "application/json"};
+  }
+
+ private:
+  struct SlotBookkeeping {
+    int32_t slot_id{0};
+    bool in_use{false};
+    uint64_t scope_id{0};
+    uint64_t last_used_seq{0};
+    int32_t seq_len{0};
+    bool has_checkpoint{false};
+    kps::keel::gemma4::Gemma4SlotCheckpoint checkpoint{};
+    bool has_last_fwd{false};
+    bool last_fwd_has_choice{false};
+    kps::keel::gemma4::Gemma4ForwardResult last_fwd{};
+  };
+
+  class SlotLease {
+   public:
+    SlotLease(NanoMmServer* owner, int32_t slot) noexcept : owner_(owner), slot_(slot) {}
+    SlotLease(SlotLease&& other) noexcept : owner_(other.owner_), slot_(other.slot_) {
+      other.owner_ = nullptr;
+      other.slot_ = -1;
+    }
+    SlotLease& operator=(SlotLease&& other) noexcept {
+      if (this != &other) {
+        release();
+        owner_ = other.owner_;
+        slot_ = other.slot_;
+        other.owner_ = nullptr;
+        other.slot_ = -1;
+      }
+      return *this;
+    }
+    SlotLease(const SlotLease&) = delete;
+    SlotLease& operator=(const SlotLease&) = delete;
+    ~SlotLease() { release(); }
+
+    void release() noexcept {
+      if (owner_ && slot_ >= 0) {
+        std::lock_guard<std::mutex> lk(owner_->slot_mu_);
+        owner_->slot_states_[static_cast<size_t>(slot_)].in_use = false;
+        owner_->slot_cv_.notify_all();
+      }
+      owner_ = nullptr;
+      slot_ = -1;
+    }
+
+   private:
+    NanoMmServer* owner_{nullptr};
+    int32_t slot_{-1};
+  };
+
+  class AdmissionLease {
+   public:
+    explicit AdmissionLease(NanoMmServer* owner) noexcept : owner_(owner) {}
+    AdmissionLease(AdmissionLease&& other) noexcept : owner_(other.owner_) {
+      other.owner_ = nullptr;
+    }
+    AdmissionLease& operator=(AdmissionLease&& other) noexcept {
+      if (this != &other) {
+        release();
+        owner_ = other.owner_;
+        other.owner_ = nullptr;
+      }
+      return *this;
+    }
+    AdmissionLease(const AdmissionLease&) = delete;
+    AdmissionLease& operator=(const AdmissionLease&) = delete;
+    ~AdmissionLease() { release(); }
+
+    void release() noexcept {
+      if (owner_) {
+        std::lock_guard<std::mutex> lk(owner_->slot_mu_);
+        if (owner_->active_requests_ > 0) --owner_->active_requests_;
+        owner_->slot_cv_.notify_all();
+        owner_ = nullptr;
+      }
+    }
+
+   private:
+    NanoMmServer* owner_{nullptr};
+  };
+
+  class MediaScratchGuard {
+   public:
+    MediaScratchGuard(NanoMmServer* owner, uint64_t bytes) noexcept
+        : owner_(owner), bytes_(bytes) {
+      if (owner_ && bytes_ > 0u) {
+        const uint64_t live =
+            owner_->live_media_scratch_bytes_.fetch_add(bytes_, std::memory_order_acq_rel) + bytes_;
+        owner_->record_device_high_water(owner_->current_device_alloc_bytes() + live);
+      }
+    }
+    ~MediaScratchGuard() {
+      if (owner_ && bytes_ > 0u) {
+        owner_->live_media_scratch_bytes_.fetch_sub(bytes_, std::memory_order_acq_rel);
+      }
+    }
+    MediaScratchGuard(const MediaScratchGuard&) = delete;
+    MediaScratchGuard& operator=(const MediaScratchGuard&) = delete;
+
+   private:
+    NanoMmServer* owner_{nullptr};
+    uint64_t bytes_{0u};
+  };
+
+  [[nodiscard]] bool try_admit_request(std::optional<AdmissionLease>& out) noexcept {
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    if (reclaiming_ || active_requests_ >= cfg_.max_slots) {
+      return false;
+    }
+    ++active_requests_;
+    out.emplace(this);
+    return true;
+  }
+
+  void clear_ephemeral_slot(int32_t slot) noexcept {
+    if (slot < 0) return;
+    engine_.reset_slot(slot);
+    prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    auto& sb = slot_states_[static_cast<size_t>(slot)];
+    sb.has_checkpoint = false;
+    sb.has_last_fwd = false;
+    sb.last_fwd_has_choice = false;
+    sb.last_fwd = {};
+    sb.seq_len = 0;
+    sb.scope_id = 0;
+  }
+
+  [[nodiscard]] uint64_t current_device_alloc_bytes() const noexcept {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (vulkan_rt_.is_initialized()) {
+      return vulkan_rt_.device_info().active_allocated_bytes;
+    }
+#endif
+    return engine_.vram_usage().total_device_active_bytes();
+  }
+
+  void record_device_high_water(uint64_t sample_bytes) const noexcept {
+    uint64_t cur = device_peak_high_water_bytes_.load(std::memory_order_relaxed);
+    while (sample_bytes > cur &&
+           !device_peak_high_water_bytes_.compare_exchange_weak(
+               cur, sample_bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+  }
+
+  [[nodiscard]] static bool is_loopback_bind_host(std::string_view host) {
+    std::string h = ascii_lower(trim_ws(host));
+    if (h.size() >= 2u && h.front() == '[' && h.back() == ']') {
+      h = h.substr(1u, h.size() - 2u);
+    }
+    return h == "127.0.0.1" || h == "::1" || h == "localhost";
+  }
+
+  static int64_t unix_now_seconds() noexcept {
+    return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count());
+  }
+
+  static ChatPathResult busy_result() {
+    ChatPathResult res;
+    res.http_status = 503;
+    res.is_error = true;
+    res.body = "{\"error\":{\"code\":\"server_busy\",\"type\":\"capacity\",\"message\":\"all slots busy\"}}";
+    res.response_headers.emplace_back("Retry-After", "1");
+    return res;
+  }
+
+  static ChatPathResult error_result(int status, std::string msg, std::string code) {
+    ChatPathResult res;
+    res.http_status = status;
+    res.is_error = true;
+    res.body = "{\"error\":{\"message\":" + json_quote(msg) +
+               ",\"type\":\"nano_mm_error\",\"code\":" + json_quote(code) + "}}";
+    return res;
+  }
+
+  bool load_substrates(std::string& err) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path mp(cfg_.model_path);
+    const fs::path bundle_dir = fs::is_directory(mp, ec) ? mp : mp.parent_path();
+
+    prompt_style_ = "base";
+    score_trim_tilt_ = cfg_.score_trim_tilt;
+    std::optional<std::string> cfg_triggers_rel;
+    std::optional<std::string> cfg_route_rel;
+
+    // 1. Load bundle config.json (refusing symlinks & invalid JSON).
+    {
+      const fs::path cp = bundle_dir / "config.json";
+      const fs::file_status st = fs::symlink_status(cp, ec);
+      if (!ec) {
+        std::string raw;
+        if (!read_regular_file_no_symlink(cp, raw, err, bundle_dir)) return false;
+        kps::keel::gemma4::JsonValue jv;
+        if (!kps::keel::gemma4::parse_json(raw, jv, err) || !jv.as_object()) {
+          err = "invalid config.json: " + err;
+          return false;
+        }
+        if (const auto* g4 = jv.get("gemma4"); g4 && g4->as_object()) {
+          if (const auto ps = g4->get_str("prompt_style")) {
+            if (*ps != "base" && *ps != "gemma4-chat") {
+              err = "config.json gemma4.prompt_style must be 'base' or 'gemma4-chat', got '" +
+                    std::string(*ps) + "'";
+              return false;
+            }
+            prompt_style_ = std::string(*ps);
+          }
+        }
+        if (const auto* dt = jv.get("default_temps"); dt && !dt->is_null()) {
+          if (!default_temps_.load_from_json(*dt, err)) return false;
+        }
+        if (!score_trim_tilt_) {
+          if (const auto* stv = jv.get("score_trim_tilt"); stv && !stv->is_null()) {
+            double tilt = 0.0;
+            if (!parse_finite_json_f64(*stv, "config.score_trim_tilt", tilt, err)) return false;
+            score_trim_tilt_ = tilt;
+          }
+        }
+        if (!cfg_.loop_passes_explicit) {
+          if (const auto* lp = jv.get("loop"); lp && lp->as_object()) {
+            if (const auto dp = lp->get_i64("default_passes")) {
+              if (*dp >= 1 && *dp <= 16) {
+                cfg_.default_loop_passes = static_cast<int32_t>(*dp);
+              }
+            }
+          }
+        }
+        if (const auto* profs = jv.get("profiles"); profs && profs->as_object()) {
+          if (const auto tr = profs->get_str("triggers"); tr && !tr->empty()) {
+            fs::path chk;
+            if (!validate_relative_normal_path(*tr, chk, err, "profiles.triggers")) return false;
+            cfg_triggers_rel = std::string(*tr);
+          }
+          if (const auto rp = profs->get_str("route_profile"); rp && !rp->empty()) {
+            fs::path chk;
+            if (!validate_relative_normal_path(*rp, chk, err, "profiles.route_profile")) {
+              return false;
+            }
+            cfg_route_rel = std::string(*rp);
+          }
+        }
+      } else if (st.type() != fs::file_type::not_found) {
+        err = "cannot stat config.json: " + ec.message();
+        return false;
+      }
+    }
+
+    auto load_json_substrate = [&](const std::string& explicit_path,
+                                   const std::optional<std::string>& cfg_rel,
+                                   const char* filename,
+                                   auto&& loader_fn) -> bool {
+      if (!explicit_path.empty()) {
+        std::string raw;
+        if (!read_regular_file_no_symlink(fs::path(explicit_path), raw, err)) return false;
+        kps::keel::gemma4::JsonValue jv;
+        if (!kps::keel::gemma4::parse_json(raw, jv, err)) {
+          err = std::string(filename) + ": " + err;
+          return false;
+        }
+        return loader_fn(jv, err);
+      }
+
+      struct Cand {
+        fs::path path;
+        std::optional<fs::path> root;
+      };
+      std::vector<Cand> cands;
+      if (!cfg_.assets_dir.empty()) {
+        const fs::path ad(cfg_.assets_dir);
+        cands.push_back({ad / filename, ad});
+      }
+      if (cfg_rel) {
+        cands.push_back({bundle_dir / *cfg_rel, bundle_dir});
+      }
+      cands.push_back({bundle_dir / "profiles" / filename, bundle_dir});
+      cands.push_back({bundle_dir / filename, bundle_dir});
+
+      for (const auto& c : cands) {
+        std::error_code sec;
+        const fs::file_status st = fs::symlink_status(c.path, sec);
+        if (sec) {
+          if (st.type() == fs::file_type::not_found ||
+              sec == std::errc::no_such_file_or_directory) {
+            continue;
+          }
+          err = "cannot stat " + c.path.string() + ": " + sec.message();
+          return false;
+        }
+        std::string raw;
+        if (!read_regular_file_no_symlink(c.path, raw, err, c.root)) return false;
+        kps::keel::gemma4::JsonValue jv;
+        if (!kps::keel::gemma4::parse_json(raw, jv, err)) {
+          err = c.path.string() + ": " + err;
+          return false;
+        }
+        return loader_fn(jv, err);
+      }
+      return true;
+    };
+
+    if (!load_json_substrate(cfg_.triggers_path, cfg_triggers_rel, "triggers.json",
+                             [this](const kps::keel::gemma4::JsonValue& jv, std::string& e) {
+                               return triggers_.load_from_json(jv, e);
+                             })) {
+      return false;
+    }
+    if (!load_json_substrate(cfg_.route_profile_path, cfg_route_rel, "route_profile.json",
+                             [this](const kps::keel::gemma4::JsonValue& jv, std::string& e) {
+                               return route_profile_.load_from_json(jv, e);
+                             })) {
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool resolve_scope_auth(const HttpRequest& http_req,
+                                        const kps::keel::gemma4::JsonValue& root,
+                                        kps::keel::gemma4::ScopeAuthContext& out_scope,
+                                        std::string& out_ns,
+                                        bool& out_allow_shared_cache,
+                                        int& out_status,
+                                        std::string& out_err) const {
+    out_scope = kps::keel::gemma4::ScopeAuthContext{};
+    out_ns = std::string(root.get_str("scope_key").value_or("default"));
+    out_scope.caller_id = http_req.caller_request_id.empty() ? out_ns : http_req.caller_request_id;
+    out_allow_shared_cache = false;
+
+#if defined(ANNUL_WIDE_SIGNED_SCOPE) && ANNUL_WIDE_SIGNED_SCOPE
+    if (cfg_.hop_verifier && !http_req.vellum_hop_envelope.empty()) {
+      const auto verified =
+          cfg_.hop_verifier->verify(http_req, static_cast<uint64_t>(unix_now_seconds()));
+      if (!verified) {
+        out_status = 403;
+        out_err = "scope authentication failed: invalid X-Annul-Cache-Namespace token";
+        return false;
+      }
+      out_scope.authenticated = true;
+      uint64_t sid = 0u;
+      std::memcpy(&sid, verified->bytes().data(), sizeof(sid));
+      out_scope.scope_id = sid ? sid : 1u;
+      out_ns = "verified:" + kps::keel::gemma4::sha256_to_hex(verified->bytes());
+      out_allow_shared_cache = true;
+      return true;
+    }
+#endif
+
+    const auto mac_hex = root.get_str("scope_mac_hex");
+    if (mac_hex && !mac_hex->empty()) {
+      if (cfg_.scope_hmac_key.empty()) {
+        out_status = 403;
+        out_err = "scope HMAC key is not configured on this server";
+        return false;
+      }
+      if (mac_hex->size() != 64u) {
+        out_status = 403;
+        out_err = "invalid scope_mac_hex length (expected 64 hex chars)";
+        return false;
+      }
+      out_scope.auth_mac = hex_to_sha256(*mac_hex);
+      out_scope.scope_id = static_cast<uint64_t>(root.get_i64("scope_id").value_or(1));
+      out_scope.authenticated = true;
+      if (!prefix_cache_.verify_scope(out_scope, out_err)) {
+        out_status = 403;
+        return false;
+      }
+      out_allow_shared_cache = true;
+      return true;
+    }
+
+    if (cfg_.require_authenticated_scope) {
+      out_status = 403;
+      out_err = "authenticated scope required before prefix-cache lookup";
+      return false;
+    }
+
+    // Loopback-only implicit shared default scope (127.0.0.1 / ::1 / localhost) when no HMAC key
+    // is configured to partition callers.
+    if (cfg_.scope_hmac_key.empty() && is_loopback_bind_host(cfg_.bind_host)) {
+      out_scope.authenticated = true;
+      const auto digest = kps::keel::gemma4::sha256_bytes(
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(out_ns.data()), out_ns.size()));
+      uint64_t sid = 0u;
+      std::memcpy(&sid, digest.data(), sizeof(sid));
+      out_scope.scope_id = sid ? sid : 1u;
+      out_allow_shared_cache = true;
+      return true;
+    }
+
+    // Non-loopback listener without authenticated scope: force cold / unshared ephemeral scope
+    // (zero shared prefix-cache lookup or publish).
+    const uint64_t eph =
+        0x8000000000000000ull |
+        (ephemeral_scope_seq_.fetch_add(1u, std::memory_order_relaxed) + 1u);
+    out_scope.authenticated = false;
+    out_scope.scope_id = eph;
+    out_ns = "ephemeral:" + std::to_string(eph);
+    out_allow_shared_cache = false;
+    return true;
+  }
+
+  [[nodiscard]] bool parse_loop_passes(const kps::keel::gemma4::JsonValue& root,
+                                       int32_t& out_passes,
+                                       int& out_status,
+                                       std::string& out_err) const {
+    const auto* lp_v = root.get("loop_passes");
+    const auto* ul_v = root.get("upper_loop_depth");
+    if (lp_v && !lp_v->is_null() && ul_v && !ul_v->is_null()) {
+      out_status = 400;
+      out_err = "specify either 'loop_passes' or 'upper_loop_depth', not both";
+      return false;
+    }
+    const auto* chosen = (lp_v && !lp_v->is_null()) ? lp_v : ul_v;
+    if (!chosen || chosen->is_null()) {
+      out_passes = cfg_.default_loop_passes;
+      return true;
+    }
+    const auto* num = chosen->as_number();
+    if (!num || !std::isfinite(*num) || std::floor(*num) != *num) {
+      out_status = 400;
+      out_err = "loop_passes must be an integer";
+      return false;
+    }
+    const int64_t val = static_cast<int64_t>(std::llround(*num));
+    const int32_t max_p = std::max(1, engine_.arch().upper_loop.max_passes);
+    if (val < 1 || val > max_p) {
+      out_status = 400;
+      out_err = "loop_passes (" + std::to_string(val) + ") out of bounds [1, " +
+                std::to_string(max_p) + "]";
+      return false;
+    }
+    out_passes = static_cast<int32_t>(val);
+    return true;
+  }
+
+  [[nodiscard]] bool prepare_sequence(
+      std::string_view prompt_text,
+      const ParsedMediaRequest& media,
+      kps::keel::gemma4::MultimodalSequence& out_seq,
+      std::vector<kps::keel::gemma4::MediaInsertionItem>& out_items,
+      int& out_status,
+      std::string& out_err) {
+    out_items.clear();
+    std::vector<std::string_view> segments;
+    if (!kps::keel::gemma4::split_prompt_media_placeholders(
+            prompt_text, media.kinds_order, segments, out_status, out_err)) {
+      return false;
+    }
+
+    for (size_t i = 0; i < media.payloads.size(); ++i) {
+      const auto& mp = media.payloads[i];
+      kps::keel::gemma4::MediaInsertionItem item;
+      item.kind = mp.kind;
+      if (mp.kind == kps::keel::gemma4::MediaKind::Image) {
+        if (!vision_ready_) {
+          out_status = 400;
+          out_err = "vision_tower weights are not loaded in this model archive";
+          return false;
+        }
+        const uint32_t arch_vis_len =
+            static_cast<uint32_t>(engine_.arch().vision.default_output_length);
+        uint32_t eff_soft_tokens = arch_vis_len;
+        if (i < media.target_soft_tokens.size() && media.target_soft_tokens[i] > 0u) {
+          eff_soft_tokens =
+              (arch_vis_len >= 70u)
+                  ? media.target_soft_tokens[i]
+                  : std::min(media.target_soft_tokens[i], arch_vis_len);
+        }
+        kps::keel::gemma4::PreprocessedImage pimg;
+        if (!kps::keel::gemma4::preprocess_image(
+                mp, pimg, out_status, out_err, eff_soft_tokens)) {
+          return false;
+        }
+        item.content_sha256 = pimg.content_sha256;
+        item.preproc_params_sha256 = pimg.preproc_params_sha256;
+        item.preproc_params_hash = pimg.preproc_params_hash;
+        if (!media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                            item.embeddings, item.num_soft_tokens)) {
+          const uint64_t est_vis_scratch =
+              static_cast<uint64_t>(pimg.patch_pixels.size()) * sizeof(float) +
+              static_cast<uint64_t>(pimg.num_soft_tokens) *
+                  static_cast<uint64_t>(engine_.arch().hidden_size) * sizeof(float) +
+              static_cast<uint64_t>(engine_.arch().vision.hidden_size) *
+                  static_cast<uint64_t>(pimg.num_patches) * sizeof(float) * 4u;
+          MediaScratchGuard sguard(this, est_vis_scratch);
+          if (!kps::keel::gemma4::Gemma4VisionEncoder::encode_staged(
+                  archive_, pimg, item.embeddings, out_err)) {
+            out_status = 500;
+            return false;
+          }
+          item.num_soft_tokens = pimg.num_soft_tokens;
+          media_lru_.put(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                         item.num_soft_tokens, item.embeddings);
+        }
+      } else {
+        if (!audio_ready_) {
+          out_status = 400;
+          out_err = "audio_tower weights are not loaded in this model archive";
+          return false;
+        }
+        kps::keel::gemma4::PreprocessedAudio paud;
+        if (!kps::keel::gemma4::preprocess_audio(mp, paud, out_status, out_err)) {
+          return false;
+        }
+        item.content_sha256 = paud.content_sha256;
+        item.preproc_params_sha256 = paud.preproc_params_sha256;
+        item.preproc_params_hash = paud.preproc_params_hash;
+        if (!media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                            item.embeddings, item.num_soft_tokens)) {
+          const uint64_t est_aud_scratch =
+              static_cast<uint64_t>(paud.mel_features.size()) * sizeof(float) +
+              static_cast<uint64_t>(paud.num_tokens) *
+                  static_cast<uint64_t>(engine_.arch().hidden_size) * sizeof(float) +
+              static_cast<uint64_t>(engine_.arch().audio.hidden_size) *
+                  static_cast<uint64_t>(paud.num_frames) * sizeof(float) * 4u;
+          MediaScratchGuard sguard(this, est_aud_scratch);
+          if (!kps::keel::gemma4::Gemma4AudioEncoder::encode_staged(
+                  archive_, paud, item.embeddings, out_err)) {
+            out_status = 500;
+            return false;
+          }
+          item.num_soft_tokens = paud.num_tokens;
+          media_lru_.put(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                         item.num_soft_tokens, item.embeddings);
+        }
+      }
+      out_items.push_back(std::move(item));
+    }
+
+    std::vector<std::vector<uint32_t>> seg_tokens(segments.size());
+    for (size_t i = 0; i < segments.size(); ++i) {
+      if (!segments[i].empty()) {
+        try {
+          if (!archive_.tokenize(segments[i], seg_tokens[i], (i == 0), true, out_err)) {
+            out_status = 400;
+            return false;
+          }
+        } catch (const std::exception& ex) {
+          out_status = 400;
+          out_err = std::string("tokenization failed: ") + ex.what();
+          return false;
+        }
+      } else if (i == 0 && engine_.arch().tokens.bos_token_id > 0) {
+        seg_tokens[i].push_back(engine_.arch().tokens.bos_token_id);
+      }
+    }
+
+    if (!kps::keel::gemma4::build_multimodal_sequence(
+            seg_tokens, out_items, out_seq, out_err, engine_.arch().tokens)) {
+      out_status = 400;
+      return false;
+    }
+
+    if (out_seq.token_ids.size() > static_cast<size_t>(cfg_.max_ctx)) {
+      out_status = 400;
+      out_err = "multimodal prompt exceeds max_seq budget (" +
+                std::to_string(out_seq.token_ids.size()) + " > " +
+                std::to_string(cfg_.max_ctx) + ")";
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool rollback_slot_safe(int32_t slot, uint64_t scope_id) {
+    bool has_cp = false;
+    kps::keel::gemma4::Gemma4SlotCheckpoint cp{};
+    {
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      const auto& sb = slot_states_[static_cast<size_t>(slot)];
+      has_cp = sb.has_checkpoint;
+      if (has_cp) cp = sb.checkpoint;
+    }
+
+    if (!has_cp || cp.scope_id != scope_id) {
+      engine_.reset_slot(slot);
+      prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      auto& sb = slot_states_[static_cast<size_t>(slot)];
+      sb.has_checkpoint = false;
+      sb.has_last_fwd = false;
+      sb.seq_len = 0;
+      return true;
+    }
+
+    std::string rerr;
+    if (!engine_.rollback_slot(cp, rerr)) {
+      engine_.reset_slot(slot);
+      prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      auto& sb = slot_states_[static_cast<size_t>(slot)];
+      sb.has_checkpoint = false;
+      sb.has_last_fwd = false;
+      sb.seq_len = 0;
+      return false;
+    }
+
+    const int32_t rolled_len = engine_.slot_seq_len(slot);
+    {
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      slot_states_[static_cast<size_t>(slot)].seq_len = rolled_len;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool run_cached_prefill_auto_slot(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      const kps::keel::gemma4::MultimodalSequence& seq,
+      const std::vector<kps::keel::gemma4::MediaInsertionItem>& items,
+      int32_t loop_passes,
+      bool compute_logits,
+      bool compute_choice,
+      const std::function<bool()>& transport_cancelled,
+      int32_t& out_slot,
+      std::optional<SlotLease>& out_lease,
+      kps::keel::gemma4::Gemma4ForwardResult& out_fwd,
+      uint32_t& out_cached_tokens,
+      int& out_status,
+      std::string& out_err) {
+    out_cached_tokens = 0u;
+    out_slot = -1;
+    out_lease.reset();
+    if (transport_cancelled && transport_cancelled()) {
+      out_status = 499;
+      out_err = "request cancelled before prefill";
+      return false;
+    }
+
+    kps::keel::gemma4::MmCacheKeyInput key_in;
+    key_in.model_weights_sha256 = model_weights_sha256_;
+    key_in.model_revision = engine_.arch().model_revision;
+    key_in.adapter_id = "";
+    key_in.kv_profile.vram_profile = cfg_.vram_profile;
+    key_in.kv_profile.weight_dtype =
+        (cfg_.vram_profile == kps::keel::gemma4::Gemma4VramProfile::ProfileB_HybridQ8)
+            ? kps::keel::gemma4::MmWeightDtypeTag::Q8_0
+            : kps::keel::gemma4::MmWeightDtypeTag::BF16;
+    key_in.kv_profile.kv_quant = cfg_.kv_quant;
+    key_in.preproc_version = engine_.arch().preproc_version;
+    key_in.loop_passes = static_cast<uint32_t>(loop_passes);
+    key_in.scope_namespace = scope_ns;
+    key_in.token_ids = seq.token_ids;
+    key_in.media_spans = seq.media_spans;
+
+    // 1. Non-blocking short-lock slot acquisition + optional authenticated prefix-cache lookup.
+    // Annul NEVER spins or queues at capacity: if all C slots are busy or reclaiming, return 503.
+    kps::keel::gemma4::MmPrefixLookupResult lcp_res;
+    int32_t slot = -1;
+    uint32_t reuse_len = 0u;
+    kps::keel::gemma4::Gemma4SlotCheckpoint snap_cp{};
+    bool exact_full_hit = false;
+    {
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      if (reclaiming_) {
+        out_status = 503;
+        out_err = "all slots busy";
+        return false;
+      }
+
+      if (allow_shared_cache) {
+        lcp_res = prefix_cache_.find_lcp(scope, key_in);
+        if (lcp_res.auth_rejected) {
+          out_status = 403;
+          out_err = lcp_res.error;
+          return false;
+        }
+      }
+
+      int32_t chosen = -1;
+      // Priority 1: Free slot with an exact restorable checkpoint LCP hit (shared scopes only).
+      if (allow_shared_cache && lcp_res.hit && lcp_res.matched_len > 0u &&
+          lcp_res.slot_id < slot_states_.size()) {
+        const auto& cand = slot_states_[lcp_res.slot_id];
+        if (!cand.in_use && cand.scope_id == scope.scope_id && cand.has_checkpoint &&
+            cand.checkpoint.scope_id == scope.scope_id &&
+            cand.checkpoint.seq_len == static_cast<int32_t>(lcp_res.matched_len) &&
+            lcp_res.matched_len <= static_cast<uint32_t>(seq.token_ids.size())) {
+          chosen = static_cast<int32_t>(lcp_res.slot_id);
+        }
+      }
+      // Priority 2: Completely unused free slot (preserves existing cached prefixes on other slots).
+      if (chosen < 0) {
+        for (size_t i = 0; i < slot_states_.size(); ++i) {
+          const auto& cand = slot_states_[i];
+          if (!cand.in_use && cand.last_used_seq == 0 && !cand.has_checkpoint) {
+            chosen = cand.slot_id;
+            break;
+          }
+        }
+      }
+      // Priority 3: Least-recently-used free slot.
+      if (chosen < 0) {
+        uint64_t best_lru = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < slot_states_.size(); ++i) {
+          const auto& cand = slot_states_[i];
+          if (!cand.in_use && cand.last_used_seq < best_lru) {
+            best_lru = cand.last_used_seq;
+            chosen = cand.slot_id;
+          }
+        }
+      }
+
+      if (chosen < 0) {
+        out_status = 503;
+        out_err = "all slots busy";
+        return false;
+      }
+
+      auto& sb = slot_states_[static_cast<size_t>(chosen)];
+      sb.in_use = true;
+      sb.last_used_seq = ++slot_lru_clock_;
+      slot = chosen;
+      if (allow_shared_cache && lcp_res.hit && static_cast<int32_t>(lcp_res.slot_id) == slot &&
+          sb.scope_id == scope.scope_id && lcp_res.matched_len > 0u &&
+          sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
+          sb.checkpoint.seq_len == static_cast<int32_t>(lcp_res.matched_len) &&
+          lcp_res.matched_len <= static_cast<uint32_t>(seq.token_ids.size())) {
+        reuse_len = lcp_res.matched_len;
+        snap_cp = sb.checkpoint;
+        if (reuse_len == static_cast<uint32_t>(seq.token_ids.size())) {
+          if (sb.has_last_fwd && (!compute_logits || !sb.last_fwd.logits.empty()) &&
+              (!compute_choice || sb.last_fwd_has_choice)) {
+            exact_full_hit = true;
+            out_fwd = sb.last_fwd;
+          } else {
+            reuse_len = 0u;
+          }
+        }
+      }
+    }
+
+    out_slot = slot;
+    out_lease.emplace(this, slot);
+
+    // Exact full-prompt cache hit: restore sealed checkpoint & cached final forward state.
+    if (exact_full_hit) {
+      bool rollback_ok = true;
+      if (engine_.slot_seq_len(slot) != snap_cp.seq_len) {
+        std::string rerr;
+        rollback_ok = engine_.rollback_slot(snap_cp, rerr);
+      }
+      if (rollback_ok) {
+        const int32_t cur_len = engine_.slot_seq_len(slot);
+        {
+          std::lock_guard<std::mutex> lk(slot_mu_);
+          slot_states_[static_cast<size_t>(slot)].seq_len = cur_len;
+        }
+        out_cached_tokens = reuse_len;
+        out_status = 200;
+        return true;
+      }
+      reuse_len = 0u;
+      out_fwd = {};
+    }
+
+    if (reuse_len == 0u) {
+      engine_.reset_slot(slot);
+      prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      auto& sb = slot_states_[static_cast<size_t>(slot)];
+      sb.scope_id = scope.scope_id;
+      sb.has_last_fwd = false;
+      sb.last_fwd_has_choice = false;
+      sb.seq_len = 0;
+    } else {
+      out_cached_tokens = reuse_len;
+      if (engine_.slot_seq_len(slot) != snap_cp.seq_len) {
+        std::string rerr;
+        if (!engine_.rollback_slot(snap_cp, rerr)) {
+          engine_.reset_slot(slot);
+          prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
+          reuse_len = 0u;
+          out_cached_tokens = 0u;
+          std::lock_guard<std::mutex> lk(slot_mu_);
+          auto& sb = slot_states_[static_cast<size_t>(slot)];
+          sb.has_last_fwd = false;
+          sb.last_fwd_has_choice = false;
+          sb.seq_len = 0;
+        }
+      }
+    }
+
+    // Save seal checkpoint BEFORE mutating slot KV.
+    {
+      auto pre_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      auto& sb = slot_states_[static_cast<size_t>(slot)];
+      sb.scope_id = scope.scope_id;
+      sb.checkpoint = std::move(pre_cp);
+      sb.has_checkpoint = true;
+    }
+
+    // Build suffix media spans relative to suffix start (reuse_len).
+    std::vector<kps::keel::gemma4::Gemma4MediaSpan> suffix_spans;
+    for (size_t i = 0; i < seq.media_spans.size(); ++i) {
+      const auto& sp = seq.media_spans[i];
+      if (sp.soft_start >= reuse_len) {
+        kps::keel::gemma4::Gemma4MediaSpan ms;
+        ms.start_pos = sp.soft_start - reuse_len;
+        ms.length = sp.soft_len;
+        ms.embeddings = items[i].embeddings.data();
+        suffix_spans.push_back(ms);
+      }
+    }
+
+    const size_t suffix_len = seq.token_ids.size() - reuse_len;
+    if (!engine_.prefill_and_eval(
+            slot,
+            seq.token_ids.data() + reuse_len,
+            suffix_len,
+            suffix_spans.data(),
+            suffix_spans.size(),
+            loop_passes,
+            compute_logits,
+            compute_choice,
+            out_fwd,
+            out_err,
+            nullptr,
+            transport_cancelled)) {
+      const bool cancelled =
+          (transport_cancelled && transport_cancelled()) ||
+          (out_err.find("cancelled") != std::string::npos);
+      (void)rollback_slot_safe(slot, scope.scope_id);
+      out_status = cancelled ? 499 : 500;
+      return false;
+    }
+
+    // Seal new checkpoint and publish complete prefix to cache ONLY for shared scopes.
+    record_device_high_water(current_device_alloc_bytes() +
+                             live_media_scratch_bytes_.load(std::memory_order_acquire));
+    if (allow_shared_cache) {
+      auto sealed_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
+      const int32_t sealed_len = engine_.slot_seq_len(slot);
+      {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        auto& sb = slot_states_[static_cast<size_t>(slot)];
+        sb.checkpoint = std::move(sealed_cp);
+        sb.has_checkpoint = true;
+        sb.seq_len = sealed_len;
+        sb.last_fwd = out_fwd;
+        sb.last_fwd_has_choice = compute_choice;
+        sb.has_last_fwd = true;
+      }
+      std::string perr;
+      (void)prefix_cache_.publish_sealed(scope, key_in, static_cast<uint32_t>(slot), perr);
+    }
+    out_status = 200;
+    return true;
+  }
+
+  [[nodiscard]] std::optional<double> resolve_caller_temp(
+      const kps::keel::gemma4::JsonValue* temps_obj,
+      const kps::keel::gemma4::JsonValue& q,
+      std::string_view organ,
+      std::string& err) const {
+    const auto* q_val = q.get("temperature");
+    const auto* val = (q_val && !q_val->is_null())
+                          ? q_val
+                          : (temps_obj ? temps_obj->get(organ) : nullptr);
+    if (!val || val->is_null()) return std::nullopt;
+    double num = 0.0;
+    if (!parse_finite_json_f64(*val, "temperature for " + std::string(organ), num, err) ||
+        num <= 0.0) {
+      if (err.empty()) err = "temperature for " + std::string(organ) + " must be a finite number > 0";
+      return std::nullopt;
+    }
+    return std::max(num, 1e-3);
+  }
+
+  [[nodiscard]] double choice_lm_seat_temp(double seat_tau, std::string_view organ) const noexcept {
+    return std::max(seat_tau * default_temps_.choice_lm_scale(organ), 1e-3);
+  }
+
+  struct ChoiceLmRawOut {
+    std::vector<double> raw_logits;
+    double seat_tau{1.0};
+    std::vector<float> last_hidden;
+    uint32_t cached_tokens{0};
+  };
+
+  // Shared single-pass choice_lm letter-logit forward across all 5 organs (choice, noul, score,
+  // urgency, route_model). Returns un-scaled softcapped raw logits + seat_tau so caller temperature
+  // overrides never double-divide by choice_tau.
+  [[nodiscard]] bool eval_choice_lm_raw(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      std::string_view state,
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const ParsedMediaRequest& media,
+      int32_t loop_passes,
+      const std::function<bool()>& transport_cancelled,
+      ChoiceLmRawOut& out,
+      int& out_status,
+      std::string& out_err) {
+    out = {};
+    if (options.empty()) {
+      out_status = 400;
+      out_err = "choice_lm requires at least 1 option";
+      return false;
+    }
+    if (options.size() > 26u) {
+      out_status = 400;
+      out_err = "choice criteria count (" + std::to_string(options.size()) +
+                ") exceeds choice_lm limit of 26 options";
+      return false;
+    }
+
+    auto tok_len = [this](std::string_view txt) -> std::optional<size_t> {
+      std::vector<uint32_t> ids;
+      std::string terr;
+      try {
+        if (!archive_.tokenize(txt, ids, /*add_bos=*/true, /*parse_special=*/true, terr)) {
+          return std::nullopt;
+        }
+      } catch (const std::exception&) {
+        return std::nullopt;
+      }
+      return ids.size();
+    };
+    std::vector<std::pair<std::string, std::string>> safe_options;
+    const auto* opts_ptr = &options;
+    if (!tokenizer_supports_emdash_) {
+      safe_options = options;
+      for (auto& kv : safe_options) {
+        size_t pos = 0;
+        while ((pos = kv.second.find("\xe2\x80\x94", pos)) != std::string::npos) {
+          kv.second.replace(pos, 3u, "-");
+          pos += 1u;
+        }
+      }
+      opts_ptr = &safe_options;
+    }
+    const std::string prompt = build_lm_choice_prompt_text(
+        prompt_style_, state, ask, *opts_ptr, static_cast<size_t>(cfg_.max_ctx),
+        !media.payloads.empty(), tok_len);
+
+    kps::keel::gemma4::MultimodalSequence qseq;
+    std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
+    if (!prepare_sequence(prompt, media, qseq, qitems, out_status, out_err)) {
+      return false;
+    }
+
+    kps::keel::gemma4::Gemma4ForwardResult fwd;
+    const bool use_choice_lm = engine_.has_choice_lm();
+    int32_t q_slot = -1;
+    std::optional<SlotLease> q_lease;
+    if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
+                                      loop_passes, !use_choice_lm, use_choice_lm,
+                                      transport_cancelled, q_slot, q_lease,
+                                      fwd, out.cached_tokens, out_status, out_err)) {
+      return false;
+    }
+    if (!allow_shared_cache) {
+      clear_ephemeral_slot(q_slot);
+    }
+    q_lease.reset();
+
+    if (use_choice_lm) {
+      if (!std::isfinite(fwd.choice_tau) || fwd.choice_tau <= 0.0f) {
+        out_status = 500;
+        out_err = "choice_lm returned non-finite or non-positive choice_tau";
+        return false;
+      }
+      out.seat_tau = std::max(static_cast<double>(fwd.choice_tau), 1e-3);
+    } else {
+      if (fwd.logits.empty()) {
+        out_status = 500;
+        out_err = "engine forward returned empty logits for choice_lm fallback";
+        return false;
+      }
+      out.seat_tau = 1.0;
+    }
+    out.last_hidden = std::move(fwd.last_hidden);
+    out.raw_logits.assign(options.size(), 0.0);
+    for (size_t i = 0; i < options.size(); ++i) {
+      if (use_choice_lm) {
+        if (!std::isfinite(fwd.choice_logits[i])) {
+          out_status = 500;
+          out_err = "choice_lm returned non-finite logit at index " + std::to_string(i);
+          return false;
+        }
+        // Recover exact raw softcapped logit before tau division.
+        const double raw =
+            static_cast<double>(fwd.choice_logits[i]) * static_cast<double>(fwd.choice_tau);
+        if (!std::isfinite(raw)) {
+          out_status = 500;
+          out_err = "choice_lm raw logit overflow at index " + std::to_string(i);
+          return false;
+        }
+        out.raw_logits[i] = raw;
+      } else {
+        const char letter_str[2] = {static_cast<char>('A' + i), '\0'};
+        std::vector<uint32_t> ltok;
+        std::string dummy;
+        bool ok_tok = false;
+        try {
+          ok_tok = archive_.tokenize(letter_str, ltok, false, false, dummy);
+        } catch (const std::exception&) {
+          ok_tok = false;
+        }
+        if (ok_tok && !ltok.empty() && ltok[0] < fwd.logits.size()) {
+          const double v = static_cast<double>(fwd.logits[ltok[0]]);
+          if (!std::isfinite(v)) {
+            out_status = 500;
+            out_err = "engine returned non-finite vocab logit for choice letter";
+            return false;
+          }
+          out.raw_logits[i] = v;
+        }
+      }
+    }
+    out_status = 200;
+    return true;
+  }
+
+  ChatPathResult handle_decide_or_advise(HttpRequest&& http_req, bool is_advise) {
+    if (!initialized_) {
+      return error_result(503, "NanoMmServer is not initialized", "service_unavailable");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+
+    kps::keel::gemma4::JsonValue root;
+    std::string jerr;
+    if (!kps::keel::gemma4::parse_json(http_req.body_view(), root, jerr) || !root.as_object()) {
+      return error_result(400, "request body must be a valid JSON object", "invalid_request_error");
+    }
+
+    // Authenticated scope check BEFORE cache lookup.
+    kps::keel::gemma4::ScopeAuthContext scope;
+    std::string scope_ns;
+    bool allow_shared_cache = false;
+    int auth_status = 200;
+    std::string auth_err;
+    if (!resolve_scope_auth(http_req, root, scope, scope_ns, allow_shared_cache, auth_status,
+                            auth_err)) {
+      return error_result(auth_status, auth_err, "scope_auth_failed");
+    }
+
+    // 7th substrate: loop_passes / upper_loop_depth.
+    int32_t loop_passes = cfg_.default_loop_passes;
+    int lp_status = 200;
+    std::string lp_err;
+    if (!parse_loop_passes(root, loop_passes, lp_status, lp_err)) {
+      return error_result(lp_status, lp_err, "invalid_request_error");
+    }
+
+    // Optional per-request substrate overrides (validated fail-closed).
+    std::string req_route_path = cfg_.route_path;
+    if (const auto* rpv = root.get("route_path"); rpv && !rpv->is_null()) {
+      const auto* s = rpv->as_string();
+      if (!s) {
+        return error_result(400, "route_path must be 'profile' or 'direct'", "invalid_request_error");
+      }
+      const std::string low = ascii_lower(trim_ws(*s));
+      if (low != "profile" && low != "direct") {
+        return error_result(400, "route_path must be 'profile' or 'direct'", "invalid_request_error");
+      }
+      req_route_path = low;
+    }
+    std::optional<std::string> req_route_variant =
+        cfg_.route_profile_variant.empty() ? std::nullopt
+                                           : std::optional<std::string>(cfg_.route_profile_variant);
+    if (const auto* rvv = root.get("route_profile_variant"); rvv && !rvv->is_null()) {
+      const auto* s = rvv->as_string();
+      if (!s) {
+        return error_result(400, "route_profile_variant must be a string", "invalid_request_error");
+      }
+      req_route_variant = *s;
+    }
+    std::optional<std::string> req_route_subs = cfg_.route_substitutes;
+    if (const auto* rsv = root.get("route_substitutes"); rsv && !rsv->is_null()) {
+      const auto* s = rsv->as_string();
+      if (!s) {
+        return error_result(400, "route_substitutes must be a string", "invalid_request_error");
+      }
+      req_route_subs = *s;
+    }
+    std::optional<double> req_abstain_thr = cfg_.abstain_threshold;
+    if (const auto* av = root.get("abstain_threshold"); av && !av->is_null()) {
+      double thr = 0.0;
+      std::string aerr;
+      if (!parse_finite_json_f64(*av, "abstain_threshold", thr, aerr) || thr < 0.0 || thr > 1.0) {
+        return error_result(400, "abstain_threshold must be in [0.0, 1.0]", "invalid_request_error");
+      }
+      req_abstain_thr = thr;
+    }
+
+    const auto state_opt = root.get_str("state");
+    if (!state_opt || state_opt->empty()) {
+      return error_result(400, "'state' must be a non-empty string", "invalid_request_error");
+    }
+    std::string state_raw(*state_opt);
+
+    // Non-blocking capacity admission BEFORE expensive media ingest/encode (never spin/queue).
+    std::optional<AdmissionLease> admission;
+    if (!try_admit_request(admission)) {
+      return busy_result();
+    }
+
+    // Media[] validation & decoding (image, audio, video+audio, multi-page PDF).
+    ParsedMediaRequest parsed_media;
+    int mstatus = 200;
+    std::string merr;
+    if (!parse_media_array_json(root.get("media"), parsed_media, mstatus, merr,
+                                cfg_.max_body_bytes, &ingest_tools_, audio_ready_,
+                                vision_ready_)) {
+      return error_result(mstatus, merr, "invalid_request_error");
+    }
+    if (!parsed_media.extracted_text.empty()) {
+      state_raw += "\n" + parsed_media.extracted_text;
+    }
+
+    // Validate top-level temps map.
+    const auto* temps_v = root.get("temps");
+    if (temps_v && !temps_v->is_null()) {
+      const auto* tm = temps_v->as_object();
+      if (!tm) {
+        return error_result(400, "'temps' must be a JSON object", "invalid_request_error");
+      }
+      for (const auto& [k, v] : *tm) {
+        if (!v.is_null()) {
+          double d = 0.0;
+          std::string derr;
+          if (!parse_finite_json_f64(v, "temps." + k, d, derr) || d <= 0.0) {
+            return error_result(400, "temps." + k + " must be finite > 0", "invalid_request_error");
+          }
+        }
+      }
+    }
+
+    // Build ordered question list (supports AdviseRequest questions{} AND shorthand ask/options).
+    struct QEntry {
+      std::string id;
+      kps::keel::gemma4::JsonValue spec;
+    };
+    std::vector<QEntry> questions;
+    if (const auto* qv = root.get("questions"); qv && !qv->is_null()) {
+      const auto* qobj = qv->as_object();
+      if (!qobj) {
+        return error_result(400, "'questions' must be a JSON object", "invalid_request_error");
+      }
+      for (const auto& [qid, qspec] : *qobj) {
+        if (!qspec.as_object()) {
+          return error_result(400, "question '" + qid + "' must be a JSON object",
+                              "invalid_request_error");
+        }
+        questions.push_back({qid, qspec});
+      }
+      std::sort(questions.begin(), questions.end(),
+                [](const QEntry& a, const QEntry& b) { return a.id < b.id; });
+    } else if (root.get("options") || root.get("ask")) {
+      kps::keel::gemma4::JsonValue::Object syn;
+      syn["type"] = kps::keel::gemma4::JsonValue{std::string("choice"), {}};
+      if (const auto a = root.get_str("ask")) {
+        syn["ask"] = kps::keel::gemma4::JsonValue{std::string(*a), {}};
+      }
+      if (const auto* opts = root.get("options")) {
+        syn["criteria"] = *opts;
+      }
+      questions.push_back({"q0", kps::keel::gemma4::JsonValue{std::move(syn), {}}});
+    } else {
+      return error_result(400, "'questions' must be provided", "invalid_request_error");
+    }
+
+    const bool want_why = root.get_bool("want_why").value_or(is_advise);
+
+    // Prepare base multimodal sequence lock-free for token count & shared media embeddings.
+    kps::keel::gemma4::MultimodalSequence base_seq;
+    std::vector<kps::keel::gemma4::MediaInsertionItem> base_items;
+    int prep_status = 200;
+    std::string prep_err;
+    if (!prepare_sequence(state_raw, parsed_media, base_seq, base_items, prep_status, prep_err)) {
+      return error_result(prep_status, prep_err, "invalid_request_error");
+    }
+
+    uint32_t total_media_tokens = 0u;
+    for (const auto& sp : base_seq.media_spans) total_media_tokens += sp.span_len;
+
+    std::string answers_json = "{";
+    bool first_ans = true;
+    uint32_t total_cached = 0u;
+
+    auto validate_crit = [](const kps::keel::gemma4::JsonValue* crit, std::string& err) -> bool {
+      if (!crit || crit->is_null() || crit->as_array() || crit->as_object()) return true;
+      err = "criteria must be a list, dict, or null";
+      return false;
+    };
+
+    for (const auto& qe : questions) {
+      if (!first_ans) answers_json.push_back(',');
+      first_ans = false;
+
+      const auto& q = qe.spec;
+      const std::string qtype = std::string(
+          q.get_str("type").value_or(q.get_str("kind").value_or("")));
+      const std::string ask = std::string(
+          q.get_str("ask").value_or(q.get_str("instructions").value_or("")));
+
+      if (qtype.empty()) {
+        answers_json += json_quote(qe.id) +
+                        ":{\"type\":\"unrouted\",\"confidence\":0.0,\"sure\":0.0,"
+                        "\"why\":\"the ask declares no kind\"}";
+        continue;
+      }
+
+      const auto* crit = q.get("criteria");
+      std::string cerr;
+      if (!validate_crit(crit, cerr)) {
+        return error_result(400, cerr, "invalid_request_error");
+      }
+
+      // Per-question abstain threshold override
+      std::optional<double> q_abstain = req_abstain_thr;
+      if (const auto* qav = q.get("abstain_threshold"); qav && !qav->is_null()) {
+        double thr = 0.0;
+        std::string aerr;
+        if (!parse_finite_json_f64(*qav, "abstain_threshold", thr, aerr) || thr < 0.0 || thr > 1.0) {
+          return error_result(400, "abstain_threshold must be in [0.0, 1.0]", "invalid_request_error");
+        }
+        q_abstain = thr;
+      }
+
+      if (qtype == "choice") {
+        std::vector<std::string> keys;
+        std::vector<std::string> glosses;
+        if (crit && crit->as_object()) {
+          const auto& cobj = *crit->as_object();
+          if (!crit->ordered_keys().empty()) {
+            keys = crit->ordered_keys();
+          } else {
+            for (const auto& [k, _] : cobj) keys.push_back(k);
+            std::sort(keys.begin(), keys.end());
+          }
+          for (const auto& k : keys) {
+            const auto& v = cobj.at(k);
+            if (const auto* s = v.as_string()) glosses.push_back(*s);
+            else if (v.is_null()) glosses.push_back({});
+            else glosses.push_back(json_value_to_str(v));
+          }
+        } else if (crit && crit->as_array()) {
+          for (const auto& v : *crit->as_array()) {
+            const std::string s = json_value_to_str(v);
+            keys.push_back(s);
+            glosses.push_back(s);
+          }
+        }
+        if (keys.empty()) {
+          answers_json += json_quote(qe.id) +
+                          ":{\"type\":\"choice\",\"choice\":\"unknown\",\"p\":{},"
+                          "\"probabilities\":{},\"confidence\":0.0,\"sure\":0.0}";
+          continue;
+        }
+
+        std::string terr;
+        const auto t_call = resolve_caller_temp(temps_v, q, "choice", terr);
+        if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
+
+        const bool is_route_ask = (qe.id == "route_model" || trim_ws(ask) == kRouteAsk);
+        bool profile_route = false;
+        bool profile_attr = false;
+        double reported_t = 1.0;
+        const char* t_by = t_call ? "caller" : "seat";
+        std::vector<double> logits;
+        logits.reserve(keys.size());
+
+        // 1. Native Nano v3 672-combo attribute-profile marginalization + conditional substitutes
+        if (is_route_ask && req_route_path != "direct" && route_profile_.has_full_profile()) {
+          const auto task_kind = RouteProfileSubstrate::parse_task_kind(state_raw);
+          const auto mapped = route_profile_.resolve_route_options(keys, task_kind);
+          std::set<std::string> uniq_eids;
+          for (const auto& [_, eid] : mapped) uniq_eids.insert(eid);
+
+          if (!mapped.empty() && uniq_eids.size() >= 2u && uniq_eids.size() == mapped.size()) {
+            std::map<std::string, RouteProfileSubstrate::SubSpec> subs;
+            std::string serr;
+            if (!route_profile_.effective_substitutes(req_route_subs, req_route_variant, subs, serr)) {
+              return error_result(400, serr, "invalid_request_error");
+            }
+            std::array<std::vector<double>, 5> gp;
+            for (size_t gi = 0; gi < 5u; ++gi) {
+              const auto [attr_ask, attr_opts] = route_attr_prompt(gi);
+              ChoiceLmRawOut g_out;
+              int est = 200;
+              std::string eerr;
+              if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, attr_ask,
+                                      attr_opts, parsed_media, loop_passes,
+                                      http_req.transport_cancelled, g_out, est, eerr)) {
+                if (est == 503) return busy_result();
+                return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+              }
+              total_cached += g_out.cached_tokens;
+              const size_t lo = kAttrGroups[gi].lo;
+              std::vector<double> scaled_g(g_out.raw_logits.size(), 0.0);
+              for (size_t j = 0; j < g_out.raw_logits.size(); ++j) {
+                const double bias = (route_attr_bias_.size() == 20u)
+                                        ? static_cast<double>(route_attr_bias_[lo + j])
+                                        : 0.0;
+                scaled_g[j] = g_out.raw_logits[j] / g_out.seat_tau + bias;
+              }
+              gp[gi] = softmax_f64(scaled_g);
+            }
+            const auto pm =
+                route_profile_.marginalize_model_probs(gp, &uniq_eids, task_kind, &subs);
+            for (const auto& k : keys) {
+              double z = -30.0;
+              if (auto mit = mapped.find(k); mit != mapped.end()) {
+                double p_val = 0.0;
+                if (auto pit = pm.find(mit->second); pit != pm.end()) p_val = pit->second;
+                z = std::log(std::max(p_val, 1e-9));
+              }
+              logits.push_back(t_call ? (z / *t_call) : z);
+            }
+            if (!subs.empty()) {
+              const auto pr = softmax_f64(logits);
+              const auto np = route_profile_.apply_pick_substitutes(pr, keys, mapped, subs, task_kind);
+              if (np != pr) {
+                logits.resize(np.size());
+                for (size_t i = 0; i < np.size(); ++i) logits[i] = std::log(std::max(np[i], 1e-9));
+              }
+            }
+            profile_route = true;
+            profile_attr = true;
+            reported_t = t_call.value_or(1.0);
+          }
+        }
+
+        // 2. General choice_lm (also covers --route-path direct and legacy lightweight profiles)
+        if (!profile_route) {
+          std::string eff_state;
+          std::string ferr;
+          if (!apply_structured_facts(state_raw, q.get("facts"), eff_state, ferr)) {
+            return error_result(400, ferr, "invalid_request_error");
+          }
+          const bool legacy_route =
+              is_route_ask && req_route_path != "direct" && route_profile_.loaded() &&
+              !route_profile_.has_full_profile();
+          std::vector<std::pair<std::string, std::string>> pairs;
+          pairs.reserve(keys.size());
+          for (size_t i = 0; i < keys.size(); ++i) {
+            const std::string label =
+                legacy_route ? route_profile_.resolve_option_legacy(keys[i]) : keys[i];
+            pairs.emplace_back(label, glosses[i]);
+          }
+          ChoiceLmRawOut c_out;
+          int est = 200;
+          std::string eerr;
+          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, eff_state, ask, pairs,
+                                  parsed_media, loop_passes, http_req.transport_cancelled,
+                                  c_out, est, eerr)) {
+            if (est == 503) return busy_result();
+            return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+          }
+          total_cached += c_out.cached_tokens;
+
+          const double t_seat = choice_lm_seat_temp(c_out.seat_tau, "choice");
+          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+          for (size_t i = 0; i < keys.size(); ++i) {
+            double z = c_out.raw_logits[i] / t_eff;
+            if (legacy_route) {
+              if (const auto bonus = route_profile_.score_entry_legacy(
+                      route_profile_.resolve_option_legacy(keys[i]), c_out.last_hidden)) {
+                z += *bonus / t_eff;
+              }
+            }
+            logits.push_back(z);
+          }
+        }
+
+        const auto probs = softmax_f64(logits);
+        size_t best_i = 0;
+        for (size_t i = 1; i < probs.size(); ++i) {
+          if (probs[i] > probs[best_i]) best_i = i;
+        }
+        const double best_p = std::max(probs[best_i], 0.0);
+        const double sure = competing_log_odds(probs);
+
+        std::string dist_json = "{";
+        for (size_t i = 0; i < keys.size(); ++i) {
+          if (i > 0) dist_json.push_back(',');
+          dist_json += json_quote(keys[i]) + ":" + json_double(probs[i]);
+        }
+        dist_json.push_back('}');
+
+        answers_json += json_quote(qe.id) + ":{\"type\":\"choice\",\"choice\":" +
+                        json_quote(keys[best_i]) + ",\"p\":" + dist_json +
+                        ",\"probabilities\":" + dist_json +
+                        ",\"confidence\":" + json_double(best_p) +
+                        ",\"sure\":" + json_double(sure);
+        if (profile_route) {
+          answers_json += ",\"profile_route\":true,\"profile_attr\":" +
+                          std::string(profile_attr ? "true" : "false");
+        }
+        if (q_abstain) {
+          answers_json += ",\"abstain\":" + std::string(best_p < *q_abstain ? "true" : "false");
+        }
+        answers_json += ",\"temperature\":" + json_double(round6(reported_t)) +
+                        ",\"temperature_by\":" + json_quote(t_by);
+        if (want_why) {
+          char wbuf[128];
+          std::snprintf(wbuf, sizeof(wbuf),
+                        "confidence %.2f; closed head, %d pass(es)", best_p, loop_passes);
+          answers_json += ",\"why\":" + json_quote(wbuf);
+        }
+        answers_json.push_back('}');
+      } else if (qtype == "score" || qtype == "urgency") {
+        const bool is_urg = is_urgency_question(qtype, ask, q, triggers_);
+        std::vector<std::string> levels;
+        if (crit && crit->as_array() && !crit->as_array()->empty()) {
+          for (const auto& v : *crit->as_array()) levels.push_back(json_value_to_str(v));
+        } else if (crit && crit->as_object() && !crit->as_object()->empty()) {
+          const auto& cobj = *crit->as_object();
+          std::vector<std::string> ckeys = crit->ordered_keys();
+          if (ckeys.empty()) {
+            for (const auto& [k, _] : cobj) ckeys.push_back(k);
+            std::sort(ckeys.begin(), ckeys.end());
+          }
+          for (const auto& k : ckeys) levels.push_back(json_value_to_str(cobj.at(k)));
+        } else {
+          for (auto lv : kLevels5) levels.emplace_back(lv);
+        }
+
+        std::vector<double> probs;
+        double reported_t = 1.0;
+        const char* t_by = "seat";
+
+        if (is_urg) {
+          std::string premise;
+          std::string ferr;
+          if (!apply_structured_facts(state_raw, q.get("facts"), premise, ferr)) {
+            return error_result(400, ferr, "invalid_request_error");
+          }
+          const std::string ask_eff =
+              trim_ws(ask).empty() ? std::string("How urgent is this?") : ask;
+          std::vector<std::pair<std::string, std::string>> urg_opts;
+          urg_opts.reserve(5);
+          for (size_t i = 0; i < 5u; ++i) {
+            urg_opts.emplace_back(std::string(kUrgencyDefault[i]), std::string(kUrgencyDescs[i]));
+          }
+          ChoiceLmRawOut u_out;
+          int est = 200;
+          std::string eerr;
+          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, premise, ask_eff, urg_opts,
+                                  parsed_media, loop_passes, http_req.transport_cancelled,
+                                  u_out, est, eerr)) {
+            if (est == 503) return busy_result();
+            return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+          }
+          total_cached += u_out.cached_tokens;
+
+          std::string terr;
+          const auto t_call = resolve_caller_temp(temps_v, q, "urgency", terr);
+          if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
+          const double t_seat = choice_lm_seat_temp(u_out.seat_tau, "urgency");
+          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+          t_by = t_call ? "caller" : "seat";
+
+          const auto bias = urgency_substrate_logit_bias(premise, ask, triggers_);
+          std::vector<double> logits(5u, 0.0);
+          for (size_t i = 0; i < 5u; ++i) {
+            logits[i] = u_out.raw_logits[i] / t_eff + bias[i];
+          }
+          const auto u_probs = softmax_f64(logits);
+          const bool crit_non_empty =
+              (crit && crit->as_array() && !crit->as_array()->empty()) ||
+              (crit && crit->as_object() && !crit->as_object()->empty());
+          const size_t n_rungs = crit_non_empty ? levels.size() : 5u;
+          if (n_rungs > 64u) {
+            return error_result(400, "urgency criteria count (" + std::to_string(n_rungs) +
+                                         ") exceeds maximum of 64 rungs",
+                                "invalid_request_error");
+          }
+          probs = fold_to_ladder(u_probs, n_rungs);
+        } else {
+          std::vector<std::pair<std::string, std::string>> pairs;
+          if (crit && crit->as_object() && !crit->as_object()->empty()) {
+            const auto& cobj = *crit->as_object();
+            std::vector<std::string> ckeys = crit->ordered_keys();
+            if (ckeys.empty()) {
+              for (const auto& [k, _] : cobj) ckeys.push_back(k);
+              std::sort(ckeys.begin(), ckeys.end());
+            }
+            for (const auto& k : ckeys) {
+              const auto& v = cobj.at(k);
+              std::string desc = v.is_null() ? k : json_value_to_str(v);
+              pairs.emplace_back(k, std::move(desc));
+            }
+          } else {
+            for (const auto& r : levels) pairs.emplace_back(r, r);
+          }
+          const std::string ask_eff =
+              trim_ws(ask).empty() ? std::string("Choose the best matching rating.") : ask;
+          ChoiceLmRawOut s_out;
+          int est = 200;
+          std::string eerr;
+          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, pairs,
+                                  parsed_media, loop_passes, http_req.transport_cancelled,
+                                  s_out, est, eerr)) {
+            if (est == 503) return busy_result();
+            return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+          }
+          total_cached += s_out.cached_tokens;
+
+          std::string terr;
+          const auto t_call = resolve_caller_temp(temps_v, q, "score", terr);
+          if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
+          const double t_seat = choice_lm_seat_temp(s_out.seat_tau, "score");
+          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+          t_by = t_call ? "caller" : "seat";
+
+          std::vector<double> logits(pairs.size(), 0.0);
+          for (size_t i = 0; i < pairs.size(); ++i) logits[i] = s_out.raw_logits[i] / t_eff;
+          if (score_trim_tilt_) {
+            apply_score_trim_tilt(logits, *score_trim_tilt_);
+          } else if (!t_call && score_trim_weights_.size() == 4u && logits.size() >= 4u) {
+            if (const auto rr = q.get_f64("rerank"); rr && std::isfinite(*rr)) {
+              for (size_t j = 0; j < 4u; ++j) {
+                logits[j] += static_cast<double>(score_trim_weights_[j]) * (*rr);
+              }
+            }
+          }
+          probs = softmax_f64(logits);
+        }
+
+        size_t best_bin = 0;
+        double expected = 0.0;
+        double sum_p = 0.0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+          if (probs[i] > probs[best_bin]) best_bin = i;
+          expected += static_cast<double>(i) * probs[i];
+          sum_p += probs[i];
+        }
+        const size_t n_head = probs.size();
+        const size_t n_leg = std::max<size_t>(1, levels.size());
+        const double jev = expected * static_cast<double>(n_leg - 1) /
+                           static_cast<double>(std::max<size_t>(1, n_head > 0 ? n_head - 1 : 0));
+        const double best_p = probs.empty() ? 0.0 : std::max(probs[best_bin], 0.0);
+        const double sure = competing_log_odds(probs);
+
+        answers_json += json_quote(qe.id) + ":{\"type\":" + json_quote(qtype) +
+                        ",\"bin\":" + std::to_string(best_bin) +
+                        ",\"score\":" + json_double(jev) + ",\"p\":[";
+        for (size_t i = 0; i < probs.size(); ++i) {
+          if (i > 0) answers_json.push_back(',');
+          answers_json += json_double(probs[i]);
+        }
+        answers_json += "],\"probabilities\":{";
+        for (size_t i = 0; i < probs.size(); ++i) {
+          if (i > 0) answers_json.push_back(',');
+          answers_json += json_quote(std::to_string(i)) + ":" + json_double(probs[i]);
+        }
+        answers_json += "},\"legend\":{";
+        for (size_t i = 0; i < probs.size(); ++i) {
+          if (i > 0) answers_json.push_back(',');
+          const std::string lbl = (i < levels.size()) ? levels[i] : ("bin" + std::to_string(i));
+          answers_json += json_quote(std::to_string(i)) + ":" + json_quote(lbl);
+        }
+        answers_json += "},\"sum_p\":" + json_double(round6(sum_p)) +
+                        ",\"confidence\":" + json_double(best_p) +
+                        ",\"sure\":" + json_double(sure) +
+                        ",\"shape\":\"legacy\"";
+        if (q_abstain) {
+          answers_json += ",\"abstain\":" + std::string(best_p < *q_abstain ? "true" : "false");
+        }
+        answers_json += ",\"temperature\":" + json_double(round6(reported_t)) +
+                        ",\"temperature_by\":" + json_quote(t_by);
+        if (want_why) {
+          char wbuf[128];
+          std::snprintf(wbuf, sizeof(wbuf),
+                        "confidence %.2f; closed head, %d pass(es)", best_p, loop_passes);
+          answers_json += ",\"why\":" + json_quote(wbuf);
+        }
+        answers_json.push_back('}');
+      } else if (qtype == "noul" || qtype == "ns") {
+        std::string terr;
+        const auto t_call = resolve_caller_temp(temps_v, q, qtype, terr);
+        if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
+
+        const std::string ask_eff =
+            trim_ws(ask).empty() ? std::string("(empty)") : trim_ws(ask);
+        const auto [yes_desc, no_desc] = noul_choice_lm_rubrics(crit);
+        std::vector<std::pair<std::string, std::string>> opts = {
+            {"yes", yes_desc.empty() ? "Yes" : ("Yes — " + yes_desc)},
+            {"no", no_desc.empty() ? "No" : ("No — " + no_desc)},
+        };
+        ChoiceLmRawOut n_out;
+        int est = 200;
+        std::string eerr;
+        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, opts,
+                                parsed_media, loop_passes, http_req.transport_cancelled,
+                                n_out, est, eerr)) {
+          if (est == 503) return busy_result();
+          return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+        }
+        total_cached += n_out.cached_tokens;
+
+        const double t_seat = choice_lm_seat_temp(n_out.seat_tau, qtype);
+        const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+        const char* t_by = t_call ? "caller" : "seat";
+        const auto probs = softmax_f64({n_out.raw_logits[0] / t_eff, n_out.raw_logits[1] / t_eff});
+        const double pyes = probs[0];
+        const double pno = probs[1];
+        const double conf = std::max(pno, pyes);
+        const double sure = competing_log_odds({pno, pyes});
+
+        answers_json += json_quote(qe.id) + ":{\"type\":" + json_quote(qtype) +
+                        ",\"noul\":" + json_double(pyes) +
+                        ",\"p\":[" + json_double(pno) + "," + json_double(pyes) + "]" +
+                        ",\"confidence\":" + json_double(conf) +
+                        ",\"sure\":" + json_double(sure) +
+                        ",\"shape\":\"legacy\"";
+        if (q_abstain) {
+          answers_json += ",\"abstain\":" + std::string(conf < *q_abstain ? "true" : "false");
+        }
+        answers_json += ",\"temperature\":" + json_double(round6(t_eff)) +
+                        ",\"temperature_by\":" + json_quote(t_by);
+        if (want_why) {
+          char wbuf[128];
+          std::snprintf(wbuf, sizeof(wbuf),
+                        "confidence %.2f; closed head, %d pass(es)", conf, loop_passes);
+          answers_json += ",\"why\":" + json_quote(wbuf);
+        }
+        answers_json.push_back('}');
+      } else {
+        answers_json += json_quote(qe.id) +
+                        ":{\"type\":\"unrouted\",\"confidence\":0.0,\"sure\":0.0,"
+                        "\"why\":" + json_quote("unsupported kind '" + qtype + "'") + "}";
+      }
+    }
+    answers_json.push_back('}');
+
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    std::string resp = "{\"answers\":" + answers_json +
+                       ",\"usage\":{\"input_tokens\":" +
+                       std::to_string(base_seq.token_ids.size()) +
+                       ",\"media_tokens\":" + std::to_string(total_media_tokens) +
+                       ",\"output_tokens\":0" +
+                       ",\"cached_tokens\":" + std::to_string(total_cached) +
+                       ",\"loop_passes\":" + std::to_string(loop_passes) +
+                       ",\"latency_ms\":" + json_double(ms) + "}";
+    if (is_advise) {
+      const auto jf = triggers_.extract_journal_facts(state_raw);
+      if (jf.has_signals()) {
+        resp += ",\"journal_facts\":" + jf.to_json();
+      }
+    }
+    resp.push_back('}');
+
+    ChatPathResult res;
+    res.http_status = 200;
+    res.body = std::move(resp);
+    return res;
+  }
+
+  NanoMmServerConfig cfg_;
+  int64_t created_epoch_{0};
+  mutable std::mutex slot_mu_;
+  std::condition_variable slot_cv_;
+  uint64_t slot_lru_clock_{0};
+  int32_t active_requests_{0};
+  bool reclaiming_{false};
+  bool initialized_{false};
+  mutable std::atomic<uint64_t> ephemeral_scope_seq_{0};
+  mutable std::atomic<uint64_t> device_peak_high_water_bytes_{0};
+  std::atomic<uint64_t> live_media_scratch_bytes_{0};
+
+  // Declare runtimes before engine_ so ~Gemma4Engine() releases device buffers
+  // while vulkan_rt_ / cuda_rt_ / archive_ are still alive.
+  kps::keel::gemma4::Gemma4ModelArchive archive_;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  kps::keel::gemma4_vulkan::Gemma4VulkanRuntime vulkan_rt_;
+#endif
+  kps::keel::catalyst_cuda::CudaRuntime cuda_rt_;
+  kps::keel::catalyst_cuda::CudaModule cuda_mod_;
+  kps::keel::gemma4::Gemma4Engine engine_;
+
+  bool vision_ready_{false};
+  bool audio_ready_{false};
+  bool tokenizer_supports_emdash_{true};
+  kps::keel::gemma4::IngestToolRegistry ingest_tools_;
+
+  std::string prompt_style_{"base"};
+  DefaultTemps default_temps_;
+  TriggerSubstrate triggers_;
+  RouteProfileSubstrate route_profile_;
+  std::optional<double> score_trim_tilt_;
+  std::vector<float> score_trim_weights_;
+  std::vector<float> route_attr_bias_;
+
+  std::array<uint8_t, 32> model_weights_sha256_{};
+  kps::keel::gemma4::MmPrefixCache prefix_cache_;
+  kps::keel::gemma4::MediaEmbeddingLruCache media_lru_;
+  std::vector<SlotBookkeeping> slot_states_;
+};
+
+}  // namespace kps::serve::nano_mm

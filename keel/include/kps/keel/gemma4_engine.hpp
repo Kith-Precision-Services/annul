@@ -1,0 +1,2743 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// KPS Keel — Clean-Room Gemma-4 Inference Engine (CPU C++20 + Apple Metal MSL 3.1 + Vulkan).
+//
+// Supports:
+//   - Profile A (BF16 text weights) & Profile B (<4.50 GB Q8_0 text linears + BF16 norms/PLE)
+//   - Host-mmap'd embed_tokens & embed_tokens_per_layer (zero permanent GPU vocab residency)
+//   - Tiled lm_head (8,192 rows/tile) with final_logit_softcapping + choice_lm.e_letters
+//   - Dual-KV pools: 12 sliding ring layers (576 slots, <=64 subchunking, hd=256) +
+//     3 global full layers (linear paged, hd=512), supporting FP16 / TQ8 / TQ4 (B=2, B=4)
+//   - Shared-KV upper layers (15..34) reading explicit kv_producer_layer[i] (13/14)
+//   - T=1 upper-layer latent loop_passes dial (exact identity at 1, g_res/RMS-damped at >1)
+//   - Multimodal media_spans scatter + pad_token_id=0 PLE masking
+//   - Seal checkpoint + SWA ring snapshot/restore on cancel/rollback
+
+#pragma once
+
+#include "kps/keel/e8_lattice_quant.hpp"
+#include "kps/keel/gemma4_arch.hpp"
+#include "kps/keel/gemma4_loader.hpp"
+#include "kps/keel/turboquant_kv.hpp"
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#include "kps/keel/catalyst_metal_runtime.hpp"
+#endif
+
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+#include "kps/keel/gemma4_vulkan_runtime.hpp"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace kps::keel::gemma4 {
+
+enum class Gemma4BackendKind : uint8_t {
+  Cpu = 0,
+  Metal = 1,
+  Vulkan = 2,
+  Auto = 3,
+};
+
+struct Gemma4EngineOptions {
+  Gemma4BackendKind backend = Gemma4BackendKind::Auto;
+  // Lossless Staged-Encoder BF16 (<4.50 GB peak, max|dlogit| ~ 0.0007) is the default;
+  // ProfileB_HybridQ8 (~2.19 GB, tolerance-qualified) remains selectable for tight VRAM.
+  Gemma4VramProfile vram_profile = Gemma4VramProfile::ProfileA_Bf16;
+  bool quantize_upper_mlp_only = false;
+  tq_kv::VellumKvQuantMode kv_mode = tq_kv::VellumKvQuantMode::FP16;
+  int32_t max_slots = 4;
+  int32_t max_full_ctx = 4096;
+  int32_t prefill_chunk_size = 64;   // clamped to <= 64 to keep 576-slot SWA ring collision-free
+  int32_t lm_head_tile_rows = 8192;
+  int32_t default_loop_passes = 1;
+  int32_t cpu_threads = 0;           // 0 = auto
+  bool run_all_upper_tokens = false; // false = T=1 slice on final subchunk; true = full seq upper
+  std::string metal_shader_dir;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  kps::keel::gemma4_vulkan::Gemma4VulkanRuntime* vulkan_rt = nullptr;
+#endif
+};
+
+struct Gemma4MediaSpan {
+  size_t start_pos = 0u;
+  size_t length = 0u;
+  const float* embeddings = nullptr;  // [length, hidden_size] row-major F32
+};
+
+struct Gemma4ForwardResult {
+  std::vector<float> last_hidden;     // [hidden_size] post-final_norm hidden state
+  std::vector<float> logits;          // [vocab_size] softcapped logits (if compute_logits)
+  std::array<float, 26> choice_logits{};
+  float choice_tau = 1.0f;
+  int32_t argmax_token = -1;
+  int32_t loop_passes_used = 1;
+};
+
+struct Gemma4SlotCheckpoint {
+  int32_t slot = -1;
+  int32_t seq_len = 0;
+  uint64_t scope_id = 0u;
+  std::vector<std::vector<uint8_t>> swa_ring_backups;
+};
+
+// Build split-half RoPE table [max_seq, hd] packed as [cos(0..hd/2-1), sin(0..hd/2-1)].
+// Pairs dimension i with i + hd/2 for i in [0, floor(partial_rotary_factor * hd / 2)),
+// and leaves remaining dimensions unrotated (cos=1, sin=0).
+[[nodiscard]] inline std::vector<float> build_gemma4_rope_table(
+    int32_t max_seq,
+    int32_t head_dim,
+    double theta,
+    double partial_rotary_factor) {
+  const int32_t half = head_dim / 2;
+  const int32_t rope_angles = std::min(
+      half,
+      static_cast<int32_t>(std::floor(partial_rotary_factor * static_cast<double>(head_dim) / 2.0)));
+  std::vector<double> inv_freq(static_cast<size_t>(half), 0.0);
+  for (int32_t j = 0; j < rope_angles; ++j) {
+    const double exp_v = static_cast<double>(2 * j) / static_cast<double>(head_dim);
+    inv_freq[static_cast<size_t>(j)] = 1.0 / std::pow(theta, exp_v);
+  }
+  std::vector<float> cs(static_cast<size_t>(max_seq) * static_cast<size_t>(head_dim), 0.0f);
+  for (int32_t p = 0; p < max_seq; ++p) {
+    const double pd = static_cast<double>(p);
+    float* row = cs.data() + static_cast<size_t>(p) * static_cast<size_t>(head_dim);
+    for (int32_t j = 0; j < half; ++j) {
+      const double ang = pd * inv_freq[static_cast<size_t>(j)];
+      row[j] = static_cast<float>(std::cos(ang));
+      row[half + j] = static_cast<float>(std::sin(ang));
+    }
+  }
+  return cs;
+}
+
+namespace detail {
+
+inline float gelu_pytorch_tanh_f32(float x) noexcept {
+  const float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+  const float t = (std::fabs(u) >= 15.0f) ? std::copysign(1.0f, u) : std::tanh(u);
+  return 0.5f * x * (1.0f + t);
+}
+
+inline void rmsnorm_f32_host(
+    const float* src,
+    const uint16_t* w_bf16,
+    float* dst,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    float pre_scale = 1.0f) noexcept {
+  for (int32_t r = 0; r < rows; ++r) {
+    const float* xr = src + static_cast<size_t>(r) * static_cast<size_t>(dim);
+    float* yr = dst + static_cast<size_t>(r) * static_cast<size_t>(dim);
+    double ss = 0.0;
+    for (int32_t d = 0; d < dim; ++d) {
+      const float v = xr[d] * pre_scale;
+      ss += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(dim) + eps));
+    if (w_bf16 != nullptr) {
+      for (int32_t d = 0; d < dim; ++d) {
+        yr[d] = (xr[d] * pre_scale) * inv * quant::bf16_to_f32(w_bf16[d]);
+      }
+    } else {
+      for (int32_t d = 0; d < dim; ++d) {
+        yr[d] = (xr[d] * pre_scale) * inv;
+      }
+    }
+  }
+}
+
+inline void apply_rope_split_half_host(
+    float* x,
+    int32_t n_heads,
+    int32_t hd,
+    const float* cs_row) noexcept {
+  const int32_t half = hd / 2;
+  for (int32_t h = 0; h < n_heads; ++h) {
+    float* xh = x + static_cast<size_t>(h) * static_cast<size_t>(hd);
+    for (int32_t i = 0; i < half; ++i) {
+      const float x0 = xh[i];
+      const float x1 = xh[i + half];
+      const float c = cs_row[i];
+      const float s = cs_row[half + i];
+      xh[i] = x0 * c - x1 * s;
+      xh[i + half] = x1 * c + x0 * s;
+    }
+  }
+}
+
+template <class Fn>
+inline void parallel_for_rows(int32_t total_rows, int32_t num_threads, Fn&& fn) {
+  if (total_rows <= 0) return;
+  if (num_threads <= 1 || total_rows < 64) {
+    fn(0, total_rows);
+    return;
+  }
+  const int32_t nt = std::min(num_threads, total_rows);
+  std::vector<std::thread> workers;
+  workers.reserve(static_cast<size_t>(nt - 1));
+  const int32_t chunk = (total_rows + nt - 1) / nt;
+  for (int32_t t = 1; t < nt; ++t) {
+    const int32_t beg = t * chunk;
+    const int32_t end = std::min(total_rows, beg + chunk);
+    if (beg < end) {
+      workers.emplace_back([beg, end, &fn]() { fn(beg, end); });
+    }
+  }
+  fn(0, std::min(total_rows, chunk));
+  for (auto& w : workers) w.join();
+}
+
+inline void matmul_q8_0_host(
+    const float* X,
+    const uint8_t* W_q8,
+    float* Y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t threads) {
+  const size_t n_blk = static_cast<size_t>(K) / quant::kQ8_0BlockElems;
+  const size_t row_bytes = n_blk * quant::kQ8_0BlockBytes;
+  parallel_for_rows(N, threads, [&](int32_t n0, int32_t n1) {
+    for (int32_t m = 0; m < M; ++m) {
+      const float* xm = X + static_cast<size_t>(m) * static_cast<size_t>(K);
+      float* ym = Y + static_cast<size_t>(m) * static_cast<size_t>(N);
+      for (int32_t n = n0; n < n1; ++n) {
+        const uint8_t* wr = W_q8 + static_cast<size_t>(n) * row_bytes;
+        float acc = 0.0f;
+        for (size_t b = 0; b < n_blk; ++b) {
+          const uint8_t* blk = wr + b * quant::kQ8_0BlockBytes;
+          const float sc = quant::f16_to_f32(quant::load_le16(blk));
+          const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+          const float* xp = xm + b * quant::kQ8_0BlockElems;
+          float bsum = 0.0f;
+          for (size_t k = 0; k < quant::kQ8_0BlockElems; ++k) {
+            bsum += xp[k] * static_cast<float>(qs[k]);
+          }
+          acc += sc * bsum;
+        }
+        ym[n] = acc;
+      }
+    }
+  });
+}
+
+inline void matmul_bf16_host(
+    const float* X,
+    const uint16_t* W_bf16,
+    float* Y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t threads) {
+  parallel_for_rows(N, threads, [&](int32_t n0, int32_t n1) {
+    for (int32_t m = 0; m < M; ++m) {
+      const float* xm = X + static_cast<size_t>(m) * static_cast<size_t>(K);
+      float* ym = Y + static_cast<size_t>(m) * static_cast<size_t>(N);
+      for (int32_t n = n0; n < n1; ++n) {
+        const uint16_t* wr = W_bf16 + static_cast<size_t>(n) * static_cast<size_t>(K);
+        float acc = 0.0f;
+        for (int32_t k = 0; k < K; ++k) {
+          acc += xm[k] * quant::bf16_to_f32(wr[k]);
+        }
+        ym[n] = acc;
+      }
+    }
+  });
+}
+
+}  // namespace detail
+
+class Gemma4Engine {
+ public:
+  Gemma4Engine() = default;
+  ~Gemma4Engine() { shutdown(); }
+
+  Gemma4Engine(const Gemma4Engine&) = delete;
+  Gemma4Engine& operator=(const Gemma4Engine&) = delete;
+
+  void shutdown() noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (metal_dev_) {
+      for (auto& buf : metal_allocs_) {
+        if (buf.valid()) metal_dev_->free_shared(buf);
+      }
+      metal_allocs_.clear();
+      if (metal_mod_) metal_mod_->unload();
+      metal_dev_->shutdown();
+    }
+    metal_mod_.reset();
+    metal_dev_.reset();
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (vulkan_rt_) {
+      for (auto& vbuf : vk_allocs_) {
+        if (vbuf.valid()) vulkan_rt_->free_buffer(vbuf);
+      }
+    }
+    vk_allocs_.clear();
+    if (owned_vulkan_rt_) {
+      owned_vulkan_rt_->shutdown();
+      owned_vulkan_rt_.reset();
+    }
+    vulkan_rt_ = nullptr;
+    final_norm_host_.clear();
+#endif
+    layers_.clear();
+    slots_.clear();
+    initialized_ = false;
+  }
+
+  bool init(const Gemma4ModelArchive& archive, const Gemma4EngineOptions& opts, std::string& err) {
+    shutdown();
+    archive_ = &archive;
+    arch_ = archive.arch();
+    opts_ = opts;
+    if (!arch_.validate(err)) return false;
+
+    if (opts_.max_slots <= 0 || opts_.max_full_ctx <= 0) {
+      err = "Gemma4Engine: max_slots and max_full_ctx must be > 0";
+      return false;
+    }
+    if (opts_.max_full_ctx > arch_.max_position_embeddings) {
+      err = "Gemma4Engine: max_full_ctx (" + std::to_string(opts_.max_full_ctx) +
+            ") exceeds max_position_embeddings (" +
+            std::to_string(arch_.max_position_embeddings) + ")";
+      return false;
+    }
+    opts_.prefill_chunk_size = std::clamp(opts_.prefill_chunk_size, 1, 64);
+    if (opts_.cpu_threads <= 0) {
+      const unsigned hw = std::thread::hardware_concurrency();
+      opts_.cpu_threads = static_cast<int32_t>(std::clamp<unsigned>(hw ? hw : 4u, 1u, 8u));
+    }
+
+    // Decide backend.
+    active_backend_ = Gemma4BackendKind::Cpu;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (opts_.backend == Gemma4BackendKind::Metal || opts_.backend == Gemma4BackendKind::Auto) {
+      auto mdev = std::make_unique<catalyst_metal::MetalDevice>();
+      std::string merr;
+      if (mdev->init(0, merr)) {
+        auto mmod = std::make_unique<catalyst_metal::MetalModule>();
+        if (mmod->load_default_directory(*mdev, merr, opts_.metal_shader_dir)) {
+          if (resolve_metal_kernels(*mmod, merr)) {
+            metal_dev_ = std::move(mdev);
+            metal_mod_ = std::move(mmod);
+            active_backend_ = Gemma4BackendKind::Metal;
+          } else if (opts_.backend == Gemma4BackendKind::Metal) {
+            err = merr;
+            return false;
+          }
+        } else if (opts_.backend == Gemma4BackendKind::Metal) {
+          err = merr;
+          return false;
+        }
+      } else if (opts_.backend == Gemma4BackendKind::Metal) {
+        err = merr;
+        return false;
+      }
+    }
+#else
+    if (opts_.backend == Gemma4BackendKind::Metal) {
+      err = "Gemma4Engine: Metal backend requested but ANNUL_HAS_CATALYST_METAL is disabled";
+      return false;
+    }
+#endif
+
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Cpu &&
+        (opts_.backend == Gemma4BackendKind::Vulkan || opts_.backend == Gemma4BackendKind::Auto)) {
+      if (opts_.kv_mode != tq_kv::VellumKvQuantMode::FP16) {
+        if (opts_.backend == Gemma4BackendKind::Vulkan) {
+          err = "Gemma4Engine: Vulkan backend currently requires kv_mode = FP16";
+          return false;
+        }
+        // Gemma4BackendKind::Auto falls back cleanly to Cpu for TQ8/TQ4 KV modes.
+      } else {
+        std::string verr;
+        if (opts_.vulkan_rt != nullptr) {
+          if (!opts_.vulkan_rt->is_initialized()) {
+            if (!opts_.vulkan_rt->init(0, verr)) {
+              if (opts_.backend == Gemma4BackendKind::Vulkan) {
+                err = verr;
+                return false;
+              }
+            }
+          }
+          if (opts_.vulkan_rt->is_initialized()) {
+            vulkan_rt_ = opts_.vulkan_rt;
+            active_backend_ = Gemma4BackendKind::Vulkan;
+          }
+        } else {
+          auto vrt = std::make_unique<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime>();
+          if (vrt->init(0, verr)) {
+            owned_vulkan_rt_ = std::move(vrt);
+            vulkan_rt_ = owned_vulkan_rt_.get();
+            active_backend_ = Gemma4BackendKind::Vulkan;
+          } else if (opts_.backend == Gemma4BackendKind::Vulkan) {
+            err = verr;
+            return false;
+          }
+        }
+      }
+    }
+#else
+    if (opts_.backend == Gemma4BackendKind::Vulkan) {
+      err = "Gemma4Engine: Vulkan backend requested but ANNUL_HAS_GEMMA4_VULKAN is disabled";
+      return false;
+    }
+#endif
+
+    // Check required host-mmap embeddings.
+    embed_tokens_tv_ = archive.require_tensor("model.language_model.embed_tokens.weight", err);
+    if (!embed_tokens_tv_) return false;
+    if (arch_.ple_dim > 0) {
+      embed_ple_tv_ =
+          archive.require_tensor("model.language_model.embed_tokens_per_layer.weight", err);
+      if (!embed_ple_tv_) return false;
+    } else {
+      embed_ple_tv_ = nullptr;
+    }
+
+    vram_ = Gemma4VramUsage{};
+    vram_.unified_memory = (active_backend_ == Gemma4BackendKind::Metal);
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
+      vram_.unified_memory = !vulkan_rt_->device_info().is_discrete;
+    }
+#endif
+    vram_.host_mapped_bytes = embed_tokens_tv_->n_bytes +
+                              (embed_ple_tv_ ? embed_ple_tv_->n_bytes : 0u);
+
+    const bool use_q8 = (opts_.vram_profile == Gemma4VramProfile::ProfileB_HybridQ8);
+    const int32_t first_shared = arch_.first_kv_shared_layer();
+
+    // Load global norms & PLE projection.
+    if (!load_norm_bf16("model.language_model.norm.weight", final_norm_, err)) return false;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+      const auto* fn_tv = archive.require_tensor("model.language_model.norm.weight", err);
+      if (!fn_tv || !fn_tv->read_bf16(final_norm_host_, err)) return false;
+    }
+#endif
+    if (arch_.ple_dim > 0) {
+      if (!load_norm_bf16("model.language_model.per_layer_model_projection.weight",
+                          ple_model_proj_, err)) {
+        return false;
+      }
+      if (!load_norm_bf16("model.language_model.per_layer_projection_norm.weight",
+                          ple_proj_norm_, err)) {
+        return false;
+      }
+    }
+
+    // Load optional upper_loop.g_res.
+    if (const auto* gres_tv = archive.find_tensor("upper_loop.g_res")) {
+      std::vector<float> tmp;
+      if (!gres_tv->read_f32(tmp, err)) return false;
+      if (tmp.size() != 1u && tmp.size() != static_cast<size_t>(arch_.hidden_size)) {
+        err = "Gemma4Engine: upper_loop.g_res element count must be 1 or hidden_size";
+        return false;
+      }
+      if (!alloc_and_upload_f32(tmp, upper_loop_g_res_, err)) return false;
+      upper_loop_g_res_len_ = static_cast<int32_t>(tmp.size());
+      arch_.upper_loop.has_trained_g_res = true;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+        upper_loop_g_res_host_ = std::move(tmp);
+      }
+#endif
+    }
+
+    // Load optional choice_lm head.
+    if (const auto* e_tv = archive.find_tensor("choice_lm.e_letters")) {
+      if (e_tv->shape.size() != 2u || e_tv->shape[0] != 26u ||
+          e_tv->shape[1] != static_cast<uint64_t>(arch_.hidden_size)) {
+        err = "choice_lm.e_letters shape mismatch";
+        return false;
+      }
+      if (!e_tv->read_f32(choice_e_letters_, err)) return false;
+      has_choice_lm_ = true;
+      vram_.device_choice_bytes += choice_e_letters_.size() * sizeof(float);
+      if (const auto* tau_tv = archive.find_tensor("choice_lm.log_tau")) {
+        float lt = 0.0f;
+        if (!tau_tv->read_scalar_f32(lt, err)) return false;
+        choice_tau_ = std::exp(std::clamp(lt, -4.0f, 4.0f));
+      }
+    }
+
+    // Load 35 decoder layers.
+    layers_.resize(static_cast<size_t>(arch_.num_hidden_layers));
+    for (int32_t i = 0; i < arch_.num_hidden_layers; ++i) {
+      auto& lw = layers_[static_cast<size_t>(i)];
+      lw.is_full = arch_.is_full_layer(i);
+      lw.is_kv_shared = arch_.is_kv_shared(i);
+      lw.head_dim = arch_.head_dim_for_layer(i);
+      lw.producer_layer = arch_.producer_for_layer(i);
+      const std::string pfx = "model.language_model.layers." + std::to_string(i) + ".";
+
+      if (!load_norm_bf16(pfx + "input_layernorm.weight", lw.input_ln, err)) return false;
+      if (!load_norm_bf16(pfx + "post_attention_layernorm.weight", lw.post_attn_ln, err)) return false;
+      if (!load_norm_bf16(pfx + "pre_feedforward_layernorm.weight", lw.pre_ffn_ln, err)) return false;
+      if (!load_norm_bf16(pfx + "post_feedforward_layernorm.weight", lw.post_ffn_ln, err)) return false;
+
+      const bool q8_attn = use_q8 && !opts_.quantize_upper_mlp_only;
+      const bool q8_mlp = use_q8 && (!opts_.quantize_upper_mlp_only || i >= first_shared);
+
+      if (!load_linear(pfx + "self_attn.q_proj.weight", q8_attn, lw.q_proj, err)) return false;
+      if (!load_norm_bf16(pfx + "self_attn.q_norm.weight", lw.q_norm, err)) return false;
+      if (!load_linear(pfx + "self_attn.o_proj.weight", q8_attn, lw.o_proj, err)) return false;
+
+      if (!lw.is_kv_shared) {
+        if (!load_linear(pfx + "self_attn.k_proj.weight", q8_attn, lw.k_proj, err)) return false;
+        if (!load_linear(pfx + "self_attn.v_proj.weight", q8_attn, lw.v_proj, err)) return false;
+        if (!load_norm_bf16(pfx + "self_attn.k_norm.weight", lw.k_norm, err)) return false;
+      }
+
+      if (!load_linear(pfx + "mlp.gate_proj.weight", q8_mlp, lw.gate_proj, err)) return false;
+      if (!load_linear(pfx + "mlp.up_proj.weight", q8_mlp, lw.up_proj, err)) return false;
+      if (!load_linear(pfx + "mlp.down_proj.weight", q8_mlp, lw.down_proj, err)) return false;
+
+      if (arch_.ple_dim > 0) {
+        if (!load_linear(pfx + "per_layer_input_gate.weight", q8_attn, lw.ple_gate, err)) return false;
+        if (!load_linear(pfx + "per_layer_projection.weight", q8_attn, lw.ple_proj, err)) return false;
+        if (!load_norm_bf16(pfx + "post_per_layer_input_norm.weight", lw.post_ple_ln, err)) return false;
+      }
+
+      if (const auto* sc_tv = archive.find_tensor(pfx + "layer_scalar")) {
+        if (!sc_tv->read_scalar_f32(lw.layer_scalar, err)) return false;
+      } else {
+        lw.layer_scalar = 1.0f;
+      }
+    }
+
+    // Build & upload RoPE tables up to max_full_ctx (capped to max_position_embeddings).
+    const int32_t rope_len = std::min(opts_.max_full_ctx, arch_.max_position_embeddings);
+    auto slide_cs = build_gemma4_rope_table(
+        rope_len, arch_.head_dim, arch_.sliding_rope.theta, arch_.sliding_rope.partial_rotary_factor);
+    auto full_cs = build_gemma4_rope_table(
+        rope_len, arch_.global_head_dim, arch_.full_rope.theta, arch_.full_rope.partial_rotary_factor);
+    if (!alloc_and_upload_f32(slide_cs, rope_slide_buf_, err)) return false;
+    if (!alloc_and_upload_f32(full_cs, rope_full_buf_, err)) return false;
+
+    // Allocate KV caches & per-slot scratch for C = max_slots.
+    sliding_producers_ = arch_.sliding_producer_layers();
+    full_producers_ = arch_.full_producer_layers();
+    layer_to_kv_idx_.assign(static_cast<size_t>(arch_.num_hidden_layers), -1);
+    for (size_t k = 0; k < sliding_producers_.size(); ++k) {
+      layer_to_kv_idx_[static_cast<size_t>(sliding_producers_[k])] = static_cast<int32_t>(k);
+    }
+    for (size_t k = 0; k < full_producers_.size(); ++k) {
+      layer_to_kv_idx_[static_cast<size_t>(full_producers_[k])] = static_cast<int32_t>(k);
+    }
+
+    slide_page_layout_ = tq_kv::KvPageSoaLayout{
+        opts_.kv_mode, kGemma4KvPageTokens, arch_.num_key_value_heads, arch_.head_dim};
+    full_page_layout_ = tq_kv::KvPageSoaLayout{
+        opts_.kv_mode, kGemma4KvPageTokens, arch_.num_key_value_heads, arch_.global_head_dim};
+
+    const size_t n_slide_pages =
+        static_cast<size_t>((kGemma4SlidingRingTokens + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens);
+    const size_t n_full_pages =
+        static_cast<size_t>((opts_.max_full_ctx + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens);
+    const size_t slide_pool_bytes = n_slide_pages * slide_page_layout_.page_bytes();
+    const size_t full_pool_bytes = n_full_pages * full_page_layout_.page_bytes();
+
+    const int32_t max_m = opts_.prefill_chunk_size;
+    const int32_t h = arch_.hidden_size;
+    const int32_t max_q_dim = arch_.num_attention_heads * std::max(arch_.head_dim, arch_.global_head_dim);
+    const int32_t max_kv_dim = arch_.num_key_value_heads * std::max(arch_.head_dim, arch_.global_head_dim);
+    const int32_t max_ffn = arch_.use_double_wide_mlp ? (arch_.intermediate_size * 2) : arch_.intermediate_size;
+    const size_t ple_padded_d =
+        (arch_.ple_dim > 0) ? (((static_cast<size_t>(arch_.ple_dim) + 63u) / 64u) * 64u) : 0u;
+    (void)ple_padded_d;
+    const size_t ple_elems_padded =
+        (arch_.ple_dim > 0)
+            ? (static_cast<size_t>(arch_.num_hidden_layers) *
+               (((static_cast<size_t>(max_m) * static_cast<size_t>(arch_.ple_dim) + 63u) / 64u) * 64u))
+            : 0u;
+
+    slots_.clear();
+    for (int32_t s = 0; s < opts_.max_slots; ++s) {
+      slots_.emplace_back();
+      auto& sl = slots_.back();
+      sl.seq_len = 0;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+        const size_t vk_slide_half_bytes =
+            static_cast<size_t>(kGemma4SlidingRingTokens) *
+            static_cast<size_t>(arch_.num_key_value_heads) *
+            static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
+        const size_t vk_full_half_bytes =
+            static_cast<size_t>(opts_.max_full_ctx) *
+            static_cast<size_t>(arch_.num_key_value_heads) *
+            static_cast<size_t>(arch_.global_head_dim) * sizeof(uint16_t);
+        sl.vk_slide_k.resize(sliding_producers_.size());
+        sl.vk_slide_v.resize(sliding_producers_.size());
+        sl.vk_full_k.resize(full_producers_.size());
+        sl.vk_full_v.resize(full_producers_.size());
+        for (size_t i = 0; i < sliding_producers_.size(); ++i) {
+          if (!alloc_zero_bytes(vk_slide_half_bytes, sl.vk_slide_k[i], err) ||
+              !alloc_zero_bytes(vk_slide_half_bytes, sl.vk_slide_v[i], err)) {
+            return false;
+          }
+          vram_.device_kv_bytes += 2u * vk_slide_half_bytes;
+        }
+        for (size_t i = 0; i < full_producers_.size(); ++i) {
+          if (!alloc_zero_bytes(vk_full_half_bytes, sl.vk_full_k[i], err) ||
+              !alloc_zero_bytes(vk_full_half_bytes, sl.vk_full_v[i], err)) {
+            return false;
+          }
+          vram_.device_kv_bytes += 2u * vk_full_half_bytes;
+        }
+      } else
+#endif
+      {
+        sl.slide_pools.resize(sliding_producers_.size());
+        sl.full_pools.resize(full_producers_.size());
+        for (auto& buf : sl.slide_pools) {
+          if (!alloc_zero_bytes(slide_pool_bytes, buf, err)) return false;
+          vram_.device_kv_bytes += slide_pool_bytes;
+        }
+        for (auto& buf : sl.full_pools) {
+          if (!alloc_zero_bytes(full_pool_bytes, buf, err)) return false;
+          vram_.device_kv_bytes += full_pool_bytes;
+        }
+      }
+
+      if (!alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.h, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.norm, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * max_q_dim, sl.sc.q, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * max_kv_dim, sl.sc.k, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * max_kv_dim, sl.sc.v, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * max_q_dim, sl.sc.attn, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * max_ffn, sl.sc.gate, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * max_ffn, sl.sc.up, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.proj, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(h), sl.sc.loop_base, err) ||
+          !alloc_scratch_f32(static_cast<size_t>(h), sl.sc.loop_in, err)) {
+        return false;
+      }
+
+      if (arch_.ple_dim > 0) {
+        const size_t ple_elems =
+            static_cast<size_t>(max_m) * static_cast<size_t>(arch_.num_hidden_layers) *
+            static_cast<size_t>(arch_.ple_dim);
+        if (!alloc_scratch_f32(ple_elems, sl.sc.ple_ctx, err) ||
+            !alloc_scratch_f32(ple_elems, sl.sc.ple_tok, err) ||
+            !alloc_scratch_f32(std::max(ple_elems, ple_elems_padded), sl.sc.ple_all, err) ||
+            !alloc_scratch_f32(static_cast<size_t>(max_m) * arch_.ple_dim, sl.sc.ple_gate, err)) {
+          return false;
+        }
+      }
+
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+        const size_t ple_elems = (arch_.ple_dim > 0)
+                                     ? (static_cast<size_t>(max_m) *
+                                        static_cast<size_t>(arch_.num_hidden_layers) *
+                                        static_cast<size_t>(arch_.ple_dim))
+                                     : 0u;
+        if (!alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.h2, err) ||
+            !alloc_scratch_f32(static_cast<size_t>(max_m) * max_q_dim, sl.sc.q_norm, err) ||
+            !alloc_scratch_f32(static_cast<size_t>(max_m) * max_kv_dim, sl.sc.k_norm, err) ||
+            !alloc_scratch_f32(static_cast<size_t>(max_m) * max_kv_dim, sl.sc.v_norm, err) ||
+            !alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.proj_norm, err) ||
+            !alloc_scratch_f32(static_cast<size_t>(max_m) * max_ffn, sl.sc.gate_act, err)) {
+          return false;
+        }
+        if (arch_.ple_dim > 0) {
+          if (!alloc_scratch_f32(static_cast<size_t>(max_m) * arch_.ple_dim,
+                                 sl.sc.ple_gate_act, err) ||
+              !alloc_scratch_f32(ple_elems, sl.sc.ple_tmp, err) ||
+              !alloc_scratch_f32(static_cast<size_t>(arch_.num_hidden_layers) * ple_padded_d,
+                                 sl.sc.ple_last, err)) {
+            return false;
+          }
+          sl.sc.vk_host_ple_tok.resize(ple_elems);
+          sl.sc.vk_host_ple_tmp.resize(ple_elems);
+          sl.sc.vk_host_ple_all.resize(std::max(ple_elems, ple_elems_padded));
+          sl.sc.vk_host_ple_last.resize(static_cast<size_t>(arch_.num_hidden_layers) * ple_padded_d);
+        }
+        sl.sc.vk_host_h.resize(static_cast<size_t>(max_m) * h);
+        if (!alloc_vulkan_host_visible_zero(static_cast<size_t>(max_m) * sizeof(int32_t),
+                                            sl.sc.vk_pos_buf, err) ||
+            !alloc_vulkan_host_visible_zero(sizeof(int32_t), sl.sc.vk_pos_up_buf, err)) {
+          return false;
+        }
+        vram_.device_scratch_bytes += sl.sc.vk_pos_buf.n_bytes + sl.sc.vk_pos_up_buf.n_bytes;
+      }
+#endif
+    }
+
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+      const size_t ple_elems = (arch_.ple_dim > 0)
+                                   ? (static_cast<size_t>(max_m) *
+                                      static_cast<size_t>(arch_.num_hidden_layers) *
+                                      static_cast<size_t>(arch_.ple_dim))
+                                   : 0u;
+      const size_t zero_elems = std::max(static_cast<size_t>(max_m) * h, ple_elems);
+      if (!alloc_scratch_f32(zero_elems, scratch_zero_, err)) return false;
+    }
+#endif
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (active_backend_ == Gemma4BackendKind::Metal) {
+      if (!alloc_scratch_f32(static_cast<size_t>(h), metal_lm_hidden_, err)) return false;
+    }
+#endif
+
+    // Single reusable tile buffer for lm_head (default 8192 * 1536 * 2 B = 25.17 MB).
+    const size_t tile_bytes =
+        static_cast<size_t>(opts_.lm_head_tile_rows) * static_cast<size_t>(h) * sizeof(uint16_t);
+    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+      scratch_lm_tile_.host_vec.assign(tile_bytes, 0u);
+      scratch_lm_tile_.n_bytes = tile_bytes;
+      scratch_lm_logits_tile_.host_vec.assign(
+          static_cast<size_t>(opts_.lm_head_tile_rows) * sizeof(float), 0u);
+      scratch_lm_logits_tile_.n_bytes =
+          static_cast<size_t>(opts_.lm_head_tile_rows) * sizeof(float);
+      vram_.host_staging_bytes += tile_bytes + scratch_lm_logits_tile_.n_bytes;
+    } else {
+      if (!alloc_zero_bytes(tile_bytes, scratch_lm_tile_, err)) return false;
+      if (!alloc_scratch_f32(static_cast<size_t>(opts_.lm_head_tile_rows),
+                             scratch_lm_logits_tile_, err)) {
+        return false;
+      }
+      if (active_backend_ == Gemma4BackendKind::Metal) {
+        vram_.device_scratch_bytes += tile_bytes;
+      } else {
+        vram_.host_staging_bytes += tile_bytes;
+      }
+    }
+    vram_.host_resident_bytes = vram_.host_staging_bytes +
+                                static_cast<uint64_t>(arch_.vocab_size) * sizeof(float);
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (active_backend_ == Gemma4BackendKind::Metal) {
+      uint64_t total_metal = 0u;
+      for (const auto& a : metal_allocs_) total_metal += a.size;
+      vram_.device_alloc_bytes = total_metal;
+    }
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
+      vram_.device_alloc_bytes = vulkan_rt_->device_info().active_allocated_bytes;
+    }
+#endif
+
+    initialized_ = true;
+    return true;
+  }
+
+  [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+  [[nodiscard]] const Gemma4ArchConfig& arch() const noexcept { return arch_; }
+  [[nodiscard]] const Gemma4VramUsage& vram_usage() const noexcept { return vram_; }
+  [[nodiscard]] Gemma4BackendKind active_backend() const noexcept { return active_backend_; }
+  [[nodiscard]] bool has_choice_lm() const noexcept { return has_choice_lm_; }
+
+  [[nodiscard]] int32_t slot_seq_len(int32_t slot) const noexcept {
+    if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return -1;
+    const auto& sl = slots_[static_cast<size_t>(slot)];
+    std::lock_guard<std::mutex> lk(sl.mu);
+    return sl.seq_len;
+  }
+
+  void reset_slot(int32_t slot) {
+    if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    std::lock_guard<std::mutex> lk(sl.mu);
+    sl.seq_len = 0;
+  }
+
+  [[nodiscard]] Gemma4SlotCheckpoint save_seal_checkpoint(int32_t slot, uint64_t scope_id) const {
+    Gemma4SlotCheckpoint cp;
+    if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return cp;
+    const auto& sl = slots_[static_cast<size_t>(slot)];
+    std::lock_guard<std::mutex> lk(sl.mu);
+    cp.slot = slot;
+    cp.seq_len = sl.seq_len;
+    cp.scope_id = scope_id;
+    if (sl.seq_len > 0) {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
+        std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+        cp.swa_ring_backups.resize(sl.vk_slide_k.size());
+        std::string derr;
+        for (size_t i = 0; i < sl.vk_slide_k.size(); ++i) {
+          const size_t half = sl.vk_slide_k[i].n_bytes;
+          cp.swa_ring_backups[i].resize(2u * half);
+          if (!vulkan_rt_->download(cp.swa_ring_backups[i].data(), sl.vk_slide_k[i].vk_buf, half, 0,
+                                    derr) ||
+              !vulkan_rt_->download(cp.swa_ring_backups[i].data() + half, sl.vk_slide_v[i].vk_buf,
+                                    half, 0, derr)) {
+            cp.swa_ring_backups.clear();
+            return cp;
+          }
+        }
+        return cp;
+      }
+#endif
+      cp.swa_ring_backups.resize(sl.slide_pools.size());
+      for (size_t i = 0; i < sl.slide_pools.size(); ++i) {
+        const auto& pool = sl.slide_pools[i];
+        cp.swa_ring_backups[i].resize(pool.n_bytes);
+        std::memcpy(cp.swa_ring_backups[i].data(), pool.host_ptr(), pool.n_bytes);
+      }
+    }
+    return cp;
+  }
+
+  bool rollback_slot(const Gemma4SlotCheckpoint& cp, std::string& err) {
+    if (cp.slot < 0 || static_cast<size_t>(cp.slot) >= slots_.size()) {
+      err = "Gemma4Engine::rollback_slot: invalid slot";
+      return false;
+    }
+    auto& sl = slots_[static_cast<size_t>(cp.slot)];
+    std::lock_guard<std::mutex> lk(sl.mu);
+    sl.seq_len = cp.seq_len;
+    if (cp.seq_len > 0) {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
+        if (cp.swa_ring_backups.size() != sl.vk_slide_k.size()) {
+          err = "Gemma4Engine::rollback_slot: Vulkan SWA backup size mismatch";
+          return false;
+        }
+        std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+        for (size_t i = 0; i < sl.vk_slide_k.size(); ++i) {
+          const size_t half = sl.vk_slide_k[i].n_bytes;
+          if (cp.swa_ring_backups[i].size() != 2u * half) {
+            err = "Gemma4Engine::rollback_slot: Vulkan SWA pool byte size mismatch";
+            return false;
+          }
+          if (!vulkan_rt_->upload(sl.vk_slide_k[i].vk_buf, cp.swa_ring_backups[i].data(), half, 0,
+                                  err) ||
+              !vulkan_rt_->upload(sl.vk_slide_v[i].vk_buf, cp.swa_ring_backups[i].data() + half,
+                                  half, 0, err)) {
+            return false;
+          }
+        }
+        return true;
+      }
+#endif
+      if (cp.swa_ring_backups.size() != sl.slide_pools.size()) {
+        err = "Gemma4Engine::rollback_slot: SWA backup size mismatch";
+        return false;
+      }
+      for (size_t i = 0; i < sl.slide_pools.size(); ++i) {
+        auto& pool = sl.slide_pools[i];
+        if (cp.swa_ring_backups[i].size() != pool.n_bytes) {
+          err = "Gemma4Engine::rollback_slot: SWA pool byte size mismatch";
+          return false;
+        }
+        std::memcpy(pool.host_ptr(), cp.swa_ring_backups[i].data(), pool.n_bytes);
+      }
+    }
+    return true;
+  }
+
+  bool score_choice_letters(
+      const float* hidden_f32,
+      std::array<float, 26>& out_logits,
+      float& out_tau,
+      std::string& err) const {
+    if (!has_choice_lm_) {
+      err = "Gemma4Engine::score_choice_letters: choice_lm.e_letters not present";
+      return false;
+    }
+    const int32_t h = arch_.hidden_size;
+    const float cap = arch_.final_logit_softcapping;
+    out_tau = choice_tau_;
+    for (int32_t c = 0; c < 26; ++c) {
+      const float* er = choice_e_letters_.data() + static_cast<size_t>(c) * static_cast<size_t>(h);
+      double acc = 0.0;
+      for (int32_t d = 0; d < h; ++d) {
+        acc += static_cast<double>(hidden_f32[d]) * static_cast<double>(er[d]);
+      }
+      float z = static_cast<float>(acc);
+      if (cap > 0.0f) {
+        z = cap * std::tanh(z / cap);
+      }
+      out_logits[static_cast<size_t>(c)] = z / choice_tau_;
+    }
+    return true;
+  }
+
+  bool prefill_and_eval(
+      int32_t slot,
+      const uint32_t* token_ids,
+      size_t n_tokens,
+      const Gemma4MediaSpan* media_spans,
+      size_t n_media_spans,
+      int32_t loop_passes,
+      bool compute_logits,
+      bool compute_choice,
+      Gemma4ForwardResult& out,
+      std::string& err,
+      const bool* cancel_flag = nullptr,
+      const std::function<bool()>& cancel_cb = {}) {
+    if (!initialized_) {
+      err = "Gemma4Engine: not initialized";
+      return false;
+    }
+    if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) {
+      err = "Gemma4Engine: slot index out of range";
+      return false;
+    }
+    if (n_tokens == 0u || token_ids == nullptr) {
+      err = "Gemma4Engine: empty token_ids";
+      return false;
+    }
+    const int32_t eff_passes = (loop_passes > 0) ? loop_passes : opts_.default_loop_passes;
+    if (eff_passes < 1 || eff_passes > arch_.upper_loop.max_passes) {
+      err = "Gemma4Engine: loop_passes out of bounds [1, max_passes]";
+      return false;
+    }
+    if (eff_passes > 1 && opts_.run_all_upper_tokens && n_tokens > 1u) {
+      err = "Gemma4Engine: multi-pass upper_loop requires T=1 upper slice "
+            "(run_all_upper_tokens=false) or n_tokens == 1";
+      return false;
+    }
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    std::lock_guard<std::mutex> slot_lk(sl.mu);
+    if (sl.seq_len > opts_.max_full_ctx ||
+        n_tokens > static_cast<size_t>(opts_.max_full_ctx - sl.seq_len)) {
+      err = "Gemma4Engine: sequence exceeds max_full_ctx";
+      return false;
+    }
+
+    // Build media lookup mask for [0..n_tokens) with overflow-safe bounds check.
+    std::vector<const float*> mm_ptr(n_tokens, nullptr);
+    for (size_t s = 0; s < n_media_spans; ++s) {
+      const auto& sp = media_spans[s];
+      if (sp.length > n_tokens || sp.start_pos > n_tokens - sp.length ||
+          (sp.length > 0u && sp.embeddings == nullptr)) {
+        err = "Gemma4Engine: invalid media span bounds";
+        return false;
+      }
+      for (size_t k = 0; k < sp.length; ++k) {
+        mm_ptr[sp.start_pos + k] =
+            sp.embeddings + k * static_cast<size_t>(arch_.hidden_size);
+      }
+    }
+
+    const size_t chunk_max = static_cast<size_t>(opts_.prefill_chunk_size);
+    size_t offset = 0u;
+    while (offset < n_tokens) {
+      if ((cancel_flag && *cancel_flag) || (cancel_cb && cancel_cb())) {
+        err = "Gemma4Engine: cancelled before subchunk";
+        return false;
+      }
+      const size_t cur_m = std::min(chunk_max, n_tokens - offset);
+      const bool is_last_chunk = (offset + cur_m == n_tokens);
+      const int32_t pos_start = sl.seq_len;
+
+      if (!run_subchunk(
+              sl,
+              token_ids + offset,
+              mm_ptr.data() + offset,
+              static_cast<int32_t>(cur_m),
+              pos_start,
+              is_last_chunk,
+              eff_passes,
+              out,
+              err)) {
+        return false;
+      }
+      sl.seq_len += static_cast<int32_t>(cur_m);
+      offset += cur_m;
+    }
+
+    out.loop_passes_used = eff_passes;
+    if (compute_choice) {
+      if (!score_choice_letters(out.last_hidden.data(), out.choice_logits, out.choice_tau, err)) {
+        return false;
+      }
+    }
+    if (compute_logits) {
+      if (!compute_tiled_lm_head(out.last_hidden.data(), out.logits, out.argmax_token, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool decode_step(
+      int32_t slot,
+      uint32_t token_id,
+      int32_t loop_passes,
+      bool compute_logits,
+      bool compute_choice,
+      Gemma4ForwardResult& out,
+      std::string& err) {
+    return prefill_and_eval(
+        slot, &token_id, 1u, nullptr, 0u, loop_passes, compute_logits, compute_choice, out, err);
+  }
+
+  bool forward_tokens(
+      const std::vector<uint32_t>& token_ids,
+      int32_t loop_passes,
+      bool compute_logits,
+      Gemma4ForwardResult& out,
+      std::string& err) {
+    reset_slot(0);
+    return prefill_and_eval(
+        0, token_ids.data(), token_ids.size(), nullptr, 0u, loop_passes, compute_logits, false, out, err);
+  }
+
+ private:
+  struct Buffer {
+    std::vector<uint8_t> host_vec;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    void* metal_dev_ptr = nullptr;
+    void* metal_host_ptr = nullptr;
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    kps::keel::gemma4_vulkan::VulkanBuffer vk_buf;
+#endif
+    size_t n_bytes = 0u;
+    bool on_metal = false;
+    bool on_vulkan = false;
+
+    [[nodiscard]] void* host_ptr() noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      if (on_metal) return metal_host_ptr;
+#endif
+      return host_vec.data();
+    }
+    [[nodiscard]] const void* host_ptr() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      if (on_metal) return metal_host_ptr;
+#endif
+      return host_vec.data();
+    }
+    [[nodiscard]] const float* f32() const noexcept {
+      return static_cast<const float*>(host_ptr());
+    }
+    [[nodiscard]] float* f32_mut() noexcept {
+      return static_cast<float*>(host_ptr());
+    }
+    [[nodiscard]] const uint16_t* bf16() const noexcept {
+      return static_cast<const uint16_t*>(host_ptr());
+    }
+    [[nodiscard]] const uint8_t* u8() const noexcept {
+      return static_cast<const uint8_t*>(host_ptr());
+    }
+    [[nodiscard]] uint8_t* u8_mut() noexcept {
+      return static_cast<uint8_t*>(host_ptr());
+    }
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    [[nodiscard]] void* dev_ptr() const noexcept { return metal_dev_ptr; }
+#endif
+  };
+
+  struct WeightMat {
+    Buffer buf;
+    int32_t out_dim = 0;
+    int32_t in_dim = 0;
+    bool is_q8 = false;
+  };
+
+  struct LayerWeights {
+    bool is_full = false;
+    bool is_kv_shared = false;
+    int32_t head_dim = 256;
+    int32_t producer_layer = -1;
+    Buffer input_ln;
+    Buffer post_attn_ln;
+    Buffer pre_ffn_ln;
+    Buffer post_ffn_ln;
+    WeightMat q_proj;
+    Buffer q_norm;
+    WeightMat k_proj;
+    WeightMat v_proj;
+    Buffer k_norm;
+    WeightMat o_proj;
+    WeightMat gate_proj;
+    WeightMat up_proj;
+    WeightMat down_proj;
+    WeightMat ple_gate;
+    WeightMat ple_proj;
+    Buffer post_ple_ln;
+    float layer_scalar = 1.0f;
+  };
+
+  struct SlotScratch {
+    Buffer h;
+    Buffer norm;
+    Buffer q;
+    Buffer k;
+    Buffer v;
+    Buffer attn;
+    Buffer gate;
+    Buffer up;
+    Buffer proj;
+    Buffer ple_ctx;
+    Buffer ple_tok;
+    Buffer ple_all;
+    Buffer ple_gate;
+    Buffer loop_base;
+    Buffer loop_in;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    Buffer h2;
+    Buffer q_norm;
+    Buffer k_norm;
+    Buffer v_norm;
+    Buffer proj_norm;
+    Buffer gate_act;
+    Buffer ple_gate_act;
+    Buffer ple_tmp;
+    Buffer ple_last;
+    Buffer vk_pos_buf;
+    Buffer vk_pos_up_buf;
+    std::vector<float> vk_host_h;
+    std::vector<float> vk_host_ple_tok;
+    std::vector<float> vk_host_ple_tmp;
+    std::vector<float> vk_host_ple_all;
+    std::vector<float> vk_host_ple_last;
+#endif
+  };
+
+  struct SlotState {
+    mutable std::mutex mu;
+    int32_t seq_len = 0;
+    std::vector<Buffer> slide_pools;
+    std::vector<Buffer> full_pools;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    std::vector<Buffer> vk_slide_k;
+    std::vector<Buffer> vk_slide_v;
+    std::vector<Buffer> vk_full_k;
+    std::vector<Buffer> vk_full_v;
+#endif
+    SlotScratch sc;
+  };
+
+  bool alloc_raw_buffer(size_t bytes, Buffer& out, std::string& err) {
+    out = Buffer{};
+    out.n_bytes = bytes;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (active_backend_ == Gemma4BackendKind::Metal && metal_dev_) {
+      catalyst_metal::MetalUmaAlloc alloc;
+      if (!metal_dev_->alloc_shared(std::max<size_t>(bytes, 256u), alloc, err)) return false;
+      out.metal_dev_ptr = alloc.dev_ptr;
+      out.metal_host_ptr = alloc.host_ptr;
+      out.on_metal = true;
+      metal_allocs_.push_back(alloc);
+      return true;
+    }
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
+      if (!vulkan_rt_->alloc_buffer(std::max<size_t>(bytes, 256u), false, out.vk_buf, err)) {
+        return false;
+      }
+      out.on_vulkan = true;
+      vk_allocs_.push_back(out.vk_buf);
+      return true;
+    }
+#endif
+    out.host_vec.resize(bytes);
+    return true;
+  }
+
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  bool alloc_vulkan_host_visible_zero(size_t bytes, Buffer& out, std::string& err) {
+    out = Buffer{};
+    out.n_bytes = bytes;
+    const size_t alloc_sz = std::max<size_t>(bytes, 256u);
+    if (!vulkan_rt_->alloc_buffer(alloc_sz, true, out.vk_buf, err)) return false;
+    out.on_vulkan = true;
+    vk_allocs_.push_back(out.vk_buf);
+    if (out.vk_buf.mapped) std::memset(out.vk_buf.mapped, 0, alloc_sz);
+    return true;
+  }
+#endif
+
+  bool alloc_zero_bytes(size_t bytes, Buffer& out, std::string& err) {
+    if (!alloc_raw_buffer(bytes, out, err)) return false;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (out.on_vulkan && vulkan_rt_) {
+      if (bytes > 0u) {
+        std::vector<uint8_t> zeros(bytes, 0u);
+        return vulkan_rt_->upload(out.vk_buf, zeros.data(), bytes, 0u, err);
+      }
+      return true;
+    }
+#endif
+    if (bytes > 0u) std::memset(out.host_ptr(), 0, bytes);
+    return true;
+  }
+
+  bool alloc_scratch_f32(size_t count, Buffer& out, std::string& err) {
+    const size_t bytes = count * sizeof(float);
+    if (!alloc_zero_bytes(bytes, out, err)) return false;
+    if (active_backend_ == Gemma4BackendKind::Metal ||
+        active_backend_ == Gemma4BackendKind::Vulkan) {
+      vram_.device_scratch_bytes += bytes;
+    } else {
+      vram_.host_staging_bytes += bytes;
+    }
+    return true;
+  }
+
+  bool alloc_and_upload_f32(const std::vector<float>& src, Buffer& out, std::string& err) {
+    const size_t bytes = src.size() * sizeof(float);
+    if (!alloc_raw_buffer(bytes, out, err)) return false;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (out.on_vulkan && vulkan_rt_) {
+      if (bytes > 0u && !vulkan_rt_->upload(out.vk_buf, src.data(), bytes, 0u, err)) return false;
+      vram_.device_text_bytes += bytes;
+      return true;
+    }
+#endif
+    if (bytes > 0u) std::memcpy(out.host_ptr(), src.data(), bytes);
+    vram_.device_text_bytes += bytes;
+    return true;
+  }
+
+  bool load_norm_bf16(std::string_view name, Buffer& out, std::string& err) {
+    const auto* tv = archive_->require_tensor(name, err);
+    if (!tv) return false;
+    std::vector<uint16_t> bf;
+    if (!tv->read_bf16(bf, err)) return false;
+    const size_t bytes = bf.size() * sizeof(uint16_t);
+    if (!alloc_raw_buffer(bytes, out, err)) return false;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (out.on_vulkan && vulkan_rt_) {
+      if (bytes > 0u && !vulkan_rt_->upload(out.vk_buf, bf.data(), bytes, 0u, err)) return false;
+      vram_.device_text_bytes += bytes;
+      return true;
+    }
+#endif
+    if (bytes > 0u) std::memcpy(out.host_ptr(), bf.data(), bytes);
+    vram_.device_text_bytes += bytes;
+    return true;
+  }
+
+  bool load_linear(std::string_view name, bool use_q8, WeightMat& out, std::string& err) {
+    const auto* tv = archive_->require_tensor(name, err);
+    if (!tv) return false;
+    if (tv->shape.size() != 2u) {
+      err = "expected 2D linear tensor for " + std::string(name);
+      return false;
+    }
+    out.out_dim = static_cast<int32_t>(tv->shape[0]);
+    out.in_dim = static_cast<int32_t>(tv->shape[1]);
+    if (use_q8 && (out.in_dim % 32) == 0) {
+      std::vector<uint8_t> q8;
+      if (!tv->quantize_to_q8_0(q8, err)) return false;
+      if (!alloc_raw_buffer(q8.size(), out.buf, err)) return false;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (out.buf.on_vulkan && vulkan_rt_) {
+        if (!vulkan_rt_->upload(out.buf.vk_buf, q8.data(), q8.size(), 0u, err)) return false;
+      } else
+#endif
+      {
+        std::memcpy(out.buf.host_ptr(), q8.data(), q8.size());
+      }
+      out.is_q8 = true;
+      vram_.device_text_bytes += q8.size();
+      return true;
+    }
+    std::vector<uint16_t> bf;
+    if (!tv->read_bf16(bf, err)) return false;
+    const size_t bytes = bf.size() * sizeof(uint16_t);
+    if (!alloc_raw_buffer(bytes, out.buf, err)) return false;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (out.buf.on_vulkan && vulkan_rt_) {
+      if (!vulkan_rt_->upload(out.buf.vk_buf, bf.data(), bytes, 0u, err)) return false;
+    } else
+#endif
+    {
+      std::memcpy(out.buf.host_ptr(), bf.data(), bytes);
+    }
+    out.is_q8 = false;
+    vram_.device_text_bytes += bytes;
+    return true;
+  }
+
+  bool gather_chunk_inputs(
+      SlotState& sl,
+      const uint32_t* token_ids,
+      const float* const* mm_embeds,
+      int32_t M,
+      std::string& err) {
+    const int32_t h = arch_.hidden_size;
+    const float emb_scale = arch_.embed_scale();
+    float* h_dst =
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+        (active_backend_ == Gemma4BackendKind::Vulkan) ? sl.sc.vk_host_h.data() :
+#endif
+        sl.sc.h.f32_mut();
+
+    for (int32_t m = 0; m < M; ++m) {
+      if (mm_embeds && mm_embeds[m] != nullptr) {
+        std::memcpy(h_dst + static_cast<size_t>(m) * h,
+                    mm_embeds[m],
+                    static_cast<size_t>(h) * sizeof(float));
+      } else {
+        const uint32_t tid = token_ids[m];
+        if (!embed_tokens_tv_->gather_rows_f32(
+                &tid, 1u, static_cast<size_t>(h), emb_scale,
+                h_dst + static_cast<size_t>(m) * h, err)) {
+          return false;
+        }
+      }
+    }
+
+    if (arch_.ple_dim > 0) {
+      const int32_t l = arch_.num_hidden_layers;
+      const int32_t ple_d = arch_.ple_dim;
+      const float ple_scale = arch_.ple_embed_scale();
+      std::vector<uint32_t> ple_ids(static_cast<size_t>(M));
+      for (int32_t m = 0; m < M; ++m) {
+        uint32_t tid = token_ids[m];
+        if (mm_embeds && mm_embeds[m] != nullptr) {
+          tid = arch_.tokens.pad_token_id;
+        } else if (tid >= arch_.vocab_size_per_layer_input) {
+          tid = arch_.tokens.pad_token_id;
+        }
+        ple_ids[static_cast<size_t>(m)] = tid;
+      }
+      float* ple_dst =
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+          (active_backend_ == Gemma4BackendKind::Vulkan) ? sl.sc.vk_host_ple_tok.data() :
+#endif
+          sl.sc.ple_tok.f32_mut();
+      if (!embed_ple_tv_->gather_rows_f32(
+              ple_ids.data(),
+              static_cast<size_t>(M),
+              static_cast<size_t>(l) * static_cast<size_t>(ple_d),
+              ple_scale,
+              ple_dst,
+              err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool run_subchunk(
+      SlotState& sl,
+      const uint32_t* token_ids,
+      const float* const* mm_embeds,
+      int32_t M,
+      int32_t pos_start,
+      bool is_last_chunk,
+      int32_t loop_passes,
+      Gemma4ForwardResult& out,
+      std::string& err) {
+    if (!gather_chunk_inputs(sl, token_ids, mm_embeds, M, err)) return false;
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (active_backend_ == Gemma4BackendKind::Metal) {
+      return run_subchunk_metal(sl, M, pos_start, is_last_chunk, loop_passes, out, err);
+    }
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+      return run_subchunk_vulkan(sl, M, pos_start, is_last_chunk, loop_passes, out, err);
+    }
+#endif
+    return run_subchunk_cpu(sl, M, pos_start, is_last_chunk, loop_passes, out, err);
+  }
+
+  // -------------------------------------------------------------------------
+  // CPU C++20 Reference & Multi-Threaded Implementation
+  // -------------------------------------------------------------------------
+
+  void cpu_linear(const Buffer& x, const WeightMat& w, Buffer& y, int32_t M) const {
+    if (w.is_q8) {
+      detail::matmul_q8_0_host(
+          x.f32(), w.buf.u8(), y.f32_mut(), M, w.out_dim, w.in_dim, opts_.cpu_threads);
+    } else {
+      detail::matmul_bf16_host(
+          x.f32(), w.buf.bf16(), y.f32_mut(), M, w.out_dim, w.in_dim, opts_.cpu_threads);
+    }
+  }
+
+  void cpu_kv_write(
+      Buffer& pool,
+      const tq_kv::KvPageSoaLayout& layout,
+      const float* K,
+      const float* V,
+      int32_t M,
+      int32_t pos_start,
+      int32_t ring_tokens) const {
+    const int32_t n_kv = layout.n_kv_heads;
+    const int32_t hd = layout.head_dim;
+    const size_t page_bytes = layout.page_bytes();
+    uint8_t* pool_base = pool.u8_mut();
+
+    for (int32_t m = 0; m < M; ++m) {
+      const int32_t log_pos = pos_start + m;
+      const int32_t phys_pos = (ring_tokens > 0) ? (log_pos % ring_tokens) : log_pos;
+      const int32_t page_idx = phys_pos / layout.page_tokens;
+      const int32_t tok_in_page = phys_pos % layout.page_tokens;
+      uint8_t* page_ptr = pool_base + static_cast<size_t>(page_idx) * page_bytes;
+
+      for (int32_t kh = 0; kh < n_kv; ++kh) {
+        const float* kp = K + (static_cast<size_t>(m) * n_kv + kh) * hd;
+        const float* vp = V + (static_cast<size_t>(m) * n_kv + kh) * hd;
+        uint8_t* k_pay = page_ptr + layout.token_payload_offset(false, tok_in_page, kh);
+        uint8_t* v_pay = page_ptr + layout.token_payload_offset(true, tok_in_page, kh);
+
+        if (layout.mode == tq_kv::VellumKvQuantMode::FP16) {
+          for (int32_t d = 0; d < hd; ++d) {
+            quant::store_le16(k_pay + static_cast<size_t>(d) * 2u, quant::f32_to_f16(kp[d]));
+            quant::store_le16(v_pay + static_cast<size_t>(d) * 2u, quant::f32_to_f16(vp[d]));
+          }
+        } else if (layout.mode == tq_kv::VellumKvQuantMode::TQ8) {
+          auto* k_sc = reinterpret_cast<uint16_t*>(
+              page_ptr + layout.token_scale_offset(false, tok_in_page, kh));
+          auto* v_sc = reinterpret_cast<uint16_t*>(
+              page_ptr + layout.token_scale_offset(true, tok_in_page, kh));
+          tq_kv::tq8_quantize_n128_host(kp, hd, reinterpret_cast<int8_t*>(k_pay), k_sc);
+          tq_kv::tq8_quantize_n128_host(vp, hd, reinterpret_cast<int8_t*>(v_pay), v_sc);
+        } else {
+          auto* k_sc = reinterpret_cast<uint16_t*>(
+              page_ptr + layout.token_scale_offset(false, tok_in_page, kh));
+          auto* v_sc = reinterpret_cast<uint16_t*>(
+              page_ptr + layout.token_scale_offset(true, tok_in_page, kh));
+          tq_kv::tq4_quantize_n128_host(kp, hd, true, k_pay, k_sc);
+          tq_kv::tq4_quantize_n128_host(vp, hd, false, v_pay, v_sc);
+        }
+      }
+    }
+  }
+
+  void cpu_attention(
+      const Buffer& pool,
+      const tq_kv::KvPageSoaLayout& layout,
+      const float* Q,
+      float* O,
+      int32_t M,
+      int32_t pos_start,
+      int32_t sliding_window,
+      int32_t ring_tokens) const {
+    const int32_t n_q = arch_.num_attention_heads;
+    const int32_t n_kv = layout.n_kv_heads;
+    const int32_t rep = n_q / n_kv;
+    const int32_t hd = layout.head_dim;
+    const size_t page_bytes = layout.page_bytes();
+    const uint8_t* pool_base = pool.u8();
+
+    std::vector<float> q_rot(static_cast<size_t>(hd));
+    std::vector<float> k_tmp(static_cast<size_t>(hd));
+    std::vector<float> v_tmp(static_cast<size_t>(hd));
+    std::vector<float> acc(static_cast<size_t>(hd));
+
+    for (int32_t m = 0; m < M; ++m) {
+      const int32_t q_pos = pos_start + m;
+      const int32_t k_start =
+          (sliding_window > 0 && q_pos >= sliding_window) ? (q_pos - sliding_window + 1) : 0;
+      const int32_t k_end = q_pos + 1;
+
+      for (int32_t hq = 0; hq < n_q; ++hq) {
+        const int32_t kh = hq / rep;
+        const float* q_src = Q + (static_cast<size_t>(m) * n_q + hq) * hd;
+        std::memcpy(q_rot.data(), q_src, static_cast<size_t>(hd) * sizeof(float));
+        if (layout.mode != tq_kv::VellumKvQuantMode::FP16) {
+          tq_kv::fwht_n128_host(q_rot.data(), hd, false);
+        }
+
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        float m_max = 0.0f;
+        float l_sum = 0.0f;
+
+        for (int32_t k_pos = k_start; k_pos < k_end; ++k_pos) {
+          const int32_t phys_pos = (ring_tokens > 0) ? (k_pos % ring_tokens) : k_pos;
+          const int32_t page_idx = phys_pos / layout.page_tokens;
+          const int32_t tok_in_page = phys_pos % layout.page_tokens;
+          const uint8_t* page_ptr = pool_base + static_cast<size_t>(page_idx) * page_bytes;
+          const uint8_t* k_pay = page_ptr + layout.token_payload_offset(false, tok_in_page, kh);
+          const uint8_t* v_pay = page_ptr + layout.token_payload_offset(true, tok_in_page, kh);
+
+          if (layout.mode == tq_kv::VellumKvQuantMode::FP16) {
+            for (int32_t d = 0; d < hd; ++d) {
+              k_tmp[static_cast<size_t>(d)] =
+                  quant::f16_to_f32(quant::load_le16(k_pay + static_cast<size_t>(d) * 2u));
+              v_tmp[static_cast<size_t>(d)] =
+                  quant::f16_to_f32(quant::load_le16(v_pay + static_cast<size_t>(d) * 2u));
+            }
+          } else if (layout.mode == tq_kv::VellumKvQuantMode::TQ8) {
+            const auto* k_sc = reinterpret_cast<const uint16_t*>(
+                page_ptr + layout.token_scale_offset(false, tok_in_page, kh));
+            const auto* v_sc = reinterpret_cast<const uint16_t*>(
+                page_ptr + layout.token_scale_offset(true, tok_in_page, kh));
+            tq_kv::tq8_dequantize_n128_host(
+                reinterpret_cast<const int8_t*>(k_pay), k_sc, hd, k_tmp.data());
+            tq_kv::tq8_dequantize_n128_host(
+                reinterpret_cast<const int8_t*>(v_pay), v_sc, hd, v_tmp.data());
+          } else {
+            const auto* k_sc = reinterpret_cast<const uint16_t*>(
+                page_ptr + layout.token_scale_offset(false, tok_in_page, kh));
+            const auto* v_sc = reinterpret_cast<const uint16_t*>(
+                page_ptr + layout.token_scale_offset(true, tok_in_page, kh));
+            tq_kv::tq4_dequantize_n128_host(k_pay, k_sc, hd, k_tmp.data());
+            tq_kv::tq4_dequantize_n128_host(v_pay, v_sc, hd, v_tmp.data());
+          }
+
+          double dot = 0.0;
+          for (int32_t d = 0; d < hd; ++d) {
+            dot += static_cast<double>(q_rot[static_cast<size_t>(d)]) *
+                   static_cast<double>(k_tmp[static_cast<size_t>(d)]);
+          }
+          const float score = static_cast<float>(dot);  // attention_scale == 1.0
+          if (k_pos == k_start) {
+            m_max = score;
+            l_sum = 1.0f;
+            for (int32_t d = 0; d < hd; ++d) acc[static_cast<size_t>(d)] = v_tmp[static_cast<size_t>(d)];
+          } else {
+            const float m_new = std::max(m_max, score);
+            const float alpha = std::exp(m_max - m_new);
+            const float p = std::exp(score - m_new);
+            for (int32_t d = 0; d < hd; ++d) {
+              acc[static_cast<size_t>(d)] =
+                  acc[static_cast<size_t>(d)] * alpha + p * v_tmp[static_cast<size_t>(d)];
+            }
+            l_sum = l_sum * alpha + p;
+            m_max = m_new;
+          }
+        }
+
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        for (int32_t d = 0; d < hd; ++d) acc[static_cast<size_t>(d)] *= inv_l;
+        if (layout.mode != tq_kv::VellumKvQuantMode::FP16) {
+          tq_kv::fwht_n128_host(acc.data(), hd, true);
+        }
+        float* o_dst = O + (static_cast<size_t>(m) * n_q + hq) * hd;
+        std::memcpy(o_dst, acc.data(), static_cast<size_t>(hd) * sizeof(float));
+      }
+    }
+  }
+
+  void cpu_run_layer(
+      SlotState& sl,
+      int32_t layer_idx,
+      int32_t M,
+      int32_t pos_start,
+      int32_t ple_tok_offset) {
+    const auto& lw = layers_[static_cast<size_t>(layer_idx)];
+    const int32_t h = arch_.hidden_size;
+    const int32_t n_q = arch_.num_attention_heads;
+    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t hd = lw.head_dim;
+    const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
+    const float eps = arch_.rms_norm_eps;
+    const float* rope_cs = lw.is_full ? rope_full_buf_.f32() : rope_slide_buf_.f32();
+    const auto& layout = lw.is_full ? full_page_layout_ : slide_page_layout_;
+    const int32_t ring = lw.is_full ? 0 : kGemma4SlidingRingTokens;
+    const int32_t swa = lw.is_full ? 0 : arch_.sliding_window;
+
+    // 1. Attention
+    detail::rmsnorm_f32_host(sl.sc.h.f32(), lw.input_ln.bf16(), sl.sc.norm.f32_mut(), M, h, eps);
+    cpu_linear(sl.sc.norm, lw.q_proj, sl.sc.q, M);
+    detail::rmsnorm_f32_host(
+        sl.sc.q.f32(), lw.q_norm.bf16(), sl.sc.q.f32_mut(), M * n_q, hd, eps);
+    for (int32_t m = 0; m < M; ++m) {
+      detail::apply_rope_split_half_host(
+          sl.sc.q.f32_mut() + static_cast<size_t>(m) * n_q * hd,
+          n_q,
+          hd,
+          rope_cs + static_cast<size_t>(pos_start + m) * hd);
+    }
+
+    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
+    Buffer& kv_pool = lw.is_full ? sl.full_pools[static_cast<size_t>(kv_idx)]
+                                 : sl.slide_pools[static_cast<size_t>(kv_idx)];
+
+    if (!lw.is_kv_shared) {
+      cpu_linear(sl.sc.norm, lw.k_proj, sl.sc.k, M);
+      detail::rmsnorm_f32_host(
+          sl.sc.k.f32(), lw.k_norm.bf16(), sl.sc.k.f32_mut(), M * n_kv, hd, eps);
+      for (int32_t m = 0; m < M; ++m) {
+        detail::apply_rope_split_half_host(
+            sl.sc.k.f32_mut() + static_cast<size_t>(m) * n_kv * hd,
+            n_kv,
+            hd,
+            rope_cs + static_cast<size_t>(pos_start + m) * hd);
+      }
+      cpu_linear(sl.sc.norm, lw.v_proj, sl.sc.v, M);
+      detail::rmsnorm_f32_host(
+          sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), M * n_kv, hd, eps);
+      cpu_kv_write(kv_pool, layout, sl.sc.k.f32(), sl.sc.v.f32(), M, pos_start, ring);
+    }
+
+    cpu_attention(kv_pool, layout, sl.sc.q.f32(), sl.sc.attn.f32_mut(), M, pos_start, swa, ring);
+    cpu_linear(sl.sc.attn, lw.o_proj, sl.sc.proj, M);
+    detail::rmsnorm_f32_host(
+        sl.sc.proj.f32(), lw.post_attn_ln.bf16(), sl.sc.proj.f32_mut(), M, h, eps);
+    for (size_t k = 0; k < static_cast<size_t>(M) * h; ++k) {
+      sl.sc.h.f32_mut()[k] += sl.sc.proj.f32()[k];
+    }
+
+    // 2. GeGLU MLP
+    detail::rmsnorm_f32_host(sl.sc.h.f32(), lw.pre_ffn_ln.bf16(), sl.sc.norm.f32_mut(), M, h, eps);
+    cpu_linear(sl.sc.norm, lw.gate_proj, sl.sc.gate, M);
+    cpu_linear(sl.sc.norm, lw.up_proj, sl.sc.up, M);
+    for (size_t k = 0; k < static_cast<size_t>(M) * ffn; ++k) {
+      sl.sc.gate.f32_mut()[k] =
+          detail::gelu_pytorch_tanh_f32(sl.sc.gate.f32()[k]) * sl.sc.up.f32()[k];
+    }
+    cpu_linear(sl.sc.gate, lw.down_proj, sl.sc.proj, M);
+    detail::rmsnorm_f32_host(
+        sl.sc.proj.f32(), lw.post_ffn_ln.bf16(), sl.sc.proj.f32_mut(), M, h, eps);
+    for (size_t k = 0; k < static_cast<size_t>(M) * h; ++k) {
+      sl.sc.h.f32_mut()[k] += sl.sc.proj.f32()[k];
+    }
+
+    // 3. PLE residual
+    if (arch_.ple_dim > 0) {
+      const int32_t ple_d = arch_.ple_dim;
+      const int32_t n_l = arch_.num_hidden_layers;
+      cpu_linear(sl.sc.h, lw.ple_gate, sl.sc.ple_gate, M);
+      const float* ple_all = sl.sc.ple_all.f32();
+      float* pg = sl.sc.ple_gate.f32_mut();
+      for (int32_t m = 0; m < M; ++m) {
+        const float* p_row =
+            ple_all + (static_cast<size_t>(ple_tok_offset + m) * n_l + layer_idx) * ple_d;
+        for (int32_t d = 0; d < ple_d; ++d) {
+          pg[static_cast<size_t>(m) * ple_d + d] =
+              detail::gelu_pytorch_tanh_f32(pg[static_cast<size_t>(m) * ple_d + d]) * p_row[d];
+        }
+      }
+      cpu_linear(sl.sc.ple_gate, lw.ple_proj, sl.sc.proj, M);
+      detail::rmsnorm_f32_host(
+          sl.sc.proj.f32(), lw.post_ple_ln.bf16(), sl.sc.proj.f32_mut(), M, h, eps);
+      for (size_t k = 0; k < static_cast<size_t>(M) * h; ++k) {
+        sl.sc.h.f32_mut()[k] += sl.sc.proj.f32()[k];
+      }
+    }
+
+    // 4. Layer scalar
+    if (lw.layer_scalar != 1.0f) {
+      for (size_t k = 0; k < static_cast<size_t>(M) * h; ++k) {
+        sl.sc.h.f32_mut()[k] *= lw.layer_scalar;
+      }
+    }
+  }
+
+  bool run_subchunk_cpu(
+      SlotState& sl,
+      int32_t M,
+      int32_t pos_start,
+      bool is_last_chunk,
+      int32_t loop_passes,
+      Gemma4ForwardResult& out,
+      std::string& err) {
+    const int32_t h = arch_.hidden_size;
+    const int32_t n_l = arch_.num_hidden_layers;
+    const int32_t first_shared = arch_.first_kv_shared_layer();
+
+    if (arch_.ple_dim > 0) {
+      const int32_t ple_d = arch_.ple_dim;
+      const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(h));
+      const float inv_sqrt_2 = 1.0f / std::sqrt(2.0f);
+      detail::matmul_bf16_host(
+          sl.sc.h.f32(),
+          ple_model_proj_.bf16(),
+          sl.sc.ple_ctx.f32_mut(),
+          M,
+          n_l * ple_d,
+          h,
+          opts_.cpu_threads);
+      detail::rmsnorm_f32_host(
+          sl.sc.ple_ctx.f32(),
+          ple_proj_norm_.bf16(),
+          sl.sc.ple_ctx.f32_mut(),
+          M * n_l,
+          ple_d,
+          arch_.rms_norm_eps,
+          inv_sqrt_h);
+      const float* cp = sl.sc.ple_ctx.f32();
+      const float* tp = sl.sc.ple_tok.f32();
+      float* op = sl.sc.ple_all.f32_mut();
+      const size_t n_tot = static_cast<size_t>(M) * n_l * ple_d;
+      for (size_t k = 0; k < n_tot; ++k) {
+        op[k] = (cp[k] + tp[k]) * inv_sqrt_2;
+      }
+    }
+
+    // Lower KV-producing layers 0..first_shared-1.
+    for (int32_t i = 0; i < first_shared; ++i) {
+      cpu_run_layer(sl, i, M, pos_start, 0);
+    }
+
+    if (!is_last_chunk && !opts_.run_all_upper_tokens) {
+      return true;
+    }
+
+    int32_t m_up = M;
+    int32_t pos_up = pos_start;
+    int32_t ple_off = 0;
+    if (!opts_.run_all_upper_tokens && M > 1) {
+      // Slice hidden states to T=1 last token for KV-shared upper layers.
+      std::memmove(sl.sc.h.f32_mut(),
+                   sl.sc.h.f32() + static_cast<size_t>(M - 1) * h,
+                   static_cast<size_t>(h) * sizeof(float));
+      m_up = 1;
+      pos_up = pos_start + (M - 1);
+      ple_off = M - 1;
+    }
+
+    if (loop_passes > 1 && m_up != 1) {
+      err = "Gemma4Engine: multi-pass upper_loop requires m_up == 1";
+      return false;
+    }
+    if (loop_passes <= 1) {
+      for (int32_t i = first_shared; i < n_l; ++i) {
+        cpu_run_layer(sl, i, m_up, pos_up, ple_off);
+      }
+    } else {
+      const int32_t loop_s = arch_.upper_loop.start_layer;
+      const int32_t loop_e = arch_.upper_loop.end_layer;
+      for (int32_t i = first_shared; i < loop_s; ++i) {
+        cpu_run_layer(sl, i, 1, pos_up, ple_off);
+      }
+      std::memcpy(sl.sc.loop_base.f32_mut(), sl.sc.h.f32(), static_cast<size_t>(h) * sizeof(float));
+      for (int32_t pass = 0; pass < loop_passes; ++pass) {
+        if (pass > 0) {
+          const float* hb = sl.sc.loop_base.f32();
+          const float* hp = sl.sc.h.f32();
+          float* hi = sl.sc.loop_in.f32_mut();
+          if (upper_loop_g_res_len_ > 0) {
+            const float* gr = upper_loop_g_res_.f32();
+            for (int32_t d = 0; d < h; ++d) {
+              const float g = (upper_loop_g_res_len_ == 1) ? gr[0] : gr[d];
+              hi[d] = hb[d] + std::tanh(g) * (hp[d] - hb[d]);
+            }
+          } else {
+            double sb = 0.0, sp = 0.0;
+            for (int32_t d = 0; d < h; ++d) {
+              sb += static_cast<double>(hb[d]) * hb[d];
+              sp += static_cast<double>(hp[d]) * hp[d];
+            }
+            const float rms_b = static_cast<float>(std::sqrt(sb / h));
+            const float rms_p = std::max(static_cast<float>(std::sqrt(sp / h)), 1e-6f);
+            const float ratio = rms_b / rms_p;
+            const float alpha = arch_.upper_loop.damping_alpha;
+            for (int32_t d = 0; d < h; ++d) {
+              hi[d] = (1.0f - alpha) * hb[d] + alpha * (hp[d] * ratio);
+            }
+          }
+          std::memcpy(sl.sc.h.f32_mut(), hi, static_cast<size_t>(h) * sizeof(float));
+        }
+        for (int32_t i = loop_s; i < loop_e; ++i) {
+          cpu_run_layer(sl, i, 1, pos_up, ple_off);
+        }
+      }
+      for (int32_t i = loop_e; i < n_l; ++i) {
+        cpu_run_layer(sl, i, 1, pos_up, ple_off);
+      }
+    }
+
+    if (is_last_chunk) {
+      out.last_hidden.resize(static_cast<size_t>(h));
+      const float* last_h = sl.sc.h.f32() + static_cast<size_t>(m_up - 1) * h;
+      detail::rmsnorm_f32_host(
+          last_h, final_norm_.bf16(), out.last_hidden.data(), 1, h, arch_.rms_norm_eps);
+    }
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Apple Metal MSL 3.1 Implementation
+  // -------------------------------------------------------------------------
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  struct MetalKernels {
+    const catalyst_metal::MetalKernelInfo* matmul_q8 = nullptr;
+    const catalyst_metal::MetalKernelInfo* matmul_bf16 = nullptr;
+    const catalyst_metal::MetalKernelInfo* rmsnorm = nullptr;
+    const catalyst_metal::MetalKernelInfo* head_norm_rope = nullptr;
+    const catalyst_metal::MetalKernelInfo* kv_write = nullptr;
+    const catalyst_metal::MetalKernelInfo* attn = nullptr;
+    const catalyst_metal::MetalKernelInfo* geglu = nullptr;
+    const catalyst_metal::MetalKernelInfo* ple_combine = nullptr;
+    const catalyst_metal::MetalKernelInfo* ple_gate_mul = nullptr;
+    const catalyst_metal::MetalKernelInfo* add_scale = nullptr;
+    const catalyst_metal::MetalKernelInfo* softcap = nullptr;
+    const catalyst_metal::MetalKernelInfo* damped_fb = nullptr;
+    const catalyst_metal::MetalKernelInfo* copy_f32 = nullptr;
+  } mk_;
+
+  bool resolve_metal_kernels(const catalyst_metal::MetalModule& mod, std::string& err) {
+    return mod.resolve("k_metal_g4_matmul_q8_0", mk_.matmul_q8, err) &&
+           mod.resolve("k_metal_g4_matmul_bf16", mk_.matmul_bf16, err) &&
+           mod.resolve("k_metal_g4_rmsnorm_f32", mk_.rmsnorm, err) &&
+           mod.resolve("k_metal_g4_head_rmsnorm_rope_f32", mk_.head_norm_rope, err) &&
+           mod.resolve("k_metal_g4_kv_write", mk_.kv_write, err) &&
+           mod.resolve("k_metal_g4_attn_f32", mk_.attn, err) &&
+           mod.resolve("k_metal_g4_geglu_f32", mk_.geglu, err) &&
+           mod.resolve("k_metal_g4_ple_combine_f32", mk_.ple_combine, err) &&
+           mod.resolve("k_metal_g4_ple_gate_mul_f32", mk_.ple_gate_mul, err) &&
+           mod.resolve("k_metal_g4_add_scale_f32", mk_.add_scale, err) &&
+           mod.resolve("k_metal_g4_softcap_f32", mk_.softcap, err) &&
+           mod.resolve("k_metal_g4_damped_feedback_f32", mk_.damped_fb, err) &&
+           mod.resolve("k_metal_copy_f32", mk_.copy_f32, err);
+  }
+
+  bool metal_linear(
+      catalyst_metal::MetalBurstBuilder& bb,
+      const void* x_dev,
+      const WeightMat& w,
+      void* y_dev,
+      int32_t M,
+      std::string& err) const {
+    const uint32_t gy = static_cast<uint32_t>((M + 3) / 4);
+    const catalyst_metal::MetalKernelInfo* k = w.is_q8 ? mk_.matmul_q8 : mk_.matmul_bf16;
+    return bb.push_args(
+        *k,
+        static_cast<uint32_t>(w.out_dim),
+        gy,
+        1u,
+        128u,
+        1u,
+        1u,
+        true,
+        err,
+        x_dev,
+        w.buf.dev_ptr(),
+        y_dev,
+        M,
+        w.out_dim,
+        w.in_dim);
+  }
+
+  bool metal_push_layer(
+      catalyst_metal::MetalBurstBuilder& bb,
+      SlotState& sl,
+      int32_t layer_idx,
+      int32_t M,
+      int32_t pos_start,
+      int32_t ple_tok_offset,
+      std::string& err) const {
+    const auto& lw = layers_[static_cast<size_t>(layer_idx)];
+    const int32_t h = arch_.hidden_size;
+    const int32_t n_q = arch_.num_attention_heads;
+    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t hd = lw.head_dim;
+    const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
+    const float eps = arch_.rms_norm_eps;
+    const void* rope_cs = lw.is_full ? rope_full_buf_.dev_ptr() : rope_slide_buf_.dev_ptr();
+    const auto& layout = lw.is_full ? full_page_layout_ : slide_page_layout_;
+    const int32_t ring = lw.is_full ? 0 : kGemma4SlidingRingTokens;
+    const int32_t swa = lw.is_full ? 0 : arch_.sliding_window;
+    const uint32_t um = static_cast<uint32_t>(M);
+    const uint64_t mh_elems = static_cast<uint64_t>(M) * static_cast<uint64_t>(h);
+    const uint32_t mh_groups = static_cast<uint32_t>((mh_elems + 255u) / 256u);
+
+    // 1. Self-attention
+    if (!bb.push_args(*mk_.rmsnorm, um, 1u, 1u, 256u, 1u, 1u, true, err,
+                      sl.sc.h.dev_ptr(), lw.input_ln.dev_ptr(), sl.sc.norm.dev_ptr(),
+                      M, h, eps, 1.0f)) {
+      return false;
+    }
+    if (!metal_linear(bb, sl.sc.norm.dev_ptr(), lw.q_proj, sl.sc.q.dev_ptr(), M, err)) {
+      return false;
+    }
+    if (!bb.push_args(*mk_.head_norm_rope, static_cast<uint32_t>(n_q), um, 1u, 256u, 1u, 1u, true,
+                      err, sl.sc.q.dev_ptr(), lw.q_norm.dev_ptr(), rope_cs,
+                      sl.sc.q.dev_ptr(), M, n_q, hd, pos_start, eps, int32_t(1))) {
+      return false;
+    }
+
+    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
+    const Buffer& kv_pool = lw.is_full ? sl.full_pools[static_cast<size_t>(kv_idx)]
+                                       : sl.slide_pools[static_cast<size_t>(kv_idx)];
+
+    if (!lw.is_kv_shared) {
+      if (!metal_linear(bb, sl.sc.norm.dev_ptr(), lw.k_proj, sl.sc.k.dev_ptr(), M, err)) {
+        return false;
+      }
+      if (!bb.push_args(*mk_.head_norm_rope, static_cast<uint32_t>(n_kv), um, 1u, 256u, 1u, 1u,
+                        true, err, sl.sc.k.dev_ptr(), lw.k_norm.dev_ptr(), rope_cs,
+                        sl.sc.k.dev_ptr(), M, n_kv, hd, pos_start, eps, int32_t(1))) {
+        return false;
+      }
+      if (!metal_linear(bb, sl.sc.norm.dev_ptr(), lw.v_proj, sl.sc.v.dev_ptr(), M, err)) {
+        return false;
+      }
+      if (!bb.push_args(*mk_.head_norm_rope, static_cast<uint32_t>(n_kv), um, 1u, 256u, 1u, 1u,
+                        true, err, sl.sc.v.dev_ptr(), nullptr, rope_cs,
+                        sl.sc.v.dev_ptr(), M, n_kv, hd, pos_start, eps, int32_t(0))) {
+        return false;
+      }
+      const int32_t n_blocks = hd / 128;
+      if (!bb.push_args(*mk_.kv_write, static_cast<uint32_t>(n_blocks * n_kv), um, 1u, 32u, 1u, 1u,
+                        true, err, sl.sc.k.dev_ptr(), sl.sc.v.dev_ptr(), kv_pool.dev_ptr(),
+                        M, n_kv, hd, pos_start, ring, layout.page_tokens,
+                        static_cast<int32_t>(layout.mode),
+                        static_cast<uint64_t>(layout.page_bytes()),
+                        static_cast<uint64_t>(layout.half_stride_bytes()),
+                        static_cast<uint64_t>(layout.half_payload_bytes()))) {
+        return false;
+      }
+    }
+
+    const uint32_t attn_bx = static_cast<uint32_t>(32 * (hd / 128));
+    if (!bb.push_args(*mk_.attn, static_cast<uint32_t>(n_q), um, 1u, attn_bx, 1u, 1u, true, err,
+                      sl.sc.q.dev_ptr(), kv_pool.dev_ptr(), sl.sc.attn.dev_ptr(),
+                      M, n_q, n_kv, hd, pos_start, swa, ring, layout.page_tokens,
+                      static_cast<int32_t>(layout.mode),
+                      static_cast<uint64_t>(layout.page_bytes()),
+                      static_cast<uint64_t>(layout.half_stride_bytes()),
+                      static_cast<uint64_t>(layout.half_payload_bytes()))) {
+      return false;
+    }
+
+    if (!metal_linear(bb, sl.sc.attn.dev_ptr(), lw.o_proj, sl.sc.proj.dev_ptr(), M, err)) {
+      return false;
+    }
+    if (!bb.push_args(*mk_.rmsnorm, um, 1u, 1u, 256u, 1u, 1u, true, err,
+                      sl.sc.proj.dev_ptr(), lw.post_attn_ln.dev_ptr(), sl.sc.proj.dev_ptr(),
+                      M, h, eps, 1.0f)) {
+      return false;
+    }
+    if (!bb.push_args(*mk_.add_scale, mh_groups, 1u, 1u, 256u, 1u, 1u, true, err,
+                      sl.sc.h.dev_ptr(), sl.sc.proj.dev_ptr(), mh_elems, 1.0f)) {
+      return false;
+    }
+
+    // 2. GeGLU MLP
+    if (!bb.push_args(*mk_.rmsnorm, um, 1u, 1u, 256u, 1u, 1u, true, err,
+                      sl.sc.h.dev_ptr(), lw.pre_ffn_ln.dev_ptr(), sl.sc.norm.dev_ptr(),
+                      M, h, eps, 1.0f)) {
+      return false;
+    }
+    if (!metal_linear(bb, sl.sc.norm.dev_ptr(), lw.gate_proj, sl.sc.gate.dev_ptr(), M, err)) {
+      return false;
+    }
+    if (!metal_linear(bb, sl.sc.norm.dev_ptr(), lw.up_proj, sl.sc.up.dev_ptr(), M, err)) {
+      return false;
+    }
+    const uint64_t ffn_elems = static_cast<uint64_t>(M) * static_cast<uint64_t>(ffn);
+    const uint32_t ffn_groups = static_cast<uint32_t>((ffn_elems + 255u) / 256u);
+    if (!bb.push_args(*mk_.geglu, ffn_groups, 1u, 1u, 256u, 1u, 1u, true, err,
+                      sl.sc.gate.dev_ptr(), sl.sc.up.dev_ptr(), sl.sc.gate.dev_ptr(),
+                      ffn_elems)) {
+      return false;
+    }
+    if (!metal_linear(bb, sl.sc.gate.dev_ptr(), lw.down_proj, sl.sc.proj.dev_ptr(), M, err)) {
+      return false;
+    }
+    if (!bb.push_args(*mk_.rmsnorm, um, 1u, 1u, 256u, 1u, 1u, true, err,
+                      sl.sc.proj.dev_ptr(), lw.post_ffn_ln.dev_ptr(), sl.sc.proj.dev_ptr(),
+                      M, h, eps, 1.0f)) {
+      return false;
+    }
+    if (!bb.push_args(*mk_.add_scale, mh_groups, 1u, 1u, 256u, 1u, 1u, true, err,
+                      sl.sc.h.dev_ptr(), sl.sc.proj.dev_ptr(), mh_elems, 1.0f)) {
+      return false;
+    }
+
+    // 3. PLE residual
+    if (arch_.ple_dim > 0) {
+      const int32_t ple_d = arch_.ple_dim;
+      if (!metal_linear(bb, sl.sc.h.dev_ptr(), lw.ple_gate, sl.sc.ple_gate.dev_ptr(), M, err)) {
+        return false;
+      }
+      const void* ple_ptr = reinterpret_cast<const void*>(
+          reinterpret_cast<uintptr_t>(sl.sc.ple_all.dev_ptr()) +
+          static_cast<size_t>(ple_tok_offset) * static_cast<size_t>(arch_.num_hidden_layers) *
+              static_cast<size_t>(ple_d) * sizeof(float));
+      const uint32_t pg_gx = static_cast<uint32_t>((ple_d + 255) / 256);
+      if (!bb.push_args(*mk_.ple_gate_mul, pg_gx, um, 1u, 256u, 1u, 1u, true, err,
+                        sl.sc.ple_gate.dev_ptr(), ple_ptr, sl.sc.ple_gate.dev_ptr(),
+                        M, arch_.num_hidden_layers, layer_idx, ple_d)) {
+        return false;
+      }
+      if (!metal_linear(bb, sl.sc.ple_gate.dev_ptr(), lw.ple_proj, sl.sc.proj.dev_ptr(), M, err)) {
+        return false;
+      }
+      if (!bb.push_args(*mk_.rmsnorm, um, 1u, 1u, 256u, 1u, 1u, true, err,
+                        sl.sc.proj.dev_ptr(), lw.post_ple_ln.dev_ptr(), sl.sc.proj.dev_ptr(),
+                        M, h, eps, 1.0f)) {
+        return false;
+      }
+      if (!bb.push_args(*mk_.add_scale, mh_groups, 1u, 1u, 256u, 1u, 1u, true, err,
+                        sl.sc.h.dev_ptr(), sl.sc.proj.dev_ptr(), mh_elems, 1.0f)) {
+        return false;
+      }
+    }
+
+    // 4. Layer scalar
+    if (lw.layer_scalar != 1.0f) {
+      if (!bb.push_args(*mk_.add_scale, mh_groups, 1u, 1u, 256u, 1u, 1u, true, err,
+                        sl.sc.h.dev_ptr(), nullptr, mh_elems, lw.layer_scalar)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool run_subchunk_metal(
+      SlotState& sl,
+      int32_t M,
+      int32_t pos_start,
+      bool is_last_chunk,
+      int32_t loop_passes,
+      Gemma4ForwardResult& out,
+      std::string& err) {
+    const int32_t h = arch_.hidden_size;
+    const int32_t n_l = arch_.num_hidden_layers;
+    const int32_t first_shared = arch_.first_kv_shared_layer();
+
+    catalyst_metal::MetalBurstBuilder bb(*metal_dev_);
+    if (!bb.begin(err)) return false;
+
+    if (arch_.ple_dim > 0) {
+      const int32_t ple_d = arch_.ple_dim;
+      const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(h));
+      const float inv_sqrt_2 = 1.0f / std::sqrt(2.0f);
+      const uint32_t gy = static_cast<uint32_t>((M + 3) / 4);
+      if (!bb.push_args(*mk_.matmul_bf16, static_cast<uint32_t>(n_l * ple_d), gy, 1u,
+                        128u, 1u, 1u, true, err, sl.sc.h.dev_ptr(),
+                        ple_model_proj_.dev_ptr(), sl.sc.ple_ctx.dev_ptr(),
+                        M, n_l * ple_d, h)) {
+        return false;
+      }
+      if (!bb.push_args(*mk_.ple_combine, static_cast<uint32_t>(n_l), static_cast<uint32_t>(M),
+                        1u, 256u, 1u, 1u, true, err, sl.sc.ple_ctx.dev_ptr(),
+                        sl.sc.ple_tok.dev_ptr(), ple_proj_norm_.dev_ptr(),
+                        sl.sc.ple_all.dev_ptr(), M, n_l, ple_d, inv_sqrt_h, inv_sqrt_2,
+                        arch_.rms_norm_eps)) {
+        return false;
+      }
+    }
+
+    for (int32_t i = 0; i < first_shared; ++i) {
+      if (!metal_push_layer(bb, sl, i, M, pos_start, 0, err)) return false;
+    }
+
+    if (!is_last_chunk && !opts_.run_all_upper_tokens) {
+      return bb.submit_and_wait(err);
+    }
+
+    int32_t m_up = M;
+    int32_t pos_up = pos_start;
+    int32_t ple_off = 0;
+    if (!opts_.run_all_upper_tokens && M > 1) {
+      const void* last_ptr = reinterpret_cast<const void*>(
+          reinterpret_cast<uintptr_t>(sl.sc.h.dev_ptr()) +
+          static_cast<size_t>(M - 1) * static_cast<size_t>(h) * sizeof(float));
+      const uint64_t nh = static_cast<uint64_t>(h);
+      const uint32_t gx = static_cast<uint32_t>(((nh / 4u) + 255u) / 256u);
+      if (!bb.push_args(*mk_.copy_f32, gx, 1u, 1u, 256u, 1u, 1u, true, err,
+                        last_ptr, sl.sc.h.dev_ptr(), nh)) {
+        return false;
+      }
+      m_up = 1;
+      pos_up = pos_start + (M - 1);
+      ple_off = M - 1;
+    }
+
+    if (loop_passes > 1 && m_up != 1) {
+      err = "Gemma4Engine: multi-pass upper_loop requires m_up == 1";
+      return false;
+    }
+    if (loop_passes <= 1) {
+      for (int32_t i = first_shared; i < n_l; ++i) {
+        if (!metal_push_layer(bb, sl, i, m_up, pos_up, ple_off, err)) return false;
+      }
+    } else {
+      const int32_t loop_s = arch_.upper_loop.start_layer;
+      const int32_t loop_e = arch_.upper_loop.end_layer;
+      for (int32_t i = first_shared; i < loop_s; ++i) {
+        if (!metal_push_layer(bb, sl, i, 1, pos_up, ple_off, err)) return false;
+      }
+      const uint64_t nh = static_cast<uint64_t>(h);
+      const uint32_t gx_copy = static_cast<uint32_t>(((nh / 4u) + 255u) / 256u);
+      if (!bb.push_args(*mk_.copy_f32, gx_copy, 1u, 1u, 256u, 1u, 1u, true, err,
+                        sl.sc.h.dev_ptr(), sl.sc.loop_base.dev_ptr(), nh)) {
+        return false;
+      }
+      for (int32_t pass = 0; pass < loop_passes; ++pass) {
+        if (pass > 0) {
+          const void* gres_ptr = (upper_loop_g_res_len_ > 0) ? upper_loop_g_res_.dev_ptr() : nullptr;
+          if (!bb.push_args(*mk_.damped_fb, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
+                            sl.sc.loop_base.dev_ptr(), sl.sc.h.dev_ptr(), gres_ptr,
+                            sl.sc.loop_in.dev_ptr(), h, upper_loop_g_res_len_,
+                            arch_.upper_loop.damping_alpha)) {
+            return false;
+          }
+          if (!bb.push_args(*mk_.copy_f32, gx_copy, 1u, 1u, 256u, 1u, 1u, true, err,
+                            sl.sc.loop_in.dev_ptr(), sl.sc.h.dev_ptr(), nh)) {
+            return false;
+          }
+        }
+        for (int32_t i = loop_s; i < loop_e; ++i) {
+          if (!metal_push_layer(bb, sl, i, 1, pos_up, ple_off, err)) return false;
+        }
+      }
+      for (int32_t i = loop_e; i < n_l; ++i) {
+        if (!metal_push_layer(bb, sl, i, 1, pos_up, ple_off, err)) return false;
+      }
+    }
+
+    if (is_last_chunk) {
+      const void* last_ptr = reinterpret_cast<const void*>(
+          reinterpret_cast<uintptr_t>(sl.sc.h.dev_ptr()) +
+          static_cast<size_t>(m_up - 1) * static_cast<size_t>(h) * sizeof(float));
+      if (!bb.push_args(*mk_.rmsnorm, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
+                        last_ptr, final_norm_.dev_ptr(), sl.sc.proj.dev_ptr(),
+                        1, h, arch_.rms_norm_eps, 1.0f)) {
+        return false;
+      }
+    }
+
+    if (!bb.submit_and_wait(err)) return false;
+    if (is_last_chunk) {
+      out.last_hidden.resize(static_cast<size_t>(h));
+      std::memcpy(out.last_hidden.data(), sl.sc.proj.f32(), static_cast<size_t>(h) * sizeof(float));
+    }
+    return true;
+  }
+#endif
+
+  // -------------------------------------------------------------------------
+  // Vulkan Compute Implementation (RDNA4 / Cross-Vendor GPU)
+  // -------------------------------------------------------------------------
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  bool vk_linear(
+      const kps::keel::gemma4_vulkan::VulkanBuffer& x,
+      const WeightMat& w,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& y,
+      int32_t M,
+      std::string& err) const {
+    if (w.is_q8) {
+      return vulkan_rt_->dispatch_gemv_q8(
+          w.buf.vk_buf, x, nullptr, y, static_cast<uint32_t>(w.out_dim),
+          static_cast<uint32_t>(w.in_dim), static_cast<uint32_t>(M),
+          static_cast<uint32_t>(w.out_dim), err);
+    }
+    return vulkan_rt_->dispatch_gemm(
+        w.buf.vk_buf, x, nullptr, y, static_cast<uint32_t>(w.out_dim),
+        static_cast<uint32_t>(w.in_dim), static_cast<uint32_t>(M),
+        kps::keel::gemma4_vulkan::GemmDtype::BF16, static_cast<uint32_t>(w.out_dim), err);
+  }
+
+  bool vk_ensure_batch(bool& in_batch, uint32_t& batch_ops, uint32_t needed, std::string& err) const {
+    if (in_batch && batch_ops + needed > 420u) {
+      if (!vulkan_rt_->end_and_submit(err)) return false;
+      in_batch = false;
+      batch_ops = 0u;
+    }
+    if (!in_batch) {
+      if (!vulkan_rt_->begin_batch(err)) return false;
+      in_batch = true;
+      batch_ops = 0u;
+    }
+    batch_ops += needed;
+    return true;
+  }
+
+  bool vk_run_layer(
+      SlotState& sl,
+      int32_t layer_idx,
+      int32_t M,
+      int32_t pos_start,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& pos_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& ple_layer_buf,
+      size_t ple_layer_stride_f32,
+      bool& in_batch,
+      uint32_t& batch_ops,
+      std::string& err) const {
+    using kps::keel::gemma4_vulkan::ElementwiseMode;
+    using kps::keel::gemma4_vulkan::RmsNormMode;
+    using kps::keel::gemma4_vulkan::RopeMode;
+
+    if (!vk_ensure_batch(in_batch, batch_ops, 30u, err)) return false;
+
+    const auto& lw = layers_[static_cast<size_t>(layer_idx)];
+    const int32_t h = arch_.hidden_size;
+    const int32_t n_q = arch_.num_attention_heads;
+    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t hd = lw.head_dim;
+    const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
+    const float eps = arch_.rms_norm_eps;
+    const uint32_t um = static_cast<uint32_t>(M);
+    const uint32_t mh = static_cast<uint32_t>(M * h);
+    const uint32_t ring = lw.is_full ? 0u : static_cast<uint32_t>(kGemma4SlidingRingTokens);
+    const uint32_t swa = lw.is_full ? 0u : static_cast<uint32_t>(arch_.sliding_window);
+    const RopeMode rope_mode = lw.is_full ? RopeMode::Proportional : RopeMode::DefaultFull;
+    const float theta = lw.is_full ? arch_.full_rope.theta : arch_.sliding_rope.theta;
+    const float p_rot =
+        lw.is_full ? arch_.full_rope.partial_rotary_factor : arch_.sliding_rope.partial_rotary_factor;
+    const uint32_t rot_dim =
+        static_cast<uint32_t>(std::max(2, static_cast<int32_t>(std::lround(hd * p_rot))));
+
+    // 1. Attention
+    if (!vulkan_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &lw.input_ln.vk_buf,
+                                      sl.sc.norm.vk_buf, um, static_cast<uint32_t>(h),
+                                      RmsNormMode::ScaledBF16, eps, err) ||
+        !vk_linear(sl.sc.norm.vk_buf, lw.q_proj, sl.sc.q.vk_buf, M, err) ||
+        !vulkan_rt_->dispatch_rmsnorm(sl.sc.q.vk_buf, &lw.q_norm.vk_buf,
+                                      sl.sc.q_norm.vk_buf, um * static_cast<uint32_t>(n_q),
+                                      static_cast<uint32_t>(hd), RmsNormMode::ScaledBF16, eps,
+                                      err) ||
+        !vulkan_rt_->dispatch_rope(sl.sc.q_norm.vk_buf, pos_buf, um,
+                                   static_cast<uint32_t>(n_q), static_cast<uint32_t>(hd),
+                                   rot_dim, rope_mode, theta, err)) {
+      return false;
+    }
+
+    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
+    const auto& kv_k = lw.is_full ? sl.vk_full_k[static_cast<size_t>(kv_idx)].vk_buf
+                                  : sl.vk_slide_k[static_cast<size_t>(kv_idx)].vk_buf;
+    const auto& kv_v = lw.is_full ? sl.vk_full_v[static_cast<size_t>(kv_idx)].vk_buf
+                                  : sl.vk_slide_v[static_cast<size_t>(kv_idx)].vk_buf;
+
+    if (!lw.is_kv_shared) {
+      if (!vk_linear(sl.sc.norm.vk_buf, lw.k_proj, sl.sc.k.vk_buf, M, err) ||
+          !vulkan_rt_->dispatch_rmsnorm(sl.sc.k.vk_buf, &lw.k_norm.vk_buf,
+                                        sl.sc.k_norm.vk_buf,
+                                        um * static_cast<uint32_t>(n_kv),
+                                        static_cast<uint32_t>(hd), RmsNormMode::ScaledBF16, eps,
+                                        err) ||
+          !vulkan_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, pos_buf, um,
+                                     static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd),
+                                     rot_dim, rope_mode, theta, err) ||
+          !vk_linear(sl.sc.norm.vk_buf, lw.v_proj, sl.sc.v.vk_buf, M, err) ||
+          !vulkan_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf,
+                                        um * static_cast<uint32_t>(n_kv),
+                                        static_cast<uint32_t>(hd), RmsNormMode::Unscaled, eps,
+                                        err) ||
+          !vulkan_rt_->dispatch_kv_write_fp16(sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf,
+                                              kv_k, kv_v, um, static_cast<uint32_t>(n_kv),
+                                              static_cast<uint32_t>(hd),
+                                              static_cast<uint32_t>(pos_start), ring, err)) {
+        return false;
+      }
+    }
+
+    if (!vulkan_rt_->dispatch_attn(sl.sc.q_norm.vk_buf, kv_k, kv_v, sl.sc.attn.vk_buf,
+                                   static_cast<uint32_t>(n_q), static_cast<uint32_t>(n_kv),
+                                   static_cast<uint32_t>(hd),
+                                   static_cast<uint32_t>(pos_start + M),
+                                   static_cast<uint32_t>(pos_start), um, swa, ring, 1.0f, err) ||
+        !vk_linear(sl.sc.attn.vk_buf, lw.o_proj, sl.sc.proj.vk_buf, M, err) ||
+        !vulkan_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_attn_ln.vk_buf,
+                                      sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
+                                      RmsNormMode::ScaledBF16, eps, err) ||
+        !vulkan_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
+                                          sl.sc.h2.vk_buf, mh,
+                                          ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
+      return false;
+    }
+
+    // 2. GeGLU MLP (sl.sc.h2 -> sl.sc.h)
+    if (!vulkan_rt_->dispatch_rmsnorm(sl.sc.h2.vk_buf, &lw.pre_ffn_ln.vk_buf,
+                                      sl.sc.norm.vk_buf, um, static_cast<uint32_t>(h),
+                                      RmsNormMode::ScaledBF16, eps, err) ||
+        !vk_linear(sl.sc.norm.vk_buf, lw.gate_proj, sl.sc.gate.vk_buf, M, err) ||
+        !vk_linear(sl.sc.norm.vk_buf, lw.up_proj, sl.sc.up.vk_buf, M, err) ||
+        !vulkan_rt_->dispatch_elementwise(sl.sc.gate.vk_buf, &sl.sc.up.vk_buf,
+                                          sl.sc.gate_act.vk_buf,
+                                          static_cast<uint32_t>(M * ffn), ElementwiseMode::GeGLU,
+                                          0.0f, 0.0f, err) ||
+        !vk_linear(sl.sc.gate_act.vk_buf, lw.down_proj, sl.sc.proj.vk_buf, M, err) ||
+        !vulkan_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ffn_ln.vk_buf,
+                                      sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
+                                      RmsNormMode::ScaledBF16, eps, err) ||
+        !vulkan_rt_->dispatch_elementwise(sl.sc.h2.vk_buf, &sl.sc.proj_norm.vk_buf,
+                                          sl.sc.h.vk_buf, mh,
+                                          ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
+      return false;
+    }
+
+    // 3. PLE residual & 4. layer_scalar (offset guaranteed 256-byte aligned).
+    if (arch_.ple_dim > 0) {
+      const int32_t ple_d = arch_.ple_dim;
+      auto ple_slice = ple_layer_buf;
+      ple_slice.offset +=
+          static_cast<uint64_t>(layer_idx) * static_cast<uint64_t>(ple_layer_stride_f32) *
+          sizeof(float);
+      if (!vk_linear(sl.sc.h.vk_buf, lw.ple_gate, sl.sc.ple_gate.vk_buf, M, err) ||
+          !vulkan_rt_->dispatch_elementwise(sl.sc.ple_gate.vk_buf, &ple_slice,
+                                            sl.sc.ple_gate_act.vk_buf,
+                                            static_cast<uint32_t>(M * ple_d),
+                                            ElementwiseMode::GeGLU, 0.0f, 0.0f, err) ||
+          !vk_linear(sl.sc.ple_gate_act.vk_buf, lw.ple_proj, sl.sc.proj.vk_buf, M, err) ||
+          !vulkan_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ple_ln.vk_buf,
+                                        sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
+                                        RmsNormMode::ScaledBF16, eps, err) ||
+          !vulkan_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
+                                            sl.sc.h2.vk_buf, mh,
+                                            ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err) ||
+          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
+                                            sl.sc.h.vk_buf, mh,
+                                            ElementwiseMode::ScaledResidualAdd, lw.layer_scalar,
+                                            0.0f, err)) {
+        return false;
+      }
+    } else if (lw.layer_scalar != 1.0f) {
+      if (!vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h.vk_buf,
+                                            sl.sc.h2.vk_buf, mh,
+                                            ElementwiseMode::ScaledResidualAdd, lw.layer_scalar,
+                                            0.0f, err) ||
+          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
+                                            sl.sc.h.vk_buf, mh,
+                                            ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool run_subchunk_vulkan(
+      SlotState& sl,
+      int32_t M,
+      int32_t pos_start,
+      bool is_last_chunk,
+      int32_t loop_passes,
+      Gemma4ForwardResult& out,
+      std::string& err) {
+    using kps::keel::gemma4_vulkan::ElementwiseMode;
+    using kps::keel::gemma4_vulkan::GemmDtype;
+    using kps::keel::gemma4_vulkan::RmsNormMode;
+
+    std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+
+    const int32_t h = arch_.hidden_size;
+    const int32_t n_l = arch_.num_hidden_layers;
+    const int32_t first_shared = arch_.first_kv_shared_layer();
+
+    // H2D chunk inputs before batch begins.
+    if (!vulkan_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(),
+                            static_cast<size_t>(M * h) * sizeof(float), 0u, err)) {
+      return false;
+    }
+    std::array<int32_t, 64> pos_arr{};
+    for (int32_t m = 0; m < M; ++m) pos_arr[static_cast<size_t>(m)] = pos_start + m;
+    if (!vulkan_rt_->upload(sl.sc.vk_pos_buf.vk_buf, pos_arr.data(),
+                            static_cast<size_t>(M) * sizeof(int32_t), 0u, err)) {
+      return false;
+    }
+    const int32_t pos_up_val = pos_start + (M - 1);
+    if (!vulkan_rt_->upload(sl.sc.vk_pos_up_buf.vk_buf, &pos_up_val, sizeof(int32_t), 0u, err)) {
+      return false;
+    }
+
+    bool in_batch = false;
+    uint32_t batch_ops = 0u;
+    size_t ple_layer_stride_f32 = 0u;
+    size_t ple_up_stride_f32 = 0u;
+    kps::keel::gemma4_vulkan::VulkanBuffer ple_up_buf{};
+
+    if (arch_.ple_dim > 0) {
+      const int32_t ple_d = arch_.ple_dim;
+      const size_t ple_count =
+          static_cast<size_t>(M) * static_cast<size_t>(n_l) * static_cast<size_t>(ple_d);
+      const size_t padded_row_f32 =
+          ((static_cast<size_t>(ple_d) + 63u) / 64u) * 64u;  // multiple of 256 bytes
+      ple_layer_stride_f32 =
+          ((static_cast<size_t>(M) * static_cast<size_t>(ple_d) + 63u) / 64u) * 64u;
+      const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(h));
+      const float inv_sqrt_2 = 1.0f / std::sqrt(2.0f);
+
+      if (!vulkan_rt_->upload(sl.sc.ple_tok.vk_buf, sl.sc.vk_host_ple_tok.data(),
+                              ple_count * sizeof(float), 0u, err)) {
+        return false;
+      }
+      if (!vk_ensure_batch(in_batch, batch_ops, 5u, err)) return false;
+      if (!vulkan_rt_->dispatch_gemm(ple_model_proj_.vk_buf, sl.sc.h.vk_buf, nullptr,
+                                     sl.sc.ple_ctx.vk_buf,
+                                     static_cast<uint32_t>(n_l * ple_d),
+                                     static_cast<uint32_t>(h), static_cast<uint32_t>(M),
+                                     GemmDtype::BF16, static_cast<uint32_t>(n_l * ple_d), err) ||
+          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_ctx.vk_buf,
+                                            sl.sc.ple_tmp.vk_buf,
+                                            static_cast<uint32_t>(ple_count),
+                                            ElementwiseMode::ScaledResidualAdd, inv_sqrt_h, 0.0f,
+                                            err) ||
+          !vulkan_rt_->dispatch_rmsnorm(sl.sc.ple_tmp.vk_buf, &ple_proj_norm_.vk_buf,
+                                        sl.sc.ple_ctx.vk_buf,
+                                        static_cast<uint32_t>(M * n_l),
+                                        static_cast<uint32_t>(ple_d), RmsNormMode::ScaledBF16,
+                                        arch_.rms_norm_eps, err) ||
+          !vulkan_rt_->dispatch_elementwise(sl.sc.ple_ctx.vk_buf, &sl.sc.ple_tok.vk_buf,
+                                            sl.sc.ple_tmp.vk_buf,
+                                            static_cast<uint32_t>(ple_count),
+                                            ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err) ||
+          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_tmp.vk_buf,
+                                            sl.sc.ple_all.vk_buf,
+                                            static_cast<uint32_t>(ple_count),
+                                            ElementwiseMode::ScaledResidualAdd, inv_sqrt_2, 0.0f,
+                                            err)) {
+        return false;
+      }
+
+      if (M > 1 || (static_cast<size_t>(ple_d) % 64u) != 0u) {
+        if (!vulkan_rt_->end_and_submit(err)) return false;
+        in_batch = false;
+        batch_ops = 0u;
+        if (!vulkan_rt_->download(sl.sc.vk_host_ple_tmp.data(), sl.sc.ple_all.vk_buf,
+                                  ple_count * sizeof(float), 0u, err)) {
+          return false;
+        }
+        std::fill(sl.sc.vk_host_ple_all.begin(), sl.sc.vk_host_ple_all.end(), 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t li = 0; li < n_l; ++li) {
+            const float* src_p =
+                sl.sc.vk_host_ple_tmp.data() +
+                (static_cast<size_t>(m) * static_cast<size_t>(n_l) + static_cast<size_t>(li)) *
+                    static_cast<size_t>(ple_d);
+            float* dst_p =
+                sl.sc.vk_host_ple_all.data() +
+                static_cast<size_t>(li) * ple_layer_stride_f32 +
+                static_cast<size_t>(m) * static_cast<size_t>(ple_d);
+            std::memcpy(dst_p, src_p, static_cast<size_t>(ple_d) * sizeof(float));
+          }
+        }
+        if (!vulkan_rt_->upload(sl.sc.ple_all.vk_buf, sl.sc.vk_host_ple_all.data(),
+                                static_cast<size_t>(n_l) * ple_layer_stride_f32 * sizeof(float),
+                                0u, err)) {
+          return false;
+        }
+        if (!opts_.run_all_upper_tokens && M > 1) {
+          std::fill(sl.sc.vk_host_ple_last.begin(), sl.sc.vk_host_ple_last.end(), 0.0f);
+          for (int32_t li = 0; li < n_l; ++li) {
+            const float* src_p =
+                sl.sc.vk_host_ple_tmp.data() +
+                (static_cast<size_t>(M - 1) * static_cast<size_t>(n_l) + static_cast<size_t>(li)) *
+                    static_cast<size_t>(ple_d);
+            std::memcpy(sl.sc.vk_host_ple_last.data() + static_cast<size_t>(li) * padded_row_f32,
+                        src_p, static_cast<size_t>(ple_d) * sizeof(float));
+          }
+          if (!vulkan_rt_->upload(sl.sc.ple_last.vk_buf, sl.sc.vk_host_ple_last.data(),
+                                  static_cast<size_t>(n_l) * padded_row_f32 * sizeof(float),
+                                  0u, err)) {
+            return false;
+          }
+          ple_up_buf = sl.sc.ple_last.vk_buf;
+          ple_up_stride_f32 = padded_row_f32;
+        } else {
+          ple_up_buf = sl.sc.ple_all.vk_buf;
+          ple_up_stride_f32 = ple_layer_stride_f32;
+        }
+      } else {
+        ple_up_buf = sl.sc.ple_all.vk_buf;
+        ple_up_stride_f32 = ple_layer_stride_f32;
+      }
+    }
+
+    for (int32_t i = 0; i < first_shared; ++i) {
+      if (!vk_run_layer(sl, i, M, pos_start, sl.sc.vk_pos_buf.vk_buf, sl.sc.ple_all.vk_buf,
+                        ple_layer_stride_f32, in_batch, batch_ops, err)) {
+        return false;
+      }
+    }
+
+    if (!is_last_chunk && !opts_.run_all_upper_tokens) {
+      if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
+      return true;
+    }
+
+    int32_t m_up = M;
+    int32_t pos_up = pos_start;
+    const auto* pos_buf_up = &sl.sc.vk_pos_buf.vk_buf;
+    if (!opts_.run_all_upper_tokens && M > 1) {
+      if (in_batch) {
+        if (!vulkan_rt_->end_and_submit(err)) return false;
+        in_batch = false;
+        batch_ops = 0u;
+      }
+      if (!vulkan_rt_->download(sl.sc.vk_host_h.data(), sl.sc.h.vk_buf,
+                                static_cast<size_t>(h) * sizeof(float),
+                                static_cast<uint64_t>((M - 1) * h) * sizeof(float), err) ||
+          !vulkan_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(),
+                              static_cast<size_t>(h) * sizeof(float), 0u, err)) {
+        return false;
+      }
+      m_up = 1;
+      pos_up = pos_start + (M - 1);
+      pos_buf_up = &sl.sc.vk_pos_up_buf.vk_buf;
+    }
+
+    if (loop_passes > 1 && m_up != 1) {
+      if (in_batch) (void)vulkan_rt_->end_and_submit(err);
+      err = "Gemma4Engine: multi-pass upper_loop requires m_up == 1";
+      return false;
+    }
+    if (loop_passes <= 1) {
+      for (int32_t i = first_shared; i < n_l; ++i) {
+        if (!vk_run_layer(sl, i, m_up, pos_up, *pos_buf_up, ple_up_buf, ple_up_stride_f32,
+                          in_batch, batch_ops, err)) {
+          return false;
+        }
+      }
+    } else {
+      const int32_t loop_s = arch_.upper_loop.start_layer;
+      const int32_t loop_e = arch_.upper_loop.end_layer;
+      for (int32_t i = first_shared; i < loop_s; ++i) {
+        if (!vk_run_layer(sl, i, 1, pos_up, *pos_buf_up, ple_up_buf, ple_up_stride_f32,
+                          in_batch, batch_ops, err)) {
+          return false;
+        }
+      }
+      if (in_batch) {
+        if (!vulkan_rt_->end_and_submit(err)) return false;
+        in_batch = false;
+        batch_ops = 0u;
+      }
+      std::vector<float> hb(static_cast<size_t>(h));
+      std::vector<float> hp(static_cast<size_t>(h));
+      std::vector<float> hi(static_cast<size_t>(h));
+      if (!vulkan_rt_->download(hb.data(), sl.sc.h.vk_buf,
+                                static_cast<size_t>(h) * sizeof(float), 0u, err)) {
+        return false;
+      }
+      for (int32_t pass = 0; pass < loop_passes; ++pass) {
+        if (pass > 0) {
+          if (in_batch) {
+            if (!vulkan_rt_->end_and_submit(err)) return false;
+            in_batch = false;
+            batch_ops = 0u;
+          }
+          if (!vulkan_rt_->download(hp.data(), sl.sc.h.vk_buf,
+                                    static_cast<size_t>(h) * sizeof(float), 0u, err)) {
+            return false;
+          }
+          if (!upper_loop_g_res_host_.empty()) {
+            const int32_t glen = static_cast<int32_t>(upper_loop_g_res_host_.size());
+            for (int32_t d = 0; d < h; ++d) {
+              const float g = (glen == 1) ? upper_loop_g_res_host_[0]
+                                          : upper_loop_g_res_host_[static_cast<size_t>(d)];
+              hi[static_cast<size_t>(d)] =
+                  hb[static_cast<size_t>(d)] +
+                  std::tanh(g) * (hp[static_cast<size_t>(d)] - hb[static_cast<size_t>(d)]);
+            }
+          } else {
+            double sb = 0.0, sp = 0.0;
+            for (int32_t d = 0; d < h; ++d) {
+              sb += static_cast<double>(hb[static_cast<size_t>(d)]) * hb[static_cast<size_t>(d)];
+              sp += static_cast<double>(hp[static_cast<size_t>(d)]) * hp[static_cast<size_t>(d)];
+            }
+            const float rms_b = static_cast<float>(std::sqrt(sb / h));
+            const float rms_p = std::max(static_cast<float>(std::sqrt(sp / h)), 1e-6f);
+            const float ratio = rms_b / rms_p;
+            const float alpha = arch_.upper_loop.damping_alpha;
+            for (int32_t d = 0; d < h; ++d) {
+              hi[static_cast<size_t>(d)] = (1.0f - alpha) * hb[static_cast<size_t>(d)] +
+                                           alpha * (hp[static_cast<size_t>(d)] * ratio);
+            }
+          }
+          if (!vulkan_rt_->upload(sl.sc.h.vk_buf, hi.data(),
+                                  static_cast<size_t>(h) * sizeof(float), 0u, err)) {
+            return false;
+          }
+        }
+        for (int32_t i = loop_s; i < loop_e; ++i) {
+          if (!vk_run_layer(sl, i, 1, pos_up, *pos_buf_up, ple_up_buf, ple_up_stride_f32,
+                            in_batch, batch_ops, err)) {
+            return false;
+          }
+        }
+      }
+      for (int32_t i = loop_e; i < n_l; ++i) {
+        if (!vk_run_layer(sl, i, 1, pos_up, *pos_buf_up, ple_up_buf, ple_up_stride_f32,
+                          in_batch, batch_ops, err)) {
+          return false;
+        }
+      }
+    }
+
+    if (is_last_chunk) {
+      out.last_hidden.resize(static_cast<size_t>(h));
+      if (m_up == 1) {
+        if (!vk_ensure_batch(in_batch, batch_ops, 1u, err)) return false;
+        if (!vulkan_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &final_norm_.vk_buf,
+                                          sl.sc.norm.vk_buf, 1u, static_cast<uint32_t>(h),
+                                          RmsNormMode::ScaledBF16, arch_.rms_norm_eps, err)) {
+          return false;
+        }
+        if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
+        return vulkan_rt_->download(out.last_hidden.data(), sl.sc.norm.vk_buf,
+                                    static_cast<size_t>(h) * sizeof(float), 0u, err);
+      }
+      if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
+      std::vector<float> tmp_last(static_cast<size_t>(h));
+      if (!vulkan_rt_->download(tmp_last.data(), sl.sc.h.vk_buf,
+                                static_cast<size_t>(h) * sizeof(float),
+                                static_cast<uint64_t>((m_up - 1) * h) * sizeof(float), err)) {
+        return false;
+      }
+      detail::rmsnorm_f32_host(tmp_last.data(), final_norm_host_.data(), out.last_hidden.data(), 1,
+                               h, arch_.rms_norm_eps);
+      return true;
+    }
+
+    if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
+    return true;
+  }
+#endif
+
+  // Tiled lm_head (8,192 rows/tile) directly reading host-mmap'd embed_tokens.
+  bool compute_tiled_lm_head(
+      const float* hidden_f32,
+      std::vector<float>& out_logits,
+      int32_t& out_argmax,
+      std::string& err) {
+    const int32_t h = arch_.hidden_size;
+    const uint32_t vocab = arch_.vocab_size;
+    const float cap = arch_.final_logit_softcapping;
+    const int32_t tile_rows = opts_.lm_head_tile_rows;
+    out_logits.resize(vocab);
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (active_backend_ == Gemma4BackendKind::Metal &&
+        embed_tokens_tv_->dtype == Gemma4TensorDtype::BF16) {
+      std::lock_guard<std::mutex> lm_lk(metal_lm_mu_);
+      std::memcpy(metal_lm_hidden_.f32_mut(), hidden_f32, static_cast<size_t>(h) * sizeof(float));
+      for (uint32_t v0 = 0u; v0 < vocab; v0 += static_cast<uint32_t>(tile_rows)) {
+        const uint32_t cur_rows = std::min<uint32_t>(static_cast<uint32_t>(tile_rows), vocab - v0);
+        const size_t src_off = static_cast<size_t>(v0) * static_cast<size_t>(h) * sizeof(uint16_t);
+        const size_t cur_bytes = static_cast<size_t>(cur_rows) * static_cast<size_t>(h) * sizeof(uint16_t);
+        std::memcpy(scratch_lm_tile_.u8_mut(), embed_tokens_tv_->data + src_off, cur_bytes);
+
+        catalyst_metal::MetalBurstBuilder bb(*metal_dev_);
+        if (!bb.begin(err)) return false;
+        if (!bb.push_args(*mk_.matmul_bf16, cur_rows, 1u, 1u, 128u, 1u, 1u, true, err,
+                          metal_lm_hidden_.dev_ptr(), scratch_lm_tile_.dev_ptr(),
+                          scratch_lm_logits_tile_.dev_ptr(), 1, static_cast<int32_t>(cur_rows), h)) {
+          return false;
+        }
+        if (cap > 0.0f) {
+          const uint32_t sc_gx = (cur_rows + 255u) / 256u;
+          if (!bb.push_args(*mk_.softcap, sc_gx, 1u, 1u, 256u, 1u, 1u, true, err,
+                            scratch_lm_logits_tile_.dev_ptr(), static_cast<uint64_t>(cur_rows), cap)) {
+            return false;
+          }
+        }
+        if (!bb.submit_and_wait(err)) return false;
+        std::memcpy(out_logits.data() + v0, scratch_lm_logits_tile_.f32(), cur_rows * sizeof(float));
+      }
+      out_argmax = 0;
+      float best_v = out_logits[0];
+      for (uint32_t v = 1u; v < vocab; ++v) {
+        if (out_logits[v] > best_v) {
+          best_v = out_logits[v];
+          out_argmax = static_cast<int32_t>(v);
+        }
+      }
+      return true;
+    }
+#endif
+
+    // CPU tiled lm_head directly reading host-mmap'd embed_tokens.
+    std::vector<float> row_buf(static_cast<size_t>(h));
+    for (uint32_t v0 = 0u; v0 < vocab; v0 += static_cast<uint32_t>(tile_rows)) {
+      const uint32_t cur_rows = std::min<uint32_t>(static_cast<uint32_t>(tile_rows), vocab - v0);
+      if (embed_tokens_tv_->dtype == Gemma4TensorDtype::BF16) {
+        const auto* base_bf = reinterpret_cast<const uint16_t*>(embed_tokens_tv_->data) +
+                              static_cast<size_t>(v0) * static_cast<size_t>(h);
+        detail::parallel_for_rows(static_cast<int32_t>(cur_rows), opts_.cpu_threads,
+                                  [&](int32_t r0, int32_t r1) {
+          for (int32_t r = r0; r < r1; ++r) {
+            const uint16_t* wr = base_bf + static_cast<size_t>(r) * static_cast<size_t>(h);
+            float acc = 0.0f;
+            for (int32_t d = 0; d < h; ++d) {
+              acc += hidden_f32[d] * quant::bf16_to_f32(wr[d]);
+            }
+            if (cap > 0.0f) acc = cap * std::tanh(acc / cap);
+            out_logits[v0 + static_cast<uint32_t>(r)] = acc;
+          }
+        });
+      } else {
+        for (uint32_t r = 0u; r < cur_rows; ++r) {
+          const uint32_t vid = v0 + r;
+          if (!embed_tokens_tv_->gather_rows_f32(
+                  &vid, 1u, static_cast<size_t>(h), 1.0f, row_buf.data(), err)) {
+            return false;
+          }
+          float acc = 0.0f;
+          for (int32_t d = 0; d < h; ++d) acc += hidden_f32[d] * row_buf[static_cast<size_t>(d)];
+          if (cap > 0.0f) acc = cap * std::tanh(acc / cap);
+          out_logits[vid] = acc;
+        }
+      }
+    }
+
+    out_argmax = 0;
+    float best_v = out_logits[0];
+    for (uint32_t v = 1u; v < vocab; ++v) {
+      if (out_logits[v] > best_v) {
+        best_v = out_logits[v];
+        out_argmax = static_cast<int32_t>(v);
+      }
+    }
+    return true;
+  }
+
+  bool initialized_ = false;
+  const Gemma4ModelArchive* archive_ = nullptr;
+  Gemma4ArchConfig arch_{};
+  Gemma4EngineOptions opts_{};
+  Gemma4BackendKind active_backend_ = Gemma4BackendKind::Cpu;
+  Gemma4VramUsage vram_{};
+
+  const Gemma4TensorView* embed_tokens_tv_ = nullptr;
+  const Gemma4TensorView* embed_ple_tv_ = nullptr;
+
+  Buffer final_norm_;
+  Buffer ple_model_proj_;
+  Buffer ple_proj_norm_;
+  Buffer upper_loop_g_res_;
+  int32_t upper_loop_g_res_len_ = 0;
+
+  bool has_choice_lm_ = false;
+  std::vector<float> choice_e_letters_;
+  float choice_tau_ = 1.0f;
+
+  std::vector<LayerWeights> layers_;
+  Buffer rope_slide_buf_;
+  Buffer rope_full_buf_;
+
+  std::vector<int32_t> sliding_producers_;
+  std::vector<int32_t> full_producers_;
+  std::vector<int32_t> layer_to_kv_idx_;
+  tq_kv::KvPageSoaLayout slide_page_layout_{};
+  tq_kv::KvPageSoaLayout full_page_layout_{};
+  std::deque<SlotState> slots_;
+
+  Buffer scratch_lm_tile_;
+  Buffer scratch_lm_logits_tile_;
+  Buffer metal_lm_hidden_;
+  mutable std::mutex metal_lm_mu_;
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  std::unique_ptr<catalyst_metal::MetalDevice> metal_dev_;
+  std::unique_ptr<catalyst_metal::MetalModule> metal_mod_;
+  std::vector<catalyst_metal::MetalUmaAlloc> metal_allocs_;
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  kps::keel::gemma4_vulkan::Gemma4VulkanRuntime* vulkan_rt_ = nullptr;
+  std::unique_ptr<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime> owned_vulkan_rt_;
+  std::vector<kps::keel::gemma4_vulkan::VulkanBuffer> vk_allocs_;
+  mutable std::mutex vulkan_exec_mu_;
+  Buffer scratch_zero_;
+  std::vector<uint16_t> final_norm_host_;
+  std::vector<float> upper_loop_g_res_host_;
+#endif
+};
+
+}  // namespace kps::keel::gemma4

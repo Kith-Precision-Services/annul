@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Q8_0 (34B/block: fp16 scale + 32x int8)
+// matrix-vector / small-batch GEMV with optional F32 residual/bias add.
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WeightsQ8 {
+    uint w_words[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputAct {
+    float x_data[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float bias_data[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;       // N (output features)
+    uint cols;       // K (input features, multiple of 32)
+    uint batch;      // M (batch rows)
+    uint has_bias;   // 1 if bias_data valid
+    uint out_stride; // stride between batch rows in y_data (usually rows)
+} pc;
+
+shared float s_acc[256];
+
+uint read_u8(uint byte_idx) {
+    uint word = w_words[byte_idx >> 2u];
+    return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u16(uint byte_idx) {
+    uint lo = read_u8(byte_idx);
+    uint hi = read_u8(byte_idx + 1u);
+    return lo | (hi << 8u);
+}
+
+float fp16_to_f32(uint h) {
+    return unpackHalf2x16(h).x;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (row >= pc.rows || m >= pc.batch) {
+        return;
+    }
+
+    uint blocks_per_row = pc.cols >> 5u;
+    uint row_byte_base = row * blocks_per_row * 34u;
+    uint x_base = m * pc.cols;
+
+    float sum = 0.0;
+    for (uint b = tid; b < blocks_per_row; b += 256u) {
+        uint blk_byte = row_byte_base + b * 34u;
+        float d = fp16_to_f32(read_u16(blk_byte));
+        uint q_byte = blk_byte + 2u;
+        uint k_base = x_base + (b << 5u);
+
+        float blk_dot = 0.0;
+        // 8 uint32 words = 32 int8 weights
+        for (uint w = 0u; w < 8u; ++w) {
+            uint b0 = read_u8(q_byte + w * 4u + 0u);
+            uint b1 = read_u8(q_byte + w * 4u + 1u);
+            uint b2 = read_u8(q_byte + w * 4u + 2u);
+            uint b3 = read_u8(q_byte + w * 4u + 3u);
+            int i0 = (int(b0) << 24) >> 24;
+            int i1 = (int(b1) << 24) >> 24;
+            int i2 = (int(b2) << 24) >> 24;
+            int i3 = (int(b3) << 24) >> 24;
+            uint k = k_base + w * 4u;
+            blk_dot += float(i0) * x_data[k + 0u];
+            blk_dot += float(i1) * x_data[k + 1u];
+            blk_dot += float(i2) * x_data[k + 2u];
+            blk_dot += float(i3) * x_data[k + 3u];
+        }
+        sum += d * blk_dot;
+    }
+
+    s_acc[tid] = sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_acc[tid] += s_acc[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float val = s_acc[0];
+        if (pc.has_bias != 0u) {
+            val += bias_data[row];
+        }
+        y_data[m * pc.out_stride + row] = val;
+    }
+}

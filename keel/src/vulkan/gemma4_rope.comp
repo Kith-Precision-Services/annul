@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Gemma-4 RoPE.
+// mode == 0: Default full-rotation RoPE (sliding_attention: head_dim=256, theta=10000)
+// mode == 1: Proportional partial RoPE (full_attention: head_dim=512, rotary_dim=128, theta=1e6)
+// mode == 2: 2D axial H-H-W-W vision RoPE (head_dim=64, spatial_dim=32, theta=100)
+
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer QKVec {
+    float qk_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer PosBuf {
+    int pos_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint num_tokens;
+    uint num_heads;
+    uint head_dim;
+    uint rotary_dim; // full head_dim for default; 128 for proportional; 32 for 2D axial
+    uint mode;       // 0=default, 1=proportional, 2=2d_axial_vision
+    float theta;
+} pc;
+
+void main() {
+    uint pair_idx = gl_GlobalInvocationID.x;
+    uint head = gl_WorkGroupID.y;
+    uint tok = gl_WorkGroupID.z;
+
+    if (tok >= pc.num_tokens || head >= pc.num_heads) return;
+
+    uint base = (tok * pc.num_heads + head) * pc.head_dim;
+
+    if (pc.mode == 2u) {
+        // 2D axial W-W-H-H: pos_data[2*tok + 0] = pos_x, pos_data[2*tok + 1] = pos_y.
+        // First half [0..spatial_dim-1] rotates by max(0, pos_x);
+        // second half [spatial_dim..2*spatial_dim-1] rotates by max(0, pos_y).
+        uint half_spatial = pc.rotary_dim >> 1u; // 16 for head_dim=64, spatial_dim=32
+        if (pair_idx >= pc.rotary_dim) return;
+        bool is_y = (pair_idx >= half_spatial);
+        uint local_pair = is_y ? (pair_idx - half_spatial) : pair_idx;
+        int raw_coord = is_y ? pos_data[tok * 2u + 1u] : pos_data[tok * 2u + 0u];
+        int coord = max(raw_coord, 0);
+        float freq = 1.0 / pow(pc.theta, float(2u * local_pair) / float(pc.rotary_dim));
+        float angle = float(coord) * freq;
+        float c = cos(angle);
+        float s = sin(angle);
+        uint seg_base = base + (is_y ? pc.rotary_dim : 0u);
+        uint i0 = seg_base + local_pair;
+        uint i1 = seg_base + half_spatial + local_pair;
+        float x0 = qk_data[i0];
+        float x1 = qk_data[i1];
+        qk_data[i0] = x0 * c - x1 * s;
+        qk_data[i1] = x0 * s + x1 * c;
+        return;
+    }
+
+    uint half_rot = pc.rotary_dim >> 1u;
+    if (pair_idx >= half_rot) return;
+
+    // Proportional RoPE divides exponent by head_dim (512), whereas default divides by rotary_dim (256)
+    float denom = (pc.mode == 1u) ? float(pc.head_dim) : float(pc.rotary_dim);
+    float freq = 1.0 / pow(pc.theta, float(2u * pair_idx) / denom);
+    float angle = float(pos_data[tok]) * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    uint half_hd = pc.head_dim >> 1u;
+    uint i0 = base + pair_idx;
+    uint i1 = base + half_hd + pair_idx;
+    float x0 = qk_data[i0];
+    float x1 = qk_data[i1];
+    qk_data[i0] = x0 * c - x1 * s;
+    qk_data[i1] = x0 * s + x1 * c;
+}

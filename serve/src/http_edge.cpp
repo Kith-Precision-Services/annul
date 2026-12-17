@@ -844,6 +844,7 @@ bool HttpEdge::start(std::string* err) {
     control_->props_ = props_;
     control_->interweave_ = interweave_;
     control_->model_utility_ = model_utility_;
+    control_->health_ = health_;
     control_->health_note_ = health_note_;
     std::string control_error;
     if (!control_->start(&control_error)) {
@@ -1147,17 +1148,23 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     return;
   }
 
-  if (req.target == "/v1/chat/completions" || req.target == "/completion") {
-    const bool completion = req.target == "/completion";
-    const auto& handler = completion ? completion_request_ : chat_request_;
+  if (req.target == "/v1/chat/completions" || req.target == "/completion" ||
+      req.target == "/v1/decide" || req.target == "/v1/advise") {
+    const bool is_completion = (req.target == "/completion");
+    const bool is_decide = (req.target == "/v1/decide");
+    const bool is_advise = (req.target == "/v1/advise");
+    const auto& handler = is_completion ? completion_request_
+                        : is_decide     ? decide_request_
+                        : is_advise     ? advise_request_
+                                        : chat_request_;
+    const bool has_compat_chat = (!is_completion && !is_decide && !is_advise && static_cast<bool>(chat_));
     if (req.method != "POST") {
       reply(405, req.method + " is not allowed on " + req.target + "; POST is the only method "
                               "this edge implements for it");
       return;
     }
-    if (!handler && (completion || !chat_)) {
-      reply(503, "no chat handler is wired into this KPS Serve edge: set_chat_handler() has not "
-                 "been called, so /v1/chat/completions cannot be served");
+    if (!handler && !has_compat_chat) {
+      reply(503, "no handler is wired into this KPS Serve edge for " + req.target);
       return;
     }
     http_edge_chat_admitted(req.body_view().size());
@@ -1285,6 +1292,18 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
                               "implements for it (HEAD is not implemented)");
       return;
     }
+    if (health_) {
+      try {
+        const std::string custom = health_();
+        if (!custom.empty()) {
+          send_reply(200, custom);
+          return;
+        }
+      } catch (const std::exception&) {
+        reply(503, "health handler unavailable");
+        return;
+      }
+    }
     std::string body = "{\"service\":\"kps_serve\",\"status\":\"listening\",\"port\":" +
                        std::to_string(bound_port_);
     if (!health_note_.empty()) {
@@ -1297,7 +1316,7 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
   }
 
   reply(404, "unknown route \"" + req.target +
-                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /tokenize, POST /apply-template, GET /health, and GET "
+                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/decide, POST /v1/advise, POST /tokenize, POST /apply-template, GET /health, and GET "
                  "/v1/annul/interweave, GET /slots, GET /props and GET /v1/models");
 }
 
