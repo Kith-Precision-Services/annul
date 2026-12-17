@@ -995,6 +995,34 @@ void test_ink_prompt_reuse() {
   assert(next.http_status == 200 && next.body.find(target) != std::string::npos);
   assert(next.body.find("\"reuse_proposed\":0") != std::string::npos);
   server.stop();
+
+  // Direct InkwellPromptIndex unit check: unique 6-gram cold start, cursor continuation
+  // through repeated 8-grams, and local-window 4-gram re-sync after an in-place edit.
+  {
+    InkwellPromptIndex idx;
+    // Prompt has unique prefix [10..15], repeated 8-gram [20..27] twice, then edit point 99, then [40..57].
+    std::vector<int32_t> prompt = {10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 99,
+                                   40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+                                   20, 21, 22, 23, 24, 25, 26, 27, 80, 81, 82, 83};
+    idx.reset(prompt);
+    std::vector<int32_t> hist = prompt;
+    // Cold start: unique 6-gram [10..15] locks on at generated=6 (proposing 20,21,22).
+    hist.insert(hist.end(), {10, 11, 12, 13, 14, 15});
+    kps::keel::solospec::VellumTreePlan plan{};
+    int p1 = idx.propose(prompt, hist, 64, plan);
+    assert(p1 == 3 && plan.token_ids[1] == 20 && plan.token_ids[3] == 22);
+    // Accept all 3 + bonus token 23 -> cursor continues straight through the repeated 8-gram!
+    hist.insert(hist.end(), {20, 21, 22, 23});
+    idx.settle(3, 3, static_cast<int>(hist.size() - prompt.size()));
+    int p2 = idx.propose(prompt, hist, 64, plan);
+    assert(p2 == 15 && plan.token_ids[1] == 24 && plan.token_ids[4] == 27 && plan.token_ids[5] == 99);
+    // Partial accept of 4 (24..27 match, edit 99 -> 777), then 4 matching tokens [40..43] re-sync locally with width >= 8!
+    hist.insert(hist.end(), {24, 25, 26, 27, 777});
+    idx.settle(4, 15, static_cast<int>(hist.size() - prompt.size()));
+    hist.insert(hist.end(), {40, 41, 42, 43});
+    int p3 = idx.propose(prompt, hist, 64, plan);
+    assert(p3 == 7 && plan.token_ids[1] == 44 && plan.token_ids[7] == 50);
+  }
 }
 
 void test_solospec_tree_carry_and_tool_grammar() {

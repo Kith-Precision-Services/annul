@@ -16914,7 +16914,7 @@ class VellumHipEngine final : public VellumHipBackend {
     // Match the ordinary decoder's Q8 reduction order on short verifier
     // trees. Keep learned draft, prompt reuse and mixed frames unchanged.
 #if defined(ANNUL_HAS_CATALYST_AQL)
-    const bool ink_b4_vec = !arch_.is_looped && ss_tree && !prompt_verify &&
+    const bool ink_b4_vec = !arch_.is_looped && ss_tree &&
                             frame.decode_owners == 1 && M_pf == 0 && M_dec >= 2 && M_dec <= 4;
     const bool ink_ss_lds_vec =
         !arch_.is_looped && (ink_b4_vec || (ss_draft && frame.decode_owners == 1 && M_pf == 0 && M_dec >= 2 && M_dec <= 4)) &&
