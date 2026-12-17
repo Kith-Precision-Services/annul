@@ -608,6 +608,12 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "500") == 10000U);
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "99999999") == 3600000U);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(0) == 2048);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(8191, 4, 1024, 32) == 32);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(8192, 4, 1024, 32) == 64);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 4, 512, 32) == 128);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 4, 511, 32) == 64);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 4, 255, 32) == 32);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 8, 1024, 32) == 32);
   static_assert(kps::keel::inkwell_group_rows(7168, 2, 2048) == 2048);
   static_assert(kps::keel::inkwell_group_rows(7168, 4, 2048) == 1792);
   static_assert(kps::keel::inkwell_group_rows(7168, 2, 1024) == 1024);

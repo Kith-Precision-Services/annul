@@ -11325,6 +11325,15 @@ class VellumHipEngine final : public VellumHipBackend {
     return kInkwellSubframeMaxRows;
   }
 
+  // Trade unused row capacity for more independent prefix partitions.
+  // The three-bit graph tag can encode exponents up to log2(128).
+  static constexpr int32_t inkwell_draft_partitions(
+      int32_t length, int32_t rows, size_t row_partitions, int32_t normal) noexcept {
+    if (rows != 4 || length < 8192) return normal;
+    if (length >= 16384 && row_partitions >= 4 * 128) return 128;
+    return row_partitions >= 4 * 64 ? 64 : normal;
+  }
+
   static constexpr int32_t inkwell_lease_rows(const VellumArchConfig& a,
                                                const VellumHipInitOptions& opts) noexcept {
     if (!a.is_looped && a.hidden == 4608 && a.n_q_heads == 48 &&
@@ -16658,7 +16667,16 @@ class VellumHipEngine final : public VellumHipBackend {
       return p2;
     };
     const int32_t dec_swa_splits = dec_spans.empty() ? 1 : select_dec_splits(true);
-    const int32_t dec_glob_splits = dec_spans.empty() ? 1 : select_dec_splits(false);
+    int32_t dec_glob_splits = dec_spans.empty() ? 1 : select_dec_splits(false);
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    if (ss_draft && !arch_.is_looped && arch_.hidden == 4608 && H == 48 && KV == 8 &&
+        hd == 128 && frame.decode_owners == 1 && M_pf == 0 &&
+        opts_.global_kv_quant == tq_kv::VellumKvQuantMode::TQ4) {
+      const size_t capacity = std::min({dev_scratch_.split_m.bytes, dev_scratch_.split_l.bytes,
+                                        dev_scratch_.split_o.bytes / 128}) / (sizeof(float) * 48);
+      dec_glob_splits = inkwell_draft_partitions(max_dec_pos + 1, M_dec, capacity, dec_glob_splits);
+    }
+#endif
     const bool dec_swa_wmma =
         (!dec_spans.empty() && M_dec >= 3 && max_dec_rows >= 2 && max_dec_rows <= 4 &&
          std::min(arch_.swa_window, max_dec_pos + 1) >= dec_swa_splits * 48);
