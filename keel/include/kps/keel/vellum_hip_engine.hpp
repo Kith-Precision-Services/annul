@@ -20427,6 +20427,10 @@ class VellumHipEngine final : public VellumHipBackend {
               const uint32_t wmma_gx = static_cast<uint32_t>(KV * ((gqa_ratio == 6) ? 2 : 1));
               const bool bidir_abs =
                   (dev_solospec_.config.bidir_rel_bias_mode == solospec::BidirRelBiasMode::AbsDist);
+              static const bool kPrimeDraftFar = []() {
+                const char* env = std::getenv("ANNUL_SOLOSPEC_PRIME_DRAFT_ATTN");
+                return !env || env[0] != '0';
+              }();
               (void)active_burst_->emit(
                   ki, wmma_gx, static_cast<uint32_t>(dec_spans.size()), static_cast<uint32_t>(n_splits),
                   64u, 1u, 1u,
@@ -20439,7 +20443,7 @@ class VellumHipEngine final : public VellumHipBackend {
                   static_cast<float*>(dev_scratch_.split_l.dev_ptr),
                   static_cast<float*>(dev_scratch_.split_o.dev_ptr),
                   H, KV, opts_.kv_page_tokens, arch_.swa_window, int32_t{0}, n_splits,
-                  arch_.d_rel, arch_.rel_extent, false, bidir_abs);
+                  arch_.d_rel, arch_.rel_extent, false, bidir_abs, kPrimeDraftFar);
             } else if (ss_prompt_chain_wmma_tq) {
               const auto* ki = use_global_tq4_attn
                   ? k_.flash_attn_prompt_chain_wmma_gqa6_tq4

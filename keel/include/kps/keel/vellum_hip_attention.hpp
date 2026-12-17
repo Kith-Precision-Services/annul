@@ -1735,7 +1735,8 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
     bool clamp_far_rel_bias,
     const uint16_t* __restrict__ scale_k = nullptr,
     const uint16_t* __restrict__ scale_v = nullptr,
-    bool bidir_abs_rel = false) {
+    bool bidir_abs_rel = false,
+    bool prime_far_attn = false) {
   const int32_t q_grp = static_cast<int32_t>(blockIdx.x);
   const int32_t gqa_sub = (n_q_heads > n_kv_heads * 3) ? (n_q_heads / (n_kv_heads * 3)) : 1;
   const int32_t kv_h = (gqa_sub == 1) ? q_grp : (q_grp / gqa_sub);
@@ -1963,8 +1964,20 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
     }
   };
 
+  const bool use_prime_far = (kBidirBlock && prime_far_attn && is_global && pos0 >= 4096);
+  const int32_t prime_stride = (kv_h & 1) ? 7 : 5;
+  const int32_t prime_phase = (kv_h & 1) ? ((kv_h >> 1) * 2) : (kv_h >> 1);
+  const float prime_log2_w = (kv_h & 1) ? 2.807354924889012f : 2.321928094887362f;
+
   for (int32_t kb = chunk_start; kb < chunk_end; kb += 16) {
     const int32_t kn = (chunk_end - kb < 16) ? (chunk_end - kb) : 16;
+    float far_log2_w = 0.0f;
+    if constexpr (kBidirBlock) {
+      if (use_prime_far && kb >= 256 && (kb + 16) <= (pos0 - 2048)) {
+        if ((((kb >> 4) + prime_phase) % prime_stride) != 0) continue;
+        far_log2_w = prime_log2_w;
+      }
+    }
     uint32_t off0 = 0xffffffffu, off1 = 0xffffffffu, off2 = 0xffffffffu, off3 = 0xffffffffu;
     resolve_quad(kb, kn, off0, off1, off2, off3);
     {
@@ -2023,7 +2036,7 @@ __device__ __forceinline__ void decode_wmma_gqa3_impl(
       float s_val = -INFINITY;
       if (far_unmasked_global) {
         valid = true;
-        s_val = (c_frag[i] + sSP[r_local].s[col]) * scale_log2e;
+        s_val = fmaf(c_frag[i] + sSP[r_local].s[col], scale_log2e, far_log2_w);
       } else {
         const int32_t r = r_local / 3;
         const int32_t g = r_local - r * 3;
@@ -2273,12 +2286,13 @@ __global__ void __launch_bounds__(64, 5) k_flash_attn_solospec_draft_wmma_gqa3_t
     int32_t d_rel,
     int32_t rel_extent,
     bool clamp_far_rel_bias,
-    bool bidir_abs_rel) {
+    bool bidir_abs_rel,
+    bool prime_far_attn = false) {
   decode_wmma_gqa3_impl<kKvBits, true>(
       rows, spans, n_spans, q_in, page_table, max_pages_per_slot, pool_k, pool_v,
       rel_bias_preproj, r_clipped, rel_bias_w, part_m, part_l, part_o, n_q_heads, n_kv_heads,
       page_tokens, swa_window, swa_ring_tokens, num_splits, d_rel, rel_extent, clamp_far_rel_bias,
-      scale_k, scale_v, bidir_abs_rel);
+      scale_k, scale_v, bidir_abs_rel, prime_far_attn);
 }
 
 // 6-wave (192-thread) GQA-6 FP16 WMMA Split-KV kernel for linear causal prompt-reuse chains
