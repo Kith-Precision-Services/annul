@@ -15,6 +15,7 @@
 
 #include "kps/keel/turboquant_kv.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -34,10 +35,30 @@ inline constexpr size_t kVellumSconvTraceSlots =
     static_cast<size_t>(kVellumMaxDecodeRowsPerOwner) + 1u;
 inline constexpr int32_t kVellumMaxSoloSpecBlock = 16;
 inline constexpr int32_t kVellumMaxSoloSpecCarryK = 8;
+
+// Optional draft fusion must leave room for the OS, arena slab rounding
+// and worker scratch. Missing memory information cannot authorize a copy.
+[[nodiscard]] constexpr bool solospec_merge_fits(uint64_t available, uint64_t slab,
+                                                 uint64_t output, uint64_t workers) noexcept {
+  constexpr uint64_t reserve = 2ull << 30;
+  if (!slab || available <= reserve) return false;
+  available -= reserve;
+  if (slab >= available) return false;
+  available -= slab;
+  return workers < available && output <= available - workers;
+}
 inline constexpr int32_t kVellumMaxSoloSpecTopK = 20;
 inline constexpr int32_t kVellumPrefillAlign = 128;
 inline constexpr int32_t kVellumMaxPurePrefillRows = 8192;
 inline constexpr int32_t kVellumMaxMixedPrefillRows = 2048;
+// Share the projection budget, never the owners' resident SWA histories.
+[[nodiscard]] constexpr int32_t inkwell_group_rows(int32_t capacity, int32_t owners,
+                                                   int32_t guard) noexcept {
+  if (owners < 2 || owners > 4 || capacity < owners * kVellumPrefillAlign || guard <= 0)
+    return 0;
+  return std::min({kVellumMaxMixedPrefillRows, guard, capacity / owners}) /
+         kVellumPrefillAlign * kVellumPrefillAlign;
+}
 inline constexpr int32_t kVellumMaxDSparkDraft = 7;
 inline constexpr int32_t kVellumDSparkBlockSize = 8;
 inline constexpr int32_t kVellumDSparkTapCount = 4;
@@ -275,6 +296,7 @@ struct VellumHipInitOptions {
   tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
   VellumLoomAttentionPaths loom_paths{};
   std::string catalyst_hsaco_path{};
+  int32_t ink_prefill_rows = 0;
 };
 
 struct VellumHipDeviceInfo {
@@ -313,6 +335,17 @@ struct VellumDecodeSpan {
   std::array<int8_t, kVellumMaxDecodeRowsPerOwner> tree_parent{};
   std::array<int32_t, kVellumMaxDecodeRowsPerOwner> tree_pos{};
   std::array<uint32_t, kVellumMaxDecodeRowsPerOwner> tree_ancestry{};
+  bool prompt_reuse = false;
+
+  [[nodiscard]] constexpr bool linear_prompt_chain() const noexcept {
+    if (!prompt_reuse || !is_tree || !speculative_verify || n_rows < 1 ||
+        n_rows > kVellumMaxDecodeRowsPerOwner) return false;
+    for (int32_t i = 0; i < n_rows; ++i) {
+      if (tree_parent[i] != i - 1 || int64_t(tree_pos[i]) != int64_t(first_pos) + i ||
+          tree_ancestry[i] != (1u << (i + 1)) - 1u) return false;
+    }
+    return true;
+  }
 };
 
 // One 128-aligned prefill owner span inside a mixed GPU frame.
@@ -365,7 +398,7 @@ struct VellumMixedFrame {
     if (decode_owners == 0 && prefill_owners == 0) return false;
 
     uint64_t used_slot_mask = 0;
-    int32_t uniform_decode_rows = 0;
+    bool any_proposal = false;
     for (int32_t i = 0; i < decode_owners; ++i) {
       const auto& d = decode[static_cast<size_t>(i)];
       if (d.slot < 0 || d.slot >= max_slots) return false;
@@ -376,12 +409,16 @@ struct VellumMixedFrame {
         return false;
       }
       if (d.tokens.size() != static_cast<size_t>(d.n_rows)) return false;
-      if (i == 0) {
-        uniform_decode_rows = d.n_rows;
-      } else if (d.n_rows != uniform_decode_rows) {
+      if (d.prompt_reuse != decode[0].prompt_reuse) return false;
+      if (d.prompt_reuse) {
+        if (decode_owners > 4 || !d.linear_prompt_chain() ||
+            (decode_owners > 1 && prefill_owners != 0)) return false;
+        any_proposal |= d.n_rows > 1;
+      } else if (d.n_rows != decode[0].n_rows) {
         return false;
       }
     }
+    if (decode_owners && decode[0].prompt_reuse && !any_proposal) return false;
 
     const bool pure_prefill = (decode_owners == 0);
     int32_t prefill_total = 0;
@@ -581,6 +618,8 @@ class VellumHipBackend {
   virtual void shutdown() noexcept = 0;
 
   [[nodiscard]] virtual const VellumArchConfig& arch() const noexcept = 0;
+  // Temporary capacity is never rollback history or a mixed-frame allowance.
+  [[nodiscard]] virtual int32_t solo_prefill_workspace_rows() const noexcept { return 0; }
   [[nodiscard]] virtual const VellumDSparkConfig& dspark_arch() const noexcept = 0;
   [[nodiscard]] virtual const VellumHipDeviceInfo& device_info() const noexcept = 0;
   [[nodiscard]] virtual bool dspark_ready() const noexcept = 0;
@@ -614,6 +653,7 @@ class VellumHipBackend {
     return false;
   }
   virtual bool rollback_slot(int32_t slot, int32_t target_seq_len, std::string& err) = 0;
+  virtual bool has_sealed_window(int32_t, int32_t) const noexcept { return false; }
   virtual bool save_seal_checkpoint(int32_t slot, int32_t seq_len, std::string& err) {
     (void)slot;
     (void)seq_len;

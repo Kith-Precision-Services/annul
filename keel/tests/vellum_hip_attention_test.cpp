@@ -168,6 +168,39 @@ void fill_global_kv(VellumPagedKvManager& kv, int32_t slot, int32_t glob_visit,
   }
 }
 
+void test_visible_split_edges() {
+  SoloSpecAttnRowDesc row{};
+  row.block_len = 4;
+  row.block_base_pos = row.logical_pos = 32905;
+  row.ancestry_mask = 1;
+  if (visible_split_edge(row, 0, 15, 32, 64) != 15424)
+    throw std::runtime_error("masked siblings moved a global page boundary");
+  for (int base : {0, 37, 63, 1024, 32905, 65533}) {
+    for (unsigned mask : {1u, 3u, 5u, 9u, 11u, 13u, 15u}) {
+      row.block_base_pos = base;
+      row.ancestry_mask = mask;
+      row.logical_pos = base + __builtin_popcount(mask) - 1;
+      for (int start : {0, std::max(0, row.logical_pos - 1023)}) {
+        for (int parts : {1, 8, 32}) {
+          int last = start;
+          for (int i = 0; i <= parts; ++i) {
+            int edge = visible_split_edge(row, start, i, parts, 64);
+            if (edge < last || edge > base + 4) throw std::runtime_error("bad physical split");
+            last = edge;
+            int logical = std::min(edge, base);
+            for (int j = 0; j < edge - base; ++j) logical += (mask >> j) & 1u;
+            const int len = row.logical_pos + 1 - start;
+            int want = start + len * i / parts;
+            if (i && i < parts && len >= 64 * parts)
+              want = std::min((want + 63) & ~63, row.logical_pos + 1);
+            if (logical != want) throw std::runtime_error("visible split differs from decode");
+          }
+        }
+      }
+    }
+  }
+}
+
 void test_swa_ring_wraparound_relpos_sink_gate() {
   TestRng rng{0x1001};
   // Full Inkling-2-Mini head geometry: H=24, KV=8 (3:1 GQA), hd=128, win=1024, ring=1088!
@@ -434,6 +467,7 @@ void test_multi_owner_mixed_prefill_decode_isolation() {
 
 int main() {
   try {
+    test_visible_split_edges();
     test_swa_ring_wraparound_relpos_sink_gate();
     test_global_split_kv_1_4_8_16_and_tau();
     test_multi_owner_mixed_prefill_decode_isolation();

@@ -19,10 +19,78 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <random>
 #include <string>
 #include <type_traits>
 #include <vector>
+
+#if defined(ANNUL_HAS_CATALYST_AQL)
+namespace kps::keel {
+// Compare only committed rows. Physical pages need not match between slots.
+struct InkwellStateComparison {
+  static void compare(VellumHipEngine& e, int pos, int keep) {
+    std::string err;
+    if (!e.synchronize(err)) throw std::runtime_error(err);
+    const auto& kv = e.dev_kv_;
+    const size_t page = e.opts_.kv_page_tokens;
+    const size_t heads = e.arch_.n_kv_heads;
+    const size_t dim = heads * e.arch_.head_dim;
+    if (e.arch_.head_dim != 128 || e.opts_.global_kv_quant != tq_kv::VellumKvQuantMode::TQ4)
+      throw std::runtime_error("expected TQ4/128");
+    int mismatches = 0;
+    for (const auto& v : e.visits_) {
+      auto diff = [&](const char* name, const hip_arena::UmaSlice& s,
+                      size_t a, size_t b, size_t bytes, int row) {
+        if (!s.valid || !s.host_ptr || bytes > s.bytes ||
+            std::max(a, b) > s.bytes - bytes) throw std::runtime_error("invalid state slice");
+        const auto* data = static_cast<const uint8_t*>(s.host_ptr);
+        if (!std::memcmp(data + a, data + b, bytes)) return;
+        size_t first = bytes, count = 0;
+        for (size_t i = 0; i < bytes; ++i) if (data[a+i] != data[b+i]) {
+          first = std::min(first, i);
+          ++count;
+        }
+        std::printf("state pos=%d visit=%d row=%d plane=%s first_byte=%zu changed=%zu/%zu\n",
+                    pos, v.visit_idx, row, name, first, count, bytes);
+        ++mismatches;
+      };
+      auto history = [&](const char* name, const hip_arena::UmaSlice& s, size_t channels) {
+        const size_t bytes = 3 * channels * sizeof(uint16_t);
+        diff(name, s, v.visit_idx * bytes, (e.arch_.n_visits + v.visit_idx) * bytes, bytes, -1);
+      };
+      history("convK", kv.sconv_k_live, dim);
+      history("convV", kv.sconv_v_live, dim);
+      for (int i = 0; i < keep; ++i) {
+        auto row = [&](int slot) {
+          const auto p = v.is_swa
+              ? e.kv_mgr_->swa_physical_page(slot, v.pool_visit_idx, pos+i)
+              : e.kv_mgr_->global_physical_page(slot, v.pool_visit_idx, pos+i);
+          if (p < 0) throw std::runtime_error("unmapped committed row");
+          return size_t(p) * page + (pos+i) % page;
+        };
+        const auto a = row(0), b = row(1);
+        auto plane = [&](const char* name, const hip_arena::UmaSlice& s, size_t bytes) {
+          diff(name, s, a * bytes, b * bytes, bytes, i);
+        };
+        if (v.is_swa) {
+          plane("swaK", kv.swa_pool_k, dim * 2);
+          plane("swaV", kv.swa_pool_v, dim * 2);
+        } else {
+          plane("tqK", kv.glob_pool_k, heads * 64);
+          plane("tqV", kv.glob_pool_v, heads * 64);
+          plane("scaleK", kv.glob_scale_k, heads * 2);
+          plane("scaleV", kv.glob_scale_v, heads * 2);
+        }
+      }
+      history("convAttn", kv.sconv_pa_live, e.arch_.hidden);
+      history("convFFN", kv.sconv_pf_live, e.arch_.hidden);
+    }
+    std::printf("state pos=%d keep=%d mismatches=%d\n", pos, keep, mismatches);
+  }
+};
+}  // namespace kps::keel
+#endif
 
 namespace {
 
@@ -450,6 +518,16 @@ void test_wave7b_abi_and_bf16_parity() {
 }
 
 void test_inkwell_wave10_unified_memory_and_gates() {
+  constexpr uint64_t mib = 1ull << 20;
+  constexpr uint64_t slab = 256 * mib, workers = 64 * mib;
+  constexpr uint64_t draft_bytes = 16ull * 4608 * (3 * 6144 + 2 * 1024 + 768 + 48) / 32 * 34;
+  constexpr uint64_t need = (2ull << 30) + slab + draft_bytes + workers;
+  static_assert(!solospec_merge_fits(0, slab, draft_bytes, workers));
+  static_assert(!solospec_merge_fits(2828236ull * 1024, slab, draft_bytes, workers));
+  static_assert(!solospec_merge_fits(need - 1, slab, draft_bytes, workers));
+  static_assert(solospec_merge_fits(need, slab, draft_bytes, workers));
+  static_assert(!solospec_merge_fits(need, slab, UINT64_MAX, workers));
+  static_assert(!solospec_merge_fits(need, slab, draft_bytes, UINT64_MAX));
   // 1. Elastic 500k/1M global pool + <= 120 GiB UMA arena budget.
   {
     hip_arena::PagedKvConfig pcfg{};
@@ -530,6 +608,51 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "500") == 10000U);
   assert(VellumHipEngine::select_catalyst_wait_timeout_ms(false, 1048576, "99999999") == 3600000U);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(0) == 2048);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(8191, 4, 1024, 32) == 32);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(8192, 4, 1024, 32) == 64);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 4, 512, 32) == 128);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 4, 511, 32) == 64);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 4, 255, 32) == 32);
+  static_assert(VellumHipEngine::inkwell_draft_partitions(32903, 8, 1024, 32) == 32);
+  static_assert(kps::keel::inkwell_group_rows(7168, 2, 2048) == 2048);
+  static_assert(kps::keel::inkwell_group_rows(7168, 4, 2048) == 1792);
+  static_assert(kps::keel::inkwell_group_rows(7168, 2, 1024) == 1024);
+  static_assert(kps::keel::inkwell_group_rows(0, 2, 2048) == 0);
+  {
+    kps::keel::VellumArchConfig a{};
+    a.is_looped = false;
+    a.hidden = 4608;
+    a.n_q_heads = 48;
+    a.head_dim = 128;
+    a.n_kv_heads = 8;
+    a.swa_window = 1024;
+    a.swa_ring = 3072;
+    kps::keel::VellumHipInitOptions opts{};
+    opts.max_slots = 4;
+    opts.kv_page_tokens = 64;
+    for (int rows : {6144, 7168, 8192}) {
+      opts.ink_prefill_rows = rows;
+      assert(VellumHipEngine::inkwell_lease_rows(a, opts) == rows);
+    }
+    for (int rows : {4096, 6145, 8193, 9216}) {
+      opts.ink_prefill_rows = rows;
+      assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+    }
+    opts.ink_prefill_rows = 7168;
+    opts.max_slots = 5;
+    assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+    opts.max_slots = 4;
+    a.is_looped = true;
+    assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+    a.is_looped = false;
+    a.swa_ring = 2048;
+    assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
+  }
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(32905, 4096) == 4096);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(65536, 8192) == 4096);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(65537, 4096) == 2048);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(262144, 4096) == 512);
+  assert(VellumHipEngine::select_inkwell_subframe_max_rows(524288, 4096) == 256);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(262144) == 512);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(524288) == 256);
 
@@ -546,9 +669,247 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(end == 0 && flr == 0);
 }
 
+#if defined(ANNUL_HAS_CATALYST_AQL)
+// Opt-in on an isolated test seat only. Identical prefixes, identical
+// logical paths, opposite sibling order. Both compact the grandchild;
+// only slot 1 also moves the chosen sibling.
+int check_tree_parity(const char* model, const char* hsaco, const char* ids, int fixed_steps,
+                      const char* schedule) {
+  std::ifstream input(ids);
+  std::vector<int32_t> prefix;
+  int32_t token;
+  while (input >> token) {
+    if (prefix.size() >= 65536u - 132 || token < 0) return 2;
+    prefix.push_back(token);
+  }
+  if (!input.eof() || prefix.empty()) return 2;
+  VellumHipInitOptions opts{};
+  opts.max_slots = 2;
+  opts.max_ctx_per_slot = 65536;
+  opts.total_global_kv_tokens = opts.kv_pool_tokens = 131072;
+  opts.swa_ring_tokens = 2048;
+  opts.ink_prefill_rows = 1024;
+  opts.enable_dspark = false;
+  opts.global_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+  opts.catalyst_hsaco_path = hsaco;
+  VellumHipEngine eng;
+  std::string err;
+  auto check = [&](bool ok) { if (!ok) throw std::runtime_error(err); };
+  check(eng.init(opts, err));
+  check(eng.load_model(model, err));
+  if (eng.arch().is_looped || eng.arch().hidden != 4608) return 2;
+  const int vocab = eng.arch().vocab_size;
+  for (auto id : prefix) if (id >= eng.arch().vocab_unpadded) return 2;
+  for (int s = 0; s < 2; ++s) check(eng.alloc_slot(s, opts.max_ctx_per_slot, s + 1, err));
+  auto run = [&](const VellumMixedFrame& f) {
+    std::vector<float> scores(size_t(f.total_logit_rows()) * vocab);
+    VellumForwardOutput result{scores, false};
+    check(eng.forward_mixed_frame(f, result, err));
+    return scores;
+  };
+  const int n = static_cast<int>(prefix.size());
+  if (fixed_steps) {
+    // Mirror the cacheable chat boundary: prefill to n-1 and seal before
+    // forwarding the last input token. Only slot 1 receives speculative rows.
+    const int limit = eng.arch().vocab_unpadded;
+    auto winner = [&](const auto& scores) {
+      return int(std::max_element(scores.begin(), scores.begin() + limit) - scores.begin());
+    };
+    auto delta = [&](const auto& a, const auto& b) {
+      float diff = 0;
+      for (int j = 0; j < limit; ++j) {
+        if (!std::isfinite(a[j]) || !std::isfinite(b[j])) throw std::runtime_error("nonfinite score");
+        diff = std::max(diff, std::abs(a[j] - b[j]));
+      }
+      return diff;
+    };
+    std::vector<float> initial;
+    for (int s = 0; s < 2; ++s) {
+      VellumMixedFrame f{};
+      f.prefill_owners = 1;
+      for (int p = 0; p < n - 1; p += 1024) {
+        const int m = std::min(1024, n - 1 - p);
+        f.prefill[0] = {s, p, m, std::span<const int32_t>(prefix).subspan(p, m), false};
+        run(f);
+      }
+      check(eng.save_seal_checkpoint(s, n - 1, err));
+      f.prefill[0] = {s, n - 1, 1, std::span<const int32_t>(prefix).last(1), true};
+      auto scores = run(f);
+      if (s && delta(initial, scores) != 0) throw std::runtime_error("prefix control mismatch");
+      initial = std::move(scores);
+    }
+    int32_t pending = winner(initial);
+    bool matches = true;
+    if (schedule) {
+      // Replay observed (width, committed rows) pairs. Force the reference
+      // tokens onto the accepted path so even a flip cannot alter history.
+      std::ifstream plan(schedule);
+      if (!plan) return 2;
+      int step = 0, width = 0, keep = 0;
+      bool saw_accept = false;
+      while (plan >> width) {
+        if (!(plan >> keep) || width < 1 || width > 4 || keep < 1 || keep > width ||
+            step + keep > fixed_steps) return 2;
+        saw_accept |= keep > 1;
+        const int pos = n + step;
+        std::array<int32_t, 4> forced{17, 29, 43, 55};
+        std::array<std::vector<float>, 4> reference;
+        for (int i = 0; i < keep; ++i) {
+          forced[i] = pending;
+          VellumMixedFrame f{};
+          f.decode_owners = 1;
+          f.decode[0] = {0, pos + i, 1, std::span<const int32_t>(forced).subspan(i, 1), false};
+          reference[i] = run(f);
+          pending = winner(reference[i]);
+        }
+        VellumMixedFrame f{};
+        f.decode_owners = 1;
+        auto& d = f.decode[0];
+        d = {1, pos, width, std::span<const int32_t>(forced).first(width), width > 1};
+        VellumSlotCommit c{};
+        if (width > 1) {
+          check(eng.snapshot_slot(1, err));
+          d.is_tree = true;
+          c.slot = 1;
+          c.accepted_tokens = c.commit_trace_idx = c.path_len = keep;
+          c.spec_rows_written = width;
+          for (int i = 0; i < width; ++i) {
+            const int parent = i < keep ? i - 1 : keep - 1;
+            d.tree_parent[i] = static_cast<int8_t>(parent);
+            d.tree_pos[i] = pos + std::min(i, keep);
+            d.tree_ancestry[i] = (1u << i) | ((1u << (parent + 1)) - 1);
+            if (i < keep) c.path_nodes[i] = static_cast<int8_t>(i);
+          }
+        }
+        const auto scores = run(f);
+        for (int i = 0; i < keep; ++i) {
+          auto row = std::span<const float>(scores).subspan(size_t(i) * vocab, vocab);
+          const int expected = winner(reference[i]), got = winner(row);
+          std::printf("step=%d pos=%d path=commit%d target=%d got=%d max_diff=%.9g margin=%.9g\n",
+                      step + i, pos + i, width, expected, got, delta(reference[i], row),
+                      reference[i][expected] - reference[i][got]);
+          matches &= expected == got;
+        }
+        if (width > 1) check(eng.commit_slots_many(std::span<const VellumSlotCommit>(&c, 1), err));
+        if (width > 1 || !saw_accept) InkwellStateComparison::compare(eng, pos, keep);
+        step += keep;
+        if (eng.slot_state(0).seq_len != n + step || eng.slot_state(1).seq_len != n + step)
+          throw std::runtime_error("accepted history length drift");
+      }
+      if (!plan.eof() || !saw_accept || step != fixed_steps) return 2;
+      return matches ? 0 : 1;
+    }
+    for (int step = 0; step < fixed_steps; ++step) {
+      const int pos = n + step;
+      const std::array<int32_t, 4> tokens{pending, 29, 43, 55};
+      auto score = [&](int slot, int width, bool tree) {
+        if (eng.slot_state(slot).seq_len != pos) throw std::runtime_error("prefix length drift");
+        const bool probe = width > 1 || tree;
+        if (probe) check(eng.snapshot_slot(slot, err));
+        VellumMixedFrame f{};
+        f.decode_owners = 1;
+        auto& d = f.decode[0];
+        d = VellumDecodeSpan{slot, pos, width, std::span<const int32_t>(tokens).first(width), probe};
+        if (tree) {
+          d.is_tree = true;
+          d.tree_parent = {-1, 0, 0, 2};
+          d.tree_pos = {pos, pos + 1, pos + 1, pos + 2};
+          d.tree_ancestry = {1, 3, 5, 13};
+        }
+        auto logits = run(f);
+        if (probe) check(eng.commit_slot(slot, 0, err));
+        return logits;
+      };
+      auto ar = score(0, 1, false);
+      const int expected = winner(ar);
+      auto report = [&](const char* name, const auto& scores) {
+        const auto diff = delta(ar, scores);
+        const int got = winner(scores);
+        std::printf("step=%d pos=%d path=%s target=%d got=%d max_diff=%.9g margin=%.9g\n",
+                    step, pos, name, expected, got, diff, ar[expected] - ar[got]);
+        matches &= got == expected;
+        return diff;
+      };
+      report("tree1", score(1, 1, true));
+      report("chain4", score(1, 4, false));
+      report("tree4", score(1, 4, true));
+      if (report("rollback", score(1, 1, false)) != 0)
+        throw std::runtime_error("rejected proposal changed ordinary decode");
+      pending = expected;
+    }
+    return matches ? 0 : 1;
+  }
+  for (int p = 0; p < n; p += 1024) {
+    VellumMixedFrame f{};
+    f.prefill_owners = 2;
+    const int count = std::min(n - p, 1024);
+    for (int s = 0; s < 2; ++s)
+      f.prefill[s] = {s, p, count, std::span<const int32_t>(prefix).subspan(p, count), false};
+    run(f);
+  }
+  VellumMixedFrame tree{};
+  tree.decode_owners = 2;
+  const int32_t paths[2][4] = {{17, 29, 43, 55}, {17, 43, 29, 55}};
+  std::array<VellumSlotCommit, 2> commits{};
+  for (int s = 0; s < 2; ++s) {
+    check(eng.snapshot_slot(s, err));
+    auto& d = tree.decode[s];
+    d = VellumDecodeSpan{s, n, 4, paths[s], true};
+    d.is_tree = true;
+    d.tree_parent = {-1, 0, 0, static_cast<int8_t>(1 + s)};
+    d.tree_pos = {n, n + 1, n + 1, n + 2};
+    d.tree_ancestry = {1, 3, 5, s ? 13u : 11u};
+    auto& c = commits[s];
+    c.slot = s;
+    c.accepted_tokens = c.path_len = 3;
+    c.spec_rows_written = 4;
+    c.commit_trace_idx = 4;
+    c.path_nodes = {0, static_cast<int8_t>(1 + s), 3};
+  }
+  auto compare = [&](const std::vector<float>& logits, int a, int b) {
+    float delta = 0;
+    for (int j = 0; j < eng.arch().vocab_unpadded; ++j) {
+      const float x = logits[size_t(a) * vocab + j], y = logits[size_t(b) * vocab + j];
+      if (!std::isfinite(x) || !std::isfinite(y)) throw std::runtime_error("nonfinite verifier logits");
+      delta = std::max(delta, std::abs(x - y));
+    }
+    std::printf("rows=%d,%d max_abs_diff=%.9g\n", a, b, delta);
+    return delta == 0;
+  };
+  auto scores = run(tree);
+  bool ok = true;
+  constexpr std::array<int, 4> sibling_order{0, 2, 1, 3};
+  for (int i = 0; i < 4; ++i) ok &= compare(scores, i, 4 + sibling_order[i]);
+  check(eng.commit_slots_many(commits, err));
+  const std::array<int32_t,1> next{61};
+  VellumMixedFrame continuation{};
+  continuation.decode_owners = 2;
+  for (int s = 0; s < 2; ++s) {
+    if (eng.slot_state(s).seq_len != n + 3) return 1;
+    continuation.decode[s] = {s, n + 3, 1, next, false};
+  }
+  ok &= compare(run(continuation), 0, 1);
+  return ok ? 0 : 1;
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+  const bool commit = argc == 6 && std::string_view(argv[1]) == "--commit-history";
+  if (commit || (argc == 5 && (std::string_view(argv[1]) == "--tree-parity" ||
+                               std::string_view(argv[1]) == "--fixed-history"))) {
+    if (!std::getenv("ANNUL_AQL_RESERVE_MIB")) return 2;
+    try { return check_tree_parity(argv[2], argv[3], argv[4],
+                                  std::string_view(argv[1]) == "--tree-parity" ? 0 : 96,
+                                  commit ? argv[5] : nullptr); }
+    catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
+  }
+#else
+  (void)argv;
+#endif
+  if (argc != 1) return 2;
   test_wave7b_abi_and_bf16_parity();
   test_inkwell_wave10_unified_memory_and_gates();
   run_engine_end_to_end_tests();

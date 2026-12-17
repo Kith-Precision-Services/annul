@@ -57,6 +57,19 @@ enum class VellumKvQuantMode : uint8_t {
   return (mode == VellumKvQuantMode::FP16) ? 0u : sizeof(uint16_t);
 }
 
+// Unified TurboQuant FWHT-128 symmetric INT4 matrix layout for [R, K] (K % 128 == 0):
+//   [0 .. R*(K/128)*64)              : packed signed INT4 nibbles (4 x uint4 = 64 B / 128 elems)
+//   [R*(K/128)*64 .. R*(K/128)*68)   : FP32 per-128-element scales (4 B / 128 elems)
+[[nodiscard]] constexpr size_t tq4_fwht128_q_bytes(int32_t rows, int32_t cols) noexcept {
+  return static_cast<size_t>(rows) * static_cast<size_t>(cols >> 7) * 64u;
+}
+[[nodiscard]] constexpr size_t tq4_fwht128_total_bytes(int32_t rows, int32_t cols) noexcept {
+  return static_cast<size_t>(rows) * static_cast<size_t>(cols >> 7) * 68u;
+}
+
+// Exact E8 lattice magnitude scale for blk128 rescaled signed INT4 [-7..+7] (max mag 43 -> 7) * 0.25.
+inline constexpr float kE8Blk128Int4SubScale = (43.0f / 7.0f) * 0.25f;
+
 [[nodiscard]] constexpr const char* kv_quant_mode_name(VellumKvQuantMode mode) noexcept {
   switch (mode) {
     case VellumKvQuantMode::FP16:
@@ -428,6 +441,108 @@ __device__ __forceinline__ void dev_fwht128_wave32_contig(
   }
 }
 
+// Wave32 TurboQuant FWHT-128 symmetric INT4 [-7..+7] quantizer (lane holds 4 contiguous elems d4..d4+3).
+// Applies orthogonal R = (1/sqrt(128)) * H_128 * diag(s), computes MSE-optimal Gaussian 15-level
+// clip = min(absmax, 2.60f * rms) (~20.0 dB SNR), packs 4 nibbles into out_u16, returns out_scale.
+__device__ __forceinline__ void dev_tq4_fwht128_quant_wave32(
+    float4 v, int32_t lane, uint16_t& out_u16, float& out_scale) noexcept {
+  dev_fwht128_wave32_contig(v, lane, /*inverse=*/false);
+  float ss = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    ss += __shfl_xor(ss, off, 32);
+    mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+  }
+  const float rms = sqrtf(ss * (1.0f / 128.0f));
+  const float clip = fminf(mx, 2.60f * rms);
+  const float inv = (clip > 1e-30f) ? (7.0f / clip) : 0.0f;
+  auto q4 = [inv](float x) __attribute__((always_inline)) -> uint32_t {
+    const int32_t q = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, x * inv)));
+    return static_cast<uint32_t>(q) & 0xfu;
+  };
+  out_u16 = static_cast<uint16_t>(
+      q4(v.x) | (q4(v.y) << 4u) | (q4(v.z) << 8u) | (q4(v.w) << 12u));
+  out_scale = clip * (1.0f / 7.0f);
+}
+
+// Pack 8 E8 lattice bytes (each in {8, 25, 43}) into 8 unsigned 4-bit nibbles in {1, 3, 5}.
+// Formula ((b >> 4) << 1) | 1 maps 8->1, 25->3, 43->5 branchlessly.
+__device__ __forceinline__ uint32_t dev_e8_u64_to_i4_nibbles(uint64_t g64) noexcept {
+  uint32_t out = 0u;
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    const uint32_t b = static_cast<uint32_t>((g64 >> (i * 8)) & 0xffu);
+    const uint32_t m = (((b >> 4u) << 1u) | 1u) & 0xfu;
+    out |= (m << (i * 4));
+  }
+  return out;
+}
+
+// Expand 8 sign bits into 8 1-bit-per-nibble masks (0x0 or 0x1 per 4-bit slot).
+__device__ __forceinline__ uint32_t dev_sign8_to_nmask1(uint32_t s8) noexcept {
+  uint32_t out = 0u;
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    if ((s8 >> i) & 1u) out |= (1u << (i * 4));
+  }
+  return out;
+}
+
+// Compute quantized INT4 magnitude levels {q0, q1, q2} in [0..7] for an E8 sub-block with
+// relative scale ratio r = (0.5 + ls) / (0.5 + max_ls) in (0, 1].
+__device__ __forceinline__ void dev_e8_qlevels(
+    float r, uint32_t& q0, uint32_t& q1, uint32_t& q2) noexcept {
+  q0 = static_cast<uint32_t>(__float2int_rn(r * (56.0f / 43.0f)));
+  q1 = static_cast<uint32_t>(__float2int_rn(r * (175.0f / 43.0f)));
+  q2 = static_cast<uint32_t>(__float2int_rn(r * 7.0f));
+}
+
+// Map 8 packed E8 nibbles (c in {1,3,5}^8) + 8-nibble sign mask smask1 (0x0/0x1 per nibble) +
+// sub-block quantized magnitudes {q0, q1, q2} into 8 exact signed 2's-complement INT4 nibbles
+// in [-7..+7] with zero cross-nibble carry (even when a magnitude rounds to 0).
+__device__ __forceinline__ uint32_t dev_e8_scale_sign_i4(
+    uint32_t c, uint32_t smask1, uint32_t q0, uint32_t q1, uint32_t q2) noexcept {
+  const uint32_t m1 = (c >> 1u) & 0x11111111u;
+  const uint32_t m2 = (c >> 2u) & 0x11111111u;
+  const uint32_t m0 = 0x11111111u ^ m1 ^ m2;
+  const uint32_t mag = m0 * q0 + m1 * q1 + m2 * q2;
+  const uint32_t nz1 = (mag | (mag >> 1u) | (mag >> 2u)) & 0x11111111u;
+  const uint32_t sm1 = smask1 & nz1;
+  return (mag ^ (sm1 * 15u)) + sm1;
+}
+
+// Wave32 plain (no-FWHT) per-128 symmetric INT4 [-7..+7] quantizer with least-squares scale.
+__device__ __forceinline__ void dev_i4_blk128_quant_wave32(
+    float4 v, int32_t lane, uint16_t& out_u16, float& out_scale) noexcept {
+  (void)lane;
+  float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+  }
+  const float inv = (mx > 1e-30f) ? (7.0f / mx) : 0.0f;
+  const int32_t q0 = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, v.x * inv)));
+  const int32_t q1 = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, v.y * inv)));
+  const int32_t q2 = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, v.z * inv)));
+  const int32_t q3 = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, v.w * inv)));
+  const float f0 = static_cast<float>(q0), f1 = static_cast<float>(q1);
+  const float f2 = static_cast<float>(q2), f3 = static_cast<float>(q3);
+  float xq = fmaf(v.x, f0, fmaf(v.y, f1, fmaf(v.z, f2, v.w * f3)));
+  float qq = fmaf(f0, f0, fmaf(f1, f1, fmaf(f2, f2, f3 * f3)));
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    xq += __shfl_xor(xq, off, 32);
+    qq += __shfl_xor(qq, off, 32);
+  }
+  out_u16 = static_cast<uint16_t>(
+      (static_cast<uint32_t>(q0) & 0xfu) |
+      ((static_cast<uint32_t>(q1) & 0xfu) << 4u) |
+      ((static_cast<uint32_t>(q2) & 0xfu) << 8u) |
+      ((static_cast<uint32_t>(q3) & 0xfu) << 12u));
+  out_scale = (qq > 0.0f) ? (xq / qq) : 0.0f;
+}
+
 // In-place Wave32 128-dim FWHT for strided layout (lane holds d = lane + i*32, i in 0..3).
 // Used directly inside split-KV reduce with zero transposes!
 __device__ __forceinline__ void dev_fwht128_wave32_strided(
@@ -545,6 +660,33 @@ __device__ __forceinline__ float2 dev_tq4_unpack2_lut_f32(
   const float c0 = __shfl(lut_reg, static_cast<int>(packed2 & 0x0fu), 16);
   const float c1 = __shfl(lut_reg, static_cast<int>((packed2 >> 4u) & 0x0fu), 16);
   return make_float2(c0 * sc, c1 * sc);
+}
+
+// Unpack 4 consecutive 4-bit nibbles into float4 via 1-instruction Wave32 permute LUT (0 .rodata loads).
+__device__ __forceinline__ float4 dev_tq4_unpack4_lut_f32(
+    uint16_t packed4, float lut_reg, float sc) noexcept {
+  const float c0 = __shfl(lut_reg, static_cast<int>(packed4 & 0x0fu), 16);
+  const float c1 = __shfl(lut_reg, static_cast<int>((packed4 >> 4u) & 0x0fu), 16);
+  const float c2 = __shfl(lut_reg, static_cast<int>((packed4 >> 8u) & 0x0fu), 16);
+  const float c3 = __shfl(lut_reg, static_cast<int>((packed4 >> 12u) & 0x0fu), 16);
+  return make_float4(c0 * sc, c1 * sc, c2 * sc, c3 * sc);
+}
+
+// Unpack 8 consecutive 4-bit nibbles into 8 x fp16_t (uint4) via Wave32 permute LUT (0 .rodata loads).
+__device__ __forceinline__ uint4 dev_tq4_unpack8_lut_f16(
+    uint32_t packed8, float lut_reg, float sc) noexcept {
+  kps::keel::gpu_compat::fp16_t h[8];
+  h[0] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>(packed8 & 0x0fu), 16) * sc);
+  h[1] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 4u) & 0x0fu), 16) * sc);
+  h[2] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 8u) & 0x0fu), 16) * sc);
+  h[3] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 12u) & 0x0fu), 16) * sc);
+  h[4] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 16u) & 0x0fu), 16) * sc);
+  h[5] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 20u) & 0x0fu), 16) * sc);
+  h[6] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 24u) & 0x0fu), 16) * sc);
+  h[7] = static_cast<kps::keel::gpu_compat::fp16_t>(__shfl(lut_reg, static_cast<int>((packed8 >> 28u) & 0x0fu), 16) * sc);
+  uint4 out;
+  __builtin_memcpy(&out, h, 16);
+  return out;
 }
 
 // Unpack 2 consecutive 4-bit nibbles (1 byte) into float2 scaled by `sc`.

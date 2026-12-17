@@ -94,6 +94,11 @@ struct CliOptions {
   int32_t mixed_prefill_budget{1024};
   bool enable_graphs{true};
   bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
+  bool dry{false};
+  bool ink_house{false};
+  bool calibrated_tree{false};
+  bool ink_prompt_reuse{false};
+  bool adaptive_b4{false};
   int32_t device_ordinal{0};
   bool show_help{false};
 };
@@ -111,6 +116,9 @@ void print_usage(const char* argv0) {
       << "  --solospec-max-batch <K>       Max concurrent decode lanes using SoloSpec (default: 16)\n"
       << "  --solospec-chain               Force linear chain verify\n"
       << "  --solospec-tree                Force best-first tree verify\n"
+      << "  --ink-tree-mass                Preserve Inkwell shortlist mass in sampled trees\n"
+      << "  --ink-prompt-reuse             Verify matched Inkwell prompt spans before neural drafting\n"
+      << "  --solospec-adaptive-b4         Inkwell solo B4/N4: measure plain decode, adapt width, retire losing drafts\n"
       << "  --hsaco <path>                 Path to Catalyst HSACO (AQL) or CUBIN (CUDA) bundle\n"
       << "  --cubin <path>                 Alias for --hsaco (Catalyst-CUDA SM86 CUBIN)\n"
       << "  --host <ip>                    IPv4 listen address (default: 127.0.0.1)\n"
@@ -128,6 +136,8 @@ void print_usage(const char* argv0) {
       << "  --swa-ring <N>                 SWA KV ring capacity per slot (default: 0 = auto)\n"
       << "  --mixed-prefill-budget <N>     Max piggybacked prefill rows in mixed frames (default: 1024)\n"
       << "  --no-graphs                    Disable GPU graph/ring replay\n"
+      << "  --dry                          DRY 0.8, allowed 4, last 2048 (request 0 disables)\n"
+      << "  --ink-house                    Default temperature 0.85 and min_p 0.05 when omitted\n"
       << "  --no-tool-grammar              Disable Inkling tool-call grammar enforcement (default: on)\n"
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
       << "  -h, --help                     Show this message\n";
@@ -194,6 +204,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.solospec_tree_override = 0;
     } else if (arg == "--solospec-tree") {
       opts.solospec_tree_override = 1;
+    } else if (arg == "--ink-tree-mass") {
+      opts.calibrated_tree = true;
+    } else if (arg == "--ink-prompt-reuse") {
+      opts.ink_prompt_reuse = true;
+    } else if (arg == "--solospec-adaptive-b4") {
+      opts.adaptive_b4 = true;
     } else if (arg == "--hsaco" || arg == "--cubin") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -307,6 +323,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.mixed_prefill_budget = static_cast<int32_t>(n);
     } else if (arg == "--no-graphs") {
       opts.enable_graphs = false;
+    } else if (arg == "--ink-house") {
+      opts.ink_house = true;
+    } else if (arg == "--dry") {
+      opts.dry = true;
     } else if (arg == "--no-tool-grammar") {
       opts.enable_tool_grammar = false;
     } else if (arg == "--device") {
@@ -400,6 +420,9 @@ int main(int argc, char** argv) {
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.enable_hip_graphs = opts.enable_graphs;
   init_opts.enable_dspark = use_dspark;
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+  init_opts.ink_prefill_rows = opts.prefill_chunk;
+#endif
   init_opts.catalyst_hsaco_path = opts.hsaco_path;
   if (opts.swa_ring > 0) {
     init_opts.swa_ring_tokens = opts.swa_ring;
@@ -479,6 +502,11 @@ int main(int argc, char** argv) {
     }
   }
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
+  srv_cfg.dry_default = opts.dry ? 0.8f : 0.0f;
+  srv_cfg.ink_house = opts.ink_house;
+  srv_cfg.calibrated_tree = opts.calibrated_tree;
+  srv_cfg.ink_prompt_reuse = opts.ink_prompt_reuse;
+  srv_cfg.adaptive_b4 = opts.adaptive_b4;
   srv_cfg.kv_quant = opts.kv_quant;
   srv_cfg.kv_pool_tokens = opts.kv_pool_tokens;
 
@@ -542,6 +570,7 @@ int main(int argc, char** argv) {
             << " solospec=" << (backend->solospec_ready() ? "on" : "off")
             << " draft_max=" << srv_cfg.draft_max
             << " tool_grammar=" << (opts.enable_tool_grammar ? "on" : "off")
+            << " dry_default=" << srv_cfg.dry_default
             << "\n";
 
   edge.serve_forever();

@@ -2592,6 +2592,7 @@ struct GumbelHedgeParams {
   float temperature = 0.0f;
   float hedge_weight = 0.5f;
   uint64_t seed = 0;
+  bool preserve_draft_mass = false;
 };
 
 // Applies Gumbel hedge within the drafter's candidate nucleus:
@@ -2647,6 +2648,145 @@ struct GumbelHedgeParams {
   return true;
 }
 
+// One owner's B4 verify costs. A topological prefix remains a complete
+// verification tree; its expected progress is the sum of node reach masses.
+// When draft and verify timings are reported separately via settle_split(),
+// post-draft width selection optimizes exact sunk-cost marginal savings over
+// N in {1, 2, 3, 4} (allowing N=1 to skip speculative verify on weak drafts),
+// while pre-draft budget settlement still accounts total draft + verify cost.
+struct B4VerifyCosts {
+  std::array<double, 5> ms{};
+  std::array<int, 5> observations{};
+  std::array<double, 5> verify_ms{};
+  std::array<int, 5> verify_obs{};
+  double draft_ms{};
+  int draft_obs{};
+  double paid_ms{};
+  int paid_tokens{};
+  int paid_steps{};
+  bool retired{};
+
+  [[nodiscard]] bool permit() const noexcept {
+    return observations[1] == 2 && !retired;
+  }
+
+  // Compare committed tokens, not proposed rows or estimated reach. Stop
+  // paying for a losing drafter for this request, not the whole serve.
+  void settle(int rows, int committed, double elapsed_ms) noexcept {
+    if (retired || rows < 1 || rows > 4 || committed < 1 || committed > rows ||
+        !std::isfinite(elapsed_ms) || elapsed_ms <= 0) return;
+    observe(rows, elapsed_ms);
+    if (rows == 1) return;
+    settle_budget(committed, elapsed_ms, ms[1]);
+  }
+
+  void settle_split(int rows, int committed, double d_ms, double v_ms) noexcept {
+    if (retired || rows < 1 || rows > 4 || committed < 1 || committed > rows ||
+        !std::isfinite(d_ms) || d_ms < 0 || !std::isfinite(v_ms) || v_ms <= 0) return;
+    observe_verify(rows, v_ms);
+    if (d_ms == 0.0) {
+      if (rows == 1) observe(1, v_ms);
+      return;
+    }
+    observe_draft(d_ms);
+    const double total_ms = d_ms + v_ms;
+    if (rows >= 2) observe(rows, total_ms);
+    const double ord_ms = (verify_obs[1] >= 1) ? verify_ms[1] : ms[1];
+    settle_budget(committed, total_ms, ord_ms);
+  }
+
+  void observe(int n, double elapsed_ms) noexcept {
+    if (n < 1 || n > 4 || !std::isfinite(elapsed_ms) || elapsed_ms <= 0) return;
+    const auto i = static_cast<size_t>(n);
+    // Discard first-use graph setup once a second sample is available.
+    ms[i] = observations[i] < 2 ? elapsed_ms : ms[i] + 0.125 * (elapsed_ms - ms[i]);
+    if (observations[i] < 2) ++observations[i];
+  }
+
+  void observe_verify(int n, double v_ms) noexcept {
+    if (n < 1 || n > 4 || !std::isfinite(v_ms) || v_ms <= 0) return;
+    const auto i = static_cast<size_t>(n);
+    verify_ms[i] = verify_obs[i] < 2 ? v_ms : verify_ms[i] + 0.125 * (v_ms - verify_ms[i]);
+    if (verify_obs[i] < 2) ++verify_obs[i];
+  }
+
+  void observe_draft(double d_ms) noexcept {
+    if (!std::isfinite(d_ms) || d_ms <= 0) return;
+    draft_ms = draft_obs < 2 ? d_ms : draft_ms + 0.125 * (d_ms - draft_ms);
+    if (draft_obs < 2) ++draft_obs;
+  }
+
+  int width(const std::array<double, 4>& reach) const noexcept {
+    for (int n = 2; n <= 4; ++n) {
+      const double mass = reach[n - 1];
+      if (!std::isfinite(mass) || mass < 0 || mass > 1.0) return 4;
+    }
+
+    // Split-timed sunk-cost mode: draft_ms is already spent, so choose
+    // N in {1, 2, 3, 4} maximizing net time saved: E[C(N)] * T_ord - T_verify(N).
+    if (verify_obs[1] == 2) {
+      const double ord_ms = verify_ms[1];
+      // Do not burn a cold N=2 probe on an obviously dead draft.
+      if (verify_obs[2] < 2) {
+        return reach[1] < 0.20 ? 1 : 2;
+      }
+      const double v2 = verify_ms[2];
+      const double step_delta = std::max(0.0, v2 - ord_ms);
+      const double v3 = (verify_obs[3] == 2) ? verify_ms[3] : (v2 + step_delta);
+      const double v4 = (verify_obs[4] == 2) ? verify_ms[4] : (v3 + step_delta);
+      const std::array<double, 5> v_est{0.0, ord_ms, v2, v3, v4};
+
+      double progress = 1.0;
+      double best_saved = 0.0;  // N=1: 1 * ord_ms - ord_ms == 0.0
+      int chosen = 1;
+      for (int n = 2; n <= 4; ++n) {
+        progress += reach[n - 1];
+        const double saved = progress * ord_ms - v_est[static_cast<size_t>(n)];
+        if (saved > best_saved) {
+          best_saved = saved;
+          chosen = n;
+        }
+      }
+      return chosen;
+    }
+
+    // Legacy combined-cost mode (when only observe() was called).
+    for (int n = 4; n >= 2; --n) {
+      if (observations[n] < 2) return n;
+    }
+    double progress = 1.0;
+    double best = 0.0;
+    int chosen = 4;
+    for (int n = 2; n <= 4; ++n) {
+      progress += reach[n - 1];
+      const double rate = progress / ms[n];
+      if (rate >= best) {
+        best = rate;
+        chosen = n;
+      }
+    }
+    return chosen;
+  }
+
+ private:
+  void settle_budget(int committed, double total_ms, double ord_ms) noexcept {
+    paid_ms += total_ms;
+    paid_tokens += committed;
+    ++paid_steps;
+    // Do not spend more than a calibration pair of ordinary steps in
+    // accumulated losses just to sample every width. A single cold graph
+    // cannot retire the draft. Credit every committed row, including roots.
+    const double balance = paid_ms - paid_tokens * ord_ms;
+    const bool over_budget = observations[1] == 2 && paid_steps >= 2 &&
+                             balance >= 2.0 * ord_ms;
+    if (over_budget || paid_steps == 6) {
+      retired = balance >= 0.0;
+      paid_ms = 0;
+      paid_steps = paid_tokens = 0;
+    }
+  }
+};
+
 // Per-depth drafter candidate list (top-K token IDs and log probabilities).
 struct DraftDepthCandidates {
   std::vector<int32_t> token_ids;
@@ -2668,7 +2808,8 @@ struct DraftDepthCandidates {
     const float* depth_hidden_states = nullptr,  // optional [depth_candidates.size(), hidden_dim]
     int32_t hidden_dim = 0,
     const GumbelHedgeParams& hedge = {},
-    TokenEmbedLookup embed_lookup = {}) {
+    TokenEmbedLookup embed_lookup = {},
+    const B4VerifyCosts* b4_costs = nullptr) {
   if (max_nodes < 1 || max_nodes > kMaxTreeNodes || base_pos < 0) return false;
 
   out_plan = VellumTreePlan{};
@@ -2756,10 +2897,21 @@ struct DraftDepthCandidates {
     if (hedge.enabled && hedge.temperature > 0.0f && hedge.hedge_weight > 0.0f) {
       double max_lp = -std::numeric_limits<double>::infinity();
       for (float lp : cond_logp) max_lp = std::max(max_lp, static_cast<double>(lp));
+      // The head is fitted to full-vocabulary log probabilities. Temperature
+      // and hedging redistribute the shortlisted mass, not the unseen tail.
+      double log_mass = 0.0;
+      double scale = 1.0;
+      if (hedge.preserve_draft_mass) {
+        if (!std::isfinite(max_lp)) return;
+        double mass = 0.0;
+        for (float lp : cond_logp) mass += std::exp(static_cast<double>(lp) - max_lp);
+        log_mass = std::min(0.0, max_lp + std::log(mass));
+        scale = 1.0 / std::max(0.05, static_cast<double>(hedge.temperature));
+      }
       std::vector<float> pi(U, 0.0f);
       double sum = 0.0;
       for (size_t i = 0; i < U; ++i) {
-        const double p = std::exp(static_cast<double>(cond_logp[i]) - max_lp);
+        const double p = std::exp((static_cast<double>(cond_logp[i]) - max_lp) * scale);
         pi[i] = static_cast<float>(p);
         sum += p;
       }
@@ -2771,7 +2923,7 @@ struct DraftDepthCandidates {
               uniq_toks, pi, hedge.seed, base_pos + d + 1,
               hedge.temperature, hedge.hedge_weight, hedged)) {
         for (size_t i = 0; i < U; ++i) {
-          cond_logp[i] = static_cast<float>(std::log(std::max(static_cast<double>(hedged[i]), 1e-30)));
+          cond_logp[i] = static_cast<float>(log_mass + std::log(std::max(static_cast<double>(hedged[i]), 1e-30)));
         }
       }
     }
@@ -2798,9 +2950,13 @@ struct DraftDepthCandidates {
     out_plan.depth[static_cast<size_t>(u)] = top.depth;
     out_plan.logical_pos[static_cast<size_t>(u)] = base_pos + top.depth;
     node_cum_logp[static_cast<size_t>(u)] = top.cum_log_prob;
-    expand_node(u);
+    if (out_plan.n_nodes < max_nodes) expand_node(u);
   }
 
+  if (b4_costs && max_nodes == 4 && out_plan.n_nodes == 4) {
+    out_plan.n_nodes = b4_costs->width({1.0, std::exp(node_cum_logp[1]),
+                                        std::exp(node_cum_logp[2]), std::exp(node_cum_logp[3])});
+  }
   return out_plan.rebuild_metadata() && out_plan.validate();
 }
 

@@ -168,8 +168,10 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   }
 
   void set_dspark_enabled(bool on) { dspark_loaded_ = on; }
+  void set_looped(bool on) { arch_.is_looped = on; }
   void set_solospec_enabled(bool on) { solospec_loaded_ = on; }
   void set_solospec_decoy_branch(bool on) { solospec_decoy_branch_ = on; }
+  void set_solospec_weak_draft(bool on) { solospec_weak_draft_ = on; }
   void set_gpu_argmax_mode(bool on) {
     std::lock_guard<std::mutex> lk(mu_);
     gpu_argmax_mode_ = on;
@@ -268,6 +270,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
     for (const auto& c : commits) {
       if (c.path_len > 0) {
         ++solospec_tree_commits_;
+        last_tree_rows_ = c.accepted_tokens;
         if (c.accepted_tokens != c.path_len) {
           err = "solospec commit accepted_tokens != path_len";
           return false;
@@ -492,10 +495,10 @@ class ScriptedVellumBackend final : public VellumHipBackend {
               static_cast<std::size_t>(k);
           if (k == 0) {
             ores.cand_tokens[idx] = t0;
-            ores.cand_logprobs[idx] = -0.35f;
+            ores.cand_logprobs[idx] = solospec_weak_draft_ ? -2.30f : -0.35f;
           } else if (k == 1) {
             ores.cand_tokens[idx] = t1;
-            ores.cand_logprobs[idx] = -0.60f;
+            ores.cand_logprobs[idx] = solospec_weak_draft_ ? -2.60f : -0.60f;
           } else {
             ores.cand_tokens[idx] = (true_tok + k + 2) % arch_.vocab_unpadded;
             ores.cand_logprobs[idx] = -3.0f - static_cast<float>(k);
@@ -513,6 +516,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   int32_t dspark_calls() const { return dspark_calls_; }
   int32_t solospec_calls() const { return solospec_calls_; }
   int32_t solospec_tree_commits() const { return solospec_tree_commits_; }
+  int32_t last_tree_rows() const { return last_tree_rows_; }
   int32_t solospec_nonchain_compactions() const { return solospec_nonchain_compactions_; }
   int32_t solospec_carry_seen() const { return solospec_carry_seen_; }
   int32_t solospec_max_carry_rows() const { return solospec_max_carry_rows_; }
@@ -560,15 +564,17 @@ class ScriptedVellumBackend final : public VellumHipBackend {
   bool dspark_loaded_{true};
   bool solospec_loaded_{false};
   bool solospec_decoy_branch_{false};
+  bool solospec_weak_draft_{false};
   bool gpu_argmax_mode_{false};
   std::vector<SlotData> slots_;
   std::vector<int32_t> target_seq_;
   std::vector<int32_t> draft_override_;
   std::vector<float> last_dev_logits_;
-  int32_t forward_calls_{0};
+  std::atomic<int32_t> forward_calls_{0};
   int32_t dspark_calls_{0};
   int32_t solospec_calls_{0};
   int32_t solospec_tree_commits_{0};
+  int32_t last_tree_rows_{0};
   int32_t solospec_nonchain_compactions_{0};
   int32_t solospec_carry_seen_{0};
   int32_t solospec_max_carry_rows_{0};
@@ -643,6 +649,27 @@ void test_request_parsing() {
   const auto cmpl = parse_vellum_completion_request(
       R"({"prompt":"Hello","max_tokens":16,"temperature":0})");
   assert(cmpl.ok && cmpl.raw_completion && cmpl.raw_prompt == "Hello");
+  const auto dry = parse_vellum_chat_request(
+      R"({"messages":[{"role":"user","content":"Hi"}],"dry_multiplier":0.8,"dry_base":2,"dry_allowed_length":3,"dry_penalty_last_n":-1,"dry_sequence_breakers":["\n"]})");
+  assert(dry.ok && dry.dry.enabled() && dry.dry.base == 2 && dry.dry.allowed == 3 &&
+         dry.dry.breakers.size() == 1 && dry.dry.breakers.front() == "\n");
+  assert(!cmpl.dry.enabled());
+  const auto house = parse_vellum_chat_request(
+      R"({"messages":[{"role":"user","content":"Hi"}]})", {}, 0.8f, true);
+  assert(house.ok && house.temperature == 0.85f && house.min_p == 0.05f &&
+         house.dry.multiplier == 0.8f && house.dry.allowed == 4 && house.dry.last_n == 2048);
+  const auto override = parse_vellum_completion_request(
+      R"({"prompt":"test","temperature":0,"min_p":0,"dry_multiplier":0})", 0.8f, true);
+  assert(override.ok && override.temperature == 0 && override.min_p == 0 && !override.dry.enabled());
+  const auto bounded = parse_vellum_completion_request(R"({"prompt":"a"})", 0.8f).dry;
+  assert(bounded.enabled() && bounded.allowed == 4 && bounded.last_n == 2048);
+  const auto full = parse_vellum_completion_request(
+      R"({"prompt":"a","dry_allowed_length":2,"dry_penalty_last_n":-1})", 0.8f).dry;
+  assert(full.allowed == 2 && full.last_n == -1);
+  assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_multiplier":0})", 0.8f).dry.enabled());
+  assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_penalty_last_n":-2})").ok);
+  assert(!parse_vellum_completion_request(R"({"prompt":"a","dry_sequence_breakers":[5]})").ok);
+  assert(parse_vellum_completion_request(R"({"prompt":"a","dry_multiplier":1})").dry.enabled());
 }
 
 void test_dspark_chat_and_sse_and_cache() {
@@ -712,6 +739,24 @@ void test_dspark_chat_and_sse_and_cache() {
   assert(resp2.find("200 OK") != std::string::npos);
   assert(resp2.find("\"cached_tokens\":0") == std::string::npos);
   assert(backend.rollback_calls() >= 1);
+
+  // Cold prefix, final prompt row and a speculative frame are distinct
+  // cancellation boundaries. A retry may only see committed input rows.
+  for (int cut : {3, 1, 2}) {
+    const std::string scope = "cancel-" + std::to_string(cut);
+    const int stop = backend.forward_calls() + cut;
+    const auto cancelled = server.handle_chat_json(body1, scope, [&] {
+      return backend.forward_calls() >= stop;
+    });
+    assert(cancelled.http_status == 499);
+    const auto retry = server.handle_chat_json(body1, scope);
+    assert(retry.http_status == 200);
+    assert(retry.body.find("\"cached_tokens\":") != std::string::npos);
+    assert(retry.body.find("\"cached_tokens\":0") == std::string::npos);
+    assert(retry.body.find("Hello world!") != std::string::npos);
+  }
+  const auto other = server.handle_chat_json(body1, "another-owner");
+  assert(other.http_status == 200 && other.body.find("\"cached_tokens\":0") != std::string::npos);
 
   // 3. Streaming SSE chat completion over loopback socket.
   const std::string body_sse =
@@ -867,6 +912,119 @@ void test_gpu_argmax_skip_d2h_and_constraint_fallback() {
   server.stop();
 }
 
+void test_ink_prompt_reuse() {
+  VellumMixedFrame f{};
+  f.decode_owners = 1;
+  std::array<int32_t,4> tokens{1,2,3,4};
+  auto& span = f.decode[0];
+  span = VellumDecodeSpan{0, 10, 4, tokens, true};
+  span.prompt_reuse = span.is_tree = true;
+  span.tree_parent = {-1,0,1,2};
+  span.tree_pos = {10,11,12,13};
+  span.tree_ancestry = {1,3,7,15};
+  assert(f.validate(1));
+  {
+    auto pair = f;
+    pair.decode_owners = 2;
+    pair.decode[1] = span;
+    assert(!pair.validate(2));
+    pair.decode[1].slot = 1;
+    assert(pair.validate(2));
+    pair.decode[1].prompt_reuse = false;
+    assert(!pair.validate(2));
+    pair.decode[1].prompt_reuse = true;
+    pair.decode[1].tree_parent[3] = 1;
+    assert(!pair.validate(2));
+    pair.decode[1].n_rows = 1;
+    pair.decode[1].tokens = std::span<const int32_t>(tokens).first(1);
+    assert(pair.validate(2));
+    pair.decode[1].tree_ancestry[0] = 0;
+    assert(!pair.validate(2));
+    pair.decode[1].tree_ancestry[0] = 1;
+    for (int i = 2; i < 4; ++i) {
+      pair.decode[i] = span;
+      pair.decode[i].slot = i;
+      pair.decode_owners = i + 1;
+      assert(pair.validate(4));
+    }
+    pair.decode_owners = 1;
+    pair.decode[0] = pair.decode[1];
+    assert(!pair.validate(4));
+  }
+  span.tree_parent[3] = 1;
+  assert(!f.validate(1));
+  span.tree_parent[3] = 2;
+  span.tree_ancestry[3] = 11;
+  assert(!f.validate(1));
+  span.tree_ancestry[3] = 15;
+  span.tree_pos[3] = 12;
+  assert(!f.validate(1));
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(tok.tokens.size(), tok.eos_id);
+  backend.set_dspark_enabled(false);
+  backend.set_looped(false);
+  VellumHipInitOptions opts{};
+  opts.max_slots = 1;
+  opts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(opts, err));
+  const std::string source = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  std::string target = source;
+  target[23] = '!';
+  std::vector<int32_t> script{find_piece_id(tok, "<|message_model|>"), find_piece_id(tok, "<|content_text|>")};
+  script.insert(script.end(), target.begin(), target.end());
+  script.push_back(find_piece_id(tok, "<|end_message|>"));
+  script.push_back(find_piece_id(tok, "<|content_model_end_sampling|>"));
+  backend.set_script(script);
+  VellumServerConfig cfg;
+  cfg.max_slots = 1;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  cfg.ink_prompt_reuse = true;
+  VellumServer server(backend,tok,cfg);
+  assert(server.start(err));
+  auto ask = [&](std::string prompt) {
+    return server.handle_chat_json("{\"messages\":[{\"role\":\"user\",\"content\":\"" + prompt +
+        "\"}],\"temperature\":0,\"max_tokens\":64,\"cache_prompt\":false}");
+  };
+  const auto hit = ask(source);
+  assert(hit.http_status == 200 && hit.body.find(target) != std::string::npos);
+  assert(hit.body.find("\"reuse_accepted\":0") == std::string::npos);
+  assert(backend.solospec_calls() == 0 && backend.solospec_tree_commits() > 0);
+  const auto next = ask("unrelated");
+  assert(next.http_status == 200 && next.body.find(target) != std::string::npos);
+  assert(next.body.find("\"reuse_proposed\":0") != std::string::npos);
+  server.stop();
+
+  // Direct InkwellPromptIndex unit check: unique 6-gram cold start, cursor continuation
+  // through repeated 8-grams, and local-window 4-gram re-sync after an in-place edit.
+  {
+    InkwellPromptIndex idx;
+    // Prompt has unique prefix [10..15], repeated 8-gram [20..27] twice, then edit point 99, then [40..57].
+    std::vector<int32_t> prompt = {10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 99,
+                                   40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+                                   20, 21, 22, 23, 24, 25, 26, 27, 80, 81, 82, 83};
+    idx.reset(prompt);
+    std::vector<int32_t> hist = prompt;
+    // Cold start: unique 6-gram [10..15] locks on at generated=6 (proposing 20,21,22).
+    hist.insert(hist.end(), {10, 11, 12, 13, 14, 15});
+    kps::keel::solospec::VellumTreePlan plan{};
+    int p1 = idx.propose(prompt, hist, 64, plan);
+    assert(p1 == 3 && plan.token_ids[1] == 20 && plan.token_ids[3] == 22);
+    // Accept all 3 + bonus token 23 -> cursor continues straight through the repeated 8-gram!
+    hist.insert(hist.end(), {20, 21, 22, 23});
+    idx.settle(3, 3, static_cast<int>(hist.size() - prompt.size()));
+    int p2 = idx.propose(prompt, hist, 64, plan);
+    assert(p2 == 15 && plan.token_ids[1] == 24 && plan.token_ids[4] == 27 && plan.token_ids[5] == 99);
+    // Partial accept of 4 (24..27 match, edit 99 -> 777), then 4 matching tokens [40..43] re-sync locally with width >= 8!
+    hist.insert(hist.end(), {24, 25, 26, 27, 777});
+    idx.settle(4, 15, static_cast<int>(hist.size() - prompt.size()));
+    hist.insert(hist.end(), {40, 41, 42, 43});
+    int p3 = idx.propose(prompt, hist, 64, plan);
+    assert(p3 == 7 && plan.token_ids[1] == 44 && plan.token_ids[7] == 50);
+  }
+}
+
 void test_solospec_tree_carry_and_tool_grammar() {
   const auto tok = make_test_tokenizer();
   ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
@@ -930,6 +1088,23 @@ void test_solospec_tree_carry_and_tool_grammar() {
   assert(backend.solospec_max_carry_rows() >= 1);
   assert(backend.dspark_calls() == 0);
 
+  const std::string cached =
+      R"({"model":"vellum-solospec","messages":[{"role":"user","content":"Say hello twice"}],"temperature":0,"max_tokens":32})";
+  for (bool cache : {false, true}) {
+    const auto scope = cache ? "tree-keep" : "tree-drop";
+    const int trees = backend.solospec_tree_commits();
+    const int stop = backend.forward_calls() + (cache ? 3 : 2);
+    const auto cut = server.handle_chat_json(cache ? cached : req, scope, [&] {
+      return backend.forward_calls() >= stop;
+    });
+    assert(cut.http_status == 499);
+    assert(backend.solospec_tree_commits() == trees + 1 && backend.last_tree_rows() == 1);
+    const auto again = server.handle_chat_json(cached, scope);
+    assert(again.http_status == 200 && again.body.find("Hello worldHello world") != std::string::npos);
+    assert(again.body.find("\"cached_tokens\":") != std::string::npos);
+    assert((again.body.find("\"cached_tokens\":0") == std::string::npos) == cache);
+  }
+
   // 2. SoloSpec + Inkling NativeToolGrammar required tool_choice compatibility.
   const std::vector<int32_t> tool_seq{
       id_of("<|message_model|>"),
@@ -957,14 +1132,67 @@ void test_solospec_tree_carry_and_tool_grammar() {
   server.stop();
 }
 
+void test_solospec_adaptive_b4_skip_verify() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()),
+                                static_cast<int32_t>(tok.eos_id), /*vocab_pad=*/8);
+  backend.set_looped(false);
+  backend.set_dspark_enabled(false);
+  backend.set_solospec_enabled(true);
+  backend.set_solospec_weak_draft(true);
+  VellumHipInitOptions iopts{};
+  iopts.max_slots = 2;
+  iopts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(iopts, err));
+
+  const auto id_of = [&](const std::string& s) { return find_piece_id(tok, s); };
+  const std::vector<int32_t> text_seq{
+      id_of("<|message_model|>"),
+      id_of("<|content_text|>"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("Hello"),
+      id_of(" world"),
+      id_of("<|end_message|>"),
+      id_of("<|content_model_end_sampling|>"),
+  };
+  backend.set_script(text_seq);
+
+  VellumServerConfig cfg;
+  cfg.model_alias = "vellum-solospec";
+  cfg.max_slots = 2;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  cfg.enable_solospec = true;
+  cfg.solospec_block = 4;
+  cfg.solospec_verify_nodes = 4;
+  cfg.solospec_tree_mode = true;
+  cfg.adaptive_b4 = true;
+
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+  const std::string req =
+      R"({"model":"vellum-solospec","messages":[{"role":"user","content":"Say hello twice"}],"temperature":0,"max_tokens":32,"cache_prompt":false})";
+  const auto r = server.handle_chat_json(req, "ss-skip-verify-scope");
+  assert(!r.is_error && r.http_status == 200);
+  assert(r.body.find("Hello worldHello world") != std::string::npos);
+  // Weak drafts (p1 ~ 0.10) should trigger N=1 skip-verify without ever launching a tree commit.
+  assert(backend.solospec_calls() >= 1);
+  assert(backend.solospec_tree_commits() == 0);
+  server.stop();
+}
+
 }  // namespace
 
 int main() {
+  test_ink_prompt_reuse();
   test_request_parsing();
   test_dspark_chat_and_sse_and_cache();
   test_inkling_tool_grammar_and_concurrent_batching();
   test_gpu_argmax_skip_d2h_and_constraint_fallback();
   test_solospec_tree_carry_and_tool_grammar();
+  test_solospec_adaptive_b4_skip_verify();
   std::cout << "PASS annul_vellum_server_test\n";
   return 0;
 }

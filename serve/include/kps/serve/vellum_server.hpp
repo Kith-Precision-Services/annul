@@ -155,6 +155,7 @@ struct VellumChatRequest {
   float top_p{1.0f};
   int32_t top_k{0};
   float min_p{0.0f};
+  kps::keel::VellumDry dry;
   bool seeded{false};
   uint64_t seed{0};
   std::vector<std::string> stop;
@@ -165,9 +166,56 @@ struct VellumChatRequest {
   bool parallel_tool_calls{false};
 };
 
+inline void set_sampler_defaults(VellumChatRequest& req, float dry_default, bool ink_house) {
+  if (ink_house) {
+    req.temperature = 0.85f;
+    req.min_p = 0.05f;
+  }
+  req.dry.multiplier = dry_default;
+  if (req.dry.enabled()) {
+    req.dry.allowed = 4;
+    req.dry.last_n = 2048;
+  }
+}
+
+template <class Fields>
+inline void parse_vellum_dry(const Fields& fields, kps::keel::VellumDry& d) {
+  auto present = [&](const char* k) { return fields.count(k) && fields.at(k) != "null"; };
+  auto number = [&](const char* k, float& out, double lo, double hi) {
+    if (!present(k)) return;
+    const double v = vellum_json::parse_number(fields.at(k), k);
+    if (v < lo || v > hi) throw std::invalid_argument(std::string(k) + " out of range");
+    out = static_cast<float>(v);
+  };
+  auto length = [&](const char* k, int32_t& out, int32_t lo) {
+    if (!present(k)) return;
+    const auto v = vellum_json::parse_int64(fields.at(k), k);
+    if (v < lo || v > INT32_MAX) throw std::invalid_argument(std::string(k) + " out of range");
+    out = static_cast<int32_t>(v);
+  };
+  number("dry_multiplier", d.multiplier, 0, 1e6);
+  number("dry_base", d.base, 1, 1e6);
+  length("dry_allowed_length", d.allowed, 1);
+  length("dry_penalty_last_n", d.last_n, -1);
+  if (present("dry_sequence_breakers")) {
+    const auto raw = vellum_json::trim_ws(fields.at("dry_sequence_breakers"));
+    if (raw.empty() || raw.front() != '[') throw std::invalid_argument("dry_sequence_breakers must be an array");
+    d.breakers.clear();
+    size_t bytes = 0;
+    for (auto item : kps::keel::native_json_wire::array(raw)) {
+      auto s = vellum_json::parse_string(item, "dry_sequence_breakers[]");
+      bytes += s.size();
+      if (s.empty() || bytes > 1024) throw std::invalid_argument("invalid DRY breaker size");
+      d.breakers.push_back(std::move(s));
+    }
+  }
+}
+
 inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
-                                                   std::string_view default_model_identity = {}) {
+                                                   std::string_view default_model_identity = {},
+                                                   float dry_default = 0, bool ink_house = false) {
   VellumChatRequest req;
+  set_sampler_defaults(req, dry_default, ink_house);
   const std::string_view trimmed = vellum_json::trim_ws(json_body);
   if (!vellum_json::validate_json_object(trimmed)) {
     req.error = "request body must be a valid JSON object";
@@ -176,6 +224,7 @@ inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
 
   try {
     const auto fields = kps::keel::native_json_wire::object(trimmed);
+    parse_vellum_dry(fields, req.dry);
 
     if (fields.count("model") && fields.at("model") != "null") {
       req.model = vellum_json::parse_string(fields.at("model"), "model");
@@ -405,8 +454,10 @@ inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
   return req;
 }
 
-inline VellumChatRequest parse_vellum_completion_request(std::string_view json_body) {
+inline VellumChatRequest parse_vellum_completion_request(std::string_view json_body, float dry_default = 0,
+                                                         bool ink_house = false) {
   VellumChatRequest req;
+  set_sampler_defaults(req, dry_default, ink_house);
   req.raw_completion = true;
   req.tool_choice.mode = VellumToolChoiceMode::None;
   const std::string_view trimmed = vellum_json::trim_ws(json_body);
@@ -417,6 +468,7 @@ inline VellumChatRequest parse_vellum_completion_request(std::string_view json_b
 
   try {
     const auto fields = kps::keel::native_json_wire::object(trimmed);
+    parse_vellum_dry(fields, req.dry);
     if (fields.count("model") && fields.at("model") != "null") {
       req.model = vellum_json::parse_string(fields.at("model"), "model");
     }
@@ -497,7 +549,150 @@ inline VellumChatRequest parse_vellum_completion_request(std::string_view json_b
   return req;
 }
 
+// Index only this request's immutable prompt. Every candidate match is verified
+// against prompt tokens, so a hash collision never produces a false match, and
+// no generated suffix can seed its own feedback.
+class InkwellPromptIndex {
+ public:
+  static constexpr int kMatch = 8;
+  static constexpr int kColdMatch = 6;
+  static constexpr int kShortMatch = 4;
+  static constexpr int kLocalScan = 96;
+
+  void reset(std::span<const int32_t> prompt) {
+    ends_.clear();
+    unique_cold_.clear();
+    width_ = 4;
+    retry_at_ = kColdMatch;
+    cursor_ = 0;
+    anchor_end_ = 0;
+    last_end_ = 0;
+    if (prompt.size() < kColdMatch + 3) return;
+    size_t cap = 64;
+    while (cap < prompt.size() * 2 && cap < (1u << 18)) cap *= 2;
+    unique_cold_.assign(cap, 0);
+    for (size_t end = kColdMatch; end + 3 <= prompt.size(); ++end) {
+      const size_t b = bucket(prompt.subspan(end - kColdMatch, kColdMatch), unique_cold_.size());
+      unique_cold_[b] = (unique_cold_[b] == 0) ? static_cast<int32_t>(end) : -1;
+    }
+    if (prompt.size() < kMatch + 3) return;
+    ends_.assign(cap, 0);
+    for (size_t end = kMatch; end + 3 <= prompt.size(); ++end)
+      ends_[bucket(prompt.subspan(end - kMatch, kMatch), ends_.size())] = static_cast<int32_t>(end);
+  }
+
+  int propose(std::span<const int32_t> prompt, std::span<const int32_t> history,
+              int remaining, kps::keel::solospec::VellumTreePlan& plan) const {
+    if ((ends_.empty() && unique_cold_.empty()) || remaining < 3 ||
+        history.size() < prompt.size() + static_cast<size_t>(retry_at_)) return 0;
+    const size_t generated = history.size() - prompt.size();
+    int end = 0;
+    bool strong_match = false;
+
+    // 1. Exact cursor continuation after a fully accepted verbatim span:
+    // immune to repeated 8-grams or hash bucket collisions mid-copy.
+    if (cursor_ >= kShortMatch && static_cast<size_t>(cursor_) < prompt.size() &&
+        generated >= kShortMatch) {
+      const auto tail4 = history.last(kShortMatch);
+      if (std::equal(tail4.begin(), tail4.end(), prompt.begin() + (cursor_ - kShortMatch))) {
+        end = cursor_;
+        strong_match = true;
+      }
+    }
+
+    // 2. Global 8-gram exact match.
+    if (end == 0 && !ends_.empty() && generated >= kMatch) {
+      const auto tail8 = history.last(kMatch);
+      const int e8 = ends_[bucket(tail8, ends_.size())];
+      if (e8 >= kMatch && static_cast<size_t>(e8) < prompt.size() &&
+          std::equal(tail8.begin(), tail8.end(), prompt.begin() + (e8 - kMatch))) {
+        end = e8;
+        strong_match = true;
+      }
+    }
+
+    // 3. Local-window 4-gram re-sync right after an in-place edit.
+    if (end == 0 && anchor_end_ >= kShortMatch && generated >= kShortMatch) {
+      const auto tail4 = history.last(kShortMatch);
+      const size_t lo = static_cast<size_t>(std::max(kShortMatch, anchor_end_ - 8));
+      const size_t hi = std::min(prompt.size() - 3,
+                                 static_cast<size_t>(anchor_end_) + static_cast<size_t>(kLocalScan));
+      for (size_t e = lo; e <= hi; ++e) {
+        if (std::equal(tail4.begin(), tail4.end(), prompt.begin() + (e - kShortMatch))) {
+          end = static_cast<int>(e);
+          break;
+        }
+      }
+    }
+
+    // 4. Globally unique 6-gram anchor for fast cold-start lock-on without prose false positives.
+    if (end == 0 && !unique_cold_.empty() && generated >= kColdMatch) {
+      const auto tail6 = history.last(kColdMatch);
+      const int e6 = unique_cold_[bucket(tail6, unique_cold_.size())];
+      if (e6 >= kColdMatch && static_cast<size_t>(e6) < prompt.size() &&
+          std::equal(tail6.begin(), tail6.end(), prompt.begin() + (e6 - kColdMatch))) {
+        end = e6;
+      }
+    }
+
+    if (end <= 0) return 0;
+    const int eff_width = strong_match ? std::max(width_, 8) : width_;
+    const int count = std::min({eff_width - 1, remaining, static_cast<int>(prompt.size()) - end});
+    if (count < 3) return 0;
+    plan = {};
+    plan.base_pos = static_cast<int32_t>(history.size()) - 1;
+    plan.n_nodes = count + 1;
+    plan.token_ids[0] = history.back();
+    plan.parent_idx[0] = -1;
+    for (int i = 1; i <= count; ++i) {
+      plan.token_ids[i] = prompt[end + i - 1];
+      plan.parent_idx[i] = i - 1;
+    }
+    if (!plan.rebuild_metadata() || !plan.validate()) return 0;
+    last_end_ = end;
+    return count;
+  }
+
+  void settle(int accepted, int proposed, int generated) {
+    if (accepted == proposed) {
+      width_ = std::min(std::max(width_, 8) * 2, kps::keel::kVellumMaxDecodeRowsPerOwner);
+      cursor_ = last_end_ + accepted + 1;
+      anchor_end_ = cursor_;
+    } else {
+      cursor_ = 0;
+      if (accepted >= 3) {
+        anchor_end_ = last_end_ + accepted;
+        width_ = std::max(8, width_ / 2);
+        retry_at_ = generated + 1;
+      } else if (accepted > 0) {
+        anchor_end_ = last_end_ + accepted;
+        width_ = 4;
+        retry_at_ = generated + 1;
+      } else {
+        anchor_end_ = 0;
+        width_ = 4;
+        retry_at_ = generated + kMatch;
+      }
+    }
+  }
+
+ private:
+  static size_t bucket(std::span<const int32_t> ids, size_t cap) {
+    uint64_t h = 14695981039346656037ULL;
+    for (auto id : ids) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
+    return (h ^ (h >> 32)) & (cap - 1);
+  }
+  std::vector<int32_t> ends_;
+  std::vector<int32_t> unique_cold_;
+  int width_{4};
+  int retry_at_{kColdMatch};
+  int cursor_{0};
+  int anchor_end_{0};
+  mutable int last_end_{0};
+};
+
 struct VellumServerConfig {
+  bool ink_prompt_reuse{false};
   std::string model_alias{"vellum-v1"};
   std::string model_path{};
   std::string serve_id{"vellum-serve"};
@@ -517,8 +712,12 @@ struct VellumServerConfig {
   int32_t solospec_carry_top_k{8};
   int32_t solospec_max_batch{4};
   bool solospec_tree_mode{true};
+  bool calibrated_tree{false};
+  bool adaptive_b4{false};
   const kps::keel::solospec::SoloSpecLiteTreeHead* solospec_litetree{nullptr};
   bool enable_tool_grammar{true};
+  float dry_default{0};
+  bool ink_house{false};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   int64_t kv_pool_tokens{0};
 };
@@ -649,7 +848,7 @@ class VellumServer {
       return error_result(503, "VellumServer is unavailable", "service_unavailable");
     }
 
-    auto parsed = parse_vellum_chat_request(http_req.body_view(), cfg_.default_model_identity);
+    auto parsed = parse_vellum_chat_request(http_req.body_view(), cfg_.default_model_identity, cfg_.dry_default, cfg_.ink_house);
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
@@ -673,7 +872,7 @@ class VellumServer {
       return error_result(503, "VellumServer is unavailable", "service_unavailable");
     }
 
-    auto parsed = parse_vellum_completion_request(http_req.body_view());
+    auto parsed = parse_vellum_completion_request(http_req.body_view(), cfg_.dry_default, cfg_.ink_house);
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
@@ -765,7 +964,13 @@ class VellumServer {
     out += ",\"model_path\":";
     out += vellum_json::quote(cfg_.model_path.empty() ? cfg_.model_alias : cfg_.model_path);
     out += ",\"default_generation_settings\":{\"n_ctx\":" + std::to_string(cfg_.max_ctx_per_slot);
-    out += ",\"params\":{\"n_predict\":-1,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":0}}";
+    VellumChatRequest defaults;
+    set_sampler_defaults(defaults, cfg_.dry_default, cfg_.ink_house);
+    out += ",\"params\":{\"n_predict\":-1,\"temperature\":" + std::to_string(defaults.temperature);
+    out += ",\"top_p\":1.0,\"top_k\":0,\"min_p\":" + std::to_string(defaults.min_p);
+    out += ",\"dry_multiplier\":" + std::to_string(defaults.dry.multiplier);
+    out += ",\"dry_allowed_length\":" + std::to_string(defaults.dry.allowed);
+    out += ",\"dry_penalty_last_n\":" + std::to_string(defaults.dry.last_n) + "}}";
     out += ",\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false}";
     out += ",\"tool_grammar_enabled\":";
     out += cfg_.enable_tool_grammar ? "true" : "false";
@@ -842,6 +1047,7 @@ class VellumServer {
     }
 
     if (target_task) {
+      target_task->evicted.store(true, std::memory_order_release);
       target_task->cancelled.store(true, std::memory_order_release);
       wake_scheduler();
       return HttpRouteResponse{
@@ -926,6 +1132,7 @@ class VellumServer {
     std::function<bool()> transport_cancelled;
 
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> evicted{false};
 
     std::mutex mu;
     std::condition_variable cv;
@@ -942,6 +1149,8 @@ class VellumServer {
     int32_t prompt_tokens_count{0};
     int32_t cached_tokens_count{0};
     int32_t completion_tokens_count{0};
+    InkwellPromptIndex prompt_index;
+    uint64_t reuse_proposed{0}, reuse_accepted{0};
     uint64_t draft_proposed{0};
     uint64_t draft_accepted{0};
     double prompt_ms{0.0};
@@ -1040,6 +1249,7 @@ class VellumServer {
   enum class SlotPhase : uint8_t { Idle = 0, Prefill = 1, Decode = 2 };
 
   struct SlotRuntime {
+    kps::keel::solospec::B4VerifyCosts b4_costs{};
     int32_t id{0};
     uint64_t scope_id{0};
     uint64_t lease_generation{0};
@@ -1283,6 +1493,8 @@ class VellumServer {
     out += std::to_string(task.draft_proposed);
     out += ",\"draft_accepted\":";
     out += std::to_string(task.draft_accepted);
+    out += ",\"reuse_proposed\":" + std::to_string(task.reuse_proposed);
+    out += ",\"reuse_accepted\":" + std::to_string(task.reuse_accepted);
     out += ",";
     out += timing_buf;
     out += "}}";
@@ -1390,7 +1602,7 @@ class VellumServer {
   }
 
   [[nodiscard]] int32_t safe_prefill_chunk() const noexcept {
-    const int32_t guard = swa_guard_tokens();
+    const int32_t guard = std::max(swa_guard_tokens(), backend_.solo_prefill_workspace_rows());
     return std::max<int32_t>(1, std::min<int32_t>(cfg_.prefill_chunk_size, guard));
   }
 
@@ -1416,10 +1628,11 @@ class VellumServer {
     // 1. Exact full continuation (zero rollback needed).
     if (lcp == cached_len) return lcp;
 
-    // 2. Exact seal-checkpoint hit within SWA/ShortConv rollback guard.
+    // 2. The recurrent seal needs either the original ring or its exact saved window.
     const int32_t guard = swa_guard_tokens();
     if (s.cached_sealed_len > 0 && lcp >= s.cached_sealed_len &&
-        cached_len - s.cached_sealed_len <= guard) {
+        (cached_len - s.cached_sealed_len <= guard ||
+         backend_.has_sealed_window(s.id, s.cached_sealed_len))) {
       return s.cached_sealed_len;
     }
 
@@ -1552,6 +1765,10 @@ class VellumServer {
     p.top_k = req.top_k;
     p.top_p = req.top_p;
     p.min_p = req.min_p;
+    p.dry = req.dry;
+    if (p.dry.enabled()) p.piece = [this](uint32_t id) {
+      return kps::keel::token_to_piece(tokenizer_, id, /*special=*/true);
+    };
     p.seed = req.seeded ? req.seed : 0x5EED12345678ULL;
     p.grammar_first = true;
     p.min_p_before_temp = true;
@@ -1637,12 +1854,18 @@ class VellumServer {
     s.snapshot_base_pos = 0;
     s.dspark_taps_stale = false;
     s.history = s.task->prompt_tokens;
+    if (cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark)
+      s.task->prompt_index.reset(s.task->prompt_tokens);
 
     s.sampler.reset();
     s.tool_constraint = make_tool_constraint(s.task->req);
     s.sampler = make_sampler(s.task->req, s.tool_constraint.get());
-    for (int32_t tok : s.task->prompt_tokens) {
-      (void)s.sampler->accept(static_cast<uint32_t>(tok), /*apply_constraints=*/false);
+    const auto& dry = s.task->req.dry;
+    if (dry.enabled()) {
+      const int32_t start = dry.last_n < 0 ? 0 : std::max(0, prompt_len - dry.last_n);
+      for (int32_t i = start; i < prompt_len; ++i) {
+        (void)s.sampler->accept(static_cast<uint32_t>(s.task->prompt_tokens[i]), false);
+      }
     }
 
     const bool tools_allowed = !s.task->req.raw_completion &&
@@ -1679,6 +1902,7 @@ class VellumServer {
     s.step_is_tree = false;
     s.carry_state.clear();
     s.draft_rng.seed(s.task->request_id ^ 0x764c4d4452414654ULL);
+    s.b4_costs = {};
     s.t_start = std::chrono::steady_clock::now();
     s.t_prefill_done = s.t_start;
     s.sse_role_emitted = false;
@@ -1900,9 +2124,14 @@ class VellumServer {
       }
     }
 
+    retire_slot(s, task.get(), retain_cache);
+  }
+
+  void retire_slot(SlotRuntime& s, const LaneTask* task, bool retain_cache) {
     // Prefix cache custody: retain KV-resident tokens [0..kv_len) plus sealed checkpoint
     // under the owner's scope_key if cache_prompt was enabled.
-    if (retain_cache && task->req.cache_prompt && s.kv_len > 0 &&
+    if (retain_cache && task && !task->evicted.load(std::memory_order_acquire) &&
+        task->req.cache_prompt && s.kv_len > 0 &&
         s.kv_len <= static_cast<int32_t>(s.history.size())) {
       s.cached_scope_key = task->scope_key;
       s.cached_tokens.assign(s.history.begin(), s.history.begin() + s.kv_len);
@@ -1935,19 +2164,13 @@ class VellumServer {
       }
       task->finish_error(status, std::move(reason), std::move(err_sse));
     }
-    std::string err;
-    (void)reset_idle_slot_with_fence(s, err);
-    s.phase = SlotPhase::Idle;
-    s.sampler.reset();
-    s.tool_constraint.reset();
-    s.history.clear();
-    s.raw_text.clear();
-    s.emitted_tools.clear();
-    s.pending_input_token = -1;
-    s.snapshot_active = false;
-    s.sealed = false;
-    s.sealed_len = 0;
-    s.kv_len = 0;
+    bool settled = false;
+    if (is_cancel && !s.snapshot_active) {
+      const auto state = backend_.slot_state(s.id);
+      settled = state.allocated && !state.has_snapshot &&
+                state.scope_id == s.scope_id && state.seq_len == s.kv_len;
+    }
+    retire_slot(s, task.get(), settled);
   }
 
   void publish_snapshots() {
@@ -2184,8 +2407,19 @@ class VellumServer {
           (n_decode_ready == 0) ||
           (any_pure_prefill_waiting && decode_steps_since_pure_prefill_ >= 1);
 
-      const auto t_step0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      const bool adaptive_b4 = cfg_.adaptive_b4 && cfg_.enable_solospec && !backend_.arch().is_looped &&
+                               active_count == 1 && n_decode_ready == 1 &&
+                               cfg_.solospec_tree_mode && cfg_.solospec_block == 4 &&
+                               cfg_.solospec_verify_nodes == 4;
+      const auto t_step0 = (step_prof || adaptive_b4) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      bool measure_b4 = false;
+      double b4_draft_ms = 0.0;
+      const auto elapsed_step = [&] {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_step0).count();
+      };
       double dspark_ms = 0.0;
+      bool reuse_step = false;
       double snap_ms = 0.0;
       double fwd_ms = 0.0;
       double sample_ms = 0.0;
@@ -2199,6 +2433,16 @@ class VellumServer {
 
       if (run_pure_prefill) {
         decode_steps_since_pure_prefill_ = 0;
+        auto chunk_limit = active_count == 1 ? max_safe_chunk : std::min(max_safe_chunk, swa_guard_tokens());
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+        if (active_count > 1 && !backend_.arch().is_looped)
+          chunk_limit = std::min(chunk_limit, kps::keel::kVellumMaxMixedPrefillRows);
+        if (active_count > 1 && n_decode_ready == 0) {
+          const auto share = kps::keel::inkwell_group_rows(
+              backend_.solo_prefill_workspace_rows(), active_count, swa_guard_tokens());
+          if (share > 0) chunk_limit = std::min(chunk_limit, share);
+        }
+#endif
         int32_t prefill_budget_rem = kps::keel::kVellumMaxPurePrefillRows;
         for (int32_t offset = 0; offset < n_slots && prefill_budget_rem > 0; ++offset) {
           if (frame.prefill_owners >= kps::keel::kVellumMaxPrefillOwners) break;
@@ -2215,7 +2459,7 @@ class VellumServer {
             const int32_t to_seal = (s.prompt_len - 1) - s.prefill_pos;
             if (to_seal > 0) {
               // Advance up to prompt_len - 1 so we can save a seal checkpoint before final token.
-              chunk = std::min<int32_t>(to_seal, std::min<int32_t>(max_safe_chunk, prefill_budget_rem));
+              chunk = std::min<int32_t>(to_seal, std::min<int32_t>(chunk_limit, prefill_budget_rem));
               emit_last = false;
             } else {
               // At prompt_len - 1: save seal checkpoint right before forwarding final prompt token.
@@ -2237,7 +2481,7 @@ class VellumServer {
               emit_last = true;
             }
           } else {
-            chunk = std::min<int32_t>(remaining, std::min<int32_t>(max_safe_chunk, prefill_budget_rem));
+            chunk = std::min<int32_t>(remaining, std::min<int32_t>(chunk_limit, prefill_budget_rem));
             emit_last = (s.prefill_pos + chunk == s.prompt_len);
           }
 
@@ -2268,7 +2512,46 @@ class VellumServer {
         // Attempt batched multi-owner speculative proposals (SoloSpec or DSpark).
         int32_t uniform_n_draft = 0;
         bool step_used_solospec = false;
-        const bool solospec_enabled = (K > 0 && cfg_.enable_solospec && backend_.solospec_ready());
+        // A resident adapter is a fallback, not a reason to discard a
+        // verified prompt match. Never mix learned and copy trees in a frame.
+        const bool group = K >= 2 && K <= 4 && active_count == K &&
+                           backend_.solo_prefill_workspace_rows() > 0;
+        if ((K == 1 || group) && cfg_.ink_prompt_reuse && !backend_.arch().is_looped && !cfg_.enable_dspark) {
+          // A miss contributes just its own pending token. The maximum
+          // controls snapshot admission, never another owner's span.
+          int width = 0;
+          for (int i = 0; i < K; ++i) {
+            auto& s = *decode_slots[i];
+            const int room = std::min(cfg_.max_ctx_per_slot - s.kv_len - 1,
+                                      s.max_new_tokens - s.generated_tokens - 1);
+            const int offered = s.sampler->reasoning_fsm().forced_token() ? 0 : s.task->prompt_index.propose(
+                s.task->prompt_tokens, s.history, room, s.step_tree);
+            width = std::max(width, offered);
+            if (!offered && group) {
+              auto& plan = s.step_tree;
+              plan = {};
+              plan.n_nodes = 1;
+              plan.base_pos = s.kv_len;
+              plan.token_ids[0] = s.pending_input_token;
+              plan.parent_idx[0] = -1;
+              if (!plan.rebuild_metadata() || !plan.validate()) {
+                width = 0;
+                break;
+              }
+            }
+          }
+          if (width > 0) {
+            uniform_n_draft = width;
+            reuse_step = step_used_solospec = true;
+            for (int i = 0; i < K; ++i) {
+              auto& s = *decode_slots[i];
+              s.step_is_solospec = s.step_is_tree = true;
+            }
+          }
+        }
+        const bool solospec_enabled =
+            (!reuse_step && K > 0 && cfg_.enable_solospec && backend_.solospec_ready() &&
+             (!adaptive_b4 || decode_slots[0]->b4_costs.permit()));
         if (solospec_enabled) {
           // Adaptive batch-width narrowing so C=1 gets full speed and C=4..16/24 stays optimal.
           int32_t target_block = cfg_.solospec_block;
@@ -2349,10 +2632,12 @@ class VellumServer {
             }
             kps::keel::VellumSoloSpecBatchResult sres{};
             std::string derr;
-            const auto t_ds0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto t_ds0 = (step_prof || adaptive_b4) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const bool ss_ok = backend_.solospec_draft_many(sreq, sres, derr);
-            if (step_prof) {
-              dspark_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count();
+            if (step_prof || adaptive_b4) {
+              const double dm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count();
+              if (step_prof) dspark_ms = dm;
+              if (adaptive_b4) b4_draft_ms = dm;
             }
             if (!ss_ok && is_unrecoverable_kfd_fault(derr)) {
               fatal_fault_.store(true, std::memory_order_release);
@@ -2413,21 +2698,24 @@ class VellumServer {
                   }
                   kps::keel::solospec::GumbelHedgeParams hedge{};
                   if (s.task && s.task->req.temperature > 0.0f) {
-                    const float inv_t = 1.0f / std::max(0.05f, s.task->req.temperature);
-                    for (auto& dc : dcands) {
-                      if (dc.log_probs.empty()) continue;
-                      double max_v = -1e300;
-                      for (float lp : dc.log_probs) {
-                        const double v = static_cast<double>(lp) * static_cast<double>(inv_t);
-                        if (v > max_v) max_v = v;
-                      }
-                      double sum_e = 0.0;
-                      for (float lp : dc.log_probs) {
-                        sum_e += std::exp(static_cast<double>(lp) * static_cast<double>(inv_t) - max_v);
-                      }
-                      const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
-                      for (float& lp : dc.log_probs) {
-                        lp = static_cast<float>(static_cast<double>(lp) * static_cast<double>(inv_t) - log_z);
+                    hedge.preserve_draft_mass = cfg_.calibrated_tree && !backend_.arch().is_looped;
+                    if (!hedge.preserve_draft_mass) {
+                      const float inv_t = 1.0f / std::max(0.05f, s.task->req.temperature);
+                      for (auto& dc : dcands) {
+                        if (dc.log_probs.empty()) continue;
+                        double max_v = -1e300;
+                        for (float lp : dc.log_probs) {
+                          const double v = static_cast<double>(lp) * static_cast<double>(inv_t);
+                          if (v > max_v) max_v = v;
+                        }
+                        double sum_e = 0.0;
+                        for (float lp : dc.log_probs) {
+                          sum_e += std::exp(static_cast<double>(lp) * static_cast<double>(inv_t) - max_v);
+                        }
+                        const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
+                        for (float& lp : dc.log_probs) {
+                          lp = static_cast<float>(static_cast<double>(lp) * static_cast<double>(inv_t) - log_z);
+                        }
                       }
                     }
                     hedge.enabled = true;
@@ -2436,11 +2724,17 @@ class VellumServer {
                     hedge.seed = (s.task->request_id * 0x9e3779b97f4a7c15ull) ^
                                  (static_cast<uint64_t>(s.kv_len) * 0xd6e8feb86659fd93ull);
                   }
+                  measure_b4 = adaptive_b4 && K == 1 && eff_block == 4 && eff_verify == 4;
                   if (!kps::keel::solospec::build_verify_tree(
                           s.pending_input_token, s.kv_len, eff_verify, dcands, plan,
                           cfg_.solospec_litetree, nullptr, vocab_unpadded_,
-                          owner_h, hidden_d, hedge, emb_lookup) ||
-                      plan.n_nodes != eff_verify) {
+                          owner_h, hidden_d, hedge, emb_lookup, measure_b4 ? &s.b4_costs : nullptr) ||
+                      (measure_b4 ? (plan.n_nodes < 1 || plan.n_nodes > eff_verify) : plan.n_nodes != eff_verify)) {
+                    all_ok = false;
+                    break;
+                  }
+                  if (measure_b4 && plan.n_nodes == 1) {
+                    // Post-draft sunk-cost pricing chose N=1: skip speculative verify and run ordinary decode.
                     all_ok = false;
                     break;
                   }
@@ -2472,7 +2766,7 @@ class VellumServer {
                 }
               }
               if (all_ok) {
-                uniform_n_draft = eff_verify - 1;
+                uniform_n_draft = measure_b4 ? decode_slots[0]->step_tree.n_nodes - 1 : eff_verify - 1;
                 step_used_solospec = true;
               }
             }
@@ -2481,7 +2775,7 @@ class VellumServer {
 
         const int32_t max_draft_cap =
             std::min<int32_t>(cfg_.draft_max, kps::keel::kVellumMaxDecodeRowsPerOwner - 1);
-        if (!step_used_solospec && K > 0 && cfg_.enable_dspark && backend_.dspark_ready() && max_draft_cap >= 1) {
+        if (!step_used_solospec && b4_draft_ms == 0.0 && K > 0 && cfg_.enable_dspark && backend_.dspark_ready() && max_draft_cap >= 1) {
           int32_t cohort_max_draft = max_draft_cap;
           bool eligible = true;
           for (int32_t i = 0; i < K; ++i) {
@@ -2609,6 +2903,7 @@ class VellumServer {
           s.span_tokens.clear();
           if (step_used_solospec && uniform_n_draft > 0) {
             const int32_t n_nodes = s.step_tree.n_nodes;
+            if (reuse_step) s.step_n_draft = n_nodes - 1;
             s.span_tokens.reserve(static_cast<std::size_t>(n_nodes));
             for (int32_t u = 0; u < n_nodes; ++u) {
               s.span_tokens.push_back(s.step_tree.token_ids[static_cast<std::size_t>(u)]);
@@ -2621,6 +2916,7 @@ class VellumServer {
             span.tokens = s.span_tokens;
             span.speculative_verify = true;
             span.is_tree = s.step_is_tree;
+            span.prompt_reuse = reuse_step;
           } else {
             s.step_is_solospec = false;
             s.step_is_tree = false;
@@ -2702,11 +2998,12 @@ class VellumServer {
         }
       }
       const int32_t verify_carry_k =
-          (any_step_solospec && cfg_.solospec_carry_top_k > 0)
+          (!reuse_step && any_step_solospec && cfg_.solospec_carry_top_k > 0)
               ? std::min(cfg_.solospec_carry_top_k, kps::keel::kVellumMaxSoloSpecCarryK)
               : 0;
       std::string fwd_err;
       const auto t_fw0 = step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      measure_b4 = measure_b4 && any_step_solospec && frame.prefill_owners == 0;
       bool fwd_ok = try_forward_with_eviction(
           frame, capture_taps, all_logit_owners_greedy, argmax_ready, fwd_err,
           verify_carry_k, &carry_topk_ready);
@@ -2723,7 +3020,7 @@ class VellumServer {
       }
       const bool logits_skipped = all_logit_owners_greedy && argmax_ready;
       auto sample_row_greedy_or_full = [&](SlotRuntime& s, std::size_t row_idx) -> int32_t {
-        if (argmax_ready && s.task->req.temperature <= 0.0f) {
+        if (argmax_ready && s.task->req.temperature <= 0.0f && !s.task->req.dry.enabled()) {
           if (const auto forced = s.sampler->reasoning_fsm().forced_token()) {
             return static_cast<int32_t>(*forced);
           }
@@ -2772,6 +3069,7 @@ class VellumServer {
       std::size_t logit_row = 0;
       struct DeferredCommit {
         SlotRuntime* slot = nullptr;
+        bool cancelled = false;
         int32_t keep_count = 1;
         int32_t commit_trace_idx = -1;
         int32_t path_len = 0;
@@ -2788,7 +3086,21 @@ class VellumServer {
         logit_row += static_cast<std::size_t>(span.n_rows);
 
         if (s.task->is_cancelled()) {
-          abort_slot(s, 499, "request cancelled", true);
+          if (s.snapshot_active) {
+            // Only row zero (the previously sampled input) belongs to the
+            // caller. Settle it with the other owners, never a draft child.
+            DeferredCommit dc{};
+            dc.slot = &s;
+            dc.cancelled = true;
+            if (s.step_is_tree) {
+              dc.path_len = 1;
+              dc.commit_trace_idx = 1;
+            }
+            deferred_commits.push_back(std::move(dc));
+          } else {
+            ++s.kv_len;
+            abort_slot(s, 499, "request cancelled", true);
+          }
           continue;
         }
 
@@ -2832,7 +3144,7 @@ class VellumServer {
               }
               // Update top-K soft-embedding prediction carry from rejected suffix chain beyond cur_node.
               s.carry_state.clear();
-              if (!finished && cfg_.solospec_carry_top_k > 0) {
+              if (!reuse_step && !finished && cfg_.solospec_carry_top_k > 0) {
                 const int32_t ck = std::min(cfg_.solospec_carry_top_k, kps::keel::kVellumMaxSoloSpecCarryK);
                 int32_t walk = cur_node;
                 int32_t cpos = 0;
@@ -2969,6 +3281,11 @@ class VellumServer {
             step_acc_total += n_accepted;
           }
 
+          if (reuse_step && s.step_n_draft > 0) {
+            s.task->reuse_proposed += s.step_n_draft;
+            s.task->reuse_accepted += n_accepted;
+            s.task->prompt_index.settle(n_accepted, s.step_n_draft, s.generated_tokens);
+          }
           s.draft_proposed += static_cast<uint64_t>(s.step_n_draft);
           s.draft_accepted += static_cast<uint64_t>(n_accepted);
           total_draft_proposed_.fetch_add(static_cast<uint64_t>(s.step_n_draft), std::memory_order_relaxed);
@@ -3006,6 +3323,15 @@ class VellumServer {
 
           std::string finish_reason;
           const bool cont = on_generated_token(s, tok, finish_reason);
+          if (adaptive_b4 && !s.step_is_solospec && frame.prefill_owners == 0) {
+            const double step_ms = elapsed_step();
+            if (b4_draft_ms > 0.0) {
+              s.b4_costs.settle_split(1, 1, b4_draft_ms, std::max(0.001, step_ms - b4_draft_ms));
+            } else {
+              s.b4_costs.settle_split(1, 1, 0.0, step_ms);
+            }
+            s.carry_state.clear();
+          }
           if (!cont) {
             complete_slot(s, std::move(finish_reason), /*retain_cache=*/true);
           } else {
@@ -3036,9 +3362,17 @@ class VellumServer {
           for (auto& dc : deferred_commits) {
             auto& s = *dc.slot;
             s.kv_len = s.snapshot_base_pos + dc.keep_count;
+            if (measure_b4 && !dc.cancelled && !dc.finished) {
+              const double step_ms = elapsed_step();
+              s.b4_costs.settle_split(
+                  s.step_tree.n_nodes, dc.keep_count, b4_draft_ms,
+                  std::max(0.001, step_ms - b4_draft_ms));
+            }
             s.snapshot_active = false;
             s.dspark_taps_stale = !capture_taps;
-            if (dc.finished) {
+            if (dc.cancelled) {
+              abort_slot(s, 499, "request cancelled", true);
+            } else if (dc.finished) {
               complete_slot(s, std::move(dc.finish_reason), /*retain_cache=*/true);
             } else {
               s.pending_input_token = s.history.back();
@@ -3063,14 +3397,13 @@ class VellumServer {
           prefill_logit_row = logit_row++;
         }
 
+        s.prefill_pos += span.n_rows;
+        s.kv_len = s.prefill_pos;
+        s.dspark_taps_stale = !capture_taps;
         if (s.task->is_cancelled()) {
           abort_slot(s, 499, "request cancelled", true);
           continue;
         }
-
-        s.prefill_pos += span.n_rows;
-        s.kv_len = s.prefill_pos;
-        s.dspark_taps_stale = !capture_taps;
 
         if (span.emit_last_logit) {
           s.t_prefill_done = std::chrono::steady_clock::now();

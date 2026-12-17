@@ -47,6 +47,16 @@
 
 namespace kps::keel::catalyst {
 
+inline uint64_t read_linux_mem_available_bytes() noexcept {
+  std::ifstream ifs("/proc/meminfo");
+  std::string key, unit;
+  uint64_t kb = 0;
+  while (ifs >> key >> kb >> unit) {
+    if (key == "MemAvailable:" && unit == "kB") return kb * 1024ull;
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Topology Discovery & Injectable Syscall Interface
 // ---------------------------------------------------------------------------
@@ -419,6 +429,7 @@ struct KfdRuntimeConfig {
   uint32_t wait_timeout_ms = 2;
   uint32_t max_wait_total_ms = 30000;
   uint32_t spin_timeout_us = 50;
+  uint64_t host_reserve_bytes = 0;
 };
 
 class KfdRuntime {
@@ -1007,7 +1018,7 @@ class KfdRuntime {
     return wait_signal_locked(batch_signal_, err);
   }
 
-  [[nodiscard]] bool synchronize(std::string& err) {
+  [[nodiscard]] bool synchronize(std::string& err, bool force_barrier = false) {
     if (!initialized_) {
       err = "KfdRuntime not initialized";
       return false;
@@ -1017,7 +1028,7 @@ class KfdRuntime {
         __atomic_load_n(&ctrl_->write_dispatch_id, __ATOMIC_ACQUIRE);
     const uint64_t rptr =
         __atomic_load_n(&ctrl_->read_dispatch_id, __ATOMIC_ACQUIRE);
-    if (!has_pending_work_ && wptr == rptr) {
+    if (!force_barrier && !has_pending_work_ && wptr == rptr) {
       return true;
     }
 
@@ -1053,6 +1064,13 @@ class KfdRuntime {
     const size_t eff_align = std::max<size_t>(alignment, page_sz);
     const size_t aligned_bytes = detail::align_up_sz(bytes, page_sz);
     const size_t va_bytes = is_aql_mirror ? (aligned_bytes * 2u) : aligned_bytes;
+    if (cfg_.host_reserve_bytes) {
+      const uint64_t avail = read_linux_mem_available_bytes();
+      if (avail <= cfg_.host_reserve_bytes || aligned_bytes > avail - cfg_.host_reserve_bytes) {
+        err = "AQL allocation would consume host reserve or available memory is unknown";
+        return false;
+      }
+    }
 
     // Reserve VA range with PROT_NONE.
     int err_no = 0;
