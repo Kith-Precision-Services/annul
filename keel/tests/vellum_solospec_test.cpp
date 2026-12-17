@@ -820,6 +820,32 @@ void test_litetree_gumbel_and_tree_builder() {
   assert(choose() == 1);
   B4VerifyCosts costs{};
   {
+    B4VerifyCosts writer{};
+    writer.settle(1, 1, 54.07);
+    writer.settle(1, 1, 53.90);
+    writer.settle(4, 2, 147.61);
+    assert(writer.permit());
+    writer.settle(4, 1, 142.49);
+    assert(writer.retired && !writer.permit());
+
+    B4VerifyCosts prose{};
+    prose.settle(1, 1, 68.48);
+    prose.settle(1, 1, 67.73);
+    prose.settle(4, 3, 201.61);
+    prose.settle(4, 1, 203.49);
+    assert(prose.permit());
+    prose.settle(3, 1, 167.00);
+    assert(prose.retired);
+
+    B4VerifyCosts recovering{};
+    recovering.settle(1, 1, 60);
+    recovering.settle(1, 1, 60);
+    recovering.settle(4, 1, 185);
+    assert(recovering.permit());
+    for (int i = 0; i < 5; ++i) recovering.settle(4, 4, 150);
+    assert(recovering.permit() && recovering.paid_steps == 0);
+  }
+  {
     B4VerifyCosts local{};
     assert(!local.permit());
     local.settle(1, 1, 200);

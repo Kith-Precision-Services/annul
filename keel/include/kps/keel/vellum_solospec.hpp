@@ -2671,8 +2671,15 @@ struct B4VerifyCosts {
     if (rows == 1) return;
     paid_ms += elapsed_ms;
     paid_tokens += committed;
-    if (++paid_steps == 6) {
-      retired = paid_ms >= paid_tokens * ms[1];
+    ++paid_steps;
+    // Do not spend more than a calibration pair of ordinary steps in
+    // accumulated losses just to sample every width. A single cold graph
+    // cannot retire the draft. Credit every committed row, including roots.
+    const double balance = paid_ms - paid_tokens * ms[1];
+    const bool over_budget = observations[1] == 2 && paid_steps >= 2 &&
+                             balance >= 2.0 * ms[1];
+    if (over_budget || paid_steps == 6) {
+      retired = balance >= 0.0;
       paid_ms = 0;
       paid_steps = paid_tokens = 0;
     }
