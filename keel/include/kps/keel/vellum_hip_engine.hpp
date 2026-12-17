@@ -1637,6 +1637,238 @@ __global__ void __launch_bounds__(256) k_engine_attnres_rmsnorm_bf16(
   }
 }
 
+// Fused Global-layer AttnRes (3 queries: Q, K, V) + optional save of unit-RMSNormed cur_hidden
+// into attnres_blocks[n_blocks] + 3x input RMSNorm directly to BF16 (eliminating 453 MB/layer
+// d_ar_out DRAM roundtrip on all 16 Global layers!).
+__global__ void __launch_bounds__(256) k_engine_attnres_rmsnorm_bf16_3(
+    EnginePtrs16 completed_blocks,
+    int32_t n_blocks,
+    const float* __restrict__ cur_hidden,
+    const float* __restrict__ queries,   // [3, D]
+    const float* __restrict__ w_qnorm,   // [D]
+    const float* __restrict__ w_knorm,   // [D]
+    const float* __restrict__ w_vnorm,   // [D]
+    uint16_t* __restrict__ out_q_bf16,   // [M, D]
+    uint16_t* __restrict__ out_k_bf16,   // [M, D]
+    uint16_t* __restrict__ out_v_bf16,   // [M, D]
+    uint16_t* __restrict__ save_cur_bf16,// optional [M, D] (when save_block_here)
+    int32_t M,
+    int32_t D,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M || n_blocks <= 0 || n_blocks > 15 || (D & 3) != 0 || D > 5120) return;
+  __shared__ float smem[15][3][8];
+  __shared__ float smem_ss[3][8];
+  __shared__ float logits[3][16];
+  __shared__ float s_inv[3];
+  const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(D);
+  const float scale = rsqrtf(static_cast<float>(D));
+  const int32_t d4 = D >> 2;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const float4* cur4 = reinterpret_cast<const float4*>(cur_hidden + row_off);
+  float4 h_reg[5];
+  float4 q_reg[3][5];
+  float cur_ss = 0.0f;
+  float cur_dot[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int32_t k = 0; k < 5; ++k) {
+    const int32_t j = tid + k * 256;
+    if (j < d4) {
+      const float4 a = cur4[j];
+      h_reg[k] = a;
+      cur_ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, cur_ss))));
+#pragma unroll
+      for (int32_t qi = 0; qi < 3; ++qi) {
+        const float4 b = reinterpret_cast<const float4*>(
+            queries + static_cast<size_t>(qi) * static_cast<size_t>(D))[j];
+        q_reg[qi][k] = b;
+        if (!save_cur_bf16) {
+          cur_dot[qi] = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, cur_dot[qi]))));
+        }
+      }
+    }
+  }
+  cur_ss = eng_warp_sum32(cur_ss);
+  if (lane == 0) smem_ss[0][wave] = cur_ss;
+  if (!save_cur_bf16) {
+#pragma unroll
+    for (int32_t qi = 0; qi < 3; ++qi) {
+      const float wd = eng_warp_sum32(cur_dot[qi]);
+      if (lane == 0) smem[0][qi][wave] = wd;
+    }
+  }
+  __syncthreads();
+  if (wave == 0) {
+    float tot_ss = eng_warp_sum32((lane < 8) ? smem_ss[0][lane] : 0.0f);
+    if (lane == 0) s_inv[0] = rsqrtf(tot_ss / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+  const float cur_inv = s_inv[0];
+
+  if (save_cur_bf16) {
+    // Match exact unit_rmsnorm_bf16 -> attnres_depth_mix_bf16<3> BF16 quantization on save_block_here.
+    uint2* dst_save = reinterpret_cast<uint2*>(save_cur_bf16 + row_off);
+#pragma unroll
+    for (int32_t k = 0; k < 5; ++k) {
+      const int32_t j = tid + k * 256;
+      if (j < d4) {
+        const uint16_t bx = eng_f32_to_bf16(h_reg[k].x * cur_inv);
+        const uint16_t by = eng_f32_to_bf16(h_reg[k].y * cur_inv);
+        const uint16_t bz = eng_f32_to_bf16(h_reg[k].z * cur_inv);
+        const uint16_t bw = eng_f32_to_bf16(h_reg[k].w * cur_inv);
+        dst_save[j] = make_uint2(
+            static_cast<uint32_t>(bx) | (static_cast<uint32_t>(by) << 16u),
+            static_cast<uint32_t>(bz) | (static_cast<uint32_t>(bw) << 16u));
+        const float4 a = make_float4(eng_bf16_to_f32(bx), eng_bf16_to_f32(by),
+                                     eng_bf16_to_f32(bz), eng_bf16_to_f32(bw));
+        h_reg[k] = a;
+#pragma unroll
+        for (int32_t qi = 0; qi < 3; ++qi) {
+          const float4 b = q_reg[qi][k];
+          cur_dot[qi] = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, cur_dot[qi]))));
+        }
+      }
+    }
+#pragma unroll
+    for (int32_t qi = 0; qi < 3; ++qi) {
+      const float wd = eng_warp_sum32(cur_dot[qi]);
+      if (lane == 0) smem[0][qi][wave] = wd;
+    }
+    __syncthreads();
+  }
+  if (wave < 3) {
+    float tot = eng_warp_sum32((lane < 8) ? smem[0][wave][lane] : 0.0f);
+    if (lane == 0) logits[wave][n_blocks] = tot * (save_cur_bf16 ? 1.0f : cur_inv) * scale;
+  }
+  __syncthreads();
+
+  for (int32_t s = 0; s < n_blocks; ++s) {
+    const uint2* xs2 = reinterpret_cast<const uint2*>(
+        reinterpret_cast<const uint16_t*>(completed_blocks.p[s]) + row_off);
+    float dot[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int32_t k = 0; k < 5; ++k) {
+      const int32_t j = tid + k * 256;
+      if (j < d4) {
+        const uint2 u = xs2[j];
+        const float ax = eng_bf16_to_f32(static_cast<uint16_t>(u.x & 0xffffu));
+        const float ay = eng_bf16_to_f32(static_cast<uint16_t>(u.x >> 16u));
+        const float az = eng_bf16_to_f32(static_cast<uint16_t>(u.y & 0xffffu));
+        const float aw = eng_bf16_to_f32(static_cast<uint16_t>(u.y >> 16u));
+#pragma unroll
+        for (int32_t qi = 0; qi < 3; ++qi) {
+          const float4 b = q_reg[qi][k];
+          dot[qi] = fmaf(ax, b.x, fmaf(ay, b.y, fmaf(az, b.z, fmaf(aw, b.w, dot[qi]))));
+        }
+      }
+    }
+#pragma unroll
+    for (int32_t qi = 0; qi < 3; ++qi) {
+      const float wd = eng_warp_sum32(dot[qi]);
+      if (lane == 0) smem[s][qi][wave] = wd;
+    }
+  }
+  __syncthreads();
+  if (wave < 3) {
+    for (int32_t s = 0; s < n_blocks; ++s) {
+      float tot = eng_warp_sum32((lane < 8) ? smem[s][wave][lane] : 0.0f);
+      if (lane == 0) logits[wave][s] = tot * scale;
+    }
+  }
+  __syncthreads();
+
+  const int32_t n_src = n_blocks + 1;
+  if (tid < 3) {
+    float mx = logits[tid][0];
+    for (int32_t s = 1; s < n_src; ++s) mx = fmaxf(mx, logits[tid][s]);
+    float sum = 0.0f;
+    for (int32_t s = 0; s < n_src; ++s) {
+      logits[tid][s] = __expf(logits[tid][s] - mx);
+      sum += logits[tid][s];
+    }
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int32_t s = 0; s < n_src; ++s) logits[tid][s] *= inv;
+  }
+  __syncthreads();
+
+  const float cur_mul = save_cur_bf16 ? 1.0f : cur_inv;
+  float4 acc[3][5];
+  float rms_ss[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int32_t k = 0; k < 5; ++k) {
+    const int32_t j = tid + k * 256;
+    if (j < d4) {
+      float4 v[3];
+#pragma unroll
+      for (int32_t qi = 0; qi < 3; ++qi) {
+        const float wc = logits[qi][n_blocks] * cur_mul;
+        v[qi] = make_float4(h_reg[k].x * wc, h_reg[k].y * wc, h_reg[k].z * wc, h_reg[k].w * wc);
+      }
+      for (int32_t s = 0; s < n_blocks; ++s) {
+        const uint2 u = reinterpret_cast<const uint2*>(
+            reinterpret_cast<const uint16_t*>(completed_blocks.p[s]) + row_off)[j];
+        const float vx = eng_bf16_to_f32(static_cast<uint16_t>(u.x & 0xffffu));
+        const float vy = eng_bf16_to_f32(static_cast<uint16_t>(u.x >> 16u));
+        const float vz = eng_bf16_to_f32(static_cast<uint16_t>(u.y & 0xffffu));
+        const float vw = eng_bf16_to_f32(static_cast<uint16_t>(u.y >> 16u));
+#pragma unroll
+        for (int32_t qi = 0; qi < 3; ++qi) {
+          const float w = logits[qi][s];
+          v[qi].x = fmaf(w, vx, v[qi].x);
+          v[qi].y = fmaf(w, vy, v[qi].y);
+          v[qi].z = fmaf(w, vz, v[qi].z);
+          v[qi].w = fmaf(w, vw, v[qi].w);
+        }
+      }
+#pragma unroll
+      for (int32_t qi = 0; qi < 3; ++qi) {
+        acc[qi][k] = v[qi];
+        rms_ss[qi] = fmaf(v[qi].x, v[qi].x,
+                          fmaf(v[qi].y, v[qi].y, fmaf(v[qi].z, v[qi].z, fmaf(v[qi].w, v[qi].w, rms_ss[qi]))));
+      }
+    }
+  }
+#pragma unroll
+  for (int32_t qi = 0; qi < 3; ++qi) {
+    const float ws = eng_warp_sum32(rms_ss[qi]);
+    if (lane == 0) smem_ss[qi][wave] = ws;
+  }
+  __syncthreads();
+  if (wave < 3) {
+    float tot = eng_warp_sum32((lane < 8) ? smem_ss[wave][lane] : 0.0f);
+    if (lane == 0) s_inv[wave] = rsqrtf(tot / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+
+  const float inv0 = s_inv[0], inv1 = s_inv[1], inv2 = s_inv[2];
+  const float4* nwq4 = w_qnorm ? reinterpret_cast<const float4*>(w_qnorm) : nullptr;
+  const float4* nwk4 = w_knorm ? reinterpret_cast<const float4*>(w_knorm) : nullptr;
+  const float4* nwv4 = w_vnorm ? reinterpret_cast<const float4*>(w_vnorm) : nullptr;
+  uint2* yq2 = reinterpret_cast<uint2*>(out_q_bf16 + row_off);
+  uint2* yk2 = reinterpret_cast<uint2*>(out_k_bf16 + row_off);
+  uint2* yv2 = reinterpret_cast<uint2*>(out_v_bf16 + row_off);
+#pragma unroll
+  for (int32_t k = 0; k < 5; ++k) {
+    const int32_t j = tid + k * 256;
+    if (j < d4) {
+      auto pack4 = [](const float4& v, const float4& w, float inv) __attribute__((always_inline)) -> uint2 {
+        return make_uint2(
+            static_cast<uint32_t>(eng_f32_to_bf16(v.x * inv * w.x)) |
+                (static_cast<uint32_t>(eng_f32_to_bf16(v.y * inv * w.y)) << 16u),
+            static_cast<uint32_t>(eng_f32_to_bf16(v.z * inv * w.z)) |
+                (static_cast<uint32_t>(eng_f32_to_bf16(v.w * inv * w.w)) << 16u));
+      };
+      const float4 ones = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+      yq2[j] = pack4(acc[0][k], nwq4 ? nwq4[j] : ones, inv0);
+      yk2[j] = pack4(acc[1][k], nwk4 ? nwk4[j] : ones, inv1);
+      yv2[j] = pack4(acc[2][k], nwv4 ? nwv4[j] : ones, inv2);
+    }
+  }
+}
+
 // Rank-64 Inkling-2-Mini MessageGate controller:
 //   s = concat(unit_rmsnorm(h), unit_rmsnorm(msg))
 //   z = w_down @ s (rank=64)
@@ -10229,6 +10461,7 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* msggate_qkv_msg_add_wmma = nullptr;
   const CatalystKernelInfo* w_o_sconv_prefill = nullptr;
   const CatalystKernelInfo* w_o_sconv_boundary_f32 = nullptr;
+  const CatalystKernelInfo* attnres_rmsnorm_bf16_3 = nullptr;
   const CatalystKernelInfo* msggate_up_combine_wmma = nullptr;
   const CatalystKernelInfo* msggate_qkv_up_combine_bf16_wmma = nullptr;
   const CatalystKernelInfo* msggate_qkv_up_combine_32x64_bf16_wmma = nullptr;
@@ -10371,10 +10604,13 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* q8_0_wmma_gemm = nullptr;
   const CatalystKernelInfo* q8_0_wmma_gemm_128x128 = nullptr;
   const CatalystKernelInfo* q8_0_wmma_gemm_128x128_fused6 = nullptr;
+  const CatalystKernelInfo* q8_0_wmma_gemm_256x128_fused6 = nullptr;
+  const CatalystKernelInfo* f32w_bf16x_wmma_gemm_128x128 = nullptr;
   const CatalystKernelInfo* q8_0_wmma_gemm_32x128_fused6 = nullptr;
   const CatalystKernelInfo* q8_0_wmma_gemm_16x128_fused6_f32 = nullptr;
   const CatalystKernelInfo* router_top8_sigmoid_bias = nullptr;
   const CatalystKernelInfo* router_top8_sigmoid_bias_ragged = nullptr;
+  const CatalystKernelInfo* router_top8_sigmoid_bias_ragged_w32 = nullptr;
   // Format slot: 0 = IQ3_S (21), 1 = IQ2_S (22), 2 = MXFP4 (39), 3 = IQ2_XXS (16).
   std::array<const CatalystKernelInfo*, 4> moe_w13_wmma128{};
   const CatalystKernelInfo* moe_w13_wmma128_hoist_iq2s = nullptr;
@@ -10416,6 +10652,7 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_fdot2_lds8_c8 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_wmma64_bf16 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_wmma128_bf16 = nullptr;
+  const CatalystKernelInfo* inkwell_moe_w13_iq2xxs_soa_wmma128x128_bf16 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_wmma64_bf16 = nullptr;
   const CatalystKernelInfo* inkwell_moe_w2_iq2s_soa_wmma128_bf16 = nullptr;
   const CatalystKernelInfo* vellum_moe_w13_iq2s_soa_fdot2_c1 = nullptr;
@@ -10952,7 +11189,18 @@ struct CatalystKernelTable {
         ro_ink("k_inkwell_moe_w2_iq2s_soa_fdot2_lds8", "ILi1E", inkwell_moe_w2_iq2s_soa_fdot2_lds8_c1);
         ro_ink("k_inkwell_moe_w2_iq2s_soa_fdot2_lds8", "ILi4E", inkwell_moe_w2_iq2s_soa_fdot2_lds8_c4);
         ro_ink("k_inkwell_moe_w2_iq2s_soa_fdot2_lds8", "ILi8E", inkwell_moe_w2_iq2s_soa_fdot2_lds8_c8);
+        ro_ink("k_inkwell_moe_w13_iq2xxs_soa_wmma128x128_bf16", "E", inkwell_moe_w13_iq2xxs_soa_wmma128x128_bf16);
       }
+      {
+        std::string opt_q8;
+        (void)resolve_hsaco_kernel(mod, "hip_gemm_moe", "hip_kernels",
+            "k_vellum_q8_0_wmma_gemm_256x128_fused6", "E", q8_0_wmma_gemm_256x128_fused6, opt_q8);
+        (void)resolve_hsaco_kernel(mod, "hip_gemm_moe", "hip_kernels",
+            "k_vellum_f32w_bf16x_wmma_gemm_128x128", "E", f32w_bf16x_wmma_gemm_128x128, opt_q8);
+        (void)resolve_hsaco_kernel(mod, "hip_gemm_moe", "hip_kernels",
+            "k_vellum_router_top8_sigmoid_bias_ragged_w32", "E", router_top8_sigmoid_bias_ragged_w32, opt_q8);
+      }
+      ro("engine_hip_kernels", "k_engine_attnres_rmsnorm_bf16_3", "E", attnres_rmsnorm_bf16_3);
       ro("engine_hip_kernels", "k_engine_solospec_embed_bf16", "E", solospec_embed_bf16);
       ro("engine_hip_kernels", "k_engine_solospec_embed_q8_0", "E", solospec_embed_q8_0);
       ro("engine_hip_kernels", "k_engine_lora_down_f16", "E", lora_down_f16);
@@ -16818,6 +17066,21 @@ class VellumHipEngine final : public VellumHipBackend {
       }
       return;
     }
+    if ((reuse_act_bf16 || override_act_bf16 != nullptr) && M >= 256 && (K & 31) == 0
+#if ANNUL_HAS_CATALYST_BACKEND
+        && k_.f32w_bf16x_wmma_gemm_128x128 != nullptr
+#endif
+    ) {
+      const uint16_t* d_x_bf16 =
+          override_act_bf16 ? override_act_bf16
+                            : static_cast<const uint16_t*>(dev_scratch_.act_bf16.dev_ptr);
+      VELLUM_GPU_LAUNCH(
+          f32w_bf16x_wmma_gemm_128x128,
+          hip_gemm_moe::hip_kernels::k_vellum_f32w_bf16x_wmma_gemm_128x128,
+          static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>((M + 127) / 128), 1,
+          128, 1, 1, d_w_f32, d_x_bf16, d_bias, d_y_f32, M, N, K);
+      return;
+    }
     if (M >= 17) {
       if (true
 #if ANNUL_HAS_CATALYST_BACKEND
@@ -17861,6 +18124,22 @@ class VellumHipEngine final : public VellumHipBackend {
       const bool save_block_here =
           ((ve.phys_layer % ar_blk_size) == 0 && n_blocks < 16 &&
            dev_scratch_.attnres_blocks[static_cast<size_t>(n_blocks)].valid);
+#if !defined(ANNUL_HAS_CATALYST_METAL)
+      static const bool kAllowGlobalActrlFuse = []() {
+        const char* v = std::getenv("ANNUL_GLOBAL_ACTRL_FUSE");
+        return !(v != nullptr && v[0] == '0');
+      }();
+      const bool can_fuse_global_attn_ar =
+          (kAllowGlobalActrlFuse && !ve.is_swa && !has_msgs && ve.phys_layer > 0 &&
+           dl.attn_res_query.valid && n_blocks > 0 && n_blocks <= 15 && ar_bf16 &&
+           fused_q_bf16 && skip_attn_f32 && (D & 3) == 0 && D <= 5120
+#if ANNUL_HAS_CATALYST_BACKEND
+           && k_.attnres_rmsnorm_bf16_3 != nullptr
+#endif
+          );
+#else
+      constexpr bool can_fuse_global_attn_ar = false;
+#endif
       if (can_fuse_attn_ar) {
         engine_hip_kernels::EnginePtrs16 aptrs{};
         for (int32_t b = 0; b < n_blocks; ++b) {
@@ -17904,6 +18183,39 @@ class VellumHipEngine final : public VellumHipBackend {
                            : static_cast<uint16_t*>(nullptr),
               M, D, arch_.rms_eps);
         }
+#endif
+      } else if (can_fuse_global_attn_ar) {
+#if !defined(ANNUL_HAS_CATALYST_METAL)
+        engine_hip_kernels::EnginePtrs16 aptrs{};
+        for (int32_t b = 0; b < n_blocks; ++b) {
+          aptrs.p[b] = static_cast<const float*>(dev_scratch_.attnres_blocks[static_cast<size_t>(b)].dev_ptr);
+        }
+        const float* w_qnorm = static_cast<const float*>(
+            dl.attn_q_inp_norm.valid ? dl.attn_q_inp_norm.dev_ptr : dl.attn_norm.dev_ptr);
+        const float* w_knorm = static_cast<const float*>(
+            dl.attn_k_inp_norm.valid ? dl.attn_k_inp_norm.dev_ptr : dl.attn_norm.dev_ptr);
+        const float* w_vnorm = static_cast<const float*>(
+            dl.attn_v_inp_norm.valid ? dl.attn_v_inp_norm.dev_ptr : dl.attn_norm.dev_ptr);
+        uint16_t* k_bf16_dst = reinterpret_cast<uint16_t*>(d_norm_k);
+        uint16_t* v_bf16_dst = reinterpret_cast<uint16_t*>(d_norm_v);
+        uint16_t* save_cur_dst =
+            save_block_here
+                ? static_cast<uint16_t*>(dev_scratch_.attnres_blocks[static_cast<size_t>(n_blocks)].dev_ptr)
+                : static_cast<uint16_t*>(nullptr);
+        VELLUM_GPU_LAUNCH(
+            attnres_rmsnorm_bf16_3,
+            engine_hip_kernels::k_engine_attnres_rmsnorm_bf16_3,
+            M, 1, 1, 256, 1, 1,
+            aptrs, n_blocks, d_hidden,
+            static_cast<const float*>(dl.attn_res_query.dev_ptr),
+            w_qnorm, w_knorm, w_vnorm,
+            static_cast<uint16_t*>(dev_scratch_.act_bf16.dev_ptr),
+            k_bf16_dst, v_bf16_dst, save_cur_dst,
+            M, D, arch_.rms_eps);
+        d_k_in = d_norm_k;
+        d_v_in = d_norm_v;
+        d_k_in_bf16 = k_bf16_dst;
+        d_v_in_bf16 = v_bf16_dst;
 #endif
       } else {
         const float* q_src = d_hidden;
@@ -18913,7 +19225,37 @@ class VellumHipEngine final : public VellumHipBackend {
           auto fire_q8_gemm = [&](const hip_gemm_moe::hip_kernels::FusedQ8Slabs6& sl,
                                   int32_t ns_cnt, const uint16_t* x_b16, bool concurrent) {
             const int32_t total_nt = sl.off[ns_cnt];
-            if (M >= 128) {
+            static const bool kAllowQkv256 = []() {
+              const char* env = std::getenv("ANNUL_QKV_256X128");
+              return !env || env[0] != '0';
+            }();
+            const bool use_qkv_256 =
+                kAllowQkv256 && M >= 512 && (D % 32) == 0
+#if defined(ANNUL_HAS_CATALYST_AQL)
+                && k_.q8_0_wmma_gemm_256x128_fused6 != nullptr
+#endif
+                ;
+            if (use_qkv_256) {
+              constexpr int32_t kQ8GroupN = 28;
+              const int32_t n_m_tiles = (M + 255) / 256;
+              const int32_t n_n_groups = (total_nt + kQ8GroupN - 1) / kQ8GroupN;
+              const int32_t gn_cap = std::min(total_nt, kQ8GroupN);
+              if (concurrent) {
+                VELLUM_GPU_LAUNCH_CONCURRENT(
+                    q8_0_wmma_gemm_256x128_fused6,
+                    hip_gemm_moe::hip_kernels::k_vellum_q8_0_wmma_gemm_256x128_fused6,
+                    static_cast<uint32_t>(n_m_tiles * gn_cap),
+                    static_cast<uint32_t>(n_n_groups), 1, 256, 1, 1,
+                    sl, x_b16, M, D, ns_cnt);
+              } else {
+                VELLUM_GPU_LAUNCH(
+                    q8_0_wmma_gemm_256x128_fused6,
+                    hip_gemm_moe::hip_kernels::k_vellum_q8_0_wmma_gemm_256x128_fused6,
+                    static_cast<uint32_t>(n_m_tiles * gn_cap),
+                    static_cast<uint32_t>(n_n_groups), 1, 256, 1, 1,
+                    sl, x_b16, M, D, ns_cnt);
+              }
+            } else if (M >= 128) {
               constexpr int32_t kQ8GroupN = 28;
               const int32_t n_m_tiles = (M + 127) / 128;
               const int32_t n_n_groups = (total_nt + kQ8GroupN - 1) / kQ8GroupN;
@@ -21821,9 +22163,21 @@ class VellumHipEngine final : public VellumHipBackend {
             (dl.router_fmt == VellumQuantFormat::F32 && fused_ffn_bf16)) &&
            M >= 64 && (D % 32) == 0 && (layer_inter % 32) == 0 && dl.gu_soa && dl.dn_soa);
 #else
-      const bool router_bf16 = (dl.router_fmt == VellumQuantFormat::BF16 && M >= 64);
+      static const bool kAllowRouter128x128 = []() {
+        const char* v = std::getenv("ANNUL_ROUTER_128X128");
+        return !(v != nullptr && v[0] == '0');
+      }();
+      const bool router_f32_bf16x =
+          (kAllowRouter128x128 && dl.router_fmt == VellumQuantFormat::F32 &&
+           fused_ffn_bf16 && M >= 512 && (D & 31) == 0 && dl.gu_soa && dl.dn_soa
+#if ANNUL_HAS_CATALYST_BACKEND
+           && k_.f32w_bf16x_wmma_gemm_128x128 != nullptr
+#endif
+          );
+      const bool router_bf16 =
+          ((dl.router_fmt == VellumQuantFormat::BF16 && M >= 64) || router_f32_bf16x);
       const bool skip_ffn_f32 =
-          (dl.router_fmt == VellumQuantFormat::BF16 && M >= 64 &&
+          ((dl.router_fmt == VellumQuantFormat::BF16 || router_f32_bf16x) && M >= 64 &&
            (D % 32) == 0 && (layer_inter % 32) == 0);
 #endif
       const bool write_ffn_bf16 = (fused_ffn_bf16 || router_bf16);
@@ -22521,6 +22875,20 @@ class VellumHipEngine final : public VellumHipBackend {
               static_cast<int32_t*>(dev_scratch_.topk_ids.dev_ptr),
               static_cast<float*>(dev_scratch_.topk_weights.dev_ptr),
               M, arch_.route_scale);
+        } else if (layer_n_experts <= 256 && arch_.top_k <= 8
+#if ANNUL_HAS_CATALYST_BACKEND
+                   && k_.router_top8_sigmoid_bias_ragged_w32 != nullptr
+#endif
+        ) {
+          VELLUM_GPU_LAUNCH(
+              router_top8_sigmoid_bias_ragged_w32,
+              hip_gemm_moe::hip_kernels::k_vellum_router_top8_sigmoid_bias_ragged_w32,
+              static_cast<uint32_t>((M + 7) / 8), 1, 1, 256, 1, 1,
+              static_cast<const float*>(dev_scratch_.router_logits.dev_ptr),
+              static_cast<const float*>(dl.router_bias.dev_ptr),
+              static_cast<int32_t*>(dev_scratch_.topk_ids.dev_ptr),
+              static_cast<float*>(dev_scratch_.topk_weights.dev_ptr),
+              M, layer_n_experts, arch_.top_k, arch_.route_scale);
         } else {
           VELLUM_GPU_LAUNCH(
               router_top8_sigmoid_bias_ragged,
@@ -22592,24 +22960,57 @@ class VellumHipEngine final : public VellumHipBackend {
           const uint16_t* d_norm_bf16 = static_cast<const uint16_t*>(dev_scratch_.act_bf16.dev_ptr);
           uint16_t* d_x_bucket_bf16 = static_cast<uint16_t*>(dev_scratch_.moe_slot_out.dev_ptr);
           uint16_t* d_mid_bf16 = static_cast<uint16_t*>(dev_scratch_.moe_mid.dev_ptr);
-          VELLUM_GPU_LAUNCH(
-              scatter_x_bf16,
-              engine_hip_kernels::k_engine_scatter_x_bf16,
-              (D + 2047) / 2048, M, 1, 256, 1, 1,
-              d_norm_bf16,
-              static_cast<const int32_t*>(dev_scratch_.slot_to_bucket.dev_ptr),
-              d_x_bucket_bf16, M, D, arch_.top_k);
+          static const bool kAllowW13N128 = []() {
+            const char* env = std::getenv("ANNUL_MOE_W13_N128");
+            return !env || env[0] != '0';
+          }();
+          static const bool kAllowW13NoScatter = []() {
+            const char* env = std::getenv("ANNUL_MOE_W13_NO_SCATTER");
+            return !env || env[0] != '0';
+          }();
+          const bool use_w13_n128 =
+              use_moe_wmma128 && dl.gu_soa && dl.gu_fmt == VellumQuantFormat::IQ2_XXS &&
+              kAllowW13N128 && M >= 2048
+#if defined(ANNUL_HAS_CATALYST_AQL)
+              && k_.inkwell_moe_w13_iq2xxs_soa_wmma128x128_bf16 != nullptr
+#endif
+              ;
+          const bool skip_w13_scatter = (use_w13_n128 && kAllowW13NoScatter);
+          if (!skip_w13_scatter) {
+            VELLUM_GPU_LAUNCH(
+                scatter_x_bf16,
+                engine_hip_kernels::k_engine_scatter_x_bf16,
+                (D + 2047) / 2048, M, 1, 256, 1, 1,
+                d_norm_bf16,
+                static_cast<const int32_t*>(dev_scratch_.slot_to_bucket.dev_ptr),
+                d_x_bucket_bf16, M, D, arch_.top_k);
+          }
           if (use_moe_wmma128) {
             if (dl.gu_soa && dl.gu_fmt == VellumQuantFormat::IQ2_XXS) {
-              VELLUM_GPU_LAUNCH(
-                  inkwell_moe_w13_iq2xxs_soa_wmma128_bf16,
-                  inkwell_moe_soa::hip_kernels::k_inkwell_moe_w13_iq2xxs_soa_wmma128_bf16,
-                  w13_gx, w13_gy, 1, 256, 1, 1,
-                  static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride,
-                  d_x_bucket_bf16,
-                  static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
-                  d_mid_bf16,
-                  D, layer_inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta);
+              if (use_w13_n128) {
+                VELLUM_GPU_LAUNCH(
+                    inkwell_moe_w13_iq2xxs_soa_wmma128x128_bf16,
+                    inkwell_moe_soa::hip_kernels::k_inkwell_moe_w13_iq2xxs_soa_wmma128x128_bf16,
+                    static_cast<uint32_t>((layer_inter + 127) / 128), w13_gy, 1, 256, 1, 1,
+                    static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride,
+                    skip_w13_scatter ? d_norm_bf16 : d_x_bucket_bf16,
+                    static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                    skip_w13_scatter
+                        ? static_cast<const int32_t*>(dev_scratch_.bucket_tok.dev_ptr)
+                        : static_cast<const int32_t*>(nullptr),
+                    d_mid_bf16,
+                    D, layer_inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta);
+              } else {
+                VELLUM_GPU_LAUNCH(
+                    inkwell_moe_w13_iq2xxs_soa_wmma128_bf16,
+                    inkwell_moe_soa::hip_kernels::k_inkwell_moe_w13_iq2xxs_soa_wmma128_bf16,
+                    w13_gx, w13_gy, 1, 256, 1, 1,
+                    static_cast<const uint8_t*>(dl.gu_exps.dev_ptr), dl.gu_expert_stride,
+                    d_x_bucket_bf16,
+                    static_cast<const hip_gemm_moe::ExpertTileTicket*>(dev_scratch_.tickets.dev_ptr),
+                    d_mid_bf16,
+                    D, layer_inter, hip_gemm_moe::kDefaultSituBeta, hip_gemm_moe::kDefaultSituLinearBeta);
+              }
             } else if (dl.gu_soa && dl.gu_fmt == VellumQuantFormat::IQ2_S) {
               VELLUM_GPU_LAUNCH(
                   vellum_moe_w13_iq2s_soa_wmma128_bf16,
@@ -23907,7 +24308,7 @@ class VellumHipEngine final : public VellumHipBackend {
       } else if (!pf_spans.empty() && dec_spans.empty() && M >= 512 && (D & 3) == 0) {
         int32_t max_pf_rows = 0;
         for (const auto& sp : pf_spans) max_pf_rows = std::max(max_pf_rows, sp.n_rows);
-        const int32_t rows_per_wg = (max_pf_rows <= 512) ? 16 : 64;
+        const int32_t rows_per_wg = (max_pf_rows <= 512) ? 16 : ((max_pf_rows >= 2048) ? 256 : 64);
         if (use_moe_bf16) {
           if ((D & 7) == 0) {
             VELLUM_GPU_LAUNCH(
