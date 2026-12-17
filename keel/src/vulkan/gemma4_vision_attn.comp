@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Tiled online-softmax bidirectional attention
+// for Gemma4VisionEncoder (TILE_Q=32, TILE_K=32, head_dim=64, n_heads=12).
+// Keeps shared attention scratch O(TILE_Q * TILE_K) instead of O(seq^2).
+
+#version 450
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf {
+    float q_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer KBuf {
+    float k_data[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer VBuf {
+    float v_data[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer MaskBuf {
+    uint valid_mask[]; // 1 = valid patch, 0 = padding
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
+    float out_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint seq_len;
+    uint n_heads;
+    uint head_dim; // <= 64
+    float scale;
+} pc;
+
+shared float s_k[32][64];
+shared float s_v[32][64];
+shared uint  s_mask[32];
+
+void main() {
+    uint q_tile = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x; // 0..31 -> one query row per thread
+
+    if (h >= pc.n_heads) return;
+
+    uint q_idx = q_tile * 32u + tid;
+    bool q_active = (q_idx < pc.seq_len) && (valid_mask[q_idx] != 0u);
+
+    float q_reg[64];
+    float acc[64];
+    for (uint d = 0u; d < 64u; ++d) {
+        q_reg[d] = 0.0;
+        acc[d] = 0.0;
+    }
+    if (q_active) {
+        uint qb = (q_idx * pc.n_heads + h) * pc.head_dim;
+        for (uint d = 0u; d < pc.head_dim; ++d) {
+            q_reg[d] = q_data[qb + d];
+        }
+    }
+
+    float m_run = -1.0e30;
+    float l_run = 0.0;
+
+    for (uint k_start = 0u; k_start < pc.seq_len; k_start += 32u) {
+        uint k_idx = k_start + tid;
+        bool k_valid = (k_idx < pc.seq_len) && (valid_mask[k_idx] != 0u);
+        s_mask[tid] = k_valid ? 1u : 0u;
+        if (k_valid) {
+            uint kb = (k_idx * pc.n_heads + h) * pc.head_dim;
+            for (uint d = 0u; d < pc.head_dim; ++d) {
+                s_k[tid][d] = k_data[kb + d];
+                s_v[tid][d] = v_data[kb + d];
+            }
+        }
+        barrier();
+
+        if (q_active) {
+            uint tile_len = min(32u, pc.seq_len - k_start);
+            for (uint j = 0u; j < tile_len; ++j) {
+                if (s_mask[j] == 0u) continue;
+                float dot_val = 0.0;
+                for (uint d = 0u; d < pc.head_dim; ++d) {
+                    dot_val += q_reg[d] * s_k[j][d];
+                }
+                float score = dot_val * pc.scale;
+                float m_new = max(m_run, score);
+                float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;
+                float w = exp(score - m_new);
+                l_run = l_run * alpha + w;
+                for (uint d = 0u; d < pc.head_dim; ++d) {
+                    acc[d] = acc[d] * alpha + w * s_v[j][d];
+                }
+                m_run = m_new;
+            }
+        }
+        barrier();
+    }
+
+    if (q_idx < pc.seq_len) {
+        uint ob = (q_idx * pc.n_heads + h) * pc.head_dim;
+        float inv_l = (q_active && l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        for (uint d = 0u; d < pc.head_dim; ++d) {
+            out_data[ob + d] = acc[d] * inv_l;
+        }
+    }
+}

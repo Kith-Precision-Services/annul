@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Pack F32 K/V activations into FP16 pairs
+// at ring-buffered cache positions for Gemma-4 attention.
+
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer KIn {
+    float k_f32[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer VIn {
+    float v_f32[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer KOut {
+    uint k_fp16[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer VOut {
+    uint v_fp16[];
+};
+
+layout(push_constant) uniform Push {
+    uint num_tokens;
+    uint n_kv_heads;
+    uint head_dim;   // even: 256 or 512
+    uint pos_start;
+    uint ring_cap;   // 0 = linear, >0 = modulo ring capacity
+} pc;
+
+void main() {
+    uint pair_idx = gl_GlobalInvocationID.x;
+    uint kv_head = gl_WorkGroupID.y;
+    uint tok = gl_WorkGroupID.z;
+
+    uint half_hd = pc.head_dim >> 1u;
+    if (tok >= pc.num_tokens || kv_head >= pc.n_kv_heads || pair_idx >= half_hd) return;
+
+    uint src_idx = ((tok * pc.n_kv_heads + kv_head) * pc.head_dim) + (pair_idx << 1u);
+    uint abs_pos = pc.pos_start + tok;
+    uint phys_t = (pc.ring_cap > 0u) ? (abs_pos % pc.ring_cap) : abs_pos;
+    uint dst_word = (((phys_t * pc.n_kv_heads + kv_head) * pc.head_dim) >> 1u) + pair_idx;
+
+    k_fp16[dst_word] = packHalf2x16(vec2(k_f32[src_idx], k_f32[src_idx + 1u]));
+    v_fp16[dst_word] = packHalf2x16(vec2(v_f32[src_idx], v_f32[src_idx + 1u]));
+}

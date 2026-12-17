@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Dual-head-dim (256 sliding / 512 full)
+// MQA/GQA attention over FP16 KV cache with causal & sliding-window masking.
+
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf {
+    float q_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer KBuf {
+    uint k_fp16[]; // packed fp16 pairs
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer VBuf {
+    uint v_fp16[]; // packed fp16 pairs
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf {
+    float out_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;      // 256 or 512
+    uint kv_len;        // total valid tokens in KV buffer (or ring len)
+    uint q_pos;         // absolute query position (single-token decode or offset)
+    uint sliding_win;   // 0 = full causal, >0 = sliding window (e.g. 512)
+    uint ring_cap;      // 0 = linear, >0 = ring buffer modulo capacity (e.g. 576)
+    float scale;        // Gemma-4 attention_scale = 1.0
+} pc;
+
+shared float s_dot[128];
+shared float s_out[512];
+
+float read_fp16_k(uint elem_idx) {
+    uint p = k_fp16[elem_idx >> 1u];
+    vec2 v = unpackHalf2x16(p);
+    return ((elem_idx & 1u) == 0u) ? v.x : v.y;
+}
+
+float read_fp16_v(uint elem_idx) {
+    uint p = v_fp16[elem_idx >> 1u];
+    vec2 v = unpackHalf2x16(p);
+    return ((elem_idx & 1u) == 0u) ? v.x : v.y;
+}
+
+void main() {
+    uint q_row = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (h >= pc.n_q_heads) return;
+
+    uint kv_head = h / (pc.n_q_heads / pc.n_kv_heads);
+    uint q_base = (q_row * pc.n_q_heads + h) * pc.head_dim;
+    uint abs_q_pos = pc.q_pos + q_row;
+
+    for (uint d = tid; d < pc.head_dim; d += 128u) {
+        s_out[d] = 0.0;
+    }
+    barrier();
+
+    float m_run = -1.0e30;
+    float l_run = 0.0;
+
+    uint k_start = 0u;
+    if (pc.sliding_win > 0u && abs_q_pos + 1u > pc.sliding_win) {
+        k_start = abs_q_pos + 1u - pc.sliding_win;
+    }
+    uint k_end = min(pc.kv_len, abs_q_pos + 1u);
+
+    for (uint t = k_start; t < k_end; ++t) {
+        uint phys_t = (pc.ring_cap > 0u) ? (t % pc.ring_cap) : t;
+        uint kv_base = (phys_t * pc.n_kv_heads + kv_head) * pc.head_dim;
+
+        float partial = 0.0;
+        for (uint d = tid; d < pc.head_dim; d += 128u) {
+            partial += q_data[q_base + d] * read_fp16_k(kv_base + d);
+        }
+        s_dot[tid] = partial;
+        barrier();
+
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_dot[tid] += s_dot[tid + stride];
+            }
+            barrier();
+        }
+
+        float score = s_dot[0] * pc.scale;
+        float m_new = max(m_run, score);
+        float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;
+        float w = exp(score - m_new);
+        float l_new = l_run * alpha + w;
+
+        for (uint d = tid; d < pc.head_dim; d += 128u) {
+            s_out[d] = s_out[d] * alpha + w * read_fp16_v(kv_base + d);
+        }
+        barrier();
+
+        m_run = m_new;
+        l_run = l_new;
+    }
+
+    float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+    for (uint d = tid; d < pc.head_dim; d += 128u) {
+        out_data[q_base + d] = s_out[d] * inv_l;
+    }
+}

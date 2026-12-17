@@ -10,7 +10,7 @@
 namespace kps::serve {
 using ResponseHeaders=std::vector<std::pair<std::string,std::string>>;
 inline bool allowed_response_header(std::string_view name) noexcept {
-    return name=="Annul-Admission" || name=="Annul-Admission-Placement";
+    return name=="Annul-Admission" || name=="Annul-Admission-Placement" || name=="Retry-After";
 }
 inline void validate_response_header(std::string_view name,std::string_view value) {
     if(!allowed_response_header(name) || value.empty() || value.size()>256)

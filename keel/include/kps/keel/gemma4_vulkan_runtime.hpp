@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Apache-2.0 Vulkan Compute Runtime for Gemma-4 Text & Multimodal Ops.
+// Designed for discrete AMD RDNA4 GPUs (Vulkan 1.2+, zero .spv blobs in git;
+// .comp shaders compile to C++ uint32_t .inc arrays at build time).
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace kps::keel::gemma4_vulkan {
+
+struct VulkanBuffer {
+  void* handle{nullptr};       // VkBuffer (cast)
+  void* memory{nullptr};       // VkDeviceMemory (cast)
+  void* mapped{nullptr};       // non-null when host_visible
+  uint64_t size{0};
+  uint64_t offset{0};
+  bool host_visible{false};
+  bool device_local{false};
+
+  [[nodiscard]] bool valid() const noexcept { return handle != nullptr && size > 0; }
+};
+
+struct VulkanDeviceInfo {
+  std::string device_name;
+  uint32_t vendor_id{0};
+  uint32_t device_id{0};
+  bool is_discrete{false};
+  uint64_t total_vram_bytes{0};
+  uint64_t active_allocated_bytes{0};
+};
+
+enum class GemmDtype : uint32_t {
+  BF16 = 0,
+  F32 = 1,
+};
+
+enum class RmsNormMode : uint32_t {
+  ScaledF32 = 0,
+  Unscaled = 1,
+  ScaledBF16 = 2,
+};
+
+enum class RopeMode : uint32_t {
+  DefaultFull = 0,      // sliding_attention: head_dim=256, theta=10000
+  Proportional = 1,     // full_attention: head_dim=512, rotary_dim=128, theta=1e6
+  VisionAxial2D = 2,    // vision: H-H-W-W, head_dim=64, spatial_dim=32, theta=100
+};
+
+enum class ElementwiseMode : uint32_t {
+  GeGLU = 0,
+  SiLUMul = 1,
+  ScaledResidualAdd = 2,
+  Clamp = 3,
+};
+
+class Gemma4VulkanRuntime {
+ public:
+  Gemma4VulkanRuntime();
+  ~Gemma4VulkanRuntime();
+
+  Gemma4VulkanRuntime(const Gemma4VulkanRuntime&) = delete;
+  Gemma4VulkanRuntime& operator=(const Gemma4VulkanRuntime&) = delete;
+
+  [[nodiscard]] bool init(int device_ordinal, std::string& err);
+  void shutdown() noexcept;
+
+  [[nodiscard]] bool is_initialized() const noexcept;
+  [[nodiscard]] const VulkanDeviceInfo& device_info() const noexcept;
+  [[nodiscard]] uint64_t max_vram_budget_bytes() const noexcept;
+  void set_max_vram_budget_bytes(uint64_t bytes) noexcept;
+
+  [[nodiscard]] bool alloc_buffer(uint64_t bytes,
+                                  bool host_visible,
+                                  VulkanBuffer& out,
+                                  std::string& err);
+  void free_buffer(VulkanBuffer& buf) noexcept;
+
+  [[nodiscard]] bool upload(const VulkanBuffer& dst,
+                            const void* src,
+                            uint64_t bytes,
+                            uint64_t dst_offset,
+                            std::string& err);
+  [[nodiscard]] bool download(void* dst,
+                              const VulkanBuffer& src,
+                              uint64_t bytes,
+                              uint64_t src_offset,
+                              std::string& err);
+
+  // Command batching: callers can group multiple dispatches into a single
+  // Vulkan command submission with memory barriers between dependent ops.
+  [[nodiscard]] bool begin_batch(std::string& err);
+  [[nodiscard]] bool end_and_submit(std::string& err);
+  [[nodiscard]] bool synchronize(std::string& err);
+
+  [[nodiscard]] bool dispatch_gemv_q8(const VulkanBuffer& w_q8,
+                                      const VulkanBuffer& x_f32,
+                                      const VulkanBuffer* bias_f32,
+                                      const VulkanBuffer& y_f32,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      uint32_t batch,
+                                      uint32_t out_stride,
+                                      std::string& err);
+
+  [[nodiscard]] bool dispatch_gemm(const VulkanBuffer& w_buf,
+                                   const VulkanBuffer& x_f32,
+                                   const VulkanBuffer* bias_f32,
+                                   const VulkanBuffer& y_f32,
+                                   uint32_t rows,
+                                   uint32_t cols,
+                                   uint32_t batch,
+                                   GemmDtype dtype,
+                                   uint32_t out_stride,
+                                   std::string& err);
+
+  [[nodiscard]] bool dispatch_rmsnorm(const VulkanBuffer& x_f32,
+                                      const VulkanBuffer* w_buf,
+                                      const VulkanBuffer& y_f32,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      RmsNormMode mode,
+                                      float eps,
+                                      std::string& err);
+
+  [[nodiscard]] bool dispatch_rope(const VulkanBuffer& qk_f32,
+                                   const VulkanBuffer& pos_i32,
+                                   uint32_t num_tokens,
+                                   uint32_t num_heads,
+                                   uint32_t head_dim,
+                                   uint32_t rotary_dim,
+                                   RopeMode mode,
+                                   float theta,
+                                   std::string& err);
+
+  [[nodiscard]] bool dispatch_attn(const VulkanBuffer& q_f32,
+                                   const VulkanBuffer& k_fp16,
+                                   const VulkanBuffer& v_fp16,
+                                   const VulkanBuffer& out_f32,
+                                   uint32_t n_q_heads,
+                                   uint32_t n_kv_heads,
+                                   uint32_t head_dim,
+                                   uint32_t kv_len,
+                                   uint32_t q_pos,
+                                   uint32_t q_rows,
+                                   uint32_t sliding_window,
+                                   uint32_t ring_cap,
+                                   float scale,
+                                   std::string& err);
+
+  [[nodiscard]] bool dispatch_elementwise(const VulkanBuffer& a_f32,
+                                          const VulkanBuffer* b_f32,
+                                          const VulkanBuffer& out_f32,
+                                          uint32_t count,
+                                          ElementwiseMode mode,
+                                          float p0,
+                                          float p1,
+                                          std::string& err);
+
+  [[nodiscard]] bool dispatch_kv_write_fp16(const VulkanBuffer& k_f32,
+                                            const VulkanBuffer& v_f32,
+                                            const VulkanBuffer& k_fp16,
+                                            const VulkanBuffer& v_fp16,
+                                            uint32_t num_tokens,
+                                            uint32_t n_kv_heads,
+                                            uint32_t head_dim,
+                                            uint32_t pos_start,
+                                            uint32_t ring_cap,
+                                            std::string& err);
+
+  [[nodiscard]] bool dispatch_vision_attn(const VulkanBuffer& q_f32,
+                                          const VulkanBuffer& k_f32,
+                                          const VulkanBuffer& v_f32,
+                                          const VulkanBuffer& valid_mask_u32,
+                                          const VulkanBuffer& out_f32,
+                                          uint32_t seq_len,
+                                          uint32_t n_heads,
+                                          uint32_t head_dim,
+                                          float scale,
+                                          std::string& err);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace kps::keel::gemma4_vulkan

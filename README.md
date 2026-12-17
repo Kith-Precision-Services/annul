@@ -7,6 +7,9 @@ inference and continuous-batching serving runtime by Kith Precision Services, ve
 **NVIDIA Ampere RTX 3090 (`sm_86`, direct `libcuda.so.1` Catalyst-CUDA with zero `libcudart`/`libcublas` linkage)**,
 and **Apple Silicon (`arm64`, direct `Metal.framework` Catalyst-Metal with zero Xcode/llama/ggml/MLX linkage)**.
 
+**Tetractys Nano / Gemma 4 E2B:** [Build and run `annul_nano_serve`](docs/design/gemma4-multimodal/SPEC.md)
+for text, image and audio inputs, decision scoring and multimodal chat.
+
 ## Supported Model Families
 
 - **`Inkling 2 Mini` (`Vellum`) & `Inkling 2 Small Lean v2` (`Inkwell`)** (`annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: BF16 or F32 weight GEMV/GEMM.
+// mode == 0: BF16 packed weights (2x uint16 per uint32)
+// mode == 1: F32 weights
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WeightsBuf {
+    uint w_words[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputAct {
+    float x_data[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float bias_data[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;       // N
+    uint cols;       // K
+    uint batch;      // M
+    uint mode;       // 0 = BF16, 1 = F32
+    uint has_bias;   // 1 if bias_data valid
+    uint out_stride; // stride between batch rows in y_data
+} pc;
+
+shared float s_acc[256];
+
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (row >= pc.rows || m >= pc.batch) {
+        return;
+    }
+
+    uint x_base = m * pc.cols;
+    float sum = 0.0;
+
+    if (pc.mode == 0u) {
+        // BF16: row offset in elements = row * cols
+        uint elem_base = row * pc.cols;
+        // Vectorize pairs where aligned
+        for (uint k = tid * 2u; k + 1u < pc.cols; k += 512u) {
+            uint e = elem_base + k;
+            if ((e & 1u) == 0u) {
+                uint packed = w_words[e >> 1u];
+                float w0 = bf16_to_f32(packed & 0xFFFFu);
+                float w1 = bf16_to_f32(packed >> 16u);
+                sum += w0 * x_data[x_base + k] + w1 * x_data[x_base + k + 1u];
+            } else {
+                uint p0 = w_words[e >> 1u];
+                uint p1 = w_words[(e + 1u) >> 1u];
+                float w0 = bf16_to_f32(p0 >> 16u);
+                float w1 = bf16_to_f32(p1 & 0xFFFFu);
+                sum += w0 * x_data[x_base + k] + w1 * x_data[x_base + k + 1u];
+            }
+        }
+        if ((pc.cols & 1u) != 0u && tid == 0u) {
+            uint k = pc.cols - 1u;
+            uint e = elem_base + k;
+            uint p = w_words[e >> 1u];
+            uint h = ((e & 1u) == 0u) ? (p & 0xFFFFu) : (p >> 16u);
+            sum += bf16_to_f32(h) * x_data[x_base + k];
+        }
+    } else {
+        uint elem_base = row * pc.cols;
+        for (uint k = tid; k < pc.cols; k += 256u) {
+            float w = uintBitsToFloat(w_words[elem_base + k]);
+            sum += w * x_data[x_base + k];
+        }
+    }
+
+    s_acc[tid] = sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_acc[tid] += s_acc[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float val = s_acc[0];
+        if (pc.has_bias != 0u) {
+            val += bias_data[row];
+        }
+        y_data[m * pc.out_stride + row] = val;
+    }
+}

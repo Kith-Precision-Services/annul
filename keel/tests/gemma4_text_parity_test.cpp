@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Unit & parity tests for Gemma-4 Core, Dual Loader (Safetensors + GGUF),
+// Multi-Block N*128 TurboQuant KV, Split-Half Proportional RoPE,
+// SWA 576-Slot Subchunking & Rollback, Upper-Loop Dial, and Metal MSL 3.1.
+
+#include "kps/keel/gemma4_arch.hpp"
+#include "kps/keel/gemma4_engine.hpp"
+#include "kps/keel/gemma4_loader.hpp"
+#include "kps/keel/turboquant_kv.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace kps::keel;
+using namespace kps::keel::gemma4;
+
+namespace {
+
+void write_le16(std::vector<uint8_t>& buf, uint16_t v) {
+  buf.push_back(static_cast<uint8_t>(v & 0xffu));
+  buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xffu));
+}
+
+void write_le32(std::vector<uint8_t>& buf, uint32_t v) {
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xffu));
+}
+
+void write_le64(std::vector<uint8_t>& buf, uint64_t v) {
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xffu));
+}
+
+void write_gguf_str(std::vector<uint8_t>& buf, std::string_view s) {
+  write_le64(buf, s.size());
+  buf.insert(buf.end(), s.begin(), s.end());
+}
+
+struct SynthTensor {
+  std::string name;
+  std::vector<uint64_t> shape;
+  bool is_f32 = false;
+  std::vector<float> data;
+};
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+  assert(a.size() == b.size());
+  float mx = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) {
+    mx = std::max(mx, std::fabs(a[i] - b[i]));
+  }
+  return mx;
+}
+
+int argmax_vec(const std::vector<float>& v) {
+  int best = 0;
+  for (size_t i = 1; i < v.size(); ++i) {
+    if (v[i] > v[static_cast<size_t>(best)]) best = static_cast<int>(i);
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Architecture Validation & Fail-Closed Tests
+// ---------------------------------------------------------------------------
+void test_arch_validation() {
+  std::string err;
+  auto cfg = Gemma4ArchConfig::default_e2b();
+  assert(cfg.validate(err));
+  assert(cfg.first_kv_shared_layer() == 15);
+  assert(cfg.sliding_producer_layers().size() == 12u);
+  assert(cfg.full_producer_layers().size() == 3u);
+  assert(cfg.producer_for_layer(15) == 13);
+  assert(cfg.producer_for_layer(19) == 14);
+  assert(cfg.head_dim_for_layer(4) == 512);
+  assert(cfg.head_dim_for_layer(5) == 256);
+  assert(cfg.mlp_dim_for_layer(0) == 6144);
+  assert(cfg.mlp_dim_for_layer(15) == 12288);
+  assert(std::fabs(cfg.embed_scale() - 39.25f) < 1e-4f);
+  assert(std::fabs(cfg.ple_embed_scale() - 16.0f) < 1e-4f);
+
+  // Fail closed when shared consumer points to itself (>= first_kv_shared).
+  {
+    auto bad = cfg;
+    bad.kv_producer_layer[15] = 15;
+    assert(!bad.validate(err));
+  }
+  // Fail closed when shared consumer points to mismatched layer_type producer.
+  {
+    auto bad = cfg;
+    bad.kv_producer_layer[15] = 14;  // 15 is sliding, 14 is full
+    assert(!bad.validate(err));
+  }
+  // Fail closed when upper_loop has max_passes > 1 with damping_alpha == 0 and no g_res.
+  {
+    auto bad = cfg;
+    bad.upper_loop.max_passes = 3;
+    bad.upper_loop.damping_alpha = 0.0f;
+    bad.upper_loop.has_trained_g_res = false;
+    assert(!bad.validate(err));
+  }
+  std::printf("[PASS] test_arch_validation\n");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full Proportional RoPE Split-Half Layout Verification
+// ---------------------------------------------------------------------------
+void test_proportional_rope_split_half() {
+  constexpr int32_t kHd = 512;
+  constexpr double kTheta = 1000000.0;
+  constexpr double kPartial = 0.25;
+  auto cs = build_gemma4_rope_table(16, kHd, kTheta, kPartial);
+
+  for (int32_t pos : {1, 7, 13}) {
+    const float* row = cs.data() + static_cast<size_t>(pos) * kHd;
+    std::vector<float> x(kHd);
+    for (int32_t d = 0; d < kHd; ++d) x[static_cast<size_t>(d)] = 0.01f * static_cast<float>(d + 1);
+    std::vector<float> y = x;
+    detail::apply_rope_split_half_host(y.data(), 1, kHd, row);
+
+    // Index 0 pairs with 256 (inv_freq = 1.0).
+    {
+      const double c0 = std::cos(static_cast<double>(pos));
+      const double s0 = std::sin(static_cast<double>(pos));
+      const float exp_0 = static_cast<float>(x[0] * c0 - x[256] * s0);
+      const float exp_256 = static_cast<float>(x[256] * c0 + x[0] * s0);
+      assert(std::fabs(y[0] - exp_0) < 1e-6f);
+      assert(std::fabs(y[256] - exp_256) < 1e-6f);
+    }
+    // Index 63 pairs with 319 (inv_freq = 1e6^(-126/512)).
+    {
+      const double freq63 = 1.0 / std::pow(kTheta, 126.0 / 512.0);
+      const double c63 = std::cos(static_cast<double>(pos) * freq63);
+      const double s63 = std::sin(static_cast<double>(pos) * freq63);
+      const float exp_63 = static_cast<float>(x[63] * c63 - x[319] * s63);
+      const float exp_319 = static_cast<float>(x[319] * c63 + x[63] * s63);
+      assert(std::fabs(y[63] - exp_63) < 1e-6f);
+      assert(std::fabs(y[319] - exp_319) < 1e-6f);
+    }
+    // Indices 64..255 and 320..511 remain strictly unrotated.
+    for (int32_t idx : {64, 128, 255, 320, 400, 511}) {
+      assert(std::fabs(y[static_cast<size_t>(idx)] - x[static_cast<size_t>(idx)]) < 1e-7f);
+    }
+  }
+  std::printf("[PASS] test_proportional_rope_split_half (0,63,64,256,319,320)\n");
+}
+
+// ---------------------------------------------------------------------------
+// 3. Multi-Block N*128 TurboQuant KV (B=2 for 256, B=4 for 512)
+// ---------------------------------------------------------------------------
+void test_multiblock_turboquant_kv() {
+  using namespace kps::keel::tq_kv;
+
+  // Verify exact page & byte sizes from contract.
+  assert(kv_head_total_bytes(VellumKvQuantMode::FP16, 256) == 512u);
+  assert(kv_head_total_bytes(VellumKvQuantMode::TQ8, 256) == 260u);
+  assert(kv_head_total_bytes(VellumKvQuantMode::TQ4, 256) == 132u);
+  assert(kv_head_total_bytes(VellumKvQuantMode::FP16, 512) == 1024u);
+  assert(kv_head_total_bytes(VellumKvQuantMode::TQ8, 512) == 520u);
+  assert(kv_head_total_bytes(VellumKvQuantMode::TQ4, 512) == 264u);
+
+  KvPageSoaLayout sl_fp16{VellumKvQuantMode::FP16, 64, 1, 256};
+  KvPageSoaLayout sl_tq8{VellumKvQuantMode::TQ8, 64, 1, 256};
+  KvPageSoaLayout sl_tq4{VellumKvQuantMode::TQ4, 64, 1, 256};
+  KvPageSoaLayout fl_fp16{VellumKvQuantMode::FP16, 64, 1, 512};
+  KvPageSoaLayout fl_tq8{VellumKvQuantMode::TQ8, 64, 1, 512};
+  KvPageSoaLayout fl_tq4{VellumKvQuantMode::TQ4, 64, 1, 512};
+  assert(sl_fp16.page_bytes() == 65536u);
+  assert(sl_tq8.page_bytes() == 33280u);
+  assert(sl_tq4.page_bytes() == 16896u);
+  assert(fl_fp16.page_bytes() == 131072u);
+  assert(fl_tq8.page_bytes() == 66560u);
+  assert(fl_tq4.page_bytes() == 33792u);
+
+  std::mt19937 rng(42);
+  std::normal_distribution<float> gauss(0.0f, 1.0f);
+  for (int32_t hd : {256, 512}) {
+    const int32_t B = hd / 128;
+    std::vector<float> q(static_cast<size_t>(hd)), k(static_cast<size_t>(hd));
+    double true_dot = 0.0;
+    for (int32_t d = 0; d < hd; ++d) {
+      q[static_cast<size_t>(d)] = gauss(rng) * ((d % 37 == 0) ? 5.0f : 1.0f);
+      k[static_cast<size_t>(d)] = gauss(rng) * ((d % 37 == 0) ? 5.0f : 1.0f);
+      true_dot += static_cast<double>(q[static_cast<size_t>(d)]) * k[static_cast<size_t>(d)];
+    }
+
+    std::vector<float> q_rot = q;
+    assert(fwht_n128_host(q_rot.data(), hd, false));
+
+    std::vector<int8_t> k_tq8(static_cast<size_t>(hd));
+    std::vector<uint16_t> sc8(static_cast<size_t>(B));
+    assert(tq8_quantize_n128_host(k.data(), hd, k_tq8.data(), sc8.data()));
+    std::vector<float> k_deq8(static_cast<size_t>(hd));
+    assert(tq8_dequantize_n128_host(k_tq8.data(), sc8.data(), hd, k_deq8.data()));
+
+    double dot8 = 0.0;
+    for (int32_t d = 0; d < hd; ++d) dot8 += q_rot[static_cast<size_t>(d)] * k_deq8[static_cast<size_t>(d)];
+    assert(std::fabs(dot8 - true_dot) / std::max(1.0, std::fabs(true_dot)) < 0.01);
+
+    std::vector<uint8_t> k_tq4(static_cast<size_t>(hd / 2));
+    std::vector<uint16_t> sc4(static_cast<size_t>(B));
+    assert(tq4_quantize_n128_host(k.data(), hd, true, k_tq4.data(), sc4.data()));
+    std::vector<float> k_deq4(static_cast<size_t>(hd));
+    assert(tq4_dequantize_n128_host(k_tq4.data(), sc4.data(), hd, k_deq4.data()));
+
+    double dot4 = 0.0;
+    for (int32_t d = 0; d < hd; ++d) dot4 += q_rot[static_cast<size_t>(d)] * k_deq4[static_cast<size_t>(d)];
+    assert(std::fabs(dot4 - true_dot) / std::max(1.0, std::fabs(true_dot)) < 0.15);
+  }
+  std::printf("[PASS] test_multiblock_turboquant_kv (B=2/256, B=4/512)\n");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Synthetic Gemma-4 Dual Loader & End-to-End Parity Fixtures
+// ---------------------------------------------------------------------------
+Gemma4ArchConfig make_synth_arch(int32_t n_shared = 2) {
+  Gemma4ArchConfig cfg;
+  cfg.vocab_size = 256u;
+  cfg.vocab_size_per_layer_input = 256u;
+  cfg.hidden_size = 256;
+  cfg.num_hidden_layers = 2 + n_shared;
+  cfg.num_attention_heads = 2;
+  cfg.num_key_value_heads = 1;
+  cfg.head_dim = 256;
+  cfg.global_head_dim = 512;
+  cfg.intermediate_size = 512;
+  cfg.ple_dim = 128;
+  cfg.sliding_window = 512;
+  cfg.num_kv_shared_layers = n_shared;
+  cfg.max_position_embeddings = 2048;
+  cfg.use_double_wide_mlp = true;
+  cfg.final_logit_softcapping = 30.0f;
+  cfg.layer_types = {
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  for (int32_t i = 0; i < n_shared; ++i) {
+    cfg.layer_types.push_back((i % 2 == 0) ? Gemma4LayerType::SlidingAttention
+                                           : Gemma4LayerType::FullAttention);
+  }
+  cfg.upper_loop.start_layer = 2;
+  cfg.upper_loop.end_layer = 2 + n_shared;
+  cfg.upper_loop.default_passes = 1;
+  cfg.upper_loop.max_passes = 4;
+  cfg.upper_loop.damping_alpha = 0.25f;
+  cfg.recompute_kv_producer_and_head_dims();
+  return cfg;
+}
+
+std::vector<SynthTensor> build_synth_tensors(const Gemma4ArchConfig& cfg) {
+  std::mt19937 rng(20261217);
+  auto rand_vec = [&](size_t n, float scale) {
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+    return v;
+  };
+  auto ones_vec = [](size_t n) { return std::vector<float>(n, 1.0f); };
+
+  const int32_t h = cfg.hidden_size;
+  const int32_t l = cfg.num_hidden_layers;
+  const int32_t ple_d = cfg.ple_dim;
+
+  std::vector<SynthTensor> ts;
+  ts.push_back({"model.language_model.embed_tokens.weight", {cfg.vocab_size, static_cast<uint64_t>(h)}, false,
+                rand_vec(static_cast<size_t>(cfg.vocab_size) * h, 0.02f)});
+  ts.push_back({"model.language_model.embed_tokens_per_layer.weight",
+                {cfg.vocab_size_per_layer_input, static_cast<uint64_t>(l * ple_d)}, false,
+                rand_vec(static_cast<size_t>(cfg.vocab_size_per_layer_input) * l * ple_d, 0.02f)});
+  ts.push_back({"model.language_model.per_layer_model_projection.weight",
+                {static_cast<uint64_t>(l * ple_d), static_cast<uint64_t>(h)}, false,
+                rand_vec(static_cast<size_t>(l * ple_d) * h, 0.04f)});
+  ts.push_back({"model.language_model.per_layer_projection_norm.weight",
+                {static_cast<uint64_t>(ple_d)}, false, ones_vec(static_cast<size_t>(ple_d))});
+  ts.push_back({"model.language_model.norm.weight",
+                {static_cast<uint64_t>(h)}, false, ones_vec(static_cast<size_t>(h))});
+
+  ts.push_back({"choice_lm.e_letters", {26u, static_cast<uint64_t>(h)}, true,
+                rand_vec(26u * static_cast<size_t>(h), 0.1f)});
+  ts.push_back({"choice_lm.log_tau", {1u}, true, {0.15f}});
+
+  // ClippableLinear bound test tensors (mapped in both Safetensors & GGUF).
+  ts.push_back({"model.vision_tower.encoder.layers.0.self_attn.q_proj.input_min", {}, false, {-6.0f}});
+  ts.push_back({"model.vision_tower.encoder.layers.0.self_attn.q_proj.input_max", {}, false, {6.0f}});
+  ts.push_back({"model.vision_tower.encoder.layers.0.self_attn.q_proj.output_min", {}, false, {-12.0f}});
+  ts.push_back({"model.vision_tower.encoder.layers.0.self_attn.q_proj.output_max", {}, false, {12.0f}});
+
+  for (int32_t i = 0; i < l; ++i) {
+    const std::string pfx = "model.language_model.layers." + std::to_string(i) + ".";
+    const int32_t hd = cfg.head_dim_for_layer(i);
+    const int32_t q_out = cfg.num_attention_heads * hd;
+    const int32_t kv_out = cfg.num_key_value_heads * hd;
+    const int32_t ffn = cfg.mlp_dim_for_layer(i);
+
+    ts.push_back({pfx + "input_layernorm.weight", {static_cast<uint64_t>(h)}, false, ones_vec(h)});
+    ts.push_back({pfx + "post_attention_layernorm.weight", {static_cast<uint64_t>(h)}, false, ones_vec(h)});
+    ts.push_back({pfx + "pre_feedforward_layernorm.weight", {static_cast<uint64_t>(h)}, false, ones_vec(h)});
+    ts.push_back({pfx + "post_feedforward_layernorm.weight", {static_cast<uint64_t>(h)}, false, ones_vec(h)});
+
+    ts.push_back({pfx + "self_attn.q_proj.weight", {static_cast<uint64_t>(q_out), static_cast<uint64_t>(h)}, false,
+                  rand_vec(static_cast<size_t>(q_out) * h, 0.04f)});
+    ts.push_back({pfx + "self_attn.q_norm.weight", {static_cast<uint64_t>(hd)}, false, std::vector<float>(hd, 0.25f)});
+    ts.push_back({pfx + "self_attn.o_proj.weight", {static_cast<uint64_t>(h), static_cast<uint64_t>(q_out)}, false,
+                  rand_vec(static_cast<size_t>(h) * q_out, 0.04f)});
+
+    if (!cfg.is_kv_shared(i)) {
+      ts.push_back({pfx + "self_attn.k_proj.weight", {static_cast<uint64_t>(kv_out), static_cast<uint64_t>(h)}, false,
+                    rand_vec(static_cast<size_t>(kv_out) * h, 0.04f)});
+      ts.push_back({pfx + "self_attn.v_proj.weight", {static_cast<uint64_t>(kv_out), static_cast<uint64_t>(h)}, false,
+                    rand_vec(static_cast<size_t>(kv_out) * h, 0.04f)});
+      ts.push_back({pfx + "self_attn.k_norm.weight", {static_cast<uint64_t>(hd)}, false, std::vector<float>(hd, 0.25f)});
+    }
+
+    ts.push_back({pfx + "mlp.gate_proj.weight", {static_cast<uint64_t>(ffn), static_cast<uint64_t>(h)}, false,
+                  rand_vec(static_cast<size_t>(ffn) * h, 0.03f)});
+    ts.push_back({pfx + "mlp.up_proj.weight", {static_cast<uint64_t>(ffn), static_cast<uint64_t>(h)}, false,
+                  rand_vec(static_cast<size_t>(ffn) * h, 0.03f)});
+    ts.push_back({pfx + "mlp.down_proj.weight", {static_cast<uint64_t>(h), static_cast<uint64_t>(ffn)}, false,
+                  rand_vec(static_cast<size_t>(h) * ffn, 0.03f)});
+    ts.push_back({pfx + "per_layer_input_gate.weight", {static_cast<uint64_t>(ple_d), static_cast<uint64_t>(h)}, false,
+                  rand_vec(static_cast<size_t>(ple_d) * h, 0.04f)});
+    ts.push_back({pfx + "per_layer_projection.weight", {static_cast<uint64_t>(h), static_cast<uint64_t>(ple_d)}, false,
+                  rand_vec(static_cast<size_t>(h) * ple_d, 0.04f)});
+    ts.push_back({pfx + "post_per_layer_input_norm.weight", {static_cast<uint64_t>(h)}, false, ones_vec(h)});
+    ts.push_back({pfx + "layer_scalar", {1u}, false, {0.95f}});
+  }
+  return ts;
+}
+
+void write_synth_safetensors_dir(
+    const std::filesystem::path& dir,
+    const Gemma4ArchConfig& cfg,
+    const std::vector<SynthTensor>& ts) {
+  std::filesystem::create_directories(dir);
+  // config.json
+  {
+    std::ofstream ofs(dir / "config.json");
+    ofs << "{\n  \"text_config\": {\n"
+        << "    \"vocab_size\": " << cfg.vocab_size << ",\n"
+        << "    \"vocab_size_per_layer_input\": " << cfg.vocab_size_per_layer_input << ",\n"
+        << "    \"hidden_size\": " << cfg.hidden_size << ",\n"
+        << "    \"num_hidden_layers\": " << cfg.num_hidden_layers << ",\n"
+        << "    \"num_attention_heads\": " << cfg.num_attention_heads << ",\n"
+        << "    \"num_key_value_heads\": " << cfg.num_key_value_heads << ",\n"
+        << "    \"head_dim\": " << cfg.head_dim << ",\n"
+        << "    \"global_head_dim\": " << cfg.global_head_dim << ",\n"
+        << "    \"intermediate_size\": " << cfg.intermediate_size << ",\n"
+        << "    \"hidden_size_per_layer_input\": " << cfg.ple_dim << ",\n"
+        << "    \"sliding_window\": " << cfg.sliding_window << ",\n"
+        << "    \"num_kv_shared_layers\": " << cfg.num_kv_shared_layers << ",\n"
+        << "    \"use_double_wide_mlp\": true,\n"
+        << "    \"final_logit_softcapping\": " << cfg.final_logit_softcapping << ",\n"
+        << "    \"layer_types\": [";
+    for (size_t i = 0; i < cfg.layer_types.size(); ++i) {
+      if (i > 0) ofs << ", ";
+      ofs << "\"" << (cfg.layer_types[i] == Gemma4LayerType::FullAttention ? "full_attention" : "sliding_attention") << "\"";
+    }
+    ofs << "]\n  }\n}\n";
+  }
+
+  // model.safetensors
+  std::string hdr = "{";
+  uint64_t offset = 0;
+  std::vector<uint8_t> payload;
+  for (size_t idx = 0; idx < ts.size(); ++idx) {
+    const auto& t = ts[idx];
+    const size_t elem_b = t.is_f32 ? 4u : 2u;
+    const uint64_t n_bytes = static_cast<uint64_t>(t.data.size()) * elem_b;
+    if (idx > 0) hdr += ",";
+    hdr += "\"" + t.name + "\":{\"dtype\":\"" + (t.is_f32 ? "F32" : "BF16") + "\",\"shape\":[";
+    for (size_t s = 0; s < t.shape.size(); ++s) {
+      if (s > 0) hdr += ",";
+      hdr += std::to_string(t.shape[s]);
+    }
+    hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + n_bytes) + "]}";
+    offset += n_bytes;
+    if (t.is_f32) {
+      const auto* p = reinterpret_cast<const uint8_t*>(t.data.data());
+      payload.insert(payload.end(), p, p + n_bytes);
+    } else {
+      for (float v : t.data) write_le16(payload, quant::f32_to_bf16(v));
+    }
+  }
+  hdr += "}";
+
+  std::ofstream ofs(dir / "model.safetensors", std::ios::binary);
+  const uint64_t hlen = hdr.size();
+  ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+  ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+  ofs.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+}
+
+void write_synth_gguf(
+    const std::filesystem::path& path,
+    const Gemma4ArchConfig& cfg,
+    const std::vector<SynthTensor>& ts) {
+  // Emit a GGUF v3 file with gemma4.* metadata and GGUF-style tensor names.
+  std::vector<uint8_t> out;
+  out.insert(out.end(), {'G', 'G', 'U', 'F'});
+  write_le32(out, 3u);
+  write_le64(out, ts.size());
+  write_le64(out, 15u);  // n_kv
+
+  auto add_kv_u64 = [&](std::string_view k, uint64_t v) {
+    write_gguf_str(out, k);
+    write_le32(out, 10u);  // Uint64
+    write_le64(out, v);
+  };
+  auto add_kv_f32 = [&](std::string_view k, float v) {
+    write_gguf_str(out, k);
+    write_le32(out, 6u);  // Float32
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    write_le32(out, bits);
+  };
+  auto add_kv_bool = [&](std::string_view k, bool v) {
+    write_gguf_str(out, k);
+    write_le32(out, 7u);  // Bool
+    out.push_back(v ? 1u : 0u);
+  };
+
+  add_kv_u64("gemma4.vocab_size", cfg.vocab_size);
+  add_kv_u64("gemma4.embedding_length", static_cast<uint64_t>(cfg.hidden_size));
+  add_kv_u64("gemma4.block_count", static_cast<uint64_t>(cfg.num_hidden_layers));
+  add_kv_u64("gemma4.attention.head_count", static_cast<uint64_t>(cfg.num_attention_heads));
+  add_kv_u64("gemma4.attention.head_count_kv", static_cast<uint64_t>(cfg.num_key_value_heads));
+  add_kv_u64("gemma4.attention.key_length", static_cast<uint64_t>(cfg.head_dim));
+  add_kv_u64("gemma4.attention.global_key_length", static_cast<uint64_t>(cfg.global_head_dim));
+  add_kv_u64("gemma4.feed_forward_length", static_cast<uint64_t>(cfg.intermediate_size));
+  add_kv_u64("gemma4.sliding_window", static_cast<uint64_t>(cfg.sliding_window));
+  add_kv_u64("gemma4.ple_dim", static_cast<uint64_t>(cfg.ple_dim));
+  add_kv_u64("gemma4.num_kv_shared_layers", static_cast<uint64_t>(cfg.num_kv_shared_layers));
+  add_kv_f32("gemma4.final_logit_softcapping", cfg.final_logit_softcapping);
+  add_kv_bool("gemma4.use_double_wide_mlp", cfg.use_double_wide_mlp);
+
+  // Explicit array metadata: layer_types & kv_producer_layer
+  write_gguf_str(out, "gemma4.layer_types");
+  write_le32(out, 9u);  // Array
+  write_le32(out, 8u);  // String
+  write_le64(out, cfg.layer_types.size());
+  for (auto lt : cfg.layer_types) {
+    write_gguf_str(out, lt == Gemma4LayerType::FullAttention ? "full_attention" : "sliding_attention");
+  }
+
+  write_gguf_str(out, "gemma4.kv_producer_layer");
+  write_le32(out, 9u);  // Array
+  write_le32(out, 5u);  // Int32
+  write_le64(out, cfg.kv_producer_layer.size());
+  for (int32_t p : cfg.kv_producer_layer) {
+    write_le32(out, static_cast<uint32_t>(p));
+  }
+
+  uint64_t rel_off = 0u;
+  std::vector<uint8_t> payload;
+  for (const auto& t : ts) {
+    std::string gname = t.name;
+    // Map vision.blk.0.* in GGUF to exercise GGUF->HF ClippableLinear lookup!
+    const std::string vpfx = "model.vision_tower.encoder.layers.";
+    if (gname.rfind(vpfx, 0) == 0) {
+      gname = "vision.blk." + gname.substr(vpfx.size());
+    }
+    write_gguf_str(out, gname);
+    const uint32_t nd = t.shape.empty() ? 1u : static_cast<uint32_t>(t.shape.size());
+    write_le32(out, nd);
+    if (t.shape.empty()) {
+      write_le64(out, 1u);
+    } else {
+      for (uint32_t d = nd; d > 0; --d) write_le64(out, t.shape[d - 1u]);
+    }
+    write_le32(out, t.is_f32 ? 0u : 30u);  // F32 or BF16
+    write_le64(out, rel_off);
+
+    const size_t n_b = t.data.size() * (t.is_f32 ? 4u : 2u);
+    if (t.is_f32) {
+      const auto* p = reinterpret_cast<const uint8_t*>(t.data.data());
+      payload.insert(payload.end(), p, p + n_b);
+    } else {
+      for (float v : t.data) write_le16(payload, quant::f32_to_bf16(v));
+    }
+    const size_t pad = (32u - (n_b % 32u)) % 32u;
+    payload.resize(payload.size() + pad, 0u);
+    rel_off += n_b + pad;
+  }
+
+  while ((out.size() % 32u) != 0u) out.push_back(0u);
+  out.insert(out.end(), payload.begin(), payload.end());
+
+  std::ofstream ofs(path, std::ios::binary);
+  ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+}
+
+void test_synthetic_dual_loader_and_engine() {
+  const auto unique_tag =
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
+      std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / ("annul_gemma4_m2_test_" + unique_tag);
+  std::filesystem::remove_all(tmp_root);
+  const auto st_dir = tmp_root / "st_bundle";
+  const auto gguf_path = tmp_root / "synth.gguf";
+
+  const auto cfg = make_synth_arch(2);
+  const auto ts = build_synth_tensors(cfg);
+  write_synth_safetensors_dir(st_dir, cfg, ts);
+  write_synth_gguf(gguf_path, cfg, ts);
+
+  Gemma4ModelArchive st_arc, gguf_arc;
+  std::string err;
+  assert(st_arc.open(st_dir.string(), err));
+  assert(gguf_arc.open(gguf_path.string(), err));
+  assert(!st_arc.is_gguf());
+  assert(gguf_arc.is_gguf());
+  assert(st_arc.weights_sha256_hex().size() == 64u);
+  assert(gguf_arc.weights_sha256_hex().size() == 64u);
+
+  // Verify ClippableLinear bounds loaded cleanly in both Safetensors and GGUF.
+  Gemma4ClippableBounds b_st{}, b_gguf{};
+  assert(st_arc.read_clipped_bounds(
+      "model.vision_tower.encoder.layers.0.self_attn.q_proj", true, b_st, err));
+  assert(gguf_arc.read_clipped_bounds(
+      "model.vision_tower.encoder.layers.0.self_attn.q_proj", true, b_gguf, err));
+  assert(b_st.input_min == -6.0f && b_st.output_max == 12.0f);
+  assert(b_gguf.input_min == -6.0f && b_gguf.output_max == 12.0f);
+
+  // Build CPU BF16 reference engine (from Safetensors), CPU Profile B engine (from GGUF),
+  // and Metal engine (if compiled with ANNUL_HAS_CATALYST_METAL).
+  Gemma4Engine cpu_ref, cpu_gguf_bf16, cpu_gguf_q8;
+  Gemma4EngineOptions opt_ref;
+  opt_ref.backend = Gemma4BackendKind::Cpu;
+  opt_ref.vram_profile = Gemma4VramProfile::ProfileA_Bf16;
+  opt_ref.max_full_ctx = 1024;
+  opt_ref.run_all_upper_tokens = true;
+  assert(cpu_ref.init(st_arc, opt_ref, err));
+
+  auto opt_gguf_bf16 = opt_ref;
+  opt_gguf_bf16.run_all_upper_tokens = false;
+  assert(cpu_gguf_bf16.init(gguf_arc, opt_gguf_bf16, err));
+
+  Gemma4EngineOptions opt_q8;
+  opt_q8.backend = Gemma4BackendKind::Cpu;
+  opt_q8.vram_profile = Gemma4VramProfile::ProfileB_HybridQ8;
+  opt_q8.max_full_ctx = 1024;
+  assert(cpu_gguf_q8.init(gguf_arc, opt_q8, err));
+
+  // Verify Safetensors BF16 vs GGUF BF16 & Q8_0 parity across 16, 511, 512, 513, 575, 576, 577!
+  for (int len : {16, 511, 512, 513, 575, 576, 577}) {
+    std::vector<uint32_t> ids(static_cast<size_t>(len));
+    for (int i = 0; i < len; ++i) ids[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 17 + 3) % 256);
+
+    Gemma4ForwardResult r_ref{}, r_gbf{}, r_q8{};
+    assert(cpu_ref.forward_tokens(ids, 1, true, r_ref, err));
+    assert(cpu_gguf_bf16.forward_tokens(ids, 1, true, r_gbf, err));
+    assert(cpu_gguf_q8.forward_tokens(ids, 1, true, r_q8, err));
+
+    const float gbf_diff = max_abs_diff(r_ref.logits, r_gbf.logits);
+    const float lm_diff = max_abs_diff(r_ref.logits, r_q8.logits);
+    std::printf("  len=%d st_vs_gguf_bf16=%.6f bf16_vs_q8=%.6f\n", len, gbf_diff, lm_diff);
+    assert(gbf_diff < 1e-5f);
+    assert(lm_diff < 0.05f);
+    assert(argmax_vec(r_ref.logits) == argmax_vec(r_q8.logits));
+
+    // Also test non-aligned chunking vs one-shot on cpu_ref!
+    cpu_ref.reset_slot(1);
+    const size_t split_a = static_cast<size_t>(std::min(len, 17));
+    Gemma4ForwardResult r_chunk{};
+    assert(cpu_ref.prefill_and_eval(1, ids.data(), split_a, nullptr, 0, 1, false, false, r_chunk, err));
+    if (split_a < ids.size()) {
+      assert(cpu_ref.prefill_and_eval(
+          1, ids.data() + split_a, ids.size() - split_a, nullptr, 0, 1, true, false, r_chunk, err));
+    } else {
+      assert(cpu_ref.forward_tokens(ids, 1, true, r_chunk, err));
+    }
+    assert(max_abs_diff(r_ref.logits, r_chunk.logits) < 1e-5f);
+  }
+  std::printf("[PASS] test_synthetic_dual_loader_and_boundaries (16,511,512,513,575,576,577)\n");
+
+  // Non-aligned chunk boundaries starting at 17, 509, 573 (crossing 511/512/513 and 575/576/577).
+  {
+    std::vector<uint32_t> ids(640);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<uint32_t>((i * 29 + 7) % 256);
+    Gemma4ForwardResult r_one{};
+    assert(cpu_ref.forward_tokens(ids, 1, true, r_one, err));
+
+    cpu_ref.reset_slot(1);
+    size_t pos = 0;
+    for (size_t step : {size_t(17), size_t(492), size_t(64), size_t(67)}) {
+      const bool last = (pos + step == ids.size());
+      Gemma4ForwardResult r_part{};
+      assert(cpu_ref.prefill_and_eval(1, ids.data() + pos, step, nullptr, 0, 1, last, false, r_part, err));
+      pos += step;
+      if (last) {
+        assert(max_abs_diff(r_one.logits, r_part.logits) < 1e-5f);
+      }
+    }
+  }
+  std::printf("[PASS] test_non_aligned_chunk_starts (17, 509, 573)\n");
+
+  // Cancel + SWA ring rollback across wrapped 576-slot ring!
+  {
+    std::vector<uint32_t> base_ids(580);
+    for (size_t i = 0; i < base_ids.size(); ++i) base_ids[i] = static_cast<uint32_t>((i * 11 + 5) % 256);
+    std::vector<uint32_t> suffix(40, 42u);
+    std::vector<uint32_t> poison(130, 99u);
+
+    cpu_ref.reset_slot(0);
+    Gemma4ForwardResult tmp{};
+    assert(cpu_ref.prefill_and_eval(0, base_ids.data(), base_ids.size(), nullptr, 0, 1, false, false, tmp, err));
+    const auto cp = cpu_ref.save_seal_checkpoint(0, 1001u);
+
+    // Run clean suffix on slot 1 from same prefix for ground truth.
+    cpu_ref.reset_slot(1);
+    assert(cpu_ref.prefill_and_eval(1, base_ids.data(), base_ids.size(), nullptr, 0, 1, false, false, tmp, err));
+    Gemma4ForwardResult r_clean{};
+    assert(cpu_ref.prefill_and_eval(1, suffix.data(), suffix.size(), nullptr, 0, 1, true, false, r_clean, err));
+
+    // Poison slot 0 (overwriting wrapped SWA ring slots!) and cancel mid-prefill via cancel_cb.
+    int subchunk_calls = 0;
+    Gemma4ForwardResult r_cancel{};
+    const bool ok = cpu_ref.prefill_and_eval(
+        0, poison.data(), poison.size(), nullptr, 0, 1, false, false, r_cancel, err, nullptr,
+        [&]() { return (++subchunk_calls) >= 2; });
+    assert(!ok);
+    assert(cpu_ref.slot_seq_len(0) == 580 + 64);
+    assert(cpu_ref.rollback_slot(cp, err));
+    assert(cpu_ref.slot_seq_len(0) == 580);
+
+    Gemma4ForwardResult r_after{};
+    assert(cpu_ref.prefill_and_eval(0, suffix.data(), suffix.size(), nullptr, 0, 1, true, false, r_after, err));
+    assert(max_abs_diff(r_clean.logits, r_after.logits) < 1e-6f);
+  }
+  std::printf("[PASS] test_cancel_and_swa_ring_rollback\n");
+
+  // Upper-loop loop_passes = 1 exact identity vs loop_passes = 3 non-degenerate recurrence.
+  {
+    std::vector<uint32_t> ids = {2, 11, 22, 33, 44};
+    Gemma4ForwardResult r_p1{}, r_p3{};
+    assert(cpu_gguf_q8.forward_tokens(ids, 1, true, r_p1, err));
+    assert(cpu_gguf_q8.forward_tokens(ids, 3, true, r_p3, err));
+    const float diff = max_abs_diff(r_p1.last_hidden, r_p3.last_hidden);
+    assert(diff > 1e-4f);
+    for (float x : r_p3.last_hidden) assert(std::isfinite(x));
+  }
+  std::printf("[PASS] test_upper_loop_passes_1_vs_3\n");
+
+  // TQ8 & TQ4 KV modes vs FP16 KV mode.
+  {
+    std::vector<uint32_t> ids = {2, 5, 19, 41, 88, 120};
+    Gemma4ForwardResult r_fp16{}, r_tq8{};
+    assert(cpu_ref.forward_tokens(ids, 1, true, r_fp16, err));
+
+    Gemma4Engine cpu_tq8;
+    auto opt_tq8 = opt_ref;
+    opt_tq8.kv_mode = tq_kv::VellumKvQuantMode::TQ8;
+    assert(cpu_tq8.init(st_arc, opt_tq8, err));
+    assert(cpu_tq8.forward_tokens(ids, 1, true, r_tq8, err));
+    assert(max_abs_diff(r_fp16.logits, r_tq8.logits) < 0.02f);
+  }
+  std::printf("[PASS] test_tq8_kv_mode_parity\n");
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  // Metal MSL 3.1 vs CPU parity on synthetic model (both lm_head and choice_lm).
+  {
+    Gemma4Engine metal_eng;
+    Gemma4EngineOptions opt_m;
+    opt_m.backend = Gemma4BackendKind::Metal;
+    opt_m.vram_profile = Gemma4VramProfile::ProfileB_HybridQ8;
+    opt_m.max_full_ctx = 1024;
+    assert(metal_eng.init(st_arc, opt_m, err));
+    assert(metal_eng.active_backend() == Gemma4BackendKind::Metal);
+    assert(metal_eng.vram_usage().unified_memory);
+
+    cpu_ref.reset_slot(0);
+    cpu_gguf_q8.reset_slot(0);
+    metal_eng.reset_slot(0);
+    for (int len : {1, 2, 16, 511, 512, 513}) {
+      std::vector<uint32_t> ids(static_cast<size_t>(len));
+      for (int i = 0; i < len; ++i) ids[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 17 + 3) % 256);
+
+      Gemma4ForwardResult r_cpu{}, r_q8{}, r_mtl{};
+      assert(cpu_ref.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cpu, err));
+      cpu_ref.reset_slot(0);
+      assert(cpu_gguf_q8.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_q8, err));
+      cpu_gguf_q8.reset_slot(0);
+      assert(metal_eng.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_mtl, err));
+      metal_eng.reset_slot(0);
+
+      const float h_diff = max_abs_diff(r_q8.last_hidden, r_mtl.last_hidden);
+      const float lm_diff = max_abs_diff(r_cpu.logits, r_mtl.logits);
+      const float q8_vs_mtl = max_abs_diff(r_q8.logits, r_mtl.logits);
+      float choice_diff = 0.0f;
+      for (size_t c = 0; c < 26u; ++c) {
+        choice_diff = std::max(choice_diff, std::fabs(r_q8.choice_logits[c] - r_mtl.choice_logits[c]));
+      }
+      std::printf("  [METAL] len=%d h_diff=%.6f cpu_bf16_vs_mtl=%.6f cpu_q8_vs_mtl=%.6f choice_diff=%.6f "
+                  "q8_h0=%.5f mtl_h0=%.5f\n",
+                  len, h_diff, lm_diff, q8_vs_mtl, choice_diff,
+                  r_q8.last_hidden[0], r_mtl.last_hidden[0]);
+      assert(q8_vs_mtl < 1e-3f);
+      assert(lm_diff < 0.05f);
+      assert(choice_diff < 0.05f);
+      assert(argmax_vec(r_cpu.logits) == argmax_vec(r_mtl.logits));
+    }
+    std::printf("[PASS] test_metal_msl31_synth_parity (lm_head + choice_lm)\n");
+  }
+#endif
+
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  // Vulkan compute vs CPU parity on synthetic model (ProfileA BF16 + ProfileB Q8 + SWA rollback + loop_passes).
+  {
+    Gemma4Engine vk_eng;
+    Gemma4EngineOptions opt_v;
+    opt_v.backend = Gemma4BackendKind::Vulkan;
+    opt_v.vram_profile = Gemma4VramProfile::ProfileA_Bf16;
+    opt_v.max_full_ctx = 1024;
+    std::string verr;
+    if (!vk_eng.init(st_arc, opt_v, verr)) {
+      std::printf("[SKIP] test_vulkan_synth_parity (no Vulkan compute device available: %s)\n",
+                  verr.c_str());
+    } else {
+      assert(vk_eng.active_backend() == Gemma4BackendKind::Vulkan);
+      cpu_ref.reset_slot(0);
+      vk_eng.reset_slot(0);
+      for (int len : {1, 2, 16, 511, 512, 513, 577}) {
+        std::vector<uint32_t> ids(static_cast<size_t>(len));
+        for (int i = 0; i < len; ++i) {
+          ids[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 17 + 3) % 256);
+        }
+        Gemma4ForwardResult r_cpu{}, r_vk{};
+        assert(cpu_ref.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cpu, err));
+        cpu_ref.reset_slot(0);
+        assert(vk_eng.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_vk, err));
+        vk_eng.reset_slot(0);
+
+        const float h_diff = max_abs_diff(r_cpu.last_hidden, r_vk.last_hidden);
+        const float lm_diff = max_abs_diff(r_cpu.logits, r_vk.logits);
+        float choice_diff = 0.0f;
+        for (size_t c = 0; c < 26u; ++c) {
+          choice_diff = std::max(choice_diff, std::fabs(r_cpu.choice_logits[c] - r_vk.choice_logits[c]));
+        }
+        std::printf("  [VULKAN BF16] len=%d h_diff=%.6f lm_diff=%.6f choice_diff=%.6f\n",
+                    len, h_diff, lm_diff, choice_diff);
+        assert(h_diff < 5e-3f);
+        assert(lm_diff < 0.05f);
+        assert(choice_diff < 0.05f);
+        assert(argmax_vec(r_cpu.logits) == argmax_vec(r_vk.logits));
+      }
+
+      // Verify Vulkan loop_passes=3 vs CPU loop_passes=3 (both with T=1 upper slice).
+      {
+        std::vector<uint32_t> ids = {2, 11, 22, 33, 44};
+        Gemma4ForwardResult r_cp3{}, r_vk1{}, r_vk3{};
+        assert(cpu_gguf_bf16.forward_tokens(ids, 3, true, r_cp3, err));
+        assert(vk_eng.forward_tokens(ids, 1, true, r_vk1, err));
+        assert(vk_eng.forward_tokens(ids, 3, true, r_vk3, err));
+        assert(max_abs_diff(r_vk1.last_hidden, r_vk3.last_hidden) > 1e-4f);
+        assert(max_abs_diff(r_cp3.logits, r_vk3.logits) < 0.05f);
+      }
+
+      // Verify Vulkan SWA ring checkpoint + rollback across 580+64 boundary.
+      {
+        std::vector<uint32_t> base_ids(580);
+        for (size_t i = 0; i < base_ids.size(); ++i) base_ids[i] = static_cast<uint32_t>((i * 11 + 5) % 256);
+        std::vector<uint32_t> suffix(40, 42u);
+        std::vector<uint32_t> poison(130, 99u);
+        vk_eng.reset_slot(0);
+        vk_eng.reset_slot(1);
+        Gemma4ForwardResult tmp{}, r_clean{}, r_after{};
+        assert(vk_eng.prefill_and_eval(0, base_ids.data(), base_ids.size(), nullptr, 0, 1, false, false, tmp, err));
+        const auto cp = vk_eng.save_seal_checkpoint(0, 77u);
+        assert(vk_eng.prefill_and_eval(1, base_ids.data(), base_ids.size(), nullptr, 0, 1, false, false, tmp, err));
+        assert(vk_eng.prefill_and_eval(1, suffix.data(), suffix.size(), nullptr, 0, 1, true, false, r_clean, err));
+        int sub = 0;
+        assert(!vk_eng.prefill_and_eval(0, poison.data(), poison.size(), nullptr, 0, 1, false, false, tmp, err,
+                                        nullptr, [&]() { return (++sub) >= 2; }));
+        assert(vk_eng.rollback_slot(cp, err));
+        assert(vk_eng.prefill_and_eval(0, suffix.data(), suffix.size(), nullptr, 0, 1, true, false, r_after, err));
+        assert(max_abs_diff(r_clean.logits, r_after.logits) < 1e-4f);
+      }
+      vk_eng.shutdown();
+
+      // Verify Vulkan Q8_0 parity vs CPU Q8_0.
+      Gemma4Engine vk_q8;
+      opt_v.vram_profile = Gemma4VramProfile::ProfileB_HybridQ8;
+      assert(vk_q8.init(st_arc, opt_v, err));
+      std::vector<uint32_t> ids = {2, 5, 19, 41, 88, 120};
+      Gemma4ForwardResult r_cq8{}, r_vq8{};
+      cpu_gguf_q8.reset_slot(0);
+      assert(cpu_gguf_q8.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cq8, err));
+      assert(vk_q8.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_vq8, err));
+      assert(max_abs_diff(r_cq8.logits, r_vq8.logits) < 0.05f);
+      std::printf("[PASS] test_vulkan_synth_parity (BF16 + Q8_0 + loop_passes + SWA rollback)\n");
+    }
+  }
+#endif
+
+  // Red-Team validation guards:
+  // 1) Auto + non-FP16 KV falls back cleanly (never aborts init on Vulkan=FP16-only).
+  {
+    Gemma4Engine auto_tq8;
+    auto opt_a = opt_ref;
+    opt_a.backend = Gemma4BackendKind::Auto;
+    opt_a.kv_mode = tq_kv::VellumKvQuantMode::TQ8;
+    assert(auto_tq8.init(st_arc, opt_a, err));
+  }
+  // 2) max_full_ctx > max_position_embeddings fails closed.
+  {
+    Gemma4Engine bad_ctx;
+    auto opt_c = opt_ref;
+    opt_c.max_full_ctx = st_arc.arch().max_position_embeddings + 1;
+    assert(!bad_ctx.init(st_arc, opt_c, err));
+  }
+  // 3) run_all_upper_tokens && n_tokens > 1 && loop_passes > 1 fails closed.
+  {
+    std::vector<uint32_t> ids = {2, 11, 22, 33};
+    Gemma4ForwardResult r_bad{};
+    assert(!cpu_ref.forward_tokens(ids, 2, true, r_bad, err));
+  }
+  // 4) Invalid config.json upper_loop bounds and invalid layer_types fail closed.
+  {
+    const auto bad_dir = tmp_root / "bad_cfg";
+    std::filesystem::create_directories(bad_dir);
+    std::filesystem::copy_file(st_dir / "model.safetensors", bad_dir / "model.safetensors",
+                               std::filesystem::copy_options::overwrite_existing);
+    {
+      std::ofstream ofs(bad_dir / "config.json");
+      ofs << R"({"text_config":{"vocab_size":256,"hidden_size":128,"num_hidden_layers":35,"num_attention_heads":4,"num_key_value_heads":1,"head_dim":128,"global_head_dim":256,"intermediate_size":256,"hidden_size_per_layer_input":64,"num_kv_shared_layers":20,"upper_loop":{"start_layer":5,"end_layer":35,"max_passes":3}}})";
+    }
+    Gemma4ModelArchive bad_arc;
+    assert(!bad_arc.open(bad_dir.string(), err));
+    {
+      std::ofstream ofs(bad_dir / "config.json");
+      ofs << R"({"text_config":{"vocab_size":256,"hidden_size":128,"num_hidden_layers":35,"num_attention_heads":4,"num_key_value_heads":1,"head_dim":128,"global_head_dim":256,"intermediate_size":256,"hidden_size_per_layer_input":64,"num_kv_shared_layers":20,"layer_types":["sliding_attention","bogus_type"]}})";
+    }
+    assert(!bad_arc.open(bad_dir.string(), err));
+  }
+  // 5) Multi-slot concurrent prefill/eval across distinct slots 0 and 1.
+  {
+    Gemma4Engine ms_eng;
+    auto opt_ms = opt_ref;
+    opt_ms.backend = Gemma4BackendKind::Auto;
+    opt_ms.max_slots = 2;
+    assert(ms_eng.init(st_arc, opt_ms, err));
+    std::vector<uint32_t> ids0 = {2, 7, 15, 29, 55, 81};
+    std::vector<uint32_t> ids1 = {3, 19, 31, 47, 73, 99, 121};
+    Gemma4ForwardResult ref0{}, ref1{}, conc0{}, conc1{};
+    assert(ms_eng.prefill_and_eval(0, ids0.data(), ids0.size(), nullptr, 0, 1, true, true, ref0, err));
+    assert(ms_eng.prefill_and_eval(1, ids1.data(), ids1.size(), nullptr, 0, 1, true, true, ref1, err));
+    ms_eng.reset_slot(0);
+    ms_eng.reset_slot(1);
+    bool ok0 = false, ok1 = false;
+    std::string e0, e1;
+    std::thread t0([&]() {
+      ok0 = ms_eng.prefill_and_eval(0, ids0.data(), ids0.size(), nullptr, 0, 1, true, true, conc0, e0);
+    });
+    std::thread t1([&]() {
+      ok1 = ms_eng.prefill_and_eval(1, ids1.data(), ids1.size(), nullptr, 0, 1, true, true, conc1, e1);
+    });
+    t0.join();
+    t1.join();
+    assert(ok0 && ok1);
+    assert(max_abs_diff(ref0.logits, conc0.logits) < 1e-5f);
+    assert(max_abs_diff(ref1.logits, conc1.logits) < 1e-5f);
+  }
+  std::printf("[PASS] test_redteam_guards_and_multislot_concurrency\n");
+
+  std::filesystem::remove_all(tmp_root);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Optional Live Gemma-4 E2B Parity & VRAM Check (via ANNUL_GEMMA4_MODEL_DIR)
+// ---------------------------------------------------------------------------
+bool test_live_model_if_configured() {
+  const char* model_dir = std::getenv("ANNUL_GEMMA4_MODEL_DIR");
+  if (!model_dir || !*model_dir) {
+    std::printf("[SKIP] test_live_model (set ANNUL_GEMMA4_MODEL_DIR to run live E2B parity & VRAM)\n");
+    return false;
+  }
+
+  Gemma4ModelArchive arc;
+  std::string err;
+  assert(arc.open(model_dir, err));
+  assert(arc.has_tokenizer());
+
+  std::vector<uint32_t> ids;
+  assert(arc.tokenize("The capital of France is", ids, true, false, err));
+  assert(!ids.empty());
+
+  // 1. Default Lossless Staged-Encoder Profile A (BF16 text + C=4x4096 FP16 KV):
+  //    Must satisfy BOTH active GPU VRAM < 4.50 GB AND max|dlogit| < 0.05 vs CPU BF16.
+  Gemma4Engine eng;
+  Gemma4EngineOptions opts;
+  opts.backend = Gemma4BackendKind::Auto;  // defaults to ProfileA_Bf16
+  opts.max_slots = 4;
+  opts.max_full_ctx = 4096;
+  assert(eng.init(arc, opts, err));
+
+  const char* bname =
+      (eng.active_backend() == Gemma4BackendKind::Metal)
+          ? "Metal"
+          : ((eng.active_backend() == Gemma4BackendKind::Vulkan) ? "Vulkan" : "Cpu");
+  const auto& vu = eng.vram_usage();
+  std::printf(
+      "[LIVE] ProfileA (Default Lossless BF16) backend=%s unified=%d host_mapped=%.2f MB "
+      "host_staging=%.2f MB device_text=%.2f MB device_kv=%.2f MB device_scratch=%.2f MB "
+      "device_alloc=%.2f MB (%.3f GB)\n",
+      bname,
+      vu.unified_memory ? 1 : 0,
+      static_cast<double>(vu.host_mapped_bytes) / 1e6,
+      static_cast<double>(vu.host_staging_bytes) / 1e6,
+      static_cast<double>(vu.device_text_bytes) / 1e6,
+      static_cast<double>(vu.device_kv_bytes) / 1e6,
+      static_cast<double>(vu.device_scratch_bytes) / 1e6,
+      static_cast<double>(vu.total_device_active_bytes()) / 1e6,
+      static_cast<double>(vu.total_device_active_bytes()) / 1e9);
+
+  // Verify text+KV+scratch <= 4.00 GB (leaving >= 500 MB headroom for staged encoders < 4.50 GB).
+  assert(vu.total_device_active_bytes() < 4500000000ull);
+  assert(vu.total_device_active_bytes() + 337090000ull < 4500000000ull);
+
+  Gemma4ForwardResult res_mtl_bf16{};
+  assert(eng.forward_tokens(ids, 1, true, res_mtl_bf16, err));
+  const std::string pred =
+      detokenize_ids(arc.tokenizer(), {static_cast<uint64_t>(res_mtl_bf16.argmax_token)});
+  std::printf("[LIVE] ProfileA top1=%d (%s) max_logit=%.4f\n",
+              res_mtl_bf16.argmax_token, pred.c_str(),
+              res_mtl_bf16.logits[static_cast<size_t>(res_mtl_bf16.argmax_token)]);
+
+  Gemma4Engine cpu_bf16;
+  Gemma4EngineOptions opt_cpu_a;
+  opt_cpu_a.backend = Gemma4BackendKind::Cpu;
+  opt_cpu_a.vram_profile = Gemma4VramProfile::ProfileA_Bf16;
+  opt_cpu_a.max_slots = 1;
+  opt_cpu_a.max_full_ctx = 1024;
+  assert(cpu_bf16.init(arc, opt_cpu_a, err));
+  Gemma4ForwardResult res_cpu_bf16{};
+  assert(cpu_bf16.forward_tokens(ids, 1, true, res_cpu_bf16, err));
+
+  const float diff_a = max_abs_diff(res_cpu_bf16.logits, res_mtl_bf16.logits);
+  std::printf("[LIVE] ProfileA (BF16) %s vs CPU BF16 max|dlogit|=%.5f top1_match=%d\n",
+              bname, diff_a, res_mtl_bf16.argmax_token == res_cpu_bf16.argmax_token ? 1 : 0);
+  assert(diff_a < 0.05f);
+  assert(res_mtl_bf16.argmax_token == res_cpu_bf16.argmax_token);
+
+  // Release Profile A before testing optional Profile B (Q8_0) so memory stays clean.
+  eng.shutdown();
+
+  // 2. Optional Profile B (Q8_0 linears + FP16 KV, ~2.19 GB tolerance-qualified).
+  Gemma4Engine mtl_q8, cpu_q8;
+  Gemma4EngineOptions opt_b;
+  opt_b.backend = Gemma4BackendKind::Auto;
+  opt_b.vram_profile = Gemma4VramProfile::ProfileB_HybridQ8;
+  opt_b.max_slots = 4;
+  opt_b.max_full_ctx = 4096;
+  assert(mtl_q8.init(arc, opt_b, err));
+  assert(mtl_q8.vram_usage().total_device_active_bytes() < 2500000000ull);
+  Gemma4ForwardResult res_mtl_q8{};
+  assert(mtl_q8.forward_tokens(ids, 1, true, res_mtl_q8, err));
+
+  auto opt_cpu_b = opt_b;
+  opt_cpu_b.backend = Gemma4BackendKind::Cpu;
+  opt_cpu_b.max_slots = 1;
+  opt_cpu_b.max_full_ctx = 1024;
+  assert(cpu_q8.init(arc, opt_cpu_b, err));
+  Gemma4ForwardResult res_cpu_q8{};
+  assert(cpu_q8.forward_tokens(ids, 1, true, res_cpu_q8, err));
+
+  const float diff_b_mtl_vs_cpu_q8 = max_abs_diff(res_cpu_q8.logits, res_mtl_q8.logits);
+  const float diff_b_vs_bf16 = max_abs_diff(res_cpu_bf16.logits, res_mtl_q8.logits);
+
+  auto softmax_max_prob_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+    float ma = -1e30f, mb = -1e30f;
+    for (float x : a) ma = std::max(ma, x);
+    for (float x : b) mb = std::max(mb, x);
+    double sa = 0.0, sb = 0.0;
+    for (float x : a) sa += std::exp(x - ma);
+    for (float x : b) sb += std::exp(x - mb);
+    double md = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double pa = std::exp(a[i] - ma) / sa;
+      const double pb = std::exp(b[i] - mb) / sb;
+      md = std::max(md, std::fabs(pa - pb));
+    }
+    return static_cast<float>(md);
+  };
+  const float max_dp_b = softmax_max_prob_diff(res_cpu_bf16.logits, res_mtl_q8.logits);
+
+  const char* bname_q8 =
+      (mtl_q8.active_backend() == Gemma4BackendKind::Metal)
+          ? "Metal"
+          : ((mtl_q8.active_backend() == Gemma4BackendKind::Vulkan) ? "Vulkan" : "Cpu");
+  // Optional Profile B (Q8_0 text linears + FP16 KV, ~2.2 GB): empirical Q8_0 drift
+  // reaches ~0.335 on raw unnormalized logits, so Profile B is qualified on
+  // top-1 match and softmax probability parity (max|dp| < 0.05) + Metal/Vulkan
+  // vs CPU_Q8 parity (< 0.05); lossless Profile A BF16 meets raw max|dlogit| < 0.05.
+  std::printf(
+      "[LIVE] ProfileB (Q8_0+FP16 KV, device_alloc=%.2f MB, max|dp|<0.05 qualified; raw dlogit~0.34 vs BF16) "
+      "%s vs CPU_Q8 max|dlogit|=%.5f | vs CPU_BF16 max|dlogit|=%.5f max|dp|=%.5f top1_match=%d\n",
+      static_cast<double>(mtl_q8.vram_usage().total_device_active_bytes()) / 1e6,
+      bname_q8,
+      diff_b_mtl_vs_cpu_q8, diff_b_vs_bf16, max_dp_b,
+      res_mtl_q8.argmax_token == res_cpu_bf16.argmax_token ? 1 : 0);
+  assert(diff_b_mtl_vs_cpu_q8 < 0.05f);
+  assert(res_mtl_q8.argmax_token == res_cpu_bf16.argmax_token);
+  assert(max_dp_b < 0.05f);
+
+  // Optional golden logit binary verification.
+  if (const char* golden_path = std::getenv("ANNUL_GEMMA4_GOLDEN_LOGITS"); golden_path && *golden_path) {
+    std::ifstream ifs(golden_path, std::ios::binary);
+    assert(ifs.good());
+    std::vector<float> golden(arc.arch().vocab_size);
+    ifs.read(reinterpret_cast<char*>(golden.data()),
+             static_cast<std::streamsize>(golden.size() * sizeof(float)));
+    assert(ifs.good());
+    const float gdiff_a = max_abs_diff(golden, res_mtl_bf16.logits);
+    const float gdiff_b = max_abs_diff(golden, res_mtl_q8.logits);
+    std::printf("[LIVE] vs HF Golden: ProfileA max|dlogit|=%.5f, ProfileB max|dlogit|=%.5f\n",
+                gdiff_a, gdiff_b);
+    assert(gdiff_a < 0.05f);
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "--live-only") {
+    if (!test_live_model_if_configured()) {
+      return 77;  // CTest SKIP_RETURN_CODE
+    }
+    std::printf("GEMMA4_LIVE_MODEL_PARITY_TEST_PASS\n");
+    return 0;
+  }
+  test_arch_validation();
+  test_proportional_rope_split_half();
+  test_multiblock_turboquant_kv();
+  test_synthetic_dual_loader_and_engine();
+  (void)test_live_model_if_configured();
+  std::printf("GEMMA4_TEXT_PARITY_TEST_PASS\n");
+  return 0;
+}

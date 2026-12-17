@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Gemma-4 elementwise ops.
+// mode == 0: GeGLU (gelu_tanh(a) * b)
+// mode == 1: SiLU-mul (silu(a) * b)
+// mode == 2: Scaled residual add (out = a + scalar * b)
+// mode == 3: ClippableLinear scalar clamp (out = clamp(a, min_val, max_val))
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA {
+    float a_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BufB {
+    float b_data[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer BufOut {
+    float out_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint mode;
+    float p0; // scalar for mode 2, min_val for mode 3
+    float p1; // max_val for mode 3
+} pc;
+
+float gelu_tanh(float x) {
+    const float kSqrt2OverPi = 0.7978845608028654;
+    const float kCoeff = 0.044715;
+    float inner = kSqrt2OverPi * (x + kCoeff * x * x * x);
+    inner = clamp(inner, -10.0, 10.0);
+    return 0.5 * x * (1.0 + tanh(inner));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+
+    float a = a_data[i];
+    if (pc.mode == 0u) {
+        out_data[i] = gelu_tanh(a) * b_data[i];
+    } else if (pc.mode == 1u) {
+        float sig = 1.0 / (1.0 + exp(-a));
+        out_data[i] = (a * sig) * b_data[i];
+    } else if (pc.mode == 2u) {
+        out_data[i] = a + pc.p0 * b_data[i];
+    } else {
+        out_data[i] = clamp(a, pc.p0, pc.p1);
+    }
+}

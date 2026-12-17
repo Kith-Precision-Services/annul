@@ -53,8 +53,20 @@ enum class VellumKvQuantMode : uint8_t {
   return static_cast<size_t>(head_dim) * sizeof(uint16_t);
 }
 
-[[nodiscard]] constexpr size_t kv_head_scale_bytes(VellumKvQuantMode mode) noexcept {
-  return (mode == VellumKvQuantMode::FP16) ? 0u : sizeof(uint16_t);
+[[nodiscard]] constexpr int32_t kv_subblock_count(int32_t head_dim) noexcept {
+  return (head_dim >= 128 && (head_dim % 128) == 0) ? (head_dim / 128) : 1;
+}
+
+[[nodiscard]] constexpr size_t kv_head_scale_bytes(
+    VellumKvQuantMode mode, int32_t head_dim = 128) noexcept {
+  return (mode == VellumKvQuantMode::FP16)
+             ? 0u
+             : static_cast<size_t>(kv_subblock_count(head_dim)) * sizeof(uint16_t);
+}
+
+[[nodiscard]] constexpr size_t kv_head_total_bytes(
+    VellumKvQuantMode mode, int32_t head_dim = 128) noexcept {
+  return kv_head_payload_bytes(mode, head_dim) + kv_head_scale_bytes(mode, head_dim);
 }
 
 // Unified TurboQuant FWHT-128 symmetric INT4 matrix layout for [R, K] (K % 128 == 0):
@@ -245,6 +257,139 @@ inline void tq8_dequantize_128_host(
     out_rot[d] = static_cast<float>(in128[d]) * sc;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Multi-Block N*128 FWHT / TQ4 / TQ8 Helpers (e.g. head_dim = 256 B=2, 512 B=4)
+// ---------------------------------------------------------------------------
+
+inline bool fwht_n128_host(float* x, int32_t head_dim, bool inverse) noexcept {
+  if (x == nullptr || head_dim < 128 || (head_dim % 128) != 0) return false;
+  const int32_t n_blocks = head_dim / 128;
+  for (int32_t b = 0; b < n_blocks; ++b) {
+    fwht128_host(x + static_cast<size_t>(b) * 128u, inverse);
+  }
+  return true;
+}
+
+inline bool tq4_quantize_n128_host(
+    const float* x_in,
+    int32_t head_dim,
+    bool is_key,
+    uint8_t* out_payload,
+    uint16_t* out_scales_f16) noexcept {
+  if (x_in == nullptr || out_payload == nullptr || out_scales_f16 == nullptr ||
+      head_dim < 128 || (head_dim % 128) != 0) {
+    return false;
+  }
+  const int32_t n_blocks = head_dim / 128;
+  for (int32_t b = 0; b < n_blocks; ++b) {
+    tq4_quantize_128_host(
+        x_in + static_cast<size_t>(b) * 128u,
+        is_key,
+        out_payload + static_cast<size_t>(b) * 64u,
+        out_scales_f16 + b);
+  }
+  return true;
+}
+
+inline bool tq4_dequantize_n128_host(
+    const uint8_t* in_payload,
+    const uint16_t* in_scales_f16,
+    int32_t head_dim,
+    float* out_rot) noexcept {
+  if (in_payload == nullptr || in_scales_f16 == nullptr || out_rot == nullptr ||
+      head_dim < 128 || (head_dim % 128) != 0) {
+    return false;
+  }
+  const int32_t n_blocks = head_dim / 128;
+  for (int32_t b = 0; b < n_blocks; ++b) {
+    tq4_dequantize_128_host(
+        in_payload + static_cast<size_t>(b) * 64u,
+        in_scales_f16[b],
+        out_rot + static_cast<size_t>(b) * 128u);
+  }
+  return true;
+}
+
+inline bool tq8_quantize_n128_host(
+    const float* x_in,
+    int32_t head_dim,
+    int8_t* out_payload,
+    uint16_t* out_scales_f16) noexcept {
+  if (x_in == nullptr || out_payload == nullptr || out_scales_f16 == nullptr ||
+      head_dim < 128 || (head_dim % 128) != 0) {
+    return false;
+  }
+  const int32_t n_blocks = head_dim / 128;
+  for (int32_t b = 0; b < n_blocks; ++b) {
+    tq8_quantize_128_host(
+        x_in + static_cast<size_t>(b) * 128u,
+        out_payload + static_cast<size_t>(b) * 128u,
+        out_scales_f16 + b);
+  }
+  return true;
+}
+
+inline bool tq8_dequantize_n128_host(
+    const int8_t* in_payload,
+    const uint16_t* in_scales_f16,
+    int32_t head_dim,
+    float* out_rot) noexcept {
+  if (in_payload == nullptr || in_scales_f16 == nullptr || out_rot == nullptr ||
+      head_dim < 128 || (head_dim % 128) != 0) {
+    return false;
+  }
+  const int32_t n_blocks = head_dim / 128;
+  for (int32_t b = 0; b < n_blocks; ++b) {
+    tq8_dequantize_128_host(
+        in_payload + static_cast<size_t>(b) * 128u,
+        in_scales_f16[b],
+        out_rot + static_cast<size_t>(b) * 128u);
+  }
+  return true;
+}
+
+// Page-internal SoA layout helper for 64-token K/V pages (256-byte aligned).
+// Layout per half (K or V): [page_payload (page_tokens * n_kv * hd_payload) |
+//                            page_scales  (page_tokens * n_kv * B * 2 B)]
+struct KvPageSoaLayout {
+  VellumKvQuantMode mode = VellumKvQuantMode::FP16;
+  int32_t page_tokens = 64;
+  int32_t n_kv_heads = 1;
+  int32_t head_dim = 256;
+
+  [[nodiscard]] constexpr size_t half_payload_bytes() const noexcept {
+    return static_cast<size_t>(page_tokens) * static_cast<size_t>(n_kv_heads) *
+           kv_head_payload_bytes(mode, head_dim);
+  }
+  [[nodiscard]] constexpr size_t half_scale_bytes() const noexcept {
+    return static_cast<size_t>(page_tokens) * static_cast<size_t>(n_kv_heads) *
+           kv_head_scale_bytes(mode, head_dim);
+  }
+  [[nodiscard]] constexpr size_t half_stride_bytes() const noexcept {
+    const size_t raw = half_payload_bytes() + half_scale_bytes();
+    return (raw + 255u) & ~size_t(255u);
+  }
+  [[nodiscard]] constexpr size_t page_bytes() const noexcept {
+    return 2u * half_stride_bytes();
+  }
+  [[nodiscard]] constexpr size_t token_payload_offset(
+      bool is_v, int32_t tok_in_page, int32_t kv_head) const noexcept {
+    const size_t base = is_v ? half_stride_bytes() : 0u;
+    const size_t row = (static_cast<size_t>(tok_in_page) * static_cast<size_t>(n_kv_heads) +
+                        static_cast<size_t>(kv_head)) *
+                       kv_head_payload_bytes(mode, head_dim);
+    return base + row;
+  }
+  [[nodiscard]] constexpr size_t token_scale_offset(
+      bool is_v, int32_t tok_in_page, int32_t kv_head) const noexcept {
+    const size_t base = (is_v ? half_stride_bytes() : 0u) + half_payload_bytes();
+    const size_t row = (static_cast<size_t>(tok_in_page) * static_cast<size_t>(n_kv_heads) +
+                        static_cast<size_t>(kv_head)) *
+                       kv_head_scale_bytes(mode, head_dim);
+    return base + row;
+  }
+};
 
 // ---------------------------------------------------------------------------
 // Host Reference Implementation (64-dim FWHT, TQ4, TQ8 — e.g. Hearth head_dim=64)
