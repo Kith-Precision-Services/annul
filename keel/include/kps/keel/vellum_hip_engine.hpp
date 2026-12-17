@@ -9904,6 +9904,7 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* flash_attn_decode_wmma_gqa3_tq4 = nullptr;
   const CatalystKernelInfo* flash_attn_decode_wmma_gqa3_tq8 = nullptr;
   const CatalystKernelInfo* flash_attn_global_split_reduce_wave32_f32 = nullptr;
+  const CatalystKernelInfo* inkwell_verify_direct_finish = nullptr;
   const CatalystKernelInfo* flash_attn_global_split_reduce_tq_wave32_f32 = nullptr;
   const CatalystKernelInfo* flash_attn_inv_fwht_gate_f32 = nullptr;
   const CatalystKernelInfo* flash_attn_swa_wave32_f32 = nullptr;
@@ -10315,6 +10316,7 @@ struct CatalystKernelTable {
         opt_err.clear();
         (void)resolve_hsaco_kernel(mod, "", ns, fn, sfx, dst, opt_err);
       };
+      ro("hip_attn", "k_inkwell_verify_direct_finish", "E", inkwell_verify_direct_finish);
       ro("hip_attn", "k_flash_attn_solospec_split_part_wave32", "ILi16E", flash_attn_solospec_split_part_f16);
       {
         std::string opt_e2;
@@ -16591,6 +16593,11 @@ class VellumHipEngine final : public VellumHipBackend {
 
     constexpr int32_t kGlobalSplits = 32;
     constexpr int32_t kSwaDecodeSplits = 8;
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    const bool ink_direct = ink_b4_vec && k_.inkwell_verify_direct_finish != nullptr;
+#else
+    constexpr bool ink_direct = false;
+#endif
     auto select_dec_splits = [&](bool is_swa) -> int32_t {
       const int32_t gqa_ratio_sel = (KV > 0) ? (H / KV) : 1;
       const int32_t max_kspan =
@@ -16606,7 +16613,7 @@ class VellumHipEngine final : public VellumHipBackend {
         return 1;
       }
 #else
-      if (!use_solospec_attn && !arch_.is_looped && gqa_ratio_sel == 6 &&
+      if ((!use_solospec_attn || ink_direct) && !arch_.is_looped && gqa_ratio_sel == 6 &&
           max_dec_rows <= 4 && max_kspan <= 512) {
         return 1;
       }
@@ -19567,6 +19574,21 @@ class VellumHipEngine final : public VellumHipBackend {
              scalar_attn_rows == M_dec);
         if (use_solospec_attn && !dec_spans.empty() && scalar_attn_rows == M_dec && hd == 128) {
           const int32_t n_splits = ve.is_swa ? dec_swa_splits : dec_glob_splits;
+          auto finish_direct = [&]() {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+            if (ink_direct && n_splits == 1 && gqa_ratio == 6) {
+              VELLUM_GPU_LAUNCH(
+                  inkwell_verify_direct_finish, hip_attn::k_inkwell_verify_direct_finish,
+                  H, scalar_attn_rows, 1, 32, 1, 1,
+                  static_cast<const float*>(dev_scratch_.split_m.dev_ptr),
+                  static_cast<const float*>(dev_scratch_.split_l.dev_ptr),
+                  static_cast<const float*>(dev_scratch_.split_o.dev_ptr),
+                  d_sink, d_gate, d_attn_out, int32_t{use_global_tq_attn ? 1 : 0});
+              return true;
+            }
+#endif
+            return false;
+          };
 #if ANNUL_HAS_CATALYST_BACKEND
           const bool use_ss_gqa6 =
               (gqa_ratio == 6 &&
@@ -19672,7 +19694,7 @@ class VellumHipEngine final : public VellumHipBackend {
                     arch_.d_rel, arch_.rel_extent, false);
               }
             }
-            VELLUM_GPU_LAUNCH(
+            if (!finish_direct()) VELLUM_GPU_LAUNCH(
                 flash_attn_global_split_reduce_tq_wave32_f32,
                 hip_attn::k_flash_attn_global_split_reduce_tq_wave32_f32,
                 H, scalar_attn_rows, 1, 32, 1, 1,
@@ -19730,7 +19752,7 @@ class VellumHipEngine final : public VellumHipBackend {
                   ve.is_swa ? arch_.swa_ring : 0, n_splits,
                   arch_.d_rel, arch_.rel_extent, ve.is_swa);
             }
-            VELLUM_GPU_LAUNCH(
+            if (!finish_direct()) VELLUM_GPU_LAUNCH(
                 flash_attn_global_split_reduce_wave32_f32,
                 hip_attn::k_flash_attn_global_split_reduce_wave32_f32,
                 H, scalar_attn_rows, 1, 32, 1, 1,

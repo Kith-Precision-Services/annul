@@ -808,6 +808,48 @@ __global__ void k_flash_attn_global_split_part_wave32_f32(
   }
 }
 
+template <bool Quantized>
+__device__ __forceinline__ void finish_direct_attention(
+    size_t rh, int32_t lane, float pm, float mass, float4 sum,
+    const float* sink_logits, const float* gate_in, float* direct_out) {
+  const int32_t d4 = lane << 2;
+  float m_glob = sink_logits ? sink_logits[rh] : -INFINITY;
+  if (isfinite(pm) && pm > m_glob) m_glob = pm;
+  float l_glob = sink_logits ? expf(sink_logits[rh] - m_glob) : 0.0f;
+  const float sc = (mass > 0.0f && isfinite(pm)) ? expf(pm - m_glob) : 0.0f;
+  l_glob += mass * sc;
+  const float o_scale = (l_glob > 0.0f) ? (sc / l_glob) : 0.0f;
+  float4 ov = make_float4(
+      sum.x * o_scale, sum.y * o_scale,
+      sum.z * o_scale, sum.w * o_scale);
+  if constexpr (Quantized) {
+    tq_kv::dev_fwht128_wave32_contig(ov, lane, /*inverse=*/true);
+  }
+  const size_t qh_off = rh * 128u + static_cast<size_t>(d4);
+  if (gate_in) {
+    const float4 gv = *reinterpret_cast<const float4*>(gate_in + qh_off);
+    ov.x *= attn_sigmoid_f32(gv.x);
+    ov.y *= attn_sigmoid_f32(gv.y);
+    ov.z *= attn_sigmoid_f32(gv.z);
+    ov.w *= attn_sigmoid_f32(gv.w);
+  }
+  *reinterpret_cast<float4*>(direct_out + qh_off) = ov;
+}
+
+// A single verified partition must normalize before multiplying the
+// numerator, with the same contiguous FWHT order as direct decode.
+__global__ void __launch_bounds__(32) k_inkwell_verify_direct_finish(
+    const float* part_m, const float* part_l, const float* part_o,
+    const float* sink, const float* gate, float* out, int32_t quantized) {
+  const size_t rh = static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x;
+  const int32_t lane = threadIdx.x;
+  const float4 sum = reinterpret_cast<const float4*>(part_o)[rh * 32 + lane];
+  if (quantized)
+    finish_direct_attention<true>(rh, lane, part_m[rh], part_l[rh], sum, sink, gate, out);
+  else
+    finish_direct_attention<false>(rh, lane, part_m[rh], part_l[rh], sum, sink, gate, out);
+}
+
 // Kernel B2: Stage 2 Global Split-KV log-sum-exp reduction + sink + sigmoid gate.
 // Grid: blockIdx.x = q_head, blockIdx.y = row, blockDim.x = 32.
 __global__ void k_flash_attn_global_split_reduce_wave32_f32(
@@ -1329,27 +1371,8 @@ __device__ __forceinline__ void decode_split_part_gqa_impl(
         const size_t rh = static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
                           static_cast<size_t>(h);
         const float pm = isfinite(m_cur[r]) ? (m_cur[r] * kLn2) : -INFINITY;
-        float m_glob = sink_logits ? sink_logits[rh] : -INFINITY;
-        if (isfinite(pm) && pm > m_glob) m_glob = pm;
-        float l_glob = sink_logits ? expf(sink_logits[rh] - m_glob) : 0.0f;
-        const float sc = (l_cur[r] > 0.0f && isfinite(pm)) ? expf(pm - m_glob) : 0.0f;
-        l_glob += l_cur[r] * sc;
-        const float o_scale = (l_glob > 0.0f) ? (sc / l_glob) : 0.0f;
-        float4 ov = make_float4(
-            o_reg[r].x * o_scale, o_reg[r].y * o_scale,
-            o_reg[r].z * o_scale, o_reg[r].w * o_scale);
-        if constexpr (kKvBits != 16) {
-          tq_kv::dev_fwht128_wave32_contig(ov, lane, /*inverse=*/true);
-        }
-        const size_t qh_off = rh * 128u + static_cast<size_t>(d4);
-        if (gate_in) {
-          const float4 gv = *reinterpret_cast<const float4*>(gate_in + qh_off);
-          ov.x *= attn_sigmoid_f32(gv.x);
-          ov.y *= attn_sigmoid_f32(gv.y);
-          ov.z *= attn_sigmoid_f32(gv.z);
-          ov.w *= attn_sigmoid_f32(gv.w);
-        }
-        *reinterpret_cast<float4*>(direct_out + qh_off) = ov;
+        finish_direct_attention<(kKvBits != 16)>(
+            rh, lane, pm, l_cur[r], o_reg[r], sink_logits, gate_in, direct_out);
       } else {
         const size_t p_idx =
             (static_cast<size_t>(row0 + r) * static_cast<size_t>(n_q_heads) +
