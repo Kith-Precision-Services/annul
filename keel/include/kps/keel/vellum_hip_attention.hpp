@@ -70,9 +70,33 @@ struct SoloSpecAttnRowDesc {
   int32_t block_len = 0;       // B (draft) or N (tree verify), <= 16
   int32_t row_block_base = 0;  // global row index of node 0 in this owner's block
   uint32_t ancestry_mask = 0;  // 0 => bidirectional over [0..block_len-1]; else bit u => ancestor/self
-  uint32_t flags = 0;          // bit 0: bidir_abs_rel_bias (use |dist| when dist < 0)
+  uint32_t flags = 0;          // bit 0: bidir_abs_rel_bias; bit 1: split by visible history
 };
 static_assert(std::is_trivially_copyable_v<SoloSpecAttnRowDesc>);
+inline constexpr uint32_t kVisibleHistorySplits = 2u;
+
+// Align in logical space exactly as a single decode row, then translate
+// the boundary past any physical siblings skipped by the accepted path.
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int32_t visible_split_edge(const SoloSpecAttnRowDesc& row, int32_t start,
+                                  int32_t part, int32_t parts, int32_t page_tokens) {
+  const int32_t end = row.logical_pos + 1;
+  const int32_t span = end - start;
+  int32_t edge = start + static_cast<int32_t>((static_cast<int64_t>(span) * part) / parts);
+  if (part > 0 && part < parts && page_tokens == 64 && span >= parts * 64) {
+    edge = (edge + 63) & ~63;
+    if (edge > end) edge = end;
+  }
+  if (edge <= row.block_base_pos) return edge;
+  int32_t remaining = edge - row.block_base_pos;
+  for (int32_t i = 0; i < row.block_len; ++i) {
+    if ((row.ancestry_mask & (1u << i)) && --remaining == 0)
+      return row.block_base_pos + i + 1;
+  }
+  return row.block_base_pos + row.block_len;
+}
 
 struct VellumAttentionConfig {
   int32_t n_q_heads = kDefaultQHeads;
@@ -4879,6 +4903,10 @@ __device__ __forceinline__ void solospec_split_part_wave32_impl(
     if (chunk_end > k_end) chunk_end = k_end;
   }
 
+  if ((meta.flags & kVisibleHistorySplits) && meta.ancestry_mask) {
+    chunk_start = visible_split_edge(meta, k_start, sp, num_splits, page_tokens);
+    chunk_end = visible_split_edge(meta, k_start, sp + 1, num_splits, page_tokens);
+  }
   const int32_t d4 = lane << 2;
   const size_t row_h_base = static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
                             static_cast<size_t>(h0);

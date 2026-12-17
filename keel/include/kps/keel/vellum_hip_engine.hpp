@@ -16378,7 +16378,7 @@ class VellumHipEngine final : public VellumHipBackend {
           sd.block_base_pos = d.first_pos;
           sd.block_len = d.n_rows;
           sd.row_block_base = row_base;
-          sd.flags = ss_draft ? ss_flags : 0u;
+          sd.flags = ss_draft ? ss_flags : (ink_b4_vec ? hip_attn::kVisibleHistorySplits : 0u);
           if (ss_draft) {
             sd.logical_pos = d.first_pos + r;
             sd.ancestry_mask = 0u;  // bidirectional inside [0..B-1]
