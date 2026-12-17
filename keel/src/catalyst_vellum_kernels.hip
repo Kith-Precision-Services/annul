@@ -782,5 +782,20 @@ template __global__ void k_flash_attn_solospec_draft_wmma_gqa3_tq<8>(
     const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
     const float*, const float*, const float*, float*, float*, float*,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool, bool);
+template __global__ void k_flash_attn_prompt_chain_wmma_gqa6_tq<4>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_prompt_chain_wmma_gqa6_tq<8>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
+template __global__ void k_flash_attn_prompt_chain_wmma_gqa6_tq<16>(
+    const AttentionRowDesc*, const AttentionSpanDesc*, int32_t, const float*, const int32_t*, int32_t,
+    const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const float*, float*, float*, float*,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool);
 
 }  // namespace kps::keel::hip_attn
