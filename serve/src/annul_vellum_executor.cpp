@@ -1042,12 +1042,17 @@ class VellumExecutorSession {
     size_t off = 0;
     std::string err;
 
-    // Never exceed swa_ring - swa_window (= 2048 - 1024 = 1024) in a single prefill frame,
-    // otherwise qrkv_scatter wraps the SWA ring and overwrites live history before SWA attn runs.
+    // Never exceed swa_ring - swa_window in a single prefill frame unless the backend provides
+    // a dedicated solo SWA prefill lease (solo_prefill_workspace_rows()), otherwise qrkv_scatter
+    // wraps the SWA ring and overwrites live history before SWA attention runs.
+    const auto& arch = backend_.arch();
+    const size_t safe_ring =
+        (arch.swa_ring > arch.swa_window) ? static_cast<size_t>(arch.swa_ring - arch.swa_window) : size_t{1024u};
+    const size_t lease_rows = static_cast<size_t>(std::max(0, backend_.solo_prefill_workspace_rows()));
     const size_t max_rows = std::min<size_t>(
         {static_cast<size_t>(kps::keel::kVellumMaxPurePrefillRows),
          static_cast<size_t>(cfg_.prefill_width),
-         size_t{1024u}});
+         std::max(safe_ring, lease_rows)});
     while (off < tokens.size()) {
       const size_t avail = tokens.size() - off;
       const size_t chunk = std::min<size_t>(avail, max_rows);
@@ -2402,6 +2407,13 @@ int main(int argc, char** argv) try {
   init_opts.kv_pool_tokens = cfg.kv_pool_tokens;
   init_opts.global_kv_quant = cfg.global_kv_quant;
   init_opts.enable_dspark = cfg.enable_dspark;
+#if defined(ANNUL_HAS_CATALYST_AQL)
+  if (cfg.prefill_width >= 4096 && cfg.lanes <= 4) {
+    init_opts.swa_ring_tokens = 3072;
+    init_opts.ink_prefill_rows =
+        std::min<int32_t>(cfg.prefill_width, kps::keel::kVellumMaxPurePrefillRows);
+  }
+#endif
   std::string err;
   require(engine.init(init_opts, err), "VellumHipEngine init failed: " + err);
   require(engine.load_model(model_path, err), "VellumHipEngine load_model failed: " + err);
