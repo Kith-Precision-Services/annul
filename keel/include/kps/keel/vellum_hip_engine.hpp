@@ -12431,6 +12431,72 @@ class VellumHipEngine final : public VellumHipBackend {
       }
       dev_solospec_.uploaded = true;
 
+      // Optional draft-only contiguous packed Q8_0 shortlist LM head (`draft_shortlist.bin`
+      // inside adapter dir). Teacher verifier always uses the untouched full vocab head.
+      const char* sl_env = std::getenv("ANNUL_SOLOSPEC_SHORTLIST");
+      const bool want_shortlist = !(sl_env != nullptr && sl_env[0] == '0');
+      if (want_shortlist && !is_gguf && dev_model_.output_fmt == VellumQuantFormat::Q8_0 &&
+          dev_model_.output_weight.valid && (arch_.hidden & 31) == 0) {
+        const std::string sl_path = apath + "/draft_shortlist.bin";
+        std::ifstream sl_in(sl_path, std::ios::binary | std::ios::ate);
+        if (sl_in.is_open()) {
+          const auto sz_bytes = sl_in.tellg();
+          const int32_t v_unpad =
+              (arch_.vocab_unpadded > 0 && arch_.vocab_unpadded <= arch_.vocab_size)
+                  ? arch_.vocab_unpadded
+                  : arch_.vocab_size;
+          if (sz_bytes > 0 && (static_cast<size_t>(sz_bytes) % sizeof(int32_t)) == 0) {
+            const size_t n_ids = static_cast<size_t>(sz_bytes) / sizeof(int32_t);
+            if (n_ids >= 256u && n_ids < static_cast<size_t>(arch_.vocab_size)) {
+              std::vector<int32_t> raw_ids(n_ids);
+              sl_in.seekg(0);
+              sl_in.read(reinterpret_cast<char*>(raw_ids.data()), sz_bytes);
+              std::vector<uint8_t> seen(static_cast<size_t>(v_unpad), 0u);
+              bool valid_ids = sl_in.good();
+              for (int32_t id : raw_ids) {
+                if (id < 0 || id >= v_unpad || seen[static_cast<size_t>(id)] != 0u) {
+                  valid_ids = false;
+                  break;
+                }
+                seen[static_cast<size_t>(id)] = 1u;
+              }
+              if (valid_ids) {
+                const size_t row_bytes = static_cast<size_t>(arch_.hidden / 32) * 34u;
+                std::vector<uint8_t> full_host;
+                const uint8_t* src_base = static_cast<const uint8_t*>(dev_model_.output_weight.host_ptr);
+                if (src_base == nullptr && dev_model_.output_weight.bytes > 0) {
+                  full_host.resize(dev_model_.output_weight.bytes);
+                  std::string dl_err;
+                  if (download_slice_d2h(full_host.data(), dev_model_.output_weight,
+                                         dev_model_.output_weight.bytes, dl_err)) {
+                    src_base = full_host.data();
+                  }
+                }
+                if (src_base != nullptr) {
+                  std::vector<uint8_t> packed(n_ids * row_bytes);
+                  for (size_t i = 0; i < n_ids; ++i) {
+                    const size_t src_off = static_cast<size_t>(raw_ids[i]) * row_bytes;
+                    std::memcpy(packed.data() + i * row_bytes, src_base + src_off, row_bytes);
+                  }
+                  std::string sl_err;
+                  if (alloc_device_slice(packed.size(), dev_solospec_.shortlist_w_out, sl_err) &&
+                      upload_slice_h2d(dev_solospec_.shortlist_w_out, packed.data(), packed.size(), sl_err)) {
+                    dev_solospec_.shortlist_ids = std::move(raw_ids);
+                    std::fprintf(stderr,
+                                 "annul_vellum: loaded draft-only Q8_0 shortlist (%zu/%d rows, %.1f MiB)\n",
+                                 dev_solospec_.shortlist_ids.size(), arch_.vocab_size,
+                                 static_cast<double>(packed.size()) / (1024.0 * 1024.0));
+                  } else if (dev_solospec_.shortlist_w_out.valid && uma_arena_) {
+                    uma_arena_->free(dev_solospec_.shortlist_w_out);
+                    dev_solospec_.shortlist_w_out = {};
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
       // If LiteTree is loaded on a discrete-VRAM backend (host_ptr == nullptr), cache raw
       // token_embd rows in host RAM so LiteTree 2-gram scoring has zero-VRAM O(1) lookup.
       if (dev_solospec_.litetree.loaded && dev_model_.token_embd.valid &&
@@ -24173,39 +24239,48 @@ class VellumHipEngine final : public VellumHipBackend {
               eff_logit_rows, D, arch_.vocab_size, arch_.logit_softcap);
         }
 #else
-        const uint32_t ugx = static_cast<uint32_t>((arch_.vocab_size + 3) / 4);
-        const uint32_t wgx = static_cast<uint32_t>((arch_.vocab_size + 31) / 32);
+        const bool use_draft_shortlist =
+            (ss_draft && ss_ctx != nullptr && ss_ctx->draft_out != nullptr &&
+             !dev_solospec_.shortlist_ids.empty() && dev_solospec_.shortlist_w_out.valid);
+        const uint8_t* w_out_q8 = use_draft_shortlist
+            ? static_cast<const uint8_t*>(dev_solospec_.shortlist_w_out.dev_ptr)
+            : static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr);
+        const int32_t out_vocab_q8 = use_draft_shortlist
+            ? static_cast<int32_t>(dev_solospec_.shortlist_ids.size())
+            : arch_.vocab_size;
+        const uint32_t ugx = static_cast<uint32_t>((out_vocab_q8 + 3) / 4);
+        const uint32_t wgx = static_cast<uint32_t>((out_vocab_q8 + 31) / 32);
         const auto* fn_base = static_cast<const float*>(dev_scratch_.final_norm.dev_ptr);
         auto* lg_base = static_cast<float*>(dev_scratch_.logits.dev_ptr);
         const int32_t step = ((D & 63) == 0) ? 32 : 16;
         for (int32_t row_off = 0; row_off < eff_logit_rows; row_off += step) {
           const int32_t chunk = std::min(step, eff_logit_rows - row_off);
           const float* fn_ptr = fn_base + static_cast<size_t>(row_off) * static_cast<size_t>(D);
-          float* lg_ptr = lg_base + static_cast<size_t>(row_off) * static_cast<size_t>(arch_.vocab_size);
+          float* lg_ptr = lg_base + static_cast<size_t>(row_off) * static_cast<size_t>(out_vocab_q8);
 #if defined(ANNUL_HAS_CATALYST_AQL)
           if (ink_ss_lds_vec && chunk >= 2 && chunk <= 4 && (D & 63) == 0 &&
               k_.unembed_softcap_q8_0_vec32_lds_mr2 != nullptr &&
               k_.unembed_softcap_q8_0_vec32_lds_mr3 != nullptr &&
               k_.unembed_softcap_q8_0_vec32_lds_mr4 != nullptr) {
-            const uint32_t ugx8 = static_cast<uint32_t>((arch_.vocab_size + 7) / 8);
+            const uint32_t ugx8 = static_cast<uint32_t>((out_vocab_q8 + 7) / 8);
             if (chunk == 2) {
               VELLUM_GPU_LAUNCH(
                   unembed_softcap_q8_0_vec32_lds_mr2,
                   engine_hip_kernels::k_engine_unembed_softcap_q8_0_vec32_lds<2>,
-                  ugx8, 1, 1, 256, 1, 1, fn_ptr, static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
-                  lg_ptr, chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                  ugx8, 1, 1, 256, 1, 1, fn_ptr, w_out_q8,
+                  lg_ptr, chunk, D, out_vocab_q8, arch_.logit_softcap);
             } else if (chunk == 3) {
               VELLUM_GPU_LAUNCH(
                   unembed_softcap_q8_0_vec32_lds_mr3,
                   engine_hip_kernels::k_engine_unembed_softcap_q8_0_vec32_lds<3>,
-                  ugx8, 1, 1, 256, 1, 1, fn_ptr, static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
-                  lg_ptr, chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                  ugx8, 1, 1, 256, 1, 1, fn_ptr, w_out_q8,
+                  lg_ptr, chunk, D, out_vocab_q8, arch_.logit_softcap);
             } else {
               VELLUM_GPU_LAUNCH(
                   unembed_softcap_q8_0_vec32_lds_mr4,
                   engine_hip_kernels::k_engine_unembed_softcap_q8_0_vec32_lds<4>,
-                  ugx8, 1, 1, 256, 1, 1, fn_ptr, static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
-                  lg_ptr, chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                  ugx8, 1, 1, 256, 1, 1, fn_ptr, w_out_q8,
+                  lg_ptr, chunk, D, out_vocab_q8, arch_.logit_softcap);
             }
           } else
 #endif
@@ -24213,62 +24288,62 @@ class VellumHipEngine final : public VellumHipBackend {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_vec32_mr4,
                 engine_hip_kernels::k_engine_unembed_softcap_q8_0_vec32<4>,
-                ugx, 1, 1, 128, 1, 1, fn_ptr, static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
-                lg_ptr, chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                ugx, 1, 1, 128, 1, 1, fn_ptr, w_out_q8,
+                lg_ptr, chunk, D, out_vocab_q8, arch_.logit_softcap);
           } else if (!arch_.is_looped && chunk == 1 && (D & 63) == 0) {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_vec32_mr1,
                 engine_hip_kernels::k_engine_unembed_softcap_q8_0_vec32<1>,
                 ugx, 1, 1, 128, 1, 1,
                 fn_ptr,
-                static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
+                w_out_q8,
                 lg_ptr,
-                chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                chunk, D, out_vocab_q8, arch_.logit_softcap);
           } else if (chunk == 1) {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_mr1,
                 hip_ops::k_unembed_softcap_q8_0_multirow<1>,
                 ugx, 1, 1, 128, 1, 1,
                 fn_ptr,
-                static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
+                w_out_q8,
                 lg_ptr,
-                chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                chunk, D, out_vocab_q8, arch_.logit_softcap);
           } else if (chunk <= 16 && (D & 63) == 0) {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_wmma16,
                 hip_ops::k_unembed_softcap_q8_0_wmma<16>,
                 wgx, 1, 1, 128, 1, 1,
                 fn_ptr,
-                static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
+                w_out_q8,
                 lg_ptr,
-                chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                chunk, D, out_vocab_q8, arch_.logit_softcap);
           } else if (chunk <= 4) {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_mr4,
                 hip_ops::k_unembed_softcap_q8_0_multirow<4>,
                 ugx, 1, 1, 128, 1, 1,
                 fn_ptr,
-                static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
+                w_out_q8,
                 lg_ptr,
-                chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                chunk, D, out_vocab_q8, arch_.logit_softcap);
           } else if (chunk <= 16) {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_mr16,
                 hip_ops::k_unembed_softcap_q8_0_multirow<16>,
                 ugx, 1, 1, 128, 1, 1,
                 fn_ptr,
-                static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
+                w_out_q8,
                 lg_ptr,
-                chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                chunk, D, out_vocab_q8, arch_.logit_softcap);
           } else {
             VELLUM_GPU_LAUNCH(
                 unembed_softcap_q8_0_wmma32,
                 hip_ops::k_unembed_softcap_q8_0_wmma<32>,
                 wgx, 1, 1, 128, 1, 1,
                 fn_ptr,
-                static_cast<const uint8_t*>(dev_model_.output_weight.dev_ptr),
+                w_out_q8,
                 lg_ptr,
-                chunk, D, arch_.vocab_size, arch_.logit_softcap);
+                chunk, D, out_vocab_q8, arch_.logit_softcap);
           }
         }
 #endif
@@ -24321,12 +24396,19 @@ class VellumHipEngine final : public VellumHipBackend {
               : arch_.vocab_size;
       if (ss_draft && ss_ctx->draft_out != nullptr) {
         const int32_t k_ret = std::max(1, std::min(ss_ctx->top_k_return, kVellumMaxSoloSpecTopK));
+        const bool draft_sl =
+            (dev_model_.output_fmt == VellumQuantFormat::Q8_0 &&
+             !dev_solospec_.shortlist_ids.empty() && dev_solospec_.shortlist_w_out.valid);
+        const int32_t tk_stride = draft_sl
+            ? static_cast<int32_t>(dev_solospec_.shortlist_ids.size())
+            : arch_.vocab_size;
+        const int32_t tk_unpad = draft_sl ? tk_stride : v_unpad;
         VELLUM_GPU_LAUNCH(
             solospec_topk_f32,
             engine_hip_kernels::k_engine_solospec_topk_f32,
             static_cast<uint32_t>(eff_logit_rows), 1, 1, 256, 1, 1,
             static_cast<const float*>(dev_scratch_.logits.dev_ptr),
-            eff_logit_rows, arch_.vocab_size, v_unpad, k_ret,
+            eff_logit_rows, tk_stride, tk_unpad, k_ret,
             static_cast<int32_t*>(dev_solospec_.top1_out.dev_ptr),
             static_cast<int32_t*>(dev_solospec_.cand_tok_out.dev_ptr),
             static_cast<float*>(dev_solospec_.cand_lp_out.dev_ptr));
@@ -24478,17 +24560,27 @@ class VellumHipEngine final : public VellumHipBackend {
                               h_clp.size() * sizeof(float), err)) {
         return false;
       }
+      const bool map_shortlist =
+          (dev_model_.output_fmt == VellumQuantFormat::Q8_0 &&
+           !dev_solospec_.shortlist_ids.empty() && dev_solospec_.shortlist_w_out.valid);
+      auto map_tok = [&](int32_t t) -> int32_t {
+        if (!map_shortlist) return t;
+        if (t >= 0 && t < static_cast<int32_t>(dev_solospec_.shortlist_ids.size())) {
+          return dev_solospec_.shortlist_ids[static_cast<size_t>(t)];
+        }
+        return 0;
+      };
       int32_t row_off = 0;
       for (int32_t oi = 0; oi < frame.decode_owners; ++oi) {
         const int32_t n_r = frame.decode[static_cast<size_t>(oi)].n_rows;
         const int32_t emit = ss_draft_skip_last ? std::max(1, n_r - 1) : n_r;
         auto& dst_o = ss_ctx->draft_out->owners[static_cast<size_t>(oi)];
         for (int32_t r = 0; r < emit && r < kVellumMaxSoloSpecBlock; ++r) {
-          dst_o.top1_tokens[static_cast<size_t>(r)] = h_top1[static_cast<size_t>(row_off + r)];
+          dst_o.top1_tokens[static_cast<size_t>(r)] = map_tok(h_top1[static_cast<size_t>(row_off + r)]);
           for (int32_t k = 0; k < k_ret; ++k) {
             const size_t src_i = static_cast<size_t>(row_off + r) * static_cast<size_t>(k_ret) + static_cast<size_t>(k);
             const size_t dst_i = static_cast<size_t>(r) * static_cast<size_t>(k_ret) + static_cast<size_t>(k);
-            dst_o.cand_tokens[dst_i] = h_ctok[src_i];
+            dst_o.cand_tokens[dst_i] = map_tok(h_ctok[src_i]);
             dst_o.cand_logprobs[dst_i] = h_clp[src_i];
           }
         }
@@ -26149,6 +26241,8 @@ class VellumHipEngine final : public VellumHipBackend {
     hip_arena::UmaSlice carry_counts{};
     hip_arena::UmaSlice carry_toks{};
     hip_arena::UmaSlice carry_probs{};
+    std::vector<int32_t> shortlist_ids{};
+    hip_arena::UmaSlice shortlist_w_out{};
     hip_arena::UmaSlice top1_out{};
     hip_arena::UmaSlice cand_tok_out{};
     hip_arena::UmaSlice cand_lp_out{};
@@ -26178,6 +26272,7 @@ class VellumHipEngine final : public VellumHipBackend {
     free_sl(dev_solospec_.carry_counts);
     free_sl(dev_solospec_.carry_toks);
     free_sl(dev_solospec_.carry_probs);
+    free_sl(dev_solospec_.shortlist_w_out);
     free_sl(dev_solospec_.top1_out);
     free_sl(dev_solospec_.cand_tok_out);
     free_sl(dev_solospec_.cand_lp_out);
@@ -26207,6 +26302,7 @@ class VellumHipEngine final : public VellumHipBackend {
     free_sl(dev_solospec_.carry_counts);
     free_sl(dev_solospec_.carry_toks);
     free_sl(dev_solospec_.carry_probs);
+    free_sl(dev_solospec_.shortlist_w_out);
     free_sl(dev_solospec_.top1_out);
     free_sl(dev_solospec_.cand_tok_out);
     free_sl(dev_solospec_.cand_lp_out);
