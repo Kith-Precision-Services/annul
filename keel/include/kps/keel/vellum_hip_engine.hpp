@@ -7063,6 +7063,84 @@ __global__ void __launch_bounds__(256) k_engine_qr_clip_f32(
   }
 }
 
+// Keep the two-wave sum identical whether the row feeds a fused ordinary
+// residual or a verifier node with its own ShortConv ancestry.
+__device__ __forceinline__ bool project_bf16_pair(
+    const uint16_t* W_bf16, const float* X, int32_t D, int32_t q_dim,
+    int32_t& c, float& xc) {
+  const int32_t wave = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t sub_wave = wave >> 1;
+  const int32_t w_pair = wave & 1;
+  c = static_cast<int32_t>(blockIdx.x) * 2 + sub_wave;
+  const int32_t lane64 = (w_pair << 5) + lane;
+  const int32_t k8_total = q_dim >> 3;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  if (c < D) {
+    const uint4* w_v4 = reinterpret_cast<const uint4*>(
+        W_bf16 + static_cast<size_t>(c) * static_cast<size_t>(q_dim));
+    int32_t k8 = lane64;
+    for (; k8 + 64 < k8_total; k8 += 128) {
+      const uint4 wq0 = w_v4[k8];
+      const uint4 wq1 = w_v4[k8 + 64];
+      const int32_t c0 = k8 << 3;
+      const int32_t c1 = (k8 + 64) << 3;
+      const float4 x00 = *reinterpret_cast<const float4*>(X + c0);
+      const float4 x01 = *reinterpret_cast<const float4*>(X + c0 + 4);
+      const float4 x10 = *reinterpret_cast<const float4*>(X + c1);
+      const float4 x11 = *reinterpret_cast<const float4*>(X + c1 + 4);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.x & 0xffffu)), x00.x, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.x >> 16u)),    x00.y, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.y & 0xffffu)), x00.z, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.y >> 16u)),    x00.w, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.z & 0xffffu)), x01.x, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.z >> 16u)),    x01.y, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.w & 0xffffu)), x01.z, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.w >> 16u)),    x01.w, acc0);
+
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.x & 0xffffu)), x10.x, acc1);
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.x >> 16u)),    x10.y, acc1);
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.y & 0xffffu)), x10.z, acc1);
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.y >> 16u)),    x10.w, acc1);
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.z & 0xffffu)), x11.x, acc1);
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.z >> 16u)),    x11.y, acc1);
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.w & 0xffffu)), x11.z, acc1);
+      acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.w >> 16u)),    x11.w, acc1);
+    }
+    if (k8 < k8_total) {
+      const uint4 wq = w_v4[k8];
+      const int32_t col = k8 << 3;
+      const float4 x0 = *reinterpret_cast<const float4*>(X + col);
+      const float4 x1 = *reinterpret_cast<const float4*>(X + col + 4);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.x & 0xffffu)), x0.x, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.x >> 16u)),    x0.y, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.y & 0xffffu)), x0.z, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.y >> 16u)),    x0.w, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.z & 0xffffu)), x1.x, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.z >> 16u)),    x1.y, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.w & 0xffffu)), x1.z, acc0);
+      acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.w >> 16u)),    x1.w, acc0);
+    }
+  }
+  __shared__ float sPair[2][2];
+  const float wsum = eng_warp_sum32(acc0 + acc1);
+  if (lane == 0) sPair[sub_wave][w_pair] = wsum;
+  __syncthreads();
+  if (c >= D || w_pair != 0 || lane != 0) return false;
+  xc = sPair[sub_wave][0] + sPair[sub_wave][1];
+  return true;
+}
+
+__global__ void __launch_bounds__(128) k_inkwell_verify_bf16_pair(
+    const uint16_t* W, const float* X, float* Y, int32_t D, int32_t q_dim) {
+  const size_t row = blockIdx.y;
+  int32_t c;
+  float xc;
+  if (project_bf16_pair(W, X + row * q_dim, D, q_dim, c, xc))
+    Y[row * D + c] = xc;
+}
+
 // Fused Decode/Verify w_o GEMV + post_attn_conv + residual (+ optional trace) for M < 16.
 // Eliminates d_o_proj DRAM roundtrip + 48 barriers!
 // Grid: (ceil(D / 4), 1, 1), Block: 128.
@@ -7086,65 +7164,9 @@ __global__ void __launch_bounds__(128) k_engine_w_o_sconv_decode(
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
 
   if constexpr (kMaxM == 1) {
-    const int32_t sub_wave = wave >> 1;
-    const int32_t w_pair = wave & 1;
-    const int32_t c = static_cast<int32_t>(blockIdx.x) * 2 + sub_wave;
-    const int32_t lane64 = (w_pair << 5) + lane;
-    const int32_t k8_total = q_dim >> 3;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    if (c < D) {
-      const uint4* w_v4 = reinterpret_cast<const uint4*>(
-          W_bf16 + static_cast<size_t>(c) * static_cast<size_t>(q_dim));
-      int32_t k8 = lane64;
-      for (; k8 + 64 < k8_total; k8 += 128) {
-        const uint4 wq0 = w_v4[k8];
-        const uint4 wq1 = w_v4[k8 + 64];
-        const int32_t c0 = k8 << 3;
-        const int32_t c1 = (k8 + 64) << 3;
-        const float4 x00 = *reinterpret_cast<const float4*>(X + c0);
-        const float4 x01 = *reinterpret_cast<const float4*>(X + c0 + 4);
-        const float4 x10 = *reinterpret_cast<const float4*>(X + c1);
-        const float4 x11 = *reinterpret_cast<const float4*>(X + c1 + 4);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.x & 0xffffu)), x00.x, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.x >> 16u)),    x00.y, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.y & 0xffffu)), x00.z, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.y >> 16u)),    x00.w, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.z & 0xffffu)), x01.x, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.z >> 16u)),    x01.y, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.w & 0xffffu)), x01.z, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq0.w >> 16u)),    x01.w, acc0);
-
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.x & 0xffffu)), x10.x, acc1);
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.x >> 16u)),    x10.y, acc1);
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.y & 0xffffu)), x10.z, acc1);
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.y >> 16u)),    x10.w, acc1);
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.z & 0xffffu)), x11.x, acc1);
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.z >> 16u)),    x11.y, acc1);
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.w & 0xffffu)), x11.z, acc1);
-        acc1 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq1.w >> 16u)),    x11.w, acc1);
-      }
-      if (k8 < k8_total) {
-        const uint4 wq = w_v4[k8];
-        const int32_t col = k8 << 3;
-        const float4 x0 = *reinterpret_cast<const float4*>(X + col);
-        const float4 x1 = *reinterpret_cast<const float4*>(X + col + 4);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.x & 0xffffu)), x0.x, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.x >> 16u)),    x0.y, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.y & 0xffffu)), x0.z, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.y >> 16u)),    x0.w, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.z & 0xffffu)), x1.x, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.z >> 16u)),    x1.y, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.w & 0xffffu)), x1.z, acc0);
-        acc0 = fmaf(eng_bf16_to_f32(static_cast<uint16_t>(wq.w >> 16u)),    x1.w, acc0);
-      }
-    }
-    __shared__ float sPair[2][2];
-    const float wsum = eng_warp_sum32(acc0 + acc1);
-    if (lane == 0) sPair[sub_wave][w_pair] = wsum;
-    __syncthreads();
-    if (c >= D || w_pair != 0 || lane != 0) return;
-    const float xc = sPair[sub_wave][0] + sPair[sub_wave][1];
+    int32_t c;
+    float xc;
+    if (!project_bf16_pair(W_bf16, X, D, q_dim, c, xc)) return;
 
     const float4 bw = *reinterpret_cast<const float4*>(weight_c4 + static_cast<size_t>(c) * 4u);
     const float inv_norm = 0.4472135955f;
@@ -9904,6 +9926,7 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* flash_attn_decode_wmma_gqa3_tq4 = nullptr;
   const CatalystKernelInfo* flash_attn_decode_wmma_gqa3_tq8 = nullptr;
   const CatalystKernelInfo* flash_attn_global_split_reduce_wave32_f32 = nullptr;
+  const CatalystKernelInfo* inkwell_verify_bf16_pair = nullptr;
   const CatalystKernelInfo* inkwell_verify_direct_finish = nullptr;
   const CatalystKernelInfo* flash_attn_global_split_reduce_tq_wave32_f32 = nullptr;
   const CatalystKernelInfo* flash_attn_inv_fwht_gate_f32 = nullptr;
@@ -10316,6 +10339,7 @@ struct CatalystKernelTable {
         opt_err.clear();
         (void)resolve_hsaco_kernel(mod, "", ns, fn, sfx, dst, opt_err);
       };
+      ro("engine_hip_kernels", "k_inkwell_verify_bf16_pair", "E", inkwell_verify_bf16_pair);
       ro("hip_attn", "k_inkwell_verify_direct_finish", "E", inkwell_verify_direct_finish);
       ro("hip_attn", "k_flash_attn_solospec_split_part_wave32", "ILi16E", flash_attn_solospec_split_part_f16);
       {
@@ -20726,6 +20750,14 @@ class VellumHipEngine final : public VellumHipBackend {
               static_cast<uint32_t>(n_m_tiles_o * gn_cap_o),
               static_cast<uint32_t>(n_n_groups_o), 1, 256, 1, 1,
               sl_o, static_cast<const uint16_t*>(dev_scratch_.act_bf16.dev_ptr), M, q_dim, 1);
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        } else if (ink_b4_vec && w_o_bf16 && (q_dim & 7) == 0 && (D & 7) == 0 &&
+                   k_.inkwell_verify_bf16_pair != nullptr) {
+          VELLUM_GPU_LAUNCH(
+              inkwell_verify_bf16_pair, engine_hip_kernels::k_inkwell_verify_bf16_pair,
+              (D + 1) / 2, M, 1, 128, 1, 1,
+              static_cast<const uint16_t*>(dl.w_o.dev_ptr), d_attn_out, d_o_proj, D, q_dim);
+#endif
         } else if (ink_b4_vec && dl.w_o_fmt == VellumQuantFormat::Q8_0 && (q_dim & 63) == 0) {
           hip_gemm_moe::hip_kernels::FusedQ8Slabs6 sl_o{};
           sl_o.w[0] = static_cast<const uint8_t*>(dl.w_o.dev_ptr);
