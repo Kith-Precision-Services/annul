@@ -804,8 +804,23 @@ __device__ __forceinline__ void wmma_i32_16x16x32_iu4_acc(
   const i32_vec2_t a1 = {static_cast<int32_t>(a.z), static_cast<int32_t>(a.w)};
   const i32_vec2_t b0 = {static_cast<int32_t>(b.x), static_cast<int32_t>(b.y)};
   const i32_vec2_t b1 = {static_cast<int32_t>(b.z), static_cast<int32_t>(b.w)};
-  c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(a_signed, a0, b_signed, b0, c, false);
-  c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(a_signed, a1, b_signed, b1, c, false);
+  if (a_signed) {
+    if (b_signed) {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, true, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, true, b1, c, false);
+    } else {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, false, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, false, b1, c, false);
+    }
+  } else {
+    if (b_signed) {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a0, true, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a1, true, b1, c, false);
+    } else {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a0, false, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a1, false, b1, c, false);
+    }
+  }
 #else
   (void)a_signed; (void)a; (void)b_signed; (void)b; (void)c;
 #endif

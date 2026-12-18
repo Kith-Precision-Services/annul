@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room unit tests for WideNamespaceLruAdmission:
+//   1. Concurrent signed same-namespace calls admit onto an idle lane as a cold
+//      non-publishing independent sibling while preserving the primary warm owner.
+//   2. True full capacity returns Result::full with zero slot mutation.
+//   3. Prefix-aware placement protects idle long-prefix conversations against
+//      sequential unrelated short calls (even when sharing a common system prompt).
+//   4. Failed/cancelled release drops resident bindings; capacity=1 enforces strict solo.
+
+#include "kps/serve/wide/mini_wide_session.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <string>
+
+namespace {
+
+using kps::serve::borrowed::WideCachePlacement;
+using kps::serve::borrowed::WideNamespaceKey;
+using kps::serve::borrowed::WideNamespaceLruAdmission;
+using kps::serve::borrowed::WidePrefixFingerprint;
+
+WideNamespaceKey make_ns(uint8_t tag) {
+  WideNamespaceKey k{};
+  k.fill(tag);
+  return k;
+}
+
+std::string make_chat_prompt(const std::string& sys, const std::string& body) {
+  return std::string("[{\"role\":\"system\",\"content\":\"") + sys +
+         "\"},{\"role\":\"user\",\"content\":\"" + body + "\"}]";
+}
+
+}  // namespace
+
+int main() {
+  const auto house = make_ns(0x42);
+  const auto other = make_ns(0x99);
+
+  // 1. Concurrent signed same-namespace -> cold non-publishing independent sibling on idle lane;
+  //    true full -> Result::full with zero slot mutation.
+  {
+    WideNamespaceLruAdmission adm(2, 0);
+    WideNamespaceLruAdmission::Lease l1{}, l2{}, l3{};
+
+    assert(adm.admit_signed(house, 1, l1) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l1.placement.lane == 1 && l1.placement.park && !l1.cold_sibling && !l1.evicted);
+    const uint64_t primary_scope = l1.placement.scope;
+
+    // Concurrent second signed call on the SAME shared namespace while l1 is active!
+    assert(adm.admit_signed(house, 2, l2) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l2.placement.lane == 2);
+    assert(!l2.placement.park);
+    assert(l2.cold_sibling);
+    assert(l2.placement.scope > primary_scope);
+    assert(adm.active_count() == 2);
+
+    // Truly full (2/2 active): signed same-ns, distinct ns, and unsigned cold ALL get Result::full
+    // without mutating any slot state.
+    const auto snap_before = adm.snapshot();
+    assert(adm.admit_signed(house, 3, l3) == WideNamespaceLruAdmission::Result::full);
+    assert(adm.admit_signed(other, 4, l3) == WideNamespaceLruAdmission::Result::full);
+    assert(adm.admit_signed(std::nullopt, 5, l3) == WideNamespaceLruAdmission::Result::full);
+    const auto snap_after = adm.snapshot();
+    for (size_t i = 0; i < 2; ++i) {
+      assert(snap_before[i].request_id == snap_after[i].request_id);
+      assert(snap_before[i].has_namespace == snap_after[i].has_namespace);
+      assert(snap_before[i].scope == snap_after[i].scope);
+    }
+
+    // Sibling releases cleanly -> lane 2 becomes empty idle; primary lane 1 stays warm!
+    assert(!adm.release(true, l2));
+    assert(!adm.release(true, l1));
+    const auto snap_idle = adm.snapshot();
+    assert(snap_idle[0].has_namespace && snap_idle[0].scope == primary_scope);
+    assert(!snap_idle[1].has_namespace && snap_idle[1].scope == 0);
+
+    // Follow-up signed call re-attaches warmly to primary lane 1 with exact same scope!
+    WideNamespaceLruAdmission::Lease l4{};
+    assert(adm.admit_signed(house, 6, l4) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l4.placement.lane == 1 && l4.placement.scope == primary_scope && l4.placement.park && !l4.evicted);
+    assert(!adm.release(true, l4));
+    std::printf("[PASS] concurrent signed sibling + true-full 503 + primary warm owner preserved\n");
+  }
+
+  // 2. Prefix-aware placement: sequential unrelated short calls (even sharing a 2 KiB
+  //    system prompt!) MUST NOT displace an idle long-prefix conversation in the same namespace.
+  {
+    WideNamespaceLruAdmission adm(2, 0);
+    const std::string shared_sys(2048, 'S');
+    const std::string long_turn1 = make_chat_prompt(shared_sys, std::string(12000, 'P'));
+    const std::string long_turn2 =
+        long_turn1.substr(0, long_turn1.size() - 1) +
+        ",{\"role\":\"assistant\",\"content\":\"built level 1\"},{\"role\":\"user\",\"content\":\"add sound\"}]";
+    const std::string short_unrelated = make_chat_prompt("Tiny sys", "Reply with ok.");
+    const std::string short_same_sys = make_chat_prompt(shared_sys, "Quick ping: 2+2?");
+
+    const auto fp_long1 = WidePrefixFingerprint::from_parts({}, long_turn1);
+    const auto fp_long2 = WidePrefixFingerprint::from_parts({}, long_turn2);
+    const auto fp_short1 = WidePrefixFingerprint::from_parts({}, short_unrelated);
+    const auto fp_short2 = WidePrefixFingerprint::from_parts({}, short_same_sys);
+
+    // Sanity check fingerprint continuation semantics
+    assert(WidePrefixFingerprint::is_warm_continuation(fp_long1, fp_long2));
+    assert(!WidePrefixFingerprint::is_warm_continuation(fp_long1, fp_short1));
+    assert(!WidePrefixFingerprint::is_warm_continuation(fp_long1, fp_short2));
+
+    // Turn 1 of long conversation parks on lane 1.
+    WideNamespaceLruAdmission::Lease l_long1{};
+    assert(adm.admit_signed(house, 10, l_long1, fp_long1) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l_long1.placement.lane == 1 && l_long1.placement.park);
+    const uint64_t long_scope = l_long1.placement.scope;
+    assert(!adm.release(true, l_long1));
+
+    // Unrelated short call arrives sequentially -> lands on empty lane 2, lane 1 UNTOUCHED!
+    WideNamespaceLruAdmission::Lease l_s1{};
+    assert(adm.admit_signed(house, 11, l_s1, fp_short1) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l_s1.placement.lane == 2 && !l_s1.evicted);
+    assert(!adm.release(true, l_s1));
+
+    // Second unrelated short call sharing the 2 KiB system prompt -> recycles Tier-1 lane 2,
+    // NEVER displacing Tier-2 long-prefix lane 1!
+    WideNamespaceLruAdmission::Lease l_s2{};
+    assert(adm.admit_signed(house, 12, l_s2, fp_short2) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l_s2.placement.lane == 2 && l_s2.evicted);
+    assert(!adm.release(true, l_s2));
+
+    // Unsigned cold call also recycles Tier-1 lane 2, leaving long-prefix lane 1 untouched!
+    WideNamespaceLruAdmission::Lease l_cold{};
+    assert(adm.admit_signed(std::nullopt, 13, l_cold) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l_cold.placement.lane == 2 && !l_cold.placement.park);
+    assert(!adm.release(true, l_cold));
+
+    // Turn 2 of long conversation returns -> warm hit on lane 1 with exact original scope!
+    WideNamespaceLruAdmission::Lease l_long2{};
+    assert(adm.admit_signed(house, 14, l_long2, fp_long2) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l_long2.placement.lane == 1 && l_long2.placement.scope == long_scope && !l_long2.evicted);
+
+    // Concurrent signed sibling while Turn 2 is active -> runs cold non-publishing on lane 2!
+    WideNamespaceLruAdmission::Lease l_sib{};
+    assert(adm.admit_signed(house, 15, l_sib, fp_short2) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l_sib.placement.lane == 2 && l_sib.cold_sibling && !l_sib.placement.park);
+    assert(!adm.release(true, l_sib));
+    assert(!adm.release(true, l_long2));
+    std::printf("[PASS] prefix-aware placement protects idle long prefix from unrelated short calls\n");
+  }
+
+  // 3. Capacity=1 still refuses concurrent same-namespace cleanly.
+  {
+    WideNamespaceLruAdmission single(1, 0);
+    WideNamespaceLruAdmission::Lease a{}, b{};
+    assert(single.admit_signed(house, 1, a) == WideNamespaceLruAdmission::Result::admitted);
+    assert(single.admit_signed(house, 2, b) == WideNamespaceLruAdmission::Result::full);
+    assert(!single.release(false, a));
+    assert(!single.snapshot()[0].has_namespace);
+    std::printf("[PASS] capacity=1 strict solo + failed release hygiene\n");
+  }
+
+  return 0;
+}
