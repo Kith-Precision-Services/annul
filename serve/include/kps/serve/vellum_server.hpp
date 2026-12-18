@@ -24,6 +24,7 @@
 #include "kps/keel/native_vellum_sampler.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/turboquant_kv.hpp"
+#include "kps/keel/vellum_decode_attn_moe_opt.hpp"
 #include "kps/keel/vellum_hip_backend.hpp"
 #include "kps/keel/vellum_solospec.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -710,7 +711,7 @@ struct VellumServerConfig {
   int32_t solospec_verify_nodes{12};
   int32_t solospec_mask_token_id{0};
   int32_t solospec_carry_top_k{8};
-  int32_t solospec_max_batch{4};
+  int32_t solospec_max_batch{32};
   bool solospec_tree_mode{true};
   bool calibrated_tree{false};
   bool adaptive_b4{false};
@@ -724,6 +725,14 @@ struct VellumServerConfig {
 
 class VellumServer {
  public:
+  [[nodiscard]] static int32_t adaptive_solospec_max_k() noexcept {
+    static const int32_t kMaxK = []() {
+      const char* v = std::getenv("ANNUL_SOLOSPEC_ADAPTIVE_MAX_K");
+      return (v != nullptr && v[0] != '\0') ? std::max(1, std::atoi(v)) : 4;
+    }();
+    return kMaxK;
+  }
+
   VellumServer(kps::keel::VellumHipBackend& backend,
                const kps::keel::TokenizerTable& tokenizer,
                VellumServerConfig cfg = {})
@@ -1289,6 +1298,7 @@ class VellumServer {
     bool step_is_solospec{false};
     bool step_is_tree{false};
     kps::keel::solospec::VellumTreePlan step_tree{};
+    kps::keel::decode_opt::SoloSpecTreeScratch tree_scratch{};
     kps::keel::solospec::SoloSpecCarryState carry_state{};
     bool mask_eog_active{false};
 
@@ -2394,23 +2404,29 @@ class VellumServer {
       // 4. Decide whether to schedule a pure-prefill frame (no decode owners, OR fair
       //    anti-starvation yield for short prompts / <128 prefill tails) or a decode/mixed frame.
       int32_t n_decode_ready = 0;
-      bool any_pure_prefill_waiting = false;
+      int32_t n_pure_prefill_waiting = 0;
       for (const auto& sp : slots_) {
         if (sp->phase == SlotPhase::Decode) {
           ++n_decode_ready;
         } else if (sp->phase == SlotPhase::Prefill && needs_pure_prefill(*sp)) {
-          any_pure_prefill_waiting = true;
+          ++n_pure_prefill_waiting;
         }
       }
+      const bool any_pure_prefill_waiting = (n_pure_prefill_waiting > 0);
 
+      // Burst short/tail arrivals (>= 4 waiting) drain in one prefill wave so all owners join
+      // decode together without baking throwaway intermediate graphs; small trickles (1..3) pace
+      // behind >= 1 decode step to prevent continuous-prefill decoder starvation.
       const bool run_pure_prefill =
           (n_decode_ready == 0) ||
-          (any_pure_prefill_waiting && decode_steps_since_pure_prefill_ >= 1);
+          (any_pure_prefill_waiting &&
+           (decode_steps_since_pure_prefill_ >= 1 || n_pure_prefill_waiting >= 4));
 
-      const bool adaptive_b4 = cfg_.adaptive_b4 && cfg_.enable_solospec && !backend_.arch().is_looped &&
+      const bool adaptive_b4 = cfg_.adaptive_b4 && cfg_.enable_solospec &&
                                active_count == 1 && n_decode_ready == 1 &&
-                               cfg_.solospec_tree_mode && cfg_.solospec_block == 4 &&
-                               cfg_.solospec_verify_nodes == 4;
+                               cfg_.solospec_tree_mode && cfg_.solospec_block >= 2 &&
+                               cfg_.solospec_verify_nodes >= 2 &&
+                               cfg_.solospec_verify_nodes <= kps::keel::solospec::B4VerifyCosts::kMaxAdaptiveN;
       const auto t_step0 = (step_prof || adaptive_b4) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       bool measure_b4 = false;
       double b4_draft_ms = 0.0;
@@ -2443,12 +2459,20 @@ class VellumServer {
           if (share > 0) chunk_limit = std::min(chunk_limit, share);
         }
 #endif
-        int32_t prefill_budget_rem = kps::keel::kVellumMaxPurePrefillRows;
+        // When decoders are ready, pure-prefill only services <128 short/tail slots
+        // (long >=128 prefill slots ride mixed frames), allowing up to 16 short tails (<2048 rows)
+        // to finish TTFT together without stalling behind long prompts or intermediate decodes.
+        const int32_t fair_pure_cap =
+            (n_decode_ready > 0)
+                ? std::max<int32_t>(kps::keel::kVellumMaxMixedPrefillRows, mixed_budget_cap * 2)
+                : kps::keel::kVellumMaxPurePrefillRows;
+        int32_t prefill_budget_rem = fair_pure_cap;
         for (int32_t offset = 0; offset < n_slots && prefill_budget_rem > 0; ++offset) {
           if (frame.prefill_owners >= kps::keel::kVellumMaxPrefillOwners) break;
           const int32_t idx = (prefill_rr_cursor_ + offset) % n_slots;
           auto& s = *slots_[static_cast<std::size_t>(idx)];
           if (s.phase != SlotPhase::Prefill) continue;
+          if (n_decode_ready > 0 && !needs_pure_prefill(s)) continue;
 
           const int32_t remaining = s.prompt_len - s.prefill_pos;
           if (remaining <= 0) continue;
@@ -2554,9 +2578,12 @@ class VellumServer {
              (!adaptive_b4 || decode_slots[0]->b4_costs.permit()));
         if (solospec_enabled) {
           // Adaptive batch-width narrowing so C=1 gets full speed and C=4..16/24 stays optimal.
+          // Note: --solospec-adaptive-b4 intentionally selects greedy decode (B=0, N=0) for
+          // K > adaptive_solospec_max_k() (default 4; override via ANNUL_SOLOSPEC_ADAPTIVE_MAX_K).
           int32_t target_block = cfg_.solospec_block;
           int32_t target_verify = cfg_.solospec_verify_nodes;
-          if (K > cfg_.solospec_max_batch) {
+          if (K > cfg_.solospec_max_batch ||
+              (cfg_.adaptive_b4 && K > adaptive_solospec_max_k())) {
             target_block = 0;
             target_verify = 0;
           } else if (K == 1) {
@@ -2570,7 +2597,7 @@ class VellumServer {
           } else if (K <= 16) {
             target_block = std::min(target_block, 4);
             target_verify = std::min(target_verify, 3);
-          } else if (K <= 24) {
+          } else if (K <= 32) {
             target_block = std::min(target_block, 4);
             target_verify = std::min(target_verify, 3);
           } else {
@@ -2724,9 +2751,10 @@ class VellumServer {
                     hedge.seed = (s.task->request_id * 0x9e3779b97f4a7c15ull) ^
                                  (static_cast<uint64_t>(s.kv_len) * 0xd6e8feb86659fd93ull);
                   }
-                  measure_b4 = adaptive_b4 && K == 1 && eff_block == 4 && eff_verify == 4;
-                  if (!kps::keel::solospec::build_verify_tree(
-                          s.pending_input_token, s.kv_len, eff_verify, dcands, plan,
+                  measure_b4 = adaptive_b4 && K == 1 && eff_verify >= 2 &&
+                               eff_verify <= kps::keel::solospec::B4VerifyCosts::kMaxAdaptiveN;
+                  if (!kps::keel::decode_opt::build_verify_tree_fast(
+                          s.pending_input_token, s.kv_len, eff_verify, dcands, plan, s.tree_scratch,
                           cfg_.solospec_litetree, nullptr, vocab_unpadded_,
                           owner_h, hidden_d, hedge, emb_lookup, measure_b4 ? &s.b4_costs : nullptr) ||
                       (measure_b4 ? (plan.n_nodes < 1 || plan.n_nodes > eff_verify) : plan.n_nodes != eff_verify)) {
@@ -2933,7 +2961,15 @@ class VellumServer {
         }
 
         // Piggyback 128-aligned prefill chunks into the same GPU dispatch (bounded so decode stays snappy).
-        int32_t mixed_rem = mixed_budget_cap;
+        // Non-lease mixed prefill MUST clamp per-slot slice <= swa_guard_tokens() so SWA KV ring is never corrupted!
+        const int32_t non_lease_safe_chunk =
+            std::max<int32_t>(kps::keel::kVellumPrefillAlign,
+                              (std::min<int32_t>(aligned_safe_chunk, swa_guard_tokens()) /
+                               kps::keel::kVellumPrefillAlign) *
+                                  kps::keel::kVellumPrefillAlign);
+        int32_t mixed_rem =
+            (K >= 16) ? std::min<int32_t>(mixed_budget_cap, kps::keel::kVellumPrefillAlign * 2)
+                      : mixed_budget_cap;
         for (int32_t offset = 0; offset < n_slots && mixed_rem >= kps::keel::kVellumPrefillAlign; ++offset) {
           if (frame.prefill_owners >= kps::keel::kVellumMaxPrefillOwners) break;
           const int32_t idx = (prefill_rr_cursor_ + offset) % n_slots;
@@ -2941,7 +2977,7 @@ class VellumServer {
           if (s.phase != SlotPhase::Prefill) continue;
           const int32_t non_final = prefill_non_final_rem(s);
           if (non_final < kps::keel::kVellumPrefillAlign) continue;
-          const int32_t raw_slice = std::min<int32_t>(non_final, std::min<int32_t>(aligned_safe_chunk, mixed_rem));
+          const int32_t raw_slice = std::min<int32_t>(non_final, std::min<int32_t>(non_lease_safe_chunk, mixed_rem));
           const int32_t slice = (raw_slice / kps::keel::kVellumPrefillAlign) * kps::keel::kVellumPrefillAlign;
           if (slice < kps::keel::kVellumPrefillAlign) continue;
 

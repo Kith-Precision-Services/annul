@@ -73,7 +73,7 @@ struct CliOptions {
   std::string solospec_litetree_path;
   int32_t solospec_block{0};
   int32_t solospec_verify{0};
-  int32_t solospec_max_batch{16};
+  int32_t solospec_max_batch{32};
   int32_t solospec_tree_override{-1};  // -1 = auto (tree if litetree or N<=8, else chain), 0 = chain, 1 = tree
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
@@ -113,7 +113,7 @@ void print_usage(const char* argv0) {
       << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors\n"
       << "  --solospec-block <N>           SoloSpec draft block width 2..16 (default: 0 = adapter config)\n"
       << "  --solospec-verify <N>          SoloSpec verify tree/chain width 2..16 (default: 0 = adapter config)\n"
-      << "  --solospec-max-batch <K>       Max concurrent decode lanes using SoloSpec (default: 16)\n"
+      << "  --solospec-max-batch <K>       Max concurrent decode lanes using SoloSpec (default: 32)\n"
       << "  --solospec-chain               Force linear chain verify\n"
       << "  --solospec-tree                Force best-first tree verify\n"
       << "  --ink-tree-mass                Preserve Inkwell shortlist mass in sampled trees\n"
@@ -522,6 +522,10 @@ int main(int argc, char** argv) {
               << " N=" << srv_cfg.solospec_verify_nodes
               << " carry_k=" << srv_cfg.solospec_carry_top_k
               << " max_batch=" << opts.solospec_max_batch;
+    if (srv_cfg.adaptive_b4) {
+      std::cerr << " adaptive_b4_greedy_k>"
+                << kps::serve::VellumServer::adaptive_solospec_max_k();
+    }
     if (!ss_cfg.draft_layer_ids.empty()) {
       std::cerr << " draft_layers=" << ss_cfg.draft_layer_ids.size()
                 << "/" << (eng ? eng->arch().n_phys_layers : 0);

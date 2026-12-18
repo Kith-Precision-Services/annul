@@ -2652,13 +2652,14 @@ struct GumbelHedgeParams {
 // verification tree; its expected progress is the sum of node reach masses.
 // When draft and verify timings are reported separately via settle_split(),
 // post-draft width selection optimizes exact sunk-cost marginal savings over
-// N in {1, 2, 3, 4} (allowing N=1 to skip speculative verify on weak drafts),
+// N in {1..kMaxAdaptiveN} (allowing N=1 to skip speculative verify on weak drafts),
 // while pre-draft budget settlement still accounts total draft + verify cost.
 struct B4VerifyCosts {
-  std::array<double, 5> ms{};
-  std::array<int, 5> observations{};
-  std::array<double, 5> verify_ms{};
-  std::array<int, 5> verify_obs{};
+  static constexpr int kMaxAdaptiveN = 8;
+  std::array<double, kMaxAdaptiveN + 1> ms{};
+  std::array<int, kMaxAdaptiveN + 1> observations{};
+  std::array<double, kMaxAdaptiveN + 1> verify_ms{};
+  std::array<int, kMaxAdaptiveN + 1> verify_obs{};
   double draft_ms{};
   int draft_obs{};
   double paid_ms{};
@@ -2673,7 +2674,7 @@ struct B4VerifyCosts {
   // Compare committed tokens, not proposed rows or estimated reach. Stop
   // paying for a losing drafter for this request, not the whole serve.
   void settle(int rows, int committed, double elapsed_ms) noexcept {
-    if (retired || rows < 1 || rows > 4 || committed < 1 || committed > rows ||
+    if (retired || rows < 1 || rows > kMaxAdaptiveN || committed < 1 || committed > rows ||
         !std::isfinite(elapsed_ms) || elapsed_ms <= 0) return;
     observe(rows, elapsed_ms);
     if (rows == 1) return;
@@ -2681,7 +2682,7 @@ struct B4VerifyCosts {
   }
 
   void settle_split(int rows, int committed, double d_ms, double v_ms) noexcept {
-    if (retired || rows < 1 || rows > 4 || committed < 1 || committed > rows ||
+    if (retired || rows < 1 || rows > kMaxAdaptiveN || committed < 1 || committed > rows ||
         !std::isfinite(d_ms) || d_ms < 0 || !std::isfinite(v_ms) || v_ms <= 0) return;
     observe_verify(rows, v_ms);
     if (d_ms == 0.0) {
@@ -2696,7 +2697,7 @@ struct B4VerifyCosts {
   }
 
   void observe(int n, double elapsed_ms) noexcept {
-    if (n < 1 || n > 4 || !std::isfinite(elapsed_ms) || elapsed_ms <= 0) return;
+    if (n < 1 || n > kMaxAdaptiveN || !std::isfinite(elapsed_ms) || elapsed_ms <= 0) return;
     const auto i = static_cast<size_t>(n);
     // Discard first-use graph setup once a second sample is available.
     ms[i] = observations[i] < 2 ? elapsed_ms : ms[i] + 0.125 * (elapsed_ms - ms[i]);
@@ -2704,7 +2705,7 @@ struct B4VerifyCosts {
   }
 
   void observe_verify(int n, double v_ms) noexcept {
-    if (n < 1 || n > 4 || !std::isfinite(v_ms) || v_ms <= 0) return;
+    if (n < 1 || n > kMaxAdaptiveN || !std::isfinite(v_ms) || v_ms <= 0) return;
     const auto i = static_cast<size_t>(n);
     verify_ms[i] = verify_obs[i] < 2 ? v_ms : verify_ms[i] + 0.125 * (v_ms - verify_ms[i]);
     if (verify_obs[i] < 2) ++verify_obs[i];
@@ -2716,14 +2717,16 @@ struct B4VerifyCosts {
     if (draft_obs < 2) ++draft_obs;
   }
 
-  int width(const std::array<double, 4>& reach) const noexcept {
-    for (int n = 2; n <= 4; ++n) {
-      const double mass = reach[n - 1];
-      if (!std::isfinite(mass) || mass < 0 || mass > 1.0) return 4;
+  int width(std::span<const double> reach) const noexcept {
+    const int max_n = std::min<int>(kMaxAdaptiveN, static_cast<int>(reach.size()));
+    if (max_n < 2) return 1;
+    for (int n = 2; n <= max_n; ++n) {
+      const double mass = reach[static_cast<size_t>(n - 1)];
+      if (!std::isfinite(mass) || mass < 0 || mass > 1.0) return max_n;
     }
 
     // Split-timed sunk-cost mode: draft_ms is already spent, so choose
-    // N in {1, 2, 3, 4} maximizing net time saved: E[C(N)] * T_ord - T_verify(N).
+    // N in {1..max_n} maximizing net time saved: E[C(N)] * T_ord - T_verify(N).
     if (verify_obs[1] == 2) {
       const double ord_ms = verify_ms[1];
       // Do not burn a cold N=2 probe on an obviously dead draft.
@@ -2732,15 +2735,21 @@ struct B4VerifyCosts {
       }
       const double v2 = verify_ms[2];
       const double step_delta = std::max(0.0, v2 - ord_ms);
-      const double v3 = (verify_obs[3] == 2) ? verify_ms[3] : (v2 + step_delta);
-      const double v4 = (verify_obs[4] == 2) ? verify_ms[4] : (v3 + step_delta);
-      const std::array<double, 5> v_est{0.0, ord_ms, v2, v3, v4};
+      std::array<double, kMaxAdaptiveN + 1> v_est{};
+      v_est[1] = ord_ms;
+      v_est[2] = v2;
+      for (int n = 3; n <= max_n; ++n) {
+        v_est[static_cast<size_t>(n)] =
+            (verify_obs[static_cast<size_t>(n)] == 2)
+                ? verify_ms[static_cast<size_t>(n)]
+                : (v_est[static_cast<size_t>(n - 1)] + step_delta);
+      }
 
       double progress = 1.0;
       double best_saved = 0.0;  // N=1: 1 * ord_ms - ord_ms == 0.0
       int chosen = 1;
-      for (int n = 2; n <= 4; ++n) {
-        progress += reach[n - 1];
+      for (int n = 2; n <= max_n; ++n) {
+        progress += reach[static_cast<size_t>(n - 1)];
         const double saved = progress * ord_ms - v_est[static_cast<size_t>(n)];
         if (saved > best_saved) {
           best_saved = saved;
@@ -2751,21 +2760,25 @@ struct B4VerifyCosts {
     }
 
     // Legacy combined-cost mode (when only observe() was called).
-    for (int n = 4; n >= 2; --n) {
-      if (observations[n] < 2) return n;
+    for (int n = max_n; n >= 2; --n) {
+      if (observations[static_cast<size_t>(n)] < 2) return n;
     }
     double progress = 1.0;
     double best = 0.0;
-    int chosen = 4;
-    for (int n = 2; n <= 4; ++n) {
-      progress += reach[n - 1];
-      const double rate = progress / ms[n];
+    int chosen = max_n;
+    for (int n = 2; n <= max_n; ++n) {
+      progress += reach[static_cast<size_t>(n - 1)];
+      const double rate = progress / ms[static_cast<size_t>(n)];
       if (rate >= best) {
         best = rate;
         chosen = n;
       }
     }
     return chosen;
+  }
+
+  int width(const std::array<double, 4>& reach) const noexcept {
+    return width(std::span<const double>(reach.data(), reach.size()));
   }
 
  private:
@@ -2953,9 +2966,15 @@ struct DraftDepthCandidates {
     if (out_plan.n_nodes < max_nodes) expand_node(u);
   }
 
-  if (b4_costs && max_nodes == 4 && out_plan.n_nodes == 4) {
-    out_plan.n_nodes = b4_costs->width({1.0, std::exp(node_cum_logp[1]),
-                                        std::exp(node_cum_logp[2]), std::exp(node_cum_logp[3])});
+  if (b4_costs && max_nodes >= 2 && max_nodes <= B4VerifyCosts::kMaxAdaptiveN &&
+      out_plan.n_nodes == max_nodes) {
+    std::array<double, B4VerifyCosts::kMaxAdaptiveN> reach{};
+    reach[0] = 1.0;
+    for (int32_t u = 1; u < out_plan.n_nodes; ++u) {
+      reach[static_cast<size_t>(u)] = std::exp(node_cum_logp[static_cast<size_t>(u)]);
+    }
+    out_plan.n_nodes = b4_costs->width(
+        std::span<const double>(reach.data(), static_cast<size_t>(out_plan.n_nodes)));
   }
   return out_plan.rebuild_metadata() && out_plan.validate();
 }

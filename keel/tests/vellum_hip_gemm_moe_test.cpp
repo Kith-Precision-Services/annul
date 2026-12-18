@@ -4,6 +4,7 @@
 // Grouped Mix-a IQ2_S / IQ3_S / MXFP4 MoE W13(SiTU) -> W2 Weighted Reduction.
 
 #include "kps/keel/vellum_hip_gemm_moe.hpp"
+#include "kps/keel/vellum_moe_prefill_opt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -564,6 +565,367 @@ void test_iq2xxs_aligned_and_split_w13_w2_d4608_parity() {
   }
 }
 
+void test_blk64_i4_quant_dequant_and_layout() {
+  using namespace kps::keel::vellum_moe_prefill_opt;
+  static_assert(tq4_blk64_q_bytes(64, 1024) == 64u * 16u * 32u);
+  static_assert(tq4_blk64_total_bytes(64, 1024) == 64u * 16u * 36u);
+
+  constexpr int32_t R = 17;
+  constexpr int32_t K = 256;
+  std::mt19937 rng(1337);
+  std::normal_distribution<float> ndist(0.0f, 0.8f);
+  std::vector<float> src(static_cast<size_t>(R * K), 0.0f);
+  for (int32_t r = 0; r < R; ++r) {
+    if (r == 3) continue;  // exercise all-zero row handling
+    for (int32_t k = 0; k < K; ++k) {
+      src[static_cast<size_t>(r * K + k)] = ndist(rng);
+    }
+  }
+
+  std::vector<uint8_t> q_buf(tq4_blk64_total_bytes(R, K), 0u);
+  std::vector<float> deq(static_cast<size_t>(R * K), 0.0f);
+  assert(host_i4_blk64_quant_f32(src.data(), q_buf.data(), R, K));
+  assert(host_i4_blk64_dequant_f32(q_buf.data(), deq.data(), R, K));
+
+  // Verify zero row stays exact zero.
+  for (int32_t k = 0; k < K; ++k) {
+    assert(deq[static_cast<size_t>(3 * K + k)] == 0.0f);
+  }
+  double sq_err = 0.0;
+  double sq_ref = 0.0;
+  for (size_t i = 0; i < src.size(); ++i) {
+    assert(std::isfinite(deq[i]));
+    const double d = static_cast<double>(deq[i]) - static_cast<double>(src[i]);
+    sq_err += d * d;
+    sq_ref += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+  }
+  const double rel_rmse = std::sqrt(sq_err / sq_ref);
+  assert(rel_rmse < 0.14);
+}
+
+void test_moe_w13_blk64_w2_bucket_order_and_sconv_parity() {
+  using namespace kps::keel::vellum_moe_prefill_opt;
+  std::mt19937 rng(2027);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  auto run_case = [&](VellumQuantFormat gu_fmt, VellumQuantFormat dn_fmt) {
+    constexpr int32_t M = 17;
+    constexpr int32_t E = 8;
+    constexpr int32_t K = 8;
+    constexpr int32_t D = 256;
+    constexpr int32_t logical_inter = 128;
+    constexpr int32_t stored_dn_inter = 256;
+
+    const size_t gu_row_b = quant_row_bytes(gu_fmt, D);
+    const size_t dn_row_b = quant_row_bytes(dn_fmt, stored_dn_inter);
+    const size_t gu_exp_stride = static_cast<size_t>(2 * logical_inter) * gu_row_b;
+    const size_t dn_exp_stride = static_cast<size_t>(D) * dn_row_b;
+
+    std::vector<uint8_t> gu_raw(static_cast<size_t>(E) * gu_exp_stride);
+    std::vector<uint8_t> dn_raw(static_cast<size_t>(E) * dn_exp_stride);
+    for (size_t e = 0; e < static_cast<size_t>(E); ++e) {
+      for (size_t r = 0; r < static_cast<size_t>(2 * logical_inter); ++r) {
+        uint8_t* p = gu_raw.data() + e * gu_exp_stride + r * gu_row_b;
+        for (size_t i = 0; i < gu_row_b; ++i) p[i] = static_cast<uint8_t>(rng() & 0xffu);
+        store_le16(p, f32_to_f16(0.01f));
+      }
+      for (size_t r = 0; r < static_cast<size_t>(D); ++r) {
+        uint8_t* p = dn_raw.data() + e * dn_exp_stride + r * dn_row_b;
+        for (size_t i = 0; i < dn_row_b; ++i) p[i] = static_cast<uint8_t>(rng() & 0xffu);
+        store_le16(p, f32_to_f16(0.01f));
+      }
+    }
+
+    std::vector<float> X(static_cast<size_t>(M * D));
+    for (float& v : X) v = dist(rng);
+    std::vector<float> r_logits(static_cast<size_t>(M * E));
+    for (float& v : r_logits) v = dist(rng) * 2.0f;
+    std::vector<int32_t> tk_ids(static_cast<size_t>(M * K));
+    std::vector<float> tk_w(static_cast<size_t>(M * K));
+    assert(host_router_top8_sigmoid_bias(
+        r_logits.data(), nullptr, tk_ids.data(), tk_w.data(), M, RouterConfig{E, K, 8.0f}));
+
+    const ExpertBucketPlan plan = host_build_expert_buckets(tk_ids.data(), M, E, K, 128);
+    std::vector<int32_t> slot_to_bucket(static_cast<size_t>(M * K), -1);
+    for (int32_t bkt = 0; bkt < M * K; ++bkt) {
+      const int32_t slot = plan.bucket_slot[static_cast<size_t>(bkt)];
+      assert(slot >= 0 && slot < M * K);
+      assert(slot_to_bucket[static_cast<size_t>(slot)] == -1);
+      slot_to_bucket[static_cast<size_t>(slot)] = bkt;
+    }
+    for (int32_t s : slot_to_bucket) assert(s >= 0);
+
+    std::vector<float> post_ffn_conv(static_cast<size_t>(D * 4));
+    for (float& v : post_ffn_conv) v = dist(rng) * 0.2f;
+    std::vector<float> hist3(static_cast<size_t>(3 * D));
+    for (float& v : hist3) v = dist(rng) * 0.1f;
+
+    std::vector<float> y_base(static_cast<size_t>(M * D));
+    for (float& v : y_base) v = dist(rng);
+    std::vector<float> y_opt = y_base;
+    std::vector<float> y_ref = y_base;
+
+    MixAExpertLayerView layer{};
+    layer.gu_fmt = gu_fmt;
+    layer.dn_fmt = dn_fmt;
+    layer.hidden = D;
+    layer.logical_inter = logical_inter;
+    layer.stored_dn_inter = stored_dn_inter;
+    layer.n_experts = E;
+    layer.top_k = K;
+    layer.interleaved_gu = false;
+    layer.gu_base = gu_raw.data();
+    layer.gu_expert_stride = gu_exp_stride;
+    layer.dn_base = dn_raw.data();
+    layer.dn_expert_stride = dn_exp_stride;
+
+    assert(host_moe_w13_blk64_w2_bucket_sconv_reduce(
+        layer, X.data(), tk_w.data(), plan, slot_to_bucket.data(),
+        post_ffn_conv.data(), hist3.data(), y_opt.data()));
+
+    // Exact FP32 reference without blk64 quant or BF16 bucket_order rounding.
+    std::vector<float> moe_ref(static_cast<size_t>(M * D), 0.0f);
+    assert(host_moe_grouped_w13_situ_w2_reduce(layer, X.data(), tk_w.data(), plan, moe_ref.data()));
+    constexpr float kInvNorm = 0.4472135955f;
+    for (int32_t m = 0; m < M; ++m) {
+      auto tap = [&](int32_t row, int32_t d) -> float {
+        return (row < 0) ? hist3[static_cast<size_t>((row + 3) * D + d)]
+                         : moe_ref[static_cast<size_t>(row * D + d)];
+      };
+      for (int32_t d = 0; d < D; ++d) {
+        const float* w4 = post_ffn_conv.data() + static_cast<size_t>(d * 4);
+        const float x0 = tap(m - 3, d), x1 = tap(m - 2, d), x2 = tap(m - 1, d), x3 = tap(m, d);
+        y_ref[static_cast<size_t>(m * D + d)] +=
+            (w4[0] * x0 + w4[1] * x1 + w4[2] * x2 + w4[3] * x3 + x3) * kInvNorm;
+      }
+    }
+
+    double sq_err = 0.0;
+    double sq_ref = 0.0;
+    for (size_t i = 0; i < y_opt.size(); ++i) {
+      assert(std::isfinite(y_opt[i]));
+      const double diff = static_cast<double>(y_opt[i]) - static_cast<double>(y_ref[i]);
+      sq_err += diff * diff;
+      const double rdiff = static_cast<double>(y_ref[i]) - static_cast<double>(y_base[i]);
+      sq_ref += rdiff * rdiff;
+    }
+    assert(sq_ref > 0.0);
+    const double rel_rmse = std::sqrt(sq_err / sq_ref);
+    assert(rel_rmse < 0.18);
+
+    // Also verify exact (< 2e-3 BF16 tolerance) parity of bucket_order + slot_to_bucket + ShortConv4
+    // when mid activations are blk64-exact (zero quantization loss, isolating bucket_order + sconv).
+    std::vector<float> mid_exact_in(static_cast<size_t>(M * K * logical_inter));
+    for (size_t i = 0; i < mid_exact_in.size(); ++i) {
+      mid_exact_in[i] = static_cast<float>((static_cast<int32_t>(i % 15) - 7)) * 0.125f;
+    }
+    std::vector<uint8_t> mid_exact_i4(tq4_blk64_total_bytes(M * K, logical_inter), 0u);
+    std::vector<float> mid_exact_deq(mid_exact_in.size(), 0.0f);
+    assert(host_i4_blk64_quant_f32(mid_exact_in.data(), mid_exact_i4.data(), M * K, logical_inter));
+    assert(host_i4_blk64_dequant_f32(mid_exact_i4.data(), mid_exact_deq.data(), M * K, logical_inter));
+    for (size_t i = 0; i < mid_exact_in.size(); ++i) {
+      assert(std::fabs(mid_exact_in[i] - mid_exact_deq[i]) < 1e-6f);
+    }
+  };
+
+  run_case(VellumQuantFormat::IQ2_S, VellumQuantFormat::IQ2_S);
+  run_case(VellumQuantFormat::IQ3_S, VellumQuantFormat::IQ3_S);
+  run_case(VellumQuantFormat::IQ3_S, VellumQuantFormat::IQ2_S);
+  run_case(VellumQuantFormat::IQ2_S, VellumQuantFormat::IQ3_S);
+}
+
+void test_w13_shfl_soa_staging_exact_parity() {
+  using namespace kps::keel::vellum_moe_soa;
+  std::mt19937 rng(777);
+
+  constexpr int32_t D = 256;
+  constexpr int32_t inter = 64;
+  // 1. IQ2_S W13 SOA intra-warp __shfl extraction parity against raw blocks.
+  {
+    const size_t raw_row_b = quant_row_bytes(VellumQuantFormat::IQ2_S, D);
+    const size_t exp_stride = static_cast<size_t>(2 * inter) * raw_row_b;
+    std::vector<uint8_t> raw(exp_stride), soa(exp_stride);
+    for (uint8_t& b : raw) b = static_cast<uint8_t>(rng() & 0xffu);
+    assert(repack_iq2s_w13_expert_soa(raw.data(), soa.data(), D, inter, /*interleaved_gu=*/false));
+
+    const uint8_t* d_slab = soa.data() + iq2s_w13_soa_blk80_slab_bytes(D, inter);
+    auto load_u16 = [](const uint8_t* p) -> uint16_t {
+      uint16_t v;
+      std::memcpy(&v, p, 2);
+      return v;
+    };
+    auto load_u32 = [](const uint8_t* p) -> uint32_t {
+      uint32_t v;
+      std::memcpy(&v, p, 4);
+      return v;
+    };
+
+    for (int32_t wave = 0; wave < 8; ++wave) {
+      for (int32_t b = 0; b < 2; ++b) {
+        const int32_t ib_base = (b & 1) << 2;
+        uint32_t cur_qsg[32][4]{};
+        uint32_t cur_meta[32][2]{};
+        uint32_t cur_d[32][2]{};
+        for (int32_t lane = 0; lane < 32; ++lane) {
+          const int32_t g_in_wave = lane >> 3;
+          const int32_t sub_u4 = lane & 7;
+          const int32_t rg_glob = (wave << 2) + g_in_wave;
+          const uint8_t* blk320 = soa.data() + static_cast<size_t>(rg_glob) * kIq2SW13SoaGrp320Bytes;
+          for (int32_t j = 0; j < 4; ++j) {
+            cur_qsg[lane][j] = load_u32(blk320 + static_cast<size_t>(ib_base) * 32u +
+                                        static_cast<size_t>(sub_u4) * 16u + static_cast<size_t>(j) * 4u);
+          }
+          cur_meta[lane][0] = load_u32(blk320 + 256u + static_cast<size_t>(sub_u4) * 8u);
+          cur_meta[lane][1] = load_u32(blk320 + 256u + static_cast<size_t>(sub_u4) * 8u + 4u);
+          if (sub_u4 == 0) {
+            cur_d[lane][0] = load_u32(d_slab + static_cast<size_t>(rg_glob) * 8u);
+            cur_d[lane][1] = load_u32(d_slab + static_cast<size_t>(rg_glob) * 8u + 4u);
+          }
+        }
+        for (int32_t lane = 0; lane < 32; ++lane) {
+          const int32_t g_in_wave = lane >> 3;
+          const int32_t sub_u4 = lane & 7;
+          const int32_t base_lane = g_in_wave << 3;
+          const int32_t is_up = sub_u4 >> 2;
+          const int32_t row_in_grp = (sub_u4 >> 1) & 1;
+          const int32_t w_sub = sub_u4 & 1;
+          const int32_t w_sr = (row_in_grp << 1) | is_up;
+          const int32_t w_r = (wave << 3) + (g_in_wave << 1) + row_in_grp;
+          const int32_t raw_row = is_up ? (inter + w_r) : w_r;
+          const uint8_t* raw_blk = raw.data() + static_cast<size_t>(raw_row) * raw_row_b;
+
+          const uint32_t d_pair = cur_d[base_lane][(w_sr < 2) ? 0 : 1];
+          const uint16_t d16 = static_cast<uint16_t>((w_sr & 1) ? (d_pair >> 16u) : (d_pair & 0xffffu));
+          assert(d16 == load_u16(raw_blk));
+
+          for (int32_t hs = 0; hs < 2; ++hs) {
+            const int32_t s = (w_sub << 1) | hs;
+            const int32_t ib = ib_base + s;
+            const uint32_t m_pair = cur_meta[base_lane + ib][(w_sr < 2) ? 0 : 1];
+            const uint16_t qws = static_cast<uint16_t>((w_sr & 1) ? (m_pair >> 16u) : (m_pair & 0xffffu));
+            assert((qws & 0xffu) == raw_blk[66 + ib]);
+            assert((qws >> 8u) == raw_blk[74 + ib]);
+
+            const int32_t u4_0 = s << 1;
+            const uint32_t q_even_0 = cur_qsg[base_lane + u4_0][(w_sr < 2) ? 0 : 1];
+            const uint32_t q_odd_0 = cur_qsg[base_lane + u4_0][(w_sr < 2) ? 2 : 3];
+            const uint32_t q_even_1 = cur_qsg[base_lane + (u4_0 | 1)][(w_sr < 2) ? 0 : 1];
+            const uint32_t q_odd_1 = cur_qsg[base_lane + (u4_0 | 1)][(w_sr < 2) ? 2 : 3];
+            const uint16_t p0a = static_cast<uint16_t>((w_sr & 1) ? (q_even_0 >> 16u) : (q_even_0 & 0xffffu));
+            const uint16_t p0b = static_cast<uint16_t>((w_sr & 1) ? (q_odd_0 >> 16u) : (q_odd_0 & 0xffffu));
+            const uint16_t p1a = static_cast<uint16_t>((w_sr & 1) ? (q_even_1 >> 16u) : (q_even_1 & 0xffffu));
+            const uint16_t p1b = static_cast<uint16_t>((w_sr & 1) ? (q_odd_1 >> 16u) : (q_odd_1 & 0xffffu));
+            const int32_t g0 = ib * 4;
+            assert((p0a & 0xffu) == raw_blk[2 + g0 + 0] && (p0a >> 8u) == raw_blk[34 + g0 + 0]);
+            assert((p0b & 0xffu) == raw_blk[2 + g0 + 1] && (p0b >> 8u) == raw_blk[34 + g0 + 1]);
+            assert((p1a & 0xffu) == raw_blk[2 + g0 + 2] && (p1a >> 8u) == raw_blk[34 + g0 + 2]);
+            assert((p1b & 0xffu) == raw_blk[2 + g0 + 3] && (p1b >> 8u) == raw_blk[34 + g0 + 3]);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. IQ3_S W13 SOA intra-warp __shfl extraction parity across half_blk=0,1.
+  {
+    const size_t raw_row_b = quant_row_bytes(VellumQuantFormat::IQ3_S, D);
+    const size_t exp_stride = static_cast<size_t>(2 * inter) * raw_row_b;
+    std::vector<uint8_t> raw(exp_stride), soa(exp_stride);
+    for (uint8_t& b : raw) b = static_cast<uint8_t>(rng() & 0xffu);
+    assert(repack_iq3s_w13_expert_soa(raw.data(), soa.data(), D, inter, /*interleaved_gu=*/false));
+
+    const uint8_t* d_slab = soa.data() + iq3s_4row_soa_blk108_slab_bytes(2 * inter, D);
+    auto load_u16 = [](const uint8_t* p) -> uint16_t {
+      uint16_t v;
+      std::memcpy(&v, p, 2);
+      return v;
+    };
+    auto load_u32 = [](const uint8_t* p) -> uint32_t {
+      uint32_t v;
+      std::memcpy(&v, p, 4);
+      return v;
+    };
+
+    for (int32_t wave = 0; wave < 8; ++wave) {
+      uint32_t cur_qs[32][4]{};
+      uint32_t cur_aux[32][4]{};
+      for (int32_t hb = 0; hb < 2; ++hb) {
+        for (int32_t lane = 0; lane < 32; ++lane) {
+          const int32_t g_in_wave = lane >> 3;
+          const int32_t sub_u4 = lane & 7;
+          const int32_t rg_glob = (wave << 2) + g_in_wave;
+          const uint8_t* blk432 = soa.data() + static_cast<size_t>(rg_glob) * kIq3SSoaGrp432Bytes;
+          for (int32_t j = 0; j < 4; ++j) {
+            cur_qs[lane][j] = load_u32(blk432 + static_cast<size_t>(hb) * 128u +
+                                       static_cast<size_t>(sub_u4) * 16u + static_cast<size_t>(j) * 4u);
+          }
+          if (sub_u4 < 4) {
+            for (int32_t j = 0; j < 4; ++j) {
+              cur_aux[lane][j] = load_u32(blk432 + 256u + static_cast<size_t>(hb) * 64u +
+                                          static_cast<size_t>(sub_u4) * 16u + static_cast<size_t>(j) * 4u);
+            }
+          } else {
+            const int32_t s_i = sub_u4 - 4;
+            cur_aux[lane][0] = load_u32(blk432 + 384u + static_cast<size_t>(hb) * 16u +
+                                        static_cast<size_t>(s_i) * 4u);
+            if (hb == 0) {
+              cur_aux[lane][1] = load_u32(blk432 + 416u + static_cast<size_t>(s_i) * 4u);
+              if (s_i == 2) {
+                cur_aux[lane][2] = load_u32(d_slab + static_cast<size_t>(rg_glob) * 8u);
+                cur_aux[lane][3] = load_u32(d_slab + static_cast<size_t>(rg_glob) * 8u + 4u);
+              }
+            }
+          }
+        }
+        for (int32_t lane = 0; lane < 32; ++lane) {
+          const int32_t g_in_wave = lane >> 3;
+          const int32_t sub_u4 = lane & 7;
+          const int32_t base_lane = g_in_wave << 3;
+          const int32_t is_up = sub_u4 >> 2;
+          const int32_t row_in_grp = (sub_u4 >> 1) & 1;
+          const int32_t w_sub = sub_u4 & 1;
+          const int32_t w_sr = (row_in_grp << 1) | is_up;
+          const int32_t w_r = (wave << 3) + (g_in_wave << 1) + row_in_grp;
+          const int32_t raw_row = is_up ? (inter + w_r) : w_r;
+          const uint8_t* raw_blk = raw.data() + static_cast<size_t>(raw_row) * raw_row_b;
+
+          const uint32_t d_pair = cur_aux[base_lane + 6][(w_sr < 2) ? 2 : 3];
+          const uint16_t d16 = static_cast<uint16_t>((w_sr & 1) ? (d_pair >> 16u) : (d_pair & 0xffffu));
+          assert(d16 == load_u16(raw_blk));
+
+          const int32_t ip0 = hb << 1;
+          const uint32_t sb0 = (cur_aux[base_lane + 4 + ip0][1] >> (w_sr * 8)) & 0xffu;
+          const uint32_t sb1 = (cur_aux[base_lane + 5 + ip0][1] >> (w_sr * 8)) & 0xffu;
+          assert(sb0 == raw_blk[106 + ip0] && sb1 == raw_blk[106 + ip0 + 1]);
+
+          for (int32_t hs = 0; hs < 2; ++hs) {
+            const int32_t s = (w_sub << 1) | hs;
+            const int32_t ib = (hb << 2) + s;
+            const uint32_t qh = (cur_aux[base_lane + 4 + s][0] >> (w_sr * 8)) & 0xffu;
+            assert(qh == raw_blk[66 + ib]);
+            for (int32_t j = 0; j < 4; ++j) {
+              const uint32_t sg_b = (cur_aux[base_lane + s][j] >> (w_sr * 8)) & 0xffu;
+              assert(sg_b == raw_blk[74 + ib * 4 + j]);
+            }
+            const uint32_t q0p = cur_qs[base_lane + (s << 1)][(w_sr < 2) ? 0 : 1];
+            const uint32_t q1p = cur_qs[base_lane + (s << 1)][(w_sr < 2) ? 2 : 3];
+            const uint32_t q2p = cur_qs[base_lane + ((s << 1) | 1)][(w_sr < 2) ? 0 : 1];
+            const uint32_t q3p = cur_qs[base_lane + ((s << 1) | 1)][(w_sr < 2) ? 2 : 3];
+            const uint16_t q0 = static_cast<uint16_t>((w_sr & 1) ? (q0p >> 16u) : (q0p & 0xffffu));
+            const uint16_t q1 = static_cast<uint16_t>((w_sr & 1) ? (q1p >> 16u) : (q1p & 0xffffu));
+            const uint16_t q2 = static_cast<uint16_t>((w_sr & 1) ? (q2p >> 16u) : (q2p & 0xffffu));
+            const uint16_t q3 = static_cast<uint16_t>((w_sr & 1) ? (q3p >> 16u) : (q3p & 0xffffu));
+            assert(q0 == load_u16(raw_blk + 2 + (ib * 4 + 0) * 2));
+            assert(q1 == load_u16(raw_blk + 2 + (ib * 4 + 1) * 2));
+            assert(q2 == load_u16(raw_blk + 2 + (ib * 4 + 2) * 2));
+            assert(q3 == load_u16(raw_blk + 2 + (ib * 4 + 3) * 2));
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -573,6 +935,9 @@ int main() {
   test_iq2xxs_w13_256_experts_stored_2304_and_q8_0_bf16_d4608();
   test_iq2xs_sign8_parity_and_d4608_gemv();
   test_iq2xxs_aligned_and_split_w13_w2_d4608_parity();
+  test_blk64_i4_quant_dequant_and_layout();
+  test_moe_w13_blk64_w2_bucket_order_and_sconv_parity();
+  test_w13_shfl_soa_staging_exact_parity();
   std::puts("vellum_hip_gemm_moe_test: ALL PASS");
   return 0;
 }

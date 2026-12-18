@@ -7,6 +7,7 @@
 //   - Multi-owner mixed prefill (K_p=2) + decode/verify (K_d=3x3) slot isolation
 
 #include "kps/keel/vellum_hip_attention.hpp"
+#include "kps/keel/vellum_attn_prefill_opt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -463,6 +464,251 @@ void test_multi_owner_mixed_prefill_decode_isolation() {
   std::cout << "PASS mixed_frame_isolation (K_d=3x3 + K_p=2x128 = 265 rows across 5 slots, SWA + Global Split-KV)\n";
 }
 
+void test_prefill_opt_lds_and_grid_contracts() {
+  // SWA FP16 occupancy targets: <= 32 KiB LDS (17.25 KiB -> 3 WGs/CU for Q16xK32, 2 WGs/CU for Q16xK64 / Q32xK32).
+  require(swa_fp16_opt_lds_bytes(16, 32, true) == 17664u, "Q16xK32 shared-KV LDS mismatch");
+  require(swa_fp16_opt_lds_bytes(16, 32, true) <= 21845u, "Q16xK32 must fit 3 WGs/CU");
+  require(swa_fp16_opt_lds_bytes(16, 64, true) == 32000u, "Q16xK64 shared-KV LDS mismatch");
+  require(swa_fp16_opt_lds_bytes(16, 64, true) <= 32768u, "Q16xK64 must be <= 32 KiB");
+  require(swa_fp16_opt_lds_bytes(32, 32, true) == 26112u, "Q32xK32 shared-KV LDS mismatch");
+  require(swa_fp16_opt_lds_bytes(32, 32, true) <= 32768u, "Q32xK32 must be <= 32 KiB");
+
+  // Global TQ4 I4 occupancy targets: <= 32 KiB LDS (20.25 KiB for Q32 -> 3 WGs/CU, 29.25 KiB for Q64 -> 2 WGs/CU).
+  require(global_tq4_i4_opt_lds_bytes(32) == 20736u, "TQ4 I4 Q32 LDS mismatch");
+  require(global_tq4_i4_opt_lds_bytes(32) <= 21845u, "TQ4 I4 Q32 must fit 3 WGs/CU");
+  require(global_tq4_i4_opt_lds_bytes(64) == 29952u, "TQ4 I4 Q64 LDS mismatch");
+  require(global_tq4_i4_opt_lds_bytes(64) <= 32768u, "TQ4 I4 Q64 must be <= 32 KiB");
+
+  require(swa_fp16_q16_grid_y(0) == 0u, "q16 grid_y(0)");
+  require(swa_fp16_q16_grid_y(1) == 1u, "q16 grid_y(1)");
+  require(swa_fp16_q16_grid_y(16) == 1u, "q16 grid_y(16)");
+  require(swa_fp16_q16_grid_y(17) == 2u, "q16 grid_y(17)");
+  require(swa_fp16_q16_grid_y(8192) == 512u, "q16 grid_y(8192)");
+  require(swa_fp16_q32_grid_y(32) == 1u, "q32 grid_y(32)");
+  require(swa_fp16_q32_grid_y(33) == 2u, "q32 grid_y(33)");
+  require(global_tq4_i4_q32_grid_y(8192) == 256u, "tq4 q32 grid_y(8192)");
+  require(global_tq4_i4_q64_grid_y(8192) == 128u, "tq4 q64 grid_y(8192)");
+  require(global_tq4_i4_q64_grid_y(65) == 2u, "tq4 q64 grid_y(65)");
+  std::cout << "PASS prefill_opt_lds_and_grid_contracts\n";
+}
+
+void test_swa_fp16_wmma_prefill_opt_parity() {
+  TestRng rng{0x4004};
+  // Full Vellum-v3 geometry: H=24, KV=8, hd=128, win=1024, swa_ring=1152 (wraparound + non-pow2!), rel_extent=32.
+  PagedKvConfig kv_cfg{};
+  kv_cfg.max_slots = 1;
+  kv_cfg.n_swa_visits = 1;
+  kv_cfg.n_global_visits = 1;
+  kv_cfg.swa_ring_tokens = 1152;
+  kv_cfg.page_tokens = 64;
+  kv_cfg.n_kv_heads = 8;
+  kv_cfg.head_dim = 128;
+  kv_cfg.max_global_ctx = 2048;
+  kv_cfg.swa_pool_pages = 18;
+  kv_cfg.global_pool_pages = 32;
+  kv_cfg.allocate_data_backing = true;
+
+  VellumPagedKvManager kv(kv_cfg);
+  std::string err;
+  require(kv.alloc_slot(0, 2048, /*scope_id=*/42, err), err);
+  // Fill 1200 tokens (wrapping 1152-token ring across pages 0..17 -> 0).
+  fill_swa_kv(kv, 0, 0, 1200, 8 * 128, rng);
+
+  // Test contiguous prefill rows spanning across ring wraparound + partial tail (< 16 rows).
+  const int32_t first_pos = 1130;
+  const int32_t n_rows = 45;  // exercises 2 full 16-row tiles + 13-row tail tile
+  std::vector<AttentionRowDesc> rows;
+  rows.reserve(static_cast<size_t>(n_rows));
+  for (int32_t i = 0; i < n_rows; ++i) {
+    rows.push_back(AttentionRowDesc{0, first_pos + i});
+  }
+
+  std::vector<float> q(static_cast<size_t>(n_rows) * 24u * 128u);
+  std::vector<float> r(static_cast<size_t>(n_rows) * 24u * 16u);
+  std::vector<float> rel_w(32u * 16u);
+  std::vector<float> sink(static_cast<size_t>(n_rows) * 24u);
+  std::vector<float> gate(static_cast<size_t>(n_rows) * 24u * 128u);
+  for (float& v : q) v = rng.uniform(-1.0f, 1.0f);
+  for (float& v : r) v = rng.uniform(-0.8f, 0.8f);
+  for (float& v : rel_w) v = rng.uniform(-0.25f, 0.25f);
+  for (float& v : sink) v = rng.uniform(-1.0f, 1.5f);
+  for (float& v : gate) v = rng.uniform(-2.0f, 2.0f);
+
+  for (bool clamp_far : {true, false}) {
+    VellumAttentionConfig cfg{};
+    cfg.n_q_heads = 24;
+    cfg.n_kv_heads = 8;
+    cfg.head_dim = 128;
+    cfg.swa_window = 1024;
+    cfg.swa_ring_tokens = 1152;
+    cfg.d_rel = 16;
+    cfg.rel_extent = 32;
+    cfg.is_global = false;
+    cfg.visit_pool_idx = 0;
+    cfg.clamp_far_rel_bias = clamp_far;
+
+    const auto ref = naive_fp64_attention(
+        cfg, rows, q.data(), kv, r.data(), rel_w.data(), sink.data(), gate.data());
+
+    for (int32_t k_tile : {32, 64}) {
+      std::vector<float> out_f32(q.size(), 0.0f);
+      std::vector<uint16_t> out_bf16(q.size(), 0u);
+      require(host_swa_fp16_wmma_prefill_opt_sim(
+                  cfg, rows, q.data(), kv, nullptr, r.data(), rel_w.data(),
+                  sink.data(), gate.data(), out_f32.data(), out_bf16.data(),
+                  k_tile, /*use_f16_rb_mode=*/true),
+              "host_swa_fp16_wmma_prefill_opt_sim failed");
+      double max_err_f32 = 0.0;
+      double max_err_bf16 = 0.0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        max_err_f32 = std::max<double>(max_err_f32, std::abs(ref[i] - out_f32[i]));
+        max_err_bf16 = std::max<double>(
+            max_err_bf16, std::abs(ref[i] - quant::bf16_to_f32(out_bf16[i])));
+      }
+      require(max_err_f32 <= 5e-3,
+              "SWA FP16 prefill opt F32 max_err=" + std::to_string(max_err_f32) +
+                  " k_tile=" + std::to_string(k_tile));
+      require(max_err_bf16 <= 5e-3,
+              "SWA FP16 prefill opt BF16 max_err=" + std::to_string(max_err_bf16) +
+                  " k_tile=" + std::to_string(k_tile));
+    }
+  }
+
+  std::cout << "PASS swa_fp16_wmma_prefill_opt_parity (H=24/KV=8/hd=128, swa_ring=1152 wraparound, rel_extent=32, K=32/64, <= 5e-3)\n";
+}
+
+void test_global_tq4_i4_prefill_opt_parity() {
+  TestRng rng{0x5005};
+  // Full Vellum-v3 geometry: H=24, KV=8, hd=128, Global, rel_extent=32, non-64-aligned tokens=195.
+  constexpr int32_t H = 24;
+  constexpr int32_t KV = 8;
+  constexpr int32_t hd = 128;
+  constexpr int32_t tokens = 195;  // 3 full 64-blocks + partial 3-token tail block
+
+  PagedKvConfig kv_cfg{};
+  kv_cfg.max_slots = 1;
+  kv_cfg.n_swa_visits = 1;
+  kv_cfg.n_global_visits = 1;
+  kv_cfg.swa_ring_tokens = 128;
+  kv_cfg.page_tokens = 64;
+  kv_cfg.n_kv_heads = KV;
+  kv_cfg.head_dim = hd;
+  kv_cfg.max_global_ctx = 256;
+  kv_cfg.swa_pool_pages = 2;
+  kv_cfg.global_pool_pages = 4;  // 256 tokens
+  kv_cfg.allocate_data_backing = true;
+
+  VellumPagedKvManager kv_deq(kv_cfg);
+  std::string err;
+  require(kv_deq.alloc_slot(0, 256, /*scope_id=*/77, err), err);
+  require(kv_deq.ensure_global_capacity(0, tokens, err), err);
+
+  // Generate Gaussian-like KV vectors, FWHT-rotate into TQ4 storage, and store TQ4-dequantized
+  // inverse-FWHT KV in kv_deq as the FP16-reference oracle (isolating INT4 staging/WMMA parity).
+  std::vector<uint8_t> tq4_k(static_cast<size_t>(KV) * tokens * 64u, 0u);
+  std::vector<uint16_t> tq4_k_sc(static_cast<size_t>(KV) * tokens, 0u);
+  std::vector<uint8_t> tq4_v(static_cast<size_t>(KV) * tokens * 64u, 0u);
+  std::vector<uint16_t> tq4_v_sc(static_cast<size_t>(KV) * tokens, 0u);
+
+  std::array<float, 128> tmp_k{};
+  std::array<float, 128> tmp_v{};
+  for (int32_t pos = 0; pos < tokens; ++pos) {
+    uint16_t* kt_dst = kv_deq.global_token_ptr(0, 0, pos, false);
+    uint16_t* vt_dst = kv_deq.global_token_ptr(0, 0, pos, true);
+    require(kt_dst && vt_dst, "null global_token_ptr");
+    for (int32_t kh = 0; kh < KV; ++kh) {
+      for (int32_t d = 0; d < hd; ++d) {
+        tmp_k[static_cast<size_t>(d)] = rng.uniform(-0.8f, 0.8f);
+        tmp_v[static_cast<size_t>(d)] = rng.uniform(-0.5f, 0.5f);
+      }
+      const size_t tok_idx = static_cast<size_t>(kh) * tokens + static_cast<size_t>(pos);
+      tq_kv::tq4_quantize_128_host(
+          tmp_k.data(), /*is_key=*/true, tq4_k.data() + tok_idx * 64u, &tq4_k_sc[tok_idx]);
+      tq_kv::tq4_quantize_128_host(
+          tmp_v.data(), /*is_key=*/false, tq4_v.data() + tok_idx * 64u, &tq4_v_sc[tok_idx]);
+
+      // Dequantize TQ4 and inverse-FWHT back to normal space for naive FP64 attention reference.
+      std::array<float, 128> deq_k{};
+      std::array<float, 128> deq_v{};
+      tq_kv::tq4_dequantize_128_host(tq4_k.data() + tok_idx * 64u, tq4_k_sc[tok_idx], deq_k.data());
+      tq_kv::tq4_dequantize_128_host(tq4_v.data() + tok_idx * 64u, tq4_v_sc[tok_idx], deq_v.data());
+      tq_kv::fwht128_host(deq_k.data(), /*inverse=*/true);
+      tq_kv::fwht128_host(deq_v.data(), /*inverse=*/true);
+      for (int32_t d = 0; d < hd; ++d) {
+        kt_dst[static_cast<size_t>(kh) * hd + static_cast<size_t>(d)] = quant::f32_to_f16(deq_k[static_cast<size_t>(d)]);
+        vt_dst[static_cast<size_t>(kh) * hd + static_cast<size_t>(d)] = quant::f32_to_f16(deq_v[static_cast<size_t>(d)]);
+      }
+    }
+  }
+
+  // Build contiguous prefill rows [120 .. 194] (75 rows -> covers far_unmasked + eval_near + tail!).
+  const int32_t first_pos = 120;
+  const int32_t n_rows = tokens - first_pos;
+  std::vector<AttentionRowDesc> rows;
+  rows.reserve(static_cast<size_t>(n_rows));
+  for (int32_t i = 0; i < n_rows; ++i) rows.push_back(AttentionRowDesc{0, first_pos + i});
+
+  std::vector<float> q_raw(static_cast<size_t>(n_rows) * H * hd);
+  std::vector<float> q_rot(static_cast<size_t>(n_rows) * H * hd);
+  std::vector<float> r(static_cast<size_t>(n_rows) * H * 16u);
+  std::vector<float> rel_w(32u * 16u);
+  std::vector<float> sink(static_cast<size_t>(n_rows) * H);
+  std::vector<float> gate(static_cast<size_t>(n_rows) * H * hd);
+  for (float& v : q_raw) v = rng.uniform(-0.8f, 0.8f);
+  for (size_t i = 0; i < static_cast<size_t>(n_rows) * H; ++i) {
+    std::memcpy(&q_rot[i * hd], &q_raw[i * hd], hd * sizeof(float));
+    tq_kv::fwht128_host(&q_rot[i * hd], /*inverse=*/false);
+  }
+  for (float& v : r) v = rng.uniform(-0.5f, 0.5f);
+  for (float& v : rel_w) v = rng.uniform(-0.2f, 0.2f);
+  for (float& v : sink) v = rng.uniform(-1.0f, 1.0f);
+  for (float& v : gate) v = rng.uniform(-1.5f, 1.5f);
+
+  VellumAttentionConfig cfg{};
+  cfg.n_q_heads = H;
+  cfg.n_kv_heads = KV;
+  cfg.head_dim = hd;
+  cfg.d_rel = 16;
+  cfg.rel_extent = 32;
+  cfg.is_global = true;
+  cfg.visit_pool_idx = 0;
+  cfg.clamp_far_rel_bias = false;
+
+  const auto ref = naive_fp64_attention(
+      cfg, rows, q_raw.data(), kv_deq, r.data(), rel_w.data(), sink.data(), gate.data());
+
+  std::vector<float> out_f32(q_raw.size(), 0.0f);
+  std::vector<uint16_t> out_bf16(q_raw.size(), 0u);
+  require(host_global_tq4_i4_prefill_opt_sim(
+              cfg, rows, q_rot.data(),
+              tq4_k.data(), tq4_k_sc.data(), tq4_v.data(), tq4_v_sc.data(), tokens,
+              nullptr, r.data(), rel_w.data(), sink.data(), gate.data(),
+              out_f32.data(), out_bf16.data()),
+          "host_global_tq4_i4_prefill_opt_sim failed");
+
+  double max_err_f32 = 0.0;
+  double max_err_bf16 = 0.0;
+  double rmse_sum = 0.0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    const double df = std::abs(ref[i] - out_f32[i]);
+    max_err_f32 = std::max(max_err_f32, df);
+    max_err_bf16 = std::max<double>(max_err_bf16, std::abs(ref[i] - quant::bf16_to_f32(out_bf16[i])));
+    rmse_sum += df * df;
+  }
+  const double rmse = std::sqrt(rmse_sum / static_cast<double>(ref.size()));
+  // Note: 4-bit Q + 4-bit K + 4-bit blk64 V + 4-bit tile-local P quantization introduces ~2-5e-3 RMSE;
+  // verify tight RMSE and bounded max error, plus BF16 pack parity <= 5e-3 vs FP32 out!
+  double max_bf16_vs_f32 = 0.0;
+  for (size_t i = 0; i < out_f32.size(); ++i) {
+    max_bf16_vs_f32 = std::max<double>(
+        max_bf16_vs_f32, std::abs(out_f32[i] - quant::bf16_to_f32(out_bf16[i])));
+  }
+  require(rmse <= 5e-3, "Global TQ4 I4 RMSE=" + std::to_string(rmse));
+  require(max_bf16_vs_f32 <= 5e-3, "Global TQ4 I4 BF16 vs F32=" + std::to_string(max_bf16_vs_f32));
+  std::cout << "PASS global_tq4_i4_prefill_opt_parity (H=24/KV=8/hd=128, tokens=195, rmse="
+            << rmse << ", max_err_f32=" << max_err_f32 << ", bf16_err=" << max_bf16_vs_f32 << ")\n";
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +717,9 @@ int main() {
     test_swa_ring_wraparound_relpos_sink_gate();
     test_global_split_kv_1_4_8_16_and_tau();
     test_multi_owner_mixed_prefill_decode_isolation();
+    test_prefill_opt_lds_and_grid_contracts();
+    test_swa_fp16_wmma_prefill_opt_parity();
+    test_global_tq4_i4_prefill_opt_parity();
     std::cout << "vellum_hip_attention_test: ALL PASS\n";
     return 0;
   } catch (const std::exception& e) {

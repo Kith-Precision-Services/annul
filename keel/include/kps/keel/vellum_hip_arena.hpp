@@ -1668,18 +1668,20 @@ struct VellumGraphKey {
   uint8_t n_draft = 0;    // 1..7 (or decode rows per owner 1..4)
   VellumGraphMode mode = VellumGraphMode::Greedy;
   uint8_t tag = 0;        // distinguishes DSpark vs Verify graph families
+  uint32_t ext_tag = 0;   // unaliased dispatch signature (split counts, rel_extent, WMMA thresholds)
 
   [[nodiscard]] constexpr bool operator==(const VellumGraphKey& o) const noexcept = default;
 };
 
 struct VellumGraphKeyHash {
   [[nodiscard]] size_t operator()(const VellumGraphKey& k) const noexcept {
-    const uint32_t packed =
-        static_cast<uint32_t>(k.k_owners) |
-        (static_cast<uint32_t>(k.n_draft) << 8u) |
-        (static_cast<uint32_t>(k.mode) << 16u) |
-        (static_cast<uint32_t>(k.tag) << 24u);
-    return std::hash<uint32_t>{}(packed);
+    const uint64_t packed =
+        static_cast<uint64_t>(k.k_owners) |
+        (static_cast<uint64_t>(k.n_draft) << 8u) |
+        (static_cast<uint64_t>(k.mode) << 16u) |
+        (static_cast<uint64_t>(k.tag) << 24u) |
+        (static_cast<uint64_t>(k.ext_tag) << 32u);
+    return std::hash<uint64_t>{}(packed);
   }
 };
 

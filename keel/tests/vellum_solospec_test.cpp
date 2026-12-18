@@ -3,6 +3,7 @@
 //
 // Clean-room Apache-2.0 unit tests (Release + ASan/UBSan) for kps::keel::solospec.
 
+#include "kps/keel/vellum_decode_attn_moe_opt.hpp"
 #include "kps/keel/vellum_solospec.hpp"
 
 #include <algorithm>
@@ -1274,6 +1275,237 @@ void test_branch_isolation_shortconv4_attention_and_compaction() {
   std::cout << "PASS test_branch_isolation_shortconv4_attention_and_compaction\n";
 }
 
+void test_fwd_graph_tag_packing() {
+  using namespace kps::keel::decode_opt;
+
+  // Verify dec_swa_splits {1,2,4,6,8,16} never alias (regression test for 2-bit pow2 wrap).
+  std::vector<uint32_t> seen_ext;
+  std::vector<uint64_t> seen_64;
+  const std::array<int32_t, 6> swa_splits{1, 2, 4, 6, 8, 16};
+  for (int32_t sp : swa_splits) {
+    FwdGraphTagInputs in{};
+    in.dec_swa_splits = sp;
+    in.dec_glob_splits = 64;
+    in.rel_active_extent = 32;
+    const auto packed = pack_fwd_graph_tag(in);
+    assert(std::find(seen_ext.begin(), seen_ext.end(), packed.ext_tag) == seen_ext.end());
+    assert(std::find(seen_64.begin(), seen_64.end(), packed.key64) == seen_64.end());
+    seen_ext.push_back(packed.ext_tag);
+    seen_64.push_back(packed.key64);
+  }
+
+  // Verify rel_active_extent, WMMA active thresholds, prime_far, and router flags never alias.
+  FwdGraphTagInputs base{};
+  base.dec_swa_splits = 4;
+  base.dec_glob_splits = 64;
+  base.rel_active_extent = 32;
+  const auto p_base = pack_fwd_graph_tag(base);
+
+  for (int32_t ext : {1, 8, 31, 64, 512, 1024}) {
+    auto cur = base;
+    cur.rel_active_extent = ext;
+    const auto p_cur = pack_fwd_graph_tag(cur);
+    assert(p_cur.ext_tag != p_base.ext_tag);
+    assert(p_cur.key64 != p_base.key64);
+  }
+
+  auto toggle_check = [&](auto mutator) {
+    auto cur = base;
+    mutator(cur);
+    const auto p_cur = pack_fwd_graph_tag(cur);
+    assert(p_cur.ext_tag != p_base.ext_tag);
+    assert(p_cur.key64 != p_base.key64);
+  };
+  toggle_check([](FwdGraphTagInputs& x) { x.capture_taps = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.ss_verify_wmma_gqa3_tq = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.ss_verify_wmma_gqa3_f16 = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.ss_draft_wmma_tq = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.ss_draft_wmma_gqa3_m8_tq = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.ss_prompt_chain_wmma = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.use_prime_far = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.use_swa_qhead_opt = true; });
+  toggle_check([](FwdGraphTagInputs& x) { x.use_fused_router = true; });
+
+  // Verify balanced SWA split recommendation maintains >= 40 CUs without 16-split slivers.
+  const int32_t qh_sp = recommend_swa_decode_splits(1024, 64, 5, 8, 24, true, 40);
+  assert(qh_sp == 4);
+  assert(24 * qh_sp >= 40);
+  const int32_t gqa_sp = recommend_swa_decode_splits(1024, 64, 5, 8, 24, false, 40);
+  assert(gqa_sp == 6);
+  assert(8 * gqa_sp >= 40);
+  std::cout << "PASS test_fwd_graph_tag_packing\n";
+}
+
+void test_fused_router_top8_parity_and_tickets() {
+  using namespace kps::keel::decode_opt;
+  TestRng rng{0x524F55544552ULL};
+
+  for (int32_t n_exp : {64, 128, 200}) {
+    for (int32_t M : {1, 5, 8}) {
+      constexpr int32_t K = 256;
+      constexpr int32_t tile_rows = 4;
+      const int32_t max_tickets = n_exp + (M * 8) / tile_rows + 8;
+
+      std::vector<float> X(static_cast<size_t>(M) * K);
+      std::vector<float> W_f32(static_cast<size_t>(n_exp) * K);
+      std::vector<uint16_t> W_bf16(static_cast<size_t>(n_exp) * K);
+      std::vector<uint8_t> W_q8(static_cast<size_t>(n_exp) * (K / 32) * 34u);
+      std::vector<float> bias(static_cast<size_t>(n_exp));
+      for (float& v : X) v = rng.uniform(-1.0f, 1.0f);
+      for (size_t i = 0; i < W_f32.size(); ++i) {
+        const float w = rng.uniform(-0.25f, 0.25f);
+        W_f32[i] = w;
+        W_bf16[i] = host_f32_to_bf16(w);
+      }
+      for (int32_t e = 0; e < n_exp; ++e) {
+        bias[static_cast<size_t>(e)] = rng.uniform(-0.2f, 0.2f);
+        for (int32_t b = 0; b < K / 32; ++b) {
+          uint8_t* blk = W_q8.data() + (static_cast<size_t>(e) * (K / 32) + static_cast<size_t>(b)) * 34u;
+          // fp16 scale = 0.015625 (1/64 -> 0x2C00)
+          blk[0] = 0x00u;
+          blk[1] = 0x2Cu;
+          for (int32_t j = 0; j < 32; ++j) {
+            const int32_t q = static_cast<int32_t>(std::round(rng.uniform(-60.0f, 60.0f)));
+            blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(q, -127, 127)));
+          }
+        }
+      }
+
+      for (RouterWeightFmt fmt : {RouterWeightFmt::F32, RouterWeightFmt::BF16, RouterWeightFmt::Q8_0}) {
+        const void* w_ptr = (fmt == RouterWeightFmt::F32)
+                                ? static_cast<const void*>(W_f32.data())
+                                : ((fmt == RouterWeightFmt::BF16)
+                                       ? static_cast<const void*>(W_bf16.data())
+                                       : static_cast<const void*>(W_q8.data()));
+        std::vector<int32_t> topk_ids(static_cast<size_t>(M) * 8, -1);
+        std::vector<float> topk_weights(static_cast<size_t>(M) * 8, 0.0f);
+        std::vector<int32_t> expert_offsets(static_cast<size_t>(n_exp + 1), -1);
+        std::vector<int32_t> bucket_tok(static_cast<size_t>(M) * 8, -1);
+        std::vector<int32_t> bucket_slot(static_cast<size_t>(M) * 8, -1);
+        std::vector<int32_t> slot_to_bucket(static_cast<size_t>(M) * 8, -1);
+        std::vector<kps::keel::hip_gemm_moe::ExpertTileTicket> tickets(static_cast<size_t>(max_tickets));
+        std::vector<float> logits(static_cast<size_t>(M) * static_cast<size_t>(n_exp), 0.0f);
+        int32_t num_tickets = 0;
+        const float route_scale = 2.5f;
+
+        fused_router_top8_tickets_host(
+            fmt, w_ptr, X.data(), bias.data(), M, K, n_exp, tile_rows, max_tickets, route_scale,
+            topk_ids.data(), topk_weights.data(), expert_offsets.data(),
+            bucket_tok.data(), bucket_slot.data(), tickets.data(), &num_tickets,
+            slot_to_bucket.data(), logits.data());
+
+        assert(expert_offsets[0] == 0);
+        assert(expert_offsets[n_exp] == M * 8);
+        for (int32_t m = 0; m < M; ++m) {
+          float wsum = 0.0f;
+          for (int32_t k = 0; k < 8; ++k) {
+            const int32_t slot = m * 8 + k;
+            const int32_t eid = topk_ids[static_cast<size_t>(slot)];
+            assert(eid >= 0 && eid < n_exp);
+            wsum += topk_weights[static_cast<size_t>(slot)];
+            const int32_t bpos = slot_to_bucket[static_cast<size_t>(slot)];
+            assert(bpos >= expert_offsets[eid] && bpos < expert_offsets[eid + 1]);
+            assert(bucket_tok[static_cast<size_t>(bpos)] == m);
+            assert(bucket_slot[static_cast<size_t>(bpos)] == slot);
+          }
+          assert(std::abs(wsum - route_scale) < 1e-4f);
+        }
+
+        int32_t total_tk_cnt = 0;
+        for (int32_t ti = 0; ti < num_tickets; ++ti) {
+          assert(tickets[static_cast<size_t>(ti)].count >= 1 &&
+                 tickets[static_cast<size_t>(ti)].count <= tile_rows);
+          total_tk_cnt += tickets[static_cast<size_t>(ti)].count;
+        }
+        assert(total_tk_cnt == M * 8);
+      }
+    }
+  }
+
+  // Exact tie-breaking parity check (lowest expert index wins on equal score).
+  std::vector<float> zero_w(64u * 32u, 0.0f);
+  std::vector<float> zero_x(32u, 0.0f);
+  std::vector<float> zero_b(64u, 0.0f);
+  std::vector<int32_t> ids(8, -1);
+  std::vector<float> wts(8, 0.0f);
+  std::vector<int32_t> offs(65, 0), btok(8, 0), bslot(8, 0);
+  std::vector<kps::keel::hip_gemm_moe::ExpertTileTicket> tks(8);
+  int32_t nt = 0;
+  fused_router_top8_tickets_host(
+      RouterWeightFmt::F32, zero_w.data(), zero_x.data(), zero_b.data(),
+      1, 32, 64, 4, 8, 1.0f, ids.data(), wts.data(), offs.data(),
+      btok.data(), bslot.data(), tks.data(), &nt);
+  for (int32_t k = 0; k < 8; ++k) assert(ids[static_cast<size_t>(k)] == k);
+  std::cout << "PASS test_fused_router_top8_parity_and_tickets\n";
+}
+
+void test_shortlist_coverage_tail_mass_and_fast_tree() {
+  using namespace kps::keel::decode_opt;
+  constexpr int32_t kVocab = 200058;
+
+  // Case A: naive prefix-64k shortlist misses Vellum-v3's upper English/code BPE range [149876..199997].
+  std::vector<int32_t> sl_prefix64k(65536);
+  std::iota(sl_prefix64k.begin(), sl_prefix64k.end(), 0);
+  const auto rep_a = analyze_shortlist_coverage(sl_prefix64k, kVocab);
+  assert(rep_a.valid_unique_count == 65536u);
+  assert(rep_a.duplicate_or_oob_count == 0u);
+  assert(rep_a.byte_ascii_count == 256u);
+  assert(rep_a.upper_bpe_count == 0u);
+  assert(rep_a.upper_bpe_coverage_ratio == 0.0);
+
+  // Case B: balanced shortlist covering bytes + mid merges + upper [149876..199997].
+  std::vector<int32_t> sl_balanced;
+  sl_balanced.reserve(65536);
+  for (int32_t id = 0; id < 256; ++id) sl_balanced.push_back(id);
+  for (int32_t id = 256; id < 149876 && sl_balanced.size() < 40000u; id += 3) sl_balanced.push_back(id);
+  for (int32_t id = 149876; id <= 199997 && sl_balanced.size() < 65536u; id += 1) sl_balanced.push_back(id);
+  const auto rep_b = analyze_shortlist_coverage(sl_balanced, kVocab);
+  assert(rep_b.upper_bpe_count == sl_balanced.size() - 40000u);
+  assert(rep_b.upper_bpe_coverage_ratio > 0.50);
+
+  // Tail-mass reach calibration check: uncalibrated depth=4 at 20% missing mass inflates reach by 2.44x,
+  // pushing B4VerifyCosts::width wider than calibrated reach allows.
+  const double infl = estimate_shortlist_reach_inflation(0.20, 4);
+  assert(infl > 2.4 && infl < 2.5);
+  const float adj_lp = apply_shortlist_tail_logmass(-0.5f, 0.20f);
+  assert(adj_lp < -0.5f);
+
+  // Parity check: build_verify_tree_fast matches build_verify_tree bit-for-bit.
+  B4VerifyCosts costs;
+  for (int n = 1; n <= 8; ++n) {
+    const double v_ms = 20.0 + 4.0 * static_cast<double>(n - 1);
+    costs.observe_verify(n, v_ms);
+    costs.observe_verify(n, v_ms);
+  }
+  std::vector<DraftDepthCandidates> dc(5);
+  for (int32_t d = 0; d < 5; ++d) {
+    dc[static_cast<size_t>(d)].token_ids = {100 + d, 200 + d, 300 + d, 400 + d};
+    dc[static_cast<size_t>(d)].log_probs = {-0.2f, -1.3f, -2.5f, -4.0f};
+  }
+
+  SoloSpecTreeScratch scratch;
+  for (bool hedge_on : {false, true}) {
+    GumbelHedgeParams hedge{};
+    hedge.enabled = hedge_on;
+    hedge.seed = 123456789ULL;
+    hedge.temperature = hedge_on ? 0.6f : 0.0f;
+    hedge.hedge_weight = hedge_on ? 0.35f : 0.0f;
+    VellumTreePlan ref{}, fast{};
+    assert(build_verify_tree(42, 1000, 12, dc, ref, nullptr, nullptr, 0, nullptr, 0, hedge, {}, &costs));
+    assert(build_verify_tree_fast(42, 1000, 12, dc, fast, scratch, nullptr, nullptr, 0, nullptr, 0, hedge, {}, &costs));
+    assert(fast.n_nodes == ref.n_nodes);
+    assert(fast.base_pos == ref.base_pos);
+    for (int32_t u = 0; u < ref.n_nodes; ++u) {
+      assert(fast.token_ids[static_cast<size_t>(u)] == ref.token_ids[static_cast<size_t>(u)]);
+      assert(fast.parent_idx[static_cast<size_t>(u)] == ref.parent_idx[static_cast<size_t>(u)]);
+      assert(fast.depth[static_cast<size_t>(u)] == ref.depth[static_cast<size_t>(u)]);
+      assert(fast.logical_pos[static_cast<size_t>(u)] == ref.logical_pos[static_cast<size_t>(u)]);
+      assert(fast.ancestry_mask[static_cast<size_t>(u)] == ref.ancestry_mask[static_cast<size_t>(u)]);
+    }
+  }
+  std::cout << "PASS test_shortlist_coverage_tail_mass_and_fast_tree\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1284,6 +1516,9 @@ int main() {
   test_litetree_gumbel_and_tree_builder();
   test_verify_tree_all_cases();
   test_branch_isolation_shortconv4_attention_and_compaction();
+  test_fwd_graph_tag_packing();
+  test_fused_router_top8_parity_and_tickets();
+  test_shortlist_coverage_tail_mass_and_fast_tree();
   std::cout << "ALL vellum_solospec_test PASSED\n";
   return 0;
 }
