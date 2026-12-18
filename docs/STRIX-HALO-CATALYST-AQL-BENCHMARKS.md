@@ -4,7 +4,11 @@
 This document records verified end-to-end measurements of **Annul's clean-room Apache-2.0 Catalyst-AQL direct `/dev/kfd` runtime** (zero ROCm/HIP/HSA host linkage, `250/250` zero-spill `gfx1151` HSACO kernels) on **AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X UMA)** serving **Inkling-2-Mini (`IQ2_M` GGUF + DSpark `Q8_0` speculative drafter, 24 physical -> 48 looped layers, 200,058 vocab)**.
 
 > **Measured Live vs. Step-Time Estimate Summary (At a Glance)**
-> - **Measured Live HTTP+SSE — Latest (`annul` `d4b510b`, 2026-12-12, `24` lanes × `1M` logical slot ctx in `8M` shared `TQ4` Global KV pool, DSpark `dl=2`, `temp=0`, merge-sort `256` tok):**
+> - **Measured Live HTTP+SSE — Wave 1–6 Vellum v3 (`annul` `d2de4ef` / `9102e89`, 2026-12-18, `28` lanes × `1M` logical slot ctx in `8M` shared `TQ4` Global KV pool, drafter-free SoloSpec + INT4 `TQ4` prefill + combo-pair expert packing, `0` spills):**
+>   - Deep `32.9k` cold prefill: **`10.70 s`** (**`3,075.0 tok/s`**)
+>   - Solo `C=1` writer / long / exact edits / 3-turn `33k` witness: **`44.4 tok/s`** / **`33.4 tok/s`** / **`149.1 tok/s`** (6/6 exact) / **`82.8–89.6 tok/s`** (3/3 exact)
+>   - Concurrent ladder: `C=8`: **`148.2 agg tok/s`** · `C=16`: **`220.2 agg tok/s`** · **`C=28` (full lanes): `283.1 agg tok/s` (`297.7` decode, `10.11/slot`)** · `C=28` SoloSpec: **`241.7 agg tok/s`** · `C=28` mixed (`400r` prefill): **`221.8 agg tok/s`** (`1,318 ms` p95 TTFT).
+> - **Measured Live HTTP+SSE — Earlier DSpark Baseline (`annul` `d4b510b`, 2026-12-12, `24` lanes × `1M` logical slot ctx in `8M` shared `TQ4` Global KV pool, DSpark `dl=2`, `temp=0`, merge-sort `256` tok):**
 >   - `C=1`: **`44.7 tok/s`** (`TTFT 305 ms`) · `C=4`: **`90.8 agg tok/s`** (`22.70` agg÷4, `24.3` mean req rate) · `C=8`: **`129.9 agg tok/s`** (`16.24` agg÷8, `16.7` mean req rate, `TTFT 367 ms`) · `C=16`: **`195.1 agg tok/s`** (`12.19` agg÷16, `12.7` mean req rate) · **`C=24` (full lanes): `236.5 agg tok/s`** (`9.85` agg÷24, `10.5` mean req rate, `TTFT 626 ms`, `59.4%` DSpark accept) · Deep `47,552`-tok needle: **PASS** (`1,485 tok/s` prefill).
 > - **Measured Live HTTP+SSE — Wave 12 Baseline (`24 × 1M` logical lanes, `8M` shared `TQ4` Global KV pool, `6 s` boot, `2.1 GiB` host RSS):**
 >   - `C=1`: **`34.6–34.7 tok/s`** · `C=8`: **`57.5 agg tok/s`** (`96.2 agg` on `~495`-tok 160-gen short bursts) · `C=16`: **`65.3–75.9 agg tok/s`** (`139.0 agg` short burst) · **`C=24` (peak): `82.8 agg tok/s`** (`2,304` tok in `27.84 s`, `24/24` PASS; `103.6 agg` on `~6.8K`-tok medium callers) · `C=48` short burst: **`168.0` diverse / `201.7` identical agg tok/s** (`48/48` PASS).
@@ -134,3 +138,26 @@ Eliminating `~15.6 GiB` of unused host-side `dspark_slots_` backing on GPU build
   - Forced structured tool call (`get_weather("Tokyo")`): **PASS**.
   - Prefix cache hit (`640` cached tokens, answer `'42'`): **PASS**.
   - Deep **`47,552`-token needle-in-a-haystack**: **PASS** (`'Indigo Kingfisher'`, `32.03 s` = **`1,485 tok/s`** live prefill).
+
+---
+
+## 6. Live HTTP+SSE Update (`annul` `d2de4ef` / `9102e89`, 2026-12-18) — Wave 1–6 Vellum v3: `TQ4` INT4 Prefill, 28-Slot Concurrency, Combo-Pair Expert Packing
+
+- **Commit & Date:** `annul` `main` `d2de4ef` (PR #7, `9381ad1`) & `9102e89` (PR #8, `5a088e2`), measured live `2026-12-18`.
+- **Hardware & Runtime:** AMD Ryzen AI Max+ 395 Strix Halo (`gfx1151`, 128 GB UMA), unified single-process `annul_vellum_serve`, Catalyst-AQL direct `/dev/kfd` (`0 B` private scratch / `0` spills across the entire HSACO).
+- **Model & Serving Shape:** `Vellum v3` (`Vellum-v3-house-IQ2_M.gguf`) + drafter-free SoloSpec (`--solospec-block 6 --solospec-verify 5 --solospec-max-batch 4 --ink-prompt-reuse`), `--slots 28 --ctx 1048576 --kv-quant tq4 --kv-pool-tokens 8388608 --prefill-chunk 1024`.
+- **What Changed in Wave 1–6 (`d2de4ef` / `9102e89`):**
+  1. **Direct `TQ4` INT4 Tensor Core Prefill & GQA-3 WMMA SoloSpec:** `TQ4` INT4 GEMM (`128×128×128`, `128×64×128`, fused `W_o + ShortConv4`) + GQA-3 WMMA SoloSpec verification + cursor-tracked prompt reuse (`--ink-prompt-reuse`), cutting `32.9k` cold prefill to **`10.70 s` (`3,075.0 tok/s`)**.
+  2. **28-Slot Concurrency Unlock & Mid-Batch Roofline:** Compact SWA ring allocation (`-9.4 GiB` UMA freed), software-pipelined `32×32` WMMA `W_o` + 4-wave parallel `ShortConv4` (`-25%` `oscv`), 128..512-WG mid-batch router GEMV (`k_midbatch_gemv_1row_wg_mr32`), `k_unembed_softcap_q8_0_wmma<64,128>`, and all-in-LDS `fdot2_opt` MoE with 2-deep weight prefetch.
+  3. **Exact Load-Time Combo-Pair & Hot-Expert Contiguous UMA Packing:** Bit-exact load-time permutation of `{w_router, router_bias, gu_exps, dn_exps}` keeping co-activated expert pairs contiguous in UMA.
+
+| Workload (`gfx1151`, `28` lanes, `TQ4` KV, `0` spills) | Throughput | Notes |
+|---|---:|---|
+| Cold `32.9k` Prefill | **`3,075.0 tok/s`** | `10,700.3 ms` wall |
+| Solo `C=1` Writer / Long / Exact Edits | **`44.36` / `33.41` / `149.06 tok/s`** | `6/6` exact edits PASS |
+| 3-Turn `33k` Prompt-Reuse Witness | **`82.76` / `86.85` / `89.59 tok/s`** | `3/3` exact PASS |
+| Concurrent `C=8` | **`148.20 agg tok/s`** | `+25.0%` vs pre-Wave 5 |
+| Concurrent `C=16` | **`220.16 agg tok/s`** | `+8.4%` Wave 6 over Wave 5 (`203.17`) |
+| **`C=28` (Full 28 Lanes)** | **`283.08 agg` (`297.73` decode)** | **`10.11 tok/s/slot`**, `28/28` PASS |
+| `C=28` SoloSpec | **`241.74 agg tok/s`** | `+12.5%` Wave 6 gain |
+| `C=28` Mixed (`400r` prefill stress) | **`221.77 agg tok/s`** | `1,317.9 ms` p95 TTFT |

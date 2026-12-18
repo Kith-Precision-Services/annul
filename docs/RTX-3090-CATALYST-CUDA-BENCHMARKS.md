@@ -6,7 +6,12 @@ This document records verified silicon results for **Annul Catalyst-CUDA** runni
 on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
 
 > **Measured Live vs. Step-Time Estimate Summary (At a Glance)**
-> - **Measured Live End-to-End HTTP+SSE — Latest (`annul` `d4b510b`, 2026-12-12, `8` lanes, `1M` logical slot ctx in shared `TQ4` KV pool, DSpark `dl=2`, `temp=0`, merge-sort `256` tok unless noted):**
+> - **Measured Live End-to-End HTTP+SSE — Latest Zero-Shuffle Ampere INT4/BF16 + SoloSpec (`annul` `9102e89`, PR #8 / `5a088e2`, 2026-12-18, `8` lanes, `1M` logical slot ctx in shared `TQ4` KV pool, drafter-free SoloSpec `B=8/N=6/max-batch=4`, `0` spills):**
+>   - **Cold `30k` prefill (`29,063` tok):** **`7.40 s`** (**`3,929 tok/s`**, **`+74.4%` / `1.74×`** over `12.90 s` / `2,253 tok/s` baseline!)
+>   - **`30.5k` cold needle recall:** exact verbatim **PASS** (`'ZIRCON-9417-AURORA'`)
+>   - **Solo `C=1`:** **`72.9 tok/s`** (`80.3 tok/s` warm math `'391'`; `+4.1%` vs `70.0`) · **Required Tool Call (`get_weather`):** **PASS**
+>   - **Concurrent `C=4`:** **`133.3 agg tok/s`** (`+1.7%` vs `131.1`) · **Concurrent `C=8`:** **`247.2 agg tok/s`** (`+6.3%` vs `232.5`)
+> - **Measured Live End-to-End HTTP+SSE — Earlier DSpark Baseline (`annul` `d4b510b`, 2026-12-12, `8` lanes, `1M` logical slot ctx in shared `TQ4` KV pool, DSpark `dl=2`, `temp=0`, merge-sort `256` tok unless noted):**
 >   - Solo `C=1` short (`64` tok): **`91.4 tok/s`** (`TTFT 150 ms`)
 >   - Solo `C=1` (`256` tok): **`82.8 tok/s`** (`TTFT 212 ms`; post-systemd warm check **`82.3 tok/s`**, up from `57.9`)
 >   - Concurrent `C=2` (`256` tok): **`120.6 agg tok/s`** (`60.30` agg÷2, `60.3` mean req rate)
@@ -121,3 +126,25 @@ on a single **NVIDIA GeForce RTX 3090 (24 GB GDDR6X, 82 SMs, 936 GB/s)**.
   - Forced structured tool call (`get_weather("Tokyo")`): **PASS**.
   - Prefix cache hit (`640` cached tokens, answer `'42'`): **PASS**.
   - Deep **`47,552`-token needle-in-a-haystack**: **PASS** (`'Indigo Kingfisher'`, `26.83 s` = **`1,772 tok/s`** live prefill).
+
+---
+
+## Live HTTP+SSE Update (`annul` `9102e89`, 2026-12-18) — Zero-Shuffle Ampere INT4/BF16 Tensor Core MMA & `+74%` 30k Cold Prefill
+
+- **Commit & Date:** `annul` `main` `9102e89` (PR #8, commit `5a088e2`), measured live `2026-12-18`.
+- **Hardware & Runtime:** Single NVIDIA GeForce RTX 3090 24 GB (`sm_86`, 82 SMs, 936 GB/s GDDR6X), unified single-process `annul_vellum_serve`, Catalyst-CUDA loading `libcuda.so.1` only (zero `libcudart`, zero `libcublas`, `0` local spills).
+- **Model & Serving Shape:** `Vellum` (`IQ2_M`) + drafter-free SoloSpec (`--solospec-block 8 --solospec-verify 6 --solospec-max-batch 4 --ink-prompt-reuse`), `--slots 8 --ctx 1048576 --kv-quant tq4 --kv-pool-tokens 0 --prefill-chunk 1024`.
+- **What Changed in `9102e89`:**
+  1. **Zero-Shuffle Ampere INT4 Tensor Core MMA (`mma.sync.aligned.m16n8k32.row.col.s32.{s4,u4}.s4.s32`):** Swizzled register loaders (`ld_ampere_i4_{a,b}_swiz4`) and native D-layout accumulation (`ampere_mma_{s4,u4_s4}_16x16x32_acc`) across `TQ4` INT4 GEMM (`128×128×128`, `128×64×128`, fused `W_o + ShortConv4`), `W13`/`W2` MoE prefill (`128×64` / `256×32`), and `TQ4` FlashAttn prefill (`q64_opt`, eliminating `512` warp shuffles/tile, `0` spills).
+  2. **Zero-Shuffle Ampere BF16 MessageGate & Q8 Decode:** Upgraded all 5 MessageGate BF16 WMMA kernels (fixing a latent layout mismatch in `eng_msggate_norm_down_k64_impl`) and both `16×64` `Q8_0` decode kernels to native `ampere_mma_16x16x16_acc`.
+  3. **Bandwidth-Matched `sm_86` Defaults & `swa_ring_tokens` Fix:** Tuned `sm_86` defaults for 936 GB/s GDDR6X (`kVellumQ8Dense=false`, `kTq4TileMode=128x128`, `kTq4PrefillOptMode=q64_opt`, native `wmma16` unembed) and fixed `--swa-ring` default so `M=1024` prefill chunking is always preserved.
+
+| Workload (`sm_86` RTX 3090, `8` lanes, `TQ4` KV, SoloSpec) | Previous (`6bfd2c3`) | **Latest (`9102e89`)** | Delta |
+|---|---:|---:|---:|
+| **Cold `30k` Prefill (`29,063` tok)** | `12.90 s` (`2,253 tok/s`) | **`7.40 s` (`3,929 tok/s`)** | **`+74.4%` (`1.74×`)** |
+| **`30.5k` Cold Needle Recall** | — | **PASS (`ZIRCON-9417-AURORA`)** | Exact verbatim |
+| **Warm Math (`17 * 23`)** | `73.8 tok/s` | **`80.3 tok/s` (`'391'`)** | **`+8.8%`** |
+| **Required Tool Call (`get_weather`)** | — | **PASS** | Exact schema |
+| **Live `C=1` Solo** | `70.0 tok/s` | **`72.9 tok/s`** | **`+4.1%`** |
+| **Live `C=4` Concurrent** | `131.1 agg tok/s` | **`133.3 agg tok/s`** | **`+1.7%`** |
+| **Live `C=8` Concurrent (Full Lanes)** | `232.5 agg tok/s` | **`247.2 agg tok/s`** | **`+6.3%`** |
