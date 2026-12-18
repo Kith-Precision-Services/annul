@@ -113,6 +113,7 @@ struct KfdSyscallOps {
   std::function<void(uint32_t us)> sleep_us_fn;
   std::function<uint64_t()> now_ns_fn;
   std::function<size_t()> page_size_fn;
+  std::function<void(const char* render_path)> wake_drm_fn;
 };
 
 namespace detail {
@@ -253,6 +254,29 @@ namespace detail {
     const long ps = ::sysconf(_SC_PAGESIZE);
     return ps > 0 ? static_cast<size_t>(ps) : 4096u;
   };
+  ops.wake_drm_fn = [](const char* render_path) {
+    if (!render_path || !render_path[0]) return;
+    int tmp_fd = -1;
+    do {
+      tmp_fd = ::open(render_path, O_RDWR | O_CLOEXEC);
+    } while (tmp_fd < 0 && errno == EINTR);
+    if (tmp_fd < 0) return;
+    struct DrmAmdgpuInfoArgs {
+      uint64_t return_pointer = 0;
+      uint32_t return_size = 0;
+      uint32_t query = 0;
+      uint64_t pad[2] = {0, 0};
+    };
+    static_assert(sizeof(DrmAmdgpuInfoArgs) == 32u);
+    uint32_t accel_working = 0;
+    DrmAmdgpuInfoArgs info{};
+    info.return_pointer = reinterpret_cast<uint64_t>(&accel_working);
+    info.return_size = sizeof(accel_working);
+    info.query = 0x03u;  // AMDGPU_INFO_ACCEL_WORKING
+    constexpr unsigned long kDrmIocAmdgpuInfo = 0x40206445ul;
+    (void)::ioctl(tmp_fd, kDrmIocAmdgpuInfo, &info);
+    (void)::close(tmp_fd);
+  };
   return ops;
 }
 
@@ -339,9 +363,10 @@ inline void apply_burst_fence_scopes(
   pkts[0].completion_signal = 0;
   for (size_t i = 1; i + 1u < n; ++i) {
     const bool bar = ((pkts[i].header >> 8u) & 1u) != 0u;
+    // Keep acq=agent even when bar=0 so concurrent dispatches invalidate L0/L1 and never read stale cache lines.
     pkts[i].header = make_aql_header(
         kAqlPacketTypeKernelDispatch, bar,
-        bar ? kAqlFenceScopeAgent : kAqlFenceScopeNone, kAqlFenceScopeAgent);
+        kAqlFenceScopeAgent, kAqlFenceScopeAgent);
     pkts[i].completion_signal = 0;
   }
   pkts[n - 1u].header = make_aql_header(
@@ -465,7 +490,9 @@ class KfdRuntime {
     }
     node_ = nodes[cfg_.device_ordinal];
 
-    // 2. Open /dev/kfd and check ioctl ABI version.
+    // 2. Wake GFX/MES out of runtime idle BEFORE opening /dev/kfd, then open /dev/kfd.
+    render_path_ = "/dev/dri/renderD" + std::to_string(node_.drm_render_minor);
+    wake_gpu_drm_locked();
     int err_no = 0;
     kfd_fd_ = ops_.open_fn("/dev/kfd", O_RDWR | O_CLOEXEC, err_no);
     if (kfd_fd_ < 0) {
@@ -488,11 +515,9 @@ class KfdRuntime {
     kfd_version_ = ver;
 
     // 3. Open /dev/dri/renderD<minor> and bind VM.
-    const std::string render_path =
-        "/dev/dri/renderD" + std::to_string(node_.drm_render_minor);
-    drm_fd_ = ops_.open_fn(render_path.c_str(), O_RDWR | O_CLOEXEC, err_no);
+    drm_fd_ = ops_.open_fn(render_path_.c_str(), O_RDWR | O_CLOEXEC, err_no);
     if (drm_fd_ < 0) {
-      err = detail::format_errno("Failed to open " + render_path, err_no);
+      err = detail::format_errno("Failed to open " + render_path_, err_no);
       shutdown();
       return false;
     }
@@ -656,6 +681,7 @@ class KfdRuntime {
       drm_fd_ = -1;
     }
     has_pending_work_ = false;
+    last_dispatch_ns_ = 0;
     initialized_ = false;
   }
 
@@ -1447,6 +1473,9 @@ class KfdRuntime {
     const uint64_t wptr =
         __atomic_load_n(&ctrl_->write_dispatch_id, __ATOMIC_RELAXED);
     const uint64_t start_ns = ops_.now_ns_fn();
+    if (last_dispatch_ns_ == 0 || start_ns - last_dispatch_ns_ >= 500000000ull) {
+      wake_gpu_drm_locked();
+    }
     const uint64_t deadline_ns =
         start_ns + static_cast<uint64_t>(cfg_.max_wait_total_ms) * 1000000ull;
 
@@ -1493,6 +1522,7 @@ class KfdRuntime {
     __atomic_store_n(
         const_cast<uint64_t*>(doorbell_ptr_), db_val, __ATOMIC_RELEASE);
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    last_dispatch_ns_ = ops_.now_ns_fn();
     return true;
   }
 
@@ -1619,7 +1649,17 @@ class KfdRuntime {
   void* event_page_map_ = nullptr;
   size_t event_page_bytes_ = 0;
 
+  // Wake GFX/MES domain out of runtime idle (GFXOFF) via a standalone
+  // open -> DRM_IOCTL_AMDGPU_INFO (AMDGPU_INFO_ACCEL_WORKING) -> close
+  // cycle on /dev/dri/renderD<minor> before opening /dev/kfd or ringing a cold doorbell.
+  void wake_gpu_drm_locked() noexcept {
+    if (render_path_.empty() || !ops_.wake_drm_fn) return;
+    ops_.wake_drm_fn(render_path_.c_str());
+  }
+
+  std::string render_path_{};
   bool has_pending_work_ = false;
+  uint64_t last_dispatch_ns_ = 0;
   std::mutex queue_mutex_{};
   std::vector<AqlKernelDispatchPacket> scratch_pkts_{};
 };

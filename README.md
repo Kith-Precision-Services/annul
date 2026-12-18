@@ -21,6 +21,8 @@ for text, image and audio inputs, decision scoring and multimodal chat.
   packing, prompt-reuse indexing (`--ink-prompt-reuse`), 64-lane elastic scaling, and clean-room
   zero-spill GPU kernels across AMD `gfx1151` (Catalyst-AQL), NVIDIA `sm_86` (zero-shuffle Ampere
   INT4/BF16 Catalyst-CUDA), and Apple Silicon `arm64` (native MSL 3.1 Catalyst-Metal + MLX).
+- **`Mistral 5 Nano` (`NemoChonk` 95B-A7B MXFP4 + Built-In MTP)** (`annul_nemochonk_serve`):
+  40-block hybrid (`30` 3-Householder Gated Delta Product + `10` DSA Sparse MQA-256 + `3`-stream Wide Residual Hyper-Connections + `512 × 10` Shortcut Latent MXFP4 MoE) plus built-in `blk.40` MTP speculative decoding (depth `1..3`) with zero-replay GDP state rollback, native `gfx1151` `INT8` WMMA (`v_wmma_i32_16x16x16_iu8`), 1-cycle `v_perm_b32` MXFP4 grouped WMMA, Shortcut MoE dual-stream concurrent AQL co-scheduling, and pre-baked AQL rings (`0` register spills, zero ROCm/HIP/HSA linkage).
 - **`gpt-oss-120b` & `gpt-oss-20b` Family** (`annul_hearth_serve`):
   Alternating SWA-128 / Global YaRN-RoPE + attention sinks + top-4 MXFP4 MoE (36L × 128E
   and 24L × 32E) with 36/36 zero-spill `gfx1151` HSACO kernels (SOA `Q8_0` hardware
@@ -55,6 +57,9 @@ for text, image and audio inputs, decision scoring and multimodal chat.
     rollback, supervisor, and 2-process tape tests.
 
 > **Benchmarks & Silicon Witness:**
+> - **`Mistral 5 Nano` (`NemoChonk` 95B-A7B MXFP4 + MTP) on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
+>   [`docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md`](docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md)
+>   (`0` spills, zero ROCm/HIP/HSA linkage, native `INT8` WMMA + `v_perm_b32` MXFP4 + Shortcut MoE dual-stream AQL: **`964–1,003 tok/s`** `pp512`, **`945–986 tok/s`** `pp2048`, **`33.5–33.8 tok/s`** `M=1` plain, **`36.1–36.8 tok/s`** `tg64` MTP-1/2, **`41–49 tok/s`** coding MTP-3, `max_diff = 1.01e-06` prefill/decode parity).
 > - **`gpt-oss-120b` & `gpt-oss-20b` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md`](docs/GPT-OSS-120B-CATALYST-AQL-BENCHMARKS.md)
 >   (`36/36` zero-spill HSACO incl. `--loop-sidecar`, `28 × 128K` `3.67M` `TQ4` pool, `50.1 tok/s` `M=1` step, `90.4–93.8 tok/s` warm `C=1`, `427.0 dec_agg` at `C=16`, `565.1 dec_agg` at `C=28`, Harmony SSE tools, `32K` needle recall).

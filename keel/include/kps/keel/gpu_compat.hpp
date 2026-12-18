@@ -43,6 +43,7 @@ using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
 using fp16_vec16_t = _Float16 __attribute__((ext_vector_type(16)));
 using f32_vec8_t = float __attribute__((ext_vector_type(8)));
 using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
+using i32_vec4_t = int32_t __attribute__((ext_vector_type(4)));
 using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
 }  // namespace kps::keel::gpu_compat
 
@@ -77,6 +78,12 @@ struct alignas(16) f32_vec8_t {
 
 struct alignas(8) i32_vec2_t {
   int32_t v[2];
+  __device__ __forceinline__ int32_t& operator[](int i) noexcept { return v[i]; }
+  __device__ __forceinline__ const int32_t& operator[](int i) const noexcept { return v[i]; }
+};
+
+struct alignas(16) i32_vec4_t {
+  int32_t v[4];
   __device__ __forceinline__ int32_t& operator[](int i) noexcept { return v[i]; }
   __device__ __forceinline__ const int32_t& operator[](int i) const noexcept { return v[i]; }
 };

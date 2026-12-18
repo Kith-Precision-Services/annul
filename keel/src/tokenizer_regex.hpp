@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 namespace kps::keel::tokenizer_regex {
-inline bool supported(const std::string& pre){return pre.empty()||pre=="gpt2"||pre=="gpt-2"||pre=="gpt-4o";}
+inline bool supported(const std::string& pre){return pre.empty()||pre=="gpt2"||pre=="gpt-2"||pre=="gpt-4o"||pre=="tekken"||pre=="tekken-v15"||pre=="tekken-num3"||pre=="tekken-v13";}
 class Pattern {
  pcre2_code* code_{};
  public:
@@ -37,6 +37,15 @@ class Pattern {
 };
 inline std::vector<std::string> split(const std::string& text,const std::string& pre){
  if(!supported(pre))throw std::invalid_argument("unsupported native tokenizer pre-tokenizer: "+pre);
+ if(pre=="tekken-v15"||pre=="tekken-num3"){
+  // Official Mistral Tekken v15 pre-tokenization pattern (right-aligned 3-digit numbers).
+  static const Pattern pattern(R"rx([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
+  return pattern.split(text);
+ }
+ if(pre=="tekken"||pre=="tekken-v13"){
+  static const Pattern pattern(R"rx([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
+  return pattern.split(text);
+ }
  if(pre=="gpt-4o"){
   static const Pattern pattern(R"rx([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
   return pattern.split(text);

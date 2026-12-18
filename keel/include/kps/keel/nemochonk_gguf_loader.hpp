@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Apache-2.0 multi-shard GGUF v3 mmap reader & weight binder for
+// Mistral 5 Nano / Flash ("nemochonk": hybrid GDP 3-Householder + DSA Sparse MQA
+// + 3-stream Wide Residual + Latent Shortcut MXFP4 MoE + built-in MTP).
+// Composes directly with HearthGgufBundle (define once, compose everywhere).
+
+#pragma once
+
+#include "kps/keel/hearth_gguf_loader.hpp"
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace kps::keel {
+
+struct NemoChonkArchConfig {
+  int32_t dim = 3072;
+  int32_t n_blocks = 40;           // trunk blocks (40 for Nano)
+  int32_t n_mtp_blocks = 0;        // 1 when built-in MTP block is present
+  int32_t n_heads = 16;            // DSA MQA query heads
+  int32_t n_kv_heads = 1;          // DSA MQA KV heads (1)
+  int32_t head_dim = 256;          // DSA MQA head dim
+  int32_t max_ctx = 1048576;
+  int32_t vocab_size = 262144;
+  float norm_eps = 1e-5f;
+
+  // Wide residual (hyper-connections)
+  int32_t num_residuals = 3;
+
+  // GDP (Gated Delta Product) linear attention
+  int32_t gdp_n_qk_heads = 24;
+  int32_t gdp_n_v_heads = 24;
+  int32_t gdp_qk_head_dim = 128;
+  int32_t gdp_v_head_dim = 64;
+  int32_t gdp_conv_k = 4;
+  int32_t gdp_num_householder = 3;
+  bool gdp_has_decay_min = false;
+  float gdp_decay_min = -1e30f;
+
+  // DSA lightning indexer
+  int32_t dsa_n_heads = 4;
+  int32_t dsa_head_dim = 128;
+  int32_t dsa_topk = 2048;
+  float dsa_norm_eps = 1e-6f;
+
+  // Latent shortcut MXFP4 MoE + dense FFN
+  int32_t n_experts = 512;
+  int32_t top_k = 10;
+  int32_t n_shared_experts = 1;
+  int32_t moe_latent_dim = 768;
+  int32_t expert_hidden_dim = 4096;
+  int32_t dense_ffn_dim = 12288;
+  float routed_scale = 3.16f;
+  float clamp_scale = 16.0f;
+  bool router_bias_in_score_space = true;
+};
+
+struct NemoChonkBlockWeights {
+  int32_t block_idx = 0;
+  bool is_mtp = false;
+  bool is_gdp = false;           // true = GDP linear attn, false = DSA sparse MQA
+  bool has_dsa_indexer = false;
+  bool has_dense_ffn = false;
+  bool has_moe = false;
+  bool has_wide_residual = false;
+  bool has_shortcut_moe = false;
+
+  // Wide residual connections (pre-transformed in GGUF: read=sig, write=2*sig, mix=diag(ret))
+  GgufTensorView hc_attn_read;   // [3]
+  GgufTensorView hc_attn_write;  // [3]
+  GgufTensorView hc_attn_mix;    // F32 [3, 3]
+  GgufTensorView hc_ffn_read;    // [3]
+  GgufTensorView hc_ffn_write;   // [3]
+  GgufTensorView hc_ffn_mix;     // F32 [3, 3]
+  GgufTensorView hc_moe_read;    // [3]
+
+  // Shared norms
+  GgufTensorView attn_norm;        // [D]
+  GgufTensorView ffn_norm;         // [D]
+  GgufTensorView ffn_pre_exp_norm; // [D] (shortcut_moe_pre_norm)
+
+  // Attention projections (used by both GDP & DSA)
+  GgufTensorView attn_q;       // GDP: [D, 3072]; DSA: [D, 4096]
+  GgufTensorView attn_k;       // GDP: [D, 9216]; DSA: [D, 256]
+  GgufTensorView attn_v;       // GDP: [D, 4608]; DSA: [D, 256]
+  GgufTensorView attn_out;     // GDP: [1536, D]; DSA: [4096, D]
+
+  // GDP-only tensors
+  GgufTensorView ssm_conv1d;   // [4, 16896]
+  GgufTensorView ssm_a;        // [24] (pre-transformed -exp(A_log))
+  GgufTensorView ssm_dt_bias;  // [24]
+  GgufTensorView ssm_alpha;    // [D, 24] (w_decay)
+  GgufTensorView ssm_beta;     // [D, 72] (w_beta, update-major [3, 24])
+  GgufTensorView attn_gate;    // [D, 1536] (wo_gate)
+  GgufTensorView ssm_norm;     // [1536] (o_norm)
+
+  // DSA indexer tensors
+  GgufTensorView idx_q_norm_w;     // [D]
+  GgufTensorView idx_q_norm_b;     // [D]
+  GgufTensorView idx_q_b;          // [D, 512]
+  GgufTensorView idx_k;            // [D, 128]
+  GgufTensorView idx_k_norm_w;     // [128]
+  GgufTensorView idx_k_norm_b;     // [128]
+  GgufTensorView idx_proj;         // [D, 4]
+
+  // Dense FFN (non-gated clamped ReLU^2)
+  GgufTensorView ffn_up;           // [D, 12288]
+  GgufTensorView ffn_down;         // [12288, D]
+
+  // Latent shortcut MXFP4 MoE
+  GgufTensorView ffn_gate_inp;     // [D, 512] (router)
+  GgufTensorView ffn_exp_probs_b;  // F32 [512] (router_biases)
+  GgufTensorView ffn_latent_down;  // [D, 768]
+  GgufTensorView ffn_routed_norm;  // [768]
+  GgufTensorView ffn_latent_up;    // [768, D]
+  GgufTensorView ffn_up_exps;      // MXFP4 [768, 4096, 512]
+  GgufTensorView ffn_down_exps;    // MXFP4 [4096, 768, 512]
+  GgufTensorView ffn_up_shexp;     // [D, 4096]
+  GgufTensorView ffn_down_shexp;   // [4096, D]
+
+  // MTP-only (on last block when n_mtp_blocks > 0)
+  GgufTensorView nextn_eh_proj;          // [6144, D]
+  GgufTensorView nextn_enorm;            // [D]
+  GgufTensorView nextn_hnorm;            // [D]
+  GgufTensorView nextn_shared_head_norm; // [D]
+};
+
+struct NemoChonkModelWeights {
+  NemoChonkArchConfig arch{};
+  GgufTensorView token_embd;     // [D, vocab]
+  GgufTensorView hc_head_read;   // [3]
+  GgufTensorView output_norm;    // [D]
+  GgufTensorView output_weight;  // [D, vocab]
+  std::vector<NemoChonkBlockWeights> blocks;
+  uint32_t shard_count = 1;
+  size_t total_tensor_bytes = 0;
+};
+
+class NemoChonkGgufLoader {
+ public:
+  static NemoChonkModelWeights bind(const HearthGgufBundle& bundle) {
+    const auto& doc = bundle.primary();
+    const std::string arch_name(doc.kv_string("general.architecture").value_or("nemochonk"));
+    if (arch_name != "nemochonk") {
+      throw std::runtime_error("Expected general.architecture='nemochonk', got '" + arch_name + "'");
+    }
+
+    auto kv_i32 = [&](std::string_view suffix, int32_t dflt) -> int32_t {
+      const std::string key = arch_name + "." + std::string(suffix);
+      if (auto u = doc.kv_u64(key)) return static_cast<int32_t>(*u);
+      return dflt;
+    };
+    auto kv_i32_any = [&](std::initializer_list<std::string_view> suffixes,
+                          int32_t dflt) -> int32_t {
+      for (const auto s : suffixes) {
+        const std::string key = arch_name + "." + std::string(s);
+        if (auto u = doc.kv_u64(key)) return static_cast<int32_t>(*u);
+      }
+      return dflt;
+    };
+    auto kv_f32 = [&](std::string_view suffix, float dflt) -> float {
+      const std::string key = arch_name + "." + std::string(suffix);
+      if (auto f = doc.kv_f64(key)) return static_cast<float>(*f);
+      return dflt;
+    };
+
+    NemoChonkModelWeights w{};
+    w.shard_count = bundle.shard_count();
+    auto& a = w.arch;
+    a.dim = kv_i32("embedding_length", 3072);
+    const int32_t total_blocks = kv_i32("block_count", 40);
+    a.n_mtp_blocks = kv_i32("nextn_predict_layers", 0);
+    a.n_blocks = total_blocks - a.n_mtp_blocks;
+    a.n_heads = kv_i32("attention.head_count", 16);
+    a.n_kv_heads = kv_i32("attention.head_count_kv", 1);
+    a.head_dim = kv_i32("attention.key_length", 256);
+    a.max_ctx = kv_i32("context_length", 1048576);
+    a.norm_eps = kv_f32("attention.layer_norm_rms_epsilon", 1e-5f);
+    a.num_residuals = kv_i32_any({"hyper_connection.count", "hyper_connection_count"}, 3);
+
+    a.gdp_n_qk_heads = kv_i32("ssm.group_count", 24);
+    a.gdp_qk_head_dim = kv_i32("ssm.state_size", 128);
+    a.gdp_n_v_heads = kv_i32("ssm.time_step_rank", 24);
+    const int32_t ssm_inner = kv_i32("ssm.inner_size", 1536);
+    a.gdp_v_head_dim = (a.gdp_n_v_heads > 0) ? (ssm_inner / a.gdp_n_v_heads) : 64;
+    a.gdp_conv_k = kv_i32("ssm.conv_kernel", 4);
+    if (auto dm = doc.kv_f64(arch_name + ".ssm.decay_min")) {
+      a.gdp_has_decay_min = true;
+      a.gdp_decay_min = static_cast<float>(*dm);
+    }
+
+    a.dsa_n_heads = kv_i32_any({"attention.indexer.head_count", "indexer.head_count"}, 4);
+    a.dsa_head_dim = kv_i32_any({"attention.indexer.key_length", "indexer.key_length"}, 128);
+    a.dsa_topk = kv_i32_any({"attention.indexer.top_k", "indexer.top_k"}, 2048);
+    a.dsa_norm_eps = kv_f32("attention.layer_norm_epsilon", 1e-6f);
+
+    a.n_experts = kv_i32("expert_count", 512);
+    a.top_k = kv_i32("expert_used_count", 10);
+    a.n_shared_experts = kv_i32("expert_shared_count", 1);
+    a.moe_latent_dim = kv_i32("moe_latent_size", 768);
+    a.routed_scale = kv_f32("expert_weights_scale", 3.16f);
+    a.clamp_scale = kv_f32("ffn_activation_clamp", 16.0f);
+    if (auto rbs = doc.kv_string(arch_name + ".router_bias_space")) {
+      a.router_bias_in_score_space = (*rbs != "logit");
+    }
+
+    auto req = [&](std::string_view name) -> GgufTensorView {
+      const auto* tv = bundle.find_tensor(name);
+      if (!tv) throw std::runtime_error("Missing required NemoChonk tensor: " + std::string(name));
+      w.total_tensor_bytes += tv->n_bytes;
+      return *tv;
+    };
+    auto opt = [&](std::string_view name) -> GgufTensorView {
+      const auto* tv = bundle.find_tensor(name);
+      if (!tv) return GgufTensorView{};
+      w.total_tensor_bytes += tv->n_bytes;
+      return *tv;
+    };
+    auto opt_any = [&](std::initializer_list<std::string> names) -> GgufTensorView {
+      for (const auto& n : names) {
+        if (const auto* tv = bundle.find_tensor(n)) {
+          w.total_tensor_bytes += tv->n_bytes;
+          return *tv;
+        }
+      }
+      return GgufTensorView{};
+    };
+
+    w.token_embd = req("token_embd.weight");
+    a.vocab_size = static_cast<int32_t>(w.token_embd.ne[1]);
+    w.hc_head_read = opt("hc_head_read.weight");
+    w.output_norm = req("output_norm.weight");
+    w.output_weight = opt("output.weight");
+    if (!w.output_weight.data) w.output_weight = w.token_embd;
+
+    w.blocks.resize(static_cast<size_t>(total_blocks));
+    for (int32_t b = 0; b < total_blocks; ++b) {
+      auto& blk = w.blocks[static_cast<size_t>(b)];
+      blk.block_idx = b;
+      blk.is_mtp = (b >= a.n_blocks);
+      const std::string p = "blk." + std::to_string(b) + ".";
+
+      blk.hc_attn_read = opt(p + "hc_attn_read.weight");
+      blk.hc_attn_write = opt(p + "hc_attn_write.weight");
+      blk.hc_attn_mix = opt(p + "hc_attn_mix.weight");
+      blk.hc_ffn_read = opt(p + "hc_ffn_read.weight");
+      blk.hc_ffn_write = opt(p + "hc_ffn_write.weight");
+      blk.hc_ffn_mix = opt(p + "hc_ffn_mix.weight");
+      blk.hc_moe_read = opt(p + "hc_moe_read.weight");
+      blk.has_wide_residual = (blk.hc_attn_read.data != nullptr);
+
+      blk.attn_norm = req(p + "attn_norm.weight");
+      blk.ffn_norm = opt(p + "ffn_norm.weight");
+      blk.ffn_pre_exp_norm = opt(p + "ffn_pre_exp_norm.weight");
+      blk.has_shortcut_moe = (blk.ffn_pre_exp_norm.data != nullptr);
+
+      blk.attn_q = req(p + "attn_q.weight");
+      blk.attn_k = req(p + "attn_k.weight");
+      blk.attn_v = req(p + "attn_v.weight");
+      blk.attn_out = opt_any({p + "ssm_out.weight", p + "attn_output.weight"});
+      if (!blk.attn_out.data) {
+        throw std::runtime_error("Missing attention output weight at block " + std::to_string(b));
+      }
+
+      blk.ssm_conv1d = opt(p + "ssm_conv1d.weight");
+      blk.is_gdp = (blk.ssm_conv1d.data != nullptr);
+      if (blk.is_gdp) {
+        blk.ssm_a = opt_any({p + "ssm_a.weight", p + "ssm_a"});
+        if (!blk.ssm_a.data) {
+          throw std::runtime_error("Missing required NemoChonk tensor: " + p + "ssm_a[.weight]");
+        }
+        blk.ssm_dt_bias = opt_any({p + "ssm_dt.bias", p + "ssm_dt_bias"});
+        blk.ssm_alpha = opt_any({p + "ssm_alpha.weight", p + "ssm_dt.weight"});
+        blk.ssm_beta = req(p + "ssm_beta.weight");
+        blk.attn_gate = opt_any({p + "attn_gate.weight", p + "ssm_gate.weight"});
+        blk.ssm_norm = req(p + "ssm_norm.weight");
+        // Infer num_householder from wk output dim: n_qk_heads * qk_head_dim * H
+        const int32_t k_out = static_cast<int32_t>(blk.attn_k.ne[1]);
+        const int32_t base_k = a.gdp_n_qk_heads * a.gdp_qk_head_dim;
+        if (base_k > 0 && k_out >= base_k && (k_out % base_k) == 0) {
+          a.gdp_num_householder = k_out / base_k;
+        }
+      } else {
+        blk.idx_q_norm_w = opt(p + "indexer.q_norm.weight");
+        blk.idx_q_norm_b = opt(p + "indexer.q_norm.bias");
+        blk.idx_q_b = opt(p + "indexer.attn_q_b.weight");
+        blk.idx_k = opt(p + "indexer.attn_k.weight");
+        blk.idx_k_norm_w = opt(p + "indexer.k_norm.weight");
+        blk.idx_k_norm_b = opt(p + "indexer.k_norm.bias");
+        blk.idx_proj = opt(p + "indexer.proj.weight");
+        blk.has_dsa_indexer = (blk.idx_q_b.data != nullptr && blk.idx_k.data != nullptr);
+      }
+
+      blk.ffn_up = opt(p + "ffn_up.weight");
+      blk.ffn_down = opt(p + "ffn_down.weight");
+      blk.has_dense_ffn = (blk.ffn_up.data != nullptr && blk.ffn_down.data != nullptr);
+      if (blk.has_dense_ffn) {
+        a.dense_ffn_dim = static_cast<int32_t>(blk.ffn_up.ne[1]);
+      }
+
+      blk.ffn_up_exps = opt(p + "ffn_up_exps.weight");
+      blk.ffn_down_exps = opt(p + "ffn_down_exps.weight");
+      blk.has_moe = (blk.ffn_up_exps.data != nullptr && blk.ffn_down_exps.data != nullptr);
+      if (blk.has_moe) {
+        blk.ffn_gate_inp = req(p + "ffn_gate_inp.weight");
+        blk.ffn_exp_probs_b = opt_any({p + "exp_probs_b.bias", p + "ffn_exp_probs_b.bias",
+                                       p + "exp_probs_b", p + "ffn_exp_probs_b"});
+        blk.ffn_latent_down = req(p + "ffn_latent_down.weight");
+        blk.ffn_routed_norm = req(p + "ffn_routed_norm.weight");
+        blk.ffn_latent_up = req(p + "ffn_latent_up.weight");
+        blk.ffn_up_shexp = req(p + "ffn_up_shexp.weight");
+        blk.ffn_down_shexp = req(p + "ffn_down_shexp.weight");
+        a.expert_hidden_dim = static_cast<int32_t>(blk.ffn_up_exps.ne[1]);
+        a.moe_latent_dim = static_cast<int32_t>(blk.ffn_up_exps.ne[0]);
+      }
+
+      if (blk.is_mtp) {
+        blk.nextn_eh_proj = req(p + "nextn.eh_proj.weight");
+        blk.nextn_enorm = req(p + "nextn.enorm.weight");
+        blk.nextn_hnorm = req(p + "nextn.hnorm.weight");
+        blk.nextn_shared_head_norm = req(p + "nextn.shared_head_norm.weight");
+      }
+    }
+
+    return w;
+  }
+};
+
+}  // namespace kps::keel
