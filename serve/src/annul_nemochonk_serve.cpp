@@ -48,6 +48,7 @@ struct CliOptions {
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
   bool warm_mtp{true};
+  bool elastic_kv{true};
   std::string prompt;
   std::vector<int32_t> tokens;
   int32_t max_tokens{64};
@@ -68,6 +69,8 @@ void print_usage(const char* argv0) {
       << "  --device <ordinal>     GPU device ordinal (default: 0)\n"
       << "  --mtp-depth <0..3>     Built-in MTP draft depth (default: 3; 0 disables)\n"
       << "  --no-warm-mtp          Skip warming MTP KV cache on prompt prefill\n"
+      << "  --elastic-kv           Demand-backed reclaimable KV bands (default: on)\n"
+      << "  --no-elastic-kv        Eagerly allocate full --ctx KV cache up front\n"
       << "  --prompt <text>        Run greedy generation on prompt text\n"
       << "  --tokens <id,id,...>   Run greedy generation on exact token IDs\n"
       << "  --max-tokens <N>       Max tokens to generate (default: 64)\n"
@@ -164,6 +167,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.mtp_depth = static_cast<int32_t>(n);
     } else if (arg == "--no-warm-mtp") {
       opts.warm_mtp = false;
+    } else if (arg == "--elastic-kv") {
+      opts.elastic_kv = true;
+    } else if (arg == "--no-elastic-kv") {
+      opts.elastic_kv = false;
     } else if (arg == "--prompt") {
       opts.prompt = std::string(need_val(arg));
     } else if (arg == "--tokens") {
@@ -265,7 +272,11 @@ int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts)
                           .count();
     const double tps = (ms > 0.0) ? (1000.0 * pp / ms) : 0.0;
     std::cout << "  pp" << std::setw(4) << pp << " : " << std::fixed << std::setprecision(2)
-              << tps << " tok/s  (" << ms << " ms, next_tok=" << first_tok << ")\n";
+              << tps << " tok/s  (" << ms << " ms, next_tok=" << first_tok;
+    if (engine.elastic_kv_enabled()) {
+      std::cout << ", kv_res=" << (engine.elastic_kv_resident_bytes() / (1024.0 * 1024.0)) << " MiB";
+    }
+    std::cout << ")\n";
   }
 
   // 2. Decode benchmarks: tg64 / tg128 at mtp_depth = 0, 1, 2, 3
@@ -315,6 +326,14 @@ int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts)
     }
     std::cout << ")\n";
   }
+  if (engine.elastic_kv_enabled()) {
+    const double peak_mib = engine.elastic_kv_resident_bytes() / (1024.0 * 1024.0);
+    engine.reset_state();
+    const double idle_mib = engine.elastic_kv_resident_bytes() / (1024.0 * 1024.0);
+    const double rsv_mib = engine.elastic_kv_reserved_bytes() / (1024.0 * 1024.0);
+    std::cout << "  elastic_kv : reserved=" << std::fixed << std::setprecision(1) << rsv_mib
+              << " MiB  active=" << peak_mib << " MiB  after_reset=" << idle_mib << " MiB\n";
+  }
   return 0;
 }
 
@@ -345,6 +364,7 @@ int main(int argc, char** argv) {
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
+  init_opts.elastic_kv = opts.elastic_kv;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_nemochonk] init failed: " << err << "\n";
@@ -359,7 +379,13 @@ int main(int argc, char** argv) {
                             .count();
   std::cerr << "[annul_nemochonk] loaded in " << std::fixed << std::setprecision(2) << load_s
             << "s (blocks=" << engine.arch().n_blocks << " mtp=" << engine.arch().n_mtp_blocks
-            << " vocab=" << engine.arch().vocab_size << " ctx=" << opts.ctx << ")\n";
+            << " vocab=" << engine.arch().vocab_size << " ctx=" << opts.ctx;
+  if (engine.elastic_kv_enabled()) {
+    std::cerr << " elastic_kv=on reserved="
+              << (engine.elastic_kv_reserved_bytes() / (1024.0 * 1024.0)) << "MiB resident="
+              << (engine.elastic_kv_resident_bytes() / (1024.0 * 1024.0)) << "MiB";
+  }
+  std::cerr << ")\n";
 
   if (opts.bench) {
     return run_benchmark(engine, opts);
@@ -376,7 +402,10 @@ int main(int argc, char** argv) {
     edge.set_health_handler([&]() {
       return std::string("{\"status\":\"ok\",\"model\":\"") + json_escape(opts.alias) +
              "\",\"backend\":\"catalyst-aql\",\"mtp\":" +
-             (engine.has_mtp() ? "true" : "false") + "}";
+             (engine.has_mtp() ? "true" : "false") +
+             ",\"elastic_kv\":" + (engine.elastic_kv_enabled() ? "true" : "false") +
+             ",\"kv_reserved_bytes\":" + std::to_string(engine.elastic_kv_reserved_bytes()) +
+             ",\"kv_resident_bytes\":" + std::to_string(engine.elastic_kv_resident_bytes()) + "}";
     });
     edge.set_models_handler([&]() {
       return std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") + json_escape(opts.alias) +
@@ -435,6 +464,10 @@ int main(int argc, char** argv) {
       std::string gerr;
       {
         std::lock_guard<std::mutex> lk(engine_mu);
+        struct ResetOnExit {
+          kps::keel::NemoChonkAqlEngine& e;
+          ~ResetOnExit() { e.reset_state(); }
+        } reclaim_guard{engine};
         engine.reset_state();
         int32_t cur_tok = 0;
         const int32_t mtp_d = engine.has_mtp() ? opts.mtp_depth : 0;

@@ -345,6 +345,11 @@ int main() {
     return 1;
   }
   assert(engine.has_mtp());
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  assert(engine.elastic_kv_enabled());
+  assert(engine.elastic_kv_reserved_bytes() > 0);
+  assert(engine.elastic_kv_resident_bytes() == 0);
+#endif
 
   // 2. Prefill (M=20 -> triggers Q8_0 WMMA64 + grouped MXFP4 MoE prefill on GPU!) vs step-by-step decode exact invariance
   const std::vector<int32_t> prompt = {3, 11, 7, 29, 14, 5, 42, 19, 8, 61, 22, 1, 37, 50, 12, 9, 44, 18, 2, 55};
@@ -354,8 +359,14 @@ int main() {
     std::fprintf(stderr, "prefill failed: %s\n", err.c_str());
     return 1;
   }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  assert(engine.elastic_kv_resident_bytes() > 0);
+#endif
 
   engine.reset_state();
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  assert(engine.elastic_kv_resident_bytes() == 0);
+#endif
   std::vector<int32_t> am;
   std::vector<float> logits_seq;
   for (size_t i = 0; i < prompt.size(); ++i) {
@@ -409,5 +420,11 @@ int main() {
   std::printf("\n");
   assert(seq_plain == seq_mtp3);
   std::printf("[PASS] Built-in MTP (depth=3) greedy parity 12/12 tokens identical to plain decode!\n");
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  assert(engine.elastic_kv_resident_bytes() > 0);
+  engine.reset_state();
+  assert(engine.elastic_kv_resident_bytes() == 0);
+  std::printf("[PASS] Elastic KV demand-backing & reclaim verified (0 -> active -> 0 bytes)!\n");
+#endif
   return 0;
 }
