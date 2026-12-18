@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -56,7 +57,8 @@ struct CliOptions {
   int32_t max_batch{512};
   int32_t prefill_chunk{512};
   int32_t slots{8};
-  int32_t slot_idle_ttl_s{30};
+  int32_t slot_idle_ttl_s{1800};
+  int32_t min_free_ram_mib{8192};
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
   int32_t warm_mtp_max_tokens{32};
@@ -64,7 +66,7 @@ struct CliOptions {
   bool elastic_kv{true};
   std::string prompt;
   std::vector<int32_t> tokens;
-  int32_t max_tokens{512};
+  int32_t max_tokens{8192};
   int32_t dump_logits{0};
   bool bench{false};
   bool serve{false};
@@ -81,7 +83,8 @@ void print_usage(const char* argv0) {
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
       << "  --slots <1..16>           Concurrent elastic family slots (default: 8)\n"
-      << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: 30; 0=immediate)\n"
+      << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: 1800; 0=immediate)\n"
+      << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
       << "  --mtp-depth <0..3>        Built-in MTP draft depth for single-slot greedy (default: 3; 0 disables)\n"
       << "  --warm-mtp-tokens <N>     Max trailing prompt tokens warmed into MTP KV (default: 32)\n"
@@ -90,7 +93,7 @@ void print_usage(const char* argv0) {
       << "  --no-elastic-kv           Eagerly allocate full --ctx KV cache up front\n"
       << "  --prompt <text>           Run greedy generation on prompt text\n"
       << "  --tokens <id,id,...>      Run greedy generation on exact token IDs\n"
-      << "  --max-tokens <N>          Max tokens to generate (default: 512)\n"
+      << "  --max-tokens <N>          Max tokens to generate (default: 8192)\n"
       << "  --dump-logits <K>         Print top-K logits after prefill for parity verification\n"
       << "  --bench                   Run pp128/pp512/pp2048/tg64 plain + MTP + multi-slot benchmark suite\n"
       << "  --serve                   Start OpenAI-compatible HTTP server\n"
@@ -171,6 +174,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 86400) { err = "invalid --slot-idle-ttl-s"; return false; }
       opts.slot_idle_ttl_s = static_cast<int32_t>(n);
+    } else if (arg == "--min-free-ram-mib") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 1048576) { err = "invalid --min-free-ram-mib"; return false; }
+      opts.min_free_ram_mib = static_cast<int32_t>(n);
     } else if (arg == "--device") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --device"; return false; }
@@ -262,8 +269,28 @@ int64_t unix_now_s() {
       .count();
 }
 
+size_t host_mem_available_bytes() {
+#if defined(__linux__)
+  std::ifstream ifs("/proc/meminfo");
+  std::string key;
+  size_t val_kib = 0;
+  std::string unit;
+  while (ifs >> key >> val_kib >> unit) {
+    if (key == "MemAvailable:") return val_kib * 1024u;
+  }
+#endif
+  return std::numeric_limits<size_t>::max();
+}
+
+bool is_oom_error(std::string_view err) {
+  auto has = [&](std::string_view s) { return err.find(s) != std::string_view::npos; };
+  return has("ENOMEM") || has("Out of memory") || has("out of memory") ||
+         has("Cannot allocate") || has("alloc") || has("backing") ||
+         has("ENOSPC") || has("KFD") || has("mmap");
+}
+
 struct SamplingParams {
-  int32_t max_tokens{512};
+  int32_t max_tokens{8192};
   double temperature{0.0};
   double top_p{1.0};
   int32_t top_k{0};
@@ -376,26 +403,37 @@ bool render_mistral5_request(
       }
     }
 
-    // Reasoning effort & thinking switches
-    bool explicit_effort = false;
-    if (auto it = root.find("reasoning_effort"); it != root.end() && it->second != "null") {
-      std::string eff = jw::string(it->second);
+    // Reasoning effort & thinking switches (root or chat_template_kwargs)
+    auto normalize_effort = [](std::string eff) -> std::string {
       if (eff == "medium") eff = "high";
       if (eff == "none" || eff == "off" || eff == "minimal") eff = "low";
       if (eff != "low" && eff != "high" && eff != "max") {
         throw std::runtime_error("reasoning_effort must be low, high, or max");
       }
-      out_sp.reasoning_effort = eff;
+      return eff;
+    };
+    bool explicit_effort = false;
+    if (auto it = root.find("reasoning_effort"); it != root.end() && it->second != "null") {
+      out_sp.reasoning_effort = normalize_effort(jw::string(it->second));
       explicit_effort = true;
+    }
+    if (!explicit_effort) {
+      if (auto ct = root.find("chat_template_kwargs"); ct != root.end() && ct->second != "null") {
+        auto cto = jw::object(ct->second);
+        if (auto re = cto.find("reasoning_effort"); re != cto.end() && re->second != "null") {
+          out_sp.reasoning_effort = normalize_effort(jw::string(re->second));
+          explicit_effort = true;
+        } else if (auto et = cto.find("enable_thinking"); et != cto.end() && et->second != "null") {
+          if (!parse_json_bool(et->second, "enable_thinking")) {
+            out_sp.reasoning_effort = "low";
+            explicit_effort = true;
+          }
+        }
+      }
     }
     if (!explicit_effort) {
       if (auto it = root.find("enable_thinking"); it != root.end() && it->second != "null") {
         if (!parse_json_bool(it->second, "enable_thinking")) out_sp.reasoning_effort = "low";
-      } else if (auto ct = root.find("chat_template_kwargs"); ct != root.end() && ct->second != "null") {
-        auto cto = jw::object(ct->second);
-        if (auto et = cto.find("enable_thinking"); et != cto.end() && et->second != "null") {
-          if (!parse_json_bool(et->second, "enable_thinking")) out_sp.reasoning_effort = "low";
-        }
       } else if (auto th = root.find("thinking"); th != root.end() && th->second != "null") {
         auto tho = jw::object(th->second);
         if (auto tt = tho.find("type"); tt != tho.end() && tt->second != "null") {
@@ -543,8 +581,8 @@ bool render_mistral5_request(
       const auto& m = msgs[i];
       const bool first = (i == 0) || (msgs[i - 1].role != m.role);
       const bool last = (i + 1 == msgs.size()) || (msgs[i + 1].role != m.role);
-      if (first || m.role == "system") had_text = false;
-      if (m.role == "system") {
+      if (first || m.role == "system" || m.role == "developer") had_text = false;
+      if (m.role == "system" || m.role == "developer") {
         out_prompt += "[SYSTEM_PROMPT]" + extract_content(m.content_raw, m.role, had_text) + "[/SYSTEM_PROMPT]";
       } else if (m.role == "user") {
         if (first_user) {
@@ -591,6 +629,8 @@ bool render_mistral5_request(
           pending_results.clear();
           pending_calls.clear();
         }
+      } else {
+        throw std::runtime_error("unsupported message role: " + m.role);
       }
     }
     return true;
@@ -872,6 +912,7 @@ struct NanoRequest {
   std::deque<std::string> sse_queue;
   bool done{false};
   bool failed{false};
+  int http_status{500};
   std::string error;
   std::string finish_reason{"stop"};
   size_t cached_tokens{0};
@@ -891,9 +932,10 @@ struct NanoRequest {
     done = true;
     cv.notify_all();
   }
-  void mark_error(std::string e) {
+  void mark_error(std::string e, int status = 500) {
     std::lock_guard<std::mutex> lk(mu);
     error = std::move(e);
+    http_status = status;
     failed = true;
     done = true;
     cv.notify_all();
@@ -982,9 +1024,13 @@ class NanoScheduler {
         << ",\"kv_reserved_bytes\":" << snap_.kv_reserved
         << ",\"kv_resident_bytes\":" << snap_.kv_resident
         << ",\"gdp_resident_bytes\":" << snap_.gdp_resident
+        << ",\"checkpoint_bytes\":" << snap_.checkpoint_bytes
         << ",\"idx_scores_bytes\":" << snap_.idx_scores
+        << ",\"mem_available_bytes\":" << snap_.mem_available
         << ",\"total_requests\":" << snap_.total_requests
-        << ",\"cache_hits\":" << snap_.cache_hits << "}";
+        << ",\"cache_hits\":" << snap_.cache_hits
+        << ",\"partial_cache_hits\":" << snap_.partial_cache_hits
+        << ",\"pressure_evictions\":" << snap_.pressure_evictions << "}";
     return oss.str();
   }
 
@@ -1004,6 +1050,8 @@ class NanoScheduler {
           << ",\"kv_resident_bytes\":" << s.kv_resident
           << ",\"kv_reserved_bytes\":" << s.kv_reserved
           << ",\"gdp_resident_bytes\":" << s.gdp_resident
+          << ",\"checkpoint_bytes\":" << s.checkpoint_bytes
+          << ",\"ckpt_pos\":" << s.ckpt_pos
           << ",\"idle_s\":" << std::fixed << std::setprecision(1) << s.idle_s
           << ",\"cache_hits\":" << s.cache_hits
           << ",\"total_requests\":" << s.total_requests << "}";
@@ -1038,6 +1086,7 @@ class NanoScheduler {
   struct SlotRuntime {
     SlotPhase phase{SlotPhase::Idle};
     std::vector<int32_t> cached_tokens;
+    std::vector<int32_t> ckpt_tokens;
     std::chrono::steady_clock::time_point last_active{std::chrono::steady_clock::now()};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
@@ -1059,6 +1108,8 @@ class NanoScheduler {
     size_t kv_resident{0};
     size_t kv_reserved{0};
     size_t gdp_resident{0};
+    size_t checkpoint_bytes{0};
+    size_t ckpt_pos{0};
     double idle_s{0.0};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
@@ -1071,9 +1122,13 @@ class NanoScheduler {
     size_t kv_reserved{0};
     size_t kv_resident{0};
     size_t gdp_resident{0};
+    size_t checkpoint_bytes{0};
     size_t idx_scores{0};
+    size_t mem_available{0};
     uint64_t total_requests{0};
     uint64_t cache_hits{0};
+    uint64_t partial_cache_hits{0};
+    uint64_t pressure_evictions{0};
     std::vector<SlotSnap> slots;
   };
 
@@ -1085,6 +1140,10 @@ class NanoScheduler {
     sn.kv_reserved = engine_.total_kv_reserved_bytes();
     sn.kv_resident = engine_.total_kv_resident_bytes();
     sn.gdp_resident = engine_.total_gdp_resident_bytes();
+    sn.checkpoint_bytes = engine_.total_checkpoint_bytes();
+    sn.mem_available = host_mem_available_bytes();
+    sn.partial_cache_hits = partial_cache_hits_;
+    sn.pressure_evictions = pressure_evictions_;
     sn.slots.reserve(slots_.size());
     for (size_t i = 0; i < slots_.size(); ++i) {
       const auto& s = slots_[i];
@@ -1099,6 +1158,8 @@ class NanoScheduler {
       ss.kv_resident = engine_.slot_kv_resident_bytes(ss.id);
       ss.kv_reserved = engine_.slot_kv_reserved_bytes(ss.id);
       ss.gdp_resident = engine_.slot_gdp_resident_bytes(ss.id);
+      ss.checkpoint_bytes = engine_.slot_checkpoint_bytes(ss.id);
+      ss.ckpt_pos = s.ckpt_tokens.size();
       ss.idle_s = ss.busy ? 0.0 : std::chrono::duration<double>(now - s.last_active).count();
       ss.cache_hits = s.cache_hits;
       ss.total_requests = s.total_requests;
@@ -1183,28 +1244,63 @@ class NanoScheduler {
     if (opts_.slot_idle_ttl_s == 0) {
       engine_.reset_slot(sid);
       s.cached_tokens.clear();
+      s.ckpt_tokens.clear();
       s.phase = SlotPhase::Idle;
     } else if (!s.cached_tokens.empty()) {
       s.phase = SlotPhase::Cached;
     } else {
       engine_.reset_slot(sid);
+      s.ckpt_tokens.clear();
       s.phase = SlotPhase::Idle;
     }
   }
 
-  void fail_slot(int32_t sid, const std::string& err) {
+  void fail_slot(int32_t sid, const std::string& err, int http_status = 500) {
     auto& s = slots_[static_cast<size_t>(sid)];
     if (s.req) {
-      if (s.req->sp.stream) s.req->push_sse("data: [DONE]\n\n");
-      s.req->mark_error(err);
+      if (s.req->sp.stream) {
+        s.req->push_sse("data: {\"error\":{\"message\":\"" + json_escape(err) +
+                        "\",\"code\":" + std::to_string(http_status) + "}}\n\n");
+        s.req->push_sse("data: [DONE]\n\n");
+      }
+      s.req->mark_error(err, http_status);
     }
     s.req.reset();
     s.parser.reset();
     s.role_sent = false;
     engine_.reset_slot(sid);
     s.cached_tokens.clear();
+    s.ckpt_tokens.clear();
     s.phase = SlotPhase::Idle;
     s.last_active = std::chrono::steady_clock::now();
+  }
+
+  bool try_evict_lru_cached(int32_t exclude_sid = -1) {
+    int32_t victim = -1;
+    auto oldest = std::chrono::steady_clock::time_point::max();
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (static_cast<int32_t>(i) == exclude_sid) continue;
+      const auto& s = slots_[i];
+      if (s.phase == SlotPhase::Cached && s.last_active < oldest) {
+        oldest = s.last_active;
+        victim = static_cast<int32_t>(i);
+      }
+    }
+    if (victim < 0) return false;
+    engine_.reset_slot(victim);
+    slots_[static_cast<size_t>(victim)].cached_tokens.clear();
+    slots_[static_cast<size_t>(victim)].ckpt_tokens.clear();
+    slots_[static_cast<size_t>(victim)].phase = SlotPhase::Idle;
+    ++pressure_evictions_;
+    return true;
+  }
+
+  void enforce_memory_pressure(int32_t exclude_sid = -1) {
+    if (opts_.min_free_ram_mib <= 0) return;
+    const size_t min_bytes = static_cast<size_t>(opts_.min_free_ram_mib) << 20;
+    while (host_mem_available_bytes() < min_bytes) {
+      if (!try_evict_lru_cached(exclude_sid)) break;
+    }
   }
 
   bool handle_emitted_token(int32_t sid, int32_t tid, bool& done_out) {
@@ -1232,11 +1328,14 @@ class NanoScheduler {
     return true;
   }
 
-  // Only exact full-prefix continuation is safe for hybrid GDP (recurrent SSM) state!
-  int32_t pick_slot_for(const std::vector<int32_t>& prompt, size_t& out_lcp) {
+  // Match full cached_tokens first; otherwise fall back to saved prompt-end GDP checkpoint
+  // so stripped assistant thinking on Turn N+1 still reuses the entire prior prompt KV+GDP!
+  int32_t pick_slot_for(const std::vector<int32_t>& prompt, size_t& out_lcp, bool& out_use_ckpt) {
     out_lcp = 0;
+    out_use_ckpt = false;
     int32_t best_prefix_sid = -1;
     size_t best_prefix_len = 0;
+    bool best_use_ckpt = false;
     int32_t first_idle = -1;
     int32_t lru_cached = -1;
     auto lru_time = std::chrono::steady_clock::time_point::max();
@@ -1254,12 +1353,23 @@ class NanoScheduler {
           if (std::equal(s.cached_tokens.begin(), s.cached_tokens.end(), prompt.begin())) {
             best_prefix_len = csz;
             best_prefix_sid = static_cast<int32_t>(i);
+            best_use_ckpt = false;
+          }
+        }
+        const size_t ksz = s.ckpt_tokens.size();
+        if (ksz > 0 && ksz < prompt.size() && ksz > best_prefix_len &&
+            engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0) {
+          if (std::equal(s.ckpt_tokens.begin(), s.ckpt_tokens.end(), prompt.begin())) {
+            best_prefix_len = ksz;
+            best_prefix_sid = static_cast<int32_t>(i);
+            best_use_ckpt = true;
           }
         }
       }
     }
     if (best_prefix_sid >= 0) {
       out_lcp = best_prefix_len;
+      out_use_ckpt = best_use_ckpt;
       return best_prefix_sid;
     }
     if (first_idle >= 0) return first_idle;
@@ -1280,6 +1390,7 @@ class NanoScheduler {
           if (idle_s >= static_cast<double>(opts_.slot_idle_ttl_s)) {
             engine_.reset_slot(static_cast<int32_t>(i));
             s.cached_tokens.clear();
+            s.ckpt_tokens.clear();
             s.phase = SlotPhase::Idle;
           } else {
             any_live = true;
@@ -1288,6 +1399,7 @@ class NanoScheduler {
           any_live = true;
         }
       }
+      enforce_memory_pressure();
       if (!any_live && engine_.idx_scores_bytes() > 0) {
         engine_.release_idx_scores_if_idle();
       }
@@ -1308,14 +1420,30 @@ class NanoScheduler {
             continue;
           }
           size_t lcp = 0;
-          const int32_t sid = pick_slot_for(front->prompt_tokens, lcp);
+          bool use_ckpt = false;
+          const int32_t sid = pick_slot_for(front->prompt_tokens, lcp, use_ckpt);
           if (sid < 0) break;
           auto req = std::move(front);
           queue_.pop_front();
           auto& s = slots_[static_cast<size_t>(sid)];
           if (lcp == 0) {
+            enforce_memory_pressure(sid);
             engine_.reset_slot(sid);
             s.cached_tokens.clear();
+            s.ckpt_tokens.clear();
+          } else if (use_ckpt) {
+            int32_t restored_pos = 0;
+            if (engine_.restore_slot_checkpoint(sid, restored_pos) &&
+                static_cast<size_t>(restored_pos) == lcp) {
+              s.cached_tokens = s.ckpt_tokens;
+              s.cache_hits++;
+              ++partial_cache_hits_;
+            } else {
+              lcp = 0;
+              engine_.reset_slot(sid);
+              s.cached_tokens.clear();
+              s.ckpt_tokens.clear();
+            }
           } else {
             s.cache_hits++;
           }
@@ -1364,15 +1492,25 @@ class NanoScheduler {
         std::span<const int32_t> cspan(s.req->prompt_tokens.data() + s.prefill_off, chunk);
         std::string gerr;
         if (is_last) {
+          enforce_memory_pressure(sid);
           const bool need_logits = (s.req->sp.temperature > 0.0);
           std::vector<float> logits;
           int32_t first_tok = 0;
           const bool want_warm_mtp = engine_.has_mtp() && opts_.mtp_depth > 0 && opts_.warm_mtp && !need_logits;
-          if (!engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr)) {
-            fail_slot(sid, gerr);
+          bool ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
+          if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+            gerr.clear();
+            ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
+          }
+          if (!ok) {
+            fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
           } else {
             if (need_logits) first_tok = sample_logits_host(logits, s.req->sp, s.rng);
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
+            // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache!
+            if (opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
+              s.ckpt_tokens = s.cached_tokens;
+            }
             s.prefill_off += chunk;
             if (s.req->sp.max_tokens <= 0) {
               finish_slot(sid, "length");
@@ -1386,9 +1524,15 @@ class NanoScheduler {
             }
           }
         } else {
+          enforce_memory_pressure(sid);
           std::vector<int32_t> dummy_am;
-          if (!engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr)) {
-            fail_slot(sid, gerr);
+          bool ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
+          if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+            gerr.clear();
+            ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
+          }
+          if (!ok) {
+            fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
           } else {
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
             s.prefill_off += chunk;
@@ -1411,7 +1555,11 @@ class NanoScheduler {
             kps::keel::NemoChonkStepStats st{};
             const int32_t feed_tok = s.next_tok;
             if (!engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr)) {
-              fail_slot(sid, gerr);
+              if (is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                gerr.clear();
+              } else {
+                fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+              }
             } else {
               // Sync cached_tokens strictly to engine_.slot_pos(sid)
               s.cached_tokens.push_back(feed_tok);
@@ -1440,7 +1588,11 @@ class NanoScheduler {
             std::vector<int32_t> am;
             std::vector<float> logits;
             if (!engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, gerr)) {
-              fail_slot(sid, gerr);
+              if (is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                gerr.clear();
+              } else {
+                fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+              }
             } else {
               s.cached_tokens.push_back(feed_tok);
               const int32_t tok_out = need_logits ? sample_logits_host(logits, s.req->sp, s.rng) : am[0];
@@ -1470,7 +1622,12 @@ class NanoScheduler {
             std::vector<std::vector<float>> all_logits;
             if (!engine_.forward_decode_slots(run_sids, run_toks, am,
                                               any_sampled ? &all_logits : nullptr, gerr)) {
-              for (int32_t sid : run_sids) fail_slot(sid, gerr);
+              if (is_oom_error(gerr) && try_evict_lru_cached()) {
+                gerr.clear();
+              } else {
+                const int code = is_oom_error(gerr) ? 507 : 500;
+                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
+              }
             } else {
               for (size_t i = 0; i < run_sids.size(); ++i) {
                 const int32_t sid = run_sids[i];
@@ -1504,6 +1661,8 @@ class NanoScheduler {
   bool stop_{false};
   std::thread worker_;
   std::atomic<uint64_t> next_req_id_{1};
+  uint64_t partial_cache_hits_{0};
+  uint64_t pressure_evictions_{0};
 
   mutable std::mutex stats_mu_;
   Snapshot snap_{};
@@ -1756,7 +1915,7 @@ int main(int argc, char** argv) {
         nreq->cv.wait(lk, [&]() { return nreq->done; });
       }
       if (nreq->failed) {
-        res.http_status = 500;
+        res.http_status = nreq->http_status;
         res.body = "{\"error\":{\"message\":\"" + json_escape(nreq->error) + "\"}}";
         return res;
       }

@@ -127,6 +127,104 @@ class NemoChonkAqlEngine {
     return 0;
 #endif
   }
+  [[nodiscard]] size_t slot_checkpoint_bytes(int32_t slot) const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return 0;
+    const auto& s = slots_[static_cast<size_t>(slot)];
+    return s.ckpt_valid ? (s.ckpt_ssm.size() + s.ckpt_conv.size()) : 0;
+#else
+    (void)slot;
+    return 0;
+#endif
+  }
+  [[nodiscard]] size_t total_checkpoint_bytes() const noexcept {
+    size_t tot = 0;
+    for (int32_t i = 0; i < max_slots(); ++i) tot += slot_checkpoint_bytes(i);
+    return tot;
+  }
+  // Save a lightweight host-RAM GDP state checkpoint at the slot's current pos so
+  // partial prefix reuse (e.g. when a client strips assistant thinking on the next
+  // turn) restores exact recurrent state while keeping all DSA KV rows intact.
+  bool save_slot_checkpoint(int32_t slot) {
+    if (slot < 0 || slot >= max_slots()) return false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (static_cast<size_t>(slot) >= slots_.size()) return false;
+    auto& s = slots_[static_cast<size_t>(slot)];
+    if (s.cur_pos <= 0 || !s.gdp_ssm_buf.cpu_ptr || !s.gdp_conv_buf.cpu_ptr) return false;
+    s.ckpt_ssm.resize(s.gdp_ssm_buf.size);
+    s.ckpt_conv.resize(s.gdp_conv_buf.size);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    std::memcpy(s.ckpt_ssm.data(), s.gdp_ssm_buf.cpu_ptr, s.gdp_ssm_buf.size);
+    std::memcpy(s.ckpt_conv.data(), s.gdp_conv_buf.cpu_ptr, s.gdp_conv_buf.size);
+    s.ckpt_trunk_h = s.trunk_last_h;
+    s.ckpt_pos = s.cur_pos;
+    s.ckpt_valid = true;
+    return true;
+#else
+    if (static_cast<size_t>(slot) >= host_slots_.size()) return false;
+    auto& s = host_slots_[static_cast<size_t>(slot)];
+    if (s.cur_pos <= 0) return false;
+    s.ckpt_ssm = s.gdp_ssm;
+    s.ckpt_conv = s.gdp_conv;
+    s.ckpt_trunk_h = s.trunk_last_h;
+    s.ckpt_pos = s.cur_pos;
+    s.ckpt_valid = true;
+    return true;
+#endif
+  }
+  bool restore_slot_checkpoint(int32_t slot, int32_t& out_pos) {
+    out_pos = 0;
+    if (slot < 0 || slot >= max_slots()) return false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (static_cast<size_t>(slot) >= slots_.size()) return false;
+    auto& s = slots_[static_cast<size_t>(slot)];
+    if (!s.ckpt_valid || !s.gdp_ssm_buf.cpu_ptr || !s.gdp_conv_buf.cpu_ptr ||
+        s.ckpt_ssm.size() != s.gdp_ssm_buf.size || s.ckpt_conv.size() != s.gdp_conv_buf.size) {
+      return false;
+    }
+    std::memcpy(s.gdp_ssm_buf.cpu_ptr, s.ckpt_ssm.data(), s.ckpt_ssm.size());
+    std::memcpy(s.gdp_conv_buf.cpu_ptr, s.ckpt_conv.data(), s.ckpt_conv.size());
+    std::atomic_thread_fence(std::memory_order_release);
+    s.trunk_last_h = s.ckpt_trunk_h;
+    s.cur_pos = s.ckpt_pos;
+    s.mtp_pos = std::max(0, s.ckpt_pos - 1);
+    s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    out_pos = s.ckpt_pos;
+    return true;
+#else
+    if (static_cast<size_t>(slot) >= host_slots_.size()) return false;
+    auto& s = host_slots_[static_cast<size_t>(slot)];
+    if (!s.ckpt_valid) return false;
+    s.gdp_ssm = s.ckpt_ssm;
+    s.gdp_conv = s.ckpt_conv;
+    s.trunk_last_h = s.ckpt_trunk_h;
+    s.cur_pos = s.ckpt_pos;
+    s.mtp_pos = std::max(0, s.ckpt_pos - 1);
+    s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    out_pos = s.ckpt_pos;
+    return true;
+#endif
+  }
+  void clear_slot_checkpoint(int32_t slot) noexcept {
+    if (slot < 0 || slot >= max_slots()) return;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (static_cast<size_t>(slot) >= slots_.size()) return;
+    auto& s = slots_[static_cast<size_t>(slot)];
+    s.ckpt_valid = false;
+    s.ckpt_pos = 0;
+    std::vector<uint8_t>().swap(s.ckpt_ssm);
+    std::vector<uint8_t>().swap(s.ckpt_conv);
+    s.ckpt_trunk_h.clear();
+#else
+    if (static_cast<size_t>(slot) >= host_slots_.size()) return;
+    auto& s = host_slots_[static_cast<size_t>(slot)];
+    s.ckpt_valid = false;
+    s.ckpt_pos = 0;
+    s.ckpt_ssm.clear();
+    s.ckpt_conv.clear();
+    s.ckpt_trunk_h.clear();
+#endif
+  }
   [[nodiscard]] size_t total_kv_resident_bytes() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     size_t tot = idx_scores_buf_.size;
@@ -241,6 +339,7 @@ class NemoChonkAqlEngine {
     s.cur_pos = 0;
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
+    clear_slot_checkpoint(slot);
     std::fill(s.trunk_last_h.begin(), s.trunk_last_h.end(), 0.0f);
     std::fill(s.mtp_last_h.begin(), s.mtp_last_h.end(), 0.0f);
     if (kfd_ && (s.gdp_ssm_buf.size || s.gdp_conv_buf.size)) {
@@ -273,6 +372,7 @@ class NemoChonkAqlEngine {
     s.cur_pos = 0;
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
+    clear_slot_checkpoint(slot);
     for (auto& v : s.gdp_ssm) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : s.gdp_conv) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : s.dsa_k) std::fill(v.begin(), v.end(), 0.0f);
@@ -1193,6 +1293,11 @@ class NemoChonkAqlEngine {
     catalyst::KvBands dsa_kv_bands{};
     catalyst::KvBands dsa_idx_bands{};
     size_t dsa_backed_pages = 0;
+    bool ckpt_valid = false;
+    int32_t ckpt_pos = 0;
+    std::vector<uint8_t> ckpt_ssm;
+    std::vector<uint8_t> ckpt_conv;
+    std::vector<float> ckpt_trunk_h;
     BakedTrunkPlan baked_plans[5];
     BakedTrunkPlan baked_mtp_plans[2];
   };
@@ -3317,6 +3422,10 @@ class NemoChonkAqlEngine {
     std::vector<std::vector<float>> gdp_ssm_snap, gdp_conv_snap;
     std::vector<std::vector<float>> dsa_k, dsa_v, dsa_idx_k;
     std::vector<float> trunk_last_h, mtp_last_h;
+    bool ckpt_valid = false;
+    int32_t ckpt_pos = 0;
+    std::vector<std::vector<float>> ckpt_ssm, ckpt_conv;
+    std::vector<float> ckpt_trunk_h;
   };
 
   int32_t active_pos() const noexcept {
