@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Mistral 5 Nano (`NemoChonk` 95B-A7B MXFP4 + MTP) — AMD Strix Halo (`gfx1151`) Catalyst-AQL Witness
 
-This document records verified end-to-end bare-metal silicon measurements of **Annul's clean-room Apache-2.0 Catalyst-AQL direct `/dev/kfd` runtime** (`annul_nemochonk_serve`: zero ROCm, zero HIP, zero HSA, zero Vulkan host linkage; zero register spills across all compiled `gfx1151` HSACO kernels) on **AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X UMA)** running **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview-MXFP4-MTP.gguf`, 52 GiB)**.
+This document records verified end-to-end bare-metal silicon measurements of **Annul's clean-room Apache-2.0 Catalyst-AQL direct `/dev/kfd` runtime** (`annul_nemochonk_serve`: no ROCm, HIP, HSA, or Vulkan libraries at run time; building the GPU HSACO kernels offline still requires a ROCm clang toolchain; zero register spills across all compiled `gfx1151` HSACO kernels) on **AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X UMA)** running **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview-MXFP4-MTP.gguf`, 52 GiB)**.
 
 ---
 
@@ -15,7 +15,7 @@ This document records verified end-to-end bare-metal silicon measurements of **A
 | **GDP Mixer** | `24` heads (`dk = 128`, `dv = 64`), `3` Householder delta-rule updates per token, `conv1d (k=4)` + Mamba2 gated RMSNorm |
 | **DSA Sparse MQA** | `16` query heads / `1` KV head (`head_dim = 256`), 4-head Lightning Indexer (`top_k = 2048`) |
 | **Shortcut Latent MoE** | `512` routed experts × `top_k = 10` (`768 -> 4096 -> 768` OCP MXFP4, Clamped ReLU²) + `4096` Q8_0 shared expert + F32/BF16 router |
-| **M=1 Weight Traffic** | `5,937 MB` active per decode token (`27.36 ms` / `36.55 tok/s` hardware floor at `217 GB/s` LPDDR5X) |
+| **M=1 Weight Traffic** | `5,937 MB` active per decode token (`27.36 ms` / `36.55 tok/s` hardware ceiling at `217 GB/s` LPDDR5X) |
 
 ---
 
@@ -33,24 +33,24 @@ This document records verified end-to-end bare-metal silicon measurements of **A
   - 16× KV reuse across all 16 query heads, unified across all `M >= 1` for 100% bit-exact greedy parity (`mtp=0 == mtp=3`) at every sequence position.
 - **Truly Elastic Demand-Backed Catalyst-AQL KV Bands (`catalyst::KvBands`, on by default)**:
   - Reserves stable `PROT_NONE` GPU VM intervals up front (`reserve_gpu_range`) with **0 bytes** of physical memory allocated at idle, backs `4,096`-token bands on demand (`back_gpu_range`, `45 MiB` across all DSA layers per 4K band) without ever moving shader VAs or invalidating pre-baked AQL rings, lazily allocates sparse-indexer score scratch only when `seq_len > 2048`, and reclaims 100% back to **0.0 MiB** on `reset_state()` / between HTTP requests.
-- **Zero-ROCm Host Binary**:
-  - `ldd annul_nemochonk_serve` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`, and `libc` — zero ROCm, HIP, HSA, or Vulkan runtime libraries.
+- **No ROCm, HIP, or HSA at Run Time**:
+  - `ldd annul_nemochonk_serve` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`, and `libc` — no ROCm, HIP, HSA, or Vulkan runtime libraries. (Compiling the offline `gfx1151` HSACO kernels still requires a ROCm clang toolchain.)
 
 ---
 
 ## 3. Bare-Metal Silicon Benchmarks (AMD Strix Halo `gfx1151`, 128 GB UMA)
 
-| Workload / Metric | Stock `llama.cpp` Vulkan (`cecd421`) | `llama.cpp-strix` Vulkan RADV (optimized) | **Annul Catalyst-AQL (`gfx1151`, zero ROCm)** | Annul vs Stock `llama.cpp` |
+| Workload / Metric | Stock `llama.cpp` Vulkan (`cecd421`) | `llama.cpp-strix` Vulkan RADV (optimized) | **Annul Catalyst-AQL (`gfx1151`, no ROCm at run time)** | Annul vs Stock `llama.cpp` |
 |---|---:|---:|---:|---:|
-| **`pp 128`** (tok/s) | — | — | **`636.42 – 661.82`** | — |
-| **`pp 512`** (tok/s) | `677.01` | `877.41` | **`963.95 – 1,003.15`** (`510 ms`) | **`+42% to +48%`** |
-| **`pp2048`** (tok/s) | `648.91` | `878.67` | **`945.12 – 986.36`** (`2.08 s`) | **`+46% to +52%`** |
+| **`pp 128`** (tok/s) | — | — | **`636.42 – 661.82`** (`641.1` elastic default) | — |
+| **`pp 512`** (tok/s) | `677.01` | `877.41` | **`985.98`** elastic default (`963.95 – 1,003.15` range) | **`+45.6%`** (`+42% to +48%`) |
+| **`pp2048`** (tok/s) | `648.91` | `878.67` | **`975.02`** elastic default (`945.12 – 986.36` range) | **`+50.3%`** (`+46% to +52%`) |
 | **`tg 64/128` plain (`mtp=0`)** | `34.02` | **`34.52`** | **`33.52 – 33.78`** (`29.6 ms/tok`) | `99%` of UMA peak |
-| **`tg 64` MTP-1 (`mtp=1`)** | — | — | **`35.03 – 36.81`** (`52–59%` acc) | — |
+| **`tg 64` MTP-1 (`mtp=1`)** | — | — | **`34.92 – 36.81`** (`52–59%` acc) | — |
 | **`tg 64` MTP-2 (`mtp=2`)** | — | — | **`35.79 – 36.42`** (`47%` acc) | — |
-| **Coding (`mtp=3`)** | — | `41.07` | **`41.04 – 49.14`** (`54–73%` acc) | **`+20%` on multi-line code** |
-| **Greedy Parity** | ref | Exact (`mtp=0 == mtp=3`) | **Exact (`max_diff = 1.01e-06`, `64/64` & `24/24` identical)** | Verified |
-| **Elastic KV (`--ctx 131072`)** | Eager | Eager | **`0.0 MiB` idle → `45.0 MiB` (`≤4K`) → `0.0 MiB` reset** (`1,696 MiB` saved vs eager; bit-exact at `pp2560`: `910.6 tok/s`) | **−97.3% idle/active KV** |
+| **Coding (`mtp=3`)** | — | `41.1 – 42.3` (`+23%` vs `34.5` tg128) | **`41.04 – 49.14`** (`54–73%` acc) | **`+20% to +44%`** |
+| **Greedy Parity** | ref | Matched token-for-token | **Matched token-for-token (`64/64` & `24/24`; prefill vs seq decode `max_diff = 1.01e-06`)** | Verified |
+| **Elastic KV (`--ctx 131072`)** | Eager | Eager | **`0.0 MiB` idle → `45.0 MiB` first 4K tokens (grows on demand) → `0.0 MiB` reset** (`pp2560`: `910.6 tok/s`, bit-exact vs eager) | **`0 MiB` idle, `45 MiB` at ≤4K** |
 
 ---
 
