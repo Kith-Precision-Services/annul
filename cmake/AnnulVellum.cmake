@@ -384,6 +384,9 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_vellum_server_test
       "serve/tests/vellum_server_test.cpp"
       annul_serve_vellum_http)
+    annul_add_vellum_test(annul_wide_admission_test
+      "serve/tests/wide_admission_test.cpp"
+      annul_serve_vellum_http)
   endif()
 
   # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)

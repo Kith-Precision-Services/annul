@@ -13916,10 +13916,16 @@ class VellumHipEngine final : public VellumHipBackend {
     const int32_t M = req.count * B;
     const int32_t K_ret = std::max(1, std::min(req.owners[0].top_k_return, kVellumMaxSoloSpecTopK));
 
-    // Ensure global KV pages exist for the draft block tail [anchor_pos .. anchor_pos + B - 1].
+    // Ensure global KV pages exist and preserve any sealed SWA window before
+    // the draft block writes [anchor_pos .. anchor_pos + B - 1].
     std::vector<int32_t> evicted_slots;
     for (int32_t i = 0; i < req.count; ++i) {
       const auto& o = req.owners[static_cast<size_t>(i)];
+#if ANNUL_HAS_CATALYST_BACKEND
+      if (!preserve_sealed_window_before_write(o.slot, o.anchor_pos, B, err)) {
+        return false;
+      }
+#endif
       std::vector<int32_t> step_evicted;
       if (!kv_mgr_->ensure_global_capacity(
               o.slot, o.anchor_pos + B, err, /*evict_parked=*/true, &step_evicted)) {
@@ -14565,12 +14571,11 @@ class VellumHipEngine final : public VellumHipBackend {
         return false;
       }
 #endif
-#if defined(ANNUL_HAS_CATALYST_METAL)
-      // Inkwell's tail ring covers nearby edits, not a full return to the
-      // prompt after a long generation. Pair its SWA rows with this exact seal.
-      if (!arch_.is_looped && n_swa_visits_ > 0 &&
-          !transfer_sealed_window(slot, seq_len, false, err)) return false;
-#endif
+      // SWA sealed-window rows are saved lazily right before the first write that
+      // would overwrite [seal - min(seal, swa_window) .. seal - 1] in the SWA ring
+      // (via preserve_sealed_window_before_write across decode, verify, draft, and prefill).
+      // This gives zero overhead for short turns (<= swa_guard) and exact rewind for
+      // arbitrarily long turns (>2048, >5000+) on both nonlooped and looped Catalyst backends.
       dev_kv_.sealed_seq_len[static_cast<size_t>(slot)] = seq_len;
     }
 #else
@@ -14675,6 +14680,9 @@ class VellumHipEngine final : public VellumHipBackend {
               target_seq_len);
           if (!exact_seal_hit) {
             dev_kv_.sealed_seq_len[static_cast<size_t>(slot)] = -1;
+#if ANNUL_HAS_CATALYST_BACKEND
+            dev_kv_.sealed_windows[static_cast<size_t>(slot)] = {};
+#endif
           }
         }
       }
@@ -14732,18 +14740,10 @@ class VellumHipEngine final : public VellumHipBackend {
         return false;
       }
 #if ANNUL_HAS_CATALYST_BACKEND
-      // A verify burst can overwrite ring rows even when none of its children commit.
-      if (hip_device_active_ && arch_.is_looped && dev_kv_.allocated) {
-        const int32_t seal = dev_kv_.sealed_seq_len[d.slot];
-        const int32_t guard = arch_.swa_ring - arch_.swa_window;
-        if (seal > 0 && d.first_pos - seal > guard - d.n_rows &&
-            !has_sealed_window(d.slot, seal)) {
-          if (d.first_pos - seal > guard) {
-            err = "SWA seal already outside ring";
-            return false;
-          }
-          if (!transfer_sealed_window(d.slot, seal, false, err)) return false;
-        }
+      // Save the sealed SWA window lazily before ANY decode or speculative verify
+      // write could overwrite sealed ring rows (even if tree children are later rejected).
+      if (!preserve_sealed_window_before_write(d.slot, d.first_pos, d.n_rows, err)) {
+        return false;
       }
 #endif
       std::vector<int32_t> step_evicted;
@@ -14760,6 +14760,11 @@ class VellumHipEngine final : public VellumHipBackend {
         err = "VellumHipEngine::forward_mixed_frame: prefill slot/pos mismatch";
         return false;
       }
+#if ANNUL_HAS_CATALYST_BACKEND
+      if (!preserve_sealed_window_before_write(p.slot, p.first_pos, p.n_rows, err)) {
+        return false;
+      }
+#endif
       std::vector<int32_t> step_evicted;
       if (!kv_mgr_->ensure_global_capacity(
               p.slot, p.first_pos + p.n_rows, err, /*evict_parked=*/true, &step_evicted)) {
@@ -16946,6 +16951,28 @@ class VellumHipEngine final : public VellumHipBackend {
   }
 
 #if ANNUL_HAS_CATALYST_BACKEND
+  // Lazy pre-overwrite guard for sealed SWA windows (both nonlooped and looped models,
+  // across Catalyst-AQL, Catalyst-Metal, and Catalyst-CUDA). Saves the logical SWA window
+  // [seal - min(seal, swa_window) .. seal - 1] right before any write [first_pos .. first_pos + n_rows)
+  // would wrap around and overwrite those ring entries.
+  bool preserve_sealed_window_before_write(
+      int32_t slot, int32_t first_pos, int32_t n_rows, std::string& err) {
+    if (!hip_device_active_ || !dev_kv_.allocated || n_swa_visits_ <= 0 || n_rows <= 0 ||
+        slot < 0 || slot >= opts_.max_slots) {
+      return true;
+    }
+    const int32_t seal = dev_kv_.sealed_seq_len[static_cast<size_t>(slot)];
+    if (seal <= 0) return true;
+    const int32_t guard = arch_.swa_ring - arch_.swa_window;
+    if (first_pos - seal <= guard - n_rows) return true;
+    if (has_sealed_window(slot, seal)) return true;
+    if (first_pos - seal > guard) {
+      err = "SWA seal already outside ring";
+      return false;
+    }
+    return transfer_sealed_window(slot, seal, /*restore=*/false, err);
+  }
+
   // Logical rows, not physical page IDs: a repack may move pages while idle.
   bool transfer_sealed_window(int32_t slot, int32_t pos, bool restore, std::string& err) {
     auto& w = dev_kv_.sealed_windows[slot];
@@ -16954,6 +16981,7 @@ class VellumHipEngine final : public VellumHipBackend {
     const size_t plane = size_t(rows) * stride * n_swa_visits_;
     const int32_t page = opts_.kv_page_tokens;
     if (!synchronize(err)) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
     if (!restore) {
       w = {};
       try { w.planes.resize(2 * plane); }
@@ -16988,7 +17016,9 @@ class VellumHipEngine final : public VellumHipBackend {
         row += count;
       }
     }
-    if (!restore) {
+    if (restore) {
+      std::atomic_thread_fence(std::memory_order_release);
+    } else {
       w.scope = kv_mgr_->slot_state(slot).scope_id;
       w.pos = pos;
     }

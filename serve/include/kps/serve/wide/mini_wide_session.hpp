@@ -578,11 +578,89 @@ struct WideCachePlacement {
 
 using WideNamespaceKey = std::array<uint8_t, 32>;
 
+// Compact deterministic prefix fingerprint for prefix-aware slot placement.
+// Hashes 64-byte chunks (up to 256 KiB) with FNV-1a plus an exact 64-byte head
+// so sequential unrelated short calls within a shared namespace never displace
+// an idle long-prefix conversation when another lane is available.
+struct WidePrefixFingerprint {
+    static constexpr std::size_t kChunkBytes = 64;
+    static constexpr std::size_t kMaxChunks = 4096;  // 256 KiB prefix window
+    static constexpr std::size_t kLongPrefixBytes = 4096;
+
+    std::size_t total_bytes{0};
+    std::vector<uint64_t> chunk_hashes;
+    std::string head;
+
+    [[nodiscard]] bool empty() const noexcept { return total_bytes == 0; }
+
+    static WidePrefixFingerprint from_parts(std::string_view part1, std::string_view part2 = {}) {
+        WidePrefixFingerprint fp{};
+        while (!part2.empty() && (part2.back() == ' ' || part2.back() == '\n' ||
+                                  part2.back() == '\r' || part2.back() == '\t')) {
+            part2.remove_suffix(1);
+        }
+        // Strip trailing ']' on JSON message arrays so Turn 1 `[...,{m1}]`
+        // shares a byte-exact prefix with Turn 2 `[...,{m1},{m2}]`.
+        if (!part2.empty() && part2.back() == ']') part2.remove_suffix(1);
+
+        std::string combined;
+        combined.reserve(part1.size() + (part1.empty() ? 0u : 1u) + part2.size());
+        if (!part1.empty()) {
+            combined.append(part1);
+            combined.push_back('\x1f');
+        }
+        combined.append(part2);
+        fp.total_bytes = combined.size();
+        fp.head = combined.substr(0, std::min(combined.size(), kChunkBytes));
+
+        const std::size_t full_chunks = std::min(combined.size() / kChunkBytes, kMaxChunks);
+        fp.chunk_hashes.reserve(full_chunks);
+        uint64_t h = 14695981039346656037ull;
+        for (std::size_t c = 0; c < full_chunks; ++c) {
+            const char* p = combined.data() + c * kChunkBytes;
+            for (std::size_t i = 0; i < kChunkBytes; ++i) {
+                h ^= static_cast<uint8_t>(p[i]);
+                h *= 1099511628211ull;
+            }
+            fp.chunk_hashes.push_back(h);
+        }
+        return fp;
+    }
+
+    static std::size_t shared_prefix_bytes(const WidePrefixFingerprint& a,
+                                           const WidePrefixFingerprint& b) noexcept {
+        if (a.empty() || b.empty()) return 0;
+        const std::size_t n_chunks = std::min(a.chunk_hashes.size(), b.chunk_hashes.size());
+        std::size_t matched_chunks = 0;
+        while (matched_chunks < n_chunks &&
+               a.chunk_hashes[matched_chunks] == b.chunk_hashes[matched_chunks]) {
+            ++matched_chunks;
+        }
+        if (matched_chunks > 0) return matched_chunks * kChunkBytes;
+        const std::size_t lim = std::min(a.head.size(), b.head.size());
+        std::size_t m = 0;
+        while (m < lim && a.head[m] == b.head[m]) ++m;
+        return m;
+    }
+
+    static bool is_warm_continuation(const WidePrefixFingerprint& parked,
+                                     const WidePrefixFingerprint& req) noexcept {
+        if (parked.empty() || req.empty()) return true;
+        const std::size_t shared = shared_prefix_bytes(parked, req);
+        const std::size_t min_bytes = std::min<std::size_t>(kChunkBytes, parked.total_bytes);
+        if (shared < min_bytes) return false;
+        const std::size_t effective_shared = std::min(parked.total_bytes, shared + (kChunkBytes - 1));
+        return effective_shared * 4u >= parked.total_bytes * 3u;
+    }
+};
+
 // Unified mutex-guarded lane admission and fenced idle-slot LRU namespace table.
 // Holding one lock for both active-lane reservation and LRU eviction prevents
 // TOCTOU races: an in-flight slot is NEVER evicted, a failed/refused admission
-// mutates zero state, and cold callers bind an idle physical lane with a fresh
-// ephemeral non-parked scope so they safely coexist with active scoped lanes.
+// mutates zero state, concurrent same-namespace callers fall back cleanly to an
+// idle lane as a cold non-publishing independent sibling (refusing with Result::full
+// only when all lanes are genuinely active), and prefix-aware placement protects
+// idle long-prefix conversations from unrelated short calls.
 class WideNamespaceLruAdmission {
 public:
     static constexpr unsigned max_lanes = 64;
@@ -594,6 +672,7 @@ public:
         unsigned legacy_principal{0};
         WideCachePlacement placement{};
         bool evicted{false};
+        bool cold_sibling{false};
     };
 
     struct SlotSnapshot {
@@ -601,6 +680,7 @@ public:
         uint64_t request_id{0};
         bool has_namespace{false};
         uint64_t scope{0};
+        std::size_t prefix_bytes{0};
     };
 
     WideNamespaceLruAdmission(unsigned capacity, unsigned limit)
@@ -609,56 +689,99 @@ public:
             throw std::invalid_argument("invalid wide admission lane capacity");
     }
 
-    Result admit_signed(const std::optional<WideNamespaceKey>& ns, uint64_t request_id, Lease& out) {
+    Result admit_signed(const std::optional<WideNamespaceKey>& ns, uint64_t request_id, Lease& out,
+                        const WidePrefixFingerprint& prefix = {}) {
         out = {};
         if (!request_id) return Result::full;
         std::lock_guard lock(mu_);
+
+        bool any_active_ns = false;
+        unsigned best_idle_warm = capacity_;
+        std::size_t best_warm_shared = 0;
+        uint64_t best_warm_lru = 0;
+
         if (ns) {
             for (unsigned i = 0; i < capacity_; ++i) {
-                if (slots_[i].ns && *slots_[i].ns == *ns) {
-                    if (slots_[i].active_request_id != 0) return Result::full;
-                    if (limit_ && issued_ == limit_) return Result::exhausted;
-                    slots_[i].active_request_id = request_id;
-                    slots_[i].last_used_seq = ++lru_clock_;
-                    ++active_;
-                    if (limit_) ++issued_;
-                    out.slot_index = i;
-                    out.placement = WideCachePlacement{i + 1u, slots_[i].scope, true};
-                    out.evicted = false;
-                    return Result::admitted;
+                if (!slots_[i].ns || *slots_[i].ns != *ns) continue;
+                if (slots_[i].active_request_id != 0) {
+                    any_active_ns = true;
+                    continue;
+                }
+                if (!WidePrefixFingerprint::is_warm_continuation(slots_[i].prefix, prefix)) {
+                    continue;
+                }
+                const std::size_t shared =
+                    prefix.empty() ? 1u : WidePrefixFingerprint::shared_prefix_bytes(slots_[i].prefix, prefix);
+                if (best_idle_warm == capacity_ || shared > best_warm_shared ||
+                    (shared == best_warm_shared && slots_[i].last_used_seq > best_warm_lru)) {
+                    best_idle_warm = i;
+                    best_warm_shared = shared;
+                    best_warm_lru = slots_[i].last_used_seq;
                 }
             }
+            if (best_idle_warm < capacity_) {
+                if (limit_ && issued_ == limit_) return Result::exhausted;
+                auto& s = slots_[best_idle_warm];
+                s.active_request_id = request_id;
+                s.last_used_seq = ++lru_clock_;
+                s.pending_prefix = prefix;
+                ++active_;
+                if (limit_) ++issued_;
+                out.slot_index = best_idle_warm;
+                out.placement = WideCachePlacement{best_idle_warm + 1u, s.scope, true};
+                out.evicted = false;
+                out.cold_sibling = false;
+                return Result::admitted;
+            }
         }
+
         if (active_ == capacity_) return Result::full;
         if (limit_ && issued_ == limit_) return Result::exhausted;
         if (next_scope_ == std::numeric_limits<uint64_t>::max()) return Result::exhausted;
 
+        // Prefix-aware 3-tier victim selection among idle lanes:
+        //   Tier 0: empty idle lane (!ns)
+        //   Tier 1: short-prefix idle lane (< kLongPrefixBytes), oldest LRU first
+        //   Tier 2: long-prefix idle lane (>= kLongPrefixBytes), oldest LRU first
         unsigned victim = capacity_;
+        unsigned victim_tier = 3;
         for (unsigned i = 0; i < capacity_; ++i) {
             if (slots_[i].active_request_id != 0) continue;
-            if (!slots_[i].ns) {
-                victim = i;
-                break;
+            unsigned tier = 0;
+            if (slots_[i].ns) {
+                tier = (slots_[i].prefix.total_bytes >= WidePrefixFingerprint::kLongPrefixBytes) ? 2u : 1u;
             }
-            if (victim == capacity_ || slots_[i].last_used_seq < slots_[victim].last_used_seq) {
+            if (victim == capacity_ || tier < victim_tier ||
+                (tier == victim_tier && slots_[i].last_used_seq < slots_[victim].last_used_seq)) {
                 victim = i;
+                victim_tier = tier;
+                if (tier == 0) break;
             }
         }
         if (victim == capacity_) return Result::full;
 
+        const bool is_cold_sibling = ns.has_value() && any_active_ns;
         const bool was_evicted = slots_[victim].ns.has_value();
         const uint64_t fresh_scope = ++next_scope_;
         slots_[victim].active_request_id = request_id;
-        if (ns) {
+        if (ns && !is_cold_sibling) {
             slots_[victim].ns = *ns;
             slots_[victim].scope = fresh_scope;
             slots_[victim].last_used_seq = ++lru_clock_;
+            slots_[victim].prefix = {};
+            slots_[victim].pending_prefix = prefix;
             out.placement = WideCachePlacement{victim + 1u, fresh_scope, true};
+            out.cold_sibling = false;
         } else {
+            // Unsigned cold caller OR concurrent signed same-namespace sibling:
+            // independent cold lane with fresh monotonic scope, non-publishing (park=false).
             slots_[victim].ns.reset();
             slots_[victim].scope = 0;
             slots_[victim].last_used_seq = 0;
+            slots_[victim].prefix = {};
+            slots_[victim].pending_prefix = {};
             out.placement = WideCachePlacement{victim + 1u, fresh_scope, false};
+            out.cold_sibling = is_cold_sibling;
         }
         ++active_;
         if (limit_) ++issued_;
@@ -691,6 +814,7 @@ public:
             ? WideCachePlacement{capacity_ > 1 ? principal : 1u, principal, true}
             : WideCachePlacement{0u, 0u, false};
         out.evicted = false;
+        out.cold_sibling = false;
         return Result::admitted;
     }
 
@@ -713,13 +837,21 @@ public:
         } else if (slot.ns) {
             if (succeeded && lease.placement.park) {
                 slot.last_used_seq = ++lru_clock_;
+                if (!slot.pending_prefix.empty()) {
+                    slot.prefix = std::move(slot.pending_prefix);
+                }
+                slot.pending_prefix = {};
             } else {
                 // Failed/cancelled request wiped GPU KV via Kind::done; drop
                 // resident metadata so this now-empty idle slot is chosen first.
                 slot.ns.reset();
                 slot.scope = 0;
                 slot.last_used_seq = 0;
+                slot.prefix = {};
+                slot.pending_prefix = {};
             }
+        } else {
+            slot.pending_prefix = {};
         }
         if (limit_ && succeeded) ++succeeded_;
         --active_;
@@ -731,7 +863,8 @@ public:
         std::vector<SlotSnapshot> rows;
         rows.reserve(capacity_);
         for (unsigned i = 0; i < capacity_; ++i) {
-            rows.push_back({i, slots_[i].active_request_id, slots_[i].ns.has_value(), slots_[i].scope});
+            rows.push_back({i, slots_[i].active_request_id, slots_[i].ns.has_value(),
+                            slots_[i].scope, slots_[i].prefix.total_bytes});
         }
         return rows;
     }
@@ -747,6 +880,8 @@ private:
         std::optional<WideNamespaceKey> ns;
         uint64_t scope{0};
         uint64_t last_used_seq{0};
+        WidePrefixFingerprint prefix{};
+        WidePrefixFingerprint pending_prefix{};
     };
 
     std::mutex mu_;
