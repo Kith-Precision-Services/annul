@@ -334,6 +334,7 @@ int main() {
   NemoChonkInitOptions opts{};
   opts.max_ctx = 128;
   opts.max_batch = 32;
+  opts.max_slots = 4;
   if (hsaco_env) opts.hsaco_path = hsaco_env;
   std::string err;
   if (!engine.init(opts, err)) {
@@ -424,7 +425,71 @@ int main() {
   assert(engine.elastic_kv_resident_bytes() > 0);
   engine.reset_state();
   assert(engine.elastic_kv_resident_bytes() == 0);
-  std::printf("[PASS] Elastic KV demand-backing & reclaim verified (0 -> active -> 0 bytes)!\n");
+  assert(engine.total_gdp_resident_bytes() == 0);
+  std::printf("[PASS] Elastic KV + lazy GDP demand-backing & reclaim verified (0 -> active -> 0 bytes)!\n");
 #endif
+
+  // 4. Multi-slot batched decode (mixed prompt lengths!) exact parity vs sequential single-slot decode
+  {
+    const std::vector<std::vector<int32_t>> slot_prompts = {
+        {3, 11},
+        {7, 29, 14, 5, 42},
+        {19, 8, 61, 22, 1, 37, 50, 12},
+        {9, 44, 18, 2, 55, 4, 17, 33, 6, 21, 13},
+    };
+    std::vector<std::vector<int32_t>> seq_ref(4);
+    for (int32_t s = 0; s < 4; ++s) {
+      engine.reset_slot(0);
+      engine.select_slot(0);
+      int32_t cur = 0;
+      if (!engine.prefill(slot_prompts[s], cur, nullptr, /*warm_mtp=*/false, err)) {
+        std::fprintf(stderr, "multi ref prefill failed: %s\n", err.c_str());
+        return 1;
+      }
+      seq_ref[s].push_back(cur);
+      for (int32_t step = 0; step < 5; ++step) {
+        std::vector<int32_t> am1;
+        const int32_t one[1] = {cur};
+        if (!engine.forward_trunk(one, 1, am1, nullptr, err)) {
+          std::fprintf(stderr, "multi ref step failed: %s\n", err.c_str());
+          return 1;
+        }
+        cur = am1[0];
+        seq_ref[s].push_back(cur);
+      }
+    }
+    std::vector<int32_t> sids = {0, 1, 2, 3};
+    std::vector<int32_t> cur_toks(4);
+    std::vector<std::vector<int32_t>> multi_out(4);
+    for (int32_t s = 0; s < 4; ++s) {
+      engine.reset_slot(s);
+      engine.select_slot(s);
+      if (!engine.prefill(slot_prompts[s], cur_toks[s], nullptr, /*warm_mtp=*/false, err)) {
+        std::fprintf(stderr, "multi prefill failed: %s\n", err.c_str());
+        return 1;
+      }
+      multi_out[s].push_back(cur_toks[s]);
+    }
+    for (int32_t step = 0; step < 5; ++step) {
+      std::vector<int32_t> am_b;
+      if (!engine.forward_decode_slots(sids, cur_toks, am_b, nullptr, err)) {
+        std::fprintf(stderr, "forward_decode_slots failed: %s\n", err.c_str());
+        return 1;
+      }
+      for (int32_t s = 0; s < 4; ++s) {
+        cur_toks[s] = am_b[s];
+        multi_out[s].push_back(cur_toks[s]);
+      }
+    }
+    for (int32_t s = 0; s < 4; ++s) assert(multi_out[s] == seq_ref[s]);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    assert(engine.total_kv_resident_bytes() > 0);
+    assert(engine.total_gdp_resident_bytes() > 0);
+    for (int32_t s = 0; s < 4; ++s) engine.reset_slot(s);
+    assert(engine.total_kv_resident_bytes() == 0);
+    assert(engine.total_gdp_resident_bytes() == 0);
+#endif
+    std::printf("[PASS] Multi-slot batched decode (4 mixed-length slots) exact parity & 0-byte reclaim!\n");
+  }
   return 0;
 }
