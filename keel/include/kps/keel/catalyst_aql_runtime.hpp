@@ -771,6 +771,29 @@ class KfdRuntime {
         bytes, alignment, KfdMemKind::CoherentData, true, true, out, err);
   }
 
+  // GPU-only bands borrow an address from an owning PROT_NONE reservation.
+  // No CPU mapping is installed, so freeing a band cannot punch a hole in it.
+  [[nodiscard]] bool reserve_gpu_range(size_t bytes, KfdBuffer& range, std::string& err) {
+    const size_t page = std::max<size_t>(ops_.page_size_fn(), 4096u);
+    if (!bytes || bytes % page || range.va || kfd_fd_ < 0) {
+      err = "Invalid GPU address reservation";
+      return false;
+    }
+    return reserve_address(bytes, 2ull << 20, page, range, err);
+  }
+
+  [[nodiscard]] bool back_gpu_range(const KfdBuffer& range, size_t offset, size_t bytes,
+                                    KfdBuffer& band, std::string& err) {
+    const size_t page = std::max<size_t>(ops_.page_size_fn(), 4096u);
+    if (!range.va_reserved || range.handle || !range.va || band.va || !bytes ||
+        offset % page || bytes % page || offset > range.size || bytes > range.size - offset) {
+      err = "Invalid GPU backing interval";
+      return false;
+    }
+    return alloc_buffer_with_flags(bytes, page, flags_for_kind(KfdMemKind::CoherentData),
+                                   false, false, true, band, err, range.va + offset);
+  }
+
   void free_buffer(KfdBuffer& buf) {
     if (!buf.va_reserved && buf.handle == 0 && !buf.cpu_mapped && !buf.gpu_mapped) {
       buf = {};
@@ -1080,7 +1103,8 @@ class KfdRuntime {
       bool map_cpu,
       bool map_gpu,
       KfdBuffer& out,
-      std::string& err) {
+      std::string& err,
+      uint64_t borrowed_va = 0) {
     out = {};
     if (bytes == 0) {
       err = "Cannot allocate zero-byte KFD buffer";
@@ -1098,7 +1122,23 @@ class KfdRuntime {
       }
     }
 
-    // Reserve VA range with PROT_NONE.
+    if (borrowed_va) {
+      out.va = borrowed_va;
+    } else if (!reserve_address(va_bytes, eff_align, page_sz, out, err)) {
+      return false;
+    }
+    out.size = aligned_bytes;
+    out.flags = flags;
+    out.is_aql_mirror = is_aql_mirror;
+    return map_reserved_buffer(out, va_bytes, map_cpu, map_gpu, err);
+  }
+
+  bool reserve_address(size_t va_bytes, size_t eff_align, size_t page_sz,
+                       KfdBuffer& out, std::string& err) {
+    if (va_bytes > SIZE_MAX - eff_align) {
+      err = "KFD VA reservation overflow";
+      return false;
+    }
     int err_no = 0;
     void* raw_map = ops_.mmap_fn(
         nullptr, va_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, err_no);
@@ -1135,20 +1175,29 @@ class KfdRuntime {
     }
 
     out.va = va;
-    out.size = aligned_bytes;
+    out.size = va_bytes;
     out.va_size = va_bytes;
-    out.flags = flags;
-    out.is_aql_mirror = is_aql_mirror;
     out.va_reserved = true;
 
     if (apertures_.gpuvm_limit > apertures_.gpuvm_base) {
       if (va < apertures_.gpuvm_base ||
-          va > apertures_.gpuvm_limit - va_bytes) {
+          va_bytes > apertures_.gpuvm_limit || va > apertures_.gpuvm_limit - va_bytes) {
         err = "Reserved VA falls outside KFD GPUVM aperture";
         free_buffer(out);
         return false;
       }
     }
+
+    return true;
+  }
+
+  bool map_reserved_buffer(KfdBuffer& out, size_t va_bytes, bool map_cpu, bool map_gpu,
+                           std::string& err) {
+    const auto va = out.va;
+    const auto aligned_bytes = out.size;
+    const auto flags = out.flags;
+    const bool is_aql_mirror = out.is_aql_mirror;
+    int err_no = 0;
 
     kfd::KfdAllocMemoryOfGpuArgs alloc_args{};
     alloc_args.va_addr = va;

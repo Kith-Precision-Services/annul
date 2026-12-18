@@ -17,6 +17,7 @@
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
 #include "kps/keel/catalyst_aql_runtime.hpp"
+#include "kps/keel/catalyst_kv_bands.hpp"
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -45,6 +46,7 @@ struct NemoChonkInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
+  bool elastic_kv = true;
   std::string hsaco_path;
 };
 
@@ -66,6 +68,27 @@ class NemoChonkAqlEngine {
   [[nodiscard]] const NemoChonkArchConfig& arch() const noexcept { return arch_; }
   [[nodiscard]] int32_t pos() const noexcept { return cur_pos_; }
   [[nodiscard]] bool has_mtp() const noexcept { return arch_.n_mtp_blocks > 0; }
+  [[nodiscard]] bool elastic_kv_enabled() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return elastic_kv_active_;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] size_t elastic_kv_resident_bytes() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return dsa_kv_bands_.resident_bytes() + dsa_idx_bands_.resident_bytes() + idx_scores_buf_.size;
+#else
+    return 0;
+#endif
+  }
+  [[nodiscard]] size_t elastic_kv_reserved_bytes() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return dsa_kv_bands_.reserved_bytes() + dsa_idx_bands_.reserved_bytes();
+#else
+    return 0;
+#endif
+  }
 
   bool init(const NemoChonkInitOptions& opts, std::string& err) {
     (void)err;
@@ -133,9 +156,18 @@ class NemoChonkAqlEngine {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (gdp_ssm_buf_.cpu_ptr) std::memset(gdp_ssm_buf_.cpu_ptr, 0, gdp_ssm_buf_.size);
     if (gdp_conv_buf_.cpu_ptr) std::memset(gdp_conv_buf_.cpu_ptr, 0, gdp_conv_buf_.size);
-    if (dsa_k_buf_.cpu_ptr) std::memset(dsa_k_buf_.cpu_ptr, 0, dsa_k_buf_.size);
-    if (dsa_v_buf_.cpu_ptr) std::memset(dsa_v_buf_.cpu_ptr, 0, dsa_v_buf_.size);
-    if (dsa_idx_k_buf_.cpu_ptr) std::memset(dsa_idx_k_buf_.cpu_ptr, 0, dsa_idx_k_buf_.size);
+    if (elastic_kv_active_) {
+      while (dsa_backed_pages_ > 0) {
+        --dsa_backed_pages_;
+        dsa_idx_bands_.release(dsa_backed_pages_);
+        dsa_kv_bands_.release(dsa_backed_pages_);
+      }
+    } else {
+      if (dsa_k_buf_.cpu_ptr) std::memset(dsa_k_buf_.cpu_ptr, 0, dsa_k_buf_.size);
+      if (dsa_v_buf_.cpu_ptr) std::memset(dsa_v_buf_.cpu_ptr, 0, dsa_v_buf_.size);
+      if (dsa_idx_k_buf_.cpu_ptr) std::memset(dsa_idx_k_buf_.cpu_ptr, 0, dsa_idx_k_buf_.size);
+    }
+    if (kfd_) kfd_->free_buffer(idx_scores_buf_);
 #else
     for (auto& v : host_gdp_ssm_) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : host_gdp_conv_) std::fill(v.begin(), v.end(), 0.0f);
@@ -154,9 +186,15 @@ class NemoChonkAqlEngine {
       kfd_->free_buffer(gdp_conv_buf_);
       kfd_->free_buffer(gdp_ssm_trace_buf_);
       kfd_->free_buffer(gdp_conv_trace_buf_);
+      dsa_idx_bands_.shutdown();
+      dsa_kv_bands_.shutdown();
+      dsa_backed_pages_ = 0;
+      dsa_kv_pages_ = 0;
+      elastic_kv_active_ = false;
       kfd_->free_buffer(dsa_k_buf_);
       kfd_->free_buffer(dsa_v_buf_);
       kfd_->free_buffer(dsa_idx_k_buf_);
+      kfd_->free_buffer(idx_scores_buf_);
       kfd_->free_buffer(scratch_buf_);
       kfd_->free_buffer(logits_buf_);
       kfd_->free_buffer(kernarg_buf_);
@@ -968,13 +1006,44 @@ class NemoChonkAqlEngine {
     }
 
     if (n_dsa_layers_ > 0) {
-      dsa_kv_layer_bytes_ = static_cast<size_t>(opts_.max_ctx) * arch_.head_dim * sizeof(uint16_t);
-      dsa_idx_layer_bytes_ = static_cast<size_t>(opts_.max_ctx) * arch_.dsa_head_dim * sizeof(uint16_t);
-      const size_t kv_total = static_cast<size_t>(n_dsa_layers_) * dsa_kv_layer_bytes_;
-      const size_t idx_total = static_cast<size_t>(n_dsa_layers_) * dsa_idx_layer_bytes_;
-      if (!kfd_->alloc_coherent_uma(kv_total, 2ull << 20, dsa_k_buf_, err)) return false;
-      if (!kfd_->alloc_coherent_uma(kv_total, 2ull << 20, dsa_v_buf_, err)) return false;
-      if (!kfd_->alloc_coherent_uma(idx_total, 2ull << 20, dsa_idx_k_buf_, err)) return false;
+      const size_t kv_row_bytes = static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
+      const size_t idx_row_bytes = static_cast<size_t>(arch_.dsa_head_dim) * sizeof(uint16_t);
+      if (opts_.elastic_kv) {
+        size_t page_toks = 1;
+        while ((page_toks * kv_row_bytes) % 4096u != 0u ||
+               (page_toks * idx_row_bytes) % 4096u != 0u) {
+          ++page_toks;
+        }
+        kv_page_tokens_ = page_toks;
+        const size_t kv_page_bytes = kv_page_tokens_ * kv_row_bytes;
+        const size_t idx_page_bytes = kv_page_tokens_ * idx_row_bytes;
+        dsa_kv_pages_ = (static_cast<size_t>(opts_.max_ctx) + kv_page_tokens_ - 1u) / kv_page_tokens_;
+        dsa_kv_layer_bytes_ = dsa_kv_pages_ * kv_page_bytes;
+        dsa_idx_layer_bytes_ = dsa_kv_pages_ * idx_page_bytes;
+        const size_t band_pages = std::max<size_t>(1u, 4096u / kv_page_tokens_);
+        if (!dsa_kv_bands_.init(*kfd_, dsa_k_buf_, dsa_v_buf_, static_cast<size_t>(n_dsa_layers_),
+                                dsa_kv_pages_, kv_page_bytes, err, band_pages)) {
+          return false;
+        }
+        if (!dsa_idx_bands_.init(*kfd_, dsa_idx_k_buf_, static_cast<size_t>(n_dsa_layers_),
+                                 dsa_kv_pages_, idx_page_bytes, err, band_pages)) {
+          dsa_kv_bands_.shutdown();
+          kfd_->free_buffer(dsa_k_buf_);
+          kfd_->free_buffer(dsa_v_buf_);
+          return false;
+        }
+        dsa_backed_pages_ = 0;
+        elastic_kv_active_ = true;
+      } else {
+        dsa_kv_layer_bytes_ = static_cast<size_t>(opts_.max_ctx) * kv_row_bytes;
+        dsa_idx_layer_bytes_ = static_cast<size_t>(opts_.max_ctx) * idx_row_bytes;
+        const size_t kv_total = static_cast<size_t>(n_dsa_layers_) * dsa_kv_layer_bytes_;
+        const size_t idx_total = static_cast<size_t>(n_dsa_layers_) * dsa_idx_layer_bytes_;
+        if (!kfd_->alloc_coherent_uma(kv_total, 2ull << 20, dsa_k_buf_, err)) return false;
+        if (!kfd_->alloc_coherent_uma(kv_total, 2ull << 20, dsa_v_buf_, err)) return false;
+        if (!kfd_->alloc_coherent_uma(idx_total, 2ull << 20, dsa_idx_k_buf_, err)) return false;
+        elastic_kv_active_ = false;
+      }
     }
 
     // Scratch buffers sized for max_batch
@@ -1023,12 +1092,11 @@ class NemoChonkAqlEngine {
     carve(M * static_cast<size_t>(arch_.top_k) * sizeof(int32_t), sc_.moe_gslot_off);
     carve(M * static_cast<size_t>(arch_.top_k) * sizeof(float), sc_.moe_gw_off);
 
-    // DSA indexer scratch
+    // DSA indexer scratch (idx_scores_buf_ is lazily allocated only when pos0 + M > dsa_topk)
     carve(M * D * sizeof(float), sc_.idx_qnorm_off);
     carve(M * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float), sc_.idx_q_off);
     carve(M * static_cast<size_t>(arch_.dsa_head_dim) * sizeof(float), sc_.idx_k_off);
     carve(M * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float), sc_.idx_w_off);
-    carve(M * static_cast<size_t>(opts_.max_ctx) * sizeof(float), sc_.idx_scores_off);
     carve(M * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t), sc_.idx_topk_off);
 
     // Last hidden state (for MTP) + MTP scratch + argmax IDs
@@ -1095,6 +1163,33 @@ class NemoChonkAqlEngine {
     return kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err);
   }
 
+  bool ensure_dsa_kv_backed(int32_t needed_tokens, std::string& err) {
+    if (!elastic_kv_active_ || n_dsa_layers_ <= 0 || needed_tokens <= 0) return true;
+    const size_t need_pages =
+        (static_cast<size_t>(needed_tokens) + kv_page_tokens_ - 1u) / kv_page_tokens_;
+    if (need_pages > dsa_kv_pages_) {
+      err = "NemoChonk elastic KV page outside reservation";
+      return false;
+    }
+    while (dsa_backed_pages_ < need_pages) {
+      const size_t p = dsa_backed_pages_;
+      if (!dsa_kv_bands_.acquire(p, err)) return false;
+      if (!dsa_idx_bands_.acquire(p, err)) {
+        dsa_kv_bands_.release(p);
+        return false;
+      }
+      ++dsa_backed_pages_;
+    }
+    return true;
+  }
+
+  bool ensure_idx_scores_backed(size_t need_bytes, std::string& err) {
+    if (need_bytes <= idx_scores_buf_.size && idx_scores_buf_.cpu_ptr) return true;
+    kfd_->free_buffer(idx_scores_buf_);
+    const size_t alloc_bytes = align_up(std::max<size_t>(4096u, need_bytes), 4096u);
+    return kfd_->alloc_coherent_uma(alloc_bytes, 2ull << 20, idx_scores_buf_, err);
+  }
+
   bool forward_trunk_chunk(
       std::span<const int32_t> tokens,
       int32_t n_logit_rows,
@@ -1106,6 +1201,13 @@ class NemoChonkAqlEngine {
     const int32_t D = arch_.dim;
     const int32_t S = arch_.num_residuals;
     const int32_t pos0 = cur_pos_;
+
+    if (!ensure_dsa_kv_backed(pos0 + M, err)) return false;
+    if (pos0 + M > arch_.dsa_topk) {
+      const size_t need_scores =
+          static_cast<size_t>(M) * static_cast<size_t>(pos0 + M) * sizeof(float);
+      if (!ensure_idx_scores_backed(need_scores, err)) return false;
+    }
 
     std::memcpy(scratch_buf_.cpu_bytes() + sc_.tok_off, tokens.data(),
                 static_cast<size_t>(M) * sizeof(int32_t));
@@ -1752,7 +1854,7 @@ class NemoChonkAqlEngine {
                         return kp.push_ptr(sc_va(sc_.idx_q_off), err) &&
                                kp.push_ptr(sc_va(sc_.idx_w_off), err) &&
                                kp.push_ptr(idx_k_cache_va, err) &&
-                               kp.push_ptr(sc_va(sc_.idx_scores_off), err) &&
+                               kp.push_ptr(idx_scores_buf_.va, err) &&
                                kp.push<int32_t>(M, err) && kp.push<int32_t>(pos0, err) &&
                                kp.push<int32_t>(kv_stride, err) && kp.push<float>(w_scale, err);
                       })) {
@@ -1760,7 +1862,7 @@ class NemoChonkAqlEngine {
             }
             if (!flush_burst()) return false;
             // Fast CPU nth_element top-2048 selection on coherent UMA scores
-            const float* sc_ptr = reinterpret_cast<const float*>(scratch_buf_.cpu_bytes() + sc_.idx_scores_off);
+            const float* sc_ptr = reinterpret_cast<const float*>(idx_scores_buf_.cpu_bytes());
             int32_t* tk_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.idx_topk_off);
             std::vector<int32_t> order(static_cast<size_t>(kv_stride));
             for (int32_t m = 0; m < M; ++m) {
@@ -2243,6 +2345,7 @@ class NemoChonkAqlEngine {
   bool forward_mtp_one_impl(
       int32_t tok_id, int32_t m_pos, bool from_trunk_h, const float* ext_h,
       bool compute_logits, int32_t& out_tok, std::string& err) {
+    if (!ensure_dsa_kv_backed(m_pos + 1, err)) return false;
     const auto& db = dev_blocks_[static_cast<size_t>(arch_.n_blocks)];
     const int32_t D = arch_.dim;
     const int32_t L = arch_.moe_latent_dim;
@@ -2577,7 +2680,7 @@ class NemoChonkAqlEngine {
     size_t lat_in_off = 0, moe_act_off = 0, moe_lat_part_off = 0, lat_out_off = 0;
     size_t moe_goff_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
     size_t idx_qnorm_off = 0, idx_q_off = 0, idx_k_off = 0, idx_w_off = 0;
-    size_t idx_scores_off = 0, idx_topk_off = 0;
+    size_t idx_topk_off = 0;
     size_t trunk_last_h_off = 0, mtp_last_h_off = 0, mtp_cat_off = 0, mtp_res_off = 0;
     size_t argmax_off = 0;
   };
@@ -2603,6 +2706,13 @@ class NemoChonkAqlEngine {
   catalyst::KfdBuffer gdp_ssm_buf_{}, gdp_conv_buf_{};
   catalyst::KfdBuffer gdp_ssm_trace_buf_{}, gdp_conv_trace_buf_{};
   catalyst::KfdBuffer dsa_k_buf_{}, dsa_v_buf_{}, dsa_idx_k_buf_{};
+  catalyst::KfdBuffer idx_scores_buf_{};
+  catalyst::KvBands dsa_kv_bands_{};
+  catalyst::KvBands dsa_idx_bands_{};
+  bool elastic_kv_active_ = false;
+  size_t kv_page_tokens_ = 16;
+  size_t dsa_kv_pages_ = 0;
+  size_t dsa_backed_pages_ = 0;
   catalyst::KfdBuffer scratch_buf_{}, logits_buf_{}, kernarg_buf_{};
   ScratchOffsets sc_{};
   size_t gdp_ssm_layer_bytes_ = 0, gdp_conv_layer_bytes_ = 0;

@@ -7,6 +7,7 @@
 
 #include "kps/keel/catalyst_aql_elf.hpp"
 #include "kps/keel/catalyst_aql_runtime.hpp"
+#include "kps/keel/catalyst_kv_bands.hpp"
 #include "kps/keel/catalyst_gov.hpp"
 #include "kps/keel/catalyst_kfd_uapi.hpp"
 
@@ -355,6 +356,8 @@ struct MockKfdState {
 
   std::mutex mu;
   bool reject_ext_coherent = false;
+  int fail_alloc_after = -1;
+  std::align_val_t reservation_alignment{4096};
   bool require_2page_doorbell = false;
   bool force_wait_timeout = false;
   bool force_wait_fail_mem = false;
@@ -433,7 +436,7 @@ struct MockKfdState {
       std::lock_guard<std::mutex> lk(mu);
       err_no = 0;
       if (fd == -1 && (flags & MAP_ANONYMOUS) != 0 && prot == PROT_NONE) {
-        void* p = ::operator new(len, std::align_val_t{4096}, std::nothrow);
+        void* p = ::operator new(len, reservation_alignment, std::nothrow);
         if (!p) {
           err_no = ENOMEM;
           return MAP_FAILED;
@@ -483,7 +486,7 @@ struct MockKfdState {
       auto it = va_reservations.find(va);
       if (it != va_reservations.end()) {
         if (len == it->second) {
-          ::operator delete(addr, std::align_val_t{4096});
+          ::operator delete(addr, reservation_alignment);
           va_reservations.erase(it);
           lifecycle_ops.push_back("munmap");
           return 0;
@@ -496,7 +499,7 @@ struct MockKfdState {
           return 0;
         }
         if (va == vit->first + len && len * 2u == vit->second) {
-          ::operator delete(reinterpret_cast<void*>(vit->first), std::align_val_t{4096});
+          ::operator delete(reinterpret_cast<void*>(vit->first), reservation_alignment);
           va_reservations.erase(vit);
           lifecycle_ops.push_back("munmap_aql_pair");
           return 0;
@@ -557,6 +560,11 @@ struct MockKfdState {
         return 0;
       }
       if (req == kfd::kIocAllocMemoryOfGpu) {
+        if (fail_alloc_after == 0) {
+          err_no = ENOMEM;
+          return -1;
+        }
+        if (fail_alloc_after > 0) --fail_alloc_after;
         auto* a = static_cast<kfd::KfdAllocMemoryOfGpuArgs*>(arg);
         if (reject_ext_coherent &&
             (a->flags & kfd::kAllocMemFlagExtCoherent) != 0u) {
@@ -819,6 +827,56 @@ void test_synthetic_hsaco_elf_msgpack_and_kernarg_packing() {
   bad_elf[18] = 0x3Eu;  // change e_machine away from EM_AMDGPU
   ParsedHsaco bad_out{};
   assert(!parse_hsaco_bytes(bad_elf, bad_out, err));
+}
+
+void test_banded_kv() {
+  MockKfdState mock;
+  // The heap-backed mock cannot munmap arbitrary padding slices.
+  mock.reservation_alignment = std::align_val_t{2u << 20};
+  KfdRuntimeConfig cfg{};
+  cfg.queue_ring_packets = 64;
+  KfdRuntime rt(cfg, mock.make_ops());
+  std::string err;
+  assert(rt.init(err));
+  const size_t base = mock.bos.size();
+  KfdBuffer k{}, v{}, idx{}, bad{};
+  KvBands pool, idx_pool;
+  constexpr size_t page = 4096, width = KvBands::pages_per_band;
+  assert(pool.init(rt, k, v, 2, width + 1, page, err));
+  assert(idx_pool.init(rt, idx, 2, width + 1, page, err, 256));
+  assert(mock.bos.size() == base && pool.resident_bytes() == 0 && idx_pool.resident_bytes() == 0);
+  assert(pool.reserved_bytes() == 4 * (width + 1) * page);
+  assert(idx_pool.reserved_bytes() == 2 * (width + 1) * page);
+  assert(!rt.back_gpu_range(k, 1, page, bad, err));
+  assert(!rt.back_gpu_range(k, k.size, page, bad, err));
+  assert(!pool.acquire(width + 1, err));
+  const auto kva = k.va, vva = v.va, iva = idx.va;
+  assert(pool.acquire(0, err) && pool.acquire(width - 1, err));
+  assert(mock.bos.size() == base + 4 && pool.resident_bytes() == 4 * width * page);
+  assert(idx_pool.acquire(0, err));
+  assert(mock.bos.size() == base + 6 && idx_pool.resident_bytes() == 2 * 256 * page);
+  mock.fail_alloc_after = 2;
+  assert(!pool.acquire(width, err));
+  assert(mock.bos.size() == base + 6 && pool.resident_bytes() == 4 * width * page);
+  mock.fail_alloc_after = -1;
+  assert(pool.acquire(width, err));
+  assert(pool.resident_bytes() == 4 * (width + 1) * page);
+  pool.release(0);
+  assert(mock.bos.size() == base + 10);
+  pool.release(width - 1);
+  assert(pool.resident_bytes() == 4 * page);
+  idx_pool.release(0);
+  assert(idx_pool.resident_bytes() == 0);
+  assert(pool.acquire(0, err));
+  assert(k.va == kva && v.va == vva && idx.va == iva);
+  idx_pool.shutdown();
+  pool.shutdown();
+  assert(mock.bos.size() == base && pool.resident_bytes() == 0 && idx_pool.resident_bytes() == 0);
+  rt.free_buffer(idx);
+  rt.free_buffer(k);
+  rt.free_buffer(v);
+  rt.shutdown();
+  assert(mock.bos.empty() && mock.va_reservations.empty());
 }
 
 void test_mock_kfd_init_aql_mirror_cwsr_and_ext_coherent_fallback() {
@@ -1366,6 +1424,7 @@ int main() {
   test_uapi_and_aql_abi_layouts();
   test_synthetic_hsaco_elf_msgpack_and_kernarg_packing();
   test_mock_kfd_init_aql_mirror_cwsr_and_ext_coherent_fallback();
+  test_banded_kv();
   test_ring_wraparound_backpressure_fence_scopes_and_prebaked_burst();
   test_bounded_wait_timeout_and_gpu_fault_propagation();
   test_reinit_acquire_vm_ebusy_retry_and_two_step_apertures();

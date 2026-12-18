@@ -31,6 +31,8 @@ This document records verified end-to-end bare-metal silicon measurements of **A
   - Pre-bakes the entire `M=1..4` trunk and MTP AQL packet sequences with in-place `pos0` kernarg patching and per-token GDP state trace snapshots for zero-replay speculative rollback.
 - **Unified FP16 `WMMA` MQA-256 FlashAttention (`k_nc_mqa256_prefill_wmma`)**:
   - 16× KV reuse across all 16 query heads, unified across all `M >= 1` for 100% bit-exact greedy parity (`mtp=0 == mtp=3`) at every sequence position.
+- **Truly Elastic Demand-Backed Catalyst-AQL KV Bands (`catalyst::KvBands`, on by default)**:
+  - Reserves stable `PROT_NONE` GPU VM intervals up front (`reserve_gpu_range`) with **0 bytes** of physical memory allocated at idle, backs `4,096`-token bands on demand (`back_gpu_range`, `45 MiB` across all DSA layers per 4K band) without ever moving shader VAs or invalidating pre-baked AQL rings, lazily allocates sparse-indexer score scratch only when `seq_len > 2048`, and reclaims 100% back to **0.0 MiB** on `reset_state()` / between HTTP requests.
 - **Zero-ROCm Host Binary**:
   - `ldd annul_nemochonk_serve` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`, and `libc` — zero ROCm, HIP, HSA, or Vulkan runtime libraries.
 
@@ -48,6 +50,7 @@ This document records verified end-to-end bare-metal silicon measurements of **A
 | **`tg 64` MTP-2 (`mtp=2`)** | — | — | **`35.79 – 36.42`** (`47%` acc) | — |
 | **Coding (`mtp=3`)** | — | `41.07` | **`41.04 – 49.14`** (`54–73%` acc) | **`+20%` on multi-line code** |
 | **Greedy Parity** | ref | Exact (`mtp=0 == mtp=3`) | **Exact (`max_diff = 1.01e-06`, `64/64` & `24/24` identical)** | Verified |
+| **Elastic KV (`--ctx 131072`)** | Eager | Eager | **`0.0 MiB` idle → `45.0 MiB` (`≤4K`) → `0.0 MiB` reset** (`1,696 MiB` saved vs eager; bit-exact at `pp2560`: `910.6 tok/s`) | **−97.3% idle/active KV** |
 
 ---
 
