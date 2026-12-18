@@ -434,6 +434,8 @@ int main(int argc, char** argv) {
     const int32_t need = 1024 + opts.prefill_chunk;
     while (ring < need && ring < 32768) ring <<= 1;
     init_opts.swa_ring_tokens = ring;
+  } else {
+    init_opts.swa_ring_tokens = 0;
   }
 
   if (!backend->init(init_opts, err)) {

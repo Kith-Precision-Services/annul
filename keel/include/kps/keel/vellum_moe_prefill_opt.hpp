@@ -295,10 +295,22 @@ __device__ __forceinline__ void dev_w13_128x64_wmma_step(
     int32_t lane,
     f32_vec8_t acc_g[4],
     f32_vec8_t acc_u[4]) noexcept {
-#if defined(__gfx1151__)
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+#if ANNUL_HAS_WMMA_IU4_W32
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
   if (wm >= cnt) return;
+#if defined(__CUDACC__)
+  const int32_t gid = lane >> 2;
+  const int32_t t4 = (lane & 3) << 1;
+  const float swg0 = sSwg[wn + t4];
+  const float swg1 = sSwg[wn + t4 + 1];
+  const float swg2 = sSwg[wn + t4 + 8];
+  const float swg3 = sSwg[wn + t4 + 9];
+  const float swu0 = sSwu[wn + t4];
+  const float swu1 = sSwu[wn + t4 + 1];
+  const float swu2 = sSwu[wn + t4 + 8];
+  const float swu3 = sSwu[wn + t4 + 9];
+#else
   const int32_t row16 = lane & 15;
   const int32_t col16 = lane & 15;
   const int32_t half = lane >> 4;
@@ -306,35 +318,44 @@ __device__ __forceinline__ void dev_w13_128x64_wmma_step(
   const float swg = sSwg[wn + col16];
   const float swu = sSwu[wn + col16];
   const int32_t rb = wn + row16;
+#endif
 
   auto do_im = [&](int32_t im, f32_vec8_t& cg, f32_vec8_t& cu) __attribute__((always_inline)) {
     if (wm + im * 16 >= cnt) return;
     i32_vec8_t tg = {}, tu = {};
+#if !defined(__CUDACC__)
     const int32_t ra = wm + im * 16 + row16;
+#endif
 #pragma unroll 1
     for (int32_t q = 0; q < 4; ++q) {
+#if defined(__CUDACC__)
+      uint32_t a0, a1, bgl, bgh, bul, buh;
+      ld_ampere_i4_a_swiz4(sX, wm + im * 16, q, lane, a0, a1);
+      ld_ampere_i4_b_swiz4(sWg, wn, q, lane, bgl, bgh);
+      ld_ampere_i4_b_swiz4(sWu, wn, q, lane, bul, buh);
+      ampere_mma_s4_16x16x32_acc(a0, a1, bgl, bgh, tg);
+      ampere_mma_s4_16x16x32_acc(a0, a1, bul, buh, tu);
+#else
       const int32_t sq = q ^ sw_r;
       const uint4 aq = sX[ra][sq];
-      const uint4 bg = sWg[rb][sq];
-      const uint4 bu = sWu[rb][sq];
-      const i32_vec2_t fa0 = {static_cast<int32_t>(aq.x), static_cast<int32_t>(aq.y)};
-      const i32_vec2_t fg0 = {static_cast<int32_t>(bg.x), static_cast<int32_t>(bg.y)};
-      const i32_vec2_t fu0 = {static_cast<int32_t>(bu.x), static_cast<int32_t>(bu.y)};
-      tg = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fg0, tg, false);
-      tu = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fu0, tu, false);
-      const i32_vec2_t fa1 = {static_cast<int32_t>(aq.z), static_cast<int32_t>(aq.w)};
-      const i32_vec2_t fg1 = {static_cast<int32_t>(bg.z), static_cast<int32_t>(bg.w)};
-      const i32_vec2_t fu1 = {static_cast<int32_t>(bu.z), static_cast<int32_t>(bu.w)};
-      tg = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fg1, tg, false);
-      tu = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fu1, tu, false);
+      kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sWg[rb][sq], tg);
+      kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sWu[rb][sq], tu);
       __builtin_amdgcn_sched_barrier(0);
+#endif
     }
+#if defined(__CUDACC__)
+    const float sx_lo = sSx[wm + im * 16 + gid];
+    const float sx_hi = sSx[wm + im * 16 + gid + 8];
+    ampere_i4_scale_acc(tg, sx_lo, sx_hi, swg0, swg1, swg2, swg3, cg);
+    ampere_i4_scale_acc(tu, sx_lo, sx_hi, swu0, swu1, swu2, swu3, cu);
+#else
 #pragma unroll
     for (int32_t i = 0; i < 8; ++i) {
       const float sx = sSx[wm + im * 16 + i * 2 + half];
       cg[i] = fmaf(sx * swg, static_cast<float>(tg[i]), cg[i]);
       cu[i] = fmaf(sx * swu, static_cast<float>(tu[i]), cu[i]);
     }
+#endif
   };
   do_im(0, acc_g[0], acc_u[0]);
   do_im(1, acc_g[1], acc_u[1]);
@@ -358,83 +379,112 @@ __device__ __forceinline__ void dev_w2_128x64_wmma_step(
     int32_t wn,
     int32_t lane,
     f32_vec8_t acc[4]) noexcept {
-#if defined(__gfx1151__)
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+#if ANNUL_HAS_WMMA_IU4_W32
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
   if (wm >= cnt) return;
+#if defined(__CUDACC__)
+  const int32_t gid = lane >> 2;
+  const int32_t t4 = (lane & 3) << 1;
+  const float sw0 = sSw[wn + t4];
+  const float sw1 = sSw[wn + t4 + 1];
+  const float sw2 = sSw[wn + t4 + 8];
+  const float sw3 = sSw[wn + t4 + 9];
+#else
   const int32_t row16 = lane & 15;
   const int32_t col16 = lane & 15;
   const int32_t half = lane >> 4;
   const int32_t sw_r = row16 & 3;
   const float sw = sSw[wn + col16];
   const int32_t rb = wn + row16;
+#endif
 
   auto do_im = [&](int32_t im, f32_vec8_t& c) __attribute__((always_inline)) {
     if (wm + im * 16 >= cnt) return;
+#if !defined(__CUDACC__)
     const int32_t ra = wm + im * 16 + row16;
+#endif
     if constexpr (kBlk64) {
       {
         i32_vec8_t t0 = {};
 #pragma unroll 1
         for (int32_t q = 0; q < 2; ++q) {
+#if defined(__CUDACC__)
+          uint32_t a0, a1, bl, bh;
+          ld_ampere_i4_a_swiz4(sX, wm + im * 16, q, lane, a0, a1);
+          ld_ampere_i4_b_swiz4(sW, wn, q, lane, bl, bh);
+          ampere_mma_s4_16x16x32_acc(a0, a1, bl, bh, t0);
+#else
           const int32_t sq = q ^ sw_r;
-          const uint4 aq = sX[ra][sq];
-          const uint4 bq = sW[rb][sq];
-          const i32_vec2_t fa0 = {static_cast<int32_t>(aq.x), static_cast<int32_t>(aq.y)};
-          const i32_vec2_t fb0 = {static_cast<int32_t>(bq.x), static_cast<int32_t>(bq.y)};
-          t0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fb0, t0, false);
-          const i32_vec2_t fa1 = {static_cast<int32_t>(aq.z), static_cast<int32_t>(aq.w)};
-          const i32_vec2_t fb1 = {static_cast<int32_t>(bq.z), static_cast<int32_t>(bq.w)};
-          t0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fb1, t0, false);
+          kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, sX[ra][sq], true, sW[rb][sq], t0);
           __builtin_amdgcn_sched_barrier(0);
+#endif
         }
+#if defined(__CUDACC__)
+        const float sx0_lo = sSx2[wm + im * 16 + gid].x;
+        const float sx0_hi = sSx2[wm + im * 16 + gid + 8].x;
+        ampere_i4_scale_acc(t0, sx0_lo, sx0_hi, sw0, sw1, sw2, sw3, c);
+#else
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
           const float sx0 = sSx2[wm + im * 16 + i * 2 + half].x;
           c[i] = fmaf(sx0 * sw, static_cast<float>(t0[i]), c[i]);
         }
+#endif
       }
       {
         i32_vec8_t t1 = {};
 #pragma unroll 1
         for (int32_t q = 2; q < 4; ++q) {
+#if defined(__CUDACC__)
+          uint32_t a0, a1, bl, bh;
+          ld_ampere_i4_a_swiz4(sX, wm + im * 16, q, lane, a0, a1);
+          ld_ampere_i4_b_swiz4(sW, wn, q, lane, bl, bh);
+          ampere_mma_s4_16x16x32_acc(a0, a1, bl, bh, t1);
+#else
           const int32_t sq = q ^ sw_r;
-          const uint4 aq = sX[ra][sq];
-          const uint4 bq = sW[rb][sq];
-          const i32_vec2_t fa0 = {static_cast<int32_t>(aq.x), static_cast<int32_t>(aq.y)};
-          const i32_vec2_t fb0 = {static_cast<int32_t>(bq.x), static_cast<int32_t>(bq.y)};
-          t1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fb0, t1, false);
-          const i32_vec2_t fa1 = {static_cast<int32_t>(aq.z), static_cast<int32_t>(aq.w)};
-          const i32_vec2_t fb1 = {static_cast<int32_t>(bq.z), static_cast<int32_t>(bq.w)};
-          t1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fb1, t1, false);
+          kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, sX[ra][sq], true, sW[rb][sq], t1);
           __builtin_amdgcn_sched_barrier(0);
+#endif
         }
+#if defined(__CUDACC__)
+        const float sx1_lo = sSx2[wm + im * 16 + gid].y;
+        const float sx1_hi = sSx2[wm + im * 16 + gid + 8].y;
+        ampere_i4_scale_acc(t1, sx1_lo, sx1_hi, sw0, sw1, sw2, sw3, c);
+#else
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
           const float sx1 = sSx2[wm + im * 16 + i * 2 + half].y;
           c[i] = fmaf(sx1 * sw, static_cast<float>(t1[i]), c[i]);
         }
+#endif
       }
     } else {
       i32_vec8_t t0 = {};
 #pragma unroll 1
       for (int32_t q = 0; q < 4; ++q) {
+#if defined(__CUDACC__)
+        uint32_t a0, a1, bl, bh;
+        ld_ampere_i4_a_swiz4(sX, wm + im * 16, q, lane, a0, a1);
+        ld_ampere_i4_b_swiz4(sW, wn, q, lane, bl, bh);
+        ampere_mma_s4_16x16x32_acc(a0, a1, bl, bh, t0);
+#else
         const int32_t sq = q ^ sw_r;
-        const uint4 aq = sX[ra][sq];
-        const uint4 bq = sW[rb][sq];
-        const i32_vec2_t fa0 = {static_cast<int32_t>(aq.x), static_cast<int32_t>(aq.y)};
-        const i32_vec2_t fb0 = {static_cast<int32_t>(bq.x), static_cast<int32_t>(bq.y)};
-        t0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fb0, t0, false);
-        const i32_vec2_t fa1 = {static_cast<int32_t>(aq.z), static_cast<int32_t>(aq.w)};
-        const i32_vec2_t fb1 = {static_cast<int32_t>(bq.z), static_cast<int32_t>(bq.w)};
-        t0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fb1, t0, false);
+        kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, sX[ra][sq], true, sW[rb][sq], t0);
         __builtin_amdgcn_sched_barrier(0);
+#endif
       }
+#if defined(__CUDACC__)
+      const float sx_lo = sSx2[wm + im * 16 + gid].x;
+      const float sx_hi = sSx2[wm + im * 16 + gid + 8].x;
+      ampere_i4_scale_acc(t0, sx_lo, sx_hi, sw0, sw1, sw2, sw3, c);
+#else
 #pragma unroll
       for (int32_t i = 0; i < 8; ++i) {
         const float sx = sSx2[wm + im * 16 + i * 2 + half].x;
         c[i] = fmaf(sx * sw, static_cast<float>(t0[i]), c[i]);
       }
+#endif
     }
   };
   do_im(0, acc[0]);
@@ -487,6 +537,18 @@ __device__ __forceinline__ void dev_w13_128x64_emit_epilogue(
           if (wm + im * 16 >= cnt) continue;
 #pragma unroll
           for (int32_t i = 0; i < 8; ++i) {
+#if defined(__CUDACC__)
+            const int32_t dr = kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+            const int32_t dc = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+            const int32_t tm = wm + im * 16 + dr;
+            if (tm < cnt) {
+              const float v = (tile_n + wn + dc < logical_inter)
+                                  ? hip_gemm_moe::situ_f32(
+                                        acc_g[im][i], acc_u[im][i], situ_beta, situ_lb)
+                                  : 0.0f;
+              s_epi[s_r_base + lim * 16 + dr][wn + dc] = v;
+            }
+#else
             const int32_t tm = wm + im * 16 + i * 2 + half;
             if (tm < cnt) {
               const float v = (tile_n + wn + col16 < logical_inter)
@@ -495,6 +557,7 @@ __device__ __forceinline__ void dev_w13_128x64_emit_epilogue(
                                   : 0.0f;
               s_epi[s_r_base + lim * 16 + i * 2 + half][wn + col16] = v;
             }
+#endif
           }
         }
       }
@@ -538,6 +601,24 @@ __device__ __forceinline__ void dev_w13_128x64_emit_epilogue(
     (void)total_slots;
     if (wm >= cnt) return;
     uint16_t* mid_out_bf16 = static_cast<uint16_t*>(mid_out_ptr);
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 4; ++im) {
+      if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(bucket_start + tm) *
+                           static_cast<size_t>(logical_inter) +
+                       static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(
+                  hip_gemm_moe::situ_f32(acc_g[im][i], acc_u[im][i], situ_beta, situ_lb));
+        }
+      }
+    }
+#else
     const int32_t gn = tile_n + wn + col16;
     if (gn < logical_inter) {
 #pragma unroll
@@ -556,6 +637,7 @@ __device__ __forceinline__ void dev_w13_128x64_emit_epilogue(
         }
       }
     }
+#endif
   }
 }
 
@@ -594,11 +676,21 @@ __device__ __forceinline__ void dev_w2_128x64_emit_epilogue(
           if (wm + im * 16 >= cnt) continue;
 #pragma unroll
           for (int32_t i = 0; i < 8; ++i) {
+#if defined(__CUDACC__)
+            const int32_t dr = kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+            const int32_t dc = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+            const int32_t tm = wm + im * 16 + dr;
+            if (tm < cnt) {
+              s_out[s_r_base + lim * 16 + dr][wn + dc] =
+                  hip_gemm_moe::hip_kernels::dev_f32_to_bf16(acc[im][i]);
+            }
+#else
             const int32_t tm = wm + im * 16 + i * 2 + half;
             if (tm < cnt) {
               s_out[s_r_base + lim * 16 + i * 2 + half][wn + col16] =
                   hip_gemm_moe::hip_kernels::dev_f32_to_bf16(acc[im][i]);
             }
+#endif
           }
         }
       }
@@ -626,6 +718,23 @@ __device__ __forceinline__ void dev_w2_128x64_emit_epilogue(
   } else {
     (void)s_out;
     if (wm >= cnt) return;
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 4; ++im) {
+      if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t gm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (gm < cnt && gn < D) {
+          const int32_t slot = bucket_slot[bucket_start + gm];
+          slot_out_bf16[static_cast<size_t>(slot) * static_cast<size_t>(D) +
+                        static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(acc[im][i]);
+        }
+      }
+    }
+#else
     const int32_t gn = tile_n + wn + col16;
     if (gn < D) {
 #pragma unroll
@@ -643,6 +752,7 @@ __device__ __forceinline__ void dev_w2_128x64_emit_epilogue(
         }
       }
     }
+#endif
   }
 }
 
@@ -651,7 +761,7 @@ __device__ __forceinline__ void dev_w2_128x64_emit_epilogue(
 //     Uses intra-warp Wave32 __shfl SOA staging (0 B staging LDS, 2 barriers/tile)
 // ---------------------------------------------------------------------------
 template <bool kFusedTq4Blk64>
-__global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma128x64(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 2, 1) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma128x64(
     const uint8_t* __restrict__ gu_soa_base,
     size_t gu_expert_stride,
     const uint8_t* __restrict__ X_i4_128,
@@ -665,7 +775,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma1
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -908,7 +1018,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma1
 //     Uses intra-warp Wave32 __shfl SOA staging (0 B staging LDS, 2 barriers/tile)
 // ---------------------------------------------------------------------------
 template <bool kFusedTq4Blk64>
-__global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma128x64(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 2, 1) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma128x64(
     const uint8_t* __restrict__ gu_soa_base,
     size_t gu_expert_stride,
     const uint8_t* __restrict__ X_i4_128,
@@ -922,7 +1032,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma1
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -1181,7 +1291,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma1
 //     Supports both blk128 & blk64 input, and bucket_slot & coalesced bucket_order output.
 // ---------------------------------------------------------------------------
 template <bool kBlk64, bool kBucketOrder>
-__global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma128x64(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 2, 1) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma128x64(
     const uint8_t* __restrict__ dn_soa_base,
     size_t dn_expert_stride,
     const uint8_t* __restrict__ mid_in_i4,
@@ -1193,7 +1303,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma12
     int32_t D,
     int32_t logical_inter,
     int32_t stored_dn_inter) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -1441,7 +1551,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma12
 //     Supports both blk128 & blk64 input, and bucket_slot & coalesced bucket_order output.
 // ---------------------------------------------------------------------------
 template <bool kBlk64, bool kBucketOrder>
-__global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq3s_soa_tq4_i4_wmma128x64(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 2, 1) k_vellum_moe_w2_iq3s_soa_tq4_i4_wmma128x64(
     const uint8_t* __restrict__ dn_soa_base,
     size_t dn_expert_stride,
     const uint8_t* __restrict__ mid_in_i4,
@@ -1453,7 +1563,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq3s_soa_tq4_i4_wmma12
     int32_t D,
     int32_t logical_inter,
     int32_t stored_dn_inter) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -1916,7 +2026,7 @@ __global__ void __launch_bounds__(256) k_vellum_moe_reduce_sconv_commit_bucket(
 // ---------------------------------------------------------------------------
 
 // 3A. 128x64 (256t, 28,448 B LDS -> 2 WGs/CU, LDS staging = 0 __shfls) W13 IQ2_S Prefill.
-__global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma128x64_lds(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 2, 1) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma128x64_lds(
     const uint8_t* __restrict__ gu_soa_base,
     size_t gu_expert_stride,
     const uint8_t* __restrict__ X_i4_128,
@@ -1929,7 +2039,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma1
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -2149,6 +2259,24 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma1
   }
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 4; ++im) {
+      if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) *
+                           static_cast<size_t>(logical_inter) +
+                       static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(
+                  hip_gemm_moe::situ_f32(acc_g[im][i], acc_u[im][i], situ_beta, situ_lb));
+        }
+      }
+    }
+#else
     const int32_t col16 = lane & 15;
     const int32_t half = lane >> 4;
     const int32_t gn = tile_n + wn + col16;
@@ -2169,6 +2297,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma1
         }
       }
     }
+#endif
   }
 #else
   (void)gu_soa_base; (void)gu_expert_stride; (void)X_i4_128; (void)tickets; (void)bucket_tok;
@@ -2178,7 +2307,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma1
 }
 
 // 3B. 128x64 (256t, 28,960 B LDS -> 2 WGs/CU, LDS staging = 0 __shfls) W13 IQ3_S Prefill.
-__global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma128x64_lds(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 2, 1) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma128x64_lds(
     const uint8_t* __restrict__ gu_soa_base,
     size_t gu_expert_stride,
     const uint8_t* __restrict__ X_i4_128,
@@ -2191,7 +2320,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma1
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -2347,6 +2476,24 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma1
   }
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 4; ++im) {
+      if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) *
+                           static_cast<size_t>(logical_inter) +
+                       static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(
+                  hip_gemm_moe::situ_f32(acc_g[im][i], acc_u[im][i], situ_beta, situ_lb));
+        }
+      }
+    }
+#else
     const int32_t col16 = lane & 15;
     const int32_t half = lane >> 4;
     const int32_t gn = tile_n + wn + col16;
@@ -2367,6 +2514,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma1
         }
       }
     }
+#endif
   }
 #else
   (void)gu_soa_base; (void)gu_expert_stride; (void)X_i4_128; (void)tickets; (void)bucket_tok;
@@ -2378,7 +2526,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma1
 
 
 // 3E. 128x128 (256t, 28,448 B LDS -> 2 WGs/CU, LDS staging = 0 __shfls) W2 IQ2_S Prefill.
-__global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma128x128_2w(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 2, 1) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma128x128_2w(
     const uint8_t* __restrict__ dn_soa_base,
     size_t dn_expert_stride,
     const uint8_t* __restrict__ mid_in_i4,
@@ -2390,7 +2538,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma12
     int32_t D,
     int32_t logical_inter,
     int32_t stored_dn_inter) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -2581,8 +2729,8 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma12
     }
 
     if (wm < cnt) {
-      using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-      using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+      using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+      using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
       const int32_t row16 = lane & 15;
       const int32_t col16 = lane & 15;
       const int32_t half = lane >> 4;
@@ -2678,7 +2826,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq3s_soa_tq4_i4_wmma12
     int32_t D,
     int32_t logical_inter,
     int32_t stored_dn_inter) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 128) ? tk.count : 128;
   if (cnt <= 0) return;
@@ -2807,8 +2955,8 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq3s_soa_tq4_i4_wmma12
     }
 
     if (wm < cnt) {
-      using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-      using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+      using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+      using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
       const int32_t row16 = lane & 15;
       const int32_t col16 = lane & 15;
       const int32_t half = lane >> 4;
@@ -2906,10 +3054,22 @@ __device__ __forceinline__ void dev_w13_256x32_wmma_step(
     int32_t lane,
     f32_vec8_t acc_g[4],
     f32_vec8_t acc_u[4]) noexcept {
-#if defined(__gfx1151__)
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+#if ANNUL_HAS_WMMA_IU4_W32
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
   if (wm >= cnt) return;
+#if defined(__CUDACC__)
+  const int32_t gid = lane >> 2;
+  const int32_t t4 = (lane & 3) << 1;
+  const float swg0 = sSwg[wn + t4];
+  const float swg1 = sSwg[wn + t4 + 1];
+  const float swg2 = sSwg[wn + t4 + 8];
+  const float swg3 = sSwg[wn + t4 + 9];
+  const float swu0 = sSwu[wn + t4];
+  const float swu1 = sSwu[wn + t4 + 1];
+  const float swu2 = sSwu[wn + t4 + 8];
+  const float swu3 = sSwu[wn + t4 + 9];
+#else
   const int32_t row16 = lane & 15;
   const int32_t col16 = lane & 15;
   const int32_t half = lane >> 4;
@@ -2917,35 +3077,44 @@ __device__ __forceinline__ void dev_w13_256x32_wmma_step(
   const float swg = sSwg[wn + col16];
   const float swu = sSwu[wn + col16];
   const int32_t rb = wn + row16;
+#endif
 
   auto do_im = [&](int32_t im, f32_vec8_t& cg, f32_vec8_t& cu) __attribute__((always_inline)) {
     if (wm + im * 16 >= cnt) return;
     i32_vec8_t tg = {}, tu = {};
+#if !defined(__CUDACC__)
     const int32_t ra = wm + im * 16 + row16;
+#endif
 #pragma unroll 1
     for (int32_t q = 0; q < 4; ++q) {
+#if defined(__CUDACC__)
+      uint32_t a0, a1, bgl, bgh, bul, buh;
+      ld_ampere_i4_a_swiz4(sX, wm + im * 16, q, lane, a0, a1);
+      ld_ampere_i4_b_swiz4(sWg, wn, q, lane, bgl, bgh);
+      ld_ampere_i4_b_swiz4(sWu, wn, q, lane, bul, buh);
+      ampere_mma_s4_16x16x32_acc(a0, a1, bgl, bgh, tg);
+      ampere_mma_s4_16x16x32_acc(a0, a1, bul, buh, tu);
+#else
       const int32_t sq = q ^ sw_r;
       const uint4 aq = sX[ra][sq];
-      const uint4 bg = sWg[rb][sq];
-      const uint4 bu = sWu[rb][sq];
-      const i32_vec2_t fa0 = {static_cast<int32_t>(aq.x), static_cast<int32_t>(aq.y)};
-      const i32_vec2_t fg0 = {static_cast<int32_t>(bg.x), static_cast<int32_t>(bg.y)};
-      const i32_vec2_t fu0 = {static_cast<int32_t>(bu.x), static_cast<int32_t>(bu.y)};
-      tg = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fg0, tg, false);
-      tu = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fu0, tu, false);
-      const i32_vec2_t fa1 = {static_cast<int32_t>(aq.z), static_cast<int32_t>(aq.w)};
-      const i32_vec2_t fg1 = {static_cast<int32_t>(bg.z), static_cast<int32_t>(bg.w)};
-      const i32_vec2_t fu1 = {static_cast<int32_t>(bu.z), static_cast<int32_t>(bu.w)};
-      tg = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fg1, tg, false);
-      tu = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fu1, tu, false);
+      kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sWg[rb][sq], tg);
+      kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sWu[rb][sq], tu);
       __builtin_amdgcn_sched_barrier(0);
+#endif
     }
+#if defined(__CUDACC__)
+    const float sx_lo = sSx[wm + im * 16 + gid];
+    const float sx_hi = sSx[wm + im * 16 + gid + 8];
+    ampere_i4_scale_acc(tg, sx_lo, sx_hi, swg0, swg1, swg2, swg3, cg);
+    ampere_i4_scale_acc(tu, sx_lo, sx_hi, swu0, swu1, swu2, swu3, cu);
+#else
 #pragma unroll
     for (int32_t i = 0; i < 8; ++i) {
       const float sx = sSx[wm + im * 16 + i * 2 + half];
       cg[i] = fmaf(sx * swg, static_cast<float>(tg[i]), cg[i]);
       cu[i] = fmaf(sx * swu, static_cast<float>(tu[i]), cu[i]);
     }
+#endif
   };
   do_im(0, acc_g[0], acc_u[0]);
   do_im(1, acc_g[1], acc_u[1]);
@@ -2967,9 +3136,9 @@ __device__ __forceinline__ void dev_w2_256x64_wmma_step(
     int32_t wn,
     int32_t lane,
     f32_vec8_t acc[4][2]) noexcept {
-#if defined(__gfx1151__)
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+#if ANNUL_HAS_WMMA_IU4_W32
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
   if (wm >= cnt) return;
   const int32_t row16 = lane & 15;
   const int32_t col16 = lane & 15;
@@ -3032,7 +3201,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma2
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 256) ? tk.count : 256;
   if (cnt <= 0) return;
@@ -3259,6 +3428,24 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma2
   }
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 4; ++im) {
+      if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) *
+                           static_cast<size_t>(logical_inter) +
+                       static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(
+                  hip_gemm_moe::situ_f32(acc_g[im][i], acc_u[im][i], situ_beta, situ_lb));
+        }
+      }
+    }
+#else
     const int32_t col16 = lane & 15;
     const int32_t half = lane >> 4;
     const int32_t gn = tile_n + wn + col16;
@@ -3279,6 +3466,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq2s_soa_tq4_i4_wmma2
         }
       }
     }
+#endif
   }
 #else
   (void)gu_soa_base; (void)gu_expert_stride; (void)X_i4_128; (void)tickets; (void)bucket_tok;
@@ -3301,7 +3489,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma2
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 256) ? tk.count : 256;
   if (cnt <= 0) return;
@@ -3523,6 +3711,24 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma2
   }
 
   if (wm < cnt) {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int32_t im = 0; im < 4; ++im) {
+      if (wm + im * 16 >= cnt) continue;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t tm = wm + im * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t gn = tile_n + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (tm < cnt && gn < logical_inter) {
+          mid_out_bf16[static_cast<size_t>(tk.bucket_start + tm) *
+                           static_cast<size_t>(logical_inter) +
+                       static_cast<size_t>(gn)] =
+              hip_gemm_moe::hip_kernels::dev_f32_to_bf16(
+                  hip_gemm_moe::situ_f32(acc_g[im][i], acc_u[im][i], situ_beta, situ_lb));
+        }
+      }
+    }
+#else
     const int32_t col16 = lane & 15;
     const int32_t half = lane >> 4;
     const int32_t gn = tile_n + wn + col16;
@@ -3543,6 +3749,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w13_iq3s_soa_tq4_i4_wmma2
         }
       }
     }
+#endif
   }
 #else
   (void)gu_soa_base; (void)gu_expert_stride; (void)X_i4_128; (void)tickets; (void)bucket_tok;
@@ -3608,7 +3815,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq2s_soa_tq4_i4_wmma25
     int32_t D,
     int32_t logical_inter,
     int32_t stored_dn_inter) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 256) ? tk.count : 256;
   if (cnt <= 0) return;
@@ -3843,7 +4050,7 @@ __global__ void __launch_bounds__(256, 2) k_vellum_moe_w2_iq3s_soa_tq4_i4_wmma25
     int32_t D,
     int32_t logical_inter,
     int32_t stored_dn_inter) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < 256) ? tk.count : 256;
   if (cnt <= 0) return;

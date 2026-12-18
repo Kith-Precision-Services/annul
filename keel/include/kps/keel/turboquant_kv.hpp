@@ -687,7 +687,7 @@ __device__ __forceinline__ uint2 dev_d4_iq3s_qlevels(float r) noexcept {
 // + 8-nibble sign mask smask1 into 8 signed 2's-complement INT4 nibbles in [-7..+7].
 __device__ __forceinline__ uint32_t dev_d4_iq3s_scale_sign_i4(
     uint32_t sel0, uint32_t sel1, uint2 qlut, uint32_t smask1) noexcept {
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__CUDACC__)
   const uint32_t m0 = __builtin_amdgcn_perm(qlut.y, qlut.x, sel0);
   const uint32_t m1 = __builtin_amdgcn_perm(qlut.y, qlut.x, sel1);
 #else

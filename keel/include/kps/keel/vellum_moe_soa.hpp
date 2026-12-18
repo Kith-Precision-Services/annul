@@ -1146,13 +1146,14 @@ __global__ void __launch_bounds__(128) k_vellum_moe_w2_iq3s_soa_fdot2(
   }
 }
 
-#if !defined(__CUDACC__)
 // Expand 4 packed uint8 IQ3_S codebook magnitudes into 4 packed FP16 values (uint2 = 8 bytes).
 // Precomputing all 512 entries in LDS takes only 4 KiB and removes byte->FP16 conversion from inner loops!
 __device__ __forceinline__ uint2 dev_u32_bytes_to_fp16x4(uint32_t g32) noexcept {
   const uint4 v = inkwell_moe_soa::hip_kernels::dev_u64_bytes_to_fp16x8(static_cast<uint64_t>(g32));
   return make_uint2(v.x, v.y);
 }
+
+#if !defined(__CUDACC__)
 
 // ---------------------------------------------------------------------------
 // 3C-1. Decode/Verify/Draft W13 IQ2_S SOA LDS8 (256 threads, 32 logical rows/WG)
@@ -2824,12 +2825,12 @@ __device__ __forceinline__ void vellum_moe_w13_iq2s_soa_tq4_i4_wmma_impl(
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   static_assert(kBm == 128 || kBm == 256, "kBm must be 128 or 256");
   constexpr int32_t kThreads = (kBm == 256) ? 512 : 256;
   constexpr int32_t kHalfM = kBm / 2;
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
 
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < kBm) ? tk.count : kBm;
@@ -3167,12 +3168,12 @@ __device__ __forceinline__ void vellum_moe_w13_iq3s_soa_tq4_i4_wmma_impl(
     int32_t logical_inter,
     float situ_beta,
     float situ_lb) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   static_assert(kBm == 128 || kBm == 256, "kBm must be 128 or 256");
   constexpr int32_t kThreads = (kBm == 256) ? 512 : 256;
   constexpr int32_t kHalfM = kBm / 2;
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
 
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < kBm) ? tk.count : kBm;
@@ -3448,12 +3449,12 @@ __device__ __forceinline__ void vellum_moe_w2_iq3s_soa_tq4_i4_wmma_impl(
     int32_t D,
     int32_t logical_inter,
     int32_t stored_dn_inter) {
-#if defined(__gfx1151__)
+#if ANNUL_HAS_WMMA_IU4_W32
   static_assert(kBm == 128 || kBm == 256, "kBm must be 128 or 256");
   constexpr int32_t kThreads = (kBm == 256) ? 512 : 256;
   constexpr int32_t kHalfM = kBm / 2;
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
 
   const hip_gemm_moe::ExpertTileTicket tk = tickets[blockIdx.y];
   const int32_t cnt = (tk.count < kBm) ? tk.count : kBm;
