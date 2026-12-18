@@ -12,14 +12,15 @@ for text, image and audio inputs, decision scoring and multimodal chat.
 
 ## Supported Model Families
 
-- **`Inkling 2 Mini` (`Vellum`) & `Inkling 2 Small Lean v2` (`Inkwell`)** (`annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
+- **`Inkling 2 Mini` (`Vellum`) & `Inkling 2 Small Lean v2` (`Inkwell`)** (`annul_vellum_serve`, `annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
   24-physical / 48-looped (`Inkling 2 Mini`) and 48-layer ragged-MoE `326.81B / 18.85B` active
   (`Inkling 2 Small Lean v2`, `10,053` `IQ2_XXS`/`IQ2_S` experts, SOA `fdot2`/WMMA MoE) hybrid
-  ShortConv4 + 1M Global RelPos MoE with DSpark Block-8 Markov speculative drafter, `TQ4`/`TQ8`
-  zero-upcode 128-dim FWHT-TurboQuant KV (`3.88×` smaller), 64-lane elastic scaling, and
-  clean-room zero-spill GPU kernels across AMD `gfx1151` (`367` Catalyst-AQL kernels), NVIDIA
-  `sm_86` (Catalyst-CUDA), and Apple Silicon `arm64` (`97` native MSL 3.1 Catalyst-Metal
-  kernels + MLX).
+  ShortConv4 + 1M Global RelPos MoE with **drafter-free SoloSpec** speculative decoding (plus
+  optional DSpark Block-8 Markov drafter), `TQ4`/`TQ8` zero-upcode 128-dim FWHT-TurboQuant KV
+  (`3.88×` smaller) with **INT4 Tensor Core `TQ4` prefill**, exact load-time combo-pair expert
+  packing, prompt-reuse indexing (`--ink-prompt-reuse`), 64-lane elastic scaling, and clean-room
+  zero-spill GPU kernels across AMD `gfx1151` (Catalyst-AQL), NVIDIA `sm_86` (zero-shuffle Ampere
+  INT4/BF16 Catalyst-CUDA), and Apple Silicon `arm64` (native MSL 3.1 Catalyst-Metal + MLX).
 - **`gpt-oss-120b` & `gpt-oss-20b` Family** (`annul_hearth_serve`):
   Alternating SWA-128 / Global YaRN-RoPE + attention sinks + top-4 MXFP4 MoE (36L × 128E
   and 24L × 32E) with 36/36 zero-spill `gfx1151` HSACO kernels (SOA `Q8_0` hardware
@@ -43,8 +44,8 @@ for text, image and audio inputs, decision scoring and multimodal chat.
   fused `inv_fwht` prefill epilogue**, E8 lattice / IQ2_S / IQ3_S / MXFP4 dequantizers,
   64-lane elastic scaling, and zero-spill GPU kernels (`catalyst_vellum_kernels.{hip,cu}`,
   `catalyst_hearth_kernels.hip`, `keel/src/metal/metal_*.metal`).
-- **`serve/`** — Native HTTP/OpenAI serving frontends (`annul_hearth_serve`,
-  `annul_vellum_peer`, `annul_vellum_executor`), native HTTP/1.1 edge (`HttpEdge`),
+- **`serve/`** — Native HTTP/OpenAI serving frontends (`annul_vellum_serve`, `annul_hearth_serve`,
+  `annul_nano_serve`, `annul_vellum_peer`, `annul_vellum_executor`), native HTTP/1.1 edge (`HttpEdge`),
   deterministic prompt renderers & O(N) streaming tool/thinking/Harmony parsers, fenced
   idle-slot LRU prefix cache, multi-owner continuous batching, `/props`, `/slots`,
   `/lora-adapters`, and optional OpenSSL 3.0+ HMAC cache-namespace auth.
@@ -60,12 +61,12 @@ for text, image and audio inputs, decision scoring and multimodal chat.
 > - **`Inkling 2 Small Lean v2` (`326.81B` / `18.85B`) on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/STRIX-HALO-INKWELL-V2.md`](docs/STRIX-HALO-INKWELL-V2.md)
 >   (`367/367` zero-spill HSACO, SOA `fdot2` `IQ2_XXS`/`IQ2_S` MoE, `4 × 1M` unified `TQ4` pool in `106.7 GiB` UMA, `C1` `18.2–21.8 tok/s`, lockstepped `C4` `36.4–37.9 dec agg`, `492,568`-tok `ctx500k` needle recall @ `213.9 tok/s` prefill).
-> - **`Inkling 2 Mini` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
+> - **`Inkling 2 Mini` / `Vellum v3` on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md`](docs/STRIX-HALO-CATALYST-AQL-BENCHMARKS.md)
->   (`24 × 1M` lanes sharing an `8M` `TQ4` pool in `2.1 GiB` host RSS; live HTTP+SSE `34.6 tok/s` `C=1`, `57.5–96.2` agg `C=8`, **`82.8` agg `C=24`** (`103.6` medium), **`201.7` agg `C=48`**; step-time ceiling `271.2` `C=8` / `637.6` `C=48`).
-> - **`Inkling 2 Mini` on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
+>   (Wave 1–6 `annul_vellum_serve`: `28 × 1M` lanes sharing an `8M` `TQ4` pool, `0` spills; **`3,075 tok/s`** `32.9k` cold prefill (`10.70 s`), `C=1` `44.4 tok/s` writer / `82.8–89.6 tok/s` 3-turn `33k` witness / `149.1 tok/s` exact edits, `C=8` `148.2` agg, `C=16` **`220.2` agg**, **`C=28` `283.1` agg (`297.7` decode, `10.11/slot`)**, `C=28` SoloSpec **`241.7` agg**).
+> - **`Inkling 2 Mini` / `Vellum` on NVIDIA RTX 3090 Catalyst-CUDA (`sm_86`, 24 GB GDDR6X):**
 >   [`docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md`](docs/RTX-3090-CATALYST-CUDA-BENCHMARKS.md)
->   (`250/250` zero-spill CUBIN, zero `libcudart`/`libcublas`, `8` lanes `~736K` `TQ4` pool + DSpark in `22.83 GiB`; live HTTP+SSE **`57.9 tok/s` solo** / **`65.2 tok/s` @ `32K`** / **`93.4` agg `C=8`**; CUDA Graph step-time estimates **`77.5 tok/s` solo** & **`206.5` agg `C=8`**).
+>   (Zero-shuffle Ampere INT4/BF16 `annul_vellum_serve`, zero `libcudart`/`libcublas`, `0` spills, `8` lanes shared `TQ4` pool + SoloSpec: **`3,929 tok/s`** cold `30k` prefill (`29,063` tok in **`7.40 s`**, **`+74.4%`**), exact `30.5k` cold needle recall, live HTTP+SSE `C=1` **`72.9–80.3 tok/s`**, `C=4` **`133.3` agg**, **`C=8` `247.2` agg tok/s**).
 > - **Leaned `Inkling 2 Small` (`Inkwell v2`, 326.8B / 18.85B active, 96.74 GB) on Apple Silicon Catalyst-Metal (`arm64` M3 Ultra, 256 GiB UMA):**
 >   [`docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md`](docs/APPLE-SILICON-CATALYST-METAL-INKWELL-V2.md)
 >   (`97/97` native MSL 3.1 kernels, zero Xcode/llama/ggml/MLX, `8 × 1M` lanes sharing a `4M` unified `TQ4` KV pool in `142.5 GiB` wired, `32.38 tok/s` `C=1`, `16.34/lane` `C=4`, **`10.54/lane` (`84.36` agg) `C=8`**, `80.6×` signed prefix-cache warmth).
@@ -107,17 +108,27 @@ cmake --build build-hearth --target annul_hearth_serve -j
   --speculative ngram-map-k --draft-max 31
 ```
 
-### 3. `Inkling 2 Mini` & `Inkling 2 Small Lean v2` on AMD Strix Halo (Catalyst-AQL / HIP `gfx1151`)
+### 3. `Inkling 2 Mini` (`Vellum v3`) & `Inkling 2 Small Lean v2` on AMD Strix Halo (Catalyst-AQL `gfx1151`)
 
 ```sh
-# 1. Compile the 367-kernel gfx1151 HSACO offline (0 register spills) & build Catalyst-AQL
+# 1. Compile the gfx1151 HSACO offline (0 register spills) & build Catalyst-AQL
 hipcc --genco --offload-arch=gfx1151 -O3 -std=c++20 -DVELLUM_DEVICE_KERNELS_ONLY=1 \
-  -I keel/include keel/src/catalyst_vellum_kernels.hip -o catalyst_vellum_gfx1151.hsaco
+  -I keel/include keel/src/catalyst_vellum_kernels.hip -o vellum_gfx1151.hsaco
 cmake -S . -B build-aql -DCMAKE_BUILD_TYPE=Release -DANNUL_BACKEND_CATALYST_AQL=ON
-cmake --build build-aql --target annul_vellum_executor annul_vellum_peer -j
+cmake --build build-aql --target annul_vellum_serve annul_vellum_executor annul_vellum_peer -j
 
-# 2. Serve Inkling 2 Small Lean v2 (4x1M unified TQ4 pool, 106.7 GiB peak UMA)
-ANNUL_KV_QUANT=tq4 ANNUL_CATALYST_HSACO=./catalyst_vellum_gfx1151.hsaco \
+# 2. Serve Vellum v3 / Inkling 2 Mini (28x1M lanes, 8M TQ4 pool, drafter-free SoloSpec)
+./build-aql/annul_vellum_serve \
+  --model /path/to/Vellum-v3-house-IQ2_M.gguf \
+  --hsaco ./vellum_gfx1151.hsaco \
+  --solospec-adapter /path/to/solospec-adapter \
+  --solospec-block 6 --solospec-verify 5 --solospec-max-batch 4 \
+  --ink-prompt-reuse --kv-quant tq4 --kv-pool-tokens 8388608 \
+  --slots 28 --ctx 1048576 --prefill-chunk 1024 \
+  --host 127.0.0.1 --port 8080
+
+# 3. Serve Inkling 2 Small Lean v2 (4x1M unified TQ4 pool, 106.7 GiB peak UMA)
+ANNUL_KV_QUANT=tq4 ANNUL_CATALYST_HSACO=./vellum_gfx1151.hsaco \
   ANNUL_WIDE_DRAFT_LIMIT=2 ANNUL_WIDE_MULTI_DRAFT_LIMIT=0 \
   ./build-aql/annul_vellum_executor --model /path/to/Inkling-2-Small-Lean-v2.gguf \
   --dspark /path/to/dspark-Inkling-2-Small-Lean-r1.gguf --lanes 4 --ctx 1048576 --kv-pool-tokens 1048576
@@ -126,16 +137,26 @@ ANNUL_KV_QUANT=tq4 ANNUL_CATALYST_HSACO=./catalyst_vellum_gfx1151.hsaco \
 ### 4. NVIDIA Ampere RTX 3090 (Clean-Room Catalyst-CUDA `sm_86`, Zero `libcudart`/`libcublas`)
 
 ```sh
-# 1. Compile the 250-kernel sm_86 CUBIN (0 local spills)
+# 1. Compile the sm_86 CUBIN (zero-shuffle Ampere INT4/BF16 MMA, 0 local spills)
 nvcc -cubin -arch=sm_86 -std=c++20 -O3 --use_fast_math --expt-relaxed-constexpr \
   -I keel/include keel/src/catalyst_vellum_kernels.cu -o vellum_sm86.cubin
 
-# 2. Build the zero-cudart/zero-cublas Catalyst-CUDA executor & peer
+# 2. Build the zero-cudart/zero-cublas Catalyst-CUDA server
 cmake -S . -B build-cuda \
   -DCMAKE_BUILD_TYPE=Release \
   -DANNUL_BACKEND_CATALYST_CUDA=ON \
   -DANNUL_BUILD_TESTS=OFF
-cmake --build build-cuda --target annul_vellum_executor annul_vellum_peer -j
+cmake --build build-cuda --target annul_vellum_serve annul_vellum_executor annul_vellum_peer -j
+
+# 3. Serve Vellum / Inkling 2 Mini on 24 GB GDDR6X (8 lanes, shared TQ4 pool, drafter-free SoloSpec)
+./build-cuda/annul_vellum_serve \
+  --model /path/to/Vellum-v3-house-IQ2_M.gguf \
+  --cubin ./vellum_sm86.cubin \
+  --solospec-adapter /path/to/solospec-adapter \
+  --solospec-block 8 --solospec-verify 6 --solospec-max-batch 4 \
+  --ink-prompt-reuse --kv-quant tq4 --kv-pool-tokens 0 \
+  --slots 8 --ctx 1048576 --prefill-chunk 1024 \
+  --host 127.0.0.1 --port 8080
 ```
 
 ### 5. Apple Silicon (`arm64` Clean-Room Catalyst-Metal — Zero Xcode / llama / ggml / MLX)

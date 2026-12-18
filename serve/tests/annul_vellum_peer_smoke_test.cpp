@@ -648,7 +648,7 @@ void test_http_edge_routes_and_aliases() {
     std::thread server([&] {
       const int rc = kps::serve::borrowed::serve_mini_wide_tool_lab(
           port, lanes, /*request_limit=*/0, run_once, "", verifier,
-          "inkwell-small2-mixa-recut-t2d-serve-annul-v6-gont", /*draw_budget=*/256,
+          "inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0", /*draw_budget=*/256,
           "127.0.0.1");
       assert(rc == 0);
     });
@@ -668,14 +668,14 @@ void test_http_edge_routes_and_aliases() {
 
     const auto [ms, mb] = http_roundtrip(port, "GET", "/v1/models");
     assert(ms == 200 &&
-           mb.find("inkwell-small2-mixa-recut-t2d-serve-annul-v6-gont") != std::string::npos &&
-           mb.find("inkwell-small2-mixa-bearer01-serve-annul-v6-gont") != std::string::npos);
+           mb.find("inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0") != std::string::npos &&
+           mb.find("inkwell-small2-mixa-bearer01-serve-annul-v6-node0") != std::string::npos);
 
     if (lanes == 1u) {
       // Legacy wire alias, recut-t2d alias, omitted model, ignore_eos, timings, /completion, 503:
       const auto [c1s, c1b] = http_roundtrip(
           port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-bearer01-serve-annul-v6-gont","messages":[{"role":"user","content":"hi"}]})");
+          R"({"model":"inkwell-small2-mixa-bearer01-serve-annul-v6-node0","messages":[{"role":"user","content":"hi"}]})");
       assert(c1s == 200 && c1b.find("\"predicted_n\":5") != std::string::npos &&
              c1b.find("\"draft_n\":4") != std::string::npos &&
              c1b.find("\"draft_n_accepted\":3") != std::string::npos &&
@@ -697,13 +697,13 @@ void test_http_edge_routes_and_aliases() {
       emit_reasoning_flag.store(true);
       const auto [rc1s, rc1b] = http_roundtrip(
           port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-gont","messages":[{"role":"user","content":"think"}]})");
+          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","messages":[{"role":"user","content":"think"}]})");
       assert(rc1s == 200 && rc1b.find("\"reasoning_content\":\"Think step.\"") != std::string::npos &&
              rc1b.find("\"content\":\"ok\"") != std::string::npos);
 
       const auto [rcs, rcb] = http_roundtrip(
           port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-gont","stream":true,"messages":[{"role":"user","content":"stream think"}]})");
+          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","stream":true,"messages":[{"role":"user","content":"stream think"}]})");
       assert(rcs == 200 && rcb.find("\"reasoning_content\":\"Think step.\"") != std::string::npos &&
              rcb.find("\"content\":\"ok\"") != std::string::npos);
       emit_reasoning_flag.store(false);
@@ -711,14 +711,14 @@ void test_http_edge_routes_and_aliases() {
       force_503.store(true);
       const auto [es, eb] = http_roundtrip(
           port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-gont","messages":[{"role":"user","content":"busy"}]})");
+          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","messages":[{"role":"user","content":"busy"}]})");
       assert(es == 503 && eb.find("active pool exhausted") != std::string::npos);
       force_503.store(false);
 
       force_over_ctx_400.store(true);
       const auto [ocs, ocb] = http_roundtrip(
           port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-gont","messages":[{"role":"user","content":"too long"}]})");
+          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","messages":[{"role":"user","content":"too long"}]})");
       assert(ocs == 400 && ocb.find("admitted wide context") != std::string::npos);
       force_over_ctx_400.store(false);
     }
