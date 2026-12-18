@@ -289,6 +289,10 @@ template __global__ void k_unembed_softcap_q8_0_wmma<16>(
     const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
 template __global__ void k_unembed_softcap_q8_0_wmma<32>(
     const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
+template __global__ void k_unembed_softcap_q8_0_wmma<64>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
+template __global__ void k_unembed_softcap_q8_0_wmma<128>(
+    const float*, const uint8_t*, float*, int32_t, int32_t, int32_t, float);
 
 }  // namespace kps::keel::hip_ops
 
@@ -1250,6 +1254,19 @@ template __global__ void k_midbatch_q8_0_wmma_32x64_fused6<false>(
 template __global__ void k_midbatch_q8_0_wmma_32x64_fused6<true>(
     hip_gemm_moe::hip_kernels::FusedQ8Slabs6, const void* __restrict__,
     const float* __restrict__, int32_t, int32_t, int32_t);
+
+template __global__ void k_midbatch_gemv_1row_wg_mr32<false, false>(
+    const void* __restrict__, const void* __restrict__, const float* __restrict__,
+    float* __restrict__, int32_t, int32_t, int32_t);
+template __global__ void k_midbatch_gemv_1row_wg_mr32<false, true>(
+    const void* __restrict__, const void* __restrict__, const float* __restrict__,
+    float* __restrict__, int32_t, int32_t, int32_t);
+template __global__ void k_midbatch_gemv_1row_wg_mr32<true, false>(
+    const void* __restrict__, const void* __restrict__, const float* __restrict__,
+    float* __restrict__, int32_t, int32_t, int32_t);
+template __global__ void k_midbatch_gemv_1row_wg_mr32<true, true>(
+    const void* __restrict__, const void* __restrict__, const float* __restrict__,
+    float* __restrict__, int32_t, int32_t, int32_t);
 
 template __global__ void k_midbatch_moe_w13_soa_wmma_bf16<
     static_cast<uint32_t>(VellumQuantFormat::IQ2_XXS), 16>(

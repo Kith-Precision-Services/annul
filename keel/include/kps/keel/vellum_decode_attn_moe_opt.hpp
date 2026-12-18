@@ -1958,23 +1958,19 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w13_iq2s_soa_fdot2_opt(
       exp_ptr + static_cast<size_t>(2 * logical_inter) * static_cast<size_t>(nb) *
                     vellum_moe_soa::kIq2SW13SoaBlk80Bytes);
 
-  // 16 KiB codebook + up to 20*512B = 10 KiB all-in-LDS staging (64 logical rows/WG!).
+  // 16 KiB codebook + up to 27*512B = 13.5 KiB all-in-LDS staging (<= 32 KiB -> 2 WGs/WGP!).
   alignas(16) __shared__ uint4 s_cb[1024];
   __shared__ union {
-    alignas(16) uint4 all[20][32];
+    alignas(16) uint4 all[27][32];
     alignas(16) uint4 buf[2][kMaxCnt][32];
   } s_x;
-  __shared__ int32_t s_slot[kMaxCnt];
 
 #pragma unroll
   for (int32_t i = tid; i < 1024; i += 256) {
     s_cb[i] = inkwell_moe_soa::hip_kernels::dev_u64_bytes_to_fp16x8(iq2s_cb[i]);
   }
-  if (tid < lim) {
-    s_slot[tid] = bucket_slot[tk.bucket_start + tid];
-  }
 
-  const bool all_in_lds = (lim <= 4) && (lim * nb <= 20);
+  const bool all_in_lds = (lim <= 4) && (lim * nb <= 27);
   if (all_in_lds) {
     for (int32_t tb = wave; tb < lim * nb; tb += 8) {
       const int32_t t = tb / nb;
@@ -1996,38 +1992,62 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w13_iq2s_soa_fdot2_opt(
           exp_ptr + static_cast<size_t>(rg) * static_cast<size_t>(nb) * vellum_moe_soa::kIq2SW13SoaGrp320Bytes;
       const uint2* d_ptr = d_base + static_cast<size_t>(rg) * static_cast<size_t>(nb);
 
-      float ag0[4]{}, au0[4]{}, ag1[4]{}, au1[4]{};
-      for (int32_t b = 0; b < nb; ++b) {
-        const uint8_t* blk = grp_ptr + static_cast<size_t>(b) * vellum_moe_soa::kIq2SW13SoaGrp320Bytes;
-        const uint2 qsg4 = reinterpret_cast<const uint2*>(blk)[lane];
-        const uint2 meta4 = reinterpret_cast<const uint2*>(blk + 256u)[ib];
-        const uint2 d4 = d_ptr[b];
+      auto run_all = [&](auto cap_tag) __attribute__((always_inline)) {
+        constexpr int32_t kCap = decltype(cap_tag)::value;
+        float ag0[kCap]{}, au0[kCap]{}, ag1[kCap]{}, au1[kCap]{};
+        if (nb > 0) {
+          uint2 qsg4 = reinterpret_cast<const uint2*>(grp_ptr)[lane];
+          uint2 meta4 = reinterpret_cast<const uint2*>(grp_ptr + 256u)[ib];
+          uint2 d4 = d_ptr[0];
+#pragma unroll 1
+          for (int32_t b = 0; b < nb; ++b) {
+            uint2 qsg4_n = make_uint2(0u, 0u), meta4_n = make_uint2(0u, 0u), d4_n = make_uint2(0u, 0u);
+            if (b + 1 < nb) {
+              const uint8_t* blk_n =
+                  grp_ptr + static_cast<size_t>(b + 1) * vellum_moe_soa::kIq2SW13SoaGrp320Bytes;
+              qsg4_n = reinterpret_cast<const uint2*>(blk_n)[lane];
+              meta4_n = reinterpret_cast<const uint2*>(blk_n + 256u)[ib];
+              d4_n = d_ptr[b + 1];
+            }
 
-        fp16_vec2_t wg0[4], wu0[4], wg1[4], wu1[4];
-        const float dbg0 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x & 0xFFFFu, meta4.x & 0xFFFFu, d4.x & 0xFFFFu, wg0);
-        const float dbu0 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, wu0);
-        const float dbg1 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y & 0xFFFFu, meta4.y & 0xFFFFu, d4.y & 0xFFFFu, wg1);
-        const float dbu1 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, wu1);
+            fp16_vec2_t wg0[4], wu0[4], wg1[4], wu1[4];
+            const float dbg0 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x & 0xFFFFu, meta4.x & 0xFFFFu, d4.x & 0xFFFFu, wg0);
+            const float dbu0 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, wu0);
+            const float dbg1 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y & 0xFFFFu, meta4.y & 0xFFFFu, d4.y & 0xFFFFu, wg1);
+            const float dbu1 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, wu1);
 
 #pragma unroll
-        for (int32_t t = 0; t < 4; ++t) {
-          if (t < lim) {
-            const uint4 xp4 = s_x.all[t * nb + b][lane];
-            ag0[t] = fmaf(dbg0, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wg0, xp4), ag0[t]);
-            au0[t] = fmaf(dbu0, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wu0, xp4), au0[t]);
-            ag1[t] = fmaf(dbg1, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wg1, xp4), ag1[t]);
-            au1[t] = fmaf(dbu1, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wu1, xp4), au1[t]);
+            for (int32_t t = 0; t < kCap; ++t) {
+              if (t < lim) {
+                const uint4 xp4 = s_x.all[t * nb + b][lane];
+                ag0[t] = fmaf(dbg0, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wg0, xp4), ag0[t]);
+                au0[t] = fmaf(dbu0, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wu0, xp4), au0[t]);
+                ag1[t] = fmaf(dbg1, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wg1, xp4), ag1[t]);
+                au1[t] = fmaf(dbu1, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wu1, xp4), au1[t]);
+              }
+            }
+            qsg4 = qsg4_n; meta4 = meta4_n; d4 = d4_n;
           }
         }
-      }
-      for (int32_t t = 0; t < lim && t < 4; ++t) {
-        opt_wave32_reduce_sum4(ag0[t], au0[t], ag1[t], au1[t]);
-        if (lane == 0) {
-          const size_t base = static_cast<size_t>(s_slot[t]) * static_cast<size_t>(logical_inter) +
-                              static_cast<size_t>(r0);
-          mid_out[base] = hip_gemm_moe::situ_f32(ag0[t], au0[t], situ_beta, situ_lb);
-          mid_out[base + 1u] = hip_gemm_moe::situ_f32(ag1[t], au1[t], situ_beta, situ_lb);
+#pragma unroll
+        for (int32_t t = 0; t < kCap; ++t) {
+          if (t < lim) {
+            opt_wave32_reduce_sum4(ag0[t], au0[t], ag1[t], au1[t]);
+            if (lane == 0) {
+              const size_t base = static_cast<size_t>(bucket_slot[tk.bucket_start + t]) *
+                                      static_cast<size_t>(logical_inter) +
+                                  static_cast<size_t>(r0);
+              mid_out[base] = hip_gemm_moe::situ_f32(ag0[t], au0[t], situ_beta, situ_lb);
+              mid_out[base + 1u] = hip_gemm_moe::situ_f32(ag1[t], au1[t], situ_beta, situ_lb);
+            }
+          }
         }
+      };
+
+      if (lim == 1) {
+        run_all(std::integral_constant<int32_t, 1>{});
+      } else {
+        run_all(std::integral_constant<int32_t, 4>{});
       }
     }
     return;
@@ -2091,7 +2111,8 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w13_iq2s_soa_fdot2_opt(
       for (int32_t t = 0; t < lim; ++t) {
         opt_wave32_reduce_sum4(ag0_s[cs][t], au0_s[cs][t], ag1_s[cs][t], au1_s[cs][t]);
         if (lane == 0) {
-          const size_t base = static_cast<size_t>(s_slot[t]) * static_cast<size_t>(logical_inter) +
+          const size_t base = static_cast<size_t>(bucket_slot[tk.bucket_start + t]) *
+                                  static_cast<size_t>(logical_inter) +
                               static_cast<size_t>(r0);
           mid_out[base] = hip_gemm_moe::situ_f32(ag0_s[cs][t], au0_s[cs][t], situ_beta, situ_lb);
           mid_out[base + 1u] = hip_gemm_moe::situ_f32(ag1_s[cs][t], au1_s[cs][t], situ_beta, situ_lb);
@@ -2151,10 +2172,10 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_w2_iq3s_soa_fdot2_opt(
     return inkwell_moe_soa::hip_kernels::dev_pack_f4x2_seq_to_u4(x0, x1);
   };
 
-  // 4 KiB codebook + up to 24*512B = 12 KiB mid_in staging (16 KiB total -> 3..4 WGs/WGP!).
+  // 4 KiB codebook + up to 32*512B = 16 KiB mid_in staging (20 KiB total <= 21.8 KiB -> 3 WGs/WGP!).
   alignas(16) __shared__ uint2 s_cb3_f16[512];
   __shared__ union {
-    alignas(16) uint4 all[24][32];
+    alignas(16) uint4 all[32][32];
     alignas(16) uint4 buf[2][kMaxCnt][32];
   } s_mid;
   __shared__ int32_t s_slot[kMaxCnt];
@@ -2167,7 +2188,7 @@ __global__ void __launch_bounds__(256, 3) k_vellum_moe_w2_iq3s_soa_fdot2_opt(
     s_slot[tid] = bucket_slot[tk.bucket_start + tid];
   }
 
-  const bool all_in_lds = (lim * nb_logic <= 24);
+  const bool all_in_lds = (lim * nb_logic <= 32);
   if (all_in_lds) {
     for (int32_t tb = wave; tb < lim * nb_logic; tb += 8) {
       const int32_t t = tb / nb_logic;
@@ -2370,22 +2391,20 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w2_iq2s_soa_fdot2_opt(
     return inkwell_moe_soa::hip_kernels::dev_pack_f4x2_seq_to_u4(x0, x1);
   };
 
+  // 16 KiB codebook + 32*512B = 16 KiB mid_in staging = 32,768 B exact (2 full WGs/WGP!).
+  // Covers ALL lim <= 8 @ inter=1024 (nb_logic=4) with zero inner barriers & 2-deep weight prefetch.
   alignas(16) __shared__ uint4 s_cb[1024];
   __shared__ union {
-    alignas(16) uint4 all[16][32];
+    alignas(16) uint4 all[32][32];
     alignas(16) uint4 buf[2][kMaxCnt][32];
   } s_mid;
-  __shared__ int32_t s_slot[kMaxCnt];
 
 #pragma unroll
   for (int32_t i = tid; i < 1024; i += 256) {
     s_cb[i] = inkwell_moe_soa::hip_kernels::dev_u64_bytes_to_fp16x8(iq2s_cb[i]);
   }
-  if (tid < lim) {
-    s_slot[tid] = bucket_slot[tk.bucket_start + tid];
-  }
 
-  const bool all_in_lds = (lim <= 4) && (lim * nb_logic <= 16);
+  const bool all_in_lds = (lim * nb_logic <= 32);
   if (all_in_lds) {
     for (int32_t tb = wave; tb < lim * nb_logic; tb += 8) {
       const int32_t t = tb / nb_logic;
@@ -2396,7 +2415,7 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w2_iq2s_soa_fdot2_opt(
     }
     hip_gemm_moe::hip_kernels::lds_wg_barrier();
 
-    // 128 rows/WG, ZERO inner barriers for cnt <= 4 @ inter=1024!
+    // 128 rows/WG, ZERO inner barriers for ALL lim <= 8 @ inter=1024 + 2-deep weight prefetch!
 #pragma unroll 1
     for (int32_t step = 0; step < 4; ++step) {
       const int32_t rg = static_cast<int32_t>(blockIdx.x) * 32 + step * 8 + wave;
@@ -2406,39 +2425,66 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w2_iq2s_soa_fdot2_opt(
           exp_ptr + static_cast<size_t>(rg) * static_cast<size_t>(nb_stored) * vellum_moe_soa::kIq2SW13SoaGrp320Bytes;
       const uint2* d_ptr = d_base + static_cast<size_t>(rg) * static_cast<size_t>(nb_stored);
 
-      float a0[4]{}, a1[4]{}, a2[4]{}, a3[4]{};
-      for (int32_t b = 0; b < nb_logic; ++b) {
-        const uint8_t* blk = grp_ptr + static_cast<size_t>(b) * vellum_moe_soa::kIq2SW13SoaGrp320Bytes;
-        const uint2 qsg4 = reinterpret_cast<const uint2*>(blk)[lane];
-        const uint2 meta4 = reinterpret_cast<const uint2*>(blk + 256u)[ib];
-        const uint2 d4 = d_ptr[b];
+      auto run_all = [&](auto cap_tag) __attribute__((always_inline)) {
+        constexpr int32_t kCap = decltype(cap_tag)::value;
+        float a0[kCap]{}, a1[kCap]{}, a2[kCap]{}, a3[kCap]{};
+        if (nb_logic > 0) {
+          uint2 qsg4 = reinterpret_cast<const uint2*>(grp_ptr)[lane];
+          uint2 meta4 = reinterpret_cast<const uint2*>(grp_ptr + 256u)[ib];
+          uint2 d4 = d_ptr[0];
+#pragma unroll 1
+          for (int32_t b = 0; b < nb_logic; ++b) {
+            uint2 qsg4_n = make_uint2(0u, 0u), meta4_n = make_uint2(0u, 0u), d4_n = make_uint2(0u, 0u);
+            if (b + 1 < nb_logic) {
+              const uint8_t* blk_n =
+                  grp_ptr + static_cast<size_t>(b + 1) * vellum_moe_soa::kIq2SW13SoaGrp320Bytes;
+              qsg4_n = reinterpret_cast<const uint2*>(blk_n)[lane];
+              meta4_n = reinterpret_cast<const uint2*>(blk_n + 256u)[ib];
+              d4_n = d_ptr[b + 1];
+            }
 
-        fp16_vec2_t wd0[4], wd1[4], wd2[4], wd3[4];
-        const float db0 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x & 0xFFFFu, meta4.x & 0xFFFFu, d4.x & 0xFFFFu, wd0);
-        const float db1 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, wd1);
-        const float db2 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y & 0xFFFFu, meta4.y & 0xFFFFu, d4.y & 0xFFFFu, wd2);
-        const float db3 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, wd3);
+            fp16_vec2_t wd0[4], wd1[4], wd2[4], wd3[4];
+            const float db0 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x & 0xFFFFu, meta4.x & 0xFFFFu, d4.x & 0xFFFFu, wd0);
+            const float db1 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.x >> 16u, meta4.x >> 16u, d4.x >> 16u, wd1);
+            const float db2 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y & 0xFFFFu, meta4.y & 0xFFFFu, d4.y & 0xFFFFu, wd2);
+            const float db3 = opt_iq2s_decode_sr_lds(s_cb, qh_shift, hi_sc, qsg4.y >> 16u, meta4.y >> 16u, d4.y >> 16u, wd3);
 
 #pragma unroll
-        for (int32_t t = 0; t < 4; ++t) {
-          if (t < lim) {
-            const uint4 xp4 = s_mid.all[t * nb_logic + b][lane];
-            a0[t] = fmaf(db0, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd0, xp4), a0[t]);
-            a1[t] = fmaf(db1, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd1, xp4), a1[t]);
-            a2[t] = fmaf(db2, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd2, xp4), a2[t]);
-            a3[t] = fmaf(db3, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd3, xp4), a3[t]);
+            for (int32_t t = 0; t < kCap; ++t) {
+              if (t < lim) {
+                const uint4 xp4 = s_mid.all[t * nb_logic + b][lane];
+                a0[t] = fmaf(db0, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd0, xp4), a0[t]);
+                a1[t] = fmaf(db1, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd1, xp4), a1[t]);
+                a2[t] = fmaf(db2, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd2, xp4), a2[t]);
+                a3[t] = fmaf(db3, inkwell_moe_soa::hip_kernels::dev_dot_fp16x8_u4_fdot2(wd3, xp4), a3[t]);
+              }
+            }
+            qsg4 = qsg4_n; meta4 = meta4_n; d4 = d4_n;
           }
         }
-      }
-      for (int32_t t = 0; t < lim && t < 4; ++t) {
-        opt_wave32_reduce_sum4(a0[t], a1[t], a2[t], a3[t]);
-        if (lane == 0) {
-          const size_t dst = static_cast<size_t>(s_slot[t]) * static_cast<size_t>(D) + static_cast<size_t>(r0);
-          slot_out[dst + 0u] = a0[t];
-          slot_out[dst + 1u] = a1[t];
-          slot_out[dst + 2u] = a2[t];
-          slot_out[dst + 3u] = a3[t];
+#pragma unroll
+        for (int32_t t = 0; t < kCap; ++t) {
+          if (t < lim) {
+            opt_wave32_reduce_sum4(a0[t], a1[t], a2[t], a3[t]);
+            if (lane == 0) {
+              const size_t dst = static_cast<size_t>(bucket_slot[tk.bucket_start + t]) *
+                                     static_cast<size_t>(D) +
+                                 static_cast<size_t>(r0);
+              slot_out[dst + 0u] = a0[t];
+              slot_out[dst + 1u] = a1[t];
+              slot_out[dst + 2u] = a2[t];
+              slot_out[dst + 3u] = a3[t];
+            }
+          }
         }
+      };
+
+      if (lim == 1) {
+        run_all(std::integral_constant<int32_t, 1>{});
+      } else if (lim <= 4) {
+        run_all(std::integral_constant<int32_t, 4>{});
+      } else {
+        run_all(std::integral_constant<int32_t, kMaxCnt>{});
       }
     }
     return;
@@ -2500,7 +2546,9 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w2_iq2s_soa_fdot2_opt(
       for (int32_t t = 0; t < lim; ++t) {
         opt_wave32_reduce_sum4(a0_s[cs][t], a1_s[cs][t], a2_s[cs][t], a3_s[cs][t]);
         if (lane == 0) {
-          const size_t dst = static_cast<size_t>(s_slot[t]) * static_cast<size_t>(D) + static_cast<size_t>(r0);
+          const size_t dst = static_cast<size_t>(bucket_slot[tk.bucket_start + t]) *
+                                 static_cast<size_t>(D) +
+                             static_cast<size_t>(r0);
           slot_out[dst + 0u] = a0_s[cs][t];
           slot_out[dst + 1u] = a1_s[cs][t];
           slot_out[dst + 2u] = a2_s[cs][t];

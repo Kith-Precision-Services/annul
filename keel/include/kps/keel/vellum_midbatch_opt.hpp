@@ -169,9 +169,10 @@ __device__ __forceinline__ void mid_acc_ss_f32(
   ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
 }
 
-// Cooperative load + dequantize of 64 Q8_0 rows x 64 K elements across 128 threads
-// (each Wave32 loads 16 rows in 8 iterations x 2 rows; 16 lanes cooperatively fetch 17 uint32s/row).
-__device__ __forceinline__ void mid_load_q8_w16(
+// Cooperative load + dequantize of (2 * kPairs) Q8_0 rows/wave x 64 K elements
+// (each Wave32 loads kPairs*2 rows in kPairs iterations x 2 rows; 16 lanes fetch 17 uint32s/row).
+template <int32_t kPairs>
+__device__ __forceinline__ void mid_load_q8_w(
     const uint8_t* __restrict__ W_q8,
     int32_t N,
     int32_t tile_n,
@@ -181,13 +182,13 @@ __device__ __forceinline__ void mid_load_q8_w16(
     int32_t nblk,
     int32_t p,
     int32_t g,
-    uint32_t (&wu)[8],
-    uint32_t (&wlast)[8]) noexcept {
+    uint32_t (&wu)[kPairs],
+    uint32_t (&wlast)[kPairs]) noexcept {
   const size_t blk_off = static_cast<size_t>(b0) * quant::kQ8_0BlockBytes;
   const bool has_hi_blk = (b0 + 1 < nblk);
   const bool g_in = (g <= 8) || has_hi_blk;
 #pragma unroll
-  for (int32_t ri = 0; ri < 8; ++ri) {
+  for (int32_t ri = 0; ri < kPairs; ++ri) {
     const int32_t gn_w = tile_n + w_row_base + ri * 2 + p;
     if (gn_w < N && g_in) {
       const uint32_t* w32 = reinterpret_cast<const uint32_t*>(
@@ -201,8 +202,8 @@ __device__ __forceinline__ void mid_load_q8_w16(
   }
 }
 
-template <int32_t kStride>
-__device__ __forceinline__ void mid_store_q8_w16(
+template <int32_t kStride, int32_t kPairs>
+__device__ __forceinline__ void mid_store_q8_w(
     uint16_t (*sW)[kStride],
     int32_t N,
     int32_t tile_n,
@@ -213,11 +214,11 @@ __device__ __forceinline__ void mid_store_q8_w16(
     int32_t g,
     int32_t base_pair_lane,
     int32_t next_lane,
-    const uint32_t (&wu)[8],
-    const uint32_t (&wlast)[8]) noexcept {
+    const uint32_t (&wu)[kPairs],
+    const uint32_t (&wlast)[kPairs]) noexcept {
   const bool blk_ok = (g < 8) || (b0 + 1 < nblk);
 #pragma unroll
-  for (int32_t ri = 0; ri < 8; ++ri) {
+  for (int32_t ri = 0; ri < kPairs; ++ri) {
     const int32_t wr = w_row_base + ri * 2 + p;
     const int32_t gn_w = tile_n + wr;
     const uint32_t u = wu[ri];
@@ -237,6 +238,39 @@ __device__ __forceinline__ void mid_store_q8_w16(
   }
 }
 
+__device__ __forceinline__ void mid_load_q8_w16(
+    const uint8_t* __restrict__ W_q8,
+    int32_t N,
+    int32_t tile_n,
+    int32_t w_row_base,
+    size_t row_bytes,
+    int32_t b0,
+    int32_t nblk,
+    int32_t p,
+    int32_t g,
+    uint32_t (&wu)[8],
+    uint32_t (&wlast)[8]) noexcept {
+  mid_load_q8_w<8>(W_q8, N, tile_n, w_row_base, row_bytes, b0, nblk, p, g, wu, wlast);
+}
+
+template <int32_t kStride>
+__device__ __forceinline__ void mid_store_q8_w16(
+    uint16_t (*sW)[kStride],
+    int32_t N,
+    int32_t tile_n,
+    int32_t w_row_base,
+    int32_t b0,
+    int32_t nblk,
+    int32_t p,
+    int32_t g,
+    int32_t base_pair_lane,
+    int32_t next_lane,
+    const uint32_t (&wu)[8],
+    const uint32_t (&wlast)[8]) noexcept {
+  mid_store_q8_w<kStride, 8>(
+      sW, N, tile_n, w_row_base, b0, nblk, p, g, base_pair_lane, next_lane, wu, wlast);
+}
+
 template <int32_t kRowsMax>
 __device__ __forceinline__ void mid_apply_sconv4_spans(
     const float (*sOut)[kRowsMax],
@@ -251,13 +285,15 @@ __device__ __forceinline__ void mid_apply_sconv4_spans(
     uint16_t* __restrict__ hist_trace,
     int32_t n_visits,
     int32_t visit,
-    bool add_to_out) noexcept {
+    bool add_to_out,
+    int32_t sp_start = 0,
+    int32_t sp_step = 1) noexcept {
   if (c >= D || !spans || n_spans <= 0 || !hist_live) return;
   const float4 bw = *reinterpret_cast<const float4*>(weight_c4 + static_cast<size_t>(c) * 4u);
   constexpr float kInvNorm = 0.4472135955f;
   const size_t ch = static_cast<size_t>(D);
   const size_t sc = static_cast<size_t>(c);
-  for (int32_t sp_idx = 0; sp_idx < n_spans; ++sp_idx) {
+  for (int32_t sp_idx = sp_start; sp_idx < n_spans; sp_idx += sp_step) {
     const auto sp = spans[sp_idx];
     if (sp.slot < 0 || sp.n_rows <= 0) continue;
     const size_t sv_idx =
@@ -1951,10 +1987,309 @@ __global__ void __launch_bounds__(128, 8) k_midbatch_w_o_q8_wmma_32x64_sconv(
   }
   mid_lds_barrier();
 
-  if (tid < kBn) {
-    mid_apply_sconv4_spans<kBm>(
-        smem.sOut, tid, tile_n + tid, D, y_out, weight_c4, spans, n_spans,
-        hist_live, hist_trace, n_visits, visit, add_to_out);
+  mid_apply_sconv4_spans<kBm>(
+      smem.sOut, tid & 63, tile_n + (tid & 63), D, y_out, weight_c4, spans, n_spans,
+      hist_live, hist_trace, n_visits, visit, add_to_out, tid >> 6, 2);
+}
+
+// High-occupancy software-pipelined 32x32 WMMA BF16 W_o + 4-wave parallel ShortConv4 epilogue.
+// 2x more WGs than 32x64 (72 WGs across 40 CUs), half the VGPRs, full 32-lane coalesced spans.
+// Grid: (ceil(D / 32), 1, 1), Block: 128 (4 waves), LDS: 5,120 B (5.0 KiB).
+__global__ void __launch_bounds__(128, 8) k_midbatch_w_o_bf16_wmma_32x32_sconv(
+    const uint16_t* __restrict__ W_bf16,
+    const float* __restrict__ X,
+    float* __restrict__ y_out,
+    const float* __restrict__ weight_c4,
+    const hip_ops::ShortConvSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    uint16_t* __restrict__ hist_live,
+    uint16_t* __restrict__ hist_trace,
+    int32_t n_visits,
+    int32_t visit,
+    int32_t M,
+    int32_t D,
+    int32_t q_dim,
+    bool add_to_out) {
+  constexpr int32_t kBm = 32;
+  constexpr int32_t kBn = 32;
+  constexpr int32_t kBk = 32;
+
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * kBn;
+  if (tile_n >= D || M <= 0 || M > kBm || q_dim <= 0) return;
+
+  union SharedUnion {
+    struct {
+      alignas(16) uint16_t sX[kBm][kBk + 8];  // 2,560 B
+      alignas(16) uint16_t sW[kBn][kBk + 8];  // 2,560 B -> 5,120 B
+    } gemm;
+    alignas(16) float sOut[kBn][kBm];         // 4,096 B
+  };
+  __shared__ SharedUnion smem;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t wm = (wave >> 1) * 16;  // 0 or 16
+  const int32_t wn = (wave & 1) * 16;   // 0 or 16
+  const int32_t row_in_16 = lane & 15;
+
+  f32_vec8_t acc{};
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+  const int32_t ld_r = tid >> 2;        // 0..31
+  const int32_t ld_c = (tid & 3) << 3;  // 0, 8, 16, 24
+  const float* x_row = (ld_r < M) ? (X + static_cast<size_t>(ld_r) * static_cast<size_t>(q_dim)) : nullptr;
+  const uint16_t* w_row =
+      (tile_n + ld_r < D) ? (W_bf16 + static_cast<size_t>(tile_n + ld_r) * static_cast<size_t>(q_dim)) : nullptr;
+
+  auto load_tile = [&](int32_t k0, uint4& xv, uint4& wv) __attribute__((always_inline)) {
+    const int32_t gk = k0 + ld_c;
+    const bool k_ok = (gk + 7 < q_dim);
+    xv = (x_row && k_ok)
+             ? mid_pack_bf16_u4(*reinterpret_cast<const float4*>(x_row + gk),
+                                *reinterpret_cast<const float4*>(x_row + gk + 4))
+             : make_uint4(0u, 0u, 0u, 0u);
+    wv = (w_row && k_ok) ? *reinterpret_cast<const uint4*>(w_row + gk) : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  if (q_dim > 0) {
+    uint4 xv, wv;
+    load_tile(0, xv, wv);
+    *reinterpret_cast<uint4*>(&smem.gemm.sX[ld_r][ld_c]) = xv;
+    *reinterpret_cast<uint4*>(&smem.gemm.sW[ld_r][ld_c]) = wv;
+    mid_lds_barrier();
+  }
+
+  for (int32_t k0 = 0; k0 < q_dim; k0 += kBk) {
+    const int32_t k_next = k0 + kBk;
+    const bool has_next = (k_next < q_dim);
+    uint4 nx{}, nw{};
+    if (has_next) load_tile(k_next, nx, nw);
+
+#pragma unroll
+    for (int32_t ks = 0; ks < kBk; ks += 16) {
+      const bf16_vec16_t fa = mid_ld_frag16(&smem.gemm.sX[wm + row_in_16][ks]);
+      const bf16_vec16_t fb = mid_ld_frag16(&smem.gemm.sW[wn + row_in_16][ks]);
+      acc = mid_wmma_bf16(fa, fb, acc);
+    }
+
+    if (has_next) {
+      mid_lds_barrier();
+      *reinterpret_cast<uint4*>(&smem.gemm.sX[ld_r][ld_c]) = nx;
+      *reinterpret_cast<uint4*>(&smem.gemm.sW[ld_r][ld_c]) = nw;
+      mid_lds_barrier();
+    }
+  }
+
+  mid_lds_barrier();
+  const int32_t col = lane & 15;
+  const int32_t half_off = lane >> 4;
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    const int32_t gm = wm + i * 2 + half_off;
+    if (gm < M) smem.sOut[wn + col][gm] = acc[i];
+  }
+  mid_lds_barrier();
+
+  mid_apply_sconv4_spans<kBm>(
+      smem.sOut, lane, tile_n + lane, D, y_out, weight_c4, spans, n_spans,
+      hist_live, hist_trace, n_visits, visit, add_to_out, wave, 4);
+}
+
+// High-occupancy software-pipelined 32x32 WMMA Q8_0 W_o + 4-wave parallel ShortConv4 epilogue.
+// 2x more WGs than 32x64 (72 WGs across 40 CUs), ~half VGPRs (kPairs=4), full 32-lane coalesced spans.
+// Grid: (ceil(D / 32), 1, 1), Block: 128 (4 waves), LDS: 9,216 B (9.0 KiB).
+__global__ void __launch_bounds__(128, 6) k_midbatch_w_o_q8_wmma_32x32_sconv(
+    const uint8_t* __restrict__ W_q8,
+    const float* __restrict__ X,
+    float* __restrict__ y_out,
+    const float* __restrict__ weight_c4,
+    const hip_ops::ShortConvSpanDesc* __restrict__ spans,
+    int32_t n_spans,
+    uint16_t* __restrict__ hist_live,
+    uint16_t* __restrict__ hist_trace,
+    int32_t n_visits,
+    int32_t visit,
+    int32_t M,
+    int32_t D,
+    int32_t q_dim,
+    bool add_to_out) {
+  constexpr int32_t kBm = 32;
+  constexpr int32_t kBn = 32;
+  constexpr int32_t kBk = 64;
+
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * kBn;
+  if (tile_n >= D || M <= 0 || M > kBm || q_dim <= 0) return;
+
+  union SharedUnion {
+    struct {
+      alignas(16) uint16_t sX[kBm][kBk + 8];  // 4,608 B
+      alignas(16) uint16_t sW[kBn][kBk + 8];  // 4,608 B -> 9,216 B
+    } gemm;
+    alignas(16) float sOut[kBn][kBm];         // 4,096 B
+  };
+  __shared__ SharedUnion smem;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t wm = (wave >> 1) * 16;  // 0 or 16
+  const int32_t wn = (wave & 1) * 16;   // 0 or 16
+  const int32_t row_in_16 = lane & 15;
+  const int32_t nblk = q_dim >> 5;
+  const size_t row_bytes = static_cast<size_t>(nblk) * quant::kQ8_0BlockBytes;
+
+  f32_vec8_t acc{};
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+  const int32_t x_r = tid >> 3;        // 0..15
+  const int32_t x_c = (tid & 7) << 3;  // 0..56 step 8
+  const int32_t p = lane >> 4;
+  const int32_t g = lane & 15;
+  const int32_t base_pair_lane = p << 4;
+  const int32_t next_lane = base_pair_lane + ((g < 15) ? (g + 1) : 15);
+  const int32_t w_row_base = wave * 8;  // 4 waves x 8 rows = 32 rows
+
+  auto load_x_pair = [&](int32_t b0, uint4& xv0, uint4& xv1) __attribute__((always_inline)) {
+    const int32_t g_col = (b0 << 5) + x_c;
+    const bool k_ok = (g_col + 7 < q_dim);
+    if (x_r < M && k_ok) {
+      const float* p0 = X + static_cast<size_t>(x_r) * static_cast<size_t>(q_dim) + g_col;
+      xv0 = mid_pack_bf16_u4(*reinterpret_cast<const float4*>(p0), *reinterpret_cast<const float4*>(p0 + 4));
+    } else {
+      xv0 = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if ((x_r + 16) < M && k_ok) {
+      const float* p1 = X + static_cast<size_t>(x_r + 16) * static_cast<size_t>(q_dim) + g_col;
+      xv1 = mid_pack_bf16_u4(*reinterpret_cast<const float4*>(p1), *reinterpret_cast<const float4*>(p1 + 4));
+    } else {
+      xv1 = make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+
+  if (nblk > 0) {
+    uint4 xv0, xv1;
+    uint32_t wu[4], wlast[4];
+    load_x_pair(0, xv0, xv1);
+    mid_load_q8_w<4>(W_q8, D, tile_n, w_row_base, row_bytes, 0, nblk, p, g, wu, wlast);
+    *reinterpret_cast<uint4*>(&smem.gemm.sX[x_r][x_c]) = xv0;
+    *reinterpret_cast<uint4*>(&smem.gemm.sX[x_r + 16][x_c]) = xv1;
+    mid_store_q8_w<kBk + 8, 4>(
+        smem.gemm.sW, D, tile_n, w_row_base, 0, nblk, p, g, base_pair_lane, next_lane, wu, wlast);
+    mid_lds_barrier();
+  }
+
+  for (int32_t b0 = 0; b0 < nblk; b0 += 2) {
+    const int32_t b_next = b0 + 2;
+    const bool has_next = (b_next < nblk);
+    uint4 nx0{}, nx1{};
+    uint32_t nwu[4]{}, nwlast[4]{};
+    if (has_next) {
+      load_x_pair(b_next, nx0, nx1);
+      mid_load_q8_w<4>(W_q8, D, tile_n, w_row_base, row_bytes, b_next, nblk, p, g, nwu, nwlast);
+    }
+
+#pragma unroll
+    for (int32_t ks = 0; ks < kBk; ks += 16) {
+      const bf16_vec16_t fa = mid_ld_frag16(&smem.gemm.sX[wm + row_in_16][ks]);
+      const bf16_vec16_t fb = mid_ld_frag16(&smem.gemm.sW[wn + row_in_16][ks]);
+      acc = mid_wmma_bf16(fa, fb, acc);
+    }
+
+    if (has_next) {
+      mid_lds_barrier();
+      *reinterpret_cast<uint4*>(&smem.gemm.sX[x_r][x_c]) = nx0;
+      *reinterpret_cast<uint4*>(&smem.gemm.sX[x_r + 16][x_c]) = nx1;
+      mid_store_q8_w<kBk + 8, 4>(
+          smem.gemm.sW, D, tile_n, w_row_base, b_next, nblk, p, g, base_pair_lane, next_lane, nwu, nwlast);
+      mid_lds_barrier();
+    }
+  }
+
+  mid_lds_barrier();
+  const int32_t col = lane & 15;
+  const int32_t half_off = lane >> 4;
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    const int32_t gm = wm + i * 2 + half_off;
+    if (gm < M) smem.sOut[wn + col][gm] = acc[i];
+  }
+  mid_lds_barrier();
+
+  mid_apply_sconv4_spans<kBm>(
+      smem.sOut, lane, tile_n + lane, D, y_out, weight_c4, spans, n_spans,
+      hist_live, hist_trace, n_visits, visit, add_to_out, wave, 4);
+}
+
+// High-CU exact small-N GEMV/GEMM (F32 or BF16 weights x F32 or BF16 acts, e.g. MoE router N=128)
+// for M = 9..128. Replaces 2..4 WG WMMA with N*ceil(M/32) = 128..512 WGs, 0 B LDS, 0 barriers.
+// Grid: (N, ceil(M / 32), 1), Block: 128 (4 waves x 8 rows/wave). Requires (K & 3) == 0.
+template <bool kBf16W, bool kBf16X>
+__global__ void __launch_bounds__(128, 8) k_midbatch_gemv_1row_wg_mr32(
+    const void* __restrict__ W,
+    const void* __restrict__ X,
+    const float* __restrict__ bias,
+    float* __restrict__ Y,
+    int32_t M,
+    int32_t N,
+    int32_t K) {
+  const int32_t n = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 32 + wave * 8;
+  if (n >= N || m_base >= M || K <= 0) return;
+
+  const int32_t m_lim = (M - m_base < 8) ? (M - m_base) : 8;
+  const size_t w_row_off = static_cast<size_t>(n) * static_cast<size_t>(K);
+
+  float acc[8]{};
+#pragma unroll
+  for (int32_t t = 0; t < 8; ++t) acc[t] = 0.0f;
+
+  for (int32_t k = lane * 4; k < K; k += 128) {
+    float4 w4;
+    if constexpr (kBf16W) {
+      const uint2 wb = *reinterpret_cast<const uint2*>(
+          reinterpret_cast<const uint16_t*>(W) + w_row_off + static_cast<size_t>(k));
+      w4.x = mid_bf16_to_f32(static_cast<uint16_t>(wb.x & 0xffffu));
+      w4.y = mid_bf16_to_f32(static_cast<uint16_t>(wb.x >> 16u));
+      w4.z = mid_bf16_to_f32(static_cast<uint16_t>(wb.y & 0xffffu));
+      w4.w = mid_bf16_to_f32(static_cast<uint16_t>(wb.y >> 16u));
+    } else {
+      w4 = *reinterpret_cast<const float4*>(
+          reinterpret_cast<const float*>(W) + w_row_off + static_cast<size_t>(k));
+    }
+#pragma unroll
+    for (int32_t t = 0; t < 8; ++t) {
+      if (t < m_lim) {
+        const size_t xoff = static_cast<size_t>(m_base + t) * static_cast<size_t>(K) + static_cast<size_t>(k);
+        if constexpr (kBf16X) {
+          const uint2 xb = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(X) + xoff);
+          const float x0 = mid_bf16_to_f32(static_cast<uint16_t>(xb.x & 0xffffu));
+          const float x1 = mid_bf16_to_f32(static_cast<uint16_t>(xb.x >> 16u));
+          const float x2 = mid_bf16_to_f32(static_cast<uint16_t>(xb.y & 0xffffu));
+          const float x3 = mid_bf16_to_f32(static_cast<uint16_t>(xb.y >> 16u));
+          acc[t] = fmaf(w4.x, x0, fmaf(w4.y, x1, fmaf(w4.z, x2, fmaf(w4.w, x3, acc[t]))));
+        } else {
+          const float4 x4 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(X) + xoff);
+          acc[t] = fmaf(w4.x, x4.x, fmaf(w4.y, x4.y, fmaf(w4.z, x4.z, fmaf(w4.w, x4.w, acc[t]))));
+        }
+      }
+    }
+  }
+
+  const float b = bias ? bias[n] : 0.0f;
+#pragma unroll
+  for (int32_t t = 0; t < 8; ++t) {
+    if (t < m_lim) {
+      const float s = mid_warp_sum32(acc[t]);
+      if (lane == 0) {
+        Y[static_cast<size_t>(m_base + t) * static_cast<size_t>(N) + static_cast<size_t>(n)] = s + b;
+      }
+    }
   }
 }
 
