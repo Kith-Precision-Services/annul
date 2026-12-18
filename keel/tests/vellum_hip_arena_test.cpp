@@ -1037,9 +1037,56 @@ void test_uma_120gib_budget_and_shared_500k_elastic_kv_lru_eviction() {
   assert(kv.slot_state(2).seq_len == 0);
 }
 
+void test_banded_visit_lifecycle() {
+  PagedKvConfig cfg{};
+  cfg.max_slots = 2;
+  cfg.n_swa_visits = 1;
+  cfg.n_global_visits = 2;
+  cfg.global_pool_pages = 8;
+  cfg.max_global_ctx = 256;
+  cfg.page_tokens = 64;
+  std::array<bool, 8> live{};
+  int fail = -1;
+  cfg.acquire_global = [&](uint32_t page, std::string&) {
+    assert(page < live.size() && !live[page]);
+    if (int(page) == fail) return false;
+    return live[page] = true;
+  };
+  cfg.release_global = [&](uint32_t page) {
+    assert(page < live.size() && live[page]);
+    live[page] = false;
+  };
+  auto resident = [&] { return std::count(live.begin(), live.end(), true); };
+  VellumPagedKvManager kv(cfg);
+  std::string err;
+  assert(kv.alloc_slot(0, 256, 100, err) && kv.alloc_slot(1, 256, 101, err));
+  assert(resident() == 0);
+  fail = 3;
+  assert(!kv.advance_tokens(0, 65, err));
+  assert(resident() == 0 && kv.global_free_pages() == 8 && kv.slot_state(0).seq_len == 0);
+  fail = -1;
+  assert(kv.advance_tokens(0, 65, err) && kv.advance_tokens(1, 64, err));
+  assert(resident() == 6);
+  kv.free_slot(0);
+  assert(resident() == 2);
+  KvRepackReceipt receipt{};
+  auto move = [&](KvPoolKind, uint32_t dst, uint32_t src, size_t, std::string&) {
+    assert(live[dst] && live[src]);
+    return true;
+  };
+  assert(!kv.compact_kv_pages(receipt, err, [](auto&&...) { return false; }, {}, false));
+  assert(resident() == 2);
+  assert(kv.compact_kv_pages(receipt, err, move, {}, false));
+  assert(resident() == 2 && live[0] && live[1]);
+  assert(kv.advance_tokens(1, 65, err) && resident() == 4);
+  assert(kv.rollback_slot(1, 64, err) && resident() == 2);
+  assert(kv.reset_slot_for_scope(1, 102, err) && resident() == 0);
+}
+
 }  // namespace
 
 int main() {
+  test_banded_visit_lifecycle();
   test_uma_slab_arena_budget_exhaustion_and_reuse();
   test_paged_kv_4slot_and_8slot_1m_and_swa_wraparound();
   test_shortconv_history_snapshot_commit_and_wipe();

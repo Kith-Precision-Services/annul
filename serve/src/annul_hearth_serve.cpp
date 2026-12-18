@@ -50,6 +50,7 @@ struct CliOptions {
   int32_t ctx{131072};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   int64_t kv_pool_tokens{0};
+  bool elastic_global_kv{false};
   std::string hsaco_path;
   kps::serve::HearthSpeculativeMode speculative{kps::serve::HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
@@ -79,6 +80,7 @@ void print_usage(const char* argv0) {
       << "  --slots <N>                    Concurrent KV slots 1..64 (default: 28)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 131072)\n"
       << "  --kv-quant <tq4|tq8|fp16>      Global KV cache quantization (default: tq4)\n"
+      << "  --elastic-global-kv            AQL: back global KV payload in reclaimable bands\n"
       << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
       << "  --hsaco <path>                 Path to Catalyst HSACO kernel bundle\n"
       << "  --speculative <ngram-map-k|none> Speculative decoding mode (default: ngram-map-k)\n"
@@ -247,6 +249,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         err = "invalid --kv-quant (expected tq4|tq8|fp16): " + std::string(v);
         return false;
       }
+    } else if (arg == "--elastic-global-kv") {
+      opts.elastic_global_kv = true;
     } else if (arg == "--kv-pool-tokens") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -341,6 +345,7 @@ int main(int argc, char** argv) {
   init_opts.max_slots = opts.slots;
   init_opts.max_ctx_per_slot = opts.ctx;
   init_opts.total_global_kv_tokens = opts.kv_pool_tokens;
+  init_opts.elastic_global_kv = opts.elastic_global_kv;
   init_opts.enable_aql_rings = opts.enable_aql_rings;
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.catalyst_hsaco_path = opts.hsaco_path;

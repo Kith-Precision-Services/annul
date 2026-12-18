@@ -168,6 +168,7 @@ namespace detail {
 }  // namespace detail
 
 class CudaRuntime {
+  friend class CudaKvRuntime;
  public:
   CudaRuntime() = default;
   ~CudaRuntime() { shutdown(); }

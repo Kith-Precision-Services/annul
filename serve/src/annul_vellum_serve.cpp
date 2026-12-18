@@ -87,6 +87,7 @@ struct CliOptions {
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   bool kv_quant_set{false};
   int64_t kv_pool_tokens{0};
+  bool elastic_global_kv{false};
   bool kv_pool_set{false};
   int32_t draft_max{2};
   int32_t prefill_chunk{1024};
@@ -130,6 +131,7 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                      Max context tokens per slot (default: 1048576)\n"
       << "  --default-max-tokens <N>       Default max_tokens when omitted by caller (default: 4096)\n"
       << "  --kv-quant <tq4|tq8|fp16>      Global KV cache quantization (default: tq4)\n"
+      << "  --elastic-global-kv            AQL, Metal or CUDA VMM: demand-backed global KV payload\n"
       << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
       << "  --draft-max <N>                Max DSpark draft tokens per lane 0..3 (default: 2)\n"
       << "  --prefill-chunk <N>            Max prefill chunk rows per slot (default: 1024)\n"
@@ -274,6 +276,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.kv_quant_set = true;
+    } else if (arg == "--elastic-global-kv") {
+      opts.elastic_global_kv = true;
     } else if (arg == "--kv-pool-tokens") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -413,6 +417,7 @@ int main(int argc, char** argv) {
   init_opts.max_slots = opts.slots;
   init_opts.max_ctx_per_slot = opts.ctx;
   init_opts.total_global_kv_tokens = opts.kv_pool_tokens;
+  init_opts.elastic_global_kv = opts.elastic_global_kv;
   if (opts.kv_pool_tokens > 0 &&
       opts.kv_pool_tokens <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
     init_opts.kv_pool_tokens = static_cast<uint32_t>(opts.kv_pool_tokens);

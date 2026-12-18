@@ -949,6 +949,10 @@ class VellumServer {
     out += ",\"global_kv_quant\":";
     out += vellum_json::quote(kps::keel::tq_kv::kv_quant_mode_name(cfg_.kv_quant));
     out += ",\"kv_pool_tokens\":" + std::to_string(cfg_.kv_pool_tokens);
+    if (const auto reserved = backend_.global_payload_reserved_bytes()) {
+      out += ",\"global_payload_reserved_bytes\":" + std::to_string(reserved);
+      out += ",\"global_payload_backed_bytes\":" + std::to_string(backend_.global_payload_backed_bytes());
+    }
     out += ",\"dspark_ready\":";
     out += (cfg_.enable_dspark && backend_.dspark_ready()) ? "true" : "false";
     out += ",\"solospec_ready\":";

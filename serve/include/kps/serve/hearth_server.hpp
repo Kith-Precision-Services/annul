@@ -743,6 +743,7 @@ class HearthServer {
     out += ",\"total_token_capacity\":" + std::to_string(kv.total_token_capacity);
     out += ",\"active_tokens\":" + std::to_string(kv.active_tokens);
     out += ",\"global_kv_bytes\":" + std::to_string(kv.global_kv_bytes);
+    out += ",\"backed_global_kv_bytes\":" + std::to_string(kv.backed_global_kv_bytes);
     out += ",\"swa_kv_bytes\":" + std::to_string(kv.swa_kv_bytes);
     out += ",\"global_kv_quant\":";
     out += hearth_json::quote(kps::keel::tq_kv::kv_quant_mode_name(kv.global_kv_quant));

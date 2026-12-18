@@ -580,6 +580,7 @@ struct ExecutorConfig {
   float dspark_temperature{0.0f};
   kps::keel::tq_kv::VellumKvQuantMode global_kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
   uint32_t kv_pool_tokens{0u};
+  bool elastic_global_kv{false};
   std::string mapped_rows_path;
 };
 
@@ -2263,6 +2264,7 @@ inline ExecutorCliParsed parse_executor_cli(int argc, char** argv) {
   kps::keel::tq_kv::VellumKvQuantMode cli_kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
   bool cli_kv_pool_set = false;
   uint32_t cli_kv_pool_tokens = 0u;
+  bool elastic_global_kv = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--kv-quant" || arg == "--kv-mode") {
@@ -2281,6 +2283,10 @@ inline ExecutorCliParsed parse_executor_cli(int argc, char** argv) {
     if (arg.starts_with(kKvPrefix)) {
       cli_kv_quant = parse_kv_quant_mode(arg.substr(kKvPrefix.size()));
       cli_kv_set = true;
+      continue;
+    }
+    if (arg == "--elastic-global-kv") {
+      elastic_global_kv = true;
       continue;
     }
     if (arg == "--kv-pool-tokens") {
@@ -2355,6 +2361,7 @@ inline ExecutorCliParsed parse_executor_cli(int argc, char** argv) {
   } else if (const char* km = std::getenv("ANNUL_VELLUM_KV_MODE"); km && *km) {
     cfg.global_kv_quant = parse_kv_quant_mode(km);
   }
+  cfg.elastic_global_kv = elastic_global_kv;
   if (cli_kv_pool_set) {
     cfg.kv_pool_tokens = cli_kv_pool_tokens;
   } else if (const char* kp = std::getenv("ANNUL_VELLUM_KV_POOL_TOKENS"); kp && *kp) {
@@ -2405,6 +2412,7 @@ int main(int argc, char** argv) try {
   init_opts.max_slots = static_cast<int32_t>(cfg.lanes);
   init_opts.max_ctx_per_slot = cfg.capacity;
   init_opts.kv_pool_tokens = cfg.kv_pool_tokens;
+  init_opts.elastic_global_kv = cfg.elastic_global_kv;
   init_opts.global_kv_quant = cfg.global_kv_quant;
   init_opts.enable_dspark = cfg.enable_dspark;
 #if defined(ANNUL_HAS_CATALYST_AQL)

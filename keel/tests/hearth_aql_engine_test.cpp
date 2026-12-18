@@ -187,6 +187,22 @@ std::vector<float> run_mode(
   assert(eng.alloc_slot(0, 512, 1001, err));
   assert(eng.alloc_slot(1, 512, 1002, err));
 
+  // Slot 2 is not allocated: preparing it must undo the first sibling's
+  // speculative page reservation without exposing any partially bound frame.
+  {
+    HearthMixedFrame rejected{};
+    std::array<int32_t, 1> tok{1};
+    rejected.decode_owners = 2;
+    rejected.decode[0] = {0, 0, 1, tok, false};
+    rejected.decode[1] = {2, 0, 1, tok, false};
+    HearthForwardOutput ignored{};
+    assert(!eng.forward_mixed_frame(rejected, ignored, err));
+    assert(err.find("unallocated slot") != std::string::npos);
+    assert(eng.kv_pool_stats().active_pages == 0);
+    assert(eng.slot_state(0).kv_pages_resident == 0);
+    err.clear();
+  }
+
   // Prefill 4 tokens on slot 0.
   std::array<int32_t, 4> prompt{1, 5, 11, 19};
   HearthMixedFrame pf{};
