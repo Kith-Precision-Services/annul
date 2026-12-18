@@ -12,6 +12,8 @@
 //      zeroing KV + ShortConv + DSpark state cleanly with zero cross-slot contamination).
 
 #include "kps/keel/vellum_hip_engine.hpp"
+#include "kps/keel/vellum_midbatch_opt.hpp"
+#include "kps/keel/vellum_qkv_ctrl_opt.hpp"
 
 #include <array>
 #include <bit>
@@ -87,6 +89,63 @@ struct InkwellStateComparison {
       history("convFFN", kv.sconv_pf_live, e.arch_.hidden);
     }
     std::printf("state pos=%d keep=%d mismatches=%d\n", pos, keep, mismatches);
+  }
+
+  static void verify_live_hsaco_m1_m6_symbols(const char* hsaco_path) {
+    VellumHipEngine eng;
+    VellumHipInitOptions opts{};
+    opts.catalyst_hsaco_path = hsaco_path;
+    opts.max_slots = 1;
+    opts.kv_page_tokens = 64;
+    opts.swa_ring_tokens = 2048;
+    std::string err;
+    if (!eng.init(opts, err)) {
+      std::fprintf(stderr, "skip live HSACO M1-M6 symbol check (%s)\n", err.c_str());
+      return;
+    }
+    const auto& k = eng.k_;
+    // M1/M2/M3/M4/M5/M6 representative kernel handles must all resolve cleanly.
+    assert(k.attnres_rmsnorm_bf16_tq4_fwht128 != nullptr);
+    assert(k.attnres_rmsnorm_bf16_3_tq4_fwht128 != nullptr);
+    assert(k.attnres_msggate_qkv_shared_cur_wmma != nullptr);
+    assert(k.attnres_msggate_norm_down_wmma_1 != nullptr);
+    assert(k.attnres_msggate_norm_down_wmma_3 != nullptr);
+    assert(k.msggate_apply_slabs_3_mbf_mr2 != nullptr);
+    assert(k.flash_attn_swa_decode_wmma_gqa3_qhead_f16 != nullptr);
+    assert(k.flash_attn_solospec_wmma_gqa3_tq4_opt != nullptr);
+    assert(k.vellum_moe_w13_iq3s_soa_fdot2_opt_c4 != nullptr);
+    assert(k.engine_fused_router_gemv_top8_tickets[0] != nullptr);
+    assert(k.mb_commit_slots_kv_f16 != nullptr);
+    assert(k.mb_commit_slots_kv_tq4 != nullptr);
+    assert(k.mb_commit_slots_kv_tq8 != nullptr);
+    assert(k.mb_commit_slots_sconv != nullptr);
+    assert(k.mb_msggate_qkv_shared_cur_16 != nullptr);
+    assert(k.mb_msggate_qkv_shared_cur_32 != nullptr);
+    assert(k.mb_msggate_qkv_msg_add_16 != nullptr);
+    assert(k.mb_msggate_qkv_msg_add_32 != nullptr);
+    assert(k.mb_msggate_qkv_norm_down_16 != nullptr);
+    assert(k.mb_msggate_qkv_norm_down_32 != nullptr);
+    assert(k.mb_msggate_qkv_norm_down_splitk_16 != nullptr);
+    assert(k.mb_msggate_qkv_norm_down_splitk_32 != nullptr);
+    assert(k.mb_msggate_norm_down_splitk_reduce != nullptr);
+    assert(k.mb_msggate_qkv_up_combine_16 != nullptr);
+    assert(k.mb_msggate_qkv_up_combine_32 != nullptr);
+    assert(k.mb_msggate_qkv_up_combine_swa_16 != nullptr);
+    assert(k.mb_msggate_qkv_up_combine_swa_32 != nullptr);
+    assert(k.mb_bf16_wmma_32x64_fused6_f32 != nullptr);
+    assert(k.mb_bf16_wmma_32x64_fused6_bf16 != nullptr);
+    assert(k.mb_q8_0_wmma_32x64_fused6_f32 != nullptr);
+    assert(k.mb_q8_0_wmma_32x64_fused6_bf16 != nullptr);
+    assert(k.mb_w_o_bf16_wmma_32x64_sconv != nullptr);
+    assert(k.mb_w_o_q8_wmma_32x64_sconv != nullptr);
+    assert(k.mb_router_top8_tickets_multi != nullptr);
+    assert(k.mb_moe_w13_wmma16[0] != nullptr && k.mb_moe_w13_wmma16[1] != nullptr &&
+           k.mb_moe_w13_wmma16[3] != nullptr);
+    assert(k.mb_moe_w13_wmma32[0] != nullptr && k.mb_msggate_qkv_msg_add_32 != nullptr &&
+           k.mb_moe_w13_wmma32[1] != nullptr && k.mb_moe_w13_wmma32[3] != nullptr);
+    assert(k.mb_moe_w2_wmma16[0] != nullptr && k.mb_moe_w2_wmma16[1] != nullptr);
+    assert(k.mb_moe_w2_wmma32[0] != nullptr && k.mb_moe_w2_wmma32[1] != nullptr);
+    eng.shutdown();
   }
 };
 }  // namespace kps::keel
@@ -648,6 +707,31 @@ void test_inkwell_wave10_unified_memory_and_gates() {
     a.swa_ring = 2048;
     assert(!VellumHipEngine::inkwell_lease_rows(a, opts));
   }
+  {
+    kps::keel::VellumArchConfig va{};
+    va.is_looped = true;
+    va.hidden = 2304;
+    va.n_q_heads = 24;
+    va.head_dim = 128;
+    va.n_kv_heads = 8;
+    va.swa_window = 1024;
+    va.swa_ring = 1152;
+    kps::keel::VellumHipInitOptions vopts{};
+    vopts.max_slots = 28;
+    vopts.kv_page_tokens = 64;
+    for (int rows : {2048, 4096, 8192}) {
+      vopts.ink_prefill_rows = rows;
+      assert(VellumHipEngine::inkwell_lease_rows(va, vopts) == rows);
+    }
+    vopts.max_slots = 64;
+    vopts.ink_prefill_rows = 8192;
+    assert(VellumHipEngine::inkwell_lease_rows(va, vopts) == 8192);
+    vopts.max_slots = 65;
+    assert(!VellumHipEngine::inkwell_lease_rows(va, vopts));
+    vopts.max_slots = 28;
+    va.swa_ring = 1088;
+    assert(!VellumHipEngine::inkwell_lease_rows(va, vopts));
+  }
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(32905, 4096) == 4096);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(65536, 8192) == 4096);
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(65537, 4096) == 2048);
@@ -657,7 +741,7 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(VellumHipEngine::select_inkwell_subframe_max_rows(524288) == 256);
 
   // 5. Gate 2: kInkwellSconvTailCap == 256 + rollback floor clamp.
-  static_assert(VellumHipEngine::inkwell_sconv_tail_cap() == 256,
+  static_assert(kps::keel::VellumHipEngine::inkwell_sconv_tail_cap() == 256,
                 "Gate 2 requires kInkwellSconvTailCap == 256");
   int32_t flr = 8192;
   int32_t end = 8448;
@@ -667,6 +751,52 @@ void test_inkwell_wave10_unified_memory_and_gates() {
   assert(end == 7000 && flr == 7000);
   VellumHipEngine::clamp_sconv_tail_bounds(flr, end, 0);
   assert(end == 0 && flr == 0);
+
+  // 6. Milestone 3 & Milestone 6 POD slab / batch invariants & grid sizing helpers.
+  {
+    using namespace kps::keel;
+    static_assert(std::is_trivially_copyable_v<hip_gemm_moe::hip_kernels::Tq4QuantBf16Slabs3>);
+    static_assert(std::is_trivially_copyable_v<engine_hip_kernels::AttnResPtrs16>);
+    static_assert(std::is_trivially_copyable_v<engine_hip_kernels::RmsNormTq4Slabs3>);
+    static_assert(std::is_trivially_copyable_v<engine_hip_kernels::AttnResMsgGateSlabs>);
+    static_assert(std::is_trivially_copyable_v<midbatch_opt::MidbatchSlotCommitItem>);
+    static_assert(std::is_trivially_copyable_v<midbatch_opt::MidbatchCommitBatch>);
+    static_assert(std::is_trivially_copyable_v<midbatch_opt::MidbatchCommitPtTable>);
+    static_assert(std::is_trivially_copyable_v<midbatch_opt::MidbatchMsgGateQkvSlabs>);
+    static_assert(std::is_trivially_copyable_v<midbatch_opt::MidbatchMsgGateUpSlabs>);
+    static_assert(sizeof(midbatch_opt::MidbatchSlotCommitItem) == 28u);
+    static_assert(midbatch_opt::kMaxCommitSlotsPerBatch == 32);
+    static_assert(midbatch_opt::kMaxCommitVisits == 64);
+
+    hip_gemm_moe::hip_kernels::Tq4QuantBf16Slabs3 tq4_sl{};
+    engine_hip_kernels::RmsNormTq4Slabs3 norm_sl{};
+    engine_hip_kernels::AttnResMsgGateSlabs mg_sl{};
+    assert(sizeof(tq4_sl.src_bf16) / sizeof(tq4_sl.src_bf16[0]) == 3);
+    assert(sizeof(norm_sl.out_tq4) / sizeof(norm_sl.out_tq4[0]) == 3);
+    assert(sizeof(mg_sl.ar_out_bf16) / sizeof(mg_sl.ar_out_bf16[0]) == 3);
+
+    midbatch_opt::MidbatchCommitBatch batch{};
+    assert(batch.count == 0);
+    for (int32_t i = 0; i < midbatch_opt::kMaxCommitSlotsPerBatch; ++i) {
+      batch.items[static_cast<size_t>(i)].slot = i;
+      batch.items[static_cast<size_t>(i)].snap_seq_len = 1024 + i;
+      batch.items[static_cast<size_t>(i)].trace_idx = static_cast<int8_t>(i % 16);
+      batch.items[static_cast<size_t>(i)].path_len = 4;
+      for (int32_t j = 0; j < 4; ++j) {
+        batch.items[static_cast<size_t>(i)].path_nodes[static_cast<size_t>(j)] = static_cast<int8_t>(j);
+      }
+      ++batch.count;
+    }
+    assert(batch.count == 32);
+    assert(batch.items[31].slot == 31 && batch.items[31].snap_seq_len == 1055);
+    assert(batch.items[31].path_nodes[3] == 3);
+
+    // Mid-batch 16x64 / 32x64 tile geometry and MoE BM selection checks across M=9..112.
+    auto mb_bm = [](int32_t m) noexcept { return (m <= 64) ? 16 : 32; };
+    assert(mb_bm(16) == 16 && mb_bm(64) == 16 && mb_bm(65) == 32 && mb_bm(112) == 32);
+    assert((2304 + 63) / 64 == 36);
+    assert((9 + 15) / 16 == 1 && (32 + 15) / 16 == 2 && (33 + 31) / 32 == 2 && (112 + 31) / 32 == 4);
+  }
 }
 
 #if defined(ANNUL_HAS_CATALYST_AQL)
@@ -913,6 +1043,11 @@ int main(int argc, char** argv) {
   test_wave7b_abi_and_bf16_parity();
   test_inkwell_wave10_unified_memory_and_gates();
   run_engine_end_to_end_tests();
+#if defined(ANNUL_HAS_CATALYST_AQL)
+  if (const char* hsaco = std::getenv("ANNUL_VELLUM_TEST_HSACO"); hsaco && hsaco[0] != '\0') {
+    kps::keel::InkwellStateComparison::verify_live_hsaco_m1_m6_symbols(hsaco);
+  }
+#endif
   std::puts("vellum_hip_engine_test: ALL PASS");
   return 0;
 }

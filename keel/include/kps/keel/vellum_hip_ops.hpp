@@ -1776,7 +1776,9 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
     int32_t hidden,
     int32_t vocab_unpadded,
     float softcap) {
-  static_assert(kBm == 16 || kBm == 32, "kBm must be 16 or 32");
+  static_assert(kBm == 16 || kBm == 32 || kBm == 64 || kBm == 128,
+                "kBm must be 16, 32, 64, or 128");
+  constexpr int32_t kMSub = (kBm >= 32) ? (kBm / 32) : 1;
   using half16 = kps::keel::gpu_compat::fp16_vec16_t;
   using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
@@ -1795,7 +1797,9 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
   __shared__ alignas(16) kps::keel::gpu_compat::fp16_t sW[32][64 + 8];
   __shared__ float sRed[kBm == 16 ? 2 : 1][16][16];
 
-  float8 acc = float8{0, 0, 0, 0, 0, 0, 0, 0};
+  float8 acc[kMSub];
+#pragma unroll
+  for (int32_t ms = 0; ms < kMSub; ++ms) acc[ms] = float8{0, 0, 0, 0, 0, 0, 0, 0};
 
   // Wave-coalesced W staging: 4 waves x 8 rows/wave (2x2-pair steps); 16 lanes load 17 uint32s/row.
   const int32_t p = lane >> 4;
@@ -1806,26 +1810,30 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
 
   for (int32_t b0 = 0; b0 < n_blocks; b0 += 2) {
     const int32_t k_off = b0 << 5;
-    if constexpr (kBm == 32) {
-      const int32_t hr = tid >> 2;          // 0..31
+    if constexpr (kBm >= 32) {
+      const int32_t hr0 = tid >> 2;         // 0..31
       const int32_t hc = (tid & 3) << 4;    // 0, 16, 32, 48
-      if (hr < n_logit_rows && (k_off + hc + 16) <= hidden) {
-        const float* hp = h_norm + static_cast<size_t>(hr) * static_cast<size_t>(hidden) +
-                          static_cast<size_t>(k_off + hc);
-        const float4 h0 = *reinterpret_cast<const float4*>(hp);
-        const float4 h1 = *reinterpret_cast<const float4*>(hp + 4);
-        const float4 h2 = *reinterpret_cast<const float4*>(hp + 8);
-        const float4 h3 = *reinterpret_cast<const float4*>(hp + 12);
-        *reinterpret_cast<uint4*>(&sH[hr][hc]) = make_uint4(
-            dev_pack_f16_pair_u32(h0.x, h0.y), dev_pack_f16_pair_u32(h0.z, h0.w),
-            dev_pack_f16_pair_u32(h1.x, h1.y), dev_pack_f16_pair_u32(h1.z, h1.w));
-        *reinterpret_cast<uint4*>(&sH[hr][hc + 8]) = make_uint4(
-            dev_pack_f16_pair_u32(h2.x, h2.y), dev_pack_f16_pair_u32(h2.z, h2.w),
-            dev_pack_f16_pair_u32(h3.x, h3.y), dev_pack_f16_pair_u32(h3.z, h3.w));
-      } else {
-        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4*>(&sH[hr][hc]) = z4;
-        *reinterpret_cast<uint4*>(&sH[hr][hc + 8]) = z4;
+#pragma unroll
+      for (int32_t ms = 0; ms < kMSub; ++ms) {
+        const int32_t hr = ms * 32 + hr0;
+        if (hr < n_logit_rows && (k_off + hc + 16) <= hidden) {
+          const float* hp = h_norm + static_cast<size_t>(hr) * static_cast<size_t>(hidden) +
+                            static_cast<size_t>(k_off + hc);
+          const float4 h0 = *reinterpret_cast<const float4*>(hp);
+          const float4 h1 = *reinterpret_cast<const float4*>(hp + 4);
+          const float4 h2 = *reinterpret_cast<const float4*>(hp + 8);
+          const float4 h3 = *reinterpret_cast<const float4*>(hp + 12);
+          *reinterpret_cast<uint4*>(&sH[hr][hc]) = make_uint4(
+              dev_pack_f16_pair_u32(h0.x, h0.y), dev_pack_f16_pair_u32(h0.z, h0.w),
+              dev_pack_f16_pair_u32(h1.x, h1.y), dev_pack_f16_pair_u32(h1.z, h1.w));
+          *reinterpret_cast<uint4*>(&sH[hr][hc + 8]) = make_uint4(
+              dev_pack_f16_pair_u32(h2.x, h2.y), dev_pack_f16_pair_u32(h2.z, h2.w),
+              dev_pack_f16_pair_u32(h3.x, h3.y), dev_pack_f16_pair_u32(h3.z, h3.w));
+        } else {
+          const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+          *reinterpret_cast<uint4*>(&sH[hr][hc]) = z4;
+          *reinterpret_cast<uint4*>(&sH[hr][hc + 8]) = z4;
+        }
       }
     } else {
       const int32_t hr = tid >> 3;          // 0..15
@@ -1917,11 +1925,11 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
     }
     __syncthreads();
 
-    auto wmma_step = [&](int32_t wm, int32_t wn, int32_t ks) __attribute__((always_inline)) {
+    auto wmma_step = [&](int32_t wm, int32_t wn, int32_t ks, float8& acc_ref) __attribute__((always_inline)) {
 #if defined(__CUDACC__)
       const auto fa = kps::keel::gpu_compat::ld_ampere_a_strided(&sH[0][0], 72, wm, ks, lane);
       const auto fb = kps::keel::gpu_compat::ld_ampere_b_strided(&sW[0][0], 72, wn, ks, lane);
-      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(fa, fb, acc);
+      kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(fa, fb, acc_ref);
 #else
       half16 a_frag, b_frag;
       const uint4 alo = *reinterpret_cast<const uint4*>(&sH[wm + col][ks]);
@@ -1933,57 +1941,69 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
       __builtin_memcpy(&b_frag, &blo, 16);
       __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &bhi, 16);
 #if ANNUL_HAS_WMMA_W32
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
+      acc_ref = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc_ref);
 #else
       (void)a_frag;
       (void)b_frag;
+      (void)acc_ref;
 #endif
 #endif
     };
 
-    if constexpr (kBm == 32) {
-      const int32_t wm = (wave >> 1) * 16;
+    if constexpr (kBm >= 32) {
+      const int32_t wm0 = (wave >> 1) * 16;
       const int32_t wn = (wave & 1) * 16;
 #pragma unroll
       for (int32_t ks = 0; ks < 64; ks += 16) {
-        wmma_step(wm, wn, ks);
+#pragma unroll
+        for (int32_t ms = 0; ms < kMSub; ++ms) {
+          wmma_step(ms * 32 + wm0, wn, ks, acc[ms]);
+        }
         __builtin_amdgcn_sched_barrier(0);
       }
     } else {
       const int32_t wn = (wave & 1) * 16;
       const int32_t wk = (wave >> 1) * 32;
-      wmma_step(0, wn, wk);
-      wmma_step(0, wn, wk + 16);
+      wmma_step(0, wn, wk, acc[0]);
+      wmma_step(0, wn, wk + 16, acc[0]);
     }
     __syncthreads();
   }
 
-  if constexpr (kBm == 32) {
-    const int32_t wm = (wave >> 1) * 16;
+  if constexpr (kBm >= 32) {
+    const int32_t wm0 = (wave >> 1) * 16;
     const int32_t wn = (wave & 1) * 16;
 #if defined(__CUDACC__)
 #pragma unroll
-    for (int32_t i = 0; i < 8; ++i) {
-      const int32_t r = wm + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
-      const int32_t v = v0 + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
-      if (r < n_logit_rows && v < vocab_unpadded) {
-        const float s = acc.v[i];
-        logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
-                   static_cast<size_t>(v)] =
-            (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+    for (int32_t ms = 0; ms < kMSub; ++ms) {
+      const int32_t wm = ms * 32 + wm0;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        const int32_t r = wm + kps::keel::gpu_compat::ampere_d_row_off(lane, i);
+        const int32_t v = v0 + wn + kps::keel::gpu_compat::ampere_d_col_off(lane, i);
+        if (r < n_logit_rows && v < vocab_unpadded) {
+          const float s = acc[ms].v[i];
+          logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
+                     static_cast<size_t>(v)] =
+              (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+        }
       }
     }
 #else
     const int32_t v = v0 + wn + col;
     if (v < vocab_unpadded) {
 #pragma unroll
-      for (int32_t i = 0; i < 8; ++i) {
-        const int32_t r = wm + i * 2 + half_wave;
-        if (r < n_logit_rows) {
-          const float s = acc[i];
-          logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
-                     static_cast<size_t>(v)] =
-              (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+      for (int32_t ms = 0; ms < kMSub; ++ms) {
+        const int32_t wm = ms * 32 + wm0;
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          const int32_t r = wm + i * 2 + half_wave;
+          if (r < n_logit_rows) {
+            const float s = acc[ms][i];
+            logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
+                       static_cast<size_t>(v)] =
+                (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
+          }
         }
       }
     }
@@ -1997,7 +2017,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
 #pragma unroll
       for (int32_t i = 0; i < 8; ++i) {
         sRed[wn_idx][kps::keel::gpu_compat::ampere_d_row_off(lane, i)]
-            [kps::keel::gpu_compat::ampere_d_col_off(lane, i)] = acc.v[i];
+            [kps::keel::gpu_compat::ampere_d_col_off(lane, i)] = acc[0].v[i];
       }
     }
     __syncthreads();
@@ -2008,7 +2028,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
         const int32_t c = kps::keel::gpu_compat::ampere_d_col_off(lane, i);
         const int32_t v = v0 + wn + c;
         if (r < n_logit_rows && v < vocab_unpadded) {
-          const float s = acc.v[i] + sRed[wn_idx][r][c];
+          const float s = acc[0].v[i] + sRed[wn_idx][r][c];
           logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
                      static_cast<size_t>(v)] =
               (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
@@ -2019,7 +2039,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
     if (wk != 0) {
 #pragma unroll
       for (int32_t i = 0; i < 8; ++i) {
-        sRed[wn_idx][i * 2 + half_wave][col] = acc[i];
+        sRed[wn_idx][i * 2 + half_wave][col] = acc[0][i];
       }
     }
     __syncthreads();
@@ -2030,7 +2050,7 @@ __global__ void __launch_bounds__(128) k_unembed_softcap_q8_0_wmma(
         for (int32_t i = 0; i < 8; ++i) {
           const int32_t r = i * 2 + half_wave;
           if (r < n_logit_rows) {
-            const float s = acc[i] + sRed[wn_idx][r][col];
+            const float s = acc[0][i] + sRed[wn_idx][r][col];
             logits_out[static_cast<size_t>(r) * static_cast<size_t>(vocab_unpadded) +
                        static_cast<size_t>(v)] =
                 (softcap > 0.0f) ? (softcap * tanhf(s / softcap)) : s;
