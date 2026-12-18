@@ -470,7 +470,7 @@ __global__ void __launch_bounds__(128) k_hearth_q8_0_qkv_gemv_multi(
 // 4A. Lean M==1 2-Row-Per-Wave SOA Q8_0 x Q8_1 GEMV (128-bit uint4 + sdot4 + K=4096 stagger!).
 // Grid: (ceil(N / 8), 1, 1), Block: 128.
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(128) k_hearth_q8_0_gemv_m1(
+__global__ void __launch_bounds__(128, 6) k_hearth_q8_0_gemv_m1(
     const uint8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_d,
     int32_t d_row_stride,
@@ -497,32 +497,69 @@ __global__ void __launch_bounds__(128) k_hearth_q8_0_gemv_m1(
   const int32_t blk_off = lane >> 1;  // 0..15
   const int32_t half = lane & 1;      // 0..1
 
-  // Stagger starting 16-block slice on power-of-2 K=4096 (nblk=128) to defeat DRAM channel aliasing!
-  const int32_t b_start = (nblk == 128) ? ((wave_gid & 7) << 4) : 0;
+  // Stagger starting 16-block slice ONLY on power-of-2 multiples of 4096B (K=4096/12288)!
   float a0 = 0.0f, a1 = 0.0f;
+  if ((nblk & 127) == 0 && nblk >= 128) {
+    const int32_t b_start = (wave_gid & 7) << 4;
 #pragma unroll 1
-  for (int32_t b = b_start + blk_off; b < nblk; b += 16) {
-    const int32_t idx16 = (b << 1) + half;
-    const uint4 q0 = wq0[idx16];
-    const uint4 q1 = wq1[idx16];
-    const uint4 xv = xq[idx16];
-    const float xs = X_d[b];
-    const float d0 = dev_f16_to_f32(wd0[b]) * xs;
-    const float d1 = dev_f16_to_f32(wd1[b]) * xs;
-    a0 = fmaf(d0, static_cast<float>(dev_sdot16(q0, xv)), a0);
-    a1 = fmaf(d1, static_cast<float>(dev_sdot16(q1, xv)), a1);
-  }
+    for (int32_t s = 0; s + 32 <= nblk; s += 32) {
+      int32_t b0_cur = b_start + s + blk_off;
+      if (b0_cur >= nblk) b0_cur -= nblk;
+      int32_t b1_cur = b_start + s + 16 + blk_off;
+      if (b1_cur >= nblk) b1_cur -= nblk;
+      const int32_t i0 = (b0_cur << 1) + half;
+      const int32_t i1 = (b1_cur << 1) + half;
+      const uint4 q0a = wq0[i0];
+      const uint4 q1a = wq1[i0];
+      const uint4 xva = xq[i0];
+      const uint4 q0b = wq0[i1];
+      const uint4 q1b = wq1[i1];
+      const uint4 xvb = xq[i1];
+      const float xsa = X_d[b0_cur];
+      const float d0a = dev_f16_to_f32(wd0[b0_cur]) * xsa;
+      const float d1a = dev_f16_to_f32(wd1[b0_cur]) * xsa;
+      const float xsb = X_d[b1_cur];
+      const float d0b = dev_f16_to_f32(wd0[b1_cur]) * xsb;
+      const float d1b = dev_f16_to_f32(wd1[b1_cur]) * xsb;
+      a0 = fmaf(d0a, static_cast<float>(dev_sdot16(q0a, xva)), a0);
+      a1 = fmaf(d1a, static_cast<float>(dev_sdot16(q1a, xva)), a1);
+      a0 = fmaf(d0b, static_cast<float>(dev_sdot16(q0b, xvb)), a0);
+      a1 = fmaf(d1b, static_cast<float>(dev_sdot16(q1b, xvb)), a1);
+    }
+  } else {
+    int32_t b = blk_off;
 #pragma unroll 1
-  for (int32_t b = blk_off; b < b_start; b += 16) {
-    const int32_t idx16 = (b << 1) + half;
-    const uint4 q0 = wq0[idx16];
-    const uint4 q1 = wq1[idx16];
-    const uint4 xv = xq[idx16];
-    const float xs = X_d[b];
-    const float d0 = dev_f16_to_f32(wd0[b]) * xs;
-    const float d1 = dev_f16_to_f32(wd1[b]) * xs;
-    a0 = fmaf(d0, static_cast<float>(dev_sdot16(q0, xv)), a0);
-    a1 = fmaf(d1, static_cast<float>(dev_sdot16(q1, xv)), a1);
+    for (; b + 16 < nblk; b += 32) {
+      const int32_t i0 = (b << 1) + half;
+      const int32_t i1 = ((b + 16) << 1) + half;
+      const uint4 q0a = wq0[i0];
+      const uint4 q1a = wq1[i0];
+      const uint4 xva = xq[i0];
+      const uint4 q0b = wq0[i1];
+      const uint4 q1b = wq1[i1];
+      const uint4 xvb = xq[i1];
+      const float xsa = X_d[b];
+      const float d0a = dev_f16_to_f32(wd0[b]) * xsa;
+      const float d1a = dev_f16_to_f32(wd1[b]) * xsa;
+      const float xsb = X_d[b + 16];
+      const float d0b = dev_f16_to_f32(wd0[b + 16]) * xsb;
+      const float d1b = dev_f16_to_f32(wd1[b + 16]) * xsb;
+      a0 = fmaf(d0a, static_cast<float>(dev_sdot16(q0a, xva)), a0);
+      a1 = fmaf(d1a, static_cast<float>(dev_sdot16(q1a, xva)), a1);
+      a0 = fmaf(d0b, static_cast<float>(dev_sdot16(q0b, xvb)), a0);
+      a1 = fmaf(d1b, static_cast<float>(dev_sdot16(q1b, xvb)), a1);
+    }
+    for (; b < nblk; b += 16) {
+      const int32_t idx16 = (b << 1) + half;
+      const uint4 q0 = wq0[idx16];
+      const uint4 q1 = wq1[idx16];
+      const uint4 xv = xq[idx16];
+      const float xs = X_d[b];
+      const float d0 = dev_f16_to_f32(wd0[b]) * xs;
+      const float d1 = dev_f16_to_f32(wd1[b]) * xs;
+      a0 = fmaf(d0, static_cast<float>(dev_sdot16(q0, xv)), a0);
+      a1 = fmaf(d1, static_cast<float>(dev_sdot16(q1, xv)), a1);
+    }
   }
 #pragma unroll
   for (int32_t off = 16; off > 0; off >>= 1) {

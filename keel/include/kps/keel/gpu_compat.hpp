@@ -43,6 +43,7 @@ using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
 using fp16_vec16_t = _Float16 __attribute__((ext_vector_type(16)));
 using f32_vec8_t = float __attribute__((ext_vector_type(8)));
 using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
+using i32_vec4_t = int32_t __attribute__((ext_vector_type(4)));
 using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
 }  // namespace kps::keel::gpu_compat
 
@@ -77,6 +78,12 @@ struct alignas(16) f32_vec8_t {
 
 struct alignas(8) i32_vec2_t {
   int32_t v[2];
+  __device__ __forceinline__ int32_t& operator[](int i) noexcept { return v[i]; }
+  __device__ __forceinline__ const int32_t& operator[](int i) const noexcept { return v[i]; }
+};
+
+struct alignas(16) i32_vec4_t {
+  int32_t v[4];
   __device__ __forceinline__ int32_t& operator[](int i) noexcept { return v[i]; }
   __device__ __forceinline__ const int32_t& operator[](int i) const noexcept { return v[i]; }
 };
@@ -804,8 +811,23 @@ __device__ __forceinline__ void wmma_i32_16x16x32_iu4_acc(
   const i32_vec2_t a1 = {static_cast<int32_t>(a.z), static_cast<int32_t>(a.w)};
   const i32_vec2_t b0 = {static_cast<int32_t>(b.x), static_cast<int32_t>(b.y)};
   const i32_vec2_t b1 = {static_cast<int32_t>(b.z), static_cast<int32_t>(b.w)};
-  c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(a_signed, a0, b_signed, b0, c, false);
-  c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(a_signed, a1, b_signed, b1, c, false);
+  if (a_signed) {
+    if (b_signed) {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, true, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, true, b1, c, false);
+    } else {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, false, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, false, b1, c, false);
+    }
+  } else {
+    if (b_signed) {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a0, true, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a1, true, b1, c, false);
+    } else {
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a0, false, b0, c, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a1, false, b1, c, false);
+    }
+  }
 #else
   (void)a_signed; (void)a; (void)b_signed; (void)b; (void)c;
 #endif

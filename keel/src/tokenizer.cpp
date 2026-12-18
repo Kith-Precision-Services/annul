@@ -616,7 +616,9 @@ void finalize_tokenizer_table(TokenizerTable* t) {
     t->note = "unsupported native tokenizer pre-tokenizer: " + t->pre;
     return;
   }
-  if (t->encode_ready && (t->pre == "gpt-4o" || t->pre == "inkling2")) {
+  if (t->encode_ready && (t->pre == "gpt-4o" || t->pre == "inkling2" ||
+                          t->pre == "tekken" || t->pre == "tekken-v15" ||
+                          t->pre == "tekken-num3" || t->pre == "tekken-v13")) {
     const auto& lookup =
         !t->normal_piece_to_id.empty() ? t->normal_piece_to_id : t->piece_to_id;
     for (const auto& byte_piece : gpt2_byte_table()) {
