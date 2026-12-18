@@ -291,8 +291,9 @@ bool is_oom_error(std::string_view err) {
 
 struct SamplingParams {
   int32_t max_tokens{8192};
-  double temperature{0.0};
+  double temperature{1.0};
   double top_p{1.0};
+  double min_p{0.005};
   int32_t top_k{0};
   uint64_t seed{0};
   bool seeded{false};
@@ -305,50 +306,70 @@ struct SamplingParams {
 int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParams& sp, std::mt19937_64& rng) {
   const int32_t V = static_cast<int32_t>(logits.size());
   if (V <= 0) return 0;
-  if (sp.temperature <= 0.0) {
-    return static_cast<int32_t>(
-        std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
+  int32_t best_idx = 0;
+  double max_l = static_cast<double>(logits[0]);
+  for (int32_t i = 1; i < V; ++i) {
+    const double li = static_cast<double>(logits[static_cast<size_t>(i)]);
+    if (li > max_l) {
+      max_l = li;
+      best_idx = i;
+    }
   }
-  const int32_t k = (sp.top_k > 0 && sp.top_k < V) ? sp.top_k : V;
-  std::vector<int32_t> idx(static_cast<size_t>(V));
-  std::iota(idx.begin(), idx.end(), 0);
-  if (k < V) {
-    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
-                      [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
-  } else {
-    std::sort(idx.begin(), idx.end(),
-              [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+  if (sp.temperature <= 0.0 || sp.min_p >= 1.0 || !std::isfinite(max_l)) {
+    return best_idx;
   }
   const double inv_t = 1.0 / sp.temperature;
-  const double max_l = static_cast<double>(logits[static_cast<size_t>(idx[0])]);
-  std::vector<double> probs(static_cast<size_t>(k));
+  std::vector<int32_t> cand;
+  if (sp.min_p > 0.0) {
+    // p < min_p * max_p <=> exp((li - max_l) / T) < min_p (max_p unnormalized = exp(0) = 1.0).
+    const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
+    for (int32_t i = 0; i < V; ++i) {
+      const double li = static_cast<double>(logits[static_cast<size_t>(i)]);
+      if (li >= logit_floor && std::exp((li - max_l) * inv_t) >= sp.min_p) {
+        cand.push_back(i);
+      }
+    }
+    if (cand.empty()) return best_idx;
+  } else {
+    cand.resize(static_cast<size_t>(V));
+    std::iota(cand.begin(), cand.end(), 0);
+  }
+  auto cmp_desc = [&](int32_t a, int32_t b) { return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)]; };
+  if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < cand.size()) {
+    std::partial_sort(cand.begin(), cand.begin() + sp.top_k, cand.end(), cmp_desc);
+    cand.resize(static_cast<size_t>(sp.top_k));
+  } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && cand.size() > 1) {
+    std::sort(cand.begin(), cand.end(), cmp_desc);
+  }
+  if (cand.size() == 1) return cand[0];
+  std::vector<double> probs(cand.size());
   double sum = 0.0;
-  for (int32_t i = 0; i < k; ++i) {
-    const double p = std::exp((static_cast<double>(logits[static_cast<size_t>(idx[i])]) - max_l) * inv_t);
-    probs[static_cast<size_t>(i)] = p;
+  for (size_t i = 0; i < cand.size(); ++i) {
+    const double p = std::exp((static_cast<double>(logits[static_cast<size_t>(cand[i])]) - max_l) * inv_t);
+    probs[i] = p;
     sum += p;
   }
-  if (sum <= 0.0 || !std::isfinite(sum)) return idx[0];
-  int32_t keep = k;
+  if (sum <= 0.0 || !std::isfinite(sum)) return best_idx;
+  size_t keep = cand.size();
   if (sp.top_p > 0.0 && sp.top_p < 1.0) {
     double cum = 0.0;
-    for (int32_t i = 0; i < k; ++i) {
-      cum += probs[static_cast<size_t>(i)] / sum;
+    for (size_t i = 0; i < cand.size(); ++i) {
+      cum += probs[i] / sum;
       if (cum >= sp.top_p) {
         keep = i + 1;
         break;
       }
     }
     sum = 0.0;
-    for (int32_t i = 0; i < keep; ++i) sum += probs[static_cast<size_t>(i)];
+    for (size_t i = 0; i < keep; ++i) sum += probs[i];
   }
   std::uniform_real_distribution<double> u(0.0, sum);
   double r = u(rng);
-  for (int32_t i = 0; i < keep; ++i) {
-    r -= probs[static_cast<size_t>(i)];
-    if (r <= 0.0) return idx[static_cast<size_t>(i)];
+  for (size_t i = 0; i < keep; ++i) {
+    r -= probs[i];
+    if (r <= 0.0) return cand[i];
   }
-  return idx[static_cast<size_t>(keep - 1)];
+  return cand[keep - 1];
 }
 
 // Clean-room renderer matching Mistral 5 Nano's GGUF chat_template.
@@ -374,6 +395,11 @@ bool render_mistral5_request(
     }
     if (auto it = root.find("top_p"); it != root.end() && it->second != "null") {
       out_sp.top_p = std::clamp(jw::number(it->second, "top_p"), 0.0, 1.0);
+    }
+    if (auto it = root.find("min_p"); it != root.end() && it->second != "null") {
+      const double mp = jw::number(it->second, "min_p");
+      if (mp < 0.0 || mp > 1.0) throw std::runtime_error("min_p must be in [0, 1]");
+      out_sp.min_p = mp;
     }
     if (auto it = root.find("top_k"); it != root.end() && it->second != "null") {
       out_sp.top_k = static_cast<int32_t>(jw::unsigned_integer(it->second, "top_k"));
@@ -1066,9 +1092,16 @@ class NanoScheduler {
         << "\",\"total_slots\":" << engine_.max_slots()
         << ",\"default_generation_settings\":{\"n_ctx\":" << opts_.ctx
         << ",\"n_predict\":" << opts_.max_tokens
-        << ",\"temperature\":0.0,\"top_p\":1.0,\"top_k\":0}"
+        << ",\"temperature\":1.0,\"top_p\":1.0,\"min_p\":0.005,\"top_k\":0}"
+        << ",\"honoured_params\":[\"temperature\",\"top_p\",\"min_p\",\"top_k\",\"seed\","
+           "\"max_tokens\",\"max_completion_tokens\",\"stop\",\"stream\","
+           "\"stream_options.include_usage\",\"reasoning_effort\","
+           "\"chat_template_kwargs.reasoning_effort\",\"enable_thinking\","
+           "\"chat_template_kwargs.enable_thinking\",\"thinking\","
+           "\"tools\",\"response_format\"]"
         << ",\"reasoning_efforts\":[\"low\",\"high\",\"max\"]"
         << ",\"supports_tools\":true,\"supports_stream\":true,\"supports_sampling\":true"
+        << ",\"supports_vision\":false,\"mtp_with_sampling\":false"
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false") << "}";
     return oss.str();
   }
