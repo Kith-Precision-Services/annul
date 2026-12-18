@@ -491,5 +491,48 @@ int main() {
 #endif
     std::printf("[PASS] Multi-slot batched decode (4 mixed-length slots) exact parity & 0-byte reclaim!\n");
   }
+
+  // 5. Partial-prefix GDP checkpoint restore exact parity (simulates stripped thinking on Turn 2!)
+  {
+    const std::vector<int32_t> p1 = {3, 11, 7, 29, 14, 5, 42, 19};
+    const std::vector<int32_t> diverge = {8, 61, 22, 1};
+    const std::vector<int32_t> turn2_suffix = {37, 50, 12, 9, 44};
+    std::vector<int32_t> full_ref = p1;
+    full_ref.insert(full_ref.end(), turn2_suffix.begin(), turn2_suffix.end());
+
+    engine.reset_slot(0);
+    engine.select_slot(0);
+    int32_t ref_tok = 0;
+    if (!engine.prefill(full_ref, ref_tok, nullptr, /*warm_mtp=*/false, err)) {
+      std::fprintf(stderr, "ckpt ref prefill failed: %s\n", err.c_str());
+      return 1;
+    }
+
+    engine.reset_slot(0);
+    engine.select_slot(0);
+    int32_t t1_tok = 0;
+    if (!engine.prefill(p1, t1_tok, nullptr, /*warm_mtp=*/false, err)) {
+      std::fprintf(stderr, "ckpt p1 prefill failed: %s\n", err.c_str());
+      return 1;
+    }
+    assert(engine.save_slot_checkpoint(0));
+    std::vector<int32_t> d_am;
+    if (!engine.forward_trunk(diverge, 1, d_am, nullptr, err)) {
+      std::fprintf(stderr, "ckpt diverge failed: %s\n", err.c_str());
+      return 1;
+    }
+    int32_t restored_pos = 0;
+    assert(engine.restore_slot_checkpoint(0, restored_pos));
+    assert(restored_pos == static_cast<int32_t>(p1.size()));
+    int32_t ckpt_tok = 0;
+    if (!engine.prefill(turn2_suffix, ckpt_tok, nullptr, /*warm_mtp=*/false, err)) {
+      std::fprintf(stderr, "ckpt turn2 prefill failed: %s\n", err.c_str());
+      return 1;
+    }
+    assert(ckpt_tok == ref_tok);
+    engine.reset_slot(0);
+    assert(engine.slot_checkpoint_bytes(0) == 0);
+    std::printf("[PASS] Partial-prefix GDP checkpoint restore exact parity & 0-byte reclaim!\n");
+  }
   return 0;
 }
