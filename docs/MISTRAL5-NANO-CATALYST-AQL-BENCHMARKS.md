@@ -32,7 +32,11 @@ This document records verified end-to-end bare-metal silicon measurements of **A
 - **Unified FP16 `WMMA` MQA-256 FlashAttention (`k_nc_mqa256_prefill_wmma`)**:
   - 16× KV reuse across all 16 query heads, unified across all `M >= 1` for 100% bit-exact greedy parity (`mtp=0 == mtp=3`) at every sequence position.
 - **Truly Elastic Demand-Backed Catalyst-AQL KV Bands (`catalyst::KvBands`, on by default)**:
-  - Reserves stable `PROT_NONE` GPU VM intervals up front (`reserve_gpu_range`) with **0 bytes** of physical memory allocated at idle, backs `4,096`-token bands on demand (`back_gpu_range`, `45 MiB` across all DSA layers per 4K band) without ever moving shader VAs or invalidating pre-baked AQL rings, lazily allocates sparse-indexer score scratch only when `seq_len > 2048`, and reclaims 100% back to **0.0 MiB** on `reset_state()` / between HTTP requests.
+  - Reserves stable `PROT_NONE` GPU VM intervals up front (`reserve_gpu_range`) with **0 bytes** of physical memory allocated at idle (`92,160 MiB` VA reserved for `8 × 1,048,576` tokens), backs `4,096`-token bands on demand (`back_gpu_range`, `45 MiB` across all 9 DSA layers per 4K band) without ever moving shader VAs or invalidating pre-baked AQL rings, lazily allocates per-slot GDP SSM/conv state (`30.2 MiB` active / `0.0 MiB` idle), caps sparse-indexer score scratch at `64 MiB`, and reclaims 100% back to **0.0 MiB** KV + **0.0 MiB** GDP on idle TTL / `reset_slot()`.
+- **Continuous Multi-Slot Batching & 100% GPU-Resident Deterministic DSA Top-2048 (`0` Spills across `82` Kernels)**:
+  - Batches concurrent slots with arbitrary mixed context lengths into one trunk pass (`k_nc_gdp_step_slots`, `k_nc_mqa256_kv_write_slots`, `k_nc_idx_k_write_slots`, `k_nc_dsa_indexer_scores_slots`, `k_nc_mqa256_slots_wmma`), reading all model weights once across all `B` active slots (`190.55 tok/s` aggregate at `B=16`, `5.64×` single-slot).
+  - Replaces CPU `std::nth_element` and unbounded `O(M × T)` score buffers with tiled 8-query-row scoring (`k_nc_dsa_indexer_scores_tile`) and a 3-pass 11/11/10-bit GPU radix histogram + deterministic ascending warp-ballot emit (`k_nc_dsa_topk_*`): bit-exact across runs at `pp2560` (`958–978 tok/s`), flat decode past `8K` (`29.94 tok/s` plain at `8,192` tokens, `44.59 tok/s` with `mtp=3` past `2,560`).
+  - Dedicated scheduler thread provides chunked prefill interleaving, exact full-prefix multi-turn KV/GDP reuse, OpenAI SSE streaming, `[THINK]`/`[TOOL_CALLS]` wire formatting, `reasoning_effort`/`temperature`/`top_p`/`top_k`/`seed` sampling, and non-blocking `/health`, `/slots`, `/props`, and `/v1/models` endpoints.
 - **No ROCm, HIP, or HSA at Run Time**:
   - `ldd annul_nemochonk_serve` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`, and `libc` — no ROCm, HIP, HSA, or Vulkan runtime libraries. (Compiling the offline `gfx1151` HSACO kernels still requires a ROCm clang toolchain.)
 
@@ -51,6 +55,8 @@ This document records verified end-to-end bare-metal silicon measurements of **A
 | **Coding (`mtp=3`)** | — | `41.1 – 42.3` (`+23%` vs `34.5` tg128) | **`41.04 – 49.14`** (`54–73%` acc) | **`+20% to +44%`** |
 | **Greedy Parity** | ref | Matched token-for-token | **Matched token-for-token (`64/64` & `24/24`; prefill vs seq decode `max_diff = 1.01e-06`)** | Verified |
 | **Elastic KV (`--ctx 131072`)** | Eager | Eager | **`0.0 MiB` idle → `45.0 MiB` first 4K tokens (grows on demand) → `0.0 MiB` reset** (`pp2560`: `910.6 tok/s`, bit-exact vs eager) | **`0 MiB` idle, `45 MiB` at ≤4K** |
+| **8×1M Elastic + GPU Radix Top-K** | Eager | Eager | **`92,160 MiB` VA (`0.0 MiB` idle KV+GDP)** · `pp2560`: **`958–978 tok/s`** (3/3 bit-exact `8.945190`) · `pp8192`: **`929.70 tok/s`** | **100% GPU-resident** |
+| **Multi-Slot Continuous Batch** | Serial | Serial | **`B=2`: `54.58` · `B=4`: `89.25` · `B=8`: `130.49` · `B=16`: `190.55 tok/s` agg** (`0.0 MiB` reset) | **`5.64×` at `B=16`** |
 
 ---
 
