@@ -1499,7 +1499,7 @@ __global__ void __launch_bounds__(256) k_midbatch_msggate_qkv_up_combine_swa_32x
 // Grid: (slabs.off[n_slabs], ceil(M / 32), 1), Block: 128, LDS: 7,680 B (7.5 KiB).
 // Requires (K & 31) == 0.
 template <bool kBf16In>
-__global__ void __launch_bounds__(128, 8) k_midbatch_bf16_wmma_32x64_fused6(
+__global__ void ANNUL_LAUNCH_BOUNDS(128, 8, 4) k_midbatch_bf16_wmma_32x64_fused6(
     hip_gemm_moe::hip_kernels::FusedGemvSlabs6 slabs,
     const void* __restrict__ X,
     const float* __restrict__ single_bias,
@@ -1880,7 +1880,7 @@ __global__ void __launch_bounds__(128) k_midbatch_w_o_bf16_wmma_32x64_sconv(
 
 // Fused Coalesced 32x64 WMMA Q8_0 W_o + post_attn ShortConv4 + residual add (+ trace) for M <= 32.
 // Grid: (ceil(D / 64), 1, 1), Block: 128, LDS: 13,824 B (13.5 KiB). Requires M <= 32 && (q_dim & 63) == 0.
-__global__ void __launch_bounds__(128, 8) k_midbatch_w_o_q8_wmma_32x64_sconv(
+__global__ void ANNUL_LAUNCH_BOUNDS(128, 8, 4) k_midbatch_w_o_q8_wmma_32x64_sconv(
     const uint8_t* __restrict__ W_q8,
     const float* __restrict__ X,
     float* __restrict__ y_out,
@@ -1995,7 +1995,7 @@ __global__ void __launch_bounds__(128, 8) k_midbatch_w_o_q8_wmma_32x64_sconv(
 // High-occupancy software-pipelined 32x32 WMMA BF16 W_o + 4-wave parallel ShortConv4 epilogue.
 // 2x more WGs than 32x64 (72 WGs across 40 CUs), half the VGPRs, full 32-lane coalesced spans.
 // Grid: (ceil(D / 32), 1, 1), Block: 128 (4 waves), LDS: 5,120 B (5.0 KiB).
-__global__ void __launch_bounds__(128, 8) k_midbatch_w_o_bf16_wmma_32x32_sconv(
+__global__ void ANNUL_LAUNCH_BOUNDS(128, 8, 4) k_midbatch_w_o_bf16_wmma_32x32_sconv(
     const uint16_t* __restrict__ W_bf16,
     const float* __restrict__ X,
     float* __restrict__ y_out,
@@ -2100,7 +2100,7 @@ __global__ void __launch_bounds__(128, 8) k_midbatch_w_o_bf16_wmma_32x32_sconv(
 // High-occupancy software-pipelined 32x32 WMMA Q8_0 W_o + 4-wave parallel ShortConv4 epilogue.
 // 2x more WGs than 32x64 (72 WGs across 40 CUs), ~half VGPRs (kPairs=4), full 32-lane coalesced spans.
 // Grid: (ceil(D / 32), 1, 1), Block: 128 (4 waves), LDS: 9,216 B (9.0 KiB).
-__global__ void __launch_bounds__(128, 6) k_midbatch_w_o_q8_wmma_32x32_sconv(
+__global__ void ANNUL_LAUNCH_BOUNDS(128, 6, 4) k_midbatch_w_o_q8_wmma_32x32_sconv(
     const uint8_t* __restrict__ W_q8,
     const float* __restrict__ X,
     float* __restrict__ y_out,

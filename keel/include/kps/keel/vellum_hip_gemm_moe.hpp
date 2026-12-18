@@ -4131,9 +4131,9 @@ __global__ void __launch_bounds__(256) k_vellum_tq4_i4_wmma_gemm_256x128x128_fus
     int32_t M,
     int32_t K,
     int32_t n_slabs) {
-#if defined(__gfx1151__)
-  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
-  using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+#if ANNUL_HAS_WMMA_IU4_W32
+  using i32_vec2_t = kps::keel::gpu_compat::i32_vec2_t;
+  using i32_vec8_t = kps::keel::gpu_compat::i32_vec8_t;
 
   constexpr int32_t kBm = 256;
   constexpr int32_t kBn = 128;
@@ -4268,32 +4268,31 @@ __global__ void __launch_bounds__(256) k_vellum_tq4_i4_wmma_gemm_256x128x128_fus
       const int32_t ra = wm + im * 16 + row16;
 #pragma unroll 1
       for (int32_t q = 0; q < 4; ++q) {
+#if defined(__CUDACC__)
+        uint32_t a0, a1, b0l, b0h, b1l, b1h, b2l, b2h, b3l, b3h;
+        ld_ampere_i4_a_swiz4(sX, wm + im * 16, q, lane, a0, a1);
+        ld_ampere_i4_b_swiz4(sW, wn + 0, q, lane, b0l, b0h);
+        ld_ampere_i4_b_swiz4(sW, wn + 16, q, lane, b1l, b1h);
+        ld_ampere_i4_b_swiz4(sW, wn + 32, q, lane, b2l, b2h);
+        ld_ampere_i4_b_swiz4(sW, wn + 48, q, lane, b3l, b3h);
+        ampere_mma_s4_16x16x32_acc(a0, a1, b0l, b0h, t0);
+        ampere_mma_s4_16x16x32_acc(a0, a1, b1l, b1h, t1);
+        ampere_mma_s4_16x16x32_acc(a0, a1, b2l, b2h, t2);
+        ampere_mma_s4_16x16x32_acc(a0, a1, b3l, b3h, t3);
+#else
         const int32_t sq = q ^ sw_r;
         const uint4 aq = sX[ra][sq];
-        const uint4 b0q = sW[rb0][sq];
-        const uint4 b1q = sW[rb0 + 16][sq];
-        const uint4 b2q = sW[rb0 + 32][sq];
-        const uint4 b3q = sW[rb0 + 48][sq];
-        const i32_vec2_t fa0 = {static_cast<int32_t>(aq.x), static_cast<int32_t>(aq.y)};
-        const i32_vec2_t fb0 = {static_cast<int32_t>(b0q.x), static_cast<int32_t>(b0q.y)};
-        const i32_vec2_t fb1 = {static_cast<int32_t>(b1q.x), static_cast<int32_t>(b1q.y)};
-        const i32_vec2_t fb2 = {static_cast<int32_t>(b2q.x), static_cast<int32_t>(b2q.y)};
-        const i32_vec2_t fb3 = {static_cast<int32_t>(b3q.x), static_cast<int32_t>(b3q.y)};
-        t0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fb0, t0, false);
-        t1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fb1, t1, false);
-        t2 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fb2, t2, false);
-        t3 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa0, true, fb3, t3, false);
-        const i32_vec2_t fa1 = {static_cast<int32_t>(aq.z), static_cast<int32_t>(aq.w)};
-        const i32_vec2_t fb0h = {static_cast<int32_t>(b0q.z), static_cast<int32_t>(b0q.w)};
-        const i32_vec2_t fb1h = {static_cast<int32_t>(b1q.z), static_cast<int32_t>(b1q.w)};
-        const i32_vec2_t fb2h = {static_cast<int32_t>(b2q.z), static_cast<int32_t>(b2q.w)};
-        const i32_vec2_t fb3h = {static_cast<int32_t>(b3q.z), static_cast<int32_t>(b3q.w)};
-        t0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fb0h, t0, false);
-        t1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fb1h, t1, false);
-        t2 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fb2h, t2, false);
-        t3 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, fa1, true, fb3h, t3, false);
+        kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sW[rb0][sq], t0);
+        kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sW[rb0 + 16][sq], t1);
+        kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sW[rb0 + 32][sq], t2);
+        kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_acc(true, aq, true, sW[rb0 + 48][sq], t3);
         __builtin_amdgcn_sched_barrier(0);
+#endif
       }
+      t0 = kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_finish(t0);
+      t1 = kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_finish(t1);
+      t2 = kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_finish(t2);
+      t3 = kps::keel::gpu_compat::wmma_i32_16x16x32_iu4_finish(t3);
 #pragma unroll
       for (int32_t i = 0; i < 8; ++i) {
         const float sx = sSx[wm + im * 16 + i * 2 + half];

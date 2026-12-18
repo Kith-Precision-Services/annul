@@ -625,8 +625,8 @@ namespace hip_kernels {
 
 using fp16_t = kps::keel::gpu_compat::fp16_t;
 using fp16_vec2_t = kps::keel::gpu_compat::fp16_vec2_t;
-using half16 = __fp16 __attribute__((ext_vector_type(16)));
-using float8 = float __attribute__((ext_vector_type(8)));
+using half16 = kps::keel::gpu_compat::fp16_vec16_t;
+using float8 = kps::keel::gpu_compat::f32_vec8_t;
 
 // ----------------------------------------------------------------------------
 // 4A. Shared Device Helpers (Clean Coding: Defined Once, Composed Below)
@@ -1059,7 +1059,7 @@ __global__ void __launch_bounds__(64, 7) k_flash_attn_swa_decode_wmma_gqa3_qhead
   float8 o_acc[4];
 #pragma unroll
   for (int32_t db = 0; db < 4; ++db) {
-    o_acc[db] = {0, 0, 0, 0, 0, 0, 0, 0};
+    o_acc[db] = {};
   }
 
   const int32_t slot0 = s_meta[0].slot;
@@ -1087,7 +1087,7 @@ __global__ void __launch_bounds__(64, 7) k_flash_attn_swa_decode_wmma_gqa3_qhead
     }
     __syncthreads();
 
-    float8 c_frag = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 c_frag = {};
 #pragma unroll
     for (int32_t ks = 0; ks < 4; ++ks) {
       half16 a_frag, b_frag;
@@ -1273,7 +1273,7 @@ __global__ void __launch_bounds__(64, 7) k_flash_attn_swa_decode_wmma_gqa3_qhead
 // Grid: (n_kv_heads, 1, num_splits), Block: 128 (4 Wave32 warps).
 // ----------------------------------------------------------------------------
 template <int32_t kKvBits, bool kPrimeDraft = false>
-__global__ void __launch_bounds__(128, 12) k_flash_attn_solospec_wmma_gqa3_tq_opt(
+__global__ void ANNUL_LAUNCH_BOUNDS(128, 12, 4) k_flash_attn_solospec_wmma_gqa3_tq_opt(
     const hip_attn::SoloSpecAttnRowDesc* __restrict__ rows,
     int32_t n_rows,
     const float* __restrict__ q_in,
@@ -1474,7 +1474,7 @@ __global__ void __launch_bounds__(128, 12) k_flash_attn_solospec_wmma_gqa3_tq_op
   float8 o_acc[4];
 #pragma unroll
   for (int32_t db = 0; db < 4; ++db) {
-    o_acc[db] = {0, 0, 0, 0, 0, 0, 0, 0};
+    o_acc[db] = {};
   }
 
   const int32_t slot0 = s_meta[0].slot;
@@ -1514,7 +1514,7 @@ __global__ void __launch_bounds__(128, 12) k_flash_attn_solospec_wmma_gqa3_tq_op
     __syncthreads();
 
     // Step 2: QK^T via 4x FP16 WMMA loading Q fragments from sQ (saves 32 VGPRs/thread!).
-    float8 c_frag = {0, 0, 0, 0, 0, 0, 0, 0};
+    float8 c_frag = {};
     if (n_q > 0) {
 #pragma unroll
       for (int32_t ks = 0; ks < 4; ++ks) {
@@ -1717,7 +1717,7 @@ __global__ void __launch_bounds__(128, 12) k_flash_attn_solospec_wmma_gqa3_tq_op
 // ----------------------------------------------------------------------------
 
 template <int32_t kMaxCnt>
-__global__ void __launch_bounds__(256, 3) k_vellum_moe_w13_iq3s_soa_fdot2_opt(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 3, 2) k_vellum_moe_w13_iq3s_soa_fdot2_opt(
     const uint8_t* __restrict__ gu_soa_base,
     size_t gu_expert_stride,
     const float* __restrict__ X,
@@ -2124,7 +2124,7 @@ __global__ void __launch_bounds__(256) k_vellum_moe_w13_iq2s_soa_fdot2_opt(
 }
 
 template <int32_t kMaxCnt>
-__global__ void __launch_bounds__(256, 3) k_vellum_moe_w2_iq3s_soa_fdot2_opt(
+__global__ void ANNUL_LAUNCH_BOUNDS(256, 3, 2) k_vellum_moe_w2_iq3s_soa_fdot2_opt(
     const uint8_t* __restrict__ dn_soa_base,
     size_t dn_expert_stride,
     const float* __restrict__ mid_in,
