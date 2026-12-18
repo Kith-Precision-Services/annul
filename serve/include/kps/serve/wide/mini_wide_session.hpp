@@ -646,11 +646,13 @@ struct WidePrefixFingerprint {
     static bool is_warm_continuation(const WidePrefixFingerprint& parked,
                                      const WidePrefixFingerprint& req) noexcept {
         if (parked.empty() || req.empty()) return true;
+        const std::size_t compared_bytes =
+            std::min<std::size_t>(parked.total_bytes, kMaxChunks * kChunkBytes);
         const std::size_t shared = shared_prefix_bytes(parked, req);
-        const std::size_t min_bytes = std::min<std::size_t>(kChunkBytes, parked.total_bytes);
+        const std::size_t min_bytes = std::min<std::size_t>(kChunkBytes, compared_bytes);
         if (shared < min_bytes) return false;
-        const std::size_t effective_shared = std::min(parked.total_bytes, shared + (kChunkBytes - 1));
-        return effective_shared * 4u >= parked.total_bytes * 3u;
+        const std::size_t effective_shared = std::min(compared_bytes, shared + (kChunkBytes - 1));
+        return effective_shared * 4u >= compared_bytes * 3u;
     }
 };
 
@@ -696,6 +698,7 @@ public:
         std::lock_guard lock(mu_);
 
         bool any_active_ns = false;
+        bool active_same_prefix = false;
         unsigned best_idle_warm = capacity_;
         std::size_t best_warm_shared = 0;
         uint64_t best_warm_lru = 0;
@@ -705,6 +708,11 @@ public:
                 if (!slots_[i].ns || *slots_[i].ns != *ns) continue;
                 if (slots_[i].active_request_id != 0) {
                     any_active_ns = true;
+                    const auto& active_fp =
+                        !slots_[i].pending_prefix.empty() ? slots_[i].pending_prefix : slots_[i].prefix;
+                    if (WidePrefixFingerprint::is_warm_continuation(active_fp, prefix)) {
+                        active_same_prefix = true;
+                    }
                     continue;
                 }
                 if (!WidePrefixFingerprint::is_warm_continuation(slots_[i].prefix, prefix)) {
@@ -760,7 +768,15 @@ public:
         }
         if (victim == capacity_) return Result::full;
 
-        const bool is_cold_sibling = ns.has_value() && any_active_ns;
+        const bool is_long_req = (prefix.total_bytes >= WidePrefixFingerprint::kLongPrefixBytes);
+        // Concurrent same-namespace request with a distinct long prefix landing on a
+        // free (Tier 0) or short-prefix (Tier 1) lane publishes warm on its own lane
+        // and monotonic scope so two concurrent long sessions of one house both stay warm.
+        // Short concurrent bursts, duplicate-prefix concurrent retries, and Tier-2
+        // spillovers remain cold non-publishing siblings (park=false).
+        const bool is_cold_sibling =
+            ns.has_value() && any_active_ns &&
+            (!is_long_req || active_same_prefix || victim_tier >= 2u);
         const bool was_evicted = slots_[victim].ns.has_value();
         const uint64_t fresh_scope = ++next_scope_;
         slots_[victim].active_request_id = request_id;

@@ -313,7 +313,13 @@ HeaderView scan_headers(std::string_view raw) {
       h.has_freeform_header=true;
       if(ascii_lower(value)!="raw"){fail(h,"x-kps-freeform supports only raw",400);return h;}
       h.freeform_raw=true;
+#define ANNUL_HTTP_STR_IMPL(x) #x
+#define ANNUL_HTTP_STR(x) ANNUL_HTTP_STR_IMPL(x)
+#ifdef ANNUL_CACHE_NAMESPACE_HEADER_TOKEN
+    } else if (name == ANNUL_HTTP_STR(ANNUL_CACHE_NAMESPACE_HEADER_TOKEN)) {
+#else
     } else if (name == "x-annul-cache-namespace") {
+#endif
       // Invalid or duplicated cache authority strips the envelope; it
       // does not change HTTP admission or make a cold request fail.
       if (h.has_vellum_hop_envelope || value.size()>vellum_hop_header_max) {
@@ -322,6 +328,24 @@ HeaderView scan_headers(std::string_view raw) {
         h.vellum_hop_envelope = value;
       }
       h.has_vellum_hop_envelope = true;
+#ifdef ANNUL_WARN_UNEXPECTED_CACHE_HEADER_TOKEN
+    } else if (name == ANNUL_HTTP_STR(ANNUL_WARN_UNEXPECTED_CACHE_HEADER_TOKEN)) {
+      static std::atomic<bool> warned_unexpected_hop{false};
+      if (!warned_unexpected_hop.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "HTTP_EDGE_WARN ignored cache namespace header '%s'; build expects '%s'\n",
+                     ANNUL_HTTP_STR(ANNUL_WARN_UNEXPECTED_CACHE_HEADER_TOKEN),
+#ifdef ANNUL_CACHE_NAMESPACE_HEADER_TOKEN
+                     ANNUL_HTTP_STR(ANNUL_CACHE_NAMESPACE_HEADER_TOKEN)
+#else
+                     "x-annul-cache-namespace"
+#endif
+                     );
+        std::fflush(stderr);
+      }
+#endif
+#undef ANNUL_HTTP_STR
+#undef ANNUL_HTTP_STR_IMPL
     } else if (name == "x-annul-adapter") {
       if (h.has_adapter_header) {
         fail(h, "duplicate X-Annul-Adapter header is ambiguous", 400);

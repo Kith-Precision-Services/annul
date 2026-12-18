@@ -158,5 +158,57 @@ int main() {
     std::printf("[PASS] capacity=1 strict solo + failed release hygiene\n");
   }
 
+  // 4. Two long signed sessions of ONE house (interleaved AND concurrent) both stay warm,
+  //    even when a third unrelated idle long prefix already occupies lane 1, and >256 KiB
+  //    prefixes still match as warm continuations.
+  {
+    WideNamespaceLruAdmission adm(4, 0);
+    const std::string pre_idle = R"([{"role":"user","content":")" + std::string(12000, 'Z') + R"("}])";
+    const std::string sess_a1 = R"([{"role":"user","content":")" + std::string(100000, 'A') + R"("}])";
+    const std::string sess_a2 = sess_a1.substr(0, sess_a1.size() - 1) + R"(,{"role":"assistant","content":"ok"},{"role":"tool","content":"resA2"}])";
+    const std::string sess_b1 = R"([{"role":"user","content":")" + std::string(100000, 'B') + R"("}])";
+    const std::string sess_b2 = sess_b1.substr(0, sess_b1.size() - 1) + R"(,{"role":"assistant","content":"ok"},{"role":"tool","content":"resB2"}])";
+    const auto fp_idle = WidePrefixFingerprint::from_parts("[]", pre_idle);
+    const auto fp_a1 = WidePrefixFingerprint::from_parts("[]", sess_a1);
+    const auto fp_a2 = WidePrefixFingerprint::from_parts("[]", sess_a2);
+    const auto fp_b1 = WidePrefixFingerprint::from_parts("[]", sess_b1);
+    const auto fp_b2 = WidePrefixFingerprint::from_parts("[]", sess_b2);
+
+    // Pre-existing unrelated idle long prefix on lane 1.
+    WideNamespaceLruAdmission::Lease l_idle{};
+    assert(adm.admit_signed(house, 1, l_idle, fp_idle) == WideNamespaceLruAdmission::Result::admitted);
+    assert(l_idle.placement.lane == 1 && l_idle.placement.park);
+    assert(!adm.release(true, l_idle));
+
+    // Sessions A and B start CONCURRENTLY on free lanes 2 and 3 -> BOTH publish warm!
+    WideNamespaceLruAdmission::Lease la1{}, lb1{};
+    assert(adm.admit_signed(house, 2, la1, fp_a1) == WideNamespaceLruAdmission::Result::admitted);
+    assert(la1.placement.lane == 2 && la1.placement.park && !la1.cold_sibling);
+    assert(adm.admit_signed(house, 3, lb1, fp_b1) == WideNamespaceLruAdmission::Result::admitted);
+    assert(lb1.placement.lane == 3 && lb1.placement.park && !lb1.cold_sibling);
+    const uint64_t scope_a = la1.placement.scope;
+    const uint64_t scope_b = lb1.placement.scope;
+    assert(scope_a != scope_b);
+    assert(!adm.release(true, la1));
+    assert(!adm.release(true, lb1));
+
+    // Interleaved continuations hit their exact warm lanes & scopes!
+    WideNamespaceLruAdmission::Lease la2{}, lb2{};
+    assert(adm.admit_signed(house, 4, la2, fp_a2) == WideNamespaceLruAdmission::Result::admitted);
+    assert(la2.placement.lane == 2 && la2.placement.scope == scope_a && !la2.evicted);
+    assert(!adm.release(true, la2));
+    assert(adm.admit_signed(house, 5, lb2, fp_b2) == WideNamespaceLruAdmission::Result::admitted);
+    assert(lb2.placement.lane == 3 && lb2.placement.scope == scope_b && !lb2.evicted);
+    assert(!adm.release(true, lb2));
+
+    // >256 KiB (400 KiB) warm continuation stays warm (regression guard for kMaxChunks cap).
+    const std::string huge1 = R"([{"role":"user","content":")" + std::string(400000, 'H') + R"("}])";
+    const std::string huge2 = huge1.substr(0, huge1.size() - 1) + R"(,{"role":"user","content":"next"}])";
+    const auto fp_h1 = WidePrefixFingerprint::from_parts("[]", huge1);
+    const auto fp_h2 = WidePrefixFingerprint::from_parts("[]", huge2);
+    assert(WidePrefixFingerprint::is_warm_continuation(fp_h1, fp_h2));
+    std::printf("[PASS] interleaved+concurrent long house sessions + >256 KiB warm continuation\n");
+  }
+
   return 0;
 }

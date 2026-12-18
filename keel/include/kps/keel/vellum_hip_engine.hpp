@@ -12289,6 +12289,42 @@ struct CatalystKernelTable {
   const CatalystKernelInfo* dspark_v2_add_markov_bias_softcap_bf16 = nullptr;
   const CatalystKernelInfo* dspark_v2_top64_draw = nullptr;
 
+  // Optional AQL/CUDA mid-batch (M = 8..112) kernel handles (nullptr on Metal).
+  const CatalystKernelInfo* mb_commit_slots_kv_f16 = nullptr;
+  const CatalystKernelInfo* mb_commit_slots_kv_tq4 = nullptr;
+  const CatalystKernelInfo* mb_commit_slots_kv_tq8 = nullptr;
+  const CatalystKernelInfo* mb_commit_slots_sconv = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_shared_cur_16 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_shared_cur_32 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_msg_add_16 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_msg_add_32 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_norm_down_16 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_norm_down_32 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_norm_down_splitk_16 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_norm_down_splitk_32 = nullptr;
+  const CatalystKernelInfo* mb_msggate_norm_down_splitk_reduce = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_up_combine_16 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_up_combine_32 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_up_combine_swa_16 = nullptr;
+  const CatalystKernelInfo* mb_msggate_qkv_up_combine_swa_32 = nullptr;
+  const CatalystKernelInfo* mb_bf16_wmma_32x64_fused6_f32 = nullptr;
+  const CatalystKernelInfo* mb_bf16_wmma_32x64_fused6_bf16 = nullptr;
+  const CatalystKernelInfo* mb_q8_0_wmma_32x64_fused6_f32 = nullptr;
+  const CatalystKernelInfo* mb_q8_0_wmma_32x64_fused6_bf16 = nullptr;
+  const CatalystKernelInfo* mb_w_o_bf16_wmma_32x64_sconv = nullptr;
+  const CatalystKernelInfo* mb_w_o_q8_wmma_32x64_sconv = nullptr;
+  const CatalystKernelInfo* mb_w_o_bf16_wmma_32x32_sconv = nullptr;
+  const CatalystKernelInfo* mb_w_o_q8_wmma_32x32_sconv = nullptr;
+  const CatalystKernelInfo* mb_f32_gemv_1row_wg_mr32_f32 = nullptr;
+  const CatalystKernelInfo* mb_f32_gemv_1row_wg_mr32_bf16 = nullptr;
+  const CatalystKernelInfo* mb_bf16_gemv_1row_wg_mr32_f32 = nullptr;
+  const CatalystKernelInfo* mb_bf16_gemv_1row_wg_mr32_bf16 = nullptr;
+  const CatalystKernelInfo* mb_router_top8_tickets_multi = nullptr;
+  const CatalystKernelInfo* mb_moe_w13_wmma16[4] = {nullptr, nullptr, nullptr, nullptr};
+  const CatalystKernelInfo* mb_moe_w13_wmma32[4] = {nullptr, nullptr, nullptr, nullptr};
+  const CatalystKernelInfo* mb_moe_w2_wmma16[4] = {nullptr, nullptr, nullptr, nullptr};
+  const CatalystKernelInfo* mb_moe_w2_wmma32[4] = {nullptr, nullptr, nullptr, nullptr};
+
   [[nodiscard]] bool resolve_all(const CatalystModule& mod, std::string& err) {
     *this = {};
     auto r = [&](const char* name, const CatalystKernelInfo*& dst) -> bool {
@@ -20810,6 +20846,7 @@ class VellumHipEngine final : public VellumHipBackend {
           }
 #endif
         } else {
+#if !defined(ANNUL_HAS_CATALYST_METAL)
         if (has_msgs && can_decode_actrl_msggate_opt) {
           auto* z_base = static_cast<float*>(dev_scratch_.msggate_z.dev_ptr);
           const size_t z_stride = static_cast<size_t>(M) * static_cast<size_t>(gate_rank);
@@ -20854,6 +20891,7 @@ class VellumHipEngine final : public VellumHipBackend {
           d_k_in_bf16 = nullptr;
           d_v_in_bf16 = nullptr;
         } else {
+#endif
         if (has_msgs) {
           launch_message_gate_hip(
               q_src, d_msg_out,
@@ -20963,7 +21001,9 @@ class VellumHipEngine final : public VellumHipBackend {
           d_v_in_bf16 = v_bf16_dst;
         }
         }
+#if !defined(ANNUL_HAS_CATALYST_METAL)
         }
+#endif
         }
       }
 
