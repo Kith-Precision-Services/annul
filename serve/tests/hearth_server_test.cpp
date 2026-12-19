@@ -1562,6 +1562,49 @@ void test_dynamic_lora_routing_isolation_and_http_header(const TokenizerTable& t
   std::cout << "[PASS] test_dynamic_lora_routing_isolation_and_http_header\n";
 }
 
+void test_idle_reclaim_ttl_and_pressure() {
+  struct FakeSlot {
+    bool cached{false};
+    std::chrono::steady_clock::time_point last_at{};
+    uint64_t seq{0};
+  };
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<std::unique_ptr<FakeSlot>> slots;
+  auto add = [&](bool cached, int age_s, uint64_t seq) {
+    auto s = std::make_unique<FakeSlot>();
+    s->cached = cached;
+    s->last_at = now - std::chrono::seconds(age_s);
+    s->seq = seq;
+    slots.push_back(std::move(s));
+  };
+  add(true, 1900, 1);  // expired by TTL (1800s)
+  add(true, 100, 2);   // oldest surviving
+  add(true, 50, 3);    // newest surviving
+  add(false, 5000, 0); // already empty
+
+  uint64_t fake_avail = 2ull << 30;  // TTL brings to 7 GiB (< 8 GiB) -> triggers 1 pressure eviction
+  const auto rr = run_idle_reclaim(
+      slots,
+      1800,
+      8192,
+      now,
+      [](const FakeSlot& s) { return s.cached; },
+      [](const FakeSlot& s) { return s.last_at; },
+      [](const FakeSlot& s) { return s.seq; },
+      [&](FakeSlot& s) {
+        s.cached = false;
+        fake_avail += 5ull << 30;  // freeing slot 0 -> 7 GiB, slot 1 -> 12 GiB
+        return true;
+      },
+      [&]() -> uint64_t { return fake_avail; });
+  assert(rr.ttl_evictions == 1);
+  assert(rr.pressure_evictions == 1);
+  assert(!slots[0]->cached);
+  assert(!slots[1]->cached);
+  assert(slots[2]->cached);
+  std::cout << "[PASS] test_idle_reclaim_ttl_and_pressure\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1576,6 +1619,7 @@ int main() {
   test_swa_wrap_prefix_guard_and_chat_template_kwargs(tok);
   test_tool_grammar_enforcement_and_props(tok);
   test_dynamic_lora_routing_isolation_and_http_header(tok);
+  test_idle_reclaim_ttl_and_pressure();
   std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
   return 0;
 }

@@ -50,6 +50,13 @@ struct CliOptions {
   int32_t ctx{131072};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   int64_t kv_pool_tokens{0};
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  bool elastic_global_kv{true};
+#else
+  bool elastic_global_kv{false};
+#endif
+  int32_t slot_idle_ttl_s{1800};
+  int32_t min_free_ram_mib{8192};
   std::string hsaco_path;
   kps::serve::HearthSpeculativeMode speculative{kps::serve::HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
@@ -79,6 +86,10 @@ void print_usage(const char* argv0) {
       << "  --slots <N>                    Concurrent KV slots 1..64 (default: 28)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 131072)\n"
       << "  --kv-quant <tq4|tq8|fp16>      Global KV cache quantization (default: tq4)\n"
+      << "  --elastic-global-kv            AQL: demand-backed reclaimable KV bands (default: on)\n"
+      << "  --no-elastic-global-kv         AQL: eagerly allocate full global KV pool up front\n"
+      << "  --slot-idle-ttl-s <N>          Idle cached-slot TTL in seconds (default: 1800; 0 = immediate reclaim)\n"
+      << "  --min-free-ram-mib <N>         Evict oldest idle cached slot below this MemAvailable MiB (default: 8192; 0 = off)\n"
       << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
       << "  --hsaco <path>                 Path to Catalyst HSACO kernel bundle\n"
       << "  --speculative <ngram-map-k|none> Speculative decoding mode (default: ngram-map-k)\n"
@@ -247,6 +258,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         err = "invalid --kv-quant (expected tq4|tq8|fp16): " + std::string(v);
         return false;
       }
+    } else if (arg == "--elastic-global-kv") {
+      opts.elastic_global_kv = true;
+    } else if (arg == "--no-elastic-global-kv") {
+      opts.elastic_global_kv = false;
+    } else if (arg == "--slot-idle-ttl-s") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 86400 * 30) {
+        err = "invalid --slot-idle-ttl-s: " + std::string(v);
+        return false;
+      }
+      opts.slot_idle_ttl_s = static_cast<int32_t>(n);
+    } else if (arg == "--min-free-ram-mib") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0) {
+        err = "invalid --min-free-ram-mib: " + std::string(v);
+        return false;
+      }
+      opts.min_free_ram_mib = static_cast<int32_t>(n);
     } else if (arg == "--kv-pool-tokens") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -341,6 +374,7 @@ int main(int argc, char** argv) {
   init_opts.max_slots = opts.slots;
   init_opts.max_ctx_per_slot = opts.ctx;
   init_opts.total_global_kv_tokens = opts.kv_pool_tokens;
+  init_opts.elastic_global_kv = opts.elastic_global_kv;
   init_opts.enable_aql_rings = opts.enable_aql_rings;
   init_opts.global_kv_quant = opts.kv_quant;
   init_opts.catalyst_hsaco_path = opts.hsaco_path;
@@ -375,6 +409,8 @@ int main(int argc, char** argv) {
   srv_cfg.max_slots = opts.slots;
   srv_cfg.max_ctx_per_slot = opts.ctx;
   srv_cfg.prefill_chunk_size = opts.prefill_chunk;
+  srv_cfg.slot_idle_ttl_s = opts.slot_idle_ttl_s;
+  srv_cfg.min_free_ram_mib = opts.min_free_ram_mib;
   srv_cfg.speculative_mode = opts.speculative;
   srv_cfg.draft_max = opts.draft_max;
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
@@ -418,6 +454,9 @@ int main(int argc, char** argv) {
             << " ctx=" << opts.ctx
             << " kv_quant=" << kps::keel::tq_kv::kv_quant_mode_name(kv.global_kv_quant)
             << " kv_pool_tokens=" << kv.total_token_capacity
+            << " elastic_kv=" << (kv.elastic_global_kv ? "on" : "off")
+            << " slot_idle_ttl_s=" << opts.slot_idle_ttl_s
+            << " min_free_ram_mib=" << opts.min_free_ram_mib
             << " speculative=" << kps::serve::hearth_speculative_mode_name(opts.speculative)
             << " tool_grammar=" << (opts.enable_tool_grammar ? "on" : "off")
             << " draft_max=" << opts.draft_max

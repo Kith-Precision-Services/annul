@@ -18,6 +18,7 @@
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/http_edge.hpp"
+#include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/slot_eviction.hpp"
 
 #include <algorithm>
@@ -460,6 +461,8 @@ struct HearthServerConfig {
   int32_t max_ctx_per_slot{131072};
   int32_t default_max_tokens{4096};
   int32_t prefill_chunk_size{2048};
+  int32_t slot_idle_ttl_s{1800};
+  int32_t min_free_ram_mib{8192};
   HearthSpeculativeMode speculative_mode{HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
   int32_t ngram_min{4};
@@ -707,11 +710,15 @@ class HearthServer {
   [[nodiscard]] std::string health_json() const {
     int32_t idle = 0;
     int32_t active = 0;
+    int32_t cached = 0;
     {
       std::lock_guard<std::mutex> lock(snapshot_mu_);
       for (const auto& s : snapshots_) {
         if (s.is_processing) ++active;
-        else ++idle;
+        else {
+          ++idle;
+          if (s.n_past > 0) ++cached;
+        }
       }
     }
     std::size_t queued = 0;
@@ -721,20 +728,31 @@ class HearthServer {
     }
     const auto kv = backend_.kv_pool_stats();
     const auto ds = drafter_.stats();
+    const uint64_t mem_avail = read_host_mem_available_bytes();
     char rate_buf[32];
     std::snprintf(rate_buf, sizeof(rate_buf), "%.4f", ds.accept_rate());
 
     std::string out;
-    out.reserve(512);
+    out.reserve(768);
     out += "{\"status\":\"ok\",\"model\":";
     out += hearth_json::quote(cfg_.model_alias);
     out += ",\"serve_id\":";
     out += hearth_json::quote(cfg_.serve_id);
     out += ",\"serve_generation\":" + std::to_string(cfg_.serve_generation);
+    out += ",\"elastic_kv\":";
+    out += kv.elastic_global_kv ? "true" : "false";
     out += ",\"slots_total\":" + std::to_string(cfg_.max_slots);
     out += ",\"slots_idle\":" + std::to_string(idle);
+    out += ",\"slots_cached\":" + std::to_string(cached);
     out += ",\"slots_active\":" + std::to_string(active);
     out += ",\"slots_queued\":" + std::to_string(queued);
+    out += ",\"slot_idle_ttl_s\":" + std::to_string(cfg_.slot_idle_ttl_s);
+    out += ",\"min_free_ram_mib\":" + std::to_string(cfg_.min_free_ram_mib);
+    out += ",\"kv_reserved_bytes\":" + std::to_string(kv.global_kv_bytes);
+    out += ",\"kv_resident_bytes\":" + std::to_string(kv.backed_global_kv_bytes);
+    out += ",\"mem_available_bytes\":" + std::to_string(mem_avail);
+    out += ",\"pressure_evictions\":" +
+           std::to_string(pressure_evictions_.load(std::memory_order_relaxed));
     out += ",\"kv_pool\":{";
     out += "\"total_pages\":" + std::to_string(kv.total_pages);
     out += ",\"active_pages\":" + std::to_string(kv.active_pages);
@@ -743,6 +761,7 @@ class HearthServer {
     out += ",\"total_token_capacity\":" + std::to_string(kv.total_token_capacity);
     out += ",\"active_tokens\":" + std::to_string(kv.active_tokens);
     out += ",\"global_kv_bytes\":" + std::to_string(kv.global_kv_bytes);
+    out += ",\"backed_global_kv_bytes\":" + std::to_string(kv.backed_global_kv_bytes);
     out += ",\"swa_kv_bytes\":" + std::to_string(kv.swa_kv_bytes);
     out += ",\"global_kv_quant\":";
     out += hearth_json::quote(kps::keel::tq_kv::kv_quant_mode_name(kv.global_kv_quant));
@@ -1120,6 +1139,7 @@ class HearthServer {
     int32_t draft_cooldown{0};
     std::chrono::steady_clock::time_point t_start{};
     std::chrono::steady_clock::time_point t_prefill_done{};
+    std::chrono::steady_clock::time_point last_used_at{};
     bool sse_role_emitted{false};
     std::size_t stop_holdback_bytes{0};
     int32_t streamed_tool_index{0};
@@ -1632,11 +1652,12 @@ class HearthServer {
 
     // Prefix cache custody: retain exact KV-resident prefix [0 .. kv_len) under
     // the owner's scope_key if cache_prompt was enabled.
-    if (retain_cache && task->req.cache_prompt && s.kv_len > 0 &&
+    if (retain_cache && cfg_.slot_idle_ttl_s != 0 && task->req.cache_prompt && s.kv_len > 0 &&
         s.kv_len <= static_cast<int32_t>(s.history.size())) {
       s.cached_scope_key = task->scope_key;
       s.cached_tokens.assign(s.history.begin(), s.history.begin() + s.kv_len);
       s.last_used_seq = ++lru_clock_;
+      s.last_used_at = std::chrono::steady_clock::now();
     } else {
       std::string err;
       const uint64_t new_scope = alloc_scope_id();
@@ -1645,6 +1666,7 @@ class HearthServer {
       s.cached_scope_key.clear();
       s.cached_tokens.clear();
       s.last_used_seq = 0;
+      s.last_used_at = {};
     }
 
     if (s.tool_constraint) {
@@ -1690,6 +1712,7 @@ class HearthServer {
     s.cached_scope_key.clear();
     s.cached_tokens.clear();
     s.last_used_seq = 0;
+    s.last_used_at = {};
     s.phase = SlotPhase::Idle;
     s.sampler.reset();
     s.tool_constraint.reset();
@@ -1731,21 +1754,30 @@ class HearthServer {
         1, std::min<int32_t>(cfg_.prefill_chunk_size, arch.swa_ring - arch.sliding_window));
 
     while (true) {
-      // 1. Handle idle cache reclaim requests.
+      // 1. Handle explicit idle cache reclaim requests + TTL / RAM-pressure eviction.
       if (reclaim_idle_caches_.exchange(false, std::memory_order_acq_rel)) {
         for (auto& sp : slots_) {
           if (sp->phase == SlotPhase::Idle && !sp->cached_tokens.empty()) {
-            std::string err;
-            const uint64_t new_scope = alloc_scope_id();
-            (void)backend_.reset_slot(sp->id, new_scope, err);
-            sp->scope_id = new_scope;
-            sp->cached_tokens.clear();
-            sp->cached_scope_key.clear();
-            sp->last_used_seq = 0;
-            sp->kv_len = 0;
+            reset_cached_slot(*sp);
           }
         }
         drafter_.clear_shared();
+      } else if (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0) {
+        const auto rr = run_idle_reclaim(
+            slots_,
+            cfg_.slot_idle_ttl_s,
+            cfg_.min_free_ram_mib,
+            std::chrono::steady_clock::now(),
+            [](const SlotRuntime& s) { return s.phase == SlotPhase::Idle && !s.cached_tokens.empty(); },
+            [](const SlotRuntime& s) { return s.last_used_at; },
+            [](const SlotRuntime& s) { return s.last_used_seq; },
+            [this](SlotRuntime& s) {
+              reset_cached_slot(s);
+              return true;
+            });
+        if (rr.pressure_evictions > 0) {
+          pressure_evictions_.fetch_add(rr.pressure_evictions, std::memory_order_relaxed);
+        }
       }
 
       // 2. Abort any cancelled active slots immediately.
@@ -1824,11 +1856,23 @@ class HearthServer {
 
         if (active_count == 0) {
           publish_snapshots();
-          sched_cv_.wait(lock, [&] {
+          bool has_cached = false;
+          for (const auto& sp : slots_) {
+            if (sp->phase == SlotPhase::Idle && !sp->cached_tokens.empty()) {
+              has_cached = true;
+              break;
+            }
+          }
+          auto wake_pred = [&] {
             return stop_requested_.load(std::memory_order_acquire) ||
                    !pending_queue_.empty() ||
                    reclaim_idle_caches_.load(std::memory_order_acquire);
-          });
+          };
+          if (has_cached && (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0)) {
+            sched_cv_.wait_for(lock, std::chrono::seconds(1), wake_pred);
+          } else {
+            sched_cv_.wait(lock, wake_pred);
+          }
           continue;
         }
       }
@@ -2145,7 +2189,20 @@ class HearthServer {
   std::mutex lifecycle_mu_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
+  void reset_cached_slot(SlotRuntime& s) noexcept {
+    std::string err;
+    const uint64_t new_scope = alloc_scope_id();
+    (void)backend_.reset_slot(s.id, new_scope, err);
+    s.scope_id = new_scope;
+    s.cached_tokens.clear();
+    s.cached_scope_key.clear();
+    s.last_used_seq = 0;
+    s.last_used_at = {};
+    s.kv_len = 0;
+  }
+
   std::atomic<bool> reclaim_idle_caches_{false};
+  std::atomic<uint64_t> pressure_evictions_{0};
   std::thread scheduler_thread_;
 
   mutable std::mutex queue_mu_;

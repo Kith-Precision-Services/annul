@@ -39,6 +39,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,6 +63,7 @@ struct Gemma4EngineOptions {
   tq_kv::VellumKvQuantMode kv_mode = tq_kv::VellumKvQuantMode::FP16;
   int32_t max_slots = 4;
   int32_t max_full_ctx = 4096;
+  bool elastic_global_kv = true;
   int32_t prefill_chunk_size = 64;   // clamped to <= 64 to keep 576-slot SWA ring collision-free
   int32_t lm_head_tile_rows = 8192;
   int32_t default_loop_passes = 1;
@@ -89,6 +91,7 @@ struct Gemma4ForwardResult {
 };
 
 struct Gemma4SlotCheckpoint {
+  uint64_t generation = 0;
   int32_t slot = -1;
   int32_t seq_len = 0;
   uint64_t scope_id = 0u;
@@ -272,6 +275,9 @@ class Gemma4Engine {
   Gemma4Engine& operator=(const Gemma4Engine&) = delete;
 
   void shutdown() noexcept {
+    // Dynamic full-attention buffers belong to slots, not the weight arena.
+    slots_.clear();
+    full_resident_ = 0;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (metal_dev_) {
       for (auto& buf : metal_allocs_) {
@@ -299,7 +305,6 @@ class Gemma4Engine {
     final_norm_host_.clear();
 #endif
     layers_.clear();
-    slots_.clear();
     initialized_ = false;
   }
 
@@ -598,7 +603,7 @@ class Gemma4Engine {
           }
           vram_.device_kv_bytes += 2u * vk_slide_half_bytes;
         }
-        for (size_t i = 0; i < full_producers_.size(); ++i) {
+        if (!opts_.elastic_global_kv) for (size_t i = 0; i < full_producers_.size(); ++i) {
           if (!alloc_zero_bytes(vk_full_half_bytes, sl.vk_full_k[i], err) ||
               !alloc_zero_bytes(vk_full_half_bytes, sl.vk_full_v[i], err)) {
             return false;
@@ -614,7 +619,7 @@ class Gemma4Engine {
           if (!alloc_zero_bytes(slide_pool_bytes, buf, err)) return false;
           vram_.device_kv_bytes += slide_pool_bytes;
         }
-        for (auto& buf : sl.full_pools) {
+        if (!opts_.elastic_global_kv) for (auto& buf : sl.full_pools) {
           if (!alloc_zero_bytes(full_pool_bytes, buf, err)) return false;
           vram_.device_kv_bytes += full_pool_bytes;
         }
@@ -747,7 +752,18 @@ class Gemma4Engine {
 
   [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
   [[nodiscard]] const Gemma4ArchConfig& arch() const noexcept { return arch_; }
-  [[nodiscard]] const Gemma4VramUsage& vram_usage() const noexcept { return vram_; }
+  [[nodiscard]] uint64_t elastic_full_bytes() const noexcept { return full_resident_.load(); }
+  [[nodiscard]] Gemma4VramUsage vram_usage() const noexcept {
+    auto usage = vram_;
+    const auto bytes = elastic_full_bytes();
+    if (active_backend_ == Gemma4BackendKind::Cpu) {
+      usage.host_resident_bytes += bytes;
+    } else {
+      usage.device_kv_bytes += bytes;
+      if (usage.device_alloc_bytes) usage.device_alloc_bytes += bytes;
+    }
+    return usage;
+  }
   [[nodiscard]] Gemma4BackendKind active_backend() const noexcept { return active_backend_; }
   [[nodiscard]] bool has_choice_lm() const noexcept { return has_choice_lm_; }
 
@@ -763,6 +779,7 @@ class Gemma4Engine {
     auto& sl = slots_[static_cast<size_t>(slot)];
     std::lock_guard<std::mutex> lk(sl.mu);
     sl.seq_len = 0;
+    if (opts_.elastic_global_kv) reset_full(sl);
   }
 
   [[nodiscard]] Gemma4SlotCheckpoint save_seal_checkpoint(int32_t slot, uint64_t scope_id) const {
@@ -771,6 +788,7 @@ class Gemma4Engine {
     const auto& sl = slots_[static_cast<size_t>(slot)];
     std::lock_guard<std::mutex> lk(sl.mu);
     cp.slot = slot;
+    cp.generation = sl.generation;
     cp.seq_len = sl.seq_len;
     cp.scope_id = scope_id;
     if (sl.seq_len > 0) {
@@ -810,6 +828,11 @@ class Gemma4Engine {
     }
     auto& sl = slots_[static_cast<size_t>(cp.slot)];
     std::lock_guard<std::mutex> lk(sl.mu);
+    if (opts_.elastic_global_kv && (cp.seq_len < 0 || cp.seq_len > sl.seq_len ||
+                                   cp.generation != sl.generation)) {
+      err = "expired global KV checkpoint";
+      return false;
+    }
     sl.seq_len = cp.seq_len;
     if (cp.seq_len > 0) {
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
@@ -946,6 +969,8 @@ class Gemma4Engine {
       const size_t cur_m = std::min(chunk_max, n_tokens - offset);
       const bool is_last_chunk = (offset + cur_m == n_tokens);
       const int32_t pos_start = sl.seq_len;
+      if (opts_.elastic_global_kv && !grow_full(sl, size_t(pos_start) + cur_m, err))
+        return false;
 
       if (!run_subchunk(
               sl,
@@ -1002,6 +1027,7 @@ class Gemma4Engine {
 
  private:
   struct Buffer {
+    std::shared_ptr<void> local_owner;
     std::vector<uint8_t> host_vec;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     void* metal_dev_ptr = nullptr;
@@ -1115,6 +1141,9 @@ class Gemma4Engine {
 
   struct SlotState {
     mutable std::mutex mu;
+    uint64_t generation = 0;
+    size_t full_capacity = 0;
+    size_t full_bytes = 0;
     int32_t seq_len = 0;
     std::vector<Buffer> slide_pools;
     std::vector<Buffer> full_pools;
@@ -1126,6 +1155,87 @@ class Gemma4Engine {
 #endif
     SlotScratch sc;
   };
+
+  void reset_full(SlotState& sl) {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+    sl.vk_full_k.clear();
+    sl.vk_full_v.clear();
+#endif
+    sl.full_pools.clear();
+    full_resident_ -= sl.full_bytes;
+    sl.full_bytes = sl.full_capacity = 0;
+    ++sl.generation;
+  }
+
+  // Grow the three physical producers only. All upper readers share their
+  // producers, and the independent SWA ring remains intact across growth.
+  bool grow_full(SlotState& sl, size_t need, std::string& err) {
+    if (need <= sl.full_capacity) return true;
+    const size_t rows = std::min<size_t>(opts_.max_full_ctx,
+        std::max<size_t>({kGemma4KvPageTokens, need, sl.full_capacity * 2}));
+    const size_t producers = full_producers_.size();
+    size_t bytes = 0;
+    try {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+        std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+        const size_t plane = rows * arch_.num_key_value_heads * arch_.global_head_dim * sizeof(uint16_t);
+        std::vector<Buffer> k(producers), v(producers);
+        auto make = [&](Buffer& dst, const std::vector<Buffer>& old, size_t i) {
+          auto buf = std::shared_ptr<gemma4_vulkan::VulkanBuffer>(new gemma4_vulkan::VulkanBuffer{},
+              [rt = vulkan_rt_](auto* b) { if (b->valid()) rt->free_buffer(*b); delete b; });
+          if (!vulkan_rt_->alloc_buffer(plane, false, *buf, err)) return false;
+          dst.local_owner = buf;
+          dst.vk_buf = *buf;
+          dst.on_vulkan = true;
+          dst.n_bytes = plane;
+          if (!sl.full_capacity) return true;
+          std::vector<uint8_t> tmp(old[i].n_bytes);
+          return vulkan_rt_->download(tmp.data(), old[i].vk_buf, tmp.size(), 0, err) &&
+                 vulkan_rt_->upload(*buf, tmp.data(), tmp.size(), 0, err);
+        };
+        for (size_t i = 0; i < producers; ++i)
+          if (!make(k[i], sl.vk_full_k, i) || !make(v[i], sl.vk_full_v, i)) return false;
+        sl.vk_full_k.swap(k);
+        sl.vk_full_v.swap(v);
+        bytes = 2 * producers * plane;
+      } else
+#endif
+      {
+        const size_t plane = ((rows + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens) *
+                             full_page_layout_.page_bytes();
+        std::vector<Buffer> fresh(producers);
+        for (size_t i = 0; i < producers; ++i) {
+          auto& dst = fresh[i];
+          dst.n_bytes = plane;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+          if (active_backend_ == Gemma4BackendKind::Metal) {
+            auto buf = std::shared_ptr<catalyst_metal::MetalUmaAlloc>(new catalyst_metal::MetalUmaAlloc{},
+                [dev = metal_dev_.get()](auto* b) { if (b->valid()) dev->free_shared(*b); delete b; });
+            if (!metal_dev_->alloc_shared(plane, *buf, err)) return false;
+            dst.local_owner = buf;
+            dst.on_metal = true;
+            dst.metal_dev_ptr = buf->dev_ptr;
+            dst.metal_host_ptr = buf->host_ptr;
+          } else
+#endif
+          dst.host_vec.resize(plane);
+          if (sl.full_capacity)
+            std::memcpy(dst.host_ptr(), sl.full_pools[i].host_ptr(), sl.full_pools[i].n_bytes);
+        }
+        sl.full_pools.swap(fresh);
+        bytes = producers * plane;
+      }
+    } catch (const std::bad_alloc&) {
+      err = "global KV growth allocation failed";
+      return false;
+    }
+    full_resident_ += bytes - sl.full_bytes;
+    sl.full_bytes = bytes;
+    sl.full_capacity = rows;
+    return true;
+  }
 
   bool alloc_raw_buffer(size_t bytes, Buffer& out, std::string& err) {
     out = Buffer{};
@@ -2694,6 +2804,7 @@ class Gemma4Engine {
   Gemma4EngineOptions opts_{};
   Gemma4BackendKind active_backend_ = Gemma4BackendKind::Cpu;
   Gemma4VramUsage vram_{};
+  std::atomic<uint64_t> full_resident_{0};
 
   const Gemma4TensorView* embed_tokens_tv_ = nullptr;
   const Gemma4TensorView* embed_ple_tv_ = nullptr;

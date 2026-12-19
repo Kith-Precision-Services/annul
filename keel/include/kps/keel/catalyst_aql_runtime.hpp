@@ -794,6 +794,26 @@ class KfdRuntime {
                                    false, false, true, band, err, range.va + offset);
   }
 
+  // GPU-only bands need a CPU alias only for fenced page migration. Keep
+  // the parent GPU VA reservation intact, even on a failed CPU mapping.
+  [[nodiscard]] bool map_band_alias(KfdBuffer& band, std::string& err) {
+    if (!band.gpu_mapped || !band.handle || band.va_reserved || !band.size) {
+      err = "invalid KFD band alias";
+      return false;
+    }
+    if (band.cpu_mapped) return band.cpu_ptr != nullptr;
+    int e = 0;
+    void* ptr = ops_.mmap_fn(nullptr, band.size, PROT_READ | PROT_WRITE,
+                             MAP_SHARED, drm_fd_, band.mmap_offset, e);
+    if (!ptr || ptr == MAP_FAILED) {
+      err = detail::format_errno("KFD migration alias failed", e);
+      return false;
+    }
+    band.cpu_ptr = ptr;
+    band.cpu_mapped = true;
+    return true;
+  }
+
   void free_buffer(KfdBuffer& buf) {
     if (!buf.va_reserved && buf.handle == 0 && !buf.cpu_mapped && !buf.gpu_mapped) {
       buf = {};
@@ -809,6 +829,10 @@ class KfdRuntime {
       uargs.n_success = 0u;
       (void)ops_.ioctl_fn(kfd_fd_, kfd::kIocUnmapMemoryFromGpu, &uargs, err_no);
       buf.gpu_mapped = false;
+    }
+    if (!buf.va_reserved && buf.cpu_mapped && buf.cpu_ptr) {
+      (void)ops_.munmap_fn(buf.cpu_ptr, buf.size, err_no);
+      buf.cpu_mapped = false;
     }
     if (buf.va != 0 && buf.va_reserved) {
       if (buf.is_aql_mirror && buf.cpu_mapped) {

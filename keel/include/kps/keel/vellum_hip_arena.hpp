@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <stdexcept>
 #include <memory>
 #include <new>
 #include <optional>
@@ -541,6 +542,9 @@ struct PagedKvConfig {
   // When false, manage logical/physical page tables with zero backing allocation (supports
   // 1M-context page-table tests in host memory without multi-GiB RAM).
   bool allocate_data_backing = false;
+  // Physical page custody for device arenas with a fixed VA and sparse backing.
+  std::function<bool(uint32_t, std::string&)> acquire_global;
+  std::function<void(uint32_t)> release_global;
 
   [[nodiscard]] constexpr int32_t swa_pages_per_slot() const noexcept {
     return (page_tokens > 0) ? (swa_ring_tokens / page_tokens) : 0;
@@ -613,6 +617,8 @@ using KvPageZeroFn = std::function<bool(
 class VellumPagedKvManager {
  public:
   explicit VellumPagedKvManager(PagedKvConfig cfg = {}) : cfg_(cfg) {
+    if (bool(cfg_.acquire_global) != bool(cfg_.release_global))
+      throw std::invalid_argument("paged_kv: incomplete backing callbacks");
     slots_.resize(static_cast<size_t>(std::max(1, cfg_.max_slots)));
     swa_free_.reserve(cfg_.swa_pool_pages);
     for (uint32_t p = cfg_.swa_pool_pages; p > 0; --p) {
@@ -622,6 +628,7 @@ class VellumPagedKvManager {
     for (uint32_t p = cfg_.global_pool_pages; p > 0; --p) {
       global_free_.push_back(static_cast<int32_t>(p - 1u));
     }
+    order_free_pages();
     if (cfg_.allocate_data_backing) {
       const size_t swa_elems =
           static_cast<size_t>(cfg_.swa_pool_pages) * cfg_.page_elems_per_plane();
@@ -712,7 +719,7 @@ class VellumPagedKvManager {
       for (int32_t phys : visit_pt) {
         if (phys >= 0) {
           zero_global_page(phys);
-          global_free_.push_back(phys);
+          return_page(phys);
         }
       }
       visit_pt.clear();
@@ -747,7 +754,7 @@ class VellumPagedKvManager {
       for (int32_t phys : visit_pt) {
         if (phys >= 0) {
           zero_global_page(phys);
-          global_free_.push_back(phys);
+          return_page(phys);
         }
       }
       visit_pt.clear();
@@ -941,10 +948,22 @@ class VellumPagedKvManager {
       }
     }
 
-    for (int32_t v = 0; v < cfg_.n_global_visits; ++v) {
-      auto& pt = st.global_pt[static_cast<size_t>(v)];
-      pt.reserve(pages_needed);
+    for (auto& pt : st.global_pt) pt.reserve(pages_needed);
+    for (auto& pt : st.global_pt) {
       for (size_t k = 0; k < delta_per_visit; ++k) {
+        if (cfg_.acquire_global) {
+          if (!cfg_.acquire_global(global_free_.front(), err)) {
+            // Nothing published: roll every visit back to the old length.
+            for (auto& grown : st.global_pt) {
+              while (grown.size() > current_pages) {
+                return_page(grown.back());
+                grown.pop_back();
+              }
+            }
+            return false;
+          }
+          std::pop_heap(global_free_.begin(), global_free_.end(), std::greater<int32_t>{});
+        }
         const int32_t phys = global_free_.back();
         global_free_.pop_back();
         pt.push_back(phys);
@@ -1280,6 +1299,19 @@ class VellumPagedKvManager {
     std::memset(global_v_data_.data() + off, 0, elems * sizeof(uint16_t));
   }
 
+  void order_free_pages() noexcept {
+    if (cfg_.acquire_global)
+      std::make_heap(global_free_.begin(), global_free_.end(), std::greater<int32_t>{});
+  }
+
+  void return_page(int32_t phys) noexcept {
+    global_free_.push_back(phys);
+    if (cfg_.release_global) {
+      cfg_.release_global(phys);
+      std::push_heap(global_free_.begin(), global_free_.end(), std::greater<int32_t>{});
+    }
+  }
+
   void trim_global_pages_to(SlotEntry& st, int32_t target_len) noexcept {
     const size_t keep_pages =
         (target_len <= 0)
@@ -1292,7 +1324,7 @@ class VellumPagedKvManager {
         pt.pop_back();
         if (phys >= 0) {
           zero_global_page(phys);
-          global_free_.push_back(phys);
+          return_page(phys);
         }
         trimmed = true;
       }
@@ -1422,6 +1454,7 @@ class VellumPagedKvManager {
           free_vec.push_back(static_cast<int32_t>(p - 1u));
         }
       }
+      if (pool == KvPoolKind::Global) order_free_pages();
       const size_t hw_after = compute_hw();
       if (hw_before > hw_after) {
         receipt.pages_reclaimed += (hw_before - hw_after);
@@ -1443,8 +1476,15 @@ class VellumPagedKvManager {
         std::memcpy(k_pool.data() + dst_off, k_pool.data() + src_off, page_bytes);
         std::memcpy(v_pool.data() + dst_off, v_pool.data() + src_off, page_bytes);
       }
+      const bool sparse = pool == KvPoolKind::Global && cfg_.acquire_global;
+      if (sparse && (!move_fn || !cfg_.acquire_global(dst, err))) {
+        if (!move_fn) err = "paged_kv: sparse compaction requires a physical page mover";
+        if (any_moved_in_pool) rebuild_free_and_reclaimed();
+        return false;
+      }
       if (move_fn) {
         if (!move_fn(pool, dst, src, page_bytes, err)) {
+          if (sparse) cfg_.release_global(dst);
           if (any_moved_in_pool) rebuild_free_and_reclaimed();
           return false;
         }
@@ -1481,11 +1521,11 @@ class VellumPagedKvManager {
           zero_swa_page(static_cast<int32_t>(src));
         }
       }
-      if (zero_fn) {
-        if (!zero_fn(pool, src, page_bytes, err)) {
-          rebuild_free_and_reclaimed();
-          return false;
-        }
+      const bool cleared = !zero_fn || zero_fn(pool, src, page_bytes, err);
+      if (sparse) cfg_.release_global(src);
+      if (!cleared) {
+        rebuild_free_and_reclaimed();
+        return false;
       }
     }
 

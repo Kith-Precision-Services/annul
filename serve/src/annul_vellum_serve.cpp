@@ -87,6 +87,13 @@ struct CliOptions {
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   bool kv_quant_set{false};
   int64_t kv_pool_tokens{0};
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+  bool elastic_global_kv{true};
+#else
+  bool elastic_global_kv{false};
+#endif
+  int32_t slot_idle_ttl_s{1800};
+  int32_t min_free_ram_mib{8192};
   bool kv_pool_set{false};
   int32_t draft_max{2};
   int32_t prefill_chunk{1024};
@@ -130,6 +137,10 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                      Max context tokens per slot (default: 1048576)\n"
       << "  --default-max-tokens <N>       Default max_tokens when omitted by caller (default: 4096)\n"
       << "  --kv-quant <tq4|tq8|fp16>      Global KV cache quantization (default: tq4)\n"
+      << "  --elastic-global-kv            AQL, Metal or CUDA VMM: demand-backed global KV (default: on)\n"
+      << "  --no-elastic-global-kv         Eagerly allocate full global KV pool up front\n"
+      << "  --slot-idle-ttl-s <N>          Idle cached-slot TTL in seconds (default: 1800; 0 = immediate reclaim)\n"
+      << "  --min-free-ram-mib <N>         Evict oldest idle cached slot below this MemAvailable MiB (default: 8192; 0 = off)\n"
       << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
       << "  --draft-max <N>                Max DSpark draft tokens per lane 0..3 (default: 2)\n"
       << "  --prefill-chunk <N>            Max prefill chunk rows per slot (default: 1024)\n"
@@ -274,6 +285,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.kv_quant_set = true;
+    } else if (arg == "--elastic-global-kv") {
+      opts.elastic_global_kv = true;
+    } else if (arg == "--no-elastic-global-kv") {
+      opts.elastic_global_kv = false;
+    } else if (arg == "--slot-idle-ttl-s") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 86400 * 30) {
+        err = "invalid --slot-idle-ttl-s: " + std::string(v);
+        return false;
+      }
+      opts.slot_idle_ttl_s = static_cast<int32_t>(n);
+    } else if (arg == "--min-free-ram-mib") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0) {
+        err = "invalid --min-free-ram-mib: " + std::string(v);
+        return false;
+      }
+      opts.min_free_ram_mib = static_cast<int32_t>(n);
     } else if (arg == "--kv-pool-tokens") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -413,6 +446,7 @@ int main(int argc, char** argv) {
   init_opts.max_slots = opts.slots;
   init_opts.max_ctx_per_slot = opts.ctx;
   init_opts.total_global_kv_tokens = opts.kv_pool_tokens;
+  init_opts.elastic_global_kv = opts.elastic_global_kv;
   if (opts.kv_pool_tokens > 0 &&
       opts.kv_pool_tokens <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
     init_opts.kv_pool_tokens = static_cast<uint32_t>(opts.kv_pool_tokens);
@@ -483,6 +517,8 @@ int main(int argc, char** argv) {
   srv_cfg.default_max_tokens = opts.default_max_tokens;
   srv_cfg.prefill_chunk_size = opts.prefill_chunk;
   srv_cfg.mixed_prefill_budget = opts.mixed_prefill_budget;
+  srv_cfg.slot_idle_ttl_s = opts.slot_idle_ttl_s;
+  srv_cfg.min_free_ram_mib = opts.min_free_ram_mib;
   srv_cfg.draft_max = use_dspark ? opts.draft_max : 0;
   srv_cfg.enable_dspark = use_dspark;
   srv_cfg.enable_solospec = use_solospec;
@@ -572,6 +608,9 @@ int main(int argc, char** argv) {
             << " ctx=" << opts.ctx
             << " kv_quant=" << kps::keel::tq_kv::kv_quant_mode_name(opts.kv_quant)
             << " kv_pool_tokens=" << opts.kv_pool_tokens
+            << " elastic_kv=" << (backend->elastic_global_kv_active() ? "on" : "off")
+            << " slot_idle_ttl_s=" << opts.slot_idle_ttl_s
+            << " min_free_ram_mib=" << opts.min_free_ram_mib
             << " dspark=" << (backend->dspark_ready() ? "on" : "off")
             << " solospec=" << (backend->solospec_ready() ? "on" : "off")
             << " draft_max=" << srv_cfg.draft_max

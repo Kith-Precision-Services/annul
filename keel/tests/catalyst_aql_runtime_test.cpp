@@ -445,6 +445,18 @@ struct MockKfdState {
         va_reservations[reinterpret_cast<uint64_t>(p)] = len;
         return p;
       }
+      if (fd == kDrmFd && flags == MAP_SHARED && addr == nullptr) {
+        for (const auto& [id, bo] : bos) {
+          if (id && bo.gpu_mapped && bo.mmap_offset == offset && bo.size == len) {
+            void* p = ::operator new(len, reservation_alignment, std::nothrow);
+            if (!p) { err_no = ENOMEM; return MAP_FAILED; }
+            va_reservations[reinterpret_cast<uint64_t>(p)] = len;
+            return p;
+          }
+        }
+        err_no = EINVAL;
+        return MAP_FAILED;
+      }
       if (fd == kDrmFd && (flags & MAP_FIXED) != 0 && addr != nullptr) {
         const uint64_t va = reinterpret_cast<uint64_t>(addr);
         drm_mmaps.emplace_back(va, len);
@@ -845,8 +857,71 @@ void test_banded_kv() {
   assert(pool.init(rt, k, v, 2, width + 1, page, err));
   assert(idx_pool.init(rt, idx, 2, width + 1, page, err, 256));
   assert(mock.bos.size() == base && pool.resident_bytes() == 0 && idx_pool.resident_bytes() == 0);
+  {
+    KvBands flat;
+    KfdBuffer keys{}, values{};
+    assert(flat.init(rt, keys, values, 1, 8, page, err, 4));
+    assert(!flat.page_alias(0, 0, err));
+    assert(flat.acquire(0, err) && flat.acquire(1, err));
+    auto* ptr = flat.page_alias(0, 0, err);
+    assert(ptr && ptr != reinterpret_cast<uint8_t*>(keys.va));
+    assert(flat.page_alias(1, 0, err) == ptr + page);
+    assert(flat.page_alias(0, 1, err) != ptr);
+    assert(!flat.page_alias(0, 2, err));
+    flat.release(0);
+    assert(flat.resident_bytes() == 8 * page);
+    flat.release(1);
+    assert(!flat.page_alias(0, 0, err) && flat.resident_bytes() == 0);
+    flat.shutdown();
+    rt.free_buffer(keys);
+    rt.free_buffer(values);
+  }
   assert(pool.reserved_bytes() == 4 * (width + 1) * page);
+  {
+    // 28 short callers, then a 34k caller, then all short again.
+    // Model the execution owner's warm reference independently of slots.
+    KvBands warm;
+    KfdBuffer keys{}, values{};
+    assert(warm.init(rt, keys, values, 2, width * 2, page, err));
+    assert(warm.acquire(0, err));
+    const auto first_handle_after_start = mock.next_handle;
+    constexpr int short_pages = 28 * 4;
+    for (int pass = 0; pass < 3; ++pass) {
+      for (int p = 0; p < short_pages; ++p) assert(warm.acquire(p, err));
+      for (int p = 0; p < short_pages; ++p) warm.release(p);
+    }
+    assert(mock.next_handle == first_handle_after_start);
+    for (int p = 0; p < 535; ++p) assert(warm.acquire(p, err));
+    assert(warm.resident_bytes() == 8 * width * page);
+    for (int p = 0; p < 535; ++p) warm.release(p);
+    assert(warm.resident_bytes() == 4 * width * page);
+    warm.shutdown();
+    rt.free_buffer(keys);
+    rt.free_buffer(values);
+    assert(mock.bos.size() == base);
+  }
   assert(idx_pool.reserved_bytes() == 2 * (width + 1) * page);
+  {
+    // Band-aligned sub-4K scale planes (1024 B/page x 512 pages = 512 KiB/band)
+    // require pages to be a multiple of band_pages so every offset stays 4K-aligned.
+    KvBands scale_pool;
+    KfdBuffer sk{}, sv{};
+    assert(!scale_pool.init(rt, sk, sv, 2, width + 1, 1024, err));
+    assert(scale_pool.init(rt, sk, sv, 2, width * 2, 1024, err));
+    assert(scale_pool.resident_bytes() == 0);
+    assert(scale_pool.reserved_bytes() == 4 * width * 2 * 1024);
+    assert(scale_pool.acquire(0, err));
+    assert(scale_pool.resident_bytes() == 4 * width * 1024);
+    assert(scale_pool.acquire(width, err));
+    assert(scale_pool.resident_bytes() == 4 * width * 2 * 1024);
+    scale_pool.release(0);
+    scale_pool.release(width);
+    assert(scale_pool.resident_bytes() == 0);
+    scale_pool.shutdown();
+    rt.free_buffer(sk);
+    rt.free_buffer(sv);
+    assert(mock.bos.size() == base);
+  }
   assert(!rt.back_gpu_range(k, 1, page, bad, err));
   assert(!rt.back_gpu_range(k, k.size, page, bad, err));
   assert(!pool.acquire(width + 1, err));

@@ -15,14 +15,22 @@ namespace kps::keel::catalyst {
 // every layer on every plane. Parent VA reservations never move, keeping shader ABI
 // and pre-baked AQL rings intact. Only the execution owner may change mappings,
 // between completed GPU submissions.
-class KvBands {
+template <class Runtime, class Buffer>
+class DeviceKvBands {
  public:
   static constexpr size_t pages_per_band = 512;
 
-  bool init(KfdRuntime& rt, KfdBuffer& keys, KfdBuffer& values, size_t visits,
+  static constexpr bool valid_alignment(size_t pages, size_t page_bytes,
+                                        size_t band_pages) noexcept {
+    if (!pages || !page_bytes || !band_pages) return false;
+    if (page_bytes % 4096 == 0) return true;
+    return ((band_pages * page_bytes) % 4096 == 0) && (pages % band_pages == 0);
+  }
+
+  bool init(Runtime& rt, Buffer& keys, Buffer& values, size_t visits,
             size_t pages, size_t page_bytes, std::string& err,
             size_t band_pages = pages_per_band) {
-    if (rt_ || !visits || !pages || !page_bytes || !band_pages || page_bytes % 4096 ||
+    if (rt_ || !visits || !valid_alignment(pages, page_bytes, band_pages) ||
         pages > SIZE_MAX / page_bytes || visits > SIZE_MAX / (pages * page_bytes) / 2) {
       err = "invalid elastic KV geometry";
       return false;
@@ -46,10 +54,10 @@ class KvBands {
     return true;
   }
 
-  bool init(KfdRuntime& rt, KfdBuffer& plane, size_t visits,
+  bool init(Runtime& rt, Buffer& plane, size_t visits,
             size_t pages, size_t page_bytes, std::string& err,
             size_t band_pages = pages_per_band) {
-    if (rt_ || !visits || !pages || !page_bytes || !band_pages || page_bytes % 4096 ||
+    if (rt_ || !visits || !valid_alignment(pages, page_bytes, band_pages) ||
         pages > SIZE_MAX / page_bytes || visits > SIZE_MAX / (pages * page_bytes)) {
       err = "invalid elastic KV geometry";
       return false;
@@ -97,6 +105,18 @@ class KvBands {
     if (b.refs > 0 && --b.refs == 0) unmap(b);
   }
 
+  // Used by single-visit, flat page tables after the execution fence.
+  uint8_t* page_alias(size_t page, size_t plane, std::string& err) {
+    if (!rt_ || visits_ != 1 || plane >= n_planes_ || page >= pages_ ||
+        !bands_[page / band_pages_].refs) {
+      err = "KV alias requires a resident flat page";
+      return nullptr;
+    }
+    auto& bo = bands_[page / band_pages_].buffers[plane];
+    if (!rt_->map_band_alias(bo, err)) return nullptr;
+    return bo.cpu_bytes() + (page % band_pages_) * page_bytes_;
+  }
+
   size_t resident_bytes() const noexcept { return resident_.load(); }
   size_t reserved_bytes() const noexcept { return n_planes_ * visits_ * pages_ * page_bytes_; }
 
@@ -119,7 +139,7 @@ class KvBands {
  private:
   struct Band {
     size_t refs = 0;
-    std::vector<KfdBuffer> buffers;
+    std::vector<Buffer> buffers;
   };
   void unmap(Band& b) noexcept {
     if (b.buffers.empty()) return;
@@ -127,8 +147,8 @@ class KvBands {
     for (auto& bo : b.buffers) rt_->free_buffer(bo);
     resident_ -= bytes;
   }
-  KfdRuntime* rt_ = nullptr;
-  KfdBuffer* planes_[2]{};
+  Runtime* rt_ = nullptr;
+  Buffer* planes_[2]{};
   size_t n_planes_ = 0;
   size_t visits_ = 0;
   size_t pages_ = 0;
@@ -137,5 +157,7 @@ class KvBands {
   std::vector<Band> bands_;
   std::atomic<size_t> resident_{0};
 };
+
+using KvBands = DeviceKvBands<KfdRuntime, KfdBuffer>;
 
 }  // namespace kps::keel::catalyst

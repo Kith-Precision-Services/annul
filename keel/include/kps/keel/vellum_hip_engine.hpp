@@ -26,6 +26,7 @@
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && !defined(VELLUM_DEVICE_KERNELS_ONLY)
 #include "kps/keel/catalyst_aql_runtime.hpp"
+#include "kps/keel/catalyst_kv_bands.hpp"
 #include "kps/keel/catalyst_gov.hpp"
 #include <atomic>
 #include <thread>
@@ -35,6 +36,9 @@
 #define ANNUL_HAS_CATALYST_GPU 1
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && !defined(VELLUM_DEVICE_KERNELS_ONLY)
 #include "kps/keel/catalyst_cuda_runtime.hpp"
+#if defined(ANNUL_CUDA_KV_VMM)
+#include "kps/keel/catalyst_cuda_kv.hpp"
+#endif
 #include <atomic>
 #include <thread>
 #include <filesystem>
@@ -43,6 +47,7 @@
 #define ANNUL_HAS_CATALYST_GPU 1
 #elif defined(ANNUL_HAS_CATALYST_METAL) && !defined(VELLUM_DEVICE_KERNELS_ONLY)
 #include "kps/keel/catalyst_metal_runtime.hpp"
+#include "kps/keel/catalyst_metal_kv.hpp"
 #include <atomic>
 #include <thread>
 #include <filesystem>
@@ -13143,6 +13148,12 @@ class VellumHipEngine final : public VellumHipBackend {
       return false;
     }
     opts_ = options;
+#if !defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_CUDA_KV_VMM) && !defined(ANNUL_HAS_CATALYST_METAL)
+    if (opts_.elastic_global_kv) {
+      err = "elastic global KV requires Catalyst AQL, Metal or CUDA KV VMM";
+      return false;
+    }
+#endif
     kfd_faulted_ = false;
     if (const char* kvq = std::getenv("ANNUL_KV_QUANT"); kvq && *kvq) {
       const std::string_view v(kvq);
@@ -13395,6 +13406,13 @@ class VellumHipEngine final : public VellumHipBackend {
     uma_arena_.reset();
 #if defined(ANNUL_HAS_CATALYST_AQL)
     if (kfd_rt_ && kfd_rt_->is_initialized()) {
+      global_scale_bands_.shutdown();
+      kfd_rt_->free_buffer(global_sc_k_va_);
+      kfd_rt_->free_buffer(global_sc_v_va_);
+      scales_banded_ = false;
+      global_bands_.shutdown();
+      kfd_rt_->free_buffer(global_k_va_);
+      kfd_rt_->free_buffer(global_v_va_);
       kfd_rt_->free_buffer(direct_kernarg_slab_);
       kfd_rt_->unload_hsaco(hsaco_mod_);
       kfd_rt_->shutdown();
@@ -13404,6 +13422,11 @@ class VellumHipEngine final : public VellumHipBackend {
     hip_device_active_ = false;
 #elif defined(ANNUL_HAS_CATALYST_CUDA)
     if (cuda_rt_ && cuda_rt_->is_initialized()) {
+#if defined(ANNUL_CUDA_KV_VMM)
+      global_bands_.shutdown();
+      cuda_kv_.free_buffer(global_k_va_);
+      cuda_kv_.free_buffer(global_v_va_);
+#endif
       cuda_rt_->unload_module(cuda_mod_);
       cuda_rt_->shutdown();
     }
@@ -13415,6 +13438,7 @@ class VellumHipEngine final : public VellumHipBackend {
     if (metal_dev_ && metal_dev_->is_initialized()) {
       std::string sync_err;
       (void)metal_dev_->synchronize(sync_err);
+      global_bands_.shutdown();
       metal_dev_->shutdown();
     }
     metal_dev_.reset();
@@ -14075,6 +14099,44 @@ class VellumHipEngine final : public VellumHipBackend {
     kv_mgr_->free_slot(slot);
     wipe_slot_auxiliary(slot);
     sync_ptr_gen();
+  }
+
+  [[nodiscard]] bool elastic_global_kv_active() const noexcept override {
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+    return opts_.elastic_global_kv && global_bands_.reserved_bytes() > 0;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] uint64_t global_payload_reserved_bytes() const noexcept override {
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+    return global_bands_.reserved_bytes();
+#else
+    return 0;
+#endif
+  }
+  [[nodiscard]] uint64_t global_payload_backed_bytes() const noexcept override {
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+    return global_bands_.resident_bytes();
+#else
+    return 0;
+#endif
+  }
+  [[nodiscard]] uint64_t global_scale_reserved_bytes() const noexcept override {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    return scales_banded_ ? global_scale_bands_.reserved_bytes()
+                          : (dev_kv_.glob_scale_k.bytes + dev_kv_.glob_scale_v.bytes);
+#else
+    return dev_kv_.glob_scale_k.bytes + dev_kv_.glob_scale_v.bytes;
+#endif
+  }
+  [[nodiscard]] uint64_t global_scale_backed_bytes() const noexcept override {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+    return scales_banded_ ? global_scale_bands_.resident_bytes()
+                          : (dev_kv_.glob_scale_k.bytes + dev_kv_.glob_scale_v.bytes);
+#else
+    return dev_kv_.glob_scale_k.bytes + dev_kv_.glob_scale_v.bytes;
+#endif
   }
 
   [[nodiscard]] VellumSlotState slot_state(int32_t slot) const noexcept override {
@@ -14914,7 +14976,8 @@ class VellumHipEngine final : public VellumHipBackend {
         return s.host_ptr != nullptr;
 #endif
       };
-      if (!has_backing(dev_kv_.glob_pool_k) || !has_backing(dev_kv_.glob_pool_v) ||
+      if ((!opts_.elastic_global_kv &&
+           (!has_backing(dev_kv_.glob_pool_k) || !has_backing(dev_kv_.glob_pool_v))) ||
           !has_backing(dev_kv_.swa_pool_k) || !has_backing(dev_kv_.swa_pool_v)) {
         err = "VellumHipEngine::repack_kv: KV pool backing unavailable";
         return false;
@@ -14936,19 +14999,41 @@ class VellumHipEngine final : public VellumHipBackend {
           move_err = "VellumHipEngine::repack_kv: KV page offset out of bounds";
           return false;
         }
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        if (is_glob && opts_.elastic_global_kv) {
+          for (size_t plane = 0; plane < 2; ++plane) {
+            auto* dst = global_bands_.page_alias(dst_page_id, plane, move_err);
+            auto* src = global_bands_.page_alias(src_page_id, plane, move_err);
+            if (!dst || !src) return false;
+            std::memcpy(dst, src, eff_bytes);
+          }
+        } else
+#endif
         if (!copy_slice_d2d(k_sl, dst_off, k_sl, src_off, eff_bytes, move_err) ||
             !copy_slice_d2d(v_sl, dst_off, v_sl, src_off, eff_bytes, move_err)) {
           return false;
         }
         if (is_glob && dev_kv_.glob_scale_page_bytes > 0 &&
             dev_kv_.glob_scale_k.valid && dev_kv_.glob_scale_v.valid) {
-          const size_t s_src = static_cast<size_t>(src_page_id) * dev_kv_.glob_scale_page_bytes;
-          const size_t s_dst = static_cast<size_t>(dst_page_id) * dev_kv_.glob_scale_page_bytes;
-          if (!copy_slice_d2d(dev_kv_.glob_scale_k, s_dst, dev_kv_.glob_scale_k, s_src,
-                              dev_kv_.glob_scale_page_bytes, move_err) ||
-              !copy_slice_d2d(dev_kv_.glob_scale_v, s_dst, dev_kv_.glob_scale_v, s_src,
-                              dev_kv_.glob_scale_page_bytes, move_err)) {
-            return false;
+#if defined(ANNUL_HAS_CATALYST_AQL)
+          if (scales_banded_) {
+            for (size_t plane = 0; plane < 2; ++plane) {
+              auto* dst = global_scale_bands_.page_alias(dst_page_id, plane, move_err);
+              auto* src = global_scale_bands_.page_alias(src_page_id, plane, move_err);
+              if (!dst || !src) return false;
+              std::memcpy(dst, src, dev_kv_.glob_scale_page_bytes);
+            }
+          } else
+#endif
+          {
+            const size_t s_src = static_cast<size_t>(src_page_id) * dev_kv_.glob_scale_page_bytes;
+            const size_t s_dst = static_cast<size_t>(dst_page_id) * dev_kv_.glob_scale_page_bytes;
+            if (!copy_slice_d2d(dev_kv_.glob_scale_k, s_dst, dev_kv_.glob_scale_k, s_src,
+                                dev_kv_.glob_scale_page_bytes, move_err) ||
+                !copy_slice_d2d(dev_kv_.glob_scale_v, s_dst, dev_kv_.glob_scale_v, s_src,
+                                dev_kv_.glob_scale_page_bytes, move_err)) {
+              return false;
+            }
           }
         }
         return true;
@@ -14967,16 +15052,36 @@ class VellumHipEngine final : public VellumHipBackend {
           zero_err = "VellumHipEngine::repack_kv: KV page zero offset out of bounds";
           return false;
         }
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        if (is_glob && opts_.elastic_global_kv) {
+          for (size_t plane = 0; plane < 2; ++plane) {
+            auto* ptr = global_bands_.page_alias(page_id, plane, zero_err);
+            if (!ptr) return false;
+            std::memset(ptr, 0, eff_bytes);
+          }
+        } else
+#endif
         if (!zero_slice_range(k_sl, off, eff_bytes, zero_err) ||
             !zero_slice_range(v_sl, off, eff_bytes, zero_err)) {
           return false;
         }
         if (is_glob && dev_kv_.glob_scale_page_bytes > 0 &&
             dev_kv_.glob_scale_k.valid && dev_kv_.glob_scale_v.valid) {
-          const size_t s_off = static_cast<size_t>(page_id) * dev_kv_.glob_scale_page_bytes;
-          if (!zero_slice_range(dev_kv_.glob_scale_k, s_off, dev_kv_.glob_scale_page_bytes, zero_err) ||
-              !zero_slice_range(dev_kv_.glob_scale_v, s_off, dev_kv_.glob_scale_page_bytes, zero_err)) {
-            return false;
+#if defined(ANNUL_HAS_CATALYST_AQL)
+          if (scales_banded_) {
+            for (size_t plane = 0; plane < 2; ++plane) {
+              auto* ptr = global_scale_bands_.page_alias(page_id, plane, zero_err);
+              if (!ptr) return false;
+              std::memset(ptr, 0, dev_kv_.glob_scale_page_bytes);
+            }
+          } else
+#endif
+          {
+            const size_t s_off = static_cast<size_t>(page_id) * dev_kv_.glob_scale_page_bytes;
+            if (!zero_slice_range(dev_kv_.glob_scale_k, s_off, dev_kv_.glob_scale_page_bytes, zero_err) ||
+                !zero_slice_range(dev_kv_.glob_scale_v, s_off, dev_kv_.glob_scale_page_bytes, zero_err)) {
+              return false;
+            }
           }
         }
         return true;
@@ -14984,23 +15089,20 @@ class VellumHipEngine final : public VellumHipBackend {
     }
 
     hip_arena::KvRepackReceipt receipt{};
-    if (!kv_mgr_->compact_kv_pages(receipt, err, move_fn, zero_fn, /*compact_swa=*/true)) {
-      return false;
-    }
+    // A later band can fail to map after earlier pages already moved.
+    // Publish the completed moves even when reporting that failure.
+    const bool complete = kv_mgr_->compact_kv_pages(receipt, err, move_fn, zero_fn, /*compact_swa=*/true);
     last_repack_receipt_ = receipt;
 
     if (receipt.changed) {
       sync_ptr_gen();
 #if ANNUL_VELLUM_HAS_GPU
-      if (has_gpu_pools) {
-        if (dev_kv_.synced_ptr_gen != kv_mgr_->ptr_gen()) {
-      if (!sync_device_page_tables(err)) return false;
-    }
-      }
+      if (has_gpu_pools && dev_kv_.synced_ptr_gen != kv_mgr_->ptr_gen() &&
+          !sync_device_page_tables(err)) return false;
 #endif
       invalidate_graphs();
     }
-    return true;
+    return complete;
   }
 
   bool synchronize(std::string& err) override {
@@ -16521,6 +16623,65 @@ class VellumHipEngine final : public VellumHipBackend {
           static_cast<uint32_t>(kv_cfg.n_global_visits) * total_g_pages_per_visit;
     }
     kv_cfg.allocate_data_backing = data_backed;
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+    if (opts_.elastic_global_kv) {
+      // Each physical page already identifies a visit, unlike Hearth's
+      // layer-major addressing. Reserve one flat plane per K/V payload.
+      const size_t page_bytes = size_t(kv_cfg.page_tokens) * kv_cfg.n_kv_heads *
+          tq_kv::kv_head_payload_bytes(kv_cfg.global_kv_quant, kv_cfg.head_dim);
+      if (data_backed || !page_bytes) {
+        err = "elastic global KV needs a device-backed model";
+        return false;
+      }
+#if defined(ANNUL_HAS_CATALYST_AQL)
+      if (!global_bands_.init(*kfd_rt_, global_k_va_, global_v_va_, 1,
+                              kv_cfg.global_pool_pages, page_bytes, err)) return false;
+      const tq_kv::VellumKvQuantMode gq =
+          (kv_cfg.head_dim == 128) ? kv_cfg.global_kv_quant : tq_kv::VellumKvQuantMode::FP16;
+      const size_t scale_page_bytes = size_t(kv_cfg.page_tokens) * kv_cfg.n_kv_heads *
+          tq_kv::kv_head_scale_bytes(gq);
+      if (scale_page_bytes > 0 &&
+          catalyst::KvBands::valid_alignment(kv_cfg.global_pool_pages, scale_page_bytes,
+                                             catalyst::KvBands::pages_per_band)) {
+        if (!global_scale_bands_.init(*kfd_rt_, global_sc_k_va_, global_sc_v_va_, 1,
+                                      kv_cfg.global_pool_pages, scale_page_bytes, err)) {
+          return false;
+        }
+        scales_banded_ = true;
+      }
+#elif defined(ANNUL_HAS_CATALYST_METAL)
+      auto publish = [this](const auto& k, const auto& v) {
+        cat_fwd_graph_cache_.invalidate_all();
+        cat_dspark_graph_cache_.invalidate_all();
+        dev_kv_.glob_pool_k = {0, 0, k.size, k.host_ptr, k.dev_ptr, true};
+        dev_kv_.glob_pool_v = {0, 0, v.size, v.host_ptr, v.dev_ptr, true};
+      };
+      if (!global_bands_.init(*metal_dev_, kv_cfg.global_pool_pages, page_bytes,
+                              publish, err)) return false;
+#else
+      if (!cuda_kv_.init(*cuda_rt_, err) ||
+          !global_bands_.init(cuda_kv_, global_k_va_, global_v_va_, 1,
+                              kv_cfg.global_pool_pages, page_bytes, err,
+                              cuda_kv_.band_pages(page_bytes))) return false;
+#endif
+      kv_cfg.acquire_global = [this](uint32_t page, std::string& why) {
+        if (!global_bands_.acquire(page, why)) return false;
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        if (scales_banded_ && !global_scale_bands_.acquire(page, why)) {
+          global_bands_.release(page);
+          return false;
+        }
+#endif
+        return true;
+      };
+      kv_cfg.release_global = [this](uint32_t page) {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        if (scales_banded_) global_scale_bands_.release(page);
+#endif
+        global_bands_.release(page);
+      };
+    }
+#endif
     kv_mgr_ = std::make_unique<hip_arena::VellumPagedKvManager>(kv_cfg);
 
     const int32_t nv = std::max(1, arch_.n_visits);
@@ -16795,6 +16956,8 @@ class VellumHipEngine final : public VellumHipBackend {
       }
       kcfg.host_reserve_bytes = mib << 20;
     }
+    if (opts_.elastic_global_kv)
+      kcfg.host_reserve_bytes = std::max<uint64_t>(kcfg.host_reserve_bytes, 8ull << 30);
     kcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
     kcfg.max_wait_total_ms = select_catalyst_wait_timeout_ms(
         arch_.is_looped,
@@ -17190,10 +17353,19 @@ class VellumHipEngine final : public VellumHipBackend {
         free_sl(dev_kv_.lease_v);
         free_sl(dev_kv_.lease_pt);
         free_sl(dev_kv_.swa_pool_v);
-        free_sl(dev_kv_.glob_pool_k);
-        free_sl(dev_kv_.glob_pool_v);
+        if (!opts_.elastic_global_kv) {
+          free_sl(dev_kv_.glob_pool_k);
+          free_sl(dev_kv_.glob_pool_v);
+        }
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        if (!scales_banded_) {
+          free_sl(dev_kv_.glob_scale_k);
+          free_sl(dev_kv_.glob_scale_v);
+        }
+#else
         free_sl(dev_kv_.glob_scale_k);
         free_sl(dev_kv_.glob_scale_v);
+#endif
         for (auto& pt : dev_kv_.swa_pt) free_sl(pt);
         dev_kv_.swa_pt.clear();
         for (auto& pt : dev_kv_.glob_pt) free_sl(pt);
@@ -17217,13 +17389,43 @@ class VellumHipEngine final : public VellumHipBackend {
       };
 
       if (!alloc_device_slice(swa_pages * page_bytes, dev_kv_.swa_pool_k, err) ||
-          !alloc_device_slice(swa_pages * page_bytes, dev_kv_.swa_pool_v, err) ||
-          !alloc_device_slice(glob_pages * glob_page_bytes, dev_kv_.glob_pool_k, err) ||
-          !alloc_device_slice(glob_pages * glob_page_bytes, dev_kv_.glob_pool_v, err)) {
+          !alloc_device_slice(swa_pages * page_bytes, dev_kv_.swa_pool_v, err)) {
+        rollback_kv_alloc();
+        return false;
+      }
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM)
+      if (opts_.elastic_global_kv) {
+        if (global_k_va_.size != glob_pages * glob_page_bytes ||
+            global_v_va_.size != global_k_va_.size) {
+          err = "elastic KV reservation geometry mismatch";
+          rollback_kv_alloc();
+          return false;
+        }
+        dev_kv_.glob_pool_k = {0, 0, global_k_va_.size, nullptr, reinterpret_cast<void*>(global_k_va_.va), true};
+        dev_kv_.glob_pool_v = {0, 0, global_v_va_.size, nullptr, reinterpret_cast<void*>(global_v_va_.va), true};
+      } else
+#endif
+      if (!opts_.elastic_global_kv &&
+          (!alloc_device_slice(glob_pages * glob_page_bytes, dev_kv_.glob_pool_k, err) ||
+           !alloc_device_slice(glob_pages * glob_page_bytes, dev_kv_.glob_pool_v, err))) {
         rollback_kv_alloc();
         return false;
       }
       if (glob_scale_page_bytes > 0) {
+#if defined(ANNUL_HAS_CATALYST_AQL)
+        if (scales_banded_) {
+          if (global_sc_k_va_.size != glob_pages * glob_scale_page_bytes ||
+              global_sc_v_va_.size != global_sc_k_va_.size) {
+            err = "elastic KV scale reservation geometry mismatch";
+            rollback_kv_alloc();
+            return false;
+          }
+          dev_kv_.glob_scale_k = {0, 0, global_sc_k_va_.size, nullptr,
+                                  reinterpret_cast<void*>(global_sc_k_va_.va), true};
+          dev_kv_.glob_scale_v = {0, 0, global_sc_v_va_.size, nullptr,
+                                  reinterpret_cast<void*>(global_sc_v_va_.va), true};
+        } else
+#endif
         if (!alloc_device_slice(glob_pages * glob_scale_page_bytes, dev_kv_.glob_scale_k, err) ||
             !alloc_device_slice(glob_pages * glob_scale_page_bytes, dev_kv_.glob_scale_v, err)) {
           rollback_kv_alloc();
@@ -31508,6 +31710,11 @@ class VellumHipEngine final : public VellumHipBackend {
     return kfd_rt_->submit_prebaked(seq, wait_completion, err);
   }
   std::unique_ptr<catalyst::KfdRuntime> kfd_rt_{};
+  catalyst::KfdBuffer global_k_va_{}, global_v_va_{};
+  catalyst::KfdBuffer global_sc_k_va_{}, global_sc_v_va_{};
+  catalyst::KvBands global_bands_{};
+  catalyst::KvBands global_scale_bands_{};
+  bool scales_banded_{false};
   catalyst::HsacoModule hsaco_mod_{};
   detail::CatalystKernelTable k_{};
   catalyst::KfdBuffer direct_kernarg_slab_{};
@@ -31519,6 +31726,11 @@ class VellumHipEngine final : public VellumHipBackend {
     return cuda_rt_->replay_sequence(seq, wait_completion, err);
   }
   std::unique_ptr<catalyst_cuda::CudaRuntime> cuda_rt_{};
+#if defined(ANNUL_CUDA_KV_VMM)
+  catalyst_cuda::CudaKvRuntime cuda_kv_{};
+  catalyst_cuda::CudaKvBuffer global_k_va_{}, global_v_va_{};
+  catalyst_cuda::CudaKvBands global_bands_{};
+#endif
   catalyst_cuda::CudaModule cuda_mod_{};
   detail::CatalystKernelTable k_{};
   int direct_kernarg_slab_ = 0;
@@ -31530,6 +31742,7 @@ class VellumHipEngine final : public VellumHipBackend {
     return metal_dev_->replay_sequence(seq, wait_completion, err);
   }
   std::unique_ptr<catalyst_metal::MetalDevice> metal_dev_{};
+  catalyst_metal::MetalKvPool global_bands_{};
   catalyst_metal::MetalModule metal_mod_{};
   detail::CatalystKernelTable k_{};
   int direct_kernarg_slab_ = 0;

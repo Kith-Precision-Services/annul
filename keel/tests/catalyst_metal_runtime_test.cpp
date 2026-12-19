@@ -11,6 +11,7 @@
 //   7. Native hardware simdgroup_half8x8 and simdgroup_bfloat8x8 8x8 matmul verification
 
 #include "kps/keel/catalyst_metal_runtime.hpp"
+#include "kps/keel/catalyst_metal_kv.hpp"
 #include "kps/keel/inkwell_moe_soa_fdot2.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_hip_arena.hpp"
@@ -201,6 +202,36 @@ void test_device_arena_burst_and_simdgroup() {
   assert(dev.max_buffer_bytes() > 0u);
   assert(dev.max_threadgroup_memory_bytes() >= 16384u);
   assert(dev.simd_width() == 32u);
+  {
+    MetalKvPool kv;
+    std::uint8_t *k = nullptr, *v = nullptr;
+    size_t publishes = 0;
+    auto bind = [&](const auto& keys, const auto& values) {
+      ++publishes;
+      k = static_cast<std::uint8_t*>(keys.host_ptr);
+      v = static_cast<std::uint8_t*>(values.host_ptr);
+    };
+    constexpr size_t page = 256;
+    assert(kv.init(dev, 4096, page, bind, err));
+    const auto floor = kv.resident_bytes();
+    assert(floor == 2 * 512 * page && publishes == 1);
+    assert(kv.acquire(0, err));
+    k[9] = 55;
+    v[11] = 87;
+    assert(kv.acquire(513, err));
+    k[513 * page] = 77;
+    assert(kv.acquire(4095, err) && publishes == 3);
+    assert(!kv.acquire(4096, err));
+    assert(kv.resident_bytes() == kv.reserved_bytes());
+    kv.release(4095);
+    assert(k[513 * page] == 77 && k[9] == 55 && v[11] == 87);
+    kv.release(513);
+    assert(k[9] == 55 && v[11] == 87);
+    kv.release(0);
+    assert(kv.resident_bytes() == floor);
+    kv.shutdown();
+    assert(kv.resident_bytes() == 0);
+  }
 
   std::printf("[catalyst_metal_runtime_test] device='%s' arch='%s' unified=%d "
               "working_set=%.2f GiB max_buf=%.2f GiB tg_mem=%u B\n",

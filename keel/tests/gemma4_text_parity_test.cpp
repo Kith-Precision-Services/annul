@@ -544,6 +544,7 @@ void test_synthetic_dual_loader_and_engine() {
   assert(cpu_ref.init(st_arc, opt_ref, err));
 
   auto opt_gguf_bf16 = opt_ref;
+  opt_gguf_bf16.elastic_global_kv = true;
   opt_gguf_bf16.run_all_upper_tokens = false;
   assert(cpu_gguf_bf16.init(gguf_arc, opt_gguf_bf16, err));
 
@@ -561,6 +562,12 @@ void test_synthetic_dual_loader_and_engine() {
     Gemma4ForwardResult r_ref{}, r_gbf{}, r_q8{};
     assert(cpu_ref.forward_tokens(ids, 1, true, r_ref, err));
     assert(cpu_gguf_bf16.forward_tokens(ids, 1, true, r_gbf, err));
+    assert(cpu_gguf_bf16.elastic_full_bytes() > 0);
+    const auto before_reset = cpu_gguf_bf16.save_seal_checkpoint(0, 1);
+    cpu_gguf_bf16.reset_slot(0);
+    assert(cpu_gguf_bf16.elastic_full_bytes() == 0);
+    assert(!cpu_gguf_bf16.rollback_slot(before_reset, err));
+    err.clear();
     assert(cpu_gguf_q8.forward_tokens(ids, 1, true, r_q8, err));
 
     const float gbf_diff = max_abs_diff(r_ref.logits, r_gbf.logits);
@@ -676,6 +683,7 @@ void test_synthetic_dual_loader_and_engine() {
     opt_m.backend = Gemma4BackendKind::Metal;
     opt_m.vram_profile = Gemma4VramProfile::ProfileB_HybridQ8;
     opt_m.max_full_ctx = 1024;
+    opt_m.elastic_global_kv = true;
     assert(metal_eng.init(st_arc, opt_m, err));
     assert(metal_eng.active_backend() == Gemma4BackendKind::Metal);
     assert(metal_eng.vram_usage().unified_memory);
@@ -693,7 +701,9 @@ void test_synthetic_dual_loader_and_engine() {
       assert(cpu_gguf_q8.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_q8, err));
       cpu_gguf_q8.reset_slot(0);
       assert(metal_eng.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_mtl, err));
+      assert(metal_eng.elastic_full_bytes() > 0);
       metal_eng.reset_slot(0);
+      assert(metal_eng.elastic_full_bytes() == 0);
 
       const float h_diff = max_abs_diff(r_q8.last_hidden, r_mtl.last_hidden);
       const float lm_diff = max_abs_diff(r_cpu.logits, r_mtl.logits);
@@ -723,6 +733,7 @@ void test_synthetic_dual_loader_and_engine() {
     opt_v.backend = Gemma4BackendKind::Vulkan;
     opt_v.vram_profile = Gemma4VramProfile::ProfileA_Bf16;
     opt_v.max_full_ctx = 1024;
+    opt_v.elastic_global_kv = true;
     std::string verr;
     if (!vk_eng.init(st_arc, opt_v, verr)) {
       std::printf("[SKIP] test_vulkan_synth_parity (no Vulkan compute device available: %s)\n",
@@ -740,7 +751,9 @@ void test_synthetic_dual_loader_and_engine() {
         assert(cpu_ref.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cpu, err));
         cpu_ref.reset_slot(0);
         assert(vk_eng.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_vk, err));
+        assert(vk_eng.elastic_full_bytes() > 0);
         vk_eng.reset_slot(0);
+        assert(vk_eng.elastic_full_bytes() == 0);
 
         const float h_diff = max_abs_diff(r_cpu.last_hidden, r_vk.last_hidden);
         const float lm_diff = max_abs_diff(r_cpu.logits, r_vk.logits);

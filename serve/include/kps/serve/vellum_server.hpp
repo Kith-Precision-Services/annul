@@ -28,6 +28,7 @@
 #include "kps/keel/vellum_hip_backend.hpp"
 #include "kps/keel/vellum_solospec.hpp"
 #include "kps/serve/http_edge.hpp"
+#include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/slot_eviction.hpp"
 #include "kps/serve/vellum_parser.hpp"
 #include "kps/serve/vellum_prompt.hpp"
@@ -704,6 +705,8 @@ struct VellumServerConfig {
   int32_t default_max_tokens{4096};
   int32_t prefill_chunk_size{1024};
   int32_t mixed_prefill_budget{1024};
+  int32_t slot_idle_ttl_s{1800};
+  int32_t min_free_ram_mib{8192};
   int32_t draft_max{2};
   bool enable_dspark{true};
   bool enable_solospec{false};
@@ -910,12 +913,16 @@ class VellumServer {
   [[nodiscard]] std::string health_json() const {
     int32_t idle = 0;
     int32_t active = 0;
+    int32_t cached = 0;
     uint64_t resident_pages = 0;
     {
       std::lock_guard<std::mutex> lock(snapshot_mu_);
       for (const auto& s : snapshots_) {
         if (s.is_processing) ++active;
-        else ++idle;
+        else {
+          ++idle;
+          if (s.n_past > 0) ++cached;
+        }
         resident_pages += s.kv_pages_resident;
       }
     }
@@ -932,8 +939,13 @@ class VellumServer {
     std::snprintf(rate_buf, sizeof(rate_buf), "%.4f", rate);
 
     const bool faulted = fatal_fault_.load(std::memory_order_acquire);
+    const uint64_t payload_rsv = backend_.global_payload_reserved_bytes();
+    const uint64_t payload_bk = backend_.global_payload_backed_bytes();
+    const uint64_t scale_rsv = backend_.global_scale_reserved_bytes();
+    const uint64_t scale_bk = backend_.global_scale_backed_bytes();
+    const uint64_t mem_avail = read_host_mem_available_bytes();
     std::string out;
-    out.reserve(512);
+    out.reserve(768);
     out += "{\"status\":";
     out += faulted ? "\"error\"" : "\"ok\"";
     out += ",\"model\":";
@@ -941,14 +953,28 @@ class VellumServer {
     out += ",\"serve_id\":";
     out += vellum_json::quote(cfg_.serve_id);
     out += ",\"serve_generation\":" + std::to_string(cfg_.serve_generation);
+    out += ",\"elastic_kv\":";
+    out += backend_.elastic_global_kv_active() ? "true" : "false";
     out += ",\"slots_total\":" + std::to_string(cfg_.max_slots);
     out += ",\"slots_idle\":" + std::to_string(idle);
+    out += ",\"slots_cached\":" + std::to_string(cached);
     out += ",\"slots_active\":" + std::to_string(active);
     out += ",\"slots_queued\":" + std::to_string(queued);
+    out += ",\"slot_idle_ttl_s\":" + std::to_string(cfg_.slot_idle_ttl_s);
+    out += ",\"min_free_ram_mib\":" + std::to_string(cfg_.min_free_ram_mib);
     out += ",\"kv_pages_resident\":" + std::to_string(resident_pages);
     out += ",\"global_kv_quant\":";
     out += vellum_json::quote(kps::keel::tq_kv::kv_quant_mode_name(cfg_.kv_quant));
     out += ",\"kv_pool_tokens\":" + std::to_string(cfg_.kv_pool_tokens);
+    if (payload_rsv) {
+      out += ",\"global_payload_reserved_bytes\":" + std::to_string(payload_rsv);
+      out += ",\"global_payload_backed_bytes\":" + std::to_string(payload_bk);
+      out += ",\"kv_reserved_bytes\":" + std::to_string(payload_rsv + scale_rsv);
+      out += ",\"kv_resident_bytes\":" + std::to_string(payload_bk + scale_bk);
+    }
+    out += ",\"mem_available_bytes\":" + std::to_string(mem_avail);
+    out += ",\"pressure_evictions\":" +
+           std::to_string(pressure_evictions_.load(std::memory_order_relaxed));
     out += ",\"dspark_ready\":";
     out += (cfg_.enable_dspark && backend_.dspark_ready()) ? "true" : "false";
     out += ",\"solospec_ready\":";
@@ -1269,6 +1295,7 @@ class VellumServer {
     std::vector<int32_t> cached_tokens;
     int32_t cached_sealed_len{0};
     uint64_t last_used_seq{0};
+    std::chrono::steady_clock::time_point last_used_at{};
 
     // Active execution state.
     std::shared_ptr<LaneTask> task;
@@ -1721,6 +1748,7 @@ class VellumServer {
     s.cached_tokens.clear();
     s.cached_sealed_len = 0;
     s.last_used_seq = 0;
+    s.last_used_at = {};
     s.kv_len = 0;
     return true;
   }
@@ -2140,13 +2168,15 @@ class VellumServer {
   void retire_slot(SlotRuntime& s, const LaneTask* task, bool retain_cache) {
     // Prefix cache custody: retain KV-resident tokens [0..kv_len) plus sealed checkpoint
     // under the owner's scope_key if cache_prompt was enabled.
-    if (retain_cache && task && !task->evicted.load(std::memory_order_acquire) &&
+    if (retain_cache && cfg_.slot_idle_ttl_s != 0 && task &&
+        !task->evicted.load(std::memory_order_acquire) &&
         task->req.cache_prompt && s.kv_len > 0 &&
         s.kv_len <= static_cast<int32_t>(s.history.size())) {
       s.cached_scope_key = task->scope_key;
       s.cached_tokens.assign(s.history.begin(), s.history.begin() + s.kv_len);
       s.cached_sealed_len = s.sealed ? s.sealed_len : 0;
       s.last_used_seq = ++lru_clock_;
+      s.last_used_at = std::chrono::steady_clock::now();
     } else {
       std::string err;
       (void)reset_idle_slot_with_fence(s, err);
@@ -2309,13 +2339,29 @@ class VellumServer {
         std::min<int32_t>(cfg_.mixed_prefill_budget, kps::keel::kVellumMaxMixedPrefillRows);
 
     while (true) {
-      // 1. Handle idle cache reclaim requests.
+      // 1. Handle explicit idle cache reclaim requests + TTL / RAM-pressure eviction.
       if (reclaim_idle_caches_.exchange(false, std::memory_order_acq_rel)) {
         for (auto& sp : slots_) {
           if (sp->phase == SlotPhase::Idle && !sp->cached_tokens.empty()) {
             std::string err;
             (void)reset_idle_slot_with_fence(*sp, err);
           }
+        }
+      } else if (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0) {
+        const auto rr = run_idle_reclaim(
+            slots_,
+            cfg_.slot_idle_ttl_s,
+            cfg_.min_free_ram_mib,
+            std::chrono::steady_clock::now(),
+            [](const SlotRuntime& s) { return s.phase == SlotPhase::Idle && !s.cached_tokens.empty(); },
+            [](const SlotRuntime& s) { return s.last_used_at; },
+            [](const SlotRuntime& s) { return s.last_used_seq; },
+            [this](SlotRuntime& s) {
+              std::string err;
+              return reset_idle_slot_with_fence(s, err);
+            });
+        if (rr.pressure_evictions > 0) {
+          pressure_evictions_.fetch_add(rr.pressure_evictions, std::memory_order_relaxed);
         }
       }
 
@@ -2391,12 +2437,24 @@ class VellumServer {
 
         if (active_count == 0) {
           publish_snapshots();
-          sched_cv_.wait(lock, [&] {
+          bool has_cached = false;
+          for (const auto& sp : slots_) {
+            if (sp->phase == SlotPhase::Idle && !sp->cached_tokens.empty()) {
+              has_cached = true;
+              break;
+            }
+          }
+          auto wake_pred = [&] {
             return stop_requested_.load(std::memory_order_acquire) ||
                    fatal_fault_.load(std::memory_order_acquire) ||
                    !pending_queue_.empty() ||
                    reclaim_idle_caches_.load(std::memory_order_acquire);
-          });
+          };
+          if (has_cached && (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0)) {
+            sched_cv_.wait_for(lock, std::chrono::seconds(1), wake_pred);
+          } else {
+            sched_cv_.wait(lock, wake_pred);
+          }
           continue;
         }
       }
@@ -3497,6 +3555,7 @@ class VellumServer {
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> fatal_fault_{false};
   std::atomic<bool> reclaim_idle_caches_{false};
+  std::atomic<uint64_t> pressure_evictions_{0};
   std::thread scheduler_thread_;
 
   mutable std::mutex queue_mu_;

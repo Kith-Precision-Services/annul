@@ -23,6 +23,7 @@
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
 #include "kps/keel/catalyst_aql_runtime.hpp"
+#include "kps/keel/catalyst_kv_bands.hpp"
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <span>
@@ -143,10 +145,17 @@ class HearthAqlEngine final : public HearthAqlBackend {
       return false;
     }
     opts_ = options;
+#if !defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL
+    if (opts_.elastic_global_kv) {
+      err = "elastic global KV requires Catalyst AQL";
+      return false;
+    }
+#endif
     max_pages_per_slot_ = (opts_.max_ctx_per_slot + opts_.kv_page_tokens - 1) / opts_.kv_page_tokens;
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     catalyst::KfdRuntimeConfig rcfg{};
+    if (opts_.elastic_global_kv) rcfg.host_reserve_bytes = 8ull << 30;
     rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
     rcfg.queue_ring_packets = 2048u;
     rcfg.max_wait_total_ms = 60000u;
@@ -270,6 +279,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
       kfd_->free_buffer(yarn_freq_buf_);
       kfd_->free_buffer(swa_k_buf_);
       kfd_->free_buffer(swa_v_buf_);
+      kv_scale_bands_.shutdown();
+      kv_bands_.shutdown();
+      scales_banded_ = false;
       kfd_->free_buffer(glob_k_buf_);
       kfd_->free_buffer(glob_v_buf_);
       kfd_->free_buffer(glob_k_sc_buf_);
@@ -325,6 +337,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
     }
     st.active_tokens = active_toks;
     st.global_kv_bytes = global_kv_bytes_;
+    st.backed_global_kv_bytes = global_kv_bytes_;
+    st.elastic_global_kv = opts_.elastic_global_kv;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (opts_.elastic_global_kv) {
+      st.backed_global_kv_bytes =
+          kv_bands_.resident_bytes() +
+          (scales_banded_ ? kv_scale_bands_.resident_bytes()
+                          : (glob_k_sc_buf_.size + glob_v_sc_buf_.size));
+    }
+#endif
     st.swa_kv_bytes = swa_kv_bytes_;
     st.global_kv_quant = opts_.global_kv_quant;
     return st;
@@ -347,6 +369,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     if (max_ctx <= 0 || max_ctx > opts_.max_ctx_per_slot) {
       max_ctx = opts_.max_ctx_per_slot;
     }
+    if (opts_.elastic_global_kv) sb.pages.reserve(static_cast<size_t>(max_pages_per_slot_));
     sb.state = {};
     sb.state.allocated = true;
     sb.state.scope_id = scope_id;
@@ -471,13 +494,27 @@ class HearthAqlEngine final : public HearthAqlBackend {
     }
 
     // Ensure KV pages are allocated for every touched slot & position.
+    // No dispatch has occurred yet. If any mapping fails, undo just this
+    // frame's additions, including any successful siblings, in reverse order.
+    std::array<std::pair<int32_t, size_t>, kHearthMaxDecodeOwners + kHearthMaxPrefillOwners> marks;
+    size_t marked = 0;
+    auto prepare = [&](const auto& span) {
+      const auto& pages = slots_[static_cast<size_t>(span.slot)].pages;
+      marks[marked++] = {span.slot, pages.size()};
+      if (ensure_slot_pages(span.slot, span.first_pos + span.n_rows, err)) return true;
+      while (marked) {
+        const auto [slot, count] = marks[--marked];
+        release_slot_pages(slot, count);
+      }
+      return false;
+    };
     for (int32_t i = 0; i < frame.decode_owners; ++i) {
       const auto& d = frame.decode[static_cast<size_t>(i)];
-      if (!ensure_slot_pages(d.slot, d.first_pos + d.n_rows, err)) return false;
+      if (!prepare(d)) return false;
     }
     for (int32_t i = 0; i < frame.prefill_owners; ++i) {
       const auto& p = frame.prefill[static_cast<size_t>(i)];
-      if (!ensure_slot_pages(p.slot, p.first_pos + p.n_rows, err)) return false;
+      if (!prepare(p)) return false;
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -712,19 +749,21 @@ class HearthAqlEngine final : public HearthAqlBackend {
     if (target_tokens <= 0) {
       target_tokens = full_logical;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      const uint64_t avail = catalyst::read_linux_mem_available_bytes();
-      const size_t swa_bytes =
-          static_cast<size_t>(n_swa_kv_slots_) * 2u * static_cast<size_t>(opts_.max_slots) *
-          static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.swa_ring) *
-          static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
-      const uint64_t fixed_need =
-          weights.total_tensor_bytes + swa_bytes + (8ull << 30);  // 8 GiB OS/scratch headroom
-      if (avail > fixed_need) {
-        const int64_t fit_tokens =
-            static_cast<int64_t>((avail - fixed_need) / std::max<size_t>(1u, bytes_per_token_global));
-        target_tokens = std::min(target_tokens, std::max<int64_t>(opts_.kv_page_tokens * 64, fit_tokens));
-      } else {
-        target_tokens = std::min<int64_t>(target_tokens, 524288);
+      if (!opts_.elastic_global_kv) {
+        const uint64_t avail = catalyst::read_linux_mem_available_bytes();
+        const size_t swa_bytes =
+            static_cast<size_t>(n_swa_kv_slots_) * 2u * static_cast<size_t>(opts_.max_slots) *
+            static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.swa_ring) *
+            static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
+        const uint64_t fixed_need =
+            weights.total_tensor_bytes + swa_bytes + (8ull << 30);  // 8 GiB OS/scratch headroom
+        if (avail > fixed_need) {
+          const int64_t fit_tokens =
+              static_cast<int64_t>((avail - fixed_need) / std::max<size_t>(1u, bytes_per_token_global));
+          target_tokens = std::min(target_tokens, std::max<int64_t>(opts_.kv_page_tokens * 64, fit_tokens));
+        } else {
+          target_tokens = std::min<int64_t>(target_tokens, 524288);
+        }
       }
 #endif
     }
@@ -734,6 +773,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
     for (uint32_t p = 0; p < total_global_pages_; ++p) {
       free_pages_[p] = static_cast<int32_t>(total_global_pages_ - 1u - p);
     }
+    if (opts_.elastic_global_kv)
+      std::make_heap(free_pages_.begin(), free_pages_.end(), std::greater<int32_t>{});
 
     swa_kv_bytes_ = static_cast<uint64_t>(n_swa_kv_slots_) * 2ull *
                     static_cast<uint64_t>(opts_.max_slots) *
@@ -776,7 +817,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
       if (pt) {
         pt[static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot_) + lp] = -1;
       }
-      if (pp >= 0) free_pages_.push_back(pp);
+      if (pp >= 0) {
+        free_pages_.push_back(pp);
+        if (opts_.elastic_global_kv) {
+          std::push_heap(free_pages_.begin(), free_pages_.end(), std::greater<int32_t>{});
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+          if (scales_banded_) kv_scale_bands_.release(static_cast<size_t>(pp));
+          kv_bands_.release(static_cast<size_t>(pp));
+#endif
+        }
+      }
     }
     sb.state.kv_pages_resident = static_cast<uint32_t>(sb.pages.size());
   }
@@ -800,6 +850,19 @@ class HearthAqlEngine final : public HearthAqlBackend {
       if (free_pages_.empty()) {
         err = "shared Hearth Global KV pool exhausted (" + std::to_string(total_global_pages_) + " pages)";
         return false;
+      }
+      if (opts_.elastic_global_kv) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        const size_t p_acq = static_cast<size_t>(free_pages_.front());
+        if (!kv_bands_.acquire(p_acq, err)) {
+          return false;
+        }
+        if (scales_banded_ && !kv_scale_bands_.acquire(p_acq, err)) {
+          kv_bands_.release(p_acq);
+          return false;
+        }
+#endif
+        std::pop_heap(free_pages_.begin(), free_pages_.end(), std::greater<int32_t>{});
       }
       const int32_t pp = free_pages_.back();
       free_pages_.pop_back();
@@ -1349,18 +1412,32 @@ class HearthAqlEngine final : public HearthAqlBackend {
         static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(opts_.kv_page_tokens);
     const size_t head_payload =
         tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
-    if (!kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_k_buf_, err)) {
-      return false;
-    }
-    if (!kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_v_buf_, err)) {
+    if (opts_.elastic_global_kv) {
+      const size_t page_bytes = size_t(arch_.n_kv_heads) * opts_.kv_page_tokens * head_payload;
+      if (!kv_bands_.init(*kfd_, glob_k_buf_, glob_v_buf_, n_glob_kv_slots_,
+                          total_global_pages_, page_bytes, err)) return false;
+    } else if (!kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_k_buf_, err) ||
+               !kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_v_buf_, err)) {
       return false;
     }
     if (opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
-      if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_k_sc_buf_, err)) {
-        return false;
-      }
-      if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_v_sc_buf_, err)) {
-        return false;
+      const size_t scale_page_bytes =
+          static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(opts_.kv_page_tokens) * sizeof(uint16_t);
+      if (opts_.elastic_global_kv &&
+          catalyst::KvBands::valid_alignment(total_global_pages_, scale_page_bytes,
+                                             catalyst::KvBands::pages_per_band)) {
+        if (!kv_scale_bands_.init(*kfd_, glob_k_sc_buf_, glob_v_sc_buf_, n_glob_kv_slots_,
+                                  total_global_pages_, scale_page_bytes, err)) {
+          return false;
+        }
+        scales_banded_ = true;
+      } else {
+        if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_k_sc_buf_, err)) {
+          return false;
+        }
+        if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_v_sc_buf_, err)) {
+          return false;
+        }
       }
     }
 
@@ -2511,6 +2588,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
   catalyst::KfdBuffer yarn_freq_buf_{};
   catalyst::KfdBuffer swa_k_buf_{}, swa_v_buf_{};
   catalyst::KfdBuffer glob_k_buf_{}, glob_v_buf_{}, glob_k_sc_buf_{}, glob_v_sc_buf_{};
+  catalyst::KvBands kv_bands_;
+  catalyst::KvBands kv_scale_bands_;
+  bool scales_banded_ = false;
   catalyst::KfdBuffer page_table_buf_{};
   catalyst::KfdBuffer scratch_buf_{};
   catalyst::KfdBuffer kernarg_ring_buf_{};
