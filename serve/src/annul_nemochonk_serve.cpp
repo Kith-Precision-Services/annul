@@ -9,12 +9,15 @@
 
 #include "kps/keel/nemochonk_aql_engine.hpp"
 #include "kps/keel/tokenizer.hpp"
+#include "kps/keel/vellum_decode_attn_moe_opt.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -34,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -49,6 +53,21 @@ void on_signal(int) noexcept {
   if (auto* edge = g_active_edge.load(std::memory_order_acquire)) {
     edge->stop();
   }
+}
+
+bool parse_kv_quant(std::string_view v, kps::keel::tq_kv::VellumKvQuantMode& out) {
+  std::string low;
+  low.reserve(v.size());
+  for (unsigned char c : v) low.push_back(static_cast<char>(std::tolower(c)));
+  if (low == "tq4" || low == "turboquant4") {
+    out = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+    return true;
+  }
+  if (low == "fp16" || low == "f16") {
+    out = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+    return true;
+  }
+  return false;
 }
 
 struct CliOptions {
@@ -68,12 +87,25 @@ struct CliOptions {
   int32_t warm_mtp_max_tokens{32};
   bool warm_mtp{true};
   bool elastic_kv{true};
+  kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
+  bool kv_quant_set{false};
+  std::string solospec_adapter_path;
+  std::string solospec_litetree_path;
+  int32_t solospec_block{0};
+  int32_t solospec_verify{0};
+  int32_t solospec_max_batch{32};
+  int32_t solospec_tree_override{-1};  // -1 = auto, 0 = chain, 1 = tree
+  bool ink_prompt_reuse{false};
+  bool adaptive_b4{false};
+  double min_slot_tps{10.0};
+  int32_t max_active_decode{0};
   std::string prompt;
   std::vector<int32_t> tokens;
   int32_t max_tokens{8192};
   int32_t dump_logits{0};
   bool bench{false};
   bool serve{false};
+  bool self_test{false};
   bool show_help{false};
 };
 
@@ -90,17 +122,30 @@ void print_usage(const char* argv0) {
       << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: 1800; 0=immediate)\n"
       << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
+      << "  --kv-quant <tq4|fp16>     KV cache quantization mode (default: tq4)\n"
       << "  --mtp-depth <0..3>        Built-in MTP draft depth for single-slot greedy (default: 3; 0 disables)\n"
       << "  --warm-mtp-tokens <N>     Max trailing prompt tokens warmed into MTP KV (default: 32)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
+      << "  --solospec-adapter <path|off>  Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
+      << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors\n"
+      << "  --solospec-block <2..16>       SoloSpec draft block width (default: 0 = adapter config)\n"
+      << "  --solospec-verify <2..16>      SoloSpec verify tree/chain width (default: 0 = adapter config)\n"
+      << "  --solospec-max-batch <1..64>   Max concurrent decode lanes using SoloSpec (default: 32)\n"
+      << "  --solospec-chain               Force linear chain verification\n"
+      << "  --solospec-tree                Force best-first tree verification\n"
+      << "  --ink-prompt-reuse             Verify matched prompt spans before neural drafting\n"
+      << "  --solospec-adaptive-b4         Measure plain decode, adapt width, retire losing drafts\n"
+      << "  --min-slot-tps <float>         Minimum per-caller decode tok/s floor (default: 10.0; 0=off)\n"
+      << "  --max-active-decode <N>        Hard cap on concurrent active slots (default: 0 = dynamic via --min-slot-tps)\n"
       << "  --elastic-kv              Demand-backed reclaimable KV bands (default: on)\n"
       << "  --no-elastic-kv           Eagerly allocate full --ctx KV cache up front\n"
       << "  --prompt <text>           Run greedy generation on prompt text\n"
       << "  --tokens <id,id,...>      Run greedy generation on exact token IDs\n"
       << "  --max-tokens <N>          Max tokens to generate (default: 8192)\n"
       << "  --dump-logits <K>         Print top-K logits after prefill for parity verification\n"
-      << "  --bench                   Run pp128/pp512/pp2048/tg64 plain + MTP + multi-slot benchmark suite\n"
+      << "  --bench                   Run pp128/pp512/pp2048/pp5120/pp32k + tg128 + multi-slot benchmark\n"
       << "  --serve                   Start OpenAI-compatible HTTP server\n"
+      << "  --self-test               Run deterministic #66777 accounting, SoloSpec, and CLI self-tests\n"
       << "  --host <ip>               Server listen IP (default: 127.0.0.1)\n"
       << "  --port <port>             Server listen port (default: 8145)\n"
       << "  --alias <name>            Served model alias (default: mistral5-nano)\n"
@@ -113,6 +158,14 @@ bool parse_i64(std::string_view s, int64_t& out) {
   std::string tmp(s);
   out = std::strtoll(tmp.c_str(), &end, 10);
   return end != nullptr && *end == '\0';
+}
+
+bool parse_f64(std::string_view s, double& out) {
+  if (s.empty()) return false;
+  char* end = nullptr;
+  std::string tmp(s);
+  out = std::strtod(tmp.c_str(), &end);
+  return end != nullptr && *end == '\0' && std::isfinite(out);
 }
 
 bool parse_tokens_csv(std::string_view s, std::vector<int32_t>& out, std::string& err) {
@@ -134,6 +187,7 @@ bool parse_tokens_csv(std::string_view s, std::vector<int32_t>& out, std::string
 }
 
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
+  err.clear();
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     auto need_val = [&](std::string_view flag) -> std::string_view {
@@ -186,6 +240,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --device"; return false; }
       opts.device_ordinal = static_cast<int32_t>(n);
+    } else if (arg == "--kv-quant") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (!parse_kv_quant(v, opts.kv_quant)) {
+        err = "invalid --kv-quant (expected tq4|fp16): " + std::string(v);
+        return false;
+      }
+      opts.kv_quant_set = true;
     } else if (arg == "--mtp-depth") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 3) { err = "invalid --mtp-depth (0..3)"; return false; }
@@ -196,6 +258,67 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.warm_mtp_max_tokens = static_cast<int32_t>(n);
     } else if (arg == "--no-warm-mtp") {
       opts.warm_mtp = false;
+    } else if (arg == "--solospec-adapter") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.solospec_adapter_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--solospec-litetree") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.solospec_litetree_path = std::string(v);
+    } else if (arg == "--solospec-block") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 2 || n > 16) {
+        err = "invalid --solospec-block (expected 2..16): " + std::string(v);
+        return false;
+      }
+      opts.solospec_block = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-verify") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 2 || n > 16) {
+        err = "invalid --solospec-verify (expected 2..16): " + std::string(v);
+        return false;
+      }
+      opts.solospec_verify = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-max-batch") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 1 || n > 64) {
+        err = "invalid --solospec-max-batch (expected 1..64): " + std::string(v);
+        return false;
+      }
+      opts.solospec_max_batch = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-chain") {
+      opts.solospec_tree_override = 0;
+    } else if (arg == "--solospec-tree") {
+      opts.solospec_tree_override = 1;
+    } else if (arg == "--ink-prompt-reuse") {
+      opts.ink_prompt_reuse = true;
+    } else if (arg == "--solospec-adaptive-b4") {
+      opts.adaptive_b4 = true;
+    } else if (arg == "--min-slot-tps") {
+      double d = 0.0;
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (!parse_f64(v, d) || d < 0.0 || d > 10000.0) {
+        err = "invalid --min-slot-tps (expected >= 0): " + std::string(v);
+        return false;
+      }
+      opts.min_slot_tps = d;
+    } else if (arg == "--max-active-decode") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 64) {
+        err = "invalid --max-active-decode (expected 0..64): " + std::string(v);
+        return false;
+      }
+      opts.max_active_decode = static_cast<int32_t>(n);
     } else if (arg == "--elastic-kv") {
       opts.elastic_kv = true;
     } else if (arg == "--no-elastic-kv") {
@@ -216,13 +339,23 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.bench = true;
     } else if (arg == "--serve") {
       opts.serve = true;
+    } else if (arg == "--self-test") {
+      opts.self_test = true;
     } else {
       err = "unknown argument: " + std::string(arg);
       return false;
     }
     if (!err.empty()) return false;
   }
-  if (opts.model_path.empty()) {
+  if (!opts.kv_quant_set) {
+    if (const char* kq = std::getenv("ANNUL_KV_QUANT"); kq && *kq) {
+      if (!parse_kv_quant(kq, opts.kv_quant)) {
+        err = "invalid ANNUL_KV_QUANT (expected tq4|fp16): " + std::string(kq);
+        return false;
+      }
+    }
+  }
+  if (!opts.self_test && opts.model_path.empty()) {
     err = "--model is required";
     return false;
   }
@@ -324,6 +457,7 @@ struct SamplingParams {
   bool include_usage{false};
   std::string reasoning_effort{"high"};
   bool thinking_disabled{false};
+  bool starts_in_think{false};
   ToolChoiceMode tool_choice{ToolChoiceMode::Auto};
   std::string forced_tool_name;
   std::vector<std::string> offered_tool_names;
@@ -423,9 +557,9 @@ bool render_mistral5_request(
   try {
     auto root = jw::object(json_body);
     if (auto it = root.find("max_tokens"); it != root.end() && it->second != "null") {
-      out_sp.max_tokens = static_cast<int32_t>(jw::unsigned_integer(it->second, "max_tokens"));
+      out_sp.max_tokens = static_cast<int32_t>(std::min<uint64_t>(1048576ull, jw::unsigned_integer(it->second, "max_tokens")));
     } else if (auto it2 = root.find("max_completion_tokens"); it2 != root.end() && it2->second != "null") {
-      out_sp.max_tokens = static_cast<int32_t>(jw::unsigned_integer(it2->second, "max_completion_tokens"));
+      out_sp.max_tokens = static_cast<int32_t>(std::min<uint64_t>(1048576ull, jw::unsigned_integer(it2->second, "max_completion_tokens")));
     }
     if (auto it = root.find("temperature"); it != root.end() && it->second != "null") {
       out_sp.temperature = std::max(0.0, jw::number(it->second, "temperature"));
@@ -722,6 +856,8 @@ bool render_mistral5_request(
 
     bool first_user = true;
     bool had_text = false;
+    size_t last_assistant_start = std::string::npos;
+    out_sp.starts_in_think = false;
     std::vector<std::tuple<std::string, std::string, std::string>> pending_calls;
     std::vector<std::pair<std::string, std::string>> pending_results;  // tool_call_id, content
 
@@ -743,6 +879,7 @@ bool render_mistral5_request(
         out_prompt += extract_content(m.content_raw, m.role, had_text);
         if (last) out_prompt += "[/INST]";
       } else if (m.role == "assistant") {
+        if (first) last_assistant_start = out_prompt.size();
         if (!m.reasoning_content.empty()) {
           out_prompt += "[THINK]" + m.reasoning_content + "[/THINK]";
           had_text = false;
@@ -780,6 +917,21 @@ bool render_mistral5_request(
         }
       } else {
         throw std::runtime_error("unsupported message role: " + m.role);
+      }
+    }
+    if (!msgs.empty() && msgs.back().role == "assistant" && msgs.back().prefix &&
+        last_assistant_start != std::string::npos && last_assistant_start <= out_prompt.size()) {
+      const std::string_view tail(out_prompt.data() + last_assistant_start,
+                                  out_prompt.size() - last_assistant_start);
+      const size_t open_pos = tail.rfind("[THINK]");
+      if (open_pos != std::string_view::npos) {
+        const size_t close_pos = tail.rfind("[/THINK]");
+        const size_t tc_pos = tail.rfind("[TOOL_CALLS]");
+        const bool closed_after = (close_pos != std::string_view::npos && close_pos > open_pos);
+        const bool tc_after = (tc_pos != std::string_view::npos && tc_pos > open_pos);
+        if (!closed_after && !tc_after) {
+          out_sp.starts_in_think = true;
+        }
       }
     }
     return true;
@@ -828,6 +980,8 @@ class NanoStreamParser {
   }
 
   bool saw_tool_call() const noexcept { return !calls_.empty(); }
+  bool is_in_think() const noexcept { return state_ == State::InThink; }
+  void set_initial_in_think(bool v) noexcept { state_ = v ? State::InThink : State::Normal; }
   const std::string& full_content() const noexcept { return full_content_; }
   const std::string& full_reasoning() const noexcept { return full_reasoning_; }
   const std::vector<ParsedToolCall>& tool_calls() const noexcept { return calls_; }
@@ -1021,7 +1175,8 @@ std::string build_sse_chunk(
     const std::string& model,
     const std::string& delta_json,
     const char* finish_reason,
-    const std::string* usage_json = nullptr) {
+    const std::string* usage_json = nullptr,
+    const std::string* timings_json = nullptr) {
   std::ostringstream oss;
   oss << "data: {\"id\":\"" << json_escape(req_id)
       << "\",\"object\":\"chat.completion.chunk\",\"created\":" << created
@@ -1035,17 +1190,73 @@ std::string build_sse_chunk(
   }
   oss << "}]";
   if (usage_json) oss << ",\"usage\":" << *usage_json;
+  if (timings_json) oss << ",\"timings\":" << *timings_json;
   oss << "}\n\n";
   return oss.str();
 }
 
-std::string build_usage_json(size_t prompt_toks, size_t cached_toks, size_t comp_toks) {
+std::string build_usage_json(
+    size_t prompt_toks,
+    size_t cached_toks,
+    size_t comp_toks,
+    size_t reasoning_toks) {
+  const size_t clamped_reasoning = std::min(reasoning_toks, comp_toks);
   std::ostringstream oss;
   oss << "{\"prompt_tokens\":" << prompt_toks
       << ",\"completion_tokens\":" << comp_toks
       << ",\"total_tokens\":" << (prompt_toks + comp_toks)
-      << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}}";
+      << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}"
+      << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << clamped_reasoning << "}}";
   return oss.str();
+}
+
+std::string build_timings_json(
+    size_t prompt_toks,
+    size_t cached_toks,
+    size_t comp_toks,
+    double prompt_ms,
+    double predicted_ms,
+    bool spec_active = false,
+    uint64_t draft_proposed = 0,
+    uint64_t draft_accepted = 0,
+    uint64_t reuse_proposed = 0,
+    uint64_t reuse_accepted = 0) {
+  const size_t prompt_n = (prompt_toks >= cached_toks) ? (prompt_toks - cached_toks) : 0;
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(3)
+      << "{\"prompt_n\":" << prompt_n
+      << ",\"cache_n\":" << cached_toks
+      << ",\"predicted_n\":" << comp_toks
+      << ",\"prompt_ms\":" << prompt_ms
+      << ",\"predicted_ms\":" << predicted_ms;
+  if (spec_active || draft_proposed > 0 || reuse_proposed > 0) {
+    oss << ",\"draft_proposed\":" << draft_proposed
+        << ",\"draft_accepted\":" << draft_accepted
+        << ",\"reuse_proposed\":" << reuse_proposed
+        << ",\"reuse_accepted\":" << reuse_accepted;
+  }
+  oss << "}";
+  return oss.str();
+}
+
+inline void classify_reasoning_token(
+    int32_t tid,
+    int32_t think_open_id,
+    int32_t think_close_id,
+    bool was_in_think,
+    bool now_in_think,
+    bool& io_in_think,
+    size_t& io_reasoning_tokens) noexcept {
+  if ((think_open_id >= 0 && tid == think_open_id) || (!was_in_think && now_in_think)) {
+    io_in_think = true;
+    ++io_reasoning_tokens;
+  } else if ((think_close_id >= 0 && tid == think_close_id) || (was_in_think && !now_in_think)) {
+    // Stray [/THINK] outside [THINK] is emitted to content, not reasoning.
+    if (was_in_think) ++io_reasoning_tokens;
+    io_in_think = false;
+  } else if (was_in_think || io_in_think) {
+    ++io_reasoning_tokens;
+  }
 }
 
 struct NanoRequest {
@@ -1066,6 +1277,14 @@ struct NanoRequest {
   std::string finish_reason{"stop"};
   size_t cached_tokens{0};
   size_t generated_tokens{0};
+  size_t generated_reasoning_tokens{0};
+  double prompt_ms{0.0};
+  double predicted_ms{0.0};
+  uint64_t draft_proposed{0};
+  uint64_t draft_accepted{0};
+  uint64_t reuse_proposed{0};
+  uint64_t reuse_accepted{0};
+  bool speculative_active{false};
   std::string final_content;
   std::string final_reasoning;
   std::vector<ParsedToolCall> final_tool_calls;
@@ -1093,26 +1312,692 @@ struct NanoRequest {
 
 class NanoSseStream : public kps::serve::ChatPathResult::Stream {
  public:
-  explicit NanoSseStream(std::shared_ptr<NanoRequest> req) : req_(std::move(req)) {}
+  explicit NanoSseStream(std::shared_ptr<NanoRequest> req, std::function<void()> wake_fn = {})
+      : req_(std::move(req)), wake_fn_(std::move(wake_fn)) {}
+
+  ~NanoSseStream() override { cancel(); }
+
   bool next(std::string* sse_event) override {
+    if (!sse_event || done_ || !req_) return false;
     std::unique_lock<std::mutex> lk(req_->mu);
-    req_->cv.wait(lk, [&]() {
-      return !req_->sse_queue.empty() || req_->done || req_->cancelled.load(std::memory_order_acquire);
-    });
+    if (req_->cancelled.load(std::memory_order_acquire)) {
+      done_ = true;
+      return false;
+    }
+    while (req_->sse_queue.empty() && !req_->done) {
+      if (req_->cancelled.load(std::memory_order_acquire) ||
+          (req_->transport_cancelled && req_->transport_cancelled())) {
+        req_->cancelled.store(true, std::memory_order_release);
+        lk.unlock();
+        if (wake_fn_) wake_fn_();
+        done_ = true;
+        return false;
+      }
+      req_->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+        return !req_->sse_queue.empty() || req_->done ||
+               req_->cancelled.load(std::memory_order_acquire);
+      });
+    }
     if (!req_->sse_queue.empty()) {
       *sse_event = std::move(req_->sse_queue.front());
       req_->sse_queue.pop_front();
       return true;
     }
+    done_ = true;
     return false;
   }
+
   void cancel() override {
-    req_->cancelled.store(true, std::memory_order_release);
-    req_->cv.notify_all();
+    if (req_) {
+      req_->cancelled.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(req_->mu);
+      }
+      req_->cv.notify_all();
+      if (wake_fn_) wake_fn_();
+    }
   }
+
  private:
   std::shared_ptr<NanoRequest> req_;
+  std::function<void()> wake_fn_;
+  bool done_{false};
 };
+
+inline bool wait_nano_request_until_done_or_cancelled(
+    const std::shared_ptr<NanoRequest>& req,
+    const std::function<void()>& wake_fn = {}) {
+  std::unique_lock<std::mutex> lk(req->mu);
+  while (!req->done) {
+    if (req->cancelled.load(std::memory_order_acquire) ||
+        (req->transport_cancelled && req->transport_cancelled())) {
+      req->cancelled.store(true, std::memory_order_release);
+      lk.unlock();
+      if (wake_fn) wake_fn();
+      return false;
+    }
+    req->cv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return req->done; });
+  }
+  return !req->cancelled.load(std::memory_order_acquire);
+}
+
+// Clean-room prompt-lookup n-gram drafter matching InkwellPromptIndex semantics.
+class InkwellPromptIndex {
+ public:
+  static constexpr int kMatch = 8;
+  static constexpr int kColdMatch = 6;
+  static constexpr int kShortMatch = 4;
+  static constexpr int kLocalScan = 96;
+
+  void reset(std::span<const int32_t> prompt) {
+    ends_.clear();
+    unique_cold_.clear();
+    width_ = 4;
+    retry_at_ = kColdMatch;
+    cursor_ = 0;
+    anchor_end_ = 0;
+    last_end_ = 0;
+    if (prompt.size() < kColdMatch + 3) return;
+    size_t cap = 64;
+    while (cap < prompt.size() * 2 && cap < (1u << 18)) cap *= 2;
+    unique_cold_.assign(cap, 0);
+    for (size_t end = kColdMatch; end + 3 <= prompt.size(); ++end) {
+      const size_t b = bucket(prompt.subspan(end - kColdMatch, kColdMatch), unique_cold_.size());
+      unique_cold_[b] = (unique_cold_[b] == 0) ? static_cast<int32_t>(end) : -1;
+    }
+    if (prompt.size() < kMatch + 3) return;
+    ends_.assign(cap, 0);
+    for (size_t end = kMatch; end + 3 <= prompt.size(); ++end) {
+      ends_[bucket(prompt.subspan(end - kMatch, kMatch), ends_.size())] = static_cast<int32_t>(end);
+    }
+  }
+
+  int propose(std::span<const int32_t> prompt,
+              std::span<const int32_t> history,
+              int remaining,
+              int max_verify_nodes,
+              kps::keel::solospec::VellumTreePlan& plan) const {
+    if ((ends_.empty() && unique_cold_.empty()) || remaining < 3 ||
+        history.size() < prompt.size() + static_cast<size_t>(retry_at_)) {
+      return 0;
+    }
+    const size_t generated = history.size() - prompt.size();
+    int end = 0;
+    bool strong_match = false;
+
+    if (cursor_ >= kShortMatch && static_cast<size_t>(cursor_) < prompt.size() &&
+        generated >= kShortMatch) {
+      const auto tail4 = history.last(kShortMatch);
+      if (std::equal(tail4.begin(), tail4.end(), prompt.begin() + (cursor_ - kShortMatch))) {
+        end = cursor_;
+        strong_match = true;
+      }
+    }
+
+    if (end == 0 && !ends_.empty() && generated >= kMatch) {
+      const auto tail8 = history.last(kMatch);
+      const int e8 = ends_[bucket(tail8, ends_.size())];
+      if (e8 >= kMatch && static_cast<size_t>(e8) < prompt.size() &&
+          std::equal(tail8.begin(), tail8.end(), prompt.begin() + (e8 - kMatch))) {
+        end = e8;
+        strong_match = true;
+      }
+    }
+
+    if (end == 0 && anchor_end_ >= kShortMatch && generated >= kShortMatch) {
+      const auto tail4 = history.last(kShortMatch);
+      const size_t lo = static_cast<size_t>(std::max(kShortMatch, anchor_end_ - 8));
+      const size_t hi = std::min(prompt.size() - 3,
+                                 static_cast<size_t>(anchor_end_) + static_cast<size_t>(kLocalScan));
+      for (size_t e = lo; e <= hi; ++e) {
+        if (std::equal(tail4.begin(), tail4.end(), prompt.begin() + (e - kShortMatch))) {
+          end = static_cast<int>(e);
+          break;
+        }
+      }
+    }
+
+    if (end == 0 && !unique_cold_.empty() && generated >= kColdMatch) {
+      const auto tail6 = history.last(kColdMatch);
+      const int e6 = unique_cold_[bucket(tail6, unique_cold_.size())];
+      if (e6 >= kColdMatch && static_cast<size_t>(e6) < prompt.size() &&
+          std::equal(tail6.begin(), tail6.end(), prompt.begin() + (e6 - kColdMatch))) {
+        end = e6;
+      }
+    }
+
+    if (end <= 0) return 0;
+    const int cap_nodes = std::clamp(max_verify_nodes, 4, kps::keel::solospec::kMaxTreeNodes);
+    const int eff_width = std::min(cap_nodes, strong_match ? std::max(width_, 8) : width_);
+    const int count = std::min({eff_width - 1, remaining, static_cast<int>(prompt.size()) - end});
+    if (count < 3) return 0;
+    plan = {};
+    plan.base_pos = static_cast<int32_t>(history.size()) - 1;
+    plan.n_nodes = count + 1;
+    plan.token_ids[0] = history.back();
+    plan.parent_idx[0] = -1;
+    for (int i = 1; i <= count; ++i) {
+      plan.token_ids[static_cast<size_t>(i)] = prompt[static_cast<size_t>(end + i - 1)];
+      plan.parent_idx[static_cast<size_t>(i)] = i - 1;
+    }
+    if (!plan.rebuild_metadata() || !plan.validate()) return 0;
+    last_end_ = end;
+    return count;
+  }
+
+  void settle(int accepted, int proposed, int generated) {
+    if (accepted == proposed) {
+      width_ = std::min(std::max(width_, 8) * 2, kps::keel::solospec::kMaxTreeNodes);
+      cursor_ = last_end_ + accepted + 1;
+      anchor_end_ = cursor_;
+    } else {
+      cursor_ = 0;
+      if (accepted >= 3) {
+        anchor_end_ = last_end_ + accepted;
+        width_ = std::max(8, width_ / 2);
+        retry_at_ = generated + 1;
+      } else if (accepted > 0) {
+        anchor_end_ = last_end_ + accepted;
+        width_ = 4;
+        retry_at_ = generated + 1;
+      } else {
+        anchor_end_ = 0;
+        width_ = 4;
+        retry_at_ = generated + kMatch;
+      }
+    }
+  }
+
+ private:
+  static size_t bucket(std::span<const int32_t> ids, size_t cap) {
+    uint64_t h = 14695981039346656037ULL;
+    for (auto id : ids) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
+    return (h ^ (h >> 32)) & (cap - 1);
+  }
+  std::vector<int32_t> ends_;
+  std::vector<int32_t> unique_cold_;
+  int width_{4};
+  int retry_at_{kColdMatch};
+  int cursor_{0};
+  int anchor_end_{0};
+  mutable int last_end_{0};
+};
+
+struct NanoSpecialTokens {
+  int32_t think_open{-1};
+  int32_t think_close{-1};
+  int32_t tool_calls{-1};
+  int32_t args{-1};
+};
+
+enum class TcState {
+  Unconstrained,
+  AutoWatch,
+  InThinkAuto,
+  AwaitStart,
+  InThink,
+  ForceToolCalls,
+  InToolName,
+  InToolArgs
+};
+
+struct ToolChoiceNodeState {
+  TcState tc_state{TcState::Unconstrained};
+  int32_t tc_trie_node{0};
+  bool missing_args{true};
+};
+
+inline void mask_only_allowed_set(std::span<float> logits, std::initializer_list<int32_t> keep_ids) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0; i < logits.size(); ++i) {
+    const int32_t id = static_cast<int32_t>(i);
+    bool keep = false;
+    for (int32_t k : keep_ids) {
+      if (k >= 0 && id == k) {
+        keep = true;
+        break;
+      }
+    }
+    if (!keep) logits[i] = neg_inf;
+  }
+}
+
+inline void apply_tc_mask_to_logits(
+    ToolChoiceMode mode,
+    const NanoSpecialTokens& sp_toks,
+    const kps::serve::ToolNameTrie& trie,
+    const std::unordered_set<uint64_t>& eog_ids,
+    const ToolChoiceNodeState& st,
+    std::span<float> logits) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  auto mask_eog = [&]() {
+    for (uint64_t eog : eog_ids) {
+      if (eog < logits.size()) logits[static_cast<size_t>(eog)] = neg_inf;
+    }
+  };
+  auto mask_tok = [&](int32_t tid) {
+    if (tid >= 0 && static_cast<size_t>(tid) < logits.size()) {
+      logits[static_cast<size_t>(tid)] = neg_inf;
+    }
+  };
+
+  if (mode == ToolChoiceMode::None) {
+    mask_tok(sp_toks.tool_calls);
+    return;
+  }
+  switch (st.tc_state) {
+    case TcState::Unconstrained:
+    case TcState::AutoWatch:
+    case TcState::InThinkAuto:
+      break;
+    case TcState::AwaitStart:
+      mask_only_allowed_set(logits, {sp_toks.think_open, sp_toks.tool_calls});
+      break;
+    case TcState::InThink:
+      mask_eog();
+      mask_tok(sp_toks.tool_calls);
+      break;
+    case TcState::ForceToolCalls:
+      mask_only_allowed_set(logits, {sp_toks.tool_calls});
+      break;
+    case TcState::InToolName:
+      if (!trie.mask_logits(st.tc_trie_node, logits)) {
+        mask_only_allowed_set(logits, {sp_toks.args});
+      }
+      break;
+    case TcState::InToolArgs:
+      if (mode == ToolChoiceMode::Named || st.missing_args) mask_tok(sp_toks.tool_calls);
+      if (st.missing_args) mask_eog();
+      break;
+  }
+}
+
+inline ToolChoiceNodeState advance_tc_node_state(
+    ToolChoiceMode mode,
+    const NanoSpecialTokens& sp_toks,
+    const kps::serve::ToolNameTrie& trie,
+    ToolChoiceNodeState st,
+    int32_t tid) {
+  if (mode == ToolChoiceMode::None) return st;
+  switch (st.tc_state) {
+    case TcState::Unconstrained:
+      break;
+    case TcState::AutoWatch:
+      if (tid == sp_toks.think_open && sp_toks.think_close >= 0) {
+        st.tc_state = TcState::InThinkAuto;
+      } else if (tid == sp_toks.tool_calls) {
+        st.tc_state = TcState::InToolName;
+        st.tc_trie_node = 0;
+        st.missing_args = true;
+      }
+      break;
+    case TcState::InThinkAuto:
+      if (tid == sp_toks.think_close) st.tc_state = TcState::AutoWatch;
+      break;
+    case TcState::AwaitStart:
+      if (tid == sp_toks.think_open) {
+        st.tc_state = TcState::InThink;
+      } else {
+        st.tc_state = TcState::InToolName;
+        st.tc_trie_node = 0;
+        st.missing_args = true;
+      }
+      break;
+    case TcState::InThink:
+      if (tid == sp_toks.think_close) st.tc_state = TcState::ForceToolCalls;
+      break;
+    case TcState::ForceToolCalls:
+      st.tc_state = TcState::InToolName;
+      st.tc_trie_node = 0;
+      st.missing_args = true;
+      break;
+    case TcState::InToolName: {
+      if (tid == sp_toks.args) {
+        st.tc_state = TcState::InToolArgs;
+        st.tc_trie_node = 0;
+        st.missing_args = true;
+      } else {
+        const int32_t next = trie.step(st.tc_trie_node, tid);
+        if (next < 0 || trie.is_terminal(next)) {
+          st.tc_state = TcState::InToolArgs;
+          st.tc_trie_node = 0;
+          st.missing_args = true;
+        } else {
+          st.tc_trie_node = next;
+        }
+      }
+      break;
+    }
+    case TcState::InToolArgs:
+      if (tid == sp_toks.tool_calls) {
+        st.tc_state = TcState::InToolName;
+        st.tc_trie_node = 0;
+        st.missing_args = true;
+      } else if (tid != sp_toks.args) {
+        st.missing_args = false;
+      }
+      break;
+  }
+  return st;
+}
+
+inline void filter_logits_for_verify(const SamplingParams& sp, std::span<float> logits) {
+  const int32_t V = static_cast<int32_t>(logits.size());
+  if (V <= 0 || sp.temperature <= 0.0 || sp.min_p >= 1.0) return;
+  if (sp.min_p <= 0.0 && sp.top_k <= 0 && (sp.top_p <= 0.0 || sp.top_p >= 1.0)) return;
+
+  int32_t best_idx = -1;
+  double max_l = -std::numeric_limits<double>::infinity();
+  for (int32_t i = 0; i < V; ++i) {
+    const double li = static_cast<double>(logits[static_cast<size_t>(i)]);
+    if (std::isfinite(li) && li > max_l) {
+      max_l = li;
+      best_idx = i;
+    }
+  }
+  if (best_idx < 0 || !std::isfinite(max_l)) return;
+
+  const double inv_t = 1.0 / sp.temperature;
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  std::vector<int32_t> cand;
+  if (sp.min_p > 0.0) {
+    const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
+    for (int32_t i = 0; i < V; ++i) {
+      const double li = static_cast<double>(logits[static_cast<size_t>(i)]);
+      if (std::isfinite(li) && li >= logit_floor && std::exp((li - max_l) * inv_t) >= sp.min_p) {
+        cand.push_back(i);
+      } else {
+        logits[static_cast<size_t>(i)] = neg_inf;
+      }
+    }
+    if (cand.empty()) {
+      logits[static_cast<size_t>(best_idx)] = static_cast<float>(max_l);
+      return;
+    }
+  } else {
+    const double logit_floor = (sp.top_p > 0.0 && sp.top_p < 1.0)
+                                   ? (max_l - 24.0 * sp.temperature)
+                                   : -std::numeric_limits<double>::infinity();
+    cand.reserve(std::min<size_t>(static_cast<size_t>(V), 4096u));
+    for (int32_t i = 0; i < V; ++i) {
+      const double li = static_cast<double>(logits[static_cast<size_t>(i)]);
+      if (std::isfinite(li) && li >= logit_floor) {
+        cand.push_back(i);
+      } else {
+        logits[static_cast<size_t>(i)] = neg_inf;
+      }
+    }
+    if (cand.empty()) {
+      logits[static_cast<size_t>(best_idx)] = static_cast<float>(max_l);
+      return;
+    }
+  }
+
+  auto cmp_desc = [&](int32_t a, int32_t b) {
+    return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)];
+  };
+  if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < cand.size()) {
+    std::partial_sort(cand.begin(), cand.begin() + sp.top_k, cand.end(), cmp_desc);
+    for (size_t i = static_cast<size_t>(sp.top_k); i < cand.size(); ++i) {
+      logits[static_cast<size_t>(cand[i])] = neg_inf;
+    }
+    cand.resize(static_cast<size_t>(sp.top_k));
+  } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && cand.size() > 1) {
+    std::sort(cand.begin(), cand.end(), cmp_desc);
+  }
+
+  if (sp.top_p > 0.0 && sp.top_p < 1.0 && cand.size() > 1) {
+    std::vector<double> probs(cand.size());
+    double sum = 0.0;
+    for (size_t i = 0; i < cand.size(); ++i) {
+      const double p = std::exp((static_cast<double>(logits[static_cast<size_t>(cand[i])]) - max_l) * inv_t);
+      probs[i] = p;
+      sum += p;
+    }
+    if (sum > 0.0 && std::isfinite(sum)) {
+      size_t keep = cand.size();
+      double cum = 0.0;
+      for (size_t i = 0; i < cand.size(); ++i) {
+        cum += probs[i] / sum;
+        if (cum >= sp.top_p) {
+          keep = i + 1;
+          break;
+        }
+      }
+      for (size_t i = keep; i < cand.size(); ++i) {
+        logits[static_cast<size_t>(cand[i])] = neg_inf;
+      }
+    }
+  }
+}
+
+inline bool build_solospec_input_embeds(
+    const kps::keel::NemoChonkAqlEngine& engine,
+    int32_t block_size,
+    int32_t pending_tok,
+    int32_t mask_token_id,
+    const kps::keel::solospec::SoloSpecCarryState& carry,
+    std::vector<float>& out_embeds,
+    std::string& err) {
+  const int32_t D = engine.arch().dim;
+  const int32_t V = engine.arch().vocab_size;
+  if (D <= 0 || V <= 0 || block_size < 2) {
+    err = "invalid geometry for build_solospec_input_embeds";
+    return false;
+  }
+  const int32_t safe_mask = std::clamp(mask_token_id, 0, V - 1);
+  out_embeds.assign(static_cast<size_t>(block_size) * static_cast<size_t>(D), 0.0f);
+  if (!engine.lookup_token_embedding(
+          pending_tok, std::span<float>(out_embeds.data(), static_cast<size_t>(D)), err)) {
+    return false;
+  }
+  std::vector<float> mask_emb(static_cast<size_t>(D), 0.0f);
+  bool have_mask = false;
+  std::vector<float> tmp_emb(static_cast<size_t>(D), 0.0f);
+
+  for (int32_t r = 1; r < block_size; ++r) {
+    float* dst = out_embeds.data() + static_cast<size_t>(r) * static_cast<size_t>(D);
+    const int32_t c_idx = r - 1;
+    if (c_idx < carry.valid_len && carry.slots[static_cast<size_t>(c_idx)].count > 0) {
+      const auto& cslot = carry.slots[static_cast<size_t>(c_idx)];
+      std::fill_n(dst, static_cast<size_t>(D), 0.0f);
+      bool used_any = false;
+      for (int32_t m = 0; m < cslot.count; ++m) {
+        const int32_t tid = cslot.entries[static_cast<size_t>(m)].token_id;
+        const float prob = cslot.entries[static_cast<size_t>(m)].prob;
+        if (tid < 0 || tid >= V || prob <= 0.0f) continue;
+        if (!engine.lookup_token_embedding(tid, tmp_emb, err)) return false;
+        for (int32_t d = 0; d < D; ++d) {
+          dst[d] += prob * tmp_emb[static_cast<size_t>(d)];
+        }
+        used_any = true;
+      }
+      if (used_any) continue;
+    }
+    if (!have_mask) {
+      if (!engine.lookup_token_embedding(safe_mask, mask_emb, err)) return false;
+      have_mask = true;
+    }
+    std::memcpy(dst, mask_emb.data(), static_cast<size_t>(D) * sizeof(float));
+  }
+  return true;
+}
+
+inline void extract_draft_candidates_from_logits(
+    const std::vector<float>& block_logits,
+    int32_t block_size,
+    int32_t vocab_size,
+    int32_t top_k,
+    std::vector<kps::keel::solospec::DraftDepthCandidates>& out_cands) {
+  const int32_t n_depths = std::max(0, block_size - 1);
+  const int32_t K = std::clamp(top_k, 1, std::min<int32_t>(vocab_size, 16));
+  out_cands.assign(static_cast<size_t>(n_depths), {});
+  std::vector<int32_t> top_ids(static_cast<size_t>(K));
+  std::vector<float> top_vals(static_cast<size_t>(K));
+
+  for (int32_t d = 0; d < n_depths; ++d) {
+    const float* row = block_logits.data() + static_cast<size_t>(d) * static_cast<size_t>(vocab_size);
+    float max_l = -std::numeric_limits<float>::infinity();
+    std::fill(top_vals.begin(), top_vals.end(), -std::numeric_limits<float>::infinity());
+    std::fill(top_ids.begin(), top_ids.end(), 0);
+    for (int32_t v = 0; v < vocab_size; ++v) {
+      const float lv = row[v];
+      if (!std::isfinite(lv)) continue;
+      if (lv > max_l) max_l = lv;
+      if (lv <= top_vals[static_cast<size_t>(K - 1)]) continue;
+      int32_t pos = K - 1;
+      while (pos > 0 && lv > top_vals[static_cast<size_t>(pos - 1)]) {
+        top_vals[static_cast<size_t>(pos)] = top_vals[static_cast<size_t>(pos - 1)];
+        top_ids[static_cast<size_t>(pos)] = top_ids[static_cast<size_t>(pos - 1)];
+        --pos;
+      }
+      top_vals[static_cast<size_t>(pos)] = lv;
+      top_ids[static_cast<size_t>(pos)] = v;
+    }
+    double sum_exp = 0.0;
+    if (std::isfinite(max_l)) {
+      const float cutoff = max_l - 24.0f;
+      for (int32_t v = 0; v < vocab_size; ++v) {
+        const float lv = row[v];
+        if (lv >= cutoff) sum_exp += std::exp(static_cast<double>(lv - max_l));
+      }
+    }
+    const double log_z = std::isfinite(max_l)
+                             ? (static_cast<double>(max_l) + std::log(std::max(sum_exp, 1e-30)))
+                             : 0.0;
+    auto& dc = out_cands[static_cast<size_t>(d)];
+    dc.token_ids.reserve(static_cast<size_t>(K));
+    dc.log_probs.reserve(static_cast<size_t>(K));
+    for (int32_t k = 0; k < K; ++k) {
+      if (!std::isfinite(top_vals[static_cast<size_t>(k)])) break;
+      dc.token_ids.push_back(top_ids[static_cast<size_t>(k)]);
+      dc.log_probs.push_back(static_cast<float>(static_cast<double>(top_vals[static_cast<size_t>(k)]) - log_z));
+    }
+  }
+}
+
+inline void scale_draft_candidates_temperature(
+    std::vector<kps::keel::solospec::DraftDepthCandidates>& dcands,
+    double temperature,
+    bool preserve_draft_mass) {
+  if (preserve_draft_mass || temperature <= 0.0 || std::abs(temperature - 1.0) <= 1e-6) return;
+  const double inv_t = 1.0 / std::max(0.05, temperature);
+  for (auto& dc : dcands) {
+    if (dc.log_probs.empty()) continue;
+    double max_v = -std::numeric_limits<double>::infinity();
+    for (float lp : dc.log_probs) {
+      const double v = static_cast<double>(lp) * inv_t;
+      if (v > max_v) max_v = v;
+    }
+    if (!std::isfinite(max_v)) continue;
+    double sum_e = 0.0;
+    for (float lp : dc.log_probs) {
+      sum_e += std::exp(static_cast<double>(lp) * inv_t - max_v);
+    }
+    const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
+    for (float& lp : dc.log_probs) {
+      lp = static_cast<float>(static_cast<double>(lp) * inv_t - log_z);
+    }
+  }
+}
+
+inline bool should_wait_b4_plain_for_fallback(
+    bool adaptive_b4,
+    bool allow_solospec,
+    const kps::keel::solospec::B4VerifyCosts& b4,
+    double b4_draft_ms) noexcept {
+  return adaptive_b4 && allow_solospec && (!b4.retired || b4_draft_ms > 0.0);
+}
+
+inline bool should_use_single_slot_spec(int32_t batch_k) noexcept {
+  return batch_k == 1;
+}
+
+inline bool should_bypass_spec_for_tc(TcState tc) noexcept {
+  return tc == TcState::AwaitStart ||
+         tc == TcState::ForceToolCalls ||
+         tc == TcState::InToolName;
+}
+
+inline bool can_admit_active(
+    int32_t active_now,
+    int32_t slots_cap,
+    int32_t max_active_decode,
+    double min_slot_tps,
+    double ema_batched_slot_tps,
+    double ema_batched_k) noexcept {
+  if (active_now >= slots_cap) return false;
+  if (max_active_decode > 0 && active_now >= max_active_decode) return false;
+  if (min_slot_tps > 0.0 && active_now >= 2 &&
+      ema_batched_slot_tps > 0.0 && ema_batched_k > 0.0) {
+    const double proj_tps =
+        (static_cast<double>(active_now + 1) <= ema_batched_k)
+            ? ema_batched_slot_tps
+            : ema_batched_slot_tps * (ema_batched_k / static_cast<double>(active_now + 1));
+    if (ema_batched_slot_tps < min_slot_tps || proj_tps < min_slot_tps) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline void update_carry_state_from_verify(
+    kps::keel::solospec::SoloSpecCarryState& carry,
+    int32_t block_size,
+    int32_t carry_top_k,
+    const std::vector<int32_t>& rejected_suffix_nodes,
+    const std::vector<std::vector<float>>& verifier_logits,
+    int32_t vocab_size) {
+  carry.clear();
+  if (carry_top_k <= 0 || rejected_suffix_nodes.empty() || block_size < 2) return;
+  const int32_t ck = std::min<int32_t>(carry_top_k, kps::keel::solospec::kMaxCarryTopK);
+  const int32_t lim = std::min<int32_t>(
+      static_cast<int32_t>(rejected_suffix_nodes.size()), block_size - 1);
+  std::array<int32_t, kps::keel::solospec::kMaxCarryTopK> top_id{};
+  std::array<float, kps::keel::solospec::kMaxCarryTopK> top_v{};
+
+  int32_t cpos = 0;
+  for (int32_t i = 0; i < lim; ++i) {
+    const int32_t rnode = rejected_suffix_nodes[static_cast<size_t>(i)];
+    if (rnode < 0 || static_cast<size_t>(rnode) >= verifier_logits.size()) break;
+    const auto& row = verifier_logits[static_cast<size_t>(rnode)];
+    const int32_t V = std::min<int32_t>(vocab_size, static_cast<int32_t>(row.size()));
+    if (V <= 0) break;
+    top_v.fill(-std::numeric_limits<float>::infinity());
+    top_id.fill(0);
+    for (int32_t v = 0; v < V; ++v) {
+      const float lv = row[static_cast<size_t>(v)];
+      if (!std::isfinite(lv) || lv <= top_v[static_cast<size_t>(ck - 1)]) continue;
+      int32_t ins = ck - 1;
+      while (ins > 0 && lv > top_v[static_cast<size_t>(ins - 1)]) {
+        top_v[static_cast<size_t>(ins)] = top_v[static_cast<size_t>(ins - 1)];
+        top_id[static_cast<size_t>(ins)] = top_id[static_cast<size_t>(ins - 1)];
+        --ins;
+      }
+      top_v[static_cast<size_t>(ins)] = lv;
+      top_id[static_cast<size_t>(ins)] = v;
+    }
+    if (!std::isfinite(top_v[0])) break;
+    auto& slot = carry.slots[static_cast<size_t>(cpos)];
+    const double max_l = static_cast<double>(top_v[0]);
+    double sum_p = 0.0;
+    int32_t valid_n = 0;
+    for (int32_t m = 0; m < ck; ++m) {
+      if (!std::isfinite(top_v[static_cast<size_t>(m)])) break;
+      const double p = std::exp(static_cast<double>(top_v[static_cast<size_t>(m)]) - max_l);
+      slot.entries[static_cast<size_t>(valid_n++)] = {top_id[static_cast<size_t>(m)], static_cast<float>(p)};
+      sum_p += p;
+    }
+    if (valid_n == 0 || sum_p <= 0.0) break;
+    for (int32_t m = 0; m < valid_n; ++m) {
+      slot.entries[static_cast<size_t>(m)].prob =
+          static_cast<float>(static_cast<double>(slot.entries[static_cast<size_t>(m)].prob) / sum_p);
+    }
+    slot.count = valid_n;
+    ++cpos;
+  }
+  carry.valid_len = cpos;
+}
 
 // Continuous multi-slot scheduler owning NemoChonkAqlEngine exclusively!
 class NanoScheduler {
@@ -1153,6 +2038,8 @@ class NanoScheduler {
     if (worker_.joinable()) worker_.join();
   }
 
+  void wake() { cv_.notify_all(); }
+
   std::shared_ptr<NanoRequest> submit(
       std::vector<int32_t> prompt_tokens,
       SamplingParams sp,
@@ -1172,13 +2059,55 @@ class NanoScheduler {
     return req;
   }
 
+  int32_t eff_solospec_block(int32_t batch_k = 1) const noexcept {
+    int32_t b = (opts_.solospec_block > 0)
+                    ? opts_.solospec_block
+                    : (engine_.has_solospec_adapter() ? engine_.solospec_config().block_size : 16);
+    if (batch_k > 1) {
+      if (batch_k <= 4) b = std::min(b, 8);
+      else if (batch_k <= 8) b = std::min(b, 6);
+      else if (batch_k <= 32) b = std::min(b, 4);
+    }
+    return std::clamp(b, 2, 16);
+  }
+
+  int32_t eff_solospec_verify(int32_t batch_k = 1) const noexcept {
+    const int32_t b = eff_solospec_block(batch_k);
+    int32_t v = (opts_.solospec_verify > 0)
+                    ? opts_.solospec_verify
+                    : (engine_.has_solospec_adapter() ? engine_.solospec_config().verify_nodes : 12);
+    if (batch_k > 1) {
+      if (batch_k <= 4) v = std::min(v, 6);
+      else if (batch_k <= 8) v = std::min(v, 4);
+      else if (batch_k <= 32) v = std::min(v, 3);
+    }
+    return std::clamp(v, 2, std::min(b, kps::keel::solospec::kMaxTreeNodes));
+  }
+
+  bool use_solospec_tree(int32_t eff_verify) const noexcept {
+    if (opts_.solospec_tree_override >= 0) return opts_.solospec_tree_override != 0;
+    return engine_.has_solospec_litetree() || eff_verify <= 8;
+  }
+
   std::string health_json() const {
     std::lock_guard<std::mutex> lk(stats_mu_);
     std::ostringstream oss;
     oss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
         << "\",\"backend\":\"" << engine_.backend_name() << "\""
+        << ",\"kv_quant\":\"" << engine_.kv_quant_name() << "\""
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_depth\":" << (engine_.has_mtp() ? opts_.mtp_depth : 0)
+        << ",\"solospec\":" << (engine_.has_solospec_adapter() ? "true" : "false")
+        << ",\"solospec_litetree\":" << (engine_.has_solospec_litetree() ? "true" : "false")
+        << ",\"solospec_block\":" << (engine_.has_solospec_adapter() ? eff_solospec_block(1) : 0)
+        << ",\"solospec_verify\":" << (engine_.has_solospec_adapter() ? eff_solospec_verify(1) : 0)
+        << ",\"solospec_max_batch\":" << opts_.solospec_max_batch
+        << ",\"ink_prompt_reuse\":" << (opts_.ink_prompt_reuse ? "true" : "false")
+        << ",\"solospec_adaptive_b4\":" << (opts_.adaptive_b4 ? "true" : "false")
+        << ",\"draft_proposed\":" << snap_.draft_proposed
+        << ",\"draft_accepted\":" << snap_.draft_accepted
+        << ",\"reuse_proposed\":" << snap_.reuse_proposed
+        << ",\"reuse_accepted\":" << snap_.reuse_accepted
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false")
         << ",\"max_ctx\":" << opts_.ctx
         << ",\"max_slots\":" << snap_.max_slots
@@ -1196,7 +2125,11 @@ class NanoScheduler {
         << ",\"total_requests\":" << snap_.total_requests
         << ",\"cache_hits\":" << snap_.cache_hits
         << ",\"partial_cache_hits\":" << snap_.partial_cache_hits
-        << ",\"pressure_evictions\":" << snap_.pressure_evictions << "}";
+        << ",\"pressure_evictions\":" << snap_.pressure_evictions
+        << std::fixed << std::setprecision(2)
+        << ",\"min_slot_tps\":" << opts_.min_slot_tps
+        << ",\"max_active_decode\":" << opts_.max_active_decode
+        << ",\"active_slot_tps\":" << snap_.active_slot_tps << "}";
     return oss.str();
   }
 
@@ -1230,6 +2163,11 @@ class NanoScheduler {
     std::ostringstream oss;
     oss << "{\"model_alias\":\"" << json_escape(opts_.alias)
         << "\",\"total_slots\":" << engine_.max_slots()
+        << ",\"kv_quant\":\"" << engine_.kv_quant_name() << "\""
+        << ",\"solospec\":" << (engine_.has_solospec_adapter() ? "true" : "false")
+        << ",\"solospec_block\":" << (engine_.has_solospec_adapter() ? eff_solospec_block(1) : 0)
+        << ",\"solospec_verify\":" << (engine_.has_solospec_adapter() ? eff_solospec_verify(1) : 0)
+        << ",\"ink_prompt_reuse\":" << (opts_.ink_prompt_reuse ? "true" : "false")
         << ",\"default_generation_settings\":{\"n_ctx\":" << opts_.ctx
         << ",\"n_predict\":" << opts_.max_tokens
         << ",\"temperature\":1.0,\"top_p\":1.0,\"min_p\":0.005,\"top_k\":0}"
@@ -1242,6 +2180,7 @@ class NanoScheduler {
         << ",\"reasoning_efforts\":[\"low\",\"high\",\"max\"]"
         << ",\"supports_tools\":true,\"supports_stream\":true,\"supports_sampling\":true"
         << ",\"supports_vision\":false,\"mtp_with_sampling\":false"
+        << ",\"solospec_with_sampling\":true"
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false") << "}";
     return oss.str();
   }
@@ -1254,13 +2193,6 @@ class NanoScheduler {
   }
 
  private:
-  struct NanoSpecialTokens {
-    int32_t think_open{-1};
-    int32_t think_close{-1};
-    int32_t tool_calls{-1};
-    int32_t args{-1};
-  };
-
   static int32_t find_special_id(const kps::keel::TokenizerTable& tok, std::string_view piece) {
     if (!tok.loaded) return -1;
     if (auto it = tok.piece_to_id.find(std::string(piece)); it != tok.piece_to_id.end()) {
@@ -1270,16 +2202,6 @@ class NanoScheduler {
   }
 
   enum class SlotPhase { Idle, Cached, Prefill, Decode };
-  enum class TcState {
-    Unconstrained,
-    AutoWatch,
-    InThinkAuto,
-    AwaitStart,
-    InThink,
-    ForceToolCalls,
-    InToolName,
-    InToolArgs
-  };
 
   struct SlotRuntime {
     SlotPhase phase{SlotPhase::Idle};
@@ -1292,13 +2214,21 @@ class NanoScheduler {
     std::shared_ptr<NanoRequest> req;
     std::unique_ptr<NanoStreamParser> parser;
     std::mt19937_64 rng;
+    std::mt19937_64 draft_rng;
     size_t prefill_off{0};
     int32_t next_tok{0};
     bool role_sent{false};
+    bool in_think{false};
+    std::vector<int32_t> history;
 
     TcState tc_state{TcState::Unconstrained};
     kps::serve::ToolNameTrie tc_trie;
     int32_t tc_trie_node{0};
+
+    InkwellPromptIndex prompt_index;
+    kps::keel::solospec::SoloSpecCarryState carry_state;
+    kps::keel::decode_opt::SoloSpecTreeScratch tree_scratch;
+    kps::keel::solospec::B4VerifyCosts b4_costs;
   };
 
   struct SlotSnap {
@@ -1331,6 +2261,11 @@ class NanoScheduler {
     uint64_t cache_hits{0};
     uint64_t partial_cache_hits{0};
     uint64_t pressure_evictions{0};
+    uint64_t draft_proposed{0};
+    uint64_t draft_accepted{0};
+    uint64_t reuse_proposed{0};
+    uint64_t reuse_accepted{0};
+    double active_slot_tps{0.0};
     std::vector<SlotSnap> slots;
   };
 
@@ -1346,6 +2281,11 @@ class NanoScheduler {
     sn.mem_available = host_mem_available_bytes();
     sn.partial_cache_hits = partial_cache_hits_;
     sn.pressure_evictions = pressure_evictions_;
+    sn.draft_proposed = total_draft_proposed_.load(std::memory_order_relaxed);
+    sn.draft_accepted = total_draft_accepted_.load(std::memory_order_relaxed);
+    sn.reuse_proposed = total_reuse_proposed_.load(std::memory_order_relaxed);
+    sn.reuse_accepted = total_reuse_accepted_.load(std::memory_order_relaxed);
+    sn.active_slot_tps = ema_batched_slot_tps_;
     sn.slots.reserve(slots_.size());
     for (size_t i = 0; i < slots_.size(); ++i) {
       const auto& s = slots_[i];
@@ -1426,8 +2366,16 @@ class NanoScheduler {
       if (s.parser->saw_tool_call() && fr == "stop") fr = "tool_calls";
       if (s.req->sp.stream) {
         if (s.req->sp.include_usage) {
-          const std::string uj = build_usage_json(s.req->prompt_tokens.size(), s.req->cached_tokens, s.req->generated_tokens);
-          s.req->push_sse(build_sse_chunk(s.req->id, s.req->created, opts_.alias, "{}", fr.c_str(), &uj));
+          const std::string uj = build_usage_json(
+              s.req->prompt_tokens.size(), s.req->cached_tokens,
+              s.req->generated_tokens, s.req->generated_reasoning_tokens);
+          const std::string tj = build_timings_json(
+              s.req->prompt_tokens.size(), s.req->cached_tokens,
+              s.req->generated_tokens, s.req->prompt_ms, s.req->predicted_ms,
+              s.req->speculative_active, s.req->draft_proposed, s.req->draft_accepted,
+              s.req->reuse_proposed, s.req->reuse_accepted);
+          s.req->push_sse(build_sse_chunk(
+              s.req->id, s.req->created, opts_.alias, "{}", fr.c_str(), &uj, &tj));
         } else {
           s.req->push_sse(build_sse_chunk(s.req->id, s.req->created, opts_.alias, "{}", fr.c_str()));
         }
@@ -1441,6 +2389,9 @@ class NanoScheduler {
     s.req.reset();
     s.parser.reset();
     s.role_sent = false;
+    s.in_think = false;
+    s.history.clear();
+    s.carry_state.clear();
     s.prefill_off = 0;
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
@@ -1451,10 +2402,12 @@ class NanoScheduler {
       s.cached_tokens.clear();
       s.ckpt_tokens.clear();
       s.phase = SlotPhase::Idle;
-    } else if (!s.cached_tokens.empty()) {
+    } else if (!s.cached_tokens.empty() &&
+               s.cached_tokens.size() == static_cast<size_t>(engine_.slot_pos(sid))) {
       s.phase = SlotPhase::Cached;
     } else {
       engine_.reset_slot(sid);
+      s.cached_tokens.clear();
       s.ckpt_tokens.clear();
       s.phase = SlotPhase::Idle;
     }
@@ -1473,6 +2426,9 @@ class NanoScheduler {
     s.req.reset();
     s.parser.reset();
     s.role_sent = false;
+    s.in_think = false;
+    s.history.clear();
+    s.carry_state.clear();
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
     s.tc_trie_node = 0;
@@ -1511,19 +2467,6 @@ class NanoScheduler {
     }
   }
 
-  void mask_eog_logits(std::vector<float>& logits) const {
-    const float neg_inf = -std::numeric_limits<float>::infinity();
-    for (uint64_t eog : tok_.eog_ids) {
-      if (eog < logits.size()) logits[static_cast<size_t>(eog)] = neg_inf;
-    }
-  }
-
-  static void mask_token_logit(std::vector<float>& logits, int32_t tid) {
-    if (tid >= 0 && static_cast<size_t>(tid) < logits.size()) {
-      logits[static_cast<size_t>(tid)] = -std::numeric_limits<float>::infinity();
-    }
-  }
-
   bool missing_tool_call_args(const SlotRuntime& s) const {
     if (!s.parser || !s.parser->saw_tool_call()) return true;
     const auto& calls = s.parser->tool_calls();
@@ -1553,102 +2496,41 @@ class NanoScheduler {
 
   int32_t sample_with_tool_choice(SlotRuntime& s, std::vector<float>& logits) const {
     const auto mode = s.req->sp.tool_choice;
-    if (mode == ToolChoiceMode::None) {
-      mask_token_logit(logits, special_.tool_calls);
-      return sample_logits_host(logits, s.req->sp, s.rng);
-    }
-    const float neg_inf = -std::numeric_limits<float>::infinity();
-    switch (s.tc_state) {
-      case TcState::Unconstrained:
-        return sample_logits_host(logits, s.req->sp, s.rng);
-      case TcState::AutoWatch: {
-        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
-        if (tid == special_.think_open && special_.think_close >= 0) {
-          s.tc_state = TcState::InThinkAuto;
-        } else if (tid == special_.tool_calls) {
-          s.tc_state = TcState::InToolName;
-          s.tc_trie_node = 0;
-        }
-        return tid;
-      }
-      case TcState::InThinkAuto: {
-        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
-        if (tid == special_.think_close) s.tc_state = TcState::AutoWatch;
-        return tid;
-      }
-      case TcState::AwaitStart: {
-        // Restrict token 0 to {[THINK], [TOOL_CALLS]} so plain text or EOS cannot slip out.
-        for (size_t i = 0; i < logits.size(); ++i) {
-          const int32_t id = static_cast<int32_t>(i);
-          if (id != special_.think_open && id != special_.tool_calls) logits[i] = neg_inf;
-        }
-        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
-        if (tid == special_.think_open) {
-          s.tc_state = TcState::InThink;
-        } else {
-          s.tc_state = TcState::InToolName;
-          s.tc_trie_node = 0;
-        }
-        return tid;
-      }
-      case TcState::InThink: {
-        mask_eog_logits(logits);
-        mask_token_logit(logits, special_.tool_calls);
-        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
-        if (tid == special_.think_close) s.tc_state = TcState::ForceToolCalls;
-        return tid;
-      }
-      case TcState::ForceToolCalls: {
-        s.tc_state = TcState::InToolName;
-        s.tc_trie_node = 0;
-        return special_.tool_calls;
-      }
-      case TcState::InToolName: {
-        if (!s.tc_trie.mask_logits(s.tc_trie_node, logits)) {
-          s.tc_state = TcState::InToolArgs;
-          s.tc_trie_node = 0;
-          return special_.args;
-        }
-        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
-        const int32_t next = s.tc_trie.step(s.tc_trie_node, tid);
-        if (next < 0 || s.tc_trie.is_terminal(next)) {
-          s.tc_state = TcState::InToolArgs;
-          s.tc_trie_node = 0;
-        } else {
-          s.tc_trie_node = next;
-        }
-        return tid;
-      }
-      case TcState::InToolArgs: {
-        const bool missing = missing_tool_call_args(s);
-        if (mode == ToolChoiceMode::Named || missing) mask_token_logit(logits, special_.tool_calls);
-        if (missing) mask_eog_logits(logits);
-        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
-        if (tid == special_.tool_calls) {
-          s.tc_state = TcState::InToolName;
-          s.tc_trie_node = 0;
-        }
-        return tid;
-      }
-    }
-    return sample_logits_host(logits, s.req->sp, s.rng);
+    ToolChoiceNodeState st{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+    apply_tc_mask_to_logits(mode, special_, s.tc_trie, tok_.eog_ids, st, logits);
+    const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
+    const ToolChoiceNodeState next_st = advance_tc_node_state(mode, special_, s.tc_trie, st, tid);
+    s.tc_state = next_st.tc_state;
+    s.tc_trie_node = next_st.tc_trie_node;
+    return tid;
   }
 
   void init_tool_choice_state(SlotRuntime& s) const {
     s.tc_trie.clear();
     s.tc_trie_node = 0;
+    s.in_think = s.req->sp.starts_in_think;
+    if (s.parser) s.parser->set_initial_in_think(s.in_think);
+    s.history = s.req->prompt_tokens;
+    s.carry_state.clear();
+    s.b4_costs = {};
+    if (s.req->sp.seeded) s.draft_rng.seed(s.req->sp.seed ^ 0x764c4d4452414654ULL);
+    else s.draft_rng.seed(std::random_device{}());
+    if (opts_.ink_prompt_reuse) s.prompt_index.reset(s.req->prompt_tokens);
+
     const auto mode = s.req->sp.tool_choice;
     if (s.req->sp.tool_name_trie_active()) {
       (void)build_tool_name_trie(s.req->sp, s.tc_trie);
     }
     if (mode == ToolChoiceMode::Required || mode == ToolChoiceMode::Named) {
-      if (s.req->sp.thinking_disabled || special_.think_open < 0 || special_.think_close < 0) {
+      if (s.in_think && special_.think_close >= 0) {
+        s.tc_state = TcState::InThink;
+      } else if (s.req->sp.thinking_disabled || special_.think_open < 0 || special_.think_close < 0) {
         s.tc_state = TcState::ForceToolCalls;
       } else {
         s.tc_state = TcState::AwaitStart;
       }
     } else if (mode == ToolChoiceMode::Auto && !s.tc_trie.empty()) {
-      s.tc_state = TcState::AutoWatch;
+      s.tc_state = s.in_think ? TcState::InThinkAuto : TcState::AutoWatch;
     } else {
       s.tc_state = TcState::Unconstrained;
     }
@@ -1663,8 +2545,14 @@ class NanoScheduler {
       return true;
     }
     ++s.req->generated_tokens;
+    s.history.push_back(tid);
+    const bool was_in_think = s.in_think;
     const std::string piece = kps::keel::token_to_piece(tok_, static_cast<uint64_t>(tid), /*special=*/true);
     const ParseDelta pd = s.parser->feed(piece);
+    classify_reasoning_token(
+        tid, special_.think_open, special_.think_close,
+        was_in_think, s.parser->is_in_think(),
+        s.in_think, s.req->generated_reasoning_tokens);
     emit_delta_sse(s, pd);
     if (pd.hit_stop) {
       finish_slot(sid, "stop");
@@ -1675,6 +2563,308 @@ class NanoScheduler {
       finish_slot(sid, "length");
       done_out = true;
       return true;
+    }
+    return true;
+  }
+
+  bool try_speculative_tree_slot(
+      int32_t sid,
+      int32_t batch_k,
+      bool allow_reuse,
+      bool allow_solospec,
+      bool& done_out,
+      bool& need_fallback_plain,
+      double& out_b4_draft_ms,
+      std::string& err) {
+    done_out = false;
+    need_fallback_plain = false;
+    out_b4_draft_ms = 0.0;
+    const auto t_step0 = std::chrono::steady_clock::now();
+    auto& s = slots_[static_cast<size_t>(sid)];
+    engine_.select_slot(sid);
+    const int32_t base_pos = engine_.slot_pos(sid);
+    const int32_t rem_ctx = opts_.ctx - base_pos - 1;
+    const int32_t rem_gen = s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens) - 1;
+    const int32_t room = std::min(rem_ctx, rem_gen);
+    if (room < 1) {
+      need_fallback_plain = true;
+      return false;
+    }
+
+    kps::keel::solospec::VellumTreePlan plan{};
+    bool used_reuse = false;
+    bool used_solospec = false;
+    const int32_t eff_block = std::min(eff_solospec_block(batch_k), rem_ctx);
+    int32_t eff_verify = std::min(eff_solospec_verify(batch_k), eff_block);
+    const bool use_b4 = opts_.adaptive_b4 && batch_k == 1 && allow_solospec;
+    if (should_bypass_spec_for_tc(s.tc_state)) {
+      need_fallback_plain = true;
+      return false;
+    }
+
+    if (allow_reuse && opts_.ink_prompt_reuse && room >= 3) {
+      const int32_t reuse_cap = (batch_k > 1)
+                                    ? eff_verify
+                                    : (opts_.solospec_verify > 0 ? opts_.solospec_verify
+                                                                 : kps::keel::solospec::kMaxTreeNodes);
+      const int count = s.prompt_index.propose(s.req->prompt_tokens, s.history, room, reuse_cap, plan);
+      if (count >= 3 && plan.base_pos == base_pos && plan.n_nodes >= 2) {
+        used_reuse = true;
+      }
+    }
+
+    if (!used_reuse && allow_solospec && engine_.has_solospec_adapter() && room >= 2) {
+      if (use_b4 && !s.b4_costs.permit()) {
+        need_fallback_plain = true;
+        return false;
+      }
+      if (use_b4) {
+        eff_verify = std::min(eff_verify, kps::keel::solospec::B4VerifyCosts::kMaxAdaptiveN);
+      }
+      if (eff_block >= 2 && eff_verify >= 2) {
+        const auto t_d0 = std::chrono::steady_clock::now();
+        std::vector<float> input_embeds;
+        const int32_t mask_id = engine_.solospec_config().mask_token_id;
+        if (!build_solospec_input_embeds(
+                engine_, eff_block, s.next_tok, mask_id, s.carry_state, input_embeds, err)) {
+          return false;
+        }
+        const bool want_tree = use_solospec_tree(eff_verify);
+        const bool need_draft_h = want_tree && engine_.has_solospec_litetree();
+        std::vector<float> block_logits;
+        std::vector<float> draft_h;
+        if (!engine_.forward_solospec_draft(
+                input_embeds, {}, base_pos, block_logits, need_draft_h ? &draft_h : nullptr, err)) {
+          if (err.find("pending M2") != std::string::npos) {
+            err.clear();
+            need_fallback_plain = true;
+          }
+          return false;
+        }
+        const int32_t V = engine_.arch().vocab_size;
+        if (want_tree) {
+          std::vector<kps::keel::solospec::DraftDepthCandidates> dcands;
+          const int32_t cand_k = std::clamp(engine_.solospec_config().litetree_top_k, 4, 8);
+          extract_draft_candidates_from_logits(block_logits, eff_block, V, cand_k, dcands);
+          kps::keel::solospec::GumbelHedgeParams hedge{};
+          if (s.req->sp.temperature > 0.0) {
+            hedge.enabled = true;
+            hedge.temperature = static_cast<float>(s.req->sp.temperature);
+            hedge.hedge_weight = 0.35f;
+            hedge.seed = s.draft_rng() ^ (static_cast<uint64_t>(base_pos) * 0xd6e8feb86659fd93ull);
+            scale_draft_candidates_temperature(dcands, s.req->sp.temperature, hedge.preserve_draft_mass);
+          }
+          const kps::keel::solospec::TokenEmbedLookup emb_lk =
+              need_draft_h ? engine_.make_embed_lookup() : kps::keel::solospec::TokenEmbedLookup{};
+          if (!kps::keel::decode_opt::build_verify_tree_fast(
+                  s.next_tok, base_pos, eff_verify, dcands, plan, s.tree_scratch,
+                  engine_.solospec_litetree(), nullptr, V,
+                  need_draft_h ? draft_h.data() : nullptr, engine_.arch().dim,
+                  hedge, emb_lk, use_b4 ? &s.b4_costs : nullptr)) {
+            err = "build_verify_tree_fast failed";
+            return false;
+          }
+        } else {
+          plan = {};
+          plan.base_pos = base_pos;
+          plan.n_nodes = eff_verify;
+          plan.token_ids[0] = s.next_tok;
+          plan.parent_idx[0] = -1;
+          for (int32_t r = 1; r < eff_verify; ++r) {
+            const float* row = block_logits.data() + static_cast<size_t>(r - 1) * static_cast<size_t>(V);
+            int32_t best = 0;
+            float best_v = row[0];
+            for (int32_t v = 1; v < V; ++v) {
+              if (row[v] > best_v) {
+                best_v = row[v];
+                best = v;
+              }
+            }
+            plan.token_ids[static_cast<size_t>(r)] = best;
+            plan.parent_idx[static_cast<size_t>(r)] = r - 1;
+          }
+          if (!plan.rebuild_metadata() || !plan.validate()) {
+            err = "chain VellumTreePlan invalid";
+            return false;
+          }
+        }
+        out_b4_draft_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t_d0)
+                              .count();
+        if (use_b4 && plan.n_nodes <= 1) {
+          need_fallback_plain = true;
+          return false;
+        }
+        used_solospec = (plan.n_nodes >= 2);
+      }
+    }
+
+    if (!used_reuse && !used_solospec) {
+      need_fallback_plain = true;
+      return false;
+    }
+
+    const int32_t N = plan.n_nodes;
+    const auto t_v0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> tree_tokens(static_cast<size_t>(N));
+    std::vector<int32_t> parent_idx(static_cast<size_t>(N));
+    std::vector<uint32_t> ancestry_mask(static_cast<size_t>(N));
+    for (int32_t u = 0; u < N; ++u) {
+      tree_tokens[static_cast<size_t>(u)] = plan.token_ids[static_cast<size_t>(u)];
+      parent_idx[static_cast<size_t>(u)] = plan.parent_idx[static_cast<size_t>(u)];
+      ancestry_mask[static_cast<size_t>(u)] = plan.ancestry_mask[static_cast<size_t>(u)];
+    }
+
+    std::vector<int32_t> tree_argmax;
+    std::vector<std::vector<float>> all_logits;
+    std::vector<float> all_h;
+    if (!engine_.forward_trunk_tree(
+            tree_tokens, parent_idx, ancestry_mask, tree_argmax, all_logits, &all_h, err)) {
+      if (is_oom_error(err) && try_evict_lru_cached(sid)) {
+        err.clear();
+        if (!engine_.forward_trunk_tree(
+                tree_tokens, parent_idx, ancestry_mask, tree_argmax, all_logits, &all_h, err)) {
+          return false;
+        }
+      } else {
+        if (err.find("pending M2") != std::string::npos) {
+          err.clear();
+          need_fallback_plain = true;
+        }
+        return false;
+      }
+    }
+
+    const int32_t V = engine_.arch().vocab_size;
+    if (static_cast<int32_t>(all_logits.size()) != N || V <= 0) {
+      err = "forward_trunk_tree returned invalid logit row count";
+      return false;
+    }
+
+    std::array<ToolChoiceNodeState, kps::keel::solospec::kMaxTreeNodes> node_tc{};
+    node_tc[0] = ToolChoiceNodeState{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+    for (int32_t u = 1; u < N; ++u) {
+      node_tc[static_cast<size_t>(u)] = advance_tc_node_state(
+          s.req->sp.tool_choice, special_, s.tc_trie,
+          node_tc[static_cast<size_t>(plan.parent_idx[static_cast<size_t>(u)])],
+          plan.token_ids[static_cast<size_t>(u)]);
+    }
+
+    const size_t need_flat = static_cast<size_t>(N) * static_cast<size_t>(V);
+    if (flat_verify_logits_.size() < need_flat) flat_verify_logits_.resize(need_flat);
+    for (int32_t u = 0; u < N; ++u) {
+      float* dst = flat_verify_logits_.data() + static_cast<size_t>(u) * static_cast<size_t>(V);
+      std::memcpy(dst, all_logits[static_cast<size_t>(u)].data(), static_cast<size_t>(V) * sizeof(float));
+      std::span<float> row_span(dst, static_cast<size_t>(V));
+      apply_tc_mask_to_logits(
+          s.req->sp.tool_choice, special_, s.tc_trie, tok_.eog_ids,
+          node_tc[static_cast<size_t>(u)], row_span);
+      filter_logits_for_verify(s.req->sp, row_span);
+    }
+
+    kps::keel::solospec::VerifyTreeParams vparams{};
+    vparams.greedy = (s.req->sp.temperature <= 0.0 || s.req->sp.min_p >= 1.0);
+    vparams.temperature = static_cast<float>(std::max(1e-4, s.req->sp.temperature));
+    vparams.use_gumbel_max = true;
+    vparams.rng_seed = s.rng();
+    vparams.eos_token_id = -1;
+    vparams.max_new_tokens = std::max<int32_t>(
+        1, s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens));
+
+    kps::keel::solospec::VerifyTreeResult vres{};
+    if (!kps::keel::solospec::verify_tree_host(
+            plan, flat_verify_logits_.data(), V, vparams, vres)) {
+      err = "verify_tree_host failed";
+      return false;
+    }
+
+    int32_t eog_idx = -1;
+    for (int32_t k = 0; k < vres.n_committed; ++k) {
+      if (kps::keel::is_eog(tok_, static_cast<uint64_t>(vres.committed_tokens[static_cast<size_t>(k)]))) {
+        eog_idx = k;
+        break;
+      }
+    }
+    const int32_t eff_accepted_drafts =
+        (eog_idx >= 0 && eog_idx < vres.accepted_draft_count) ? eog_idx : vres.accepted_draft_count;
+    const int32_t eff_path_len = eff_accepted_drafts + 1;
+    const int32_t last_node = vres.accepted_path[static_cast<size_t>(eff_path_len - 1)];
+
+    const int32_t D = engine_.arch().dim;
+    std::span<const float> last_h_span{};
+    if (static_cast<int32_t>(all_h.size()) >= N * D) {
+      last_h_span = std::span<const float>(
+          all_h.data() + static_cast<size_t>(last_node) * static_cast<size_t>(D),
+          static_cast<size_t>(D));
+    }
+    if (!engine_.commit_tree_path(
+            base_pos,
+            std::span<const int32_t>(vres.accepted_path.data(), static_cast<size_t>(eff_path_len)),
+            last_h_span,
+            err)) {
+      return false;
+    }
+    engine_.set_active_mtp_valid_start(std::max(0, engine_.active_pos() - 1));
+    engine_.set_active_mtp_pos(std::max(0, engine_.active_pos() - 1));
+
+    for (int32_t j = 0; j < eff_path_len; ++j) {
+      s.cached_tokens.push_back(plan.token_ids[static_cast<size_t>(vres.accepted_path[static_cast<size_t>(j)])]);
+    }
+
+    const int32_t proposed_cnt = N - 1;
+    s.req->draft_proposed += static_cast<uint64_t>(proposed_cnt);
+    s.req->draft_accepted += static_cast<uint64_t>(eff_accepted_drafts);
+    total_draft_proposed_.fetch_add(static_cast<uint64_t>(proposed_cnt), std::memory_order_relaxed);
+    total_draft_accepted_.fetch_add(static_cast<uint64_t>(eff_accepted_drafts), std::memory_order_relaxed);
+    if (used_reuse) {
+      s.req->reuse_proposed += static_cast<uint64_t>(proposed_cnt);
+      s.req->reuse_accepted += static_cast<uint64_t>(eff_accepted_drafts);
+      total_reuse_proposed_.fetch_add(static_cast<uint64_t>(proposed_cnt), std::memory_order_relaxed);
+      total_reuse_accepted_.fetch_add(static_cast<uint64_t>(eff_accepted_drafts), std::memory_order_relaxed);
+    }
+
+    const double verify_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t_v0)
+                                 .count();
+    if (used_solospec && use_b4) {
+      s.b4_costs.settle_split(N, eff_path_len, out_b4_draft_ms, std::max(0.001, verify_ms));
+    }
+    const double step_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t_step0)
+                               .count();
+    s.req->predicted_ms += step_ms;
+
+    const int32_t emit_limit = (eog_idx >= 0) ? (eog_idx + 1) : vres.n_committed;
+    for (int32_t k = 0; k < emit_limit; ++k) {
+      const int32_t tid = vres.committed_tokens[static_cast<size_t>(k)];
+      handle_emitted_token(sid, tid, done_out);
+      if (done_out) break;
+    }
+
+    if (!done_out && emit_limit > 0) {
+      const int32_t last_tok = vres.committed_tokens[static_cast<size_t>(emit_limit - 1)];
+      s.next_tok = last_tok;
+      const ToolChoiceNodeState next_tc = advance_tc_node_state(
+          s.req->sp.tool_choice, special_, s.tc_trie,
+          node_tc[static_cast<size_t>(last_node)], last_tok);
+      s.tc_state = next_tc.tc_state;
+      s.tc_trie_node = next_tc.tc_trie_node;
+      if (used_reuse) {
+        s.prompt_index.settle(
+            eff_accepted_drafts, proposed_cnt, static_cast<int32_t>(s.req->generated_tokens));
+      }
+      if (used_solospec) {
+        update_carry_state_from_verify(
+            s.carry_state, eff_block, engine_.solospec_config().carry_top_k,
+            vres.rejected_suffix_nodes, all_logits, V);
+      } else {
+        s.carry_state.clear();
+      }
+    } else if (used_reuse && s.req) {
+      s.prompt_index.settle(
+          eff_accepted_drafts, proposed_cnt, static_cast<int32_t>(s.req->generated_tokens));
+    } else {
+      s.carry_state.clear();
     }
     return true;
   }
@@ -1757,6 +2947,20 @@ class NanoScheduler {
 
       // 2. Admit queued requests into available slots
       {
+        int32_t active_now = 0;
+        int32_t prefill_now = 0;
+        for (const auto& s : slots_) {
+          if (s.phase == SlotPhase::Prefill) {
+            ++active_now;
+            ++prefill_now;
+          } else if (s.phase == SlotPhase::Decode) {
+            ++active_now;
+          }
+        }
+        if (active_now == 0) {
+          ema_batched_slot_tps_ = 0.0;
+          ema_batched_k_ = 0.0;
+        }
         std::unique_lock<std::mutex> lk(mu_);
         if (!any_live && queue_.empty() && !stop_) {
           refresh_snapshot();
@@ -1769,6 +2973,12 @@ class NanoScheduler {
             front->mark_done("stop");
             queue_.pop_front();
             continue;
+          }
+          if (opts_.min_slot_tps > 0.0 && prefill_now > 0) break;
+          if (!can_admit_active(active_now, static_cast<int32_t>(slots_.size()),
+                                opts_.max_active_decode, opts_.min_slot_tps,
+                                ema_batched_slot_tps_, ema_batched_k_)) {
+            break;
           }
           size_t lcp = 0;
           bool use_ckpt = false;
@@ -1801,6 +3011,9 @@ class NanoScheduler {
           s.total_requests++;
           s.req = std::move(req);
           s.req->cached_tokens = lcp;
+          s.req->speculative_active =
+              engine_.has_solospec_adapter() || opts_.ink_prompt_reuse ||
+              (engine_.has_mtp() && opts_.mtp_depth > 0);
           s.parser = std::make_unique<NanoStreamParser>(s.req->sp.stop, s.req->id);
           if (s.req->sp.seeded) s.rng.seed(s.req->sp.seed);
           else s.rng.seed(std::random_device{}());
@@ -1810,6 +3023,8 @@ class NanoScheduler {
           init_tool_choice_state(s);
           s.phase = SlotPhase::Prefill;
           s.last_active = std::chrono::steady_clock::now();
+          ++active_now;
+          ++prefill_now;
         }
       }
 
@@ -1837,6 +3052,9 @@ class NanoScheduler {
       if (!prefill_sids.empty()) {
         const int32_t sid = prefill_sids[0];
         auto& s = slots_[static_cast<size_t>(sid)];
+        if (is_req_cancelled(s.req)) {
+          finish_slot(sid, "stop");
+        } else {
         engine_.select_slot(sid);
         const size_t rem = s.req->prompt_tokens.size() - s.prefill_off;
         const size_t chunk = std::min<size_t>(rem, static_cast<size_t>(opts_.prefill_chunk));
@@ -1849,14 +3067,19 @@ class NanoScheduler {
           std::vector<float> logits;
           int32_t first_tok = 0;
           const bool want_warm_mtp = engine_.has_mtp() && opts_.mtp_depth > 0 && opts_.warm_mtp && !need_logits;
+          const auto t_pp0 = std::chrono::steady_clock::now();
           bool ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
           if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
             gerr.clear();
             ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
           }
+          const double pp_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_pp0)
+                                   .count();
           if (!ok) {
             fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
           } else {
+            s.req->prompt_ms += pp_ms;
             if (need_logits) first_tok = sample_with_tool_choice(s, logits);
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
             // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache!
@@ -1878,17 +3101,23 @@ class NanoScheduler {
         } else {
           enforce_memory_pressure(sid);
           std::vector<int32_t> dummy_am;
+          const auto t_pp0 = std::chrono::steady_clock::now();
           bool ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
           if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
             gerr.clear();
             ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
           }
+          const double pp_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_pp0)
+                                   .count();
           if (!ok) {
             fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
           } else {
+            s.req->prompt_ms += pp_ms;
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
             s.prefill_off += chunk;
           }
+        }
         }
         s.last_active = std::chrono::steady_clock::now();
       }
@@ -1896,72 +3125,125 @@ class NanoScheduler {
       // 5. Run ONE decode step across ALL active decode slots!
       if (!decode_sids.empty()) {
         std::string gerr;
-        if (decode_sids.size() == 1) {
+        if (should_use_single_slot_spec(static_cast<int32_t>(decode_sids.size()))) {
           const int32_t sid = decode_sids[0];
           auto& s = slots_[static_cast<size_t>(sid)];
           engine_.select_slot(sid);
-          if (engine_.slot_pos(sid) + 1 >= opts_.ctx) {
+          if (is_req_cancelled(s.req)) {
+            finish_slot(sid, "stop");
+          } else if (engine_.slot_pos(sid) + 1 >= opts_.ctx) {
             finish_slot(sid, "length");
-          } else if (s.req->sp.temperature <= 0.0 && !s.req->sp.needs_tool_enforcement() &&
-                     engine_.has_mtp() && opts_.mtp_depth > 0) {
-            std::vector<int32_t> emitted;
-            kps::keel::NemoChonkStepStats st{};
-            const int32_t feed_tok = s.next_tok;
-            if (!engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr)) {
-              if (is_oom_error(gerr) && try_evict_lru_cached(sid)) {
-                gerr.clear();
-              } else {
+          } else {
+            bool spec_done = false;
+            bool need_fallback_plain = true;
+            double b4_draft_ms = 0.0;
+            const bool allow_solospec = engine_.has_solospec_adapter() && (1 <= opts_.solospec_max_batch);
+            bool spec_ran = false;
+            if (opts_.ink_prompt_reuse || allow_solospec) {
+              spec_ran = try_speculative_tree_slot(
+                  sid, 1, opts_.ink_prompt_reuse, allow_solospec,
+                  spec_done, need_fallback_plain, b4_draft_ms, gerr);
+              if (!spec_ran && !need_fallback_plain) {
                 fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
               }
-            } else {
-              // Sync cached_tokens strictly to engine_.slot_pos(sid)
-              s.cached_tokens.push_back(feed_tok);
-              const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
-              for (size_t k = 0; k + 1 < emitted.size() && s.cached_tokens.size() < target_pos; ++k) {
-                s.cached_tokens.push_back(emitted[k]);
-              }
-              bool done_tok = false;
-              for (int32_t tid : emitted) {
-                handle_emitted_token(sid, tid, done_tok);
-                if (done_tok) break;
-              }
-              if (!done_tok && !emitted.empty()) s.next_tok = emitted.back();
-              // Rewind cached_tokens if we broke early? Wait: trunk already committed target_pos tokens!
+            }
+            if (spec_ran) {
               // Guard invariant: cached_tokens.size() == engine_.slot_pos(sid) strictly.
+              const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
               if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
                 engine_.reset_slot(sid);
                 s.cached_tokens.clear();
                 s.phase = SlotPhase::Idle;
               }
-            }
-          } else {
-            const int32_t feed_tok = s.next_tok;
-            const int32_t one[1] = {feed_tok};
-            const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
-            std::vector<int32_t> am;
-            std::vector<float> logits;
-            if (!engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, gerr)) {
-              if (is_oom_error(gerr) && try_evict_lru_cached(sid)) {
-                gerr.clear();
+            } else if (need_fallback_plain) {
+              const bool wait_b4_plain = should_wait_b4_plain_for_fallback(
+                  opts_.adaptive_b4, allow_solospec, s.b4_costs, b4_draft_ms);
+              if (!wait_b4_plain && s.req->sp.temperature <= 0.0 && !s.req->sp.needs_tool_enforcement() &&
+                  engine_.has_mtp() && opts_.mtp_depth > 0) {
+                std::vector<int32_t> emitted;
+                kps::keel::NemoChonkStepStats st{};
+                const int32_t feed_tok = s.next_tok;
+                const auto t_mtp0 = std::chrono::steady_clock::now();
+                bool ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
+                if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                  gerr.clear();
+                  ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
+                }
+                if (!ok) {
+                  fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+                } else {
+                  const double mtp_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - t_mtp0)
+                                            .count();
+                  s.req->predicted_ms += mtp_ms;
+                  s.req->draft_proposed += static_cast<uint64_t>(st.mtp_proposed);
+                  s.req->draft_accepted += static_cast<uint64_t>(st.mtp_accepted);
+                  total_draft_proposed_.fetch_add(static_cast<uint64_t>(st.mtp_proposed), std::memory_order_relaxed);
+                  total_draft_accepted_.fetch_add(static_cast<uint64_t>(st.mtp_accepted), std::memory_order_relaxed);
+                  s.cached_tokens.push_back(feed_tok);
+                  const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
+                  for (size_t k = 0; k + 1 < emitted.size() && s.cached_tokens.size() < target_pos; ++k) {
+                    s.cached_tokens.push_back(emitted[k]);
+                  }
+                  bool done_tok = false;
+                  for (int32_t tid : emitted) {
+                    handle_emitted_token(sid, tid, done_tok);
+                    if (done_tok) break;
+                  }
+                  if (!done_tok && !emitted.empty()) s.next_tok = emitted.back();
+                  if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
+                    engine_.reset_slot(sid);
+                    s.cached_tokens.clear();
+                    s.phase = SlotPhase::Idle;
+                  }
+                }
               } else {
-                fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+                const int32_t feed_tok = s.next_tok;
+                const int32_t one[1] = {feed_tok};
+                const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+                std::vector<int32_t> am;
+                std::vector<float> logits;
+                const auto t_pl0 = std::chrono::steady_clock::now();
+                bool ok = engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, gerr);
+                if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                  gerr.clear();
+                  ok = engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, gerr);
+                }
+                if (!ok) {
+                  fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+                } else {
+                  const double pl_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - t_pl0)
+                                           .count();
+                  s.req->predicted_ms += b4_draft_ms + pl_ms;
+                  if (wait_b4_plain) {
+                    s.b4_costs.settle_split(1, 1, b4_draft_ms, std::max(0.001, pl_ms));
+                  }
+                  s.carry_state.clear();
+                  s.cached_tokens.push_back(feed_tok);
+                  const int32_t tok_out = need_logits ? sample_with_tool_choice(s, logits) : am[0];
+                  bool done_tok = false;
+                  handle_emitted_token(sid, tok_out, done_tok);
+                  if (!done_tok) s.next_tok = tok_out;
+                }
               }
-            } else {
-              s.cached_tokens.push_back(feed_tok);
-              const int32_t tok_out = need_logits ? sample_with_tool_choice(s, logits) : am[0];
-              bool done_tok = false;
-              handle_emitted_token(sid, tok_out, done_tok);
-              if (!done_tok) s.next_tok = tok_out;
             }
           }
           s.last_active = std::chrono::steady_clock::now();
         } else {
-          // Batched multi-slot continuous decode: ALL model weights read ONCE for all B slots!
+          // Multi-slot continuous batching: NEVER serialize slots through single-slot SoloSpec
+          // when K > 1; batch all active decode slots together into ONE forward_decode_slots call!
           std::vector<int32_t> run_sids;
           std::vector<int32_t> run_toks;
+          run_sids.reserve(decode_sids.size());
+          run_toks.reserve(decode_sids.size());
           bool any_sampled = false;
           for (int32_t sid : decode_sids) {
             auto& s = slots_[static_cast<size_t>(sid)];
+            if (is_req_cancelled(s.req)) {
+              finish_slot(sid, "stop");
+              continue;
+            }
             if (engine_.slot_pos(sid) + 1 >= opts_.ctx) {
               finish_slot(sid, "length");
               continue;
@@ -1973,18 +3255,36 @@ class NanoScheduler {
           if (!run_sids.empty()) {
             std::vector<int32_t> am;
             std::vector<std::vector<float>> all_logits;
-            if (!engine_.forward_decode_slots(run_sids, run_toks, am,
-                                              any_sampled ? &all_logits : nullptr, gerr)) {
-              if (is_oom_error(gerr) && try_evict_lru_cached()) {
-                gerr.clear();
-              } else {
-                const int code = is_oom_error(gerr) ? 507 : 500;
-                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
-              }
+            const auto t_bat0 = std::chrono::steady_clock::now();
+            bool ok = engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                   any_sampled ? &all_logits : nullptr, gerr);
+            if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
+              gerr.clear();
+              ok = engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                any_sampled ? &all_logits : nullptr, gerr);
+            }
+            if (!ok) {
+              const int code = is_oom_error(gerr) ? 507 : 500;
+              for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
             } else {
+              const double bat_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t_bat0)
+                                        .count();
+              if (run_sids.size() >= 2 && bat_ms > 0.0) {
+                const double step_tps = 1000.0 / bat_ms;
+                if (ema_batched_slot_tps_ <= 0.0) {
+                  ema_batched_slot_tps_ = step_tps;
+                  ema_batched_k_ = static_cast<double>(run_sids.size());
+                } else {
+                  ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
+                  ema_batched_k_ = 0.3 * static_cast<double>(run_sids.size()) + 0.7 * ema_batched_k_;
+                }
+              }
+              const double per_slot_ms = bat_ms / static_cast<double>(run_sids.size());
               for (size_t i = 0; i < run_sids.size(); ++i) {
                 const int32_t sid = run_sids[i];
                 auto& s = slots_[static_cast<size_t>(sid)];
+                s.req->predicted_ms += per_slot_ms;
                 s.cached_tokens.push_back(run_toks[i]);
                 const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
                 const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
@@ -2014,8 +3314,15 @@ class NanoScheduler {
   bool stop_{false};
   std::thread worker_;
   std::atomic<uint64_t> next_req_id_{1};
+  std::atomic<uint64_t> total_draft_proposed_{0};
+  std::atomic<uint64_t> total_draft_accepted_{0};
+  std::atomic<uint64_t> total_reuse_proposed_{0};
+  std::atomic<uint64_t> total_reuse_accepted_{0};
   uint64_t partial_cache_hits_{0};
   uint64_t pressure_evictions_{0};
+  double ema_batched_slot_tps_{0.0};
+  double ema_batched_k_{0.0};
+  std::vector<float> flat_verify_logits_;
 
   mutable std::mutex stats_mu_;
   Snapshot snap_{};
@@ -2039,15 +3346,18 @@ void dump_top_logits(const std::vector<float>& logits, const kps::keel::Tokenize
 
 int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts) {
   std::string err;
-  std::cout << "\n=== Annul Catalyst-AQL NemoChonk Benchmark ===\n";
-  std::cout << "arch: dim=" << engine.arch().dim << " blocks=" << engine.arch().n_blocks
+  std::cout << "\n=== Annul NemoChonk Benchmark ===\n";
+  std::cout << "arch: backend=" << engine.backend_name()
+            << " kv_quant=" << engine.kv_quant_name()
+            << " dim=" << engine.arch().dim << " blocks=" << engine.arch().n_blocks
             << " mtp=" << engine.arch().n_mtp_blocks
             << " experts=" << engine.arch().n_experts << "x" << engine.arch().top_k
             << " latent=" << engine.arch().moe_latent_dim
+            << " solospec=" << (engine.has_solospec_adapter() ? "on" : "off")
             << " slots=" << engine.max_slots() << " ctx=" << opts.ctx << "\n\n";
 
-  // 1. Prefill benchmarks: pp128, pp512, pp2048
-  for (int32_t pp : {128, 512, 2048}) {
+  // 1. Prefill benchmarks: pp128, pp512, pp2048, pp5120, pp32k
+  for (int32_t pp : {128, 512, 2048, 5120, 32768}) {
     if (pp + 16 > opts.ctx) continue;
     engine.reset_slot(0);
     engine.select_slot(0);
@@ -2062,15 +3372,13 @@ int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts)
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
     const double tps = (ms > 0.0) ? (1000.0 * pp / ms) : 0.0;
-    std::cout << "  pp" << std::setw(4) << pp << " : " << std::fixed << std::setprecision(2)
-              << tps << " tok/s  (" << ms << " ms, next_tok=" << first_tok;
-    if (engine.elastic_kv_enabled()) {
-      std::cout << ", kv_res=" << (engine.elastic_kv_resident_bytes() / (1024.0 * 1024.0)) << " MiB";
-    }
-    std::cout << ")\n";
+    const std::string label = (pp == 32768) ? "pp32k" : ("pp" + std::to_string(pp));
+    std::cout << "  " << std::setw(6) << label << " : " << std::fixed << std::setprecision(2)
+              << tps << " tok/s  (" << ms << " ms, next_tok=" << first_tok
+              << ", kv_res=" << (engine.total_kv_resident_bytes() / (1024.0 * 1024.0)) << " MiB)\n";
   }
 
-  // 2. Single-slot decode benchmarks: tg64/128 at mtp_depth = 0..3
+  // 2. Single-slot decode benchmarks: tg128 at mtp_depth = 0..3
   const int32_t n_gen = std::min(128, std::max(16, opts.max_tokens));
   std::vector<int32_t> seed_prompt = {1, 2, 3, 4, 5, 6, 7, 8};
   std::vector<int32_t> depths = engine.has_mtp() ? std::vector<int32_t>{0, 1, 2, 3} : std::vector<int32_t>{0};
@@ -2101,6 +3409,7 @@ int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts)
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
     const double tps = (ms > 0.0) ? (1000.0 * emitted_total / ms) : 0.0;
+    const double kv_mib = engine.total_kv_resident_bytes() / (1024.0 * 1024.0);
     std::cout << "  tg" << std::setw(3) << emitted_total << " (mtp=" << d << ") : "
               << std::fixed << std::setprecision(2) << tps << " tok/s  ("
               << ms << " ms, " << steps << " steps";
@@ -2108,7 +3417,137 @@ int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts)
       std::cout << ", acc=" << accepted_total << "/" << proposed_total << " "
                 << (100.0 * accepted_total / proposed_total) << "%";
     }
-    std::cout << ")\n";
+    std::cout << ", kv=" << kv_mib << " MiB)\n";
+  }
+
+  // 2b. Single-slot SoloSpec decode benchmark (if adapter loaded)
+  if (engine.has_solospec_adapter()) {
+    engine.reset_slot(0);
+    engine.select_slot(0);
+    int32_t cur_tok = 0;
+    if (!engine.prefill(seed_prompt, cur_tok, nullptr, /*warm_mtp=*/false, err)) {
+      std::cerr << "solospec prefill seed failed: " << err << "\n";
+      return 1;
+    }
+    const int32_t B_ss = std::clamp(
+        opts.solospec_block > 0 ? opts.solospec_block : engine.solospec_config().block_size, 2, 16);
+    const int32_t N_ss = std::clamp(
+        opts.solospec_verify > 0 ? opts.solospec_verify : engine.solospec_config().verify_nodes,
+        2, std::min(B_ss, kps::keel::solospec::kMaxTreeNodes));
+    const bool tree_ss = (opts.solospec_tree_override >= 0)
+                             ? (opts.solospec_tree_override != 0)
+                             : (engine.has_solospec_litetree() || N_ss <= 8);
+    kps::keel::solospec::SoloSpecCarryState carry{};
+    kps::keel::decode_opt::SoloSpecTreeScratch tscratch{};
+    int32_t emitted_total = 0, proposed_total = 0, accepted_total = 0, steps = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (emitted_total < n_gen) {
+      const int32_t base_pos = engine.slot_pos(0);
+      if (base_pos + B_ss >= opts.ctx) break;
+      std::vector<float> input_embeds;
+      if (!build_solospec_input_embeds(
+              engine, B_ss, cur_tok, engine.solospec_config().mask_token_id, carry, input_embeds, err)) {
+        std::cerr << "solospec bench embed failed: " << err << "\n";
+        return 1;
+      }
+      std::vector<float> block_logits, draft_h;
+      const bool need_h = tree_ss && engine.has_solospec_litetree();
+      if (!engine.forward_solospec_draft(
+              input_embeds, {}, base_pos, block_logits, need_h ? &draft_h : nullptr, err)) {
+        std::cout << "  tg (solospec) skipped: " << err << "\n";
+        break;
+      }
+      const int32_t V = engine.arch().vocab_size;
+      kps::keel::solospec::VellumTreePlan plan{};
+      if (tree_ss) {
+        std::vector<kps::keel::solospec::DraftDepthCandidates> dcands;
+        extract_draft_candidates_from_logits(block_logits, B_ss, V, 6, dcands);
+        const auto emb_lk = need_h ? engine.make_embed_lookup() : kps::keel::solospec::TokenEmbedLookup{};
+        if (!kps::keel::decode_opt::build_verify_tree_fast(
+                cur_tok, base_pos, N_ss, dcands, plan, tscratch,
+                engine.solospec_litetree(), nullptr, V,
+                need_h ? draft_h.data() : nullptr, engine.arch().dim, {}, emb_lk, nullptr)) {
+          std::cerr << "solospec bench build_verify_tree_fast failed\n";
+          return 1;
+        }
+      } else {
+        plan.base_pos = base_pos;
+        plan.n_nodes = N_ss;
+        plan.token_ids[0] = cur_tok;
+        plan.parent_idx[0] = -1;
+        for (int32_t r = 1; r < N_ss; ++r) {
+          const float* row = block_logits.data() + static_cast<size_t>(r - 1) * static_cast<size_t>(V);
+          int32_t best = 0;
+          for (int32_t v = 1; v < V; ++v) if (row[v] > row[best]) best = v;
+          plan.token_ids[static_cast<size_t>(r)] = best;
+          plan.parent_idx[static_cast<size_t>(r)] = r - 1;
+        }
+        if (!plan.rebuild_metadata() || !plan.validate()) {
+          std::cerr << "solospec bench chain plan invalid\n";
+          return 1;
+        }
+      }
+      std::vector<int32_t> ttoks(static_cast<size_t>(plan.n_nodes));
+      std::vector<int32_t> pidx(static_cast<size_t>(plan.n_nodes));
+      std::vector<uint32_t> amask(static_cast<size_t>(plan.n_nodes));
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        ttoks[static_cast<size_t>(u)] = plan.token_ids[static_cast<size_t>(u)];
+        pidx[static_cast<size_t>(u)] = plan.parent_idx[static_cast<size_t>(u)];
+        amask[static_cast<size_t>(u)] = plan.ancestry_mask[static_cast<size_t>(u)];
+      }
+      std::vector<int32_t> tam;
+      std::vector<std::vector<float>> all_logits;
+      std::vector<float> all_h;
+      if (!engine.forward_trunk_tree(ttoks, pidx, amask, tam, all_logits, &all_h, err)) {
+        std::cout << "  tg (solospec) verify skipped: " << err << "\n";
+        break;
+      }
+      std::vector<float> flat(static_cast<size_t>(plan.n_nodes) * static_cast<size_t>(V));
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        std::memcpy(flat.data() + static_cast<size_t>(u) * static_cast<size_t>(V),
+                    all_logits[static_cast<size_t>(u)].data(), static_cast<size_t>(V) * sizeof(float));
+      }
+      kps::keel::solospec::VerifyTreeParams vp{};
+      vp.greedy = true;
+      kps::keel::solospec::VerifyTreeResult vr{};
+      if (!kps::keel::solospec::verify_tree_host(plan, flat.data(), V, vp, vr) || vr.n_committed <= 0) {
+        std::cerr << "solospec bench verify_tree_host failed\n";
+        return 1;
+      }
+      const int32_t D = engine.arch().dim;
+      const int32_t lnode = vr.accepted_path[static_cast<size_t>(vr.accepted_path_len - 1)];
+      std::span<const float> lh(
+          all_h.data() + static_cast<size_t>(lnode) * static_cast<size_t>(D), static_cast<size_t>(D));
+      if (!engine.commit_tree_path(
+              base_pos, std::span<const int32_t>(vr.accepted_path.data(), static_cast<size_t>(vr.accepted_path_len)),
+              lh, err)) {
+        std::cerr << "solospec bench commit_tree_path failed: " << err << "\n";
+        return 1;
+      }
+      engine.set_active_mtp_valid_start(std::max(0, engine.active_pos() - 1));
+      engine.set_active_mtp_pos(std::max(0, engine.active_pos() - 1));
+      update_carry_state_from_verify(
+          carry, B_ss, engine.solospec_config().carry_top_k, vr.rejected_suffix_nodes, all_logits, V);
+      emitted_total += vr.n_committed;
+      proposed_total += (plan.n_nodes - 1);
+      accepted_total += vr.accepted_draft_count;
+      cur_tok = vr.committed_tokens[static_cast<size_t>(vr.n_committed - 1)];
+      steps++;
+    }
+    if (steps > 0) {
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+      const double tps = (ms > 0.0) ? (1000.0 * emitted_total / ms) : 0.0;
+      const double kv_mib = engine.total_kv_resident_bytes() / (1024.0 * 1024.0);
+      std::cout << "  tg" << std::setw(3) << emitted_total << " (solospec B=" << B_ss << ",N=" << N_ss << ") : "
+                << std::fixed << std::setprecision(2) << tps << " tok/s  ("
+                << ms << " ms, " << steps << " steps";
+      if (proposed_total > 0) {
+        std::cout << ", acc=" << accepted_total << "/" << proposed_total << " "
+                  << (100.0 * accepted_total / proposed_total) << "%";
+      }
+      std::cout << ", kv=" << kv_mib << " MiB)\n";
+    }
   }
 
   // 3. Multi-slot batched decode benchmarks: B = 2, 4, 8, 16 (up to engine.max_slots())
@@ -2156,6 +3595,477 @@ int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts)
   return 0;
 }
 
+int run_self_test() {
+  namespace jw = kps::serve::native_json_wire;
+  auto check = [](bool cond, const char* msg) {
+    if (!cond) {
+      std::cerr << "[self-test FAIL] " << msg << "\n";
+      return false;
+    }
+    return true;
+  };
+
+  // 1. CLI & --kv-quant parsing tests
+  {
+    CliOptions o{};
+    std::string e;
+    const char* argv_def[] = {"annul_nemochonk_serve", "--model", "m.gguf"};
+    if (!check(parse_cli(3, const_cast<char**>(argv_def), o, e), "default cli parse")) return 1;
+    if (!check(o.kv_quant == kps::keel::tq_kv::VellumKvQuantMode::TQ4, "default kv_quant == TQ4")) return 1;
+
+    const char* tq_cases[] = {"tq4", "TQ4", "turboquant4", "TurboQuant4"};
+    for (const char* v : tq_cases) {
+      kps::keel::tq_kv::VellumKvQuantMode m{};
+      if (!check(parse_kv_quant(v, m) && m == kps::keel::tq_kv::VellumKvQuantMode::TQ4,
+                 "parse_kv_quant tq4 variant")) return 1;
+    }
+    const char* fp_cases[] = {"fp16", "FP16", "f16", "F16"};
+    for (const char* v : fp_cases) {
+      kps::keel::tq_kv::VellumKvQuantMode m{};
+      if (!check(parse_kv_quant(v, m) && m == kps::keel::tq_kv::VellumKvQuantMode::FP16,
+                 "parse_kv_quant fp16 variant")) return 1;
+    }
+    kps::keel::tq_kv::VellumKvQuantMode bad_m{};
+    if (!check(!parse_kv_quant("invalid", bad_m), "invalid kv_quant rejected")) return 1;
+
+    CliOptions o_bad{};
+    std::string e_bad;
+    const char* argv_bad[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--kv-quant", "bogus"};
+    if (!check(!parse_cli(5, const_cast<char**>(argv_bad), o_bad, e_bad) && !e_bad.empty(),
+               "cli --kv-quant bogus fails")) return 1;
+
+    CliOptions o_ss{};
+    std::string e_ss;
+    const char* argv_ss[] = {
+        "annul_nemochonk_serve", "--model", "m.gguf", "--kv-quant", "FP16",
+        "--solospec-adapter", "/tmp/ad", "--solospec-litetree", "/tmp/lt.safetensors",
+        "--solospec-block", "12", "--solospec-verify", "8", "--solospec-max-batch", "16",
+        "--solospec-tree", "--ink-prompt-reuse", "--solospec-adaptive-b4"};
+    if (!check(parse_cli(18, const_cast<char**>(argv_ss), o_ss, e_ss), "solospec flags parse")) return 1;
+    if (!check(o_ss.kv_quant == kps::keel::tq_kv::VellumKvQuantMode::FP16 &&
+               o_ss.solospec_adapter_path == "/tmp/ad" &&
+               o_ss.solospec_litetree_path == "/tmp/lt.safetensors" &&
+               o_ss.solospec_block == 12 && o_ss.solospec_verify == 8 &&
+               o_ss.solospec_max_batch == 16 && o_ss.solospec_tree_override == 1 &&
+               o_ss.ink_prompt_reuse && o_ss.adaptive_b4,
+               "solospec parsed field values")) return 1;
+
+    if (!check(o.min_slot_tps == 10.0 && o.max_active_decode == 0,
+               "default min_slot_tps == 10.0 and max_active_decode == 0")) return 1;
+    CliOptions o_cap{};
+    std::string e_cap;
+    const char* argv_cap[] = {
+        "annul_nemochonk_serve", "--model", "m.gguf",
+        "--min-slot-tps", "12.5", "--max-active-decode", "16"};
+    if (!check(parse_cli(7, const_cast<char**>(argv_cap), o_cap, e_cap) &&
+               o_cap.min_slot_tps == 12.5 && o_cap.max_active_decode == 16,
+               "--min-slot-tps and --max-active-decode parse")) return 1;
+    CliOptions o_bad_tps{};
+    const char* argv_bad_tps[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--min-slot-tps", "-1.0"};
+    if (!check(!parse_cli(5, const_cast<char**>(argv_bad_tps), o_bad_tps, e_cap),
+               "negative --min-slot-tps rejected")) return 1;
+  }
+
+  // 2. Bus #66777 accounting invariants: single-turn & multi-turn long [THINK] + hit_stop/max_tokens + split subword
+  {
+    constexpr int32_t kTokThinkOpen = 10;
+    constexpr int32_t kTokThinkClose = 11;
+    constexpr int32_t kTokWord = 20;
+    constexpr int32_t kTokAns = 21;
+    constexpr int32_t kTokEog = 2;
+    constexpr int32_t kTokBracketL = 30;
+    constexpr int32_t kTokThinkWord = 31;
+    constexpr int32_t kTokBracketR = 32;
+
+    auto piece_of = [&](int32_t tid) -> std::string {
+      switch (tid) {
+        case kTokThinkOpen: return "[THINK]";
+        case kTokThinkClose: return "[/THINK]";
+        case kTokWord: return "step ";
+        case kTokAns: return "ok";
+        case kTokBracketL: return "[";
+        case kTokThinkWord: return "THINK";
+        case kTokBracketR: return "]";
+        default: return "x";
+      }
+    };
+
+    auto run_ledger_sim = [&](size_t prompt_len,
+                              size_t cached_len,
+                              const std::vector<int32_t>& emitted,
+                              const std::vector<std::string>& stops,
+                              int32_t max_tokens,
+                              size_t& out_comp,
+                              size_t& out_reas,
+                              std::string& out_fr,
+                              std::string& out_usage,
+                              std::string& out_timings,
+                              std::string& out_sse_final) {
+      NanoStreamParser parser(stops, "req-sim");
+      bool in_think = false;
+      size_t gen_toks = 0;
+      size_t reas_toks = 0;
+      std::string fr = "stop";
+      for (int32_t tid : emitted) {
+        if (tid == kTokEog) {
+          fr = "stop";
+          break;
+        }
+        ++gen_toks;
+        const bool was = in_think;
+        const ParseDelta pd = parser.feed(piece_of(tid));
+        classify_reasoning_token(tid, kTokThinkOpen, kTokThinkClose, was, parser.is_in_think(), in_think, reas_toks);
+        if (pd.hit_stop) {
+          fr = "stop";
+          break;
+        }
+        if (static_cast<int32_t>(gen_toks) >= max_tokens) {
+          fr = "length";
+          break;
+        }
+      }
+      (void)parser.finish();
+      out_comp = gen_toks;
+      out_reas = reas_toks;
+      out_fr = fr;
+      out_usage = build_usage_json(prompt_len, cached_len, gen_toks, reas_toks);
+      out_timings = build_timings_json(prompt_len, cached_len, gen_toks, 12.5, 48.25, true, 16, 12, 4, 4);
+      out_sse_final = build_sse_chunk("req-sim", 123456, "mistral5-nano", "{}", fr.c_str(), &out_usage, &out_timings);
+    };
+
+    // Case 2a: Single-turn long [THINK] (1200 reasoning tokens + 40 answer tokens + EOG)
+    std::vector<int32_t> turn1_emitted;
+    turn1_emitted.push_back(kTokThinkOpen);
+    for (int i = 0; i < 1200; ++i) turn1_emitted.push_back(kTokWord);
+    turn1_emitted.push_back(kTokThinkClose);
+    for (int i = 0; i < 40; ++i) turn1_emitted.push_back(kTokAns);
+    turn1_emitted.push_back(kTokEog);
+
+    size_t c1 = 0, r1 = 0;
+    std::string fr1, u1, t1, sse1;
+    run_ledger_sim(117, 0, turn1_emitted, {}, 8192, c1, r1, fr1, u1, t1, sse1);
+    if (!check(c1 == 1242 && r1 == 1202 && r1 <= c1, "single-turn long [THINK] counts")) return 1;
+    auto u1o = jw::object(u1);
+    auto u1_det = jw::object(u1o.at("completion_tokens_details"));
+    auto t1o = jw::object(t1);
+    if (!check(jw::unsigned_integer(u1o.at("prompt_tokens"), "prompt_tokens") == 117 &&
+               jw::unsigned_integer(u1o.at("completion_tokens"), "completion_tokens") == 1242 &&
+               jw::unsigned_integer(u1_det.at("reasoning_tokens"), "reasoning_tokens") == 1202 &&
+               jw::unsigned_integer(t1o.at("prompt_n"), "prompt_n") == 117 &&
+               jw::unsigned_integer(t1o.at("cache_n"), "cache_n") == 0 &&
+               jw::unsigned_integer(t1o.at("predicted_n"), "predicted_n") == 1242,
+               "single-turn usage + timings JSON fields")) return 1;
+    if (!check(sse1.find("\"completion_tokens_details\":{\"reasoning_tokens\":1202}") != std::string::npos &&
+               sse1.find("\"timings\":{\"prompt_n\":117,\"cache_n\":0,\"predicted_n\":1242") != std::string::npos,
+               "SSE include_usage chunk contains reasoning_tokens and timings")) return 1;
+
+    // Case 2b: Multi-turn render_mistral5_request & isolated Turn 2 ledger
+    std::string r_echo, r_strip, r_err;
+    SamplingParams sp_echo{}, sp_strip{};
+    const std::string body_echo =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+        "{\"role\":\"assistant\",\"reasoning_content\":\"long think\",\"content\":\"answer\"},"
+        "{\"role\":\"user\",\"content\":\"next\"}],\"max_completion_tokens\":64}";
+    const std::string body_strip =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+        "{\"role\":\"assistant\",\"content\":\"answer\"},"
+        "{\"role\":\"user\",\"content\":\"next\"}],\"max_tokens\":64}";
+    if (!check(render_mistral5_request(body_echo, 8192, r_echo, sp_echo, r_err), "render echoed")) return 1;
+    if (!check(render_mistral5_request(body_strip, 8192, r_strip, sp_strip, r_err), "render stripped")) return 1;
+    if (!check(sp_echo.max_tokens == 64 && sp_strip.max_tokens == 64, "max_completion_tokens == max_tokens")) return 1;
+    if (!check(r_echo.find("[THINK]long think[/THINK]") != std::string::npos &&
+               r_strip.find("[THINK]") == std::string::npos,
+               "chat_template renders echoed reasoning_content and omits stripped")) return 1;
+
+    // Turn 2 generates 28 tokens (10 think + 18 answer), cached_tokens = 1862, prompt_tokens = 2014
+    std::vector<int32_t> turn2_emitted = {kTokThinkOpen};
+    for (int i = 0; i < 8; ++i) turn2_emitted.push_back(kTokWord);
+    turn2_emitted.push_back(kTokThinkClose);
+    for (int i = 0; i < 18; ++i) turn2_emitted.push_back(kTokAns);
+    turn2_emitted.push_back(kTokEog);
+    size_t c2 = 0, r2 = 0;
+    std::string fr2, u2, t2, sse2;
+    run_ledger_sim(2014, 1862, turn2_emitted, {}, 8192, c2, r2, fr2, u2, t2, sse2);
+    auto u2o = jw::object(u2);
+    auto t2o = jw::object(t2);
+    if (!check(c2 == 28 && r2 == 10 &&
+               jw::unsigned_integer(u2o.at("prompt_tokens"), "prompt_tokens") == 2014 &&
+               jw::unsigned_integer(t2o.at("prompt_n"), "prompt_n") +
+                   jw::unsigned_integer(t2o.at("cache_n"), "cache_n") == 2014 &&
+               jw::unsigned_integer(t2o.at("predicted_n"), "predicted_n") == 28,
+               "multi-turn prompt_n + cache_n == prompt_tokens and Turn 2 completion isolated")) return 1;
+
+    // Case 2c: hit_stop mid-[THINK] & max_tokens mid-[THINK] & split subword [THINK]
+    std::vector<int32_t> mid_stop_emitted = {kTokBracketL, kTokThinkWord, kTokBracketR, kTokWord, kTokWord, kTokWord, kTokAns};
+    size_t c3 = 0, r3 = 0;
+    std::string fr3, u3, t3, sse3;
+    run_ledger_sim(50, 0, mid_stop_emitted, {"step step"}, 8192, c3, r3, fr3, u3, t3, sse3);
+    if (!check(fr3 == "stop" && c3 == 5 && r3 == 3, "split subword [THINK] + hit_stop mid-think")) return 1;
+
+    size_t c4 = 0, r4 = 0;
+    std::string fr4, u4, t4, sse4;
+    run_ledger_sim(50, 0, turn1_emitted, {}, 25, c4, r4, fr4, u4, t4, sse4);
+    if (!check(fr4 == "length" && c4 == 25 && r4 == 25 && r4 <= c4, "max_tokens mid-think")) return 1;
+
+    // Case 2d: Stray [/THINK] outside [THINK] goes to content and does NOT increment reasoning_tokens
+    {
+      std::vector<int32_t> stray_emitted = {kTokAns, kTokThinkClose, kTokAns, kTokEog};
+      size_t c5 = 0, r5 = 0;
+      std::string fr5, u5, t5, sse5;
+      run_ledger_sim(20, 0, stray_emitted, {}, 8192, c5, r5, fr5, u5, t5, sse5);
+      if (!check(fr5 == "stop" && c5 == 3 && r5 == 0,
+                 "stray [/THINK] outside [THINK] not counted as reasoning")) return 1;
+    }
+
+    // Case 2e: prefix:true assistant turn ending in unclosed [THINK] sets starts_in_think and parser state
+    {
+      SamplingParams sp_open{}, sp_closed{}, sp_noprefix{};
+      std::string p_open, p_closed, p_noprefix, p_err;
+      const std::string body_open_blk =
+          "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+          "{\"role\":\"assistant\",\"prefix\":true,"
+          "\"content\":[{\"type\":\"thinking\",\"thinking\":\"partial\",\"closed\":false}]}]}";
+      const std::string body_open_str =
+          "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+          "{\"role\":\"assistant\",\"prefix\":true,\"content\":\"[THINK]partial\"}]}";
+      const std::string body_closed =
+          "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+          "{\"role\":\"assistant\",\"prefix\":true,\"content\":\"[THINK]done[/THINK]ans\"}]}";
+      const std::string body_noprefix =
+          "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+          "{\"role\":\"assistant\",\"content\":\"[THINK]partial\"}]}";
+      if (!check(render_mistral5_request(body_open_blk, 8192, p_open, sp_open, p_err) &&
+                 sp_open.starts_in_think,
+                 "prefix:true unclosed thinking part -> starts_in_think")) return 1;
+      sp_open = {};
+      if (!check(render_mistral5_request(body_open_str, 8192, p_open, sp_open, p_err) &&
+                 sp_open.starts_in_think,
+                 "prefix:true unclosed [THINK] string -> starts_in_think")) return 1;
+      if (!check(render_mistral5_request(body_closed, 8192, p_closed, sp_closed, p_err) &&
+                 !sp_closed.starts_in_think,
+                 "prefix:true closed [/THINK] -> !starts_in_think")) return 1;
+      if (!check(render_mistral5_request(body_noprefix, 8192, p_noprefix, sp_noprefix, p_err) &&
+                 !sp_noprefix.starts_in_think,
+                 "non-prefix -> !starts_in_think")) return 1;
+
+      NanoStreamParser p_init({}, "req-pref");
+      p_init.set_initial_in_think(true);
+      bool in_t = true;
+      size_t reas_pref = 0;
+      const std::vector<int32_t> cont = {kTokWord, kTokWord, kTokThinkClose, kTokAns};
+      std::string got_reas, got_cont;
+      for (int32_t tid : cont) {
+        const bool was = in_t;
+        const ParseDelta d = p_init.feed(piece_of(tid));
+        got_reas += d.reasoning;
+        got_cont += d.content;
+        classify_reasoning_token(tid, kTokThinkOpen, kTokThinkClose, was, p_init.is_in_think(), in_t, reas_pref);
+      }
+      const ParseDelta tail = p_init.finish();
+      got_reas += tail.reasoning;
+      got_cont += tail.content;
+      if (!check(reas_pref == 3 && !in_t && got_reas == "step step " && got_cont == "ok",
+                 "prefix:true initial InThink ledger + parser routing")) return 1;
+    }
+  }
+
+  // 3. InkwellPromptIndex + ToolChoiceNodeState + ToolNameTrie + filter_logits_for_verify + verify_tree_host + B4VerifyCosts
+  {
+    InkwellPromptIndex idx;
+    std::vector<int32_t> prompt = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+    idx.reset(prompt);
+    std::vector<int32_t> hist = prompt;
+    hist.push_back(99);
+    hist.push_back(10);
+    hist.push_back(11);
+    hist.push_back(12);
+    hist.push_back(13);
+    hist.push_back(14);
+    hist.push_back(15);
+    kps::keel::solospec::VellumTreePlan plan{};
+    const int n_cold = idx.propose(prompt, hist, 10, 16, plan);
+    if (!check(n_cold == 3 && plan.n_nodes == 4 && plan.token_ids[1] == 16, "InkwellPromptIndex 6-gram cold propose")) return 1;
+    idx.settle(n_cold, n_cold, 7);
+    hist.push_back(16);
+    hist.push_back(17);
+    const int n_strong = idx.propose(prompt, hist, 10, 16, plan);
+    if (!check(n_strong == 5 && plan.n_nodes == 6 && plan.token_ids[1] == 18, "InkwellPromptIndex 8-gram cursor/strong propose")) return 1;
+    idx.settle(n_strong, n_strong, 9);
+
+    kps::serve::ToolNameTrie trie;
+    const int32_t tok_get = 4, tok_weather = 5, tok_args = 6, tok_tc = 7, tok_to = 8, tok_tc_end = 9;
+    std::vector<int32_t> seq = {tok_get, tok_weather, tok_args};
+    trie.add_sequence(seq, 0);
+    NanoSpecialTokens sp_toks{tok_to, tok_tc_end, tok_tc, tok_args};
+    ToolChoiceNodeState st0{TcState::InToolName, 0, true};
+    ToolChoiceNodeState st1 = advance_tc_node_state(ToolChoiceMode::Required, sp_toks, trie, st0, tok_get);
+    if (!check(st1.tc_state == TcState::InToolName && st1.tc_trie_node > 0, "ToolChoiceNodeState clone step 1")) return 1;
+
+    constexpr int32_t V = 16;
+    kps::keel::solospec::VellumTreePlan tplan{};
+    tplan.base_pos = 10;
+    tplan.n_nodes = 3;
+    tplan.token_ids[0] = tok_tc;
+    tplan.parent_idx[0] = -1;
+    tplan.token_ids[1] = tok_get;
+    tplan.parent_idx[1] = 0;
+    tplan.token_ids[2] = tok_weather;
+    tplan.parent_idx[2] = 1;
+    if (!check(tplan.rebuild_metadata() && tplan.validate(), "tplan valid")) return 1;
+
+    std::vector<float> vlogits(static_cast<size_t>(3 * V), -10.0f);
+    // Node 0 prefers unrelated token 1, but ToolNameTrie masks everything except tok_get!
+    vlogits[0 * V + 1] = 10.0f;
+    vlogits[0 * V + tok_get] = 2.0f;
+    // Node 1 prefers tok_weather
+    vlogits[1 * V + tok_weather] = 5.0f;
+    // Node 2 prefers tok_args
+    vlogits[2 * V + tok_args] = 5.0f;
+
+    ToolChoiceNodeState ntc[3];
+    ntc[0] = st0;
+    ntc[1] = advance_tc_node_state(ToolChoiceMode::Required, sp_toks, trie, ntc[0], tplan.token_ids[1]);
+    ntc[2] = advance_tc_node_state(ToolChoiceMode::Required, sp_toks, trie, ntc[1], tplan.token_ids[2]);
+    SamplingParams sp_samp{};
+    sp_samp.temperature = 0.8;
+    sp_samp.min_p = 0.1;
+    sp_samp.top_k = 4;
+    sp_samp.top_p = 0.9;
+    sp_samp.tool_choice = ToolChoiceMode::Required;
+    for (int u = 0; u < 3; ++u) {
+      std::span<float> rspan(vlogits.data() + u * V, V);
+      apply_tc_mask_to_logits(ToolChoiceMode::Required, sp_toks, trie, {}, ntc[u], rspan);
+      filter_logits_for_verify(sp_samp, rspan);
+    }
+    kps::keel::solospec::VerifyTreeParams vp{};
+    vp.greedy = false;
+    vp.temperature = 0.8f;
+    vp.rng_seed = 42;
+    kps::keel::solospec::VerifyTreeResult vr{};
+    if (!check(kps::keel::solospec::verify_tree_host(tplan, vlogits.data(), V, vp, vr), "verify_tree_host")) return 1;
+    if (!check(vr.n_committed == 3 &&
+               vr.committed_tokens[0] == tok_get &&
+               vr.committed_tokens[1] == tok_weather &&
+               vr.committed_tokens[2] == tok_args,
+               "ToolNameTrie + min_p/top_p/top_k + verify_tree_host exact path")) return 1;
+
+    kps::keel::solospec::B4VerifyCosts b4{};
+    if (!check(!b4.permit(), "B4 initially unpermitted before 2 plain observations")) return 1;
+    if (!check(should_wait_b4_plain_for_fallback(true, true, b4, 0.0),
+               "B4 calibrating forces plain 1-token fallback over MTP")) return 1;
+    b4.settle_split(1, 1, 0.0, 20.0);
+    b4.settle_split(1, 1, 0.0, 18.0);
+    if (!check(b4.permit(), "B4 permitted after 2 plain observations")) return 1;
+
+    // Weak SoloSpec draft skip (N <= 1, b4_draft_ms > 0) must wait for plain 1-token decode and charge
+    // b4_draft_ms via settle_split(1, 1, b4_draft_ms, plain_ms) until SoloSpec retires.
+    for (int step = 0; step < 64 && !b4.retired; ++step) {
+      const double weak_draft_ms = 12.0;
+      if (!check(should_wait_b4_plain_for_fallback(true, true, b4, weak_draft_ms),
+                 "B4 weak draft skip forces plain 1-token settle even if mtp_depth > 0")) return 1;
+      b4.settle_split(1, 1, weak_draft_ms, 19.0);
+    }
+    if (!check(b4.retired && !b4.permit(), "B4 retires unproductive SoloSpec drafts via weak-draft settle_split")) return 1;
+    if (!check(!should_wait_b4_plain_for_fallback(true, true, b4, 0.0),
+               "Retired B4 with 0 draft cost allows native blk.40 MTP (if mtp_depth>0) or plain fallback")) return 1;
+
+    // Temperature 1/T scaling on dcands when preserve_draft_mass == false
+    std::vector<kps::keel::solospec::DraftDepthCandidates> dc(1);
+    dc[0].token_ids = {1, 2};
+    dc[0].log_probs = {-0.5f, -1.5f};
+    scale_draft_candidates_temperature(dc, 0.5, /*preserve_draft_mass=*/false);
+    // diff was 1.0, at T=0.5 scaled diff is 2.0 => p0 = 1 / (1 + e^-2)
+    const double expect_lp0 = -std::log(1.0 + std::exp(-2.0));
+    if (!check(std::abs(static_cast<double>(dc[0].log_probs[0]) - expect_lp0) < 1e-4,
+               "scale_draft_candidates_temperature applies 1/T renormalization")) return 1;
+  }
+
+  // 4. #67230 Red-Team Regressions: Multi-slot continuous batching, TC bypass, bounded filter_logits, cancel
+  {
+    if (!check(should_use_single_slot_spec(1) && !should_use_single_slot_spec(2) &&
+               !should_use_single_slot_spec(4),
+               "should_use_single_slot_spec enables tree only for K==1")) return 1;
+
+    if (!check(should_bypass_spec_for_tc(TcState::AwaitStart) &&
+               should_bypass_spec_for_tc(TcState::ForceToolCalls) &&
+               should_bypass_spec_for_tc(TcState::InToolName) &&
+               !should_bypass_spec_for_tc(TcState::Unconstrained) &&
+               !should_bypass_spec_for_tc(TcState::AutoWatch) &&
+               !should_bypass_spec_for_tc(TcState::InThink) &&
+               !should_bypass_spec_for_tc(TcState::InThinkAuto) &&
+               !should_bypass_spec_for_tc(TcState::InToolArgs),
+               "should_bypass_spec_for_tc bypasses grammar/trie-forced tokens")) return 1;
+
+    // filter_logits_for_verify with min_p == 0 && top_p < 1.0 floors deep tail at max_l - 24*T
+    {
+      SamplingParams sp_f{};
+      sp_f.temperature = 0.5;
+      sp_f.min_p = 0.0;
+      sp_f.top_p = 0.9;
+      sp_f.top_k = 0;
+      std::vector<float> fl(1024, -100.0f);
+      fl[0] = 10.0f;
+      fl[1] = 8.0f;
+      fl[2] = -3.0f;  // < max_l - 24*0.5 = -2.0 -> masked to -inf by floor!
+      filter_logits_for_verify(sp_f, fl);
+      if (!check(std::isfinite(fl[0]) && std::isinf(fl[2]) && fl[2] < 0.0f &&
+                 std::isinf(fl[500]) && fl[500] < 0.0f,
+                 "filter_logits_for_verify bounds min_p=0 top_p<1 tail cleanly")) return 1;
+    }
+
+    // Streaming cancellation via NanoSseStream + transport_cancelled
+    {
+      auto r_sse = std::make_shared<NanoRequest>();
+      std::atomic<bool> disconnected{false};
+      std::atomic<int> wakes{0};
+      r_sse->transport_cancelled = [&]() { return disconnected.load(std::memory_order_acquire); };
+      NanoSseStream stream(r_sse, [&]() { wakes.fetch_add(1, std::memory_order_relaxed); });
+      disconnected.store(true, std::memory_order_release);
+      std::string ev;
+      if (!check(!stream.next(&ev) &&
+                 r_sse->cancelled.load(std::memory_order_acquire) &&
+                 wakes.load(std::memory_order_relaxed) >= 1,
+                 "NanoSseStream::next detects transport_cancelled and sets cancelled")) return 1;
+    }
+
+    // Non-streaming cancellation via wait_nano_request_until_done_or_cancelled
+    {
+      auto r_wait = std::make_shared<NanoRequest>();
+      std::atomic<bool> disconnected{true};
+      std::atomic<int> wakes{0};
+      r_wait->transport_cancelled = [&]() { return disconnected.load(std::memory_order_acquire); };
+      const bool ok_done = wait_nano_request_until_done_or_cancelled(
+          r_wait, [&]() { wakes.fetch_add(1, std::memory_order_relaxed); });
+      if (!check(!ok_done &&
+                 r_wait->cancelled.load(std::memory_order_acquire) &&
+                 wakes.load(std::memory_order_relaxed) >= 1,
+                 "wait_nano_request_until_done_or_cancelled returns 499 path on transport_cancelled")) return 1;
+    }
+
+    // Dynamic >= 10 tok/s per-caller concurrency admission gate
+    {
+      if (!check(can_admit_active(0, 32, 0, 10.0, 9.5, 16.0) &&
+                 can_admit_active(1, 32, 0, 10.0, 9.5, 16.0),
+                 "can_admit_active always admits active_now=0/1")) return 1;
+      if (!check(can_admit_active(16, 32, 0, 10.0, 11.9, 16.0) &&
+                 can_admit_active(18, 32, 0, 10.0, 11.9, 16.0) &&
+                 !can_admit_active(19, 32, 0, 10.0, 11.9, 16.0),
+                 "can_admit_active scales from K=16 @ 11.9 tok/s up to 19 and caps before < 10.0 tok/s")) return 1;
+      if (!check(!can_admit_active(2, 32, 0, 10.0, 9.5, 2.0),
+                 "can_admit_active caps immediately when ema_batched_slot_tps < min_slot_tps")) return 1;
+      if (!check(can_admit_active(7, 32, 8, 10.0, 25.0, 8.0) &&
+                 !can_admit_active(8, 32, 8, 10.0, 25.0, 8.0),
+                 "can_admit_active enforces explicit max_active_decode=8")) return 1;
+      if (!check(can_admit_active(31, 32, 0, 0.0, 5.0, 16.0) &&
+                 !can_admit_active(32, 32, 0, 0.0, 5.0, 16.0),
+                 "min_slot_tps=0 disables dynamic throttle up to slots_cap")) return 1;
+    }
+  }
+
+  std::cout << "[annul_nemochonk_serve] --self-test PASSED (CLI, --kv-quant, #66777, SoloSpec tree/trie/B4, #67230)\n";
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2169,6 +4079,9 @@ int main(int argc, char** argv) {
   if (opts.show_help) {
     print_usage(argv[0]);
     return 0;
+  }
+  if (opts.self_test) {
+    return run_self_test();
   }
 
   const auto t_load0 = std::chrono::steady_clock::now();
@@ -2186,6 +4099,8 @@ int main(int argc, char** argv) {
   init_opts.max_slots = opts.serve ? opts.slots : (opts.bench ? opts.slots : 1);
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
   init_opts.elastic_kv = opts.elastic_kv;
+  init_opts.kv_quant = opts.kv_quant;
+  init_opts.enable_solospec = !opts.solospec_adapter_path.empty() || opts.ink_prompt_reuse;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_nemochonk] init failed: " << err << "\n";
@@ -2195,12 +4110,63 @@ int main(int argc, char** argv) {
     std::cerr << "[annul_nemochonk] load_model failed: " << err << "\n";
     return 1;
   }
+
+  if (!opts.solospec_adapter_path.empty()) {
+    kps::keel::solospec::SoloSpecAdapter adapter{};
+    const std::string& ap = opts.solospec_adapter_path;
+    const bool is_gguf = (ap.size() >= 5u && ap.compare(ap.size() - 5u, 5u, ".gguf") == 0);
+    const bool loaded = is_gguf
+                            ? kps::keel::solospec::SoloSpecAdapter::load_from_gguf(ap, adapter, err)
+                            : kps::keel::solospec::SoloSpecAdapter::load_from_directory(ap, adapter, err);
+    if (!loaded) {
+      std::cerr << "[annul_nemochonk] SoloSpec adapter load failed: " << err << "\n";
+      return 1;
+    }
+    if (!engine.load_solospec_adapter(adapter, err)) {
+      std::cerr << "[annul_nemochonk] load_solospec_adapter failed: " << err << "\n";
+      return 1;
+    }
+    if (opts.solospec_block > 0 || opts.solospec_verify > 0) {
+      const auto blk_ov = (opts.solospec_block > 0)
+                              ? std::optional<int32_t>(opts.solospec_block)
+                              : std::nullopt;
+      const auto ver_ov = (opts.solospec_verify > 0)
+                              ? std::optional<int32_t>(opts.solospec_verify)
+                              : std::nullopt;
+      if (!engine.set_solospec_overrides(std::nullopt, std::nullopt, blk_ov, ver_ov, err)) {
+        std::cerr << "[annul_nemochonk] set_solospec_overrides failed: " << err << "\n";
+        return 1;
+      }
+    }
+  }
+  if (!opts.solospec_litetree_path.empty()) {
+    kps::keel::solospec::SoloSpecLiteTreeHead lt_head{};
+    if (!kps::keel::solospec::SoloSpecLiteTreeHead::load_from_safetensors_file(
+            opts.solospec_litetree_path, lt_head, err)) {
+      std::cerr << "[annul_nemochonk] SoloSpec LiteTree load failed: " << err << "\n";
+      return 1;
+    }
+    if (!engine.load_solospec_litetree(lt_head, err)) {
+      std::cerr << "[annul_nemochonk] load_solospec_litetree failed: " << err << "\n";
+      return 1;
+    }
+  }
+
   const double load_s = std::chrono::duration<double>(
                             std::chrono::steady_clock::now() - t_load0).count();
   std::cerr << "[annul_nemochonk] loaded in " << std::fixed << std::setprecision(2) << load_s
-            << "s (blocks=" << engine.arch().n_blocks << " mtp=" << engine.arch().n_mtp_blocks
+            << "s (backend=" << engine.backend_name()
+            << " kv_quant=" << engine.kv_quant_name()
+            << " blocks=" << engine.arch().n_blocks << " mtp=" << engine.arch().n_mtp_blocks
             << " vocab=" << engine.arch().vocab_size << " ctx=" << opts.ctx
             << " slots=" << engine.max_slots();
+  if (engine.has_solospec_adapter()) {
+    std::cerr << " solospec=on B=" << engine.solospec_config().block_size
+              << " N=" << engine.solospec_config().verify_nodes
+              << " litetree=" << (engine.has_solospec_litetree() ? "on" : "off");
+  }
+  if (opts.ink_prompt_reuse) std::cerr << " ink_prompt_reuse=on";
+  if (opts.adaptive_b4) std::cerr << " adaptive_b4=on";
   if (engine.elastic_kv_enabled()) {
     std::cerr << " elastic_kv=on reserved="
               << (engine.total_kv_reserved_bytes() / (1024.0 * 1024.0)) << "MiB resident="
@@ -2266,12 +4232,13 @@ int main(int argc, char** argv) {
       auto nreq = sched.submit(std::move(ptoks), std::move(sp), std::move(http_req.transport_cancelled));
       if (nreq->sp.stream) {
         res.http_status = 200;
-        res.stream = std::make_shared<NanoSseStream>(nreq);
+        res.stream = std::make_shared<NanoSseStream>(nreq, [&sched]() { sched.wake(); });
         return res;
       }
-      {
-        std::unique_lock<std::mutex> lk(nreq->mu);
-        nreq->cv.wait(lk, [&]() { return nreq->done; });
+      if (!wait_nano_request_until_done_or_cancelled(nreq, [&sched]() { sched.wake(); })) {
+        res.http_status = 499;
+        res.body = "{\"error\":{\"message\":\"request cancelled\",\"type\":\"request_cancelled\"}}";
+        return res;
       }
       if (nreq->failed) {
         res.http_status = nreq->http_status;
@@ -2302,7 +4269,14 @@ int main(int argc, char** argv) {
         oss << "]";
       }
       oss << "},\"finish_reason\":\"" << json_escape(nreq->finish_reason) << "\"}],"
-          << "\"usage\":" << build_usage_json(nreq->prompt_tokens.size(), nreq->cached_tokens, nreq->generated_tokens)
+          << "\"usage\":"
+          << build_usage_json(nreq->prompt_tokens.size(), nreq->cached_tokens,
+                              nreq->generated_tokens, nreq->generated_reasoning_tokens)
+          << ",\"timings\":"
+          << build_timings_json(nreq->prompt_tokens.size(), nreq->cached_tokens,
+                                nreq->generated_tokens, nreq->prompt_ms, nreq->predicted_ms,
+                                nreq->speculative_active, nreq->draft_proposed, nreq->draft_accepted,
+                                nreq->reuse_proposed, nreq->reuse_accepted)
           << "}";
       res.http_status = 200;
       res.body = oss.str();
