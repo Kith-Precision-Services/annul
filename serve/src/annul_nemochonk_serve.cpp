@@ -11,6 +11,7 @@
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/tool_name_trie.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -309,7 +310,7 @@ bool is_oom_error(std::string_view err) {
          has("newBufferWithLength") || has("returned nil") || has("maxBufferLength");
 }
 
-enum class ToolChoiceMode { Auto, None, Required, Named };
+using kps::serve::ToolChoiceMode;
 
 struct SamplingParams {
   int32_t max_tokens{8192};
@@ -325,9 +326,15 @@ struct SamplingParams {
   bool thinking_disabled{false};
   ToolChoiceMode tool_choice{ToolChoiceMode::Auto};
   std::string forced_tool_name;
+  std::vector<std::string> offered_tool_names;
   std::vector<std::string> stop;
 
-  bool tool_choice_active() const noexcept { return tool_choice != ToolChoiceMode::Auto; }
+  bool tool_name_trie_active() const noexcept {
+    return tool_choice != ToolChoiceMode::None && !offered_tool_names.empty();
+  }
+  bool needs_tool_enforcement() const noexcept {
+    return tool_choice != ToolChoiceMode::Auto || !offered_tool_names.empty();
+  }
 };
 
 int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParams& sp, std::mt19937_64& rng) {
@@ -604,6 +611,14 @@ bool render_mistral5_request(
       }
       if (std::find(tool_names.begin(), tool_names.end(), out_sp.forced_tool_name) == tool_names.end()) {
         throw std::runtime_error("tool_choice function.name not found in tools: " + out_sp.forced_tool_name);
+      }
+    }
+    if (out_sp.tool_choice != ToolChoiceMode::None) {
+      for (const auto& name : tool_names) {
+        if (std::find(out_sp.offered_tool_names.begin(), out_sp.offered_tool_names.end(), name) ==
+            out_sp.offered_tool_names.end()) {
+          out_sp.offered_tool_names.push_back(name);
+        }
       }
     }
     std::string tool_choice_sys;
@@ -1114,14 +1129,14 @@ class NanoScheduler {
     worker_ = std::thread([this]() { run_loop(); });
   }
 
-  bool supports_tool_choice_mode(ToolChoiceMode mode, std::string& err) const {
-    if (mode == ToolChoiceMode::Auto) return true;
+  bool supports_tool_choice_mode(const SamplingParams& sp, std::string& err) const {
+    if (!sp.needs_tool_enforcement()) return true;
     if (special_.tool_calls < 0) {
       err = "tokenizer missing [TOOL_CALLS] special token required for tool_choice enforcement";
       return false;
     }
-    if (mode == ToolChoiceMode::Named && special_.args < 0) {
-      err = "tokenizer missing [ARGS] special token required for named tool_choice enforcement";
+    if (sp.tool_name_trie_active() && special_.args < 0) {
+      err = "tokenizer missing [ARGS] special token required for tool name constraint enforcement";
       return false;
     }
     return true;
@@ -1255,7 +1270,16 @@ class NanoScheduler {
   }
 
   enum class SlotPhase { Idle, Cached, Prefill, Decode };
-  enum class TcState { Unconstrained, AwaitStart, InThink, ForceToolCalls, ForcePrefix, InToolCall, InToolArgs };
+  enum class TcState {
+    Unconstrained,
+    AutoWatch,
+    InThinkAuto,
+    AwaitStart,
+    InThink,
+    ForceToolCalls,
+    InToolName,
+    InToolArgs
+  };
 
   struct SlotRuntime {
     SlotPhase phase{SlotPhase::Idle};
@@ -1273,8 +1297,8 @@ class NanoScheduler {
     bool role_sent{false};
 
     TcState tc_state{TcState::Unconstrained};
-    std::vector<int32_t> tc_forced_seq;
-    size_t tc_forced_idx{0};
+    kps::serve::ToolNameTrie tc_trie;
+    int32_t tc_trie_node{0};
   };
 
   struct SlotSnap {
@@ -1419,8 +1443,8 @@ class NanoScheduler {
     s.role_sent = false;
     s.prefill_off = 0;
     s.tc_state = TcState::Unconstrained;
-    s.tc_forced_seq.clear();
-    s.tc_forced_idx = 0;
+    s.tc_trie.clear();
+    s.tc_trie_node = 0;
     s.last_active = std::chrono::steady_clock::now();
     if (opts_.slot_idle_ttl_s == 0) {
       engine_.reset_slot(sid);
@@ -1450,8 +1474,8 @@ class NanoScheduler {
     s.parser.reset();
     s.role_sent = false;
     s.tc_state = TcState::Unconstrained;
-    s.tc_forced_seq.clear();
-    s.tc_forced_idx = 0;
+    s.tc_trie.clear();
+    s.tc_trie_node = 0;
     engine_.reset_slot(sid);
     s.cached_tokens.clear();
     s.ckpt_tokens.clear();
@@ -1506,6 +1530,27 @@ class NanoScheduler {
     return calls.empty() || calls.back().arguments.empty();
   }
 
+  bool build_tool_name_trie(const SamplingParams& sp, kps::serve::ToolNameTrie& out) const {
+    out.clear();
+    auto add_name = [&](const std::string& name, int32_t tag) {
+      auto nt = kps::keel::tokenize(tok_, name, /*add_special=*/false, /*parse_special=*/false);
+      if (nt.empty()) return;
+      std::vector<int32_t> seq;
+      seq.reserve(nt.size() + 1);
+      for (auto id : nt) seq.push_back(static_cast<int32_t>(id));
+      seq.push_back(special_.args);
+      out.add_sequence(seq, tag);
+    };
+    if (sp.tool_choice == ToolChoiceMode::Named) {
+      add_name(sp.forced_tool_name, 0);
+    } else {
+      for (size_t i = 0; i < sp.offered_tool_names.size(); ++i) {
+        add_name(sp.offered_tool_names[i], static_cast<int32_t>(i));
+      }
+    }
+    return !out.empty();
+  }
+
   int32_t sample_with_tool_choice(SlotRuntime& s, std::vector<float>& logits) const {
     const auto mode = s.req->sp.tool_choice;
     if (mode == ToolChoiceMode::None) {
@@ -1516,6 +1561,21 @@ class NanoScheduler {
     switch (s.tc_state) {
       case TcState::Unconstrained:
         return sample_logits_host(logits, s.req->sp, s.rng);
+      case TcState::AutoWatch: {
+        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
+        if (tid == special_.think_open && special_.think_close >= 0) {
+          s.tc_state = TcState::InThinkAuto;
+        } else if (tid == special_.tool_calls) {
+          s.tc_state = TcState::InToolName;
+          s.tc_trie_node = 0;
+        }
+        return tid;
+      }
+      case TcState::InThinkAuto: {
+        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
+        if (tid == special_.think_close) s.tc_state = TcState::AutoWatch;
+        return tid;
+      }
       case TcState::AwaitStart: {
         // Restrict token 0 to {[THINK], [TOOL_CALLS]} so plain text or EOS cannot slip out.
         for (size_t i = 0; i < logits.size(); ++i) {
@@ -1526,9 +1586,8 @@ class NanoScheduler {
         if (tid == special_.think_open) {
           s.tc_state = TcState::InThink;
         } else {
-          s.tc_state = (mode == ToolChoiceMode::Named && !s.tc_forced_seq.empty())
-                           ? TcState::ForcePrefix
-                           : TcState::InToolCall;
+          s.tc_state = TcState::InToolName;
+          s.tc_trie_node = 0;
         }
         return tid;
       }
@@ -1540,44 +1599,56 @@ class NanoScheduler {
         return tid;
       }
       case TcState::ForceToolCalls: {
-        const int32_t tid = special_.tool_calls;
-        s.tc_state = (mode == ToolChoiceMode::Named && !s.tc_forced_seq.empty())
-                         ? TcState::ForcePrefix
-                         : TcState::InToolCall;
+        s.tc_state = TcState::InToolName;
+        s.tc_trie_node = 0;
+        return special_.tool_calls;
+      }
+      case TcState::InToolName: {
+        if (!s.tc_trie.mask_logits(s.tc_trie_node, logits)) {
+          s.tc_state = TcState::InToolArgs;
+          s.tc_trie_node = 0;
+          return special_.args;
+        }
+        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
+        const int32_t next = s.tc_trie.step(s.tc_trie_node, tid);
+        if (next < 0 || s.tc_trie.is_terminal(next)) {
+          s.tc_state = TcState::InToolArgs;
+          s.tc_trie_node = 0;
+        } else {
+          s.tc_trie_node = next;
+        }
         return tid;
       }
-      case TcState::ForcePrefix: {
-        const int32_t tid = s.tc_forced_seq[s.tc_forced_idx++];
-        if (s.tc_forced_idx >= s.tc_forced_seq.size()) s.tc_state = TcState::InToolArgs;
+      case TcState::InToolArgs: {
+        const bool missing = missing_tool_call_args(s);
+        if (mode == ToolChoiceMode::Named || missing) mask_token_logit(logits, special_.tool_calls);
+        if (missing) mask_eog_logits(logits);
+        const int32_t tid = sample_logits_host(logits, s.req->sp, s.rng);
+        if (tid == special_.tool_calls) {
+          s.tc_state = TcState::InToolName;
+          s.tc_trie_node = 0;
+        }
         return tid;
       }
-      case TcState::InToolCall:
-        if (missing_tool_call_args(s)) mask_eog_logits(logits);
-        return sample_logits_host(logits, s.req->sp, s.rng);
-      case TcState::InToolArgs:
-        mask_token_logit(logits, special_.tool_calls);
-        if (missing_tool_call_args(s)) mask_eog_logits(logits);
-        return sample_logits_host(logits, s.req->sp, s.rng);
     }
     return sample_logits_host(logits, s.req->sp, s.rng);
   }
 
   void init_tool_choice_state(SlotRuntime& s) const {
-    s.tc_forced_seq.clear();
-    s.tc_forced_idx = 0;
+    s.tc_trie.clear();
+    s.tc_trie_node = 0;
     const auto mode = s.req->sp.tool_choice;
+    if (s.req->sp.tool_name_trie_active()) {
+      (void)build_tool_name_trie(s.req->sp, s.tc_trie);
+    }
     if (mode == ToolChoiceMode::Required || mode == ToolChoiceMode::Named) {
-      if (mode == ToolChoiceMode::Named) {
-        auto nt = kps::keel::tokenize(
-            tok_, s.req->sp.forced_tool_name, /*add_special=*/false, /*parse_special=*/false);
-        for (auto id : nt) s.tc_forced_seq.push_back(static_cast<int32_t>(id));
-        if (special_.args >= 0) s.tc_forced_seq.push_back(special_.args);
-      }
       if (s.req->sp.thinking_disabled || special_.think_open < 0 || special_.think_close < 0) {
         s.tc_state = TcState::ForceToolCalls;
       } else {
         s.tc_state = TcState::AwaitStart;
       }
+    } else if (mode == ToolChoiceMode::Auto && !s.tc_trie.empty()) {
+      s.tc_state = TcState::AutoWatch;
     } else {
       s.tc_state = TcState::Unconstrained;
     }
@@ -1774,7 +1845,7 @@ class NanoScheduler {
         std::string gerr;
         if (is_last) {
           enforce_memory_pressure(sid);
-          const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.tool_choice_active());
+          const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
           std::vector<float> logits;
           int32_t first_tok = 0;
           const bool want_warm_mtp = engine_.has_mtp() && opts_.mtp_depth > 0 && opts_.warm_mtp && !need_logits;
@@ -1831,7 +1902,7 @@ class NanoScheduler {
           engine_.select_slot(sid);
           if (engine_.slot_pos(sid) + 1 >= opts_.ctx) {
             finish_slot(sid, "length");
-          } else if (s.req->sp.temperature <= 0.0 && !s.req->sp.tool_choice_active() &&
+          } else if (s.req->sp.temperature <= 0.0 && !s.req->sp.needs_tool_enforcement() &&
                      engine_.has_mtp() && opts_.mtp_depth > 0) {
             std::vector<int32_t> emitted;
             kps::keel::NemoChonkStepStats st{};
@@ -1866,7 +1937,7 @@ class NanoScheduler {
           } else {
             const int32_t feed_tok = s.next_tok;
             const int32_t one[1] = {feed_tok};
-            const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.tool_choice_active());
+            const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
             std::vector<int32_t> am;
             std::vector<float> logits;
             if (!engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, gerr)) {
@@ -1897,7 +1968,7 @@ class NanoScheduler {
             }
             run_sids.push_back(sid);
             run_toks.push_back(s.next_tok);
-            if (s.req->sp.temperature > 0.0 || s.req->sp.tool_choice_active()) any_sampled = true;
+            if (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement()) any_sampled = true;
           }
           if (!run_sids.empty()) {
             std::vector<int32_t> am;
@@ -1915,7 +1986,7 @@ class NanoScheduler {
                 const int32_t sid = run_sids[i];
                 auto& s = slots_[static_cast<size_t>(sid)];
                 s.cached_tokens.push_back(run_toks[i]);
-                const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.tool_choice_active());
+                const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
                 const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
                 bool done_tok = false;
                 handle_emitted_token(sid, tok_out, done_tok);
@@ -2172,7 +2243,7 @@ int main(int argc, char** argv) {
         res.body = "{\"error\":{\"message\":\"tokenizer not ready for text encoding\"}}";
         return res;
       }
-      if (std::string tc_err; !sched.supports_tool_choice_mode(sp.tool_choice, tc_err)) {
+      if (std::string tc_err; !sched.supports_tool_choice_mode(sp, tc_err)) {
         res.http_status = 500;
         res.body = "{\"error\":{\"message\":\"" + json_escape(tc_err) + "\"}}";
         return res;
