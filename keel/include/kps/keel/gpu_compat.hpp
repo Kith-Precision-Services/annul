@@ -145,6 +145,26 @@ __device__ __forceinline__ float __builtin_amdgcn_fdot2(
   return fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, acc));
 }
 
+// Signed/unsigned int8x4 dot product accumulate -> native DP4A on CUDA.
+__device__ __forceinline__ int32_t __builtin_amdgcn_sudot4(
+    bool a_signed, int32_t a, bool b_signed, int32_t b, int32_t acc, bool /*clamp*/) {
+  if (a_signed && b_signed) return __dp4a(a, b, acc);
+  if (!a_signed && !b_signed) {
+    return static_cast<int32_t>(__dp4a(
+        static_cast<unsigned int>(a), static_cast<unsigned int>(b), static_cast<unsigned int>(acc)));
+  }
+  int32_t s = acc;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int32_t av = a_signed ? static_cast<int32_t>(static_cast<int8_t>((a >> (i * 8)) & 0xFF))
+                                : static_cast<int32_t>((static_cast<uint32_t>(a) >> (i * 8)) & 0xFFu);
+    const int32_t bv = b_signed ? static_cast<int32_t>(static_cast<int8_t>((b >> (i * 8)) & 0xFF))
+                                : static_cast<int32_t>((static_cast<uint32_t>(b) >> (i * 8)) & 0xFFu);
+    s += av * bv;
+  }
+  return s;
+}
+
 // Drop-in Wave32 16x16x16 Tensor Core MMA matching RDNA3.5 fragment layout:
 //   Input a: lane l holds A[l & 15, 0..15] (8 x uint32_t packed pairs)
 //   Input b: lane l holds B[0..15, l & 15] (8 x uint32_t packed pairs)

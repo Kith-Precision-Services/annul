@@ -35,6 +35,35 @@ using CUfunction = void*;
 using CUstream = void*;
 using CUgraph = void*;
 using CUgraphExec = void*;
+using CUmemGenericAllocationHandle = unsigned long long;
+
+struct CUmemLocation {
+  int type;
+  int id;
+};
+
+struct CUmemAllocationProp {
+  int type;
+  int requestedHandleTypes;
+  CUmemLocation location;
+  void* win32HandleMetaData;
+  struct {
+    unsigned char compressionType;
+    unsigned char gpuDirectRDMACapable;
+    unsigned short usage;
+    unsigned char reserved[4];
+  } allocFlags;
+};
+
+struct CUmemAccessDesc {
+  CUmemLocation location;
+  int flags;
+};
+
+inline constexpr int kCuMemAllocationTypePinned = 1;
+inline constexpr int kCuMemLocationTypeDevice = 1;
+inline constexpr int kCuMemAccessFlagsProtReadWrite = 3;
+inline constexpr int kCuMemAllocGranularityMinimum = 0;
 
 inline constexpr CUresult kCudaSuccess = 0;
 inline constexpr unsigned int kCuStreamNonBlocking = 1u;
@@ -230,6 +259,19 @@ class CudaRuntime {
       return false;
     }
 
+    // Optional CUDA Virtual Memory Management (VMM) symbols for elastic demand-backed KV bands.
+    auto opt_sym = [&](auto& fn, const char* name) {
+      fn = reinterpret_cast<std::decay_t<decltype(fn)>>(::dlsym(dl_, name));
+    };
+    opt_sym(cuMemGetAllocationGranularity_, "cuMemGetAllocationGranularity");
+    opt_sym(cuMemAddressReserve_, "cuMemAddressReserve");
+    opt_sym(cuMemAddressFree_, "cuMemAddressFree");
+    opt_sym(cuMemCreate_, "cuMemCreate");
+    opt_sym(cuMemRelease_, "cuMemRelease");
+    opt_sym(cuMemMap_, "cuMemMap");
+    opt_sym(cuMemUnmap_, "cuMemUnmap");
+    opt_sym(cuMemSetAccess_, "cuMemSetAccess");
+
     if (const CUresult rc = cuInit_(0u); rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuInit failed rc=" + std::to_string(rc);
       shutdown();
@@ -247,6 +289,7 @@ class CudaRuntime {
       shutdown();
       return false;
     }
+    device_ordinal_ = device_ordinal;
     char name_buf[128]{};
     (void)cuDeviceGetName_(name_buf, sizeof(name_buf), dev_);
     device_name_ = name_buf;
@@ -270,6 +313,19 @@ class CudaRuntime {
     if (cuMemGetInfo_(&free_b, &total_b) == kCudaSuccess) {
       total_vram_bytes_ = total_b;
       free_vram_bytes_ = free_b;
+    }
+    if (cuMemGetAllocationGranularity_ && cuMemAddressReserve_ && cuMemAddressFree_ &&
+        cuMemCreate_ && cuMemRelease_ && cuMemMap_ && cuMemUnmap_ && cuMemSetAccess_) {
+      CUmemAllocationProp prop{};
+      prop.type = kCuMemAllocationTypePinned;
+      prop.location.type = kCuMemLocationTypeDevice;
+      prop.location.id = dev_;
+      size_t gran = 0;
+      if (cuMemGetAllocationGranularity_(&gran, &prop, kCuMemAllocGranularityMinimum) == kCudaSuccess &&
+          gran > 0u) {
+        vmm_granularity_ = gran;
+        vmm_available_ = true;
+      }
     }
     initialized_ = true;
     return true;
@@ -301,6 +357,72 @@ class CudaRuntime {
   [[nodiscard]] size_t total_vram_bytes() const noexcept { return total_vram_bytes_; }
   [[nodiscard]] size_t free_vram_bytes() const noexcept { return free_vram_bytes_; }
   [[nodiscard]] CUstream stream() const noexcept { return stream_; }
+  [[nodiscard]] CUdevice device_handle() const noexcept { return dev_; }
+  [[nodiscard]] int device_ordinal() const noexcept { return device_ordinal_; }
+  [[nodiscard]] bool vmm_available() const noexcept { return vmm_available_; }
+  [[nodiscard]] size_t vmm_granularity() const noexcept { return vmm_granularity_; }
+
+  [[nodiscard]] bool vmm_reserve(size_t bytes, size_t align, CUdeviceptr& out_va, std::string& err) {
+    out_va = 0;
+    if (!ensure_context() || !vmm_available_) {
+      err = "Catalyst-CUDA: VMM not available";
+      return false;
+    }
+    const CUresult rc = cuMemAddressReserve_(&out_va, bytes, align, 0u, 0ull);
+    if (rc != kCudaSuccess) {
+      err = "Catalyst-CUDA: cuMemAddressReserve failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
+  void vmm_free_va(CUdeviceptr va, size_t bytes) noexcept {
+    if (va == 0 || bytes == 0 || !cuMemAddressFree_) return;
+    (void)ensure_context();
+    (void)cuMemAddressFree_(va, bytes);
+  }
+
+  [[nodiscard]] bool vmm_map_chunk(
+      CUdeviceptr va, size_t bytes, CUmemGenericAllocationHandle& out_handle, std::string& err) {
+    out_handle = 0;
+    if (!ensure_context() || !vmm_available_) {
+      err = "Catalyst-CUDA: VMM not available";
+      return false;
+    }
+    CUmemAllocationProp prop{};
+    prop.type = kCuMemAllocationTypePinned;
+    prop.location.type = kCuMemLocationTypeDevice;
+    prop.location.id = dev_;
+    if (const CUresult rc = cuMemCreate_(&out_handle, bytes, &prop, 0ull); rc != kCudaSuccess) {
+      err = "Catalyst-CUDA OOM: cuMemCreate failed rc=" + std::to_string(rc);
+      return false;
+    }
+    if (const CUresult rc = cuMemMap_(va, bytes, 0u, out_handle, 0ull); rc != kCudaSuccess) {
+      (void)cuMemRelease_(out_handle);
+      out_handle = 0;
+      err = "Catalyst-CUDA: cuMemMap failed rc=" + std::to_string(rc);
+      return false;
+    }
+    CUmemAccessDesc desc{};
+    desc.location.type = kCuMemLocationTypeDevice;
+    desc.location.id = dev_;
+    desc.flags = kCuMemAccessFlagsProtReadWrite;
+    if (const CUresult rc = cuMemSetAccess_(va, bytes, &desc, 1u); rc != kCudaSuccess) {
+      (void)cuMemUnmap_(va, bytes);
+      (void)cuMemRelease_(out_handle);
+      out_handle = 0;
+      err = "Catalyst-CUDA: cuMemSetAccess failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
+  void vmm_unmap_chunk(CUdeviceptr va, size_t bytes, CUmemGenericAllocationHandle handle) noexcept {
+    if (!cuMemUnmap_ || !cuMemRelease_) return;
+    (void)ensure_context();
+    if (va != 0 && bytes > 0) (void)cuMemUnmap_(va, bytes);
+    if (handle != 0) (void)cuMemRelease_(handle);
+  }
 
   bool ensure_context() const noexcept {
     return initialized_ && cuCtxSetCurrent_(ctx_) == kCudaSuccess;
@@ -593,6 +715,9 @@ class CudaRuntime {
   int max_optin_smem_ = 0;
   size_t total_vram_bytes_ = 0;
   size_t free_vram_bytes_ = 0;
+  int device_ordinal_ = 0;
+  size_t vmm_granularity_ = 0;
+  bool vmm_available_ = false;
   bool initialized_ = false;
 
   CUresult (*cuInit_)(unsigned int) = nullptr;
@@ -631,6 +756,154 @@ class CudaRuntime {
   CUresult (*cuGraphLaunch_)(CUgraphExec, CUstream) = nullptr;
   CUresult (*cuGraphExecDestroy_)(CUgraphExec) = nullptr;
   CUresult (*cuGraphDestroy_)(CUgraph) = nullptr;
+  CUresult (*cuMemGetAllocationGranularity_)(size_t*, const CUmemAllocationProp*, int) = nullptr;
+  CUresult (*cuMemAddressReserve_)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+  CUresult (*cuMemAddressFree_)(CUdeviceptr, size_t) = nullptr;
+  CUresult (*cuMemCreate_)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
+  CUresult (*cuMemRelease_)(CUmemGenericAllocationHandle) = nullptr;
+  CUresult (*cuMemMap_)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
+  CUresult (*cuMemUnmap_)(CUdeviceptr, size_t) = nullptr;
+  CUresult (*cuMemSetAccess_)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+};
+
+// Demand-backed elastic KV band pair (K + V across N full-attention layers) built on CUDA VMM.
+// Reserves contiguous virtual address space upfront (0 physical VRAM at idle), maps physical
+// granularity-aligned pages on demand as sequence length grows, and unmaps/frees them on reset.
+class CudaElasticKvBand {
+ public:
+  CudaElasticKvBand() = default;
+  ~CudaElasticKvBand() { shutdown(); }
+
+  CudaElasticKvBand(const CudaElasticKvBand&) = delete;
+  CudaElasticKvBand& operator=(const CudaElasticKvBand&) = delete;
+
+  static constexpr size_t align_up(size_t v, size_t a) noexcept {
+    return (a == 0) ? v : ((v + a - 1u) & ~(a - 1u));
+  }
+
+  [[nodiscard]] bool init(
+      CudaRuntime* rt,
+      size_t n_layers,
+      size_t layer_stride_bytes,
+      size_t requested_page_bytes,
+      std::string& err) {
+    shutdown();
+    if (!rt || !rt->vmm_available()) {
+      err = "CudaElasticKvBand: CUDA VMM not available";
+      return false;
+    }
+    const size_t gran = rt->vmm_granularity();
+    page_bytes_ = align_up(std::max(requested_page_bytes, gran), gran);
+    layer_stride_ = align_up(layer_stride_bytes, page_bytes_);
+    n_layers_ = n_layers;
+    n_pages_ = (layer_stride_ + page_bytes_ - 1u) / page_bytes_;
+    total_half_bytes_ = n_layers_ * layer_stride_;
+    rt_ = rt;
+
+    if (!rt_->vmm_reserve(total_half_bytes_, gran, k_va_, err)) return false;
+    if (!rt_->vmm_reserve(total_half_bytes_, gran, v_va_, err)) {
+      rt_->vmm_free_va(k_va_, total_half_bytes_);
+      k_va_ = 0;
+      return false;
+    }
+    k_handles_.assign(n_pages_ * n_layers_, 0ull);
+    v_handles_.assign(n_pages_ * n_layers_, 0ull);
+    page_backed_.assign(n_pages_, 0u);
+    resident_bytes_ = 0;
+    return true;
+  }
+
+  [[nodiscard]] bool ensure_page(size_t page_idx, std::string& err) {
+    if (page_idx >= n_pages_) {
+      err = "CudaElasticKvBand: page_idx out of range";
+      return false;
+    }
+    if (page_backed_[page_idx]) return true;
+    for (size_t l = 0; l < n_layers_; ++l) {
+      const size_t off = l * layer_stride_ + page_idx * page_bytes_;
+      const size_t slot = page_idx * n_layers_ + l;
+      if (!rt_->vmm_map_chunk(k_va_ + off, page_bytes_, k_handles_[slot], err) ||
+          !rt_->vmm_map_chunk(v_va_ + off, page_bytes_, v_handles_[slot], err)) {
+        // Roll back any mapped layers for this page cleanly.
+        for (size_t rl = 0; rl <= l; ++rl) {
+          const size_t roff = rl * layer_stride_ + page_idx * page_bytes_;
+          const size_t rslot = page_idx * n_layers_ + rl;
+          if (k_handles_[rslot]) {
+            rt_->vmm_unmap_chunk(k_va_ + roff, page_bytes_, k_handles_[rslot]);
+            k_handles_[rslot] = 0;
+          }
+          if (v_handles_[rslot]) {
+            rt_->vmm_unmap_chunk(v_va_ + roff, page_bytes_, v_handles_[rslot]);
+            v_handles_[rslot] = 0;
+          }
+        }
+        return false;
+      }
+    }
+    page_backed_[page_idx] = 1u;
+    resident_bytes_ += 2u * n_layers_ * page_bytes_;
+    return true;
+  }
+
+  void release(size_t page_idx) noexcept {
+    if (!rt_ || page_idx >= n_pages_ || !page_backed_[page_idx]) return;
+    for (size_t l = 0; l < n_layers_; ++l) {
+      const size_t off = l * layer_stride_ + page_idx * page_bytes_;
+      const size_t slot = page_idx * n_layers_ + l;
+      if (k_handles_[slot]) {
+        rt_->vmm_unmap_chunk(k_va_ + off, page_bytes_, k_handles_[slot]);
+        k_handles_[slot] = 0;
+      }
+      if (v_handles_[slot]) {
+        rt_->vmm_unmap_chunk(v_va_ + off, page_bytes_, v_handles_[slot]);
+        v_handles_[slot] = 0;
+      }
+    }
+    page_backed_[page_idx] = 0u;
+    const size_t dec = 2u * n_layers_ * page_bytes_;
+    resident_bytes_ = (resident_bytes_ >= dec) ? (resident_bytes_ - dec) : 0u;
+  }
+
+  void shutdown() noexcept {
+    if (rt_) {
+      for (size_t p = 0; p < n_pages_; ++p) release(p);
+      if (k_va_) rt_->vmm_free_va(k_va_, total_half_bytes_);
+      if (v_va_) rt_->vmm_free_va(v_va_, total_half_bytes_);
+    }
+    rt_ = nullptr;
+    k_va_ = 0;
+    v_va_ = 0;
+    n_layers_ = 0;
+    layer_stride_ = 0;
+    page_bytes_ = 0;
+    n_pages_ = 0;
+    total_half_bytes_ = 0;
+    resident_bytes_ = 0;
+    k_handles_.clear();
+    v_handles_.clear();
+    page_backed_.clear();
+  }
+
+  [[nodiscard]] CUdeviceptr k_va() const noexcept { return k_va_; }
+  [[nodiscard]] CUdeviceptr v_va() const noexcept { return v_va_; }
+  [[nodiscard]] size_t layer_stride() const noexcept { return layer_stride_; }
+  [[nodiscard]] size_t page_bytes() const noexcept { return page_bytes_; }
+  [[nodiscard]] size_t reserved_bytes() const noexcept { return 2u * total_half_bytes_; }
+  [[nodiscard]] size_t resident_bytes() const noexcept { return resident_bytes_; }
+
+ private:
+  CudaRuntime* rt_ = nullptr;
+  CUdeviceptr k_va_ = 0;
+  CUdeviceptr v_va_ = 0;
+  size_t n_layers_ = 0;
+  size_t layer_stride_ = 0;
+  size_t page_bytes_ = 0;
+  size_t n_pages_ = 0;
+  size_t total_half_bytes_ = 0;
+  size_t resident_bytes_ = 0;
+  std::vector<CUmemGenericAllocationHandle> k_handles_;
+  std::vector<CUmemGenericAllocationHandle> v_handles_;
+  std::vector<uint8_t> page_backed_;
 };
 
 }  // namespace kps::keel::catalyst_cuda
