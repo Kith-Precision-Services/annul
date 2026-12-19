@@ -91,6 +91,9 @@ struct CliOptions {
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
+  kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
+  int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
+  double lm_head_shortlist_margin{0.0};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
@@ -130,6 +133,10 @@ void print_usage(const char* argv0) {
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
+      << "  --no-lm-head-shortlist Disable 2-bit split bit-plane lm_head shortlist\n"
+      << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
+      << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"
+      << "  --lm-head-shortlist-margin <F> Optional 2b margin fallback threshold (default: 0.0)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -279,6 +286,29 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (v == "tq4") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
       else if (v == "fp16") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
       else { err = "invalid --kv-quant (expected tq4 or fp16)"; return false; }
+    } else if (arg == "--no-lm-head-shortlist") {
+      opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
+    } else if (arg == "--lm-head-shortlist-k") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 64 || n > 16384) {
+        err = "invalid --lm-head-shortlist-k (expected 64..16384)";
+        return false;
+      }
+      opts.lm_head_shortlist_k = static_cast<int32_t>(n);
+    } else if (arg == "--lm-head-shortlist-mode") {
+      auto v = need_val(arg);
+      if (v == "auto") opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Auto;
+      else if (v == "1b2b") opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::OneTwoBit;
+      else if (v == "2b") opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::TwoBit;
+      else if (v == "off") opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
+      else { err = "invalid --lm-head-shortlist-mode (expected auto, 1b2b, 2b, or off)"; return false; }
+    } else if (arg == "--lm-head-shortlist-margin") {
+      double f = 0.0;
+      if (!parse_f64(need_val(arg), f) || f < 0.0) {
+        err = "invalid --lm-head-shortlist-margin (expected >= 0.0)";
+        return false;
+      }
+      opts.lm_head_shortlist_margin = f;
     } else if (arg == "--port") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
@@ -424,98 +454,13 @@ struct SamplingConfig {
   bool seeded = false;
 };
 
-int32_t sample_logits_span(
-    std::span<const float> logits,
+int32_t sample_from_sorted_probs(
+    std::vector<std::pair<float, int32_t>>& probs,
+    double sum,
+    int32_t best,
     const SamplingConfig& cfg,
     std::mt19937_64& rng) {
-  const int32_t V = static_cast<int32_t>(logits.size());
-  if (V <= 0) return 0;
-
-  auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) noexcept {
-    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-  };
-
-  if (cfg.temperature <= 1e-6) {
-    int32_t best = -1;
-    float max_l = -std::numeric_limits<float>::infinity();
-    for (int32_t i = 0; i < V; ++i) {
-      const float v = logits[static_cast<size_t>(i)];
-      if (v > max_l && std::isfinite(v)) {
-        max_l = v;
-        best = i;
-      } else if (best < 0 && std::isfinite(v)) {
-        max_l = v;
-        best = i;
-      }
-    }
-    return (best < 0) ? 0 : best;
-  }
-
-  const float inv_t = static_cast<float>(1.0 / cfg.temperature);
-  std::vector<std::pair<float, int32_t>> probs;
-
-  if (cfg.top_k > 0 && cfg.top_k < V) {
-    // Fast single-pass O(V) top-K selection BEFORE exp() and sort() (monotonically exact).
-    const size_t K = static_cast<size_t>(cfg.top_k);
-    probs.reserve(K);
-    for (int32_t i = 0; i < V; ++i) {
-      const float v = logits[static_cast<size_t>(i)];
-      if (probs.size() < K) {
-        if (!std::isfinite(v)) continue;
-        probs.emplace_back(v, i);
-        if (probs.size() == K) std::make_heap(probs.begin(), probs.end(), better);
-      } else {
-        if (!(v >= probs.front().first)) continue;  // skips NaN and < min in 1 compare
-        if (!std::isfinite(v)) continue;
-        const std::pair<float, int32_t> cand{v, i};
-        if (better(cand, probs.front())) {
-          std::pop_heap(probs.begin(), probs.end(), better);
-          probs.back() = cand;
-          std::push_heap(probs.begin(), probs.end(), better);
-        }
-      }
-    }
-    if (probs.empty()) return 0;
-    std::sort(probs.begin(), probs.end(), better);
-    const float max_l = probs[0].first;
-    const int32_t best = probs[0].second;
-    size_t write = 0;
-    double sum = 0.0;
-    for (size_t i = 0; i < probs.size(); ++i) {
-      const float z = (probs[i].first - max_l) * inv_t;
-      if (z > -20.0f) {
-        const float p = std::exp(z);
-        probs[write++] = {p, probs[i].second};
-        sum += p;
-      }
-    }
-    probs.resize(write);
-    if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
-  } else {
-    int32_t best = -1;
-    float max_l = -std::numeric_limits<float>::infinity();
-    for (int32_t i = 0; i < V; ++i) {
-      const float v = logits[static_cast<size_t>(i)];
-      if (std::isfinite(v) && (best < 0 || v > max_l)) {
-        max_l = v;
-        best = i;
-      }
-    }
-    if (best < 0) return 0;
-    probs.reserve(256);
-    double sum = 0.0;
-    const float logit_floor = max_l - 20.0f * static_cast<float>(cfg.temperature);
-    for (int32_t i = 0; i < V; ++i) {
-      const float v = logits[static_cast<size_t>(i)];
-      if (!(v > logit_floor) || !std::isfinite(v)) continue;
-      const float p = std::exp((v - max_l) * inv_t);
-      probs.emplace_back(p, i);
-      sum += p;
-    }
-    if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
-    std::sort(probs.begin(), probs.end(), better);
-  }
-
+  if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
   size_t keep = probs.size();
   if (cfg.top_k > 0 && static_cast<size_t>(cfg.top_k) < keep) {
     keep = static_cast<size_t>(cfg.top_k);
@@ -544,6 +489,115 @@ int32_t sample_logits_span(
     if (r <= 0.0) return probs[i].second;
   }
   return probs[keep - 1].second;
+}
+
+template <typename IdAtFn>
+int32_t sample_logits_indexed(
+    int32_t count,
+    std::span<const float> logits,
+    IdAtFn&& id_at,
+    const SamplingConfig& cfg,
+    std::mt19937_64& rng) {
+  if (count <= 0) return 0;
+  auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) noexcept {
+    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+  };
+  if (cfg.temperature <= 1e-6) {
+    int32_t best = 0;
+    bool have = false;
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (int32_t i = 0; i < count; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      const int32_t tok = id_at(i);
+      if (std::isfinite(v) && (!have || v > max_l || (v == max_l && tok < best))) {
+        max_l = v;
+        best = tok;
+        have = true;
+      }
+    }
+    return best;
+  }
+
+  const float inv_t = static_cast<float>(1.0 / cfg.temperature);
+  std::vector<std::pair<float, int32_t>> probs;
+  int32_t best = 0;
+  double sum = 0.0;
+
+  if (cfg.top_k > 0 && cfg.top_k < count) {
+    const size_t K = static_cast<size_t>(cfg.top_k);
+    probs.reserve(K);
+    for (int32_t i = 0; i < count; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      if (probs.size() < K) {
+        if (!std::isfinite(v)) continue;
+        probs.emplace_back(v, id_at(i));
+        if (probs.size() == K) std::make_heap(probs.begin(), probs.end(), better);
+      } else {
+        if (!(v >= probs.front().first) || !std::isfinite(v)) continue;
+        const std::pair<float, int32_t> cand{v, id_at(i)};
+        if (better(cand, probs.front())) {
+          std::pop_heap(probs.begin(), probs.end(), better);
+          probs.back() = cand;
+          std::push_heap(probs.begin(), probs.end(), better);
+        }
+      }
+    }
+    if (probs.empty()) return 0;
+    std::sort(probs.begin(), probs.end(), better);
+    const float max_l = probs[0].first;
+    best = probs[0].second;
+    size_t write = 0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+      const float z = (probs[i].first - max_l) * inv_t;
+      if (z > -20.0f) {
+        const float p = std::exp(z);
+        probs[write++] = {p, probs[i].second};
+        sum += p;
+      }
+    }
+    probs.resize(write);
+  } else {
+    bool have = false;
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (int32_t i = 0; i < count; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      if (std::isfinite(v) && (!have || v > max_l)) {
+        max_l = v;
+        best = id_at(i);
+        have = true;
+      }
+    }
+    if (!have) return 0;
+    probs.reserve(static_cast<size_t>(std::min(256, count)));
+    const float logit_floor = max_l - 20.0f * static_cast<float>(cfg.temperature);
+    for (int32_t i = 0; i < count; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      if (!(v > logit_floor) || !std::isfinite(v)) continue;
+      const float p = std::exp((v - max_l) * inv_t);
+      probs.emplace_back(p, id_at(i));
+      sum += p;
+    }
+    std::sort(probs.begin(), probs.end(), better);
+  }
+  return sample_from_sorted_probs(probs, sum, best, cfg, rng);
+}
+
+int32_t sample_logits_span(
+    std::span<const float> logits,
+    const SamplingConfig& cfg,
+    std::mt19937_64& rng) {
+  return sample_logits_indexed(
+      static_cast<int32_t>(logits.size()), logits, [](int32_t i) { return i; }, cfg, rng);
+}
+
+int32_t sample_shortlist_span(
+    std::span<const int32_t> ids,
+    std::span<const float> logits,
+    const SamplingConfig& cfg,
+    std::mt19937_64& rng) {
+  const int32_t count = static_cast<int32_t>(std::min(ids.size(), logits.size()));
+  return sample_logits_indexed(
+      count, logits, [&](int32_t i) { return ids[static_cast<size_t>(i)]; }, cfg, rng);
 }
 
 uint64_t make_unseeded_rng_seed() {
@@ -2857,6 +2911,14 @@ class MuseScheduler {
     }
   }
 
+  bool job_needs_exact_lm_head(const MuseJob& j) const noexcept {
+    if (!engine_.lm_head_shortlist_active()) return false;
+    if (j.constraint.active()) return true;
+    if (!j.need_sample) return false;
+    const int32_t tk = j.req.sampling.top_k;
+    return (tk <= 0 || tk > (engine_.lm_head_shortlist_k() / 4));
+  }
+
   bool has_idle_slot() const {
     for (const auto& sl : slots_) {
       if (sl.job == nullptr) return true;
@@ -3013,6 +3075,7 @@ class MuseScheduler {
       maybe_refresh_snapshots(q_left, /*force=*/true);
 
       did_prefill = true;
+      kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(*job));
       std::string gerr;
       int32_t first_tok = 0;
       std::vector<float> logits;
@@ -3047,6 +3110,7 @@ class MuseScheduler {
     std::vector<int32_t> batch_toks;
     std::vector<int32_t> out_argmax;
     std::vector<float> all_logits;
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch sparse_logits;
     std::vector<float> draft_logits;
     std::vector<float> draft_hidden;
     const int32_t V = engine_.arch().vocab_size;
@@ -3161,6 +3225,7 @@ class MuseScheduler {
         }
 
         // 2. House SoloSpec (LoRA draft block + tree/chain verification + KV compaction).
+        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(job));
         if (!handled_step && engine_.has_solospec() && solospec_batch_ok) {
           const auto& ss_cfg = engine_.solospec_config();
           const int32_t base_pos = engine_.slot_pos(sid);
@@ -3180,10 +3245,19 @@ class MuseScheduler {
             const int32_t one[1] = {job.cur_tok};
             int32_t next_tok = 0;
             all_logits.clear();
+            sparse_logits.clear();
+            bool used_sparse = false;
             const auto tv0 = std::chrono::steady_clock::now();
-            bool ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+            const bool want_sparse = job.need_sample && !job.constraint.active() &&
+                                     !job_needs_exact_lm_head(job) && engine_.lm_head_shortlist_active();
+            auto run_one = [&]() {
+              return want_sparse
+                         ? engine_.prefill_slot_sparse(sid, one, next_tok, sparse_logits, &all_logits, used_sparse, gerr)
+                         : engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+            };
+            bool ok = run_one();
             while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
-              ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+              ok = run_one();
             }
             const double v_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tv0).count();
@@ -3193,6 +3267,12 @@ class MuseScheduler {
             }
             if (job.constraint.active()) {
               next_tok = job.constraint.sample_next(all_logits, job.req.sampling, job.rng, tok_);
+            } else if (used_sparse) {
+              const auto rw = sparse_logits.row(0);
+              next_tok = sample_shortlist_span(
+                  std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
+                  std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
+                  job.req.sampling, job.rng);
             } else if (job.need_sample) {
               next_tok = sample_logits_span(all_logits, job.req.sampling, job.rng);
             }
@@ -3302,15 +3382,30 @@ class MuseScheduler {
           const int32_t one[1] = {job.cur_tok};
           int32_t next_tok = 0;
           all_logits.clear();
-          bool ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+          sparse_logits.clear();
+          bool used_sparse = false;
+          const bool want_sparse = job.need_sample && !job.constraint.active() &&
+                                   !job_needs_exact_lm_head(job) && engine_.lm_head_shortlist_active();
+          auto run_one = [&]() {
+            return want_sparse
+                       ? engine_.prefill_slot_sparse(sid, one, next_tok, sparse_logits, &all_logits, used_sparse, gerr)
+                       : engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+          };
+          bool ok = run_one();
           while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
-            ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+            ok = run_one();
           }
           if (!ok) {
             fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
           } else {
             if (job.constraint.active()) {
               next_tok = job.constraint.sample_next(all_logits, job.req.sampling, job.rng, tok_);
+            } else if (used_sparse) {
+              const auto rw = sparse_logits.row(0);
+              next_tok = sample_shortlist_span(
+                  std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
+                  std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
+                  job.req.sampling, job.rng);
             } else if (job.need_sample) {
               next_tok = sample_logits_span(all_logits, job.req.sampling, job.rng);
             }
@@ -3328,20 +3423,33 @@ class MuseScheduler {
         const size_t B = active_sids.size();
         batch_toks.resize(B);
         bool any_logits = false;
+        bool any_exact = false;
         for (size_t b = 0; b < B; ++b) {
           auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
           job.carry_state.clear();
           job.verify_carry.clear();
           batch_toks[b] = job.cur_tok;
           if (job.need_logits) any_logits = true;
+          if (job_needs_exact_lm_head(job)) {
+            any_exact = true;
+          }
         }
+        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
         out_argmax.clear();
         all_logits.clear();
-        bool ok = engine_.decode_slots_batch(
-            active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
+        sparse_logits.clear();
+        bool used_sparse = false;
+        const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
+        auto run_batch = [&]() {
+          return want_sparse
+                     ? engine_.decode_slots_batch_sparse(
+                           active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr)
+                     : engine_.decode_slots_batch(
+                           active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
+        };
+        bool ok = run_batch();
         while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
-          ok = engine_.decode_slots_batch(
-              active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
+          ok = run_batch();
         }
         if (!ok) {
           const int status = is_oom_error(gerr) ? 507 : 503;
@@ -3357,6 +3465,12 @@ class MuseScheduler {
               const std::span<float> row(
                   all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
               next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
+            } else if (used_sparse && job.need_sample) {
+              const auto rw = sparse_logits.row(static_cast<int32_t>(b));
+              next_tok = sample_shortlist_span(
+                  std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
+                  std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
+                  job.req.sampling, job.rng);
             } else if (job.need_sample) {
               const std::span<const float> row(
                   all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
@@ -3562,7 +3676,11 @@ int run_benchmark(
             << ", full=" << engine.arch().n_full_layers() << ") heads=" << engine.arch().n_heads
             << ":" << engine.arch().n_kv_heads << " hd=" << engine.arch().head_dim
             << " ffn=" << engine.arch().intermediate_size << " vocab=" << V
-            << " graphs=" << (opts.use_graphs ? "on" : "off") << "\n\n";
+            << " graphs=" << (opts.use_graphs ? "on" : "off")
+            << " lm_shortlist=" << (engine.lm_head_shortlist_active()
+                                        ? ("on(K=" + std::to_string(engine.lm_head_shortlist_k()) + ")")
+                                        : "off")
+            << "\n\n";
 
   // 1. Prefill benchmarks: pp128, pp512, pp2048, pp32k
   for (int32_t pp : {128, 512, 2048, 32768}) {
@@ -4108,7 +4226,61 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns + stream/non-stream transport_cancelled + --lora parser)\n";
+  // Verify sparse shortlist sampler matches full-vocab sampler bit-for-bit on top-K=64, temp=1.0, top_p=0.95.
+  {
+    constexpr int32_t V = 202048;
+    constexpr int32_t K = 1024;
+    std::vector<float> dense(static_cast<size_t>(V), -10.0f);
+    std::vector<int32_t> sp_ids(static_cast<size_t>(K));
+    std::vector<float> sp_logits(static_cast<size_t>(K));
+    std::mt19937_64 g_data(0x12345678ULL);
+    for (int32_t i = 0; i < K; ++i) {
+      const int32_t id = (i * 193 + 17) % V;
+      const float v = (i < 64) ? (8.0f - 0.08f * static_cast<float>(i))
+                               : (-2.0f + 0.001f * static_cast<float>(g_data() & 1023u));
+      sp_ids[static_cast<size_t>(i)] = id;
+      sp_logits[static_cast<size_t>(i)] = v;
+      dense[static_cast<size_t>(id)] = v;
+    }
+    SamplingConfig scfg{};
+    scfg.temperature = 1.0;
+    scfg.top_p = 0.95;
+    scfg.top_k = 64;
+    SamplingConfig gcfg = scfg;
+    gcfg.temperature = 0.0;
+    std::mt19937_64 r1(99), r2(99);
+    if (sample_logits_span(dense, gcfg, r1) != sample_shortlist_span(sp_ids, sp_logits, gcfg, r2)) {
+      std::cerr << "[annul_muse] self-test failed: greedy sparse != dense\n";
+      return 1;
+    }
+    for (int32_t t = 0; t < 16; ++t) {
+      std::mt19937_64 ra(1000u + static_cast<uint64_t>(t));
+      std::mt19937_64 rb(1000u + static_cast<uint64_t>(t));
+      if (sample_logits_span(dense, scfg, ra) != sample_shortlist_span(sp_ids, sp_logits, scfg, rb)) {
+        std::cerr << "[annul_muse] self-test failed: sampled sparse != dense on trial " << t << "\n";
+        return 1;
+      }
+    }
+    const auto td0 = std::chrono::steady_clock::now();
+    volatile int32_t sink = 0;
+    for (int32_t b = 0; b < 16; ++b) {
+      std::mt19937_64 r(static_cast<uint64_t>(b));
+      sink = sample_logits_span(dense, scfg, r);
+    }
+    const double dense_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    const auto ts0 = std::chrono::steady_clock::now();
+    for (int32_t b = 0; b < 16; ++b) {
+      std::mt19937_64 r(static_cast<uint64_t>(b));
+      sink = sample_shortlist_span(sp_ids, sp_logits, scfg, r);
+    }
+    const double sparse_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+    (void)sink;
+    std::cout << "[annul_muse] self-test sampler B=16 (temp=1.0,top_k=64,top_p=0.95): dense_202k="
+              << std::fixed << std::setprecision(3) << dense_ms << " ms  sparse_1024="
+              << sparse_ms << " ms  (" << (dense_ms / std::max(1e-6, sparse_ms)) << "x faster)\n";
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler)\n";
   return 0;
 }
 
@@ -4156,6 +4328,9 @@ int main(int argc, char** argv) {
   init_opts.runtime_loras = opts.runtime_loras;
   init_opts.weight_mode = opts.weight_mode;
   init_opts.kv_quant = opts.kv_quant;
+  init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
+  init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
+  init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";

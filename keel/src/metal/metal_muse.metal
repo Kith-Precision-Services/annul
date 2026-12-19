@@ -4446,3 +4446,622 @@ kernel void k_hearth_argmax_f32(
     a.out_ids[m] = (gi < a.V) ? gi : 0;
   }
 }
+
+// ---------------------------------------------------------------------------
+// 20. Zero-Scale Split Bit-Plane 2-Bit lm_head Shortlist Kernels.
+// ---------------------------------------------------------------------------
+
+constant float kMuseLm1bOptScale = 0.7978845608f;
+
+// Exact Gaussian Lloyd-Max 2-bit pairs indexed by (s0 | s1<<1 | m0<<2 | m1<<3).
+constant half2 kMuseLm2bHalf2Lut[16] = {
+    half2(-0.4528h, -0.4528h), half2( 0.4528h, -0.4528h),
+    half2(-0.4528h,  0.4528h), half2( 0.4528h,  0.4528h),
+    half2(-1.5104h, -0.4528h), half2( 1.5104h, -0.4528h),
+    half2(-1.5104h,  0.4528h), half2( 1.5104h,  0.4528h),
+    half2(-0.4528h, -1.5104h), half2( 0.4528h, -1.5104h),
+    half2(-0.4528h,  1.5104h), half2( 0.4528h,  1.5104h),
+    half2(-1.5104h, -1.5104h), half2( 1.5104h, -1.5104h),
+    half2(-1.5104h,  1.5104h), half2( 1.5104h,  1.5104h),
+};
+
+struct MuseFillF32Args {
+  device float* dst;
+  int           count;
+  float         value;
+};
+
+kernel void k_muse_fill_f32(
+    constant MuseFillF32Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int idx4 = (int(tgid.x) * 256 + int(tid)) * 4;
+  if (idx4 >= a.count) return;
+  if (idx4 + 3 < a.count) {
+    device float4* dst4 = (device float4*)(a.dst + idx4);
+    *dst4 = float4(a.value, a.value, a.value, a.value);
+  } else {
+    for (int i = idx4; i < a.count; ++i) a.dst[i] = a.value;
+  }
+}
+
+struct MuseLmHead1bScoreArgs {
+  device const uint*   plane0;
+  device const ushort* row_scale;
+  int                  words_per_row;
+  device const ushort* x_f16;
+  device float*        out_scores;
+  int                  V;
+};
+
+// Bank-conflict-free 4-bit nibble LUT in threadgroup memory (16 KiB: [8][16][32]).
+// Grid: ((V + 255) / 256, 1, 1), Block: 256 (8 simdgroups x 32 rows/sg = 256 rows/tg).
+kernel void k_muse_lm_head_1b_score(
+    constant MuseLmHead1bScoreArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int wg_r = int(tgid.x) * 256;
+  if (wg_r >= a.V) return;
+  const int sg_r0 = wg_r + int(sg) * 32;
+  const int nblk = a.words_per_row;
+  const ulong wpr = ulong(nblk);
+
+  threadgroup float s_lut[8][16][32];
+  float acc[32];
+  for (int r = 0; r < 32; ++r) acc[r] = 0.0f;
+
+  const uint k_nib = sg;  // 0..7
+  for (int k0 = 0; k0 < nblk; k0 += 32) {
+    const int b = k0 + int(lane);
+    const int x_base = (b << 5) + int(k_nib << 2u);
+    const float x0 = (b < nblk) ? f16_to_f32(a.x_f16[x_base + 0]) : 0.0f;
+    const float x1 = (b < nblk) ? f16_to_f32(a.x_f16[x_base + 1]) : 0.0f;
+    const float x2 = (b < nblk) ? f16_to_f32(a.x_f16[x_base + 2]) : 0.0f;
+    const float x3 = (b < nblk) ? f16_to_f32(a.x_f16[x_base + 3]) : 0.0f;
+    const float a00 = -x0 - x1, a01 =  x0 - x1, a10 = -x0 + x1, a11 =  x0 + x1;
+    const float b00 = -x2 - x3, b01 =  x2 - x3, b10 = -x2 + x3, b11 =  x2 + x3;
+    s_lut[k_nib][ 0][lane] = a00 + b00; s_lut[k_nib][ 1][lane] = a01 + b00;
+    s_lut[k_nib][ 2][lane] = a10 + b00; s_lut[k_nib][ 3][lane] = a11 + b00;
+    s_lut[k_nib][ 4][lane] = a00 + b01; s_lut[k_nib][ 5][lane] = a01 + b01;
+    s_lut[k_nib][ 6][lane] = a10 + b01; s_lut[k_nib][ 7][lane] = a11 + b01;
+    s_lut[k_nib][ 8][lane] = a00 + b10; s_lut[k_nib][ 9][lane] = a01 + b10;
+    s_lut[k_nib][10][lane] = a10 + b10; s_lut[k_nib][11][lane] = a11 + b10;
+    s_lut[k_nib][12][lane] = a00 + b11; s_lut[k_nib][13][lane] = a01 + b11;
+    s_lut[k_nib][14][lane] = a10 + b11; s_lut[k_nib][15][lane] = a11 + b11;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (b < nblk && sg_r0 < a.V) {
+      device const uint* p = a.plane0 + ulong(sg_r0) * wpr + ulong(b);
+      const int n_valid = min(32, a.V - sg_r0);
+      if (n_valid == 32) {
+        device const uint* pr = p;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) {
+          const uint w = *pr;
+          pr += wpr;
+          acc[r] += s_lut[0][w & 15u][lane] + s_lut[1][(w >> 4u) & 15u][lane]
+                  + s_lut[2][(w >> 8u) & 15u][lane] + s_lut[3][(w >> 12u) & 15u][lane]
+                  + s_lut[4][(w >> 16u) & 15u][lane] + s_lut[5][(w >> 20u) & 15u][lane]
+                  + s_lut[6][(w >> 24u) & 15u][lane] + s_lut[7][(w >> 28u) & 15u][lane];
+        }
+      } else {
+        device const uint* pr = p;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) {
+          if (r < n_valid) {
+            const uint w = *pr;
+            pr += wpr;
+            acc[r] += s_lut[0][w & 15u][lane] + s_lut[1][(w >> 4u) & 15u][lane]
+                    + s_lut[2][(w >> 8u) & 15u][lane] + s_lut[3][(w >> 12u) & 15u][lane]
+                    + s_lut[4][(w >> 16u) & 15u][lane] + s_lut[5][(w >> 20u) & 15u][lane]
+                    + s_lut[6][(w >> 24u) & 15u][lane] + s_lut[7][(w >> 28u) & 15u][lane];
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int n_valid = min(32, max(0, a.V - sg_r0));
+#pragma unroll
+  for (int r = 0; r < 32; ++r) {
+    if (r < n_valid) {
+      const float v = simd_sum(acc[r]);
+      if (lane == 0u) {
+        const int gr = sg_r0 + r;
+        a.out_scores[gr] = v * f16_to_f32(a.row_scale[gr]) * kMuseLm1bOptScale;
+      }
+    }
+  }
+}
+
+struct MuseLmHead2bScoreGatherArgs {
+  device const uint*   plane0;
+  device const uint*   plane1;
+  device const ushort* row_scale;
+  int                  words_per_row;
+  device const int*    in_ids;
+  device const ushort* x_f16;
+  device float*        out_scores;
+  int                  count;
+};
+
+// Grid: ((count + 3) / 4, 1, 1), Block: 128 (4 simdgroups x 1 row/sg).
+kernel void k_muse_lm_head_2b_score_gather(
+    constant MuseLmHead2bScoreGatherArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int idx = int(tgid.x) * 4 + int(sg);
+  if (idx >= a.count) return;
+  const int r = a.in_ids[idx];
+  const int nblk = a.words_per_row;
+  const ulong row_off = ulong(r) * ulong(nblk);
+  device const uint* p0 = a.plane0 + row_off;
+  device const uint* p1 = a.plane1 + row_off;
+  device const half2* x2 = (device const half2*)a.x_f16;
+
+  float acc = 0.0f;
+  for (int b = int(lane); b < nblk; b += 32) {
+    const uint sw = p0[b];
+    const uint mw = p1[b];
+    const int xb = b << 4;
+    half2 bs = half2(0.0h, 0.0h);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const uint li = ((sw >> uint(j * 2)) & 3u) | (((mw >> uint(j * 2)) & 3u) << 2u);
+      bs = fma(kMuseLm2bHalf2Lut[li], x2[xb + j], bs);
+    }
+    acc += float(bs.x) + float(bs.y);
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    a.out_scores[idx] = acc * f16_to_f32(a.row_scale[r]);
+  }
+}
+
+struct MuseLmHead2bScoreBatchArgs {
+  device const uint*   plane0;
+  device const uint*   plane1;
+  device const ushort* row_scale;
+  int                  words_per_row;
+  device const ushort* x_f16;
+  device float*        out_scores;
+  int                  M;
+  int                  V;
+};
+
+inline uint muse_lm2b_pair_fp16x2(uint s0, uint s1, uint m0, uint m1) {
+  const uint mag0 = select(0x373eu, 0x3e0au, m0 != 0u);
+  const uint mag1 = select(0x373eu, 0x3e0au, m1 != 0u);
+  // Bit plane stores 1 for non-negative; IEEE-754 FP16 sign bit is 1 for negative.
+  return (mag0 | ((s0 ^ 1u) << 15u)) | ((mag1 | ((s1 ^ 1u) << 15u)) << 16u);
+}
+
+inline uint4 muse_lm2b_unpack8_fp16(uint sw, uint mw, uint shift) {
+  const uint s = sw >> shift;
+  const uint m = mw >> shift;
+  return uint4(
+      muse_lm2b_pair_fp16x2( s       & 1u, (s >> 1u) & 1u,  m       & 1u, (m >> 1u) & 1u),
+      muse_lm2b_pair_fp16x2((s >> 2u) & 1u, (s >> 3u) & 1u, (m >> 2u) & 1u, (m >> 3u) & 1u),
+      muse_lm2b_pair_fp16x2((s >> 4u) & 1u, (s >> 5u) & 1u, (m >> 4u) & 1u, (m >> 5u) & 1u),
+      muse_lm2b_pair_fp16x2((s >> 6u) & 1u, (s >> 7u) & 1u, (m >> 6u) & 1u, (m >> 7u) & 1u));
+}
+
+// 64B-coalesced K_TILE=512 (16 words/row) hardware simdgroup_half8x8 -> float8x8 2-bit Lloyd-Max GEMM.
+// Zero per-block scales inside K-loop; row_scale applied once at store time!
+// Grid: ((V + 63) / 64, 1, 1), Block: 128. Threadgroup memory: 18.6 KiB.
+kernel void k_muse_lm_head_2b_score_batch(
+    constant MuseLmHead2bScoreBatchArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int wg_n = int(tgid.x) * 64;
+  if (wg_n >= a.V || a.M <= 0) return;
+
+  threadgroup uint sP0[64][16];
+  threadgroup uint sP1[64][16];
+  // Aliased 10,880 B: sX[16][68] + sW[64][68], reused as sC[16][64].
+  threadgroup uint s_tg[2720];
+  threadgroup half*  sX = (threadgroup half*)(s_tg + 0);
+  threadgroup half*  sW = (threadgroup half*)(s_tg + 544);
+  threadgroup float* sC = (threadgroup float*)(s_tg + 0);
+
+  const int nblk = a.words_per_row;
+  const int K = nblk << 5;
+  const int lr8 = int(tid >> 4u);        // 0..7  (8 rows/pass x 8 passes = 64 rows)
+  const int lc16 = int(tid & 15u);       // 0..15 (16 uint32 = exact 64B cache line/row!)
+  const int wr = int(tid >> 1u);         // 0..63
+  const int wb = int(tid & 1u);          // 0..1  (2 blocks = 64 K/sub-iter)
+  const int xr = int(tid >> 3u);         // 0..15
+  const int xc = int((tid & 7u) << 3u);  // 0, 8, ..., 56
+
+  device const uint4* xrow = (xr < a.M) ? (device const uint4*)(a.x_f16 + ulong(xr) * ulong(K)) : nullptr;
+
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const bool has_hi_m = (a.M > 8);
+  const int wn = int(sg) * 16;
+
+  // Outer tile: 16 words = 512 K-elements (exact 64B coalesced load on BOTH Plane 0 & Plane 1).
+  for (int b_tile = 0; b_tile < nblk; b_tile += 16) {
+    const int bc = b_tile + lc16;
+    if (bc < nblk) {
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        const int r_loc = p * 8 + lr8;
+        const int gn = wg_n + r_loc;
+        if (gn < a.V) {
+          const ulong off = ulong(gn) * ulong(nblk) + ulong(bc);
+          sP0[r_loc][lc16] = a.plane0[off];
+          sP1[r_loc][lc16] = a.plane1[off];
+        } else {
+          sP0[r_loc][lc16] = 0u;
+          sP1[r_loc][lc16] = 0u;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        sP0[p * 8 + lr8][lc16] = 0u;
+        sP1[p * 8 + lr8][lc16] = 0u;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int sub_lim = min(16, nblk - b_tile);
+    for (int sub = 0; sub < sub_lim; sub += 2) {
+      const int k0 = (b_tile + sub) << 5;
+      const int w_col = wb << 5;
+      const int bi = sub + wb;
+      *((threadgroup uint4*)(sX + xr * 68 + xc)) =
+          (xrow != nullptr && k0 + xc < K) ? xrow[(k0 + xc) >> 3] : uint4(0u);
+
+      threadgroup uint4* sw4 = (threadgroup uint4*)(sW + wr * 68 + w_col);
+      if (bi < sub_lim) {
+        const uint sw = sP0[wr][bi];
+        const uint mw = sP1[wr][bi];
+        sw4[0] = muse_lm2b_unpack8_fp16(sw, mw, 0u);
+        sw4[1] = muse_lm2b_unpack8_fp16(sw, mw, 8u);
+        sw4[2] = muse_lm2b_unpack8_fp16(sw, mw, 16u);
+        sw4[3] = muse_lm2b_unpack8_fp16(sw, mw, 24u);
+      } else {
+        sw4[0] = uint4(0u);
+        sw4[1] = uint4(0u);
+        sw4[2] = uint4(0u);
+        sw4[3] = uint4(0u);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const int k_lim = min(64, K - k0);
+#pragma unroll
+      for (int ks = 0; ks < 64; ks += 8) {
+        if (ks >= k_lim) break;
+        simdgroup_half8x8 fa0, fb0, fb1;
+        simdgroup_load(fa0, sX + ks, 68, ulong2(0, 0), false);
+        simdgroup_load(fb0, sW + (wn + 0) * 68 + ks, 68, ulong2(0, 0), true);
+        simdgroup_load(fb1, sW + (wn + 8) * 68 + ks, 68, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, fa0, fb0, acc00);
+        simdgroup_multiply_accumulate(acc01, fa0, fb1, acc01);
+        if (has_hi_m) {
+          simdgroup_half8x8 fa1;
+          simdgroup_load(fa1, sX + 8 * 68 + ks, 68, ulong2(0, 0), false);
+          simdgroup_multiply_accumulate(acc10, fa1, fb0, acc10);
+          simdgroup_multiply_accumulate(acc11, fa1, fb1, acc11);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  simdgroup_store(acc00, sC + wn, 64, ulong2(0, 0), false);
+  simdgroup_store(acc01, sC + wn + 8, 64, ulong2(0, 0), false);
+  if (has_hi_m) {
+    simdgroup_store(acc10, sC + 8 * 64 + wn, 64, ulong2(0, 0), false);
+    simdgroup_store(acc11, sC + 8 * 64 + wn + 8, 64, ulong2(0, 0), false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int idx = int(tid); idx < 16 * 64; idx += 128) {
+    const int gm = idx >> 6;
+    const int lc = idx & 63;
+    const int gn = wg_n + lc;
+    if (gm < a.M && gn < a.V) {
+      a.out_scores[ulong(gm) * ulong(a.V) + ulong(gn)] = sC[idx] * f16_to_f32(a.row_scale[gn]);
+    }
+  }
+}
+
+struct MuseLmHeadTopkRadixArgs {
+  device const float* scores;
+  device const int*   in_ids;
+  device const int*   force_ids;
+  device const int*   dev_n_force;
+  int                 n_force_scalar;
+  device int*         out_ids;
+  device int*         out_counts;
+  device float*       out_margins;
+  int                 M;
+  int                 N_in;
+  int                 K;
+  int                 id_stride;
+  int                 vocab_size;
+};
+
+// Uniform linear-range 1024-bin histogram select (zero float-exponent atomic collisions!).
+// Grid: (M, 1, 1), Block: 256. Shared memory: ~4.4 KiB.
+kernel void k_muse_lm_head_topk_radix(
+    constant MuseLmHeadTopkRadixArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M) return;
+
+  threadgroup atomic_uint s_hist[1024];
+  threadgroup float       s_min[8];
+  threadgroup float       s_max[8];
+  threadgroup int         s_force[32];
+  threadgroup uint        s_seen_force[32];
+  threadgroup float       s_lo;
+  threadgroup float       s_hi;
+  threadgroup float       s_gmax;
+  threadgroup uint        s_rem;
+  threadgroup atomic_uint s_gt;
+  threadgroup atomic_uint s_eq;
+  threadgroup int         s_done;
+  threadgroup int         s_n_force;
+
+  device const float* row = a.scores + ulong(m) * ulong(a.N_in);
+  device int* out_row = a.out_ids + ulong(m) * ulong(a.id_stride);
+
+  if (tid == 0u) {
+    int nf = (a.force_ids != nullptr) ? ((a.dev_n_force != nullptr) ? (*a.dev_n_force) : a.n_force_scalar) : 0;
+    s_n_force = clamp(nf, 0, 32);
+    s_rem = uint(max(0, min(a.K, a.N_in)));
+    atomic_store_explicit(&s_gt, 0u, memory_order_relaxed);
+    atomic_store_explicit(&s_eq, 0u, memory_order_relaxed);
+    s_done = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int nf = s_n_force;
+  if (tid < 32u) {
+    s_force[tid] = (int(tid) < nf) ? a.force_ids[tid] : -1;
+    s_seen_force[tid] = 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (a.N_in <= a.K) {
+    const int n_emit = min(a.N_in, a.id_stride);
+    for (int i = int(tid); i < n_emit; i += 256) {
+      const int tok = (a.in_ids != nullptr) ? a.in_ids[i] : i;
+      out_row[i] = tok;
+      for (int j = 0; j < nf; ++j) {
+        if (s_force[j] == tok) s_seen_force[j] = 1u;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      int wr = n_emit;
+      for (int j = 0; j < nf && wr < a.id_stride; ++j) {
+        const int fid = s_force[j];
+        if (fid >= 0 && fid < a.vocab_size && s_seen_force[j] == 0u) out_row[wr++] = fid;
+      }
+      if (a.out_counts != nullptr) a.out_counts[m] = wr;
+      if (a.out_margins != nullptr) a.out_margins[m] = 1e30f;
+    }
+    return;
+  }
+
+  // Pass 0: min/max (zero atomics, float4 vectorized).
+  float lmin = 3.402823466e+38f;
+  float lmax = -3.402823466e+38f;
+  bool lhas = false;
+  const int n4 = a.N_in >> 2;
+  device const float4* row4 = (device const float4*)row;
+  for (int i = int(tid); i < n4; i += 256) {
+    const float4 v = row4[i];
+    if (muse_is_finite_f32(v.x)) { lmin = lhas ? min(lmin, v.x) : v.x; lmax = lhas ? max(lmax, v.x) : v.x; lhas = true; }
+    if (muse_is_finite_f32(v.y)) { lmin = lhas ? min(lmin, v.y) : v.y; lmax = lhas ? max(lmax, v.y) : v.y; lhas = true; }
+    if (muse_is_finite_f32(v.z)) { lmin = lhas ? min(lmin, v.z) : v.z; lmax = lhas ? max(lmax, v.z) : v.z; lhas = true; }
+    if (muse_is_finite_f32(v.w)) { lmin = lhas ? min(lmin, v.w) : v.w; lmax = lhas ? max(lmax, v.w) : v.w; lhas = true; }
+  }
+  for (int i = (n4 << 2) + int(tid); i < a.N_in; i += 256) {
+    const float val = row[i];
+    if (muse_is_finite_f32(val)) { lmin = lhas ? min(lmin, val) : val; lmax = lhas ? max(lmax, val) : val; lhas = true; }
+  }
+  const float wmin = simd_min(lhas ? lmin : 3.402823466e+38f);
+  const float wmax = simd_max(lhas ? lmax : -3.402823466e+38f);
+  if (lane == 0u) { s_min[sg] = wmin; s_max[sg] = wmax; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float gmn = s_min[0], gmx = s_max[0];
+    for (int w = 1; w < 8; ++w) { gmn = min(gmn, s_min[w]); gmx = max(gmx, s_max[w]); }
+    s_lo = gmn;
+    s_hi = gmx;
+    s_gmax = gmx;
+    if (!(gmx > gmn)) s_done = 1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int pass = 0; pass < 3 && s_done == 0; ++pass) {
+    for (int h = int(tid); h < 1024; h += 256) {
+      atomic_store_explicit(&s_hist[h], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float lo = s_lo;
+    const float hi = s_hi;
+    const float span = hi - lo;
+    const float inv = (span > 0.0f) ? (1023.0f / span) : 0.0f;
+    for (int i = int(tid); i < n4; i += 256) {
+      const float4 v = row4[i];
+      if (muse_is_finite_f32(v.x) && v.x >= lo && v.x <= hi) {
+        const int b = clamp(int((v.x - lo) * inv), 0, 1023);
+        atomic_fetch_add_explicit(&s_hist[b], 1u, memory_order_relaxed);
+      }
+      if (muse_is_finite_f32(v.y) && v.y >= lo && v.y <= hi) {
+        const int b = clamp(int((v.y - lo) * inv), 0, 1023);
+        atomic_fetch_add_explicit(&s_hist[b], 1u, memory_order_relaxed);
+      }
+      if (muse_is_finite_f32(v.z) && v.z >= lo && v.z <= hi) {
+        const int b = clamp(int((v.z - lo) * inv), 0, 1023);
+        atomic_fetch_add_explicit(&s_hist[b], 1u, memory_order_relaxed);
+      }
+      if (muse_is_finite_f32(v.w) && v.w >= lo && v.w <= hi) {
+        const int b = clamp(int((v.w - lo) * inv), 0, 1023);
+        atomic_fetch_add_explicit(&s_hist[b], 1u, memory_order_relaxed);
+      }
+    }
+    for (int i = (n4 << 2) + int(tid); i < a.N_in; i += 256) {
+      const float val = row[i];
+      if (muse_is_finite_f32(val) && val >= lo && val <= hi) {
+        const int b = clamp(int((val - lo) * inv), 0, 1023);
+        atomic_fetch_add_explicit(&s_hist[b], 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      uint rem = s_rem;
+      uint cum = 0u;
+      int pick = 0;
+      uint pcnt = 0u;
+      for (int b = 1023; b >= 0; --b) {
+        const uint cnt = atomic_load_explicit(&s_hist[b], memory_order_relaxed);
+        if (cum + cnt >= rem) { pick = b; pcnt = cnt; break; }
+        cum += cnt;
+      }
+      const float step = span / 1023.0f;
+      const float eps = 1e-6f * max(1.0f, max(fabs(lo), fabs(hi)));
+      const float nlo = max(lo, lo + float(pick) * step - eps);
+      const float nhi = min(hi, lo + float(pick + 1) * step + eps);
+      s_rem = rem - cum;
+      s_lo = nlo;
+      s_hi = nhi;
+      if (pcnt <= 64u || (nhi - nlo) <= eps * 2.0f) s_done = 1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const float thr_lo = s_lo;
+  const float thr_hi = s_hi;
+  const uint target_k = uint(min(a.K, a.id_stride));
+
+  for (int i = int(tid); i < a.N_in; i += 256) {
+    const float val = row[i];
+    if (muse_is_finite_f32(val) && val > thr_hi) {
+      const uint pos = atomic_fetch_add_explicit(&s_gt, 1u, memory_order_relaxed);
+      if (pos < target_k) {
+        const int tok = (a.in_ids != nullptr) ? a.in_ids[i] : i;
+        out_row[pos] = tok;
+        for (int j = 0; j < nf; ++j) {
+          if (s_force[j] == tok) s_seen_force[j] = 1u;
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint n_gt = min(atomic_load_explicit(&s_gt, memory_order_relaxed), target_k);
+  if (n_gt < target_k) {
+    for (int i = int(tid); i < a.N_in; i += 256) {
+      const float val = row[i];
+      if (!muse_is_finite_f32(val) || (val >= thr_lo && val <= thr_hi)) {
+        const uint p = atomic_fetch_add_explicit(&s_eq, 1u, memory_order_relaxed);
+        const uint pos = n_gt + p;
+        if (pos < target_k) {
+          const int tok = (a.in_ids != nullptr) ? a.in_ids[i] : i;
+          out_row[pos] = tok;
+          for (int j = 0; j < nf; ++j) {
+            if (s_force[j] == tok) s_seen_force[j] = 1u;
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0u) {
+    const uint n_eq = atomic_load_explicit(&s_eq, memory_order_relaxed);
+    int wr = int(min(n_gt + n_eq, target_k));
+    for (int j = 0; j < nf && wr < a.id_stride; ++j) {
+      const int fid = s_force[j];
+      if (fid >= 0 && fid < a.vocab_size && s_seen_force[j] == 0u) out_row[wr++] = fid;
+    }
+    if (a.out_counts != nullptr) a.out_counts[m] = wr;
+    if (a.out_margins != nullptr) a.out_margins[m] = s_gmax - thr_lo;
+  }
+}
+
+struct MuseQ8GemvGatherArgs {
+  device const uchar*  w_qs;
+  device const ushort* w_d;
+  int                  d_stride;
+  device const int*    cand_ids;
+  device const int*    cand_counts;
+  int                  id_stride;
+  device const char*   x_qs;
+  device const float*  x_qd;
+  device float*        logits;
+  device float*        out_compact_logits;
+  int                  M;
+  int                  V;
+  int                  K;
+  int                  apply_softcap;
+  float                output_multiplier;
+  float                softcap;
+};
+
+// Exact Q8_0 SOA x Q8_1 gather on shortlisted rows only + fused softcap scatter and/or compact output.
+// Grid: ((id_stride + 3) / 4, M, 1), Block: 128 (4 simdgroups x 1 candidate/sg).
+kernel void k_muse_q8_0_gemv_gather(
+    constant MuseQ8GemvGatherArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.y);
+  const int ci = int(tgid.x) * 4 + int(sg);
+  if (m >= a.M) return;
+  const int cnt = a.cand_counts[m];
+  if (ci >= cnt) return;
+  const int tok = a.cand_ids[ulong(m) * ulong(a.id_stride) + ulong(ci)];
+  if (tok < 0 || tok >= a.V) return;
+
+  const int nblk = a.K >> 5;
+  device const uint4* wq = (device const uint4*)(a.w_qs + ulong(tok) * ulong(a.K));
+  device const ushort* wd = a.w_d + ulong(tok) * ulong(a.d_stride);
+  device const uint4* xq = (device const uint4*)(a.x_qs + ulong(m) * ulong(a.K));
+  device const float* xd = a.x_qd + ulong(m) * ulong(nblk);
+
+  const int blk_off = int(lane >> 1u);
+  const int half_i = int(lane & 1u);
+  float acc = 0.0f;
+  int b = blk_off;
+  for (; b + 16 < nblk; b += 32) {
+    const int i0 = (b << 1) + half_i;
+    const int i1 = ((b + 16) << 1) + half_i;
+    const uint4 q0 = wq[i0], q1 = wq[i1];
+    const uint4 x0 = xq[i0], x1 = xq[i1];
+    acc = fma(f16_to_f32(wd[b]) * xd[b], float(muse_dot_i8x16(q0, x0)), acc);
+    acc = fma(f16_to_f32(wd[b + 16]) * xd[b + 16], float(muse_dot_i8x16(q1, x1)), acc);
+  }
+  for (; b < nblk; b += 16) {
+    const int i0 = (b << 1) + half_i;
+    acc = fma(f16_to_f32(wd[b]) * xd[b], float(muse_dot_i8x16(wq[i0], xq[i0])), acc);
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    float v = acc;
+    if (a.apply_softcap != 0) {
+      v *= a.output_multiplier;
+      if (a.softcap > 0.0f) v = a.softcap * tanh(v / a.softcap);
+    }
+    if (a.logits != nullptr) {
+      a.logits[ulong(m) * ulong(a.V) + ulong(tok)] = v;
+    }
+    if (a.out_compact_logits != nullptr) {
+      a.out_compact_logits[ulong(m) * ulong(a.id_stride) + ulong(ci)] = v;
+    }
+  }
+}
