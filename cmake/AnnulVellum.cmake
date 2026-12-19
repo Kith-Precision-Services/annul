@@ -29,6 +29,7 @@ option(ANNUL_BUILD_VELLUM_EXECUTOR "Build annul_vellum_executor backend executab
 option(ANNUL_BUILD_VELLUM_SERVE "Build annul_vellum_serve unified single-process Vellum/Inkwell server when sources exist" ON)
 option(ANNUL_BUILD_HEARTH_SERVE "Build annul_hearth_serve unified Hearth server when sources exist" ON)
 option(ANNUL_BUILD_NEMOCHONK_SERVE "Build annul_nemochonk_serve unified Mistral 5 Nano/Flash server when sources exist" ON)
+option(ANNUL_BUILD_MUSE_SERVE "Build annul_muse_serve clean-room Muse Glimmer 1.5 server when sources exist" ON)
 option(ANNUL_BUILD_TESTS "Build and register Annul Vellum CTest targets" ON)
 option(ANNUL_ENABLE_SANITIZERS "Build Annul Vellum targets with ASan + UBSan" OFF)
 
@@ -299,6 +300,34 @@ if(ANNUL_BUILD_NEMOCHONK_SERVE
 endif()
 
 # ---------------------------------------------------------------------------
+# 4D. Clean-Room Unified Muse Glimmer 1.5 Server
+# ---------------------------------------------------------------------------
+if(ANNUL_BUILD_MUSE_SERVE
+   AND NOT TARGET annul_muse_serve
+   AND TARGET annul_serve_vellum_http
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_muse_serve.cpp")
+  add_executable(annul_muse_serve
+    "${ANNUL_REPO_ROOT}/serve/src/annul_muse_serve.cpp")
+  target_include_directories(annul_muse_serve
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_muse_serve
+    PRIVATE
+      annul_serve_vellum_http
+      annul_keel_vellum
+      Threads::Threads
+      PCRE2::8BIT)
+  if(ANNUL_BACKEND_CATALYST_AQL)
+    target_compile_definitions(annul_muse_serve PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_muse_serve PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_muse_serve PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  annul_apply_common_flags(annul_muse_serve)
+endif()
+
+# ---------------------------------------------------------------------------
 # 5. Clean-Room Wave 1..4 CTest Unit & Integration Suites
 # ---------------------------------------------------------------------------
 function(annul_add_vellum_test test_name src_rel)
@@ -318,6 +347,9 @@ function(annul_add_vellum_test test_name src_rel)
   endif()
   if(ANNUL_BACKEND_CATALYST_AQL)
     target_compile_definitions(${test_name} PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(${test_name} PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(${test_name} PRIVATE ${CMAKE_DL_LIBS})
   endif()
   annul_apply_common_flags(${test_name})
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -411,6 +443,9 @@ if(ANNUL_BUILD_TESTS)
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_engine_test)
     target_compile_definitions(annul_nemochonk_engine_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
+  # Muse Glimmer 1.5 clean-room SWA+Full GQA-16 + MXFP4 + Elastic Multi-Slot test
+  annul_add_vellum_test(annul_muse_engine_test
+    "keel/tests/muse_engine_test.cpp")
   if(TARGET annul_serve_vellum_http)
     annul_add_vellum_test(annul_hearth_server_test
       "serve/tests/hearth_server_test.cpp"
