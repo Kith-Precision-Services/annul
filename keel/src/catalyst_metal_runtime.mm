@@ -412,6 +412,42 @@ struct MetalModule::Impl {
   std::vector<id<MTLLibrary>> libraries;
   std::vector<id<MTLComputePipelineState>> psos;
   std::unordered_map<std::string, std::unique_ptr<MetalKernelInfo>> kernels;
+
+  bool register_library(
+      id<MTLDevice> device, id<MTLLibrary> lib, const std::string& label, std::string& err) {
+    NSArray<NSString*>* names = [lib functionNames];
+    size_t added = 0u;
+    for (NSString* ns_name in names) {
+      id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
+      if (fn == nil || fn.functionType != MTLFunctionTypeKernel) continue;
+      const std::string kname([ns_name UTF8String]);
+      if (kernels.find(kname) != kernels.end()) {
+        err = "Catalyst-Metal: duplicate kernel name '" + kname + "' in " + label;
+        return false;
+      }
+      NSError* pso_err = nil;
+      id<MTLComputePipelineState> pso =
+          [device newComputePipelineStateWithFunction:fn error:&pso_err];
+      if (pso == nil) {
+        err = "Catalyst-Metal: failed to build PSO for '" + kname + "' (" + label + "): " +
+              ns_error_to_string(pso_err);
+        return false;
+      }
+      auto info = std::make_unique<MetalKernelInfo>();
+      info->name = kname;
+      info->pso = (__bridge void*)pso;
+      info->max_threads_per_threadgroup =
+          static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]);
+      info->thread_execution_width = static_cast<uint32_t>([pso threadExecutionWidth]);
+      psos.push_back(pso);
+      kernels.emplace(kname, std::move(info));
+      ++added;
+    }
+    if (added > 0u) {
+      libraries.push_back(lib);
+    }
+    return true;
+  }
 };
 
 MetalModule::MetalModule() : impl_(std::make_unique<Impl>()) {}
@@ -444,38 +480,7 @@ bool MetalModule::append_source(
       return false;
     }
 
-    NSArray<NSString*>* names = [lib functionNames];
-    size_t added = 0u;
-    for (NSString* ns_name in names) {
-      id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
-      if (fn == nil || fn.functionType != MTLFunctionTypeKernel) continue;
-      const std::string kname([ns_name UTF8String]);
-      if (impl_->kernels.find(kname) != impl_->kernels.end()) {
-        err = "Catalyst-Metal: duplicate kernel name '" + kname + "' in " + label;
-        return false;
-      }
-      NSError* pso_err = nil;
-      id<MTLComputePipelineState> pso =
-          [device newComputePipelineStateWithFunction:fn error:&pso_err];
-      if (pso == nil) {
-        err = "Catalyst-Metal: failed to build PSO for '" + kname + "' (" + label + "): " +
-              ns_error_to_string(pso_err);
-        return false;
-      }
-      auto info = std::make_unique<MetalKernelInfo>();
-      info->name = kname;
-      info->pso = (__bridge void*)pso;
-      info->max_threads_per_threadgroup =
-          static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]);
-      info->thread_execution_width = static_cast<uint32_t>([pso threadExecutionWidth]);
-      impl_->psos.push_back(pso);
-      impl_->kernels.emplace(kname, std::move(info));
-      ++added;
-    }
-    if (added > 0u) {
-      impl_->libraries.push_back(lib);
-    }
-    return true;
+    return impl_->register_library(device, lib, label, err);
   }
 }
 
@@ -592,6 +597,41 @@ bool MetalModule::load_default_directory(
   }
   err += " set ANNUL_CATALYST_METAL_DIR)";
   return false;
+}
+
+bool MetalModule::load_metallib_file(
+    MetalDevice& dev, const std::string& path, std::string& err) {
+  unload();
+  if (!dev.is_initialized() || dev.raw_device() == nullptr) {
+    err = "Catalyst-Metal: cannot load metallib on uninitialized MetalDevice";
+    return false;
+  }
+  @autoreleasepool {
+    id<MTLDevice> device = (__bridge id<MTLDevice>)dev.raw_device();
+    NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
+    if (ns_path == nil) {
+      err = "Catalyst-Metal: invalid metallib path encoding";
+      return false;
+    }
+    NSURL* url = [NSURL fileURLWithPath:ns_path];
+    NSError* ns_err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithURL:url error:&ns_err];
+    if (lib == nil) {
+      err = "Catalyst-Metal: failed to load metallib (" + path + "): " +
+            ns_error_to_string(ns_err);
+      return false;
+    }
+    if (!impl_->register_library(device, lib, path, err)) {
+      unload();
+      return false;
+    }
+    if (impl_->kernels.empty()) {
+      unload();
+      err = "Catalyst-Metal: no compute kernels found in metallib " + path;
+      return false;
+    }
+    return true;
+  }
 }
 
 bool MetalModule::resolve(
