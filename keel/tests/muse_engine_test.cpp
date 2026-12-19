@@ -158,8 +158,8 @@ void run_mode_test(
     const char* label) {
   MuseGlimmerEngine engine;
   MuseInitOptions opts{};
-  opts.max_ctx = 64;
-  opts.max_batch = 32;
+  opts.max_ctx = 512;
+  opts.max_batch = 320;
   opts.max_slots = 4;
   opts.elastic_kv = true;
   opts.weight_mode = mode;
@@ -282,6 +282,31 @@ void run_mode_test(
     }
   }
   std::printf("[%s] PASS: 3-slot mixed-length batched decode exact parity!\n", label);
+
+  // FlashDecoding Split-K parity (len=300, M=1 -> n_splits=5) vs single-pass prefill (M=301 > 32 -> n_splits=1)!
+  {
+    engine.reset_all_slots();
+    std::vector<int32_t> long_p(301);
+    for (size_t i = 0; i < long_p.size(); ++i) long_p[i] = static_cast<int32_t>((i * 37u + 11u) % 128u);
+    int32_t tok_single = -1;
+    std::vector<float> logits_single;
+    assert(engine.prefill_slot(0, long_p, tok_single, &logits_single, err));
+
+    int32_t tok_split = -1;
+    std::vector<float> logits_split;
+    assert(engine.prefill_slot(1, std::span<const int32_t>(long_p.data(), 300u), tok_split, nullptr, err));
+    const int32_t last_one[1] = {long_p[300]};
+    assert(engine.prefill_slot(1, last_one, tok_split, &logits_split, err));
+
+    float split_diff = 0.0f;
+    for (size_t i = 0; i < logits_single.size(); ++i) {
+      split_diff = std::max(split_diff, std::fabs(logits_single[i] - logits_split[i]));
+    }
+    std::printf("[%s] FlashDecoding Split-K parity (len=301): tok=%d vs %d max_diff=%.2e\n",
+                label, tok_single, tok_split, split_diff);
+    assert(tok_single == tok_split);
+    assert(split_diff < 5e-2f);
+  }
 
   engine.reset_all_slots();
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \

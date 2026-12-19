@@ -222,35 +222,92 @@ int32_t sample_logits_span(
     std::mt19937_64& rng) {
   const int32_t V = static_cast<int32_t>(logits.size());
   if (V <= 0) return 0;
-  int32_t best = -1;
-  float max_l = -std::numeric_limits<float>::infinity();
-  for (int32_t i = 0; i < V; ++i) {
-    const float v = logits[static_cast<size_t>(i)];
-    if (std::isfinite(v) && (best < 0 || v > max_l)) {
-      max_l = v;
-      best = i;
+
+  auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) noexcept {
+    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+  };
+
+  if (cfg.temperature <= 1e-6) {
+    int32_t best = -1;
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (int32_t i = 0; i < V; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      if (v > max_l && std::isfinite(v)) {
+        max_l = v;
+        best = i;
+      } else if (best < 0 && std::isfinite(v)) {
+        max_l = v;
+        best = i;
+      }
     }
+    return (best < 0) ? 0 : best;
   }
-  if (best < 0) return 0;
-  if (cfg.temperature <= 1e-6) return best;
+
   const float inv_t = static_cast<float>(1.0 / cfg.temperature);
   std::vector<std::pair<float, int32_t>> probs;
-  probs.reserve(256);
-  double sum = 0.0;
-  for (int32_t i = 0; i < V; ++i) {
-    const float v = logits[static_cast<size_t>(i)];
-    if (!std::isfinite(v)) continue;
-    const float z = (v - max_l) * inv_t;
-    if (z > -20.0f) {
-      const float p = std::exp(z);
+
+  if (cfg.top_k > 0 && cfg.top_k < V) {
+    // Fast single-pass O(V) top-K selection BEFORE exp() and sort() (monotonically exact).
+    const size_t K = static_cast<size_t>(cfg.top_k);
+    probs.reserve(K);
+    for (int32_t i = 0; i < V; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      if (probs.size() < K) {
+        if (!std::isfinite(v)) continue;
+        probs.emplace_back(v, i);
+        if (probs.size() == K) std::make_heap(probs.begin(), probs.end(), better);
+      } else {
+        if (!(v >= probs.front().first)) continue;  // skips NaN and < min in 1 compare
+        if (!std::isfinite(v)) continue;
+        const std::pair<float, int32_t> cand{v, i};
+        if (better(cand, probs.front())) {
+          std::pop_heap(probs.begin(), probs.end(), better);
+          probs.back() = cand;
+          std::push_heap(probs.begin(), probs.end(), better);
+        }
+      }
+    }
+    if (probs.empty()) return 0;
+    std::sort(probs.begin(), probs.end(), better);
+    const float max_l = probs[0].first;
+    const int32_t best = probs[0].second;
+    size_t write = 0;
+    double sum = 0.0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+      const float z = (probs[i].first - max_l) * inv_t;
+      if (z > -20.0f) {
+        const float p = std::exp(z);
+        probs[write++] = {p, probs[i].second};
+        sum += p;
+      }
+    }
+    probs.resize(write);
+    if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
+  } else {
+    int32_t best = -1;
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (int32_t i = 0; i < V; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      if (std::isfinite(v) && (best < 0 || v > max_l)) {
+        max_l = v;
+        best = i;
+      }
+    }
+    if (best < 0) return 0;
+    probs.reserve(256);
+    double sum = 0.0;
+    const float logit_floor = max_l - 20.0f * static_cast<float>(cfg.temperature);
+    for (int32_t i = 0; i < V; ++i) {
+      const float v = logits[static_cast<size_t>(i)];
+      if (!(v > logit_floor) || !std::isfinite(v)) continue;
+      const float p = std::exp((v - max_l) * inv_t);
       probs.emplace_back(p, i);
       sum += p;
     }
+    if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
+    std::sort(probs.begin(), probs.end(), better);
   }
-  if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
-  std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) {
-    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-  });
+
   size_t keep = probs.size();
   if (cfg.top_k > 0 && static_cast<size_t>(cfg.top_k) < keep) {
     keep = static_cast<size_t>(cfg.top_k);
@@ -1957,6 +2014,34 @@ int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) 
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "  tg 64 (B=1) : " << std::fixed << std::setprecision(2)
+              << (1000.0 * n_gen / ms) << " tok/s  (" << ms << " ms, " << (ms / n_gen) << " ms/tok)\n";
+  }
+
+  // 2b. Long-context single-slot decode at ctx=5120 (exercises FlashDecoding Split-K across full+SWA layers)
+  if (opts.ctx >= 5120 + 64) {
+    engine.reset_all_slots();
+    std::vector<int32_t> prompt(5120);
+    for (int32_t i = 0; i < 5120; ++i) prompt[static_cast<size_t>(i)] = 1000 + (i % 4096);
+    int32_t cur = 0;
+    const auto tp0 = std::chrono::steady_clock::now();
+    if (!engine.prefill_slot(0, prompt, cur, nullptr, err)) {
+      std::cerr << "ctx5120 prefill failed: " << err << "\n";
+      return 1;
+    }
+    const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    const int32_t n_gen = 32;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int32_t i = 0; i < n_gen; ++i) {
+      const int32_t one[1] = {cur};
+      if (!engine.prefill_slot(0, one, cur, nullptr, err)) {
+        std::cerr << "tg32@5k failed: " << err << "\n";
+        return 1;
+      }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "  pp5120      : " << std::fixed << std::setprecision(2)
+              << (1000.0 * 5120 / pms) << " tok/s  (" << pms << " ms)\n";
+    std::cout << "  tg 32 @5k   : " << std::fixed << std::setprecision(2)
               << (1000.0 * n_gen / ms) << " tok/s  (" << ms << " ms, " << (ms / n_gen) << " ms/tok)\n";
   }
 

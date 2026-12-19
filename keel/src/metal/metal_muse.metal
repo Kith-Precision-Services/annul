@@ -1003,6 +1003,235 @@ kernel void k_muse_gqa16_wmma_attn_gate(
 }
 
 // ---------------------------------------------------------------------------
+// 7b. FlashDecoding Split-K Phase 1 (Metal): partitions seq_len across tgid.z
+// so single-request and small-batch decode saturates all GPU cores at 2K..1M context.
+// Grid: (n_kv, M, n_splits), Block: 128.
+// ---------------------------------------------------------------------------
+
+struct MuseGqaFlashSplitArgs {
+  device const float*   qkvg;
+  device const ushort*  k_cache_single;
+  device const ushort*  v_cache_single;
+  device const ulong*   slot_k_ptrs;
+  device const ulong*   slot_v_ptrs;
+  device const int*     slot_pos;
+  device float*         o_part;
+  device float*         m_part;
+  device float*         l_part;
+  int                   pos0;
+  int                   M;
+  int                   n_heads;
+  int                   n_kv;
+  int                   head_dim;
+  int                   swa_window;
+  int                   swa_ring_cap;
+  int                   n_splits;
+  int                   full_page_toks;
+};
+
+kernel void k_muse_gqa16_flash_split(
+    constant MuseGqaFlashSplitArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int kvh = int(tgid.x);
+  const int m = int(tgid.y);
+  const int split_id = int(tgid.z);
+  if (kvh >= a.n_kv || m >= a.M || split_id >= a.n_splits) return;
+
+  const int G = a.n_heads / a.n_kv;
+  const int q_base = kvh * G;
+
+  const int pos = (a.slot_pos != nullptr) ? a.slot_pos[m] : (a.pos0 + m);
+  const int t_end = pos + 1;
+  const int t_start = (a.swa_window > 0 && t_end > a.swa_window) ? (t_end - a.swa_window) : 0;
+  const int seq_len = t_end - t_start;
+  const int chunk = (seq_len + a.n_splits - 1) / a.n_splits;
+  const int s_lo = split_id * chunk;
+  const int s_hi = min(seq_len, s_lo + chunk);
+  const int range_len = s_hi - s_lo;
+
+  if (range_len <= 0) {
+    if (int(tid) < G) {
+      const ulong ml_idx = (ulong(m) * ulong(a.n_heads) + ulong(q_base + int(tid))) * ulong(a.n_splits) + ulong(split_id);
+      a.m_part[ml_idx] = -1e30f;
+      a.l_part[ml_idx] = 0.0f;
+    }
+    return;
+  }
+
+  const int qdim = a.n_heads * a.head_dim;
+  const int kvdim = a.n_kv * a.head_dim;
+  const int stride = 2 * qdim + 2 * kvdim;
+  device const float* q_ptr = a.qkvg + ulong(m) * ulong(stride) + ulong(q_base) * ulong(a.head_dim);
+  device const ushort* kc = (a.slot_k_ptrs != nullptr)
+                                ? (device const ushort*)a.slot_k_ptrs[m]
+                                : a.k_cache_single;
+  device const ushort* vc = (a.slot_v_ptrs != nullptr)
+                                ? (device const ushort*)a.slot_v_ptrs[m]
+                                : a.v_cache_single;
+
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+
+  const float scale = rsqrt(float(a.head_dim));
+  const int d4 = int(lane) << 2;
+  const int gh0 = int(sg) * 4;
+
+  float4 qv[4];
+  float4 ov[4];
+  float run_max[4];
+  float run_sum[4];
+  for (int h = 0; h < 4; ++h) {
+    const int gh = gh0 + h;
+    if (gh < G) {
+      device const float* qp = q_ptr + ulong(gh) * 128ul + ulong(d4);
+      qv[h] = float4(qp[0], qp[1], qp[2], qp[3]) * scale;
+    } else {
+      qv[h] = float4(0.0f);
+    }
+    ov[h] = float4(0.0f);
+    run_max[h] = -1e30f;
+    run_sum[h] = 0.0f;
+  }
+
+  const int t_base = t_start + s_lo;
+  for (int tb = 0; tb < range_len; tb += 16) {
+    const int t_cnt = min(16, range_len - tb);
+    for (int idx = int(tid); idx < t_cnt * 32; idx += 128) {
+      const int ti = idx >> 5;
+      const int col4 = (idx & 31) << 2;
+      const int t_abs = t_base + tb + ti;
+      device const ushort* kr =
+          muse_kv_row_ro(kc, t_abs, kvdim, a.swa_ring_cap, a.full_page_toks) + ulong(kvh) * 128ul + ulong(col4);
+      device const ushort* vr =
+          muse_kv_row_ro(vc, t_abs, kvdim, a.swa_ring_cap, a.full_page_toks) + ulong(kvh) * 128ul + ulong(col4);
+      for (int j = 0; j < 4; ++j) {
+        sK[ti][col4 + j] = as_type<half>(kr[j]);
+        sV[ti][col4 + j] = as_type<half>(vr[j]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int ti = 0; ti < t_cnt; ++ti) {
+      const float4 kv = float4(float(sK[ti][d4 + 0]), float(sK[ti][d4 + 1]),
+                               float(sK[ti][d4 + 2]), float(sK[ti][d4 + 3]));
+      const float4 vv = float4(float(sV[ti][d4 + 0]), float(sV[ti][d4 + 1]),
+                               float(sV[ti][d4 + 2]), float(sV[ti][d4 + 3]));
+      for (int h = 0; h < 4; ++h) {
+        if (gh0 + h < G) {
+          const float score = simd_sum(dot(qv[h], kv));
+          const float new_max = max(run_max[h], score);
+          const float alpha = exp(run_max[h] - new_max);
+          const float p = exp(score - new_max);
+          run_sum[h] = run_sum[h] * alpha + p;
+          run_max[h] = new_max;
+          ov[h] = ov[h] * alpha + p * vv;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (int h = 0; h < 4; ++h) {
+    const int gh = gh0 + h;
+    if (gh < G) {
+      const ulong ml_idx = (ulong(m) * ulong(a.n_heads) + ulong(q_base + gh)) * ulong(a.n_splits) + ulong(split_id);
+      const ulong o_base = ml_idx * 128ul + ulong(d4);
+      a.o_part[o_base + 0] = ov[h].x;
+      a.o_part[o_base + 1] = ov[h].y;
+      a.o_part[o_base + 2] = ov[h].z;
+      a.o_part[o_base + 3] = ov[h].w;
+      if (lane == 0u) {
+        a.m_part[ml_idx] = run_max[h];
+        a.l_part[ml_idx] = run_sum[h];
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7c. FlashDecoding Split-K Phase 2 (Metal): Exact LSE reduction + * sigmoid(gate).
+// Grid: (n_heads, M, 1), Block: 128.
+// ---------------------------------------------------------------------------
+
+struct MuseGqaFlashReduceArgs {
+  device const float*  qkvg;
+  device const float*  o_part;
+  device const float*  m_part;
+  device const float*  l_part;
+  device float*        out_f32;
+  device ushort*       out_f16;
+  device ushort*       out_bf16;
+  int                  M;
+  int                  n_heads;
+  int                  n_kv;
+  int                  head_dim;
+  int                  n_splits;
+};
+
+kernel void k_muse_gqa16_flash_reduce_gate(
+    constant MuseGqaFlashReduceArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int qh = int(tgid.x);
+  const int m = int(tgid.y);
+  const int d = int(tid);
+  if (qh >= a.n_heads || m >= a.M || d >= a.head_dim) return;
+
+  threadgroup float s_m[64];
+  threadgroup float s_l[64];
+  threadgroup float s_w[64];
+  threadgroup float s_inv_l;
+
+  const ulong ml_base = (ulong(m) * ulong(a.n_heads) + ulong(qh)) * ulong(a.n_splits);
+  if (d < a.n_splits) {
+    s_m[d] = a.m_part[ml_base + ulong(d)];
+    s_l[d] = a.l_part[ml_base + ulong(d)];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (d == 0) {
+    float m_tot = -1e30f;
+    for (int s = 0; s < a.n_splits; ++s) {
+      if (s_l[s] > 0.0f) m_tot = max(m_tot, s_m[s]);
+    }
+    float l_tot = 0.0f;
+    for (int s = 0; s < a.n_splits; ++s) {
+      if (s_l[s] > 0.0f) {
+        const float w = exp(s_m[s] - m_tot);
+        s_w[s] = w;
+        l_tot = fma(w, s_l[s], l_tot);
+      } else {
+        s_w[s] = 0.0f;
+      }
+    }
+    s_inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float o_acc = 0.0f;
+  const ulong o_base = ml_base * ulong(a.head_dim) + ulong(d);
+  for (int s = 0; s < a.n_splits; ++s) {
+    const float w = s_w[s];
+    if (w > 0.0f) {
+      o_acc = fma(w, a.o_part[o_base + ulong(s) * ulong(a.head_dim)], o_acc);
+    }
+  }
+
+  const int qdim = a.n_heads * a.head_dim;
+  const int kvdim = a.n_kv * a.head_dim;
+  const int stride = 2 * qdim + 2 * kvdim;
+  const float g = a.qkvg[ulong(m) * ulong(stride) + ulong(qdim) + ulong(qh) * ulong(a.head_dim) + ulong(d)];
+  const float v = (o_acc * s_inv_l) * muse_sigmoid(g);
+  const ulong out_idx = ulong(m) * ulong(qdim) + ulong(qh) * ulong(a.head_dim) + ulong(d);
+  a.out_f32[out_idx] = v;
+  if (a.out_f16 != nullptr) a.out_f16[out_idx] = f32_to_f16(v);
+  if (a.out_bf16 != nullptr) a.out_bf16[out_idx] = f32_to_bf16(v);
+}
+
+// ---------------------------------------------------------------------------
 // 8. Fused SwiGLU on concatenated [M, 2*H] -> f32 + f16 + bf16.
 // Grid: ((H + 255) / 256, M, 1), Block: 256.
 // ---------------------------------------------------------------------------

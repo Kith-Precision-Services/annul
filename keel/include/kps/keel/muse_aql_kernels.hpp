@@ -1437,13 +1437,292 @@ extern "C" __global__ void __launch_bounds__(64) k_muse_qk_norm_rope_kv_write(
 }
 
 // ---------------------------------------------------------------------------
-// 7. Hardware FP16 WMMA 16:1 GQA FlashAttention + Fused * sigmoid(gate).
+// 7. Hardware FP16 WMMA / Native CUDA MMA 16:1 GQA FlashAttention + Fused * sigmoid(gate).
 // Works for n_heads / n_kv <= 16 and head_dim == 128 (Muse Glimmer 1.5: 32:2 = 16:1!).
-// Each WG (128 threads = 4 wave32s) owns 1 KV head and all G = (n_heads/n_kv) Q heads for token m!
-// Uses v_wmma_f32_16x16x16_f16_w32 for Q*K^T (16 Q heads x 16 KV positions in 1 instruction!)
-// and P*V (16 Q heads x 128 head_dim), fusing * sigmoid(G) before writing attn_out!
-// Grid: (n_kv, M, 1), Block: 128.
+// Each WG (128 threads = 4 wave32s) owns 1 KV head and all G = (n_heads/n_kv) Q heads for token m.
+// Shared helper `muse_gqa16_attn_range` runs vectorized uint4 KV loads + zero-shuffle native
+// Ampere/Blackwell mma.sync.m16n8k16 (CUDA) or 1-cycle v_wmma_f32_16x16x16_f16_w32 (RDNA3.5)
+// over an arbitrary KV range [t_base, t_base + range_len), powering BOTH:
+//   - k_muse_gqa16_wmma_attn_gate   (single-pass direct fused * sigmoid(gate), grid=(n_kv, M, 1))
+//   - k_muse_gqa16_flash_split      (FlashDecoding Split-K over seq_len, grid=(n_kv, M, n_splits))
+//   - k_muse_gqa16_flash_reduce_gate(exact LSE reduction + * sigmoid(gate), grid=(n_heads, M, 1))
 // ---------------------------------------------------------------------------
+struct MuseGqa16Shared {
+  uint16_t sQ[16][136];
+  union {
+    uint16_t k[16][136];
+    uint16_t vt[128][20];
+  } sKV;
+  float sS[4][16][16];
+  uint16_t sP[16][20];
+  float s_m[16];
+  float s_l[16];
+  float s_alpha[16];
+};
+
+__device__ __forceinline__ void muse_gqa16_load_q_init(
+    MuseGqa16Shared& sh,
+    const float* __restrict__ q_ptr,
+    int32_t G,
+    int32_t head_dim,
+    int32_t tid) noexcept {
+  const float scale = rsqrtf(static_cast<float>(head_dim));
+  // 128 threads load 16 * 128 = 2048 floats via 256 float4 loads (2 per thread).
+  const int32_t col4 = (tid & 31) << 2;
+  const int32_t gh_base = tid >> 5;
+#pragma unroll
+  for (int32_t r = 0; r < 4; ++r) {
+    const int32_t gh = gh_base + r * 4;
+    if (gh < G) {
+      const float4 qv = *reinterpret_cast<const float4*>(q_ptr + static_cast<size_t>(gh) * 128u + col4);
+      sh.sQ[gh][col4 + 0] = dev_f32_to_f16(qv.x * scale);
+      sh.sQ[gh][col4 + 1] = dev_f32_to_f16(qv.y * scale);
+      sh.sQ[gh][col4 + 2] = dev_f32_to_f16(qv.z * scale);
+      sh.sQ[gh][col4 + 3] = dev_f32_to_f16(qv.w * scale);
+    } else {
+      sh.sQ[gh][col4 + 0] = 0u;
+      sh.sQ[gh][col4 + 1] = 0u;
+      sh.sQ[gh][col4 + 2] = 0u;
+      sh.sQ[gh][col4 + 3] = 0u;
+    }
+  }
+  if (tid < 16) {
+    sh.s_m[tid] = -1e30f;
+    sh.s_l[tid] = 0.0f;
+    sh.s_alpha[tid] = 0.0f;
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ void muse_gqa16_load_k_tile(
+    MuseGqa16Shared& sh,
+    const uint16_t* __restrict__ kc,
+    int32_t t_base,
+    int32_t t_cnt,
+    int32_t kvdim,
+    int32_t kvh,
+    int32_t swa_ring_cap,
+    int32_t tid) noexcept {
+  // 16 tokens * 128 FP16 = 256 uint4s -> 2 vectorized 128-bit loads per thread.
+  const int32_t ti0 = tid >> 4;          // 0..7
+  const int32_t d8 = (tid & 15) << 3;    // 0..120 (multiple of 8 FP16 = 16 bytes)
+  const size_t kh_off = static_cast<size_t>(kvh) * 128u + static_cast<size_t>(d8);
+#pragma unroll
+  for (int32_t pass = 0; pass < 2; ++pass) {
+    const int32_t ti = ti0 + pass * 8;
+    uint4 v = {0u, 0u, 0u, 0u};
+    if (ti < t_cnt) {
+      const int32_t t_abs = t_base + ti;
+      const int32_t slot_t = (swa_ring_cap > 0) ? (t_abs % swa_ring_cap) : t_abs;
+      v = *reinterpret_cast<const uint4*>(kc + static_cast<size_t>(slot_t) * kvdim + kh_off);
+    }
+    *reinterpret_cast<uint4*>(&sh.sKV.k[ti][d8]) = v;
+  }
+}
+
+__device__ __forceinline__ void muse_gqa16_load_vt_tile(
+    MuseGqa16Shared& sh,
+    const uint16_t* __restrict__ vc,
+    int32_t t_base,
+    int32_t t_cnt,
+    int32_t kvdim,
+    int32_t kvh,
+    int32_t swa_ring_cap,
+    int32_t tid) noexcept {
+  const int32_t ti0 = tid >> 4;
+  const int32_t d8 = (tid & 15) << 3;
+  const size_t kh_off = static_cast<size_t>(kvh) * 128u + static_cast<size_t>(d8);
+#pragma unroll
+  for (int32_t pass = 0; pass < 2; ++pass) {
+    const int32_t ti = ti0 + pass * 8;
+    uint4 v = {0u, 0u, 0u, 0u};
+    if (ti < t_cnt) {
+      const int32_t t_abs = t_base + ti;
+      const int32_t slot_t = (swa_ring_cap > 0) ? (t_abs % swa_ring_cap) : t_abs;
+      v = *reinterpret_cast<const uint4*>(vc + static_cast<size_t>(slot_t) * kvdim + kh_off);
+    }
+    sh.sKV.vt[d8 + 0][ti] = static_cast<uint16_t>(v.x & 0xFFFFu);
+    sh.sKV.vt[d8 + 1][ti] = static_cast<uint16_t>(v.x >> 16u);
+    sh.sKV.vt[d8 + 2][ti] = static_cast<uint16_t>(v.y & 0xFFFFu);
+    sh.sKV.vt[d8 + 3][ti] = static_cast<uint16_t>(v.y >> 16u);
+    sh.sKV.vt[d8 + 4][ti] = static_cast<uint16_t>(v.z & 0xFFFFu);
+    sh.sKV.vt[d8 + 5][ti] = static_cast<uint16_t>(v.z >> 16u);
+    sh.sKV.vt[d8 + 6][ti] = static_cast<uint16_t>(v.w & 0xFFFFu);
+    sh.sKV.vt[d8 + 7][ti] = static_cast<uint16_t>(v.w >> 16u);
+  }
+}
+
+__device__ __forceinline__ void muse_gqa16_online_softmax(
+    MuseGqa16Shared& sh,
+    int32_t t_cnt,
+    int32_t tid) noexcept {
+  if (tid < 16) {
+    const int32_t gh = tid;
+    float row_max = sh.s_m[gh];
+    float vals[16];
+#pragma unroll
+    for (int32_t ti = 0; ti < 16; ++ti) {
+      if (ti < t_cnt) {
+        const float v = sh.sS[0][gh][ti] + sh.sS[1][gh][ti] + sh.sS[2][gh][ti] + sh.sS[3][gh][ti];
+        vals[ti] = v;
+        row_max = fmaxf(row_max, v);
+      } else {
+        vals[ti] = -1e30f;
+      }
+    }
+    const float alpha = __expf(sh.s_m[gh] - row_max);
+    float row_sum = sh.s_l[gh] * alpha;
+#pragma unroll
+    for (int32_t ti = 0; ti < 16; ++ti) {
+      const float p = (ti < t_cnt) ? __expf(vals[ti] - row_max) : 0.0f;
+      row_sum += p;
+      sh.sP[gh][ti] = dev_f32_to_f16(p);
+    }
+    sh.s_m[gh] = row_max;
+    sh.s_l[gh] = row_sum;
+    sh.s_alpha[gh] = alpha;
+  }
+}
+
+#if defined(__CUDACC__)
+__device__ __forceinline__ void muse_gqa16_attn_range_cuda(
+    MuseGqa16Shared& sh,
+    const uint16_t* __restrict__ kc,
+    const uint16_t* __restrict__ vc,
+    int32_t t_base,
+    int32_t range_len,
+    int32_t kvdim,
+    int32_t kvh,
+    int32_t swa_ring_cap,
+    int32_t tid,
+    int32_t wave,
+    int32_t lane,
+    float o_c[4][4]) noexcept {
+  const int32_t gid = lane >> 2;     // 0..7
+  const int32_t tid4 = lane & 3;     // 0..3
+  const int32_t d_base = wave * 32;
+  const int32_t c0 = tid4 * 2;
+#pragma unroll
+  for (int32_t t = 0; t < 4; ++t) {
+    o_c[t][0] = 0.0f; o_c[t][1] = 0.0f; o_c[t][2] = 0.0f; o_c[t][3] = 0.0f;
+  }
+
+  for (int32_t tb = 0; tb < range_len; tb += 16) {
+    const int32_t t_cnt = min(16, range_len - tb);
+    muse_gqa16_load_k_tile(sh, kc, t_base + tb, t_cnt, kvdim, kvh, swa_ring_cap, tid);
+    __syncthreads();
+
+    // Native zero-shuffle Ampere/Blackwell Tensor Core Q*K^T (2 K-steps of 16 per warp = 32 dims)
+    float sc_lo[4] = {0.f, 0.f, 0.f, 0.f};
+    float sc_hi[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int32_t ks = 0; ks < 32; ks += 16) {
+      const int32_t d = d_base + ks;
+      uint32_t a0, a1, a2, a3;
+      muse_cuda_load_a_m16k16(&sh.sQ[0][d], 136, gid, tid4, a0, a1, a2, a3);
+      const uint32_t b0_lo = *reinterpret_cast<const uint32_t*>(&sh.sKV.k[gid][d + c0]);
+      const uint32_t b1_lo = *reinterpret_cast<const uint32_t*>(&sh.sKV.k[gid][d + c0 + 8]);
+      const uint32_t b0_hi = *reinterpret_cast<const uint32_t*>(&sh.sKV.k[gid + 8][d + c0]);
+      const uint32_t b1_hi = *reinterpret_cast<const uint32_t*>(&sh.sKV.k[gid + 8][d + c0 + 8]);
+      muse_cuda_mma_m16n8k16_f32_f16(sc_lo, a0, a1, a2, a3, b0_lo, b1_lo, sc_lo);
+      muse_cuda_mma_m16n8k16_f32_f16(sc_hi, a0, a1, a2, a3, b0_hi, b1_hi, sc_hi);
+    }
+    sh.sS[wave][gid][c0]         = sc_lo[0];
+    sh.sS[wave][gid][c0 + 1]     = sc_lo[1];
+    sh.sS[wave][gid + 8][c0]     = sc_lo[2];
+    sh.sS[wave][gid + 8][c0 + 1] = sc_lo[3];
+    sh.sS[wave][gid][c0 + 8]     = sc_hi[0];
+    sh.sS[wave][gid][c0 + 9]     = sc_hi[1];
+    sh.sS[wave][gid + 8][c0 + 8] = sc_hi[2];
+    sh.sS[wave][gid + 8][c0 + 9] = sc_hi[3];
+    __syncthreads();
+
+    muse_gqa16_online_softmax(sh, t_cnt, tid);
+    muse_gqa16_load_vt_tile(sh, vc, t_base + tb, t_cnt, kvdim, kvh, swa_ring_cap, tid);
+    __syncthreads();
+
+    const float a_lo = sh.s_alpha[gid];
+    const float a_hi = sh.s_alpha[gid + 8];
+#pragma unroll
+    for (int32_t t = 0; t < 4; ++t) {
+      o_c[t][0] *= a_lo; o_c[t][1] *= a_lo;
+      o_c[t][2] *= a_hi; o_c[t][3] *= a_hi;
+    }
+
+    uint32_t pa0, pa1, pa2, pa3;
+    muse_cuda_load_a_m16k16(&sh.sP[0][0], 20, gid, tid4, pa0, pa1, pa2, pa3);
+#pragma unroll
+    for (int32_t t = 0; t < 4; ++t) {
+      const int32_t dr = d_base + t * 8 + gid;
+      const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(&sh.sKV.vt[dr][c0]);
+      const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(&sh.sKV.vt[dr][c0 + 8]);
+      muse_cuda_mma_m16n8k16_f32_f16(o_c[t], pa0, pa1, pa2, pa3, vb0, vb1, o_c[t]);
+    }
+    __syncthreads();
+  }
+}
+#else
+__device__ __forceinline__ void muse_gqa16_attn_range_hip(
+    MuseGqa16Shared& sh,
+    const uint16_t* __restrict__ kc,
+    const uint16_t* __restrict__ vc,
+    int32_t t_base,
+    int32_t range_len,
+    int32_t kvdim,
+    int32_t kvh,
+    int32_t swa_ring_cap,
+    int32_t tid,
+    int32_t wave,
+    int32_t lane,
+    f32_vec8_t& o0,
+    f32_vec8_t& o1) noexcept {
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t d_base = wave * 32;
+  o0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  o1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  for (int32_t tb = 0; tb < range_len; tb += 16) {
+    const int32_t t_cnt = min(16, range_len - tb);
+    muse_gqa16_load_k_tile(sh, kc, t_base + tb, t_cnt, kvdim, kvh, swa_ring_cap, tid);
+    __syncthreads();
+
+    f32_vec8_t sc_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    fp16_vec16_t qa, kb;
+    __builtin_memcpy(&qa, &sh.sQ[l16][d_base + 0], 32);
+    __builtin_memcpy(&kb, &sh.sKV.k[l16][d_base + 0], 32);
+    sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
+    __builtin_memcpy(&qa, &sh.sQ[l16][d_base + 16], 32);
+    __builtin_memcpy(&kb, &sh.sKV.k[l16][d_base + 16], 32);
+    sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k) {
+      sh.sS[wave][k * 2 + lhi][l16] = sc_acc[k];
+    }
+    __syncthreads();
+
+    muse_gqa16_online_softmax(sh, t_cnt, tid);
+    muse_gqa16_load_vt_tile(sh, vc, t_base + tb, t_cnt, kvdim, kvh, swa_ring_cap, tid);
+    __syncthreads();
+
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k) {
+      const float a = sh.s_alpha[k * 2 + lhi];
+      o0[k] *= a;
+      o1[k] *= a;
+    }
+    fp16_vec16_t pa, vb0, vb1;
+    __builtin_memcpy(&pa, &sh.sP[l16][0], 32);
+    __builtin_memcpy(&vb0, &sh.sKV.vt[d_base + l16][0], 32);
+    __builtin_memcpy(&vb1, &sh.sKV.vt[d_base + 16 + l16][0], 32);
+    o0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb0, o0);
+    o1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb1, o1);
+    __syncthreads();
+  }
+}
+#endif
+
+// Grid: (n_kv, M, 1), Block: 128.
 extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_wmma_attn_gate(
     const float* __restrict__ qkvg,
     const uint16_t* __restrict__ k_cache_single,
@@ -1465,7 +1744,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_wmma_attn_gate(
   const int32_t m = static_cast<int32_t>(blockIdx.y);
   if (kvh >= n_kv || m >= M) return;
 
-  const int32_t G = n_heads / n_kv;  // 16 for Muse Glimmer 1.5
+  const int32_t G = n_heads / n_kv;
   const int32_t q_base = kvh * G;
   const int32_t qdim = n_heads * head_dim;
   const int32_t kvdim = n_kv * head_dim;
@@ -1484,159 +1763,249 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_wmma_attn_gate(
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
+  __shared__ MuseGqa16Shared sh;
+  muse_gqa16_load_q_init(sh, q_ptr, G, head_dim, tid);
+
+  const int32_t d_base = wave * 32;
+
+#if defined(__CUDACC__)
+  float o_c[4][4];
+  muse_gqa16_attn_range_cuda(sh, kc, vc, t_start, seq_len, kvdim, kvh, swa_ring_cap, tid, wave, lane, o_c);
+  float* om = out_f32 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim;
+  uint16_t* of = out_f16 ? (out_f16 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim) : nullptr;
+  uint16_t* ob = out_bf16 ? (out_bf16 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim) : nullptr;
+  const int32_t gid = lane >> 2;
+  const int32_t c0 = (lane & 3) * 2;
+  const float inv0 = (sh.s_l[gid] > 0.0f) ? (1.0f / sh.s_l[gid]) : 0.0f;
+  const float inv1 = (sh.s_l[gid + 8] > 0.0f) ? (1.0f / sh.s_l[gid + 8]) : 0.0f;
+#pragma unroll
+  for (int32_t t = 0; t < 4; ++t) {
+    const int32_t col0 = d_base + t * 8 + c0;
+    if (gid < G) {
+      const size_t i0 = static_cast<size_t>(gid) * 128u + col0;
+      const float v0 = (o_c[t][0] * inv0) * muse_sigmoid(g_ptr[i0]);
+      const float v1 = (o_c[t][1] * inv0) * muse_sigmoid(g_ptr[i0 + 1]);
+      om[i0] = v0; om[i0 + 1] = v1;
+      if (of) { of[i0] = dev_f32_to_f16(v0); of[i0 + 1] = dev_f32_to_f16(v1); }
+      if (ob) { ob[i0] = dev_f32_to_bf16_rn(v0); ob[i0 + 1] = dev_f32_to_bf16_rn(v1); }
+    }
+    if (gid + 8 < G) {
+      const size_t i1 = static_cast<size_t>(gid + 8) * 128u + col0;
+      const float v2 = (o_c[t][2] * inv1) * muse_sigmoid(g_ptr[i1]);
+      const float v3 = (o_c[t][3] * inv1) * muse_sigmoid(g_ptr[i1 + 1]);
+      om[i1] = v2; om[i1 + 1] = v3;
+      if (of) { of[i1] = dev_f32_to_f16(v2); of[i1 + 1] = dev_f32_to_f16(v3); }
+      if (ob) { ob[i1] = dev_f32_to_bf16_rn(v2); ob[i1 + 1] = dev_f32_to_bf16_rn(v3); }
+    }
+  }
+#else
+  f32_vec8_t o0, o1;
+  muse_gqa16_attn_range_hip(sh, kc, vc, t_start, seq_len, kvdim, kvh, swa_ring_cap, tid, wave, lane, o0, o1);
+  float* om = out_f32 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim;
+  uint16_t* of = out_f16 ? (out_f16 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim) : nullptr;
+  uint16_t* ob = out_bf16 ? (out_bf16 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim) : nullptr;
   const int32_t l16 = lane & 15;
   const int32_t lhi = lane >> 4;
-
-  // LDS: sQ[16][136] (4.35 KiB) + sKV[16][136] (4.35 KiB) + sS[4][16][16] (4 KiB) + sP[16][16] FP16 (512 B)
-  // + running max/sum/scale per Q head (16 * 3 floats)
-  __shared__ uint16_t sQ[16][136];
-  __shared__ uint16_t sKV[16][136];
-  __shared__ float sS[4][16][16];
-  __shared__ uint16_t sP[16][16];
-  __shared__ float s_m[16];
-  __shared__ float s_l[16];
-  __shared__ float s_alpha[16];
-
-  const float scale = rsqrtf(static_cast<float>(head_dim));
-  // Load Q[0..G-1][0..head_dim-1] into sQ as FP16 (128 threads -> 16*128/128 = 16 elems/thread)
-  for (int32_t idx = tid; idx < 16 * head_dim; idx += 128) {
-    const int32_t gh = idx / head_dim;
-    const int32_t d = idx % head_dim;
-    const float qv = (gh < G) ? (q_ptr[static_cast<size_t>(gh) * head_dim + d] * scale) : 0.0f;
-    sQ[gh][d] = dev_f32_to_f16(qv);
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    const int32_t gh = k * 2 + lhi;
+    if (gh < G) {
+      const float inv_l = (sh.s_l[gh] > 0.0f) ? (1.0f / sh.s_l[gh]) : 0.0f;
+      const size_t idx0 = static_cast<size_t>(gh) * 128u + d_base + l16;
+      const size_t idx1 = idx0 + 16;
+      const float v0 = (o0[k] * inv_l) * muse_sigmoid(g_ptr[idx0]);
+      const float v1 = (o1[k] * inv_l) * muse_sigmoid(g_ptr[idx1]);
+      om[idx0] = v0; om[idx1] = v1;
+      if (of) { of[idx0] = dev_f32_to_f16(v0); of[idx1] = dev_f32_to_f16(v1); }
+      if (ob) { ob[idx0] = dev_f32_to_bf16_rn(v0); ob[idx1] = dev_f32_to_bf16_rn(v1); }
+    }
   }
-  if (tid < 16) {
-    s_m[tid] = -1e30f;
-    s_l[tid] = 0.0f;
-    s_alpha[tid] = 0.0f;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 7b. FlashDecoding Split-K Phase 1: partitions seq_len across blockIdx.z in [0..n_splits-1]
+// so single-request and small-batch decode saturates all GPU SMs / CUs at 2K..1M context!
+// Grid: (n_kv, M, n_splits), Block: 128.
+// Partial buffers:
+//   o_part: [M, n_heads, n_splits, head_dim] F32 (unnormalized sum exp(s - m_split) * V)
+//   m_part: [M, n_heads, n_splits] F32
+//   l_part: [M, n_heads, n_splits] F32
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_split(
+    const float* __restrict__ qkvg,
+    const uint16_t* __restrict__ k_cache_single,
+    const uint16_t* __restrict__ v_cache_single,
+    const uint64_t* __restrict__ slot_k_ptrs,
+    const uint64_t* __restrict__ slot_v_ptrs,
+    const int32_t* __restrict__ slot_pos,
+    float* __restrict__ o_part,
+    float* __restrict__ m_part,
+    float* __restrict__ l_part,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t n_splits) {
+  const int32_t kvh = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  const int32_t split_id = static_cast<int32_t>(blockIdx.z);
+  if (kvh >= n_kv || m >= M || split_id >= n_splits) return;
+
+  const int32_t G = n_heads / n_kv;
+  const int32_t q_base = kvh * G;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+  const int32_t pos = slot_pos ? slot_pos[m] : (pos0 + m);
+  const int32_t t_end = pos + 1;
+  const int32_t t_start = (swa_window > 0 && t_end > swa_window) ? (t_end - swa_window) : 0;
+  const int32_t seq_len = t_end - t_start;
+  const int32_t chunk = (seq_len + n_splits - 1) / n_splits;
+  const int32_t s_lo = split_id * chunk;
+  const int32_t s_hi = min(seq_len, s_lo + chunk);
+  const int32_t range_len = s_hi - s_lo;
+
+  if (range_len <= 0) {
+    if (tid < G) {
+      const size_t ml_idx = (static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + tid)) * n_splits + split_id;
+      m_part[ml_idx] = -1e30f;
+      l_part[ml_idx] = 0.0f;
+    }
+    return;
+  }
+
+  const int32_t qdim = n_heads * head_dim;
+  const int32_t kvdim = n_kv * head_dim;
+  const int32_t stride = 2 * qdim + 2 * kvdim;
+  const float* q_ptr = qkvg + static_cast<size_t>(m) * stride + static_cast<size_t>(q_base) * head_dim;
+  const uint16_t* kc = slot_k_ptrs ? reinterpret_cast<const uint16_t*>(slot_k_ptrs[m]) : k_cache_single;
+  const uint16_t* vc = slot_v_ptrs ? reinterpret_cast<const uint16_t*>(slot_v_ptrs[m]) : v_cache_single;
+
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t d_base = wave * 32;
+  __shared__ MuseGqa16Shared sh;
+  muse_gqa16_load_q_init(sh, q_ptr, G, head_dim, tid);
+
+#if defined(__CUDACC__)
+  float o_c[4][4];
+  muse_gqa16_attn_range_cuda(sh, kc, vc, t_start + s_lo, range_len, kvdim, kvh, swa_ring_cap, tid, wave, lane, o_c);
+  const int32_t gid = lane >> 2;
+  const int32_t c0 = (lane & 3) * 2;
+#pragma unroll
+  for (int32_t t = 0; t < 4; ++t) {
+    const int32_t col0 = d_base + t * 8 + c0;
+    if (gid < G) {
+      const size_t o_base =
+          ((static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + gid)) * n_splits + split_id) * 128u;
+      o_part[o_base + col0] = o_c[t][0];
+      o_part[o_base + col0 + 1] = o_c[t][1];
+    }
+    if (gid + 8 < G) {
+      const size_t o_base =
+          ((static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + gid + 8)) * n_splits + split_id) * 128u;
+      o_part[o_base + col0] = o_c[t][2];
+      o_part[o_base + col0 + 1] = o_c[t][3];
+    }
+  }
+#else
+  f32_vec8_t o0, o1;
+  muse_gqa16_attn_range_hip(sh, kc, vc, t_start + s_lo, range_len, kvdim, kvh, swa_ring_cap, tid, wave, lane, o0, o1);
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    const int32_t gh = k * 2 + lhi;
+    if (gh < G) {
+      const size_t o_base =
+          ((static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + gh)) * n_splits + split_id) * 128u;
+      o_part[o_base + d_base + l16] = o0[k];
+      o_part[o_base + d_base + 16 + l16] = o1[k];
+    }
+  }
+#endif
+  if (tid < G) {
+    const size_t ml_idx = (static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + tid)) * n_splits + split_id;
+    m_part[ml_idx] = sh.s_m[tid];
+    l_part[ml_idx] = sh.s_l[tid];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7c. FlashDecoding Split-K Phase 2: Exact LSE reduction across n_splits <= 64
+// + fused * sigmoid(gate) -> out_f32 / out_f16 / out_bf16.
+// Grid: (n_heads, M, 1), Block: 128 (1 thread per head_dim element!).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_reduce_gate(
+    const float* __restrict__ qkvg,
+    const float* __restrict__ o_part,
+    const float* __restrict__ m_part,
+    const float* __restrict__ l_part,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    uint16_t* __restrict__ out_bf16,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t n_splits) {
+  const int32_t qh = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  const int32_t d = static_cast<int32_t>(threadIdx.x);
+  if (qh >= n_heads || m >= M || d >= head_dim) return;
+
+  __shared__ float s_m[64];
+  __shared__ float s_l[64];
+  __shared__ float s_w[64];
+  __shared__ float s_inv_l;
+
+  const size_t ml_base = (static_cast<size_t>(m) * n_heads + static_cast<size_t>(qh)) * n_splits;
+  if (d < n_splits) {
+    s_m[d] = m_part[ml_base + d];
+    s_l[d] = l_part[ml_base + d];
   }
   __syncthreads();
 
-  // Each of the 4 waves owns 32 output head_dim dims (2 x 16-col tiles) for ALL 16 Q heads!
-  // For head_dim=128: wave w owns cols [w*32 .. w*32+31] (two 16x16 WMMA accumulators o0, o1!).
-  f32_vec8_t o0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  f32_vec8_t o1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-
-  for (int32_t tb = 0; tb < seq_len; tb += 16) {
-    const int32_t t_cnt = min(16, seq_len - tb);
-    // 1. Load 16 K vectors [t_cnt, head_dim] into sKV
-    for (int32_t idx = tid; idx < 16 * head_dim; idx += 128) {
-      const int32_t ti = idx / head_dim;
-      const int32_t d = idx % head_dim;
-      uint16_t kv = 0u;
-      if (ti < t_cnt) {
-        const int32_t t_abs = t_start + tb + ti;
-        const int32_t slot_t = (swa_ring_cap > 0) ? (t_abs % swa_ring_cap) : t_abs;
-        kv = kc[static_cast<size_t>(slot_t) * kvdim + static_cast<size_t>(kvh) * head_dim + d];
+  if (d == 0) {
+    float m_tot = -1e30f;
+    for (int32_t s = 0; s < n_splits; ++s) {
+      if (s_l[s] > 0.0f) m_tot = fmaxf(m_tot, s_m[s]);
+    }
+    float l_tot = 0.0f;
+    for (int32_t s = 0; s < n_splits; ++s) {
+      if (s_l[s] > 0.0f) {
+        const float w = __expf(s_m[s] - m_tot);
+        s_w[s] = w;
+        l_tot = fmaf(w, s_l[s], l_tot);
+      } else {
+        s_w[s] = 0.0f;
       }
-      sKV[ti][d] = kv;
     }
-    __syncthreads();
+    s_inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+  }
+  __syncthreads();
 
-    // 2. Q * K^T via hardware FP16 WMMA! Each wave reduces 32 K-dims (2 WMMAs) across all 16 Q x 16 T!
-    f32_vec8_t sc_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    const int32_t d_base = wave * 32;
-    if (d_base < head_dim) {
-      fp16_vec16_t qa, kb;
-      __builtin_memcpy(&qa, &sQ[l16][d_base + 0], 32);
-      __builtin_memcpy(&kb, &sKV[l16][d_base + 0], 32);
-      sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
-      __builtin_memcpy(&qa, &sQ[l16][d_base + 16], 32);
-      __builtin_memcpy(&kb, &sKV[l16][d_base + 16], 32);
-      sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
+  float o_acc = 0.0f;
+  const size_t o_base = ml_base * static_cast<size_t>(head_dim) + static_cast<size_t>(d);
+  for (int32_t s = 0; s < n_splits; ++s) {
+    const float w = s_w[s];
+    if (w > 0.0f) {
+      o_acc = fmaf(w, o_part[o_base + static_cast<size_t>(s) * head_dim], o_acc);
     }
-    // Store partial scores: in RDNA3 WMMA(A[M=16,K=16], B[N=16,K=16]), lane l16 = N (ti), k*2+lhi = M (gh)!
-#pragma unroll
-    for (int32_t k = 0; k < 8; ++k) {
-      sS[wave][k * 2 + lhi][l16] = sc_acc[k];
-    }
-    __syncthreads();
-
-    // 3. Online softmax over t_cnt (16 threads, 1 thread per Q head!)
-    if (tid < 16) {
-      const int32_t gh = tid;
-      float row_max = s_m[gh];
-      float vals[16];
-      for (int32_t ti = 0; ti < 16; ++ti) {
-        if (ti < t_cnt) {
-          const float v = sS[0][gh][ti] + sS[1][gh][ti] + sS[2][gh][ti] + sS[3][gh][ti];
-          vals[ti] = v;
-          row_max = fmaxf(row_max, v);
-        } else {
-          vals[ti] = -1e30f;
-        }
-      }
-      const float alpha = __expf(s_m[gh] - row_max);
-      float row_sum = s_l[gh] * alpha;
-      for (int32_t ti = 0; ti < 16; ++ti) {
-        const float p = (ti < t_cnt) ? __expf(vals[ti] - row_max) : 0.0f;
-        row_sum += p;
-        sP[gh][ti] = dev_f32_to_f16(p);
-      }
-      s_m[gh] = row_max;
-      s_l[gh] = row_sum;
-      s_alpha[gh] = alpha;
-    }
-
-    // 4. Load 16 V vectors [t_cnt, head_dim] into sKV (transposed to sKV[d][ti] for WMMA!)
-    __syncthreads();
-    // Wait: load V into sKV[ti][d] first? Better: store V transposed in sKV?
-    // Wait: sKV is [16][136], let's read V from global directly into sKV[ti][d] then pack, OR use sKV_T[128][16]?
-    // 128 * 16 * 2 bytes = 4 KiB -> sKV[16][136] has 4.35 KiB, we can just reuse sKV as [128][16] via flat cast!
-    uint16_t (*sVT)[16] = reinterpret_cast<uint16_t (*)[16]>(sKV);
-    for (int32_t idx = tid; idx < 16 * head_dim; idx += 128) {
-      const int32_t ti = idx / head_dim;
-      const int32_t d = idx % head_dim;
-      uint16_t vv = 0u;
-      if (ti < t_cnt) {
-        const int32_t t_abs = t_start + tb + ti;
-        const int32_t slot_t = (swa_ring_cap > 0) ? (t_abs % swa_ring_cap) : t_abs;
-        vv = vc[static_cast<size_t>(slot_t) * kvdim + static_cast<size_t>(kvh) * head_dim + d];
-      }
-      sVT[d][ti] = vv;
-    }
-    __syncthreads();
-
-    // 5. Rescale running accumulators & accumulate P * V via 2 WMMAs per wave!
-#pragma unroll
-    for (int32_t k = 0; k < 8; ++k) {
-      const float a = s_alpha[k * 2 + lhi];
-      o0[k] *= a;
-      o1[k] *= a;
-    }
-    if (d_base < head_dim) {
-      fp16_vec16_t pa, vb0, vb1;
-      __builtin_memcpy(&pa, &sP[l16][0], 32);
-      __builtin_memcpy(&vb0, &sVT[d_base + l16][0], 32);
-      __builtin_memcpy(&vb1, &sVT[d_base + 16 + l16][0], 32);
-      o0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb0, o0);
-      o1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb1, o1);
-    }
-    __syncthreads();
   }
 
-  // 6. Normalize by 1/s_l[gh] + FUSE * sigmoid(gate_proj) -> write out_f32 / out_f16 / out_bf16!
-  const int32_t d_base = wave * 32;
-  if (d_base < head_dim) {
-    float* om = out_f32 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim;
-    uint16_t* of = out_f16 ? (out_f16 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim) : nullptr;
-    uint16_t* ob = out_bf16 ? (out_bf16 + static_cast<size_t>(m) * qdim + static_cast<size_t>(q_base) * head_dim) : nullptr;
-#pragma unroll
-    for (int32_t k = 0; k < 8; ++k) {
-      const int32_t gh = k * 2 + lhi;
-      if (gh < G) {
-        const float inv_l = (s_l[gh] > 0.0f) ? (1.0f / s_l[gh]) : 0.0f;
-        const size_t idx0 = static_cast<size_t>(gh) * head_dim + d_base + l16;
-        const size_t idx1 = idx0 + 16;
-        const float v0 = (o0[k] * inv_l) * muse_sigmoid(g_ptr[idx0]);
-        const float v1 = (o1[k] * inv_l) * muse_sigmoid(g_ptr[idx1]);
-        om[idx0] = v0;
-        om[idx1] = v1;
-        if (of) { of[idx0] = dev_f32_to_f16(v0); of[idx1] = dev_f32_to_f16(v1); }
-        if (ob) { ob[idx0] = dev_f32_to_bf16_rn(v0); ob[idx1] = dev_f32_to_bf16_rn(v1); }
-      }
-    }
-  }
+  const int32_t qdim = n_heads * head_dim;
+  const int32_t kvdim = n_kv * head_dim;
+  const int32_t stride = 2 * qdim + 2 * kvdim;
+  const float g = qkvg[static_cast<size_t>(m) * stride + qdim + static_cast<size_t>(qh) * head_dim + d];
+  const float v = (o_acc * s_inv_l) * muse_sigmoid(g);
+  const size_t out_idx = static_cast<size_t>(m) * qdim + static_cast<size_t>(qh) * head_dim + d;
+  out_f32[out_idx] = v;
+  if (out_f16) out_f16[out_idx] = dev_f32_to_f16(v);
+  if (out_bf16) out_bf16[out_idx] = dev_f32_to_bf16_rn(v);
 }
 
 // ---------------------------------------------------------------------------

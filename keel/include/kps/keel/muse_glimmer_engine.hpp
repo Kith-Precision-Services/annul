@@ -1109,6 +1109,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* q8_wmma16 = nullptr;
     const GpuKernelInfo* qk_norm_rope_kv = nullptr;
     const GpuKernelInfo* gqa16_wmma_attn_gate = nullptr;
+    const GpuKernelInfo* gqa16_flash_split = nullptr;
+    const GpuKernelInfo* gqa16_flash_reduce_gate = nullptr;
     const GpuKernelInfo* gqa_generic_attn_gate = nullptr;
     const GpuKernelInfo* swiglu = nullptr;
     const GpuKernelInfo* logit_softcap = nullptr;
@@ -1166,6 +1168,8 @@ class MuseGlimmerEngine {
            find_sub("k_muse_q8_0_wmma16", k_.q8_wmma16) &&
            find_sub("k_muse_qk_norm_rope_kv_write", k_.qk_norm_rope_kv) &&
            find_sub("k_muse_gqa16_wmma_attn_gate", k_.gqa16_wmma_attn_gate) &&
+           find_sub("k_muse_gqa16_flash_split", k_.gqa16_flash_split) &&
+           find_sub("k_muse_gqa16_flash_reduce_gate", k_.gqa16_flash_reduce_gate) &&
            find_sub("k_muse_gqa_generic_attn_gate", k_.gqa_generic_attn_gate) &&
            find_sub("k_muse_swiglu", k_.swiglu) &&
            find_sub("k_muse_logit_softcap", k_.logit_softcap) &&
@@ -2268,6 +2272,11 @@ class MuseGlimmerEngine {
     carve(M * 2u * H * sizeof(float), sc_.mlp_gu_off);
     carve(M * H * sizeof(float), sc_.mlp_h_off);
     carve(M * sizeof(int32_t), sc_.argmax_off);
+    // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashSplitSlots (128) -> ~2.03 MiB total!
+    const size_t flash_heads = static_cast<size_t>(kFlashSplitSlots) * static_cast<size_t>(arch_.n_heads);
+    carve(flash_heads * static_cast<size_t>(arch_.head_dim) * sizeof(float), sc_.flash_o_off);
+    carve(flash_heads * sizeof(float), sc_.flash_m_off);
+    carve(flash_heads * sizeof(float), sc_.flash_l_off);
 
     if (!gpu_alloc(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
     const size_t logit_cap = static_cast<size_t>(std::max<int32_t>(16, opts_.max_slots));
@@ -2493,7 +2502,9 @@ class MuseGlimmerEngine {
       return false;
     }
     uint64_t slot_k_base_va = 0, slot_v_base_va = 0, slot_pos_va = 0;
+    int32_t max_batch_pos = pos0 + M - 1;
     if (is_batched) {
+      max_batch_pos = 0;
       const size_t n_l = static_cast<size_t>(arch_.n_layers);
       const size_t n_s = static_cast<size_t>(M);
       const size_t meta_bytes = (2u * n_l * n_s) * sizeof(uint64_t) + n_s * sizeof(int32_t);
@@ -2513,6 +2524,7 @@ class MuseGlimmerEngine {
       }
       for (int32_t b = 0; b < M; ++b) {
         pp[b] = slots_[static_cast<size_t>(batch_slots[static_cast<size_t>(b)])].pos;
+        if (pp[b] > max_batch_pos) max_batch_pos = pp[b];
       }
       if (!gpu_h2d(slot_meta_buf_, 0, meta_host.data(), meta_bytes, err)) return false;
       slot_k_base_va = slot_meta_buf_.va;
@@ -2612,25 +2624,70 @@ class MuseGlimmerEngine {
       }
       // 3c. GQA Attention + Fused * sigmoid(gate) -> attn_out + act_f16/bf16
       if (use_wmma_attn) {
-        if (!emit(k_.gqa16_wmma_attn_gate, static_cast<uint32_t>(arch_.n_kv_heads),
-                  static_cast<uint32_t>(M), 1, 128, 1, 1,
-                  [&](GpuArgPacker& kp) {
-                    return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
-                           kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
-                           kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
-                           kp.push_ptr(slot_pos_va, err) &&
-                           kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
-                           kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
-                           kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
-                           kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
-                           kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
-                           kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
-                           kp.push<int32_t>(swa_cap, err)
+        const int32_t max_seq = swa ? std::min(max_batch_pos + 1, swa_win) : (max_batch_pos + 1);
+        const int32_t min_toks_per_split = (M <= 4) ? 64 : 128;
+        int32_t n_splits = 1;
+        if (M <= 32 && max_seq >= 2 * min_toks_per_split) {
+          const int32_t cap_splits = std::min<int32_t>(64, kFlashSplitSlots / M);
+          const int32_t by_len = (max_seq + min_toks_per_split - 1) / min_toks_per_split;
+          n_splits = std::min(cap_splits, by_len);
+          if (n_splits < 2) n_splits = 1;
+        }
+        if (n_splits > 1) {
+          if (!emit(k_.gqa16_flash_split, static_cast<uint32_t>(arch_.n_kv_heads),
+                    static_cast<uint32_t>(M), static_cast<uint32_t>(n_splits), 128, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                             kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                             kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
+                             kp.push_ptr(slot_pos_va, err) &&
+                             kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                             kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                             kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                             kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                             kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                             kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                             kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(n_splits, err)
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-                           && kp.push<int32_t>(full_page_toks, err)
+                             && kp.push<int32_t>(full_page_toks, err)
 #endif
-                        ;
-                  })) {
+                          ;
+                    }) ||
+              !emit(k_.gqa16_flash_reduce_gate, static_cast<uint32_t>(arch_.n_heads),
+                    static_cast<uint32_t>(M), 1, 128, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                             kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                             kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                             kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                             kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                             kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                             kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_heads, err) &&
+                             kp.push<int32_t>(arch_.n_kv_heads, err) && kp.push<int32_t>(arch_.head_dim, err) &&
+                             kp.push<int32_t>(n_splits, err);
+                    })) {
+            return false;
+          }
+        } else if (!emit(k_.gqa16_wmma_attn_gate, static_cast<uint32_t>(arch_.n_kv_heads),
+                         static_cast<uint32_t>(M), 1, 128, 1, 1,
+                         [&](GpuArgPacker& kp) {
+                           return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                  kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                                  kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
+                                  kp.push_ptr(slot_pos_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
+                                  kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                                  kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                  kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                                  kp.push<int32_t>(swa_cap, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                                  && kp.push<int32_t>(full_page_toks, err)
+#endif
+                               ;
+                         })) {
           return false;
         }
       } else {
@@ -3328,11 +3385,14 @@ class MuseGlimmerEngine {
                            out_argmax, out_all_logits, err);
   }
 
+  static constexpr int32_t kFlashSplitSlots = 128;
+
   struct ScratchOffsets {
     size_t tok_off = 0, h_off = 0, norm_f32_off = 0;
     size_t act_f16_off = 0, act_bf16_off = 0, x_qs_off = 0, x_qd_off = 0;
     size_t qkvg_off = 0, attn_out_off = 0, delta_off = 0;
     size_t mlp_gu_off = 0, mlp_h_off = 0, argmax_off = 0;
+    size_t flash_o_off = 0, flash_m_off = 0, flash_l_off = 0;
   };
 
   struct DFlash2ScratchOffsets {
