@@ -441,21 +441,31 @@ class MuseGlimmerEngine {
     // Leave at least 1 token to run forward and produce next-token logits!
     if (common == tokens.size() && common > 0) --common;
     if (common == 0) return 0;
-    // SWA safety check:
-    // If cached.size() <= min_swa, no ring wrap ever happened -> any prefix <= common is intact.
-    // If cached.size() > min_swa, only exact continuation (common == cached.size()) keeps the
-    // full sliding window [common - min_swa .. common) intact!
-    size_t min_swa = static_cast<size_t>(arch_.sliding_window);
-#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    // Exact SWA ring-buffer overwrite check:
+    // Positions in [win_lo .. common) sit at ring slots p % C and are overwritten only if
+    // writing up to L = cached.size() wraps past win_lo + C (i.e., L - win_lo > C).
+    const size_t L = cached.size();
+    auto ring_intact = [&](size_t W, size_t C) -> bool {
+      if (W == 0) return true;
+      const size_t win_lo = (common > W) ? (common - W) : 0u;
+      return (L - win_lo) <= C;
+    };
+    const size_t tgt_w = static_cast<size_t>(arch_.sliding_window);
+    const size_t tgt_c =
+#if ANNUL_MUSE_HAS_GPU
+        (swa_ring_cap_ > 0) ? static_cast<size_t>(swa_ring_cap_) : tgt_w;
+#else
+        tgt_w;
+#endif
+    if (!ring_intact(tgt_w, tgt_c)) return 0;
+#if ANNUL_MUSE_HAS_GPU
     if (dflash2_loaded_ && df_cfg_.sliding_window > 0) {
-      min_swa = std::min(min_swa, static_cast<size_t>(df_cfg_.sliding_window));
+      const size_t df_w = static_cast<size_t>(df_cfg_.sliding_window);
+      const size_t df_c = (df_swa_ring_cap_ > 0) ? static_cast<size_t>(df_swa_ring_cap_) : df_w;
+      if (!ring_intact(df_w, df_c)) return 0;
     }
 #endif
-    if (cached.size() <= min_swa || common == cached.size()) {
-      return static_cast<int32_t>(common);
-    }
-    return 0;
+    return static_cast<int32_t>(common);
   }
 
   void shutdown() {
@@ -1343,7 +1353,8 @@ class MuseGlimmerEngine {
     const size_t kvdim = static_cast<size_t>(df_cfg_.n_kv_heads) * df_cfg_.head_dim;
     const size_t dyn_dim = 4u * (D / static_cast<size_t>(std::max(1, df_cfg_.conv_group_size)));
 
-    df_swa_ring_cap_ = df_cfg_.sliding_window + std::max<int32_t>(opts_.max_batch, df_cfg_.block_size);
+    const int32_t df_min_cap = df_cfg_.sliding_window + std::max<int32_t>(opts_.max_batch, df_cfg_.block_size);
+    df_swa_ring_cap_ = (df_cfg_.sliding_window >= 256) ? std::max<int32_t>(df_min_cap, 4096) : df_min_cap;
     df_kv_layer_bytes_ = static_cast<size_t>(df_swa_ring_cap_) * kvdim * sizeof(uint16_t);
 
     // Tap capture buffer: [max_m, n_taps * D] F32 + [max_m, n_taps * D] FP16 + [max_m, n_taps * D] BF16
@@ -1463,8 +1474,9 @@ class MuseGlimmerEngine {
 
   bool alloc_runtime_state_aql(std::string& err) {
     const size_t kv_row_bytes = static_cast<size_t>(arch_.n_kv_heads) * arch_.head_dim * sizeof(uint16_t);
+    const int32_t swa_min_cap = arch_.sliding_window + opts_.max_batch;
     swa_ring_cap_ = (n_swa_layers_ > 0 && arch_.sliding_window > 0)
-                        ? (arch_.sliding_window + opts_.max_batch)
+                        ? ((arch_.sliding_window >= 256) ? std::max<int32_t>(swa_min_cap, 4096) : swa_min_cap)
                         : 0;
     swa_kv_layer_bytes_ = static_cast<size_t>(swa_ring_cap_) * kv_row_bytes;
 
