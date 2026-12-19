@@ -50,6 +50,7 @@ void on_signal(int) noexcept {
 struct CliOptions {
   std::string model_dir;
   std::string assistant_dir;
+  std::string pack_mxfp4_dir;
   int32_t dflash_draft{15};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
@@ -77,6 +78,7 @@ void print_usage(const char* argv0) {
       << "Options:\n"
       << "  --model <dir>          Directory with config.json, tokenizer.json, and Safetensors\n"
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
+      << "  --pack-mxfp4 <dir>     Pack BF16 Safetensors offline on CPU into ~16.4 GiB .amuse cache\n"
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
@@ -119,6 +121,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     if (arg == "-h" || arg == "--help") { opts.show_help = true; return true; }
     else if (arg == "--model") opts.model_dir = std::string(need_val(arg));
     else if (arg == "--assistant") opts.assistant_dir = std::string(need_val(arg));
+    else if (arg == "--pack-mxfp4") opts.pack_mxfp4_dir = std::string(need_val(arg));
     else if (arg == "--dflash-draft") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 15) { err = "invalid --dflash-draft"; return false; }
       opts.dflash_draft = static_cast<int32_t>(n);
@@ -1474,6 +1477,18 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (opts.show_help) { print_usage(argv[0]); return 0; }
+
+  if (!opts.pack_mxfp4_dir.empty()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::cerr << "[annul_muse] packing MXFP4 .amuse bundle on CPU -> " << opts.pack_mxfp4_dir << "\n";
+    if (!kps::keel::MuseGlimmerEngine::pack_mxfp4_dir(opts.model_dir, opts.assistant_dir, opts.pack_mxfp4_dir, err)) {
+      std::cerr << "[annul_muse] pack_mxfp4_dir failed: " << err << "\n";
+      return 1;
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cerr << "[annul_muse] packed MXFP4 .amuse bundle in " << std::fixed << std::setprecision(2) << s << "s\n";
+    return 0;
+  }
 
   const auto t_load0 = std::chrono::steady_clock::now();
   kps::keel::MuseGlimmerEngine engine;

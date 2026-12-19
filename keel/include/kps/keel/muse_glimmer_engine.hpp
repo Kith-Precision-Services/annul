@@ -45,6 +45,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -256,6 +257,12 @@ class MuseGlimmerEngine {
             arch, err)) {
       return false;
     }
+#if ANNUL_MUSE_HAS_GPU
+    const std::filesystem::path amuse_path = model_dir / "muse_target.amuse";
+    if (opts_.weight_mode == MuseWeightMode::Mxfp4 && std::filesystem::is_regular_file(amuse_path)) {
+      return load_target_amuse_aql(amuse_path, arch, err);
+    }
+#endif
     auto archive = std::make_unique<MuseSafetensorsArchive>();
     if (!archive->open_directory(model_dir, err)) return false;
     return load_from_archive(std::move(archive), arch, err);
@@ -277,6 +284,23 @@ class MuseGlimmerEngine {
   [[nodiscard]] bool has_dflash2() const noexcept { return dflash2_loaded_; }
   [[nodiscard]] const MuseDFlash2Config& dflash2_config() const noexcept { return df_cfg_; }
 
+  // CPU-only offline MXFP4 + Q8_0 packer: converts 65 GB BF16 Safetensors into a self-contained
+  // ~16.4 GiB directory (muse_target.amuse + optional assistant/muse_dflash2.amuse) that loads
+  // bit-identically directly into GPU slabs across Catalyst-AQL, Catalyst-CUDA, and Catalyst-Metal.
+  static bool pack_mxfp4_dir(
+      const std::filesystem::path& model_dir,
+      const std::filesystem::path& assistant_dir,
+      const std::filesystem::path& out_dir,
+      std::string& err) {
+#if ANNUL_MUSE_HAS_GPU
+    return pack_mxfp4_dir_impl(model_dir, assistant_dir, out_dir, err);
+#else
+    (void)model_dir; (void)assistant_dir; (void)out_dir;
+    err = "pack_mxfp4_dir requires a GPU-enabled build";
+    return false;
+#endif
+  }
+
   bool load_dflash2_dir(const std::filesystem::path& assistant_dir, std::string& err) {
     if (!model_loaded_) {
       err = "MuseGlimmerEngine::load_model_dir must be called before load_dflash2_dir";
@@ -290,6 +314,12 @@ class MuseGlimmerEngine {
             dcfg, err)) {
       return false;
     }
+#if ANNUL_MUSE_HAS_GPU
+    const std::filesystem::path df_amuse_path = assistant_dir / "muse_dflash2.amuse";
+    if (opts_.weight_mode == MuseWeightMode::Mxfp4 && std::filesystem::is_regular_file(df_amuse_path)) {
+      return load_dflash2_amuse_aql(df_amuse_path, dcfg, err);
+    }
+#endif
     auto archive = std::make_unique<MuseSafetensorsArchive>();
     if (!archive->open_directory(assistant_dir, err)) return false;
     MuseDFlash2Weights dw{};
@@ -1265,6 +1295,506 @@ class MuseGlimmerEngine {
     items.push_back(std::move(it));
   }
 
+  struct AmuseItemMeta {
+    uint32_t kind = 0;      // 0=VecF32, 1=Q8Soa, 2=Mxfp4Soa, 3=Bf16
+    int32_t rows = 0;
+    int32_t cols = 0;
+    int32_t sc_stride = 0;
+    uint32_t slab_idx = 0;
+    uint32_t reserved = 0;
+    uint64_t slab_off = 0;
+    uint64_t sc_off = 0;
+    uint64_t bytes = 0;
+  };
+
+  struct AmuseTargetHeader {
+    char magic[8];
+    uint32_t version = 1;
+    uint32_t weight_mode = 0;
+    uint32_t n_layers = 0;
+    uint32_t n_items = 0;
+    uint32_t n_slabs = 0;
+    uint32_t reserved = 0;
+  };
+
+  struct AmuseDFlash2Header {
+    char magic[8];
+    uint32_t version = 1;
+    uint32_t n_layers = 0;
+    uint32_t n_items = 0;
+    uint32_t n_slabs = 0;
+    uint32_t has_selector = 0;
+    uint32_t reserved = 0;
+    uint64_t pred_bytes = 0;
+    uint64_t succ_bytes = 0;
+  };
+
+  static void pack_item_to_buffer(const PackItem& it, uint8_t* dst, unsigned n_threads) {
+    if (it.kind == PackKind::VecF32) {
+      read_tensor_row_f32(it.srcs[0], 0, reinterpret_cast<float*>(dst), it.cols);
+      return;
+    }
+    const size_t cols = it.cols;
+    const size_t nblk = cols / 32u;
+    const size_t total_r = it.total_rows;
+    auto do_row_range = [&](size_t r_begin, size_t r_end) {
+      std::vector<float> tmp(cols);
+      size_t g_row = 0;
+      for (const auto& tv : it.srcs) {
+        const size_t tv_r = static_cast<size_t>(tv.rows());
+        if (r_end <= g_row || r_begin >= g_row + tv_r) {
+          g_row += tv_r;
+          continue;
+        }
+        const size_t lo = (r_begin > g_row) ? (r_begin - g_row) : 0;
+        const size_t hi = (r_end < g_row + tv_r) ? (r_end - g_row) : tv_r;
+        if (lo < hi) {
+          for (size_t lr = lo; lr < hi; ++lr) {
+            const size_t gr = g_row + lr;
+            if (it.kind == PackKind::MatrixBf16) {
+              uint16_t* drow = reinterpret_cast<uint16_t*>(dst) + gr * cols;
+              if (tv.dtype == MuseTensorDtype::BF16) {
+                std::memcpy(drow, tv.data + lr * cols * 2u, cols * 2u);
+              } else {
+                read_tensor_row_f32(tv, lr, tmp.data(), cols);
+                for (size_t c = 0; c < cols; ++c) drow[c] = f32_to_bf16_host(tmp[c]);
+              }
+            } else if (it.kind == PackKind::MatrixMxfp4) {
+              read_tensor_row_f32(tv, lr, tmp.data(), cols);
+              uint8_t* rq = dst + gr * nblk * 16u;
+              uint8_t* rs = dst + it.sc_off + gr * it.sc_stride;
+              quant_row_mxfp4_soa(tmp.data(), cols, rq, rs);
+              if (it.sc_stride > nblk) std::memset(rs + nblk, 0, it.sc_stride - nblk);
+            } else {
+              read_tensor_row_f32(tv, lr, tmp.data(), cols);
+              int8_t* rq = reinterpret_cast<int8_t*>(dst) + gr * cols;
+              uint16_t* rs = reinterpret_cast<uint16_t*>(dst + it.sc_off) + gr * it.sc_stride;
+              quant_row_q8_soa(tmp.data(), cols, rq, rs);
+              if (it.sc_stride > nblk) std::memset(rs + nblk, 0, (it.sc_stride - nblk) * 2u);
+            }
+          }
+        }
+        g_row += tv_r;
+      }
+    };
+
+    if (total_r >= 256u && n_threads > 1u) {
+      std::vector<std::thread> workers;
+      workers.reserve(n_threads);
+      const size_t chunk = (total_r + n_threads - 1u) / n_threads;
+      for (unsigned t = 0; t < n_threads; ++t) {
+        const size_t rb = t * chunk;
+        const size_t re = std::min(total_r, rb + chunk);
+        if (rb < re) workers.emplace_back(do_row_range, rb, re);
+      }
+      for (auto& th : workers) th.join();
+    } else {
+      do_row_range(0, total_r);
+    }
+  }
+
+  static void plan_slab_layout(
+      const std::vector<PackItem>& items,
+      std::vector<AmuseItemMeta>& metas,
+      std::vector<uint64_t>& slab_sizes) {
+    constexpr size_t kSlabCap = 2ull << 30;
+    constexpr size_t kAlign = 256u;
+    metas.clear();
+    metas.resize(items.size());
+    slab_sizes.clear();
+    size_t idx = 0;
+    while (idx < items.size()) {
+      size_t slab_sz = 0;
+      size_t end = idx;
+      while (end < items.size()) {
+        const size_t nxt = align_up(slab_sz, kAlign) + items[end].bytes;
+        if (end > idx && nxt > kSlabCap) break;
+        slab_sz = nxt;
+        ++end;
+      }
+      const uint32_t sidx = static_cast<uint32_t>(slab_sizes.size());
+      const uint64_t alloc_sz = static_cast<uint64_t>(std::max<size_t>(4096u, slab_sz));
+      slab_sizes.push_back(alloc_sz);
+      size_t off = 0;
+      for (size_t i = idx; i < end; ++i) {
+        off = align_up(off, kAlign);
+        auto& m = metas[i];
+        m.kind = static_cast<uint32_t>(items[i].kind);
+        m.rows = static_cast<int32_t>(items[i].total_rows);
+        m.cols = static_cast<int32_t>(items[i].cols);
+        m.sc_stride = static_cast<int32_t>(items[i].sc_stride);
+        m.slab_idx = sidx;
+        m.slab_off = static_cast<uint64_t>(off);
+        m.sc_off = static_cast<uint64_t>(items[i].sc_off);
+        m.bytes = static_cast<uint64_t>(items[i].bytes);
+        off += items[i].bytes;
+      }
+      idx = end;
+    }
+  }
+
+  static bool write_slabs_to_stream(
+      std::ofstream& ofs,
+      const std::vector<PackItem>& items,
+      const std::vector<AmuseItemMeta>& metas,
+      const std::vector<uint64_t>& slab_sizes,
+      MuseSafetensorsArchive& archive,
+      std::string& err) {
+    const unsigned n_threads = std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+    for (size_t sidx = 0; sidx < slab_sizes.size(); ++sidx) {
+      std::vector<uint8_t> host_slab(static_cast<size_t>(slab_sizes[sidx]), 0u);
+      for (size_t i = 0; i < items.size(); ++i) {
+        if (metas[i].slab_idx == static_cast<uint32_t>(sidx)) {
+          pack_item_to_buffer(items[i], host_slab.data() + metas[i].slab_off, n_threads);
+        }
+      }
+      ofs.write(reinterpret_cast<const char*>(host_slab.data()), static_cast<std::streamsize>(host_slab.size()));
+      if (!ofs) {
+        err = "pack_mxfp4_dir: failed writing packed slab";
+        return false;
+      }
+      archive.advise_dontneed_all();
+    }
+    return true;
+  }
+
+  static bool pack_mxfp4_dir_impl(
+      const std::filesystem::path& model_dir,
+      const std::filesystem::path& assistant_dir,
+      const std::filesystem::path& out_dir,
+      std::string& err) {
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) { err = "pack_mxfp4_dir: cannot create out_dir: " + ec.message(); return false; }
+
+    gemma4::Gemma4MappedFile cfg_mf;
+    if (!cfg_mf.open((model_dir / "config.json").string(), err)) return false;
+    MuseGlimmerArchConfig arch{};
+    if (!parse_muse_glimmer_config_json(
+            std::string_view(reinterpret_cast<const char*>(cfg_mf.data()), cfg_mf.size()), arch, err)) {
+      return false;
+    }
+    MuseSafetensorsArchive archive;
+    if (!archive.open_directory(model_dir, err)) return false;
+    MuseModelWeights w{};
+    if (!MuseGlimmerLoader::bind_base(archive, arch, w, err)) return false;
+
+    std::vector<PackItem> items;
+    items.reserve(static_cast<size_t>(arch.n_layers) * 8u + 8u);
+    DevMatrix dm_dummy{};
+    uint64_t va_dummy = 0;
+    append_matrix_item(items, {w.embed_tokens}, DevMatKind::Q8Soa, dm_dummy);
+    append_vec_f32_item(items, w.final_norm, &va_dummy);
+    append_matrix_item(items, {w.lm_head}, DevMatKind::Q8Soa, dm_dummy);
+    for (int32_t i = 0; i < arch.n_layers; ++i) {
+      const auto& sl = w.layers[static_cast<size_t>(i)];
+      append_vec_f32_item(items, sl.input_layernorm, &va_dummy);
+      append_vec_f32_item(items, sl.post_attention_layernorm, &va_dummy);
+      append_vec_f32_item(items, sl.pre_feedforward_layernorm, &va_dummy);
+      append_vec_f32_item(items, sl.post_feedforward_layernorm, &va_dummy);
+      append_matrix_item(items, {sl.q_proj, sl.gate_proj, sl.k_proj, sl.v_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+      append_matrix_item(items, {sl.o_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+      append_matrix_item(items, {sl.mlp_gate_proj, sl.mlp_up_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+      append_matrix_item(items, {sl.mlp_down_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+    }
+    std::vector<AmuseItemMeta> metas;
+    std::vector<uint64_t> slab_sizes;
+    plan_slab_layout(items, metas, slab_sizes);
+
+    AmuseTargetHeader hdr{};
+    std::memcpy(hdr.magic, "AMUSE001", 8);
+    hdr.version = 1;
+    hdr.weight_mode = static_cast<uint32_t>(MuseWeightMode::Mxfp4);
+    hdr.n_layers = static_cast<uint32_t>(arch.n_layers);
+    hdr.n_items = static_cast<uint32_t>(metas.size());
+    hdr.n_slabs = static_cast<uint32_t>(slab_sizes.size());
+
+    const auto tmp_target = out_dir / "muse_target.amuse.part";
+    const auto dst_target = out_dir / "muse_target.amuse";
+    {
+      std::ofstream ofs(tmp_target, std::ios::binary | std::ios::trunc);
+      if (!ofs) { err = "pack_mxfp4_dir: cannot open " + tmp_target.string(); return false; }
+      ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+      ofs.write(reinterpret_cast<const char*>(metas.data()), static_cast<std::streamsize>(metas.size() * sizeof(AmuseItemMeta)));
+      ofs.write(reinterpret_cast<const char*>(slab_sizes.data()), static_cast<std::streamsize>(slab_sizes.size() * sizeof(uint64_t)));
+      if (!write_slabs_to_stream(ofs, items, metas, slab_sizes, archive, err)) return false;
+      ofs.flush();
+      if (!ofs) { err = "pack_mxfp4_dir: flush failed on target"; return false; }
+    }
+    std::filesystem::rename(tmp_target, dst_target, ec);
+    if (ec) { err = "pack_mxfp4_dir: rename target failed: " + ec.message(); return false; }
+
+    for (const char* fname : {"config.json", "generation_config.json", "processor_config.json",
+                              "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"}) {
+      const auto src = model_dir / fname;
+      if (std::filesystem::is_regular_file(src)) {
+        std::filesystem::copy_file(src, out_dir / fname, std::filesystem::copy_options::overwrite_existing, ec);
+      }
+    }
+
+    if (!assistant_dir.empty()) {
+      const auto df_out_dir = out_dir / "assistant";
+      std::filesystem::create_directories(df_out_dir, ec);
+      gemma4::Gemma4MappedFile dcfg_mf;
+      if (!dcfg_mf.open((assistant_dir / "config.json").string(), err)) return false;
+      MuseDFlash2Config dcfg{};
+      if (!parse_muse_dflash2_config_json(
+              std::string_view(reinterpret_cast<const char*>(dcfg_mf.data()), dcfg_mf.size()), dcfg, err)) {
+        return false;
+      }
+      MuseSafetensorsArchive df_arch;
+      if (!df_arch.open_directory(assistant_dir, err)) return false;
+      MuseDFlash2Weights dw{};
+      if (!MuseGlimmerLoader::bind_dflash2(df_arch, dcfg, dw, err)) return false;
+
+      std::vector<PackItem> ditems;
+      std::vector<uint32_t> lflags(static_cast<size_t>(dcfg.n_layers), 0u);
+      append_matrix_item(ditems, {dw.fc}, DevMatKind::Mxfp4Soa, dm_dummy);
+      append_vec_f32_item(ditems, dw.hidden_norm, &va_dummy);
+      append_vec_f32_item(ditems, dw.norm, &va_dummy);
+      for (int32_t i = 0; i < dcfg.n_layers; ++i) {
+        const auto& sl = dw.layers[static_cast<size_t>(i)];
+        uint32_t fl = 0;
+        append_vec_f32_item(ditems, sl.input_layernorm, &va_dummy);
+        append_vec_f32_item(ditems, sl.post_attention_layernorm, &va_dummy);
+        append_vec_f32_item(ditems, sl.q_norm, &va_dummy);
+        append_vec_f32_item(ditems, sl.k_norm, &va_dummy);
+        if (sl.attn_conv_base.valid()) { fl |= 1u; append_vec_f32_item(ditems, sl.attn_conv_base, &va_dummy); }
+        if (sl.mlp_conv_base.valid()) { fl |= 2u; append_vec_f32_item(ditems, sl.mlp_conv_base, &va_dummy); }
+        if (sl.attn_conv_proj.valid()) { fl |= 4u; append_matrix_item(ditems, {sl.attn_conv_proj}, DevMatKind::Mxfp4Soa, dm_dummy); }
+        if (sl.mlp_conv_proj.valid()) { fl |= 8u; append_matrix_item(ditems, {sl.mlp_conv_proj}, DevMatKind::Mxfp4Soa, dm_dummy); }
+        lflags[static_cast<size_t>(i)] = fl;
+        append_matrix_item(ditems, {sl.q_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+        append_matrix_item(ditems, {sl.k_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+        append_matrix_item(ditems, {sl.v_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+        append_matrix_item(ditems, {sl.o_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+        append_matrix_item(ditems, {sl.mlp_gate_proj, sl.mlp_up_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+        append_matrix_item(ditems, {sl.mlp_down_proj}, DevMatKind::Mxfp4Soa, dm_dummy);
+      }
+
+      std::vector<uint16_t> pred_bf16, succ_bf16;
+      uint32_t has_sel = 0;
+      if (dw.selector_hidden_proj.valid() && dw.selector_pred_cb.valid() && dw.selector_succ_cb.valid()) {
+        has_sel = 1;
+        append_matrix_item(ditems, {dw.selector_hidden_proj}, DevMatKind::Bf16, dm_dummy);
+        const size_t R = static_cast<size_t>(dcfg.selector_rank);
+        const size_t V = static_cast<size_t>(dcfg.vocab_size);
+        pred_bf16.resize(V * R);
+        succ_bf16.resize(V * R);
+        if (dw.selector_pred_cb.dtype == MuseTensorDtype::BF16) {
+          std::memcpy(pred_bf16.data(), dw.selector_pred_cb.data, V * R * 2u);
+        } else {
+          std::vector<float> tmp(R);
+          for (size_t v = 0; v < V; ++v) {
+            read_tensor_row_f32(dw.selector_pred_cb, v, tmp.data(), R);
+            for (size_t r = 0; r < R; ++r) pred_bf16[v * R + r] = f32_to_bf16_host(tmp[r]);
+          }
+        }
+        if (dw.selector_succ_cb.dtype == MuseTensorDtype::BF16) {
+          std::memcpy(succ_bf16.data(), dw.selector_succ_cb.data, V * R * 2u);
+        } else {
+          std::vector<float> tmp(R);
+          for (size_t v = 0; v < V; ++v) {
+            read_tensor_row_f32(dw.selector_succ_cb, v, tmp.data(), R);
+            for (size_t r = 0; r < R; ++r) succ_bf16[v * R + r] = f32_to_bf16_host(tmp[r]);
+          }
+        }
+      }
+
+      std::vector<AmuseItemMeta> dmetas;
+      std::vector<uint64_t> dslab_sizes;
+      plan_slab_layout(ditems, dmetas, dslab_sizes);
+
+      AmuseDFlash2Header dhdr{};
+      std::memcpy(dhdr.magic, "AMUSDF01", 8);
+      dhdr.version = 1;
+      dhdr.n_layers = static_cast<uint32_t>(dcfg.n_layers);
+      dhdr.n_items = static_cast<uint32_t>(dmetas.size());
+      dhdr.n_slabs = static_cast<uint32_t>(dslab_sizes.size());
+      dhdr.has_selector = has_sel;
+      dhdr.pred_bytes = pred_bf16.size() * sizeof(uint16_t);
+      dhdr.succ_bytes = succ_bf16.size() * sizeof(uint16_t);
+
+      const auto tmp_df = df_out_dir / "muse_dflash2.amuse.part";
+      const auto dst_df = df_out_dir / "muse_dflash2.amuse";
+      {
+        std::ofstream ofs(tmp_df, std::ios::binary | std::ios::trunc);
+        if (!ofs) { err = "pack_mxfp4_dir: cannot open " + tmp_df.string(); return false; }
+        ofs.write(reinterpret_cast<const char*>(&dhdr), sizeof(dhdr));
+        ofs.write(reinterpret_cast<const char*>(lflags.data()), static_cast<std::streamsize>(lflags.size() * sizeof(uint32_t)));
+        ofs.write(reinterpret_cast<const char*>(dmetas.data()), static_cast<std::streamsize>(dmetas.size() * sizeof(AmuseItemMeta)));
+        ofs.write(reinterpret_cast<const char*>(dslab_sizes.data()), static_cast<std::streamsize>(dslab_sizes.size() * sizeof(uint64_t)));
+        if (dhdr.pred_bytes) ofs.write(reinterpret_cast<const char*>(pred_bf16.data()), static_cast<std::streamsize>(dhdr.pred_bytes));
+        if (dhdr.succ_bytes) ofs.write(reinterpret_cast<const char*>(succ_bf16.data()), static_cast<std::streamsize>(dhdr.succ_bytes));
+        if (!write_slabs_to_stream(ofs, ditems, dmetas, dslab_sizes, df_arch, err)) return false;
+        ofs.flush();
+        if (!ofs) { err = "pack_mxfp4_dir: flush failed on dflash2"; return false; }
+      }
+      std::filesystem::rename(tmp_df, dst_df, ec);
+      if (ec) { err = "pack_mxfp4_dir: rename dflash2 failed: " + ec.message(); return false; }
+      std::filesystem::copy_file(assistant_dir / "config.json", df_out_dir / "config.json",
+                                 std::filesystem::copy_options::overwrite_existing, ec);
+    }
+    return true;
+  }
+
+  bool read_amuse_slabs_into_gpu(
+      std::ifstream& ifs,
+      const std::vector<uint64_t>& slab_sizes,
+      std::vector<uint64_t>& out_slab_vas,
+      std::string& err) {
+    out_slab_vas.clear();
+    out_slab_vas.reserve(slab_sizes.size());
+    for (uint64_t alloc_sz : slab_sizes) {
+      GpuBuf slab{};
+      if (!gpu_alloc(static_cast<size_t>(alloc_sz), 2ull << 20, slab, err)) return false;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      std::vector<uint8_t> host_slab(static_cast<size_t>(alloc_sz));
+      ifs.read(reinterpret_cast<char*>(host_slab.data()), static_cast<std::streamsize>(alloc_sz));
+      if (!ifs) { gpu_free(slab); err = "amuse: truncated slab data"; return false; }
+      if (!gpu_h2d(slab, 0, host_slab.data(), static_cast<size_t>(alloc_sz), err)) {
+        gpu_free(slab);
+        return false;
+      }
+#else
+      ifs.read(reinterpret_cast<char*>(slab.cpu_bytes()), static_cast<std::streamsize>(alloc_sz));
+      if (!ifs) { gpu_free(slab); err = "amuse: truncated slab data"; return false; }
+      std::atomic_thread_fence(std::memory_order_release);
+#endif
+      out_slab_vas.push_back(slab.va);
+      weight_slabs_.push_back(slab);
+    }
+    return true;
+  }
+
+  static void bind_amuse_mat(const AmuseItemMeta& m, const std::vector<uint64_t>& slab_vas, DevMatrix& dm) {
+    dm.kind = (m.kind == static_cast<uint32_t>(PackKind::MatrixMxfp4)) ? DevMatKind::Mxfp4Soa
+            : (m.kind == static_cast<uint32_t>(PackKind::MatrixQ8))    ? DevMatKind::Q8Soa
+            : DevMatKind::Bf16;
+    dm.rows = m.rows;
+    dm.cols = m.cols;
+    dm.sc_stride = m.sc_stride;
+    dm.va = slab_vas[m.slab_idx] + m.slab_off;
+    dm.sc_va = (dm.kind == DevMatKind::Bf16) ? 0ull : (dm.va + m.sc_off);
+  }
+
+  bool load_target_amuse_aql(const std::filesystem::path& amuse_path, const MuseGlimmerArchConfig& arch, std::string& err) {
+    std::ifstream ifs(amuse_path, std::ios::binary);
+    if (!ifs) { err = "cannot open " + amuse_path.string(); return false; }
+    AmuseTargetHeader hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!ifs || std::memcmp(hdr.magic, "AMUSE001", 8) != 0 || hdr.version != 1) {
+      err = "invalid muse_target.amuse header";
+      return false;
+    }
+    const size_t expected_items = 3u + static_cast<size_t>(arch.n_layers) * 8u;
+    if (hdr.n_layers != static_cast<uint32_t>(arch.n_layers) || hdr.n_items != expected_items) {
+      err = "muse_target.amuse arch mismatch";
+      return false;
+    }
+    std::vector<AmuseItemMeta> metas(hdr.n_items);
+    std::vector<uint64_t> slab_sizes(hdr.n_slabs);
+    ifs.read(reinterpret_cast<char*>(metas.data()), static_cast<std::streamsize>(metas.size() * sizeof(AmuseItemMeta)));
+    ifs.read(reinterpret_cast<char*>(slab_sizes.data()), static_cast<std::streamsize>(slab_sizes.size() * sizeof(uint64_t)));
+    if (!ifs) { err = "muse_target.amuse truncated metadata"; return false; }
+
+    std::vector<uint64_t> slab_vas;
+    if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err)) return false;
+
+    size_t k = 0;
+    bind_amuse_mat(metas[k++], slab_vas, dev_embed_);
+    dev_final_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+    bind_amuse_mat(metas[k++], slab_vas, dev_lm_head_);
+    dev_layers_.resize(static_cast<size_t>(arch.n_layers));
+    for (int32_t i = 0; i < arch.n_layers; ++i) {
+      auto& dl = dev_layers_[static_cast<size_t>(i)];
+      dl.input_ln = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      dl.post_attn_ln = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      dl.pre_ffn_ln = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      dl.post_ffn_ln = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      bind_amuse_mat(metas[k++], slab_vas, dl.qkvg);
+      bind_amuse_mat(metas[k++], slab_vas, dl.o_proj);
+      bind_amuse_mat(metas[k++], slab_vas, dl.mlp_gu);
+      bind_amuse_mat(metas[k++], slab_vas, dl.mlp_down);
+    }
+
+    arch_ = arch;
+    swa_map_.assign(static_cast<size_t>(arch_.n_layers), -1);
+    full_map_.assign(static_cast<size_t>(arch_.n_layers), -1);
+    n_swa_layers_ = 0;
+    n_full_layers_ = 0;
+    for (int32_t i = 0; i < arch_.n_layers; ++i) {
+      if (arch_.is_sliding[static_cast<size_t>(i)]) swa_map_[static_cast<size_t>(i)] = n_swa_layers_++;
+      else full_map_[static_cast<size_t>(i)] = n_full_layers_++;
+    }
+    if (!alloc_runtime_state_aql(err)) return false;
+    model_loaded_ = true;
+    return true;
+  }
+
+  bool load_dflash2_amuse_aql(const std::filesystem::path& amuse_path, const MuseDFlash2Config& dcfg, std::string& err) {
+    std::ifstream ifs(amuse_path, std::ios::binary);
+    if (!ifs) { err = "cannot open " + amuse_path.string(); return false; }
+    AmuseDFlash2Header hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!ifs || std::memcmp(hdr.magic, "AMUSDF01", 8) != 0 || hdr.version != 1 ||
+        hdr.n_layers != static_cast<uint32_t>(dcfg.n_layers)) {
+      err = "invalid muse_dflash2.amuse header";
+      return false;
+    }
+    std::vector<uint32_t> lflags(hdr.n_layers);
+    std::vector<AmuseItemMeta> metas(hdr.n_items);
+    std::vector<uint64_t> slab_sizes(hdr.n_slabs);
+    ifs.read(reinterpret_cast<char*>(lflags.data()), static_cast<std::streamsize>(lflags.size() * sizeof(uint32_t)));
+    ifs.read(reinterpret_cast<char*>(metas.data()), static_cast<std::streamsize>(metas.size() * sizeof(AmuseItemMeta)));
+    ifs.read(reinterpret_cast<char*>(slab_sizes.data()), static_cast<std::streamsize>(slab_sizes.size() * sizeof(uint64_t)));
+    df_sel_pred_bf16_.resize(static_cast<size_t>(hdr.pred_bytes / sizeof(uint16_t)));
+    df_sel_succ_bf16_.resize(static_cast<size_t>(hdr.succ_bytes / sizeof(uint16_t)));
+    if (hdr.pred_bytes) ifs.read(reinterpret_cast<char*>(df_sel_pred_bf16_.data()), static_cast<std::streamsize>(hdr.pred_bytes));
+    if (hdr.succ_bytes) ifs.read(reinterpret_cast<char*>(df_sel_succ_bf16_.data()), static_cast<std::streamsize>(hdr.succ_bytes));
+    if (!ifs) { err = "muse_dflash2.amuse truncated metadata"; return false; }
+
+    std::vector<uint64_t> slab_vas;
+    if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err)) return false;
+
+    size_t k = 0;
+    bind_amuse_mat(metas[k++], slab_vas, df_fc_);
+    df_hidden_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+    df_final_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+    df_layers_.resize(static_cast<size_t>(dcfg.n_layers));
+    for (int32_t i = 0; i < dcfg.n_layers; ++i) {
+      auto& dl = df_layers_[static_cast<size_t>(i)];
+      const uint32_t fl = lflags[static_cast<size_t>(i)];
+      dl.input_ln = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      dl.post_attn_ln = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      dl.q_norm = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      dl.k_norm = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
+      if (fl & 1u) { dl.attn_conv_base = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k; }
+      if (fl & 2u) { dl.mlp_conv_base = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k; }
+      if (fl & 4u) bind_amuse_mat(metas[k++], slab_vas, dl.attn_conv_proj);
+      if (fl & 8u) bind_amuse_mat(metas[k++], slab_vas, dl.mlp_conv_proj);
+      bind_amuse_mat(metas[k++], slab_vas, dl.q_proj);
+      bind_amuse_mat(metas[k++], slab_vas, dl.k_proj);
+      bind_amuse_mat(metas[k++], slab_vas, dl.v_proj);
+      bind_amuse_mat(metas[k++], slab_vas, dl.o_proj);
+      bind_amuse_mat(metas[k++], slab_vas, dl.mlp_gu);
+      bind_amuse_mat(metas[k++], slab_vas, dl.mlp_down);
+    }
+    df_has_selector_ = (hdr.has_selector != 0);
+    if (df_has_selector_) {
+      bind_amuse_mat(metas[k++], slab_vas, df_sel_hproj_dev_);
+    }
+    df_cfg_ = dcfg;
+    df_tap_index_.assign(static_cast<size_t>(arch_.n_layers), -1);
+    for (size_t i = 0; i < df_cfg_.target_layer_ids.size(); ++i) {
+      const int32_t lid = df_cfg_.target_layer_ids[i];
+      if (lid >= 0 && lid < arch_.n_layers) df_tap_index_[static_cast<size_t>(lid)] = static_cast<int32_t>(i);
+    }
+    if (!alloc_dflash2_scratch_aql(err)) return false;
+    dflash2_loaded_ = true;
+    return true;
+  }
+
   bool pack_items_into_slabs_aql(
       const std::vector<PackItem>& items,
       MuseSafetensorsArchive& archive,
@@ -1305,73 +1835,9 @@ class MuseGlimmerEngine {
       uint8_t* slab_cpu_base = slab.cpu_bytes();
 #endif
 
-      auto pack_item = [&](size_t local_i) {
-        const auto& it = items[idx + local_i];
-        uint8_t* dst = slab_cpu_base + offs[local_i];
-        if (it.kind == PackKind::VecF32) {
-          read_tensor_row_f32(it.srcs[0], 0, reinterpret_cast<float*>(dst), it.cols);
-          return;
-        }
-        const size_t cols = it.cols;
-        const size_t nblk = cols / 32u;
-        const size_t total_r = it.total_rows;
-        auto do_row_range = [&](size_t r_begin, size_t r_end) {
-          std::vector<float> tmp(cols);
-          size_t g_row = 0;
-          for (const auto& tv : it.srcs) {
-            const size_t tv_r = static_cast<size_t>(tv.rows());
-            if (r_end <= g_row || r_begin >= g_row + tv_r) {
-              g_row += tv_r;
-              continue;
-            }
-            const size_t lo = (r_begin > g_row) ? (r_begin - g_row) : 0;
-            const size_t hi = (r_end < g_row + tv_r) ? (r_end - g_row) : tv_r;
-            if (lo < hi) {
-              for (size_t lr = lo; lr < hi; ++lr) {
-                const size_t gr = g_row + lr;
-                if (it.kind == PackKind::MatrixBf16) {
-                  uint16_t* drow = reinterpret_cast<uint16_t*>(dst) + gr * cols;
-                  if (tv.dtype == MuseTensorDtype::BF16) {
-                    std::memcpy(drow, tv.data + lr * cols * 2u, cols * 2u);
-                  } else {
-                    read_tensor_row_f32(tv, lr, tmp.data(), cols);
-                    for (size_t c = 0; c < cols; ++c) drow[c] = f32_to_bf16_host(tmp[c]);
-                  }
-                } else if (it.kind == PackKind::MatrixMxfp4) {
-                  read_tensor_row_f32(tv, lr, tmp.data(), cols);
-                  uint8_t* rq = dst + gr * nblk * 16u;
-                  uint8_t* rs = dst + it.sc_off + gr * it.sc_stride;
-                  quant_row_mxfp4_soa(tmp.data(), cols, rq, rs);
-                  if (it.sc_stride > nblk) std::memset(rs + nblk, 0, it.sc_stride - nblk);
-                } else {
-                  read_tensor_row_f32(tv, lr, tmp.data(), cols);
-                  int8_t* rq = reinterpret_cast<int8_t*>(dst) + gr * cols;
-                  uint16_t* rs = reinterpret_cast<uint16_t*>(dst + it.sc_off) + gr * it.sc_stride;
-                  quant_row_q8_soa(tmp.data(), cols, rq, rs);
-                  if (it.sc_stride > nblk) std::memset(rs + nblk, 0, (it.sc_stride - nblk) * 2u);
-                }
-              }
-            }
-            g_row += tv_r;
-          }
-        };
-
-        if (total_r >= 256u && n_threads > 1u) {
-          std::vector<std::thread> workers;
-          workers.reserve(n_threads);
-          const size_t chunk = (total_r + n_threads - 1u) / n_threads;
-          for (unsigned t = 0; t < n_threads; ++t) {
-            const size_t rb = t * chunk;
-            const size_t re = std::min(total_r, rb + chunk);
-            if (rb < re) workers.emplace_back(do_row_range, rb, re);
-          }
-          for (auto& th : workers) th.join();
-        } else {
-          do_row_range(0, total_r);
-        }
-      };
-
-      for (size_t li = 0; li < end - idx; ++li) pack_item(li);
+      for (size_t li = 0; li < end - idx; ++li) {
+        pack_item_to_buffer(items[idx + li], slab_cpu_base + offs[li], n_threads);
+      }
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
       if (!gpu_h2d(slab, 0, host_slab.data(), alloc_sz, err)) {
         gpu_free(slab);
