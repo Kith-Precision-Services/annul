@@ -8,6 +8,8 @@
 
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "kps/serve/http_edge.hpp"
+#include "kps/serve/idle_reclaim.hpp"
+#include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 
@@ -34,6 +36,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -52,6 +56,18 @@ void on_signal(int) noexcept {
 struct CliOptions {
   std::string model_dir;
   std::string assistant_dir;
+  std::string solospec_adapter_path;
+  std::string solospec_litetree_path;
+  int32_t solospec_block{0};
+  int32_t solospec_verify{0};
+  int32_t solospec_max_batch{32};
+  bool solospec_tree{true};
+  int32_t solospec_carry{-1};  // -1 = auto (on for full 52L adapter), 0 = off, 1 = on
+  bool ink_tree_mass{false};
+  bool ink_prompt_reuse{false};
+  bool solospec_adaptive_b4{false};
+  bool use_graphs{true};
+  bool bench_profile{false};
   std::string pack_mxfp4_dir;
   int32_t dflash_draft{15};
   std::string hsaco_path;
@@ -61,8 +77,15 @@ struct CliOptions {
   int32_t ctx{131072};
   int32_t max_batch{512};
   int32_t slots{4};
+  bool slots_set{false};
   int32_t slot_idle_ttl_s{1800};
   int32_t swa_ring_cap{0};
+  int64_t kv_pool_tokens{0};
+  bool kv_pool_tokens_set{false};
+  int32_t min_free_ram_mib{8192};
+  int32_t max_active_decode{0};
+  double min_slot_tps{10.0};
+  std::string keep_bf16_o_proj;
   int32_t device_ordinal{0};
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
@@ -72,6 +95,7 @@ struct CliOptions {
   int32_t max_tokens{8192};
   bool bench{false};
   bool serve{false};
+  bool self_test{false};
   bool show_help{false};
 };
 
@@ -81,17 +105,37 @@ void print_usage(const char* argv0) {
       << "Options:\n"
       << "  --model <dir>          Directory with config.json, tokenizer.json, and Safetensors\n"
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
+      << "  --solospec-adapter <p> Path to SoloSpec LoRA adapter dir or GGUF sidecar ('off' clears)\n"
+      << "  --solospec-litetree <p> Optional path to SoloSpec LiteTree head safetensors\n"
+      << "  --solospec-block <N>   SoloSpec draft block width 2..32 (default: 0 = adapter config)\n"
+      << "  --solospec-verify <N>  SoloSpec verify tree/chain width 2..16 (default: 0 = adapter config)\n"
+      << "  --solospec-max-batch <K> Max concurrent decode lanes using SoloSpec (1..64, default: 32)\n"
+      << "  --solospec-chain       Force linear chain verify\n"
+      << "  --solospec-tree        Use best-first tree verify (default: on)\n"
+      << "  --solospec-carry       Enable carried draft rows inside tree verify (default: auto 52L)\n"
+      << "  --no-solospec-carry    Disable carried draft rows inside tree verify\n"
+      << "  --ink-tree-mass        Preserve Inkwell shortlist mass in sampled trees\n"
+      << "  --ink-prompt-reuse     Verify matched Inkwell prompt spans before neural drafting\n"
+      << "  --no-ink-prompt-reuse  Disable Inkwell prompt span reuse\n"
+      << "  --solospec-adaptive-b4 Measure plain decode, adapt verify width (up to 16), retire losing drafts\n"
+      << "  --no-graphs            Disable CUDA Graph / Pre-baked AQL Ring replay (default: graphs on)\n"
+      << "  --bench-profile        Enable per-phase GPU timings (attn/mlp/lm_head) in --bench\n"
       << "  --pack-mxfp4 <dir>     Pack BF16 Safetensors offline on CPU into ~16.4 GiB .amuse cache\n"
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --weights <mxfp4|bf16> Weight packing mode (default: mxfp4)\n"
+      << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
-      << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4)\n"
+      << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: 1800)\n"
+      << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
+      << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
+      << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
+      << "  --min-slot-tps <F>     Min per-slot tok/s floor for active concurrency (default: 10.0, 0=off)\n"
       << "  --swa-ring-cap <N>     SWA KV ring capacity per slot (0 = auto 4096)\n"
       << "  --elastic-kv           Demand-backed reclaimable KV bands (default: on)\n"
       << "  --no-elastic-kv        Eagerly allocate full --ctx KV upfront\n"
@@ -99,8 +143,9 @@ void print_usage(const char* argv0) {
       << "  --prompt <text>        Run greedy generation on prompt text\n"
       << "  --reasoning-effort <l> low|medium|high|xhigh (default: low)\n"
       << "  --max-tokens <N>       Default max completion tokens (default: 8192)\n"
-      << "  --bench                Run pp128/pp512/pp2048 + tg64 + batched B=2/4/8 benchmark\n"
+      << "  --bench                Run pp128/pp512/pp2048/pp32k + tg64 + M=16 verify + SoloSpec + batched B=2..32\n"
       << "  --serve                Start OpenAI-compatible HTTP server\n"
+      << "  --self-test            Run lightweight offline unit self-checks (no model required)\n"
       << "  --host <ip>            Server listen IP (default: 127.0.0.1)\n"
       << "  --port <port>          Server listen port (default: 8146)\n"
       << "  --alias <name>         Served model id (default: muse-glimmer-1.5)\n"
@@ -115,6 +160,14 @@ bool parse_i64(std::string_view s, int64_t& out) {
   return end != nullptr && *end == '\0';
 }
 
+bool parse_f64(std::string_view s, double& out) {
+  if (s.empty()) return false;
+  char* end = nullptr;
+  std::string tmp(s);
+  out = std::strtod(tmp.c_str(), &end);
+  return end != nullptr && *end == '\0' && std::isfinite(out);
+}
+
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -125,6 +178,44 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     if (arg == "-h" || arg == "--help") { opts.show_help = true; return true; }
     else if (arg == "--model") opts.model_dir = std::string(need_val(arg));
     else if (arg == "--assistant") opts.assistant_dir = std::string(need_val(arg));
+    else if (arg == "--solospec-adapter") {
+      auto v = need_val(arg);
+      if (err.empty()) opts.solospec_adapter_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--solospec-litetree") {
+      auto v = need_val(arg);
+      if (err.empty()) opts.solospec_litetree_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--solospec-block") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 2 || n > kps::keel::solospec::kMaxBlockSize) {
+        err = "invalid --solospec-block (expected 2.." + std::to_string(kps::keel::solospec::kMaxBlockSize) + ")";
+        return false;
+      }
+      opts.solospec_block = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-verify") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 2 || n > kps::keel::solospec::kMaxTreeNodes) {
+        err = "invalid --solospec-verify (expected 2.." + std::to_string(kps::keel::solospec::kMaxTreeNodes) + ")";
+        return false;
+      }
+      opts.solospec_verify = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-max-batch") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) {
+        err = "invalid --solospec-max-batch (expected 1..64)";
+        return false;
+      }
+      opts.solospec_max_batch = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-chain") opts.solospec_tree = false;
+    else if (arg == "--solospec-tree") opts.solospec_tree = true;
+    else if (arg == "--solospec-carry") opts.solospec_carry = 1;
+    else if (arg == "--no-solospec-carry") opts.solospec_carry = 0;
+    else if (arg == "--ink-tree-mass") opts.ink_tree_mass = true;
+    else if (arg == "--ink-prompt-reuse") opts.ink_prompt_reuse = true;
+    else if (arg == "--no-ink-prompt-reuse") opts.ink_prompt_reuse = false;
+    else if (arg == "--solospec-adaptive-b4") opts.solospec_adaptive_b4 = true;
+    else if (arg == "--no-graphs") opts.use_graphs = false;
+    else if (arg == "--graphs") opts.use_graphs = true;
+    else if (arg == "--bench-profile") opts.bench_profile = true;
     else if (arg == "--pack-mxfp4") opts.pack_mxfp4_dir = std::string(need_val(arg));
     else if (arg == "--dflash-draft") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 15) { err = "invalid --dflash-draft"; return false; }
@@ -140,6 +231,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
       else if (v == "bf16") opts.weight_mode = kps::keel::MuseWeightMode::Bf16;
       else { err = "invalid --weights (expected mxfp4 or bf16)"; return false; }
+    } else if (arg == "--keep-bf16-o-proj") {
+      auto v = need_val(arg);
+      if (err.empty()) opts.keep_bf16_o_proj = std::string(v);
     } else if (arg == "--kv-quant") {
       auto v = need_val(arg);
       if (v == "tq4") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
@@ -157,9 +251,23 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--slots") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
+      opts.slots_set = true;
     } else if (arg == "--slot-idle-ttl-s") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --slot-idle-ttl-s"; return false; }
       opts.slot_idle_ttl_s = static_cast<int32_t>(n);
+    } else if (arg == "--min-free-ram-mib") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --min-free-ram-mib"; return false; }
+      opts.min_free_ram_mib = static_cast<int32_t>(n);
+    } else if (arg == "--kv-pool-tokens") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --kv-pool-tokens"; return false; }
+      opts.kv_pool_tokens = n;
+      opts.kv_pool_tokens_set = true;
+    } else if (arg == "--max-active-decode") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --max-active-decode (0..64)"; return false; }
+      opts.max_active_decode = static_cast<int32_t>(n);
+    } else if (arg == "--min-slot-tps") {
+      double d = 0.0; if (!parse_f64(need_val(arg), d) || d < 0.0 || d > 100000.0) { err = "invalid --min-slot-tps"; return false; }
+      opts.min_slot_tps = d;
     } else if (arg == "--swa-ring-cap") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65536) { err = "invalid --swa-ring-cap"; return false; }
       opts.swa_ring_cap = static_cast<int32_t>(n);
@@ -173,10 +281,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--no-elastic-kv") opts.elastic_kv = false;
     else if (arg == "--bench") opts.bench = true;
     else if (arg == "--serve") opts.serve = true;
+    else if (arg == "--self-test") opts.self_test = true;
     else { err = "unknown argument: " + std::string(arg); return false; }
     if (!err.empty()) return false;
   }
-  if (opts.model_dir.empty()) { err = "--model is required"; return false; }
+  if (!opts.assistant_dir.empty() && !opts.solospec_adapter_path.empty()) {
+    err = "--assistant and --solospec-adapter cannot be used simultaneously";
+    return false;
+  }
+  if (!opts.kv_pool_tokens_set) {
+    if (const char* kp = std::getenv("ANNUL_TOTAL_GLOB_KV_TOKENS"); kp && *kp) {
+      int64_t n = 0;
+      if (!parse_i64(kp, n) || n < 0) {
+        err = "invalid ANNUL_TOTAL_GLOB_KV_TOKENS: " + std::string(kp);
+        return false;
+      }
+      opts.kv_pool_tokens = n;
+    }
+  }
+  if (opts.bench && !opts.slots_set && opts.slots < 32) {
+    opts.slots = 32;
+  }
+  if (opts.model_dir.empty() && !opts.self_test) { err = "--model is required"; return false; }
   return true;
 }
 
@@ -201,6 +327,41 @@ std::string json_escape(std::string_view s) {
     }
   }
   return out;
+}
+
+const std::string& process_boot_nonce() {
+  static const std::string kNonce = []() {
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    const uint64_t pid = static_cast<uint64_t>(::getpid());
+    const uint64_t mix = ns ^ (pid * 0x9e3779b97f4a7c15ULL);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(mix));
+    return std::string(buf);
+  }();
+  return kNonce;
+}
+
+std::string format_muse_tool_call_id(uint64_t req_seq, size_t idx) {
+  return "call_muse_" + process_boot_nonce() + "_" +
+         std::to_string(req_seq) + "_" + std::to_string(idx);
+}
+
+std::string format_muse_tool_call_json(
+    uint64_t req_seq,
+    size_t idx,
+    std::string_view name,
+    std::string_view arguments,
+    bool include_index) {
+  std::ostringstream oss;
+  oss << "{";
+  if (include_index) oss << "\"index\":" << idx << ",";
+  oss << "\"id\":\"" << format_muse_tool_call_id(req_seq, idx)
+      << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(name)
+      << "\",\"arguments\":\"" << json_escape(arguments) << "\"}}";
+  return oss.str();
 }
 
 int32_t effort_to_strength(std::string_view effort, bool& ok) {
@@ -779,7 +940,7 @@ class MuseToolConstraint {
     atem_tries_.resize(req.offered_tool_names.size());
     for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
       const auto& name = req.offered_tool_names[i];
-      for (const std::string suffix : {
+      for (const std::string& suffix : {
                "=\"" + name + "\"",
                "=" + name + ">",
                "=" + name + " ",
@@ -1035,6 +1196,669 @@ class MuseToolConstraint {
   kps::serve::ToolNameTrie after_eom_trie_;
   std::vector<kps::serve::ToolNameTrie> atem_tries_;
 };
+
+// Muse-local B4 adaptive verify cost model supporting full M=16 verification trees.
+struct MuseB4VerifyCosts {
+  static constexpr int kMaxAdaptiveN = kps::keel::solospec::kMaxTreeNodes;
+  std::array<double, kMaxAdaptiveN + 1> ms{};
+  std::array<int, kMaxAdaptiveN + 1> observations{};
+  std::array<double, kMaxAdaptiveN + 1> verify_ms{};
+  std::array<int, kMaxAdaptiveN + 1> verify_obs{};
+  double draft_ms{};
+  int draft_obs{};
+  double paid_ms{};
+  int paid_tokens{};
+  int paid_steps{};
+  bool retired{};
+
+  [[nodiscard]] bool permit() const noexcept {
+    return observations[1] == 2 && !retired;
+  }
+
+  void settle(int rows, int committed, double elapsed_ms) noexcept {
+    if (retired || rows < 1 || rows > kMaxAdaptiveN || committed < 1 || committed > rows ||
+        !std::isfinite(elapsed_ms) || elapsed_ms <= 0.0) return;
+    observe(rows, elapsed_ms);
+    if (rows == 1) return;
+    settle_budget(committed, elapsed_ms, ms[1]);
+  }
+
+  void settle_split(int rows, int committed, double d_ms, double v_ms) noexcept {
+    if (retired || rows < 1 || rows > kMaxAdaptiveN || committed < 1 || committed > rows ||
+        !std::isfinite(d_ms) || d_ms < 0.0 || !std::isfinite(v_ms) || v_ms <= 0.0) return;
+    observe_verify(rows, v_ms);
+    if (d_ms == 0.0) {
+      if (rows == 1) observe(1, v_ms);
+      return;
+    }
+    observe_draft(d_ms);
+    const double total_ms = d_ms + v_ms;
+    if (rows >= 2) observe(rows, total_ms);
+    const double ord_ms = (verify_obs[1] >= 1) ? verify_ms[1] : ms[1];
+    settle_budget(committed, total_ms, ord_ms);
+  }
+
+  void settle_carried(int rows, int committed, double v_ms) noexcept {
+    if (retired || rows < 2 || rows > kMaxAdaptiveN || committed < 1 || committed > rows ||
+        !std::isfinite(v_ms) || v_ms <= 0.0) return;
+    observe_verify(rows, v_ms);
+    observe(rows, v_ms);
+    const double ord_ms = (verify_obs[1] >= 1) ? verify_ms[1] : ms[1];
+    settle_budget(committed, v_ms, ord_ms);
+  }
+
+  void observe(int n, double elapsed_ms) noexcept {
+    if (n < 1 || n > kMaxAdaptiveN || !std::isfinite(elapsed_ms) || elapsed_ms <= 0.0) return;
+    const auto i = static_cast<size_t>(n);
+    ms[i] = observations[i] < 2 ? elapsed_ms : ms[i] + 0.125 * (elapsed_ms - ms[i]);
+    if (observations[i] < 2) ++observations[i];
+  }
+
+  void observe_verify(int n, double v_ms) noexcept {
+    if (n < 1 || n > kMaxAdaptiveN || !std::isfinite(v_ms) || v_ms <= 0.0) return;
+    const auto i = static_cast<size_t>(n);
+    verify_ms[i] = verify_obs[i] < 2 ? v_ms : verify_ms[i] + 0.125 * (v_ms - verify_ms[i]);
+    if (verify_obs[i] < 2) ++verify_obs[i];
+  }
+
+  void observe_draft(double d_ms) noexcept {
+    if (!std::isfinite(d_ms) || d_ms <= 0.0) return;
+    draft_ms = draft_obs < 2 ? d_ms : draft_ms + 0.125 * (d_ms - draft_ms);
+    if (draft_obs < 2) ++draft_obs;
+  }
+
+  int width(std::span<const double> reach) const noexcept {
+    const int max_n = std::min<int>(kMaxAdaptiveN, static_cast<int>(reach.size()));
+    if (max_n < 2) return 1;
+    for (int n = 2; n <= max_n; ++n) {
+      const double mass = reach[static_cast<size_t>(n - 1)];
+      if (!std::isfinite(mass) || mass < 0.0 || mass > 1.0) return max_n;
+    }
+
+    if (verify_obs[1] == 2) {
+      const double ord_ms = verify_ms[1];
+      if (verify_obs[2] < 2) {
+        return reach[1] < 0.20 ? 1 : 2;
+      }
+      const double v2 = verify_ms[2];
+      const double step_delta = std::max(0.0, v2 - ord_ms);
+      std::array<double, kMaxAdaptiveN + 1> v_est{};
+      v_est[1] = ord_ms;
+      v_est[2] = v2;
+      for (int n = 3; n <= max_n; ++n) {
+        v_est[static_cast<size_t>(n)] =
+            (verify_obs[static_cast<size_t>(n)] == 2)
+                ? verify_ms[static_cast<size_t>(n)]
+                : (v_est[static_cast<size_t>(n - 1)] + step_delta);
+      }
+
+      double progress = 1.0;
+      double best_saved = 0.0;
+      int chosen = 1;
+      for (int n = 2; n <= max_n; ++n) {
+        progress += reach[static_cast<size_t>(n - 1)];
+        const double saved = progress * ord_ms - v_est[static_cast<size_t>(n)];
+        if (saved > best_saved) {
+          best_saved = saved;
+          chosen = n;
+        }
+      }
+      return chosen;
+    }
+
+    for (int n = max_n; n >= 2; --n) {
+      if (observations[static_cast<size_t>(n)] < 2) return n;
+    }
+    double progress = 1.0;
+    double best = 0.0;
+    int chosen = max_n;
+    for (int n = 2; n <= max_n; ++n) {
+      progress += reach[static_cast<size_t>(n - 1)];
+      const double rate = progress / ms[static_cast<size_t>(n)];
+      if (rate >= best) {
+        best = rate;
+        chosen = n;
+      }
+    }
+    return chosen;
+  }
+
+ private:
+  void settle_budget(int committed, double total_ms, double ord_ms) noexcept {
+    paid_ms += total_ms;
+    paid_tokens += committed;
+    ++paid_steps;
+    const double balance = paid_ms - paid_tokens * ord_ms;
+    const bool over_budget = observations[1] == 2 && paid_steps >= 2 &&
+                             balance >= 2.0 * ord_ms;
+    if (over_budget || paid_steps == 6) {
+      retired = balance >= 0.0;
+      paid_ms = 0.0;
+      paid_steps = paid_tokens = 0;
+    }
+  }
+};
+
+int32_t solospec_adapter_rank(const kps::keel::MuseGlimmerEngine& engine) noexcept {
+  if (!engine.has_solospec()) return 0;
+  const auto& ad = engine.solospec_adapter();
+  if (ad.peft.rank > 0) return ad.peft.rank;
+  for (const auto& layer : ad.layers) {
+    for (const auto& site : layer.projs) {
+      if (site.complete() && site.rank > 0) return site.rank;
+    }
+  }
+  return 0;
+}
+
+std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
+    const float* draft_logits,
+    int32_t n_depths,
+    int32_t vocab_size,
+    int32_t top_k) {
+  std::vector<kps::keel::solospec::DraftDepthCandidates> out(static_cast<size_t>(std::max(0, n_depths)));
+  if (!draft_logits || n_depths <= 0 || vocab_size <= 0 || top_k <= 0) return out;
+
+  auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) noexcept {
+    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+  };
+  const size_t K = static_cast<size_t>(std::min(top_k, vocab_size));
+
+  std::vector<std::pair<float, int32_t>> heap;
+  heap.reserve(K);
+  for (int32_t d = 0; d < n_depths; ++d) {
+    const float* row = draft_logits + static_cast<size_t>(d) * static_cast<size_t>(vocab_size);
+    heap.clear();
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (int32_t v = 0; v < vocab_size; ++v) {
+      const float val = row[v];
+      if (!std::isfinite(val)) continue;
+      if (val > max_l) max_l = val;
+      if (heap.size() < K) {
+        heap.emplace_back(val, v);
+        if (heap.size() == K) std::make_heap(heap.begin(), heap.end(), better);
+      } else if (val >= heap.front().first) {
+        const std::pair<float, int32_t> cand{val, v};
+        if (better(cand, heap.front())) {
+          std::pop_heap(heap.begin(), heap.end(), better);
+          heap.back() = cand;
+          std::push_heap(heap.begin(), heap.end(), better);
+        }
+      }
+    }
+    if (heap.empty()) continue;
+    std::sort(heap.begin(), heap.end(), better);
+
+    double sum_exp = 0.0;
+    const float floor_l = max_l - 24.0f;
+    for (int32_t v = 0; v < vocab_size; ++v) {
+      const float val = row[v];
+      if (val > floor_l && std::isfinite(val)) {
+        sum_exp += std::exp(static_cast<double>(val - max_l));
+      }
+    }
+    const double log_z = static_cast<double>(max_l) + std::log(std::max(sum_exp, 1e-300));
+
+    auto& dc = out[static_cast<size_t>(d)];
+    dc.token_ids.reserve(heap.size());
+    dc.log_probs.reserve(heap.size());
+    for (const auto& entry : heap) {
+      dc.token_ids.push_back(entry.second);
+      dc.log_probs.push_back(static_cast<float>(static_cast<double>(entry.first) - log_z));
+    }
+  }
+  return out;
+}
+
+bool build_muse_solospec_plan(
+    int32_t pending_tok,
+    int32_t base_pos,
+    int32_t eff_block,
+    int32_t eff_verify,
+    bool tree_mode,
+    bool ink_tree_mass,
+    const float* draft_logits,
+    const float* draft_hidden,
+    int32_t vocab_size,
+    int32_t hidden_dim,
+    const kps::keel::solospec::SoloSpecConfig& ss_cfg,
+    const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_head,
+    const SamplingConfig& sampling,
+    uint64_t hedge_seed,
+    const MuseB4VerifyCosts* b4_costs,
+    kps::keel::solospec::VellumTreePlan& out_plan) {
+  if (eff_block < 2 || eff_verify < 2 || !draft_logits || vocab_size <= 0) return false;
+  const int32_t n_depths = eff_block - 1;
+  const bool use_litetree = (litetree_head != nullptr && litetree_head->loaded);
+  const int32_t k_cand = tree_mode ? (use_litetree ? std::max(8, ss_cfg.litetree_top_k) : 8) : 1;
+  auto dcands = extract_draft_candidates(draft_logits, n_depths, vocab_size, k_cand);
+  if (dcands.empty() || dcands[0].token_ids.empty()) return false;
+
+  if (!tree_mode) {
+    const int32_t chain_nodes = std::clamp(eff_verify, 2, eff_block);
+    out_plan = kps::keel::solospec::VellumTreePlan{};
+    out_plan.base_pos = base_pos;
+    out_plan.n_nodes = chain_nodes;
+    out_plan.token_ids[0] = pending_tok;
+    out_plan.parent_idx[0] = -1;
+    std::array<double, kps::keel::solospec::kMaxTreeNodes> reach{};
+    reach[0] = 1.0;
+    double cum_lp = 0.0;
+    for (int32_t r = 1; r < chain_nodes; ++r) {
+      const auto& dc = dcands[static_cast<size_t>(r - 1)];
+      if (dc.token_ids.empty()) {
+        out_plan.n_nodes = r;
+        break;
+      }
+      out_plan.token_ids[static_cast<size_t>(r)] = dc.token_ids[0];
+      out_plan.parent_idx[static_cast<size_t>(r)] = r - 1;
+      cum_lp += static_cast<double>(dc.log_probs[0]);
+      reach[static_cast<size_t>(r)] = std::clamp(std::exp(cum_lp), 0.0, 1.0);
+    }
+    if (out_plan.n_nodes < 2) return false;
+    if (b4_costs != nullptr) {
+      const int32_t chosen_n = b4_costs->width(
+          std::span<const double>(reach.data(), static_cast<size_t>(out_plan.n_nodes)));
+      if (chosen_n < 2) return false;
+      out_plan.n_nodes = chosen_n;
+    }
+    return out_plan.rebuild_metadata() && out_plan.validate();
+  }
+
+  kps::keel::solospec::GumbelHedgeParams hedge{};
+  if (sampling.temperature > 1e-6) {
+    hedge.preserve_draft_mass = ink_tree_mass;
+    if (!hedge.preserve_draft_mass) {
+      const float inv_t = static_cast<float>(1.0 / std::max(0.05, sampling.temperature));
+      for (auto& dc : dcands) {
+        if (dc.log_probs.empty()) continue;
+        double max_v = -1e300;
+        for (float lp : dc.log_probs) {
+          max_v = std::max(max_v, static_cast<double>(lp) * static_cast<double>(inv_t));
+        }
+        double sum_e = 0.0;
+        for (float lp : dc.log_probs) {
+          sum_e += std::exp(static_cast<double>(lp) * static_cast<double>(inv_t) - max_v);
+        }
+        const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
+        for (float& lp : dc.log_probs) {
+          lp = static_cast<float>(static_cast<double>(lp) * static_cast<double>(inv_t) - log_z);
+        }
+      }
+    }
+    hedge.enabled = true;
+    hedge.temperature = static_cast<float>(sampling.temperature);
+    hedge.hedge_weight = ss_cfg.hedge_weight;
+    hedge.seed = hedge_seed;
+  }
+
+  const int32_t max_nodes = std::clamp(eff_verify, 2, kps::keel::solospec::kMaxTreeNodes);
+  if (!kps::keel::solospec::build_verify_tree(
+          pending_tok, base_pos, max_nodes, dcands, out_plan,
+          use_litetree ? litetree_head : nullptr, nullptr, vocab_size,
+          use_litetree ? draft_hidden : nullptr, hidden_dim, hedge, {}, nullptr)) {
+    return false;
+  }
+  if (out_plan.n_nodes < 2) return false;
+
+  if (b4_costs != nullptr) {
+    std::array<double, kps::keel::solospec::kMaxTreeNodes> node_cum_lp{};
+    std::array<double, kps::keel::solospec::kMaxTreeNodes> reach{};
+    node_cum_lp[0] = 0.0;
+    reach[0] = 1.0;
+    for (int32_t u = 1; u < out_plan.n_nodes; ++u) {
+      const int32_t p = out_plan.parent_idx[static_cast<size_t>(u)];
+      const int32_t d = out_plan.depth[static_cast<size_t>(p)];
+      double edge_lp = -10.0;
+      if (d >= 0 && d < static_cast<int32_t>(dcands.size())) {
+        const auto& dc = dcands[static_cast<size_t>(d)];
+        const int32_t tok_u = out_plan.token_ids[static_cast<size_t>(u)];
+        for (size_t k = 0; k < dc.token_ids.size(); ++k) {
+          if (dc.token_ids[k] == tok_u) {
+            edge_lp = static_cast<double>(dc.log_probs[k]);
+            break;
+          }
+        }
+      }
+      node_cum_lp[static_cast<size_t>(u)] = node_cum_lp[static_cast<size_t>(p)] + edge_lp;
+      reach[static_cast<size_t>(u)] = std::clamp(std::exp(node_cum_lp[static_cast<size_t>(u)]), 0.0, 1.0);
+    }
+    const int32_t chosen_n = b4_costs->width(
+        std::span<const double>(reach.data(), static_cast<size_t>(out_plan.n_nodes)));
+    if (chosen_n < 2) return false;
+    if (chosen_n < out_plan.n_nodes) {
+      out_plan.n_nodes = chosen_n;
+      if (!out_plan.rebuild_metadata() || !out_plan.validate()) return false;
+    }
+  }
+  return true;
+}
+
+void populate_carry_from_tree(
+    const kps::keel::solospec::VellumTreePlan& plan,
+    int32_t cur_node,
+    const float* verify_logits,
+    int32_t vocab_size,
+    int32_t carry_top_k,
+    kps::keel::solospec::SoloSpecCarryState& carry) {
+  carry.clear();
+  if (!verify_logits || vocab_size <= 0 || carry_top_k <= 0) return;
+  const int32_t ck = std::min({carry_top_k, kps::keel::solospec::kMaxCarryTopK, vocab_size});
+  if (ck <= 0) return;
+  carry.carry_top_k = ck;
+
+  int32_t walk = cur_node;
+  int32_t cpos = 0;
+  std::array<int32_t, kps::keel::solospec::kMaxCarryTopK> top_id{};
+  std::array<float, kps::keel::solospec::kMaxCarryTopK> top_v{};
+  while (walk >= 0 && walk < plan.n_nodes &&
+         plan.child_count[static_cast<size_t>(walk)] > 0 &&
+         (1 + cpos) < kps::keel::solospec::kMaxBlockSize) {
+    const int32_t nxt = plan.children[static_cast<size_t>(walk)][0];
+    if (nxt < 0 || nxt >= plan.n_nodes) break;
+    const float* raw_row = verify_logits + static_cast<size_t>(nxt) * static_cast<size_t>(vocab_size);
+    top_v.fill(-std::numeric_limits<float>::infinity());
+    top_id.fill(0);
+    for (int32_t v = 0; v < vocab_size; ++v) {
+      const float lv = raw_row[v];
+      if (!std::isfinite(lv) || lv <= top_v[static_cast<size_t>(ck - 1)]) continue;
+      int32_t pos_ins = ck - 1;
+      while (pos_ins > 0 && lv > top_v[static_cast<size_t>(pos_ins - 1)]) {
+        top_v[static_cast<size_t>(pos_ins)] = top_v[static_cast<size_t>(pos_ins - 1)];
+        top_id[static_cast<size_t>(pos_ins)] = top_id[static_cast<size_t>(pos_ins - 1)];
+        --pos_ins;
+      }
+      top_v[static_cast<size_t>(pos_ins)] = lv;
+      top_id[static_cast<size_t>(pos_ins)] = v;
+    }
+    if (!std::isfinite(top_v[0])) break;
+
+    auto& cslot = carry.slots[static_cast<size_t>(1 + cpos)];
+    cslot.count = ck;
+    const double max_l = static_cast<double>(top_v[0]);
+    double sum_p = 0.0;
+    for (int32_t m = 0; m < ck; ++m) {
+      const double p = std::isfinite(top_v[static_cast<size_t>(m)])
+          ? std::exp(static_cast<double>(top_v[static_cast<size_t>(m)]) - max_l)
+          : 0.0;
+      cslot.entries[static_cast<size_t>(m)] = {top_id[static_cast<size_t>(m)], static_cast<float>(p)};
+      sum_p += p;
+    }
+    if (sum_p > 0.0) {
+      for (int32_t m = 0; m < ck; ++m) {
+        cslot.entries[static_cast<size_t>(m)].prob =
+            static_cast<float>(static_cast<double>(cslot.entries[static_cast<size_t>(m)].prob) / sum_p);
+      }
+    }
+    ++cpos;
+    walk = nxt;
+  }
+  carry.valid_len = (cpos > 0) ? (1 + cpos) : 0;
+}
+
+struct SoloSpecVerifyCarryState {
+  std::vector<float> draft_logits;
+  int32_t n_depths{0};
+  bool valid{false};
+
+  void clear() noexcept {
+    n_depths = 0;
+    valid = false;
+  }
+};
+
+[[nodiscard]] bool solospec_carry_active(
+    const CliOptions& opts,
+    const kps::keel::MuseGlimmerEngine& engine) noexcept {
+  if (!engine.has_solospec() || opts.solospec_carry == 0) return false;
+  if (opts.solospec_carry > 0) return true;
+  const auto& dl = engine.solospec_config().draft_layer_ids;
+  return dl.empty() || static_cast<int32_t>(dl.size()) == engine.arch().n_layers;
+}
+
+[[nodiscard]] int32_t build_solospec_verify_carry(
+    const kps::keel::solospec::VellumTreePlan& plan,
+    int32_t cfg_block,
+    int32_t max_batch,
+    int32_t max_ctx,
+    const kps::keel::solospec::SoloSpecConfig& ss_cfg,
+    kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec& out_carry) noexcept {
+  out_carry.n_nodes = 0;
+  out_carry.apply_lora = false;
+  if (plan.n_nodes < 2 || cfg_block < 2) return -1;
+
+  int32_t carry_leaf = -1;
+  int32_t best_depth = -1;
+  for (int32_t u = 1; u < plan.n_nodes; ++u) {
+    const int32_t d = plan.depth[static_cast<size_t>(u)];
+    if (d > best_depth) {
+      best_depth = d;
+      carry_leaf = u;
+    }
+  }
+  if (carry_leaf <= 0 || best_depth <= 0) return -1;
+
+  const int32_t V_nodes = plan.n_nodes;
+  const int32_t rem_ctx = max_ctx - (plan.base_pos + V_nodes);
+  const int32_t max_c = std::min<int32_t>({
+      cfg_block,
+      16 - V_nodes,
+      kps::keel::MuseGlimmerEngine::kMaxGraphTokens - V_nodes,
+      max_batch - V_nodes,
+      rem_ctx});
+  if (max_c < 2) return -1;
+
+  uint32_t carry_bits = 0u;
+  for (int32_t j = 0; j < max_c; ++j) {
+    carry_bits |= (1u << static_cast<uint32_t>(V_nodes + j));
+  }
+  const uint32_t leaf_mask = plan.ancestry_mask[static_cast<size_t>(carry_leaf)];
+  out_carry.n_nodes = max_c;
+  out_carry.apply_lora = true;
+  for (int32_t j = 0; j < max_c; ++j) {
+    const auto js = static_cast<size_t>(j);
+    out_carry.token_ids[js] = ss_cfg.mask_token_id;
+    out_carry.logical_pos[js] = plan.base_pos + best_depth + 1 + j;
+    out_carry.ancestry_mask[js] = leaf_mask | carry_bits;
+    out_carry.soft_slots[js].count = 0;
+  }
+  return carry_leaf;
+}
+
+[[nodiscard]] bool prepare_solospec_step_plan(
+    kps::keel::MuseGlimmerEngine& engine,
+    int32_t slot_id,
+    int32_t cur_tok,
+    int32_t base_pos,
+    int32_t cfg_block,
+    int32_t eff_verify,
+    bool tree_mode,
+    bool ink_tree_mass,
+    const kps::keel::solospec::SoloSpecConfig& ss_cfg,
+    const kps::keel::solospec::SoloSpecLiteTreeHead* litetree,
+    const SamplingConfig& sampling,
+    uint64_t hedge_seed,
+    const MuseB4VerifyCosts* b4_costs,
+    bool allow_evict,
+    kps::keel::solospec::SoloSpecCarryState& carry_state,
+    SoloSpecVerifyCarryState& verify_carry,
+    std::vector<float>& draft_logits,
+    std::vector<float>& draft_hidden,
+    kps::keel::solospec::VellumTreePlan& out_plan,
+    bool& out_used_carried,
+    double& out_draft_ms,
+    std::string& err) {
+  err.clear();
+  out_used_carried = false;
+  out_draft_ms = 0.0;
+  const int32_t V = engine.arch().vocab_size;
+  const int32_t D = engine.arch().dim;
+
+  if (verify_carry.valid && verify_carry.n_depths >= 1 &&
+      verify_carry.draft_logits.size() >=
+          static_cast<size_t>(verify_carry.n_depths) * static_cast<size_t>(V)) {
+    out_used_carried = true;
+    const int32_t c_block = std::min(cfg_block, verify_carry.n_depths + 1);
+    const int32_t c_verify = std::min(eff_verify, c_block);
+    const bool built = (c_block >= 2 && c_verify >= 2) && build_muse_solospec_plan(
+        cur_tok, base_pos, c_block, c_verify, tree_mode, ink_tree_mass,
+        verify_carry.draft_logits.data(), nullptr, V, D, ss_cfg, litetree,
+        sampling, hedge_seed, b4_costs, out_plan);
+    verify_carry.clear();
+    return built;
+  }
+
+  verify_carry.clear();
+  const bool want_hidden = (litetree != nullptr && litetree->loaded);
+  draft_logits.clear();
+  draft_hidden.clear();
+  const auto td0 = std::chrono::steady_clock::now();
+  bool dok = engine.forward_solospec_draft(
+      slot_id, cur_tok, 0, &carry_state, draft_logits, want_hidden ? &draft_hidden : nullptr, err);
+  if (allow_evict) {
+    auto is_oom = [](std::string_view m) {
+      return m.find("OOM") != std::string_view::npos ||
+             m.find("out of memory") != std::string_view::npos ||
+             m.find("Out of memory") != std::string_view::npos ||
+             m.find("ENOMEM") != std::string_view::npos ||
+             m.find("cuMemCreate") != std::string_view::npos ||
+             m.find("alloc") != std::string_view::npos;
+    };
+    while (!dok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+      dok = engine.forward_solospec_draft(
+          slot_id, cur_tok, 0, &carry_state, draft_logits, want_hidden ? &draft_hidden : nullptr, err);
+    }
+  }
+  out_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+  if (!dok) return false;
+  err.clear();
+
+  return build_muse_solospec_plan(
+      cur_tok, base_pos, cfg_block, eff_verify, tree_mode, ink_tree_mass,
+      draft_logits.data(), want_hidden ? draft_hidden.data() : nullptr,
+      V, D, ss_cfg, litetree, sampling, hedge_seed, b4_costs, out_plan);
+}
+
+[[nodiscard]] bool forward_solospec_verify_with_carry_or_evict(
+    kps::keel::MuseGlimmerEngine& engine,
+    int32_t slot_id,
+    const kps::keel::solospec::VellumTreePlan& plan,
+    bool want_carry,
+    int32_t cfg_block,
+    int32_t max_batch,
+    int32_t max_ctx,
+    const kps::keel::solospec::SoloSpecConfig& ss_cfg,
+    bool allow_evict,
+    kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec& scratch_carry,
+    std::vector<float>& out_logits,
+    int32_t& out_carry_leaf,
+    double& out_verify_ms,
+    std::string& err) {
+  out_carry_leaf = -1;
+  scratch_carry.n_nodes = 0;
+  if (want_carry) {
+    out_carry_leaf = build_solospec_verify_carry(
+        plan, cfg_block, max_batch, max_ctx, ss_cfg, scratch_carry);
+  }
+  out_logits.clear();
+  const auto tv0 = std::chrono::steady_clock::now();
+  auto run_once = [&]() -> bool {
+    return (scratch_carry.n_nodes > 0)
+        ? engine.forward_tree_verify_with_carry(slot_id, plan, scratch_carry, out_logits, err)
+        : engine.forward_tree_verify(slot_id, plan, out_logits, err);
+  };
+  bool ok = run_once();
+  if (allow_evict) {
+    auto is_oom = [](std::string_view m) {
+      return m.find("OOM") != std::string_view::npos ||
+             m.find("out of memory") != std::string_view::npos ||
+             m.find("Out of memory") != std::string_view::npos ||
+             m.find("ENOMEM") != std::string_view::npos ||
+             m.find("cuMemCreate") != std::string_view::npos ||
+             m.find("alloc") != std::string_view::npos;
+    };
+    while (!ok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+      ok = run_once();
+    }
+  }
+  out_verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+  return ok;
+}
+
+bool update_solospec_verify_carry_after_walk(
+    const kps::keel::solospec::VellumTreePlan& plan,
+    int32_t last_node,
+    int32_t carry_leaf,
+    int32_t carry_n_nodes,
+    const std::vector<float>& verify_logits,
+    int32_t vocab_size,
+    bool stopping,
+    const kps::keel::solospec::SoloSpecConfig& ss_cfg,
+    kps::keel::solospec::SoloSpecCarryState& carry_state,
+    SoloSpecVerifyCarryState& verify_carry) {
+  const size_t V = static_cast<size_t>(vocab_size);
+  const size_t offset = static_cast<size_t>(plan.n_nodes) * V;
+  const size_t count = static_cast<size_t>(std::max(0, carry_n_nodes)) * V;
+  if (!stopping && carry_leaf > 0 && carry_n_nodes >= 2 && last_node == carry_leaf &&
+      verify_logits.size() >= offset + count) {
+    verify_carry.draft_logits.assign(
+        verify_logits.begin() + static_cast<std::ptrdiff_t>(offset),
+        verify_logits.begin() + static_cast<std::ptrdiff_t>(offset + count));
+    verify_carry.n_depths = carry_n_nodes;
+    verify_carry.valid = true;
+    carry_state.clear();
+    return true;
+  }
+  verify_carry.clear();
+  if (!stopping && ss_cfg.carry_top_k > 0) {
+    populate_carry_from_tree(plan, last_node, verify_logits.data(), vocab_size, ss_cfg.carry_top_k, carry_state);
+  } else {
+    carry_state.clear();
+  }
+  return false;
+}
+
+template <typename CommitFn>
+void walk_solospec_tree_verify(
+    const kps::keel::solospec::VellumTreePlan& plan,
+    std::vector<float>& verify_logits,
+    int32_t vocab_size,
+    MuseToolConstraint* constraint,
+    const SamplingConfig& sampling,
+    std::mt19937_64& rng,
+    const kps::keel::TokenizerTable& tok,
+    CommitFn&& on_commit,
+    std::array<int32_t, kps::keel::solospec::kMaxTreeNodes>& accepted_path,
+    int32_t& out_keep_count,
+    int32_t& out_accepted_drafts,
+    int32_t& out_last_node) {
+  accepted_path[0] = 0;
+  out_keep_count = 1;
+  out_accepted_drafts = 0;
+  out_last_node = 0;
+
+  int32_t cur_node = 0;
+  while (true) {
+    const std::span<float> row_logits(
+        verify_logits.data() + static_cast<size_t>(cur_node) * static_cast<size_t>(vocab_size),
+        static_cast<size_t>(vocab_size));
+    const int32_t sampled_tok = (constraint != nullptr && constraint->active())
+        ? constraint->sample_next(row_logits, sampling, rng, tok)
+        : sample_logits_span(row_logits, sampling, rng);
+    const bool finished = on_commit(sampled_tok);
+    if (finished) break;
+
+    const int32_t child = plan.find_child_by_token(cur_node, sampled_tok);
+    if (child >= 0 && out_keep_count < kps::keel::solospec::kMaxTreeNodes) {
+      accepted_path[static_cast<size_t>(out_keep_count++)] = child;
+      ++out_accepted_drafts;
+      cur_node = child;
+      out_last_node = child;
+      continue;
+    }
+    break;
+  }
+}
 
 bool is_oom_error(std::string_view err) {
   return err.find("OOM") != std::string_view::npos ||
@@ -1338,6 +2162,7 @@ bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs
 // One queued/active HTTP chat completion request owned exclusively by MuseScheduler.
 struct MuseJob {
   std::string comp_id;
+  uint64_t req_seq = 0;
   std::vector<int32_t> ptoks;
   ParsedChatRequest req;
   std::mt19937_64 rng;
@@ -1348,6 +2173,11 @@ struct MuseJob {
   MuseStreamChannelParser parser{};
   MuseToolConstraint constraint{};
   std::vector<uint64_t> gen_ids;
+  std::vector<int32_t> history;
+  kps::serve::InkwellPromptIndex prompt_index{};
+  kps::keel::solospec::SoloSpecCarryState carry_state{};
+  SoloSpecVerifyCarryState verify_carry{};
+  MuseB4VerifyCosts b4_costs{};
   std::vector<std::pair<std::string, std::string>> seen_tool_calls;
   size_t last_clean_gen_len = 0;
   std::string content_acc;
@@ -1371,21 +2201,105 @@ struct MuseJob {
   std::string finish_reason = "stop";
 
   MuseJob(std::string id,
+          uint64_t seq,
           std::vector<int32_t> prompt_toks,
           ParsedChatRequest parsed_req,
-          MuseToolConstraint tool_constraint)
+          MuseToolConstraint tool_constraint,
+          bool ink_prompt_reuse = false)
       : comp_id(std::move(id)),
+        req_seq(seq),
         ptoks(std::move(prompt_toks)),
         req(std::move(parsed_req)),
         rng(req.sampling.seeded ? req.sampling.seed : make_unseeded_rng_seed()),
         need_sample(req.sampling.temperature > 1e-6),
         need_logits(need_sample || tool_constraint.active()),
         constraint(std::move(tool_constraint)) {
+    history = ptoks;
+    if (ink_prompt_reuse) {
+      prompt_index.reset(ptoks);
+    }
     if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
       parser.start_with_recipient(req.forced_tool_name);
     }
   }
 };
+
+void format_muse_sse_delta_events(
+    const std::string& comp_id,
+    uint64_t req_seq,
+    std::string_view model_alias,
+    const MuseStreamChannelParser::Delta& d,
+    int32_t& tool_idx,
+    bool& role_sent,
+    bool& had_tool_call,
+    std::vector<std::string>& out_events) {
+  if (!d.reasoning.empty()) {
+    std::ostringstream oss;
+    oss << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+        << json_escape(model_alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
+    if (!role_sent) { oss << "\"role\":\"assistant\","; role_sent = true; }
+    oss << "\"reasoning_content\":\"" << json_escape(d.reasoning)
+        << "\"},\"finish_reason\":null}]}\n\n";
+    out_events.push_back(oss.str());
+  }
+  if (!d.content.empty()) {
+    std::ostringstream oss;
+    oss << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+        << json_escape(model_alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
+    if (!role_sent) { oss << "\"role\":\"assistant\","; role_sent = true; }
+    oss << "\"content\":\"" << json_escape(d.content)
+        << "\"},\"finish_reason\":null}]}\n\n";
+    out_events.push_back(oss.str());
+  }
+  for (const auto& tc : d.tool_calls) {
+    had_tool_call = true;
+    const int32_t idx = tool_idx++;
+    std::ostringstream oss;
+    oss << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+        << json_escape(model_alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
+    if (!role_sent) { oss << "\"role\":\"assistant\","; role_sent = true; }
+    oss << "\"tool_calls\":["
+        << format_muse_tool_call_json(req_seq, static_cast<size_t>(idx), tc.name, tc.arguments, /*include_index=*/true)
+        << "]},\"finish_reason\":null}]}\n\n";
+    out_events.push_back(oss.str());
+  }
+}
+
+std::string format_muse_chat_completion_json(
+    const std::string& comp_id,
+    uint64_t req_seq,
+    std::string_view model_alias,
+    const MuseParsedOutput& parsed,
+    const std::string& finish_reason,
+    size_t prompt_tok_count,
+    size_t gen_tok_count,
+    int32_t cached_toks) {
+  std::ostringstream oss;
+  oss << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"model\":\""
+      << json_escape(model_alias) << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",";
+  if (parsed.content.empty() && !parsed.tool_calls.empty()) {
+    oss << "\"content\":null";
+  } else {
+    oss << "\"content\":\"" << json_escape(parsed.content) << "\"";
+  }
+  if (!parsed.reasoning.empty()) {
+    oss << ",\"reasoning_content\":\"" << json_escape(parsed.reasoning) << "\"";
+  }
+  if (!parsed.tool_calls.empty()) {
+    oss << ",\"tool_calls\":[";
+    for (size_t i = 0; i < parsed.tool_calls.size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << format_muse_tool_call_json(
+          req_seq, i, parsed.tool_calls[i].name, parsed.tool_calls[i].arguments, /*include_index=*/false);
+    }
+    oss << "]";
+  }
+  oss << "},\"finish_reason\":\"" << finish_reason << "\"}],\"usage\":{\"prompt_tokens\":"
+      << prompt_tok_count << ",\"completion_tokens\":" << gen_tok_count
+      << ",\"total_tokens\":" << (prompt_tok_count + gen_tok_count)
+      << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}}}";
+  return oss.str();
+}
 
 // Producer-backed live SSE stream reading events produced by MuseScheduler.
 class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
@@ -1429,12 +2343,20 @@ class MuseScheduler {
   MuseScheduler(
       kps::keel::MuseGlimmerEngine& engine,
       const kps::keel::TokenizerTable& tok,
-      const CliOptions& opts)
+      const CliOptions& opts,
+      const kps::keel::solospec::SoloSpecLiteTreeHead* litetree = nullptr)
       : engine_(engine),
         tok_(tok),
         opts_(opts),
-        slots_(static_cast<size_t>(std::max(1, engine.max_slots()))) {
-    props_json_ = build_props_json();
+        litetree_(litetree),
+        slots_(static_cast<size_t>(std::max(1, engine.max_slots()))),
+        hard_cap_(opts.max_active_decode > 0
+                      ? std::min<int32_t>(opts.max_active_decode, std::max(1, engine.max_slots()))
+                      : std::max(1, engine.max_slots())),
+        dynamic_max_decode_((opts.max_active_decode == 0 && opts.min_slot_tps > 0.0)
+                                ? std::min<int32_t>(4, hard_cap_)
+                                : hard_cap_) {
+    eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
     refresh_snapshots(0);
     worker_ = std::thread([this]() { worker_loop(); });
   }
@@ -1497,8 +2419,39 @@ class MuseScheduler {
     job.cv.notify_all();
   }
 
-  std::string build_props_json() const {
+  std::string build_solospec_json(
+      uint64_t proposed, uint64_t accepted, uint64_t ink_hits, uint64_t carry_hits) const {
+    const bool ss_on = engine_.has_solospec();
+    const int32_t rank = solospec_adapter_rank(engine_);
+    const int32_t d_layers = ss_on
+        ? (engine_.solospec_config().draft_layer_ids.empty()
+               ? engine_.arch().n_layers
+               : static_cast<int32_t>(engine_.solospec_config().draft_layer_ids.size()))
+        : 0;
+    const double rate = (proposed > 0) ? (static_cast<double>(accepted) / static_cast<double>(proposed)) : 0.0;
+    char rate_buf[32];
+    std::snprintf(rate_buf, sizeof(rate_buf), "%.4f", rate);
+    std::ostringstream soss;
+    soss << "{\"enabled\":" << (ss_on ? "true" : "false")
+         << ",\"adapter_rank\":" << rank
+         << ",\"draft_layers\":" << d_layers
+         << ",\"acceptance_rate\":" << rate_buf
+         << ",\"inkwell_hits\":" << ink_hits
+         << ",\"carry_enabled\":" << (solospec_carry_active(opts_, engine_) ? "true" : "false")
+         << ",\"carry_hits\":" << carry_hits
+         << ",\"graphs_enabled\":" << (opts_.use_graphs ? "true" : "false") << "}";
+    return soss.str();
+  }
+
+  std::string build_props_json(
+      uint64_t proposed, uint64_t accepted, uint64_t ink_hits, uint64_t carry_hits) const {
     const auto st = engine_.memory_stats();
+    const int32_t eff_decode = eff_max_active_decode_.load(std::memory_order_relaxed);
+    const double last_tps = last_slot_tps_.load(std::memory_order_relaxed);
+    char tps_buf[32];
+    std::snprintf(tps_buf, sizeof(tps_buf), "%.2f", last_tps);
+    char floor_buf[32];
+    std::snprintf(floor_buf, sizeof(floor_buf), "%.2f", opts_.min_slot_tps);
     std::ostringstream oss;
     oss << "{\"model\":\"" << json_escape(opts_.alias)
         << "\",\"backend\":\"" << engine_.backend_name()
@@ -1510,8 +2463,19 @@ class MuseScheduler {
         << ",\"card_defaults\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"reasoning_effort\":\"xhigh\"}"
         << ",\"reasoning_effort_differs_from_card\":" << (opts_.reasoning_effort != "xhigh" ? "true" : "false")
         << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
+        << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
+        << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+        << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
+        << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
+        << ",\"max_active_decode\":" << opts_.max_active_decode
+        << ",\"effective_max_active_decode\":" << eff_decode
+        << ",\"min_slot_tps\":" << floor_buf
+        << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
+        << ",\"draft_proposed\":" << proposed
+        << ",\"draft_accepted\":" << accepted
+        << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
         << ",\"honoured_params\":[\"temperature\",\"top_p\",\"min_p\",\"top_k\",\"seed\","
            "\"max_tokens\",\"max_completion_tokens\",\"stream\",\"stream_options\",\"stop\","
@@ -1526,19 +2490,40 @@ class MuseScheduler {
     for (const auto& sl : slots_) {
       if (sl.job != nullptr) ++processing;
     }
+    const uint64_t proposed = total_draft_proposed_.load(std::memory_order_relaxed);
+    const uint64_t accepted = total_draft_accepted_.load(std::memory_order_relaxed);
+    const uint64_t ink_hits = total_inkwell_hits_.load(std::memory_order_relaxed);
+    const uint64_t carry_hits = total_solospec_carry_hits_.load(std::memory_order_relaxed);
+    const int32_t eff_decode = eff_max_active_decode_.load(std::memory_order_relaxed);
+    const double last_tps = last_slot_tps_.load(std::memory_order_relaxed);
+    char tps_buf[32];
+    std::snprintf(tps_buf, sizeof(tps_buf), "%.2f", last_tps);
+    char floor_buf[32];
+    std::snprintf(floor_buf, sizeof(floor_buf), "%.2f", opts_.min_slot_tps);
 
     std::ostringstream hoss;
     hoss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
          << "\",\"backend\":\"" << engine_.backend_name()
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"draft_proposed\":" << proposed
+         << ",\"draft_accepted\":" << accepted
+         << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
          << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
          << ",\"slots_total\":" << st.total_slots
          << ",\"slots_active\":" << st.active_slots
          << ",\"slots_processing\":" << processing
          << ",\"queue_depth\":" << queue_depth
+         << ",\"max_active_decode\":" << opts_.max_active_decode
+         << ",\"effective_max_active_decode\":" << eff_decode
+         << ",\"min_slot_tps\":" << floor_buf
+         << ",\"last_slot_tps\":" << tps_buf
          << ",\"max_ctx\":" << opts_.ctx
          << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
+         << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
+         << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
+         << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+         << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
          << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
          << ",\"kv_swa_resident_bytes\":" << st.kv_swa_resident_bytes << "}";
@@ -1558,8 +2543,10 @@ class MuseScheduler {
     }
     soss << "]";
 
+    std::string pjson = build_props_json(proposed, accepted, ink_hits, carry_hits);
     std::lock_guard<std::mutex> lk(snap_mu_);
     health_json_ = hoss.str();
+    props_json_ = std::move(pjson);
     slots_json_ = soss.str();
   }
 
@@ -1596,37 +2583,9 @@ class MuseScheduler {
 
   void push_sse_delta(MuseJob& job, const MuseStreamChannelParser::Delta& d,
                       std::vector<std::string>& out_events) {
-    if (!d.reasoning.empty()) {
-      std::ostringstream oss;
-      oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-      if (!job.role_sent) { oss << "\"role\":\"assistant\","; job.role_sent = true; }
-      oss << "\"reasoning_content\":\"" << json_escape(d.reasoning)
-          << "\"},\"finish_reason\":null}]}\n\n";
-      out_events.push_back(oss.str());
-    }
-    if (!d.content.empty()) {
-      std::ostringstream oss;
-      oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-      if (!job.role_sent) { oss << "\"role\":\"assistant\","; job.role_sent = true; }
-      oss << "\"content\":\"" << json_escape(d.content)
-          << "\"},\"finish_reason\":null}]}\n\n";
-      out_events.push_back(oss.str());
-    }
-    for (const auto& tc : d.tool_calls) {
-      job.had_tool_call = true;
-      const int32_t idx = job.tool_idx++;
-      std::ostringstream oss;
-      oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-      if (!job.role_sent) { oss << "\"role\":\"assistant\","; job.role_sent = true; }
-      oss << "\"tool_calls\":[{\"index\":" << idx << ",\"id\":\"call_muse_" << idx
-          << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tc.name)
-          << "\",\"arguments\":\"" << json_escape(tc.arguments)
-          << "\"}}]},\"finish_reason\":null}]}\n\n";
-      out_events.push_back(oss.str());
-    }
+    format_muse_sse_delta_events(
+        job.comp_id, job.req_seq, opts_.alias, d,
+        job.tool_idx, job.role_sent, job.had_tool_call, out_events);
   }
 
   void release_slot(int32_t sid) {
@@ -1679,6 +2638,7 @@ class MuseScheduler {
       return true;
     }
     ++job.n_gen;
+    job.history.push_back(tid);
     if (!job.req.stream) {
       job.gen_ids.push_back(static_cast<uint64_t>(tid));
     }
@@ -1769,8 +2729,88 @@ class MuseScheduler {
     return false;
   }
 
+  int32_t active_job_count() const noexcept {
+    int32_t cnt = 0;
+    for (const auto& sl : slots_) {
+      if (sl.job != nullptr) ++cnt;
+    }
+    return cnt;
+  }
+
+  int32_t effective_max_active_decode() const noexcept {
+    if (opts_.min_slot_tps > 0.0 || opts_.max_active_decode > 0) {
+      return std::clamp(dynamic_max_decode_, 1, hard_cap_);
+    }
+    return hard_cap_;
+  }
+
+  void reclaim_idle_slots() {
+    if (opts_.slot_idle_ttl_s <= 0 && opts_.min_free_ram_mib <= 0) return;
+    struct SnapshotPtr {
+      using element_type = kps::keel::MuseGlimmerEngine::SlotSnapshot;
+      element_type* p{nullptr};
+      element_type& operator*() const noexcept { return *p; }
+    };
+    auto snaps = engine_.slot_snapshots();
+    std::vector<SnapshotPtr> ptrs;
+    ptrs.reserve(snaps.size());
+    for (auto& s : snaps) ptrs.push_back(SnapshotPtr{&s});
+    using Snap = kps::keel::MuseGlimmerEngine::SlotSnapshot;
+    (void)kps::serve::run_idle_reclaim(
+        ptrs,
+        opts_.slot_idle_ttl_s,
+        opts_.min_free_ram_mib,
+        std::chrono::steady_clock::now(),
+        [](const Snap& s) { return !s.in_use && (s.touched || s.kv_resident_bytes > 0); },
+        [](const Snap& s) { return s.last_used; },
+        [](const Snap& s) { return s.last_used_seq; },
+        [this](Snap& s) {
+          engine_.reset_slot(s.id);
+          s.touched = false;
+          s.kv_resident_bytes = 0;
+          return true;
+        });
+  }
+
+  void record_decode_step_tps(int32_t b, int32_t tokens_per_slot, double step_ms, int32_t total_demand) {
+    if (b < 1 || tokens_per_slot <= 0 || !std::isfinite(step_ms) || step_ms <= 0.0) return;
+    if (b != gov_cur_b_) {
+      gov_cur_b_ = b;
+      gov_steps_at_b_ = 0;
+      gov_ewma_ms_ = 0.0;
+    }
+    ++gov_steps_at_b_;
+    if (opts_.use_graphs && gov_steps_at_b_ == 1) return;
+
+    const double ms_per_tok = step_ms / static_cast<double>(tokens_per_slot);
+    gov_ewma_ms_ = (gov_ewma_ms_ <= 0.0) ? ms_per_tok : (0.75 * gov_ewma_ms_ + 0.25 * ms_per_tok);
+    const double slot_tps = 1000.0 / std::max(1e-6, gov_ewma_ms_);
+    last_slot_tps_.store(slot_tps, std::memory_order_relaxed);
+    if (probe_cooldown_ > 0) --probe_cooldown_;
+    if (opts_.min_slot_tps <= 0.0) return;
+
+    if (b >= 2 && gov_steps_at_b_ >= 3 && slot_tps < opts_.min_slot_tps) {
+      const int32_t scaled = static_cast<int32_t>(
+          std::floor(static_cast<double>(b) * slot_tps / opts_.min_slot_tps));
+      const int32_t next_cap = std::clamp(std::min(b - 1, std::max(1, scaled)), 1, hard_cap_);
+      if (next_cap < dynamic_max_decode_) {
+        dynamic_max_decode_ = next_cap;
+        eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
+      }
+      gov_steps_at_b_ = 0;
+      probe_cooldown_ = 16;
+    } else if (probe_cooldown_ == 0 && gov_steps_at_b_ >= 8 &&
+               b == dynamic_max_decode_ && dynamic_max_decode_ < hard_cap_ &&
+               total_demand > dynamic_max_decode_ &&
+               slot_tps >= opts_.min_slot_tps * 1.02) {
+      ++dynamic_max_decode_;
+      eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
+      gov_steps_at_b_ = 0;
+    }
+  }
+
   void admit_pending_jobs() {
-    while (has_idle_slot()) {
+    while (active_job_count() < effective_max_active_decode() && has_idle_slot()) {
       std::shared_ptr<MuseJob> job;
       size_t q_left = 0;
       {
@@ -1789,12 +2829,40 @@ class MuseScheduler {
         continue;
       }
 
-      engine_.evict_idle_slots();
+      reclaim_idle_slots();
       const int32_t sid = pick_idle_slot(job->ptoks);
       if (sid < 0) {
         std::lock_guard<std::mutex> lk(q_mu_);
         pending_.push_front(std::move(job));
         break;
+      }
+
+      const size_t pool_limit = engine_.kv_pool_limit_bytes();
+      if (pool_limit > 0u) {
+        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks);
+        const size_t want_bytes =
+            engine_.estimate_slot_kv_bytes(static_cast<int32_t>(job->ptoks.size()) + 1);
+        const auto snaps = engine_.slot_snapshots();
+        const size_t cur_slot_bytes =
+            (static_cast<size_t>(sid) < snaps.size()) ? snaps[static_cast<size_t>(sid)].kv_resident_bytes : 0u;
+        const size_t add_bytes =
+            (reuse > 0) ? ((want_bytes > cur_slot_bytes) ? (want_bytes - cur_slot_bytes) : 0u) : want_bytes;
+        const size_t freed_if_reset = (reuse > 0) ? 0u : cur_slot_bytes;
+        bool pool_ready = false;
+        while (true) {
+          const size_t cur_used = engine_.kv_resident_bytes();
+          const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
+          if (base_used + add_bytes <= pool_limit) {
+            pool_ready = true;
+            break;
+          }
+          if (!engine_.evict_lru_idle_slot(sid)) break;
+        }
+        if (!pool_ready && active_job_count() > 0) {
+          std::lock_guard<std::mutex> lk(q_mu_);
+          pending_.push_front(std::move(job));
+          break;
+        }
       }
 
       // Claim slot exclusively BEFORE prefill so no concurrent/eviction path can touch it.
@@ -1831,9 +2899,12 @@ class MuseScheduler {
     std::vector<int32_t> batch_toks;
     std::vector<int32_t> out_argmax;
     std::vector<float> all_logits;
+    std::vector<float> draft_logits;
+    std::vector<float> draft_hidden;
     const int32_t V = engine_.arch().vocab_size;
 
     while (true) {
+      reclaim_idle_slots();
       reap_cancelled_slots();
       admit_pending_jobs();
 
@@ -1843,7 +2914,6 @@ class MuseScheduler {
       }
 
       if (active_sids.empty()) {
-        engine_.evict_idle_slots();
         std::unique_lock<std::mutex> lk(q_mu_);
         if (stop_ && pending_.empty()) break;
         const size_t qd = pending_.size();
@@ -1857,11 +2927,206 @@ class MuseScheduler {
         continue;
       }
 
+      size_t q_demand = 0;
+      {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        q_demand = pending_.size();
+      }
+      const int32_t total_demand =
+          static_cast<int32_t>(active_sids.size()) + static_cast<int32_t>(q_demand);
+      const int32_t eff_cap = effective_max_active_decode();
+      if (static_cast<int32_t>(active_sids.size()) > eff_cap) {
+        active_sids.resize(static_cast<size_t>(eff_cap));
+      }
+
       std::string gerr;
       if (active_sids.size() == 1u) {
+        const auto t_step0 = std::chrono::steady_clock::now();
         const int32_t sid = active_sids[0];
-        auto& job = *slots_[static_cast<size_t>(sid)].job;
-        if (!job.need_logits && engine_.slot_dflash2_synced(sid)) {
+        auto job_ptr = slots_[static_cast<size_t>(sid)].job;
+        auto& job = *job_ptr;
+        const int32_t prev_gen = job.n_gen;
+        const bool solospec_batch_ok = (1 <= opts_.solospec_max_batch);
+        bool handled_step = false;
+
+        // 1. Inkwell prompt-span reuse (when enabled, runs before neural drafting).
+        if (opts_.ink_prompt_reuse && !engine_.has_dflash2() && solospec_batch_ok) {
+          const int32_t base_pos = engine_.slot_pos(sid);
+          const int32_t rem_ctx = opts_.ctx - base_pos - 1;
+          const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+          const int32_t rem = std::min(rem_ctx, rem_gen);
+          const int32_t max_w = std::min<int32_t>(
+              {kps::keel::solospec::kMaxTreeNodes, opts_.max_batch, std::max(1, rem + 1)});
+          kps::keel::solospec::VellumTreePlan plan{};
+          const int32_t proposed = (rem >= 3 && max_w >= 4)
+              ? job.prompt_index.propose(job.ptoks, job.history, rem, plan, max_w)
+              : 0;
+          if (proposed > 0) {
+            plan.base_pos = base_pos;
+            all_logits.clear();
+            bool ok = engine_.forward_tree_verify(sid, plan, all_logits, gerr);
+            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+              ok = engine_.forward_tree_verify(sid, plan, all_logits, gerr);
+            }
+            if (!ok) {
+              fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+            } else {
+              std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> accepted_path{};
+              int32_t keep_count = 0;
+              int32_t n_accepted = 0;
+              int32_t last_node = 0;
+              bool finished = false;
+              walk_solospec_tree_verify(
+                  plan, all_logits, V,
+                  job.constraint.active() ? &job.constraint : nullptr,
+                  job.req.sampling, job.rng, tok_,
+                  [&](int32_t tok_id) {
+                    finished = accept_generated_token(sid, tok_id);
+                    return finished;
+                  },
+                  accepted_path, keep_count, n_accepted, last_node);
+              (void)last_node;
+              job.carry_state.clear();
+              job.verify_carry.clear();
+              job.prompt_index.settle(n_accepted, proposed, job.n_gen, max_w);
+              total_draft_proposed_.fetch_add(static_cast<uint64_t>(proposed), std::memory_order_relaxed);
+              total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+              total_inkwell_hits_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+              if (!engine_.compact_tree_kv(
+                      sid, plan,
+                      std::span<const int32_t>(accepted_path.data(), static_cast<size_t>(keep_count)),
+                      gerr)) {
+                if (!finished) fail_slot_job(sid, 503, gerr);
+              }
+            }
+            handled_step = true;
+          }
+        }
+
+        // 2. House SoloSpec (LoRA draft block + tree/chain verification + KV compaction).
+        if (!handled_step && engine_.has_solospec() && solospec_batch_ok) {
+          const auto& ss_cfg = engine_.solospec_config();
+          const int32_t base_pos = engine_.slot_pos(sid);
+          const int32_t rem_ctx = opts_.ctx - base_pos;
+          const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+          const int32_t cfg_block = (opts_.solospec_block > 0)
+              ? std::min(opts_.solospec_block, ss_cfg.block_size)
+              : ss_cfg.block_size;
+          const int32_t cfg_verify = (opts_.solospec_verify > 0)
+              ? opts_.solospec_verify
+              : (ss_cfg.verify_nodes > 0 ? ss_cfg.verify_nodes : 12);
+          const int32_t eff_verify = std::min<int32_t>(
+              {cfg_verify, kps::keel::solospec::kMaxTreeNodes, opts_.max_batch, rem_ctx});
+          const bool need_b4 = opts_.solospec_adaptive_b4;
+
+          auto run_plain_step = [&](double d_ms, bool settle_b4) {
+            const int32_t one[1] = {job.cur_tok};
+            int32_t next_tok = 0;
+            all_logits.clear();
+            const auto tv0 = std::chrono::steady_clock::now();
+            bool ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+              ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
+            }
+            const double v_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tv0).count();
+            if (!ok) {
+              fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+              return;
+            }
+            if (job.constraint.active()) {
+              next_tok = job.constraint.sample_next(all_logits, job.req.sampling, job.rng, tok_);
+            } else if (job.need_sample) {
+              next_tok = sample_logits_span(all_logits, job.req.sampling, job.rng);
+            }
+            const bool finished = accept_generated_token(sid, next_tok);
+            job.carry_state.clear();
+            job.verify_carry.clear();
+            if (settle_b4 && !finished) {
+              job.b4_costs.settle_split(1, 1, d_ms, std::max(0.001, v_ms));
+            }
+          };
+
+          if (need_b4 && !job.b4_costs.permit()) {
+            run_plain_step(0.0, !job.b4_costs.retired);
+            handled_step = true;
+          } else if (rem_ctx >= ss_cfg.block_size && rem_gen >= 2 &&
+                     ss_cfg.block_size <= opts_.max_batch && eff_verify >= 2 && cfg_block >= 2) {
+            kps::keel::solospec::VellumTreePlan plan{};
+            const uint64_t hedge_seed =
+                (job.req.sampling.seeded ? job.req.sampling.seed : 0x5EED50105ULL) ^
+                (static_cast<uint64_t>(base_pos) * 0xd6e8feb86659fd93ULL);
+            bool used_carried = false;
+            double d_ms = 0.0;
+            const bool have_plan = prepare_solospec_step_plan(
+                engine_, sid, job.cur_tok, base_pos, cfg_block, eff_verify,
+                opts_.solospec_tree, opts_.ink_tree_mass, ss_cfg, litetree_,
+                job.req.sampling, hedge_seed, need_b4 ? &job.b4_costs : nullptr,
+                /*allow_evict=*/true, job.carry_state, job.verify_carry,
+                draft_logits, draft_hidden, plan, used_carried, d_ms, gerr);
+            if (!gerr.empty()) {
+              fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+              handled_step = true;
+            } else if (!have_plan) {
+              run_plain_step(d_ms, need_b4);
+              handled_step = true;
+            } else {
+              if (used_carried) {
+                total_solospec_carry_hits_.fetch_add(1u, std::memory_order_relaxed);
+              }
+              const bool want_carry_rows =
+                  solospec_carry_active(opts_, engine_) &&
+                  (!need_b4 || job.b4_costs.permit()) &&
+                  (rem_gen - plan.n_nodes >= 2);
+              int32_t carry_leaf = -1;
+              double v_ms = 0.0;
+              const bool vok = forward_solospec_verify_with_carry_or_evict(
+                  engine_, sid, plan, want_carry_rows, cfg_block, opts_.max_batch, opts_.ctx,
+                  ss_cfg, /*allow_evict=*/true, verify_carry_spec_, all_logits, carry_leaf, v_ms, gerr);
+              if (!vok) {
+                fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+              } else {
+                std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> accepted_path{};
+                int32_t keep_count = 0;
+                int32_t n_accepted = 0;
+                int32_t last_node = 0;
+                bool finished = false;
+                walk_solospec_tree_verify(
+                    plan, all_logits, V,
+                    job.constraint.active() ? &job.constraint : nullptr,
+                    job.req.sampling, job.rng, tok_,
+                    [&](int32_t tok_id) {
+                      finished = accept_generated_token(sid, tok_id);
+                      return finished;
+                    },
+                    accepted_path, keep_count, n_accepted, last_node);
+                (void)update_solospec_verify_carry_after_walk(
+                    plan, last_node, carry_leaf, verify_carry_spec_.n_nodes,
+                    all_logits, V, finished, ss_cfg, job.carry_state, job.verify_carry);
+                const int32_t n_proposed = plan.n_nodes - 1;
+                total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
+                total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+                if (need_b4 && !finished) {
+                  if (used_carried) {
+                    job.b4_costs.settle_carried(plan.n_nodes, keep_count, std::max(0.001, v_ms));
+                  } else {
+                    job.b4_costs.settle_split(plan.n_nodes, keep_count, d_ms, std::max(0.001, v_ms));
+                  }
+                }
+                if (!engine_.compact_tree_kv(
+                        sid, plan,
+                        std::span<const int32_t>(accepted_path.data(), static_cast<size_t>(keep_count)),
+                        gerr)) {
+                  if (!finished) fail_slot_job(sid, 503, gerr);
+                }
+              }
+              handled_step = true;
+            }
+          }
+        }
+
+        // 3. DFlash-2 or ordinary single-slot decode fallback.
+        if (!handled_step && !job.need_logits && engine_.slot_dflash2_synced(sid)) {
           kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
           bool ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
           while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
@@ -1870,11 +3135,13 @@ class MuseScheduler {
           if (!ok) {
             fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
           } else {
+            total_draft_proposed_.fetch_add(static_cast<uint64_t>(sr.n_drafted), std::memory_order_relaxed);
+            total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
             for (int32_t t : sr.committed_tokens) {
               if (accept_generated_token(sid, t)) break;
             }
           }
-        } else {
+        } else if (!handled_step) {
           const int32_t one[1] = {job.cur_tok};
           int32_t next_tok = 0;
           all_logits.clear();
@@ -1893,11 +3160,20 @@ class MuseScheduler {
             (void)accept_generated_token(sid, next_tok);
           }
         }
+        if (!job_ptr->failed) {
+          const double step_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_step0).count();
+          const int32_t delta_gen = std::max(1, job_ptr->n_gen - prev_gen);
+          record_decode_step_tps(1, delta_gen, step_ms, total_demand);
+        }
       } else {
+        const auto t_step0 = std::chrono::steady_clock::now();
         batch_toks.resize(active_sids.size());
         bool any_logits = false;
         for (size_t b = 0; b < active_sids.size(); ++b) {
-          const auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+          auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+          job.carry_state.clear();
+          job.verify_carry.clear();
           batch_toks[b] = job.cur_tok;
           if (job.need_logits) any_logits = true;
         }
@@ -1928,6 +3204,9 @@ class MuseScheduler {
             }
             (void)accept_generated_token(sid, next_tok);
           }
+          const double step_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_step0).count();
+          record_decode_step_tps(static_cast<int32_t>(active_sids.size()), 1, step_ms, total_demand);
         }
       }
 
@@ -1958,12 +3237,27 @@ class MuseScheduler {
   kps::keel::MuseGlimmerEngine& engine_;
   const kps::keel::TokenizerTable& tok_;
   const CliOptions& opts_;
+  const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_{nullptr};
   std::vector<SlotEntry> slots_;
 
   mutable std::mutex snap_mu_;
   std::string health_json_;
   std::string props_json_;
   std::string slots_json_;
+
+  std::atomic<uint64_t> total_draft_proposed_{0};
+  std::atomic<uint64_t> total_draft_accepted_{0};
+  std::atomic<uint64_t> total_inkwell_hits_{0};
+  std::atomic<uint64_t> total_solospec_carry_hits_{0};
+  kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec verify_carry_spec_{};
+  int32_t hard_cap_{1};
+  int32_t dynamic_max_decode_{1};
+  int32_t gov_cur_b_{0};
+  int32_t gov_steps_at_b_{0};
+  int32_t probe_cooldown_{0};
+  double gov_ewma_ms_{0.0};
+  std::atomic<int32_t> eff_max_active_decode_{1};
+  std::atomic<double> last_slot_tps_{0.0};
 
   std::mutex q_mu_;
   std::condition_variable q_cv_;
@@ -1972,17 +3266,24 @@ class MuseScheduler {
   std::thread worker_;
 };
 
-int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) {
+int run_benchmark(
+    kps::keel::MuseGlimmerEngine& engine,
+    const kps::keel::TokenizerTable& tok,
+    const CliOptions& opts,
+    const kps::keel::solospec::SoloSpecLiteTreeHead* litetree) {
   std::string err;
+  const int32_t V = engine.arch().vocab_size;
+  const int32_t D = engine.arch().dim;
   std::cout << "\n=== Annul " << engine.backend_name() << " Muse Glimmer 1.5 Benchmark ===\n";
-  std::cout << "arch: dim=" << engine.arch().dim << " layers=" << engine.arch().n_layers
+  std::cout << "arch: dim=" << D << " layers=" << engine.arch().n_layers
             << " (swa=" << engine.arch().n_swa_layers() << " w=" << engine.arch().sliding_window
             << ", full=" << engine.arch().n_full_layers() << ") heads=" << engine.arch().n_heads
             << ":" << engine.arch().n_kv_heads << " hd=" << engine.arch().head_dim
-            << " ffn=" << engine.arch().intermediate_size << " vocab=" << engine.arch().vocab_size << "\n\n";
+            << " ffn=" << engine.arch().intermediate_size << " vocab=" << V
+            << " graphs=" << (opts.use_graphs ? "on" : "off") << "\n\n";
 
-  // 1. Prefill benchmarks: pp128, pp512, pp2048
-  for (int32_t pp : {128, 512, 2048}) {
+  // 1. Prefill benchmarks: pp128, pp512, pp2048, pp32k
+  for (int32_t pp : {128, 512, 2048, 32768}) {
     if (pp + 16 > opts.ctx) continue;
     engine.reset_all_slots();
     std::vector<int32_t> prompt(static_cast<size_t>(pp));
@@ -1996,13 +3297,21 @@ int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const double tps = (ms > 0.0) ? (1000.0 * pp / ms) : 0.0;
     const auto ms_mem = engine.memory_stats();
-    std::cout << "  pp" << std::setw(4) << pp << " : " << std::fixed << std::setprecision(2)
+    const std::string pp_lbl = (pp == 32768) ? "32k" : std::to_string(pp);
+    std::cout << "  pp" << std::setw(4) << pp_lbl << " : " << std::fixed << std::setprecision(2)
               << tps << " tok/s  (" << ms << " ms, next_tok=" << first_tok
               << ", kv_res=" << ((ms_mem.kv_full_resident_bytes + ms_mem.kv_swa_resident_bytes) / (1024.0 * 1024.0))
               << " MiB)\n";
+    if (opts.bench_profile) {
+      const auto pt = engine.last_phase_timings();
+      std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
+                << "ms lm_head=" << pt.lm_head_ms << "ms total=" << pt.total_ms << "ms\n";
+    }
   }
 
-  // 2. Single-slot plain decode tg64
+  // 2. Single-slot plain decode tg64 (B=1)
+  int32_t knee_b = 0;
+  double knee_tps = 0.0;
   {
     engine.reset_all_slots();
     std::vector<int32_t> seed = {200000, 1000, 1001, 1002, 1003, 1004, 1005, 1006};
@@ -2021,11 +3330,273 @@ int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) 
       }
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double b1_tps = (ms > 0.0) ? (1000.0 * n_gen / ms) : 0.0;
+    const bool meets_floor = (opts.min_slot_tps <= 0.0) || (b1_tps >= opts.min_slot_tps);
+    if (meets_floor) {
+      knee_b = 1;
+      knee_tps = b1_tps;
+    }
     std::cout << "  tg 64 (B=1) : " << std::fixed << std::setprecision(2)
-              << (1000.0 * n_gen / ms) << " tok/s  (" << ms << " ms, " << (ms / n_gen) << " ms/tok)\n";
+              << b1_tps << " agg tok/s  (" << b1_tps << " tok/s/slot, "
+              << ms << " ms, " << (ms / n_gen) << " ms/tok)  ["
+              << (meets_floor ? "OK" : "BELOW_FLOOR") << "]\n";
+    if (opts.bench_profile) {
+      const auto pt = engine.last_phase_timings();
+      std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
+                << "ms lm_head=" << pt.lm_head_ms << "ms total=" << pt.total_ms << "ms\n";
+    }
   }
 
-  // 2b. Long-context single-slot decode at ctx=5120 (exercises FlashDecoding Split-K across full+SWA layers)
+  // 2a. Isolated M=16 tree verify latency
+  if (opts.max_batch >= 16 && opts.ctx >= 96) {
+    engine.reset_all_slots();
+    std::vector<int32_t> seed(64);
+    for (size_t i = 0; i < seed.size(); ++i) seed[i] = 1000 + static_cast<int32_t>(i % 4096);
+    int32_t cur = 0;
+    if (!engine.prefill_slot(0, seed, cur, nullptr, err)) {
+      std::cerr << "verify M=16 seed prefill failed: " << err << "\n";
+      return 1;
+    }
+    kps::keel::solospec::VellumTreePlan plan{};
+    plan.base_pos = engine.slot_pos(0);
+    plan.n_nodes = 16;
+    plan.token_ids[0] = cur;
+    plan.parent_idx[0] = -1;
+    for (int32_t i = 1; i < 16; ++i) {
+      plan.token_ids[static_cast<size_t>(i)] = 1000 + i;
+      plan.parent_idx[static_cast<size_t>(i)] = i - 1;
+    }
+    if (!plan.rebuild_metadata() || !plan.validate()) {
+      std::cerr << "verify M=16 plan invalid\n";
+      return 1;
+    }
+    std::vector<float> verify_logits;
+    if (!engine.forward_tree_verify(0, plan, verify_logits, err)) {
+      std::cerr << "verify M=16 warmup failed: " << err << "\n";
+      return 1;
+    }
+    const int32_t v_iters = 8;
+    const auto tv0 = std::chrono::steady_clock::now();
+    for (int32_t it = 0; it < v_iters; ++it) {
+      if (!engine.forward_tree_verify(0, plan, verify_logits, err)) {
+        std::cerr << "verify M=16 failed: " << err << "\n";
+        return 1;
+      }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+    const double per_step = ms / v_iters;
+    std::cout << "  verify M=16 : " << std::fixed << std::setprecision(2)
+              << per_step << " ms/step  (ceiling=" << (1000.0 * 16.0 / std::max(1e-3, per_step))
+              << " tok/s @ 16/step)\n";
+    if (opts.bench_profile) {
+      const auto pt = engine.last_phase_timings();
+      std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
+                << "ms lm_head=" << pt.lm_head_ms << "ms total=" << pt.total_ms << "ms\n";
+    }
+  }
+
+  // 2b. SoloSpec speculative decode benchmarks (temp=0 and makers' card temp=1.0, top_k=64, top_p=0.95)
+  if (engine.has_solospec()) {
+    std::vector<int32_t> ss_seed;
+    if (tok.loaded && tok.encode_ready) {
+      const std::string prompt_txt =
+          "<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.<|eot|>"
+          "<|start|>user<|message|>Write a clean C++20 ring buffer with push and pop.<|eot|>"
+          "<|start|>assistant";
+      auto u64s = kps::keel::tokenize(tok, prompt_txt, /*add_special=*/false, /*parse_special=*/true);
+      ss_seed.reserve(u64s.size());
+      for (auto id : u64s) ss_seed.push_back(static_cast<int32_t>(id));
+    }
+    if (ss_seed.size() < 8u) {
+      ss_seed = {200000, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010};
+    }
+
+    struct BenchArm {
+      const char* name;
+      SamplingConfig cfg;
+    };
+    const BenchArm arms[2] = {
+        {"solospec (temp=0.0)   ", SamplingConfig{0.0, 1.0, 0.0, 0, 42u, true}},
+        {"solospec (card t=1.0) ", SamplingConfig{1.0, 0.95, 0.0, 64, 42u, true}},
+    };
+    const auto& ss_cfg = engine.solospec_config();
+    const int32_t cfg_block = (opts.solospec_block > 0)
+        ? std::min(opts.solospec_block, ss_cfg.block_size)
+        : ss_cfg.block_size;
+    const int32_t cfg_verify = (opts.solospec_verify > 0)
+        ? opts.solospec_verify
+        : (ss_cfg.verify_nodes > 0 ? ss_cfg.verify_nodes : 12);
+
+    for (const auto& arm : arms) {
+      if (opts.ctx < static_cast<int32_t>(ss_seed.size()) + 96) continue;
+      engine.reset_all_slots();
+      int32_t cur = 0;
+      std::vector<float> first_logits;
+      const bool need_first = (arm.cfg.temperature > 1e-6);
+      if (!engine.prefill_slot(0, ss_seed, cur, need_first ? &first_logits : nullptr, err)) {
+        std::cerr << arm.name << " prefill failed: " << err << "\n";
+        return 1;
+      }
+      std::mt19937_64 rng(arm.cfg.seed);
+      if (need_first) cur = sample_logits_span(first_logits, arm.cfg, rng);
+
+      kps::serve::InkwellPromptIndex p_index;
+      if (opts.ink_prompt_reuse) p_index.reset(ss_seed);
+      std::vector<int32_t> history = ss_seed;
+      history.push_back(cur);
+      std::vector<int32_t> gen_toks = {cur};
+      kps::keel::solospec::SoloSpecCarryState carry{};
+      SoloSpecVerifyCarryState verify_carry{};
+      kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec carry_spec{};
+      std::vector<float> draft_logits, draft_hidden, verify_logits;
+      const int32_t target_toks = 64;
+      int32_t steps = 0, proposed_total = 0, accepted_total = 0, carry_hits = 0;
+      double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
+      const bool use_carry_rows = solospec_carry_active(opts, engine);
+
+      const auto t_bench0 = std::chrono::steady_clock::now();
+      while (static_cast<int32_t>(gen_toks.size()) < target_toks) {
+        const int32_t base_pos = engine.slot_pos(0);
+        const int32_t rem_ctx = opts.ctx - base_pos;
+        if (rem_ctx < ss_cfg.block_size || ss_cfg.block_size > opts.max_batch) break;
+
+        bool step_done = false;
+        if (opts.ink_prompt_reuse) {
+          const int32_t rem = std::min(rem_ctx - 1, target_toks - static_cast<int32_t>(gen_toks.size()));
+          const int32_t max_w = std::min<int32_t>(
+              {kps::keel::solospec::kMaxTreeNodes, opts.max_batch, std::max(1, rem + 1)});
+          kps::keel::solospec::VellumTreePlan plan{};
+          const int32_t prop = (rem >= 3 && max_w >= 4)
+              ? p_index.propose(ss_seed, history, rem, plan, max_w)
+              : 0;
+          if (prop > 0) {
+            plan.base_pos = base_pos;
+            verify_logits.clear();
+            const auto tv0 = std::chrono::steady_clock::now();
+            if (!engine.forward_tree_verify(0, plan, verify_logits, err)) {
+              std::cerr << arm.name << " verify failed: " << err << "\n";
+              return 1;
+            }
+            verify_ms_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> acc_path{};
+            int32_t keep_cnt = 0, n_acc = 0, last_nd = 0;
+            bool stop_hit = false;
+            walk_solospec_tree_verify(
+                plan, verify_logits, V, nullptr, arm.cfg, rng, tok,
+                [&](int32_t tid) {
+                  if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
+                    stop_hit = true;
+                    return true;
+                  }
+                  gen_toks.push_back(tid);
+                  history.push_back(tid);
+                  cur = tid;
+                  if (static_cast<int32_t>(gen_toks.size()) >= target_toks) {
+                    stop_hit = true;
+                    return true;
+                  }
+                  return false;
+                },
+                acc_path, keep_cnt, n_acc, last_nd);
+            (void)last_nd;
+            carry.clear();
+            verify_carry.clear();
+            p_index.settle(n_acc, prop, static_cast<int32_t>(gen_toks.size()), max_w);
+            if (!engine.compact_tree_kv(
+                    0, plan,
+                    std::span<const int32_t>(acc_path.data(), static_cast<size_t>(keep_cnt)),
+                    err)) {
+              std::cerr << arm.name << " compact failed: " << err << "\n";
+              return 1;
+            }
+            ++steps;
+            proposed_total += prop;
+            accepted_total += n_acc;
+            step_done = true;
+            if (stop_hit) break;
+          }
+        }
+        if (step_done) continue;
+
+        const int32_t eff_verify = std::min<int32_t>(
+            {cfg_verify, kps::keel::solospec::kMaxTreeNodes, opts.max_batch, rem_ctx});
+        kps::keel::solospec::VellumTreePlan plan{};
+        const uint64_t hseed = arm.cfg.seed ^ (static_cast<uint64_t>(base_pos) * 0xd6e8feb86659fd93ULL);
+        bool used_carried = false;
+        double step_d_ms = 0.0;
+        if (!prepare_solospec_step_plan(
+                engine, 0, cur, base_pos, cfg_block, eff_verify,
+                opts.solospec_tree, opts.ink_tree_mass, ss_cfg, litetree,
+                arm.cfg, hseed, nullptr, /*allow_evict=*/false, carry, verify_carry,
+                draft_logits, draft_hidden, plan, used_carried, step_d_ms, err)) {
+          std::cerr << arm.name << (err.empty() ? " plan build failed" : (" draft failed: " + err)) << "\n";
+          return 1;
+        }
+        if (used_carried) ++carry_hits;
+        draft_ms_sum += step_d_ms;
+
+        int32_t carry_leaf = -1;
+        double step_v_ms = 0.0;
+        const bool want_carry_rows =
+            use_carry_rows && (target_toks - static_cast<int32_t>(gen_toks.size()) - plan.n_nodes >= 2);
+        if (!forward_solospec_verify_with_carry_or_evict(
+                engine, 0, plan, want_carry_rows, cfg_block, opts.max_batch, opts.ctx,
+                ss_cfg, /*allow_evict=*/false, carry_spec, verify_logits, carry_leaf, step_v_ms, err)) {
+          std::cerr << arm.name << " tree verify failed: " << err << "\n";
+          return 1;
+        }
+        verify_ms_sum += step_v_ms;
+
+        std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> acc_path{};
+        int32_t keep_cnt = 0, n_acc = 0, last_nd = 0;
+        bool stop_hit = false;
+        walk_solospec_tree_verify(
+            plan, verify_logits, V, nullptr, arm.cfg, rng, tok,
+            [&](int32_t tid) {
+              if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
+                stop_hit = true;
+                return true;
+              }
+              gen_toks.push_back(tid);
+              history.push_back(tid);
+              cur = tid;
+              if (static_cast<int32_t>(gen_toks.size()) >= target_toks) {
+                stop_hit = true;
+                return true;
+              }
+              return false;
+            },
+            acc_path, keep_cnt, n_acc, last_nd);
+        (void)update_solospec_verify_carry_after_walk(
+            plan, last_nd, carry_leaf, carry_spec.n_nodes,
+            verify_logits, V, stop_hit, ss_cfg, carry, verify_carry);
+        if (!engine.compact_tree_kv(
+                0, plan,
+                std::span<const int32_t>(acc_path.data(), static_cast<size_t>(keep_cnt)),
+                err)) {
+          std::cerr << arm.name << " compact failed: " << err << "\n";
+          return 1;
+        }
+        ++steps;
+        proposed_total += (plan.n_nodes - 1);
+        accepted_total += n_acc;
+        if (stop_hit) break;
+      }
+      const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_bench0).count();
+      const int32_t step_toks = std::max<int32_t>(0, static_cast<int32_t>(gen_toks.size()) - 1);
+      const double mean_acc = (steps > 0) ? (static_cast<double>(step_toks) / steps) : 0.0;
+      const double tps = (wall_ms > 0.0) ? (1000.0 * step_toks / wall_ms) : 0.0;
+      const double ms_step = (steps > 0) ? (wall_ms / steps) : 0.0;
+      std::cout << "  " << arm.name << " : " << std::fixed << std::setprecision(2)
+                << tps << " tok/s  (" << ms_step << " ms/step, mean_accepted_tok_per_step="
+                << mean_acc << ", acc=" << (100.0 * accepted_total / std::max(1, proposed_total))
+                << "%, carry_hits=" << carry_hits
+                << ", draft=" << (draft_ms_sum / std::max(1, steps))
+                << "ms, verify=" << (verify_ms_sum / std::max(1, steps)) << "ms)\n";
+    }
+  }
+
+  // 2c. Long-context single-slot decode at ctx=5120 (exercises FlashDecoding Split-K across full+SWA layers)
   if (opts.ctx >= 5120 + 64) {
     engine.reset_all_slots();
     std::vector<int32_t> prompt(5120);
@@ -2053,7 +3624,7 @@ int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) 
               << (1000.0 * n_gen / ms) << " tok/s  (" << ms << " ms, " << (ms / n_gen) << " ms/tok)\n";
   }
 
-  // 3. Multi-slot batched decode (B=2..32 up to opts.slots)
+  // 3. Multi-slot batched decode (B=2, 4, 8, 16, 28, 32 up to opts.slots)
   for (int32_t B : {2, 4, 8, 16, 28, 32}) {
     if (B > opts.slots) continue;
     engine.reset_all_slots();
@@ -2080,18 +3651,91 @@ int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) 
       toks = out_am;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    const double agg = 1000.0 * (steps * B) / ms;
+    const double agg = (ms > 0.0) ? (1000.0 * (steps * B) / ms) : 0.0;
+    const double per_slot = agg / B;
+    const bool meets_floor = (opts.min_slot_tps <= 0.0) || (per_slot >= opts.min_slot_tps);
+    if (meets_floor) {
+      knee_b = B;
+      knee_tps = per_slot;
+    }
     std::cout << "  tg 32 (B=" << B << ") : " << std::fixed << std::setprecision(2)
-              << agg << " agg tok/s  (" << (agg / B) << " tok/s/slot, " << ms << " ms)\n";
+              << agg << " agg tok/s  (" << per_slot << " tok/s/slot, " << ms << " ms)  ["
+              << (meets_floor ? "OK" : "BELOW_FLOOR") << "]\n";
   }
 
+  std::cout << "  concurrency_knee : max_B=" << knee_b
+            << " @ " << std::fixed << std::setprecision(2) << knee_tps
+            << " tok/s/slot (floor=" << opts.min_slot_tps
+            << " tok/s/slot, slots=" << opts.slots << ")\n";
   const auto peak_mem = engine.memory_stats();
   engine.reset_all_slots();
   const auto idle_mem = engine.memory_stats();
   std::cout << "  elastic_kv  : reserved=" << std::fixed << std::setprecision(1)
             << (idle_mem.kv_reserved_bytes / (1024.0 * 1024.0)) << " MiB"
             << "  peak_active=" << ((peak_mem.kv_full_resident_bytes + peak_mem.kv_swa_resident_bytes) / (1024.0 * 1024.0)) << " MiB"
-            << "  after_reset=" << ((idle_mem.kv_full_resident_bytes + idle_mem.kv_swa_resident_bytes) / (1024.0 * 1024.0)) << " MiB\n";
+            << "  after_reset=" << ((idle_mem.kv_full_resident_bytes + idle_mem.kv_swa_resident_bytes) / (1024.0 * 1024.0)) << " MiB"
+            << "  pool_limit=" << (idle_mem.kv_pool_limit_bytes / (1024.0 * 1024.0)) << " MiB"
+            << " (" << idle_mem.kv_pool_tokens << " tok)\n";
+  return 0;
+}
+
+int run_self_test() {
+  const std::string& boot = process_boot_nonce();
+  if (boot.empty()) {
+    std::cerr << "[annul_muse] self-test failed: empty boot nonce\n";
+    return 1;
+  }
+
+  std::unordered_set<std::string> seen_nonstream;
+  std::unordered_set<std::string> seen_stream;
+  const std::string raw =
+      "<|start|>assistant to=tool_a<|message|>{\"x\":1}<|eom|>"
+      "<|start|>assistant to=tool_b<|message|>{\"y\":2}<|eom|>";
+
+  for (int turn = 0; turn < 2; ++turn) {
+    const uint64_t seq = g_completion_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string comp_id = "chatcmpl-muse-" + boot + "-" + std::to_string(seq);
+
+    const auto parsed = parse_muse_channels(raw);
+    if (parsed.tool_calls.size() != 2u) {
+      std::cerr << "[annul_muse] self-test failed: expected 2 parsed tool calls\n";
+      return 1;
+    }
+    const std::string body = format_muse_chat_completion_json(
+        comp_id, seq, "muse-glimmer-1.5", parsed, "tool_calls", 16, 12, 0);
+
+    MuseStreamChannelParser sp;
+    std::vector<std::string> sse_events;
+    int32_t tool_idx = 0;
+    bool role_sent = false;
+    bool had_tool = false;
+    format_muse_sse_delta_events(comp_id, seq, "muse-glimmer-1.5", sp.feed(raw),
+                                 tool_idx, role_sent, had_tool, sse_events);
+    format_muse_sse_delta_events(comp_id, seq, "muse-glimmer-1.5", sp.finish(),
+                                 tool_idx, role_sent, had_tool, sse_events);
+
+    std::string sse_joined;
+    for (const auto& ev : sse_events) sse_joined += ev;
+
+    for (size_t i = 0; i < 2; ++i) {
+      const std::string expected_id = format_muse_tool_call_id(seq, i);
+      const std::string expected_prefix = "call_muse_" + boot + "_" + std::to_string(seq) + "_";
+      if (expected_id.rfind(expected_prefix, 0) != 0) {
+        std::cerr << "[annul_muse] self-test failed: unexpected tool call ID format: " << expected_id << "\n";
+        return 1;
+      }
+      if (body.find(expected_id) == std::string::npos || sse_joined.find(expected_id) == std::string::npos) {
+        std::cerr << "[annul_muse] self-test failed: missing ID " << expected_id << " in formatted output\n";
+        return 1;
+      }
+      if (!seen_nonstream.insert(expected_id).second || !seen_stream.insert(expected_id).second) {
+        std::cerr << "[annul_muse] self-test failed: duplicate tool call ID " << expected_id << "\n";
+        return 1;
+      }
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream + non-stream)\n";
   return 0;
 }
 
@@ -2106,11 +3750,13 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (opts.show_help) { print_usage(argv[0]); return 0; }
+  if (opts.self_test) { return run_self_test(); }
 
   if (!opts.pack_mxfp4_dir.empty()) {
     const auto t0 = std::chrono::steady_clock::now();
     std::cerr << "[annul_muse] packing MXFP4 .amuse bundle on CPU -> " << opts.pack_mxfp4_dir << "\n";
-    if (!kps::keel::MuseGlimmerEngine::pack_mxfp4_dir(opts.model_dir, opts.assistant_dir, opts.pack_mxfp4_dir, err)) {
+    if (!kps::keel::MuseGlimmerEngine::pack_mxfp4_dir(
+            opts.model_dir, opts.assistant_dir, opts.pack_mxfp4_dir, err, opts.keep_bf16_o_proj)) {
       std::cerr << "[annul_muse] pack_mxfp4_dir failed: " << err << "\n";
       return 1;
     }
@@ -2129,6 +3775,11 @@ int main(int argc, char** argv) {
   init_opts.slot_idle_ttl_s = opts.slot_idle_ttl_s;
   init_opts.swa_ring_cap = opts.swa_ring_cap;
   init_opts.elastic_kv = opts.elastic_kv;
+  init_opts.use_graphs = opts.use_graphs;
+  init_opts.profile_phases = opts.bench_profile;
+  init_opts.kv_pool_tokens = opts.kv_pool_tokens;
+  init_opts.min_free_ram_mib = opts.min_free_ram_mib;
+  init_opts.keep_bf16_o_proj = opts.keep_bf16_o_proj;
   init_opts.weight_mode = opts.weight_mode;
   init_opts.kv_quant = opts.kv_quant;
   init_opts.hsaco_path = opts.hsaco_path;
@@ -2149,6 +3800,34 @@ int main(int argc, char** argv) {
               << " block_size=" << engine.dflash2_config().block_size
               << " draft=" << opts.dflash_draft << ")\n";
   }
+  if (!opts.solospec_adapter_path.empty()) {
+    if (!engine.load_solospec_adapter(opts.solospec_adapter_path, err)) {
+      std::cerr << "[annul_muse] load_solospec_adapter failed: " << err << "\n";
+      return 1;
+    }
+    const auto& sc = engine.solospec_config();
+    const int32_t dl = sc.draft_layer_ids.empty()
+        ? engine.arch().n_layers
+        : static_cast<int32_t>(sc.draft_layer_ids.size());
+    std::cerr << "[annul_muse] SoloSpec adapter loaded (block=" << sc.block_size
+              << " verify=" << sc.verify_nodes
+              << " draft_layers=" << dl << "/" << engine.arch().n_layers
+              << " rank=" << solospec_adapter_rank(engine)
+              << " mode=" << (opts.solospec_tree ? "tree" : "chain")
+              << " carry=" << (solospec_carry_active(opts, engine) ? "on" : "off") << ")\n";
+  }
+  kps::keel::solospec::SoloSpecLiteTreeHead litetree_head{};
+  if (!opts.solospec_litetree_path.empty()) {
+    if (!kps::keel::solospec::SoloSpecLiteTreeHead::load_from_safetensors_file(
+            opts.solospec_litetree_path, litetree_head, err)) {
+      std::cerr << "[annul_muse] load solospec litetree failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] SoloSpec LiteTree head loaded (proj_dim=" << litetree_head.proj_dim
+              << " mlp_hidden=" << litetree_head.mlp_hidden << ")\n";
+  }
+  const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_ptr =
+      litetree_head.loaded ? &litetree_head : nullptr;
 
   kps::keel::TokenizerTable tok{};
   const std::filesystem::path tok_path = std::filesystem::path(opts.model_dir) / "tokenizer.json";
@@ -2164,13 +3843,17 @@ int main(int argc, char** argv) {
   std::cerr << "[annul_muse] loaded in " << std::fixed << std::setprecision(2) << load_s << "s "
             << "(backend=" << engine.backend_name()
             << " kv_quant=" << (engine.use_tq4_kv() ? "tq4" : "fp16")
+            << " graphs=" << (opts.use_graphs ? "on" : "off")
             << " layers=" << engine.arch().n_layers << " weights=" << (ms.weight_bytes / (1024.0 * 1024.0 * 1024.0))
             << "GiB slots=" << opts.slots << " ctx=" << opts.ctx
             << " elastic_kv=" << (opts.elastic_kv ? "on" : "off")
             << " kv_reserved=" << (ms.kv_reserved_bytes / (1024.0 * 1024.0)) << "MiB"
-            << " kv_resident=" << ((ms.kv_full_resident_bytes + ms.kv_swa_resident_bytes) / (1024.0 * 1024.0)) << "MiB)\n";
+            << " kv_resident=" << ((ms.kv_full_resident_bytes + ms.kv_swa_resident_bytes) / (1024.0 * 1024.0)) << "MiB"
+            << " kv_pool_limit=" << (ms.kv_pool_limit_bytes / (1024.0 * 1024.0)) << "MiB"
+            << " max_active_decode=" << opts.max_active_decode
+            << " min_slot_tps=" << opts.min_slot_tps << ")\n";
 
-  if (opts.bench) return run_benchmark(engine, opts);
+  if (opts.bench) return run_benchmark(engine, tok, opts, litetree_ptr);
 
   if (!opts.prompt.empty() && !opts.serve) {
     if (!tok.loaded || !tok.encode_ready) {
@@ -2198,6 +3881,8 @@ int main(int argc, char** argv) {
     const auto td0 = std::chrono::steady_clock::now();
     int32_t df_steps = 0, df_drafted = 0, df_accepted = 0;
     double df_draft_ms = 0.0, df_verify_ms = 0.0;
+    int32_t ss_steps = 0, ss_drafted = 0, ss_accepted = 0, ss_carry_hits = 0;
+    double ss_draft_ms = 0.0, ss_verify_ms = 0.0;
     if (engine.has_dflash2()) {
       while (static_cast<int32_t>(gen_ids.size()) < opts.max_tokens) {
         if (cur == engine.arch().eos_token_id || cur == engine.arch().eot_token_id) break;
@@ -2222,6 +3907,169 @@ int main(int argc, char** argv) {
         }
         if (hit_stop) break;
         cur = sr.next_anchor;
+      }
+    } else if (engine.has_solospec() || opts.ink_prompt_reuse) {
+      SamplingConfig greedy_cfg{0.0, 1.0, 0.0, 0, 0u, false};
+      std::mt19937_64 dummy_rng(0u);
+      kps::serve::InkwellPromptIndex p_index;
+      if (opts.ink_prompt_reuse) p_index.reset(ptoks);
+      std::vector<int32_t> history = ptoks;
+      kps::keel::solospec::SoloSpecCarryState carry{};
+      SoloSpecVerifyCarryState verify_carry{};
+      kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec carry_spec{};
+      std::vector<float> draft_logits, draft_hidden, verify_logits;
+      const int32_t V = engine.arch().vocab_size;
+      const auto& ss_cfg = engine.solospec_config();
+      const int32_t cfg_block = engine.has_solospec()
+          ? ((opts.solospec_block > 0) ? std::min(opts.solospec_block, ss_cfg.block_size) : ss_cfg.block_size)
+          : 0;
+      const int32_t cfg_verify = engine.has_solospec()
+          ? ((opts.solospec_verify > 0) ? opts.solospec_verify : (ss_cfg.verify_nodes > 0 ? ss_cfg.verify_nodes : 12))
+          : 0;
+      const bool use_carry_rows = solospec_carry_active(opts, engine);
+
+      auto run_prompt_tree_step = [&](const kps::keel::solospec::VellumTreePlan& plan,
+                                      int32_t proposed_count,
+                                      bool is_inkwell_step,
+                                      bool& out_stop) -> bool {
+        out_stop = false;
+        int32_t carry_leaf = -1;
+        double v_ms = 0.0;
+        const bool want_carry_rows =
+            !is_inkwell_step && use_carry_rows &&
+            (opts.max_tokens - static_cast<int32_t>(gen_ids.size()) - plan.n_nodes >= 2);
+        if (!forward_solospec_verify_with_carry_or_evict(
+                engine, 0, plan, want_carry_rows, cfg_block, opts.max_batch, opts.ctx,
+                ss_cfg, /*allow_evict=*/false, carry_spec, verify_logits, carry_leaf, v_ms, err)) {
+          std::cerr << "[annul_muse] " << (is_inkwell_step ? "inkwell" : "solospec")
+                    << " verify failed: " << err << "\n";
+          return false;
+        }
+        ss_verify_ms += v_ms;
+
+        std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> acc_path{};
+        int32_t keep_cnt = 0, n_acc = 0, last_nd = 0;
+        bool hit_eos = false;
+        bool hit_limit = false;
+        std::vector<int32_t> walk_committed;
+        walk_committed.reserve(static_cast<size_t>(plan.n_nodes));
+
+        walk_solospec_tree_verify(
+            plan, verify_logits, V, nullptr, greedy_cfg, dummy_rng, tok,
+            [&](int32_t tid) {
+              if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
+                hit_eos = true;
+                return true;
+              }
+              walk_committed.push_back(tid);
+              if (static_cast<int32_t>(gen_ids.size() + walk_committed.size()) >= opts.max_tokens) {
+                hit_limit = true;
+                return true;
+              }
+              return false;
+            },
+            acc_path, keep_cnt, n_acc, last_nd);
+
+        const bool stopping = hit_eos || hit_limit;
+        const size_t n_push = stopping
+            ? walk_committed.size()
+            : (walk_committed.empty() ? 0u : walk_committed.size() - 1u);
+        for (size_t i = 0; i < n_push; ++i) {
+          gen_ids.push_back(static_cast<uint64_t>(walk_committed[i]));
+          history.push_back(walk_committed[i]);
+        }
+        if (!stopping && !walk_committed.empty()) {
+          cur = walk_committed.back();
+        }
+        if (is_inkwell_step) {
+          carry.clear();
+          verify_carry.clear();
+          const int32_t max_w = std::min<int32_t>(
+              {kps::keel::solospec::kMaxTreeNodes, opts.max_batch,
+               std::max(1, opts.ctx - engine.slot_pos(0))});
+          p_index.settle(n_acc, proposed_count, static_cast<int32_t>(gen_ids.size()), max_w);
+        } else {
+          (void)update_solospec_verify_carry_after_walk(
+              plan, last_nd, carry_leaf, carry_spec.n_nodes,
+              verify_logits, V, stopping, ss_cfg, carry, verify_carry);
+        }
+        if (!engine.compact_tree_kv(
+                0, plan,
+                std::span<const int32_t>(acc_path.data(), static_cast<size_t>(keep_cnt)),
+                err)) {
+          std::cerr << "[annul_muse] " << (is_inkwell_step ? "inkwell" : "solospec")
+                    << " compact failed: " << err << "\n";
+          return false;
+        }
+        ++ss_steps;
+        ss_drafted += proposed_count;
+        ss_accepted += n_acc;
+        out_stop = stopping;
+        return true;
+      };
+
+      while (static_cast<int32_t>(gen_ids.size()) < opts.max_tokens) {
+        if (cur == engine.arch().eos_token_id || cur == engine.arch().eot_token_id) break;
+        gen_ids.push_back(static_cast<uint64_t>(cur));
+        history.push_back(cur);
+        if (static_cast<int32_t>(gen_ids.size()) >= opts.max_tokens) break;
+
+        const int32_t base_pos = engine.slot_pos(0);
+        const int32_t rem_ctx = opts.ctx - base_pos;
+        const int32_t rem_gen = opts.max_tokens - static_cast<int32_t>(gen_ids.size());
+        bool step_done = false;
+
+        if (opts.ink_prompt_reuse) {
+          const int32_t rem = std::min(rem_ctx - 1, rem_gen);
+          const int32_t max_w = std::min<int32_t>(
+              {kps::keel::solospec::kMaxTreeNodes, opts.max_batch, std::max(1, rem + 1)});
+          kps::keel::solospec::VellumTreePlan plan{};
+          const int32_t prop = (rem >= 3 && max_w >= 4)
+              ? p_index.propose(ptoks, history, rem, plan, max_w)
+              : 0;
+          if (prop > 0) {
+            plan.base_pos = base_pos;
+            bool stop_now = false;
+            if (!run_prompt_tree_step(plan, prop, /*is_inkwell_step=*/true, stop_now)) return 1;
+            step_done = true;
+            if (stop_now) break;
+          }
+        }
+        if (step_done) continue;
+
+        if (engine.has_solospec() && rem_ctx >= ss_cfg.block_size && rem_gen >= 2 &&
+            ss_cfg.block_size <= opts.max_batch && cfg_block >= 2 && cfg_verify >= 2) {
+          const int32_t eff_verify = std::min<int32_t>(
+              {cfg_verify, kps::keel::solospec::kMaxTreeNodes, opts.max_batch, rem_ctx});
+          kps::keel::solospec::VellumTreePlan plan{};
+          bool used_carried = false;
+          double step_d_ms = 0.0;
+          const bool ok_plan = prepare_solospec_step_plan(
+              engine, 0, cur, base_pos, cfg_block, eff_verify,
+              opts.solospec_tree, opts.ink_tree_mass, ss_cfg, litetree_ptr,
+              greedy_cfg, 0u, nullptr, /*allow_evict=*/false, carry, verify_carry,
+              draft_logits, draft_hidden, plan, used_carried, step_d_ms, err);
+          if (!err.empty()) {
+            std::cerr << "[annul_muse] solospec draft failed: " << err << "\n";
+            return 1;
+          }
+          ss_draft_ms += step_d_ms;
+          if (ok_plan) {
+            if (used_carried) ++ss_carry_hits;
+            bool stop_now = false;
+            if (!run_prompt_tree_step(plan, plan.n_nodes - 1, /*is_inkwell_step=*/false, stop_now)) return 1;
+            if (stop_now) break;
+            continue;
+          }
+        }
+
+        const int32_t one[1] = {cur};
+        if (!engine.prefill_slot(0, one, cur, nullptr, err)) {
+          std::cerr << "[annul_muse] decode failed: " << err << "\n";
+          return 1;
+        }
+        carry.clear();
+        verify_carry.clear();
       }
     } else {
       for (int32_t i = 0; i < opts.max_tokens; ++i) {
@@ -2249,6 +4097,15 @@ int main(int argc, char** argv) {
                 << " draft=" << (df_draft_ms / df_steps) << "ms"
                 << " verify=" << (df_verify_ms / df_steps) << "ms";
     }
+    if (ss_steps > 0) {
+      std::cerr << " | solospec: steps=" << ss_steps
+                << " mean_tok/step=" << std::fixed << std::setprecision(2)
+                << (static_cast<double>(gen_ids.size()) / ss_steps)
+                << " acc=" << (100.0 * ss_accepted / std::max(1, ss_drafted)) << "%"
+                << " carry_hits=" << ss_carry_hits
+                << " draft=" << (ss_draft_ms / ss_steps) << "ms"
+                << " verify=" << (ss_verify_ms / ss_steps) << "ms";
+    }
     std::cerr << "\n";
     if (!parsed.reasoning.empty()) std::cout << "[THINKING]\n" << parsed.reasoning << "\n[/THINKING]\n";
     std::cout << parsed.content << "\n";
@@ -2256,7 +4113,7 @@ int main(int argc, char** argv) {
   }
 
   if (opts.serve) {
-    MuseScheduler sched(engine, tok, opts);
+    MuseScheduler sched(engine, tok, opts, litetree_ptr);
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;
@@ -2311,11 +4168,13 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      const std::string comp_id = "chatcmpl-muse-" + std::to_string(g_completion_seq.fetch_add(1));
+      const uint64_t req_seq = g_completion_seq.fetch_add(1, std::memory_order_relaxed);
+      const std::string comp_id =
+          "chatcmpl-muse-" + process_boot_nonce() + "-" + std::to_string(req_seq);
       const size_t prompt_tok_count = ptoks.size();
       const bool want_stream = req.stream;
       auto job = std::make_shared<MuseJob>(
-          comp_id, std::move(ptoks), std::move(req), std::move(tool_constraint));
+          comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint), opts.ink_prompt_reuse);
       sched.enqueue(job);
 
       if (want_stream) {
@@ -2347,33 +4206,10 @@ int main(int argc, char** argv) {
       }
       if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
 
-      std::ostringstream oss;
-      oss << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"model\":\""
-          << json_escape(opts.alias) << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",";
-      if (parsed.content.empty() && !parsed.tool_calls.empty()) {
-        oss << "\"content\":null";
-      } else {
-        oss << "\"content\":\"" << json_escape(parsed.content) << "\"";
-      }
-      if (!parsed.reasoning.empty()) {
-        oss << ",\"reasoning_content\":\"" << json_escape(parsed.reasoning) << "\"";
-      }
-      if (!parsed.tool_calls.empty()) {
-        oss << ",\"tool_calls\":[";
-        for (size_t i = 0; i < parsed.tool_calls.size(); ++i) {
-          if (i > 0) oss << ",";
-          oss << "{\"id\":\"call_muse_" << i << "\",\"type\":\"function\",\"function\":{\"name\":\""
-              << json_escape(parsed.tool_calls[i].name) << "\",\"arguments\":\""
-              << json_escape(parsed.tool_calls[i].arguments) << "\"}}";
-        }
-        oss << "]";
-      }
-      oss << "},\"finish_reason\":\"" << finish_reason << "\"}],\"usage\":{\"prompt_tokens\":"
-          << prompt_tok_count << ",\"completion_tokens\":" << job->gen_ids.size()
-          << ",\"total_tokens\":" << (prompt_tok_count + job->gen_ids.size())
-          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job->cached_toks << "}}}";
       res.http_status = 200;
-      res.body = oss.str();
+      res.body = format_muse_chat_completion_json(
+          comp_id, req_seq, opts.alias, parsed, finish_reason,
+          prompt_tok_count, job->gen_ids.size(), job->cached_toks);
       return res;
     });
 
