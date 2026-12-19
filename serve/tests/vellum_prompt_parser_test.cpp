@@ -256,10 +256,32 @@ void test_prompt_edge_cases_and_refusals() {
               "multipart user text+image");
   }
 
-  // Refusals: unknown role, image on assistant, audio on user, assistant name mismatch, non-object args.
+  // OpenAI developer role renders in place as a system block (leading and mid-conversation).
+  {
+    VellumPromptInput in;
+    in.options.reasoning_effort = "low";
+    in.messages.push_back(VellumMessage{"developer", {}, {}, {}, "Leading dev rule.", true, {}, {}});
+    in.messages.push_back(VellumMessage{"user", {}, {}, {}, "hi", true, {}, {}});
+    in.messages.push_back(VellumMessage{"developer", {}, {}, {}, "Mid-turn reminder.", true, {}, {}});
+    in.messages.push_back(VellumMessage{"user", {}, {}, {}, "next", true, {}, {}});
+    const std::string want =
+        "<|message_system|><|content_text|>Leading dev rule.<|end_message|>"
+        "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"
+        "<|message_user|><|content_text|>hi<|end_message|>"
+        "<|message_system|><|content_text|>Mid-turn reminder.<|end_message|>"
+        "<|message_user|><|content_text|>next<|end_message|>";
+    expect_eq(render_vellum_prompt(in), want, "developer role renders as system in place");
+    expect_eq(
+        render_vellum_oaicompat_prompt(
+            R"([{"role":"developer","content":"Leading dev rule."},{"role":"user","content":"hi"},{"role":"developer","content":"Mid-turn reminder."},{"role":"user","content":"next"}])",
+            "[]", in.options),
+        want, "oaicompat developer role renders as system in place");
+  }
+
+  // Refusals: truly unknown role, image on assistant, audio on user, assistant name mismatch, non-object args.
   expect_throws([] {
     VellumPromptInput in;
-    in.messages.push_back(VellumMessage{"developer", {}, {}, {}, "nope", true, {}, {}});
+    in.messages.push_back(VellumMessage{"reviewer", {}, {}, {}, "nope", true, {}, {}});
     (void)render_vellum_prompt(in);
   }, "unknown role");
 
