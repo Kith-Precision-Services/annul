@@ -174,7 +174,8 @@ void run_mode_test(
     std::abort();
   }
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   {
     const auto ms = engine.memory_stats();
     assert(ms.kv_reserved_bytes > 0);
@@ -192,7 +193,8 @@ void run_mode_test(
     std::abort();
   }
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   {
     const auto ms = engine.memory_stats();
     assert(ms.kv_full_resident_bytes > 0);
@@ -215,7 +217,8 @@ void run_mode_test(
     std::vector<int32_t> trunc(prompt.begin(), prompt.begin() + 10);
     trunc.push_back(99);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     assert(engine.reusable_prefix_len(0, trunc) == 10);
 #else
     assert(engine.reusable_prefix_len(0, trunc) == 0);
@@ -282,7 +285,8 @@ void run_mode_test(
 
   engine.reset_all_slots();
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   {
     const auto ms = engine.memory_stats();
     assert(ms.kv_full_resident_bytes == 0);
@@ -301,7 +305,9 @@ int main() {
   build_synthetic_muse(arch, blob);
 
   const char* hsaco_env = std::getenv("ANNUL_MUSE_TEST_HSACO");
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  if (!hsaco_env || hsaco_env[0] == '\0') hsaco_env = std::getenv("ANNUL_MUSE_TEST_METALLIB");
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
   if (!hsaco_env || hsaco_env[0] == '\0') hsaco_env = std::getenv("ANNUL_MUSE_TEST_CUBIN");
   if (!hsaco_env || hsaco_env[0] == '\0') {
     std::printf("[SKIP] ANNUL_MUSE_TEST_CUBIN / ANNUL_MUSE_TEST_HSACO not set; skipping live CUDA test\n");

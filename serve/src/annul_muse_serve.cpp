@@ -3,8 +3,8 @@
 //
 // Clean-room Apache-2.0 Muse Glimmer 1.5 CLI, Benchmark & OpenAI HTTP Server.
 // Supports Catalyst-AQL (AMD direct /dev/kfd), Catalyst-CUDA (NVIDIA direct libcuda.so.1),
-// DFlash-2 speculative decoding, real incremental SSE streaming, tool calling,
-// elastic demand-backed 1M-context KV bands, and SWA-safe prefix reuse.
+// Catalyst-Metal (Apple Silicon MSL 3.1), DFlash-2 speculative decoding, real incremental
+// SSE streaming, tool calling, elastic demand-backed 1M-context KV bands, and SWA-safe prefix reuse.
 
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -78,8 +78,9 @@ void print_usage(const char* argv0) {
       << "  --model <dir>          Directory with config.json, tokenizer.json, and Safetensors\n"
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
-      << "  --hsaco <path>         Path to Catalyst-AQL .hsaco or Catalyst-CUDA .cubin module\n"
+      << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
+      << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --weights <mxfp4|bf16> Weight packing mode (default: mxfp4)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
@@ -122,7 +123,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 15) { err = "invalid --dflash-draft"; return false; }
       opts.dflash_draft = static_cast<int32_t>(n);
     }
-    else if (arg == "--hsaco" || arg == "--cubin") opts.hsaco_path = std::string(need_val(arg));
+    else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib") opts.hsaco_path = std::string(need_val(arg));
     else if (arg == "--host") opts.host = std::string(need_val(arg));
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));

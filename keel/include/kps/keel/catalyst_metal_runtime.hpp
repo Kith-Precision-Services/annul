@@ -202,6 +202,10 @@ class MetalModule {
   [[nodiscard]] bool load_default_directory(
       MetalDevice& dev, std::string& err, const std::string& override_dir = "");
 
+  // Loads a precompiled .metallib archive file and registers all compute kernel PSOs.
+  [[nodiscard]] bool load_metallib_file(
+      MetalDevice& dev, const std::string& path, std::string& err);
+
   [[nodiscard]] bool resolve(
       const char* name, const MetalKernelInfo*& out, std::string& err) const;
   [[nodiscard]] const MetalKernelInfo* find(const char* name) const noexcept;

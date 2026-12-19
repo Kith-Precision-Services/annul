@@ -338,6 +338,8 @@ if(ANNUL_BUILD_MUSE_SERVE
   elseif(ANNUL_BACKEND_CATALYST_CUDA)
     target_compile_definitions(annul_muse_serve PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
     target_link_libraries(annul_muse_serve PRIVATE ${CMAKE_DL_LIBS})
+  elseif(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_muse_serve PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
   annul_apply_common_flags(annul_muse_serve)
 endif()
@@ -461,6 +463,9 @@ if(ANNUL_BUILD_TESTS)
   # Muse Glimmer 1.5 clean-room SWA+Full GQA-16 + MXFP4 + Elastic Multi-Slot test
   annul_add_vellum_test(annul_muse_engine_test
     "keel/tests/muse_engine_test.cpp")
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_engine_test)
+    target_compile_definitions(annul_muse_engine_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
   if(TARGET annul_serve_vellum_http)
     annul_add_vellum_test(annul_hearth_server_test
       "serve/tests/hearth_server_test.cpp"
