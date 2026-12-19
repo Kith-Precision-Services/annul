@@ -58,6 +58,18 @@ This document records verified end-to-end bare-metal silicon measurements of **A
 | **8×1M Elastic + GPU Radix Top-K** | Eager | Eager | **`92,160 MiB` VA (`0.0 MiB` idle KV+GDP)** · `pp2560`: **`958–978 tok/s`** (3/3 bit-exact `8.945190`) · `pp8192`: **`929.70 tok/s`** | **100% GPU-resident** |
 | **Multi-Slot Continuous Batch** | not measured | not measured | **`B=2`: `54.58` · `B=4`: `89.25` · `B=8`: `130.49` · `B=16`: `190.55 tok/s` agg** (`0.0 MiB` reset) | **`5.64×` vs solo** |
 
+#### Concurrent Multi-Lane Decode Breakdown (Short Contexts `<= 4K`/lane, MTP Off)
+
+| Concurrent Lanes (`B`) | Total Throughput (tok/s) | Per-Lane Speed (tok/s) | Speedup vs 1 Lane |
+|---:|---:|---:|---:|
+| **`1`** | `33.8` | `33.8` | `1.00×` |
+| **`2`** | `54.6` | `27.3` | `1.62×` |
+| **`4`** | `89.3` | `22.3` | `2.64×` |
+| **`8`** | `130.5` | `16.3` | `3.86×` |
+| **`16`** | `190.6` | `11.9` | `5.64×` |
+
+*(Elastic KV backs 45 MiB per 4K-token band per lane; one full 1M-token lane is `11.25 GiB` = `12,079,595,520` bytes, so `8 × 1M` reserves `90 GiB` virtual address space beside ~`52 GiB` of weights on a 128 GB box and allocates physical pages only for tokens actually used.)*
+
 ---
 
 ## 4. Build & Run Commands (AMD Strix Halo `gfx1151`)
