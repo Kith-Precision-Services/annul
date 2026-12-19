@@ -695,9 +695,11 @@ kernel void k_ncm_q8_multi_proj(
 }
 
 // ---------------------------------------------------------------------------
-// 8. Hardware simdgroup_float8x8 SOA Q8_0 x Q8_1 GEMM (M > 16 prefill!).
-//    Exact Q8_0 x Q8_1 dequant inside TG SRAM -> exact parity with GEMV!
-//    Tile: 64x64, BK=32, 24 KiB TG SRAM (sX=8KiB, sW=8KiB, sC=8KiB staged 2x32x64).
+// 8. Hardware simdgroup_half8x8 -> float8x8 SOA Q8_0 x Q8_1 GEMM (M > 16 prefill).
+//    Exact per-block integer dot in TG SRAM: every int8 in [-127, 127] is exact
+//    in half, and the 32-element sum (<= 516,128) is exact in float before
+//    scaling by (xs * wd), eliminating within-block pre-scaling drift.
+//    Tile: 64x64, BK=32, ~24.5 KiB TG SRAM (sX=4KiB, sW=4KiB, sC=16KiB, scales=512B).
 //    Grid: (ceil(N / 64), ceil(M / 64), 1), Block: 256 (8 simdgroups).
 // ---------------------------------------------------------------------------
 
@@ -710,79 +712,91 @@ kernel void k_ncm_q8_gemm_sg(
   const int tile_m = int(tgid.y) * 64;
   if (tile_n >= a.N || tile_m >= a.M) return;
 
-  threadgroup float sX[64][32];  // 8 KiB
-  threadgroup float sW[64][32];  // 8 KiB
-  threadgroup float sC[32][64];  // 8 KiB
+  threadgroup half  sX[64][32];  // 4 KiB
+  threadgroup half  sW[64][32];  // 4 KiB
+  threadgroup float sC[64][64];  // 16 KiB
+  threadgroup float sXs[64];
+  threadgroup float sWd[64];
 
-  simdgroup_float8x8 acc[2][4];
-  for (int im = 0; im < 2; ++im) {
-    for (int in = 0; in < 4; ++in) {
-      acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-  }
-
+  float acc_r[16] = {0.0f};
   const int wm = int(sg >> 1u) * 16;
   const int wn = int(sg & 1u) * 32;
   const int nblk = a.K >> 5;
-  const int r_ld = int(tid >> 2u);      // 0..63
+  const int r_ld = int(tid >> 2u);        // 0..63
   const int c_ld = int((tid & 3u) << 3u); // 0, 8, 16, 24
+  const int c_acc = int(tid & 63u);
+  const int r0 = int(tid >> 6u);
 
   for (int b = 0; b < nblk; ++b) {
     const int gm = tile_m + r_ld;
     const int gn = tile_n + r_ld;
     if (gm < a.M) {
-      const float xs = a.X_d[ulong(gm) * ulong(nblk) + ulong(b)];
-      device const char* xq = a.X_qs + ulong(gm) * ulong(a.K) + ulong(b << 5) + ulong(c_ld);
-      for (int j = 0; j < 8; ++j) sX[r_ld][c_ld + j] = float(xq[j]) * xs;
+      if (c_ld == 0) sXs[r_ld] = a.X_d[ulong(gm) * ulong(nblk) + ulong(b)];
+      device const char4* xp4 = (device const char4*)(a.X_qs + ulong(gm) * ulong(a.K) + ulong(b << 5) + ulong(c_ld));
+      const char4 v0 = xp4[0], v1 = xp4[1];
+      sX[r_ld][c_ld + 0] = half(v0.x); sX[r_ld][c_ld + 1] = half(v0.y);
+      sX[r_ld][c_ld + 2] = half(v0.z); sX[r_ld][c_ld + 3] = half(v0.w);
+      sX[r_ld][c_ld + 4] = half(v1.x); sX[r_ld][c_ld + 5] = half(v1.y);
+      sX[r_ld][c_ld + 6] = half(v1.z); sX[r_ld][c_ld + 7] = half(v1.w);
     } else {
-      for (int j = 0; j < 8; ++j) sX[r_ld][c_ld + j] = 0.0f;
+      if (c_ld == 0) sXs[r_ld] = 0.0f;
+      for (int j = 0; j < 8; ++j) sX[r_ld][c_ld + j] = half(0.0f);
     }
     if (gn < a.N) {
-      const float wd = f16_to_f32(a.W_d[ulong(gn) * ulong(a.d_row_stride) + ulong(b)]);
-      device const uchar* wq = a.W_qs + ulong(gn) * ulong(a.K) + ulong(b << 5) + ulong(c_ld);
-      for (int j = 0; j < 8; ++j) sW[r_ld][c_ld + j] = float(char(wq[j])) * wd;
+      if (c_ld == 0) sWd[r_ld] = f16_to_f32(a.W_d[ulong(gn) * ulong(a.d_row_stride) + ulong(b)]);
+      device const char4* wp4 = (device const char4*)(a.W_qs + ulong(gn) * ulong(a.K) + ulong(b << 5) + ulong(c_ld));
+      const char4 v0 = wp4[0], v1 = wp4[1];
+      sW[r_ld][c_ld + 0] = half(v0.x); sW[r_ld][c_ld + 1] = half(v0.y);
+      sW[r_ld][c_ld + 2] = half(v0.z); sW[r_ld][c_ld + 3] = half(v0.w);
+      sW[r_ld][c_ld + 4] = half(v1.x); sW[r_ld][c_ld + 5] = half(v1.y);
+      sW[r_ld][c_ld + 6] = half(v1.z); sW[r_ld][c_ld + 7] = half(v1.w);
     } else {
-      for (int j = 0; j < 8; ++j) sW[r_ld][c_ld + j] = 0.0f;
+      if (c_ld == 0) sWd[r_ld] = 0.0f;
+      for (int j = 0; j < 8; ++j) sW[r_ld][c_ld + j] = half(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    simdgroup_float8x8 bacc[2][4];
+    for (int im = 0; im < 2; ++im) {
+      for (int in = 0; in < 4; ++in) {
+        bacc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      }
+    }
     for (int ks = 0; ks < 32; ks += 8) {
-      simdgroup_float8x8 fa0, fa1;
+      simdgroup_half8x8 fa0, fa1;
       simdgroup_load(fa0, &sX[wm + 0][ks], 32, ulong2(0, 0), false);
       simdgroup_load(fa1, &sX[wm + 8][ks], 32, ulong2(0, 0), false);
       for (int in = 0; in < 4; ++in) {
-        simdgroup_float8x8 fb;
+        simdgroup_half8x8 fb;
         simdgroup_load(fb, &sW[wn + in * 8][ks], 32, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
-        simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
+        simdgroup_multiply_accumulate(bacc[0][in], fa0, fb, bacc[0][in]);
+        simdgroup_multiply_accumulate(bacc[1][in], fa1, fb, bacc[1][in]);
       }
+    }
+    for (int im = 0; im < 2; ++im) {
+      for (int in = 0; in < 4; ++in) {
+        simdgroup_store(bacc[im][in], &sC[wm + im * 8][wn + in * 8], 64, ulong2(0, 0), false);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float wd = sWd[c_acc];
+    for (int k = 0; k < 16; ++k) {
+      const int r = r0 + k * 4;
+      acc_r[k] = fma(sXs[r] * wd, sC[r][c_acc], acc_r[k]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  const int my_half = int(sg >> 2u);
-  for (int half_idx = 0; half_idx < 2; ++half_idx) {
-    if (my_half == half_idx) {
-      const int local_wm = wm - half_idx * 32;
-      for (int im = 0; im < 2; ++im) {
-        for (int in = 0; in < 4; ++in) {
-          simdgroup_store(acc[im][in], &sC[local_wm + im * 8][wn + in * 8], 64, ulong2(0, 0), false);
-        }
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int idx = int(tid); idx < 32 * 64; idx += 256) {
-      const int r = idx >> 6;
-      const int c = idx & 63;
-      const int gm = tile_m + half_idx * 32 + r;
-      const int gn = tile_n + c;
-      if (gm < a.M && gn < a.N) {
+  const int gn = tile_n + c_acc;
+  if (gn < a.N) {
+    for (int k = 0; k < 16; ++k) {
+      const int gm = tile_m + r0 + k * 4;
+      if (gm < a.M) {
         const ulong out_i = ulong(gm) * ulong(a.N) + ulong(gn);
-        const float v = sC[r][c];
-        a.Y[out_i] = a.add_residual ? (a.Y[out_i] + v) : v;
+        a.Y[out_i] = a.add_residual ? (a.Y[out_i] + acc_r[k]) : acc_r[k];
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
