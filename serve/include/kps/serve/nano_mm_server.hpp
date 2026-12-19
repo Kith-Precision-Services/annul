@@ -37,6 +37,7 @@
 #include "kps/keel/gemma4_vulkan_runtime.hpp"
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/serve/http_edge.hpp"
+#include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/nano_substrates.hpp"
 #include "kps/serve/vellum_hop_identity.hpp"
 
@@ -470,7 +471,7 @@ struct NanoMmServerConfig {
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
   int32_t max_slots{4};
   int32_t max_ctx{4096};
-  bool elastic_global_kv{false};
+  bool elastic_global_kv{true};
   int32_t prefill_chunk{64};
   int32_t lm_head_tile_rows{8192};
   int32_t default_loop_passes{1};
@@ -770,8 +771,13 @@ class NanoMmServer {
     out += ",\"loop_passes\":" + std::to_string(cfg_.default_loop_passes);
     out += ",\"loop_max_passes\":" + std::to_string(arch.upper_loop.max_passes);
     out += ",\"max_seq\":" + std::to_string(cfg_.max_ctx);
-    if (cfg_.elastic_global_kv)
-      out += ",\"elastic_full_bytes\":" + std::to_string(engine_.elastic_full_bytes());
+    out += ",\"elastic_kv\":" + std::string(cfg_.elastic_global_kv ? "true" : "false");
+    if (cfg_.elastic_global_kv) {
+      const uint64_t full_b = engine_.elastic_full_bytes();
+      out += ",\"elastic_full_bytes\":" + std::to_string(full_b);
+      out += ",\"kv_resident_bytes\":" + std::to_string(full_b);
+    }
+    out += ",\"mem_available_bytes\":" + std::to_string(read_host_mem_available_bytes());
     out += ",\"max_body_bytes\":" + std::to_string(cfg_.max_body_bytes);
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
     out += ",\"prompt_style\":" + json_quote(prompt_style_);

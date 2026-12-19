@@ -20,10 +20,17 @@ class DeviceKvBands {
  public:
   static constexpr size_t pages_per_band = 512;
 
+  static constexpr bool valid_alignment(size_t pages, size_t page_bytes,
+                                        size_t band_pages) noexcept {
+    if (!pages || !page_bytes || !band_pages) return false;
+    if (page_bytes % 4096 == 0) return true;
+    return ((band_pages * page_bytes) % 4096 == 0) && (pages % band_pages == 0);
+  }
+
   bool init(Runtime& rt, Buffer& keys, Buffer& values, size_t visits,
             size_t pages, size_t page_bytes, std::string& err,
             size_t band_pages = pages_per_band) {
-    if (rt_ || !visits || !pages || !page_bytes || !band_pages || page_bytes % 4096 ||
+    if (rt_ || !visits || !valid_alignment(pages, page_bytes, band_pages) ||
         pages > SIZE_MAX / page_bytes || visits > SIZE_MAX / (pages * page_bytes) / 2) {
       err = "invalid elastic KV geometry";
       return false;
@@ -50,7 +57,7 @@ class DeviceKvBands {
   bool init(Runtime& rt, Buffer& plane, size_t visits,
             size_t pages, size_t page_bytes, std::string& err,
             size_t band_pages = pages_per_band) {
-    if (rt_ || !visits || !pages || !page_bytes || !band_pages || page_bytes % 4096 ||
+    if (rt_ || !visits || !valid_alignment(pages, page_bytes, band_pages) ||
         pages > SIZE_MAX / page_bytes || visits > SIZE_MAX / (pages * page_bytes)) {
       err = "invalid elastic KV geometry";
       return false;

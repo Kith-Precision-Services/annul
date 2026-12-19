@@ -901,6 +901,27 @@ void test_banded_kv() {
     assert(mock.bos.size() == base);
   }
   assert(idx_pool.reserved_bytes() == 2 * (width + 1) * page);
+  {
+    // Band-aligned sub-4K scale planes (1024 B/page x 512 pages = 512 KiB/band)
+    // require pages to be a multiple of band_pages so every offset stays 4K-aligned.
+    KvBands scale_pool;
+    KfdBuffer sk{}, sv{};
+    assert(!scale_pool.init(rt, sk, sv, 2, width + 1, 1024, err));
+    assert(scale_pool.init(rt, sk, sv, 2, width * 2, 1024, err));
+    assert(scale_pool.resident_bytes() == 0);
+    assert(scale_pool.reserved_bytes() == 4 * width * 2 * 1024);
+    assert(scale_pool.acquire(0, err));
+    assert(scale_pool.resident_bytes() == 4 * width * 1024);
+    assert(scale_pool.acquire(width, err));
+    assert(scale_pool.resident_bytes() == 4 * width * 2 * 1024);
+    scale_pool.release(0);
+    scale_pool.release(width);
+    assert(scale_pool.resident_bytes() == 0);
+    scale_pool.shutdown();
+    rt.free_buffer(sk);
+    rt.free_buffer(sv);
+    assert(mock.bos.size() == base);
+  }
   assert(!rt.back_gpu_range(k, 1, page, bad, err));
   assert(!rt.back_gpu_range(k, k.size, page, bad, err));
   assert(!pool.acquire(width + 1, err));

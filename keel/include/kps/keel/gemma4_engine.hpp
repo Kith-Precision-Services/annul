@@ -63,7 +63,7 @@ struct Gemma4EngineOptions {
   tq_kv::VellumKvQuantMode kv_mode = tq_kv::VellumKvQuantMode::FP16;
   int32_t max_slots = 4;
   int32_t max_full_ctx = 4096;
-  bool elastic_global_kv = false;
+  bool elastic_global_kv = true;
   int32_t prefill_chunk_size = 64;   // clamped to <= 64 to keep 576-slot SWA ring collision-free
   int32_t lm_head_tile_rows = 8192;
   int32_t default_loop_passes = 1;

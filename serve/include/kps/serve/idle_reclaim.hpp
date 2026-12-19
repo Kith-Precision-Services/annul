@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Shared idle-slot TTL and host-RAM-pressure reclamation helpers for Annul
+// serving schedulers so demand-backed elastic KV bands return cleanly to 0 B
+// when sessions go idle or system memory tightens.
+
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace kps::serve {
+
+inline uint64_t read_host_mem_available_bytes() noexcept {
+#if defined(__linux__)
+  FILE* fp = std::fopen("/proc/meminfo", "r");
+  if (!fp) return 0;
+  char line[256];
+  uint64_t avail_kib = 0;
+  while (std::fgets(line, sizeof(line), fp)) {
+    if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+      unsigned long long val = 0;
+      if (std::sscanf(line + 13, "%llu", &val) == 1) {
+        avail_kib = static_cast<uint64_t>(val);
+      }
+      break;
+    }
+  }
+  std::fclose(fp);
+  return avail_kib * 1024ull;
+#else
+  return 0;
+#endif
+}
+
+struct IdleReclaimResult {
+  uint64_t ttl_evictions{0};
+  uint64_t pressure_evictions{0};
+};
+
+// Reclaim idle cached slots that exceeded `slot_idle_ttl_s` (when > 0), then
+// evict oldest idle cached slots while host MemAvailable is below
+// `min_free_ram_mib` (when > 0).
+template <typename SlotsVec, typename IsEvictableFn, typename LastUsedAtFn,
+          typename LastUsedSeqFn, typename EvictFn,
+          typename MemAvailFn = uint64_t (*)() noexcept>
+inline IdleReclaimResult run_idle_reclaim(
+    SlotsVec& slots,
+    int32_t slot_idle_ttl_s,
+    int32_t min_free_ram_mib,
+    std::chrono::steady_clock::time_point now,
+    IsEvictableFn&& is_evictable,
+    LastUsedAtFn&& last_used_at,
+    LastUsedSeqFn&& last_used_seq,
+    EvictFn&& evict,
+    MemAvailFn mem_avail = &read_host_mem_available_bytes) {
+  IdleReclaimResult res{};
+
+  if (slot_idle_ttl_s > 0) {
+    const double ttl_s = static_cast<double>(slot_idle_ttl_s);
+    for (auto& sp : slots) {
+      auto& s = *sp;
+      if (!is_evictable(s)) continue;
+      const auto t = last_used_at(s);
+      if (t.time_since_epoch().count() <= 0) continue;
+      const double idle_s =
+          std::chrono::duration<double>(now - t).count();
+      if (idle_s >= ttl_s) {
+        if (evict(s)) ++res.ttl_evictions;
+      }
+    }
+  }
+
+  if (min_free_ram_mib > 0) {
+    const uint64_t min_bytes = static_cast<uint64_t>(min_free_ram_mib) << 20;
+    for (std::size_t iter = 0; iter < slots.size(); ++iter) {
+      const uint64_t avail = mem_avail();
+      if (avail == 0 || avail >= min_bytes) break;
+      typename SlotsVec::value_type::element_type* victim = nullptr;
+      uint64_t oldest_seq = 0;
+      for (auto& sp : slots) {
+        auto& s = *sp;
+        if (!is_evictable(s)) continue;
+        const uint64_t seq = last_used_seq(s);
+        if (!victim || seq < oldest_seq) {
+          victim = &s;
+          oldest_seq = seq;
+        }
+      }
+      if (!victim) break;
+      if (!evict(*victim)) break;
+      ++res.pressure_evictions;
+    }
+  }
+
+  return res;
+}
+
+}  // namespace kps::serve

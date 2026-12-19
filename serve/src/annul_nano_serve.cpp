@@ -77,7 +77,8 @@ void print_usage(const char* argv0) {
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
       << "  --slots <N>                    Concurrent KV slots 1..16 (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
-      << "  --elastic-global-kv            Grow full-attention KV per occupied slot\n"
+      << "  --elastic-global-kv            Grow full-attention KV per occupied slot (default: on)\n"
+      << "  --no-elastic-global-kv         Eagerly allocate full-attention KV for all slots up front\n"
       << "  --prefill-chunk <N>            Prefill subchunk rows 1..64 (default: 64)\n"
       << "  --alias <name>                 Served model ID alias (default: kith-nano-v3)\n"
       << "  --serve-id <id>                Serve instance ID (default: annul-nano-serve)\n"
@@ -216,6 +217,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.max_ctx = static_cast<int32_t>(n);
     } else if (arg == "--elastic-global-kv") {
       opts.srv.elastic_global_kv = true;
+    } else if (arg == "--no-elastic-global-kv") {
+      opts.srv.elastic_global_kv = false;
     } else if (arg == "--prefill-chunk") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;

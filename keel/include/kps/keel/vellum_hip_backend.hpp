@@ -288,7 +288,11 @@ struct VellumHipInitOptions {
   // Optional explicit shared Global KV pool capacity in tokens across all active lanes.
   // 0 = auto-size from max_slots * compute_glob_ctx_cap(global_kv_quant).
   int64_t total_global_kv_tokens = 0;
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+  bool elastic_global_kv = true;
+#else
   bool elastic_global_kv = false;
+#endif
   size_t uma_slab_bytes = 256ull * 1024ull * 1024ull;
   bool enable_hip_graphs = true;
   bool allow_mixa_padded_down = true;
@@ -636,8 +640,11 @@ class VellumHipBackend {
   virtual bool alloc_slot(int32_t slot, int32_t max_ctx, uint64_t scope_id, std::string& err) = 0;
   virtual bool reset_slot(int32_t slot, uint64_t new_scope_id, std::string& err) = 0;
   virtual void free_slot(int32_t slot) noexcept = 0;
+  [[nodiscard]] virtual bool elastic_global_kv_active() const noexcept { return false; }
   [[nodiscard]] virtual uint64_t global_payload_reserved_bytes() const noexcept { return 0; }
   [[nodiscard]] virtual uint64_t global_payload_backed_bytes() const noexcept { return 0; }
+  [[nodiscard]] virtual uint64_t global_scale_reserved_bytes() const noexcept { return 0; }
+  [[nodiscard]] virtual uint64_t global_scale_backed_bytes() const noexcept { return 0; }
   [[nodiscard]] virtual VellumSlotState slot_state(int32_t slot) const noexcept = 0;
 
   // Speculative KV + ShortConv state custody.

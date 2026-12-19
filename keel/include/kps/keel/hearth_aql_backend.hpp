@@ -132,7 +132,11 @@ struct HearthInitOptions {
   //   - TQ8: min(max_slots * max_ctx_per_slot, 1,966,080 tokens)
   //   - FP16: min(max_slots * max_ctx_per_slot, 1,048,576 tokens)
   int64_t total_global_kv_tokens = 0;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  bool elastic_global_kv = true;
+#else
   bool elastic_global_kv = false;
+#endif
   size_t uma_slab_bytes = 256ull * 1024ull * 1024ull;
   bool enable_aql_rings = true;
   bool deterministic_math = false;
@@ -167,6 +171,7 @@ struct HearthKvPoolStats {
   uint64_t global_kv_bytes = 0;
   uint64_t backed_global_kv_bytes = 0;
   uint64_t swa_kv_bytes = 0;
+  bool elastic_global_kv = false;
   tq_kv::VellumKvQuantMode global_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
 };
 

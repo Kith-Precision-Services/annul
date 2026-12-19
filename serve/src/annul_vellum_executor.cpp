@@ -580,7 +580,11 @@ struct ExecutorConfig {
   float dspark_temperature{0.0f};
   kps::keel::tq_kv::VellumKvQuantMode global_kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
   uint32_t kv_pool_tokens{0u};
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+  bool elastic_global_kv{true};
+#else
   bool elastic_global_kv{false};
+#endif
   std::string mapped_rows_path;
 };
 
@@ -2264,7 +2268,11 @@ inline ExecutorCliParsed parse_executor_cli(int argc, char** argv) {
   kps::keel::tq_kv::VellumKvQuantMode cli_kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
   bool cli_kv_pool_set = false;
   uint32_t cli_kv_pool_tokens = 0u;
+#if defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_CUDA_KV_VMM) || defined(ANNUL_HAS_CATALYST_METAL)
+  bool elastic_global_kv = true;
+#else
   bool elastic_global_kv = false;
+#endif
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--kv-quant" || arg == "--kv-mode") {
@@ -2287,6 +2295,10 @@ inline ExecutorCliParsed parse_executor_cli(int argc, char** argv) {
     }
     if (arg == "--elastic-global-kv") {
       elastic_global_kv = true;
+      continue;
+    }
+    if (arg == "--no-elastic-global-kv") {
+      elastic_global_kv = false;
       continue;
     }
     if (arg == "--kv-pool-tokens") {
