@@ -52,11 +52,11 @@ This document records verified end-to-end bare-metal silicon measurements of **A
 | **`tg 64/128` plain (`mtp=0`)** | `34.02` | **`34.52`** | **`33.52 – 33.78`** (`29.6 ms/tok`) | `99%` of UMA peak |
 | **`tg 64` MTP-1 (`mtp=1`)** | — | — | **`34.92 – 36.81`** (`52–59%` acc) | — |
 | **`tg 64` MTP-2 (`mtp=2`)** | — | — | **`35.79 – 36.42`** (`47%` acc) | — |
-| **Coding (`mtp=3`)** | — | `41.1 – 42.3` (`+23%` vs `34.5` tg128) | **`41.04 – 49.14`** (`54–73%` acc) | **`+20% to +44%`** |
+| **Coding (`mtp=3`, 1 caller, `temp=0.0`)** | — | `41.1 – 42.3` (`+23%` vs `34.5` tg128) | **`41.04 – 49.14`** (`54–73%` acc; serve defaults to makers' card `temp=1.0`, MTP off) | **`+20% to +44%`** |
 | **Greedy Parity** | ref | Matched token-for-token | **Matched token-for-token (`64/64` & `24/24`; prefill vs seq decode `max_diff = 1.01e-06`)** | Verified |
 | **Elastic KV (`--ctx 131072`)** | Eager | Eager | **`0.0 MiB` idle → `45.0 MiB` first 4K tokens (grows on demand) → `0.0 MiB` reset** (`pp2560`: `910.6 tok/s`, bit-exact vs eager) | **`0 MiB` idle, `45 MiB` at ≤4K** |
 | **8×1M Elastic + GPU Radix Top-K** | Eager | Eager | **`92,160 MiB` VA (`0.0 MiB` idle KV+GDP)** · `pp2560`: **`958–978 tok/s`** (3/3 bit-exact `8.945190`) · `pp8192`: **`929.70 tok/s`** | **100% GPU-resident** |
-| **Multi-Slot Continuous Batch** | Serial | Serial | **`B=2`: `54.58` · `B=4`: `89.25` · `B=8`: `130.49` · `B=16`: `190.55 tok/s` agg** (`0.0 MiB` reset) | **`5.64×` at `B=16`** |
+| **Multi-Slot Continuous Batch** | not measured | not measured | **`B=2`: `54.58` · `B=4`: `89.25` · `B=8`: `130.49` · `B=16`: `190.55 tok/s` agg** (`0.0 MiB` reset) | **`5.64×` vs solo** |
 
 ---
 
