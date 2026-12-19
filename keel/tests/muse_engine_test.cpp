@@ -154,6 +154,7 @@ void run_mode_test(
     const MuseGlimmerArchConfig& arch,
     const std::vector<uint8_t>& blob,
     MuseWeightMode mode,
+    tq_kv::VellumKvQuantMode kv_quant,
     const char* hsaco_env,
     const char* label) {
   MuseGlimmerEngine engine;
@@ -163,6 +164,7 @@ void run_mode_test(
   opts.max_slots = 4;
   opts.elastic_kv = true;
   opts.weight_mode = mode;
+  opts.kv_quant = kv_quant;
   if (hsaco_env) opts.hsaco_path = hsaco_env;
   std::string err;
   if (!engine.init(opts, err)) {
@@ -243,7 +245,7 @@ void run_mode_test(
   std::printf("[%s] prefill vs seq (len=14 > swa=8): tok=%d vs %d max_diff=%.2e logits[0..2]=%.5f %.5f %.5f\n",
               label, tok_prefill, tok_seq, max_diff, logits_prefill[0], logits_prefill[1], logits_prefill[2]);
   assert(tok_prefill == tok_seq);
-  assert(max_diff < 5e-2f);
+  assert(max_diff < (kv_quant == tq_kv::VellumKvQuantMode::TQ4 ? 1e-1f : 5e-2f));
 
   // Multi-slot batched decode (B=3 slots at different positions!) vs single-slot decode parity!
   const std::vector<int32_t> pA = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
@@ -348,8 +350,10 @@ int main() {
   const char* mode_env = std::getenv("ANNUL_MUSE_TEST_MODE");
   const bool run_bf16 = (!mode_env || std::strcmp(mode_env, "bf16") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_mxfp4 = (!mode_env || std::strcmp(mode_env, "mxfp4") == 0 || std::strcmp(mode_env, "all") == 0);
-  if (run_bf16) run_mode_test(arch, blob, MuseWeightMode::Bf16, hsaco_env, "BF16");
-  if (run_mxfp4) run_mode_test(arch, blob, MuseWeightMode::Mxfp4, hsaco_env, "MXFP4");
+  const bool run_tq4 = (!mode_env || std::strcmp(mode_env, "tq4") == 0 || std::strcmp(mode_env, "all") == 0);
+  if (run_bf16) run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV");
+  if (run_mxfp4) run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "MXFP4-FP16KV");
+  if (run_tq4) run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV");
   std::printf("[ALL PASS] Muse Glimmer 1.5 engine test succeeded!\n");
   return 0;
 }

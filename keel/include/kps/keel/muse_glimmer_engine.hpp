@@ -19,6 +19,7 @@
 
 #include "kps/keel/muse_aql_kernels.hpp"
 #include "kps/keel/muse_glimmer_loader.hpp"
+#include "kps/keel/turboquant_kv.hpp"
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
 #include "kps/keel/catalyst_aql_runtime.hpp"
@@ -72,6 +73,7 @@ struct MuseInitOptions {
   int32_t swa_ring_cap = 0;        // 0 = auto (max(sliding_window + max_batch, 4096))
   bool elastic_kv = true;
   MuseWeightMode weight_mode = MuseWeightMode::Mxfp4;
+  tq_kv::VellumKvQuantMode kv_quant = tq_kv::VellumKvQuantMode::FP16;
   std::string hsaco_path;
 };
 
@@ -103,6 +105,12 @@ class MuseGlimmerEngine {
 
   [[nodiscard]] const MuseGlimmerArchConfig& arch() const noexcept { return arch_; }
   [[nodiscard]] const MuseInitOptions& opts() const noexcept { return opts_; }
+  [[nodiscard]] bool use_tq4_kv() const noexcept {
+    return opts_.kv_quant == tq_kv::VellumKvQuantMode::TQ4 &&
+           arch_.head_dim == 128 &&
+           arch_.n_kv_heads > 0 &&
+           (arch_.n_heads / arch_.n_kv_heads) <= 16;
+  }
   [[nodiscard]] int32_t max_slots() const noexcept { return opts_.max_slots; }
   [[nodiscard]] int32_t slot_pos(int32_t slot_id = 0) const noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return 0;
@@ -1108,8 +1116,11 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* mxfp4_wmma64 = nullptr;
     const GpuKernelInfo* q8_wmma16 = nullptr;
     const GpuKernelInfo* qk_norm_rope_kv = nullptr;
+    const GpuKernelInfo* qk_norm_rope_kv_tq4 = nullptr;
     const GpuKernelInfo* gqa16_wmma_attn_gate = nullptr;
+    const GpuKernelInfo* gqa16_wmma_attn_gate_tq4 = nullptr;
     const GpuKernelInfo* gqa16_flash_split = nullptr;
+    const GpuKernelInfo* gqa16_flash_split_tq4 = nullptr;
     const GpuKernelInfo* gqa16_flash_reduce_gate = nullptr;
     const GpuKernelInfo* gqa_generic_attn_gate = nullptr;
     const GpuKernelInfo* swiglu = nullptr;
@@ -1167,8 +1178,11 @@ class MuseGlimmerEngine {
            find_sub("k_muse_mxfp4_wmma64", k_.mxfp4_wmma64) &&
            find_sub("k_muse_q8_0_wmma16", k_.q8_wmma16) &&
            find_sub("k_muse_qk_norm_rope_kv_write", k_.qk_norm_rope_kv) &&
+           find_sub("k_muse_qk_norm_rope_kv_write_tq4", k_.qk_norm_rope_kv_tq4) &&
            find_sub("k_muse_gqa16_wmma_attn_gate", k_.gqa16_wmma_attn_gate) &&
+           find_sub("k_muse_gqa16_wmma_attn_gate_tq4", k_.gqa16_wmma_attn_gate_tq4) &&
            find_sub("k_muse_gqa16_flash_split", k_.gqa16_flash_split) &&
+           find_sub("k_muse_gqa16_flash_split_tq4", k_.gqa16_flash_split_tq4) &&
            find_sub("k_muse_gqa16_flash_reduce_gate", k_.gqa16_flash_reduce_gate) &&
            find_sub("k_muse_gqa_generic_attn_gate", k_.gqa_generic_attn_gate) &&
            find_sub("k_muse_swiglu", k_.swiglu) &&
@@ -2152,7 +2166,13 @@ class MuseGlimmerEngine {
   }
 
   bool alloc_runtime_state_aql(std::string& err) {
-    const size_t kv_row_bytes = static_cast<size_t>(arch_.n_kv_heads) * arch_.head_dim * sizeof(uint16_t);
+    const bool tq4 = use_tq4_kv();
+    const size_t kv_row_bytes =
+        tq4 ? align_up(static_cast<size_t>(arch_.n_kv_heads) *
+                           tq_kv::kv_head_total_bytes(tq_kv::VellumKvQuantMode::TQ4, 128),
+                       16u)
+            : (static_cast<size_t>(arch_.n_kv_heads) * arch_.head_dim * sizeof(uint16_t));
+    kv_row_bytes_ = kv_row_bytes;
     const int32_t swa_min_cap = arch_.sliding_window + opts_.max_batch;
     const int32_t swa_target = (opts_.swa_ring_cap > 0) ? opts_.swa_ring_cap : 4096;
     swa_ring_cap_ = (n_swa_layers_ > 0 && arch_.sliding_window > 0)
@@ -2166,6 +2186,7 @@ class MuseGlimmerEngine {
         const size_t gran = cuda_->vmm_available() ? cuda_->vmm_granularity() : (2ull << 20);
         const size_t raw_layer = static_cast<size_t>(opts_.max_ctx) * kv_row_bytes;
         const size_t page_bytes = std::max(gran, static_cast<size_t>(2ull << 20));
+        full_kv_page_bytes_ = page_bytes;
         full_kv_page_tokens_ = page_bytes / kv_row_bytes;
         full_kv_layer_bytes_ = align_up(raw_layer, page_bytes);
         full_kv_pages_ = full_kv_layer_bytes_ / page_bytes;
@@ -2173,6 +2194,7 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
         full_kv_page_tokens_ = (opts_.max_ctx >= 4096) ? 4096u : 16u;
         full_page_layer_bytes_ = align_up(full_kv_page_tokens_ * kv_row_bytes, 4096u);
+        full_kv_page_bytes_ = full_page_layer_bytes_;
         full_kv_pages_ = (static_cast<size_t>(opts_.max_ctx) + full_kv_page_tokens_ - 1u) / full_kv_page_tokens_;
         full_kv_layer_bytes_ = full_kv_pages_ * sizeof(uint64_t);
         full_kv_band_pages_ = 1u;
@@ -2181,6 +2203,7 @@ class MuseGlimmerEngine {
         while ((page_toks * kv_row_bytes) % 4096u != 0u) ++page_toks;
         full_kv_page_tokens_ = page_toks;
         const size_t page_bytes = full_kv_page_tokens_ * kv_row_bytes;
+        full_kv_page_bytes_ = page_bytes;
         full_kv_pages_ = (static_cast<size_t>(opts_.max_ctx) + full_kv_page_tokens_ - 1u) / full_kv_page_tokens_;
         full_kv_layer_bytes_ = full_kv_pages_ * page_bytes;
         full_kv_band_pages_ = std::max<size_t>(1u, 4096u / full_kv_page_tokens_);
@@ -2197,14 +2220,14 @@ class MuseGlimmerEngine {
       if (n_full_layers_ > 0) {
         if (opts_.elastic_kv) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-          const size_t page_bytes = full_kv_page_tokens_ * kv_row_bytes;
+          const size_t page_bytes = full_kv_page_bytes_;
           if (!s.full_kv_bands.init(*kfd_, s.full_k_buf, s.full_v_buf,
                                     static_cast<size_t>(n_full_layers_),
                                     full_kv_pages_, page_bytes, err, full_kv_band_pages_)) {
             return false;
           }
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-          const size_t page_bytes = full_kv_page_tokens_ * kv_row_bytes;
+          const size_t page_bytes = full_kv_page_bytes_;
           if (!s.full_kv_vmm.init(cuda_.get(), static_cast<size_t>(n_full_layers_),
                                   full_kv_layer_bytes_, page_bytes, err)) {
             return false;
@@ -2326,8 +2349,13 @@ class MuseGlimmerEngine {
       }
     }
     if (n_full_layers_ > 0 && needed_tokens > 0) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      const size_t need_bytes = static_cast<size_t>(needed_tokens) * kv_row_bytes_;
+      const size_t need_pages = (need_bytes + full_kv_page_bytes_ - 1u) / full_kv_page_bytes_;
+#else
       const size_t need_pages =
           (static_cast<size_t>(needed_tokens) + full_kv_page_tokens_ - 1u) / full_kv_page_tokens_;
+#endif
       if (need_pages > full_kv_pages_) {
         err = "Muse elastic KV page outside reservation";
         return false;
@@ -2365,7 +2393,12 @@ class MuseGlimmerEngine {
     const int32_t K = mat.cols;
     if (mat.kind == DevMatKind::Mxfp4Soa) {
       if (M == 1) {
-        return emit_one(k_.mxfp4_gemv_m1, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        const uint32_t gx_m1 = static_cast<uint32_t>((N + 7) / 8);
+#else
+        const uint32_t gx_m1 = static_cast<uint32_t>((N + 3) / 4);
+#endif
+        return emit_one(k_.mxfp4_gemv_m1, gx_m1, 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                  kp.push<int32_t>(mat.sc_stride, err) &&
@@ -2374,6 +2407,28 @@ class MuseGlimmerEngine {
                                  kp.push<int32_t>(add_res, err);
                         });
       }
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      if (M <= 4) {
+        return emit_one(k_.mxfp4_wmma16, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
+                                 kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                 kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                        });
+      }
+      if (M <= 16) {
+        return emit_one(k_.mxfp4_wmma16_hw, static_cast<uint32_t>((N + 63) / 64), 1, 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
+                                 kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                 kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                        });
+      }
+#else
       if (M <= 4) {
         return emit_one(k_.mxfp4_wmma16, static_cast<uint32_t>((N + 3) / 4),
                         static_cast<uint32_t>((M + 7) / 8), 1, 128, 1, 1,
@@ -2395,8 +2450,14 @@ class MuseGlimmerEngine {
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
                         });
       }
+#endif
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      const uint16_t bx_wmma64 = 256;
+#else
+      const uint16_t bx_wmma64 = 128;
+#endif
       return emit_one(k_.mxfp4_wmma64, static_cast<uint32_t>((N + 63) / 64),
-                      static_cast<uint32_t>((M + 63) / 64), 1, 128, 1, 1,
+                      static_cast<uint32_t>((M + 63) / 64), 1, bx_wmma64, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                kp.push<int32_t>(mat.sc_stride, err) &&
@@ -2417,6 +2478,19 @@ class MuseGlimmerEngine {
                         });
       }
       if (M <= 16) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        if (x_qs_va != 0ull && x_qd_va != 0ull) {
+          return emit_one(k_.q8_gemv_multi, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                   kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
+                                   kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
+                                   kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                   kp.push<int32_t>(add_res, err);
+                          });
+        }
+#endif
         return emit_one(k_.q8_wmma16, static_cast<uint32_t>((N + 127) / 128), 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
@@ -2599,28 +2673,53 @@ class MuseGlimmerEngine {
                            0ull, 0ull, sc_va(sc_.qkvg_off), M, 0, err)) {
         return false;
       }
-      // 3b. QK weightless RMSNorm (* qk_scale_factor on Q) + NeoX RoPE/NoPE + FP16 KV write
+      // 3b. QK weightless RMSNorm (* qk_scale_factor on Q) + NeoX RoPE/NoPE + KV write (TQ4 or FP16)
       const int32_t full_page_toks =
           (swa || !opts_.elastic_kv) ? 0 : static_cast<int32_t>(full_kv_page_tokens_);
       (void)full_page_toks;
-      if (!emit(k_.qk_norm_rope_kv, static_cast<uint32_t>(arch_.n_heads + arch_.n_kv_heads),
-                static_cast<uint32_t>(M), 1, 64, 1, 1,
-                [&](GpuArgPacker& kp) {
-                  return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
-                         kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
-                         kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
-                         kp.push_ptr(slot_pos_va, err) &&
-                         kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
-                         kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
-                         kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_cap, err) &&
-                         kp.push<float>(theta, err) && kp.push<float>(arch_.rms_norm_eps, err) &&
-                         kp.push<float>(arch_.qk_scale_factor, err)
+      const bool tq4 = use_tq4_kv();
+      const int32_t tq4_row_b = static_cast<int32_t>(kv_row_bytes_);
+      if (tq4) {
+        if (!emit(k_.qk_norm_rope_kv_tq4, static_cast<uint32_t>(arch_.n_heads + arch_.n_kv_heads),
+                  static_cast<uint32_t>(M), 1, 32, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                           kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                           kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
+                           kp.push_ptr(slot_pos_va, err) &&
+                           kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                           kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                           kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_cap, err) &&
+                           kp.push<int32_t>(tq4_row_b, err) &&
+                           kp.push<float>(theta, err) && kp.push<float>(arch_.rms_norm_eps, err) &&
+                           kp.push<float>(arch_.qk_scale_factor, err)
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-                         && kp.push<int32_t>(full_page_toks, err)
+                           && kp.push<int32_t>(full_page_toks, err)
 #endif
-                      ;
-                })) {
-        return false;
+                        ;
+                  })) {
+          return false;
+        }
+      } else {
+        if (!emit(k_.qk_norm_rope_kv, static_cast<uint32_t>(arch_.n_heads + arch_.n_kv_heads),
+                  static_cast<uint32_t>(M), 1, 64, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                           kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                           kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
+                           kp.push_ptr(slot_pos_va, err) &&
+                           kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                           kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                           kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_cap, err) &&
+                           kp.push<float>(theta, err) && kp.push<float>(arch_.rms_norm_eps, err) &&
+                           kp.push<float>(arch_.qk_scale_factor, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                           && kp.push<int32_t>(full_page_toks, err)
+#endif
+                        ;
+                  })) {
+          return false;
+        }
       }
       // 3c. GQA Attention + Fused * sigmoid(gate) -> attn_out + act_f16/bf16
       if (use_wmma_attn) {
@@ -2634,25 +2733,47 @@ class MuseGlimmerEngine {
           if (n_splits < 2) n_splits = 1;
         }
         if (n_splits > 1) {
-          if (!emit(k_.gqa16_flash_split, static_cast<uint32_t>(arch_.n_kv_heads),
-                    static_cast<uint32_t>(M), static_cast<uint32_t>(n_splits), 128, 1, 1,
-                    [&](GpuArgPacker& kp) {
-                      return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
-                             kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
-                             kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
-                             kp.push_ptr(slot_pos_va, err) &&
-                             kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
-                             kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
-                             kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
-                             kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
-                             kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
-                             kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
-                             kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(n_splits, err)
+          const bool split_ok =
+              tq4 ? emit(k_.gqa16_flash_split_tq4, static_cast<uint32_t>(arch_.n_kv_heads),
+                         static_cast<uint32_t>(M), static_cast<uint32_t>(n_splits), 128, 1, 1,
+                         [&](GpuArgPacker& kp) {
+                           return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                  kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                                  kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
+                                  kp.push_ptr(slot_pos_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                  kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                                  kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                  kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                                  kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(tq4_row_b, err) &&
+                                  kp.push<int32_t>(n_splits, err)
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-                             && kp.push<int32_t>(full_page_toks, err)
+                                  && kp.push<int32_t>(full_page_toks, err)
 #endif
-                          ;
-                    }) ||
+                               ;
+                         })
+                  : emit(k_.gqa16_flash_split, static_cast<uint32_t>(arch_.n_kv_heads),
+                         static_cast<uint32_t>(M), static_cast<uint32_t>(n_splits), 128, 1, 1,
+                         [&](GpuArgPacker& kp) {
+                           return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                  kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                                  kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
+                                  kp.push_ptr(slot_pos_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                  kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                                  kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                  kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                                  kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(n_splits, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                                  && kp.push<int32_t>(full_page_toks, err)
+#endif
+                               ;
+                         });
+          if (!split_ok ||
               !emit(k_.gqa16_flash_reduce_gate, static_cast<uint32_t>(arch_.n_heads),
                     static_cast<uint32_t>(M), 1, 128, 1, 1,
                     [&](GpuArgPacker& kp) {
@@ -2665,7 +2786,30 @@ class MuseGlimmerEngine {
                              kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
                              kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_heads, err) &&
                              kp.push<int32_t>(arch_.n_kv_heads, err) && kp.push<int32_t>(arch_.head_dim, err) &&
-                             kp.push<int32_t>(n_splits, err);
+                             kp.push<int32_t>(n_splits, err) &&
+                             kp.push<int32_t>(tq4 ? 1 : 0, err);
+                    })) {
+            return false;
+          }
+        } else if (tq4) {
+          if (!emit(k_.gqa16_wmma_attn_gate_tq4, static_cast<uint32_t>(arch_.n_kv_heads),
+                    static_cast<uint32_t>(M), 1, 128, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                             kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                             kp.push_ptr(kp_batched, err) && kp.push_ptr(vp_batched, err) &&
+                             kp.push_ptr(slot_pos_va, err) &&
+                             kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                             kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                             kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
+                             kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                             kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                             kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                             kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(tq4_row_b, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                             && kp.push<int32_t>(full_page_toks, err)
+#endif
+                          ;
                     })) {
             return false;
           }
@@ -3439,9 +3583,11 @@ class MuseGlimmerEngine {
   DevMatrix df_sel_hproj_dev_{};
   std::vector<uint16_t> df_sel_pred_bf16_, df_sel_succ_bf16_;
   int32_t swa_ring_cap_ = 0;
+  size_t kv_row_bytes_ = 0;
   size_t swa_kv_layer_bytes_ = 0;
   size_t full_kv_layer_bytes_ = 0;
   size_t full_kv_page_tokens_ = 16;
+  size_t full_kv_page_bytes_ = 0;
   size_t full_kv_pages_ = 0;
   size_t full_kv_band_pages_ = 256;
 

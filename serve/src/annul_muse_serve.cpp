@@ -66,6 +66,7 @@ struct CliOptions {
   int32_t device_ordinal{0};
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
+  kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
@@ -86,6 +87,7 @@ void print_usage(const char* argv0) {
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --weights <mxfp4|bf16> Weight packing mode (default: mxfp4)\n"
+      << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4)\n"
@@ -138,6 +140,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
       else if (v == "bf16") opts.weight_mode = kps::keel::MuseWeightMode::Bf16;
       else { err = "invalid --weights (expected mxfp4 or bf16)"; return false; }
+    } else if (arg == "--kv-quant") {
+      auto v = need_val(arg);
+      if (v == "tq4") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+      else if (v == "fp16") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+      else { err = "invalid --kv-quant (expected tq4 or fp16)"; return false; }
     } else if (arg == "--port") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
@@ -1523,6 +1530,7 @@ class MuseScheduler {
     std::ostringstream hoss;
     hoss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
          << "\",\"backend\":\"" << engine_.backend_name()
+         << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
          << ",\"slots_total\":" << st.total_slots
@@ -2122,6 +2130,7 @@ int main(int argc, char** argv) {
   init_opts.swa_ring_cap = opts.swa_ring_cap;
   init_opts.elastic_kv = opts.elastic_kv;
   init_opts.weight_mode = opts.weight_mode;
+  init_opts.kv_quant = opts.kv_quant;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
@@ -2154,6 +2163,7 @@ int main(int argc, char** argv) {
   const auto ms = engine.memory_stats();
   std::cerr << "[annul_muse] loaded in " << std::fixed << std::setprecision(2) << load_s << "s "
             << "(backend=" << engine.backend_name()
+            << " kv_quant=" << (engine.use_tq4_kv() ? "tq4" : "fp16")
             << " layers=" << engine.arch().n_layers << " weights=" << (ms.weight_bytes / (1024.0 * 1024.0 * 1024.0))
             << "GiB slots=" << opts.slots << " ctx=" << opts.ctx
             << " elastic_kv=" << (opts.elastic_kv ? "on" : "off")
