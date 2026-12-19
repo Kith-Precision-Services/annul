@@ -37,7 +37,7 @@ struct VellumToolCall {
 };
 
 struct VellumMessage {
-  std::string role;               // "system" | "user" | "assistant" | "tool"
+  std::string role;               // "system" | "developer" | "user" | "assistant" | "tool"
   std::string name;               // optional speaker/tool name
   std::string tool_call_id;       // for role == "tool"
   std::string reasoning_content;  // optional for role == "assistant"
@@ -243,7 +243,7 @@ inline std::string canonicalize_compact_json(std::string_view raw, bool sort_key
 inline std::string_view role_token_for(std::string_view role) {
   if (role == "user") return kTokMessageUser;
   if (role == "assistant") return kTokMessageModel;
-  if (role == "system") return kTokMessageSystem;
+  if (role == "system" || role == "developer") return kTokMessageSystem;
   if (role == "tool") return kTokMessageTool;
   throw std::invalid_argument("Unknown message role: " + std::string(role));
 }
@@ -348,7 +348,7 @@ inline std::string render_vellum_prompt(const VellumPromptInput& input) {
   bool effort_emitted = false;
   for (const auto& message : input.messages) {
     const std::string_view base_role_tok = role_token_for(message.role);
-    if (!effort_emitted && message.role != "system") {
+    if (!effort_emitted && message.role != "system" && message.role != "developer") {
       append_thinking_effort(out, effort_text);
       effort_emitted = true;
     }
