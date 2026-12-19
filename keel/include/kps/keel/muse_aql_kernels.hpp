@@ -4256,20 +4256,29 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2(
         float tmax = fmaxf(fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)), fmaxf(fmaxf(x4, x5), fmaxf(x6, x7)));
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1, 4));
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2, 4));
-        if (isfinite(tmax)) {
-          const float m_new = fmaxf(m_r, tmax);
+        const bool row_valid = isfinite(tmax);
+        const float m_new = row_valid ? fmaxf(m_r, tmax) : m_r;
+        const float p0 = (row_valid && isfinite(x0)) ? __expf(x0 - m_new) : 0.0f;
+        const float p1 = (row_valid && isfinite(x1)) ? __expf(x1 - m_new) : 0.0f;
+        const float p2 = (row_valid && isfinite(x2)) ? __expf(x2 - m_new) : 0.0f;
+        const float p3 = (row_valid && isfinite(x3)) ? __expf(x3 - m_new) : 0.0f;
+        const float p4 = (row_valid && isfinite(x4)) ? __expf(x4 - m_new) : 0.0f;
+        const float p5 = (row_valid && isfinite(x5)) ? __expf(x5 - m_new) : 0.0f;
+        const float p6 = (row_valid && isfinite(x6)) ? __expf(x6 - m_new) : 0.0f;
+        const float p7 = (row_valid && isfinite(x7)) ? __expf(x7 - m_new) : 0.0f;
+        float psum = (p0 + p1 + p2 + p3) + (p4 + p5 + p6 + p7);
+        sh.sP[wave][r_local][c0 + 0] = dev_f32_to_f16(p0);
+        sh.sP[wave][r_local][c0 + 1] = dev_f32_to_f16(p1);
+        sh.sP[wave][r_local][c0 + 8] = dev_f32_to_f16(p2);
+        sh.sP[wave][r_local][c0 + 9] = dev_f32_to_f16(p3);
+        sh.sP[wave][r_local][c0 + 16] = dev_f32_to_f16(p4);
+        sh.sP[wave][r_local][c0 + 17] = dev_f32_to_f16(p5);
+        sh.sP[wave][r_local][c0 + 24] = dev_f32_to_f16(p6);
+        sh.sP[wave][r_local][c0 + 25] = dev_f32_to_f16(p7);
+        psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1, 4);
+        psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2, 4);
+        if (row_valid) {
           const float alpha = isfinite(m_r) ? __expf(m_r - m_new) : 0.0f;
-          const float p0 = isfinite(x0) ? __expf(x0 - m_new) : 0.0f;
-          const float p1 = isfinite(x1) ? __expf(x1 - m_new) : 0.0f;
-          const float p2 = isfinite(x2) ? __expf(x2 - m_new) : 0.0f;
-          const float p3 = isfinite(x3) ? __expf(x3 - m_new) : 0.0f;
-          const float p4 = isfinite(x4) ? __expf(x4 - m_new) : 0.0f;
-          const float p5 = isfinite(x5) ? __expf(x5 - m_new) : 0.0f;
-          const float p6 = isfinite(x6) ? __expf(x6 - m_new) : 0.0f;
-          const float p7 = isfinite(x7) ? __expf(x7 - m_new) : 0.0f;
-          float psum = (p0 + p1 + p2 + p3) + (p4 + p5 + p6 + p7);
-          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1, 4);
-          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2, 4);
           m_r = m_new;
           l_r = l_r * alpha + psum;
 #pragma unroll
@@ -4277,23 +4286,6 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2(
             o_c[t][o_slot + 0] *= alpha;
             o_c[t][o_slot + 1] *= alpha;
           }
-          sh.sP[wave][r_local][c0 + 0] = dev_f32_to_f16(p0);
-          sh.sP[wave][r_local][c0 + 1] = dev_f32_to_f16(p1);
-          sh.sP[wave][r_local][c0 + 8] = dev_f32_to_f16(p2);
-          sh.sP[wave][r_local][c0 + 9] = dev_f32_to_f16(p3);
-          sh.sP[wave][r_local][c0 + 16] = dev_f32_to_f16(p4);
-          sh.sP[wave][r_local][c0 + 17] = dev_f32_to_f16(p5);
-          sh.sP[wave][r_local][c0 + 24] = dev_f32_to_f16(p6);
-          sh.sP[wave][r_local][c0 + 25] = dev_f32_to_f16(p7);
-        } else {
-          sh.sP[wave][r_local][c0 + 0] = 0u;
-          sh.sP[wave][r_local][c0 + 1] = 0u;
-          sh.sP[wave][r_local][c0 + 8] = 0u;
-          sh.sP[wave][r_local][c0 + 9] = 0u;
-          sh.sP[wave][r_local][c0 + 16] = 0u;
-          sh.sP[wave][r_local][c0 + 17] = 0u;
-          sh.sP[wave][r_local][c0 + 24] = 0u;
-          sh.sP[wave][r_local][c0 + 25] = 0u;
         }
       };
       softmax_half_row(gid, s0_lo[0], s0_lo[1], s0_hi[0], s0_hi[1],
@@ -4682,27 +4674,28 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2_tq4(
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1, 4));
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2, 4));
         uint8_t* pr = reinterpret_cast<uint8_t*>(&sh.p_u8[wave][r_local][0]);
-        if (isfinite(tmax)) {
-          const float m_new = fmaxf(m_r, tmax);
-          const float alpha = isfinite(m_r) ? __expf(m_r - m_new) : 0.0f;
-          float pv[8];
-          float psum = 0.0f;
-          float pt_max = 0.0f;
+        const bool row_valid = isfinite(tmax);
+        const float m_new = row_valid ? fmaxf(m_r, tmax) : m_r;
+        const float alpha = (row_valid && isfinite(m_r)) ? __expf(m_r - m_new) : 0.0f;
+        float pv[8];
+        float psum = 0.0f;
+        float pt_max = 0.0f;
 #pragma unroll
-          for (int32_t t = 0; t < 4; ++t) {
-            const float p0 = isfinite(xv[t * 2 + 0]) ? __expf(xv[t * 2 + 0] - m_new) : 0.0f;
-            const float p1 = isfinite(xv[t * 2 + 1]) ? __expf(xv[t * 2 + 1] - m_new) : 0.0f;
-            psum += p0 + p1;
-            const float pt0 = p0 * sh.v_sc[t * 8 + c0 + 0];
-            const float pt1 = p1 * sh.v_sc[t * 8 + c0 + 1];
-            pv[t * 2 + 0] = pt0;
-            pv[t * 2 + 1] = pt1;
-            pt_max = fmaxf(pt_max, fmaxf(pt0, pt1));
-          }
-          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1, 4);
-          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2, 4);
-          pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 1, 4));
-          pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 2, 4));
+        for (int32_t t = 0; t < 4; ++t) {
+          const float p0 = (row_valid && isfinite(xv[t * 2 + 0])) ? __expf(xv[t * 2 + 0] - m_new) : 0.0f;
+          const float p1 = (row_valid && isfinite(xv[t * 2 + 1])) ? __expf(xv[t * 2 + 1] - m_new) : 0.0f;
+          psum += p0 + p1;
+          const float pt0 = p0 * sh.v_sc[t * 8 + c0 + 0];
+          const float pt1 = p1 * sh.v_sc[t * 8 + c0 + 1];
+          pv[t * 2 + 0] = pt0;
+          pv[t * 2 + 1] = pt1;
+          pt_max = fmaxf(pt_max, fmaxf(pt0, pt1));
+        }
+        psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1, 4);
+        psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2, 4);
+        pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 1, 4));
+        pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 2, 4));
+        if (row_valid) {
           m_r = m_new;
           l_r = l_r * alpha + psum;
 #pragma unroll

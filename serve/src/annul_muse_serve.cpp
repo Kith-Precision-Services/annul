@@ -2193,12 +2193,18 @@ struct MuseJob {
   std::mutex mu;
   std::condition_variable cv;
   std::deque<std::string> sse_queue;
+  std::function<bool()> transport_cancelled;
   std::atomic<bool> cancelled{false};
   bool finished = false;
   bool failed = false;
   int http_status = 200;
   std::string error_msg;
   std::string finish_reason = "stop";
+
+  [[nodiscard]] bool is_cancelled() const noexcept {
+    return cancelled.load(std::memory_order_acquire) ||
+           (transport_cancelled && transport_cancelled());
+  }
 
   MuseJob(std::string id,
           uint64_t seq,
@@ -2304,7 +2310,10 @@ std::string format_muse_chat_completion_json(
 // Producer-backed live SSE stream reading events produced by MuseScheduler.
 class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
  public:
-  explicit MuseJobSseStream(std::shared_ptr<MuseJob> job) : job_(std::move(job)) {}
+  explicit MuseJobSseStream(
+      std::shared_ptr<MuseJob> job,
+      std::function<void()> wake_fn = {})
+      : job_(std::move(job)), wake_fn_(std::move(wake_fn)) {}
 
   ~MuseJobSseStream() override { cancel(); }
 
@@ -2313,16 +2322,20 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
       job_->cancelled.store(true, std::memory_order_release);
       job_->cv.notify_all();
     }
+    if (wake_fn_) wake_fn_();
   }
 
   bool next(std::string* sse_event) override {
     if (!sse_event || !job_) return false;
     std::unique_lock<std::mutex> lk(job_->mu);
-    job_->cv.wait(lk, [&]() {
-      return !job_->sse_queue.empty() || job_->finished ||
-             job_->cancelled.load(std::memory_order_acquire);
-    });
-    if (job_->cancelled.load(std::memory_order_acquire)) return false;
+    while (job_->sse_queue.empty() && !job_->finished && !job_->is_cancelled()) {
+      job_->cv.wait_for(lk, std::chrono::milliseconds(50));
+    }
+    if (job_->is_cancelled()) {
+      lk.unlock();
+      cancel();
+      return false;
+    }
     if (!job_->sse_queue.empty()) {
       *sse_event = std::move(job_->sse_queue.front());
       job_->sse_queue.pop_front();
@@ -2333,7 +2346,23 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
 
  private:
   std::shared_ptr<MuseJob> job_;
+  std::function<void()> wake_fn_;
 };
+
+[[nodiscard]] bool wait_for_muse_job(
+    MuseJob& job, const std::function<void()>& wake_fn) {
+  std::unique_lock<std::mutex> lk(job.mu);
+  while (!job.finished && !job.is_cancelled()) {
+    job.cv.wait_for(lk, std::chrono::milliseconds(50));
+  }
+  if (!job.finished && job.is_cancelled()) {
+    job.cancelled.store(true, std::memory_order_release);
+    lk.unlock();
+    if (wake_fn) wake_fn();
+    return false;
+  }
+  return !job.cancelled.load(std::memory_order_acquire);
+}
 
 // Single-GPU-thread continuous-batching scheduler with strict Idle/Active slot ownership,
 // multi-slot batched decode (decode_slots_batch), safe solo DFlash-2 fast path, and
@@ -2381,9 +2410,12 @@ class MuseScheduler {
         return;
       }
       pending_.push_back(std::move(job));
+      snap_dirty_.store(true, std::memory_order_release);
     }
     q_cv_.notify_one();
   }
+
+  void notify() { q_cv_.notify_one(); }
 
   std::string health_json() const {
     std::lock_guard<std::mutex> lk(snap_mu_);
@@ -2550,6 +2582,20 @@ class MuseScheduler {
     slots_json_ = soss.str();
   }
 
+  void maybe_refresh_snapshots(size_t queue_depth, bool force = false) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool elapsed =
+        (last_snap_at_.time_since_epoch().count() == 0) ||
+        ((now - last_snap_at_) >= std::chrono::milliseconds(200));
+    const bool dirty = snap_dirty_.exchange(false, std::memory_order_acq_rel);
+    if (!force && !dirty && queue_depth == last_snap_queue_ && !elapsed) {
+      return;
+    }
+    last_snap_queue_ = queue_depth;
+    last_snap_at_ = now;
+    refresh_snapshots(queue_depth);
+  }
+
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
   int32_t pick_idle_slot(std::span<const int32_t> ptoks) const {
     const auto snaps = engine_.slot_snapshots();
@@ -2596,6 +2642,7 @@ class MuseScheduler {
   void finish_slot_job(int32_t sid, const std::string& finish_reason) {
     auto job = slots_[static_cast<size_t>(sid)].job;
     release_slot(sid);
+    snap_dirty_.store(true, std::memory_order_release);
     if (!job) return;
     std::vector<std::string> events;
     if (job->req.stream) {
@@ -2626,6 +2673,7 @@ class MuseScheduler {
   void fail_slot_job(int32_t sid, int status, const std::string& msg) {
     auto job = slots_[static_cast<size_t>(sid)].job;
     release_slot(sid);
+    snap_dirty_.store(true, std::memory_order_release);
     if (!job) return;
     fail_job_detached(*job, status, msg);
   }
@@ -2709,16 +2757,33 @@ class MuseScheduler {
     return false;
   }
 
+  static void cancel_pending_job(MuseJob& job) {
+    job.cancelled.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(job.mu);
+      job.failed = true;
+      job.http_status = 499;
+      job.error_msg = "request cancelled";
+      job.sse_queue.clear();
+      job.finished = true;
+    }
+    job.cv.notify_all();
+  }
+
+  bool cancel_slot_job_if_requested(int32_t sid) {
+    auto& job = slots_[static_cast<size_t>(sid)].job;
+    if (!job || !job->is_cancelled()) return false;
+    auto dead = job;
+    release_slot(sid);
+    engine_.reset_slot(sid);
+    snap_dirty_.store(true, std::memory_order_release);
+    cancel_pending_job(*dead);
+    return true;
+  }
+
   void reap_cancelled_slots() {
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
-      auto& job = slots_[static_cast<size_t>(s)].job;
-      if (job && job->cancelled.load(std::memory_order_acquire)) {
-        auto dead = job;
-        release_slot(s);
-        std::lock_guard<std::mutex> lk(dead->mu);
-        dead->finished = true;
-        dead->cv.notify_all();
-      }
+      (void)cancel_slot_job_if_requested(s);
     }
   }
 
@@ -2796,6 +2861,7 @@ class MuseScheduler {
       if (next_cap < dynamic_max_decode_) {
         dynamic_max_decode_ = next_cap;
         eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
+        snap_dirty_.store(true, std::memory_order_release);
       }
       gov_steps_at_b_ = 0;
       probe_cooldown_ = 16;
@@ -2805,11 +2871,14 @@ class MuseScheduler {
                slot_tps >= opts_.min_slot_tps * 1.02) {
       ++dynamic_max_decode_;
       eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
+      snap_dirty_.store(true, std::memory_order_release);
       gov_steps_at_b_ = 0;
     }
   }
 
-  void admit_pending_jobs() {
+  // Returns true if a prefill pass executed (caller excludes prefill time from decode step TPS).
+  bool admit_pending_jobs() {
+    bool did_prefill = false;
     while (active_job_count() < effective_max_active_decode() && has_idle_slot()) {
       std::shared_ptr<MuseJob> job;
       size_t q_left = 0;
@@ -2820,12 +2889,9 @@ class MuseScheduler {
         pending_.pop_front();
         q_left = pending_.size();
       }
-      if (!job || job->cancelled.load(std::memory_order_acquire)) {
-        if (job) {
-          std::lock_guard<std::mutex> lk(job->mu);
-          job->finished = true;
-          job->cv.notify_all();
-        }
+      if (!job || job->is_cancelled()) {
+        if (job) cancel_pending_job(*job);
+        snap_dirty_.store(true, std::memory_order_release);
         continue;
       }
 
@@ -2865,11 +2931,18 @@ class MuseScheduler {
         }
       }
 
+      if (job->is_cancelled()) {
+        cancel_pending_job(*job);
+        snap_dirty_.store(true, std::memory_order_release);
+        continue;
+      }
+
       // Claim slot exclusively BEFORE prefill so no concurrent/eviction path can touch it.
       slots_[static_cast<size_t>(sid)].job = job;
       engine_.set_slot_in_use(sid, true);
-      refresh_snapshots(q_left);
+      maybe_refresh_snapshots(q_left, /*force=*/true);
 
+      did_prefill = true;
       std::string gerr;
       int32_t first_tok = 0;
       std::vector<float> logits;
@@ -2879,9 +2952,13 @@ class MuseScheduler {
         ok = engine_.prefill_with_reuse(
             sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
       }
+      if (cancel_slot_job_if_requested(sid)) {
+        maybe_refresh_snapshots(q_left, /*force=*/true);
+        continue;
+      }
       if (!ok) {
         fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
-        refresh_snapshots(q_left);
+        maybe_refresh_snapshots(q_left, /*force=*/true);
         continue;
       }
       if (job->constraint.active()) {
@@ -2890,8 +2967,9 @@ class MuseScheduler {
         first_tok = sample_logits_span(logits, job->req.sampling, job->rng);
       }
       (void)accept_generated_token(sid, first_tok);
-      refresh_snapshots(q_left);
+      maybe_refresh_snapshots(q_left, /*force=*/true);
     }
+    return did_prefill;
   }
 
   void worker_loop() {
@@ -2904,13 +2982,21 @@ class MuseScheduler {
     const int32_t V = engine_.arch().vocab_size;
 
     while (true) {
+      const auto t_iter0 = std::chrono::steady_clock::now();
       reclaim_idle_slots();
       reap_cancelled_slots();
-      admit_pending_jobs();
+      const auto t_admit0 = std::chrono::steady_clock::now();
+      const bool did_prefill = admit_pending_jobs();
+      const double admit_ms = did_prefill
+          ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_admit0).count()
+          : 0.0;
 
       active_sids.clear();
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
-        if (slots_[static_cast<size_t>(s)].job != nullptr) active_sids.push_back(s);
+        if (slots_[static_cast<size_t>(s)].job != nullptr) {
+          if (cancel_slot_job_if_requested(s)) continue;
+          active_sids.push_back(s);
+        }
       }
 
       if (active_sids.empty()) {
@@ -2918,7 +3004,7 @@ class MuseScheduler {
         if (stop_ && pending_.empty()) break;
         const size_t qd = pending_.size();
         lk.unlock();
-        refresh_snapshots(qd);
+        maybe_refresh_snapshots(qd, /*force=*/false);
         lk.lock();
         if (pending_.empty() && !stop_) {
           q_cv_.wait_for(lk, std::chrono::seconds(1), [&]() { return stop_ || !pending_.empty(); });
@@ -2939,9 +3025,10 @@ class MuseScheduler {
         active_sids.resize(static_cast<size_t>(eff_cap));
       }
 
+      int32_t step_b = 0;
+      int32_t step_toks_per_slot = 0;
       std::string gerr;
       if (active_sids.size() == 1u) {
-        const auto t_step0 = std::chrono::steady_clock::now();
         const int32_t sid = active_sids[0];
         auto job_ptr = slots_[static_cast<size_t>(sid)].job;
         auto& job = *job_ptr;
@@ -3157,20 +3244,21 @@ class MuseScheduler {
             } else if (job.need_sample) {
               next_tok = sample_logits_span(all_logits, job.req.sampling, job.rng);
             }
-            (void)accept_generated_token(sid, next_tok);
+            if (!cancel_slot_job_if_requested(sid)) {
+              (void)accept_generated_token(sid, next_tok);
+            }
           }
         }
-        if (!job_ptr->failed) {
-          const double step_ms = std::chrono::duration<double, std::milli>(
-              std::chrono::steady_clock::now() - t_step0).count();
-          const int32_t delta_gen = std::max(1, job_ptr->n_gen - prev_gen);
-          record_decode_step_tps(1, delta_gen, step_ms, total_demand);
+        (void)cancel_slot_job_if_requested(sid);
+        if (!job_ptr->failed && !job_ptr->is_cancelled()) {
+          step_b = 1;
+          step_toks_per_slot = std::max(1, job_ptr->n_gen - prev_gen);
         }
       } else {
-        const auto t_step0 = std::chrono::steady_clock::now();
-        batch_toks.resize(active_sids.size());
+        const size_t B = active_sids.size();
+        batch_toks.resize(B);
         bool any_logits = false;
-        for (size_t b = 0; b < active_sids.size(); ++b) {
+        for (size_t b = 0; b < B; ++b) {
           auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
           job.carry_state.clear();
           job.verify_carry.clear();
@@ -3189,9 +3277,11 @@ class MuseScheduler {
           const int status = is_oom_error(gerr) ? 507 : 503;
           for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
         } else {
-          for (size_t b = 0; b < active_sids.size(); ++b) {
+          std::vector<int32_t> next_toks(B, 0);
+          auto sample_slot = [&](size_t b) {
             const int32_t sid = active_sids[b];
             auto& job = *slots_[static_cast<size_t>(sid)].job;
+            if (job.is_cancelled()) return;
             int32_t next_tok = out_argmax[b];
             if (job.constraint.active()) {
               const std::span<float> row(
@@ -3202,11 +3292,20 @@ class MuseScheduler {
                   all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
               next_tok = sample_logits_span(row, job.req.sampling, job.rng);
             }
-            (void)accept_generated_token(sid, next_tok);
+            next_toks[b] = next_tok;
+          };
+          if (any_logits && B >= 4u) {
+            sampler_pool_.parallel_for(B, sample_slot);
+          } else {
+            for (size_t b = 0; b < B; ++b) sample_slot(b);
           }
-          const double step_ms = std::chrono::duration<double, std::milli>(
-              std::chrono::steady_clock::now() - t_step0).count();
-          record_decode_step_tps(static_cast<int32_t>(active_sids.size()), 1, step_ms, total_demand);
+          for (size_t b = 0; b < B; ++b) {
+            const int32_t sid = active_sids[b];
+            if (cancel_slot_job_if_requested(sid)) continue;
+            (void)accept_generated_token(sid, next_toks[b]);
+          }
+          step_b = static_cast<int32_t>(B);
+          step_toks_per_slot = 1;
         }
       }
 
@@ -3215,7 +3314,13 @@ class MuseScheduler {
         std::lock_guard<std::mutex> lk(q_mu_);
         qd = pending_.size();
       }
-      refresh_snapshots(qd);
+      maybe_refresh_snapshots(qd, /*force=*/false);
+      if (step_b >= 1 && step_toks_per_slot > 0) {
+        const double iter_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_iter0).count();
+        const double step_ms = std::max(0.001, iter_ms - admit_ms);
+        record_decode_step_tps(step_b, step_toks_per_slot, step_ms, total_demand);
+      }
     }
 
     // Drain any remaining queued or active jobs cleanly on shutdown.
@@ -3256,8 +3361,115 @@ class MuseScheduler {
   int32_t gov_steps_at_b_{0};
   int32_t probe_cooldown_{0};
   double gov_ewma_ms_{0.0};
+  class BatchSamplerPool {
+   public:
+    BatchSamplerPool() = default;
+    ~BatchSamplerPool() { shutdown(); }
+
+    void shutdown() {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+        ++gen_;
+      }
+      cv_work_.notify_all();
+      for (auto& t : threads_) {
+        if (t.joinable()) t.join();
+      }
+      threads_.clear();
+    }
+
+    template <typename Fn>
+    void parallel_for(size_t count, Fn&& fn) {
+      if (count == 0) return;
+      const size_t hw = std::max<size_t>(1u, std::thread::hardware_concurrency());
+      const size_t want_workers = std::min(count, hw);
+      if (want_workers <= 1u) {
+        for (size_t i = 0; i < count; ++i) fn(i);
+        return;
+      }
+
+      const size_t need_threads = want_workers - 1u;
+      ensure_threads(need_threads);
+
+      std::atomic<size_t> cursor{0};
+      std::function<void(size_t)> task([&](size_t idx) { fn(idx); });
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        cursor_ = &cursor;
+        total_ = count;
+        task_ = &task;
+        dispatch_limit_ = need_threads;
+        active_workers_ = need_threads;
+        ++gen_;
+      }
+      cv_work_.notify_all();
+
+      while (true) {
+        const size_t idx = cursor.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count) break;
+        fn(idx);
+      }
+
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_done_.wait(lk, [&]() { return active_workers_ == 0; });
+      task_ = nullptr;
+      cursor_ = nullptr;
+    }
+
+   private:
+    void ensure_threads(size_t need_threads) {
+      while (threads_.size() < need_threads) {
+        const size_t tid = threads_.size();
+        threads_.emplace_back([this, tid]() {
+          uint64_t seen_gen = 0;
+          while (true) {
+            std::atomic<size_t>* cursor = nullptr;
+            std::function<void(size_t)>* task = nullptr;
+            size_t total = 0;
+            {
+              std::unique_lock<std::mutex> lk(mu_);
+              cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+              if (stop_) return;
+              seen_gen = gen_;
+              if (tid >= dispatch_limit_) continue;
+              cursor = cursor_;
+              task = task_;
+              total = total_;
+            }
+            while (true) {
+              const size_t idx = cursor->fetch_add(1, std::memory_order_relaxed);
+              if (idx >= total) break;
+              (*task)(idx);
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (--active_workers_ == 0) {
+              cv_done_.notify_one();
+            }
+          }
+        });
+      }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> threads_;
+    std::atomic<size_t>* cursor_{nullptr};
+    std::function<void(size_t)>* task_{nullptr};
+    size_t total_{0};
+    size_t dispatch_limit_{0};
+    size_t active_workers_{0};
+    uint64_t gen_{0};
+    bool stop_{false};
+  };
+
   std::atomic<int32_t> eff_max_active_decode_{1};
   std::atomic<double> last_slot_tps_{0.0};
+  std::atomic<bool> snap_dirty_{true};
+  size_t last_snap_queue_{0};
+  std::chrono::steady_clock::time_point last_snap_at_{};
+  BatchSamplerPool sampler_pool_;
 
   std::mutex q_mu_;
   std::condition_variable q_cv_;
@@ -3735,7 +3947,57 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream + non-stream)\n";
+  // Verify transport_cancelled disconnects abort both streaming SSE and non-streaming waits promptly.
+  {
+    std::atomic<bool> peer_gone{false};
+    std::atomic<bool> woken{false};
+    ParsedChatRequest sreq{};
+    sreq.stream = true;
+    auto stream_job = std::make_shared<MuseJob>(
+        "chatcmpl-cancel-stream", 101, std::vector<int32_t>{1, 2}, std::move(sreq), MuseToolConstraint{}, false);
+    stream_job->transport_cancelled = [&]() { return peer_gone.load(std::memory_order_acquire); };
+    MuseJobSseStream sse(stream_job, [&]() { woken.store(true, std::memory_order_release); });
+    std::thread dropper([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      peer_gone.store(true, std::memory_order_release);
+    });
+    std::string ev;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool got = sse.next(&ev);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    dropper.join();
+    if (got || !stream_job->cancelled.load(std::memory_order_acquire) ||
+        !stream_job->is_cancelled() || !woken.load(std::memory_order_acquire) || elapsed_ms > 2000) {
+      std::cerr << "[annul_muse] self-test failed: SSE transport_cancelled wait\n";
+      return 1;
+    }
+  }
+  {
+    std::atomic<bool> peer_gone{false};
+    std::atomic<bool> woken{false};
+    ParsedChatRequest nreq{};
+    nreq.stream = false;
+    auto nonstream_job = std::make_shared<MuseJob>(
+        "chatcmpl-cancel-wait", 102, std::vector<int32_t>{1, 2}, std::move(nreq), MuseToolConstraint{}, false);
+    nonstream_job->transport_cancelled = [&]() { return peer_gone.load(std::memory_order_acquire); };
+    std::thread dropper([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      peer_gone.store(true, std::memory_order_release);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = wait_for_muse_job(*nonstream_job, [&]() { woken.store(true, std::memory_order_release); });
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    dropper.join();
+    if (ok || !nonstream_job->cancelled.load(std::memory_order_acquire) ||
+        !nonstream_job->is_cancelled() || !woken.load(std::memory_order_acquire) || elapsed_ms > 2000) {
+      std::cerr << "[annul_muse] self-test failed: non-stream transport_cancelled wait\n";
+      return 1;
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns + stream/non-stream transport_cancelled)\n";
   return 0;
 }
 
@@ -4129,10 +4391,11 @@ int main(int argc, char** argv) {
              "\",\"object\":\"model\",\"owned_by\":\"annul\"}]}";
     });
 
-    edge.set_chat_handler([&](const std::string& json_body) -> kps::serve::ChatPathResult {
+    edge.set_chat_request_handler([&](kps::serve::HttpRequest&& http_req) -> kps::serve::ChatPathResult {
       kps::serve::ChatPathResult res{};
       ParsedChatRequest req{};
       try {
+        const std::string json_body(http_req.body_view());
         req = parse_openai_chat_request(json_body, opts);
       } catch (const std::exception& ex) {
         res.http_status = 400;
@@ -4175,17 +4438,21 @@ int main(int argc, char** argv) {
       const bool want_stream = req.stream;
       auto job = std::make_shared<MuseJob>(
           comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint), opts.ink_prompt_reuse);
+      job->transport_cancelled = std::move(http_req.transport_cancelled);
       sched.enqueue(job);
 
       if (want_stream) {
         res.http_status = 200;
-        res.stream = std::make_shared<MuseJobSseStream>(std::move(job));
+        res.stream = std::make_shared<MuseJobSseStream>(
+            std::move(job), [&sched]() { sched.notify(); });
         return res;
       }
 
-      {
-        std::unique_lock<std::mutex> lk(job->mu);
-        job->cv.wait(lk, [&]() { return job->finished; });
+      if (!wait_for_muse_job(*job, [&sched]() { sched.notify(); })) {
+        res.http_status = 499;
+        res.is_error = true;
+        res.body = "{\"error\":{\"message\":\"request cancelled\"}}";
+        return res;
       }
       if (job->failed) {
         res.http_status = job->http_status;
