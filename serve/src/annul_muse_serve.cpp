@@ -624,6 +624,7 @@ struct ParsedChatRequest {
   SamplingConfig sampling{};
   bool stream = false;
   bool include_usage = false;
+  bool parallel_tool_calls = true;
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
   std::vector<std::string> offered_tool_names;
@@ -672,6 +673,7 @@ class MuseToolConstraint {
     reset();
     special_ = special;
     mode_ = req.tool_choice;
+    parallel_tool_calls_ = req.parallel_tool_calls;
     if (!req.tool_constraint_active()) return true;
     if (!tok.loaded || !tok.encode_ready) {
       err = "tokenizer not ready for tool_choice constraint enforcement";
@@ -869,6 +871,8 @@ class MuseToolConstraint {
       mask_id(special_.eom_id);
       mask_id(special_.eot_id);
       mask_id(special_.eos_id);
+    } else if (current_tag_ >= 0 && body_tokens_ > 0 && !parallel_tool_calls_) {
+      mask_id(special_.eom_id);
     }
     const int32_t tid = sample_logits_span(logits, cfg, rng);
     if (tid == special_.eom_id) {
@@ -903,6 +907,7 @@ class MuseToolConstraint {
   void reset() {
     active_ = false;
     mode_ = ToolChoiceMode::Auto;
+    parallel_tool_calls_ = true;
     special_ = MuseSpecialTokens{};
     state_ = State::InHeader;
     after_eom_ = false;
@@ -952,6 +957,7 @@ class MuseToolConstraint {
 
   bool active_{false};
   ToolChoiceMode mode_{ToolChoiceMode::Auto};
+  bool parallel_tool_calls_{true};
   MuseSpecialTokens special_{};
   State state_{State::InHeader};
   bool after_eom_{false};
@@ -1047,6 +1053,9 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   };
   if (auto it = root.find("stream"); it != root.end() && it->second != "null") {
     req.stream = parse_json_bool(it->second, "stream");
+  }
+  if (auto it = root.find("parallel_tool_calls"); it != root.end() && it->second != "null") {
+    req.parallel_tool_calls = parse_json_bool(it->second, "parallel_tool_calls");
   }
   if (auto it = root.find("stream_options"); it != root.end() && it->second != "null") {
     auto so = kps::serve::native_json_wire::object(it->second);
@@ -1198,15 +1207,23 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
         }
       }
       if (auto tc_it = mobj.find("tool_calls"); tc_it != mobj.end() && tc_it->second != "null") {
-        for (auto tcv : kps::serve::native_json_wire::array(tc_it->second)) {
-          auto tco = kps::serve::native_json_wire::object(tcv);
-          if (auto fn_it = tco.find("function"); fn_it != tco.end()) {
-            auto fn = kps::serve::native_json_wire::object(fn_it->second);
-            const std::string nm = fn.count("name") ? kps::serve::native_json_wire::string(fn["name"]) : "tool";
-            const std::string args = (fn.count("arguments") && fn["arguments"] != "null")
-                                         ? kps::serve::native_json_wire::string(fn["arguments"]) : "{}";
-            conv << "<|start|>assistant to=" << nm << "<|message|>" << args << "<|eom|>";
-            emitted = true;
+        auto tc_arr = kps::serve::native_json_wire::array(tc_it->second);
+        if (!tc_arr.empty()) {
+          if (!content.empty()) {
+            conv << "<|start|>assistant to=commentary<|message|>" << content << "<|eom|>";
+            content.clear();
+          }
+          for (size_t ti = 0; ti < tc_arr.size(); ++ti) {
+            auto tco = kps::serve::native_json_wire::object(tc_arr[ti]);
+            if (auto fn_it = tco.find("function"); fn_it != tco.end()) {
+              auto fn = kps::serve::native_json_wire::object(fn_it->second);
+              const std::string nm = fn.count("name") ? kps::serve::native_json_wire::string(fn["name"]) : "tool";
+              const std::string args = (fn.count("arguments") && fn["arguments"] != "null")
+                                           ? kps::serve::native_json_wire::string(fn["arguments"]) : "{}";
+              const char* end_tok = (ti + 1 < tc_arr.size()) ? "<|eom|>" : "<|eot|>";
+              conv << "<|start|>assistant to=" << nm << "<|message|>" << args << end_tok;
+              emitted = true;
+            }
           }
         }
       }
@@ -1267,6 +1284,8 @@ struct MuseJob {
   MuseStreamChannelParser parser{};
   MuseToolConstraint constraint{};
   std::vector<uint64_t> gen_ids;
+  std::vector<std::pair<std::string, std::string>> seen_tool_calls;
+  size_t last_clean_gen_len = 0;
   std::string content_acc;
   int32_t cur_tok = 0;
   int32_t cached_toks = 0;
@@ -1432,7 +1451,7 @@ class MuseScheduler {
         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
         << ",\"honoured_params\":[\"temperature\",\"top_p\",\"min_p\",\"top_k\",\"seed\","
            "\"max_tokens\",\"max_completion_tokens\",\"stream\",\"stream_options\",\"stop\","
-           "\"reasoning_effort\",\"chat_template_kwargs\",\"tools\",\"tool_choice\"]}";
+           "\"reasoning_effort\",\"chat_template_kwargs\",\"tools\",\"tool_choice\",\"parallel_tool_calls\"]}";
     return oss.str();
   }
 
@@ -1595,34 +1614,61 @@ class MuseScheduler {
       return true;
     }
     ++job.n_gen;
-    if (job.req.stream) {
+    if (!job.req.stream) {
+      job.gen_ids.push_back(static_cast<uint64_t>(tid));
+    }
+    const bool need_parse = job.req.stream || !job.req.stop_seqs.empty() || !job.req.offered_tool_names.empty();
+    if (need_parse) {
       const std::vector<uint64_t> one_id = {static_cast<uint64_t>(tid)};
       const std::string piece = kps::keel::detokenize_ids(tok_, one_id);
       auto delta = job.parser.feed(piece);
+      if (!delta.tool_calls.empty()) {
+        std::vector<MuseParsedOutput::ToolCall> unique_calls;
+        unique_calls.reserve(delta.tool_calls.size());
+        bool dup_hit = false;
+        for (auto& tc : delta.tool_calls) {
+          const auto key = std::make_pair(tc.name, tc.arguments);
+          if (std::find(job.seen_tool_calls.begin(), job.seen_tool_calls.end(), key) != job.seen_tool_calls.end()) {
+            dup_hit = true;
+            break;
+          }
+          job.seen_tool_calls.push_back(key);
+          unique_calls.push_back(std::move(tc));
+        }
+        delta.tool_calls = std::move(unique_calls);
+        if (dup_hit) {
+          if (!job.req.stream && job.last_clean_gen_len > 0 && job.last_clean_gen_len <= job.gen_ids.size()) {
+            job.gen_ids.resize(job.last_clean_gen_len);
+          }
+          if (job.req.stream && !delta.tool_calls.empty()) {
+            std::vector<std::string> events;
+            push_sse_delta(job, delta, events);
+            if (!events.empty()) {
+              std::lock_guard<std::mutex> lk(job.mu);
+              for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
+              job.cv.notify_one();
+            }
+          }
+          finish_slot_job(sid, "stop");
+          return true;
+        }
+        if (!job.req.stream) {
+          job.last_clean_gen_len = job.gen_ids.size();
+        }
+      }
       if (!job.req.stop_seqs.empty() && !delta.content.empty()) {
         job.content_acc += delta.content;
         if (check_stop_hit(job.content_acc, job.req.stop_seqs)) {
           job.hit_stop_str = true;
         }
       }
-      std::vector<std::string> events;
-      push_sse_delta(job, delta, events);
-      if (!events.empty()) {
-        std::lock_guard<std::mutex> lk(job.mu);
-        for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
-        job.cv.notify_one();
-      }
-    } else {
-      job.gen_ids.push_back(static_cast<uint64_t>(tid));
-      if (!job.req.stop_seqs.empty()) {
-        const std::vector<uint64_t> one_id = {static_cast<uint64_t>(tid)};
-        const std::string piece = kps::keel::detokenize_ids(tok_, one_id);
-        auto delta = job.parser.feed(piece);
-        if (!delta.content.empty()) {
-          job.content_acc += delta.content;
-          if (check_stop_hit(job.content_acc, job.req.stop_seqs)) {
-            job.hit_stop_str = true;
-          }
+      if (job.req.stream) {
+        std::vector<std::string> events;
+        push_sse_delta(job, delta, events);
+        if (!events.empty()) {
+          std::lock_guard<std::mutex> lk(job.mu);
+          for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
+          job.cv.notify_one();
         }
       }
     }
