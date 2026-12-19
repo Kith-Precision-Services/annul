@@ -292,6 +292,8 @@ if(ANNUL_BUILD_NEMOCHONK_SERVE
       PCRE2::8BIT)
   if(ANNUL_BACKEND_CATALYST_AQL)
     target_compile_definitions(annul_nemochonk_serve PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_nemochonk_serve PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
   annul_apply_common_flags(annul_nemochonk_serve)
 endif()
@@ -406,6 +408,9 @@ if(ANNUL_BUILD_TESTS)
   # NemoChonk (Mistral 5 Nano / Flash) clean-room hybrid GDP + DSA + MXFP4 MoE + MTP test
   annul_add_vellum_test(annul_nemochonk_engine_test
     "keel/tests/nemochonk_engine_test.cpp")
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_engine_test)
+    target_compile_definitions(annul_nemochonk_engine_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
   if(TARGET annul_serve_vellum_http)
     annul_add_vellum_test(annul_hearth_server_test
       "serve/tests/hearth_server_test.cpp"

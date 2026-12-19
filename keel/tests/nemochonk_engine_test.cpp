@@ -302,6 +302,146 @@ std::vector<uint8_t> build_synthetic_nemochonk_gguf() {
   return w.out;
 }
 
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+std::vector<uint8_t> build_sparse_dsa_nemochonk_gguf() {
+  constexpr uint32_t D = 128;
+  constexpr uint32_t S = 3;
+  constexpr uint32_t V = 64;
+  constexpr uint32_t NH = 4;
+  constexpr uint32_t HD = 256;
+  constexpr uint32_t IDX_H = 4;
+  constexpr uint32_t IDX_HD = 128;
+  constexpr uint32_t IDX_TOPK = 8;
+  constexpr uint32_t GDP_H = 2;
+  constexpr uint32_t GDP_DK = 128;
+  constexpr uint32_t GDP_DV = 64;
+  constexpr uint32_t GDP_HH = 3;
+  constexpr uint32_t DENSE_H = 128;
+  constexpr uint32_t N_EXP = 8;
+  constexpr uint32_t TOP_K = 2;
+  constexpr uint32_t LAT = 128;
+  constexpr uint32_t EXP_H = 128;
+
+  std::mt19937 rng(20261219u);
+  std::vector<TensorBlob> ts;
+  ts.push_back(make_q8_0_tensor("token_embd.weight", D, V, rng, 0.25f));
+  ts.push_back(make_f32_const("hc_head_read.weight", {S}, {0.35f, 0.35f, 0.30f}));
+  ts.push_back(make_f32_const("output_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+  ts.push_back(make_q8_0_tensor("output.weight", D, V, rng, 0.2f));
+
+  auto add_hc = [&](const std::string& p, const std::string& kind) {
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_read.weight", {S}, {0.4f, 0.3f, 0.3f}));
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_write.weight", {S}, {0.5f, 0.4f, 0.3f}));
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_mix.weight", {S, S},
+                                {0.98f, 0.0f, 0.0f, 0.0f, 0.97f, 0.0f, 0.0f, 0.0f, 0.99f}));
+  };
+
+  // blk.0: GDP + Dense FFN
+  {
+    const std::string p = "blk.0.";
+    add_hc(p, "attn");
+    add_hc(p, "ffn");
+    ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    const uint32_t qd = GDP_H * GDP_DK;
+    const uint32_t kd = GDP_HH * GDP_H * GDP_DK;
+    const uint32_t vd = GDP_HH * GDP_H * GDP_DV;
+    ts.push_back(make_q8_0_tensor(p + "attn_q.weight", D, qd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_k.weight", D, kd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, vd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ssm_out.weight", GDP_H * GDP_DV, D, rng, 0.15f));
+    ts.push_back(make_f32_tensor(p + "ssm_conv1d.weight", {4, qd + kd + vd}, rng, 0.2f));
+    ts.push_back(make_f32_const(p + "ssm_a", {GDP_H}, {-0.5f, -0.8f}));
+    ts.push_back(make_f32_const(p + "ssm_dt.bias", {GDP_H}, {0.1f, -0.1f}));
+    ts.push_back(make_f32_tensor(p + "ssm_alpha.weight", {D, GDP_H}, rng, 0.1f));
+    ts.push_back(make_f32_tensor(p + "ssm_beta.weight", {D, GDP_HH * GDP_H}, rng, 0.1f));
+    ts.push_back(make_q8_0_tensor(p + "attn_gate.weight", D, GDP_H * GDP_DV, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "ssm_norm.weight", {GDP_H * GDP_DV},
+                                std::vector<float>(GDP_H * GDP_DV, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "ffn_up.weight", D, DENSE_H, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_down.weight", DENSE_H, D, rng, 0.15f));
+  }
+
+  // blk.1: DSA Sparse MQA + 4-head Lightning Indexer + Latent MXFP4 MoE
+  {
+    const std::string p = "blk.1.";
+    add_hc(p, "attn");
+    add_hc(p, "ffn");
+    ts.push_back(make_f32_const(p + "hc_moe_read.weight", {S}, {0.3f, 0.4f, 0.3f}));
+    ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_pre_exp_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "attn_q.weight", D, NH * HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_k.weight", D, HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_output.weight", NH * HD, D, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "indexer.q_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "indexer.q_norm.bias", {D}, std::vector<float>(D, 0.0f)));
+    ts.push_back(make_q8_0_tensor(p + "indexer.attn_q_b.weight", D, IDX_H * IDX_HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "indexer.attn_k.weight", D, IDX_HD, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "indexer.k_norm.weight", {IDX_HD}, std::vector<float>(IDX_HD, 1.0f)));
+    ts.push_back(make_f32_const(p + "indexer.k_norm.bias", {IDX_HD}, std::vector<float>(IDX_HD, 0.0f)));
+    ts.push_back(make_f32_tensor(p + "indexer.proj.weight", {D, IDX_H}, rng, 0.15f));
+    ts.push_back(make_f32_tensor(p + "ffn_gate_inp.weight", {D, N_EXP}, rng, 0.2f));
+    ts.push_back(make_f32_tensor(p + "ffn_exp_probs_b.bias", {N_EXP}, rng, 0.05f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_down.weight", D, LAT, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "ffn_routed_norm.weight", {LAT}, std::vector<float>(LAT, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_up.weight", LAT, D, rng, 0.15f));
+    ts.push_back(make_mxfp4_exps(p + "ffn_up_exps.weight", LAT, EXP_H, N_EXP, rng));
+    ts.push_back(make_mxfp4_exps(p + "ffn_down_exps.weight", EXP_H, LAT, N_EXP, rng));
+    ts.push_back(make_q8_0_tensor(p + "ffn_up_shexp.weight", D, EXP_H, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_down_shexp.weight", EXP_H, D, rng, 0.15f));
+  }
+
+  GgufWriter w;
+  w.out.insert(w.out.end(), {'G', 'G', 'U', 'F'});
+  w.u32(3);
+  w.u64(ts.size());
+  w.u64(25);
+  w.kv_str("general.architecture", "nemochonk");
+  w.kv_str("nemochonk.router_bias_space", "score");
+  w.kv_u32("nemochonk.embedding_length", D);
+  w.kv_u32("nemochonk.block_count", 2);
+  w.kv_u32("nemochonk.nextn_predict_layers", 0);
+  w.kv_u32("nemochonk.attention.head_count", NH);
+  w.kv_u32("nemochonk.attention.head_count_kv", 1);
+  w.kv_u32("nemochonk.attention.key_length", HD);
+  w.kv_u32("nemochonk.context_length", 128);
+  w.kv_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+  w.kv_u32("nemochonk.hyper_connection_count", S);
+  w.kv_u32("nemochonk.ssm.group_count", GDP_H);
+  w.kv_u32("nemochonk.ssm.state_size", GDP_DK);
+  w.kv_u32("nemochonk.ssm.time_step_rank", GDP_H);
+  w.kv_u32("nemochonk.ssm.inner_size", GDP_H * GDP_DV);
+  w.kv_u32("nemochonk.ssm.conv_kernel", 4);
+  w.kv_u32("nemochonk.indexer.head_count", IDX_H);
+  w.kv_u32("nemochonk.indexer.key_length", IDX_HD);
+  w.kv_u32("nemochonk.indexer.top_k", IDX_TOPK);
+  w.kv_u32("nemochonk.expert_count", N_EXP);
+  w.kv_u32("nemochonk.expert_used_count", TOP_K);
+  w.kv_u32("nemochonk.expert_shared_count", 1);
+  w.kv_u32("nemochonk.moe_latent_size", LAT);
+  w.kv_f32("nemochonk.expert_weights_scale", 3.16f);
+  w.kv_f32("nemochonk.ffn_activation_clamp", 16.0f);
+
+  uint64_t rel = 0;
+  for (const auto& t : ts) {
+    w.str(t.name);
+    w.u32(static_cast<uint32_t>(t.ne.size()));
+    for (uint64_t d : t.ne) w.u64(d);
+    w.u32(t.raw_type);
+    w.u64(rel);
+    rel += ((t.bytes.size() + 31u) / 32u) * 32u;
+  }
+  w.align32();
+  for (const auto& t : ts) {
+    w.out.insert(w.out.end(), t.bytes.begin(), t.bytes.end());
+    w.align32();
+  }
+  return w.out;
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -346,7 +486,8 @@ int main() {
     return 1;
   }
   assert(engine.has_mtp());
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_enabled());
   assert(engine.elastic_kv_reserved_bytes() > 0);
   assert(engine.elastic_kv_resident_bytes() == 0);
@@ -360,12 +501,14 @@ int main() {
     std::fprintf(stderr, "prefill failed: %s\n", err.c_str());
     return 1;
   }
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_resident_bytes() > 0);
 #endif
 
   engine.reset_state();
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_resident_bytes() == 0);
 #endif
   std::vector<int32_t> am;
@@ -421,7 +564,8 @@ int main() {
   std::printf("\n");
   assert(seq_plain == seq_mtp3);
   std::printf("[PASS] Built-in MTP (depth=3) greedy parity 12/12 tokens identical to plain decode!\n");
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_resident_bytes() > 0);
   engine.reset_state();
   assert(engine.elastic_kv_resident_bytes() == 0);
@@ -482,7 +626,8 @@ int main() {
       }
     }
     for (int32_t s = 0; s < 4; ++s) assert(multi_out[s] == seq_ref[s]);
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     assert(engine.total_kv_resident_bytes() > 0);
     assert(engine.total_gdp_resident_bytes() > 0);
     for (int32_t s = 0; s < 4; ++s) engine.reset_slot(s);
@@ -534,5 +679,117 @@ int main() {
     assert(engine.slot_checkpoint_bytes(0) == 0);
     std::printf("[PASS] Partial-prefix GDP checkpoint restore exact parity & 0-byte reclaim!\n");
   }
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  // 6. Sparse DSA 4-head Lightning Indexer + GPU 3-pass radix top-K + mixed dense/sparse multi-slot
+  {
+    const auto sp_gguf = build_sparse_dsa_nemochonk_gguf();
+    std::vector<std::span<const uint8_t>> sp_shards = {
+        std::span<const uint8_t>(sp_gguf.data(), sp_gguf.size())};
+    NemoChonkAqlEngine sp_eng;
+    NemoChonkInitOptions sp_opts{};
+    sp_opts.max_ctx = 64;
+    sp_opts.max_batch = 32;
+    sp_opts.max_slots = 4;
+    sp_opts.elastic_kv = true;
+    assert(sp_eng.init(sp_opts, err));
+    assert(sp_eng.load_model_from_memory(sp_shards, err));
+    assert(sp_eng.total_kv_resident_bytes() == 0);
+
+    // Mixed dense (len=4 <= topk=8) and sparse (len=14, 22, 34 > topk=8, crossing multiple 16-tok chunks!)
+    const std::vector<std::vector<int32_t>> sp_prompts = {
+        {3, 11, 7, 29},
+        {5, 42, 19, 8, 61, 22, 1, 37, 50, 12, 9, 44, 18, 2},
+        {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22},
+        {60, 58, 54, 43, 12, 9, 44, 18, 2, 55, 4, 17, 33, 6, 21, 13, 7, 29, 14, 5, 42, 19,
+         8, 61, 22, 1, 37, 50, 12, 9, 44, 18, 2, 55},
+    };
+    std::vector<std::vector<int32_t>> seq_ref(4);
+    for (int32_t s = 0; s < 4; ++s) {
+      sp_eng.reset_slot(0);
+      sp_eng.select_slot(0);
+      int32_t cur = 0;
+      if (!sp_eng.prefill(sp_prompts[s], cur, nullptr, false, err)) {
+        std::fprintf(stderr, "sparse ref prefill failed: %s\n", err.c_str());
+        return 1;
+      }
+      seq_ref[s].push_back(cur);
+      for (int32_t step = 0; step < 6; ++step) {
+        std::vector<int32_t> am1;
+        const int32_t one[1] = {cur};
+        if (!sp_eng.forward_trunk(one, 1, am1, nullptr, err)) {
+          std::fprintf(stderr, "sparse ref step failed: %s\n", err.c_str());
+          return 1;
+        }
+        cur = am1[0];
+        seq_ref[s].push_back(cur);
+      }
+    }
+    std::vector<int32_t> sids = {0, 1, 2, 3};
+    std::vector<int32_t> toks(4);
+    std::vector<std::vector<int32_t>> multi_out(4);
+    for (int32_t s = 0; s < 4; ++s) {
+      sp_eng.reset_slot(s);
+      sp_eng.select_slot(s);
+      if (!sp_eng.prefill(sp_prompts[s], toks[s], nullptr, false, err)) {
+        std::fprintf(stderr, "sparse multi prefill failed: %s\n", err.c_str());
+        return 1;
+      }
+      multi_out[s].push_back(toks[s]);
+    }
+    assert(sp_eng.idx_scores_bytes() > 0);
+    for (int32_t step = 0; step < 6; ++step) {
+      std::vector<int32_t> am_b;
+      if (!sp_eng.forward_decode_slots(sids, toks, am_b, nullptr, err)) {
+        std::fprintf(stderr, "sparse forward_decode_slots failed: %s\n", err.c_str());
+        return 1;
+      }
+      for (int32_t s = 0; s < 4; ++s) {
+        toks[s] = am_b[s];
+        multi_out[s].push_back(toks[s]);
+      }
+    }
+    for (int32_t s = 0; s < 4; ++s) assert(multi_out[s] == seq_ref[s]);
+    for (int32_t s = 0; s < 4; ++s) sp_eng.reset_slot(s);
+    assert(sp_eng.total_kv_resident_bytes() == 0);
+    assert(sp_eng.total_gdp_resident_bytes() == 0);
+    assert(sp_eng.idx_scores_bytes() == 0);
+    std::printf("[PASS] Sparse DSA Lightning Indexer + GPU 3-pass radix top-K + mixed dense/sparse multi-slot exact parity & 0-byte reclaim!\n");
+  }
+
+  // 7. 8 x 1M elastic capacity test (0 MiB idle -> 1 chunk active on slot 0 -> 0 MiB on reset)
+  {
+    NemoChonkAqlEngine el_eng;
+    NemoChonkInitOptions el_opts{};
+    el_opts.max_ctx = 1048576;
+    el_opts.max_batch = 16;
+    el_opts.max_slots = 8;
+    el_opts.elastic_kv = true;
+    assert(el_eng.init(el_opts, err));
+    assert(el_eng.load_model_from_memory(shards, err));
+    const double resv_mib = el_eng.total_kv_reserved_bytes() / (1024.0 * 1024.0);
+    assert(el_eng.total_kv_reserved_bytes() > 0);
+    assert(el_eng.total_kv_resident_bytes() == 0);
+    assert(el_eng.total_gdp_resident_bytes() == 0);
+
+    el_eng.select_slot(0);
+    const int32_t one[1] = {7};
+    int32_t nxt = 0;
+    assert(el_eng.prefill(one, nxt, nullptr, false, err));
+    const double slot0_kv_mib = el_eng.slot_kv_resident_bytes(0) / (1024.0 * 1024.0);
+    const double slot0_gdp_mib = el_eng.slot_gdp_resident_bytes(0) / (1024.0 * 1024.0);
+    assert(el_eng.slot_kv_resident_bytes(0) > 0);
+    assert(el_eng.slot_gdp_resident_bytes(0) > 0);
+    for (int32_t s = 1; s < 8; ++s) {
+      assert(el_eng.slot_kv_resident_bytes(s) == 0);
+      assert(el_eng.slot_gdp_resident_bytes(s) == 0);
+    }
+    el_eng.reset_slot(0);
+    assert(el_eng.total_kv_resident_bytes() == 0);
+    assert(el_eng.total_gdp_resident_bytes() == 0);
+    std::printf("[PASS] 8x1M Metal elastic KV verified (reserved=%.1f MiB, idle=0.0 MiB, 1-tok slot0 kv=%.1f MiB gdp=%.2f MiB, reset=0.0 MiB)!\n",
+                resv_mib, slot0_kv_mib, slot0_gdp_mib);
+  }
+#endif
   return 0;
 }

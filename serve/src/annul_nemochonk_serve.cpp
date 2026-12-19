@@ -34,6 +34,9 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 namespace {
 
@@ -278,6 +281,22 @@ size_t host_mem_available_bytes() {
   while (ifs >> key >> val_kib >> unit) {
     if (key == "MemAvailable:") return val_kib * 1024u;
   }
+#elif defined(__APPLE__)
+  mach_port_t host = mach_host_self();
+  vm_size_t page_size = 0;
+  if (host_page_size(host, &page_size) == KERN_SUCCESS) {
+    vm_statistics64_data_t vm_stat{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS) {
+      const uint64_t avail_pages =
+          static_cast<uint64_t>(vm_stat.free_count) +
+          static_cast<uint64_t>(vm_stat.inactive_count) +
+          static_cast<uint64_t>(vm_stat.speculative_count) +
+          static_cast<uint64_t>(vm_stat.purgeable_count);
+      return static_cast<size_t>(avail_pages * static_cast<uint64_t>(page_size));
+    }
+  }
 #endif
   return std::numeric_limits<size_t>::max();
 }
@@ -286,7 +305,8 @@ bool is_oom_error(std::string_view err) {
   auto has = [&](std::string_view s) { return err.find(s) != std::string_view::npos; };
   return has("ENOMEM") || has("Out of memory") || has("out of memory") ||
          has("Cannot allocate") || has("alloc") || has("backing") ||
-         has("ENOSPC") || has("KFD") || has("mmap");
+         has("ENOSPC") || has("KFD") || has("mmap") ||
+         has("newBufferWithLength") || has("returned nil") || has("maxBufferLength");
 }
 
 struct SamplingParams {
@@ -1036,7 +1056,7 @@ class NanoScheduler {
     std::lock_guard<std::mutex> lk(stats_mu_);
     std::ostringstream oss;
     oss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
-        << "\",\"backend\":\"catalyst-aql\""
+        << "\",\"backend\":\"" << engine_.backend_name() << "\""
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_depth\":" << (engine_.has_mtp() ? opts_.mtp_depth : 0)
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false")
