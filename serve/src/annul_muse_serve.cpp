@@ -9,9 +9,11 @@
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/tool_name_trie.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -220,28 +222,32 @@ int32_t sample_logits_span(
     std::mt19937_64& rng) {
   const int32_t V = static_cast<int32_t>(logits.size());
   if (V <= 0) return 0;
-  if (cfg.temperature <= 1e-6) {
-    int32_t best = 0;
-    for (int32_t i = 1; i < V; ++i) {
-      if (logits[static_cast<size_t>(i)] > logits[static_cast<size_t>(best)]) best = i;
+  int32_t best = -1;
+  float max_l = -std::numeric_limits<float>::infinity();
+  for (int32_t i = 0; i < V; ++i) {
+    const float v = logits[static_cast<size_t>(i)];
+    if (std::isfinite(v) && (best < 0 || v > max_l)) {
+      max_l = v;
+      best = i;
     }
-    return best;
   }
-  float max_l = -1e30f;
-  for (float v : logits) max_l = std::max(max_l, v);
+  if (best < 0) return 0;
+  if (cfg.temperature <= 1e-6) return best;
   const float inv_t = static_cast<float>(1.0 / cfg.temperature);
   std::vector<std::pair<float, int32_t>> probs;
   probs.reserve(256);
   double sum = 0.0;
   for (int32_t i = 0; i < V; ++i) {
-    const float z = (logits[static_cast<size_t>(i)] - max_l) * inv_t;
+    const float v = logits[static_cast<size_t>(i)];
+    if (!std::isfinite(v)) continue;
+    const float z = (v - max_l) * inv_t;
     if (z > -20.0f) {
       const float p = std::exp(z);
       probs.emplace_back(p, i);
       sum += p;
     }
   }
-  if (probs.empty() || sum <= 0.0) return 0;
+  if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
   std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) {
     return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
   });
@@ -297,13 +303,115 @@ struct MuseParsedOutput {
   std::vector<ToolCall> tool_calls;
 };
 
-// Convert Muse Glimmer's native <atem:function_calls> XML (or raw JSON/freeform text) into valid OpenAI JSON ToolCall list.
+// Extract attribute value for `name="..."` (quoted) or `name=...` (unquoted, delimited by ws/>/") inside [pos, limit).
+std::string parse_xml_name_attr(std::string_view body, size_t pos, size_t limit) {
+  size_t search = pos;
+  size_t np = std::string_view::npos;
+  while (search < limit) {
+    const size_t hit = body.find("name=", search);
+    if (hit == std::string_view::npos || hit >= limit) break;
+    if (hit == pos ||
+        body[hit - 1] == ' ' || body[hit - 1] == '\t' || body[hit - 1] == '\n' ||
+        body[hit - 1] == '\r' || body[hit - 1] == '<') {
+      np = hit;
+      break;
+    }
+    search = hit + 5;
+  }
+  if (np == std::string_view::npos) return {};
+  size_t vs = np + 5;
+  if (vs >= limit) return {};
+  if (body[vs] == '"') {
+    ++vs;
+    const size_t nq = body.find('"', vs);
+    if (nq != std::string_view::npos && nq < limit) return std::string(body.substr(vs, nq - vs));
+    return {};
+  }
+  size_t ve = vs;
+  while (ve < limit && body[ve] != ' ' && body[ve] != '\t' && body[ve] != '\r' &&
+         body[ve] != '\n' && body[ve] != '>' && body[ve] != '"' && body[ve] != '/') {
+    ++ve;
+  }
+  return (ve > vs) ? std::string(body.substr(vs, ve - vs)) : std::string{};
+}
+
+// Parse <atem:parameter name=...>...</atem:parameter> entries inside [from, block_end).
+std::string parse_atem_params_json(std::string_view body, size_t from, size_t block_end) {
+  std::ostringstream args;
+  args << "{";
+  bool first_p = true;
+  size_t pp = body.find("<atem:parameter", from);
+  while (pp != std::string_view::npos && pp < block_end) {
+    const size_t p_gt = body.find('>', pp);
+    if (p_gt == std::string_view::npos || p_gt >= block_end) break;
+    const std::string pname = parse_xml_name_attr(body, pp, p_gt);
+    const size_t p_close = body.find("</atem:parameter>", p_gt);
+    if (p_close == std::string_view::npos || p_close > block_end) break;
+    const std::string pval(body.substr(p_gt + 1, p_close - (p_gt + 1)));
+    if (!pname.empty()) {
+      if (!first_p) args << ",";
+      first_p = false;
+      args << "\"" << json_escape(pname) << "\":";
+      // Preserve JSON primitives/objects/arrays verbatim; quote plain strings.
+      const bool is_json_lit =
+          !pval.empty() &&
+          (pval.front() == '{' || pval.front() == '[' || pval == "true" || pval == "false" || pval == "null");
+      if (is_json_lit) args << pval;
+      else args << "\"" << json_escape(pval) << "\"";
+    }
+    pp = body.find("<atem:parameter", p_close + 17);
+  }
+  args << "}";
+  return args.str();
+}
+
+size_t find_invoke_open(std::string_view body, size_t from) {
+  size_t best = std::string_view::npos;
+  const size_t ai = body.find("<atem:invoke", from);
+  if (ai != std::string_view::npos) best = ai;
+  size_t search = from;
+  while (search < body.size()) {
+    const size_t fi = body.find("<function", search);
+    if (fi == std::string_view::npos || fi >= best) break;
+    const size_t after = fi + 9;
+    if (after < body.size() &&
+        (body[after] == ' ' || body[after] == '\t' || body[after] == '\n' ||
+         body[after] == '\r' || body[after] == '>')) {
+      best = fi;
+      break;
+    }
+    search = after;
+  }
+  return best;
+}
+
+size_t find_invoke_close(std::string_view body, size_t from, size_t* out_len) {
+  const size_t c1 = body.find("</atem:invoke>", from);
+  const size_t c2 = body.find("</function>", from);
+  if (c1 == std::string_view::npos && c2 == std::string_view::npos) {
+    *out_len = 0;
+    return std::string_view::npos;
+  }
+  if (c1 <= c2) {
+    *out_len = 14;
+    return c1;
+  }
+  *out_len = 11;
+  return c2;
+}
+
+// Convert Muse Glimmer's native <atem:function_calls> XML (including <function name=...> or bare
+// <atem:parameter ...> blocks) or raw JSON/freeform text into valid OpenAI JSON ToolCall entries.
 void append_muse_tool_calls(
     const std::string& recipient,
     const std::string& body,
     std::vector<MuseParsedOutput::ToolCall>& dst) {
-  const size_t inv_first = body.find("<atem:invoke");
+  const size_t inv_first = find_invoke_open(body, 0);
   if (inv_first == std::string::npos) {
+    if (body.find("<atem:parameter") != std::string::npos) {
+      dst.push_back({recipient, parse_atem_params_json(body, 0, body.size())});
+      return;
+    }
     size_t first_non_ws = 0;
     while (first_non_ws < body.size() &&
            (body[first_non_ws] == ' ' || body[first_non_ws] == '\n' ||
@@ -322,70 +430,47 @@ void append_muse_tool_calls(
   while (pos != std::string::npos) {
     const size_t tag_end = body.find('>', pos);
     if (tag_end == std::string::npos) break;
-    std::string fn_name = recipient;
-    if (const size_t np = body.find("name=\"", pos); np != std::string::npos && np < tag_end) {
-      const size_t nq = body.find('"', np + 6);
-      if (nq != std::string::npos && nq < tag_end) fn_name = body.substr(np + 6, nq - (np + 6));
-    }
-    const size_t inv_close = body.find("</atem:invoke>", tag_end);
+    std::string fn_name = parse_xml_name_attr(body, pos, tag_end);
+    if (fn_name.empty()) fn_name = recipient;
+    size_t close_len = 0;
+    const size_t inv_close = find_invoke_close(body, tag_end, &close_len);
     const size_t block_end = (inv_close == std::string::npos) ? body.size() : inv_close;
-    std::ostringstream args;
-    args << "{";
-    bool first_p = true;
-    size_t pp = body.find("<atem:parameter", tag_end);
-    while (pp != std::string::npos && pp < block_end) {
-      const size_t p_gt = body.find('>', pp);
-      if (p_gt == std::string::npos || p_gt >= block_end) break;
-      std::string pname;
-      if (const size_t kp = body.find("name=\"", pp); kp != std::string::npos && kp < p_gt) {
-        const size_t kq = body.find('"', kp + 6);
-        if (kq != std::string::npos && kq < p_gt) pname = body.substr(kp + 6, kq - (kp + 6));
-      }
-      const size_t p_close = body.find("</atem:parameter>", p_gt);
-      if (p_close == std::string::npos || p_close > block_end) break;
-      const std::string pval = body.substr(p_gt + 1, p_close - (p_gt + 1));
-      if (!pname.empty()) {
-        if (!first_p) args << ",";
-        first_p = false;
-        args << "\"" << json_escape(pname) << "\":";
-        // Preserve JSON primitives/objects/arrays verbatim; quote plain strings.
-        const bool is_json_lit =
-            !pval.empty() &&
-            (pval.front() == '{' || pval.front() == '[' || pval == "true" || pval == "false" || pval == "null");
-        if (is_json_lit) args << pval;
-        else args << "\"" << json_escape(pval) << "\"";
-      }
-      pp = body.find("<atem:parameter", p_close + 17);
-    }
-    args << "}";
-    dst.push_back({fn_name, args.str()});
+    dst.push_back({fn_name, parse_atem_params_json(body, tag_end, block_end)});
     if (inv_close == std::string::npos) break;
-    pos = body.find("<atem:invoke", inv_close + 14);
+    pos = find_invoke_open(body, inv_close + close_len);
   }
 }
 
-MuseParsedOutput parse_muse_channels(const std::string& raw) {
+MuseParsedOutput parse_muse_channels(
+    const std::string& raw,
+    std::string_view initial_recipient = {}) {
   MuseParsedOutput out{};
   size_t pos = 0;
+  bool use_initial = !initial_recipient.empty();
   while (pos < raw.size()) {
-    while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\n' || raw[pos] == '\r')) ++pos;
-    if (raw.compare(pos, 9, "<|start|>") == 0) pos += 9;
-    if (raw.compare(pos, 9, "assistant") == 0) pos += 9;
-    while (pos < raw.size() && raw[pos] == ' ') ++pos;
-
     std::string recipient = "user";
-    if (raw.compare(pos, 3, "to=") == 0) {
-      pos += 3;
-      const size_t msg_tag = raw.find("<|message|>", pos);
-      if (msg_tag == std::string::npos) {
-        out.content += raw.substr(pos);
-        break;
+    if (use_initial) {
+      recipient = std::string(initial_recipient);
+      use_initial = false;
+    } else {
+      while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\n' || raw[pos] == '\r')) ++pos;
+      if (raw.compare(pos, 9, "<|start|>") == 0) pos += 9;
+      if (raw.compare(pos, 9, "assistant") == 0) pos += 9;
+      while (pos < raw.size() && raw[pos] == ' ') ++pos;
+
+      if (raw.compare(pos, 3, "to=") == 0) {
+        pos += 3;
+        const size_t msg_tag = raw.find("<|message|>", pos);
+        if (msg_tag == std::string::npos) {
+          out.content += raw.substr(pos);
+          break;
+        }
+        recipient = raw.substr(pos, msg_tag - pos);
+        pos = msg_tag + 11;
+      } else if (const size_t msg_tag = raw.find("<|message|>", pos);
+                 msg_tag != std::string::npos && msg_tag - pos < 64) {
+        pos = msg_tag + 11;
       }
-      recipient = raw.substr(pos, msg_tag - pos);
-      pos = msg_tag + 11;
-    } else if (const size_t msg_tag = raw.find("<|message|>", pos);
-               msg_tag != std::string::npos && msg_tag - pos < 64) {
-      pos = msg_tag + 11;
     }
 
     size_t end_eom = raw.find("<|eom|>", pos);
@@ -418,6 +503,12 @@ class MuseStreamChannelParser {
     std::string content;
     std::vector<MuseParsedOutput::ToolCall> tool_calls;
   };
+
+  void start_with_recipient(std::string recipient) {
+    recipient_ = std::move(recipient);
+    state_ = State::Body;
+    tool_acc_.clear();
+  }
 
   Delta feed(std::string_view chunk) {
     Delta out{};
@@ -524,6 +615,8 @@ class MuseStreamChannelParser {
   }
 };
 
+using kps::serve::ToolChoiceMode;
+
 struct ParsedChatRequest {
   std::string prompt_str;
   std::string effort;
@@ -531,7 +624,346 @@ struct ParsedChatRequest {
   SamplingConfig sampling{};
   bool stream = false;
   bool include_usage = false;
+  ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
+  std::string forced_tool_name;
+  std::vector<std::string> offered_tool_names;
   std::vector<std::string> stop_seqs;
+
+  bool tool_constraint_active() const noexcept {
+    return tool_choice != ToolChoiceMode::Auto || !offered_tool_names.empty();
+  }
+};
+
+struct MuseSpecialTokens {
+  int32_t start_id{-1};
+  int32_t message_id{-1};
+  int32_t eom_id{-1};
+  int32_t eot_id{-1};
+  int32_t eos_id{-1};
+
+  static int32_t find_id(const kps::keel::TokenizerTable& tok, std::string_view piece) {
+    if (!tok.loaded) return -1;
+    if (auto it = tok.piece_to_id.find(std::string(piece)); it != tok.piece_to_id.end()) {
+      return static_cast<int32_t>(it->second);
+    }
+    return -1;
+  }
+
+  static MuseSpecialTokens resolve(
+      const kps::keel::TokenizerTable& tok,
+      const kps::keel::MuseGlimmerArchConfig& arch) {
+    MuseSpecialTokens s{};
+    s.start_id = find_id(tok, "<|start|>");
+    s.message_id = find_id(tok, "<|message|>");
+    s.eom_id = find_id(tok, "<|eom|>");
+    s.eot_id = (arch.eot_token_id >= 0) ? arch.eot_token_id : find_id(tok, "<|eot|>");
+    s.eos_id = (arch.eos_token_id >= 0) ? arch.eos_token_id : find_id(tok, "<|end_of_text|>");
+    return s;
+  }
+};
+
+// Exact token-trie recipient and <atem:invoke name="..."> constraint for Muse Glimmer 1.5.
+class MuseToolConstraint {
+ public:
+  bool init(const kps::keel::TokenizerTable& tok,
+            const MuseSpecialTokens& special,
+            const ParsedChatRequest& req,
+            std::string& err) {
+    reset();
+    special_ = special;
+    mode_ = req.tool_choice;
+    if (!req.tool_constraint_active()) return true;
+    if (!tok.loaded || !tok.encode_ready) {
+      err = "tokenizer not ready for tool_choice constraint enforcement";
+      return false;
+    }
+    if (special_.start_id < 0 || special_.message_id < 0 || special_.eom_id < 0 || special_.eot_id < 0) {
+      err = "tokenizer missing <|start|>, <|message|>, <|eom|>, or <|eot|> required for tool_choice enforcement";
+      return false;
+    }
+    active_ = true;
+
+    auto add_recipient_forms = [&](kps::serve::ToolNameTrie& trie,
+                                   std::string_view recipient,
+                                   int32_t tag,
+                                   bool include_start_assistant) -> bool {
+      bool added = false;
+      auto add_form = [&](const std::string& text) {
+        auto u64 = kps::keel::tokenize(tok, text, /*add_special=*/false, /*parse_special=*/true);
+        if (u64.empty()) return;
+        std::vector<int32_t> seq;
+        seq.reserve(u64.size());
+        for (auto id : u64) seq.push_back(static_cast<int32_t>(id));
+        trie.add_sequence(seq, tag);
+        added = true;
+      };
+      const std::string r(recipient);
+      add_form(" to=" + r + "<|message|>");
+      add_form("to=" + r + "<|message|>");
+      if (include_start_assistant) {
+        add_form("<|start|>assistant to=" + r + "<|message|>");
+      }
+      return added;
+    };
+
+    auto is_builtin = [](std::string_view r) {
+      return r == "self" || r == "user" || r == "commentary";
+    };
+
+    atem_tries_.resize(req.offered_tool_names.size());
+    for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
+      const auto& name = req.offered_tool_names[i];
+      for (const std::string suffix : {
+               "=\"" + name + "\"",
+               "=" + name + ">",
+               "=" + name + " ",
+               "=" + name + "\n"}) {
+        auto at = kps::keel::tokenize(tok, suffix, /*add_special=*/false, /*parse_special=*/false);
+        std::vector<int32_t> aseq;
+        aseq.reserve(at.size());
+        for (auto id : at) aseq.push_back(static_cast<int32_t>(id));
+        atem_tries_[i].add_sequence(aseq, static_cast<int32_t>(i));
+      }
+    }
+
+    auto add_builtins = [&](kps::serve::ToolNameTrie& trie, bool include_start) {
+      add_recipient_forms(trie, "self", kTagSelf, include_start);
+      add_recipient_forms(trie, "user", kTagUser, include_start);
+      add_recipient_forms(trie, "commentary", kTagCommentary, include_start);
+    };
+
+    if (mode_ == ToolChoiceMode::None) {
+      add_builtins(init_trie_, false);
+      add_builtins(after_eom_trie_, true);
+      state_ = State::InHeader;
+      after_eom_ = false;
+      return true;
+    }
+
+    if (mode_ == ToolChoiceMode::Auto) {
+      add_builtins(init_trie_, false);
+      add_builtins(after_eom_trie_, true);
+      for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
+        const auto& name = req.offered_tool_names[i];
+        if (is_builtin(name)) continue;
+        if (!add_recipient_forms(init_trie_, name, static_cast<int32_t>(i), false) ||
+            !add_recipient_forms(after_eom_trie_, name, static_cast<int32_t>(i), true)) {
+          err = "failed to tokenize offered tool name: " + name;
+          return false;
+        }
+      }
+      state_ = State::InHeader;
+      after_eom_ = false;
+      return true;
+    }
+
+    if (mode_ == ToolChoiceMode::Required) {
+      add_recipient_forms(init_trie_, "self", kTagSelf, false);
+      for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
+        const auto& name = req.offered_tool_names[i];
+        if (is_builtin(name)) continue;
+        if (!add_recipient_forms(init_trie_, name, static_cast<int32_t>(i), false) ||
+            !add_recipient_forms(after_eom_trie_, name, static_cast<int32_t>(i), true)) {
+          err = "failed to tokenize required tool name: " + name;
+          return false;
+        }
+      }
+      if (after_eom_trie_.empty()) {
+        err = "tool_choice 'required' produced empty allowed tool trie";
+        return false;
+      }
+      state_ = State::InHeader;
+      after_eom_ = false;
+      return true;
+    }
+
+    // Named: prompt already appended ` to=<forced_tool_name><|message|>`.
+    int32_t forced_idx = -1;
+    for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
+      if (req.offered_tool_names[i] == req.forced_tool_name) {
+        forced_idx = static_cast<int32_t>(i);
+        break;
+      }
+    }
+    if (forced_idx < 0 ||
+        !add_recipient_forms(after_eom_trie_, req.forced_tool_name, forced_idx, true)) {
+      err = "failed to initialize named tool constraint for: " + req.forced_tool_name;
+      return false;
+    }
+    current_tag_ = forced_idx;
+    state_ = State::InBody;
+    after_eom_ = true;
+    body_tokens_ = 0;
+    return true;
+  }
+
+  bool active() const noexcept { return active_; }
+
+  int32_t sample_next(
+      std::span<float> logits,
+      const SamplingConfig& cfg,
+      std::mt19937_64& rng,
+      const kps::keel::TokenizerTable& tok) {
+    if (!active_) return sample_logits_span(logits, cfg, rng);
+
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    auto mask_id = [&](int32_t id) {
+      if (id >= 0 && static_cast<size_t>(id) < logits.size()) logits[static_cast<size_t>(id)] = neg_inf;
+    };
+
+    if (state_ == State::InHeader) {
+      const auto& trie = after_eom_ ? after_eom_trie_ : init_trie_;
+      int32_t extra_buf[2];
+      size_t extra_n = 0;
+      const bool allow_eot =
+          after_eom_ && (mode_ == ToolChoiceMode::None || mode_ == ToolChoiceMode::Auto || had_tool_call_);
+      if (allow_eot) {
+        if (special_.eot_id >= 0) extra_buf[extra_n++] = special_.eot_id;
+        if (special_.eos_id >= 0 && special_.eos_id != special_.eot_id) extra_buf[extra_n++] = special_.eos_id;
+      }
+      (void)trie.mask_logits(trie_node_, logits, std::span<const int32_t>(extra_buf, extra_n));
+      const int32_t tid = sample_logits_span(logits, cfg, rng);
+      if (allow_eot && (tid == special_.eot_id || tid == special_.eos_id)) return tid;
+      const int32_t next = trie.step(trie_node_, tid);
+      if (next >= 0 && trie.is_terminal(next)) {
+        current_tag_ = trie.tag(next);
+        state_ = State::InBody;
+        trie_node_ = 0;
+        body_tokens_ = 0;
+        body_tail_.clear();
+        in_atem_invoke_tag_ = false;
+      } else if (next >= 0) {
+        trie_node_ = next;
+      }
+      return tid;
+    }
+
+    if (state_ == State::InAtemName) {
+      const bool has_trie = current_tag_ >= 0 && static_cast<size_t>(current_tag_) < atem_tries_.size();
+      if (has_trie) {
+        (void)atem_tries_[static_cast<size_t>(current_tag_)].mask_logits(trie_node_, logits);
+      }
+      const int32_t tid = sample_logits_span(logits, cfg, rng);
+      if (!has_trie) {
+        state_ = State::InBody;
+        trie_node_ = 0;
+        return tid;
+      }
+      const int32_t next = atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, tid);
+      if (next < 0 || atem_tries_[static_cast<size_t>(current_tag_)].is_terminal(next)) {
+        state_ = State::InBody;
+        trie_node_ = 0;
+        body_tail_.clear();
+        in_atem_invoke_tag_ = false;
+      } else {
+        trie_node_ = next;
+      }
+      return tid;
+    }
+
+    // State::InBody
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) {
+      mask_id(special_.eot_id);
+      mask_id(special_.eos_id);
+    } else if (current_tag_ >= 0 && body_tokens_ == 0) {
+      mask_id(special_.eom_id);
+      mask_id(special_.eot_id);
+      mask_id(special_.eos_id);
+    }
+    const int32_t tid = sample_logits_span(logits, cfg, rng);
+    if (tid == special_.eom_id) {
+      state_ = State::InHeader;
+      after_eom_ = true;
+      trie_node_ = 0;
+      body_tokens_ = 0;
+      body_tail_.clear();
+      in_atem_invoke_tag_ = false;
+    } else if (current_tag_ >= 0 && tid != special_.eot_id && tid != special_.eos_id) {
+      ++body_tokens_;
+      had_tool_call_ = true;
+      if (static_cast<size_t>(current_tag_) < atem_tries_.size() &&
+          !atem_tries_[static_cast<size_t>(current_tag_)].empty()) {
+        body_tail_.append(kps::keel::token_to_piece(tok, static_cast<uint64_t>(tid), /*special=*/true));
+        if (scan_atem_name_trigger()) {
+          state_ = State::InAtemName;
+          trie_node_ = 0;
+        }
+      }
+    }
+    return tid;
+  }
+
+ private:
+  static constexpr int32_t kTagSelf = -10;
+  static constexpr int32_t kTagUser = -11;
+  static constexpr int32_t kTagCommentary = -12;
+
+  enum class State { InHeader, InBody, InAtemName };
+
+  void reset() {
+    active_ = false;
+    mode_ = ToolChoiceMode::Auto;
+    special_ = MuseSpecialTokens{};
+    state_ = State::InHeader;
+    after_eom_ = false;
+    had_tool_call_ = false;
+    trie_node_ = 0;
+    current_tag_ = kTagUser;
+    body_tokens_ = 0;
+    body_tail_.clear();
+    in_atem_invoke_tag_ = false;
+    init_trie_.clear();
+    after_eom_trie_.clear();
+    atem_tries_.clear();
+  }
+
+  bool scan_atem_name_trigger() {
+    if (!in_atem_invoke_tag_) {
+      const size_t inv = find_invoke_open(body_tail_, 0);
+      if (inv == std::string::npos) {
+        if (body_tail_.size() > 32) body_tail_.erase(0, body_tail_.size() - 32);
+        return false;
+      }
+      in_atem_invoke_tag_ = true;
+      const size_t skip = (body_tail_.compare(inv, 12, "<atem:invoke") == 0) ? 12 : 9;
+      body_tail_.erase(0, inv + skip);
+    }
+    const size_t name_pos = body_tail_.find("name");
+    const size_t gt_pos = body_tail_.find('>');
+    const bool word_boundary =
+        (name_pos == 0) ||
+        (!std::isalnum(static_cast<unsigned char>(body_tail_[name_pos - 1])) &&
+         body_tail_[name_pos - 1] != '_');
+    if (name_pos != std::string::npos && word_boundary &&
+        (gt_pos == std::string::npos || name_pos < gt_pos) &&
+        name_pos + 4 == body_tail_.size()) {
+      body_tail_.clear();
+      in_atem_invoke_tag_ = false;
+      return true;
+    }
+    if (gt_pos != std::string::npos) {
+      body_tail_.erase(0, gt_pos + 1);
+      in_atem_invoke_tag_ = false;
+      return false;
+    }
+    if (body_tail_.size() > 128) body_tail_.erase(0, body_tail_.size() - 128);
+    return false;
+  }
+
+  bool active_{false};
+  ToolChoiceMode mode_{ToolChoiceMode::Auto};
+  MuseSpecialTokens special_{};
+  State state_{State::InHeader};
+  bool after_eom_{false};
+  bool had_tool_call_{false};
+  int32_t trie_node_{0};
+  int32_t current_tag_{kTagUser};
+  int32_t body_tokens_{0};
+  std::string body_tail_;
+  bool in_atem_invoke_tag_{false};
+  kps::serve::ToolNameTrie init_trie_;
+  kps::serve::ToolNameTrie after_eom_trie_;
+  std::vector<kps::serve::ToolNameTrie> atem_tries_;
 };
 
 bool is_oom_error(std::string_view err) {
@@ -647,60 +1079,101 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   const int32_t strength = effort_to_strength(req.effort, ok_e);
   if (!ok_e) throw std::runtime_error("reasoning_effort must be low, medium, high, or xhigh");
 
-  // Parse optional OpenAI tools & tool_choice.
-  std::string tool_choice_mode = "auto";
-  std::string forced_tool_name;
+  // Parse and validate optional OpenAI tools & tool_choice.
   if (auto it = root.find("tool_choice"); it != root.end() && it->second != "null") {
-    if (!it->second.empty() && it->second.front() == '"') {
-      tool_choice_mode = kps::serve::native_json_wire::string(it->second);
-      if (tool_choice_mode != "auto" && tool_choice_mode != "none" && tool_choice_mode != "required") {
+    if (it->second.empty()) {
+      throw std::runtime_error("invalid tool_choice");
+    } else if (it->second.front() == '"') {
+      const std::string mode = kps::serve::native_json_wire::string(it->second);
+      if (mode == "auto") {
+        req.tool_choice = ToolChoiceMode::Auto;
+      } else if (mode == "none") {
+        req.tool_choice = ToolChoiceMode::None;
+      } else if (mode == "required") {
+        req.tool_choice = ToolChoiceMode::Required;
+      } else {
         throw std::runtime_error("tool_choice must be auto, none, required, or a named function object");
       }
-    } else if (!it->second.empty() && it->second.front() == '{') {
+    } else if (it->second.front() == '{') {
       auto tc = kps::serve::native_json_wire::object(it->second);
-      if (auto fn_it = tc.find("function"); fn_it != tc.end() && fn_it->second != "null") {
-        auto fn = kps::serve::native_json_wire::object(fn_it->second);
-        if (auto nm = fn.find("name"); nm != fn.end()) {
-          forced_tool_name = kps::serve::native_json_wire::string(nm->second);
-          tool_choice_mode = "named";
+      if (auto ty = tc.find("type"); ty != tc.end() && ty->second != "null") {
+        if (kps::serve::native_json_wire::string(ty->second) != "function") {
+          throw std::runtime_error("tool_choice.type must be 'function'");
         }
       }
-      if (forced_tool_name.empty()) {
+      auto fn_it = tc.find("function");
+      if (fn_it == tc.end() || fn_it->second == "null" || fn_it->second.empty() ||
+          fn_it->second.front() != '{') {
+        throw std::runtime_error("tool_choice object missing function object");
+      }
+      auto fn = kps::serve::native_json_wire::object(fn_it->second);
+      auto nm = fn.find("name");
+      if (nm == fn.end() || nm->second == "null" || nm->second.empty() || nm->second.front() != '"') {
         throw std::runtime_error("tool_choice object missing function.name");
       }
+      std::string fname = kps::serve::native_json_wire::string(nm->second);
+      if (fname.empty()) {
+        throw std::runtime_error("tool_choice function.name must be non-empty");
+      }
+      req.tool_choice = ToolChoiceMode::Named;
+      req.forced_tool_name = std::move(fname);
+    } else {
+      throw std::runtime_error("tool_choice must be auto, none, required, or a named function object");
     }
   }
 
   std::string tools_block;
-  if (tool_choice_mode != "none") {
-    if (auto it = root.find("tools"); it != root.end() && it->second != "null") {
-      auto tarr = kps::serve::native_json_wire::array(it->second);
-      if (!tarr.empty()) {
-        std::ostringstream ts;
-        ts << "You may call tools by sending a message to `to=<tool_name>` with a JSON object of arguments.\n"
-           << "Available tools:\n";
-        for (auto tv : tarr) {
-          auto tobj = kps::serve::native_json_wire::object(tv);
-          auto fit = tobj.find("function");
-          if (fit == tobj.end()) continue;
-          auto fobj = kps::serve::native_json_wire::object(fit->second);
-          const std::string name = fobj.count("name") ? kps::serve::native_json_wire::string(fobj["name"]) : "";
-          const std::string desc = (fobj.count("description") && fobj["description"] != "null")
-                                       ? kps::serve::native_json_wire::string(fobj["description"]) : "";
-          const std::string_view params = (fobj.count("parameters") && fobj["parameters"] != "null")
-                                              ? fobj["parameters"] : "{}";
-          ts << "- " << name;
-          if (!desc.empty()) ts << ": " << desc;
-          ts << "\n  parameters: " << params << "\n";
+  std::vector<std::string> tool_names;
+  bool had_tools_field = false;
+  if (auto it = root.find("tools"); it != root.end() && it->second != "null") {
+    auto tarr = kps::serve::native_json_wire::array(it->second);
+    if (!tarr.empty()) {
+      had_tools_field = true;
+      std::ostringstream ts;
+      ts << "You may call tools by sending a message to `to=<tool_name>` with a JSON object of arguments.\n"
+         << "Available tools:\n";
+      for (auto tv : tarr) {
+        auto tobj = kps::serve::native_json_wire::object(tv);
+        auto fit = tobj.find("function");
+        if (fit == tobj.end() || fit->second == "null") continue;
+        auto fobj = kps::serve::native_json_wire::object(fit->second);
+        const std::string name = (fobj.count("name") && fobj["name"] != "null")
+                                     ? kps::serve::native_json_wire::string(fobj["name"]) : "";
+        if (name.empty()) continue;
+        const std::string desc = (fobj.count("description") && fobj["description"] != "null")
+                                     ? kps::serve::native_json_wire::string(fobj["description"]) : "";
+        const std::string_view params = (fobj.count("parameters") && fobj["parameters"] != "null")
+                                            ? fobj["parameters"] : "{}";
+        if (std::find(tool_names.begin(), tool_names.end(), name) == tool_names.end()) {
+          tool_names.push_back(name);
         }
-        if (tool_choice_mode == "required") {
-          ts << "You MUST call at least one of the available tools in your response.\n";
-        } else if (tool_choice_mode == "named") {
-          ts << "You MUST call the tool `" << forced_tool_name << "` in your response.\n";
-        }
+        ts << "- " << name;
+        if (!desc.empty()) ts << ": " << desc;
+        ts << "\n  parameters: " << params << "\n";
+      }
+      if (req.tool_choice == ToolChoiceMode::Required) {
+        ts << "You MUST call at least one of the available tools in your response.\n";
+      } else if (req.tool_choice == ToolChoiceMode::Named) {
+        ts << "You MUST call the tool `" << req.forced_tool_name << "` in your response.\n";
+      }
+      if (req.tool_choice != ToolChoiceMode::None && !tool_names.empty()) {
         tools_block = ts.str();
       }
     }
+  }
+  if (req.tool_choice == ToolChoiceMode::Required && tool_names.empty()) {
+    throw std::runtime_error("tool_choice 'required' requires non-empty tools");
+  }
+  if (req.tool_choice == ToolChoiceMode::Named) {
+    if (tool_names.empty()) {
+      throw std::runtime_error("named tool_choice requires non-empty tools");
+    }
+    if (std::find(tool_names.begin(), tool_names.end(), req.forced_tool_name) == tool_names.end()) {
+      throw std::runtime_error("tool_choice function.name not found in tools: " + req.forced_tool_name);
+    }
+  }
+  if (req.tool_choice != ToolChoiceMode::None) {
+    req.offered_tool_names = std::move(tool_names);
   }
 
   auto mit = root.find("messages");
@@ -750,7 +1223,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     }
   }
   if (!tools_block.empty()) sys_parts.push_back(std::move(tools_block));
-  if (tool_choice_mode == "none") {
+  if (req.tool_choice == ToolChoiceMode::None && had_tools_field) {
     sys_parts.push_back("Do not invoke any tools; reply directly to the user.");
   }
   sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
@@ -762,10 +1235,8 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     full << sys_parts[i];
   }
   full << "<|eot|>" << conv.str() << "<|start|>assistant";
-  if (tool_choice_mode == "none") {
-    // Allow thinking or direct reply without forcing tool call.
-  } else if (tool_choice_mode == "named" && !forced_tool_name.empty()) {
-    full << " to=" << forced_tool_name << "<|message|>";
+  if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
+    full << " to=" << req.forced_tool_name << "<|message|>";
   }
   req.prompt_str = full.str();
   return req;
@@ -790,9 +1261,11 @@ struct MuseJob {
   ParsedChatRequest req;
   std::mt19937_64 rng;
   bool need_sample = false;
+  bool need_logits = false;
 
   // Scheduler-thread-only decode state (touched ONLY by MuseScheduler::worker_loop).
   MuseStreamChannelParser parser{};
+  MuseToolConstraint constraint{};
   std::vector<uint64_t> gen_ids;
   std::string content_acc;
   int32_t cur_tok = 0;
@@ -814,12 +1287,21 @@ struct MuseJob {
   std::string error_msg;
   std::string finish_reason = "stop";
 
-  MuseJob(std::string id, std::vector<int32_t> prompt_toks, ParsedChatRequest parsed_req)
+  MuseJob(std::string id,
+          std::vector<int32_t> prompt_toks,
+          ParsedChatRequest parsed_req,
+          MuseToolConstraint tool_constraint)
       : comp_id(std::move(id)),
         ptoks(std::move(prompt_toks)),
         req(std::move(parsed_req)),
         rng(req.sampling.seeded ? req.sampling.seed : make_unseeded_rng_seed()),
-        need_sample(req.sampling.temperature > 1e-6) {}
+        need_sample(req.sampling.temperature > 1e-6),
+        need_logits(need_sample || tool_constraint.active()),
+        constraint(std::move(tool_constraint)) {
+    if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
+      parser.start_with_recipient(req.forced_tool_name);
+    }
+  }
 };
 
 // Producer-backed live SSE stream reading events produced by MuseScheduler.
@@ -1213,17 +1695,19 @@ class MuseScheduler {
       int32_t first_tok = 0;
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
-          sid, job->ptoks, first_tok, job->cached_toks, job->need_sample ? &logits : nullptr, gerr);
+          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
       while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
         ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, job->cached_toks, job->need_sample ? &logits : nullptr, gerr);
+            sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
       }
       if (!ok) {
         fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
         refresh_snapshots(q_left);
         continue;
       }
-      if (job->need_sample) {
+      if (job->constraint.active()) {
+        first_tok = job->constraint.sample_next(logits, job->req.sampling, job->rng, tok_);
+      } else if (job->need_sample) {
         first_tok = sample_logits_span(logits, job->req.sampling, job->rng);
       }
       (void)accept_generated_token(sid, first_tok);
@@ -1266,7 +1750,7 @@ class MuseScheduler {
       if (active_sids.size() == 1u) {
         const int32_t sid = active_sids[0];
         auto& job = *slots_[static_cast<size_t>(sid)].job;
-        if (!job.need_sample && engine_.slot_dflash2_synced(sid)) {
+        if (!job.need_logits && engine_.slot_dflash2_synced(sid)) {
           kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
           bool ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
           while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
@@ -1283,14 +1767,16 @@ class MuseScheduler {
           const int32_t one[1] = {job.cur_tok};
           int32_t next_tok = 0;
           all_logits.clear();
-          bool ok = engine_.prefill_slot(sid, one, next_tok, job.need_sample ? &all_logits : nullptr, gerr);
+          bool ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
           while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
-            ok = engine_.prefill_slot(sid, one, next_tok, job.need_sample ? &all_logits : nullptr, gerr);
+            ok = engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
           }
           if (!ok) {
             fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
           } else {
-            if (job.need_sample) {
+            if (job.constraint.active()) {
+              next_tok = job.constraint.sample_next(all_logits, job.req.sampling, job.rng, tok_);
+            } else if (job.need_sample) {
               next_tok = sample_logits_span(all_logits, job.req.sampling, job.rng);
             }
             (void)accept_generated_token(sid, next_tok);
@@ -1298,19 +1784,19 @@ class MuseScheduler {
         }
       } else {
         batch_toks.resize(active_sids.size());
-        bool any_sample = false;
+        bool any_logits = false;
         for (size_t b = 0; b < active_sids.size(); ++b) {
           const auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
           batch_toks[b] = job.cur_tok;
-          if (job.need_sample) any_sample = true;
+          if (job.need_logits) any_logits = true;
         }
         out_argmax.clear();
         all_logits.clear();
         bool ok = engine_.decode_slots_batch(
-            active_sids, batch_toks, out_argmax, any_sample ? &all_logits : nullptr, gerr);
+            active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
         while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
           ok = engine_.decode_slots_batch(
-              active_sids, batch_toks, out_argmax, any_sample ? &all_logits : nullptr, gerr);
+              active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
         }
         if (!ok) {
           const int status = is_oom_error(gerr) ? 507 : 503;
@@ -1320,7 +1806,11 @@ class MuseScheduler {
             const int32_t sid = active_sids[b];
             auto& job = *slots_[static_cast<size_t>(sid)].job;
             int32_t next_tok = out_argmax[b];
-            if (job.need_sample) {
+            if (job.constraint.active()) {
+              const std::span<float> row(
+                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+              next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
+            } else if (job.need_sample) {
               const std::span<const float> row(
                   all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
               next_tok = sample_logits_span(row, job.req.sampling, job.rng);
@@ -1671,10 +2161,20 @@ int main(int argc, char** argv) {
         return res;
       }
 
+      MuseToolConstraint tool_constraint;
+      if (std::string tc_err;
+          !tool_constraint.init(tok, MuseSpecialTokens::resolve(tok, engine.arch()), req, tc_err)) {
+        res.http_status = 500;
+        res.is_error = true;
+        res.body = "{\"error\":{\"message\":\"" + json_escape(tc_err) + "\"}}";
+        return res;
+      }
+
       const std::string comp_id = "chatcmpl-muse-" + std::to_string(g_completion_seq.fetch_add(1));
       const size_t prompt_tok_count = ptoks.size();
       const bool want_stream = req.stream;
-      auto job = std::make_shared<MuseJob>(comp_id, std::move(ptoks), std::move(req));
+      auto job = std::make_shared<MuseJob>(
+          comp_id, std::move(ptoks), std::move(req), std::move(tool_constraint));
       sched.enqueue(job);
 
       if (want_stream) {
@@ -1695,7 +2195,11 @@ int main(int argc, char** argv) {
       }
 
       const std::string raw = kps::keel::detokenize_ids(tok, job->gen_ids);
-      auto parsed = parse_muse_channels(raw);
+      const std::string_view initial_recipient =
+          (job->req.tool_choice == ToolChoiceMode::Named)
+              ? std::string_view(job->req.forced_tool_name)
+              : std::string_view{};
+      auto parsed = parse_muse_channels(raw, initial_recipient);
       std::string finish_reason = job->finish_reason;
       if (!job->req.stop_seqs.empty()) {
         if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
