@@ -59,6 +59,7 @@ struct CliOptions {
   int32_t max_batch{512};
   int32_t slots{4};
   int32_t slot_idle_ttl_s{1800};
+  int32_t swa_ring_cap{0};
   int32_t device_ordinal{0};
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
@@ -82,8 +83,9 @@ void print_usage(const char* argv0) {
       << "  --weights <mxfp4|bf16> Weight packing mode (default: mxfp4)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
-      << "  --slots <N>            Concurrent elastic KV slots (default: 4)\n"
+      << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: 1800)\n"
+      << "  --swa-ring-cap <N>     SWA KV ring capacity per slot (0 = auto 4096)\n"
       << "  --elastic-kv           Demand-backed reclaimable KV bands (default: on)\n"
       << "  --no-elastic-kv        Eagerly allocate full --ctx KV upfront\n"
       << "  --device <ordinal>     GPU device ordinal (default: 0)\n"
@@ -140,11 +142,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 4096) { err = "invalid --max-batch"; return false; }
       opts.max_batch = static_cast<int32_t>(n);
     } else if (arg == "--slots") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 32) { err = "invalid --slots"; return false; }
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
     } else if (arg == "--slot-idle-ttl-s") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --slot-idle-ttl-s"; return false; }
       opts.slot_idle_ttl_s = static_cast<int32_t>(n);
+    } else if (arg == "--swa-ring-cap") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65536) { err = "invalid --swa-ring-cap"; return false; }
+      opts.swa_ring_cap = static_cast<int32_t>(n);
     } else if (arg == "--device") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --device"; return false; }
       opts.device_ordinal = static_cast<int32_t>(n);
@@ -1415,8 +1420,8 @@ int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) 
               << (1000.0 * n_gen / ms) << " tok/s  (" << ms << " ms, " << (ms / n_gen) << " ms/tok)\n";
   }
 
-  // 3. Multi-slot batched decode (B=2, B=4, B=8, B=16 up to opts.slots)
-  for (int32_t B : {2, 4, 8, 16}) {
+  // 3. Multi-slot batched decode (B=2..32 up to opts.slots)
+  for (int32_t B : {2, 4, 8, 16, 28, 32}) {
     if (B > opts.slots) continue;
     engine.reset_all_slots();
     std::vector<int32_t> sids(static_cast<size_t>(B));
@@ -1477,6 +1482,7 @@ int main(int argc, char** argv) {
   init_opts.max_batch = opts.max_batch;
   init_opts.max_slots = opts.slots;
   init_opts.slot_idle_ttl_s = opts.slot_idle_ttl_s;
+  init_opts.swa_ring_cap = opts.swa_ring_cap;
   init_opts.elastic_kv = opts.elastic_kv;
   init_opts.weight_mode = opts.weight_mode;
   init_opts.hsaco_path = opts.hsaco_path;
@@ -1607,7 +1613,8 @@ int main(int argc, char** argv) {
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;
-    cfg.workers = std::max<uint64_t>(16u, static_cast<uint64_t>(opts.slots) * 2u + 8u);
+    cfg.workers = std::min<uint64_t>(128u, std::max<uint64_t>(16u, static_cast<uint64_t>(opts.slots) * 2u + 8u));
+    cfg.backlog = std::max<int>(128, static_cast<int>(cfg.workers) * 2);
     kps::serve::HttpEdge edge(cfg);
 
     edge.set_health_handler([&]() { return sched.health_json(); });

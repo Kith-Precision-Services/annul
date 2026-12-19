@@ -85,7 +85,7 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
-      << "  --slots <1..16>           Concurrent elastic family slots (default: 8)\n"
+      << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
       << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: 1800; 0=immediate)\n"
       << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
@@ -171,7 +171,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.prefill_chunk = static_cast<int32_t>(n);
     } else if (arg == "--slots") {
       int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < 1 || n > 16) { err = "invalid --slots (1..16)"; return false; }
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
     } else if (arg == "--slot-idle-ttl-s") {
       int64_t n = 0;
@@ -2147,7 +2147,8 @@ int main(int argc, char** argv) {
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;
-    cfg.workers = std::max<uint64_t>(8u, static_cast<uint64_t>(opts.slots) * 2u + 4u);
+    cfg.workers = std::min<uint64_t>(128u, std::max<uint64_t>(16u, static_cast<uint64_t>(opts.slots) * 2u + 8u));
+    cfg.backlog = std::max<int>(128, static_cast<int>(cfg.workers) * 2);
     cfg.max_body_bytes = 32ull << 20;
     cfg.keep_alive_idle_ms = 60000;
     kps::serve::HttpEdge edge(cfg);

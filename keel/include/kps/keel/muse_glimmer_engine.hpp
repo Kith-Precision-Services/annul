@@ -65,6 +65,7 @@ struct MuseInitOptions {
   int32_t max_batch = 512;
   int32_t max_slots = 4;
   int32_t slot_idle_ttl_s = 1800;
+  int32_t swa_ring_cap = 0;        // 0 = auto (max(sliding_window + max_batch, 4096))
   bool elastic_kv = true;
   MuseWeightMode weight_mode = MuseWeightMode::Mxfp4;
   std::string hsaco_path;
@@ -1379,7 +1380,8 @@ class MuseGlimmerEngine {
     const size_t dyn_dim = 4u * (D / static_cast<size_t>(std::max(1, df_cfg_.conv_group_size)));
 
     const int32_t df_min_cap = df_cfg_.sliding_window + std::max<int32_t>(opts_.max_batch, df_cfg_.block_size);
-    df_swa_ring_cap_ = (df_cfg_.sliding_window >= 256) ? std::max<int32_t>(df_min_cap, 4096) : df_min_cap;
+    const int32_t df_target = (opts_.swa_ring_cap > 0) ? opts_.swa_ring_cap : 4096;
+    df_swa_ring_cap_ = (df_cfg_.sliding_window >= 256) ? std::max<int32_t>(df_min_cap, df_target) : df_min_cap;
     df_kv_layer_bytes_ = static_cast<size_t>(df_swa_ring_cap_) * kvdim * sizeof(uint16_t);
 
     // Tap capture buffer: [max_m, n_taps * D] F32 + [max_m, n_taps * D] FP16 + [max_m, n_taps * D] BF16
@@ -1501,8 +1503,9 @@ class MuseGlimmerEngine {
   bool alloc_runtime_state_aql(std::string& err) {
     const size_t kv_row_bytes = static_cast<size_t>(arch_.n_kv_heads) * arch_.head_dim * sizeof(uint16_t);
     const int32_t swa_min_cap = arch_.sliding_window + opts_.max_batch;
+    const int32_t swa_target = (opts_.swa_ring_cap > 0) ? opts_.swa_ring_cap : 4096;
     swa_ring_cap_ = (n_swa_layers_ > 0 && arch_.sliding_window > 0)
-                        ? ((arch_.sliding_window >= 256) ? std::max<int32_t>(swa_min_cap, 4096) : swa_min_cap)
+                        ? ((arch_.sliding_window >= 256) ? std::max<int32_t>(swa_min_cap, swa_target) : swa_min_cap)
                         : 0;
     swa_kv_layer_bytes_ = static_cast<size_t>(swa_ring_cap_) * kv_row_bytes;
 
