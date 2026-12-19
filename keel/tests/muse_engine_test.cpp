@@ -207,11 +207,19 @@ void run_mode_test(
     ext.push_back(77);
     assert(engine.reusable_prefix_len(0, ext) == static_cast<int32_t>(prompt.size()));
   }
-  // 2) Truncated past sliding_window (cached 14 > window 8, common 10 < 14): must NOT reuse!
+  // 2) Partial prefix reuse check:
+  // On GPU backends (ring cap = sliding_window + max_batch = 24 >= 14), all 10 prefix entries
+  // are intact in the ring (no wrap collision), so reusable == 10!
+  // On host ref (ring cap == sliding_window == 8 < 14), ring wrapped so reusable == 0.
   {
     std::vector<int32_t> trunc(prompt.begin(), prompt.begin() + 10);
     trunc.push_back(99);
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    assert(engine.reusable_prefix_len(0, trunc) == 10);
+#else
     assert(engine.reusable_prefix_len(0, trunc) == 0);
+#endif
   }
 
   // Sequential decode on slot 1 -> compare against prefill on slot 0!

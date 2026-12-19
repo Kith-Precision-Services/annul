@@ -192,12 +192,14 @@ int32_t effort_to_strength(std::string_view effort, bool& ok) {
   return 8;
 }
 
+// Makers' card defaults for Muse Glimmer 1.5: temperature=1.0, top_p=0.95, top_k=64.
 struct SamplingConfig {
-  double temperature = 0.0;
+  double temperature = 1.0;
   double top_p = 0.95;
   double min_p = 0.0;
-  int32_t top_k = 0;
-  uint64_t seed = 42u;
+  int32_t top_k = 64;
+  uint64_t seed = 0u;
+  bool seeded = false;
 };
 
 int32_t sample_logits(
@@ -272,14 +274,25 @@ struct MuseParsedOutput {
   std::vector<ToolCall> tool_calls;
 };
 
-// Convert Muse Glimmer's native <atem:function_calls> XML (or raw JSON) into OpenAI ToolCall list.
+// Convert Muse Glimmer's native <atem:function_calls> XML (or raw JSON/freeform text) into valid OpenAI JSON ToolCall list.
 void append_muse_tool_calls(
     const std::string& recipient,
     const std::string& body,
     std::vector<MuseParsedOutput::ToolCall>& dst) {
   const size_t inv_first = body.find("<atem:invoke");
   if (inv_first == std::string::npos) {
-    dst.push_back({recipient, body});
+    size_t first_non_ws = 0;
+    while (first_non_ws < body.size() &&
+           (body[first_non_ws] == ' ' || body[first_non_ws] == '\n' ||
+            body[first_non_ws] == '\r' || body[first_non_ws] == '\t')) {
+      ++first_non_ws;
+    }
+    if (first_non_ws < body.size() && body[first_non_ws] == '{') {
+      dst.push_back({recipient, body.substr(first_non_ws)});
+    } else {
+      // Always emit valid JSON arguments (matches Nano for x-kith-freeform / bare-text tool calls).
+      dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + "\"}"});
+    }
     return;
   }
   size_t pos = inv_first;
@@ -529,29 +542,48 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   req.effort = opts.reasoning_effort;
   req.max_tokens = opts.max_tokens;
 
+  auto parse_signed_i64 = [](std::string_view raw, const char* name) -> int64_t {
+    int64_t v = 0;
+    if (!parse_i64(raw, v)) throw std::runtime_error(std::string(name) + " must be an integer");
+    return v;
+  };
   auto root = kps::serve::native_json_wire::object(json_body);
   if (auto it = root.find("max_tokens"); it != root.end() && it->second != "null") {
-    req.max_tokens = static_cast<int32_t>(kps::serve::native_json_wire::unsigned_integer(it->second, "max_tokens"));
+    const int64_t mt = parse_signed_i64(it->second, "max_tokens");
+    if (mt < 1 || mt > 131072) throw std::runtime_error("max_tokens must be in [1, 131072]");
+    req.max_tokens = static_cast<int32_t>(mt);
   } else if (auto it2 = root.find("max_completion_tokens"); it2 != root.end() && it2->second != "null") {
-    req.max_tokens = static_cast<int32_t>(kps::serve::native_json_wire::unsigned_integer(it2->second, "max_completion_tokens"));
+    const int64_t mt = parse_signed_i64(it2->second, "max_completion_tokens");
+    if (mt < 1 || mt > 131072) throw std::runtime_error("max_completion_tokens must be in [1, 131072]");
+    req.max_tokens = static_cast<int32_t>(mt);
   }
-  if (req.max_tokens < 1) req.max_tokens = 1;
-  if (req.max_tokens > 131072) req.max_tokens = 131072;
 
   if (auto it = root.find("temperature"); it != root.end() && it->second != "null") {
     req.sampling.temperature = kps::serve::native_json_wire::number(it->second, "temperature");
+    if (!std::isfinite(req.sampling.temperature) || req.sampling.temperature < 0.0 || req.sampling.temperature > 10.0) {
+      throw std::runtime_error("temperature must be in [0.0, 10.0]");
+    }
   }
   if (auto it = root.find("top_p"); it != root.end() && it->second != "null") {
     req.sampling.top_p = kps::serve::native_json_wire::number(it->second, "top_p");
+    if (!std::isfinite(req.sampling.top_p) || req.sampling.top_p <= 0.0 || req.sampling.top_p > 1.0) {
+      throw std::runtime_error("top_p must be in (0.0, 1.0]");
+    }
   }
   if (auto it = root.find("min_p"); it != root.end() && it->second != "null") {
     req.sampling.min_p = kps::serve::native_json_wire::number(it->second, "min_p");
+    if (!std::isfinite(req.sampling.min_p) || req.sampling.min_p < 0.0 || req.sampling.min_p > 1.0) {
+      throw std::runtime_error("min_p must be in [0.0, 1.0]");
+    }
   }
   if (auto it = root.find("top_k"); it != root.end() && it->second != "null") {
-    req.sampling.top_k = static_cast<int32_t>(kps::serve::native_json_wire::unsigned_integer(it->second, "top_k"));
+    const int64_t tk = parse_signed_i64(it->second, "top_k");
+    if (tk < 0 || tk > 250000) throw std::runtime_error("top_k must be >= 0");
+    req.sampling.top_k = static_cast<int32_t>(tk);
   }
   if (auto it = root.find("seed"); it != root.end() && it->second != "null") {
     req.sampling.seed = kps::serve::native_json_wire::unsigned_integer(it->second, "seed");
+    req.sampling.seeded = true;
   }
   auto parse_json_bool = [](std::string_view v, const char* name) -> bool {
     if (v == "true") return true;
@@ -770,7 +802,7 @@ class MuseSseStream final : public kps::serve::ChatPathResult::Stream {
         dflash_draft_(dflash_draft),
         ptoks_(std::move(ptoks)),
         req_(std::move(req)),
-        rng_(req_.sampling.seed) {}
+        rng_(req_.sampling.seeded ? req_.sampling.seed : static_cast<uint64_t>(std::random_device{}())) {}
 
   void cancel() override { cancelled_.store(true, std::memory_order_release); }
 
@@ -1225,7 +1257,10 @@ int main(int argc, char** argv) {
           << "\",\"total_slots\":" << st.total_slots
           << ",\"default_generation_settings\":{\"n_ctx\":" << opts.ctx
           << ",\"max_tokens\":" << opts.max_tokens
+          << ",\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"min_p\":0.0"
           << ",\"reasoning_effort\":\"" << json_escape(opts.reasoning_effort) << "\"}"
+          << ",\"card_defaults\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"reasoning_effort\":\"xhigh\"}"
+          << ",\"reasoning_effort_differs_from_card\":" << (opts.reasoning_effort != "xhigh" ? "true" : "false")
           << ",\"elastic_kv\":" << (opts.elastic_kv ? "true" : "false")
           << ",\"dflash2_enabled\":" << (engine.has_dflash2() ? "true" : "false")
           << ",\"dflash2_draft\":" << (engine.has_dflash2() ? opts.dflash_draft : 0)
@@ -1328,7 +1363,8 @@ int main(int argc, char** argv) {
           return res;
         }
 
-        std::mt19937_64 rng(req.sampling.seed);
+        std::mt19937_64 rng(req.sampling.seeded ? req.sampling.seed
+                                                : static_cast<uint64_t>(std::random_device{}()));
         if (need_sample) cur = sample_logits(logits, req.sampling, rng);
 
         if (use_dflash2) {
