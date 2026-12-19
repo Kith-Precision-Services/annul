@@ -309,10 +309,33 @@ class MuseGlimmerEngine {
 #endif
   }
 
+  void set_slot_in_use(int32_t slot_id, bool in_use) noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
+    slots_[static_cast<size_t>(slot_id)].in_use = in_use;
+    if (in_use) {
+      slots_[static_cast<size_t>(slot_id)].last_used = std::chrono::steady_clock::now();
+    }
+  }
+
+  [[nodiscard]] bool slot_in_use(int32_t slot_id) const noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
+    return slots_[static_cast<size_t>(slot_id)].in_use;
+  }
+
+  [[nodiscard]] bool slot_dflash2_synced(int32_t slot_id) const noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
+#if ANNUL_MUSE_HAS_GPU
+    return dflash2_loaded_ && slots_[static_cast<size_t>(slot_id)].df_ctx_pos == slots_[static_cast<size_t>(slot_id)].pos;
+#else
+    return false;
+#endif
+  }
+
   void reset_slot(int32_t slot_id = 0) {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     s.pos = 0;
+    s.max_written_pos = 0;
     s.cached_tokens.clear();
     s.touched = false;
 #if ANNUL_MUSE_HAS_GPU
@@ -443,8 +466,10 @@ class MuseGlimmerEngine {
     if (common == 0) return 0;
     // Exact SWA ring-buffer overwrite check:
     // Positions in [win_lo .. common) sit at ring slots p % C and are overwritten only if
-    // writing up to L = cached.size() wraps past win_lo + C (i.e., L - win_lo > C).
-    const size_t L = cached.size();
+    // writing up to L = max(cached.size(), max_written_pos) wraps past win_lo + C.
+    const size_t L = std::max(
+        cached.size(),
+        static_cast<size_t>(std::max(0, slots_[static_cast<size_t>(slot_id)].max_written_pos)));
     auto ring_intact = [&](size_t W, size_t C) -> bool {
       if (W == 0) return true;
       const size_t win_lo = (common > W) ? (common - W) : 0u;
@@ -594,7 +619,7 @@ class MuseGlimmerEngine {
       s.pos = reuse;
       s.cached_tokens.resize(static_cast<size_t>(reuse));
 #if ANNUL_MUSE_HAS_GPU
-      s.df_ctx_pos = reuse;
+      if (s.df_ctx_pos >= reuse) s.df_ctx_pos = reuse;
 #endif
     } else {
       reset_slot(slot_id);
@@ -1408,6 +1433,7 @@ class MuseGlimmerEngine {
 
   struct MuseSlotState {
     int32_t pos = 0;
+    int32_t max_written_pos = 0;
     bool in_use = false;
     bool touched = false;
     std::chrono::steady_clock::time_point last_used{};
@@ -2074,12 +2100,15 @@ class MuseGlimmerEngine {
       }
     }
     if (!is_batched) {
-      slots_[static_cast<size_t>(single_slot_id)].pos += M;
+      auto& s = slots_[static_cast<size_t>(single_slot_id)];
+      s.pos += M;
+      s.max_written_pos = std::max(s.max_written_pos, s.pos);
     } else {
       const auto now = std::chrono::steady_clock::now();
       for (int32_t b = 0; b < M; ++b) {
         auto& s = slots_[static_cast<size_t>(batch_slots[static_cast<size_t>(b)])];
         s.pos += 1;
+        s.max_written_pos = std::max(s.max_written_pos, s.pos);
         s.cached_tokens.push_back(tokens[static_cast<size_t>(b)]);
         s.last_used = now;
         s.touched = true;
@@ -2595,7 +2624,11 @@ class MuseGlimmerEngine {
       return false;
     }
     if (dflash2_loaded_) {
-      if (!commit_dflash2_taps_aql(slot_id, static_cast<int32_t>(tokens.size()), err)) return false;
+      auto& s = slots_[static_cast<size_t>(slot_id)];
+      const int32_t n_toks = static_cast<int32_t>(tokens.size());
+      if (s.df_ctx_pos == s.pos - n_toks) {
+        if (!commit_dflash2_taps_aql(slot_id, n_toks, err)) return false;
+      }
     }
     return true;
   }
@@ -2669,6 +2702,7 @@ class MuseGlimmerEngine {
   // -------------------------------------------------------------------------
   struct MuseSlotState {
     int32_t pos = 0;
+    int32_t max_written_pos = 0;
     bool in_use = false;
     bool touched = false;
     std::chrono::steady_clock::time_point last_used{};
