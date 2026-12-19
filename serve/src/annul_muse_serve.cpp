@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -22,9 +23,11 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -202,8 +205,8 @@ struct SamplingConfig {
   bool seeded = false;
 };
 
-int32_t sample_logits(
-    const std::vector<float>& logits,
+int32_t sample_logits_span(
+    std::span<const float> logits,
     const SamplingConfig& cfg,
     std::mt19937_64& rng) {
   const int32_t V = static_cast<int32_t>(logits.size());
@@ -261,6 +264,17 @@ int32_t sample_logits(
     if (r <= 0.0) return probs[i].second;
   }
   return probs[keep - 1].second;
+}
+
+uint64_t make_unseeded_rng_seed() {
+  static std::atomic<uint64_t> seq{1};
+  uint64_t x = static_cast<uint64_t>(std::random_device{}());
+  x ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  x ^= seq.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ull;
+  // SplitMix64 finalizer so simultaneous unseeded callers get independent streams.
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
 }
 
 // Parse Muse Glimmer 1.5 recipient channel output:
@@ -760,226 +774,592 @@ bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs
   return false;
 }
 
-int32_t select_best_slot(kps::keel::MuseGlimmerEngine& engine, std::span<const int32_t> ptoks) {
-  int32_t best_slot = 0;
-  int32_t best_reuse = -1;
-  const auto snaps = engine.slot_snapshots();
-  int64_t oldest_idle = -1;
-  int32_t lru_slot = 0;
-  int32_t empty_slot = -1;
-  for (int32_t s = 0; s < engine.max_slots(); ++s) {
-    const int32_t r = engine.reusable_prefix_len(s, ptoks);
-    if (r > best_reuse) { best_reuse = r; best_slot = s; }
-    if (static_cast<size_t>(s) < snaps.size()) {
-      if (!snaps[static_cast<size_t>(s)].touched && empty_slot < 0) empty_slot = s;
-      if (snaps[static_cast<size_t>(s)].idle_s > oldest_idle) {
-        oldest_idle = snaps[static_cast<size_t>(s)].idle_s;
-        lru_slot = s;
-      }
+// One queued/active HTTP chat completion request owned exclusively by MuseScheduler.
+struct MuseJob {
+  std::string comp_id;
+  std::vector<int32_t> ptoks;
+  ParsedChatRequest req;
+  std::mt19937_64 rng;
+  bool need_sample = false;
+
+  // Scheduler-thread-only decode state (touched ONLY by MuseScheduler::worker_loop).
+  MuseStreamChannelParser parser{};
+  std::vector<uint64_t> gen_ids;
+  std::string content_acc;
+  int32_t cur_tok = 0;
+  int32_t cached_toks = 0;
+  int32_t n_gen = 0;
+  int32_t tool_idx = 0;
+  bool role_sent = false;
+  bool had_tool_call = false;
+  bool hit_stop_str = false;
+
+  // Shared completion / streaming synchronization between scheduler thread and HTTP worker.
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<std::string> sse_queue;
+  std::atomic<bool> cancelled{false};
+  bool finished = false;
+  bool failed = false;
+  int http_status = 200;
+  std::string error_msg;
+  std::string finish_reason = "stop";
+
+  MuseJob(std::string id, std::vector<int32_t> prompt_toks, ParsedChatRequest parsed_req)
+      : comp_id(std::move(id)),
+        ptoks(std::move(prompt_toks)),
+        req(std::move(parsed_req)),
+        rng(req.sampling.seeded ? req.sampling.seed : make_unseeded_rng_seed()),
+        need_sample(req.sampling.temperature > 1e-6) {}
+};
+
+// Producer-backed live SSE stream reading events produced by MuseScheduler.
+class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
+ public:
+  explicit MuseJobSseStream(std::shared_ptr<MuseJob> job) : job_(std::move(job)) {}
+
+  ~MuseJobSseStream() override { cancel(); }
+
+  void cancel() override {
+    if (job_) {
+      job_->cancelled.store(true, std::memory_order_release);
+      job_->cv.notify_all();
     }
   }
-  if (best_reuse > 0) return best_slot;
-  return (empty_slot >= 0) ? empty_slot : lru_slot;
-}
-
-// Producer-backed live SSE stream for OpenAI stream=true responses.
-class MuseSseStream final : public kps::serve::ChatPathResult::Stream {
- public:
-  MuseSseStream(
-      kps::keel::MuseGlimmerEngine& engine,
-      std::mutex& engine_mu,
-      const kps::keel::TokenizerTable& tok,
-      std::string model_alias,
-      std::string comp_id,
-      int32_t dflash_draft,
-      std::vector<int32_t> ptoks,
-      ParsedChatRequest req)
-      : engine_(engine),
-        engine_mu_(engine_mu),
-        tok_(tok),
-        model_alias_(std::move(model_alias)),
-        comp_id_(std::move(comp_id)),
-        dflash_draft_(dflash_draft),
-        ptoks_(std::move(ptoks)),
-        req_(std::move(req)),
-        rng_(req_.sampling.seeded ? req_.sampling.seed : static_cast<uint64_t>(std::random_device{}())) {}
-
-  void cancel() override { cancelled_.store(true, std::memory_order_release); }
 
   bool next(std::string* sse_event) override {
-    if (!sse_event) return false;
-    while (queue_.empty()) {
-      if (done_ || cancelled_.load(std::memory_order_acquire)) return false;
-      if (!step_once()) return false;
+    if (!sse_event || !job_) return false;
+    std::unique_lock<std::mutex> lk(job_->mu);
+    job_->cv.wait(lk, [&]() {
+      return !job_->sse_queue.empty() || job_->finished ||
+             job_->cancelled.load(std::memory_order_acquire);
+    });
+    if (job_->cancelled.load(std::memory_order_acquire)) return false;
+    if (!job_->sse_queue.empty()) {
+      *sse_event = std::move(job_->sse_queue.front());
+      job_->sse_queue.pop_front();
+      return true;
     }
-    *sse_event = std::move(queue_.front());
-    queue_.pop_front();
-    return true;
+    return false;
   }
 
  private:
-  void enqueue_delta(const MuseStreamChannelParser::Delta& d) {
+  std::shared_ptr<MuseJob> job_;
+};
+
+// Single-GPU-thread continuous-batching scheduler with strict Idle/Active slot ownership,
+// multi-slot batched decode (decode_slots_batch), safe solo DFlash-2 fast path, and
+// lock-free microsecond /health, /props, and /slots snapshots.
+class MuseScheduler {
+ public:
+  MuseScheduler(
+      kps::keel::MuseGlimmerEngine& engine,
+      const kps::keel::TokenizerTable& tok,
+      const CliOptions& opts)
+      : engine_(engine),
+        tok_(tok),
+        opts_(opts),
+        slots_(static_cast<size_t>(std::max(1, engine.max_slots()))) {
+    props_json_ = build_props_json();
+    refresh_snapshots(0);
+    worker_ = std::thread([this]() { worker_loop(); });
+  }
+
+  ~MuseScheduler() { stop(); }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lk(q_mu_);
+      if (stop_) return;
+      stop_ = true;
+    }
+    q_cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+  }
+
+  void enqueue(std::shared_ptr<MuseJob> job) {
+    {
+      std::lock_guard<std::mutex> lk(q_mu_);
+      if (stop_) {
+        fail_job_detached(*job, 503, "server shutting down");
+        return;
+      }
+      pending_.push_back(std::move(job));
+    }
+    q_cv_.notify_one();
+  }
+
+  std::string health_json() const {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return health_json_;
+  }
+
+  std::string props_json() const {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return props_json_;
+  }
+
+  std::string slots_json() const {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return slots_json_;
+  }
+
+ private:
+  struct SlotEntry {
+    std::shared_ptr<MuseJob> job;
+  };
+
+  static void fail_job_detached(MuseJob& job, int status, const std::string& msg) {
+    std::lock_guard<std::mutex> lk(job.mu);
+    job.failed = true;
+    job.http_status = status;
+    job.error_msg = msg;
+    if (job.req.stream) {
+      std::ostringstream oss;
+      oss << "data: {\"error\":{\"message\":\"" << json_escape(msg) << "\"}}\n\ndata: [DONE]\n\n";
+      job.sse_queue.push_back(oss.str());
+    }
+    job.finished = true;
+    job.cv.notify_all();
+  }
+
+  std::string build_props_json() const {
+    const auto st = engine_.memory_stats();
+    std::ostringstream oss;
+    oss << "{\"model\":\"" << json_escape(opts_.alias)
+        << "\",\"backend\":\"" << engine_.backend_name()
+        << "\",\"total_slots\":" << st.total_slots
+        << ",\"default_generation_settings\":{\"n_ctx\":" << opts_.ctx
+        << ",\"max_tokens\":" << opts_.max_tokens
+        << ",\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"min_p\":0.0"
+        << ",\"reasoning_effort\":\"" << json_escape(opts_.reasoning_effort) << "\"}"
+        << ",\"card_defaults\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"reasoning_effort\":\"xhigh\"}"
+        << ",\"reasoning_effort_differs_from_card\":" << (opts_.reasoning_effort != "xhigh" ? "true" : "false")
+        << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
+        << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
+        << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
+        << ",\"honoured_params\":[\"temperature\",\"top_p\",\"min_p\",\"top_k\",\"seed\","
+           "\"max_tokens\",\"max_completion_tokens\",\"stream\",\"stream_options\",\"stop\","
+           "\"reasoning_effort\",\"chat_template_kwargs\",\"tools\",\"tool_choice\"]}";
+    return oss.str();
+  }
+
+  void refresh_snapshots(size_t queue_depth) {
+    const auto st = engine_.memory_stats();
+    const auto snaps = engine_.slot_snapshots();
+    int32_t processing = 0;
+    for (const auto& sl : slots_) {
+      if (sl.job != nullptr) ++processing;
+    }
+
+    std::ostringstream hoss;
+    hoss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
+         << "\",\"backend\":\"" << engine_.backend_name()
+         << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
+         << ",\"slots_total\":" << st.total_slots
+         << ",\"slots_active\":" << st.active_slots
+         << ",\"slots_processing\":" << processing
+         << ",\"queue_depth\":" << queue_depth
+         << ",\"max_ctx\":" << opts_.ctx
+         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
+         << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
+         << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
+         << ",\"kv_swa_resident_bytes\":" << st.kv_swa_resident_bytes << "}";
+
+    std::ostringstream soss;
+    soss << "[";
+    for (size_t i = 0; i < snaps.size(); ++i) {
+      if (i > 0) soss << ",";
+      const auto& s = snaps[i];
+      soss << "{\"id\":" << s.id
+           << ",\"pos\":" << s.pos
+           << ",\"n_ctx\":" << opts_.ctx
+           << ",\"kv_resident_bytes\":" << s.kv_resident_bytes
+           << ",\"idle_s\":" << s.idle_s
+           << ",\"is_processing\":" << (s.in_use ? "true" : "false")
+           << ",\"touched\":" << (s.touched ? "true" : "false") << "}";
+    }
+    soss << "]";
+
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    health_json_ = hoss.str();
+    slots_json_ = soss.str();
+  }
+
+  // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
+  int32_t pick_idle_slot(std::span<const int32_t> ptoks) const {
+    const auto snaps = engine_.slot_snapshots();
+    int32_t best_reuse_slot = -1;
+    int32_t best_reuse = 0;
+    int32_t empty_slot = -1;
+    int32_t lru_slot = -1;
+    int64_t oldest_idle = -1;
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
+      if (engine_.slot_in_use(s)) continue;
+      const int32_t r = engine_.reusable_prefix_len(s, ptoks);
+      if (r > best_reuse) {
+        best_reuse = r;
+        best_reuse_slot = s;
+      }
+      if (static_cast<size_t>(s) < snaps.size()) {
+        if (!snaps[static_cast<size_t>(s)].touched && empty_slot < 0) empty_slot = s;
+        if (lru_slot < 0 || snaps[static_cast<size_t>(s)].idle_s > oldest_idle) {
+          oldest_idle = snaps[static_cast<size_t>(s)].idle_s;
+          lru_slot = s;
+        }
+      } else if (lru_slot < 0) {
+        lru_slot = s;
+      }
+    }
+    if (best_reuse_slot >= 0) return best_reuse_slot;
+    if (empty_slot >= 0) return empty_slot;
+    return lru_slot;
+  }
+
+  void push_sse_delta(MuseJob& job, const MuseStreamChannelParser::Delta& d,
+                      std::vector<std::string>& out_events) {
     if (!d.reasoning.empty()) {
       std::ostringstream oss;
-      oss << "data: {\"id\":\"" << comp_id_ << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-          << json_escape(model_alias_) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-      if (!role_sent_) { oss << "\"role\":\"assistant\","; role_sent_ = true; }
+      oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
+      if (!job.role_sent) { oss << "\"role\":\"assistant\","; job.role_sent = true; }
       oss << "\"reasoning_content\":\"" << json_escape(d.reasoning)
           << "\"},\"finish_reason\":null}]}\n\n";
-      queue_.push_back(oss.str());
+      out_events.push_back(oss.str());
     }
     if (!d.content.empty()) {
       std::ostringstream oss;
-      oss << "data: {\"id\":\"" << comp_id_ << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-          << json_escape(model_alias_) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-      if (!role_sent_) { oss << "\"role\":\"assistant\","; role_sent_ = true; }
+      oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
+      if (!job.role_sent) { oss << "\"role\":\"assistant\","; job.role_sent = true; }
       oss << "\"content\":\"" << json_escape(d.content)
           << "\"},\"finish_reason\":null}]}\n\n";
-      queue_.push_back(oss.str());
+      out_events.push_back(oss.str());
     }
     for (const auto& tc : d.tool_calls) {
-      had_tool_call_ = true;
-      const int32_t idx = tool_idx_++;
+      job.had_tool_call = true;
+      const int32_t idx = job.tool_idx++;
       std::ostringstream oss;
-      oss << "data: {\"id\":\"" << comp_id_ << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-          << json_escape(model_alias_) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-      if (!role_sent_) { oss << "\"role\":\"assistant\","; role_sent_ = true; }
+      oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
+      if (!job.role_sent) { oss << "\"role\":\"assistant\","; job.role_sent = true; }
       oss << "\"tool_calls\":[{\"index\":" << idx << ",\"id\":\"call_muse_" << idx
           << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tc.name)
           << "\",\"arguments\":\"" << json_escape(tc.arguments)
           << "\"}}]},\"finish_reason\":null}]}\n\n";
-      queue_.push_back(oss.str());
+      out_events.push_back(oss.str());
     }
   }
 
-  void enqueue_finish(const std::string& finish_reason) {
-    enqueue_delta(parser_.finish());
-    const std::string fr = had_tool_call_ ? "tool_calls" : finish_reason;
-    std::ostringstream oss;
-    oss << "data: {\"id\":\"" << comp_id_ << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-        << json_escape(model_alias_) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
-        << fr << "\"}]";
-    if (req_.include_usage) {
-      oss << ",\"usage\":{\"prompt_tokens\":" << ptoks_.size()
-          << ",\"completion_tokens\":" << n_gen_
-          << ",\"total_tokens\":" << (ptoks_.size() + static_cast<size_t>(n_gen_))
-          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks_ << "}}";
-    }
-    oss << "}\n\ndata: [DONE]\n\n";
-    queue_.push_back(oss.str());
-    done_ = true;
+  void release_slot(int32_t sid) {
+    slots_[static_cast<size_t>(sid)].job.reset();
+    engine_.set_slot_in_use(sid, false);
   }
 
-  void feed_token_id(int32_t tid) {
-    const std::vector<uint64_t> one_id = {static_cast<uint64_t>(tid)};
-    const std::string piece = kps::keel::detokenize_ids(tok_, one_id);
-    ++n_gen_;
-    auto delta = parser_.feed(piece);
-    if (!req_.stop_seqs.empty() && !delta.content.empty()) {
-      content_acc_ += delta.content;
-      if (check_stop_hit(content_acc_, req_.stop_seqs)) {
-        hit_stop_str_ = true;
+  void finish_slot_job(int32_t sid, const std::string& finish_reason) {
+    auto job = slots_[static_cast<size_t>(sid)].job;
+    release_slot(sid);
+    if (!job) return;
+    std::vector<std::string> events;
+    if (job->req.stream) {
+      push_sse_delta(*job, job->parser.finish(), events);
+      const std::string fr = job->had_tool_call ? "tool_calls" : finish_reason;
+      std::ostringstream oss;
+      oss << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+          << fr << "\"}]";
+      if (job->req.include_usage) {
+        oss << ",\"usage\":{\"prompt_tokens\":" << job->ptoks.size()
+            << ",\"completion_tokens\":" << job->n_gen
+            << ",\"total_tokens\":" << (job->ptoks.size() + static_cast<size_t>(job->n_gen))
+            << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job->cached_toks << "}}";
+      }
+      oss << "}\n\ndata: [DONE]\n\n";
+      events.push_back(oss.str());
+    }
+    {
+      std::lock_guard<std::mutex> lk(job->mu);
+      for (auto& ev : events) job->sse_queue.push_back(std::move(ev));
+      job->finish_reason = finish_reason;
+      job->finished = true;
+    }
+    job->cv.notify_all();
+  }
+
+  void fail_slot_job(int32_t sid, int status, const std::string& msg) {
+    auto job = slots_[static_cast<size_t>(sid)].job;
+    release_slot(sid);
+    if (!job) return;
+    fail_job_detached(*job, status, msg);
+  }
+
+  // Emits one newly generated token for `sid`. Returns true if the job finished and released its slot.
+  bool accept_generated_token(int32_t sid, int32_t tid) {
+    auto& job = *slots_[static_cast<size_t>(sid)].job;
+    if (tid == engine_.arch().eos_token_id || tid == engine_.arch().eot_token_id) {
+      finish_slot_job(sid, "stop");
+      return true;
+    }
+    ++job.n_gen;
+    if (job.req.stream) {
+      const std::vector<uint64_t> one_id = {static_cast<uint64_t>(tid)};
+      const std::string piece = kps::keel::detokenize_ids(tok_, one_id);
+      auto delta = job.parser.feed(piece);
+      if (!job.req.stop_seqs.empty() && !delta.content.empty()) {
+        job.content_acc += delta.content;
+        if (check_stop_hit(job.content_acc, job.req.stop_seqs)) {
+          job.hit_stop_str = true;
+        }
+      }
+      std::vector<std::string> events;
+      push_sse_delta(job, delta, events);
+      if (!events.empty()) {
+        std::lock_guard<std::mutex> lk(job.mu);
+        for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
+        job.cv.notify_one();
+      }
+    } else {
+      job.gen_ids.push_back(static_cast<uint64_t>(tid));
+      if (!job.req.stop_seqs.empty()) {
+        const std::vector<uint64_t> one_id = {static_cast<uint64_t>(tid)};
+        const std::string piece = kps::keel::detokenize_ids(tok_, one_id);
+        auto delta = job.parser.feed(piece);
+        if (!delta.content.empty()) {
+          job.content_acc += delta.content;
+          if (check_stop_hit(job.content_acc, job.req.stop_seqs)) {
+            job.hit_stop_str = true;
+          }
+        }
       }
     }
-    enqueue_delta(delta);
+    if (job.hit_stop_str) {
+      finish_slot_job(sid, "stop");
+      return true;
+    }
+    if (job.n_gen >= job.req.max_tokens) {
+      finish_slot_job(sid, "length");
+      return true;
+    }
+    job.cur_tok = tid;
+    return false;
   }
 
-  bool step_once() {
-    std::lock_guard<std::mutex> lk(engine_mu_);
-    std::string gerr;
-    if (!prefilled_) {
+  void reap_cancelled_slots() {
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      auto& job = slots_[static_cast<size_t>(s)].job;
+      if (job && job->cancelled.load(std::memory_order_acquire)) {
+        auto dead = job;
+        release_slot(s);
+        std::lock_guard<std::mutex> lk(dead->mu);
+        dead->finished = true;
+        dead->cv.notify_all();
+      }
+    }
+  }
+
+  bool has_idle_slot() const {
+    for (const auto& sl : slots_) {
+      if (sl.job == nullptr) return true;
+    }
+    return false;
+  }
+
+  void admit_pending_jobs() {
+    while (has_idle_slot()) {
+      std::shared_ptr<MuseJob> job;
+      size_t q_left = 0;
+      {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        if (pending_.empty()) break;
+        job = std::move(pending_.front());
+        pending_.pop_front();
+        q_left = pending_.size();
+      }
+      if (!job || job->cancelled.load(std::memory_order_acquire)) {
+        if (job) {
+          std::lock_guard<std::mutex> lk(job->mu);
+          job->finished = true;
+          job->cv.notify_all();
+        }
+        continue;
+      }
+
       engine_.evict_idle_slots();
-      slot_id_ = select_best_slot(engine_, ptoks_);
-      need_sample_ = (req_.sampling.temperature > 1e-6);
-      use_dflash2_ = (engine_.has_dflash2() && !need_sample_);
+      const int32_t sid = pick_idle_slot(job->ptoks);
+      if (sid < 0) {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        pending_.push_front(std::move(job));
+        break;
+      }
+
+      // Claim slot exclusively BEFORE prefill so no concurrent/eviction path can touch it.
+      slots_[static_cast<size_t>(sid)].job = job;
+      engine_.set_slot_in_use(sid, true);
+      refresh_snapshots(q_left);
+
+      std::string gerr;
+      int32_t first_tok = 0;
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
-          slot_id_, ptoks_, cur_, cached_toks_, need_sample_ ? &logits : nullptr, gerr);
-      if (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(slot_id_)) {
+          sid, job->ptoks, first_tok, job->cached_toks, job->need_sample ? &logits : nullptr, gerr);
+      while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
         ok = engine_.prefill_with_reuse(
-            slot_id_, ptoks_, cur_, cached_toks_, need_sample_ ? &logits : nullptr, gerr);
+            sid, job->ptoks, first_tok, job->cached_toks, job->need_sample ? &logits : nullptr, gerr);
       }
       if (!ok) {
-        std::ostringstream oss;
-        oss << "data: {\"error\":{\"message\":\"" << json_escape(gerr) << "\"}}\n\ndata: [DONE]\n\n";
-        queue_.push_back(oss.str());
-        done_ = true;
-        return true;
+        fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+        refresh_snapshots(q_left);
+        continue;
       }
-      if (need_sample_) cur_ = sample_logits(logits, req_.sampling, rng_);
-      prefilled_ = true;
-    }
-
-    if (n_gen_ >= req_.max_tokens) {
-      enqueue_finish("length");
-      return true;
-    }
-    if (cur_ == engine_.arch().eos_token_id || cur_ == engine_.arch().eot_token_id) {
-      enqueue_finish("stop");
-      return true;
-    }
-
-    if (use_dflash2_) {
-      feed_token_id(cur_);
-      if (hit_stop_str_) { enqueue_finish("stop"); return true; }
-      if (n_gen_ >= req_.max_tokens) { enqueue_finish("length"); return true; }
-      kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
-      if (!engine_.dflash2_decode_step(slot_id_, cur_, dflash_draft_, sr, gerr)) {
-        enqueue_finish("stop");
-        return true;
+      if (job->need_sample) {
+        first_tok = sample_logits_span(logits, job->req.sampling, job->rng);
       }
-      for (size_t j = 0; j + 1 < sr.committed_tokens.size(); ++j) {
-        const int32_t t = sr.committed_tokens[j];
-        if (t == engine_.arch().eos_token_id || t == engine_.arch().eot_token_id) {
-          enqueue_finish("stop");
-          return true;
+      (void)accept_generated_token(sid, first_tok);
+      refresh_snapshots(q_left);
+    }
+  }
+
+  void worker_loop() {
+    std::vector<int32_t> active_sids;
+    std::vector<int32_t> batch_toks;
+    std::vector<int32_t> out_argmax;
+    std::vector<float> all_logits;
+    const int32_t V = engine_.arch().vocab_size;
+
+    while (true) {
+      reap_cancelled_slots();
+      admit_pending_jobs();
+
+      active_sids.clear();
+      for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+        if (slots_[static_cast<size_t>(s)].job != nullptr) active_sids.push_back(s);
+      }
+
+      if (active_sids.empty()) {
+        engine_.evict_idle_slots();
+        std::unique_lock<std::mutex> lk(q_mu_);
+        if (stop_ && pending_.empty()) break;
+        const size_t qd = pending_.size();
+        lk.unlock();
+        refresh_snapshots(qd);
+        lk.lock();
+        if (pending_.empty() && !stop_) {
+          q_cv_.wait_for(lk, std::chrono::seconds(1), [&]() { return stop_ || !pending_.empty(); });
         }
-        feed_token_id(t);
-        if (hit_stop_str_) { enqueue_finish("stop"); return true; }
-        if (n_gen_ >= req_.max_tokens) { enqueue_finish("length"); return true; }
+        if (stop_ && pending_.empty()) break;
+        continue;
       }
-      cur_ = sr.next_anchor;
-      return true;
+
+      std::string gerr;
+      if (active_sids.size() == 1u) {
+        const int32_t sid = active_sids[0];
+        auto& job = *slots_[static_cast<size_t>(sid)].job;
+        if (!job.need_sample && engine_.slot_dflash2_synced(sid)) {
+          kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
+          bool ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
+          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+            ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
+          }
+          if (!ok) {
+            fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+          } else {
+            for (int32_t t : sr.committed_tokens) {
+              if (accept_generated_token(sid, t)) break;
+            }
+          }
+        } else {
+          const int32_t one[1] = {job.cur_tok};
+          int32_t next_tok = 0;
+          all_logits.clear();
+          bool ok = engine_.prefill_slot(sid, one, next_tok, job.need_sample ? &all_logits : nullptr, gerr);
+          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+            ok = engine_.prefill_slot(sid, one, next_tok, job.need_sample ? &all_logits : nullptr, gerr);
+          }
+          if (!ok) {
+            fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+          } else {
+            if (job.need_sample) {
+              next_tok = sample_logits_span(all_logits, job.req.sampling, job.rng);
+            }
+            (void)accept_generated_token(sid, next_tok);
+          }
+        }
+      } else {
+        batch_toks.resize(active_sids.size());
+        bool any_sample = false;
+        for (size_t b = 0; b < active_sids.size(); ++b) {
+          const auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+          batch_toks[b] = job.cur_tok;
+          if (job.need_sample) any_sample = true;
+        }
+        out_argmax.clear();
+        all_logits.clear();
+        bool ok = engine_.decode_slots_batch(
+            active_sids, batch_toks, out_argmax, any_sample ? &all_logits : nullptr, gerr);
+        while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+          ok = engine_.decode_slots_batch(
+              active_sids, batch_toks, out_argmax, any_sample ? &all_logits : nullptr, gerr);
+        }
+        if (!ok) {
+          const int status = is_oom_error(gerr) ? 507 : 503;
+          for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+        } else {
+          for (size_t b = 0; b < active_sids.size(); ++b) {
+            const int32_t sid = active_sids[b];
+            auto& job = *slots_[static_cast<size_t>(sid)].job;
+            int32_t next_tok = out_argmax[b];
+            if (job.need_sample) {
+              const std::span<const float> row(
+                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+              next_tok = sample_logits_span(row, job.req.sampling, job.rng);
+            }
+            (void)accept_generated_token(sid, next_tok);
+          }
+        }
+      }
+
+      size_t qd = 0;
+      {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        qd = pending_.size();
+      }
+      refresh_snapshots(qd);
     }
 
-    feed_token_id(cur_);
-    if (hit_stop_str_) { enqueue_finish("stop"); return true; }
-    if (n_gen_ >= req_.max_tokens) { enqueue_finish("length"); return true; }
-    const int32_t one[1] = {cur_};
-    std::vector<float> logits;
-    if (!engine_.prefill_slot(slot_id_, one, cur_, need_sample_ ? &logits : nullptr, gerr)) {
-      enqueue_finish("stop");
-      return true;
+    // Drain any remaining queued or active jobs cleanly on shutdown.
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      if (slots_[static_cast<size_t>(s)].job != nullptr) {
+        fail_slot_job(s, 503, "server shutting down");
+      }
     }
-    if (need_sample_) cur_ = sample_logits(logits, req_.sampling, rng_);
-    return true;
+    std::deque<std::shared_ptr<MuseJob>> leftover;
+    {
+      std::lock_guard<std::mutex> lk(q_mu_);
+      leftover.swap(pending_);
+    }
+    for (auto& j : leftover) {
+      if (j) fail_job_detached(*j, 503, "server shutting down");
+    }
   }
 
   kps::keel::MuseGlimmerEngine& engine_;
-  std::mutex& engine_mu_;
   const kps::keel::TokenizerTable& tok_;
-  std::string model_alias_;
-  std::string comp_id_;
-  int32_t dflash_draft_ = 15;
-  std::vector<int32_t> ptoks_;
-  ParsedChatRequest req_;
-  std::mt19937_64 rng_;
-  MuseStreamChannelParser parser_{};
-  std::deque<std::string> queue_;
-  std::atomic<bool> cancelled_{false};
-  bool prefilled_ = false;
-  bool done_ = false;
-  bool role_sent_ = false;
-  bool had_tool_call_ = false;
-  bool need_sample_ = false;
-  bool use_dflash2_ = false;
-  bool hit_stop_str_ = false;
-  int32_t slot_id_ = 0;
-  int32_t cur_ = 0;
-  int32_t cached_toks_ = 0;
-  int32_t n_gen_ = 0;
-  int32_t tool_idx_ = 0;
-  std::string content_acc_;
+  const CliOptions& opts_;
+  std::vector<SlotEntry> slots_;
+
+  mutable std::mutex snap_mu_;
+  std::string health_json_;
+  std::string props_json_;
+  std::string slots_json_;
+
+  std::mutex q_mu_;
+  std::condition_variable q_cv_;
+  std::deque<std::shared_ptr<MuseJob>> pending_;
+  bool stop_ = false;
+  std::thread worker_;
 };
 
 int run_benchmark(kps::keel::MuseGlimmerEngine& engine, const CliOptions& opts) {
@@ -1223,75 +1603,16 @@ int main(int argc, char** argv) {
   }
 
   if (opts.serve) {
-    std::mutex engine_mu;
+    MuseScheduler sched(engine, tok, opts);
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;
-    cfg.workers = std::max(2, opts.slots);
+    cfg.workers = std::max<uint64_t>(16u, static_cast<uint64_t>(opts.slots) * 2u + 8u);
     kps::serve::HttpEdge edge(cfg);
 
-    edge.set_health_handler([&]() {
-      std::lock_guard<std::mutex> lk(engine_mu);
-      engine.evict_idle_slots();
-      const auto st = engine.memory_stats();
-      std::ostringstream oss;
-      oss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts.alias)
-          << "\",\"backend\":\"" << engine.backend_name()
-          << "\",\"dflash2_enabled\":" << (engine.has_dflash2() ? "true" : "false")
-          << ",\"elastic_kv\":" << (opts.elastic_kv ? "true" : "false")
-          << ",\"slots_total\":" << st.total_slots << ",\"slots_active\":" << st.active_slots
-          << ",\"max_ctx\":" << opts.ctx
-          << ",\"slot_idle_ttl_s\":" << opts.slot_idle_ttl_s
-          << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
-          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
-          << ",\"kv_swa_resident_bytes\":" << st.kv_swa_resident_bytes << "}";
-      return oss.str();
-    });
-
-    edge.set_props_handler([&]() {
-      std::lock_guard<std::mutex> lk(engine_mu);
-      const auto st = engine.memory_stats();
-      std::ostringstream oss;
-      oss << "{\"model\":\"" << json_escape(opts.alias)
-          << "\",\"backend\":\"" << engine.backend_name()
-          << "\",\"total_slots\":" << st.total_slots
-          << ",\"default_generation_settings\":{\"n_ctx\":" << opts.ctx
-          << ",\"max_tokens\":" << opts.max_tokens
-          << ",\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"min_p\":0.0"
-          << ",\"reasoning_effort\":\"" << json_escape(opts.reasoning_effort) << "\"}"
-          << ",\"card_defaults\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"reasoning_effort\":\"xhigh\"}"
-          << ",\"reasoning_effort_differs_from_card\":" << (opts.reasoning_effort != "xhigh" ? "true" : "false")
-          << ",\"elastic_kv\":" << (opts.elastic_kv ? "true" : "false")
-          << ",\"dflash2_enabled\":" << (engine.has_dflash2() ? "true" : "false")
-          << ",\"dflash2_draft\":" << (engine.has_dflash2() ? opts.dflash_draft : 0)
-          << ",\"slot_idle_ttl_s\":" << opts.slot_idle_ttl_s
-          << ",\"honoured_params\":[\"temperature\",\"top_p\",\"min_p\",\"top_k\",\"seed\","
-             "\"max_tokens\",\"max_completion_tokens\",\"stream\",\"stream_options\",\"stop\","
-             "\"reasoning_effort\",\"chat_template_kwargs\",\"tools\",\"tool_choice\"]}";
-      return oss.str();
-    });
-
-    edge.set_slots_handler([&]() {
-      std::lock_guard<std::mutex> lk(engine_mu);
-      engine.evict_idle_slots();
-      const auto snaps = engine.slot_snapshots();
-      std::ostringstream oss;
-      oss << "[";
-      for (size_t i = 0; i < snaps.size(); ++i) {
-        if (i > 0) oss << ",";
-        const auto& s = snaps[i];
-        oss << "{\"id\":" << s.id
-            << ",\"pos\":" << s.pos
-            << ",\"n_ctx\":" << opts.ctx
-            << ",\"kv_resident_bytes\":" << s.kv_resident_bytes
-            << ",\"idle_s\":" << s.idle_s
-            << ",\"is_processing\":" << (s.in_use ? "true" : "false")
-            << ",\"touched\":" << (s.touched ? "true" : "false") << "}";
-      }
-      oss << "]";
-      return oss.str();
-    });
-
+    edge.set_health_handler([&]() { return sched.health_json(); });
+    edge.set_props_handler([&]() { return sched.props_json(); });
+    edge.set_slots_handler([&]() { return sched.slots_json(); });
     edge.set_models_handler([&]() {
       return std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") + json_escape(opts.alias) +
              "\",\"object\":\"model\",\"owned_by\":\"annul\"}]}";
@@ -1328,92 +1649,33 @@ int main(int argc, char** argv) {
       }
 
       const std::string comp_id = "chatcmpl-muse-" + std::to_string(g_completion_seq.fetch_add(1));
+      const size_t prompt_tok_count = ptoks.size();
+      const bool want_stream = req.stream;
+      auto job = std::make_shared<MuseJob>(comp_id, std::move(ptoks), std::move(req));
+      sched.enqueue(job);
 
-      if (req.stream) {
+      if (want_stream) {
         res.http_status = 200;
-        res.stream = std::make_shared<MuseSseStream>(
-            engine, engine_mu, tok, opts.alias, comp_id, opts.dflash_draft,
-            std::move(ptoks), std::move(req));
+        res.stream = std::make_shared<MuseJobSseStream>(std::move(job));
         return res;
       }
 
-      std::vector<uint64_t> gen_ids;
-      int32_t cached_toks = 0;
-      std::string gerr;
-      std::string finish_reason = "stop";
       {
-        std::lock_guard<std::mutex> lk(engine_mu);
-        engine.evict_idle_slots();
-        const int32_t best_slot = select_best_slot(engine, ptoks);
-        int32_t cur = 0;
-        std::vector<float> logits;
-        const bool need_sample = (req.sampling.temperature > 1e-6);
-        const bool use_dflash2 = (engine.has_dflash2() && !need_sample);
-
-        bool ok = engine.prefill_with_reuse(
-            best_slot, ptoks, cur, cached_toks, need_sample ? &logits : nullptr, gerr);
-        if (!ok && is_oom_error(gerr) && engine.evict_lru_slot(best_slot)) {
-          ok = engine.prefill_with_reuse(
-              best_slot, ptoks, cur, cached_toks, need_sample ? &logits : nullptr, gerr);
-        }
-        if (!ok) {
-          res.http_status = is_oom_error(gerr) ? 507 : 503;
-          res.is_error = true;
-          res.body = "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}";
-          return res;
-        }
-
-        std::mt19937_64 rng(req.sampling.seeded ? req.sampling.seed
-                                                : static_cast<uint64_t>(std::random_device{}()));
-        if (need_sample) cur = sample_logits(logits, req.sampling, rng);
-
-        if (use_dflash2) {
-          while (static_cast<int32_t>(gen_ids.size()) < req.max_tokens) {
-            if (cur == engine.arch().eos_token_id || cur == engine.arch().eot_token_id) break;
-            gen_ids.push_back(static_cast<uint64_t>(cur));
-            if (static_cast<int32_t>(gen_ids.size()) >= req.max_tokens) { finish_reason = "length"; break; }
-            kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
-            if (!engine.dflash2_decode_step(best_slot, cur, opts.dflash_draft, sr, gerr)) {
-              res.http_status = is_oom_error(gerr) ? 507 : 503;
-              res.is_error = true;
-              res.body = "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}";
-              return res;
-            }
-            bool hit_stop = false;
-            for (size_t j = 0; j + 1 < sr.committed_tokens.size(); ++j) {
-              const int32_t t = sr.committed_tokens[j];
-              if (t == engine.arch().eos_token_id || t == engine.arch().eot_token_id) { hit_stop = true; break; }
-              gen_ids.push_back(static_cast<uint64_t>(t));
-              if (static_cast<int32_t>(gen_ids.size()) >= req.max_tokens) {
-                finish_reason = "length";
-                hit_stop = true;
-                break;
-              }
-            }
-            if (hit_stop) break;
-            cur = sr.next_anchor;
-          }
-        } else {
-          for (int32_t i = 0; i < req.max_tokens; ++i) {
-            if (cur == engine.arch().eos_token_id || cur == engine.arch().eot_token_id) break;
-            gen_ids.push_back(static_cast<uint64_t>(cur));
-            if (static_cast<int32_t>(gen_ids.size()) >= req.max_tokens) { finish_reason = "length"; break; }
-            const int32_t one[1] = {cur};
-            if (!engine.prefill_slot(best_slot, one, cur, need_sample ? &logits : nullptr, gerr)) {
-              res.http_status = is_oom_error(gerr) ? 507 : 503;
-              res.is_error = true;
-              res.body = "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}";
-              return res;
-            }
-            if (need_sample) cur = sample_logits(logits, req.sampling, rng);
-          }
-        }
+        std::unique_lock<std::mutex> lk(job->mu);
+        job->cv.wait(lk, [&]() { return job->finished; });
+      }
+      if (job->failed) {
+        res.http_status = job->http_status;
+        res.is_error = true;
+        res.body = "{\"error\":{\"message\":\"" + json_escape(job->error_msg) + "\"}}";
+        return res;
       }
 
-      const std::string raw = kps::keel::detokenize_ids(tok, gen_ids);
+      const std::string raw = kps::keel::detokenize_ids(tok, job->gen_ids);
       auto parsed = parse_muse_channels(raw);
-      if (!req.stop_seqs.empty()) {
-        if (check_stop_hit(parsed.content, req.stop_seqs)) finish_reason = "stop";
+      std::string finish_reason = job->finish_reason;
+      if (!job->req.stop_seqs.empty()) {
+        if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
       }
       if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
 
@@ -1439,9 +1701,9 @@ int main(int argc, char** argv) {
         oss << "]";
       }
       oss << "},\"finish_reason\":\"" << finish_reason << "\"}],\"usage\":{\"prompt_tokens\":"
-          << ptoks.size() << ",\"completion_tokens\":" << gen_ids.size()
-          << ",\"total_tokens\":" << (ptoks.size() + gen_ids.size())
-          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}}}";
+          << prompt_tok_count << ",\"completion_tokens\":" << job->gen_ids.size()
+          << ",\"total_tokens\":" << (prompt_tok_count + job->gen_ids.size())
+          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job->cached_toks << "}}}";
       res.http_status = 200;
       res.body = oss.str();
       return res;
@@ -1450,14 +1712,17 @@ int main(int argc, char** argv) {
     g_active_edge.store(&edge, std::memory_order_release);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    std::cerr << "[annul_muse] listening on http://" << opts.host << ":" << opts.port << "\n";
+    std::cerr << "[annul_muse] listening on http://" << opts.host << ":" << opts.port
+              << " (workers=" << cfg.workers << " slots=" << opts.slots << ")\n";
     std::string edge_err;
     if (!edge.start(&edge_err)) {
       std::cerr << "[annul_muse] server failed: " << edge_err << "\n";
+      sched.stop();
       return 1;
     }
     edge.serve_forever();
     edge.stop();
+    sched.stop();
     return 0;
   }
 
