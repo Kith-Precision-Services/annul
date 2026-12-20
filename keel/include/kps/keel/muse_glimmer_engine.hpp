@@ -7542,13 +7542,14 @@ class MuseGlimmerEngine {
                       static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
         }
         if (M == 1) {
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           const uint32_t gemv_gx = static_cast<uint32_t>((N_dim + 7) / 8);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          const uint16_t gemv_bx = 128;
 #else
-          const uint32_t gemv_gx = static_cast<uint32_t>((N_dim + 3) / 4);
+          const uint16_t gemv_bx = 256;
 #endif
           return emit(k_.had128s4_gemv_m1_q8,
-                      gemv_gx, 1, 1, 128, 1, 1,
+                      gemv_gx, 1, 1, gemv_bx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                kp.push<int32_t>(mat.sc_stride, err) &&
@@ -8465,7 +8466,11 @@ class MuseGlimmerEngine {
                              kp.push_ptr(x_gs_va, err) &&
                              kp.push<int32_t>(1, err) && kp.push<int32_t>(D, err);
                     }) ||
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
               !emit(k_.had128s4_mlp_gu_swiglu_m1_q8, static_cast<uint32_t>((H + 127) / 128), 1, 1, 256, 1, 1,
+#else
+              !emit(k_.had128s4_mlp_gu_swiglu_m1_q8, static_cast<uint32_t>((H + 127) / 128), 1, 1, 128, 1, 1,
+#endif
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(dl.mlp_gu.va, err) &&
                              kp.push_ptr(dl.mlp_gu.sc_va, err) &&
