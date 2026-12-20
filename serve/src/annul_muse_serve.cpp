@@ -98,6 +98,7 @@ struct CliOptions {
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   double lm_head_shortlist_margin{0.0};
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
+  kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
   std::string prompt;
   std::string reasoning_effort{"low"};
@@ -146,6 +147,7 @@ void print_usage(const char* argv0) {
       << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"
       << "  --lm-head-shortlist-margin <F> Optional 2b margin fallback threshold (default: 0.0)\n"
       << "  --prefill-mode <m>     AMD gfx1151 / CUDA sm_80+ prefill engine: exact|iu8|iu4 (default: exact)\n"
+      << "  --prefill-shadow <m>   Prefill weight buffer mode: auto|persistent|stream (default: auto)\n"
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
@@ -349,6 +351,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       else { err = "invalid --prefill-mode (expected exact, iu8, or iu4)"; return false; }
     } else if (arg == "--prefill-iu4") {
       opts.prefill_mode = kps::keel::MusePrefillQuantMode::Had128Iu4G128;
+    } else if (arg == "--prefill-shadow") {
+      auto v = need_val(arg);
+      if (v == "auto") opts.prefill_shadow = kps::keel::MusePrefillShadowMode::Auto;
+      else if (v == "persistent") opts.prefill_shadow = kps::keel::MusePrefillShadowMode::Persistent;
+      else if (v == "stream") opts.prefill_shadow = kps::keel::MusePrefillShadowMode::Stream;
+      else { err = "invalid --prefill-shadow (expected auto, persistent, or stream)"; return false; }
     } else if (arg == "--no-prefill-iu4") {
       opts.prefill_mode = kps::keel::MusePrefillQuantMode::Exact;
     } else if (arg == "--prefill-iu4-clip") {
@@ -5496,6 +5504,7 @@ int main(int argc, char** argv) {
   init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
   init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
   init_opts.prefill_mode = opts.prefill_mode;
+  init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.hsaco_path = opts.hsaco_path;
@@ -5511,8 +5520,9 @@ int main(int argc, char** argv) {
     const char* mname = (engine.active_prefill_mode() == kps::keel::MusePrefillQuantMode::Had128Iu4G128)
         ? "Had128+g128 INT4"
         : "Had128+g256 INT8";
+    const char* sname = engine.prefill_shadow_streaming() ? "stream scratch" : "persistent shadow";
     std::cerr << "[annul_muse] prefill " << mname << " active ("
-              << (engine.prefill_shadow_bytes() >> 20) << " MiB shadow)\n";
+              << (engine.prefill_shadow_bytes() >> 20) << " MiB " << sname << ")\n";
   }
   if (engine.has_runtime_lora()) {
     for (const auto& info : engine.runtime_lora_infos()) {
