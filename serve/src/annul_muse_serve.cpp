@@ -2461,6 +2461,18 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
 // Single-GPU-thread continuous-batching scheduler with strict Idle/Active slot ownership,
 // multi-slot batched decode (decode_slots_batch), safe solo DFlash-2 fast path, and
 // lock-free microsecond /health, /props, and /slots snapshots.
+// Rotates overflowed active slots round-robin before capping at eff_cap to prevent tail starvation.
+void apply_eff_cap_fair(std::vector<int32_t>& active_sids, size_t eff_cap, size_t& rr_cursor) {
+  if (eff_cap == 0u || active_sids.size() <= eff_cap) return;
+  const size_t shift = rr_cursor++ % active_sids.size();
+  if (shift != 0u) {
+    std::rotate(active_sids.begin(),
+                active_sids.begin() + static_cast<std::ptrdiff_t>(shift),
+                active_sids.end());
+  }
+  active_sids.resize(eff_cap);
+}
+
 class MuseScheduler {
  public:
   MuseScheduler(
@@ -3155,9 +3167,7 @@ class MuseScheduler {
       const int32_t total_demand =
           static_cast<int32_t>(active_sids.size()) + static_cast<int32_t>(q_demand);
       const int32_t eff_cap = effective_max_active_decode();
-      if (static_cast<int32_t>(active_sids.size()) > eff_cap) {
-        active_sids.resize(static_cast<size_t>(eff_cap));
-      }
+      apply_eff_cap_fair(active_sids, static_cast<size_t>(std::max<int32_t>(1, eff_cap)), overflow_rr_cursor_);
 
       int32_t step_b = 0;
       int32_t step_toks_per_slot = 0;
@@ -3544,6 +3554,7 @@ class MuseScheduler {
   int32_t gov_cur_b_{0};
   int32_t gov_steps_at_b_{0};
   int32_t probe_cooldown_{0};
+  size_t overflow_rr_cursor_{0};
   double gov_ewma_ms_{0.0};
   class BatchSamplerPool {
    public:
@@ -4280,7 +4291,29 @@ int run_self_test() {
               << sparse_ms << " ms  (" << (dense_ms / std::max(1e-6, sparse_ms)) << "x faster)\n";
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler)\n";
+  // Verify overflow round-robin slot rotation prevents tail-slot starvation on cap downshift.
+  {
+    std::vector<int32_t> counts(17, 0);
+    size_t cursor = 0;
+    for (int32_t step = 0; step < 17; ++step) {
+      std::vector<int32_t> sids(17);
+      std::iota(sids.begin(), sids.end(), 0);
+      apply_eff_cap_fair(sids, 16u, cursor);
+      if (sids.size() != 16u) {
+        std::cerr << "[annul_muse] self-test failed: apply_eff_cap_fair wrong size\n";
+        return 1;
+      }
+      for (int32_t id : sids) ++counts[static_cast<size_t>(id)];
+    }
+    for (int32_t id = 0; id < 17; ++id) {
+      if (counts[static_cast<size_t>(id)] != 16) {
+        std::cerr << "[annul_muse] self-test failed: slot " << id << " served " << counts[static_cast<size_t>(id)] << "/17\n";
+        return 1;
+      }
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap)\n";
   return 0;
 }
 
