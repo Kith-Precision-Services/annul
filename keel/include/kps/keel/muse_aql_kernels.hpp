@@ -5475,14 +5475,23 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_topk_f32(
 // ===========================================================================
 
 // ---------------------------------------------------------------------------
-// 16a. SoloSpec LoRA Hooks: z[M, rank] = x @ A^T, y += (z @ B^T) * lora_scale.
-//   k_muse_lora_down:   Grid: (rank, M, 1), Block: 256.
-//   k_muse_lora_up_add: Grid: ((out_dim + 15) / 16, M, 1), Block: 128 (8 threads/row).
+// 16a. SoloSpec (FP16) & Runtime (FP32) LoRA Hooks:
+//      z[M, rank] = x @ A^T, y += (z @ B^T) * lora_scale.
+//   k_muse_lora_down[_f32]:   Grid: (rank, M, 1), Block: 256.
+//   k_muse_lora_up_add[_f32]: Grid: ((out_dim + 15) / 16, M, 1), Block: 128 (8 threads/row).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256) k_muse_lora_down(
+__device__ __forceinline__ float muse_lora_elem_to_f32(uint16_t v) {
+  return dev_f16_to_f32(v);
+}
+__device__ __forceinline__ float muse_lora_elem_to_f32(float v) {
+  return v;
+}
+
+template <typename WeightT>
+__device__ __forceinline__ void muse_lora_down_body(
     const float* __restrict__ x_f32,     // nullable (if null, reads x_f16)
     const uint16_t* __restrict__ x_f16,  // nullable
-    const uint16_t* __restrict__ a_f16,  // [rank, in_dim] FP16
+    const WeightT* __restrict__ a_w,     // [rank, in_dim]
     float* __restrict__ z_f32,           // [M, rank] FP32
     int32_t M,
     int32_t in_dim,
@@ -5494,18 +5503,18 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_lora_down(
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
-  const uint16_t* arow = a_f16 + static_cast<size_t>(r) * in_dim;
+  const WeightT* arow = a_w + static_cast<size_t>(r) * in_dim;
 
   float acc = 0.0f;
   if (x_f32) {
     const float* xm = x_f32 + static_cast<size_t>(m) * in_dim;
     for (int32_t c = tid; c < in_dim; c += 256) {
-      acc = fmaf(xm[c], dev_f16_to_f32(arow[c]), acc);
+      acc = fmaf(xm[c], muse_lora_elem_to_f32(arow[c]), acc);
     }
   } else if (x_f16) {
     const uint16_t* xm = x_f16 + static_cast<size_t>(m) * in_dim;
     for (int32_t c = tid; c < in_dim; c += 256) {
-      acc = fmaf(dev_f16_to_f32(xm[c]), dev_f16_to_f32(arow[c]), acc);
+      acc = fmaf(dev_f16_to_f32(xm[c]), muse_lora_elem_to_f32(arow[c]), acc);
     }
   }
   acc = muse_wave_sum(acc);
@@ -5518,9 +5527,10 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_lora_down(
   }
 }
 
-extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add(
+template <typename WeightT>
+__device__ __forceinline__ void muse_lora_up_add_body(
     const float* __restrict__ z_f32,     // [M, rank] FP32
-    const uint16_t* __restrict__ b_f16,  // [out_dim, rank] FP16
+    const WeightT* __restrict__ b_w,     // [out_dim, rank]
     float* __restrict__ y,               // [M, y_stride] F32 (updated in-place!)
     int32_t y_stride,
     int32_t M,
@@ -5541,11 +5551,11 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add(
   __syncthreads();
 
   if (o >= out_dim) return;
-  const uint16_t* brow = b_f16 + static_cast<size_t>(o) * rank;
+  const WeightT* brow = b_w + static_cast<size_t>(o) * rank;
   float acc = 0.0f;
   for (int32_t r = l8; r < rank; r += 8) {
     const float zv = (r < 256) ? s_z[r] : zm[r];
-    acc = fmaf(zv, dev_f16_to_f32(brow[r]), acc);
+    acc = fmaf(zv, muse_lora_elem_to_f32(brow[r]), acc);
   }
   acc += __shfl_xor(acc, 4, 8);
   acc += __shfl_xor(acc, 2, 8);
@@ -5553,6 +5563,52 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add(
   if (l8 == 0) {
     y[static_cast<size_t>(m) * y_stride + o] += acc * lora_scale;
   }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_lora_down(
+    const float* __restrict__ x_f32,     // nullable (if null, reads x_f16)
+    const uint16_t* __restrict__ x_f16,  // nullable
+    const uint16_t* __restrict__ a_f16,  // [rank, in_dim] FP16
+    float* __restrict__ z_f32,           // [M, rank] FP32
+    int32_t M,
+    int32_t in_dim,
+    int32_t rank) {
+  muse_lora_down_body<uint16_t>(x_f32, x_f16, a_f16, z_f32, M, in_dim, rank);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add(
+    const float* __restrict__ z_f32,     // [M, rank] FP32
+    const uint16_t* __restrict__ b_f16,  // [out_dim, rank] FP16
+    float* __restrict__ y,               // [M, y_stride] F32 (updated in-place!)
+    int32_t y_stride,
+    int32_t M,
+    int32_t out_dim,
+    int32_t rank,
+    float lora_scale) {
+  muse_lora_up_add_body<uint16_t>(z_f32, b_f16, y, y_stride, M, out_dim, rank, lora_scale);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_lora_down_f32(
+    const float* __restrict__ x_f32,     // nullable (if null, reads x_f16)
+    const uint16_t* __restrict__ x_f16,  // nullable
+    const float* __restrict__ a_f32,     // [rank, in_dim] FP32
+    float* __restrict__ z_f32,           // [M, rank] FP32
+    int32_t M,
+    int32_t in_dim,
+    int32_t rank) {
+  muse_lora_down_body<float>(x_f32, x_f16, a_f32, z_f32, M, in_dim, rank);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add_f32(
+    const float* __restrict__ z_f32,     // [M, rank] FP32
+    const float* __restrict__ b_f32,     // [out_dim, rank] FP32
+    float* __restrict__ y,               // [M, y_stride] F32 (updated in-place!)
+    int32_t y_stride,
+    int32_t M,
+    int32_t out_dim,
+    int32_t rank,
+    float lora_scale) {
+  muse_lora_up_add_body<float>(z_f32, b_f32, y, y_stride, M, out_dim, rank, lora_scale);
 }
 
 // ---------------------------------------------------------------------------

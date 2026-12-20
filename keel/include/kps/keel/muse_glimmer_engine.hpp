@@ -131,6 +131,35 @@ enum class MuseWeightMode : uint8_t {
   Bf16 = 1,   // Unquantized BF16 (for exact small/synthetic parity verification)
 };
 
+struct MuseRuntimeLoraSpec {
+  std::string path;
+  float scale = 1.0f;
+};
+
+struct MuseRuntimeLoraInfo {
+  std::string path;
+  int32_t rank = 0;
+  float alpha = 0.0f;
+  float user_scale = 1.0f;
+  float effective_scale = 1.0f;
+  size_t sites = 0;
+  std::string config_source;
+};
+
+enum class MuseRuntimeLoraProj : uint8_t {
+  Q = 0,
+  K = 1,
+  V = 2,
+  O = 3,
+  AttnGate = 4,
+  MlpGate = 5,
+  MlpUp = 6,
+  MlpDown = 7,
+  Count = 8,
+};
+
+inline constexpr size_t kMuseRuntimeLoraProjCount = static_cast<size_t>(MuseRuntimeLoraProj::Count);
+
 struct MuseInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 131072;
@@ -145,6 +174,7 @@ struct MuseInitOptions {
   int64_t kv_pool_tokens = 0;      // >0: explicit shared Full-KV token budget across all slots
   int32_t min_free_ram_mib = 8192; // Auto pool headroom MiB when elastic_kv && kv_pool_* == 0 (0 = off)
   std::string keep_bf16_o_proj;    // Optional layer spec (e.g. "48-51") whose o_proj stays BF16 under Mxfp4
+  std::vector<MuseRuntimeLoraSpec> runtime_loras;  // Optional zero-repack FP32 runtime LoRA overlays
   MuseWeightMode weight_mode = MuseWeightMode::Mxfp4;
   tq_kv::VellumKvQuantMode kv_quant = tq_kv::VellumKvQuantMode::FP16;
   std::string hsaco_path;
@@ -461,13 +491,15 @@ class MuseGlimmerEngine {
         }
       }
       if (use_amuse) {
-        return load_target_amuse_aql(amuse_path, arch, err);
+        if (!load_target_amuse_aql(amuse_path, arch, err)) return false;
+        return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
       }
     }
 #endif
     auto archive = std::make_unique<MuseSafetensorsArchive>();
     if (!archive->open_directory(model_dir, err)) return false;
-    return load_from_archive(std::move(archive), arch, err);
+    if (!load_from_archive(std::move(archive), arch, err)) return false;
+    return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
   }
 
   bool load_from_memory(
@@ -480,7 +512,8 @@ class MuseGlimmerEngine {
     }
     auto archive = std::make_unique<MuseSafetensorsArchive>();
     if (!archive->add_memory_buffer(safetensors_blob, "memory.safetensors", err)) return false;
-    return load_from_archive(std::move(archive), arch, err);
+    if (!load_from_archive(std::move(archive), arch, err)) return false;
+    return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
   }
 
   [[nodiscard]] bool has_dflash2() const noexcept { return dflash2_loaded_; }
@@ -786,6 +819,8 @@ class MuseGlimmerEngine {
       solospec_dev_layers_.clear();
       solospec_loaded_ = false;
       solospec_active_layers_.clear();
+      gpu_free(runtime_lora_slab_);
+      runtime_lora_dev_layers_.clear();
       gpu_free(scratch_buf_);
       gpu_free(logits_buf_);
       gpu_free(kernarg_buf_);
@@ -814,6 +849,10 @@ class MuseGlimmerEngine {
 #endif
     model_loaded_ = false;
     initialized_ = false;
+    runtime_lora_layers_.clear();
+    runtime_lora_infos_.clear();
+    runtime_lora_loaded_ = false;
+    runtime_lora_generation_ = 0;
   }
 
   // Prefill (or continue) a single slot with `tokens`, returning next greedy token + optional logits.
@@ -927,6 +966,435 @@ class MuseGlimmerEngine {
     std::array<solospec::SoloSpecCarrySlot, kMaxGraphTokens> soft_slots{};  // optional soft-embed carry (count > 0)
     bool apply_lora = true;                                     // apply SoloSpec LoRA only to rows [V .. V+C-1]
   };
+
+  [[nodiscard]] bool has_runtime_lora() const noexcept { return runtime_lora_loaded_; }
+  [[nodiscard]] const std::vector<MuseRuntimeLoraInfo>& runtime_lora_infos() const noexcept {
+    return runtime_lora_infos_;
+  }
+
+  void clear_runtime_loras() noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    if (gpu_ready()) {
+      clear_graph_cache();
+      gpu_free(runtime_lora_slab_);
+    }
+    runtime_lora_dev_layers_.clear();
+#endif
+    runtime_lora_layers_.clear();
+    runtime_lora_infos_.clear();
+    runtime_lora_loaded_ = false;
+    ++runtime_lora_generation_;
+  }
+
+ private:
+  struct RuntimeLoraSite {
+    int32_t rank = 0;
+    int32_t in_dim = 0;
+    int32_t out_dim = 0;
+    float scale = 1.0f;
+    std::vector<float> a_f32;  // [rank, in_dim]
+    std::vector<float> b_f32;  // [out_dim, rank]
+  };
+
+  struct RuntimeLoraLayer {
+    std::array<std::vector<RuntimeLoraSite>, kMuseRuntimeLoraProjCount> projs{};
+    bool has_any = false;
+    bool has_mlp_gu = false;
+    bool has_mlp_down = false;
+  };
+
+ public:
+  bool load_runtime_loras(const std::vector<MuseRuntimeLoraSpec>& specs, std::string& err) {
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: load base model before loading runtime LoRA adapters";
+      return false;
+    }
+    if (specs.empty()) {
+      clear_runtime_loras();
+      return true;
+    }
+
+    const int32_t nl = arch_.n_layers;
+    const int32_t D = arch_.dim;
+    const int32_t H = arch_.intermediate_size;
+    const int32_t qdim = arch_.n_heads * arch_.head_dim;
+    const int32_t kvdim = arch_.n_kv_heads * arch_.head_dim;
+
+    auto expected_dims = [&](MuseRuntimeLoraProj proj, int32_t& in_d, int32_t& out_d) {
+      switch (proj) {
+        case MuseRuntimeLoraProj::Q:
+        case MuseRuntimeLoraProj::AttnGate:
+          in_d = D; out_d = qdim; return;
+        case MuseRuntimeLoraProj::K:
+        case MuseRuntimeLoraProj::V:
+          in_d = D; out_d = kvdim; return;
+        case MuseRuntimeLoraProj::O:
+          in_d = qdim; out_d = D; return;
+        case MuseRuntimeLoraProj::MlpGate:
+        case MuseRuntimeLoraProj::MlpUp:
+          in_d = D; out_d = H; return;
+        case MuseRuntimeLoraProj::MlpDown:
+          in_d = H; out_d = D; return;
+        case MuseRuntimeLoraProj::Count:
+          break;
+      }
+      in_d = 0; out_d = 0;
+    };
+
+    auto parse_runtime_lora_name = [&](std::string_view name,
+                                       int32_t& out_layer,
+                                       MuseRuntimeLoraProj& out_proj,
+                                       bool& out_is_b,
+                                       bool& out_recognized,
+                                       std::string& perr) -> bool {
+      out_recognized = false;
+      const auto parts = solospec::detail::split_dot(name);
+      int role = 0;
+      bool in_mlp = false;
+      bool in_attn = false;
+      for (const auto tok : parts) {
+        if (tok == "lora_A" || tok == "lora_a") role = 1;
+        else if (tok == "lora_B" || tok == "lora_b") role = 2;
+        if (tok == "mlp" || tok == "ffn" || tok == "moe" || tok == "experts" ||
+            tok == "feed_forward" || tok == "block_sparse_moe") {
+          in_mlp = true;
+        }
+        if (tok == "self_attn" || tok == "attn" || tok == "attention") {
+          in_attn = true;
+        }
+      }
+      if (role == 0) return true;  // non-LoRA metadata/auxiliary tensor
+
+      int32_t layer_idx = -1;
+      for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        if (parts[i] == "layers" || parts[i] == "blk" || parts[i] == "blocks" || parts[i] == "h") {
+          if (const auto idx = solospec::detail::parse_nonneg_int(parts[i + 1])) {
+            layer_idx = *idx;
+            break;
+          }
+        }
+      }
+      if (layer_idx < 0 || layer_idx >= nl) {
+        perr = "runtime LoRA tensor has missing or out-of-range layer index (n_layers=" +
+               std::to_string(nl) + "): " + std::string(name);
+        return false;
+      }
+
+      MuseRuntimeLoraProj proj = MuseRuntimeLoraProj::Count;
+      for (const auto tok : parts) {
+        if (tok == "q_proj" || tok == "attn_q") {
+          proj = MuseRuntimeLoraProj::Q;
+        } else if (tok == "k_proj" || tok == "attn_k") {
+          proj = MuseRuntimeLoraProj::K;
+        } else if (tok == "v_proj" || tok == "attn_v") {
+          proj = MuseRuntimeLoraProj::V;
+        } else if (tok == "o_proj" || tok == "attn_output") {
+          proj = MuseRuntimeLoraProj::O;
+        } else if (tok == "attn_gate" || tok == "gate_attn") {
+          proj = MuseRuntimeLoraProj::AttnGate;
+        } else if (tok == "ffn_gate" || tok == "mlp_gate") {
+          proj = MuseRuntimeLoraProj::MlpGate;
+        } else if (tok == "gate_proj") {
+          if (in_mlp && !in_attn) {
+            proj = MuseRuntimeLoraProj::MlpGate;
+          } else if (in_attn && !in_mlp) {
+            proj = MuseRuntimeLoraProj::AttnGate;
+          } else {
+            perr = "runtime LoRA tensor has ambiguous gate_proj (expected self_attn.gate_proj or mlp.gate_proj): " +
+                   std::string(name);
+            return false;
+          }
+        } else if (tok == "up_proj" || tok == "ffn_up" || tok == "mlp_up") {
+          proj = MuseRuntimeLoraProj::MlpUp;
+        } else if (tok == "down_proj" || tok == "ffn_down" || tok == "mlp_down") {
+          proj = MuseRuntimeLoraProj::MlpDown;
+        }
+      }
+      if (proj == MuseRuntimeLoraProj::Count) {
+        perr = "runtime LoRA tensor targets unsupported projection: " + std::string(name);
+        return false;
+      }
+
+      out_layer = layer_idx;
+      out_proj = proj;
+      out_is_b = (role == 2);
+      out_recognized = true;
+      return true;
+    };
+
+    std::vector<RuntimeLoraLayer> new_layers(static_cast<size_t>(nl));
+    std::vector<MuseRuntimeLoraInfo> new_infos;
+    new_infos.reserve(specs.size());
+
+    for (const auto& spec : specs) {
+      if (spec.path.empty()) {
+        err = "runtime LoRA adapter path cannot be empty";
+        return false;
+      }
+      if (!std::isfinite(spec.scale)) {
+        err = "runtime LoRA user scale must be finite for: " + spec.path;
+        return false;
+      }
+      const std::filesystem::path raw_path(spec.path);
+      std::error_code ec;
+      std::filesystem::path cfg_dir;
+      std::filesystem::path st_path;
+      if (std::filesystem::is_directory(raw_path, ec)) {
+        cfg_dir = raw_path;
+        st_path = raw_path / "adapter_model.safetensors";
+      } else if (std::filesystem::is_regular_file(raw_path, ec)) {
+        cfg_dir = raw_path.parent_path();
+        st_path = raw_path;
+      } else {
+        err = "runtime LoRA adapter path does not exist: " + spec.path;
+        return false;
+      }
+
+      int32_t cfg_rank = 0;
+      float cfg_alpha = 0.0f;
+      bool use_rslora = false;
+      std::string cfg_source;
+      const auto peft_cfg_path = cfg_dir / "adapter_config.json";
+      const auto report_cfg_path = cfg_dir / "REPORT.json";
+
+      auto read_cfg_file = [](const std::filesystem::path& p, std::string& out_txt, std::string& rerr) -> bool {
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) {
+          rerr = "cannot open runtime LoRA config file: " + p.string();
+          return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        out_txt = oss.str();
+        return true;
+      };
+
+      if (std::filesystem::is_regular_file(peft_cfg_path, ec)) {
+        std::string txt;
+        if (!read_cfg_file(peft_cfg_path, txt, err)) return false;
+        solospec::JsonValue root;
+        if (!solospec::parse_json(txt, root, err)) {
+          err = peft_cfg_path.string() + ": " + err;
+          return false;
+        }
+        if (!root.is_object()) {
+          err = peft_cfg_path.string() + ": root must be a JSON object";
+          return false;
+        }
+        const auto* r_val = root.find("r");
+        const auto r_i64 = r_val ? r_val->as_i64() : std::nullopt;
+        if (!r_i64 || *r_i64 <= 0 || *r_i64 > 4096) {
+          err = peft_cfg_path.string() + ": missing or invalid required integer 'r'";
+          return false;
+        }
+        const auto* a_val = root.find("lora_alpha");
+        const auto a_d = a_val ? a_val->as_double() : std::nullopt;
+        if (!a_d || !std::isfinite(*a_d) || *a_d < 0.0) {
+          err = peft_cfg_path.string() + ": missing or invalid required explicit 'lora_alpha'";
+          return false;
+        }
+        if (const auto* rs = root.find("use_rslora")) {
+          if (const auto bv = rs->as_bool()) use_rslora = *bv;
+        }
+        cfg_rank = static_cast<int32_t>(*r_i64);
+        cfg_alpha = static_cast<float>(*a_d);
+        cfg_source = "adapter_config.json";
+      } else if (std::filesystem::is_regular_file(report_cfg_path, ec)) {
+        std::string txt;
+        if (!read_cfg_file(report_cfg_path, txt, err)) return false;
+        solospec::JsonValue root;
+        if (!solospec::parse_json(txt, root, err)) {
+          err = report_cfg_path.string() + ": " + err;
+          return false;
+        }
+        if (!root.is_object()) {
+          err = report_cfg_path.string() + ": root must be a JSON object";
+          return false;
+        }
+        const auto* r_val = root.find("rank");
+        const auto r_i64 = r_val ? r_val->as_i64() : std::nullopt;
+        if (!r_i64 || *r_i64 <= 0 || *r_i64 > 4096) {
+          err = report_cfg_path.string() + ": missing or invalid required integer 'rank'";
+          return false;
+        }
+        const auto* a_val = root.find("alpha");
+        const auto a_d = a_val ? a_val->as_double() : std::nullopt;
+        if (!a_d || !std::isfinite(*a_d) || *a_d < 0.0) {
+          err = report_cfg_path.string() + ": missing or invalid required explicit 'alpha'";
+          return false;
+        }
+        cfg_rank = static_cast<int32_t>(*r_i64);
+        cfg_alpha = static_cast<float>(*a_d);
+        cfg_source = "REPORT.json";
+      } else {
+        err = "runtime LoRA adapter requires adapter_config.json (r, lora_alpha) or REPORT.json (rank, alpha) in: " +
+              cfg_dir.string();
+        return false;
+      }
+
+#if ANNUL_MUSE_HAS_GPU
+      if (cfg_rank > 256) {
+        err = "runtime LoRA rank > 256 not supported on GPU scratch: " + std::to_string(cfg_rank);
+        return false;
+      }
+#endif
+      const float adapter_scale = use_rslora
+                                      ? (cfg_alpha / std::sqrt(static_cast<float>(cfg_rank)))
+                                      : (cfg_alpha / static_cast<float>(cfg_rank));
+      const float eff_scale = adapter_scale * spec.scale;
+
+      solospec::SafetensorsView st_view;
+      if (!solospec::SafetensorsView::open(st_path.string(), st_view, err)) return false;
+
+      struct PendingSite {
+        bool has_a = false;
+        bool has_b = false;
+        RuntimeLoraSite site{};
+      };
+      std::vector<std::array<PendingSite, kMuseRuntimeLoraProjCount>> pending(static_cast<size_t>(nl));
+
+      for (const auto& tv : st_view.tensors()) {
+        int32_t layer_idx = -1;
+        MuseRuntimeLoraProj proj = MuseRuntimeLoraProj::Count;
+        bool is_b = false;
+        bool recognized = false;
+        if (!parse_runtime_lora_name(tv.name, layer_idx, proj, is_b, recognized, err)) return false;
+        if (!recognized) continue;
+
+        if (tv.shape.size() != 2 || tv.shape[0] <= 0 || tv.shape[1] <= 0) {
+          err = "runtime LoRA tensor must be 2D with positive shape: " + tv.name;
+          return false;
+        }
+        const auto dt = solospec::safetensors_to_lora_dtype(tv.dtype);
+        if (!dt || (*dt != solospec::LoraWeightDtype::F32 &&
+                    *dt != solospec::LoraWeightDtype::BF16 &&
+                    *dt != solospec::LoraWeightDtype::F16)) {
+          err = "runtime LoRA tensor dtype must be F32, BF16, or F16: " + tv.name;
+          return false;
+        }
+        int32_t exp_in = 0, exp_out = 0;
+        expected_dims(proj, exp_in, exp_out);
+
+        auto& ps = pending[static_cast<size_t>(layer_idx)][static_cast<size_t>(proj)];
+        ps.site.rank = cfg_rank;
+        ps.site.in_dim = exp_in;
+        ps.site.out_dim = exp_out;
+        ps.site.scale = eff_scale;
+
+        if (!is_b) {
+          if (ps.has_a) {
+            err = "duplicate runtime LoRA lora_A tensor for same layer/proj: " + tv.name;
+            return false;
+          }
+          const int64_t r_actual = tv.shape[0];
+          const int64_t in_actual = tv.shape[1];
+          if (r_actual != cfg_rank) {
+            err = "runtime LoRA rank mismatch in " + tv.name + ": config=" +
+                  std::to_string(cfg_rank) + " tensor=" + std::to_string(r_actual);
+            return false;
+          }
+          if (in_actual != exp_in) {
+            err = "runtime LoRA in_dim mismatch in " + tv.name + ": expected=" +
+                  std::to_string(exp_in) + " got=" + std::to_string(in_actual);
+            return false;
+          }
+          ps.site.a_f32.resize(static_cast<size_t>(cfg_rank) * static_cast<size_t>(exp_in));
+          for (int32_t r = 0; r < cfg_rank; ++r) {
+            if (!solospec::decode_lora_row_f32(
+                    tv.data, tv.n_bytes(), *dt, r, exp_in,
+                    ps.site.a_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(exp_in))) {
+              err = "failed decoding runtime LoRA A tensor: " + tv.name;
+              return false;
+            }
+          }
+          ps.has_a = true;
+        } else {
+          if (ps.has_b) {
+            err = "duplicate runtime LoRA lora_B tensor for same layer/proj: " + tv.name;
+            return false;
+          }
+          const int64_t out_actual = tv.shape[0];
+          const int64_t r_actual = tv.shape[1];
+          if (r_actual != cfg_rank) {
+            err = "runtime LoRA rank mismatch in " + tv.name + ": config=" +
+                  std::to_string(cfg_rank) + " tensor=" + std::to_string(r_actual);
+            return false;
+          }
+          if (out_actual != exp_out) {
+            err = "runtime LoRA out_dim mismatch in " + tv.name + ": expected=" +
+                  std::to_string(exp_out) + " got=" + std::to_string(out_actual);
+            return false;
+          }
+          ps.site.b_f32.resize(static_cast<size_t>(exp_out) * static_cast<size_t>(cfg_rank));
+          for (int32_t o = 0; o < exp_out; ++o) {
+            if (!solospec::decode_lora_row_f32(
+                    tv.data, tv.n_bytes(), *dt, o, cfg_rank,
+                    ps.site.b_f32.data() + static_cast<size_t>(o) * static_cast<size_t>(cfg_rank))) {
+              err = "failed decoding runtime LoRA B tensor: " + tv.name;
+              return false;
+            }
+          }
+          ps.has_b = true;
+        }
+      }
+
+      size_t adapter_sites = 0;
+      for (int32_t l = 0; l < nl; ++l) {
+        for (size_t p = 0; p < kMuseRuntimeLoraProjCount; ++p) {
+          auto& ps = pending[static_cast<size_t>(l)][p];
+          if (!ps.has_a && !ps.has_b) continue;
+          if (ps.has_a != ps.has_b) {
+            err = "runtime LoRA incomplete A/B pair at layer " + std::to_string(l) +
+                  " in adapter: " + spec.path;
+            return false;
+          }
+          new_layers[static_cast<size_t>(l)].projs[p].push_back(std::move(ps.site));
+          new_layers[static_cast<size_t>(l)].has_any = true;
+          if (p == static_cast<size_t>(MuseRuntimeLoraProj::MlpGate) ||
+              p == static_cast<size_t>(MuseRuntimeLoraProj::MlpUp)) {
+            new_layers[static_cast<size_t>(l)].has_mlp_gu = true;
+          } else if (p == static_cast<size_t>(MuseRuntimeLoraProj::MlpDown)) {
+            new_layers[static_cast<size_t>(l)].has_mlp_down = true;
+          }
+          ++adapter_sites;
+        }
+      }
+      if (adapter_sites == 0u) {
+        err = "runtime LoRA adapter contains zero matched A/B sites: " + spec.path;
+        return false;
+      }
+
+      MuseRuntimeLoraInfo info{};
+      info.path = spec.path;
+      info.rank = cfg_rank;
+      info.alpha = cfg_alpha;
+      info.user_scale = spec.scale;
+      info.effective_scale = eff_scale;
+      info.sites = adapter_sites;
+      info.config_source = std::move(cfg_source);
+      new_infos.push_back(std::move(info));
+    }
+
+#if ANNUL_MUSE_HAS_GPU
+    GpuBuf new_slab{};
+    std::vector<RuntimeDevLoraLayer> new_dev_layers;
+    if (!upload_runtime_loras_gpu(new_layers, new_slab, new_dev_layers, err)) {
+      gpu_free(new_slab);
+      return false;
+    }
+    clear_graph_cache();
+    gpu_free(runtime_lora_slab_);
+    runtime_lora_slab_ = new_slab;
+    runtime_lora_dev_layers_ = std::move(new_dev_layers);
+    runtime_lora_layers_.clear();
+#else
+    runtime_lora_layers_ = std::move(new_layers);
+#endif
+    runtime_lora_infos_ = std::move(new_infos);
+    runtime_lora_loaded_ = true;
+    ++runtime_lora_generation_;
+    return true;
+  }
 
   [[nodiscard]] bool has_solospec() const noexcept { return solospec_loaded_; }
   [[nodiscard]] const solospec::SoloSpecConfig& solospec_config() const noexcept {
@@ -1716,6 +2184,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* topk_f32 = nullptr;
     const GpuKernelInfo* lora_down = nullptr;
     const GpuKernelInfo* lora_up_add = nullptr;
+    const GpuKernelInfo* lora_down_f32 = nullptr;
+    const GpuKernelInfo* lora_up_add_f32 = nullptr;
     const GpuKernelInfo* solospec_soft_embed = nullptr;
     const GpuKernelInfo* kv_tree_compact = nullptr;
     const GpuKernelInfo* kv_tree_compact_tq4 = nullptr;
@@ -1806,6 +2276,9 @@ class MuseGlimmerEngine {
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
 #else
+    (void)find_sub("k_muse_lora_down_f32", k_.lora_down_f32);
+    (void)find_sub("k_muse_lora_up_add_f32", k_.lora_up_add_f32);
+    err.clear();
     return find_sub("k_muse_centered_rmsnorm_q8", k_.centered_rmsnorm_q8) &&
            find_sub("k_muse_quant_x_q8_1", k_.quant_x_q8_1) &&
            find_sub("k_muse_mxfp4_gemv_m1_q8", k_.mxfp4_gemv_m1_q8) &&
@@ -1834,13 +2307,21 @@ class MuseGlimmerEngine {
   };
 
   struct DevLoraSite {
-    uint64_t a_va = 0;  // [rank, in_dim] FP16
-    uint64_t b_va = 0;  // [out_dim, rank] FP16
+    uint64_t a_va = 0;  // [rank, in_dim] FP16 (w_fmt=0) or FP32 (w_fmt=2)
+    uint64_t b_va = 0;  // [out_dim, rank] FP16 (w_fmt=0) or FP32 (w_fmt=2)
     int32_t rank = 0;
     int32_t in_dim = 0;
     int32_t out_dim = 0;
     float scale = 1.0f;
+    uint8_t w_fmt = 0;  // 0 = FP16 (SoloSpec), 2 = FP32 (Runtime LoRA)
     [[nodiscard]] bool valid() const noexcept { return a_va != 0 && b_va != 0 && rank > 0; }
+  };
+
+  struct RuntimeDevLoraLayer {
+    std::array<std::vector<DevLoraSite>, kMuseRuntimeLoraProjCount> projs{};
+    bool has_any = false;
+    bool has_mlp_gu = false;
+    bool has_mlp_down = false;
   };
 
   struct DevLoraLayer {
@@ -1869,6 +2350,7 @@ class MuseGlimmerEngine {
     int32_t single_slot_id = 0;
     uint64_t kv_generation = 0;
     uint64_t solospec_generation = 0;
+    uint64_t runtime_lora_generation = 0;
     int32_t M = 0;
     int32_t forward_mode = 0;
     int32_t n_logit_rows = 0;
@@ -3506,6 +3988,85 @@ class MuseGlimmerEngine {
     return gpu_h2d(solospec_slab_, 0, staging.data(), off, err);
   }
 
+  bool upload_runtime_loras_gpu(
+      const std::vector<RuntimeLoraLayer>& host_layers,
+      GpuBuf& out_slab,
+      std::vector<RuntimeDevLoraLayer>& out_dev_layers,
+      std::string& err) {
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
+    if (k_.lora_down_f32 == nullptr || k_.lora_up_add_f32 == nullptr) {
+      err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_lora_down_f32 / k_muse_lora_up_add_f32 (rebuild module for runtime FP32 --lora)";
+      return false;
+    }
+#endif
+    struct CopyItem {
+      const float* data = nullptr;
+      size_t bytes = 0;
+      uint64_t* dst_va = nullptr;
+    };
+    out_dev_layers.assign(host_layers.size(), RuntimeDevLoraLayer{});
+    std::vector<CopyItem> items;
+    size_t total_bytes = 0;
+    for (size_t l = 0; l < host_layers.size(); ++l) {
+      const auto& hl = host_layers[l];
+      auto& dl = out_dev_layers[l];
+      dl.has_any = hl.has_any;
+      dl.has_mlp_gu = hl.has_mlp_gu;
+      dl.has_mlp_down = hl.has_mlp_down;
+      for (size_t p = 0; p < kMuseRuntimeLoraProjCount; ++p) {
+        dl.projs[p].resize(hl.projs[p].size());
+        for (size_t i = 0; i < hl.projs[p].size(); ++i) {
+          const auto& src = hl.projs[p][i];
+          auto& dst = dl.projs[p][i];
+          dst.rank = src.rank;
+          dst.in_dim = src.in_dim;
+          dst.out_dim = src.out_dim;
+          dst.scale = src.scale;
+          dst.w_fmt = 2u;  // FP32
+          const size_t a_bytes = src.a_f32.size() * sizeof(float);
+          const size_t b_bytes = src.b_f32.size() * sizeof(float);
+          total_bytes = align_up(total_bytes, 256u);
+          items.push_back({src.a_f32.data(), a_bytes, &dst.a_va});
+          total_bytes += a_bytes;
+          total_bytes = align_up(total_bytes, 256u);
+          items.push_back({src.b_f32.data(), b_bytes, &dst.b_va});
+          total_bytes += b_bytes;
+        }
+      }
+    }
+    if (total_bytes == 0u) return true;
+    if (!gpu_alloc(align_up(total_bytes, 4096u), 2ull << 20, out_slab, err)) return false;
+
+    std::vector<uint8_t> staging(align_up(total_bytes, 256u), 0u);
+    size_t off = 0;
+    for (const auto& it : items) {
+      off = align_up(off, 256u);
+      std::memcpy(staging.data() + off, it.data, it.bytes);
+      *it.dst_va = out_slab.va + off;
+      off += it.bytes;
+    }
+    return gpu_h2d(out_slab, 0, staging.data(), off, err);
+  }
+
+  bool emit_runtime_lora_sites(
+      GpuBurst& burst,
+      const RuntimeDevLoraLayer* layer,
+      MuseRuntimeLoraProj proj,
+      uint64_t x_f32_va,
+      uint64_t x_f16_va,
+      uint64_t y_va,
+      int32_t y_stride,
+      int32_t M,
+      std::string& err) {
+    if (!layer || M <= 0) return true;
+    for (const auto& site : layer->projs[static_cast<size_t>(proj)]) {
+      if (!emit_lora_add(burst, site, x_f32_va, x_f16_va, y_va, y_stride, M, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool emit_lora_add(
       GpuBurst& burst,
       const DevLoraSite& site,
@@ -3531,11 +4092,13 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(site.rank, err) &&
                                kp.push<int32_t>(y_stride, err) &&
                                kp.push<float>(site.scale, err) &&
-                               kp.push<int32_t>(0, err);
+                               kp.push<int32_t>(static_cast<int32_t>(site.w_fmt), err);
                       },
                       err);
 #else
-    return burst.emit(k_.lora_down, static_cast<uint32_t>(site.rank), static_cast<uint32_t>(M), 1, 256, 1, 1,
+    const GpuKernelInfo* k_down = (site.w_fmt == 2u) ? k_.lora_down_f32 : k_.lora_down;
+    const GpuKernelInfo* k_up = (site.w_fmt == 2u) ? k_.lora_up_add_f32 : k_.lora_up_add;
+    return burst.emit(k_down, static_cast<uint32_t>(site.rank), static_cast<uint32_t>(M), 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(x_f32_va, err) &&
                                kp.push_ptr(x_f16_va, err) &&
@@ -3546,7 +4109,7 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(site.rank, err);
                       },
                       err) &&
-           burst.emit(k_.lora_up_add, static_cast<uint32_t>((site.out_dim + 15) / 16),
+           burst.emit(k_up, static_cast<uint32_t>((site.out_dim + 15) / 16),
                       static_cast<uint32_t>(M), 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(scratch_buf_.va + sc_.lora_z_off, err) &&
@@ -3772,6 +4335,7 @@ class MuseGlimmerEngine {
       cache_key.kv_generation =
           is_batched ? batch_kv_gen_hash : slots_[static_cast<size_t>(single_slot_id)].kv_generation;
       cache_key.solospec_generation = apply_lora ? solospec_generation_ : 0ull;
+      cache_key.runtime_lora_generation = runtime_lora_loaded_ ? runtime_lora_generation_ : 0ull;
       cache_key.M = M;
       cache_key.forward_mode = static_cast<int32_t>(mode);
       cache_key.n_logit_rows = n_logit_rows;
@@ -3939,6 +4503,11 @@ class MuseGlimmerEngine {
       for (int32_t li = 0; li < n_active; ++li) {
         const int32_t l = (*active_layers)[static_cast<size_t>(li)];
         const auto& dl = dev_layers_[static_cast<size_t>(l)];
+        const RuntimeDevLoraLayer* rt_l =
+            (runtime_lora_loaded_ && static_cast<size_t>(l) < runtime_lora_dev_layers_.size() &&
+             runtime_lora_dev_layers_[static_cast<size_t>(l)].has_any)
+                ? &runtime_lora_dev_layers_[static_cast<size_t>(l)]
+                : nullptr;
         const bool swa = arch_.is_sliding[static_cast<size_t>(l)];
         const int32_t swa_win = swa ? arch_.sliding_window : 0;
         const int32_t swa_cap = swa ? swa_ring_cap_ : 0;
@@ -3980,6 +4549,22 @@ class MuseGlimmerEngine {
                              sc_va(sc_.norm_f32_off), sc_va(sc_.act_f16_off), sc_va(sc_.act_bf16_off),
                              qkvg_qs, qkvg_qd, sc_va(sc_.qkvg_off), M, 0, err)) {
           return false;
+        }
+        if (rt_l) {
+          const int32_t qkvg_stride = 2 * qdim + 2 * kvdim;
+          const uint64_t x_f32_rt = sc_va(sc_.norm_f32_off);
+          const uint64_t x_f16_rt = sc_va(sc_.act_f16_off);
+          const uint64_t y_qkvg_rt = sc_va(sc_.qkvg_off);
+          if (!emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::Q, x_f32_rt, x_f16_rt,
+                                       y_qkvg_rt, qkvg_stride, M, err) ||
+              !emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::AttnGate, x_f32_rt, x_f16_rt,
+                                       y_qkvg_rt + static_cast<size_t>(qdim) * sizeof(float), qkvg_stride, M, err) ||
+              !emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::K, x_f32_rt, x_f16_rt,
+                                       y_qkvg_rt + static_cast<size_t>(2 * qdim) * sizeof(float), qkvg_stride, M, err) ||
+              !emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::V, x_f32_rt, x_f16_rt,
+                                       y_qkvg_rt + static_cast<size_t>(2 * qdim + kvdim) * sizeof(float), qkvg_stride, M, err)) {
+            return false;
+          }
         }
         if (M_lora > 0 && static_cast<size_t>(l) < solospec_dev_layers_.size()) {
           const auto& ll = solospec_dev_layers_[static_cast<size_t>(l)];
@@ -4524,6 +5109,13 @@ class MuseGlimmerEngine {
                              o_qs, o_qd, sc_va(sc_.delta_off), M, 0, err)) {
           return false;
         }
+        if (rt_l) {
+          if (!emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::O,
+                                       sc_va(sc_.attn_out_off), sc_va(sc_.act_f16_off),
+                                       sc_va(sc_.delta_off), D, M, err)) {
+            return false;
+          }
+        }
         if (M_lora > 0 && static_cast<size_t>(l) < solospec_dev_layers_.size()) {
           const uint64_t x_f32_o =
               sc_va(sc_.attn_out_off) + static_cast<size_t>(lora_start_row) * qdim * sizeof(float);
@@ -4571,8 +5163,10 @@ class MuseGlimmerEngine {
           tp0 = tp1;
         }
 
-        // 3f. MLP [gate, up] -> SwiGLU -> down_proj (Fused M=1 on MXFP4!)
-        if (M == 1 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa) {
+        // 3f. MLP [gate, up] -> SwiGLU -> down_proj (Fused M=1 on MXFP4 unless runtime gate/up LoRA is active!)
+        const bool rt_has_mlp_gu = (rt_l != nullptr && rt_l->has_mlp_gu);
+        const bool rt_has_mlp_down = (rt_l != nullptr && rt_l->has_mlp_down);
+        if (M == 1 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa && !rt_has_mlp_gu) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
           if (!emit(k_.mxfp4_mlp_gu_swiglu_m1, static_cast<uint32_t>((H + 31) / 32), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
@@ -4638,14 +5232,26 @@ class MuseGlimmerEngine {
                                pre_ffn_qs, pre_ffn_qd, sc_va(sc_.mlp_gu_off), M, 0, err)) {
             return false;
           }
+          if (rt_has_mlp_gu) {
+            if (!emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::MlpGate,
+                                         sc_va(sc_.norm_f32_off), sc_va(sc_.act_f16_off),
+                                         sc_va(sc_.mlp_gu_off), 2 * H, M, err) ||
+                !emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::MlpUp,
+                                         sc_va(sc_.norm_f32_off), sc_va(sc_.act_f16_off),
+                                         sc_va(sc_.mlp_gu_off) + static_cast<size_t>(H) * sizeof(float),
+                                         2 * H, M, err)) {
+              return false;
+            }
+          }
           uint64_t down_qs = 0ull, down_qd = 0ull;
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
           if (want_mxfp4_q8 && dl.mlp_down.kind == DevMatKind::Mxfp4Soa) {
+            const uint64_t sw_f32 = rt_has_mlp_down ? sc_va(sc_.mlp_h_off) : 0ull;
             if (!emit(k_.swiglu_q8, static_cast<uint32_t>((H / 32 + 7) / 8),
                       static_cast<uint32_t>(M), 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(sc_va(sc_.mlp_gu_off), err) &&
-                               kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                               kp.push_ptr(sw_f32, err) && kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
                                kp.push_ptr(sc_va(sc_.mlp_q8_qs_off), err) &&
                                kp.push_ptr(sc_va(sc_.mlp_q8_d_off), err) &&
                                kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err);
@@ -4671,6 +5277,13 @@ class MuseGlimmerEngine {
           if (!emit_linear_aql(burst, dl.mlp_down,
                                sc_va(sc_.mlp_h_off), sc_va(sc_.act_f16_off), sc_va(sc_.act_bf16_off),
                                down_qs, down_qd, sc_va(sc_.delta_off), M, 0, err)) {
+            return false;
+          }
+        }
+        if (rt_has_mlp_down) {
+          if (!emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::MlpDown,
+                                       sc_va(sc_.mlp_h_off), 0ull,
+                                       sc_va(sc_.delta_off), D, M, err)) {
             return false;
           }
         }
@@ -5627,6 +6240,8 @@ class MuseGlimmerEngine {
   uint64_t graph_lru_clock_ = 0;
   GpuBuf solospec_slab_{};
   std::vector<DevLoraLayer> solospec_dev_layers_;
+  GpuBuf runtime_lora_slab_{};
+  std::vector<RuntimeDevLoraLayer> runtime_lora_dev_layers_;
 
   // DFlash-2 state
   DevMatrix df_fc_{};
@@ -5761,6 +6376,12 @@ class MuseGlimmerEngine {
       host_matvec(L.gate_proj, xn.data(), Gate.data(), M);
       host_matvec(L.k_proj, xn.data(), K.data(), M);
       host_matvec(L.v_proj, xn.data(), V.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::Q, xn.data(), Q.data(), M, D, nh * hd);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::AttnGate, xn.data(), Gate.data(), M, D, nh * hd);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::K, xn.data(), K.data(), M, D, nkv * hd);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::V, xn.data(), V.data(), M, D, nkv * hd);
+      }
 
       auto& kc = s.host_k[static_cast<size_t>(l)];
       auto& vc = s.host_v[static_cast<size_t>(l)];
@@ -5835,6 +6456,9 @@ class MuseGlimmerEngine {
       }
 
       host_matvec(L.o_proj, aout.data(), delta.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::O, aout.data(), delta.data(), M, nh * hd, D);
+      }
       read_tensor_row_f32(L.post_attention_layernorm, 0, wn.data(), static_cast<size_t>(D));
       for (int32_t m = 0; m < M; ++m) {
         std::vector<float> pn(static_cast<size_t>(D));
@@ -5849,8 +6473,15 @@ class MuseGlimmerEngine {
       }
       host_matvec(L.mlp_gate_proj, xn.data(), mg.data(), M);
       host_matvec(L.mlp_up_proj, xn.data(), mu.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpGate, xn.data(), mg.data(), M, D, H);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpUp, xn.data(), mu.data(), M, D, H);
+      }
       for (size_t i = 0; i < mg.size(); ++i) mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
       host_matvec(L.mlp_down_proj, mg.data(), delta.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpDown, mg.data(), delta.data(), M, H, D);
+      }
       read_tensor_row_f32(L.post_feedforward_layernorm, 0, wn.data(), static_cast<size_t>(D));
       for (int32_t m = 0; m < M; ++m) {
         std::vector<float> pn(static_cast<size_t>(D));
@@ -5961,6 +6592,12 @@ class MuseGlimmerEngine {
       host_matvec(L.gate_proj, xn.data(), Gate.data(), M);
       host_matvec(L.k_proj, xn.data(), K.data(), M);
       host_matvec(L.v_proj, xn.data(), V.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::Q, xn.data(), Q.data(), M, D, nh * hd);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::AttnGate, xn.data(), Gate.data(), M, D, nh * hd);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::K, xn.data(), K.data(), M, D, nkv * hd);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::V, xn.data(), V.data(), M, D, nkv * hd);
+      }
 
       if (apply_lora && lora_start_row < M) {
         const int32_t m_lora = M - lora_start_row;
@@ -6075,6 +6712,9 @@ class MuseGlimmerEngine {
       }
 
       host_matvec(L.o_proj, aout.data(), delta.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::O, aout.data(), delta.data(), M, nh * hd, D);
+      }
       if (apply_lora && lora_start_row < M) {
         const int32_t m_lora = M - lora_start_row;
         if (const auto* site = solospec_adapter_.find_site(l, solospec::LoraTargetProj::O)) {
@@ -6101,8 +6741,15 @@ class MuseGlimmerEngine {
       }
       host_matvec(L.mlp_gate_proj, xn.data(), mg.data(), M);
       host_matvec(L.mlp_up_proj, xn.data(), mu.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpGate, xn.data(), mg.data(), M, D, H);
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpUp, xn.data(), mu.data(), M, D, H);
+      }
       for (size_t i = 0; i < mg.size(); ++i) mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
       host_matvec(L.mlp_down_proj, mg.data(), delta.data(), M);
+      if (runtime_lora_loaded_) {
+        apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpDown, mg.data(), delta.data(), M, H, D);
+      }
       read_tensor_row_f32(L.post_feedforward_layernorm, 0, wn.data(), static_cast<size_t>(D));
       for (int32_t m = 0; m < M; ++m) {
         std::vector<float> pn(static_cast<size_t>(D));
@@ -6303,6 +6950,47 @@ class MuseGlimmerEngine {
     if (set_touched) s.touched = true;
   }
 
+  void apply_runtime_lora_sites_host(
+      int32_t layer,
+      MuseRuntimeLoraProj proj,
+      const float* x,
+      float* y,
+      int32_t M,
+      int32_t in_dim,
+      int32_t out_dim) const {
+    if (!runtime_lora_loaded_ || M <= 0 || static_cast<size_t>(layer) >= runtime_lora_layers_.size()) {
+      return;
+    }
+    const auto& sites = runtime_lora_layers_[static_cast<size_t>(layer)].projs[static_cast<size_t>(proj)];
+    if (sites.empty()) return;
+    std::vector<double> mid;
+    for (const auto& site : sites) {
+      if (site.in_dim != in_dim || site.out_dim != out_dim || site.rank <= 0) continue;
+      mid.assign(static_cast<size_t>(site.rank), 0.0);
+      const double sc = static_cast<double>(site.scale);
+      for (int32_t m = 0; m < M; ++m) {
+        const float* xm = x + static_cast<size_t>(m) * static_cast<size_t>(in_dim);
+        for (int32_t r = 0; r < site.rank; ++r) {
+          const float* ar = site.a_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+          double acc = 0.0;
+          for (int32_t k = 0; k < in_dim; ++k) {
+            acc += static_cast<double>(xm[k]) * static_cast<double>(ar[k]);
+          }
+          mid[static_cast<size_t>(r)] = acc;
+        }
+        float* ym = y + static_cast<size_t>(m) * static_cast<size_t>(out_dim);
+        for (int32_t o = 0; o < out_dim; ++o) {
+          const float* bo = site.b_f32.data() + static_cast<size_t>(o) * static_cast<size_t>(site.rank);
+          double acc = 0.0;
+          for (int32_t r = 0; r < site.rank; ++r) {
+            acc += mid[static_cast<size_t>(r)] * static_cast<double>(bo[r]);
+          }
+          ym[o] += static_cast<float>(sc * acc);
+        }
+      }
+    }
+  }
+
   MuseInitOptions opts_{};
   MuseGlimmerArchConfig arch_{};
   MuseDFlash2Config df_cfg_{};
@@ -6314,9 +7002,13 @@ class MuseGlimmerEngine {
   bool model_loaded_ = false;
   bool dflash2_loaded_ = false;
   bool solospec_loaded_ = false;
+  bool runtime_lora_loaded_ = false;
   uint64_t solospec_generation_ = 0;
+  uint64_t runtime_lora_generation_ = 0;
   solospec::SoloSpecAdapter solospec_adapter_{};
   std::vector<int32_t> solospec_active_layers_;
+  std::vector<RuntimeLoraLayer> runtime_lora_layers_;
+  std::vector<MuseRuntimeLoraInfo> runtime_lora_infos_;
   MusePhaseTimings last_phase_timings_{};
 };
 

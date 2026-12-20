@@ -86,6 +86,7 @@ struct CliOptions {
   int32_t max_active_decode{0};
   double min_slot_tps{10.0};
   std::string keep_bf16_o_proj;
+  std::vector<kps::keel::MuseRuntimeLoraSpec> runtime_loras;
   int32_t device_ordinal{0};
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
@@ -127,6 +128,7 @@ void print_usage(const char* argv0) {
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --weights <mxfp4|bf16> Weight packing mode (default: mxfp4)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
+      << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
@@ -168,7 +170,38 @@ bool parse_f64(std::string_view s, double& out) {
   return end != nullptr && *end == '\0' && std::isfinite(out);
 }
 
+bool parse_runtime_lora_arg(
+    std::string_view raw,
+    kps::keel::MuseRuntimeLoraSpec& out,
+    std::string& err) {
+  if (raw.empty()) {
+    err = "--lora path cannot be empty";
+    return false;
+  }
+  const size_t last_slash = raw.rfind('/');
+  const size_t colon = raw.rfind(':');
+  std::string_view path_part = raw;
+  double scale = 1.0;
+  if (colon != std::string_view::npos &&
+      (last_slash == std::string_view::npos || colon > last_slash)) {
+    path_part = raw.substr(0, colon);
+    const std::string_view scale_part = raw.substr(colon + 1);
+    if (path_part.empty()) {
+      err = "invalid --lora argument (empty path): " + std::string(raw);
+      return false;
+    }
+    if (!parse_f64(scale_part, scale)) {
+      err = "invalid --lora scale (expected finite number after ':'): " + std::string(raw);
+      return false;
+    }
+  }
+  out.path = std::string(path_part);
+  out.scale = static_cast<float>(scale);
+  return true;
+}
+
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
+  err.clear();
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     auto need_val = [&](std::string_view flag) -> std::string_view {
@@ -234,6 +267,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--keep-bf16-o-proj") {
       auto v = need_val(arg);
       if (err.empty()) opts.keep_bf16_o_proj = std::string(v);
+    } else if (arg == "--lora") {
+      auto v = need_val(arg);
+      if (err.empty()) {
+        kps::keel::MuseRuntimeLoraSpec spec{};
+        if (!parse_runtime_lora_arg(v, spec, err)) return false;
+        opts.runtime_loras.push_back(std::move(spec));
+      }
     } else if (arg == "--kv-quant") {
       auto v = need_val(arg);
       if (v == "tq4") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
@@ -2475,6 +2515,34 @@ class MuseScheduler {
     return soss.str();
   }
 
+  std::string build_runtime_lora_json() const {
+    const auto& infos = engine_.runtime_lora_infos();
+    size_t total_sites = 0;
+    for (const auto& info : infos) total_sites += info.sites;
+    std::ostringstream oss;
+    oss << "{\"enabled\":" << (engine_.has_runtime_lora() ? "true" : "false")
+        << ",\"count\":" << infos.size()
+        << ",\"total_sites\":" << total_sites
+        << ",\"adapters\":[";
+    for (size_t i = 0; i < infos.size(); ++i) {
+      if (i > 0) oss << ",";
+      const auto& info = infos[i];
+      char alpha_buf[32], us_buf[32], es_buf[32];
+      std::snprintf(alpha_buf, sizeof(alpha_buf), "%.6g", static_cast<double>(info.alpha));
+      std::snprintf(us_buf, sizeof(us_buf), "%.6g", static_cast<double>(info.user_scale));
+      std::snprintf(es_buf, sizeof(es_buf), "%.6g", static_cast<double>(info.effective_scale));
+      oss << "{\"path\":\"" << json_escape(info.path)
+          << "\",\"config_source\":\"" << json_escape(info.config_source)
+          << "\",\"rank\":" << info.rank
+          << ",\"alpha\":" << alpha_buf
+          << ",\"user_scale\":" << us_buf
+          << ",\"effective_scale\":" << es_buf
+          << ",\"sites\":" << info.sites << "}";
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
   std::string build_props_json(
       uint64_t proposed, uint64_t accepted, uint64_t ink_hits, uint64_t carry_hits) const {
     const auto st = engine_.memory_stats();
@@ -2508,6 +2576,7 @@ class MuseScheduler {
         << ",\"draft_proposed\":" << proposed
         << ",\"draft_accepted\":" << accepted
         << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
+        << ",\"lora\":" << build_runtime_lora_json()
         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
         << ",\"honoured_params\":[\"temperature\",\"top_p\",\"min_p\",\"top_k\",\"seed\","
            "\"max_tokens\",\"max_completion_tokens\",\"stream\",\"stream_options\",\"stop\","
@@ -2541,6 +2610,7 @@ class MuseScheduler {
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
+         << ",\"lora\":" << build_runtime_lora_json()
          << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
          << ",\"slots_total\":" << st.total_slots
          << ",\"slots_active\":" << st.active_slots
@@ -3997,7 +4067,48 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns + stream/non-stream transport_cancelled)\n";
+  // Verify --lora <path>[:scale] CLI parser.
+  {
+    kps::keel::MuseRuntimeLoraSpec sp{};
+    std::string lerr;
+    if (!parse_runtime_lora_arg("/tmp/adapters/extra-l48-51-v2", sp, lerr) ||
+        sp.path != "/tmp/adapters/extra-l48-51-v2" || std::fabs(sp.scale - 1.0f) > 1e-6f) {
+      std::cerr << "[annul_muse] self-test failed: plain --lora path\n";
+      return 1;
+    }
+    if (!parse_runtime_lora_arg("/tmp/adapters/extra-l48-51-v2:0.5", sp, lerr) ||
+        sp.path != "/tmp/adapters/extra-l48-51-v2" || std::fabs(sp.scale - 0.5f) > 1e-6f) {
+      std::cerr << "[annul_muse] self-test failed: --lora path:0.5\n";
+      return 1;
+    }
+    if (!parse_runtime_lora_arg("/tmp/with:colon/adapter", sp, lerr) ||
+        sp.path != "/tmp/with:colon/adapter" || std::fabs(sp.scale - 1.0f) > 1e-6f) {
+      std::cerr << "[annul_muse] self-test failed: --lora colon in dir name\n";
+      return 1;
+    }
+    if (parse_runtime_lora_arg("/tmp/adapters/bad:abc", sp, lerr) ||
+        parse_runtime_lora_arg("/tmp/adapters/bad:nan", sp, lerr) ||
+        parse_runtime_lora_arg(":0.5", sp, lerr) ||
+        parse_runtime_lora_arg("", sp, lerr)) {
+      std::cerr << "[annul_muse] self-test failed: invalid --lora args should fail\n";
+      return 1;
+    }
+    lerr.clear();
+    CliOptions lora_cli{};
+    const char* argv_lora[] = {"annul_muse_serve", "--self-test",
+                               "--lora", "/tmp/a", "--lora", "/tmp/b:0.5"};
+    if (!parse_cli(6, const_cast<char**>(argv_lora), lora_cli, lerr) ||
+        lora_cli.runtime_loras.size() != 2u ||
+        lora_cli.runtime_loras[0].path != "/tmp/a" ||
+        std::fabs(lora_cli.runtime_loras[0].scale - 1.0f) > 1e-6f ||
+        lora_cli.runtime_loras[1].path != "/tmp/b" ||
+        std::fabs(lora_cli.runtime_loras[1].scale - 0.5f) > 1e-6f) {
+      std::cerr << "[annul_muse] self-test failed: repeatable --lora CLI parse\n";
+      return 1;
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns + stream/non-stream transport_cancelled + --lora parser)\n";
   return 0;
 }
 
@@ -4042,6 +4153,7 @@ int main(int argc, char** argv) {
   init_opts.kv_pool_tokens = opts.kv_pool_tokens;
   init_opts.min_free_ram_mib = opts.min_free_ram_mib;
   init_opts.keep_bf16_o_proj = opts.keep_bf16_o_proj;
+  init_opts.runtime_loras = opts.runtime_loras;
   init_opts.weight_mode = opts.weight_mode;
   init_opts.kv_quant = opts.kv_quant;
   init_opts.hsaco_path = opts.hsaco_path;
@@ -4052,6 +4164,17 @@ int main(int argc, char** argv) {
   if (!engine.load_model_dir(opts.model_dir, err)) {
     std::cerr << "[annul_muse] load_model_dir failed: " << err << "\n";
     return 1;
+  }
+  if (engine.has_runtime_lora()) {
+    for (const auto& info : engine.runtime_lora_infos()) {
+      std::cerr << "[annul_muse] runtime FP32 LoRA loaded: " << info.path
+                << " (cfg=" << info.config_source
+                << " rank=" << info.rank
+                << " alpha=" << info.alpha
+                << " user_scale=" << info.user_scale
+                << " eff_scale=" << info.effective_scale
+                << " sites=" << info.sites << ")\n";
+    }
   }
   if (!opts.assistant_dir.empty()) {
     if (!engine.load_dflash2_dir(opts.assistant_dir, err)) {
