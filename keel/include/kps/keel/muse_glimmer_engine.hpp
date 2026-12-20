@@ -3559,6 +3559,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* had128s4_wmma_1sg_n16_m8 = nullptr;
     const GpuKernelInfo* had128s4_wmma_1sg_n16_m16 = nullptr;
     const GpuKernelInfo* had128s4_wmma32x64_bk128 = nullptr;
+    const GpuKernelInfo* had128s4_splitk_reduce = nullptr;
 
     // Optional House Tail Hidden-Fusion SoloSpec kernels (resolved softly for old modules).
     const GpuKernelInfo* tf_norm = nullptr;
@@ -3746,6 +3747,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mxfp4_mlp_up_sparse_m1_q8", k_.mlp_up_sparse_m1);
     (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_m1", k_.mlp_down_sparse_m1);
     (void)try_find_sub("k_muse_mlp_down_sparse_reduce", k_.mlp_down_sparse_reduce);
+    (void)try_find_sub("k_muse_had128s4_splitk_reduce", k_.had128s4_splitk_reduce);
 #endif
     err.clear();
     return find_sub("k_muse_centered_rmsnorm_q8", k_.centered_rmsnorm_q8) &&
@@ -7301,18 +7303,22 @@ class MuseGlimmerEngine {
 
       auto emit_had128s4_gemm = [&](const DevMatrix& mat, bool use_iu4,
                                     uint64_t x_q_va, uint64_t x_d_va, uint64_t x_gs_va,
-                                    uint64_t y_va, int32_t add_res) -> bool {
+                                    uint64_t y_va, int32_t add_res,
+                                    uint64_t splitk_buf_va = 0ull) -> bool {
         const int32_t N_dim = mat.rows;
         const int32_t K_dim = mat.cols;
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
-        auto push_m_args = [&](GpuArgPacker& kp) {
+        auto push_m_args_to = [&](GpuArgPacker& kp, uint64_t dst_va, int32_t dst_add_res) {
           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                  kp.push<int32_t>(mat.sc_stride, err) &&
                  kp.push_ptr(x_q_va, err) && kp.push_ptr(x_d_va, err) &&
-                 kp.push_ptr(x_gs_va, err) && kp.push_ptr(y_va, err) &&
+                 kp.push_ptr(x_gs_va, err) && kp.push_ptr(dst_va, err) &&
                  kp.push<int32_t>(M, err) && kp.push<int32_t>(N_dim, err) &&
-                 kp.push<int32_t>(K_dim, err) && kp.push<int32_t>(add_res, err);
+                 kp.push<int32_t>(K_dim, err) && kp.push<int32_t>(dst_add_res, err);
+        };
+        auto push_m_args = [&](GpuArgPacker& kp) {
+          return push_m_args_to(kp, y_va, add_res);
         };
         if (use_iu4) {
           return emit(k_.had128s4_wmma128x128_iu4,
@@ -7331,19 +7337,43 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(add_res, err);
                       });
         }
-        if (M <= 16) {
-          return emit(k_.had128s4_wmma16_int8,
-                      static_cast<uint32_t>((N_dim + 63) / 64), 1, 1, 128, 1, 1, push_m_args);
-        }
         if (M <= 32) {
-          return emit(k_.had128s4_wmma32_int8,
-                      static_cast<uint32_t>((N_dim + 31) / 32), 1, 1, 128, 1, 1, push_m_args);
+          const GpuKernelInfo* kern = (M <= 16) ? k_.had128s4_wmma16_int8 : k_.had128s4_wmma32_int8;
+          const uint32_t gx = static_cast<uint32_t>((N_dim + 63) / 64);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          const uint32_t bx = 256u;
+          // Deterministic 2-stage Split-K=3 for narrow N (o_proj/mlp_down, N <= 6656)
+          // reusing dead sc_.mlp_gu_off (size M * 2*H * 4B >= 3 * M * N * 4B).
+          constexpr int32_t kSplits = 3;
+          const bool use_sk = (k_.had128s4_splitk_reduce != nullptr) &&
+                              (splitk_buf_va != 0ull) &&
+                              (add_res == 0) &&
+                              (N_dim <= 6656) &&
+                              ((K_dim >> 7) >= 24) &&
+                              (static_cast<size_t>(2 * H) >= static_cast<size_t>(kSplits) * static_cast<size_t>(N_dim));
+          if (use_sk) {
+            const int32_t total = M * N_dim;
+            return emit(kern, gx, static_cast<uint32_t>(kSplits), 1, bx, 1, 1,
+                        [&](GpuArgPacker& kp) { return push_m_args_to(kp, splitk_buf_va, 0); }) &&
+                   emit(k_.had128s4_splitk_reduce,
+                        static_cast<uint32_t>(((total + 3) / 4 + 255) / 256), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(splitk_buf_va, err) && kp.push_ptr(y_va, err) &&
+                                 kp.push<int32_t>(total, err) && kp.push<int32_t>(kSplits, err);
+                        });
+          }
+          return emit(kern, gx, 1, 1, bx, 1, 1, push_m_args);
+#else
+          (void)splitk_buf_va;
+          const uint32_t bx = (M <= 16) ? 128u : 256u;
+          return emit(kern, gx, 1, 1, bx, 1, 1, push_m_args);
+#endif
         }
         return emit(k_.had128s4_wmma64_int8,
                     static_cast<uint32_t>((N_dim + 127) / 128),
                     static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-        (void)use_iu4; (void)x_d_va; (void)x_gs_va;
+        (void)use_iu4; (void)x_d_va; (void)x_gs_va; (void)splitk_buf_va;
         if (M == 1) {
           return emit(k_.had128s4_gemv_m1,
                       static_cast<uint32_t>((N_dim + 7) / 8), 1, 1, 128, 1, 1,
@@ -7382,14 +7412,16 @@ class MuseGlimmerEngine {
                     static_cast<uint32_t>((N_dim + 63) / 64),
                     static_cast<uint32_t>((M + 31) / 32), 1, 128, 1, 1, push_m_metal);
 #else
-        (void)mat; (void)use_iu4; (void)x_q_va; (void)x_d_va; (void)x_gs_va; (void)y_va; (void)add_res;
+        (void)mat; (void)use_iu4; (void)x_q_va; (void)x_d_va; (void)x_gs_va;
+        (void)y_va; (void)add_res; (void)splitk_buf_va;
         err = "Had128S4 kernels require a GPU backend";
         return false;
 #endif
       };
       auto emit_had128s4_linear = [&](const DevMatrix& mat, uint64_t x_f32_va,
                                       uint64_t x_q_va, uint64_t x_d_va,
-                                      uint64_t y_va, int32_t add_res, bool has_lora) -> bool {
+                                      uint64_t y_va, int32_t add_res, bool has_lora,
+                                      uint64_t splitk_buf_va = 0ull) -> bool {
         const int32_t K_dim = mat.cols;
         const uint32_t gx = static_cast<uint32_t>(((K_dim >> 7) + 7) / 8);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
@@ -7411,9 +7443,9 @@ class MuseGlimmerEngine {
                             kp.push_ptr(x_d_va, err) && kp.push_ptr(x_gs_va, err) &&
                             kp.push<int32_t>(M, err) && kp.push<int32_t>(K_dim, err);
                    });
-        return q_ok && emit_had128s4_gemm(mat, use_iu4, x_q_va, x_d_va, x_gs_va, y_va, add_res);
+        return q_ok && emit_had128s4_gemm(mat, use_iu4, x_q_va, x_d_va, x_gs_va, y_va, add_res, splitk_buf_va);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-        (void)x_q_va; (void)x_d_va; (void)has_lora;
+        (void)x_q_va; (void)x_d_va; (void)has_lora; (void)splitk_buf_va;
         const uint64_t x_rot_va = sc_va(sc_.had_x_f16_off);
         const bool q_ok = emit(k_.fwht128_f16, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
                                [&](GpuArgPacker& kp) {
@@ -7422,7 +7454,7 @@ class MuseGlimmerEngine {
                                });
         return q_ok && emit_had128s4_gemm(mat, false, x_rot_va, 0ull, 0ull, y_va, add_res);
 #else
-        (void)mat; (void)x_f32_va; (void)x_q_va; (void)x_d_va; (void)y_va; (void)add_res; (void)has_lora;
+        (void)mat; (void)x_f32_va; (void)x_q_va; (void)x_d_va; (void)y_va; (void)add_res; (void)has_lora; (void)splitk_buf_va;
         err = "Had128S4 kernels require a GPU backend";
         return false;
 #endif
@@ -8088,7 +8120,8 @@ class MuseGlimmerEngine {
         if (dl.o_proj.kind == DevMatKind::Had128S4H75) {
           if (!emit_had128s4_linear(dl.o_proj, sc_va(sc_.attn_out_off),
                                     sc_va(sc_.act_q8_qs_off), sc_va(sc_.act_q8_d_off),
-                                    sc_va(sc_.delta_off), 0, layer_has_lora)) {
+                                    sc_va(sc_.delta_off), 0, layer_has_lora,
+                                    sc_va(sc_.mlp_gu_off))) {
             return false;
           }
         } else if (can_iu4(l, dl.o_proj, layer_has_lora)) {
@@ -8588,7 +8621,7 @@ class MuseGlimmerEngine {
             if (!sw_ok ||
                 !emit_had128s4_gemm(dl.mlp_down, use_iu4_dn,
                                     sc_va(sc_.mlp_q8_qs_off), sc_va(sc_.mlp_q8_d_off), mlp_gs_va,
-                                    sc_va(sc_.delta_off), 0)) {
+                                    sc_va(sc_.delta_off), 0, sc_va(sc_.mlp_gu_off))) {
               return false;
             }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
