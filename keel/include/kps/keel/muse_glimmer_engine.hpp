@@ -194,6 +194,7 @@ struct MuseInitOptions {
   int32_t min_free_ram_mib = 8192; // Auto pool headroom MiB when elastic_kv && kv_pool_* == 0 (0 = off)
   std::string keep_bf16_o_proj;    // Optional layer spec (e.g. "48-51") whose o_proj stays BF16 under Mxfp4
   float mlp_sparse_keep = 1.0f;    // Opt-in B=1 exact-gate sparse MLP fraction (0, 1]; 1.0 = off
+  float solospec_sparse_draft = 1.0f;  // Opt-in block-shared sparse MLP for SoloSpecDraft only (0, 1]; 1.0 = off
   std::vector<MuseRuntimeLoraSpec> runtime_loras;  // Optional zero-repack FP32 runtime LoRA overlays
   MuseWeightMode weight_mode = MuseWeightMode::Mxfp4;
   tq_kv::VellumKvQuantMode kv_quant = tq_kv::VellumKvQuantMode::FP16;
@@ -484,6 +485,11 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: mlp_sparse_keep must be finite and in (0, 1]";
       return false;
     }
+    if (!std::isfinite(opts_.solospec_sparse_draft) || opts_.solospec_sparse_draft <= 0.0f ||
+        opts_.solospec_sparse_draft > 1.0f) {
+      err = "MuseGlimmerEngine: solospec_sparse_draft must be finite and in (0, 1]";
+      return false;
+    }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     catalyst::KfdRuntimeConfig rcfg{};
     rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
@@ -654,6 +660,21 @@ class MuseGlimmerEngine {
 #endif
   }
   [[nodiscard]] float mlp_sparse_keep() const noexcept { return opts_.mlp_sparse_keep; }
+  [[nodiscard]] bool has_solospec_sparse_draft() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return draft_sparse_ready_;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] int32_t solospec_sparse_draft_k() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return draft_sparse_k_;
+#else
+    return 0;
+#endif
+  }
+  [[nodiscard]] float solospec_sparse_draft() const noexcept { return opts_.solospec_sparse_draft; }
   [[nodiscard]] size_t mlp_sparse_shadow_bytes() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return mlp_sparse_bytes_;
@@ -1109,6 +1130,8 @@ class MuseGlimmerEngine {
       gpu_free(mlp_sparse_buf_);
       mlp_sparse_ready_ = false;
       mlp_sparse_k_ = 0;
+      draft_sparse_ready_ = false;
+      draft_sparse_k_ = 0;
       mlp_sparse_bytes_ = 0u;
 #endif
       for (auto& sl : iu4_slabs_) gpu_free(sl);
@@ -3010,6 +3033,15 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* mlp_up_sparse_m1 = nullptr;
     const GpuKernelInfo* mlp_down_sparse_m1 = nullptr;
     const GpuKernelInfo* mlp_down_sparse_reduce = nullptr;
+    const GpuKernelInfo* mlp_gate_score = nullptr;
+    const GpuKernelInfo* mlp_gate_wmma_m8 = nullptr;
+    const GpuKernelInfo* mlp_gate_wmma_m16 = nullptr;
+    const GpuKernelInfo* mlp_sparse_compact = nullptr;
+    const GpuKernelInfo* mlp_up_sparse_wmma_m8 = nullptr;
+    const GpuKernelInfo* mlp_up_sparse_wmma_m16 = nullptr;
+    const GpuKernelInfo* mlp_down_sparse_k32_m8 = nullptr;
+    const GpuKernelInfo* mlp_down_sparse_k32_m16 = nullptr;
+    const GpuKernelInfo* mlp_down_sparse_reduce_mn = nullptr;
     const GpuKernelInfo* mxfp4_wmma16 = nullptr;
     const GpuKernelInfo* mxfp4_wmma16_hw = nullptr;
     const GpuKernelInfo* mxfp4_wmma_1sg_n16_m8 = nullptr;
@@ -3225,6 +3257,15 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mxfp4_mlp_up_sparse_m1", k_.mlp_up_sparse_m1);
     (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_m1", k_.mlp_down_sparse_m1);
     (void)try_find_sub("k_muse_mlp_down_sparse_reduce", k_.mlp_down_sparse_reduce);
+    (void)try_find_sub("k_muse_mlp_gate_score", k_.mlp_gate_score);
+    (void)try_find_sub("k_muse_mxfp4_mlp_gate_wmma_m8", k_.mlp_gate_wmma_m8);
+    (void)try_find_sub("k_muse_mxfp4_mlp_gate_wmma_m16", k_.mlp_gate_wmma_m16);
+    (void)try_find_sub("k_muse_mlp_sparse_compact", k_.mlp_sparse_compact);
+    (void)try_find_sub("k_muse_mxfp4_mlp_up_sparse_wmma_m8", k_.mlp_up_sparse_wmma_m8);
+    (void)try_find_sub("k_muse_mxfp4_mlp_up_sparse_wmma_m16", k_.mlp_up_sparse_wmma_m16);
+    (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_k32_m8", k_.mlp_down_sparse_k32_m8);
+    (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_k32_m16", k_.mlp_down_sparse_k32_m16);
+    (void)try_find_sub("k_muse_mlp_down_sparse_reduce_mn", k_.mlp_down_sparse_reduce_mn);
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
 #else
@@ -4072,6 +4113,8 @@ class MuseGlimmerEngine {
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   static constexpr int32_t kMlpSparsePartials = 64;
+  static constexpr int32_t kDraftSparseMaxM = 16;
+  static constexpr int32_t kDraftSparsePartials = 8;
 
   const uint8_t* metal_va_to_cpu_ptr(uint64_t va) const noexcept {
     for (const auto& sl : weight_slabs_) {
@@ -4085,16 +4128,27 @@ class MuseGlimmerEngine {
   bool build_mlp_down_transpose_metal(std::string& err) {
     mlp_sparse_ready_ = false;
     mlp_sparse_k_ = 0;
+    draft_sparse_ready_ = false;
+    draft_sparse_k_ = 0;
     mlp_sparse_bytes_ = 0u;
     for (auto& sl : mlp_down_t_slabs_) gpu_free(sl);
     mlp_down_t_slabs_.clear();
     gpu_free(mlp_sparse_buf_);
-    if (opts_.weight_mode != MuseWeightMode::Mxfp4 || !(opts_.mlp_sparse_keep > 0.0f && opts_.mlp_sparse_keep < 1.0f)) {
+    const bool want_m1 = (opts_.mlp_sparse_keep > 0.0f && opts_.mlp_sparse_keep < 1.0f);
+    const bool want_draft = (opts_.solospec_sparse_draft > 0.0f && opts_.solospec_sparse_draft < 1.0f);
+    if (opts_.weight_mode != MuseWeightMode::Mxfp4 || (!want_m1 && !want_draft)) {
       return true;
     }
-    if (!k_.mlp_gate_m1 || !k_.mlp_sparse_select || !k_.mlp_up_sparse_m1 ||
-        !k_.mlp_down_sparse_m1 || !k_.mlp_down_sparse_reduce) {
+    if (want_m1 && (!k_.mlp_gate_m1 || !k_.mlp_sparse_select || !k_.mlp_up_sparse_m1 ||
+                    !k_.mlp_down_sparse_m1 || !k_.mlp_down_sparse_reduce)) {
       err = "MuseGlimmerEngine: Metal library missing exact-gate sparse MLP kernels";
+      return false;
+    }
+    if (want_draft && (!k_.mlp_gate_wmma_m8 || !k_.mlp_gate_wmma_m16 || !k_.mlp_sparse_compact ||
+                       !k_.mlp_up_sparse_wmma_m8 || !k_.mlp_up_sparse_wmma_m16 ||
+                       !k_.mlp_down_sparse_k32_m8 || !k_.mlp_down_sparse_k32_m16 ||
+                       !k_.mlp_down_sparse_reduce_mn)) {
+      err = "MuseGlimmerEngine: Metal library missing block-shared SoloSpec sparse draft MLP kernels";
       return false;
     }
     const int32_t D = arch_.dim;
@@ -4109,8 +4163,17 @@ class MuseGlimmerEngine {
         return false;
       }
     }
-    const int32_t k_keep = std::clamp<int32_t>(
-        static_cast<int32_t>(std::llround(static_cast<double>(H) * static_cast<double>(opts_.mlp_sparse_keep))), 1, H);
+    const int32_t k_keep = want_m1
+        ? std::clamp<int32_t>(
+              static_cast<int32_t>(std::llround(static_cast<double>(H) * static_cast<double>(opts_.mlp_sparse_keep))),
+              1, H)
+        : 0;
+    const int32_t k_draft = want_draft
+        ? std::clamp<int32_t>(
+              static_cast<int32_t>(
+                  std::llround(static_cast<double>(H) * static_cast<double>(opts_.solospec_sparse_draft))),
+              1, H)
+        : 0;
     const size_t nblk_h = static_cast<size_t>(H) / 32u;
     const size_t nblk_d = static_cast<size_t>(D) / 32u;
     const size_t sc_stride_t = align_up(nblk_d, 16u);
@@ -4212,22 +4275,36 @@ class MuseGlimmerEngine {
       l = end;
     }
 
-    // Allocate shared scratch workspace (gate_silu, 256-bin hist, active_ids, act_val, partials).
+    // Allocate shared scratch workspace for M=1 sparse MLP and/or M<=16 SoloSpec sparse draft.
     size_t so = 0;
     auto carve = [&](size_t bytes, size_t& out_off) {
       so = align_up(so, 256u);
       out_off = so;
       so += bytes;
     };
-    carve(static_cast<size_t>(H) * sizeof(float), mlp_sp_gate_off_);
+    const size_t gate_elems = want_draft ? (static_cast<size_t>(kDraftSparseMaxM) * static_cast<size_t>(H))
+                                         : static_cast<size_t>(H);
+    const size_t part_elems = std::max(
+        want_m1 ? (static_cast<size_t>(kMlpSparsePartials) * static_cast<size_t>(D)) : 0u,
+        want_draft ? (static_cast<size_t>(kDraftSparsePartials) * static_cast<size_t>(kDraftSparseMaxM) *
+                      static_cast<size_t>(D))
+                   : 0u);
+    carve(gate_elems * sizeof(float), mlp_sp_gate_off_);
     carve(512u * sizeof(uint32_t), mlp_sp_hist_off_);
-    carve(16u, mlp_sp_ids_off_);  // scalar tau_out[1] (256-byte aligned)
+    carve(want_draft ? (static_cast<size_t>(H) * sizeof(int32_t)) : 16u, mlp_sp_ids_off_);
     carve(static_cast<size_t>(H) * sizeof(float), mlp_sp_act_off_);
-    carve(static_cast<size_t>(kMlpSparsePartials) * static_cast<size_t>(D) * sizeof(float), mlp_sp_part_off_);
+    carve(part_elems * sizeof(float), mlp_sp_part_off_);
+    if (want_draft) {
+      carve(static_cast<size_t>(H) * sizeof(float), draft_sp_score_off_);
+      carve(static_cast<size_t>(kDraftSparseMaxM) * static_cast<size_t>(H) * sizeof(uint16_t), draft_sp_act_f16_off_);
+      carve(static_cast<size_t>(kDraftSparseMaxM) * static_cast<size_t>(H) * sizeof(float), draft_sp_gate_raw_off_);
+    }
     if (!gpu_alloc(align_up(so, 4096u), 4096u, mlp_sparse_buf_, err)) return false;
     if (!gpu_zero(mlp_sparse_buf_, err)) return false;
     mlp_sparse_k_ = k_keep;
-    mlp_sparse_ready_ = true;
+    mlp_sparse_ready_ = want_m1;
+    draft_sparse_k_ = k_draft;
+    draft_sparse_ready_ = want_draft;
     return true;
   }
 #endif
@@ -7528,6 +7605,99 @@ class MuseGlimmerEngine {
             }
           }
 #endif
+        } else if (
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+            mode == ForwardMode::SoloSpecDraft && draft_sparse_ready_ &&
+            dl.mlp_gu.kind == DevMatKind::Mxfp4Soa && dl.mlp_down_t.va != 0ull &&
+            !rt_has_mlp_gu && !rt_has_mlp_down && M >= 2 && M <= kDraftSparseMaxM &&
+            (M <= 8 || k_.mxfp4_mpp_m16 == nullptr || opts_.solospec_sparse_draft <= 0.35f)
+#else
+            false
+#endif
+        ) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+          const bool use_m16 = (M > 8);
+          const bool use_mpp_gate = use_m16 && k_.mxfp4_mpp_m16 != nullptr &&
+                                    k_.mlp_gate_score != nullptr &&
+                                    (H & 63) == 0 && (D & 31) == 0 &&
+                                    dl.mlp_gu.sc_stride == (D >> 5);
+          const uint64_t g_va = mlp_sparse_buf_.va + mlp_sp_gate_off_;
+          const uint64_t gr_va = mlp_sparse_buf_.va + draft_sp_gate_raw_off_;
+          const uint64_t sc_s_va = mlp_sparse_buf_.va + draft_sp_score_off_;
+          const uint64_t h_va = (draft_sparse_k_ < H) ? (mlp_sparse_buf_.va + mlp_sp_hist_off_) : 0ull;
+          const uint64_t h_req_va = mlp_sparse_buf_.va + mlp_sp_hist_off_;
+          const uint64_t id_va = mlp_sparse_buf_.va + mlp_sp_ids_off_;
+          const uint64_t af_va = mlp_sparse_buf_.va + draft_sp_act_f16_off_;
+          const uint64_t pt_va = mlp_sparse_buf_.va + mlp_sp_part_off_;
+          const bool gate_ok = use_mpp_gate
+              ? (emit(k_.mxfp4_mpp_m16, static_cast<uint32_t>(H >> 6), 1, 1, 64, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(dl.mlp_gu.va, err) && kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                               kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                               kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                               kp.push_ptr(gr_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err) &&
+                               kp.push<int32_t>(D, err) && kp.push<int32_t>(0, err);
+                      }) &&
+                 emit(k_.mlp_gate_score, static_cast<uint32_t>((H + 255) / 256), 1, 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(gr_va, err) && kp.push_ptr(g_va, err) &&
+                               kp.push_ptr(sc_s_va, err) && kp.push_ptr(h_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err);
+                      }))
+              : emit(use_m16 ? k_.mlp_gate_wmma_m16 : k_.mlp_gate_wmma_m8,
+                     static_cast<uint32_t>((H + 15) / 16), 1, 1,
+                     use_m16 ? static_cast<uint16_t>(64) : static_cast<uint16_t>(32), 1, 1,
+                     [&](GpuArgPacker& kp) {
+                       return kp.push_ptr(dl.mlp_gu.va, err) && kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                              kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                              kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                              kp.push_ptr(g_va, err) && kp.push_ptr(sc_s_va, err) &&
+                              kp.push_ptr(h_va, err) &&
+                              kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err) &&
+                              kp.push<int32_t>(D, err);
+                     });
+          if (!gate_ok ||
+              !emit(k_.mlp_sparse_compact, 1, 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_s_va, err) && kp.push_ptr(h_req_va, err) &&
+                             kp.push_ptr(id_va, err) &&
+                             kp.push<int32_t>(H, err) && kp.push<int32_t>(draft_sparse_k_, err);
+                    }) ||
+              !emit(use_m16 ? k_.mlp_up_sparse_wmma_m16 : k_.mlp_up_sparse_wmma_m8,
+                    static_cast<uint32_t>((draft_sparse_k_ + 15) / 16), 1, 1,
+                    use_m16 ? static_cast<uint16_t>(64) : static_cast<uint16_t>(32), 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(dl.mlp_gu.va, err) && kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                             kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                             kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                             kp.push_ptr(g_va, err) && kp.push_ptr(id_va, err) &&
+                             kp.push_ptr(af_va, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err) &&
+                             kp.push<int32_t>(D, err) && kp.push<int32_t>(draft_sparse_k_, err);
+                    }) ||
+              !emit(use_m16 ? k_.mlp_down_sparse_k32_m16 : k_.mlp_down_sparse_k32_m8,
+                    static_cast<uint32_t>((D + 127) / 128), static_cast<uint32_t>(kDraftSparsePartials), 1,
+                    use_m16 ? static_cast<uint16_t>(256) : static_cast<uint16_t>(128), 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(dl.mlp_down_t.va, err) && kp.push_ptr(dl.mlp_down_t.sc_va, err) &&
+                             kp.push<int32_t>(dl.mlp_down_t.sc_stride, err) &&
+                             kp.push_ptr(af_va, err) && kp.push_ptr(id_va, err) &&
+                             kp.push_ptr(pt_va, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<int32_t>(draft_sparse_k_, err) &&
+                             kp.push<int32_t>(kDraftSparsePartials, err);
+                    }) ||
+              !emit(k_.mlp_down_sparse_reduce_mn, static_cast<uint32_t>((D + 255) / 256),
+                    static_cast<uint32_t>(M), 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(pt_va, err) && kp.push_ptr(sc_va(sc_.delta_off), err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<int32_t>(kDraftSparsePartials, err);
+                    })) {
+            return false;
+          }
+#endif
         } else {
           if (dl.mlp_gu.kind == DevMatKind::Had128S4H75) {
             if (!emit_had128s4_linear(dl.mlp_gu, sc_va(sc_.norm_f32_off),
@@ -8695,9 +8865,14 @@ class MuseGlimmerEngine {
   size_t mlp_sp_ids_off_ = 0;
   size_t mlp_sp_act_off_ = 0;
   size_t mlp_sp_part_off_ = 0;
+  size_t draft_sp_score_off_ = 0;
+  size_t draft_sp_act_f16_off_ = 0;
+  size_t draft_sp_gate_raw_off_ = 0;
   size_t mlp_sparse_bytes_ = 0;
   int32_t mlp_sparse_k_ = 0;
   bool mlp_sparse_ready_ = false;
+  int32_t draft_sparse_k_ = 0;
+  bool draft_sparse_ready_ = false;
 #endif
   [[nodiscard]] bool had128s4_native_iu4_ready() const noexcept {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \

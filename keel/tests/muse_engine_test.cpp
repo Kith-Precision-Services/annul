@@ -465,13 +465,14 @@ void build_solospec_peft_dir(
     const std::filesystem::path& dir,
     const MuseGlimmerArchConfig& arch,
     const std::vector<int32_t>& draft_layers,
-    float b_scale) {
+    float b_scale,
+    int32_t block_size = 4) {
   write_text_file(
       dir / "adapter_config.json",
       "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8.0,"
       "\"target_modules\":[\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\",\"gate_proj\"]}");
   std::ostringstream sc;
-  sc << "{\"block_size\":4,\"verify_nodes\":8,\"mask_token_id\":126,"
+  sc << "{\"block_size\":" << block_size << ",\"verify_nodes\":8,\"mask_token_id\":126,"
         "\"carry_top_k\":4,\"draft_layer_ids\":[";
   for (size_t i = 0; i < draft_layers.size(); ++i) {
     if (i > 0) sc << ",";
@@ -3270,6 +3271,115 @@ void run_had128s4_amuse_v2_test(
 #endif
 }
 
+void run_solospec_sparse_draft_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  // Reject invalid solospec_sparse_draft fractions loudly.
+  for (float bad : {0.0f, -0.5f, 1.5f, std::numeric_limits<float>::quiet_NaN()}) {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.solospec_sparse_draft = bad;
+    std::string err;
+    assert(!eng.init(opts, err));
+  }
+
+  TempDirGuard dir_b8("muse_ssd_b8");
+  TempDirGuard dir_b16("muse_ssd_b16");
+  const std::vector<int32_t> draft_layers = {0, 1, 2, 3};
+  build_solospec_peft_dir(dir_b8.dir, arch, draft_layers, 0.04f, 8);
+  build_solospec_peft_dir(dir_b16.dir, arch, draft_layers, 0.04f, 16);
+
+  const std::vector<int32_t> prompt = {5, 19, 42, 7, 101, 3, 88, 14};
+  const int32_t dec_tok = 23;
+  solospec::VellumTreePlan plan{};
+  plan.base_pos = static_cast<int32_t>(prompt.size());
+  plan.n_nodes = 4;
+  const int32_t ttoks[4] = {dec_tok, 21, 35, 49};
+  const int32_t parents[4] = {-1, 0, 1, 2};
+  for (int32_t m = 0; m < 4; ++m) {
+    plan.token_ids[static_cast<size_t>(m)] = ttoks[m];
+    plan.parent_idx[static_cast<size_t>(m)] = parents[m];
+  }
+  assert(plan.rebuild_metadata() && plan.validate());
+
+  auto run_cfg = [&](const std::filesystem::path& adir, float keep, bool use_graphs,
+                     std::vector<float>& draft_lg, std::vector<float>& dec_lg,
+                     std::vector<float>& verify_lg, bool& draft_active, bool& m1_active) {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.max_ctx = 64;
+    opts.max_batch = 32;
+    opts.max_slots = 2;
+    opts.elastic_kv = false;
+    opts.use_graphs = use_graphs;
+    opts.weight_mode = MuseWeightMode::Mxfp4;
+    opts.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+    opts.solospec_sparse_draft = keep;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    std::string err;
+    assert(init_engine_with_retry(eng, opts, err));
+    assert(eng.load_from_memory(blob, arch, err));
+    assert(eng.load_solospec_adapter(adir, err));
+    draft_active = eng.has_solospec_sparse_draft();
+    m1_active = eng.has_mlp_sparse();
+    int32_t dummy = -1;
+    assert(eng.prefill_slot(0, prompt, dummy, nullptr, err));
+    assert(eng.forward_solospec_draft(0, dec_tok, 0, nullptr, draft_lg, nullptr, err));
+    assert(eng.forward_tree_verify(0, plan, verify_lg, err));
+    assert(eng.prefill_slot(1, prompt, dummy, nullptr, err));
+    assert(eng.prefill_slot(1, std::span<const int32_t>(&dec_tok, 1), dummy, &dec_lg, err));
+  };
+
+  // B=8 (m8 kernels): keep=1.0 vs K_keep=H parity, keep=0.50 determinism & lossless verify/M=1.
+  std::vector<float> b8_d_lg, b8_d_dec, b8_d_tv;
+  std::vector<float> b8_f0_lg, b8_f0_dec, b8_f0_tv, b8_f1_lg, b8_f1_dec, b8_f1_tv;
+  std::vector<float> b8_50a_lg, b8_50a_dec, b8_50a_tv, b8_50b_lg, b8_50b_dec, b8_50b_tv;
+  bool ad = false, am = false, af0 = false, afm0 = false, af1 = false, afm1 = false;
+  bool a50a = false, a50ma = false, a50b = false, a50mb = false;
+  run_isolated([&]() { run_cfg(dir_b8.dir, 1.0f, true, b8_d_lg, b8_d_dec, b8_d_tv, ad, am); });
+  run_isolated([&]() { run_cfg(dir_b8.dir, 0.99999f, false, b8_f0_lg, b8_f0_dec, b8_f0_tv, af0, afm0); });
+  run_isolated([&]() { run_cfg(dir_b8.dir, 0.99999f, true, b8_f1_lg, b8_f1_dec, b8_f1_tv, af1, afm1); });
+  run_isolated([&]() { run_cfg(dir_b8.dir, 0.50f, false, b8_50a_lg, b8_50a_dec, b8_50a_tv, a50a, a50ma); });
+  run_isolated([&]() { run_cfg(dir_b8.dir, 0.50f, true, b8_50b_lg, b8_50b_dec, b8_50b_tv, a50b, a50mb); });
+  assert(!ad && !am && af0 && !afm0 && af1 && !afm1 && a50a && !a50ma && a50b && !a50mb);
+  const float b8_md_full = max_abs_diff(b8_f1_lg, b8_d_lg);
+  const float b8_cos_full = cosine_similarity(b8_f1_lg, b8_d_lg);
+  const float b8_g_full = max_abs_diff(b8_f1_lg, b8_f0_lg);
+  const float b8_g_50 = max_abs_diff(b8_50b_lg, b8_50a_lg);
+  const float b8_cos_50 = cosine_similarity(b8_50b_lg, b8_d_lg);
+  const float tv_diff_b8 = max_abs_diff(b8_50b_tv, b8_d_tv);
+  const float m1_diff_b8 = max_abs_diff(b8_50b_dec, b8_d_dec);
+  std::printf("[solospec-sparse-draft B=8] full(md=%.2e cos=%.6f g=%.2e) k50(cos=%.4f g=%.2e) "
+              "tv_diff=%.2e m1_diff=%.2e\n",
+              b8_md_full, b8_cos_full, b8_g_full, b8_cos_50, b8_g_50, tv_diff_b8, m1_diff_b8);
+  assert(b8_g_full == 0.0f && b8_g_50 == 0.0f);
+  assert(tv_diff_b8 == 0.0f && m1_diff_b8 == 0.0f);
+  assert(b8_cos_full > 0.995f);
+  assert(b8_cos_50 > 0.70f);
+
+  // B=16 (m16 kernels): keep=0.30 determinism & lossless verify/M=1 (active even on M5 MPP!).
+  std::vector<float> b16_d_lg, b16_d_dec, b16_d_tv;
+  std::vector<float> b16_30a_lg, b16_30a_dec, b16_30a_tv, b16_30b_lg, b16_30b_dec, b16_30b_tv;
+  bool a16d = false, a16dm = false, a16a = false, a16am = false, a16b = false, a16bm = false;
+  run_isolated([&]() { run_cfg(dir_b16.dir, 1.0f, true, b16_d_lg, b16_d_dec, b16_d_tv, a16d, a16dm); });
+  run_isolated([&]() { run_cfg(dir_b16.dir, 0.30f, false, b16_30a_lg, b16_30a_dec, b16_30a_tv, a16a, a16am); });
+  run_isolated([&]() { run_cfg(dir_b16.dir, 0.30f, true, b16_30b_lg, b16_30b_dec, b16_30b_tv, a16b, a16bm); });
+  assert(!a16d && !a16dm && a16a && !a16am && a16b && !a16bm);
+  const float b16_g_30 = max_abs_diff(b16_30b_lg, b16_30a_lg);
+  const float b16_cos_30 = cosine_similarity(b16_30b_lg, b16_d_lg);
+  const float tv_diff_b16 = max_abs_diff(b16_30b_tv, b16_d_tv);
+  const float m1_diff_b16 = max_abs_diff(b16_30b_dec, b16_d_dec);
+  std::printf("[solospec-sparse-draft B=16] k30(cos=%.4f g=%.2e) tv_diff=%.2e m1_diff=%.2e\n",
+              b16_cos_30, b16_g_30, tv_diff_b16, m1_diff_b16);
+  assert(b16_g_30 == 0.0f && tv_diff_b16 == 0.0f && m1_diff_b16 == 0.0f);
+  assert(std::isfinite(b16_cos_30) && b16_cos_30 > 0.40f);
+#else
+  (void)arch; (void)blob; (void)hsaco_env;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -3311,6 +3421,7 @@ int main() {
     run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-MultiCarry-FP16KV"); });
     run_keep_bf16_o_proj_and_pack_test(arch, blob, hsaco_env);
     run_mlp_sparse_b1_test(arch, blob, hsaco_env);
+    run_solospec_sparse_draft_test(arch, blob, hsaco_env);
   }
   if (run_tq4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV"); });
