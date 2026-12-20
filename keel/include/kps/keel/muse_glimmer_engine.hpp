@@ -684,15 +684,10 @@ class MuseGlimmerEngine {
     }
 #if ANNUL_MUSE_HAS_GPU
     if (opts_.weight_mode == MuseWeightMode::Had128S4) {
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-      err = "MuseGlimmerEngine: Had128S4 (--weight-format had128s4) is supported on Catalyst-AQL and Catalyst-CUDA; Metal 4.1 MPP uses MXFP4";
-      return false;
-#else
       if (!had128s4_kernels_ready_) {
         err = "MuseGlimmerEngine: GPU module missing Had128S4 kernels (k_muse_had128s4_*)";
         return false;
       }
-#endif
     }
     const std::filesystem::path amuse_path =
         (opts_.weight_mode == MuseWeightMode::Had128S4)
@@ -3552,6 +3547,18 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* had128s4_wmma32_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma64_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma128x128_iu4 = nullptr;
+    const GpuKernelInfo* fwht128_f16 = nullptr;
+    const GpuKernelInfo* swiglu_fwht128_f16 = nullptr;
+    const GpuKernelInfo* had128s4_gemv_m1 = nullptr;
+    const GpuKernelInfo* had128s4_mlp_gu_swiglu_m1 = nullptr;
+    const GpuKernelInfo* had128s4_gemv_m2 = nullptr;
+    const GpuKernelInfo* had128s4_gemv_m3 = nullptr;
+    const GpuKernelInfo* had128s4_gemv_m4 = nullptr;
+    const GpuKernelInfo* had128s4_gemv_m5 = nullptr;
+    const GpuKernelInfo* had128s4_gemv_m6 = nullptr;
+    const GpuKernelInfo* had128s4_wmma_1sg_n16_m8 = nullptr;
+    const GpuKernelInfo* had128s4_wmma_1sg_n16_m16 = nullptr;
+    const GpuKernelInfo* had128s4_wmma32x64_bk128 = nullptr;
 
     // Optional House Tail Hidden-Fusion SoloSpec kernels (resolved softly for old modules).
     const GpuKernelInfo* tf_norm = nullptr;
@@ -3687,6 +3694,20 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_k32_m8", k_.mlp_down_sparse_k32_m8);
     (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_k32_m16", k_.mlp_down_sparse_k32_m16);
     (void)try_find_sub("k_muse_mlp_down_sparse_reduce_mn", k_.mlp_down_sparse_reduce_mn);
+    had128s4_kernels_ready_ =
+        try_find_sub("k_muse_fwht128_f16", k_.fwht128_f16) &&
+        try_find_sub("k_muse_swiglu_fwht128_f16", k_.swiglu_fwht128_f16) &&
+        try_find_sub("k_muse_had128s4_gemv_m1", k_.had128s4_gemv_m1) &&
+        try_find_sub("k_muse_had128s4_mlp_gu_swiglu_m1", k_.had128s4_mlp_gu_swiglu_m1) &&
+        try_find_sub("k_muse_had128s4_gemv_m2", k_.had128s4_gemv_m2) &&
+        try_find_sub("k_muse_had128s4_gemv_m3", k_.had128s4_gemv_m3) &&
+        try_find_sub("k_muse_had128s4_gemv_m4", k_.had128s4_gemv_m4) &&
+        try_find_sub("k_muse_had128s4_gemv_m5", k_.had128s4_gemv_m5) &&
+        try_find_sub("k_muse_had128s4_gemv_m6", k_.had128s4_gemv_m6) &&
+        try_find_sub("k_muse_had128s4_wmma_1sg_n16_m8", k_.had128s4_wmma_1sg_n16_m8) &&
+        try_find_sub("k_muse_had128s4_wmma_1sg_n16_m16", k_.had128s4_wmma_1sg_n16_m16) &&
+        try_find_sub("k_muse_had128s4_wmma32x64_bk128", k_.had128s4_wmma32x64_bk128);
+    err.clear();
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
 #else
@@ -5432,6 +5453,9 @@ class MuseGlimmerEngine {
     carve(M * D * sizeof(float), sc_.h_off);
     carve(M * D * sizeof(float), sc_.norm_f32_off);
     carve(M * max_act * sizeof(uint16_t), sc_.act_f16_off);
+    if (opts_.weight_mode == MuseWeightMode::Had128S4) {
+      carve(M * max_act * sizeof(uint16_t), sc_.had_x_f16_off);
+    }
     carve(M * max_act * sizeof(uint16_t), sc_.act_bf16_off);
     carve(M * max_act * sizeof(int8_t), sc_.x_qs_off);
     carve(M * (max_act / 32u) * sizeof(float), sc_.x_qd_off);
@@ -7278,10 +7302,10 @@ class MuseGlimmerEngine {
       auto emit_had128s4_gemm = [&](const DevMatrix& mat, bool use_iu4,
                                     uint64_t x_q_va, uint64_t x_d_va, uint64_t x_gs_va,
                                     uint64_t y_va, int32_t add_res) -> bool {
-#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
         const int32_t N_dim = mat.rows;
         const int32_t K_dim = mat.cols;
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
         auto push_m_args = [&](GpuArgPacker& kp) {
           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                  kp.push<int32_t>(mat.sc_stride, err) &&
@@ -7318,22 +7342,61 @@ class MuseGlimmerEngine {
         return emit(k_.had128s4_wmma64_int8,
                     static_cast<uint32_t>((N_dim + 127) / 128),
                     static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        (void)use_iu4; (void)x_d_va; (void)x_gs_va;
+        if (M == 1) {
+          return emit(k_.had128s4_gemv_m1,
+                      static_cast<uint32_t>((N_dim + 7) / 8), 1, 1, 128, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                               kp.push<int32_t>(mat.sc_stride, err) &&
+                               kp.push_ptr(x_q_va, err) && kp.push_ptr(y_va, err) &&
+                               kp.push<int32_t>(N_dim, err) && kp.push<int32_t>(K_dim, err) &&
+                               kp.push<int32_t>(add_res, err);
+                      });
+        }
+        auto push_m_metal = [&](GpuArgPacker& kp) {
+          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                 kp.push<int32_t>(mat.sc_stride, err) &&
+                 kp.push_ptr(x_q_va, err) && kp.push_ptr(y_va, err) &&
+                 kp.push<int32_t>(M, err) && kp.push<int32_t>(N_dim, err) &&
+                 kp.push<int32_t>(K_dim, err) && kp.push<int32_t>(add_res, err);
+        };
+        if (M <= 6) {
+          const GpuKernelInfo* ki_g =
+              (M == 2) ? k_.had128s4_gemv_m2 :
+              (M == 3) ? k_.had128s4_gemv_m3 :
+              (M == 4) ? k_.had128s4_gemv_m4 :
+              (M == 5) ? k_.had128s4_gemv_m5 : k_.had128s4_gemv_m6;
+          return emit(ki_g, static_cast<uint32_t>((N_dim + 7) / 8), 1, 1, 128, 1, 1, push_m_metal);
+        }
+        if (M <= 8) {
+          return emit(k_.had128s4_wmma_1sg_n16_m8,
+                      static_cast<uint32_t>((N_dim + 15) / 16), 1, 1, 32, 1, 1, push_m_metal);
+        }
+        if (M <= 16) {
+          return emit(k_.had128s4_wmma_1sg_n16_m16,
+                      static_cast<uint32_t>((N_dim + 15) / 16), 1, 1, 32, 1, 1, push_m_metal);
+        }
+        return emit(k_.had128s4_wmma32x64_bk128,
+                    static_cast<uint32_t>((N_dim + 63) / 64),
+                    static_cast<uint32_t>((M + 31) / 32), 1, 128, 1, 1, push_m_metal);
 #else
         (void)mat; (void)use_iu4; (void)x_q_va; (void)x_d_va; (void)x_gs_va; (void)y_va; (void)add_res;
-        err = "Had128S4 kernels require Catalyst-AQL or Catalyst-CUDA";
+        err = "Had128S4 kernels require a GPU backend";
         return false;
 #endif
       };
       auto emit_had128s4_linear = [&](const DevMatrix& mat, uint64_t x_f32_va,
                                       uint64_t x_q_va, uint64_t x_d_va,
                                       uint64_t y_va, int32_t add_res, bool has_lora) -> bool {
+        const int32_t K_dim = mat.cols;
+        const uint32_t gx = static_cast<uint32_t>(((K_dim >> 7) + 7) / 8);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
-        const int32_t K_dim = mat.cols;
         const uint64_t x_gs_va = x_d_va + static_cast<size_t>(M) * static_cast<size_t>(K_dim >> 7) * sizeof(float);
         const bool use_iu4 = had128s4_iu4_kernels_ready_ && mode == ForwardMode::Standard &&
                              M >= 128 && (K_dim % 128 == 0) && !has_lora;
-        const uint32_t gx = static_cast<uint32_t>(((K_dim >> 7) + 7) / 8);
         const bool q_ok = use_iu4
             ? emit(k_.quant_x_had128_s4_gsum, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
                    [&](GpuArgPacker& kp) {
@@ -7349,9 +7412,18 @@ class MuseGlimmerEngine {
                             kp.push<int32_t>(M, err) && kp.push<int32_t>(K_dim, err);
                    });
         return q_ok && emit_had128s4_gemm(mat, use_iu4, x_q_va, x_d_va, x_gs_va, y_va, add_res);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        (void)x_q_va; (void)x_d_va; (void)has_lora;
+        const uint64_t x_rot_va = sc_va(sc_.had_x_f16_off);
+        const bool q_ok = emit(k_.fwht128_f16, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
+                               [&](GpuArgPacker& kp) {
+                                 return kp.push_ptr(x_f32_va, err) && kp.push_ptr(x_rot_va, err) &&
+                                        kp.push<int32_t>(M, err) && kp.push<int32_t>(K_dim, err);
+                               });
+        return q_ok && emit_had128s4_gemm(mat, false, x_rot_va, 0ull, 0ull, y_va, add_res);
 #else
         (void)mat; (void)x_f32_va; (void)x_q_va; (void)x_d_va; (void)y_va; (void)add_res; (void)has_lora;
-        err = "Had128S4 kernels require Catalyst-AQL or Catalyst-CUDA";
+        err = "Had128S4 kernels require a GPU backend";
         return false;
 #endif
       };
@@ -8120,11 +8192,11 @@ class MuseGlimmerEngine {
         const bool ss_has_mlp_down = (ss_l != nullptr && ss_l->ffn_down.valid());
         if (M == 1 && dl.mlp_gu.kind == DevMatKind::Had128S4H75 &&
             dl.mlp_down.kind == DevMatKind::Had128S4H75 && !rt_has_mlp_gu && !ss_has_mlp_gu) {
+          const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
           const uint64_t x_gs_va = sc_va(sc_.act_q8_d_off) + static_cast<size_t>(D >> 7) * sizeof(float);
           const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) + static_cast<size_t>(H >> 7) * sizeof(float);
-          const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
           if (!emit(k_.quant_x_had128_q8_gsum, static_cast<uint32_t>(((D >> 7) + 7) / 8), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
@@ -8152,8 +8224,30 @@ class MuseGlimmerEngine {
                                   sc_va(sc_.delta_off), 0)) {
             return false;
           }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+          const uint64_t x_rot_va = sc_va(sc_.had_x_f16_off);
+          if (!emit(k_.fwht128_f16, static_cast<uint32_t>(((D >> 7) + 7) / 8), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
+                             kp.push_ptr(x_rot_va, err) &&
+                             kp.push<int32_t>(1, err) && kp.push<int32_t>(D, err);
+                    }) ||
+              !emit(k_.had128s4_mlp_gu_swiglu_m1, static_cast<uint32_t>(H / 128), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(dl.mlp_gu.va, err) &&
+                             kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                             kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                             kp.push_ptr(x_rot_va, err) &&
+                             kp.push_ptr(sw_f32, err) &&
+                             kp.push_ptr(x_rot_va, err) &&
+                             kp.push<int32_t>(H, err) && kp.push<int32_t>(D, err);
+                    }) ||
+              !emit_had128s4_gemm(dl.mlp_down, false, x_rot_va, 0ull, 0ull, sc_va(sc_.delta_off), 0)) {
+            return false;
+          }
 #else
-          err = "Had128S4 kernels require Catalyst-AQL or Catalyst-CUDA";
+          (void)sw_f32;
+          err = "Had128S4 kernels require a GPU backend";
           return false;
 #endif
         } else if (M == 1 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa && !rt_has_mlp_gu && !ss_has_mlp_gu) {
@@ -8463,14 +8557,14 @@ class MuseGlimmerEngine {
             }
           }
           if (dl.mlp_down.kind == DevMatKind::Had128S4H75) {
+            const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
+            const uint32_t gx = static_cast<uint32_t>(((H >> 7) + 7) / 8);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
-            const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
             const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) +
                                        static_cast<size_t>(M) * static_cast<size_t>(H >> 7) * sizeof(float);
             const bool use_iu4_dn = had128s4_iu4_kernels_ready_ && mode == ForwardMode::Standard &&
                                     M >= 128 && (H % 128 == 0) && !rt_has_mlp_down && !ss_has_mlp_down;
-            const uint32_t gx = static_cast<uint32_t>(((H >> 7) + 7) / 8);
             const bool sw_ok = use_iu4_dn
                 ? emit(k_.swiglu_had128_s4_gsum, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
                        [&](GpuArgPacker& kp) {
@@ -8497,8 +8591,21 @@ class MuseGlimmerEngine {
                                     sc_va(sc_.delta_off), 0)) {
               return false;
             }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+            const uint64_t x_rot_va = sc_va(sc_.had_x_f16_off);
+            if (!emit(k_.swiglu_fwht128_f16, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(sc_va(sc_.mlp_gu_off), err) &&
+                               kp.push_ptr(sw_f32, err) &&
+                               kp.push_ptr(x_rot_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err);
+                      }) ||
+                !emit_had128s4_gemm(dl.mlp_down, false, x_rot_va, 0ull, 0ull, sc_va(sc_.delta_off), 0)) {
+              return false;
+            }
 #else
-            err = "Had128S4 kernels require Catalyst-AQL or Catalyst-CUDA";
+            (void)sw_f32; (void)gx;
+            err = "Had128S4 kernels require a GPU backend";
             return false;
 #endif
           } else if (can_iu4(l, dl.mlp_down, rt_has_mlp_down || ss_has_mlp_down)) {
@@ -9670,7 +9777,7 @@ class MuseGlimmerEngine {
 
   struct ScratchOffsets {
     size_t tok_off = 0, h_off = 0, norm_f32_off = 0;
-    size_t act_f16_off = 0, act_bf16_off = 0, x_qs_off = 0, x_qd_off = 0;
+    size_t act_f16_off = 0, had_x_f16_off = 0, act_bf16_off = 0, x_qs_off = 0, x_qd_off = 0;
     size_t act_q8_qs_off = 0, act_q8_d_off = 0;
     size_t qkvg_off = 0, attn_out_off = 0, delta_off = 0;
     size_t mlp_gu_off = 0, mlp_h_off = 0, mlp_q8_qs_off = 0, mlp_q8_d_off = 0;
@@ -9730,9 +9837,11 @@ class MuseGlimmerEngine {
   }
 
   std::vector<GpuBuf> iu4_slabs_;
+#if ANNUL_MUSE_HAS_GPU
+  bool had128s4_kernels_ready_ = false;
+#endif
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
-  bool had128s4_kernels_ready_ = false;
   bool had128s4_iu4_kernels_ready_ = false;
   bool iu4_kernels_ready_ = false;
   bool iu8_g256_kernels_ready_ = false;
