@@ -3229,7 +3229,8 @@ void run_had128s4_amuse_v2_test(
               static_cast<unsigned long long>(sz_v2), static_cast<unsigned long long>(sz_v1));
 
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   // 4. Live GPU parity vs BF16 host reference across M=1, M=16, M=32, M=128 + graph replay.
   auto make_prompt = [](size_t n) {
     std::vector<int32_t> p(n);
@@ -3290,7 +3291,7 @@ void run_had128s4_amuse_v2_test(
       assert(c >= cm4 - 0.06);
     }
   }
-  // Verify graph replay determinism on M=1 decode.
+  // Verify graph replay determinism on M=1 decode (FP16KV).
   int32_t t1 = -1, t2 = -1;
   std::vector<float> l1, l2;
   const int32_t tok[1] = {42};
@@ -3301,8 +3302,51 @@ void run_had128s4_amuse_v2_test(
   assert(eng_g.prefill_slot(0, make_prompt(1), t2, nullptr, err));
   assert(eng_g.prefill_slot(0, tok, t2, &l2, err));
   const float gdiff = max_abs_diff(l1, l2);
-  std::printf("[Had128S4H75 GPU] graph_diff=%.2e\n", gdiff);
+  std::printf("[Had128S4H75 GPU] FP16KV graph_diff=%.2e\n", gdiff);
   assert(gdiff == 0.0f);
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  // Verify all Metal M-shape dispatch buckets (M=4, M=8) vs MXFP4 + TQ4KV graph replay.
+  {
+    MuseInitOptions o_tq4 = o_v2;
+    o_tq4.kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+    MuseInitOptions o_m4_tq4 = o_m4;
+    o_m4_tq4.kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+    MuseGlimmerEngine eng_tq4, eng_m4_tq4;
+    assert(init_engine_with_retry(eng_tq4, o_tq4, err));
+    assert(eng_tq4.load_model_dir(v2_dir.dir, err));
+    assert(eng_tq4.prefill_shadow_bytes() == 0u);
+    assert(init_engine_with_retry(eng_m4_tq4, o_m4_tq4, err));
+    assert(eng_m4_tq4.load_from_memory(blob, arch, err));
+    for (int32_t m_sz : {4, 8}) {
+      const auto p = make_prompt(static_cast<size_t>(m_sz));
+      int32_t tr = -1, tm4 = -1, tg = -1;
+      std::vector<float> lr, lm4, lg;
+      eng_ref.reset_slot(0);
+      eng_m4_tq4.reset_slot(0);
+      eng_tq4.reset_slot(0);
+      assert(eng_ref.prefill_slot(0, p, tr, &lr, err));
+      assert(eng_m4_tq4.prefill_slot(0, p, tm4, &lm4, err));
+      assert(eng_tq4.prefill_slot(0, p, tg, &lg, err));
+      const double c = cosine(lr, lg);
+      const double cm4 = cosine(lr, lm4);
+      std::printf("[Had128S4H75 TQ4KV] M=%2d cos(bf16,v2)=%.6f cos(bf16,mxfp4)=%.6f (top bf16=%d m4=%d v2=%d)\n",
+                  m_sz, c, cm4, tr, tm4, tg);
+      assert(c >= cm4 - 0.05);
+    }
+    eng_tq4.reset_slot(0);
+    std::vector<float> lt1, lt2;
+    int32_t tt1 = -1, tt2 = -1;
+    assert(eng_tq4.prefill_slot(0, make_prompt(8), tt1, nullptr, err));
+    assert(eng_tq4.prefill_slot(0, tok, tt1, &lt1, err));
+    eng_tq4.reset_slot(0);
+    assert(eng_tq4.prefill_slot(0, make_prompt(8), tt2, nullptr, err));
+    assert(eng_tq4.prefill_slot(0, tok, tt2, &lt2, err));
+    const float tq4_gdiff = max_abs_diff(lt1, lt2);
+    std::printf("[Had128S4H75 TQ4KV] graph_diff=%.2e\n", tq4_gdiff);
+    assert(tq4_gdiff == 0.0f);
+  }
+#endif
 #else
   (void)hsaco_env;
 #endif
