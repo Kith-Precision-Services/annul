@@ -4972,7 +4972,14 @@ class MuseGlimmerEngine {
                           });
         }
         if (M <= 32 && k_.mxfp4_wmma32_int8 != nullptr) {
-          return emit_one(k_.mxfp4_wmma32_int8, static_cast<uint32_t>((N + 31) / 32), 1, 1, 128, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          const uint32_t gx_w32 = static_cast<uint32_t>((N + 31) / 32);
+          const uint16_t bx_w32 = 128;
+#else
+          const uint32_t gx_w32 = static_cast<uint32_t>((N + 63) / 64);
+          const uint16_t bx_w32 = 256;
+#endif
+          return emit_one(k_.mxfp4_wmma32_int8, gx_w32, 1, 1, bx_w32, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                    kp.push<int32_t>(mat.sc_stride, err) &&
@@ -5512,7 +5519,6 @@ class MuseGlimmerEngine {
     }
 
     uint64_t slot_k_base_va = 0, slot_v_base_va = 0, slot_pos_va = 0;
-    uint64_t batch_kv_gen_hash = 14695981039346656037ull;
     int32_t max_batch_pos = pos0 + M - 1;
     if (is_batched) {
       max_batch_pos = 0;
@@ -5537,10 +5543,6 @@ class MuseGlimmerEngine {
         const auto& s = slots_[static_cast<size_t>(batch_slots[static_cast<size_t>(b)])];
         pp[b] = s.pos;
         if (pp[b] > max_batch_pos) max_batch_pos = pp[b];
-        batch_kv_gen_hash ^= static_cast<uint64_t>(batch_slots[static_cast<size_t>(b)]) + 0x9e3779b97f4a7c15ull;
-        batch_kv_gen_hash *= 1099511628211ull;
-        batch_kv_gen_hash ^= s.kv_generation;
-        batch_kv_gen_hash *= 1099511628211ull;
       }
       if (!gpu_h2d(slot_meta_buf_, 0, meta_host.data(), meta_bytes, err)) return false;
       slot_k_base_va = slot_meta_buf_.va;
@@ -5710,8 +5712,11 @@ class MuseGlimmerEngine {
 
     if (graph_eligible) {
       cache_key.single_slot_id = single_slot_id;
+      // Batched graphs read per-slot K/V pointers and positions dynamically from
+      // static slot_meta_buf_ (updated before every replay), so no single-slot VA
+      // is baked in and Elastic KV page growth / slot churn can reuse the graph.
       cache_key.kv_generation =
-          is_batched ? batch_kv_gen_hash : slots_[static_cast<size_t>(single_slot_id)].kv_generation;
+          is_batched ? 0ull : slots_[static_cast<size_t>(single_slot_id)].kv_generation;
       cache_key.solospec_generation = apply_lora ? solospec_generation_ : 0ull;
       cache_key.runtime_lora_generation = runtime_lora_loaded_ ? runtime_lora_generation_ : 0ull;
       cache_key.M = M;

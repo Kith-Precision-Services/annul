@@ -2299,9 +2299,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_muse_mxfp4_wmma16_int8(
   muse_mxfp4_wmma_int8_body<16>(w_qs, w_sc, sc_stride, x_qs, x_qd, y, M, N, K, add_res);
 }
 
-// Finer N_TILE=32, 2x2 waves (128 threads), double-buffered sA/sB with 1 barrier
-// per 128-K tile, eliminating the 37% SM/CU wave tail on N=6656 (o_proj/mlp_dn:
-// 104 -> 208 CTAs). On CUDA sm_80+, uses cp.async for sA/sAd and ldmatrix.x4 for A/B.
+#if defined(__CUDACC__)
+// CUDA sm_80+: N_TILE=32, 2x2 warps (128 threads), double-buffered sA/sB with
+// 1 barrier per 128-K tile, cp.async for sA/sAd, and ldmatrix.x4 for A/B
+// (+45-60% on 82-SM RTX 3090 vs N_TILE=64 by killing the 37% wave tail on N=6656).
 // Grid: ((N + 31) / 32, 1, 1), Block: 128.
 extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma32_int8(
     const uint8_t* __restrict__ w_qs,
@@ -2354,13 +2355,11 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma32_int8(
     sBd[st][wr0][wb] = dev_mxfp4_half_scale(sc);
   };
 
-#if defined(__CUDACC__)
   const int32_t wave = tid >> 5;
   const int32_t wave_m = wave >> 1;
   const int32_t wave_n = wave & 1;
   const int32_t m_base = wave_m * 16;
   const int32_t n_base = wave_n * 16;
-  const int32_t b0_stagger = 0;
   const int32_t gid = lane >> 2;
   const int32_t tid4 = lane & 3;
   const int32_t ar_ld = m_base + (lane & 15);
@@ -2369,28 +2368,6 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma32_int8(
   const int32_t k_half_b = (lane >> 3) & 1;
   const bool x_qd_16b = ((nblk & 3) == 0) && ((reinterpret_cast<uintptr_t>(x_qd) & 15u) == 0u);
   float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-#else
-  using kps::keel::gpu_compat::i32_vec4_t;
-  using kps::keel::gpu_compat::i32_vec8_t;
-  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int32_t wave_m = wave >> 1;
-  const int32_t wave_n = wave & 1;
-  const int32_t m_base = wave_m * 16;
-  const int32_t n_base = wave_n * 16;
-  const int32_t b0_stagger = ((nblk & 15) == 0 && nblk >= 128)
-      ? ((static_cast<int32_t>(blockIdx.x) & 7) << 4)
-      : ((nblk >= 128 && (nblk & 7) == 0)
-             ? ((static_cast<int32_t>(blockIdx.x) & 7) << 3)
-             : ((nblk >= 64 && (nblk & 3) == 0) ? ((static_cast<int32_t>(blockIdx.x) & 3) << 4) : 0));
-  const int32_t l16 = lane & 15;
-  const int32_t lhi = lane >> 4;
-  const int32_t sw_l = l16 & 7;
-  f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  auto to_i32x4 = [](uint4 u) __attribute__((always_inline)) -> i32_vec4_t {
-    return i32_vec4_t{static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
-                      static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
-  };
-#endif
 
   const int32_t ar0 = tid >> 3;  // 0..15 (2 rows/thread -> 32 rows x 8 uint4)
   const int32_t ac = tid & 7;    // 0..7
@@ -2442,9 +2419,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma32_int8(
   if (nblk <= 0) return;
   uint4 pf_q;
   uint8_t pf_s;
-  prefetch_w(b0_stagger, pf_q, pf_s);
-  const int32_t cnt0 = min(4, nblk - b0_stagger);
-  load_a_stage(0, b0_stagger, cnt0);
+  prefetch_w(0, pf_q, pf_s);
+  load_a_stage(0, 0, min(4, nblk));
   unpack_w_to_sb(0, pf_q, pf_s);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   muse_cuda_cp_async_wait<0>();
@@ -2454,20 +2430,15 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma32_int8(
   for (int32_t bs = 0; bs < nblk; bs += 4) {
     const int32_t cur = (bs >> 2) & 1;
     const int32_t nxt = cur ^ 1;
-    int32_t b0 = bs + b0_stagger;
-    if (b0 >= nblk) b0 -= nblk;
-    const int32_t blk_cnt = min(4, nblk - b0);
+    const int32_t blk_cnt = min(4, nblk - bs);
     const bool has_next = (bs + 4 < nblk);
     if (has_next) {
-      int32_t b_next = bs + 4 + b0_stagger;
-      if (b_next >= nblk) b_next -= nblk;
-      prefetch_w(b_next, pf_q, pf_s);
-      load_a_stage(nxt, b_next, min(4, nblk - b_next));
+      prefetch_w(bs + 4, pf_q, pf_s);
+      load_a_stage(nxt, bs + 4, min(4, nblk - (bs + 4)));
     }
 
 #pragma unroll 1
     for (int32_t sb = 0; sb < blk_cnt; ++sb) {
-#if defined(__CUDACC__)
       uint32_t a0, a1, a2, a3, b00, b01, b10, b11;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
       muse_cuda_ldmatrix_x4_b16(a0, a1, a2, a3, &sA[cur][ar_ld][(sb * 2 + k_half_a) ^ (ar_ld & 7)]);
@@ -2503,27 +2474,6 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma32_int8(
       acc[1][1] = fmaf(hs11 * xd0, static_cast<float>(d1[1]), acc[1][1]);
       acc[1][2] = fmaf(hs10 * xd1, static_cast<float>(d1[2]), acc[1][2]);
       acc[1][3] = fmaf(hs11 * xd1, static_cast<float>(d1[3]), acc[1][3]);
-#else
-      const int32_t c_lo = (sb * 2 + 0) ^ sw_l;
-      const int32_t c_hi = (sb * 2 + 1) ^ sw_l;
-      i32_vec8_t z0 = {0, 0, 0, 0, 0, 0, 0, 0};
-      {
-        const i32_vec4_t a0 = to_i32x4(sA[cur][m_base + l16][c_lo]);
-        const i32_vec4_t b0 = to_i32x4(sB[cur][n_base + l16][c_lo]);
-        z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z0, false);
-      }
-      {
-        const i32_vec4_t a1 = to_i32x4(sA[cur][m_base + l16][c_hi]);
-        const i32_vec4_t b1 = to_i32x4(sB[cur][n_base + l16][c_hi]);
-        z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z0, false);
-      }
-      const float hs0 = sBd[cur][n_base + l16][sb];
-#pragma unroll
-      for (int32_t k = 0; k < 8; ++k) {
-        const float xd = sAd[cur][m_base + k * 2 + lhi][sb];
-        acc0[k] = fmaf(hs0 * xd, static_cast<float>(z0[k]), acc0[k]);
-      }
-#endif
     }
 
     if (has_next) {
@@ -2535,25 +2485,29 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma32_int8(
     }
   }
 
-#if defined(__CUDACC__)
 #pragma unroll
   for (int32_t t = 0; t < 2; ++t) {
     muse_cuda_store_m16n8(y, M, N, m_base, wg_n + n_base + t * 8, gid, tid4, acc[t], add_res);
   }
-#else
-  const int32_t out_n0 = wg_n + n_base + l16;
-  if (out_n0 < N) {
-#pragma unroll
-    for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m_idx = m_base + k * 2 + lhi;
-      if (m_idx < M) {
-        float& dst = y[static_cast<size_t>(m_idx) * N + out_n0];
-        dst = add_res ? (dst + acc0[k]) : acc0[k];
-      }
-    }
-  }
-#endif
 }
+#else
+// AMD gfx1151: keep proven N_TILE=64, 2x4 waves (256 threads) — avoids doubling
+// sA traffic and halving waves/WG on 40-CU Strix Halo.
+// Grid: ((N + 63) / 64, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256, 2) k_muse_mxfp4_wmma32_int8(
+    const uint8_t* __restrict__ w_qs,
+    const uint8_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_qs,
+    const float* __restrict__ x_qd,
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_res) {
+  muse_mxfp4_wmma_int8_body<32>(w_qs, w_sc, sc_stride, x_qs, x_qd, y, M, N, K, add_res);
+}
+#endif
 
 // 100% Lossless Exact-x2 INT8 MXFP4 64x128 WMMA GEMM (M > 16, Prefill!).
 // k_nc_q8_iu8_wmma64 architecture:
