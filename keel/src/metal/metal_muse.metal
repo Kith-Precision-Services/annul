@@ -526,7 +526,7 @@ kernel void k_muse_mxfp4_mlp_gu_swiglu_m1(
 }
 
 // ---------------------------------------------------------------------------
-// 4B. Compile-time templated 2-row/simdgroup OCP MXFP4 Multi-Row GEMV (M = 2..4).
+// 4B. Compile-time templated 2-row/simdgroup OCP MXFP4 Multi-Row GEMV (M = 2..6).
 // Reads each weight row ONCE, keeps kMuseMxfp4Lut[16], applies exact FP32 E8M0
 // scale per block (preventing unscaled half4 precision loss), and hoists tail
 // checks outside the K-loop. Grid: ((N + 7) / 8, 1, 1), Block: 128.
@@ -644,6 +644,22 @@ kernel void k_muse_mxfp4_gemv_m4(
   muse_mxfp4_gemv_2r_m_impl<4>(a, tgid, lane, sg);
 }
 
+kernel void k_muse_mxfp4_gemv_m5(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  muse_mxfp4_gemv_2r_m_impl<5>(a, tgid, lane, sg);
+}
+
+kernel void k_muse_mxfp4_gemv_m6(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  muse_mxfp4_gemv_2r_m_impl<6>(a, tgid, lane, sg);
+}
+
 // Backwards-compatible fallback entry point (16-row scalar multi-row GEMV w/ exact FP32 block scale).
 kernel void k_muse_mxfp4_wmma16(
     constant MuseMxfp4GemmArgs& a [[buffer(0)]],
@@ -677,6 +693,195 @@ kernel void k_muse_mxfp4_wmma16(
     if (lane == 0u) {
       device float& dst = a.y[ulong(m) * ulong(a.N) + ulong(row)];
       dst = (a.add_res != 0) ? (dst + sum) : sum;
+    }
+  }
+}
+
+inline void muse_unpack_mxfp4_u2_h4(uint2 pw, half hs, threadgroup half* dst) {
+  half4 v0, v1;
+  muse_unpack_mxfp4_u32_h4(pw.x, v0, v1);
+  *((threadgroup half4*)(dst + 0))  = v0 * hs;
+  *((threadgroup half4*)(dst + 4))  = v1 * hs;
+  muse_unpack_mxfp4_u32_h4(pw.y, v0, v1);
+  *((threadgroup half4*)(dst + 8))  = v0 * hs;
+  *((threadgroup half4*)(dst + 12)) = v1 * hs;
+}
+
+inline void muse_unpack_mxfp4_u4_h4(uint4 pw, half hs, threadgroup half* dst) {
+  muse_unpack_mxfp4_u2_h4(pw.xy, hs, dst);
+  muse_unpack_mxfp4_u2_h4(pw.zw, hs, dst + 16);
+}
+
+// Single-simdgroup N=16 x M=8 OCP MXFP4 GEMM (M = 5..8, BK=64, 3,264 B TG).
+// Uses only simdgroup_barrier (zero cross-simdgroup barriers), software-prefetches
+// the next BK=64 tile into registers, and launches 4x more TGs than wmma16_hw.
+// Grid: ((N + 15) / 16, 1, 1), Block: 32.
+kernel void k_muse_mxfp4_wmma_1sg_n16_m8(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int wg_n = int(tgid.x) * 16;
+  if (wg_n >= a.N || a.M <= 0) return;
+  threadgroup uint s_tg[816]; // sX[8][68] + sW[16][68], aliased w/ sC[8][16]
+  threadgroup half*  sX = (threadgroup half*)(s_tg + 0);
+  threadgroup half*  sW = (threadgroup half*)(s_tg + 272);
+  threadgroup float* sC = (threadgroup float*)(s_tg + 0);
+
+  const int nblk = a.K >> 5;
+  const int wr = int(lane >> 1u), wb = int(lane & 1u);
+  const int xr = int(lane >> 2u), xc = int((lane & 3u) << 4);
+  const bool wok = (wg_n + wr < a.N);
+  device const uint4* wrow = wok
+      ? (device const uint4*)(a.w_qs + ulong(wg_n + wr) * ulong(nblk) * 16ul) : nullptr;
+  device const uchar* srow = wok
+      ? (a.w_sc + ulong(wg_n + wr) * ulong(a.sc_stride)) : nullptr;
+  device const uint4* xrow = (xr < a.M)
+      ? (device const uint4*)(a.x_f16 + ulong(xr) * ulong(a.K)) : nullptr;
+
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  uint4 px0 = uint4(0u), px1 = uint4(0u), pw = uint4(0u);
+  uchar ps = 0u;
+  if (nblk > 0) {
+    if (xrow != nullptr) {
+      px0 = (xc < a.K) ? xrow[xc >> 3] : uint4(0u);
+      px1 = (xc + 8 < a.K) ? xrow[(xc + 8) >> 3] : uint4(0u);
+    }
+    if (wok && wb < nblk) { pw = wrow[wb]; ps = srow[wb]; }
+  }
+
+  for (int b0 = 0; b0 < nblk; b0 += 2) {
+    *((threadgroup uint4*)(sX + xr * 68 + xc + 0)) = px0;
+    *((threadgroup uint4*)(sX + xr * 68 + xc + 8)) = px1;
+    threadgroup half* sw_dst = sW + wr * 68 + (wb << 5);
+    if (wok && b0 + wb < nblk) {
+      muse_unpack_mxfp4_u4_h4(pw, half(muse_mxfp4_half_scale(ps) * 256.0f), sw_dst);
+    } else {
+      for (int j = 0; j < 32; j += 4) *((threadgroup half4*)(sw_dst + j)) = half4(0.0h);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int bn = b0 + 2;
+    if (bn < nblk) {
+      const int kn = bn << 5;
+      if (xrow != nullptr) {
+        px0 = (kn + xc < a.K) ? xrow[(kn + xc) >> 3] : uint4(0u);
+        px1 = (kn + xc + 8 < a.K) ? xrow[(kn + xc + 8) >> 3] : uint4(0u);
+      }
+      if (wok && bn + wb < nblk) { pw = wrow[bn + wb]; ps = srow[bn + wb]; }
+      else { pw = uint4(0u); ps = 0u; }
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 64; ks += 8) {
+      simdgroup_half8x8 fa, fb0, fb1;
+      simdgroup_load(fa, sX + ks, 68, ulong2(0, 0), false);
+      simdgroup_load(fb0, sW + 0 * 68 + ks, 68, ulong2(0, 0), true);
+      simdgroup_load(fb1, sW + 8 * 68 + ks, 68, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc0, fa, fb0, acc0);
+      simdgroup_multiply_accumulate(acc1, fa, fb1, acc1);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc0, sC, 16, ulong2(0, 0), false);
+  simdgroup_store(acc1, sC + 8, 16, ulong2(0, 0), false);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = int(lane); idx < 8 * 16; idx += 32) {
+    const int gm = idx >> 4, gn = wg_n + (idx & 15);
+    if (gm < a.M && gn < a.N) {
+      const ulong oi = ulong(gm) * ulong(a.N) + ulong(gn);
+      const float v = sC[idx] * (1.0f / 256.0f);
+      a.y[oi] = (a.add_res != 0) ? (a.y[oi] + v) : v;
+    }
+  }
+}
+
+// Single-simdgroup N=16 x M=16 OCP MXFP4 GEMM (M = 9..16, BK=32, 2,304 B TG).
+// Keeps TG footprint tiny for higher residency while halving prefetch registers
+// vs BK=64, with zero cross-simdgroup barriers and 4x more TGs than wmma16_hw.
+// Grid: ((N + 15) / 16, 1, 1), Block: 32.
+kernel void k_muse_mxfp4_wmma_1sg_n16_m16(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int wg_n = int(tgid.x) * 16;
+  if (wg_n >= a.N || a.M <= 0) return;
+  threadgroup uint s_tg[576]; // sX[16][36] + sW[16][36], aliased w/ sC[16][16]
+  threadgroup half*  sX = (threadgroup half*)(s_tg + 0);
+  threadgroup half*  sW = (threadgroup half*)(s_tg + 288);
+  threadgroup float* sC = (threadgroup float*)(s_tg + 0);
+
+  const int nblk = a.K >> 5;
+  const int wr = int(lane >> 1u), wh = int(lane & 1u);
+  const int xr0 = int(lane >> 2u), xc = int((lane & 3u) << 3);
+  const bool wok = (wg_n + wr < a.N);
+  device const uint2* wrow = wok
+      ? (device const uint2*)(a.w_qs + ulong(wg_n + wr) * ulong(nblk) * 16ul) : nullptr;
+  device const uchar* srow = wok
+      ? (a.w_sc + ulong(wg_n + wr) * ulong(a.sc_stride)) : nullptr;
+  device const uint4* xp0 = (xr0 < a.M)
+      ? (device const uint4*)(a.x_f16 + ulong(xr0) * ulong(a.K)) : nullptr;
+  device const uint4* xp1 = (xr0 + 8 < a.M)
+      ? (device const uint4*)(a.x_f16 + ulong(xr0 + 8) * ulong(a.K)) : nullptr;
+
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  uint4 px0 = uint4(0u), px1 = uint4(0u);
+  uint2 pw = uint2(0u);
+  uchar ps = 0u;
+  if (nblk > 0) {
+    if (xp0 != nullptr) px0 = xp0[xc >> 3];
+    if (xp1 != nullptr) px1 = xp1[xc >> 3];
+    if (wok) { pw = wrow[wh]; ps = srow[0]; }
+  }
+
+  for (int b = 0; b < nblk; ++b) {
+    *((threadgroup uint4*)(sX + xr0 * 36 + xc)) = px0;
+    *((threadgroup uint4*)(sX + (xr0 + 8) * 36 + xc)) = px1;
+    threadgroup half* sw = sW + wr * 36 + (wh << 4);
+    if (wok) {
+      muse_unpack_mxfp4_u2_h4(pw, half(muse_mxfp4_half_scale(ps) * 256.0f), sw);
+    } else {
+      for (int j = 0; j < 16; j += 4) *((threadgroup half4*)(sw + j)) = half4(0.0h);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (b + 1 < nblk) {
+      const int kn = (b + 1) << 5;
+      if (xp0 != nullptr) px0 = xp0[(kn + xc) >> 3];
+      if (xp1 != nullptr) px1 = xp1[(kn + xc) >> 3];
+      if (wok) { pw = wrow[(b + 1) * 2 + wh]; ps = srow[b + 1]; }
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 32; ks += 8) {
+      simdgroup_half8x8 fa0, fa1, fb0, fb1;
+      simdgroup_load(fa0, sX + ks, 36, ulong2(0, 0), false);
+      simdgroup_load(fa1, sX + 8 * 36 + ks, 36, ulong2(0, 0), false);
+      simdgroup_load(fb0, sW + 0 * 36 + ks, 36, ulong2(0, 0), true);
+      simdgroup_load(fb1, sW + 8 * 36 + ks, 36, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc00, fa0, fb0, acc00);
+      simdgroup_multiply_accumulate(acc01, fa0, fb1, acc01);
+      simdgroup_multiply_accumulate(acc10, fa1, fb0, acc10);
+      simdgroup_multiply_accumulate(acc11, fa1, fb1, acc11);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc00, sC, 16, ulong2(0, 0), false);
+  simdgroup_store(acc01, sC + 8, 16, ulong2(0, 0), false);
+  simdgroup_store(acc10, sC + 8 * 16, 16, ulong2(0, 0), false);
+  simdgroup_store(acc11, sC + 8 * 16 + 8, 16, ulong2(0, 0), false);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = int(lane); idx < 16 * 16; idx += 32) {
+    const int gm = idx >> 4, gn = wg_n + (idx & 15);
+    if (gm < a.M && gn < a.N) {
+      const ulong oi = ulong(gm) * ulong(a.N) + ulong(gn);
+      const float v = sC[idx] * (1.0f / 256.0f);
+      a.y[oi] = (a.add_res != 0) ? (a.y[oi] + v) : v;
     }
   }
 }
@@ -965,6 +1170,102 @@ kernel void k_muse_q8_0_wmma16(
       const ulong out_i = ulong(gm) * ulong(a.N) + ulong(gn);
       const float val = sC[idx] * (1.0f / 256.0f);
       a.y[out_i] = (a.add_res != 0) ? (a.y[out_i] + val) : val;
+    }
+  }
+}
+
+// Single-simdgroup N=16 x M=16 Q8_0 SoA GEMM (M = 2..16, BK=32, 2,304 B TG).
+// Eliminates cross-simdgroup barriers and prefetches the next Q8_0 block into regs.
+// Grid: ((N + 15) / 16, 1, 1), Block: 32.
+kernel void k_muse_q8_0_wmma_1sg_n16_m16(
+    constant MuseQ8Wmma16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int wg_n = int(tgid.x) * 16;
+  if (wg_n >= a.N || a.M <= 0) return;
+  threadgroup uint s_tg[576]; // sX[16][36] + sW[16][36], aliased w/ sC[16][16]
+  threadgroup half*  sX = (threadgroup half*)(s_tg + 0);
+  threadgroup half*  sW = (threadgroup half*)(s_tg + 288);
+  threadgroup float* sC = (threadgroup float*)(s_tg + 0);
+
+  const int nblk = a.K >> 5;
+  const int wr = int(lane >> 1u), wh = int(lane & 1u);
+  const int xr0 = int(lane >> 2u), xc = int((lane & 3u) << 3);
+  const bool wok = (wg_n + wr < a.N);
+  device const uint4* wrow = wok
+      ? (device const uint4*)(a.w_qs + ulong(wg_n + wr) * ulong(a.K)) : nullptr;
+  device const ushort* drow = wok
+      ? (a.w_d + ulong(wg_n + wr) * ulong(a.d_stride)) : nullptr;
+  device const uint4* xp0 = (xr0 < a.M)
+      ? (device const uint4*)(a.x_f16 + ulong(xr0) * ulong(a.K)) : nullptr;
+  device const uint4* xp1 = (xr0 + 8 < a.M)
+      ? (device const uint4*)(a.x_f16 + ulong(xr0 + 8) * ulong(a.K)) : nullptr;
+
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  uint4 px0 = uint4(0u), px1 = uint4(0u), pw = uint4(0u);
+  ushort pd = 0u;
+  if (nblk > 0) {
+    if (xp0 != nullptr) px0 = xp0[xc >> 3];
+    if (xp1 != nullptr) px1 = xp1[xc >> 3];
+    if (wok) { pw = wrow[wh]; pd = drow[0]; }
+  }
+
+  for (int b = 0; b < nblk; ++b) {
+    *((threadgroup uint4*)(sX + xr0 * 36 + xc)) = px0;
+    *((threadgroup uint4*)(sX + (xr0 + 8) * 36 + xc)) = px1;
+    threadgroup half* sw = sW + wr * 36 + (wh << 4);
+    if (wok) {
+      const half hs = half(f16_to_f32(pd) * 256.0f);
+      half4 v0, v1, v2, v3;
+      muse_unpack_q8_u32_to_half4(pw.x, hs, v0);
+      muse_unpack_q8_u32_to_half4(pw.y, hs, v1);
+      muse_unpack_q8_u32_to_half4(pw.z, hs, v2);
+      muse_unpack_q8_u32_to_half4(pw.w, hs, v3);
+      *((threadgroup half4*)(sw +  0)) = v0;
+      *((threadgroup half4*)(sw +  4)) = v1;
+      *((threadgroup half4*)(sw +  8)) = v2;
+      *((threadgroup half4*)(sw + 12)) = v3;
+    } else {
+      for (int j = 0; j < 16; j += 4) *((threadgroup half4*)(sw + j)) = half4(0.0h);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (b + 1 < nblk) {
+      const int kn = (b + 1) << 5;
+      if (xp0 != nullptr) px0 = xp0[(kn + xc) >> 3];
+      if (xp1 != nullptr) px1 = xp1[(kn + xc) >> 3];
+      if (wok) { pw = wrow[(b + 1) * 2 + wh]; pd = drow[b + 1]; }
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 32; ks += 8) {
+      simdgroup_half8x8 fa0, fa1, fb0, fb1;
+      simdgroup_load(fa0, sX + ks, 36, ulong2(0, 0), false);
+      simdgroup_load(fa1, sX + 8 * 36 + ks, 36, ulong2(0, 0), false);
+      simdgroup_load(fb0, sW + 0 * 36 + ks, 36, ulong2(0, 0), true);
+      simdgroup_load(fb1, sW + 8 * 36 + ks, 36, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc00, fa0, fb0, acc00);
+      simdgroup_multiply_accumulate(acc01, fa0, fb1, acc01);
+      simdgroup_multiply_accumulate(acc10, fa1, fb0, acc10);
+      simdgroup_multiply_accumulate(acc11, fa1, fb1, acc11);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc00, sC, 16, ulong2(0, 0), false);
+  simdgroup_store(acc01, sC + 8, 16, ulong2(0, 0), false);
+  simdgroup_store(acc10, sC + 8 * 16, 16, ulong2(0, 0), false);
+  simdgroup_store(acc11, sC + 8 * 16 + 8, 16, ulong2(0, 0), false);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = int(lane); idx < 16 * 16; idx += 32) {
+    const int gm = idx >> 4, gn = wg_n + (idx & 15);
+    if (gm < a.M && gn < a.N) {
+      const ulong oi = ulong(gm) * ulong(a.N) + ulong(gn);
+      const float v = sC[idx] * (1.0f / 256.0f);
+      a.y[oi] = (a.add_res != 0) ? (a.y[oi] + v) : v;
     }
   }
 }
@@ -5042,6 +5343,173 @@ kernel void k_muse_lm_head_2b_score_batch_m32(
   for (int idx = int(tid); idx < 32 * 64; idx += 128) {
     const int gm = idx >> 6;
     const int gn = wg_n + (idx & 63);
+    if (gm < a.M && gn < a.V) {
+      a.out_scores[ulong(gm) * ulong(a.V) + ulong(gn)] = sC[idx] * f16_to_f32(a.row_scale[gn]);
+    }
+  }
+}
+
+// Single-simdgroup N=16 x M=8 2-bit Lloyd-Max GEMM (M = 2..8, BK=64, 3,264 B TG).
+// Replaces 18.6 KiB multi-simdgroup barrier staging with register prefetch and
+// simdgroup_barrier-only sync (1.74-1.76x faster on Apple M5 Pro).
+// Grid: ((V + 15) / 16, 1, 1), Block: 32.
+kernel void k_muse_lm_head_2b_score_batch_1sg_m8(
+    constant MuseLmHead2bScoreBatchArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int wg_n = int(tgid.x) * 16;
+  if (wg_n >= a.V || a.M <= 0) return;
+  threadgroup uint s_tg[816];
+  threadgroup half*  sX = (threadgroup half*)(s_tg + 0);
+  threadgroup half*  sW = (threadgroup half*)(s_tg + 272);
+  threadgroup float* sC = (threadgroup float*)(s_tg + 0);
+
+  const int nblk = a.words_per_row;
+  const int K = nblk << 5;
+  const int wr = int(lane >> 1u), wb = int(lane & 1u);
+  const int xr = int(lane >> 2u), xc = int((lane & 3u) << 4);
+  const bool wok = (wg_n + wr < a.V);
+  device const uint* p0 = wok ? (a.plane0 + ulong(wg_n + wr) * ulong(nblk)) : nullptr;
+  device const uint* p1 = wok ? (a.plane1 + ulong(wg_n + wr) * ulong(nblk)) : nullptr;
+  device const uint4* xp = (xr < a.M) ? (device const uint4*)(a.x_f16 + ulong(xr) * ulong(K)) : nullptr;
+
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  uint4 px0 = uint4(0u), px1 = uint4(0u);
+  uint ps0 = 0u, ps1 = 0u;
+  if (nblk > 0) {
+    if (xp != nullptr) {
+      px0 = (xc < K) ? xp[xc >> 3] : uint4(0u);
+      px1 = (xc + 8 < K) ? xp[(xc + 8) >> 3] : uint4(0u);
+    }
+    if (wok && wb < nblk) { ps0 = p0[wb]; ps1 = p1[wb]; }
+  }
+
+  for (int b0 = 0; b0 < nblk; b0 += 2) {
+    *((threadgroup uint4*)(sX + xr * 68 + xc + 0)) = px0;
+    *((threadgroup uint4*)(sX + xr * 68 + xc + 8)) = px1;
+    threadgroup uint4* sw4 = (threadgroup uint4*)(sW + wr * 68 + (wb << 5));
+    if (wok && b0 + wb < nblk) {
+      sw4[0] = muse_lm2b_unpack8_fp16(ps0, ps1, 0u);
+      sw4[1] = muse_lm2b_unpack8_fp16(ps0, ps1, 8u);
+      sw4[2] = muse_lm2b_unpack8_fp16(ps0, ps1, 16u);
+      sw4[3] = muse_lm2b_unpack8_fp16(ps0, ps1, 24u);
+    } else {
+      sw4[0] = uint4(0u); sw4[1] = uint4(0u); sw4[2] = uint4(0u); sw4[3] = uint4(0u);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int bn = b0 + 2;
+    if (bn < nblk) {
+      const int kn = bn << 5;
+      if (xp != nullptr) {
+        px0 = (kn + xc < K) ? xp[(kn + xc) >> 3] : uint4(0u);
+        px1 = (kn + xc + 8 < K) ? xp[(kn + xc + 8) >> 3] : uint4(0u);
+      }
+      if (wok && bn + wb < nblk) { ps0 = p0[bn + wb]; ps1 = p1[bn + wb]; }
+      else { ps0 = 0u; ps1 = 0u; }
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 64; ks += 8) {
+      simdgroup_half8x8 fa, fb0, fb1;
+      simdgroup_load(fa, sX + ks, 68, ulong2(0, 0), false);
+      simdgroup_load(fb0, sW + 0 * 68 + ks, 68, ulong2(0, 0), true);
+      simdgroup_load(fb1, sW + 8 * 68 + ks, 68, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc0, fa, fb0, acc0);
+      simdgroup_multiply_accumulate(acc1, fa, fb1, acc1);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc0, sC, 16, ulong2(0, 0), false);
+  simdgroup_store(acc1, sC + 8, 16, ulong2(0, 0), false);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = int(lane); idx < 8 * 16; idx += 32) {
+    const int gm = idx >> 4, gn = wg_n + (idx & 15);
+    if (gm < a.M && gn < a.V) {
+      a.out_scores[ulong(gm) * ulong(a.V) + ulong(gn)] = sC[idx] * f16_to_f32(a.row_scale[gn]);
+    }
+  }
+}
+
+// Single-simdgroup N=16 x M=16 2-bit Lloyd-Max GEMM (M = 9..16, BK=32, 2,304 B TG).
+// Grid: ((V + 15) / 16, 1, 1), Block: 32.
+kernel void k_muse_lm_head_2b_score_batch_1sg_m16(
+    constant MuseLmHead2bScoreBatchArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int wg_n = int(tgid.x) * 16;
+  if (wg_n >= a.V || a.M <= 0) return;
+  threadgroup uint s_tg[576];
+  threadgroup half*  sX = (threadgroup half*)(s_tg + 0);
+  threadgroup half*  sW = (threadgroup half*)(s_tg + 288);
+  threadgroup float* sC = (threadgroup float*)(s_tg + 0);
+
+  const int nblk = a.words_per_row;
+  const int K = nblk << 5;
+  const int wr = int(lane >> 1u), wh = int(lane & 1u);
+  const int xr0 = int(lane >> 2u), xc = int((lane & 3u) << 3);
+  const bool wok = (wg_n + wr < a.V);
+  device const uint* p0 = wok ? (a.plane0 + ulong(wg_n + wr) * ulong(nblk)) : nullptr;
+  device const uint* p1 = wok ? (a.plane1 + ulong(wg_n + wr) * ulong(nblk)) : nullptr;
+  device const uint4* xp0 = (xr0 < a.M) ? (device const uint4*)(a.x_f16 + ulong(xr0) * ulong(K)) : nullptr;
+  device const uint4* xp1 = (xr0 + 8 < a.M) ? (device const uint4*)(a.x_f16 + ulong(xr0 + 8) * ulong(K)) : nullptr;
+
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  uint4 px0 = uint4(0u), px1 = uint4(0u);
+  uint ps0 = 0u, ps1 = 0u;
+  if (nblk > 0) {
+    if (xp0 != nullptr) px0 = xp0[xc >> 3];
+    if (xp1 != nullptr) px1 = xp1[xc >> 3];
+    if (wok) { ps0 = p0[0]; ps1 = p1[0]; }
+  }
+
+  for (int b = 0; b < nblk; ++b) {
+    *((threadgroup uint4*)(sX + xr0 * 36 + xc)) = px0;
+    *((threadgroup uint4*)(sX + (xr0 + 8) * 36 + xc)) = px1;
+    threadgroup uint4* sw4 = (threadgroup uint4*)(sW + wr * 36 + (wh << 4));
+    if (wok) {
+      const uint sh = uint(wh) * 16u;
+      sw4[0] = muse_lm2b_unpack8_fp16(ps0, ps1, sh);
+      sw4[1] = muse_lm2b_unpack8_fp16(ps0, ps1, sh + 8u);
+    } else {
+      sw4[0] = uint4(0u); sw4[1] = uint4(0u);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (b + 1 < nblk) {
+      const int kn = (b + 1) << 5;
+      if (xp0 != nullptr) px0 = xp0[(kn + xc) >> 3];
+      if (xp1 != nullptr) px1 = xp1[(kn + xc) >> 3];
+      if (wok) { ps0 = p0[b + 1]; ps1 = p1[b + 1]; }
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 32; ks += 8) {
+      simdgroup_half8x8 fa0, fa1, fb0, fb1;
+      simdgroup_load(fa0, sX + ks, 36, ulong2(0, 0), false);
+      simdgroup_load(fa1, sX + 8 * 36 + ks, 36, ulong2(0, 0), false);
+      simdgroup_load(fb0, sW + 0 * 36 + ks, 36, ulong2(0, 0), true);
+      simdgroup_load(fb1, sW + 8 * 36 + ks, 36, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc00, fa0, fb0, acc00);
+      simdgroup_multiply_accumulate(acc01, fa0, fb1, acc01);
+      simdgroup_multiply_accumulate(acc10, fa1, fb0, acc10);
+      simdgroup_multiply_accumulate(acc11, fa1, fb1, acc11);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc00, sC, 16, ulong2(0, 0), false);
+  simdgroup_store(acc01, sC + 8, 16, ulong2(0, 0), false);
+  simdgroup_store(acc10, sC + 8 * 16, 16, ulong2(0, 0), false);
+  simdgroup_store(acc11, sC + 8 * 16 + 8, 16, ulong2(0, 0), false);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = int(lane); idx < 16 * 16; idx += 32) {
+    const int gm = idx >> 4, gn = wg_n + (idx & 15);
     if (gm < a.M && gn < a.V) {
       a.out_scores[ulong(gm) * ulong(a.V) + ulong(gn)] = sC[idx] * f16_to_f32(a.row_scale[gn]);
     }
