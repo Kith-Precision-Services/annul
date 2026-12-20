@@ -3007,7 +3007,7 @@ void run_mlp_sparse_b1_test(
     const MuseGlimmerArchConfig& arch,
     const std::vector<uint8_t>& blob,
     const char* hsaco_env) {
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if ANNUL_MUSE_HAS_GPU
   const std::vector<int32_t> prompt = {5, 19, 42, 7, 101, 3, 88, 14};
   const int32_t dec_tok = 23;
   auto run_one = [&](float keep, bool use_graphs, std::vector<float>& out_lg, bool& out_active) {
