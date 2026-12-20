@@ -284,7 +284,6 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_had128s4_gemv_m1_q8(
   if (wave_gid >= N) return;
 
   const int32_t n_sub = K >> 5;  // 32-elem chunks = 4 per 128-elem group
-  const int32_t n_grp = K >> 7;
   const uint4* wrow = reinterpret_cast<const uint4*>(
       w_q4 + static_cast<size_t>(wave_gid) * static_cast<size_t>(K >> 1));
   const uint16_t* srow = w_sc + static_cast<size_t>(wave_gid) * sc_stride;
@@ -303,6 +302,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_had128s4_gemv_m1_q8(
 
   float acc = 0.0f;
 #if !defined(__CUDACC__)
+  const int32_t n_grp = K >> 7;
   if ((n_grp & 31) == 0 && n_grp >= 32) {
     const int32_t b_start = (wave_gid & 3) << 5;
     int32_t b = b_start + lane;

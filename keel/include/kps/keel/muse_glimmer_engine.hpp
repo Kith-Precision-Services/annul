@@ -744,20 +744,10 @@ class MuseGlimmerEngine {
 #endif
   }
 
-  // Normalized orthogonal in-place FWHT-128 (matches tq_kv::dev_fwht128_wave32_contig).
-  static void fwht128_inplace_host(float* x) noexcept {
-    for (int step = 1; step < 128; step <<= 1) {
-      for (int i = 0; i < 128; i += step << 1) {
-        for (int j = 0; j < step; ++j) {
-          const float a = x[i + j];
-          const float b = x[i + j + step];
-          x[i + j] = a + b;
-          x[i + j + step] = a - b;
-        }
-      }
-    }
-    constexpr float kInvSqrt128 = 0.08838834764831845f;
-    for (int i = 0; i < 128; ++i) x[i] *= kInvSqrt128;
+  // Normalized orthogonal in-place signed FWHT-128 (composes tq_kv::fwht128_host;
+  // matches tq_kv::dev_fwht128_wave32_contig bit-for-bit).
+  static void fwht128_inplace_host(float* x, bool inverse = false) noexcept {
+    tq_kv::fwht128_host(x, inverse);
   }
 
   // Single-quant Had128+g128 h75 MSE s4 packer (19-step alpha search [0.55..1.00], FP16 scale).
@@ -830,7 +820,7 @@ class MuseGlimmerEngine {
         out[2 * i + 0] = (static_cast<float>(q0) + 0.5f) * d;
         out[2 * i + 1] = (static_cast<float>(q1) + 0.5f) * d;
       }
-      fwht128_inplace_host(out);
+      fwht128_inplace_host(out, /*inverse=*/true);
     }
   }
 
