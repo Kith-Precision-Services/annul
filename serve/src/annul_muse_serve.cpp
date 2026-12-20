@@ -66,6 +66,7 @@ struct CliOptions {
   int32_t solospec_carry_budget{0};  // 0 = auto (16 when V_nodes <= 4, else 32)
   bool ink_tree_mass{true};
   bool ink_prompt_reuse{false};
+  int32_t ink_prompt_max_verify{kps::serve::InkwellPromptIndex::kMaxLinearWidth};
   bool solospec_adaptive_b4{false};
   bool use_graphs{true};
   bool bench_profile{false};
@@ -124,6 +125,7 @@ void print_usage(const char* argv0) {
       << "  --no-ink-tree-mass     Renormalize top-K draft shortlist mass to 1.0\n"
       << "  --ink-prompt-reuse     Verify matched Inkwell prompt spans before neural drafting\n"
       << "  --no-ink-prompt-reuse  Disable Inkwell prompt span reuse\n"
+      << "  --ink-prompt-max-verify <N> Max linear verify width for Inkwell reuse (4..128, default: 128)\n"
       << "  --solospec-adaptive-b4 Measure plain decode, adapt verify width (up to 16), retire losing drafts\n"
       << "  --no-graphs            Disable CUDA Graph / Pre-baked AQL Ring replay (default: graphs on)\n"
       << "  --bench-profile        Enable per-phase GPU timings (attn/mlp/lm_head) in --bench\n"
@@ -265,6 +267,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--no-ink-tree-mass") opts.ink_tree_mass = false;
     else if (arg == "--ink-prompt-reuse") opts.ink_prompt_reuse = true;
     else if (arg == "--no-ink-prompt-reuse") opts.ink_prompt_reuse = false;
+    else if (arg == "--ink-prompt-max-verify") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 4 || n > kps::serve::InkwellPromptIndex::kMaxLinearWidth) {
+        err = "invalid --ink-prompt-max-verify (expected 4.." +
+              std::to_string(kps::serve::InkwellPromptIndex::kMaxLinearWidth) + ")";
+        return false;
+      }
+      opts.ink_prompt_max_verify = static_cast<int32_t>(n);
+    }
     else if (arg == "--solospec-adaptive-b4") opts.solospec_adaptive_b4 = true;
     else if (arg == "--no-graphs") opts.use_graphs = false;
     else if (arg == "--graphs") opts.use_graphs = true;
@@ -2288,6 +2299,144 @@ bool is_oom_error(std::string_view err) {
          err.find("alloc") != std::string_view::npos;
 }
 
+template <typename SampleRowFn, typename CommitFn>
+void walk_linear_verify_impl(
+    std::span<const int32_t> proposed_tokens,
+    SampleRowFn&& sample_row,
+    CommitFn&& on_commit,
+    std::vector<int32_t>& out_accepted_tokens,
+    int32_t& out_accepted_drafts) {
+  out_accepted_tokens.clear();
+  out_accepted_tokens.reserve(proposed_tokens.size());
+  out_accepted_tokens.push_back(proposed_tokens[0]);
+  out_accepted_drafts = 0;
+  for (size_t i = 0; i < proposed_tokens.size(); ++i) {
+    const int32_t sampled_tok = sample_row(static_cast<int32_t>(i));
+    if (on_commit(sampled_tok)) break;
+    if (i + 1u < proposed_tokens.size() && sampled_tok == proposed_tokens[i + 1u]) {
+      out_accepted_tokens.push_back(sampled_tok);
+      ++out_accepted_drafts;
+      continue;
+    }
+    break;
+  }
+}
+
+enum class InkwellStepStatus : uint8_t { Skipped = 0, Ok = 1, Failed = 2 };
+
+template <typename CommitFn, typename GeneratedFn>
+InkwellStepStatus run_inkwell_linear_verify_step(
+    kps::keel::MuseGlimmerEngine& engine,
+    int32_t slot_id,
+    kps::serve::InkwellPromptIndex& p_index,
+    std::span<const int32_t> prompt_tokens,
+    std::span<const int32_t> history_tokens,
+    int32_t remaining,
+    int32_t ink_max_verify,
+    int32_t max_batch,
+    MuseToolConstraint* constraint,
+    const SamplingConfig& sampling,
+    std::mt19937_64& rng,
+    const kps::keel::TokenizerTable& tok,
+    bool allow_evict,
+    std::vector<float>& dense_logits,
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch& sparse_logits,
+    CommitFn&& on_commit,
+    GeneratedFn&& generated_count,
+    int32_t& out_proposed,
+    int32_t& out_accepted,
+    double& out_verify_ms,
+    bool& out_finished,
+    std::string& out_err) {
+  out_proposed = 0;
+  out_accepted = 0;
+  out_verify_ms = 0.0;
+  out_finished = false;
+  out_err.clear();
+
+  const int32_t base_pos = engine.slot_pos(slot_id);
+  const int32_t max_w = std::min<int32_t>(
+      {ink_max_verify, engine.max_logit_rows(), max_batch, std::max(1, remaining + 1)});
+  if (remaining < 3 || max_w < 4) return InkwellStepStatus::Skipped;
+
+  std::vector<int32_t> proposed_tokens;
+  const int32_t proposed = p_index.propose_linear(prompt_tokens, history_tokens, remaining, proposed_tokens, max_w);
+  if (proposed <= 0) return InkwellStepStatus::Skipped;
+  out_proposed = proposed;
+
+  const int32_t L = static_cast<int32_t>(proposed_tokens.size());
+  const bool constraint_active = (constraint != nullptr && constraint->active());
+  const bool use_greedy = (!constraint_active && sampling.temperature <= 1e-6);
+  const bool want_sparse = (!use_greedy &&
+                            can_use_sparse_solospec_verify(engine, constraint, sampling) &&
+                            L <= engine.lm_head_shortlist_max_sparse_rows());
+  const int32_t V = engine.arch().vocab_size;
+  std::vector<int32_t> argmax_rows;
+  bool used_sparse = false;
+  dense_logits.clear();
+  sparse_logits.clear();
+
+  const auto tv0 = std::chrono::steady_clock::now();
+  auto run_ver = [&]() {
+    if (use_greedy) {
+      return engine.forward_linear_verify(slot_id, proposed_tokens, nullptr, &argmax_rows, out_err);
+    }
+    if (want_sparse) {
+      return engine.forward_linear_verify_sparse(
+          slot_id, proposed_tokens, sparse_logits, &dense_logits, nullptr, used_sparse, out_err);
+    }
+    return engine.forward_linear_verify(slot_id, proposed_tokens, &dense_logits, nullptr, out_err);
+  };
+  bool ok = run_ver();
+  while (!ok && allow_evict && is_oom_error(out_err) && engine.evict_lru_slot(slot_id)) {
+    ok = run_ver();
+  }
+  out_verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+  if (!ok) return InkwellStepStatus::Failed;
+
+  std::vector<int32_t> accepted_tokens;
+  auto commit_wrap = [&](int32_t tid) {
+    out_finished = on_commit(tid);
+    return out_finished;
+  };
+  if (use_greedy) {
+    walk_linear_verify_impl(
+        proposed_tokens,
+        [&](int32_t i) { return argmax_rows[static_cast<size_t>(i)]; },
+        commit_wrap, accepted_tokens, out_accepted);
+  } else if (used_sparse) {
+    walk_linear_verify_impl(
+        proposed_tokens,
+        [&](int32_t i) {
+          const auto rw = sparse_logits.row(i);
+          const int32_t cnt = std::max(0, std::min(rw.count, sparse_logits.id_stride));
+          return sample_shortlist_span(
+              std::span<const int32_t>(rw.ids, static_cast<size_t>(cnt)),
+              std::span<const float>(rw.logits, static_cast<size_t>(cnt)),
+              sampling, rng);
+        },
+        commit_wrap, accepted_tokens, out_accepted);
+  } else {
+    walk_linear_verify_impl(
+        proposed_tokens,
+        [&](int32_t i) {
+          const std::span<float> row_logits(
+              dense_logits.data() + static_cast<size_t>(i) * static_cast<size_t>(V),
+              static_cast<size_t>(V));
+          return constraint_active
+              ? constraint->sample_next(row_logits, sampling, rng, tok)
+              : sample_logits_span(row_logits, sampling, rng);
+        },
+        commit_wrap, accepted_tokens, out_accepted);
+  }
+
+  p_index.settle(out_accepted, proposed, generated_count(), max_w);
+  if (!engine.commit_linear_verify(slot_id, base_pos, L, accepted_tokens, out_err)) {
+    if (!out_finished) return InkwellStepStatus::Failed;
+  }
+  return InkwellStepStatus::Ok;
+}
+
 std::string extract_message_content(std::string_view val) {
   if (val == "null" || val.empty()) return {};
   if (val.front() == '"') return kps::serve::native_json_wire::string(val);
@@ -3506,71 +3655,34 @@ class MuseScheduler {
         const bool solospec_batch_ok = (1 <= opts_.solospec_max_batch);
         bool handled_step = false;
 
-        // 1. Inkwell prompt-span reuse (when enabled, runs before neural drafting).
+        // 1. Inkwell prompt-span reuse (when enabled, linear verify up to --ink-prompt-max-verify).
         if (opts_.ink_prompt_reuse && !engine_.has_dflash2() && solospec_batch_ok) {
-          const int32_t base_pos = engine_.slot_pos(sid);
-          const int32_t rem_ctx = opts_.ctx - base_pos - 1;
+          const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid) - 1;
           const int32_t rem_gen = job.req.max_tokens - job.n_gen;
           const int32_t rem = std::min(rem_ctx, rem_gen);
-          const int32_t max_w = std::min<int32_t>(
-              {kps::keel::solospec::kMaxTreeNodes, opts_.max_batch, std::max(1, rem + 1)});
-          kps::keel::solospec::VellumTreePlan plan{};
-          const int32_t proposed = (rem >= 3 && max_w >= 4)
-              ? job.prompt_index.propose(job.ptoks, job.history, rem, plan, max_w)
-              : 0;
-          if (proposed > 0) {
-            plan.base_pos = base_pos;
-            all_logits.clear();
-            sparse_logits.clear();
-            bool used_sparse = false;
-            const bool want_sparse_ver = can_use_sparse_solospec_verify(
-                engine_, job.constraint.active() ? &job.constraint : nullptr, job.req.sampling);
-            auto run_ver = [&]() {
-              return want_sparse_ver
-                  ? engine_.forward_tree_verify_sparse(sid, plan, sparse_logits, &all_logits, used_sparse, gerr)
-                  : engine_.forward_tree_verify(sid, plan, all_logits, gerr);
-            };
-            bool ok = run_ver();
-            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
-              ok = run_ver();
-            }
-            if (!ok) {
-              fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
-            } else {
-              std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> accepted_path{};
-              int32_t keep_count = 0;
-              int32_t n_accepted = 0;
-              int32_t last_node = 0;
-              bool finished = false;
-              auto commit_fn = [&](int32_t tok_id) {
-                finished = accept_generated_token(sid, tok_id);
-                return finished;
-              };
-              if (used_sparse) {
-                walk_solospec_tree_verify_sparse(
-                    plan, sparse_logits, job.req.sampling, job.rng, commit_fn,
-                    accepted_path, keep_count, n_accepted, last_node);
-              } else {
-                walk_solospec_tree_verify(
-                    plan, all_logits, V,
-                    job.constraint.active() ? &job.constraint : nullptr,
-                    job.req.sampling, job.rng, tok_, commit_fn,
-                    accepted_path, keep_count, n_accepted, last_node);
-              }
-              (void)last_node;
-              job.carry_state.clear();
-              job.verify_carry.clear();
-              job.prompt_index.settle(n_accepted, proposed, job.n_gen, max_w);
-              total_draft_proposed_.fetch_add(static_cast<uint64_t>(proposed), std::memory_order_relaxed);
-              total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
-              total_inkwell_hits_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
-              if (!engine_.compact_tree_kv(
-                      sid, plan,
-                      std::span<const int32_t>(accepted_path.data(), static_cast<size_t>(keep_count)),
-                      gerr)) {
-                if (!finished) fail_slot_job(sid, 503, gerr);
-              }
-            }
+          int32_t proposed = 0, n_accepted = 0;
+          double ink_ms = 0.0;
+          bool finished = false;
+          const auto st = run_inkwell_linear_verify_step(
+              engine_, sid, job.prompt_index, job.ptoks, job.history, rem,
+              opts_.ink_prompt_max_verify, opts_.max_batch,
+              job.constraint.active() ? &job.constraint : nullptr,
+              job.req.sampling, job.rng, tok_, /*allow_evict=*/true,
+              all_logits, sparse_logits,
+              [&](int32_t tok_id) { return accept_generated_token(sid, tok_id); },
+              [&]() { return job.n_gen; },
+              proposed, n_accepted, ink_ms, finished, gerr);
+          (void)ink_ms;
+          (void)finished;
+          if (st == InkwellStepStatus::Failed) {
+            fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+            handled_step = true;
+          } else if (st == InkwellStepStatus::Ok) {
+            job.carry_state.clear();
+            job.verify_carry.clear();
+            total_draft_proposed_.fetch_add(static_cast<uint64_t>(proposed), std::memory_order_relaxed);
+            total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+            total_inkwell_hits_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
             handled_step = true;
           }
         }
@@ -4226,63 +4338,31 @@ int run_benchmark(
         bool step_done = false;
         if (opts.ink_prompt_reuse) {
           const int32_t rem = std::min(rem_ctx - 1, target_toks - static_cast<int32_t>(gen_toks.size()));
-          const int32_t max_w = std::min<int32_t>(
-              {kps::keel::solospec::kMaxTreeNodes, opts.max_batch, std::max(1, rem + 1)});
-          kps::keel::solospec::VellumTreePlan plan{};
-          const int32_t prop = (rem >= 3 && max_w >= 4)
-              ? p_index.propose(ss_seed, history, rem, plan, max_w)
-              : 0;
-          if (prop > 0) {
-            plan.base_pos = base_pos;
-            verify_logits.clear();
-            verify_sparse.clear();
-            bool used_sp = false;
-            const bool want_sp = can_use_sparse_solospec_verify(engine, nullptr, arm.cfg);
-            const auto tv0 = std::chrono::steady_clock::now();
-            const bool vok = want_sp
-                ? engine.forward_tree_verify_sparse(0, plan, verify_sparse, &verify_logits, used_sp, err)
-                : engine.forward_tree_verify(0, plan, verify_logits, err);
-            if (!vok) {
-              std::cerr << arm.name << " verify failed: " << err << "\n";
-              return 1;
-            }
-            verify_ms_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
-            std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> acc_path{};
-            int32_t keep_cnt = 0, n_acc = 0, last_nd = 0;
-            bool stop_hit = false;
-            auto commit_fn = [&](int32_t tid) {
-              if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
-                stop_hit = true;
-                return true;
-              }
-              gen_toks.push_back(tid);
-              history.push_back(tid);
-              cur = tid;
-              if (static_cast<int32_t>(gen_toks.size()) >= target_toks) {
-                stop_hit = true;
-                return true;
-              }
-              return false;
-            };
-            if (used_sp) {
-              walk_solospec_tree_verify_sparse(
-                  plan, verify_sparse, arm.cfg, rng, commit_fn, acc_path, keep_cnt, n_acc, last_nd);
-            } else {
-              walk_solospec_tree_verify(
-                  plan, verify_logits, V, nullptr, arm.cfg, rng, tok, commit_fn,
-                  acc_path, keep_cnt, n_acc, last_nd);
-            }
-            (void)last_nd;
+          int32_t prop = 0, n_acc = 0;
+          double ink_ms = 0.0;
+          bool stop_hit = false;
+          const auto st = run_inkwell_linear_verify_step(
+              engine, 0, p_index, ss_seed, history, rem,
+              opts.ink_prompt_max_verify, opts.max_batch, nullptr,
+              arm.cfg, rng, tok, /*allow_evict=*/false,
+              verify_logits, verify_sparse,
+              [&](int32_t tid) {
+                if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) return true;
+                gen_toks.push_back(tid);
+                history.push_back(tid);
+                cur = tid;
+                return static_cast<int32_t>(gen_toks.size()) >= target_toks;
+              },
+              [&]() { return static_cast<int32_t>(gen_toks.size()); },
+              prop, n_acc, ink_ms, stop_hit, err);
+          if (st == InkwellStepStatus::Failed) {
+            std::cerr << arm.name << " verify failed: " << err << "\n";
+            return 1;
+          }
+          if (st == InkwellStepStatus::Ok) {
+            verify_ms_sum += ink_ms;
             carry.clear();
             verify_carry.clear();
-            p_index.settle(n_acc, prop, static_cast<int32_t>(gen_toks.size()), max_w);
-            if (!engine.compact_tree_kv(
-                    0, plan,
-                    std::span<const int32_t>(acc_path.data(), static_cast<size_t>(keep_cnt)),
-                    err)) {
-              std::cerr << arm.name << " compact failed: " << err << "\n";
-              return 1;
-            }
             ++steps;
             proposed_total += prop;
             accepted_total += n_acc;
@@ -5003,7 +5083,75 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry)\n";
+  // Verify InkwellPromptIndex::propose_linear ramps up to kMaxLinearWidth (128)
+  // and walk_linear_verify_impl handles partial (1, 37) and full (128) acceptance cleanly.
+  {
+    std::vector<int32_t> prompt(320);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(100 + i);
+    kps::serve::InkwellPromptIndex idx;
+    idx.reset(prompt);
+    std::vector<int32_t> prop_toks;
+    const std::vector<int32_t> expected_counts = {3, 15, 31, 63, 127};
+    // Find first non-colliding cold-start 6-gram anchor in the synthetic prompt.
+    size_t anchor = 0;
+    std::vector<int32_t> hist;
+    for (; anchor + 260 < prompt.size(); ++anchor) {
+      hist = prompt;
+      for (size_t j = 0; j < 6; ++j) hist.push_back(prompt[anchor + j]);
+      if (idx.propose_linear(prompt, hist, 200, prop_toks, 128) == 3) break;
+    }
+    size_t match_pos = anchor + 6;
+    if (match_pos + 250 >= prompt.size()) {
+      std::cerr << "[annul_muse] self-test failed: no cold-start 6-gram anchor found\n";
+      return 1;
+    }
+    for (int32_t exp_c : expected_counts) {
+      const int32_t c = idx.propose_linear(prompt, hist, 200, prop_toks, 128);
+      if (c != exp_c || static_cast<int32_t>(prop_toks.size()) != exp_c + 1) {
+        std::cerr << "[annul_muse] self-test failed: propose_linear expected " << exp_c << " got " << c << "\n";
+        return 1;
+      }
+      std::vector<int32_t> acc_toks, emitted;
+      int32_t n_acc = 0;
+      const int32_t bonus_tok = prompt[match_pos + static_cast<size_t>(exp_c)];
+      walk_linear_verify_impl(
+          prop_toks,
+          [&](int32_t i) {
+            return (i + 1 < static_cast<int32_t>(prop_toks.size()))
+                ? prop_toks[static_cast<size_t>(i + 1)]
+                : bonus_tok;
+          },
+          [&](int32_t tid) { emitted.push_back(tid); return false; },
+          acc_toks, n_acc);
+      if (n_acc != exp_c || static_cast<int32_t>(acc_toks.size()) != exp_c + 1 ||
+          static_cast<int32_t>(emitted.size()) != exp_c + 1) {
+        std::cerr << "[annul_muse] self-test failed: walk_linear_verify full accept mismatch\n";
+        return 1;
+      }
+      for (int32_t tid : emitted) hist.push_back(tid);
+      match_pos += static_cast<size_t>(exp_c) + 1u;
+      idx.settle(n_acc, c, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    }
+    // Partial acceptance at index 1 and 37 stops at exact mismatch token.
+    for (int32_t cut : {1, 37}) {
+      std::vector<int32_t> lin(128);
+      for (int32_t i = 0; i < 128; ++i) lin[static_cast<size_t>(i)] = 500 + i;
+      std::vector<int32_t> acc_toks, emitted;
+      int32_t n_acc = 0;
+      walk_linear_verify_impl(
+          lin,
+          [&](int32_t i) { return (i < cut) ? lin[static_cast<size_t>(i + 1)] : 4242; },
+          [&](int32_t tid) { emitted.push_back(tid); return false; },
+          acc_toks, n_acc);
+      if (n_acc != cut || static_cast<int32_t>(acc_toks.size()) != cut + 1 ||
+          static_cast<int32_t>(emitted.size()) != cut + 1 || emitted.back() != 4242) {
+        std::cerr << "[annul_muse] self-test failed: walk_linear_verify partial cut=" << cut << "\n";
+        return 1;
+      }
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128)\n";
   return 0;
 }
 
@@ -5039,6 +5187,9 @@ int main(int argc, char** argv) {
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
+  init_opts.max_logit_rows = opts.ink_prompt_reuse
+      ? std::min(opts.max_batch, std::max(32, opts.ink_prompt_max_verify))
+      : 0;
   init_opts.max_slots = opts.slots;
   init_opts.slot_idle_ttl_s = opts.slot_idle_ttl_s;
   init_opts.swa_ring_cap = opts.swa_ring_cap;
@@ -5314,16 +5465,44 @@ int main(int argc, char** argv) {
 
         if (opts.ink_prompt_reuse) {
           const int32_t rem = std::min(rem_ctx - 1, rem_gen);
-          const int32_t max_w = std::min<int32_t>(
-              {kps::keel::solospec::kMaxTreeNodes, opts.max_batch, std::max(1, rem + 1)});
-          kps::keel::solospec::VellumTreePlan plan{};
-          const int32_t prop = (rem >= 3 && max_w >= 4)
-              ? p_index.propose(ptoks, history, rem, plan, max_w)
-              : 0;
-          if (prop > 0) {
-            plan.base_pos = base_pos;
-            bool stop_now = false;
-            if (!run_prompt_tree_step(plan, prop, /*is_inkwell_step=*/true, stop_now)) return 1;
+          std::vector<int32_t> walk_committed;
+          int32_t prop = 0, n_acc = 0;
+          double ink_ms = 0.0;
+          bool stop_now = false;
+          const auto st = run_inkwell_linear_verify_step(
+              engine, 0, p_index, ptoks, history, rem,
+              opts.ink_prompt_max_verify, opts.max_batch, nullptr,
+              greedy_cfg, dummy_rng, tok, /*allow_evict=*/false,
+              verify_logits, verify_sparse,
+              [&](int32_t tid) {
+                if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) return true;
+                walk_committed.push_back(tid);
+                return static_cast<int32_t>(gen_ids.size() + walk_committed.size()) >= opts.max_tokens;
+              },
+              [&]() {
+                return static_cast<int32_t>(gen_ids.size() +
+                    (walk_committed.empty() ? 0u : walk_committed.size() - 1u));
+              },
+              prop, n_acc, ink_ms, stop_now, err);
+          if (st == InkwellStepStatus::Failed) {
+            std::cerr << "[annul_muse] inkwell verify failed: " << err << "\n";
+            return 1;
+          }
+          if (st == InkwellStepStatus::Ok) {
+            ss_verify_ms += ink_ms;
+            const size_t n_push = stop_now
+                ? walk_committed.size()
+                : (walk_committed.empty() ? 0u : walk_committed.size() - 1u);
+            for (size_t i = 0; i < n_push; ++i) {
+              gen_ids.push_back(static_cast<uint64_t>(walk_committed[i]));
+              history.push_back(walk_committed[i]);
+            }
+            if (!stop_now && !walk_committed.empty()) cur = walk_committed.back();
+            carry.clear();
+            verify_carry.clear();
+            ++ss_steps;
+            ss_drafted += prop;
+            ss_accepted += n_acc;
             step_done = true;
             if (stop_now) break;
           }

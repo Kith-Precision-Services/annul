@@ -169,6 +169,7 @@ struct MuseInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 131072;
   int32_t max_batch = 512;
+  int32_t max_logit_rows = 0;      // 0 = auto (max(32, max_slots)); set >32 for linear verify >32
   int32_t max_slots = 4;
   int32_t slot_idle_ttl_s = 1800;
   int32_t swa_ring_cap = 0;        // 0 = auto (max(sliding_window + max_batch, 4096))
@@ -279,6 +280,20 @@ class MuseGlimmerEngine {
 
   [[nodiscard]] bool lm_head_shortlist_active() const noexcept { return sl_ready_; }
   [[nodiscard]] int32_t lm_head_shortlist_k() const noexcept { return sl_k2_; }
+  [[nodiscard]] int32_t max_logit_rows() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return static_cast<int32_t>(logit_cap_);
+#else
+    return opts_.max_batch;
+#endif
+  }
+  [[nodiscard]] int32_t lm_head_shortlist_max_sparse_rows() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return static_cast<int32_t>(sl_max_out_rows_);
+#else
+    return 0;
+#endif
+  }
   [[nodiscard]] size_t lm_head_shortlist_bytes() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
     return sl_weights_buf_.size + sl_scratch_buf_.size;
@@ -1920,7 +1935,149 @@ class MuseGlimmerEngine {
     return compact_tree_kv(slot_id, plan.base_pos, plan.n_nodes, accepted_path, toks, err);
   }
 
+  // Strictly linear causal verify fast path (up to max_logit_rows / max_batch) without tree
+  // bitmask limits or KV compaction. Writes KV contiguously at [base_pos .. base_pos + L - 1]
+  // without advancing s.pos until commit_linear_verify(). Passing out_logits == nullptr with
+  // out_argmax != nullptr skips full-vocab D2H (greedy reads only L * 4 bytes).
+  bool forward_linear_verify(
+      int32_t slot_id,
+      std::span<const int32_t> tokens,
+      std::vector<float>* out_logits,
+      std::vector<int32_t>* out_argmax,
+      std::string& err) {
+    return forward_linear_verify_checked(slot_id, tokens, out_logits, nullptr, out_argmax, err);
+  }
+
+  // Sparse shortlist variant of forward_linear_verify: uses 2-bit shortlist for L <= sl_max_out_rows_
+  // (up to 64 rows in <= 2 chunks, cutting DRAM & D2H vs dense), transparently falling back to
+  // single-pass dense Q8_0 wmma64 for L > 64 or when shortlist/sparse output is unavailable.
+  bool forward_linear_verify_sparse(
+      int32_t slot_id,
+      std::span<const int32_t> tokens,
+      SparseLogitsBatch& out_sparse,
+      std::vector<float>* out_fallback_logits,
+      std::vector<int32_t>* out_argmax,
+      bool& out_used_sparse,
+      std::string& err) {
+    out_sparse.clear();
+    out_used_sparse = false;
+#if ANNUL_MUSE_HAS_GPU
+    if (can_emit_sparse_lm_head() &&
+        tokens.size() <= sl_max_out_rows_) {
+      if (!forward_linear_verify_checked(
+              slot_id, tokens, out_fallback_logits, &out_sparse, out_argmax, err)) {
+        return false;
+      }
+      out_used_sparse = out_sparse.valid();
+      return true;
+    }
+#endif
+    if (!out_fallback_logits && !out_argmax) {
+      err = "MuseGlimmerEngine: linear verify requires fallback logits or argmax buffer";
+      return false;
+    }
+    return forward_linear_verify_checked(
+        slot_id, tokens, out_fallback_logits, nullptr, out_argmax, err);
+  }
+
+  // Commit the contiguous accepted prefix of a forward_linear_verify pass (zero KV copy!).
+  bool commit_linear_verify(
+      int32_t slot_id,
+      int32_t base_pos,
+      int32_t n_written,
+      std::span<const int32_t> accepted_tokens,
+      std::string& err) {
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid slot_id";
+      return false;
+    }
+    const int32_t keep = static_cast<int32_t>(accepted_tokens.size());
+    if (keep <= 0 || n_written < keep || base_pos + n_written > opts_.max_ctx) {
+      err = "MuseGlimmerEngine: invalid commit_linear_verify arguments";
+      return false;
+    }
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (base_pos != s.pos) {
+      err = "MuseGlimmerEngine: commit_linear_verify base_pos mismatch";
+      return false;
+    }
+    s.pos = base_pos + keep;
+    s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
+    s.cached_tokens.insert(s.cached_tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
+    touch_slot_state(s);
+    return true;
+  }
+
  private:
+  bool forward_linear_verify_checked(
+      int32_t slot_id,
+      std::span<const int32_t> tokens,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
+      std::vector<int32_t>* out_argmax,
+      std::string& err) {
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid slot_id";
+      return false;
+    }
+    const int32_t L = static_cast<int32_t>(tokens.size());
+    if (L <= 0 || L > opts_.max_batch) {
+      err = "MuseGlimmerEngine: linear verify length out of max_batch range";
+      return false;
+    }
+#if ANNUL_MUSE_HAS_GPU
+    if (L > static_cast<int32_t>(logit_cap_)) {
+      err = "MuseGlimmerEngine: linear verify length exceeds max_logit_rows (" +
+            std::to_string(logit_cap_) + ")";
+      return false;
+    }
+    if (n_swa_layers_ > 0 && arch_.sliding_window > 0 &&
+        L > swa_ring_cap_ - arch_.sliding_window) {
+      err = "MuseGlimmerEngine: linear verify length exceeds SWA ring headroom";
+      return false;
+    }
+#else
+    if (n_swa_layers_ > 0 && arch_.sliding_window > 0 &&
+        L > host_swa_ring_cap_ - arch_.sliding_window) {
+      err = "MuseGlimmerEngine: linear verify length exceeds host SWA ring headroom";
+      return false;
+    }
+#endif
+    const auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.pos + L > opts_.max_ctx) {
+      err = "MuseGlimmerEngine: linear verify exceeds max_ctx";
+      return false;
+    }
+    for (int32_t tid : tokens) {
+      if (tid < 0 || tid >= arch_.vocab_size) {
+        err = "MuseGlimmerEngine: linear verify token_id out of vocab range";
+        return false;
+      }
+    }
+#if ANNUL_MUSE_HAS_GPU
+    std::vector<int32_t> argmax_local;
+    std::vector<int32_t>& am = out_argmax ? *out_argmax : argmax_local;
+    return run_forward_aql(tokens, slot_id, {}, L, am, out_logits, err,
+                           ForwardMode::LinearVerify, nullptr, nullptr, nullptr, false, out_sparse);
+#else
+    std::vector<int32_t> argmax_local;
+    std::vector<int32_t>& am = out_argmax ? *out_argmax : argmax_local;
+    if (!forward_single_slot_chunk(slot_id, tokens, L, am, nullptr, err,
+                                   /*advance_pos=*/false, out_logits)) {
+      return false;
+    }
+    if (out_sparse) out_sparse->clear();
+    return true;
+#endif
+  }
   static constexpr size_t align_up(size_t v, size_t a) noexcept {
     return (v + a - 1u) & ~(a - 1u);
   }
@@ -2650,7 +2807,7 @@ class MuseGlimmerEngine {
   };
   static_assert(sizeof(GraphMetaHost) == 528);
 
-  enum class ForwardMode : uint8_t { Standard = 0, TreeVerify = 1, SoloSpecDraft = 2 };
+  enum class ForwardMode : uint8_t { Standard = 0, TreeVerify = 1, SoloSpecDraft = 2, LinearVerify = 3 };
 
   struct GraphCacheKey {
     int32_t single_slot_id = 0;
@@ -3168,8 +3325,10 @@ class MuseGlimmerEngine {
     sl_k2_ = std::max(1, std::min(rows, opts_.lm_head_shortlist_k));
     sl_k1_ = std::max(sl_k2_, std::min(rows, opts_.lm_head_shortlist_k1));
     sl_id_stride_ = sl_k2_ + kLmHeadMaxForceIds;
-    const size_t max_rows = static_cast<size_t>(std::max<int32_t>(32, opts_.max_slots));
-    const size_t score_rows = std::min(max_rows, static_cast<size_t>(sl_batch_chunk_rows()));
+    sl_max_rows_ = static_cast<size_t>(std::max<int32_t>(32, opts_.max_slots));
+    logit_cap_ = compute_logit_cap();
+    sl_max_out_rows_ = std::max(sl_max_rows_, std::min(logit_cap_, static_cast<size_t>(64)));
+    const size_t score_rows = std::min(sl_max_rows_, static_cast<size_t>(sl_batch_chunk_rows()));
     size_t off = 0;
     auto carve = [&](size_t bytes, size_t& out_off) {
       off = align_up(off, 256u);
@@ -3179,10 +3338,10 @@ class MuseGlimmerEngine {
     carve(score_rows * static_cast<size_t>(rows) * sizeof(float), sl_scores_off_);
     carve(static_cast<size_t>(sl_k1_) * sizeof(float), sl_scores_k1_off_);
     carve(static_cast<size_t>(sl_k1_) * sizeof(int32_t), sl_cand1_off_);
-    carve(max_rows * static_cast<size_t>(sl_id_stride_) * sizeof(int32_t), sl_out_ids_off_);
-    carve(max_rows * static_cast<size_t>(sl_id_stride_) * sizeof(float), sl_out_logits_off_);
-    carve(max_rows * sizeof(int32_t), sl_out_cnt_off_);
-    carve(max_rows * sizeof(float), sl_out_margin_off_);
+    carve(sl_max_out_rows_ * static_cast<size_t>(sl_id_stride_) * sizeof(int32_t), sl_out_ids_off_);
+    carve(sl_max_out_rows_ * static_cast<size_t>(sl_id_stride_) * sizeof(float), sl_out_logits_off_);
+    carve(sl_max_out_rows_ * sizeof(int32_t), sl_out_cnt_off_);
+    carve(sl_max_out_rows_ * sizeof(float), sl_out_margin_off_);
     carve(static_cast<size_t>(kLmHeadMaxForceIds) * sizeof(int32_t), sl_force_ids_off_);
     carve(sizeof(int32_t), sl_force_cnt_off_);
     if (!gpu_alloc(align_up(off, 4096u), 2ull << 20, sl_scratch_buf_, err)) {
@@ -3960,8 +4119,8 @@ class MuseGlimmerEngine {
     carve(flash_heads * sizeof(float), sc_.flash_l_off);
 
     if (!gpu_alloc(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
-    const size_t logit_cap = static_cast<size_t>(std::max<int32_t>(32, opts_.max_slots));
-    if (!gpu_alloc(logit_cap * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
+    logit_cap_ = compute_logit_cap();
+    if (!gpu_alloc(logit_cap_ * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
                    2ull << 20, logits_buf_, err)) {
       return false;
     }
@@ -4817,19 +4976,23 @@ class MuseGlimmerEngine {
     }
 
     last_lm_head_fell_back_ = false;
+    const bool is_linear = (mode == ForwardMode::Standard || mode == ForwardMode::LinearVerify);
+    const bool sl_row_ok =
+        (n_logit_rows <= static_cast<int32_t>(sl_max_rows_)) ||
+        (out_sparse != nullptr && n_logit_rows <= static_cast<int32_t>(sl_max_out_rows_));
     const bool want_shortlist =
         sl_ready_ &&
         n_logit_rows > 0 &&
+        sl_row_ok &&
         dev_lm_head_.kind == DevMatKind::Q8Soa &&
         force_exact_lm_head_depth_ == 0 &&
         opts_.lm_head_shortlist_mode != MuseLmHeadShortlistMode::Off &&
-        (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify ||
-         mode == ForwardMode::SoloSpecDraft);
+        (is_linear || mode == ForwardMode::TreeVerify || mode == ForwardMode::SoloSpecDraft);
     const bool sparse_only = want_shortlist && (out_sparse != nullptr);
     const bool has_margin_guard = want_shortlist && (opts_.lm_head_shortlist_margin_min > 0.0f);
     const bool use_wmma_attn = (arch_.head_dim == 128 && (arch_.n_heads / arch_.n_kv_heads) <= 16);
     const bool tq4 = use_tq4_kv();
-    const bool is_prefill_fa2 = (!is_batched && mode == ForwardMode::Standard && M > 16 && use_wmma_attn);
+    const bool is_prefill_fa2 = (!is_batched && is_linear && M > 16 && use_wmma_attn);
     const bool use_graph_meta = (!is_batched && M <= kMaxGraphTokens && !is_prefill_fa2);
     const bool graph_eligible = opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
                                 M <= kMaxGraphTokens && use_wmma_attn && !is_prefill_fa2;
@@ -5703,7 +5866,7 @@ class MuseGlimmerEngine {
             }
           }
         } else {
-          if (mode != ForwardMode::Standard) {
+          if (!is_linear) {
             err = "MuseGlimmerEngine: SoloSpec tree/draft requires GQA16 head_dim=128";
             return false;
           }
@@ -6970,12 +7133,19 @@ class MuseGlimmerEngine {
   uint64_t dev_final_norm_ = 0;
   std::vector<DevLayer> dev_layers_;
   std::deque<MuseSlotState> slots_;
+  [[nodiscard]] size_t compute_logit_cap() const noexcept {
+    return static_cast<size_t>(std::max<int32_t>(
+        {32, opts_.max_slots, std::min(opts_.max_batch, std::max<int32_t>(0, opts_.max_logit_rows))}));
+  }
+
   GpuBuf scratch_buf_{}, logits_buf_{}, kernarg_buf_{}, slot_meta_buf_{}, graph_meta_buf_{};
+  size_t logit_cap_ = 32u;
   GpuBuf sl_weights_buf_{}, sl_scratch_buf_{};
   lm_head_sl::BitPlaneLayout sl_layout_{};
   bool sl_kernels_ready_ = false;
   int32_t sl_k1_ = kLmHeadDefaultShortlistK1;
   int32_t sl_id_stride_ = 0;
+  size_t sl_max_rows_ = 32u, sl_max_out_rows_ = 32u;
   size_t sl_scores_off_ = 0, sl_scores_k1_off_ = 0, sl_cand1_off_ = 0;
   size_t sl_out_ids_off_ = 0, sl_out_logits_off_ = 0, sl_out_cnt_off_ = 0, sl_out_margin_off_ = 0;
   size_t sl_force_ids_off_ = 0, sl_force_cnt_off_ = 0;
@@ -7079,7 +7249,9 @@ class MuseGlimmerEngine {
       int32_t n_logit_rows,
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_last_logits,
-      std::string& err) {
+      std::string& err,
+      bool advance_pos = true,
+      std::vector<float>* out_all_logits = nullptr) {
     (void)err;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t M = static_cast<int32_t>(tokens.size());
@@ -7235,8 +7407,12 @@ class MuseGlimmerEngine {
       }
     }
 
-    s.pos += M;
-    s.max_written_pos = std::max(s.max_written_pos, s.pos);
+    if (advance_pos) {
+      s.pos += M;
+      s.max_written_pos = std::max(s.max_written_pos, s.pos);
+    } else {
+      s.max_written_pos = std::max(s.max_written_pos, pos0 + M);
+    }
     out_argmax.resize(static_cast<size_t>(n_logit_rows));
     if (n_logit_rows > 0) {
       read_tensor_row_f32(host_weights_.final_norm, 0, wn.data(), static_cast<size_t>(D));
@@ -7260,7 +7436,9 @@ class MuseGlimmerEngine {
         for (int32_t v = 1; v < arch_.vocab_size; ++v) if (row[v] > row[best]) best = v;
         out_argmax[static_cast<size_t>(r)] = best;
       }
-      if (out_last_logits) {
+      if (out_all_logits) {
+        *out_all_logits = std::move(logits);
+      } else if (out_last_logits) {
         out_last_logits->assign(logits.end() - arch_.vocab_size, logits.end());
       }
     }

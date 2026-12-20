@@ -22,6 +22,7 @@ class InkwellPromptIndex {
   static constexpr int kColdMatch = 6;
   static constexpr int kShortMatch = 4;
   static constexpr int kLocalScan = 96;
+  static constexpr int kMaxLinearWidth = 128;
 
   void reset(std::span<const int32_t> prompt) {
     ends_.clear();
@@ -48,6 +49,70 @@ class InkwellPromptIndex {
   int propose(std::span<const int32_t> prompt, std::span<const int32_t> history,
               int remaining, kps::keel::solospec::VellumTreePlan& plan,
               int max_width = kps::keel::solospec::kMaxTreeNodes) const {
+    int end = 0;
+    const int count = find_match_and_count(
+        prompt, history, remaining, max_width,
+        static_cast<int>(kps::keel::solospec::kMaxTreeNodes), end);
+    if (count < 3) return 0;
+    plan = {};
+    plan.base_pos = static_cast<int32_t>(history.size()) - 1;
+    plan.n_nodes = count + 1;
+    plan.token_ids[0] = history.back();
+    plan.parent_idx[0] = -1;
+    for (int i = 1; i <= count; ++i) {
+      plan.token_ids[i] = prompt[end + i - 1];
+      plan.parent_idx[i] = i - 1;
+    }
+    if (!plan.rebuild_metadata() || !plan.validate()) return 0;
+    last_end_ = end;
+    return count;
+  }
+
+  // Propose a strictly linear causal chain [history.back(), drafted_0, ..., drafted_{count-1}]
+  // up to max_width (capped at kMaxLinearWidth) without tree bitmask limits.
+  int propose_linear(std::span<const int32_t> prompt, std::span<const int32_t> history,
+                     int remaining, std::vector<int32_t>& out_tokens,
+                     int max_width = kMaxLinearWidth) const {
+    out_tokens.clear();
+    int end = 0;
+    const int count = find_match_and_count(prompt, history, remaining, max_width, kMaxLinearWidth, end);
+    if (count < 3) return 0;
+    out_tokens.resize(static_cast<size_t>(count + 1));
+    out_tokens[0] = history.back();
+    for (int i = 1; i <= count; ++i) out_tokens[static_cast<size_t>(i)] = prompt[end + i - 1];
+    last_end_ = end;
+    return count;
+  }
+
+  void settle(int accepted, int proposed, int generated,
+              int max_width = kps::keel::solospec::kMaxTreeNodes) {
+    const int cap_width = std::clamp(max_width, 4, kMaxLinearWidth);
+    if (accepted == proposed) {
+      width_ = std::min(std::max(width_, 8) * 2, cap_width);
+      cursor_ = last_end_ + accepted + 1;
+      anchor_end_ = cursor_;
+    } else {
+      cursor_ = 0;
+      if (accepted >= 3) {
+        anchor_end_ = last_end_ + accepted;
+        width_ = std::min(std::max(8, width_ / 2), cap_width);
+        retry_at_ = generated + 1;
+      } else if (accepted > 0) {
+        anchor_end_ = last_end_ + accepted;
+        width_ = 4;
+        retry_at_ = generated + 1;
+      } else {
+        anchor_end_ = 0;
+        width_ = 4;
+        retry_at_ = generated + kMatch;
+      }
+    }
+  }
+
+ private:
+  int find_match_and_count(std::span<const int32_t> prompt, std::span<const int32_t> history,
+                           int remaining, int max_width, int cap_limit, int& out_end) const {
+    out_end = 0;
     if ((ends_.empty() && unique_cold_.empty()) || remaining < 3 ||
         history.size() < prompt.size() + static_cast<size_t>(retry_at_)) return 0;
     const size_t generated = history.size() - prompt.size();
@@ -101,50 +166,13 @@ class InkwellPromptIndex {
     }
 
     if (end <= 0) return 0;
-    const int cap_width = std::clamp(max_width, 1, static_cast<int>(kps::keel::solospec::kMaxTreeNodes));
+    const int cap_width = std::clamp(max_width, 1, cap_limit);
     const int eff_width = std::min(strong_match ? std::max(width_, 8) : width_, cap_width);
     const int count = std::min({eff_width - 1, remaining, static_cast<int>(prompt.size()) - end});
     if (count < 3) return 0;
-    plan = {};
-    plan.base_pos = static_cast<int32_t>(history.size()) - 1;
-    plan.n_nodes = count + 1;
-    plan.token_ids[0] = history.back();
-    plan.parent_idx[0] = -1;
-    for (int i = 1; i <= count; ++i) {
-      plan.token_ids[i] = prompt[end + i - 1];
-      plan.parent_idx[i] = i - 1;
-    }
-    if (!plan.rebuild_metadata() || !plan.validate()) return 0;
-    last_end_ = end;
+    out_end = end;
     return count;
   }
-
-  void settle(int accepted, int proposed, int generated,
-              int max_width = kps::keel::solospec::kMaxTreeNodes) {
-    const int cap_width = std::clamp(max_width, 4, static_cast<int>(kps::keel::solospec::kMaxTreeNodes));
-    if (accepted == proposed) {
-      width_ = std::min(std::max(width_, 8) * 2, cap_width);
-      cursor_ = last_end_ + accepted + 1;
-      anchor_end_ = cursor_;
-    } else {
-      cursor_ = 0;
-      if (accepted >= 3) {
-        anchor_end_ = last_end_ + accepted;
-        width_ = std::min(std::max(8, width_ / 2), cap_width);
-        retry_at_ = generated + 1;
-      } else if (accepted > 0) {
-        anchor_end_ = last_end_ + accepted;
-        width_ = 4;
-        retry_at_ = generated + 1;
-      } else {
-        anchor_end_ = 0;
-        width_ = 4;
-        retry_at_ = generated + kMatch;
-      }
-    }
-  }
-
- private:
   static size_t bucket(std::span<const int32_t> ids, size_t cap) {
     uint64_t h = 14695981039346656037ULL;
     for (auto id : ids) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
