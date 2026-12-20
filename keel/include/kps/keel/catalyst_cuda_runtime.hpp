@@ -357,6 +357,13 @@ class CudaRuntime {
   [[nodiscard]] int warp_size() const noexcept { return warp_size_; }
   [[nodiscard]] size_t total_vram_bytes() const noexcept { return total_vram_bytes_; }
   [[nodiscard]] size_t free_vram_bytes() const noexcept { return free_vram_bytes_; }
+  [[nodiscard]] size_t query_free_vram_bytes() const noexcept {
+    size_t free_b = 0, total_b = 0;
+    if (cuMemGetInfo_ != nullptr && cuMemGetInfo_(&free_b, &total_b) == kCudaSuccess) {
+      return free_b;
+    }
+    return free_vram_bytes_;
+  }
   [[nodiscard]] CUstream stream() const noexcept { return stream_; }
   [[nodiscard]] CUdevice device_handle() const noexcept { return dev_; }
   [[nodiscard]] int device_ordinal() const noexcept { return device_ordinal_; }

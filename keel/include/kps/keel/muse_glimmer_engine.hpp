@@ -171,6 +171,12 @@ enum class MusePrefillQuantMode : uint8_t {
   Had128Iu4G128 = 2,
 };
 
+enum class MusePrefillShadowMode : uint8_t {
+  Auto = 0,
+  Persistent = 1,
+  Stream = 2,
+};
+
 struct MuseInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 131072;
@@ -196,6 +202,7 @@ struct MuseInitOptions {
   float lm_head_shortlist_margin_min = 0.0f;
   bool prefill_iu4 = false;
   MusePrefillQuantMode prefill_mode = MusePrefillQuantMode::Exact;
+  MusePrefillShadowMode prefill_shadow = MusePrefillShadowMode::Auto;
   float prefill_iu4_clip = 0.90f;
   std::string hsaco_path;
 };
@@ -644,6 +651,13 @@ class MuseGlimmerEngine {
     return 0u;
 #endif
   }
+  [[nodiscard]] bool prefill_shadow_streaming() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return prefill_shadow_stream_;
+#else
+    return false;
+#endif
+  }
   [[nodiscard]] const MuseDFlash2Config& dflash2_config() const noexcept { return df_cfg_; }
 
   // CPU-only offline MXFP4 + Q8_0 packer: converts 65 GB BF16 Safetensors into a self-contained
@@ -946,6 +960,9 @@ class MuseGlimmerEngine {
       iu4_slabs_.clear();
       prefill_iu4_ready_ = false;
       prefill_iu8_ready_ = false;
+      prefill_shadow_stream_ = false;
+      stream_q_va_ = 0u;
+      stream_d_va_ = 0u;
       iu4_bytes_ = 0u;
       iu8_bytes_ = 0u;
       gpu_free(solospec_slab_);
@@ -4276,11 +4293,45 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  bool emit_iu4_pack_weight(
+      GpuBurst& burst,
+      bool want_iu4,
+      const DevMatrix& mat,
+      uint64_t out_q_va,
+      uint64_t out_d_va,
+      float clip,
+      std::string& err) {
+    const uint32_t gx = static_cast<uint32_t>(want_iu4 ? (mat.cols >> 7) : (mat.cols >> 8));
+    const uint32_t gy = static_cast<uint32_t>((mat.rows + 7) / 8);
+    if (want_iu4) {
+      return burst.emit(k_.pack_mxfp4_had128_q4, gx, gy, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push_ptr(out_q_va, err) && kp.push_ptr(out_d_va, err) &&
+                                 kp.push<int32_t>(mat.rows, err) && kp.push<int32_t>(mat.cols, err) &&
+                                 kp.push<float>(clip, err);
+                        },
+                        err);
+    }
+    return burst.emit(k_.pack_mxfp4_had128_q8_g256, gx, gy, 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                               kp.push<int32_t>(mat.sc_stride, err) &&
+                               kp.push_ptr(out_q_va, err) && kp.push_ptr(out_d_va, err) &&
+                               kp.push<int32_t>(mat.rows, err) && kp.push<int32_t>(mat.cols, err);
+                      },
+                      err);
+  }
+
   bool init_prefill_iu4_shadow_aql(std::string& err) {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     prefill_iu4_ready_ = false;
     prefill_iu8_ready_ = false;
+    prefill_shadow_stream_ = false;
+    stream_q_va_ = 0u;
+    stream_d_va_ = 0u;
     iu4_bytes_ = 0u;
     iu8_bytes_ = 0u;
     MusePrefillQuantMode req = opts_.prefill_mode;
@@ -4306,6 +4357,9 @@ class MuseGlimmerEngine {
     };
     std::vector<PendingPack> packs;
     packs.reserve(static_cast<size_t>(arch_.n_layers - 2) * 4u);
+    size_t est_persistent_bytes = 0u;
+    size_t max_d_off = 0u;
+    size_t max_single_bytes = 0u;
     auto maybe_add = [&](DevMatrix& mat) {
       if (mat.kind != DevMatKind::Mxfp4Soa || mat.va == 0ull || mat.sc_va == 0ull ||
           mat.rows <= 0 || mat.cols <= 0 || (mat.cols % col_align) != 0) {
@@ -4317,7 +4371,13 @@ class MuseGlimmerEngine {
       const size_t d_b = static_cast<size_t>(mat.rows) *
                          static_cast<size_t>(want_iu4 ? (mat.cols >> 7) : (mat.cols >> 8)) * sizeof(float);
       const size_t d_off = align_up(q_b, kAlign);
-      packs.push_back(PendingPack{&mat, q_b, d_off, d_off + d_b});
+      const size_t tot = d_off + d_b;
+      est_persistent_bytes = align_up(est_persistent_bytes, kAlign) + tot;
+      if (tot > max_single_bytes) {
+        max_d_off = d_off;
+        max_single_bytes = tot;
+      }
+      packs.push_back(PendingPack{&mat, q_b, d_off, tot});
     };
     // Keep layer 0 and final layer on untouched lossless iu8/MXFP4.
     for (int32_t l = 1; l < arch_.n_layers - 1; ++l) {
@@ -4328,6 +4388,45 @@ class MuseGlimmerEngine {
       maybe_add(dl.mlp_down);
     }
     if (packs.empty()) return true;
+
+    bool use_stream = (opts_.prefill_shadow == MusePrefillShadowMode::Stream);
+    if (opts_.prefill_shadow == MusePrefillShadowMode::Auto) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      const size_t avail = cuda_ ? cuda_->query_free_vram_bytes() : 0u;
+      constexpr size_t kCudaHeadroom = 4ull << 30;
+      if (avail > 0u && avail < est_persistent_bytes + kCudaHeadroom) {
+        use_stream = true;
+      }
+#else
+      const size_t avail = query_host_avail_ram_bytes();
+      const size_t headroom = std::max<size_t>(
+          10ull << 30, static_cast<size_t>(std::max<int32_t>(0, opts_.min_free_ram_mib)) << 20);
+      if (avail > 0u && avail < est_persistent_bytes + headroom) {
+        use_stream = true;
+      }
+#endif
+    }
+
+    if (use_stream) {
+      // Single reusable scratch sized to the largest eligible projection (e.g., mlp_gu: 127-254 MiB).
+      GpuBuf scratch{};
+      if (!gpu_alloc(std::max<size_t>(4096u, align_up(max_single_bytes, 4096u)), 2ull << 20, scratch, err)) {
+        return false;
+      }
+      stream_q_va_ = scratch.va;
+      stream_d_va_ = scratch.va + max_d_off;
+      const size_t alloc_sz = scratch.size;
+      iu4_slabs_.push_back(std::move(scratch));
+      prefill_shadow_stream_ = true;
+      if (want_iu4) {
+        iu4_bytes_ = alloc_sz;
+        prefill_iu4_ready_ = true;
+      } else {
+        iu8_bytes_ = alloc_sz;
+        prefill_iu8_ready_ = true;
+      }
+      return true;
+    }
 
     size_t idx = 0;
     size_t total_alloc = 0u;
@@ -4359,32 +4458,8 @@ class MuseGlimmerEngine {
     const float clip = (opts_.prefill_iu4_clip > 0.0f) ? opts_.prefill_iu4_clip : 0.90f;
     GpuBurst burst(this, packs.size());
     for (const auto& p : packs) {
-      const DevMatrix& mat = *p.mat;
-      const uint32_t gx = static_cast<uint32_t>(want_iu4 ? (mat.cols >> 7) : (mat.cols >> 8));
-      const uint32_t gy = static_cast<uint32_t>((mat.rows + 7) / 8);
-      if (want_iu4) {
-        if (!burst.emit(k_.pack_mxfp4_had128_q4, gx, gy, 1, 256, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
-                                 kp.push_ptr(mat.q4_va, err) && kp.push_ptr(mat.q4d_va, err) &&
-                                 kp.push<int32_t>(mat.rows, err) && kp.push<int32_t>(mat.cols, err) &&
-                                 kp.push<float>(clip, err);
-                        },
-                        err)) {
-          return false;
-        }
-      } else {
-        if (!burst.emit(k_.pack_mxfp4_had128_q8_g256, gx, gy, 1, 256, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
-                                 kp.push_ptr(mat.q4_va, err) && kp.push_ptr(mat.q4d_va, err) &&
-                                 kp.push<int32_t>(mat.rows, err) && kp.push<int32_t>(mat.cols, err);
-                        },
-                        err)) {
-          return false;
-        }
+      if (!emit_iu4_pack_weight(burst, want_iu4, *p.mat, p.mat->q4_va, p.mat->q4d_va, clip, err)) {
+        return false;
       }
     }
     if (!burst.flush(err)) return false;
@@ -5597,9 +5672,15 @@ class MuseGlimmerEngine {
       auto can_iu4 = [&](int32_t layer_idx, const DevMatrix& mat, bool has_lora) -> bool {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+        const bool weights_ready = prefill_shadow_stream_
+            ? (mat.va != 0ull && mat.sc_va != 0ull && stream_q_va_ != 0ull && stream_d_va_ != 0ull)
+            : (mat.q4_va != 0ull && mat.q4d_va != 0ull);
+        // Streaming mode repacks 50 layers on the fly (~258-306 ms on Strix Halo); require
+        // larger M so repack cost stays strictly below GEMM savings.
+        const int32_t min_m = prefill_shadow_stream_ ? (fast_iu4 ? 256 : 384) : 128;
         return (fast_iu4 || fast_iu8) && want_mxfp4_q8 && mode == ForwardMode::Standard &&
-               M >= 128 && layer_idx > 0 && layer_idx < arch_.n_layers - 1 &&
-               mat.kind == DevMatKind::Mxfp4Soa && mat.q4_va != 0ull && mat.q4d_va != 0ull &&
+               M >= min_m && layer_idx > 0 && layer_idx < arch_.n_layers - 1 &&
+               mat.kind == DevMatKind::Mxfp4Soa && weights_ready &&
                (mat.cols % fast_col_align == 0) && !has_lora;
 #else
         (void)layer_idx; (void)mat; (void)has_lora;
@@ -5626,12 +5707,19 @@ class MuseGlimmerEngine {
       };
       auto emit_iu4_gemm = [&](const DevMatrix& mat, uint64_t x_q_va, uint64_t x_d_va,
                                uint64_t y_va, int32_t add_res) -> bool {
+        const uint64_t w_q_va = prefill_shadow_stream_ ? stream_q_va_ : mat.q4_va;
+        const uint64_t w_d_va = prefill_shadow_stream_ ? stream_d_va_ : mat.q4d_va;
+        if (prefill_shadow_stream_) {
+          if (!emit_iu4_pack_weight(burst, fast_iu4, mat, w_q_va, w_d_va, iu4_clip, err)) {
+            return false;
+          }
+        }
         const GpuKernelInfo* gk = fast_iu4 ? k_.mxfp4_wmma128x128_iu4 : k_.mxfp4_wmma128x128_iu8_g256;
         return emit(gk,
                     static_cast<uint32_t>((mat.rows + 127) / 128),
                     static_cast<uint32_t>((M + 127) / 128), 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
-                      return kp.push_ptr(mat.q4_va, err) && kp.push_ptr(mat.q4d_va, err) &&
+                      return kp.push_ptr(w_q_va, err) && kp.push_ptr(w_d_va, err) &&
                              kp.push_ptr(x_q_va, err) && kp.push_ptr(x_d_va, err) &&
                              kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
                              kp.push<int32_t>(mat.rows, err) && kp.push<int32_t>(mat.cols, err) &&
@@ -7585,10 +7673,16 @@ class MuseGlimmerEngine {
   KernelTable k_{};
   std::vector<GpuBuf> weight_slabs_;
   std::vector<GpuBuf> iu4_slabs_;
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   bool iu4_kernels_ready_ = false;
   bool iu8_g256_kernels_ready_ = false;
+#endif
   bool prefill_iu4_ready_ = false;
   bool prefill_iu8_ready_ = false;
+  bool prefill_shadow_stream_ = false;
+  uint64_t stream_q_va_ = 0u;
+  uint64_t stream_d_va_ = 0u;
   size_t iu4_bytes_ = 0u;
   size_t iu8_bytes_ = 0u;
   DevMatrix dev_embed_{}, dev_lm_head_{};
