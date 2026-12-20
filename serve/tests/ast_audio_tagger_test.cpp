@@ -250,6 +250,43 @@ void test_synthetic_ast_and_formatting() {
   assert(lres.formatted.find("5-8s:") != std::string::npos);
   assert(lres.formatted.find(" | ") != std::string::npos);
 
+  // Long clip (10 s) with segment_seconds = 2.5 => 4 exact windows.
+  std::vector<float> clip_10s(16000u * 10u);
+  for (size_t i = 0; i < clip_10s.size(); ++i) {
+    clip_10s[i] = 0.2f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+  }
+  AstTagOptions fine_opts;
+  fine_opts.segment_seconds = 2.5f;
+  AstTagResult fres;
+  assert(tagger.tag_waveform(clip_10s, 16000u, fres, err, fine_opts));
+  assert(fres.segments.size() == 4u);
+  assert(fres.formatted.find("0-2.5s:") != std::string::npos);
+  assert(fres.formatted.find("2.5-5s:") != std::string::npos);
+  assert(fres.formatted.find("5-7.5s:") != std::string::npos);
+  assert(fres.formatted.find("7.5-10s:") != std::string::npos);
+  assert(fres.formatted.find("Acoustic:") == std::string::npos);  // default emit_dsp_summary=false
+
+  // Clip > 10 s (12 s) with segment_seconds = 2.5 caps gracefully at 4 windows.
+  std::vector<float> clip_12s(16000u * 12u, 0.0f);
+  for (size_t i = 0; i < clip_12s.size(); ++i) {
+    clip_12s[i] = 0.15f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+  }
+  AstTagResult cres;
+  assert(tagger.tag_waveform(clip_12s, 16000u, cres, err, fine_opts));
+  assert(cres.segments.size() == 4u);
+
+  // Opt-in DSP summary appends sanitized Acoustic: line; silent clips omit it.
+  fine_opts.emit_dsp_summary = true;
+  AstTagResult dres;
+  assert(tagger.tag_waveform(clip_10s, 16000u, dres, err, fine_opts));
+  assert(dres.has_dsp);
+  assert(dres.formatted.find("\nAcoustic: ") != std::string::npos);
+  assert(dres.formatted.find("BPM") == std::string::npos);  // steady sine has no beat tempo
+  AstTagResult sdres;
+  assert(tagger.tag_waveform(silence, 16000u, sdres, err, fine_opts));
+  assert(!sdres.has_dsp);
+  assert(sdres.formatted.find("Acoustic:") == std::string::npos);
+
   // Deterministic feature extraction & zero-pad normalization check.
   std::vector<float> fbank;
   tagger.extract_features(std::vector<float>(100u, 0.0f), fbank);  // < 400 samples => all zero-padded
@@ -376,6 +413,113 @@ int run_tag_wav(const std::string& model_dir, const std::string& wav_path) {
   return 0;
 }
 
+int run_dsp_wav(const std::string& wav_path) {
+  std::vector<uint8_t> bytes;
+  if (!read_u8_file(wav_path, bytes)) {
+    std::fprintf(stderr, "failed reading wav: %s\n", wav_path.c_str());
+    return 1;
+  }
+  AudioBuffer audio;
+  int st = 200;
+  std::string err;
+  if (!decode_wav(bytes, audio, st, err)) {
+    std::fprintf(stderr, "decode_wav failed (%d): %s\n", st, err.c_str());
+    return 1;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const AudioDspSummary dsp = compute_audio_dsp_summary(audio.mono_f32, audio.sample_rate);
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  std::printf("wav=%s sr=%u dur=%.2fs rms=%.5f tempo=%.1f(conf=%.2f) onsets/s=%.2f centroid=%.0fHz "
+              "dyn=%s bri=%s latency_ms=%.3f\n%s\n",
+              wav_path.c_str(), audio.sample_rate, dsp.duration_sec, dsp.rms_mean, dsp.tempo_bpm,
+              dsp.tempo_conf, dsp.onsets_per_sec, dsp.centroid_hz, dsp.dynamics_label.c_str(),
+              dsp.brightness_label.c_str(), ms, format_dsp_summary(dsp).c_str());
+  return 0;
+}
+
+void test_audio_dsp_summary() {
+  constexpr uint32_t kSr = 16000u;
+  constexpr float kTwoPi = 6.2831853071795864f;
+
+  // 1. 120 BPM click track (4 s, 8 crisp 12 ms bursts).
+  std::vector<float> clicks(kSr * 4u, 0.0f);
+  std::mt19937 rng(123u);
+  std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+  const size_t burst = (kSr * 12u) / 1000u;
+  for (size_t beat = 0u; beat < 8u; ++beat) {
+    const size_t off = beat * (kSr / 2u) + 800u;  // every 0.5 s => 120 BPM
+    for (size_t j = 0u; j < burst && off + j < clicks.size(); ++j) {
+      const float env = 1.0f - static_cast<float>(j) / static_cast<float>(burst);
+      clicks[off + j] = 0.8f * env * u(rng);
+    }
+  }
+  const AudioDspSummary c = compute_audio_dsp_summary(clicks, kSr);
+  assert(c.tempo_conf >= 0.35f);
+  assert(std::fabs(c.tempo_bpm - 120.0f) <= 6.0f);
+  assert(std::fabs(c.onsets_per_sec - 2.0f) <= 0.3f);
+  const std::string c_line = format_dsp_summary(c);
+  assert(c_line.find("Acoustic: ~") == 0u);
+  assert(c_line.find("BPM") != std::string::npos);
+
+  // 2. Rising vs fading amplitude envelope.
+  std::vector<float> rising(kSr * 3u, 0.0f);
+  std::vector<float> fading(kSr * 3u, 0.0f);
+  for (size_t i = 0u; i < rising.size(); ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(rising.size());
+    const float s = std::sin(kTwoPi * 440.0f * static_cast<float>(i) / static_cast<float>(kSr));
+    rising[i] = (0.05f + 0.45f * t) * s;
+    fading[i] = (0.50f - 0.45f * t) * s;
+  }
+  assert(compute_audio_dsp_summary(rising, kSr).dynamics_label == "rising");
+  assert(compute_audio_dsp_summary(fading, kSr).dynamics_label == "fading");
+
+  // 3. Bursty envelope (alternating loud/quiet quarters).
+  std::vector<float> bursty(kSr * 4u, 0.0f);
+  for (size_t i = 0u; i < bursty.size(); ++i) {
+    const size_t q = (i * 4u) / bursty.size();
+    const float amp = (q == 1u || q == 3u) ? 0.5f : 0.02f;
+    bursty[i] = amp * std::sin(kTwoPi * 500.0f * static_cast<float>(i) / static_cast<float>(kSr));
+  }
+  assert(compute_audio_dsp_summary(bursty, kSr).dynamics_label == "bursty");
+
+  // 4. Low-freq (400 Hz => dark) vs high-freq (4500 Hz => bright).
+  std::vector<float> low(kSr * 2u, 0.0f);
+  std::vector<float> high(kSr * 2u, 0.0f);
+  for (size_t i = 0u; i < low.size(); ++i) {
+    const float tf = static_cast<float>(i) / static_cast<float>(kSr);
+    low[i] = 0.25f * std::sin(kTwoPi * 400.0f * tf);
+    high[i] = 0.25f * std::sin(kTwoPi * 4500.0f * tf);
+  }
+  const AudioDspSummary dl = compute_audio_dsp_summary(low, kSr);
+  const AudioDspSummary dh = compute_audio_dsp_summary(high, kSr);
+  assert(dl.brightness_label == "dark" && dl.centroid_hz < 1200.0f);
+  assert(dh.brightness_label == "bright" && dh.centroid_hz > 2800.0f);
+  assert(dl.dynamics_label == "steady" && dh.dynamics_label == "steady");
+
+  // 5. Silence & flat white noise => no bogus BPM emitted.
+  const std::vector<float> silence(kSr * 4u, 0.0f);
+  const AudioDspSummary ds = compute_audio_dsp_summary(silence, kSr);
+  assert(ds.tempo_conf < 0.35f && ds.tempo_bpm == 0.0f);
+  assert(format_dsp_summary(ds).empty());
+
+  std::vector<float> noise(kSr * 4u, 0.0f);
+  std::mt19937 nrng(7u);
+  std::normal_distribution<float> nd(0.0f, 0.15f);
+  for (float& x : noise) x = nd(nrng);
+  const AudioDspSummary dn = compute_audio_dsp_summary(noise, kSr);
+  assert(dn.tempo_conf < 0.35f);
+  assert(format_dsp_summary(dn).find("BPM") == std::string::npos);
+
+  // 6. Sub-2.5s rhythmic clip suppresses BPM even if periodic.
+  const std::vector<float> short_clicks(clicks.begin(), clicks.begin() + kSr * 2u);
+  const AudioDspSummary dsc = compute_audio_dsp_summary(short_clicks, kSr);
+  assert(format_dsp_summary(dsc).find("BPM") == std::string::npos);
+
+  std::printf("[PASS] test_audio_dsp_summary\n");
+}
+
 }  // namespace
 
 void test_speech_only_suppression_gate() {
@@ -417,8 +561,12 @@ int main(int argc, char** argv) {
   if (argc == 4 && std::string(argv[1]) == "--tag-wav") {
     return run_tag_wav(argv[2], argv[3]);
   }
+  if (argc == 3 && std::string(argv[1]) == "--dsp-wav") {
+    return run_dsp_wav(argv[2]);
+  }
   test_synthetic_ast_and_formatting();
   test_speech_only_suppression_gate();
+  test_audio_dsp_summary();
   std::printf("ALL ast_audio_tagger_test PASSED\n");
   return 0;
 }

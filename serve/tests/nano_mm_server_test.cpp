@@ -2614,7 +2614,8 @@ void test_wave1a_cyclic_perms_and_sandwich_ask() {
 }
 
 void write_synthetic_ast_sidecar_dir(const std::filesystem::path& dir,
-                                     const std::string& label0) {
+                                     const std::string& label0,
+                                     const std::string& label1 = "Music") {
   std::filesystem::create_directories(dir);
   constexpr int32_t H = 16, FFN = 32, P = 8, FS = 4, TS = 4, ML = 32, MB = 16, C = 2;
   const int32_t S = ((MB - P) / FS + 1) * ((ML - P) / TS + 1) + 2;
@@ -2679,7 +2680,7 @@ void write_synthetic_ast_sidecar_dir(const std::filesystem::path& dir,
   cfg << "{\"hidden_size\":16,\"num_hidden_layers\":1,\"num_attention_heads\":4,"
          "\"intermediate_size\":32,\"layer_norm_eps\":1e-12,\"patch_size\":8,"
          "\"frequency_stride\":4,\"time_stride\":4,\"max_length\":32,\"num_mel_bins\":16,"
-         "\"id2label\":{\"0\":" << json_quote(label0) << ",\"1\":\"Music\"}}";
+         "\"id2label\":{\"0\":" << json_quote(label0) << ",\"1\":" << json_quote(label1) << "}}";
   std::ofstream pre(dir / "preprocessor_config.json");
   pre << "{\"do_normalize\":true,\"max_length\":32,\"mean\":-4.2677393,"
          "\"num_mel_bins\":16,\"sampling_rate\":16000,\"std\":4.5689974}";
@@ -2715,6 +2716,8 @@ void test_wave2a_audio_event_sidecar() {
     const std::string h = srv.health_json();
     assert(h.find("\"audio_event_sidecar\":\"off\"") != std::string::npos);
     assert(h.find("\"audio_event_ready\":false") != std::string::npos);
+    assert(h.find("\"audio_event_window_s\":5") != std::string::npos);
+    assert(h.find("\"audio_event_dsp\":\"off\"") != std::string::npos);
 
     HttpRequest r_bad;
     r_bad.method = "POST";
@@ -2731,12 +2734,21 @@ void test_wave2a_audio_event_sidecar() {
     assert(srv.handle_decide_request(std::move(r_unready)).http_status == 400);
   }
 
-  // 2. Fail-closed init when sidecar is on without model path.
+  // 2. Fail-closed init when sidecar is on without model path or window_s out of bounds.
   {
     NanoMmServerConfig cfg;
     cfg.model_path = model_dir.string();
     cfg.device = RequestedDevice::Cpu;
     cfg.audio_event_sidecar = true;
+    NanoMmServer srv(cfg);
+    std::string err;
+    assert(!srv.init(err));
+  }
+  {
+    NanoMmServerConfig cfg;
+    cfg.model_path = model_dir.string();
+    cfg.device = RequestedDevice::Cpu;
+    cfg.audio_event_window_s = 0.5f;
     NanoMmServer srv(cfg);
     std::string err;
     assert(!srv.init(err));
@@ -2811,6 +2823,67 @@ void test_wave2a_audio_event_sidecar() {
     assert(parse_json(rc_off.body, jc_off, err) && parse_json(rc_on.body, jc_on, err));
     assert(jc_on.get("usage")->get_i64("prompt_tokens").value_or(0) >
            jc_off.get("usage")->get_i64("prompt_tokens").value_or(0));
+  }
+
+  // 4. Wave 2A-3: 2.5s window + DSP enabled adds extra tokens vs AST-only,
+  //    while pure-speech clips suppress both AST tags and Acoustic DSP line.
+  {
+    auto eval_tokens = [&](const std::string& sidecar_dir, bool ev_dsp, float win_s) {
+      NanoMmServerConfig cfg;
+      cfg.model_path = model_dir.string();
+      cfg.device = RequestedDevice::Cpu;
+      cfg.max_slots = 1;
+      cfg.max_ctx = 512;
+      cfg.audio_event_sidecar = true;
+      cfg.audio_event_model_path = sidecar_dir;
+      cfg.audio_event_window_s = win_s;
+      cfg.audio_event_dsp = ev_dsp;
+      NanoMmServer srv(cfg);
+      std::string err;
+      assert(srv.init(err));
+      const std::string h = srv.health_json();
+      assert(h.find(ev_dsp ? "\"audio_event_dsp\":\"on\"" : "\"audio_event_dsp\":\"off\"") !=
+             std::string::npos);
+      if (win_s == 2.5f) {
+        assert(h.find("\"audio_event_window_s\":2.5") != std::string::npos);
+      }
+      HttpRequest rq;
+      rq.method = "POST";
+      rq.target = "/v1/decide";
+      rq.body = audio_req;
+      const auto r = srv.handle_decide_request(std::move(rq));
+      assert(r.http_status == 200);
+      JsonValue j;
+      assert(parse_json(r.body, j, err));
+      return j.get("usage")->get_i64("input_tokens").value_or(0);
+    };
+
+    const int64_t tok_ast_only = eval_tokens(ast_dir.string(), false, 2.5f);
+    const int64_t tok_ast_dsp = eval_tokens(ast_dir.string(), true, 2.5f);
+    assert(tok_ast_dsp > tok_ast_only);
+
+    const auto ast_speech_dir = tmp_dir / "ast_pure_speech";
+    write_synthetic_ast_sidecar_dir(ast_speech_dir, "Speech", "Narration, monologue");
+    NanoMmServerConfig off_cfg;
+    off_cfg.model_path = model_dir.string();
+    off_cfg.device = RequestedDevice::Cpu;
+    off_cfg.max_slots = 1;
+    off_cfg.max_ctx = 512;
+    NanoMmServer off_srv(off_cfg);
+    std::string err;
+    assert(off_srv.init(err));
+    HttpRequest rq_off;
+    rq_off.method = "POST";
+    rq_off.target = "/v1/decide";
+    rq_off.body = audio_req;
+    const auto r_off = off_srv.handle_decide_request(std::move(rq_off));
+    assert(r_off.http_status == 200);
+    JsonValue j_off;
+    assert(parse_json(r_off.body, j_off, err));
+    const int64_t tok_off = j_off.get("usage")->get_i64("input_tokens").value_or(0);
+
+    const int64_t tok_speech_suppressed = eval_tokens(ast_speech_dir.string(), true, 2.5f);
+    assert(tok_speech_suppressed == tok_off);
   }
 
   std::filesystem::remove_all(tmp_dir);
