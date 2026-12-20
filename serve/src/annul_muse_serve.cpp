@@ -2448,12 +2448,13 @@ bool is_oom_error(std::string_view err) {
 
 [[nodiscard]] int32_t batched_solospec_slot_width(
     int32_t B,
+    int32_t total_demand,
     int32_t max_solospec_batch,
     int32_t cfg_block,
     int32_t max_batch,
     int32_t max_logit_rows) noexcept {
   const int32_t cap_b = std::min<int32_t>(8, max_solospec_batch);
-  if (B < 2 || B > cap_b || max_batch < B || max_logit_rows < B) return 0;
+  if (B < 2 || B > cap_b || total_demand > cap_b || max_batch < B || max_logit_rows < B) return 0;
   const int32_t k_budget = std::min<int32_t>(
       {kps::keel::MuseGlimmerEngine::kMaxGraphTokens / B, max_batch / B, max_logit_rows / B});
   const int32_t w = (cfg_block > 0) ? std::min(cfg_block, k_budget) : k_budget;
@@ -3245,8 +3246,16 @@ struct DecodeConcurrencyGovernor {
   }
 
   // Returns true if dynamic_cap changed.
-  bool record_step(int32_t b, int32_t tokens_per_slot, double step_ms, int32_t total_demand) noexcept {
-    if (b < 1 || tokens_per_slot <= 0 || !std::isfinite(step_ms) || step_ms <= 0.0) return false;
+  bool record_step(
+      int32_t b,
+      double tokens_per_slot,
+      double step_ms,
+      int32_t total_demand,
+      bool is_speculative = false) noexcept {
+    if (b < 1 || !std::isfinite(tokens_per_slot) || tokens_per_slot <= 0.0 ||
+        !std::isfinite(step_ms) || step_ms <= 0.0) {
+      return false;
+    }
     if (b != cur_b) {
       cur_b = b;
       steps_at_b = 0;
@@ -3255,7 +3264,7 @@ struct DecodeConcurrencyGovernor {
     ++steps_at_b;
     if (use_graphs && steps_at_b == 1) return false;
 
-    const double ms_per_tok = step_ms / static_cast<double>(tokens_per_slot);
+    const double ms_per_tok = step_ms / tokens_per_slot;
     ewma_ms = (ewma_ms <= 0.0) ? ms_per_tok : (0.75 * ewma_ms + 0.25 * ms_per_tok);
     last_slot_tps = 1000.0 / std::max(1e-6, ewma_ms);
     if (probe_cooldown > 0) --probe_cooldown;
@@ -3267,7 +3276,7 @@ struct DecodeConcurrencyGovernor {
     }
 
     bool changed = false;
-    if (b >= 2 && steps_at_b >= 3 && last_slot_tps < min_slot_tps) {
+    if (!is_speculative && b >= 2 && steps_at_b >= 3 && last_slot_tps < min_slot_tps) {
       const bool flat_slope =
           (last_shrink_from_b > 0 && b < last_shrink_from_b &&
            last_slot_tps < last_shrink_from_tps * 1.05);
@@ -3855,8 +3864,13 @@ class MuseScheduler {
         });
   }
 
-  void record_decode_step_tps(int32_t b, int32_t tokens_per_slot, double step_ms, int32_t total_demand) {
-    const bool changed = gov_.record_step(b, tokens_per_slot, step_ms, total_demand);
+  void record_decode_step_tps(
+      int32_t b,
+      double tokens_per_slot,
+      double step_ms,
+      int32_t total_demand,
+      bool is_speculative = false) {
+    const bool changed = gov_.record_step(b, tokens_per_slot, step_ms, total_demand, is_speculative);
     if (gov_.last_slot_tps > 0.0) {
       last_slot_tps_.store(gov_.last_slot_tps, std::memory_order_relaxed);
     }
@@ -4017,7 +4031,8 @@ class MuseScheduler {
       apply_eff_cap_fair(active_sids, static_cast<size_t>(std::max<int32_t>(1, eff_cap)), overflow_rr_cursor_);
 
       int32_t step_b = 0;
-      int32_t step_toks_per_slot = 0;
+      double step_toks_per_slot = 0.0;
+      bool step_is_speculative = false;
       std::string gerr;
       if (active_sids.size() == 1u) {
         const int32_t sid = active_sids[0];
@@ -4358,7 +4373,7 @@ class MuseScheduler {
         (void)cancel_slot_job_if_requested(sid);
         if (!job_ptr->failed && !job_ptr->is_cancelled()) {
           step_b = 1;
-          step_toks_per_slot = std::max(1, job_ptr->n_gen - prev_gen);
+          step_toks_per_slot = static_cast<double>(std::max(1, job_ptr->n_gen - prev_gen));
         }
       } else {
         const size_t B = active_sids.size();
@@ -4371,7 +4386,7 @@ class MuseScheduler {
         const int32_t k_slot = (!engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
                                 (engine_.has_solospec() || opts_.ink_prompt_reuse))
             ? batched_solospec_slot_width(
-                  static_cast<int32_t>(B), opts_.solospec_max_batch, cfg_ss_block,
+                  static_cast<int32_t>(B), total_demand, opts_.solospec_max_batch, cfg_ss_block,
                   opts_.max_batch, engine_.max_logit_rows())
             : 0;
         if (k_slot >= 2) {
@@ -4568,7 +4583,9 @@ class MuseScheduler {
                     (void)cancel_slot_job_if_requested(sid);
                   }
                   step_b = static_cast<int32_t>(B);
-                  step_toks_per_slot = std::max(1, total_toks_acc / static_cast<int32_t>(B));
+                  step_toks_per_slot = std::max(
+                      1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
+                  step_is_speculative = true;
                 }
                 handled_batch = true;
               }
@@ -4644,7 +4661,8 @@ class MuseScheduler {
             (void)accept_generated_token(sid, next_toks[b]);
           }
           step_b = static_cast<int32_t>(B);
-          step_toks_per_slot = 1;
+          step_toks_per_slot = 1.0;
+          step_is_speculative = false;
         }
         }
       }
@@ -4655,11 +4673,11 @@ class MuseScheduler {
         qd = pending_.size();
       }
       maybe_refresh_snapshots(qd, /*force=*/false);
-      if (step_b >= 1 && step_toks_per_slot > 0) {
+      if (step_b >= 1 && step_toks_per_slot > 0.0) {
         const double iter_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_iter0).count();
         const double step_ms = std::max(0.001, iter_ms - admit_ms);
-        record_decode_step_tps(step_b, step_toks_per_slot, step_ms, total_demand);
+        record_decode_step_tps(step_b, step_toks_per_slot, step_ms, total_demand, step_is_speculative);
       }
     }
 
@@ -5877,16 +5895,20 @@ int run_self_test() {
     }
   }
 
-  // Verify adaptive tile-aligned width ladder for batched SoloSpec B=2..8.
+  // Verify adaptive tile-aligned width ladder for batched SoloSpec B=2..8,
+  // including crowd bypass when total_demand > min(8, solospec_max_batch).
   {
-    if (batched_solospec_slot_width(1, 8, 16, 512, 64) != 0 ||
-        batched_solospec_slot_width(2, 8, 16, 512, 64) != 16 ||
-        batched_solospec_slot_width(2, 8, 8, 512, 64) != 8 ||
-        batched_solospec_slot_width(3, 8, 16, 512, 64) != 10 ||
-        batched_solospec_slot_width(4, 8, 16, 512, 64) != 8 ||
-        batched_solospec_slot_width(8, 8, 16, 512, 64) != 4 ||
-        batched_solospec_slot_width(9, 8, 16, 512, 64) != 0 ||
-        batched_solospec_slot_width(4, 1, 16, 512, 64) != 0) {
+    if (batched_solospec_slot_width(1, 1, 8, 16, 512, 64) != 0 ||
+        batched_solospec_slot_width(2, 2, 8, 16, 512, 64) != 16 ||
+        batched_solospec_slot_width(2, 2, 8, 8, 512, 64) != 8 ||
+        batched_solospec_slot_width(3, 3, 8, 16, 512, 64) != 10 ||
+        batched_solospec_slot_width(4, 4, 8, 16, 512, 64) != 8 ||
+        batched_solospec_slot_width(8, 8, 8, 16, 512, 64) != 4 ||
+        batched_solospec_slot_width(9, 9, 8, 16, 512, 64) != 0 ||
+        batched_solospec_slot_width(4, 4, 1, 16, 512, 64) != 0 ||
+        batched_solospec_slot_width(8, 32, 8, 16, 512, 64) != 0 ||
+        batched_solospec_slot_width(8, 32, 32, 16, 512, 64) != 0 ||
+        batched_solospec_slot_width(4, 5, 4, 16, 512, 64) != 0) {
       std::cerr << "[annul_muse] self-test failed: batched_solospec_slot_width ladder\n";
       return 1;
     }
@@ -6115,8 +6137,25 @@ int run_self_test() {
       return 1;
     }
 
-    // Genuine compute/KV saturation: shrinking lifts slot_tps >=5%, converges to 16.
+    // Fractional speculative tokens_per_slot (7 / 4 = 1.75) must not truncate to 1.0
+    // or collapse eff_max from 32; slow speculative steps also must not shrink eff_max.
     DecodeConcurrencyGovernor gov;
+    gov.init(/*max_slots=*/32, /*max_active=*/32, /*min_active=*/8, /*min_slot_tps=*/8.5, /*use_graphs=*/false);
+    for (int i = 0; i < 6; ++i) gov.record_step(4, 7.0 / 4.0, 175.0, 4, /*is_speculative=*/false);
+    if (std::fabs(gov.last_slot_tps - 10.0) > 1e-6 || gov.effective_cap() != 32) {
+      std::cerr << "[annul_muse] self-test failed: fractional tokens_per_slot expected 10.0/cap=32 got "
+                << gov.last_slot_tps << "/cap=" << gov.effective_cap() << "\n";
+      return 1;
+    }
+    gov.init(/*max_slots=*/32, /*max_active=*/32, /*min_active=*/8, /*min_slot_tps=*/8.5, /*use_graphs=*/false);
+    for (int i = 0; i < 6; ++i) gov.record_step(4, 1.2, 200.0, 4, /*is_speculative=*/true);
+    if (gov.effective_cap() != 32) {
+      std::cerr << "[annul_muse] self-test failed: speculative B=4 collapsed eff_max to "
+                << gov.effective_cap() << "\n";
+      return 1;
+    }
+
+    // Genuine compute/KV saturation: shrinking lifts slot_tps >=5%, converges to 16.
     gov.init(/*max_slots=*/32, /*max_active=*/32, /*min_active=*/1, /*min_slot_tps=*/8.5, /*use_graphs=*/false);
     for (int i = 0; i < 3; ++i) gov.record_step(32, 1, 1000.0 / 6.0, 40);
     if (gov.effective_cap() != 22) {
