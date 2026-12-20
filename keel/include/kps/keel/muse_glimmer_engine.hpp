@@ -6163,7 +6163,7 @@ class MuseGlimmerEngine {
         if (use_iu4) {
           return emit(k_.had128s4_wmma128x128_iu4,
                       static_cast<uint32_t>((N_dim + 127) / 128),
-                      static_cast<uint32_t>((M + 127) / 128), 1, 256, 1, 1, push_m_args);
+                      static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
         }
         if (M == 1) {
           return emit(k_.had128s4_gemv_m1_q8,
