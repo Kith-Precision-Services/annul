@@ -489,6 +489,11 @@ bool MetalModule::append_source(
       constexpr MTLLanguageVersion kMsl41 = static_cast<MTLLanguageVersion>((4u << 16u) + 1u);
       MTLCompileOptions* opts41 = make_msl_compile_options(kMsl41);
       lib = [device newLibraryWithSource:ns_src options:opts41 error:&ns_err];
+      if (lib == nil) {
+        std::fprintf(stderr,
+                     "Catalyst-Metal: MSL 4.1 compile failed (%s); falling back to MSL 3.1: %s\n",
+                     label.c_str(), ns_error_to_string(ns_err).c_str());
+      }
     }
     if (lib == nil) {
       MTLCompileOptions* opts = make_msl_compile_options(MTLLanguageVersion3_1);
