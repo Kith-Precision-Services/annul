@@ -3559,6 +3559,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* had128s4_wmma_1sg_n16_m8 = nullptr;
     const GpuKernelInfo* had128s4_wmma_1sg_n16_m16 = nullptr;
     const GpuKernelInfo* had128s4_wmma32x64_bk128 = nullptr;
+    const GpuKernelInfo* had128s4_wmma32_wide = nullptr;
     const GpuKernelInfo* had128s4_splitk_reduce = nullptr;
 
     // Optional House Tail Hidden-Fusion SoloSpec kernels (resolved softly for old modules).
@@ -3748,6 +3749,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_m1", k_.mlp_down_sparse_m1);
     (void)try_find_sub("k_muse_mlp_down_sparse_reduce", k_.mlp_down_sparse_reduce);
     (void)try_find_sub("k_muse_had128s4_splitk_reduce", k_.had128s4_splitk_reduce);
+    (void)try_find_sub("k_muse_had128s4_wmma32_wide", k_.had128s4_wmma32_wide);
 #endif
     err.clear();
     return find_sub("k_muse_centered_rmsnorm_q8", k_.centered_rmsnorm_q8) &&
@@ -4418,14 +4420,105 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  // In-place host repack of AMUSE001 v2 Had128S4H75 weights into CUDA Q(k)
+  // nibble-interleaved MMA-B lane order (`[N/8][K/128][lane]` uint4, pre-XOR'd
+  // with 0x88888888u, scales `[N/8][K/128][gid]` uint16_t). Zero extra VRAM,
+  // zero disk format change, ~80 KiB scratch per worker thread.
+  static bool repack_had128s4_inter_inplace_host(
+      uint8_t* item_base,
+      size_t sc_off,
+      int32_t rows,
+      int32_t cols,
+      int32_t sc_stride,
+      unsigned n_threads,
+      std::string& err) {
+    if (rows <= 0 || cols <= 0 || (rows & 7) != 0 || (cols & 127) != 0) {
+      err = "Had128S4 CUDA repack requires rows % 8 == 0 and cols % 128 == 0";
+      return false;
+    }
+    const size_t n_blk = static_cast<size_t>(rows) / 8u;
+    const size_t n_grp = static_cast<size_t>(cols) / 128u;
+    const size_t row_bytes = static_cast<size_t>(cols) / 2u;
+    const size_t sc_s = static_cast<size_t>(sc_stride);
+    if (sc_s < n_grp) {
+      err = "Had128S4 CUDA repack: sc_stride < K/128";
+      return false;
+    }
+    uint8_t* w_base = item_base;
+    uint16_t* s_base = reinterpret_cast<uint16_t*>(item_base + sc_off);
+
+    auto repack_w_range = [&](size_t nb_beg, size_t nb_end) {
+      std::vector<uint8_t> tmp_w(8u * row_bytes);
+      for (size_t nb = nb_beg; nb < nb_end; ++nb) {
+        uint8_t* blk_ptr = w_base + nb * 8u * row_bytes;
+        std::memcpy(tmp_w.data(), blk_ptr, 8u * row_bytes);
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(blk_ptr);
+        for (size_t g = 0; g < n_grp; ++g) {
+          for (size_t gid = 0; gid < 8u; ++gid) {
+            const uint8_t* rptr = tmp_w.data() + gid * row_bytes + g * 64u;
+            for (size_t tid4 = 0; tid4 < 4u; ++tid4) {
+              uint32_t* out4 = dst_u32 + (g * 32u + (gid << 2) + tid4) * 4u;
+              for (size_t sb = 0; sb < 4u; ++sb) {
+                const uint8_t* lo_b = rptr + sb * 16u + tid4 * 2u;
+                const uint8_t* hi_b = lo_b + 8u;
+                const uint32_t lo_w =
+                    (static_cast<uint32_t>(lo_b[0]) | (static_cast<uint32_t>(lo_b[1]) << 8u)) ^ 0x8888u;
+                const uint32_t hi_w =
+                    (static_cast<uint32_t>(hi_b[0]) | (static_cast<uint32_t>(hi_b[1]) << 8u)) ^ 0x8888u;
+                out4[sb] =
+                    ((lo_w & 0x000Fu)        | ((hi_w & 0x000Fu) << 4u))  |
+                    (((lo_w & 0x00F0u) << 4u) | ((hi_w & 0x00F0u) << 8u))  |
+                    (((lo_w & 0x0F00u) << 8u) | ((hi_w & 0x0F00u) << 12u)) |
+                    (((lo_w & 0xF000u) << 12u) | ((hi_w & 0xF000u) << 16u));
+              }
+            }
+          }
+        }
+      }
+    };
+
+    if (n_blk >= 32u && n_threads > 1u) {
+      std::vector<std::thread> workers;
+      workers.reserve(n_threads);
+      const size_t chunk = (n_blk + n_threads - 1u) / n_threads;
+      for (unsigned t = 0; t < n_threads; ++t) {
+        const size_t b0 = t * chunk;
+        const size_t b1 = std::min(n_blk, b0 + chunk);
+        if (b0 < b1) workers.emplace_back(repack_w_range, b0, b1);
+      }
+      for (auto& th : workers) th.join();
+    } else {
+      repack_w_range(0, n_blk);
+    }
+
+    std::vector<uint16_t> tmp_s(static_cast<size_t>(rows) * n_grp);
+    for (size_t nb = 0; nb < n_blk; ++nb) {
+      for (size_t g = 0; g < n_grp; ++g) {
+        uint16_t* dst = tmp_s.data() + (nb * n_grp + g) * 8u;
+        for (size_t gid = 0; gid < 8u; ++gid) {
+          dst[gid] = s_base[(nb * 8u + gid) * sc_s + g];
+        }
+      }
+    }
+    std::memcpy(s_base, tmp_s.data(), tmp_s.size() * sizeof(uint16_t));
+    return true;
+  }
+
   bool read_amuse_slabs_into_gpu(
       std::ifstream& ifs,
       const std::vector<uint64_t>& slab_sizes,
       std::vector<uint64_t>& out_slab_vas,
       std::string& err,
-      const AmuseItemMeta* lm_head_meta = nullptr) {
+      const AmuseItemMeta* lm_head_meta = nullptr,
+      const std::vector<AmuseItemMeta>* item_metas = nullptr) {
     out_slab_vas.clear();
     out_slab_vas.reserve(slab_sizes.size());
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    const unsigned n_threads =
+        std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+#else
+    (void)item_metas;
+#endif
     for (size_t sidx = 0; sidx < slab_sizes.size(); ++sidx) {
       const uint64_t alloc_sz = slab_sizes[sidx];
       GpuBuf slab{};
@@ -4434,6 +4527,19 @@ class MuseGlimmerEngine {
       std::vector<uint8_t> host_slab(static_cast<size_t>(alloc_sz));
       ifs.read(reinterpret_cast<char*>(host_slab.data()), static_cast<std::streamsize>(alloc_sz));
       if (!ifs) { gpu_free(slab); err = "amuse: truncated slab data"; return false; }
+      if (item_metas != nullptr) {
+        for (const auto& m : *item_metas) {
+          if (m.slab_idx == static_cast<uint32_t>(sidx) &&
+              m.kind == static_cast<uint32_t>(PackKind::MatrixHad128S4H75)) {
+            if (!repack_had128s4_inter_inplace_host(
+                    host_slab.data() + m.slab_off, static_cast<size_t>(m.sc_off),
+                    m.rows, m.cols, m.sc_stride, n_threads, err)) {
+              gpu_free(slab);
+              return false;
+            }
+          }
+        }
+      }
       if (!gpu_h2d(slab, 0, host_slab.data(), static_cast<size_t>(alloc_sz), err)) {
         gpu_free(slab);
         return false;
@@ -4545,7 +4651,7 @@ class MuseGlimmerEngine {
     if (!ifs) { err = "muse_target.amuse truncated metadata"; return false; }
 
     std::vector<uint64_t> slab_vas;
-    if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err, &metas[2])) return false;
+    if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err, &metas[2], &metas)) return false;
 
     size_t k = 0;
     bind_amuse_mat(metas[k++], slab_vas, dev_embed_);
@@ -4874,7 +4980,7 @@ class MuseGlimmerEngine {
     if (!ifs) { err = "muse_dflash2.amuse truncated metadata"; return false; }
 
     std::vector<uint64_t> slab_vas;
-    if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err, &metas[2])) return false;
+    if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err, &metas[2], &metas)) return false;
 
     size_t k = 0;
     bind_amuse_mat(metas[k++], slab_vas, df_fc_);
@@ -4956,6 +5062,20 @@ class MuseGlimmerEngine {
 
       for (size_t li = 0; li < end - idx; ++li) {
         pack_item_to_buffer(items[idx + li], slab_cpu_base + offs[li], n_threads);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        if (items[idx + li].kind == PackKind::MatrixHad128S4H75) {
+          if (!repack_had128s4_inter_inplace_host(
+                  slab_cpu_base + offs[li],
+                  items[idx + li].sc_off,
+                  static_cast<int32_t>(items[idx + li].total_rows),
+                  static_cast<int32_t>(items[idx + li].cols),
+                  static_cast<int32_t>(items[idx + li].sc_stride),
+                  n_threads, err)) {
+            gpu_free(slab);
+            return false;
+          }
+        }
+#endif
         if (items[idx + li].dst_va == &dev_lm_head_.va &&
             items[idx + li].kind == PackKind::MatrixQ8) {
           if (!init_lm_head_shortlist_from_q8_host(
@@ -7326,8 +7446,13 @@ class MuseGlimmerEngine {
                       static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
         }
         if (M == 1) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          const uint32_t gemv_gx = static_cast<uint32_t>((N_dim + 7) / 8);
+#else
+          const uint32_t gemv_gx = static_cast<uint32_t>((N_dim + 3) / 4);
+#endif
           return emit(k_.had128s4_gemv_m1_q8,
-                      static_cast<uint32_t>((N_dim + 3) / 4), 1, 1, 128, 1, 1,
+                      gemv_gx, 1, 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                kp.push<int32_t>(mat.sc_stride, err) &&
@@ -7338,32 +7463,38 @@ class MuseGlimmerEngine {
                       });
         }
         if (M <= 32) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          if (M > 16 && k_.had128s4_wmma32_wide != nullptr && N_dim >= 20000 && add_res == 0) {
+            return emit(k_.had128s4_wmma32_wide,
+                        static_cast<uint32_t>((N_dim + 127) / 128), 1, 1, 128, 1, 1, push_m_args);
+          }
           const GpuKernelInfo* kern = (M <= 16) ? k_.had128s4_wmma16_int8 : k_.had128s4_wmma32_int8;
           const uint32_t gx = static_cast<uint32_t>((N_dim + 63) / 64);
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-          const uint32_t bx = 256u;
-          // Deterministic 2-stage Split-K=3 for narrow N (o_proj/mlp_down, N <= 6656)
+          const uint32_t bx = (M <= 16) ? 256u : 128u;
+          // Deterministic 2-stage Split-K for narrow N (o_proj/mlp_down, N <= 6656)
           // reusing dead sc_.mlp_gu_off (size M * 2*H * 4B >= 3 * M * N * 4B).
-          constexpr int32_t kSplits = 3;
+          const int32_t k_splits = (M > 16 && K_dim <= 4096) ? 2 : 3;
           const bool use_sk = (k_.had128s4_splitk_reduce != nullptr) &&
                               (splitk_buf_va != 0ull) &&
                               (add_res == 0) &&
                               (N_dim <= 6656) &&
                               ((K_dim >> 7) >= 24) &&
-                              (static_cast<size_t>(2 * H) >= static_cast<size_t>(kSplits) * static_cast<size_t>(N_dim));
+                              (static_cast<size_t>(2 * H) >= static_cast<size_t>(k_splits) * static_cast<size_t>(N_dim));
           if (use_sk) {
             const int32_t total = M * N_dim;
-            return emit(kern, gx, static_cast<uint32_t>(kSplits), 1, bx, 1, 1,
+            return emit(kern, gx, static_cast<uint32_t>(k_splits), 1, bx, 1, 1,
                         [&](GpuArgPacker& kp) { return push_m_args_to(kp, splitk_buf_va, 0); }) &&
                    emit(k_.had128s4_splitk_reduce,
                         static_cast<uint32_t>(((total + 3) / 4 + 255) / 256), 1, 1, 256, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(splitk_buf_va, err) && kp.push_ptr(y_va, err) &&
-                                 kp.push<int32_t>(total, err) && kp.push<int32_t>(kSplits, err);
+                                 kp.push<int32_t>(total, err) && kp.push<int32_t>(k_splits, err);
                         });
           }
           return emit(kern, gx, 1, 1, bx, 1, 1, push_m_args);
 #else
+          const GpuKernelInfo* kern = (M <= 16) ? k_.had128s4_wmma16_int8 : k_.had128s4_wmma32_int8;
+          const uint32_t gx = static_cast<uint32_t>((N_dim + 63) / 64);
           (void)splitk_buf_va;
           const uint32_t bx = (M <= 16) ? 128u : 256u;
           return emit(kern, gx, 1, 1, bx, 1, 1, push_m_args);
