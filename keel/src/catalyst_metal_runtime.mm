@@ -60,9 +60,21 @@ std::filesystem::path current_executable_dir() {
   return p.parent_path();
 }
 
-MTLCompileOptions* make_msl31_compile_options() {
+bool device_wants_msl41(id<MTLDevice> device) noexcept {
+  const char* env = std::getenv("ANNUL_METAL_MPP");
+  if (env != nullptr) {
+    if (env[0] == '0') return false;
+    if (env[0] == '1') return true;
+  }
+  // Apple10 (M5 family, MTLGPUFamilyApple10 = 1010) adds hardware Neural Accelerators
+  // exposed via Metal 4.1 MPP tensor_blockwise MXFP4 matmul2d. Older Apple GPUs
+  // (e.g., Apple9 / M3 Ultra) stay on MSL 3.1 unless explicitly opted in.
+  return [device supportsFamily:static_cast<MTLGPUFamily>(1010)];
+}
+
+MTLCompileOptions* make_msl_compile_options(MTLLanguageVersion lang_ver) {
   MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-  opts.languageVersion = MTLLanguageVersion3_1;
+  opts.languageVersion = lang_ver;
   const char* fm_env = std::getenv("ANNUL_METAL_FAST_MATH");
   const bool fast_math = !(fm_env != nullptr && fm_env[0] == '0');
 #if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
@@ -471,9 +483,18 @@ bool MetalModule::append_source(
       err = "Catalyst-Metal: shader source is not valid UTF-8 (" + label + ")";
       return false;
     }
-    MTLCompileOptions* opts = make_msl31_compile_options();
+    id<MTLLibrary> lib = nil;
     NSError* ns_err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:ns_src options:opts error:&ns_err];
+    if (device_wants_msl41(device)) {
+      constexpr MTLLanguageVersion kMsl41 = static_cast<MTLLanguageVersion>((4u << 16u) + 1u);
+      MTLCompileOptions* opts41 = make_msl_compile_options(kMsl41);
+      lib = [device newLibraryWithSource:ns_src options:opts41 error:&ns_err];
+    }
+    if (lib == nil) {
+      MTLCompileOptions* opts = make_msl_compile_options(MTLLanguageVersion3_1);
+      ns_err = nil;
+      lib = [device newLibraryWithSource:ns_src options:opts error:&ns_err];
+    }
     if (lib == nil) {
       err = "Catalyst-Metal: failed to compile MSL (" + label + "): " +
             ns_error_to_string(ns_err);

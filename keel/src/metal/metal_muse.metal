@@ -1575,6 +1575,70 @@ kernel void k_muse_mxfp4_wmma64(
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Metal 4.1 Native Hardware MXFP4 Neural Accelerator GEMM (Apple10 / M5+).
+// Zero nibble unpack, zero threadgroup staging, exact E2M1 + UE8M0 block-32.
+// Tensor layouts: A=[M,K] half, B=[N,K] packed E2M1 + UE8M0 scales[N,K/32], C=[M,N] float.
+// ---------------------------------------------------------------------------
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 410
+#include <metal_packed_numeric>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#if defined(__HAVE_TENSOR_MULTIPLANE__) && defined(__HAVE_METAL_FP4_E2M1_FORMAT_TYPE__)
+template <int kTileM, int kTileN, int kSgs>
+inline void muse_mxfp4_mpp_run(constant MuseMxfp4GemmArgs& a, uint3 tgid) {
+  using namespace mpp::tensor_ops;
+  using mxfp4_scales_t = tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>;
+  using mxfp4_dev_t = tensor<device metal_fp4_e2m1_format, dextents<int32_t, 2>, tensor_inline, mxfp4_scales_t>;
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      const_cast<device half*>(reinterpret_cast<device const half*>(a.x_f16)),
+      dextents<int32_t, 2>(a.K, a.M));
+  auto tB = mxfp4_dev_t(
+      const_cast<device uchar*>(a.w_qs),
+      dextents<int32_t, 2>(a.K, a.N),
+      mxfp4_scales_t(const_cast<device uchar*>(a.w_sc)));
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      a.y, dextents<int32_t, 2>(a.N, a.M));
+  auto mA = tA.slice(0, int32_t(tgid.y) * kTileM);
+  auto mB = tB.slice(0, int32_t(tgid.x) * kTileN);
+  auto mC = tC.slice(int32_t(tgid.x) * kTileN, int32_t(tgid.y) * kTileM);
+  if (a.add_res != 0) {
+    constexpr auto desc = matmul2d_descriptor(
+        kTileM, kTileN, static_cast<int>(dynamic_extent), false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<kSgs>> op;
+    op.run(mA, mB, mC);
+  } else {
+    constexpr auto desc = matmul2d_descriptor(
+        kTileM, kTileN, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<kSgs>> op;
+    op.run(mA, mB, mC);
+  }
+}
+
+// Grid: ((N + 63) / 64, (M + 15) / 16, 1), Block: 64 (2 simdgroups).
+kernel void k_muse_mxfp4_mpp_m16(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  muse_mxfp4_mpp_run<16, 64, 2>(a, tgid);
+}
+
+// Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: 64 (2 simdgroups).
+kernel void k_muse_mxfp4_mpp_m32(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  muse_mxfp4_mpp_run<32, 64, 2>(a, tgid);
+}
+
+// Grid: ((N + 63) / 64, (M + 63) / 64, 1), Block: 128 (4 simdgroups).
+kernel void k_muse_mxfp4_mpp64(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  muse_mxfp4_mpp_run<64, 64, 4>(a, tgid);
+}
+#endif
+#endif
+
+// ---------------------------------------------------------------------------
 // 6. QK Weightless RMSNorm (* qk_scale_factor on Q) + NeoX RoPE/NoPE + FP16 KV Write.
 // Supports SWA ring (swa_cap > 0), elastic paged full KV (full_page_toks > 0), and flat full KV.
 // Grid: (n_heads + n_kv, M, 1), Block: 64.
