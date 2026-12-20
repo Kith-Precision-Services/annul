@@ -15,11 +15,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -403,6 +406,121 @@ std::vector<uint8_t> serialize_safetensors(const std::vector<StTensor>& ts) {
   return blob;
 }
 
+struct TempDirGuard {
+  std::filesystem::path dir;
+  explicit TempDirGuard(const char* prefix) {
+    dir = std::filesystem::temp_directory_path() /
+          (std::string(prefix) + "_" + std::to_string(static_cast<long long>(::getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+};
+
+void write_text_file(const std::filesystem::path& p, const std::string& content) {
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  assert(out.good());
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  assert(out.good());
+}
+
+void write_bin_file(const std::filesystem::path& p, const std::vector<uint8_t>& bytes) {
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  assert(out.good());
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  assert(out.good());
+}
+
+void build_solospec_adapter_dir(const std::filesystem::path& dir, const MuseGlimmerArchConfig& arch) {
+  write_text_file(
+      dir / "adapter_config.json",
+      "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8.0,"
+      "\"target_modules\":[\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\",\"gate_proj\"]}");
+  write_text_file(
+      dir / "solospec_config.json",
+      "{\"block_size\":4,\"verify_nodes\":4,\"mask_token_id\":126,"
+      "\"carry_top_k\":4,\"draft_layer_ids\":[0,1]}");
+  const int32_t r = 4;
+  const int64_t D = arch.dim;
+  const int64_t qdim = arch.n_heads * arch.head_dim;
+  const int64_t kvdim = arch.n_kv_heads * arch.head_dim;
+  DetRng rng(123456789ull);
+  std::vector<StTensor> ts;
+  auto push_pair = [&](int32_t l, const char* mod, int64_t in_d, int64_t out_d) {
+    const std::string base = "base_model.model.model.language_model.layers." +
+                             std::to_string(l) + ".self_attn." + mod + ".";
+    ts.push_back(make_bf16_rand(base + "lora_A.weight", {r, in_d}, rng, 0.1f));
+    ts.push_back(make_bf16_rand(base + "lora_B.weight", {out_d, r}, rng, 0.08f));
+  };
+  for (int32_t l = 0; l < arch.n_layers; ++l) {
+    push_pair(l, "q_proj", D, qdim);
+    push_pair(l, "k_proj", D, kvdim);
+    push_pair(l, "v_proj", D, kvdim);
+    push_pair(l, "o_proj", qdim, D);
+    push_pair(l, "gate_proj", D, qdim);
+  }
+  write_bin_file(dir / "adapter_model.safetensors", serialize_safetensors(ts));
+}
+
+int32_t argmax_span(const float* p, int32_t n) {
+  int32_t best = 0;
+  float bv = p[0];
+  for (int32_t i = 1; i < n; ++i) {
+    if (p[i] > bv) {
+      bv = p[i];
+      best = i;
+    }
+  }
+  return best;
+}
+
+void assert_sparse_matches_dense(
+    const MuseGlimmerEngine::SparseLogitsBatch& sp,
+    const std::vector<float>& dense,
+    int32_t n_rows,
+    int32_t vocab_size,
+    int32_t min_count,
+    float tol,
+    bool check_argmax,
+    const std::vector<int32_t>* must_contain = nullptr) {
+  assert(sp.valid() && sp.n_rows == n_rows);
+  for (int32_t m = 0; m < n_rows; ++m) {
+    const auto rw = sp.row(m);
+    assert(rw.count >= min_count);
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(vocab_size);
+    int32_t sp_best_id = rw.ids[0];
+    float sp_best_v = rw.logits[0];
+    for (int32_t i = 0; i < rw.count; ++i) {
+      const int32_t id = rw.ids[i];
+      assert(id >= 0 && id < vocab_size);
+      assert(std::fabs(rw.logits[i] - dense[base + static_cast<size_t>(id)]) < tol);
+      if (rw.logits[i] > sp_best_v || (rw.logits[i] == sp_best_v && id < sp_best_id)) {
+        sp_best_v = rw.logits[i];
+        sp_best_id = id;
+      }
+    }
+    if (must_contain) {
+      for (int32_t fid : *must_contain) {
+        bool found = false;
+        for (int32_t i = 0; i < rw.count; ++i) {
+          if (rw.ids[i] == fid) {
+            found = true;
+            break;
+          }
+        }
+        assert(found);
+      }
+    }
+    if (check_argmax) {
+      const int32_t dense_best = argmax_span(dense.data() + base, vocab_size);
+      assert(sp_best_id == dense_best);
+    }
+  }
+}
+
 void test_metal_engine_integration(const char* metal_dir) {
   MuseGlimmerArchConfig arch{};
   arch.dim = 128;
@@ -590,7 +708,84 @@ void test_metal_engine_integration(const char* metal_dir) {
     assert(!used_sp && fb_sp.size() == 4u * static_cast<size_t>(arch.vocab_size));
   }
 
-  std::printf("[PASS] test_metal_engine_integration (Auto, ScopedExact, TreeVerify force_ids replay, margin fallback, Sparse top-K)\n");
+  // SoloSpec draft + tree verify + tree verify with carry sparse shortlist parity (incl. graph replay!).
+  {
+    TempDirGuard ss_dir("muse_sl_solospec");
+    build_solospec_adapter_dir(ss_dir.dir, arch);
+    assert(eng_full.load_solospec_adapter(ss_dir.dir, err));
+    assert(eng_sl.load_solospec_adapter(ss_dir.dir, err));
+    eng_full.reset_all_slots();
+    eng_sl.reset_all_slots();
+    assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
+    assert(eng_sl.prefill_slot(0, prompt, t_sl, &l_sl, err));
+
+    // SoloSpec draft sparse: cold graph record + hot replay vs dense.
+    solospec::SoloSpecCarryState carry{};
+    carry.block_size = 4;
+    carry.carry_top_k = 4;
+    carry.valid_len = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+      std::vector<float> d_full, d_fb, h_full, h_sp;
+      assert(eng_full.forward_solospec_draft(0, 17 + rep, 0, &carry, d_full, &h_full, err));
+      assert(eng_sl.forward_solospec_draft_sparse(0, 17 + rep, 0, &carry, sp, &d_fb, &h_sp, used_sp, err));
+      assert(used_sp && sp.valid() && sp.n_rows == 4);
+      assert(d_fb.empty());
+      assert_sparse_matches_dense(sp, d_full, 4, arch.vocab_size, 64, 2e-2f, true);
+      assert(h_sp.size() == h_full.size());
+      for (size_t i = 0; i < h_full.size(); ++i) assert(std::fabs(h_sp[i] - h_full[i]) < 2e-2f);
+    }
+
+    // Tree verify sparse: cold record + hot replay with new forced draft token ID.
+    for (int rep = 0; rep < 2; ++rep) {
+      plan.base_pos = eng_sl.slot_pos(0);
+      plan.n_nodes = 4;
+      plan.token_ids[0] = 9;
+      plan.token_ids[1] = 111;
+      plan.token_ids[2] = 222;
+      plan.token_ids[3] = (rep == 0) ? 511 : 333;
+      plan.parent_idx[0] = -1;
+      plan.parent_idx[1] = 0;
+      plan.parent_idx[2] = 0;
+      plan.parent_idx[3] = 1;
+      assert(plan.rebuild_metadata() && plan.validate());
+      const std::vector<int32_t> must_ids = {
+          plan.token_ids[0], plan.token_ids[1], plan.token_ids[2], plan.token_ids[3]};
+      std::vector<float> tv_fb;
+      assert(eng_full.forward_tree_verify(0, plan, tv_full, err));
+      assert(eng_sl.forward_tree_verify_sparse(0, plan, sp, &tv_fb, used_sp, err));
+      assert(used_sp && sp.valid() && sp.n_rows == 4);
+      assert(tv_fb.empty());
+      assert_sparse_matches_dense(sp, tv_full, 4, arch.vocab_size, 64, 2e-2f, true, &must_ids);
+    }
+
+    // Tree verify with carry sparse: verify rows [0..3] + carry rows [4..7] (M=8).
+    MuseGlimmerEngine::TreeVerifyCarrySpec vc{};
+    vc.n_nodes = 4;
+    vc.apply_lora = true;
+    for (int32_t c = 0; c < vc.n_nodes; ++c) {
+      vc.token_ids[static_cast<size_t>(c)] = (c == 0) ? -1 : 126;
+      vc.logical_pos[static_cast<size_t>(c)] = plan.base_pos + 1 + c;
+      vc.ancestry_mask[static_cast<size_t>(c)] = 1u | (((1u << (c + 1)) - 1u) << 4u);
+    }
+    std::vector<float> tvc_full, tvc_fb;
+    assert(eng_full.forward_tree_verify_with_carry(0, plan, vc, tvc_full, err));
+    assert(eng_sl.forward_tree_verify_with_carry_sparse(0, plan, vc, sp, &tvc_fb, used_sp, err));
+    assert(used_sp && sp.valid() && sp.n_rows == 8);
+    assert(tvc_fb.empty());
+    assert_sparse_matches_dense(sp, tvc_full, 8, arch.vocab_size, 64, 2e-2f, true);
+
+    // ScopedExactLmHead forces clean full fallback on both sparse SoloSpec APIs.
+    {
+      MuseGlimmerEngine::ScopedExactLmHead guard(eng_sl);
+      std::vector<float> d_fb, tvc_exact_fb;
+      assert(eng_sl.forward_solospec_draft_sparse(0, 19, 0, &carry, sp, &d_fb, nullptr, used_sp, err));
+      assert(!used_sp && d_fb.size() == 4u * static_cast<size_t>(arch.vocab_size));
+      assert(eng_sl.forward_tree_verify_with_carry_sparse(0, plan, vc, sp, &tvc_exact_fb, used_sp, err));
+      assert(!used_sp && tvc_exact_fb.size() == 8u * static_cast<size_t>(arch.vocab_size));
+    }
+  }
+
+  std::printf("[PASS] test_metal_engine_integration (Auto, ScopedExact, TreeVerify force_ids replay, margin fallback, Sparse top-K, SoloSpec draft/verify/carry sparse)\n");
 }
 
 void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, int32_t k1, int32_t k2) {

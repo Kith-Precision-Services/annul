@@ -1645,6 +1645,129 @@ class MuseGlimmerEngine {
       std::vector<float>& out_logits,
       std::vector<float>* out_hidden,
       std::string& err) {
+    return forward_solospec_draft_checked(
+        slot_id, pending_tok, committed_count, carry, &out_logits, nullptr, out_hidden, err);
+  }
+
+  // Sparse shortlist variant of forward_solospec_draft: skips full-vocab fill/argmax/D2H
+  // when the 2-bit lm_head shortlist is active, falling back to *out_fallback_logits otherwise.
+  bool forward_solospec_draft_sparse(
+      int32_t slot_id,
+      int32_t pending_tok,
+      int32_t committed_count,
+      const solospec::SoloSpecCarryState* carry,
+      SparseLogitsBatch& out_sparse,
+      std::vector<float>* out_fallback_logits,
+      std::vector<float>* out_hidden,
+      bool& out_used_sparse,
+      std::string& err) {
+    out_sparse.clear();
+    out_used_sparse = false;
+#if ANNUL_MUSE_HAS_GPU
+    if (can_emit_sparse_lm_head()) {
+      if (!forward_solospec_draft_checked(
+              slot_id, pending_tok, committed_count, carry, out_fallback_logits, &out_sparse, out_hidden, err)) {
+        return false;
+      }
+      out_used_sparse = out_sparse.valid();
+      return true;
+    }
+#endif
+    if (!out_fallback_logits) {
+      err = "MuseGlimmerEngine: sparse draft logits unavailable without fallback buffer";
+      return false;
+    }
+    return forward_solospec_draft_checked(
+        slot_id, pending_tok, committed_count, carry, out_fallback_logits, nullptr, out_hidden, err);
+  }
+
+  bool forward_tree_verify(
+      int32_t slot_id,
+      const solospec::VellumTreePlan& plan,
+      std::vector<float>& out_logits,
+      std::string& err) {
+    return forward_tree_verify_checked(slot_id, plan, nullptr, &out_logits, nullptr, err);
+  }
+
+  // Sparse shortlist variant of forward_tree_verify (for sampling/greedy without active tool constraints).
+  bool forward_tree_verify_sparse(
+      int32_t slot_id,
+      const solospec::VellumTreePlan& plan,
+      SparseLogitsBatch& out_sparse,
+      std::vector<float>* out_fallback_logits,
+      bool& out_used_sparse,
+      std::string& err) {
+    out_sparse.clear();
+    out_used_sparse = false;
+#if ANNUL_MUSE_HAS_GPU
+    if (can_emit_sparse_lm_head()) {
+      if (!forward_tree_verify_checked(slot_id, plan, nullptr, out_fallback_logits, &out_sparse, err)) {
+        return false;
+      }
+      out_used_sparse = out_sparse.valid();
+      return true;
+    }
+#endif
+    if (!out_fallback_logits) {
+      err = "MuseGlimmerEngine: sparse tree verify logits unavailable without fallback buffer";
+      return false;
+    }
+    return forward_tree_verify_checked(slot_id, plan, nullptr, out_fallback_logits, nullptr, err);
+  }
+
+  // Parallel target verify on rows [0 .. plan.n_nodes - 1] with trailing carried draft rows
+  // [plan.n_nodes .. plan.n_nodes + carry.n_nodes - 1] in a single forward pass.
+  // SoloSpec LoRA is masked strictly to rows >= plan.n_nodes (zero change to verify rows 0..V-1).
+  bool forward_tree_verify_with_carry(
+      int32_t slot_id,
+      const solospec::VellumTreePlan& plan,
+      const TreeVerifyCarrySpec& carry,
+      std::vector<float>& out_logits,
+      std::string& err) {
+    return forward_tree_verify_checked(slot_id, plan, &carry, &out_logits, nullptr, err);
+  }
+
+  // Sparse shortlist variant of forward_tree_verify_with_carry.
+  bool forward_tree_verify_with_carry_sparse(
+      int32_t slot_id,
+      const solospec::VellumTreePlan& plan,
+      const TreeVerifyCarrySpec& carry,
+      SparseLogitsBatch& out_sparse,
+      std::vector<float>* out_fallback_logits,
+      bool& out_used_sparse,
+      std::string& err) {
+    out_sparse.clear();
+    out_used_sparse = false;
+#if ANNUL_MUSE_HAS_GPU
+    if (can_emit_sparse_lm_head()) {
+      if (!forward_tree_verify_checked(slot_id, plan, &carry, out_fallback_logits, &out_sparse, err)) {
+        return false;
+      }
+      out_used_sparse = out_sparse.valid();
+      return true;
+    }
+#endif
+    if (!out_fallback_logits) {
+      err = "MuseGlimmerEngine: sparse tree verify carry logits unavailable without fallback buffer";
+      return false;
+    }
+    return forward_tree_verify_checked(slot_id, plan, &carry, out_fallback_logits, nullptr, err);
+  }
+
+  [[nodiscard]] bool can_emit_sparse_lm_head() const noexcept {
+    return sl_ready_ && force_exact_lm_head_depth_ == 0 &&
+           opts_.lm_head_shortlist_mode != MuseLmHeadShortlistMode::Off;
+  }
+
+  bool forward_solospec_draft_checked(
+      int32_t slot_id,
+      int32_t pending_tok,
+      int32_t committed_count,
+      const solospec::SoloSpecCarryState* carry,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
+      std::vector<float>* out_hidden,
+      std::string& err) {
     if (!model_loaded_ || !solospec_loaded_) {
       err = "MuseGlimmerEngine: model and SoloSpec adapter must be loaded";
       return false;
@@ -1668,13 +1791,15 @@ class MuseGlimmerEngine {
       return false;
     }
     return forward_solospec_draft_impl(
-        slot_id, pending_tok, committed_count, carry, out_logits, out_hidden, err);
+        slot_id, pending_tok, committed_count, carry, out_logits, out_sparse, out_hidden, err);
   }
 
-  bool forward_tree_verify(
+  bool forward_tree_verify_checked(
       int32_t slot_id,
       const solospec::VellumTreePlan& plan,
-      std::vector<float>& out_logits,
+      const TreeVerifyCarrySpec* carry,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
       std::string& err) {
     if (!model_loaded_) {
       err = "MuseGlimmerEngine: model not loaded";
@@ -1688,57 +1813,20 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: invalid VellumTreePlan";
       return false;
     }
-    if (plan.n_nodes > opts_.max_batch) {
-      err = "MuseGlimmerEngine: VellumTreePlan n_nodes exceeds max_batch";
-      return false;
-    }
-    const auto& s = slots_[static_cast<size_t>(slot_id)];
-    if (plan.base_pos != s.pos) {
-      err = "MuseGlimmerEngine: tree plan base_pos (" + std::to_string(plan.base_pos) +
-            ") does not match slot pos (" + std::to_string(s.pos) + ")";
-      return false;
-    }
-    if (plan.base_pos + plan.n_nodes > opts_.max_ctx) {
-      err = "MuseGlimmerEngine: tree plan exceeds max_ctx";
-      return false;
-    }
-    return forward_tree_verify_impl(slot_id, plan, nullptr, out_logits, err);
-  }
-
-  // Parallel target verify on rows [0 .. plan.n_nodes - 1] with trailing carried draft rows
-  // [plan.n_nodes .. plan.n_nodes + carry.n_nodes - 1] in a single forward pass.
-  // SoloSpec LoRA is masked strictly to rows >= plan.n_nodes (zero change to verify rows 0..V-1).
-  bool forward_tree_verify_with_carry(
-      int32_t slot_id,
-      const solospec::VellumTreePlan& plan,
-      const TreeVerifyCarrySpec& carry,
-      std::vector<float>& out_logits,
-      std::string& err) {
-    if (!model_loaded_) {
-      err = "MuseGlimmerEngine: model not loaded";
-      return false;
-    }
-    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
-      err = "MuseGlimmerEngine: invalid slot_id";
-      return false;
-    }
-    if (!plan.validate()) {
-      err = "MuseGlimmerEngine: invalid VellumTreePlan";
-      return false;
-    }
-    if (carry.n_nodes < 0 || carry.n_nodes > kMaxGraphTokens) {
+    const int32_t C = (carry != nullptr) ? carry->n_nodes : 0;
+    if (carry != nullptr && (C < 0 || C > kMaxGraphTokens)) {
       err = "MuseGlimmerEngine: invalid carry.n_nodes";
       return false;
     }
-    if (carry.n_nodes == 0) {
-      return forward_tree_verify(slot_id, plan, out_logits, err);
-    }
-    const int32_t M = plan.n_nodes + carry.n_nodes;
-    if (M > kMaxGraphTokens || M > opts_.max_batch) {
-      err = "MuseGlimmerEngine: verify + carry n_nodes exceeds kMaxGraphTokens/max_batch";
+    const TreeVerifyCarrySpec* eff_carry = (C > 0) ? carry : nullptr;
+    const int32_t M = plan.n_nodes + (eff_carry ? C : 0);
+    if ((eff_carry != nullptr && M > kMaxGraphTokens) || M > opts_.max_batch) {
+      err = eff_carry
+          ? "MuseGlimmerEngine: verify + carry n_nodes exceeds kMaxGraphTokens/max_batch"
+          : "MuseGlimmerEngine: VellumTreePlan n_nodes exceeds max_batch";
       return false;
     }
-    if (carry.apply_lora && !solospec_loaded_) {
+    if (eff_carry && eff_carry->apply_lora && !solospec_loaded_) {
       err = "MuseGlimmerEngine: SoloSpec adapter required when TreeVerifyCarrySpec::apply_lora is true";
       return false;
     }
@@ -1749,32 +1837,35 @@ class MuseGlimmerEngine {
       return false;
     }
     if (plan.base_pos + M > opts_.max_ctx) {
-      err = "MuseGlimmerEngine: tree plan + carry exceeds max_ctx";
+      err = eff_carry ? "MuseGlimmerEngine: tree plan + carry exceeds max_ctx"
+                      : "MuseGlimmerEngine: tree plan exceeds max_ctx";
       return false;
     }
-    for (int32_t c = 0; c < carry.n_nodes; ++c) {
-      if (carry.logical_pos[static_cast<size_t>(c)] < plan.base_pos ||
-          carry.logical_pos[static_cast<size_t>(c)] >= opts_.max_ctx) {
-        err = "MuseGlimmerEngine: carry logical_pos out of range";
-        return false;
-      }
-      if (M < 32 && (carry.ancestry_mask[static_cast<size_t>(c)] >> static_cast<uint32_t>(M)) != 0u) {
-        err = "MuseGlimmerEngine: carry ancestry_mask references node >= M";
-        return false;
-      }
-      if (carry.soft_slots[static_cast<size_t>(c)].count <= 0) {
-        const int32_t tok = carry.token_ids[static_cast<size_t>(c)];
-        if (tok < 0 && !solospec_loaded_) {
-          err = "MuseGlimmerEngine: negative carry token_id requires loaded SoloSpec mask_token_id";
+    if (eff_carry) {
+      for (int32_t c = 0; c < C; ++c) {
+        if (eff_carry->logical_pos[static_cast<size_t>(c)] < plan.base_pos ||
+            eff_carry->logical_pos[static_cast<size_t>(c)] >= opts_.max_ctx) {
+          err = "MuseGlimmerEngine: carry logical_pos out of range";
           return false;
         }
-        if (tok >= arch_.vocab_size) {
-          err = "MuseGlimmerEngine: carry token_id out of vocab range";
+        if (M < 32 && (eff_carry->ancestry_mask[static_cast<size_t>(c)] >> static_cast<uint32_t>(M)) != 0u) {
+          err = "MuseGlimmerEngine: carry ancestry_mask references node >= M";
           return false;
+        }
+        if (eff_carry->soft_slots[static_cast<size_t>(c)].count <= 0) {
+          const int32_t tok = eff_carry->token_ids[static_cast<size_t>(c)];
+          if (tok < 0 && !solospec_loaded_) {
+            err = "MuseGlimmerEngine: negative carry token_id requires loaded SoloSpec mask_token_id";
+            return false;
+          }
+          if (tok >= arch_.vocab_size) {
+            err = "MuseGlimmerEngine: carry token_id out of vocab range";
+            return false;
+          }
         }
       }
     }
-    return forward_tree_verify_impl(slot_id, plan, &carry, out_logits, err);
+    return forward_tree_verify_impl(slot_id, plan, eff_carry, out_logits, out_sparse, err);
   }
 
   bool compact_tree_kv(
@@ -4689,7 +4780,8 @@ class MuseGlimmerEngine {
         dev_lm_head_.kind == DevMatKind::Q8Soa &&
         force_exact_lm_head_depth_ == 0 &&
         opts_.lm_head_shortlist_mode != MuseLmHeadShortlistMode::Off &&
-        (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify);
+        (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify ||
+         mode == ForwardMode::SoloSpecDraft);
     const bool sparse_only = want_shortlist && (out_sparse != nullptr);
     const bool has_margin_guard = want_shortlist && (opts_.lm_head_shortlist_margin_min > 0.0f);
     const bool use_wmma_attn = (arch_.head_dim == 128 && (arch_.n_heads / arch_.n_kv_heads) <= 16);
@@ -6056,7 +6148,8 @@ class MuseGlimmerEngine {
       int32_t pending_tok,
       int32_t committed_count,
       const solospec::SoloSpecCarryState* carry,
-      std::vector<float>& out_logits,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
       std::vector<float>* out_hidden,
       std::string& err) {
     const int32_t B = solospec_adapter_.config.block_size;
@@ -6099,15 +6192,16 @@ class MuseGlimmerEngine {
     }
 
     std::vector<int32_t> argmax_dummy;
-    return run_forward_aql({}, slot_id, {}, B, argmax_dummy, &out_logits, err,
-                           ForwardMode::SoloSpecDraft, nullptr, out_hidden);
+    return run_forward_aql({}, slot_id, {}, B, argmax_dummy, out_logits, err,
+                           ForwardMode::SoloSpecDraft, nullptr, out_hidden, nullptr, false, out_sparse);
   }
 
   bool forward_tree_verify_impl(
       int32_t slot_id,
       const solospec::VellumTreePlan& plan,
       const TreeVerifyCarrySpec* carry,
-      std::vector<float>& out_logits,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
       std::string& err) {
     const int32_t V = plan.n_nodes;
     const int32_t C = (carry != nullptr) ? carry->n_nodes : 0;
@@ -6156,8 +6250,8 @@ class MuseGlimmerEngine {
       }
     }
     std::vector<int32_t> argmax_dummy;
-    return run_forward_aql(toks, slot_id, {}, M, argmax_dummy, &out_logits, err,
-                           ForwardMode::TreeVerify, &plan, nullptr, carry, any_soft);
+    return run_forward_aql(toks, slot_id, {}, M, argmax_dummy, out_logits, err,
+                           ForwardMode::TreeVerify, &plan, nullptr, carry, any_soft, out_sparse);
   }
 
   bool compact_tree_kv_impl(
@@ -7393,9 +7487,15 @@ class MuseGlimmerEngine {
       int32_t pending_tok,
       int32_t committed_count,
       const solospec::SoloSpecCarryState* carry,
-      std::vector<float>& out_logits,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
       std::vector<float>* out_hidden,
       std::string& err) {
+    if (out_sparse) out_sparse->clear();
+    if (!out_logits) {
+      err = "MuseGlimmerEngine: host draft logits output is null";
+      return false;
+    }
     const auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t B = solospec_adapter_.config.block_size;
     const int32_t mask_id = solospec_adapter_.config.mask_token_id;
@@ -7440,15 +7540,21 @@ class MuseGlimmerEngine {
     }
     return forward_host_unified(
         slot_id, base_pos, B, init_h, rpos, wpos, nullptr, true,
-        solospec_active_layers_, true, out_logits, out_hidden, err);
+        solospec_active_layers_, true, *out_logits, out_hidden, err);
   }
 
   bool forward_tree_verify_impl(
       int32_t slot_id,
       const solospec::VellumTreePlan& plan,
       const TreeVerifyCarrySpec* carry,
-      std::vector<float>& out_logits,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
       std::string& err) {
+    if (out_sparse) out_sparse->clear();
+    if (!out_logits) {
+      err = "MuseGlimmerEngine: host tree verify logits output is null";
+      return false;
+    }
     const int32_t V = plan.n_nodes;
     const int32_t C = (carry != nullptr) ? carry->n_nodes : 0;
     const int32_t M = V + C;
@@ -7500,7 +7606,7 @@ class MuseGlimmerEngine {
     const bool apply_carry_lora = (C > 0 && carry->apply_lora && solospec_loaded_);
     return forward_host_unified(
         slot_id, plan.base_pos, M, init_h, rpos, wpos, &amask, false,
-        all_layers, apply_carry_lora, out_logits, nullptr, err, V);
+        all_layers, apply_carry_lora, *out_logits, nullptr, err, V);
   }
 
   bool compact_tree_kv_impl(
