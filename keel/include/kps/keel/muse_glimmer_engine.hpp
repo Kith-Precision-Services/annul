@@ -2804,7 +2804,8 @@ class MuseGlimmerEngine {
     (void)find_sub("k_muse_lora_up_add_f32", k_.lora_up_add_f32);
     (void)find_sub("k_muse_mxfp4_wmma32_int8", k_.mxfp4_wmma32_int8);
     (void)find_sub("k_muse_q8_0_wmma32_int8", k_.q8_wmma32_int8);
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_tq4_w8", k_.gqa16_prefill_fa2_tq4_w8);
     iu4_kernels_ready_ =
         try_find_sub("k_muse_pack_mxfp4_had128_q4", k_.pack_mxfp4_had128_q4) &&
@@ -4204,6 +4205,9 @@ class MuseGlimmerEngine {
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (!gpu_alloc(4ull << 20, 2ull << 20, kernarg_buf_, err)) return false;
+#endif
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     if (!init_prefill_iu4_shadow_aql(err)) return false;
 #endif
     // Per-layer batched slot pointer/pos metadata buffer for decode_slots_batch:
@@ -4247,7 +4251,8 @@ class MuseGlimmerEngine {
   }
 
   bool init_prefill_iu4_shadow_aql(std::string& err) {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     prefill_iu4_ready_ = false;
     prefill_iu8_ready_ = false;
     iu4_bytes_ = 0u;
@@ -5564,7 +5569,8 @@ class MuseGlimmerEngine {
       const bool fast_iu8 = prefill_iu8_ready_;
       const int32_t fast_col_align = fast_iu4 ? 128 : 256;
       auto can_iu4 = [&](int32_t layer_idx, const DevMatrix& mat, bool has_lora) -> bool {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
         return (fast_iu4 || fast_iu8) && want_mxfp4_q8 && mode == ForwardMode::Standard &&
                M >= 128 && layer_idx > 0 && layer_idx < arch_.n_layers - 1 &&
                mat.kind == DevMatKind::Mxfp4Soa && mat.q4_va != 0ull && mat.q4d_va != 0ull &&
@@ -5885,7 +5891,8 @@ class MuseGlimmerEngine {
             const uint32_t gx_fa2 = static_cast<uint32_t>(arch_.n_kv_heads * ((G + 3) / 4));
             const uint32_t gy_fa2 = static_cast<uint32_t>((M + 15) / 16);
             if (tq4) {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
               const bool use_w8 = (k_.gqa16_prefill_fa2_tq4_w8 != nullptr);
               const GpuKernelInfo* fa2_k = use_w8 ? k_.gqa16_prefill_fa2_tq4_w8 : k_.gqa16_prefill_fa2_tq4;
               const uint32_t gx_tq4 = use_w8 ? static_cast<uint32_t>(arch_.n_kv_heads * ((G + 7) / 8)) : gx_fa2;

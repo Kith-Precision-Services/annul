@@ -145,7 +145,7 @@ void print_usage(const char* argv0) {
       << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
       << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"
       << "  --lm-head-shortlist-margin <F> Optional 2b margin fallback threshold (default: 0.0)\n"
-      << "  --prefill-mode <m>     AMD gfx1151 prefill engine: exact|iu8|iu4 (default: exact)\n"
+      << "  --prefill-mode <m>     AMD gfx1151 / CUDA sm_80+ prefill engine: exact|iu8|iu4 (default: exact)\n"
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
