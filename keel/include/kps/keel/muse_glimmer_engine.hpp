@@ -2612,6 +2612,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* gqa16_flash_split_tree_tq4 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq4 = nullptr;
+    const GpuKernelInfo* pack_q_f16 = nullptr;
+    const GpuKernelInfo* gqa16_prefill_fa2_mpp = nullptr;
+    const GpuKernelInfo* gqa16_prefill_fa2_mpp_tq4 = nullptr;
     const GpuKernelInfo* gqa_generic_attn_gate = nullptr;
     const GpuKernelInfo* swiglu = nullptr;
     const GpuKernelInfo* swiglu_q8 = nullptr;
@@ -2750,6 +2753,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mxfp4_mpp_m16", k_.mxfp4_mpp_m16);
     (void)try_find_sub("k_muse_mxfp4_mpp_m32", k_.mxfp4_mpp_m32);
     (void)try_find_sub("k_muse_mxfp4_mpp64", k_.mxfp4_mpp64);
+    (void)try_find_sub("k_muse_pack_q_f16", k_.pack_q_f16);
+    (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp", k_.gqa16_prefill_fa2_mpp);
+    (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp_tq4", k_.gqa16_prefill_fa2_mpp_tq4);
     (void)try_find_sub("k_muse_q8_0_wmma_1sg_n16_m16", k_.q8_wmma_1sg_n16_m16);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m8", k_.lm_head_2b_score_batch_1sg_m8);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m16", k_.lm_head_2b_score_batch_1sg_m16);
@@ -5558,42 +5564,82 @@ class MuseGlimmerEngine {
           if (is_prefill_fa2) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
             const int32_t G = arch_.n_heads / arch_.n_kv_heads;
-            const uint32_t gx_fa2 = static_cast<uint32_t>(arch_.n_kv_heads * ((G + 1) / 2));
-            const uint32_t gy_fa2 = static_cast<uint32_t>((M + 15) / 16);
-            if (tq4) {
-              if (!emit(k_.gqa16_prefill_fa2_tq4, gx_fa2, gy_fa2, 1, 256, 1, 1,
+            const GpuKernelInfo* fa2_mpp = tq4 ? k_.gqa16_prefill_fa2_mpp_tq4 : k_.gqa16_prefill_fa2_mpp;
+            const int32_t M_pad = (M + 3) & ~3;
+            const size_t q_f16_bytes = static_cast<size_t>(M_pad) * static_cast<size_t>(arch_.n_heads) * 128u * 2u;
+            const size_t delta_bytes = static_cast<size_t>(M) * static_cast<size_t>(arch_.dim) * sizeof(float);
+            if (fa2_mpp != nullptr && k_.pack_q_f16 != nullptr &&
+                G == 16 && arch_.head_dim == 128 && q_f16_bytes <= delta_bytes) {
+              const uint64_t q_f16_va = sc_va(sc_.delta_off);
+              const uint32_t q_blocks = static_cast<uint32_t>(M_pad >> 2);
+              if (!emit(k_.pack_q_f16, static_cast<uint32_t>(arch_.n_kv_heads) * q_blocks,
+                        1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                 kp.push_ptr(q_f16_va, err) &&
+                                 kp.push<int32_t>(M, err) && kp.push<int32_t>(M_pad, err) &&
+                                 kp.push<int32_t>(arch_.n_heads, err) &&
+                                 kp.push<int32_t>(arch_.n_kv_heads, err);
+                        }) ||
+                  !emit(fa2_mpp, static_cast<uint32_t>(arch_.n_kv_heads),
+                        q_blocks, 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                 kp.push_ptr(q_f16_va, err) &&
                                  kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
-                                 kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
-                                 kp.push_ptr(0ull, err) &&
                                  kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
                                  kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
                                  kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
                                  kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
-                                 kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
-                                 kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
-                                 kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(tq4_row_b, err) &&
+                                 kp.push<int32_t>(M_pad, err) &&
+                                 kp.push<int32_t>(arch_.n_heads, err) &&
+                                 kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                 kp.push<int32_t>(arch_.head_dim, err) &&
+                                 kp.push<int32_t>(swa_win, err) &&
+                                 kp.push<int32_t>(swa_cap, err) &&
+                                 kp.push<int32_t>(tq4 ? tq4_row_b : 0, err) &&
                                  kp.push<int32_t>(full_page_toks, err);
                         })) {
                 return false;
               }
             } else {
-              if (!emit(k_.gqa16_prefill_fa2, gx_fa2, gy_fa2, 1, 256, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
-                                 kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
-                                 kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
-                                 kp.push_ptr(0ull, err) &&
-                                 kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
-                                 kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
-                                 kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
-                                 kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
-                                 kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
-                                 kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
-                                 kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(full_page_toks, err);
-                        })) {
-                return false;
+              const uint32_t gx_fa2 = static_cast<uint32_t>(arch_.n_kv_heads * ((G + 1) / 2));
+              const uint32_t gy_fa2 = static_cast<uint32_t>((M + 15) / 16);
+              if (tq4) {
+                if (!emit(k_.gqa16_prefill_fa2_tq4, gx_fa2, gy_fa2, 1, 256, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                   kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                                   kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
+                                   kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                                   kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                   kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                                   kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(tq4_row_b, err) &&
+                                   kp.push<int32_t>(full_page_toks, err);
+                          })) {
+                  return false;
+                }
+              } else {
+                if (!emit(k_.gqa16_prefill_fa2, gx_fa2, gy_fa2, 1, 256, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                   kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                                   kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
+                                   kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                                   kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                   kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                                   kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(full_page_toks, err);
+                          })) {
+                  return false;
+                }
               }
             }
 #else
