@@ -1790,7 +1790,9 @@ void run_gpu_sparse_verify_parity_test(
     const MuseGlimmerArchConfig& arch,
     const std::vector<uint8_t>& blob,
     const char* hsaco_env) {
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   run_isolated([&]() {
     MuseGlimmerEngine eg;
     MuseInitOptions opts{};

@@ -352,7 +352,9 @@ void test_host_recall_and_exactness(int32_t V, int32_t D, int32_t n_toks, int32_
   assert(t64_2b >= 98.0);
 }
 
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
 struct StTensor {
   std::string name;
   std::vector<int64_t> shape;
@@ -923,6 +925,9 @@ void test_metal_engine_integration(const char* metal_dir) {
   std::printf("[PASS] test_metal_engine_integration (Auto, ScopedExact, TreeVerify force_ids replay, margin fallback, Sparse top-K, SoloSpec draft/verify/carry sparse, LinearVerify 16..128)\n");
 }
 
+#endif
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
 void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, int32_t k1, int32_t k2) {
   using namespace catalyst_metal;
   MetalDevice dev;
@@ -1341,15 +1346,19 @@ int main(int argc, char** argv) {
     test_host_recall_and_exactness(16384, 1024, 8, 2048, 512);
   }
 
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   const char* metal_dir = std::getenv("ANNUL_MUSE_TEST_METALLIB");
   if (!metal_dir || metal_dir[0] == '\0') metal_dir = std::getenv("ANNUL_MUSE_TEST_HSACO");
   test_metal_engine_integration(metal_dir);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   if (run_full) {
     test_metal_parity_and_bench(metal_dir, 202048, 6656, 8192, 1024);
   } else {
     test_metal_parity_and_bench(metal_dir, 16384, 1024, 2048, 512);
   }
+#endif
 #endif
 
   std::printf("[ALL PASS] muse_lm_head_shortlist_test succeeded!\n");
