@@ -800,6 +800,7 @@ void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, in
   const MetalKernelInfo* k_1b = nullptr;
   const MetalKernelInfo* k_2bg = nullptr;
   const MetalKernelInfo* k_2bb = nullptr;
+  const MetalKernelInfo* k_2bb32 = nullptr;
   const MetalKernelInfo* k_topk = nullptr;
   const MetalKernelInfo* k_q8g = nullptr;
   const MetalKernelInfo* k_q8m1 = nullptr;
@@ -809,6 +810,7 @@ void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, in
   assert(mod.resolve("k_muse_lm_head_1b_score", k_1b, err));
   assert(mod.resolve("k_muse_lm_head_2b_score_gather", k_2bg, err));
   assert(mod.resolve("k_muse_lm_head_2b_score_batch", k_2bb, err));
+  assert(mod.resolve("k_muse_lm_head_2b_score_batch_m32", k_2bb32, err));
   assert(mod.resolve("k_muse_lm_head_topk_radix", k_topk, err));
   assert(mod.resolve("k_muse_q8_0_gemv_gather", k_q8g, err));
   assert(mod.resolve("k_muse_q8_0_gemv_m1", k_q8m1, err));
@@ -819,7 +821,7 @@ void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, in
   const int32_t d_stride = static_cast<int32_t>(align_up(static_cast<size_t>(nblk), 16u));
   const BitPlaneLayout L = compute_bitplane_layout(V, D);
   const int32_t id_stride = k2 + kLmHeadMaxForceIds;
-  const int32_t max_m = 16;
+  const int32_t max_m = 32;
 
   MetalUmaAlloc w_qs_b{}, w_d_b{}, bp_b{}, x_qs_b{}, x_qd_b{}, x_f16_b{};
   MetalUmaAlloc scores_b{}, scores_k1_b{}, cand1_b{}, out_ids_b{}, out_cnt_b{}, out_mg_b{};
@@ -900,7 +902,7 @@ void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, in
     const int32_t f_n = with_force ? 4 : 0;
     if (use_1b2b && M == 1) {
       p.pack_all(p0_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, V);
-      assert(mb.push(*k_1b, static_cast<uint32_t>((V + 255) / 256), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+      assert(mb.push(*k_1b, static_cast<uint32_t>((V + 15) / 16), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
       p.pack_all(scores_b.gpu_addr, 0ull, 0ull, 0ull, 0, cand1_b.gpu_addr, 0ull, 0ull, 1, V, k1, k1, V);
       assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
       p.pack_all(p0_va, p1_va, rs_va, nblk, cand1_b.gpu_addr, x_f16_b.gpu_addr, scores_k1_b.gpu_addr, k1);
@@ -929,7 +931,7 @@ void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, in
     MetalArgPacker p;
     if (use_1b2b && M == 1) {
       p.pack_all(p0_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, V);
-      assert(mb.push(*k_1b, static_cast<uint32_t>((V + 255) / 256), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+      assert(mb.push(*k_1b, static_cast<uint32_t>((V + 15) / 16), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
       p.pack_all(scores_b.gpu_addr, 0ull, 0ull, 0ull, 0, cand1_b.gpu_addr, 0ull, 0ull, 1, V, k1, k1, V);
       assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
       p.pack_all(p0_va, p1_va, rs_va, nblk, cand1_b.gpu_addr, x_f16_b.gpu_addr, scores_k1_b.gpu_addr, k1);
@@ -1029,7 +1031,7 @@ void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, in
   time_kernel("  m1: 1b_score(V)", bk_it, [&]() {
     MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
     p.pack_all(p0_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, V);
-    assert(mb.push(*k_1b, static_cast<uint32_t>((V + 255) / 256), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.push(*k_1b, static_cast<uint32_t>((V + 15) / 16), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
     assert(mb.submit_and_wait(err));
   });
   time_kernel("  m1: topk_radix(V->K1)", bk_it, [&]() {
@@ -1125,6 +1127,47 @@ void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, in
     std::printf("[BENCH Metal V=%d D=%d] M=%2d (%s): full_q8=%.3f ms  sl_dense=%.3f ms (%.2fx)  sl_sparse=%.3f ms (%.2fx)  (top1=%d/%d top64=%d/%d)\n",
                 V, D, M, use_1b2b ? "1b2b" : "2b  ", full_ms, sl_ms, full_ms / std::max(1e-6, sl_ms),
                 sp_ms, full_ms / std::max(1e-6, sp_ms), t1_ok, M, t64_hit, M * 64);
+  }
+
+  // Parity + timing for k_muse_lm_head_2b_score_batch_m32 across M = 16, 24, 32.
+  for (int32_t M : {16, 24, 32}) {
+    auto run_2b32 = [&]() {
+      MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      MetalArgPacker p;
+      p.pack_all(p0_va, p1_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, M, V);
+      assert(mb.push(*k_2bb32, static_cast<uint32_t>((V + 63) / 64), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+      assert(mb.submit_and_wait(err));
+    };
+    run_2b32();
+    const float* m_s2 = static_cast<const float*>(scores_b.host_ptr);
+    const auto* bp_bytes = static_cast<const uint8_t*>(bp_b.host_ptr);
+    const auto* p0 = reinterpret_cast<const uint32_t*>(bp_bytes + L.plane0_off);
+    const auto* p1 = reinterpret_cast<const uint32_t*>(bp_bytes + L.plane1_off);
+    const auto* rs = reinterpret_cast<const uint16_t*>(bp_bytes + L.row_scale_off);
+    float max_err = 0.0f;
+    for (int32_t m : {0, M / 2, M - 1}) {
+      const uint16_t* xfm = static_cast<const uint16_t*>(x_f16_b.host_ptr) + static_cast<size_t>(m) * D;
+      for (int32_t r = 0; r < V; r += std::max(1, V / 257)) {
+        const uint32_t* r0 = p0 + static_cast<size_t>(r) * nblk;
+        const uint32_t* r1 = p1 + static_cast<size_t>(r) * nblk;
+        double acc = 0.0;
+        for (int32_t b = 0; b < nblk; ++b) {
+          const uint32_t sw = r0[b], mw = r1[b];
+          for (int32_t j = 0; j < 32; ++j) {
+            const float mag = ((mw >> j) & 1u) ? kLmHeadLloydMaxHi : kLmHeadLloydMaxLo;
+            const float sgn = ((sw >> j) & 1u) ? 1.0f : -1.0f;
+            acc += static_cast<double>(sgn * mag * f16_to_f32(xfm[b * 32 + j]));
+          }
+        }
+        const float ref = static_cast<float>(acc) * f16_to_f32(rs[r]);
+        const float got = m_s2[static_cast<size_t>(m) * V + r];
+        max_err = std::max(max_err, std::fabs(got - ref));
+      }
+    }
+    assert(max_err < 2e-2f);
+    const double ms = time_kernel(("  2b_batch_m32 M=" + std::to_string(M)).c_str(), bk_it, run_2b32);
+    std::printf("[PASS] metal_2b_m32_parity [V=%d,D=%d] M=%d: max_err=%.2e (%.3f ms)\n", V, D, M, max_err, ms);
   }
 
   dev.free_shared(w_qs_b);
