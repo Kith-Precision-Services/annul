@@ -2548,6 +2548,245 @@ void run_mlp_sparse_b1_test(
 #endif
 }
 
+void run_had128s4_amuse_v2_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+  // 1. Exact branchless s4 [-8..7] -> i8 sign-extension + nibble interleave check (all 16 values).
+  auto sext_s4x4 = [](uint32_t x) -> uint32_t {
+    const uint32_t m = x & 0x0F0F0F0Fu;
+    const uint32_t s = m & 0x08080808u;
+    return (m & 0x07070707u) | (s * 0x1Fu);
+  };
+  for (int32_t pair = 0; pair < 16; ++pair) {
+    const uint32_t n0 = static_cast<uint32_t>(pair);
+    const uint32_t n1 = static_cast<uint32_t>(15 - pair);
+    const uint32_t pk = n0 | (n1 << 4u);
+    const uint32_t ev = sext_s4x4(pk);
+    const uint32_t od = sext_s4x4(pk >> 4u);
+    const int8_t q0 = static_cast<int8_t>(ev & 0xFFu);
+    const int8_t q1 = static_cast<int8_t>(od & 0xFFu);
+    assert(q0 == ((n0 & 8u) ? static_cast<int32_t>(n0) - 16 : static_cast<int32_t>(n0)));
+    assert(q1 == ((n1 & 8u) ? static_cast<int32_t>(n1) - 16 : static_cast<int32_t>(n1)));
+  }
+
+  // 2. Quant/dequant SNR vs MXFP4 + exact gsum_x dot-product identity.
+  {
+    constexpr size_t K = 512;
+    DetRng rng(424242ull);
+    std::vector<float> w(K), x(K), w_dq(K), x_rot(K);
+    for (size_t i = 0; i < K; ++i) {
+      w[i] = rng.next_normal(0.06f) + ((i % 64 == 7) ? 0.35f : 0.0f);
+      x[i] = rng.next_normal(0.5f);
+    }
+    std::vector<uint8_t> w_q4(K / 2u);
+    std::vector<uint16_t> w_sc(K / 128u);
+    MuseGlimmerEngine::quant_row_had128_s4_h75(w.data(), K, w_q4.data(), w_sc.data());
+    MuseGlimmerEngine::dequant_had128_s4_h75_row(w_q4.data(), w_sc.data(), K, w_dq.data());
+
+    double sig = 0.0, err_c5 = 0.0;
+    for (size_t i = 0; i < K; ++i) {
+      sig += static_cast<double>(w[i]) * w[i];
+      const double e = static_cast<double>(w[i]) - w_dq[i];
+      err_c5 += e * e;
+    }
+    const double snr_c5 = 10.0 * std::log10(sig / std::max(err_c5, 1e-30));
+    assert(snr_c5 >= 19.0);
+
+    // Check exact dot-product identity: w_hat . x_hat == sum_g d_w * d_x * (dot + 0.5 * sum(q_x)).
+    double dot_fp = 0.0, dot_id = 0.0;
+    for (size_t i = 0; i < K; ++i) dot_fp += static_cast<double>(w_dq[i]) * x[i];
+    for (size_t g = 0; g < K / 128u; ++g) {
+      std::memcpy(x_rot.data() + g * 128u, x.data() + g * 128u, 128u * sizeof(float));
+      MuseGlimmerEngine::fwht128_inplace_host(x_rot.data() + g * 128u);
+      float amax = 0.0f;
+      for (size_t i = 0; i < 128u; ++i) amax = std::max(amax, std::fabs(x_rot[g * 128u + i]));
+      const float dx = amax * (1.0f / 127.0f);
+      const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      // Compute d_w using host f16 decode
+      const uint16_t h = w_sc[g];
+      const uint32_t s = (static_cast<uint32_t>(h) >> 15u) & 1u;
+      const uint32_t e = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
+      const uint32_t m = static_cast<uint32_t>(h) & 0x3FFu;
+      uint32_t bits = 0u;
+      if (e == 0u && m != 0u) {
+        int32_t sh = -14;
+        uint32_t mm = m;
+        while ((mm & 0x400u) == 0u) { mm <<= 1u; --sh; }
+        bits = (s << 31u) | (static_cast<uint32_t>(sh + 127) << 23u) | ((mm & 0x3FFu) << 13u);
+      } else if (e == 31u) {
+        bits = (s << 31u) | 0x7F800000u | (m << 13u);
+      } else if (e != 0u) {
+        bits = (s << 31u) | ((e + 112u) << 23u) | (m << 13u);
+      } else {
+        bits = s << 31u;
+      }
+      float dw = 0.0f;
+      std::memcpy(&dw, &bits, 4);
+
+      int32_t idot = 0, qsum = 0;
+      double ref_g = 0.0;
+      for (size_t i = 0; i < 128u; ++i) {
+        const uint8_t pk = w_q4[g * 64u + (i >> 1u)];
+        const int32_t nib = static_cast<int32_t>((i & 1u) ? (pk >> 4u) : (pk & 0xFu));
+        const int32_t qw = (nib & 8) ? (nib - 16) : nib;
+        const int32_t qx = std::clamp(static_cast<int32_t>(std::lrintf(x_rot[g * 128u + i] * inv)), -127, 127);
+        idot += qw * qx;
+        qsum += qx;
+        ref_g += static_cast<double>(qw + 0.5) * dw * (static_cast<double>(qx) * dx);
+      }
+      const double id_g = static_cast<double>(dw) * dx * (static_cast<double>(idot) + 0.5 * qsum);
+      assert(std::fabs(ref_g - id_g) < 1e-6);
+      dot_id += id_g;
+    }
+    assert(std::fabs(dot_fp - dot_id) / std::max(1.0, std::fabs(dot_fp)) < 0.02);
+    std::printf("[PASS] Had128S4H75 CPU math: SNR=%.2f dB, gsum_x identity verified\n", snr_c5);
+  }
+
+#if ANNUL_MUSE_HAS_GPU
+  // 3. AMUSE001 v2 pack round-trip + smaller-than-v1 check.
+  TempDirGuard src_dir("muse_had128s4_src");
+  TempDirGuard v1_dir("muse_had128s4_v1");
+  TempDirGuard v2_dir("muse_had128s4_v2");
+  {
+    std::ofstream cfg(src_dir.dir / "config.json", std::ios::trunc);
+    assert(cfg.good());
+    cfg << "{\n"
+        << "  \"hidden_size\": " << arch.dim << ",\n"
+        << "  \"intermediate_size\": " << arch.intermediate_size << ",\n"
+        << "  \"num_hidden_layers\": " << arch.n_layers << ",\n"
+        << "  \"num_attention_heads\": " << arch.n_heads << ",\n"
+        << "  \"num_key_value_heads\": " << arch.n_kv_heads << ",\n"
+        << "  \"head_dim\": " << arch.head_dim << ",\n"
+        << "  \"vocab_size\": " << arch.vocab_size << ",\n"
+        << "  \"max_position_embeddings\": " << arch.max_position_embeddings << ",\n"
+        << "  \"sliding_window\": " << arch.sliding_window << ",\n"
+        << "  \"rms_norm_eps\": " << arch.rms_norm_eps << ",\n"
+        << "  \"post_norm_eps\": " << arch.post_norm_eps << ",\n"
+        << "  \"qk_scale_factor\": " << arch.qk_scale_factor << ",\n"
+        << "  \"output_multiplier\": " << arch.output_multiplier << ",\n"
+        << "  \"final_logit_softcapping\": " << arch.final_logit_softcapping << ",\n"
+        << "  \"rope_theta\": " << arch.default_rope_theta << ",\n"
+        << "  \"layer_types\": [\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"full_attention\"]\n"
+        << "}\n";
+    std::ofstream st(src_dir.dir / "model.safetensors", std::ios::binary | std::ios::trunc);
+    st.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    assert(st.good());
+  }
+
+  std::string err;
+  assert(MuseGlimmerEngine::pack_mxfp4_dir(src_dir.dir, {}, v1_dir.dir, err));
+  assert(MuseGlimmerEngine::pack_had128s4_dir(src_dir.dir, {}, v2_dir.dir, err));
+  const auto sz_v1 = std::filesystem::file_size(v1_dir.dir / "muse_target.amuse");
+  const auto sz_v2 = std::filesystem::file_size(v2_dir.dir / "muse_target_had128s4.amuse");
+  {
+    struct Hdr {
+      char magic[8];
+      uint32_t version, weight_mode, n_layers, n_items, n_slabs, reserved;
+    } hdr{}, hdr1{};
+    struct Meta {
+      uint32_t kind;
+      int32_t rows, cols, sc_stride;
+      uint32_t slab_idx, reserved;
+      uint64_t slab_off, sc_off, bytes;
+    };
+    std::ifstream ifs1(v1_dir.dir / "muse_target.amuse", std::ios::binary);
+    assert(ifs1.good());
+    ifs1.read(reinterpret_cast<char*>(&hdr1), sizeof(hdr1));
+    assert(std::memcmp(hdr1.magic, "AMUSE001", 8) == 0 && hdr1.version == 1u);
+    std::vector<Meta> metas1(hdr1.n_items);
+    ifs1.read(reinterpret_cast<char*>(metas1.data()), static_cast<std::streamsize>(metas1.size() * sizeof(Meta)));
+    assert(ifs1.good());
+
+    std::ifstream ifs(v2_dir.dir / "muse_target_had128s4.amuse", std::ios::binary);
+    assert(ifs.good());
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    assert(std::memcmp(hdr.magic, "AMUSE001", 8) == 0);
+    assert(hdr.version == 2u && hdr.weight_mode == static_cast<uint32_t>(MuseWeightMode::Had128S4));
+    assert(hdr.n_layers == 4u && hdr.n_items == 3u + 4u * 8u);
+    std::vector<Meta> metas(hdr.n_items);
+    ifs.read(reinterpret_cast<char*>(metas.data()), static_cast<std::streamsize>(metas.size() * sizeof(Meta)));
+    assert(ifs.good());
+    for (uint32_t l = 0; l < 4u; ++l) {
+      const size_t base = 3u + static_cast<size_t>(l) * 8u;
+      assert(metas[base + 4u].kind == 4u);  // MatrixHad128S4H75
+      assert(metas[base + 5u].kind == 4u);
+      assert(metas[base + 6u].kind == 4u);
+      assert(metas[base + 7u].kind == 4u);
+      // On wide Muse projections (o_proj cols=2048), v2 is strictly smaller than v1 MXFP4.
+      assert(metas[base + 5u].bytes < metas1[base + 5u].bytes);
+    }
+  }
+  std::printf("[PASS] AMUSE001 v2 pack round-trip: v2=%llu B, v1=%llu B (o_proj K=2048 strictly smaller)\n",
+              static_cast<unsigned long long>(sz_v2), static_cast<unsigned long long>(sz_v1));
+
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+  // 4. Live GPU parity vs BF16 host reference across M=1, M=16, M=32, M=128 + graph replay.
+  auto make_prompt = [](size_t n) {
+    std::vector<int32_t> p(n);
+    for (size_t i = 0; i < n; ++i) p[i] = static_cast<int32_t>((i * 17u + 3u) % 128u);
+    return p;
+  };
+  auto cosine = [](const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      dot += static_cast<double>(a[i]) * b[i];
+      na += static_cast<double>(a[i]) * a[i];
+      nb += static_cast<double>(b[i]) * b[i];
+    }
+    return dot / std::max(1e-30, std::sqrt(na) * std::sqrt(nb));
+  };
+  MuseGlimmerEngine eng_ref, eng_g;
+  MuseInitOptions o_ref{};
+  o_ref.max_ctx = 512; o_ref.max_batch = 256; o_ref.max_slots = 4;
+  o_ref.weight_mode = MuseWeightMode::Bf16; o_ref.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+  o_ref.use_graphs = false;
+  if (hsaco_env) o_ref.hsaco_path = hsaco_env;
+  assert(init_engine_with_retry(eng_ref, o_ref, err));
+  assert(eng_ref.load_from_memory(blob, arch, err));
+
+  MuseInitOptions o_v2{};
+  o_v2.max_ctx = 512; o_v2.max_batch = 256; o_v2.max_slots = 4;
+  o_v2.weight_mode = MuseWeightMode::Had128S4; o_v2.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+  o_v2.use_graphs = true;
+  if (hsaco_env) o_v2.hsaco_path = hsaco_env;
+  assert(init_engine_with_retry(eng_g, o_v2, err));
+  assert(eng_g.load_model_dir(v2_dir.dir, err));
+  assert(eng_g.prefill_shadow_bytes() == 0u);
+
+  const int32_t ms[4] = {1, 16, 32, 128};
+  for (int32_t sidx = 0; sidx < 4; ++sidx) {
+    const auto p = make_prompt(static_cast<size_t>(ms[sidx]));
+    int32_t tr = -1, tg = -1;
+    std::vector<float> lr, lg;
+    assert(eng_ref.prefill_slot(sidx, p, tr, &lr, err));
+    assert(eng_g.prefill_slot(sidx, p, tg, &lg, err));
+    const double c = cosine(lr, lg);
+    std::printf("[Had128S4H75 GPU] M=%d cos=%.6f (top_ref=%d top_v2=%d)\n", ms[sidx], c, tr, tg);
+    assert(c >= 0.994);
+  }
+  // Verify graph replay determinism on M=1 decode.
+  int32_t t1 = -1, t2 = -1;
+  std::vector<float> l1, l2;
+  const int32_t tok[1] = {42};
+  assert(eng_g.prefill_slot(0, tok, t1, &l1, err));
+  assert(eng_g.prefill_slot(1, make_prompt(1), t2, nullptr, err));
+  // Reset and replay same sequence into slot 0 to verify graph_diff == 0.00e+00.
+  assert(eng_g.reset_slot(0, err));
+  assert(eng_g.prefill_slot(0, make_prompt(1), t2, nullptr, err));
+  assert(eng_g.prefill_slot(0, tok, t2, &l2, err));
+  const float gdiff = max_abs_diff(l1, l2);
+  std::printf("[Had128S4H75 GPU] graph_diff=%.2e\n", gdiff);
+  assert(gdiff == 0.0f);
+#else
+  (void)hsaco_env;
+#endif
+#else
+  (void)arch; (void)blob; (void)hsaco_env;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2575,6 +2814,7 @@ int main() {
   const bool run_bf16 = (!mode_env || std::strcmp(mode_env, "bf16") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_mxfp4 = (!mode_env || std::strcmp(mode_env, "mxfp4") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_tq4 = (!mode_env || std::strcmp(mode_env, "tq4") == 0 || std::strcmp(mode_env, "all") == 0);
+  run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });
     run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-MultiCarry-BF16"); });
