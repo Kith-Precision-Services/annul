@@ -7133,6 +7133,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_lm_head_2b_score_gather
 }
 
 // 64B-coalesced K_TILE=512 (16 words/row) hardware Tensor Core / WMMA16 2-bit Lloyd-Max GEMM.
+// Supports M <= 32 in ONE 336 MB plane0+plane1 read with zero extra shared memory!
 // Zero per-block scales inside K-loop; row_scale applied once at store time!
 // Grid: ((V + 63) / 64, 1, 1), Block: 128.
 extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_batch(
@@ -7156,6 +7157,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
   const int32_t wb = tid & 1;
   const int32_t xr = tid >> 3;
   const int32_t xc = (tid & 7) << 3;
+  const bool has_hi_m = (M > 16);
 
   __shared__ uint32_t sP0[64][16];
   __shared__ uint32_t sP1[64][16];
@@ -7167,7 +7169,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
   __shared__ uint16_t sX[16][72];
   __shared__ uint32_t sW[64][36];
 
-  float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+  float acc_lo[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+  float acc_hi[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
   for (int32_t b_tile = 0; b_tile < nblk; b_tile += 16) {
     const int32_t bc = b_tile + lc16;
 #pragma unroll
@@ -7216,7 +7219,28 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
         for (int32_t t = 0; t < 2; ++t) {
           const int32_t lr = wave * 16 + t * 8 + gid;
           const uint32_t* wptr = &sW[lr][ks >> 1];
-          muse_cuda_mma_m16n8k16_f32_f16(acc[t], a0, a1, a2, a3, wptr[tid4], wptr[tid4 + 4], acc[t]);
+          muse_cuda_mma_m16n8k16_f32_f16(acc_lo[t], a0, a1, a2, a3, wptr[tid4], wptr[tid4 + 4], acc_lo[t]);
+        }
+      }
+      if (has_hi_m) {
+        __syncthreads();
+        const int32_t xr_hi = xr + 16;
+        const uint4 xv_hi = (xr_hi < M && k0 + xc < K)
+            ? *reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(xr_hi) * K + k0 + xc)
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&sX[xr][xc]) = xv_hi;
+        __syncthreads();
+#pragma unroll
+        for (int32_t ks = 0; ks < 64; ks += 16) {
+          if (ks >= k_lim) break;
+          uint32_t a0, a1, a2, a3;
+          muse_cuda_load_a_m16k16(&sX[0][ks], 72, gid, tid4, a0, a1, a2, a3);
+#pragma unroll
+          for (int32_t t = 0; t < 2; ++t) {
+            const int32_t lr = wave * 16 + t * 8 + gid;
+            const uint32_t* wptr = &sW[lr][ks >> 1];
+            muse_cuda_mma_m16n8k16_f32_f16(acc_hi[t], a0, a1, a2, a3, wptr[tid4], wptr[tid4 + 4], acc_hi[t]);
+          }
         }
       }
       __syncthreads();
@@ -7231,12 +7255,23 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
     const float sc1 = (c1 < V) ? dev_f16_to_f32(row_scale[c1]) : 0.0f;
     const int32_t r0 = gid, r1 = gid + 8;
     if (r0 < M) {
-      if (c0 < V) out_scores[static_cast<size_t>(r0) * V + c0] = acc[t][0] * sc0;
-      if (c1 < V) out_scores[static_cast<size_t>(r0) * V + c1] = acc[t][1] * sc1;
+      if (c0 < V) out_scores[static_cast<size_t>(r0) * V + c0] = acc_lo[t][0] * sc0;
+      if (c1 < V) out_scores[static_cast<size_t>(r0) * V + c1] = acc_lo[t][1] * sc1;
     }
     if (r1 < M) {
-      if (c0 < V) out_scores[static_cast<size_t>(r1) * V + c0] = acc[t][2] * sc0;
-      if (c1 < V) out_scores[static_cast<size_t>(r1) * V + c1] = acc[t][3] * sc1;
+      if (c0 < V) out_scores[static_cast<size_t>(r1) * V + c0] = acc_lo[t][2] * sc0;
+      if (c1 < V) out_scores[static_cast<size_t>(r1) * V + c1] = acc_lo[t][3] * sc1;
+    }
+    if (has_hi_m) {
+      const int32_t r2 = gid + 16, r3 = gid + 24;
+      if (r2 < M) {
+        if (c0 < V) out_scores[static_cast<size_t>(r2) * V + c0] = acc_hi[t][0] * sc0;
+        if (c1 < V) out_scores[static_cast<size_t>(r2) * V + c1] = acc_hi[t][1] * sc1;
+      }
+      if (r3 < M) {
+        if (c0 < V) out_scores[static_cast<size_t>(r3) * V + c0] = acc_hi[t][2] * sc0;
+        if (c1 < V) out_scores[static_cast<size_t>(r3) * V + c1] = acc_hi[t][3] * sc1;
+      }
     }
   }
 #else
@@ -7249,6 +7284,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
   __shared__ uint4 sX[16][8];
   __shared__ uint4 sW[64][8];
   f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
   for (int32_t b_tile = 0; b_tile < nblk; b_tile += 16) {
     const int32_t bc = b_tile + lc16;
@@ -7312,6 +7348,33 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
         acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, acc0);
         acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, acc0);
       }
+      if (has_hi_m) {
+        __syncthreads();
+        const int32_t xr_hi = xr + 16;
+        const uint4 xv_hi = (xr_hi < M && k_off < K)
+            ? *reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(xr_hi) * K + k_off)
+            : make_uint4(0u, 0u, 0u, 0u);
+        sX[xr][(xc >> 3) ^ (xr & 7)] = xv_hi;
+        __syncthreads();
+#pragma unroll 1
+        for (int32_t sb = 0; sb < blk_cnt; ++sb) {
+          uint4 ax[4] = {
+            sX[l16][(sb * 4 + 0) ^ sw_l], sX[l16][(sb * 4 + 1) ^ sw_l],
+            sX[l16][(sb * 4 + 2) ^ sw_l], sX[l16][(sb * 4 + 3) ^ sw_l]
+          };
+          uint4 bx[4] = {
+            sW[wn + l16][(sb * 4 + 0) ^ sw_l], sW[wn + l16][(sb * 4 + 1) ^ sw_l],
+            sW[wn + l16][(sb * 4 + 2) ^ sw_l], sW[wn + l16][(sb * 4 + 3) ^ sw_l]
+          };
+          fp16_vec16_t a_lo, b_lo, a_hi, b_hi;
+          __builtin_memcpy(&a_lo, &ax[0], 32);
+          __builtin_memcpy(&b_lo, &bx[0], 32);
+          __builtin_memcpy(&a_hi, &ax[2], 32);
+          __builtin_memcpy(&b_hi, &bx[2], 32);
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, acc1);
+          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, acc1);
+        }
+      }
       __syncthreads();
     }
   }
@@ -7322,6 +7385,13 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
     for (int32_t k = 0; k < 8; ++k) {
       const int32_t m_idx = k * 2 + lhi;
       if (m_idx < M) out_scores[static_cast<size_t>(m_idx) * V + out_n0] = acc0[k] * sc;
+    }
+    if (has_hi_m) {
+#pragma unroll
+      for (int32_t k = 0; k < 8; ++k) {
+        const int32_t m_idx = 16 + k * 2 + lhi;
+        if (m_idx < M) out_scores[static_cast<size_t>(m_idx) * V + out_n0] = acc1[k] * sc;
+      }
     }
   }
 #endif

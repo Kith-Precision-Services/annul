@@ -3068,7 +3068,7 @@ class MuseGlimmerEngine {
     sl_k1_ = std::max(sl_k2_, std::min(rows, opts_.lm_head_shortlist_k1));
     sl_id_stride_ = sl_k2_ + kLmHeadMaxForceIds;
     const size_t max_rows = static_cast<size_t>(std::max<int32_t>(32, opts_.max_slots));
-    const size_t score_rows = std::min(max_rows, static_cast<size_t>(kLmHeadBatchChunkRows));
+    const size_t score_rows = std::min(max_rows, static_cast<size_t>(sl_batch_chunk_rows()));
     size_t off = 0;
     auto carve = [&](size_t bytes, size_t& out_off) {
       off = align_up(off, 256u);
@@ -3983,6 +3983,13 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  int32_t sl_batch_chunk_rows() const noexcept {
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
+    if (k_.q8_wmma32_int8 != nullptr) return 32;
+#endif
+    return kLmHeadBatchChunkRows;
+  }
+
   bool emit_lm_head_shortlist_aql(
       GpuBurst& burst,
       uint64_t ln_f16_va,
@@ -4060,8 +4067,9 @@ class MuseGlimmerEngine {
       }
     } else {
       const size_t x_f16_stride = static_cast<size_t>(D) * sizeof(uint16_t);
-      for (int32_t m0 = 0; m0 < n_logit_rows; m0 += kLmHeadBatchChunkRows) {
-        const int32_t mc = std::min(kLmHeadBatchChunkRows, n_logit_rows - m0);
+      const int32_t chunk_rows = sl_batch_chunk_rows();
+      for (int32_t m0 = 0; m0 < n_logit_rows; m0 += chunk_rows) {
+        const int32_t mc = std::min(chunk_rows, n_logit_rows - m0);
         const uint64_t xf_m = ln_f16_va + static_cast<size_t>(m0) * x_f16_stride;
         const uint64_t oi_m = out_ids_va + static_cast<size_t>(m0) * static_cast<size_t>(sl_id_stride_) * sizeof(int32_t);
         const uint64_t oc_m = out_cnt_va + static_cast<size_t>(m0) * sizeof(int32_t);
