@@ -512,6 +512,8 @@ struct NanoMmServerConfig {
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
   bool audio_event_sidecar{false};
   std::string audio_event_model_path;
+  float audio_event_window_s{5.0f};
+  bool audio_event_dsp{false};
   uint64_t max_body_bytes{32ull << 20};
   std::vector<uint8_t> scope_hmac_key;
   bool require_authenticated_scope{false};
@@ -598,6 +600,11 @@ class NanoMmServer {
     if (cfg_.choice_perms < 0 || cfg_.choice_perms > 10) {
       err = "NanoMmServer: --choice-perms (" + std::to_string(cfg_.choice_perms) +
             ") out of bounds [0, 10] (0=auto, 1=off)";
+      return false;
+    }
+    if (!std::isfinite(cfg_.audio_event_window_s) || cfg_.audio_event_window_s < 1.0f ||
+        cfg_.audio_event_window_s > 10.0f) {
+      err = "NanoMmServer: --audio-event-window-s must be finite in [1.0, 10.0]";
       return false;
     }
     if (cfg_.audio_event_sidecar && cfg_.audio_event_model_path.empty()) {
@@ -835,6 +842,8 @@ class NanoMmServer {
     out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
     out += ",\"audio_event_sidecar\":" + json_quote(cfg_.audio_event_sidecar ? "on" : "off");
     out += ",\"audio_event_ready\":" + std::string(audio_event_ready_ ? "true" : "false");
+    out += ",\"audio_event_window_s\":" + json_double(static_cast<double>(cfg_.audio_event_window_s));
+    out += ",\"audio_event_dsp\":" + json_quote(cfg_.audio_event_dsp ? "on" : "off");
     out += ",\"prompt_style\":" + json_quote(prompt_style_);
     out += ",\"route_path\":" + json_quote(cfg_.route_path);
     out += ",\"route_profile_loaded\":" + std::string(route_profile_.loaded() ? "true" : "false");
@@ -1888,8 +1897,12 @@ class NanoMmServer {
         return true;
       }
     }
+    kps::keel::ast::AstTagOptions tag_opts;
+    tag_opts.segment_seconds = cfg_.audio_event_window_s;
+    tag_opts.emit_dsp_summary = cfg_.audio_event_dsp;
     kps::keel::ast::AstTagResult tag_res;
-    if (!audio_event_tagger_.tag_waveform(audio.mono_f32, audio.sample_rate, tag_res, out_err)) {
+    if (!audio_event_tagger_.tag_waveform(audio.mono_f32, audio.sample_rate, tag_res, out_err,
+                                          tag_opts)) {
       out_status = 500;
       return false;
     }

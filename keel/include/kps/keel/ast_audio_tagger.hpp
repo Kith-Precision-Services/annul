@@ -93,6 +93,19 @@ struct AstTagOptions {
   float silence_rms_threshold{1e-4f};
   float segment_seconds{5.0f};
   float multi_segment_min_seconds{5.0f};
+  size_t max_segments{4u};
+  bool emit_dsp_summary{false};
+};
+
+struct AudioDspSummary {
+  float duration_sec{0.0f};
+  float rms_mean{0.0f};
+  float tempo_bpm{0.0f};
+  float tempo_conf{0.0f};
+  float onsets_per_sec{0.0f};
+  float centroid_hz{0.0f};
+  std::string dynamics_label;
+  std::string brightness_label;
 };
 
 struct AstTagEntry {
@@ -113,6 +126,8 @@ struct AstTagResult {
   float rms{0.0f};
   AstSegmentTags overall;
   std::vector<AstSegmentTags> segments;
+  AudioDspSummary dsp;
+  bool has_dsp{false};
   std::string formatted;
 };
 
@@ -310,6 +325,17 @@ inline void softmax_rows_inplace(float* x, size_t rows, size_t cols) noexcept {
   return z / (1.0f + z);
 }
 
+// Periodic=false Hann window (shared by Kaldi fbank and zero-weight DSP summary).
+inline std::vector<double> build_hann_window(uint32_t frame_len) {
+  std::vector<double> w(frame_len, 0.0);
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  const double denom = static_cast<double>(std::max<uint32_t>(1u, frame_len - 1u));
+  for (uint32_t i = 0u; i < frame_len; ++i) {
+    w[i] = 0.5 - 0.5 * std::cos(kTwoPi * static_cast<double>(i) / denom);
+  }
+  return w;
+}
+
 [[nodiscard]] inline float compute_rms(std::span<const float> wave) noexcept {
   if (wave.empty()) return 0.0f;
   double ss = 0.0;
@@ -353,6 +379,286 @@ inline void softmax_rows_inplace(float* x, size_t rows, size_t cols) noexcept {
 }
 
 }  // namespace detail
+
+// Pure-C++20 zero-weight deterministic acoustic DSP summary from mono PCM.
+// Reuses detail::build_hann_window and detail::fft_r2c_power_f64 with zero external deps.
+[[nodiscard]] inline AudioDspSummary compute_audio_dsp_summary(
+    std::span<const float> mono_f32,
+    uint32_t sample_rate,
+    float silence_rms_threshold = 1e-4f) {
+  AudioDspSummary out;
+  if (mono_f32.empty() || sample_rate == 0u) return out;
+
+  out.duration_sec = static_cast<float>(mono_f32.size()) / static_cast<float>(sample_rate);
+  out.rms_mean = detail::compute_rms(mono_f32);
+  if (!std::isfinite(out.rms_mean) || out.rms_mean < silence_rms_threshold) {
+    out.dynamics_label = "silent";
+    out.brightness_label = "silent";
+    return out;
+  }
+
+  // 1. 4-segment RMS dynamic envelope.
+  if (mono_f32.size() < 4u) {
+    out.dynamics_label = "steady";
+  } else {
+    std::array<double, 4> seg_rms{};
+    double r_sum = 0.0;
+    double r_min = std::numeric_limits<double>::infinity();
+    double r_max = 0.0;
+    for (size_t s = 0u; s < 4u; ++s) {
+      const size_t i0 = (s * mono_f32.size()) / 4u;
+      const size_t i1 = ((s + 1u) * mono_f32.size()) / 4u;
+      seg_rms[s] = static_cast<double>(detail::compute_rms(mono_f32.subspan(i0, i1 - i0)));
+      r_sum += seg_rms[s];
+      r_min = std::min(r_min, seg_rms[s]);
+      r_max = std::max(r_max, seg_rms[s]);
+    }
+    const double r_mean = 0.25 * r_sum;
+    if (r_mean < 1e-6) {
+      out.dynamics_label = "silent";
+    } else {
+      const double first_half = 0.5 * (seg_rms[0] + seg_rms[1]);
+      const double second_half = 0.5 * (seg_rms[2] + seg_rms[3]);
+      const double slope = (second_half - first_half) / r_mean;
+      double var = 0.0;
+      for (double r : seg_rms) {
+        const double d = r - r_mean;
+        var += d * d;
+      }
+      const double cv = std::sqrt(0.25 * var) / r_mean;
+      const double range_norm = (r_max - r_min) / r_mean;
+      if (slope >= 0.35 && seg_rms[3] >= seg_rms[1] && seg_rms[2] >= seg_rms[0] &&
+          seg_rms[3] >= seg_rms[2] * 0.75) {
+        out.dynamics_label = "rising";
+      } else if (slope <= -0.35 && seg_rms[0] >= seg_rms[2] && seg_rms[1] >= seg_rms[3] &&
+                 seg_rms[0] >= seg_rms[1] * 0.75) {
+        out.dynamics_label = "fading";
+      } else if (cv >= 0.35 || range_norm >= 0.85) {
+        out.dynamics_label = "bursty";
+      } else {
+        out.dynamics_label = "steady";
+      }
+    }
+  }
+
+  // 2. Short-time power spectrum (20 ms Hann frame, 10 ms hop, gain-normalized).
+  const uint32_t frame_len = std::max<uint32_t>(16u, (sample_rate * 20u) / 1000u);
+  const uint32_t hop = std::max<uint32_t>(1u, (sample_rate * 10u) / 1000u);
+  if (mono_f32.size() < frame_len) {
+    out.brightness_label = "balanced";
+    return out;
+  }
+
+  uint32_t n_fft = 1u;
+  while (n_fft < frame_len) n_fft <<= 1u;
+  const uint32_t n_bins = n_fft / 2u + 1u;
+  const std::vector<double> hann = detail::build_hann_window(frame_len);
+  double hann_sum = 0.0;
+  for (double w : hann) hann_sum += w;
+  const double inv_hann_sum = (hann_sum > 0.0) ? (1.0 / hann_sum) : 1.0;
+  const double inv_hann_sum2 = inv_hann_sum * inv_hann_sum;
+  const double gain = 0.1 / static_cast<double>(out.rms_mean);
+  const double bin_hz = static_cast<double>(sample_rate) / static_cast<double>(n_fft);
+  const double inv_flux_bins = 1.0 / static_cast<double>(std::max<uint32_t>(1u, n_bins - 1u));
+  const size_t n_frames = (mono_f32.size() - frame_len) / hop + 1u;
+
+  std::vector<double> buf(n_fft, 0.0);
+  std::vector<double> re, im, power;
+  std::vector<double> prev_log_mag(n_bins, 0.0);
+  std::vector<double> onset(n_frames, 0.0);
+
+  double total_weighted_freq = 0.0;
+  double total_power = 0.0;
+  double prev_log_e = 0.0;
+
+  for (size_t t = 0u; t < n_frames; ++t) {
+    const size_t base = t * hop;
+    double mean = 0.0;
+    for (uint32_t i = 0u; i < frame_len; ++i) {
+      const double v = static_cast<double>(mono_f32[base + i]) * gain;
+      buf[i] = v;
+      mean += v;
+    }
+    mean /= static_cast<double>(frame_len);
+    for (uint32_t i = 0u; i < frame_len; ++i) {
+      buf[i] = (buf[i] - mean) * hann[i];
+    }
+    std::fill(buf.begin() + frame_len, buf.end(), 0.0);
+
+    detail::fft_r2c_power_f64(buf.data(), n_fft, re, im, power);
+
+    double frame_pow = 0.0;
+    double frame_wfreq = 0.0;
+    double flux = 0.0;
+    for (uint32_t k = 1u; k < n_bins; ++k) {
+      const double pk = power[k];
+      frame_pow += pk;
+      frame_wfreq += pk * (static_cast<double>(k) * bin_hz);
+      const double lm = std::log1p(100.0 * std::sqrt(pk) * inv_hann_sum);
+      if (t > 0u && lm > prev_log_mag[k]) {
+        flux += (lm - prev_log_mag[k]);
+      }
+      prev_log_mag[k] = lm;
+    }
+
+    const double frame_pow_norm = frame_pow * inv_hann_sum2;
+    if (frame_pow_norm > 1e-8) {
+      total_power += frame_pow;
+      total_weighted_freq += frame_wfreq;
+    }
+
+    const double log_e = std::log1p(1000.0 * frame_pow_norm);
+    if (t > 0u) {
+      const double log_e_diff = std::max(0.0, log_e - prev_log_e);
+      onset[t] = log_e_diff + 4.0 * (flux * inv_flux_bins);
+    }
+    prev_log_e = log_e;
+  }
+
+  // 3. Spectral centroid & brightness label.
+  if (total_power > 0.0) {
+    out.centroid_hz = static_cast<float>(total_weighted_freq / total_power);
+    if (out.centroid_hz < 1200.0f) {
+      out.brightness_label = "dark";
+    } else if (out.centroid_hz <= 2800.0f) {
+      out.brightness_label = "balanced";
+    } else {
+      out.brightness_label = "bright";
+    }
+  } else {
+    out.centroid_hz = 0.0f;
+    out.brightness_label = "silent";
+  }
+
+  // 4. Peak-picked onset rate from half-wave-rectified log-energy + spectral flux.
+  const double fps = static_cast<double>(sample_rate) / static_cast<double>(hop);
+  if (n_frames >= 3u) {
+    double onset_sum = 0.0;
+    double onset_max = 0.0;
+    for (double v : onset) {
+      onset_sum += v;
+      if (v > onset_max) onset_max = v;
+    }
+    const double onset_mean = onset_sum / static_cast<double>(n_frames);
+    double onset_var = 0.0;
+    for (double v : onset) {
+      const double d = v - onset_mean;
+      onset_var += d * d;
+    }
+    const double onset_std = std::sqrt(onset_var / static_cast<double>(n_frames));
+    std::vector<double> sorted_onset(onset);
+    const size_t mid = sorted_onset.size() / 2u;
+    std::nth_element(sorted_onset.begin(),
+                     sorted_onset.begin() + static_cast<std::ptrdiff_t>(mid),
+                     sorted_onset.end());
+    const double onset_median = sorted_onset[mid];
+
+    const double thresh =
+        std::max({onset_mean + 1.5 * onset_std, onset_median + 0.25, 0.25 * onset_max});
+    const size_t min_gap = std::max<size_t>(1u, static_cast<size_t>(std::llround(0.10 * fps)));
+
+    std::vector<size_t> peaks;
+    for (size_t t = 1u; t + 1u < n_frames; ++t) {
+      if (onset[t] >= thresh && onset[t] >= onset[t - 1u] && onset[t] > onset[t + 1u]) {
+        if (!peaks.empty() && (t - peaks.back()) < min_gap) {
+          if (onset[t] > onset[peaks.back()]) peaks.back() = t;
+        } else {
+          peaks.push_back(t);
+        }
+      }
+    }
+    if (out.duration_sec > 0.0f) {
+      out.onsets_per_sec = static_cast<float>(peaks.size()) / out.duration_sec;
+    }
+
+    // 5. Overlap-normalized Pearson autocorrelation tempo estimator in [60, 200] BPM.
+    if (out.duration_sec >= 2.5f && n_frames >= 16u && out.onsets_per_sec >= 0.8f &&
+        onset_var > 1e-8) {
+      std::vector<double> x(n_frames, 0.0);
+      for (size_t t = 0u; t < n_frames; ++t) x[t] = onset[t] - onset_mean;
+
+      const int lag_min = std::max(1, static_cast<int>(std::floor(fps * 60.0 / 200.0)));
+      const int lag_max =
+          std::min(static_cast<int>(n_frames) / 2, static_cast<int>(std::ceil(fps * 60.0 / 60.0)));
+      if (lag_max >= lag_min) {
+        const size_t n_lags = static_cast<size_t>(lag_max - lag_min + 1);
+        std::vector<double> corr(n_lags, 0.0);
+        double r_max = 0.0;
+        for (size_t li = 0u; li < n_lags; ++li) {
+          const size_t lag = static_cast<size_t>(lag_min) + li;
+          const size_t m = n_frames - lag;
+          double sxy = 0.0;
+          double sxx = 0.0;
+          double syy = 0.0;
+          for (size_t t = 0u; t < m; ++t) {
+            const double a = x[t];
+            const double b = x[t + lag];
+            sxy += a * b;
+            sxx += a * a;
+            syy += b * b;
+          }
+          const double denom = std::sqrt(sxx * syy);
+          const double r = (denom > 1e-12) ? std::clamp(sxy / denom, 0.0, 1.0) : 0.0;
+          corr[li] = r;
+          if (r > r_max) r_max = r;
+        }
+        if (r_max > 0.0) {
+          // Pick the shortest local-max lag within 85% of peak so double-period
+          // subharmonics (e.g. 60 BPM on a 120 BPM track) do not mask the beat period.
+          size_t best_li = 0u;
+          bool found = false;
+          for (size_t li = 0u; li < n_lags; ++li) {
+            const bool is_peak = (li == 0u || corr[li] >= corr[li - 1u]) &&
+                                 (li + 1u == n_lags || corr[li] >= corr[li + 1u]);
+            if (is_peak && corr[li] >= 0.85 * r_max) {
+              best_li = li;
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            best_li = static_cast<size_t>(
+                std::max_element(corr.begin(), corr.end()) - corr.begin());
+          }
+          double exact_lag = static_cast<double>(lag_min) + static_cast<double>(best_li);
+          if (best_li > 0u && best_li + 1u < n_lags) {
+            const double rm = corr[best_li - 1u];
+            const double r0 = corr[best_li];
+            const double rp = corr[best_li + 1u];
+            const double quad = rm - 2.0 * r0 + rp;
+            if (std::fabs(quad) > 1e-9) {
+              exact_lag += std::clamp(0.5 * (rm - rp) / quad, -0.5, 0.5);
+            }
+          }
+          const double bpm = 60.0 * fps / std::max(1.0, exact_lag);
+          out.tempo_bpm = static_cast<float>(std::clamp(bpm, 60.0, 200.0));
+          out.tempo_conf = static_cast<float>(corr[best_li]);
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+[[nodiscard]] inline std::string format_dsp_summary(const AudioDspSummary& d) {
+  if (!std::isfinite(d.rms_mean) || d.rms_mean < 1e-4f || d.dynamics_label == "silent") {
+    return {};
+  }
+  std::ostringstream oss;
+  oss << "Acoustic: ";
+  if (d.tempo_conf >= 0.35f && d.duration_sec >= 2.5f && d.tempo_bpm >= 60.0f &&
+      d.tempo_bpm <= 200.0f) {
+    oss << "~" << static_cast<int>(std::lround(d.tempo_bpm)) << " BPM, ";
+  }
+  const std::string dyn = d.dynamics_label.empty() ? "steady" : d.dynamics_label;
+  const std::string bri = d.brightness_label.empty() ? "balanced" : d.brightness_label;
+  oss << dyn << " dynamics, " << bri << " ("
+      << static_cast<int>(std::lround(std::max(0.0f, d.centroid_hz))) << " Hz), "
+      << std::fixed << std::setprecision(1) << std::max(0.0f, d.onsets_per_sec)
+      << " onsets/s";
+  return kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(oss.str());
+}
 
 class AstAudioTagger {
  public:
@@ -659,13 +965,18 @@ class AstAudioTagger {
     }
     out.overall.tags = select_top_tags(overall_probs, opts);
 
-    // Optional windowed multi-segment breakdown for clips longer than 5 s.
-    if (opts.segment_seconds > 0.0f && dur_sec > opts.multi_segment_min_seconds) {
+    // Optional windowed multi-segment breakdown (capped at opts.max_segments windows).
+    const float effective_min_sec = std::min(opts.multi_segment_min_seconds, opts.segment_seconds);
+    if (opts.segment_seconds > 0.0f && dur_sec > effective_min_sec) {
       const size_t seg_samples = std::max<size_t>(
           1u, static_cast<size_t>(std::llround(opts.segment_seconds * sr_f)));
       size_t off = 0u;
       while (off < wave.size()) {
         size_t end = std::min(wave.size(), off + seg_samples);
+        // Cap total windows gracefully when segment_seconds is fine (e.g. 2.5s up to 10s => 4).
+        if (opts.max_segments > 0u && out.segments.size() + 1u >= opts.max_segments) {
+          end = wave.size();
+        }
         // Merge a tiny trailing sliver (< 1.0 s) into the previous segment if present.
         if (wave.size() - end > 0u && wave.size() - end < static_cast<size_t>(cfg_.sampling_rate)) {
           end = wave.size();
@@ -683,6 +994,12 @@ class AstAudioTagger {
         out.segments.push_back(std::move(seg));
         off = end;
       }
+    }
+
+    if (opts.emit_dsp_summary) {
+      out.dsp = compute_audio_dsp_summary(
+          wave, static_cast<uint32_t>(cfg_.sampling_rate), opts.silence_rms_threshold);
+      out.has_dsp = true;
     }
 
     out.formatted = format_result(out);
@@ -813,6 +1130,13 @@ class AstAudioTagger {
         out += detail::format_sec_label(res.segments[i].start_sec) + "-" +
                detail::format_sec_label(res.segments[i].end_sec) + "s: " +
                sanitize_and_format_tags(res.segments[i].tags);
+      }
+    }
+    if (res.has_dsp) {
+      const std::string dsp_line = format_dsp_summary(res.dsp);
+      if (!dsp_line.empty()) {
+        out.push_back('\n');
+        out += dsp_line;
       }
     }
     return kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(out);
@@ -1131,13 +1455,7 @@ class AstAudioTagger {
     const uint32_t n_bins = fft_size_ / 2u + 1u;
     const uint32_t n_mels = static_cast<uint32_t>(cfg_.num_mel_bins);
 
-    // Periodic=false Hann window (matches torchaudio.compliance.kaldi hanning).
-    hann_window_.assign(frame_len, 0.0);
-    constexpr double kTwoPi = 6.283185307179586476925286766559;
-    const double denom = static_cast<double>(std::max<uint32_t>(1u, frame_len - 1u));
-    for (uint32_t i = 0u; i < frame_len; ++i) {
-      hann_window_[i] = 0.5 - 0.5 * std::cos(kTwoPi * static_cast<double>(i) / denom);
-    }
+    hann_window_ = detail::build_hann_window(frame_len);
 
     // Kaldi mel filterbank triangularized in mel space, norm=None.
     const double mel_min = detail::kaldi_mel(20.0);

@@ -78,6 +78,8 @@ void print_usage(const char* argv0) {
       << "  --sandwich-ask <off|auto|on>   Prepend QUESTION before long state/media (auto: >900 chars or media; default: off)\n"
       << "  --audio-event-sidecar <off|on> Optional AST audio-event tagger sidecar (default: off)\n"
       << "  --audio-event-model <dir>      AST safetensors model directory (required when sidecar is on)\n"
+      << "  --audio-event-window-s <float> AST temporal segment window in [1.0, 10.0] s (default: 5.0)\n"
+      << "  --audio-event-dsp <off|on>     Append zero-weight acoustic DSP summary line (default: off)\n"
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
       << "  --slots <N>                    Concurrent KV slots 1..16 (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
@@ -231,6 +233,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.srv.audio_event_model_path = std::string(v);
+    } else if (arg == "--audio-event-window-s") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 1.0 || d > 10.0) {
+        err = "invalid --audio-event-window-s (expected finite float in [1.0, 10.0]): " +
+              std::string(v);
+        return false;
+      }
+      opts.srv.audio_event_window_s = static_cast<float>(d);
+    } else if (arg == "--audio-event-dsp") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      const std::string lv = kps::serve::nano_mm::ascii_lower(v);
+      if (lv == "off") {
+        opts.srv.audio_event_dsp = false;
+      } else if (lv == "on") {
+        opts.srv.audio_event_dsp = true;
+      } else {
+        err = "invalid --audio-event-dsp (expected off|on): " + std::string(v);
+        return false;
+      }
     } else if (arg == "--max-body-bytes") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
