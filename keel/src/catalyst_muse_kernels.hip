@@ -11,3 +11,4 @@
 
 #include "kps/keel/muse_aql_kernels.hpp"
 #include "kps/keel/muse_hads4_kernels.hpp"
+#include "kps/keel/muse_solospec_verify_kernel.hpp"
