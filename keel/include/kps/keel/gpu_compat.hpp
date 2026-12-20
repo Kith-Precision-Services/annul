@@ -39,12 +39,109 @@
 namespace kps::keel::gpu_compat {
 using fp16_t = _Float16;
 using fp16_vec2_t = _Float16 __attribute__((ext_vector_type(2)));
+using fp16_vec8_t = _Float16 __attribute__((ext_vector_type(8)));
+using bf16_vec8_t = short __attribute__((ext_vector_type(8)));
 using bf16_vec16_t = short __attribute__((ext_vector_type(16)));
 using fp16_vec16_t = _Float16 __attribute__((ext_vector_type(16)));
 using f32_vec8_t = float __attribute__((ext_vector_type(8)));
 using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
 using i32_vec4_t = int32_t __attribute__((ext_vector_type(4)));
 using i32_vec8_t = int32_t __attribute__((ext_vector_type(8)));
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define ANNUL_AMD_GFX12 1
+#else
+#define ANNUL_AMD_GFX12 0
+#endif
+
+// Wave32 16x16x16 WMMA C/D row index mapping:
+//   - RDNA3/3.5 (gfx11xx): row = 2*k + (lane >> 4), col = lane & 15
+//   - RDNA4     (gfx12xx): row = (lane >> 4)*8 + k, col = lane & 15
+__device__ __forceinline__ int32_t wmma_row_off(int32_t lhi, int32_t k) noexcept {
+#if ANNUL_AMD_GFX12
+  return (lhi << 3) + k;
+#else
+  return k * 2 + lhi;
+#endif
+}
+
+__device__ __forceinline__ int32_t wmma_row_k(int32_t r) noexcept {
+#if ANNUL_AMD_GFX12
+  return r & 7;
+#else
+  return r >> 1;
+#endif
+}
+
+__device__ __forceinline__ int32_t wmma_row_lhi(int32_t r) noexcept {
+#if ANNUL_AMD_GFX12
+  return r >> 3;
+#else
+  return r & 1;
+#endif
+}
+
+__device__ __forceinline__ void wait_lds() noexcept {
+#if ANNUL_AMD_GFX12
+  asm volatile("s_wait_dscnt 0" ::: "memory");
+#else
+  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ f32_vec8_t wmma_f32_16x16x16_f16(
+    fp16_vec16_t a, fp16_vec16_t b, f32_vec8_t c) noexcept {
+#if ANNUL_AMD_GFX12
+  const bool hi = ((threadIdx.x & 31u) >= 16u);
+  const fp16_vec8_t ah = hi ? __builtin_shufflevector(a, a, 8, 9, 10, 11, 12, 13, 14, 15)
+                            : __builtin_shufflevector(a, a, 0, 1, 2, 3, 4, 5, 6, 7);
+  const fp16_vec8_t bh = hi ? __builtin_shufflevector(b, b, 8, 9, 10, 11, 12, 13, 14, 15)
+                            : __builtin_shufflevector(b, b, 0, 1, 2, 3, 4, 5, 6, 7);
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, bh, c);
+#else
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+}
+
+__device__ __forceinline__ f32_vec8_t wmma_f32_16x16x16_bf16(
+    bf16_vec16_t a, bf16_vec16_t b, f32_vec8_t c) noexcept {
+#if ANNUL_AMD_GFX12
+  const bool hi = ((threadIdx.x & 31u) >= 16u);
+  const bf16_vec8_t ah = hi ? __builtin_shufflevector(a, a, 8, 9, 10, 11, 12, 13, 14, 15)
+                            : __builtin_shufflevector(a, a, 0, 1, 2, 3, 4, 5, 6, 7);
+  const bf16_vec8_t bh = hi ? __builtin_shufflevector(b, b, 8, 9, 10, 11, 12, 13, 14, 15)
+                            : __builtin_shufflevector(b, b, 0, 1, 2, 3, 4, 5, 6, 7);
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ah, bh, c);
+#else
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#endif
+}
+
+template <bool ASign, bool BSign, bool Clamp>
+__device__ __forceinline__ i32_vec8_t wmma_i32_16x16x16_iu8(
+    i32_vec4_t a, i32_vec4_t b, i32_vec8_t c) noexcept {
+#if ANNUL_AMD_GFX12
+  const bool hi = ((threadIdx.x & 31u) >= 16u);
+  const i32_vec2_t ah = hi ? i32_vec2_t{a[2], a[3]} : i32_vec2_t{a[0], a[1]};
+  const i32_vec2_t bh = hi ? i32_vec2_t{b[2], b[3]} : i32_vec2_t{b[0], b[1]};
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(ASign, ah, BSign, bh, c, Clamp);
+#else
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(ASign, a, BSign, b, c, Clamp);
+#endif
+}
+
+template <bool ASign, bool BSign, bool Clamp>
+__device__ __forceinline__ i32_vec8_t wmma_i32_16x16x16_iu4(
+    i32_vec2_t a, i32_vec2_t b, i32_vec8_t c) noexcept {
+#if ANNUL_AMD_GFX12
+  const bool hi = ((threadIdx.x & 31u) >= 16u);
+  const int32_t ah = hi ? a[1] : a[0];
+  const int32_t bh = hi ? b[1] : b[0];
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32_gfx12(ASign, ah, BSign, bh, c, Clamp);
+#else
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(ASign, a, BSign, b, c, Clamp);
+#endif
+}
 }  // namespace kps::keel::gpu_compat
 
 #elif defined(__CUDACC__)
@@ -826,26 +923,26 @@ __device__ __forceinline__ void wmma_i32_16x16x32_iu4_acc(
     bool a_signed, uint4 a, bool b_signed, uint4 b, i32_vec8_t& c) noexcept {
 #if defined(__CUDACC__)
   annul_cuda_mma_i4_16x16x32_acc(a_signed, a, b_signed, b, c);
-#elif defined(__gfx1151__)
+#elif defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
   const i32_vec2_t a0 = {static_cast<int32_t>(a.x), static_cast<int32_t>(a.y)};
   const i32_vec2_t a1 = {static_cast<int32_t>(a.z), static_cast<int32_t>(a.w)};
   const i32_vec2_t b0 = {static_cast<int32_t>(b.x), static_cast<int32_t>(b.y)};
   const i32_vec2_t b1 = {static_cast<int32_t>(b.z), static_cast<int32_t>(b.w)};
   if (a_signed) {
     if (b_signed) {
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, true, b0, c, false);
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, true, b1, c, false);
+      c = wmma_i32_16x16x16_iu4<true, true, false>(a0, b0, c);
+      c = wmma_i32_16x16x16_iu4<true, true, false>(a1, b1, c);
     } else {
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, false, b0, c, false);
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, false, b1, c, false);
+      c = wmma_i32_16x16x16_iu4<true, false, false>(a0, b0, c);
+      c = wmma_i32_16x16x16_iu4<true, false, false>(a1, b1, c);
     }
   } else {
     if (b_signed) {
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a0, true, b0, c, false);
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a1, true, b1, c, false);
+      c = wmma_i32_16x16x16_iu4<false, true, false>(a0, b0, c);
+      c = wmma_i32_16x16x16_iu4<false, true, false>(a1, b1, c);
     } else {
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a0, false, b0, c, false);
-      c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(false, a1, false, b1, c, false);
+      c = wmma_i32_16x16x16_iu4<false, false, false>(a0, b0, c);
+      c = wmma_i32_16x16x16_iu4<false, false, false>(a1, b1, c);
     }
   }
 #else
@@ -860,6 +957,28 @@ __device__ __forceinline__ i32_vec8_t wmma_i32_16x16x32_iu4_finish(i32_vec8_t c)
   return c;
 #endif
 }
+
+#if defined(__CUDACC__)
+__device__ __forceinline__ int32_t wmma_row_off(int32_t lhi, int32_t k) noexcept {
+  return k * 2 + lhi;
+}
+__device__ __forceinline__ int32_t wmma_row_k(int32_t r) noexcept { return r >> 1; }
+__device__ __forceinline__ int32_t wmma_row_lhi(int32_t r) noexcept { return r & 1; }
+__device__ __forceinline__ void wait_lds() noexcept { __syncwarp(); }
+__device__ __forceinline__ f32_vec8_t wmma_f32_16x16x16_f16(
+    fp16_vec16_t a, fp16_vec16_t b, f32_vec8_t c) noexcept {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+__device__ __forceinline__ f32_vec8_t wmma_f32_16x16x16_bf16(
+    bf16_vec16_t a, bf16_vec16_t b, f32_vec8_t c) noexcept {
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+template <bool ASign, bool BSign, bool Clamp>
+__device__ __forceinline__ i32_vec8_t wmma_i32_16x16x16_iu4(
+    i32_vec2_t a, i32_vec2_t b, i32_vec8_t c) noexcept {
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(ASign, a, BSign, b, c, Clamp);
+}
+#endif
 
 }  // namespace kps::keel::gpu_compat
 #endif
