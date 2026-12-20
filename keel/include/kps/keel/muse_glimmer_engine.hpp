@@ -3436,8 +3436,10 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* embed_norm = nullptr;
     const GpuKernelInfo* centered_rmsnorm = nullptr;
     const GpuKernelInfo* centered_rmsnorm_q8 = nullptr;
+    const GpuKernelInfo* centered_rmsnorm_had128 = nullptr;
     const GpuKernelInfo* quant_x_q8_1 = nullptr;
     const GpuKernelInfo* post_res_pre_norm = nullptr;
+    const GpuKernelInfo* post_res_pre_norm_had128 = nullptr;
     const GpuKernelInfo* mxfp4_gemv_m1 = nullptr;
     const GpuKernelInfo* mxfp4_gemv_m1_q8 = nullptr;
     const GpuKernelInfo* mxfp4_gemv_m2 = nullptr;
@@ -3556,6 +3558,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* swiglu_had128_s4_gsum = nullptr;
     const GpuKernelInfo* had128s4_gemv_m1_q8 = nullptr;
     const GpuKernelInfo* had128s4_mlp_gu_swiglu_m1_q8 = nullptr;
+    const GpuKernelInfo* had128s4_mlp_gu_swiglu_iu4 = nullptr;
     const GpuKernelInfo* had128s4_wmma16_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma32_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma64_int8 = nullptr;
@@ -3763,6 +3766,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mlp_down_sparse_reduce", k_.mlp_down_sparse_reduce);
     (void)try_find_sub("k_muse_had128s4_splitk_reduce", k_.had128s4_splitk_reduce);
     (void)try_find_sub("k_muse_had128s4_wmma32_wide", k_.had128s4_wmma32_wide);
+    (void)try_find_sub("k_muse_centered_rmsnorm_had128", k_.centered_rmsnorm_had128);
+    (void)try_find_sub("k_muse_post_res_pre_norm_had128", k_.post_res_pre_norm_had128);
+    (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu_iu4", k_.had128s4_mlp_gu_swiglu_iu4);
 #endif
     err.clear();
     return find_sub("k_muse_centered_rmsnorm_q8", k_.centered_rmsnorm_q8) &&
@@ -7416,11 +7422,53 @@ class MuseGlimmerEngine {
         }
       }
 
-      // 2. First active layer pre-attention centered RMSNorm (+ Q8_1 when MXFP4 uses INT8/Q8_1)
+      // 2. First active layer pre-attention centered RMSNorm (+ Q8_1 or fused Had128 quant)
+      const float iu4_clip = (opts_.prefill_iu4_clip > 0.0f) ? opts_.prefill_iu4_clip : 0.90f;
+      auto can_had128_iu4 = [&](int32_t K_dim, bool has_lora) -> bool {
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+        return had128s4_iu4_kernels_ready_ && mode == ForwardMode::Standard &&
+               M >= 128 && (K_dim % 128 == 0) && !has_lora;
+#else
+        (void)K_dim; (void)has_lora;
+        return false;
+#endif
+      };
+      bool had128_norm_ready = false;
+      const bool first_has_lora =
+          (runtime_lora_loaded_ && static_cast<size_t>(first_l) < runtime_lora_dev_layers_.size() &&
+           runtime_lora_dev_layers_[static_cast<size_t>(first_l)].has_any) ||
+          (M_lora > 0);
+      const bool first_want_had128 =
+          (dev_layers_[static_cast<size_t>(first_l)].qkvg.kind == DevMatKind::Had128S4H75) &&
+          (k_.centered_rmsnorm_had128 != nullptr) &&
+          (k_.post_res_pre_norm_had128 != nullptr) &&
+          (D % 128 == 0);
       const bool first_want_q8 =
           want_mxfp4_q8 && (dev_layers_[static_cast<size_t>(first_l)].qkvg.kind == DevMatKind::Mxfp4Soa);
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-      if (first_want_q8) {
+      if (first_want_had128) {
+        const bool use_iu4_0 = can_had128_iu4(D, first_has_lora);
+        const uint64_t out_f32_0 = first_has_lora ? sc_va(sc_.norm_f32_off) : 0ull;
+        const uint64_t x_gs_0 = sc_va(sc_.act_q8_d_off) +
+                                static_cast<size_t>(M) * static_cast<size_t>(D >> 7) * sizeof(float);
+        if (!emit(k_.centered_rmsnorm_had128, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                           kp.push_ptr(dev_layers_[static_cast<size_t>(first_l)].input_ln, err) &&
+                           kp.push_ptr(out_f32_0, err) &&
+                           kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                           kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                           kp.push_ptr(x_gs_0, err) &&
+                           kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                           kp.push<float>(arch_.rms_norm_eps, err) &&
+                           kp.push<int32_t>(use_iu4_0 ? 1 : 0, err) &&
+                           kp.push<float>(iu4_clip, err);
+                  })) {
+          return false;
+        }
+        had128_norm_ready = true;
+      } else if (first_want_q8) {
         if (!emit(k_.centered_rmsnorm_q8, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -7438,7 +7486,10 @@ class MuseGlimmerEngine {
       } else
 #endif
       {
+        (void)can_had128_iu4;
         (void)first_want_q8;
+        (void)first_want_had128;
+        (void)first_has_lora;
         if (!emit(k_.centered_rmsnorm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -7453,7 +7504,6 @@ class MuseGlimmerEngine {
         }
       }
 
-      const float iu4_clip = (opts_.prefill_iu4_clip > 0.0f) ? opts_.prefill_iu4_clip : 0.90f;
       const bool fast_iu4 = prefill_iu4_ready_;
       const bool fast_iu8 = prefill_iu8_ready_;
       const int32_t fast_col_align = fast_iu4 ? 128 : 256;
@@ -7537,9 +7587,15 @@ class MuseGlimmerEngine {
           return push_m_args_to(kp, y_va, add_res);
         };
         if (use_iu4) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           return emit(k_.had128s4_wmma128x128_iu4,
                       static_cast<uint32_t>((N_dim + 127) / 128),
                       static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
+#else
+          return emit(k_.had128s4_wmma128x128_iu4,
+                      static_cast<uint32_t>((N_dim + 127) / 128),
+                      static_cast<uint32_t>((M + 127) / 128), 1, 512, 1, 1, push_m_args);
+#endif
         }
         if (M == 1) {
           const uint32_t gemv_gx = static_cast<uint32_t>((N_dim + 7) / 8);
@@ -7649,15 +7705,15 @@ class MuseGlimmerEngine {
       auto emit_had128s4_linear = [&](const DevMatrix& mat, uint64_t x_f32_va,
                                       uint64_t x_q_va, uint64_t x_d_va,
                                       uint64_t y_va, int32_t add_res, bool has_lora,
-                                      uint64_t splitk_buf_va = 0ull) -> bool {
+                                      uint64_t splitk_buf_va = 0ull,
+                                      bool prequant_ready = false) -> bool {
         const int32_t K_dim = mat.cols;
         const uint32_t gx = static_cast<uint32_t>(((K_dim >> 7) + 7) / 8);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
         const uint64_t x_gs_va = x_d_va + static_cast<size_t>(M) * static_cast<size_t>(K_dim >> 7) * sizeof(float);
-        const bool use_iu4 = had128s4_iu4_kernels_ready_ && mode == ForwardMode::Standard &&
-                             M >= 128 && (K_dim % 128 == 0) && !has_lora;
-        const bool q_ok = use_iu4
+        const bool use_iu4 = can_had128_iu4(K_dim, has_lora);
+        const bool q_ok = prequant_ready ? true : (use_iu4
             ? emit(k_.quant_x_had128_s4_gsum, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
                    [&](GpuArgPacker& kp) {
                      return kp.push_ptr(x_f32_va, err) && kp.push_ptr(x_q_va, err) &&
@@ -7670,10 +7726,10 @@ class MuseGlimmerEngine {
                      return kp.push_ptr(x_f32_va, err) && kp.push_ptr(x_q_va, err) &&
                             kp.push_ptr(x_d_va, err) && kp.push_ptr(x_gs_va, err) &&
                             kp.push<int32_t>(M, err) && kp.push<int32_t>(K_dim, err);
-                   });
+                   }));
         return q_ok && emit_had128s4_gemm(mat, use_iu4, x_q_va, x_d_va, x_gs_va, y_va, add_res, splitk_buf_va);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-        (void)x_q_va; (void)x_d_va; (void)has_lora; (void)splitk_buf_va;
+        (void)x_q_va; (void)x_d_va; (void)has_lora; (void)splitk_buf_va; (void)prequant_ready;
         const uint64_t x_rot_va = sc_va(sc_.had_x_f16_off);
         const bool q_ok = emit(k_.fwht128_f16, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
                                [&](GpuArgPacker& kp) {
@@ -7730,9 +7786,11 @@ class MuseGlimmerEngine {
         // 3a. Fused Q + Gate + K + V projection (+ optional SoloSpec LoRA)
         const bool layer_has_lora = (rt_l != nullptr) || (M_lora > 0);
         if (dl.qkvg.kind == DevMatKind::Had128S4H75) {
+          const bool qkvg_preq = had128_norm_ready;
+          had128_norm_ready = false;
           if (!emit_had128s4_linear(dl.qkvg, sc_va(sc_.norm_f32_off),
                                     sc_va(sc_.act_q8_qs_off), sc_va(sc_.act_q8_d_off),
-                                    sc_va(sc_.qkvg_off), 0, layer_has_lora)) {
+                                    sc_va(sc_.qkvg_off), 0, layer_has_lora, 0ull, qkvg_preq)) {
             return false;
           }
         } else if (can_iu4(l, dl.qkvg, layer_has_lora)) {
@@ -8403,38 +8461,80 @@ class MuseGlimmerEngine {
           }
         }
 
-        // 3e. FUSED post_attention_layernorm + residual + pre_feedforward_layernorm (+ Q8_1 when want_mxfp4_q8)
-        const bool use_iu4_mlp_gu = can_iu4(l, dl.mlp_gu, rt_l != nullptr && rt_l->has_mlp_gu);
+        // 3e. FUSED post_attention_layernorm + residual + pre_feedforward_layernorm (+ Had128 or Q8_1)
+        const bool rt_has_mlp_gu_pre = (rt_l != nullptr && rt_l->has_mlp_gu);
+        const DevLoraLayer* ss_l_pre =
+            (M_lora > 0 && static_cast<size_t>(l) < solospec_dev_layers_.size())
+                ? &solospec_dev_layers_[static_cast<size_t>(l)]
+                : nullptr;
+        const bool ss_has_mlp_gu_pre =
+            (ss_l_pre != nullptr && (ss_l_pre->ffn_gate.valid() || ss_l_pre->ffn_up.valid()));
+        const bool mlp_gu_has_lora = rt_has_mlp_gu_pre || ss_has_mlp_gu_pre;
+        (void)mlp_gu_has_lora;
+        const bool use_iu4_mlp_gu = can_iu4(l, dl.mlp_gu, rt_has_mlp_gu_pre);
         const bool skip_pf_f16 = use_iu4_mlp_gu ||
-            (dl.mlp_gu.kind == DevMatKind::Had128S4H75 && !(rt_l != nullptr && rt_l->has_mlp_gu));
+            (dl.mlp_gu.kind == DevMatKind::Had128S4H75 && !rt_has_mlp_gu_pre);
         uint64_t pre_ffn_qs = 0ull, pre_ffn_qd = 0ull;
+        bool had128_mlp_ready = false;
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-        if (!use_iu4_mlp_gu && want_mxfp4_q8 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa) {
-          pre_ffn_qs = sc_va(sc_.act_q8_qs_off);
-          pre_ffn_qd = sc_va(sc_.act_q8_d_off);
+        if (dl.mlp_gu.kind == DevMatKind::Had128S4H75 &&
+            k_.post_res_pre_norm_had128 != nullptr && (D % 128 == 0)) {
+          const bool use_iu4_m = can_had128_iu4(D, mlp_gu_has_lora);
+          const uint64_t pf_f32 = mlp_gu_has_lora ? sc_va(sc_.norm_f32_off) : 0ull;
+          const uint64_t x_gs_m = sc_va(sc_.act_q8_d_off) +
+                                  static_cast<size_t>(M) * static_cast<size_t>(D >> 7) * sizeof(float);
+          if (!emit(k_.post_res_pre_norm_had128, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                             kp.push_ptr(sc_va(sc_.delta_off), err) &&
+                             kp.push_ptr(dl.post_attn_ln, err) &&
+                             kp.push_ptr(dl.pre_ffn_ln, err) &&
+                             kp.push_ptr(pf_f32, err) &&
+                             kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                             kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                             kp.push_ptr(x_gs_m, err) &&
+                             kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                             kp.push<int32_t>(0, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<float>(arch_.post_norm_eps, err) &&
+                             kp.push<float>(arch_.rms_norm_eps, err) &&
+                             kp.push<int32_t>(1, err) &&
+                             kp.push<int32_t>(use_iu4_m ? 1 : 0, err) &&
+                             kp.push<float>(iu4_clip, err);
+                    })) {
+            return false;
+          }
+          had128_mlp_ready = true;
+        } else {
+          if (!use_iu4_mlp_gu && want_mxfp4_q8 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa) {
+            pre_ffn_qs = sc_va(sc_.act_q8_qs_off);
+            pre_ffn_qd = sc_va(sc_.act_q8_d_off);
+          }
+#endif
+          if (!emit(k_.post_res_pre_norm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      const uint64_t pf_f16 = skip_pf_f16 ? 0ull : sc_va(sc_.act_f16_off);
+                      const uint64_t pf_bf16 = skip_pf_f16 ? 0ull : sc_va(sc_.act_bf16_off);
+                      return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                             kp.push_ptr(sc_va(sc_.delta_off), err) &&
+                             kp.push_ptr(dl.post_attn_ln, err) &&
+                             kp.push_ptr(dl.pre_ffn_ln, err) &&
+                             kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
+                             kp.push_ptr(pf_f16, err) &&
+                             kp.push_ptr(pf_bf16, err) &&
+                             kp.push_ptr(pre_ffn_qs, err) && kp.push_ptr(pre_ffn_qd, err) &&
+                             kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                             kp.push<int32_t>(0, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<float>(arch_.post_norm_eps, err) &&
+                             kp.push<float>(arch_.rms_norm_eps, err) &&
+                             kp.push<int32_t>(1, err);
+                    })) {
+            return false;
+          }
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
         }
 #endif
-        if (!emit(k_.post_res_pre_norm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
-                  [&](GpuArgPacker& kp) {
-                    const uint64_t pf_f16 = skip_pf_f16 ? 0ull : sc_va(sc_.act_f16_off);
-                    const uint64_t pf_bf16 = skip_pf_f16 ? 0ull : sc_va(sc_.act_bf16_off);
-                    return kp.push_ptr(sc_va(sc_.h_off), err) &&
-                           kp.push_ptr(sc_va(sc_.delta_off), err) &&
-                           kp.push_ptr(dl.post_attn_ln, err) &&
-                           kp.push_ptr(dl.pre_ffn_ln, err) &&
-                           kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
-                           kp.push_ptr(pf_f16, err) &&
-                           kp.push_ptr(pf_bf16, err) &&
-                           kp.push_ptr(pre_ffn_qs, err) && kp.push_ptr(pre_ffn_qd, err) &&
-                           kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
-                           kp.push<int32_t>(0, err) &&
-                           kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
-                           kp.push<float>(arch_.post_norm_eps, err) &&
-                           kp.push<float>(arch_.rms_norm_eps, err) &&
-                           kp.push<int32_t>(1, err);
-                  })) {
-          return false;
-        }
         if (opts_.profile_phases) {
           if (!burst.flush(err)) return false;
           const auto tp1 = std::chrono::steady_clock::now();
@@ -8458,14 +8558,15 @@ class MuseGlimmerEngine {
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
           const uint64_t x_gs_va = sc_va(sc_.act_q8_d_off) + static_cast<size_t>(D >> 7) * sizeof(float);
           const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) + static_cast<size_t>(H >> 7) * sizeof(float);
-          if (!emit(k_.quant_x_had128_q8_gsum, static_cast<uint32_t>(((D >> 7) + 7) / 8), 1, 1, 256, 1, 1,
+          if ((!had128_mlp_ready &&
+               !emit(k_.quant_x_had128_q8_gsum, static_cast<uint32_t>(((D >> 7) + 7) / 8), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
                              kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
                              kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
                              kp.push_ptr(x_gs_va, err) &&
                              kp.push<int32_t>(1, err) && kp.push<int32_t>(D, err);
-                    }) ||
+                    })) ||
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
               !emit(k_.had128s4_mlp_gu_swiglu_m1_q8, static_cast<uint32_t>((H + 127) / 128), 1, 1, 256, 1, 1,
 #else
@@ -8779,10 +8880,60 @@ class MuseGlimmerEngine {
           }
 #endif
         } else {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+          const bool use_fused_gu_swiglu =
+              (dl.mlp_gu.kind == DevMatKind::Had128S4H75) &&
+              (dl.mlp_down.kind == DevMatKind::Had128S4H75) &&
+              (k_.had128s4_mlp_gu_swiglu_iu4 != nullptr) &&
+              can_had128_iu4(D, rt_has_mlp_gu || ss_has_mlp_gu) &&
+              !rt_has_mlp_down && !ss_has_mlp_down &&
+              (H % 128 == 0) && ((D % 128) == 0);
+          if (use_fused_gu_swiglu) {
+            const uint64_t x_gs_va = sc_va(sc_.act_q8_d_off) +
+                                     static_cast<size_t>(M) * static_cast<size_t>(D >> 7) * sizeof(float);
+            const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) +
+                                       static_cast<size_t>(M) * static_cast<size_t>(H >> 7) * sizeof(float);
+            const uint32_t qgx = static_cast<uint32_t>(((D >> 7) + 7) / 8);
+            const bool q_ok = had128_mlp_ready ? true :
+                emit(k_.quant_x_had128_s4_gsum, qgx, static_cast<uint32_t>(M), 1, 256, 1, 1,
+                     [&](GpuArgPacker& kp) {
+                       return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
+                              kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                              kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                              kp.push_ptr(x_gs_va, err) &&
+                              kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                              kp.push<float>(iu4_clip, err);
+                     });
+            if (!q_ok ||
+                !emit(k_.had128s4_mlp_gu_swiglu_iu4,
+                      static_cast<uint32_t>(H / 128),
+                      static_cast<uint32_t>((M + 127) / 128), 1, 512, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(dl.mlp_gu.va, err) &&
+                               kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                               kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                               kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                               kp.push_ptr(x_gs_va, err) &&
+                               kp.push_ptr(sc_va(sc_.mlp_q8_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.mlp_q8_d_off), err) &&
+                               kp.push_ptr(mlp_gs_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err) &&
+                               kp.push<int32_t>(D, err) && kp.push<float>(iu4_clip, err);
+                      }) ||
+                !emit_had128s4_gemm(dl.mlp_down, /*use_iu4=*/true,
+                                    sc_va(sc_.mlp_q8_qs_off), sc_va(sc_.mlp_q8_d_off), mlp_gs_va,
+                                    sc_va(sc_.delta_off), 0, 0ull)) {
+              return false;
+            }
+          } else
+#endif
+          {
           if (dl.mlp_gu.kind == DevMatKind::Had128S4H75) {
             if (!emit_had128s4_linear(dl.mlp_gu, sc_va(sc_.norm_f32_off),
                                       sc_va(sc_.act_q8_qs_off), sc_va(sc_.act_q8_d_off),
-                                      sc_va(sc_.mlp_gu_off), 0, rt_has_mlp_gu)) {
+                                      sc_va(sc_.mlp_gu_off), 0, rt_has_mlp_gu, 0ull,
+                                      had128_mlp_ready)) {
               return false;
             }
           } else if (use_iu4_mlp_gu) {
@@ -8938,6 +9089,7 @@ class MuseGlimmerEngine {
               return false;
             }
           }
+          }
         }
         if (rt_has_mlp_down) {
           if (!emit_runtime_lora_sites(burst, rt_l, MuseRuntimeLoraProj::MlpDown,
@@ -9009,25 +9161,69 @@ class MuseGlimmerEngine {
             tap_stride = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
           }
         }
-        if (!emit(k_.post_res_pre_norm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
-                  [&](GpuArgPacker& kp) {
-                    return kp.push_ptr(sc_va(sc_.h_off), err) &&
-                           kp.push_ptr(sc_va(sc_.delta_off), err) &&
-                           kp.push_ptr(dl.post_ffn_ln, err) &&
-                           kp.push_ptr(next_norm_w, err) &&
-                           kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
-                           kp.push_ptr(next_f16, err) &&
-                           kp.push_ptr(next_bf16, err) &&
-                           kp.push_ptr(out_qs, err) && kp.push_ptr(out_qd, err) &&
-                           kp.push_ptr(tap_va, err) &&
-                           kp.push_ptr(tap_f16_va, err) &&
-                           kp.push<int32_t>(tap_stride, err) &&
-                           kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
-                           kp.push<float>(arch_.post_norm_eps, err) &&
-                           kp.push<float>(arch_.rms_norm_eps, err) &&
-                           kp.push<int32_t>(next_centered, err);
-                  })) {
-          return false;
+        const bool next_has_lora_had =
+            !is_last_active &&
+            ((runtime_lora_loaded_ && static_cast<size_t>(next_l) < runtime_lora_dev_layers_.size() &&
+              runtime_lora_dev_layers_[static_cast<size_t>(next_l)].has_any) ||
+             (M_lora > 0));
+        const bool next_want_had128 =
+            !is_last_active &&
+            (dev_layers_[static_cast<size_t>(next_l)].qkvg.kind == DevMatKind::Had128S4H75) &&
+            (k_.post_res_pre_norm_had128 != nullptr) && (D % 128 == 0);
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
+        if (next_want_had128) {
+          const bool use_iu4_n = can_had128_iu4(D, next_has_lora_had);
+          const uint64_t next_f32 = next_has_lora_had ? sc_va(sc_.norm_f32_off) : 0ull;
+          const uint64_t x_gs_n = sc_va(sc_.act_q8_d_off) +
+                                  static_cast<size_t>(M) * static_cast<size_t>(D >> 7) * sizeof(float);
+          if (!emit(k_.post_res_pre_norm_had128, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                             kp.push_ptr(sc_va(sc_.delta_off), err) &&
+                             kp.push_ptr(dl.post_ffn_ln, err) &&
+                             kp.push_ptr(next_norm_w, err) &&
+                             kp.push_ptr(next_f32, err) &&
+                             kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                             kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                             kp.push_ptr(x_gs_n, err) &&
+                             kp.push_ptr(tap_va, err) &&
+                             kp.push_ptr(tap_f16_va, err) &&
+                             kp.push<int32_t>(tap_stride, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<float>(arch_.post_norm_eps, err) &&
+                             kp.push<float>(arch_.rms_norm_eps, err) &&
+                             kp.push<int32_t>(next_centered, err) &&
+                             kp.push<int32_t>(use_iu4_n ? 1 : 0, err) &&
+                             kp.push<float>(iu4_clip, err);
+                    })) {
+            return false;
+          }
+          had128_norm_ready = true;
+        } else
+#endif
+        {
+          (void)next_want_had128;
+          (void)next_has_lora_had;
+          if (!emit(k_.post_res_pre_norm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                             kp.push_ptr(sc_va(sc_.delta_off), err) &&
+                             kp.push_ptr(dl.post_ffn_ln, err) &&
+                             kp.push_ptr(next_norm_w, err) &&
+                             kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
+                             kp.push_ptr(next_f16, err) &&
+                             kp.push_ptr(next_bf16, err) &&
+                             kp.push_ptr(out_qs, err) && kp.push_ptr(out_qd, err) &&
+                             kp.push_ptr(tap_va, err) &&
+                             kp.push_ptr(tap_f16_va, err) &&
+                             kp.push<int32_t>(tap_stride, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<float>(arch_.post_norm_eps, err) &&
+                             kp.push<float>(arch_.rms_norm_eps, err) &&
+                             kp.push<int32_t>(next_centered, err);
+                    })) {
+            return false;
+          }
         }
         if (opts_.profile_phases) {
           if (!burst.flush(err)) return false;
