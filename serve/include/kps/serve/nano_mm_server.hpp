@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "kps/keel/ast_audio_tagger.hpp"
 #include "kps/keel/catalyst_cuda_runtime.hpp"
 #include "kps/keel/gemma4_arch.hpp"
 #include "kps/keel/gemma4_audio.hpp"
@@ -54,7 +55,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -292,6 +295,18 @@ struct ParsedMediaRequest {
   return true;
 }
 
+using AudioEventHook = std::function<bool(
+    const kps::keel::gemma4::MediaInputPayload&, std::string&, int&, std::string&)>;
+
+inline void append_sanitized_audio_event_text(std::string& dst, std::string_view raw_text) {
+  const std::string cleaned =
+      trim_ws(kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(raw_text));
+  if (!cleaned.empty()) {
+    if (!dst.empty()) dst.push_back('\n');
+    dst += cleaned;
+  }
+}
+
 [[nodiscard]] inline bool ingest_one_media_object(
     const kps::keel::gemma4::JsonValue& item,
     size_t idx,
@@ -302,7 +317,8 @@ struct ParsedMediaRequest {
     const kps::keel::gemma4::IngestToolRegistry* tools = nullptr,
     bool allow_video_audio = true,
     bool allow_vision = true,
-    size_t* out_raw_decoded_bytes = nullptr) {
+    size_t* out_raw_decoded_bytes = nullptr,
+    const AudioEventHook* audio_event_hook = nullptr) {
   if (out_raw_decoded_bytes) *out_raw_decoded_bytes = 0u;
   if (!item.as_object()) {
     http_status = 400;
@@ -352,6 +368,14 @@ struct ParsedMediaRequest {
       out.payloads.push_back(std::move(ing.payloads[i]));
       out.target_soft_tokens.push_back(
           i < ing.target_soft_tokens.size() ? ing.target_soft_tokens[i] : 0u);
+      if (audio_event_hook && *audio_event_hook &&
+          out.kinds_order.back() == kps::keel::gemma4::MediaKind::Audio) {
+        std::string ev_text;
+        if (!(*audio_event_hook)(out.payloads.back(), ev_text, http_status, err)) {
+          return false;
+        }
+        append_sanitized_audio_event_text(out.extracted_text, ev_text);
+      }
     }
     out.prompt_markers += ing.prompt_markers;
     for (const auto& b : ing.bundles) {
@@ -376,6 +400,13 @@ struct ParsedMediaRequest {
   const size_t raw_sz = payload.bytes.size();
   if (out_raw_decoded_bytes) *out_raw_decoded_bytes = raw_sz;
   const auto k = payload.kind;
+  if (audio_event_hook && *audio_event_hook && k == kps::keel::gemma4::MediaKind::Audio) {
+    std::string ev_text;
+    if (!(*audio_event_hook)(payload, ev_text, http_status, err)) {
+      return false;
+    }
+    append_sanitized_audio_event_text(out.extracted_text, ev_text);
+  }
   out.kinds_order.push_back(k);
   out.payloads.push_back(std::move(payload));
   out.target_soft_tokens.push_back(0u);
@@ -393,7 +424,8 @@ struct ParsedMediaRequest {
     bool allow_video_audio = true,
     bool allow_vision = true,
     size_t existing_items = 0u,
-    size_t existing_raw_bytes = 0u) {
+    size_t existing_raw_bytes = 0u,
+    const AudioEventHook* audio_event_hook = nullptr) {
   out = {};
   if (!media_val || media_val->is_null()) return true;
   const auto* arr = media_val->as_array();
@@ -419,7 +451,7 @@ struct ParsedMediaRequest {
     size_t raw_item_bytes = 0u;
     if (!ingest_one_media_object((*arr)[idx], existing_items + idx, out, http_status, err,
                                  max_decoded_bytes - consumed_bytes, tools, allow_video_audio,
-                                 allow_vision, &raw_item_bytes)) {
+                                 allow_vision, &raw_item_bytes, audio_event_hook)) {
       return false;
     }
     consumed_bytes += raw_item_bytes;
@@ -478,6 +510,8 @@ struct NanoMmServerConfig {
   bool loop_passes_explicit{false};
   int32_t choice_perms{1};  // 0=auto min(K, 4), 1=off (exact parity), 2..10=cyclic rotations
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
+  bool audio_event_sidecar{false};
+  std::string audio_event_model_path;
   uint64_t max_body_bytes{32ull << 20};
   std::vector<uint8_t> scope_hmac_key;
   bool require_authenticated_scope{false};
@@ -565,6 +599,16 @@ class NanoMmServer {
       err = "NanoMmServer: --choice-perms (" + std::to_string(cfg_.choice_perms) +
             ") out of bounds [0, 10] (0=auto, 1=off)";
       return false;
+    }
+    if (cfg_.audio_event_sidecar && cfg_.audio_event_model_path.empty()) {
+      err = "NanoMmServer: --audio-event-sidecar on requires --audio-event-model <dir>";
+      return false;
+    }
+    if (!cfg_.audio_event_model_path.empty()) {
+      if (!audio_event_tagger_.load(cfg_.audio_event_model_path, err)) {
+        return false;
+      }
+      audio_event_ready_ = audio_event_tagger_.loaded();
     }
 
     // Initialize requested hardware runtime.
@@ -789,6 +833,8 @@ class NanoMmServer {
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
     out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
+    out += ",\"audio_event_sidecar\":" + json_quote(cfg_.audio_event_sidecar ? "on" : "off");
+    out += ",\"audio_event_ready\":" + std::string(audio_event_ready_ ? "true" : "false");
     out += ",\"prompt_style\":" + json_quote(prompt_style_);
     out += ",\"route_path\":" + json_quote(cfg_.route_path);
     out += ",\"route_profile_loaded\":" + std::string(route_profile_.loaded() ? "true" : "false");
@@ -901,6 +947,14 @@ class NanoMmServer {
       return error_result(lp_status, lp_err, "invalid_request_error");
     }
 
+    bool req_audio_event_sidecar = cfg_.audio_event_sidecar;
+    int ae_status = 200;
+    std::string ae_err;
+    if (!parse_audio_event_sidecar(root, req_audio_event_sidecar, ae_status, ae_err)) {
+      return error_result(ae_status, ae_err, "invalid_request_error");
+    }
+    const AudioEventHook audio_event_hook = make_audio_event_hook(req_audio_event_sidecar);
+
     int32_t max_tokens = 128;
     if (const auto mt = root.get_i64("max_tokens")) {
       if (*mt < 1 || *mt > cfg_.max_ctx) {
@@ -1003,10 +1057,23 @@ class NanoMmServer {
               }
               total_media_items += 1u;
               total_media_raw_bytes += mp.bytes.size();
+              std::string ev_text;
+              if (audio_event_hook) {
+                int ev_st = 200;
+                std::string ev_err;
+                if (!audio_event_hook(mp, ev_text, ev_st, ev_err)) {
+                  return error_result(ev_st, ev_err, "invalid_request_error");
+                }
+              }
               parsed_media.kinds_order.push_back(mp.kind);
               parsed_media.payloads.push_back(std::move(mp));
               parsed_media.target_soft_tokens.push_back(0u);
               prompt_text += "<|audio|>";
+              if (!ev_text.empty()) {
+                std::string cleaned_ev;
+                append_sanitized_audio_event_text(cleaned_ev, ev_text);
+                if (!cleaned_ev.empty()) prompt_text += "\n" + cleaned_ev + "\n";
+              }
             } else if (pt == "image" || pt == "audio" || pt == "video" || pt == "pdf" ||
                        pt == "document") {
               std::string berr;
@@ -1019,7 +1086,8 @@ class NanoMmServer {
               size_t raw_item_bytes = 0u;
               if (!ingest_one_media_object(part, total_media_items, part_res, st, perr,
                                            max_media_bytes - total_media_raw_bytes, &ingest_tools_,
-                                           audio_ready_, vision_ready_, &raw_item_bytes)) {
+                                           audio_ready_, vision_ready_, &raw_item_bytes,
+                                           audio_event_hook ? &audio_event_hook : nullptr)) {
                 return error_result(st, perr, "invalid_request_error");
               }
               total_media_items += 1u;
@@ -1057,7 +1125,8 @@ class NanoMmServer {
       std::string merr;
       if (!parse_media_array_json(top_m, extra, st, merr, max_media_bytes,
                                   &ingest_tools_, audio_ready_, vision_ready_,
-                                  total_media_items, total_media_raw_bytes)) {
+                                  total_media_items, total_media_raw_bytes,
+                                  audio_event_hook ? &audio_event_hook : nullptr)) {
         return error_result(st, merr, "invalid_request_error");
       }
       for (size_t i = 0; i < extra.payloads.size(); ++i) {
@@ -1759,6 +1828,92 @@ class NanoMmServer {
       return false;
     }
     out_perms = static_cast<int32_t>(val);
+    return true;
+  }
+
+  [[nodiscard]] bool parse_audio_event_sidecar(const kps::keel::gemma4::JsonValue& root,
+                                               bool& out_enabled,
+                                               int& out_status,
+                                               std::string& out_err) const {
+    const auto* av = root.get("audio_event_sidecar");
+    if (!av || av->is_null()) {
+      out_enabled = cfg_.audio_event_sidecar;
+    } else if (const auto* b = av->as_bool()) {
+      out_enabled = *b;
+    } else {
+      out_status = 400;
+      out_err = "audio_event_sidecar must be a boolean";
+      return false;
+    }
+    if (out_enabled && !audio_event_ready_) {
+      out_status = 400;
+      out_err = "audio_event_sidecar requested but no audio-event model is loaded";
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] AudioEventHook make_audio_event_hook(bool enabled) {
+    if (!enabled) return {};
+    return [this](const kps::keel::gemma4::MediaInputPayload& mp,
+                  std::string& out_text, int& out_status, std::string& out_err) -> bool {
+      return tag_audio_event_cached(mp, out_text, out_status, out_err);
+    };
+  }
+
+  [[nodiscard]] bool tag_audio_event_cached(const kps::keel::gemma4::MediaInputPayload& mp,
+                                            std::string& out_text,
+                                            int& out_status,
+                                            std::string& out_err) {
+    out_text.clear();
+    if (!audio_event_ready_) {
+      out_status = 400;
+      out_err = "audio_event_sidecar requested but no audio-event model is loaded";
+      return false;
+    }
+    kps::keel::gemma4::AudioBuffer audio;
+    std::array<uint8_t, 32> sha256{};
+    if (!kps::keel::ast::AstAudioTagger::decode_media_payload_to_wave(
+            mp, audio, sha256, out_status, out_err)) {
+      return false;
+    }
+    const std::string key = kps::keel::gemma4::sha256_to_hex(sha256);
+    {
+      std::lock_guard<std::mutex> lk(audio_event_cache_mu_);
+      if (auto it = audio_event_lru_map_.find(key); it != audio_event_lru_map_.end()) {
+        out_text = it->second->second;
+        audio_event_lru_list_.splice(audio_event_lru_list_.begin(), audio_event_lru_list_,
+                                     it->second);
+        out_status = 200;
+        return true;
+      }
+    }
+    kps::keel::ast::AstTagResult tag_res;
+    if (!audio_event_tagger_.tag_waveform(audio.mono_f32, audio.sample_rate, tag_res, out_err)) {
+      out_status = 500;
+      return false;
+    }
+    out_text = kps::keel::ast::AstAudioTagger::is_pure_speech_only(tag_res.overall.tags)
+                   ? std::string{}
+                   : kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
+                         tag_res.formatted);
+    {
+      std::lock_guard<std::mutex> lk(audio_event_cache_mu_);
+      if (auto it = audio_event_lru_map_.find(key); it != audio_event_lru_map_.end()) {
+        it->second->second = out_text;
+        audio_event_lru_list_.splice(audio_event_lru_list_.begin(), audio_event_lru_list_,
+                                     it->second);
+      } else {
+        audio_event_lru_list_.emplace_front(key, out_text);
+        audio_event_lru_map_[key] = audio_event_lru_list_.begin();
+        constexpr size_t kMaxAudioEventCacheEntries = 256u;
+        while (audio_event_lru_list_.size() > kMaxAudioEventCacheEntries) {
+          audio_event_lru_map_.erase(audio_event_lru_list_.back().first);
+          audio_event_lru_list_.pop_back();
+        }
+      }
+    }
+    out_status = 200;
     return true;
   }
 
@@ -2696,6 +2851,13 @@ class NanoMmServer {
       }
       req_sandwich_ask = *b;
     }
+    bool req_audio_event_sidecar = cfg_.audio_event_sidecar;
+    int ae_status = 200;
+    std::string ae_err;
+    if (!parse_audio_event_sidecar(root, req_audio_event_sidecar, ae_status, ae_err)) {
+      return error_result(ae_status, ae_err, "invalid_request_error");
+    }
+    const AudioEventHook audio_event_hook = make_audio_event_hook(req_audio_event_sidecar);
 
     // Optional per-request substrate overrides (validated fail-closed).
     std::string req_route_path = cfg_.route_path;
@@ -2756,7 +2918,8 @@ class NanoMmServer {
     std::string merr;
     if (!parse_media_array_json(root.get("media"), parsed_media, mstatus, merr,
                                 cfg_.max_body_bytes, &ingest_tools_, audio_ready_,
-                                vision_ready_)) {
+                                vision_ready_, 0u, 0u,
+                                audio_event_hook ? &audio_event_hook : nullptr)) {
       return error_result(mstatus, merr, "invalid_request_error");
     }
     if (!parsed_media.extracted_text.empty()) {
@@ -3401,7 +3564,13 @@ class NanoMmServer {
 
   bool vision_ready_{false};
   bool audio_ready_{false};
+  bool audio_event_ready_{false};
   bool tokenizer_supports_emdash_{true};
+  kps::keel::ast::AstAudioTagger audio_event_tagger_;
+  std::mutex audio_event_cache_mu_;
+  std::list<std::pair<std::string, std::string>> audio_event_lru_list_;
+  std::unordered_map<std::string, std::list<std::pair<std::string, std::string>>::iterator>
+      audio_event_lru_map_;
   kps::keel::gemma4::IngestToolRegistry ingest_tools_;
 
   std::string prompt_style_{"base"};
