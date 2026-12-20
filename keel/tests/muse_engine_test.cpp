@@ -1633,6 +1633,159 @@ void run_kv_pool_and_b32_test(
   });
 }
 
+void run_batched_graph_replay_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    tq_kv::VellumKvQuantMode kv_mode,
+    const char* hsaco_env,
+    const char* tag) {
+#if ANNUL_MUSE_HAS_GPU
+  TempDirGuard io_dir("muse_bg_replay");
+  const auto p_lg = io_dir.dir / "bg_lg.bin";
+  const auto p_tg = io_dir.dir / "bg_tg.bin";
+
+  const std::vector<int32_t> init_lens = {12, 37, 89, 120, 200, 254, 255, 256};
+  const int32_t steps_b4 = 6;  // slot 3: 120..125 -> stays in runtime_n_splits=2 (exact p2 bucket 2 -> 0.00e+00!)
+  const int32_t steps_b8 = 5;  // slot 5 crosses 255 -> 256; slot 7: 256..261 (runtime_n_splits=3, p2=4!)
+  const int32_t V = arch.vocab_size;
+
+  auto make_opts = [&](bool use_graphs) {
+    MuseInitOptions opts{};
+    opts.max_ctx = 512;
+    opts.max_batch = 64;
+    opts.max_slots = 8;
+    opts.swa_ring_cap = 32;
+    opts.elastic_kv = true;
+    opts.use_graphs = use_graphs;
+    opts.weight_mode = MuseWeightMode::Mxfp4;
+    opts.kv_quant = kv_mode;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    return opts;
+  };
+  auto seed_prompt = [&](int32_t slot, int32_t len) {
+    std::vector<int32_t> ps(static_cast<size_t>(len));
+    for (int32_t k = 0; k < len; ++k) {
+      ps[static_cast<size_t>(k)] = (slot * 19 + k * 7 + 5) % V;
+    }
+    return ps;
+  };
+  auto run_pass = [&](MuseGlimmerEngine& eg,
+                      std::vector<float>& all_logits,
+                      std::vector<int32_t>& all_toks) {
+    std::string err;
+    for (int32_t s = 0; s < 8; ++s) {
+      const auto ps = seed_prompt(s, init_lens[static_cast<size_t>(s)]);
+      int32_t dummy = -1;
+      for (size_t off = 0; off < ps.size(); off += 64u) {
+        const size_t n = std::min<size_t>(64u, ps.size() - off);
+        assert(eg.prefill_slot(s, std::span<const int32_t>(ps.data() + off, n), dummy, nullptr, err));
+      }
+      assert(eg.slot_pos(s) == init_lens[static_cast<size_t>(s)]);
+    }
+    all_logits.clear();
+    all_toks.clear();
+
+    // Phase 1: B=4 multi-step replay across mixed positions {12, 37, 89, 140} (SWA ring wrapped on slots 1..3).
+    const std::vector<int32_t> s4 = {0, 1, 2, 3};
+    for (int32_t st = 0; st < steps_b4; ++st) {
+      std::vector<int32_t> cur(4u), out_t;
+      std::vector<float> out_l;
+      for (int32_t i = 0; i < 4; ++i) cur[static_cast<size_t>(i)] = (i * 13 + st * 29 + 11) % V;
+      assert(eg.decode_slots_batch(s4, cur, out_t, &out_l, err));
+      all_toks.insert(all_toks.end(), out_t.begin(), out_t.end());
+      all_logits.insert(all_logits.end(), out_l.begin(), out_l.end());
+    }
+
+    // Phase 2: B=8 multi-step replay crossing n_splits boundary (254..260 -> bucket shift!) & SWA wrap.
+    const std::vector<int32_t> s8 = {0, 1, 2, 3, 4, 5, 6, 7};
+    for (int32_t st = 0; st < steps_b8; ++st) {
+      std::vector<int32_t> cur(8u), out_t;
+      std::vector<float> out_l;
+      for (int32_t i = 0; i < 8; ++i) cur[static_cast<size_t>(i)] = (i * 23 + st * 31 + 17) % V;
+      assert(eg.decode_slots_batch(s8, cur, out_t, &out_l, err));
+      all_toks.insert(all_toks.end(), out_t.begin(), out_t.end());
+      all_logits.insert(all_logits.end(), out_l.begin(), out_l.end());
+    }
+  };
+
+  run_isolated([&]() {
+    MuseGlimmerEngine eg;
+    std::string err;
+    assert(init_engine_with_retry(eg, make_opts(true), err));
+    assert(eg.load_from_memory(blob, arch, err));
+    std::vector<float> lg;
+    std::vector<int32_t> tg;
+    run_pass(eg, lg, tg);
+    write_pod_vec(p_lg, lg);
+    write_pod_vec(p_tg, tg);
+  });
+
+  run_isolated([&]() {
+    MuseGlimmerEngine en;
+    std::string err;
+    assert(init_engine_with_retry(en, make_opts(false), err));
+    assert(en.load_from_memory(blob, arch, err));
+    std::vector<float> ln;
+    std::vector<int32_t> tn;
+    run_pass(en, ln, tn);
+    const auto lg = read_pod_vec<float>(p_lg);
+    const auto tg = read_pod_vec<int32_t>(p_tg);
+    assert(tn == tg);
+    float md_b4 = 0.0f, md_b8 = 0.0f;
+    const size_t b4_elems = static_cast<size_t>(steps_b4) * 4u * static_cast<size_t>(V);
+    for (size_t i = 0; i < b4_elems; ++i) md_b4 = std::max(md_b4, std::fabs(lg[i] - ln[i]));
+    for (size_t i = b4_elems; i < lg.size(); ++i) md_b8 = std::max(md_b8, std::fabs(lg[i] - ln[i]));
+    // B=4 stays in power-of-2 bucket n_splits=2 (graphs=on & off share identical split count -> bit-exact!).
+    // B=8 crosses n_splits=3 vs p2-bucketed n_splits_launch=4 (pure Split-K reassociation; TQ4 can flip a
+    // 4-bit bin across chained steps, so allow 5e-2f on TQ4 vs 5e-3f on FP16).
+    const float b8_tol = (kv_mode == tq_kv::VellumKvQuantMode::TQ4) ? 5.0e-2f : 5.0e-3f;
+    assert(md_b4 <= 1e-5f);
+    assert(md_b8 <= b8_tol);
+
+    // Cross-check shortest (slot 0, pos 12) and longest wrapped (slot 5, crossing 255->256) vs single-slot M=1.
+    float md_seq = 0.0f;
+    for (int32_t check_slot : {0, 5}) {
+      en.reset_slot(0);
+      const auto ps = seed_prompt(check_slot, init_lens[static_cast<size_t>(check_slot)]);
+      int32_t t_seq = -1;
+      for (size_t off = 0; off < ps.size(); off += 64u) {
+        const size_t n = std::min<size_t>(64u, ps.size() - off);
+        assert(en.prefill_slot(0, std::span<const int32_t>(ps.data() + off, n), t_seq, nullptr, err));
+      }
+      if (check_slot < 4) {
+        for (int32_t st = 0; st < steps_b4; ++st) {
+          const int32_t tok = (check_slot * 13 + st * 29 + 11) % V;
+          std::vector<float> l_seq;
+          assert(en.prefill_slot(0, std::span<const int32_t>(&tok, 1u), t_seq, &l_seq, err));
+          const size_t row_i = static_cast<size_t>(st) * 4u + static_cast<size_t>(check_slot);
+          const size_t off = row_i * static_cast<size_t>(V);
+          for (int32_t v = 0; v < V; ++v) {
+            md_seq = std::max(md_seq, std::fabs(lg[off + static_cast<size_t>(v)] - l_seq[static_cast<size_t>(v)]));
+          }
+        }
+      }
+      for (int32_t st = 0; st < steps_b8; ++st) {
+        const int32_t tok = (check_slot * 23 + st * 31 + 17) % V;
+        std::vector<float> l_seq;
+        assert(en.prefill_slot(0, std::span<const int32_t>(&tok, 1u), t_seq, &l_seq, err));
+        const size_t row_i = static_cast<size_t>(steps_b4) * 4u + static_cast<size_t>(st) * 8u +
+                             static_cast<size_t>(check_slot);
+        const size_t off = row_i * static_cast<size_t>(V);
+        for (int32_t v = 0; v < V; ++v) {
+          md_seq = std::max(md_seq, std::fabs(lg[off + static_cast<size_t>(v)] - l_seq[static_cast<size_t>(v)]));
+        }
+      }
+    }
+    const float seq_tol = (kv_mode == tq_kv::VellumKvQuantMode::TQ4) ? 1.5e-1f : 5.0e-2f;
+    assert(md_seq < seq_tol);
+    std::printf("[BatchedGraphReplay-%s] PASS: B=4x%d (g=%.2e) + B=8x%d (g_p2=%.2e) seq_diff=%.2e\n",
+                tag, steps_b4, md_b4, steps_b8, md_b8, md_seq);
+  });
+#else
+  (void)arch; (void)blob; (void)kv_mode; (void)hsaco_env; (void)tag;
+#endif
+}
+
 float cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
   assert(a.size() == b.size());
   double dot = 0.0, na = 0.0, nb = 0.0;
@@ -2598,6 +2751,8 @@ int main() {
     run_isolated([&]() { run_linear_verify_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "LinearVerify-FP16KV"); });
     run_isolated([&]() { run_linear_verify_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "LinearVerify-TQ4KV"); });
     run_kv_pool_and_b32_test(arch, blob, hsaco_env);
+    run_batched_graph_replay_test(arch, blob, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "FP16KV");
+    run_batched_graph_replay_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "TQ4KV");
     run_isolated([&]() { run_long_context_8k_test(hsaco_env); });
   }
   std::printf("[ALL PASS] Muse Glimmer 1.5 engine test succeeded!\n");

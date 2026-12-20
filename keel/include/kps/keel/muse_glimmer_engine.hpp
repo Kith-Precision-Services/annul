@@ -5566,11 +5566,7 @@ class MuseGlimmerEngine {
     const bool use_wmma_attn = (arch_.head_dim == 128 && (arch_.n_heads / arch_.n_kv_heads) <= 16);
     const bool tq4 = use_tq4_kv();
     const bool is_prefill_fa2 = (!is_batched && is_linear && M > 16 && use_wmma_attn);
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    const bool use_graph_meta = (!is_batched && M <= kMaxGraphTokens && !is_prefill_fa2);
-#else
     const bool use_graph_meta = (M <= kMaxGraphTokens && !is_prefill_fa2);
-#endif
     const bool graph_eligible = opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
                                 M <= kMaxGraphTokens && use_wmma_attn && !is_prefill_fa2;
 
