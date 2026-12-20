@@ -1594,7 +1594,11 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_wmma128x128_iu
         }
       }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
       for (int32_t u = 0; u < 2; ++u) {
         uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

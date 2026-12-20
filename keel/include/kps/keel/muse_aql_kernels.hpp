@@ -8801,7 +8801,11 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_mxfp4_wmma128x128_iu4(
         }
       }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
       for (int32_t u = 0; u < 2; ++u) {
         const int32_t row_a0 = wm + (lane & 15);
         const int32_t row_a1 = wm + 16 + (lane & 15);
