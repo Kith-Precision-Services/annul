@@ -256,7 +256,7 @@ void test_configs_and_json() {
   SoloSpecConfig cfg{};
   assert(cfg.valid());
   assert(cfg.block_size == 16);
-  assert(cfg.verify_nodes == 12);
+  assert(cfg.verify_nodes == 16);
   assert(cfg.carry_top_k == 8);
   assert(cfg.draft_shared_experts == 8);
   assert(std::fabs(cfg.draft_shared_eta - 0.8f) < 1e-6f);
