@@ -2012,6 +2012,7 @@ struct SoloSpecVerifyCarryState {
     const CliOptions& opts,
     const kps::keel::MuseGlimmerEngine& engine) noexcept {
   if (!engine.has_solospec() || opts.solospec_carry == 0) return false;
+  if (engine.has_solospec_tail_fusion()) return false;
   if (opts.solospec_carry > 0) return true;
   const auto& dl = engine.solospec_config().draft_layer_ids;
   return dl.empty() || static_cast<int32_t>(dl.size()) == engine.arch().n_layers;
@@ -3413,10 +3414,21 @@ class MuseScheduler {
     const double rate = (proposed > 0) ? (static_cast<double>(accepted) / static_cast<double>(proposed)) : 0.0;
     char rate_buf[32];
     std::snprintf(rate_buf, sizeof(rate_buf), "%.4f", rate);
+    const bool tf_on = engine_.has_solospec_tail_fusion();
     std::ostringstream soss;
     soss << "{\"enabled\":" << (ss_on ? "true" : "false")
          << ",\"adapter_rank\":" << rank
          << ",\"draft_layers\":" << d_layers
+         << ",\"tail_fusion\":" << (tf_on ? "true" : "false")
+         << ",\"tap_layers\":[";
+    if (tf_on) {
+      const auto& tl = engine_.solospec_config().tap_layers;
+      for (size_t i = 0; i < tl.size(); ++i) {
+        if (i > 0) soss << ",";
+        soss << tl[i];
+      }
+    }
+    soss << "],\"fusion_dim\":" << (tf_on ? engine_.solospec_config().fusion_dim : 0)
          << ",\"acceptance_rate\":" << rate_buf
          << ",\"inkwell_hits\":" << ink_hits
          << ",\"ngram_map_k\":" << (ngram_pool_ != nullptr ? "true" : "false")
@@ -6687,11 +6699,18 @@ int main(int argc, char** argv) {
     const int32_t dl = sc.draft_layer_ids.empty()
         ? engine.arch().n_layers
         : static_cast<int32_t>(sc.draft_layer_ids.size());
+    if (engine.has_solospec_tail_fusion() && opts.solospec_carry > 0) {
+      std::cerr << "[annul_muse] warning: tail_fusion SoloSpec auto-disables --solospec-carry\n";
+    }
     std::cerr << "[annul_muse] SoloSpec adapter loaded (block=" << sc.block_size
               << " verify=" << sc.verify_nodes
               << " draft_layers=" << dl << "/" << engine.arch().n_layers
               << " rank=" << solospec_adapter_rank(engine)
-              << " mode=" << (opts.solospec_tree ? "tree" : "chain")
+              << " tail_fusion=" << (engine.has_solospec_tail_fusion() ? "on" : "off");
+    if (engine.has_solospec_tail_fusion()) {
+      std::cerr << "(taps=" << sc.tap_layers.size() << ",R=" << sc.fusion_dim << ")";
+    }
+    std::cerr << " mode=" << (opts.solospec_tree ? "tree" : "chain")
               << " carry=" << (solospec_carry_active(opts, engine) ? "on" : "off") << ")\n";
   }
   kps::keel::solospec::SoloSpecLiteTreeHead litetree_head{};

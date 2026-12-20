@@ -196,6 +196,13 @@ struct SyntheticLoraGgufBuilder {
     tensors.push_back({std::move(name), {ne0, ne1}, static_cast<uint32_t>(VellumQuantFormat::F32), std::move(p)});
   }
 
+  void add_f32_1d_tensor(std::string name, uint64_t ne0, const std::vector<float>& vals) {
+    assert(vals.size() == ne0);
+    std::vector<uint8_t> p(vals.size() * sizeof(float));
+    std::memcpy(p.data(), vals.data(), p.size());
+    tensors.push_back({std::move(name), {ne0}, static_cast<uint32_t>(VellumQuantFormat::F32), std::move(p)});
+  }
+
   void add_q8_0_tensor(std::string name, int32_t rows, int32_t cols, const std::vector<float>& vals) {
     std::vector<uint8_t> p;
     const bool ok = encode_matrix_q8_0(vals.data(), rows, cols, p);
@@ -425,9 +432,9 @@ void test_safetensors_and_gguf_lora_adapter() {
   std::filesystem::remove_all(tmp_dir);
 
   assert(adapter.config.mask_token_id == 42);
-  assert(adapter.layers.size() == 2u);  // layer 2 MLP decoy ignored!
-  assert(adapter.loaded_sites == 10u);
-  for (int p = 0; p < static_cast<int>(LoraTargetProj::Count); ++p) {
+  assert(adapter.layers.size() == 3u);
+  assert(adapter.loaded_sites == 11u);
+  for (int p = 0; p <= static_cast<int>(LoraTargetProj::Sink); ++p) {
     const auto* site = adapter.find_site(0, static_cast<LoraTargetProj>(p));
     assert(site != nullptr);
     assert(site->rank == rank && site->in_dim == in_dim && site->out_dim == out_dim);
@@ -437,6 +444,7 @@ void test_safetensors_and_gguf_lora_adapter() {
   assert(adapter.find_site(1, LoraTargetProj::Rel) != nullptr);
   assert(adapter.find_site(1, LoraTargetProj::Gate) != nullptr);
   assert(adapter.find_site(2, LoraTargetProj::Gate) == nullptr);
+  assert(adapter.find_site(2, LoraTargetProj::FfnGate) != nullptr);
 
   // Reference matmul: out = base + scale * (x @ A^T) @ B^T.
   std::vector<float> x(static_cast<size_t>(M * in_dim));
@@ -1506,6 +1514,105 @@ void test_shortlist_coverage_tail_mass_and_fast_tree() {
   std::cout << "PASS test_shortlist_coverage_tail_mass_and_fast_tree\n";
 }
 
+// ---------------------------------------------------------------------------
+// Test 11: House Tail Hidden-Fusion SoloSpec GGUF Round-Trip + All 8 LoRA Targets
+// ---------------------------------------------------------------------------
+void test_tail_fusion_gguf_and_8_targets() {
+  TestRng rng{0x7a1f0510ULL};
+  const int32_t D = 8, H = 16, R = 6, K = 3, B = 4, rank = 2;
+  const int32_t in_d = K * D;
+  auto rand_vec = [&](size_t n, float s) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.uniform(-s, s);
+    return v;
+  };
+  const auto tap_norm_w = rand_vec(static_cast<size_t>(in_d), 1.5f);
+  const auto fc_down = rand_vec(static_cast<size_t>(R) * in_d, 0.3f);
+  const auto fc_up = rand_vec(static_cast<size_t>(D) * R, 0.3f);
+  const auto out_norm_w = rand_vec(static_cast<size_t>(D), 1.5f);
+  const auto pos_emb = rand_vec(static_cast<size_t>(B) * D, 0.2f);
+  const auto slot_gate = rand_vec(static_cast<size_t>(B) * D, 1.2f);
+
+  SyntheticLoraGgufBuilder g;
+  g.add_f32_kv("adapter.lora.alpha", 4.0f);
+  g.add_u32_kv("adapter.lora.rank", static_cast<uint32_t>(rank));
+  g.add_u32_kv("solospec.block_size", static_cast<uint32_t>(B));
+  g.add_u32_kv("solospec.verify_nodes", 4u);
+  g.add_u32_kv("solospec.mask_token_id", 11u);
+  g.add_u32_array_kv("solospec.draft_layer_ids", {2u, 3u});
+  g.add_bool_kv("solospec.tail_fusion", true);
+  g.add_u32_array_kv("solospec.tap_layers", {0u, 1u, 2u});
+  g.add_u32_kv("solospec.fusion_dim", static_cast<uint32_t>(R));
+  g.add_f32_kv("solospec.fusion_eps", 1e-5f);
+
+  struct TargetDesc { const char* stem; int32_t in_dim; int32_t out_dim; };
+  const TargetDesc targets[8] = {
+      {"attn_q", D, D}, {"attn_k", D, D}, {"attn_v", D, D}, {"attn_output", D, D},
+      {"attn_gate", D, D}, {"ffn_gate", D, H}, {"ffn_up", D, H}, {"ffn_down", H, D},
+  };
+  for (const auto& t : targets) {
+    g.add_f32_tensor(std::string("blk.3.") + t.stem + ".lora_a", t.in_dim, rank,
+                     rand_vec(static_cast<size_t>(rank) * t.in_dim, 0.2f));
+    g.add_f32_tensor(std::string("blk.3.") + t.stem + ".lora_b", rank, t.out_dim,
+                     rand_vec(static_cast<size_t>(t.out_dim) * rank, 0.2f));
+  }
+  g.add_f32_1d_tensor("solospec_tail_fusion.tap_norm_w", static_cast<uint64_t>(in_d), tap_norm_w);
+  g.add_f32_tensor("solospec_tail_fusion.fc_down", in_d, R, fc_down);
+  g.add_f32_tensor("solospec_tail_fusion.fc_up", R, D, fc_up);
+  g.add_f32_1d_tensor("solospec_tail_fusion.out_norm_w", static_cast<uint64_t>(D), out_norm_w);
+  g.add_f32_tensor("solospec_tail_fusion.pos_emb", D, B, pos_emb);
+  g.add_f32_tensor("solospec_tail_fusion.slot_gate", D, B, slot_gate);
+
+  SoloSpecAdapter ad{};
+  std::string err;
+  assert(SoloSpecAdapter::load_from_gguf_memory(g.build(), ad, err));
+  assert(ad.config.tail_fusion);
+  assert(ad.config.tap_layers == (std::vector<int32_t>{0, 1, 2}));
+  assert(ad.config.draft_layer_ids == (std::vector<int32_t>{2, 3}));
+  assert(ad.config.fusion_dim == R);
+  assert(std::fabs(ad.config.fusion_eps - 1e-5f) < 1e-9f);
+  assert(ad.loaded_sites == 8u);
+  assert(ad.find_site(3, LoraTargetProj::FfnGate) != nullptr);
+  assert(ad.find_site(3, LoraTargetProj::FfnUp) != nullptr);
+  assert(ad.find_site(3, LoraTargetProj::FfnDown) != nullptr);
+  assert(ad.tail_fusion.valid());
+  assert(ad.tail_fusion.num_taps == K && ad.tail_fusion.hidden_size == D &&
+         ad.tail_fusion.fusion_dim == R && ad.tail_fusion.block_size == B);
+  assert(ad.tail_fusion.fc_down == fc_down && ad.tail_fusion.slot_gate == slot_gate);
+
+  // Verify apply_host runs cleanly and changes embeddings non-trivially.
+  const auto raw_taps = rand_vec(static_cast<size_t>(in_d), 0.5f);
+  auto emb = rand_vec(static_cast<size_t>(B) * D, 0.3f);
+  const auto emb_orig = emb;
+  assert(ad.tail_fusion.apply_host(raw_taps.data(), emb.data(), B));
+  float md = 0.0f;
+  for (size_t i = 0; i < emb.size(); ++i) md = std::max(md, std::fabs(emb[i] - emb_orig[i]));
+  assert(md > 1e-3f);
+
+  // Negative check: tail_fusion=true with missing tensor must fail loudly.
+  SyntheticLoraGgufBuilder g_bad;
+  g_bad.add_u32_kv("solospec.block_size", static_cast<uint32_t>(B));
+  g_bad.add_bool_kv("solospec.tail_fusion", true);
+  g_bad.add_u32_array_kv("solospec.tap_layers", {0u, 1u, 2u});
+  g_bad.add_f32_1d_tensor("solospec_tail_fusion.tap_norm_w", static_cast<uint64_t>(in_d), tap_norm_w);
+  assert(!SoloSpecAdapter::load_from_gguf_memory(g_bad.build(), ad, err));
+
+  // Negative check: tap_layers count mismatch must fail loudly.
+  SyntheticLoraGgufBuilder g_mis;
+  g_mis.add_u32_kv("solospec.block_size", static_cast<uint32_t>(B));
+  g_mis.add_bool_kv("solospec.tail_fusion", true);
+  g_mis.add_u32_array_kv("solospec.tap_layers", {0u, 1u});
+  g_mis.add_f32_1d_tensor("solospec_tail_fusion.tap_norm_w", static_cast<uint64_t>(in_d), tap_norm_w);
+  g_mis.add_f32_tensor("solospec_tail_fusion.fc_down", in_d, R, fc_down);
+  g_mis.add_f32_tensor("solospec_tail_fusion.fc_up", R, D, fc_up);
+  g_mis.add_f32_1d_tensor("solospec_tail_fusion.out_norm_w", static_cast<uint64_t>(D), out_norm_w);
+  g_mis.add_f32_tensor("solospec_tail_fusion.pos_emb", D, B, pos_emb);
+  g_mis.add_f32_tensor("solospec_tail_fusion.slot_gate", D, B, slot_gate);
+  assert(!SoloSpecAdapter::load_from_gguf_memory(g_mis.build(), ad, err));
+
+  std::cout << "PASS test_tail_fusion_gguf_and_8_targets\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1519,6 +1626,7 @@ int main() {
   test_fwd_graph_tag_packing();
   test_fused_router_top8_parity_and_tickets();
   test_shortlist_coverage_tail_mass_and_fast_tree();
+  test_tail_fusion_gguf_and_8_targets();
   std::cout << "ALL vellum_solospec_test PASSED\n";
   return 0;
 }
