@@ -10,6 +10,7 @@
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/inkwell_prompt_index.hpp"
+#include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 
@@ -67,6 +68,8 @@ struct CliOptions {
   bool ink_tree_mass{true};
   bool ink_prompt_reuse{false};
   int32_t ink_prompt_max_verify{kps::serve::InkwellPromptIndex::kMaxLinearWidth};
+  int32_t ngram_map_k_mode{-1};  // -1 = auto (on when --ink-prompt-reuse), 0 = off, 1 = on
+  bool solospec_entropy_gate{false};
   bool solospec_adaptive_b4{false};
   bool use_graphs{true};
   bool bench_profile{false};
@@ -131,6 +134,10 @@ void print_usage(const char* argv0) {
       << "  --ink-prompt-reuse     Verify matched Inkwell prompt spans before neural drafting\n"
       << "  --no-ink-prompt-reuse  Disable Inkwell prompt span reuse\n"
       << "  --ink-prompt-max-verify <N> Max linear verify width for Inkwell reuse (4..128, default: 128)\n"
+      << "  --ngram-map-k          Enable Tier-0 cross-session ngram suffix pool (default: auto w/ --ink-prompt-reuse)\n"
+      << "  --no-ngram-map-k       Disable Tier-0 cross-session ngram suffix pool\n"
+      << "  --solospec-entropy-gate Enable per-step draft confidence/entropy verify width gating\n"
+      << "  --no-solospec-entropy-gate Disable per-step draft confidence/entropy gating (default)\n"
       << "  --solospec-adaptive-b4 Measure plain decode, adapt verify width (up to 16), retire losing drafts\n"
       << "  --no-graphs            Disable CUDA Graph / Pre-baked AQL Ring replay (default: graphs on)\n"
       << "  --bench-profile        Enable per-phase GPU timings (attn/mlp/lm_head) in --bench\n"
@@ -288,6 +295,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
       opts.ink_prompt_max_verify = static_cast<int32_t>(n);
     }
+    else if (arg == "--ngram-map-k") opts.ngram_map_k_mode = 1;
+    else if (arg == "--no-ngram-map-k") opts.ngram_map_k_mode = 0;
+    else if (arg == "--solospec-entropy-gate") opts.solospec_entropy_gate = true;
+    else if (arg == "--no-solospec-entropy-gate") opts.solospec_entropy_gate = false;
     else if (arg == "--solospec-adaptive-b4") opts.solospec_adaptive_b4 = true;
     else if (arg == "--no-graphs") opts.use_graphs = false;
     else if (arg == "--graphs") opts.use_graphs = true;
@@ -1691,6 +1702,63 @@ std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates_
       sampling);
 }
 
+struct SoloSpecEntropyGate {
+  bool enabled{false};
+  double ema_accept_rate{1.0};
+  uint64_t downshifts{0};
+
+  static void compute_pos1_confidence(
+      const kps::keel::solospec::DraftDepthCandidates& dc0,
+      double& out_p_max,
+      double& out_entropy_bits) noexcept {
+    out_p_max = 0.0;
+    out_entropy_bits = 0.0;
+    if (dc0.log_probs.empty()) return;
+    double sum_p = 0.0;
+    double h_bits = 0.0;
+    for (float lp : dc0.log_probs) {
+      const double p = std::clamp(std::exp(static_cast<double>(lp)), 0.0, 1.0);
+      if (p > out_p_max) out_p_max = p;
+      sum_p += p;
+      if (p > 1e-12) h_bits -= p * std::log2(p);
+    }
+    // Treat uncaptured tail mass under preserve_draft_mass as one lower-bound bucket.
+    const double p_rem = std::max(0.0, 1.0 - sum_p);
+    if (p_rem > 1e-12) h_bits -= p_rem * std::log2(p_rem);
+    out_entropy_bits = h_bits;
+  }
+
+  [[nodiscard]] int32_t gate_verify_width(
+      int32_t max_verify, double p_max, double entropy_bits) noexcept {
+    if (!enabled || max_verify <= 1) return max_verify;
+    if (p_max >= 0.80) return max_verify;
+    int32_t chosen = max_verify;
+    if (p_max < 0.15 && ema_accept_rate < 0.20) {
+      chosen = 0;
+    } else if (p_max < 0.35 && ema_accept_rate < 0.50) {
+      if (p_max < 0.20 && ema_accept_rate < 0.30) chosen = std::min(max_verify, 4);
+      else if (max_verify >= 12) chosen = 8;
+      else if (max_verify >= 6) chosen = 4;
+    } else if (p_max < 0.55 && entropy_bits > 1.8 && ema_accept_rate < 0.65) {
+      chosen = std::min(max_verify, 8);
+    }
+    if (chosen < max_verify) ++downshifts;
+    return chosen;
+  }
+
+  void settle(int32_t accepted, int32_t proposed) noexcept {
+    if (proposed <= 0) return;
+    const double r = std::clamp(
+        static_cast<double>(accepted) / static_cast<double>(proposed), 0.0, 1.0);
+    constexpr double kAlpha = 0.25;
+    ema_accept_rate = (1.0 - kAlpha) * ema_accept_rate + kAlpha * r;
+  }
+};
+
+[[nodiscard]] bool ngram_map_k_active(const CliOptions& opts) noexcept {
+  return opts.ngram_map_k_mode == 1 || (opts.ngram_map_k_mode < 0 && opts.ink_prompt_reuse);
+}
+
 bool build_muse_solospec_plan(
     int32_t pending_tok,
     int32_t base_pos,
@@ -1709,7 +1777,8 @@ bool build_muse_solospec_plan(
     const MuseB4VerifyCosts* b4_costs,
     kps::keel::solospec::VellumTreePlan& out_plan,
     const kps::keel::MuseGlimmerEngine::SparseLogitsBatch* draft_sparse = nullptr,
-    int32_t sparse_start_row = 0) {
+    int32_t sparse_start_row = 0,
+    SoloSpecEntropyGate* entropy_gate = nullptr) {
   if (eff_block < 2 || eff_verify < 2 || (!draft_logits && !draft_sparse) || vocab_size <= 0) return false;
   const int32_t n_depths = eff_block - 1;
   const bool use_litetree = (litetree_head != nullptr && litetree_head->loaded);
@@ -1718,6 +1787,13 @@ bool build_muse_solospec_plan(
       ? extract_draft_candidates_sparse(*draft_sparse, sparse_start_row, n_depths, k_cand, &sampling)
       : extract_draft_candidates(draft_logits, n_depths, vocab_size, k_cand, &sampling);
   if (dcands.empty() || dcands[0].token_ids.empty()) return false;
+  if (entropy_gate != nullptr && entropy_gate->enabled) {
+    double p_max = 0.0;
+    double entropy_bits = 0.0;
+    SoloSpecEntropyGate::compute_pos1_confidence(dcands[0], p_max, entropy_bits);
+    eff_verify = entropy_gate->gate_verify_width(eff_verify, p_max, entropy_bits);
+    if (eff_verify < 2) return false;
+  }
 
   if (!tree_mode) {
     const int32_t chain_nodes = std::clamp(eff_verify, 2, eff_block);
@@ -2055,7 +2131,8 @@ struct SoloSpecCarryGroupMap {
     double& out_draft_ms,
     std::string& err,
     kps::keel::MuseGlimmerEngine::SparseLogitsBatch* draft_sparse = nullptr,
-    bool want_sparse = false) {
+    bool want_sparse = false,
+    SoloSpecEntropyGate* entropy_gate = nullptr) {
   err.clear();
   out_used_carried = false;
   out_draft_ms = 0.0;
@@ -2078,7 +2155,7 @@ struct SoloSpecCarryGroupMap {
           cur_tok, base_pos, c_block, c_verify, tree_mode, ink_tree_mass,
           have_dn ? verify_carry.draft_logits.data() : nullptr, nullptr, V, D, ss_cfg, litetree,
           sampling, hedge_seed, b4_costs, out_plan,
-          have_sp ? &verify_carry.sparse_logits : nullptr, 0);
+          have_sp ? &verify_carry.sparse_logits : nullptr, 0, entropy_gate);
       verify_carry.clear();
       return built;
     }
@@ -2123,7 +2200,7 @@ struct SoloSpecCarryGroupMap {
       cur_tok, base_pos, cfg_block, eff_verify, tree_mode, ink_tree_mass,
       used_sparse ? nullptr : draft_logits.data(), want_hidden ? draft_hidden.data() : nullptr,
       V, D, ss_cfg, litetree, sampling, hedge_seed, b4_costs, out_plan,
-      used_sparse ? draft_sparse : nullptr, 0);
+      used_sparse ? draft_sparse : nullptr, 0, entropy_gate);
 }
 
 [[nodiscard]] bool forward_solospec_verify_with_carry_or_evict(
@@ -2369,16 +2446,14 @@ void walk_linear_verify_impl(
 
 enum class InkwellStepStatus : uint8_t { Skipped = 0, Ok = 1, Failed = 2 };
 
-template <typename CommitFn, typename GeneratedFn>
-InkwellStepStatus run_inkwell_linear_verify_step(
+template <typename CommitFn, typename GeneratedFn, typename SettleFn>
+InkwellStepStatus execute_linear_verify_tokens(
     kps::keel::MuseGlimmerEngine& engine,
     int32_t slot_id,
-    kps::serve::InkwellPromptIndex& p_index,
-    std::span<const int32_t> prompt_tokens,
-    std::span<const int32_t> history_tokens,
-    int32_t remaining,
-    int32_t ink_max_verify,
-    int32_t max_batch,
+    int32_t base_pos,
+    const std::vector<int32_t>& proposed_tokens,
+    int32_t proposed,
+    int32_t max_w,
     MuseToolConstraint* constraint,
     const SamplingConfig& sampling,
     std::mt19937_64& rng,
@@ -2388,26 +2463,15 @@ InkwellStepStatus run_inkwell_linear_verify_step(
     kps::keel::MuseGlimmerEngine::SparseLogitsBatch& sparse_logits,
     CommitFn&& on_commit,
     GeneratedFn&& generated_count,
-    int32_t& out_proposed,
+    SettleFn&& on_settle,
     int32_t& out_accepted,
     double& out_verify_ms,
     bool& out_finished,
     std::string& out_err) {
-  out_proposed = 0;
   out_accepted = 0;
   out_verify_ms = 0.0;
   out_finished = false;
   out_err.clear();
-
-  const int32_t base_pos = engine.slot_pos(slot_id);
-  const int32_t max_w = std::min<int32_t>(
-      {ink_max_verify, engine.max_logit_rows(), max_batch, std::max(1, remaining + 1)});
-  if (remaining < 3 || max_w < 4) return InkwellStepStatus::Skipped;
-
-  std::vector<int32_t> proposed_tokens;
-  const int32_t proposed = p_index.propose_linear(prompt_tokens, history_tokens, remaining, proposed_tokens, max_w);
-  if (proposed <= 0) return InkwellStepStatus::Skipped;
-  out_proposed = proposed;
 
   const int32_t L = static_cast<int32_t>(proposed_tokens.size());
   const bool constraint_active = (constraint != nullptr && constraint->active());
@@ -2475,11 +2539,107 @@ InkwellStepStatus run_inkwell_linear_verify_step(
         commit_wrap, accepted_tokens, out_accepted);
   }
 
-  p_index.settle(out_accepted, proposed, generated_count(), max_w);
+  on_settle(out_accepted, proposed, generated_count(), max_w);
   if (!engine.commit_linear_verify(slot_id, base_pos, L, accepted_tokens, out_err)) {
     if (!out_finished) return InkwellStepStatus::Failed;
   }
   return InkwellStepStatus::Ok;
+}
+
+template <typename CommitFn, typename GeneratedFn>
+InkwellStepStatus run_inkwell_linear_verify_step(
+    kps::keel::MuseGlimmerEngine& engine,
+    int32_t slot_id,
+    kps::serve::InkwellPromptIndex& p_index,
+    std::span<const int32_t> prompt_tokens,
+    std::span<const int32_t> history_tokens,
+    int32_t remaining,
+    int32_t ink_max_verify,
+    int32_t max_batch,
+    MuseToolConstraint* constraint,
+    const SamplingConfig& sampling,
+    std::mt19937_64& rng,
+    const kps::keel::TokenizerTable& tok,
+    bool allow_evict,
+    std::vector<float>& dense_logits,
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch& sparse_logits,
+    CommitFn&& on_commit,
+    GeneratedFn&& generated_count,
+    int32_t& out_proposed,
+    int32_t& out_accepted,
+    double& out_verify_ms,
+    bool& out_finished,
+    std::string& out_err) {
+  out_proposed = 0;
+  out_accepted = 0;
+  out_verify_ms = 0.0;
+  out_finished = false;
+  out_err.clear();
+
+  const int32_t base_pos = engine.slot_pos(slot_id);
+  const int32_t max_w = std::min<int32_t>(
+      {ink_max_verify, engine.max_logit_rows(), max_batch, std::max(1, remaining + 1)});
+  if (remaining < 3 || max_w < 4) return InkwellStepStatus::Skipped;
+
+  std::vector<int32_t> proposed_tokens;
+  const int32_t proposed = p_index.propose_linear(prompt_tokens, history_tokens, remaining, proposed_tokens, max_w);
+  if (proposed <= 0) return InkwellStepStatus::Skipped;
+  out_proposed = proposed;
+
+  return execute_linear_verify_tokens(
+      engine, slot_id, base_pos, proposed_tokens, proposed, max_w,
+      constraint, sampling, rng, tok, allow_evict, dense_logits, sparse_logits,
+      std::forward<CommitFn>(on_commit), std::forward<GeneratedFn>(generated_count),
+      [&](int32_t acc, int32_t prop, int32_t gen, int32_t mw) { p_index.settle(acc, prop, gen, mw); },
+      out_accepted, out_verify_ms, out_finished, out_err);
+}
+
+template <typename CommitFn, typename GeneratedFn>
+InkwellStepStatus run_ngram_linear_verify_step(
+    kps::keel::MuseGlimmerEngine& engine,
+    int32_t slot_id,
+    const kps::serve::NgramMapPool& ngram_pool,
+    kps::serve::NgramSessionState& ngram_state,
+    std::span<const int32_t> history_tokens,
+    int32_t remaining,
+    int32_t max_batch,
+    MuseToolConstraint* constraint,
+    const SamplingConfig& sampling,
+    std::mt19937_64& rng,
+    const kps::keel::TokenizerTable& tok,
+    bool allow_evict,
+    std::vector<float>& dense_logits,
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch& sparse_logits,
+    CommitFn&& on_commit,
+    GeneratedFn&& generated_count,
+    int32_t& out_proposed,
+    int32_t& out_accepted,
+    double& out_verify_ms,
+    bool& out_finished,
+    std::string& out_err) {
+  out_proposed = 0;
+  out_accepted = 0;
+  out_verify_ms = 0.0;
+  out_finished = false;
+  out_err.clear();
+
+  const int32_t base_pos = engine.slot_pos(slot_id);
+  const int32_t max_w = std::min<int32_t>(
+      {kps::serve::NgramMapPool::kMaxLinearWidth, engine.max_logit_rows(), max_batch, std::max(1, remaining + 1)});
+  if (remaining < kps::serve::NgramMapPool::kMinSuffix || max_w < 4) return InkwellStepStatus::Skipped;
+
+  std::vector<int32_t> proposed_tokens;
+  const int32_t proposed = ngram_pool.propose_linear(
+      history_tokens, generated_count(), remaining, ngram_state, proposed_tokens, max_w);
+  if (proposed <= 0) return InkwellStepStatus::Skipped;
+  out_proposed = proposed;
+
+  return execute_linear_verify_tokens(
+      engine, slot_id, base_pos, proposed_tokens, proposed, max_w,
+      constraint, sampling, rng, tok, allow_evict, dense_logits, sparse_logits,
+      std::forward<CommitFn>(on_commit), std::forward<GeneratedFn>(generated_count),
+      [&](int32_t acc, int32_t prop, int32_t gen, int32_t mw) { ngram_state.settle(acc, prop, gen, mw); },
+      out_accepted, out_verify_ms, out_finished, out_err);
 }
 
 std::string extract_message_content(std::string_view val) {
@@ -2788,6 +2948,8 @@ struct MuseJob {
   std::vector<uint64_t> gen_ids;
   std::vector<int32_t> history;
   kps::serve::InkwellPromptIndex prompt_index{};
+  kps::serve::NgramSessionState ngram_state{};
+  SoloSpecEntropyGate entropy_gate{};
   kps::keel::solospec::SoloSpecCarryState carry_state{};
   SoloSpecVerifyCarryState verify_carry{};
   MuseB4VerifyCosts b4_costs{};
@@ -2824,7 +2986,8 @@ struct MuseJob {
           std::vector<int32_t> prompt_toks,
           ParsedChatRequest parsed_req,
           MuseToolConstraint tool_constraint,
-          bool ink_prompt_reuse = false)
+          bool ink_prompt_reuse = false,
+          bool solospec_entropy_gate = false)
       : comp_id(std::move(id)),
         req_seq(seq),
         ptoks(std::move(prompt_toks)),
@@ -2834,6 +2997,7 @@ struct MuseJob {
         need_logits(need_sample || tool_constraint.active()),
         constraint(std::move(tool_constraint)) {
     history = ptoks;
+    entropy_gate.enabled = solospec_entropy_gate;
     if (ink_prompt_reuse) {
       prompt_index.reset(ptoks);
     }
@@ -3113,6 +3277,9 @@ class MuseScheduler {
         opts_(opts),
         litetree_(litetree),
         slots_(static_cast<size_t>(std::max(1, engine.max_slots()))) {
+    if (ngram_map_k_active(opts)) {
+      ngram_pool_ = std::make_unique<kps::serve::NgramMapPool>();
+    }
     gov_.init(engine.max_slots(), opts.max_active_decode, opts.min_active_decode,
               opts.min_slot_tps, opts.use_graphs);
     eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
@@ -3199,6 +3366,11 @@ class MuseScheduler {
          << ",\"draft_layers\":" << d_layers
          << ",\"acceptance_rate\":" << rate_buf
          << ",\"inkwell_hits\":" << ink_hits
+         << ",\"ngram_map_k\":" << (ngram_pool_ != nullptr ? "true" : "false")
+         << ",\"ngram_hits\":" << total_ngram_hits_.load(std::memory_order_relaxed)
+         << ",\"ngram_pool_bytes\":" << (ngram_pool_ != nullptr ? ngram_pool_->memory_bytes() : 0u)
+         << ",\"entropy_gate\":" << (opts_.solospec_entropy_gate ? "true" : "false")
+         << ",\"entropy_gate_downshifts\":" << total_entropy_gate_downshifts_.load(std::memory_order_relaxed)
          << ",\"carry_enabled\":" << (solospec_carry_active(opts_, engine_) ? "true" : "false")
          << ",\"carry_hits\":" << carry_hits
          << ",\"graphs_enabled\":" << (opts_.use_graphs ? "true" : "false") << "}";
@@ -3408,6 +3580,13 @@ class MuseScheduler {
     release_slot(sid);
     snap_dirty_.store(true, std::memory_order_release);
     if (!job) return;
+    if (ngram_pool_ && job->history.size() > job->ptoks.size()) {
+      const auto resp_toks = std::span<const int32_t>(job->history).subspan(job->ptoks.size());
+      if (resp_toks.size() >= static_cast<size_t>(
+              kps::serve::NgramMapPool::kMinMatch + kps::serve::NgramMapPool::kMinSuffix)) {
+        ngram_pool_->ingest(resp_toks);
+      }
+    }
     std::vector<std::string> events;
     if (job->req.stream) {
       push_sse_delta(*job, job->parser.finish(), events);
@@ -3810,6 +3989,37 @@ class MuseScheduler {
           }
         }
 
+        // 1b. Tier-0 cross-session ngram-map-k suffix pool (runs when prompt-local Inkwell misses).
+        if (!handled_step && ngram_pool_ && !engine_.has_dflash2() && solospec_batch_ok) {
+          const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid) - 1;
+          const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+          const int32_t rem = std::min(rem_ctx, rem_gen);
+          int32_t proposed = 0, n_accepted = 0;
+          double ng_ms = 0.0;
+          bool finished = false;
+          const auto st = run_ngram_linear_verify_step(
+              engine_, sid, *ngram_pool_, job.ngram_state, job.history, rem, opts_.max_batch,
+              job.constraint.active() ? &job.constraint : nullptr,
+              job.req.sampling, job.rng, tok_, /*allow_evict=*/true,
+              all_logits, sparse_logits,
+              [&](int32_t tok_id) { return accept_generated_token(sid, tok_id); },
+              [&]() { return job.n_gen; },
+              proposed, n_accepted, ng_ms, finished, gerr);
+          (void)ng_ms;
+          (void)finished;
+          if (st == InkwellStepStatus::Failed) {
+            fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+            handled_step = true;
+          } else if (st == InkwellStepStatus::Ok) {
+            job.carry_state.clear();
+            job.verify_carry.clear();
+            total_draft_proposed_.fetch_add(static_cast<uint64_t>(proposed), std::memory_order_relaxed);
+            total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+            total_ngram_hits_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+            handled_step = true;
+          }
+        }
+
         // 2. House SoloSpec (LoRA draft block + tree/chain verification + KV compaction).
         kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(job));
         if (!handled_step && engine_.has_solospec() && solospec_batch_ok) {
@@ -3881,13 +4091,18 @@ class MuseScheduler {
             double d_ms = 0.0;
             const bool want_sparse_ss = can_use_sparse_solospec_verify(
                 engine_, job.constraint.active() ? &job.constraint : nullptr, job.req.sampling);
+            const uint64_t ds_before = job.entropy_gate.downshifts;
             const bool have_plan = prepare_solospec_step_plan(
                 engine_, sid, job.cur_tok, base_pos, cfg_block, eff_verify,
                 opts_.solospec_tree, opts_.ink_tree_mass, ss_cfg, litetree_,
                 job.req.sampling, hedge_seed, need_b4 ? &job.b4_costs : nullptr,
                 /*allow_evict=*/true, job.carry_state, job.verify_carry,
                 draft_logits, draft_hidden, plan, used_carried, d_ms, gerr,
-                &draft_sparse, want_sparse_ss);
+                &draft_sparse, want_sparse_ss, &job.entropy_gate);
+            if (job.entropy_gate.downshifts > ds_before) {
+              total_entropy_gate_downshifts_.fetch_add(
+                  job.entropy_gate.downshifts - ds_before, std::memory_order_relaxed);
+            }
             if (!gerr.empty()) {
               fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
               handled_step = true;
@@ -3939,6 +4154,7 @@ class MuseScheduler {
                 const int32_t n_proposed = plan.n_nodes - 1;
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+                job.entropy_gate.settle(n_accepted, n_proposed);
                 if (need_b4 && !finished) {
                   if (used_carried) {
                     job.b4_costs.settle_carried(plan.n_nodes, keep_count, std::max(0.001, v_ms));
@@ -4133,7 +4349,10 @@ class MuseScheduler {
   std::atomic<uint64_t> total_draft_proposed_{0};
   std::atomic<uint64_t> total_draft_accepted_{0};
   std::atomic<uint64_t> total_inkwell_hits_{0};
+  std::atomic<uint64_t> total_ngram_hits_{0};
+  std::atomic<uint64_t> total_entropy_gate_downshifts_{0};
   std::atomic<uint64_t> total_solospec_carry_hits_{0};
+  std::unique_ptr<kps::serve::NgramMapPool> ngram_pool_;
   kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec verify_carry_spec_{};
   SoloSpecCarryGroupMap verify_carry_groups_{};
   DecodeConcurrencyGovernor gov_{};
@@ -5476,7 +5695,264 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard)\n";
+  // Verify NgramMapPool (Tier-0 cross-session suffix pool) & SoloSpecEntropyGate.
+  {
+    std::string ng_err;
+    // CLI flag parsing + auto-enable semantics.
+    {
+      CliOptions c0{}, c1{}, c2{}, c3{}, c4{};
+      const char* a0[] = {"annul_muse_serve", "--self-test"};
+      const char* a1[] = {"annul_muse_serve", "--self-test", "--ink-prompt-reuse"};
+      const char* a2[] = {"annul_muse_serve", "--self-test", "--ink-prompt-reuse", "--no-ngram-map-k"};
+      const char* a3[] = {"annul_muse_serve", "--self-test", "--ngram-map-k", "--solospec-entropy-gate"};
+      const char* a4[] = {"annul_muse_serve", "--self-test", "--solospec-entropy-gate", "--no-solospec-entropy-gate"};
+      if (!parse_cli(2, const_cast<char**>(a0), c0, ng_err) || ngram_map_k_active(c0) || c0.solospec_entropy_gate ||
+          !parse_cli(3, const_cast<char**>(a1), c1, ng_err) || !ngram_map_k_active(c1) ||
+          !parse_cli(4, const_cast<char**>(a2), c2, ng_err) || ngram_map_k_active(c2) ||
+          !parse_cli(4, const_cast<char**>(a3), c3, ng_err) || !ngram_map_k_active(c3) || !c3.solospec_entropy_gate ||
+          !parse_cli(4, const_cast<char**>(a4), c4, ng_err) || c4.solospec_entropy_gate) {
+        std::cerr << "[annul_muse] self-test failed: ngram/entropy-gate CLI flags\n";
+        return 1;
+      }
+    }
+
+    // 1. Cross-session learning + longest-match priority + session-break isolation.
+    {
+      kps::serve::NgramMapPool pool;
+      if (pool.memory_bytes() > kps::serve::NgramMapPool::kMaxBytesLimit) {
+        std::cerr << "[annul_muse] self-test failed: NgramMapPool exceeded 16 MiB cap\n";
+        return 1;
+      }
+      // Two responses share the 3-gram [10, 11, 12], but only resp_long matches [1, 2, 3, 10, 11, 12].
+      const std::vector<int32_t> resp_long = {1, 2, 3, 10, 11, 12, 101, 102, 103, 104, 105, 106};
+      const std::vector<int32_t> resp_short = {90, 91, 92, 10, 11, 12, 201, 202, 203, 204, 205, 206};
+      pool.ingest(resp_long);
+      pool.ingest(resp_short);  // More recent, but only matches k=3 on query_long!
+
+      kps::serve::NgramSessionState st{};
+      std::vector<int32_t> prop;
+      const std::vector<int32_t> query_long = {55, 1, 2, 3, 10, 11, 12};
+      const int n_long = pool.propose_linear(query_long, 7, 32, st, prop, 64);
+      if (n_long != 6 || prop.size() != 7 || prop[0] != 12 || prop[1] != 101 || prop[6] != 106) {
+        std::cerr << "[annul_muse] self-test failed: longest-match priority (n=" << n_long << ")\n";
+        return 1;
+      }
+
+      const std::vector<int32_t> query_short = {77, 78, 79, 10, 11, 12};
+      const int n_short = pool.propose_linear(query_short, 6, 32, st, prop, 64);
+      if (n_short != 6 || prop[1] != 201 || prop[6] != 206) {
+        std::cerr << "[annul_muse] self-test failed: recency tie-break (n=" << n_short << ")\n";
+        return 1;
+      }
+
+      // Query whose tail straddles end of resp_long and start of resp_short MUST NOT match.
+      const std::vector<int32_t> query_cross = {104, 105, 106, 90, 91};
+      if (pool.propose_linear(query_cross, 5, 32, st, prop, 64) != 0) {
+        std::cerr << "[annul_muse] self-test failed: cross-session bleed detected\n";
+        return 1;
+      }
+
+      // Adaptive tile ladder 16 -> 32 -> 64 and backoff on miss.
+      st.reset();
+      if (st.width != 16) { std::cerr << "[annul_muse] self-test failed: ngram init width\n"; return 1; }
+      st.settle(6, 6, 10, 64);
+      st.settle(6, 6, 16, 64);
+      if (st.width != 32) { std::cerr << "[annul_muse] self-test failed: ngram ramp 16->32\n"; return 1; }
+      st.settle(12, 14, 28, 64);
+      if (st.width != 64) { std::cerr << "[annul_muse] self-test failed: ngram jump ->64\n"; return 1; }
+      st.settle(0, 10, 30, 64);
+      if (st.width != 16 || st.retry_at != 34) {
+        std::cerr << "[annul_muse] self-test failed: ngram miss backoff\n";
+        return 1;
+      }
+
+      // Latency microbenchmark on default 8.25 MiB pool (populated with 16K tokens).
+      std::vector<int32_t> bulk(512);
+      for (int s = 0; s < 32; ++s) {
+        for (int i = 0; i < 512; ++i) bulk[static_cast<size_t>(i)] = 1000 + s * 17 + (i % 199);
+        pool.ingest(bulk);
+      }
+      st.reset();
+      const std::vector<int32_t> q_hit = {1000 + 31 * 17 + 10, 1000 + 31 * 17 + 11, 1000 + 31 * 17 + 12,
+                                          1000 + 31 * 17 + 13, 1000 + 31 * 17 + 14, 1000 + 31 * 17 + 15};
+      const std::vector<int32_t> q_miss = {90001, 90002, 90003, 90004, 90005, 90006, 90007, 90008};
+      int hits = 0;
+      constexpr int kLookups = 10000;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kLookups; ++i) {
+        st.retry_at = 0;
+        hits += (pool.propose_linear((i & 1) ? q_hit : q_miss, 100, 64, st, prop, 64) > 0) ? 1 : 0;
+      }
+      const double us_per = std::chrono::duration<double, std::micro>(
+          std::chrono::steady_clock::now() - t0).count() / kLookups;
+      if (hits != kLookups / 2 || us_per >= 50.0) {
+        std::cerr << "[annul_muse] self-test failed: ngram microbench hits=" << hits
+                  << " us/lookup=" << us_per << "\n";
+        return 1;
+      }
+      std::cout << "[annul_muse] self-test ngram-map-k: pool=" << pool.memory_bytes()
+                << " B, lookup=" << std::fixed << std::setprecision(3) << us_per
+                << " us/op (50% hit, " << kLookups << " ops)\n";
+    }
+
+    // 2. Bounded ring eviction & zero stale matches.
+    {
+      kps::serve::NgramMapPool small(64u * 1024u);
+      if (small.memory_bytes() > 64u * 1024u) {
+        std::cerr << "[annul_muse] self-test failed: small NgramMapPool exceeded 64 KiB\n";
+        return 1;
+      }
+      std::vector<int32_t> early(128);
+      for (int i = 0; i < 128; ++i) early[static_cast<size_t>(i)] = 50000 + i;
+      small.ingest(early);
+      // Wrap the ring several times with disjoint tokens.
+      std::vector<int32_t> filler(256);
+      for (int r = 0; r < 16; ++r) {
+        for (int i = 0; i < 256; ++i) filler[static_cast<size_t>(i)] = 60000 + r * 300 + i;
+        small.ingest(filler);
+      }
+      kps::serve::NgramSessionState st{};
+      std::vector<int32_t> prop;
+      const std::vector<int32_t> q_early = {50010, 50011, 50012, 50013, 50014, 50015};
+      if (small.propose_linear(q_early, 10, 32, st, prop, 64) != 0) {
+        std::cerr << "[annul_muse] self-test failed: evicted early ngram returned stale match\n";
+        return 1;
+      }
+      const std::vector<int32_t> q_recent = {60000 + 15 * 300 + 20, 60000 + 15 * 300 + 21,
+                                             60000 + 15 * 300 + 22, 60000 + 15 * 300 + 23,
+                                             60000 + 15 * 300 + 24, 60000 + 15 * 300 + 25};
+      const int n_rec = small.propose_linear(q_recent, 10, 32, st, prop, 64);
+      if (n_rec != 15 || prop[1] != 60000 + 15 * 300 + 26) {
+        std::cerr << "[annul_muse] self-test failed: recent ngram missing after wrap (n=" << n_rec << ")\n";
+        return 1;
+      }
+    }
+
+    // 3. Concurrent thread-safety (1 writer + 4 readers).
+    {
+      kps::serve::NgramMapPool shared_pool(256u * 1024u);
+      std::atomic<bool> done{false};
+      std::atomic<uint64_t> bad{0};
+      std::thread writer([&]() {
+        std::vector<int32_t> buf(64);
+        for (int it = 0; it < 500; ++it) {
+          for (int i = 0; i < 64; ++i) buf[static_cast<size_t>(i)] = 100000 + it * 64 + i;
+          shared_pool.ingest(buf);
+        }
+        done.store(true, std::memory_order_release);
+      });
+      std::vector<std::thread> readers;
+      for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t]() {
+          kps::serve::NgramSessionState st{};
+          std::vector<int32_t> prop;
+          for (int it = 0; !done.load(std::memory_order_acquire) || it < 200; ++it) {
+            st.retry_at = 0;
+            const int base = 100000 + ((it + t * 13) % 500) * 64 + 10;
+            const std::vector<int32_t> q = {base, base + 1, base + 2, base + 3, base + 4, base + 5};
+            const int n = shared_pool.propose_linear(q, 20, 32, st, prop, 64);
+            if (n > 0 && (static_cast<int>(prop.size()) != n + 1 || prop[1] != base + 6)) {
+              bad.fetch_add(1u, std::memory_order_relaxed);
+            }
+          }
+        });
+      }
+      writer.join();
+      for (auto& th : readers) th.join();
+      if (bad.load() != 0u) {
+        std::cerr << "[annul_muse] self-test failed: concurrent NgramMapPool corruption\n";
+        return 1;
+      }
+    }
+
+    // 4. SoloSpecEntropyGate unit + build_muse_solospec_plan integration tests.
+    {
+      SoloSpecEntropyGate gate{};
+      gate.enabled = true;
+      gate.ema_accept_rate = 0.30;
+      if (gate.gate_verify_width(16, 0.90, 0.4) != 16) {
+        std::cerr << "[annul_muse] self-test failed: high-conf should keep full 16\n";
+        return 1;
+      }
+      gate.ema_accept_rate = 0.40;
+      if (gate.gate_verify_width(16, 0.25, 2.8) != 8 || gate.gate_verify_width(8, 0.25, 2.8) != 4) {
+        std::cerr << "[annul_muse] self-test failed: low-conf should narrow 16->8->4\n";
+        return 1;
+      }
+      gate.ema_accept_rate = 0.15;
+      if (gate.gate_verify_width(16, 0.10, 3.2) != 0) {
+        std::cerr << "[annul_muse] self-test failed: very-low-conf should return 0 fallback\n";
+        return 1;
+      }
+      gate.ema_accept_rate = 0.85;
+      if (gate.gate_verify_width(16, 0.30, 2.8) != 16) {
+        std::cerr << "[annul_muse] self-test failed: strong EMA should guard against early downshift\n";
+        return 1;
+      }
+
+      // Residual-mass entropy lower bound under preserve_draft_mass.
+      kps::keel::solospec::DraftDepthCandidates flat_dc{};
+      flat_dc.token_ids = {1, 2, 3, 4};
+      flat_dc.log_probs = {std::log(0.10f), std::log(0.10f), std::log(0.10f), std::log(0.10f)};
+      double p_max = 0.0, h_bits = 0.0;
+      SoloSpecEntropyGate::compute_pos1_confidence(flat_dc, p_max, h_bits);
+      if (std::fabs(p_max - 0.10) > 1e-4 || std::fabs(h_bits - 1.77095) > 1e-3) {
+        std::cerr << "[annul_muse] self-test failed: flat residual entropy p=" << p_max << " h=" << h_bits << "\n";
+        return 1;
+      }
+
+      // End-to-end build_muse_solospec_plan gating.
+      const int32_t V_eg = 64, blk_eg = 5;
+      std::vector<float> sharp_l(static_cast<size_t>((blk_eg - 1) * V_eg), 0.0f);
+      std::vector<float> flat_l(static_cast<size_t>((blk_eg - 1) * V_eg), 0.0f);
+      for (int d = 0; d < blk_eg - 1; ++d) sharp_l[static_cast<size_t>(d * V_eg + 7)] = 12.0f;
+      SamplingConfig greedy_s{};
+      greedy_s.temperature = 0.0;
+      kps::keel::solospec::SoloSpecConfig ss_eg{};
+      ss_eg.block_size = blk_eg;
+      kps::keel::solospec::VellumTreePlan eg_plan{};
+
+      gate.ema_accept_rate = 0.35;
+      gate.downshifts = 0;
+      if (!build_muse_solospec_plan(
+              1, 4, blk_eg, 16, /*tree_mode=*/true, /*ink_tree_mass=*/true,
+              sharp_l.data(), nullptr, V_eg, 8, ss_eg, nullptr, greedy_s, 11ULL,
+              nullptr, eg_plan, nullptr, 0, &gate) ||
+          eg_plan.n_nodes < 8 || gate.downshifts != 0) {
+        std::cerr << "[annul_muse] self-test failed: sharp draft gated down\n";
+        return 1;
+      }
+      if (!build_muse_solospec_plan(
+              1, 4, blk_eg, 16, /*tree_mode=*/true, /*ink_tree_mass=*/true,
+              flat_l.data(), nullptr, V_eg, 8, ss_eg, nullptr, greedy_s, 11ULL,
+              nullptr, eg_plan, nullptr, 0, &gate) ||
+          eg_plan.n_nodes > 8 || gate.downshifts != 1) {
+        std::cerr << "[annul_muse] self-test failed: flat draft not narrowed to <=8 (n="
+                  << eg_plan.n_nodes << " ds=" << gate.downshifts << ")\n";
+        return 1;
+      }
+      gate.ema_accept_rate = 0.25;
+      if (!build_muse_solospec_plan(
+              1, 4, blk_eg, 16, /*tree_mode=*/true, /*ink_tree_mass=*/true,
+              flat_l.data(), nullptr, V_eg, 8, ss_eg, nullptr, greedy_s, 11ULL,
+              nullptr, eg_plan, nullptr, 0, &gate) ||
+          eg_plan.n_nodes > 4 || gate.downshifts != 2) {
+        std::cerr << "[annul_muse] self-test failed: flat draft low-ema not narrowed to <=4 (n="
+                  << eg_plan.n_nodes << " ds=" << gate.downshifts << ")\n";
+        return 1;
+      }
+      gate.ema_accept_rate = 0.10;
+      if (build_muse_solospec_plan(
+              1, 4, blk_eg, 16, /*tree_mode=*/true, /*ink_tree_mass=*/true,
+              flat_l.data(), nullptr, V_eg, 8, ss_eg, nullptr, greedy_s, 11ULL,
+              nullptr, eg_plan, nullptr, 0, &gate)) {
+        std::cerr << "[annul_muse] self-test failed: very-low-conf plan should fall back\n";
+        return 1;
+      }
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate)\n";
   return 0;
 }
 
@@ -5512,8 +5988,11 @@ int main(int argc, char** argv) {
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
-  init_opts.max_logit_rows = opts.ink_prompt_reuse
-      ? std::min(opts.max_batch, std::max(32, opts.ink_prompt_max_verify))
+  const int32_t want_linear_rows = std::max(
+      opts.ink_prompt_reuse ? opts.ink_prompt_max_verify : 0,
+      ngram_map_k_active(opts) ? kps::serve::NgramMapPool::kMaxLinearWidth : 0);
+  init_opts.max_logit_rows = (want_linear_rows > 0)
+      ? std::min(opts.max_batch, std::max(32, want_linear_rows))
       : 0;
   init_opts.max_slots = opts.slots;
   init_opts.slot_idle_ttl_s = opts.slot_idle_ttl_s;
@@ -5986,7 +6465,8 @@ int main(int argc, char** argv) {
       const size_t prompt_tok_count = ptoks.size();
       const bool want_stream = req.stream;
       auto job = std::make_shared<MuseJob>(
-          comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint), opts.ink_prompt_reuse);
+          comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint),
+          opts.ink_prompt_reuse, opts.solospec_entropy_gate);
       job->transport_cancelled = std::move(http_req.transport_cancelled);
       sched.enqueue(job);
 
