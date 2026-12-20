@@ -3420,6 +3420,295 @@ void run_solospec_sparse_draft_test(
 #endif
 }
 
+void run_batched_solospec_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    tq_kv::VellumKvQuantMode kv_quant,
+    const char* hsaco_env,
+    const char* tag) {
+  TempDirGuard dir_lora("muse_batched_ss_lora");
+  const std::vector<int32_t> subset_layers = {1, 3};
+  build_solospec_peft_dir(dir_lora.dir, arch, subset_layers, 0.08f, /*block_size=*/8);
+
+  const std::vector<int32_t> init_lens = {10, 19, 25, 34, 48, 63, 64, 65};
+  const int32_t V = arch.vocab_size;
+  const int32_t D = arch.dim;
+  const float seq_tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 1.5e-1f : 5.0e-2f;
+  const float graph_tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 5.0e-2f : 5.0e-3f;
+
+  auto seed_prompt = [&](int32_t slot, int32_t len) {
+    std::vector<int32_t> ps(static_cast<size_t>(len));
+    for (int32_t k = 0; k < len; ++k) ps[static_cast<size_t>(k)] = (slot * 17 + k * 7 + 5) % (V - 4);
+    return ps;
+  };
+  auto make_carry = [&](int32_t seed_off) {
+    solospec::SoloSpecCarryState c{};
+    c.valid_len = 4;
+    for (int32_t j = 1; j < 4; ++j) {
+      c.slots[static_cast<size_t>(j)].count = 2;
+      c.slots[static_cast<size_t>(j)].entries[0] = {(12 + seed_off + j) % (V - 4), 0.75f};
+      c.slots[static_cast<size_t>(j)].entries[1] = {(28 + seed_off + j) % (V - 4), 0.25f};
+    }
+    return c;
+  };
+  auto make_engine = [&](bool use_graphs) {
+    auto eng = std::make_unique<MuseGlimmerEngine>();
+    MuseInitOptions opts{};
+    opts.max_ctx = 512;
+    opts.max_batch = 64;
+    opts.max_logit_rows = 32;
+    opts.max_slots = 8;
+    opts.swa_ring_cap = 32;
+    opts.elastic_kv = true;
+    opts.use_graphs = use_graphs;
+    opts.weight_mode = MuseWeightMode::Mxfp4;
+    opts.kv_quant = kv_quant;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    std::string err;
+    assert(init_engine_with_retry(*eng, opts, err));
+    assert(eng->load_from_memory(blob, arch, err));
+    assert(eng->load_solospec_adapter(dir_lora.dir, err));
+    return eng;
+  };
+  auto reseed_all = [&](MuseGlimmerEngine& eng, int32_t n_slots, int32_t extra_tok = 0) {
+    std::string err;
+    eng.reset_all_slots();
+    for (int32_t s = 0; s < n_slots; ++s) {
+      auto ps = seed_prompt(s, init_lens[static_cast<size_t>(s)] + extra_tok);
+      int32_t t0 = -1;
+      assert(eng.prefill_slot(s, ps, t0, nullptr, err));
+    }
+  };
+  auto check_row_tok = [&](const float* row, int32_t got_tok, const std::vector<float>& ref, int32_t ref_tok) {
+    float md = 0.0f, top1 = -1e30f, top2 = -1e30f;
+    for (int32_t v = 0; v < V; ++v) {
+      const float lv = ref[static_cast<size_t>(v)];
+      if (lv > top1) { top2 = top1; top1 = lv; }
+      else if (lv > top2) { top2 = lv; }
+      md = std::max(md, std::fabs(row[v] - lv));
+    }
+    assert(md <= seq_tol);
+    if (got_tok >= 0 && got_tok != ref_tok && (top1 - top2) > 2.0f * md) {
+      assert(false && "Batched SoloSpec argmax diverged outside tolerance margin");
+    }
+    return md;
+  };
+
+  struct PhaseOut {
+    std::vector<float> dr_2x8, dr_4x8, dr_8x4;
+    std::vector<float> lv_2x8, lv_4x8, lv_8x4, lv_mix;
+    std::vector<int32_t> am_2x8, am_4x8, am_8x4, am_mix;
+    float md_dr_seq = 0.0f;
+    float md_lv_seq = 0.0f;
+    float md_leak = 0.0f;
+    float md_follow = 0.0f;
+  };
+
+  auto run_phase = [&](bool use_graphs, bool do_seq_checks) {
+    PhaseOut out{};
+    auto eng = make_engine(use_graphs);
+    std::string err;
+    const auto carry0 = make_carry(0);
+    const auto carry2 = make_carry(9);
+    const auto carry4 = make_carry(17);
+    const auto carry6 = make_carry(23);
+
+    auto run_case = [&](int32_t B, int32_t W, const std::vector<int32_t>& keeps,
+                        std::vector<float>& out_dr, std::vector<float>& out_lv,
+                        std::vector<int32_t>& out_am, bool check_dr_seq, int32_t extra_tok = 0) {
+      reseed_all(*eng, B, extra_tok);
+      std::vector<int32_t> saved_pos(static_cast<size_t>(B), 0);
+      std::vector<MuseGlimmerEngine::BatchedDraftSlot> d_reqs(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) {
+        saved_pos[static_cast<size_t>(b)] = eng->slot_pos(b);
+        const solospec::SoloSpecCarryState* cp =
+            (b % 2 == 0) ? ((b == 0) ? &carry0 : (b == 2 ? &carry2 : (b == 4 ? &carry4 : &carry6)))
+                         : nullptr;
+        d_reqs[static_cast<size_t>(b)] = {b, (b * 11 + 3 + extra_tok) % (V - 4), W, cp, 0};
+      }
+      bool used_sp = false;
+      std::vector<float> dr_h;
+      assert(eng->forward_solospec_draft_batch(d_reqs, &out_dr, nullptr, used_sp, &dr_h, err));
+      assert(!used_sp);
+      assert(out_dr.size() == static_cast<size_t>(B * W * V));
+      assert(dr_h.size() == static_cast<size_t>(B * W * D));
+      for (int32_t b = 0; b < B; ++b) assert(eng->slot_pos(b) == saved_pos[static_cast<size_t>(b)]);
+
+      // Zero cross-slot leakage: mutate the last slot's pending_tok and confirm slots 0..B-2 are bit-exact.
+      auto d_reqs_mut = d_reqs;
+      d_reqs_mut.back().pending_tok = (d_reqs_mut.back().pending_tok + 13) % (V - 4);
+      std::vector<float> dr_mut, dr_h_mut;
+      assert(eng->forward_solospec_draft_batch(d_reqs_mut, &dr_mut, nullptr, used_sp, &dr_h_mut, err));
+      const size_t prefix_l = static_cast<size_t>((B - 1) * W * V);
+      const size_t prefix_h = static_cast<size_t>((B - 1) * W * D);
+      for (size_t i = 0; i < prefix_l; ++i) {
+        out.md_leak = std::max(out.md_leak, std::fabs(out_dr[i] - dr_mut[i]));
+      }
+      for (size_t i = 0; i < prefix_h; ++i) {
+        out.md_leak = std::max(out.md_leak, std::fabs(dr_h[i] - dr_h_mut[i]));
+      }
+      assert(out.md_leak == 0.0f);
+
+      if (do_seq_checks && check_dr_seq) {
+        for (int32_t b = 0; b < B; ++b) {
+          std::vector<float> ref_dl, ref_dh;
+          assert(eng->forward_solospec_draft(
+              b, d_reqs[static_cast<size_t>(b)].pending_tok, 0,
+              d_reqs[static_cast<size_t>(b)].carry, ref_dl, &ref_dh, err));
+          const size_t l_off = static_cast<size_t>(b * W * V);
+          const size_t h_off = static_cast<size_t>(b * W * D);
+          for (size_t i = 0; i < ref_dl.size(); ++i) {
+            out.md_dr_seq = std::max(out.md_dr_seq, std::fabs(out_dr[l_off + i] - ref_dl[i]));
+          }
+          for (size_t i = 0; i < ref_dh.size(); ++i) {
+            out.md_dr_seq = std::max(out.md_dr_seq, std::fabs(dr_h[h_off + i] - ref_dh[i]));
+          }
+        }
+        assert(out.md_dr_seq <= seq_tol);
+      }
+
+      // Batched causal linear verify (dense + greedy argmax-only parity + partial commit).
+      std::vector<std::vector<int32_t>> chains(static_cast<size_t>(B), std::vector<int32_t>(static_cast<size_t>(W)));
+      std::vector<MuseGlimmerEngine::BatchedLinearVerifySlot> v_reqs(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) {
+        for (int32_t j = 0; j < W; ++j) {
+          chains[static_cast<size_t>(b)][static_cast<size_t>(j)] =
+              (b * 19 + j * 13 + extra_tok * 7 + 9) % (V - 4);
+        }
+        v_reqs[static_cast<size_t>(b)] = {b, chains[static_cast<size_t>(b)]};
+      }
+      assert(eng->forward_linear_verify_batch(v_reqs, &out_lv, nullptr, used_sp, &out_am, err));
+      assert(!used_sp);
+      assert(out_lv.size() == static_cast<size_t>(B * W * V));
+      assert(static_cast<int32_t>(out_am.size()) == B * W);
+      for (int32_t b = 0; b < B; ++b) assert(eng->slot_pos(b) == saved_pos[static_cast<size_t>(b)]);
+
+      std::vector<int32_t> greedy_am;
+      assert(eng->forward_linear_verify_batch(v_reqs, nullptr, nullptr, used_sp, &greedy_am, err));
+      assert(greedy_am == out_am);
+
+      for (int32_t b = 0; b < B; ++b) {
+        assert(eng->commit_linear_verify(
+            b, saved_pos[static_cast<size_t>(b)], W,
+            std::span<const int32_t>(chains[static_cast<size_t>(b)].data(),
+                                     static_cast<size_t>(keeps[static_cast<size_t>(b)])),
+            err));
+        assert(eng->slot_pos(b) == saved_pos[static_cast<size_t>(b)] + keeps[static_cast<size_t>(b)]);
+      }
+
+      if (do_seq_checks) {
+        const std::vector<int32_t> check_slots = (B == 8) ? std::vector<int32_t>{0, 7}
+                                                          : std::vector<int32_t>{0, B - 1};
+        for (int32_t b : check_slots) {
+          const int32_t tmp_sid = (B < 8) ? 7 : b;
+          const int32_t follow_tok[1] = {41};
+          int32_t ft_b = -1, ft_ref = -1;
+          std::vector<float> fl_b, fl_ref;
+          assert(eng->prefill_slot(b, follow_tok, ft_b, &fl_b, err));
+
+          eng->reset_slot(tmp_sid);
+          int32_t t_ref = -1;
+          auto ps = seed_prompt(b, init_lens[static_cast<size_t>(b)] + extra_tok);
+          assert(eng->prefill_slot(tmp_sid, ps, t_ref, nullptr, err));
+          for (int32_t j = 0; j < W; ++j) {
+            std::vector<float> rlg;
+            const int32_t one[1] = {chains[static_cast<size_t>(b)][static_cast<size_t>(j)]};
+            assert(eng->prefill_slot(tmp_sid, one, t_ref, &rlg, err));
+            const size_t row_idx = static_cast<size_t>(b * W + j);
+            out.md_lv_seq = std::max(
+                out.md_lv_seq,
+                check_row_tok(out_lv.data() + row_idx * static_cast<size_t>(V),
+                              out_am[row_idx], rlg, t_ref));
+          }
+          eng->reset_slot(tmp_sid);
+          assert(eng->prefill_slot(tmp_sid, ps, t_ref, nullptr, err));
+          assert(eng->prefill_slot(
+              tmp_sid, std::span<const int32_t>(chains[static_cast<size_t>(b)].data(),
+                                                static_cast<size_t>(keeps[static_cast<size_t>(b)])),
+              t_ref, nullptr, err));
+          assert(eng->prefill_slot(tmp_sid, follow_tok, ft_ref, &fl_ref, err));
+          out.md_follow = std::max(out.md_follow, max_abs_diff(fl_b, fl_ref));
+          assert(out.md_follow <= seq_tol);
+        }
+      }
+    };
+
+    run_case(2, 8, {2, 5}, out.dr_2x8, out.lv_2x8, out.am_2x8, true);
+    run_case(4, 8, {1, 3, 5, 2}, out.dr_4x8, out.lv_4x8, out.am_4x8, true);
+    // Repeat B=4x8 at advanced positions to exercise cached batched graph replay.
+    {
+      std::vector<float> dr_rep, lv_rep;
+      std::vector<int32_t> am_rep;
+      run_case(4, 8, {2, 4, 6, 3}, dr_rep, lv_rep, am_rep, true, /*extra_tok=*/3);
+    }
+    run_case(8, 4, {1, 2, 3, 4, 1, 2, 3, 2}, out.dr_8x4, out.lv_8x4, out.am_8x4, false);
+
+    // Mixed widths (e.g. Inkwell L=3 + SoloSpec L=7) in one batched verify pass.
+    reseed_all(*eng, 2);
+    const std::vector<int32_t> mix0 = {5, 17, 29};
+    const std::vector<int32_t> mix1 = {7, 19, 31, 43, 55, 67, 79};
+    const MuseGlimmerEngine::BatchedLinearVerifySlot mix_reqs[2] = {{0, mix0}, {1, mix1}};
+    bool used_sp = false;
+    assert(eng->forward_linear_verify_batch(mix_reqs, &out.lv_mix, nullptr, used_sp, &out.am_mix, err));
+    assert(out.lv_mix.size() == static_cast<size_t>(10 * V));
+    if (do_seq_checks) {
+      for (int32_t b = 0; b < 2; ++b) {
+        const auto& ch = (b == 0) ? mix0 : mix1;
+        const int32_t ro = (b == 0) ? 0 : 3;
+        eng->reset_slot(7);
+        int32_t t_ref = -1;
+        assert(eng->prefill_slot(7, seed_prompt(b, init_lens[static_cast<size_t>(b)]), t_ref, nullptr, err));
+        for (size_t j = 0; j < ch.size(); ++j) {
+          std::vector<float> rlg;
+          const int32_t one[1] = {ch[j]};
+          assert(eng->prefill_slot(7, one, t_ref, &rlg, err));
+          const size_t row_idx = static_cast<size_t>(ro) + j;
+          out.md_lv_seq = std::max(
+              out.md_lv_seq,
+              check_row_tok(out.lv_mix.data() + row_idx * static_cast<size_t>(V),
+                            out.am_mix[row_idx], rlg, t_ref));
+        }
+      }
+    }
+    return out;
+  };
+
+  PhaseOut pg, pn;
+  TempDirGuard io_dir("muse_batched_ss_io");
+  const auto p_dr2 = io_dir.dir / "dr2.bin", p_dr4 = io_dir.dir / "dr4.bin", p_dr8 = io_dir.dir / "dr8.bin";
+  const auto p_lv2 = io_dir.dir / "lv2.bin", p_lv4 = io_dir.dir / "lv4.bin", p_lv8 = io_dir.dir / "lv8.bin";
+  const auto p_lvm = io_dir.dir / "lvm.bin";
+  run_isolated([&]() {
+    pg = run_phase(true, true);
+    write_pod_vec(p_dr2, pg.dr_2x8);
+    write_pod_vec(p_dr4, pg.dr_4x8);
+    write_pod_vec(p_dr8, pg.dr_8x4);
+    write_pod_vec(p_lv2, pg.lv_2x8);
+    write_pod_vec(p_lv4, pg.lv_4x8);
+    write_pod_vec(p_lv8, pg.lv_8x4);
+    write_pod_vec(p_lvm, pg.lv_mix);
+    write_pod_vec(io_dir.dir / "scalars.bin",
+                  std::vector<float>{pg.md_dr_seq, pg.md_lv_seq, pg.md_leak, pg.md_follow});
+  });
+  run_isolated([&]() {
+    pn = run_phase(false, false);
+    const auto sc = read_pod_vec<float>(io_dir.dir / "scalars.bin");
+    const float g_dr2 = max_abs_diff(read_pod_vec<float>(p_dr2), pn.dr_2x8);
+    const float g_dr4 = max_abs_diff(read_pod_vec<float>(p_dr4), pn.dr_4x8);
+    const float g_dr8 = max_abs_diff(read_pod_vec<float>(p_dr8), pn.dr_8x4);
+    const float g_lv2 = max_abs_diff(read_pod_vec<float>(p_lv2), pn.lv_2x8);
+    const float g_lv4 = max_abs_diff(read_pod_vec<float>(p_lv4), pn.lv_4x8);
+    const float g_lv8 = max_abs_diff(read_pod_vec<float>(p_lv8), pn.lv_8x4);
+    const float g_lvm = max_abs_diff(read_pod_vec<float>(p_lvm), pn.lv_mix);
+    const float g_max = std::max({g_dr2, g_dr4, g_dr8, g_lv2, g_lv4, g_lv8, g_lvm});
+    assert(g_max <= graph_tol);
+    std::printf(
+        "[BatchedSoloSpec-%s] PASS: B=2x8/4x8/8x4+mix dr_seq=%.2e lv_seq=%.2e "
+        "follow=%.2e leak=%.2e graph_max=%.2e (dr2=%.2e dr4=%.2e dr8=%.2e lv2=%.2e lv4=%.2e lv8=%.2e mix=%.2e)\n",
+        tag, sc[0], sc[1], sc[3], sc[2], g_max, g_dr2, g_dr4, g_dr8, g_lv2, g_lv4, g_lv8, g_lvm);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -3462,6 +3751,7 @@ int main() {
     run_keep_bf16_o_proj_and_pack_test(arch, blob, hsaco_env);
     run_mlp_sparse_b1_test(arch, blob, hsaco_env);
     run_solospec_sparse_draft_test(arch, blob, hsaco_env);
+    run_batched_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "FP16KV");
   }
   if (run_tq4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV"); });
@@ -3475,6 +3765,7 @@ int main() {
     run_batched_graph_replay_test(arch, blob, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "FP16KV");
     run_batched_graph_replay_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "TQ4KV");
     run_gpu_sparse_verify_parity_test(arch, blob, hsaco_env);
+    run_batched_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "TQ4KV");
     run_isolated([&]() { run_long_context_8k_test(hsaco_env); });
   }
   std::printf("[ALL PASS] Muse Glimmer 1.5 engine test succeeded!\n");

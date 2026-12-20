@@ -2446,6 +2446,20 @@ bool is_oom_error(std::string_view err) {
          err.find("alloc") != std::string_view::npos;
 }
 
+[[nodiscard]] int32_t batched_solospec_slot_width(
+    int32_t B,
+    int32_t max_solospec_batch,
+    int32_t cfg_block,
+    int32_t max_batch,
+    int32_t max_logit_rows) noexcept {
+  const int32_t cap_b = std::min<int32_t>(8, max_solospec_batch);
+  if (B < 2 || B > cap_b || max_batch < B || max_logit_rows < B) return 0;
+  const int32_t k_budget = std::min<int32_t>(
+      {kps::keel::MuseGlimmerEngine::kMaxGraphTokens / B, max_batch / B, max_logit_rows / B});
+  const int32_t w = (cfg_block > 0) ? std::min(cfg_block, k_budget) : k_budget;
+  return (w >= 2) ? w : 0;
+}
+
 template <typename SampleRowFn, typename CommitFn>
 void walk_linear_verify_impl(
     std::span<const int32_t> proposed_tokens,
@@ -4348,6 +4362,220 @@ class MuseScheduler {
         }
       } else {
         const size_t B = active_sids.size();
+        bool handled_batch = false;
+        const int32_t cfg_ss_block = engine_.has_solospec()
+            ? ((opts_.solospec_block > 0)
+                   ? std::min(opts_.solospec_block, engine_.solospec_config().block_size)
+                   : engine_.solospec_config().block_size)
+            : 0;
+        const int32_t k_slot = (!engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
+                                (engine_.has_solospec() || opts_.ink_prompt_reuse))
+            ? batched_solospec_slot_width(
+                  static_cast<int32_t>(B), opts_.solospec_max_batch, cfg_ss_block,
+                  opts_.max_batch, engine_.max_logit_rows())
+            : 0;
+        if (k_slot >= 2) {
+          bool all_elig = true;
+          bool any_exact = false;
+          bool any_need_sample = false;
+          bool any_constraint = false;
+          for (size_t b = 0; b < B; ++b) {
+            const int32_t sid = active_sids[b];
+            const auto& job = *slots_[static_cast<size_t>(sid)].job;
+            const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
+            const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+            if (rem_ctx < k_slot || rem_gen < 2) {
+              all_elig = false;
+              break;
+            }
+            if (job_needs_exact_lm_head(job)) any_exact = true;
+            if (job.need_sample) any_need_sample = true;
+            if (job.constraint.active()) any_constraint = true;
+          }
+          if (all_elig) {
+            std::vector<std::vector<int32_t>> prop_toks(B);
+            std::vector<int32_t> ink_proposed(B, 0);
+            std::vector<size_t> draft_slot_idx;
+            std::vector<kps::keel::MuseGlimmerEngine::BatchedDraftSlot> draft_reqs;
+            bool draft_ready = true;
+            for (size_t b = 0; b < B; ++b) {
+              const int32_t sid = active_sids[b];
+              auto& job = *slots_[static_cast<size_t>(sid)].job;
+              job.carry_state.clear();
+              job.verify_carry.clear();
+              if (opts_.ink_prompt_reuse) {
+                const int32_t rem = std::min(opts_.ctx - engine_.slot_pos(sid) - 1,
+                                             job.req.max_tokens - job.n_gen);
+                const int32_t ip = (rem >= 3 && k_slot >= 4)
+                    ? job.prompt_index.propose_linear(job.ptoks, job.history, rem, prop_toks[b], k_slot)
+                    : 0;
+                if (ip > 0 && static_cast<int32_t>(prop_toks[b].size()) >= 2 &&
+                    static_cast<int32_t>(prop_toks[b].size()) <= k_slot) {
+                  ink_proposed[b] = ip;
+                  continue;
+                }
+                prop_toks[b].clear();
+              }
+              if (!engine_.has_solospec()) {
+                draft_ready = false;
+                break;
+              }
+              draft_slot_idx.push_back(b);
+              draft_reqs.push_back(kps::keel::MuseGlimmerEngine::BatchedDraftSlot{
+                  sid, job.cur_tok, k_slot, nullptr, 0});
+            }
+            if (draft_ready) {
+              kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
+              bool draft_ok = true;
+              if (!draft_reqs.empty()) {
+                draft_logits.clear();
+                draft_sparse.clear();
+                bool dr_sparse = false;
+                const bool want_dr_sparse = !any_exact && engine_.lm_head_shortlist_active();
+                auto run_dr = [&]() {
+                  return engine_.forward_solospec_draft_batch(
+                      draft_reqs, &draft_logits, want_dr_sparse ? &draft_sparse : nullptr,
+                      dr_sparse, nullptr, gerr);
+                };
+                draft_ok = run_dr();
+                while (!draft_ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+                  draft_ok = run_dr();
+                }
+                if (draft_ok) {
+                  int32_t d_off = 0;
+                  for (size_t di = 0; di < draft_slot_idx.size(); ++di) {
+                    const size_t b = draft_slot_idx[di];
+                    const auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+                    auto& pt = prop_toks[b];
+                    pt.resize(static_cast<size_t>(k_slot));
+                    pt[0] = job.cur_tok;
+                    for (int32_t j = 0; j < k_slot - 1; ++j) {
+                      int32_t best = 0;
+                      if (dr_sparse) {
+                        const auto rw = draft_sparse.row(d_off + j);
+                        const int32_t cnt = std::max(0, std::min(rw.count, draft_sparse.id_stride));
+                        float bv = -std::numeric_limits<float>::infinity();
+                        for (int32_t i = 0; i < cnt; ++i) {
+                          if (rw.logits[i] > bv || (rw.logits[i] == bv && rw.ids[i] < best)) {
+                            bv = rw.logits[i];
+                            best = rw.ids[i];
+                          }
+                        }
+                      } else {
+                        const float* row = draft_logits.data() +
+                            static_cast<size_t>(d_off + j) * static_cast<size_t>(V);
+                        best = static_cast<int32_t>(std::max_element(row, row + V) - row);
+                      }
+                      pt[static_cast<size_t>(j + 1)] = best;
+                    }
+                    d_off += k_slot;
+                  }
+                }
+              }
+              if (!draft_ok) {
+                const int status = is_oom_error(gerr) ? 507 : 503;
+                for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+                handled_batch = true;
+              } else {
+                std::vector<kps::keel::MuseGlimmerEngine::BatchedLinearVerifySlot> ver_reqs(B);
+                std::vector<int32_t> base_pos_b(B, 0);
+                std::vector<int32_t> row_off_b(B, 0);
+                int32_t total_ver_rows = 0;
+                for (size_t b = 0; b < B; ++b) {
+                  base_pos_b[b] = engine_.slot_pos(active_sids[b]);
+                  row_off_b[b] = total_ver_rows;
+                  ver_reqs[b] = {active_sids[b], prop_toks[b]};
+                  total_ver_rows += static_cast<int32_t>(prop_toks[b].size());
+                }
+                const bool use_greedy = (!any_need_sample && !any_constraint);
+                const bool want_sp_ver = (!use_greedy && !any_exact && engine_.lm_head_shortlist_active() &&
+                                          total_ver_rows <= engine_.lm_head_shortlist_max_sparse_rows());
+                out_argmax.clear();
+                all_logits.clear();
+                sparse_logits.clear();
+                bool ver_sparse = false;
+                auto run_ver = [&]() {
+                  if (use_greedy) {
+                    return engine_.forward_linear_verify_batch(
+                        ver_reqs, nullptr, nullptr, ver_sparse, &out_argmax, gerr);
+                  }
+                  return engine_.forward_linear_verify_batch(
+                      ver_reqs, &all_logits, want_sp_ver ? &sparse_logits : nullptr,
+                      ver_sparse, nullptr, gerr);
+                };
+                bool vok = run_ver();
+                while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+                  vok = run_ver();
+                }
+                if (!vok) {
+                  const int status = is_oom_error(gerr) ? 507 : 503;
+                  for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+                } else {
+                  int32_t total_toks_acc = 0;
+                  for (size_t b = 0; b < B; ++b) {
+                    const int32_t sid = active_sids[b];
+                    auto& job = *slots_[static_cast<size_t>(sid)].job;
+                    const int32_t ro = row_off_b[b];
+                    const int32_t L = static_cast<int32_t>(prop_toks[b].size());
+                    std::vector<int32_t> acc_toks;
+                    int32_t n_acc_drafts = 0;
+                    bool finished = false;
+                    auto commit_fn = [&](int32_t tid) {
+                      finished = accept_generated_token(sid, tid);
+                      return finished;
+                    };
+                    if (use_greedy) {
+                      walk_linear_verify_impl(
+                          prop_toks[b],
+                          [&](int32_t i) { return out_argmax[static_cast<size_t>(ro + i)]; },
+                          commit_fn, acc_toks, n_acc_drafts);
+                    } else if (ver_sparse) {
+                      walk_linear_verify_impl(
+                          prop_toks[b],
+                          [&](int32_t i) {
+                            const auto rw = sparse_logits.row(ro + i);
+                            const int32_t cnt = std::max(0, std::min(rw.count, sparse_logits.id_stride));
+                            return sample_shortlist_span(
+                                std::span<const int32_t>(rw.ids, static_cast<size_t>(cnt)),
+                                std::span<const float>(rw.logits, static_cast<size_t>(cnt)),
+                                job.req.sampling, job.rng);
+                          },
+                          commit_fn, acc_toks, n_acc_drafts);
+                    } else {
+                      walk_linear_verify_impl(
+                          prop_toks[b],
+                          [&](int32_t i) {
+                            const std::span<float> row_lg(
+                                all_logits.data() + static_cast<size_t>(ro + i) * static_cast<size_t>(V),
+                                static_cast<size_t>(V));
+                            return job.constraint.active()
+                                ? job.constraint.sample_next(row_lg, job.req.sampling, job.rng, tok_)
+                                : sample_logits_span(row_lg, job.req.sampling, job.rng);
+                          },
+                          commit_fn, acc_toks, n_acc_drafts);
+                    }
+                    const int32_t n_prop = (ink_proposed[b] > 0) ? ink_proposed[b] : (L - 1);
+                    if (ink_proposed[b] > 0) {
+                      job.prompt_index.settle(n_acc_drafts, ink_proposed[b], job.n_gen, k_slot);
+                      total_inkwell_hits_.fetch_add(static_cast<uint64_t>(n_acc_drafts), std::memory_order_relaxed);
+                    }
+                    total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_prop), std::memory_order_relaxed);
+                    total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_acc_drafts), std::memory_order_relaxed);
+                    total_toks_acc += static_cast<int32_t>(acc_toks.size());
+                    if (!engine_.commit_linear_verify(sid, base_pos_b[b], L, acc_toks, gerr)) {
+                      if (!finished) fail_slot_job(sid, 503, gerr);
+                    }
+                    (void)cancel_slot_job_if_requested(sid);
+                  }
+                  step_b = static_cast<int32_t>(B);
+                  step_toks_per_slot = std::max(1, total_toks_acc / static_cast<int32_t>(B));
+                }
+                handled_batch = true;
+              }
+            }
+          }
+        }
+        if (!handled_batch) {
         batch_toks.resize(B);
         bool any_logits = false;
         bool any_exact = false;
@@ -4417,6 +4645,7 @@ class MuseScheduler {
           }
           step_b = static_cast<int32_t>(B);
           step_toks_per_slot = 1;
+        }
         }
       }
 
@@ -5645,6 +5874,21 @@ int run_self_test() {
         std::cerr << "[annul_muse] self-test failed: 8-group carry bitmask mismatch at g=" << g << "\n";
         return 1;
       }
+    }
+  }
+
+  // Verify adaptive tile-aligned width ladder for batched SoloSpec B=2..8.
+  {
+    if (batched_solospec_slot_width(1, 8, 16, 512, 64) != 0 ||
+        batched_solospec_slot_width(2, 8, 16, 512, 64) != 16 ||
+        batched_solospec_slot_width(2, 8, 8, 512, 64) != 8 ||
+        batched_solospec_slot_width(3, 8, 16, 512, 64) != 10 ||
+        batched_solospec_slot_width(4, 8, 16, 512, 64) != 8 ||
+        batched_solospec_slot_width(8, 8, 16, 512, 64) != 4 ||
+        batched_solospec_slot_width(9, 8, 16, 512, 64) != 0 ||
+        batched_solospec_slot_width(4, 1, 16, 512, 64) != 0) {
+      std::cerr << "[annul_muse] self-test failed: batched_solospec_slot_width ladder\n";
+      return 1;
     }
   }
 

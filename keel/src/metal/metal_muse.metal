@@ -4492,7 +4492,8 @@ inline void muse_gqa16_tree_attn_core(
   const int base_pos = (dev_base_pos != nullptr) ? dev_base_pos[0] : base_pos_scalar;
   const int q_lpos = (rope_pos != nullptr) ? rope_pos[m] : (base_pos + m);
   const int prefix_start = (swa_window > 0 && q_lpos + 1 > swa_window) ? max(0, q_lpos + 1 - swa_window) : 0;
-  const int prefix_end = is_batched ? (q_lpos + 1) : base_pos;
+  const bool batched_bidir = (is_batched && bidir_block != 0 && ancestry_mask != nullptr);
+  const int prefix_end = batched_bidir ? int(ancestry_mask[m]) : (is_batched ? (q_lpos + 1) : base_pos);
   const int n_prefix = max(0, prefix_end - prefix_start);
   const int total_k = is_batched ? n_prefix : (n_prefix + M);
 
