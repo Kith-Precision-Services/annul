@@ -74,6 +74,7 @@ struct CliOptions {
   bool use_graphs{true};
   bool bench_profile{false};
   std::string pack_mxfp4_dir;
+  std::string pack_had128s4_dir;
   int32_t dflash_draft{15};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
@@ -141,12 +142,13 @@ void print_usage(const char* argv0) {
       << "  --solospec-adaptive-b4 Measure plain decode, adapt verify width (up to 16), retire losing drafts\n"
       << "  --no-graphs            Disable CUDA Graph / Pre-baked AQL Ring replay (default: graphs on)\n"
       << "  --bench-profile        Enable per-phase GPU timings (attn/mlp/lm_head) in --bench\n"
-      << "  --pack-mxfp4 <dir>     Pack BF16 Safetensors offline on CPU into ~16.4 GiB .amuse cache\n"
+      << "  --pack-mxfp4 <dir>     Pack BF16 Safetensors offline on CPU into ~15.1 GiB .amuse v1 cache\n"
+      << "  --pack-had128s4 <dir>  Pack BF16 Safetensors offline on CPU into ~14.75 GiB AMUSE001 v2 cache\n"
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
-      << "  --weights <mxfp4|bf16> Weight packing mode (default: mxfp4)\n"
+      << "  --weights <mxfp4|had128s4|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
@@ -304,6 +306,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--graphs") opts.use_graphs = true;
     else if (arg == "--bench-profile") opts.bench_profile = true;
     else if (arg == "--pack-mxfp4") opts.pack_mxfp4_dir = std::string(need_val(arg));
+    else if (arg == "--pack-had128s4") opts.pack_had128s4_dir = std::string(need_val(arg));
     else if (arg == "--dflash-draft") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 15) { err = "invalid --dflash-draft"; return false; }
       opts.dflash_draft = static_cast<int32_t>(n);
@@ -313,11 +316,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));
     else if (arg == "--reasoning-effort") opts.reasoning_effort = std::string(need_val(arg));
-    else if (arg == "--weights") {
+    else if (arg == "--weights" || arg == "--weight-format") {
       auto v = need_val(arg);
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
+      else if (v == "had128s4") opts.weight_mode = kps::keel::MuseWeightMode::Had128S4;
       else if (v == "bf16") opts.weight_mode = kps::keel::MuseWeightMode::Bf16;
-      else { err = "invalid --weights (expected mxfp4 or bf16)"; return false; }
+      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, or bf16)"; return false; }
     } else if (arg == "--keep-bf16-o-proj") {
       auto v = need_val(arg);
       if (err.empty()) opts.keep_bf16_o_proj = std::string(v);
@@ -5969,6 +5973,20 @@ int main(int argc, char** argv) {
   if (opts.show_help) { print_usage(argv[0]); return 0; }
   if (opts.self_test) { return run_self_test(); }
 
+  if (!opts.pack_had128s4_dir.empty()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::cerr << "[annul_muse] packing AMUSE001 v2 (Had128S4H75) .amuse bundle on CPU -> "
+              << opts.pack_had128s4_dir << "\n";
+    if (!kps::keel::MuseGlimmerEngine::pack_had128s4_dir(
+            opts.model_dir, opts.assistant_dir, opts.pack_had128s4_dir, err, opts.keep_bf16_o_proj)) {
+      std::cerr << "[annul_muse] pack_had128s4_dir failed: " << err << "\n";
+      return 1;
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cerr << "[annul_muse] packed AMUSE001 v2 (Had128S4H75) bundle in "
+              << std::fixed << std::setprecision(2) << s << "s\n";
+    return 0;
+  }
   if (!opts.pack_mxfp4_dir.empty()) {
     const auto t0 = std::chrono::steady_clock::now();
     std::cerr << "[annul_muse] packing MXFP4 .amuse bundle on CPU -> " << opts.pack_mxfp4_dir << "\n";
@@ -6027,7 +6045,9 @@ int main(int argc, char** argv) {
     const char* mname = (engine.active_prefill_mode() == kps::keel::MusePrefillQuantMode::Had128Iu4G128)
         ? "Had128+g128 INT4"
         : "Had128+g256 INT8";
-    const char* sname = engine.prefill_shadow_streaming() ? "stream scratch" : "persistent shadow";
+    const char* sname = (opts.weight_mode == kps::keel::MuseWeightMode::Had128S4)
+        ? "native AMUSE001 v2"
+        : (engine.prefill_shadow_streaming() ? "stream scratch" : "persistent shadow");
     std::cerr << "[annul_muse] prefill " << mname << " active ("
               << (engine.prefill_shadow_bytes() >> 20) << " MiB " << sname << ")\n";
   }
