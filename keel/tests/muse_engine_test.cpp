@@ -1786,6 +1786,318 @@ void run_batched_graph_replay_test(
 #endif
 }
 
+void run_gpu_sparse_verify_parity_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  run_isolated([&]() {
+    MuseGlimmerEngine eg;
+    MuseInitOptions opts{};
+    opts.max_ctx = 128;
+    opts.max_batch = 32;
+    opts.max_slots = 2;
+    opts.use_graphs = true;
+    opts.weight_mode = MuseWeightMode::Mxfp4;
+    opts.kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    std::string err;
+    assert(init_engine_with_retry(eg, opts, err));
+    assert(eg.load_from_memory(blob, arch, err));
+
+    // Reference sparse sampler matching serve/src/annul_muse_serve.cpp sample_shortlist_span exactly.
+    auto cpu_sample_row = [](const int32_t* ids, const float* logits, int32_t cnt,
+                             const MuseGlimmerEngine::SparseVerifySampling& s, float u01) -> int32_t {
+      if (cnt <= 0) return 0;
+      auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+      };
+      if (s.greedy || s.temperature <= 1e-6f) {
+        int32_t best = 0; bool have = false; float max_l = -1e30f;
+        for (int32_t i = 0; i < cnt; ++i) {
+          const float v = logits[i];
+          if (std::isfinite(v) && (!have || v > max_l || (v == max_l && ids[i] < best))) {
+            max_l = v; best = ids[i]; have = true;
+          }
+        }
+        return best;
+      }
+      std::vector<std::pair<float, int32_t>> cand;
+      for (int32_t i = 0; i < cnt; ++i) {
+        if (std::isfinite(logits[i])) cand.emplace_back(logits[i], ids[i]);
+      }
+      if (cand.empty()) return 0;
+      std::sort(cand.begin(), cand.end(), better);
+      const size_t k = std::min<size_t>(cand.size(), static_cast<size_t>(std::max(1, s.top_k)));
+      cand.resize(k);
+      const float max_l = cand[0].first;
+      const float inv_t = 1.0f / s.temperature;
+      std::vector<std::pair<float, int32_t>> probs;
+      float sum = 0.0f;
+      for (const auto& kv : cand) {
+        const float z = (kv.first - max_l) * inv_t;
+        if (z > -20.0f) {
+          const float p = std::exp(z);
+          probs.emplace_back(p, kv.second);
+          sum += p;
+        }
+      }
+      if (probs.empty() || !(sum > 0.0f) || !std::isfinite(sum)) return cand[0].second;
+      size_t keep = probs.size();
+      if (s.min_p > 0.0f && keep > 1) {
+        const float th = s.min_p * probs[0].first;
+        size_t mp = 1;
+        while (mp < keep && probs[mp].first >= th) ++mp;
+        keep = mp;
+      }
+      if (s.top_p > 0.0f && s.top_p < 1.0f && keep > 1) {
+        float ktot = 0.0f;
+        for (size_t i = 0; i < keep; ++i) ktot += probs[i].first;
+        float cum = 0.0f;
+        for (size_t i = 0; i < keep; ++i) {
+          cum += probs[i].first / std::max(1e-30f, ktot);
+          if (cum >= s.top_p) { keep = i + 1; break; }
+        }
+      }
+      float ksum = 0.0f;
+      for (size_t i = 0; i < keep; ++i) ksum += probs[i].first;
+      float r = u01 * ksum;
+      for (size_t i = 0; i < keep; ++i) {
+        r -= probs[i].first;
+        if (r <= 0.0f) return probs[i].second;
+      }
+      return probs[keep - 1].second;
+    };
+
+    // Build a 6-node branching tree: 0 -> 1(tok=10), 2(tok=20); 1 -> 3(tok=30); 3 -> 4(tok=40), 5(tok=50)
+    auto make_plan = [&]() {
+      solospec::VellumTreePlan p{};
+      p.base_pos = 10;
+      p.n_nodes = 6;
+      p.parent_idx = {-1, 0, 0, 1, 3, 3};
+      p.token_ids = {5, 10, 20, 30, 40, 50};
+      p.depth = {0, 1, 1, 2, 3, 3};
+      for (int32_t i = 0; i < 6; ++i) {
+        p.logical_pos[static_cast<size_t>(i)] = p.base_pos + p.depth[static_cast<size_t>(i)];
+        p.ancestry_mask[static_cast<size_t>(i)] =
+            (i == 0) ? 1u : (p.ancestry_mask[static_cast<size_t>(p.parent_idx[static_cast<size_t>(i)])] | (1u << i));
+      }
+      p.child_count = {2, 1, 0, 2, 0, 0};
+      p.children[0][0] = 1; p.children[0][1] = 2;
+      p.children[1][0] = 3;
+      p.children[3][0] = 4; p.children[3][1] = 5;
+      assert(p.validate());
+      return p;
+    };
+
+    auto make_sparse = [&](uint32_t seed) {
+      MuseGlimmerEngine::SparseLogitsBatch sb{};
+      sb.n_rows = 6;
+      sb.id_stride = 1024;
+      sb.ids.assign(6u * 1024u, 0);
+      sb.logits.assign(6u * 1024u, -50.0f);
+      sb.counts.assign(6u, 1024);
+      uint32_t rng = seed;
+      auto nxt = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+      for (int32_t r = 0; r < 6; ++r) {
+        for (int32_t c = 0; c < 1024; ++c) {
+          sb.ids[static_cast<size_t>(r) * 1024u + static_cast<size_t>(c)] = c;
+          sb.logits[static_cast<size_t>(r) * 1024u + static_cast<size_t>(c)] =
+              -5.0f + 0.005f * static_cast<float>(nxt() & 1023u);
+        }
+      }
+      // Inject NaN & exact tie-break check.
+      sb.logits[0u * 1024u + 77u] = std::numeric_limits<float>::quiet_NaN();
+      sb.logits[0u * 1024u + 10u] = 9.5f;
+      sb.logits[0u * 1024u + 20u] = 9.5f;  // ties with 10 -> smallest id 10 must win!
+      return sb;
+    };
+
+    auto verify_case = [&](const char* cname,
+                           const solospec::VellumTreePlan& plan,
+                           const MuseGlimmerEngine::SparseLogitsBatch& sb,
+                           const MuseGlimmerEngine::SparseVerifySampling& svs) {
+      MuseGlimmerEngine::SparseVerifySummary gpu_s{};
+      assert(eg.run_sparse_verify_kernel_for_test(sb, plan, svs, gpu_s, err));
+
+      // CPU walk
+      int32_t cur = 0, keep = 1, n_acc = 0, last_n = 0, ns = 0, fin_eos = 0;
+      int32_t path[32]{}, emit[32]{};
+      path[0] = 0;
+      while (true) {
+        const auto rw = sb.row(cur);
+        const int32_t tok = cpu_sample_row(rw.ids, rw.logits, rw.count, svs, svs.pre_u[ns]);
+        emit[ns++] = tok;
+        if (tok == svs.eos_token_id || tok == svs.eot_token_id) { fin_eos = 1; break; }
+        if (ns >= svs.max_accept) break;
+        const int32_t ch = plan.find_child_by_token(cur, tok);
+        if (ch >= 0 && keep < 32) {
+          path[keep++] = ch;
+          ++n_acc;
+          cur = ch;
+          last_n = ch;
+        } else {
+          break;
+        }
+      }
+      if (gpu_s.keep_count != keep || gpu_s.n_accepted != n_acc ||
+          gpu_s.last_node != last_n || gpu_s.n_sampled != ns || gpu_s.finished_eos != fin_eos) {
+        std::fprintf(stderr, "FAIL %s: gpu(k=%d a=%d ln=%d ns=%d eos=%d) vs cpu(k=%d a=%d ln=%d ns=%d eos=%d)\n",
+                     cname, gpu_s.keep_count, gpu_s.n_accepted, gpu_s.last_node, gpu_s.n_sampled, gpu_s.finished_eos,
+                     keep, n_acc, last_n, ns, fin_eos);
+        std::abort();
+      }
+      for (int32_t i = 0; i < keep; ++i) assert(gpu_s.accepted_path[i] == path[i]);
+      for (int32_t i = 0; i < ns; ++i) assert(gpu_s.emitted_tokens[i] == emit[i]);
+      if (svs.carry_top_k > 0 && !fin_eos) {
+        assert(gpu_s.carry_count == std::min(svs.carry_top_k, 16));
+        const auto rw = sb.row(last_n);
+        std::vector<std::pair<float, int32_t>> sorted;
+        for (int32_t i = 0; i < rw.count; ++i) {
+          if (std::isfinite(rw.logits[i])) sorted.emplace_back(rw.logits[i], rw.ids[i]);
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+          return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        for (int32_t i = 0; i < gpu_s.carry_count; ++i) {
+          assert(gpu_s.carry_ids[i] == sorted[static_cast<size_t>(i)].second);
+          assert(gpu_s.carry_logits[i] == sorted[static_cast<size_t>(i)].first);
+        }
+      }
+    };
+
+    const auto plan = make_plan();
+    // 1. Greedy + tie-break + 0 accepted
+    {
+      auto sb = make_sparse(1u);
+      sb.logits[1u * 1024u + 99u] = 12.0f;  // child 1 accepts 10, then misses (emits 99)
+      MuseGlimmerEngine::SparseVerifySampling svs{};
+      svs.eos_token_id = 2; svs.eot_token_id = 3; svs.greedy = true; svs.carry_top_k = 8;
+      verify_case("greedy_partial_tie_carry8", plan, sb, svs);
+
+      sb.logits[0u * 1024u + 10u] = 1.0f;
+      sb.logits[0u * 1024u + 20u] = 1.0f;
+      sb.logits[0u * 1024u + 88u] = 15.0f;  // 0 accepted
+      verify_case("greedy_zero_accept", plan, sb, svs);
+    }
+    // 2. All accepted down to leaf 5
+    {
+      auto sb = make_sparse(2u);
+      sb.logits[0u * 1024u + 10u] = 20.0f;
+      sb.logits[1u * 1024u + 30u] = 20.0f;
+      sb.logits[3u * 1024u + 50u] = 20.0f;
+      sb.logits[5u * 1024u + 77u] = 20.0f;
+      MuseGlimmerEngine::SparseVerifySampling svs{};
+      svs.eos_token_id = 2; svs.eot_token_id = 3; svs.greedy = true; svs.carry_top_k = 8;
+      verify_case("greedy_all_accept", plan, sb, svs);
+
+      // max_accept cap = 2
+      svs.max_accept = 2;
+      verify_case("greedy_max_accept_2", plan, sb, svs);
+    }
+    // 3. EOS and EOT mid-tree
+    {
+      auto sb = make_sparse(3u);
+      sb.logits[0u * 1024u + 10u] = 20.0f;
+      sb.logits[1u * 1024u + 2u] = 25.0f;  // EOS
+      MuseGlimmerEngine::SparseVerifySampling svs{};
+      svs.eos_token_id = 2; svs.eot_token_id = 3; svs.greedy = true; svs.carry_top_k = 8;
+      verify_case("greedy_eos_mid_tree", plan, sb, svs);
+
+      sb.logits[1u * 1024u + 2u] = -5.0f;
+      sb.logits[1u * 1024u + 3u] = 25.0f;  // EOT
+      verify_case("greedy_eot_mid_tree", plan, sb, svs);
+    }
+    // 4. Seeded stochastic top_k / top_p / min_p (64, 16, 256)
+    {
+      auto sb = make_sparse(42u);
+      sb.logits[0u * 1024u + 10u] = 8.0f;
+      sb.logits[0u * 1024u + 20u] = 7.9f;
+      sb.logits[1u * 1024u + 30u] = 8.2f;
+      sb.logits[3u * 1024u + 40u] = 8.1f;
+      std::mt19937_64 mt(123456789ull);
+      for (int32_t tk : {16, 64, 256}) {
+        MuseGlimmerEngine::SparseVerifySampling svs{};
+        svs.eos_token_id = 2; svs.eot_token_id = 3;
+        svs.greedy = false; svs.temperature = 0.8f;
+        svs.top_k = tk; svs.top_p = 0.92f; svs.min_p = 0.05f; svs.carry_top_k = 4;
+        for (int32_t t = 0; t < 8; ++t) {
+          for (int32_t d = 0; d < 32; ++d) {
+            svs.pre_u[d] = static_cast<float>(std::generate_canonical<double, 53>(mt));
+          }
+          verify_case("stochastic_seeded", plan, sb, svs);
+        }
+      }
+    }
+
+    // 5. Measure end-to-end fused verify+compact vs separate D2H + compact_tree_kv bubble!
+    // Use real 2-layer synthetic model prefilled to pos=16, 6-node tree (when shortlist is active on GPU).
+    float post_md = 0.0f;
+    double ms_unfused = 0.0, ms_fused = 0.0;
+    if (eg.gpu_fused_verify_available()) {
+      const std::vector<int32_t> seed_p(16u, 7);
+      int32_t dummy_t = -1;
+      assert(eg.prefill_slot(0, seed_p, dummy_t, nullptr, err));
+      assert(eg.prefill_slot(1, seed_p, dummy_t, nullptr, err));
+      auto p0 = make_plan(); p0.base_pos = 16;
+      auto p1 = make_plan(); p1.base_pos = 16;
+      for (int32_t i = 0; i < 6; ++i) {
+        p0.logical_pos[static_cast<size_t>(i)] = p0.base_pos + p0.depth[static_cast<size_t>(i)];
+        p1.logical_pos[static_cast<size_t>(i)] = p1.base_pos + p1.depth[static_cast<size_t>(i)];
+      }
+
+      const auto t0 = std::chrono::steady_clock::now();
+      MuseGlimmerEngine::TreeVerifyCarrySpec empty_c{};
+      MuseGlimmerEngine::SparseLogitsBatch sp_ref;
+      std::vector<float> fb_ref;
+      bool used_sp = false;
+      assert(eg.forward_tree_verify_with_carry_sparse(0, p0, empty_c, sp_ref, &fb_ref, used_sp, err));
+      assert(used_sp);
+      MuseGlimmerEngine::SparseVerifySampling gsvs{};
+      gsvs.eos_token_id = arch.eos_token_id; gsvs.eot_token_id = arch.eot_token_id;
+      gsvs.greedy = true; gsvs.max_accept = 16;
+      std::vector<int32_t> r_path = {0};
+      {
+        int32_t cur = 0;
+        while (true) {
+          const auto rw = sp_ref.row(cur);
+          const int32_t tk = cpu_sample_row(rw.ids, rw.logits, rw.count, gsvs, 0.0f);
+          if (tk == gsvs.eos_token_id || tk == gsvs.eot_token_id) break;
+          const int32_t ch = p0.find_child_by_token(cur, tk);
+          if (ch >= 0) { r_path.push_back(ch); cur = ch; } else break;
+        }
+      }
+      assert(eg.compact_tree_kv(0, p0, r_path, err));
+      ms_unfused = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t0).count();
+
+      const auto t1 = std::chrono::steady_clock::now();
+      MuseGlimmerEngine::SparseVerifySummary sum_fused{};
+      assert(eg.forward_tree_verify_and_compact_sparse(1, p1, gsvs, sum_fused, err));
+      ms_fused = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t1).count();
+      assert(eg.slot_pos(0) == eg.slot_pos(1));
+      assert(static_cast<size_t>(sum_fused.keep_count) == r_path.size());
+      for (size_t i = 0; i < r_path.size(); ++i) assert(sum_fused.accepted_path[i] == r_path[i]);
+
+      const int32_t next_in[1] = {13};
+      int32_t t_a = -1, t_b = -1;
+      std::vector<float> l_a, l_b;
+      assert(eg.prefill_slot(0, next_in, t_a, &l_a, err));
+      assert(eg.prefill_slot(1, next_in, t_b, &l_b, err));
+      assert(t_a == t_b);
+      post_md = max_abs_diff(l_a, l_b);
+      assert(post_md <= 1e-5f);
+    }
+
+    std::printf("[GpuSparseVerify] PASS: 0 mismatches (greedy/tie/NaN/0acc/allacc/EOS/EOT/max_acc/carry8/stochastic top_k=16,64,256) post_compact_diff=%.2e unfused=%.3fms fused=%.3fms\n",
+                post_md, ms_unfused, ms_fused);
+  });
+#else
+  (void)arch; (void)blob; (void)hsaco_env;
+#endif
+}
+
 float cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
   assert(a.size() == b.size());
   double dot = 0.0, na = 0.0, nb = 0.0;
@@ -3009,6 +3321,7 @@ int main() {
     run_kv_pool_and_b32_test(arch, blob, hsaco_env);
     run_batched_graph_replay_test(arch, blob, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "FP16KV");
     run_batched_graph_replay_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "TQ4KV");
+    run_gpu_sparse_verify_parity_test(arch, blob, hsaco_env);
     run_isolated([&]() { run_long_context_8k_test(hsaco_env); });
   }
   std::printf("[ALL PASS] Muse Glimmer 1.5 engine test succeeded!\n");

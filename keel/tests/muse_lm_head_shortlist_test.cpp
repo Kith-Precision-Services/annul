@@ -713,6 +713,94 @@ void test_metal_engine_integration(const char* metal_dir) {
     assert(!used_sp && fb_sp.size() == 4u * static_cast<size_t>(arch.vocab_size));
   }
 
+  // End-to-end GPU-resident fused sparse verify + compact vs unfused D2H + CPU walk + compact_tree_kv!
+  if (eng_sl.gpu_fused_verify_available()) {
+    eng_sl.reset_all_slots();
+    eng_full.reset_all_slots();
+    int32_t tf0 = -1, tf1 = -1;
+    assert(eng_sl.prefill_slot(0, prompt, tf0, nullptr, err));
+    assert(eng_sl.prefill_slot(1, prompt, tf1, nullptr, err));
+    auto fplan = plan;
+    fplan.base_pos = static_cast<int32_t>(prompt.size());
+    for (int32_t i = 0; i < fplan.n_nodes; ++i) {
+      fplan.logical_pos[static_cast<size_t>(i)] = fplan.base_pos + fplan.depth[static_cast<size_t>(i)];
+    }
+
+    auto run_unfused = [&](int32_t sid, const solospec::VellumTreePlan& vp,
+                           std::vector<int32_t>& path, std::vector<int32_t>& toks) {
+      MuseGlimmerEngine::TreeVerifyCarrySpec empty_c{};
+      MuseGlimmerEngine::SparseLogitsBatch sb;
+      std::vector<float> fb;
+      bool usp = false;
+      assert(eng_sl.forward_tree_verify_with_carry_sparse(sid, vp, empty_c, sb, &fb, usp, err));
+      assert(usp && sb.valid());
+      path = {0};
+      toks.clear();
+      int32_t cur = 0;
+      while (true) {
+        const auto rw = sb.row(cur);
+        int32_t best = 0; bool have = false; float max_l = -1e30f;
+        for (int32_t i = 0; i < rw.count; ++i) {
+          if (std::isfinite(rw.logits[i]) && (!have || rw.logits[i] > max_l || (rw.logits[i] == max_l && rw.ids[i] < best))) {
+            max_l = rw.logits[i]; best = rw.ids[i]; have = true;
+          }
+        }
+        toks.push_back(best);
+        if (best == arch.eos_token_id || best == arch.eot_token_id) break;
+        const int32_t ch = vp.find_child_by_token(cur, best);
+        if (ch >= 0) { path.push_back(ch); cur = ch; } else break;
+      }
+      assert(eng_sl.compact_tree_kv(sid, vp, path, err));
+    };
+
+    MuseGlimmerEngine::SparseVerifySampling svs{};
+    svs.eos_token_id = arch.eos_token_id;
+    svs.eot_token_id = arch.eot_token_id;
+    svs.greedy = true;
+    svs.max_accept = 16;
+
+    std::vector<int32_t> ref_path, ref_toks;
+    MuseGlimmerEngine::SparseVerifySummary sum{};
+    run_unfused(0, fplan, ref_path, ref_toks);
+    assert(eng_sl.forward_tree_verify_and_compact_sparse(1, fplan, svs, sum, err));
+    assert(eng_sl.slot_pos(0) == eng_sl.slot_pos(1));
+    assert(static_cast<size_t>(sum.keep_count) == ref_path.size());
+    assert(static_cast<size_t>(sum.n_sampled) == ref_toks.size());
+    for (size_t i = 0; i < ref_path.size(); ++i) assert(sum.accepted_path[i] == ref_path[i]);
+    for (size_t i = 0; i < ref_toks.size(); ++i) assert(sum.emitted_tokens[i] == ref_toks[i]);
+
+    // Subsequent M=1 decode matches bit-for-bit after fused vs unfused KV compaction!
+    const int32_t next_tok[1] = {17};
+    int32_t ta = -1, tb = -1;
+    std::vector<float> la, lb;
+    assert(eng_sl.prefill_slot(0, next_tok, ta, &la, err));
+    assert(eng_sl.prefill_slot(1, next_tok, tb, &lb, err));
+    assert(ta == tb);
+    float post_md = 0.0f;
+    for (size_t i = 0; i < la.size(); ++i) post_md = std::max(post_md, std::fabs(la[i] - lb[i]));
+    assert(post_md <= 1e-5f);
+
+    // Measure warm graph-hit unfused vs fused wall latency across 20 steps (slot 0 vs slot 1).
+    double unf_ms = 0.0, fus_ms = 0.0;
+    for (int it = -3; it < 20; ++it) {
+      eng_sl.reset_slot(0);
+      eng_sl.reset_slot(1);
+      assert(eng_sl.prefill_slot(0, prompt, tf0, nullptr, err));
+      assert(eng_sl.prefill_slot(1, prompt, tf1, nullptr, err));
+      const auto a0 = std::chrono::steady_clock::now();
+      run_unfused(0, fplan, ref_path, ref_toks);
+      const auto a1 = std::chrono::steady_clock::now();
+      assert(eng_sl.forward_tree_verify_and_compact_sparse(1, fplan, svs, sum, err));
+      const auto a2 = std::chrono::steady_clock::now();
+      if (it >= 0) {
+        unf_ms += std::chrono::duration<double, std::milli>(a1 - a0).count();
+        fus_ms += std::chrono::duration<double, std::milli>(a2 - a1).count();
+      }
+    }
+    std::printf("[PASS] gpu_fused_sparse_verify_and_compact (post_md=%.2e, keep=%d, unfused=%.3fms, fused=%.3fms, saved=%.3fms/step)\n",
+                post_md, sum.keep_count, unf_ms / 20.0, fus_ms / 20.0, (unf_ms - fus_ms) / 20.0);
+  }
+
   // SoloSpec draft + tree verify + tree verify with carry sparse shortlist parity (incl. graph replay!).
   {
     TempDirGuard ss_dir("muse_sl_solospec");

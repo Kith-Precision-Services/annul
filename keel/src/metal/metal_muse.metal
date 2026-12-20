@@ -6644,3 +6644,327 @@ kernel void k_muse_mlp_down_sparse_reduce(
   }
   a.out_f32[c] = sum;
 }
+
+// ===========================================================================
+// 20. GPU-Resident Sparse SoloSpec Tree Verify + Sampling + KV Compact Prep.
+//     Reads sl_out_ids / sl_out_logits / sl_out_counts straight from GPU memory,
+//     walks up to 32 tree nodes matching sample_shortlist_span() semantics:
+//       - greedy (temperature <= 1e-6): exact argmax with smallest-id tie-break
+//       - stochastic (top_k <= 256): exact descending top-K selection + exp +
+//         min_p + top_p + pre-drawn canonical u[depth] CDF pick
+//     Writes gm.keep and gm.accepted_path directly into graph_meta_buf_ so
+//     k_muse_kv_tree_compact[_tq4] executes immediately in the same command queue
+//     with zero intermediate host sync, plus a compact <= 416 B summary struct.
+//     Grid: (1, 1, 1), Block: 256. TG SRAM: ~19 KiB (<= 32 KiB).
+// ===========================================================================
+
+struct MuseSparseVerifyPlanArgs {
+  device const int*   ids;          // [M, id_stride]
+  device const float* logits;       // [M, id_stride]
+  device const int*   counts;       // [M]
+  device int*         out_keep;     // -> GraphMetaHost::keep
+  device int*         out_path;     // -> GraphMetaHost::accepted_path[32]
+  device int*         out_summary;  // MuseSparseVerifySummary layout (104 ints = 416 B)
+  int                 id_stride;
+  int                 n_nodes;
+  int                 eos_id;
+  int                 eot_id;
+  int                 max_accept;
+  int                 carry_top_k;  // 0..16
+  float               temperature;
+  float               top_p;
+  float               min_p;
+  int                 top_k;        // 1..256 (stochastic)
+  int                 greedy;       // 1 = argmax, 0 = stochastic
+  int                 _pad0;
+  int                 parent[32];
+  int                 token_ids[32];
+  float               pre_u[32];    // canonical u in [0, 1) per depth
+};
+
+inline bool muse_sv_better(float av, int aid, float bv, int bid) {
+  return (av != bv) ? (av > bv) : (aid < bid);
+}
+
+inline void muse_sv_pick_best(
+    thread float& bv, thread int& bi, thread int& bidx, thread int& bhave,
+    threadgroup float* s_rv, threadgroup int* s_ri,
+    threadgroup int* s_rx, threadgroup int* s_rh,
+    uint tid, uint lane, uint sg) {
+  for (ushort off = 16u; off > 0u; off >>= 1u) {
+    const float ov = simd_shuffle_down(bv, off);
+    const int   oi = simd_shuffle_down(bi, off);
+    const int   ox = simd_shuffle_down(bidx, off);
+    const int   oh = simd_shuffle_down(bhave, off);
+    if (oh != 0 && (bhave == 0 || muse_sv_better(ov, oi, bv, bi))) {
+      bv = ov; bi = oi; bidx = ox; bhave = 1;
+    }
+  }
+  if (lane == 0u) {
+    s_rv[sg] = bv; s_ri[sg] = bi; s_rx[sg] = bidx; s_rh[sg] = bhave;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    bv = -INFINITY; bi = 0; bidx = 0; bhave = 0;
+    for (uint s = 0u; s < 8u; ++s) {
+      if (s_rh[s] != 0 && (bhave == 0 || muse_sv_better(s_rv[s], s_ri[s], bv, bi))) {
+        bv = s_rv[s]; bi = s_ri[s]; bidx = s_rx[s]; bhave = 1;
+      }
+    }
+  }
+}
+
+kernel void k_muse_solospec_sparse_verify(
+    constant MuseSparseVerifyPlanArgs& a [[buffer(0)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float s_v[2048];      // 8 KiB
+  threadgroup int   s_id[2048];     // 8 KiB
+  threadgroup float s_top_v[256];   // 1 KiB
+  threadgroup int   s_top_id[256];  // 1 KiB
+  threadgroup float s_rv[8];
+  threadgroup int   s_ri[8];
+  threadgroup int   s_rx[8];
+  threadgroup int   s_rh[8];
+  threadgroup int   s_cur_node;
+  threadgroup int   s_keep;
+  threadgroup int   s_n_acc;
+  threadgroup int   s_last_node;
+  threadgroup int   s_n_samp;
+  threadgroup int   s_fin_eos;
+  threadgroup int   s_done;
+  threadgroup int   s_stop_sel;
+  threadgroup int   s_n_top;
+  threadgroup float s_max_l;
+  threadgroup int   s_path[32];
+  threadgroup int   s_emit[32];
+
+  if (tid == 0u) {
+    s_cur_node = 0;
+    s_keep = 1;
+    s_n_acc = 0;
+    s_last_node = 0;
+    s_n_samp = 0;
+    s_fin_eos = 0;
+    s_done = (a.n_nodes <= 0 || a.max_accept <= 0 || a.id_stride <= 0 || a.id_stride > 2048) ? 1 : 0;
+    s_path[0] = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const bool is_greedy = (a.greedy != 0 || a.temperature <= 1e-6f);
+  const float inv_t = is_greedy ? 0.0f : (1.0f / a.temperature);
+
+  while (s_done == 0) {
+    const int cur = s_cur_node;
+    const int raw_cnt = a.counts[cur];
+    const int cnt = clamp(raw_cnt, 0, a.id_stride);
+    device const int* r_ids = a.ids + ulong(cur) * ulong(a.id_stride);
+    device const float* r_lg = a.logits + ulong(cur) * ulong(a.id_stride);
+
+    int sampled_tok = 0;
+    if (is_greedy || cnt <= 0) {
+      float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
+      for (int i = int(tid); i < cnt; i += 256) {
+        const float v = r_lg[i];
+        const int id = r_ids[i];
+        if (isfinite(v) && (bhave == 0 || muse_sv_better(v, id, bv, bi))) {
+          bv = v; bi = id; bidx = i; bhave = 1;
+        }
+      }
+      muse_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+      if (tid == 0u) sampled_tok = (bhave != 0) ? bi : 0;
+    } else {
+      for (int i = int(tid); i < cnt; i += 256) {
+        s_v[i] = r_lg[i];
+        s_id[i] = r_ids[i];
+      }
+      if (tid == 0u) {
+        s_stop_sel = 0;
+        s_n_top = 0;
+        s_max_l = -INFINITY;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const int k_lim = clamp(a.top_k, 1, min(256, cnt));
+      for (int rank = 0; rank < k_lim; ++rank) {
+        float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
+        for (int i = int(tid); i < cnt; i += 256) {
+          const float v = s_v[i];
+          const int id = s_id[i];
+          if (isfinite(v) && (bhave == 0 || muse_sv_better(v, id, bv, bi))) {
+            bv = v; bi = id; bidx = i; bhave = 1;
+          }
+        }
+        muse_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+        if (tid == 0u) {
+          if (bhave == 0) {
+            s_stop_sel = 1;
+          } else if (rank == 0) {
+            s_max_l = bv;
+            s_top_v[0] = bv;
+            s_top_id[0] = bi;
+            s_v[bidx] = NAN;
+            s_n_top = 1;
+          } else if (((bv - s_max_l) * inv_t) <= -20.0f) {
+            s_stop_sel = 1;
+          } else {
+            s_top_v[rank] = bv;
+            s_top_id[rank] = bi;
+            s_v[bidx] = NAN;
+            s_n_top = rank + 1;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s_stop_sel != 0) break;
+      }
+
+      if (tid == 0u) {
+        const int n_top = s_n_top;
+        if (n_top <= 0) {
+          sampled_tok = 0;
+        } else {
+          const int best_id = s_top_id[0];
+          const float max_l = s_max_l;
+          float sum = 0.0f;
+          for (int i = 0; i < n_top; ++i) {
+            const float p = exp((s_top_v[i] - max_l) * inv_t);
+            s_top_v[i] = p;
+            sum += p;
+          }
+          if (!(sum > 0.0f) || !isfinite(sum)) {
+            sampled_tok = best_id;
+          } else {
+            int keep_k = n_top;
+            if (a.min_p > 0.0f && keep_k > 1) {
+              const float thresh = a.min_p * s_top_v[0];
+              int mp = 1;
+              while (mp < keep_k && s_top_v[mp] >= thresh) ++mp;
+              keep_k = mp;
+            }
+            if (a.top_p > 0.0f && a.top_p < 1.0f && keep_k > 1) {
+              float ktot = 0.0f;
+              for (int i = 0; i < keep_k; ++i) ktot += s_top_v[i];
+              const float inv_ktot = 1.0f / max(1e-30f, ktot);
+              float cum = 0.0f;
+              for (int i = 0; i < keep_k; ++i) {
+                cum += s_top_v[i] * inv_ktot;
+                if (cum >= a.top_p) {
+                  keep_k = i + 1;
+                  break;
+                }
+              }
+            }
+            float ksum = 0.0f;
+            for (int i = 0; i < keep_k; ++i) ksum += s_top_v[i];
+            float r = a.pre_u[s_n_samp] * ksum;
+            sampled_tok = s_top_id[keep_k - 1];
+            for (int i = 0; i < keep_k; ++i) {
+              r -= s_top_v[i];
+              if (r <= 0.0f) {
+                sampled_tok = s_top_id[i];
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (tid == 0u) {
+      const int ns = s_n_samp;
+      s_emit[ns] = sampled_tok;
+      s_n_samp = ns + 1;
+      if (sampled_tok == a.eos_id || sampled_tok == a.eot_id) {
+        s_fin_eos = 1;
+        s_done = 1;
+      } else if (ns + 1 >= a.max_accept) {
+        s_done = 1;
+      } else {
+        int child = -1;
+        for (int c = 1; c < a.n_nodes; ++c) {
+          if (a.parent[c] == cur && a.token_ids[c] == sampled_tok) {
+            child = c;
+            break;
+          }
+        }
+        if (child >= 0 && s_keep < 32) {
+          s_path[s_keep] = child;
+          s_keep = s_keep + 1;
+          s_n_acc = s_n_acc + 1;
+          s_cur_node = child;
+          s_last_node = child;
+        } else {
+          s_done = 1;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Optional top-K carry extraction from accepted last_node (avoids 128 KB D2H for carry!).
+  int carry_cnt = 0;
+  if (a.carry_top_k > 0 && s_fin_eos == 0 && a.n_nodes > 0 && a.id_stride <= 2048) {
+    const int ln = s_last_node;
+    const int cnt = clamp(a.counts[ln], 0, a.id_stride);
+    device const int* r_ids = a.ids + ulong(ln) * ulong(a.id_stride);
+    device const float* r_lg = a.logits + ulong(ln) * ulong(a.id_stride);
+    for (int i = int(tid); i < cnt; i += 256) {
+      s_v[i] = r_lg[i];
+      s_id[i] = r_ids[i];
+    }
+    if (tid == 0u) s_stop_sel = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int ck = min(min(a.carry_top_k, 16), cnt);
+    for (int rank = 0; rank < ck; ++rank) {
+      float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
+      for (int i = int(tid); i < cnt; i += 256) {
+        const float v = s_v[i];
+        const int id = s_id[i];
+        if (isfinite(v) && (bhave == 0 || muse_sv_better(v, id, bv, bi))) {
+          bv = v; bi = id; bidx = i; bhave = 1;
+        }
+      }
+      muse_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+      if (tid == 0u) {
+        if (bhave == 0) {
+          s_stop_sel = 1;
+        } else {
+          s_top_v[rank] = bv;
+          s_top_id[rank] = bi;
+          s_v[bidx] = NAN;
+          carry_cnt = rank + 1;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (s_stop_sel != 0) break;
+    }
+  }
+
+  if (tid == 0u) {
+    const int keep = s_keep;
+    const int ns = s_n_samp;
+    if (a.out_keep != nullptr) a.out_keep[0] = keep;
+    if (a.out_path != nullptr) {
+      for (int i = 0; i < keep; ++i) a.out_path[i] = s_path[i];
+    }
+    // Layout matches MuseSparseVerifySummary:
+    //   [0]=keep_count [1]=n_accepted [2]=last_node [3]=n_sampled [4]=finished_eos [5]=carry_count
+    //   [6..37]=accepted_path[32] [38..69]=emitted_tokens[32]
+    //   [70..85]=carry_ids[16] [86..101]=carry_logits[16] (as float bits)
+    if (a.out_summary != nullptr) {
+      a.out_summary[0] = keep;
+      a.out_summary[1] = s_n_acc;
+      a.out_summary[2] = s_last_node;
+      a.out_summary[3] = ns;
+      a.out_summary[4] = s_fin_eos;
+      a.out_summary[5] = carry_cnt;
+      for (int i = 0; i < 32; ++i) a.out_summary[6 + i] = (i < keep) ? s_path[i] : 0;
+      for (int i = 0; i < 32; ++i) a.out_summary[38 + i] = (i < ns) ? s_emit[i] : 0;
+      for (int i = 0; i < 16; ++i) {
+        a.out_summary[70 + i] = (i < carry_cnt) ? s_top_id[i] : 0;
+        a.out_summary[86 + i] = (i < carry_cnt) ? as_type<int>(s_top_v[i]) : 0;
+      }
+    }
+  }
+}
