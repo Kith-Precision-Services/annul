@@ -1037,6 +1037,7 @@ struct IngestToolRegistry {
   std::string pdftotext_path;
   std::string mutool_path;
   std::string sips_path;
+  std::string tesseract_path;
 
   [[nodiscard]] static IngestToolRegistry discover() {
     IngestToolRegistry r;
@@ -1046,6 +1047,7 @@ struct IngestToolRegistry {
     r.pdftotext_path = ingest_detail::find_tool_in_env_path("pdftotext");
     r.mutool_path = ingest_detail::find_tool_in_env_path("mutool");
     r.sips_path = ingest_detail::find_tool_in_env_path("sips");
+    r.tesseract_path = ingest_detail::find_tool_in_env_path("tesseract");
     return r;
   }
 
@@ -1055,6 +1057,7 @@ struct IngestToolRegistry {
   [[nodiscard]] bool has_pdftotext() const noexcept { return !pdftotext_path.empty(); }
   [[nodiscard]] bool has_mutool() const noexcept { return !mutool_path.empty(); }
   [[nodiscard]] bool has_sips() const noexcept { return !sips_path.empty(); }
+  [[nodiscard]] bool has_tesseract() const noexcept { return !tesseract_path.empty(); }
 };
 
 struct SubprocessResult {
