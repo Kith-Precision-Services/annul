@@ -54,7 +54,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -187,6 +189,291 @@ namespace kps::serve::nano_mm {
 }
 
 // ---------------------------------------------------------------------------
+// Optional Apache-2.0 Tesseract 5 CLI OCR Sidecar Helpers
+// ---------------------------------------------------------------------------
+
+enum class OcrSidecarMode : uint8_t {
+  Off = 0,
+  Auto = 1,
+  On = 2,
+};
+
+[[nodiscard]] inline const char* ocr_sidecar_mode_name(OcrSidecarMode m) noexcept {
+  switch (m) {
+    case OcrSidecarMode::Off: return "off";
+    case OcrSidecarMode::Auto: return "auto";
+    case OcrSidecarMode::On: return "on";
+  }
+  return "off";
+}
+
+[[nodiscard]] inline bool parse_ocr_sidecar_mode(std::string_view raw,
+                                                 OcrSidecarMode& out) {
+  const std::string low = ascii_lower(trim_ws(raw));
+  if (low == "off") {
+    out = OcrSidecarMode::Off;
+    return true;
+  }
+  if (low == "auto") {
+    out = OcrSidecarMode::Auto;
+    return true;
+  }
+  if (low == "on") {
+    out = OcrSidecarMode::On;
+    return true;
+  }
+  return false;
+}
+
+inline constexpr double kOcrMinConfidence = 55.0;
+inline constexpr uint32_t kOcrAutoMinDim = 200u;
+inline constexpr size_t kOcrAutoMinTokens = 2u;
+inline constexpr uint32_t kOcrTimeoutMs = 5000u;
+inline constexpr size_t kOcrMaxStdoutBytes = 65536u;
+inline constexpr size_t kOcrMaxChars = 2048u;
+inline constexpr size_t kOcrCacheCapacity = 256u;
+
+struct OcrTsvResult {
+  std::string text;
+  size_t kept_tokens{0};
+};
+
+struct OcrCacheStats {
+  uint64_t hits{0};
+  uint64_t misses{0};
+  size_t entries{0};
+};
+
+using OcrImageCallback =
+    std::function<std::string(const kps::keel::gemma4::MediaInputPayload&)>;
+
+[[nodiscard]] inline std::string truncate_utf8_bytes(std::string_view s, size_t max_bytes) {
+  if (s.size() <= max_bytes) return std::string(s);
+  size_t cut = max_bytes;
+  while (cut > 0u && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) {
+    --cut;
+  }
+  // If cut points at a multi-byte leading byte, verify the full code point fits within max_bytes.
+  if (cut < s.size()) {
+    const unsigned char lead = static_cast<unsigned char>(s[cut]);
+    size_t seq_len = 1u;
+    if ((lead & 0xE0u) == 0xC0u) seq_len = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) seq_len = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) seq_len = 4u;
+    if (cut + seq_len > max_bytes) {
+      return std::string(s.substr(0u, cut));
+    }
+    return std::string(s.substr(0u, cut + seq_len));
+  }
+  return std::string(s.substr(0u, cut));
+}
+
+[[nodiscard]] inline std::string finalize_ocr_text(std::string_view raw,
+                                                   size_t max_chars = kOcrMaxChars) {
+  std::string cleaned =
+      trim_ws(kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(raw));
+  if (cleaned.size() > max_chars) {
+    cleaned = trim_ws(truncate_utf8_bytes(cleaned, max_chars));
+  }
+  return cleaned;
+}
+
+// Parses Tesseract TSV output (`tesseract <img_path> stdout --psm 3 -l eng tsv`), keeping only
+// word-level rows (level == 5) with finite confidence >= min_conf and non-empty text, and
+// reconstructing line breaks from (page_num, block_num, par_num, line_num).
+[[nodiscard]] inline OcrTsvResult parse_tesseract_tsv(std::string_view tsv,
+                                                      double min_conf = kOcrMinConfidence) {
+  OcrTsvResult out;
+  auto parse_i64_field = [](std::string_view sv, int64_t& dst) -> bool {
+    if (sv.empty()) return false;
+    std::string tmp(sv);
+    char* endp = nullptr;
+    dst = std::strtoll(tmp.c_str(), &endp, 10);
+    return endp != nullptr && *endp == '\0';
+  };
+  auto parse_f64_field = [](std::string_view sv, double& dst) -> bool {
+    if (sv.empty()) return false;
+    std::string tmp(sv);
+    char* endp = nullptr;
+    dst = std::strtod(tmp.c_str(), &endp);
+    return endp != nullptr && *endp == '\0' && std::isfinite(dst);
+  };
+
+  bool have_line = false;
+  std::array<int64_t, 4> cur_line{};
+  size_t pos = 0u;
+  while (pos < tsv.size()) {
+    size_t nl = tsv.find('\n', pos);
+    if (nl == std::string_view::npos) nl = tsv.size();
+    std::string_view row = tsv.substr(pos, nl - pos);
+    if (!row.empty() && row.back() == '\r') row.remove_suffix(1u);
+    pos = (nl == tsv.size()) ? tsv.size() : (nl + 1u);
+    if (row.empty()) continue;
+
+    std::array<std::string_view, 12> cols{};
+    size_t cpos = 0u;
+    size_t cidx = 0u;
+    bool complete = true;
+    while (cidx < 11u) {
+      const size_t tab = row.find('\t', cpos);
+      if (tab == std::string_view::npos) {
+        complete = false;
+        break;
+      }
+      cols[cidx++] = row.substr(cpos, tab - cpos);
+      cpos = tab + 1u;
+    }
+    if (!complete) continue;
+    cols[11] = row.substr(cpos);
+    if (cols[0] == "level") continue;
+
+    int64_t level = 0, page = 0, block = 0, par = 0, line = 0;
+    double conf = -1.0;
+    if (!parse_i64_field(cols[0], level) || level != 5 ||
+        !parse_i64_field(cols[1], page) ||
+        !parse_i64_field(cols[2], block) ||
+        !parse_i64_field(cols[3], par) ||
+        !parse_i64_field(cols[4], line) ||
+        !parse_f64_field(cols[10], conf) ||
+        conf < min_conf) {
+      continue;
+    }
+
+    const std::string word = trim_ws(cols[11]);
+    if (word.empty()) continue;
+
+    const std::array<int64_t, 4> key = {page, block, par, line};
+    if (!have_line) {
+      cur_line = key;
+      have_line = true;
+    } else if (cur_line != key) {
+      out.text.push_back('\n');
+      cur_line = key;
+    } else {
+      out.text.push_back(' ');
+    }
+    out.text.append(word);
+    ++out.kept_tokens;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::array<uint8_t, 32> compute_image_content_sha256(
+    const kps::keel::gemma4::MediaInputPayload& mp) noexcept {
+  kps::keel::gemma4::Sha256Hasher h;
+  h.update(mp.bytes);
+  const std::string fmt = ascii_lower(mp.format);
+  if (fmt == "rgb24" || fmt == "rgbf32") {
+    h.update_u32_le(mp.width);
+    h.update_u32_le(mp.height);
+    h.update_str(fmt);
+  }
+  return h.finalize();
+}
+
+// Fast header-only probe so cache hits and unsupported codecs never decode or invoke Tesseract.
+[[nodiscard]] inline bool probe_ocr_image_header(
+    const kps::keel::gemma4::MediaInputPayload& mp,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::string& out_kind) {
+  out_w = 0u;
+  out_h = 0u;
+  out_kind.clear();
+  if (mp.kind != kps::keel::gemma4::MediaKind::Image || mp.bytes.empty() ||
+      mp.bytes.size() > kps::keel::gemma4::kMaxHttpMediaBytes) {
+    return false;
+  }
+  const std::string fmt = ascii_lower(mp.format);
+  auto read_be32 = [](const uint8_t* p) noexcept -> uint32_t {
+    return (static_cast<uint32_t>(p[0]) << 24u) |
+           (static_cast<uint32_t>(p[1]) << 16u) |
+           (static_cast<uint32_t>(p[2]) << 8u) |
+           static_cast<uint32_t>(p[3]);
+  };
+  if (fmt == "png" || fmt == "auto" || fmt.empty()) {
+    static constexpr uint8_t kPngSig[8] = {
+        0x89u, 0x50u, 0x4eu, 0x47u, 0x0du, 0x0au, 0x1au, 0x0au};
+    if (mp.bytes.size() < 24u || std::memcmp(mp.bytes.data(), kPngSig, 8u) != 0) {
+      return false;
+    }
+    if (read_be32(mp.bytes.data() + 8u) != 13u ||
+        std::memcmp(mp.bytes.data() + 12u, "IHDR", 4u) != 0) {
+      return false;
+    }
+    const uint32_t w = read_be32(mp.bytes.data() + 16u);
+    const uint32_t h = read_be32(mp.bytes.data() + 20u);
+    if (w == 0u || h == 0u || w > kps::keel::gemma4::kMaxImageDim ||
+        h > kps::keel::gemma4::kMaxImageDim) {
+      return false;
+    }
+    out_w = w;
+    out_h = h;
+    out_kind = "png";
+    return true;
+  }
+  if (fmt == "rgb24") {
+    if (mp.width == 0u || mp.height == 0u ||
+        mp.width > kps::keel::gemma4::kMaxImageDim ||
+        mp.height > kps::keel::gemma4::kMaxImageDim) {
+      return false;
+    }
+    const uint64_t expected =
+        static_cast<uint64_t>(mp.width) * static_cast<uint64_t>(mp.height) * 3ull;
+    if (expected != mp.bytes.size()) return false;
+    out_w = mp.width;
+    out_h = mp.height;
+    out_kind = "rgb24";
+    return true;
+  }
+  if (fmt == "rgbf32") {
+    if (mp.width == 0u || mp.height == 0u ||
+        mp.width > kps::keel::gemma4::kMaxImageDim ||
+        mp.height > kps::keel::gemma4::kMaxImageDim) {
+      return false;
+    }
+    const uint64_t expected =
+        static_cast<uint64_t>(mp.width) * static_cast<uint64_t>(mp.height) * 12ull;
+    if (expected != mp.bytes.size()) return false;
+    out_w = mp.width;
+    out_h = mp.height;
+    out_kind = "rgbf32";
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool encode_ppm_p6_for_ocr(
+    const kps::keel::gemma4::MediaInputPayload& mp,
+    std::string_view fmt_kind,
+    uint32_t w,
+    uint32_t h,
+    std::vector<uint8_t>& out_ppm) {
+  out_ppm.clear();
+  const std::string hdr = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+  const size_t rgb_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+  out_ppm.reserve(hdr.size() + rgb_bytes);
+  out_ppm.insert(out_ppm.end(), hdr.begin(), hdr.end());
+  if (fmt_kind == "rgb24") {
+    if (mp.bytes.size() != rgb_bytes) return false;
+    out_ppm.insert(out_ppm.end(), mp.bytes.begin(), mp.bytes.end());
+    return true;
+  }
+  if (fmt_kind == "rgbf32") {
+    if (mp.bytes.size() != rgb_bytes * 4u) return false;
+    for (size_t i = 0u; i < rgb_bytes; ++i) {
+      float f = 0.0f;
+      std::memcpy(&f, mp.bytes.data() + i * 4u, sizeof(float));
+      if (!std::isfinite(f)) f = 0.0f;
+      const float clamped = std::clamp(f, 0.0f, 1.0f);
+      out_ppm.push_back(static_cast<uint8_t>(std::llround(clamped * 255.0f)));
+    }
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // Media Parsing Helpers
 // ---------------------------------------------------------------------------
 
@@ -302,7 +589,8 @@ struct ParsedMediaRequest {
     const kps::keel::gemma4::IngestToolRegistry* tools = nullptr,
     bool allow_video_audio = true,
     bool allow_vision = true,
-    size_t* out_raw_decoded_bytes = nullptr) {
+    size_t* out_raw_decoded_bytes = nullptr,
+    const OcrImageCallback* ocr_cb = nullptr) {
   if (out_raw_decoded_bytes) *out_raw_decoded_bytes = 0u;
   if (!item.as_object()) {
     http_status = 400;
@@ -355,13 +643,47 @@ struct ParsedMediaRequest {
     }
     out.prompt_markers += ing.prompt_markers;
     for (const auto& b : ing.bundles) {
-      for (size_t p = 0; p < b.pdf_page_texts.size(); ++p) {
-        const std::string cleaned =
-            trim_ws(kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
-                b.pdf_page_texts[p]));
-        if (!cleaned.empty()) {
-          if (!out.extracted_text.empty()) out.extracted_text.push_back('\n');
-          out.extracted_text += "[PDF Page " + std::to_string(p + 1u) + "]\n" + cleaned;
+      if (b.source_kind == kps::keel::gemma4::IngestSourceKind::Pdf) {
+        size_t page_idx = 0u;
+        for (const auto& bit : b.items) {
+          if (bit.kind != kps::keel::gemma4::BundleItemKind::Image) continue;
+          const std::string cleaned =
+              (page_idx < b.pdf_page_texts.size())
+                  ? trim_ws(kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
+                        b.pdf_page_texts[page_idx]))
+                  : std::string{};
+          if (!cleaned.empty()) {
+            if (!out.extracted_text.empty()) out.extracted_text.push_back('\n');
+            out.extracted_text +=
+                "[PDF Page " + std::to_string(page_idx + 1u) + "]\n" + cleaned;
+          } else if (ocr_cb && *ocr_cb) {
+            const std::string ocr = (*ocr_cb)(bit.image.to_media_payload());
+            if (!ocr.empty()) {
+              if (!out.extracted_text.empty()) out.extracted_text.push_back('\n');
+              out.extracted_text +=
+                  "[PDF Page " + std::to_string(page_idx + 1u) + " OCR]\n" + ocr;
+            }
+          }
+          ++page_idx;
+        }
+        for (size_t p = page_idx; p < b.pdf_page_texts.size(); ++p) {
+          const std::string cleaned =
+              trim_ws(kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
+                  b.pdf_page_texts[p]));
+          if (!cleaned.empty()) {
+            if (!out.extracted_text.empty()) out.extracted_text.push_back('\n');
+            out.extracted_text += "[PDF Page " + std::to_string(p + 1u) + "]\n" + cleaned;
+          }
+        }
+      } else {
+        for (size_t p = 0; p < b.pdf_page_texts.size(); ++p) {
+          const std::string cleaned =
+              trim_ws(kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
+                  b.pdf_page_texts[p]));
+          if (!cleaned.empty()) {
+            if (!out.extracted_text.empty()) out.extracted_text.push_back('\n');
+            out.extracted_text += "[PDF Page " + std::to_string(p + 1u) + "]\n" + cleaned;
+          }
         }
       }
     }
@@ -376,6 +698,13 @@ struct ParsedMediaRequest {
   const size_t raw_sz = payload.bytes.size();
   if (out_raw_decoded_bytes) *out_raw_decoded_bytes = raw_sz;
   const auto k = payload.kind;
+  if (k == kps::keel::gemma4::MediaKind::Image && ocr_cb && *ocr_cb) {
+    const std::string ocr = (*ocr_cb)(payload);
+    if (!ocr.empty()) {
+      if (!out.extracted_text.empty()) out.extracted_text.push_back('\n');
+      out.extracted_text += "[IMAGE OCR]\n" + ocr;
+    }
+  }
   out.kinds_order.push_back(k);
   out.payloads.push_back(std::move(payload));
   out.target_soft_tokens.push_back(0u);
@@ -393,7 +722,8 @@ struct ParsedMediaRequest {
     bool allow_video_audio = true,
     bool allow_vision = true,
     size_t existing_items = 0u,
-    size_t existing_raw_bytes = 0u) {
+    size_t existing_raw_bytes = 0u,
+    const OcrImageCallback* ocr_cb = nullptr) {
   out = {};
   if (!media_val || media_val->is_null()) return true;
   const auto* arr = media_val->as_array();
@@ -419,7 +749,7 @@ struct ParsedMediaRequest {
     size_t raw_item_bytes = 0u;
     if (!ingest_one_media_object((*arr)[idx], existing_items + idx, out, http_status, err,
                                  max_decoded_bytes - consumed_bytes, tools, allow_video_audio,
-                                 allow_vision, &raw_item_bytes)) {
+                                 allow_vision, &raw_item_bytes, ocr_cb)) {
       return false;
     }
     consumed_bytes += raw_item_bytes;
@@ -479,6 +809,7 @@ struct NanoMmServerConfig {
   int32_t choice_perms{1};  // 0=auto min(K, 4), 1=off (exact parity), 2..10=cyclic rotations
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
   StateNormalizeMode normalize_state{StateNormalizeMode::Off};
+  OcrSidecarMode ocr_sidecar{OcrSidecarMode::Off};
   uint64_t max_body_bytes{32ull << 20};
   std::vector<uint8_t> scope_hmac_key;
   bool require_authenticated_scope{false};
@@ -791,6 +1122,8 @@ class NanoMmServer {
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
     out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
     out += ",\"normalize_state\":" + json_quote(state_normalize_mode_name(cfg_.normalize_state));
+    out += ",\"ocr_sidecar\":" + json_quote(ocr_sidecar_mode_name(cfg_.ocr_sidecar));
+    out += ",\"ocr_ready\":" + std::string(ingest_tools_.has_tesseract() ? "true" : "false");
     out += ",\"prompt_style\":" + json_quote(prompt_style_);
     out += ",\"route_path\":" + json_quote(cfg_.route_path);
     out += ",\"route_profile_loaded\":" + std::string(route_profile_.loaded() ? "true" : "false");
@@ -864,6 +1197,76 @@ class NanoMmServer {
   // HTTP Endpoints
   // -------------------------------------------------------------------------
 
+  // Shared OCR helper with bounded SHA-256 LRU cache (fail-soft when tesseract is absent or
+  // times out; skips < 200x200 images and < 2 kept tokens in Auto mode).
+  [[nodiscard]] std::string maybe_ocr_image_bytes(
+      const kps::keel::gemma4::MediaInputPayload& mp,
+      OcrSidecarMode mode) {
+    if (mode == OcrSidecarMode::Off) return {};
+    uint32_t img_w = 0u;
+    uint32_t img_h = 0u;
+    std::string fmt_kind;
+    if (!probe_ocr_image_header(mp, img_w, img_h, fmt_kind)) return {};
+    if (mode == OcrSidecarMode::Auto &&
+        (img_w < kOcrAutoMinDim || img_h < kOcrAutoMinDim)) {
+      return {};
+    }
+    if (!ingest_tools_.has_tesseract()) {
+      if (!ocr_warned_missing_.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "annul_nano_serve: ocr_sidecar=%s requested but 'tesseract' was not found "
+                     "in PATH; continuing without OCR text\n",
+                     ocr_sidecar_mode_name(mode));
+      }
+      return {};
+    }
+
+    const auto sha = compute_image_content_sha256(mp);
+    OcrCacheEntry entry;
+    bool cache_hit = false;
+    {
+      std::lock_guard<std::mutex> lk(ocr_cache_mu_);
+      if (auto it = ocr_lru_map_.find(sha); it != ocr_lru_map_.end()) {
+        ocr_lru_list_.splice(ocr_lru_list_.begin(), ocr_lru_list_, it->second);
+        entry = it->second->second;
+        ++ocr_cache_hits_;
+        cache_hit = true;
+      }
+    }
+
+    if (!cache_hit) {
+      bool ran_ok = false;
+      entry = run_tesseract_ocr(mp, fmt_kind, img_w, img_h, ran_ok);
+      std::lock_guard<std::mutex> lk(ocr_cache_mu_);
+      ++ocr_cache_misses_;
+      if (ran_ok) {
+        if (auto it = ocr_lru_map_.find(sha); it != ocr_lru_map_.end()) {
+          ocr_lru_list_.splice(ocr_lru_list_.begin(), ocr_lru_list_, it->second);
+          it->second->second = entry;
+        } else {
+          if (ocr_lru_list_.size() >= kOcrCacheCapacity) {
+            ocr_lru_map_.erase(ocr_lru_list_.back().first);
+            ocr_lru_list_.pop_back();
+          }
+          ocr_lru_list_.emplace_front(sha, entry);
+          ocr_lru_map_.emplace(sha, ocr_lru_list_.begin());
+        }
+      }
+    }
+
+    if (mode == OcrSidecarMode::Auto && entry.kept_tokens < kOcrAutoMinTokens) {
+      return {};
+    }
+    return entry.cleaned_text;
+  }
+
+  [[nodiscard]] OcrCacheStats ocr_cache_stats() const {
+    std::lock_guard<std::mutex> lk(ocr_cache_mu_);
+    return {ocr_cache_hits_, ocr_cache_misses_, ocr_lru_list_.size()};
+  }
+
+  [[nodiscard]] bool ocr_ready() const noexcept { return ingest_tools_.has_tesseract(); }
+
   ChatPathResult handle_decide_request(HttpRequest&& req) {
     return handle_decide_or_advise(std::move(req), false);
   }
@@ -902,6 +1305,22 @@ class NanoMmServer {
     if (!parse_loop_passes(root, loop_passes, lp_status, lp_err)) {
       return error_result(lp_status, lp_err, "invalid_request_error");
     }
+
+    // Validate optional per-request ocr_sidecar override (fail-closed HTTP 400).
+    OcrSidecarMode eff_ocr_mode = cfg_.ocr_sidecar;
+    int ocr_status = 200;
+    std::string ocr_err;
+    if (!parse_ocr_sidecar(root, eff_ocr_mode, ocr_status, ocr_err)) {
+      return error_result(ocr_status, ocr_err, "invalid_request_error");
+    }
+    const OcrImageCallback ocr_cb =
+        (eff_ocr_mode != OcrSidecarMode::Off)
+            ? OcrImageCallback([this, eff_ocr_mode](
+                                   const kps::keel::gemma4::MediaInputPayload& mp) {
+                return maybe_ocr_image_bytes(mp, eff_ocr_mode);
+              })
+            : OcrImageCallback{};
+    const OcrImageCallback* ocr_cb_ptr = ocr_cb ? &ocr_cb : nullptr;
 
     int32_t max_tokens = 128;
     if (const auto mt = root.get_i64("max_tokens")) {
@@ -977,10 +1396,15 @@ class NanoMmServer {
               total_media_items += 1u;
               total_media_raw_bytes += mp.bytes.size();
               mp.format = (mime == "image/png") ? "png" : "auto";
+              const std::string ocr_text =
+                  ocr_cb ? ocr_cb(mp) : std::string{};
               parsed_media.kinds_order.push_back(mp.kind);
               parsed_media.payloads.push_back(std::move(mp));
               parsed_media.target_soft_tokens.push_back(0u);
               prompt_text += "<|image|>";
+              if (!ocr_text.empty()) {
+                prompt_text += "\n[IMAGE OCR]\n" + ocr_text + "\n";
+              }
             } else if (pt == "input_audio" ||
                        (pt == "audio" && (part.get("input_audio") || part.get("audio")))) {
               std::string berr;
@@ -1021,7 +1445,8 @@ class NanoMmServer {
               size_t raw_item_bytes = 0u;
               if (!ingest_one_media_object(part, total_media_items, part_res, st, perr,
                                            max_media_bytes - total_media_raw_bytes, &ingest_tools_,
-                                           audio_ready_, vision_ready_, &raw_item_bytes)) {
+                                           audio_ready_, vision_ready_, &raw_item_bytes,
+                                           ocr_cb_ptr)) {
                 return error_result(st, perr, "invalid_request_error");
               }
               total_media_items += 1u;
@@ -1059,7 +1484,7 @@ class NanoMmServer {
       std::string merr;
       if (!parse_media_array_json(top_m, extra, st, merr, max_media_bytes,
                                   &ingest_tools_, audio_ready_, vision_ready_,
-                                  total_media_items, total_media_raw_bytes)) {
+                                  total_media_items, total_media_raw_bytes, ocr_cb_ptr)) {
         return error_result(st, merr, "invalid_request_error");
       }
       for (size_t i = 0; i < extra.payloads.size(); ++i) {
@@ -1736,6 +2161,92 @@ class NanoMmServer {
     }
     out_passes = static_cast<int32_t>(val);
     return true;
+  }
+
+  [[nodiscard]] bool parse_ocr_sidecar(const kps::keel::gemma4::JsonValue& root,
+                                       OcrSidecarMode& out_mode,
+                                       int& out_status,
+                                       std::string& out_err) const {
+    const auto* ov = root.get("ocr_sidecar");
+    if (!ov || ov->is_null()) {
+      out_mode = cfg_.ocr_sidecar;
+      return true;
+    }
+    const auto* s = ov->as_string();
+    if (!s || !parse_ocr_sidecar_mode(*s, out_mode)) {
+      out_status = 400;
+      out_err = "ocr_sidecar must be 'off', 'auto', or 'on'";
+      return false;
+    }
+    return true;
+  }
+
+  struct OcrCacheEntry {
+    std::string cleaned_text;
+    size_t kept_tokens{0};
+  };
+
+  struct Sha256ArrayHash {
+    size_t operator()(const std::array<uint8_t, 32>& k) const noexcept {
+      size_t h = 0;
+      std::memcpy(&h, k.data(), sizeof(h));
+      return h;
+    }
+  };
+
+  [[nodiscard]] OcrCacheEntry run_tesseract_ocr(
+      const kps::keel::gemma4::MediaInputPayload& mp,
+      std::string_view fmt_kind,
+      uint32_t img_w,
+      uint32_t img_h,
+      bool& out_ok) {
+    out_ok = false;
+    OcrCacheEntry empty;
+
+    kps::keel::gemma4::ingest_detail::ScopedTempDir tmp_dir;
+    kps::keel::gemma4::IngestStatus ist;
+    if (!tmp_dir.create(ist)) {
+      if (!ocr_warned_failure_.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "annul_nano_serve: OCR temp dir creation failed: %s\n",
+                     kps::keel::gemma4::ingest_detail::sanitize_tool_stderr(ist.message).c_str());
+      }
+      return empty;
+    }
+
+    std::filesystem::path img_path;
+    if (fmt_kind == "png") {
+      if (!tmp_dir.write_file("input.png", mp.bytes, img_path, ist)) {
+        return empty;
+      }
+    } else {
+      std::vector<uint8_t> ppm;
+      if (!encode_ppm_p6_for_ocr(mp, fmt_kind, img_w, img_h, ppm)) {
+        return empty;
+      }
+      if (!tmp_dir.write_file("input.ppm", ppm, img_path, ist)) {
+        return empty;
+      }
+    }
+
+    kps::keel::gemma4::SubprocessResult sres;
+    const std::vector<std::string> args = {
+        img_path.string(), "stdout", "--psm", "3", "-l", "eng", "tsv"};
+    if (!kps::keel::gemma4::run_subprocess_argv(
+            ingest_tools_.tesseract_path, args, kOcrTimeoutMs, kOcrMaxStdoutBytes, sres, ist)) {
+      if (!ocr_warned_failure_.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "annul_nano_serve: tesseract OCR failed: %s\n",
+                     kps::keel::gemma4::ingest_detail::sanitize_tool_stderr(
+                         sres.stderr_text.empty() ? ist.message : sres.stderr_text)
+                         .c_str());
+      }
+      return empty;
+    }
+
+    const std::string_view stdout_sv(
+        reinterpret_cast<const char*>(sres.stdout_bytes.data()), sres.stdout_bytes.size());
+    OcrTsvResult parsed = parse_tesseract_tsv(stdout_sv, kOcrMinConfidence);
+    out_ok = true;
+    return {finalize_ocr_text(parsed.text, kOcrMaxChars), parsed.kept_tokens};
   }
 
   [[nodiscard]] bool parse_choice_perms(const kps::keel::gemma4::JsonValue& root,
@@ -2710,6 +3221,20 @@ class NanoMmServer {
         req_normalize_state.has_value()
             ? *req_normalize_state
             : (cfg_.normalize_state == StateNormalizeMode::On);
+    OcrSidecarMode eff_ocr_mode = cfg_.ocr_sidecar;
+    int ocr_status = 200;
+    std::string ocr_err;
+    if (!parse_ocr_sidecar(root, eff_ocr_mode, ocr_status, ocr_err)) {
+      return error_result(ocr_status, ocr_err, "invalid_request_error");
+    }
+    const OcrImageCallback ocr_cb =
+        (eff_ocr_mode != OcrSidecarMode::Off)
+            ? OcrImageCallback([this, eff_ocr_mode](
+                                   const kps::keel::gemma4::MediaInputPayload& mp) {
+                return maybe_ocr_image_bytes(mp, eff_ocr_mode);
+              })
+            : OcrImageCallback{};
+    const OcrImageCallback* ocr_cb_ptr = ocr_cb ? &ocr_cb : nullptr;
 
     // Optional per-request substrate overrides (validated fail-closed).
     std::string req_route_path = cfg_.route_path;
@@ -2770,7 +3295,7 @@ class NanoMmServer {
     std::string merr;
     if (!parse_media_array_json(root.get("media"), parsed_media, mstatus, merr,
                                 cfg_.max_body_bytes, &ingest_tools_, audio_ready_,
-                                vision_ready_)) {
+                                vision_ready_, 0u, 0u, ocr_cb_ptr)) {
       return error_result(mstatus, merr, "invalid_request_error");
     }
     if (!parsed_media.extracted_text.empty()) {
@@ -3443,6 +3968,16 @@ class NanoMmServer {
   std::array<uint8_t, 32> model_weights_sha256_{};
   kps::keel::gemma4::MmPrefixCache prefix_cache_;
   kps::keel::gemma4::MediaEmbeddingLruCache media_lru_;
+  mutable std::mutex ocr_cache_mu_;
+  std::list<std::pair<std::array<uint8_t, 32>, OcrCacheEntry>> ocr_lru_list_;
+  std::unordered_map<std::array<uint8_t, 32>,
+                     std::list<std::pair<std::array<uint8_t, 32>, OcrCacheEntry>>::iterator,
+                     Sha256ArrayHash>
+      ocr_lru_map_;
+  uint64_t ocr_cache_hits_{0};
+  uint64_t ocr_cache_misses_{0};
+  std::atomic<bool> ocr_warned_missing_{false};
+  std::atomic<bool> ocr_warned_failure_{false};
   std::vector<SlotBookkeeping> slot_states_;
 };
 

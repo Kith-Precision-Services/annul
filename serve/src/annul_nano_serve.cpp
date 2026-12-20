@@ -77,6 +77,7 @@ void print_usage(const char* argv0) {
       << "  --choice-perms <N>             Cyclic option-permutation readout 0..10 (0=auto, 1=off; default: 1)\n"
       << "  --sandwich-ask <off|auto|on>   Prepend QUESTION before long state/media (auto: >900 chars or media; default: off)\n"
       << "  --normalize-state <off|on>     Normalize state text for model readout only (default: off)\n"
+      << "  --ocr-sidecar <off|auto|on>    Optional Tesseract OCR sidecar for images/scanned PDFs (default: off)\n"
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
       << "  --slots <N>                    Concurrent KV slots 1..16 (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
@@ -224,6 +225,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         opts.srv.normalize_state = kps::serve::nano_mm::StateNormalizeMode::On;
       } else {
         err = "invalid --normalize-state (expected off|on): " + std::string(v);
+        return false;
+      }
+    } else if (arg == "--ocr-sidecar") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (!kps::serve::nano_mm::parse_ocr_sidecar_mode(v, opts.srv.ocr_sidecar)) {
+        err = "invalid --ocr-sidecar (expected off|auto|on): " + std::string(v);
         return false;
       }
     } else if (arg == "--max-body-bytes") {
