@@ -764,6 +764,32 @@ class AstAudioTagger {
     return true;
   }
 
+  // True when the overall clip is dominated by plain speech (AudioSet speech-core labels)
+  // with no notable non-speech acoustic/music event, so speech-native conformers
+  // stay unpolluted by noisy speech sub-labels (e.g. "Speech synthesizer").
+  [[nodiscard]] static bool is_speech_core_label(std::string_view lbl) noexcept {
+    return lbl == "Speech" || lbl == "Male speech, man speaking" ||
+           lbl == "Female speech, woman speaking" || lbl == "Child speech, kid speaking" ||
+           lbl == "Conversation" || lbl == "Narration, monologue" ||
+           lbl == "Babbling" || lbl == "Speech synthesizer";
+  }
+
+  [[nodiscard]] static bool is_pure_speech_only(
+      std::span<const AstTagEntry> tags,
+      float min_speech_prob = 0.50f,
+      float max_non_speech_prob = 0.25f) noexcept {
+    float max_speech = 0.0f;
+    float max_other = 0.0f;
+    for (const auto& t : tags) {
+      if (is_speech_core_label(t.label)) {
+        if (t.prob > max_speech) max_speech = t.prob;
+      } else if (t.prob > max_other) {
+        max_other = t.prob;
+      }
+    }
+    return (max_speech >= min_speech_prob) && (max_other < max_non_speech_prob);
+  }
+
   // Always neutralizes multimodal/turn delimiters so labels can never spoof prompt structure.
   [[nodiscard]] static std::string sanitize_and_format_tags(std::span<const AstTagEntry> tags) {
     if (tags.empty()) return "silence / low acoustic energy";

@@ -1893,8 +1893,10 @@ class NanoMmServer {
       out_status = 500;
       return false;
     }
-    out_text = kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
-        tag_res.formatted);
+    out_text = kps::keel::ast::AstAudioTagger::is_pure_speech_only(tag_res.overall.tags)
+                   ? std::string{}
+                   : kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
+                         tag_res.formatted);
     {
       std::lock_guard<std::mutex> lk(audio_event_cache_mu_);
       if (auto it = audio_event_lru_map_.find(key); it != audio_event_lru_map_.end()) {

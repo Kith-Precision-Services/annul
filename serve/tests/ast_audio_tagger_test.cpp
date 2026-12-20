@@ -378,6 +378,38 @@ int run_tag_wav(const std::string& model_dir, const std::string& wav_path) {
 
 }  // namespace
 
+void test_speech_only_suppression_gate() {
+  // Pure speech (IDs 0..7 only) should be suppressed so speech-native conformers stay clean.
+  const std::vector<AstTagEntry> pure_speech = {
+      {0, "Speech", 0.83f},
+      {7, "Speech synthesizer", 0.28f},
+      {5, "Narration, monologue", 0.15f},
+  };
+  assert(AstAudioTagger::is_pure_speech_only(pure_speech));
+
+  // Speech + notable non-speech event (Music >= 0.25) must keep tags.
+  const std::vector<AstTagEntry> speech_music = {
+      {0, "Speech", 0.72f},
+      {137, "Music", 0.41f},
+  };
+  assert(!AstAudioTagger::is_pure_speech_only(speech_music));
+
+  // Speech + quiet non-speech tag (< 0.25) still suppresses.
+  const std::vector<AstTagEntry> speech_faint = {
+      {0, "Speech", 0.85f},
+      {137, "Music", 0.14f},
+  };
+  assert(AstAudioTagger::is_pure_speech_only(speech_faint));
+
+  // Pure sound/music must never suppress.
+  const std::vector<AstTagEntry> music_only = {
+      {137, "Music", 0.63f},
+      {191, "Violin, fiddle", 0.44f},
+  };
+  assert(!AstAudioTagger::is_pure_speech_only(music_only));
+  assert(!AstAudioTagger::is_pure_speech_only({}));
+}
+
 int main(int argc, char** argv) {
   if (argc == 4 && std::string(argv[1]) == "--parity") {
     return run_parity(argv[2], argv[3]);
@@ -386,6 +418,7 @@ int main(int argc, char** argv) {
     return run_tag_wav(argv[2], argv[3]);
   }
   test_synthetic_ast_and_formatting();
+  test_speech_only_suppression_gate();
   std::printf("ALL ast_audio_tagger_test PASSED\n");
   return 0;
 }
