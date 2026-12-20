@@ -88,6 +88,14 @@ if(NOT TARGET annul_keel_gemma4)
     target_compile_definitions(annul_keel_gemma4 ${_annul_gemma4_cuda_vis} ANNUL_HAS_CATALYST_CUDA=1)
     target_link_libraries(annul_keel_gemma4 ${_annul_gemma4_cuda_vis} ${CMAKE_DL_LIBS})
   endif()
+
+  if(APPLE)
+    find_library(ANNUL_ACCELERATE_FRAMEWORK Accelerate QUIET)
+    if(ANNUL_ACCELERATE_FRAMEWORK)
+      target_compile_definitions(annul_keel_gemma4 ${_annul_gemma4_cuda_vis} ANNUL_HAS_ACCELERATE=1)
+      target_link_libraries(annul_keel_gemma4 ${_annul_gemma4_cuda_vis} "${ANNUL_ACCELERATE_FRAMEWORK}")
+    endif()
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -170,6 +178,10 @@ if(ANNUL_BUILD_TESTS)
   # M3+: Multimodal media ingest (Image, Audio, Video+Audio, PDF) & planner tests
   annul_add_gemma4_test(annul_gemma4_media_ingest_test
     "keel/tests/gemma4_media_ingest_test.cpp")
+
+  # Pure C++20 AST audio-event tagger sidecar tests
+  annul_add_gemma4_test(annul_ast_audio_tagger_test
+    "serve/tests/ast_audio_tagger_test.cpp")
 
   # M4: Multimodal /decide & /advise HTTP server tests
   if(TARGET annul_serve_vellum_http)

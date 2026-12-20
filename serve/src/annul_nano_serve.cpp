@@ -76,6 +76,8 @@ void print_usage(const char* argv0) {
       << "  --loop-passes <N>              Default T=1 upper-layer loop passes 1..6 (default: 1)\n"
       << "  --choice-perms <N>             Cyclic option-permutation readout 0..10 (0=auto, 1=off; default: 1)\n"
       << "  --sandwich-ask <off|auto|on>   Prepend QUESTION before long state/media (auto: >900 chars or media; default: off)\n"
+      << "  --audio-event-sidecar <off|on> Optional AST audio-event tagger sidecar (default: off)\n"
+      << "  --audio-event-model <dir>      AST safetensors model directory (required when sidecar is on)\n"
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
       << "  --slots <N>                    Concurrent KV slots 1..16 (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
@@ -213,6 +215,22 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         err = "invalid --sandwich-ask (expected off|auto|on): " + std::string(v);
         return false;
       }
+    } else if (arg == "--audio-event-sidecar") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      const std::string lv = kps::serve::nano_mm::ascii_lower(v);
+      if (lv == "off") {
+        opts.srv.audio_event_sidecar = false;
+      } else if (lv == "on") {
+        opts.srv.audio_event_sidecar = true;
+      } else {
+        err = "invalid --audio-event-sidecar (expected off|on): " + std::string(v);
+        return false;
+      }
+    } else if (arg == "--audio-event-model") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.srv.audio_event_model_path = std::string(v);
     } else if (arg == "--max-body-bytes") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
