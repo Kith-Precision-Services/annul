@@ -4685,6 +4685,7 @@ class MuseGlimmerEngine {
     return true;
   }
 
+#if !defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA
   const uint8_t* weight_va_to_cpu_ptr(uint64_t va, size_t bytes = 1u) const noexcept {
     for (const auto& sl : weight_slabs_) {
       if (sl.cpu_ptr != nullptr && va >= sl.va && bytes <= sl.size &&
@@ -4694,6 +4695,7 @@ class MuseGlimmerEngine {
     }
     return nullptr;
   }
+#endif
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   static constexpr int32_t kMlpSparsePartials = 64;
