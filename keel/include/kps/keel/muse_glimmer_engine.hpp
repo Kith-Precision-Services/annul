@@ -2585,6 +2585,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* mxfp4_wmma32 = nullptr;
     const GpuKernelInfo* mxfp4_wmma32_int8 = nullptr;
     const GpuKernelInfo* mxfp4_wmma64 = nullptr;
+    const GpuKernelInfo* mxfp4_mpp_m16 = nullptr;
+    const GpuKernelInfo* mxfp4_mpp_m32 = nullptr;
+    const GpuKernelInfo* mxfp4_mpp64 = nullptr;
     const GpuKernelInfo* mxfp4_wmma64_int8 = nullptr;
     const GpuKernelInfo* mxfp4_wmma128x64_int8 = nullptr;
     const GpuKernelInfo* q8_wmma16 = nullptr;
@@ -2744,6 +2747,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mxfp4_wmma_1sg_n16_m8", k_.mxfp4_wmma_1sg_n16_m8);
     (void)try_find_sub("k_muse_mxfp4_wmma_1sg_n16_m16", k_.mxfp4_wmma_1sg_n16_m16);
     (void)try_find_sub("k_muse_mxfp4_wmma32", k_.mxfp4_wmma32);
+    (void)try_find_sub("k_muse_mxfp4_mpp_m16", k_.mxfp4_mpp_m16);
+    (void)try_find_sub("k_muse_mxfp4_mpp_m32", k_.mxfp4_mpp_m32);
+    (void)try_find_sub("k_muse_mxfp4_mpp64", k_.mxfp4_mpp64);
     (void)try_find_sub("k_muse_q8_0_wmma_1sg_n16_m16", k_.q8_wmma_1sg_n16_m16);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m8", k_.lm_head_2b_score_batch_1sg_m8);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m16", k_.lm_head_2b_score_batch_1sg_m16);
@@ -4512,6 +4518,27 @@ class MuseGlimmerEngine {
                         });
       }
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      const bool mpp_shape_ok =
+          (N & 63) == 0 && (K & 31) == 0 && mat.sc_stride == (K >> 5);
+      auto emit_mxfp4_args = [&](GpuArgPacker& kp) {
+        return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+               kp.push<int32_t>(mat.sc_stride, err) &&
+               kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
+               kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+               kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+      };
+      if (mpp_shape_ok && M >= 9 && M <= 16 && k_.mxfp4_mpp_m16 != nullptr) {
+        return emit_one(k_.mxfp4_mpp_m16, static_cast<uint32_t>(N >> 6),
+                        1, 1, 64, 1, 1, emit_mxfp4_args);
+      }
+      if (mpp_shape_ok && M >= 17 && M <= 32 && k_.mxfp4_mpp_m32 != nullptr) {
+        return emit_one(k_.mxfp4_mpp_m32, static_cast<uint32_t>(N >> 6),
+                        1, 1, 64, 1, 1, emit_mxfp4_args);
+      }
+      if (mpp_shape_ok && M >= 33 && k_.mxfp4_mpp64 != nullptr) {
+        return emit_one(k_.mxfp4_mpp64, static_cast<uint32_t>(N >> 6),
+                        static_cast<uint32_t>((M + 63) >> 6), 1, 128, 1, 1, emit_mxfp4_args);
+      }
       if (M <= 6) {
         const GpuKernelInfo* mk = (M == 2) ? k_.mxfp4_gemv_m2
                                 : (M == 3) ? k_.mxfp4_gemv_m3
