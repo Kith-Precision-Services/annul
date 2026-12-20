@@ -1791,7 +1791,8 @@ bool build_muse_solospec_plan(
     kps::keel::solospec::VellumTreePlan& out_plan,
     const kps::keel::MuseGlimmerEngine::SparseLogitsBatch* draft_sparse = nullptr,
     int32_t sparse_start_row = 0,
-    SoloSpecEntropyGate* entropy_gate = nullptr) {
+    SoloSpecEntropyGate* entropy_gate = nullptr,
+    kps::keel::solospec::TokenEmbedLookup embed_lookup = {}) {
   if (eff_block < 2 || eff_verify < 2 || (!draft_logits && !draft_sparse) || vocab_size <= 0) return false;
   const int32_t n_depths = eff_block - 1;
   const bool use_litetree = (litetree_head != nullptr && litetree_head->loaded);
@@ -1873,7 +1874,8 @@ bool build_muse_solospec_plan(
   if (!kps::keel::solospec::build_verify_tree(
           pending_tok, base_pos, max_nodes, dcands, out_plan,
           use_litetree ? litetree_head : nullptr, nullptr, vocab_size,
-          use_litetree ? draft_hidden : nullptr, hidden_dim, hedge, {}, nullptr)) {
+          use_litetree ? draft_hidden : nullptr, hidden_dim, hedge,
+          use_litetree ? embed_lookup : kps::keel::solospec::TokenEmbedLookup{}, nullptr)) {
     return false;
   }
   if (out_plan.n_nodes < 2) return false;
@@ -2151,6 +2153,16 @@ struct SoloSpecCarryGroupMap {
   out_draft_ms = 0.0;
   const int32_t V = engine.arch().vocab_size;
   const int32_t D = engine.arch().dim;
+  kps::keel::solospec::TokenEmbedLookup emb_lookup{};
+  if (litetree != nullptr && litetree->loaded) {
+    emb_lookup.ctx = &engine;
+    emb_lookup.read_row = [](const void* ctx, int32_t tok, float* dst,
+                             int32_t dim) noexcept -> bool {
+      const auto* eng = static_cast<const kps::keel::MuseGlimmerEngine*>(ctx);
+      return eng && eng->read_token_embedding_f32(
+                        tok, std::span<float>(dst, static_cast<size_t>(dim)));
+    };
+  }
 
   if (verify_carry.valid && verify_carry.n_depths >= 1) {
     const bool have_sp = verify_carry.use_sparse && verify_carry.sparse_logits.valid() &&
@@ -2168,7 +2180,7 @@ struct SoloSpecCarryGroupMap {
           cur_tok, base_pos, c_block, c_verify, tree_mode, ink_tree_mass,
           have_dn ? verify_carry.draft_logits.data() : nullptr, nullptr, V, D, ss_cfg, litetree,
           sampling, hedge_seed, b4_costs, out_plan,
-          have_sp ? &verify_carry.sparse_logits : nullptr, 0, entropy_gate);
+          have_sp ? &verify_carry.sparse_logits : nullptr, 0, entropy_gate, emb_lookup);
       verify_carry.clear();
       return built;
     }
@@ -2213,7 +2225,7 @@ struct SoloSpecCarryGroupMap {
       cur_tok, base_pos, cfg_block, eff_verify, tree_mode, ink_tree_mass,
       used_sparse ? nullptr : draft_logits.data(), want_hidden ? draft_hidden.data() : nullptr,
       V, D, ss_cfg, litetree, sampling, hedge_seed, b4_costs, out_plan,
-      used_sparse ? draft_sparse : nullptr, 0, entropy_gate);
+      used_sparse ? draft_sparse : nullptr, 0, entropy_gate, emb_lookup);
 }
 
 [[nodiscard]] bool forward_solospec_verify_with_carry_or_evict(
@@ -6176,7 +6188,98 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate)\n";
+  // Verify LiteTree bilinear rescoring uses embed_lookup (w_parent/w_child) and
+  // draft_hidden (w_ctx) to alter tree branch selection relative to mlp-only fallback.
+  {
+    constexpr int32_t kV = 16;
+    constexpr int32_t kE = 4;
+    constexpr int32_t kP = 2;
+    constexpr int32_t kH = 4;
+    constexpr int32_t kBlk = 3;
+    std::vector<float> logits(static_cast<size_t>(kBlk - 1) * static_cast<size_t>(kV), -10.0f);
+    logits[5] = 4.0f;
+    logits[7] = 3.5f;
+    logits[11] = 3.0f;
+    logits[kV + 9] = 5.0f;
+
+    struct SynthEmbed {
+      std::array<std::array<float, kE>, kV> rows{};
+    } emb{};
+    emb.rows[2] = {1.0f, 0.0f, 0.0f, 0.0f};   // parent
+    emb.rows[5] = {1.0f, 0.0f, 0.0f, 0.0f};   // marginal top-1
+    emb.rows[7] = {0.0f, 1.0f, 0.0f, 0.0f};   // promoted by w_parent * w_child
+    emb.rows[11] = {0.0f, 0.0f, 1.0f, 0.0f};  // promoted by w_ctx * w_child
+
+    kps::keel::solospec::TokenEmbedLookup lookup{};
+    lookup.ctx = &emb;
+    lookup.read_row = [](const void* ctx, int32_t tok, float* dst, int32_t dim) noexcept -> bool {
+      const auto* table = static_cast<const SynthEmbed*>(ctx);
+      if (!table || tok < 0 || tok >= kV || dim != kE) return false;
+      std::memcpy(dst, table->rows[static_cast<size_t>(tok)].data(), sizeof(float) * kE);
+      return true;
+    };
+
+    kps::keel::solospec::SoloSpecLiteTreeHead head{};
+    head.embed_dim = kE;
+    head.proj_dim = kP;
+    head.hidden_dim = kH;
+    head.mlp_hidden = 0;
+    head.tau = 1.0f;
+    head.w_parent.assign(static_cast<size_t>(kP * kE), 0.0f);
+    head.b_parent.assign(static_cast<size_t>(kP), 0.0f);
+    head.w_child.assign(static_cast<size_t>(kP * kE), 0.0f);
+    head.b_child.assign(static_cast<size_t>(kP), 0.0f);
+    head.w_ctx.assign(static_cast<size_t>(kP * kH), 0.0f);
+    head.b_ctx.assign(static_cast<size_t>(kP), 0.0f);
+    // proj 0: parent dim 0 penalizes child dim 0 (tok 5: 4.0 - 1.0 = 3.0 < tok 7: 3.5).
+    head.w_parent[0 * kE + 0] = 1.0f;
+    head.w_child[0 * kE + 0] = -1.0f;
+    // proj 1: context dim 1 boosts child dim 2 (tok 11: 3.0 + 6.0 = 9.0).
+    head.w_ctx[1 * kH + 1] = 2.0f;
+    head.w_child[1 * kE + 2] = 3.0f;
+    head.loaded = true;
+
+    std::vector<float> draft_h(static_cast<size_t>(kBlk - 1) * static_cast<size_t>(kH), 0.0f);
+    draft_h[1] = 1.0f;
+
+    SamplingConfig greedy_lt{};
+    greedy_lt.temperature = 0.0;
+    kps::keel::solospec::SoloSpecConfig ss_lt{};
+    ss_lt.block_size = kBlk;
+    ss_lt.verify_nodes = 2;
+    ss_lt.litetree_top_k = 8;
+
+    kps::keel::solospec::VellumTreePlan plan_no_emb{}, plan_emb_only{}, plan_full{};
+    if (!build_muse_solospec_plan(
+            /*pending_tok=*/2, /*base_pos=*/8, kBlk, 2, /*tree_mode=*/true,
+            /*ink_tree_mass=*/true, logits.data(), draft_h.data(), kV, kH, ss_lt, &head,
+            greedy_lt, 1u, nullptr, plan_no_emb) ||
+        plan_no_emb.n_nodes != 2 || plan_no_emb.token_ids[1] != 5) {
+      std::cerr << "[annul_muse] self-test failed: litetree without embed_lookup expected tok 5 got "
+                << plan_no_emb.token_ids[1] << "\n";
+      return 1;
+    }
+    if (!build_muse_solospec_plan(
+            /*pending_tok=*/2, /*base_pos=*/8, kBlk, 2, /*tree_mode=*/true,
+            /*ink_tree_mass=*/true, logits.data(), nullptr, kV, kH, ss_lt, &head,
+            greedy_lt, 1u, nullptr, plan_emb_only, nullptr, 0, nullptr, lookup) ||
+        plan_emb_only.n_nodes != 2 || plan_emb_only.token_ids[1] != 7) {
+      std::cerr << "[annul_muse] self-test failed: litetree embed_lookup (no ctx) expected tok 7 got "
+                << plan_emb_only.token_ids[1] << "\n";
+      return 1;
+    }
+    if (!build_muse_solospec_plan(
+            /*pending_tok=*/2, /*base_pos=*/8, kBlk, 2, /*tree_mode=*/true,
+            /*ink_tree_mass=*/true, logits.data(), draft_h.data(), kV, kH, ss_lt, &head,
+            greedy_lt, 1u, nullptr, plan_full, nullptr, 0, nullptr, lookup) ||
+        plan_full.n_nodes != 2 || plan_full.token_ids[1] != 11) {
+      std::cerr << "[annul_muse] self-test failed: litetree full bilinear expected tok 11 got "
+                << plan_full.token_ids[1] << "\n";
+      return 1;
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate, litetree-bilinear)\n";
   return 0;
 }
 

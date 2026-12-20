@@ -238,6 +238,46 @@ void run_mode_test(
     std::abort();
   }
 
+  // Verify read_token_embedding_f32 bounds checks and row values (BF16 exact / Q8Soa accurate).
+  {
+    std::vector<float> row_emb(static_cast<size_t>(arch.dim), 0.0f);
+    assert(!engine.read_token_embedding_f32(-1, row_emb));
+    assert(!engine.read_token_embedding_f32(arch.vocab_size, row_emb));
+    assert(!engine.read_token_embedding_f32(0, std::span<float>(row_emb.data(), static_cast<size_t>(arch.dim - 1))));
+    solospec::SafetensorsView sv_emb;
+    assert(solospec::SafetensorsView::from_owned_buffer(blob, sv_emb, err));
+    const solospec::SafetensorsTensorView* tv_emb = nullptr;
+    for (const auto& t : sv_emb.tensors()) {
+      if (t.name == "model.language_model.embed_tokens.weight") {
+        tv_emb = &t;
+        break;
+      }
+    }
+    assert(tv_emb != nullptr && tv_emb->data != nullptr);
+    const auto* bf_raw = reinterpret_cast<const uint16_t*>(tv_emb->data);
+    for (int32_t tok : {0, 42, arch.vocab_size - 1}) {
+      assert(engine.read_token_embedding_f32(tok, row_emb));
+      double dot = 0.0, na = 0.0, nb = 0.0;
+      float mad = 0.0f;
+      for (int32_t c = 0; c < arch.dim; ++c) {
+        const uint32_t bits = static_cast<uint32_t>(bf_raw[static_cast<size_t>(tok) * arch.dim + c]) << 16;
+        float ref_v = 0.0f;
+        std::memcpy(&ref_v, &bits, sizeof(float));
+        const float got_v = row_emb[static_cast<size_t>(c)];
+        const float d = std::fabs(got_v - ref_v);
+        if (d > mad) mad = d;
+        dot += static_cast<double>(got_v) * static_cast<double>(ref_v);
+        na += static_cast<double>(got_v) * static_cast<double>(got_v);
+        nb += static_cast<double>(ref_v) * static_cast<double>(ref_v);
+      }
+      if (mode == MuseWeightMode::Bf16) {
+        assert(mad == 0.0f);
+      } else {
+        assert(dot / std::sqrt(na * nb) > 0.999);
+      }
+    }
+  }
+
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   {

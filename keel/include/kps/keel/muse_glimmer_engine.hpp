@@ -322,6 +322,107 @@ class MuseGlimmerEngine {
   }
   [[nodiscard]] bool last_lm_head_fell_back() const noexcept { return last_lm_head_fell_back_; }
 
+  // Reads a single dequantized FP32 token embedding row for LiteTree bilinear rescoring.
+  [[nodiscard]] bool read_token_embedding_f32(
+      int32_t token_id, std::span<float> dst) const noexcept {
+    const int32_t D = arch_.dim;
+    if (!model_loaded_ || token_id < 0 || token_id >= arch_.vocab_size || D <= 0 ||
+        static_cast<int32_t>(dst.size()) < D) {
+      return false;
+    }
+#if ANNUL_MUSE_HAS_GPU
+    if (!gpu_ready() || dev_embed_.va == 0 || token_id >= dev_embed_.rows ||
+        dev_embed_.cols < D) {
+      return false;
+    }
+    const size_t row = static_cast<size_t>(token_id);
+    const int8_t* q_row = nullptr;
+    const uint16_t* sc_row = nullptr;
+    const uint16_t* b_row = nullptr;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    try {
+      std::string err;
+      auto* rt = const_cast<catalyst_cuda::CudaRuntime*>(cuda_.get());
+      thread_local std::vector<uint8_t> row_buf;
+      if (dev_embed_.kind == DevMatKind::Q8Soa) {
+        if (dev_embed_.sc_va == 0 || dev_embed_.sc_stride < ((D + 31) >> 5)) return false;
+        const size_t q_bytes = static_cast<size_t>(D);
+        const size_t sc_bytes = static_cast<size_t>(dev_embed_.sc_stride) * sizeof(uint16_t);
+        const size_t sc_off = (q_bytes + 15u) & ~size_t{15u};
+        row_buf.resize(sc_off + sc_bytes);
+        if (!rt->copy_d2h(
+                row_buf.data(),
+                reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(dev_embed_.va + row * q_bytes)),
+                q_bytes, err) ||
+            !rt->copy_d2h(
+                row_buf.data() + sc_off,
+                reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(dev_embed_.sc_va + row * sc_bytes)),
+                sc_bytes, err)) {
+          return false;
+        }
+        q_row = reinterpret_cast<const int8_t*>(row_buf.data());
+        sc_row = reinterpret_cast<const uint16_t*>(row_buf.data() + sc_off);
+      } else if (dev_embed_.kind == DevMatKind::Bf16) {
+        const size_t row_bytes = static_cast<size_t>(D) * sizeof(uint16_t);
+        row_buf.resize(row_bytes);
+        if (!rt->copy_d2h(
+                row_buf.data(),
+                reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(dev_embed_.va + row * row_bytes)),
+                row_bytes, err)) {
+          return false;
+        }
+        b_row = reinterpret_cast<const uint16_t*>(row_buf.data());
+      } else {
+        return false;
+      }
+    } catch (...) {
+      return false;
+    }
+#else
+    if (dev_embed_.kind == DevMatKind::Q8Soa) {
+      if (dev_embed_.sc_va == 0 || dev_embed_.sc_stride < ((D + 31) >> 5)) return false;
+      const size_t q_bytes = static_cast<size_t>(D);
+      const size_t sc_bytes = static_cast<size_t>(dev_embed_.sc_stride) * sizeof(uint16_t);
+      const uint8_t* q_ptr = weight_va_to_cpu_ptr(dev_embed_.va + row * q_bytes, q_bytes);
+      const uint8_t* sc_ptr = weight_va_to_cpu_ptr(dev_embed_.sc_va + row * sc_bytes, sc_bytes);
+      if (!q_ptr || !sc_ptr) return false;
+      q_row = reinterpret_cast<const int8_t*>(q_ptr);
+      sc_row = reinterpret_cast<const uint16_t*>(sc_ptr);
+    } else if (dev_embed_.kind == DevMatKind::Bf16) {
+      const size_t row_bytes = static_cast<size_t>(D) * sizeof(uint16_t);
+      const uint8_t* b_ptr = weight_va_to_cpu_ptr(dev_embed_.va + row * row_bytes, row_bytes);
+      if (!b_ptr) return false;
+      b_row = reinterpret_cast<const uint16_t*>(b_ptr);
+    } else {
+      return false;
+    }
+#endif
+    if (q_row != nullptr) {
+      for (int32_t c = 0; c < D; ++c) {
+        dst[static_cast<size_t>(c)] =
+            f16_to_f32_host(sc_row[c >> 5]) * static_cast<float>(q_row[c]);
+      }
+      return true;
+    }
+    for (int32_t c = 0; c < D; ++c) {
+      dst[static_cast<size_t>(c)] = bf16_to_f32_host(b_row[c]);
+    }
+    return true;
+#else
+    if (!host_weights_.embed_tokens.valid() || token_id >= host_weights_.embed_tokens.rows() ||
+        host_weights_.embed_tokens.cols() < D) {
+      return false;
+    }
+    read_tensor_row_f32(
+        host_weights_.embed_tokens, static_cast<size_t>(token_id), dst.data(),
+        static_cast<size_t>(D));
+    return true;
+#endif
+  }
+
   class ScopedExactLmHead {
    public:
     explicit ScopedExactLmHead(MuseGlimmerEngine& eng, bool enable = true) noexcept
@@ -4111,18 +4212,23 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  const uint8_t* weight_va_to_cpu_ptr(uint64_t va, size_t bytes = 1u) const noexcept {
+    for (const auto& sl : weight_slabs_) {
+      if (sl.cpu_ptr != nullptr && va >= sl.va && bytes <= sl.size &&
+          (va - sl.va) <= (sl.size - bytes)) {
+        return sl.cpu_bytes() + (va - sl.va);
+      }
+    }
+    return nullptr;
+  }
+
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   static constexpr int32_t kMlpSparsePartials = 64;
   static constexpr int32_t kDraftSparseMaxM = 16;
   static constexpr int32_t kDraftSparsePartials = 8;
 
   const uint8_t* metal_va_to_cpu_ptr(uint64_t va) const noexcept {
-    for (const auto& sl : weight_slabs_) {
-      if (va >= sl.va && va < sl.va + sl.size) {
-        return sl.cpu_bytes() + (va - sl.va);
-      }
-    }
-    return nullptr;
+    return weight_va_to_cpu_ptr(va);
   }
 
   bool build_mlp_down_transpose_metal(std::string& err) {
