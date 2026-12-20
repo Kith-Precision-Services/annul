@@ -25,19 +25,18 @@
 
 namespace kps::keel::muse_kernels {
 
-// Branchless exact two's-complement signed 4-bit nibble [-8..7] sign-extension
-// across 4 packed bytes (bit 3 in each nibble -> 0xF8 mask, zero cross-byte carry).
-__device__ __forceinline__ uint32_t muse_sext_s4x4_to_i8x4(uint32_t x) noexcept {
-  const uint32_t m = x & 0x0F0F0F0Fu;
-  const uint32_t s = m & 0x08080808u;
-  return (m & 0x07070707u) | (s * 0x1Fu);
-}
-
-// Unpacks 8 contiguous signed 4-bit nibbles (dims 0..7) into 2 packed int8x4 words.
-__device__ __forceinline__ void muse_unpack_s4x8_i8x2(
+// Zero-sign-extend Had128S4H75 unpack: flip bit 3 (u_w = q_w ^ 8 in [0..15]),
+// which fits directly in positive signed int8 without sign-extension or IMUL.
+// Exact dot-product identity with gsum_x = 0.5f * sum(q_x):
+//   dot(q_w + 0.5, q_x) == dot(u_w, q_x) - 15.0f * gsum_x.
+//
+// `wmma128x128_iu4` and the AMD `iu4` bit-slice kernels consume raw s4 nibbles
+// directly and continue using `+gsum_x`.
+__device__ __forceinline__ void muse_unpack_u4x8_i8x2(
     uint32_t w, uint32_t& out0, uint32_t& out1) noexcept {
-  const uint32_t ev = muse_sext_s4x4_to_i8x4(w);
-  const uint32_t od = muse_sext_s4x4_to_i8x4(w >> 4u);
+  const uint32_t wx = w ^ 0x88888888u;
+  const uint32_t ev = wx & 0x0F0F0F0Fu;
+  const uint32_t od = (wx >> 4u) & 0x0F0F0F0Fu;
 #if defined(__CUDACC__)
   out0 = __byte_perm(ev, od, 0x5140u);
   out1 = __byte_perm(ev, od, 0x7362u);
@@ -47,12 +46,21 @@ __device__ __forceinline__ void muse_unpack_s4x8_i8x2(
 #endif
 }
 
-__device__ __forceinline__ int32_t muse_dot_s4x32_q8(uint4 wq, uint4 xa, uint4 xb) noexcept {
+// Cached FP16 weight-scale load (avoids non-temporal L0/L1 bypass).
+__device__ __forceinline__ uint16_t muse_ld_cached_u16(const uint16_t* ptr) noexcept {
+#if defined(__CUDACC__)
+  return __ldg(ptr);
+#else
+  return *ptr;
+#endif
+}
+
+__device__ __forceinline__ int32_t muse_dot_u4x32_q8(uint4 wq, uint4 xa, uint4 xb) noexcept {
   uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-  muse_unpack_s4x8_i8x2(wq.x, w0, w1);
-  muse_unpack_s4x8_i8x2(wq.y, w2, w3);
-  muse_unpack_s4x8_i8x2(wq.z, w4, w5);
-  muse_unpack_s4x8_i8x2(wq.w, w6, w7);
+  muse_unpack_u4x8_i8x2(wq.x, w0, w1);
+  muse_unpack_u4x8_i8x2(wq.y, w2, w3);
+  muse_unpack_u4x8_i8x2(wq.z, w4, w5);
+  muse_unpack_u4x8_i8x2(wq.w, w6, w7);
   int32_t s = 0;
   s = muse_sdot4(w0, xa.x, s);
   s = muse_sdot4(w1, xa.y, s);
@@ -293,28 +301,59 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_had128s4_gemv_m1_q8(
   auto step_sub = [&](int32_t b) __attribute__((always_inline)) -> float {
     const int32_t g = b >> 2;
     const uint4 wq = muse_ld_cs_v4_u32(&wrow[b]);
-    const float hs = dev_f16_to_f32(muse_ld_cs_u16(&srow[g])) * x_qd[g];
-    const float gsum = is_grp_lead ? x_gsum[g] : 0.0f;
+    const float hs = dev_f16_to_f32(muse_ld_cached_u16(&srow[g])) * x_qd[g];
+    const float gs = is_grp_lead ? (-15.0f * x_gsum[g]) : 0.0f;
+#if defined(__CUDACC__)
+    const uint4 xa = __ldg(&x4[b * 2 + 0]);
+    const uint4 xb = __ldg(&x4[b * 2 + 1]);
+#else
     const uint4 xa = x4[b * 2 + 0];
     const uint4 xb = x4[b * 2 + 1];
-    return hs * (static_cast<float>(muse_dot_s4x32_q8(wq, xa, xb)) + gsum);
+#endif
+    return hs * (static_cast<float>(muse_dot_u4x32_q8(wq, xa, xb)) + gs);
+  };
+
+  auto step_sub2 = [&](int32_t b0, int32_t b1, float& acc_io) __attribute__((always_inline)) {
+    const int32_t g0 = b0 >> 2;
+    const int32_t g1 = b1 >> 2;
+    const uint4 wq0 = muse_ld_cs_v4_u32(&wrow[b0]);
+    const uint4 wq1 = muse_ld_cs_v4_u32(&wrow[b1]);
+    const uint16_t s0 = muse_ld_cached_u16(&srow[g0]);
+    const uint16_t s1 = muse_ld_cached_u16(&srow[g1]);
+#if defined(__CUDACC__)
+    const float hs0 = dev_f16_to_f32(s0) * __ldg(&x_qd[g0]);
+    const float hs1 = dev_f16_to_f32(s1) * __ldg(&x_qd[g1]);
+    const float gs0 = is_grp_lead ? (-15.0f * __ldg(&x_gsum[g0])) : 0.0f;
+    const float gs1 = is_grp_lead ? (-15.0f * __ldg(&x_gsum[g1])) : 0.0f;
+    const uint4 xa0 = __ldg(&x4[b0 * 2 + 0]), xb0 = __ldg(&x4[b0 * 2 + 1]);
+    const uint4 xa1 = __ldg(&x4[b1 * 2 + 0]), xb1 = __ldg(&x4[b1 * 2 + 1]);
+#else
+    const float hs0 = dev_f16_to_f32(s0) * x_qd[g0];
+    const float hs1 = dev_f16_to_f32(s1) * x_qd[g1];
+    const float gs0 = is_grp_lead ? (-15.0f * x_gsum[g0]) : 0.0f;
+    const float gs1 = is_grp_lead ? (-15.0f * x_gsum[g1]) : 0.0f;
+    const uint4 xa0 = x4[b0 * 2 + 0], xb0 = x4[b0 * 2 + 1];
+    const uint4 xa1 = x4[b1 * 2 + 0], xb1 = x4[b1 * 2 + 1];
+#endif
+    acc_io = fmaf(hs0, static_cast<float>(muse_dot_u4x32_q8(wq0, xa0, xb0)) + gs0, acc_io);
+    acc_io = fmaf(hs1, static_cast<float>(muse_dot_u4x32_q8(wq1, xa1, xb1)) + gs1, acc_io);
   };
 
   float acc = 0.0f;
 #if !defined(__CUDACC__)
   const int32_t n_grp = K >> 7;
-  if ((n_grp & 31) == 0 && n_grp >= 32) {
+  if ((n_grp & 3) == 0 && n_grp >= 32) {
     const int32_t b_start = (wave_gid & 3) << 5;
     int32_t b = b_start + lane;
 #pragma unroll 1
     for (; b + 32 < n_sub; b += 64) {
-      acc += step_sub(b) + step_sub(b + 32);
+      step_sub2(b, b + 32, acc);
     }
     if (b < n_sub) acc += step_sub(b);
     b = lane;
 #pragma unroll 1
     for (; b + 32 < b_start; b += 64) {
-      acc += step_sub(b) + step_sub(b + 32);
+      step_sub2(b, b + 32, acc);
     }
     if (b < b_start) acc += step_sub(b);
   } else
@@ -323,18 +362,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_had128s4_gemv_m1_q8(
     int32_t b = lane;
 #pragma unroll 1
     for (; b + 32 < n_sub; b += 64) {
-      const int32_t g0 = b >> 2;
-      const int32_t g1 = (b + 32) >> 2;
-      const uint4 wq0 = muse_ld_cs_v4_u32(&wrow[b]);
-      const uint4 wq1 = muse_ld_cs_v4_u32(&wrow[b + 32]);
-      const float hs0 = dev_f16_to_f32(muse_ld_cs_u16(&srow[g0])) * x_qd[g0];
-      const float hs1 = dev_f16_to_f32(muse_ld_cs_u16(&srow[g1])) * x_qd[g1];
-      const float gs0 = is_grp_lead ? x_gsum[g0] : 0.0f;
-      const float gs1 = is_grp_lead ? x_gsum[g1] : 0.0f;
-      const uint4 xa0 = x4[b * 2 + 0], xb0 = x4[b * 2 + 1];
-      const uint4 xa1 = x4[(b + 32) * 2 + 0], xb1 = x4[(b + 32) * 2 + 1];
-      acc = fmaf(hs0, static_cast<float>(muse_dot_s4x32_q8(wq0, xa0, xb0)) + gs0, acc);
-      acc = fmaf(hs1, static_cast<float>(muse_dot_s4x32_q8(wq1, xa1, xb1)) + gs1, acc);
+      step_sub2(b, b + 32, acc);
     }
     for (; b < n_sub; b += 32) {
       acc += step_sub(b);
@@ -387,19 +415,45 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_mlp_gu_swiglu_
 
       float ag = 0.0f;
       float au = 0.0f;
-#pragma unroll 1
-      for (int32_t b = lane; b < n_sub; b += 32) {
+      auto step_gu = [&](int32_t b) __attribute__((always_inline)) {
         const int32_t g = b >> 2;
         const uint4 wg = muse_ld_cs_v4_u32(&wg_ptr[b]);
         const uint4 wu = muse_ld_cs_v4_u32(&wu_ptr[b]);
+        const uint16_t sg = muse_ld_cached_u16(&sg_ptr[g]);
+        const uint16_t su = muse_ld_cached_u16(&su_ptr[g]);
+#if defined(__CUDACC__)
+        const float xd = __ldg(&x_qd[g]);
+        const float gs = is_grp_lead ? (-15.0f * __ldg(&x_gsum[g])) : 0.0f;
+        const uint4 xa = __ldg(&x4[b * 2 + 0]);
+        const uint4 xb = __ldg(&x4[b * 2 + 1]);
+#else
         const float xd = x_qd[g];
-        const float gs = is_grp_lead ? x_gsum[g] : 0.0f;
-        const float hsg = dev_f16_to_f32(muse_ld_cs_u16(&sg_ptr[g])) * xd;
-        const float hsu = dev_f16_to_f32(muse_ld_cs_u16(&su_ptr[g])) * xd;
+        const float gs = is_grp_lead ? (-15.0f * x_gsum[g]) : 0.0f;
         const uint4 xa = x4[b * 2 + 0];
         const uint4 xb = x4[b * 2 + 1];
-        ag = fmaf(hsg, static_cast<float>(muse_dot_s4x32_q8(wg, xa, xb)) + gs, ag);
-        au = fmaf(hsu, static_cast<float>(muse_dot_s4x32_q8(wu, xa, xb)) + gs, au);
+#endif
+        ag = fmaf(dev_f16_to_f32(sg) * xd, static_cast<float>(muse_dot_u4x32_q8(wg, xa, xb)) + gs, ag);
+        au = fmaf(dev_f16_to_f32(su) * xd, static_cast<float>(muse_dot_u4x32_q8(wu, xa, xb)) + gs, au);
+      };
+#if !defined(__CUDACC__)
+      const int32_t n_grp = K >> 7;
+      if ((n_grp & 3) == 0 && n_grp >= 32) {
+        const int32_t b_start = (r & 3) << 5;
+#pragma unroll 1
+        for (int32_t b = b_start + lane; b < n_sub; b += 32) {
+          step_gu(b);
+        }
+#pragma unroll 1
+        for (int32_t b = lane; b < b_start; b += 32) {
+          step_gu(b);
+        }
+      } else
+#endif
+      {
+#pragma unroll 1
+        for (int32_t b = lane; b < n_sub; b += 32) {
+          step_gu(b);
+        }
       }
       ag = muse_wave_sum(ag);
       au = muse_wave_sum(au);
@@ -433,17 +487,18 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_mlp_gu_swiglu_
 // ---------------------------------------------------------------------------
 
 #if defined(__CUDACC__)
-// 6-op exact half unpack: extracts only the 4 nibbles needed by tid4 (0..3)
-// for mma.sync.m16n8k32.row.col.s32.s8.s8.s32 (half the ALU of full s4x8).
-__device__ __forceinline__ void muse_unpack_s4q_to_b0b1(
+// Zero-sign-extend half unpack for mma.sync.m16n8k32.row.col.s32.s8.s8.s32.
+// Caller pre-XORs packed s4 words once with 0x88888888u (u_w in [0..15]) and
+// applies `-15.0f * gsum_x` once per 128-K group in the epilogue.
+__device__ __forceinline__ void muse_unpack_u4q_to_b0b1(
     uint32_t qx, uint32_t qy, uint32_t qz, uint32_t qw,
     int32_t tid4, uint32_t& b0, uint32_t& b1) noexcept {
   const uint32_t lo_w = (tid4 & 2) ? qy : qx;
   const uint32_t hi_w = (tid4 & 2) ? qw : qz;
   const uint32_t h_lo = (tid4 & 1) ? (lo_w >> 16u) : lo_w;
   const uint32_t h_hi = (tid4 & 1) ? (hi_w >> 16u) : hi_w;
-  b0 = muse_sext_s4x4_to_i8x4(__byte_perm(h_lo, h_lo >> 4u, 0x5140u));
-  b1 = muse_sext_s4x4_to_i8x4(__byte_perm(h_hi, h_hi >> 4u, 0x5140u));
+  b0 = __byte_perm(h_lo, h_lo >> 4u, 0x5140u) & 0x0F0F0F0Fu;
+  b1 = __byte_perm(h_hi, h_hi >> 4u, 0x5140u) & 0x0F0F0F0Fu;
 }
 
 template <int32_t M_TILE, int32_t WARPS, int32_t STAGES, int32_t PF_DEPTH>
@@ -587,7 +642,11 @@ __device__ __forceinline__ void muse_had128s4_regb_mma_body(
 #endif
     __syncthreads();
 
-    const uint4 qw = q_buf[0];
+    const uint4 qw = make_uint4(
+        q_buf[0].x ^ 0x88888888u,
+        q_buf[0].y ^ 0x88888888u,
+        q_buf[0].z ^ 0x88888888u,
+        q_buf[0].w ^ 0x88888888u);
     const float dw_self = dw_buf[0];
 #pragma unroll
     for (int32_t p = 0; p < PF_DEPTH - 1; ++p) {
@@ -604,7 +663,7 @@ __device__ __forceinline__ void muse_had128s4_regb_mma_body(
     for (int32_t sb = 0; sb < 4; ++sb) {
       const int32_t src_lane = (gid << 2) | sb;
       uint32_t b0, b1;
-      muse_unpack_s4q_to_b0b1(
+      muse_unpack_u4q_to_b0b1(
           __shfl_sync(0xFFFFFFFFu, qw.x, src_lane, 32),
           __shfl_sync(0xFFFFFFFFu, qw.y, src_lane, 32),
           __shfl_sync(0xFFFFFFFFu, qw.z, src_lane, 32),
@@ -644,14 +703,14 @@ __device__ __forceinline__ void muse_had128s4_regb_mma_body(
     const float s0 = __shfl_sync(0xFFFFFFFFu, dw_self, (tid4 * 2 + 0) * 4, 32);
     const float s1 = __shfl_sync(0xFFFFFFFFu, dw_self, (tid4 * 2 + 1) * 4, 32);
     const float xd0 = sAd[cur][gid], xd1 = sAd[cur][gid + 8];
-    const float xg0 = sAg[cur][gid], xg1 = sAg[cur][gid + 8];
+    const float xg0 = -15.0f * sAg[cur][gid], xg1 = -15.0f * sAg[cur][gid + 8];
     acc0[0] = fmaf(s0 * xd0, static_cast<float>(d0[0]) + xg0, acc0[0]);
     acc0[1] = fmaf(s1 * xd0, static_cast<float>(d0[1]) + xg0, acc0[1]);
     acc0[2] = fmaf(s0 * xd1, static_cast<float>(d0[2]) + xg1, acc0[2]);
     acc0[3] = fmaf(s1 * xd1, static_cast<float>(d0[3]) + xg1, acc0[3]);
     if constexpr (M_TILE == 32) {
       const float xd2 = sAd[cur][16 + gid], xd3 = sAd[cur][24 + gid];
-      const float xg2 = sAg[cur][16 + gid], xg3 = sAg[cur][24 + gid];
+      const float xg2 = -15.0f * sAg[cur][16 + gid], xg3 = -15.0f * sAg[cur][24 + gid];
       acc1[0] = fmaf(s0 * xd2, static_cast<float>(d1[0]) + xg2, acc1[0]);
       acc1[1] = fmaf(s1 * xd2, static_cast<float>(d1[1]) + xg2, acc1[1]);
       acc1[2] = fmaf(s0 * xd3, static_cast<float>(d1[2]) + xg3, acc1[2]);
@@ -1033,12 +1092,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
   };
 #endif
 
-  auto unpack_s4_row = [&](int32_t row_idx, uint4 q) __attribute__((always_inline)) {
+  auto unpack_u4_row = [&](int32_t row_idx, uint4 q) __attribute__((always_inline)) {
     uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
-    muse_unpack_s4x8_i8x2(q.x, u0, u1);
-    muse_unpack_s4x8_i8x2(q.y, u2, u3);
-    muse_unpack_s4x8_i8x2(q.z, u4, u5);
-    muse_unpack_s4x8_i8x2(q.w, u6, u7);
+    muse_unpack_u4x8_i8x2(q.x, u0, u1);
+    muse_unpack_u4x8_i8x2(q.y, u2, u3);
+    muse_unpack_u4x8_i8x2(q.z, u4, u5);
+    muse_unpack_u4x8_i8x2(q.w, u6, u7);
     sB[row_idx][(wb * 2 + 0) ^ (row_idx & 7)] = make_uint4(u0, u1, u2, u3);
     sB[row_idx][(wb * 2 + 1) ^ (row_idx & 7)] = make_uint4(u4, u5, u6, u7);
   };
@@ -1053,11 +1112,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
         : make_uint4(0u, 0u, 0u, 0u);
     const uint4 q0 = wp0 ? muse_ld_cs_v4_u32(&wp0[g * 4 + wb]) : make_uint4(0u, 0u, 0u, 0u);
     const uint4 q1 = wp1 ? muse_ld_cs_v4_u32(&wp1[g * 4 + wb]) : make_uint4(0u, 0u, 0u, 0u);
-    unpack_s4_row(wr0, q0);
-    unpack_s4_row(64 + wr0, q1);
+    unpack_u4_row(wr0, q0);
+    unpack_u4_row(64 + wr0, q1);
     if (wb == 0) {
-      sBd[wr0] = sp0 ? dev_f16_to_f32(muse_ld_cs_u16(&sp0[g])) : 0.0f;
-      sBd[64 + wr0] = sp1 ? dev_f16_to_f32(muse_ld_cs_u16(&sp1[g])) : 0.0f;
+      sBd[wr0] = sp0 ? dev_f16_to_f32(muse_ld_cached_u16(&sp0[g])) : 0.0f;
+      sBd[64 + wr0] = sp1 ? dev_f16_to_f32(muse_ld_cached_u16(&sp1[g])) : 0.0f;
     }
     if (tid < 64) {
       sAd[tid] = (wg_m + tid < M) ? x_qd[static_cast<size_t>(wg_m + tid) * n_grp + g] : 0.0f;
@@ -1087,7 +1146,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
         }
       }
       const float xd0 = sAd[mr + gid], xd1 = sAd[mr + gid + 8];
-      const float xg0 = sAg[mr + gid], xg1 = sAg[mr + gid + 8];
+      const float xg0 = -15.0f * sAg[mr + gid], xg1 = -15.0f * sAg[mr + gid + 8];
 #pragma unroll
       for (int32_t t = 0; t < 4; ++t) {
         const float hs0 = sBd[wn + t * 8 + tid4 * 2 + 0];
@@ -1125,7 +1184,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
       for (int32_t k = 0; k < 8; ++k) {
         const int32_t mr = wm + i * 16 + k * 2 + lhi;
         const float ad = sAd[mr];
-        const float ag = sAg[mr];
+        const float ag = -15.0f * sAg[mr];
         a_j0[k] = fmaf(ad * bd0, static_cast<float>(z0[k]) + ag, a_j0[k]);
         a_j1[k] = fmaf(ad * bd1, static_cast<float>(z1[k]) + ag, a_j1[k]);
       }
