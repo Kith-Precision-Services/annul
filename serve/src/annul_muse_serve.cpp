@@ -1918,7 +1918,7 @@ struct SoloSpecVerifyCarryState {
     const int32_t def_v = opts.solospec_tree ? 8 : 4;
     return std::min<int32_t>(def_v, ss_verify_nodes > 0 ? ss_verify_nodes : def_v);
   }
-  return (ss_verify_nodes > 0) ? ss_verify_nodes : 12;
+  return (ss_verify_nodes > 0) ? ss_verify_nodes : kps::keel::solospec::kMaxTreeNodes;
 }
 
 [[nodiscard]] int32_t effective_solospec_verify_nodes(
@@ -4885,7 +4885,8 @@ int run_self_test() {
     }
     if (effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 12) != 8 ||
         effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 3) != 3 ||
-        effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/false, 12) != 12) {
+        effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/false, 12) != 12 ||
+        effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/false, 0) != 16) {
       std::cerr << "[annul_muse] self-test failed: effective_solospec_verify_nodes_from_cfg default\n";
       return 1;
     }
@@ -5182,68 +5183,182 @@ int run_self_test() {
     }
   }
 
-  // Verify InkwellPromptIndex::propose_linear ramps up to kMaxLinearWidth (128)
-  // and walk_linear_verify_impl handles partial (1, 37) and full (128) acceptance cleanly.
+  // Verify default 16-node tile-aligned SoloSpec verify tree (1 anchor + 15 proposals)
+  // when carry is disabled, preserving explicit --solospec-verify overrides.
   {
-    std::vector<int32_t> prompt(320);
+    kps::keel::solospec::SoloSpecConfig def_cfg{};
+    CliOptions cli_def{};
+    if (def_cfg.verify_nodes != 16 ||
+        effective_solospec_verify_nodes_from_cfg(cli_def, /*carry_active=*/false, def_cfg.verify_nodes) != 16) {
+      std::cerr << "[annul_muse] self-test failed: default SoloSpec verify_nodes should be 16\n";
+      return 1;
+    }
+    const int32_t tv = 64;
+    std::vector<float> logits(static_cast<size_t>(6) * static_cast<size_t>(tv), -5.0f);
+    for (int32_t r = 0; r < 6; ++r) {
+      logits[static_cast<size_t>(r) * tv + static_cast<size_t>((r * 3 + 1) % tv)] = 6.0f;
+      logits[static_cast<size_t>(r) * tv + static_cast<size_t>((r * 3 + 2) % tv)] = 5.4f;
+      logits[static_cast<size_t>(r) * tv + static_cast<size_t>((r * 3 + 3) % tv)] = 4.9f;
+    }
+    SamplingConfig sc{};
+    sc.temperature = 1.0;
+    sc.top_k = 8;
+    sc.top_p = 0.99;
+    kps::keel::solospec::VellumTreePlan plan16{};
+    if (!build_muse_solospec_plan(
+            /*pending_tok=*/7, /*base_pos=*/16, /*eff_block=*/7, /*eff_verify=*/16,
+            /*tree_mode=*/true, /*ink_tree_mass=*/true, logits.data(), nullptr,
+            tv, 16, def_cfg, nullptr, sc, 7u, nullptr, plan16) ||
+        plan16.n_nodes != 16 || !plan16.validate()) {
+      std::cerr << "[annul_muse] self-test failed: default 16-node verify tree mismatch n="
+                << plan16.n_nodes << "\n";
+      return 1;
+    }
+  }
+
+  // Verify adaptive tile-aligned InkwellPromptIndex (16/32/64/128 tiles):
+  // min_match=3 gate, ramp=2 on strong hits, immediate jump to 128 on accept>=12,
+  // step-down on partial/miss, and lossless greedy equivalence on a code-edit prompt.
+  {
+    std::vector<int32_t> prompt(360);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(100 + i);
     kps::serve::InkwellPromptIndex idx;
     idx.reset(prompt);
     std::vector<int32_t> prop_toks;
-    const std::vector<int32_t> expected_counts = {3, 15, 31, 63, 127};
-    // Find first non-colliding cold-start 6-gram anchor in the synthetic prompt.
     size_t anchor = 0;
     std::vector<int32_t> hist;
-    for (; anchor + 260 < prompt.size(); ++anchor) {
+    for (; anchor + 300 < prompt.size(); ++anchor) {
       hist = prompt;
       for (size_t j = 0; j < 6; ++j) hist.push_back(prompt[anchor + j]);
-      if (idx.propose_linear(prompt, hist, 200, prop_toks, 128) == 3) break;
+      if (idx.propose_linear(prompt, hist, 200, prop_toks, 128) == 15) break;
     }
     size_t match_pos = anchor + 6;
-    if (match_pos + 250 >= prompt.size()) {
+    if (match_pos + 290 >= prompt.size()) {
       std::cerr << "[annul_muse] self-test failed: no cold-start 6-gram anchor found\n";
       return 1;
     }
-    for (int32_t exp_c : expected_counts) {
-      const int32_t c = idx.propose_linear(prompt, hist, 200, prop_toks, 128);
-      if (c != exp_c || static_cast<int32_t>(prop_toks.size()) != exp_c + 1) {
-        std::cerr << "[annul_muse] self-test failed: propose_linear expected " << exp_c << " got " << c << "\n";
-        return 1;
+    // 1. min_match=3 gate: remaining=2 refuses to trigger a lookup.
+    if (idx.propose_linear(prompt, hist, 2, prop_toks, 128) != 0) {
+      std::cerr << "[annul_muse] self-test failed: min_match=3 gate failed\n";
+      return 1;
+    }
+    // 2. Smooth ramp=2: two strong hits (9/15 >= 50%, < 12) advance level 0(16) -> 1(32).
+    if (idx.lookup_level() != 0 || idx.tile_width() != 16) {
+      std::cerr << "[annul_muse] self-test failed: expected initial tile width 16\n";
+      return 1;
+    }
+    idx.settle(9, 15, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    if (idx.lookup_level() != 0 || idx.tile_width() != 16) {
+      std::cerr << "[annul_muse] self-test failed: single strong hit should stay at tile 16\n";
+      return 1;
+    }
+    idx.settle(9, 15, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    if (idx.lookup_level() != 1 || idx.tile_width() != 32) {
+      std::cerr << "[annul_muse] self-test failed: 2 strong hits should ramp to tile 32\n";
+      return 1;
+    }
+    // 3. Strong jump: accepting >= 12 tokens jumps immediately from level 1(32) -> 3(128).
+    idx.settle(12, 31, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    if (idx.lookup_level() != 3 || idx.tile_width() != 128) {
+      std::cerr << "[annul_muse] self-test failed: accept>=12 should jump to tile 128\n";
+      return 1;
+    }
+    // 4. Step-down on weak partial hit (128 -> 64 -> 32) and reset to 16 on miss (0).
+    idx.settle(2, 127, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    if (idx.lookup_level() != 2 || idx.tile_width() != 64) {
+      std::cerr << "[annul_muse] self-test failed: weak partial hit should step 128->64\n";
+      return 1;
+    }
+    idx.settle(4, 63, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    if (idx.lookup_level() != 1 || idx.tile_width() != 32) {
+      std::cerr << "[annul_muse] self-test failed: weak partial hit should step 64->32\n";
+      return 1;
+    }
+    idx.settle(0, 31, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    if (idx.lookup_level() != 0 || idx.tile_width() != 16) {
+      std::cerr << "[annul_muse] self-test failed: miss should reset to tile 16\n";
+      return 1;
+    }
+    // 5. Full accept 15/15 jumps straight from 16 -> 128 and tile-aligns L to {16, 128}.
+    idx.reset(prompt);
+    const int32_t c0 = idx.propose_linear(prompt, hist, 200, prop_toks, 128);
+    if (c0 != 15 || static_cast<int32_t>(prop_toks.size()) != 16) {
+      std::cerr << "[annul_muse] self-test failed: cold propose_linear expected 15/16 got "
+                << c0 << "/" << prop_toks.size() << "\n";
+      return 1;
+    }
+    std::vector<int32_t> acc_toks, emitted;
+    int32_t n_acc = 0;
+    const int32_t bonus0 = prompt[match_pos + static_cast<size_t>(c0)];
+    walk_linear_verify_impl(
+        prop_toks,
+        [&](int32_t i) { return (i + 1 < static_cast<int32_t>(prop_toks.size())) ? prop_toks[i + 1] : bonus0; },
+        [&](int32_t tid) { emitted.push_back(tid); return false; },
+        acc_toks, n_acc);
+    for (int32_t tid : emitted) hist.push_back(tid);
+    match_pos += static_cast<size_t>(c0) + 1u;
+    idx.settle(n_acc, c0, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    const int32_t c1 = idx.propose_linear(prompt, hist, 200, prop_toks, 128);
+    if (c1 != 127 || static_cast<int32_t>(prop_toks.size()) != 128) {
+      std::cerr << "[annul_muse] self-test failed: post-jump propose_linear expected 127/128 got "
+                << c1 << "/" << prop_toks.size() << "\n";
+      return 1;
+    }
+    // 6. Byte-for-byte lossless greedy equivalence on a synthetic code-edit/refactor sequence:
+    //    verbatim copy (0..180) + edited span (900..907) + resumed copy (188..280) + prose (950..969).
+    std::vector<int32_t> oracle_out;
+    oracle_out.reserve(300);
+    for (size_t i = 0; i < 180; ++i) oracle_out.push_back(prompt[i]);
+    for (int32_t i = 0; i < 8; ++i) oracle_out.push_back(900 + i);
+    for (size_t i = 188; i < 280; ++i) oracle_out.push_back(prompt[i]);
+    for (int32_t i = 0; i < 20; ++i) oracle_out.push_back(950 + i);
+    idx.reset(prompt);
+    std::vector<int32_t> sim_hist = prompt;
+    sim_hist.push_back(oracle_out[0]);
+    std::vector<int32_t> sim_out = {oracle_out[0]};
+    bool saw_tile_16 = false, saw_tile_128 = false;
+    while (sim_out.size() < oracle_out.size()) {
+      const int32_t rem = static_cast<int32_t>(oracle_out.size() - sim_out.size());
+      const int32_t p = idx.propose_linear(prompt, sim_hist, rem, prop_toks, 128);
+      if (p > 0) {
+        if (prop_toks.size() == 16u) saw_tile_16 = true;
+        if (prop_toks.size() == 128u) saw_tile_128 = true;
+        std::vector<int32_t> at, em;
+        int32_t na = 0;
+        const size_t base_idx = sim_out.size();
+        walk_linear_verify_impl(
+            prop_toks,
+            [&](int32_t i) { return oracle_out[base_idx + static_cast<size_t>(i)]; },
+            [&](int32_t tid) { em.push_back(tid); return false; },
+            at, na);
+        for (int32_t tid : em) {
+          sim_out.push_back(tid);
+          sim_hist.push_back(tid);
+        }
+        idx.settle(na, p, static_cast<int32_t>(sim_out.size()), 128);
+      } else {
+        const int32_t next_tok = oracle_out[sim_out.size()];
+        sim_out.push_back(next_tok);
+        sim_hist.push_back(next_tok);
       }
-      std::vector<int32_t> acc_toks, emitted;
-      int32_t n_acc = 0;
-      const int32_t bonus_tok = prompt[match_pos + static_cast<size_t>(exp_c)];
-      walk_linear_verify_impl(
-          prop_toks,
-          [&](int32_t i) {
-            return (i + 1 < static_cast<int32_t>(prop_toks.size()))
-                ? prop_toks[static_cast<size_t>(i + 1)]
-                : bonus_tok;
-          },
-          [&](int32_t tid) { emitted.push_back(tid); return false; },
-          acc_toks, n_acc);
-      if (n_acc != exp_c || static_cast<int32_t>(acc_toks.size()) != exp_c + 1 ||
-          static_cast<int32_t>(emitted.size()) != exp_c + 1) {
-        std::cerr << "[annul_muse] self-test failed: walk_linear_verify full accept mismatch\n";
-        return 1;
-      }
-      for (int32_t tid : emitted) hist.push_back(tid);
-      match_pos += static_cast<size_t>(exp_c) + 1u;
-      idx.settle(n_acc, c, static_cast<int32_t>(hist.size() - prompt.size()), 128);
+    }
+    if (sim_out != oracle_out || !saw_tile_16 || !saw_tile_128) {
+      std::cerr << "[annul_muse] self-test failed: code-edit greedy equivalence/tile check\n";
+      return 1;
     }
     // Partial acceptance at index 1 and 37 stops at exact mismatch token.
     for (int32_t cut : {1, 37}) {
       std::vector<int32_t> lin(128);
       for (int32_t i = 0; i < 128; ++i) lin[static_cast<size_t>(i)] = 500 + i;
-      std::vector<int32_t> acc_toks, emitted;
-      int32_t n_acc = 0;
+      std::vector<int32_t> at, em;
+      int32_t na = 0;
       walk_linear_verify_impl(
           lin,
           [&](int32_t i) { return (i < cut) ? lin[static_cast<size_t>(i + 1)] : 4242; },
-          [&](int32_t tid) { emitted.push_back(tid); return false; },
-          acc_toks, n_acc);
-      if (n_acc != cut || static_cast<int32_t>(acc_toks.size()) != cut + 1 ||
-          static_cast<int32_t>(emitted.size()) != cut + 1 || emitted.back() != 4242) {
+          [&](int32_t tid) { em.push_back(tid); return false; },
+          at, na);
+      if (na != cut || static_cast<int32_t>(at.size()) != cut + 1 ||
+          static_cast<int32_t>(em.size()) != cut + 1 || em.back() != 4242) {
         std::cerr << "[annul_muse] self-test failed: walk_linear_verify partial cut=" << cut << "\n";
         return 1;
       }

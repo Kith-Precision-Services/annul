@@ -497,7 +497,7 @@ inline bool parse_json(std::string_view src, JsonValue& out, std::string& err) {
 
 struct SoloSpecConfig {
   int32_t block_size = 16;          // Draft block width B (pending + B-1 drafts, max 32)
-  int32_t verify_nodes = 12;        // Max verify tree nodes N <= 16
+  int32_t verify_nodes = kMaxTreeNodes;  // Max verify tree nodes N <= 16 (1 anchor + 15 proposals)
   int32_t mask_token_id = 0;        // Configurable mask token ID
   int32_t carry_top_k = 8;          // Verifier top-k for soft-embedding carry
   int32_t draft_shared_experts = 8; // Block-shared MoE expert count Ke; 0 = native routing

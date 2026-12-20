@@ -609,15 +609,41 @@ class MuseGlimmerEngine {
   }
 
   [[nodiscard]] bool has_dflash2() const noexcept { return dflash2_loaded_; }
-  [[nodiscard]] bool prefill_iu4_active() const noexcept { return prefill_iu4_ready_; }
-  [[nodiscard]] bool prefill_fast_active() const noexcept { return prefill_iu4_ready_ || prefill_iu8_ready_; }
+  [[nodiscard]] bool prefill_iu4_active() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return prefill_iu4_ready_;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] bool prefill_fast_active() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return prefill_iu4_ready_ || prefill_iu8_ready_;
+#else
+    return false;
+#endif
+  }
   [[nodiscard]] MusePrefillQuantMode active_prefill_mode() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
     if (prefill_iu4_ready_) return MusePrefillQuantMode::Had128Iu4G128;
     if (prefill_iu8_ready_) return MusePrefillQuantMode::Had128Iu8G256;
+#endif
     return MusePrefillQuantMode::Exact;
   }
-  [[nodiscard]] size_t prefill_iu4_bytes() const noexcept { return iu4_bytes_; }
-  [[nodiscard]] size_t prefill_shadow_bytes() const noexcept { return iu4_bytes_ + iu8_bytes_; }
+  [[nodiscard]] size_t prefill_iu4_bytes() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return iu4_bytes_;
+#else
+    return 0u;
+#endif
+  }
+  [[nodiscard]] size_t prefill_shadow_bytes() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return iu4_bytes_ + iu8_bytes_;
+#else
+    return 0u;
+#endif
+  }
   [[nodiscard]] const MuseDFlash2Config& dflash2_config() const noexcept { return df_cfg_; }
 
   // CPU-only offline MXFP4 + Q8_0 packer: converts 65 GB BF16 Safetensors into a self-contained
