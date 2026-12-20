@@ -9828,6 +9828,144 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_mxfp4_bw_mxf4_64x64(
 }
 #endif  // SM120a / SM121a
 
+// ---------------------------------------------------------------------------
+// House Tail Hidden-Fusion SoloSpec kernels (exact FP32, zero-spill).
+// ---------------------------------------------------------------------------
+
+// Per-tap non-centered RMSNorm: out[k, c] = x[k, c] * rsqrt(mean(x_k^2) + eps) * w[k, c].
+// Grid: (K, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int32_t K,
+    int32_t D,
+    float eps) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x);
+  if (k >= K || D <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const size_t off = static_cast<size_t>(k) * static_cast<size_t>(D);
+  const float* xk = x + off;
+  const float* wk = w + off;
+  float* ok = out + off;
+
+  float ss = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float v = xk[c];
+    ss = fmaf(v, v, ss);
+  }
+  ss = muse_wave_sum(ss);
+  __shared__ float s_wave[8];
+  if (lane == 0) s_wave[wave] = ss;
+  __syncthreads();
+  float tot = 0.0f;
+  if (tid < 8) tot = s_wave[tid];
+  tot = muse_wave_sum(tot);
+  if (tid == 0) s_wave[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+  __syncthreads();
+  const float inv = s_wave[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    ok[c] = xk[c] * inv * wk[c];
+  }
+}
+
+// Exact FP32 M=1 GEMV with optional SiLU: y[n] = (apply_silu ? silu(dot) : dot).
+// Grid: ((N + 3) / 4, 1, 1), Block: 128 (4 wave32s, 1 row/wave).
+extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemv(
+    const float* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int32_t N,
+    int32_t K,
+    int32_t apply_silu) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  if (n >= N || K <= 0) return;
+
+  const size_t row_off = static_cast<size_t>(n) * static_cast<size_t>(K);
+  float acc = 0.0f;
+  if ((K & 3) == 0) {
+    const int32_t k4 = K >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(w + row_off);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int32_t i = lane; i < k4; i += 32) {
+      const float4 wv = w4[i];
+      const float4 xv = x4[i];
+      acc = fmaf(wv.x, xv.x, acc);
+      acc = fmaf(wv.y, xv.y, acc);
+      acc = fmaf(wv.z, xv.z, acc);
+      acc = fmaf(wv.w, xv.w, acc);
+    }
+  } else {
+    const float* wr = w + row_off;
+    for (int32_t i = lane; i < K; i += 32) {
+      acc = fmaf(wr[i], x[i], acc);
+    }
+  }
+  acc = muse_wave_sum(acc);
+  if (lane == 0) {
+    y[n] = (apply_silu != 0) ? muse_silu(acc) : acc;
+  }
+}
+
+// Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject:
+//   h[j, c] += pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
+// Grid: (1, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm_inject(
+    const float* __restrict__ ctx_raw,
+    const float* __restrict__ out_norm_w,
+    const float* __restrict__ pos_emb,
+    const float* __restrict__ slot_gate,
+    float* __restrict__ h_inout,
+    int32_t B,
+    int32_t D,
+    float eps) {
+  if (B <= 0 || D <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  float ss = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float v = ctx_raw[c];
+    ss = fmaf(v, v, ss);
+  }
+  ss = muse_wave_sum(ss);
+  __shared__ float s_wave[8];
+  if (lane == 0) s_wave[wave] = ss;
+  __syncthreads();
+  float tot = 0.0f;
+  if (tid < 8) tot = s_wave[tid];
+  tot = muse_wave_sum(tot);
+  if (tid == 0) s_wave[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+  __syncthreads();
+  const float inv = s_wave[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    const float fc = ctx_raw[c] * inv * out_norm_w[c];
+    for (int32_t j = 0; j < B; ++j) {
+      const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(D) + static_cast<size_t>(c);
+      h_inout[idx] += pos_emb[idx] + slot_gate[idx] * fc;
+    }
+  }
+}
+
+// Copies n_elems floats on GPU: dst[i] = src[src_off_elems + i].
+// Grid: ((n_elems + 255) / 256, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_copy(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int32_t src_off_elems,
+    int32_t n_elems) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (i >= n_elems) return;
+  dst[i] = src[static_cast<size_t>(src_off_elems) + static_cast<size_t>(i)];
+}
+
+
 #endif  // __HIP_PLATFORM_AMD__ || __HIPCC__ || __CUDACC__
 
 }  // namespace kps::keel::muse_kernels

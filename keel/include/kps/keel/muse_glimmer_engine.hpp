@@ -1053,6 +1053,10 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     ++s.kv_generation;
     s.df_ctx_pos = 0;
+    if (s.ss_last_tap.size > 0) {
+      std::string zerr;
+      (void)gpu_zero(s.ss_last_tap, zerr);
+    }
     if (opts_.elastic_kv) {
       while (s.backed_full_pages > 0) {
         --s.backed_full_pages;
@@ -1074,6 +1078,7 @@ class MuseGlimmerEngine {
 #else
     for (auto& v : s.host_k) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : s.host_v) std::fill(v.begin(), v.end(), 0.0f);
+    std::fill(s.host_ss_last_tap.begin(), s.host_ss_last_tap.end(), 0.0f);
 #endif
   }
 
@@ -1221,6 +1226,7 @@ class MuseGlimmerEngine {
         gpu_free(s.swa_v_buf);
         gpu_free(s.df_ctx_k_buf);
         gpu_free(s.df_ctx_v_buf);
+        gpu_free(s.ss_last_tap);
       }
       slots_.clear();
       for (auto& sl : weight_slabs_) gpu_free(sl);
@@ -1245,8 +1251,13 @@ class MuseGlimmerEngine {
       iu4_bytes_ = 0u;
       iu8_bytes_ = 0u;
       gpu_free(solospec_slab_);
+      gpu_free(solospec_tf_slab_);
+      gpu_free(ss_tf_scratch_);
+      dev_tf_ = DevTailFusion{};
       solospec_dev_layers_.clear();
       solospec_loaded_ = false;
+      solospec_tail_fusion_loaded_ = false;
+      ss_tap_index_.clear();
       solospec_active_layers_.clear();
       gpu_free(runtime_lora_slab_);
       runtime_lora_dev_layers_.clear();
@@ -1277,6 +1288,9 @@ class MuseGlimmerEngine {
     }
 #else
     slots_.clear();
+    host_ss_tap_scratch_.clear();
+    solospec_tail_fusion_loaded_ = false;
+    ss_tap_index_.clear();
     host_archive_.reset();
 #endif
     model_loaded_ = false;
@@ -1935,6 +1949,9 @@ class MuseGlimmerEngine {
   }
 
   [[nodiscard]] bool has_solospec() const noexcept { return solospec_loaded_; }
+  [[nodiscard]] bool has_solospec_tail_fusion() const noexcept {
+    return solospec_loaded_ && solospec_tail_fusion_loaded_;
+  }
   [[nodiscard]] const solospec::SoloSpecConfig& solospec_config() const noexcept {
     return solospec_adapter_.config;
   }
@@ -1971,6 +1988,32 @@ class MuseGlimmerEngine {
     if (!loaded.config.validate_draft_layer_ids(arch_.n_layers, err)) {
       return false;
     }
+    const bool use_tf = loaded.config.tail_fusion || loaded.tail_fusion.present;
+    if (use_tf) {
+      if (dflash2_loaded_) {
+        err = "MuseGlimmerEngine: tail_fusion SoloSpec and DFlash-2 cannot be loaded simultaneously";
+        return false;
+      }
+      if (!loaded.tail_fusion.valid()) {
+        err = "MuseGlimmerEngine: tail_fusion SoloSpec adapter is missing valid fusion weights";
+        return false;
+      }
+      if (!loaded.config.validate_tap_layers(arch_.n_layers, err)) {
+        return false;
+      }
+      if (loaded.tail_fusion.hidden_size != arch_.dim) {
+        err = "MuseGlimmerEngine: tail_fusion hidden_size mismatch with model dim";
+        return false;
+      }
+      if (loaded.tail_fusion.num_taps != static_cast<int32_t>(loaded.config.tap_layers.size())) {
+        err = "MuseGlimmerEngine: tail_fusion num_taps mismatch with tap_layers";
+        return false;
+      }
+      if (loaded.tail_fusion.block_size < loaded.config.block_size) {
+        err = "MuseGlimmerEngine: tail_fusion block_size < SoloSpec block_size";
+        return false;
+      }
+    }
     if (!loaded.convert_weights_to_fp16(err)) {
       return false;
     }
@@ -1983,16 +2026,48 @@ class MuseGlimmerEngine {
       active_layers = loaded.config.draft_layer_ids;
     }
 
+    std::vector<int32_t> tap_index(static_cast<size_t>(arch_.n_layers), -1);
+    if (use_tf) {
+      for (size_t i = 0; i < loaded.config.tap_layers.size(); ++i) {
+        tap_index[static_cast<size_t>(loaded.config.tap_layers[i])] = static_cast<int32_t>(i);
+      }
+    }
+
 #if ANNUL_MUSE_HAS_GPU
     clear_graph_cache();
     gpu_free(solospec_slab_);
+    gpu_free(solospec_tf_slab_);
+    gpu_free(ss_tf_scratch_);
+    for (auto& s : slots_) gpu_free(s.ss_last_tap);
+    dev_tf_ = DevTailFusion{};
+    solospec_tail_fusion_loaded_ = false;
     solospec_dev_layers_.assign(static_cast<size_t>(arch_.n_layers), DevLoraLayer{});
     if (!upload_solospec_adapter_gpu(loaded, err)) {
       return false;
     }
+    if (use_tf) {
+      if (!upload_solospec_tail_fusion_gpu(loaded.tail_fusion, err)) {
+        gpu_free(solospec_tf_slab_);
+        gpu_free(ss_tf_scratch_);
+        for (auto& s : slots_) gpu_free(s.ss_last_tap);
+        dev_tf_ = DevTailFusion{};
+        return false;
+      }
+    }
+#else
+    if (use_tf) {
+      const size_t tap_elems = static_cast<size_t>(loaded.tail_fusion.in_dim());
+      for (auto& s : slots_) s.host_ss_last_tap.assign(tap_elems, 0.0f);
+      host_ss_tap_scratch_.clear();
+    } else {
+      for (auto& s : slots_) s.host_ss_last_tap.clear();
+      host_ss_tap_scratch_.clear();
+    }
 #endif
     solospec_adapter_ = std::move(loaded);
     solospec_active_layers_ = std::move(active_layers);
+    ss_tap_index_ = std::move(tap_index);
+    solospec_tail_fusion_loaded_ = use_tf;
     solospec_loaded_ = true;
     ++solospec_generation_;
     return true;
@@ -2544,6 +2619,32 @@ class MuseGlimmerEngine {
     if (base_pos != s.pos) {
       err = "MuseGlimmerEngine: commit_linear_verify base_pos mismatch";
       return false;
+    }
+    if (solospec_tail_fusion_loaded_) {
+#if ANNUL_MUSE_HAS_GPU
+      if (ss_tf_scratch_.va != 0ull && s.ss_last_tap.va != 0ull) {
+        const int32_t in_d = dev_tf_.num_taps * arch_.dim;
+        const int32_t src_off = (keep - 1) * in_d;
+        const uint64_t src_va = ss_tf_scratch_.va + dev_tf_.tap_scratch_off;
+        GpuBurst tap_burst(this, 2u);
+        if (!tap_burst.emit(k_.tf_copy, static_cast<uint32_t>((in_d + 255) / 256), 1, 1, 256, 1, 1,
+                            [&](GpuArgPacker& kp) {
+                              return kp.push_ptr(src_va, err) && kp.push_ptr(s.ss_last_tap.va, err) &&
+                                     kp.push<int32_t>(src_off, err) && kp.push<int32_t>(in_d, err);
+                            }, err) ||
+            !tap_burst.flush(err)) {
+          return false;
+        }
+      }
+#else
+      if (!host_ss_tap_scratch_.empty()) {
+        const size_t in_d = static_cast<size_t>(solospec_adapter_.tail_fusion.in_dim());
+        const size_t off = static_cast<size_t>(keep - 1) * in_d;
+        if (off + in_d <= host_ss_tap_scratch_.size() && s.host_ss_last_tap.size() == in_d) {
+          std::memcpy(s.host_ss_last_tap.data(), host_ss_tap_scratch_.data() + off, in_d * sizeof(float));
+        }
+      }
+#endif
     }
     s.pos = base_pos + keep;
     s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
@@ -3453,6 +3554,12 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* had128s4_wmma32_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma64_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma128x128_iu4 = nullptr;
+
+    // Optional House Tail Hidden-Fusion SoloSpec kernels (resolved softly for old modules).
+    const GpuKernelInfo* tf_norm = nullptr;
+    const GpuKernelInfo* tf_gemv = nullptr;
+    const GpuKernelInfo* tf_norm_inject = nullptr;
+    const GpuKernelInfo* tf_copy = nullptr;
   };
 
   bool resolve_kernels(std::string& err) {
@@ -3543,6 +3650,10 @@ class MuseGlimmerEngine {
         try_find_sub("k_muse_lm_head_topk_radix", k_.lm_head_topk_radix) &&
         try_find_sub("k_muse_q8_0_gemv_gather", k_.q8_gemv_gather);
     (void)try_find_sub("k_muse_solospec_sparse_verify", k_.solospec_sparse_verify);
+    (void)try_find_sub("k_muse_tail_fusion_norm", k_.tf_norm);
+    (void)try_find_sub("k_muse_tail_fusion_gemv", k_.tf_gemv);
+    (void)try_find_sub("k_muse_tail_fusion_norm_inject", k_.tf_norm_inject);
+    (void)try_find_sub("k_muse_tail_fusion_copy", k_.tf_copy);
     if (!common_ok) return false;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     (void)try_find_sub("k_muse_mxfp4_gemv_m2", k_.mxfp4_gemv_m2);
@@ -3666,6 +3777,27 @@ class MuseGlimmerEngine {
     DevLoraSite v{};
     DevLoraSite o{};
     DevLoraSite gate{};
+    DevLoraSite ffn_gate{};
+    DevLoraSite ffn_up{};
+    DevLoraSite ffn_down{};
+  };
+
+  struct DevTailFusion {
+    uint64_t tap_norm_w = 0;
+    uint64_t fc_down = 0;
+    uint64_t fc_up = 0;
+    uint64_t out_norm_w = 0;
+    uint64_t pos_emb = 0;
+    uint64_t slot_gate = 0;
+    int32_t num_taps = 0;
+    int32_t hidden_size = 0;
+    int32_t fusion_dim = 0;
+    int32_t block_size = 0;
+    float eps = 1e-5f;
+    size_t normed_taps_off = 0;
+    size_t h_act_off = 0;
+    size_t ctx_raw_off = 0;
+    size_t tap_scratch_off = 0;
   };
 
   struct GraphMetaHost {
@@ -4975,6 +5107,9 @@ class MuseGlimmerEngine {
     GpuBuf df_ctx_k_buf{};
     GpuBuf df_ctx_v_buf{};
     int32_t df_ctx_pos = 0;
+
+    // House Tail Hidden-Fusion SoloSpec last-token tap [K * D] F32 (allocated only when tail_fusion loaded)
+    GpuBuf ss_last_tap{};
   };
 
   static size_t slot_full_reserved_bytes(const MuseSlotState& s) noexcept {
@@ -6115,7 +6250,10 @@ class MuseGlimmerEngine {
           !reg(solospec::LoraTargetProj::K, dst_l.k) ||
           !reg(solospec::LoraTargetProj::V, dst_l.v) ||
           !reg(solospec::LoraTargetProj::O, dst_l.o) ||
-          !reg(solospec::LoraTargetProj::Gate, dst_l.gate)) {
+          !reg(solospec::LoraTargetProj::Gate, dst_l.gate) ||
+          !reg(solospec::LoraTargetProj::FfnGate, dst_l.ffn_gate) ||
+          !reg(solospec::LoraTargetProj::FfnUp, dst_l.ffn_up) ||
+          !reg(solospec::LoraTargetProj::FfnDown, dst_l.ffn_down)) {
         return false;
       }
     }
@@ -6131,6 +6269,70 @@ class MuseGlimmerEngine {
       off += it.bytes;
     }
     return gpu_h2d(solospec_slab_, 0, staging.data(), off, err);
+  }
+
+  bool upload_solospec_tail_fusion_gpu(const solospec::TailFusionWeights& tf, std::string& err) {
+    if (!k_.tf_norm || !k_.tf_gemv || !k_.tf_norm_inject || !k_.tf_copy) {
+      err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_tail_fusion_* kernels (rebuild module for tail_fusion SoloSpec)";
+      return false;
+    }
+    struct VecCopy {
+      const std::vector<float>* src = nullptr;
+      uint64_t* dst_va = nullptr;
+    };
+    size_t total_bytes = 0;
+    std::vector<VecCopy> items = {
+        {&tf.tap_norm_w, &dev_tf_.tap_norm_w},
+        {&tf.fc_down, &dev_tf_.fc_down},
+        {&tf.fc_up, &dev_tf_.fc_up},
+        {&tf.out_norm_w, &dev_tf_.out_norm_w},
+        {&tf.pos_emb, &dev_tf_.pos_emb},
+        {&tf.slot_gate, &dev_tf_.slot_gate},
+    };
+    for (const auto& it : items) {
+      total_bytes = align_up(total_bytes, 256u) + it.src->size() * sizeof(float);
+    }
+    if (!gpu_alloc(align_up(total_bytes, 4096u), 2ull << 20, solospec_tf_slab_, err)) return false;
+
+    std::vector<uint8_t> staging(align_up(total_bytes, 256u), 0u);
+    size_t off = 0;
+    for (const auto& it : items) {
+      off = align_up(off, 256u);
+      const size_t bytes = it.src->size() * sizeof(float);
+      std::memcpy(staging.data() + off, it.src->data(), bytes);
+      *it.dst_va = solospec_tf_slab_.va + off;
+      off += bytes;
+    }
+    if (!gpu_h2d(solospec_tf_slab_, 0, staging.data(), off, err)) return false;
+
+    dev_tf_.num_taps = tf.num_taps;
+    dev_tf_.hidden_size = tf.hidden_size;
+    dev_tf_.fusion_dim = tf.fusion_dim;
+    dev_tf_.block_size = tf.block_size;
+    dev_tf_.eps = tf.eps;
+
+    const size_t in_d = static_cast<size_t>(tf.in_dim());
+    const size_t r = static_cast<size_t>(tf.fusion_dim);
+    const size_t d = static_cast<size_t>(tf.hidden_size);
+    const size_t max_rows = static_cast<size_t>(std::max<int32_t>(kMaxGraphTokens, opts_.max_batch));
+    size_t sc_off = 0;
+    auto carve = [&](size_t bytes, size_t& out_off) {
+      sc_off = align_up(sc_off, 256u);
+      out_off = sc_off;
+      sc_off += bytes;
+    };
+    carve(in_d * sizeof(float), dev_tf_.normed_taps_off);
+    carve(r * sizeof(float), dev_tf_.h_act_off);
+    carve(d * sizeof(float), dev_tf_.ctx_raw_off);
+    carve(max_rows * in_d * sizeof(float), dev_tf_.tap_scratch_off);
+    if (!gpu_alloc(align_up(sc_off, 4096u), 2ull << 20, ss_tf_scratch_, err)) return false;
+
+    const size_t slot_bytes = align_up(in_d * sizeof(float), 256u);
+    for (auto& s : slots_) {
+      if (!gpu_alloc(slot_bytes, 4096u, s.ss_last_tap, err)) return false;
+      if (!gpu_zero(s.ss_last_tap, err)) return false;
+    }
+    return true;
   }
 
   bool upload_runtime_loras_gpu(
@@ -6693,6 +6895,8 @@ class MuseGlimmerEngine {
             : ((apply_lora && tree_plan != nullptr) ? tree_plan->n_nodes : M);
     const int32_t M_lora = (apply_lora && lora_start_row < M) ? (M - lora_start_row) : 0;
     const bool use_soft = (mode == ForwardMode::SoloSpecDraft) || use_soft_embed;
+    const bool use_tf_draft = (mode == ForwardMode::SoloSpecDraft) && solospec_tail_fusion_loaded_;
+    const bool capture_ss_tap = solospec_tail_fusion_loaded_ && (mode != ForwardMode::SoloSpecDraft);
 
     // Check Graph Cache hit when eligible
     GraphCacheKey cache_key{};
@@ -6731,7 +6935,8 @@ class MuseGlimmerEngine {
       cache_key.soft_embed = use_soft ? 1u : 0u;
       cache_key.pad = static_cast<uint8_t>((want_mxfp4_q8 ? 1u : 0u) |
                                            (want_shortlist ? 2u : 0u) |
-                                           (sparse_only ? 4u : 0u));
+                                           (sparse_only ? 4u : 0u) |
+                                           ((capture_ss_tap || use_tf_draft) ? 8u : 0u));
 
       for (auto& e : graph_cache_) {
         if (e.key == cache_key) {
@@ -6843,6 +7048,57 @@ class MuseGlimmerEngine {
                            kp.push_ptr(0ull, err) &&
                            kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                            kp.push<int32_t>(emb_fmt, err) && kp.push<float>(arch_.rms_norm_eps, err);
+                  })) {
+          return false;
+        }
+      }
+
+      // 1b. House Tail Hidden-Fusion SoloSpec injection onto block embeddings before draft_layers[0]
+      if (use_tf_draft) {
+        const uint64_t raw_tap_va = slots_[static_cast<size_t>(single_slot_id)].ss_last_tap.va;
+        const uint64_t normed_va = ss_tf_scratch_.va + dev_tf_.normed_taps_off;
+        const uint64_t h_act_va = ss_tf_scratch_.va + dev_tf_.h_act_off;
+        const uint64_t ctx_raw_va = ss_tf_scratch_.va + dev_tf_.ctx_raw_off;
+        const int32_t tf_k = dev_tf_.num_taps;
+        const int32_t tf_r = dev_tf_.fusion_dim;
+        const int32_t tf_in = tf_k * D;
+        if (!emit(k_.tf_norm, static_cast<uint32_t>(tf_k), 1, 1, 256, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(raw_tap_va, err) &&
+                           kp.push_ptr(dev_tf_.tap_norm_w, err) &&
+                           kp.push_ptr(normed_va, err) &&
+                           kp.push<int32_t>(tf_k, err) &&
+                           kp.push<int32_t>(D, err) &&
+                           kp.push<float>(dev_tf_.eps, err);
+                  }) ||
+            !emit(k_.tf_gemv, static_cast<uint32_t>((tf_r + 3) / 4), 1, 1, 128, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(dev_tf_.fc_down, err) &&
+                           kp.push_ptr(normed_va, err) &&
+                           kp.push_ptr(h_act_va, err) &&
+                           kp.push<int32_t>(tf_r, err) &&
+                           kp.push<int32_t>(tf_in, err) &&
+                           kp.push<int32_t>(1, err);
+                  }) ||
+            !emit(k_.tf_gemv, static_cast<uint32_t>((D + 3) / 4), 1, 1, 128, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(dev_tf_.fc_up, err) &&
+                           kp.push_ptr(h_act_va, err) &&
+                           kp.push_ptr(ctx_raw_va, err) &&
+                           kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(tf_r, err) &&
+                           kp.push<int32_t>(0, err);
+                  }) ||
+            !emit(k_.tf_norm_inject, 1, 1, 1, 256, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(ctx_raw_va, err) &&
+                           kp.push_ptr(dev_tf_.out_norm_w, err) &&
+                           kp.push_ptr(dev_tf_.pos_emb, err) &&
+                           kp.push_ptr(dev_tf_.slot_gate, err) &&
+                           kp.push_ptr(sc_va(sc_.h_off), err) &&
+                           kp.push<int32_t>(M, err) &&
+                           kp.push<int32_t>(D, err) &&
+                           kp.push<float>(dev_tf_.eps, err);
                   })) {
           return false;
         }
@@ -7783,16 +8039,22 @@ class MuseGlimmerEngine {
           tp0 = tp1;
         }
 
-        // 3f. MLP [gate, up] -> SwiGLU -> down_proj (Fused M=1 on MXFP4 / Had128S4H75 unless runtime gate/up LoRA is active!)
+        // 3f. MLP [gate, up] -> SwiGLU -> down_proj (Fused M=1 on MXFP4 / Had128S4H75 unless runtime/SoloSpec gate/up LoRA is active!)
         const bool rt_has_mlp_gu = (rt_l != nullptr && rt_l->has_mlp_gu);
         const bool rt_has_mlp_down = (rt_l != nullptr && rt_l->has_mlp_down);
+        const DevLoraLayer* ss_l =
+            (M_lora > 0 && static_cast<size_t>(l) < solospec_dev_layers_.size())
+                ? &solospec_dev_layers_[static_cast<size_t>(l)]
+                : nullptr;
+        const bool ss_has_mlp_gu = (ss_l != nullptr && (ss_l->ffn_gate.valid() || ss_l->ffn_up.valid()));
+        const bool ss_has_mlp_down = (ss_l != nullptr && ss_l->ffn_down.valid());
         if (M == 1 && dl.mlp_gu.kind == DevMatKind::Had128S4H75 &&
-            dl.mlp_down.kind == DevMatKind::Had128S4H75 && !rt_has_mlp_gu) {
+            dl.mlp_down.kind == DevMatKind::Had128S4H75 && !rt_has_mlp_gu && !ss_has_mlp_gu) {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
           const uint64_t x_gs_va = sc_va(sc_.act_q8_d_off) + static_cast<size_t>(D >> 7) * sizeof(float);
           const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) + static_cast<size_t>(H >> 7) * sizeof(float);
-          const uint64_t sw_f32 = rt_has_mlp_down ? sc_va(sc_.mlp_h_off) : 0ull;
+          const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
           if (!emit(k_.quant_x_had128_q8_gsum, static_cast<uint32_t>(((D >> 7) + 7) / 8), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
@@ -7824,7 +8086,7 @@ class MuseGlimmerEngine {
           err = "Had128S4 kernels require Catalyst-AQL or Catalyst-CUDA";
           return false;
 #endif
-        } else if (M == 1 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa && !rt_has_mlp_gu) {
+        } else if (M == 1 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa && !rt_has_mlp_gu && !ss_has_mlp_gu) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
           if (mlp_sparse_ready_ && dl.mlp_down_t.va != 0ull && !rt_has_mlp_down) {
             const uint64_t g_va = mlp_sparse_buf_.va + mlp_sp_gate_off_;
@@ -8061,14 +8323,27 @@ class MuseGlimmerEngine {
               return false;
             }
           }
+          if (ss_has_mlp_gu) {
+            const uint64_t x_f32_ss =
+                sc_va(sc_.norm_f32_off) + static_cast<size_t>(lora_start_row) * D * sizeof(float);
+            const uint64_t x_f16_ss =
+                sc_va(sc_.act_f16_off) + static_cast<size_t>(lora_start_row) * D * sizeof(uint16_t);
+            const uint64_t y_gu_ss =
+                sc_va(sc_.mlp_gu_off) + static_cast<size_t>(lora_start_row) * static_cast<size_t>(2 * H) * sizeof(float);
+            if (!emit_lora_add(burst, ss_l->ffn_gate, x_f32_ss, x_f16_ss, y_gu_ss, 2 * H, M_lora, err) ||
+                !emit_lora_add(burst, ss_l->ffn_up, x_f32_ss, x_f16_ss,
+                               y_gu_ss + static_cast<size_t>(H) * sizeof(float), 2 * H, M_lora, err)) {
+              return false;
+            }
+          }
           if (dl.mlp_down.kind == DevMatKind::Had128S4H75) {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
-            const uint64_t sw_f32 = rt_has_mlp_down ? sc_va(sc_.mlp_h_off) : 0ull;
+            const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
             const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) +
                                        static_cast<size_t>(M) * static_cast<size_t>(H >> 7) * sizeof(float);
             const bool use_iu4_dn = had128s4_iu4_kernels_ready_ && mode == ForwardMode::Standard &&
-                                    M >= 128 && (H % 128 == 0) && !rt_has_mlp_down;
+                                    M >= 128 && (H % 128 == 0) && !rt_has_mlp_down && !ss_has_mlp_down;
             const uint32_t gx = static_cast<uint32_t>(((H >> 7) + 7) / 8);
             const bool sw_ok = use_iu4_dn
                 ? emit(k_.swiglu_had128_s4_gsum, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
@@ -8100,8 +8375,8 @@ class MuseGlimmerEngine {
             err = "Had128S4 kernels require Catalyst-AQL or Catalyst-CUDA";
             return false;
 #endif
-          } else if (can_iu4(l, dl.mlp_down, rt_has_mlp_down)) {
-            const uint64_t sw_f32 = rt_has_mlp_down ? sc_va(sc_.mlp_h_off) : 0ull;
+          } else if (can_iu4(l, dl.mlp_down, rt_has_mlp_down || ss_has_mlp_down)) {
+            const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
             const bool sw_ok = fast_iu4
                 ? emit(k_.swiglu_had128_q4, static_cast<uint32_t>(((H >> 7) + 7) / 8),
                        static_cast<uint32_t>(M), 1, 256, 1, 1,
@@ -8131,7 +8406,7 @@ class MuseGlimmerEngine {
             uint64_t down_qs = 0ull, down_qd = 0ull;
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
             if (want_mxfp4_q8 && dl.mlp_down.kind == DevMatKind::Mxfp4Soa) {
-              const uint64_t sw_f32 = rt_has_mlp_down ? sc_va(sc_.mlp_h_off) : 0ull;
+              const uint64_t sw_f32 = (rt_has_mlp_down || ss_has_mlp_down) ? sc_va(sc_.mlp_h_off) : 0ull;
               if (!emit(k_.swiglu_q8, static_cast<uint32_t>((H / 32 + 7) / 8),
                         static_cast<uint32_t>(M), 1, 256, 1, 1,
                         [&](GpuArgPacker& kp) {
@@ -8173,6 +8448,15 @@ class MuseGlimmerEngine {
             return false;
           }
         }
+        if (ss_has_mlp_down) {
+          const uint64_t x_f32_dn =
+              sc_va(sc_.mlp_h_off) + static_cast<size_t>(lora_start_row) * H * sizeof(float);
+          const uint64_t y_dn =
+              sc_va(sc_.delta_off) + static_cast<size_t>(lora_start_row) * D * sizeof(float);
+          if (!emit_lora_add(burst, ss_l->ffn_down, x_f32_dn, 0ull, y_dn, D, M_lora, err)) {
+            return false;
+          }
+        }
 
         // 3g. FUSED post_feedforward_layernorm + residual + (next_active.input_ln OR final_norm) + DFlash-2 tap
         const bool is_last_active = (li + 1 == n_active);
@@ -8208,8 +8492,18 @@ class MuseGlimmerEngine {
         const uint64_t out_qd = write_next_q8 ? sc_va(sc_.act_q8_d_off) : 0ull;
         uint64_t tap_va = 0ull, tap_f16_va = 0ull;
         int32_t tap_stride = 0;
-        if (mode == ForwardMode::Standard && dflash2_loaded_ && !is_batched &&
-            static_cast<size_t>(l) < df_tap_index_.size()) {
+        if (capture_ss_tap && static_cast<size_t>(l) < ss_tap_index_.size()) {
+          const int32_t ti = ss_tap_index_[static_cast<size_t>(l)];
+          if (ti >= 0) {
+            const uint64_t base_va =
+                (mode == ForwardMode::Standard && !is_batched && M == 1)
+                    ? slots_[static_cast<size_t>(single_slot_id)].ss_last_tap.va
+                    : (ss_tf_scratch_.va + dev_tf_.tap_scratch_off);
+            tap_va = base_va + static_cast<size_t>(ti) * static_cast<size_t>(D) * sizeof(float);
+            tap_stride = dev_tf_.num_taps * D;
+          }
+        } else if (mode == ForwardMode::Standard && dflash2_loaded_ && !is_batched &&
+                   static_cast<size_t>(l) < df_tap_index_.size()) {
           const int32_t ti = df_tap_index_[static_cast<size_t>(l)];
           if (ti >= 0) {
             tap_va = df_tap_buf_.va + df_sc_.tap_f32_off + static_cast<size_t>(ti) * D * sizeof(float);
@@ -8451,6 +8745,37 @@ class MuseGlimmerEngine {
       }
     }
 
+    if (capture_ss_tap && mode == ForwardMode::Standard && ((!is_batched && M > 1) || is_batched)) {
+      const int32_t in_d = dev_tf_.num_taps * D;
+      const uint64_t src_va = ss_tf_scratch_.va + dev_tf_.tap_scratch_off;
+      GpuBurst tap_burst(this, static_cast<size_t>(is_batched ? M : 1) + 1u);
+      if (!is_batched) {
+        const int32_t src_off = (M - 1) * in_d;
+        const uint64_t dst_va = slots_[static_cast<size_t>(single_slot_id)].ss_last_tap.va;
+        if (!tap_burst.emit(k_.tf_copy, static_cast<uint32_t>((in_d + 255) / 256), 1, 1, 256, 1, 1,
+                            [&](GpuArgPacker& kp) {
+                              return kp.push_ptr(src_va, err) && kp.push_ptr(dst_va, err) &&
+                                     kp.push<int32_t>(src_off, err) && kp.push<int32_t>(in_d, err);
+                            }, err) ||
+            !tap_burst.flush(err)) {
+          return false;
+        }
+      } else {
+        for (int32_t b = 0; b < M; ++b) {
+          const int32_t src_off = b * in_d;
+          const uint64_t dst_va = slots_[static_cast<size_t>(batch_slots[static_cast<size_t>(b)])].ss_last_tap.va;
+          if (!tap_burst.emit(k_.tf_copy, static_cast<uint32_t>((in_d + 255) / 256), 1, 1, 256, 1, 1,
+                              [&](GpuArgPacker& kp) {
+                                return kp.push_ptr(src_va, err) && kp.push_ptr(dst_va, err) &&
+                                       kp.push<int32_t>(src_off, err) && kp.push<int32_t>(in_d, err);
+                              }, err)) {
+            return false;
+          }
+        }
+        if (!tap_burst.flush(err)) return false;
+      }
+    }
+
     if (mode == ForwardMode::Standard) {
       if (!is_batched) {
         auto& s = slots_[static_cast<size_t>(single_slot_id)];
@@ -8667,6 +8992,19 @@ class MuseGlimmerEngine {
     if (!emit_kv_tree_compact(burst, dev_kptrs, dev_vptrs, dev_caps, dev_path, dev_bp, dev_kp,
                               base_pos, keep, err)) {
       return false;
+    }
+    if (solospec_tail_fusion_loaded_ && keep > 0 && k_.tf_copy &&
+        ss_tf_scratch_.va != 0ull && s.ss_last_tap.va != 0ull) {
+      const int32_t last_node = accepted_path[static_cast<size_t>(keep - 1)];
+      const int32_t in_d = dev_tf_.num_taps * arch_.dim;
+      const uint64_t src_va = ss_tf_scratch_.va + dev_tf_.tap_scratch_off;
+      if (!burst.emit(k_.tf_copy, static_cast<uint32_t>((in_d + 255) / 256), 1, 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(src_va, err) && kp.push_ptr(s.ss_last_tap.va, err) &&
+                               kp.push<int32_t>(last_node * in_d, err) && kp.push<int32_t>(in_d, err);
+                      }, err)) {
+        return false;
+      }
     }
     if (!burst.flush(err)) return false;
 
@@ -9307,6 +9645,9 @@ class MuseGlimmerEngine {
   std::vector<CachedGraphEntry> graph_cache_;
   uint64_t graph_lru_clock_ = 0;
   GpuBuf solospec_slab_{};
+  GpuBuf solospec_tf_slab_{};
+  GpuBuf ss_tf_scratch_{};
+  DevTailFusion dev_tf_{};
   std::vector<DevLoraLayer> solospec_dev_layers_;
   GpuBuf runtime_lora_slab_{};
   std::vector<RuntimeDevLoraLayer> runtime_lora_dev_layers_;
@@ -9347,6 +9688,7 @@ class MuseGlimmerEngine {
     std::vector<int32_t> cached_tokens;
     std::vector<std::vector<float>> host_k;  // [n_layers][cap * n_kv * head_dim]
     std::vector<std::vector<float>> host_v;
+    std::vector<float> host_ss_last_tap;     // [K * D] when tail_fusion SoloSpec loaded
   };
 
   void alloc_runtime_state_host() {
@@ -9558,6 +9900,26 @@ class MuseGlimmerEngine {
         host_rmsnorm(delta.data() + static_cast<size_t>(m) * D, wn.data(), true, pn.data(), D, arch_.post_norm_eps);
         for (int32_t c = 0; c < D; ++c) h[static_cast<size_t>(m) * D + c] += pn[static_cast<size_t>(c)];
       }
+      if (solospec_tail_fusion_loaded_ && static_cast<size_t>(l) < ss_tap_index_.size()) {
+        const int32_t ti = ss_tap_index_[static_cast<size_t>(l)];
+        if (ti >= 0) {
+          if (advance_pos) {
+            std::memcpy(s.host_ss_last_tap.data() + static_cast<size_t>(ti) * static_cast<size_t>(D),
+                        h.data() + static_cast<size_t>(M - 1) * static_cast<size_t>(D),
+                        static_cast<size_t>(D) * sizeof(float));
+          } else {
+            const size_t in_d = static_cast<size_t>(solospec_adapter_.tail_fusion.in_dim());
+            if (host_ss_tap_scratch_.size() != static_cast<size_t>(M) * in_d) {
+              host_ss_tap_scratch_.assign(static_cast<size_t>(M) * in_d, 0.0f);
+            }
+            for (int32_t m = 0; m < M; ++m) {
+              std::memcpy(host_ss_tap_scratch_.data() + static_cast<size_t>(m) * in_d + static_cast<size_t>(ti) * D,
+                          h.data() + static_cast<size_t>(m) * static_cast<size_t>(D),
+                          static_cast<size_t>(D) * sizeof(float));
+            }
+          }
+        }
+      }
     }
 
     if (advance_pos) {
@@ -9634,7 +9996,8 @@ class MuseGlimmerEngine {
       std::vector<float>& out_logits,
       std::vector<float>* out_hidden,
       std::string& err,
-      int32_t lora_start_row = 0) {
+      int32_t lora_start_row = 0,
+      bool capture_ss_tap = false) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t D = arch_.dim;
     const int32_t H = arch_.intermediate_size;
@@ -9643,6 +10006,10 @@ class MuseGlimmerEngine {
     const int32_t hd = arch_.head_dim;
     const int32_t G = nh / nkv;
     const int32_t half_hd = hd / 2;
+    if (capture_ss_tap && solospec_tail_fusion_loaded_) {
+      host_ss_tap_scratch_.assign(
+          static_cast<size_t>(M) * static_cast<size_t>(solospec_adapter_.tail_fusion.in_dim()), 0.0f);
+    }
 
     std::vector<float> h = init_h;
     std::vector<float> wn(static_cast<size_t>(D)), xn(static_cast<size_t>(M) * D);
@@ -9821,16 +10188,60 @@ class MuseGlimmerEngine {
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpGate, xn.data(), mg.data(), M, D, H);
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpUp, xn.data(), mu.data(), M, D, H);
       }
+      if (apply_lora && lora_start_row < M) {
+        const int32_t m_lora = M - lora_start_row;
+        if (const auto* site = solospec_adapter_.find_site(l, solospec::LoraTargetProj::FfnGate)) {
+          if (!solospec::apply_lora_host(
+                  xn.data() + static_cast<size_t>(lora_start_row) * D,
+                  mg.data() + static_cast<size_t>(lora_start_row) * H,
+                  m_lora, D, H, *site)) {
+            err = "Host SoloSpec apply_lora_host(FfnGate) failed";
+            return false;
+          }
+        }
+        if (const auto* site = solospec_adapter_.find_site(l, solospec::LoraTargetProj::FfnUp)) {
+          if (!solospec::apply_lora_host(
+                  xn.data() + static_cast<size_t>(lora_start_row) * D,
+                  mu.data() + static_cast<size_t>(lora_start_row) * H,
+                  m_lora, D, H, *site)) {
+            err = "Host SoloSpec apply_lora_host(FfnUp) failed";
+            return false;
+          }
+        }
+      }
       for (size_t i = 0; i < mg.size(); ++i) mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
       host_matvec(L.mlp_down_proj, mg.data(), delta.data(), M);
       if (runtime_lora_loaded_) {
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpDown, mg.data(), delta.data(), M, H, D);
+      }
+      if (apply_lora && lora_start_row < M) {
+        const int32_t m_lora = M - lora_start_row;
+        if (const auto* site = solospec_adapter_.find_site(l, solospec::LoraTargetProj::FfnDown)) {
+          if (!solospec::apply_lora_host(
+                  mg.data() + static_cast<size_t>(lora_start_row) * H,
+                  delta.data() + static_cast<size_t>(lora_start_row) * D,
+                  m_lora, H, D, *site)) {
+            err = "Host SoloSpec apply_lora_host(FfnDown) failed";
+            return false;
+          }
+        }
       }
       read_tensor_row_f32(L.post_feedforward_layernorm, 0, wn.data(), static_cast<size_t>(D));
       for (int32_t m = 0; m < M; ++m) {
         std::vector<float> pn(static_cast<size_t>(D));
         host_rmsnorm(delta.data() + static_cast<size_t>(m) * D, wn.data(), true, pn.data(), D, arch_.post_norm_eps);
         for (int32_t c = 0; c < D; ++c) h[static_cast<size_t>(m) * D + c] += pn[static_cast<size_t>(c)];
+      }
+      if (capture_ss_tap && solospec_tail_fusion_loaded_ && static_cast<size_t>(l) < ss_tap_index_.size()) {
+        const int32_t ti = ss_tap_index_[static_cast<size_t>(l)];
+        if (ti >= 0) {
+          const size_t in_d = static_cast<size_t>(solospec_adapter_.tail_fusion.in_dim());
+          for (int32_t m = 0; m < M; ++m) {
+            std::memcpy(host_ss_tap_scratch_.data() + static_cast<size_t>(m) * in_d + static_cast<size_t>(ti) * D,
+                        h.data() + static_cast<size_t>(m) * D,
+                        static_cast<size_t>(D) * sizeof(float));
+          }
+        }
       }
     }
 
@@ -9904,6 +10315,13 @@ class MuseGlimmerEngine {
       host_rmsnorm(dst, nullptr, false, dst, D, arch_.rms_norm_eps);
     }
 
+    if (solospec_tail_fusion_loaded_) {
+      if (!solospec_adapter_.tail_fusion.apply_host(s.host_ss_last_tap.data(), init_h.data(), B)) {
+        err = "Host SoloSpec tail_fusion apply_host failed";
+        return false;
+      }
+    }
+
     std::vector<int32_t> rpos(static_cast<size_t>(B));
     std::vector<int32_t> wpos(static_cast<size_t>(B));
     for (int32_t j = 0; j < B; ++j) {
@@ -9912,7 +10330,7 @@ class MuseGlimmerEngine {
     }
     return forward_host_unified(
         slot_id, base_pos, B, init_h, rpos, wpos, nullptr, true,
-        solospec_active_layers_, true, *out_logits, out_hidden, err);
+        solospec_active_layers_, true, *out_logits, out_hidden, err, 0, false);
   }
 
   bool forward_solospec_draft_batch_impl(
@@ -10090,7 +10508,7 @@ class MuseGlimmerEngine {
     const bool apply_carry_lora = (C > 0 && carry->apply_lora && solospec_loaded_);
     return forward_host_unified(
         slot_id, plan.base_pos, M, init_h, rpos, wpos, &amask, false,
-        all_layers, apply_carry_lora, *out_logits, nullptr, err, V);
+        all_layers, apply_carry_lora, *out_logits, nullptr, err, V, solospec_tail_fusion_loaded_);
   }
 
   bool compact_tree_kv_impl(
@@ -10128,6 +10546,14 @@ class MuseGlimmerEngine {
                     tmp_v.data() + static_cast<size_t>(i) * kvdim, kvdim * sizeof(float));
       }
     }
+    if (solospec_tail_fusion_loaded_ && keep > 0 && !host_ss_tap_scratch_.empty()) {
+      const int32_t last_node = accepted_path[static_cast<size_t>(keep - 1)];
+      const size_t in_d = static_cast<size_t>(solospec_adapter_.tail_fusion.in_dim());
+      const size_t off = static_cast<size_t>(last_node) * in_d;
+      if (off + in_d <= host_ss_tap_scratch_.size() && s.host_ss_last_tap.size() == in_d) {
+        std::memcpy(s.host_ss_last_tap.data(), host_ss_tap_scratch_.data() + off, in_d * sizeof(float));
+      }
+    }
     s.pos = base_pos + keep;
     s.max_written_pos = std::max(s.max_written_pos, base_pos + n_nodes);
     s.cached_tokens.insert(s.cached_tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
@@ -10138,6 +10564,7 @@ class MuseGlimmerEngine {
   std::unique_ptr<MuseSafetensorsArchive> host_archive_;
   MuseModelWeights host_weights_{};
   std::deque<MuseSlotState> slots_;
+  std::vector<float> host_ss_tap_scratch_;
   int32_t host_swa_ring_cap_ = 0;
 #endif
 
@@ -10202,6 +10629,7 @@ class MuseGlimmerEngine {
   bool model_loaded_ = false;
   bool dflash2_loaded_ = false;
   bool solospec_loaded_ = false;
+  bool solospec_tail_fusion_loaded_ = false;
   bool runtime_lora_loaded_ = false;
   bool sl_ready_ = false;
   int32_t sl_k2_ = kLmHeadDefaultShortlistK;
@@ -10211,6 +10639,7 @@ class MuseGlimmerEngine {
   uint64_t runtime_lora_generation_ = 0;
   solospec::SoloSpecAdapter solospec_adapter_{};
   std::vector<int32_t> solospec_active_layers_;
+  std::vector<int32_t> ss_tap_index_;
   std::vector<RuntimeLoraLayer> runtime_lora_layers_;
   std::vector<MuseRuntimeLoraInfo> runtime_lora_infos_;
   MusePhaseTimings last_phase_timings_{};

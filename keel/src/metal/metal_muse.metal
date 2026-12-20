@@ -7462,3 +7462,139 @@ kernel void k_muse_mlp_down_sparse_reduce_mn(
   for (int p = 0; p < a.P; ++p) sum += a.partials[ulong(p) * stride + base];
   a.out_f32[base] = sum;
 }
+
+
+// ---------------------------------------------------------------------------
+// House Tail Hidden-Fusion SoloSpec kernels (exact FP32, zero-spill).
+// ---------------------------------------------------------------------------
+
+struct MuseTailFusionNormArgs {
+  device const float* x;
+  device const float* w;
+  device float*       out;
+  int                 K;
+  int                 D;
+  float               eps;
+};
+
+// Per-tap non-centered RMSNorm: out[k, c] = x[k, c] * rsqrt(mean(x_k^2) + eps) * w[k, c].
+// Grid: (K, 1, 1), Block: 256.
+kernel void k_muse_tail_fusion_norm(
+    constant MuseTailFusionNormArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int k = int(tgid.x);
+  if (k >= a.K || a.D <= 0) return;
+  const ulong off = ulong(k) * ulong(a.D);
+  device const float* xk = a.x + off;
+  device const float* wk = a.w + off;
+  device float* ok = a.out + off;
+
+  float ss = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float v = xk[c];
+    ss = fma(v, v, ss);
+  }
+  threadgroup float s_wave[8];
+  const float tot = metal_tg_sum256(ss, s_wave, lane, sg);
+  const float inv = rsqrt(tot / float(a.D) + a.eps);
+  for (int c = int(tid); c < a.D; c += 256) {
+    ok[c] = xk[c] * inv * wk[c];
+  }
+}
+
+struct MuseTailFusionGemvArgs {
+  device const float* w;
+  device const float* x;
+  device float*       y;
+  int                 N;
+  int                 K;
+  int                 apply_silu;
+};
+
+// Exact FP32 M=1 GEMV with optional SiLU: y[n] = (apply_silu ? silu(dot) : dot).
+// Grid: ((N + 3) / 4, 1, 1), Block: 128 (4 simdgroups, 1 row/sg).
+kernel void k_muse_tail_fusion_gemv(
+    constant MuseTailFusionGemvArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  if (n >= a.N || a.K <= 0) return;
+  const ulong row_off = ulong(n) * ulong(a.K);
+  float acc = 0.0f;
+  if ((a.K & 3) == 0) {
+    const int k4 = a.K >> 2;
+    device const float4* w4 = (device const float4*)(a.w + row_off);
+    device const float4* x4 = (device const float4*)a.x;
+    for (int i = int(lane); i < k4; i += 32) {
+      acc += dot(w4[i], x4[i]);
+    }
+  } else {
+    device const float* wr = a.w + row_off;
+    for (int i = int(lane); i < a.K; i += 32) {
+      acc = fma(wr[i], a.x[i], acc);
+    }
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    a.y[n] = (a.apply_silu != 0) ? muse_silu(acc) : acc;
+  }
+}
+
+struct MuseTailFusionNormInjectArgs {
+  device const float* ctx_raw;
+  device const float* out_norm_w;
+  device const float* pos_emb;
+  device const float* slot_gate;
+  device float*       h_inout;
+  int                 B;
+  int                 D;
+  float               eps;
+};
+
+// Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject:
+//   h[j, c] += pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
+// Grid: (1, 1, 1), Block: 256.
+kernel void k_muse_tail_fusion_norm_inject(
+    constant MuseTailFusionNormInjectArgs& a [[buffer(0)]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  if (a.B <= 0 || a.D <= 0) return;
+  float ss = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float v = a.ctx_raw[c];
+    ss = fma(v, v, ss);
+  }
+  threadgroup float s_wave[8];
+  const float tot = metal_tg_sum256(ss, s_wave, lane, sg);
+  const float inv = rsqrt(tot / float(a.D) + a.eps);
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float fc = a.ctx_raw[c] * inv * a.out_norm_w[c];
+    for (int j = 0; j < a.B; ++j) {
+      const ulong idx = ulong(j) * ulong(a.D) + ulong(c);
+      a.h_inout[idx] += a.pos_emb[idx] + a.slot_gate[idx] * fc;
+    }
+  }
+}
+
+struct MuseTailFusionCopyArgs {
+  device const float* src;
+  device float*       dst;
+  int                 src_off_elems;
+  int                 n_elems;
+};
+
+// Copies n_elems floats on GPU: dst[i] = src[src_off_elems + i].
+// Grid: ((n_elems + 255) / 256, 1, 1), Block: 256.
+kernel void k_muse_tail_fusion_copy(
+    constant MuseTailFusionCopyArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x) * 256 + int(tid);
+  if (i >= a.n_elems) return;
+  a.dst[i] = a.src[a.src_off_elems + i];
+}
