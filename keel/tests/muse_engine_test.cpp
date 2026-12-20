@@ -832,6 +832,233 @@ void run_solospec_test(
   });
 }
 
+void run_multi_depth_carry_decode_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    MuseWeightMode weight_mode,
+    tq_kv::VellumKvQuantMode kv_quant,
+    const char* hsaco_env,
+    const char* label) {
+  TempDirGuard dir_all("muse_ss_mdc");
+  std::vector<int32_t> all_layers(static_cast<size_t>(arch.n_layers));
+  for (int32_t l = 0; l < arch.n_layers; ++l) all_layers[static_cast<size_t>(l)] = l;
+  build_solospec_peft_dir(dir_all.dir, arch, all_layers, 0.08f);
+
+  MuseGlimmerEngine eng;
+  MuseInitOptions opts{};
+  opts.max_ctx = 512;
+  opts.max_batch = 64;
+  opts.max_slots = 3;
+  opts.elastic_kv = true;
+  opts.use_graphs = true;
+  opts.weight_mode = weight_mode;
+  opts.kv_quant = kv_quant;
+  if (hsaco_env) opts.hsaco_path = hsaco_env;
+  std::string err;
+  assert(init_engine_with_retry(eng, opts, err));
+  assert(eng.load_from_memory(blob, arch, err));
+  assert(eng.load_solospec_adapter(dir_all.dir, err));
+
+  const int32_t V = arch.vocab_size;
+  const std::vector<int32_t> prompt = {5, 19, 42, 7, 101, 3, 88, 14, 63, 27};
+  constexpr int32_t kSteps = 10;
+  constexpr int32_t kVerifyNodes = 4;
+  constexpr int32_t kCarryPerDepth = 3;
+  const bool strict_exact = (weight_mode == MuseWeightMode::Bf16 && kv_quant == tq_kv::VellumKvQuantMode::FP16);
+  const float tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 1.5e-1f
+                  : (weight_mode == MuseWeightMode::Mxfp4)       ? 5e-2f
+                                                                 : 5e-3f;
+
+  // 1. Prefill slot 0 (carry decode) and slot 1 (lockstep plain 1-token greedy decode baseline).
+  int32_t cur = -1, seq_cur = -1;
+  assert(eng.prefill_slot(0, prompt, cur, nullptr, err));
+  assert(eng.prefill_slot(1, prompt, seq_cur, nullptr, err));
+  assert(cur == seq_cur);
+
+  auto argmax_row = [V](const float* row) -> int32_t {
+    int32_t best = 0;
+    for (int32_t v = 1; v < V; ++v) {
+      if (row[v] > row[best]) best = v;
+    }
+    return best;
+  };
+
+  std::vector<int32_t> carry_gen, seq_gen;
+  std::array<int32_t, kCarryPerDepth> carried_drafts{};
+  std::array<bool, kVerifyNodes> hit_depth{};
+  int32_t carry_hits = 0;
+  int32_t exact_matches = 0;
+
+  for (int32_t step = 0; step < kSteps; ++step) {
+    const int32_t base_pos = eng.slot_pos(0);
+    assert(eng.slot_pos(1) == base_pos);
+    std::array<int32_t, kCarryPerDepth> step_drafts{};
+    if (step == 0) {
+      std::vector<float> draft0_lg;
+      assert(eng.forward_solospec_draft(0, cur, 1, nullptr, draft0_lg, nullptr, err));
+      assert(draft0_lg.size() == static_cast<size_t>(4 * V));
+      for (int32_t j = 0; j < kCarryPerDepth; ++j) {
+        step_drafts[static_cast<size_t>(j)] = argmax_row(draft0_lg.data() + static_cast<size_t>(1 + j) * V);
+      }
+    } else {
+      step_drafts = carried_drafts;
+      ++carry_hits;
+    }
+
+    // Build hints for `want_stop = step % 4` using slot 2 mirror so we exercise all depths 0..3.
+    const int32_t want_stop = step % kVerifyNodes;
+    std::array<int32_t, kCarryPerDepth> target_hints{};
+    if (want_stop > 0) {
+      eng.reset_slot(2);
+      int32_t h_cur = -1;
+      assert(eng.prefill_slot(2, prompt, h_cur, nullptr, err));
+      const size_t prefix_len = static_cast<size_t>(base_pos) - prompt.size();
+      if (prefix_len > 0u) {
+        assert(eng.prefill_slot(2, std::span<const int32_t>(seq_gen.data(), prefix_len), h_cur, nullptr, err));
+      }
+      h_cur = cur;
+      for (int32_t j = 0; j < kCarryPerDepth; ++j) {
+        int32_t nxt = -1;
+        const int32_t one[1] = {h_cur};
+        assert(eng.prefill_slot(2, one, nxt, nullptr, err));
+        target_hints[static_cast<size_t>(j)] = nxt;
+        h_cur = nxt;
+      }
+    }
+
+    solospec::VellumTreePlan plan{};
+    plan.base_pos = base_pos;
+    plan.n_nodes = kVerifyNodes;
+    plan.token_ids[0] = cur;
+    plan.parent_idx[0] = -1;
+    for (int32_t j = 0; j < kCarryPerDepth; ++j) {
+      plan.parent_idx[static_cast<size_t>(1 + j)] = j;
+      if (j < want_stop) {
+        plan.token_ids[static_cast<size_t>(1 + j)] = target_hints[static_cast<size_t>(j)];
+      } else if (j == want_stop) {
+        const int32_t cand = step_drafts[static_cast<size_t>(j)];
+        if (want_stop == 0) {
+          // Ensure mismatch against root prediction from slot 1 preview on step 0/4/8:
+          eng.reset_slot(2);
+          int32_t h_cur = -1;
+          assert(eng.prefill_slot(2, prompt, h_cur, nullptr, err));
+          const size_t prefix_len = static_cast<size_t>(base_pos) - prompt.size();
+          if (prefix_len > 0u) {
+            assert(eng.prefill_slot(2, std::span<const int32_t>(seq_gen.data(), prefix_len), h_cur, nullptr, err));
+          }
+          int32_t root_pred = -1;
+          const int32_t one[1] = {cur};
+          assert(eng.prefill_slot(2, one, root_pred, nullptr, err));
+          plan.token_ids[1] = (cand != root_pred) ? cand : ((cand + 1) % V);
+        } else {
+          plan.token_ids[static_cast<size_t>(1 + j)] =
+              (cand != target_hints[static_cast<size_t>(j)]) ? cand : ((cand + 1) % V);
+        }
+      } else {
+        plan.token_ids[static_cast<size_t>(1 + j)] = step_drafts[static_cast<size_t>(j)];
+      }
+    }
+    assert(plan.rebuild_metadata());
+    assert(plan.validate());
+
+    MuseGlimmerEngine::TreeVerifyCarrySpec cv{};
+    cv.n_nodes = kVerifyNodes * kCarryPerDepth;
+    cv.apply_lora = true;
+    for (int32_t u = 0; u < kVerifyNodes; ++u) {
+      const uint32_t group_bits = static_cast<uint32_t>(0x7u) << (kVerifyNodes + u * kCarryPerDepth);
+      const uint32_t mask = plan.ancestry_mask[static_cast<size_t>(u)] | group_bits;
+      for (int32_t j = 0; j < kCarryPerDepth; ++j) {
+        const int32_t c = u * kCarryPerDepth + j;
+        cv.token_ids[static_cast<size_t>(c)] = -1;
+        cv.logical_pos[static_cast<size_t>(c)] = plan.base_pos + plan.depth[static_cast<size_t>(u)] + 1 + j;
+        cv.ancestry_mask[static_cast<size_t>(c)] = mask;
+      }
+    }
+
+    std::vector<float> logits;
+    assert(eng.forward_tree_verify_with_carry(0, plan, cv, logits, err));
+    assert(logits.size() == static_cast<size_t>((kVerifyNodes + cv.n_nodes) * V));
+
+    // Check zero verify-row cross-contamination from carry rows & SoloSpec LoRA.
+    if (step == 0 || step == 1) {
+      auto cv_nolo = cv;
+      cv_nolo.apply_lora = false;
+      std::vector<float> logits_nolo, logits_plain;
+      assert(eng.forward_tree_verify_with_carry(0, plan, cv_nolo, logits_nolo, err));
+      assert(eng.forward_tree_verify(0, plan, logits_plain, err));
+      const size_t v_elems = static_cast<size_t>(kVerifyNodes) * static_cast<size_t>(V);
+      float md_nolo = 0.0f, md_plain = 0.0f;
+      for (size_t i = 0; i < v_elems; ++i) {
+        md_nolo = std::max(md_nolo, std::fabs(logits[i] - logits_nolo[i]));
+        md_plain = std::max(md_plain, std::fabs(logits[i] - logits_plain[i]));
+      }
+      assert(md_nolo == 0.0f);
+      assert(md_plain <= tol);
+      float md_carry_lora = 0.0f;
+      for (size_t i = v_elems; i < logits.size(); ++i) {
+        md_carry_lora = std::max(md_carry_lora, std::fabs(logits[i] - logits_nolo[i]));
+      }
+      assert(md_carry_lora > 1e-4f);
+    }
+
+    // Verify greedy chain against lockstep plain 1-token decode on slot 1.
+    int32_t last_node = 0;
+    std::array<int32_t, kVerifyNodes> acc_path{};
+    acc_path[0] = 0;
+    int32_t keep_cnt = 1;
+    for (int32_t u = 0; u < kVerifyNodes; ++u) {
+      const float* row_p = logits.data() + static_cast<size_t>(u) * V;
+      const int32_t pred = argmax_row(row_p);
+      int32_t seq_tok = -1;
+      std::vector<float> seq_lg;
+      const int32_t one[1] = {plan.token_ids[static_cast<size_t>(u)]};
+      assert(eng.prefill_slot(1, one, seq_tok, &seq_lg, err));
+      seq_gen.push_back(plan.token_ids[static_cast<size_t>(u)]);
+
+      float row_md = 0.0f, top1 = -1e30f, top2 = -1e30f;
+      for (int32_t v = 0; v < V; ++v) {
+        row_md = std::max(row_md, std::fabs(row_p[v] - seq_lg[static_cast<size_t>(v)]));
+        if (seq_lg[static_cast<size_t>(v)] > top1) { top2 = top1; top1 = seq_lg[static_cast<size_t>(v)]; }
+        else if (seq_lg[static_cast<size_t>(v)] > top2) { top2 = seq_lg[static_cast<size_t>(v)]; }
+      }
+      assert(row_md <= tol);
+      if (strict_exact || (top1 - top2) > 2.0f * row_md) {
+        assert(pred == seq_tok);
+      }
+      if (pred == seq_tok) ++exact_matches;
+      carry_gen.push_back(pred);
+      last_node = u;
+      if (u + 1 < kVerifyNodes && plan.token_ids[static_cast<size_t>(u + 1)] == pred) {
+        acc_path[static_cast<size_t>(keep_cnt++)] = u + 1;
+      } else {
+        break;
+      }
+    }
+    if (strict_exact) assert(last_node == want_stop);
+    hit_depth[static_cast<size_t>(last_node)] = true;
+    cur = carry_gen.back();
+
+    // Extract carried 3 MASK rows from `last_node`'s isolated carry group for the next step.
+    for (int32_t j = 0; j < kCarryPerDepth; ++j) {
+      const size_t row = static_cast<size_t>(kVerifyNodes + last_node * kCarryPerDepth + j);
+      carried_drafts[static_cast<size_t>(j)] = argmax_row(logits.data() + row * static_cast<size_t>(V));
+    }
+
+    assert(eng.compact_tree_kv(
+        0, plan, std::span<const int32_t>(acc_path.data(), static_cast<size_t>(keep_cnt)), err));
+    assert(eng.slot_pos(0) == base_pos + keep_cnt);
+    assert(eng.slot_pos(1) == base_pos + keep_cnt);
+  }
+
+  for (bool h : hit_depth) assert(h);
+  assert(carry_hits * 10 >= kSteps * 8);  // >= 80% (exact 9/10 = 90%)
+  assert(carry_gen.size() >= static_cast<size_t>(kSteps));
+  if (strict_exact) assert(static_cast<size_t>(exact_matches) == carry_gen.size());
+  std::printf("[%s] PASS: multi-depth MASK carry decode (steps=%d, exact=%d/%zu, carry_hits=%d/%d=%.0f%%)\n",
+              label, kSteps, exact_matches, carry_gen.size(), carry_hits, kSteps,
+              100.0 * carry_hits / kSteps);
+}
+
 void run_long_context_8k_test(const char* hsaco_env) {
   MuseGlimmerArchConfig arch{};
   arch.dim = 128;
@@ -1911,16 +2138,24 @@ void run_runtime_lora_test(
     }
     const auto base_m1 = host_fp32_merged_forward(arch, blob, {}, {dec_tok}, 16, &ref_k, &ref_v);
 
-    std::vector<float> lg_off_p16, lg_off_m1, lg_off_p20, lg_off_b4;
-    std::vector<float> lg_on_p16, lg_on_m1, lg_on_p20, lg_on_b4;
-    auto run_engine = [&](bool use_graphs, std::vector<float>& op16, std::vector<float>& om1,
-                          std::vector<float>& op20, std::vector<float>& ob4) {
+    TempDirGuard io_dir("muse_rtlora_io");
+    const auto p_off_p16 = io_dir.dir / "off_p16.bin";
+    const auto p_off_m1 = io_dir.dir / "off_m1.bin";
+    const auto p_off_p20 = io_dir.dir / "off_p20.bin";
+    const auto p_off_b4 = io_dir.dir / "off_b4.bin";
+    const auto p_on_p16 = io_dir.dir / "on_p16.bin";
+    const auto p_on_m1 = io_dir.dir / "on_m1.bin";
+    const auto p_on_p20 = io_dir.dir / "on_p20.bin";
+    const auto p_on_b4 = io_dir.dir / "on_b4.bin";
+    auto run_engine = [&](bool use_graphs, const std::filesystem::path& fp16, const std::filesystem::path& fm1,
+                          const std::filesystem::path& fp20, const std::filesystem::path& fb4) {
       MuseGlimmerEngine eng;
       std::string err;
       assert(init_engine_with_retry(eng, make_opts(MuseWeightMode::Bf16, use_graphs, specs), err));
       assert(eng.load_from_memory(blob, arch, err));
       assert(eng.has_runtime_lora() && eng.runtime_lora_infos().size() == specs.size());
       int32_t tok = -1;
+      std::vector<float> op16, om1, op20, ob4;
       assert(eng.prefill_slot(0, prompt16, tok, &op16, err));
       assert(eng.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &om1, err));
       assert(eng.prefill_slot(1, prompt20, tok, &op20, err));
@@ -1930,9 +2165,21 @@ void run_runtime_lora_test(
       const std::vector<int32_t> bs = {2, 3, 4, 5};
       std::vector<int32_t> out_t;
       assert(eng.decode_slots_batch(bs, b4_next, out_t, &ob4, err));
+      write_pod_vec(fp16, op16);
+      write_pod_vec(fm1, om1);
+      write_pod_vec(fp20, op20);
+      write_pod_vec(fb4, ob4);
     };
-    run_isolated([&]() { run_engine(false, lg_off_p16, lg_off_m1, lg_off_p20, lg_off_b4); });
-    run_isolated([&]() { run_engine(true, lg_on_p16, lg_on_m1, lg_on_p20, lg_on_b4); });
+    run_isolated([&]() { run_engine(false, p_off_p16, p_off_m1, p_off_p20, p_off_b4); });
+    run_isolated([&]() { run_engine(true, p_on_p16, p_on_m1, p_on_p20, p_on_b4); });
+    const auto lg_off_p16 = read_pod_vec<float>(p_off_p16);
+    const auto lg_off_m1 = read_pod_vec<float>(p_off_m1);
+    const auto lg_off_p20 = read_pod_vec<float>(p_off_p20);
+    const auto lg_off_b4 = read_pod_vec<float>(p_off_b4);
+    const auto lg_on_p16 = read_pod_vec<float>(p_on_p16);
+    const auto lg_on_m1 = read_pod_vec<float>(p_on_m1);
+    const auto lg_on_p20 = read_pod_vec<float>(p_on_p20);
+    const auto lg_on_b4 = read_pod_vec<float>(p_on_b4);
 
     const float md_p16 = max_abs_diff(lg_on_p16, ref_p16);
     const float md_m1 = max_abs_diff(lg_on_m1, ref_m1);
@@ -1967,43 +2214,70 @@ void run_runtime_lora_test(
                      all_sites);
 
   // 4. MXFP4 M=1 fused-MLP bypass + graph parity + SoloSpec stacking check
-  run_isolated([&]() {
-    MuseGlimmerEngine eng_base, eng_gu, eng_gu_2x;
-    std::string err;
-    assert(init_engine_with_retry(eng_base, make_opts(MuseWeightMode::Mxfp4, true), err));
-    assert(eng_base.load_from_memory(blob, arch, err));
-    assert(init_engine_with_retry(eng_gu, make_opts(MuseWeightMode::Mxfp4, true,
-                                  {{dir_all_peft.dir.string(), 1.0f}}), err));
-    assert(eng_gu.load_from_memory(blob, arch, err));
-    assert(init_engine_with_retry(eng_gu_2x, make_opts(MuseWeightMode::Mxfp4, false,
-                                  {{dir_all_peft.dir.string(), 2.0f}}), err));
-    assert(eng_gu_2x.load_from_memory(blob, arch, err));
+  {
+    TempDirGuard dir_ss("muse_rtlora_ss");
+    build_solospec_peft_dir(dir_ss.dir, arch, {0, 1, 2, 3}, 0.08f);
+    const auto p_lb = dir_ss.dir / "lb.bin";
+    const auto p_lg1 = dir_ss.dir / "lg1.bin";
+    const auto p_lg2 = dir_ss.dir / "lg2.bin";
+    const auto p_dss = dir_ss.dir / "dss.bin";
+    const auto p_dboth = dir_ss.dir / "dboth.bin";
 
-    std::vector<float> lb, lg1, lg2;
-    int32_t tok = -1;
-    assert(eng_base.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
-    assert(eng_base.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lb, err));
-    assert(eng_gu.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
-    assert(eng_gu.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lg1, err));
-    assert(eng_gu_2x.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
-    assert(eng_gu_2x.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lg2, err));
+    run_isolated([&]() {
+      MuseGlimmerEngine eng_base;
+      std::string err;
+      assert(init_engine_with_retry(eng_base, make_opts(MuseWeightMode::Mxfp4, true), err));
+      assert(eng_base.load_from_memory(blob, arch, err));
+      std::vector<float> lb, draft_ss_only;
+      int32_t tok = -1;
+      assert(eng_base.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
+      assert(eng_base.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lb, err));
+      assert(eng_base.load_solospec_adapter(dir_ss.dir, err));
+      assert(eng_base.forward_solospec_draft(0, dec_tok, 0, nullptr, draft_ss_only, nullptr, err));
+      write_pod_vec(p_lb, lb);
+      write_pod_vec(p_dss, draft_ss_only);
+    });
+    run_isolated([&]() {
+      MuseGlimmerEngine eng_gu;
+      std::string err;
+      assert(init_engine_with_retry(eng_gu, make_opts(MuseWeightMode::Mxfp4, true,
+                                    {{dir_all_peft.dir.string(), 1.0f}}), err));
+      assert(eng_gu.load_from_memory(blob, arch, err));
+      std::vector<float> lg1, draft_both;
+      int32_t tok = -1;
+      assert(eng_gu.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
+      assert(eng_gu.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lg1, err));
+      assert(eng_gu.load_solospec_adapter(dir_ss.dir, err));
+      assert(eng_gu.forward_solospec_draft(0, dec_tok, 0, nullptr, draft_both, nullptr, err));
+      write_pod_vec(p_lg1, lg1);
+      write_pod_vec(p_dboth, draft_both);
+    });
+    run_isolated([&]() {
+      MuseGlimmerEngine eng_gu_2x;
+      std::string err;
+      assert(init_engine_with_retry(eng_gu_2x, make_opts(MuseWeightMode::Mxfp4, false,
+                                    {{dir_all_peft.dir.string(), 2.0f}}), err));
+      assert(eng_gu_2x.load_from_memory(blob, arch, err));
+      std::vector<float> lg2;
+      int32_t tok = -1;
+      assert(eng_gu_2x.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
+      assert(eng_gu_2x.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lg2, err));
+      write_pod_vec(p_lg2, lg2);
+    });
+
+    const auto lb = read_pod_vec<float>(p_lb);
+    const auto lg1 = read_pod_vec<float>(p_lg1);
+    const auto lg2 = read_pod_vec<float>(p_lg2);
+    const auto draft_ss_only = read_pod_vec<float>(p_dss);
+    const auto draft_both = read_pod_vec<float>(p_dboth);
     const float d1 = max_abs_diff(lg1, lb);
     const float d2 = max_abs_diff(lg2, lb);
     assert(d1 > 1e-3f && d2 > d1 * 1.1f);
-
-    // Check SoloSpec + Runtime LoRA independent stacking on draft pass.
-    TempDirGuard dir_ss("muse_rtlora_ss");
-    build_solospec_peft_dir(dir_ss.dir, arch, {0, 1, 2, 3}, 0.08f);
-    assert(eng_gu.load_solospec_adapter(dir_ss.dir, err));
-    std::vector<float> draft_both, draft_ss_only;
-    assert(eng_gu.forward_solospec_draft(0, dec_tok, 0, nullptr, draft_both, nullptr, err));
-    assert(eng_base.load_solospec_adapter(dir_ss.dir, err));
-    assert(eng_base.forward_solospec_draft(0, dec_tok, 0, nullptr, draft_ss_only, nullptr, err));
     const float d_stack = max_abs_diff(draft_both, draft_ss_only);
     assert(d_stack > 1e-3f);
     std::printf("[rtlora-mxfp4-stack] PASS: M=1 bypass d1=%.2e d2=%.2e solospec_stack_diff=%.2e\n",
                 d1, d2, d_stack);
-  });
+  }
 }
 
 }  // namespace
@@ -2035,18 +2309,21 @@ int main() {
   const bool run_tq4 = (!mode_env || std::strcmp(mode_env, "tq4") == 0 || std::strcmp(mode_env, "all") == 0);
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });
+    run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-MultiCarry-BF16"); });
     run_runtime_lora_test(arch, blob, hsaco_env);
   }
   if (run_mxfp4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "MXFP4-FP16KV"); });
     run_graph_and_fa2_parity_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "MXFP4-FP16KV");
     run_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-FP16KV");
+    run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-MultiCarry-FP16KV"); });
     run_keep_bf16_o_proj_and_pack_test(arch, blob, hsaco_env);
   }
   if (run_tq4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV"); });
     run_graph_and_fa2_parity_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV");
     run_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-TQ4KV");
+    run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-MultiCarry-TQ4KV"); });
     run_kv_pool_and_b32_test(arch, blob, hsaco_env);
     run_isolated([&]() { run_long_context_8k_test(hsaco_env); });
   }

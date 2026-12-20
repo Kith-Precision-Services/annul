@@ -63,6 +63,7 @@ struct CliOptions {
   int32_t solospec_max_batch{32};
   bool solospec_tree{true};
   int32_t solospec_carry{-1};  // -1 = auto (on for full 52L adapter), 0 = off, 1 = on
+  int32_t solospec_carry_budget{0};  // 0 = auto (16 when V_nodes <= 4, else 32)
   bool ink_tree_mass{false};
   bool ink_prompt_reuse{false};
   bool solospec_adaptive_b4{false};
@@ -118,6 +119,7 @@ void print_usage(const char* argv0) {
       << "  --solospec-tree        Use best-first tree verify (default: on)\n"
       << "  --solospec-carry       Enable carried draft rows inside tree verify (default: auto 52L)\n"
       << "  --no-solospec-carry    Disable carried draft rows inside tree verify\n"
+      << "  --solospec-carry-budget <N> Max verify+carry graph rows 0..32 (default: 0 = auto 16/32)\n"
       << "  --ink-tree-mass        Preserve Inkwell shortlist mass in sampled trees\n"
       << "  --ink-prompt-reuse     Verify matched Inkwell prompt spans before neural drafting\n"
       << "  --no-ink-prompt-reuse  Disable Inkwell prompt span reuse\n"
@@ -249,6 +251,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--solospec-tree") opts.solospec_tree = true;
     else if (arg == "--solospec-carry") opts.solospec_carry = 1;
     else if (arg == "--no-solospec-carry") opts.solospec_carry = 0;
+    else if (arg == "--solospec-carry-budget") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > kps::keel::MuseGlimmerEngine::kMaxGraphTokens) {
+        err = "invalid --solospec-carry-budget (expected 0.." +
+              std::to_string(kps::keel::MuseGlimmerEngine::kMaxGraphTokens) + ")";
+        return false;
+      }
+      opts.solospec_carry_budget = static_cast<int32_t>(n);
+    }
     else if (arg == "--ink-tree-mass") opts.ink_tree_mass = true;
     else if (arg == "--ink-prompt-reuse") opts.ink_prompt_reuse = true;
     else if (arg == "--no-ink-prompt-reuse") opts.ink_prompt_reuse = false;
@@ -1710,53 +1721,108 @@ struct SoloSpecVerifyCarryState {
   return dl.empty() || static_cast<int32_t>(dl.size()) == engine.arch().n_layers;
 }
 
+[[nodiscard]] int32_t effective_solospec_verify_nodes_from_cfg(
+    const CliOptions& opts,
+    bool carry_active,
+    int32_t ss_verify_nodes) noexcept {
+  if (opts.solospec_verify > 0) return opts.solospec_verify;
+  if (carry_active) {
+    return std::min<int32_t>(4, ss_verify_nodes > 0 ? ss_verify_nodes : 4);
+  }
+  return (ss_verify_nodes > 0) ? ss_verify_nodes : 12;
+}
+
+[[nodiscard]] int32_t effective_solospec_verify_nodes(
+    const CliOptions& opts,
+    const kps::keel::MuseGlimmerEngine& engine) noexcept {
+  const int32_t ss_vn = engine.has_solospec() ? engine.solospec_config().verify_nodes : 0;
+  return effective_solospec_verify_nodes_from_cfg(opts, solospec_carry_active(opts, engine), ss_vn);
+}
+
+struct SoloSpecCarryGroupMap {
+  static constexpr size_t kCap = kps::keel::solospec::kMaxTreeNodes;
+  int32_t n_groups{0};
+  std::array<int32_t, kCap> stop_nodes{};
+  std::array<int32_t, kCap> offsets{};
+  std::array<int32_t, kCap> counts{};
+
+  void clear() noexcept { n_groups = 0; }
+
+  [[nodiscard]] int32_t find_group(int32_t last_node) const noexcept {
+    for (int32_t g = 0; g < n_groups; ++g) {
+      if (stop_nodes[static_cast<size_t>(g)] == last_node) return g;
+    }
+    return -1;
+  }
+};
+
 [[nodiscard]] int32_t build_solospec_verify_carry(
     const kps::keel::solospec::VellumTreePlan& plan,
     int32_t cfg_block,
+    int32_t carry_budget,
     int32_t max_batch,
     int32_t max_ctx,
     const kps::keel::solospec::SoloSpecConfig& ss_cfg,
-    kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec& out_carry) noexcept {
+    kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec& out_carry,
+    SoloSpecCarryGroupMap& out_groups) noexcept {
   out_carry.n_nodes = 0;
   out_carry.apply_lora = false;
-  if (plan.n_nodes < 2 || cfg_block < 2) return -1;
-
-  int32_t carry_leaf = -1;
-  int32_t best_depth = -1;
-  for (int32_t u = 1; u < plan.n_nodes; ++u) {
-    const int32_t d = plan.depth[static_cast<size_t>(u)];
-    if (d > best_depth) {
-      best_depth = d;
-      carry_leaf = u;
-    }
-  }
-  if (carry_leaf <= 0 || best_depth <= 0) return -1;
-
+  out_groups.clear();
   const int32_t V_nodes = plan.n_nodes;
-  const int32_t rem_ctx = max_ctx - (plan.base_pos + V_nodes);
-  const int32_t max_c = std::min<int32_t>({
-      cfg_block,
-      16 - V_nodes,
-      kps::keel::MuseGlimmerEngine::kMaxGraphTokens - V_nodes,
-      max_batch - V_nodes,
-      rem_ctx});
-  if (max_c < 2) return -1;
+  if (V_nodes < 2 || V_nodes > kps::keel::solospec::kMaxTreeNodes || cfg_block < 2) return 0;
 
-  uint32_t carry_bits = 0u;
-  for (int32_t j = 0; j < max_c; ++j) {
-    carry_bits |= (1u << static_cast<uint32_t>(V_nodes + j));
+  const int32_t eff_budget = (carry_budget > 0) ? carry_budget : ((V_nodes <= 4) ? 16 : 32);
+  const int32_t max_M = std::min<int32_t>({
+      eff_budget,
+      kps::keel::MuseGlimmerEngine::kMaxGraphTokens,
+      max_batch,
+      max_ctx - plan.base_pos});
+  const int32_t avail = max_M - V_nodes;
+  if (avail < 2) return 0;
+
+  std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> order{};
+  for (int32_t u = 0; u < V_nodes; ++u) order[static_cast<size_t>(u)] = u;
+  std::sort(order.begin(), order.begin() + V_nodes, [&](int32_t a, int32_t b) {
+    const int32_t da = plan.depth[static_cast<size_t>(a)];
+    const int32_t db = plan.depth[static_cast<size_t>(b)];
+    return (da != db) ? (da < db) : (a < b);
+  });
+
+  const int32_t max_groups = std::min<int32_t>(V_nodes, avail / 2);
+  if (max_groups <= 0) return 0;
+  const int32_t c_per_group = std::min<int32_t>({cfg_block - 1, avail / max_groups, 8});
+  if (c_per_group < 2) return 0;
+
+  int32_t total_carry = 0;
+  for (int32_t idx = 0; idx < max_groups && out_groups.n_groups < max_groups; ++idx) {
+    const int32_t u = order[static_cast<size_t>(idx)];
+    const int32_t d_u = plan.depth[static_cast<size_t>(u)];
+    if (d_u < 0 || plan.base_pos + d_u + c_per_group >= max_ctx) continue;
+    if (total_carry + c_per_group > avail) break;
+
+    const int32_t g = out_groups.n_groups++;
+    out_groups.stop_nodes[static_cast<size_t>(g)] = u;
+    out_groups.offsets[static_cast<size_t>(g)] = total_carry;
+    out_groups.counts[static_cast<size_t>(g)] = c_per_group;
+
+    uint32_t group_bits = 0u;
+    for (int32_t j = 0; j < c_per_group; ++j) {
+      group_bits |= (1u << static_cast<uint32_t>(V_nodes + total_carry + j));
+    }
+    const uint32_t anc_u = plan.ancestry_mask[static_cast<size_t>(u)];
+    for (int32_t j = 0; j < c_per_group; ++j) {
+      const size_t dst = static_cast<size_t>(total_carry + j);
+      out_carry.token_ids[dst] = ss_cfg.mask_token_id;
+      out_carry.logical_pos[dst] = plan.base_pos + d_u + 1 + j;
+      out_carry.ancestry_mask[dst] = anc_u | group_bits;
+      out_carry.soft_slots[dst].count = 0;
+    }
+    total_carry += c_per_group;
   }
-  const uint32_t leaf_mask = plan.ancestry_mask[static_cast<size_t>(carry_leaf)];
-  out_carry.n_nodes = max_c;
-  out_carry.apply_lora = true;
-  for (int32_t j = 0; j < max_c; ++j) {
-    const auto js = static_cast<size_t>(j);
-    out_carry.token_ids[js] = ss_cfg.mask_token_id;
-    out_carry.logical_pos[js] = plan.base_pos + best_depth + 1 + j;
-    out_carry.ancestry_mask[js] = leaf_mask | carry_bits;
-    out_carry.soft_slots[js].count = 0;
-  }
-  return carry_leaf;
+
+  out_carry.n_nodes = total_carry;
+  out_carry.apply_lora = (total_carry > 0);
+  return total_carry;
 }
 
 [[nodiscard]] bool prepare_solospec_step_plan(
@@ -1839,20 +1905,22 @@ struct SoloSpecVerifyCarryState {
     const kps::keel::solospec::VellumTreePlan& plan,
     bool want_carry,
     int32_t cfg_block,
+    int32_t carry_budget,
     int32_t max_batch,
     int32_t max_ctx,
     const kps::keel::solospec::SoloSpecConfig& ss_cfg,
     bool allow_evict,
     kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec& scratch_carry,
+    SoloSpecCarryGroupMap& out_groups,
     std::vector<float>& out_logits,
-    int32_t& out_carry_leaf,
     double& out_verify_ms,
     std::string& err) {
-  out_carry_leaf = -1;
+  out_groups.clear();
   scratch_carry.n_nodes = 0;
+  scratch_carry.apply_lora = false;
   if (want_carry) {
-    out_carry_leaf = build_solospec_verify_carry(
-        plan, cfg_block, max_batch, max_ctx, ss_cfg, scratch_carry);
+    (void)build_solospec_verify_carry(
+        plan, cfg_block, carry_budget, max_batch, max_ctx, ss_cfg, scratch_carry, out_groups);
   }
   out_logits.clear();
   const auto tv0 = std::chrono::steady_clock::now();
@@ -1882,26 +1950,29 @@ struct SoloSpecVerifyCarryState {
 bool update_solospec_verify_carry_after_walk(
     const kps::keel::solospec::VellumTreePlan& plan,
     int32_t last_node,
-    int32_t carry_leaf,
-    int32_t carry_n_nodes,
+    const SoloSpecCarryGroupMap& carry_groups,
     const std::vector<float>& verify_logits,
     int32_t vocab_size,
     bool stopping,
     const kps::keel::solospec::SoloSpecConfig& ss_cfg,
     kps::keel::solospec::SoloSpecCarryState& carry_state,
     SoloSpecVerifyCarryState& verify_carry) {
-  const size_t V = static_cast<size_t>(vocab_size);
-  const size_t offset = static_cast<size_t>(plan.n_nodes) * V;
-  const size_t count = static_cast<size_t>(std::max(0, carry_n_nodes)) * V;
-  if (!stopping && carry_leaf > 0 && carry_n_nodes >= 2 && last_node == carry_leaf &&
-      verify_logits.size() >= offset + count) {
-    verify_carry.draft_logits.assign(
-        verify_logits.begin() + static_cast<std::ptrdiff_t>(offset),
-        verify_logits.begin() + static_cast<std::ptrdiff_t>(offset + count));
-    verify_carry.n_depths = carry_n_nodes;
-    verify_carry.valid = true;
-    carry_state.clear();
-    return true;
+  const int32_t grp = stopping ? -1 : carry_groups.find_group(last_node);
+  if (grp >= 0) {
+    const int32_t g_off = carry_groups.offsets[static_cast<size_t>(grp)];
+    const int32_t g_cnt = carry_groups.counts[static_cast<size_t>(grp)];
+    const size_t V = static_cast<size_t>(vocab_size);
+    const size_t offset = static_cast<size_t>(plan.n_nodes + g_off) * V;
+    const size_t count = static_cast<size_t>(g_cnt) * V;
+    if (g_cnt >= 2 && verify_logits.size() >= offset + count) {
+      verify_carry.draft_logits.assign(
+          verify_logits.begin() + static_cast<std::ptrdiff_t>(offset),
+          verify_logits.begin() + static_cast<std::ptrdiff_t>(offset + count));
+      verify_carry.n_depths = g_cnt;
+      verify_carry.valid = true;
+      carry_state.clear();
+      return true;
+    }
   }
   verify_carry.clear();
   if (!stopping && ss_cfg.carry_top_k > 0) {
@@ -3244,9 +3315,7 @@ class MuseScheduler {
           const int32_t cfg_block = (opts_.solospec_block > 0)
               ? std::min(opts_.solospec_block, ss_cfg.block_size)
               : ss_cfg.block_size;
-          const int32_t cfg_verify = (opts_.solospec_verify > 0)
-              ? opts_.solospec_verify
-              : (ss_cfg.verify_nodes > 0 ? ss_cfg.verify_nodes : 12);
+          const int32_t cfg_verify = effective_solospec_verify_nodes(opts_, engine_);
           const int32_t eff_verify = std::min<int32_t>(
               {cfg_verify, kps::keel::solospec::kMaxTreeNodes, opts_.max_batch, rem_ctx});
           const bool need_b4 = opts_.solospec_adaptive_b4;
@@ -3325,11 +3394,11 @@ class MuseScheduler {
                   solospec_carry_active(opts_, engine_) &&
                   (!need_b4 || job.b4_costs.permit()) &&
                   (rem_gen - plan.n_nodes >= 2);
-              int32_t carry_leaf = -1;
               double v_ms = 0.0;
               const bool vok = forward_solospec_verify_with_carry_or_evict(
-                  engine_, sid, plan, want_carry_rows, cfg_block, opts_.max_batch, opts_.ctx,
-                  ss_cfg, /*allow_evict=*/true, verify_carry_spec_, all_logits, carry_leaf, v_ms, gerr);
+                  engine_, sid, plan, want_carry_rows, cfg_block, opts_.solospec_carry_budget,
+                  opts_.max_batch, opts_.ctx, ss_cfg, /*allow_evict=*/true,
+                  verify_carry_spec_, verify_carry_groups_, all_logits, v_ms, gerr);
               if (!vok) {
                 fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
               } else {
@@ -3348,7 +3417,7 @@ class MuseScheduler {
                     },
                     accepted_path, keep_count, n_accepted, last_node);
                 (void)update_solospec_verify_carry_after_walk(
-                    plan, last_node, carry_leaf, verify_carry_spec_.n_nodes,
+                    plan, last_node, verify_carry_groups_,
                     all_logits, V, finished, ss_cfg, job.carry_state, job.verify_carry);
                 const int32_t n_proposed = plan.n_nodes - 1;
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
@@ -3549,6 +3618,7 @@ class MuseScheduler {
   std::atomic<uint64_t> total_inkwell_hits_{0};
   std::atomic<uint64_t> total_solospec_carry_hits_{0};
   kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec verify_carry_spec_{};
+  SoloSpecCarryGroupMap verify_carry_groups_{};
   int32_t hard_cap_{1};
   int32_t dynamic_max_decode_{1};
   int32_t gov_cur_b_{0};
@@ -3834,9 +3904,7 @@ int run_benchmark(
     const int32_t cfg_block = (opts.solospec_block > 0)
         ? std::min(opts.solospec_block, ss_cfg.block_size)
         : ss_cfg.block_size;
-    const int32_t cfg_verify = (opts.solospec_verify > 0)
-        ? opts.solospec_verify
-        : (ss_cfg.verify_nodes > 0 ? ss_cfg.verify_nodes : 12);
+    const int32_t cfg_verify = effective_solospec_verify_nodes(opts, engine);
 
     for (const auto& arm : arms) {
       if (opts.ctx < static_cast<int32_t>(ss_seed.size()) + 96) continue;
@@ -3859,6 +3927,7 @@ int run_benchmark(
       kps::keel::solospec::SoloSpecCarryState carry{};
       SoloSpecVerifyCarryState verify_carry{};
       kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec carry_spec{};
+      SoloSpecCarryGroupMap carry_groups{};
       std::vector<float> draft_logits, draft_hidden, verify_logits;
       const int32_t target_toks = 64;
       int32_t steps = 0, proposed_total = 0, accepted_total = 0, carry_hits = 0;
@@ -3946,13 +4015,13 @@ int run_benchmark(
         if (used_carried) ++carry_hits;
         draft_ms_sum += step_d_ms;
 
-        int32_t carry_leaf = -1;
         double step_v_ms = 0.0;
         const bool want_carry_rows =
             use_carry_rows && (target_toks - static_cast<int32_t>(gen_toks.size()) - plan.n_nodes >= 2);
         if (!forward_solospec_verify_with_carry_or_evict(
-                engine, 0, plan, want_carry_rows, cfg_block, opts.max_batch, opts.ctx,
-                ss_cfg, /*allow_evict=*/false, carry_spec, verify_logits, carry_leaf, step_v_ms, err)) {
+                engine, 0, plan, want_carry_rows, cfg_block, opts.solospec_carry_budget,
+                opts.max_batch, opts.ctx, ss_cfg, /*allow_evict=*/false,
+                carry_spec, carry_groups, verify_logits, step_v_ms, err)) {
           std::cerr << arm.name << " tree verify failed: " << err << "\n";
           return 1;
         }
@@ -3979,7 +4048,7 @@ int run_benchmark(
             },
             acc_path, keep_cnt, n_acc, last_nd);
         (void)update_solospec_verify_carry_after_walk(
-            plan, last_nd, carry_leaf, carry_spec.n_nodes,
+            plan, last_nd, carry_groups,
             verify_logits, V, stop_hit, ss_cfg, carry, verify_carry);
         if (!engine.compact_tree_kv(
                 0, plan,
@@ -4313,7 +4382,121 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap)\n";
+  // Verify multi-depth MASK-anchored carry packing, bitmask isolation, group selection, and CLI budget.
+  {
+    CliOptions cli_b{};
+    std::string berr;
+    const char* argv_b[] = {"annul_muse_serve", "--self-test", "--solospec-carry-budget", "25"};
+    if (!parse_cli(4, const_cast<char**>(argv_b), cli_b, berr) || cli_b.solospec_carry_budget != 25) {
+      std::cerr << "[annul_muse] self-test failed: --solospec-carry-budget parse\n";
+      return 1;
+    }
+    if (effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 12) != 4 ||
+        effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 3) != 3 ||
+        effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/false, 12) != 12) {
+      std::cerr << "[annul_muse] self-test failed: effective_solospec_verify_nodes_from_cfg default\n";
+      return 1;
+    }
+    cli_b.solospec_verify = 6;
+    if (effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 12) != 6) {
+      std::cerr << "[annul_muse] self-test failed: explicit --solospec-verify override\n";
+      return 1;
+    }
+
+    kps::keel::solospec::VellumTreePlan plan{};
+    plan.base_pos = 100;
+    plan.n_nodes = 4;
+    plan.parent_idx[0] = -1;
+    plan.token_ids[0] = 10;
+    for (int32_t u = 1; u < 4; ++u) {
+      plan.parent_idx[static_cast<size_t>(u)] = u - 1;
+      plan.token_ids[static_cast<size_t>(u)] = 10 + u;
+    }
+    if (!plan.rebuild_metadata() || !plan.validate()) {
+      std::cerr << "[annul_muse] self-test failed: carry test plan invalid\n";
+      return 1;
+    }
+    kps::keel::solospec::SoloSpecConfig ss_cfg{};
+    ss_cfg.block_size = 8;
+    ss_cfg.verify_nodes = 12;
+    ss_cfg.mask_token_id = 199999;
+
+    kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec carry_spec{};
+    SoloSpecCarryGroupMap groups{};
+    const int32_t n_carry = build_solospec_verify_carry(
+        plan, /*cfg_block=*/8, /*carry_budget=*/0, /*max_batch=*/512, /*max_ctx=*/131072,
+        ss_cfg, carry_spec, groups);
+    if (n_carry != 12 || carry_spec.n_nodes != 12 || !carry_spec.apply_lora || groups.n_groups != 4) {
+      std::cerr << "[annul_muse] self-test failed: expected 4x3=12 carry rows for V=4,M=16\n";
+      return 1;
+    }
+
+    const int32_t M_tot = plan.n_nodes + carry_spec.n_nodes;
+    uint32_t seen_group_bits[4]{};
+    for (int32_t g = 0; g < 4; ++g) {
+      const int32_t u = groups.stop_nodes[static_cast<size_t>(g)];
+      const int32_t off = groups.offsets[static_cast<size_t>(g)];
+      const int32_t cnt = groups.counts[static_cast<size_t>(g)];
+      if (u != g || off != g * 3 || cnt != 3) {
+        std::cerr << "[annul_muse] self-test failed: unexpected group layout at g=" << g << "\n";
+        return 1;
+      }
+      uint32_t gbits = 0u;
+      for (int32_t j = 0; j < cnt; ++j) gbits |= (1u << static_cast<uint32_t>(plan.n_nodes + off + j));
+      seen_group_bits[g] = gbits;
+      for (int32_t j = 0; j < cnt; ++j) {
+        const size_t dst = static_cast<size_t>(off + j);
+        if (carry_spec.token_ids[dst] != ss_cfg.mask_token_id ||
+            carry_spec.logical_pos[dst] != plan.base_pos + plan.depth[static_cast<size_t>(u)] + 1 + j ||
+            carry_spec.ancestry_mask[dst] != (plan.ancestry_mask[static_cast<size_t>(u)] | gbits) ||
+            (carry_spec.ancestry_mask[dst] >> static_cast<uint32_t>(M_tot)) != 0u) {
+          std::cerr << "[annul_muse] self-test failed: carry row metadata mismatch g=" << g << " j=" << j << "\n";
+          return 1;
+        }
+      }
+    }
+    for (int32_t g1 = 0; g1 < 4; ++g1) {
+      for (int32_t g2 = g1 + 1; g2 < 4; ++g2) {
+        const uint32_t m1 = carry_spec.ancestry_mask[static_cast<size_t>(groups.offsets[g1])];
+        if ((m1 & seen_group_bits[g2]) != 0u) {
+          std::cerr << "[annul_muse] self-test failed: cross-group bitmask leak\n";
+          return 1;
+        }
+      }
+    }
+
+    constexpr int32_t test_V = 8;
+    std::vector<float> verify_logits(static_cast<size_t>(M_tot * test_V), 0.0f);
+    for (int32_t row = 0; row < M_tot; ++row) {
+      for (int32_t c = 0; c < test_V; ++c) {
+        verify_logits[static_cast<size_t>(row * test_V + c)] = static_cast<float>(row * 100 + c);
+      }
+    }
+    kps::keel::solospec::SoloSpecCarryState dummy_carry{};
+    SoloSpecVerifyCarryState verify_carry{};
+    for (int32_t ln = 0; ln < 4; ++ln) {
+      const bool hit = update_solospec_verify_carry_after_walk(
+          plan, ln, groups, verify_logits, test_V, /*stopping=*/false, ss_cfg, dummy_carry, verify_carry);
+      const float expected_s0 = static_cast<float>((plan.n_nodes + ln * 3) * 100);
+      if (!hit || !verify_carry.valid || verify_carry.n_depths != 3 ||
+          verify_carry.draft_logits.size() != static_cast<size_t>(3 * test_V) ||
+          std::fabs(verify_carry.draft_logits[0] - expected_s0) > 1e-6f) {
+        std::cerr << "[annul_muse] self-test failed: carry group select failed for last_node=" << ln << "\n";
+        return 1;
+      }
+    }
+    if (update_solospec_verify_carry_after_walk(
+            plan, 1, groups, verify_logits, test_V, /*stopping=*/true, ss_cfg, dummy_carry, verify_carry) ||
+        verify_carry.valid ||
+        update_solospec_verify_carry_after_walk(
+            plan, 99, groups, verify_logits, test_V, /*stopping=*/false, ss_cfg, dummy_carry, verify_carry) ||
+        verify_carry.valid) {
+      std::cerr << "[annul_muse] self-test failed: carry did not clear on stopping/missing node\n";
+      return 1;
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry)\n";
   return 0;
 }
 
@@ -4510,6 +4693,7 @@ int main(int argc, char** argv) {
       kps::keel::solospec::SoloSpecCarryState carry{};
       SoloSpecVerifyCarryState verify_carry{};
       kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec carry_spec{};
+      SoloSpecCarryGroupMap carry_groups{};
       std::vector<float> draft_logits, draft_hidden, verify_logits;
       const int32_t V = engine.arch().vocab_size;
       const auto& ss_cfg = engine.solospec_config();
@@ -4517,7 +4701,7 @@ int main(int argc, char** argv) {
           ? ((opts.solospec_block > 0) ? std::min(opts.solospec_block, ss_cfg.block_size) : ss_cfg.block_size)
           : 0;
       const int32_t cfg_verify = engine.has_solospec()
-          ? ((opts.solospec_verify > 0) ? opts.solospec_verify : (ss_cfg.verify_nodes > 0 ? ss_cfg.verify_nodes : 12))
+          ? effective_solospec_verify_nodes(opts, engine)
           : 0;
       const bool use_carry_rows = solospec_carry_active(opts, engine);
 
@@ -4526,14 +4710,14 @@ int main(int argc, char** argv) {
                                       bool is_inkwell_step,
                                       bool& out_stop) -> bool {
         out_stop = false;
-        int32_t carry_leaf = -1;
         double v_ms = 0.0;
         const bool want_carry_rows =
             !is_inkwell_step && use_carry_rows &&
             (opts.max_tokens - static_cast<int32_t>(gen_ids.size()) - plan.n_nodes >= 2);
         if (!forward_solospec_verify_with_carry_or_evict(
-                engine, 0, plan, want_carry_rows, cfg_block, opts.max_batch, opts.ctx,
-                ss_cfg, /*allow_evict=*/false, carry_spec, verify_logits, carry_leaf, v_ms, err)) {
+                engine, 0, plan, want_carry_rows, cfg_block, opts.solospec_carry_budget,
+                opts.max_batch, opts.ctx, ss_cfg, /*allow_evict=*/false,
+                carry_spec, carry_groups, verify_logits, v_ms, err)) {
           std::cerr << "[annul_muse] " << (is_inkwell_step ? "inkwell" : "solospec")
                     << " verify failed: " << err << "\n";
           return false;
@@ -4583,7 +4767,7 @@ int main(int argc, char** argv) {
           p_index.settle(n_acc, proposed_count, static_cast<int32_t>(gen_ids.size()), max_w);
         } else {
           (void)update_solospec_verify_carry_after_walk(
-              plan, last_nd, carry_leaf, carry_spec.n_nodes,
+              plan, last_nd, carry_groups,
               verify_logits, V, stopping, ss_cfg, carry, verify_carry);
         }
         if (!engine.compact_tree_kv(
