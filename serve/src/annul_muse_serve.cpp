@@ -1469,86 +1469,98 @@ int32_t solospec_adapter_rank(const kps::keel::MuseGlimmerEngine& engine) noexce
   return 0;
 }
 
-std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
-    const float* draft_logits,
+template <typename RowLenFn, typename ValAtFn, typename IdAtFn>
+std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates_indexed(
     int32_t n_depths,
-    int32_t vocab_size,
+    RowLenFn&& row_len,
+    ValAtFn&& val_at,
+    IdAtFn&& id_at,
     int32_t top_k,
     const SamplingConfig* sampling = nullptr) {
   std::vector<kps::keel::solospec::DraftDepthCandidates> out(static_cast<size_t>(std::max(0, n_depths)));
-  if (!draft_logits || n_depths <= 0 || vocab_size <= 0 || top_k <= 0) return out;
+  if (n_depths <= 0 || top_k <= 0) return out;
 
   auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) noexcept {
     return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
   };
   const bool apply_sampling = (sampling != nullptr && sampling->temperature > 1e-6);
   const double inv_t = apply_sampling ? (1.0 / sampling->temperature) : 1.0;
-  const int32_t gather_k = apply_sampling
-      ? ((sampling->top_k > 0 && sampling->top_k < vocab_size) ? std::max(top_k, sampling->top_k) : vocab_size)
-      : top_k;
-  const size_t K = static_cast<size_t>(std::min(gather_k, vocab_size));
 
   std::vector<std::pair<float, int32_t>> heap;
   std::vector<std::pair<float, int32_t>> probs;
-  heap.reserve(std::min<size_t>(K, 256u));
 
-  auto emit_filtered = [&](const float* row, float max_l, kps::keel::solospec::DraftDepthCandidates& dc) {
+  auto emit_filtered = [&](const std::vector<std::pair<float, int32_t>>& sorted_logits,
+                           float max_l,
+                           kps::keel::solospec::DraftDepthCandidates& dc) {
+    if (sorted_logits.empty()) return;
+    probs.clear();
+    probs.reserve(sorted_logits.size());
+    for (const auto& entry : sorted_logits) {
+      const double z = (static_cast<double>(entry.first) - static_cast<double>(max_l)) * inv_t;
+      if (z > -20.0) {
+        probs.emplace_back(static_cast<float>(std::exp(z)), entry.second);
+      }
+    }
     if (probs.empty()) return;
     const size_t keep = nucleus_keep_count(probs, *sampling);
     double sum_exp = 0.0;
     for (size_t i = 0; i < keep; ++i) {
-      sum_exp += std::exp((static_cast<double>(row[probs[i].second]) - static_cast<double>(max_l)) * inv_t);
+      sum_exp += static_cast<double>(probs[i].first);
     }
     const double log_z = std::log(std::max(sum_exp, 1e-300));
     const size_t emit_n = std::min(static_cast<size_t>(top_k), keep);
     dc.token_ids.reserve(emit_n);
     dc.log_probs.reserve(emit_n);
     for (size_t i = 0; i < emit_n; ++i) {
-      const int32_t tok_id = probs[i].second;
-      const double z = (static_cast<double>(row[tok_id]) - static_cast<double>(max_l)) * inv_t;
-      dc.token_ids.push_back(tok_id);
-      dc.log_probs.push_back(static_cast<float>(z - log_z));
+      const double p_i = std::max(static_cast<double>(probs[i].first), 1e-300);
+      dc.token_ids.push_back(probs[i].second);
+      dc.log_probs.push_back(static_cast<float>(std::log(p_i) - log_z));
     }
   };
 
   for (int32_t d = 0; d < n_depths; ++d) {
-    const float* row = draft_logits + static_cast<size_t>(d) * static_cast<size_t>(vocab_size);
+    const int32_t n = row_len(d);
+    if (n <= 0) continue;
     auto& dc = out[static_cast<size_t>(d)];
     if (apply_sampling && sampling->top_k <= 0) {
       float max_l = -std::numeric_limits<float>::infinity();
       bool have = false;
-      for (int32_t v = 0; v < vocab_size; ++v) {
-        const float val = row[v];
+      for (int32_t i = 0; i < n; ++i) {
+        const float val = val_at(d, i);
         if (std::isfinite(val) && (!have || val > max_l)) {
           max_l = val;
           have = true;
         }
       }
       if (!have) continue;
-      probs.clear();
+      heap.clear();
       const float logit_floor = max_l - 20.0f * static_cast<float>(sampling->temperature);
-      for (int32_t v = 0; v < vocab_size; ++v) {
-        const float val = row[v];
+      for (int32_t i = 0; i < n; ++i) {
+        const float val = val_at(d, i);
         if (!(val > logit_floor) || !std::isfinite(val)) continue;
-        probs.emplace_back(
-            static_cast<float>(std::exp((static_cast<double>(val) - static_cast<double>(max_l)) * inv_t)), v);
+        heap.emplace_back(val, id_at(d, i));
       }
-      std::sort(probs.begin(), probs.end(), better);
-      emit_filtered(row, max_l, dc);
+      std::sort(heap.begin(), heap.end(), better);
+      emit_filtered(heap, max_l, dc);
       continue;
     }
 
+    const int32_t gather_k = apply_sampling
+        ? ((sampling->top_k > 0 && sampling->top_k < n) ? std::max(top_k, sampling->top_k) : n)
+        : top_k;
+    const size_t K = static_cast<size_t>(std::min(gather_k, n));
     heap.clear();
+    heap.reserve(std::min<size_t>(K, 256u));
     float max_l = -std::numeric_limits<float>::infinity();
-    for (int32_t v = 0; v < vocab_size; ++v) {
-      const float val = row[v];
+    for (int32_t i = 0; i < n; ++i) {
+      const float val = val_at(d, i);
       if (!std::isfinite(val)) continue;
       if (val > max_l) max_l = val;
       if (heap.size() < K) {
-        heap.emplace_back(val, v);
+        heap.emplace_back(val, id_at(d, i));
         if (heap.size() == K) std::make_heap(heap.begin(), heap.end(), better);
       } else if (val >= heap.front().first) {
-        const std::pair<float, int32_t> cand{val, v};
+        const std::pair<float, int32_t> cand{val, id_at(d, i)};
         if (better(cand, heap.front())) {
           std::pop_heap(heap.begin(), heap.end(), better);
           heap.back() = cand;
@@ -1560,28 +1572,19 @@ std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
     std::sort(heap.begin(), heap.end(), better);
 
     if (apply_sampling) {
-      probs.clear();
-      probs.reserve(heap.size());
-      for (const auto& entry : heap) {
-        const double z = (static_cast<double>(entry.first) - static_cast<double>(max_l)) * inv_t;
-        if (z > -20.0) {
-          probs.emplace_back(static_cast<float>(std::exp(z)), entry.second);
-        }
-      }
-      emit_filtered(row, max_l, dc);
+      emit_filtered(heap, max_l, dc);
       continue;
     }
 
     double sum_exp = 0.0;
     const float floor_l = max_l - 24.0f;
-    for (int32_t v = 0; v < vocab_size; ++v) {
-      const float val = row[v];
+    for (int32_t i = 0; i < n; ++i) {
+      const float val = val_at(d, i);
       if (val > floor_l && std::isfinite(val)) {
         sum_exp += std::exp(static_cast<double>(val - max_l));
       }
     }
     const double log_z = static_cast<double>(max_l) + std::log(std::max(sum_exp, 1e-300));
-
     dc.token_ids.reserve(heap.size());
     dc.log_probs.reserve(heap.size());
     for (const auto& entry : heap) {
@@ -1590,6 +1593,46 @@ std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
     }
   }
   return out;
+}
+
+std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
+    const float* draft_logits,
+    int32_t n_depths,
+    int32_t vocab_size,
+    int32_t top_k,
+    const SamplingConfig* sampling = nullptr) {
+  if (!draft_logits || n_depths <= 0 || vocab_size <= 0 || top_k <= 0) {
+    return std::vector<kps::keel::solospec::DraftDepthCandidates>(static_cast<size_t>(std::max(0, n_depths)));
+  }
+  return extract_draft_candidates_indexed(
+      n_depths,
+      [vocab_size](int32_t) { return vocab_size; },
+      [draft_logits, vocab_size](int32_t d, int32_t i) {
+        return draft_logits[static_cast<size_t>(d) * static_cast<size_t>(vocab_size) + static_cast<size_t>(i)];
+      },
+      [](int32_t, int32_t i) { return i; },
+      top_k,
+      sampling);
+}
+
+std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates_sparse(
+    const kps::keel::MuseGlimmerEngine::SparseLogitsBatch& draft_sparse,
+    int32_t start_row,
+    int32_t n_depths,
+    int32_t top_k,
+    const SamplingConfig* sampling = nullptr) {
+  if (!draft_sparse.valid() || start_row < 0 || n_depths <= 0 || top_k <= 0) {
+    return std::vector<kps::keel::solospec::DraftDepthCandidates>(static_cast<size_t>(std::max(0, n_depths)));
+  }
+  const int32_t avail = std::max(0, draft_sparse.n_rows - start_row);
+  const int32_t eff_d = std::min(n_depths, avail);
+  return extract_draft_candidates_indexed(
+      eff_d,
+      [&](int32_t d) { return std::max(0, std::min(draft_sparse.row(start_row + d).count, draft_sparse.id_stride)); },
+      [&](int32_t d, int32_t i) { return draft_sparse.row(start_row + d).logits[i]; },
+      [&](int32_t d, int32_t i) { return draft_sparse.row(start_row + d).ids[i]; },
+      top_k,
+      sampling);
 }
 
 bool build_muse_solospec_plan(
@@ -1608,12 +1651,16 @@ bool build_muse_solospec_plan(
     const SamplingConfig& sampling,
     uint64_t hedge_seed,
     const MuseB4VerifyCosts* b4_costs,
-    kps::keel::solospec::VellumTreePlan& out_plan) {
-  if (eff_block < 2 || eff_verify < 2 || !draft_logits || vocab_size <= 0) return false;
+    kps::keel::solospec::VellumTreePlan& out_plan,
+    const kps::keel::MuseGlimmerEngine::SparseLogitsBatch* draft_sparse = nullptr,
+    int32_t sparse_start_row = 0) {
+  if (eff_block < 2 || eff_verify < 2 || (!draft_logits && !draft_sparse) || vocab_size <= 0) return false;
   const int32_t n_depths = eff_block - 1;
   const bool use_litetree = (litetree_head != nullptr && litetree_head->loaded);
   const int32_t k_cand = tree_mode ? (use_litetree ? std::max(8, ss_cfg.litetree_top_k) : 8) : 1;
-  auto dcands = extract_draft_candidates(draft_logits, n_depths, vocab_size, k_cand, &sampling);
+  auto dcands = draft_sparse
+      ? extract_draft_candidates_sparse(*draft_sparse, sparse_start_row, n_depths, k_cand, &sampling)
+      : extract_draft_candidates(draft_logits, n_depths, vocab_size, k_cand, &sampling);
   if (dcands.empty() || dcands[0].token_ids.empty()) return false;
 
   if (!tree_mode) {
@@ -1725,9 +1772,10 @@ void populate_carry_from_tree(
     const float* verify_logits,
     int32_t vocab_size,
     int32_t carry_top_k,
-    kps::keel::solospec::SoloSpecCarryState& carry) {
+    kps::keel::solospec::SoloSpecCarryState& carry,
+    const kps::keel::MuseGlimmerEngine::SparseLogitsBatch* verify_sparse = nullptr) {
   carry.clear();
-  if (!verify_logits || vocab_size <= 0 || carry_top_k <= 0) return;
+  if ((!verify_logits && !verify_sparse) || vocab_size <= 0 || carry_top_k <= 0) return;
   const int32_t ck = std::min({carry_top_k, kps::keel::solospec::kMaxCarryTopK, vocab_size});
   if (ck <= 0) return;
   carry.carry_top_k = ck;
@@ -1741,12 +1789,10 @@ void populate_carry_from_tree(
          (1 + cpos) < kps::keel::solospec::kMaxBlockSize) {
     const int32_t nxt = plan.children[static_cast<size_t>(walk)][0];
     if (nxt < 0 || nxt >= plan.n_nodes) break;
-    const float* raw_row = verify_logits + static_cast<size_t>(nxt) * static_cast<size_t>(vocab_size);
     top_v.fill(-std::numeric_limits<float>::infinity());
     top_id.fill(0);
-    for (int32_t v = 0; v < vocab_size; ++v) {
-      const float lv = raw_row[v];
-      if (!std::isfinite(lv) || lv <= top_v[static_cast<size_t>(ck - 1)]) continue;
+    auto insert_cand = [&](int32_t tok_id, float lv) {
+      if (!std::isfinite(lv) || lv <= top_v[static_cast<size_t>(ck - 1)]) return;
       int32_t pos_ins = ck - 1;
       while (pos_ins > 0 && lv > top_v[static_cast<size_t>(pos_ins - 1)]) {
         top_v[static_cast<size_t>(pos_ins)] = top_v[static_cast<size_t>(pos_ins - 1)];
@@ -1754,7 +1800,17 @@ void populate_carry_from_tree(
         --pos_ins;
       }
       top_v[static_cast<size_t>(pos_ins)] = lv;
-      top_id[static_cast<size_t>(pos_ins)] = v;
+      top_id[static_cast<size_t>(pos_ins)] = tok_id;
+    };
+    if (verify_sparse != nullptr && verify_sparse->valid() && nxt < verify_sparse->n_rows) {
+      const auto rw = verify_sparse->row(nxt);
+      const int32_t cnt = std::max(0, std::min(rw.count, verify_sparse->id_stride));
+      for (int32_t i = 0; i < cnt; ++i) insert_cand(rw.ids[i], rw.logits[i]);
+    } else if (verify_logits != nullptr) {
+      const float* raw_row = verify_logits + static_cast<size_t>(nxt) * static_cast<size_t>(vocab_size);
+      for (int32_t v = 0; v < vocab_size; ++v) insert_cand(v, raw_row[v]);
+    } else {
+      break;
     }
     if (!std::isfinite(top_v[0])) break;
 
@@ -1783,14 +1839,27 @@ void populate_carry_from_tree(
 
 struct SoloSpecVerifyCarryState {
   std::vector<float> draft_logits;
+  kps::keel::MuseGlimmerEngine::SparseLogitsBatch sparse_logits{};
   int32_t n_depths{0};
+  bool use_sparse{false};
   bool valid{false};
 
   void clear() noexcept {
     n_depths = 0;
+    use_sparse = false;
     valid = false;
   }
 };
+
+[[nodiscard]] bool can_use_sparse_solospec_verify(
+    const kps::keel::MuseGlimmerEngine& engine,
+    const MuseToolConstraint* constraint,
+    const SamplingConfig& sampling) noexcept {
+  if (!engine.lm_head_shortlist_active()) return false;
+  if (constraint != nullptr && constraint->active()) return false;
+  if (sampling.temperature <= 1e-6) return true;
+  return sampling.top_k > 0 && sampling.top_k <= (engine.lm_head_shortlist_k() / 4);
+}
 
 [[nodiscard]] bool solospec_carry_active(
     const CliOptions& opts,
@@ -1928,36 +1997,55 @@ struct SoloSpecCarryGroupMap {
     kps::keel::solospec::VellumTreePlan& out_plan,
     bool& out_used_carried,
     double& out_draft_ms,
-    std::string& err) {
+    std::string& err,
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch* draft_sparse = nullptr,
+    bool want_sparse = false) {
   err.clear();
   out_used_carried = false;
   out_draft_ms = 0.0;
   const int32_t V = engine.arch().vocab_size;
   const int32_t D = engine.arch().dim;
 
-  if (verify_carry.valid && verify_carry.n_depths >= 1 &&
-      verify_carry.draft_logits.size() >=
-          static_cast<size_t>(verify_carry.n_depths) * static_cast<size_t>(V)) {
-    out_used_carried = true;
-    const int32_t c_block = std::min(cfg_block, verify_carry.n_depths + 1);
-    const int32_t c_verify = tree_mode
-        ? std::min(eff_verify, kps::keel::solospec::kMaxTreeNodes)
-        : std::min(eff_verify, c_block);
-    const bool built = (c_block >= 2 && c_verify >= 2) && build_muse_solospec_plan(
-        cur_tok, base_pos, c_block, c_verify, tree_mode, ink_tree_mass,
-        verify_carry.draft_logits.data(), nullptr, V, D, ss_cfg, litetree,
-        sampling, hedge_seed, b4_costs, out_plan);
-    verify_carry.clear();
-    return built;
+  if (verify_carry.valid && verify_carry.n_depths >= 1) {
+    const bool have_sp = verify_carry.use_sparse && verify_carry.sparse_logits.valid() &&
+                         verify_carry.sparse_logits.n_rows >= verify_carry.n_depths;
+    const bool have_dn = !verify_carry.use_sparse &&
+                         verify_carry.draft_logits.size() >=
+                             static_cast<size_t>(verify_carry.n_depths) * static_cast<size_t>(V);
+    if (have_sp || have_dn) {
+      out_used_carried = true;
+      const int32_t c_block = std::min(cfg_block, verify_carry.n_depths + 1);
+      const int32_t c_verify = tree_mode
+          ? std::min(eff_verify, kps::keel::solospec::kMaxTreeNodes)
+          : std::min(eff_verify, c_block);
+      const bool built = (c_block >= 2 && c_verify >= 2) && build_muse_solospec_plan(
+          cur_tok, base_pos, c_block, c_verify, tree_mode, ink_tree_mass,
+          have_dn ? verify_carry.draft_logits.data() : nullptr, nullptr, V, D, ss_cfg, litetree,
+          sampling, hedge_seed, b4_costs, out_plan,
+          have_sp ? &verify_carry.sparse_logits : nullptr, 0);
+      verify_carry.clear();
+      return built;
+    }
   }
 
   verify_carry.clear();
   const bool want_hidden = (litetree != nullptr && litetree->loaded);
   draft_logits.clear();
   draft_hidden.clear();
+  if (draft_sparse) draft_sparse->clear();
+  bool used_sparse = false;
+  const bool try_sparse = (want_sparse && draft_sparse != nullptr && engine.lm_head_shortlist_active());
+  auto run_draft = [&]() -> bool {
+    return try_sparse
+        ? engine.forward_solospec_draft_sparse(
+              slot_id, cur_tok, 0, &carry_state, *draft_sparse, &draft_logits,
+              want_hidden ? &draft_hidden : nullptr, used_sparse, err)
+        : engine.forward_solospec_draft(
+              slot_id, cur_tok, 0, &carry_state, draft_logits,
+              want_hidden ? &draft_hidden : nullptr, err);
+  };
   const auto td0 = std::chrono::steady_clock::now();
-  bool dok = engine.forward_solospec_draft(
-      slot_id, cur_tok, 0, &carry_state, draft_logits, want_hidden ? &draft_hidden : nullptr, err);
+  bool dok = run_draft();
   if (allow_evict) {
     auto is_oom = [](std::string_view m) {
       return m.find("OOM") != std::string_view::npos ||
@@ -1968,8 +2056,7 @@ struct SoloSpecCarryGroupMap {
              m.find("alloc") != std::string_view::npos;
     };
     while (!dok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
-      dok = engine.forward_solospec_draft(
-          slot_id, cur_tok, 0, &carry_state, draft_logits, want_hidden ? &draft_hidden : nullptr, err);
+      dok = run_draft();
     }
   }
   out_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
@@ -1978,8 +2065,9 @@ struct SoloSpecCarryGroupMap {
 
   return build_muse_solospec_plan(
       cur_tok, base_pos, cfg_block, eff_verify, tree_mode, ink_tree_mass,
-      draft_logits.data(), want_hidden ? draft_hidden.data() : nullptr,
-      V, D, ss_cfg, litetree, sampling, hedge_seed, b4_costs, out_plan);
+      used_sparse ? nullptr : draft_logits.data(), want_hidden ? draft_hidden.data() : nullptr,
+      V, D, ss_cfg, litetree, sampling, hedge_seed, b4_costs, out_plan,
+      used_sparse ? draft_sparse : nullptr, 0);
 }
 
 [[nodiscard]] bool forward_solospec_verify_with_carry_or_evict(
@@ -1997,17 +2085,30 @@ struct SoloSpecCarryGroupMap {
     SoloSpecCarryGroupMap& out_groups,
     std::vector<float>& out_logits,
     double& out_verify_ms,
-    std::string& err) {
+    std::string& err,
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch* out_sparse = nullptr,
+    bool want_sparse = false,
+    bool* out_used_sparse = nullptr) {
   out_groups.clear();
   scratch_carry.n_nodes = 0;
   scratch_carry.apply_lora = false;
+  if (out_sparse) out_sparse->clear();
+  if (out_used_sparse) *out_used_sparse = false;
   if (want_carry) {
     (void)build_solospec_verify_carry(
         plan, cfg_block, carry_budget, max_batch, max_ctx, ss_cfg, scratch_carry, out_groups);
   }
   out_logits.clear();
+  const bool try_sparse = (want_sparse && out_sparse != nullptr && engine.lm_head_shortlist_active());
+  bool used_sp = false;
   const auto tv0 = std::chrono::steady_clock::now();
   auto run_once = [&]() -> bool {
+    if (try_sparse) {
+      return (scratch_carry.n_nodes > 0)
+          ? engine.forward_tree_verify_with_carry_sparse(
+                slot_id, plan, scratch_carry, *out_sparse, &out_logits, used_sp, err)
+          : engine.forward_tree_verify_sparse(slot_id, plan, *out_sparse, &out_logits, used_sp, err);
+    }
     return (scratch_carry.n_nodes > 0)
         ? engine.forward_tree_verify_with_carry(slot_id, plan, scratch_carry, out_logits, err)
         : engine.forward_tree_verify(slot_id, plan, out_logits, err);
@@ -2027,6 +2128,7 @@ struct SoloSpecCarryGroupMap {
     }
   }
   out_verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+  if (out_used_sparse) *out_used_sparse = used_sp;
   return ok;
 }
 
@@ -2039,19 +2141,44 @@ bool update_solospec_verify_carry_after_walk(
     bool stopping,
     const kps::keel::solospec::SoloSpecConfig& ss_cfg,
     kps::keel::solospec::SoloSpecCarryState& carry_state,
-    SoloSpecVerifyCarryState& verify_carry) {
+    SoloSpecVerifyCarryState& verify_carry,
+    const kps::keel::MuseGlimmerEngine::SparseLogitsBatch* verify_sparse = nullptr) {
   const int32_t grp = stopping ? -1 : carry_groups.find_group(last_node);
   if (grp >= 0) {
     const int32_t g_off = carry_groups.offsets[static_cast<size_t>(grp)];
     const int32_t g_cnt = carry_groups.counts[static_cast<size_t>(grp)];
+    const int32_t start_row = plan.n_nodes + g_off;
+    if (verify_sparse != nullptr && verify_sparse->valid() &&
+        g_cnt >= 2 && verify_sparse->n_rows >= start_row + g_cnt) {
+      const size_t stride = static_cast<size_t>(verify_sparse->id_stride);
+      const size_t elem_off = static_cast<size_t>(start_row) * stride;
+      const size_t elem_cnt = static_cast<size_t>(g_cnt) * stride;
+      verify_carry.sparse_logits.n_rows = g_cnt;
+      verify_carry.sparse_logits.id_stride = verify_sparse->id_stride;
+      verify_carry.sparse_logits.ids.assign(
+          verify_sparse->ids.begin() + static_cast<std::ptrdiff_t>(elem_off),
+          verify_sparse->ids.begin() + static_cast<std::ptrdiff_t>(elem_off + elem_cnt));
+      verify_carry.sparse_logits.logits.assign(
+          verify_sparse->logits.begin() + static_cast<std::ptrdiff_t>(elem_off),
+          verify_sparse->logits.begin() + static_cast<std::ptrdiff_t>(elem_off + elem_cnt));
+      verify_carry.sparse_logits.counts.assign(
+          verify_sparse->counts.begin() + static_cast<std::ptrdiff_t>(start_row),
+          verify_sparse->counts.begin() + static_cast<std::ptrdiff_t>(start_row + g_cnt));
+      verify_carry.n_depths = g_cnt;
+      verify_carry.use_sparse = true;
+      verify_carry.valid = true;
+      carry_state.clear();
+      return true;
+    }
     const size_t V = static_cast<size_t>(vocab_size);
-    const size_t offset = static_cast<size_t>(plan.n_nodes + g_off) * V;
+    const size_t offset = static_cast<size_t>(start_row) * V;
     const size_t count = static_cast<size_t>(g_cnt) * V;
     if (g_cnt >= 2 && verify_logits.size() >= offset + count) {
       verify_carry.draft_logits.assign(
           verify_logits.begin() + static_cast<std::ptrdiff_t>(offset),
           verify_logits.begin() + static_cast<std::ptrdiff_t>(offset + count));
       verify_carry.n_depths = g_cnt;
+      verify_carry.use_sparse = false;
       verify_carry.valid = true;
       carry_state.clear();
       return true;
@@ -2059,11 +2186,44 @@ bool update_solospec_verify_carry_after_walk(
   }
   verify_carry.clear();
   if (!stopping && ss_cfg.carry_top_k > 0) {
-    populate_carry_from_tree(plan, last_node, verify_logits.data(), vocab_size, ss_cfg.carry_top_k, carry_state);
+    populate_carry_from_tree(
+        plan, last_node, verify_logits.data(), vocab_size, ss_cfg.carry_top_k, carry_state, verify_sparse);
   } else {
     carry_state.clear();
   }
   return false;
+}
+
+template <typename SampleRowFn, typename CommitFn>
+void walk_solospec_tree_verify_impl(
+    const kps::keel::solospec::VellumTreePlan& plan,
+    SampleRowFn&& sample_row,
+    CommitFn&& on_commit,
+    std::array<int32_t, kps::keel::solospec::kMaxTreeNodes>& accepted_path,
+    int32_t& out_keep_count,
+    int32_t& out_accepted_drafts,
+    int32_t& out_last_node) {
+  accepted_path[0] = 0;
+  out_keep_count = 1;
+  out_accepted_drafts = 0;
+  out_last_node = 0;
+
+  int32_t cur_node = 0;
+  while (true) {
+    const int32_t sampled_tok = sample_row(cur_node);
+    const bool finished = on_commit(sampled_tok);
+    if (finished) break;
+
+    const int32_t child = plan.find_child_by_token(cur_node, sampled_tok);
+    if (child >= 0 && out_keep_count < kps::keel::solospec::kMaxTreeNodes) {
+      accepted_path[static_cast<size_t>(out_keep_count++)] = child;
+      ++out_accepted_drafts;
+      cur_node = child;
+      out_last_node = child;
+      continue;
+    }
+    break;
+  }
 }
 
 template <typename CommitFn>
@@ -2080,32 +2240,43 @@ void walk_solospec_tree_verify(
     int32_t& out_keep_count,
     int32_t& out_accepted_drafts,
     int32_t& out_last_node) {
-  accepted_path[0] = 0;
-  out_keep_count = 1;
-  out_accepted_drafts = 0;
-  out_last_node = 0;
+  walk_solospec_tree_verify_impl(
+      plan,
+      [&](int32_t cur_node) {
+        const std::span<float> row_logits(
+            verify_logits.data() + static_cast<size_t>(cur_node) * static_cast<size_t>(vocab_size),
+            static_cast<size_t>(vocab_size));
+        return (constraint != nullptr && constraint->active())
+            ? constraint->sample_next(row_logits, sampling, rng, tok)
+            : sample_logits_span(row_logits, sampling, rng);
+      },
+      std::forward<CommitFn>(on_commit),
+      accepted_path, out_keep_count, out_accepted_drafts, out_last_node);
+}
 
-  int32_t cur_node = 0;
-  while (true) {
-    const std::span<float> row_logits(
-        verify_logits.data() + static_cast<size_t>(cur_node) * static_cast<size_t>(vocab_size),
-        static_cast<size_t>(vocab_size));
-    const int32_t sampled_tok = (constraint != nullptr && constraint->active())
-        ? constraint->sample_next(row_logits, sampling, rng, tok)
-        : sample_logits_span(row_logits, sampling, rng);
-    const bool finished = on_commit(sampled_tok);
-    if (finished) break;
-
-    const int32_t child = plan.find_child_by_token(cur_node, sampled_tok);
-    if (child >= 0 && out_keep_count < kps::keel::solospec::kMaxTreeNodes) {
-      accepted_path[static_cast<size_t>(out_keep_count++)] = child;
-      ++out_accepted_drafts;
-      cur_node = child;
-      out_last_node = child;
-      continue;
-    }
-    break;
-  }
+template <typename CommitFn>
+void walk_solospec_tree_verify_sparse(
+    const kps::keel::solospec::VellumTreePlan& plan,
+    const kps::keel::MuseGlimmerEngine::SparseLogitsBatch& verify_sparse,
+    const SamplingConfig& sampling,
+    std::mt19937_64& rng,
+    CommitFn&& on_commit,
+    std::array<int32_t, kps::keel::solospec::kMaxTreeNodes>& accepted_path,
+    int32_t& out_keep_count,
+    int32_t& out_accepted_drafts,
+    int32_t& out_last_node) {
+  walk_solospec_tree_verify_impl(
+      plan,
+      [&](int32_t cur_node) {
+        const auto rw = verify_sparse.row(cur_node);
+        const int32_t cnt = std::max(0, std::min(rw.count, verify_sparse.id_stride));
+        return sample_shortlist_span(
+            std::span<const int32_t>(rw.ids, static_cast<size_t>(cnt)),
+            std::span<const float>(rw.logits, static_cast<size_t>(cnt)),
+            sampling, rng);
+      },
+      std::forward<CommitFn>(on_commit),
+      accepted_path, out_keep_count, out_accepted_drafts, out_last_node);
 }
 
 bool is_oom_error(std::string_view err) {
@@ -3278,6 +3449,7 @@ class MuseScheduler {
     std::vector<float> all_logits;
     kps::keel::MuseGlimmerEngine::SparseLogitsBatch sparse_logits;
     std::vector<float> draft_logits;
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch draft_sparse;
     std::vector<float> draft_hidden;
     const int32_t V = engine_.arch().vocab_size;
 
@@ -3349,9 +3521,18 @@ class MuseScheduler {
           if (proposed > 0) {
             plan.base_pos = base_pos;
             all_logits.clear();
-            bool ok = engine_.forward_tree_verify(sid, plan, all_logits, gerr);
+            sparse_logits.clear();
+            bool used_sparse = false;
+            const bool want_sparse_ver = can_use_sparse_solospec_verify(
+                engine_, job.constraint.active() ? &job.constraint : nullptr, job.req.sampling);
+            auto run_ver = [&]() {
+              return want_sparse_ver
+                  ? engine_.forward_tree_verify_sparse(sid, plan, sparse_logits, &all_logits, used_sparse, gerr)
+                  : engine_.forward_tree_verify(sid, plan, all_logits, gerr);
+            };
+            bool ok = run_ver();
             while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
-              ok = engine_.forward_tree_verify(sid, plan, all_logits, gerr);
+              ok = run_ver();
             }
             if (!ok) {
               fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
@@ -3361,15 +3542,21 @@ class MuseScheduler {
               int32_t n_accepted = 0;
               int32_t last_node = 0;
               bool finished = false;
-              walk_solospec_tree_verify(
-                  plan, all_logits, V,
-                  job.constraint.active() ? &job.constraint : nullptr,
-                  job.req.sampling, job.rng, tok_,
-                  [&](int32_t tok_id) {
-                    finished = accept_generated_token(sid, tok_id);
-                    return finished;
-                  },
-                  accepted_path, keep_count, n_accepted, last_node);
+              auto commit_fn = [&](int32_t tok_id) {
+                finished = accept_generated_token(sid, tok_id);
+                return finished;
+              };
+              if (used_sparse) {
+                walk_solospec_tree_verify_sparse(
+                    plan, sparse_logits, job.req.sampling, job.rng, commit_fn,
+                    accepted_path, keep_count, n_accepted, last_node);
+              } else {
+                walk_solospec_tree_verify(
+                    plan, all_logits, V,
+                    job.constraint.active() ? &job.constraint : nullptr,
+                    job.req.sampling, job.rng, tok_, commit_fn,
+                    accepted_path, keep_count, n_accepted, last_node);
+              }
               (void)last_node;
               job.carry_state.clear();
               job.verify_carry.clear();
@@ -3457,12 +3644,15 @@ class MuseScheduler {
                 (static_cast<uint64_t>(base_pos) * 0xd6e8feb86659fd93ULL);
             bool used_carried = false;
             double d_ms = 0.0;
+            const bool want_sparse_ss = can_use_sparse_solospec_verify(
+                engine_, job.constraint.active() ? &job.constraint : nullptr, job.req.sampling);
             const bool have_plan = prepare_solospec_step_plan(
                 engine_, sid, job.cur_tok, base_pos, cfg_block, eff_verify,
                 opts_.solospec_tree, opts_.ink_tree_mass, ss_cfg, litetree_,
                 job.req.sampling, hedge_seed, need_b4 ? &job.b4_costs : nullptr,
                 /*allow_evict=*/true, job.carry_state, job.verify_carry,
-                draft_logits, draft_hidden, plan, used_carried, d_ms, gerr);
+                draft_logits, draft_hidden, plan, used_carried, d_ms, gerr,
+                &draft_sparse, want_sparse_ss);
             if (!gerr.empty()) {
               fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
               handled_step = true;
@@ -3478,10 +3668,12 @@ class MuseScheduler {
                   (!need_b4 || job.b4_costs.permit()) &&
                   (rem_gen - plan.n_nodes >= 2);
               double v_ms = 0.0;
+              bool ver_used_sparse = false;
               const bool vok = forward_solospec_verify_with_carry_or_evict(
                   engine_, sid, plan, want_carry_rows, cfg_block, opts_.solospec_carry_budget,
                   opts_.max_batch, opts_.ctx, ss_cfg, /*allow_evict=*/true,
-                  verify_carry_spec_, verify_carry_groups_, all_logits, v_ms, gerr);
+                  verify_carry_spec_, verify_carry_groups_, all_logits, v_ms, gerr,
+                  &sparse_logits, want_sparse_ss, &ver_used_sparse);
               if (!vok) {
                 fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
               } else {
@@ -3490,18 +3682,25 @@ class MuseScheduler {
                 int32_t n_accepted = 0;
                 int32_t last_node = 0;
                 bool finished = false;
-                walk_solospec_tree_verify(
-                    plan, all_logits, V,
-                    job.constraint.active() ? &job.constraint : nullptr,
-                    job.req.sampling, job.rng, tok_,
-                    [&](int32_t tok_id) {
-                      finished = accept_generated_token(sid, tok_id);
-                      return finished;
-                    },
-                    accepted_path, keep_count, n_accepted, last_node);
+                auto commit_fn = [&](int32_t tok_id) {
+                  finished = accept_generated_token(sid, tok_id);
+                  return finished;
+                };
+                if (ver_used_sparse) {
+                  walk_solospec_tree_verify_sparse(
+                      plan, sparse_logits, job.req.sampling, job.rng, commit_fn,
+                      accepted_path, keep_count, n_accepted, last_node);
+                } else {
+                  walk_solospec_tree_verify(
+                      plan, all_logits, V,
+                      job.constraint.active() ? &job.constraint : nullptr,
+                      job.req.sampling, job.rng, tok_, commit_fn,
+                      accepted_path, keep_count, n_accepted, last_node);
+                }
                 (void)update_solospec_verify_carry_after_walk(
                     plan, last_node, verify_carry_groups_,
-                    all_logits, V, finished, ss_cfg, job.carry_state, job.verify_carry);
+                    all_logits, V, finished, ss_cfg, job.carry_state, job.verify_carry,
+                    ver_used_sparse ? &sparse_logits : nullptr);
                 const int32_t n_proposed = plan.n_nodes - 1;
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
@@ -4012,6 +4211,7 @@ int run_benchmark(
       kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec carry_spec{};
       SoloSpecCarryGroupMap carry_groups{};
       std::vector<float> draft_logits, draft_hidden, verify_logits;
+      kps::keel::MuseGlimmerEngine::SparseLogitsBatch draft_sparse, verify_sparse;
       const int32_t target_toks = 64;
       int32_t steps = 0, proposed_total = 0, accepted_total = 0, carry_hits = 0;
       double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
@@ -4035,8 +4235,14 @@ int run_benchmark(
           if (prop > 0) {
             plan.base_pos = base_pos;
             verify_logits.clear();
+            verify_sparse.clear();
+            bool used_sp = false;
+            const bool want_sp = can_use_sparse_solospec_verify(engine, nullptr, arm.cfg);
             const auto tv0 = std::chrono::steady_clock::now();
-            if (!engine.forward_tree_verify(0, plan, verify_logits, err)) {
+            const bool vok = want_sp
+                ? engine.forward_tree_verify_sparse(0, plan, verify_sparse, &verify_logits, used_sp, err)
+                : engine.forward_tree_verify(0, plan, verify_logits, err);
+            if (!vok) {
               std::cerr << arm.name << " verify failed: " << err << "\n";
               return 1;
             }
@@ -4044,23 +4250,28 @@ int run_benchmark(
             std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> acc_path{};
             int32_t keep_cnt = 0, n_acc = 0, last_nd = 0;
             bool stop_hit = false;
-            walk_solospec_tree_verify(
-                plan, verify_logits, V, nullptr, arm.cfg, rng, tok,
-                [&](int32_t tid) {
-                  if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
-                    stop_hit = true;
-                    return true;
-                  }
-                  gen_toks.push_back(tid);
-                  history.push_back(tid);
-                  cur = tid;
-                  if (static_cast<int32_t>(gen_toks.size()) >= target_toks) {
-                    stop_hit = true;
-                    return true;
-                  }
-                  return false;
-                },
-                acc_path, keep_cnt, n_acc, last_nd);
+            auto commit_fn = [&](int32_t tid) {
+              if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
+                stop_hit = true;
+                return true;
+              }
+              gen_toks.push_back(tid);
+              history.push_back(tid);
+              cur = tid;
+              if (static_cast<int32_t>(gen_toks.size()) >= target_toks) {
+                stop_hit = true;
+                return true;
+              }
+              return false;
+            };
+            if (used_sp) {
+              walk_solospec_tree_verify_sparse(
+                  plan, verify_sparse, arm.cfg, rng, commit_fn, acc_path, keep_cnt, n_acc, last_nd);
+            } else {
+              walk_solospec_tree_verify(
+                  plan, verify_logits, V, nullptr, arm.cfg, rng, tok, commit_fn,
+                  acc_path, keep_cnt, n_acc, last_nd);
+            }
             (void)last_nd;
             carry.clear();
             verify_carry.clear();
@@ -4087,11 +4298,13 @@ int run_benchmark(
         const uint64_t hseed = arm.cfg.seed ^ (static_cast<uint64_t>(base_pos) * 0xd6e8feb86659fd93ULL);
         bool used_carried = false;
         double step_d_ms = 0.0;
+        const bool want_sp_ss = can_use_sparse_solospec_verify(engine, nullptr, arm.cfg);
         if (!prepare_solospec_step_plan(
                 engine, 0, cur, base_pos, cfg_block, eff_verify,
                 opts.solospec_tree, opts.ink_tree_mass, ss_cfg, litetree,
                 arm.cfg, hseed, nullptr, /*allow_evict=*/false, carry, verify_carry,
-                draft_logits, draft_hidden, plan, used_carried, step_d_ms, err)) {
+                draft_logits, draft_hidden, plan, used_carried, step_d_ms, err,
+                &draft_sparse, want_sp_ss)) {
           std::cerr << arm.name << (err.empty() ? " plan build failed" : (" draft failed: " + err)) << "\n";
           return 1;
         }
@@ -4099,12 +4312,14 @@ int run_benchmark(
         draft_ms_sum += step_d_ms;
 
         double step_v_ms = 0.0;
+        bool ver_used_sp = false;
         const bool want_carry_rows =
             use_carry_rows && (target_toks - static_cast<int32_t>(gen_toks.size()) - plan.n_nodes >= 2);
         if (!forward_solospec_verify_with_carry_or_evict(
                 engine, 0, plan, want_carry_rows, cfg_block, opts.solospec_carry_budget,
                 opts.max_batch, opts.ctx, ss_cfg, /*allow_evict=*/false,
-                carry_spec, carry_groups, verify_logits, step_v_ms, err)) {
+                carry_spec, carry_groups, verify_logits, step_v_ms, err,
+                &verify_sparse, want_sp_ss, &ver_used_sp)) {
           std::cerr << arm.name << " tree verify failed: " << err << "\n";
           return 1;
         }
@@ -4113,26 +4328,32 @@ int run_benchmark(
         std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> acc_path{};
         int32_t keep_cnt = 0, n_acc = 0, last_nd = 0;
         bool stop_hit = false;
-        walk_solospec_tree_verify(
-            plan, verify_logits, V, nullptr, arm.cfg, rng, tok,
-            [&](int32_t tid) {
-              if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
-                stop_hit = true;
-                return true;
-              }
-              gen_toks.push_back(tid);
-              history.push_back(tid);
-              cur = tid;
-              if (static_cast<int32_t>(gen_toks.size()) >= target_toks) {
-                stop_hit = true;
-                return true;
-              }
-              return false;
-            },
-            acc_path, keep_cnt, n_acc, last_nd);
+        auto commit_fn = [&](int32_t tid) {
+          if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
+            stop_hit = true;
+            return true;
+          }
+          gen_toks.push_back(tid);
+          history.push_back(tid);
+          cur = tid;
+          if (static_cast<int32_t>(gen_toks.size()) >= target_toks) {
+            stop_hit = true;
+            return true;
+          }
+          return false;
+        };
+        if (ver_used_sp) {
+          walk_solospec_tree_verify_sparse(
+              plan, verify_sparse, arm.cfg, rng, commit_fn, acc_path, keep_cnt, n_acc, last_nd);
+        } else {
+          walk_solospec_tree_verify(
+              plan, verify_logits, V, nullptr, arm.cfg, rng, tok, commit_fn,
+              acc_path, keep_cnt, n_acc, last_nd);
+        }
         (void)update_solospec_verify_carry_after_walk(
             plan, last_nd, carry_groups,
-            verify_logits, V, stop_hit, ss_cfg, carry, verify_carry);
+            verify_logits, V, stop_hit, ss_cfg, carry, verify_carry,
+            ver_used_sp ? &verify_sparse : nullptr);
         if (!engine.compact_tree_kv(
                 0, plan,
                 std::span<const int32_t>(acc_path.data(), static_cast<size_t>(keep_cnt)),
@@ -4584,6 +4805,70 @@ int run_self_test() {
         return 1;
       }
     }
+    // Sparse carry slicing + sparse extract_draft_candidates + sparse populate_carry_from_tree parity.
+    {
+      kps::keel::MuseGlimmerEngine::SparseLogitsBatch sp_v{};
+      sp_v.n_rows = M_tot;
+      sp_v.id_stride = test_V;
+      sp_v.ids.resize(static_cast<size_t>(M_tot * test_V));
+      sp_v.logits.resize(static_cast<size_t>(M_tot * test_V));
+      sp_v.counts.assign(static_cast<size_t>(M_tot), test_V);
+      for (int32_t row = 0; row < M_tot; ++row) {
+        for (int32_t c = 0; c < test_V; ++c) {
+          sp_v.ids[static_cast<size_t>(row * test_V + c)] = c;
+          sp_v.logits[static_cast<size_t>(row * test_V + c)] =
+              verify_logits[static_cast<size_t>(row * test_V + c)];
+        }
+      }
+      SoloSpecVerifyCarryState sp_vc{};
+      kps::keel::solospec::SoloSpecCarryState sp_cs{};
+      for (int32_t ln = 0; ln < 4; ++ln) {
+        const bool hit = update_solospec_verify_carry_after_walk(
+            plan, ln, groups, {}, test_V, /*stopping=*/false, ss_cfg, sp_cs, sp_vc, &sp_v);
+        const float expected_s0 = static_cast<float>((plan.n_nodes + ln * 3) * 100);
+        if (!hit || !sp_vc.valid || !sp_vc.use_sparse || sp_vc.n_depths != 3 ||
+            sp_vc.sparse_logits.n_rows != 3 ||
+            std::fabs(sp_vc.sparse_logits.row(0).logits[0] - expected_s0) > 1e-6f) {
+          std::cerr << "[annul_muse] self-test failed: sparse carry group select ln=" << ln << "\n";
+          return 1;
+        }
+      }
+      SamplingConfig sc_sp{};
+      sc_sp.temperature = 1.0;
+      sc_sp.top_k = 4;
+      sc_sp.top_p = 0.95;
+      auto dc_dn = extract_draft_candidates(verify_logits.data(), 4, test_V, 4, &sc_sp);
+      auto dc_sp = extract_draft_candidates_sparse(sp_v, 0, 4, 4, &sc_sp);
+      for (int32_t d = 0; d < 4; ++d) {
+        if (dc_dn[static_cast<size_t>(d)].token_ids != dc_sp[static_cast<size_t>(d)].token_ids) {
+          std::cerr << "[annul_muse] self-test failed: sparse extract_draft_candidates token mismatch\n";
+          return 1;
+        }
+        for (size_t k = 0; k < dc_dn[static_cast<size_t>(d)].log_probs.size(); ++k) {
+          if (std::fabs(dc_dn[static_cast<size_t>(d)].log_probs[k] -
+                        dc_sp[static_cast<size_t>(d)].log_probs[k]) > 1e-5f) {
+            std::cerr << "[annul_muse] self-test failed: sparse extract_draft_candidates log_prob mismatch\n";
+            return 1;
+          }
+        }
+      }
+      // Also verify greedy sparse walk matches dense walk identically.
+      std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> ap_dn{}, ap_sp{};
+      int32_t kc_dn = 0, na_dn = 0, ln_dn = 0, kc_sp = 0, na_sp = 0, ln_sp = 0;
+      std::vector<int32_t> tok_dn, tok_sp;
+      SamplingConfig g_sp{0.0, 1.0, 0.0, 0, 0u, false};
+      std::mt19937_64 rg1(1), rg2(1);
+      walk_solospec_tree_verify(
+          plan, verify_logits, test_V, nullptr, g_sp, rg1, kps::keel::TokenizerTable{},
+          [&](int32_t t) { tok_dn.push_back(t); return false; }, ap_dn, kc_dn, na_dn, ln_dn);
+      walk_solospec_tree_verify_sparse(
+          plan, sp_v, g_sp, rg2,
+          [&](int32_t t) { tok_sp.push_back(t); return false; }, ap_sp, kc_sp, na_sp, ln_sp);
+      if (tok_dn != tok_sp || kc_dn != kc_sp || na_dn != na_sp || ln_dn != ln_sp) {
+        std::cerr << "[annul_muse] self-test failed: sparse walk_solospec_tree_verify mismatch\n";
+        return 1;
+      }
+    }
     if (update_solospec_verify_carry_after_walk(
             plan, 1, groups, verify_logits, test_V, /*stopping=*/true, ss_cfg, dummy_carry, verify_carry) ||
         verify_carry.valid ||
@@ -4908,6 +5193,7 @@ int main(int argc, char** argv) {
       kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec carry_spec{};
       SoloSpecCarryGroupMap carry_groups{};
       std::vector<float> draft_logits, draft_hidden, verify_logits;
+      kps::keel::MuseGlimmerEngine::SparseLogitsBatch draft_sparse, verify_sparse;
       const int32_t V = engine.arch().vocab_size;
       const auto& ss_cfg = engine.solospec_config();
       const int32_t cfg_block = engine.has_solospec()
@@ -4924,13 +5210,16 @@ int main(int argc, char** argv) {
                                       bool& out_stop) -> bool {
         out_stop = false;
         double v_ms = 0.0;
+        bool ver_used_sp = false;
+        const bool want_sp_p = can_use_sparse_solospec_verify(engine, nullptr, greedy_cfg);
         const bool want_carry_rows =
             !is_inkwell_step && use_carry_rows &&
             (opts.max_tokens - static_cast<int32_t>(gen_ids.size()) - plan.n_nodes >= 2);
         if (!forward_solospec_verify_with_carry_or_evict(
                 engine, 0, plan, want_carry_rows, cfg_block, opts.solospec_carry_budget,
                 opts.max_batch, opts.ctx, ss_cfg, /*allow_evict=*/false,
-                carry_spec, carry_groups, verify_logits, v_ms, err)) {
+                carry_spec, carry_groups, verify_logits, v_ms, err,
+                &verify_sparse, want_sp_p, &ver_used_sp)) {
           std::cerr << "[annul_muse] " << (is_inkwell_step ? "inkwell" : "solospec")
                     << " verify failed: " << err << "\n";
           return false;
@@ -4943,22 +5232,26 @@ int main(int argc, char** argv) {
         bool hit_limit = false;
         std::vector<int32_t> walk_committed;
         walk_committed.reserve(static_cast<size_t>(plan.n_nodes));
-
-        walk_solospec_tree_verify(
-            plan, verify_logits, V, nullptr, greedy_cfg, dummy_rng, tok,
-            [&](int32_t tid) {
-              if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
-                hit_eos = true;
-                return true;
-              }
-              walk_committed.push_back(tid);
-              if (static_cast<int32_t>(gen_ids.size() + walk_committed.size()) >= opts.max_tokens) {
-                hit_limit = true;
-                return true;
-              }
-              return false;
-            },
-            acc_path, keep_cnt, n_acc, last_nd);
+        auto commit_fn = [&](int32_t tid) {
+          if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
+            hit_eos = true;
+            return true;
+          }
+          walk_committed.push_back(tid);
+          if (static_cast<int32_t>(gen_ids.size() + walk_committed.size()) >= opts.max_tokens) {
+            hit_limit = true;
+            return true;
+          }
+          return false;
+        };
+        if (ver_used_sp) {
+          walk_solospec_tree_verify_sparse(
+              plan, verify_sparse, greedy_cfg, dummy_rng, commit_fn, acc_path, keep_cnt, n_acc, last_nd);
+        } else {
+          walk_solospec_tree_verify(
+              plan, verify_logits, V, nullptr, greedy_cfg, dummy_rng, tok, commit_fn,
+              acc_path, keep_cnt, n_acc, last_nd);
+        }
 
         const bool stopping = hit_eos || hit_limit;
         const size_t n_push = stopping
@@ -4981,7 +5274,8 @@ int main(int argc, char** argv) {
         } else {
           (void)update_solospec_verify_carry_after_walk(
               plan, last_nd, carry_groups,
-              verify_logits, V, stopping, ss_cfg, carry, verify_carry);
+              verify_logits, V, stopping, ss_cfg, carry, verify_carry,
+              ver_used_sp ? &verify_sparse : nullptr);
         }
         if (!engine.compact_tree_kv(
                 0, plan,
@@ -5038,7 +5332,8 @@ int main(int argc, char** argv) {
               engine, 0, cur, base_pos, cfg_block, eff_verify,
               opts.solospec_tree, opts.ink_tree_mass, ss_cfg, litetree_ptr,
               greedy_cfg, 0u, nullptr, /*allow_evict=*/false, carry, verify_carry,
-              draft_logits, draft_hidden, plan, used_carried, step_d_ms, err);
+              draft_logits, draft_hidden, plan, used_carried, step_d_ms, err,
+              &draft_sparse, can_use_sparse_solospec_verify(engine, nullptr, greedy_cfg));
           if (!err.empty()) {
             std::cerr << "[annul_muse] solospec draft failed: " << err << "\n";
             return 1;
