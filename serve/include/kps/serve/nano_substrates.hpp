@@ -2062,6 +2062,515 @@ inline std::string format_lm_choice_body(
 }
 
 // ---------------------------------------------------------------------------
+// Opt-In Schema-Agnostic State Normalizer (Model Readout Only)
+// ---------------------------------------------------------------------------
+
+enum class StateNormalizeMode : uint8_t {
+  Off = 0,
+  On = 1,
+};
+
+[[nodiscard]] inline const char* state_normalize_mode_name(StateNormalizeMode m) noexcept {
+  switch (m) {
+    case StateNormalizeMode::Off: return "off";
+    case StateNormalizeMode::On: return "on";
+  }
+  return "off";
+}
+
+namespace normalize_detail {
+
+inline constexpr std::array<std::string_view, 4> kProtectedDelimiters = {
+    "<|image|>", "<|audio|>", "<|turn>", "<turn|>"};
+inline constexpr int kMaxFlattenDepth = 8;
+inline constexpr int kMaxJsonScanDepth = 64;
+inline constexpr size_t kMaxJsonParseAttempts = 128u;
+
+inline std::vector<size_t> extract_delimiter_seq(std::string_view s) {
+  std::vector<size_t> seq;
+  size_t pos = 0u;
+  while (pos < s.size()) {
+    bool matched = false;
+    for (size_t di = 0u; di < kProtectedDelimiters.size(); ++di) {
+      const auto d = kProtectedDelimiters[di];
+      if (s.compare(pos, d.size(), d) == 0) {
+        seq.push_back(di);
+        pos += d.size();
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) ++pos;
+  }
+  return seq;
+}
+
+inline std::string format_compact_number(double d) {
+  if (!std::isfinite(d)) return "null";
+  if (d == 0.0) return "0";
+  if (std::floor(d) == d && std::fabs(d) < 9e15) {
+    return std::to_string(static_cast<int64_t>(std::llround(d)));
+  }
+  char buf[64];
+  if (std::fabs(d) >= 1e-4 && std::fabs(d) < 1e12) {
+    std::snprintf(buf, sizeof(buf), "%.6f", d);
+    std::string out(buf);
+    while (!out.empty() && out.back() == '0') out.pop_back();
+    if (!out.empty() && out.back() == '.') out.pop_back();
+    return (out == "-0") ? "0" : out;
+  }
+  std::snprintf(buf, sizeof(buf), "%.6g", d);
+  return std::string(buf);
+}
+
+inline std::string format_json_scalar(const kps::keel::gemma4::JsonValue& v) {
+  if (v.is_null()) return "null";
+  if (const auto* b = v.as_bool()) return *b ? "true" : "false";
+  if (const auto* d = v.as_number()) return format_compact_number(*d);
+  if (const auto* s = v.as_string()) {
+    std::string out;
+    out.reserve(s->size());
+    bool prev_ws = false;
+    for (char c : *s) {
+      if (c == '\r' || c == '\n') {
+        if (!prev_ws && !out.empty()) {
+          out.push_back(' ');
+          prev_ws = true;
+        }
+      } else {
+        out.push_back(c);
+        prev_ws = (c == ' ' || c == '\t');
+      }
+    }
+    return trim_ws(out);
+  }
+  return {};
+}
+
+inline bool is_json_scalar(const kps::keel::gemma4::JsonValue& v) noexcept {
+  return v.is_null() || v.as_bool() != nullptr || v.as_number() != nullptr ||
+         v.as_string() != nullptr;
+}
+
+inline std::vector<std::string> deterministic_object_keys(
+    const kps::keel::gemma4::JsonValue& v) {
+  const auto* obj = v.as_object();
+  if (!obj) return {};
+  if (v.ordered_keys().size() == obj->size()) return v.ordered_keys();
+  std::vector<std::string> keys;
+  keys.reserve(obj->size());
+  for (const auto& [k, _] : *obj) keys.push_back(k);
+  std::sort(keys.begin(), keys.end());
+  return keys;
+}
+
+inline std::string compact_json_inline(const kps::keel::gemma4::JsonValue& v, int rem_depth) {
+  if (v.is_null()) return "null";
+  if (const auto* b = v.as_bool()) return *b ? "true" : "false";
+  if (const auto* d = v.as_number()) return format_compact_number(*d);
+  if (const auto* s = v.as_string()) return json_quote(*s);
+  if (rem_depth <= 0) return v.as_array() ? "[...]" : "{...}";
+  if (const auto* arr = v.as_array()) {
+    std::string out = "[";
+    for (size_t i = 0u; i < arr->size(); ++i) {
+      if (i > 0u) out += ", ";
+      out += compact_json_inline((*arr)[i], rem_depth - 1);
+    }
+    out.push_back(']');
+    return out;
+  }
+  if (const auto* obj = v.as_object()) {
+    const auto keys = deterministic_object_keys(v);
+    std::string out = "{";
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      if (i > 0u) out += ", ";
+      out += keys[i] + ": " + compact_json_inline(obj->at(keys[i]), rem_depth - 1);
+    }
+    out.push_back('}');
+    return out;
+  }
+  return {};
+}
+
+inline void flatten_json_value(const kps::keel::gemma4::JsonValue& v,
+                               const std::string& path,
+                               int depth,
+                               std::vector<std::string>& lines) {
+  if (is_json_scalar(v)) {
+    const std::string s = format_json_scalar(v);
+    lines.push_back(path.empty() ? s : (path + ": " + s));
+    return;
+  }
+  if (depth >= kMaxFlattenDepth) {
+    const std::string compact = compact_json_inline(v, 4);
+    lines.push_back(path.empty() ? compact : (path + ": " + compact));
+    return;
+  }
+  if (const auto* obj = v.as_object()) {
+    if (obj->empty()) {
+      lines.push_back(path.empty() ? "{}" : (path + ": {}"));
+      return;
+    }
+    for (const auto& k : deterministic_object_keys(v)) {
+      const std::string next = path.empty() ? k : (path + "." + k);
+      flatten_json_value(obj->at(k), next, depth + 1, lines);
+    }
+    return;
+  }
+  if (const auto* arr = v.as_array()) {
+    if (arr->empty()) {
+      lines.push_back(path.empty() ? "[]" : (path + ": []"));
+      return;
+    }
+    bool all_scalar = true;
+    for (const auto& el : *arr) {
+      if (!is_json_scalar(el)) {
+        all_scalar = false;
+        break;
+      }
+    }
+    if (all_scalar) {
+      std::string joined;
+      for (size_t i = 0u; i < arr->size(); ++i) {
+        if (i > 0u) joined += ", ";
+        joined += format_json_scalar((*arr)[i]);
+      }
+      lines.push_back(path.empty() ? joined : (path + ": " + joined));
+      return;
+    }
+    for (size_t i = 0u; i < arr->size(); ++i) {
+      const std::string item_path = path + "[" + std::to_string(i) + "]";
+      flatten_json_value((*arr)[i], item_path, depth + 1, lines);
+    }
+  }
+}
+
+inline size_t find_balanced_json_end(std::string_view s, size_t start) noexcept {
+  if (start >= s.size() || (s[start] != '{' && s[start] != '[')) return std::string_view::npos;
+  int depth = 0;
+  bool in_str = false;
+  bool esc = false;
+  for (size_t i = start; i < s.size(); ++i) {
+    const char c = s[i];
+    if (in_str) {
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+    } else if (c == '{' || c == '[') {
+      if (++depth > kMaxJsonScanDepth) return std::string_view::npos;
+    } else if (c == '}' || c == ']') {
+      if (--depth == 0) return i;
+      if (depth < 0) return std::string_view::npos;
+    }
+  }
+  return std::string_view::npos;
+}
+
+inline size_t parse_nonneg_decimal_prefix(std::string_view s) noexcept {
+  size_t i = 0u;
+  size_t digits_before = 0u;
+  while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+    ++i;
+    ++digits_before;
+  }
+  if (digits_before == 0u) return 0u;
+  if (i < s.size() && s[i] == '.') {
+    size_t j = i + 1u;
+    size_t digits_after = 0u;
+    while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) {
+      ++j;
+      ++digits_after;
+    }
+    if (digits_after == 0u) return 0u;
+    i = j;
+  }
+  return i;
+}
+
+inline bool canonicalize_unit(std::string_view num_str,
+                              std::string_view unit_raw,
+                              bool spaced,
+                              std::string& out) {
+  if (unit_raw.empty()) return false;
+  // Exact-case IEC/SI byte sizes avoid colliding with unrelated lowercase abbreviations.
+  static constexpr std::array<std::string_view, 8> kByteUnits = {
+      "KB", "MB", "GB", "TB", "KiB", "MiB", "GiB", "TiB"};
+  for (std::string_view bu : kByteUnits) {
+    if (unit_raw == bu) {
+      out = std::string(num_str) + " " + std::string(bu);
+      return true;
+    }
+  }
+  const std::string ul = ascii_lower(unit_raw);
+  const std::string sep = spaced ? " " : "";
+  if (ul == "ms" || ul == "msec" || ul == "msecs" || ul == "millisecond" ||
+      ul == "milliseconds") {
+    char* end = nullptr;
+    const std::string tmp(num_str);
+    const double val = std::strtod(tmp.c_str(), &end);
+    if (!end || *end != '\0' || !std::isfinite(val) || val < 0.0) return false;
+    if (val >= 1000.0) {
+      const double secs = val / 1000.0;
+      const bool exact_2dp = std::fabs(secs * 100.0 - std::llround(secs * 100.0)) < 1e-6;
+      if (exact_2dp) {
+        out = format_compact_number(secs) + sep + "s";
+        return true;
+      }
+    }
+    out = std::string(num_str) + sep + "ms";
+    return true;
+  }
+  if (ul == "s" || ul == "sec" || ul == "secs" || ul == "second" || ul == "seconds") {
+    out = std::string(num_str) + sep + "s";
+    return true;
+  }
+  if (ul == "min" || ul == "mins" || ul == "minute" || ul == "minutes") {
+    out = std::string(num_str) + sep + "min";
+    return true;
+  }
+  if (ul == "hr" || ul == "hrs" || ul == "hour" || ul == "hours") {
+    out = std::string(num_str) + sep + "h";
+    return true;
+  }
+  return false;
+}
+
+inline void split_token_punct(std::string_view tok,
+                              std::string_view& lead,
+                              std::string_view& core,
+                              std::string_view& trail) noexcept {
+  size_t b = 0u;
+  while (b < tok.size() && (tok[b] == '(' || tok[b] == '[')) ++b;
+  size_t e = tok.size();
+  while (e > b && (tok[e - 1u] == '.' || tok[e - 1u] == ',' || tok[e - 1u] == ';' ||
+                   tok[e - 1u] == ':' || tok[e - 1u] == ')' || tok[e - 1u] == ']')) {
+    --e;
+  }
+  lead = tok.substr(0u, b);
+  core = tok.substr(b, e - b);
+  trail = tok.substr(e);
+}
+
+inline bool is_plain_kv_key(std::string_view key) noexcept {
+  if (key.size() < 2u || !std::isalpha(static_cast<unsigned char>(key[0]))) return false;
+  for (unsigned char c : key) {
+    if (!std::isalnum(c) && c != '_' && c != '.' && c != '-') return false;
+  }
+  return true;
+}
+
+inline std::string normalize_plain_line(std::string_view line) {
+  struct Tok {
+    std::string_view ws;
+    std::string_view text;
+  };
+  std::vector<Tok> toks;
+  size_t pos = 0u;
+  while (pos < line.size()) {
+    const size_t ws_start = pos;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    const size_t t_start = pos;
+    while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') ++pos;
+    if (t_start == pos && ws_start == pos) break;
+    toks.push_back({line.substr(ws_start, t_start - ws_start), line.substr(t_start, pos - t_start)});
+  }
+
+  std::string out;
+  out.reserve(line.size() + 16u);
+  for (size_t i = 0u; i < toks.size(); ++i) {
+    out.append(toks[i].ws);
+    const std::string_view tok = toks[i].text;
+    if (tok.empty()) continue;
+    if (tok.find("://") != std::string_view::npos) {
+      out.append(tok);
+      continue;
+    }
+
+    std::string_view lead, core, trail;
+    split_token_punct(tok, lead, core, trail);
+    // Plain key=val -> key: val (never touching URLs, query params, ==, =>, or base64 padding).
+    if (const size_t eq = core.find('=');
+        eq != std::string_view::npos && eq + 1u < core.size() &&
+        core.find('=', eq + 1u) == std::string_view::npos &&
+        core.find('?') == std::string_view::npos &&
+        core.find('&') == std::string_view::npos &&
+        core[eq + 1u] != '>') {
+      const std::string_view key = core.substr(0u, eq);
+      const std::string_view val = core.substr(eq + 1u);
+      if (is_plain_kv_key(key)) {
+        out.append(lead);
+        out.append(key);
+        out.append(": ");
+        core = val;
+        lead = {};
+      }
+    }
+
+    const size_t num_len = parse_nonneg_decimal_prefix(core);
+    if (num_len > 0u) {
+      const std::string_view num_str = core.substr(0u, num_len);
+      std::string repl;
+      if (num_len < core.size()) {
+        if (canonicalize_unit(num_str, core.substr(num_len), /*spaced=*/false, repl)) {
+          out.append(lead);
+          out.append(repl);
+          out.append(trail);
+          continue;
+        }
+      } else if (trail.empty() && i + 1u < toks.size() && !toks[i + 1u].text.empty()) {
+        std::string_view nlead, ncore, ntrail;
+        split_token_punct(toks[i + 1u].text, nlead, ncore, ntrail);
+        if (nlead.empty() && canonicalize_unit(num_str, ncore, /*spaced=*/true, repl)) {
+          out.append(lead);
+          out.append(repl);
+          out.append(ntrail);
+          ++i;
+          continue;
+        }
+      }
+    }
+
+    out.append(lead);
+    out.append(core);
+    out.append(trail);
+  }
+  return out;
+}
+
+inline std::string normalize_plain_span(std::string_view span, bool is_final_span) {
+  std::string stage1;
+  stage1.reserve(span.size() + 32u);
+  size_t json_attempts = 0u;
+  for (size_t i = 0u; i < span.size();) {
+    const char c = span[i];
+    if ((c == '{' || c == '[') && json_attempts < kMaxJsonParseAttempts) {
+      const bool prev_is_word =
+          i > 0u && is_ascii_word_char(static_cast<unsigned char>(span[i - 1u]));
+      if (!(c == '[' && prev_is_word)) {
+        const size_t end = find_balanced_json_end(span, i);
+        if (end != std::string_view::npos) {
+          ++json_attempts;
+          kps::keel::gemma4::JsonValue val;
+          std::string jerr;
+          if (kps::keel::gemma4::parse_json(span.substr(i, end - i + 1u), val, jerr)) {
+            bool eligible = false;
+            if (const auto* obj = val.as_object()) {
+              eligible = !obj->empty();
+            } else if (const auto* arr = val.as_array()) {
+              eligible = arr->size() >= 2u ||
+                         (arr->size() == 1u &&
+                          ((*arr)[0].as_object() != nullptr || (*arr)[0].as_array() != nullptr ||
+                           (*arr)[0].as_string() != nullptr));
+            }
+            if (eligible) {
+              std::vector<std::string> lines;
+              flatten_json_value(val, "", 0, lines);
+              if (!stage1.empty() && stage1.back() != '\n') {
+                while (!stage1.empty() && (stage1.back() == ' ' || stage1.back() == '\t')) {
+                  stage1.pop_back();
+                }
+                if (!stage1.empty() && stage1.back() != '\n') stage1.push_back('\n');
+              }
+              for (size_t li = 0u; li < lines.size(); ++li) {
+                if (li > 0u) stage1.push_back('\n');
+                stage1.append(lines[li]);
+              }
+              size_t next = end + 1u;
+              while (next < span.size() && (span[next] == ' ' || span[next] == '\t')) ++next;
+              if (next < span.size()) {
+                if (span[next] != '\n' && span[next] != '\r') stage1.push_back('\n');
+                i = next;
+              } else {
+                i = end + 1u;
+              }
+              continue;
+            }
+          }
+        }
+      }
+    }
+    stage1.push_back(c);
+    ++i;
+  }
+
+  // Pass 2: line-by-line key=val + SI/IEC unit canonicalization, trailing-space trim,
+  // and excess blank-line collapse (\n\n\n+ -> \n\n).
+  std::string out;
+  out.reserve(stage1.size() + 16u);
+  size_t line_start = 0u;
+  size_t nl_run = 0u;
+  while (line_start <= stage1.size()) {
+    const size_t nl = stage1.find('\n', line_start);
+    const bool has_nl = (nl != std::string_view::npos);
+    std::string_view line = has_nl
+                                ? std::string_view(stage1).substr(line_start, nl - line_start)
+                                : std::string_view(stage1).substr(line_start);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1u);
+    if (has_nl || is_final_span) {
+      while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
+        line.remove_suffix(1u);
+      }
+    }
+    const std::string norm_line = normalize_plain_line(line);
+    if (!norm_line.empty()) {
+      nl_run = 0u;
+      out.append(norm_line);
+    }
+    if (!has_nl) break;
+    if (++nl_run <= 2u) out.push_back('\n');
+    line_start = nl + 1u;
+  }
+  return out;
+}
+
+}  // namespace normalize_detail
+
+[[nodiscard]] inline std::string normalize_state_for_model(std::string_view state) {
+  if (state.empty()) return {};
+  const size_t size_cap = std::max<size_t>(256u, state.size() * 2u);
+  std::string out;
+  out.reserve(state.size() + 32u);
+
+  size_t span_start = 0u;
+  size_t pos = 0u;
+  while (pos < state.size()) {
+    std::string_view hit;
+    for (std::string_view d : normalize_detail::kProtectedDelimiters) {
+      if (state.compare(pos, d.size(), d) == 0) {
+        hit = d;
+        break;
+      }
+    }
+    if (!hit.empty()) {
+      out.append(normalize_detail::normalize_plain_span(
+          state.substr(span_start, pos - span_start), /*is_final_span=*/false));
+      out.append(hit);
+      pos += hit.size();
+      span_start = pos;
+    } else {
+      ++pos;
+    }
+  }
+  out.append(normalize_detail::normalize_plain_span(
+      state.substr(span_start), /*is_final_span=*/true));
+
+  if (out.size() > size_cap ||
+      normalize_detail::extract_delimiter_seq(out) !=
+          normalize_detail::extract_delimiter_seq(state)) {
+    return std::string(state);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Cyclic Option-Permutation Readout & Sandwich-Ask Helpers
 // ---------------------------------------------------------------------------
 

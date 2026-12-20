@@ -2613,6 +2613,258 @@ void test_wave1a_cyclic_perms_and_sandwich_ask() {
   std::printf("[PASS] test_wave1a_cyclic_perms_and_sandwich_ask\n");
 }
 
+void test_wave1c_normalize_state() {
+  std::printf("[TEST] test_wave1c_normalize_state...\n");
+
+  // (a) Deterministic JSON flattening: nested objects, compact floats, scalar arrays,
+  //     object arrays, invalid JSON verbatim, brackets untouched, and depth <= 8 cap.
+  {
+    const std::string nested =
+        R"({"z":10.0,"a":{"b":2.5000,"tags":["x","y",3.0],"items":[{"id":"r1","dur":"90000ms"},{"id":"r2","dur":"1500ms"}]}})";
+    const std::string flat = normalize_state_for_model(nested);
+    const std::string expected =
+        "z: 10\n"
+        "a.b: 2.5\n"
+        "a.tags: x, y, 3\n"
+        "a.items[0].id: r1\n"
+        "a.items[0].dur: 90s\n"
+        "a.items[1].id: r2\n"
+        "a.items[1].dur: 1.5s";
+    assert(flat == expected);
+    // Repeated normalization is idempotent.
+    assert(normalize_state_for_model(flat) == flat);
+
+    // Top-level object array uses [0], [1] numbering.
+    assert(normalize_state_for_model(R"([{"k":"v"},{"k":"w"}])") == "[0].k: v\n[1].k: w");
+
+    // Invalid JSON, citations, and index brackets remain verbatim.
+    assert(normalize_state_for_model("{not valid json}") == "{not valid json}");
+    assert(normalize_state_for_model("unclosed {\"a\": 1") == "unclosed {\"a\": 1");
+    assert(normalize_state_for_model("see ref [1] and arr[0]") == "see ref [1] and arr[0]");
+    assert(normalize_state_for_model("{}") == "{}");
+    assert(normalize_state_for_model("[]") == "[]");
+
+    // Depth cap <= 8: path segments stop at depth 8 while preserving deeper data inline.
+    const std::string deep =
+        R"({"d1":{"d2":{"d3":{"d4":{"d5":{"d6":{"d7":{"d8":{"d9":{"d10":42}}}}}}}}}})";
+    const std::string flat_deep = normalize_state_for_model(deep);
+    assert(flat_deep == "d1.d2.d3.d4.d5.d6.d7.d8: {d9: {d10: 42}}");
+  }
+
+  // (b) Protected delimiters (<|image|>, <|audio|>, <|turn>, <turn|>) keep exact count & order.
+  {
+    const std::string mm =
+        "Describe <|image|> and <|audio|>.\n"
+        "{\"k\":\"v\"}\n\n\n\n"
+        "<|turn>user\n"
+        "timeout=90000ms   \n"
+        "<turn|>";
+    const std::string norm = normalize_state_for_model(mm);
+    assert(norm.find("<|image|>") < norm.find("<|audio|>"));
+    assert(norm.find("<|audio|>") < norm.find("<|turn>"));
+    assert(norm.find("<|turn>") < norm.find("<turn|>"));
+    assert(normalize_detail::extract_delimiter_seq(norm) ==
+           normalize_detail::extract_delimiter_seq(mm));
+    assert(norm.find("k: v") != std::string::npos);
+    assert(norm.find("timeout: 90s") != std::string::npos);
+    assert(norm.find("\n\n\n") == std::string::npos);
+    assert(norm.find("90s   ") == std::string::npos);
+
+    // Inline spacing around media markers stays untouched.
+    const std::string inline_mm = "Describe <|image|> and <|audio|>";
+    assert(normalize_state_for_model(inline_mm) == inline_mm);
+  }
+
+  // (c) Generic key=val, SI/IEC units, and strict non-mangling guards.
+  {
+    assert(normalize_state_for_model("timeout=90000ms") == "timeout: 90s");
+    assert(normalize_state_for_model("window=120000 ms") == "window: 120 s");
+    assert(normalize_state_for_model("wait 15 seconds, 5 mins, 2 hours.") ==
+           "wait 15 s, 5 min, 2 h.");
+    assert(normalize_state_for_model("mem=512MiB disk=4GB latency=250ms") ==
+           "mem: 512 MiB disk: 4 GB latency: 250ms");
+    assert(normalize_state_for_model("exact=1234ms half=1500ms") ==
+           "exact: 1234ms half: 1.5s");
+    assert(normalize_state_for_model("line1   \n\n\nline2\t  ") == "line1\n\nline2");
+
+    // Must NOT mangle timestamps, versions, URLs, identifiers, hex hashes, ==, base64, or x=1.
+    const std::string keep_verbatim =
+        "2026-12-20T00:32:19Z v3.2 https://a.b?x=1&t=90000ms worker_1 "
+        "0123456789abcdef a == b data=AAAA== x=1";
+    assert(normalize_state_for_model(keep_verbatim) == keep_verbatim);
+  }
+
+  // (d) CPU server tests: default Off bitwise parity, /health flag, raw substrates intact,
+  //     JSON/facts routing parity, multimodal + perms + sandwich, and HTTP 400 validation.
+  const auto cfg = make_synth_mm_arch();
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("annul_nano_wave1c_test_" + std::to_string(getpid()));
+  std::filesystem::remove_all(tmp_dir);
+  write_synth_mm_bundle(tmp_dir, cfg);
+  std::string err;
+
+  NanoMmServerConfig scfg;
+  scfg.model_path = tmp_dir.string();
+  scfg.device = RequestedDevice::Cpu;
+  scfg.max_slots = 2;
+  scfg.max_ctx = 512;
+  assert(scfg.normalize_state == StateNormalizeMode::Off);
+  NanoMmServer srv(scfg);
+  assert(srv.init(err));
+  assert(srv.health_json().find("\"normalize_state\":\"off\"") != std::string::npos);
+
+  const std::string raw_state =
+      R"({"svc":"api","wait":"90000ms","tags":["blue","green"]})";
+  const std::string norm_state = normalize_state_for_model(raw_state);
+  assert(norm_state != raw_state);
+
+  auto run_decide = [&](const std::string& body) {
+    HttpRequest rq;
+    rq.method = "POST";
+    rq.target = "/v1/decide";
+    rq.body = body;
+    return srv.handle_decide_request(std::move(rq));
+  };
+  auto run_advise = [&](const std::string& body) {
+    HttpRequest rq;
+    rq.method = "POST";
+    rq.target = "/v1/advise";
+    rq.body = body;
+    return srv.handle_advise_request(std::move(rq));
+  };
+
+  // Default Off matches explicit normalize_state=false bitwise.
+  const std::string crit_json = R"({"alpha":"first","beta":"second","gamma":"third"})";
+  const auto r_def = run_decide(
+      "{\"state\":" + json_quote(raw_state) +
+      ",\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Pick\",\"criteria\":" +
+      crit_json + "}}}");
+  const auto r_off = run_decide(
+      "{\"state\":" + json_quote(raw_state) + ",\"normalize_state\":false"
+      ",\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Pick\",\"criteria\":" +
+      crit_json + "}}}");
+  assert(r_def.http_status == 200 && r_off.http_status == 200);
+  JsonValue j_def, j_off;
+  assert(parse_json(r_def.body, j_def, err) && parse_json(r_off.body, j_off, err));
+  assert(j_def.get("usage")->get_i64("input_tokens") ==
+         j_off.get("usage")->get_i64("input_tokens"));
+  for (const char* k : {"alpha", "beta", "gamma"}) {
+    assert(*j_def.get("answers")->get("q")->get("p")->get(k)->as_number() ==
+           *j_off.get("answers")->get("q")->get("p")->get(k)->as_number());
+  }
+
+  // normalize_state=true on raw_state matches normalize_state=false on norm_state bitwise.
+  const auto r_on = run_decide(
+      "{\"state\":" + json_quote(raw_state) + ",\"normalize_state\":true"
+      ",\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Pick\",\"criteria\":" +
+      crit_json + "}}}");
+  const auto r_pre = run_decide(
+      "{\"state\":" + json_quote(norm_state) + ",\"normalize_state\":false"
+      ",\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Pick\",\"criteria\":" +
+      crit_json + "}}}");
+  assert(r_on.http_status == 200 && r_pre.http_status == 200);
+  JsonValue j_on, j_pre;
+  assert(parse_json(r_on.body, j_on, err) && parse_json(r_pre.body, j_pre, err));
+  assert(j_on.get("usage")->get_i64("input_tokens") ==
+         j_pre.get("usage")->get_i64("input_tokens"));
+  for (const char* k : {"alpha", "beta", "gamma"}) {
+    assert(*j_on.get("answers")->get("q")->get("p")->get(k)->as_number() ==
+           *j_pre.get("answers")->get("q")->get("p")->get(k)->as_number());
+  }
+
+  // Deterministic substrates (journal_facts + parse_facts / structured facts + urgency bias)
+  // still read state_raw cleanly when normalize_state=true.
+  {
+    const std::string jstate =
+        "Main process exited, code=exited, status=1/FAILURE\nheld=120s\nSystem outage detected.";
+    const auto ra = run_advise(
+        "{\"state\":" + json_quote(jstate) + ",\"normalize_state\":true"
+        ",\"questions\":{\"urg\":{\"type\":\"urgency\",\"ask\":\"How urgent?\","
+        "\"facts\":{\"held_s\":999,\"announced\":false}}}}");
+    assert(ra.http_status == 200);
+    JsonValue ja;
+    assert(parse_json(ra.body, ja, err));
+    assert(ja.get("journal_facts")->get_bool("service_exited_fail").value_or(false));
+
+    // Compare against manual raw-facts premise passed normalized with normalize_state=false:
+    // parse_facts(jstate) sees held=120s, so held_s=999 must NOT be appended; Announced: no. IS.
+    std::string raw_premise;
+    JsonValue facts_obj;
+    assert(parse_json(R"({"held_s":999,"announced":false})", facts_obj, err));
+    assert(apply_structured_facts(jstate, &facts_obj, raw_premise, err));
+    assert(raw_premise.find("999") == std::string::npos);
+    assert(raw_premise.find("Announced: no.") != std::string::npos);
+
+    const std::string norm_premise = normalize_state_for_model(raw_premise);
+    const auto rb = run_advise(
+        "{\"state\":" + json_quote(norm_premise) + ",\"normalize_state\":false"
+        ",\"questions\":{\"urg\":{\"type\":\"urgency\",\"ask\":\"How urgent?\"}}}");
+    assert(rb.http_status == 200);
+    JsonValue jb;
+    assert(parse_json(rb.body, jb, err));
+    assert(ja.get("answers")->get("urg")->get_i64("bin") ==
+           jb.get("answers")->get("urg")->get_i64("bin"));
+    for (size_t i = 0u; i < 5u; ++i) {
+      const double pa = *(*ja.get("answers")->get("urg")->get("p")->as_array())[i].as_number();
+      const double pb = *(*jb.get("answers")->get("urg")->get("p")->as_array())[i].as_number();
+      assert(pa == pb);
+    }
+  }
+
+  // Server default On reports "normalize_state":"on" in /health and honors per-request false.
+  {
+    NanoMmServerConfig on_cfg = scfg;
+    on_cfg.normalize_state = StateNormalizeMode::On;
+    NanoMmServer on_srv(on_cfg);
+    assert(on_srv.init(err));
+    assert(on_srv.health_json().find("\"normalize_state\":\"on\"") != std::string::npos);
+
+    HttpRequest rq_def, rq_false;
+    rq_def.method = rq_false.method = "POST";
+    rq_def.target = rq_false.target = "/v1/decide";
+    rq_def.body = "{\"state\":" + json_quote(raw_state) +
+                  ",\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Pick\",\"criteria\":" +
+                  crit_json + "}}}";
+    rq_false.body = "{\"state\":" + json_quote(raw_state) + ",\"normalize_state\":false"
+                    ",\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Pick\",\"criteria\":" +
+                    crit_json + "}}}";
+    const auto rr_def = on_srv.handle_decide_request(std::move(rq_def));
+    const auto rr_false = on_srv.handle_decide_request(std::move(rq_false));
+    assert(rr_def.http_status == 200 && rr_false.http_status == 200);
+    JsonValue jrd, jrf;
+    assert(parse_json(rr_def.body, jrd, err) && parse_json(rr_false.body, jrf, err));
+    assert(jrd.get("usage")->get_i64("input_tokens") ==
+           j_on.get("usage")->get_i64("input_tokens"));
+    assert(jrf.get("usage")->get_i64("input_tokens") ==
+           j_off.get("usage")->get_i64("input_tokens"));
+  }
+
+  // Multimodal PNG + WAV + choice_perms=2 + sandwich_ask=true + normalize_state=true succeeds.
+  {
+    const auto png = build_test_png_rgb(48, 48, 55);
+    const auto wav = build_test_wav_pcm16(16000, 1600, 440.0f);
+    const auto rmm = run_decide(
+        "{\"state\":\"Inspect <|image|> and <|audio|> timeout=90000ms.\",\"normalize_state\":true,"
+        "\"choice_perms\":2,\"sandwich_ask\":true,\"media\":["
+        "{\"type\":\"image\",\"format\":\"png\",\"data\":\"" + encode_base64(png) + "\"},"
+        "{\"type\":\"audio\",\"format\":\"wav\",\"data\":\"" + encode_base64(wav) + "\"}],"
+        "\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Status?\",\"criteria\":" +
+        crit_json + "}}}");
+    assert(rmm.http_status == 200);
+  }
+
+  // HTTP 400 fail-closed validation on non-bool normalize_state.
+  for (const char* bad_ns : {"\"on\"", "\"off\"", "1", "[]", "{}"}) {
+    const auto rb = run_decide(
+        std::string("{\"state\":\"Check\",\"normalize_state\":") + bad_ns +
+        ",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":[\"a\",\"b\"]}}}");
+    assert(rb.http_status == 400);
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+  std::printf("[PASS] test_wave1c_normalize_state\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2622,6 +2874,7 @@ int main() {
   test_http_video_and_pdf_ingest_and_fail_closed();
   test_fleet_readiness_capacity_scope_and_high_water();
   test_wave1a_cyclic_perms_and_sandwich_ask();
+  test_wave1c_normalize_state();
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

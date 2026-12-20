@@ -478,6 +478,7 @@ struct NanoMmServerConfig {
   bool loop_passes_explicit{false};
   int32_t choice_perms{1};  // 0=auto min(K, 4), 1=off (exact parity), 2..10=cyclic rotations
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
+  StateNormalizeMode normalize_state{StateNormalizeMode::Off};
   uint64_t max_body_bytes{32ull << 20};
   std::vector<uint8_t> scope_hmac_key;
   bool require_authenticated_scope{false};
@@ -789,6 +790,7 @@ class NanoMmServer {
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
     out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
+    out += ",\"normalize_state\":" + json_quote(state_normalize_mode_name(cfg_.normalize_state));
     out += ",\"prompt_style\":" + json_quote(prompt_style_);
     out += ",\"route_path\":" + json_quote(cfg_.route_path);
     out += ",\"route_profile_loaded\":" + std::string(route_profile_.loaded() ? "true" : "false");
@@ -2696,6 +2698,18 @@ class NanoMmServer {
       }
       req_sandwich_ask = *b;
     }
+    std::optional<bool> req_normalize_state;
+    if (const auto* nv = root.get("normalize_state"); nv && !nv->is_null()) {
+      const auto* b = nv->as_bool();
+      if (!b) {
+        return error_result(400, "normalize_state must be a boolean", "invalid_request_error");
+      }
+      req_normalize_state = *b;
+    }
+    const bool eff_normalize =
+        req_normalize_state.has_value()
+            ? *req_normalize_state
+            : (cfg_.normalize_state == StateNormalizeMode::On);
 
     // Optional per-request substrate overrides (validated fail-closed).
     std::string req_route_path = cfg_.route_path;
@@ -2762,6 +2776,8 @@ class NanoMmServer {
     if (!parsed_media.extracted_text.empty()) {
       state_raw += "\n" + parsed_media.extracted_text;
     }
+    const std::string state_model =
+        eff_normalize ? normalize_state_for_model(state_raw) : state_raw;
 
     // Validate top-level temps map.
     const auto* temps_v = root.get("temps");
@@ -2822,7 +2838,7 @@ class NanoMmServer {
     std::vector<kps::keel::gemma4::MediaInsertionItem> base_items;
     int prep_status = 200;
     std::string prep_err;
-    if (!prepare_sequence(state_raw, parsed_media, base_seq, base_items, prep_status, prep_err)) {
+    if (!prepare_sequence(state_model, parsed_media, base_seq, base_items, prep_status, prep_err)) {
       return error_result(prep_status, prep_err, "invalid_request_error");
     }
 
@@ -2931,13 +2947,13 @@ class NanoMmServer {
             }
             std::array<std::vector<double>, 5> gp;
             const bool eff_sandwich = should_sandwich_ask(
-                cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
+                cfg_.sandwich_ask, req_sandwich_ask, state_model, !parsed_media.payloads.empty());
             for (size_t gi = 0; gi < 5u; ++gi) {
               const auto [attr_ask, attr_opts] = route_attr_prompt(gi);
               ChoiceLmRawOut g_out;
               int est = 200;
               std::string eerr;
-              if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, attr_ask,
+              if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_model, attr_ask,
                                       attr_opts, parsed_media, loop_passes,
                                       http_req.transport_cancelled, g_out, est, eerr,
                                       eff_sandwich)) {
@@ -2989,9 +3005,14 @@ class NanoMmServer {
         if (!profile_route) {
           std::string eff_state;
           std::string ferr;
-          if (!apply_structured_facts(state_raw, q.get("facts"), eff_state, ferr)) {
+          const auto* facts_v = q.get("facts");
+          if (!apply_structured_facts(state_raw, facts_v, eff_state, ferr)) {
             return error_result(400, ferr, "invalid_request_error");
           }
+          const bool has_facts = (facts_v && !facts_v->is_null());
+          const std::string eff_state_model =
+              eff_normalize ? (has_facts ? normalize_state_for_model(eff_state) : state_model)
+                            : eff_state;
           const bool legacy_route =
               is_route_ask && req_route_path != "direct" && route_profile_.loaded() &&
               !route_profile_.has_full_profile();
@@ -3003,14 +3024,15 @@ class NanoMmServer {
             pairs.emplace_back(label, glosses[i]);
           }
           const bool eff_sandwich = should_sandwich_ask(
-              cfg_.sandwich_ask, req_sandwich_ask, eff_state, !parsed_media.payloads.empty());
+              cfg_.sandwich_ask, req_sandwich_ask, eff_state_model,
+              !parsed_media.payloads.empty());
           eff_perms = resolve_effective_choice_perms(req_choice_perms, keys.size());
           if (eff_perms <= 1u) {
             ChoiceLmRawOut c_out;
             int est = 200;
             std::string eerr;
-            if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, eff_state, ask, pairs,
-                                    parsed_media, loop_passes, http_req.transport_cancelled,
+            if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, eff_state_model, ask,
+                                    pairs, parsed_media, loop_passes, http_req.transport_cancelled,
                                     c_out, est, eerr, eff_sandwich)) {
               if (est == 503) return busy_result();
               return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
@@ -3040,8 +3062,8 @@ class NanoMmServer {
             uint32_t pref_cached = 0u;
             int est = 200;
             std::string eerr;
-            if (!eval_choice_lm_perms(scope, scope_ns, allow_shared_cache, eff_state, ask, pairs,
-                                      shifts, parsed_media, loop_passes, eff_sandwich,
+            if (!eval_choice_lm_perms(scope, scope_ns, allow_shared_cache, eff_state_model, ask,
+                                      pairs, shifts, parsed_media, loop_passes, eff_sandwich,
                                       http_req.transport_cancelled, perm_outs, pref_cached, est,
                                       eerr)) {
               if (est == 503) return busy_result();
@@ -3142,9 +3164,14 @@ class NanoMmServer {
         if (is_urg) {
           std::string premise;
           std::string ferr;
-          if (!apply_structured_facts(state_raw, q.get("facts"), premise, ferr)) {
+          const auto* facts_v = q.get("facts");
+          if (!apply_structured_facts(state_raw, facts_v, premise, ferr)) {
             return error_result(400, ferr, "invalid_request_error");
           }
+          const bool has_facts = (facts_v && !facts_v->is_null());
+          const std::string premise_model =
+              eff_normalize ? (has_facts ? normalize_state_for_model(premise) : state_model)
+                            : premise;
           const std::string ask_eff =
               trim_ws(ask).empty() ? std::string("How urgent is this?") : ask;
           std::vector<std::pair<std::string, std::string>> urg_opts;
@@ -3153,13 +3180,14 @@ class NanoMmServer {
             urg_opts.emplace_back(std::string(kUrgencyDefault[i]), std::string(kUrgencyDescs[i]));
           }
           const bool eff_sandwich = should_sandwich_ask(
-              cfg_.sandwich_ask, req_sandwich_ask, premise, !parsed_media.payloads.empty());
+              cfg_.sandwich_ask, req_sandwich_ask, premise_model, !parsed_media.payloads.empty());
           ChoiceLmRawOut u_out;
           int est = 200;
           std::string eerr;
-          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, premise, ask_eff, urg_opts,
-                                  parsed_media, loop_passes, http_req.transport_cancelled,
-                                  u_out, est, eerr, eff_sandwich)) {
+          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, premise_model, ask_eff,
+                                  urg_opts, parsed_media, loop_passes,
+                                  http_req.transport_cancelled, u_out, est, eerr,
+                                  eff_sandwich)) {
             if (est == 503) return busy_result();
             return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
           }
@@ -3209,11 +3237,11 @@ class NanoMmServer {
           const std::string ask_eff =
               trim_ws(ask).empty() ? std::string("Choose the best matching rating.") : ask;
           const bool eff_sandwich = should_sandwich_ask(
-              cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
+              cfg_.sandwich_ask, req_sandwich_ask, state_model, !parsed_media.payloads.empty());
           ChoiceLmRawOut s_out;
           int est = 200;
           std::string eerr;
-          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, pairs,
+          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_model, ask_eff, pairs,
                                   parsed_media, loop_passes, http_req.transport_cancelled,
                                   s_out, est, eerr, eff_sandwich)) {
             if (est == 503) return busy_result();
@@ -3305,11 +3333,11 @@ class NanoMmServer {
             {"no", no_desc.empty() ? "No" : ("No — " + no_desc)},
         };
         const bool eff_sandwich = should_sandwich_ask(
-            cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
+            cfg_.sandwich_ask, req_sandwich_ask, state_model, !parsed_media.payloads.empty());
         ChoiceLmRawOut n_out;
         int est = 200;
         std::string eerr;
-        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, opts,
+        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_model, ask_eff, opts,
                                 parsed_media, loop_passes, http_req.transport_cancelled,
                                 n_out, est, eerr, eff_sandwich)) {
           if (est == 503) return busy_result();

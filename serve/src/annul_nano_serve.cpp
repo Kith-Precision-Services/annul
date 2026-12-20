@@ -76,6 +76,7 @@ void print_usage(const char* argv0) {
       << "  --loop-passes <N>              Default T=1 upper-layer loop passes 1..6 (default: 1)\n"
       << "  --choice-perms <N>             Cyclic option-permutation readout 0..10 (0=auto, 1=off; default: 1)\n"
       << "  --sandwich-ask <off|auto|on>   Prepend QUESTION before long state/media (auto: >900 chars or media; default: off)\n"
+      << "  --normalize-state <off|on>     Normalize state text for model readout only (default: off)\n"
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
       << "  --slots <N>                    Concurrent KV slots 1..16 (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
@@ -211,6 +212,18 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         opts.srv.sandwich_ask = kps::serve::nano_mm::SandwichAskMode::On;
       } else {
         err = "invalid --sandwich-ask (expected off|auto|on): " + std::string(v);
+        return false;
+      }
+    } else if (arg == "--normalize-state") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      const std::string lv = kps::serve::nano_mm::ascii_lower(v);
+      if (lv == "off") {
+        opts.srv.normalize_state = kps::serve::nano_mm::StateNormalizeMode::Off;
+      } else if (lv == "on") {
+        opts.srv.normalize_state = kps::serve::nano_mm::StateNormalizeMode::On;
+      } else {
+        err = "invalid --normalize-state (expected off|on): " + std::string(v);
         return false;
       }
     } else if (arg == "--max-body-bytes") {
