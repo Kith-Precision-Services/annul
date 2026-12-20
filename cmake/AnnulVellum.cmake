@@ -466,6 +466,11 @@ if(ANNUL_BUILD_TESTS)
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_engine_test)
     target_compile_definitions(annul_muse_engine_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
+  annul_add_vellum_test(annul_muse_lm_head_shortlist_test
+    "keel/tests/muse_lm_head_shortlist_test.cpp")
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_lm_head_shortlist_test)
+    target_compile_definitions(annul_muse_lm_head_shortlist_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
   if(TARGET annul_serve_vellum_http)
     annul_add_vellum_test(annul_hearth_server_test
       "serve/tests/hearth_server_test.cpp"

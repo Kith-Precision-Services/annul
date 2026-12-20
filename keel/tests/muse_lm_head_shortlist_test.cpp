@@ -1,0 +1,984 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Unit, exactness, edge-case, Metal parity, and Metal microbenchmark test for
+// Zero-Scale Split Bit-Plane 2-Bit lm_head Shortlist (k_muse_lm_head_*).
+
+#include "kps/keel/muse_glimmer_engine.hpp"
+#include "kps/keel/muse_lm_head_shortlist.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+using namespace kps::keel;
+using namespace kps::keel::lm_head_sl;
+
+namespace {
+
+struct DetRng {
+  uint64_t state;
+  explicit DetRng(uint64_t seed) : state(seed) {}
+  uint64_t next_u64() {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31u);
+  }
+  float next_normal(float scale = 1.0f) {
+    const double u1 = std::max(1e-12, static_cast<double>(next_u64() >> 11u) * (1.0 / 9007199254740992.0));
+    const double u2 = static_cast<double>(next_u64() >> 11u) * (1.0 / 9007199254740992.0);
+    return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2)) * scale;
+  }
+};
+
+uint16_t f32_to_bf16(float f) {
+  uint32_t x = 0;
+  std::memcpy(&x, &f, 4);
+  const uint32_t lsb = (x >> 16u) & 1u;
+  x += 0x7FFFu + lsb;
+  return static_cast<uint16_t>(x >> 16u);
+}
+
+void quant_matrix_q8_soa(
+    const std::vector<float>& w_f32,
+    int32_t V,
+    int32_t D,
+    int32_t d_stride,
+    std::vector<int8_t>& w_qs,
+    std::vector<uint16_t>& w_d) {
+  const int32_t nblk = D / 32;
+  w_qs.assign(static_cast<size_t>(V) * D, 0);
+  w_d.assign(static_cast<size_t>(V) * d_stride, 0u);
+  const unsigned nt = std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+  auto worker = [&](int32_t r0, int32_t r1) {
+    for (int32_t r = r0; r < r1; ++r) {
+      const float* src = w_f32.data() + static_cast<size_t>(r) * D;
+      int8_t* qdst = w_qs.data() + static_cast<size_t>(r) * D;
+      uint16_t* ddst = w_d.data() + static_cast<size_t>(r) * d_stride;
+      for (int32_t b = 0; b < nblk; ++b) {
+        const float* blk = src + static_cast<size_t>(b) * 32u;
+        float amax = 0.0f;
+        for (int32_t i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(blk[i]));
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        ddst[b] = f32_to_f16(d);
+        for (int32_t i = 0; i < 32; ++i) {
+          qdst[b * 32 + i] = static_cast<int8_t>(std::clamp(static_cast<int32_t>(std::lround(blk[i] * id)), -127, 127));
+        }
+      }
+    }
+  };
+  if (V >= 1024 && nt > 1u) {
+    std::vector<std::thread> ths;
+    const int32_t chunk = (V + static_cast<int32_t>(nt) - 1) / static_cast<int32_t>(nt);
+    for (unsigned t = 0; t < nt; ++t) {
+      const int32_t rb = static_cast<int32_t>(t) * chunk;
+      const int32_t re = std::min(V, rb + chunk);
+      if (rb < re) ths.emplace_back(worker, rb, re);
+    }
+    for (auto& th : ths) th.join();
+  } else {
+    worker(0, V);
+  }
+}
+
+void build_unit_sphere_q8_parallel(
+    int32_t V,
+    int32_t D,
+    int32_t d_stride,
+    uint64_t seed,
+    std::vector<int8_t>& w_qs,
+    std::vector<uint16_t>& w_d) {
+  const int32_t nblk = D / 32;
+  w_qs.assign(static_cast<size_t>(V) * D, 0);
+  w_d.assign(static_cast<size_t>(V) * d_stride, 0u);
+  const float target_norm = std::sqrt(static_cast<float>(D)) * (1.0f / 16.0f);  // std = 1/16
+  const unsigned nt = std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+  auto worker = [&](int32_t r0, int32_t r1) {
+    std::vector<float> row(static_cast<size_t>(D));
+    for (int32_t r = r0; r < r1; ++r) {
+      DetRng rng(seed ^ (static_cast<uint64_t>(r) * 0x9e3779b97f4a7c15ull));
+      double sq = 0.0;
+      for (int32_t c = 0; c < D; ++c) {
+        const float v = rng.next_normal(1.0f);
+        row[static_cast<size_t>(c)] = v;
+        sq += static_cast<double>(v) * static_cast<double>(v);
+      }
+      const float sc = target_norm / static_cast<float>(std::sqrt(sq));
+      int8_t* qdst = w_qs.data() + static_cast<size_t>(r) * D;
+      uint16_t* ddst = w_d.data() + static_cast<size_t>(r) * d_stride;
+      for (int32_t b = 0; b < nblk; ++b) {
+        float amax = 0.0f;
+        for (int32_t i = 0; i < 32; ++i) {
+          const float v = row[static_cast<size_t>(b * 32 + i)] * sc;
+          row[static_cast<size_t>(b * 32 + i)] = v;
+          amax = std::max(amax, std::fabs(v));
+        }
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        ddst[b] = f32_to_f16(d);
+        for (int32_t i = 0; i < 32; ++i) {
+          qdst[b * 32 + i] = static_cast<int8_t>(std::clamp(
+              static_cast<int32_t>(std::lround(row[static_cast<size_t>(b * 32 + i)] * id)), -127, 127));
+        }
+      }
+    }
+  };
+  std::vector<std::thread> ths;
+  const int32_t chunk = (V + static_cast<int32_t>(nt) - 1) / static_cast<int32_t>(nt);
+  for (unsigned t = 0; t < nt; ++t) {
+    const int32_t rb = static_cast<int32_t>(t) * chunk;
+    const int32_t re = std::min(V, rb + chunk);
+    if (rb < re) ths.emplace_back(worker, rb, re);
+  }
+  for (auto& th : ths) th.join();
+}
+
+void make_planted_hidden_state(
+    const int8_t* w_qs,
+    const uint16_t* w_d,
+    int32_t V,
+    int32_t D,
+    int32_t d_stride,
+    DetRng& rng,
+    std::vector<float>& out_x) {
+  // Construct a realistic RMS-normed final hidden state aligned with ~8 active vocab directions
+  // (strong top-1 plus realistic top-64 tail competing over Gaussian background).
+  out_x.assign(static_cast<size_t>(D), 0.0f);
+  const int32_t nblk = D / 32;
+  for (int32_t c = 0; c < D; ++c) out_x[static_cast<size_t>(c)] = rng.next_normal(0.08f);
+  const int32_t n_sig = 12;
+  for (int32_t k = 0; k < n_sig; ++k) {
+    const int32_t tok = static_cast<int32_t>(rng.next_u64() % static_cast<uint64_t>(V));
+    const float w = (k == 0) ? 0.90f : (0.55f * std::pow(0.86f, static_cast<float>(k)));
+    const int8_t* qr = w_qs + static_cast<size_t>(tok) * D;
+    const uint16_t* dr = w_d + static_cast<size_t>(tok) * d_stride;
+    for (int32_t b = 0; b < nblk; ++b) {
+      const float d = f16_to_f32(dr[b]);
+      for (int32_t i = 0; i < 32; ++i) {
+        out_x[static_cast<size_t>(b * 32 + i)] += w * d * static_cast<float>(qr[b * 32 + i]);
+      }
+    }
+  }
+  double sq = 0.0;
+  for (float v : out_x) sq += static_cast<double>(v) * static_cast<double>(v);
+  const float inv = static_cast<float>(std::sqrt(static_cast<double>(D) / std::max(1e-12, sq)));
+  for (float& v : out_x) v *= inv;
+}
+
+void test_bit_helpers() {
+  for (uint32_t s4 = 0; s4 < 16u; ++s4) {
+    const uint32_t p = unpack_1b_nibble_i8x4(s4);
+    for (int32_t b = 0; b < 4; ++b) {
+      const int32_t got = static_cast<int8_t>((p >> (b * 8)) & 0xFFu);
+      const int32_t exp = ((s4 >> b) & 1u) ? 1 : -1;
+      assert(got == exp);
+    }
+  }
+  for (uint32_t m4 = 0; m4 < 16u; ++m4) {
+    for (uint32_t s4 = 0; s4 < 16u; ++s4) {
+      const uint32_t p = unpack_2b_nibble_i8x4(s4, m4);
+      for (int32_t b = 0; b < 4; ++b) {
+        const int32_t got = static_cast<int8_t>((p >> (b * 8)) & 0xFFu);
+        const int32_t mag = ((m4 >> b) & 1u) ? 10 : 3;
+        const int32_t exp = ((s4 >> b) & 1u) ? mag : -mag;
+        assert(got == exp);
+      }
+    }
+  }
+  const float vals[] = {-1e10f, -3.5f, -1e-6f, -0.0f, 0.0f, 1e-6f, 3.5f, 1e10f};
+  uint32_t prev = 0u;
+  for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
+    const uint32_t k = float_to_ordered_u32(vals[i]);
+    if (i > 0) assert(k > prev);
+    const float rt = ordered_u32_to_float(k);
+    assert(rt == vals[i]);
+    prev = k;
+  }
+  assert(float_to_ordered_u32(std::numeric_limits<float>::quiet_NaN()) == 0u);
+  assert(float_to_ordered_u32(std::numeric_limits<float>::infinity()) == 0u);
+  std::printf("[PASS] test_bit_helpers\n");
+}
+
+void test_pack_and_host_edge_cases() {
+  DetRng rng(42);
+  const int32_t V = 512, D = 128, d_stride = 16;
+  std::vector<float> w_f32(static_cast<size_t>(V) * D);
+  for (int32_t r = 0; r < V; ++r) {
+    const float row_gain = 0.05f + 0.002f * static_cast<float>(r % 17);
+    for (int32_t c = 0; c < D; ++c) w_f32[static_cast<size_t>(r) * D + c] = rng.next_normal(row_gain);
+  }
+  std::vector<int8_t> w_qs;
+  std::vector<uint16_t> w_d;
+  quant_matrix_q8_soa(w_f32, V, D, d_stride, w_qs, w_d);
+
+  std::vector<uint16_t> w_bf16(w_f32.size());
+  for (size_t i = 0; i < w_f32.size(); ++i) w_bf16[i] = f32_to_bf16(w_f32[i]);
+
+  const BitPlaneLayout L = compute_bitplane_layout(V, D);
+  std::vector<uint8_t> bp_q8(L.total_bytes, 0u), bp_bf16(L.total_bytes, 0u);
+  pack_bitplanes_from_q8_soa(w_qs.data(), w_d.data(), V, D, d_stride, bp_q8.data(), 2u);
+  pack_bitplanes_from_bf16(w_bf16.data(), V, D, bp_bf16.data(), 2u);
+  const uint16_t* rs_q8 = reinterpret_cast<const uint16_t*>(bp_q8.data() + L.row_scale_off);
+  const uint16_t* rs_bf16 = reinterpret_cast<const uint16_t*>(bp_bf16.data() + L.row_scale_off);
+  for (int32_t r = 0; r < V; ++r) {
+    const float s1 = f16_to_f32(rs_q8[r]);
+    const float s2 = f16_to_f32(rs_bf16[r]);
+    assert(std::fabs(s1 - s2) < 0.005f);
+  }
+
+  // Test forced IDs (duplicates + out-of-range + valid), sentinel values, and exactness.
+  std::vector<float> x(static_cast<size_t>(D));
+  for (float& v : x) v = rng.next_normal(1.0f);
+  std::vector<float> full(static_cast<size_t>(V)), sl(static_cast<size_t>(V));
+  auto r_full = run_host_shortlist_q8(
+      bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+      MuseLmHeadShortlistMode::Off, 256, 64, 0.0f, 0.5f, 30.0f, nullptr, 0, full.data());
+  assert(r_full.fell_back_full);
+
+  const int32_t raw_force[6] = {7, 7, -1, 99999, 123, 511};
+  auto r_sl = run_host_shortlist_q8(
+      bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+      MuseLmHeadShortlistMode::OneTwoBit, 256, 64, 0.0f, 0.5f, 30.0f, raw_force, 6, sl.data());
+  assert(!r_sl.fell_back_full);
+  int32_t n_exact = 0, n_sent = 0;
+  for (int32_t r = 0; r < V; ++r) {
+    if (sl[r] == kLmHeadShortlistSentinel) {
+      ++n_sent;
+    } else {
+      assert(sl[r] == full[r]);  // bit-identical exact Q8_0 logit
+      ++n_exact;
+    }
+  }
+  assert(n_exact >= 64 && n_exact <= 67 && n_exact + n_sent == V);
+  assert(sl[7] == full[7] && sl[123] == full[123] && sl[511] == full[511]);
+
+  // Margin guard fallback triggers exact full Q8_0 output.
+  auto r_fb = run_host_shortlist_q8(
+      bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+      MuseLmHeadShortlistMode::OneTwoBit, 256, 64, 1e6f, 0.5f, 30.0f, nullptr, 0, sl.data());
+  assert(r_fb.fell_back_full);
+  assert(r_fb.argmax == r_full.argmax);
+  for (int32_t r = 0; r < V; ++r) assert(sl[r] == full[r]);
+
+  // N_in <= K edge case + all-tie edge case.
+  std::vector<float> zero_x(static_cast<size_t>(D), 0.0f);
+  auto r_tie = run_host_shortlist_q8(
+      bp_q8.data(), w_qs.data(), w_d.data(), d_stride, zero_x.data(), 1, V, D,
+      MuseLmHeadShortlistMode::TwoBit, 512, 512, 0.0f, 1.0f, 0.0f, nullptr, 0, sl.data());
+  assert(!r_tie.fell_back_full && r_tie.margins[0] > 1e20f);
+  for (int32_t r = 0; r < V; ++r) assert(sl[r] == 0.0f);
+
+  std::printf("[PASS] test_pack_and_host_edge_cases\n");
+}
+
+void test_host_recall_and_exactness(int32_t V, int32_t D, int32_t n_toks, int32_t k1, int32_t k2) {
+  const int32_t nblk = D / 32;
+  const int32_t d_stride = static_cast<int32_t>(align_up(static_cast<size_t>(nblk), 16u));
+  std::vector<int8_t> w_qs;
+  std::vector<uint16_t> w_d;
+  build_unit_sphere_q8_parallel(V, D, d_stride, 0xA11CE5EEDULL, w_qs, w_d);
+  const BitPlaneLayout L = compute_bitplane_layout(V, D);
+  std::vector<uint8_t> bp(L.total_bytes, 0u);
+  pack_bitplanes_from_q8_soa(w_qs.data(), w_d.data(), V, D, d_stride, bp.data());
+
+  DetRng rng(0xBEEFC0DEULL);
+  int32_t top1_hits_1b2b = 0, top1_hits_2b = 0;
+  int64_t top64_hits_1b2b = 0, top64_hits_2b = 0;
+  std::vector<float> full(static_cast<size_t>(V)), sl(static_cast<size_t>(V));
+  for (int32_t t = 0; t < n_toks; ++t) {
+    std::vector<float> x;
+    make_planted_hidden_state(w_qs.data(), w_d.data(), V, D, d_stride, rng, x);
+    auto rf = run_host_shortlist_q8(
+        bp.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+        MuseLmHeadShortlistMode::Off, k1, k2, 0.0f, 0.5f, 30.0f, nullptr, 0, full.data());
+    std::vector<std::pair<float, int32_t>> top64;
+    top64.reserve(static_cast<size_t>(V));
+    for (int32_t r = 0; r < V; ++r) top64.emplace_back(full[r], r);
+    std::partial_sort(top64.begin(), top64.begin() + 64, top64.end(),
+                      [](const auto& a, const auto& b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                      });
+
+    auto r1 = run_host_shortlist_q8(
+        bp.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+        MuseLmHeadShortlistMode::OneTwoBit, k1, k2, 0.0f, 0.5f, 30.0f, nullptr, 0, sl.data());
+    if (r1.argmax[0] == rf.argmax[0]) ++top1_hits_1b2b;
+    for (int32_t i = 0; i < 64; ++i) {
+      const int32_t id = top64[static_cast<size_t>(i)].second;
+      if (sl[id] != kLmHeadShortlistSentinel) {
+        assert(sl[id] == full[id]);
+        ++top64_hits_1b2b;
+      }
+    }
+
+    auto r2 = run_host_shortlist_q8(
+        bp.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+        MuseLmHeadShortlistMode::TwoBit, k1, k2, 0.0f, 0.5f, 30.0f, nullptr, 0, sl.data());
+    if (r2.argmax[0] == rf.argmax[0]) ++top1_hits_2b;
+    for (int32_t i = 0; i < 64; ++i) {
+      const int32_t id = top64[static_cast<size_t>(i)].second;
+      if (sl[id] != kLmHeadShortlistSentinel) {
+        assert(sl[id] == full[id]);
+        ++top64_hits_2b;
+      }
+    }
+  }
+  const double t1_1b2b = 100.0 * top1_hits_1b2b / n_toks;
+  const double t64_1b2b = 100.0 * top64_hits_1b2b / (n_toks * 64.0);
+  const double t1_2b = 100.0 * top1_hits_2b / n_toks;
+  const double t64_2b = 100.0 * top64_hits_2b / (n_toks * 64.0);
+  std::printf("[PASS] host_recall [V=%d,D=%d,n=%d,K1=%d,K2=%d]: 1b2b t1=%.2f%% t64=%.2f%% | 2b t1=%.2f%% t64=%.2f%%\n",
+              V, D, n_toks, k1, k2, t1_1b2b, t64_1b2b, t1_2b, t64_2b);
+  assert(top1_hits_1b2b == n_toks);
+  assert(top1_hits_2b == n_toks);
+  assert(t64_1b2b >= 95.0);
+  assert(t64_2b >= 98.0);
+}
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+struct StTensor {
+  std::string name;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+StTensor make_bf16_rand(const std::string& name, std::vector<int64_t> shape, DetRng& rng, float scale) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= static_cast<size_t>(d);
+  StTensor t{name, std::move(shape), std::vector<uint8_t>(n * 2u)};
+  uint16_t* dst = reinterpret_cast<uint16_t*>(t.bytes.data());
+  for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(rng.next_normal(scale));
+  return t;
+}
+
+StTensor make_bf16_const(const std::string& name, std::vector<int64_t> shape, float val) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= static_cast<size_t>(d);
+  StTensor t{name, std::move(shape), std::vector<uint8_t>(n * 2u)};
+  uint16_t* dst = reinterpret_cast<uint16_t*>(t.bytes.data());
+  const uint16_t bv = f32_to_bf16(val);
+  for (size_t i = 0; i < n; ++i) dst[i] = bv;
+  return t;
+}
+
+std::vector<uint8_t> serialize_safetensors(const std::vector<StTensor>& ts) {
+  std::ostringstream hdr;
+  hdr << "{";
+  size_t off = 0;
+  for (size_t i = 0; i < ts.size(); ++i) {
+    if (i > 0) hdr << ",";
+    const auto& t = ts[i];
+    hdr << "\"" << t.name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+    for (size_t j = 0; j < t.shape.size(); ++j) {
+      if (j > 0) hdr << ",";
+      hdr << t.shape[j];
+    }
+    hdr << "],\"data_offsets\":[" << off << "," << (off + t.bytes.size()) << "]}";
+    off += t.bytes.size();
+  }
+  hdr << "}";
+  std::string hs = hdr.str();
+  while ((hs.size() + 8u) % 8u != 0u) hs.push_back(' ');
+  const uint64_t hlen = hs.size();
+  std::vector<uint8_t> blob;
+  blob.reserve(8u + hlen + off);
+  blob.insert(blob.end(), reinterpret_cast<const uint8_t*>(&hlen),
+              reinterpret_cast<const uint8_t*>(&hlen) + 8u);
+  blob.insert(blob.end(), hs.begin(), hs.end());
+  for (const auto& t : ts) blob.insert(blob.end(), t.bytes.begin(), t.bytes.end());
+  return blob;
+}
+
+void test_metal_engine_integration(const char* metal_dir) {
+  MuseGlimmerArchConfig arch{};
+  arch.dim = 128;
+  arch.intermediate_size = 256;
+  arch.n_layers = 2;
+  arch.n_heads = 16;
+  arch.n_kv_heads = 1;
+  arch.head_dim = 128;
+  arch.vocab_size = 512;
+  arch.sliding_window = 16;
+  arch.qk_scale_factor = 1.0f;
+  arch.output_multiplier = 0.5f;
+  arch.final_logit_softcapping = 30.0f;
+  arch.rms_norm_eps = 1e-6f;
+  arch.post_norm_eps = 1e-6f;
+  arch.is_sliding = {true, false};
+  arch.layer_rope_theta = {10000.0f, 0.0f};
+
+  DetRng rng(0xD35E7ULL);
+  std::vector<StTensor> ts;
+  ts.push_back(make_bf16_rand("model.language_model.embed_tokens.weight", {arch.vocab_size, arch.dim}, rng, 0.2f));
+  ts.push_back(make_bf16_const("model.language_model.norm.weight", {arch.dim}, 1.0f));
+  ts.push_back(make_bf16_rand("lm_head.weight", {arch.vocab_size, arch.dim}, rng, 0.1f));
+  for (int32_t l = 0; l < arch.n_layers; ++l) {
+    const std::string p = "model.language_model.layers." + std::to_string(l);
+    ts.push_back(make_bf16_const(p + ".input_layernorm.weight", {arch.dim}, 0.0f));
+    ts.push_back(make_bf16_const(p + ".post_attention_layernorm.weight", {arch.dim}, 0.0f));
+    ts.push_back(make_bf16_const(p + ".pre_feedforward_layernorm.weight", {arch.dim}, 0.0f));
+    ts.push_back(make_bf16_const(p + ".post_feedforward_layernorm.weight", {arch.dim}, 0.0f));
+    ts.push_back(make_bf16_rand(p + ".self_attn.q_proj.weight", {arch.n_heads * arch.head_dim, arch.dim}, rng, 0.05f));
+    ts.push_back(make_bf16_rand(p + ".self_attn.gate_proj.weight", {arch.n_heads * arch.head_dim, arch.dim}, rng, 0.05f));
+    ts.push_back(make_bf16_rand(p + ".self_attn.k_proj.weight", {arch.n_kv_heads * arch.head_dim, arch.dim}, rng, 0.05f));
+    ts.push_back(make_bf16_rand(p + ".self_attn.v_proj.weight", {arch.n_kv_heads * arch.head_dim, arch.dim}, rng, 0.05f));
+    ts.push_back(make_bf16_rand(p + ".self_attn.o_proj.weight", {arch.dim, arch.n_heads * arch.head_dim}, rng, 0.05f));
+    ts.push_back(make_bf16_rand(p + ".mlp.gate_proj.weight", {arch.intermediate_size, arch.dim}, rng, 0.05f));
+    ts.push_back(make_bf16_rand(p + ".mlp.up_proj.weight", {arch.intermediate_size, arch.dim}, rng, 0.05f));
+    ts.push_back(make_bf16_rand(p + ".mlp.down_proj.weight", {arch.dim, arch.intermediate_size}, rng, 0.05f));
+  }
+  const auto blob = serialize_safetensors(ts);
+
+  auto make_opts = [&](MuseLmHeadShortlistMode mode, int32_t k, float margin, bool graphs) {
+    MuseInitOptions o{};
+    o.max_ctx = 128;
+    o.max_batch = 32;
+    o.max_slots = 4;
+    o.elastic_kv = false;
+    o.use_graphs = graphs;
+    o.weight_mode = MuseWeightMode::Mxfp4;
+    o.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+    o.lm_head_shortlist_mode = mode;
+    o.lm_head_shortlist_k = k;
+    o.lm_head_shortlist_k1 = 256;
+    o.lm_head_shortlist_min_vocab = 0;
+    o.lm_head_shortlist_margin_min = margin;
+    if (metal_dir) o.hsaco_path = metal_dir;
+    return o;
+  };
+
+  std::string err;
+  MuseGlimmerEngine eng_full, eng_sl, eng_mg;
+  assert(eng_full.init(make_opts(MuseLmHeadShortlistMode::Off, 64, 0.0f, true), err));
+  assert(eng_full.load_from_memory(blob, arch, err));
+  assert(!eng_full.lm_head_shortlist_active());
+
+  assert(eng_sl.init(make_opts(MuseLmHeadShortlistMode::Auto, 64, 0.0f, true), err));
+  assert(eng_sl.load_from_memory(blob, arch, err));
+  assert(eng_sl.lm_head_shortlist_active());
+  assert(eng_sl.lm_head_shortlist_bytes() > 0u);
+
+  const std::vector<int32_t> prompt = {1, 7, 13, 42};
+  int32_t t_full = -1, t_full_prompt = -1, t_sl = -1, t_exact = -1;
+  std::vector<float> l_full, l_sl, l_exact;
+  assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
+  t_full = t_full_prompt;
+  assert(eng_sl.prefill_slot(0, prompt, t_sl, &l_sl, err));
+  int32_t n_exact_cnt = 0;
+  for (int32_t r = 0; r < arch.vocab_size; ++r) {
+    if (l_sl[r] != kLmHeadShortlistSentinel) {
+      assert(std::fabs(l_sl[r] - l_full[r]) < 1e-4f);
+      ++n_exact_cnt;
+    }
+  }
+  assert(n_exact_cnt == 64);
+
+  // ScopedExactLmHead returns full exact logits even on shortlist-enabled engine (with graphs!).
+  eng_sl.reset_slot(0);
+  {
+    MuseGlimmerEngine::ScopedExactLmHead guard(eng_sl);
+    assert(eng_sl.prefill_slot(0, prompt, t_exact, &l_exact, err));
+  }
+  assert(t_exact == t_full);
+  for (int32_t r = 0; r < arch.vocab_size; ++r) assert(std::fabs(l_exact[r] - l_full[r]) < 1e-5f);
+
+  // Decode M=1 graph record + replay with shortlist enabled.
+  const int32_t one[1] = {5};
+  assert(eng_sl.prefill_slot(0, one, t_sl, &l_sl, err));
+  assert(eng_full.prefill_slot(0, one, t_full, &l_full, err));
+  for (int32_t r = 0; r < arch.vocab_size; ++r) {
+    if (l_sl[r] != kLmHeadShortlistSentinel) {
+      assert(std::fabs(l_sl[r] - l_full[r]) < 1e-4f);
+    }
+  }
+
+  // Tree verify guarantees draft token IDs appear with exact Q8_0 logits (graph record + replay!).
+  solospec::VellumTreePlan plan{};
+  plan.base_pos = eng_sl.slot_pos(0);
+  plan.n_nodes = 4;
+  plan.token_ids[0] = 9;
+  plan.token_ids[1] = 111;
+  plan.token_ids[2] = 222;
+  plan.token_ids[3] = 511;
+  plan.parent_idx[0] = -1;
+  plan.parent_idx[1] = 0;
+  plan.parent_idx[2] = 0;
+  plan.parent_idx[3] = 1;
+  assert(plan.rebuild_metadata() && plan.validate());
+  std::vector<float> tv_full, tv_sl;
+  assert(eng_full.forward_tree_verify(0, plan, tv_full, err));
+  assert(eng_sl.forward_tree_verify(0, plan, tv_sl, err));
+  for (int32_t m = 0; m < plan.n_nodes; ++m) {
+    const size_t base = static_cast<size_t>(m) * arch.vocab_size;
+    for (int32_t j = 0; j < plan.n_nodes; ++j) {
+      const int32_t fid = plan.token_ids[static_cast<size_t>(j)];
+      assert(tv_sl[base + fid] != kLmHeadShortlistSentinel);
+      assert(std::fabs(tv_sl[base + fid] - tv_full[base + fid]) < 2e-2f);
+    }
+  }
+  // Replay the cached TreeVerify graph with a brand-new draft token ID (333) to confirm live force_ids!
+  plan.token_ids[3] = 333;
+  assert(eng_full.forward_tree_verify(0, plan, tv_full, err));
+  assert(eng_sl.forward_tree_verify(0, plan, tv_sl, err));
+  for (int32_t m = 0; m < plan.n_nodes; ++m) {
+    const size_t base = static_cast<size_t>(m) * arch.vocab_size;
+    assert(tv_sl[base + 333] != kLmHeadShortlistSentinel);
+    assert(std::fabs(tv_sl[base + 333] - tv_full[base + 333]) < 2e-2f);
+  }
+
+  // Margin guard fallback triggers exact full Q8_0 on Metal.
+  assert(eng_mg.init(make_opts(MuseLmHeadShortlistMode::Auto, 64, 1e6f, true), err));
+  assert(eng_mg.load_from_memory(blob, arch, err));
+  int32_t t_mg = -1;
+  std::vector<float> l_mg;
+  assert(eng_mg.prefill_slot(0, prompt, t_mg, &l_mg, err));
+  assert(eng_mg.last_lm_head_fell_back());
+  assert(t_mg == t_full_prompt);
+
+  // Compact sparse top-K path (prefill_slot_sparse + decode_slots_batch_sparse) + ScopedExact fallback!
+  MuseGlimmerEngine::SparseLogitsBatch sp{};
+  bool used_sp = false;
+  int32_t t_sp = -1;
+  std::vector<float> fb_sp;
+  eng_sl.reset_all_slots();
+  eng_full.reset_all_slots();
+  assert(eng_sl.prefill_slot_sparse(0, prompt, t_sp, sp, &fb_sp, used_sp, err));
+  assert(used_sp && sp.valid() && sp.n_rows == 1);
+  assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
+  {
+    const auto rw = sp.row(0);
+    assert(rw.count == 64);
+    for (int32_t i = 0; i < rw.count; ++i) {
+      assert(std::fabs(rw.logits[i] - l_full[rw.ids[i]]) < 1e-4f);
+    }
+    assert(t_sp == t_full_prompt);
+  }
+  // Batched B=4 sparse decode (replay-safe!)
+  const std::vector<int32_t> sids4 = {0, 1, 2, 3};
+  const std::vector<int32_t> toks4 = {3, 11, 29, 47};
+  std::vector<int32_t> arg4_sp, arg4_full;
+  std::vector<float> l4_full;
+  assert(eng_sl.decode_slots_batch_sparse(sids4, toks4, arg4_sp, sp, &fb_sp, used_sp, err));
+  assert(used_sp && sp.valid() && sp.n_rows == 4);
+  assert(eng_full.decode_slots_batch(sids4, toks4, arg4_full, &l4_full, err));
+  for (int32_t b = 0; b < 4; ++b) {
+    const auto rw = sp.row(b);
+    assert(rw.count == 64);
+    const size_t base = static_cast<size_t>(b) * arch.vocab_size;
+    for (int32_t i = 0; i < rw.count; ++i) {
+      assert(std::fabs(rw.logits[i] - l4_full[base + rw.ids[i]]) < 2e-2f);
+    }
+  }
+  // ScopedExactLmHead forces clean full fallback on sparse API.
+  {
+    MuseGlimmerEngine::ScopedExactLmHead guard(eng_sl);
+    assert(eng_sl.decode_slots_batch_sparse(sids4, toks4, arg4_sp, sp, &fb_sp, used_sp, err));
+    assert(!used_sp && fb_sp.size() == 4u * static_cast<size_t>(arch.vocab_size));
+  }
+
+  std::printf("[PASS] test_metal_engine_integration (Auto, ScopedExact, TreeVerify force_ids replay, margin fallback, Sparse top-K)\n");
+}
+
+void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, int32_t k1, int32_t k2) {
+  using namespace catalyst_metal;
+  MetalDevice dev;
+  std::string err;
+  assert(dev.init(0, err));
+  MetalModule mod;
+  assert(mod.load_default_directory(dev, err, metal_dir ? metal_dir : ""));
+
+  const MetalKernelInfo* k_fill = nullptr;
+  const MetalKernelInfo* k_1b = nullptr;
+  const MetalKernelInfo* k_2bg = nullptr;
+  const MetalKernelInfo* k_2bb = nullptr;
+  const MetalKernelInfo* k_topk = nullptr;
+  const MetalKernelInfo* k_q8g = nullptr;
+  const MetalKernelInfo* k_q8m1 = nullptr;
+  const MetalKernelInfo* k_q8w16 = nullptr;
+  const MetalKernelInfo* k_sc = nullptr;
+  assert(mod.resolve("k_muse_fill_f32", k_fill, err));
+  assert(mod.resolve("k_muse_lm_head_1b_score", k_1b, err));
+  assert(mod.resolve("k_muse_lm_head_2b_score_gather", k_2bg, err));
+  assert(mod.resolve("k_muse_lm_head_2b_score_batch", k_2bb, err));
+  assert(mod.resolve("k_muse_lm_head_topk_radix", k_topk, err));
+  assert(mod.resolve("k_muse_q8_0_gemv_gather", k_q8g, err));
+  assert(mod.resolve("k_muse_q8_0_gemv_m1", k_q8m1, err));
+  assert(mod.resolve("k_muse_q8_0_wmma16", k_q8w16, err));
+  assert(mod.resolve("k_muse_logit_softcap", k_sc, err));
+
+  const int32_t nblk = D / 32;
+  const int32_t d_stride = static_cast<int32_t>(align_up(static_cast<size_t>(nblk), 16u));
+  const BitPlaneLayout L = compute_bitplane_layout(V, D);
+  const int32_t id_stride = k2 + kLmHeadMaxForceIds;
+  const int32_t max_m = 16;
+
+  MetalUmaAlloc w_qs_b{}, w_d_b{}, bp_b{}, x_qs_b{}, x_qd_b{}, x_f16_b{};
+  MetalUmaAlloc scores_b{}, scores_k1_b{}, cand1_b{}, out_ids_b{}, out_cnt_b{}, out_mg_b{};
+  MetalUmaAlloc force_b{}, logits_sl_b{}, logits_full_b{};
+  assert(dev.alloc_shared(static_cast<size_t>(V) * D, w_qs_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(V) * d_stride * sizeof(uint16_t), w_d_b, err));
+  assert(dev.alloc_shared(L.total_bytes, bp_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * D, x_qs_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * nblk * sizeof(float), x_qd_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * D * sizeof(uint16_t), x_f16_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * V * sizeof(float), scores_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(k1) * sizeof(float), scores_k1_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(k1) * sizeof(int32_t), cand1_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * id_stride * sizeof(int32_t), out_ids_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * sizeof(int32_t), out_cnt_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * sizeof(float), out_mg_b, err));
+  assert(dev.alloc_shared(kLmHeadMaxForceIds * sizeof(int32_t), force_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * V * sizeof(float), logits_sl_b, err));
+  assert(dev.alloc_shared(static_cast<size_t>(max_m) * V * sizeof(float), logits_full_b, err));
+
+  // Populate unit-sphere weights directly in shared UMA buffers.
+  std::vector<int8_t> tmp_qs;
+  std::vector<uint16_t> tmp_d;
+  build_unit_sphere_q8_parallel(V, D, d_stride, 0x51515151ULL, tmp_qs, tmp_d);
+  std::memcpy(w_qs_b.host_ptr, tmp_qs.data(), tmp_qs.size());
+  std::memcpy(w_d_b.host_ptr, tmp_d.data(), tmp_d.size() * sizeof(uint16_t));
+  pack_bitplanes_from_q8_soa(tmp_qs.data(), tmp_d.data(), V, D, d_stride, bp_b.host_bytes());
+
+  DetRng rng(0x77771234ULL);
+  std::vector<float> x_all(static_cast<size_t>(max_m) * D);
+  for (int32_t m = 0; m < max_m; ++m) {
+    std::vector<float> xm;
+    make_planted_hidden_state(tmp_qs.data(), tmp_d.data(), V, D, d_stride, rng, xm);
+    std::memcpy(x_all.data() + static_cast<size_t>(m) * D, xm.data(), static_cast<size_t>(D) * sizeof(float));
+    quant_x_q8_1_host(xm.data(), D,
+                      static_cast<int8_t*>(x_qs_b.host_ptr) + static_cast<size_t>(m) * D,
+                      static_cast<float*>(x_qd_b.host_ptr) + static_cast<size_t>(m) * nblk);
+    uint16_t* xf = static_cast<uint16_t*>(x_f16_b.host_ptr) + static_cast<size_t>(m) * D;
+    for (int32_t c = 0; c < D; ++c) xf[c] = f32_to_f16(xm[static_cast<size_t>(c)]);
+  }
+  const int32_t force_host[4] = {0, 17, V / 2, V - 1};
+  std::memcpy(force_b.host_ptr, force_host, sizeof(force_host));
+
+  const uint64_t p0_va = bp_b.gpu_addr + L.plane0_off;
+  const uint64_t p1_va = bp_b.gpu_addr + L.plane1_off;
+  const uint64_t rs_va = bp_b.gpu_addr + L.row_scale_off;
+  const float out_mult = 0.5f, softcap = 30.0f;
+
+  // 1. Exact Metal vs Host parity on 1b scores, 2b scores, topk, and Q8_0 logits (M=1).
+  auto run_full = [&](int32_t M) {
+    MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    MetalArgPacker p;
+    if (M == 1) {
+      p.pack_all(w_qs_b.gpu_addr, w_d_b.gpu_addr, d_stride, 0ull,
+                 x_qs_b.gpu_addr, x_qd_b.gpu_addr, logits_full_b.gpu_addr, V, D, 0);
+      assert(mb.push(*k_q8m1, static_cast<uint32_t>((V + 15) / 16), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+    } else {
+      p.pack_all(w_qs_b.gpu_addr, w_d_b.gpu_addr, d_stride,
+                 x_f16_b.gpu_addr, logits_full_b.gpu_addr, M, V, D, 0);
+      assert(mb.push(*k_q8w16, static_cast<uint32_t>((V + 63) / 64), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+    }
+    p.pack_all(logits_full_b.gpu_addr, M, V, out_mult, softcap);
+    assert(mb.push(*k_sc, static_cast<uint32_t>((V + 255) / 256), static_cast<uint32_t>(M), 1, 256, 1, 1,
+                   p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  };
+
+  auto run_shortlist = [&](int32_t M, bool use_1b2b, bool with_force) {
+    MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    MetalArgPacker p;
+    const int32_t total = M * V;
+    p.pack_all(logits_sl_b.gpu_addr, total, kLmHeadShortlistSentinel);
+    assert(mb.push(*k_fill, static_cast<uint32_t>((total + 1023) / 1024), 1, 1, 256, 1, 1,
+                   p.data(), p.size(), true, err));
+    const uint64_t f_va = with_force ? force_b.gpu_addr : 0ull;
+    const int32_t f_n = with_force ? 4 : 0;
+    if (use_1b2b && M == 1) {
+      p.pack_all(p0_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, V);
+      assert(mb.push(*k_1b, static_cast<uint32_t>((V + 255) / 256), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(scores_b.gpu_addr, 0ull, 0ull, 0ull, 0, cand1_b.gpu_addr, 0ull, 0ull, 1, V, k1, k1, V);
+      assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(p0_va, p1_va, rs_va, nblk, cand1_b.gpu_addr, x_f16_b.gpu_addr, scores_k1_b.gpu_addr, k1);
+      assert(mb.push(*k_2bg, static_cast<uint32_t>((k1 + 3) / 4), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(scores_k1_b.gpu_addr, cand1_b.gpu_addr, f_va, 0ull, f_n,
+                 out_ids_b.gpu_addr, out_cnt_b.gpu_addr, out_mg_b.gpu_addr, 1, k1, k2, id_stride, V);
+      assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    } else {
+      p.pack_all(p0_va, p1_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, M, V);
+      assert(mb.push(*k_2bb, static_cast<uint32_t>((V + 63) / 64), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(scores_b.gpu_addr, 0ull, f_va, 0ull, f_n,
+                 out_ids_b.gpu_addr, out_cnt_b.gpu_addr, out_mg_b.gpu_addr, M, V, k2, id_stride, V);
+      assert(mb.push(*k_topk, static_cast<uint32_t>(M), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    }
+    p.pack_all(w_qs_b.gpu_addr, w_d_b.gpu_addr, d_stride, out_ids_b.gpu_addr, out_cnt_b.gpu_addr,
+               id_stride, x_qs_b.gpu_addr, x_qd_b.gpu_addr, logits_sl_b.gpu_addr, 0ull,
+               M, V, D, 1, out_mult, softcap);
+    assert(mb.push(*k_q8g, static_cast<uint32_t>((id_stride + 3) / 4), static_cast<uint32_t>(M), 1,
+                   128, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  };
+
+  auto run_shortlist_sparse = [&](int32_t M, bool use_1b2b) {
+    MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    MetalArgPacker p;
+    if (use_1b2b && M == 1) {
+      p.pack_all(p0_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, V);
+      assert(mb.push(*k_1b, static_cast<uint32_t>((V + 255) / 256), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(scores_b.gpu_addr, 0ull, 0ull, 0ull, 0, cand1_b.gpu_addr, 0ull, 0ull, 1, V, k1, k1, V);
+      assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(p0_va, p1_va, rs_va, nblk, cand1_b.gpu_addr, x_f16_b.gpu_addr, scores_k1_b.gpu_addr, k1);
+      assert(mb.push(*k_2bg, static_cast<uint32_t>((k1 + 3) / 4), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(scores_k1_b.gpu_addr, cand1_b.gpu_addr, 0ull, 0ull, 0,
+                 out_ids_b.gpu_addr, out_cnt_b.gpu_addr, out_mg_b.gpu_addr, 1, k1, k2, id_stride, V);
+      assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    } else {
+      p.pack_all(p0_va, p1_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, M, V);
+      assert(mb.push(*k_2bb, static_cast<uint32_t>((V + 63) / 64), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+      p.pack_all(scores_b.gpu_addr, 0ull, 0ull, 0ull, 0,
+                 out_ids_b.gpu_addr, out_cnt_b.gpu_addr, out_mg_b.gpu_addr, M, V, k2, id_stride, V);
+      assert(mb.push(*k_topk, static_cast<uint32_t>(M), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    }
+    p.pack_all(w_qs_b.gpu_addr, w_d_b.gpu_addr, d_stride, out_ids_b.gpu_addr, out_cnt_b.gpu_addr,
+               id_stride, x_qs_b.gpu_addr, x_qd_b.gpu_addr, 0ull, logits_sl_b.gpu_addr,
+               M, V, D, 1, out_mult, softcap);
+    assert(mb.push(*k_q8g, static_cast<uint32_t>((id_stride + 3) / 4), static_cast<uint32_t>(M), 1,
+                   128, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  };
+
+  // Parity check for M=1 (1b2b), plus Metal 1b scores vs Host 1b scores.
+  run_full(1);
+  run_shortlist(1, true, true);
+  {
+    const float* m_s1 = static_cast<const float*>(scores_b.host_ptr);
+    const uint16_t* xf0 = static_cast<const uint16_t*>(x_f16_b.host_ptr);
+    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(bp_b.host_bytes() + L.plane0_off);
+    const uint16_t* rs = reinterpret_cast<const uint16_t*>(bp_b.host_bytes() + L.row_scale_off);
+    float max_s1_err = 0.0f;
+    for (int32_t r = 0; r < V; r += std::max(1, V / 1024)) {
+      float acc = 0.0f;
+      const uint32_t* pr = p0 + static_cast<size_t>(r) * nblk;
+      for (int32_t b = 0; b < nblk; ++b) {
+        const uint32_t sw = pr[b];
+        for (int32_t i = 0; i < 32; ++i) {
+          const float sgn = ((sw >> static_cast<uint32_t>(i)) & 1u) ? 1.0f : -1.0f;
+          acc += sgn * f16_to_f32(xf0[b * 32 + i]);
+        }
+      }
+      const float hs = acc * f16_to_f32(rs[r]) * kLmHead1bOptScale;
+      max_s1_err = std::max(max_s1_err, std::fabs(hs - m_s1[r]));
+    }
+    if (!(max_s1_err < 1e-4f)) std::printf("DEBUG max_s1_err=%.6f\n", max_s1_err);
+    assert(max_s1_err < 1e-4f);
+
+    const float* lf = static_cast<const float*>(logits_full_b.host_ptr);
+    const float* ls = static_cast<const float*>(logits_sl_b.host_ptr);
+    float max_l_err = 0.0f;
+    int32_t n_filled = 0;
+    for (int32_t r = 0; r < V; ++r) {
+      if (ls[r] != kLmHeadShortlistSentinel) {
+        max_l_err = std::max(max_l_err, std::fabs(ls[r] - lf[r]));
+        ++n_filled;
+      }
+    }
+    for (int32_t fid : force_host) assert(ls[fid] != kLmHeadShortlistSentinel);
+    assert(n_filled >= k2 && n_filled <= k2 + 4);
+    assert(max_l_err < 1e-4f);
+
+    std::vector<std::pair<float, int32_t>> top64;
+    top64.reserve(static_cast<size_t>(V));
+    for (int32_t r = 0; r < V; ++r) top64.emplace_back(lf[r], r);
+    std::partial_sort(top64.begin(), top64.begin() + 64, top64.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    assert(ls[top64[0].second] == lf[top64[0].second] || std::fabs(ls[top64[0].second] - lf[top64[0].second]) < 1e-4f);
+    int32_t hits64 = 0;
+    for (int32_t i = 0; i < 64; ++i) {
+      if (ls[top64[static_cast<size_t>(i)].second] != kLmHeadShortlistSentinel) ++hits64;
+    }
+    std::printf("[PASS] metal_parity_m1 [V=%d,D=%d]: max_1b_err=%.2e max_q8_err=%.2e filled=%d top64=%d/64\n",
+                V, D, max_s1_err, max_l_err, n_filled, hits64);
+    assert(hits64 >= 56);
+  }
+
+  // Per-kernel Metal breakdown on M=1 and M=16 (median of runs to remove DVFS jitter).
+  auto time_kernel = [&](const char* label, int32_t iters_k, auto&& fn) {
+    fn(); fn(); fn();
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(iters_k));
+    for (int32_t i = 0; i < iters_k; ++i) {
+      const auto t0 = std::chrono::steady_clock::now();
+      fn();
+      samples.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::sort(samples.begin(), samples.end());
+    const double med = samples[samples.size() / 2];
+    const double mn = samples.front();
+    std::printf("  [kern] %-28s : med=%7.3f ms  min=%7.3f ms\n", label, med, mn);
+    return med;
+  };
+  const int32_t bk_it = (V >= 100000) ? 10 : 8;
+  std::printf("[PROFILE Metal V=%d D=%d]\n", V, D);
+  time_kernel("full_q8_m1 + softcap", bk_it, [&]() { run_full(1); });
+  time_kernel("shortlist_m1_1b2b_sparse", bk_it, [&]() { run_shortlist_sparse(1, true); });
+  time_kernel("  m1: 1b_score(V)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(p0_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, V);
+    assert(mb.push(*k_1b, static_cast<uint32_t>((V + 255) / 256), 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("  m1: topk_radix(V->K1)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(scores_b.gpu_addr, 0ull, 0ull, 0ull, 0, cand1_b.gpu_addr, 0ull, 0ull, 1, V, k1, k1, V);
+    assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("  m1: 2b_gather(K1)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(p0_va, p1_va, rs_va, nblk, cand1_b.gpu_addr, x_f16_b.gpu_addr, scores_k1_b.gpu_addr, k1);
+    assert(mb.push(*k_2bg, static_cast<uint32_t>((k1 + 3) / 4), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("  m1: topk_radix(K1->K2)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(scores_k1_b.gpu_addr, cand1_b.gpu_addr, 0ull, 0ull, 0, out_ids_b.gpu_addr, out_cnt_b.gpu_addr, out_mg_b.gpu_addr, 1, k1, k2, id_stride, V);
+    assert(mb.push(*k_topk, 1, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("  m1: q8_gather(K2, sparse)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(w_qs_b.gpu_addr, w_d_b.gpu_addr, d_stride, out_ids_b.gpu_addr, out_cnt_b.gpu_addr, id_stride,
+               x_qs_b.gpu_addr, x_qd_b.gpu_addr, 0ull, logits_sl_b.gpu_addr, 1, V, D, 1, out_mult, softcap);
+    assert(mb.push(*k_q8g, static_cast<uint32_t>((id_stride + 3) / 4), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("  m16: 2b_score_batch(V)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(p0_va, p1_va, rs_va, nblk, x_f16_b.gpu_addr, scores_b.gpu_addr, 16, V);
+    assert(mb.push(*k_2bb, static_cast<uint32_t>((V + 63) / 64), 1, 1, 128, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("  m16: topk_radix(V->K2)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(scores_b.gpu_addr, 0ull, 0ull, 0ull, 0, out_ids_b.gpu_addr, out_cnt_b.gpu_addr, out_mg_b.gpu_addr, 16, V, k2, id_stride, V);
+    assert(mb.push(*k_topk, 16, 1, 1, 256, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("  m16: q8_gather(K2, sparse)", bk_it, [&]() {
+    MetalBurstBuilder mb(dev); assert(mb.begin(err)); MetalArgPacker p;
+    p.pack_all(w_qs_b.gpu_addr, w_d_b.gpu_addr, d_stride, out_ids_b.gpu_addr, out_cnt_b.gpu_addr, id_stride,
+               x_qs_b.gpu_addr, x_qd_b.gpu_addr, 0ull, logits_sl_b.gpu_addr, 16, V, D, 1, out_mult, softcap);
+    assert(mb.push(*k_q8g, static_cast<uint32_t>((id_stride + 3) / 4), 16, 1, 128, 1, 1, p.data(), p.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  });
+  time_kernel("full_q8_m16 + softcap", bk_it, [&]() { run_full(16); });
+  time_kernel("shortlist_m16_2b_sparse", bk_it, [&]() { run_shortlist_sparse(16, false); });
+
+  // Exact top-1 & top-64 check + Metal microbenchmark across M = 1, 4, 8, 16!
+  const int32_t ms_to_bench[] = {1, 4, 8, 16};
+  const int32_t iters = (V >= 100000) ? 12 : 8;
+  for (int32_t M : ms_to_bench) {
+    run_full(M);
+    const bool use_1b2b = (M == 1);
+    run_shortlist(M, use_1b2b, false);
+    const float* lf = static_cast<const float*>(logits_full_b.host_ptr);
+    const float* ls = static_cast<const float*>(logits_sl_b.host_ptr);
+    int32_t t1_ok = 0, t64_hit = 0;
+    for (int32_t m = 0; m < M; ++m) {
+      const float* lfm = lf + static_cast<size_t>(m) * V;
+      const float* lsm = ls + static_cast<size_t>(m) * V;
+      std::vector<std::pair<float, int32_t>> t64;
+      t64.reserve(static_cast<size_t>(V));
+      for (int32_t r = 0; r < V; ++r) t64.emplace_back(lfm[r], r);
+      std::partial_sort(t64.begin(), t64.begin() + 64, t64.end(),
+                        [](const auto& a, const auto& b) { return a.first > b.first; });
+      if (lsm[t64[0].second] != kLmHeadShortlistSentinel) ++t1_ok;
+      for (int32_t i = 0; i < 64; ++i) {
+        if (lsm[t64[static_cast<size_t>(i)].second] != kLmHeadShortlistSentinel) ++t64_hit;
+      }
+    }
+    assert(t1_ok == M);
+    assert(t64_hit >= (M * 58));
+
+    // Benchmark full vs shortlist dense vs shortlist sparse (median over runs).
+    auto med_ms = [&](auto&& fn) {
+      fn(); fn();
+      std::vector<double> ts;
+      ts.reserve(static_cast<size_t>(iters));
+      for (int it = 0; it < iters; ++it) {
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        ts.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      }
+      std::sort(ts.begin(), ts.end());
+      return ts[ts.size() / 2];
+    };
+    const double full_ms = med_ms([&]() { run_full(M); });
+    const double sl_ms = med_ms([&]() { run_shortlist(M, use_1b2b, false); });
+    const double sp_ms = med_ms([&]() { run_shortlist_sparse(M, use_1b2b); });
+
+    std::printf("[BENCH Metal V=%d D=%d] M=%2d (%s): full_q8=%.3f ms  sl_dense=%.3f ms (%.2fx)  sl_sparse=%.3f ms (%.2fx)  (top1=%d/%d top64=%d/%d)\n",
+                V, D, M, use_1b2b ? "1b2b" : "2b  ", full_ms, sl_ms, full_ms / std::max(1e-6, sl_ms),
+                sp_ms, full_ms / std::max(1e-6, sp_ms), t1_ok, M, t64_hit, M * 64);
+  }
+
+  dev.free_shared(w_qs_b);
+  dev.free_shared(w_d_b);
+  dev.free_shared(bp_b);
+  dev.free_shared(x_qs_b);
+  dev.free_shared(x_qd_b);
+  dev.free_shared(x_f16_b);
+  dev.free_shared(scores_b);
+  dev.free_shared(scores_k1_b);
+  dev.free_shared(cand1_b);
+  dev.free_shared(out_ids_b);
+  dev.free_shared(out_cnt_b);
+  dev.free_shared(out_mg_b);
+  dev.free_shared(force_b);
+  dev.free_shared(logits_sl_b);
+  dev.free_shared(logits_full_b);
+  mod.unload();
+  dev.shutdown();
+}
+#endif
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  bool run_full = (std::getenv("ANNUL_LM_HEAD_FULL") != nullptr);
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--full") == 0) run_full = true;
+  }
+
+  test_bit_helpers();
+  test_pack_and_host_edge_cases();
+  if (run_full) {
+    test_host_recall_and_exactness(202048, 6656, 8, 8192, 1024);
+  } else {
+    test_host_recall_and_exactness(16384, 1024, 8, 2048, 512);
+  }
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  const char* metal_dir = std::getenv("ANNUL_MUSE_TEST_METALLIB");
+  if (!metal_dir || metal_dir[0] == '\0') metal_dir = std::getenv("ANNUL_MUSE_TEST_HSACO");
+  test_metal_engine_integration(metal_dir);
+  if (run_full) {
+    test_metal_parity_and_bench(metal_dir, 202048, 6656, 8192, 1024);
+  } else {
+    test_metal_parity_and_bench(metal_dir, 16384, 1024, 2048, 512);
+  }
+#endif
+
+  std::printf("[ALL PASS] muse_lm_head_shortlist_test succeeded!\n");
+  return 0;
+}
