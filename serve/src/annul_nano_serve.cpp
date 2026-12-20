@@ -74,6 +74,8 @@ void print_usage(const char* argv0) {
       << "  --weight-dtype <q8_0|bf16>     Linear weight residency (default: bf16)\n"
       << "  --kv-quant <fp16|tq8|tq4>      KV cache storage format (default: fp16)\n"
       << "  --loop-passes <N>              Default T=1 upper-layer loop passes 1..6 (default: 1)\n"
+      << "  --choice-perms <N>             Cyclic option-permutation readout 0..10 (0=auto, 1=off; default: 1)\n"
+      << "  --sandwich-ask <off|auto|on>   Prepend QUESTION before long state/media (auto: >900 chars or media; default: off)\n"
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
       << "  --slots <N>                    Concurrent KV slots 1..16 (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
@@ -188,6 +190,29 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
       opts.srv.default_loop_passes = static_cast<int32_t>(n);
       opts.srv.loop_passes_explicit = true;
+    } else if (arg == "--choice-perms") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 10) {
+        err = "invalid --choice-perms (expected 0..10; 0=auto, 1=off): " + std::string(v);
+        return false;
+      }
+      opts.srv.choice_perms = static_cast<int32_t>(n);
+    } else if (arg == "--sandwich-ask") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      const std::string lv = kps::serve::nano_mm::ascii_lower(v);
+      if (lv == "off") {
+        opts.srv.sandwich_ask = kps::serve::nano_mm::SandwichAskMode::Off;
+      } else if (lv == "auto") {
+        opts.srv.sandwich_ask = kps::serve::nano_mm::SandwichAskMode::Auto;
+      } else if (lv == "on") {
+        opts.srv.sandwich_ask = kps::serve::nano_mm::SandwichAskMode::On;
+      } else {
+        err = "invalid --sandwich-ask (expected off|auto|on): " + std::string(v);
+        return false;
+      }
     } else if (arg == "--max-body-bytes") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;

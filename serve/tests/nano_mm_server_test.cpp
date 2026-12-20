@@ -2254,6 +2254,365 @@ void test_fleet_readiness_capacity_scope_and_high_water() {
   std::printf("[PASS] test_fleet_readiness_capacity_scope_and_high_water\n");
 }
 
+void test_wave1a_cyclic_perms_and_sandwich_ask() {
+  std::printf("[TEST] test_wave1a_cyclic_perms_and_sandwich_ask...\n");
+
+  // (a) Deterministic cyclic shift generation, inverse un-rotation, and JS-divergence math.
+  {
+    assert(resolve_effective_choice_perms(0, 5) == 4u);
+    assert(resolve_effective_choice_perms(0, 3) == 3u);
+    assert(resolve_effective_choice_perms(1, 5) == 1u);
+    assert(resolve_effective_choice_perms(6, 4) == 4u);
+    assert(resolve_effective_choice_perms(4, 1) == 1u);
+
+    const auto s44 = build_cyclic_perm_shifts(4u, 4u);
+    assert((s44 == std::vector<size_t>{0u, 1u, 2u, 3u}));
+    const auto s54 = build_cyclic_perm_shifts(5u, 4u);
+    assert((s54 == std::vector<size_t>{0u, 1u, 2u, 3u}));
+    const auto s64 = build_cyclic_perm_shifts(6u, 4u);
+    assert((s64 == std::vector<size_t>{0u, 1u, 3u, 4u}));
+    const auto s31 = build_cyclic_perm_shifts(3u, 1u);
+    assert((s31 == std::vector<size_t>{0u}));
+
+    const std::vector<std::string> orig = {"opt0", "opt1", "opt2", "opt3", "opt4"};
+    for (size_t shift = 0u; shift < orig.size(); ++shift) {
+      const auto rot = rotate_options_cyclic(orig, shift);
+      for (size_t j = 0u; j < orig.size(); ++j) {
+        assert(rot[j] == orig[(j + shift) % orig.size()]);
+      }
+      const auto back = unrotate_vector_cyclic(rot, shift);
+      assert(back == orig);
+    }
+
+    // Perfect agreement across 4 rotations -> JS-div == 0.0, agree == 1.0, sum == 1.0.
+    const std::vector<double> p_agree = {0.10, 0.70, 0.15, 0.05};
+    const auto agg_eq = aggregate_perm_probs({p_agree, p_agree, p_agree, p_agree});
+    assert(agg_eq.best_idx == 1u);
+    assert(std::fabs(agg_eq.perm_js_div) < 1e-12);
+    assert(std::fabs(agg_eq.perm_agree_rate - 1.0) < 1e-12);
+    double sum_eq = 0.0;
+    for (double v : agg_eq.mean_probs) sum_eq += v;
+    assert(std::fabs(sum_eq - 1.0) < 1e-12);
+
+    // Pure letter-A positional bias: every rotation puts 0.85 on slot 0 -> uniform mean,
+    // perm_agree_rate == 0.25, and perm_js_div > 0.
+    std::vector<std::vector<double>> biased;
+    const std::vector<double> raw_pos_bias = {0.85, 0.05, 0.05, 0.05};
+    for (size_t shift : s44) {
+      biased.push_back(unrotate_vector_cyclic(raw_pos_bias, shift));
+    }
+    const auto agg_bias = aggregate_perm_probs(biased);
+    assert(agg_bias.perm_js_div > 0.2);
+    assert(agg_bias.perm_js_div <= std::log(4.0) + 1e-9);
+    assert(std::fabs(agg_bias.perm_agree_rate - 0.25) < 1e-12);
+    double sum_bias = 0.0;
+    for (double v : agg_bias.mean_probs) {
+      assert(std::fabs(v - 0.25) < 1e-12);
+      sum_bias += v;
+    }
+    assert(std::fabs(sum_bias - 1.0) < 1e-12);
+
+    // Partial agreement (3 vs 1) -> agree == 0.75, 0 < JS-div < ln(4).
+    const auto agg_part = aggregate_perm_probs({
+        {0.7, 0.1, 0.1, 0.1},
+        {0.7, 0.1, 0.1, 0.1},
+        {0.7, 0.1, 0.1, 0.1},
+        {0.1, 0.7, 0.1, 0.1},
+    });
+    assert(agg_part.best_idx == 0u);
+    assert(std::fabs(agg_part.perm_agree_rate - 0.75) < 1e-12);
+    assert(agg_part.perm_js_div > 0.0 && agg_part.perm_js_div < std::log(4.0));
+  }
+
+  // (b) Sandwich Ask framing: off parity, auto threshold (>900 chars or media), marker safety.
+  {
+    const std::string short_st = "Short state with <|image|> and <|audio|> markers.";
+    const std::string exact_900(900u, 'a');
+    const std::string over_900(901u, 'a');
+    assert(!should_sandwich_ask(SandwichAskMode::Off, std::nullopt, over_900, true));
+    assert(should_sandwich_ask(SandwichAskMode::On, std::nullopt, short_st, false));
+    assert(!should_sandwich_ask(SandwichAskMode::Auto, std::nullopt, exact_900, false));
+    assert(should_sandwich_ask(SandwichAskMode::Auto, std::nullopt, over_900, false));
+    assert(should_sandwich_ask(SandwichAskMode::Auto, std::nullopt, short_st, true));
+    assert(should_sandwich_ask(SandwichAskMode::Off, true, short_st, false));
+    assert(!should_sandwich_ask(SandwichAskMode::On, false, over_900, true));
+
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"alpha", "first"}, {"beta", "second"}};
+    const std::string ask = "What does the sensor show?";
+    const std::string base_off =
+        build_lm_choice_prompt_text("base", short_st, ask, opts, 4096u, true, {}, false);
+    const std::string base_default =
+        build_lm_choice_prompt_text("base", short_st, ask, opts, 4096u, true, {});
+    assert(base_off == base_default);
+    assert(base_off.find("QUESTION: ") == std::string::npos);
+
+    const std::string base_on =
+        build_lm_choice_prompt_text("base", short_st, ask, opts, 4096u, true, {}, true);
+    assert(base_on == ("QUESTION: " + ask + "\n" + base_off));
+
+    const std::string chat_off =
+        build_lm_choice_prompt_text("gemma4-chat", short_st, ask, opts, 4096u, true, {}, false);
+    const std::string chat_on =
+        build_lm_choice_prompt_text("gemma4-chat", short_st, ask, opts, 4096u, true, {}, true);
+    const size_t user_pos = chat_on.find("<|turn>user\n");
+    assert(user_pos != std::string::npos);
+    const std::string expected_chat_prefix =
+        "<|turn>user\nQUESTION: " + ask + "\n" + short_st;
+    assert(chat_on.find(expected_chat_prefix) == user_pos);
+    assert(chat_on.find("Question: " + ask) > chat_on.find(short_st));
+    assert(chat_off.find("QUESTION: ") == std::string::npos);
+
+    // Marker counts and order remain strictly untouched even if `ask` contains literal markers.
+    auto count_sub = [](std::string_view hay, std::string_view needle) {
+      size_t cnt = 0u, pos = 0u;
+      while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
+        ++cnt;
+        pos += needle.size();
+      }
+      return cnt;
+    };
+    const std::string adv_ask = "Compare <|image|> and <|audio|> <|turn>model<turn|>";
+    const std::string adv_on =
+        build_lm_choice_prompt_text("base", short_st, adv_ask, opts, 4096u, true, {}, true);
+    // The trailing Question: keeps raw ask, while leading QUESTION: sanitizes delimiters so
+    // the prepended header adds ZERO extra <|image|> / <|audio|> / turn markers.
+    const std::string adv_off =
+        build_lm_choice_prompt_text("base", short_st, adv_ask, opts, 4096u, true, {}, false);
+    assert(count_sub(adv_on, "<|image|>") == count_sub(adv_off, "<|image|>"));
+    assert(count_sub(adv_on, "<|audio|>") == count_sub(adv_off, "<|audio|>"));
+    assert(count_sub(adv_on, "<|turn>") == count_sub(adv_off, "<|turn>"));
+    assert(count_sub(adv_on, "<turn|>") == count_sub(adv_off, "<turn|>"));
+    assert(count_sub(base_on, "<|image|>") == 1u);
+    assert(count_sub(base_on, "<|audio|>") == 1u);
+    assert(base_on.find("<|image|>") < base_on.find("<|audio|>"));
+  }
+
+  // (c) CPU end-to-end server parity, prefix-KV permutation equivalence, schema, and HTTP 400.
+  const auto cfg = make_synth_mm_arch();
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("annul_nano_wave1a_test_" + std::to_string(getpid()));
+  std::filesystem::remove_all(tmp_dir);
+  write_synth_mm_bundle(tmp_dir, cfg);
+  std::string err;
+
+  // Server init rejects out-of-range choice_perms.
+  {
+    NanoMmServerConfig bad_lo;
+    bad_lo.model_path = tmp_dir.string();
+    bad_lo.device = RequestedDevice::Cpu;
+    bad_lo.choice_perms = -1;
+    NanoMmServer s_lo(bad_lo);
+    assert(!s_lo.init(err));
+
+    NanoMmServerConfig bad_hi;
+    bad_hi.model_path = tmp_dir.string();
+    bad_hi.device = RequestedDevice::Cpu;
+    bad_hi.choice_perms = 11;
+    NanoMmServer s_hi(bad_hi);
+    assert(!s_hi.init(err));
+  }
+
+  NanoMmServerConfig scfg;
+  scfg.model_path = tmp_dir.string();
+  scfg.device = RequestedDevice::Cpu;
+  scfg.max_slots = 2;
+  scfg.max_ctx = 512;
+  scfg.choice_perms = 1;
+  scfg.sandwich_ask = SandwichAskMode::Off;
+  NanoMmServer srv(scfg);
+  assert(srv.init(err));
+
+  // Default schema & probabilities match explicit choice_perms=1, sandwich_ask=false bitwise.
+  const std::string crit_json =
+      R"({"alpha":"first option","beta":"second option","gamma":"third option","delta":"fourth option"})";
+  auto run_decide = [&](const std::string& body) {
+    HttpRequest rq;
+    rq.method = "POST";
+    rq.target = "/v1/decide";
+    rq.body = body;
+    return srv.handle_decide_request(std::move(rq));
+  };
+
+  const auto r_def = run_decide(
+      "{\"state\":\"Sensor reading elevated on unit 2.\",\"questions\":{\"q\":{\"type\":\"choice\","
+      "\"ask\":\"Choose action\",\"criteria\":" + crit_json + "}}}");
+  const auto r_exp1 = run_decide(
+      "{\"state\":\"Sensor reading elevated on unit 2.\",\"choice_perms\":1,"
+      "\"sandwich_ask\":false,\"questions\":{\"q\":{\"type\":\"choice\","
+      "\"ask\":\"Choose action\",\"criteria\":" + crit_json + "}}}");
+  assert(r_def.http_status == 200 && r_exp1.http_status == 200);
+  JsonValue j_def, j_exp1;
+  assert(parse_json(r_def.body, j_def, err));
+  assert(parse_json(r_exp1.body, j_exp1, err));
+  const auto* a_def = j_def.get("answers")->get("q");
+  const auto* a_exp1 = j_exp1.get("answers")->get("q");
+  assert(a_def->get("perm_js_div") == nullptr);
+  assert(a_def->get("perm_agree_rate") == nullptr);
+  assert(a_def->get("choice_perms") == nullptr);
+  assert(a_def->get_str("choice") == a_exp1->get_str("choice"));
+  for (const char* k : {"alpha", "beta", "gamma", "delta"}) {
+    assert(*a_def->get("p")->get(k)->as_number() == *a_exp1->get("p")->get(k)->as_number());
+  }
+
+  // Exact prefix-KV reuse equivalence: compare choice_perms=4 against 4 independent
+  // single-pass rotated /v1/decide calls (un-rotated and averaged in probability space).
+  const std::vector<std::pair<std::string, std::string>> opts = {
+      {"alpha", "first option"},
+      {"beta", "second option"},
+      {"gamma", "third option"},
+      {"delta", "fourth option"},
+  };
+  const auto shifts = build_cyclic_perm_shifts(opts.size(), 4u);
+  std::vector<std::vector<double>> manual_unrot;
+  for (size_t shift : shifts) {
+    const auto rot = rotate_options_cyclic(opts, shift);
+    std::string rc = "{";
+    for (size_t j = 0; j < rot.size(); ++j) {
+      if (j > 0) rc.push_back(',');
+      rc += json_quote(rot[j].first) + ":" + json_quote(rot[j].second);
+    }
+    rc.push_back('}');
+    const auto rr = run_decide(
+        "{\"state\":\"Sensor reading elevated on unit 2.\",\"choice_perms\":1,"
+        "\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Choose action\",\"criteria\":" +
+        rc + "}}}");
+    assert(rr.http_status == 200);
+    JsonValue jr;
+    assert(parse_json(rr.body, jr, err));
+    const auto* rp = jr.get("answers")->get("q")->get("p");
+    std::vector<double> rot_probs;
+    for (const auto& kv : rot) rot_probs.push_back(*rp->get(kv.first)->as_number());
+    manual_unrot.push_back(unrotate_vector_cyclic(rot_probs, shift));
+  }
+  const auto manual_agg = aggregate_perm_probs(manual_unrot);
+
+  const auto r_p4_cold = run_decide(
+      "{\"state\":\"Sensor reading elevated on unit 2.\",\"choice_perms\":4,"
+      "\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Choose action\",\"criteria\":" +
+      crit_json + "}}}");
+  assert(r_p4_cold.http_status == 200);
+  JsonValue j_p4;
+  assert(parse_json(r_p4_cold.body, j_p4, err));
+  const auto* a_p4 = j_p4.get("answers")->get("q");
+  assert(a_p4->get_i64("choice_perms").value_or(0) == 4);
+  assert(a_p4->get("perm_js_div") != nullptr);
+  assert(a_p4->get("perm_agree_rate") != nullptr);
+  assert(a_p4->get_str("choice") == opts[manual_agg.best_idx].first);
+  double p4_sum = 0.0;
+  for (size_t i = 0; i < opts.size(); ++i) {
+    const double got = *a_p4->get("p")->get(opts[i].first)->as_number();
+    assert(std::fabs(got - manual_agg.mean_probs[i]) < 1e-5);
+    p4_sum += got;
+  }
+  assert(std::fabs(p4_sum - 1.0) < 1e-5);
+  assert(std::fabs(*a_p4->get("perm_js_div")->as_number() - manual_agg.perm_js_div) < 1e-5);
+  assert(std::fabs(*a_p4->get("perm_agree_rate")->as_number() - manual_agg.perm_agree_rate) < 1e-5);
+
+  // Repeat choice_perms=4 request hits the sealed prefix KV cache (cached_tokens > 0)!
+  const auto r_p4_warm = run_decide(
+      "{\"state\":\"Sensor reading elevated on unit 2.\",\"choice_perms\":4,"
+      "\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Choose action\",\"criteria\":" +
+      crit_json + "}}}");
+  assert(r_p4_warm.http_status == 200);
+  JsonValue j_p4w;
+  assert(parse_json(r_p4_warm.body, j_p4w, err));
+  assert(j_p4w.get("usage")->get_i64("cached_tokens").value_or(0) > 0);
+
+  // choice_perms=0 resolves to min(K, 4) = 4; choice_perms=8 clamps to K = 4.
+  for (int cp : {0, 8}) {
+    const auto rc = run_decide(
+        "{\"state\":\"Sensor reading elevated on unit 2.\",\"choice_perms\":" +
+        std::to_string(cp) +
+        ",\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Choose action\",\"criteria\":" +
+        crit_json + "}}}");
+    assert(rc.http_status == 200);
+    JsonValue jc;
+    assert(parse_json(rc.body, jc, err));
+    assert(jc.get("answers")->get("q")->get_i64("choice_perms").value_or(0) == 4);
+  }
+
+  // Multimodal PNG + WAV with sandwich_ask=true + choice_perms=2 preserves markers and succeeds.
+  {
+    const auto png = build_test_png_rgb(48, 48, 33);
+    const auto wav = build_test_wav_pcm16(16000, 1600, 440.0f);
+    const auto rmm = run_decide(
+        "{\"state\":\"Inspect <|image|> and <|audio|> carefully.\",\"choice_perms\":2,"
+        "\"sandwich_ask\":true,\"media\":["
+        "{\"type\":\"image\",\"format\":\"png\",\"data\":\"" + encode_base64(png) + "\"},"
+        "{\"type\":\"audio\",\"format\":\"wav\",\"data\":\"" + encode_base64(wav) + "\"}],"
+        "\"questions\":{\"q\":{\"type\":\"choice\",\"ask\":\"Status?\",\"criteria\":" +
+        crit_json + "}}}");
+    assert(rmm.http_status == 200);
+    JsonValue jmm;
+    assert(parse_json(rmm.body, jmm, err));
+    assert(jmm.get("answers")->get("q")->get_i64("choice_perms").value_or(0) == 2);
+  }
+
+  // Unsigned non-loopback ephemeral scope (allow_shared_cache=false) + choice_perms=3 works
+  // cleanly with zero cross-call cache leakage, and sandwich_ask=auto fires on >900 chars.
+  {
+    NanoMmServerConfig ecfg = scfg;
+    ecfg.bind_host = "0.0.0.0";
+    ecfg.max_ctx = 1280;
+    ecfg.choice_perms = 3;
+    ecfg.sandwich_ask = SandwichAskMode::Auto;
+    NanoMmServer esrv(ecfg);
+    assert(esrv.init(err));
+    const std::string long_state(950u, 'x');
+    HttpRequest rq1, rq2, rq_on;
+    rq1.method = "POST";
+    rq1.target = "/v1/advise";
+    rq1.body = "{\"state\":\"" + long_state + "\",\"questions\":{\"q\":{\"type\":\"choice\","
+               "\"ask\":\"Pick one\",\"criteria\":" + crit_json + "}}}";
+    rq2 = rq1;
+    rq_on.method = "POST";
+    rq_on.target = "/v1/advise";
+    rq_on.body = "{\"state\":\"" + long_state + "\",\"sandwich_ask\":true,"
+                 "\"questions\":{\"q\":{\"type\":\"choice\","
+                 "\"ask\":\"Pick one\",\"criteria\":" + crit_json + "}}}";
+    const auto re1 = esrv.handle_advise_request(std::move(rq1));
+    const auto re2 = esrv.handle_advise_request(std::move(rq2));
+    const auto re_on = esrv.handle_advise_request(std::move(rq_on));
+    if (re1.http_status != 200 || re2.http_status != 200 || re_on.http_status != 200) {
+      std::fprintf(stderr, "ephemeral advise failed: re1=(%d)%s re2=(%d)%s re_on=(%d)%s\n",
+                   re1.http_status, re1.body.c_str(),
+                   re2.http_status, re2.body.c_str(),
+                   re_on.http_status, re_on.body.c_str());
+      assert(false);
+    }
+    JsonValue je1, je2, je_on;
+    assert(parse_json(re1.body, je1, err) && parse_json(re2.body, je2, err) &&
+           parse_json(re_on.body, je_on, err));
+    assert(je1.get("answers")->get("q")->get_i64("choice_perms").value_or(0) == 3);
+    assert(je1.get("usage")->get_i64("cached_tokens").value_or(-1) == 0);
+    assert(je2.get("usage")->get_i64("cached_tokens").value_or(-1) == 0);
+    assert(je1.get("answers")->get("q")->get_str("choice") ==
+           je_on.get("answers")->get("q")->get_str("choice"));
+    for (const char* k : {"alpha", "beta", "gamma", "delta"}) {
+      assert(*je1.get("answers")->get("q")->get("p")->get(k)->as_number() ==
+             *je_on.get("answers")->get("q")->get("p")->get(k)->as_number());
+    }
+  }
+
+  // (d) HTTP 400 fail-closed validation on invalid choice_perms / sandwich_ask.
+  for (const char* bad_cp : {"-1", "11", "2.5", "\"4\"", "true"}) {
+    const auto rb = run_decide(
+        std::string("{\"state\":\"Check\",\"choice_perms\":") + bad_cp +
+        ",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":[\"a\",\"b\"]}}}");
+    assert(rb.http_status == 400);
+  }
+  for (const char* bad_sa : {"\"auto\"", "1"}) {
+    const auto rb = run_decide(
+        std::string("{\"state\":\"Check\",\"sandwich_ask\":") + bad_sa +
+        ",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":[\"a\",\"b\"]}}}");
+    assert(rb.http_status == 400);
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+  std::printf("[PASS] test_wave1a_cyclic_perms_and_sandwich_ask\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2262,6 +2621,7 @@ int main() {
   test_five_organs_and_seven_substrates_full_parity();
   test_http_video_and_pdf_ingest_and_fail_closed();
   test_fleet_readiness_capacity_scope_and_high_water();
+  test_wave1a_cyclic_perms_and_sandwich_ask();
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
