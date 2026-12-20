@@ -1059,6 +1059,109 @@ void run_multi_depth_carry_decode_test(
               100.0 * carry_hits / kSteps);
 }
 
+void run_branching_carry_m32_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    MuseWeightMode mode,
+    tq_kv::VellumKvQuantMode kv_quant,
+    const char* hsaco_env,
+    const char* label) {
+  TempDirGuard dir_all("muse_ss_bm32");
+  std::vector<int32_t> all_layers(static_cast<size_t>(arch.n_layers));
+  for (int32_t l = 0; l < arch.n_layers; ++l) all_layers[static_cast<size_t>(l)] = l;
+  build_solospec_peft_dir(dir_all.dir, arch, all_layers, 0.08f);
+
+  MuseGlimmerEngine eng;
+  MuseInitOptions opts{};
+  opts.max_ctx = 512;
+  opts.max_batch = 64;
+  opts.max_slots = 2;
+  opts.elastic_kv = true;
+  opts.use_graphs = true;
+  opts.weight_mode = mode;
+  opts.kv_quant = kv_quant;
+  if (hsaco_env) opts.hsaco_path = hsaco_env;
+  std::string err;
+  assert(init_engine_with_retry(eng, opts, err));
+  assert(eng.load_from_memory(blob, arch, err));
+  assert(eng.load_solospec_adapter(dir_all.dir, err));
+
+  const int32_t V = arch.vocab_size;
+
+  const std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21};
+  int32_t cur = 0;
+  assert(eng.prefill_slot(0, prompt, cur, nullptr, err));
+  assert(eng.prefill_slot(1, prompt, cur, nullptr, err));
+
+  // 8-node branching tree: root(0), depth-1 branches {1,2,3}, depth-2 grandchildren {4,5,6,7}.
+  constexpr int32_t kV = 8;
+  constexpr int32_t kCPer = 3;
+  solospec::VellumTreePlan plan{};
+  plan.base_pos = static_cast<int32_t>(prompt.size());
+  plan.n_nodes = kV;
+  plan.token_ids = {cur, 3, 7, 11, 19, 23, 29, 31};
+  plan.parent_idx = {-1, 0, 0, 0, 1, 1, 2, 3};
+  assert(plan.rebuild_metadata());
+  assert(plan.validate());
+
+  MuseGlimmerEngine::TreeVerifyCarrySpec cv{};
+  cv.n_nodes = kV * kCPer;  // 24 carry rows -> M_tot = 32 exact!
+  cv.apply_lora = true;
+  for (int32_t u = 0; u < kV; ++u) {
+    const uint32_t gbits = 0x7u << static_cast<uint32_t>(kV + u * kCPer);
+    const uint32_t mask = plan.ancestry_mask[static_cast<size_t>(u)] | gbits;
+    for (int32_t j = 0; j < kCPer; ++j) {
+      const size_t c = static_cast<size_t>(u * kCPer + j);
+      cv.token_ids[c] = -1;
+      cv.logical_pos[c] = plan.base_pos + plan.depth[static_cast<size_t>(u)] + 1 + j;
+      cv.ancestry_mask[c] = mask;
+    }
+  }
+
+  std::vector<float> logits_lo, logits_nolo, logits_plain;
+  assert(eng.forward_tree_verify_with_carry(0, plan, cv, logits_lo, err));
+  auto cv_nolo = cv;
+  cv_nolo.apply_lora = false;
+  assert(eng.forward_tree_verify_with_carry(0, plan, cv_nolo, logits_nolo, err));
+  assert(eng.forward_tree_verify(0, plan, logits_plain, err));
+  assert(logits_lo.size() == static_cast<size_t>(32 * V));
+
+  const float tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 0.15f
+                    : (mode == MuseWeightMode::Mxfp4) ? 0.05f : 1e-2f;
+  const size_t v_elems = static_cast<size_t>(kV * V);
+  float md_nolo = 0.0f, md_plain = 0.0f, md_carry_lora = 0.0f;
+  for (size_t i = 0; i < v_elems; ++i) {
+    md_nolo = std::max(md_nolo, std::fabs(logits_lo[i] - logits_nolo[i]));
+    md_plain = std::max(md_plain, std::fabs(logits_lo[i] - logits_plain[i]));
+  }
+  for (size_t i = v_elems; i < logits_lo.size(); ++i) {
+    md_carry_lora = std::max(md_carry_lora, std::fabs(logits_lo[i] - logits_nolo[i]));
+  }
+  assert(md_nolo == 0.0f);
+  assert(md_plain <= tol);
+  assert(md_carry_lora > 1e-4f);
+
+  // Verify sequential decode parity along branch {0 -> 2 -> 6} and compact_tree_kv.
+  const std::array<int32_t, 3> path = {0, 2, 6};
+  for (size_t step = 0; step < path.size(); ++step) {
+    const int32_t node = path[step];
+    std::vector<float> seq_lg;
+    int32_t seq_tok = 0;
+    const int32_t one[1] = {plan.token_ids[static_cast<size_t>(node)]};
+    assert(eng.prefill_slot(1, one, seq_tok, &seq_lg, err));
+    float md = 0.0f;
+    for (int32_t v = 0; v < V; ++v) {
+      md = std::max(md, std::fabs(logits_lo[static_cast<size_t>(node * V + v)] - seq_lg[static_cast<size_t>(v)]));
+    }
+    assert(md <= tol);
+  }
+  assert(eng.compact_tree_kv(0, plan, std::span<const int32_t>(path.data(), path.size()), err));
+  assert(eng.slot_pos(0) == plan.base_pos + 3);
+  assert(eng.slot_pos(1) == plan.base_pos + 3);
+  std::printf("[%s] PASS: branching 8-node tree + 8x3=24 carry (M=32, nolo=%.2e, plain=%.2e, lora=%.2e)\n",
+              label, md_nolo, md_plain, md_carry_lora);
+}
+
 void run_long_context_8k_test(const char* hsaco_env) {
   MuseGlimmerArchConfig arch{};
   arch.dim = 128;
@@ -2310,6 +2413,7 @@ int main() {
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });
     run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-MultiCarry-BF16"); });
+    run_isolated([&]() { run_branching_carry_m32_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-BranchCarryM32-BF16"); });
     run_runtime_lora_test(arch, blob, hsaco_env);
   }
   if (run_mxfp4) {
@@ -2324,6 +2428,7 @@ int main() {
     run_graph_and_fa2_parity_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV");
     run_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-TQ4KV");
     run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-MultiCarry-TQ4KV"); });
+    run_isolated([&]() { run_branching_carry_m32_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-BranchCarryM32-TQ4KV"); });
     run_kv_pool_and_b32_test(arch, blob, hsaco_env);
     run_isolated([&]() { run_long_context_8k_test(hsaco_env); });
   }

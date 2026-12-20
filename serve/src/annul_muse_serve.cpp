@@ -64,7 +64,7 @@ struct CliOptions {
   bool solospec_tree{true};
   int32_t solospec_carry{-1};  // -1 = auto (on for full 52L adapter), 0 = off, 1 = on
   int32_t solospec_carry_budget{0};  // 0 = auto (16 when V_nodes <= 4, else 32)
-  bool ink_tree_mass{false};
+  bool ink_tree_mass{true};
   bool ink_prompt_reuse{false};
   bool solospec_adaptive_b4{false};
   bool use_graphs{true};
@@ -120,7 +120,8 @@ void print_usage(const char* argv0) {
       << "  --solospec-carry       Enable carried draft rows inside tree verify (default: auto 52L)\n"
       << "  --no-solospec-carry    Disable carried draft rows inside tree verify\n"
       << "  --solospec-carry-budget <N> Max verify+carry graph rows 0..32 (default: 0 = auto 16/32)\n"
-      << "  --ink-tree-mass        Preserve Inkwell shortlist mass in sampled trees\n"
+      << "  --ink-tree-mass        Preserve draft shortlist mass in sampled trees (default: on)\n"
+      << "  --no-ink-tree-mass     Renormalize top-K draft shortlist mass to 1.0\n"
       << "  --ink-prompt-reuse     Verify matched Inkwell prompt spans before neural drafting\n"
       << "  --no-ink-prompt-reuse  Disable Inkwell prompt span reuse\n"
       << "  --solospec-adaptive-b4 Measure plain decode, adapt verify width (up to 16), retire losing drafts\n"
@@ -261,6 +262,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.solospec_carry_budget = static_cast<int32_t>(n);
     }
     else if (arg == "--ink-tree-mass") opts.ink_tree_mass = true;
+    else if (arg == "--no-ink-tree-mass") opts.ink_tree_mass = false;
     else if (arg == "--ink-prompt-reuse") opts.ink_prompt_reuse = true;
     else if (arg == "--no-ink-prompt-reuse") opts.ink_prompt_reuse = false;
     else if (arg == "--solospec-adaptive-b4") opts.solospec_adaptive_b4 = true;
@@ -465,13 +467,10 @@ struct SamplingConfig {
   bool seeded = false;
 };
 
-int32_t sample_from_sorted_probs(
-    std::vector<std::pair<float, int32_t>>& probs,
-    double sum,
-    int32_t best,
-    const SamplingConfig& cfg,
-    std::mt19937_64& rng) {
-  if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
+// Applies top_k -> min_p -> top_p truncation over descending (prob, token_id) pairs.
+size_t nucleus_keep_count(
+    const std::vector<std::pair<float, int32_t>>& probs,
+    const SamplingConfig& cfg) noexcept {
   size_t keep = probs.size();
   if (cfg.top_k > 0 && static_cast<size_t>(cfg.top_k) < keep) {
     keep = static_cast<size_t>(cfg.top_k);
@@ -488,9 +487,23 @@ int32_t sample_from_sorted_probs(
     double cum = 0.0;
     for (size_t i = 0; i < keep; ++i) {
       cum += probs[i].first / std::max(1e-30, ktot);
-      if (cum >= cfg.top_p) { keep = i + 1; break; }
+      if (cum >= cfg.top_p) {
+        keep = i + 1;
+        break;
+      }
     }
   }
+  return keep;
+}
+
+int32_t sample_from_sorted_probs(
+    std::vector<std::pair<float, int32_t>>& probs,
+    double sum,
+    int32_t best,
+    const SamplingConfig& cfg,
+    std::mt19937_64& rng) {
+  if (probs.empty() || sum <= 0.0 || !std::isfinite(sum)) return best;
+  const size_t keep = nucleus_keep_count(probs, cfg);
   double ksum = 0.0;
   for (size_t i = 0; i < keep; ++i) ksum += probs[i].first;
   std::uniform_real_distribution<double> u(0.0, ksum);
@@ -1460,19 +1473,71 @@ std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
     const float* draft_logits,
     int32_t n_depths,
     int32_t vocab_size,
-    int32_t top_k) {
+    int32_t top_k,
+    const SamplingConfig* sampling = nullptr) {
   std::vector<kps::keel::solospec::DraftDepthCandidates> out(static_cast<size_t>(std::max(0, n_depths)));
   if (!draft_logits || n_depths <= 0 || vocab_size <= 0 || top_k <= 0) return out;
 
   auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) noexcept {
     return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
   };
-  const size_t K = static_cast<size_t>(std::min(top_k, vocab_size));
+  const bool apply_sampling = (sampling != nullptr && sampling->temperature > 1e-6);
+  const double inv_t = apply_sampling ? (1.0 / sampling->temperature) : 1.0;
+  const int32_t gather_k = apply_sampling
+      ? ((sampling->top_k > 0 && sampling->top_k < vocab_size) ? std::max(top_k, sampling->top_k) : vocab_size)
+      : top_k;
+  const size_t K = static_cast<size_t>(std::min(gather_k, vocab_size));
 
   std::vector<std::pair<float, int32_t>> heap;
-  heap.reserve(K);
+  std::vector<std::pair<float, int32_t>> probs;
+  heap.reserve(std::min<size_t>(K, 256u));
+
+  auto emit_filtered = [&](const float* row, float max_l, kps::keel::solospec::DraftDepthCandidates& dc) {
+    if (probs.empty()) return;
+    const size_t keep = nucleus_keep_count(probs, *sampling);
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+      sum_exp += std::exp((static_cast<double>(row[probs[i].second]) - static_cast<double>(max_l)) * inv_t);
+    }
+    const double log_z = std::log(std::max(sum_exp, 1e-300));
+    const size_t emit_n = std::min(static_cast<size_t>(top_k), keep);
+    dc.token_ids.reserve(emit_n);
+    dc.log_probs.reserve(emit_n);
+    for (size_t i = 0; i < emit_n; ++i) {
+      const int32_t tok_id = probs[i].second;
+      const double z = (static_cast<double>(row[tok_id]) - static_cast<double>(max_l)) * inv_t;
+      dc.token_ids.push_back(tok_id);
+      dc.log_probs.push_back(static_cast<float>(z - log_z));
+    }
+  };
+
   for (int32_t d = 0; d < n_depths; ++d) {
     const float* row = draft_logits + static_cast<size_t>(d) * static_cast<size_t>(vocab_size);
+    auto& dc = out[static_cast<size_t>(d)];
+    if (apply_sampling && sampling->top_k <= 0) {
+      float max_l = -std::numeric_limits<float>::infinity();
+      bool have = false;
+      for (int32_t v = 0; v < vocab_size; ++v) {
+        const float val = row[v];
+        if (std::isfinite(val) && (!have || val > max_l)) {
+          max_l = val;
+          have = true;
+        }
+      }
+      if (!have) continue;
+      probs.clear();
+      const float logit_floor = max_l - 20.0f * static_cast<float>(sampling->temperature);
+      for (int32_t v = 0; v < vocab_size; ++v) {
+        const float val = row[v];
+        if (!(val > logit_floor) || !std::isfinite(val)) continue;
+        probs.emplace_back(
+            static_cast<float>(std::exp((static_cast<double>(val) - static_cast<double>(max_l)) * inv_t)), v);
+      }
+      std::sort(probs.begin(), probs.end(), better);
+      emit_filtered(row, max_l, dc);
+      continue;
+    }
+
     heap.clear();
     float max_l = -std::numeric_limits<float>::infinity();
     for (int32_t v = 0; v < vocab_size; ++v) {
@@ -1494,6 +1559,19 @@ std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
     if (heap.empty()) continue;
     std::sort(heap.begin(), heap.end(), better);
 
+    if (apply_sampling) {
+      probs.clear();
+      probs.reserve(heap.size());
+      for (const auto& entry : heap) {
+        const double z = (static_cast<double>(entry.first) - static_cast<double>(max_l)) * inv_t;
+        if (z > -20.0) {
+          probs.emplace_back(static_cast<float>(std::exp(z)), entry.second);
+        }
+      }
+      emit_filtered(row, max_l, dc);
+      continue;
+    }
+
     double sum_exp = 0.0;
     const float floor_l = max_l - 24.0f;
     for (int32_t v = 0; v < vocab_size; ++v) {
@@ -1504,7 +1582,6 @@ std::vector<kps::keel::solospec::DraftDepthCandidates> extract_draft_candidates(
     }
     const double log_z = static_cast<double>(max_l) + std::log(std::max(sum_exp, 1e-300));
 
-    auto& dc = out[static_cast<size_t>(d)];
     dc.token_ids.reserve(heap.size());
     dc.log_probs.reserve(heap.size());
     for (const auto& entry : heap) {
@@ -1536,7 +1613,7 @@ bool build_muse_solospec_plan(
   const int32_t n_depths = eff_block - 1;
   const bool use_litetree = (litetree_head != nullptr && litetree_head->loaded);
   const int32_t k_cand = tree_mode ? (use_litetree ? std::max(8, ss_cfg.litetree_top_k) : 8) : 1;
-  auto dcands = extract_draft_candidates(draft_logits, n_depths, vocab_size, k_cand);
+  auto dcands = extract_draft_candidates(draft_logits, n_depths, vocab_size, k_cand, &sampling);
   if (dcands.empty() || dcands[0].token_ids.empty()) return false;
 
   if (!tree_mode) {
@@ -1574,25 +1651,28 @@ bool build_muse_solospec_plan(
   if (sampling.temperature > 1e-6) {
     hedge.preserve_draft_mass = ink_tree_mass;
     if (!hedge.preserve_draft_mass) {
-      const float inv_t = static_cast<float>(1.0 / std::max(0.05, sampling.temperature));
+      // extract_draft_candidates already applied temperature and nucleus filters;
+      // only renormalize the shortlisted top-k_cand mass to 1.0 here.
       for (auto& dc : dcands) {
         if (dc.log_probs.empty()) continue;
         double max_v = -1e300;
         for (float lp : dc.log_probs) {
-          max_v = std::max(max_v, static_cast<double>(lp) * static_cast<double>(inv_t));
+          max_v = std::max(max_v, static_cast<double>(lp));
         }
         double sum_e = 0.0;
         for (float lp : dc.log_probs) {
-          sum_e += std::exp(static_cast<double>(lp) * static_cast<double>(inv_t) - max_v);
+          sum_e += std::exp(static_cast<double>(lp) - max_v);
         }
         const double log_z = max_v + std::log(std::max(sum_e, 1e-300));
         for (float& lp : dc.log_probs) {
-          lp = static_cast<float>(static_cast<double>(lp) * static_cast<double>(inv_t) - log_z);
+          lp = static_cast<float>(static_cast<double>(lp) - log_z);
         }
       }
     }
     hedge.enabled = true;
-    hedge.temperature = static_cast<float>(sampling.temperature);
+    // Temperature is already applied inside extract_draft_candidates; keep 1.0f
+    // so build_verify_tree does not double-scale log_probs by 1/temperature.
+    hedge.temperature = 1.0f;
     hedge.hedge_weight = ss_cfg.hedge_weight;
     hedge.seed = hedge_seed;
   }
@@ -1727,7 +1807,8 @@ struct SoloSpecVerifyCarryState {
     int32_t ss_verify_nodes) noexcept {
   if (opts.solospec_verify > 0) return opts.solospec_verify;
   if (carry_active) {
-    return std::min<int32_t>(4, ss_verify_nodes > 0 ? ss_verify_nodes : 4);
+    const int32_t def_v = opts.solospec_tree ? 8 : 4;
+    return std::min<int32_t>(def_v, ss_verify_nodes > 0 ? ss_verify_nodes : def_v);
   }
   return (ss_verify_nodes > 0) ? ss_verify_nodes : 12;
 }
@@ -1859,7 +1940,9 @@ struct SoloSpecCarryGroupMap {
           static_cast<size_t>(verify_carry.n_depths) * static_cast<size_t>(V)) {
     out_used_carried = true;
     const int32_t c_block = std::min(cfg_block, verify_carry.n_depths + 1);
-    const int32_t c_verify = std::min(eff_verify, c_block);
+    const int32_t c_verify = tree_mode
+        ? std::min(eff_verify, kps::keel::solospec::kMaxTreeNodes)
+        : std::min(eff_verify, c_block);
     const bool built = (c_block >= 2 && c_verify >= 2) && build_muse_solospec_plan(
         cur_tok, base_pos, c_block, c_verify, tree_mode, ink_tree_mass,
         verify_carry.draft_logits.data(), nullptr, V, D, ss_cfg, litetree,
@@ -4391,15 +4474,31 @@ int run_self_test() {
       std::cerr << "[annul_muse] self-test failed: --solospec-carry-budget parse\n";
       return 1;
     }
-    if (effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 12) != 4 ||
+    if (effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 12) != 8 ||
         effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 3) != 3 ||
         effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/false, 12) != 12) {
       std::cerr << "[annul_muse] self-test failed: effective_solospec_verify_nodes_from_cfg default\n";
       return 1;
     }
+    cli_b.solospec_tree = false;
+    if (effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 12) != 4) {
+      std::cerr << "[annul_muse] self-test failed: chain carry default should be 4\n";
+      return 1;
+    }
+    cli_b.solospec_tree = true;
     cli_b.solospec_verify = 6;
     if (effective_solospec_verify_nodes_from_cfg(cli_b, /*carry_active=*/true, 12) != 6) {
       std::cerr << "[annul_muse] self-test failed: explicit --solospec-verify override\n";
+      return 1;
+    }
+    if (!cli_b.ink_tree_mass) {
+      std::cerr << "[annul_muse] self-test failed: ink_tree_mass should default to true\n";
+      return 1;
+    }
+    const char* argv_ntm[] = {"annul_muse_serve", "--self-test", "--no-ink-tree-mass"};
+    CliOptions cli_ntm{};
+    if (!parse_cli(3, const_cast<char**>(argv_ntm), cli_ntm, berr) || cli_ntm.ink_tree_mass) {
+      std::cerr << "[annul_muse] self-test failed: --no-ink-tree-mass parse\n";
       return 1;
     }
 
@@ -4449,7 +4548,7 @@ int run_self_test() {
         if (carry_spec.token_ids[dst] != ss_cfg.mask_token_id ||
             carry_spec.logical_pos[dst] != plan.base_pos + plan.depth[static_cast<size_t>(u)] + 1 + j ||
             carry_spec.ancestry_mask[dst] != (plan.ancestry_mask[static_cast<size_t>(u)] | gbits) ||
-            (carry_spec.ancestry_mask[dst] >> static_cast<uint32_t>(M_tot)) != 0u) {
+            (M_tot < 32 && (carry_spec.ancestry_mask[dst] >> static_cast<uint32_t>(M_tot)) != 0u)) {
           std::cerr << "[annul_muse] self-test failed: carry row metadata mismatch g=" << g << " j=" << j << "\n";
           return 1;
         }
@@ -4496,7 +4595,121 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry)\n";
+  // Verify extract_draft_candidates target nucleus filtering (top_k=64, top_p=0.95, temp=1.0)
+  // and branching carried tree (n_depths=2, eff_verify=8 -> >3 nodes, 8x3=24 carry rows in M=32).
+  {
+    constexpr int32_t tv = 128;
+    std::vector<float> logits(static_cast<size_t>(2 * tv), -100.0f);
+    // Depth 0: 12 active tokens -> top-8 preserves < 1.0 nucleus mass (not renormalized to 1.0).
+    for (int32_t i = 0; i < 12; ++i) logits[static_cast<size_t>(i)] = 3.0f - 0.12f * static_cast<float>(i);
+    logits[120] = -40.0f;
+    // Depth 1: 2 dominant tokens -> top_p=0.95 prunes tail cleanly.
+    logits[static_cast<size_t>(tv + 5)] = 6.0f;
+    logits[static_cast<size_t>(tv + 6)] = 5.4f;
+    for (int32_t i = 0; i < 40; ++i) logits[static_cast<size_t>(tv + 20 + i)] = -2.0f;
+
+    SamplingConfig sc{};
+    sc.temperature = 1.0;
+    sc.top_k = 64;
+    sc.top_p = 0.95;
+    auto dc = extract_draft_candidates(logits.data(), 2, tv, 8, &sc);
+    if (dc.size() != 2u || dc[0].token_ids.size() != 8u || dc[1].token_ids.size() != 2u) {
+      std::cerr << "[annul_muse] self-test failed: draft nucleus candidate counts d0="
+                << (dc.empty() ? 0 : dc[0].token_ids.size())
+                << " d1=" << (dc.size() < 2 ? 0 : dc[1].token_ids.size()) << "\n";
+      return 1;
+    }
+    double sum_d0 = 0.0, sum_d1 = 0.0;
+    for (float lp : dc[0].log_probs) sum_d0 += std::exp(static_cast<double>(lp));
+    for (float lp : dc[1].log_probs) sum_d1 += std::exp(static_cast<double>(lp));
+    double nuc_z = 0.0;
+    for (int32_t i = 0; i < 12; ++i) nuc_z += std::exp(static_cast<double>(logits[static_cast<size_t>(i)] - 3.0f));
+    std::vector<double> ps;
+    for (int32_t i = 0; i < 12; ++i) ps.push_back(std::exp(static_cast<double>(logits[static_cast<size_t>(i)] - 3.0f)) / nuc_z);
+    double cum = 0.0;
+    size_t nuc_keep = 12;
+    for (size_t i = 0; i < ps.size(); ++i) { cum += ps[i]; if (cum >= 0.95) { nuc_keep = i + 1; break; } }
+    double kept_z = 0.0, top8_z = 0.0;
+    for (size_t i = 0; i < nuc_keep; ++i) kept_z += ps[i];
+    for (size_t i = 0; i < 8; ++i) top8_z += ps[i];
+    const double expect_mass = top8_z / kept_z;
+    if (!(sum_d0 < 0.99 && std::fabs(sum_d0 - expect_mass) < 1e-4 && std::fabs(sum_d1 - 1.0) < 1e-4)) {
+      std::cerr << "[annul_muse] self-test failed: draft nucleus mass d0=" << sum_d0
+                << " expect=" << expect_mass << " d1=" << sum_d1 << "\n";
+      return 1;
+    }
+
+    // Verify top_k=0 nucleus path (min_p + top_p without top_k) matches exact filter too.
+    SamplingConfig sc_notk = sc;
+    sc_notk.top_k = 0;
+    auto dc_notk = extract_draft_candidates(logits.data(), 2, tv, 8, &sc_notk);
+    if (dc_notk[1].token_ids.size() != 2u || std::fabs(dc_notk[0].log_probs[0] - dc[0].log_probs[0]) > 1e-5f) {
+      std::cerr << "[annul_muse] self-test failed: top_k=0 nucleus draft filter mismatch\n";
+      return 1;
+    }
+
+    // Verify temperature is applied once (T=0.5 doubles log-prob gap, not 4x).
+    SamplingConfig sc_half = sc;
+    sc_half.temperature = 0.5;
+    auto dc_half = extract_draft_candidates(logits.data(), 2, tv, 8, &sc_half);
+    const double diff_lp_t1 = static_cast<double>(dc[0].log_probs[0] - dc[0].log_probs[1]);
+    const double diff_lp_th = static_cast<double>(dc_half[0].log_probs[0] - dc_half[0].log_probs[1]);
+    if (std::fabs(diff_lp_th - diff_lp_t1 * 2.0) > 1e-4) {
+      std::cerr << "[annul_muse] self-test failed: draft temperature scaling mismatch\n";
+      return 1;
+    }
+
+    // Verify un-clamped carried tree (n_depths=2, c_block=3, eff_verify=8) branches to 8 nodes + M=32 carry.
+    kps::keel::solospec::SoloSpecConfig ss_cfg{};
+    ss_cfg.block_size = 8;
+    ss_cfg.verify_nodes = 8;
+    ss_cfg.mask_token_id = 127;
+    ss_cfg.hedge_weight = 0.0f;
+    kps::keel::solospec::VellumTreePlan bplan{};
+    if (!build_muse_solospec_plan(
+            /*pending_tok=*/7, /*base_pos=*/32, /*eff_block=*/3, /*eff_verify=*/8,
+            /*tree_mode=*/true, /*ink_tree_mass=*/true, logits.data(), nullptr,
+            tv, 16, ss_cfg, nullptr, sc, 42u, nullptr, bplan)) {
+      std::cerr << "[annul_muse] self-test failed: branching carried tree build failed\n";
+      return 1;
+    }
+    int32_t d1_nodes = 0, d2_nodes = 0;
+    for (int32_t u = 1; u < bplan.n_nodes; ++u) {
+      if (bplan.depth[static_cast<size_t>(u)] == 1) ++d1_nodes;
+      else if (bplan.depth[static_cast<size_t>(u)] == 2) ++d2_nodes;
+      else {
+        std::cerr << "[annul_muse] self-test failed: carried tree exceeded depth 2\n";
+        return 1;
+      }
+    }
+    if (bplan.n_nodes != 8 || d1_nodes < 2 || d2_nodes < 2 || !bplan.validate()) {
+      std::cerr << "[annul_muse] self-test failed: expected branching 8-node tree got n="
+                << bplan.n_nodes << " d1=" << d1_nodes << " d2=" << d2_nodes << "\n";
+      return 1;
+    }
+    kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec bc{};
+    SoloSpecCarryGroupMap bg{};
+    const int32_t nc = build_solospec_verify_carry(
+        bplan, /*cfg_block=*/8, /*carry_budget=*/0, /*max_batch=*/512, /*max_ctx=*/131072,
+        ss_cfg, bc, bg);
+    if (nc != 24 || bg.n_groups != 8 || bplan.n_nodes + nc != 32) {
+      std::cerr << "[annul_muse] self-test failed: expected 8x3=24 carry rows in M=32 got nc="
+                << nc << " groups=" << bg.n_groups << "\n";
+      return 1;
+    }
+    for (int32_t g = 0; g < 8; ++g) {
+      const int32_t off = bg.offsets[static_cast<size_t>(g)];
+      const uint32_t mask_g = bc.ancestry_mask[static_cast<size_t>(off)];
+      const uint32_t u_anc = bplan.ancestry_mask[static_cast<size_t>(bg.stop_nodes[static_cast<size_t>(g)])];
+      const uint32_t gbits = 0x7u << static_cast<uint32_t>(8 + off);
+      if (mask_g != (u_anc | gbits)) {
+        std::cerr << "[annul_muse] self-test failed: 8-group carry bitmask mismatch at g=" << g << "\n";
+        return 1;
+      }
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry)\n";
   return 0;
 }
 
