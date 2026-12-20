@@ -102,6 +102,7 @@ struct CliOptions {
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   double lm_head_shortlist_margin{0.0};
   double mlp_sparse_keep{1.0};
+  double solospec_sparse_draft{1.0};
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
@@ -157,6 +158,7 @@ void print_usage(const char* argv0) {
       << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"
       << "  --lm-head-shortlist-margin <F> Optional 2b margin fallback threshold (default: 0.0)\n"
       << "  --mlp-sparse-keep <F>  Opt-in exact-gate sparse MLP keep fraction for B=1 decode (0.1..1.0, default: 1.0 = off)\n"
+      << "  --solospec-sparse-draft <F> Opt-in block-shared sparse MLP keep fraction for SoloSpecDraft only (0.1..1.0, default: 1.0 = off; verify stays exact dense)\n"
       << "  --prefill-mode <m>     AMD gfx1151 / CUDA sm_80+ prefill engine: exact|iu8|iu4 (default: exact)\n"
       << "  --prefill-shadow <m>   Prefill weight buffer mode: auto|persistent|stream (default: auto)\n"
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
@@ -367,6 +369,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.mlp_sparse_keep = f;
+    } else if (arg == "--solospec-sparse-draft") {
+      double f = 1.0;
+      if (!parse_f64(need_val(arg), f) || !std::isfinite(f) || f < 0.1 || f > 1.0) {
+        err = "invalid --solospec-sparse-draft (expected 0.1..1.0)";
+        return false;
+      }
+      opts.solospec_sparse_draft = f;
     } else if (arg == "--prefill-mode") {
       auto v = need_val(arg);
       if (v == "exact") opts.prefill_mode = kps::keel::MusePrefillQuantMode::Exact;
@@ -3382,6 +3391,8 @@ class MuseScheduler {
          << ",\"entropy_gate_downshifts\":" << total_entropy_gate_downshifts_.load(std::memory_order_relaxed)
          << ",\"carry_enabled\":" << (solospec_carry_active(opts_, engine_) ? "true" : "false")
          << ",\"carry_hits\":" << carry_hits
+         << ",\"sparse_draft\":" << engine_.solospec_sparse_draft()
+         << ",\"sparse_draft_active\":" << (engine_.has_solospec_sparse_draft() ? "true" : "false")
          << ",\"graphs_enabled\":" << (opts_.use_graphs ? "true" : "false") << "}";
     return soss.str();
   }
@@ -4692,6 +4703,10 @@ int run_benchmark(
                                       ? ("on(keep=" + std::to_string(engine.mlp_sparse_keep()) +
                                          ",K=" + std::to_string(engine.mlp_sparse_k()) + ")")
                                       : "off")
+            << " solospec_sparse_draft=" << (engine.has_solospec_sparse_draft()
+                                                 ? ("on(keep=" + std::to_string(engine.solospec_sparse_draft()) +
+                                                    ",K=" + std::to_string(engine.solospec_sparse_draft_k()) + ")")
+                                                 : "off")
             << "\n\n";
 
   // 1. Prefill benchmarks: pp128, pp512, pp2048, pp32k
@@ -5825,6 +5840,19 @@ int run_self_test() {
       std::cerr << "[annul_muse] self-test failed: --mlp-sparse-keep out-of-range accepted\n";
       return 1;
     }
+    const char* sd_ok[] = {"annul_muse_serve", "--self-test", "--solospec-sparse-draft", "0.50"};
+    CliOptions sd_cli{};
+    if (!parse_cli(4, const_cast<char**>(sd_ok), sd_cli, gerr) ||
+        std::fabs(sd_cli.solospec_sparse_draft - 0.50) > 1e-6) {
+      std::cerr << "[annul_muse] self-test failed: --solospec-sparse-draft valid parse\n";
+      return 1;
+    }
+    const char* sd_bad[] = {"annul_muse_serve", "--self-test", "--solospec-sparse-draft", "0.05"};
+    CliOptions sd_bad_cli{};
+    if (parse_cli(4, const_cast<char**>(sd_bad), sd_bad_cli, gerr)) {
+      std::cerr << "[annul_muse] self-test failed: --solospec-sparse-draft out-of-range accepted\n";
+      return 1;
+    }
     const char* bad_argv[] = {"annul_muse_serve", "--self-test", "--min-active-decode", "0"};
     if (parse_cli(4, const_cast<char**>(bad_argv), gcli, gerr)) {
       std::cerr << "[annul_muse] self-test failed: --min-active-decode 0 must fail\n";
@@ -6220,6 +6248,7 @@ int main(int argc, char** argv) {
   init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
   init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
   init_opts.mlp_sparse_keep = static_cast<float>(opts.mlp_sparse_keep);
+  init_opts.solospec_sparse_draft = static_cast<float>(opts.solospec_sparse_draft);
   init_opts.prefill_mode = opts.prefill_mode;
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
