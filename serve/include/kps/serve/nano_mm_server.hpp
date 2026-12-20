@@ -476,6 +476,8 @@ struct NanoMmServerConfig {
   int32_t lm_head_tile_rows{8192};
   int32_t default_loop_passes{1};
   bool loop_passes_explicit{false};
+  int32_t choice_perms{1};  // 0=auto min(K, 4), 1=off (exact parity), 2..10=cyclic rotations
+  SandwichAskMode sandwich_ask{SandwichAskMode::Off};
   uint64_t max_body_bytes{32ull << 20};
   std::vector<uint8_t> scope_hmac_key;
   bool require_authenticated_scope{false};
@@ -557,6 +559,11 @@ class NanoMmServer {
     if (cfg_.default_loop_passes < 1 || cfg_.default_loop_passes > max_passes) {
       err = "NanoMmServer: --loop-passes (" + std::to_string(cfg_.default_loop_passes) +
             ") out of bounds [1, " + std::to_string(max_passes) + "]";
+      return false;
+    }
+    if (cfg_.choice_perms < 0 || cfg_.choice_perms > 10) {
+      err = "NanoMmServer: --choice-perms (" + std::to_string(cfg_.choice_perms) +
+            ") out of bounds [0, 10] (0=auto, 1=off)";
       return false;
     }
 
@@ -780,6 +787,8 @@ class NanoMmServer {
     out += ",\"mem_available_bytes\":" + std::to_string(read_host_mem_available_bytes());
     out += ",\"max_body_bytes\":" + std::to_string(cfg_.max_body_bytes);
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
+    out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
+    out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
     out += ",\"prompt_style\":" + json_quote(prompt_style_);
     out += ",\"route_path\":" + json_quote(cfg_.route_path);
     out += ",\"route_profile_loaded\":" + std::string(route_profile_.loaded() ? "true" : "false");
@@ -1727,20 +1736,39 @@ class NanoMmServer {
     return true;
   }
 
-  [[nodiscard]] bool prepare_sequence(
-      std::string_view prompt_text,
+  [[nodiscard]] bool parse_choice_perms(const kps::keel::gemma4::JsonValue& root,
+                                        int32_t& out_perms,
+                                        int& out_status,
+                                        std::string& out_err) const {
+    const auto* cp_v = root.get("choice_perms");
+    if (!cp_v || cp_v->is_null()) {
+      out_perms = cfg_.choice_perms;
+      return true;
+    }
+    const auto* num = cp_v->as_number();
+    if (!num || !std::isfinite(*num) || std::floor(*num) != *num) {
+      out_status = 400;
+      out_err = "choice_perms must be an integer in [0, 10] (0=auto, 1=off)";
+      return false;
+    }
+    const int64_t val = static_cast<int64_t>(std::llround(*num));
+    if (val < 0 || val > 10) {
+      out_status = 400;
+      out_err = "choice_perms (" + std::to_string(val) +
+                ") out of bounds [0, 10] (0=auto, 1=off)";
+      return false;
+    }
+    out_perms = static_cast<int32_t>(val);
+    return true;
+  }
+
+  [[nodiscard]] bool encode_media_items(
       const ParsedMediaRequest& media,
-      kps::keel::gemma4::MultimodalSequence& out_seq,
       std::vector<kps::keel::gemma4::MediaInsertionItem>& out_items,
       int& out_status,
       std::string& out_err) {
     out_items.clear();
-    std::vector<std::string_view> segments;
-    if (!kps::keel::gemma4::split_prompt_media_placeholders(
-            prompt_text, media.kinds_order, segments, out_status, out_err)) {
-      return false;
-    }
-
+    out_items.reserve(media.payloads.size());
     for (size_t i = 0; i < media.payloads.size(); ++i) {
       const auto& mp = media.payloads[i];
       kps::keel::gemma4::MediaInsertionItem item;
@@ -1820,7 +1848,22 @@ class NanoMmServer {
       }
       out_items.push_back(std::move(item));
     }
+    out_status = 200;
+    return true;
+  }
 
+  [[nodiscard]] bool tokenize_sequence_with_items(
+      std::string_view prompt_text,
+      const ParsedMediaRequest& media,
+      const std::vector<kps::keel::gemma4::MediaInsertionItem>& items,
+      kps::keel::gemma4::MultimodalSequence& out_seq,
+      int& out_status,
+      std::string& out_err) const {
+    std::vector<std::string_view> segments;
+    if (!kps::keel::gemma4::split_prompt_media_placeholders(
+            prompt_text, media.kinds_order, segments, out_status, out_err)) {
+      return false;
+    }
     std::vector<std::vector<uint32_t>> seg_tokens(segments.size());
     for (size_t i = 0; i < segments.size(); ++i) {
       if (!segments[i].empty()) {
@@ -1838,13 +1881,11 @@ class NanoMmServer {
         seg_tokens[i].push_back(engine_.arch().tokens.bos_token_id);
       }
     }
-
     if (!kps::keel::gemma4::build_multimodal_sequence(
-            seg_tokens, out_items, out_seq, out_err, engine_.arch().tokens)) {
+            seg_tokens, items, out_seq, out_err, engine_.arch().tokens)) {
       out_status = 400;
       return false;
     }
-
     if (out_seq.token_ids.size() > static_cast<size_t>(cfg_.max_ctx)) {
       out_status = 400;
       out_err = "multimodal prompt exceeds max_seq budget (" +
@@ -1852,7 +1893,22 @@ class NanoMmServer {
                 std::to_string(cfg_.max_ctx) + ")";
       return false;
     }
+    out_status = 200;
     return true;
+  }
+
+  [[nodiscard]] bool prepare_sequence(
+      std::string_view prompt_text,
+      const ParsedMediaRequest& media,
+      kps::keel::gemma4::MultimodalSequence& out_seq,
+      std::vector<kps::keel::gemma4::MediaInsertionItem>& out_items,
+      int& out_status,
+      std::string& out_err) {
+    if (!encode_media_items(media, out_items, out_status, out_err)) {
+      return false;
+    }
+    return tokenize_sequence_with_items(
+        prompt_text, media, out_items, out_seq, out_status, out_err);
   }
 
   [[nodiscard]] bool rollback_slot_safe(int32_t slot, uint64_t scope_id) {
@@ -2173,85 +2229,13 @@ class NanoMmServer {
     uint32_t cached_tokens{0};
   };
 
-  // Shared single-pass choice_lm letter-logit forward across all 5 organs (choice, noul, score,
-  // urgency, route_model). Returns un-scaled softcapped raw logits + seat_tau so caller temperature
-  // overrides never double-divide by choice_tau.
-  [[nodiscard]] bool eval_choice_lm_raw(
-      const kps::keel::gemma4::ScopeAuthContext& scope,
-      std::string_view scope_ns,
-      bool allow_shared_cache,
-      std::string_view state,
-      std::string_view ask,
-      const std::vector<std::pair<std::string, std::string>>& options,
-      const ParsedMediaRequest& media,
-      int32_t loop_passes,
-      const std::function<bool()>& transport_cancelled,
+  [[nodiscard]] bool extract_choice_lm_out(
+      size_t n_options,
+      bool use_choice_lm,
+      kps::keel::gemma4::Gemma4ForwardResult& fwd,
       ChoiceLmRawOut& out,
       int& out_status,
-      std::string& out_err) {
-    out = {};
-    if (options.empty()) {
-      out_status = 400;
-      out_err = "choice_lm requires at least 1 option";
-      return false;
-    }
-    if (options.size() > 26u) {
-      out_status = 400;
-      out_err = "choice criteria count (" + std::to_string(options.size()) +
-                ") exceeds choice_lm limit of 26 options";
-      return false;
-    }
-
-    auto tok_len = [this](std::string_view txt) -> std::optional<size_t> {
-      std::vector<uint32_t> ids;
-      std::string terr;
-      try {
-        if (!archive_.tokenize(txt, ids, /*add_bos=*/true, /*parse_special=*/true, terr)) {
-          return std::nullopt;
-        }
-      } catch (const std::exception&) {
-        return std::nullopt;
-      }
-      return ids.size();
-    };
-    std::vector<std::pair<std::string, std::string>> safe_options;
-    const auto* opts_ptr = &options;
-    if (!tokenizer_supports_emdash_) {
-      safe_options = options;
-      for (auto& kv : safe_options) {
-        size_t pos = 0;
-        while ((pos = kv.second.find("\xe2\x80\x94", pos)) != std::string::npos) {
-          kv.second.replace(pos, 3u, "-");
-          pos += 1u;
-        }
-      }
-      opts_ptr = &safe_options;
-    }
-    const std::string prompt = build_lm_choice_prompt_text(
-        prompt_style_, state, ask, *opts_ptr, static_cast<size_t>(cfg_.max_ctx),
-        !media.payloads.empty(), tok_len);
-
-    kps::keel::gemma4::MultimodalSequence qseq;
-    std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
-    if (!prepare_sequence(prompt, media, qseq, qitems, out_status, out_err)) {
-      return false;
-    }
-
-    kps::keel::gemma4::Gemma4ForwardResult fwd;
-    const bool use_choice_lm = engine_.has_choice_lm();
-    int32_t q_slot = -1;
-    std::optional<SlotLease> q_lease;
-    if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
-                                      loop_passes, !use_choice_lm, use_choice_lm,
-                                      transport_cancelled, q_slot, q_lease,
-                                      fwd, out.cached_tokens, out_status, out_err)) {
-      return false;
-    }
-    if (!allow_shared_cache) {
-      clear_ephemeral_slot(q_slot);
-    }
-    q_lease.reset();
-
+      std::string& out_err) const {
     if (use_choice_lm) {
       if (!std::isfinite(fwd.choice_tau) || fwd.choice_tau <= 0.0f) {
         out_status = 500;
@@ -2268,8 +2252,8 @@ class NanoMmServer {
       out.seat_tau = 1.0;
     }
     out.last_hidden = std::move(fwd.last_hidden);
-    out.raw_logits.assign(options.size(), 0.0);
-    for (size_t i = 0; i < options.size(); ++i) {
+    out.raw_logits.assign(n_options, 0.0);
+    for (size_t i = 0; i < n_options; ++i) {
       if (use_choice_lm) {
         if (!std::isfinite(fwd.choice_logits[i])) {
           out_status = 500;
@@ -2310,6 +2294,362 @@ class NanoMmServer {
     return true;
   }
 
+  // Shared single-pass choice_lm letter-logit forward across all 5 organs (choice, noul, score,
+  // urgency, route_model). Returns un-scaled softcapped raw logits + seat_tau so caller temperature
+  // overrides never double-divide by choice_tau.
+  [[nodiscard]] bool eval_choice_lm_raw(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      std::string_view state,
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const ParsedMediaRequest& media,
+      int32_t loop_passes,
+      const std::function<bool()>& transport_cancelled,
+      ChoiceLmRawOut& out,
+      int& out_status,
+      std::string& out_err,
+      bool sandwich_ask = false) {
+    out = {};
+    if (options.empty()) {
+      out_status = 400;
+      out_err = "choice_lm requires at least 1 option";
+      return false;
+    }
+    if (options.size() > 26u) {
+      out_status = 400;
+      out_err = "choice criteria count (" + std::to_string(options.size()) +
+                ") exceeds choice_lm limit of 26 options";
+      return false;
+    }
+
+    auto tok_len = [this](std::string_view txt) -> std::optional<size_t> {
+      std::vector<uint32_t> ids;
+      std::string terr;
+      try {
+        if (!archive_.tokenize(txt, ids, /*add_bos=*/true, /*parse_special=*/true, terr)) {
+          return std::nullopt;
+        }
+      } catch (const std::exception&) {
+        return std::nullopt;
+      }
+      return ids.size();
+    };
+    std::vector<std::pair<std::string, std::string>> safe_options;
+    const auto* opts_ptr = &options;
+    if (!tokenizer_supports_emdash_) {
+      safe_options = options;
+      for (auto& kv : safe_options) {
+        size_t pos = 0;
+        while ((pos = kv.second.find("\xe2\x80\x94", pos)) != std::string::npos) {
+          kv.second.replace(pos, 3u, "-");
+          pos += 1u;
+        }
+      }
+      opts_ptr = &safe_options;
+    }
+    const std::string prompt = build_lm_choice_prompt_text(
+        prompt_style_, state, ask, *opts_ptr, static_cast<size_t>(cfg_.max_ctx),
+        !media.payloads.empty(), tok_len, sandwich_ask);
+
+    kps::keel::gemma4::MultimodalSequence qseq;
+    std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
+    if (!prepare_sequence(prompt, media, qseq, qitems, out_status, out_err)) {
+      return false;
+    }
+
+    kps::keel::gemma4::Gemma4ForwardResult fwd;
+    const bool use_choice_lm = engine_.has_choice_lm();
+    int32_t q_slot = -1;
+    std::optional<SlotLease> q_lease;
+    if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
+                                      loop_passes, !use_choice_lm, use_choice_lm,
+                                      transport_cancelled, q_slot, q_lease,
+                                      fwd, out.cached_tokens, out_status, out_err)) {
+      return false;
+    }
+    if (!allow_shared_cache) {
+      clear_ephemeral_slot(q_slot);
+    }
+    q_lease.reset();
+
+    return extract_choice_lm_out(
+        options.size(), use_choice_lm, fwd, out, out_status, out_err);
+  }
+
+  // Evaluates `shifts.size()` cyclic rotations of `options` while prefilling the longest common
+  // token prefix (state + media + ask + Options header) ONCE on a single leased slot and rolling
+  // back to that sealed prefix checkpoint between rotations.
+  [[nodiscard]] bool eval_choice_lm_perms(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      std::string_view state,
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const std::vector<size_t>& shifts,
+      const ParsedMediaRequest& media,
+      int32_t loop_passes,
+      bool sandwich_ask,
+      const std::function<bool()>& transport_cancelled,
+      std::vector<ChoiceLmRawOut>& out_perms,
+      uint32_t& out_prefix_cached_tokens,
+      int& out_status,
+      std::string& out_err) {
+    out_perms.clear();
+    out_prefix_cached_tokens = 0u;
+    if (options.empty() || shifts.empty()) {
+      out_status = 400;
+      out_err = "choice_lm requires at least 1 option and 1 permutation";
+      return false;
+    }
+    if (options.size() > 26u) {
+      out_status = 400;
+      out_err = "choice criteria count (" + std::to_string(options.size()) +
+                ") exceeds choice_lm limit of 26 options";
+      return false;
+    }
+
+    auto tok_len = [this](std::string_view txt) -> std::optional<size_t> {
+      std::vector<uint32_t> ids;
+      std::string terr;
+      try {
+        if (!archive_.tokenize(txt, ids, /*add_bos=*/true, /*parse_special=*/true, terr)) {
+          return std::nullopt;
+        }
+      } catch (const std::exception&) {
+        return std::nullopt;
+      }
+      return ids.size();
+    };
+    std::vector<std::pair<std::string, std::string>> safe_options;
+    const auto* opts_ptr = &options;
+    if (!tokenizer_supports_emdash_) {
+      safe_options = options;
+      for (auto& kv : safe_options) {
+        size_t pos = 0;
+        while ((pos = kv.second.find("\xe2\x80\x94", pos)) != std::string::npos) {
+          kv.second.replace(pos, 3u, "-");
+          pos += 1u;
+        }
+      }
+      opts_ptr = &safe_options;
+    }
+
+    std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
+    if (!encode_media_items(media, qitems, out_status, out_err)) {
+      return false;
+    }
+
+    std::vector<kps::keel::gemma4::MultimodalSequence> qseqs(shifts.size());
+    size_t min_seq_len = std::numeric_limits<size_t>::max();
+    for (size_t p = 0; p < shifts.size(); ++p) {
+      const auto rot_opts = rotate_options_cyclic(*opts_ptr, shifts[p]);
+      const std::string prompt = build_lm_choice_prompt_text(
+          prompt_style_, state, ask, rot_opts, static_cast<size_t>(cfg_.max_ctx),
+          !media.payloads.empty(), tok_len, sandwich_ask);
+      if (!tokenize_sequence_with_items(prompt, media, qitems, qseqs[p], out_status, out_err)) {
+        return false;
+      }
+      min_seq_len = std::min(min_seq_len, qseqs[p].token_ids.size());
+    }
+
+    // Find the exact common token prefix across all rotations, leaving >= 1 suffix token and
+    // never splitting inside a media span.
+    size_t shared_len = (min_seq_len > 1u) ? (min_seq_len - 1u) : 0u;
+    for (size_t p = 1; p < qseqs.size() && shared_len > 0u; ++p) {
+      size_t lcp = 0u;
+      while (lcp < shared_len && qseqs[p].token_ids[lcp] == qseqs[0].token_ids[lcp]) {
+        ++lcp;
+      }
+      shared_len = lcp;
+    }
+    auto clamp_spans = [&](const std::vector<kps::keel::gemma4::MediaSpanRecord>& spans) {
+      for (const auto& sp : spans) {
+        if (sp.span_start >= shared_len) break;
+        if (sp.span_start + sp.span_len > shared_len) {
+          shared_len = sp.span_start;
+          break;
+        }
+        bool all_match = true;
+        for (size_t p = 1; p < qseqs.size(); ++p) {
+          bool matched = false;
+          for (const auto& qs : qseqs[p].media_spans) {
+            if (qs.span_start == sp.span_start && qs.span_len == sp.span_len &&
+                qs.kind == sp.kind && qs.content_sha256 == sp.content_sha256 &&
+                qs.preproc_params_sha256 == sp.preproc_params_sha256) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            all_match = false;
+            break;
+          }
+        }
+        if (!all_match) {
+          shared_len = sp.span_start;
+          break;
+        }
+      }
+    };
+    clamp_spans(qseqs[0].media_spans);
+
+    // Degenerate zero-prefix fallback: score each rotation independently.
+    if (shared_len == 0u) {
+      out_perms.reserve(shifts.size());
+      for (size_t p = 0; p < shifts.size(); ++p) {
+        const auto rot_opts = rotate_options_cyclic(options, shifts[p]);
+        ChoiceLmRawOut one;
+        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state, ask, rot_opts,
+                                media, loop_passes, transport_cancelled, one, out_status,
+                                out_err, sandwich_ask)) {
+          return false;
+        }
+        if (p == 0u) out_prefix_cached_tokens = one.cached_tokens;
+        out_perms.push_back(std::move(one));
+      }
+      out_status = 200;
+      return true;
+    }
+
+    // Build shared prefix sequence [0, shared_len) and prefill/reuse ONCE on a leased slot.
+    kps::keel::gemma4::MultimodalSequence prefix_seq;
+    prefix_seq.token_ids.assign(
+        qseqs[0].token_ids.begin(),
+        qseqs[0].token_ids.begin() + static_cast<ptrdiff_t>(shared_len));
+    prefix_seq.masked_token_ids.assign(
+        qseqs[0].masked_token_ids.begin(),
+        qseqs[0].masked_token_ids.begin() + static_cast<ptrdiff_t>(shared_len));
+    prefix_seq.multimodal_mask.assign(
+        qseqs[0].multimodal_mask.begin(),
+        qseqs[0].multimodal_mask.begin() + static_cast<ptrdiff_t>(shared_len));
+    prefix_seq.position_ids.assign(
+        qseqs[0].position_ids.begin(),
+        qseqs[0].position_ids.begin() + static_cast<ptrdiff_t>(shared_len));
+    for (const auto& sp : qseqs[0].media_spans) {
+      if (sp.span_start + sp.span_len <= shared_len) {
+        prefix_seq.media_spans.push_back(sp);
+      }
+    }
+
+    kps::keel::gemma4::Gemma4ForwardResult prefix_fwd;
+    int32_t slot = -1;
+    std::optional<SlotLease> lease;
+    if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, prefix_seq, qitems,
+                                      loop_passes, /*compute_logits=*/false,
+                                      /*compute_choice=*/false, transport_cancelled,
+                                      slot, lease, prefix_fwd, out_prefix_cached_tokens,
+                                      out_status, out_err)) {
+      return false;
+    }
+
+    // Capture the sealed checkpoint at `shared_len` so every rotation restores cleanly.
+    kps::keel::gemma4::Gemma4SlotCheckpoint prefix_cp{};
+    bool have_saved_cp = false;
+    if (allow_shared_cache) {
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      const auto& sb = slot_states_[static_cast<size_t>(slot)];
+      if (sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
+          sb.checkpoint.seq_len == static_cast<int32_t>(shared_len)) {
+        prefix_cp = sb.checkpoint;
+        have_saved_cp = true;
+      }
+    }
+    if (!have_saved_cp) {
+      prefix_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
+      if (allow_shared_cache) {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        auto& sb = slot_states_[static_cast<size_t>(slot)];
+        sb.checkpoint = prefix_cp;
+        sb.has_checkpoint = true;
+      }
+    }
+
+    const bool use_choice_lm = engine_.has_choice_lm();
+    out_perms.reserve(shifts.size());
+    for (size_t p = 0; p < shifts.size(); ++p) {
+      if (p > 0u) {
+        std::string rerr;
+        if (!engine_.rollback_slot(prefix_cp, rerr)) {
+          if (!allow_shared_cache) {
+            clear_ephemeral_slot(slot);
+          } else {
+            (void)rollback_slot_safe(slot, scope.scope_id);
+          }
+          out_status = 500;
+          out_err = "failed to restore shared prefix checkpoint between permutations: " + rerr;
+          return false;
+        }
+      }
+      std::vector<kps::keel::gemma4::Gemma4MediaSpan> suffix_spans;
+      for (size_t mi = 0; mi < qseqs[p].media_spans.size(); ++mi) {
+        const auto& sp = qseqs[p].media_spans[mi];
+        if (sp.soft_start >= shared_len) {
+          kps::keel::gemma4::Gemma4MediaSpan ms;
+          ms.start_pos = sp.soft_start - shared_len;
+          ms.length = sp.soft_len;
+          ms.embeddings = qitems[mi].embeddings.data();
+          suffix_spans.push_back(ms);
+        }
+      }
+      kps::keel::gemma4::Gemma4ForwardResult fwd;
+      const size_t suffix_len = qseqs[p].token_ids.size() - shared_len;
+      if (!engine_.prefill_and_eval(
+              slot,
+              qseqs[p].token_ids.data() + shared_len,
+              suffix_len,
+              suffix_spans.data(),
+              suffix_spans.size(),
+              loop_passes,
+              !use_choice_lm,
+              use_choice_lm,
+              fwd,
+              out_err,
+              nullptr,
+              transport_cancelled)) {
+        const bool cancelled =
+            (transport_cancelled && transport_cancelled()) ||
+            (out_err.find("cancelled") != std::string::npos);
+        if (!allow_shared_cache) {
+          clear_ephemeral_slot(slot);
+        } else {
+          (void)rollback_slot_safe(slot, scope.scope_id);
+        }
+        out_status = cancelled ? 499 : 500;
+        return false;
+      }
+      ChoiceLmRawOut one;
+      one.cached_tokens = (p == 0u) ? out_prefix_cached_tokens : static_cast<uint32_t>(shared_len);
+      if (!extract_choice_lm_out(options.size(), use_choice_lm, fwd, one, out_status, out_err)) {
+        if (!allow_shared_cache) {
+          clear_ephemeral_slot(slot);
+        } else {
+          (void)rollback_slot_safe(slot, scope.scope_id);
+        }
+        return false;
+      }
+      out_perms.push_back(std::move(one));
+    }
+
+    // Restore slot cleanly to the sealed prefix checkpoint so the next question/request hits it.
+    if (!allow_shared_cache) {
+      clear_ephemeral_slot(slot);
+    } else {
+      std::string rerr;
+      if (!engine_.rollback_slot(prefix_cp, rerr)) {
+        clear_ephemeral_slot(slot);
+      } else {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        slot_states_[static_cast<size_t>(slot)].seq_len = engine_.slot_seq_len(slot);
+      }
+    }
+    lease.reset();
+    out_status = 200;
+    return true;
+  }
+
   ChatPathResult handle_decide_or_advise(HttpRequest&& http_req, bool is_advise) {
     if (!initialized_) {
       return error_result(503, "NanoMmServer is not initialized", "service_unavailable");
@@ -2339,6 +2679,22 @@ class NanoMmServer {
     std::string lp_err;
     if (!parse_loop_passes(root, loop_passes, lp_status, lp_err)) {
       return error_result(lp_status, lp_err, "invalid_request_error");
+    }
+
+    // Optional per-request choice permutation & sandwich-ask overrides (validated fail-closed).
+    int32_t req_choice_perms = cfg_.choice_perms;
+    int cp_status = 200;
+    std::string cp_err;
+    if (!parse_choice_perms(root, req_choice_perms, cp_status, cp_err)) {
+      return error_result(cp_status, cp_err, "invalid_request_error");
+    }
+    std::optional<bool> req_sandwich_ask;
+    if (const auto* sv = root.get("sandwich_ask"); sv && !sv->is_null()) {
+      const auto* b = sv->as_bool();
+      if (!b) {
+        return error_result(400, "sandwich_ask must be a boolean", "invalid_request_error");
+      }
+      req_sandwich_ask = *b;
     }
 
     // Optional per-request substrate overrides (validated fail-closed).
@@ -2574,6 +2930,8 @@ class NanoMmServer {
               return error_result(400, serr, "invalid_request_error");
             }
             std::array<std::vector<double>, 5> gp;
+            const bool eff_sandwich = should_sandwich_ask(
+                cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
             for (size_t gi = 0; gi < 5u; ++gi) {
               const auto [attr_ask, attr_opts] = route_attr_prompt(gi);
               ChoiceLmRawOut g_out;
@@ -2581,7 +2939,8 @@ class NanoMmServer {
               std::string eerr;
               if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, attr_ask,
                                       attr_opts, parsed_media, loop_passes,
-                                      http_req.transport_cancelled, g_out, est, eerr)) {
+                                      http_req.transport_cancelled, g_out, est, eerr,
+                                      eff_sandwich)) {
                 if (est == 503) return busy_result();
                 return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
               }
@@ -2622,6 +2981,11 @@ class NanoMmServer {
         }
 
         // 2. General choice_lm (also covers --route-path direct and legacy lightweight profiles)
+        size_t eff_perms = 1u;
+        std::vector<double> probs;
+        size_t best_i = 0;
+        double perm_js_div = 0.0;
+        double perm_agree_rate = 1.0;
         if (!profile_route) {
           std::string eff_state;
           std::string ferr;
@@ -2638,36 +3002,85 @@ class NanoMmServer {
                 legacy_route ? route_profile_.resolve_option_legacy(keys[i]) : keys[i];
             pairs.emplace_back(label, glosses[i]);
           }
-          ChoiceLmRawOut c_out;
-          int est = 200;
-          std::string eerr;
-          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, eff_state, ask, pairs,
-                                  parsed_media, loop_passes, http_req.transport_cancelled,
-                                  c_out, est, eerr)) {
-            if (est == 503) return busy_result();
-            return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
-          }
-          total_cached += c_out.cached_tokens;
-
-          const double t_seat = choice_lm_seat_temp(c_out.seat_tau, "choice");
-          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
-          reported_t = t_eff;
-          for (size_t i = 0; i < keys.size(); ++i) {
-            double z = c_out.raw_logits[i] / t_eff;
-            if (legacy_route) {
-              if (const auto bonus = route_profile_.score_entry_legacy(
-                      route_profile_.resolve_option_legacy(keys[i]), c_out.last_hidden)) {
-                z += *bonus / t_eff;
-              }
+          const bool eff_sandwich = should_sandwich_ask(
+              cfg_.sandwich_ask, req_sandwich_ask, eff_state, !parsed_media.payloads.empty());
+          eff_perms = resolve_effective_choice_perms(req_choice_perms, keys.size());
+          if (eff_perms <= 1u) {
+            ChoiceLmRawOut c_out;
+            int est = 200;
+            std::string eerr;
+            if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, eff_state, ask, pairs,
+                                    parsed_media, loop_passes, http_req.transport_cancelled,
+                                    c_out, est, eerr, eff_sandwich)) {
+              if (est == 503) return busy_result();
+              return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
             }
-            logits.push_back(z);
-          }
-        }
+            total_cached += c_out.cached_tokens;
 
-        const auto probs = softmax_f64(logits);
-        size_t best_i = 0;
-        for (size_t i = 1; i < probs.size(); ++i) {
-          if (probs[i] > probs[best_i]) best_i = i;
+            const double t_seat = choice_lm_seat_temp(c_out.seat_tau, "choice");
+            const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+            reported_t = t_eff;
+            for (size_t i = 0; i < keys.size(); ++i) {
+              double z = c_out.raw_logits[i] / t_eff;
+              if (legacy_route) {
+                if (const auto bonus = route_profile_.score_entry_legacy(
+                        route_profile_.resolve_option_legacy(keys[i]), c_out.last_hidden)) {
+                  z += *bonus / t_eff;
+                }
+              }
+              logits.push_back(z);
+            }
+            probs = softmax_f64(logits);
+            for (size_t i = 1; i < probs.size(); ++i) {
+              if (probs[i] > probs[best_i]) best_i = i;
+            }
+          } else {
+            const auto shifts = build_cyclic_perm_shifts(keys.size(), eff_perms);
+            std::vector<ChoiceLmRawOut> perm_outs;
+            uint32_t pref_cached = 0u;
+            int est = 200;
+            std::string eerr;
+            if (!eval_choice_lm_perms(scope, scope_ns, allow_shared_cache, eff_state, ask, pairs,
+                                      shifts, parsed_media, loop_passes, eff_sandwich,
+                                      http_req.transport_cancelled, perm_outs, pref_cached, est,
+                                      eerr)) {
+              if (est == 503) return busy_result();
+              return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+            }
+            total_cached += pref_cached;
+
+            const double t_seat = choice_lm_seat_temp(perm_outs[0].seat_tau, "choice");
+            const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+            reported_t = t_eff;
+            std::vector<std::vector<double>> unrot_probs;
+            unrot_probs.reserve(shifts.size());
+            for (size_t p = 0; p < shifts.size(); ++p) {
+              std::vector<double> rot_logits(keys.size(), 0.0);
+              for (size_t j = 0; j < keys.size(); ++j) {
+                const size_t orig_idx = (j + shifts[p]) % keys.size();
+                double z = perm_outs[p].raw_logits[j] / t_eff;
+                if (legacy_route) {
+                  if (const auto bonus = route_profile_.score_entry_legacy(
+                          route_profile_.resolve_option_legacy(keys[orig_idx]),
+                          perm_outs[p].last_hidden)) {
+                    z += *bonus / t_eff;
+                  }
+                }
+                rot_logits[j] = z;
+              }
+              unrot_probs.push_back(unrotate_vector_cyclic(softmax_f64(rot_logits), shifts[p]));
+            }
+            const auto agg = aggregate_perm_probs(unrot_probs);
+            probs = agg.mean_probs;
+            best_i = agg.best_idx;
+            perm_js_div = agg.perm_js_div;
+            perm_agree_rate = agg.perm_agree_rate;
+          }
+        } else {
+          probs = softmax_f64(logits);
+          for (size_t i = 1; i < probs.size(); ++i) {
+            if (probs[i] > probs[best_i]) best_i = i;
+          }
         }
         const double best_p = std::max(probs[best_i], 0.0);
         const double sure = competing_log_odds(probs);
@@ -2684,6 +3097,11 @@ class NanoMmServer {
                         ",\"probabilities\":" + dist_json +
                         ",\"confidence\":" + json_double(best_p) +
                         ",\"sure\":" + json_double(sure);
+        if (eff_perms > 1u) {
+          answers_json += ",\"perm_js_div\":" + json_double(perm_js_div) +
+                          ",\"perm_agree_rate\":" + json_double(perm_agree_rate) +
+                          ",\"choice_perms\":" + std::to_string(eff_perms);
+        }
         if (profile_route) {
           answers_json += ",\"profile_route\":true,\"profile_attr\":" +
                           std::string(profile_attr ? "true" : "false");
@@ -2734,12 +3152,14 @@ class NanoMmServer {
           for (size_t i = 0; i < 5u; ++i) {
             urg_opts.emplace_back(std::string(kUrgencyDefault[i]), std::string(kUrgencyDescs[i]));
           }
+          const bool eff_sandwich = should_sandwich_ask(
+              cfg_.sandwich_ask, req_sandwich_ask, premise, !parsed_media.payloads.empty());
           ChoiceLmRawOut u_out;
           int est = 200;
           std::string eerr;
           if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, premise, ask_eff, urg_opts,
                                   parsed_media, loop_passes, http_req.transport_cancelled,
-                                  u_out, est, eerr)) {
+                                  u_out, est, eerr, eff_sandwich)) {
             if (est == 503) return busy_result();
             return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
           }
@@ -2788,12 +3208,14 @@ class NanoMmServer {
           }
           const std::string ask_eff =
               trim_ws(ask).empty() ? std::string("Choose the best matching rating.") : ask;
+          const bool eff_sandwich = should_sandwich_ask(
+              cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
           ChoiceLmRawOut s_out;
           int est = 200;
           std::string eerr;
           if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, pairs,
                                   parsed_media, loop_passes, http_req.transport_cancelled,
-                                  s_out, est, eerr)) {
+                                  s_out, est, eerr, eff_sandwich)) {
             if (est == 503) return busy_result();
             return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
           }
@@ -2882,12 +3304,14 @@ class NanoMmServer {
             {"yes", yes_desc.empty() ? "Yes" : ("Yes — " + yes_desc)},
             {"no", no_desc.empty() ? "No" : ("No — " + no_desc)},
         };
+        const bool eff_sandwich = should_sandwich_ask(
+            cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
         ChoiceLmRawOut n_out;
         int est = 200;
         std::string eerr;
         if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, opts,
                                 parsed_media, loop_passes, http_req.transport_cancelled,
-                                n_out, est, eerr)) {
+                                n_out, est, eerr, eff_sandwich)) {
           if (est == 503) return busy_result();
           return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
         }

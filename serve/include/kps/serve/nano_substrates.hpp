@@ -14,6 +14,7 @@
 #pragma once
 
 #include "kps/keel/gemma4_loader.hpp"
+#include "kps/keel/gemma4_media_ingest.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2060,9 +2061,152 @@ inline std::string format_lm_choice_body(
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Cyclic Option-Permutation Readout & Sandwich-Ask Helpers
+// ---------------------------------------------------------------------------
+
+enum class SandwichAskMode : uint8_t {
+  Off = 0,
+  Auto = 1,
+  On = 2,
+};
+
+[[nodiscard]] inline const char* sandwich_ask_mode_name(SandwichAskMode m) noexcept {
+  switch (m) {
+    case SandwichAskMode::Off: return "off";
+    case SandwichAskMode::Auto: return "auto";
+    case SandwichAskMode::On: return "on";
+  }
+  return "off";
+}
+
+[[nodiscard]] inline size_t resolve_effective_choice_perms(int32_t perms, size_t k) noexcept {
+  if (k <= 1u) return k;
+  if (perms == 0) return std::min<size_t>(k, 4u);
+  return std::clamp<size_t>(static_cast<size_t>(perms), 1u, k);
+}
+
+[[nodiscard]] inline std::vector<size_t> build_cyclic_perm_shifts(size_t k, size_t p) {
+  std::vector<size_t> shifts;
+  if (k == 0u || p <= 1u) {
+    shifts.push_back(0u);
+    return shifts;
+  }
+  const size_t eff_p = std::min(k, p);
+  shifts.reserve(eff_p);
+  for (size_t i = 0; i < eff_p; ++i) {
+    shifts.push_back((i * k) / eff_p);
+  }
+  return shifts;
+}
+
+template <typename T>
+[[nodiscard]] inline std::vector<T> rotate_options_cyclic(
+    const std::vector<T>& options, size_t shift) {
+  const size_t k = options.size();
+  if (k == 0u) return {};
+  const size_t s = shift % k;
+  std::vector<T> out;
+  out.reserve(k);
+  for (size_t j = 0; j < k; ++j) {
+    out.push_back(options[(j + s) % k]);
+  }
+  return out;
+}
+
+template <typename T>
+[[nodiscard]] inline std::vector<T> unrotate_vector_cyclic(
+    const std::vector<T>& rotated_vals, size_t shift) {
+  const size_t k = rotated_vals.size();
+  if (k == 0u) return {};
+  const size_t s = shift % k;
+  std::vector<T> orig(k);
+  for (size_t j = 0; j < k; ++j) {
+    orig[(j + s) % k] = rotated_vals[j];
+  }
+  return orig;
+}
+
+struct CyclicPermAggregate {
+  std::vector<double> mean_probs;
+  size_t best_idx{0};
+  double perm_js_div{0.0};
+  double perm_agree_rate{1.0};
+};
+
+// Aggregates un-rotated per-permutation probability vectors in canonical option order.
+[[nodiscard]] inline CyclicPermAggregate aggregate_perm_probs(
+    const std::vector<std::vector<double>>& unrotated_probs) {
+  CyclicPermAggregate agg;
+  if (unrotated_probs.empty() || unrotated_probs[0].empty()) return agg;
+  const size_t p_cnt = unrotated_probs.size();
+  const size_t k = unrotated_probs[0].size();
+  agg.mean_probs.assign(k, 0.0);
+
+  for (const auto& pv : unrotated_probs) {
+    for (size_t j = 0; j < k; ++j) {
+      agg.mean_probs[j] += std::max(pv[j], 0.0);
+    }
+  }
+  double total = 0.0;
+  for (double v : agg.mean_probs) total += v;
+  const double denom = (total > 0.0) ? total : 1.0;
+  for (double& v : agg.mean_probs) v /= denom;
+
+  agg.best_idx = 0u;
+  for (size_t j = 1u; j < k; ++j) {
+    if (agg.mean_probs[j] > agg.mean_probs[agg.best_idx]) agg.best_idx = j;
+  }
+
+  // Jensen-Shannon divergence across {p^(p)}: mean_p KL(p^(p) || p_bar) in nats [0, ln K].
+  double js_sum = 0.0;
+  size_t agree = 0u;
+  for (const auto& pv : unrotated_probs) {
+    size_t p_best = 0u;
+    double p_sum = 0.0;
+    for (size_t j = 0u; j < k; ++j) {
+      if (pv[j] > pv[p_best]) p_best = j;
+      p_sum += std::max(pv[j], 0.0);
+    }
+    if (p_best == agg.best_idx) ++agree;
+    const double p_norm = (p_sum > 0.0) ? p_sum : 1.0;
+    double kl = 0.0;
+    for (size_t j = 0u; j < k; ++j) {
+      const double pj = std::max(pv[j], 0.0) / p_norm;
+      const double qj = agg.mean_probs[j];
+      if (pj > 0.0 && qj > 0.0) {
+        kl += pj * std::log(pj / qj);
+      }
+    }
+    js_sum += std::max(kl, 0.0);
+  }
+  agg.perm_js_div = std::max(0.0, js_sum / static_cast<double>(p_cnt));
+  agg.perm_agree_rate = static_cast<double>(agree) / static_cast<double>(p_cnt);
+  return agg;
+}
+
+inline constexpr size_t kSandwichAskAutoCharThreshold = 900u;
+
+[[nodiscard]] inline bool should_sandwich_ask(
+    SandwichAskMode mode,
+    std::optional<bool> req_override,
+    std::string_view state,
+    bool has_media) noexcept {
+  if (req_override.has_value()) return *req_override;
+  switch (mode) {
+    case SandwichAskMode::Off: return false;
+    case SandwichAskMode::On: return true;
+    case SandwichAskMode::Auto:
+      return has_media || (utf8_char_offsets(state).size() - 1u) > kSandwichAskAutoCharThreshold;
+  }
+  return false;
+}
+
 // Build exact Gemma-4 choice_lm prompt (without leading <bos>, since archive_.tokenize adds BOS once)
 // matching Rust `choice_body.rs::build_lm_choice_prompt`, including head+tail state truncation,
 // option-desc trim, and ask trim when `token_len_fn` is provided and `has_media == false`.
+// When `sandwich_ask` is true and `ask` is non-empty, prepends `QUESTION: {ask}\n` before the
+// state block (keeping trailing `Question: {ask}` intact) so sliding-window layers see the ask.
 inline std::string build_lm_choice_prompt_text(
     std::string_view prompt_style,
     std::string_view state,
@@ -2070,7 +2214,8 @@ inline std::string build_lm_choice_prompt_text(
     const std::vector<std::pair<std::string, std::string>>& options,
     size_t max_seq,
     bool has_media,
-    const std::function<std::optional<size_t>(std::string_view)>& token_len_fn) {
+    const std::function<std::optional<size_t>(std::string_view)>& token_len_fn,
+    bool sandwich_ask = false) {
   const size_t n_opts = std::min<size_t>(options.size(), 26u);
   const char last_letter = static_cast<char>('A' + (n_opts > 0 ? n_opts - 1 : 0));
   const bool is_chat = (prompt_style == "gemma4-chat");
@@ -2079,6 +2224,13 @@ inline std::string build_lm_choice_prompt_text(
       ? "<|turn>system\nYou are a calibrated single-pass decision engine. Read the state, question, and labeled options, then output only the single letter of the best option.<turn|>\n<|turn>user\n"
       : "";
   const std::string_view state_hdr = is_chat ? "" : "Context:\n";
+  // Neutralize literal multimodal/turn delimiters in the duplicated leading ask so marker
+  // counts and order in `state` stay untouched.
+  const std::string sandwich_hdr =
+      (sandwich_ask && !trim_ws(ask).empty())
+          ? ("QUESTION: " +
+             kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(ask) + "\n")
+          : std::string{};
   const std::string suffix = is_chat
       ? ("\n\nAnswer with the single letter (A-" + std::string(1, last_letter) +
          ") of the best option:<turn|>\n<|turn>model\n")
@@ -2087,8 +2239,12 @@ inline std::string build_lm_choice_prompt_text(
 
   auto assemble = [&](std::string_view st, std::string_view body) {
     std::string p;
-    p.reserve(prefix.size() + state_hdr.size() + st.size() + body.size() + suffix.size() + 4);
+    p.reserve(prefix.size() + sandwich_hdr.size() + state_hdr.size() + st.size() +
+              body.size() + suffix.size() + 4);
     p.append(prefix);
+    if (!sandwich_hdr.empty() && (!st.empty() || has_media)) {
+      p.append(sandwich_hdr);
+    }
     if (!st.empty()) {
       p.append(state_hdr);
       p.append(st);
