@@ -76,6 +76,9 @@ struct CliOptions {
   std::string pack_mxfp4_dir;
   std::string pack_had128s4_dir;
   int32_t dflash_draft{15};
+  int32_t dflash_tree_nodes{64};
+  bool coupled_gumbel{true};
+  int32_t verify_bucket{0};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8146};
@@ -146,6 +149,10 @@ void print_usage(const char* argv0) {
       << "  --pack-mxfp4 <dir>     Pack BF16 Safetensors offline on CPU into ~15.1 GiB .amuse v1 cache\n"
       << "  --pack-had128s4 <dir>  Pack BF16 Safetensors offline on CPU into ~14.75 GiB AMUSE001 v2 cache\n"
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
+      << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
+      << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
+      << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
+      << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64 (default: 0 = auto)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
@@ -312,6 +319,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--dflash-draft") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 15) { err = "invalid --dflash-draft"; return false; }
       opts.dflash_draft = static_cast<int32_t>(n);
+    }
+    else if (arg == "--dflash-tree-nodes") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --dflash-tree-nodes (0..64)"; return false; }
+      opts.dflash_tree_nodes = static_cast<int32_t>(n);
+    }
+    else if (arg == "--coupled-gumbel") opts.coupled_gumbel = true;
+    else if (arg == "--no-coupled-gumbel") opts.coupled_gumbel = false;
+    else if (arg == "--verify-bucket") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64)) { err = "invalid --verify-bucket (0|16|32|64)"; return false; }
+      opts.verify_bucket = static_cast<int32_t>(n);
     }
     else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib") opts.hsaco_path = std::string(need_val(arg));
     else if (arg == "--host") opts.host = std::string(need_val(arg));
@@ -4221,52 +4238,99 @@ class MuseScheduler {
                   (job.req.sampling.temperature <= 1e-6 ||
                    (job.req.sampling.top_k > 0 && job.req.sampling.top_k <= 256));
               if (can_gpu_fused) {
-                kps::keel::MuseGlimmerEngine::SparseVerifySampling svs{};
-                svs.eos_token_id = engine_.arch().eos_token_id;
-                svs.eot_token_id = engine_.arch().eot_token_id;
-                svs.max_accept = std::min<int32_t>(rem_gen, kps::keel::solospec::kMaxTreeNodes);
-                svs.carry_top_k = 0;
-                svs.temperature = static_cast<float>(job.req.sampling.temperature);
-                svs.top_p = static_cast<float>(job.req.sampling.top_p);
-                svs.min_p = static_cast<float>(job.req.sampling.min_p);
-                svs.top_k = job.req.sampling.top_k;
-                svs.greedy = (job.req.sampling.temperature <= 1e-6);
-                if (!svs.greedy) {
-                  std::mt19937_64 rng_copy = job.rng;
-                  for (int32_t d = 0; d < svs.max_accept; ++d) {
-                    svs.pre_u[d] = static_cast<float>(std::generate_canonical<double, 53>(rng_copy));
-                  }
-                }
-                kps::keel::MuseGlimmerEngine::SparseVerifySummary sum{};
+                const bool use_tree64 =
+                    opts_.coupled_gumbel && engine_.has_tree64_gpu_kernels();
+                int32_t out_n_sampled = 0;
+                int32_t out_n_accepted = 0;
+                int32_t out_keep_count = 1;
+                std::array<int32_t, kps::keel::muse_tree::kMuseMaxTreeNodes> out_emitted{};
+                bool vok = false;
+                bool is_greedy_step = (job.req.sampling.temperature <= 1e-6);
                 const auto tv0 = std::chrono::steady_clock::now();
-                bool vok = engine_.forward_tree_verify_and_compact_sparse(sid, plan, svs, sum, gerr);
-                while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+                if (use_tree64) {
+                  const auto plan64 = kps::keel::muse_tree::MuseTreePlan::from_vellum_plan(plan);
+                  kps::keel::muse_tree::MuseTreeVerifySampling sv64{};
+                  sv64.eos_token_id = engine_.arch().eos_token_id;
+                  sv64.eot_token_id = engine_.arch().eot_token_id;
+                  sv64.max_accept = std::min<int32_t>(rem_gen, plan64.n_nodes);
+                  sv64.carry_top_k = 0;
+                  sv64.temperature = static_cast<float>(job.req.sampling.temperature);
+                  sv64.top_p = static_cast<float>(job.req.sampling.top_p);
+                  sv64.min_p = static_cast<float>(job.req.sampling.min_p);
+                  sv64.top_k = job.req.sampling.top_k;
+                  sv64.greedy = is_greedy_step;
+                  sv64.coupled_gumbel = true;
+                  sv64.gumbel_seed = job.req.sampling.seeded
+                      ? job.req.sampling.seed
+                      : (static_cast<uint64_t>(sid + 1) * 0x9e3779b97f4a7c15ull ^ 0x501059ECull);
+                  kps::keel::muse_tree::MuseTreeVerifySummary sum64{};
+                  vok = engine_.forward_tree_verify64_and_compact_coupled(sid, plan64, sv64, sum64, gerr);
+                  while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+                    vok = engine_.forward_tree_verify64_and_compact_coupled(sid, plan64, sv64, sum64, gerr);
+                  }
+                  if (vok) {
+                    out_n_sampled = sum64.n_sampled;
+                    out_n_accepted = sum64.n_accepted;
+                    out_keep_count = sum64.keep_count;
+                    for (int32_t i = 0; i < sum64.n_sampled && i < kps::keel::muse_tree::kMuseMaxTreeNodes; ++i) {
+                      out_emitted[static_cast<size_t>(i)] = sum64.emitted_tokens[i];
+                    }
+                  }
+                } else {
+                  kps::keel::MuseGlimmerEngine::SparseVerifySampling svs{};
+                  svs.eos_token_id = engine_.arch().eos_token_id;
+                  svs.eot_token_id = engine_.arch().eot_token_id;
+                  svs.max_accept = std::min<int32_t>(rem_gen, kps::keel::solospec::kMaxTreeNodes);
+                  svs.carry_top_k = 0;
+                  svs.temperature = static_cast<float>(job.req.sampling.temperature);
+                  svs.top_p = static_cast<float>(job.req.sampling.top_p);
+                  svs.min_p = static_cast<float>(job.req.sampling.min_p);
+                  svs.top_k = job.req.sampling.top_k;
+                  svs.greedy = is_greedy_step;
+                  if (!svs.greedy) {
+                    std::mt19937_64 rng_copy = job.rng;
+                    for (int32_t d = 0; d < svs.max_accept; ++d) {
+                      svs.pre_u[d] = static_cast<float>(std::generate_canonical<double, 53>(rng_copy));
+                    }
+                  }
+                  kps::keel::MuseGlimmerEngine::SparseVerifySummary sum{};
                   vok = engine_.forward_tree_verify_and_compact_sparse(sid, plan, svs, sum, gerr);
+                  while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+                    vok = engine_.forward_tree_verify_and_compact_sparse(sid, plan, svs, sum, gerr);
+                  }
+                  if (vok) {
+                    if (!svs.greedy && sum.n_sampled > 0) {
+                      job.rng.discard(static_cast<unsigned long long>(sum.n_sampled));
+                    }
+                    out_n_sampled = sum.n_sampled;
+                    out_n_accepted = sum.n_accepted;
+                    out_keep_count = sum.keep_count;
+                    for (int32_t i = 0; i < sum.n_sampled && i < kps::keel::solospec::kMaxTreeNodes; ++i) {
+                      out_emitted[static_cast<size_t>(i)] = sum.emitted_tokens[i];
+                    }
+                  }
                 }
                 const double v_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tv0).count();
                 if (!vok) {
                   fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
                 } else {
-                  if (!svs.greedy && sum.n_sampled > 0) {
-                    job.rng.discard(static_cast<unsigned long long>(sum.n_sampled));
-                  }
                   bool finished = false;
-                  for (int32_t i = 0; i < sum.n_sampled; ++i) {
-                    finished = accept_generated_token(sid, sum.emitted_tokens[i]);
+                  for (int32_t i = 0; i < out_n_sampled; ++i) {
+                    finished = accept_generated_token(sid, out_emitted[static_cast<size_t>(i)]);
                     if (finished) break;
                   }
                   job.verify_carry.clear();
                   job.carry_state.clear();
                   const int32_t n_proposed = plan.n_nodes - 1;
                   total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
-                  total_draft_accepted_.fetch_add(static_cast<uint64_t>(sum.n_accepted), std::memory_order_relaxed);
-                  job.entropy_gate.settle(sum.n_accepted, n_proposed);
+                  total_draft_accepted_.fetch_add(static_cast<uint64_t>(out_n_accepted), std::memory_order_relaxed);
+                  job.entropy_gate.settle(out_n_accepted, n_proposed);
                   if (need_b4 && !finished) {
                     if (used_carried) {
-                      job.b4_costs.settle_carried(plan.n_nodes, sum.keep_count, std::max(0.001, v_ms));
+                      job.b4_costs.settle_carried(plan.n_nodes, out_keep_count, std::max(0.001, v_ms));
                     } else {
-                      job.b4_costs.settle_split(plan.n_nodes, sum.keep_count, d_ms, std::max(0.001, v_ms));
+                      job.b4_costs.settle_split(plan.n_nodes, out_keep_count, d_ms, std::max(0.001, v_ms));
                     }
                   }
                 }
@@ -4330,23 +4394,95 @@ class MuseScheduler {
           }
         }
 
-        // 3. DFlash-2 or ordinary single-slot decode fallback.
-        if (!handled_step && !job.need_logits && engine_.slot_dflash2_synced(sid)) {
-          kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
-          bool ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
-          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
-            ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
-          }
-          if (!ok) {
-            fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
-          } else {
-            total_draft_proposed_.fetch_add(static_cast<uint64_t>(sr.n_drafted), std::memory_order_relaxed);
-            total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-            for (int32_t t : sr.committed_tokens) {
-              if (accept_generated_token(sid, t)) break;
+        // 3. DFlash-2 (GPU 63/64-node Coupled Gumbel-Max tree or linear legacy) or single-slot decode fallback.
+        if (!handled_step && engine_.slot_dflash2_synced(sid)) {
+          const bool can_df_tree =
+              opts_.dflash_tree_nodes > 0 &&
+              engine_.has_dflash2_gpu_tree() &&
+              !job.constraint.active() &&
+              job.req.stop_seqs.empty() &&
+              job.req.offered_tool_names.empty() &&
+              !job_needs_exact_lm_head(job) &&
+              (job.req.sampling.temperature <= 1e-6 ||
+               (job.req.sampling.top_k >= 0 && job.req.sampling.top_k <= 256));
+          if (can_df_tree) {
+            const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
+            const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+            const int32_t cap_n = (opts_.verify_bucket > 0)
+                ? std::min(opts_.dflash_tree_nodes, opts_.verify_bucket)
+                : opts_.dflash_tree_nodes;
+            const int32_t max_n = std::min<int32_t>({cap_n, 64, rem_ctx});
+            if (max_n >= 2 && rem_gen >= 1) {
+              kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq dr{};
+              dr.slot_id = sid;
+              dr.anchor_tok = job.cur_tok;
+              dr.max_nodes = max_n;
+              dr.max_accept = std::min<int32_t>(rem_gen, 64);
+              dr.gumbel_seed = job.req.sampling.seeded
+                  ? job.req.sampling.seed
+                  : (static_cast<uint64_t>(sid + 1) * 0x9e3779b97f4a7c15ull ^ 0xDF263110ull);
+              kps::keel::muse_tree::MuseTreeVerifySampling sv{};
+              sv.eos_token_id = engine_.arch().eos_token_id;
+              sv.eot_token_id = engine_.arch().eot_token_id;
+              sv.max_accept = dr.max_accept;
+              sv.temperature = static_cast<float>(job.req.sampling.temperature);
+              sv.top_p = static_cast<float>(job.req.sampling.top_p);
+              sv.min_p = static_cast<float>(job.req.sampling.min_p);
+              sv.top_k = job.req.sampling.top_k;
+              sv.greedy = (job.req.sampling.temperature <= 1e-6);
+              sv.coupled_gumbel = opts_.coupled_gumbel;
+              sv.gumbel_seed = dr.gumbel_seed;
+              if (!sv.greedy && !sv.coupled_gumbel) {
+                std::mt19937_64 rng_copy = job.rng;
+                for (int32_t d = 0; d < sv.max_accept; ++d) {
+                  sv.pre_u[static_cast<size_t>(d)] =
+                      static_cast<float>(std::generate_canonical<double, 53>(rng_copy));
+                }
+              }
+              std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+              bool ok = engine_.dflash2_tree_decode_batch(
+                  std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&dr, 1),
+                  sv, outs, gerr);
+              while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+                ok = engine_.dflash2_tree_decode_batch(
+                    std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&dr, 1),
+                    sv, outs, gerr);
+              }
+              if (!ok) {
+                fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+              } else {
+                const auto& sr = outs[0];
+                if (!sv.greedy && !sv.coupled_gumbel && !sr.committed_tokens.empty()) {
+                  job.rng.discard(static_cast<unsigned long long>(sr.committed_tokens.size()));
+                }
+                total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
+                total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
+                for (int32_t t : sr.committed_tokens) {
+                  if (accept_generated_token(sid, t)) break;
+                }
+              }
+              handled_step = true;
             }
           }
-        } else if (!handled_step) {
+          if (!handled_step && !job.need_logits && job.req.sampling.temperature <= 1e-6) {
+            kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
+            bool ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
+            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+              ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
+            }
+            if (!ok) {
+              fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+            } else {
+              total_draft_proposed_.fetch_add(static_cast<uint64_t>(sr.n_drafted), std::memory_order_relaxed);
+              total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
+              for (int32_t t : sr.committed_tokens) {
+                if (accept_generated_token(sid, t)) break;
+              }
+            }
+            handled_step = true;
+          }
+        }
+        if (!handled_step) {
           const int32_t one[1] = {job.cur_tok};
           int32_t next_tok = 0;
           all_logits.clear();
@@ -4390,6 +4526,89 @@ class MuseScheduler {
       } else {
         const size_t B = active_sids.size();
         bool handled_batch = false;
+        // 3b. Batched DFlash-2 GPU tree verify (C=2..8 streams packed into ONE M<=64 pass!).
+        if (engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
+            B >= 2 && B <= 8 && opts_.coupled_gumbel) {
+          const auto& j0 = *slots_[static_cast<size_t>(active_sids[0])].job;
+          const auto& s0 = j0.req.sampling;
+          bool all_df_ok = true;
+          const int32_t tgt_bucket = (opts_.verify_bucket > 0) ? opts_.verify_bucket : 64;
+          const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
+              static_cast<int32_t>(B), opts_.dflash_tree_nodes, tgt_bucket);
+          if (layout.per_stream_nodes < 8) all_df_ok = false;
+          for (size_t b = 0; all_df_ok && b < B; ++b) {
+            const int32_t sid = active_sids[b];
+            const auto& job = *slots_[static_cast<size_t>(sid)].job;
+            const auto& sb = job.req.sampling;
+            const bool same_samp =
+                (std::fabs(sb.temperature - s0.temperature) <= 1e-6) &&
+                (std::fabs(sb.top_p - s0.top_p) <= 1e-6) &&
+                (std::fabs(sb.min_p - s0.min_p) <= 1e-6) &&
+                (sb.top_k == s0.top_k);
+            if (!engine_.slot_dflash2_synced(sid) || job.constraint.active() ||
+                !job.req.stop_seqs.empty() || !job.req.offered_tool_names.empty() ||
+                job_needs_exact_lm_head(job) || !same_samp ||
+                (sb.temperature > 1e-6 && sb.top_k > 256) ||
+                (opts_.ctx - engine_.slot_pos(sid) < layout.per_stream_nodes) ||
+                (job.req.max_tokens - job.n_gen < 1)) {
+              all_df_ok = false;
+            }
+          }
+          if (all_df_ok) {
+            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> df_reqs(B);
+            int32_t max_acc_all = layout.per_stream_nodes;
+            for (size_t b = 0; b < B; ++b) {
+              const int32_t sid = active_sids[b];
+              const auto& job = *slots_[static_cast<size_t>(sid)].job;
+              const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+              df_reqs[b].slot_id = sid;
+              df_reqs[b].anchor_tok = job.cur_tok;
+              df_reqs[b].max_nodes = layout.per_stream_nodes;
+              df_reqs[b].max_accept = std::min<int32_t>(rem_gen, layout.per_stream_nodes);
+              df_reqs[b].gumbel_seed = job.req.sampling.seeded
+                  ? job.req.sampling.seed
+                  : (static_cast<uint64_t>(sid + 1) * 0x9e3779b97f4a7c15ull ^ 0xDF263110ull);
+              max_acc_all = std::max(max_acc_all, df_reqs[b].max_accept);
+            }
+            kps::keel::muse_tree::MuseTreeVerifySampling sv{};
+            sv.eos_token_id = engine_.arch().eos_token_id;
+            sv.eot_token_id = engine_.arch().eot_token_id;
+            sv.max_accept = max_acc_all;
+            sv.temperature = static_cast<float>(s0.temperature);
+            sv.top_p = static_cast<float>(s0.top_p);
+            sv.min_p = static_cast<float>(s0.min_p);
+            sv.top_k = s0.top_k;
+            sv.greedy = (s0.temperature <= 1e-6);
+            sv.coupled_gumbel = true;
+            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> df_outs;
+            bool ok = engine_.dflash2_tree_decode_batch(df_reqs, sv, df_outs, gerr);
+            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+              ok = engine_.dflash2_tree_decode_batch(df_reqs, sv, df_outs, gerr);
+            }
+            if (!ok) {
+              const int status = is_oom_error(gerr) ? 507 : 503;
+              for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+            } else {
+              int32_t total_toks_acc = 0;
+              for (size_t b = 0; b < B; ++b) {
+                const int32_t sid = active_sids[b];
+                const auto& sr = df_outs[b];
+                total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
+                total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
+                for (int32_t t : sr.committed_tokens) {
+                  ++total_toks_acc;
+                  if (accept_generated_token(sid, t)) break;
+                }
+                (void)cancel_slot_job_if_requested(sid);
+              }
+              step_b = static_cast<int32_t>(B);
+              step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
+              step_is_speculative = true;
+            }
+            handled_batch = true;
+          }
+        }
+        if (!handled_batch) {
         const int32_t cfg_ss_block = engine_.has_solospec()
             ? ((opts_.solospec_block > 0)
                    ? std::min(opts_.solospec_block, engine_.solospec_config().block_size)
@@ -4675,6 +4894,7 @@ class MuseScheduler {
           step_b = static_cast<int32_t>(B);
           step_toks_per_slot = 1.0;
           step_is_speculative = false;
+        }
         }
         }
       }
@@ -5090,6 +5310,244 @@ int run_benchmark(
       const auto pt = engine.last_phase_timings();
       std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
                 << "ms lm_head=" << pt.lm_head_ms << "ms total=" << pt.total_ms << "ms\n";
+    }
+  }
+
+  // 2a-bis. Isolated M=64 shared-KV tree verify latency + DFlash-2 63-node tree C=1,2,4,8 benchmarks!
+  if (engine.has_dflash2_gpu_tree() && opts.dflash_tree_nodes > 0 && opts.max_batch >= 64 && opts.ctx >= 256) {
+    engine.reset_all_slots();
+    std::vector<int32_t> seed(64);
+    for (size_t i = 0; i < seed.size(); ++i) seed[i] = 1000 + static_cast<int32_t>(i % 4096);
+    int32_t cur = 0;
+    if (!engine.prefill_slot(0, seed, cur, nullptr, err)) {
+      std::cerr << "verify M=64 seed prefill failed: " << err << "\n";
+      return 1;
+    }
+    kps::keel::muse_tree::MuseTreePlan plan64{};
+    plan64.base_pos = engine.slot_pos(0);
+    plan64.n_nodes = 64;
+    plan64.token_ids[0] = cur;
+    plan64.parent_idx[0] = -1;
+    for (int32_t i = 1; i < 64; ++i) {
+      plan64.token_ids[static_cast<size_t>(i)] = 1000 + i;
+      plan64.parent_idx[static_cast<size_t>(i)] = (i < 16) ? (i - 1) : ((i - 1) / 4);
+    }
+    if (plan64.rebuild_metadata() && plan64.validate()) {
+      kps::keel::muse_tree::MuseTreeVerifySampling sv{};
+      sv.eos_token_id = engine.arch().eos_token_id;
+      sv.eot_token_id = engine.arch().eot_token_id;
+      sv.greedy = true;
+      sv.max_accept = 64;
+      kps::keel::muse_tree::MuseTreeVerifySummary sum{};
+      if (engine.forward_tree_verify64_and_compact_coupled(0, plan64, sv, sum, err)) {
+        const int32_t v_iters = 8;
+        double ms_sum = 0.0;
+        for (int32_t it = 0; it < v_iters; ++it) {
+          plan64.base_pos = engine.slot_pos(0);
+          for (int32_t u = 0; u < 64; ++u) plan64.logical_pos[static_cast<size_t>(u)] = plan64.base_pos + plan64.depth[static_cast<size_t>(u)];
+          const auto tv0 = std::chrono::steady_clock::now();
+          if (!engine.forward_tree_verify64_and_compact_coupled(0, plan64, sv, sum, err)) break;
+          ms_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+        }
+        const double per_step = ms_sum / v_iters;
+        std::cout << "  verify M=64 : " << std::fixed << std::setprecision(2)
+                  << per_step << " ms/step  (shared-KV TQ4 + coupled verify + compact64)\n";
+      } else {
+        std::cerr << "verify M=64 warmup skipped: " << err << "\n";
+        err.clear();
+      }
+    }
+
+    const char* kBenchPrompts[8] = {
+        "Write a clean C++20 lock-free ring buffer with atomic head and tail indices and explain memory ordering.",
+        "Explain how a B+ tree handles node splits and leaf sibling pointers during range scans.",
+        "Write a Python implementation of Dijkstra shortest path with heapq and analyze its complexity.",
+        "Describe how write-ahead logging and checkpointing ensure crash recovery in a relational database.",
+        "Compare epoll, kqueue, and io_uring for high-concurrency network servers on modern kernels.",
+        "Write a concise Rust function that parses simple key=value INI sections without external crates.",
+        "Explain cache coherence protocols like MESI and why false sharing hurts multicore throughput.",
+        "Outline the mathematical derivation of flash attention online softmax tiling in one page.",
+    };
+    struct DfArm { const char* name; double temp; double top_p; int32_t top_k; };
+    const DfArm df_arms[2] = {
+        {"dflash2-tree t=0.0 ", 0.0, 1.0, 0},
+        {"dflash2-tree t=1.0 ", 1.0, 0.95, 64},
+    };
+    std::vector<int32_t> base_greedy_seq;
+    // Compare legacy linear DFlash-2 (exact dense lm_head, V=16 chain) on Prompt 0!
+    {
+      engine.reset_all_slots();
+      std::vector<int32_t> ptoks;
+      if (tok.loaded && tok.encode_ready) {
+        const std::string ptxt = std::string("<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.<|eot|><|start|>user<|message|>") +
+                                 kBenchPrompts[0] + "<|eot|><|start|>assistant";
+        auto u64s = kps::keel::tokenize(tok, ptxt, false, true);
+        for (auto id : u64s) ptoks.push_back(static_cast<int32_t>(id));
+      }
+      int32_t first_tok = 0;
+      if (!ptoks.empty() && engine.prefill_slot(0, ptoks, first_tok, nullptr, err)) {
+        base_greedy_seq.push_back(first_tok);
+        int32_t mc = first_tok;
+        for (int32_t i = 0; i < 64; ++i) {
+          const int32_t one[1] = {mc};
+          if (!engine.prefill_slot(0, one, mc, nullptr, err)) break;
+          base_greedy_seq.push_back(mc);
+          if (mc == engine.arch().eos_token_id || mc == engine.arch().eot_token_id) break;
+        }
+        engine.reset_slot(0);
+        if (engine.prefill_slot(0, ptoks, first_tok, nullptr, err)) {
+          std::vector<int32_t> lin_seq = {first_tok};
+          int32_t cur_a = first_tok, steps = 0, tot_tok = 0, tot_acc = 0, tot_dr = 0;
+          double d_sum = 0.0, v_sum = 0.0;
+          // Match dflash2-tree apples-to-apples: warm up step 1 before timing 192 tokens!
+          kps::keel::MuseGlimmerEngine::DFlash2StepResult wsr{};
+          if (engine.dflash2_decode_step(0, cur_a, 15, wsr, err)) {
+            for (int32_t t : wsr.committed_tokens) lin_seq.push_back(t);
+            cur_a = wsr.next_anchor;
+          }
+          const auto tl0 = std::chrono::steady_clock::now();
+          while (tot_tok < 192) {
+            kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
+            if (!engine.dflash2_decode_step(0, cur_a, 15, sr, err)) break;
+            ++steps;
+            tot_acc += sr.n_accepted;
+            tot_dr += sr.n_drafted;
+            d_sum += sr.draft_ms;
+            v_sum += sr.verify_ms;
+            for (int32_t t : sr.committed_tokens) {
+              lin_seq.push_back(t);
+              ++tot_tok;
+            }
+            cur_a = sr.next_anchor;
+            if (cur_a == engine.arch().eos_token_id || cur_a == engine.arch().eot_token_id) break;
+          }
+          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+          size_t n_cmp = std::min(base_greedy_seq.size(), lin_seq.size()), matched = 0;
+          while (matched < n_cmp && base_greedy_seq[matched] == lin_seq[matched]) ++matched;
+          std::cout << "  dflash2-linear C=1 (V=16): " << std::fixed << std::setprecision(2)
+                    << (ms > 0.0 ? 1000.0 * tot_tok / ms : 0.0) << " tok/s  ("
+                    << (ms / std::max(1, steps)) << " ms/step, mean_tok/step="
+                    << (static_cast<double>(tot_tok) / std::max(1, steps))
+                    << ", acc=" << (100.0 * tot_acc / std::max(1, tot_dr)) << "%"
+                    << ", d=" << (d_sum / std::max(1, steps)) << "ms, v=" << (v_sum / std::max(1, steps)) << "ms)\n"
+                    << "    greedy_parity vs M=1 base: " << matched << "/" << n_cmp << " exact tokens\n";
+        }
+      }
+    }
+    for (int32_t C : {1, 2, 4, 8}) {
+      if (C > opts.slots) continue;
+      for (const auto& arm : df_arms) {
+        engine.reset_all_slots();
+        const int32_t target_per_stream = 192;
+        std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> reqs(static_cast<size_t>(C));
+        std::vector<int32_t> gen_cnt(static_cast<size_t>(C), 0);
+        std::vector<int32_t> stream_first_seq;
+        const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
+            C, opts.dflash_tree_nodes, (opts.verify_bucket > 0) ? opts.verify_bucket : 64);
+        for (int32_t b = 0; b < C; ++b) {
+          std::vector<int32_t> ptoks;
+          if (tok.loaded && tok.encode_ready) {
+            const std::string ptxt = std::string("<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.<|eot|><|start|>user<|message|>") +
+                                     kBenchPrompts[b] + "<|eot|><|start|>assistant";
+            auto u64s = kps::keel::tokenize(tok, ptxt, false, true);
+            for (auto id : u64s) ptoks.push_back(static_cast<int32_t>(id));
+          }
+          if (ptoks.size() < 8u) {
+            ptoks = {200000, 1000 + b * 17, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008};
+          }
+          int32_t first_tok = 0;
+          if (!engine.prefill_slot(b, ptoks, first_tok, nullptr, err)) {
+            std::cerr << "df2 bench prefill failed: " << err << "\n";
+            return 1;
+          }
+          reqs[static_cast<size_t>(b)].slot_id = b;
+          reqs[static_cast<size_t>(b)].anchor_tok = first_tok;
+          reqs[static_cast<size_t>(b)].max_nodes = (C == 1) ? opts.dflash_tree_nodes : layout.per_stream_nodes;
+          reqs[static_cast<size_t>(b)].max_accept = reqs[static_cast<size_t>(b)].max_nodes;
+          reqs[static_cast<size_t>(b)].gumbel_seed = 42ull + static_cast<uint64_t>(b) * 1337ull;
+          if (b == 0) stream_first_seq.push_back(first_tok);
+          if (C == 1 && arm.temp <= 1e-6 && base_greedy_seq.empty()) {
+            base_greedy_seq.push_back(first_tok);
+            int32_t mc = first_tok;
+            for (int32_t i = 0; i < target_per_stream; ++i) {
+              const int32_t one[1] = {mc};
+              if (!engine.prefill_slot(0, one, mc, nullptr, err)) break;
+              base_greedy_seq.push_back(mc);
+              if (mc == engine.arch().eos_token_id || mc == engine.arch().eot_token_id) break;
+            }
+            engine.reset_slot(0);
+            if (!engine.prefill_slot(0, ptoks, first_tok, nullptr, err)) return 1;
+            reqs[0].anchor_tok = first_tok;
+          }
+        }
+        kps::keel::muse_tree::MuseTreeVerifySampling sv{};
+        sv.eos_token_id = engine.arch().eos_token_id;
+        sv.eot_token_id = engine.arch().eot_token_id;
+        sv.max_accept = (C == 1) ? opts.dflash_tree_nodes : layout.per_stream_nodes;
+        sv.temperature = static_cast<float>(arm.temp);
+        sv.top_p = static_cast<float>(arm.top_p);
+        sv.top_k = arm.top_k;
+        sv.greedy = (arm.temp <= 1e-6);
+        sv.coupled_gumbel = opts.coupled_gumbel;
+
+        std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+        if (!engine.dflash2_tree_decode_batch(reqs, sv, outs, err)) {
+          std::cerr << arm.name << " C=" << C << " warmup failed: " << err << "\n";
+          return 1;
+        }
+        for (int32_t b = 0; b < C; ++b) {
+          reqs[static_cast<size_t>(b)].anchor_tok = outs[static_cast<size_t>(b)].next_anchor;
+          if (b == 0) {
+            for (int32_t t : outs[0].committed_tokens) stream_first_seq.push_back(t);
+          }
+        }
+        int32_t steps = 0, total_toks = 0, total_acc = 0, total_prop = 0;
+        double d_sum = 0.0, v_sum = 0.0;
+        const auto tb0 = std::chrono::steady_clock::now();
+        bool any_done = false;
+        while (!any_done) {
+          if (!engine.dflash2_tree_decode_batch(reqs, sv, outs, err)) {
+            std::cerr << arm.name << " C=" << C << " step failed: " << err << "\n";
+            return 1;
+          }
+          ++steps;
+          d_sum += outs[0].draft_ms;
+          v_sum += outs[0].verify_ms;
+          for (int32_t b = 0; b < C; ++b) {
+            const auto& o = outs[static_cast<size_t>(b)];
+            const int32_t nt = static_cast<int32_t>(o.committed_tokens.size());
+            gen_cnt[static_cast<size_t>(b)] += nt;
+            total_toks += nt;
+            total_acc += o.n_accepted;
+            total_prop += std::max(0, o.n_nodes - 1);
+            reqs[static_cast<size_t>(b)].anchor_tok = o.next_anchor;
+            if (b == 0) {
+              for (int32_t t : o.committed_tokens) stream_first_seq.push_back(t);
+            }
+            if (o.finished_eos || gen_cnt[static_cast<size_t>(b)] >= target_per_stream) any_done = true;
+          }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+        const double agg_tps = (ms > 0.0) ? (1000.0 * total_toks / ms) : 0.0;
+        const double mean_acc = (steps > 0) ? (static_cast<double>(total_toks) / (steps * C)) : 0.0;
+        std::cout << "  " << arm.name << " C=" << C << " (V=" << reqs[0].max_nodes << ") : "
+                  << std::fixed << std::setprecision(2)
+                  << agg_tps << " agg tok/s  (" << (agg_tps / C) << "/stream, "
+                  << (ms / std::max(1, steps)) << " ms/step, mean_tok/step=" << mean_acc
+                  << ", acc=" << (100.0 * total_acc / std::max(1, total_prop)) << "%"
+                  << ", d=" << (d_sum / std::max(1, steps)) << "ms, v=" << (v_sum / std::max(1, steps)) << "ms)\n";
+        if (C == 1 && arm.temp <= 1e-6 && !base_greedy_seq.empty()) {
+          size_t n_cmp = std::min(base_greedy_seq.size(), stream_first_seq.size());
+          size_t matched = 0;
+          while (matched < n_cmp && base_greedy_seq[matched] == stream_first_seq[matched]) ++matched;
+          std::cout << "    greedy_parity vs M=1 base: " << matched << "/" << n_cmp << " exact tokens";
+          if (matched < n_cmp) {
+            std::cout << " (first diff @" << matched << ": base=" << base_greedy_seq[matched]
+                      << " tree=" << stream_first_seq[matched] << ")";
+          }
+          std::cout << "\n";
+        }
+      }
     }
   }
 
