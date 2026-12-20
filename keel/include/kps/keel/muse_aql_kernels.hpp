@@ -6592,10 +6592,13 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_tree_attn_gate(
   const float* q_ptr = row + static_cast<size_t>(q_base) * 128u;
   const float* g_ptr = row + qdim + static_cast<size_t>(q_base) * 128u;
 
+  const bool is_batched = (slot_k_ptrs != nullptr);
+  const bool batched_bidir = (is_batched && is_bidir != 0 && dev_ancestry_mask != nullptr);
   const int32_t base_p = dev_base_pos ? (*dev_base_pos) : pos0;
   const int32_t q_pos = dev_rope_pos ? dev_rope_pos[m] : (base_p + m);
-  const bool tree_or_bidir = (dev_ancestry_mask != nullptr || is_bidir != 0);
-  const int32_t prefix_end = tree_or_bidir ? base_p : (q_pos + 1);
+  const bool tree_or_bidir = (!is_batched && (dev_ancestry_mask != nullptr || is_bidir != 0));
+  const int32_t prefix_end = batched_bidir ? static_cast<int32_t>(dev_ancestry_mask[m])
+                                           : (tree_or_bidir ? base_p : (q_pos + 1));
   const int32_t t_start = (swa_window > 0 && (q_pos + 1) > swa_window)
       ? min(prefix_end, max(0, q_pos + 1 - swa_window)) : 0;
   const int32_t prefix_len = max(0, prefix_end - t_start);
@@ -6721,10 +6724,13 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_tree_attn_gate_tq
   const float* q_ptr = row + static_cast<size_t>(q_base) * 128u;
   const float* g_ptr = row + qdim + static_cast<size_t>(q_base) * 128u;
 
+  const bool is_batched = (slot_k_ptrs != nullptr);
+  const bool batched_bidir = (is_batched && is_bidir != 0 && dev_ancestry_mask != nullptr);
   const int32_t base_p = dev_base_pos ? (*dev_base_pos) : pos0;
   const int32_t q_pos = dev_rope_pos ? dev_rope_pos[m] : (base_p + m);
-  const bool tree_or_bidir = (dev_ancestry_mask != nullptr || is_bidir != 0);
-  const int32_t prefix_end = tree_or_bidir ? base_p : (q_pos + 1);
+  const bool tree_or_bidir = (!is_batched && (dev_ancestry_mask != nullptr || is_bidir != 0));
+  const int32_t prefix_end = batched_bidir ? static_cast<int32_t>(dev_ancestry_mask[m])
+                                           : (tree_or_bidir ? base_p : (q_pos + 1));
   const int32_t t_start = (swa_window > 0 && (q_pos + 1) > swa_window)
       ? min(prefix_end, max(0, q_pos + 1 - swa_window)) : 0;
   const int32_t prefix_len = max(0, prefix_end - t_start);
@@ -6873,10 +6879,12 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_split_tree(
   }
 
   const bool is_batched = (slot_k_ptrs != nullptr);
+  const bool batched_bidir = (is_batched && is_bidir != 0 && dev_ancestry_mask != nullptr);
   const int32_t base_p = dev_base_pos ? (*dev_base_pos) : pos0;
   const int32_t q_pos = dev_rope_pos ? dev_rope_pos[m] : (base_p + m);
   const bool tree_or_bidir = (!is_batched && (dev_ancestry_mask != nullptr || is_bidir != 0));
-  const int32_t prefix_end = tree_or_bidir ? base_p : (q_pos + 1);
+  const int32_t prefix_end = batched_bidir ? static_cast<int32_t>(dev_ancestry_mask[m])
+                                           : (tree_or_bidir ? base_p : (q_pos + 1));
   const int32_t t_start = (swa_window > 0 && (q_pos + 1) > swa_window)
       ? min(prefix_end, max(0, q_pos + 1 - swa_window)) : 0;
   const int32_t seq_len = max(0, prefix_end - t_start);
@@ -7018,10 +7026,12 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_split_tree_
   }
 
   const bool is_batched = (slot_k_ptrs != nullptr);
+  const bool batched_bidir = (is_batched && is_bidir != 0 && dev_ancestry_mask != nullptr);
   const int32_t base_p = dev_base_pos ? (*dev_base_pos) : pos0;
   const int32_t q_pos = dev_rope_pos ? dev_rope_pos[m] : (base_p + m);
   const bool tree_or_bidir = (!is_batched && (dev_ancestry_mask != nullptr || is_bidir != 0));
-  const int32_t prefix_end = tree_or_bidir ? base_p : (q_pos + 1);
+  const int32_t prefix_end = batched_bidir ? static_cast<int32_t>(dev_ancestry_mask[m])
+                                           : (tree_or_bidir ? base_p : (q_pos + 1));
   const int32_t t_start = (swa_window > 0 && (q_pos + 1) > swa_window)
       ? min(prefix_end, max(0, q_pos + 1 - swa_window)) : 0;
   const int32_t seq_len = max(0, prefix_end - t_start);

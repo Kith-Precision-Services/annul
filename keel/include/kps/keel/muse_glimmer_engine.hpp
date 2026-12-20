@@ -2552,7 +2552,218 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  struct BatchedDraftSlot {
+    int32_t slot_id = -1;
+    int32_t pending_tok = 0;
+    int32_t width = 0;  // 2 <= width <= solospec_config().block_size
+    const solospec::SoloSpecCarryState* carry = nullptr;
+    int32_t committed_count = 0;
+  };
+
+  struct BatchedLinearVerifySlot {
+    int32_t slot_id = -1;
+    std::span<const int32_t> tokens;
+  };
+
+  // Multi-slot batched SoloSpec draft (B=1..8 callers fused into one M=sum(width)<=32 pass).
+  // Each slot runs LoRA + block-local bidirectional attention strictly inside its own KV cache
+  // without advancing s.pos. Supports both dense logits and sparse top-K shortlist readback.
+  bool forward_solospec_draft_batch(
+      std::span<const BatchedDraftSlot> reqs,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
+      bool& out_used_sparse,
+      std::vector<float>* out_hidden,
+      std::string& err) {
+    if (out_sparse) out_sparse->clear();
+    out_used_sparse = false;
+    if (!model_loaded_ || !solospec_loaded_) {
+      err = "MuseGlimmerEngine: model and SoloSpec adapter must be loaded";
+      return false;
+    }
+    if (reqs.empty()) {
+      err = "MuseGlimmerEngine: batched draft requires at least 1 slot";
+      return false;
+    }
+    if (!out_logits && !out_sparse) {
+      err = "MuseGlimmerEngine: batched draft requires logits or sparse output";
+      return false;
+    }
+    int32_t total_m = 0;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const auto& r = reqs[i];
+      if (r.width < 2 || r.width > solospec_adapter_.config.block_size) {
+        err = "MuseGlimmerEngine: batched draft width out of [2, block_size]";
+        return false;
+      }
+      if (!validate_batched_slot_span(r.slot_id, r.width, reqs, i, err)) return false;
+      total_m += r.width;
+    }
+    if (total_m > kMaxGraphTokens || total_m > opts_.max_batch) {
+      err = "MuseGlimmerEngine: batched draft total rows exceeds kMaxGraphTokens/max_batch";
+      return false;
+    }
+#if ANNUL_MUSE_HAS_GPU
+    if (out_logits && total_m > static_cast<int32_t>(logit_cap_)) {
+      err = "MuseGlimmerEngine: batched draft rows exceed max_logit_rows";
+      return false;
+    }
+    const bool try_sparse = (out_sparse != nullptr && can_emit_sparse_lm_head() &&
+                             static_cast<size_t>(total_m) <= sl_max_out_rows_);
+    if (!try_sparse && !out_logits) {
+      err = "MuseGlimmerEngine: batched draft sparse shortlist unavailable without fallback logits";
+      return false;
+    }
+    if (!forward_solospec_draft_batch_impl(
+            reqs, total_m, out_logits, try_sparse ? out_sparse : nullptr, out_hidden, err)) {
+      return false;
+    }
+    out_used_sparse = (try_sparse && out_sparse->valid());
+    return true;
+#else
+    if (!out_logits) {
+      err = "MuseGlimmerEngine: host batched draft requires fallback logits";
+      return false;
+    }
+    return forward_solospec_draft_batch_impl(reqs, total_m, out_logits, nullptr, out_hidden, err);
+#endif
+  }
+
+  // Multi-slot batched causal linear verify (B=1..8 callers fused into one M=sum(K_b)<=32 pass).
+  // Writes KV contiguously at [s.pos .. s.pos + K_b - 1] per slot without advancing s.pos until
+  // commit_linear_verify() is called for each slot.
+  bool forward_linear_verify_batch(
+      std::span<const BatchedLinearVerifySlot> reqs,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
+      bool& out_used_sparse,
+      std::vector<int32_t>* out_argmax,
+      std::string& err) {
+    if (out_sparse) out_sparse->clear();
+    out_used_sparse = false;
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (reqs.empty()) {
+      err = "MuseGlimmerEngine: batched linear verify requires at least 1 slot";
+      return false;
+    }
+    if (!out_logits && !out_sparse && !out_argmax) {
+      err = "MuseGlimmerEngine: batched linear verify requires output buffer";
+      return false;
+    }
+    int32_t total_m = 0;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const auto& r = reqs[i];
+      const int32_t L = static_cast<int32_t>(r.tokens.size());
+      if (L <= 0) {
+        err = "MuseGlimmerEngine: batched linear verify slot has empty tokens";
+        return false;
+      }
+      if (!validate_batched_slot_span(r.slot_id, L, reqs, i, err)) return false;
+      total_m += L;
+    }
+    if (total_m > kMaxGraphTokens || total_m > opts_.max_batch) {
+      err = "MuseGlimmerEngine: batched linear verify total rows exceeds kMaxGraphTokens/max_batch";
+      return false;
+    }
+#if ANNUL_MUSE_HAS_GPU
+    if (out_logits && total_m > static_cast<int32_t>(logit_cap_)) {
+      err = "MuseGlimmerEngine: batched linear verify rows exceed max_logit_rows";
+      return false;
+    }
+    const bool try_sparse = (out_sparse != nullptr && can_emit_sparse_lm_head() &&
+                             static_cast<size_t>(total_m) <= sl_max_out_rows_);
+    if (!try_sparse && !out_logits && !out_argmax) {
+      err = "MuseGlimmerEngine: batched linear verify sparse shortlist unavailable without fallback";
+      return false;
+    }
+    if (!forward_linear_verify_batch_impl(
+            reqs, total_m, out_logits, try_sparse ? out_sparse : nullptr, out_argmax, err)) {
+      return false;
+    }
+    out_used_sparse = (try_sparse && out_sparse->valid());
+    return true;
+#else
+    if (!out_logits && !out_argmax) {
+      err = "MuseGlimmerEngine: host batched linear verify requires logits or argmax";
+      return false;
+    }
+    return forward_linear_verify_batch_impl(reqs, total_m, out_logits, nullptr, out_argmax, err);
+#endif
+  }
+
  private:
+  template <typename ReqT>
+  bool validate_batched_slot_span(
+      int32_t slot_id,
+      int32_t width,
+      std::span<const ReqT> reqs,
+      size_t idx,
+      std::string& err) const {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid slot_id in batch";
+      return false;
+    }
+    for (size_t j = 0; j < idx; ++j) {
+      if (reqs[j].slot_id == slot_id) {
+        err = "MuseGlimmerEngine: duplicate slot_id in batch";
+        return false;
+      }
+    }
+    const auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.pos + width > opts_.max_ctx) {
+      err = "MuseGlimmerEngine: batched slot exceeded max_ctx";
+      return false;
+    }
+#if ANNUL_MUSE_HAS_GPU
+    if (n_swa_layers_ > 0 && arch_.sliding_window > 0 &&
+        width > swa_ring_cap_ - arch_.sliding_window) {
+      err = "MuseGlimmerEngine: batched slot width exceeds SWA ring headroom";
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  static void fill_soft_draft_rows(
+      int32_t row_off,
+      int32_t width,
+      int32_t pending_tok,
+      int32_t committed_count,
+      int32_t mask_id,
+      const solospec::SoloSpecCarryState* carry,
+      std::vector<int32_t>& soft_toks,
+      std::vector<float>& soft_probs,
+      std::vector<int32_t>& soft_cnts) {
+    constexpr int32_t Kmax = solospec::kMaxCarryTopK;
+    soft_toks[static_cast<size_t>(row_off) * Kmax] = pending_tok;
+    soft_probs[static_cast<size_t>(row_off) * Kmax] = 1.0f;
+    soft_cnts[static_cast<size_t>(row_off)] = 1;
+    const int32_t carry_limit = std::max(1, width - std::max(0, committed_count));
+    for (int32_t j = 1; j < width; ++j) {
+      const size_t dst = static_cast<size_t>(row_off + j);
+      const int32_t src_idx = committed_count + j;
+      const bool use_carry = (carry != nullptr) && (j < carry_limit) &&
+                             (src_idx >= 0) && (src_idx < carry->valid_len) &&
+                             (src_idx < solospec::kMaxBlockSize) &&
+                             (carry->slots[static_cast<size_t>(src_idx)].count > 0);
+      if (use_carry) {
+        const auto& sl = carry->slots[static_cast<size_t>(src_idx)];
+        const int32_t cnt = std::min(sl.count, Kmax);
+        soft_cnts[dst] = cnt;
+        for (int32_t k = 0; k < cnt; ++k) {
+          soft_toks[dst * Kmax + k] = sl.entries[static_cast<size_t>(k)].token_id;
+          soft_probs[dst * Kmax + k] = sl.entries[static_cast<size_t>(k)].prob;
+        }
+      } else {
+        soft_cnts[dst] = 1;
+        soft_toks[dst * Kmax] = mask_id;
+        soft_probs[dst * Kmax] = 1.0f;
+      }
+    }
+  }
   bool forward_linear_verify_checked(
       int32_t slot_id,
       std::span<const int32_t> tokens,
@@ -5054,9 +5265,10 @@ class MuseGlimmerEngine {
 #endif
     // Per-layer batched slot pointer/pos metadata buffer for decode_slots_batch:
     // [n_layers][max_slots] uint64_t k_ptrs + [n_layers][max_slots] uint64_t v_ptrs + [max_slots] int32_t pos
+    const size_t meta_rows = static_cast<size_t>(std::max<int32_t>(kMaxGraphTokens, opts_.max_slots));
     const size_t meta_bytes =
-        (2u * static_cast<size_t>(arch_.n_layers) * static_cast<size_t>(opts_.max_slots) * sizeof(uint64_t)) +
-        static_cast<size_t>(opts_.max_slots) * sizeof(int32_t) + 256u;
+        (2u * static_cast<size_t>(arch_.n_layers) * meta_rows * sizeof(uint64_t)) +
+        meta_rows * sizeof(int32_t) + 256u;
     if (!gpu_alloc(align_up(meta_bytes, 4096u), 4096u, slot_meta_buf_, err)) return false;
 
     // Graph metadata + tree KV compaction layer tables (static VA across all steps!)
@@ -6258,15 +6470,18 @@ class MuseGlimmerEngine {
       const TreeVerifyCarrySpec* carry_spec = nullptr,
       bool use_soft_embed = false,
       SparseLogitsBatch* out_sparse = nullptr,
-      const FusedVerifySpec* fused_verify = nullptr) {
+      const FusedVerifySpec* fused_verify = nullptr,
+      std::span<const int32_t> batch_row_pos = {},
+      std::span<const int32_t> batch_bidir_end = {}) {
+    const bool is_batched = (single_slot_id < 0);
     const int32_t M = (mode == ForwardMode::SoloSpecDraft)
-                          ? solospec_adapter_.config.block_size
+                          ? (is_batched ? static_cast<int32_t>(batch_slots.size())
+                                        : solospec_adapter_.config.block_size)
                           : static_cast<int32_t>(tokens.size());
     const int32_t D = arch_.dim;
     const int32_t H = arch_.intermediate_size;
     const int32_t qdim = arch_.n_heads * arch_.head_dim;
     const int32_t kvdim = arch_.n_kv_heads * arch_.head_dim;
-    const bool is_batched = (single_slot_id < 0);
     const int32_t pos0 = is_batched ? 0 : slots_[static_cast<size_t>(single_slot_id)].pos;
 
     if (!is_batched) {
@@ -6278,11 +6493,14 @@ class MuseGlimmerEngine {
           err = "MuseGlimmerEngine: invalid slot in batch";
           return false;
         }
-        if (slots_[static_cast<size_t>(sid)].pos + 1 > opts_.max_ctx) {
+        const int32_t rpos = batch_row_pos.empty()
+                                 ? slots_[static_cast<size_t>(sid)].pos
+                                 : batch_row_pos[static_cast<size_t>(b)];
+        if (rpos + 1 > opts_.max_ctx) {
           err = "MuseGlimmerEngine: batch slot exceeded max_ctx";
           return false;
         }
-        if (!ensure_slot_backed(sid, slots_[static_cast<size_t>(sid)].pos + 1, err)) return false;
+        if (!ensure_slot_backed(sid, rpos + 1, err)) return false;
       }
     }
 
@@ -6315,8 +6533,10 @@ class MuseGlimmerEngine {
       }
       for (int32_t b = 0; b < M; ++b) {
         const auto& s = slots_[static_cast<size_t>(batch_slots[static_cast<size_t>(b)])];
-        pp[b] = s.pos;
-        if (pp[b] > max_batch_pos) max_batch_pos = pp[b];
+        const int32_t rpos = batch_row_pos.empty() ? s.pos : batch_row_pos[static_cast<size_t>(b)];
+        pp[b] = rpos;
+        const int32_t end_pos = batch_bidir_end.empty() ? rpos : (batch_bidir_end[static_cast<size_t>(b)] - 1);
+        if (end_pos > max_batch_pos) max_batch_pos = end_pos;
       }
       if (!gpu_h2d(slot_meta_buf_, 0, meta_host.data(), meta_bytes, err)) return false;
       slot_k_base_va = slot_meta_buf_.va;
@@ -6401,10 +6621,14 @@ class MuseGlimmerEngine {
           }
         }
       } else {
+        const bool is_batched_bidir =
+            (is_batched && mode == ForwardMode::SoloSpecDraft && !batch_bidir_end.empty());
         for (int32_t m = 0; m < M; ++m) {
           gm.rope_pos[m] = pos0 + m;
           gm.kv_write_pos[m] = pos0 + m;
-          gm.ancestry_mask[m] = 0u;
+          gm.ancestry_mask[m] = is_batched_bidir
+                                    ? static_cast<uint32_t>(batch_bidir_end[static_cast<size_t>(m)])
+                                    : 0u;
         }
       }
       if (!gpu_h2d(graph_meta_buf_, 0, &gm, sizeof(gm), err)) return false;
@@ -6442,7 +6666,10 @@ class MuseGlimmerEngine {
         is_batched ? slot_pos_va : (use_graph_meta ? gm_va(offsetof(GraphMetaHost, kv_write_pos)) : 0ull);
     const uint64_t dev_base_va = is_batched ? 0ull : (use_graph_meta ? gm_va(offsetof(GraphMetaHost, base_pos)) : 0ull);
     const uint64_t dev_mask_va =
-        (mode == ForwardMode::TreeVerify) ? gm_va(offsetof(GraphMetaHost, ancestry_mask)) : 0ull;
+        (mode == ForwardMode::TreeVerify ||
+         (is_batched && mode == ForwardMode::SoloSpecDraft && !batch_bidir_end.empty()))
+            ? gm_va(offsetof(GraphMetaHost, ancestry_mask))
+            : 0ull;
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
     const uint64_t dev_nsplits_va = use_graph_meta ? gm_va(offsetof(GraphMetaHost, n_splits)) : 0ull;
 #endif
@@ -8239,9 +8466,15 @@ class MuseGlimmerEngine {
           touch_slot_state(s, /*set_touched=*/true, now);
         }
       }
-    } else {
+    } else if (!is_batched) {
       auto& s = slots_[static_cast<size_t>(single_slot_id)];
       s.max_written_pos = std::max(s.max_written_pos, pos0 + M);
+    } else {
+      for (int32_t b = 0; b < M; ++b) {
+        auto& s = slots_[static_cast<size_t>(batch_slots[static_cast<size_t>(b)])];
+        const int32_t rpos = batch_row_pos.empty() ? s.pos : batch_row_pos[static_cast<size_t>(b)];
+        s.max_written_pos = std::max(s.max_written_pos, rpos + 1);
+      }
     }
     return true;
   }
@@ -8261,32 +8494,7 @@ class MuseGlimmerEngine {
     std::vector<int32_t> soft_toks(static_cast<size_t>(B) * Kmax, 0);
     std::vector<float> soft_probs(static_cast<size_t>(B) * Kmax, 0.0f);
     std::vector<int32_t> soft_cnts(static_cast<size_t>(B), 1);
-
-    soft_toks[0] = pending_tok;
-    soft_probs[0] = 1.0f;
-    soft_cnts[0] = 1;
-
-    const int32_t carry_limit = std::max(1, B - std::max(0, committed_count));
-    for (int32_t j = 1; j < B; ++j) {
-      const int32_t src_idx = committed_count + j;
-      const bool use_carry = (carry != nullptr) && (j < carry_limit) &&
-                             (src_idx >= 0) && (src_idx < carry->valid_len) &&
-                             (src_idx < solospec::kMaxBlockSize) &&
-                             (carry->slots[static_cast<size_t>(src_idx)].count > 0);
-      if (use_carry) {
-        const auto& sl = carry->slots[static_cast<size_t>(src_idx)];
-        const int32_t cnt = std::min(sl.count, Kmax);
-        soft_cnts[static_cast<size_t>(j)] = cnt;
-        for (int32_t k = 0; k < cnt; ++k) {
-          soft_toks[static_cast<size_t>(j) * Kmax + k] = sl.entries[static_cast<size_t>(k)].token_id;
-          soft_probs[static_cast<size_t>(j) * Kmax + k] = sl.entries[static_cast<size_t>(k)].prob;
-        }
-      } else {
-        soft_cnts[static_cast<size_t>(j)] = 1;
-        soft_toks[static_cast<size_t>(j) * Kmax] = mask_id;
-        soft_probs[static_cast<size_t>(j) * Kmax] = 1.0f;
-      }
-    }
+    fill_soft_draft_rows(0, B, pending_tok, committed_count, mask_id, carry, soft_toks, soft_probs, soft_cnts);
 
     if (!gpu_h2d(scratch_buf_, sc_.soft_tok_off, soft_toks.data(), soft_toks.size() * sizeof(int32_t), err) ||
         !gpu_h2d(scratch_buf_, sc_.soft_prob_off, soft_probs.data(), soft_probs.size() * sizeof(float), err) ||
@@ -8297,6 +8505,74 @@ class MuseGlimmerEngine {
     std::vector<int32_t> argmax_dummy;
     return run_forward_aql({}, slot_id, {}, B, argmax_dummy, out_logits, err,
                            ForwardMode::SoloSpecDraft, nullptr, out_hidden, nullptr, false, out_sparse);
+  }
+
+  bool forward_solospec_draft_batch_impl(
+      std::span<const BatchedDraftSlot> reqs,
+      int32_t total_m,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
+      std::vector<float>* out_hidden,
+      std::string& err) {
+    const int32_t mask_id = solospec_adapter_.config.mask_token_id;
+    constexpr int32_t Kmax = solospec::kMaxCarryTopK;
+    std::vector<int32_t> soft_toks(static_cast<size_t>(total_m) * Kmax, 0);
+    std::vector<float> soft_probs(static_cast<size_t>(total_m) * Kmax, 0.0f);
+    std::vector<int32_t> soft_cnts(static_cast<size_t>(total_m), 1);
+    std::vector<int32_t> batch_slots(static_cast<size_t>(total_m), 0);
+    std::vector<int32_t> batch_row_pos(static_cast<size_t>(total_m), 0);
+    std::vector<int32_t> batch_bidir_end(static_cast<size_t>(total_m), 0);
+
+    int32_t off = 0;
+    for (const auto& r : reqs) {
+      const int32_t base_p = slots_[static_cast<size_t>(r.slot_id)].pos;
+      fill_soft_draft_rows(off, r.width, r.pending_tok, r.committed_count, mask_id, r.carry,
+                           soft_toks, soft_probs, soft_cnts);
+      for (int32_t j = 0; j < r.width; ++j) {
+        batch_slots[static_cast<size_t>(off + j)] = r.slot_id;
+        batch_row_pos[static_cast<size_t>(off + j)] = base_p + j;
+        batch_bidir_end[static_cast<size_t>(off + j)] = base_p + r.width;
+      }
+      off += r.width;
+    }
+
+    if (!gpu_h2d(scratch_buf_, sc_.soft_tok_off, soft_toks.data(), soft_toks.size() * sizeof(int32_t), err) ||
+        !gpu_h2d(scratch_buf_, sc_.soft_prob_off, soft_probs.data(), soft_probs.size() * sizeof(float), err) ||
+        !gpu_h2d(scratch_buf_, sc_.soft_cnt_off, soft_cnts.data(), soft_cnts.size() * sizeof(int32_t), err)) {
+      return false;
+    }
+    std::vector<int32_t> argmax_dummy;
+    return run_forward_aql({}, -1, batch_slots, total_m, argmax_dummy, out_logits, err,
+                           ForwardMode::SoloSpecDraft, nullptr, out_hidden, nullptr, false,
+                           out_sparse, nullptr, batch_row_pos, batch_bidir_end);
+  }
+
+  bool forward_linear_verify_batch_impl(
+      std::span<const BatchedLinearVerifySlot> reqs,
+      int32_t total_m,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch* out_sparse,
+      std::vector<int32_t>* out_argmax,
+      std::string& err) {
+    std::vector<int32_t> flat_toks(static_cast<size_t>(total_m), 0);
+    std::vector<int32_t> batch_slots(static_cast<size_t>(total_m), 0);
+    std::vector<int32_t> batch_row_pos(static_cast<size_t>(total_m), 0);
+    int32_t off = 0;
+    for (const auto& r : reqs) {
+      const int32_t base_p = slots_[static_cast<size_t>(r.slot_id)].pos;
+      const int32_t L = static_cast<int32_t>(r.tokens.size());
+      for (int32_t j = 0; j < L; ++j) {
+        flat_toks[static_cast<size_t>(off + j)] = r.tokens[static_cast<size_t>(j)];
+        batch_slots[static_cast<size_t>(off + j)] = r.slot_id;
+        batch_row_pos[static_cast<size_t>(off + j)] = base_p + j;
+      }
+      off += L;
+    }
+    std::vector<int32_t> argmax_local;
+    auto* dst_am = out_argmax ? out_argmax : &argmax_local;
+    return run_forward_aql(flat_toks, -1, batch_slots, total_m, *dst_am, out_logits, err,
+                           ForwardMode::LinearVerify, nullptr, nullptr, nullptr, false,
+                           out_sparse, nullptr, batch_row_pos, {});
   }
 
   bool forward_tree_verify_impl(
@@ -9637,6 +9913,118 @@ class MuseGlimmerEngine {
     return forward_host_unified(
         slot_id, base_pos, B, init_h, rpos, wpos, nullptr, true,
         solospec_active_layers_, true, *out_logits, out_hidden, err);
+  }
+
+  bool forward_solospec_draft_batch_impl(
+      std::span<const BatchedDraftSlot> reqs,
+      int32_t total_m,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch*,
+      std::vector<float>* out_hidden,
+      std::string& err) {
+    const int32_t D = arch_.dim;
+    const int32_t V = arch_.vocab_size;
+    const int32_t mask_id = solospec_adapter_.config.mask_token_id;
+    constexpr int32_t Kmax = solospec::kMaxCarryTopK;
+    out_logits->resize(static_cast<size_t>(total_m) * static_cast<size_t>(V));
+    if (out_hidden) out_hidden->resize(static_cast<size_t>(total_m) * static_cast<size_t>(D));
+
+    int32_t off = 0;
+    std::vector<int32_t> soft_toks, soft_cnts, rpos, wpos;
+    std::vector<float> soft_probs, init_h, tmp_row, slot_lg, slot_h;
+    tmp_row.resize(static_cast<size_t>(D));
+    for (const auto& r : reqs) {
+      const int32_t B = r.width;
+      const int32_t base_pos = slots_[static_cast<size_t>(r.slot_id)].pos;
+      soft_toks.assign(static_cast<size_t>(B) * Kmax, 0);
+      soft_probs.assign(static_cast<size_t>(B) * Kmax, 0.0f);
+      soft_cnts.assign(static_cast<size_t>(B), 1);
+      fill_soft_draft_rows(0, B, r.pending_tok, r.committed_count, mask_id, r.carry,
+                           soft_toks, soft_probs, soft_cnts);
+      init_h.assign(static_cast<size_t>(B) * D, 0.0f);
+      rpos.resize(static_cast<size_t>(B));
+      wpos.resize(static_cast<size_t>(B));
+      for (int32_t j = 0; j < B; ++j) {
+        float* dst = init_h.data() + static_cast<size_t>(j) * D;
+        const int32_t cnt = soft_cnts[static_cast<size_t>(j)];
+        for (int32_t k = 0; k < cnt; ++k) {
+          const int32_t tid = soft_toks[static_cast<size_t>(j) * Kmax + k];
+          const float prob = soft_probs[static_cast<size_t>(j) * Kmax + k];
+          if (prob == 0.0f || tid < 0 || tid >= V) continue;
+          read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(tid), tmp_row.data(), static_cast<size_t>(D));
+          for (int32_t c = 0; c < D; ++c) dst[c] += prob * tmp_row[static_cast<size_t>(c)];
+        }
+        host_rmsnorm(dst, nullptr, false, dst, D, arch_.rms_norm_eps);
+        rpos[static_cast<size_t>(j)] = base_pos + j;
+        wpos[static_cast<size_t>(j)] = base_pos + j;
+      }
+      slot_lg.clear();
+      slot_h.clear();
+      if (!forward_host_unified(
+              r.slot_id, base_pos, B, init_h, rpos, wpos, nullptr, true,
+              solospec_active_layers_, true, slot_lg, out_hidden ? &slot_h : nullptr, err)) {
+        return false;
+      }
+      std::copy(slot_lg.begin(), slot_lg.end(),
+                out_logits->begin() + static_cast<ptrdiff_t>(static_cast<size_t>(off) * static_cast<size_t>(V)));
+      if (out_hidden) {
+        std::copy(slot_h.begin(), slot_h.end(),
+                  out_hidden->begin() + static_cast<ptrdiff_t>(static_cast<size_t>(off) * static_cast<size_t>(D)));
+      }
+      off += B;
+    }
+    return true;
+  }
+
+  bool forward_linear_verify_batch_impl(
+      std::span<const BatchedLinearVerifySlot> reqs,
+      int32_t total_m,
+      std::vector<float>* out_logits,
+      SparseLogitsBatch*,
+      std::vector<int32_t>* out_argmax,
+      std::string& err) {
+    const int32_t V = arch_.vocab_size;
+    if (out_logits) out_logits->resize(static_cast<size_t>(total_m) * static_cast<size_t>(V));
+    if (out_argmax) out_argmax->resize(static_cast<size_t>(total_m));
+    std::vector<int32_t> full_layers(static_cast<size_t>(arch_.n_layers));
+    std::iota(full_layers.begin(), full_layers.end(), 0);
+    int32_t off = 0;
+    std::vector<float> init_h, slot_lg;
+    std::vector<int32_t> rpos, wpos;
+    for (const auto& r : reqs) {
+      const int32_t L = static_cast<int32_t>(r.tokens.size());
+      const int32_t base_pos = slots_[static_cast<size_t>(r.slot_id)].pos;
+      init_h.assign(static_cast<size_t>(L) * arch_.dim, 0.0f);
+      rpos.resize(static_cast<size_t>(L));
+      wpos.resize(static_cast<size_t>(L));
+      for (int32_t j = 0; j < L; ++j) {
+        float* dst = init_h.data() + static_cast<size_t>(j) * arch_.dim;
+        read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(r.tokens[static_cast<size_t>(j)]),
+                            dst, static_cast<size_t>(arch_.dim));
+        host_rmsnorm(dst, nullptr, false, dst, arch_.dim, arch_.rms_norm_eps);
+        rpos[static_cast<size_t>(j)] = base_pos + j;
+        wpos[static_cast<size_t>(j)] = base_pos + j;
+      }
+      slot_lg.clear();
+      if (!forward_host_unified(
+              r.slot_id, base_pos, L, init_h, rpos, wpos, nullptr, false,
+              full_layers, false, slot_lg, nullptr, err)) {
+        return false;
+      }
+      if (out_logits) {
+        std::copy(slot_lg.begin(), slot_lg.end(),
+                  out_logits->begin() + static_cast<ptrdiff_t>(static_cast<size_t>(off) * static_cast<size_t>(V)));
+      }
+      if (out_argmax) {
+        for (int32_t j = 0; j < L; ++j) {
+          const float* row = slot_lg.data() + static_cast<size_t>(j) * static_cast<size_t>(V);
+          (*out_argmax)[static_cast<size_t>(off + j)] =
+              static_cast<int32_t>(std::max_element(row, row + V) - row);
+        }
+      }
+      off += L;
+    }
+    return true;
   }
 
   bool forward_tree_verify_impl(
