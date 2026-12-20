@@ -1171,8 +1171,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma16_hw(
       __builtin_memcpy(&a_hi, &ax[2], 32);
       __builtin_memcpy(&b_hi, &bx[2], 32);
       f32_vec8_t z0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      z0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, z0);
-      z0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, z0);
+      z0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_lo, b_lo, z0);
+      z0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_hi, b_hi, z0);
       const float hs0 = sBd[wn + l16][sb];
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
@@ -1195,7 +1195,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_mxfp4_wmma16_hw(
   if (out_n0 < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m_idx = k * 2 + lhi;
+      const int32_t m_idx = kps::keel::gpu_compat::wmma_row_off(lhi, k);
       if (m_idx < M) {
         float& dst = y[static_cast<size_t>(m_idx) * N + out_n0];
         dst = add_res ? (dst + acc0[k]) : acc0[k];
@@ -1414,8 +1414,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_muse_q8_0_wmma16(
       __builtin_memcpy(&a_hi, &ax[2], 32);
       __builtin_memcpy(&b_hi, &bx[2], 32);
       f32_vec8_t z0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      z0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, z0);
-      z0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, z0);
+      z0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_lo, b_lo, z0);
+      z0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_hi, b_hi, z0);
       const float d0 = sD[wn + l16][sb];
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
@@ -1438,7 +1438,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_muse_q8_0_wmma16(
   if (out_n0 < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m_idx = k * 2 + lhi;
+      const int32_t m_idx = kps::keel::gpu_compat::wmma_row_off(lhi, k);
       if (m_idx < M) {
         float& dst = y[static_cast<size_t>(m_idx) * N + out_n0];
         dst = add_res ? (dst + acc0[k]) : acc0[k];
@@ -1684,10 +1684,10 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_mxfp4_wmma64(
       __builtin_memcpy(&a1, &sX[16 + l16][sb * 32 + 0], 32);
       __builtin_memcpy(&a2, &sX[32 + l16][sb * 32 + 0], 32);
       __builtin_memcpy(&a3, &sX[48 + l16][sb * 32 + 0], 32);
-      acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_half, acc0);
-      acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_half, acc1);
-      acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b_half, acc2);
-      acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b_half, acc3);
+      acc0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a0, b_half, acc0);
+      acc1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a1, b_half, acc1);
+      acc2 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a2, b_half, acc2);
+      acc3 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a3, b_half, acc3);
 
       muse_unpack_mxfp4x16_hi(w4, b_half);
       muse_scale_fp16x16(b_half, hs16);
@@ -1695,10 +1695,10 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_mxfp4_wmma64(
       __builtin_memcpy(&a1, &sX[16 + l16][sb * 32 + 16], 32);
       __builtin_memcpy(&a2, &sX[32 + l16][sb * 32 + 16], 32);
       __builtin_memcpy(&a3, &sX[48 + l16][sb * 32 + 16], 32);
-      acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_half, acc0);
-      acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_half, acc1);
-      acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b_half, acc2);
-      acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b_half, acc3);
+      acc0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a0, b_half, acc0);
+      acc1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a1, b_half, acc1);
+      acc2 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a2, b_half, acc2);
+      acc3 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a3, b_half, acc3);
     }
     __syncthreads();
   }
@@ -1707,7 +1707,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_mxfp4_wmma64(
   if (out_n < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t j0 = k * 2 + lhi;
+      const int32_t j0 = kps::keel::gpu_compat::wmma_row_off(lhi, k);
       if (j0 < m_cnt) {
         float& dst = y[static_cast<size_t>(wg_m + j0) * N + out_n];
         dst = add_res ? (dst + acc0[k]) : acc0[k];
@@ -2246,17 +2246,17 @@ __device__ __forceinline__ void muse_mxfp4_wmma_int8_body(
       {
         const i32_vec4_t a0 = to_i32x4(sA[m_base + l16][c_lo]);
         const i32_vec4_t b0 = to_i32x4(sB[wn + l16][c_lo]);
-        z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z0, false);
+        z0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0, z0);
       }
       {
         const i32_vec4_t a1 = to_i32x4(sA[m_base + l16][c_hi]);
         const i32_vec4_t b1 = to_i32x4(sB[wn + l16][c_hi]);
-        z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z0, false);
+        z0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1, z0);
       }
       const float hs0 = sBd[wn + l16][sb];
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const float xd = sAd[m_base + k * 2 + lhi][sb];
+        const float xd = sAd[m_base + kps::keel::gpu_compat::wmma_row_off(lhi, k)][sb];
         acc0[k] = fmaf(hs0 * xd, static_cast<float>(z0[k]), acc0[k]);
       }
 #endif
@@ -2274,7 +2274,7 @@ __device__ __forceinline__ void muse_mxfp4_wmma_int8_body(
   if (out_n0 < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m_idx = m_base + k * 2 + lhi;
+      const int32_t m_idx = m_base + kps::keel::gpu_compat::wmma_row_off(lhi, k);
       if (m_idx < M) {
         float& dst = y[static_cast<size_t>(m_idx) * N + out_n0];
         dst = add_res ? (dst + acc0[k]) : acc0[k];
@@ -2711,28 +2711,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_mxfp4_wmma64_int8(
         const i32_vec4_t a0 = to_i32x4(sA[wm +  0 + l16][c_lo]);
         const i32_vec4_t a1 = to_i32x4(sA[wm + 16 + l16][c_lo]);
         __builtin_amdgcn_sched_barrier(0);
-        z00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z00, false);
-        z01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, z01, false);
-        z10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, z10, false);
-        z11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z11, false);
+        z00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0, z00);
+        z01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b1, z01);
+        z10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b0, z10);
+        z11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1, z11);
       }
       {
         const i32_vec4_t b0 = to_i32x4(sB[wn +  0 + l16][c_hi]);
         const i32_vec4_t b1 = to_i32x4(sB[wn + 16 + l16][c_hi]);
         const i32_vec4_t a0 = to_i32x4(sA[wm +  0 + l16][c_hi]);
         const i32_vec4_t a1 = to_i32x4(sA[wm + 16 + l16][c_hi]);
-        z00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z00, false);
-        z01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, z01, false);
-        z10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, z10, false);
-        z11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z11, false);
+        z00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0, z00);
+        z01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b1, z01);
+        z10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b0, z10);
+        z11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1, z11);
         __builtin_amdgcn_sched_barrier(0);
       }
       const float hs0 = sBd[wn +  0 + l16][sb];
       const float hs1 = sBd[wn + 16 + l16][sb];
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const float xd0 = sAd[wm +  0 + k * 2 + lhi][sb];
-        const float xd1 = sAd[wm + 16 + k * 2 + lhi][sb];
+        const float xd0 = sAd[wm +  0 + kps::keel::gpu_compat::wmma_row_off(lhi, k)][sb];
+        const float xd1 = sAd[wm + 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k)][sb];
         acc[0][0][k] = fmaf(hs0 * xd0, static_cast<float>(z00[k]), acc[0][0][k]);
         acc[0][1][k] = fmaf(hs1 * xd0, static_cast<float>(z01[k]), acc[0][1][k]);
         acc[1][0][k] = fmaf(hs0 * xd1, static_cast<float>(z10[k]), acc[1][0][k]);
@@ -2760,7 +2760,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_mxfp4_wmma64_int8(
     for (int32_t i = 0; i < 2; ++i) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const int32_t out_m = tile_m + wm + i * 16 + k * 2 + lhi;
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
         if (out_m < M) {
           float& dst = y[static_cast<size_t>(out_m) * N + out_n];
           dst = add_res ? (dst + acc[i][j][k]) : acc[i][j][k];
@@ -2949,28 +2949,28 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_muse_mxfp4_wmma128x64_int
         const i32_vec4_t a1 = to_i32x4(sA[wm + 16 + l16][c_lo]);
         const i32_vec4_t b0_ = to_i32x4(sB[wn +  0 + l16][c_lo]);
         const i32_vec4_t b1_ = to_i32x4(sB[wn + 16 + l16][c_lo]);
-        z00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0_, z00, false);
-        z01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1_, z01, false);
-        z10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0_, z10, false);
-        z11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1_, z11, false);
+        z00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0_, z00);
+        z01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b1_, z01);
+        z10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b0_, z10);
+        z11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1_, z11);
       }
       {
         const i32_vec4_t a0 = to_i32x4(sA[wm +  0 + l16][c_hi]);
         const i32_vec4_t a1 = to_i32x4(sA[wm + 16 + l16][c_hi]);
         const i32_vec4_t b0_ = to_i32x4(sB[wn +  0 + l16][c_hi]);
         const i32_vec4_t b1_ = to_i32x4(sB[wn + 16 + l16][c_hi]);
-        z00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0_, z00, false);
-        z01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1_, z01, false);
-        z10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0_, z10, false);
-        z11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1_, z11, false);
+        z00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0_, z00);
+        z01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b1_, z01);
+        z10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b0_, z10);
+        z11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1_, z11);
       }
       __builtin_amdgcn_sched_barrier(0);
       const float wd0 = sBd[wn +  0 + l16][sb];
       const float wd1 = sBd[wn + 16 + l16][sb];
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const float ad0 = sAd[wm +  0 + k * 2 + lhi][sb];
-        const float ad1 = sAd[wm + 16 + k * 2 + lhi][sb];
+        const float ad0 = sAd[wm +  0 + kps::keel::gpu_compat::wmma_row_off(lhi, k)][sb];
+        const float ad1 = sAd[wm + 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k)][sb];
         acc00[k] = fmaf(ad0 * wd0, static_cast<float>(z00[k]), acc00[k]);
         acc01[k] = fmaf(ad0 * wd1, static_cast<float>(z01[k]), acc01[k]);
         acc10[k] = fmaf(ad1 * wd0, static_cast<float>(z10[k]), acc10[k]);
@@ -2995,7 +2995,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_muse_mxfp4_wmma128x64_int
   if (n0 < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m0 = tile_m + wm + k * 2 + lhi;
+      const int32_t m0 = tile_m + wm + kps::keel::gpu_compat::wmma_row_off(lhi, k);
       const int32_t m1 = m0 + 16;
       if (m0 < M) {
         float& d0 = y[static_cast<size_t>(m0) * N + n0];
@@ -3010,7 +3010,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_muse_mxfp4_wmma128x64_int
   if (n1 < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m0 = tile_m + wm + k * 2 + lhi;
+      const int32_t m0 = tile_m + wm + kps::keel::gpu_compat::wmma_row_off(lhi, k);
       const int32_t m1 = m0 + 16;
       if (m0 < M) {
         float& d0 = y[static_cast<size_t>(m0) * N + n1];
@@ -3299,17 +3299,17 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
       {
         const i32_vec4_t a0 = to_i32x4(sA[m_base + l16][c_lo]);
         const i32_vec4_t b0 = to_i32x4(sB[wn + l16][c_lo]);
-        z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z0, false);
+        z0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0, z0);
       }
       {
         const i32_vec4_t a1 = to_i32x4(sA[m_base + l16][c_hi]);
         const i32_vec4_t b1 = to_i32x4(sB[wn + l16][c_hi]);
-        z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z0, false);
+        z0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1, z0);
       }
       const float d0 = dev_f16_to_f32(sD[wn + l16][sb]);
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const float xd = sAd[m_base + k * 2 + lhi][sb];
+        const float xd = sAd[m_base + kps::keel::gpu_compat::wmma_row_off(lhi, k)][sb];
         acc0[k] = fmaf(d0 * xd, static_cast<float>(z0[k]), acc0[k]);
       }
 #endif
@@ -3327,7 +3327,7 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
   if (out_n0 < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m_idx = m_base + k * 2 + lhi;
+      const int32_t m_idx = m_base + kps::keel::gpu_compat::wmma_row_off(lhi, k);
       if (m_idx < M) {
         float& dst = y[static_cast<size_t>(m_idx) * N + out_n0];
         dst = add_res ? (dst + acc0[k]) : acc0[k];
@@ -3926,13 +3926,13 @@ __device__ __forceinline__ void muse_gqa16_attn_range_hip(
     fp16_vec16_t qa, kb;
     __builtin_memcpy(&qa, &sh.sQ[l16][d_base + 0], 32);
     __builtin_memcpy(&kb, &sh.sKV.k[l16][d_base + 0], 32);
-    sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
+    sc_acc = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(qa, kb, sc_acc);
     __builtin_memcpy(&qa, &sh.sQ[l16][d_base + 16], 32);
     __builtin_memcpy(&kb, &sh.sKV.k[l16][d_base + 16], 32);
-    sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
+    sc_acc = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(qa, kb, sc_acc);
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      sh.sS[wave][k * 2 + lhi][l16] = sc_acc[k];
+      sh.sS[wave][kps::keel::gpu_compat::wmma_row_off(lhi, k)][l16] = sc_acc[k];
     }
     __syncthreads();
 
@@ -3948,7 +3948,7 @@ __device__ __forceinline__ void muse_gqa16_attn_range_hip(
 
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const float a = sh.s_alpha[k * 2 + lhi];
+      const float a = sh.s_alpha[kps::keel::gpu_compat::wmma_row_off(lhi, k)];
       o0[k] *= a;
       o1[k] *= a;
     }
@@ -3956,8 +3956,8 @@ __device__ __forceinline__ void muse_gqa16_attn_range_hip(
     __builtin_memcpy(&pa, &sh.sP[l16][0], 32);
     __builtin_memcpy(&vb0, &sh.sKV.vt[d_base + l16][0], 32);
     __builtin_memcpy(&vb1, &sh.sKV.vt[d_base + 16 + l16][0], 32);
-    o0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb0, o0);
-    o1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb1, o1);
+    o0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(pa, vb0, o0);
+    o1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(pa, vb1, o1);
     __syncthreads();
   }
 }
@@ -4049,7 +4049,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_wmma_attn_gate(
   const int32_t lhi = lane >> 4;
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       const float inv_l = (sh.s_l[gh] > 0.0f) ? (1.0f / sh.s_l[gh]) : 0.0f;
       const size_t idx0 = static_cast<size_t>(gh) * 128u + d_base + l16;
@@ -4159,7 +4159,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_split(
   const int32_t lhi = lane >> 4;
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       const size_t o_base =
           ((static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + gh)) * n_splits + split_id) * 128u;
@@ -4342,14 +4342,14 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_wmma_attn_gate_tq
   float inv_cache[8];
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     inv_cache[k] = (gh < G && sh.s_l[gh] > 0.0f) ? (1.0f / sh.s_l[gh]) : 0.0f;
   }
   __syncthreads();
   float (*sO)[128] = reinterpret_cast<float (*)[128]>(&sh);
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       sO[gh][d_base + l16] = o0[k] * inv_cache[k];
       sO[gh][d_base + 16 + l16] = o1[k] * inv_cache[k];
@@ -4475,7 +4475,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_split_tq4(
   const int32_t lhi = lane >> 4;
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       const size_t o_base =
           ((static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + gh)) * n_splits + split_id) * 128u;
@@ -4777,8 +4777,8 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2(
         fp16_vec16_t kb0, kb1;
         __builtin_memcpy(&kb0, &sh.sKV.k[l16][d], 32);
         __builtin_memcpy(&kb1, &sh.sKV.k[16 + l16][d], 32);
-        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag[ks], kb0, s0);
-        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag[ks], kb1, s1);
+        s0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(q_frag[ks], kb0, s0);
+        s1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(q_frag[ks], kb1, s1);
       }
     }
     __syncthreads();
@@ -4805,7 +4805,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2(
     if (active_wave) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const int32_t r_local = k * 2 + lhi;
+        const int32_t r_local = kps::keel::gpu_compat::wmma_row_off(lhi, k);
         const int32_t q_pos = pos0 + q_base + r_local;
         const int32_t ts = (swa_window > 0 && (q_pos + 1) > swa_window) ? (q_pos + 1 - swa_window) : 0;
         const int32_t te = q_pos + 1;
@@ -4854,7 +4854,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2(
 #pragma unroll
         for (int32_t db = 0; db < 8; ++db) {
           __builtin_memcpy(&vb, &sh.sKV.vt[db * 16 + l16][k_off], 32);
-          o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, o_acc[db]);
+          o_acc[db] = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(pa, vb, o_acc[db]);
         }
       }
     }
@@ -4893,7 +4893,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2(
 #else
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t r_local = k * 2 + lhi;
+    const int32_t r_local = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (r_local < q_cnt) {
       const int32_t r_abs = q_base + r_local;
       const float inv_l = (l_cur[k] > 0.0f) ? (1.0f / l_cur[k]) : 0.0f;
@@ -5222,8 +5222,8 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2_tq4(
                                 static_cast<int32_t>(sh.kv.k_i8[16 + l16][xk + 1]),
                                 static_cast<int32_t>(sh.kv.k_i8[16 + l16][xk + 2]),
                                 static_cast<int32_t>(sh.kv.k_i8[16 + l16][xk + 3])};
-        s0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, qa, true, kb0, s0, false);
-        s1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, qa, true, kb1, s1, false);
+        s0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(qa, kb0, s0);
+        s1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(qa, kb1, s1);
       }
     }
     __syncthreads();
@@ -5254,7 +5254,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2_tq4(
     if (active_wave) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const int32_t r_local = k * 2 + lhi;
+        const int32_t r_local = kps::keel::gpu_compat::wmma_row_off(lhi, k);
         const int32_t q_pos = pos0 + q_base + r_local;
         const int32_t ts = (swa_window > 0 && (q_pos + 1) > swa_window) ? (q_pos + 1 - swa_window) : 0;
         const int32_t te = q_pos + 1;
@@ -5324,11 +5324,11 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2_tq4(
         const i32_vec4_t vb_hi = {static_cast<int32_t>(sh.kv.vt_i8[d][4]), static_cast<int32_t>(sh.kv.vt_i8[d][5]),
                                   static_cast<int32_t>(sh.kv.vt_i8[d][6]), static_cast<int32_t>(sh.kv.vt_i8[d][7])};
         i32_vec8_t dpv = {0, 0, 0, 0, 0, 0, 0, 0};
-        dpv = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, pa_lo, true, vb_lo, dpv, false);
-        dpv = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, pa_hi, true, vb_hi, dpv, false);
+        dpv = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<false, true, false>(pa_lo, vb_lo, dpv);
+        dpv = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<false, true, false>(pa_hi, vb_hi, dpv);
 #pragma unroll
         for (int32_t k = 0; k < 8; ++k) {
-          o_acc[db][k] = fmaf(sh.p_sc[wave][k * 2 + lhi], static_cast<float>(dpv[k]), o_acc[db][k]);
+          o_acc[db][k] = fmaf(sh.p_sc[wave][kps::keel::gpu_compat::wmma_row_off(lhi, k)], static_cast<float>(dpv[k]), o_acc[db][k]);
         }
       }
     }
@@ -5382,8 +5382,8 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2_tq4(
 #else
   if (active_wave) {
     for (int32_t r = 0; r < q_cnt; ++r) {
-      const int32_t k = r >> 1;
-      if (lhi == (r & 1)) {
+      const int32_t k = kps::keel::gpu_compat::wmma_row_k(r);
+      if (lhi == kps::keel::gpu_compat::wmma_row_lhi(r)) {
         const float inv_l = (l_cur[k] > 0.0f) ? (1.0f / l_cur[k]) : 0.0f;
 #pragma unroll
         for (int32_t db = 0; db < 8; ++db) {
@@ -5391,7 +5391,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2_tq4(
         }
       }
       // sh.q_or_o.o_f32[wave] is strictly per-wave; avoid cross-wave barriers.
-      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+      kps::keel::gpu_compat::wait_lds();
       float4 ov = *reinterpret_cast<const float4*>(&sh.q_or_o.o_f32[wave][d4]);
       asm volatile("" ::: "memory");
       tq_kv::dev_fwht128_wave32_contig(ov, lane, /*inverse=*/true);
@@ -6501,13 +6501,13 @@ __device__ __forceinline__ void muse_gqa16_attn_range_accum(
     fp16_vec16_t qa, kb;
     __builtin_memcpy(&qa, &sh.sQ[l16][d_base + 0], 32);
     __builtin_memcpy(&kb, &sh.sKV.k[l16][d_base + 0], 32);
-    sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
+    sc_acc = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(qa, kb, sc_acc);
     __builtin_memcpy(&qa, &sh.sQ[l16][d_base + 16], 32);
     __builtin_memcpy(&kb, &sh.sKV.k[l16][d_base + 16], 32);
-    sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc_acc);
+    sc_acc = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(qa, kb, sc_acc);
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      sh.sS[wave][k * 2 + lhi][l16] = sc_acc[k];
+      sh.sS[wave][kps::keel::gpu_compat::wmma_row_off(lhi, k)][l16] = sc_acc[k];
     }
 #endif
     __syncthreads();
@@ -6542,7 +6542,7 @@ __device__ __forceinline__ void muse_gqa16_attn_range_accum(
 #else
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const float a = sh.s_alpha[k * 2 + lhi];
+      const float a = sh.s_alpha[kps::keel::gpu_compat::wmma_row_off(lhi, k)];
       o0[k] *= a;
       o1[k] *= a;
     }
@@ -6550,8 +6550,8 @@ __device__ __forceinline__ void muse_gqa16_attn_range_accum(
     __builtin_memcpy(&pa, &sh.sP[l16][0], 32);
     __builtin_memcpy(&vb0, &sh.sKV.vt[d_base + l16][0], 32);
     __builtin_memcpy(&vb1, &sh.sKV.vt[d_base + 16 + l16][0], 32);
-    o0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb0, o0);
-    o1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb1, o1);
+    o0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(pa, vb0, o0);
+    o1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(pa, vb1, o1);
 #endif
     __syncthreads();
   }
@@ -6673,7 +6673,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_tree_attn_gate(
   const int32_t lhi = lane >> 4;
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       const float inv_l = (sh.s_l[gh] > 0.0f) ? (1.0f / sh.s_l[gh]) : 0.0f;
       const size_t idx0 = static_cast<size_t>(gh) * 128u + d_base + l16;
@@ -6794,14 +6794,14 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_tree_attn_gate_tq
   float inv_cache[8];
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     inv_cache[k] = (gh < G && sh.s_l[gh] > 0.0f) ? (1.0f / sh.s_l[gh]) : 0.0f;
   }
   __syncthreads();
   float (*sO)[128] = reinterpret_cast<float (*)[128]>(&sh);
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       sO[gh][d_base + l16] = o0[k] * inv_cache[k];
       sO[gh][d_base + 16 + l16] = o1[k] * inv_cache[k];
@@ -6965,7 +6965,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_split_tree(
   const int32_t lhi = lane >> 4;
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       const size_t o_base =
           ((static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + gh)) * n_splits + split_id) * 128u;
@@ -7112,7 +7112,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_flash_split_tree_
   const int32_t lhi = lane >> 4;
 #pragma unroll
   for (int32_t k = 0; k < 8; ++k) {
-    const int32_t gh = k * 2 + lhi;
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
     if (gh < G) {
       const size_t o_base =
           ((static_cast<size_t>(m) * n_heads + static_cast<size_t>(q_base + gh)) * n_splits + split_id) * 128u;
@@ -7724,8 +7724,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
         __builtin_memcpy(&b_lo, &bx[0], 32);
         __builtin_memcpy(&a_hi, &ax[2], 32);
         __builtin_memcpy(&b_hi, &bx[2], 32);
-        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, acc0);
-        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, acc0);
+        acc0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_lo, b_lo, acc0);
+        acc0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_hi, b_hi, acc0);
         if (has_hi_m) {
           uint4 ax1[4] = {
             sX[16 + l16][(sb * 4 + 0) ^ sw_l], sX[16 + l16][(sb * 4 + 1) ^ sw_l],
@@ -7734,8 +7734,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
           fp16_vec16_t a1_lo, a1_hi;
           __builtin_memcpy(&a1_lo, &ax1[0], 32);
           __builtin_memcpy(&a1_hi, &ax1[2], 32);
-          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1_lo, b_lo, acc1);
-          acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1_hi, b_hi, acc1);
+          acc1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a1_lo, b_lo, acc1);
+          acc1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a1_hi, b_hi, acc1);
         }
       }
       __syncthreads();
@@ -7746,13 +7746,13 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_lm_head_2b_score_bat
     const float sc = dev_f16_to_f32(row_scale[out_n0]);
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m_idx = k * 2 + lhi;
+      const int32_t m_idx = kps::keel::gpu_compat::wmma_row_off(lhi, k);
       if (m_idx < M) out_scores[static_cast<size_t>(m_idx) * V + out_n0] = acc0[k] * sc;
     }
     if (has_hi_m) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const int32_t m_idx = 16 + k * 2 + lhi;
+        const int32_t m_idx = 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
         if (m_idx < M) out_scores[static_cast<size_t>(m_idx) * V + out_n0] = acc1[k] * sc;
       }
     }
@@ -8357,8 +8357,8 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
                                 static_cast<int32_t>(sh.kv.k_i8[16 + l16][xk + 1]),
                                 static_cast<int32_t>(sh.kv.k_i8[16 + l16][xk + 2]),
                                 static_cast<int32_t>(sh.kv.k_i8[16 + l16][xk + 3])};
-        s0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, qa, true, kb0, s0, false);
-        s1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, qa, true, kb1, s1, false);
+        s0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(qa, kb0, s0);
+        s1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(qa, kb1, s1);
       }
     }
     __syncthreads();
@@ -8389,7 +8389,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     if (active_wave) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const int32_t r_local = k * 2 + lhi;
+        const int32_t r_local = kps::keel::gpu_compat::wmma_row_off(lhi, k);
         const int32_t q_pos = pos0 + q_base + r_local;
         const int32_t ts = (swa_window > 0 && (q_pos + 1) > swa_window) ? (q_pos + 1 - swa_window) : 0;
         const int32_t te = q_pos + 1;
@@ -8459,11 +8459,11 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
         const i32_vec4_t vb_hi = {static_cast<int32_t>(sh.kv.vt_i8[d][4]), static_cast<int32_t>(sh.kv.vt_i8[d][5]),
                                   static_cast<int32_t>(sh.kv.vt_i8[d][6]), static_cast<int32_t>(sh.kv.vt_i8[d][7])};
         i32_vec8_t dpv = {0, 0, 0, 0, 0, 0, 0, 0};
-        dpv = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, pa_lo, true, vb_lo, dpv, false);
-        dpv = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, pa_hi, true, vb_hi, dpv, false);
+        dpv = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<false, true, false>(pa_lo, vb_lo, dpv);
+        dpv = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<false, true, false>(pa_hi, vb_hi, dpv);
 #pragma unroll
         for (int32_t k = 0; k < 8; ++k) {
-          o_acc[db][k] = fmaf(sh.p_sc[wave][k * 2 + lhi], static_cast<float>(dpv[k]), o_acc[db][k]);
+          o_acc[db][k] = fmaf(sh.p_sc[wave][kps::keel::gpu_compat::wmma_row_off(lhi, k)], static_cast<float>(dpv[k]), o_acc[db][k]);
         }
       }
     }
@@ -8515,15 +8515,15 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
   }
 #else
   for (int32_t r = 0; r < q_cnt; ++r) {
-    const int32_t k = r >> 1;
-    if (lhi == (r & 1)) {
+    const int32_t k = kps::keel::gpu_compat::wmma_row_k(r);
+    if (lhi == kps::keel::gpu_compat::wmma_row_lhi(r)) {
       const float inv_l = (l_cur[k] > 0.0f) ? (1.0f / l_cur[k]) : 0.0f;
 #pragma unroll
       for (int32_t db = 0; db < 8; ++db) {
         sh.q_or_o.o_f32[wave][db * 16 + l16] = o_acc[db][k] * inv_l;
       }
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    kps::keel::gpu_compat::wait_lds();
     float4 ov = *reinterpret_cast<const float4*>(&sh.q_or_o.o_f32[wave][d4]);
     asm volatile("" ::: "memory");
     tq_kv::dev_fwht128_wave32_contig(ov, lane, /*inverse=*/true);
@@ -8993,18 +8993,18 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_mxfp4_wmma128x128_iu4(
         const i32_vec2_t a_lo = {static_cast<int32_t>(ua.x), static_cast<int32_t>(ua.y)};
         const i32_vec2_t b0_lo = {static_cast<int32_t>(ub0.x), static_cast<int32_t>(ub0.y)};
         const i32_vec2_t b1_lo = {static_cast<int32_t>(ub1.x), static_cast<int32_t>(ub1.y)};
-        ia0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a_lo, true, b0_lo, ia0, false);
-        ia1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a_lo, true, b1_lo, ia1, false);
+        ia0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_lo, b0_lo, ia0);
+        ia1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_lo, b1_lo, ia1);
         const i32_vec2_t a_hi = {static_cast<int32_t>(ua.z), static_cast<int32_t>(ua.w)};
         const i32_vec2_t b0_hi = {static_cast<int32_t>(ub0.z), static_cast<int32_t>(ub0.w)};
         const i32_vec2_t b1_hi = {static_cast<int32_t>(ub1.z), static_cast<int32_t>(ub1.w)};
-        ia0 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a_hi, true, b0_hi, ia0, false);
-        ia1 = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a_hi, true, b1_hi, ia1, false);
+        ia0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_hi, b0_hi, ia0);
+        ia1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_hi, b1_hi, ia1);
         __builtin_amdgcn_sched_barrier(0);
       }
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const float ad = sAd[wm + i * 16 + k * 2 + lhi];
+        const float ad = sAd[wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k)];
         acc[i][0][k] = fmaf(ad * bd0, static_cast<float>(ia0[k]), acc[i][0][k]);
         acc[i][1][k] = fmaf(ad * bd1, static_cast<float>(ia1[k]), acc[i][1][k]);
       }
@@ -9020,7 +9020,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_mxfp4_wmma128x128_iu4(
     for (int32_t i = 0; i < 2; ++i) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const int32_t out_m = tile_m + wm + i * 16 + k * 2 + lhi;
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
         if (out_m < M) {
           float& dst = y[static_cast<size_t>(out_m) * N + out_n];
           dst = add_res ? (dst + acc[i][j][k]) : acc[i][j][k];
@@ -9499,10 +9499,10 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_mxfp4_wmma128x128_iu8_g
                                static_cast<int32_t>(ub0.z), static_cast<int32_t>(ub0.w)};
         const i32_vec4_t b1 = {static_cast<int32_t>(ub1.x), static_cast<int32_t>(ub1.y),
                                static_cast<int32_t>(ub1.z), static_cast<int32_t>(ub1.w)};
-        iacc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, iacc[0][0], false);
-        iacc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, iacc[0][1], false);
-        iacc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, iacc[1][0], false);
-        iacc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, iacc[1][1], false);
+        iacc[0][0] = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0, iacc[0][0]);
+        iacc[0][1] = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b1, iacc[0][1]);
+        iacc[1][0] = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b0, iacc[1][0]);
+        iacc[1][1] = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1, iacc[1][1]);
         __builtin_amdgcn_sched_barrier(0);
       }
       if (cur_s + 1 < n_sub) __syncthreads();
@@ -9514,7 +9514,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_mxfp4_wmma128x128_iu8_g
     for (int32_t i = 0; i < 2; ++i) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const float ad = sAd[wm + i * 16 + k * 2 + lhi];
+        const float ad = sAd[wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k)];
         acc[i][0][k] = fmaf(ad * bd0, static_cast<float>(iacc[i][0][k]), acc[i][0][k]);
         acc[i][1][k] = fmaf(ad * bd1, static_cast<float>(iacc[i][1][k]), acc[i][1][k]);
       }
@@ -9530,7 +9530,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_mxfp4_wmma128x128_iu8_g
     for (int32_t i = 0; i < 2; ++i) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
-        const int32_t out_m = tile_m + wm + i * 16 + k * 2 + lhi;
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
         if (out_m < M) {
           float& dst = y[static_cast<size_t>(out_m) * N + out_n];
           dst = add_res ? (dst + acc[i][j][k]) : acc[i][j][k];

@@ -1367,9 +1367,18 @@ class KfdRuntime {
       }
     }
 
+    // KFD kfd_queue_acquire_buffers checks exact BO mapping size:
+    // cwsr_size + PAGE_ALIGN(simd_count * max_waves_per_simd * 32)
+    // (0x3000 on gfx1035, 0xa000 on gfx1151, 0x10000 on gfx1201).
+    const size_t wave_debug_bytes =
+        (node_.simd_count > 0 && node_.max_waves_per_simd > 0)
+            ? detail::align_up_sz(
+                  static_cast<size_t>(node_.simd_count) *
+                      static_cast<size_t>(node_.max_waves_per_simd) * 32u,
+                  page_sz)
+            : std::max<size_t>(node_.ctl_stack_size, 40960u);
     const size_t cwsr_bytes =
-        static_cast<size_t>(node_.cwsr_size) +
-        std::max<size_t>(node_.ctl_stack_size, 40960u);
+        static_cast<size_t>(node_.cwsr_size) + wave_debug_bytes;
     if (!alloc_buffer(cwsr_bytes,
                       4096u,
                       KfdMemKind::ExecutableCode,

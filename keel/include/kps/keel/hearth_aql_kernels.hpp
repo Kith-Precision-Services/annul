@@ -733,7 +733,7 @@ __global__ void __launch_bounds__(128) k_hearth_q8_0_wmma64(
       for (int i = 0; i < 2; ++i) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[i], b_frag[j], acc[i][j]);
+          acc[i][j] = kps::keel::gpu_compat::wmma_f32_16x16x16_bf16(a_frag[i], b_frag[j], acc[i][j]);
         }
       }
     }
@@ -754,7 +754,7 @@ __global__ void __launch_bounds__(128) k_hearth_q8_0_wmma64(
       const float bv = bias ? bias[out_n] : 0.0f;
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        const int32_t out_m = tile_m + wm + i * 16 + k * 2 + lhi;
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
         if (out_m < M) {
           const size_t idx = static_cast<size_t>(out_m) * static_cast<size_t>(N) + out_n;
           const float v = acc[i][j][k] + bv;
@@ -973,7 +973,7 @@ __global__ void __launch_bounds__(128) k_hearth_bf16_wmma64(
       for (int i = 0; i < 2; ++i) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[i], b_frag[j], acc[i][j]);
+          acc[i][j] = kps::keel::gpu_compat::wmma_f32_16x16x16_bf16(a_frag[i], b_frag[j], acc[i][j]);
         }
       }
     }
@@ -991,7 +991,7 @@ __global__ void __launch_bounds__(128) k_hearth_bf16_wmma64(
       const float bv = bias ? bias[out_n] : 0.0f;
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        const int32_t out_m = tile_m + wm + i * 16 + k * 2 + lhi;
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
         if (out_m < M) {
           const size_t idx = static_cast<size_t>(out_m) * static_cast<size_t>(N) + out_n;
           const float v = acc[i][j][k] + bv;
@@ -1628,6 +1628,7 @@ __global__ void __launch_bounds__(128) k_hearth_attn_decode_single(
 // against 32-token KV tiles in BF16 LDS using hardware 16x16x16 BF16 WMMA!
 // Grid: (num_prefill_tiles, n_q_heads, 1), Block: 128.
 // ---------------------------------------------------------------------------
+#if !defined(__gfx1200__) && !defined(__gfx1201__)
 __global__ void __launch_bounds__(128) k_hearth_attn_prefill_flash(
     const float* __restrict__ Q,
     const HearthPrefillTile* __restrict__ tiles,
@@ -1903,6 +1904,7 @@ __global__ void __launch_bounds__(128) k_hearth_attn_prefill_flash(
     }
   }
 }
+#endif  // !gfx1200 && !gfx1201
 
 // ---------------------------------------------------------------------------
 // 9B. Multi-CU Parallel F32 Router GEMV + Top-4 Softmax (5x faster at small M!).
@@ -2625,6 +2627,7 @@ __global__ void __launch_bounds__(128) k_hearth_moe_w2_mxfp4_soa_gemv(
 // consecutive lanes (4 x uint4 = 100% coalesced DRAM!), caches 4-block E8M0 scales in LDS,
 // and unpacks via 1-cycle wave32 __shfl + sPair[256] straight into FP16 WMMA (zero scalar cvt!).
 // Grid: (ceil(inter / 64), max_tickets, 1), Block: 128 (2x2 waves: 16M x 32N per wave).
+#if !defined(__gfx1200__) && !defined(__gfx1201__)
 __global__ void __launch_bounds__(128, 2) k_hearth_moe_w13_mxfp4_soa_wmma32(
     const uint8_t* __restrict__ Wg_qs,
     const uint8_t* __restrict__ Wg_sc,
@@ -3308,6 +3311,7 @@ __global__ void __launch_bounds__(128) k_hearth_moe_w2_mxfp4_soa_wmma64(
     }
   }
 }
+#endif  // !gfx1200 && !gfx1201
 
 // ---------------------------------------------------------------------------
 // 13. Weighted Top-4 MoE Residual Scatter-Add: h[m, c] += sum_{k=0..3} w[m,k] * down[m*4+k, c].
