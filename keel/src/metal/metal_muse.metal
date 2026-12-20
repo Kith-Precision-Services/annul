@@ -1575,6 +1575,151 @@ kernel void k_muse_mxfp4_wmma64(
 }
 
 // ---------------------------------------------------------------------------
+// 5a. MSL 3.1 BK=128 32x64 4-simdgroup OCP MXFP4 GEMM (Apple9 / M3 Ultra &
+//     MSL 3.1 fallback for M >= 17). Halves threadgroup barriers vs BK=64
+//     wmma64/wmma32 (104 vs 208 on K=6656), doubles TG count for 80-core GPUs,
+//     and keeps 25.5 KiB TG SRAM (stride=136, 16B aligned) with 2x4 float8x8
+//     accumulators and clean sC epilogue (no .thread_elements() spill).
+// Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: 128.
+// ---------------------------------------------------------------------------
+kernel void k_muse_mxfp4_wmma32x64_bk128(
+    constant MuseMxfp4GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int wg_n = int(tgid.x) * 64;
+  const int wg_m = int(tgid.y) * 32;
+  if (wg_n >= a.N || wg_m >= a.M) return;
+
+  threadgroup uint s_tg[6528];
+  threadgroup half*  sX = reinterpret_cast<threadgroup half*>(s_tg + 0);     // [32][136] = 8,704 B
+  threadgroup half*  sW = reinterpret_cast<threadgroup half*>(s_tg + 2176);  // [64][136] = 17,408 B
+  threadgroup float* sC = reinterpret_cast<threadgroup float*>(s_tg + 2176); // [32][64]  = 8,192 B
+
+  const int nblk = a.K >> 5;
+  const int wm = int(sg >> 1u) * 16;  // 0, 16
+  const int wn = int(sg & 1u) * 32;   // 0, 32
+
+  simdgroup_float8x8 acc[2][4];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+  }
+
+  const int xr = int(tid >> 2u);  // 0..31 (all 32 M-rows in 1 pass)
+  const int xc = int(tid & 3u);   // 0..3  (32 halfs/thread)
+  const int wr = int(tid >> 1u);  // 0..63 (all 64 N-rows in 1 pass)
+  const int wc = int(tid & 1u);   // 0..1  (64 weights/thread)
+  const int gm = wg_m + xr;
+  const int gn = wg_n + wr;
+  device const uint4* xp = (gm < a.M)
+      ? reinterpret_cast<device const uint4*>(a.x_f16 + ulong(gm) * ulong(a.K)) : nullptr;
+  device const uint4* wp = (gn < a.N)
+      ? reinterpret_cast<device const uint4*>(a.w_qs + ulong(gn) * ulong(nblk) * 16ul) : nullptr;
+  device const uchar* sp = (gn < a.N)
+      ? (a.w_sc + ulong(gn) * ulong(a.sc_stride)) : nullptr;
+
+  const bool x_fast = (xp != nullptr);
+  const bool w_fast = (wp != nullptr);
+  const bool full_k_tile = ((nblk & 3) == 0);
+
+  uint4 pf_w0 = uint4(0u), pf_w1 = uint4(0u);
+  uchar pf_s0 = 0u, pf_s1 = 0u;
+  if (nblk > 0 && w_fast) {
+    const int bi0 = wc * 2;
+    const int bi1 = bi0 + 1;
+    if (full_k_tile || bi0 < nblk) { pf_w0 = wp[bi0]; pf_s0 = sp[bi0]; }
+    if (full_k_tile || bi1 < nblk) { pf_w1 = wp[bi1]; pf_s1 = sp[bi1]; }
+  }
+
+  for (int b0 = 0; b0 < nblk; b0 += 4) {
+    const int bi_x = b0 + xc;
+    threadgroup uint4* dx = reinterpret_cast<threadgroup uint4*>(sX + xr * 136 + xc * 32);
+    if (x_fast && (full_k_tile || bi_x < nblk)) {
+      const int x0 = bi_x << 2;
+      dx[0] = xp[x0 + 0];
+      dx[1] = xp[x0 + 1];
+      dx[2] = xp[x0 + 2];
+      dx[3] = xp[x0 + 3];
+    } else {
+      dx[0] = uint4(0u);
+      dx[1] = uint4(0u);
+      dx[2] = uint4(0u);
+      dx[3] = uint4(0u);
+    }
+
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int bi = b0 + wc * 2 + j;
+      threadgroup half4* dw =
+          reinterpret_cast<threadgroup half4*>(sW + wr * 136 + (wc * 2 + j) * 32);
+      if (w_fast && (full_k_tile || bi < nblk)) {
+        const uint4 q = (j == 0) ? pf_w0 : pf_w1;
+        const uchar s = (j == 0) ? pf_s0 : pf_s1;
+        const half hs = half(muse_mxfp4_half_scale(s) * 256.0f);
+        half4 v0, v1;
+        muse_unpack_mxfp4_u32_h4(q.x, v0, v1); dw[0] = v0 * hs; dw[1] = v1 * hs;
+        muse_unpack_mxfp4_u32_h4(q.y, v0, v1); dw[2] = v0 * hs; dw[3] = v1 * hs;
+        muse_unpack_mxfp4_u32_h4(q.z, v0, v1); dw[4] = v0 * hs; dw[5] = v1 * hs;
+        muse_unpack_mxfp4_u32_h4(q.w, v0, v1); dw[6] = v0 * hs; dw[7] = v1 * hs;
+      } else {
+#pragma unroll
+        for (int z = 0; z < 8; ++z) dw[z] = half4(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Overlap next K=128 tile's weight DRAM fetch with current tile's AMX loop.
+    const int bn = b0 + 4;
+    if (bn < nblk && w_fast) {
+      const int bi0 = bn + wc * 2;
+      const int bi1 = bi0 + 1;
+      if (full_k_tile || bi0 < nblk) { pf_w0 = wp[bi0]; pf_s0 = sp[bi0]; }
+      else { pf_w0 = uint4(0u); pf_s0 = 0u; }
+      if (full_k_tile || bi1 < nblk) { pf_w1 = wp[bi1]; pf_s1 = sp[bi1]; }
+      else { pf_w1 = uint4(0u); pf_s1 = 0u; }
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 128; ks += 8) {
+      simdgroup_half8x8 fa0, fa1;
+      simdgroup_load(fa0, sX + (wm + 0) * 136 + ks, 136, ulong2(0, 0), false);
+      simdgroup_load(fa1, sX + (wm + 8) * 136 + ks, 136, ulong2(0, 0), false);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        simdgroup_half8x8 fb;
+        simdgroup_load(fb, sW + (wn + j * 8) * 136 + ks, 136, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[0][j], fa0, fb, acc[0][j]);
+        simdgroup_multiply_accumulate(acc[1][j], fa1, fb, acc[1][j]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      simdgroup_store(acc[i][j], sC + (wm + i * 8) * 64 + wn + j * 8, 64, ulong2(0, 0), false);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int idx = int(tid); idx < 32 * 64; idx += 128) {
+    const int gm_o = wg_m + (idx >> 6);
+    const int gn_o = wg_n + (idx & 63);
+    if (gm_o < a.M && gn_o < a.N) {
+      const ulong out_i = ulong(gm_o) * ulong(a.N) + ulong(gn_o);
+      const float val = sC[idx] * (1.0f / 256.0f);
+      a.y[out_i] = (a.add_res != 0) ? (a.y[out_i] + val) : val;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 5b. Metal 4.1 Native Hardware MXFP4 Neural Accelerator GEMM (Apple10 / M5+).
 // Zero nibble unpack, zero threadgroup staging, exact E2M1 + UE8M0 block-32.
 // Tensor layouts: A=[M,K] half, B=[N,K] packed E2M1 + UE8M0 scales[N,K/32], C=[M,N] float.

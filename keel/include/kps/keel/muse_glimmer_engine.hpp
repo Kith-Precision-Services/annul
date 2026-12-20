@@ -2583,6 +2583,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* mxfp4_wmma_1sg_n16_m16 = nullptr;
     const GpuKernelInfo* mxfp4_wmma16_int8 = nullptr;
     const GpuKernelInfo* mxfp4_wmma32 = nullptr;
+    const GpuKernelInfo* mxfp4_wmma32x64_bk128 = nullptr;
     const GpuKernelInfo* mxfp4_wmma32_int8 = nullptr;
     const GpuKernelInfo* mxfp4_wmma64 = nullptr;
     const GpuKernelInfo* mxfp4_mpp_m16 = nullptr;
@@ -2750,6 +2751,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_mxfp4_wmma_1sg_n16_m8", k_.mxfp4_wmma_1sg_n16_m8);
     (void)try_find_sub("k_muse_mxfp4_wmma_1sg_n16_m16", k_.mxfp4_wmma_1sg_n16_m16);
     (void)try_find_sub("k_muse_mxfp4_wmma32", k_.mxfp4_wmma32);
+    (void)try_find_sub("k_muse_mxfp4_wmma32x64_bk128", k_.mxfp4_wmma32x64_bk128);
     (void)try_find_sub("k_muse_mxfp4_mpp_m16", k_.mxfp4_mpp_m16);
     (void)try_find_sub("k_muse_mxfp4_mpp_m32", k_.mxfp4_mpp_m32);
     (void)try_find_sub("k_muse_mxfp4_mpp64", k_.mxfp4_mpp64);
@@ -4587,15 +4589,11 @@ class MuseGlimmerEngine {
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
                         });
       }
-      if (M <= 32 && k_.mxfp4_wmma32 != nullptr) {
-        return emit_one(k_.mxfp4_wmma32, static_cast<uint32_t>((N + 63) / 64), 1, 1, 128, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
-                                 kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
-                                 kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
-                                 kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
-                        });
+      if (M <= 32 && (k_.mxfp4_wmma32x64_bk128 != nullptr || k_.mxfp4_wmma32 != nullptr)) {
+        const GpuKernelInfo* w32_k =
+            (k_.mxfp4_wmma32x64_bk128 != nullptr) ? k_.mxfp4_wmma32x64_bk128 : k_.mxfp4_wmma32;
+        return emit_one(w32_k, static_cast<uint32_t>((N + 63) / 64), 1, 1, 128, 1, 1,
+                        emit_mxfp4_args);
       }
 #else
       if (M <= 4) {
@@ -4621,6 +4619,10 @@ class MuseGlimmerEngine {
       }
 #endif
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      if (k_.mxfp4_wmma32x64_bk128 != nullptr) {
+        return emit_one(k_.mxfp4_wmma32x64_bk128, static_cast<uint32_t>((N + 63) / 64),
+                        static_cast<uint32_t>((M + 31) / 32), 1, 128, 1, 1, emit_mxfp4_args);
+      }
       const uint16_t bx_wmma64 = 256;
 #else
       const uint16_t bx_wmma64 = 128;
