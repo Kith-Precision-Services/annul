@@ -4427,8 +4427,17 @@ int run_benchmark(
     const int32_t steps = 32;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> out_am;
+    kps::keel::MuseGlimmerEngine::SparseLogitsBatch sp_logits;
+    const bool use_sparse = engine.lm_head_shortlist_active();
     for (int32_t s = 0; s < steps; ++s) {
-      if (!engine.decode_slots_batch(sids, toks, out_am, nullptr, err)) {
+      bool ok = false;
+      if (use_sparse) {
+        bool used_sp = false;
+        ok = engine.decode_slots_batch_sparse(sids, toks, out_am, sp_logits, nullptr, used_sp, err);
+      } else {
+        ok = engine.decode_slots_batch(sids, toks, out_am, nullptr, err);
+      }
+      if (!ok) {
         std::cerr << "batch decode B=" << B << " failed: " << err << "\n";
         return 1;
       }
