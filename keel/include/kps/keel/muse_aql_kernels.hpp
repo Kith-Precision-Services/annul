@@ -7984,29 +7984,34 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1, 4));
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2, 4));
         uint8_t* pr = reinterpret_cast<uint8_t*>(&sh.p_u8[wave][r_local][0]);
-        if (isfinite(tmax)) {
-          const float m_prev = m_r;
-          const bool need_rescale = isfinite(m_prev) && (tmax > m_prev);
-          const float m_new = need_rescale ? tmax : (isfinite(m_prev) ? m_prev : tmax);
-          const float alpha = need_rescale ? __expf(m_prev - m_new) : 1.0f;
-          float pv[8];
-          float psum = 0.0f;
-          float pt_max = 0.0f;
+        // Keep full-warp __shfl_xor_sync(0xFFFFFFFFu, ...) unconditional across
+        // all 32 lanes so odd-length tails (where some gid rows in the same warp
+        // have r_local >= q_cnt or are causally masked) never deadlock under
+        // Ampere/Blackwell Independent Thread Scheduling.
+        const bool row_valid = isfinite(tmax);
+        const float m_prev = m_r;
+        const bool need_rescale = row_valid && isfinite(m_prev) && (tmax > m_prev);
+        const float m_new = row_valid ? (need_rescale ? tmax : (isfinite(m_prev) ? m_prev : tmax)) : m_prev;
+        const float alpha = need_rescale ? __expf(m_prev - m_new) : 1.0f;
+        float pv[8];
+        float psum = 0.0f;
+        float pt_max = 0.0f;
 #pragma unroll
-          for (int32_t t = 0; t < 4; ++t) {
-            const float p0 = isfinite(xv[t * 2 + 0]) ? __expf(xv[t * 2 + 0] - m_new) : 0.0f;
-            const float p1 = isfinite(xv[t * 2 + 1]) ? __expf(xv[t * 2 + 1] - m_new) : 0.0f;
-            psum += p0 + p1;
-            const float pt0 = p0 * sh.v_sc[t * 8 + c0 + 0];
-            const float pt1 = p1 * sh.v_sc[t * 8 + c0 + 1];
-            pv[t * 2 + 0] = pt0;
-            pv[t * 2 + 1] = pt1;
-            pt_max = fmaxf(pt_max, fmaxf(pt0, pt1));
-          }
-          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1, 4);
-          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2, 4);
-          pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 1, 4));
-          pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 2, 4));
+        for (int32_t t = 0; t < 4; ++t) {
+          const float p0 = (row_valid && isfinite(xv[t * 2 + 0])) ? __expf(xv[t * 2 + 0] - m_new) : 0.0f;
+          const float p1 = (row_valid && isfinite(xv[t * 2 + 1])) ? __expf(xv[t * 2 + 1] - m_new) : 0.0f;
+          psum += p0 + p1;
+          const float pt0 = p0 * sh.v_sc[t * 8 + c0 + 0];
+          const float pt1 = p1 * sh.v_sc[t * 8 + c0 + 1];
+          pv[t * 2 + 0] = pt0;
+          pv[t * 2 + 1] = pt1;
+          pt_max = fmaxf(pt_max, fmaxf(pt0, pt1));
+        }
+        psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1, 4);
+        psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2, 4);
+        pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 1, 4));
+        pt_max = fmaxf(pt_max, __shfl_xor_sync(0xFFFFFFFFu, pt_max, 2, 4));
+        if (row_valid) {
           m_r = m_new;
           if (need_rescale) {
             l_r = l_r * alpha + psum;
