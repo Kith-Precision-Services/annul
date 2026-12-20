@@ -4060,68 +4060,76 @@ std::vector<float> host_tail_fusion_ref_draft(
   return logits;
 }
 
+void write_synthetic_tail_fusion_gguf(
+    const MuseGlimmerArchConfig& arch,
+    const std::filesystem::path& gguf_path,
+    int32_t K = 2,
+    int32_t R = 16,
+    int32_t B = 6,
+    int32_t rank = 4,
+    int32_t mask_id = 17,
+    const std::vector<uint32_t>& draft_layers = {2u, 3u},
+    const std::vector<uint32_t>& tap_layers = {0u, 1u}) {
+  const int32_t D = arch.dim, H = arch.intermediate_size;
+  const int32_t qdim = arch.n_heads * arch.head_dim;
+  const int32_t kvdim = arch.n_kv_heads * arch.head_dim;
+  const int32_t in_d = K * D;
+  DetRng rng(0x501059ECULL);
+  auto rv = [&](size_t n, float s) {
+    std::vector<float> v(n);
+    for (float& x : v) x = rng.next_normal(s);
+    return v;
+  };
+  auto rv_pos = [&](size_t n, float base, float s) {
+    std::vector<float> v(n);
+    for (float& x : v) x = base + rng.next_normal(s);
+    return v;
+  };
+  MiniGgufWriter g;
+  g.add_f32("adapter.lora.alpha", 8.0f);
+  g.add_u32("adapter.lora.rank", static_cast<uint32_t>(rank));
+  g.add_u32("solospec.block_size", static_cast<uint32_t>(B));
+  g.add_u32("solospec.verify_nodes", 5u);
+  g.add_u32("solospec.mask_token_id", static_cast<uint32_t>(mask_id));
+  g.add_u32_array("solospec.draft_layer_ids", draft_layers);
+  g.add_bool("solospec.tail_fusion", true);
+  g.add_u32_array("solospec.tap_layers", tap_layers);
+  g.add_u32("solospec.fusion_dim", static_cast<uint32_t>(R));
+  g.add_f32("solospec.fusion_eps", 1e-5f);
+
+  struct Td { const char* stem; int32_t in_d; int32_t out_d; float s; };
+  const Td targets[8] = {
+      {"attn_q", D, qdim, 0.08f}, {"attn_k", D, kvdim, 0.08f},
+      {"attn_v", D, kvdim, 0.08f}, {"attn_output", qdim, D, 0.04f},
+      {"attn_gate", D, qdim, 0.08f}, {"ffn_gate", D, H, 0.08f},
+      {"ffn_up", D, H, 0.08f}, {"ffn_down", H, D, 0.05f},
+  };
+  for (uint32_t l : draft_layers) {
+    for (const auto& t : targets) {
+      const std::string base = "blk." + std::to_string(l) + "." + t.stem;
+      g.add_f32_tensor(base + ".lora_a", {static_cast<uint64_t>(t.in_d), static_cast<uint64_t>(rank)},
+                       rv(static_cast<size_t>(rank) * t.in_d, t.s));
+      g.add_f32_tensor(base + ".lora_b", {static_cast<uint64_t>(rank), static_cast<uint64_t>(t.out_d)},
+                       rv(static_cast<size_t>(t.out_d) * rank, t.s));
+    }
+  }
+  g.add_f32_tensor("solospec_tail_fusion.tap_norm_w", {static_cast<uint64_t>(in_d)}, rv_pos(static_cast<size_t>(in_d), 1.0f, 0.25f));
+  g.add_f32_tensor("solospec_tail_fusion.fc_down", {static_cast<uint64_t>(in_d), static_cast<uint64_t>(R)}, rv(static_cast<size_t>(R) * in_d, 0.12f));
+  g.add_f32_tensor("solospec_tail_fusion.fc_up", {static_cast<uint64_t>(R), static_cast<uint64_t>(D)}, rv(static_cast<size_t>(D) * R, 0.20f));
+  g.add_f32_tensor("solospec_tail_fusion.out_norm_w", {static_cast<uint64_t>(D)}, rv_pos(static_cast<size_t>(D), 1.0f, 0.25f));
+  g.add_f32_tensor("solospec_tail_fusion.pos_emb", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv(static_cast<size_t>(B) * D, 0.15f));
+  g.add_f32_tensor("solospec_tail_fusion.slot_gate", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv_pos(static_cast<size_t>(B) * D, 1.0f, 0.3f));
+  write_bytes_file(gguf_path, g.build());
+}
+
 void run_tail_fusion_solospec_test(
     const MuseGlimmerArchConfig& arch,
     const std::vector<uint8_t>& blob,
     const char* hsaco_env) {
-  const int32_t D = arch.dim, H = arch.intermediate_size;
-  const int32_t qdim = arch.n_heads * arch.head_dim;
-  const int32_t kvdim = arch.n_kv_heads * arch.head_dim;
-  const int32_t K = 2, R = 16, B = 6, rank = 4, mask_id = 17;
-  const std::vector<uint32_t> draft_layers = {2u, 3u};
-  const std::vector<uint32_t> tap_layers = {0u, 1u};
-  const int32_t in_d = K * D;
-
+  const int32_t B = 6;
   TempDirGuard dir("muse_tail_fusion");
   const auto gguf_path = dir.dir / "tail_fusion_adapter.gguf";
-  {
-    DetRng rng(0x501059ECULL);
-    auto rv = [&](size_t n, float s) {
-      std::vector<float> v(n);
-      for (float& x : v) x = rng.next_normal(s);
-      return v;
-    };
-    auto rv_pos = [&](size_t n, float base, float s) {
-      std::vector<float> v(n);
-      for (float& x : v) x = base + rng.next_normal(s);
-      return v;
-    };
-    MiniGgufWriter g;
-    g.add_f32("adapter.lora.alpha", 8.0f);
-    g.add_u32("adapter.lora.rank", static_cast<uint32_t>(rank));
-    g.add_u32("solospec.block_size", static_cast<uint32_t>(B));
-    g.add_u32("solospec.verify_nodes", 5u);
-    g.add_u32("solospec.mask_token_id", static_cast<uint32_t>(mask_id));
-    g.add_u32_array("solospec.draft_layer_ids", draft_layers);
-    g.add_bool("solospec.tail_fusion", true);
-    g.add_u32_array("solospec.tap_layers", tap_layers);
-    g.add_u32("solospec.fusion_dim", static_cast<uint32_t>(R));
-    g.add_f32("solospec.fusion_eps", 1e-5f);
-
-    struct Td { const char* stem; int32_t in_d; int32_t out_d; float s; };
-    const Td targets[8] = {
-        {"attn_q", D, qdim, 0.08f}, {"attn_k", D, kvdim, 0.08f},
-        {"attn_v", D, kvdim, 0.08f}, {"attn_output", qdim, D, 0.04f},
-        {"attn_gate", D, qdim, 0.08f}, {"ffn_gate", D, H, 0.08f},
-        {"ffn_up", D, H, 0.08f}, {"ffn_down", H, D, 0.05f},
-    };
-    for (uint32_t l : draft_layers) {
-      for (const auto& t : targets) {
-        const std::string base = "blk." + std::to_string(l) + "." + t.stem;
-        g.add_f32_tensor(base + ".lora_a", {static_cast<uint64_t>(t.in_d), static_cast<uint64_t>(rank)},
-                         rv(static_cast<size_t>(rank) * t.in_d, t.s));
-        g.add_f32_tensor(base + ".lora_b", {static_cast<uint64_t>(rank), static_cast<uint64_t>(t.out_d)},
-                         rv(static_cast<size_t>(t.out_d) * rank, t.s));
-      }
-    }
-    g.add_f32_tensor("solospec_tail_fusion.tap_norm_w", {static_cast<uint64_t>(in_d)}, rv_pos(static_cast<size_t>(in_d), 1.0f, 0.25f));
-    g.add_f32_tensor("solospec_tail_fusion.fc_down", {static_cast<uint64_t>(in_d), static_cast<uint64_t>(R)}, rv(static_cast<size_t>(R) * in_d, 0.12f));
-    g.add_f32_tensor("solospec_tail_fusion.fc_up", {static_cast<uint64_t>(R), static_cast<uint64_t>(D)}, rv(static_cast<size_t>(D) * R, 0.20f));
-    g.add_f32_tensor("solospec_tail_fusion.out_norm_w", {static_cast<uint64_t>(D)}, rv_pos(static_cast<size_t>(D), 1.0f, 0.25f));
-    g.add_f32_tensor("solospec_tail_fusion.pos_emb", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv(static_cast<size_t>(B) * D, 0.15f));
-    g.add_f32_tensor("solospec_tail_fusion.slot_gate", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv_pos(static_cast<size_t>(B) * D, 1.0f, 0.3f));
-    write_bytes_file(gguf_path, g.build());
-  }
+  write_synthetic_tail_fusion_gguf(arch, gguf_path, 2, 16, B, 4, 17, {2u, 3u}, {0u, 1u});
 
   solospec::SoloSpecAdapter ref_ad{};
   std::string err;
@@ -4308,6 +4316,208 @@ void run_tail_fusion_solospec_test(
   assert(m_lv < 1e-2f);
 }
 
+void run_batched_solospec_tail_fusion_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    MuseWeightMode wm,
+    tq_kv::VellumKvQuantMode kvq,
+    const char* hsaco_env,
+    const char* label) {
+  const int32_t V = arch.vocab_size;
+  const int32_t B = 6;
+  TempDirGuard dir("muse_batched_tf");
+  const auto gguf_path = dir.dir / "tail_fusion_adapter.gguf";
+  write_synthetic_tail_fusion_gguf(arch, gguf_path, 2, 16, B, 4, 17, {2u, 3u}, {0u, 1u});
+
+  const std::vector<int32_t> prompts[4] = {
+      {5, 19, 42, 7, 101, 3, 88},
+      {12, 64, 9, 31, 77},
+      {2, 95, 14, 53, 8, 111, 27, 44, 6},
+      {81, 33, 16, 70, 50, 22},
+  };
+  const int32_t pend[4] = {23, 58, 91, 15};
+  const std::vector<int32_t> lv_toks[4] = {
+      {23, 41, 17, 92, 6},
+      {58, 13, 84, 29, 71, 3, 19},
+      {91, 45, 62, 108},
+      {15, 76, 38, 11, 99, 52},
+  };
+  const int32_t lv_keep[4] = {2, 5, 1, 4};
+  const int32_t pend_after[4] = {67, 104, 39, 82};
+
+  auto make_opts = [&](bool use_graphs) {
+    MuseInitOptions opts{};
+    opts.max_ctx = 256;
+    opts.max_batch = 64;
+    opts.max_logit_rows = 64;
+    opts.max_slots = 4;
+    opts.elastic_kv = false;
+    opts.use_graphs = use_graphs;
+    opts.weight_mode = wm;
+    opts.kv_quant = kvq;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    return opts;
+  };
+
+  struct PassOut {
+    std::vector<float> b2_01;
+    std::vector<float> b2_23;
+    std::vector<float> b2_30;
+    std::vector<float> b4;
+    std::vector<float> b2_lv;
+    std::vector<float> b4_lv;
+    std::vector<float> seq_d0[4];
+    std::vector<float> seq_lv[4];
+  };
+
+  auto run_pass = [&](bool use_graphs, PassOut& out) {
+    MuseGlimmerEngine eng;
+    std::string err;
+    assert(init_engine_with_retry(eng, make_opts(use_graphs), err));
+    assert(eng.load_from_memory(blob, arch, err));
+    assert(eng.load_solospec_adapter(gguf_path, err));
+    assert(eng.has_solospec_tail_fusion());
+
+    int32_t dummy = -1;
+    for (int i = 0; i < 4; ++i) {
+      assert(eng.prefill_slot(i, prompts[i], dummy, nullptr, err));
+      assert(eng.forward_solospec_draft(i, pend[i], 0, nullptr, out.seq_d0[i], nullptr, err));
+    }
+
+    auto do_draft_batch = [&](std::initializer_list<int32_t> sids, std::vector<float>& dst) {
+      std::vector<MuseGlimmerEngine::BatchedDraftSlot> reqs;
+      for (int32_t sid : sids) {
+        reqs.push_back(MuseGlimmerEngine::BatchedDraftSlot{sid, pend[sid], B, nullptr, 0});
+      }
+      bool used_sp = false;
+      assert(eng.forward_solospec_draft_batch(reqs, &dst, nullptr, used_sp, nullptr, err));
+      assert(!used_sp);
+    };
+
+    // B=2 graph capture on [0, 1], then replay on [2, 3] and swapped [3, 0].
+    do_draft_batch({0, 1}, out.b2_01);
+    do_draft_batch({2, 3}, out.b2_23);
+    do_draft_batch({3, 0}, out.b2_30);
+    // B=4 full batch [0, 1, 2, 3].
+    do_draft_batch({0, 1, 2, 3}, out.b4);
+
+    // Batched LinearVerify (B=2, distinct lengths & keeps) -> commit -> batched draft.
+    {
+      std::vector<MuseGlimmerEngine::BatchedLinearVerifySlot> lv2 = {
+          {0, lv_toks[0]}, {1, lv_toks[1]},
+      };
+      std::vector<int32_t> am2;
+      bool used_sp = false;
+      assert(eng.forward_linear_verify_batch(lv2, nullptr, nullptr, used_sp, &am2, err));
+      assert(am2.size() == lv_toks[0].size() + lv_toks[1].size());
+      for (int sid : {0, 1}) {
+        const int32_t base = static_cast<int32_t>(prompts[sid].size());
+        assert(eng.slot_pos(sid) == base);
+        assert(eng.commit_linear_verify(
+            sid, base, static_cast<int32_t>(lv_toks[sid].size()),
+            std::span<const int32_t>(lv_toks[sid].data(), static_cast<size_t>(lv_keep[sid])), err));
+        assert(eng.slot_pos(sid) == base + lv_keep[sid]);
+      }
+      std::vector<MuseGlimmerEngine::BatchedDraftSlot> dr2 = {
+          {0, pend_after[0], B, nullptr, 0}, {1, pend_after[1], B, nullptr, 0},
+      };
+      assert(eng.forward_solospec_draft_batch(dr2, &out.b2_lv, nullptr, used_sp, nullptr, err));
+    }
+
+    // Reset all slots and test B=4 Batched LinearVerify -> commit -> B=4 batched draft.
+    eng.reset_all_slots();
+    for (int i = 0; i < 4; ++i) {
+      assert(eng.prefill_slot(i, prompts[i], dummy, nullptr, err));
+    }
+    {
+      std::vector<MuseGlimmerEngine::BatchedLinearVerifySlot> lv4;
+      size_t total_lv = 0;
+      for (int i = 0; i < 4; ++i) {
+        lv4.push_back(MuseGlimmerEngine::BatchedLinearVerifySlot{i, lv_toks[i]});
+        total_lv += lv_toks[i].size();
+      }
+      std::vector<int32_t> am4;
+      bool used_sp = false;
+      assert(eng.forward_linear_verify_batch(lv4, nullptr, nullptr, used_sp, &am4, err));
+      assert(am4.size() == total_lv);
+      for (int i = 0; i < 4; ++i) {
+        const int32_t base = static_cast<int32_t>(prompts[i].size());
+        assert(eng.slot_pos(i) == base);
+        assert(eng.commit_linear_verify(
+            i, base, static_cast<int32_t>(lv_toks[i].size()),
+            std::span<const int32_t>(lv_toks[i].data(), static_cast<size_t>(lv_keep[i])), err));
+        assert(eng.slot_pos(i) == base + lv_keep[i]);
+      }
+      std::vector<MuseGlimmerEngine::BatchedDraftSlot> dr4;
+      for (int i = 0; i < 4; ++i) {
+        dr4.push_back(MuseGlimmerEngine::BatchedDraftSlot{i, pend_after[i], B, nullptr, 0});
+      }
+      assert(eng.forward_solospec_draft_batch(dr4, &out.b4_lv, nullptr, used_sp, nullptr, err));
+    }
+
+    // Sequential M=1 ground truth after accepted LinearVerify prefixes.
+    for (int i = 0; i < 4; ++i) {
+      eng.reset_slot(i);
+      assert(eng.prefill_slot(i, prompts[i], dummy, nullptr, err));
+      for (int32_t j = 0; j < lv_keep[i]; ++j) {
+        const int32_t one = lv_toks[i][static_cast<size_t>(j)];
+        assert(eng.prefill_slot(i, std::span<const int32_t>(&one, 1), dummy, nullptr, err));
+      }
+      assert(eng.forward_solospec_draft(i, pend_after[i], 0, nullptr, out.seq_lv[i], nullptr, err));
+    }
+  };
+
+  auto slice_diff = [&](const std::vector<float>& batch, int row_slot, const std::vector<float>& ref) -> float {
+    const size_t n = static_cast<size_t>(B) * static_cast<size_t>(V);
+    const std::vector<float> sub(batch.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(row_slot) * n),
+                                 batch.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(row_slot + 1) * n));
+    return max_abs_diff(sub, ref);
+  };
+
+  PassOut p_off{}, p_on{};
+  run_isolated([&]() { run_pass(false, p_off); });
+  run_isolated([&]() { run_pass(true, p_on); });
+
+  const float b2_md = std::max(slice_diff(p_on.b2_01, 0, p_on.seq_d0[0]),
+                               slice_diff(p_on.b2_01, 1, p_on.seq_d0[1]));
+  const float b2_swap_md = std::max({slice_diff(p_on.b2_23, 0, p_on.seq_d0[2]),
+                                     slice_diff(p_on.b2_23, 1, p_on.seq_d0[3]),
+                                     slice_diff(p_on.b2_30, 0, p_on.seq_d0[3]),
+                                     slice_diff(p_on.b2_30, 1, p_on.seq_d0[0])});
+  const float leak_check = max_abs_diff(p_on.seq_d0[0], p_on.seq_d0[2]);
+  float b4_md = 0.0f, b4_lv_md = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    b4_md = std::max(b4_md, slice_diff(p_on.b4, i, p_on.seq_d0[i]));
+    b4_lv_md = std::max(b4_lv_md, slice_diff(p_on.b4_lv, i, p_on.seq_lv[i]));
+  }
+  const float b2_lv_md = std::max(slice_diff(p_on.b2_lv, 0, p_on.seq_lv[0]),
+                                  slice_diff(p_on.b2_lv, 1, p_on.seq_lv[1]));
+  const float graph_diff = std::max({max_abs_diff(p_on.b2_01, p_off.b2_01),
+                                     max_abs_diff(p_on.b2_23, p_off.b2_23),
+                                     max_abs_diff(p_on.b2_30, p_off.b2_30),
+                                     max_abs_diff(p_on.b4, p_off.b4),
+                                     max_abs_diff(p_on.b2_lv, p_off.b2_lv),
+                                     max_abs_diff(p_on.b4_lv, p_off.b4_lv)});
+  const float replay_leak = std::max({max_abs_diff(p_on.b2_23, p_off.b2_23),
+                                      max_abs_diff(p_on.b2_30, p_off.b2_30)});
+
+  std::printf("[BatchedSoloSpec-TailFusion %s] b2_md=%.2e b2_swap_md=%.2e b4_md=%.2e b2_lv_md=%.2e b4_lv_md=%.2e graph_diff=%.2e leak=%.2e tap_sep=%.2e\n",
+              label, b2_md, b2_swap_md, b4_md, b2_lv_md, b4_lv_md, graph_diff, replay_leak, leak_check);
+  assert(leak_check > 1e-2f);
+  assert(graph_diff <= 1e-5f);
+  assert(replay_leak <= 1e-5f);
+#if ANNUL_MUSE_HAS_GPU
+  const bool is_tq4 = (kvq == tq_kv::VellumKvQuantMode::TQ4);
+  const float tol = is_tq4 ? 5.0e-2f : ((wm == MuseWeightMode::Bf16) ? 1.5e-2f : 2.0e-2f);
+  const float lv_tol = is_tq4 ? 1.5e-1f : ((wm == MuseWeightMode::Bf16) ? 2.0e-2f : 2.5e-2f);
+  assert(b2_md < tol && b2_swap_md < tol && b4_md < tol);
+  assert(b2_lv_md < lv_tol && b4_lv_md < lv_tol);
+#else
+  assert(b2_md <= 1e-6f && b2_swap_md <= 1e-6f && b4_md <= 1e-6f);
+  assert(b2_lv_md <= 1e-6f && b4_lv_md <= 1e-6f);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -4342,6 +4552,7 @@ int main() {
     run_isolated([&]() { run_branching_carry_m32_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-BranchCarryM32-BF16"); });
     run_runtime_lora_test(arch, blob, hsaco_env);
     run_tail_fusion_solospec_test(arch, blob, hsaco_env);
+    run_batched_solospec_tail_fusion_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV");
   }
   if (run_mxfp4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "MXFP4-FP16KV"); });
@@ -4352,6 +4563,7 @@ int main() {
     run_mlp_sparse_b1_test(arch, blob, hsaco_env);
     run_solospec_sparse_draft_test(arch, blob, hsaco_env);
     run_batched_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "FP16KV");
+    run_batched_solospec_tail_fusion_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "MXFP4-FP16KV");
   }
   if (run_tq4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV"); });
@@ -4366,6 +4578,7 @@ int main() {
     run_batched_graph_replay_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "TQ4KV");
     run_gpu_sparse_verify_parity_test(arch, blob, hsaco_env);
     run_batched_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "TQ4KV");
+    run_batched_solospec_tail_fusion_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV");
     run_isolated([&]() { run_long_context_8k_test(hsaco_env); });
   }
   std::printf("[ALL PASS] Muse Glimmer 1.5 engine test succeeded!\n");
