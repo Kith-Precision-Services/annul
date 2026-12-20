@@ -2967,6 +2967,7 @@ struct MuseJob {
   bool role_sent = false;
   bool had_tool_call = false;
   bool hit_stop_str = false;
+  bool async_emit = false;
 
   // Shared completion / streaming synchronization between scheduler thread and HTTP worker.
   std::mutex mu;
@@ -3301,6 +3302,7 @@ class MuseScheduler {
     }
     q_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    emitter_.shutdown();
   }
 
   void enqueue(std::shared_ptr<MuseJob> job) {
@@ -3310,6 +3312,9 @@ class MuseScheduler {
         fail_job_detached(*job, 503, "server shutting down");
         return;
       }
+      job->async_emit = job->req.stream &&
+                        job->req.stop_seqs.empty() &&
+                        job->req.offered_tool_names.empty();
       pending_.push_back(std::move(job));
       snap_dirty_.store(true, std::memory_order_release);
     }
@@ -3591,22 +3596,14 @@ class MuseScheduler {
         ngram_pool_->ingest(resp_toks);
       }
     }
+    if (job->async_emit) {
+      const int32_t final_n = job->n_gen;
+      emitter_.enqueue_finish(std::move(job), finish_reason, final_n);
+      return;
+    }
     std::vector<std::string> events;
     if (job->req.stream) {
-      push_sse_delta(*job, job->parser.finish(), events);
-      const std::string fr = job->had_tool_call ? "tool_calls" : finish_reason;
-      std::ostringstream oss;
-      oss << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
-          << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
-          << fr << "\"}]";
-      if (job->req.include_usage) {
-        oss << ",\"usage\":{\"prompt_tokens\":" << job->ptoks.size()
-            << ",\"completion_tokens\":" << job->n_gen
-            << ",\"total_tokens\":" << (job->ptoks.size() + static_cast<size_t>(job->n_gen))
-            << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job->cached_toks << "}}";
-      }
-      oss << "}\n\ndata: [DONE]\n\n";
-      events.push_back(oss.str());
+      build_finish_sse_events(*job, job->parser.finish(), finish_reason, job->n_gen, events);
     }
     {
       std::lock_guard<std::mutex> lk(job->mu);
@@ -3615,6 +3612,28 @@ class MuseScheduler {
       job->finished = true;
     }
     job->cv.notify_all();
+  }
+
+  void build_finish_sse_events(
+      MuseJob& job,
+      const MuseStreamChannelParser::Delta& tail_delta,
+      const std::string& finish_reason,
+      int32_t final_n_gen,
+      std::vector<std::string>& events) {
+    push_sse_delta(job, tail_delta, events);
+    const std::string fr = job.had_tool_call ? "tool_calls" : finish_reason;
+    std::ostringstream oss;
+    oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+        << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+        << fr << "\"}]";
+    if (job.req.include_usage) {
+      oss << ",\"usage\":{\"prompt_tokens\":" << job.ptoks.size()
+          << ",\"completion_tokens\":" << final_n_gen
+          << ",\"total_tokens\":" << (job.ptoks.size() + static_cast<size_t>(final_n_gen))
+          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job.cached_toks << "}}";
+    }
+    oss << "}\n\ndata: [DONE]\n\n";
+    events.push_back(oss.str());
   }
 
   void fail_slot_job(int32_t sid, int status, const std::string& msg) {
@@ -3634,6 +3653,16 @@ class MuseScheduler {
     }
     ++job.n_gen;
     job.history.push_back(tid);
+    if (job.async_emit) {
+      // Offload detokenization, channel parsing, and SSE JSON formatting off the GPU scheduler thread.
+      emitter_.enqueue_token(slots_[static_cast<size_t>(sid)].job, tid);
+      if (job.n_gen >= job.req.max_tokens) {
+        finish_slot_job(sid, "length");
+        return true;
+      }
+      job.cur_tok = tid;
+      return false;
+    }
     if (!job.req.stream) {
       job.gen_ids.push_back(static_cast<uint64_t>(tid));
     }
@@ -4121,59 +4150,118 @@ class MuseScheduler {
                   solospec_carry_active(opts_, engine_) &&
                   (!need_b4 || job.b4_costs.permit()) &&
                   (rem_gen - plan.n_nodes >= 2);
-              double v_ms = 0.0;
-              bool ver_used_sparse = false;
-              const bool vok = forward_solospec_verify_with_carry_or_evict(
-                  engine_, sid, plan, want_carry_rows, cfg_block, opts_.solospec_carry_budget,
-                  opts_.max_batch, opts_.ctx, ss_cfg, /*allow_evict=*/true,
-                  verify_carry_spec_, verify_carry_groups_, all_logits, v_ms, gerr,
-                  &sparse_logits, want_sparse_ss, &ver_used_sparse);
-              if (!vok) {
-                fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
-              } else {
-                std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> accepted_path{};
-                int32_t keep_count = 0;
-                int32_t n_accepted = 0;
-                int32_t last_node = 0;
-                bool finished = false;
-                auto commit_fn = [&](int32_t tok_id) {
-                  finished = accept_generated_token(sid, tok_id);
-                  return finished;
-                };
-                if (ver_used_sparse) {
-                  walk_solospec_tree_verify_sparse(
-                      plan, sparse_logits, job.req.sampling, job.rng, commit_fn,
-                      accepted_path, keep_count, n_accepted, last_node);
-                } else {
-                  walk_solospec_tree_verify(
-                      plan, all_logits, V,
-                      job.constraint.active() ? &job.constraint : nullptr,
-                      job.req.sampling, job.rng, tok_, commit_fn,
-                      accepted_path, keep_count, n_accepted, last_node);
-                }
-                (void)update_solospec_verify_carry_after_walk(
-                    plan, last_node, verify_carry_groups_,
-                    all_logits, V, finished, ss_cfg, job.carry_state, job.verify_carry,
-                    ver_used_sparse ? &sparse_logits : nullptr);
-                const int32_t n_proposed = plan.n_nodes - 1;
-                total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
-                total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
-                job.entropy_gate.settle(n_accepted, n_proposed);
-                if (need_b4 && !finished) {
-                  if (used_carried) {
-                    job.b4_costs.settle_carried(plan.n_nodes, keep_count, std::max(0.001, v_ms));
-                  } else {
-                    job.b4_costs.settle_split(plan.n_nodes, keep_count, d_ms, std::max(0.001, v_ms));
+              const bool can_gpu_fused =
+                  want_sparse_ss && !want_carry_rows && !job.constraint.active() &&
+                  job.req.stop_seqs.empty() && job.req.offered_tool_names.empty() &&
+                  engine_.gpu_fused_verify_available() &&
+                  (job.req.sampling.temperature <= 1e-6 ||
+                   (job.req.sampling.top_k > 0 && job.req.sampling.top_k <= 256));
+              if (can_gpu_fused) {
+                kps::keel::MuseGlimmerEngine::SparseVerifySampling svs{};
+                svs.eos_token_id = engine_.arch().eos_token_id;
+                svs.eot_token_id = engine_.arch().eot_token_id;
+                svs.max_accept = std::min<int32_t>(rem_gen, kps::keel::solospec::kMaxTreeNodes);
+                svs.carry_top_k = 0;
+                svs.temperature = static_cast<float>(job.req.sampling.temperature);
+                svs.top_p = static_cast<float>(job.req.sampling.top_p);
+                svs.min_p = static_cast<float>(job.req.sampling.min_p);
+                svs.top_k = job.req.sampling.top_k;
+                svs.greedy = (job.req.sampling.temperature <= 1e-6);
+                if (!svs.greedy) {
+                  std::mt19937_64 rng_copy = job.rng;
+                  for (int32_t d = 0; d < svs.max_accept; ++d) {
+                    svs.pre_u[d] = static_cast<float>(std::generate_canonical<double, 53>(rng_copy));
                   }
                 }
-                if (!engine_.compact_tree_kv(
-                        sid, plan,
-                        std::span<const int32_t>(accepted_path.data(), static_cast<size_t>(keep_count)),
-                        gerr)) {
-                  if (!finished) fail_slot_job(sid, 503, gerr);
+                kps::keel::MuseGlimmerEngine::SparseVerifySummary sum{};
+                const auto tv0 = std::chrono::steady_clock::now();
+                bool vok = engine_.forward_tree_verify_and_compact_sparse(sid, plan, svs, sum, gerr);
+                while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+                  vok = engine_.forward_tree_verify_and_compact_sparse(sid, plan, svs, sum, gerr);
                 }
+                const double v_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tv0).count();
+                if (!vok) {
+                  fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+                } else {
+                  if (!svs.greedy && sum.n_sampled > 0) {
+                    job.rng.discard(static_cast<unsigned long long>(sum.n_sampled));
+                  }
+                  bool finished = false;
+                  for (int32_t i = 0; i < sum.n_sampled; ++i) {
+                    finished = accept_generated_token(sid, sum.emitted_tokens[i]);
+                    if (finished) break;
+                  }
+                  job.verify_carry.clear();
+                  job.carry_state.clear();
+                  const int32_t n_proposed = plan.n_nodes - 1;
+                  total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
+                  total_draft_accepted_.fetch_add(static_cast<uint64_t>(sum.n_accepted), std::memory_order_relaxed);
+                  job.entropy_gate.settle(sum.n_accepted, n_proposed);
+                  if (need_b4 && !finished) {
+                    if (used_carried) {
+                      job.b4_costs.settle_carried(plan.n_nodes, sum.keep_count, std::max(0.001, v_ms));
+                    } else {
+                      job.b4_costs.settle_split(plan.n_nodes, sum.keep_count, d_ms, std::max(0.001, v_ms));
+                    }
+                  }
+                }
+                handled_step = true;
+              } else {
+                double v_ms = 0.0;
+                bool ver_used_sparse = false;
+                const bool vok = forward_solospec_verify_with_carry_or_evict(
+                    engine_, sid, plan, want_carry_rows, cfg_block, opts_.solospec_carry_budget,
+                    opts_.max_batch, opts_.ctx, ss_cfg, /*allow_evict=*/true,
+                    verify_carry_spec_, verify_carry_groups_, all_logits, v_ms, gerr,
+                    &sparse_logits, want_sparse_ss, &ver_used_sparse);
+                if (!vok) {
+                  fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+                } else {
+                  std::array<int32_t, kps::keel::solospec::kMaxTreeNodes> accepted_path{};
+                  int32_t keep_count = 0;
+                  int32_t n_accepted = 0;
+                  int32_t last_node = 0;
+                  bool finished = false;
+                  auto commit_fn = [&](int32_t tok_id) {
+                    finished = accept_generated_token(sid, tok_id);
+                    return finished;
+                  };
+                  if (ver_used_sparse) {
+                    walk_solospec_tree_verify_sparse(
+                        plan, sparse_logits, job.req.sampling, job.rng, commit_fn,
+                        accepted_path, keep_count, n_accepted, last_node);
+                  } else {
+                    walk_solospec_tree_verify(
+                        plan, all_logits, V,
+                        job.constraint.active() ? &job.constraint : nullptr,
+                        job.req.sampling, job.rng, tok_, commit_fn,
+                        accepted_path, keep_count, n_accepted, last_node);
+                  }
+                  (void)update_solospec_verify_carry_after_walk(
+                      plan, last_node, verify_carry_groups_,
+                      all_logits, V, finished, ss_cfg, job.carry_state, job.verify_carry,
+                      ver_used_sparse ? &sparse_logits : nullptr);
+                  const int32_t n_proposed = plan.n_nodes - 1;
+                  total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_proposed), std::memory_order_relaxed);
+                  total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_accepted), std::memory_order_relaxed);
+                  job.entropy_gate.settle(n_accepted, n_proposed);
+                  if (need_b4 && !finished) {
+                    if (used_carried) {
+                      job.b4_costs.settle_carried(plan.n_nodes, keep_count, std::max(0.001, v_ms));
+                    } else {
+                      job.b4_costs.settle_split(plan.n_nodes, keep_count, d_ms, std::max(0.001, v_ms));
+                    }
+                  }
+                  if (!engine_.compact_tree_kv(
+                          sid, plan,
+                          std::span<const int32_t>(accepted_path.data(), static_cast<size_t>(keep_count)),
+                          gerr)) {
+                    if (!finished) fail_slot_job(sid, 503, gerr);
+                  }
+                }
+                handled_step = true;
               }
-              handled_step = true;
             }
           }
         }
@@ -4464,12 +4552,116 @@ class MuseScheduler {
     bool stop_{false};
   };
 
+  class AsyncTokenEmitter {
+   public:
+    explicit AsyncTokenEmitter(MuseScheduler& sched) : sched_(sched) {}
+    ~AsyncTokenEmitter() { shutdown(); }
+
+    void enqueue_token(std::shared_ptr<MuseJob> job, int32_t tok_id) {
+      if (!job) return;
+      ensure_started();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        queue_.push_back(Item{std::move(job), tok_id, 0, false, {}});
+      }
+      cv_.notify_one();
+    }
+
+    void enqueue_finish(std::shared_ptr<MuseJob> job, const std::string& reason, int32_t final_n_gen) {
+      if (!job) return;
+      ensure_started();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        queue_.push_back(Item{std::move(job), 0, final_n_gen, true, reason});
+      }
+      cv_.notify_one();
+    }
+
+    void shutdown() {
+      std::thread t;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+        t = std::move(thread_);
+      }
+      cv_.notify_all();
+      if (t.joinable()) t.join();
+    }
+
+   private:
+    struct Item {
+      std::shared_ptr<MuseJob> job;
+      int32_t token_id = 0;
+      int32_t final_n_gen = 0;
+      bool is_finish = false;
+      std::string finish_reason;
+    };
+
+    void ensure_started() {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!started_ && !stop_) {
+        started_ = true;
+        thread_ = std::thread([this]() { run_loop(); });
+      }
+    }
+
+    void run_loop() {
+      while (true) {
+        Item it{};
+        {
+          std::unique_lock<std::mutex> lk(mu_);
+          cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+          if (queue_.empty()) {
+            if (stop_) return;
+            continue;
+          }
+          it = std::move(queue_.front());
+          queue_.pop_front();
+        }
+        auto& job = *it.job;
+        if (job.is_cancelled()) continue;
+        std::vector<std::string> events;
+        if (!it.is_finish) {
+          const std::vector<uint64_t> one_id = {static_cast<uint64_t>(it.token_id)};
+          const std::string piece = kps::keel::detokenize_ids(sched_.tok_, one_id);
+          const auto delta = job.parser.feed(piece);
+          sched_.push_sse_delta(job, delta, events);
+          if (!events.empty()) {
+            std::lock_guard<std::mutex> lk(job.mu);
+            if (!job.failed && !job.finished) {
+              for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
+              job.cv.notify_one();
+            }
+          }
+        } else {
+          sched_.build_finish_sse_events(job, job.parser.finish(), it.finish_reason, it.final_n_gen, events);
+          std::lock_guard<std::mutex> lk(job.mu);
+          if (!job.failed && !job.finished) {
+            for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
+            job.finish_reason = it.finish_reason;
+            job.finished = true;
+          }
+          job.cv.notify_all();
+        }
+      }
+    }
+
+    MuseScheduler& sched_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Item> queue_;
+    std::thread thread_;
+    bool started_ = false;
+    bool stop_ = false;
+  };
+
   std::atomic<int32_t> eff_max_active_decode_{1};
   std::atomic<double> last_slot_tps_{0.0};
   std::atomic<bool> snap_dirty_{true};
   size_t last_snap_queue_{0};
   std::chrono::steady_clock::time_point last_snap_at_{};
   BatchSamplerPool sampler_pool_;
+  AsyncTokenEmitter emitter_{*this};
 
   std::mutex q_mu_;
   std::condition_variable q_cv_;
