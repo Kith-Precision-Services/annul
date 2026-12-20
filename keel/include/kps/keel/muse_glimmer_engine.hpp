@@ -5717,7 +5717,7 @@ class MuseGlimmerEngine {
         const GpuKernelInfo* gk = fast_iu4 ? k_.mxfp4_wmma128x128_iu4 : k_.mxfp4_wmma128x128_iu8_g256;
         return emit(gk,
                     static_cast<uint32_t>((mat.rows + 127) / 128),
-                    static_cast<uint32_t>((M + 127) / 128), 1, 256, 1, 1,
+                    static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(w_q_va, err) && kp.push_ptr(w_d_va, err) &&
                              kp.push_ptr(x_q_va, err) && kp.push_ptr(x_d_va, err) &&
