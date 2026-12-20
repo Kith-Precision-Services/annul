@@ -4758,7 +4758,7 @@ class MuseGlimmerEngine {
                           });
         }
         if (M <= 32 && k_.mxfp4_wmma32_int8 != nullptr) {
-          return emit_one(k_.mxfp4_wmma32_int8, static_cast<uint32_t>((N + 63) / 64), 1, 1, 256, 1, 1,
+          return emit_one(k_.mxfp4_wmma32_int8, static_cast<uint32_t>((N + 31) / 32), 1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                    kp.push<int32_t>(mat.sc_stride, err) &&
@@ -5352,7 +5352,11 @@ class MuseGlimmerEngine {
     const bool use_wmma_attn = (arch_.head_dim == 128 && (arch_.n_heads / arch_.n_kv_heads) <= 16);
     const bool tq4 = use_tq4_kv();
     const bool is_prefill_fa2 = (!is_batched && is_linear && M > 16 && use_wmma_attn);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     const bool use_graph_meta = (!is_batched && M <= kMaxGraphTokens && !is_prefill_fa2);
+#else
+    const bool use_graph_meta = (M <= kMaxGraphTokens && !is_prefill_fa2);
+#endif
     const bool graph_eligible = opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
                                 M <= kMaxGraphTokens && use_wmma_attn && !is_prefill_fa2;
 
