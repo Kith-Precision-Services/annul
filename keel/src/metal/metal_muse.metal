@@ -4478,6 +4478,7 @@ inline void muse_gqa16_tree_attn_core(
     int                  n_splits,
     int                  full_page_toks,
     int                  bidir_block,
+    bool                 is_batched,
     threadgroup half     (&sK)[16][128],
     threadgroup half     (&sV)[16][128],
     int                  kvh,
@@ -4491,8 +4492,9 @@ inline void muse_gqa16_tree_attn_core(
   const int base_pos = (dev_base_pos != nullptr) ? dev_base_pos[0] : base_pos_scalar;
   const int q_lpos = (rope_pos != nullptr) ? rope_pos[m] : (base_pos + m);
   const int prefix_start = (swa_window > 0 && q_lpos + 1 > swa_window) ? max(0, q_lpos + 1 - swa_window) : 0;
-  const int n_prefix = max(0, base_pos - prefix_start);
-  const int total_k = n_prefix + M;
+  const int prefix_end = is_batched ? (q_lpos + 1) : base_pos;
+  const int n_prefix = max(0, prefix_end - prefix_start);
+  const int total_k = is_batched ? n_prefix : (n_prefix + M);
 
   int s_lo = 0;
   int range_len = total_k;
@@ -4691,6 +4693,7 @@ kernel void k_muse_gqa16_tree_attn_gate(
       a.out_f32, a.out_f16, a.out_bf16, nullptr, nullptr, nullptr,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, 0, 1, a.full_page_toks, a.bidir_block,
+      a.slot_k_ptrs != nullptr,
       sK, sV, kvh, m, 0, tid, lane, sg);
 }
 
@@ -4717,6 +4720,7 @@ kernel void k_muse_gqa16_tree_attn_gate_tq4(
       a.out_f32, a.out_f16, a.out_bf16, nullptr, nullptr, nullptr,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, 1, a.full_page_toks, a.bidir_block,
+      a.slot_k_ptrs != nullptr,
       sK, sV, kvh, m, 0, tid, lane, sg);
 }
 
@@ -4744,6 +4748,7 @@ kernel void k_muse_gqa16_flash_split_tree(
       nullptr, nullptr, nullptr, a.o_part, a.m_part, a.l_part,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, 0, a.n_splits, a.full_page_toks, a.bidir_block,
+      a.slot_k_ptrs != nullptr,
       sK, sV, kvh, m, split_id, tid, lane, sg);
 }
 
@@ -4771,6 +4776,7 @@ kernel void k_muse_gqa16_flash_split_tree_tq4(
       nullptr, nullptr, nullptr, a.o_part, a.m_part, a.l_part,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.n_splits, a.full_page_toks, a.bidir_block,
+      a.slot_k_ptrs != nullptr,
       sK, sV, kvh, m, split_id, tid, lane, sg);
 }
 
