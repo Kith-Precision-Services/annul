@@ -2383,6 +2383,118 @@ void run_runtime_lora_test(
   }
 }
 
+void run_linear_verify_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    MuseWeightMode mode,
+    tq_kv::VellumKvQuantMode kv_quant,
+    const char* hsaco_env,
+    const char* label) {
+  MuseGlimmerEngine eng;
+  MuseInitOptions opts{};
+  opts.max_ctx = 512;
+  opts.max_batch = 160;
+  opts.max_logit_rows = 128;
+  opts.max_slots = 2;
+  opts.elastic_kv = false;
+  opts.use_graphs = true;
+  opts.weight_mode = mode;
+  opts.kv_quant = kv_quant;
+  if (hsaco_env) opts.hsaco_path = hsaco_env;
+  std::string err;
+  assert(init_engine_with_retry(eng, opts, err));
+  assert(eng.load_from_memory(blob, arch, err));
+
+  // Seed across SWA ring wrap (sliding_window=8, swa_ring_cap=8+160=168).
+  const int32_t seed_len = 150;
+  std::vector<int32_t> seed(static_cast<size_t>(seed_len));
+  for (int32_t i = 0; i < seed_len; ++i) seed[static_cast<size_t>(i)] = (i * 17 + 3) % arch.vocab_size;
+
+  const float tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 2.5e-1f : 5e-2f;
+  const std::vector<std::pair<int32_t, int32_t>> cases = {
+      {16, 1}, {48, 37}, {96, 37}, {128, 128}};
+  for (const auto& [L, keep] : cases) {
+    eng.reset_all_slots();
+    int32_t t0 = -1, t1 = -1;
+    assert(eng.prefill_slot(0, seed, t0, nullptr, err));
+    assert(eng.prefill_slot(1, seed, t1, nullptr, err));
+
+    std::vector<int32_t> chain(static_cast<size_t>(L));
+    for (int32_t i = 0; i < L; ++i) chain[static_cast<size_t>(i)] = (i * 29 + L * 7 + 11) % arch.vocab_size;
+
+    // 1. Verify dense logits + argmax, and confirm s.pos did not advance before commit.
+    std::vector<float> lin_logits;
+    std::vector<int32_t> lin_argmax;
+    assert(eng.forward_linear_verify(0, chain, &lin_logits, &lin_argmax, err));
+    assert(eng.slot_pos(0) == seed_len);
+    assert(static_cast<int32_t>(lin_argmax.size()) == L);
+    assert(lin_logits.size() == static_cast<size_t>(L) * static_cast<size_t>(arch.vocab_size));
+
+    // 2. Verify greedy argmax-only path (no dense logit copy) matches exactly.
+    std::vector<int32_t> greedy_argmax;
+    assert(eng.forward_linear_verify(0, chain, nullptr, &greedy_argmax, err));
+    assert(greedy_argmax == lin_argmax);
+
+    // 3. Tight parity check against Standard prefill_slot(chain) on the same L!
+    //    (lm_head uses gemv_m1 for n_logit_rows=1 vs wmma for n_logit_rows=L -> ~1e-3f rounding.)
+    {
+      std::vector<float> pf_lg;
+      int32_t pf_tok = -1;
+      assert(eng.prefill_slot(1, chain, pf_tok, &pf_lg, err));
+      const float* last_row = lin_logits.data() + static_cast<size_t>(L - 1) * static_cast<size_t>(arch.vocab_size);
+      float pf_diff = 0.0f;
+      for (int32_t v = 0; v < arch.vocab_size; ++v) {
+        pf_diff = std::max(pf_diff, std::fabs(last_row[v] - pf_lg[static_cast<size_t>(v)]));
+      }
+      assert(pf_diff <= 1e-2f);
+      if (lin_argmax.back() != pf_tok) {
+        assert(std::fabs(last_row[lin_argmax.back()] - last_row[pf_tok]) <= 1e-2f);
+      }
+    }
+
+    // 4. Compare accepted prefix against token-by-token prefill_slot on slot 1.
+    eng.reset_slot(1);
+    assert(eng.prefill_slot(1, seed, t1, nullptr, err));
+    std::vector<float> ref_lg;
+    int32_t ref_tok = -1;
+    float worst_diff = 0.0f;
+    for (int32_t i = 0; i < keep; ++i) {
+      const int32_t one[1] = {chain[static_cast<size_t>(i)]};
+      assert(eng.prefill_slot(1, one, ref_tok, &ref_lg, err));
+      const float* row = lin_logits.data() + static_cast<size_t>(i) * static_cast<size_t>(arch.vocab_size);
+      for (int32_t v = 0; v < arch.vocab_size; ++v) {
+        worst_diff = std::max(worst_diff, std::fabs(row[v] - ref_lg[static_cast<size_t>(v)]));
+      }
+      if (lin_argmax[static_cast<size_t>(i)] != ref_tok) {
+        const float l_lin = row[lin_argmax[static_cast<size_t>(i)]];
+        const float l_ref = row[ref_tok];
+        const float r_lin = ref_lg[static_cast<size_t>(lin_argmax[static_cast<size_t>(i)])];
+        const float r_ref = ref_lg[static_cast<size_t>(ref_tok)];
+        assert(std::fabs(l_lin - l_ref) <= tol && std::fabs(r_ref - r_lin) <= tol);
+      }
+    }
+    assert(worst_diff <= tol);
+
+    // 5. Commit partial/full prefix (zero KV copy) and prove subsequent token-by-token decode is intact
+    //    even after rejected tail wrapped past SWA ring slot 0!
+    assert(eng.commit_linear_verify(
+        0, seed_len, L, std::span<const int32_t>(chain.data(), static_cast<size_t>(keep)), err));
+    assert(eng.slot_pos(0) == seed_len + keep);
+    const int32_t follow_tok[1] = {43};
+    int32_t ft0 = -1, ft1 = -1;
+    std::vector<float> fl0, fl1;
+    assert(eng.prefill_slot(0, follow_tok, ft0, &fl0, err));
+    assert(eng.prefill_slot(1, follow_tok, ft1, &fl1, err));
+    const float follow_diff = max_abs_diff(fl0, fl1);
+    if (ft0 != ft1) {
+      assert(std::fabs(fl0[ft0] - fl0[ft1]) <= tol && std::fabs(fl1[ft1] - fl1[ft0]) <= tol);
+    }
+    assert(follow_diff <= tol);
+  }
+  std::printf("[%s] PASS: linear verify L=16/48/96/128 (<=1e-2 vs prefill_slot) + commit 1/37/128 across SWA ring wrap (tol=%.2e)\n",
+              label, tol);
+}
+
 }  // namespace
 
 int main() {
@@ -2429,6 +2541,8 @@ int main() {
     run_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-TQ4KV");
     run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-MultiCarry-TQ4KV"); });
     run_isolated([&]() { run_branching_carry_m32_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "SoloSpec-BranchCarryM32-TQ4KV"); });
+    run_isolated([&]() { run_linear_verify_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "LinearVerify-FP16KV"); });
+    run_isolated([&]() { run_linear_verify_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "LinearVerify-TQ4KV"); });
     run_kv_pool_and_b32_test(arch, blob, hsaco_env);
     run_isolated([&]() { run_long_context_8k_test(hsaco_env); });
   }

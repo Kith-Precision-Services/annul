@@ -516,7 +516,11 @@ void assert_sparse_matches_dense(
     }
     if (check_argmax) {
       const int32_t dense_best = argmax_span(dense.data() + base, vocab_size);
-      assert(sp_best_id == dense_best);
+      if (sp_best_id != dense_best) {
+        // wmma64 (dense) vs q8_gemv_gather (shortlist) can flip near-ties within tol.
+        assert(std::fabs(sp_best_v - dense[base + dense_best]) <= tol);
+        assert(std::fabs(dense[base + sp_best_id] - dense[base + dense_best]) <= tol);
+      }
     }
   }
 }
@@ -563,8 +567,9 @@ void test_metal_engine_integration(const char* metal_dir) {
 
   auto make_opts = [&](MuseLmHeadShortlistMode mode, int32_t k, float margin, bool graphs) {
     MuseInitOptions o{};
-    o.max_ctx = 128;
-    o.max_batch = 32;
+    o.max_ctx = 256;
+    o.max_batch = 160;
+    o.max_logit_rows = 128;
     o.max_slots = 4;
     o.elastic_kv = false;
     o.use_graphs = graphs;
@@ -785,7 +790,49 @@ void test_metal_engine_integration(const char* metal_dir) {
     }
   }
 
-  std::printf("[PASS] test_metal_engine_integration (Auto, ScopedExact, TreeVerify force_ids replay, margin fallback, Sparse top-K, SoloSpec draft/verify/carry sparse)\n");
+  // Linear verify sparse: L=16 (1 chunk), L=48/64 (multi-chunk shortlist), L=96/128 (dense wmma64 fallback).
+  {
+    assert(eng_sl.max_logit_rows() == 128);
+    assert(eng_sl.lm_head_shortlist_max_sparse_rows() == 64);
+    for (int32_t L : {16, 48, 64, 96, 128}) {
+      eng_full.reset_all_slots();
+      eng_sl.reset_all_slots();
+      assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
+      assert(eng_sl.prefill_slot(0, prompt, t_sl, &l_sl, err));
+      std::vector<int32_t> lin(static_cast<size_t>(L));
+      for (int32_t i = 0; i < L; ++i) lin[static_cast<size_t>(i)] = (i * 19 + 5) % arch.vocab_size;
+
+      std::vector<float> lv_full, lv_fb;
+      std::vector<int32_t> am_full, am_sl, am_greedy;
+      assert(eng_full.forward_linear_verify(0, lin, &lv_full, &am_full, err));
+      assert(eng_sl.forward_linear_verify_sparse(0, lin, sp, &lv_fb, &am_sl, used_sp, err));
+      if (L <= 64) {
+        assert(used_sp && sp.valid() && sp.n_rows == L);
+        assert(lv_fb.empty());
+        assert_sparse_matches_dense(sp, lv_full, L, arch.vocab_size, 64, 2e-2f, true);
+      } else {
+        assert(!used_sp && lv_fb.size() == static_cast<size_t>(L) * static_cast<size_t>(arch.vocab_size));
+        for (size_t i = 0; i < lv_full.size(); ++i) assert(std::fabs(lv_fb[i] - lv_full[i]) < 2e-2f);
+      }
+      for (int32_t m = 0; m < L; ++m) {
+        if (am_sl[static_cast<size_t>(m)] != am_full[static_cast<size_t>(m)]) {
+          const size_t base = static_cast<size_t>(m) * static_cast<size_t>(arch.vocab_size);
+          assert(std::fabs(lv_full[base + am_sl[static_cast<size_t>(m)]] -
+                           lv_full[base + am_full[static_cast<size_t>(m)]]) <= 2e-2f);
+        }
+      }
+      // Argmax-only greedy path skips dense D2H cleanly.
+      assert(eng_sl.forward_linear_verify_sparse(0, lin, sp, nullptr, &am_greedy, used_sp, err));
+      assert(am_greedy == am_sl);
+      const int32_t base_pos = eng_sl.slot_pos(0);
+      const int32_t keep = std::min(L, 37);
+      assert(eng_sl.commit_linear_verify(
+          0, base_pos, L, std::span<const int32_t>(lin.data(), static_cast<size_t>(keep)), err));
+      assert(eng_sl.slot_pos(0) == base_pos + keep);
+    }
+  }
+
+  std::printf("[PASS] test_metal_engine_integration (Auto, ScopedExact, TreeVerify force_ids replay, margin fallback, Sparse top-K, SoloSpec draft/verify/carry sparse, LinearVerify 16..128)\n");
 }
 
 void test_metal_parity_and_bench(const char* metal_dir, int32_t V, int32_t D, int32_t k1, int32_t k2) {
