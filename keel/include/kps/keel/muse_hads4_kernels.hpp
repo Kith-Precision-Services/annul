@@ -878,7 +878,7 @@ __device__ __forceinline__ void muse_split_i8x16_to_hilo_u2(
   lo.y = muse_pack_nib8_amd(v.z & 0x0F0F0F0Fu, v.w & 0x0F0F0F0Fu);
 }
 
-template <int32_t M_TILE>
+template <int32_t M_TILE, int32_t STAGES = 2>
 __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
     const uint8_t* __restrict__ w_q4,
     const uint16_t* __restrict__ w_sc,
@@ -892,6 +892,7 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
     int32_t K,
     int32_t add_res) {
   static_assert(M_TILE == 16 || M_TILE == 32, "M_TILE must be 16 or 32");
+  static_assert(STAGES == 1 || STAGES == 2, "STAGES must be 1 or 2");
   using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
   using kps::keel::gpu_compat::i32_vec8_t;
 
@@ -909,14 +910,14 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
   const bool sc_aligned8 = ((sc_stride & 7) == 0) &&
       ((reinterpret_cast<uintptr_t>(w_sc) & 15u) == 0u);
 
-  // Double-buffered LDS (STAGES=2): 15,616 B (M16) / 20,480 B (M32), 1 barrier/group,
-  // cached global loads + 2-group-ahead register prefetch overlapping DRAM with WMMA.
-  __shared__ uint2 sA_hi[2][M_TILE][9];
-  __shared__ uint2 sA_lo[2][M_TILE][9];
-  __shared__ uint4 sB[2][64][5];
-  __shared__ float sAd[2][M_TILE];
-  __shared__ float sAg[2][M_TILE];
-  __shared__ float sBd[2][64];
+  // STAGES=2: 15,616 B (M16) / 20,480 B (M32), 1 barrier/group.
+  // STAGES=1:  7,808 B (M16) / 10,240 B (M32), 2 barriers/group (higher WGs/CU).
+  __shared__ uint2 sA_hi[STAGES][M_TILE][9];
+  __shared__ uint2 sA_lo[STAGES][M_TILE][9];
+  __shared__ uint4 sB[STAGES][64][5];
+  __shared__ float sAd[STAGES][M_TILE];
+  __shared__ float sAg[STAGES][M_TILE];
+  __shared__ float sBd[STAGES][64];
 
   const int32_t wr0 = tid >> 2;
   const int32_t wb = tid & 3;
@@ -996,14 +997,20 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
   };
 
   fetch_w(g_at(0));
-  stage_write(0, g_at(0));
-  __syncthreads();
-  if (n_grp > 1) fetch_w(g_at(1));
+  if constexpr (STAGES == 2) {
+    stage_write(0, g_at(0));
+    __syncthreads();
+    if (n_grp > 1) fetch_w(g_at(1));
+  }
 #pragma unroll 1
   for (int32_t gs = 0; gs < n_grp; ++gs) {
-    const int32_t cur = gs & 1;
-    const int32_t nxt = cur ^ 1;
-    if (gs + 1 < n_grp) {
+    const int32_t cur = (STAGES == 2) ? (gs & 1) : 0;
+    const int32_t nxt = (STAGES == 2) ? (cur ^ 1) : 0;
+    if constexpr (STAGES == 1) {
+      stage_write(0, g_at(gs));
+      __syncthreads();
+      if (gs + 1 < n_grp) fetch_w(g_at(gs + 1));
+    } else if (gs + 1 < n_grp) {
       stage_write(nxt, g_at(gs + 1));
       if (gs + 2 < n_grp) fetch_w(g_at(gs + 2));
     }
@@ -1145,7 +1152,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_wmma32_int8(
   muse_had128s4_regb_mma_body<32, 4, 2, 2, 1>(
       w_q4, w_sc, sc_stride, x_q8, x_qd, x_gsum, y, M, N, K, add_res);
 #else
-  muse_had128s4_amd_iu4_slice_body<32>(
+  muse_had128s4_amd_iu4_slice_body<32, 1>(
       w_q4, w_sc, sc_stride, x_q8, x_qd, x_gsum, y, M, N, K, add_res);
 #endif
 }
@@ -1720,12 +1727,14 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_wmma128x128_iu
   const int32_t n_grp = K >> 7;
   const size_t row_bytes = static_cast<size_t>(K >> 1);
 
-  // 16,384 B LDS -> up to 3-4 WGs/CU on gfx1151 (64 KiB LDS/CU).
-  __shared__ uint4 sA[64][5];
-  __shared__ uint4 sB[128][5];
-  __shared__ float sAd[64];
-  __shared__ float sAg[64];
-  __shared__ float sBd[128];
+  // STAGES=2 double-buffered LDS (32,768 B -> 2 WGs/CU on gfx1151 64 KiB LDS/CU):
+  // 1 barrier/group, 2-group-ahead register prefetch, and fused i=0,1 inner u-loop
+  // (halves sB LDS reads from 2x to 1x per group; keeps ScratchSize=0 with 134 VGPRs).
+  __shared__ uint4 sA[2][64][5];
+  __shared__ uint4 sB[2][128][5];
+  __shared__ float sAd[2][64];
+  __shared__ float sAg[2][64];
+  __shared__ float sBd[2][128];
 
   const int32_t ar = tid >> 2;  // 0..63
   const int32_t ac = tid & 3;   // 0..3
@@ -1756,55 +1765,79 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_wmma128x128_iu
     vb1 = w_ptr1 ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(w_ptr1 + g_off)) : make_uint4(0u, 0u, 0u, 0u);
     vsc = (tid < 64) ? (xd_ptr ? xd_ptr[g] : 0.f) : (wd_ptr ? dev_f16_to_f32(wd_ptr[g]) : 0.f);
   };
-  if (n_grp > 0) fetch_grp(0);
+  auto store_grp = [&](int32_t st, int32_t g_s) __attribute__((always_inline)) {
+    sA[st][ar][ac] = va0;
+    sB[st][ar][ac] = vb0;
+    sB[st][64 + ar][ac] = vb1;
+    if (tid < 64) {
+      sAd[st][tid] = vsc;
+      sAg[st][tid] = xg_ptr ? xg_ptr[g_s] : 0.f;
+    } else if (tid >= 128) {
+      sBd[st][tid - 128] = vsc;
+    }
+  };
+  if (n_grp > 0) {
+    fetch_grp(0);
+    store_grp(0, 0);
+  }
+  __syncthreads();
+  if (n_grp > 1) fetch_grp(1);
 
 #pragma unroll 1
   for (int32_t g = 0; g < n_grp; ++g) {
-    sA[ar][ac] = va0;
-    sB[ar][ac] = vb0;
-    sB[64 + ar][ac] = vb1;
-    if (tid < 64) {
-      sAd[tid] = vsc;
-      sAg[tid] = xg_ptr ? xg_ptr[g] : 0.f;
-    } else if (tid >= 128) {
-      sBd[tid - 128] = vsc;
+    const int32_t cur = g & 1;
+    const int32_t nxt = cur ^ 1;
+    if (g + 1 < n_grp) {
+      store_grp(nxt, g + 1);
+      if (g + 2 < n_grp) fetch_grp(g + 2);
     }
-    __syncthreads();
-    if (g + 1 < n_grp) fetch_grp(g + 1);
     __builtin_amdgcn_sched_barrier(0);
 
-    const float bd0 = sBd[wn + l16];
-    const float bd1 = sBd[wn + 16 + l16];
-#pragma unroll
-    for (int32_t i = 0; i < 2; ++i) {
-      i32_vec8_t ia0 = {0, 0, 0, 0, 0, 0, 0, 0};
-      i32_vec8_t ia1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const float bd0 = sBd[cur][wn + l16];
+    const float bd1 = sBd[cur][wn + 16 + l16];
+    i32_vec8_t ia00 = {0, 0, 0, 0, 0, 0, 0, 0};
+    i32_vec8_t ia01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    i32_vec8_t ia10 = {0, 0, 0, 0, 0, 0, 0, 0};
+    i32_vec8_t ia11 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int32_t ra0 = wm + l16;
+    const int32_t ra1 = wm + 16 + l16;
+    const int32_t rb0 = wn + l16;
+    const int32_t rb1 = wn + 16 + l16;
 #pragma unroll 1
-      for (int32_t u = 0; u < 4; ++u) {
-        const uint4 ua = sA[wm + i * 16 + l16][u];
-        const uint4 ub0 = sB[wn + l16][u];
-        const uint4 ub1 = sB[wn + 16 + l16][u];
-        __builtin_amdgcn_sched_barrier(0);
-        const i32_vec2_t a_lo = {static_cast<int32_t>(ua.x), static_cast<int32_t>(ua.y)};
-        const i32_vec2_t b0_lo = {static_cast<int32_t>(ub0.x), static_cast<int32_t>(ub0.y)};
-        const i32_vec2_t b1_lo = {static_cast<int32_t>(ub1.x), static_cast<int32_t>(ub1.y)};
-        ia0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_lo, b0_lo, ia0);
-        ia1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_lo, b1_lo, ia1);
-        const i32_vec2_t a_hi = {static_cast<int32_t>(ua.z), static_cast<int32_t>(ua.w)};
-        const i32_vec2_t b0_hi = {static_cast<int32_t>(ub0.z), static_cast<int32_t>(ub0.w)};
-        const i32_vec2_t b1_hi = {static_cast<int32_t>(ub1.z), static_cast<int32_t>(ub1.w)};
-        ia0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_hi, b0_hi, ia0);
-        ia1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a_hi, b1_hi, ia1);
-        __builtin_amdgcn_sched_barrier(0);
-      }
+    for (int32_t u = 0; u < 4; ++u) {
+      const uint4 ua0 = sA[cur][ra0][u];
+      const uint4 ua1 = sA[cur][ra1][u];
+      const uint4 ub0 = sB[cur][rb0][u];
+      const uint4 ub1 = sB[cur][rb1][u];
+      __builtin_amdgcn_sched_barrier(0);
+      const i32_vec2_t a0_lo = {static_cast<int32_t>(ua0.x), static_cast<int32_t>(ua0.y)};
+      const i32_vec2_t a1_lo = {static_cast<int32_t>(ua1.x), static_cast<int32_t>(ua1.y)};
+      const i32_vec2_t b0_lo = {static_cast<int32_t>(ub0.x), static_cast<int32_t>(ub0.y)};
+      const i32_vec2_t b1_lo = {static_cast<int32_t>(ub1.x), static_cast<int32_t>(ub1.y)};
+      ia00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a0_lo, b0_lo, ia00);
+      ia01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a0_lo, b1_lo, ia01);
+      ia10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a1_lo, b0_lo, ia10);
+      ia11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a1_lo, b1_lo, ia11);
+      const i32_vec2_t a0_hi = {static_cast<int32_t>(ua0.z), static_cast<int32_t>(ua0.w)};
+      const i32_vec2_t a1_hi = {static_cast<int32_t>(ua1.z), static_cast<int32_t>(ua1.w)};
+      const i32_vec2_t b0_hi = {static_cast<int32_t>(ub0.z), static_cast<int32_t>(ub0.w)};
+      const i32_vec2_t b1_hi = {static_cast<int32_t>(ub1.z), static_cast<int32_t>(ub1.w)};
+      ia00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a0_hi, b0_hi, ia00);
+      ia01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a0_hi, b1_hi, ia01);
+      ia10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a1_hi, b0_hi, ia10);
+      ia11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(a1_hi, b1_hi, ia11);
+      __builtin_amdgcn_sched_barrier(0);
+    }
 #pragma unroll
-      for (int32_t k = 0; k < 8; ++k) {
-        const int32_t mr = wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
-        const float ad = sAd[mr];
-        const float ag = sAg[mr];
-        acc[i][0][k] = fmaf(ad * bd0, static_cast<float>(ia0[k]) + ag, acc[i][0][k]);
-        acc[i][1][k] = fmaf(ad * bd1, static_cast<float>(ia1[k]) + ag, acc[i][1][k]);
-      }
+    for (int32_t k = 0; k < 8; ++k) {
+      const int32_t mr0 = wm + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+      const int32_t mr1 = mr0 + 16;
+      const float ad0 = sAd[cur][mr0], ag0 = sAg[cur][mr0];
+      const float ad1 = sAd[cur][mr1], ag1 = sAg[cur][mr1];
+      acc[0][0][k] = fmaf(ad0 * bd0, static_cast<float>(ia00[k]) + ag0, acc[0][0][k]);
+      acc[0][1][k] = fmaf(ad0 * bd1, static_cast<float>(ia01[k]) + ag0, acc[0][1][k]);
+      acc[1][0][k] = fmaf(ad1 * bd0, static_cast<float>(ia10[k]) + ag1, acc[1][0][k]);
+      acc[1][1][k] = fmaf(ad1 * bd1, static_cast<float>(ia11[k]) + ag1, acc[1][1][k]);
     }
     if (g + 1 < n_grp) __syncthreads();
   }
