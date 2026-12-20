@@ -2495,6 +2495,59 @@ void run_linear_verify_test(
               label, tol);
 }
 
+void run_mlp_sparse_b1_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  const std::vector<int32_t> prompt = {5, 19, 42, 7, 101, 3, 88, 14};
+  const int32_t dec_tok = 23;
+  auto run_one = [&](float keep, bool use_graphs, std::vector<float>& out_lg, bool& out_active) {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.max_ctx = 64;
+    opts.max_batch = 32;
+    opts.max_slots = 2;
+    opts.elastic_kv = false;
+    opts.use_graphs = use_graphs;
+    opts.weight_mode = MuseWeightMode::Mxfp4;
+    opts.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+    opts.mlp_sparse_keep = keep;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    std::string err;
+    assert(init_engine_with_retry(eng, opts, err));
+    assert(eng.load_from_memory(blob, arch, err));
+    out_active = eng.has_mlp_sparse();
+    int32_t dummy = -1;
+    assert(eng.prefill_slot(0, prompt, dummy, nullptr, err));
+    assert(eng.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), dummy, &out_lg, err));
+  };
+
+  std::vector<float> dense_lg, full_sp_off, full_sp_on, sp70_off, sp70_on, sp60_on;
+  bool a_dense = false, a_f0 = false, a_f1 = false, a_70a = false, a_70b = false, a_60 = false;
+  run_isolated([&]() { run_one(1.0f, true, dense_lg, a_dense); });
+  run_isolated([&]() { run_one(0.99999f, false, full_sp_off, a_f0); });
+  run_isolated([&]() { run_one(0.99999f, true, full_sp_on, a_f1); });
+  run_isolated([&]() { run_one(0.70f, false, sp70_off, a_70a); });
+  run_isolated([&]() { run_one(0.70f, true, sp70_on, a_70b); });
+  run_isolated([&]() { run_one(0.60f, true, sp60_on, a_60); });
+  assert(!a_dense && a_f0 && a_f1 && a_70a && a_70b && a_60);
+  const float md_full = max_abs_diff(full_sp_on, dense_lg);
+  const float cos_full = cosine_similarity(full_sp_on, dense_lg);
+  const float g_full = max_abs_diff(full_sp_on, full_sp_off);
+  const float g_70 = max_abs_diff(sp70_on, sp70_off);
+  const float cos_70 = cosine_similarity(sp70_on, dense_lg);
+  const float cos_60 = cosine_similarity(sp60_on, dense_lg);
+  std::printf("[mlp-sparse-b1] full(md=%.2e cos=%.6f g=%.2e) k70(cos=%.4f g=%.2e) k60(cos=%.4f)\n",
+              md_full, cos_full, g_full, cos_70, g_70, cos_60);
+  assert(g_full == 0.0f && g_70 == 0.0f);
+  assert(cos_full > 0.995f);
+  assert(cos_70 > 0.90f && cos_60 > 0.85f);
+#else
+  (void)arch; (void)blob; (void)hsaco_env;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2534,6 +2587,7 @@ int main() {
     run_solospec_test(arch, blob, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-FP16KV");
     run_isolated([&]() { run_multi_depth_carry_decode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "SoloSpec-MultiCarry-FP16KV"); });
     run_keep_bf16_o_proj_and_pack_test(arch, blob, hsaco_env);
+    run_mlp_sparse_b1_test(arch, blob, hsaco_env);
   }
   if (run_tq4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env, "MXFP4-TQ4KV"); });

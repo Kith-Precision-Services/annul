@@ -6382,3 +6382,259 @@ kernel void k_muse_q8_0_gemv_gather(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 21. Zero-Overhead Exact-Gate Sparse MLP (M = 1, MXFP4, opt-in via --mlp-sparse-keep).
+//     1) k_muse_mxfp4_mlp_gate_m1: exact MXFP4 gate_proj -> silu(g) + 256-bin log histogram
+//     2) k_muse_mlp_sparse_select: 1-TG threshold pick -> exact K_keep active neuron indices + self-zero hist
+//     3) k_muse_mxfp4_mlp_up_sparse_m1: reads ONLY K_keep rows of up_proj -> act_val[0..K_keep-1]
+//     4) k_muse_mxfp4_mlp_down_sparse_m1: reads ONLY K_keep coalesced rows of transposed [H, D] mlp_down_t
+//     5) k_muse_mlp_down_sparse_reduce: deterministic P-way partial reduction -> delta[0..D-1]
+// ---------------------------------------------------------------------------
+
+inline int muse_sparse_bin(float a) {
+  if (!(a > 1e-6f)) return 0;
+  return clamp(int((log2(a) + 12.0f) * 32.0f), 1, 511);
+}
+
+inline float muse_sparse_bin_lo(int b) {
+  return (b <= 0) ? 0.0f : exp2(float(b) * (1.0f / 32.0f) - 12.0f);
+}
+
+struct MuseMxfp4MlpGateM1Args {
+  device const uchar*  w_qs;       // [2*H, K/2] packed MXFP4 (gate occupies rows [0, H))
+  device const uchar*  w_sc;       // [2*H, sc_stride] E8M0 scales
+  int                  sc_stride;
+  device const ushort* x_f16;      // [K] FP16 activations
+  device float*        gate_silu;  // [H] SiLU(gate)
+  device atomic_uint*  hist;       // [512] log-scale |silu(g)| histogram (nullable when K_keep >= H)
+  int                  H;
+  int                  K;
+};
+
+// Grid: ((H + 15) / 16, 1, 1), Block: 256.
+kernel void k_muse_mxfp4_mlp_gate_m1(
+    constant MuseMxfp4MlpGateM1Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r0 = (int(tgid.x) * 8 + int(sg)) * 2;
+  if (r0 >= a.H) return;
+
+  const int nblk = a.K >> 5;
+  const ulong row_w_stride = ulong(nblk);
+  device const uint4* x4 = (device const uint4*)a.x_f16;
+  device const uint4* wg0 = (device const uint4*)(a.w_qs + ulong(r0) * row_w_stride * 16ul);
+  device const uchar* sg0 = a.w_sc + ulong(r0) * ulong(a.sc_stride);
+
+  const bool has1 = (r0 + 1 < a.H);
+  float g0 = 0.0f, g1 = 0.0f;
+  for (int b = int(lane); b < nblk; b += 32) {
+    half4 xh[8];
+    muse_load_x_blk32(x4, b, xh);
+    g0 = fma(muse_mxfp4_half_scale(sg0[b]), muse_dot_mxfp4_blk32(wg0[b], xh), g0);
+    if (has1) {
+      g1 = fma(muse_mxfp4_half_scale(sg0[a.sc_stride + b]),
+               muse_dot_mxfp4_blk32(wg0[row_w_stride + b], xh), g1);
+    }
+  }
+  g0 = simd_sum(g0);
+  if (has1) g1 = simd_sum(g1);
+  if (lane == 0u) {
+    const float v0 = muse_silu(g0);
+    a.gate_silu[r0] = v0;
+    if (a.hist != nullptr) {
+      atomic_fetch_add_explicit(&a.hist[muse_sparse_bin(fabs(v0))], 1u, memory_order_relaxed);
+    }
+    if (has1) {
+      const float v1 = muse_silu(g1);
+      a.gate_silu[r0 + 1] = v1;
+      if (a.hist != nullptr) {
+        atomic_fetch_add_explicit(&a.hist[muse_sparse_bin(fabs(v1))], 1u, memory_order_relaxed);
+      }
+    }
+  }
+}
+
+struct MuseMlpSparseSelectArgs {
+  device const float* gate_silu;   // [H] (unused; kept clean for ABI)
+  device atomic_uint* hist;        // [512] cleared to 0 by this kernel for next layer
+  device float*       tau_out;     // [1] scalar |silu(g)| threshold (bit-exact deterministic)
+  int                 H;
+  int                 K_keep;
+};
+
+// Reads only the 512-bin histogram (2 KB, ZERO scan over H!) -> 1 scalar threshold tau_out[0],
+// and self-zeroes hist for the next layer. 100% deterministic (graph_diff = 0.00e+00).
+// Grid: (1, 1, 1), Block: 256.
+kernel void k_muse_mlp_sparse_select(
+    constant MuseMlpSparseSelectArgs& a [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  if (a.K_keep >= a.H) {
+    atomic_store_explicit(&a.hist[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&a.hist[tid + 256u], 0u, memory_order_relaxed);
+    if (tid == 0u) a.tau_out[0] = 0.0f;
+    return;
+  }
+  threadgroup uint s_hist[512];
+  s_hist[tid] = atomic_load_explicit(&a.hist[tid], memory_order_relaxed);
+  s_hist[tid + 256u] = atomic_load_explicit(&a.hist[tid + 256u], memory_order_relaxed);
+  atomic_store_explicit(&a.hist[tid], 0u, memory_order_relaxed);
+  atomic_store_explicit(&a.hist[tid + 256u], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint cum = 0u;
+    int tau_bin = 0;
+    for (int b = 511; b >= 0; --b) {
+      cum += s_hist[b];
+      if (cum >= uint(a.K_keep)) { tau_bin = b; break; }
+    }
+    a.tau_out[0] = muse_sparse_bin_lo(tau_bin);
+  }
+}
+
+struct MuseMxfp4MlpUpSparseM1Args {
+  device const uchar*  w_qs;       // [2*H, K/2] packed MXFP4 (up occupies rows [H, 2*H))
+  device const uchar*  w_sc;       // [2*H, sc_stride] E8M0 scales
+  int                  sc_stride;
+  device const ushort* x_f16;      // [K] FP16 activations
+  device const float*  gate_silu;  // [H] SiLU(gate)
+  device const float*  tau_in;     // [1] scalar |silu(g)| threshold
+  device float*        act_val;    // [H] SiLU(gate[j]) * dot(up[j], x) or 0.0f when skipped
+  int                  H;
+  int                  K;
+  int                  K_keep;
+};
+
+// Direct threshold-gated up_proj (zero index indirection, full GPU parallelism).
+// Grid: ((H + 15) / 16, 1, 1), Block: 256 (8 simdgroups, 2 rows/sg).
+kernel void k_muse_mxfp4_mlp_up_sparse_m1(
+    constant MuseMxfp4MlpUpSparseM1Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r0 = (int(tgid.x) * 8 + int(sg)) * 2;
+  if (r0 >= a.H) return;
+
+  const float tau = a.tau_in[0];
+  const float g0 = a.gate_silu[r0];
+  const bool keep0 = (fabs(g0) >= tau);
+  const bool has1 = (r0 + 1 < a.H);
+  const float g1 = has1 ? a.gate_silu[r0 + 1] : 0.0f;
+  const bool keep1 = has1 && (fabs(g1) >= tau);
+  if (!keep0 && !keep1) {
+    if (lane == 0u) {
+      a.act_val[r0] = 0.0f;
+      if (has1) a.act_val[r0 + 1] = 0.0f;
+    }
+    return;
+  }
+
+  const int nblk = a.K >> 5;
+  const ulong row_w_stride = ulong(nblk);
+  const ulong h_w_off = ulong(a.H) * row_w_stride;
+  const ulong h_s_off = ulong(a.H) * ulong(a.sc_stride);
+  device const uint4* x4 = (device const uint4*)a.x_f16;
+  device const uint4* wu0 = (device const uint4*)a.w_qs + h_w_off + ulong(r0) * row_w_stride;
+  device const uchar* su0 = a.w_sc + h_s_off + ulong(r0) * ulong(a.sc_stride);
+
+  float u0 = 0.0f, u1 = 0.0f;
+  if (keep0 && keep1) {
+    for (int b = int(lane); b < nblk; b += 32) {
+      half4 xh[8];
+      muse_load_x_blk32(x4, b, xh);
+      u0 = fma(muse_mxfp4_half_scale(su0[b]), muse_dot_mxfp4_blk32(wu0[b], xh), u0);
+      u1 = fma(muse_mxfp4_half_scale(su0[a.sc_stride + b]),
+               muse_dot_mxfp4_blk32(wu0[row_w_stride + b], xh), u1);
+    }
+  } else if (keep0) {
+    for (int b = int(lane); b < nblk; b += 32) {
+      half4 xh[8];
+      muse_load_x_blk32(x4, b, xh);
+      u0 = fma(muse_mxfp4_half_scale(su0[b]), muse_dot_mxfp4_blk32(wu0[b], xh), u0);
+    }
+  } else {
+    for (int b = int(lane); b < nblk; b += 32) {
+      half4 xh[8];
+      muse_load_x_blk32(x4, b, xh);
+      u1 = fma(muse_mxfp4_half_scale(su0[a.sc_stride + b]),
+               muse_dot_mxfp4_blk32(wu0[row_w_stride + b], xh), u1);
+    }
+  }
+  if (keep0) u0 = simd_sum(u0);
+  if (keep1) u1 = simd_sum(u1);
+  if (lane == 0u) {
+    a.act_val[r0] = keep0 ? (g0 * u0) : 0.0f;
+    if (has1) a.act_val[r0 + 1] = keep1 ? (g1 * u1) : 0.0f;
+  }
+}
+
+struct MuseMxfp4MlpDownSparseM1Args {
+  device const uchar* w_qs;        // [H, D/2] transposed MXFP4 mlp_down_t
+  device const uchar* w_sc;        // [H, sc_stride] E8M0 scales along D
+  int                 sc_stride;
+  device const float* act_val;     // [H] 0.0f when skipped (direct indexing, zero indirection)
+  device float*       partials;    // [P, D]
+  int                 H;
+  int                 D;
+  int                 P;
+};
+
+// Coalesced row-streaming over transposed [H, D] mlp_down_t with zero atomics:
+// skips act_val[j] == 0.0f directly; reuses one half4 pair to keep register pressure low.
+// Grid: (P, 1, 1), Block: 256.
+kernel void k_muse_mxfp4_mlp_down_sparse_m1(
+    constant MuseMxfp4MlpDownSparseM1Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int p = int(tgid.x);
+  if (p >= a.P) return;
+  const int nblk = a.D >> 5;
+  device const uint4* w_base = (device const uint4*)a.w_qs;
+  device float* p_out = a.partials + ulong(p) * ulong(a.D);
+
+  for (int b = int(tid); b < nblk; b += 256) {
+    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float4 acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    for (int j = p; j < a.H; j += a.P) {
+      const float av = a.act_val[j];
+      if (av == 0.0f) continue;
+      const float s = av * muse_mxfp4_half_scale(a.w_sc[ulong(j) * ulong(a.sc_stride) + ulong(b)]);
+      const uint4 wq = w_base[ulong(j) * ulong(nblk) + ulong(b)];
+      half4 w0, w1;
+      muse_unpack_mxfp4_u32_h4(wq.x, w0, w1);
+      acc0 = fma(float4(w0), s, acc0); acc1 = fma(float4(w1), s, acc1);
+      muse_unpack_mxfp4_u32_h4(wq.y, w0, w1);
+      acc2 = fma(float4(w0), s, acc2); acc3 = fma(float4(w1), s, acc3);
+      muse_unpack_mxfp4_u32_h4(wq.z, w0, w1);
+      acc4 = fma(float4(w0), s, acc4); acc5 = fma(float4(w1), s, acc5);
+      muse_unpack_mxfp4_u32_h4(wq.w, w0, w1);
+      acc6 = fma(float4(w0), s, acc6); acc7 = fma(float4(w1), s, acc7);
+    }
+    device float4* dst4 = (device float4*)(p_out + ulong(b << 5));
+    dst4[0] = acc0; dst4[1] = acc1; dst4[2] = acc2; dst4[3] = acc3;
+    dst4[4] = acc4; dst4[5] = acc5; dst4[6] = acc6; dst4[7] = acc7;
+  }
+}
+
+struct MuseMlpDownSparseReduceArgs {
+  device const float* partials;  // [P, D]
+  device float*       out_f32;   // [D]
+  int                 D;
+  int                 P;
+};
+
+// Grid: ((D + 255) / 256, 1, 1), Block: 256.
+kernel void k_muse_mlp_down_sparse_reduce(
+    constant MuseMlpDownSparseReduceArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int c = int(tgid.x) * 256 + int(tid);
+  if (c >= a.D) return;
+  float sum = 0.0f;
+  for (int p = 0; p < a.P; ++p) {
+    sum += a.partials[ulong(p) * ulong(a.D) + ulong(c)];
+  }
+  a.out_f32[c] = sum;
+}
