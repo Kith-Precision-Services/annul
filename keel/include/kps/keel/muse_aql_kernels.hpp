@@ -9965,6 +9965,262 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_copy(
   dst[i] = src[static_cast<size_t>(src_off_elems) + static_cast<size_t>(i)];
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in M==1 Exact-Gate Sparse MLP (--mlp-sparse-keep < 1.0, graph-capturable).
+// Works identically on AMD gfx1151 (AQL/HIP) and NVIDIA sm_86/sm_120 (CUDA):
+//   1) k_muse_mxfp4_mlp_gate_m1_q8: exact MXFP4 gate_proj -> silu(g) + 512-bin log hist
+//   2) k_muse_mlp_sparse_select: 2 KB hist scan -> deterministic scalar tau + self-zero hist
+//   3) k_muse_mxfp4_mlp_up_sparse_m1_q8: direct threshold-gated up_proj (0 indirection)
+//   4) k_muse_mxfp4_mlp_down_sparse_m1: P=246 coalesced row-streaming over [H, D] mlp_down_t
+//   5) k_muse_mlp_down_sparse_reduce: deterministic P-way reduction -> delta[0..D-1]
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ int32_t muse_sparse_bin(float a) noexcept {
+  if (!(a > 1e-6f)) return 0;
+  const int32_t b = static_cast<int32_t>((log2f(a) + 12.0f) * 32.0f);
+  return (b < 1) ? 1 : ((b > 511) ? 511 : b);
+}
+
+__device__ __forceinline__ float muse_sparse_bin_lo(int32_t b) noexcept {
+  return (b <= 0) ? 0.0f : exp2f(static_cast<float>(b) * (1.0f / 32.0f) - 12.0f);
+}
+
+__device__ __forceinline__ float muse_mxfp4_row_dot_q8(
+    const uint4* __restrict__ wrow,
+    const uint8_t* __restrict__ srow,
+    const uint4* __restrict__ x4,
+    const float* __restrict__ x_qd,
+    int32_t nblk,
+    int32_t row,
+    int32_t lane) noexcept {
+  float acc = 0.0f;
+  auto step_blk = [&](int32_t bi) __attribute__((always_inline)) {
+    const uint4 wq = muse_ld_cs_v4_u32(&wrow[bi]);
+    const float hs = dev_mxfp4_half_scale(muse_ld_cs_u8(&srow[bi])) * x_qd[bi];
+    const uint4 xa = x4[bi * 2 + 0];
+    const uint4 xb = x4[bi * 2 + 1];
+    acc = fmaf(hs, static_cast<float>(muse_dot_mxfp4x32_q8(wq, xa, xb)), acc);
+  };
+#if !defined(__CUDACC__)
+  if ((nblk & 31) == 0 && nblk >= 128) {
+    const int32_t b_start = (row & 3) << 5;
+    int32_t b = b_start + lane;
+#pragma unroll 1
+    for (; b + 32 < nblk; b += 64) { step_blk(b); step_blk(b + 32); }
+    if (b < nblk) step_blk(b);
+    b = lane;
+#pragma unroll 1
+    for (; b + 32 < b_start; b += 64) { step_blk(b); step_blk(b + 32); }
+    if (b < b_start) step_blk(b);
+  } else
+#endif
+  {
+    (void)row;
+    int32_t b = lane;
+#pragma unroll 1
+    for (; b + 32 < nblk; b += 64) { step_blk(b); step_blk(b + 32); }
+    for (; b < nblk; b += 32) { step_blk(b); }
+  }
+  return muse_wave_sum(acc);
+}
+
+// Grid: ((H + 3) / 4, 1, 1), Block: 128.
+extern "C" __global__ void __launch_bounds__(128) k_muse_mxfp4_mlp_gate_m1_q8(
+    const uint8_t* __restrict__ w_qs,
+    const uint8_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_qs,
+    const float* __restrict__ x_qd,
+    float* __restrict__ gate_silu,
+    uint32_t* __restrict__ hist,
+    int32_t H,
+    int32_t K) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  if (row >= H) return;
+
+  const int32_t nblk = K >> 5;
+  const uint4* wrow = reinterpret_cast<const uint4*>(w_qs + static_cast<size_t>(row) * nblk * 16u);
+  const uint8_t* srow = w_sc + static_cast<size_t>(row) * sc_stride;
+  const float acc = muse_mxfp4_row_dot_q8(
+      wrow, srow, reinterpret_cast<const uint4*>(x_qs), x_qd, nblk, row, lane);
+  if (lane == 0) {
+    const float v = muse_silu(acc);
+    gate_silu[row] = v;
+    if (hist != nullptr) atomicAdd(&hist[muse_sparse_bin(fabsf(v))], 1u);
+  }
+}
+
+// Grid: (1, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_mlp_sparse_select(
+    const float* __restrict__ gate_silu,
+    uint32_t* __restrict__ hist,
+    float* __restrict__ tau_out,
+    int32_t H,
+    int32_t K_keep) {
+  (void)gate_silu;
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  if (K_keep >= H) {
+    hist[tid] = 0u;
+    hist[tid + 256u] = 0u;
+    if (tid == 0u) tau_out[0] = 0.0f;
+    return;
+  }
+  __shared__ uint32_t s_hist[512];
+  s_hist[tid] = hist[tid];
+  s_hist[tid + 256u] = hist[tid + 256u];
+  hist[tid] = 0u;
+  hist[tid + 256u] = 0u;
+  __syncthreads();
+  if (tid == 0u) {
+    uint32_t cum = 0u;
+    int32_t tau_bin = 0;
+    const uint32_t target = static_cast<uint32_t>(K_keep);
+    for (int32_t b = 511; b >= 0; --b) {
+      cum += s_hist[b];
+      if (cum >= target) { tau_bin = b; break; }
+    }
+    tau_out[0] = muse_sparse_bin_lo(tau_bin);
+  }
+}
+
+// Grid: ((H + 3) / 4, 1, 1), Block: 128.
+extern "C" __global__ void __launch_bounds__(128) k_muse_mxfp4_mlp_up_sparse_m1_q8(
+    const uint8_t* __restrict__ w_qs,
+    const uint8_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_qs,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ gate_silu,
+    const float* __restrict__ tau_in,
+    float* __restrict__ act_val,
+    int32_t H,
+    int32_t K,
+    int32_t K_keep) {
+  (void)K_keep;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  if (row >= H) return;
+
+  const float g = gate_silu[row];
+  if (fabsf(g) < tau_in[0]) {
+    if (lane == 0) act_val[row] = 0.0f;
+    return;
+  }
+  const int32_t nblk = K >> 5;
+  const int32_t urow = row + H;
+  const uint4* wrow = reinterpret_cast<const uint4*>(w_qs + static_cast<size_t>(urow) * nblk * 16u);
+  const uint8_t* srow = w_sc + static_cast<size_t>(urow) * sc_stride;
+  const float acc = muse_mxfp4_row_dot_q8(
+      wrow, srow, reinterpret_cast<const uint4*>(x_qs), x_qd, nblk, row, lane);
+  if (lane == 0) act_val[row] = g * acc;
+}
+
+__device__ __forceinline__ void muse_mxfp4_i8x8_fma(
+    uint32_t w, float s, float4& a0, float4& a1) noexcept {
+  uint32_t u0 = 0u, u1 = 0u;
+  muse_unpack_mxfp4x8_i8x2(w, u0, u1);
+  a0.x = fmaf(static_cast<float>(static_cast<int8_t>(u0 & 0xFFu)), s, a0.x);
+  a0.y = fmaf(static_cast<float>(static_cast<int8_t>((u0 >> 8u) & 0xFFu)), s, a0.y);
+  a0.z = fmaf(static_cast<float>(static_cast<int8_t>((u0 >> 16u) & 0xFFu)), s, a0.z);
+  a0.w = fmaf(static_cast<float>(static_cast<int8_t>((u0 >> 24u) & 0xFFu)), s, a0.w);
+  a1.x = fmaf(static_cast<float>(static_cast<int8_t>(u1 & 0xFFu)), s, a1.x);
+  a1.y = fmaf(static_cast<float>(static_cast<int8_t>((u1 >> 8u) & 0xFFu)), s, a1.y);
+  a1.z = fmaf(static_cast<float>(static_cast<int8_t>((u1 >> 16u) & 0xFFu)), s, a1.z);
+  a1.w = fmaf(static_cast<float>(static_cast<int8_t>((u1 >> 24u) & 0xFFu)), s, a1.w);
+}
+
+// Exact IEEE-754 branchless E2M1 decode via subnormal exponent 2^-126 (scaled by 2^127
+// with dev_mxfp4_half_scale = 0.5 * 2^(e-127) -> exact product, zero LUT/shared/bank conflicts).
+// Falls back to exact int8 unpack whenever |s_raw| >= 1.0f so FP32 can never overflow.
+__device__ __forceinline__ float muse_e2m1_sub_f32(uint32_t w, uint32_t sh) noexcept {
+  const uint32_t n = (w >> sh) & 15u;
+#if defined(__CUDACC__)
+  return __uint_as_float(((n & 8u) << 28u) | ((n & 7u) << 22u));
+#else
+  return __builtin_bit_cast(float, ((n & 8u) << 28u) | ((n & 7u) << 22u));
+#endif
+}
+
+__device__ __forceinline__ void muse_mxfp4_e2m1_bits_fma(
+    uint32_t w, float s127, float4& a0, float4& a1) noexcept {
+  a0.x = fmaf(muse_e2m1_sub_f32(w,  0u), s127, a0.x);
+  a0.y = fmaf(muse_e2m1_sub_f32(w,  4u), s127, a0.y);
+  a0.z = fmaf(muse_e2m1_sub_f32(w,  8u), s127, a0.z);
+  a0.w = fmaf(muse_e2m1_sub_f32(w, 12u), s127, a0.w);
+  a1.x = fmaf(muse_e2m1_sub_f32(w, 16u), s127, a1.x);
+  a1.y = fmaf(muse_e2m1_sub_f32(w, 20u), s127, a1.y);
+  a1.z = fmaf(muse_e2m1_sub_f32(w, 24u), s127, a1.z);
+  a1.w = fmaf(muse_e2m1_sub_f32(w, 28u), s127, a1.w);
+}
+
+// Grid: (P, 1, 1), Block: 256. P=246 saturates 82 SMs (3x) and 40 CUs (~6x).
+extern "C" __global__ void __launch_bounds__(256) k_muse_mxfp4_mlp_down_sparse_m1(
+    const uint8_t* __restrict__ w_qs,
+    const uint8_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const float* __restrict__ act_val,
+    float* __restrict__ partials,
+    int32_t H,
+    int32_t D,
+    int32_t P) {
+  const int32_t p = static_cast<int32_t>(blockIdx.x);
+  if (p >= P) return;
+  const int32_t nblk = D >> 5;
+  const uint4* w_base = reinterpret_cast<const uint4*>(w_qs);
+  float* p_out = partials + static_cast<size_t>(p) * D;
+  constexpr float kScale127 = 1.70141183460469231732e+38f;  // 2^127 exact (pairs w/ 0.5 * 2^-126)
+
+  for (int32_t b = static_cast<int32_t>(threadIdx.x); b < nblk; b += 256) {
+    float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    float4 acc4 = acc0, acc5 = acc0, acc6 = acc0, acc7 = acc0;
+#pragma unroll 1
+    for (int32_t j = p; j < H; j += P) {
+      const float av = act_val[j];
+      if (av == 0.0f) continue;
+      const float s = av * dev_mxfp4_half_scale(muse_ld_cs_u8(&w_sc[static_cast<size_t>(j) * sc_stride + b]));
+      const uint4 wq = muse_ld_cs_v4_u32(&w_base[static_cast<size_t>(j) * nblk + b]);
+#if defined(__CUDACC__)
+      if (fabsf(s) < 1.0f) {
+        const float s127 = s * kScale127;
+        muse_mxfp4_e2m1_bits_fma(wq.x, s127, acc0, acc1);
+        muse_mxfp4_e2m1_bits_fma(wq.y, s127, acc2, acc3);
+        muse_mxfp4_e2m1_bits_fma(wq.z, s127, acc4, acc5);
+        muse_mxfp4_e2m1_bits_fma(wq.w, s127, acc6, acc7);
+      } else
+#endif
+      {
+        muse_mxfp4_i8x8_fma(wq.x, s, acc0, acc1);
+        muse_mxfp4_i8x8_fma(wq.y, s, acc2, acc3);
+        muse_mxfp4_i8x8_fma(wq.z, s, acc4, acc5);
+        muse_mxfp4_i8x8_fma(wq.w, s, acc6, acc7);
+      }
+    }
+    float4* dst4 = reinterpret_cast<float4*>(p_out + static_cast<size_t>(b << 5));
+    dst4[0] = acc0; dst4[1] = acc1; dst4[2] = acc2; dst4[3] = acc3;
+    dst4[4] = acc4; dst4[5] = acc5; dst4[6] = acc6; dst4[7] = acc7;
+  }
+}
+
+// Grid: ((D + 255) / 256, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_mlp_down_sparse_reduce(
+    const float* __restrict__ partials,
+    float* __restrict__ out_f32,
+    int32_t D,
+    int32_t P) {
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (c >= D) return;
+  float sum = 0.0f;
+  for (int32_t p = 0; p < P; ++p) {
+    sum += partials[static_cast<size_t>(p) * D + c];
+  }
+  out_f32[c] = sum;
+}
 
 #endif  // __HIP_PLATFORM_AMD__ || __HIPCC__ || __CUDACC__
 

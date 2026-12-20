@@ -747,14 +747,14 @@ class MuseGlimmerEngine {
 
   [[nodiscard]] bool has_dflash2() const noexcept { return dflash2_loaded_; }
   [[nodiscard]] bool has_mlp_sparse() const noexcept {
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if ANNUL_MUSE_HAS_GPU
     return mlp_sparse_ready_;
 #else
     return false;
 #endif
   }
   [[nodiscard]] int32_t mlp_sparse_k() const noexcept {
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if ANNUL_MUSE_HAS_GPU
     return mlp_sparse_k_;
 #else
     return 0;
@@ -777,7 +777,7 @@ class MuseGlimmerEngine {
   }
   [[nodiscard]] float solospec_sparse_draft() const noexcept { return opts_.solospec_sparse_draft; }
   [[nodiscard]] size_t mlp_sparse_shadow_bytes() const noexcept {
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if ANNUL_MUSE_HAS_GPU
     return mlp_sparse_bytes_;
 #else
     return 0u;
@@ -1231,7 +1231,7 @@ class MuseGlimmerEngine {
       slots_.clear();
       for (auto& sl : weight_slabs_) gpu_free(sl);
       weight_slabs_.clear();
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if ANNUL_MUSE_HAS_GPU
       for (auto& sl : mlp_down_t_slabs_) gpu_free(sl);
       mlp_down_t_slabs_.clear();
       gpu_free(mlp_sparse_buf_);
@@ -3089,9 +3089,7 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     if (!upload_weights_aql(w, *archive, err)) return false;
     if (!alloc_runtime_state_aql(err)) return false;
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    if (!build_mlp_down_transpose_metal(err)) return false;
-#endif
+    if (!build_mlp_down_transpose_gpu(err)) return false;
     archive->advise_dontneed_all();
 #else
     host_archive_ = std::move(archive);
@@ -3722,6 +3720,11 @@ class MuseGlimmerEngine {
         try_find_sub("k_muse_quant_x_had128_s4_gsum", k_.quant_x_had128_s4_gsum) &&
         try_find_sub("k_muse_swiglu_had128_s4_gsum", k_.swiglu_had128_s4_gsum) &&
         try_find_sub("k_muse_had128s4_wmma128x128_iu4", k_.had128s4_wmma128x128_iu4);
+    (void)try_find_sub("k_muse_mxfp4_mlp_gate_m1_q8", k_.mlp_gate_m1);
+    (void)try_find_sub("k_muse_mlp_sparse_select", k_.mlp_sparse_select);
+    (void)try_find_sub("k_muse_mxfp4_mlp_up_sparse_m1_q8", k_.mlp_up_sparse_m1);
+    (void)try_find_sub("k_muse_mxfp4_mlp_down_sparse_m1", k_.mlp_down_sparse_m1);
+    (void)try_find_sub("k_muse_mlp_down_sparse_reduce", k_.mlp_down_sparse_reduce);
 #endif
     err.clear();
     return find_sub("k_muse_centered_rmsnorm_q8", k_.centered_rmsnorm_q8) &&
@@ -4548,9 +4551,7 @@ class MuseGlimmerEngine {
       else full_map_[static_cast<size_t>(i)] = n_full_layers_++;
     }
     if (!alloc_runtime_state_aql(err)) return false;
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    if (!build_mlp_down_transpose_metal(err)) return false;
-#endif
+    if (!build_mlp_down_transpose_gpu(err)) return false;
     model_loaded_ = true;
     return true;
   }
@@ -4569,30 +4570,42 @@ class MuseGlimmerEngine {
   static constexpr int32_t kMlpSparsePartials = 64;
   static constexpr int32_t kDraftSparseMaxM = 16;
   static constexpr int32_t kDraftSparsePartials = 8;
-
-  const uint8_t* metal_va_to_cpu_ptr(uint64_t va) const noexcept {
+#else
+  // 246 = 3 * 82 SMs (RTX 3090) and ~6 * 40 CUs (gfx1151), saturating DRAM BW.
+  static constexpr int32_t kMlpSparsePartials = 246;
+#endif
+#if !defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA
+  const uint8_t* slab_va_to_cpu_ptr(uint64_t va) const noexcept {
     return weight_va_to_cpu_ptr(va);
   }
+#endif
 
-  bool build_mlp_down_transpose_metal(std::string& err) {
+  bool build_mlp_down_transpose_gpu(std::string& err) {
     mlp_sparse_ready_ = false;
     mlp_sparse_k_ = 0;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     draft_sparse_ready_ = false;
     draft_sparse_k_ = 0;
+#endif
     mlp_sparse_bytes_ = 0u;
     for (auto& sl : mlp_down_t_slabs_) gpu_free(sl);
     mlp_down_t_slabs_.clear();
     gpu_free(mlp_sparse_buf_);
     const bool want_m1 = (opts_.mlp_sparse_keep > 0.0f && opts_.mlp_sparse_keep < 1.0f);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     const bool want_draft = (opts_.solospec_sparse_draft > 0.0f && opts_.solospec_sparse_draft < 1.0f);
+#else
+    const bool want_draft = false;
+#endif
     if (opts_.weight_mode != MuseWeightMode::Mxfp4 || (!want_m1 && !want_draft)) {
       return true;
     }
     if (want_m1 && (!k_.mlp_gate_m1 || !k_.mlp_sparse_select || !k_.mlp_up_sparse_m1 ||
                     !k_.mlp_down_sparse_m1 || !k_.mlp_down_sparse_reduce)) {
-      err = "MuseGlimmerEngine: Metal library missing exact-gate sparse MLP kernels";
+      err = "MuseGlimmerEngine: GPU module missing exact-gate sparse MLP kernels";
       return false;
     }
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (want_draft && (!k_.mlp_gate_wmma_m8 || !k_.mlp_gate_wmma_m16 || !k_.mlp_sparse_compact ||
                        !k_.mlp_up_sparse_wmma_m8 || !k_.mlp_up_sparse_wmma_m16 ||
                        !k_.mlp_down_sparse_k32_m8 || !k_.mlp_down_sparse_k32_m16 ||
@@ -4600,6 +4613,7 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: Metal library missing block-shared SoloSpec sparse draft MLP kernels";
       return false;
     }
+#endif
     const int32_t D = arch_.dim;
     const int32_t H = arch_.intermediate_size;
     if (D <= 0 || H <= 0 || (D % 32) != 0 || (H % 32) != 0) {
@@ -4617,12 +4631,14 @@ class MuseGlimmerEngine {
               static_cast<int32_t>(std::llround(static_cast<double>(H) * static_cast<double>(opts_.mlp_sparse_keep))),
               1, H)
         : 0;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     const int32_t k_draft = want_draft
         ? std::clamp<int32_t>(
               static_cast<int32_t>(
                   std::llround(static_cast<double>(H) * static_cast<double>(opts_.solospec_sparse_draft))),
               1, H)
         : 0;
+#endif
     const size_t nblk_h = static_cast<size_t>(H) / 32u;
     const size_t nblk_d = static_cast<size_t>(D) / 32u;
     const size_t sc_stride_t = align_up(nblk_d, 16u);
@@ -4636,8 +4652,22 @@ class MuseGlimmerEngine {
     };
     const unsigned n_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
     std::vector<float> tmp_dh(static_cast<size_t>(D) * static_cast<size_t>(H));
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    std::vector<uint8_t> host_src_qs;
+    std::vector<uint8_t> host_src_sc;
+    std::vector<uint8_t> host_dst_layer(layer_bytes, 0u);
+    auto find_weight_slab = [&](uint64_t va, const GpuBuf*& out_sl, size_t& out_off) -> bool {
+      for (const auto& sl : weight_slabs_) {
+        if (va >= sl.va && va < sl.va + sl.size) {
+          out_sl = &sl;
+          out_off = static_cast<size_t>(va - sl.va);
+          return true;
+        }
+      }
+      return false;
+    };
+#endif
 
-    // Pack transposed [H, D] shadow layers into <= 2 GiB Metal slabs.
     constexpr size_t kSlabCap = 2ull << 30;
     size_t l = 0;
     while (l < static_cast<size_t>(arch_.n_layers)) {
@@ -4653,14 +4683,42 @@ class MuseGlimmerEngine {
       size_t off = 0;
       for (size_t li = l; li < end; ++li) {
         auto& dl = dev_layers_[li];
-        const uint8_t* src_qs = metal_va_to_cpu_ptr(dl.mlp_down.va);
-        const uint8_t* src_sc = metal_va_to_cpu_ptr(dl.mlp_down.sc_va);
+        const int32_t src_ss = dl.mlp_down.sc_stride;
+        const uint8_t* src_qs = nullptr;
+        const uint8_t* src_sc = nullptr;
+        uint8_t* base_dst = nullptr;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        const GpuBuf* qs_sl = nullptr;
+        const GpuBuf* sc_sl = nullptr;
+        size_t qs_off = 0u, sc_off = 0u;
+        const size_t src_qs_bytes = static_cast<size_t>(D) * nblk_h * 16u;
+        const size_t src_sc_bytes = static_cast<size_t>(D) * static_cast<size_t>(src_ss);
+        if (!find_weight_slab(dl.mlp_down.va, qs_sl, qs_off) ||
+            !find_weight_slab(dl.mlp_down.sc_va, sc_sl, sc_off)) {
+          gpu_free(slab);
+          err = "MuseGlimmerEngine: cannot locate mlp_down CUDA slab for transpose";
+          return false;
+        }
+        host_src_qs.resize(src_qs_bytes);
+        host_src_sc.resize(src_sc_bytes);
+        if (!gpu_d2h(host_src_qs.data(), *qs_sl, qs_off, src_qs_bytes, err) ||
+            !gpu_d2h(host_src_sc.data(), *sc_sl, sc_off, src_sc_bytes, err)) {
+          gpu_free(slab);
+          return false;
+        }
+        src_qs = host_src_qs.data();
+        src_sc = host_src_sc.data();
+        base_dst = host_dst_layer.data();
+#else
+        src_qs = slab_va_to_cpu_ptr(dl.mlp_down.va);
+        src_sc = slab_va_to_cpu_ptr(dl.mlp_down.sc_va);
         if (!src_qs || !src_sc) {
           gpu_free(slab);
           err = "MuseGlimmerEngine: cannot resolve mlp_down CPU pointer for transpose";
           return false;
         }
-        const int32_t src_ss = dl.mlp_down.sc_stride;
+        base_dst = slab.cpu_bytes() + off;
+#endif
         auto decode_rows = [&](int32_t r0, int32_t r1) {
           for (int32_t r = r0; r < r1; ++r) {
             const uint8_t* rq = src_qs + static_cast<size_t>(r) * nblk_h * 16u;
@@ -4684,7 +4742,6 @@ class MuseGlimmerEngine {
         };
         auto encode_cols = [&](int32_t h0, int32_t h1) {
           std::vector<float> row_d(static_cast<size_t>(D));
-          uint8_t* base_dst = slab.cpu_bytes() + off;
           for (int32_t h = h0; h < h1; ++h) {
             for (int32_t d = 0; d < D; ++d) {
               row_d[static_cast<size_t>(d)] = tmp_dh[static_cast<size_t>(d) * static_cast<size_t>(H) + static_cast<size_t>(h)];
@@ -4709,7 +4766,12 @@ class MuseGlimmerEngine {
         };
         run_par(D, decode_rows);
         run_par(H, encode_cols);
-
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        if (!gpu_h2d(slab, off, base_dst, layer_bytes, err)) {
+          gpu_free(slab);
+          return false;
+        }
+#endif
         dl.mlp_down_t.kind = DevMatKind::Mxfp4Soa;
         dl.mlp_down_t.rows = H;
         dl.mlp_down_t.cols = D;
@@ -4731,6 +4793,7 @@ class MuseGlimmerEngine {
       out_off = so;
       so += bytes;
     };
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     const size_t gate_elems = want_draft ? (static_cast<size_t>(kDraftSparseMaxM) * static_cast<size_t>(H))
                                          : static_cast<size_t>(H);
     const size_t part_elems = std::max(
@@ -4738,25 +4801,32 @@ class MuseGlimmerEngine {
         want_draft ? (static_cast<size_t>(kDraftSparsePartials) * static_cast<size_t>(kDraftSparseMaxM) *
                       static_cast<size_t>(D))
                    : 0u);
+#else
+    const size_t gate_elems = static_cast<size_t>(H);
+    const size_t part_elems = static_cast<size_t>(kMlpSparsePartials) * static_cast<size_t>(D);
+#endif
     carve(gate_elems * sizeof(float), mlp_sp_gate_off_);
     carve(512u * sizeof(uint32_t), mlp_sp_hist_off_);
     carve(want_draft ? (static_cast<size_t>(H) * sizeof(int32_t)) : 16u, mlp_sp_ids_off_);
     carve(static_cast<size_t>(H) * sizeof(float), mlp_sp_act_off_);
     carve(part_elems * sizeof(float), mlp_sp_part_off_);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (want_draft) {
       carve(static_cast<size_t>(H) * sizeof(float), draft_sp_score_off_);
       carve(static_cast<size_t>(kDraftSparseMaxM) * static_cast<size_t>(H) * sizeof(uint16_t), draft_sp_act_f16_off_);
       carve(static_cast<size_t>(kDraftSparseMaxM) * static_cast<size_t>(H) * sizeof(float), draft_sp_gate_raw_off_);
     }
+#endif
     if (!gpu_alloc(align_up(so, 4096u), 4096u, mlp_sparse_buf_, err)) return false;
     if (!gpu_zero(mlp_sparse_buf_, err)) return false;
     mlp_sparse_k_ = k_keep;
     mlp_sparse_ready_ = want_m1;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     draft_sparse_k_ = k_draft;
     draft_sparse_ready_ = want_draft;
+#endif
     return true;
   }
-#endif
 
   bool load_dflash2_amuse_aql(const std::filesystem::path& amuse_path, const MuseDFlash2Config& dcfg, std::string& err) {
     std::ifstream ifs(amuse_path, std::ios::binary);
@@ -8161,7 +8231,63 @@ class MuseGlimmerEngine {
           }
 #else
           if (want_mxfp4_q8) {
-            if (!emit(k_.mxfp4_mlp_gu_swiglu_m1_q8, static_cast<uint32_t>((H + 31) / 32), 1, 1, 256, 1, 1,
+            if (mlp_sparse_ready_ && dl.mlp_down_t.va != 0ull && !rt_has_mlp_down) {
+              const uint64_t g_va = mlp_sparse_buf_.va + mlp_sp_gate_off_;
+              const uint64_t h_va = (mlp_sparse_k_ < H) ? (mlp_sparse_buf_.va + mlp_sp_hist_off_) : 0ull;
+              const uint64_t h_req_va = mlp_sparse_buf_.va + mlp_sp_hist_off_;
+              const uint64_t tau_va = mlp_sparse_buf_.va + mlp_sp_ids_off_;
+              const uint64_t av_va = mlp_sparse_buf_.va + mlp_sp_act_off_;
+              const uint64_t pt_va = mlp_sparse_buf_.va + mlp_sp_part_off_;
+              if (!emit(k_.mlp_gate_m1, static_cast<uint32_t>((H + 3) / 4), 1, 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(dl.mlp_gu.va, err) &&
+                                 kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                                 kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                                 kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                                 kp.push_ptr(g_va, err) &&
+                                 kp.push_ptr(h_va, err) &&
+                                 kp.push<int32_t>(H, err) && kp.push<int32_t>(D, err);
+                        }) ||
+                  !emit(k_.mlp_sparse_select, 1, 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(g_va, err) &&
+                                 kp.push_ptr(h_req_va, err) &&
+                                 kp.push_ptr(tau_va, err) &&
+                                 kp.push<int32_t>(H, err) && kp.push<int32_t>(mlp_sparse_k_, err);
+                        }) ||
+                  !emit(k_.mlp_up_sparse_m1, static_cast<uint32_t>((H + 3) / 4), 1, 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(dl.mlp_gu.va, err) &&
+                                 kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                                 kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                                 kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                                 kp.push_ptr(g_va, err) &&
+                                 kp.push_ptr(tau_va, err) &&
+                                 kp.push_ptr(av_va, err) &&
+                                 kp.push<int32_t>(H, err) && kp.push<int32_t>(D, err) &&
+                                 kp.push<int32_t>(mlp_sparse_k_, err);
+                        }) ||
+                  !emit(k_.mlp_down_sparse_m1, static_cast<uint32_t>(kMlpSparsePartials), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(dl.mlp_down_t.va, err) &&
+                                 kp.push_ptr(dl.mlp_down_t.sc_va, err) &&
+                                 kp.push<int32_t>(dl.mlp_down_t.sc_stride, err) &&
+                                 kp.push_ptr(av_va, err) &&
+                                 kp.push_ptr(pt_va, err) &&
+                                 kp.push<int32_t>(H, err) && kp.push<int32_t>(D, err) &&
+                                 kp.push<int32_t>(kMlpSparsePartials, err);
+                        }) ||
+                  !emit(k_.mlp_down_sparse_reduce, static_cast<uint32_t>((D + 255) / 256), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(pt_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.delta_off), err) &&
+                                 kp.push<int32_t>(D, err) && kp.push<int32_t>(kMlpSparsePartials, err);
+                        })) {
+                return false;
+              }
+            } else if (!emit(k_.mxfp4_mlp_gu_swiglu_m1_q8, static_cast<uint32_t>((H + 31) / 32), 1, 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dl.mlp_gu.va, err) &&
                                kp.push_ptr(dl.mlp_gu.sc_va, err) &&
@@ -9577,7 +9703,7 @@ class MuseGlimmerEngine {
 #endif
   KernelTable k_{};
   std::vector<GpuBuf> weight_slabs_;
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if ANNUL_MUSE_HAS_GPU
   std::vector<GpuBuf> mlp_down_t_slabs_;
   GpuBuf mlp_sparse_buf_{};
   size_t mlp_sp_gate_off_ = 0;
