@@ -422,190 +422,32 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_mlp_gu_swiglu_
 }
 
 // ---------------------------------------------------------------------------
-// 3. Batched INT8 WMMA GEMMs (M <= 16, M <= 32, 33 <= M <= 127)
-//    Direct s4 -> s8 unpack into sB once per 128-K group; 1 FP32 scale FMA
-//    per 128-K group (4x fewer scale FMAs than MXFP4 g32!).
+// 3. Batched INT8 / Bit-Sliced IU4 WMMA GEMMs (M <= 16, M <= 32, 33 <= M <= 127)
+//    - CUDA sm_86+/sm_120 (M <= 32): Direct register-B s4 -> s8 unpack into
+//      mma.m16n8k32.s8 (zero sB SMEM, zero sB barriers, 6-op half-unpack,
+//      cp.async.ca sA pipeline, cached __ldg FP16 scales, 1-warp-per-N8 across
+//      all M rows, deterministic 2-stage Split-K via gridDim.y > 1).
+//    - AMD gfx1151 (M <= 32): Bit-exact s4 x (16*s4_hi + u4_lo) on native
+//      v_wmma_i32_16x16x16_iu4_w32 (N_TILE=64, zero weight unpack, 2x smaller
+//      sB LDS, cached uint4 FP16 scales, 12-16 waves/SIMD, 0 scratch).
 // ---------------------------------------------------------------------------
 
-template <int32_t M_TILE>
-__device__ __forceinline__ void muse_had128s4_wmma_int8_m16_body(
-    const uint8_t* __restrict__ w_q4,
-    const uint16_t* __restrict__ w_sc,
-    int32_t sc_stride,
-    const int8_t* __restrict__ x_q8,
-    const float* __restrict__ x_qd,
-    const float* __restrict__ x_gsum,
-    float* __restrict__ y,
-    int32_t M,
-    int32_t N,
-    int32_t K,
-    int32_t add_res) {
-  static_assert(M_TILE == 16, "M_TILE must be 16");
-  const int32_t wg_n = static_cast<int32_t>(blockIdx.x) * 64;
-  if (wg_n >= N || M <= 0) return;
-
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t lane = tid & 31;
-  const int32_t n_grp = K >> 7;
-  const size_t row_bytes = static_cast<size_t>(K >> 1);
-
-  __shared__ uint4 sA[16][8];
-  __shared__ uint4 sB[64][8];
-  __shared__ float sAd[16];
-  __shared__ float sAg[16];
-  __shared__ float sBd[64];
-
-  // A load: 16 rows x 8 uint4 (128 bytes/row) = 128 threads x 1 uint4.
-  const int32_t ar = tid >> 3;  // 0..15
-  const int32_t ac = tid & 7;   // 0..7
-  const int32_t a_sw = ac ^ (ar & 7);
-
-  // B load: 64 rows x 4 uint4 (64 bytes/row of s4) = 128 threads x 2 uint4.
-  const int32_t wr0 = tid >> 2;  // 0..31
-  const int32_t wb = tid & 3;    // 0..3
-  const int32_t gr0 = wg_n + wr0;
-  const int32_t gr1 = wg_n + 32 + wr0;
-  const uint4* wp0 = (gr0 < N) ? reinterpret_cast<const uint4*>(w_q4 + static_cast<size_t>(gr0) * row_bytes) : nullptr;
-  const uint4* wp1 = (gr1 < N) ? reinterpret_cast<const uint4*>(w_q4 + static_cast<size_t>(gr1) * row_bytes) : nullptr;
-  const uint16_t* sp0 = (gr0 < N) ? (w_sc + static_cast<size_t>(gr0) * sc_stride) : nullptr;
-  const uint16_t* sp1 = (gr1 < N) ? (w_sc + static_cast<size_t>(gr1) * sc_stride) : nullptr;
-
 #if defined(__CUDACC__)
-  const int32_t wave = tid >> 5;
-  const int32_t wn = wave * 16;
-  const int32_t gid = lane >> 2;
-  const int32_t tid4 = lane & 3;
-  const int32_t ar_ld = lane & 15;
-  const int32_t br_ld = wn + ((lane >> 4) << 3) + (lane & 7);
-  const int32_t k_half_a = lane >> 4;
-  const int32_t k_half_b = (lane >> 3) & 1;
-  float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-#else
-  using kps::keel::gpu_compat::i32_vec4_t;
-  using kps::keel::gpu_compat::i32_vec8_t;
-  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int32_t wn = wave * 16;
-  const int32_t l16 = lane & 15;
-  const int32_t lhi = lane >> 4;
-  const int32_t sw_l = l16 & 7;
-  f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  auto to_i32x4 = [](uint4 u) __attribute__((always_inline)) -> i32_vec4_t {
-    return i32_vec4_t{static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
-                      static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
-  };
-#endif
-
-  auto unpack_s4_row = [&](int32_t row_idx, uint4 q) __attribute__((always_inline)) {
-    uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
-    muse_unpack_s4x8_i8x2(q.x, u0, u1);
-    muse_unpack_s4x8_i8x2(q.y, u2, u3);
-    muse_unpack_s4x8_i8x2(q.z, u4, u5);
-    muse_unpack_s4x8_i8x2(q.w, u6, u7);
-    sB[row_idx][(wb * 2 + 0) ^ (row_idx & 7)] = make_uint4(u0, u1, u2, u3);
-    sB[row_idx][(wb * 2 + 1) ^ (row_idx & 7)] = make_uint4(u4, u5, u6, u7);
-  };
-
-  for (int32_t g = 0; g < n_grp; ++g) {
-    const int32_t k0 = g << 7;
-    sA[ar][a_sw] = (ar < M)
-        ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(ar) * K + k0 + (ac << 4))
-        : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 q0 = wp0 ? muse_ld_cs_v4_u32(&wp0[g * 4 + wb]) : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 q1 = wp1 ? muse_ld_cs_v4_u32(&wp1[g * 4 + wb]) : make_uint4(0u, 0u, 0u, 0u);
-    unpack_s4_row(wr0, q0);
-    unpack_s4_row(32 + wr0, q1);
-    if (tid < 16) {
-      sAd[tid] = (tid < M) ? x_qd[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
-      sAg[tid] = (tid < M) ? x_gsum[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
-    }
-    if (wb == 0) {
-      sBd[wr0] = sp0 ? dev_f16_to_f32(muse_ld_cs_u16(&sp0[g])) : 0.0f;
-      sBd[32 + wr0] = sp1 ? dev_f16_to_f32(muse_ld_cs_u16(&sp1[g])) : 0.0f;
-    }
-    __syncthreads();
-
-#if defined(__CUDACC__)
-    int32_t d0[4] = {0, 0, 0, 0};
-    int32_t d1[4] = {0, 0, 0, 0};
-#pragma unroll
-    for (int32_t sb = 0; sb < 4; ++sb) {
-      uint32_t a0, a1, a2, a3, b00, b01, b10, b11;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-      muse_cuda_ldmatrix_x4_b16(a0, a1, a2, a3, &sA[ar_ld][(sb * 2 + k_half_a) ^ (ar_ld & 7)]);
-      muse_cuda_ldmatrix_x4_b16(b00, b01, b10, b11, &sB[br_ld][(sb * 2 + k_half_b) ^ (br_ld & 7)]);
-#else
-      const int32_t sw_g = gid & 7;
-      const int32_t cb0 = (sb * 2 + 0) ^ sw_g;
-      const int32_t cb1 = (sb * 2 + 1) ^ sw_g;
-      a0 = reinterpret_cast<const uint32_t*>(&sA[gid][cb0])[tid4];
-      a1 = reinterpret_cast<const uint32_t*>(&sA[gid + 8][cb0])[tid4];
-      a2 = reinterpret_cast<const uint32_t*>(&sA[gid][cb1])[tid4];
-      a3 = reinterpret_cast<const uint32_t*>(&sA[gid + 8][cb1])[tid4];
-      b00 = reinterpret_cast<const uint32_t*>(&sB[wn + gid][cb0])[tid4];
-      b01 = reinterpret_cast<const uint32_t*>(&sB[wn + gid][cb1])[tid4];
-      b10 = reinterpret_cast<const uint32_t*>(&sB[wn + 8 + gid][cb0])[tid4];
-      b11 = reinterpret_cast<const uint32_t*>(&sB[wn + 8 + gid][cb1])[tid4];
-#endif
-      muse_cuda_mma_m16n8k32_s32_s8(d0, a0, a1, a2, a3, b00, b01, d0);
-      muse_cuda_mma_m16n8k32_s32_s8(d1, a0, a1, a2, a3, b10, b11, d1);
-    }
-    const float xd0 = sAd[gid], xd1 = sAd[gid + 8];
-    const float xg0 = sAg[gid], xg1 = sAg[gid + 8];
-    const float hs00 = sBd[wn + tid4 * 2 + 0], hs01 = sBd[wn + tid4 * 2 + 1];
-    const float hs10 = sBd[wn + 8 + tid4 * 2 + 0], hs11 = sBd[wn + 8 + tid4 * 2 + 1];
-    acc[0][0] = fmaf(hs00 * xd0, static_cast<float>(d0[0]) + xg0, acc[0][0]);
-    acc[0][1] = fmaf(hs01 * xd0, static_cast<float>(d0[1]) + xg0, acc[0][1]);
-    acc[0][2] = fmaf(hs00 * xd1, static_cast<float>(d0[2]) + xg1, acc[0][2]);
-    acc[0][3] = fmaf(hs01 * xd1, static_cast<float>(d0[3]) + xg1, acc[0][3]);
-    acc[1][0] = fmaf(hs10 * xd0, static_cast<float>(d1[0]) + xg0, acc[1][0]);
-    acc[1][1] = fmaf(hs11 * xd0, static_cast<float>(d1[1]) + xg0, acc[1][1]);
-    acc[1][2] = fmaf(hs10 * xd1, static_cast<float>(d1[2]) + xg1, acc[1][2]);
-    acc[1][3] = fmaf(hs11 * xd1, static_cast<float>(d1[3]) + xg1, acc[1][3]);
-#else
-    i32_vec8_t z0 = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-    for (int32_t sb = 0; sb < 4; ++sb) {
-      const int32_t c_lo = (sb * 2 + 0) ^ sw_l;
-      const int32_t c_hi = (sb * 2 + 1) ^ sw_l;
-      const i32_vec4_t a0 = to_i32x4(sA[l16][c_lo]);
-      const i32_vec4_t b0 = to_i32x4(sB[wn + l16][c_lo]);
-      z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z0, false);
-      const i32_vec4_t a1 = to_i32x4(sA[l16][c_hi]);
-      const i32_vec4_t b1 = to_i32x4(sB[wn + l16][c_hi]);
-      z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z0, false);
-    }
-    const float hs0 = sBd[wn + l16];
-#pragma unroll
-    for (int32_t k = 0; k < 8; ++k) {
-      const int32_t mr = k * 2 + lhi;
-      acc0[k] = fmaf(hs0 * sAd[mr], static_cast<float>(z0[k]) + sAg[mr], acc0[k]);
-    }
-#endif
-    __syncthreads();
-  }
-
-#if defined(__CUDACC__)
-#pragma unroll
-  for (int32_t t = 0; t < 2; ++t) {
-    muse_cuda_store_m16n8(y, M, N, 0, wg_n + wn + t * 8, gid, tid4, acc[t], add_res);
-  }
-#else
-  const int32_t out_n0 = wg_n + wn + l16;
-  if (out_n0 < N) {
-#pragma unroll
-    for (int32_t k = 0; k < 8; ++k) {
-      const int32_t m_idx = k * 2 + lhi;
-      if (m_idx < M) {
-        float& dst = y[static_cast<size_t>(m_idx) * N + out_n0];
-        dst = add_res ? (dst + acc0[k]) : acc0[k];
-      }
-    }
-  }
-#endif
+// 6-op exact half unpack: extracts only the 4 nibbles needed by tid4 (0..3)
+// for mma.sync.m16n8k32.row.col.s32.s8.s8.s32 (half the ALU of full s4x8).
+__device__ __forceinline__ void muse_unpack_s4q_to_b0b1(
+    uint32_t qx, uint32_t qy, uint32_t qz, uint32_t qw,
+    int32_t tid4, uint32_t& b0, uint32_t& b1) noexcept {
+  const uint32_t lo_w = (tid4 & 2) ? qy : qx;
+  const uint32_t hi_w = (tid4 & 2) ? qw : qz;
+  const uint32_t h_lo = (tid4 & 1) ? (lo_w >> 16u) : lo_w;
+  const uint32_t h_hi = (tid4 & 1) ? (hi_w >> 16u) : hi_w;
+  b0 = muse_sext_s4x4_to_i8x4(__byte_perm(h_lo, h_lo >> 4u, 0x5140u));
+  b1 = muse_sext_s4x4_to_i8x4(__byte_perm(h_hi, h_hi >> 4u, 0x5140u));
 }
 
-// Grid: ((N + 63) / 64, 1, 1), Block: 128.
-extern "C" __global__ void __launch_bounds__(128, 4) k_muse_had128s4_wmma16_int8(
+template <int32_t M_TILE, int32_t WARPS, int32_t STAGES, int32_t PF_DEPTH>
+__device__ __forceinline__ void muse_had128s4_regb_mma_body(
     const uint8_t* __restrict__ w_q4,
     const uint16_t* __restrict__ w_sc,
     int32_t sc_stride,
@@ -617,221 +459,400 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_muse_had128s4_wmma16_int8
     int32_t N,
     int32_t K,
     int32_t add_res) {
-  muse_had128s4_wmma_int8_m16_body<16>(
-      w_q4, w_sc, sc_stride, x_q8, x_qd, x_gsum, y, M, N, K, add_res);
-}
-
-// Double-buffered 32x32 INT8 WMMA GEMM (2x2 waves, 1 barrier/128-K group,
-// 1 FP32 scale FMA per 128-K group).
-// Grid: ((N + 31) / 32, 1, 1), Block: 128.
-extern "C" __global__ void __launch_bounds__(128, 3) k_muse_had128s4_wmma32_int8(
-    const uint8_t* __restrict__ w_q4,
-    const uint16_t* __restrict__ w_sc,
-    int32_t sc_stride,
-    const int8_t* __restrict__ x_q8,
-    const float* __restrict__ x_qd,
-    const float* __restrict__ x_gsum,
-    float* __restrict__ y,
-    int32_t M,
-    int32_t N,
-    int32_t K,
-    int32_t add_res) {
-  const int32_t wg_n = static_cast<int32_t>(blockIdx.x) * 32;
+  static_assert(M_TILE == 16 || M_TILE == 32, "M_TILE must be 16 or 32");
+  constexpr int32_t N_TILE = WARPS * 8;
+  constexpr int32_t THREADS = WARPS * 32;
+  const int32_t wg_n = static_cast<int32_t>(blockIdx.x) * N_TILE;
   if (wg_n >= N || M <= 0) return;
-
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t lane = tid & 31;
   const int32_t n_grp = K >> 7;
   if (n_grp <= 0) return;
+
+  const bool is_splitk = (gridDim.y > 1u);
+  int32_t g_beg = 0;
+  int32_t g_end = n_grp;
+  float* out_y = y;
+  int32_t eff_add_res = add_res;
+  if (is_splitk) {
+    const int32_t k_splits = static_cast<int32_t>(gridDim.y);
+    const int32_t ks = static_cast<int32_t>(blockIdx.y);
+    const int32_t chunk = (n_grp + k_splits - 1) / k_splits;
+    g_beg = ks * chunk;
+    g_end = min(n_grp, g_beg + chunk);
+    out_y = y + static_cast<size_t>(ks) * static_cast<size_t>(M) * static_cast<size_t>(N);
+    eff_add_res = 0;
+  }
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t gid = lane >> 2;  // 0..7 -> row inside warp's N=8 output columns
+  const int32_t tid4 = lane & 3;  // 0..3 -> sb (k32 chunk) inside 128-K group
+  const int32_t out_n = wg_n + wave * 8;
+  if (g_beg >= g_end) {
+    const float z[4] = {0.f, 0.f, 0.f, 0.f};
+    muse_cuda_store_m16n8(out_y, M, N, 0, out_n, gid, tid4, z, 0);
+    if constexpr (M_TILE == 32) muse_cuda_store_m16n8(out_y, M, N, 16, out_n, gid, tid4, z, 0);
+    return;
+  }
+
   const size_t row_bytes = static_cast<size_t>(K >> 1);
-
-  __shared__ uint4 sA[2][32][8];
-  __shared__ uint4 sB[2][32][8];
-  __shared__ float sAd[2][32];
-  __shared__ float sAg[2][32];
-  __shared__ float sBd[2][32];
-
-  const int32_t wr0 = tid >> 2;  // 0..31
-  const int32_t wb = tid & 3;    // 0..3
-  const int32_t gr = wg_n + wr0;
-  const uint4* wp = (gr < N) ? reinterpret_cast<const uint4*>(w_q4 + static_cast<size_t>(gr) * row_bytes) : nullptr;
+  const int32_t gr = out_n + gid;
+  const uint4* wp = (gr < N)
+      ? reinterpret_cast<const uint4*>(w_q4 + static_cast<size_t>(gr) * row_bytes) : nullptr;
   const uint16_t* sp = (gr < N) ? (w_sc + static_cast<size_t>(gr) * sc_stride) : nullptr;
 
-  auto prefetch_w = [&](int32_t g, uint4& q, uint16_t& sc) __attribute__((always_inline)) {
-    if (g < n_grp && wp) {
-      q = muse_ld_cs_v4_u32(&wp[g * 4 + wb]);
-      sc = (wb == 0) ? muse_ld_cs_u16(&sp[g]) : 0u;
-    } else {
-      q = make_uint4(0u, 0u, 0u, 0u);
-      sc = 0u;
-    }
-  };
-  auto unpack_w_to_sb = [&](int32_t st, uint4 q, uint16_t sc) __attribute__((always_inline)) {
-    uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
-    muse_unpack_s4x8_i8x2(q.x, u0, u1);
-    muse_unpack_s4x8_i8x2(q.y, u2, u3);
-    muse_unpack_s4x8_i8x2(q.z, u4, u5);
-    muse_unpack_s4x8_i8x2(q.w, u6, u7);
-    sB[st][wr0][(wb * 2 + 0) ^ (wr0 & 7)] = make_uint4(u0, u1, u2, u3);
-    sB[st][wr0][(wb * 2 + 1) ^ (wr0 & 7)] = make_uint4(u4, u5, u6, u7);
-    if (wb == 0) sBd[st][wr0] = dev_f16_to_f32(sc);
-  };
+  __shared__ uint4 sA[STAGES][M_TILE][8];
+  __shared__ float sAd[STAGES][M_TILE];
+  __shared__ float sAg[STAGES][M_TILE];
 
-#if defined(__CUDACC__)
-  const int32_t wave = tid >> 5;
-  const int32_t m_base = (wave >> 1) * 16;
-  const int32_t n_base = (wave & 1) * 16;
-  const int32_t g_stagger = 0;
-  const int32_t gid = lane >> 2;
-  const int32_t tid4 = lane & 3;
-  const int32_t ar_ld = m_base + (lane & 15);
-  const int32_t br_ld = n_base + ((lane >> 4) << 3) + (lane & 7);
+  const int32_t ar_ld = lane & 15;
   const int32_t k_half_a = lane >> 4;
-  const int32_t k_half_b = (lane >> 3) & 1;
-  float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-#else
-  using kps::keel::gpu_compat::i32_vec4_t;
-  using kps::keel::gpu_compat::i32_vec8_t;
-  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int32_t m_base = (wave >> 1) * 16;
-  const int32_t n_base = (wave & 1) * 16;
-  const int32_t g_stagger = ((n_grp & 3) == 0 && n_grp >= 32)
-      ? ((static_cast<int32_t>(blockIdx.x) & 7) << 2) % n_grp : 0;
-  const int32_t l16 = lane & 15;
-  const int32_t lhi = lane >> 4;
-  const int32_t sw_l = l16 & 7;
-  f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  auto to_i32x4 = [](uint4 u) __attribute__((always_inline)) -> i32_vec4_t {
-    return i32_vec4_t{static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
-                      static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
-  };
-#endif
+  constexpr int32_t A_VEC_TOTAL = M_TILE * 8;
+  constexpr int32_t A_ITERS = (A_VEC_TOTAL + THREADS - 1) / THREADS;
 
-  const int32_t ar0 = tid >> 3;  // 0..15
-  const int32_t ac = tid & 7;    // 0..7
-  const int32_t a_st_sw = ac ^ (ar0 & 7);
-
-  auto load_a_stage = [&](int32_t st, int32_t g) __attribute__((always_inline)) {
+  auto issue_a = [&](int32_t st, int32_t g) __attribute__((always_inline)) {
     const int32_t k0 = g << 7;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #pragma unroll
-    for (int32_t p = 0; p < 2; ++p) {
-      const int32_t ar = ar0 + p * 16;
-      const bool ok = (ar < M);
-      const uint8_t* gptr = ok ? (reinterpret_cast<const uint8_t*>(x_q8) + static_cast<size_t>(ar) * K + k0 + (ac << 4))
-                               : reinterpret_cast<const uint8_t*>(x_q8);
-      muse_cuda_cp_async_16b(&sA[st][ar][a_st_sw], gptr, ok ? 16 : 0);
+    for (int32_t it = 0; it < A_ITERS; ++it) {
+      const int32_t idx = tid + it * THREADS;
+      if (idx < A_VEC_TOTAL) {
+        const int32_t ar = idx >> 3;
+        const int32_t ac = idx & 7;
+        const bool ok = (ar < M);
+        const void* gptr = ok
+            ? static_cast<const void*>(x_q8 + static_cast<size_t>(ar) * K + k0 + (ac << 4))
+            : static_cast<const void*>(x_q8);
+        muse_cuda_cp_async_ca_16b(&sA[st][ar][ac ^ (ar & 7)], gptr, ok ? 16 : 0);
+      }
     }
     muse_cuda_cp_async_commit();
 #else
 #pragma unroll
-    for (int32_t p = 0; p < 2; ++p) {
-      const int32_t ar = ar0 + p * 16;
-      sA[st][ar][a_st_sw] = (ar < M)
-          ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(ar) * K + k0 + (ac << 4))
-          : make_uint4(0u, 0u, 0u, 0u);
+    for (int32_t it = 0; it < A_ITERS; ++it) {
+      const int32_t idx = tid + it * THREADS;
+      if (idx < A_VEC_TOTAL) {
+        const int32_t ar = idx >> 3;
+        const int32_t ac = idx & 7;
+        sA[st][ar][ac ^ (ar & 7)] = (ar < M)
+            ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(ar) * K + k0 + (ac << 4))
+            : make_uint4(0u, 0u, 0u, 0u);
+      }
     }
 #endif
-    if (tid < 32) {
+    if (tid < M_TILE) {
       sAd[st][tid] = (tid < M) ? x_qd[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
       sAg[st][tid] = (tid < M) ? x_gsum[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
     }
   };
 
-  uint4 pf_q;
-  uint16_t pf_s;
-  prefetch_w(g_stagger, pf_q, pf_s);
-  load_a_stage(0, g_stagger);
-  unpack_w_to_sb(0, pf_q, pf_s);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  muse_cuda_cp_async_wait<0>();
-#endif
-  __syncthreads();
+  auto load_w = [&](int32_t g, uint4& q, float& dw) __attribute__((always_inline)) {
+    if (g < g_end && wp) {
+      q = muse_ld_cs_v4_u32(&wp[g * 4 + tid4]);
+      dw = dev_f16_to_f32(__ldg(&sp[g]));
+    } else {
+      q = make_uint4(0u, 0u, 0u, 0u);
+      dw = 0.0f;
+    }
+  };
 
-  for (int32_t gs = 0; gs < n_grp; ++gs) {
-    const int32_t cur = gs & 1;
-    const int32_t nxt = cur ^ 1;
-    const bool has_next = (gs + 1 < n_grp);
-    if (has_next) {
-      int32_t g_next = gs + 1 + g_stagger;
-      if (g_next >= n_grp) g_next -= n_grp;
-      prefetch_w(g_next, pf_q, pf_s);
-      load_a_stage(nxt, g_next);
+  uint4 q_buf[PF_DEPTH];
+  float dw_buf[PF_DEPTH];
+#pragma unroll
+  for (int32_t p = 0; p < PF_DEPTH; ++p) {
+    load_w(g_beg + p, q_buf[p], dw_buf[p]);
+  }
+#pragma unroll
+  for (int32_t s = 0; s < STAGES - 1; ++s) {
+    if (g_beg + s < g_end) issue_a(s, g_beg + s);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    else muse_cuda_cp_async_commit();
+#endif
+  }
+
+  float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+  const int32_t n_iters = g_end - g_beg;
+  for (int32_t it = 0; it < n_iters; ++it) {
+    const int32_t cur = (STAGES == 2) ? (it & 1) : (it % STAGES);
+    const int32_t g_nxt_a = g_beg + it + (STAGES - 1);
+    if (g_nxt_a < g_end) {
+      issue_a((STAGES == 2) ? (cur ^ 1) : ((it + STAGES - 1) % STAGES), g_nxt_a);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    else {
+      muse_cuda_cp_async_commit();
+    }
+    muse_cuda_cp_async_wait<STAGES - 1>();
+#endif
+    __syncthreads();
+
+    const uint4 qw = q_buf[0];
+    const float dw_self = dw_buf[0];
+#pragma unroll
+    for (int32_t p = 0; p < PF_DEPTH - 1; ++p) {
+      q_buf[p] = q_buf[p + 1];
+      dw_buf[p] = dw_buf[p + 1];
+    }
+    if (g_beg + it + PF_DEPTH < g_end) {
+      load_w(g_beg + it + PF_DEPTH, q_buf[PF_DEPTH - 1], dw_buf[PF_DEPTH - 1]);
     }
 
-#if defined(__CUDACC__)
     int32_t d0[4] = {0, 0, 0, 0};
     int32_t d1[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int32_t sb = 0; sb < 4; ++sb) {
-      uint32_t a0, a1, a2, a3, b00, b01, b10, b11;
+      const int32_t src_lane = (gid << 2) | sb;
+      uint32_t b0, b1;
+      muse_unpack_s4q_to_b0b1(
+          __shfl_sync(0xFFFFFFFFu, qw.x, src_lane, 32),
+          __shfl_sync(0xFFFFFFFFu, qw.y, src_lane, 32),
+          __shfl_sync(0xFFFFFFFFu, qw.z, src_lane, 32),
+          __shfl_sync(0xFFFFFFFFu, qw.w, src_lane, 32),
+          tid4, b0, b1);
+      uint32_t a0, a1, a2, a3;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-      muse_cuda_ldmatrix_x4_b16(a0, a1, a2, a3, &sA[cur][ar_ld][(sb * 2 + k_half_a) ^ (ar_ld & 7)]);
-      muse_cuda_ldmatrix_x4_b16(b00, b01, b10, b11, &sB[cur][br_ld][(sb * 2 + k_half_b) ^ (br_ld & 7)]);
+      muse_cuda_ldmatrix_x4_b16(
+          a0, a1, a2, a3, &sA[cur][ar_ld][(sb * 2 + k_half_a) ^ (ar_ld & 7)]);
 #else
       const int32_t sw_g = gid & 7;
       const int32_t cb0 = (sb * 2 + 0) ^ sw_g;
       const int32_t cb1 = (sb * 2 + 1) ^ sw_g;
-      a0 = reinterpret_cast<const uint32_t*>(&sA[cur][m_base + gid][cb0])[tid4];
-      a1 = reinterpret_cast<const uint32_t*>(&sA[cur][m_base + gid + 8][cb0])[tid4];
-      a2 = reinterpret_cast<const uint32_t*>(&sA[cur][m_base + gid][cb1])[tid4];
-      a3 = reinterpret_cast<const uint32_t*>(&sA[cur][m_base + gid + 8][cb1])[tid4];
-      b00 = reinterpret_cast<const uint32_t*>(&sB[cur][n_base + gid][cb0])[tid4];
-      b01 = reinterpret_cast<const uint32_t*>(&sB[cur][n_base + gid][cb1])[tid4];
-      b10 = reinterpret_cast<const uint32_t*>(&sB[cur][n_base + 8 + gid][cb0])[tid4];
-      b11 = reinterpret_cast<const uint32_t*>(&sB[cur][n_base + 8 + gid][cb1])[tid4];
+      a0 = reinterpret_cast<const uint32_t*>(&sA[cur][gid][cb0])[tid4];
+      a1 = reinterpret_cast<const uint32_t*>(&sA[cur][gid + 8][cb0])[tid4];
+      a2 = reinterpret_cast<const uint32_t*>(&sA[cur][gid][cb1])[tid4];
+      a3 = reinterpret_cast<const uint32_t*>(&sA[cur][gid + 8][cb1])[tid4];
 #endif
-      muse_cuda_mma_m16n8k32_s32_s8(d0, a0, a1, a2, a3, b00, b01, d0);
-      muse_cuda_mma_m16n8k32_s32_s8(d1, a0, a1, a2, a3, b10, b11, d1);
-    }
-    const float xd0 = sAd[cur][m_base + gid], xd1 = sAd[cur][m_base + gid + 8];
-    const float xg0 = sAg[cur][m_base + gid], xg1 = sAg[cur][m_base + gid + 8];
-    const float hs00 = sBd[cur][n_base + tid4 * 2 + 0], hs01 = sBd[cur][n_base + tid4 * 2 + 1];
-    const float hs10 = sBd[cur][n_base + 8 + tid4 * 2 + 0], hs11 = sBd[cur][n_base + 8 + tid4 * 2 + 1];
-    acc[0][0] = fmaf(hs00 * xd0, static_cast<float>(d0[0]) + xg0, acc[0][0]);
-    acc[0][1] = fmaf(hs01 * xd0, static_cast<float>(d0[1]) + xg0, acc[0][1]);
-    acc[0][2] = fmaf(hs00 * xd1, static_cast<float>(d0[2]) + xg1, acc[0][2]);
-    acc[0][3] = fmaf(hs01 * xd1, static_cast<float>(d0[3]) + xg1, acc[0][3]);
-    acc[1][0] = fmaf(hs10 * xd0, static_cast<float>(d1[0]) + xg0, acc[1][0]);
-    acc[1][1] = fmaf(hs11 * xd0, static_cast<float>(d1[1]) + xg0, acc[1][1]);
-    acc[1][2] = fmaf(hs10 * xd1, static_cast<float>(d1[2]) + xg1, acc[1][2]);
-    acc[1][3] = fmaf(hs11 * xd1, static_cast<float>(d1[3]) + xg1, acc[1][3]);
+      muse_cuda_mma_m16n8k32_s32_s8(d0, a0, a1, a2, a3, b0, b1, d0);
+      if constexpr (M_TILE == 32) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        muse_cuda_ldmatrix_x4_b16(
+            a0, a1, a2, a3, &sA[cur][16 + ar_ld][(sb * 2 + k_half_a) ^ (ar_ld & 7)]);
 #else
-    i32_vec8_t z0 = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll 1
-    for (int32_t sb = 0; sb < 4; ++sb) {
-      const int32_t c_lo = (sb * 2 + 0) ^ sw_l;
-      const int32_t c_hi = (sb * 2 + 1) ^ sw_l;
-      const i32_vec4_t a0 = to_i32x4(sA[cur][m_base + l16][c_lo]);
-      const i32_vec4_t b0 = to_i32x4(sB[cur][n_base + l16][c_lo]);
-      z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z0, false);
-      const i32_vec4_t a1 = to_i32x4(sA[cur][m_base + l16][c_hi]);
-      const i32_vec4_t b1 = to_i32x4(sB[cur][n_base + l16][c_hi]);
-      z0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z0, false);
+        const int32_t sw_g = gid & 7;
+        const int32_t cb0 = (sb * 2 + 0) ^ sw_g;
+        const int32_t cb1 = (sb * 2 + 1) ^ sw_g;
+        a0 = reinterpret_cast<const uint32_t*>(&sA[cur][16 + gid][cb0])[tid4];
+        a1 = reinterpret_cast<const uint32_t*>(&sA[cur][24 + gid][cb0])[tid4];
+        a2 = reinterpret_cast<const uint32_t*>(&sA[cur][16 + gid][cb1])[tid4];
+        a3 = reinterpret_cast<const uint32_t*>(&sA[cur][24 + gid][cb1])[tid4];
+#endif
+        muse_cuda_mma_m16n8k32_s32_s8(d1, a0, a1, a2, a3, b0, b1, d1);
+      }
     }
-    const float hs0 = sBd[cur][n_base + l16];
+
+    const float s0 = __shfl_sync(0xFFFFFFFFu, dw_self, (tid4 * 2 + 0) * 4, 32);
+    const float s1 = __shfl_sync(0xFFFFFFFFu, dw_self, (tid4 * 2 + 1) * 4, 32);
+    const float xd0 = sAd[cur][gid], xd1 = sAd[cur][gid + 8];
+    const float xg0 = sAg[cur][gid], xg1 = sAg[cur][gid + 8];
+    acc0[0] = fmaf(s0 * xd0, static_cast<float>(d0[0]) + xg0, acc0[0]);
+    acc0[1] = fmaf(s1 * xd0, static_cast<float>(d0[1]) + xg0, acc0[1]);
+    acc0[2] = fmaf(s0 * xd1, static_cast<float>(d0[2]) + xg1, acc0[2]);
+    acc0[3] = fmaf(s1 * xd1, static_cast<float>(d0[3]) + xg1, acc0[3]);
+    if constexpr (M_TILE == 32) {
+      const float xd2 = sAd[cur][16 + gid], xd3 = sAd[cur][24 + gid];
+      const float xg2 = sAg[cur][16 + gid], xg3 = sAg[cur][24 + gid];
+      acc1[0] = fmaf(s0 * xd2, static_cast<float>(d1[0]) + xg2, acc1[0]);
+      acc1[1] = fmaf(s1 * xd2, static_cast<float>(d1[1]) + xg2, acc1[1]);
+      acc1[2] = fmaf(s0 * xd3, static_cast<float>(d1[2]) + xg3, acc1[2]);
+      acc1[3] = fmaf(s1 * xd3, static_cast<float>(d1[3]) + xg3, acc1[3]);
+    }
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  muse_cuda_cp_async_wait<0>();
+#endif
+
+  muse_cuda_store_m16n8(out_y, M, N, 0, out_n, gid, tid4, acc0, eff_add_res);
+  if constexpr (M_TILE == 32) {
+    muse_cuda_store_m16n8(out_y, M, N, 16, out_n, gid, tid4, acc1, eff_add_res);
+  }
+}
+
+#else  // AMD HIP / RDNA3.5 (gfx1151)
+
+// Branchless register-only extraction of uint16_t[idx] from cached uint4 (0 scratch).
+__device__ __forceinline__ uint16_t muse_extract_u16_from_u4(uint4 v, int32_t idx) noexcept {
+  const uint32_t w = (idx & 4) ? ((idx & 2) ? v.w : v.z) : ((idx & 2) ? v.y : v.x);
+  return static_cast<uint16_t>((idx & 1) ? (w >> 16u) : (w & 0xFFFFu));
+}
+
+__device__ __forceinline__ uint32_t muse_pack_nib8_amd(uint32_t w0, uint32_t w1) noexcept {
+  const uint32_t t0 = (w0 & 0x00FF00FFu) | ((w0 & 0xFF00FF00u) >> 4u);
+  const uint32_t t1 = (w1 & 0x00FF00FFu) | ((w1 & 0xFF00FF00u) >> 4u);
+  return __builtin_amdgcn_perm(t1, t0, 0x06040200u);
+}
+
+// Exact algebraic bit-slice of 16 signed int8 activations into s4_hi + u4_lo
+// where q_x == 16 * s4_hi + u4_lo for every q_x in [-128..+127].
+__device__ __forceinline__ void muse_split_i8x16_to_hilo_u2(
+    uint4 v, uint2& hi, uint2& lo) noexcept {
+  hi.x = muse_pack_nib8_amd((v.x >> 4u) & 0x0F0F0F0Fu, (v.y >> 4u) & 0x0F0F0F0Fu);
+  hi.y = muse_pack_nib8_amd((v.z >> 4u) & 0x0F0F0F0Fu, (v.w >> 4u) & 0x0F0F0F0Fu);
+  lo.x = muse_pack_nib8_amd(v.x & 0x0F0F0F0Fu, v.y & 0x0F0F0F0Fu);
+  lo.y = muse_pack_nib8_amd(v.z & 0x0F0F0F0Fu, v.w & 0x0F0F0F0Fu);
+}
+
+template <int32_t M_TILE>
+__device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ x_gsum,
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_res) {
+  static_assert(M_TILE == 16 || M_TILE == 32, "M_TILE must be 16 or 32");
+  using i32_vec2_t = int32_t __attribute__((ext_vector_type(2)));
+  using kps::keel::gpu_compat::i32_vec8_t;
+
+  constexpr int32_t W_PASSES = (M_TILE == 16) ? 2 : 1;
+  constexpr int32_t W_ROWS = (M_TILE == 16) ? 32 : 64;
+  const int32_t wg_n = static_cast<int32_t>(blockIdx.x) * 64;
+  if (wg_n >= N || M <= 0) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int32_t lane = tid & 31;
+  const int32_t n_grp = K >> 7;
+  if (n_grp <= 0) return;
+  const size_t row_bytes = static_cast<size_t>(K >> 1);
+  const bool sc_aligned8 = ((sc_stride & 7) == 0) &&
+      ((reinterpret_cast<uintptr_t>(w_sc) & 15u) == 0u);
+
+  // 7,808 B LDS (M16) / 10,240 B LDS (M32), padded strides avoid bank conflicts.
+  __shared__ uint2 sA_hi[M_TILE][9];
+  __shared__ uint2 sA_lo[M_TILE][9];
+  __shared__ uint4 sB[64][5];
+  __shared__ float sAd[M_TILE];
+  __shared__ float sAg[M_TILE];
+  __shared__ float sBd[64];
+
+  const int32_t wr0 = tid >> 2;
+  const int32_t wb = tid & 3;
+  const uint4* wp[W_PASSES];
+  const uint16_t* sp[W_PASSES];
+#pragma unroll
+  for (int32_t p = 0; p < W_PASSES; ++p) {
+    const int32_t gr = wg_n + p * W_ROWS + wr0;
+    wp[p] = (gr < N)
+        ? reinterpret_cast<const uint4*>(w_q4 + static_cast<size_t>(gr) * row_bytes) : nullptr;
+    sp[p] = (gr < N) ? (w_sc + static_cast<size_t>(gr) * sc_stride) : nullptr;
+  }
+
+  const int32_t ar = tid >> 3;
+  const int32_t ac = tid & 7;
+  const int32_t m_base = (M_TILE == 16) ? 0 : ((wave >> 2) * 16);
+  const int32_t n_base = (M_TILE == 16) ? (wave * 16) : ((wave & 3) * 16);
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t g_stagger = ((n_grp & 3) == 0 && n_grp >= 32)
+      ? ((static_cast<int32_t>(blockIdx.x) & 7) << 2) % n_grp : 0;
+
+  f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  uint4 pf_q[W_PASSES];
+  uint4 sc_vec[W_PASSES];
+  uint16_t pf_s[W_PASSES];
+#pragma unroll
+  for (int32_t p = 0; p < W_PASSES; ++p) {
+    pf_q[p] = make_uint4(0u, 0u, 0u, 0u);
+    sc_vec[p] = make_uint4(0u, 0u, 0u, 0u);
+    pf_s[p] = 0u;
+  }
+
+  auto fetch_w = [&](int32_t g) __attribute__((always_inline)) {
+#pragma unroll
+    for (int32_t p = 0; p < W_PASSES; ++p) {
+      if (wp[p]) {
+        pf_q[p] = muse_ld_cs_v4_u32(&wp[p][g * 4 + wb]);
+        if (wb == 0) {
+          if (sc_aligned8) {
+            if ((g & 7) == 0 || g == g_stagger) {
+              sc_vec[p] = *reinterpret_cast<const uint4*>(&sp[p][g & ~7]);
+            }
+            pf_s[p] = muse_extract_u16_from_u4(sc_vec[p], g & 7);
+          } else {
+            pf_s[p] = sp[p][g];
+          }
+        }
+      }
+    }
+  };
+
+  fetch_w(g_stagger);
+#pragma unroll 1
+  for (int32_t gs = 0; gs < n_grp; ++gs) {
+    int32_t g = gs + g_stagger;
+    if (g >= n_grp) g -= n_grp;
+    const uint4 xv = (ar < M)
+        ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(ar) * K + (g << 7) + (ac << 4))
+        : make_uint4(0u, 0u, 0u, 0u);
+    uint2 xhi, xlo;
+    muse_split_i8x16_to_hilo_u2(xv, xhi, xlo);
+    sA_hi[ar][ac] = xhi;
+    sA_lo[ar][ac] = xlo;
+#pragma unroll
+    for (int32_t p = 0; p < W_PASSES; ++p) sB[p * W_ROWS + wr0][wb] = pf_q[p];
+    if (tid < M_TILE) {
+      sAd[tid] = (tid < M) ? x_qd[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
+      sAg[tid] = (tid < M) ? x_gsum[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
+    }
+    if (wb == 0) {
+#pragma unroll
+      for (int32_t p = 0; p < W_PASSES; ++p) {
+        sBd[p * W_ROWS + wr0] = dev_f16_to_f32(pf_s[p]);
+      }
+    }
+    __syncthreads();
+    if (gs + 1 < n_grp) {
+      int32_t gn = g + 1;
+      if (gn >= n_grp) gn -= n_grp;
+      fetch_w(gn);
+    }
+
+    const float hs0 = sBd[n_base + l16];
+    i32_vec8_t zhi = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int32_t u = 0; u < 4; ++u) {
+      const uint4 ub = sB[n_base + l16][u];
+      const uint2 ah0 = sA_hi[m_base + l16][u * 2 + 0];
+      const uint2 ah1 = sA_hi[m_base + l16][u * 2 + 1];
+      zhi = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(
+          true, i32_vec2_t{static_cast<int32_t>(ah0.x), static_cast<int32_t>(ah0.y)},
+          true, i32_vec2_t{static_cast<int32_t>(ub.x), static_cast<int32_t>(ub.y)}, zhi, false);
+      zhi = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(
+          true, i32_vec2_t{static_cast<int32_t>(ah1.x), static_cast<int32_t>(ah1.y)},
+          true, i32_vec2_t{static_cast<int32_t>(ub.z), static_cast<int32_t>(ub.w)}, zhi, false);
+    }
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
       const int32_t mr = m_base + k * 2 + lhi;
-      acc0[k] = fmaf(hs0 * sAd[cur][mr], static_cast<float>(z0[k]) + sAg[cur][mr], acc0[k]);
+      acc0[k] = fmaf(hs0 * sAd[mr], static_cast<float>(zhi[k] << 4) + sAg[mr], acc0[k]);
     }
-#endif
-
-    if (has_next) {
-      unpack_w_to_sb(nxt, pf_q, pf_s);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-      muse_cuda_cp_async_wait<0>();
-#endif
-      __syncthreads();
+    i32_vec8_t zlo = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int32_t u = 0; u < 4; ++u) {
+      const uint4 ub = sB[n_base + l16][u];
+      const uint2 al0 = sA_lo[m_base + l16][u * 2 + 0];
+      const uint2 al1 = sA_lo[m_base + l16][u * 2 + 1];
+      zlo = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(
+          false, i32_vec2_t{static_cast<int32_t>(al0.x), static_cast<int32_t>(al0.y)},
+          true, i32_vec2_t{static_cast<int32_t>(ub.x), static_cast<int32_t>(ub.y)}, zlo, false);
+      zlo = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(
+          false, i32_vec2_t{static_cast<int32_t>(al1.x), static_cast<int32_t>(al1.y)},
+          true, i32_vec2_t{static_cast<int32_t>(ub.z), static_cast<int32_t>(ub.w)}, zlo, false);
     }
-  }
-
-#if defined(__CUDACC__)
 #pragma unroll
-  for (int32_t t = 0; t < 2; ++t) {
-    muse_cuda_store_m16n8(y, M, N, m_base, wg_n + n_base + t * 8, gid, tid4, acc[t], add_res);
+    for (int32_t k = 0; k < 8; ++k) {
+      const int32_t mr = m_base + k * 2 + lhi;
+      acc0[k] = fmaf(hs0 * sAd[mr], static_cast<float>(zlo[k]), acc0[k]);
+    }
+    __syncthreads();
   }
-#else
+
   const int32_t out_n0 = wg_n + n_base + l16;
   if (out_n0 < N) {
 #pragma unroll
@@ -843,6 +864,98 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_muse_had128s4_wmma32_int8
       }
     }
   }
+}
+#endif
+
+// Deterministic Split-K partial-sum reduction (zero atomics, graph-exact).
+// Grid: (((M * N + 3) / 4 + 255) / 256, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_splitk_reduce(
+    const float* __restrict__ partial,
+    float* __restrict__ y,
+    int32_t total,
+    int32_t k_splits) {
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t i4 = tid * 4;
+  if (i4 >= total) return;
+  if ((total & 3) == 0 && i4 + 3 < total) {
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int32_t s = 0; s < k_splits; ++s) {
+      const float4 v = *reinterpret_cast<const float4*>(
+          partial + static_cast<size_t>(s) * static_cast<size_t>(total) + i4);
+      acc.x += v.x;
+      acc.y += v.y;
+      acc.z += v.z;
+      acc.w += v.w;
+    }
+    *reinterpret_cast<float4*>(y + i4) = acc;
+  } else {
+    for (int32_t i = i4; i < total && i < i4 + 4; ++i) {
+      float acc = 0.f;
+      for (int32_t s = 0; s < k_splits; ++s) {
+        acc += partial[static_cast<size_t>(s) * static_cast<size_t>(total) + i];
+      }
+      y[i] = acc;
+    }
+  }
+}
+
+// Grid:
+//   CUDA: ((N + 63) / 64, k_splits, 1), Block: 256.
+//   AMD:  ((N + 63) / 64, 1, 1),        Block: 128.
+#if defined(__CUDACC__)
+extern "C" __global__ void __launch_bounds__(256, 4) k_muse_had128s4_wmma16_int8(
+#else
+extern "C" __global__ void __launch_bounds__(128) k_muse_had128s4_wmma16_int8(
+#endif
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ x_gsum,
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_res) {
+#if defined(__CUDACC__)
+  muse_had128s4_regb_mma_body<16, 8, 2, 2>(
+      w_q4, w_sc, sc_stride, x_q8, x_qd, x_gsum, y, M, N, K, add_res);
+#else
+  muse_had128s4_amd_iu4_slice_body<16>(
+      w_q4, w_sc, sc_stride, x_q8, x_qd, x_gsum, y, M, N, K, add_res);
+#endif
+}
+
+// Grid:
+//   CUDA: ((N + 63) / 64, k_splits, 1), Block: 256.
+//   AMD:  ((N + 63) / 64, 1, 1),        Block: 256.
+#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void __launch_bounds__(256, 3) k_muse_had128s4_wmma32_int8(
+#else
+extern "C" __global__ void __launch_bounds__(256, 4) k_muse_had128s4_wmma32_int8(
+#endif
+#else
+extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_wmma32_int8(
+#endif
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ x_gsum,
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_res) {
+#if defined(__CUDACC__)
+  muse_had128s4_regb_mma_body<32, 8, 2, 2>(
+      w_q4, w_sc, sc_stride, x_q8, x_qd, x_gsum, y, M, N, K, add_res);
+#else
+  muse_had128s4_amd_iu4_slice_body<32>(
+      w_q4, w_sc, sc_stride, x_q8, x_qd, x_gsum, y, M, N, K, add_res);
 #endif
 }
 
