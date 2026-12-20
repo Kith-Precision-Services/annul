@@ -1303,6 +1303,709 @@ void run_kv_pool_and_b32_test(
   });
 }
 
+float cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+  assert(a.size() == b.size());
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+    nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+  }
+  const double den = std::sqrt(na) * std::sqrt(nb);
+  return den > 0.0 ? static_cast<float>(dot / den) : 0.0f;
+}
+
+struct TypedStTensor {
+  std::string name;
+  std::string dtype;  // "F32", "BF16", "F16"
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+void write_bytes_file(const std::filesystem::path& p, const std::vector<uint8_t>& b) {
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  assert(out.good());
+  if (!b.empty()) out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+  assert(out.good());
+}
+
+const solospec::SafetensorsTensorView* find_st_tensor(
+    const solospec::SafetensorsView& sv,
+    std::string_view name) {
+  for (const auto& tv : sv.tensors()) {
+    if (tv.name == name) return &tv;
+  }
+  return nullptr;
+}
+
+std::vector<uint8_t> serialize_safetensors_typed(const std::vector<TypedStTensor>& ts) {
+  std::ostringstream hdr;
+  hdr << "{";
+  size_t off = 0;
+  for (size_t i = 0; i < ts.size(); ++i) {
+    if (i > 0) hdr << ",";
+    const auto& t = ts[i];
+    hdr << "\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
+    for (size_t j = 0; j < t.shape.size(); ++j) {
+      if (j > 0) hdr << ",";
+      hdr << t.shape[j];
+    }
+    hdr << "],\"data_offsets\":[" << off << "," << (off + t.bytes.size()) << "]}";
+    off += t.bytes.size();
+  }
+  hdr << "}";
+  std::string hstr = hdr.str();
+  while ((hstr.size() % 8u) != 0u) hstr.push_back(' ');
+  const uint64_t hlen = hstr.size();
+  std::vector<uint8_t> out(8u + hlen + off);
+  std::memcpy(out.data(), &hlen, 8u);
+  std::memcpy(out.data() + 8u, hstr.data(), hlen);
+  size_t cur = 8u + hlen;
+  for (const auto& t : ts) {
+    std::memcpy(out.data() + cur, t.bytes.data(), t.bytes.size());
+    cur += t.bytes.size();
+  }
+  return out;
+}
+
+TypedStTensor make_typed_tensor(
+    const std::string& name,
+    const std::string& dtype,
+    std::vector<int64_t> shape,
+    const std::vector<float>& vals) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= static_cast<size_t>(d);
+  assert(vals.size() == n);
+  TypedStTensor t{name, dtype, std::move(shape), {}};
+  if (dtype == "F32") {
+    t.bytes.resize(n * 4u);
+    std::memcpy(t.bytes.data(), vals.data(), n * 4u);
+  } else if (dtype == "BF16") {
+    t.bytes.resize(n * 2u);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(t.bytes.data());
+    for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(vals[i]);
+  } else if (dtype == "F16") {
+    t.bytes.resize(n * 2u);
+    for (size_t i = 0; i < n; ++i) {
+      quant::store_le16(t.bytes.data() + 2u * i, quant::f32_to_f16(vals[i]));
+    }
+  } else {
+    assert(false && "unsupported test dtype");
+  }
+  return t;
+}
+
+struct MergedSiteSpec {
+  int32_t layer = 0;
+  std::string proj;  // "q_proj", "k_proj", "v_proj", "o_proj", "self_attn.gate_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
+  int32_t rank = 0;
+  int32_t in_dim = 0;
+  int32_t out_dim = 0;
+  float scale = 1.0f;
+  std::vector<float> a;  // [rank, in_dim] (stored after rounding to tensor dtype)
+  std::vector<float> b;  // [out_dim, rank]
+};
+
+std::vector<float> round_vec_to_dtype(const std::vector<float>& src, const std::string& dtype) {
+  std::vector<float> out(src.size(), 0.0f);
+  if (dtype == "F32") return src;
+  if (dtype == "BF16") {
+    for (size_t i = 0; i < src.size(); ++i) {
+      const uint32_t bits = static_cast<uint32_t>(f32_to_bf16(src[i])) << 16u;
+      std::memcpy(&out[i], &bits, 4u);
+    }
+    return out;
+  }
+  if (dtype == "F16") {
+    for (size_t i = 0; i < src.size(); ++i) {
+      const uint16_t h = quant::f32_to_f16(src[i]);
+      out[i] = quant::f16_to_f32(h);
+    }
+    return out;
+  }
+  assert(false);
+  return out;
+}
+
+// Builds an exact FP32 reference weight map (with LoRA deltas merged in FP32) from the synthetic base safetensors.
+std::vector<float> host_fp32_merged_forward(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& base_blob,
+    const std::vector<MergedSiteSpec>& sites,
+    const std::vector<int32_t>& tokens,
+    int32_t base_pos = 0,
+    const std::vector<std::vector<float>>* kv_in_k = nullptr,
+    const std::vector<std::vector<float>>* kv_in_v = nullptr,
+    std::vector<std::vector<float>>* kv_out_k = nullptr,
+    std::vector<std::vector<float>>* kv_out_v = nullptr) {
+  solospec::SafetensorsView sv;
+  std::string err;
+  assert(solospec::SafetensorsView::from_owned_buffer(base_blob, sv, err));
+
+  auto load_f32 = [&](const std::string& name) -> std::vector<float> {
+    const auto* tv = find_st_tensor(sv, name);
+    assert(tv != nullptr);
+    size_t n = 1;
+    for (int64_t d : tv->shape) n *= static_cast<size_t>(d);
+    std::vector<float> dst(n);
+    const auto dt = solospec::safetensors_to_lora_dtype(tv->dtype);
+    assert(dt.has_value());
+    const int32_t rows = (tv->shape.size() == 2) ? static_cast<int32_t>(tv->shape[0]) : 1;
+    const int32_t cols = (tv->shape.size() == 2) ? static_cast<int32_t>(tv->shape[1]) : static_cast<int32_t>(n);
+    for (int32_t r = 0; r < rows; ++r) {
+      assert(solospec::decode_lora_row_f32(tv->data, tv->n_bytes(), *dt, r, cols, dst.data() + static_cast<size_t>(r) * cols));
+    }
+    return dst;
+  };
+  auto load_merged = [&](int32_t l, const std::string& proj_key, const std::string& full_name,
+                         int32_t out_d, int32_t in_d) -> std::vector<float> {
+    std::vector<float> w = load_f32(full_name);
+    for (const auto& s : sites) {
+      if (s.layer != l || s.proj != proj_key) continue;
+      assert(s.in_dim == in_d && s.out_dim == out_d);
+      for (int32_t o = 0; o < out_d; ++o) {
+        for (int32_t i = 0; i < in_d; ++i) {
+          double d = 0.0;
+          for (int32_t r = 0; r < s.rank; ++r) {
+            d += static_cast<double>(s.b[static_cast<size_t>(o) * s.rank + r]) *
+                 static_cast<double>(s.a[static_cast<size_t>(r) * in_d + i]);
+          }
+          w[static_cast<size_t>(o) * in_d + i] += static_cast<float>(static_cast<double>(s.scale) * d);
+        }
+      }
+    }
+    return w;
+  };
+  auto rmsnorm = [](const float* x, const float* w, bool centered, float* y, int32_t D, float eps) {
+    double ss = 0.0;
+    for (int32_t i = 0; i < D; ++i) ss += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+    const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(D) + static_cast<double>(eps)));
+    for (int32_t i = 0; i < D; ++i) {
+      const float mult = w ? (centered ? (1.0f + w[i]) : w[i]) : 1.0f;
+      y[i] = x[i] * inv * mult;
+    }
+  };
+  auto matmul = [](const std::vector<float>& W, const float* x, float* y, int32_t M, int32_t N, int32_t K) {
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        const float* wr = W.data() + static_cast<size_t>(n) * K;
+        const float* xr = x + static_cast<size_t>(m) * K;
+        for (int32_t k = 0; k < K; ++k) acc += static_cast<double>(wr[k]) * static_cast<double>(xr[k]);
+        y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+      }
+    }
+  };
+
+  const int32_t M = static_cast<int32_t>(tokens.size());
+  const int32_t D = arch.dim, H = arch.intermediate_size;
+  const int32_t nh = arch.n_heads, nkv = arch.n_kv_heads, hd = arch.head_dim;
+  const int32_t qdim = nh * hd, kvdim = nkv * hd, G = nh / nkv, half_hd = hd / 2;
+
+  const auto emb = load_f32("model.language_model.embed_tokens.weight");
+  std::vector<float> h(static_cast<size_t>(M) * D);
+  for (int32_t m = 0; m < M; ++m) {
+    rmsnorm(emb.data() + static_cast<size_t>(tokens[static_cast<size_t>(m)]) * D,
+            nullptr, false, h.data() + static_cast<size_t>(m) * D, D, arch.rms_norm_eps);
+  }
+  if (kv_out_k) kv_out_k->assign(static_cast<size_t>(arch.n_layers), {});
+  if (kv_out_v) kv_out_v->assign(static_cast<size_t>(arch.n_layers), {});
+
+  for (int32_t l = 0; l < arch.n_layers; ++l) {
+    const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+    const bool swa = arch.is_sliding[static_cast<size_t>(l)];
+    const int32_t swa_win = swa ? arch.sliding_window : 0;
+    const float theta = arch.layer_rope_theta[static_cast<size_t>(l)];
+    const auto in_ln = load_f32(p + "input_layernorm.weight");
+    const auto post_attn_ln = load_f32(p + "post_attention_layernorm.weight");
+    const auto pre_ffn_ln = load_f32(p + "pre_feedforward_layernorm.weight");
+    const auto post_ffn_ln = load_f32(p + "post_feedforward_layernorm.weight");
+    const auto wq = load_merged(l, "q_proj", p + "self_attn.q_proj.weight", qdim, D);
+    const auto wk = load_merged(l, "k_proj", p + "self_attn.k_proj.weight", kvdim, D);
+    const auto wv = load_merged(l, "v_proj", p + "self_attn.v_proj.weight", kvdim, D);
+    const auto wg = load_merged(l, "self_attn.gate_proj", p + "self_attn.gate_proj.weight", qdim, D);
+    const auto wo = load_merged(l, "o_proj", p + "self_attn.o_proj.weight", D, qdim);
+    const auto wmg = load_merged(l, "mlp.gate_proj", p + "mlp.gate_proj.weight", H, D);
+    const auto wmu = load_merged(l, "mlp.up_proj", p + "mlp.up_proj.weight", H, D);
+    const auto wmd = load_merged(l, "mlp.down_proj", p + "mlp.down_proj.weight", D, H);
+
+    std::vector<float> xn(static_cast<size_t>(M) * D);
+    for (int32_t m = 0; m < M; ++m) {
+      rmsnorm(h.data() + static_cast<size_t>(m) * D, in_ln.data(), true,
+              xn.data() + static_cast<size_t>(m) * D, D, arch.rms_norm_eps);
+    }
+    std::vector<float> Q(static_cast<size_t>(M) * qdim), Gate(static_cast<size_t>(M) * qdim);
+    std::vector<float> K(static_cast<size_t>(M) * kvdim), V(static_cast<size_t>(M) * kvdim);
+    matmul(wq, xn.data(), Q.data(), M, qdim, D);
+    matmul(wg, xn.data(), Gate.data(), M, qdim, D);
+    matmul(wk, xn.data(), K.data(), M, kvdim, D);
+    matmul(wv, xn.data(), V.data(), M, kvdim, D);
+
+    const int32_t total_t = base_pos + M;
+    std::vector<float> kc(static_cast<size_t>(total_t) * kvdim, 0.0f);
+    std::vector<float> vc(static_cast<size_t>(total_t) * kvdim, 0.0f);
+    if (kv_in_k && !(*kv_in_k)[static_cast<size_t>(l)].empty()) {
+      std::memcpy(kc.data(), (*kv_in_k)[static_cast<size_t>(l)].data(),
+                  static_cast<size_t>(base_pos) * kvdim * sizeof(float));
+      std::memcpy(vc.data(), (*kv_in_v)[static_cast<size_t>(l)].data(),
+                  static_cast<size_t>(base_pos) * kvdim * sizeof(float));
+    }
+
+    std::vector<float> aout(static_cast<size_t>(M) * qdim, 0.0f);
+    const float sc = 1.0f / std::sqrt(static_cast<float>(hd));
+    for (int32_t m = 0; m < M; ++m) {
+      const int32_t pos = base_pos + m;
+      for (int32_t qh = 0; qh < nh; ++qh) {
+        float* qv = Q.data() + (static_cast<size_t>(m) * nh + qh) * hd;
+        rmsnorm(qv, nullptr, false, qv, hd, arch.rms_norm_eps);
+        for (int32_t d = 0; d < hd; ++d) qv[d] *= arch.qk_scale_factor;
+        if (theta > 0.0f) {
+          for (int32_t d = 0; d < half_hd; ++d) {
+            const float freq = static_cast<float>(pos) * std::pow(theta, -static_cast<float>(2 * d) / hd);
+            const float c = std::cos(freq), sn = std::sin(freq);
+            const float r0 = qv[d] * c - qv[d + half_hd] * sn;
+            const float r1 = qv[d + half_hd] * c + qv[d] * sn;
+            qv[d] = r0; qv[d + half_hd] = r1;
+          }
+        }
+      }
+      for (int32_t kh = 0; kh < nkv; ++kh) {
+        float* kv = K.data() + (static_cast<size_t>(m) * nkv + kh) * hd;
+        rmsnorm(kv, nullptr, false, kv, hd, arch.rms_norm_eps);
+        if (theta > 0.0f) {
+          for (int32_t d = 0; d < half_hd; ++d) {
+            const float freq = static_cast<float>(pos) * std::pow(theta, -static_cast<float>(2 * d) / hd);
+            const float c = std::cos(freq), sn = std::sin(freq);
+            const float r0 = kv[d] * c - kv[d + half_hd] * sn;
+            const float r1 = kv[d + half_hd] * c + kv[d] * sn;
+            kv[d] = r0; kv[d + half_hd] = r1;
+          }
+        }
+        std::memcpy(kc.data() + (static_cast<size_t>(pos) * nkv + kh) * hd, kv,
+                    static_cast<size_t>(hd) * sizeof(float));
+        std::memcpy(vc.data() + (static_cast<size_t>(pos) * nkv + kh) * hd,
+                    V.data() + (static_cast<size_t>(m) * nkv + kh) * hd,
+                    static_cast<size_t>(hd) * sizeof(float));
+      }
+      const int32_t t_end = pos + 1;
+      const int32_t t_start = (swa && t_end > swa_win) ? (t_end - swa_win) : 0;
+      for (int32_t qh = 0; qh < nh; ++qh) {
+        const int32_t kh = qh / G;
+        const float* qv = Q.data() + (static_cast<size_t>(m) * nh + qh) * hd;
+        const float* gv = Gate.data() + (static_cast<size_t>(m) * nh + qh) * hd;
+        float* ov = aout.data() + (static_cast<size_t>(m) * nh + qh) * hd;
+        std::vector<float> scores(static_cast<size_t>(t_end - t_start));
+        float mx = -1e30f;
+        for (int32_t t = t_start; t < t_end; ++t) {
+          const float* kt = kc.data() + (static_cast<size_t>(t) * nkv + kh) * hd;
+          float dot = 0.0f;
+          for (int32_t d = 0; d < hd; ++d) dot += qv[d] * kt[d];
+          scores[static_cast<size_t>(t - t_start)] = dot * sc;
+          mx = std::max(mx, dot * sc);
+        }
+        float sm = 0.0f;
+        for (float& v : scores) { v = std::exp(v - mx); sm += v; }
+        for (int32_t t = t_start; t < t_end; ++t) {
+          const float pr = scores[static_cast<size_t>(t - t_start)] / sm;
+          const float* vt = vc.data() + (static_cast<size_t>(t) * nkv + kh) * hd;
+          for (int32_t d = 0; d < hd; ++d) ov[d] += pr * vt[d];
+        }
+        for (int32_t d = 0; d < hd; ++d) ov[d] *= (1.0f / (1.0f + std::exp(-gv[d])));
+      }
+    }
+    if (kv_out_k) (*kv_out_k)[static_cast<size_t>(l)] = kc;
+    if (kv_out_v) (*kv_out_v)[static_cast<size_t>(l)] = vc;
+
+    std::vector<float> delta(static_cast<size_t>(M) * D);
+    matmul(wo, aout.data(), delta.data(), M, D, qdim);
+    std::vector<float> pn(static_cast<size_t>(D));
+    for (int32_t m = 0; m < M; ++m) {
+      rmsnorm(delta.data() + static_cast<size_t>(m) * D, post_attn_ln.data(), true, pn.data(), D, arch.post_norm_eps);
+      for (int32_t c = 0; c < D; ++c) h[static_cast<size_t>(m) * D + c] += pn[static_cast<size_t>(c)];
+      rmsnorm(h.data() + static_cast<size_t>(m) * D, pre_ffn_ln.data(), true,
+              xn.data() + static_cast<size_t>(m) * D, D, arch.rms_norm_eps);
+    }
+    std::vector<float> mg(static_cast<size_t>(M) * H), mu(static_cast<size_t>(M) * H);
+    matmul(wmg, xn.data(), mg.data(), M, H, D);
+    matmul(wmu, xn.data(), mu.data(), M, H, D);
+    for (size_t i = 0; i < mg.size(); ++i) mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
+    matmul(wmd, mg.data(), delta.data(), M, D, H);
+    for (int32_t m = 0; m < M; ++m) {
+      rmsnorm(delta.data() + static_cast<size_t>(m) * D, post_ffn_ln.data(), true, pn.data(), D, arch.post_norm_eps);
+      for (int32_t c = 0; c < D; ++c) h[static_cast<size_t>(m) * D + c] += pn[static_cast<size_t>(c)];
+    }
+  }
+  const auto fn = load_f32("model.language_model.norm.weight");
+  const auto lm = load_f32("lm_head.weight");
+  std::vector<float> fh(static_cast<size_t>(D));
+  rmsnorm(h.data() + static_cast<size_t>(M - 1) * D, fn.data(), false, fh.data(), D, arch.rms_norm_eps);
+  std::vector<float> logits(static_cast<size_t>(arch.vocab_size));
+  matmul(lm, fh.data(), logits.data(), 1, arch.vocab_size, D);
+  for (float& x : logits) {
+    x *= arch.output_multiplier;
+    if (arch.final_logit_softcapping > 0.0f) {
+      x = arch.final_logit_softcapping * std::tanh(x / arch.final_logit_softcapping);
+    }
+  }
+  return logits;
+}
+
+void run_runtime_lora_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+  const int32_t D = arch.dim, H = arch.intermediate_size;
+  const int32_t qdim = arch.n_heads * arch.head_dim;
+  const int32_t kvdim = arch.n_kv_heads * arch.head_dim;
+
+  auto make_opts = [&](MuseWeightMode wm, bool use_graphs, const std::vector<MuseRuntimeLoraSpec>& loras = {}) {
+    MuseInitOptions opts{};
+    opts.max_ctx = 128;
+    opts.max_batch = 64;
+    opts.max_slots = 8;
+    opts.elastic_kv = true;
+    opts.use_graphs = use_graphs;
+    opts.weight_mode = wm;
+    opts.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+    opts.runtime_loras = loras;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    return opts;
+  };
+
+  // Compute exact Frobenius norm of a BF16 tensor in base_blob for L48-51 rel_frob ~ 0.9% scaling.
+  auto tensor_frob = [&](const std::string& name) -> double {
+    solospec::SafetensorsView sv;
+    std::string err;
+    assert(solospec::SafetensorsView::from_owned_buffer(blob, sv, err));
+    const auto* tv = find_st_tensor(sv, name);
+    assert(tv != nullptr);
+    const auto dt = solospec::safetensors_to_lora_dtype(tv->dtype);
+    assert(dt.has_value());
+    const int32_t rows = static_cast<int32_t>(tv->shape[0]);
+    const int32_t cols = static_cast<int32_t>(tv->shape[1]);
+    std::vector<float> row(static_cast<size_t>(cols));
+    double ss = 0.0;
+    for (int32_t r = 0; r < rows; ++r) {
+      assert(solospec::decode_lora_row_f32(tv->data, tv->n_bytes(), *dt, r, cols, row.data()));
+      for (float v : row) ss += static_cast<double>(v) * static_cast<double>(v);
+    }
+    return std::sqrt(ss);
+  };
+
+  auto delta_frob = [](const std::vector<float>& a, const std::vector<float>& b,
+                       int32_t out_d, int32_t rank, int32_t in_d, float scale) -> double {
+    double ss = 0.0;
+    for (int32_t o = 0; o < out_d; ++o) {
+      for (int32_t i = 0; i < in_d; ++i) {
+        double d = 0.0;
+        for (int32_t r = 0; r < rank; ++r) {
+          d += static_cast<double>(b[static_cast<size_t>(o) * rank + r]) *
+               static_cast<double>(a[static_cast<size_t>(r) * in_d + i]);
+        }
+        const double v = static_cast<double>(scale) * d;
+        ss += v * v;
+      }
+    }
+    return std::sqrt(ss);
+  };
+
+  // 1. Build adapter directories covering BOTH REPORT.json (o_proj L2-3, rel_frob ~0.9%)
+  //    AND adapter_config.json (all 8 projections, mixed F32/BF16/F16 dtypes, stacked!).
+  TempDirGuard dir_oproj_report("muse_rtlora_oproj");
+  TempDirGuard dir_all_peft("muse_rtlora_all");
+  TempDirGuard dir_stack_report("muse_rtlora_stack");
+  std::vector<MergedSiteSpec> oproj_sites;
+  std::vector<MergedSiteSpec> all_sites;
+  double max_rel_frob = 0.0;
+  {
+    DetRng rng(424242ull);
+    std::vector<TypedStTensor> ts;
+    const int32_t r = 8;
+    const float alpha = 16.0f;
+    const float eff_sc = alpha / static_cast<float>(r);
+    for (int32_t l : {2, 3}) {
+      const std::string base = "base_model.model.model.language_model.layers." + std::to_string(l) + ".self_attn.o_proj.";
+      std::vector<float> av(static_cast<size_t>(r) * qdim), bv(static_cast<size_t>(D) * r);
+      for (float& x : av) x = rng.next_normal(0.05f);
+      for (float& x : bv) x = rng.next_normal(0.05f);
+      const double wf = tensor_frob("model.language_model.layers." + std::to_string(l) + ".self_attn.o_proj.weight");
+      const double df = delta_frob(av, bv, D, r, qdim, eff_sc);
+      const float fix = static_cast<float>((0.009 * wf) / std::max(1e-12, df));
+      for (float& x : bv) x *= fix;
+      const double rf = delta_frob(av, bv, D, r, qdim, eff_sc) / wf;
+      max_rel_frob = std::max(max_rel_frob, rf);
+      ts.push_back(make_typed_tensor(base + "lora_A.weight", "F32", {r, qdim}, av));
+      ts.push_back(make_typed_tensor(base + "lora_B.weight", "F32", {D, r}, bv));
+      oproj_sites.push_back({l, "o_proj", r, qdim, D, eff_sc, av, bv});
+    }
+    write_bytes_file(dir_oproj_report.dir / "adapter_model.safetensors", serialize_safetensors_typed(ts));
+    write_text_file(dir_oproj_report.dir / "REPORT.json",
+                    "{\"rank\":8,\"alpha\":16.0,\"layers\":\"2-3\"}\n");
+  }
+  {
+    DetRng rng(737373ull);
+    std::vector<TypedStTensor> ts;
+    const int32_t r = 4;
+    const float alpha = 8.0f;
+    const float eff_sc = alpha / static_cast<float>(r);
+    struct ProjSpec { std::string key; std::string suf; std::string dt; int32_t in_d; int32_t out_d; float s; };
+    const std::vector<ProjSpec> specs = {
+        {"q_proj", "self_attn.q_proj", "F32", D, qdim, 0.08f},
+        {"k_proj", "self_attn.k_proj", "BF16", D, kvdim, 0.08f},
+        {"v_proj", "self_attn.v_proj", "F16", D, kvdim, 0.08f},
+        {"self_attn.gate_proj", "self_attn.gate_proj", "F32", D, qdim, 0.08f},
+        {"o_proj", "self_attn.o_proj", "F32", qdim, D, 0.04f},
+        {"mlp.gate_proj", "mlp.gate_proj", "BF16", D, H, 0.08f},
+        {"mlp.up_proj", "mlp.up_proj", "F16", D, H, 0.08f},
+        {"mlp.down_proj", "mlp.down_proj", "F32", H, D, 0.05f},
+    };
+    for (int32_t l : {0, 1, 3}) {
+      for (const auto& sp : specs) {
+        const std::string base = "base_model.model.model.language_model.layers." + std::to_string(l) + "." + sp.suf + ".";
+        std::vector<float> av(static_cast<size_t>(r) * sp.in_d), bv(static_cast<size_t>(sp.out_d) * r);
+        for (float& x : av) x = rng.next_normal(sp.s);
+        for (float& x : bv) x = rng.next_normal(sp.s);
+        ts.push_back(make_typed_tensor(base + "lora_A.weight", sp.dt, {r, sp.in_d}, av));
+        ts.push_back(make_typed_tensor(base + "lora_B.weight", sp.dt, {sp.out_d, r}, bv));
+        all_sites.push_back({l, sp.key, r, sp.in_d, sp.out_d, eff_sc,
+                             round_vec_to_dtype(av, sp.dt), round_vec_to_dtype(bv, sp.dt)});
+      }
+    }
+    write_bytes_file(dir_all_peft.dir / "adapter_model.safetensors", serialize_safetensors_typed(ts));
+    write_text_file(dir_all_peft.dir / "adapter_config.json",
+                    "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8.0,"
+                    "\"target_modules\":[\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\",\"gate_proj\",\"up_proj\",\"down_proj\"]}\n");
+  }
+  {
+    // Second stacked adapter (REPORT.json, rank=6, alpha=12.0, user scale=0.5 -> eff=1.0) overlapping o_proj + mlp.gate_proj!
+    DetRng rng(919191ull);
+    std::vector<TypedStTensor> ts;
+    const int32_t r = 6;
+    const float alpha = 12.0f;
+    const float user_sc = 0.5f;
+    const float eff_sc = (alpha / static_cast<float>(r)) * user_sc;
+    for (int32_t l : {1, 3}) {
+      {
+        const std::string base = "model.language_model.layers." + std::to_string(l) + ".self_attn.o_proj.";
+        std::vector<float> av(static_cast<size_t>(r) * qdim), bv(static_cast<size_t>(D) * r);
+        for (float& x : av) x = rng.next_normal(0.04f);
+        for (float& x : bv) x = rng.next_normal(0.04f);
+        ts.push_back(make_typed_tensor(base + "lora_A.weight", "F32", {r, qdim}, av));
+        ts.push_back(make_typed_tensor(base + "lora_B.weight", "F32", {D, r}, bv));
+        all_sites.push_back({l, "o_proj", r, qdim, D, eff_sc, av, bv});
+      }
+      {
+        const std::string base = "model.layers." + std::to_string(l) + ".mlp.gate_proj.";
+        std::vector<float> av(static_cast<size_t>(r) * D), bv(static_cast<size_t>(H) * r);
+        for (float& x : av) x = rng.next_normal(0.05f);
+        for (float& x : bv) x = rng.next_normal(0.05f);
+        ts.push_back(make_typed_tensor(base + "lora_A.weight", "F32", {r, D}, av));
+        ts.push_back(make_typed_tensor(base + "lora_B.weight", "F32", {H, r}, bv));
+        all_sites.push_back({l, "mlp.gate_proj", r, D, H, eff_sc, av, bv});
+      }
+    }
+    write_bytes_file(dir_stack_report.dir / "adapter_model.safetensors", serialize_safetensors_typed(ts));
+    write_text_file(dir_stack_report.dir / "REPORT.json",
+                    "{\"rank\":6,\"alpha\":12.0,\"layers\":\"1,3\"}\n");
+  }
+
+  // 2. Negative loader validation tests (missing config, missing alpha, rank mismatch, ambiguous gate_proj, bad dims, OOR layer)
+  run_isolated([&]() {
+    MuseGlimmerEngine eng;
+    std::string err;
+    assert(init_engine_with_retry(eng, make_opts(MuseWeightMode::Bf16, false), err));
+    assert(eng.load_from_memory(blob, arch, err));
+
+    // Optional external adapter dir without adapter_config.json / REPORT.json must fail loudly.
+    if (const char* nocfg_env = std::getenv("ANNUL_MUSE_TEST_NO_CFG_LORA_DIR");
+        nocfg_env && nocfg_env[0] != '\0' && std::filesystem::is_directory(nocfg_env)) {
+      assert(!eng.load_runtime_loras({{std::string(nocfg_env), 1.0f}}, err));
+      assert(err.find("adapter_config.json") != std::string::npos || err.find("REPORT.json") != std::string::npos);
+    }
+
+    auto make_minimal_o_st = [&](int32_t layer, int32_t r_a, int32_t r_b, int32_t in_d, int32_t out_d,
+                                 const std::string& mid_name) {
+      std::vector<float> av(static_cast<size_t>(r_a) * in_d, 0.01f);
+      std::vector<float> bv(static_cast<size_t>(out_d) * r_b, 0.01f);
+      return serialize_safetensors_typed({
+          make_typed_tensor("model.language_model.layers." + std::to_string(layer) + "." + mid_name + ".lora_A.weight",
+                            "F32", {r_a, in_d}, av),
+          make_typed_tensor("model.language_model.layers." + std::to_string(layer) + "." + mid_name + ".lora_B.weight",
+                            "F32", {out_d, r_b}, bv),
+      });
+    };
+
+    // Missing config file
+    TempDirGuard bad_nocfg("muse_rtlora_nocfg");
+    write_bytes_file(bad_nocfg.dir / "adapter_model.safetensors", make_minimal_o_st(0, 4, 4, qdim, D, "self_attn.o_proj"));
+    assert(!eng.load_runtime_loras({{bad_nocfg.dir.string(), 1.0f}}, err));
+
+    // adapter_config.json missing lora_alpha (must NOT infer alpha=r!)
+    TempDirGuard bad_peft_noalpha("muse_rtlora_pnoa");
+    write_bytes_file(bad_peft_noalpha.dir / "adapter_model.safetensors", make_minimal_o_st(0, 4, 4, qdim, D, "self_attn.o_proj"));
+    write_text_file(bad_peft_noalpha.dir / "adapter_config.json", "{\"peft_type\":\"LORA\",\"r\":4}\n");
+    assert(!eng.load_runtime_loras({{bad_peft_noalpha.dir.string(), 1.0f}}, err));
+
+    // REPORT.json missing alpha (must NOT infer alpha=rank!)
+    TempDirGuard bad_rep_noalpha("muse_rtlora_rnoa");
+    write_bytes_file(bad_rep_noalpha.dir / "adapter_model.safetensors", make_minimal_o_st(0, 4, 4, qdim, D, "self_attn.o_proj"));
+    write_text_file(bad_rep_noalpha.dir / "REPORT.json", "{\"rank\":4}\n");
+    assert(!eng.load_runtime_loras({{bad_rep_noalpha.dir.string(), 1.0f}}, err));
+
+    // Rank mismatch in adapter_config.json (config r=4 vs tensor r=8)
+    TempDirGuard bad_peft_rmis("muse_rtlora_prmis");
+    write_bytes_file(bad_peft_rmis.dir / "adapter_model.safetensors", make_minimal_o_st(0, 8, 8, qdim, D, "self_attn.o_proj"));
+    write_text_file(bad_peft_rmis.dir / "adapter_config.json", "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8.0}\n");
+    assert(!eng.load_runtime_loras({{bad_peft_rmis.dir.string(), 1.0f}}, err));
+
+    // Rank mismatch in REPORT.json (config rank=4 vs tensor B rank=8)
+    TempDirGuard bad_rep_rmis("muse_rtlora_rrmis");
+    write_bytes_file(bad_rep_rmis.dir / "adapter_model.safetensors", make_minimal_o_st(0, 4, 8, qdim, D, "self_attn.o_proj"));
+    write_text_file(bad_rep_rmis.dir / "REPORT.json", "{\"rank\":4,\"alpha\":8.0}\n");
+    assert(!eng.load_runtime_loras({{bad_rep_rmis.dir.string(), 1.0f}}, err));
+
+    // Ambiguous bare gate_proj
+    TempDirGuard bad_amb_gate("muse_rtlora_ambg");
+    write_bytes_file(bad_amb_gate.dir / "adapter_model.safetensors", make_minimal_o_st(0, 4, 4, D, H, "gate_proj"));
+    write_text_file(bad_amb_gate.dir / "REPORT.json", "{\"rank\":4,\"alpha\":8.0}\n");
+    assert(!eng.load_runtime_loras({{bad_amb_gate.dir.string(), 1.0f}}, err));
+
+    // Out-of-range layer index
+    TempDirGuard bad_oor("muse_rtlora_oor");
+    write_bytes_file(bad_oor.dir / "adapter_model.safetensors", make_minimal_o_st(arch.n_layers, 4, 4, qdim, D, "self_attn.o_proj"));
+    write_text_file(bad_oor.dir / "REPORT.json", "{\"rank\":4,\"alpha\":8.0}\n");
+    assert(!eng.load_runtime_loras({{bad_oor.dir.string(), 1.0f}}, err));
+
+    // Wrong in_dim
+    TempDirGuard bad_dim("muse_rtlora_dim");
+    write_bytes_file(bad_dim.dir / "adapter_model.safetensors", make_minimal_o_st(0, 4, 4, qdim - 8, D, "self_attn.o_proj"));
+    write_text_file(bad_dim.dir / "REPORT.json", "{\"rank\":4,\"alpha\":8.0}\n");
+    assert(!eng.load_runtime_loras({{bad_dim.dir.string(), 1.0f}}, err));
+
+    assert(!eng.has_runtime_lora());
+    std::printf("[runtime-lora-loader] PASS: adapter_config/REPORT negative gates verified!\n");
+  });
+
+  // 3. Exact FP32 parity test helper across M=16 prefill, M=1 decode, M=20 FA2 prefill, B=4 batched decode, graphs=off/on
+  const std::vector<int32_t> prompt16 = {3, 17, 42, 7, 99, 11, 64, 5, 28, 71, 13, 88, 2, 55, 36, 101};
+  const std::vector<int32_t> prompt20 = {3, 17, 42, 7, 99, 11, 64, 5, 28, 71, 13, 88, 2, 55, 36, 101, 19, 77, 44, 6};
+  const int32_t dec_tok = 23;
+  const std::vector<std::vector<int32_t>> b4_prompts = {
+      {5, 19, 42, 7}, {12, 33, 8, 91, 4}, {61, 2, 17}, {99, 45, 30, 11, 83, 6}};
+  const std::vector<int32_t> b4_next = {14, 29, 53, 72};
+
+  auto check_exact_parity = [&](const std::string& label,
+                                const std::vector<MuseRuntimeLoraSpec>& specs,
+                                const std::vector<MergedSiteSpec>& ref_sites) {
+    std::vector<std::vector<float>> ref_k, ref_v;
+    const auto ref_p16 = host_fp32_merged_forward(arch, blob, ref_sites, prompt16, 0, nullptr, nullptr, &ref_k, &ref_v);
+    const auto ref_m1 = host_fp32_merged_forward(arch, blob, ref_sites, {dec_tok}, 16, &ref_k, &ref_v);
+    const auto ref_p20 = host_fp32_merged_forward(arch, blob, ref_sites, prompt20, 0);
+    std::vector<float> ref_b4;
+    for (int32_t b = 0; b < 4; ++b) {
+      std::vector<std::vector<float>> bk, bv;
+      (void)host_fp32_merged_forward(arch, blob, ref_sites, b4_prompts[static_cast<size_t>(b)], 0, nullptr, nullptr, &bk, &bv);
+      const auto bl = host_fp32_merged_forward(arch, blob, ref_sites, {b4_next[static_cast<size_t>(b)]},
+                                               static_cast<int32_t>(b4_prompts[static_cast<size_t>(b)].size()), &bk, &bv);
+      ref_b4.insert(ref_b4.end(), bl.begin(), bl.end());
+    }
+    const auto base_m1 = host_fp32_merged_forward(arch, blob, {}, {dec_tok}, 16, &ref_k, &ref_v);
+
+    std::vector<float> lg_off_p16, lg_off_m1, lg_off_p20, lg_off_b4;
+    std::vector<float> lg_on_p16, lg_on_m1, lg_on_p20, lg_on_b4;
+    auto run_engine = [&](bool use_graphs, std::vector<float>& op16, std::vector<float>& om1,
+                          std::vector<float>& op20, std::vector<float>& ob4) {
+      MuseGlimmerEngine eng;
+      std::string err;
+      assert(init_engine_with_retry(eng, make_opts(MuseWeightMode::Bf16, use_graphs, specs), err));
+      assert(eng.load_from_memory(blob, arch, err));
+      assert(eng.has_runtime_lora() && eng.runtime_lora_infos().size() == specs.size());
+      int32_t tok = -1;
+      assert(eng.prefill_slot(0, prompt16, tok, &op16, err));
+      assert(eng.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &om1, err));
+      assert(eng.prefill_slot(1, prompt20, tok, &op20, err));
+      for (int32_t b = 0; b < 4; ++b) {
+        assert(eng.prefill_slot(2 + b, b4_prompts[static_cast<size_t>(b)], tok, nullptr, err));
+      }
+      const std::vector<int32_t> bs = {2, 3, 4, 5};
+      std::vector<int32_t> out_t;
+      assert(eng.decode_slots_batch(bs, b4_next, out_t, &ob4, err));
+    };
+    run_isolated([&]() { run_engine(false, lg_off_p16, lg_off_m1, lg_off_p20, lg_off_b4); });
+    run_isolated([&]() { run_engine(true, lg_on_p16, lg_on_m1, lg_on_p20, lg_on_b4); });
+
+    const float md_p16 = max_abs_diff(lg_on_p16, ref_p16);
+    const float md_m1 = max_abs_diff(lg_on_m1, ref_m1);
+    const float md_p20 = max_abs_diff(lg_on_p20, ref_p20);
+    const float md_b4 = max_abs_diff(lg_on_b4, ref_b4);
+    const float cos_p16 = cosine_similarity(lg_on_p16, ref_p16);
+    const float cos_m1 = cosine_similarity(lg_on_m1, ref_m1);
+    const float cos_p20 = cosine_similarity(lg_on_p20, ref_p20);
+    const float cos_b4 = cosine_similarity(lg_on_b4, ref_b4);
+    const float md_graph = std::max({max_abs_diff(lg_on_p16, lg_off_p16), max_abs_diff(lg_on_m1, lg_off_m1),
+                                     max_abs_diff(lg_on_p20, lg_off_p20), max_abs_diff(lg_on_b4, lg_off_b4)});
+    const float diff_vs_base = max_abs_diff(lg_on_m1, base_m1);
+    std::printf("[%s] M16(md=%.2e cos=%.6f) M1(md=%.2e cos=%.6f) FA2_M20(md=%.2e cos=%.6f) B4(md=%.2e cos=%.6f) graph=%.2e vs_base=%.2e\n",
+                label.c_str(), md_p16, cos_p16, md_m1, cos_m1, md_p20, cos_p20, md_b4, cos_b4, md_graph, diff_vs_base);
+    assert(diff_vs_base > 1e-4f);
+    assert(md_graph <= 1e-5f);
+    // BF16 base GEMV/WMMA on GPU rounds intermediate matmul activations to BF16/FP16; host-ref matches FP32 tightly.
+    const float max_tol =
+#if ANNUL_MUSE_HAS_GPU
+        2.5e-2f;
+#else
+        1e-4f;
+#endif
+    assert(md_p16 < max_tol && md_m1 < max_tol && md_p20 < max_tol && md_b4 < max_tol);
+    assert(cos_p16 > 0.9999f && cos_m1 > 0.9999f && cos_p20 > 0.9999f && cos_b4 > 0.9999f);
+  };
+
+  std::printf("[runtime-lora] L2-3 o_proj REPORT.json rel_frob=%.5f\n", max_rel_frob);
+  check_exact_parity("rtlora-oproj-bf16", {{dir_oproj_report.dir.string(), 1.0f}}, oproj_sites);
+  check_exact_parity("rtlora-all8-stacked-bf16",
+                     {{dir_all_peft.dir.string(), 1.0f}, {dir_stack_report.dir.string(), 0.5f}},
+                     all_sites);
+
+  // 4. MXFP4 M=1 fused-MLP bypass + graph parity + SoloSpec stacking check
+  run_isolated([&]() {
+    MuseGlimmerEngine eng_base, eng_gu, eng_gu_2x;
+    std::string err;
+    assert(init_engine_with_retry(eng_base, make_opts(MuseWeightMode::Mxfp4, true), err));
+    assert(eng_base.load_from_memory(blob, arch, err));
+    assert(init_engine_with_retry(eng_gu, make_opts(MuseWeightMode::Mxfp4, true,
+                                  {{dir_all_peft.dir.string(), 1.0f}}), err));
+    assert(eng_gu.load_from_memory(blob, arch, err));
+    assert(init_engine_with_retry(eng_gu_2x, make_opts(MuseWeightMode::Mxfp4, false,
+                                  {{dir_all_peft.dir.string(), 2.0f}}), err));
+    assert(eng_gu_2x.load_from_memory(blob, arch, err));
+
+    std::vector<float> lb, lg1, lg2;
+    int32_t tok = -1;
+    assert(eng_base.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
+    assert(eng_base.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lb, err));
+    assert(eng_gu.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
+    assert(eng_gu.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lg1, err));
+    assert(eng_gu_2x.prefill_slot(0, std::span<const int32_t>(prompt16.data(), 4), tok, nullptr, err));
+    assert(eng_gu_2x.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), tok, &lg2, err));
+    const float d1 = max_abs_diff(lg1, lb);
+    const float d2 = max_abs_diff(lg2, lb);
+    assert(d1 > 1e-3f && d2 > d1 * 1.1f);
+
+    // Check SoloSpec + Runtime LoRA independent stacking on draft pass.
+    TempDirGuard dir_ss("muse_rtlora_ss");
+    build_solospec_peft_dir(dir_ss.dir, arch, {0, 1, 2, 3}, 0.08f);
+    assert(eng_gu.load_solospec_adapter(dir_ss.dir, err));
+    std::vector<float> draft_both, draft_ss_only;
+    assert(eng_gu.forward_solospec_draft(0, dec_tok, 0, nullptr, draft_both, nullptr, err));
+    assert(eng_base.load_solospec_adapter(dir_ss.dir, err));
+    assert(eng_base.forward_solospec_draft(0, dec_tok, 0, nullptr, draft_ss_only, nullptr, err));
+    const float d_stack = max_abs_diff(draft_both, draft_ss_only);
+    assert(d_stack > 1e-3f);
+    std::printf("[rtlora-mxfp4-stack] PASS: M=1 bypass d1=%.2e d2=%.2e solospec_stack_diff=%.2e\n",
+                d1, d2, d_stack);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -1330,7 +2033,10 @@ int main() {
   const bool run_bf16 = (!mode_env || std::strcmp(mode_env, "bf16") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_mxfp4 = (!mode_env || std::strcmp(mode_env, "mxfp4") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_tq4 = (!mode_env || std::strcmp(mode_env, "tq4") == 0 || std::strcmp(mode_env, "all") == 0);
-  if (run_bf16) run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });
+  if (run_bf16) {
+    run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });
+    run_runtime_lora_test(arch, blob, hsaco_env);
+  }
   if (run_mxfp4) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "MXFP4-FP16KV"); });
     run_graph_and_fa2_parity_test(arch, blob, MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "MXFP4-FP16KV");
