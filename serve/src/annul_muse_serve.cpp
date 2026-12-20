@@ -86,6 +86,7 @@ struct CliOptions {
   bool kv_pool_tokens_set{false};
   int32_t min_free_ram_mib{8192};
   int32_t max_active_decode{0};
+  int32_t min_active_decode{1};
   double min_slot_tps{10.0};
   std::string keep_bf16_o_proj;
   std::vector<kps::keel::MuseRuntimeLoraSpec> runtime_loras;
@@ -149,6 +150,7 @@ void print_usage(const char* argv0) {
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
       << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
+      << "  --min-active-decode <K> Hard floor for governor active decode callers 1..64 (default: 1)\n"
       << "  --min-slot-tps <F>     Min per-slot tok/s floor for active concurrency (default: 10.0, 0=off)\n"
       << "  --swa-ring-cap <N>     SWA KV ring capacity per slot (0 = auto 4096)\n"
       << "  --elastic-kv           Demand-backed reclaimable KV bands (default: on)\n"
@@ -359,6 +361,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--max-active-decode") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --max-active-decode (0..64)"; return false; }
       opts.max_active_decode = static_cast<int32_t>(n);
+    } else if (arg == "--min-active-decode") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --min-active-decode (1..64)"; return false; }
+      opts.min_active_decode = static_cast<int32_t>(n);
     } else if (arg == "--min-slot-tps") {
       double d = 0.0; if (!parse_f64(need_val(arg), d) || d < 0.0 || d > 100000.0) { err = "invalid --min-slot-tps"; return false; }
       opts.min_slot_tps = d;
@@ -2947,6 +2952,115 @@ void apply_eff_cap_fair(std::vector<int32_t>& active_sids, size_t eff_cap, size_
   active_sids.resize(eff_cap);
 }
 
+// Adaptive decode concurrency governor with a flat-slope contention guard:
+// shrinking B only helps when B itself saturates compute/KV; under external
+// shared-bus DRAM contention, per-slot tok/s stays flat (< +5% gain), so we
+// halt further shrinking instead of collapsing active concurrency to 1.
+struct DecodeConcurrencyGovernor {
+  int32_t hard_cap{1};
+  int32_t min_active{1};
+  int32_t dynamic_cap{1};
+  double min_slot_tps{10.0};
+  bool use_graphs{true};
+  bool active{false};
+
+  int32_t cur_b{0};
+  int32_t steps_at_b{0};
+  int32_t probe_cooldown{0};
+  double ewma_ms{0.0};
+  double last_slot_tps{0.0};
+  int32_t last_shrink_from_b{0};
+  double last_shrink_from_tps{0.0};
+
+  void init(
+      int32_t max_slots,
+      int32_t opt_max_active_decode,
+      int32_t opt_min_active_decode,
+      double opt_min_slot_tps,
+      bool opt_use_graphs) noexcept {
+    const int32_t slots = std::max(1, max_slots);
+    hard_cap = (opt_max_active_decode > 0) ? std::min<int32_t>(opt_max_active_decode, slots) : slots;
+    min_active = std::clamp(std::max<int32_t>(1, opt_min_active_decode), 1, hard_cap);
+    min_slot_tps = opt_min_slot_tps;
+    use_graphs = opt_use_graphs;
+    active = (min_slot_tps > 0.0 || opt_max_active_decode > 0);
+    dynamic_cap = (opt_max_active_decode == 0 && min_slot_tps > 0.0)
+                      ? std::max(min_active, std::min<int32_t>(4, hard_cap))
+                      : hard_cap;
+    cur_b = 0;
+    steps_at_b = 0;
+    probe_cooldown = 0;
+    ewma_ms = 0.0;
+    last_slot_tps = 0.0;
+    last_shrink_from_b = 0;
+    last_shrink_from_tps = 0.0;
+  }
+
+  [[nodiscard]] int32_t effective_cap() const noexcept {
+    return active ? std::clamp(dynamic_cap, min_active, hard_cap) : hard_cap;
+  }
+
+  // Returns true if dynamic_cap changed.
+  bool record_step(int32_t b, int32_t tokens_per_slot, double step_ms, int32_t total_demand) noexcept {
+    if (b < 1 || tokens_per_slot <= 0 || !std::isfinite(step_ms) || step_ms <= 0.0) return false;
+    if (b != cur_b) {
+      cur_b = b;
+      steps_at_b = 0;
+      ewma_ms = 0.0;
+    }
+    ++steps_at_b;
+    if (use_graphs && steps_at_b == 1) return false;
+
+    const double ms_per_tok = step_ms / static_cast<double>(tokens_per_slot);
+    ewma_ms = (ewma_ms <= 0.0) ? ms_per_tok : (0.75 * ewma_ms + 0.25 * ms_per_tok);
+    last_slot_tps = 1000.0 / std::max(1e-6, ewma_ms);
+    if (probe_cooldown > 0) --probe_cooldown;
+    if (min_slot_tps <= 0.0) return false;
+
+    if (last_slot_tps >= min_slot_tps) {
+      last_shrink_from_b = 0;
+      last_shrink_from_tps = 0.0;
+    }
+
+    bool changed = false;
+    if (b >= 2 && steps_at_b >= 3 && last_slot_tps < min_slot_tps) {
+      const bool flat_slope =
+          (last_shrink_from_b > 0 && b < last_shrink_from_b &&
+           last_slot_tps < last_shrink_from_tps * 1.05);
+      if (flat_slope) {
+        const int32_t hold = std::clamp(std::max(b, min_active), min_active, hard_cap);
+        if (dynamic_cap < hold) {
+          dynamic_cap = hold;
+          changed = true;
+        }
+      } else {
+        const int32_t scaled = static_cast<int32_t>(
+            std::floor(static_cast<double>(b) * last_slot_tps / min_slot_tps));
+        const int32_t next_cap =
+            std::clamp(std::min(b - 1, std::max(min_active, scaled)), min_active, hard_cap);
+        if (next_cap < dynamic_cap) {
+          last_shrink_from_b = b;
+          last_shrink_from_tps = last_slot_tps;
+          dynamic_cap = next_cap;
+          changed = true;
+        }
+      }
+      steps_at_b = 0;
+      probe_cooldown = 16;
+    } else if (probe_cooldown == 0 && steps_at_b >= 8 &&
+               b == dynamic_cap && dynamic_cap < hard_cap &&
+               total_demand > dynamic_cap &&
+               last_slot_tps >= min_slot_tps * 1.02) {
+      last_shrink_from_b = 0;
+      last_shrink_from_tps = 0.0;
+      ++dynamic_cap;
+      changed = true;
+      steps_at_b = 0;
+    }
+    return changed;
+  }
+};
+
 class MuseScheduler {
  public:
   MuseScheduler(
@@ -2958,13 +3072,9 @@ class MuseScheduler {
         tok_(tok),
         opts_(opts),
         litetree_(litetree),
-        slots_(static_cast<size_t>(std::max(1, engine.max_slots()))),
-        hard_cap_(opts.max_active_decode > 0
-                      ? std::min<int32_t>(opts.max_active_decode, std::max(1, engine.max_slots()))
-                      : std::max(1, engine.max_slots())),
-        dynamic_max_decode_((opts.max_active_decode == 0 && opts.min_slot_tps > 0.0)
-                                ? std::min<int32_t>(4, hard_cap_)
-                                : hard_cap_) {
+        slots_(static_cast<size_t>(std::max(1, engine.max_slots()))) {
+    gov_.init(engine.max_slots(), opts.max_active_decode, opts.min_active_decode,
+              opts.min_slot_tps, opts.use_graphs);
     eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
     refresh_snapshots(0);
     worker_ = std::thread([this]() { worker_loop(); });
@@ -3108,6 +3218,7 @@ class MuseScheduler {
         << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
         << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
         << ",\"max_active_decode\":" << opts_.max_active_decode
+        << ",\"min_active_decode\":" << gov_.min_active
         << ",\"effective_max_active_decode\":" << eff_decode
         << ",\"min_slot_tps\":" << floor_buf
         << ",\"last_slot_tps\":" << tps_buf
@@ -3157,6 +3268,7 @@ class MuseScheduler {
          << ",\"slots_processing\":" << processing
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
+         << ",\"min_active_decode\":" << gov_.min_active
          << ",\"effective_max_active_decode\":" << eff_decode
          << ",\"min_slot_tps\":" << floor_buf
          << ",\"last_slot_tps\":" << tps_buf
@@ -3421,10 +3533,7 @@ class MuseScheduler {
   }
 
   int32_t effective_max_active_decode() const noexcept {
-    if (opts_.min_slot_tps > 0.0 || opts_.max_active_decode > 0) {
-      return std::clamp(dynamic_max_decode_, 1, hard_cap_);
-    }
-    return hard_cap_;
+    return gov_.effective_cap();
   }
 
   void reclaim_idle_slots() {
@@ -3456,41 +3565,13 @@ class MuseScheduler {
   }
 
   void record_decode_step_tps(int32_t b, int32_t tokens_per_slot, double step_ms, int32_t total_demand) {
-    if (b < 1 || tokens_per_slot <= 0 || !std::isfinite(step_ms) || step_ms <= 0.0) return;
-    if (b != gov_cur_b_) {
-      gov_cur_b_ = b;
-      gov_steps_at_b_ = 0;
-      gov_ewma_ms_ = 0.0;
+    const bool changed = gov_.record_step(b, tokens_per_slot, step_ms, total_demand);
+    if (gov_.last_slot_tps > 0.0) {
+      last_slot_tps_.store(gov_.last_slot_tps, std::memory_order_relaxed);
     }
-    ++gov_steps_at_b_;
-    if (opts_.use_graphs && gov_steps_at_b_ == 1) return;
-
-    const double ms_per_tok = step_ms / static_cast<double>(tokens_per_slot);
-    gov_ewma_ms_ = (gov_ewma_ms_ <= 0.0) ? ms_per_tok : (0.75 * gov_ewma_ms_ + 0.25 * ms_per_tok);
-    const double slot_tps = 1000.0 / std::max(1e-6, gov_ewma_ms_);
-    last_slot_tps_.store(slot_tps, std::memory_order_relaxed);
-    if (probe_cooldown_ > 0) --probe_cooldown_;
-    if (opts_.min_slot_tps <= 0.0) return;
-
-    if (b >= 2 && gov_steps_at_b_ >= 3 && slot_tps < opts_.min_slot_tps) {
-      const int32_t scaled = static_cast<int32_t>(
-          std::floor(static_cast<double>(b) * slot_tps / opts_.min_slot_tps));
-      const int32_t next_cap = std::clamp(std::min(b - 1, std::max(1, scaled)), 1, hard_cap_);
-      if (next_cap < dynamic_max_decode_) {
-        dynamic_max_decode_ = next_cap;
-        eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
-        snap_dirty_.store(true, std::memory_order_release);
-      }
-      gov_steps_at_b_ = 0;
-      probe_cooldown_ = 16;
-    } else if (probe_cooldown_ == 0 && gov_steps_at_b_ >= 8 &&
-               b == dynamic_max_decode_ && dynamic_max_decode_ < hard_cap_ &&
-               total_demand > dynamic_max_decode_ &&
-               slot_tps >= opts_.min_slot_tps * 1.02) {
-      ++dynamic_max_decode_;
+    if (changed) {
       eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
       snap_dirty_.store(true, std::memory_order_release);
-      gov_steps_at_b_ = 0;
     }
   }
 
@@ -4013,13 +4094,8 @@ class MuseScheduler {
   std::atomic<uint64_t> total_solospec_carry_hits_{0};
   kps::keel::MuseGlimmerEngine::TreeVerifyCarrySpec verify_carry_spec_{};
   SoloSpecCarryGroupMap verify_carry_groups_{};
-  int32_t hard_cap_{1};
-  int32_t dynamic_max_decode_{1};
-  int32_t gov_cur_b_{0};
-  int32_t gov_steps_at_b_{0};
-  int32_t probe_cooldown_{0};
+  DecodeConcurrencyGovernor gov_{};
   size_t overflow_rr_cursor_{0};
-  double gov_ewma_ms_{0.0};
   class BatchSamplerPool {
    public:
     BatchSamplerPool() = default;
@@ -5151,7 +5227,83 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128)\n";
+  // Verify DecodeConcurrencyGovernor: genuine saturation, DRAM contention flat-slope guard,
+  // recovery climb-back, and --min-active-decode hard floor.
+  {
+    CliOptions gcli{};
+    std::string gerr;
+    const char* ok_argv[] = {"annul_muse_serve", "--self-test", "--min-active-decode", "8"};
+    if (!parse_cli(4, const_cast<char**>(ok_argv), gcli, gerr) || gcli.min_active_decode != 8) {
+      std::cerr << "[annul_muse] self-test failed: --min-active-decode valid parse (" << gerr << ")\n";
+      return 1;
+    }
+    const char* bad_argv[] = {"annul_muse_serve", "--self-test", "--min-active-decode", "0"};
+    if (parse_cli(4, const_cast<char**>(bad_argv), gcli, gerr)) {
+      std::cerr << "[annul_muse] self-test failed: --min-active-decode 0 must fail\n";
+      return 1;
+    }
+
+    // Genuine compute/KV saturation: shrinking lifts slot_tps >=5%, converges to 16.
+    DecodeConcurrencyGovernor gov;
+    gov.init(/*max_slots=*/32, /*max_active=*/32, /*min_active=*/1, /*min_slot_tps=*/8.5, /*use_graphs=*/false);
+    for (int i = 0; i < 3; ++i) gov.record_step(32, 1, 1000.0 / 6.0, 40);
+    if (gov.effective_cap() != 22) {
+      std::cerr << "[annul_muse] self-test failed: sat step1 expected 22 got " << gov.effective_cap() << "\n";
+      return 1;
+    }
+    // 7.8 is +30% over 6.0 -> allowed to shrink further: floor(22 * 7.8 / 8.5) = 20.
+    for (int i = 0; i < 3; ++i) gov.record_step(22, 1, 1000.0 / 7.8, 40);
+    if (gov.effective_cap() != 20) {
+      std::cerr << "[annul_muse] self-test failed: sat step2 expected 20 got " << gov.effective_cap() << "\n";
+      return 1;
+    }
+    // 8.6 >= 8.5 clears shrink memory and holds steadily at 16 when reached.
+    gov.dynamic_cap = 16;
+    for (int i = 0; i < 6; ++i) gov.record_step(16, 1, 1000.0 / 9.2, 40);
+    if (gov.effective_cap() != 16 || gov.last_shrink_from_b != 0) {
+      std::cerr << "[annul_muse] self-test failed: sat should hold at 16 with cleared guard\n";
+      return 1;
+    }
+
+    // External DRAM contention (flat slope): B=20 @ 7.2 -> shrinks once to 16 @ 7.3 (< +5%)
+    // -> halts at 16 (never collapses to 1), then climbs cleanly back to 20+ once cleared.
+    gov.init(/*max_slots=*/32, /*max_active=*/32, /*min_active=*/1, /*min_slot_tps=*/8.5, /*use_graphs=*/false);
+    gov.dynamic_cap = 20;
+    for (int i = 0; i < 3; ++i) gov.record_step(20, 1, 1000.0 / 7.2, 50);
+    if (gov.effective_cap() != 16) {
+      std::cerr << "[annul_muse] self-test failed: contention first shrink expected 16 got " << gov.effective_cap() << "\n";
+      return 1;
+    }
+    for (int i = 0; i < 40; ++i) gov.record_step(16, 1, 1000.0 / 7.3, 50);
+    if (gov.effective_cap() != 16) {
+      std::cerr << "[annul_muse] self-test failed: contention guard collapsed to " << gov.effective_cap() << "\n";
+      return 1;
+    }
+    for (int target = 17; target <= 20; ++target) {
+      for (int i = 0; i < 32; ++i) {
+        gov.record_step(gov.effective_cap(), 1, 1000.0 / 10.5, 50);
+        if (gov.effective_cap() >= target) break;
+      }
+      if (gov.effective_cap() < target) {
+        std::cerr << "[annul_muse] self-test failed: climb recovery stuck at " << gov.effective_cap()
+                  << " expected >=" << target << "\n";
+        return 1;
+      }
+    }
+
+    // --min-active-decode 8 hard floor under severe slowdown.
+    gov.init(/*max_slots=*/32, /*max_active=*/32, /*min_active=*/8, /*min_slot_tps=*/10.0, /*use_graphs=*/false);
+    for (int round = 0; round < 10; ++round) {
+      const int32_t cur = gov.effective_cap();
+      for (int i = 0; i < 3; ++i) gov.record_step(cur, 1, 1000.0 / 1.0, 40);
+    }
+    if (gov.effective_cap() != 8) {
+      std::cerr << "[annul_muse] self-test failed: min_active_decode floor expected 8 got " << gov.effective_cap() << "\n";
+      return 1;
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard)\n";
   return 0;
 }
 
