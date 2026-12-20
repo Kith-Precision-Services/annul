@@ -5972,7 +5972,7 @@ class MuseGlimmerEngine {
                kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
                kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
       };
-      if (mpp_shape_ok && M >= 9 && M <= 16 && k_.mxfp4_mpp_m16 != nullptr) {
+      if (mpp_shape_ok && M >= 6 && M <= 16 && k_.mxfp4_mpp_m16 != nullptr) {
         return emit_one(k_.mxfp4_mpp_m16, static_cast<uint32_t>(N >> 6),
                         1, 1, 64, 1, 1, emit_mxfp4_args);
       }
