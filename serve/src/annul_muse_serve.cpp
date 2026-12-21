@@ -4228,7 +4228,10 @@ class MuseScheduler {
                 ? std::min(opts_.solospec_tree_nodes, opts_.verify_bucket)
                 : opts_.solospec_tree_nodes;
             const int32_t max_n = std::min<int32_t>({cap_n, 64, rem_ctx});
-            if (max_n >= 2 && rem_gen >= 1) {
+            const int32_t draft_rows = engine_.solospec_config().block_size;
+            if (max_n >= 2 && rem_gen >= 1 && rem_ctx >= draft_rows &&
+                kps::keel::MuseSoftDraftScratch::fits_tree(
+                    draft_rows, max_n, opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows())) {
               kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq sr_req{};
               sr_req.slot_id = sid;
               sr_req.anchor_tok = job.cur_tok;
@@ -4666,6 +4669,8 @@ class MuseScheduler {
           const int32_t tgt_bucket = (opts_.verify_bucket > 0) ? opts_.verify_bucket : 64;
           const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
               static_cast<int32_t>(B), tree_cap, tgt_bucket);
+          const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
+          const int32_t need_span = std::max(draft_width, layout.per_stream_nodes);
           // Keep the original per-stream row budget even when the cohort shrinks:
           // removing a peer must not silently widen verification or overrun context.
           std::array<const SamplingConfig*, 8> eligible{};
@@ -4674,13 +4679,16 @@ class MuseScheduler {
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
             if ((try_ss_tree_batch || engine_.slot_dflash2_synced(sid)) &&
                 tree_job_eligible(job, job_needs_exact_lm_head(job)) &&
-                opts_.ctx - engine_.slot_pos(sid) >= layout.per_stream_nodes) {
+                opts_.ctx - engine_.slot_pos(sid) >= need_span) {
               eligible[b] = &job.req.sampling;
             }
           }
           const auto wave = plan_muse_tree_wave(active_sids,
               std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
-          if (wave.n_tree != 0) {
+          const int32_t streams = static_cast<int32_t>(wave.n_tree);
+          if (streams > 0 && (!try_ss_tree_batch || kps::keel::MuseSoftDraftScratch::fits_tree(
+                  streams * draft_width, streams * layout.per_stream_nodes,
+                  opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows()))) {
             const auto& s0 = slots_[static_cast<size_t>(wave.tree[0])].job->req.sampling;
             std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(wave.n_tree);
             int32_t max_acc_all = 0;
