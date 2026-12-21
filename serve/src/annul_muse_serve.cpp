@@ -115,6 +115,7 @@ struct CliOptions {
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
+  bool prefill_hadpack{false};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
   bool dflash_resume_sampled{false};
@@ -184,6 +185,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --prefill-hadpack      Opt-in fused Had128S4 o_proj prequant in AQL FA2 TQ4 W8 prefill (default: off)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
@@ -439,6 +441,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--prefill-hadpack") {
+      opts.prefill_hadpack = true;
     } else if (arg == "--dflash-live-tail") {
       opts.dflash_live_tail = true;
     } else if (arg == "--dflash-resume-sampled") {
@@ -501,6 +505,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     err = "--assistant and --solospec-adapter cannot be used simultaneously";
     return false;
   }
+  #if !defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL
+    if (opts.prefill_hadpack) {
+      err = "--prefill-hadpack requires Catalyst AQL";
+      return false;
+    }
+  #endif
   if (opts.dflash_resume_sampled &&
       (opts.assistant_dir.empty() || opts.mixed_tree || !opts.coupled_gumbel || opts.dflash_tree_nodes < 8)) {
     err = "--dflash-resume-sampled requires --assistant, coupled trees with >=8 nodes and no mixed split";
@@ -5445,6 +5455,14 @@ int run_benchmark(
               << engine.last_prefix_clone_ms() << " ms, cached=" << cached_toks
               << "/" << shared_prompt.size() << ", next_tok=" << fork_tok << ")\n";
   }
+  if (opts.prefill_hadpack) {
+    const auto dispatched = engine.prefill_hadpack_dispatches();
+    std::cout << "  hadpack layer dispatches: " << dispatched << '\n';
+    if (!dispatched) {
+      std::cerr << "No eligible dense Had128 prefill dispatch\n";
+      return 1;
+    }
+  }
   if (opts.bench_prefill_only) return 0;
 
   // 2. Single-slot plain decode tg64 (B=1)
@@ -7514,6 +7532,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.prefill_hadpack = opts.prefill_hadpack;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.hsaco_path = opts.hsaco_path;

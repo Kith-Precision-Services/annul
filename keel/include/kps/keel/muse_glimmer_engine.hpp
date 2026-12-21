@@ -210,6 +210,7 @@ struct MuseInitOptions {
   MusePrefillQuantMode prefill_mode = MusePrefillQuantMode::Exact;
   MusePrefillShadowMode prefill_shadow = MusePrefillShadowMode::Auto;
   float prefill_iu4_clip = 0.90f;
+  bool prefill_hadpack = false;
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
   std::string hsaco_path;
 };
@@ -263,6 +264,7 @@ class MuseGlimmerEngine {
 
   [[nodiscard]] const MuseGlimmerArchConfig& arch() const noexcept { return arch_; }
   [[nodiscard]] const MuseInitOptions& opts() const noexcept { return opts_; }
+  [[nodiscard]] uint64_t prefill_hadpack_dispatches() const noexcept { return hadpack_dispatches_; }
   [[nodiscard]] bool use_tq4_kv() const noexcept {
     return opts_.kv_quant == tq_kv::VellumKvQuantMode::TQ4 &&
            arch_.head_dim == 128 &&
@@ -3759,6 +3761,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* gqa16_prefill_fa2_mpp_tq4 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq4_w8 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq4_w8_sparse = nullptr;
+    const GpuKernelInfo* hadpack_gqa16_fa2_tq4_w8 = nullptr;
     const GpuKernelInfo* select_sparse_pages_tq4 = nullptr;
     const GpuKernelInfo* build_kv_page_centroids_tq4 = nullptr;
     const GpuKernelInfo* gqa_generic_attn_gate = nullptr;
@@ -4026,6 +4029,13 @@ class MuseGlimmerEngine {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_tq4_w8", k_.gqa16_prefill_fa2_tq4_w8);
+    (void)try_find_sub("k_muse_hadpack_gqa16_fa2_tq4_w8", k_.hadpack_gqa16_fa2_tq4_w8);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (opts_.prefill_hadpack && k_.hadpack_gqa16_fa2_tq4_w8 == nullptr) {
+      err = "--prefill-hadpack requested but k_muse_hadpack_gqa16_fa2_tq4_w8 is missing from the AQL module";
+      return false;
+    }
+#endif
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_tq4_w8_sparse", k_.gqa16_prefill_fa2_tq4_w8_sparse);
     (void)try_find_sub("k_muse_select_sparse_pages_tq4", k_.select_sparse_pages_tq4);
     (void)try_find_sub("k_muse_build_kv_page_centroids_tq4", k_.build_kv_page_centroids_tq4);
@@ -9050,6 +9060,7 @@ class MuseGlimmerEngine {
         }
 
         // 3c. GQA Attention + Fused * sigmoid(gate) -> attn_out + act_f16/bf16
+        bool hadpack_ready = false;
         if (use_wmma_attn) {
           if (is_prefill_fa2) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -9182,28 +9193,46 @@ class MuseGlimmerEngine {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
               const bool use_w8 = (k_.gqa16_prefill_fa2_tq4_w8 != nullptr);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+              const bool use_hadpack = opts_.prefill_hadpack && use_w8 &&
+                  k_.hadpack_gqa16_fa2_tq4_w8 != nullptr && (mode == ForwardMode::Standard) &&
+                  !is_batched && !layer_has_lora && G == 16 && arch_.head_dim == 128 &&
+                  dl.o_proj.kind == DevMatKind::Had128S4H75 && dl.o_proj.cols == qdim &&
+                  can_had128_iu4(qdim, layer_has_lora);
+#else
+              const bool use_hadpack = false;
+#endif
               const GpuKernelInfo* fa2_k = use_w8 ? k_.gqa16_prefill_fa2_tq4_w8 : k_.gqa16_prefill_fa2_tq4;
               const uint32_t gx_tq4 = use_w8 ? static_cast<uint32_t>(arch_.n_kv_heads * ((G + 7) / 8)) : gx_fa2;
               const uint16_t bx_tq4 = use_w8 ? 256u : 128u;
 #else
               const GpuKernelInfo* fa2_k = k_.gqa16_prefill_fa2_tq4;
+              const bool use_hadpack = false;
               const uint32_t gx_tq4 = gx_fa2;
               const uint16_t bx_tq4 = 128u;
 #endif
-              if (!emit(fa2_k, gx_tq4, gy_fa2, 1, bx_tq4, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
-                                 kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
-                                 kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
-                                 kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
-                                 kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
-                                 kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
-                                 kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
-                                 kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
-                                 kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(tq4_row_b, err);
-                        })) {
+              const GpuKernelInfo* emit_k = use_hadpack ? k_.hadpack_gqa16_fa2_tq4_w8 : fa2_k;
+              const uint64_t out1_va = use_hadpack ? sc_va(sc_.act_q8_qs_off) : sc_va(sc_.attn_out_off);
+              const uint64_t out2_va = use_hadpack ? sc_va(sc_.act_q8_d_off) : sc_va(sc_.act_f16_off);
+              const uint64_t out3_va = use_hadpack
+                  ? sc_va(sc_.act_q8_d_off) + static_cast<size_t>(M) * static_cast<size_t>(qdim >> 7) * sizeof(float)
+                  : sc_va(sc_.act_bf16_off);
+              if (!emit(emit_k, gx_tq4, gy_fa2, 1, bx_tq4, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                   kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
+                                   kp.push_ptr(out1_va, err) && kp.push_ptr(out2_va, err) &&
+                                   kp.push_ptr(out3_va, err) &&
+                                   kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                                   kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                   kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
+                                   kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(tq4_row_b, err) &&
+                                   (!use_hadpack || kp.push<float>(iu4_clip, err));
+                          })) {
                 return false;
               }
+              hadpack_ready = use_hadpack;
+              if (use_hadpack) ++hadpack_dispatches_;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
               }
 #endif
@@ -9613,7 +9642,7 @@ class MuseGlimmerEngine {
           if (!emit_had128s4_linear(dl.o_proj, sc_va(sc_.attn_out_off),
                                     sc_va(sc_.act_q8_qs_off), sc_va(sc_.act_q8_d_off),
                                     sc_va(sc_.delta_off), 0, layer_has_lora,
-                                    sc_va(sc_.mlp_gu_off))) {
+                                    sc_va(sc_.mlp_gu_off), hadpack_ready)) {
             return false;
           }
         } else if (can_iu4(l, dl.o_proj, layer_has_lora)) {
@@ -13816,6 +13845,7 @@ class MuseGlimmerEngine {
   }
 
   MuseInitOptions opts_{};
+  uint64_t hadpack_dispatches_ = 0;
   MuseGlimmerArchConfig arch_{};
   MuseDFlash2Config df_cfg_{};
   std::vector<int32_t> swa_map_, full_map_;

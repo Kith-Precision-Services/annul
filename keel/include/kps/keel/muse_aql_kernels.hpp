@@ -8217,6 +8217,34 @@ __device__ __forceinline__ uint32_t muse_xpose_4x4_t4(uint32_t u, int32_t t4) no
 }
 #endif
 
+#if !defined(__CUDACC__)
+// The pack entry is instantiated only in the AMD TU after the Had128 definition.
+__device__ __forceinline__ void muse_fwht128_pack_s4_gsum_wave32(
+    float4 v, int32_t lane, float clip,
+    uint8_t* __restrict__ out_q4, float* __restrict__ out_d,
+    float* __restrict__ out_gsum) noexcept;
+
+template <int EPILOGUE>
+__device__ __forceinline__ void muse_fa2_tq4_w8_amd_epilogue(
+    const float* __restrict__ qkvg,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    uint16_t* __restrict__ out_bf16,
+    uint8_t* __restrict__ out_q4,
+    float* __restrict__ out_d,
+    float* __restrict__ out_gsum,
+    float clip,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t tq4_row_bytes) noexcept {
+#else
 extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w8(
     const float* __restrict__ qkvg,
     const uint8_t* __restrict__ k_cache,
@@ -8232,6 +8260,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     int32_t swa_window,
     int32_t swa_ring_cap,
     int32_t tq4_row_bytes) {
+#endif
   if (head_dim != 128 || M <= 0) return;
   const int32_t G = n_heads / n_kv;
   const int32_t g_grp_cnt = (G + 7) / 8;
@@ -8823,18 +8852,47 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     const float v1 = ov.y * muse_rcpf(1.0f + muse_exp2f(-gv.y * kMuseLog2e));
     const float v2 = ov.z * muse_rcpf(1.0f + muse_exp2f(-gv.z * kMuseLog2e));
     const float v3 = ov.w * muse_rcpf(1.0f + muse_exp2f(-gv.w * kMuseLog2e));
-    out_f32[o_off + 0] = v0; out_f32[o_off + 1] = v1; out_f32[o_off + 2] = v2; out_f32[o_off + 3] = v3;
-    if (out_f16) {
-      out_f16[o_off + 0] = dev_f32_to_f16(v0); out_f16[o_off + 1] = dev_f32_to_f16(v1);
-      out_f16[o_off + 2] = dev_f32_to_f16(v2); out_f16[o_off + 3] = dev_f32_to_f16(v3);
-    }
-    if (out_bf16) {
-      out_bf16[o_off + 0] = dev_f32_to_bf16_rn(v0); out_bf16[o_off + 1] = dev_f32_to_bf16_rn(v1);
-      out_bf16[o_off + 2] = dev_f32_to_bf16_rn(v2); out_bf16[o_off + 3] = dev_f32_to_bf16_rn(v3);
+    if constexpr (EPILOGUE == 0) {
+      out_f32[o_off + 0] = v0; out_f32[o_off + 1] = v1; out_f32[o_off + 2] = v2; out_f32[o_off + 3] = v3;
+      if (out_f16) {
+        out_f16[o_off + 0] = dev_f32_to_f16(v0); out_f16[o_off + 1] = dev_f32_to_f16(v1);
+        out_f16[o_off + 2] = dev_f32_to_f16(v2); out_f16[o_off + 3] = dev_f32_to_f16(v3);
+      }
+      if (out_bf16) {
+        out_bf16[o_off + 0] = dev_f32_to_bf16_rn(v0); out_bf16[o_off + 1] = dev_f32_to_bf16_rn(v1);
+        out_bf16[o_off + 2] = dev_f32_to_bf16_rn(v2); out_bf16[o_off + 3] = dev_f32_to_bf16_rn(v3);
+      }
+    } else {
+      muse_fwht128_pack_s4_gsum_wave32(make_float4(v0, v1, v2, v3), lane, clip,
+          out_q4 + (static_cast<size_t>(r_abs) * qdim + static_cast<size_t>(qh) * 128u) / 2u,
+          out_d + static_cast<size_t>(r_abs) * n_heads + qh,
+          out_gsum + static_cast<size_t>(r_abs) * n_heads + qh);
     }
   }
 #endif
 }
+
+#if !defined(__CUDACC__)
+extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w8(
+    const float* __restrict__ qkvg,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    uint16_t* __restrict__ out_bf16,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t tq4_row_bytes) {
+  muse_fa2_tq4_w8_amd_epilogue<0>(qkvg, k_cache, v_cache, out_f32, out_f16, out_bf16,
+      nullptr, nullptr, nullptr, 0.0f,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes);
+}
+#endif
 
 // Shared Wave32 helper: applies orthogonal FWHT-128 and packs signed int4 [-7..+7]
 // in contiguous 4-dim-per-lane order (lane * 4 .. lane * 4 + 3 -> uint16_t at out_q4 + lane * 2).
