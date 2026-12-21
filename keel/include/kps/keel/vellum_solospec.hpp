@@ -766,6 +766,10 @@ inline bool parse_solospec_config_json(
   if (!read_bool("tail_fusion", out.tail_fusion)) return false;
   if (!read_i32("fusion_dim", out.fusion_dim)) return false;
   if (!read_f32("fusion_eps", out.fusion_eps)) return false;
+  if (out.tail_fusion && out.tap_layers.empty()) {
+    err = "tail_fusion requires tap_layers";
+    return false;
+  }
   if (out.fusion_dim < 0) {
     err = "fusion_dim must be non-negative";
     return false;
@@ -1723,26 +1727,31 @@ struct SoloSpecAdapter {
     if (!detail::read_text_file(adapter_cfg_path, adapter_json, err)) return false;
     if (!parse_peft_adapter_config_json(adapter_json, out.peft, err)) return false;
 
+    const std::string tf_path = dir_path + sep + "tail_fusion.safetensors";
+    const bool has_tf = detail::file_exists(tf_path);
+    // Legacy paired exports can omit the switch. Only an explicit true
+    // or this inferred default may enable the tensor sidecar.
+    out.config.tail_fusion = has_tf;
     if (detail::file_exists(solospec_cfg_path)) {
       std::string ss_json;
       if (!detail::read_text_file(solospec_cfg_path, ss_json, err)) return false;
       if (!parse_solospec_config_json(ss_json, out.config, err)) return false;
+    } else if (has_tf) {
+      err = "tail_fusion.safetensors requires tap_layers in solospec_config.json";
+      return false;
+    }
+    if (has_tf != out.config.tail_fusion) {
+      err = has_tf ? "tail_fusion disabled but tail_fusion.safetensors is present"
+                   : "tail_fusion enabled but tail_fusion.safetensors is missing";
+      return false;
     }
 
     if (!SafetensorsView::open(safetensors_path, out.safetensors_owner, err)) return false;
     if (!out.bind_safetensors_tensors(err)) return false;
-    const std::string tf_path = dir_path + sep + "tail_fusion.safetensors";
-    if (detail::file_exists(tf_path)) {
-      if (out.config.tap_layers.empty()) {
-        err = "tail_fusion.safetensors requires explicit tap_layers in solospec_config.json";
-        return false;
-      }
+    if (has_tf) {
       SafetensorsView tf_st;
       if (!SafetensorsView::open(tf_path, tf_st, err)) return false;
       if (!out.bind_tail_fusion_safetensors(tf_st, err)) return false;
-    } else if (out.config.tail_fusion) {
-      err = "tail_fusion enabled but tail_fusion.safetensors is missing";
-      return false;
     }
     return true;
   }

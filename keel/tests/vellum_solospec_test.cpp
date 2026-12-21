@@ -521,6 +521,12 @@ void test_safetensors_and_gguf_lora_adapter() {
     assert(!load() && err.find("num_taps") != std::string::npos);
     config(R"({"tail_fusion":true,"tap_layers":[0,2],"fusion_dim":8})");
     assert(!load() && err.find("fusion_dim") != std::string::npos);
+    // Legacy metadata may omit the switch, but an explicit veto must not
+    // silently load a stale sidecar from another export.
+    config(R"({"tap_layers":[0,2]})");
+    assert(load() && paired.config.tail_fusion && paired.tail_fusion.valid());
+    config(R"({"tail_fusion":false,"tap_layers":[0,2]})");
+    assert(!load() && err.find("disabled") != std::string::npos);
     config(R"({})");
     assert(!load() && err.find("tap_layers") != std::string::npos);
   }
