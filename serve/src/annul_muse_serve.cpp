@@ -121,6 +121,7 @@ struct CliOptions {
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
   bool bench{false};
+  bool bench_prefill_only{false};
   bool serve{false};
   bool self_test{false};
   bool show_help{false};
@@ -201,6 +202,7 @@ void print_usage(const char* argv0) {
       << "  --reasoning-effort <l> low|medium|high|xhigh (default: low)\n"
       << "  --max-tokens <N>       Default max completion tokens (default: 8192)\n"
       << "  --bench                Run pp128/pp512/pp2048/pp32k + tg64 + M=16 verify + SoloSpec + batched B=2..32\n"
+      << "  --bench-prefill-only    Implies --bench; run only cold pp128/pp512/pp2048/pp32k + clone\n"
       << "  --serve                Start OpenAI-compatible HTTP server\n"
       << "  --self-test            Run lightweight offline unit self-checks (no model required)\n"
       << "  --host <ip>            Server listen IP (default: 127.0.0.1)\n"
@@ -485,6 +487,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--elastic-kv") opts.elastic_kv = true;
     else if (arg == "--no-elastic-kv") opts.elastic_kv = false;
     else if (arg == "--bench") opts.bench = true;
+    else if (arg == "--bench-prefill-only") { opts.bench_prefill_only = true; opts.bench = true; }
     else if (arg == "--serve") opts.serve = true;
     else if (arg == "--self-test") opts.self_test = true;
     else { err = "unknown argument: " + std::string(arg); return false; }
@@ -5431,6 +5434,7 @@ int run_benchmark(
               << engine.last_prefix_clone_ms() << " ms, cached=" << cached_toks
               << "/" << shared_prompt.size() << ", next_tok=" << fork_tok << ")\n";
   }
+  if (opts.bench_prefill_only) return 0;
 
   // 2. Single-slot plain decode tg64 (B=1)
   int32_t knee_b = 0;
@@ -6065,6 +6069,18 @@ bool test_muse_tree_wave() {
     CliOptions opts{};
     std::string err;
     if (!parse_cli(argc, const_cast<char**>(argv), opts, err) || opts.mixed_tree != (argc == 3)) return false;
+  }
+  {
+    const char* only_argv[] = {"annul_muse_serve", "--self-test", "--bench-prefill-only"};
+    CliOptions only_opts{};
+    std::string only_err;
+    if (!parse_cli(3, const_cast<char**>(only_argv), only_opts, only_err) || !only_opts.bench ||
+        !only_opts.bench_prefill_only || only_opts.serve) return false;
+    const char* normal_argv[] = {"annul_muse_serve", "--self-test", "--bench"};
+    CliOptions normal_opts{};
+    std::string normal_err;
+    if (!parse_cli(3, const_cast<char**>(normal_argv), normal_opts, normal_err) || !normal_opts.bench ||
+        normal_opts.bench_prefill_only || normal_opts.serve) return false;
   }
   ParsedChatRequest seeded{};
   seeded.sampling.seeded = true;
