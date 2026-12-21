@@ -17,7 +17,9 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -285,6 +287,52 @@ void test_configs_and_json() {
     "hedge_weight": 0.35,
     "depth_weights": [0, 10, 8, 7, 6, 5, 4, 3, 2, 2, 1, 1]
   })";
+  // Tail-fusion parser regressions: positive paired file and legacy defaults.
+  {
+    std::string tf_err;
+    SoloSpecConfig tf{};
+    assert(parse_solospec_config_json(R"({"tail_fusion": true, "tap_layers": [0, 3, 5], "fusion_dim": 16, "fusion_eps": 0.001})", tf, tf_err));
+    assert(tf.tail_fusion);
+    assert(tf.tap_layers.size() == 3u);
+    assert(tf.tap_layers[0] == 0 && tf.tap_layers[1] == 3 && tf.tap_layers[2] == 5);
+    assert(tf.fusion_dim == 16);
+    assert(std::fabs(tf.fusion_eps - 0.001f) < 1e-6f);
+    assert(tf.valid());
+    assert(tf.validate_tap_layers(48, tf_err));
+    // Omitted tail-fusion fields preserve legacy defaults.
+    SoloSpecConfig legacy{};
+    assert(parse_solospec_config_json(R"({})", legacy, tf_err));
+    assert(!legacy.tail_fusion);
+    assert(legacy.tap_layers.empty());
+    assert(legacy.fusion_dim == 0);
+    assert(std::fabs(legacy.fusion_eps - 1e-5f) < 1e-9f);
+    assert(legacy.valid());
+    // Wrong types must fail cleanly.
+    auto reject = [](std::string_view text) {
+      SoloSpecConfig bad{};
+      std::string why;
+      assert(!parse_solospec_config_json(text, bad, why));
+      assert(!why.empty());
+    };
+    reject(R"({"tail_fusion": "true"})");
+    reject(R"({"tap_layers": "0,3,5"})");
+    reject(R"({"fusion_dim": "16"})");
+    reject(R"({"fusion_eps": "0.001"})");
+    // Invalid tap_layers: negative, fractional, duplicate, unordered.
+    reject(R"({"tap_layers": [-1, 0, 5]})");
+    reject(R"({"tap_layers": [0, 1.5, 5]})");
+    reject(R"({"tap_layers": [0, 3, 3]})");
+    reject(R"({"tap_layers": [0, 5, 3]})");
+    // Fusion enabled with no taps must fail; invalid dimension/epsilon must fail.
+    reject(R"({"tail_fusion": true, "tap_layers": []})");
+    reject(R"({"tail_fusion": true, "fusion_dim": -1})");
+    reject(R"({"fusion_dim": -1})");
+    reject(R"({"fusion_dim": 1.5})");
+    reject(R"({"fusion_eps": 0.0})");
+    reject(R"({"fusion_eps": -1e-5})");
+    reject(R"({"tap_layers":[9223372036854775808]})");
+    reject(R"({"fusion_eps":1e120})");
+  }
   std::string err;
   assert(parse_solospec_config_json(ss_json, cfg, err));
   assert(cfg.block_size == 12);
@@ -415,8 +463,11 @@ void test_safetensors_and_gguf_lora_adapter() {
 
   // Directory round-trip test.
   const std::filesystem::path tmp_dir =
-      std::filesystem::temp_directory_path() / "annul_solospec_adapter_test_dir";
-  std::filesystem::create_directories(tmp_dir);
+      std::filesystem::temp_directory_path() /
+      ("annul_solospec_adapter_test_" + std::to_string(std::random_device{}()));
+  if (!std::filesystem::create_directory(tmp_dir)) {
+    throw std::runtime_error("cannot create isolated SoloSpec test directory");
+  }
   {
     std::ofstream f1(tmp_dir / "adapter_config.json", std::ios::binary);
     f1 << peft_json;
@@ -429,6 +480,50 @@ void test_safetensors_and_gguf_lora_adapter() {
   SoloSpecAdapter adapter{};
   std::string err;
   assert(SoloSpecAdapter::load_from_directory(tmp_dir.string(), adapter, err));
+  // Exercise the directory load, not only the JSON: the fusion tensors do
+  // not encode which verifier layers produced the concatenated input.
+  {
+    auto config = [&](std::string_view text) {
+      std::ofstream f(tmp_dir / "solospec_config.json", std::ios::binary);
+      f << text;
+      assert(f.good());
+    };
+    SoloSpecAdapter paired{};
+    const auto load = [&] {
+      err.clear();
+      return SoloSpecAdapter::load_from_directory(tmp_dir.string(), paired, err);
+    };
+    config(R"({"tail_fusion":true,"tap_layers":[0,2],"fusion_dim":4,"fusion_eps":0.001})");
+    assert(!load() && err.find("tail_fusion") != std::string::npos);
+    SyntheticSafetensorsBuilder fusion;
+    const auto tensor = [&](std::string name, std::vector<int64_t> dims) {
+      const auto count = std::accumulate(dims.begin(), dims.end(), int64_t{1},
+                                         [](auto x, auto y) { return x * y; });
+      fusion.add_f32("solospec_tail_fusion." + name, dims, std::vector<float>(count, 0.5f));
+    };
+    tensor("tap_norm_w", {16});
+    tensor("fc_down", {4, 16});
+    tensor("fc_up", {8, 4});
+    tensor("out_norm_w", {8});
+    tensor("pos_emb", {16, 8});
+    tensor("slot_gate", {16, 8});
+    const auto bytes = fusion.build();
+    {
+      std::ofstream f(tmp_dir / "tail_fusion.safetensors", std::ios::binary);
+      f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+      assert(f.good());
+    }
+    assert(load() && paired.config.valid() && paired.tail_fusion.valid());
+    assert(paired.config.tap_layers == (std::vector<int32_t>{0, 2}));
+    assert(paired.tail_fusion.fusion_dim == 4 && paired.tail_fusion.num_taps == 2);
+    assert(paired.tail_fusion.eps == 0.001f);
+    config(R"({"tail_fusion":true,"tap_layers":[0],"fusion_dim":4})");
+    assert(!load() && err.find("num_taps") != std::string::npos);
+    config(R"({"tail_fusion":true,"tap_layers":[0,2],"fusion_dim":8})");
+    assert(!load() && err.find("fusion_dim") != std::string::npos);
+    config(R"({})");
+    assert(!load() && err.find("tap_layers") != std::string::npos);
+  }
   std::filesystem::remove_all(tmp_dir);
 
   assert(adapter.config.mask_token_id == 42);
