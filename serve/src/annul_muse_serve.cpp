@@ -15,6 +15,7 @@
 #include "kps/serve/tool_name_trie.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -42,6 +43,8 @@
 #include <vector>
 
 namespace {
+
+using kps::keel::muse_kv::is_oom_error;
 
 std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
 std::atomic<bool> g_stop_requested{false};
@@ -79,6 +82,7 @@ struct CliOptions {
   int32_t dflash_tree_nodes{64};
   int32_t solospec_tree_nodes{64};
   bool coupled_gumbel{true};
+  bool mixed_tree = false;
   int32_t verify_bucket{0};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
@@ -110,10 +114,13 @@ struct CliOptions {
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
+  bool dflash_live_tail{false};
+  bool dflash_resume_sampled{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
   bool bench{false};
+  bool bench_prefill_only{false};
   bool serve{false};
   bool self_test{false};
   bool show_help{false};
@@ -154,6 +161,8 @@ void print_usage(const char* argv0) {
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
+      << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
+      << "  --no-mixed-tree        Whole-wave fallback for mixed batches (default)\n"
       << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64 (default: 0 = auto)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
@@ -173,6 +182,8 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
+      << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -190,6 +201,7 @@ void print_usage(const char* argv0) {
       << "  --reasoning-effort <l> low|medium|high|xhigh (default: low)\n"
       << "  --max-tokens <N>       Default max completion tokens (default: 8192)\n"
       << "  --bench                Run pp128/pp512/pp2048/pp32k + tg64 + M=16 verify + SoloSpec + batched B=2..32\n"
+      << "  --bench-prefill-only    Implies --bench; run only cold pp128/pp512/pp2048/pp32k + clone\n"
       << "  --serve                Start OpenAI-compatible HTTP server\n"
       << "  --self-test            Run lightweight offline unit self-checks (no model required)\n"
       << "  --host <ip>            Server listen IP (default: 127.0.0.1)\n"
@@ -332,6 +344,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     }
     else if (arg == "--coupled-gumbel") opts.coupled_gumbel = true;
     else if (arg == "--no-coupled-gumbel") opts.coupled_gumbel = false;
+    else if (arg == "--mixed-tree") opts.mixed_tree = true;
+    else if (arg == "--no-mixed-tree") opts.mixed_tree = false;
     else if (arg == "--verify-bucket") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64)) { err = "invalid --verify-bucket (0|16|32|64)"; return false; }
       opts.verify_bucket = static_cast<int32_t>(n);
@@ -422,6 +436,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--dflash-live-tail") {
+      opts.dflash_live_tail = true;
+    } else if (arg == "--dflash-resume-sampled") {
+      opts.dflash_resume_sampled = true;
     } else if (arg == "--port") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
@@ -466,6 +484,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--elastic-kv") opts.elastic_kv = true;
     else if (arg == "--no-elastic-kv") opts.elastic_kv = false;
     else if (arg == "--bench") opts.bench = true;
+    else if (arg == "--bench-prefill-only") { opts.bench_prefill_only = true; opts.bench = true; }
     else if (arg == "--serve") opts.serve = true;
     else if (arg == "--self-test") opts.self_test = true;
     else { err = "unknown argument: " + std::string(arg); return false; }
@@ -473,6 +492,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (!opts.assistant_dir.empty() && !opts.solospec_adapter_path.empty()) {
     err = "--assistant and --solospec-adapter cannot be used simultaneously";
+    return false;
+  }
+  if (opts.dflash_resume_sampled &&
+      (opts.assistant_dir.empty() || opts.mixed_tree || !opts.coupled_gumbel || opts.dflash_tree_nodes < 8)) {
+    err = "--dflash-resume-sampled requires --assistant, coupled trees with >=8 nodes and no mixed split";
     return false;
   }
   if (!opts.kv_pool_tokens_set) {
@@ -2229,15 +2253,7 @@ struct SoloSpecCarryGroupMap {
   const auto td0 = std::chrono::steady_clock::now();
   bool dok = run_draft();
   if (allow_evict) {
-    auto is_oom = [](std::string_view m) {
-      return m.find("OOM") != std::string_view::npos ||
-             m.find("out of memory") != std::string_view::npos ||
-             m.find("Out of memory") != std::string_view::npos ||
-             m.find("ENOMEM") != std::string_view::npos ||
-             m.find("cuMemCreate") != std::string_view::npos ||
-             m.find("alloc") != std::string_view::npos;
-    };
-    while (!dok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+    while (!dok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
       dok = run_draft();
     }
   }
@@ -2297,15 +2313,7 @@ struct SoloSpecCarryGroupMap {
   };
   bool ok = run_once();
   if (allow_evict) {
-    auto is_oom = [](std::string_view m) {
-      return m.find("OOM") != std::string_view::npos ||
-             m.find("out of memory") != std::string_view::npos ||
-             m.find("Out of memory") != std::string_view::npos ||
-             m.find("ENOMEM") != std::string_view::npos ||
-             m.find("cuMemCreate") != std::string_view::npos ||
-             m.find("alloc") != std::string_view::npos;
-    };
-    while (!ok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+    while (!ok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
       ok = run_once();
     }
   }
@@ -2459,15 +2467,6 @@ void walk_solospec_tree_verify_sparse(
       },
       std::forward<CommitFn>(on_commit),
       accepted_path, out_keep_count, out_accepted_drafts, out_last_node);
-}
-
-bool is_oom_error(std::string_view err) {
-  return err.find("OOM") != std::string_view::npos ||
-         err.find("out of memory") != std::string_view::npos ||
-         err.find("Out of memory") != std::string_view::npos ||
-         err.find("ENOMEM") != std::string_view::npos ||
-         err.find("cuMemCreate") != std::string_view::npos ||
-         err.find("alloc") != std::string_view::npos;
 }
 
 [[nodiscard]] int32_t batched_solospec_slot_width(
@@ -3002,6 +3001,8 @@ struct MuseJob {
   uint64_t req_seq = 0;
   std::vector<int32_t> ptoks;
   ParsedChatRequest req;
+  // One root per request, including explicit seed zero, independent of slot reuse.
+  const uint64_t sampling_seed;
   std::mt19937_64 rng;
   bool need_sample = false;
   bool need_logits = false;
@@ -3057,7 +3058,8 @@ struct MuseJob {
         req_seq(seq),
         ptoks(std::move(prompt_toks)),
         req(std::move(parsed_req)),
-        rng(req.sampling.seeded ? req.sampling.seed : make_unseeded_rng_seed()),
+        sampling_seed(req.sampling.seeded ? req.sampling.seed : make_unseeded_rng_seed()),
+        rng(sampling_seed),
         need_sample(req.sampling.temperature > 1e-6),
         need_logits(need_sample || tool_constraint.active()),
         constraint(std::move(tool_constraint)) {
@@ -3071,6 +3073,86 @@ struct MuseJob {
     }
   }
 };
+
+// Each admitted request owns its own sampler. Only a compatible cohort may share
+// the GPU tree's single sampling descriptor; the rest still decode on this tick.
+struct MuseTreeWave {
+  std::array<int32_t, 8> tree{};
+  std::array<int32_t, 8> plain{};
+  size_t n_tree = 0;
+  size_t n_plain = 0;
+
+  // A tree owns only the submitted slots. Pressure does not consume its exact peers;
+  // an unknown device failure stops the entire wave before any further dispatch.
+  template <class Fail>
+  void leave_exact_peers(std::vector<int32_t>& pending, int status, Fail&& fail) const {
+    if (status != 0 && status != 507) {
+      for (const int32_t sid : pending) fail(sid, status);
+      pending.clear();
+      return;
+    }
+    if (status != 0) {
+      for (size_t i = 0; i < n_tree; ++i) fail(tree[i], status);
+    }
+    pending.assign(plain.begin(), plain.begin() + n_plain);
+  }
+};
+
+bool tree_sampling_compatible(const SamplingConfig& a, const SamplingConfig& b) noexcept {
+  return a.temperature == b.temperature && a.top_p == b.top_p &&
+         a.min_p == b.min_p && a.top_k == b.top_k;
+}
+
+bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
+  const auto& s = job.req.sampling;
+  return !job.constraint.active() && job.req.stop_seqs.empty() &&
+         job.req.offered_tool_names.empty() && !exact_head &&
+         (s.temperature <= 1e-6 || (s.top_k >= 0 && s.top_k <= 256)) &&
+         job.req.max_tokens > job.n_gen;
+}
+
+// Never move a greedy caller from ordinary decode to a different verifier
+// arithmetic mid-request. Only sampled waves with a real tree peer can resume.
+struct DFlashFallback {
+  bool all_sampled = true;
+  bool has_peer = false;
+  void observe(const MuseJob& job, bool tree_peer) noexcept {
+    all_sampled &= job.need_sample;
+    has_peer |= tree_peer;
+  }
+  [[nodiscard]] bool can_resume() const noexcept { return all_sampled && has_peer; }
+};
+// A null entry requires ordinary decoding. Ties follow the scheduler's fair order.
+// Return an empty plan to preserve the existing fallback for unsupported waves.
+MuseTreeWave plan_muse_tree_wave(std::span<const int32_t> sids,
+                                 std::span<const SamplingConfig* const> eligible,
+                                 bool allow_split) noexcept {
+  MuseTreeWave out{};
+  if (sids.empty() || sids.size() > out.tree.size() || sids.size() != eligible.size()) return out;
+  const SamplingConfig* best = nullptr;
+  size_t largest = 0;
+  for (const auto* candidate : eligible) {
+    if (!candidate) continue;
+    size_t count = 0;
+    for (const auto* other : eligible) {
+      if (other && tree_sampling_compatible(*candidate, *other)) ++count;
+    }
+    if (count > largest) {
+      best = candidate;
+      largest = count;
+    }
+    if (largest * 2 >= sids.size()) break;
+  }
+  if (!best || (!allow_split && largest != sids.size())) return out;
+  for (size_t i = 0; i < sids.size(); ++i) {
+    if (eligible[i] && tree_sampling_compatible(*eligible[i], *best)) {
+      out.tree[out.n_tree++] = sids[i];
+    } else {
+      out.plain[out.n_plain++] = sids[i];
+    }
+  }
+  return out;
+}
 
 void format_muse_sse_delta_events(
     const std::string& comp_id,
@@ -3517,6 +3599,8 @@ class MuseScheduler {
         << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
         << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
         << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+        << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
+        << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
         << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
         << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
         << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -3525,6 +3609,8 @@ class MuseScheduler {
         << ",\"min_slot_tps\":" << floor_buf
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
+        << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
         << ",\"mlp_sparse_keep\":" << engine_.mlp_sparse_keep()
         << ",\"mlp_sparse_active\":" << (engine_.has_mlp_sparse() ? "true" : "false")
@@ -3562,6 +3648,8 @@ class MuseScheduler {
          << "\",\"backend\":\"" << engine_.backend_name()
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
+         << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -3570,6 +3658,8 @@ class MuseScheduler {
          << ",\"slots_total\":" << st.total_slots
          << ",\"slots_active\":" << st.active_slots
          << ",\"slots_processing\":" << processing
+         << ",\"mixed_tree_enabled\":" << (opts_.mixed_tree ? "true" : "false")
+         << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
          << ",\"min_active_decode\":" << gov_.min_active
@@ -3581,6 +3671,8 @@ class MuseScheduler {
          << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
          << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
          << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+         << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
+         << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
          << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
          << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
@@ -3945,8 +4037,13 @@ class MuseScheduler {
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       if (pool_limit > 0u) {
         const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks);
-        const size_t want_bytes =
-            engine_.estimate_slot_kv_bytes(static_cast<int32_t>(job->ptoks.size()) + 1);
+        const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
+        const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
+        if (opts_.elastic_kv && want_bytes > pool_limit) {
+          fail_job_detached(*job, 507, "Muse request exceeds the elastic KV pool (out of memory)");
+          snap_dirty_.store(true, std::memory_order_release);
+          continue;
+        }
         const auto snaps = engine_.slot_snapshots();
         const size_t cur_slot_bytes =
             (static_cast<size_t>(sid) < snaps.size()) ? snaps[static_cast<size_t>(sid)].kv_resident_bytes : 0u;
@@ -3957,7 +4054,7 @@ class MuseScheduler {
         while (true) {
           const size_t cur_used = engine_.kv_resident_bytes();
           const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
-          if (base_used + add_bytes <= pool_limit) {
+          if (add_bytes <= pool_limit && base_used <= pool_limit - add_bytes) {
             pool_ready = true;
             break;
           }
@@ -3988,7 +4085,13 @@ class MuseScheduler {
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
           sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
-      while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+      // After a failed multi-chunk prefill the target and assistant may
+      // have reached different positions. Never publish that prefix or
+      // replay the request on top of it. Successful finishes are unaffected.
+      while (!ok) {
+        engine_.reset_slot(sid);
+        if (job->is_cancelled() || !is_oom_error(gerr) || !engine_.evict_lru_slot(sid)) break;
+        gerr.clear();
         ok = engine_.prefill_with_reuse(
             sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
       }
@@ -4151,12 +4254,7 @@ class MuseScheduler {
               !opts_.solospec_adaptive_b4 &&
               !opts_.solospec_entropy_gate &&
               engine_.has_solospec_gpu_tree() &&
-              !job.constraint.active() &&
-              job.req.stop_seqs.empty() &&
-              job.req.offered_tool_names.empty() &&
-              !job_needs_exact_lm_head(job) &&
-              (job.req.sampling.temperature <= 1e-6 ||
-               (job.req.sampling.top_k >= 0 && job.req.sampling.top_k <= 256));
+              tree_job_eligible(job, job_needs_exact_lm_head(job));
           if (use_ss_gpu_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
             const int32_t rem_gen = job.req.max_tokens - job.n_gen;
@@ -4164,15 +4262,16 @@ class MuseScheduler {
                 ? std::min(opts_.solospec_tree_nodes, opts_.verify_bucket)
                 : opts_.solospec_tree_nodes;
             const int32_t max_n = std::min<int32_t>({cap_n, 64, rem_ctx});
-            if (max_n >= 2 && rem_gen >= 1) {
+            const int32_t draft_rows = engine_.solospec_config().block_size;
+            if (max_n >= 2 && rem_gen >= 1 && rem_ctx >= draft_rows &&
+                kps::keel::MuseSoftDraftScratch::fits_tree(
+                    draft_rows, max_n, opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows())) {
               kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq sr_req{};
               sr_req.slot_id = sid;
               sr_req.anchor_tok = job.cur_tok;
               sr_req.max_nodes = max_n;
               sr_req.max_accept = std::min<int32_t>(rem_gen, 64);
-              sr_req.gumbel_seed = job.req.sampling.seeded
-                  ? job.req.sampling.seed
-                  : (static_cast<uint64_t>(sid + 1) * 0x9e3779b97f4a7c15ull ^ 0x501059ECull);
+              sr_req.gumbel_seed = job.sampling_seed;
               kps::keel::muse_tree::MuseTreeVerifySampling sv{};
               sv.eos_token_id = engine_.arch().eos_token_id;
               sv.eot_token_id = engine_.arch().eot_token_id;
@@ -4270,7 +4369,7 @@ class MuseScheduler {
                      ss_cfg.block_size <= opts_.max_batch && eff_verify >= 2 && cfg_block >= 2) {
             kps::keel::solospec::VellumTreePlan plan{};
             const uint64_t hedge_seed =
-                (job.req.sampling.seeded ? job.req.sampling.seed : 0x5EED50105ULL) ^
+                job.sampling_seed ^
                 (static_cast<uint64_t>(base_pos) * 0xd6e8feb86659fd93ULL);
             bool used_carried = false;
             double d_ms = 0.0;
@@ -4331,9 +4430,7 @@ class MuseScheduler {
                   sv64.top_k = job.req.sampling.top_k;
                   sv64.greedy = is_greedy_step;
                   sv64.coupled_gumbel = true;
-                  sv64.gumbel_seed = job.req.sampling.seeded
-                      ? job.req.sampling.seed
-                      : (static_cast<uint64_t>(sid + 1) * 0x9e3779b97f4a7c15ull ^ 0x501059ECull);
+                  sv64.gumbel_seed = job.sampling_seed;
                   kps::keel::muse_tree::MuseTreeVerifySummary sum64{};
                   vok = engine_.forward_tree_verify64_and_compact_coupled(sid, plan64, sv64, sum64, gerr);
                   while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
@@ -4470,12 +4567,7 @@ class MuseScheduler {
           const bool can_df_tree =
               opts_.dflash_tree_nodes > 0 &&
               engine_.has_dflash2_gpu_tree() &&
-              !job.constraint.active() &&
-              job.req.stop_seqs.empty() &&
-              job.req.offered_tool_names.empty() &&
-              !job_needs_exact_lm_head(job) &&
-              (job.req.sampling.temperature <= 1e-6 ||
-               (job.req.sampling.top_k >= 0 && job.req.sampling.top_k <= 256));
+              tree_job_eligible(job, job_needs_exact_lm_head(job));
           if (can_df_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
             const int32_t rem_gen = job.req.max_tokens - job.n_gen;
@@ -4489,9 +4581,7 @@ class MuseScheduler {
               dr.anchor_tok = job.cur_tok;
               dr.max_nodes = max_n;
               dr.max_accept = std::min<int32_t>(rem_gen, 64);
-              dr.gumbel_seed = job.req.sampling.seeded
-                  ? job.req.sampling.seed
-                  : (static_cast<uint64_t>(sid + 1) * 0x9e3779b97f4a7c15ull ^ 0xDF263110ull);
+              dr.gumbel_seed = job.sampling_seed;
               kps::keel::muse_tree::MuseTreeVerifySampling sv{};
               sv.eos_token_id = engine_.arch().eos_token_id;
               sv.eot_token_id = engine_.arch().eot_token_id;
@@ -4595,8 +4685,11 @@ class MuseScheduler {
           step_toks_per_slot = static_cast<double>(std::max(1, job_ptr->n_gen - prev_gen));
         }
       } else {
-        const size_t B = active_sids.size();
+        const size_t wave_size = active_sids.size();
+        size_t B = wave_size;
+        bool mixed_tree = false;
         bool handled_batch = false;
+        DFlashFallback fallback;
         // 3b. Batched GPU 63/64-node Coupled Gumbel-Max tree verify (SoloSpec or DFlash-2, C=2..8 into ONE M<=64 pass!).
         const bool try_ss_tree_batch =
             engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
@@ -4607,48 +4700,47 @@ class MuseScheduler {
             !try_ss_tree_batch && engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
             B >= 2 && B <= 8 && opts_.coupled_gumbel;
         if (try_ss_tree_batch || try_df_tree_batch) {
-          const auto& j0 = *slots_[static_cast<size_t>(active_sids[0])].job;
-          const auto& s0 = j0.req.sampling;
-          bool all_tree_ok = true;
           const int32_t tree_cap = try_ss_tree_batch ? opts_.solospec_tree_nodes : opts_.dflash_tree_nodes;
           const int32_t tgt_bucket = (opts_.verify_bucket > 0) ? opts_.verify_bucket : 64;
           const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
               static_cast<int32_t>(B), tree_cap, tgt_bucket);
-          if (layout.per_stream_nodes < 8) all_tree_ok = false;
-          for (size_t b = 0; all_tree_ok && b < B; ++b) {
+          const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
+          const int32_t need_span = std::max(draft_width, layout.per_stream_nodes);
+          // Keep the original per-stream row budget even when the cohort shrinks:
+          // removing a peer must not silently widen verification or overrun context.
+          std::array<const SamplingConfig*, 8> eligible{};
+          for (size_t b = 0; layout.per_stream_nodes >= 8 && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
-            const auto& sb = job.req.sampling;
-            const bool same_samp =
-                (std::fabs(sb.temperature - s0.temperature) <= 1e-6) &&
-                (std::fabs(sb.top_p - s0.top_p) <= 1e-6) &&
-                (std::fabs(sb.min_p - s0.min_p) <= 1e-6) &&
-                (sb.top_k == s0.top_k);
-            const bool slot_ready = try_ss_tree_batch ? true : engine_.slot_dflash2_synced(sid);
-            if (!slot_ready || job.constraint.active() ||
-                !job.req.stop_seqs.empty() || !job.req.offered_tool_names.empty() ||
-                job_needs_exact_lm_head(job) || !same_samp ||
-                (sb.temperature > 1e-6 && sb.top_k > 256) ||
-                (opts_.ctx - engine_.slot_pos(sid) < layout.per_stream_nodes) ||
-                (job.req.max_tokens - job.n_gen < 1)) {
-              all_tree_ok = false;
+            if ((try_ss_tree_batch || engine_.slot_dflash2_synced(sid)) &&
+                tree_job_eligible(job, job_needs_exact_lm_head(job)) &&
+                opts_.ctx - engine_.slot_pos(sid) >= need_span) {
+              eligible[b] = &job.req.sampling;
+            }
+            if (try_df_tree_batch && opts_.dflash_resume_sampled) {
+              fallback.observe(job, eligible[b] != nullptr);
             }
           }
-          if (all_tree_ok) {
-            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(B);
-            int32_t max_acc_all = layout.per_stream_nodes;
-            const uint64_t seed_xor = try_ss_tree_batch ? 0x501059ECull : 0xDF263110ull;
-            for (size_t b = 0; b < B; ++b) {
-              const int32_t sid = active_sids[b];
-              const auto& job = *slots_[static_cast<size_t>(sid)].job;
+          const auto wave = plan_muse_tree_wave(active_sids,
+              std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
+          const int32_t streams = static_cast<int32_t>(wave.n_tree);
+          if (streams > 0 && (!try_ss_tree_batch || kps::keel::MuseSoftDraftScratch::fits_tree(
+                  streams * draft_width, streams * layout.per_stream_nodes,
+                  opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows()))) {
+            const auto& s0 = slots_[static_cast<size_t>(wave.tree[0])].job->req.sampling;
+            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(wave.n_tree);
+            int32_t max_acc_all = 0;
+            for (size_t b = 0; b < wave.n_tree; ++b) {
+              const int32_t sid = wave.tree[b];
+              auto& job = *slots_[static_cast<size_t>(sid)].job;
+              job.carry_state.clear();
+              job.verify_carry.clear();
               const int32_t rem_gen = job.req.max_tokens - job.n_gen;
               tree_reqs[b].slot_id = sid;
               tree_reqs[b].anchor_tok = job.cur_tok;
               tree_reqs[b].max_nodes = layout.per_stream_nodes;
               tree_reqs[b].max_accept = std::min<int32_t>(rem_gen, layout.per_stream_nodes);
-              tree_reqs[b].gumbel_seed = job.req.sampling.seeded
-                  ? job.req.sampling.seed
-                  : (static_cast<uint64_t>(sid + 1) * 0x9e3779b97f4a7c15ull ^ seed_xor);
+              tree_reqs[b].gumbel_seed = job.sampling_seed;
               max_acc_all = std::max(max_acc_all, tree_reqs[b].max_accept);
             }
             kps::keel::muse_tree::MuseTreeVerifySampling sv{};
@@ -4671,13 +4763,14 @@ class MuseScheduler {
             while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
               ok = run_tree_b();
             }
-            if (!ok) {
-              const int status = is_oom_error(gerr) ? 507 : 503;
-              for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-            } else {
+            if (ok && tree_outs.size() != wave.n_tree) {
+              gerr = "GPU tree result count mismatch";
+              ok = false;
+            }
+            if (ok) {
               int32_t total_toks_acc = 0;
-              for (size_t b = 0; b < B; ++b) {
-                const int32_t sid = active_sids[b];
+              for (size_t b = 0; b < wave.n_tree; ++b) {
+                const int32_t sid = wave.tree[b];
                 const auto& sr = tree_outs[b];
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
@@ -4687,20 +4780,32 @@ class MuseScheduler {
                 }
                 (void)cancel_slot_job_if_requested(sid);
               }
-              step_b = static_cast<int32_t>(B);
-              step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
-              step_is_speculative = true;
+              if (wave.n_plain == 0) {
+                step_b = static_cast<int32_t>(B);
+                step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
+                step_is_speculative = true;
+              }
             }
-            handled_batch = true;
+            const int status = ok ? 0 : (is_oom_error(gerr) ? 507 : 503);
+            wave.leave_exact_peers(active_sids, status, [&](int32_t sid, int code) {
+              fail_slot_job(sid, code, gerr);
+            });
+            B = active_sids.size();
+            handled_batch = active_sids.empty();
+            mixed_tree = ok && !handled_batch;
+            if (!handled_batch) gerr.clear();
           }
         }
-        if (!handled_batch) {
+        // A remaining cohort goes straight to exact decode in this tick, never
+        // through a second speculative pass. Only an untouched wave may draft.
+        const bool exact_peers = B != wave_size;
         const int32_t cfg_ss_block = engine_.has_solospec()
             ? ((opts_.solospec_block > 0)
                    ? std::min(opts_.solospec_block, engine_.solospec_config().block_size)
                    : engine_.solospec_config().block_size)
             : 0;
-        const int32_t k_slot = (!engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
+        const int32_t k_slot = (!handled_batch && !exact_peers &&
+                                !engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
                                 (engine_.has_solospec() || opts_.ink_prompt_reuse))
             ? batched_solospec_slot_width(
                   static_cast<int32_t>(B), total_demand, opts_.solospec_max_batch, cfg_ss_block,
@@ -4910,78 +5015,84 @@ class MuseScheduler {
           }
         }
         if (!handled_batch) {
-        batch_toks.resize(B);
-        bool any_logits = false;
-        bool any_exact = false;
-        for (size_t b = 0; b < B; ++b) {
-          auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
-          job.carry_state.clear();
-          job.verify_carry.clear();
-          batch_toks[b] = job.cur_tok;
-          if (job.need_logits) any_logits = true;
-          if (job_needs_exact_lm_head(job)) {
-            any_exact = true;
-          }
-        }
-        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
-        out_argmax.clear();
-        all_logits.clear();
-        sparse_logits.clear();
-        bool used_sparse = false;
-        const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
-        auto run_batch = [&]() {
-          return want_sparse
-                     ? engine_.decode_slots_batch_sparse(
-                           active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr)
-                     : engine_.decode_slots_batch(
-                           active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
-        };
-        bool ok = run_batch();
-        while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
-          ok = run_batch();
-        }
-        if (!ok) {
-          const int status = is_oom_error(gerr) ? 507 : 503;
-          for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-        } else {
-          std::vector<int32_t> next_toks(B, 0);
-          auto sample_slot = [&](size_t b) {
-            const int32_t sid = active_sids[b];
-            auto& job = *slots_[static_cast<size_t>(sid)].job;
-            if (job.is_cancelled()) return;
-            int32_t next_tok = out_argmax[b];
-            if (job.constraint.active()) {
-              const std::span<float> row(
-                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
-              next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
-            } else if (used_sparse && job.need_sample) {
-              const auto rw = sparse_logits.row(static_cast<int32_t>(b));
-              next_tok = sample_shortlist_span(
-                  std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
-                  std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
-                  job.req.sampling, job.rng);
-            } else if (job.need_sample) {
-              const std::span<const float> row(
-                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
-              next_tok = sample_logits_span(row, job.req.sampling, job.rng);
-            }
-            next_toks[b] = next_tok;
-          };
-          if (any_logits && B >= 4u) {
-            sampler_pool_.parallel_for(B, sample_slot);
-          } else {
-            for (size_t b = 0; b < B; ++b) sample_slot(b);
-          }
+          batch_toks.resize(B);
+          bool any_logits = false;
+          bool any_exact = exact_peers;
           for (size_t b = 0; b < B; ++b) {
-            const int32_t sid = active_sids[b];
-            if (cancel_slot_job_if_requested(sid)) continue;
-            (void)accept_generated_token(sid, next_toks[b]);
+            auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+            job.carry_state.clear();
+            job.verify_carry.clear();
+            batch_toks[b] = job.cur_tok;
+            if (job.need_logits) any_logits = true;
+            if (job_needs_exact_lm_head(job)) {
+              any_exact = true;
+            }
           }
-          step_b = static_cast<int32_t>(B);
-          step_toks_per_slot = 1.0;
-          step_is_speculative = false;
-        }
-        }
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
+          out_argmax.clear();
+          all_logits.clear();
+          sparse_logits.clear();
+          bool used_sparse = false;
+          const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
+          auto run_batch = [&]() {
+            return want_sparse
+                       ? engine_.decode_slots_batch_sparse(
+                             active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr,
+                             fallback.can_resume())
+                       : engine_.decode_slots_batch(
+                             active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr,
+                             fallback.can_resume());
+          };
+          bool ok = run_batch();
+          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+            ok = run_batch();
+          }
+          if (!ok) {
+            const int status = is_oom_error(gerr) ? 507 : 503;
+            for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+          } else {
+            std::vector<int32_t> next_toks(B, 0);
+            auto sample_slot = [&](size_t b) {
+              const int32_t sid = active_sids[b];
+              auto& job = *slots_[static_cast<size_t>(sid)].job;
+              if (job.is_cancelled()) return;
+              int32_t next_tok = out_argmax[b];
+              if (job.constraint.active()) {
+                const std::span<float> row(
+                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
+              } else if (used_sparse && job.need_sample) {
+                const auto rw = sparse_logits.row(static_cast<int32_t>(b));
+                next_tok = sample_shortlist_span(
+                    std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
+                    std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
+                    job.req.sampling, job.rng);
+              } else if (job.need_sample) {
+                const std::span<const float> row(
+                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                next_tok = sample_logits_span(row, job.req.sampling, job.rng);
+              }
+              next_toks[b] = next_tok;
+            };
+            if (any_logits && B >= 4u) {
+              sampler_pool_.parallel_for(B, sample_slot);
+            } else {
+              for (size_t b = 0; b < B; ++b) sample_slot(b);
+            }
+            size_t advanced = 0;
+            for (size_t b = 0; b < B; ++b) {
+              const int32_t sid = active_sids[b];
+              if (cancel_slot_job_if_requested(sid)) continue;
+              ++advanced;
+              (void)accept_generated_token(sid, next_toks[b]);
+            }
+            // Charge both subpasses to the whole wave. Its slowest cohort gets
+            // one token per tick; speculative bursts cannot inflate that floor.
+            step_b = static_cast<int32_t>(mixed_tree ? wave_size : B);
+            step_toks_per_slot = 1.0;
+            step_is_speculative = mixed_tree;
+            if (mixed_tree && advanced != 0) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);
+          }
         }
       }
 
@@ -5026,6 +5137,7 @@ class MuseScheduler {
   std::string props_json_;
   std::string slots_json_;
 
+  std::atomic<uint64_t> mixed_tree_steps_{0};
   std::atomic<uint64_t> total_draft_proposed_{0};
   std::atomic<uint64_t> total_draft_accepted_{0};
   std::atomic<uint64_t> total_inkwell_hits_{0};
@@ -5312,6 +5424,8 @@ int run_benchmark(
                 << "ms lm_head=" << pt.lm_head_ms << "ms total=" << pt.total_ms << "ms\n";
     }
   }
+
+  if (opts.bench_prefill_only) return 0;
 
   // 2. Single-slot plain decode tg64 (B=1)
   int32_t knee_b = 0;
@@ -5940,7 +6054,158 @@ int run_benchmark(
   return 0;
 }
 
+bool test_muse_tree_wave() {
+  const char* argv[] = {"annul_muse_serve", "--self-test", "--mixed-tree", "--no-mixed-tree"};
+  for (int argc : {2, 3, 4}) {
+    CliOptions opts{};
+    std::string err;
+    if (!parse_cli(argc, const_cast<char**>(argv), opts, err) || opts.mixed_tree != (argc == 3)) return false;
+  }
+  {
+    const char* only_argv[] = {"annul_muse_serve", "--self-test", "--bench-prefill-only"};
+    CliOptions only_opts{};
+    std::string only_err;
+    if (!parse_cli(3, const_cast<char**>(only_argv), only_opts, only_err) || !only_opts.bench ||
+        !only_opts.bench_prefill_only || only_opts.serve) return false;
+    const char* normal_argv[] = {"annul_muse_serve", "--self-test", "--bench"};
+    CliOptions normal_opts{};
+    std::string normal_err;
+    if (!parse_cli(3, const_cast<char**>(normal_argv), normal_opts, normal_err) || !normal_opts.bench ||
+        normal_opts.bench_prefill_only || normal_opts.serve) return false;
+  }
+  const char* resume[] = {"annul_muse_serve", "--self-test", "--dflash-resume-sampled",
+                          "--assistant", "model", "--mixed-tree"};
+  for (int argc : {2, 3, 5, 6}) {
+    CliOptions opts{};
+    std::string err;
+    const bool valid = parse_cli(argc, const_cast<char**>(resume), opts, err);
+    if (valid != (argc == 2 || argc == 5) ||
+        (valid && (opts.dflash_resume_sampled != (argc == 5) || opts.dflash_live_tail))) return false;
+  }
+  ParsedChatRequest seeded{};
+  seeded.sampling.seeded = true;
+  seeded.sampling.seed = 0;
+  MuseJob first("seed-a", 1, {}, seeded, {});
+  MuseJob second("seed-b", 2, {}, seeded, {});
+  if (first.sampling_seed != 0 || second.sampling_seed != 0 ||
+      first.rng() != std::mt19937_64{0}() || !tree_job_eligible(first, false)) return false;
+  MuseJob unseeded_a("a", 3, {}, {}, {});
+  MuseJob unseeded_b("b", 4, {}, {}, {});
+  if (unseeded_a.sampling_seed == unseeded_b.sampling_seed ||
+      unseeded_a.rng() != std::mt19937_64{unseeded_a.sampling_seed}()) return false;
+  if (tree_job_eligible(first, true)) return false;
+  first.req.stop_seqs = {"stop"};
+  if (tree_job_eligible(first, false)) return false;
+  first.req.stop_seqs.clear();
+  first.req.offered_tool_names = {"read_file"};
+  if (tree_job_eligible(first, false)) return false;
+  {
+    ParsedChatRequest sampled = seeded;
+    sampled.sampling.temperature = 1.0;
+    MuseJob peer("sampled", 4, {}, sampled, {});
+    seeded.sampling.temperature = 0.0;
+    MuseJob greedy("greedy", 5, {}, seeded, {});
+    DFlashFallback keep;
+    if (keep.can_resume()) return false;
+    keep.observe(peer, false);
+    if (keep.can_resume()) return false;
+    keep.observe(peer, true);
+    if (!keep.can_resume()) return false;
+    keep.observe(greedy, false);
+    if (keep.can_resume()) return false;
+    DFlashFallback reverse;
+    reverse.observe(greedy, true);
+    reverse.observe(peer, true);
+    if (reverse.can_resume()) return false;
+  }
+
+  // A tool caller may be anywhere in a non-contiguous, rotated wave.
+  const std::array<int32_t, 8> ids{19, 0, 12, 4, 6, 8, 7, 2};
+  std::array<const SamplingConfig*, 8> choices{};
+  for (size_t n = 2; n <= ids.size(); ++n) {
+    const auto slots = std::span(ids).first(n);
+    const auto params = std::span(choices).first(n);
+    for (unsigned bits = 0; bits < (1u << n); ++bits) {
+      for (size_t i = 0; i < n; ++i) {
+        const auto& job = (bits & (1u << i)) ? first : second;
+        choices[i] = tree_job_eligible(job, false) ? &job.req.sampling : nullptr;
+      }
+      const auto wave = plan_muse_tree_wave(slots, params, true);
+      const auto control = plan_muse_tree_wave(slots, params, false);
+      if (control.n_tree != (bits ? 0u : n)) return false;
+      const auto ordinary = plan_muse_tree_wave(slots, params, CliOptions{}.mixed_tree);
+      if (ordinary.n_tree != control.n_tree || ordinary.n_plain != control.n_plain) return false;
+      if (bits == (1u << n) - 1u) {
+        if (wave.n_tree || wave.n_plain) return false;
+        continue;  // no fast cohort: existing fallback owns the whole wave
+      }
+      size_t ti = 0, pi = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if ((choices[i] ? wave.tree[ti++] : wave.plain[pi++]) != ids[i]) return false;
+      }
+      if (ti != wave.n_tree || pi != wave.n_plain) return false;
+      for (int status : {0, 507, 503}) {
+        std::vector<int32_t> pending(slots.begin(), slots.end());
+        std::vector<int32_t> failed;
+        wave.leave_exact_peers(pending, status, [&](int32_t sid, int code) {
+          if (code != status) failed.push_back(-1);
+          failed.push_back(sid);
+        });
+        const auto want_pending = status == 503 ? 0u : wave.n_plain;
+        const auto want_failed = status == 0 ? 0u : (status == 507 ? wave.n_tree : n);
+        if (pending.size() != want_pending || failed.size() != want_failed) return false;
+        if (!std::equal(pending.begin(), pending.end(), wave.plain.begin())) return false;
+        if (status == 503 && !std::equal(failed.begin(), failed.end(), slots.begin())) return false;
+        if (status == 507 && !std::equal(failed.begin(), failed.end(), wave.tree.begin())) return false;
+      }
+    }
+  }
+  auto other = second.req.sampling;
+  other.top_p = 0.8;
+  choices = {&other, &second.req.sampling, nullptr, &second.req.sampling};
+  const auto split = plan_muse_tree_wave(std::span(ids).first(4), std::span(choices).first(4), true);
+  if (split.n_tree != 2 || split.tree[0] != 0 || split.tree[1] != 4 ||
+      split.n_plain != 2 || split.plain[0] != 19 || split.plain[1] != 12) return false;
+  other = second.req.sampling;
+  other.seed = 123;
+  if (!tree_sampling_compatible(other, second.req.sampling)) return false;
+  other.top_k = 32;
+  return !tree_sampling_compatible(other, second.req.sampling);
+}
+
+bool test_dflash_live_tail() {
+  using kps::keel::muse_dflash_discard_rows;
+  if (muse_dflash_discard_rows(32768, 2048, 4096, true) != 28672 ||
+      muse_dflash_discard_rows(32768, 512, 2560, true) != 30208 ||
+      muse_dflash_discard_rows(32768, 512, 2560, false) != 0 ||
+      muse_dflash_discard_rows(32768, 0, 4096, true) != 0 ||
+      muse_dflash_discard_rows(32768, 512, 0, true) != 0) return false;
+  for (int ring : {17, 2560, 4096}) {
+    for (int batch : {1, 16, 512, 2048}) {
+      for (int n : {1, ring - 1, ring, ring + batch - 1, ring + batch, 32771}) {
+        const int skip = muse_dflash_discard_rows(n, batch, ring, true);
+        if (skip < 0 || skip % batch || (skip && n - skip < ring)) return false;
+        std::vector<int> reference(ring, -1), retained(ring, -1);
+        constexpr int start = 7919;
+        for (int i = 0; i < n; ++i) {
+          reference[(start + i) % ring] = start + i;
+          if (i >= skip) retained[(start + i) % ring] = start + i;
+        }
+        if (reference != retained) return false;
+      }
+    }
+  }
+  return true;
+}
 int run_self_test() {
+  if (!test_dflash_live_tail()) {
+    std::cerr << "[annul_muse] self-test failed: DFlash prefill ring coverage\n";
+    return 1;
+  }
+  if (!test_muse_tree_wave()) {
+    std::cerr << "[annul_muse] self-test failed: request RNG or mixed tree cohort\n";
+    return 1;
+  }
   const std::string& boot = process_boot_nonce();
   if (boot.empty()) {
     std::cerr << "[annul_muse] self-test failed: empty boot nonce\n";
@@ -7216,6 +7481,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
@@ -7249,6 +7515,10 @@ int main(int argc, char** argv) {
   if (!opts.assistant_dir.empty()) {
     if (!engine.load_dflash2_dir(opts.assistant_dir, err)) {
       std::cerr << "[annul_muse] load_dflash2_dir failed: " << err << "\n";
+      return 1;
+    }
+    if (opts.dflash_resume_sampled && !engine.has_dflash2_gpu_tree()) {
+      std::cerr << "[annul_muse] --dflash-resume-sampled needs DFlash-2 GPU tree kernels\n";
       return 1;
     }
     std::cerr << "[annul_muse] DFlash-2 assistant loaded (layers=" << engine.dflash2_config().n_layers
