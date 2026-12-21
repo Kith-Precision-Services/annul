@@ -1108,6 +1108,10 @@ void run_multi_depth_carry_decode_test(
         if (seq_lg[static_cast<size_t>(v)] > top1) { top2 = top1; top1 = seq_lg[static_cast<size_t>(v)]; }
         else if (seq_lg[static_cast<size_t>(v)] > top2) { top2 = seq_lg[static_cast<size_t>(v)]; }
       }
+      if (!(row_md <= tol)) {
+        std::fprintf(stderr, "[%s] carry step=%d base=%d node=%d row_md=%.6g tol=%.6g margin=%.6g\n",
+                     label, step, base_pos, u, row_md, tol, top1 - top2);
+      }
       assert(row_md <= tol);
       if (strict_exact || (top1 - top2) > 2.0f * row_md) {
         assert(pred == seq_tok);

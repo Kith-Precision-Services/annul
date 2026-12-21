@@ -7961,6 +7961,11 @@ class MuseGlimmerEngine {
     const bool use_shared_tree64 =
         use_tq4_kv() && k_.gqa16_tree_shared_tq4 != nullptr &&
         mode == ForwardMode::TreeVerify && M >= 4 && M <= kMaxTreeGraphTokens &&
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        // A legacy carry pass has a 32-bit mask. Keep its per-row path
+        // rather than adding another activation quantization for sharing.
+        (has_tree64 || carry_spec == nullptr) &&
+#endif
         use_wmma_attn && !is_prefill_fa2 &&
         (!is_batched || (prepopulated_gpu_tree && fused_verify != nullptr &&
                          (fused_verify->per_stream_rows >= 8) &&
@@ -8137,7 +8142,11 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     const bool want_mxfp4_q8 = true;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    const bool want_mxfp4_q8 = (M > 16);
+    // A fused draft reads the verifier's committed tap. Keep that tap in
+    // the same activation family as single-token decode, even for a long
+    // speculative chain. Ordinary prefill retains the wide Q8 option.
+    const bool want_mxfp4_q8 = M > 16 &&
+        !(mode == ForwardMode::LinearVerify && solospec_tail_fusion_loaded_);
 #else
     const bool want_mxfp4_q8 = false;
 #endif
