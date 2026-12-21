@@ -78,6 +78,7 @@ struct CliOptions {
   std::string pack_had128s4_dir;
   int32_t dflash_draft{15};
   int32_t dflash_tree_nodes{64};
+  bool aql_wide_dflash{false};
   int32_t solospec_tree_nodes{64};
   bool coupled_gumbel{true};
   bool mixed_tree = true;
@@ -156,6 +157,7 @@ void print_usage(const char* argv0) {
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
+      << "  --aql-wide-dflash     Experimental gfx1151 TQ4: segmented DFlash-2 trees at 9..32 callers\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
       << "  --no-mixed-tree        Retain whole-wave fallback for mixed GPU tree batches\n"
@@ -332,6 +334,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --dflash-tree-nodes (0..64)"; return false; }
       opts.dflash_tree_nodes = static_cast<int32_t>(n);
     }
+    else if (arg == "--aql-wide-dflash") opts.aql_wide_dflash = true;
     else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
       opts.solospec_tree_nodes = static_cast<int32_t>(n);
@@ -498,6 +501,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (opts.bench && !opts.slots_set && opts.slots < 32) {
     opts.slots = 32;
+  }
+  if (opts.aql_wide_dflash &&
+      (opts.assistant_dir.empty() || !opts.coupled_gumbel || opts.dflash_tree_nodes < 4 ||
+       (opts.verify_bucket > 0 && opts.verify_bucket < 64))) {
+    err = "--aql-wide-dflash requires --assistant, coupled Gumbel, >=4 tree nodes and a 64-row bucket";
+    return false;
   }
   if (opts.model_dir.empty() && !opts.self_test) { err = "--model is required"; return false; }
   return true;
@@ -3089,8 +3098,8 @@ struct MuseJob {
 // Each admitted request owns its own sampler. Only a compatible cohort may share
 // the GPU tree's single sampling descriptor; the rest still decode on this tick.
 struct MuseTreeWave {
-  std::array<int32_t, 8> tree{};
-  std::array<int32_t, 8> plain{};
+  std::array<int32_t, kps::keel::muse_tree::kWideTreeStreams> tree{};
+  std::array<int32_t, kps::keel::muse_tree::kWideTreeStreams> plain{};
   size_t n_tree = 0;
   size_t n_plain = 0;
 };
@@ -3639,6 +3648,7 @@ class MuseScheduler {
          << ",\"slots_active\":" << st.active_slots
          << ",\"slots_processing\":" << processing
          << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
+         << ",\"wide_dflash_steps\":" << wide_dflash_steps_.load(std::memory_order_relaxed)
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
          << ",\"min_active_decode\":" << gov_.min_active
@@ -4652,7 +4662,7 @@ class MuseScheduler {
         size_t B = wave_size;
         bool mixed_tree = false;
         bool handled_batch = false;
-        // 3b. Batched GPU 63/64-node Coupled Gumbel-Max tree verify (SoloSpec or DFlash-2, C=2..8 into ONE M<=64 pass!).
+        // Coupled verification consumes one target pass of at most 64 rows.
         const bool try_ss_tree_batch =
             engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
             opts_.solospec_litetree_path.empty() && !opts_.solospec_adaptive_b4 && !opts_.solospec_entropy_gate &&
@@ -4660,16 +4670,17 @@ class MuseScheduler {
             (static_cast<int32_t>(B) * engine_.solospec_config().block_size <= engine_.lm_head_shortlist_max_sparse_rows());
         const bool try_df_tree_batch =
             !try_ss_tree_batch && engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
-            B >= 2 && B <= 8 && opts_.coupled_gumbel;
+            B >= 2 && B <= static_cast<size_t>(engine_.dflash_stream_capacity()) && opts_.coupled_gumbel;
         if (try_ss_tree_batch || try_df_tree_batch) {
           const int32_t tree_cap = try_ss_tree_batch ? opts_.solospec_tree_nodes : opts_.dflash_tree_nodes;
           const int32_t tgt_bucket = (opts_.verify_bucket > 0) ? opts_.verify_bucket : 64;
-          const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
-              static_cast<int32_t>(B), tree_cap, tgt_bucket);
+          const bool wide = B > kps::keel::muse_tree::kLegacyTreeStreams;
+          const auto layout = kps::keel::muse_tree::plan_dflash_tree_layout(
+              static_cast<int32_t>(B), tree_cap, tgt_bucket, engine_.dflash_stream_capacity());
           // Keep the original per-stream row budget even when the cohort shrinks:
           // removing a peer must not silently widen verification or overrun context.
-          std::array<const SamplingConfig*, 8> eligible{};
-          for (size_t b = 0; layout.per_stream_nodes >= 8 && b < B; ++b) {
+          std::array<const SamplingConfig*, kps::keel::muse_tree::kWideTreeStreams> eligible{};
+          for (size_t b = 0; layout.per_stream_nodes >= (wide ? 2 : 8) && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
             if ((try_ss_tree_batch || engine_.slot_dflash2_synced(sid)) &&
@@ -4680,7 +4691,9 @@ class MuseScheduler {
           }
           const auto wave = plan_muse_tree_wave(active_sids,
               std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
-          if (wave.n_tree != 0) {
+          // Wide waves stay homogeneous until the smaller cohort is independently
+          // budgeted. A mixed or incomplete wide wave retains ordinary decoding.
+          if (wave.n_tree != 0 && (!wide || wave.n_plain == 0)) {
             const auto& s0 = slots_[static_cast<size_t>(wave.tree[0])].job->req.sampling;
             std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(wave.n_tree);
             int32_t max_acc_all = 0;
@@ -4737,6 +4750,7 @@ class MuseScheduler {
                 }
                 (void)cancel_slot_job_if_requested(sid);
               }
+              if (wide) wide_dflash_steps_.fetch_add(1, std::memory_order_relaxed);
               if (wave.n_plain != 0) {
                 // Do not re-admit, re-run or defer peers. Finish this tick through
                 // the same exact-capable decode path as a non-speculative batch.
@@ -5089,6 +5103,7 @@ class MuseScheduler {
   std::string slots_json_;
 
   std::atomic<uint64_t> mixed_tree_steps_{0};
+  std::atomic<uint64_t> wide_dflash_steps_{0};
   std::atomic<uint64_t> total_draft_proposed_{0};
   std::atomic<uint64_t> total_draft_accepted_{0};
   std::atomic<uint64_t> total_inkwell_hits_{0};
@@ -5502,7 +5517,7 @@ int run_benchmark(
         {is_solospec ? "solospec-tree t=0.0" : "dflash2-tree t=0.0 ", 0.0, 1.0, 0},
         {is_solospec ? "solospec-tree t=1.0" : "dflash2-tree t=1.0 ", 1.0, 0.95, 64},
     };
-    for (int32_t C : {1, 2, 4, 8}) {
+    for (int32_t C : {1, 2, 4, 8, 16, 32}) {
       if (C > max_c) continue;
       for (const auto& arm : arms) {
         engine.reset_all_slots();
@@ -5510,13 +5525,14 @@ int run_benchmark(
         std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> reqs(static_cast<size_t>(C));
         std::vector<int32_t> gen_cnt(static_cast<size_t>(C), 0);
         std::vector<int32_t> stream_first_seq;
-        const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
-            C, tree_nodes, (opts.verify_bucket > 0) ? opts.verify_bucket : 64);
+        const auto layout = kps::keel::muse_tree::plan_dflash_tree_layout(
+            C, tree_nodes, (opts.verify_bucket > 0) ? opts.verify_bucket : 64,
+            engine.dflash_stream_capacity());
         for (int32_t b = 0; b < C; ++b) {
           std::vector<int32_t> ptoks;
           if (tok.loaded && tok.encode_ready) {
             const std::string ptxt = std::string("<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.<|eot|><|start|>user<|message|>") +
-                                     kBenchPrompts[b] + "<|eot|><|start|>assistant";
+                                     kBenchPrompts[b % 8] + "<|eot|><|start|>assistant";
             auto u64s = kps::keel::tokenize(tok, ptxt, false, true);
             for (auto id : u64s) ptoks.push_back(static_cast<int32_t>(id));
           }
@@ -5730,7 +5746,7 @@ int run_benchmark(
         }
       }
     }
-    if (!run_gpu_tree_bench_suite(/*is_solospec=*/false, opts.dflash_tree_nodes, std::min<int32_t>(8, opts.slots))) {
+    if (!run_gpu_tree_bench_suite(/*is_solospec=*/false, opts.dflash_tree_nodes, std::min(engine.dflash_stream_capacity(), opts.slots))) {
       return 1;
     }
   }
@@ -6026,6 +6042,22 @@ int run_benchmark(
 }
 
 bool test_muse_tree_wave() {
+  using namespace kps::keel::muse_tree;
+  for (int c = 1; c <= 33; ++c) {
+    const auto base = plan_batched_tree_layout(c, 64);
+    const auto control = plan_dflash_tree_layout(c, 64, 64, 8);
+    const auto wide = plan_dflash_tree_layout(c, 64, 64, 32);
+    if (base.total_rows != control.total_rows || base.per_stream_nodes != control.per_stream_nodes) return false;
+    if (c <= 8) {
+      if (base.total_rows != wide.total_rows || base.per_stream_nodes != wide.per_stream_nodes) return false;
+    } else if (c <= 32) {
+      const int width = c <= 16 ? 4 : 2;
+      if (control.total_rows || wide.total_rows != c * width || wide.per_stream_nodes != width ||
+          wide.total_rows > 64 || wide.bucket != 64) return false;
+      if (plan_dflash_tree_layout(c, 1, 64, 32).total_rows ||
+          plan_dflash_tree_layout(c, 64, c * 2 - 1, 32).total_rows) return false;
+    } else if (wide.total_rows) return false;
+  }
   ParsedChatRequest seeded{};
   seeded.sampling.seeded = true;
   seeded.sampling.seed = 0;
@@ -7355,6 +7387,7 @@ int main(int argc, char** argv) {
       ? std::min(opts.max_batch, std::max(32, want_linear_rows))
       : 0;
   init_opts.max_slots = opts.slots;
+  init_opts.aql_wide_dflash = opts.aql_wide_dflash;
   init_opts.slot_idle_ttl_s = opts.slot_idle_ttl_s;
   init_opts.swa_ring_cap = opts.swa_ring_cap;
   init_opts.elastic_kv = opts.elastic_kv;
@@ -7409,6 +7442,10 @@ int main(int argc, char** argv) {
   if (!opts.assistant_dir.empty()) {
     if (!engine.load_dflash2_dir(opts.assistant_dir, err)) {
       std::cerr << "[annul_muse] load_dflash2_dir failed: " << err << "\n";
+      return 1;
+    }
+    if (opts.aql_wide_dflash && !engine.has_dflash2_gpu_tree()) {
+      std::cerr << "[annul_muse] AQL wide DFlash requested without a usable GPU tree\n";
       return 1;
     }
     std::cerr << "[annul_muse] DFlash-2 assistant loaded (layers=" << engine.dflash2_config().n_layers

@@ -43,6 +43,8 @@
 namespace kps::keel::muse_tree {
 
 inline constexpr int32_t kMuseMaxTreeNodes = 64;        // root + up to 63 draft nodes (M=64 tile)
+inline constexpr int32_t kLegacyTreeStreams = 8;
+inline constexpr int32_t kWideTreeStreams = 32;
 inline constexpr int32_t kMuseDefaultTreeNodes = 64;    // 63 draft nodes + 1 root
 inline constexpr int32_t kMuseTreeCarryTopK = 16;
 inline constexpr int32_t kMuseMaxDFlashDraftSteps = 15; // block_size(16) - 1
@@ -107,7 +109,7 @@ inline constexpr BatchedTreeLayout plan_batched_tree_layout(
     int32_t max_nodes_per_stream,
     int32_t target_bucket = 64) noexcept {
   BatchedTreeLayout out{};
-  if (n_streams <= 0 || n_streams > 8 || max_nodes_per_stream <= 0) return out;
+  if (n_streams <= 0 || n_streams > kLegacyTreeStreams || max_nodes_per_stream <= 0) return out;
   const int32_t cap = (target_bucket > 0 && target_bucket <= kMuseMaxTreeNodes)
                           ? target_bucket
                           : kMuseMaxTreeNodes;
@@ -123,6 +125,18 @@ inline constexpr BatchedTreeLayout plan_batched_tree_layout(
   out.total_rows = n_streams * v;
   out.bucket = verify_bucket_for_nodes(out.total_rows);
   return out;
+}
+
+// Wide DFlash-2 still verifies at most 64 target rows. Short cohorts
+// keep the legacy geometry. Never round a partial tile across owners.
+inline constexpr BatchedTreeLayout plan_dflash_tree_layout(
+    int32_t streams, int32_t nodes, int32_t budget, int32_t capacity) noexcept {
+  if (streams <= 0 || streams > capacity || streams > kWideTreeStreams) return {};
+  if (streams <= kLegacyTreeStreams) return plan_batched_tree_layout(streams, nodes, budget);
+  if (budget <= 0 || budget > kMuseMaxTreeNodes) return {};
+  const int32_t rows = (streams <= 16 && nodes >= 4 && streams * 4 <= budget) ? 4 : 2;
+  if (nodes < rows || streams * rows > budget) return {};
+  return {rows, streams * rows, verify_bucket_for_nodes(streams * rows)};
 }
 
 // ---------------------------------------------------------------------------
