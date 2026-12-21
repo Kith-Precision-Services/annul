@@ -1283,6 +1283,8 @@ class MuseGlimmerEngine {
       gpu_free(solospec_slab_);
       gpu_free(solospec_tf_slab_);
       gpu_free(ss_tf_scratch_);
+      gpu_free(tc_tap_buf_);
+      tc_active_ = nullptr;
       dev_tf_ = DevTailFusion{};
       solospec_dev_layers_.clear();
       solospec_loaded_ = false;
@@ -1379,6 +1381,273 @@ class MuseGlimmerEngine {
     touch_slot_state(s);
     return true;
   }
+
+  struct MuseTeacherCaptureSpec {
+    std::vector<int32_t> draft_layers{};
+    std::vector<int32_t> tap_layers{};
+    int32_t top_k = 64;
+  };
+
+  struct MuseTeacherRowCapture {
+    int32_t p0 = 0;
+    int32_t n_pos = 0;
+    int32_t tap_start = 0;
+    int32_t cap_len = 0;
+    std::vector<std::vector<uint16_t>> htap_bf16;
+    std::vector<std::vector<uint16_t>> k_bf16;
+    std::vector<std::vector<uint16_t>> v_bf16;
+    std::vector<uint32_t> topk_ids;
+    std::vector<float> topk_probs;
+  };
+
+#if ANNUL_MUSE_HAS_GPU && defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  bool capture_solospec_teacher_row(
+      std::span<const int32_t> tokens,
+      int32_t p0,
+      int32_t n_pos,
+      const MuseTeacherCaptureSpec& spec,
+      MuseTeacherRowCapture& out,
+      std::string& err) {
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (opts_.kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+      err = "MuseGlimmerEngine: teacher cache capture requires kv_quant=FP16";
+      return false;
+    }
+    if (slots_.empty()) {
+      err = "MuseGlimmerEngine: no slots allocated";
+      return false;
+    }
+    const int32_t N = static_cast<int32_t>(tokens.size());
+    const int32_t cap_len = std::min(N, p0 + n_pos);
+    if (p0 < 0 || n_pos <= 0 || cap_len <= p0 || cap_len > opts_.max_ctx) {
+      err = "MuseGlimmerEngine: invalid p0/n_pos for teacher capture";
+      return false;
+    }
+    const int32_t tap_start = std::min(cap_len, std::max(0, p0 - 1));
+    const int32_t n_tap_rows = cap_len - tap_start;
+    const int32_t D = arch_.dim;
+    const int32_t kvdim = arch_.n_kv_heads * arch_.head_dim;
+    const int32_t V = arch_.vocab_size;
+    const int32_t n_taps = static_cast<int32_t>(spec.tap_layers.size());
+    const int32_t n_draft = static_cast<int32_t>(spec.draft_layers.size());
+    const int32_t k_keep = std::max(1, std::min(spec.top_k, V));
+
+    for (int32_t l : spec.tap_layers) {
+      if (l < 0 || l >= arch_.n_layers - 1) {
+        err = "MuseGlimmerEngine: tap_layer out of [0, n_layers - 2]";
+        return false;
+      }
+    }
+    for (int32_t l : spec.draft_layers) {
+      if (l < 0 || l >= arch_.n_layers) {
+        err = "MuseGlimmerEngine: draft_layer out of [0, n_layers - 1]";
+        return false;
+      }
+    }
+
+    if (n_taps > 0) {
+      const size_t need = static_cast<size_t>(opts_.max_batch) * static_cast<size_t>(n_taps) *
+                          static_cast<size_t>(D) * sizeof(float);
+      if (tc_tap_buf_.size < need) {
+        gpu_free(tc_tap_buf_);
+        if (!gpu_alloc(align_up(need, 4096u), 2ull << 20, tc_tap_buf_, err)) return false;
+      }
+    }
+
+    out = MuseTeacherRowCapture{};
+    out.p0 = p0;
+    out.n_pos = n_pos;
+    out.tap_start = tap_start;
+    out.cap_len = cap_len;
+    out.htap_bf16.resize(static_cast<size_t>(n_taps));
+    for (auto& b : out.htap_bf16) b.resize(static_cast<size_t>(n_tap_rows) * static_cast<size_t>(D));
+    out.k_bf16.resize(static_cast<size_t>(n_draft));
+    out.v_bf16.resize(static_cast<size_t>(n_draft));
+    for (int32_t i = 0; i < n_draft; ++i) {
+      out.k_bf16[static_cast<size_t>(i)].resize(static_cast<size_t>(cap_len) * static_cast<size_t>(kvdim));
+      out.v_bf16[static_cast<size_t>(i)].resize(static_cast<size_t>(cap_len) * static_cast<size_t>(kvdim));
+    }
+    out.topk_ids.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(k_keep));
+    out.topk_probs.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(k_keep));
+
+    TeacherCaptureCtx ctx{};
+    ctx.tap_layers = spec.tap_layers;
+    ctx.tap_index.assign(static_cast<size_t>(arch_.n_layers), -1);
+    for (int32_t i = 0; i < n_taps; ++i) ctx.tap_index[static_cast<size_t>(spec.tap_layers[static_cast<size_t>(i)])] = i;
+
+    reset_slot(0);
+    tc_active_ = &ctx;
+    struct TcGuard {
+      const TeacherCaptureCtx** slot;
+      ~TcGuard() { *slot = nullptr; }
+    } tc_guard{&tc_active_};
+    ScopedExactLmHead exact_guard(*this, true);
+
+    const int32_t max_logit = std::max<int32_t>(1, static_cast<int32_t>(logit_cap_));
+    const int32_t swa_lim = (swa_ring_cap_ > 0) ? swa_ring_cap_ : opts_.max_batch;
+    const int32_t max_prefill_chunk = std::max(1, std::min(opts_.max_batch, swa_lim));
+    const int32_t max_sup_chunk = std::max(1, std::min(max_prefill_chunk, max_logit));
+    std::vector<float> tap_host;
+    std::vector<uint16_t> kv_host;
+    std::vector<int32_t> argmax;
+    std::vector<float> logits;
+
+    auto extract_chunk = [&](int32_t pos0, int32_t chunk, bool want_logits) -> bool {
+      const int32_t pos1 = pos0 + chunk;
+      // 1. Copy tapped post-FFN residual rows overlapping [tap_start, cap_len).
+      if (n_taps > 0 && pos1 > tap_start && pos0 < cap_len) {
+        const int32_t c0 = std::max(pos0, tap_start);
+        const int32_t c1 = std::min(pos1, cap_len);
+        const int32_t row_off = c0 - pos0;
+        const int32_t n_rows = c1 - c0;
+        const size_t stride = static_cast<size_t>(n_taps) * static_cast<size_t>(D);
+        tap_host.resize(static_cast<size_t>(n_rows) * stride);
+        if (!gpu_d2h(tap_host.data(), tc_tap_buf_,
+                     static_cast<size_t>(row_off) * stride * sizeof(float),
+                     tap_host.size() * sizeof(float), err)) {
+          return false;
+        }
+        for (int32_t r = 0; r < n_rows; ++r) {
+          const int32_t dst_r = c0 + r - tap_start;
+          const float* src_base = tap_host.data() + static_cast<size_t>(r) * stride;
+          for (int32_t ti = 0; ti < n_taps; ++ti) {
+            const float* src = src_base + static_cast<size_t>(ti) * static_cast<size_t>(D);
+            uint16_t* dst = out.htap_bf16[static_cast<size_t>(ti)].data() +
+                            static_cast<size_t>(dst_r) * static_cast<size_t>(D);
+            for (int32_t d = 0; d < D; ++d) dst[d] = f32_to_bf16_host(src[d]);
+          }
+        }
+      }
+      // 2. Copy post-RoPE K and V from slot 0 FP16 KV buffers for draft layers.
+      const auto& s = slots_[0];
+      for (int32_t di = 0; di < n_draft; ++di) {
+        const int32_t l = spec.draft_layers[static_cast<size_t>(di)];
+        const bool swa = arch_.is_sliding[static_cast<size_t>(l)];
+        const GpuBuf& kbuf = swa ? s.swa_k_buf : s.full_k_buf;
+        const GpuBuf& vbuf = swa ? s.swa_v_buf : s.full_v_buf;
+        const size_t l_off = swa
+                                 ? (static_cast<size_t>(swa_map_[static_cast<size_t>(l)]) * swa_kv_layer_bytes_)
+                                 : (static_cast<size_t>(full_map_[static_cast<size_t>(l)]) * full_kv_layer_bytes_);
+        kv_host.resize(static_cast<size_t>(chunk) * static_cast<size_t>(kvdim));
+        auto copy_one = [&](const GpuBuf& src_buf, std::vector<uint16_t>& dst_vec) -> bool {
+          if (!swa) {
+            if (!gpu_d2h(kv_host.data(), src_buf, l_off + static_cast<size_t>(pos0) * kv_row_bytes_,
+                         static_cast<size_t>(chunk) * kv_row_bytes_, err)) {
+              return false;
+            }
+          } else {
+            const int32_t r0 = pos0 % swa_ring_cap_;
+            const int32_t first = std::min(chunk, swa_ring_cap_ - r0);
+            if (!gpu_d2h(kv_host.data(), src_buf, l_off + static_cast<size_t>(r0) * kv_row_bytes_,
+                         static_cast<size_t>(first) * kv_row_bytes_, err)) {
+              return false;
+            }
+            if (first < chunk) {
+              const int32_t rem = chunk - first;
+              if (!gpu_d2h(kv_host.data() + static_cast<size_t>(first) * kvdim, src_buf, l_off,
+                           static_cast<size_t>(rem) * kv_row_bytes_, err)) {
+                return false;
+              }
+            }
+          }
+          uint16_t* dst = dst_vec.data() + static_cast<size_t>(pos0) * static_cast<size_t>(kvdim);
+          for (size_t i = 0; i < kv_host.size(); ++i) dst[i] = f32_to_bf16_host(f16_to_f32_host(kv_host[i]));
+          return true;
+        };
+        if (!copy_one(kbuf, out.k_bf16[static_cast<size_t>(di)]) ||
+            !copy_one(vbuf, out.v_bf16[static_cast<size_t>(di)])) {
+          return false;
+        }
+      }
+      // 3. Softmax + top-K on supervised logits (softcap already applied by k_.logit_softcap).
+      if (want_logits) {
+        const int32_t base_r = pos0 - p0;
+        const size_t n_thr = std::max<size_t>(1u, std::min<size_t>(static_cast<size_t>(chunk),
+                                                                   std::max<size_t>(1u, std::thread::hardware_concurrency())));
+        std::vector<std::thread> workers;
+        workers.reserve(n_thr);
+        auto work = [&](size_t tid) {
+          std::vector<std::pair<float, uint32_t>> cand;
+          cand.reserve(static_cast<size_t>(k_keep) * 2u);
+          for (int32_t r = static_cast<int32_t>(tid); r < chunk; r += static_cast<int32_t>(n_thr)) {
+            const float* row = logits.data() + static_cast<size_t>(r) * static_cast<size_t>(V);
+            float max_z = -std::numeric_limits<float>::infinity();
+            for (int32_t v = 0; v < V; ++v) {
+              if (row[v] > max_z) max_z = row[v];
+            }
+            double sum_e = 0.0;
+            for (int32_t v = 0; v < V; ++v) sum_e += std::exp(static_cast<double>(row[v] - max_z));
+            const double inv_e = 1.0 / sum_e;
+            cand.clear();
+            // Track top-k via min-heap on logit value (monotonic with softmax prob).
+            for (int32_t v = 0; v < V; ++v) {
+              const float zv = row[v];
+              if (static_cast<int32_t>(cand.size()) < k_keep) {
+                cand.emplace_back(zv, static_cast<uint32_t>(v));
+                if (static_cast<int32_t>(cand.size()) == k_keep) {
+                  std::make_heap(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                    return a.first > b.first || (a.first == b.first && a.second < b.second);
+                  });
+                }
+              } else if (zv > cand.front().first) {
+                std::pop_heap(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                  return a.first > b.first || (a.first == b.first && a.second < b.second);
+                });
+                cand.back() = {zv, static_cast<uint32_t>(v)};
+                std::push_heap(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                  return a.first > b.first || (a.first == b.first && a.second < b.second);
+                });
+              }
+            }
+            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+              return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            uint32_t* o_ids = out.topk_ids.data() + static_cast<size_t>(base_r + r) * static_cast<size_t>(k_keep);
+            float* o_pr = out.topk_probs.data() + static_cast<size_t>(base_r + r) * static_cast<size_t>(k_keep);
+            double top_sum = 0.0;
+            for (int32_t i = 0; i < k_keep; ++i) {
+              o_ids[i] = cand[static_cast<size_t>(i)].second;
+              const double pe = std::exp(static_cast<double>(cand[static_cast<size_t>(i)].first - max_z)) * inv_e;
+              o_pr[i] = static_cast<float>(pe);
+              top_sum += pe;
+            }
+            if (top_sum > 0.0) {
+              const float renorm = static_cast<float>(1.0 / top_sum);
+              for (int32_t i = 0; i < k_keep; ++i) o_pr[i] *= renorm;
+            }
+          }
+        };
+        if (n_thr == 1u) {
+          work(0);
+        } else {
+          for (size_t t = 0; t < n_thr; ++t) workers.emplace_back(work, t);
+          for (auto& w : workers) w.join();
+        }
+      }
+      return true;
+    };
+
+    int32_t pos = 0;
+    while (pos < p0) {
+      const int32_t chunk = std::min(max_prefill_chunk, p0 - pos);
+      auto sub = tokens.subspan(static_cast<size_t>(pos), static_cast<size_t>(chunk));
+      if (!run_forward_aql(sub, 0, {}, 0, argmax, nullptr, err)) return false;
+      if (!extract_chunk(pos, chunk, false)) return false;
+      pos += chunk;
+    }
+    while (pos < cap_len) {
+      const int32_t chunk = std::min(max_sup_chunk, cap_len - pos);
+      auto sub = tokens.subspan(static_cast<size_t>(pos), static_cast<size_t>(chunk));
+      if (!run_forward_aql(sub, 0, {}, chunk, argmax, &logits, err)) return false;
+      if (!extract_chunk(pos, chunk, true)) return false;
+      pos += chunk;
+    }
+    return true;
+  }
+#endif
 
   // Batched 1-token decode across B active slots in a single forward pass!
   // Reads all 52 layers of weights ONCE for all B concurrent callers.
@@ -8154,7 +8423,9 @@ class MuseGlimmerEngine {
     const int32_t M_lora = (apply_lora && lora_start_row < M) ? (M - lora_start_row) : 0;
     const bool use_soft = (mode == ForwardMode::SoloSpecDraft) || use_soft_embed;
     const bool use_tf_draft = (mode == ForwardMode::SoloSpecDraft) && solospec_tail_fusion_loaded_;
-    const bool capture_ss_tap = solospec_tail_fusion_loaded_ && (mode != ForwardMode::SoloSpecDraft);
+    const bool capture_tc_tap = (tc_active_ != nullptr) && (mode == ForwardMode::Standard);
+    const bool capture_ss_tap =
+        (solospec_tail_fusion_loaded_ && (mode != ForwardMode::SoloSpecDraft)) || capture_tc_tap;
 
     struct TfDraftSeg {
       int32_t slot_id = -1;
@@ -10340,7 +10611,13 @@ class MuseGlimmerEngine {
         const uint64_t out_qd = write_next_q8 ? sc_va(sc_.act_q8_d_off) : 0ull;
         uint64_t tap_va = 0ull, tap_f16_va = 0ull;
         int32_t tap_stride = 0;
-        if (capture_ss_tap && static_cast<size_t>(l) < ss_tap_index_.size()) {
+        if (capture_tc_tap && static_cast<size_t>(l) < tc_active_->tap_index.size()) {
+          const int32_t ti = tc_active_->tap_index[static_cast<size_t>(l)];
+          if (ti >= 0) {
+            tap_va = tc_tap_buf_.va + static_cast<size_t>(ti) * static_cast<size_t>(D) * sizeof(float);
+            tap_stride = static_cast<int32_t>(tc_active_->tap_layers.size()) * D;
+          }
+        } else if (capture_ss_tap && !capture_tc_tap && static_cast<size_t>(l) < ss_tap_index_.size()) {
           const int32_t ti = ss_tap_index_[static_cast<size_t>(l)];
           if (ti >= 0) {
             const uint64_t base_va =
@@ -10708,7 +10985,7 @@ class MuseGlimmerEngine {
       }
     }
 
-    if (capture_ss_tap && mode == ForwardMode::Standard && ((!is_batched && M > 1) || is_batched)) {
+    if (capture_ss_tap && !capture_tc_tap && mode == ForwardMode::Standard && ((!is_batched && M > 1) || is_batched)) {
       const int32_t in_d = dev_tf_.num_taps * D;
       const uint64_t src_va = ss_tf_scratch_.va + dev_tf_.tap_scratch_off;
       GpuBurst tap_burst(this, static_cast<size_t>(is_batched ? M : 1) + 1u);
@@ -12774,6 +13051,12 @@ class MuseGlimmerEngine {
   GpuBuf solospec_slab_{};
   GpuBuf solospec_tf_slab_{};
   GpuBuf ss_tf_scratch_{};
+  struct TeacherCaptureCtx {
+    std::vector<int32_t> tap_layers{};
+    std::vector<int32_t> tap_index{};
+  };
+  const TeacherCaptureCtx* tc_active_ = nullptr;
+  GpuBuf tc_tap_buf_{};
   DevTailFusion dev_tf_{};
   std::vector<DevLoraLayer> solospec_dev_layers_;
   GpuBuf runtime_lora_slab_{};
