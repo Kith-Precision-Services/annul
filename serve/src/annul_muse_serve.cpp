@@ -3093,6 +3093,21 @@ struct MuseTreeWave {
   std::array<int32_t, 8> plain{};
   size_t n_tree = 0;
   size_t n_plain = 0;
+
+  // A tree owns only the submitted slots. Pressure does not consume its exact peers;
+  // an unknown device failure stops the entire wave before any further dispatch.
+  template <class Fail>
+  void leave_exact_peers(std::vector<int32_t>& pending, int status, Fail&& fail) const {
+    if (status != 0 && status != 507) {
+      for (const int32_t sid : pending) fail(sid, status);
+      pending.clear();
+      return;
+    }
+    if (status != 0) {
+      for (size_t i = 0; i < n_tree; ++i) fail(tree[i], status);
+    }
+    pending.assign(plain.begin(), plain.begin() + n_plain);
+  }
 };
 
 bool tree_sampling_compatible(const SamplingConfig& a, const SamplingConfig& b) noexcept {
@@ -4721,10 +4736,7 @@ class MuseScheduler {
               gerr = "GPU tree result count mismatch";
               ok = false;
             }
-            if (!ok) {
-              const int status = is_oom_error(gerr) ? 507 : 503;
-              for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-            } else {
+            if (ok) {
               int32_t total_toks_acc = 0;
               for (size_t b = 0; b < wave.n_tree; ++b) {
                 const int32_t sid = wave.tree[b];
@@ -4737,29 +4749,32 @@ class MuseScheduler {
                 }
                 (void)cancel_slot_job_if_requested(sid);
               }
-              if (wave.n_plain != 0) {
-                // Do not re-admit, re-run or defer peers. Finish this tick through
-                // the same exact-capable decode path as a non-speculative batch.
-                active_sids.assign(wave.plain.begin(), wave.plain.begin() + wave.n_plain);
-                B = wave.n_plain;
-                mixed_tree = true;
-                gerr.clear();
-              } else {
+              if (wave.n_plain == 0) {
                 step_b = static_cast<int32_t>(B);
                 step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
                 step_is_speculative = true;
               }
             }
-            handled_batch = !mixed_tree;
+            const int status = ok ? 0 : (is_oom_error(gerr) ? 507 : 503);
+            wave.leave_exact_peers(active_sids, status, [&](int32_t sid, int code) {
+              fail_slot_job(sid, code, gerr);
+            });
+            B = active_sids.size();
+            handled_batch = active_sids.empty();
+            mixed_tree = ok && !handled_batch;
+            if (!handled_batch) gerr.clear();
           }
         }
-        if (!handled_batch && !mixed_tree) {
+        // A remaining cohort goes straight to exact decode in this tick, never
+        // through a second speculative pass. Only an untouched wave may draft.
+        const bool exact_peers = B != wave_size;
         const int32_t cfg_ss_block = engine_.has_solospec()
             ? ((opts_.solospec_block > 0)
                    ? std::min(opts_.solospec_block, engine_.solospec_config().block_size)
                    : engine_.solospec_config().block_size)
             : 0;
-        const int32_t k_slot = (!engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
+        const int32_t k_slot = (!handled_batch && !exact_peers &&
+                                !engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
                                 (engine_.has_solospec() || opts_.ink_prompt_reuse))
             ? batched_solospec_slot_width(
                   static_cast<int32_t>(B), total_demand, opts_.solospec_max_batch, cfg_ss_block,
@@ -4969,81 +4984,82 @@ class MuseScheduler {
           }
         }
         if (!handled_batch) {
-        batch_toks.resize(B);
-        bool any_logits = false;
-        bool any_exact = mixed_tree;
-        for (size_t b = 0; b < B; ++b) {
-          auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
-          job.carry_state.clear();
-          job.verify_carry.clear();
-          batch_toks[b] = job.cur_tok;
-          if (job.need_logits) any_logits = true;
-          if (job_needs_exact_lm_head(job)) {
-            any_exact = true;
-          }
-        }
-        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
-        out_argmax.clear();
-        all_logits.clear();
-        sparse_logits.clear();
-        bool used_sparse = false;
-        const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
-        auto run_batch = [&]() {
-          return want_sparse
-                     ? engine_.decode_slots_batch_sparse(
-                           active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr)
-                     : engine_.decode_slots_batch(
-                           active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
-        };
-        bool ok = run_batch();
-        while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
-          ok = run_batch();
-        }
-        if (!ok) {
-          const int status = is_oom_error(gerr) ? 507 : 503;
-          for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-        } else {
-          std::vector<int32_t> next_toks(B, 0);
-          auto sample_slot = [&](size_t b) {
-            const int32_t sid = active_sids[b];
-            auto& job = *slots_[static_cast<size_t>(sid)].job;
-            if (job.is_cancelled()) return;
-            int32_t next_tok = out_argmax[b];
-            if (job.constraint.active()) {
-              const std::span<float> row(
-                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
-              next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
-            } else if (used_sparse && job.need_sample) {
-              const auto rw = sparse_logits.row(static_cast<int32_t>(b));
-              next_tok = sample_shortlist_span(
-                  std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
-                  std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
-                  job.req.sampling, job.rng);
-            } else if (job.need_sample) {
-              const std::span<const float> row(
-                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
-              next_tok = sample_logits_span(row, job.req.sampling, job.rng);
-            }
-            next_toks[b] = next_tok;
-          };
-          if (any_logits && B >= 4u) {
-            sampler_pool_.parallel_for(B, sample_slot);
-          } else {
-            for (size_t b = 0; b < B; ++b) sample_slot(b);
-          }
+          batch_toks.resize(B);
+          bool any_logits = false;
+          bool any_exact = exact_peers;
           for (size_t b = 0; b < B; ++b) {
-            const int32_t sid = active_sids[b];
-            if (cancel_slot_job_if_requested(sid)) continue;
-            (void)accept_generated_token(sid, next_toks[b]);
+            auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+            job.carry_state.clear();
+            job.verify_carry.clear();
+            batch_toks[b] = job.cur_tok;
+            if (job.need_logits) any_logits = true;
+            if (job_needs_exact_lm_head(job)) {
+              any_exact = true;
+            }
           }
-          // Charge both subpasses to the whole wave. Its slowest cohort gets
-          // one token per tick; speculative bursts cannot inflate that floor.
-          step_b = static_cast<int32_t>(wave_size);
-          step_toks_per_slot = 1.0;
-          step_is_speculative = mixed_tree;
-          if (mixed_tree) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);
-        }
-        }
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
+          out_argmax.clear();
+          all_logits.clear();
+          sparse_logits.clear();
+          bool used_sparse = false;
+          const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
+          auto run_batch = [&]() {
+            return want_sparse
+                       ? engine_.decode_slots_batch_sparse(
+                             active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr)
+                       : engine_.decode_slots_batch(
+                             active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
+          };
+          bool ok = run_batch();
+          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+            ok = run_batch();
+          }
+          if (!ok) {
+            const int status = is_oom_error(gerr) ? 507 : 503;
+            for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+          } else {
+            std::vector<int32_t> next_toks(B, 0);
+            auto sample_slot = [&](size_t b) {
+              const int32_t sid = active_sids[b];
+              auto& job = *slots_[static_cast<size_t>(sid)].job;
+              if (job.is_cancelled()) return;
+              int32_t next_tok = out_argmax[b];
+              if (job.constraint.active()) {
+                const std::span<float> row(
+                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
+              } else if (used_sparse && job.need_sample) {
+                const auto rw = sparse_logits.row(static_cast<int32_t>(b));
+                next_tok = sample_shortlist_span(
+                    std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
+                    std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
+                    job.req.sampling, job.rng);
+              } else if (job.need_sample) {
+                const std::span<const float> row(
+                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                next_tok = sample_logits_span(row, job.req.sampling, job.rng);
+              }
+              next_toks[b] = next_tok;
+            };
+            if (any_logits && B >= 4u) {
+              sampler_pool_.parallel_for(B, sample_slot);
+            } else {
+              for (size_t b = 0; b < B; ++b) sample_slot(b);
+            }
+            size_t advanced = 0;
+            for (size_t b = 0; b < B; ++b) {
+              const int32_t sid = active_sids[b];
+              if (cancel_slot_job_if_requested(sid)) continue;
+              ++advanced;
+              (void)accept_generated_token(sid, next_toks[b]);
+            }
+            // Charge both subpasses to the whole wave. Its slowest cohort gets
+            // one token per tick; speculative bursts cannot inflate that floor.
+            step_b = static_cast<int32_t>(mixed_tree ? wave_size : B);
+            step_toks_per_slot = 1.0;
+            step_is_speculative = mixed_tree;
+            if (mixed_tree && advanced != 0) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);
+          }
         }
       }
 
@@ -6067,6 +6083,20 @@ bool test_muse_tree_wave() {
         if ((choices[i] ? wave.tree[ti++] : wave.plain[pi++]) != ids[i]) return false;
       }
       if (ti != wave.n_tree || pi != wave.n_plain) return false;
+      for (int status : {0, 507, 503}) {
+        std::vector<int32_t> pending(slots.begin(), slots.end());
+        std::vector<int32_t> failed;
+        wave.leave_exact_peers(pending, status, [&](int32_t sid, int code) {
+          if (code != status) failed.push_back(-1);
+          failed.push_back(sid);
+        });
+        const auto want_pending = status == 503 ? 0u : wave.n_plain;
+        const auto want_failed = status == 0 ? 0u : (status == 507 ? wave.n_tree : n);
+        if (pending.size() != want_pending || failed.size() != want_failed) return false;
+        if (!std::equal(pending.begin(), pending.end(), wave.plain.begin())) return false;
+        if (status == 503 && !std::equal(failed.begin(), failed.end(), slots.begin())) return false;
+        if (status == 507 && !std::equal(failed.begin(), failed.end(), wave.tree.begin())) return false;
+      }
     }
   }
   auto other = second.req.sampling;
