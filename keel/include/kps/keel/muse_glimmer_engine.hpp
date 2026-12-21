@@ -210,6 +210,7 @@ struct MuseInitOptions {
   float prefill_iu4_clip = 0.90f;
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
   std::string hsaco_path;
+  bool aql_reference_math = false;  // Explicit parity reference, not a production speed preset.
 };
 
 struct MusePhaseTimings {
@@ -614,6 +615,12 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: solospec_sparse_draft must be finite and in (0, 1]";
       return false;
     }
+#if !defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL
+    if (opts_.aql_reference_math) {
+      err = "reference verifier arithmetic requires Catalyst-AQL";
+      return false;
+    }
+#endif
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     catalyst::KfdRuntimeConfig rcfg{};
     rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
@@ -634,6 +641,12 @@ class MuseGlimmerEngine {
       return false;
     }
     if (!resolve_kernels(err)) {
+      shutdown();
+      return false;
+    }
+    if (opts_.aql_reference_math && use_tq4_kv() &&
+        (!k_.gqa16_flash_split_tree64_tq4 || !k_.gqa16_flash_reduce_gate_meta)) {
+      err = "reference verifier requires per-row TQ4 and split reduction kernels";
       shutdown();
       return false;
     }
@@ -3775,6 +3788,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* kv_clone_2d = nullptr;
     const GpuKernelInfo* kv_clone_ring = nullptr;
     const GpuKernelInfo* gqa16_tree_shared_tq4 = nullptr;
+    const GpuKernelInfo* gqa16_flash_split_tree64_tq4 = nullptr;
     const GpuKernelInfo* solospec_sparse_verify = nullptr;
     const GpuKernelInfo* tree_coupled_verify = nullptr;
     const GpuKernelInfo* dflash2_build_tree = nullptr;
@@ -3944,6 +3958,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_kv_tree_compact64", k_.kv_tree_compact64);
     (void)try_find_sub("k_muse_kv_tree_compact64_tq4", k_.kv_tree_compact64_tq4);
     (void)try_find_sub("k_muse_gqa16_tree_shared_tq4", k_.gqa16_tree_shared_tq4);
+    (void)try_find_sub("k_muse_gqa16_flash_split_tree64_tq4", k_.gqa16_flash_split_tree64_tq4);
     (void)try_find_sub("k_muse_gqa16_flash_reduce_gate_meta", k_.gqa16_flash_reduce_gate_meta);
     (void)try_find_sub("k_muse_tree_coupled_verify", k_.tree_coupled_verify);
     (void)try_find_sub("k_muse_dflash2_build_tree", k_.dflash2_build_tree);
@@ -7961,6 +7976,11 @@ class MuseGlimmerEngine {
     const bool use_shared_tree64 =
         use_tq4_kv() && k_.gqa16_tree_shared_tq4 != nullptr &&
         mode == ForwardMode::TreeVerify && M >= 4 && M <= kMaxTreeGraphTokens &&
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        // A legacy carry pass has a 32-bit mask. Keep its per-row path
+        // rather than adding another activation quantization for sharing.
+        (!opts_.aql_reference_math || has_tree64 || carry_spec == nullptr) &&
+#endif
         use_wmma_attn && !is_prefill_fa2 &&
         (!is_batched || (prepopulated_gpu_tree && fused_verify != nullptr &&
                          (fused_verify->per_stream_rows >= 8) &&
@@ -8137,7 +8157,13 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     const bool want_mxfp4_q8 = true;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    const bool want_mxfp4_q8 = (M > 16);
+    // Packing neighboring sequences must not change a caller's activation
+    // representation. Keep the small-draft/tap path consistent with replay.
+    const bool verify_taps = mode == ForwardMode::LinearVerify && solospec_tail_fusion_loaded_;
+    const bool stacked_draft = is_batched &&
+        (mode == ForwardMode::SoloSpecDraft || mode == ForwardMode::LinearVerify);
+    const bool match_decode = opts_.aql_reference_math && (tq4 || verify_taps || stacked_draft);
+    const bool want_mxfp4_q8 = M > 16 && !match_decode;
 #else
     const bool want_mxfp4_q8 = false;
 #endif
@@ -9213,16 +9239,24 @@ class MuseGlimmerEngine {
 #endif
           } else if (use_graph_meta) {
             if (use_shared_tree64) {
-              const bool use_sp = (n_splits_launch > 1);
+              // The row kernel always emits partials, including the unsplit
+              // case. Reuse the existing TQ4 reduction and gate in both cases.
+              const bool row = opts_.aql_reference_math;
+              const bool use_sp = row || n_splits_launch > 1;
               const uint64_t op_va = use_sp ? sc_va(sc_.flash_o_off) : 0ull;
               const uint64_t mp_va = use_sp ? sc_va(sc_.flash_m_off) : 0ull;
               const uint64_t lp_va = use_sp ? sc_va(sc_.flash_l_off) : 0ull;
+              const auto append_direct_outputs = [&](GpuArgPacker& kp) {
+                return row || (kp.push_ptr(use_sp ? 0ull : sc_va(sc_.attn_out_off), err) &&
+                               kp.push_ptr(use_sp ? 0ull : sc_va(sc_.act_f16_off), err) &&
+                               kp.push_ptr(use_sp ? 0ull : sc_va(sc_.act_bf16_off), err));
+              };
               const bool ok_sh = emit(
-                  k_.gqa16_tree_shared_tq4,
+                  row ? k_.gqa16_flash_split_tree64_tq4 : k_.gqa16_tree_shared_tq4,
                   static_cast<uint32_t>(arch_.n_kv_heads),
-                  static_cast<uint32_t>((M + 7) / 8),
+                  static_cast<uint32_t>(row ? M : (M + 7) / 8),
                   static_cast<uint32_t>(n_splits_launch),
-                  256, 1, 1,
+                  row ? 128 : 256, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
                            kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
@@ -9231,9 +9265,7 @@ class MuseGlimmerEngine {
                            kp.push_ptr(dev_mask64_va, err) &&
                            kp.push_ptr(dev_rbp_va, err) && kp.push_ptr(dev_rto_va, err) &&
                            kp.push_ptr(dev_rtl_va, err) && kp.push_ptr(dev_nsplits_va, err) &&
-                           kp.push_ptr(use_sp ? 0ull : sc_va(sc_.attn_out_off), err) &&
-                           kp.push_ptr(use_sp ? 0ull : sc_va(sc_.act_f16_off), err) &&
-                           kp.push_ptr(use_sp ? 0ull : sc_va(sc_.act_bf16_off), err) &&
+                           append_direct_outputs(kp) &&
                            kp.push_ptr(op_va, err) && kp.push_ptr(mp_va, err) && kp.push_ptr(lp_va, err) &&
                            kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
                            kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&

@@ -73,6 +73,7 @@ struct CliOptions {
   bool solospec_entropy_gate{false};
   bool solospec_adaptive_b4{false};
   bool use_graphs{true};
+  bool aql_reference_math{false};
   bool bench_profile{false};
   std::string pack_mxfp4_dir;
   std::string pack_had128s4_dir;
@@ -157,6 +158,7 @@ void print_usage(const char* argv0) {
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
+      << "  --aql-reference-math   Diagnostic only: match MXFP4 activations and use per-row TQ4 verification on AQL\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
       << "  --no-mixed-tree        Retain whole-wave fallback for mixed GPU tree batches\n"
       << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64 (default: 0 = auto)\n"
@@ -321,6 +323,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--solospec-adaptive-b4") opts.solospec_adaptive_b4 = true;
     else if (arg == "--no-graphs") opts.use_graphs = false;
     else if (arg == "--graphs") opts.use_graphs = true;
+    else if (arg == "--aql-reference-math") opts.aql_reference_math = true;
     else if (arg == "--bench-profile") opts.bench_profile = true;
     else if (arg == "--pack-mxfp4") opts.pack_mxfp4_dir = std::string(need_val(arg));
     else if (arg == "--pack-had128s4") opts.pack_had128s4_dir = std::string(need_val(arg));
@@ -3639,6 +3642,7 @@ class MuseScheduler {
          << ",\"slots_active\":" << st.active_slots
          << ",\"slots_processing\":" << processing
          << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
+         << ",\"aql_reference_math\":" << (opts_.aql_reference_math ? "true" : "false")
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
          << ",\"min_active_decode\":" << gov_.min_active
@@ -7359,6 +7363,7 @@ int main(int argc, char** argv) {
   init_opts.swa_ring_cap = opts.swa_ring_cap;
   init_opts.elastic_kv = opts.elastic_kv;
   init_opts.use_graphs = opts.use_graphs;
+  init_opts.aql_reference_math = opts.aql_reference_math;
   init_opts.profile_phases = opts.bench_profile;
   init_opts.kv_pool_tokens = opts.kv_pool_tokens;
   init_opts.min_free_ram_mib = opts.min_free_ram_mib;

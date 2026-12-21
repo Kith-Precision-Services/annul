@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
 #include <sys/wait.h>
@@ -200,7 +201,12 @@ std::vector<T> read_pod_vec(const std::filesystem::path& p) {
   return v;
 }
 
-bool init_engine_with_retry(MuseGlimmerEngine& engine, const MuseInitOptions& opts, std::string& err) {
+bool init_engine_with_retry(MuseGlimmerEngine& engine, MuseInitOptions opts, std::string& err) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  if (const char* ref = std::getenv("ANNUL_MUSE_TEST_AQL_REFERENCE")) {
+    opts.aql_reference_math = std::strcmp(ref, "1") == 0;
+  }
+#endif
   for (int attempt = 0; attempt < 60; ++attempt) {
     err.clear();
     if (engine.init(opts, err)) return true;
@@ -476,6 +482,51 @@ struct TempDirGuard {
     }
   }
 };
+
+// The AQL pass runs in a forked process. References in its lambda point at
+// copy-on-write storage, not the vectors and flags that the parent compares.
+// Use the same field list on both sides, after a successful child exit.
+template <class Fn, class... Out>
+void run_with_results(Fn&& pass, Out&... out) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  TempDirGuard results("muse_results");
+  auto transfer = [&](bool send) {
+    size_t index = 0;
+    auto visit = [&](auto& self, auto& value) -> void {
+      using T = std::remove_cvref_t<decltype(value)>;
+      if constexpr (std::is_array_v<T>) {
+        for (auto& item : value) self(self, item);
+      } else {
+        const auto path = results.dir / std::to_string(index++);
+        if constexpr (std::is_same_v<T, std::vector<float>>) {
+          if (send) write_pod_vec(path, value);
+          else value = read_pod_vec<float>(path);
+          assert(!value.empty());
+        } else {
+          static_assert(std::is_same_v<T, bool> || std::is_same_v<T, double>);
+          using Scalar = std::conditional_t<std::is_same_v<T, bool>, uint8_t, double>;
+          if (send) {
+            write_pod_vec(path, std::vector<Scalar>{static_cast<Scalar>(value)});
+          } else {
+            const auto v = read_pod_vec<Scalar>(path);
+            assert(v.size() == 1);
+            value = static_cast<T>(v.front());
+          }
+        }
+      }
+    };
+    (visit(visit, out), ...);
+  };
+  run_isolated([&] {
+    pass();
+    transfer(true);
+  });
+  transfer(false);
+#else
+  (static_cast<void>(out), ...);
+  pass();
+#endif
+}
 
 void write_text_file(const std::filesystem::path& p, const std::string& s) {
   std::ofstream out(p, std::ios::binary | std::ios::trunc);
@@ -1061,6 +1112,10 @@ void run_multi_depth_carry_decode_test(
         row_md = std::max(row_md, std::fabs(row_p[v] - seq_lg[static_cast<size_t>(v)]));
         if (seq_lg[static_cast<size_t>(v)] > top1) { top2 = top1; top1 = seq_lg[static_cast<size_t>(v)]; }
         else if (seq_lg[static_cast<size_t>(v)] > top2) { top2 = seq_lg[static_cast<size_t>(v)]; }
+      }
+      if (!(row_md <= tol)) {
+        std::fprintf(stderr, "[%s] carry step=%d base=%d node=%d row_md=%.6g tol=%.6g margin=%.6g\n",
+                     label, step, base_pos, u, row_md, tol, top1 - top2);
       }
       assert(row_md <= tol);
       if (strict_exact || (top1 - top2) > 2.0f * row_md) {
@@ -2978,9 +3033,14 @@ void run_linear_verify_test(
         const float l_ref = row[ref_tok];
         const float r_lin = ref_lg[static_cast<size_t>(lin_argmax[static_cast<size_t>(i)])];
         const float r_ref = ref_lg[static_cast<size_t>(ref_tok)];
+        if (!(std::fabs(l_lin - l_ref) <= tol && std::fabs(r_ref - r_lin) <= tol)) {
+          std::fprintf(stderr, "[%s] L=%d keep=%d row=%d linear_gap=%.6g serial_gap=%.6g tol=%.6g\n",
+                       label, L, keep, i, l_lin - l_ref, r_ref - r_lin, tol);
+        }
         assert(std::fabs(l_lin - l_ref) <= tol && std::fabs(r_ref - r_lin) <= tol);
       }
     }
+    if (!(worst_diff <= tol)) std::fprintf(stderr, "[%s] L=%d keep=%d max=%.6g tol=%.6g\n", label, L, keep, worst_diff, tol);
     assert(worst_diff <= tol);
 
     // 5. Commit partial/full prefix (zero KV copy) and prove subsequent token-by-token decode is intact
@@ -3030,15 +3090,18 @@ void run_mlp_sparse_b1_test(
     assert(eng.prefill_slot(0, prompt, dummy, nullptr, err));
     assert(eng.prefill_slot(0, std::span<const int32_t>(&dec_tok, 1), dummy, &out_lg, err));
   };
+  auto capture_one = [&](float keep, bool graphs, auto&... out) {
+    run_with_results([&] { run_one(keep, graphs, out...); }, out...);
+  };
 
   std::vector<float> dense_lg, full_sp_off, full_sp_on, sp70_off, sp70_on, sp60_on;
   bool a_dense = false, a_f0 = false, a_f1 = false, a_70a = false, a_70b = false, a_60 = false;
-  run_isolated([&]() { run_one(1.0f, true, dense_lg, a_dense); });
-  run_isolated([&]() { run_one(0.99999f, false, full_sp_off, a_f0); });
-  run_isolated([&]() { run_one(0.99999f, true, full_sp_on, a_f1); });
-  run_isolated([&]() { run_one(0.70f, false, sp70_off, a_70a); });
-  run_isolated([&]() { run_one(0.70f, true, sp70_on, a_70b); });
-  run_isolated([&]() { run_one(0.60f, true, sp60_on, a_60); });
+  capture_one(1.0f, true, dense_lg, a_dense);
+  capture_one(0.99999f, false, full_sp_off, a_f0);
+  capture_one(0.99999f, true, full_sp_on, a_f1);
+  capture_one(0.70f, false, sp70_off, a_70a);
+  capture_one(0.70f, true, sp70_on, a_70b);
+  capture_one(0.60f, true, sp60_on, a_60);
   assert(!a_dense && a_f0 && a_f1 && a_70a && a_70b && a_60);
   const float md_full = max_abs_diff(full_sp_on, dense_lg);
   const float cos_full = cosine_similarity(full_sp_on, dense_lg);
@@ -3479,6 +3542,9 @@ void run_solospec_sparse_draft_test(
     assert(eng.prefill_slot(1, prompt, dummy, nullptr, err));
     assert(eng.prefill_slot(1, std::span<const int32_t>(&dec_tok, 1), dummy, &dec_lg, err));
   };
+  auto capture_cfg = [&](const auto& path, float keep, bool graphs, auto&... out) {
+    run_with_results([&] { run_cfg(path, keep, graphs, out...); }, out...);
+  };
 
   // B=8 (m8 kernels): keep=1.0 vs K_keep=H parity, keep=0.50 determinism & lossless verify/M=1.
   std::vector<float> b8_d_lg, b8_d_dec, b8_d_tv;
@@ -3486,11 +3552,11 @@ void run_solospec_sparse_draft_test(
   std::vector<float> b8_50a_lg, b8_50a_dec, b8_50a_tv, b8_50b_lg, b8_50b_dec, b8_50b_tv;
   bool ad = false, am = false, af0 = false, afm0 = false, af1 = false, afm1 = false;
   bool a50a = false, a50ma = false, a50b = false, a50mb = false;
-  run_isolated([&]() { run_cfg(dir_b8.dir, 1.0f, true, b8_d_lg, b8_d_dec, b8_d_tv, ad, am); });
-  run_isolated([&]() { run_cfg(dir_b8.dir, 0.99999f, false, b8_f0_lg, b8_f0_dec, b8_f0_tv, af0, afm0); });
-  run_isolated([&]() { run_cfg(dir_b8.dir, 0.99999f, true, b8_f1_lg, b8_f1_dec, b8_f1_tv, af1, afm1); });
-  run_isolated([&]() { run_cfg(dir_b8.dir, 0.50f, false, b8_50a_lg, b8_50a_dec, b8_50a_tv, a50a, a50ma); });
-  run_isolated([&]() { run_cfg(dir_b8.dir, 0.50f, true, b8_50b_lg, b8_50b_dec, b8_50b_tv, a50b, a50mb); });
+  capture_cfg(dir_b8.dir, 1.0f, true, b8_d_lg, b8_d_dec, b8_d_tv, ad, am);
+  capture_cfg(dir_b8.dir, 0.99999f, false, b8_f0_lg, b8_f0_dec, b8_f0_tv, af0, afm0);
+  capture_cfg(dir_b8.dir, 0.99999f, true, b8_f1_lg, b8_f1_dec, b8_f1_tv, af1, afm1);
+  capture_cfg(dir_b8.dir, 0.50f, false, b8_50a_lg, b8_50a_dec, b8_50a_tv, a50a, a50ma);
+  capture_cfg(dir_b8.dir, 0.50f, true, b8_50b_lg, b8_50b_dec, b8_50b_tv, a50b, a50mb);
   assert(!ad && !am && af0 && !afm0 && af1 && !afm1 && a50a && !a50ma && a50b && !a50mb);
   const float b8_md_full = max_abs_diff(b8_f1_lg, b8_d_lg);
   const float b8_cos_full = cosine_similarity(b8_f1_lg, b8_d_lg);
@@ -3511,9 +3577,9 @@ void run_solospec_sparse_draft_test(
   std::vector<float> b16_d_lg, b16_d_dec, b16_d_tv;
   std::vector<float> b16_30a_lg, b16_30a_dec, b16_30a_tv, b16_30b_lg, b16_30b_dec, b16_30b_tv;
   bool a16d = false, a16dm = false, a16a = false, a16am = false, a16b = false, a16bm = false;
-  run_isolated([&]() { run_cfg(dir_b16.dir, 1.0f, true, b16_d_lg, b16_d_dec, b16_d_tv, a16d, a16dm); });
-  run_isolated([&]() { run_cfg(dir_b16.dir, 0.30f, false, b16_30a_lg, b16_30a_dec, b16_30a_tv, a16a, a16am); });
-  run_isolated([&]() { run_cfg(dir_b16.dir, 0.30f, true, b16_30b_lg, b16_30b_dec, b16_30b_tv, a16b, a16bm); });
+  capture_cfg(dir_b16.dir, 1.0f, true, b16_d_lg, b16_d_dec, b16_d_tv, a16d, a16dm);
+  capture_cfg(dir_b16.dir, 0.30f, false, b16_30a_lg, b16_30a_dec, b16_30a_tv, a16a, a16am);
+  capture_cfg(dir_b16.dir, 0.30f, true, b16_30b_lg, b16_30b_dec, b16_30b_tv, a16b, a16bm);
   assert(!a16d && !a16dm && a16a && !a16am && a16b && !a16bm);
   const float b16_g_30 = max_abs_diff(b16_30b_lg, b16_30a_lg);
   const float b16_cos_30 = cosine_similarity(b16_30b_lg, b16_d_lg);
@@ -3671,6 +3737,9 @@ void run_batched_solospec_test(
           for (size_t i = 0; i < ref_dh.size(); ++i) {
             out.md_dr_seq = std::max(out.md_dr_seq, std::fabs(dr_h[h_off + i] - ref_dh[i]));
           }
+        }
+        if (!(out.md_dr_seq <= seq_tol)) {
+          std::fprintf(stderr, "[%s] batch=%d width=%d draft_err=%.6g tol=%.6g\n", tag, B, W, out.md_dr_seq, seq_tol);
         }
         assert(out.md_dr_seq <= seq_tol);
       }
@@ -4325,12 +4394,15 @@ void run_tail_fusion_solospec_test(
     }
     assert(eng.forward_solospec_draft(3, 57, 0, nullptr, out_lv_s0_fresh, nullptr, lerr));
   };
+  auto run_pass_transport = [&](MuseWeightMode wm, bool graphs, auto&... out) {
+    run_with_results([&] { run_pass(wm, graphs, out...); }, out...);
+  };
 
   std::vector<float> off_d0, off_d1, off_d1f, off_p0, off_b2, off_b2f, off_lv, off_lvf;
   std::vector<float> on_d0, on_d1, on_d1f, on_p0, on_b2, on_b2f, on_lv, on_lvf;
   double ms_off = 0.0, ms_on = 0.0;
-  run_isolated([&]() { run_pass(MuseWeightMode::Bf16, false, off_d0, off_d1, off_d1f, off_p0, off_b2, off_b2f, off_lv, off_lvf, ms_off); });
-  run_isolated([&]() { run_pass(MuseWeightMode::Bf16, true, on_d0, on_d1, on_d1f, on_p0, on_b2, on_b2f, on_lv, on_lvf, ms_on); });
+  run_pass_transport(MuseWeightMode::Bf16, false, off_d0, off_d1, off_d1f, off_p0, off_b2, off_b2f, off_lv, off_lvf, ms_off);
+  run_pass_transport(MuseWeightMode::Bf16, true, on_d0, on_d1, on_d1f, on_p0, on_b2, on_b2f, on_lv, on_lvf, ms_on);
 
   const float md_d0 = max_abs_diff(on_d0, ref_d0);
   const float cos_d0 = cosine_similarity(on_d0, ref_d0);
@@ -4365,8 +4437,8 @@ void run_tail_fusion_solospec_test(
   std::vector<float> m_off_d0, m_off_d1, m_off_d1f, m_off_p0, m_off_b2, m_off_b2f, m_off_lv, m_off_lvf;
   std::vector<float> m_on_d0, m_on_d1, m_on_d1f, m_on_p0, m_on_b2, m_on_b2f, m_on_lv, m_on_lvf;
   double m_ms_off = 0.0, m_ms_on = 0.0;
-  run_isolated([&]() { run_pass(MuseWeightMode::Mxfp4, false, m_off_d0, m_off_d1, m_off_d1f, m_off_p0, m_off_b2, m_off_b2f, m_off_lv, m_off_lvf, m_ms_off); });
-  run_isolated([&]() { run_pass(MuseWeightMode::Mxfp4, true, m_on_d0, m_on_d1, m_on_d1f, m_on_p0, m_on_b2, m_on_b2f, m_on_lv, m_on_lvf, m_ms_on); });
+  run_pass_transport(MuseWeightMode::Mxfp4, false, m_off_d0, m_off_d1, m_off_d1f, m_off_p0, m_off_b2, m_off_b2f, m_off_lv, m_off_lvf, m_ms_off);
+  run_pass_transport(MuseWeightMode::Mxfp4, true, m_on_d0, m_on_d1, m_on_d1f, m_on_p0, m_on_b2, m_on_b2f, m_on_lv, m_on_lvf, m_ms_on);
   const float m_graph = std::max({max_abs_diff(m_on_d0, m_off_d0), max_abs_diff(m_on_d1, m_off_d1),
                                   max_abs_diff(m_on_b2, m_off_b2), max_abs_diff(m_on_lv, m_off_lv)});
   const float m_fresh = max_abs_diff(m_on_d1, m_on_d1f);
@@ -4538,9 +4610,14 @@ void run_batched_solospec_tail_fusion_test(
     return max_abs_diff(sub, ref);
   };
 
+  auto run_pass_transport = [&](bool use_graphs, PassOut& out) {
+    run_with_results([&] { run_pass(use_graphs, out); },
+                     out.b2_01, out.b2_23, out.b2_30, out.b4, out.b2_lv,
+                     out.b4_lv, out.seq_d0, out.seq_lv);
+  };
   PassOut p_off{}, p_on{};
-  run_isolated([&]() { run_pass(false, p_off); });
-  run_isolated([&]() { run_pass(true, p_on); });
+  run_pass_transport(false, p_off);
+  run_pass_transport(true, p_on);
 
   const float b2_md = std::max(slice_diff(p_on.b2_01, 0, p_on.seq_d0[0]),
                                slice_diff(p_on.b2_01, 1, p_on.seq_d0[1]));
@@ -4638,7 +4715,10 @@ void run_batched_solospec_tail_fusion_test(
       assert(eng_t.prefill_slot(s, prompts[s], anc[s], nullptr, terr));
       c2_seq[s].push_back(anc[s]);
     }
-    while (c2_seq[0].size() < ref_seq[0].size() && c2_seq[1].size() < ref_seq[1].size()) {
+    // Measure an equal prefix for both owners. One step can emit more than
+    // the remaining observation horizon, and the two owners need not finish
+    // on the same tick.
+    while (c2_seq[0].size() < ref_seq[0].size() || c2_seq[1].size() < ref_seq[1].size()) {
       std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> reqs(2);
       for (int s = 0; s < 2; ++s) {
         reqs[s].slot_id = s; reqs[s].anchor_tok = anc[s]; reqs[s].max_nodes = 16; reqs[s].max_accept = 16; reqs[s].gumbel_seed = 42u + s;
@@ -4653,7 +4733,8 @@ void run_batched_solospec_tail_fusion_test(
     }
     size_t c2_vs_c1[2] = {0, 0};
     for (int s = 0; s < 2; ++s) {
-      const size_t n = std::min(c2_seq[s].size(), c1_seq[s].size());
+      const size_t n = ref_seq[s].size();
+      assert(c1_seq[s].size() >= n && c2_seq[s].size() >= n);
       while (c2_vs_c1[s] < n && c2_seq[s][c2_vs_c1[s]] == c1_seq[s][c2_vs_c1[s]]) ++c2_vs_c1[s];
       assert(c2_vs_c1[s] >= 8u);
     }
