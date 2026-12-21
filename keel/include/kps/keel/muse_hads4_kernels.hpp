@@ -1484,9 +1484,38 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
     sB[row_idx][(wb * 2 + 0) ^ (row_idx & 7)] = make_uint4(u0, u1, u2, u3);
     sB[row_idx][(wb * 2 + 1) ^ (row_idx & 7)] = make_uint4(u4, u5, u6, u7);
   };
+  // Overlap one group's memory reads with the previous group's four WMMA
+  // accumulators. Do not double-buffer the 25 KiB LDS tile.
+  struct NextGroup {
+    uint4 x0, x1, w0, w1;
+    float xd, xg;
+    uint16_t scale0, scale1;
+  } next{};
+  auto fetch = [&](int32_t g) __attribute__((always_inline)) {
+    const int32_t k0 = g << 7;
+    next.x0 = (wg_m + ar0 < M)
+        ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(wg_m + ar0) * K + k0 + (ac << 4))
+        : make_uint4(0u, 0u, 0u, 0u);
+    next.x1 = (wg_m + 32 + ar0 < M)
+        ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(wg_m + 32 + ar0) * K + k0 + (ac << 4))
+        : make_uint4(0u, 0u, 0u, 0u);
+    if (wp0) next.w0 = muse_ld_cs_v4_u32(&wp0[g * 4 + wb]);
+    if (wp1) next.w1 = muse_ld_cs_v4_u32(&wp1[g * 4 + wb]);
+    if (wb == 0) {
+      if (sp0) next.scale0 = muse_ld_cached_u16(&sp0[g]);
+      if (sp1) next.scale1 = muse_ld_cached_u16(&sp1[g]);
+    }
+    if (tid < 64 && wg_m + tid < M) {
+      const size_t i = static_cast<size_t>(wg_m + tid) * n_grp + g;
+      next.xd = x_qd[i];
+      next.xg = x_gsum[i];
+    }
+  };
+  if (n_grp > 0) fetch(0);
 #endif
 
   for (int32_t g = 0; g < n_grp; ++g) {
+#if defined(__CUDACC__)
     const int32_t k0 = g << 7;
     sA[ar0][a_sw0] = (wg_m + ar0 < M)
         ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(wg_m + ar0) * K + k0 + (ac << 4))
@@ -1494,7 +1523,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
     sA[32 + ar0][a_sw0] = (wg_m + 32 + ar0 < M)
         ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(wg_m + 32 + ar0) * K + k0 + (ac << 4))
         : make_uint4(0u, 0u, 0u, 0u);
-#if defined(__CUDACC__)
     const uint4 q0 = wp0 ? muse_ld_cs_v4_u32(wp0 + static_cast<size_t>(g) * 32u) : make_uint4(0u, 0u, 0u, 0u);
     const uint4 q1 = wp1 ? muse_ld_cs_v4_u32(wp1 + static_cast<size_t>(g) * 32u) : make_uint4(0u, 0u, 0u, 0u);
     scatter_inter_u4(nb_ld * 8 + gid_ld, q0);
@@ -1503,20 +1531,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
       sBd[nb_ld * 8 + gid_ld] = sp0 ? dev_f16_to_f32(__ldg(sp0 + static_cast<size_t>(g) * 8u)) : 0.0f;
       sBd[64 + nb_ld * 8 + gid_ld] = sp1 ? dev_f16_to_f32(__ldg(sp1 + static_cast<size_t>(g) * 8u)) : 0.0f;
     }
-#else
-    const uint4 q0 = wp0 ? muse_ld_cs_v4_u32(&wp0[g * 4 + wb]) : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 q1 = wp1 ? muse_ld_cs_v4_u32(&wp1[g * 4 + wb]) : make_uint4(0u, 0u, 0u, 0u);
-    unpack_u4_row(wr0, q0);
-    unpack_u4_row(64 + wr0, q1);
-    if (wb == 0) {
-      sBd[wr0] = sp0 ? dev_f16_to_f32(muse_ld_cached_u16(&sp0[g])) : 0.0f;
-      sBd[64 + wr0] = sp1 ? dev_f16_to_f32(muse_ld_cached_u16(&sp1[g])) : 0.0f;
-    }
-#endif
     if (tid < 64) {
       sAd[tid] = (wg_m + tid < M) ? x_qd[static_cast<size_t>(wg_m + tid) * n_grp + g] : 0.0f;
       sAg[tid] = (wg_m + tid < M) ? x_gsum[static_cast<size_t>(wg_m + tid) * n_grp + g] : 0.0f;
     }
+#else
+    sA[ar0][a_sw0] = next.x0;
+    sA[32 + ar0][a_sw0] = next.x1;
+    unpack_u4_row(wr0, next.w0);
+    unpack_u4_row(64 + wr0, next.w1);
+    if (wb == 0) {
+      sBd[wr0] = dev_f16_to_f32(next.scale0);
+      sBd[64 + wr0] = dev_f16_to_f32(next.scale1);
+    }
+    if (tid < 64) {
+      sAd[tid] = next.xd;
+      sAg[tid] = next.xg;
+    }
+#endif
     __syncthreads();
 
 #if defined(__CUDACC__)
@@ -1555,6 +1587,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
     do_half_m64_cuda(0, acc0);
     do_half_m64_cuda(1, acc1);
 #else
+    if (g + 1 < n_grp) fetch(g + 1);
     // One wave owns a 2x2 array of 16x16 outputs. Consume both M regions
     // while the same two unpacked weight fragments are in VGPRs.
     i32_vec8_t z00{}, z01{}, z10{}, z11{};
