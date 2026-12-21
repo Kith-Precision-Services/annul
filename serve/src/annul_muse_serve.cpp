@@ -80,7 +80,7 @@ struct CliOptions {
   int32_t dflash_tree_nodes{64};
   int32_t solospec_tree_nodes{64};
   bool coupled_gumbel{true};
-  bool mixed_tree = true;
+  bool mixed_tree = false;
   int32_t verify_bucket{0};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
@@ -158,7 +158,8 @@ void print_usage(const char* argv0) {
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
-      << "  --no-mixed-tree        Retain whole-wave fallback for mixed GPU tree batches\n"
+      << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
+      << "  --no-mixed-tree        Whole-wave fallback for mixed batches (default)\n"
       << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64 (default: 0 = auto)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
@@ -338,6 +339,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     }
     else if (arg == "--coupled-gumbel") opts.coupled_gumbel = true;
     else if (arg == "--no-coupled-gumbel") opts.coupled_gumbel = false;
+    else if (arg == "--mixed-tree") opts.mixed_tree = true;
     else if (arg == "--no-mixed-tree") opts.mixed_tree = false;
     else if (arg == "--verify-bucket") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64)) { err = "invalid --verify-bucket (0|16|32|64)"; return false; }
@@ -3653,6 +3655,7 @@ class MuseScheduler {
          << ",\"slots_total\":" << st.total_slots
          << ",\"slots_active\":" << st.active_slots
          << ",\"slots_processing\":" << processing
+         << ",\"mixed_tree_enabled\":" << (opts_.mixed_tree ? "true" : "false")
          << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -6042,6 +6045,12 @@ int run_benchmark(
 }
 
 bool test_muse_tree_wave() {
+  const char* argv[] = {"annul_muse_serve", "--self-test", "--mixed-tree", "--no-mixed-tree"};
+  for (int argc : {2, 3, 4}) {
+    CliOptions opts{};
+    std::string err;
+    if (!parse_cli(argc, const_cast<char**>(argv), opts, err) || opts.mixed_tree != (argc == 3)) return false;
+  }
   ParsedChatRequest seeded{};
   seeded.sampling.seeded = true;
   seeded.sampling.seed = 0;
@@ -6074,6 +6083,8 @@ bool test_muse_tree_wave() {
       const auto wave = plan_muse_tree_wave(slots, params, true);
       const auto control = plan_muse_tree_wave(slots, params, false);
       if (control.n_tree != (bits ? 0u : n)) return false;
+      const auto ordinary = plan_muse_tree_wave(slots, params, CliOptions{}.mixed_tree);
+      if (ordinary.n_tree != control.n_tree || ordinary.n_plain != control.n_plain) return false;
       if (bits == (1u << n) - 1u) {
         if (wave.n_tree || wave.n_plain) return false;
         continue;  // no fast cohort: existing fallback owns the whole wave
