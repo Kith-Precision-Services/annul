@@ -629,16 +629,29 @@ class NanoMmServer {
       return false;
 #endif
     } else if (cfg_.device == RequestedDevice::Cuda) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
       if (!cuda_rt_.init(cfg_.device_ordinal, err)) {
         return false;
       }
-      if (!cfg_.cubin_path.empty()) {
-        if (!cuda_rt_.load_cubin_file(cfg_.cubin_path, cuda_mod_, err)) {
-          cuda_rt_.shutdown();
-          return false;
-        }
+      if (cfg_.cubin_path.empty()) {
+        cuda_rt_.shutdown();
+        err = "NanoMmServer: --device cuda requires --cubin <gemma4_sm_*.cubin>";
+        return false;
       }
-      engine_backend = kps::keel::gemma4::Gemma4BackendKind::Cpu;
+      if (!cuda_rt_.load_cubin_file(cfg_.cubin_path, cuda_mod_, err)) {
+        cuda_rt_.shutdown();
+        return false;
+      }
+      if (!gemma4_cuda_rt_.init(&cuda_rt_, &cuda_mod_, err)) {
+        cuda_mod_ = {};
+        cuda_rt_.shutdown();
+        return false;
+      }
+      engine_backend = kps::keel::gemma4::Gemma4BackendKind::Cuda;
+#else
+      err = "NanoMmServer: CUDA backend requested but ANNUL_HAS_CATALYST_CUDA is disabled";
+      return false;
+#endif
     } else {
       // Auto: prefer Metal on Apple Silicon; on non-Apple Vulkan builds, prefer a
       // discrete Vulkan GPU when present.
@@ -659,6 +672,11 @@ class NanoMmServer {
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
     if (engine_backend == kps::keel::gemma4::Gemma4BackendKind::Vulkan) {
       eng_opts.vulkan_rt = &vulkan_rt_;
+    }
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (engine_backend == kps::keel::gemma4::Gemma4BackendKind::Cuda) {
+      eng_opts.cuda_rt = &gemma4_cuda_rt_;
     }
 #endif
     eng_opts.vram_profile = cfg_.vram_profile;
@@ -743,6 +761,10 @@ class NanoMmServer {
 
   void shutdown() noexcept {
     std::lock_guard<std::mutex> lk(slot_mu_);
+    engine_.shutdown();
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    gemma4_cuda_rt_.shutdown();
+#endif
     if (cuda_mod_.valid()) cuda_rt_.unload_module(cuda_mod_);
     cuda_rt_.shutdown();
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
@@ -782,7 +804,7 @@ class NanoMmServer {
       return "vulkan";
     }
 #endif
-    if (cuda_rt_.is_initialized()) return "cuda";
+    if (engine_.active_backend() == kps::keel::gemma4::Gemma4BackendKind::Cuda) return "cuda";
     return (engine_.active_backend() == kps::keel::gemma4::Gemma4BackendKind::Metal)
                ? "metal"
                : "cpu";
@@ -1960,6 +1982,17 @@ class NanoMmServer {
               static_cast<uint64_t>(engine_.arch().vision.hidden_size) *
                   static_cast<uint64_t>(pimg.num_patches) * sizeof(float) * 4u;
           MediaScratchGuard sguard(this, est_vis_scratch);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          kps::keel::gemma4::mm_ops::MmGpuHooks mm_hooks{};
+          if (gemma4_cuda_rt_.is_initialized()) {
+            mm_hooks.linear_fn = &kps::keel::gemma4_cuda::Gemma4CudaRuntime::mm_linear_trampoline;
+            mm_hooks.vision_attn_fn = &kps::keel::gemma4_cuda::Gemma4CudaRuntime::mm_vision_attn_trampoline;
+            mm_hooks.vision_layers_fn = &kps::keel::gemma4_cuda::Gemma4CudaRuntime::mm_vision_layers_trampoline;
+            mm_hooks.ctx = &gemma4_cuda_rt_;
+          }
+          kps::keel::gemma4::mm_ops::ScopedMmGpuHooks scoped_mm_gpu(
+              gemma4_cuda_rt_.is_initialized() ? &mm_hooks : nullptr);
+#endif
           if (!kps::keel::gemma4::Gemma4VisionEncoder::encode_staged(
                   archive_, pimg, item.embeddings, out_err)) {
             out_status = 500;
@@ -1991,6 +2024,15 @@ class NanoMmServer {
               static_cast<uint64_t>(engine_.arch().audio.hidden_size) *
                   static_cast<uint64_t>(paud.num_frames) * sizeof(float) * 4u;
           MediaScratchGuard sguard(this, est_aud_scratch);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          kps::keel::gemma4::mm_ops::MmGpuHooks mm_hooks{};
+          if (gemma4_cuda_rt_.is_initialized()) {
+            mm_hooks.linear_fn = &kps::keel::gemma4_cuda::Gemma4CudaRuntime::mm_linear_trampoline;
+            mm_hooks.ctx = &gemma4_cuda_rt_;
+          }
+          kps::keel::gemma4::mm_ops::ScopedMmGpuHooks scoped_mm_gpu(
+              gemma4_cuda_rt_.is_initialized() ? &mm_hooks : nullptr);
+#endif
           if (!kps::keel::gemma4::Gemma4AudioEncoder::encode_staged(
                   archive_, paud, item.embeddings, out_err)) {
             out_status = 500;
@@ -3560,6 +3602,9 @@ class NanoMmServer {
 #endif
   kps::keel::catalyst_cuda::CudaRuntime cuda_rt_;
   kps::keel::catalyst_cuda::CudaModule cuda_mod_;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  kps::keel::gemma4_cuda::Gemma4CudaRuntime gemma4_cuda_rt_;
+#endif
   kps::keel::gemma4::Gemma4Engine engine_;
 
   bool vision_ready_{false};

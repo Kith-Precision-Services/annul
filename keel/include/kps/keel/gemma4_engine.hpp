@@ -28,6 +28,15 @@
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
 #include "kps/keel/gemma4_vulkan_runtime.hpp"
 #endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#include "kps/keel/gemma4_cuda_runtime.hpp"
+#endif
+#if (defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+#define ANNUL_HAS_GEMMA4_GPU_RT 1
+#else
+#define ANNUL_HAS_GEMMA4_GPU_RT 0
+#endif
 
 #include <algorithm>
 #include <array>
@@ -52,6 +61,7 @@ enum class Gemma4BackendKind : uint8_t {
   Metal = 1,
   Vulkan = 2,
   Auto = 3,
+  Cuda = 4,
 };
 
 struct Gemma4EngineOptions {
@@ -72,6 +82,9 @@ struct Gemma4EngineOptions {
   std::string metal_shader_dir;
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
   kps::keel::gemma4_vulkan::Gemma4VulkanRuntime* vulkan_rt = nullptr;
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  kps::keel::gemma4_cuda::Gemma4CudaRuntime* cuda_rt = nullptr;
 #endif
 };
 
@@ -290,18 +303,20 @@ class Gemma4Engine {
     metal_mod_.reset();
     metal_dev_.reset();
 #endif
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (vulkan_rt_) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (gpu_rt_) {
       for (auto& vbuf : vk_allocs_) {
-        if (vbuf.valid()) vulkan_rt_->free_buffer(vbuf);
+        if (vbuf.valid()) gpu_rt_.free_buffer(vbuf);
       }
     }
     vk_allocs_.clear();
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
     if (owned_vulkan_rt_) {
       owned_vulkan_rt_->shutdown();
       owned_vulkan_rt_.reset();
     }
-    vulkan_rt_ = nullptr;
+#endif
+    gpu_rt_.reset();
     final_norm_host_.clear();
 #endif
     layers_.clear();
@@ -385,14 +400,14 @@ class Gemma4Engine {
             }
           }
           if (opts_.vulkan_rt->is_initialized()) {
-            vulkan_rt_ = opts_.vulkan_rt;
+            gpu_rt_.set_vulkan(opts_.vulkan_rt);
             active_backend_ = Gemma4BackendKind::Vulkan;
           }
         } else {
           auto vrt = std::make_unique<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime>();
           if (vrt->init(0, verr)) {
             owned_vulkan_rt_ = std::move(vrt);
-            vulkan_rt_ = owned_vulkan_rt_.get();
+            gpu_rt_.set_vulkan(owned_vulkan_rt_.get());
             active_backend_ = Gemma4BackendKind::Vulkan;
           } else if (opts_.backend == Gemma4BackendKind::Vulkan) {
             err = verr;
@@ -404,6 +419,29 @@ class Gemma4Engine {
 #else
     if (opts_.backend == Gemma4BackendKind::Vulkan) {
       err = "Gemma4Engine: Vulkan backend requested but ANNUL_HAS_GEMMA4_VULKAN is disabled";
+      return false;
+    }
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (active_backend_ == Gemma4BackendKind::Cpu &&
+        (opts_.backend == Gemma4BackendKind::Cuda ||
+         (opts_.backend == Gemma4BackendKind::Auto && opts_.cuda_rt != nullptr))) {
+      if (opts_.kv_mode != tq_kv::VellumKvQuantMode::FP16) {
+        if (opts_.backend == Gemma4BackendKind::Cuda) {
+          err = "Gemma4Engine: CUDA backend currently requires kv_mode = FP16";
+          return false;
+        }
+      } else if (opts_.cuda_rt != nullptr && opts_.cuda_rt->is_initialized()) {
+        gpu_rt_.set_cuda(opts_.cuda_rt);
+        active_backend_ = Gemma4BackendKind::Cuda;
+      } else if (opts_.backend == Gemma4BackendKind::Cuda) {
+        err = "Gemma4Engine: CUDA backend requested but opts.cuda_rt is null or uninitialized";
+        return false;
+      }
+    }
+#else
+    if (opts_.backend == Gemma4BackendKind::Cuda) {
+      err = "Gemma4Engine: CUDA backend requested but ANNUL_HAS_CATALYST_CUDA is disabled";
       return false;
     }
 #endif
@@ -421,9 +459,9 @@ class Gemma4Engine {
 
     vram_ = Gemma4VramUsage{};
     vram_.unified_memory = (active_backend_ == Gemma4BackendKind::Metal);
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
-      vram_.unified_memory = !vulkan_rt_->device_info().is_discrete;
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (is_gpu_rt() && gpu_rt_) {
+      vram_.unified_memory = !gpu_rt_->device_info().is_discrete;
     }
 #endif
     vram_.host_mapped_bytes = embed_tokens_tv_->n_bytes +
@@ -434,8 +472,8 @@ class Gemma4Engine {
 
     // Load global norms & PLE projection.
     if (!load_norm_bf16("model.language_model.norm.weight", final_norm_, err)) return false;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (is_gpu_rt()) {
       const auto* fn_tv = archive.require_tensor("model.language_model.norm.weight", err);
       if (!fn_tv || !fn_tv->read_bf16(final_norm_host_, err)) return false;
     }
@@ -462,8 +500,8 @@ class Gemma4Engine {
       if (!alloc_and_upload_f32(tmp, upper_loop_g_res_, err)) return false;
       upper_loop_g_res_len_ = static_cast<int32_t>(tmp.size());
       arch_.upper_loop.has_trained_g_res = true;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (is_gpu_rt()) {
         upper_loop_g_res_host_ = std::move(tmp);
       }
 #endif
@@ -582,8 +620,8 @@ class Gemma4Engine {
       slots_.emplace_back();
       auto& sl = slots_.back();
       sl.seq_len = 0;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (is_gpu_rt()) {
         const size_t vk_slide_half_bytes =
             static_cast<size_t>(kGemma4SlidingRingTokens) *
             static_cast<size_t>(arch_.num_key_value_heads) *
@@ -651,8 +689,8 @@ class Gemma4Engine {
         }
       }
 
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (is_gpu_rt()) {
         const size_t ple_elems = (arch_.ple_dim > 0)
                                      ? (static_cast<size_t>(max_m) *
                                         static_cast<size_t>(arch_.num_hidden_layers) *
@@ -690,8 +728,8 @@ class Gemma4Engine {
 #endif
     }
 
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (is_gpu_rt()) {
       const size_t ple_elems = (arch_.ple_dim > 0)
                                    ? (static_cast<size_t>(max_m) *
                                       static_cast<size_t>(arch_.num_hidden_layers) *
@@ -710,7 +748,7 @@ class Gemma4Engine {
     // Single reusable tile buffer for lm_head (default 8192 * 1536 * 2 B = 25.17 MB).
     const size_t tile_bytes =
         static_cast<size_t>(opts_.lm_head_tile_rows) * static_cast<size_t>(h) * sizeof(uint16_t);
-    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+    if (is_gpu_rt()) {
       scratch_lm_tile_.host_vec.assign(tile_bytes, 0u);
       scratch_lm_tile_.n_bytes = tile_bytes;
       scratch_lm_logits_tile_.host_vec.assign(
@@ -740,9 +778,9 @@ class Gemma4Engine {
       vram_.device_alloc_bytes = total_metal;
     }
 #endif
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
-      vram_.device_alloc_bytes = vulkan_rt_->device_info().active_allocated_bytes;
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (is_gpu_rt() && gpu_rt_) {
+      vram_.device_alloc_bytes = gpu_rt_->device_info().active_allocated_bytes;
     }
 #endif
 
@@ -792,17 +830,17 @@ class Gemma4Engine {
     cp.seq_len = sl.seq_len;
     cp.scope_id = scope_id;
     if (sl.seq_len > 0) {
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-      if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (is_gpu_rt() && gpu_rt_) {
         std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
         cp.swa_ring_backups.resize(sl.vk_slide_k.size());
         std::string derr;
         for (size_t i = 0; i < sl.vk_slide_k.size(); ++i) {
           const size_t half = sl.vk_slide_k[i].n_bytes;
           cp.swa_ring_backups[i].resize(2u * half);
-          if (!vulkan_rt_->download(cp.swa_ring_backups[i].data(), sl.vk_slide_k[i].vk_buf, half, 0,
+          if (!gpu_rt_->download(cp.swa_ring_backups[i].data(), sl.vk_slide_k[i].vk_buf, half, 0,
                                     derr) ||
-              !vulkan_rt_->download(cp.swa_ring_backups[i].data() + half, sl.vk_slide_v[i].vk_buf,
+              !gpu_rt_->download(cp.swa_ring_backups[i].data() + half, sl.vk_slide_v[i].vk_buf,
                                     half, 0, derr)) {
             cp.swa_ring_backups.clear();
             return cp;
@@ -835,8 +873,8 @@ class Gemma4Engine {
     }
     sl.seq_len = cp.seq_len;
     if (cp.seq_len > 0) {
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-      if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (is_gpu_rt() && gpu_rt_) {
         if (cp.swa_ring_backups.size() != sl.vk_slide_k.size()) {
           err = "Gemma4Engine::rollback_slot: Vulkan SWA backup size mismatch";
           return false;
@@ -848,9 +886,9 @@ class Gemma4Engine {
             err = "Gemma4Engine::rollback_slot: Vulkan SWA pool byte size mismatch";
             return false;
           }
-          if (!vulkan_rt_->upload(sl.vk_slide_k[i].vk_buf, cp.swa_ring_backups[i].data(), half, 0,
+          if (!gpu_rt_->upload(sl.vk_slide_k[i].vk_buf, cp.swa_ring_backups[i].data(), half, 0,
                                   err) ||
-              !vulkan_rt_->upload(sl.vk_slide_v[i].vk_buf, cp.swa_ring_backups[i].data() + half,
+              !gpu_rt_->upload(sl.vk_slide_v[i].vk_buf, cp.swa_ring_backups[i].data() + half,
                                   half, 0, err)) {
             return false;
           }
@@ -1033,7 +1071,7 @@ class Gemma4Engine {
     void* metal_dev_ptr = nullptr;
     void* metal_host_ptr = nullptr;
 #endif
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+#if ANNUL_HAS_GEMMA4_GPU_RT
     kps::keel::gemma4_vulkan::VulkanBuffer vk_buf;
 #endif
     size_t n_bytes = 0u;
@@ -1119,7 +1157,7 @@ class Gemma4Engine {
     Buffer ple_gate;
     Buffer loop_base;
     Buffer loop_in;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+#if ANNUL_HAS_GEMMA4_GPU_RT
     Buffer h2;
     Buffer q_norm;
     Buffer k_norm;
@@ -1147,7 +1185,7 @@ class Gemma4Engine {
     int32_t seq_len = 0;
     std::vector<Buffer> slide_pools;
     std::vector<Buffer> full_pools;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+#if ANNUL_HAS_GEMMA4_GPU_RT
     std::vector<Buffer> vk_slide_k;
     std::vector<Buffer> vk_slide_v;
     std::vector<Buffer> vk_full_k;
@@ -1157,7 +1195,7 @@ class Gemma4Engine {
   };
 
   void reset_full(SlotState& sl) {
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+#if ANNUL_HAS_GEMMA4_GPU_RT
     std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
     sl.vk_full_k.clear();
     sl.vk_full_v.clear();
@@ -1177,23 +1215,23 @@ class Gemma4Engine {
     const size_t producers = full_producers_.size();
     size_t bytes = 0;
     try {
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-      if (active_backend_ == Gemma4BackendKind::Vulkan) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (is_gpu_rt()) {
         std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
         const size_t plane = rows * arch_.num_key_value_heads * arch_.global_head_dim * sizeof(uint16_t);
         std::vector<Buffer> k(producers), v(producers);
         auto make = [&](Buffer& dst, const std::vector<Buffer>& old, size_t i) {
           auto buf = std::shared_ptr<gemma4_vulkan::VulkanBuffer>(new gemma4_vulkan::VulkanBuffer{},
-              [rt = vulkan_rt_](auto* b) { if (b->valid()) rt->free_buffer(*b); delete b; });
-          if (!vulkan_rt_->alloc_buffer(plane, false, *buf, err)) return false;
+              [rt = gpu_rt_](auto* b) { if (b->valid()) rt.free_buffer(*b); delete b; });
+          if (!gpu_rt_->alloc_buffer(plane, false, *buf, err)) return false;
           dst.local_owner = buf;
           dst.vk_buf = *buf;
           dst.on_vulkan = true;
           dst.n_bytes = plane;
           if (!sl.full_capacity) return true;
           std::vector<uint8_t> tmp(old[i].n_bytes);
-          return vulkan_rt_->download(tmp.data(), old[i].vk_buf, tmp.size(), 0, err) &&
-                 vulkan_rt_->upload(*buf, tmp.data(), tmp.size(), 0, err);
+          return gpu_rt_->download(tmp.data(), old[i].vk_buf, tmp.size(), 0, err) &&
+                 gpu_rt_->upload(*buf, tmp.data(), tmp.size(), 0, err);
         };
         for (size_t i = 0; i < producers; ++i)
           if (!make(k[i], sl.vk_full_k, i) || !make(v[i], sl.vk_full_v, i)) return false;
@@ -1251,9 +1289,9 @@ class Gemma4Engine {
       return true;
     }
 #endif
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (active_backend_ == Gemma4BackendKind::Vulkan && vulkan_rt_) {
-      if (!vulkan_rt_->alloc_buffer(std::max<size_t>(bytes, 256u), false, out.vk_buf, err)) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (is_gpu_rt() && gpu_rt_) {
+      if (!gpu_rt_->alloc_buffer(std::max<size_t>(bytes, 256u), false, out.vk_buf, err)) {
         return false;
       }
       out.on_vulkan = true;
@@ -1265,12 +1303,12 @@ class Gemma4Engine {
     return true;
   }
 
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+#if ANNUL_HAS_GEMMA4_GPU_RT
   bool alloc_vulkan_host_visible_zero(size_t bytes, Buffer& out, std::string& err) {
     out = Buffer{};
     out.n_bytes = bytes;
     const size_t alloc_sz = std::max<size_t>(bytes, 256u);
-    if (!vulkan_rt_->alloc_buffer(alloc_sz, true, out.vk_buf, err)) return false;
+    if (!gpu_rt_->alloc_buffer(alloc_sz, true, out.vk_buf, err)) return false;
     out.on_vulkan = true;
     vk_allocs_.push_back(out.vk_buf);
     if (out.vk_buf.mapped) std::memset(out.vk_buf.mapped, 0, alloc_sz);
@@ -1280,11 +1318,11 @@ class Gemma4Engine {
 
   bool alloc_zero_bytes(size_t bytes, Buffer& out, std::string& err) {
     if (!alloc_raw_buffer(bytes, out, err)) return false;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (out.on_vulkan && vulkan_rt_) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (out.on_vulkan && gpu_rt_) {
       if (bytes > 0u) {
         std::vector<uint8_t> zeros(bytes, 0u);
-        return vulkan_rt_->upload(out.vk_buf, zeros.data(), bytes, 0u, err);
+        return gpu_rt_->upload(out.vk_buf, zeros.data(), bytes, 0u, err);
       }
       return true;
     }
@@ -1297,7 +1335,7 @@ class Gemma4Engine {
     const size_t bytes = count * sizeof(float);
     if (!alloc_zero_bytes(bytes, out, err)) return false;
     if (active_backend_ == Gemma4BackendKind::Metal ||
-        active_backend_ == Gemma4BackendKind::Vulkan) {
+        is_gpu_rt()) {
       vram_.device_scratch_bytes += bytes;
     } else {
       vram_.host_staging_bytes += bytes;
@@ -1308,9 +1346,9 @@ class Gemma4Engine {
   bool alloc_and_upload_f32(const std::vector<float>& src, Buffer& out, std::string& err) {
     const size_t bytes = src.size() * sizeof(float);
     if (!alloc_raw_buffer(bytes, out, err)) return false;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (out.on_vulkan && vulkan_rt_) {
-      if (bytes > 0u && !vulkan_rt_->upload(out.vk_buf, src.data(), bytes, 0u, err)) return false;
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (out.on_vulkan && gpu_rt_) {
+      if (bytes > 0u && !gpu_rt_->upload(out.vk_buf, src.data(), bytes, 0u, err)) return false;
       vram_.device_text_bytes += bytes;
       return true;
     }
@@ -1327,9 +1365,9 @@ class Gemma4Engine {
     if (!tv->read_bf16(bf, err)) return false;
     const size_t bytes = bf.size() * sizeof(uint16_t);
     if (!alloc_raw_buffer(bytes, out, err)) return false;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (out.on_vulkan && vulkan_rt_) {
-      if (bytes > 0u && !vulkan_rt_->upload(out.vk_buf, bf.data(), bytes, 0u, err)) return false;
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (out.on_vulkan && gpu_rt_) {
+      if (bytes > 0u && !gpu_rt_->upload(out.vk_buf, bf.data(), bytes, 0u, err)) return false;
       vram_.device_text_bytes += bytes;
       return true;
     }
@@ -1352,9 +1390,9 @@ class Gemma4Engine {
       std::vector<uint8_t> q8;
       if (!tv->quantize_to_q8_0(q8, err)) return false;
       if (!alloc_raw_buffer(q8.size(), out.buf, err)) return false;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-      if (out.buf.on_vulkan && vulkan_rt_) {
-        if (!vulkan_rt_->upload(out.buf.vk_buf, q8.data(), q8.size(), 0u, err)) return false;
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (out.buf.on_vulkan && gpu_rt_) {
+        if (!gpu_rt_->upload(out.buf.vk_buf, q8.data(), q8.size(), 0u, err)) return false;
       } else
 #endif
       {
@@ -1368,9 +1406,9 @@ class Gemma4Engine {
     if (!tv->read_bf16(bf, err)) return false;
     const size_t bytes = bf.size() * sizeof(uint16_t);
     if (!alloc_raw_buffer(bytes, out.buf, err)) return false;
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (out.buf.on_vulkan && vulkan_rt_) {
-      if (!vulkan_rt_->upload(out.buf.vk_buf, bf.data(), bytes, 0u, err)) return false;
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (out.buf.on_vulkan && gpu_rt_) {
+      if (!gpu_rt_->upload(out.buf.vk_buf, bf.data(), bytes, 0u, err)) return false;
     } else
 #endif
     {
@@ -1390,8 +1428,8 @@ class Gemma4Engine {
     const int32_t h = arch_.hidden_size;
     const float emb_scale = arch_.embed_scale();
     float* h_dst =
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-        (active_backend_ == Gemma4BackendKind::Vulkan) ? sl.sc.vk_host_h.data() :
+#if ANNUL_HAS_GEMMA4_GPU_RT
+        (is_gpu_rt()) ? sl.sc.vk_host_h.data() :
 #endif
         sl.sc.h.f32_mut();
 
@@ -1425,8 +1463,8 @@ class Gemma4Engine {
         ple_ids[static_cast<size_t>(m)] = tid;
       }
       float* ple_dst =
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-          (active_backend_ == Gemma4BackendKind::Vulkan) ? sl.sc.vk_host_ple_tok.data() :
+#if ANNUL_HAS_GEMMA4_GPU_RT
+          (is_gpu_rt()) ? sl.sc.vk_host_ple_tok.data() :
 #endif
           sl.sc.ple_tok.f32_mut();
       if (!embed_ple_tv_->gather_rows_f32(
@@ -1459,8 +1497,8 @@ class Gemma4Engine {
       return run_subchunk_metal(sl, M, pos_start, is_last_chunk, loop_passes, out, err);
     }
 #endif
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-    if (active_backend_ == Gemma4BackendKind::Vulkan) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (is_gpu_rt()) {
       return run_subchunk_vulkan(sl, M, pos_start, is_last_chunk, loop_passes, out, err);
     }
 #endif
@@ -2225,7 +2263,7 @@ class Gemma4Engine {
   // -------------------------------------------------------------------------
   // Vulkan Compute Implementation (RDNA4 / Cross-Vendor GPU)
   // -------------------------------------------------------------------------
-#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+#if ANNUL_HAS_GEMMA4_GPU_RT
   bool vk_linear(
       const kps::keel::gemma4_vulkan::VulkanBuffer& x,
       const WeightMat& w,
@@ -2233,12 +2271,12 @@ class Gemma4Engine {
       int32_t M,
       std::string& err) const {
     if (w.is_q8) {
-      return vulkan_rt_->dispatch_gemv_q8(
+      return gpu_rt_->dispatch_gemv_q8(
           w.buf.vk_buf, x, nullptr, y, static_cast<uint32_t>(w.out_dim),
           static_cast<uint32_t>(w.in_dim), static_cast<uint32_t>(M),
           static_cast<uint32_t>(w.out_dim), err);
     }
-    return vulkan_rt_->dispatch_gemm(
+    return gpu_rt_->dispatch_gemm(
         w.buf.vk_buf, x, nullptr, y, static_cast<uint32_t>(w.out_dim),
         static_cast<uint32_t>(w.in_dim), static_cast<uint32_t>(M),
         kps::keel::gemma4_vulkan::GemmDtype::BF16, static_cast<uint32_t>(w.out_dim), err);
@@ -2246,12 +2284,12 @@ class Gemma4Engine {
 
   bool vk_ensure_batch(bool& in_batch, uint32_t& batch_ops, uint32_t needed, std::string& err) const {
     if (in_batch && batch_ops + needed > 420u) {
-      if (!vulkan_rt_->end_and_submit(err)) return false;
+      if (!gpu_rt_->end_and_submit(err)) return false;
       in_batch = false;
       batch_ops = 0u;
     }
     if (!in_batch) {
-      if (!vulkan_rt_->begin_batch(err)) return false;
+      if (!gpu_rt_->begin_batch(err)) return false;
       in_batch = true;
       batch_ops = 0u;
     }
@@ -2295,15 +2333,15 @@ class Gemma4Engine {
         static_cast<uint32_t>(std::max(2, static_cast<int32_t>(std::lround(hd * p_rot))));
 
     // 1. Attention
-    if (!vulkan_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &lw.input_ln.vk_buf,
+    if (!gpu_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &lw.input_ln.vk_buf,
                                       sl.sc.norm.vk_buf, um, static_cast<uint32_t>(h),
                                       RmsNormMode::ScaledBF16, eps, err) ||
         !vk_linear(sl.sc.norm.vk_buf, lw.q_proj, sl.sc.q.vk_buf, M, err) ||
-        !vulkan_rt_->dispatch_rmsnorm(sl.sc.q.vk_buf, &lw.q_norm.vk_buf,
+        !gpu_rt_->dispatch_rmsnorm(sl.sc.q.vk_buf, &lw.q_norm.vk_buf,
                                       sl.sc.q_norm.vk_buf, um * static_cast<uint32_t>(n_q),
                                       static_cast<uint32_t>(hd), RmsNormMode::ScaledBF16, eps,
                                       err) ||
-        !vulkan_rt_->dispatch_rope(sl.sc.q_norm.vk_buf, pos_buf, um,
+        !gpu_rt_->dispatch_rope(sl.sc.q_norm.vk_buf, pos_buf, um,
                                    static_cast<uint32_t>(n_q), static_cast<uint32_t>(hd),
                                    rot_dim, rope_mode, theta, err)) {
       return false;
@@ -2318,20 +2356,20 @@ class Gemma4Engine {
 
     if (!lw.is_kv_shared) {
       if (!vk_linear(sl.sc.norm.vk_buf, lw.k_proj, sl.sc.k.vk_buf, M, err) ||
-          !vulkan_rt_->dispatch_rmsnorm(sl.sc.k.vk_buf, &lw.k_norm.vk_buf,
+          !gpu_rt_->dispatch_rmsnorm(sl.sc.k.vk_buf, &lw.k_norm.vk_buf,
                                         sl.sc.k_norm.vk_buf,
                                         um * static_cast<uint32_t>(n_kv),
                                         static_cast<uint32_t>(hd), RmsNormMode::ScaledBF16, eps,
                                         err) ||
-          !vulkan_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, pos_buf, um,
+          !gpu_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, pos_buf, um,
                                      static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd),
                                      rot_dim, rope_mode, theta, err) ||
           !vk_linear(sl.sc.norm.vk_buf, lw.v_proj, sl.sc.v.vk_buf, M, err) ||
-          !vulkan_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf,
+          !gpu_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf,
                                         um * static_cast<uint32_t>(n_kv),
                                         static_cast<uint32_t>(hd), RmsNormMode::Unscaled, eps,
                                         err) ||
-          !vulkan_rt_->dispatch_kv_write_fp16(sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf,
+          !gpu_rt_->dispatch_kv_write_fp16(sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf,
                                               kv_k, kv_v, um, static_cast<uint32_t>(n_kv),
                                               static_cast<uint32_t>(hd),
                                               static_cast<uint32_t>(pos_start), ring, err)) {
@@ -2339,36 +2377,36 @@ class Gemma4Engine {
       }
     }
 
-    if (!vulkan_rt_->dispatch_attn(sl.sc.q_norm.vk_buf, kv_k, kv_v, sl.sc.attn.vk_buf,
+    if (!gpu_rt_->dispatch_attn(sl.sc.q_norm.vk_buf, kv_k, kv_v, sl.sc.attn.vk_buf,
                                    static_cast<uint32_t>(n_q), static_cast<uint32_t>(n_kv),
                                    static_cast<uint32_t>(hd),
                                    static_cast<uint32_t>(pos_start + M),
                                    static_cast<uint32_t>(pos_start), um, swa, ring, 1.0f, err) ||
         !vk_linear(sl.sc.attn.vk_buf, lw.o_proj, sl.sc.proj.vk_buf, M, err) ||
-        !vulkan_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_attn_ln.vk_buf,
+        !gpu_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_attn_ln.vk_buf,
                                       sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
                                       RmsNormMode::ScaledBF16, eps, err) ||
-        !vulkan_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
+        !gpu_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
                                           sl.sc.h2.vk_buf, mh,
                                           ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
       return false;
     }
 
     // 2. GeGLU MLP (sl.sc.h2 -> sl.sc.h)
-    if (!vulkan_rt_->dispatch_rmsnorm(sl.sc.h2.vk_buf, &lw.pre_ffn_ln.vk_buf,
+    if (!gpu_rt_->dispatch_rmsnorm(sl.sc.h2.vk_buf, &lw.pre_ffn_ln.vk_buf,
                                       sl.sc.norm.vk_buf, um, static_cast<uint32_t>(h),
                                       RmsNormMode::ScaledBF16, eps, err) ||
         !vk_linear(sl.sc.norm.vk_buf, lw.gate_proj, sl.sc.gate.vk_buf, M, err) ||
         !vk_linear(sl.sc.norm.vk_buf, lw.up_proj, sl.sc.up.vk_buf, M, err) ||
-        !vulkan_rt_->dispatch_elementwise(sl.sc.gate.vk_buf, &sl.sc.up.vk_buf,
+        !gpu_rt_->dispatch_elementwise(sl.sc.gate.vk_buf, &sl.sc.up.vk_buf,
                                           sl.sc.gate_act.vk_buf,
                                           static_cast<uint32_t>(M * ffn), ElementwiseMode::GeGLU,
                                           0.0f, 0.0f, err) ||
         !vk_linear(sl.sc.gate_act.vk_buf, lw.down_proj, sl.sc.proj.vk_buf, M, err) ||
-        !vulkan_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ffn_ln.vk_buf,
+        !gpu_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ffn_ln.vk_buf,
                                       sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
                                       RmsNormMode::ScaledBF16, eps, err) ||
-        !vulkan_rt_->dispatch_elementwise(sl.sc.h2.vk_buf, &sl.sc.proj_norm.vk_buf,
+        !gpu_rt_->dispatch_elementwise(sl.sc.h2.vk_buf, &sl.sc.proj_norm.vk_buf,
                                           sl.sc.h.vk_buf, mh,
                                           ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
       return false;
@@ -2382,29 +2420,29 @@ class Gemma4Engine {
           static_cast<uint64_t>(layer_idx) * static_cast<uint64_t>(ple_layer_stride_f32) *
           sizeof(float);
       if (!vk_linear(sl.sc.h.vk_buf, lw.ple_gate, sl.sc.ple_gate.vk_buf, M, err) ||
-          !vulkan_rt_->dispatch_elementwise(sl.sc.ple_gate.vk_buf, &ple_slice,
+          !gpu_rt_->dispatch_elementwise(sl.sc.ple_gate.vk_buf, &ple_slice,
                                             sl.sc.ple_gate_act.vk_buf,
                                             static_cast<uint32_t>(M * ple_d),
                                             ElementwiseMode::GeGLU, 0.0f, 0.0f, err) ||
           !vk_linear(sl.sc.ple_gate_act.vk_buf, lw.ple_proj, sl.sc.proj.vk_buf, M, err) ||
-          !vulkan_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ple_ln.vk_buf,
+          !gpu_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ple_ln.vk_buf,
                                         sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
                                         RmsNormMode::ScaledBF16, eps, err) ||
-          !vulkan_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
+          !gpu_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
                                             sl.sc.h2.vk_buf, mh,
                                             ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err) ||
-          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
+          !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
                                             sl.sc.h.vk_buf, mh,
                                             ElementwiseMode::ScaledResidualAdd, lw.layer_scalar,
                                             0.0f, err)) {
         return false;
       }
     } else if (lw.layer_scalar != 1.0f) {
-      if (!vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h.vk_buf,
+      if (!gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h.vk_buf,
                                             sl.sc.h2.vk_buf, mh,
                                             ElementwiseMode::ScaledResidualAdd, lw.layer_scalar,
                                             0.0f, err) ||
-          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
+          !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
                                             sl.sc.h.vk_buf, mh,
                                             ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
         return false;
@@ -2432,18 +2470,18 @@ class Gemma4Engine {
     const int32_t first_shared = arch_.first_kv_shared_layer();
 
     // H2D chunk inputs before batch begins.
-    if (!vulkan_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(),
+    if (!gpu_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(),
                             static_cast<size_t>(M * h) * sizeof(float), 0u, err)) {
       return false;
     }
     std::array<int32_t, 64> pos_arr{};
     for (int32_t m = 0; m < M; ++m) pos_arr[static_cast<size_t>(m)] = pos_start + m;
-    if (!vulkan_rt_->upload(sl.sc.vk_pos_buf.vk_buf, pos_arr.data(),
+    if (!gpu_rt_->upload(sl.sc.vk_pos_buf.vk_buf, pos_arr.data(),
                             static_cast<size_t>(M) * sizeof(int32_t), 0u, err)) {
       return false;
     }
     const int32_t pos_up_val = pos_start + (M - 1);
-    if (!vulkan_rt_->upload(sl.sc.vk_pos_up_buf.vk_buf, &pos_up_val, sizeof(int32_t), 0u, err)) {
+    if (!gpu_rt_->upload(sl.sc.vk_pos_up_buf.vk_buf, &pos_up_val, sizeof(int32_t), 0u, err)) {
       return false;
     }
 
@@ -2464,31 +2502,31 @@ class Gemma4Engine {
       const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(h));
       const float inv_sqrt_2 = 1.0f / std::sqrt(2.0f);
 
-      if (!vulkan_rt_->upload(sl.sc.ple_tok.vk_buf, sl.sc.vk_host_ple_tok.data(),
+      if (!gpu_rt_->upload(sl.sc.ple_tok.vk_buf, sl.sc.vk_host_ple_tok.data(),
                               ple_count * sizeof(float), 0u, err)) {
         return false;
       }
       if (!vk_ensure_batch(in_batch, batch_ops, 5u, err)) return false;
-      if (!vulkan_rt_->dispatch_gemm(ple_model_proj_.vk_buf, sl.sc.h.vk_buf, nullptr,
+      if (!gpu_rt_->dispatch_gemm(ple_model_proj_.vk_buf, sl.sc.h.vk_buf, nullptr,
                                      sl.sc.ple_ctx.vk_buf,
                                      static_cast<uint32_t>(n_l * ple_d),
                                      static_cast<uint32_t>(h), static_cast<uint32_t>(M),
                                      GemmDtype::BF16, static_cast<uint32_t>(n_l * ple_d), err) ||
-          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_ctx.vk_buf,
+          !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_ctx.vk_buf,
                                             sl.sc.ple_tmp.vk_buf,
                                             static_cast<uint32_t>(ple_count),
                                             ElementwiseMode::ScaledResidualAdd, inv_sqrt_h, 0.0f,
                                             err) ||
-          !vulkan_rt_->dispatch_rmsnorm(sl.sc.ple_tmp.vk_buf, &ple_proj_norm_.vk_buf,
+          !gpu_rt_->dispatch_rmsnorm(sl.sc.ple_tmp.vk_buf, &ple_proj_norm_.vk_buf,
                                         sl.sc.ple_ctx.vk_buf,
                                         static_cast<uint32_t>(M * n_l),
                                         static_cast<uint32_t>(ple_d), RmsNormMode::ScaledBF16,
                                         arch_.rms_norm_eps, err) ||
-          !vulkan_rt_->dispatch_elementwise(sl.sc.ple_ctx.vk_buf, &sl.sc.ple_tok.vk_buf,
+          !gpu_rt_->dispatch_elementwise(sl.sc.ple_ctx.vk_buf, &sl.sc.ple_tok.vk_buf,
                                             sl.sc.ple_tmp.vk_buf,
                                             static_cast<uint32_t>(ple_count),
                                             ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err) ||
-          !vulkan_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_tmp.vk_buf,
+          !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_tmp.vk_buf,
                                             sl.sc.ple_all.vk_buf,
                                             static_cast<uint32_t>(ple_count),
                                             ElementwiseMode::ScaledResidualAdd, inv_sqrt_2, 0.0f,
@@ -2497,10 +2535,10 @@ class Gemma4Engine {
       }
 
       if (M > 1 || (static_cast<size_t>(ple_d) % 64u) != 0u) {
-        if (!vulkan_rt_->end_and_submit(err)) return false;
+        if (!gpu_rt_->end_and_submit(err)) return false;
         in_batch = false;
         batch_ops = 0u;
-        if (!vulkan_rt_->download(sl.sc.vk_host_ple_tmp.data(), sl.sc.ple_all.vk_buf,
+        if (!gpu_rt_->download(sl.sc.vk_host_ple_tmp.data(), sl.sc.ple_all.vk_buf,
                                   ple_count * sizeof(float), 0u, err)) {
           return false;
         }
@@ -2518,7 +2556,7 @@ class Gemma4Engine {
             std::memcpy(dst_p, src_p, static_cast<size_t>(ple_d) * sizeof(float));
           }
         }
-        if (!vulkan_rt_->upload(sl.sc.ple_all.vk_buf, sl.sc.vk_host_ple_all.data(),
+        if (!gpu_rt_->upload(sl.sc.ple_all.vk_buf, sl.sc.vk_host_ple_all.data(),
                                 static_cast<size_t>(n_l) * ple_layer_stride_f32 * sizeof(float),
                                 0u, err)) {
           return false;
@@ -2533,7 +2571,7 @@ class Gemma4Engine {
             std::memcpy(sl.sc.vk_host_ple_last.data() + static_cast<size_t>(li) * padded_row_f32,
                         src_p, static_cast<size_t>(ple_d) * sizeof(float));
           }
-          if (!vulkan_rt_->upload(sl.sc.ple_last.vk_buf, sl.sc.vk_host_ple_last.data(),
+          if (!gpu_rt_->upload(sl.sc.ple_last.vk_buf, sl.sc.vk_host_ple_last.data(),
                                   static_cast<size_t>(n_l) * padded_row_f32 * sizeof(float),
                                   0u, err)) {
             return false;
@@ -2558,7 +2596,7 @@ class Gemma4Engine {
     }
 
     if (!is_last_chunk && !opts_.run_all_upper_tokens) {
-      if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
+      if (in_batch && !gpu_rt_->end_and_submit(err)) return false;
       return true;
     }
 
@@ -2567,14 +2605,14 @@ class Gemma4Engine {
     const auto* pos_buf_up = &sl.sc.vk_pos_buf.vk_buf;
     if (!opts_.run_all_upper_tokens && M > 1) {
       if (in_batch) {
-        if (!vulkan_rt_->end_and_submit(err)) return false;
+        if (!gpu_rt_->end_and_submit(err)) return false;
         in_batch = false;
         batch_ops = 0u;
       }
-      if (!vulkan_rt_->download(sl.sc.vk_host_h.data(), sl.sc.h.vk_buf,
+      if (!gpu_rt_->download(sl.sc.vk_host_h.data(), sl.sc.h.vk_buf,
                                 static_cast<size_t>(h) * sizeof(float),
                                 static_cast<uint64_t>((M - 1) * h) * sizeof(float), err) ||
-          !vulkan_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(),
+          !gpu_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(),
                               static_cast<size_t>(h) * sizeof(float), 0u, err)) {
         return false;
       }
@@ -2584,7 +2622,7 @@ class Gemma4Engine {
     }
 
     if (loop_passes > 1 && m_up != 1) {
-      if (in_batch) (void)vulkan_rt_->end_and_submit(err);
+      if (in_batch) (void)gpu_rt_->end_and_submit(err);
       err = "Gemma4Engine: multi-pass upper_loop requires m_up == 1";
       return false;
     }
@@ -2605,25 +2643,25 @@ class Gemma4Engine {
         }
       }
       if (in_batch) {
-        if (!vulkan_rt_->end_and_submit(err)) return false;
+        if (!gpu_rt_->end_and_submit(err)) return false;
         in_batch = false;
         batch_ops = 0u;
       }
       std::vector<float> hb(static_cast<size_t>(h));
       std::vector<float> hp(static_cast<size_t>(h));
       std::vector<float> hi(static_cast<size_t>(h));
-      if (!vulkan_rt_->download(hb.data(), sl.sc.h.vk_buf,
+      if (!gpu_rt_->download(hb.data(), sl.sc.h.vk_buf,
                                 static_cast<size_t>(h) * sizeof(float), 0u, err)) {
         return false;
       }
       for (int32_t pass = 0; pass < loop_passes; ++pass) {
         if (pass > 0) {
           if (in_batch) {
-            if (!vulkan_rt_->end_and_submit(err)) return false;
+            if (!gpu_rt_->end_and_submit(err)) return false;
             in_batch = false;
             batch_ops = 0u;
           }
-          if (!vulkan_rt_->download(hp.data(), sl.sc.h.vk_buf,
+          if (!gpu_rt_->download(hp.data(), sl.sc.h.vk_buf,
                                     static_cast<size_t>(h) * sizeof(float), 0u, err)) {
             return false;
           }
@@ -2651,7 +2689,7 @@ class Gemma4Engine {
                                            alpha * (hp[static_cast<size_t>(d)] * ratio);
             }
           }
-          if (!vulkan_rt_->upload(sl.sc.h.vk_buf, hi.data(),
+          if (!gpu_rt_->upload(sl.sc.h.vk_buf, hi.data(),
                                   static_cast<size_t>(h) * sizeof(float), 0u, err)) {
             return false;
           }
@@ -2675,18 +2713,18 @@ class Gemma4Engine {
       out.last_hidden.resize(static_cast<size_t>(h));
       if (m_up == 1) {
         if (!vk_ensure_batch(in_batch, batch_ops, 1u, err)) return false;
-        if (!vulkan_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &final_norm_.vk_buf,
+        if (!gpu_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &final_norm_.vk_buf,
                                           sl.sc.norm.vk_buf, 1u, static_cast<uint32_t>(h),
                                           RmsNormMode::ScaledBF16, arch_.rms_norm_eps, err)) {
           return false;
         }
-        if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
-        return vulkan_rt_->download(out.last_hidden.data(), sl.sc.norm.vk_buf,
+        if (in_batch && !gpu_rt_->end_and_submit(err)) return false;
+        return gpu_rt_->download(out.last_hidden.data(), sl.sc.norm.vk_buf,
                                     static_cast<size_t>(h) * sizeof(float), 0u, err);
       }
-      if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
+      if (in_batch && !gpu_rt_->end_and_submit(err)) return false;
       std::vector<float> tmp_last(static_cast<size_t>(h));
-      if (!vulkan_rt_->download(tmp_last.data(), sl.sc.h.vk_buf,
+      if (!gpu_rt_->download(tmp_last.data(), sl.sc.h.vk_buf,
                                 static_cast<size_t>(h) * sizeof(float),
                                 static_cast<uint64_t>((m_up - 1) * h) * sizeof(float), err)) {
         return false;
@@ -2696,7 +2734,7 @@ class Gemma4Engine {
       return true;
     }
 
-    if (in_batch && !vulkan_rt_->end_and_submit(err)) return false;
+    if (in_batch && !gpu_rt_->end_and_submit(err)) return false;
     return true;
   }
 #endif
@@ -2840,9 +2878,178 @@ class Gemma4Engine {
   std::unique_ptr<catalyst_metal::MetalModule> metal_mod_;
   std::vector<catalyst_metal::MetalUmaAlloc> metal_allocs_;
 #endif
+#if ANNUL_HAS_GEMMA4_GPU_RT
+  struct GpuRuntimeProxy {
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-  kps::keel::gemma4_vulkan::Gemma4VulkanRuntime* vulkan_rt_ = nullptr;
-  std::unique_ptr<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime> owned_vulkan_rt_;
+    kps::keel::gemma4_vulkan::Gemma4VulkanRuntime* vk = nullptr;
+    void set_vulkan(kps::keel::gemma4_vulkan::Gemma4VulkanRuntime* p) noexcept { vk = p; }
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    kps::keel::gemma4_cuda::Gemma4CudaRuntime* cu = nullptr;
+    void set_cuda(kps::keel::gemma4_cuda::Gemma4CudaRuntime* p) noexcept { cu = p; }
+#endif
+    void reset() noexcept {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      vk = nullptr;
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      cu = nullptr;
+#endif
+    }
+    explicit operator bool() const noexcept {
+      bool ok = false;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) ok = true;
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) ok = true;
+#endif
+      return ok;
+    }
+    GpuRuntimeProxy* operator->() noexcept { return this; }
+    const GpuRuntimeProxy* operator->() const noexcept { return this; }
+    const kps::keel::gemma4_vulkan::VulkanDeviceInfo& device_info() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->device_info();
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      return vk->device_info();
+#endif
+      static const kps::keel::gemma4_vulkan::VulkanDeviceInfo kEmpty{};
+      return kEmpty;
+    }
+    bool alloc_buffer(uint64_t b, bool hv, kps::keel::gemma4_vulkan::VulkanBuffer& o, std::string& e) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->alloc_buffer(b, hv, o, e);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->alloc_buffer(b, hv, o, e);
+#endif
+      e = "Gemma4Engine: no active GPU runtime"; return false;
+    }
+    void free_buffer(kps::keel::gemma4_vulkan::VulkanBuffer& b) const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) { cu->free_buffer(b); return; }
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) { vk->free_buffer(b); return; }
+#endif
+    }
+    bool upload(const kps::keel::gemma4_vulkan::VulkanBuffer& d, const void* s, uint64_t b, uint64_t off, std::string& e) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->upload(d, s, b, off, e);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->upload(d, s, b, off, e);
+#endif
+      e = "Gemma4Engine: no active GPU runtime"; return false;
+    }
+    bool download(void* d, const kps::keel::gemma4_vulkan::VulkanBuffer& s, uint64_t b, uint64_t off, std::string& e) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->download(d, s, b, off, e);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->download(d, s, b, off, e);
+#endif
+      e = "Gemma4Engine: no active GPU runtime"; return false;
+    }
+    bool begin_batch(std::string& e) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->begin_batch(e);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->begin_batch(e);
+#endif
+      return false;
+    }
+    bool end_and_submit(std::string& e) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->end_and_submit(e);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->end_and_submit(e);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_gemv_q8(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_gemv_q8(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_gemv_q8(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_gemm(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_gemm(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_gemm(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_rmsnorm(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_rmsnorm(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_rmsnorm(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_rope(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_rope(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_rope(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_attn(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_attn(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_attn(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_elementwise(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_elementwise(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_elementwise(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_kv_write_fp16(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_kv_write_fp16(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_kv_write_fp16(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+  };
+  [[nodiscard]] bool is_gpu_rt() const noexcept {
+    return active_backend_ == Gemma4BackendKind::Vulkan ||
+           active_backend_ == Gemma4BackendKind::Cuda;
+  }
+  mutable GpuRuntimeProxy gpu_rt_;
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  std::unique_ptr<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime> owned_gpu_rt_;
+#endif
   std::vector<kps::keel::gemma4_vulkan::VulkanBuffer> vk_allocs_;
   mutable std::mutex vulkan_exec_mu_;
   Buffer scratch_zero_;
