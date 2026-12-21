@@ -4683,10 +4683,107 @@ void run_batched_solospec_tail_fusion_test(
 
 }  // namespace
 
+#if !ANNUL_MUSE_HAS_GPU
+void run_host_kv_elastic_pool_test(const MuseGlimmerArchConfig& arch, const std::vector<uint8_t>& blob) {
+  auto chk = [](bool c, const char* m) { if (!c) { std::fprintf(stderr, "[host-kv-elastic] FAIL: %s\n", m); std::abort(); } };
+  MuseGlimmerEngine eng;
+  MuseInitOptions opts{};
+  opts.max_ctx = 1048576;
+  opts.max_batch = 1;
+  opts.max_slots = 32;
+  opts.elastic_kv = true;
+  opts.weight_mode = MuseWeightMode::Bf16;
+  opts.kv_pool_bytes = 30720;
+  std::string err;
+  chk(init_engine_with_retry(eng, opts, err), err.c_str());
+  chk(eng.load_from_memory(blob, arch, err), err.c_str());
+  chk(eng.kv_resident_bytes() == 0, "initial resident must be zero");
+  chk(eng.memory_stats().kv_reserved_bytes == 0, "initial memory_stats must be zero");
+  const std::vector<int32_t> one = {5};
+  int32_t next = -1;
+  chk(eng.prefill_slot(0, one, next, nullptr, err), err.c_str());
+  chk(eng.kv_resident_bytes() == 28672, "prefix growth must charge exact 2xFP32 K/V");
+  chk(eng.slot_snapshots()[0].kv_resident_bytes == 28672, "snapshot must include CPU bytes");
+  chk(eng.prefill_slot(0, one, next, nullptr, err), err.c_str());
+  chk(eng.kv_resident_bytes() == 29696, "growth 1->2 full rows must charge incrementally");
+  chk(eng.prefill_slot(0, one, next, nullptr, err), err.c_str());
+  chk(eng.kv_resident_bytes() == 29696 + 2u * static_cast<size_t>(arch.n_kv_heads) * static_cast<size_t>(arch.head_dim) * sizeof(float), "growth 2->3 full rows must charge incrementally");
+  eng.set_slot_in_use(0, true);
+  const size_t before = eng.kv_resident_bytes();
+  chk(!eng.prefill_slot(1, one, next, nullptr, err), "active slot must not be evicted to fit pool");
+  chk(eng.kv_resident_bytes() == before, "refusal must not partially charge");
+  chk(eng.slot_snapshots()[1].kv_resident_bytes == 0, "refused slot must stay unallocated");
+  eng.set_slot_in_use(0, false);
+  chk(eng.prefill_slot(1, one, next, nullptr, err), err.c_str());
+  chk(eng.slot_snapshots()[0].kv_resident_bytes == 0, "idle reclaim must release slot 0");
+  chk(eng.slot_snapshots()[1].kv_resident_bytes == 28672, "reclaimed slot must be charged");
+  {
+    MuseGlimmerEngine small;
+    MuseInitOptions sopts = opts;
+    sopts.kv_pool_bytes = 1000;
+    chk(init_engine_with_retry(small, sopts, err), err.c_str());
+    chk(small.load_from_memory(blob, arch, err), err.c_str());
+    chk(!small.prefill_slot(0, one, next, nullptr, err), "growth alone over pool must be rejected");
+    chk(small.kv_resident_bytes() == 0, "rejected growth must not allocate");
+    chk(small.slot_snapshots()[0].kv_resident_bytes == 0, "rejected slot must stay unallocated");
+  }
+  {
+    MuseGlimmerEngine auto_eng;
+    MuseInitOptions aopts = opts;
+    aopts.max_ctx = 64;
+    aopts.kv_pool_bytes = 0;
+    aopts.kv_pool_tokens = 0;
+    chk(init_engine_with_retry(auto_eng, aopts, err), err.c_str());
+    chk(auto_eng.load_from_memory(blob, arch, err), err.c_str());
+    chk(auto_eng.kv_resident_bytes() == 0, "auto initial resident must be zero");
+    for (int32_t i = 0; i < 32; ++i) {
+      chk(auto_eng.prefill_slot(i, one, next, nullptr, err), err.c_str());
+      auto_eng.set_slot_in_use(i, true);
+    }
+    chk(auto_eng.kv_resident_bytes() == 32u * 28672, "all NP one-row slots must fit auto budget");
+    chk(auto_eng.kv_pool_limit_bytes() == (1048576u + 3u * 9u * 32u) * 2u * static_cast<size_t>(arch.n_kv_heads) * static_cast<size_t>(arch.head_dim) * sizeof(float), "auto budget must be a fixed 1M full tokens plus ring per slot");
+    {
+      MuseGlimmerEngine tok_eng;
+      MuseInitOptions topts = aopts;
+      topts.kv_pool_tokens = 64;
+      chk(init_engine_with_retry(tok_eng, topts, err), err.c_str());
+      chk(tok_eng.load_from_memory(blob, arch, err), err.c_str());
+      chk(tok_eng.kv_pool_limit_bytes() == (64u + 3u * 9u * 32u) * 2u * static_cast<size_t>(arch.n_kv_heads) * static_cast<size_t>(arch.head_dim) * sizeof(float), "explicit pool_tokens must set the full budget");
+      for (int32_t i = 0; i < 32; ++i) {
+        chk(tok_eng.prefill_slot(i, one, next, nullptr, err), err.c_str());
+        tok_eng.set_slot_in_use(i, true);
+      }
+      std::vector<int32_t> grow(63, 5);
+      chk(!tok_eng.prefill_slot(0, grow, next, nullptr, err), "over-budget full growth must refuse while all slots active");
+      chk(tok_eng.kv_resident_bytes() == tok_eng.kv_pool_limit_bytes(), "growth must stop exactly at the explicit budget");
+    }
+  }
+  {
+    MuseGlimmerEngine gen_eng;
+    MuseInitOptions gopts = opts;
+    gopts.kv_pool_bytes = 0;
+    gopts.kv_pool_tokens = 0;
+    chk(init_engine_with_retry(gen_eng, gopts, err), err.c_str());
+    chk(gen_eng.load_from_memory(blob, arch, err), err.c_str());
+    for (int32_t i = 0; i < 3; ++i) chk(gen_eng.prefill_slot(0, one, next, nullptr, err), err.c_str());
+    chk(gen_eng.slot_snapshots()[0].pos == 3, "generous growth must reach 3 rows");
+    const size_t before = gen_eng.kv_resident_bytes();
+    chk(gen_eng.prefill_slot(0, one, next, nullptr, err), err.c_str());
+    chk(gen_eng.slot_snapshots()[0].pos == 4, "generous growth must preserve prefix to 4 rows");
+    chk(gen_eng.kv_resident_bytes() == before, "3->4 within geometric capacity must charge no extra capacity");
+  }
+  eng.reset_slot(1);
+  chk(eng.kv_resident_bytes() == 0, "reset must release backing");
+  std::printf("[host-kv-elastic] PASS\n");
+}
+#endif
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
   build_synthetic_muse(arch, blob);
+#if !ANNUL_MUSE_HAS_GPU
+  run_host_kv_elastic_pool_test(arch, blob);
+#endif
 
   const char* hsaco_env = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL

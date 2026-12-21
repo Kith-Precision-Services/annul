@@ -180,9 +180,10 @@ enum class MusePrefillShadowMode : uint8_t {
   Stream = 2,
 };
 
+inline constexpr int32_t kMuseMaxCtx = 1048576;
 struct MuseInitOptions {
   int32_t device_ordinal = 0;
-  int32_t max_ctx = 131072;
+  int32_t max_ctx = kMuseMaxCtx;
   int32_t max_batch = 512;
   int32_t max_logit_rows = 0;      // 0 = auto (max(32, max_slots)); set >32 for linear verify >32
   int32_t max_slots = 4;
@@ -475,8 +476,16 @@ class MuseGlimmerEngine {
     st.kv_pool_used_tokens = kv_pool_used_tokens();
 #else
     for (const auto& s : slots_) {
-      if (s.pos > 0) ++st.active_slots;
+      for (int32_t l = 0; l < arch_.n_layers; ++l) {
+        const size_t bytes = (static_cast<size_t>(l) < s.host_k.size() ? s.host_k[static_cast<size_t>(l)].capacity() * sizeof(float) : 0u) +
+            (static_cast<size_t>(l) < s.host_v.size() ? s.host_v[static_cast<size_t>(l)].capacity() * sizeof(float) : 0u);
+        if (arch_.is_sliding[static_cast<size_t>(l)]) st.kv_swa_resident_bytes += bytes;
+        else st.kv_full_resident_bytes += bytes;
+      }
+      if (s.pos > 0 || host_slot_kv_resident_bytes(s) > 0) ++st.active_slots;
     }
+    st.kv_reserved_bytes = st.kv_full_resident_bytes + st.kv_swa_resident_bytes;
+    st.kv_pool_used_bytes = st.kv_reserved_bytes;
 #endif
     return st;
   }
@@ -489,7 +498,7 @@ class MuseGlimmerEngine {
     for (const auto& s : slots_) tot += slot_total_kv_resident_bytes(s);
     return tot;
 #else
-    return 0;
+    return host_kv_resident_bytes();
 #endif
   }
   [[nodiscard]] double last_prefix_clone_ms() const noexcept {
@@ -1112,8 +1121,14 @@ class MuseGlimmerEngine {
       (void)gpu_zero(s.df_ctx_v_buf, zerr);
     }
 #else
-    for (auto& v : s.host_k) std::fill(v.begin(), v.end(), 0.0f);
-    for (auto& v : s.host_v) std::fill(v.begin(), v.end(), 0.0f);
+    if (opts_.elastic_kv) {
+      host_plan_caps_.clear();
+      for (auto& v : s.host_k) std::vector<float>().swap(v);
+      for (auto& v : s.host_v) std::vector<float>().swap(v);
+    } else {
+      for (auto& v : s.host_k) std::fill(v.begin(), v.end(), 0.0f);
+      for (auto& v : s.host_v) std::fill(v.begin(), v.end(), 0.0f);
+    }
     std::fill(s.host_ss_last_tap.begin(), s.host_ss_last_tap.end(), 0.0f);
 #endif
   }
@@ -1166,9 +1181,11 @@ class MuseGlimmerEngine {
       snap.idle_s = s.touched
           ? std::chrono::duration_cast<std::chrono::seconds>(now - s.last_used).count()
           : 0;
-#if ANNUL_MUSE_HAS_GPU
-      snap.kv_resident_bytes = slot_total_kv_resident_bytes(s);
-#endif
+      #if ANNUL_MUSE_HAS_GPU
+            snap.kv_resident_bytes = slot_total_kv_resident_bytes(s);
+      #else
+            snap.kv_resident_bytes = host_slot_kv_resident_bytes(s);
+      #endif
       out.push_back(snap);
     }
     return out;
@@ -12856,6 +12873,113 @@ class MuseGlimmerEngine {
     std::vector<float> host_ss_last_tap;     // [K * D] when tail_fusion SoloSpec loaded
     int32_t last_lv_tap_row_off = -1;
   };
+  // Host KV pool limit: explicit kv_pool_bytes, else kv_pool_tokens as the full
+  // budget (independent of slot count); only the SWA ring is per-slot. Neither
+  // set defaults to kMuseMaxCtx full tokens. Overflow saturates to max.
+  size_t host_kv_pool_limit_bytes() const noexcept {
+    if (opts_.kv_pool_bytes > 0u) return opts_.kv_pool_bytes;
+    const size_t kvdim = static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.head_dim);
+    if (kvdim == 0u) return 0u;
+    const size_t maxv = (std::numeric_limits<size_t>::max)();
+    const size_t full_budget = (opts_.kv_pool_tokens > 0) ? static_cast<size_t>(opts_.kv_pool_tokens) : static_cast<size_t>(kMuseMaxCtx);
+    if (full_budget > 0u && static_cast<size_t>(n_full_layers_) > maxv / full_budget) return maxv;
+    const size_t full_rows = static_cast<size_t>(n_full_layers_) * full_budget;
+    size_t swa_per_slot = static_cast<size_t>(host_swa_ring_cap_);
+    if (swa_per_slot > 0u && static_cast<size_t>(opts_.max_slots) > maxv / swa_per_slot) return maxv;
+    swa_per_slot *= static_cast<size_t>(opts_.max_slots);
+    if (static_cast<size_t>(n_swa_layers_) > 0u && swa_per_slot > maxv / static_cast<size_t>(n_swa_layers_)) return maxv;
+    const size_t swa_rows = static_cast<size_t>(n_swa_layers_) * swa_per_slot;
+    if (swa_rows > maxv - full_rows) return maxv;
+    const size_t rows = full_rows + swa_rows;
+    const size_t per_row = 2u * kvdim * sizeof(float);
+    if (rows > maxv / per_row) return maxv;
+    return rows * per_row;
+  }
+  size_t host_slot_kv_resident_bytes(const MuseSlotState& s) const noexcept {
+    size_t tot = 0;
+    for (const auto& v : s.host_k) tot += v.capacity() * sizeof(float);
+    for (const auto& v : s.host_v) tot += v.capacity() * sizeof(float);
+    return tot;
+  }
+  size_t host_kv_resident_bytes() const noexcept {
+    size_t tot = 0;
+    for (const auto& s : slots_) tot += host_slot_kv_resident_bytes(s);
+    return tot;
+  }
+  // Plan one layer's capacity in rows: geometric (next pow2) bounded by the layer max,
+  // or exact need when the whole-slot exact pass is chosen. Same plan is charged and grown.
+  int32_t host_plan_cap_rows(int32_t l, int32_t need, size_t cur_cap_elems, size_t kvdim, bool exact) const noexcept {
+    const int32_t max_rows = arch_.is_sliding[static_cast<size_t>(l)] ? host_swa_ring_cap_ : opts_.max_ctx;
+    if (need <= 0 || max_rows <= 0) return 0;
+    const size_t cur_rows = (kvdim > 0) ? (cur_cap_elems / kvdim) : 0u;
+    if (static_cast<size_t>(need) <= cur_rows) return static_cast<int32_t>(cur_rows);
+    if (exact) return need;
+    size_t geo = 1;
+    while (geo < static_cast<size_t>(need)) geo <<= 1;
+    size_t plan_rows = std::min<size_t>(geo, static_cast<size_t>(max_rows));
+    if (plan_rows < static_cast<size_t>(need)) plan_rows = static_cast<size_t>(need);
+    return static_cast<int32_t>(plan_rows);
+  }
+  bool preflight_host_kv(int32_t slot_id, const std::vector<int32_t>& needs, std::string& err) {
+    if (!opts_.elastic_kv) { host_plan_caps_.clear(); return true; }
+    const size_t limit = kv_pool_limit_bytes_;
+    if (limit == 0u) { host_plan_caps_.clear(); return true; }
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    const size_t kvdim = static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.head_dim);
+    if (kvdim == 0u) { err = "host KV geometry is zero"; return false; }
+    for (int32_t l = 0; l < arch_.n_layers; ++l) {
+      const int32_t max_rows = arch_.is_sliding[static_cast<size_t>(l)] ? host_swa_ring_cap_ : opts_.max_ctx;
+      if (static_cast<size_t>(l) < needs.size() && needs[static_cast<size_t>(l)] > max_rows) { err = "host KV need exceeds layer maximum"; return false; }
+    }
+    const size_t resident = host_kv_resident_bytes();
+    auto build_plan = [&](bool exact, std::vector<size_t>& out_plan, size_t& out_delta) {
+      out_plan.assign(static_cast<size_t>(arch_.n_layers), 0);
+      out_delta = 0;
+      for (int32_t l = 0; l < arch_.n_layers; ++l) {
+        if (static_cast<size_t>(l) >= needs.size() || needs[static_cast<size_t>(l)] <= 0) continue;
+        const size_t cur_k = s.host_k[static_cast<size_t>(l)].capacity();
+        const size_t cur_v = s.host_v[static_cast<size_t>(l)].capacity();
+        const size_t cur = std::max(cur_k, cur_v);
+        const int32_t pr = host_plan_cap_rows(l, needs[static_cast<size_t>(l)], cur, kvdim, exact);
+        out_plan[static_cast<size_t>(l)] = static_cast<size_t>(pr) * kvdim;
+        if (out_plan[static_cast<size_t>(l)] > cur_k) out_delta += (out_plan[static_cast<size_t>(l)] - cur_k) * sizeof(float);
+        if (out_plan[static_cast<size_t>(l)] > cur_v) out_delta += (out_plan[static_cast<size_t>(l)] - cur_v) * sizeof(float);
+      }
+    };
+    std::vector<size_t> plan;
+    size_t delta = 0;
+    build_plan(false, plan, delta);
+    if (resident <= limit && delta <= limit - resident) { host_plan_caps_ = plan; return true; }
+    // Geometric delta exceeds unused bytes: recalc exact for the whole slot before eviction or refusal.
+    std::vector<size_t> exact_plan;
+    size_t exact_delta = 0;
+    build_plan(true, exact_plan, exact_delta);
+    if (resident <= limit && exact_delta <= limit - resident) { host_plan_caps_ = exact_plan; return true; }
+    if (exact_delta > limit) { host_plan_caps_.clear(); err = "host KV growth alone exceeds pool"; return false; }
+    if (host_slot_kv_resident_bytes(s) > limit || exact_delta > limit - host_slot_kv_resident_bytes(s)) { host_plan_caps_.clear(); err = "host KV slot footprint exceeds pool"; return false; }
+    while (host_kv_resident_bytes() > limit - exact_delta && evict_lru_slot(slot_id)) {}
+    if (host_kv_resident_bytes() <= limit && exact_delta <= limit - host_kv_resident_bytes()) { host_plan_caps_ = exact_plan; return true; }
+    host_plan_caps_.clear();
+    err = "host KV pool limit exceeded";
+    return false;
+  }
+  bool ensure_host_kv_pair(MuseSlotState& s, int32_t l, int32_t needed_rows, std::string& err) {
+    if (needed_rows <= 0) return true;
+    const size_t kvdim = static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(arch_.head_dim);
+    if (kvdim == 0u || static_cast<size_t>(needed_rows) > (std::numeric_limits<size_t>::max)() / kvdim) { err = "host KV row overflow"; return false; }
+    size_t plan = static_cast<size_t>(needed_rows) * kvdim;
+    if (static_cast<size_t>(l) < host_plan_caps_.size() && host_plan_caps_[static_cast<size_t>(l)] > 0u)
+      plan = host_plan_caps_[static_cast<size_t>(l)];
+    auto grow = [&](std::vector<float>& buf) {
+      if (buf.capacity() >= plan && buf.size() >= static_cast<size_t>(needed_rows) * kvdim) return;
+      buf.reserve(plan);
+      buf.resize(plan, 0.0f);
+      if (buf.capacity() > plan) buf.shrink_to_fit();
+    };
+    grow(s.host_k[static_cast<size_t>(l)]);
+    grow(s.host_v[static_cast<size_t>(l)]);
+    return true;
+  }
 
   void alloc_runtime_state_host() {
     slots_.clear();
@@ -12866,16 +12990,20 @@ class MuseGlimmerEngine {
                              ? std::max<int32_t>(swa_min_cap, swa_target)
                              : 0;
     const size_t kvdim = static_cast<size_t>(arch_.n_kv_heads) * arch_.head_dim;
+    kv_pool_limit_bytes_ = host_kv_pool_limit_bytes();
     for (auto& s : slots_) {
       s.host_k.resize(static_cast<size_t>(arch_.n_layers));
       s.host_v.resize(static_cast<size_t>(arch_.n_layers));
-      for (int32_t l = 0; l < arch_.n_layers; ++l) {
-        const size_t cap = arch_.is_sliding[static_cast<size_t>(l)]
-                               ? static_cast<size_t>(host_swa_ring_cap_)
-                               : static_cast<size_t>(opts_.max_ctx);
-        s.host_k[static_cast<size_t>(l)].assign(cap * kvdim, 0.0f);
-        s.host_v[static_cast<size_t>(l)].assign(cap * kvdim, 0.0f);
+      if (!opts_.elastic_kv) {
+        for (int32_t l = 0; l < arch_.n_layers; ++l) {
+          const size_t cap = arch_.is_sliding[static_cast<size_t>(l)]
+                                 ? static_cast<size_t>(host_swa_ring_cap_)
+                                 : static_cast<size_t>(opts_.max_ctx);
+          s.host_k[static_cast<size_t>(l)].assign(cap * kvdim, 0.0f);
+          s.host_v[static_cast<size_t>(l)].assign(cap * kvdim, 0.0f);
+        }
       }
+      // Elastic: leave empty; ensure_host_kv_pair grows on actual writes.
     }
   }
 
@@ -12938,6 +13066,12 @@ class MuseGlimmerEngine {
     std::vector<float> aout(static_cast<size_t>(M) * nh * hd), delta(static_cast<size_t>(M) * D);
     std::vector<float> mg(static_cast<size_t>(M) * H), mu(static_cast<size_t>(M) * H);
 
+    {
+      std::vector<int32_t> needs(static_cast<size_t>(arch_.n_layers), 0);
+      for (int32_t l = 0; l < arch_.n_layers; ++l)
+        needs[static_cast<size_t>(l)] = arch_.is_sliding[static_cast<size_t>(l)] ? host_swa_ring_cap_ : (pos0 + M);
+      if (!preflight_host_kv(slot_id, needs, err)) return false;
+    }
     for (int32_t l = 0; l < arch_.n_layers; ++l) {
       const auto& L = host_weights_.layers[static_cast<size_t>(l)];
       const bool swa = arch_.is_sliding[static_cast<size_t>(l)];
@@ -12961,6 +13095,7 @@ class MuseGlimmerEngine {
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::V, xn.data(), V.data(), M, D, nkv * hd);
       }
 
+      if (!ensure_host_kv_pair(s, l, swa ? host_swa_ring_cap_ : (pos0 + M), err)) return false;
       auto& kc = s.host_k[static_cast<size_t>(l)];
       auto& vc = s.host_v[static_cast<size_t>(l)];
       const int32_t half_hd = hd / 2;
@@ -13184,6 +13319,12 @@ class MuseGlimmerEngine {
     std::vector<float> aout(static_cast<size_t>(M) * nh * hd), delta(static_cast<size_t>(M) * D);
     std::vector<float> mg(static_cast<size_t>(M) * H), mu(static_cast<size_t>(M) * H);
 
+    std::vector<int32_t> host_needs(static_cast<size_t>(arch_.n_layers), 0);
+    for (int32_t l : active_layers) {
+      if (arch_.is_sliding[static_cast<size_t>(l)]) host_needs[static_cast<size_t>(l)] = host_swa_ring_cap_;
+      else for (int32_t m = 0; m < M; ++m) host_needs[static_cast<size_t>(l)] = std::max(host_needs[static_cast<size_t>(l)], kv_write_pos[static_cast<size_t>(m)] + 1);
+    }
+    if (!preflight_host_kv(slot_id, host_needs, err)) return false;
     for (int32_t l : active_layers) {
       const auto& L = host_weights_.layers[static_cast<size_t>(l)];
       const bool swa = arch_.is_sliding[static_cast<size_t>(l)];
@@ -13230,6 +13371,7 @@ class MuseGlimmerEngine {
         }
       }
 
+      if (!ensure_host_kv_pair(s, l, host_needs[static_cast<size_t>(l)], err)) return false;
       auto& kc = s.host_k[static_cast<size_t>(l)];
       auto& vc = s.host_v[static_cast<size_t>(l)];
       for (int32_t m = 0; m < M; ++m) {
@@ -13763,6 +13905,7 @@ class MuseGlimmerEngine {
   std::deque<MuseSlotState> slots_;
   std::vector<float> host_ss_tap_scratch_;
   int32_t host_swa_ring_cap_ = 0;
+  std::vector<size_t> host_plan_caps_;
 #endif
 
   void touch_slot_state(

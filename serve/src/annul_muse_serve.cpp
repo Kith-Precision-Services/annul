@@ -88,7 +88,7 @@ struct CliOptions {
   std::string host{"127.0.0.1"};
   uint16_t port{8146};
   std::string alias{"muse-glimmer-1.5"};
-  int32_t ctx{131072};
+  int32_t ctx{kps::keel::kMuseMaxCtx};
   int32_t max_batch{512};
   bool max_batch_set{false};
   int32_t slots{4};
@@ -187,7 +187,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
-      << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
+      << "  --ctx <N>              Max context length per slot (default: " << kps::keel::kMuseMaxCtx << ")\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: 1800)\n"
@@ -450,7 +450,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
     } else if (arg == "--ctx") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 64 || n > 1048576) { err = "invalid --ctx"; return false; }
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 64 || n > kps::keel::kMuseMaxCtx) { err = "invalid --ctx"; return false; }
       opts.ctx = static_cast<int32_t>(n);
     } else if (arg == "--max-batch") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 4096) { err = "invalid --max-batch"; return false; }
@@ -6101,6 +6101,36 @@ bool test_muse_tree_wave() {
     const bool valid = parse_cli(argc, const_cast<char**>(resume), opts, err);
     if (valid != (argc == 2 || argc == 5) ||
         (valid && (opts.dflash_resume_sampled != (argc == 5) || opts.dflash_live_tail))) return false;
+  }
+  // Per-caller ctx default is the shared 1M ceiling, independent of slots and pool.
+  if (CliOptions{}.ctx != kps::keel::kMuseMaxCtx ||
+      kps::keel::MuseInitOptions{}.max_ctx != kps::keel::kMuseMaxCtx) return false;
+  {
+    const char* argv[] = {"annul_muse_serve", "--model", "stub", "--slots", "32", "--kv-pool-tokens", "1048576"};
+    CliOptions opts{};
+    std::string err;
+    if (!parse_cli(static_cast<int>(std::size(argv)), const_cast<char**>(argv), opts, err) || opts.ctx != kps::keel::kMuseMaxCtx ||
+        opts.slots != 32 || !opts.elastic_kv || !opts.kv_pool_tokens_set || opts.kv_pool_tokens != 1048576) return false;
+  }
+  {
+    const char* argv[] = {"annul_muse_serve", "--model", "stub", "--kv-pool-tokens", "4096"};
+    CliOptions opts{};
+    std::string err;
+    if (!parse_cli(static_cast<int>(std::size(argv)), const_cast<char**>(argv), opts, err) || opts.ctx != kps::keel::kMuseMaxCtx ||
+        opts.kv_pool_tokens != 4096) return false;
+  }
+  for (const auto& tc : {std::pair<const char*, int32_t>{"4096", 4096},
+                         {"1048576", kps::keel::kMuseMaxCtx}}) {
+    const char* argv[] = {"annul_muse_serve", "--model", "stub", "--ctx", tc.first};
+    CliOptions opts{};
+    std::string err;
+    if (!parse_cli(static_cast<int>(std::size(argv)), const_cast<char**>(argv), opts, err) || opts.ctx != tc.second) return false;
+  }
+  for (const char* bad : {"63", "1048577", "abc"}) {
+    const char* argv[] = {"annul_muse_serve", "--model", "stub", "--ctx", bad};
+    CliOptions opts{};
+    std::string err;
+    if (parse_cli(static_cast<int>(std::size(argv)), const_cast<char**>(argv), opts, err)) return false;
   }
   ParsedChatRequest seeded{};
   seeded.sampling.seeded = true;
