@@ -116,6 +116,7 @@ struct CliOptions {
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
   int32_t prefill_sparse_pages{0};
+  bool dflash_live_tail{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
@@ -182,6 +183,7 @@ void print_usage(const char* argv0) {
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
+      << "  --dflash-live-tail     Keep only reachable assistant prefill chunks and sync batched fallback (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -433,6 +435,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--dflash-live-tail") {
+      opts.dflash_live_tail = true;
     } else if (arg == "--prefill-sparse-pages") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) { err = "invalid --prefill-sparse-pages (expected 0..140)"; return false; }
       opts.prefill_sparse_pages = static_cast<int32_t>(n);
@@ -3589,6 +3593,7 @@ class MuseScheduler {
         << ",\"min_slot_tps\":" << floor_buf
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
         << ",\"mlp_sparse_keep\":" << engine_.mlp_sparse_keep()
         << ",\"mlp_sparse_active\":" << (engine_.has_mlp_sparse() ? "true" : "false")
@@ -3626,6 +3631,7 @@ class MuseScheduler {
          << "\",\"backend\":\"" << engine_.backend_name()
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -6115,7 +6121,35 @@ bool test_muse_tree_wave() {
   return !tree_sampling_compatible(other, second.req.sampling);
 }
 
+bool test_dflash_live_tail() {
+  using kps::keel::muse_dflash_discard_rows;
+  if (muse_dflash_discard_rows(32768, 2048, 4096, true) != 28672 ||
+      muse_dflash_discard_rows(32768, 512, 2560, true) != 30208 ||
+      muse_dflash_discard_rows(32768, 512, 2560, false) != 0 ||
+      muse_dflash_discard_rows(32768, 0, 4096, true) != 0 ||
+      muse_dflash_discard_rows(32768, 512, 0, true) != 0) return false;
+  for (int ring : {17, 2560, 4096}) {
+    for (int batch : {1, 16, 512, 2048}) {
+      for (int n : {1, ring - 1, ring, ring + batch - 1, ring + batch, 32771}) {
+        const int skip = muse_dflash_discard_rows(n, batch, ring, true);
+        if (skip < 0 || skip % batch || (skip && n - skip < ring)) return false;
+        std::vector<int> reference(ring, -1), retained(ring, -1);
+        constexpr int start = 7919;
+        for (int i = 0; i < n; ++i) {
+          reference[(start + i) % ring] = start + i;
+          if (i >= skip) retained[(start + i) % ring] = start + i;
+        }
+        if (reference != retained) return false;
+      }
+    }
+  }
+  return true;
+}
 int run_self_test() {
+  if (!test_dflash_live_tail()) {
+    std::cerr << "[annul_muse] self-test failed: DFlash prefill ring coverage\n";
+    return 1;
+  }
   if (!test_muse_tree_wave()) {
     std::cerr << "[annul_muse] self-test failed: request RNG or mixed tree cohort\n";
     return 1;
@@ -7409,6 +7443,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
+  init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
