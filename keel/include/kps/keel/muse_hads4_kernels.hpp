@@ -1555,24 +1555,23 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
     do_half_m64_cuda(0, acc0);
     do_half_m64_cuda(1, acc1);
 #else
-    auto do_half_m64_amd = [&](int32_t i, f32_vec8_t& a_j0, f32_vec8_t& a_j1) __attribute__((always_inline)) {
-      i32_vec8_t z0 = {0, 0, 0, 0, 0, 0, 0, 0};
-      i32_vec8_t z1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    // One wave owns a 2x2 array of 16x16 outputs. Consume both M regions
+    // while the same two unpacked weight fragments are in VGPRs.
+    i32_vec8_t z00{}, z01{}, z10{}, z11{};
 #pragma unroll 1
-      for (int32_t sb = 0; sb < 4; ++sb) {
-        const int32_t c_lo = (sb * 2 + 0) ^ sw_l;
-        const int32_t c_hi = (sb * 2 + 1) ^ sw_l;
-        const i32_vec4_t a0 = to_i32x4(sA[wm + i * 16 + l16][c_lo]);
-        const i32_vec4_t b00 = to_i32x4(sB[wn + l16][c_lo]);
-        const i32_vec4_t b01 = to_i32x4(sB[wn + 16 + l16][c_lo]);
-        z0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b00, z0);
-        z1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b01, z1);
-        const i32_vec4_t a1 = to_i32x4(sA[wm + i * 16 + l16][c_hi]);
-        const i32_vec4_t b10 = to_i32x4(sB[wn + l16][c_hi]);
-        const i32_vec4_t b11 = to_i32x4(sB[wn + 16 + l16][c_hi]);
-        z0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b10, z0);
-        z1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b11, z1);
-      }
+    for (int32_t k16 = 0; k16 < 8; ++k16) {
+      const int32_t col = k16 ^ sw_l;
+      const i32_vec4_t x0 = to_i32x4(sA[wm + l16][col]);
+      const i32_vec4_t x1 = to_i32x4(sA[wm + 16 + l16][col]);
+      const i32_vec4_t w0 = to_i32x4(sB[wn + l16][col]);
+      const i32_vec4_t w1 = to_i32x4(sB[wn + 16 + l16][col]);
+      z00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(x0, w0, z00);
+      z01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(x0, w1, z01);
+      z10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(x1, w0, z10);
+      z11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(x1, w1, z11);
+    }
+    auto add_group = [&](int32_t i, const i32_vec8_t& z0, const i32_vec8_t& z1,
+                         f32_vec8_t& a_j0, f32_vec8_t& a_j1) __attribute__((always_inline)) {
       const float bd0 = sBd[wn + l16];
       const float bd1 = sBd[wn + 16 + l16];
 #pragma unroll
@@ -1584,8 +1583,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_muse_had128s4_wmma64_int8
         a_j1[k] = fmaf(ad * bd1, static_cast<float>(z1[k]) + ag, a_j1[k]);
       }
     };
-    do_half_m64_amd(0, acc00, acc01);
-    do_half_m64_amd(1, acc10, acc11);
+    add_group(0, z00, z01, acc00, acc01);
+    add_group(1, z10, z11, acc10, acc11);
 #endif
     __syncthreads();
   }
