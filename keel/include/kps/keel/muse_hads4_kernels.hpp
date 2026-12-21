@@ -1209,6 +1209,19 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
 
     const float hs0 = sBd[cur][n_base + l16];
     i32_vec8_t zhi = {0, 0, 0, 0, 0, 0, 0, 0};
+    i32_vec8_t zlo = {0, 0, 0, 0, 0, 0, 0, 0};
+    // M32 can reuse the same packed weight fragment for both activation
+    // nibbles. M16 keeps the split loops to preserve its register budget.
+    auto accumulate_low = [&](int32_t u, uint4 ub) __attribute__((always_inline)) {
+      const uint2 al0 = sA_lo[cur][m_base + l16][u * 2 + 0];
+      const uint2 al1 = sA_lo[cur][m_base + l16][u * 2 + 1];
+      zlo = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
+          i32_vec2_t{static_cast<int32_t>(al0.x), static_cast<int32_t>(al0.y)},
+          i32_vec2_t{static_cast<int32_t>(ub.x), static_cast<int32_t>(ub.y)}, zlo);
+      zlo = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
+          i32_vec2_t{static_cast<int32_t>(al1.x), static_cast<int32_t>(al1.y)},
+          i32_vec2_t{static_cast<int32_t>(ub.z), static_cast<int32_t>(ub.w)}, zlo);
+    };
 #pragma unroll 1
     for (int32_t u = 0; u < 4; ++u) {
       const uint4 ub = sB[cur][n_base + l16][u];
@@ -1220,24 +1233,18 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
       zhi = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(
           i32_vec2_t{static_cast<int32_t>(ah1.x), static_cast<int32_t>(ah1.y)},
           i32_vec2_t{static_cast<int32_t>(ub.z), static_cast<int32_t>(ub.w)}, zhi);
+      if constexpr (M_TILE == 32) accumulate_low(u, ub);
     }
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
       const int32_t mr = m_base + kps::keel::gpu_compat::wmma_row_off(lhi, k);
       acc0[k] = fmaf(hs0 * sAd[cur][mr], static_cast<float>(zhi[k] << 4) + sAg[cur][mr], acc0[k]);
     }
-    i32_vec8_t zlo = {0, 0, 0, 0, 0, 0, 0, 0};
+    if constexpr (M_TILE == 16) {
 #pragma unroll 1
-    for (int32_t u = 0; u < 4; ++u) {
-      const uint4 ub = sB[cur][n_base + l16][u];
-      const uint2 al0 = sA_lo[cur][m_base + l16][u * 2 + 0];
-      const uint2 al1 = sA_lo[cur][m_base + l16][u * 2 + 1];
-      zlo = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
-          i32_vec2_t{static_cast<int32_t>(al0.x), static_cast<int32_t>(al0.y)},
-          i32_vec2_t{static_cast<int32_t>(ub.x), static_cast<int32_t>(ub.y)}, zlo);
-      zlo = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
-          i32_vec2_t{static_cast<int32_t>(al1.x), static_cast<int32_t>(al1.y)},
-          i32_vec2_t{static_cast<int32_t>(ub.z), static_cast<int32_t>(ub.w)}, zlo);
+      for (int32_t u = 0; u < 4; ++u) {
+        accumulate_low(u, sB[cur][n_base + l16][u]);
+      }
     }
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
