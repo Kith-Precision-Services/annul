@@ -1148,7 +1148,27 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
     if (g >= n_grp) g -= n_grp;
     return g;
   };
-  auto fetch_w = [&](int32_t g) __attribute__((always_inline)) {
+  // Single-stage M32 has no spare LDS tile. Carry the next activation and
+  // row scales in registers alongside the weight fetch while WMMA consumes
+  // the current group. The two-stage M16 path keeps its own schedule.
+  uint4 pf_x{};
+  float pf_d = 0.f, pf_sum = 0.f;
+  auto fetch_x = [&](int32_t g) __attribute__((always_inline)) -> uint4 {
+    return ar < M
+        ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(ar) * K + (g << 7) + (ac << 4))
+        : make_uint4(0u, 0u, 0u, 0u);
+  };
+  auto row_scale = [&](const float* vals, int32_t g) __attribute__((always_inline)) {
+    return tid < M ? vals[static_cast<size_t>(tid) * n_grp + g] : 0.f;
+  };
+  auto fetch_group = [&](int32_t g) __attribute__((always_inline)) {
+    if constexpr (M_TILE == 32 && STAGES == 1) {
+      pf_x = fetch_x(g);
+      if (tid < M_TILE) {
+        pf_d = row_scale(x_qd, g);
+        pf_sum = row_scale(x_gsum, g);
+      }
+    }
 #pragma unroll
     for (int32_t p = 0; p < W_PASSES; ++p) {
       if (wp[p]) {
@@ -1167,9 +1187,7 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
     }
   };
   auto stage_write = [&](int32_t st, int32_t g) __attribute__((always_inline)) {
-    const uint4 xv = (ar < M)
-        ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(ar) * K + (g << 7) + (ac << 4))
-        : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 xv = (M_TILE == 32 && STAGES == 1) ? pf_x : fetch_x(g);
     uint2 xhi, xlo;
     muse_split_i8x16_to_hilo_u2(xv, xhi, xlo);
     sA_hi[st][ar][ac] = xhi;
@@ -1177,8 +1195,8 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
 #pragma unroll
     for (int32_t p = 0; p < W_PASSES; ++p) sB[st][p * W_ROWS + wr0][wb] = pf_q[p];
     if (tid < M_TILE) {
-      sAd[st][tid] = (tid < M) ? x_qd[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
-      sAg[st][tid] = (tid < M) ? x_gsum[static_cast<size_t>(tid) * n_grp + g] : 0.0f;
+      sAd[st][tid] = (M_TILE == 32 && STAGES == 1) ? pf_d : row_scale(x_qd, g);
+      sAg[st][tid] = (M_TILE == 32 && STAGES == 1) ? pf_sum : row_scale(x_gsum, g);
     }
     if (wb == 0) {
 #pragma unroll
@@ -1188,11 +1206,11 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
     }
   };
 
-  fetch_w(g_at(0));
+  fetch_group(g_at(0));
   if constexpr (STAGES == 2) {
     stage_write(0, g_at(0));
     __syncthreads();
-    if (n_grp > 1) fetch_w(g_at(1));
+    if (n_grp > 1) fetch_group(g_at(1));
   }
 #pragma unroll 1
   for (int32_t gs = 0; gs < n_grp; ++gs) {
@@ -1201,10 +1219,10 @@ __device__ __forceinline__ void muse_had128s4_amd_iu4_slice_body(
     if constexpr (STAGES == 1) {
       stage_write(0, g_at(gs));
       __syncthreads();
-      if (gs + 1 < n_grp) fetch_w(g_at(gs + 1));
+      if (gs + 1 < n_grp) fetch_group(g_at(gs + 1));
     } else if (gs + 1 < n_grp) {
       stage_write(nxt, g_at(gs + 1));
-      if (gs + 2 < n_grp) fetch_w(g_at(gs + 2));
+      if (gs + 2 < n_grp) fetch_group(g_at(gs + 2));
     }
 
     const float hs0 = sBd[cur][n_base + l16];
