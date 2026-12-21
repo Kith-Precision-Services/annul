@@ -4576,6 +4576,105 @@ void run_batched_solospec_tail_fusion_test(
   const float lv_tol = is_tq4 ? 1.5e-1f : ((wm == MuseWeightMode::Bf16) ? 2.0e-2f : 2.5e-2f);
   assert(b2_md < tol && b2_swap_md < tol && b4_md < tol);
   assert(b2_lv_md < lv_tol && b4_lv_md < lv_tol);
+  if (is_tq4 && wm == MuseWeightMode::Mxfp4) {
+    MuseInitOptions opts_t = make_opts(true);
+    opts_t.lm_head_shortlist_min_vocab = 64;
+    opts_t.lm_head_shortlist_k = 64;
+    opts_t.lm_head_shortlist_k1 = 128;
+    MuseGlimmerEngine eng_t;
+    std::string terr;
+    assert(init_engine_with_retry(eng_t, opts_t, terr));
+    assert(eng_t.load_from_memory(blob, arch, terr));
+    assert(eng_t.load_solospec_adapter(gguf_path, terr));
+    assert(eng_t.has_solospec_gpu_tree());
+
+    // Reference sequential greedy M=1 decode on slots 0 and 1 (12 tokens each).
+    std::vector<int32_t> ref_seq[2];
+    int32_t first_t[2] = {-1, -1};
+    for (int s = 0; s < 2; ++s) {
+      assert(eng_t.prefill_slot(s, prompts[s], first_t[s], nullptr, terr));
+      ref_seq[s].push_back(first_t[s]);
+      int32_t cur = first_t[s];
+      for (int k = 0; k < 12; ++k) {
+        const int32_t one[1] = {cur};
+        assert(eng_t.prefill_slot(s, one, cur, nullptr, terr));
+        ref_seq[s].push_back(cur);
+      }
+    }
+
+    // C=1 (V=16) greedy Coupled-Tree SoloSpec on slots 0 and 1 independently.
+    std::vector<int32_t> c1_seq[2];
+    muse_tree::MuseTreeVerifySampling sv_g{};
+    sv_g.eos_token_id = arch.eos_token_id;
+    sv_g.eot_token_id = arch.eot_token_id;
+    sv_g.greedy = true;
+    sv_g.coupled_gumbel = true;
+    sv_g.max_accept = 16;
+    size_t m1_match[2] = {0, 0};
+    for (int s = 0; s < 2; ++s) {
+      eng_t.reset_all_slots();
+      int32_t a = -1;
+      assert(eng_t.prefill_slot(s, prompts[s], a, nullptr, terr));
+      assert(a == first_t[s]);
+      c1_seq[s] = {a};
+      while (c1_seq[s].size() < ref_seq[s].size()) {
+        MuseGlimmerEngine::DFlash2TreeBatchReq req{};
+        req.slot_id = s; req.anchor_tok = a; req.max_nodes = 16; req.max_accept = 16; req.gumbel_seed = 42u + s;
+        std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+        assert(eng_t.solospec_tree_decode_batch(std::span<const MuseGlimmerEngine::DFlash2TreeBatchReq>(&req, 1), sv_g, outs, terr));
+        assert(!outs[0].committed_tokens.empty());
+        for (int32_t t : outs[0].committed_tokens) c1_seq[s].push_back(t);
+        a = outs[0].next_anchor;
+      }
+      while (m1_match[s] < ref_seq[s].size() && c1_seq[s][m1_match[s]] == ref_seq[s][m1_match[s]]) ++m1_match[s];
+      assert(m1_match[s] >= 8u);
+    }
+
+    // C=2 (V=16) batched greedy parity across slots 0 and 1 simultaneously vs C=1 & M=1.
+    eng_t.reset_all_slots();
+    std::vector<int32_t> c2_seq[2];
+    int32_t anc[2] = {-1, -1};
+    for (int s = 0; s < 2; ++s) {
+      assert(eng_t.prefill_slot(s, prompts[s], anc[s], nullptr, terr));
+      c2_seq[s].push_back(anc[s]);
+    }
+    while (c2_seq[0].size() < ref_seq[0].size() && c2_seq[1].size() < ref_seq[1].size()) {
+      std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> reqs(2);
+      for (int s = 0; s < 2; ++s) {
+        reqs[s].slot_id = s; reqs[s].anchor_tok = anc[s]; reqs[s].max_nodes = 16; reqs[s].max_accept = 16; reqs[s].gumbel_seed = 42u + s;
+      }
+      std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+      assert(eng_t.solospec_tree_decode_batch(reqs, sv_g, outs, terr));
+      for (int s = 0; s < 2; ++s) {
+        assert(!outs[s].committed_tokens.empty());
+        for (int32_t t : outs[s].committed_tokens) c2_seq[s].push_back(t);
+        anc[s] = outs[s].next_anchor;
+      }
+    }
+    size_t c2_vs_c1[2] = {0, 0};
+    for (int s = 0; s < 2; ++s) {
+      const size_t n = std::min(c2_seq[s].size(), c1_seq[s].size());
+      while (c2_vs_c1[s] < n && c2_seq[s][c2_vs_c1[s]] == c1_seq[s][c2_vs_c1[s]]) ++c2_vs_c1[s];
+      assert(c2_vs_c1[s] >= 8u);
+    }
+
+    // C=2 (V=16) stochastic Coupled Gumbel-Max (T=1.0, top_k=32, top_p=0.95).
+    muse_tree::MuseTreeVerifySampling sv_s = sv_g;
+    sv_s.greedy = false; sv_s.temperature = 1.0f; sv_s.top_k = 32; sv_s.top_p = 0.95f; sv_s.coupled_gumbel = true;
+    std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> sreqs(2);
+    for (int s = 0; s < 2; ++s) {
+      sreqs[s].slot_id = s; sreqs[s].anchor_tok = anc[s]; sreqs[s].max_nodes = 16; sreqs[s].max_accept = 16; sreqs[s].gumbel_seed = 777u + s;
+    }
+    std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> souts;
+    assert(eng_t.solospec_tree_decode_batch(sreqs, sv_s, souts, terr));
+    for (int s = 0; s < 2; ++s) {
+      assert(!souts[s].committed_tokens.empty());
+      for (int32_t t : souts[s].committed_tokens) assert(t >= 0 && t < arch.vocab_size);
+    }
+    std::printf("[SoloSpec-GpuTree64 %s] PASS: C=1 vs M=1 (%zu/%zu, %zu/%zu), C=2 vs C=1 (%zu/%zu, %zu/%zu) + T=1.0 Coupled Gumbel-Max!\n",
+                label, m1_match[0], ref_seq[0].size(), m1_match[1], ref_seq[1].size(),
+                c2_vs_c1[0], ref_seq[0].size(), c2_vs_c1[1], ref_seq[1].size());
+  }
 #else
   assert(b2_md <= 1e-6f && b2_swap_md <= 1e-6f && b4_md <= 1e-6f);
   assert(b2_lv_md <= 1e-6f && b4_lv_md <= 1e-6f);

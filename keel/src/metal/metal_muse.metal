@@ -9656,7 +9656,7 @@ kernel void k_muse_gqa16_tree_shared_tq4(
                             ? min(base_p, max(0, q_lpos + 1 - a.swa_window)) : 0;
   const ulong mask64 = (active_wave && a.dev_ancestry_mask != nullptr) ? a.dev_ancestry_mask[m_row] : ~0ul;
 
-  half4 qv[16];
+  float4 qv[16];
   float4 ov[16];
   float run_max[16];
   float run_sum[16];
@@ -9666,7 +9666,7 @@ kernel void k_muse_gqa16_tree_shared_tq4(
                     ? float4(q_row[h * 128 + d4 + 0], q_row[h * 128 + d4 + 1],
                              q_row[h * 128 + d4 + 2], q_row[h * 128 + d4 + 3]) * scale
                     : float4(0.0f);
-    qv[h] = half4(qf);
+    qv[h] = qf;
     ov[h] = float4(0.0f);
     run_max[h] = -1e30f;
     run_sum[h] = 0.0f;
@@ -9721,7 +9721,7 @@ kernel void k_muse_gqa16_tree_shared_tq4(
         const float4 vv = float4(float(sV[ti_r][d4 + 0]), float(sV[ti_r][d4 + 1]),
                                  float(sV[ti_r][d4 + 2]), float(sV[ti_r][d4 + 3]));
         for (int h = 0; h < G; ++h) {
-          const float score = simd_sum(dot(float4(qv[h]), kv));
+          const float score = simd_sum(dot(qv[h], kv));
           const float new_max = max(run_max[h], score);
           const float alpha = (run_sum[h] > 0.0f) ? exp(run_max[h] - new_max) : 0.0f;
           const float p = exp(score - new_max);
