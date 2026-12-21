@@ -117,6 +117,7 @@ struct CliOptions {
   double prefill_iu4_clip{0.90};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
+  bool dflash_resume_sampled{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
@@ -184,7 +185,8 @@ void print_usage(const char* argv0) {
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
-      << "  --dflash-live-tail     Keep only reachable assistant prefill chunks and sync sampled fallback (opt-in)\n"
+      << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
+      << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -439,6 +441,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.prefill_iu4_clip = f;
     } else if (arg == "--dflash-live-tail") {
       opts.dflash_live_tail = true;
+    } else if (arg == "--dflash-resume-sampled") {
+      opts.dflash_resume_sampled = true;
     } else if (arg == "--prefill-sparse-pages") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) { err = "invalid --prefill-sparse-pages (expected 0..140)"; return false; }
       opts.prefill_sparse_pages = static_cast<int32_t>(n);
@@ -495,6 +499,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (!opts.assistant_dir.empty() && !opts.solospec_adapter_path.empty()) {
     err = "--assistant and --solospec-adapter cannot be used simultaneously";
+    return false;
+  }
+  if (opts.dflash_resume_sampled &&
+      (opts.assistant_dir.empty() || opts.mixed_tree || !opts.coupled_gumbel || opts.dflash_tree_nodes < 8)) {
+    err = "--dflash-resume-sampled requires --assistant, coupled trees with >=8 nodes and no mixed split";
     return false;
   }
   if (!opts.kv_pool_tokens_set) {
@@ -3608,6 +3617,7 @@ class MuseScheduler {
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
+        << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
         << ",\"mlp_sparse_keep\":" << engine_.mlp_sparse_keep()
         << ",\"mlp_sparse_active\":" << (engine_.has_mlp_sparse() ? "true" : "false")
@@ -3646,6 +3656,7 @@ class MuseScheduler {
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
+         << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -4708,7 +4719,7 @@ class MuseScheduler {
                 opts_.ctx - engine_.slot_pos(sid) >= layout.per_stream_nodes) {
               eligible[b] = &job.req.sampling;
             }
-            if (try_df_tree_batch && opts_.dflash_live_tail && !opts_.mixed_tree) {
+            if (try_df_tree_batch && opts_.dflash_resume_sampled) {
               fallback.observe(job, eligible[b] != nullptr);
             }
           }
@@ -6081,6 +6092,15 @@ bool test_muse_tree_wave() {
     std::string normal_err;
     if (!parse_cli(3, const_cast<char**>(normal_argv), normal_opts, normal_err) || !normal_opts.bench ||
         normal_opts.bench_prefill_only || normal_opts.serve) return false;
+  }
+  const char* resume[] = {"annul_muse_serve", "--self-test", "--dflash-resume-sampled",
+                          "--assistant", "model", "--mixed-tree"};
+  for (int argc : {2, 3, 5, 6}) {
+    CliOptions opts{};
+    std::string err;
+    const bool valid = parse_cli(argc, const_cast<char**>(resume), opts, err);
+    if (valid != (argc == 2 || argc == 5) ||
+        (valid && (opts.dflash_resume_sampled != (argc == 5) || opts.dflash_live_tail))) return false;
   }
   ParsedChatRequest seeded{};
   seeded.sampling.seeded = true;
@@ -7529,6 +7549,10 @@ int main(int argc, char** argv) {
   if (!opts.assistant_dir.empty()) {
     if (!engine.load_dflash2_dir(opts.assistant_dir, err)) {
       std::cerr << "[annul_muse] load_dflash2_dir failed: " << err << "\n";
+      return 1;
+    }
+    if (opts.dflash_resume_sampled && !engine.has_dflash2_gpu_tree()) {
+      std::cerr << "[annul_muse] --dflash-resume-sampled needs DFlash-2 GPU tree kernels\n";
       return 1;
     }
     std::cerr << "[annul_muse] DFlash-2 assistant loaded (layers=" << engine.dflash2_config().n_layers

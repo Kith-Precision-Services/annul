@@ -12687,8 +12687,7 @@ class MuseGlimmerEngine {
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_all_logits,
       std::string& err, bool resume_sampled, SparseLogitsBatch* sparse = nullptr) {
-    const auto taps = resume_sampled && opts_.dflash_live_tail
-        ? DFlashTaps::ResumeSampled : DFlashTaps::Default;
+    const auto taps = resume_sampled ? DFlashTaps::ResumeSampled : DFlashTaps::Default;
     return run_forward_aql(tokens, -1, slot_ids, static_cast<int32_t>(slot_ids.size()),
                            out_argmax, out_all_logits, err, ForwardMode::Standard, nullptr, nullptr,
                            nullptr, false, sparse, nullptr, {}, {}, nullptr, false, 0, 0, false, taps);
