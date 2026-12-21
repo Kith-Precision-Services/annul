@@ -79,6 +79,7 @@ struct CliOptions {
   int32_t dflash_draft{15};
   int32_t dflash_tree_nodes{64};
   bool aql_wide_dflash{false};
+  bool aql_fit_draft{false};
   int32_t solospec_tree_nodes{64};
   bool coupled_gumbel{true};
   bool mixed_tree = true;
@@ -158,6 +159,7 @@ void print_usage(const char* argv0) {
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --aql-wide-dflash     Experimental gfx1151 TQ4: segmented DFlash-2 trees at 9..32 callers\n"
+      << "  --aql-fit-draft       With --aql-wide-dflash only: shorten bidirectional proposals at 9..32 callers\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
       << "  --no-mixed-tree        Retain whole-wave fallback for mixed GPU tree batches\n"
@@ -335,6 +337,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.dflash_tree_nodes = static_cast<int32_t>(n);
     }
     else if (arg == "--aql-wide-dflash") opts.aql_wide_dflash = true;
+    else if (arg == "--aql-fit-draft") opts.aql_fit_draft = true;
     else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
       opts.solospec_tree_nodes = static_cast<int32_t>(n);
@@ -501,6 +504,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (opts.bench && !opts.slots_set && opts.slots < 32) {
     opts.slots = 32;
+  }
+  if (opts.aql_fit_draft && !opts.aql_wide_dflash) {
+    err = "--aql-fit-draft requires --aql-wide-dflash";
+    return false;
   }
   if (opts.aql_wide_dflash &&
       (opts.assistant_dir.empty() || !opts.coupled_gumbel || opts.dflash_tree_nodes < 4 ||
@@ -3649,6 +3656,7 @@ class MuseScheduler {
          << ",\"slots_processing\":" << processing
          << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
          << ",\"wide_dflash_steps\":" << wide_dflash_steps_.load(std::memory_order_relaxed)
+         << ",\"wide_dflash_fit\":" << (opts_.aql_fit_draft ? "true" : "false")
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
          << ",\"min_active_decode\":" << gov_.min_active
@@ -6058,6 +6066,13 @@ bool test_muse_tree_wave() {
           plan_dflash_tree_layout(c, 64, c * 2 - 1, 32).total_rows) return false;
     } else if (wide.total_rows) return false;
   }
+  for (int c = 1; c <= 32; ++c) {
+    const int v = plan_dflash_tree_layout(c, 64, 64, 32).per_stream_nodes;
+    if (dflash_proposal_rows(c, v, 16, false) != 16 ||
+        dflash_proposal_rows(c, v, 16, true) != (c <= 8 ? 16 : v)) return false;
+  }
+  if (dflash_proposal_rows(33, 2, 16, true) != 0 ||
+      dflash_proposal_rows(16, 3, 16, true) != 0) return false;
   ParsedChatRequest seeded{};
   seeded.sampling.seeded = true;
   seeded.sampling.seed = 0;
@@ -7388,6 +7403,7 @@ int main(int argc, char** argv) {
       : 0;
   init_opts.max_slots = opts.slots;
   init_opts.aql_wide_dflash = opts.aql_wide_dflash;
+  init_opts.aql_fit_draft = opts.aql_fit_draft;
   init_opts.slot_idle_ttl_s = opts.slot_idle_ttl_s;
   init_opts.swa_ring_cap = opts.swa_ring_cap;
   init_opts.elastic_kv = opts.elastic_kv;

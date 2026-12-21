@@ -139,6 +139,16 @@ inline constexpr BatchedTreeLayout plan_dflash_tree_layout(
   return {rows, streams * rows, verify_bucket_for_nodes(streams * rows)};
 }
 
+// A shorter block changes bidirectional assistant context, not the target
+// budget. Only the opt-in packed path trades proposal quality for less work.
+inline constexpr int32_t dflash_proposal_rows(
+    int32_t streams, int32_t verify_rows, int32_t full_rows, bool fit) noexcept {
+  if (!fit || streams <= kLegacyTreeStreams) return full_rows;
+  if (streams > kWideTreeStreams || (verify_rows != 2 && verify_rows != 4) ||
+      verify_rows > full_rows) return 0;
+  return verify_rows;
+}
+
 // ---------------------------------------------------------------------------
 // 3. Shared GPU Kernel ABIs (64-node verifier + GPU DFlash-2 tree builder)
 // ---------------------------------------------------------------------------

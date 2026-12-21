@@ -186,6 +186,7 @@ struct MuseInitOptions {
   int32_t max_logit_rows = 0;      // 0 = auto (max(32, max_slots)); set >32 for linear verify >32
   int32_t max_slots = 4;
   bool aql_wide_dflash = false;  // Opt-in: 9..32 streams, still <=64 target rows.
+  bool aql_fit_draft = false;
   int32_t slot_idle_ttl_s = 1800;
   int32_t swa_ring_cap = 0;        // 0 = auto (max(sliding_window + max_batch, 4096))
   bool elastic_kv = true;
@@ -611,6 +612,10 @@ class MuseGlimmerEngine {
     if (opts_.max_slots < 1) opts_.max_slots = 1;
     if (opts_.max_batch < 1) opts_.max_batch = 1;
     if (opts_.max_ctx < 64) opts_.max_ctx = 64;
+    if (opts_.aql_fit_draft && !opts_.aql_wide_dflash) {
+      err = "fitted proposals require wide DFlash";
+      return false;
+    }
     if (opts_.aql_wide_dflash) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       if (opts_.max_slots <= muse_tree::kLegacyTreeStreams ||
@@ -11630,8 +11635,6 @@ class MuseGlimmerEngine {
       max_nodes_req = std::min(max_nodes_req, std::clamp<int32_t>(r.max_nodes, 1, 64));
     }
 
-    const int32_t B_blk = std::max(2, df_cfg_.block_size);
-    const int32_t n_draft = B_blk - 1;
     const int32_t D = df_cfg_.dim;
     const int32_t H = df_cfg_.intermediate_size;
     const int32_t V = arch_.vocab_size;
@@ -11653,6 +11656,13 @@ class MuseGlimmerEngine {
       total_M = layout.total_rows;
     }
 
+    const int32_t B_blk = muse_tree::dflash_proposal_rows(
+        C, V_b, std::max(2, df_cfg_.block_size), opts_.aql_fit_draft);
+    if (B_blk < 2) {
+      err = "invalid DFlash proposal geometry";
+      return false;
+    }
+    const int32_t n_draft = B_blk - 1;
     if (C > muse_tree::kLegacyTreeStreams &&
         (!opts_.aql_wide_dflash || !use_tq4_kv() || (V_b != 2 && V_b != 4) ||
          C * B_blk > opts_.max_batch || total_M > static_cast<int32_t>(sl_max_out_rows_))) {
@@ -11871,7 +11881,7 @@ class MuseGlimmerEngine {
                   });
     };
 
-    // 2. Run all 5 DFlash-2 decoder layers batched across M_df = C * 16 tokens (INT8 Q8_1 Tensor Cores on AMD/CUDA).
+    // 2. Run the assistant over C independent blocks of B_blk rows.
     (void)df_kp_va; (void)df_vp_va;
     const bool use_q8 = df_use_q8_int8();
     const uint64_t q8_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
