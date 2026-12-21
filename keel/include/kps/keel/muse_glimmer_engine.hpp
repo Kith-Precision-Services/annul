@@ -5560,8 +5560,9 @@ class MuseGlimmerEngine {
     carve(B * D * sizeof(float), df_sc_.norm_f32_off);
     carve(B * std::max({D, H, qdim}) * sizeof(uint16_t), df_sc_.act_f16_off);
     carve(B * std::max({D, H, qdim}) * sizeof(uint16_t), df_sc_.act_bf16_off);
-    carve(B * D * sizeof(int8_t), df_sc_.x_qs_off);
-    carve(B * (D / 32u) * sizeof(float), df_sc_.x_qd_off);
+    const size_t q8_max_elems = std::max(B * std::max({D, H, qdim}), max_m * D);
+    carve(q8_max_elems * sizeof(int8_t), df_sc_.x_qs_off);
+    carve((q8_max_elems / 32u) * sizeof(float), df_sc_.x_qd_off);
     carve(B * D * sizeof(float), df_sc_.conv_f32_off);
     carve(B * dyn_dim * sizeof(float), df_sc_.dyn_off);
     carve(B * qdim * sizeof(float), df_sc_.q_off);
@@ -6443,7 +6444,12 @@ class MuseGlimmerEngine {
                                    kp.push<int32_t>(add_res, err);
                           });
         }
-        if (M >= 128 && k_.mxfp4_wmma128x64_int8 != nullptr) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        const int32_t w128x64_min_m = 128;
+#else
+        const int32_t w128x64_min_m = 256;
+#endif
+        if (M >= w128x64_min_m && k_.mxfp4_wmma128x64_int8 != nullptr) {
           return emit_one(k_.mxfp4_wmma128x64_int8, static_cast<uint32_t>((N + 63) / 64),
                           static_cast<uint32_t>((M + 127) / 128), 1, 256, 1, 1,
                           [&](GpuArgPacker& kp) {
@@ -6997,7 +7003,8 @@ class MuseGlimmerEngine {
 #else
     const GpuKernelInfo* k_down = (site.w_fmt == 2u) ? k_.lora_down_f32 : k_.lora_down;
     const GpuKernelInfo* k_up = (site.w_fmt == 2u) ? k_.lora_up_add_f32 : k_.lora_up_add;
-    return burst.emit(k_down, static_cast<uint32_t>(site.rank), static_cast<uint32_t>(M), 1, 256, 1, 1,
+    const uint32_t m_tiles8 = static_cast<uint32_t>((M + 7) / 8);
+    return burst.emit(k_down, static_cast<uint32_t>(site.rank), m_tiles8, 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(x_f32_va, err) &&
                                kp.push_ptr(x_f16_va, err) &&
@@ -7009,7 +7016,7 @@ class MuseGlimmerEngine {
                       },
                       err) &&
            burst.emit(k_up, static_cast<uint32_t>((site.out_dim + 15) / 16),
-                      static_cast<uint32_t>(M), 1, 128, 1, 1,
+                      m_tiles8, 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(scratch_buf_.va + sc_.lora_z_off, err) &&
                                kp.push_ptr(site.b_va, err) &&
@@ -7136,9 +7143,6 @@ class MuseGlimmerEngine {
     }
     return emit_kv_tree_compact(burst, dev_kptrs, dev_vptrs, dev_caps, dev_path, dev_bp, dev_kp, base_pos, keep, err);
 #else
-    const bool tq4 = use_tq4_kv();
-    const int32_t nl = arch_.n_layers;
-    const int32_t tq4_row_b = static_cast<int32_t>(kv_row_bytes_);
     if (tq4 && k_.kv_tree_compact64_tq4 != nullptr) {
       return burst.emit(k_.kv_tree_compact64_tq4, static_cast<uint32_t>(arch_.n_kv_heads),
                         static_cast<uint32_t>(nl), 1, 64, 1, 1,
@@ -8144,19 +8148,36 @@ class MuseGlimmerEngine {
           return push_m_args_to(kp, y_va, add_res);
         };
         if (use_iu4) {
+          const uint32_t gx_iu4 = static_cast<uint32_t>((N_dim + 127) / 128);
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          const int32_t iu4_splits =
+              (M <= 64 && splitk_buf_va != 0ull && add_res == 0 && k_.had128s4_splitk_reduce != nullptr &&
+               (K_dim >> 7) >= 24)
+                  ? ((N_dim <= 6656 && K_dim >= 16384 && static_cast<size_t>(2 * H) >= 3u * static_cast<size_t>(N_dim))
+                         ? 3
+                         : ((N_dim <= 8704 && static_cast<size_t>(2 * H) >= 2u * static_cast<size_t>(N_dim)) ? 2 : 1))
+                  : 1;
+          if (iu4_splits > 1) {
+            const int32_t total = M * N_dim;
+            return emit(k_.had128s4_wmma128x128_iu4, gx_iu4, static_cast<uint32_t>((M + 63) / 64),
+                        static_cast<uint32_t>(iu4_splits), 256, 1, 1,
+                        [&](GpuArgPacker& kp) { return push_m_args_to(kp, splitk_buf_va, 0); }) &&
+                   emit(k_.had128s4_splitk_reduce,
+                        static_cast<uint32_t>(((total + 3) / 4 + 255) / 256), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(splitk_buf_va, err) && kp.push_ptr(y_va, err) &&
+                                 kp.push<int32_t>(total, err) && kp.push<int32_t>(iu4_splits, err);
+                        });
+          }
           return emit(k_.had128s4_wmma128x128_iu4,
-                      static_cast<uint32_t>((N_dim + 127) / 128),
-                      static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
+                      gx_iu4, static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
 #else
           if (M <= 64 && k_.had128s4_wmma64x128_iu4 != nullptr) {
             return emit(k_.had128s4_wmma64x128_iu4,
-                        static_cast<uint32_t>((N_dim + 127) / 128),
-                        static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
+                        gx_iu4, static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
           }
           return emit(k_.had128s4_wmma128x128_iu4,
-                      static_cast<uint32_t>((N_dim + 127) / 128),
-                      static_cast<uint32_t>((M + 127) / 128), 1, 512, 1, 1, push_m_args);
+                      gx_iu4, static_cast<uint32_t>((M + 127) / 128), 1, 512, 1, 1, push_m_args);
 #endif
         }
         if (M == 1) {
@@ -8355,7 +8376,7 @@ class MuseGlimmerEngine {
           had128_norm_ready = false;
           if (!emit_had128s4_linear(dl.qkvg, sc_va(sc_.norm_f32_off),
                                     sc_va(sc_.act_q8_qs_off), sc_va(sc_.act_q8_d_off),
-                                    sc_va(sc_.qkvg_off), 0, layer_has_lora, 0ull, qkvg_preq)) {
+                                    sc_va(sc_.qkvg_off), 0, layer_has_lora, sc_va(sc_.mlp_gu_off), qkvg_preq)) {
             return false;
           }
         } else if (can_iu4(l, dl.qkvg, layer_has_lora)) {
@@ -9529,7 +9550,7 @@ class MuseGlimmerEngine {
                 !emit(use_gu64 ? k_.had128s4_mlp_gu_swiglu64_iu4 : k_.had128s4_mlp_gu_swiglu_iu4,
                       static_cast<uint32_t>(H / 128),
                       static_cast<uint32_t>(use_gu64 ? ((M + 63) / 64) : ((M + 127) / 128)), 1,
-                      use_gu64 ? static_cast<uint16_t>(256) : static_cast<uint16_t>(512), 1, 1,
+                      512, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dl.mlp_gu.va, err) &&
                                kp.push_ptr(dl.mlp_gu.sc_va, err) &&
@@ -9545,7 +9566,7 @@ class MuseGlimmerEngine {
                       }) ||
                 !emit_had128s4_gemm(dl.mlp_down, /*use_iu4=*/true,
                                     sc_va(sc_.mlp_q8_qs_off), sc_va(sc_.mlp_q8_d_off), mlp_gs_va,
-                                    sc_va(sc_.delta_off), 0, 0ull)) {
+                                    sc_va(sc_.delta_off), 0, sc_va(sc_.mlp_gu_off))) {
               return false;
             }
           } else
@@ -10427,6 +10448,28 @@ class MuseGlimmerEngine {
   }
 
   // Project the first `n_commit` rows in df_tap_buf_ through fc + hidden_norm and append to slot's 5-layer DFlash-2 KV cache!
+  bool emit_df_q8_quant(GpuBurst& burst, uint64_t x_f32_va, int32_t M_rows, int32_t K_dim, std::string& err) {
+    return burst.emit(k_.quant_x_q8_1,
+                      static_cast<uint32_t>((K_dim / 32 + 7) / 8),
+                      static_cast<uint32_t>(M_rows), 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(x_f32_va, err) &&
+                               kp.push_ptr(df_scratch_buf_.va + df_sc_.x_qs_off, err) &&
+                               kp.push_ptr(df_scratch_buf_.va + df_sc_.x_qd_off, err) &&
+                               kp.push<int32_t>(M_rows, err) && kp.push<int32_t>(K_dim, err);
+                      },
+                      err);
+  }
+
+  bool df_use_q8_int8() const noexcept {
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
+    return (k_.quant_x_q8_1 != nullptr && k_.swiglu_q8 != nullptr &&
+            (df_fc_.kind == DevMatKind::Mxfp4Soa || df_fc_.kind == DevMatKind::Q8Soa));
+#else
+    return false;
+#endif
+  }
+
   bool commit_dflash2_taps_aql(int32_t slot_id, int32_t n_commit, std::string& err) {
     if (!dflash2_loaded_ || n_commit <= 0) return true;
     if (!ensure_dflash2_slot_backed(slot_id, err)) return false;
@@ -10454,7 +10497,10 @@ class MuseGlimmerEngine {
       return burst.emit(ki, gx, gy, gz, bx, by, bz, pack_fn, err);
     };
 
-    // 1. ctx_proj = fc(tap_concat) -> hidden_norm
+    // 1. ctx_proj = fc(tap_concat) -> hidden_norm (+ Q8_1 for INT8 Tensor Core k_proj/v_proj)
+    const bool use_q8 = df_use_q8_int8();
+    const uint64_t ctx_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
+    const uint64_t ctx_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
     if (!emit_linear_aql(burst, df_fc_,
                          tap_va(df_sc_.tap_f32_off), tap_va(df_sc_.tap_f16_off), tap_va(df_sc_.tap_bf16_off),
                          0ull, 0ull, df_va(df_sc_.ctx_proj_off), n_commit, 0, err) ||
@@ -10465,7 +10511,7 @@ class MuseGlimmerEngine {
                        kp.push_ptr(df_va(df_sc_.ctx_norm_f32_off), err) &&
                        kp.push_ptr(df_va(df_sc_.ctx_norm_f16_off), err) &&
                        kp.push_ptr(df_va(df_sc_.ctx_norm_bf16_off), err) &&
-                       kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                       kp.push_ptr(ctx_qs, err) && kp.push_ptr(ctx_qd, err) &&
                        kp.push<int32_t>(n_commit, err) && kp.push<int32_t>(D, err) &&
                        kp.push<float>(df_cfg_.rms_norm_eps, err);
               })) {
@@ -10480,11 +10526,11 @@ class MuseGlimmerEngine {
       const uint64_t vc = s.df_ctx_v_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
       if (!emit_linear_aql(burst, dl.k_proj,
                            df_va(df_sc_.ctx_norm_f32_off), df_va(df_sc_.ctx_norm_f16_off),
-                           df_va(df_sc_.ctx_norm_bf16_off), 0ull, 0ull, df_va(df_sc_.ctx_k_tmp_off),
+                           df_va(df_sc_.ctx_norm_bf16_off), ctx_qs, ctx_qd, df_va(df_sc_.ctx_k_tmp_off),
                            n_commit, 0, err) ||
           !emit_linear_aql(burst, dl.v_proj,
                            df_va(df_sc_.ctx_norm_f32_off), df_va(df_sc_.ctx_norm_f16_off),
-                           df_va(df_sc_.ctx_norm_bf16_off), 0ull, 0ull, df_va(df_sc_.ctx_v_tmp_off),
+                           df_va(df_sc_.ctx_norm_bf16_off), ctx_qs, ctx_qd, df_va(df_sc_.ctx_v_tmp_off),
                            n_commit, 0, err) ||
           !emit(k_.dflash_qk_norm_rope, static_cast<uint32_t>(df_cfg_.n_kv_heads),
                 static_cast<uint32_t>(n_commit), 1, 64, 1, 1,
@@ -10575,6 +10621,10 @@ class MuseGlimmerEngine {
 
     // 3. Run all 5 DFlash-2 decoder layers (with GroupedDynamicCausalConv + bidirectional block attention!)
     const int32_t ctx_len = s.df_ctx_pos;
+    const bool use_q8 = df_use_q8_int8();
+    const uint64_t q8_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
+    const uint64_t q8_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
+    const int32_t qdim_df = df_cfg_.n_heads * df_cfg_.head_dim;
     for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
       const auto& dl = df_layers_[static_cast<size_t>(l)];
       const uint64_t ctx_k = s.df_ctx_k_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
@@ -10588,7 +10638,7 @@ class MuseGlimmerEngine {
                          kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
-                         kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                         kp.push_ptr(q8_qs, err) && kp.push_ptr(q8_qd, err) &&
                          kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
                          kp.push<float>(df_cfg_.rms_norm_eps, err);
                 })) {
@@ -10600,7 +10650,7 @@ class MuseGlimmerEngine {
       if (dl.attn_conv_base && dl.attn_conv_proj.va) {
         if (!emit_linear_aql(burst, dl.attn_conv_proj,
                              df_va(df_sc_.norm_f32_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                             0ull, 0ull, df_va(df_sc_.dyn_off), B_blk, 0, err) ||
+                             q8_qs, q8_qd, df_va(df_sc_.dyn_off), B_blk, 0, err) ||
             !emit(k_.dflash_conv, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(B_blk), 1,
                   256, 1, 1,
                   [&](GpuArgPacker& kp) {
@@ -10614,7 +10664,8 @@ class MuseGlimmerEngine {
                            kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
                            kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
                            kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
-                  })) {
+                  }) ||
+            (use_q8 && !emit_df_q8_quant(burst, df_va(df_sc_.conv_f32_off), B_blk, D, err))) {
           return false;
         }
         attn_in_f32 = df_va(df_sc_.conv_f32_off);
@@ -10623,13 +10674,13 @@ class MuseGlimmerEngine {
       // 3c. Q, K, V projections for draft block -> QK norm + RoPE(ctx_len..ctx_len+B_blk-1) -> bidir attention -> o_proj
       if (!emit_linear_aql(burst, dl.q_proj,
                            attn_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.q_off), B_blk, 0, err) ||
+                           q8_qs, q8_qd, df_va(df_sc_.q_off), B_blk, 0, err) ||
           !emit_linear_aql(burst, dl.k_proj,
                            attn_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.k_off), B_blk, 0, err) ||
+                           q8_qs, q8_qd, df_va(df_sc_.k_off), B_blk, 0, err) ||
           !emit_linear_aql(burst, dl.v_proj,
                            attn_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.v_off), B_blk, 0, err) ||
+                           q8_qs, q8_qd, df_va(df_sc_.v_off), B_blk, 0, err) ||
           !emit(k_.dflash_qk_norm_rope, static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(B_blk),
                 1, 64, 1, 1,
                 [&](GpuArgPacker& kp) {
@@ -10674,9 +10725,10 @@ class MuseGlimmerEngine {
       // 3d. o_proj + attention_conv.finish + residual add into df_h!
       const int32_t o_add_res = (dl.attn_conv_base && dl.attn_conv_proj.va) ? 0 : 1;
       const uint64_t o_dst = o_add_res ? df_va(df_sc_.h_off) : df_va(df_sc_.delta_off);
-      if (!emit_linear_aql(burst, dl.o_proj,
+      if ((use_q8 && !emit_df_q8_quant(burst, df_va(df_sc_.attn_out_off), B_blk, qdim_df, err)) ||
+          !emit_linear_aql(burst, dl.o_proj,
                            df_va(df_sc_.attn_out_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, o_dst, B_blk, o_add_res, err)) {
+                           q8_qs, q8_qd, o_dst, B_blk, o_add_res, err)) {
         return false;
       }
       if (!o_add_res) {
@@ -10704,7 +10756,7 @@ class MuseGlimmerEngine {
                          kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
-                         kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                         kp.push_ptr(q8_qs, err) && kp.push_ptr(q8_qd, err) &&
                          kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
                          kp.push<float>(df_cfg_.rms_norm_eps, err);
                 })) {
@@ -10714,7 +10766,7 @@ class MuseGlimmerEngine {
       if (dl.mlp_conv_base && dl.mlp_conv_proj.va) {
         if (!emit_linear_aql(burst, dl.mlp_conv_proj,
                              df_va(df_sc_.norm_f32_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                             0ull, 0ull, df_va(df_sc_.dyn_off), B_blk, 0, err) ||
+                             q8_qs, q8_qd, df_va(df_sc_.dyn_off), B_blk, 0, err) ||
             !emit(k_.dflash_conv, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(B_blk), 1,
                   256, 1, 1,
                   [&](GpuArgPacker& kp) {
@@ -10728,28 +10780,43 @@ class MuseGlimmerEngine {
                            kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
                            kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
                            kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
-                  })) {
+                  }) ||
+            (use_q8 && !emit_df_q8_quant(burst, df_va(df_sc_.conv_f32_off), B_blk, D, err))) {
           return false;
         }
         mlp_in_f32 = df_va(df_sc_.conv_f32_off);
       }
       const int32_t d_add_res = (dl.mlp_conv_base && dl.mlp_conv_proj.va) ? 0 : 1;
       const uint64_t d_dst = d_add_res ? df_va(df_sc_.h_off) : df_va(df_sc_.delta_off);
+      const bool sw_q8_ok = use_q8 && ((H & 31) == 0);
+      const uint64_t sw_bf16 = (dl.mlp_down.kind == DevMatKind::Mxfp4Soa) ? 0ull : df_va(df_sc_.act_bf16_off);
       if (!emit_linear_aql(burst, dl.mlp_gu,
                            mlp_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.mlp_gu_off), B_blk, 0, err) ||
-          !emit(k_.swiglu, static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(B_blk), 1,
-                256, 1, 1,
-                [&](GpuArgPacker& kp) {
-                  return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
-                         kp.push_ptr(df_va(df_sc_.mlp_h_off), err) &&
-                         kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
-                         kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
-                         kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(H, err);
-                }) ||
+                           q8_qs, q8_qd, df_va(df_sc_.mlp_gu_off), B_blk, 0, err) ||
+          !(sw_q8_ok
+                ? emit(k_.swiglu_q8, static_cast<uint32_t>((H / 32 + 7) / 8), static_cast<uint32_t>(B_blk), 1,
+                       256, 1, 1,
+                       [&](GpuArgPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(sw_bf16, err) &&
+                                kp.push_ptr(q8_qs, err) &&
+                                kp.push_ptr(q8_qd, err) &&
+                                kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(H, err);
+                       })
+                : emit(k_.swiglu, static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(B_blk), 1,
+                       256, 1, 1,
+                       [&](GpuArgPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.mlp_h_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(H, err);
+                       })) ||
           !emit_linear_aql(burst, dl.mlp_down,
                            df_va(df_sc_.mlp_h_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, d_dst, B_blk, d_add_res, err)) {
+                           sw_q8_ok ? q8_qs : 0ull, sw_q8_ok ? q8_qd : 0ull, d_dst, B_blk, d_add_res, err)) {
         return false;
       }
       if (!d_add_res) {
@@ -11180,8 +11247,12 @@ class MuseGlimmerEngine {
                   });
     };
 
-    // 2. Run all 5 DFlash-2 decoder layers batched across M_df = C * 16 tokens.
+    // 2. Run all 5 DFlash-2 decoder layers batched across M_df = C * 16 tokens (INT8 Q8_1 Tensor Cores on AMD/CUDA).
     (void)df_kp_va; (void)df_vp_va;
+    const bool use_q8 = df_use_q8_int8();
+    const uint64_t q8_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
+    const uint64_t q8_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
+    const int32_t qdim_df = df_cfg_.n_heads * df_cfg_.head_dim;
     for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
       const auto& dl = df_layers_[static_cast<size_t>(l)];
       if (!emit(k_.rmsnorm, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1,
@@ -11191,7 +11262,7 @@ class MuseGlimmerEngine {
                          kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
-                         kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                         kp.push_ptr(q8_qs, err) && kp.push_ptr(q8_qd, err) &&
                          kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err) &&
                          kp.push<float>(df_cfg_.rms_norm_eps, err);
                 })) {
@@ -11201,19 +11272,20 @@ class MuseGlimmerEngine {
       if (dl.attn_conv_base && dl.attn_conv_proj.va) {
         if (!emit_linear_aql(burst, dl.attn_conv_proj,
                              df_va(df_sc_.norm_f32_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                             0ull, 0ull, df_va(df_sc_.dyn_off), M_df, 0, err) ||
+                             q8_qs, q8_qd, df_va(df_sc_.dyn_off), M_df, 0, err) ||
             !emit_conv(df_va(df_sc_.norm_f32_off), dl.attn_conv_base, 0ull,
-                       df_va(df_sc_.conv_f32_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off), 0, 0)) {
+                       df_va(df_sc_.conv_f32_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off), 0, 0) ||
+            (use_q8 && !emit_df_q8_quant(burst, df_va(df_sc_.conv_f32_off), M_df, D, err))) {
           return false;
         }
         attn_in_f32 = df_va(df_sc_.conv_f32_off);
       }
       if (!emit_linear_aql(burst, dl.q_proj, attn_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.q_off), M_df, 0, err) ||
+                           q8_qs, q8_qd, df_va(df_sc_.q_off), M_df, 0, err) ||
           !emit_linear_aql(burst, dl.k_proj, attn_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.k_off), M_df, 0, err) ||
+                           q8_qs, q8_qd, df_va(df_sc_.k_off), M_df, 0, err) ||
           !emit_linear_aql(burst, dl.v_proj, attn_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.v_off), M_df, 0, err)) {
+                           q8_qs, q8_qd, df_va(df_sc_.v_off), M_df, 0, err)) {
         return false;
       }
       if (use_rope_batch) {
@@ -11294,8 +11366,9 @@ class MuseGlimmerEngine {
       }
       const int32_t o_add_res = (dl.attn_conv_base && dl.attn_conv_proj.va) ? 0 : 1;
       const uint64_t o_dst = o_add_res ? df_va(df_sc_.h_off) : df_va(df_sc_.delta_off);
-      if (!emit_linear_aql(burst, dl.o_proj, df_va(df_sc_.attn_out_off), df_va(df_sc_.act_f16_off),
-                           df_va(df_sc_.act_bf16_off), 0ull, 0ull, o_dst, M_df, o_add_res, err)) {
+      if ((use_q8 && !emit_df_q8_quant(burst, df_va(df_sc_.attn_out_off), M_df, qdim_df, err)) ||
+          !emit_linear_aql(burst, dl.o_proj, df_va(df_sc_.attn_out_off), df_va(df_sc_.act_f16_off),
+                           df_va(df_sc_.act_bf16_off), q8_qs, q8_qd, o_dst, M_df, o_add_res, err)) {
         return false;
       }
       if (!o_add_res) {
@@ -11310,7 +11383,7 @@ class MuseGlimmerEngine {
                          kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
                          kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
-                         kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                         kp.push_ptr(q8_qs, err) && kp.push_ptr(q8_qd, err) &&
                          kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err) &&
                          kp.push<float>(df_cfg_.rms_norm_eps, err);
                 })) {
@@ -11319,27 +11392,44 @@ class MuseGlimmerEngine {
       uint64_t mlp_in_f32 = df_va(df_sc_.norm_f32_off);
       if (dl.mlp_conv_base && dl.mlp_conv_proj.va) {
         if (!emit_linear_aql(burst, dl.mlp_conv_proj, df_va(df_sc_.norm_f32_off), df_va(df_sc_.act_f16_off),
-                             df_va(df_sc_.act_bf16_off), 0ull, 0ull, df_va(df_sc_.dyn_off), M_df, 0, err) ||
+                             df_va(df_sc_.act_bf16_off), q8_qs, q8_qd, df_va(df_sc_.dyn_off), M_df, 0, err) ||
             !emit_conv(df_va(df_sc_.norm_f32_off), dl.mlp_conv_base, 0ull,
-                       df_va(df_sc_.conv_f32_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off), 0, 0)) {
+                       df_va(df_sc_.conv_f32_off), df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off), 0, 0) ||
+            (use_q8 && !emit_df_q8_quant(burst, df_va(df_sc_.conv_f32_off), M_df, D, err))) {
           return false;
         }
         mlp_in_f32 = df_va(df_sc_.conv_f32_off);
       }
       const int32_t d_add_res = (dl.mlp_conv_base && dl.mlp_conv_proj.va) ? 0 : 1;
       const uint64_t d_dst = d_add_res ? df_va(df_sc_.h_off) : df_va(df_sc_.delta_off);
+      const bool sw_q8_ok = use_q8 && ((H & 31) == 0);
+      const uint64_t sw_bf16 = (dl.mlp_down.kind == DevMatKind::Mxfp4Soa) ? 0ull : df_va(df_sc_.act_bf16_off);
       if (!emit_linear_aql(burst, dl.mlp_gu, mlp_in_f32, df_va(df_sc_.act_f16_off), df_va(df_sc_.act_bf16_off),
-                           0ull, 0ull, df_va(df_sc_.mlp_gu_off), M_df, 0, err) ||
-          !emit(k_.swiglu, static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(M_df), 1, 256, 1, 1,
-                [&](GpuArgPacker& kp) {
-                  return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
-                         kp.push_ptr(df_va(df_sc_.mlp_h_off), err) &&
-                         kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
-                         kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
-                         kp.push<int32_t>(M_df, err) && kp.push<int32_t>(H, err);
-                }) ||
+                           q8_qs, q8_qd, df_va(df_sc_.mlp_gu_off), M_df, 0, err) ||
+          !(sw_q8_ok
+                ? emit(k_.swiglu_q8, static_cast<uint32_t>((H / 32 + 7) / 8), static_cast<uint32_t>(M_df), 1,
+                       256, 1, 1,
+                       [&](GpuArgPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(sw_bf16, err) &&
+                                kp.push_ptr(q8_qs, err) &&
+                                kp.push_ptr(q8_qd, err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(H, err);
+                       })
+                : emit(k_.swiglu, static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(M_df), 1,
+                       256, 1, 1,
+                       [&](GpuArgPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.mlp_h_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(H, err);
+                       })) ||
           !emit_linear_aql(burst, dl.mlp_down, df_va(df_sc_.mlp_h_off), df_va(df_sc_.act_f16_off),
-                           df_va(df_sc_.act_bf16_off), 0ull, 0ull, d_dst, M_df, d_add_res, err)) {
+                           df_va(df_sc_.act_bf16_off), sw_q8_ok ? q8_qs : 0ull, sw_q8_ok ? q8_qd : 0ull,
+                           d_dst, M_df, d_add_res, err)) {
         return false;
       }
       if (!d_add_res) {
@@ -11921,6 +12011,9 @@ class MuseGlimmerEngine {
       if (!gpu_h2d(df_tap_buf_, df_sc_.tap_bf16_off, tmp_bf16.data(), total * sizeof(uint16_t), err)) return false;
     }
 
+    const bool use_q8 = df_use_q8_int8();
+    const uint64_t ctx_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
+    const uint64_t ctx_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
     if (!emit_linear_aql(burst, df_fc_, tap_f32_va, tap_f16_va, tap_bf16_va,
                          0ull, 0ull, df_va(df_sc_.ctx_proj_off), sum_keep, 0, err) ||
         !emit(k_.rmsnorm, static_cast<uint32_t>(sum_keep), 1, 1, 256, 1, 1,
@@ -11930,7 +12023,7 @@ class MuseGlimmerEngine {
                        kp.push_ptr(df_va(df_sc_.ctx_norm_f32_off), err) &&
                        kp.push_ptr(df_va(df_sc_.ctx_norm_f16_off), err) &&
                        kp.push_ptr(df_va(df_sc_.ctx_norm_bf16_off), err) &&
-                       kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                       kp.push_ptr(ctx_qs, err) && kp.push_ptr(ctx_qd, err) &&
                        kp.push<int32_t>(sum_keep, err) && kp.push<int32_t>(D, err) &&
                        kp.push<float>(df_cfg_.rms_norm_eps, err);
               })) {
@@ -11941,10 +12034,10 @@ class MuseGlimmerEngine {
     for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
       const auto& dl = df_layers_[static_cast<size_t>(l)];
       if (!emit_linear_aql(burst, dl.k_proj, df_va(df_sc_.ctx_norm_f32_off), df_va(df_sc_.ctx_norm_f16_off),
-                           df_va(df_sc_.ctx_norm_bf16_off), 0ull, 0ull, df_va(df_sc_.ctx_k_tmp_off),
+                           df_va(df_sc_.ctx_norm_bf16_off), ctx_qs, ctx_qd, df_va(df_sc_.ctx_k_tmp_off),
                            sum_keep, 0, err) ||
           !emit_linear_aql(burst, dl.v_proj, df_va(df_sc_.ctx_norm_f32_off), df_va(df_sc_.ctx_norm_f16_off),
-                           df_va(df_sc_.ctx_norm_bf16_off), 0ull, 0ull, df_va(df_sc_.ctx_v_tmp_off),
+                           df_va(df_sc_.ctx_norm_bf16_off), ctx_qs, ctx_qd, df_va(df_sc_.ctx_v_tmp_off),
                            sum_keep, 0, err)) {
         return false;
       }

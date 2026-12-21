@@ -5975,8 +5975,9 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_topk_f32(
 // ---------------------------------------------------------------------------
 // 16a. SoloSpec (FP16) & Runtime (FP32) LoRA Hooks:
 //      z[M, rank] = x @ A^T, y += (z @ B^T) * lora_scale.
-//   k_muse_lora_down[_f32]:   Grid: (rank, M, 1), Block: 256.
-//   k_muse_lora_up_add[_f32]: Grid: ((out_dim + 15) / 16, M, 1), Block: 128 (8 threads/row).
+//   8-row register-batched A/B reuse (8x lower weight DRAM BW on M >= 8):
+//   k_muse_lora_down[_f32]:   Grid: (rank, (M + 7) / 8, 1), Block: 256.
+//   k_muse_lora_up_add[_f32]: Grid: ((out_dim + 15) / 16, (M + 7) / 8, 1), Block: 128.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float muse_lora_elem_to_f32(uint16_t v) {
   return dev_f16_to_f32(v);
@@ -5995,33 +5996,63 @@ __device__ __forceinline__ void muse_lora_down_body(
     int32_t in_dim,
     int32_t rank) {
   const int32_t r = static_cast<int32_t>(blockIdx.x);
-  const int32_t m = static_cast<int32_t>(blockIdx.y);
-  if (r >= rank || m >= M) return;
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 8;
+  const int32_t cnt = min(8, M - m0);
+  if (r >= rank || cnt <= 0) return;
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const WeightT* arow = a_w + static_cast<size_t>(r) * in_dim;
 
-  float acc = 0.0f;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   if (x_f32) {
-    const float* xm = x_f32 + static_cast<size_t>(m) * in_dim;
-    for (int32_t c = tid; c < in_dim; c += 256) {
-      acc = fmaf(xm[c], muse_lora_elem_to_f32(arow[c]), acc);
+    const float* xbase = x_f32 + static_cast<size_t>(m0) * in_dim;
+    if (cnt == 8) {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = muse_lora_elem_to_f32(arow[c]);
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          acc[i] = fmaf(xbase[static_cast<size_t>(i) * in_dim + c], aw, acc[i]);
+        }
+      }
+    } else {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = muse_lora_elem_to_f32(arow[c]);
+        for (int32_t i = 0; i < cnt; ++i) {
+          acc[i] = fmaf(xbase[static_cast<size_t>(i) * in_dim + c], aw, acc[i]);
+        }
+      }
     }
   } else if (x_f16) {
-    const uint16_t* xm = x_f16 + static_cast<size_t>(m) * in_dim;
-    for (int32_t c = tid; c < in_dim; c += 256) {
-      acc = fmaf(dev_f16_to_f32(xm[c]), muse_lora_elem_to_f32(arow[c]), acc);
+    const uint16_t* xbase = x_f16 + static_cast<size_t>(m0) * in_dim;
+    if (cnt == 8) {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = muse_lora_elem_to_f32(arow[c]);
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+          acc[i] = fmaf(dev_f16_to_f32(xbase[static_cast<size_t>(i) * in_dim + c]), aw, acc[i]);
+        }
+      }
+    } else {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = muse_lora_elem_to_f32(arow[c]);
+        for (int32_t i = 0; i < cnt; ++i) {
+          acc[i] = fmaf(dev_f16_to_f32(xbase[static_cast<size_t>(i) * in_dim + c]), aw, acc[i]);
+        }
+      }
     }
   }
-  acc = muse_wave_sum(acc);
-  __shared__ float s_w[8];
-  if (lane == 0) s_w[wave] = acc;
+
+  __shared__ float s_w[8][8];
+  for (int32_t i = 0; i < cnt; ++i) {
+    const float ws = muse_wave_sum(acc[i]);
+    if (lane == 0) s_w[i][wave] = ws;
+  }
   __syncthreads();
-  if (tid < 8) {
-    float tot = muse_wave_sum((tid < 8) ? s_w[tid] : 0.0f);
-    if (tid == 0) z_f32[static_cast<size_t>(m) * rank + r] = tot;
+  if (wave < cnt) {
+    const float tot = muse_wave_sum((lane < 8) ? s_w[wave][lane] : 0.0f);
+    if (lane == 0) z_f32[static_cast<size_t>(m0 + wave) * rank + r] = tot;
   }
 }
 
@@ -6035,31 +6066,51 @@ __device__ __forceinline__ void muse_lora_up_add_body(
     int32_t out_dim,
     int32_t rank,
     float lora_scale) {
-  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 8;
+  const int32_t cnt = min(8, M - m0);
+  if (cnt <= 0) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t o = static_cast<int32_t>(blockIdx.x) * 16 + (tid >> 3);
   const int32_t l8 = tid & 7;
-  if (m >= M) return;
 
-  __shared__ float s_z[256];
-  const float* zm = z_f32 + static_cast<size_t>(m) * rank;
-  for (int32_t r = tid; r < rank && r < 256; r += 128) {
-    s_z[r] = zm[r];
+  __shared__ float s_z[8][256];
+  const int32_t r_smem = min(rank, 256);
+  for (int32_t i = 0; i < cnt; ++i) {
+    const float* zm = z_f32 + static_cast<size_t>(m0 + i) * rank;
+    for (int32_t r = tid; r < r_smem; r += 128) {
+      s_z[i][r] = zm[r];
+    }
   }
   __syncthreads();
 
   if (o >= out_dim) return;
   const WeightT* brow = b_w + static_cast<size_t>(o) * rank;
-  float acc = 0.0f;
-  for (int32_t r = l8; r < rank; r += 8) {
-    const float zv = (r < 256) ? s_z[r] : zm[r];
-    acc = fmaf(zv, muse_lora_elem_to_f32(brow[r]), acc);
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  if (cnt == 8 && rank <= 256) {
+    for (int32_t r = l8; r < rank; r += 8) {
+      const float bw = muse_lora_elem_to_f32(brow[r]);
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        acc[i] = fmaf(s_z[i][r], bw, acc[i]);
+      }
+    }
+  } else {
+    for (int32_t r = l8; r < rank; r += 8) {
+      const float bw = muse_lora_elem_to_f32(brow[r]);
+      for (int32_t i = 0; i < cnt; ++i) {
+        const float zv = (r < 256) ? s_z[i][r] : z_f32[static_cast<size_t>(m0 + i) * rank + r];
+        acc[i] = fmaf(zv, bw, acc[i]);
+      }
+    }
   }
-  acc += __shfl_xor(acc, 4, 8);
-  acc += __shfl_xor(acc, 2, 8);
-  acc += __shfl_xor(acc, 1, 8);
-  if (l8 == 0) {
-    y[static_cast<size_t>(m) * y_stride + o] += acc * lora_scale;
+  for (int32_t i = 0; i < cnt; ++i) {
+    float v = acc[i];
+    v += __shfl_xor(v, 4, 8);
+    v += __shfl_xor(v, 2, 8);
+    v += __shfl_xor(v, 1, 8);
+    if (l8 == 0) {
+      y[static_cast<size_t>(m0 + i) * y_stride + o] += v * lora_scale;
+    }
   }
 }
 
