@@ -5957,8 +5957,11 @@ class MuseGlimmerEngine {
     sc_.soft_prob_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, probabilities);
     sc_.soft_cnt_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, counts);
     carve(M * sizeof(int32_t), sc_.argmax_off);
-    // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashSplitSlots (128) -> ~2.03 MiB total!
-    const size_t flash_heads = static_cast<size_t>(kFlashSplitSlots) * static_cast<size_t>(arch_.n_heads);
+    // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashSplitSlots (256);
+    // full-tree verify partials need 64 * kMuseVerifyKvSplits slots.
+    const size_t flash_heads =
+        static_cast<size_t>(std::max<int32_t>(kFlashSplitSlots, 64 * kMuseVerifyKvSplits)) *
+        static_cast<size_t>(arch_.n_heads);
     carve(flash_heads * static_cast<size_t>(arch_.head_dim) * sizeof(float), sc_.flash_o_off);
     carve(flash_heads * sizeof(float), sc_.flash_m_off);
     carve(flash_heads * sizeof(float), sc_.flash_l_off);
@@ -7622,6 +7625,10 @@ class MuseGlimmerEngine {
       while (p2 < runtime_n_splits && p2 * 2 <= cap_splits) p2 *= 2;
       n_splits_launch = std::min(cap_splits, std::max(p2, runtime_n_splits));
     }
+    const int32_t full_tree_n_splits =
+        (kMuseVerifyKvSplits > 4 && use_shared_tree64 && M == 64 && max_possible_seq >= 8192)
+            ? kMuseVerifyKvSplits
+            : n_splits_launch;
 
     // Populate graph_meta_buf_ whenever unified tree/meta kernels are active.
     // When prepopulated_gpu_tree is true, n_splits was uploaded prior to Stage 1
@@ -7856,7 +7863,7 @@ class MuseGlimmerEngine {
       cache_key.M = M;
       cache_key.forward_mode = static_cast<int32_t>(mode);
       cache_key.n_logit_rows = n_logit_rows;
-      cache_key.n_splits_bucket = n_splits_launch;
+      cache_key.n_splits_bucket = full_tree_n_splits;
       cache_key.use_tq4 = tq4 ? 1u : 0u;
       cache_key.dflash_tap = capture_df ? 1u : 0u;
       cache_key.has_lora = apply_lora ? 1u : 0u;
@@ -8729,7 +8736,10 @@ class MuseGlimmerEngine {
 #endif
           } else if (use_graph_meta) {
             if (use_shared_tree64) {
-              const bool use_sp = (n_splits_launch > 1);
+              const int32_t full_n_splits = (swa_win == 0) ? full_tree_n_splits : n_splits_launch;
+              const uint64_t dev_nsplits_wide_va =
+                  (full_n_splits != n_splits_launch) ? 0ull : dev_nsplits_va;
+              const bool use_sp = (full_n_splits > 1);
               const uint64_t op_va = use_sp ? sc_va(sc_.flash_o_off) : 0ull;
               const uint64_t mp_va = use_sp ? sc_va(sc_.flash_m_off) : 0ull;
               const uint64_t lp_va = use_sp ? sc_va(sc_.flash_l_off) : 0ull;
@@ -8737,7 +8747,7 @@ class MuseGlimmerEngine {
                   k_.gqa16_tree_shared_tq4,
                   static_cast<uint32_t>(arch_.n_kv_heads),
                   static_cast<uint32_t>((M + 7) / 8),
-                  static_cast<uint32_t>(n_splits_launch),
+                  static_cast<uint32_t>(full_n_splits),
                   256, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
@@ -8746,7 +8756,7 @@ class MuseGlimmerEngine {
                            kp.push_ptr(dev_rope_va, err) && kp.push_ptr(dev_base_va, err) &&
                            kp.push_ptr(dev_mask64_va, err) &&
                            kp.push_ptr(dev_rbp_va, err) && kp.push_ptr(dev_rto_va, err) &&
-                           kp.push_ptr(dev_rtl_va, err) && kp.push_ptr(dev_nsplits_va, err) &&
+                           kp.push_ptr(dev_rtl_va, err) && kp.push_ptr(dev_nsplits_wide_va, err) &&
                            kp.push_ptr(use_sp ? 0ull : sc_va(sc_.attn_out_off), err) &&
                            kp.push_ptr(use_sp ? 0ull : sc_va(sc_.act_f16_off), err) &&
                            kp.push_ptr(use_sp ? 0ull : sc_va(sc_.act_bf16_off), err) &&
@@ -8755,7 +8765,7 @@ class MuseGlimmerEngine {
                            kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
                            kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(swa_win, err) &&
                            kp.push<int32_t>(swa_cap, err) && kp.push<int32_t>(tq4_row_b, err) &&
-                           kp.push<int32_t>(n_splits_launch, err) && kp.push<int32_t>(is_bidir, err)
+                           kp.push<int32_t>(full_n_splits, err) && kp.push<int32_t>(is_bidir, err)
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
                            && kp.push<int32_t>(full_page_toks, err)
 #endif
@@ -8770,13 +8780,13 @@ class MuseGlimmerEngine {
                                  kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
                                  kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
                                  kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
-                                 kp.push_ptr(dev_nsplits_va, err) &&
+                                 kp.push_ptr(dev_nsplits_wide_va, err) &&
                                  kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
                                  kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
                                  kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
                                  kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_heads, err) &&
                                  kp.push<int32_t>(arch_.n_kv_heads, err) && kp.push<int32_t>(arch_.head_dim, err) &&
-                                 kp.push<int32_t>(n_splits_launch, err) &&
+                                 kp.push<int32_t>(full_n_splits, err) &&
                                  kp.push<int32_t>(1, err);
                         })) {
                 return false;
@@ -12196,6 +12206,14 @@ class MuseGlimmerEngine {
   }
 
   static constexpr int32_t kFlashSplitSlots = 256;
+  #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL && defined(ANNUL_MUSE_VERIFY_KV_SPLITS)
+    static constexpr int32_t kMuseVerifyKvSplits = ANNUL_MUSE_VERIFY_KV_SPLITS;
+  #else
+    static constexpr int32_t kMuseVerifyKvSplits = 4;
+  #endif
+    static_assert(kMuseVerifyKvSplits == 4 || kMuseVerifyKvSplits == 8 || kMuseVerifyKvSplits == 16 ||
+                      kMuseVerifyKvSplits == 32 || kMuseVerifyKvSplits == 64,
+                  "ANNUL_MUSE_VERIFY_KV_SPLITS must be 4, 8, 16, 32 or 64");
 
   struct ScratchOffsets {
     size_t tok_off = 0, h_off = 0, norm_f32_off = 0;
