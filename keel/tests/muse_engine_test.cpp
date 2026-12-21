@@ -3028,9 +3028,14 @@ void run_linear_verify_test(
         const float l_ref = row[ref_tok];
         const float r_lin = ref_lg[static_cast<size_t>(lin_argmax[static_cast<size_t>(i)])];
         const float r_ref = ref_lg[static_cast<size_t>(ref_tok)];
+        if (!(std::fabs(l_lin - l_ref) <= tol && std::fabs(r_ref - r_lin) <= tol)) {
+          std::fprintf(stderr, "[%s] L=%d keep=%d row=%d linear_gap=%.6g serial_gap=%.6g tol=%.6g\n",
+                       label, L, keep, i, l_lin - l_ref, r_ref - r_lin, tol);
+        }
         assert(std::fabs(l_lin - l_ref) <= tol && std::fabs(r_ref - r_lin) <= tol);
       }
     }
+    if (!(worst_diff <= tol)) std::fprintf(stderr, "[%s] L=%d keep=%d max=%.6g tol=%.6g\n", label, L, keep, worst_diff, tol);
     assert(worst_diff <= tol);
 
     // 5. Commit partial/full prefix (zero KV copy) and prove subsequent token-by-token decode is intact
@@ -3727,6 +3732,9 @@ void run_batched_solospec_test(
           for (size_t i = 0; i < ref_dh.size(); ++i) {
             out.md_dr_seq = std::max(out.md_dr_seq, std::fabs(dr_h[h_off + i] - ref_dh[i]));
           }
+        }
+        if (!(out.md_dr_seq <= seq_tol)) {
+          std::fprintf(stderr, "[%s] batch=%d width=%d draft_err=%.6g tol=%.6g\n", tag, B, W, out.md_dr_seq, seq_tol);
         }
         assert(out.md_dr_seq <= seq_tol);
       }
@@ -4702,7 +4710,10 @@ void run_batched_solospec_tail_fusion_test(
       assert(eng_t.prefill_slot(s, prompts[s], anc[s], nullptr, terr));
       c2_seq[s].push_back(anc[s]);
     }
-    while (c2_seq[0].size() < ref_seq[0].size() && c2_seq[1].size() < ref_seq[1].size()) {
+    // Measure an equal prefix for both owners. One step can emit more than
+    // the remaining observation horizon, and the two owners need not finish
+    // on the same tick.
+    while (c2_seq[0].size() < ref_seq[0].size() || c2_seq[1].size() < ref_seq[1].size()) {
       std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> reqs(2);
       for (int s = 0; s < 2; ++s) {
         reqs[s].slot_id = s; reqs[s].anchor_tok = anc[s]; reqs[s].max_nodes = 16; reqs[s].max_accept = 16; reqs[s].gumbel_seed = 42u + s;
@@ -4717,7 +4728,8 @@ void run_batched_solospec_tail_fusion_test(
     }
     size_t c2_vs_c1[2] = {0, 0};
     for (int s = 0; s < 2; ++s) {
-      const size_t n = std::min(c2_seq[s].size(), c1_seq[s].size());
+      const size_t n = ref_seq[s].size();
+      assert(c1_seq[s].size() >= n && c2_seq[s].size() >= n);
       while (c2_vs_c1[s] < n && c2_seq[s][c2_vs_c1[s]] == c1_seq[s][c2_vs_c1[s]]) ++c2_vs_c1[s];
       assert(c2_vs_c1[s] >= 8u);
     }

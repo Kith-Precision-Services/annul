@@ -8142,11 +8142,12 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     const bool want_mxfp4_q8 = true;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    // A fused draft reads the verifier's committed tap. Keep that tap in
-    // the same activation family as single-token decode, even for a long
-    // speculative chain. Ordinary prefill retains the wide Q8 option.
-    const bool want_mxfp4_q8 = M > 16 &&
-        !(mode == ForwardMode::LinearVerify && solospec_tail_fusion_loaded_);
+    // Packing neighboring sequences must not change a caller's activation
+    // representation. Keep the small-draft/tap path consistent with replay.
+    const bool verify_taps = mode == ForwardMode::LinearVerify && solospec_tail_fusion_loaded_;
+    const bool stacked_draft = is_batched &&
+        (mode == ForwardMode::SoloSpecDraft || mode == ForwardMode::LinearVerify);
+    const bool want_mxfp4_q8 = M > 16 && !verify_taps && !stacked_draft;
 #else
     const bool want_mxfp4_q8 = false;
 #endif
