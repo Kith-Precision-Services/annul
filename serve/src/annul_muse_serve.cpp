@@ -183,7 +183,7 @@ void print_usage(const char* argv0) {
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
-      << "  --dflash-live-tail     Keep only reachable assistant prefill chunks and sync batched fallback (opt-in)\n"
+      << "  --dflash-live-tail     Keep only reachable assistant prefill chunks and sync sampled fallback (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -3106,6 +3106,17 @@ bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
          job.req.max_tokens > job.n_gen;
 }
 
+// Never move a greedy caller from ordinary decode to a different verifier
+// arithmetic mid-request. Only sampled waves with a real tree peer can resume.
+struct DFlashFallback {
+  bool all_sampled = true;
+  bool has_peer = false;
+  void observe(const MuseJob& job, bool tree_peer) noexcept {
+    all_sampled &= job.need_sample;
+    has_peer |= tree_peer;
+  }
+  [[nodiscard]] bool can_resume() const noexcept { return all_sampled && has_peer; }
+};
 // A null entry requires ordinary decoding. Ties follow the scheduler's fair order.
 // Return an empty plan to preserve the existing fallback for unsupported waves.
 MuseTreeWave plan_muse_tree_wave(std::span<const int32_t> sids,
@@ -4668,6 +4679,7 @@ class MuseScheduler {
         size_t B = wave_size;
         bool mixed_tree = false;
         bool handled_batch = false;
+        DFlashFallback fallback;
         // 3b. Batched GPU 63/64-node Coupled Gumbel-Max tree verify (SoloSpec or DFlash-2, C=2..8 into ONE M<=64 pass!).
         const bool try_ss_tree_batch =
             engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
@@ -4692,6 +4704,9 @@ class MuseScheduler {
                 tree_job_eligible(job, job_needs_exact_lm_head(job)) &&
                 opts_.ctx - engine_.slot_pos(sid) >= layout.per_stream_nodes) {
               eligible[b] = &job.req.sampling;
+            }
+            if (try_df_tree_batch && opts_.dflash_live_tail && !opts_.mixed_tree) {
+              fallback.observe(job, eligible[b] != nullptr);
             }
           }
           const auto wave = plan_muse_tree_wave(active_sids,
@@ -5007,9 +5022,11 @@ class MuseScheduler {
           auto run_batch = [&]() {
             return want_sparse
                        ? engine_.decode_slots_batch_sparse(
-                             active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr)
+                             active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr,
+                             fallback.can_resume())
                        : engine_.decode_slots_batch(
-                             active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
+                             active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr,
+                             fallback.can_resume());
           };
           bool ok = run_batch();
           while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
@@ -6066,6 +6083,25 @@ bool test_muse_tree_wave() {
   first.req.stop_seqs.clear();
   first.req.offered_tool_names = {"read_file"};
   if (tree_job_eligible(first, false)) return false;
+  {
+    ParsedChatRequest sampled = seeded;
+    sampled.sampling.temperature = 1.0;
+    MuseJob peer("sampled", 4, {}, sampled, {});
+    seeded.sampling.temperature = 0.0;
+    MuseJob greedy("greedy", 5, {}, seeded, {});
+    DFlashFallback keep;
+    if (keep.can_resume()) return false;
+    keep.observe(peer, false);
+    if (keep.can_resume()) return false;
+    keep.observe(peer, true);
+    if (!keep.can_resume()) return false;
+    keep.observe(greedy, false);
+    if (keep.can_resume()) return false;
+    DFlashFallback reverse;
+    reverse.observe(greedy, true);
+    reverse.observe(peer, true);
+    if (reverse.can_resume()) return false;
+  }
 
   // A tool caller may be anywhere in a non-contiguous, rotated wave.
   const std::array<int32_t, 8> ids{19, 0, 12, 4, 6, 8, 7, 2};

@@ -1431,7 +1431,7 @@ class MuseGlimmerEngine {
       std::span<const int32_t> tokens,
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_all_logits,  // optional [B * vocab_size]
-      std::string& err) {
+      std::string& err, bool resume_sampled = false) {
     if (!model_loaded_) {
       err = "MuseGlimmerEngine: model not loaded";
       return false;
@@ -1447,7 +1447,7 @@ class MuseGlimmerEngine {
       out_argmax = {next_tok};
       return true;
     }
-    return forward_decode_slots_impl(slot_ids, tokens, out_argmax, out_all_logits, err);
+    return forward_decode_slots_impl(slot_ids, tokens, out_argmax, out_all_logits, err, resume_sampled);
   }
 
   // Prefill (or continue) a single slot with `tokens`, returning compact sparse top-K candidates
@@ -1483,7 +1483,7 @@ class MuseGlimmerEngine {
       SparseLogitsBatch& out_sparse,
       std::vector<float>* out_fallback_logits,
       bool& out_used_sparse,
-      std::string& err) {
+      std::string& err, bool resume_sampled = false) {
     out_sparse.clear();
     out_used_sparse = false;
     const int32_t B = static_cast<int32_t>(slot_ids.size());
@@ -1501,21 +1501,21 @@ class MuseGlimmerEngine {
     }
     if (!sl_ready_ || force_exact_lm_head_depth_ > 0 ||
         opts_.lm_head_shortlist_mode == MuseLmHeadShortlistMode::Off) {
-      return decode_slots_batch(slot_ids, tokens, out_argmax, out_fallback_logits, err);
+      return decode_slots_batch(slot_ids, tokens, out_argmax, out_fallback_logits, err, resume_sampled);
     }
 #if ANNUL_MUSE_HAS_GPU
     if (!model_loaded_) {
       err = "MuseGlimmerEngine: model not loaded";
       return false;
     }
-    if (!run_forward_aql(tokens, -1, slot_ids, B, out_argmax, out_fallback_logits, err,
-                         ForwardMode::Standard, nullptr, nullptr, nullptr, false, &out_sparse)) {
+    if (!forward_decode_slots_impl(slot_ids, tokens, out_argmax, out_fallback_logits, err,
+                                   resume_sampled, &out_sparse)) {
       return false;
     }
     out_used_sparse = out_sparse.valid();
     return true;
 #else
-    return decode_slots_batch(slot_ids, tokens, out_argmax, out_fallback_logits, err);
+    return decode_slots_batch(slot_ids, tokens, out_argmax, out_fallback_logits, err, resume_sampled);
 #endif
   }
 
@@ -4165,6 +4165,7 @@ class MuseGlimmerEngine {
   static_assert(sizeof(GraphMetaHost) == 4272u);
 
   enum class ForwardMode : uint8_t { Standard = 0, TreeVerify = 1, SoloSpecDraft = 2, LinearVerify = 3 };
+  enum class DFlashTaps : uint8_t { Default, DiscardOverwritten, ResumeSampled };
 
   struct GraphCacheKey {
     int32_t single_slot_id = 0;
@@ -7875,8 +7876,8 @@ class MuseGlimmerEngine {
       int32_t prepopulated_max_seq = 0,
       int32_t prepopulated_M = 0,
       bool skip_sparse_d2h = false,
-      bool discard_dflash_taps = false) {
-    const bool capture_df = dflash2_loaded_ && !discard_dflash_taps &&
+      DFlashTaps taps = DFlashTaps::Default) {
+    const bool capture_df = dflash2_loaded_ && taps != DFlashTaps::DiscardOverwritten &&
                             (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify);
     const bool is_batched = (single_slot_id < 0);
     const int32_t M = prepopulated_gpu_tree
@@ -10365,9 +10366,7 @@ class MuseGlimmerEngine {
         } else if (capture_df && static_cast<size_t>(l) < df_tap_index_.size()) {
           const int32_t ti = df_tap_index_[static_cast<size_t>(l)];
           if (ti >= 0) {
-            if (!opts_.dflash_live_tail || df_fc_.kind != DevMatKind::Mxfp4Soa) {
-              tap_va = df_tap_buf_.va + df_sc_.tap_f32_off + static_cast<size_t>(ti) * D * sizeof(float);
-            }
+            tap_va = df_tap_buf_.va + df_sc_.tap_f32_off + static_cast<size_t>(ti) * D * sizeof(float);
             tap_f16_va = df_tap_buf_.va + df_sc_.tap_f16_off + static_cast<size_t>(ti) * D * sizeof(uint16_t);
             tap_stride = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
           }
@@ -10759,7 +10758,7 @@ class MuseGlimmerEngine {
       } else {
         // A plain tick may be followed by a smaller tree cohort. Commit its
         // rows in the same slot order before publishing the target positions.
-        if (opts_.dflash_live_tail && capture_df && !capture_ss_tap &&
+        if (taps == DFlashTaps::ResumeSampled && capture_df && !capture_ss_tap &&
             std::all_of(batch_slots.begin(), batch_slots.end(), [&](int32_t sid) {
               return slot_dflash2_synced(sid);
             })) {
@@ -12669,7 +12668,8 @@ class MuseGlimmerEngine {
       int32_t skipped = 0) {
     if (!run_forward_aql(tokens, slot_id, {}, n_logit_rows, out_argmax, out_last_logits, err,
                          ForwardMode::Standard, nullptr, nullptr, nullptr, false, sparse,
-                         nullptr, {}, {}, nullptr, false, 0, 0, false, discard_taps)) return false;
+                         nullptr, {}, {}, nullptr, false, 0, 0, false,
+                         discard_taps ? DFlashTaps::DiscardOverwritten : DFlashTaps::Default)) return false;
     if (!dflash2_loaded_ || discard_taps) return true;
     const auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t n = static_cast<int32_t>(tokens.size());
@@ -12686,9 +12686,12 @@ class MuseGlimmerEngine {
       std::span<const int32_t> tokens,
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_all_logits,
-      std::string& err) {
+      std::string& err, bool resume_sampled, SparseLogitsBatch* sparse = nullptr) {
+    const auto taps = resume_sampled && opts_.dflash_live_tail
+        ? DFlashTaps::ResumeSampled : DFlashTaps::Default;
     return run_forward_aql(tokens, -1, slot_ids, static_cast<int32_t>(slot_ids.size()),
-                           out_argmax, out_all_logits, err);
+                           out_argmax, out_all_logits, err, ForwardMode::Standard, nullptr, nullptr,
+                           nullptr, false, sparse, nullptr, {}, {}, nullptr, false, 0, 0, false, taps);
   }
 
   static constexpr int32_t kFlashSplitSlots = 256;
@@ -13129,7 +13132,7 @@ class MuseGlimmerEngine {
       std::span<const int32_t> tokens,
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_all_logits,
-      std::string& err) {
+      std::string& err, bool /*resume_sampled*/) {
     const int32_t B = static_cast<int32_t>(slot_ids.size());
     out_argmax.resize(static_cast<size_t>(B));
     if (out_all_logits) out_all_logits->clear();
