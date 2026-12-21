@@ -86,6 +86,7 @@ struct CliOptions {
   std::string alias{"muse-glimmer-1.5"};
   int32_t ctx{131072};
   int32_t max_batch{512};
+  bool max_batch_set{false};
   int32_t slots{4};
   bool slots_set{false};
   int32_t slot_idle_ttl_s{1800};
@@ -110,6 +111,7 @@ struct CliOptions {
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
+  int32_t prefill_sparse_pages{0};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
@@ -173,6 +175,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -422,6 +425,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--prefill-sparse-pages") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) { err = "invalid --prefill-sparse-pages (expected 0..140)"; return false; }
+      opts.prefill_sparse_pages = static_cast<int32_t>(n);
     } else if (arg == "--port") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
@@ -431,6 +437,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--max-batch") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 4096) { err = "invalid --max-batch"; return false; }
       opts.max_batch = static_cast<int32_t>(n);
+      opts.max_batch_set = true;
     } else if (arg == "--slots") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
@@ -5313,6 +5320,28 @@ int run_benchmark(
     }
   }
 
+  // 1b. Cross-slot GPU KV prefix fork benchmark (clearly labeled separately from cold prefill):
+  // Forks slot 0's cached prompt directly on GPU into slot 1 + prefills 64 brand-new suffix tokens.
+  if (opts.slots >= 2 && opts.ctx >= 4096) {
+    const int32_t base_pp = (32768 + 80 <= opts.ctx) ? 32768 : 2048;
+    std::vector<int32_t> shared_prompt(static_cast<size_t>(base_pp) + 64u);
+    for (int32_t i = 0; i < base_pp; ++i) shared_prompt[static_cast<size_t>(i)] = 1000 + (i % 4096);
+    for (int32_t i = 0; i < 64; ++i) shared_prompt[static_cast<size_t>(base_pp + i)] = 5000 + i;
+    int32_t fork_tok = 0, cached_toks = 0;
+    const auto tf0 = std::chrono::steady_clock::now();
+    if (!engine.prefill_with_reuse(1, shared_prompt, fork_tok, cached_toks, nullptr, err)) {
+      std::cerr << "prefill fork failed: " << err << "\n";
+      return 1;
+    }
+    const double fork_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
+    const double eff_tps = (fork_ms > 0.0) ? (1000.0 * static_cast<double>(shared_prompt.size()) / fork_ms) : 0.0;
+    const std::string base_lbl = (base_pp == 32768) ? "32k" : std::to_string(base_pp);
+    std::cout << "  pp" << base_lbl << "+64 fork: " << std::fixed << std::setprecision(2)
+              << eff_tps << " eff tok/s  (" << fork_ms << " ms total, clone="
+              << engine.last_prefix_clone_ms() << " ms, cached=" << cached_toks
+              << "/" << shared_prompt.size() << ", next_tok=" << fork_tok << ")\n";
+  }
+
   // 2. Single-slot plain decode tg64 (B=1)
   int32_t knee_b = 0;
   double knee_tps = 0.0;
@@ -7188,6 +7217,19 @@ int main(int argc, char** argv) {
   kps::keel::MuseInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
+  if (!opts.max_batch_set) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    // Large UMA hosts (Strix Halo 128 GB): default max_batch=2048 cuts 32k weight DRAM reads 4x.
+    std::ifstream mifs("/proc/meminfo");
+    std::string mk, mu; uint64_t mkb = 0;
+    while (mifs >> mk >> mkb >> mu) {
+      if (mk == "MemAvailable:" && mu == "kB") {
+        if (mkb >= 40ull * 1024ull * 1024ull) opts.max_batch = 2048;
+        break;
+      }
+    }
+#endif
+  }
   init_opts.max_batch = opts.max_batch;
   const int32_t want_linear_rows = std::max(
       opts.ink_prompt_reuse ? opts.ink_prompt_max_verify : 0,
@@ -7216,6 +7258,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
