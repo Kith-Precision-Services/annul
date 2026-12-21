@@ -1173,15 +1173,20 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
   }
 
   if (req.target == "/v1/chat/completions" || req.target == "/completion" ||
-      req.target == "/v1/decide" || req.target == "/v1/advise") {
+      req.target == "/v1/decide" || req.target == "/v1/advise" ||
+      req.target == "/v1/systemone" || req.target == "/v1/decisions") {
     const bool is_completion = (req.target == "/completion");
     const bool is_decide = (req.target == "/v1/decide");
     const bool is_advise = (req.target == "/v1/advise");
+    const bool is_systemone = (req.target == "/v1/systemone");
+    const bool is_decisions = (req.target == "/v1/decisions");
     const auto& handler = is_completion ? completion_request_
                         : is_decide     ? decide_request_
                         : is_advise     ? advise_request_
+                        : is_systemone  ? systemone_request_
+                        : is_decisions ? decisions_request_
                                         : chat_request_;
-    const bool has_compat_chat = (!is_completion && !is_decide && !is_advise && static_cast<bool>(chat_));
+    const bool has_compat_chat = (!is_completion && !is_decide && !is_advise && !is_systemone && !is_decisions && static_cast<bool>(chat_));
     if (req.method != "POST") {
       reply(405, req.method + " is not allowed on " + req.target + "; POST is the only method "
                               "this edge implements for it");

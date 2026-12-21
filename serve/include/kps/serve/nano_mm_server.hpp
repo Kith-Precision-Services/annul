@@ -758,6 +758,12 @@ class NanoMmServer {
     edge.set_advise_request_handler([this](HttpRequest&& req) {
       return handle_advise_request(std::move(req));
     });
+    edge.set_systemone_request_handler([this](HttpRequest&& req) {
+      return handle_systemone_request(std::move(req));
+    });
+    edge.set_decisions_request_handler([this](HttpRequest&& req) {
+      return handle_decisions_request(std::move(req));
+    });
     edge.set_chat_request_handler([this](HttpRequest&& req) {
       return handle_chat_request(std::move(req));
     });
@@ -914,6 +920,377 @@ class NanoMmServer {
 
   ChatPathResult handle_advise_request(HttpRequest&& req) {
     return handle_decide_or_advise(std::move(req), true);
+  }
+
+  // POST /v1/systemone (TypeSafe/Jev format): translate to the shared decide
+  // pipeline, then remap answers to the systemone shape. The forward-pass /
+  // permutation / loop pipeline lives once in handle_decide_or_advise.
+  ChatPathResult handle_systemone_request(HttpRequest&& req) {
+    if (!initialized_) {
+      return error_result(503, "NanoMmServer is not initialized", "service_unavailable");
+    }
+    kps::keel::gemma4::JsonValue root;
+    std::string jerr;
+    if (!kps::keel::gemma4::parse_json(req.body_view(), root, jerr) || !root.as_object()) {
+      return error_result(400, "request body must be a valid JSON object", "invalid_request_error");
+    }
+    const auto state = root.get_str("state").value_or(root.get_str("input").value_or(std::string_view{}));
+    if (state.empty()) {
+      return error_result(400, "'state' (or 'input') must be a non-empty string", "invalid_request_error");
+    }
+    const auto* qobj = root.get("questions") ? root.get("questions")->as_object() : nullptr;
+    if (!qobj || qobj->empty()) {
+      return error_result(400, "'questions' must be a non-empty JSON object", "invalid_request_error");
+    }
+    // Build the translated decide request, preserving request order of questions.
+    std::string body = "{\"state\":" + json_quote(state) + ",\"questions\":{";
+    bool first_q = true;
+    for (const auto& [qid, qv] : *qobj) {
+      if (!qv.as_object()) {
+        return error_result(400, "question '" + qid + "' must be a JSON object", "invalid_request_error");
+      }
+      const std::string qtype = std::string(qv.get_str("type").value_or(""));
+      if (qtype != "choice" && qtype != "noul" && qtype != "score") {
+        return error_result(400, "question '" + qid + "' has unknown type '" + qtype + "'",
+                            "invalid_request_error");
+      }
+      std::string ask = std::string(qv.get_str("instructions").value_or(""));
+      const auto* crit = qv.get("criteria");
+      std::string crit_json;
+      if (qtype == "choice") {
+        if (!crit || crit->is_null()) {
+          return error_result(400, "question '" + qid + "' requires 'criteria'", "invalid_request_error");
+        }
+        if (const auto* co = crit->as_object()) {
+          // Fallback: {"options": [...]} list of keys.
+          if (const auto opts_it = co->find("options"); opts_it != co->end()) {
+            const auto* arr = opts_it->second.as_array();
+            if (!arr || arr->empty()) {
+              return error_result(400, "question '" + qid + "' has empty choices", "invalid_request_error");
+            }
+            crit_json = "{";
+            bool first_c = true;
+            for (const auto& v : *arr) {
+              if (!first_c) crit_json.push_back(',');
+              first_c = false;
+              crit_json += json_quote(json_value_to_str(v)) + ":\"\"";
+            }
+            crit_json.push_back('}');
+          } else {
+            crit_json = "{";
+            bool first_c = true;
+            for (const auto& [k, v] : *co) {
+              std::string desc, ex;
+              if (!sys1_crit_desc(v, desc, ex)) {
+                return error_result(400, "question '" + qid + "' has malformed criteria for '" + k + "'",
+                                    "invalid_request_error");
+              }
+              if (!ex.empty()) ask += " Examples: " + ex;
+              if (!first_c) crit_json.push_back(',');
+              first_c = false;
+              crit_json += json_quote(k) + ":" + json_quote(desc);
+            }
+            crit_json.push_back('}');
+          }
+        } else if (const auto* arr = crit->as_array()) {
+          if (arr->empty()) {
+            return error_result(400, "question '" + qid + "' has empty choices", "invalid_request_error");
+          }
+          crit_json = "{";
+          bool first_c = true;
+          for (const auto& v : *arr) {
+            if (!first_c) crit_json.push_back(',');
+            first_c = false;
+            crit_json += json_quote(json_value_to_str(v)) + ":\"\"";
+          }
+          crit_json.push_back('}');
+        } else {
+          return error_result(400, "question '" + qid + "' requires object or array 'criteria'",
+                              "invalid_request_error");
+        }
+        if (crit_json == "{}") {
+          return error_result(400, "question '" + qid + "' has empty choices", "invalid_request_error");
+        }
+      } else if (qtype == "score") {
+        const kps::keel::gemma4::JsonValue::Array* levels = nullptr;
+        if (crit && crit->as_object()) levels = crit->get("levels") ? crit->get("levels")->as_array() : nullptr;
+        if (!levels || levels->empty()) {
+          return error_result(400, "question '" + qid + "' requires non-empty criteria.levels",
+                              "invalid_request_error");
+        }
+        crit_json = "[";
+        bool first_c = true;
+        for (const auto& v : *levels) {
+          if (!first_c) crit_json.push_back(',');
+          first_c = false;
+          crit_json += json_quote(json_value_to_str(v));
+        }
+        crit_json.push_back(']');
+      } else {  // noul
+        if (crit && crit->as_object()) {
+          crit_json = "{";
+          bool first_c = true;
+          for (const auto& [k, v] : *crit->as_object()) {
+            if (!first_c) crit_json.push_back(',');
+            first_c = false;
+            crit_json += json_quote(k) + ":" + json_quote(json_value_to_str(v));
+          }
+          crit_json.push_back('}');
+        }
+      }
+      if (!first_q) body.push_back(',');
+      first_q = false;
+      body += json_quote(qid) + ":{\"type\":" + json_quote(qtype) + ",\"ask\":" + json_quote(ask);
+      if (!crit_json.empty()) body += ",\"criteria\":" + crit_json;
+      body.push_back('}');
+    }
+    body += "}}";
+    HttpRequest sub;
+    sub.method = "POST";
+    sub.target = "/v1/decide";
+    sub.body = std::move(body);
+    sub.transport_cancelled = req.transport_cancelled;
+    auto res = handle_decide_or_advise(std::move(sub), false);
+    if (res.http_status != 200) return res;
+    kps::keel::gemma4::JsonValue resp;
+    if (!kps::keel::gemma4::parse_json(res.body, resp, jerr) || !resp.as_object()) {
+      return error_result(500, "decide pipeline returned an unparseable response", "engine_error");
+    }
+    const auto* answers = resp.get("answers") ? resp.get("answers")->as_object() : nullptr;
+    if (!answers) return error_result(500, "decide pipeline returned no answers", "engine_error");
+    std::string out = "{\"model\":" + json_quote(cfg_.model_alias) + ",\"answers\":{";
+    bool first_a = true;
+    for (const auto& [qid, qv] : *qobj) {
+      const auto it = answers->find(qid);
+      if (it == answers->end()) {
+        return error_result(500, "decide pipeline returned no answer for '" + qid + "'", "engine_error");
+      }
+      const auto& src = it->second;
+      const std::string qtype = std::string(qv.get_str("type").value_or(""));
+      if (!first_a) out.push_back(',');
+      first_a = false;
+      out += json_quote(qid) + ":";
+      if (qtype == "noul") {
+        const double pyes = src.get_f64("noul").value_or(0.0);
+        const double pno = 1.0 - pyes;
+        out += "{\"type\":\"noul\",\"value\":" + json_double(pyes) +
+               ",\"probability\":" + json_double(pyes) +
+               ",\"choice\":" + json_quote(pyes >= pno ? "yes" : "no") +
+               ",\"probabilities\":{\"yes\":" + json_double(pyes) + ",\"no\":" + json_double(pno) +
+               "},\"confidence\":" + json_double(std::max(pyes, pno)) + "}";
+      } else if (qtype == "score") {
+        const auto* probs = src.get("probabilities") ? src.get("probabilities")->as_object() : nullptr;
+        const auto* legend = src.get("legend") ? src.get("legend")->as_object() : nullptr;
+        std::string best_level;
+        double best_p = -1.0;
+        std::string prob_json = "{";
+        bool first_p = true;
+        if (probs) {
+          for (const auto& [idx, pv] : *probs) {
+            const double p = pv.as_number() ?  *pv.as_number() : 0.0;
+            const std::string lvl =
+                (legend && legend->count(idx)) ? json_value_to_str(legend->at(idx)) : idx;
+            if (p > best_p) { best_p = p; best_level = lvl; }
+            if (!first_p) prob_json.push_back(',');
+            first_p = false;
+            prob_json += json_quote(lvl) + ":" + json_double(p);
+          }
+        }
+        prob_json.push_back('}');
+        out += "{\"type\":\"score\",\"score\":" + json_quote(best_level) +
+               ",\"choice\":" + json_quote(best_level) +
+               ",\"probabilities\":" + prob_json +
+               ",\"confidence\":" + json_double(std::max(0.0, best_p)) + "}";
+      } else {
+        const auto* probs = src.get("probabilities") ? src.get("probabilities")->as_object() : nullptr;
+        std::string prob_json = "{";
+        bool first_p = true;
+        if (probs) {
+          for (const auto& [k, pv] : *probs) {
+            if (!first_p) prob_json.push_back(',');
+            first_p = false;
+            prob_json += json_quote(k) + ":" + json_double(pv.as_number() ?  *pv.as_number() : 0.0);
+          }
+        }
+        prob_json.push_back('}');
+        out += "{\"type\":\"choice\",\"choice\":" +
+               json_quote(src.get_str("choice").value_or("")) +
+               ",\"probabilities\":" + prob_json +
+               ",\"confidence\":" + json_double(src.get_f64("confidence").value_or(0.0)) + "}";
+      }
+    }
+    out += "},\"usage\":{\"input_tokens\":" +
+           std::to_string(resp.get("usage") ? resp.get("usage")->get_i64("input_tokens").value_or(0) : 0) +
+           ",\"output_tokens\":0}}";
+    ChatPathResult r;
+    r.http_status = 200;
+    r.body = std::move(out);
+    return r;
+  }
+
+  // POST /v1/decisions (OpenAI Decisions format): same shared pipeline as
+  // /v1/systemone; answers are an array in request order.
+  ChatPathResult handle_decisions_request(HttpRequest&& req) {
+    if (!initialized_) {
+      return error_result(503, "NanoMmServer is not initialized", "service_unavailable");
+    }
+    kps::keel::gemma4::JsonValue root;
+    std::string jerr;
+    if (!kps::keel::gemma4::parse_json(req.body_view(), root, jerr) || !root.as_object()) {
+      return error_result(400, "request body must be a valid JSON object", "invalid_request_error");
+    }
+    const auto state = root.get_str("input").value_or(root.get_str("state").value_or(std::string_view{}));
+    if (state.empty()) {
+      return error_result(400, "'input' (or 'state') must be a non-empty string", "invalid_request_error");
+    }
+    const auto* qarr = root.get("questions") ? root.get("questions")->as_array() : nullptr;
+    if (!qarr || qarr->empty()) {
+      return error_result(400, "'questions' must be a non-empty array", "invalid_request_error");
+    }
+    struct DecQ { std::string name, type, ask; std::vector<std::pair<std::string, std::string>> choices; };
+    std::vector<DecQ> parsed;
+    for (const auto& qv : *qarr) {
+      if (!qv.as_object()) {
+        return error_result(400, "each question must be a JSON object", "invalid_request_error");
+      }
+      DecQ dq;
+      dq.name = std::string(qv.get_str("name").value_or(""));
+      dq.type = std::string(qv.get_str("type").value_or(""));
+      dq.ask = std::string(qv.get_str("instructions").value_or(qv.get_str("ask").value_or("")));
+      if (dq.name.empty()) {
+        return error_result(400, "each question requires a 'name'", "invalid_request_error");
+      }
+      if (dq.type != "choice" && dq.type != "noul" && dq.type != "score") {
+        return error_result(400, "question '" + dq.name + "' has unknown type '" + dq.type + "'",
+                            "invalid_request_error");
+      }
+      if (const auto* carr = qv.get("choices") ? qv.get("choices")->as_array() : nullptr) {
+        for (const auto& cv : *carr) {
+          if (!cv.as_object()) {
+            return error_result(400, "question '" + dq.name + "' has malformed 'choices'",
+                                "invalid_request_error");
+          }
+          dq.choices.emplace_back(std::string(cv.get_str("value").value_or("")),
+                                   std::string(cv.get_str("description").value_or("")));
+        }
+      }
+      if (dq.type != "noul" && dq.choices.empty()) {
+        return error_result(400, "question '" + dq.name + "' has empty choices", "invalid_request_error");
+      }
+      for (const auto& [v, _] : dq.choices) {
+        if (v.empty()) {
+          return error_result(400, "question '" + dq.name + "' has a choice with no value",
+                              "invalid_request_error");
+        }
+      }
+      parsed.push_back(std::move(dq));
+    }
+    std::string body = "{\"state\":" + json_quote(state) + ",\"questions\":{";
+    for (size_t i = 0; i < parsed.size(); ++i) {
+      if (i) body.push_back(',');
+      const auto& dq = parsed[i];
+      body += json_quote(dq.name) + ":{\"type\":" + json_quote(dq.type) + ",\"ask\":" + json_quote(dq.ask);
+      if (!dq.choices.empty()) {
+        body += ",\"criteria\":{";
+        for (size_t j = 0; j < dq.choices.size(); ++j) {
+          if (j) body.push_back(',');
+          body += json_quote(dq.choices[j].first) + ":" + json_quote(dq.choices[j].second);
+        }
+        body.push_back('}');
+      }
+      body.push_back('}');
+    }
+    body += "}}";
+    HttpRequest sub;
+    sub.method = "POST";
+    sub.target = "/v1/decide";
+    sub.body = std::move(body);
+    sub.transport_cancelled = req.transport_cancelled;
+    auto res = handle_decide_or_advise(std::move(sub), false);
+    if (res.http_status != 200) return res;
+    kps::keel::gemma4::JsonValue resp;
+    if (!kps::keel::gemma4::parse_json(res.body, resp, jerr) || !resp.as_object()) {
+      return error_result(500, "decide pipeline returned an unparseable response", "engine_error");
+    }
+    const auto* answers = resp.get("answers") ? resp.get("answers")->as_object() : nullptr;
+    if (!answers) return error_result(500, "decide pipeline returned no answers", "engine_error");
+    std::string out = "{\"model\":" + json_quote(cfg_.model_alias) + ",\"answers\":[";
+    for (size_t i = 0; i < parsed.size(); ++i) {
+      if (i) out.push_back(',');
+      const auto& dq = parsed[i];
+      const auto it = answers->find(dq.name);
+      if (it == answers->end()) {
+        return error_result(500, "decide pipeline returned no answer for '" + dq.name + "'", "engine_error");
+      }
+      const auto& src = it->second;
+      if (dq.type == "noul") {
+        const double pyes = src.get_f64("noul").value_or(0.0);
+        const double pno = 1.0 - pyes;
+        out += "{\"type\":\"noul\",\"name\":" + json_quote(dq.name) +
+               ",\"value\":" + json_double(pyes) +
+               ",\"probability\":" + json_double(pyes) +
+               ",\"choice\":" + json_quote(pyes >= pno ? "yes" : "no") +
+               ",\"probabilities\":[{\"value\":\"yes\",\"probability\":" + json_double(pyes) +
+               "},{\"value\":\"no\",\"probability\":" + json_double(pno) + "}]," +
+               "\"confidence\":" + json_double(std::max(pyes, pno)) + "}";
+      } else {
+        const auto* probs = src.get("probabilities") ? src.get("probabilities")->as_object() : nullptr;
+        std::string prob_json = "[";
+        bool first_p = true;
+        std::string best_key;
+        double best_p = -1.0;
+        if (probs) {
+          for (const auto& [k, pv] : *probs) {
+            const double p = pv.as_number() ?  *pv.as_number() : 0.0;
+            if (p > best_p) { best_p = p; best_key = k; }
+            if (!first_p) prob_json.push_back(',');
+            first_p = false;
+            prob_json += "{\"value\":" + json_quote(k) + ",\"probability\":" + json_double(p) + "}";
+          }
+        }
+        prob_json.push_back(']');
+        out += "{\"type\":" + json_quote(dq.type) + ",\"name\":" + json_quote(dq.name) +
+               ",\"choice\":" + json_quote(src.get_str("choice").value_or(best_key));
+        if (dq.type == "score") {
+          out += ",\"score\":" + json_quote(src.get_str("choice").value_or(best_key));
+        }
+        out += ",\"probabilities\":" + prob_json +
+               ",\"confidence\":" + json_double(std::max(0.0, best_p)) + "}";
+      }
+    }
+    out += "],\"usage\":{\"input_tokens\":" +
+           std::to_string(resp.get("usage") ? resp.get("usage")->get_i64("input_tokens").value_or(0) : 0) +
+           ",\"output_tokens\":0}}";
+    ChatPathResult r;
+    r.http_status = 200;
+    r.body = std::move(out);
+    return r;
+  }
+
+  // Extract a choice description: plain string, or {"what": ..., "examples": [...]}.
+  // Appends "e1; e2" to examples_out when examples are present.
+  static bool sys1_crit_desc(const kps::keel::gemma4::JsonValue& v, std::string& desc, std::string& examples_out) {
+    if (const auto* s = v.as_string()) { desc = *s; return true; }
+    if (const auto* o = v.as_object()) {
+      if (const auto w = o->find("what"); w != o->end()) {
+        if (const auto* s = w->second.as_string()) desc = *s;
+        else desc = json_value_to_str(w->second);
+        if (const auto e = o->find("examples"); e != o->end()) {
+          if (const auto* arr = e->second.as_array()) {
+            bool first = true;
+            for (const auto& ex : *arr) {
+              if (!first) examples_out += "; ";
+              first = false;
+              examples_out += json_value_to_str(ex);
+            }
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+    if (v.is_null()) { desc.clear(); return true; }
+    return false;
   }
 
   ChatPathResult handle_chat_request(HttpRequest&& http_req) {
