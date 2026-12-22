@@ -308,6 +308,38 @@ void test_a_branch_waits_for_its_own_window(Seat& s) {
   std::printf("[PASS] a branch waits for a window of its own\n");
 }
 
+// A page another slot already read is cloned on the GPU where the module can: AQL and CUDA.
+void test_a_clone_claims_only_what_was_copied(Seat& s) {
+  const Toks asked = page(60, 1);
+  s.read(1, page(90, 9));  // another conversation, whose rows are still in slot 1's ring
+  s.read(0, asked);
+  const Toks forked = join(asked, page(3, 5));
+  const auto clone = s.read(1, forked);
+  if (clone.warm == 0) {
+    std::printf("[SKIP] this module cannot clone a page\n");
+    return;
+  }
+  assert(clone.warm == 60 && s.engine.slot_dflash2_synced(1));
+  assert(clone.logits == s.read(0, forked).logits);  // the donor's own page, bit for bit
+  // Cut back past the one window that was copied, it would read the other conversation's rows.
+  const Toks branch = join(Toks(asked.begin(), asked.begin() + 55), page(2, 6));
+  const auto r = s.read(1, branch);
+  assert(r.warm >= 55);
+  assert_same_mind(r, s.afresh(branch));
+
+  // Cloned from a page whose assistant fell behind, it waits for a window as that page would.
+  const Toks said = s.write_in_company(s.read(0, asked).next, 40);
+  const Toks turn = join(join(asked, said), page(3, 5));
+  const auto want = s.afresh(turn);
+  s.engine.reset_slot(2);
+  const auto late = s.read(2, turn);
+  assert(late.warm == 100 && !s.engine.slot_dflash2_synced(2));
+  assert_same_mind(late, want);
+  s.write_alone(2, late.next, 5);
+  assert(s.engine.slot_dflash2_synced(2));
+  std::printf("[PASS] a cloned page claims only the rows that were copied\n");
+}
+
 // The assistant's window is the longer one here, so its ring can lose rows the target's still holds.
 constexpr Shape kLongAssistant{256, 472, 512};
 
@@ -379,6 +411,7 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page);
   on_a_fresh_seat(test_a_resuming_batch_brings_the_assistant_back, kServed);
   on_a_fresh_seat(test_a_branch_waits_for_its_own_window);
+  on_a_fresh_seat(test_a_clone_claims_only_what_was_copied);
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);
   return 0;
 }

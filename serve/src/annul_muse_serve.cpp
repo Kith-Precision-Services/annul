@@ -121,6 +121,7 @@ struct CliOptions {
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
+  int32_t prefix_snapshots{0};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
   bool dflash_resume_sampled{false};
@@ -192,6 +193,8 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --prefix-snapshots <N> Keep copies of up to N read prompts, 0..8, dropped before any slot's page (default: 0)\n"
+      << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
       << "  --draft-with-tools     Draft for requests that offer tools too, each word judged by the tool rule (opt-in)\n"
@@ -456,6 +459,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--prefix-snapshots") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 8) {
+        err = "invalid --prefix-snapshots (expected 0..8)";
+        return false;
+      }
+      opts.prefix_snapshots = static_cast<int32_t>(n);
     } else if (arg == "--prefill-sparse-pages") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) {
@@ -7964,6 +7974,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.hsaco_path = opts.hsaco_path;
