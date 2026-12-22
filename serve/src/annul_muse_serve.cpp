@@ -3748,8 +3748,10 @@ class MuseScheduler {
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
+      // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
       choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
-                    engine_.reusable_prefix_len(s, job.ptoks, may_draft(job)), snaps[static_cast<size_t>(s)].last_used_seq});
+                    engine_.reusable_prefix_len(s, job.ptoks, /*may_draft=*/false),
+                    snaps[static_cast<size_t>(s)].last_used_seq});
     }
     return choice.slot();
   }

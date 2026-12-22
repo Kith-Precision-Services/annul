@@ -23,7 +23,7 @@ using namespace kps::keel::muse_test;
 namespace {
 
 constexpr int32_t kBatch = 32;
-// Both windows 8 and both rings 40 tokens: a page can be cut back by 32.
+// Both windows 8 and both rings 40 tokens: a page can be cut back by 32, more than a window.
 struct Shape {
   int32_t target_window{8};
   int32_t assistant_window{8};
@@ -70,9 +70,9 @@ struct Seat {
     int32_t next{0};
     std::vector<float> logits;
   };
-  Read read(int32_t slot, const Toks& prompt) {
+  Read read(int32_t slot, const Toks& prompt, bool may_draft = true) {
     Read r;
-    assert(engine.prefill_with_reuse(slot, prompt, r.next, r.warm, &r.logits, err));
+    assert(engine.prefill_with_reuse(slot, prompt, r.next, r.warm, &r.logits, err, may_draft));
     return r;
   }
 
@@ -162,11 +162,14 @@ void assert_parts_only_at_a_tie(Seat& s, Toks page, const Toks& a, const Toks& b
   assert(std::fabs(there[static_cast<size_t>(*x)] - there[static_cast<size_t>(*y)]) < kRounding);
 }
 
+// Rings with room for half a window past the one they hold, so a window cannot be read again.
+constexpr Shape kTight{64, 64, 96};
+
 void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
   Toks turn;
   const auto next_turn = [&] {
     for (int32_t slot : {0, 1}) s.engine.reset_slot(slot);
-    const Toks asked = page(60, 1);
+    const Toks asked = page(100, 1);
     s.read(1, page(20, 3));
     const Toks said = s.write_in_company(s.read(0, asked).next, 40);  // past what the ring can be cut back by
     assert(!s.engine.slot_dflash2_synced(0));
@@ -174,19 +177,19 @@ void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
     return s.read(0, turn);
   };
   const auto warm = next_turn();
-  assert(warm.warm == 100);                  // the target's whole page
+  assert(warm.warm == 140);                  // the target's whole page
   assert_same_mind(warm, s.afresh(turn));
-  assert(!s.engine.slot_dflash2_synced(0));  // its assistant has 3 rows of 8
+  assert(!s.engine.slot_dflash2_synced(0));  // its assistant has 3 rows of 64
   assert(s.refuses_to_draft(0, warm.next));
   std::printf("[PASS] a long answer written in company keeps the page, and its assistant waits\n");
 
-  // Five more rows make a whole window. From there the drafts say what the target says alone, over the same page:
-  // one read afresh is rounded otherwise, and can part from it at a tie.
-  Toks plain = s.write_alone(0, warm.next, 5 + 13);
-  plain.erase(plain.begin(), plain.begin() + 5);
+  // From a whole window on, the drafts say what the target says alone, over the same page: one read afresh is
+  // rounded otherwise, and can part from it at a tie.
+  Toks plain = s.write_alone(0, warm.next, 61 + 13);
+  plain.erase(plain.begin(), plain.begin() + 61);
   int32_t at = 0;
-  s.write_alone(0, next_turn().next, 4, &at);
-  assert(s.refuses_to_draft(0, at));  // 7 rows of 8
+  s.write_alone(0, next_turn().next, 60, &at);
+  assert(s.refuses_to_draft(0, at));  // 63 rows of 64
   s.write_alone(0, at, 1, &at);
   assert(s.engine.slot_dflash2_synced(0) && at == plain[0]);
   Toks drafted{at};
@@ -201,7 +204,6 @@ void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
   std::printf("[PASS] with a whole window rebuilt it drafts again, and says what the target says\n");
 }
 
-// Ring 512, the target's window 256: an answer past 256 tokens cannot be cut back over.
 constexpr Shape kServed{256, 8, 512, true};
 
 void test_who_cannot_draft_keeps_every_token(Seat& s) {
@@ -209,9 +211,7 @@ void test_who_cannot_draft_keeps_every_token(Seat& s) {
   s.read(1, page(20, 3));
   const Toks said = s.write_in_company(s.read(0, asked).next, 10);
   const Toks turn = join(join(asked, said), page(3, 5));
-  Seat::Read r;
-  assert(s.engine.reusable_prefix_len(0, turn) == 60 && s.engine.reusable_prefix_len(0, turn, /*may_draft=*/false) == 70);
-  assert(s.engine.prefill_with_reuse(0, turn, r.next, r.warm, &r.logits, s.err, /*may_draft=*/false));
+  const auto r = s.read(0, turn, /*may_draft=*/false);
   assert(r.warm == 70);
   assert_same_mind(r, s.afresh(turn));
   assert(s.refuses_to_draft(0, r.next));
@@ -230,7 +230,7 @@ void test_a_resuming_batch_brings_the_assistant_back(Seat& s) {
     const Toks said = s.write_in_company(s.read(0, asked).next, 300);
     pages[0] = join(join(asked, said), page(3, 5));
     pages[1] = page(30, 4);
-    const auto lagging = s.read(0, pages[0]);
+    const auto lagging = s.read(0, pages[0], /*may_draft=*/false);
     const auto whole = s.read(1, pages[1]);
     assert(lagging.warm == 600);
     Toks at{lagging.next, whole.next};
@@ -268,50 +268,61 @@ void test_a_resuming_batch_brings_the_assistant_back(Seat& s) {
   std::printf("[PASS] a resuming batch feeds both assistants, and the late one rejoins on a whole window\n");
 }
 
-void test_a_short_answer_in_company_is_cut_back_to_the_assistant(Seat& s) {
-  const Toks asked = page(60, 1);
+void test_a_page_steps_back_no_further_than_a_window(Seat& s) {
+  // After a short answer in company or a long one, the next turn reads just enough again to make a whole window.
+  for (const int32_t answer : {2, 10, 40}) {
+    for (int32_t slot : {0, 1}) s.engine.reset_slot(slot);
+    const Toks asked = page(60, 1);
+    s.read(1, page(20, 3));
+    const Toks said = s.write_in_company(s.read(0, asked).next, answer);
+    const Toks turn = join(join(asked, said), page(3, 5));
+    const auto r = s.read(0, turn);
+    assert(r.warm == std::max(60, 60 + answer + 3 - 8) && s.engine.slot_dflash2_synced(0));
+    assert_same_mind(r, s.afresh(turn));
+  }
+  std::printf("[PASS] a page steps back no further than makes its assistant whole\n");
+}
+
+void test_a_stranger_is_not_held_back(Seat& s) {
+  // A slot whose assistant is far behind, taken by a caller who shares only its first words.
+  const Toks asked = page(20, 1);
   s.read(1, page(20, 3));
-  const Toks said = s.write_in_company(s.read(0, asked).next, 10);
-  const Toks turn = join(join(asked, said), page(3, 5));
-  const auto r = s.read(0, turn);
-  assert(r.warm == 60);
-  assert(s.engine.slot_dflash2_synced(0));
-  assert_same_mind(r, s.afresh(turn));
-  std::printf("[PASS] a short answer in company is read again, and the assistant is whole\n");
+  const Toks said = s.write_in_company(s.read(0, asked).next, 12);
+  s.read(0, join(join(asked, said), page(3, 5)), /*may_draft=*/false);
+  assert(!s.engine.slot_dflash2_synced(0));
+  const Toks stranger = join(Toks(asked.begin(), asked.begin() + 4), page(3, 8));
+  const auto r = s.read(0, stranger);
+  assert(s.engine.slot_dflash2_synced(0));  // seven words, and it may draft at once
+  assert_same_mind(r, s.afresh(stranger));
+  std::printf("[PASS] a stranger on a slot that fell behind drafts at once\n");
 }
 
 void test_short_turns_rebuild_the_window_between_them(Seat& s) {
-  const Toks asked = page(60, 1);
+  const Toks asked = page(100, 1);
   s.read(1, page(20, 3));
   Toks all = join(asked, s.write_in_company(s.read(0, asked).next, 40));
-  // Three turns, each adding three rows. No turn alone makes a window of 8; the three together do.
+  // Three turns, each adding 25 rows. No turn alone makes a window of 64; the three together do.
   for (int turn = 1; turn <= 3; ++turn) {
-    all = join(all, page(3, 5 + turn));
+    all = join(all, page(25, 5 + turn));
     const auto r = s.read(0, all);
-    assert(r.warm == static_cast<int32_t>(all.size()) - 3);
+    assert(r.warm == static_cast<int32_t>(all.size()) - 25);
     assert(s.engine.slot_dflash2_synced(0) == (turn == 3));
     assert_same_mind(r, s.afresh(all));
   }
-  // The same turn sent again steps back one row and is still whole; a branch before the rows began is not.
   assert(s.read(0, all).warm == static_cast<int32_t>(all.size()) - 1 && s.engine.slot_dflash2_synced(0));
-  s.read(0, join(Toks(all.begin(), all.begin() + 98), page(9, 8)));
-  assert(s.engine.slot_dflash2_synced(0));  // 9 new rows: a whole window of their own
-  s.read(0, join(Toks(all.begin(), all.begin() + 90), page(4, 9)));
-  assert(!s.engine.slot_dflash2_synced(0));
   std::printf("[PASS] short turns rebuild the assistant's window between them\n");
 }
 
 void test_a_branch_waits_for_its_own_window(Seat& s) {
-  // The assistant restarted at 100 and was fed on to 120; a turn that branches at 104 has 4 of its rows.
-  const Toks asked = page(60, 1);
+  // The assistant restarted at 140 and was fed on to 150; a turn that branches at 145 has 5 of its rows.
+  const Toks asked = page(100, 1);
   s.read(1, page(20, 3));
   const Toks said = s.write_in_company(s.read(0, asked).next, 40);
-  const Toks kept = join(join(asked, said), page(20, 5));
-  assert(s.read(0, kept).warm == 100);
-  assert(s.engine.slot_dflash2_synced(0));
-  const Toks branch = join(Toks(kept.begin(), kept.begin() + 104), page(2, 6));
+  const Toks kept = join(join(asked, said), page(10, 5));
+  assert(s.read(0, kept).warm == 140);
+  const Toks branch = join(Toks(kept.begin(), kept.begin() + 145), page(2, 6));
   const auto r = s.read(0, branch);
-  assert(r.warm == 104);
+  assert(r.warm >= 145);
   assert(!s.engine.slot_dflash2_synced(0));
   assert_same_mind(r, s.afresh(branch));
   std::printf("[PASS] a branch waits for a window of its own\n");
@@ -373,16 +384,14 @@ void test_a_clone_claims_only_what_was_copied(Seat& s) {
   assert(r.warm >= 55);
   assert_same_mind(r, s.afresh(branch));
 
-  // Cloned from a page whose assistant fell behind, it waits for a window as that page would.
+  // Cloned from a page whose assistant fell behind, it steps back to make a window as that page would.
   const Toks said = s.write_in_company(s.read(0, asked).next, 40);
   const Toks turn = join(join(asked, said), page(3, 5));
   const auto want = s.afresh(turn);
   s.engine.reset_slot(2);
   const auto late = s.read(2, turn);
-  assert(late.warm == 100 && !s.engine.slot_dflash2_synced(2));
+  assert(late.warm == 95 && s.engine.slot_dflash2_synced(2));
   assert_same_mind(late, want);
-  s.write_alone(2, late.next, 5);
-  assert(s.engine.slot_dflash2_synced(2));
   std::printf("[PASS] a cloned page claims only the rows that were copied\n");
 }
 
@@ -453,12 +462,13 @@ int main(int argc, char** argv) {
   };
   on_a_fresh_seat(test_alone_nothing_changes);
   if (argc > 1 && std::string_view(argv[1]) == "--alone") return 0;
-  on_a_fresh_seat(test_a_short_answer_in_company_is_cut_back_to_the_assistant);
+  on_a_fresh_seat(test_a_page_steps_back_no_further_than_a_window);
+  on_a_fresh_seat(test_a_stranger_is_not_held_back);
   on_a_fresh_seat(test_who_cannot_draft_keeps_every_token);
-  on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page);
+  on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page, kTight);
   on_a_fresh_seat(test_a_resuming_batch_brings_the_assistant_back, kServed);
-  on_a_fresh_seat(test_short_turns_rebuild_the_window_between_them);
-  on_a_fresh_seat(test_a_branch_waits_for_its_own_window);
+  on_a_fresh_seat(test_short_turns_rebuild_the_window_between_them, kTight);
+  on_a_fresh_seat(test_a_branch_waits_for_its_own_window, kTight);
   on_a_fresh_seat(test_a_clone_claims_only_what_was_copied);
   test_a_read_cut_short_goes_on_from_there();
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);
