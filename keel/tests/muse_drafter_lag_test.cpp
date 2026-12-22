@@ -368,8 +368,10 @@ int main(int argc, char** argv) {
   return 0;
 #endif
   const auto on_a_fresh_seat = [&](void (*test)(Seat&), const Shape& shape = {}) {
-    Seat s(shape, hsaco);
-    test(s);
+    run_isolated([&] {
+      Seat s(shape, hsaco);
+      test(s);
+    });
   };
   on_a_fresh_seat(test_alone_nothing_changes);
   if (argc > 1 && std::string_view(argv[1]) == "--alone") return 0;
