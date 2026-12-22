@@ -112,13 +112,15 @@ struct Seat {
            engine.slot_pos(slot) == pos && engine.kv_resident_bytes() == held;
   }
 
-  Toks write_alone(int32_t slot, int32_t first, int32_t n) {
+  // Returns what it said; `next`, when asked, is the word that follows.
+  Toks write_alone(int32_t slot, int32_t first, int32_t n, int32_t* next = nullptr) {
     Toks said;
     int32_t t = first;
     for (int32_t i = 0; i < n; ++i) {
       said.push_back(t);
       assert(engine.prefill_slot(slot, Toks{t}, t, nullptr, err));
     }
+    if (next) *next = t;
     return said;
   }
 };
@@ -143,34 +145,33 @@ void assert_same_mind(const Seat::Read& a, const Seat::Read& b) {
 }
 
 void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
-  const Toks asked = page(60, 1);
-  s.read(1, page(20, 3));
-  const auto first = s.read(0, asked);
-  const Toks said = s.write_in_company(first.next, 40);  // past what the ring can be cut back by
-  assert(!s.engine.slot_dflash2_synced(0));
-
-  const Toks turn = join(join(asked, said), page(3, 5));
-  const auto warm = s.read(0, turn);
-  assert(warm.warm == 100);                              // the target's whole page
-  assert_same_mind(warm, s.afresh(turn));               // as read afresh
-  assert(!s.engine.slot_dflash2_synced(0));              // its assistant has 3 rows of 8
+  Toks turn;
+  const auto next_turn = [&] {
+    for (int32_t slot : {0, 1}) s.engine.reset_slot(slot);
+    const Toks asked = page(60, 1);
+    s.read(1, page(20, 3));
+    const Toks said = s.write_in_company(s.read(0, asked).next, 40);  // past what the ring can be cut back by
+    assert(!s.engine.slot_dflash2_synced(0));
+    turn = join(join(asked, said), page(3, 5));
+    return s.read(0, turn);
+  };
+  const auto warm = next_turn();
+  assert(warm.warm == 100);                  // the target's whole page
+  assert_same_mind(warm, s.afresh(turn));
+  assert(!s.engine.slot_dflash2_synced(0));  // its assistant has 3 rows of 8
   assert(s.refuses_to_draft(0, warm.next));
   std::printf("[PASS] a long answer written in company keeps the page, and its assistant waits\n");
 
-  // Five more rows make a whole window; the drafts then agree with the target alone.
-  Toks more = s.write_alone(0, warm.next, 4);
-  const int32_t fifth = s.afresh(join(turn, more)).next;
-  assert(s.refuses_to_draft(0, fifth));                  // 7 rows of 8
-  more = join(more, s.write_alone(0, fifth, 1));
-  assert(s.engine.slot_dflash2_synced(0));
-  int32_t anchor = 0;
-  const Toks all = join(turn, more);
-  {
-    const auto again = s.afresh(all);
-    anchor = again.next;
-  }
-  const Toks plain = s.write_alone(2, anchor, 12);
-  Toks drafted{anchor};
+  // Five more rows make a whole window. From there the drafts say what the target says alone, over the same page:
+  // one read afresh is rounded otherwise, and can part from it at a tie.
+  Toks plain = s.write_alone(0, warm.next, 5 + 13);
+  plain.erase(plain.begin(), plain.begin() + 5);
+  int32_t at = 0;
+  s.write_alone(0, next_turn().next, 4, &at);
+  assert(s.refuses_to_draft(0, at));  // 7 rows of 8
+  s.write_alone(0, at, 1, &at);
+  assert(s.engine.slot_dflash2_synced(0) && at == plain[0]);
+  Toks drafted{at};
   while (drafted.size() < plain.size()) {
     MuseGlimmerEngine::DFlash2StepResult r{};
     assert(s.engine.dflash2_decode_step(0, drafted.back(), 0, r, s.err));
