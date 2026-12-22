@@ -204,6 +204,61 @@ void test_words_taken_back_leave_no_trace(kps::keel::MuseGlimmerEngine& engine) 
   std::printf("[PASS] words taken back leave no trace on the page: %d pages, to the last bit\n", pages);
 }
 
+// Two drafted pages could share one fault, so a drafted page is also laid beside the same words written singly. Those
+// roads round differently, and how much is the card's own: it is measured here, on words nothing drafted, read whole and
+// written singly. A page whose written words were others must stand well outside it, or the measure proves nothing.
+void test_a_drafted_page_stands_beside_the_same_words_written_plainly(kps::keel::MuseGlimmerEngine& engine) {
+  using Engine = kps::keel::MuseGlimmerEngine;
+  std::string err;
+  const auto apart = [](const std::vector<float>& a, const std::vector<float>& b) {
+    float worst = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::fabs(a[i] - b[i]));
+    return worst;
+  };
+  // Reads the first `whole` tokens at once and writes the rest one at a time.
+  const auto lay = [&](int32_t slot, const Toks& page, size_t whole) {
+    std::vector<float> scores;
+    int32_t next = 0;
+    engine.reset_slot(slot);
+    assert(engine.prefill_slot(slot, std::span(page).first(whole), next, &scores, err));
+    for (size_t i = whole; i < page.size(); ++i) assert(engine.prefill_slot(slot, std::span(page).subspan(i, 1), next, &scores, err));
+    return scores;
+  };
+  float card = 0.0f, drafted = 0.0f, changed = 1e9f;
+  for (int32_t seed = 0; seed < 8; ++seed) {
+    Toks page(300);
+    for (size_t i = 0; i < page.size(); ++i) page[i] = 6 + static_cast<int32_t>(i * 7 + static_cast<size_t>(seed) * 13) % 120;
+    int32_t at = 0;
+    engine.reset_slot(0);
+    assert(engine.prefill_slot(0, page, at, nullptr, err));
+    while (page.size() < 316) {
+      std::vector<Engine::DFlash2TreeStepResult> out;
+      const Engine::DFlash2TreeBatchReq req{.slot_id = 0, .anchor_tok = at, .max_nodes = 16};
+      assert(engine.dflash2_tree_decode_batch(std::span(&req, 1), {}, out, err));
+      page.push_back(at);
+      page.insert(page.end(), out[0].committed_tokens.begin(), out[0].committed_tokens.end() - 1);
+      at = out[0].next_anchor;
+    }
+    assert(engine.slot_pos(0) == static_cast<int32_t>(page.size()));
+    std::vector<float> here;
+    int32_t next = 0;
+    for (const int32_t t : {77, 91, 23}) {
+      page.push_back(t);
+      assert(engine.prefill_slot(0, Toks{t}, next, &here, err));
+    }
+    const auto plain = lay(1, page, 300);
+    drafted = std::max(drafted, apart(here, plain));
+    card = std::max(card, apart(lay(2, page, page.size()), plain));
+    Toks other = page;
+    for (size_t i = 300; i < other.size() - 3; ++i) other[i] = 6 + (other[i] + 40) % 120;
+    changed = std::min(changed, apart(lay(2, other, 300), plain));
+  }
+  std::printf("drafted against plain %.4f, plain against itself read whole %.4f, its written words changed %.4f\n", drafted, card, changed);
+  const float bound = 2.0f * card;
+  assert(drafted < bound && bound < changed);
+  std::printf("[PASS] a drafted page stands beside the same words written plainly, within this card's own rounding\n");
+}
+
 std::shared_ptr<MuseJob> send(MuseScheduler& sched, const std::string& tools, const std::string& choice, int seed) {
   static uint64_t seq = 0;
   const auto json = "{" + tools + choice + R"("temperature":1,"seed":)" + std::to_string(seed) +
@@ -324,6 +379,7 @@ int main() {
     });
   };
   fresh_seat(test_words_taken_back_leave_no_trace);
+  fresh_seat(test_a_drafted_page_stands_beside_the_same_words_written_plainly);
   fresh_seat([&](kps::keel::MuseGlimmerEngine& engine) {
     MuseScheduler sched(engine, tokenizer(), opts);
     test_tools_are_drafted_by_the_rule(engine, sched);
