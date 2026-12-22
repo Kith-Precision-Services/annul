@@ -3744,7 +3744,7 @@ class MuseScheduler {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
       choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
-                    engine_.reusable_prefix_len(s, job.ptoks), snaps[static_cast<size_t>(s)].last_used_seq});
+                    engine_.reusable_prefix_len(s, job.ptoks, may_draft(job)), snaps[static_cast<size_t>(s)].last_used_seq});
     }
     return choice.slot();
   }
@@ -3948,6 +3948,11 @@ class MuseScheduler {
     return (tk <= 0 || tk > (engine_.lm_head_shortlist_k() / 4));
   }
 
+  // Tools offered, a stop sequence or an exact head decode plainly from first to last.
+  bool may_draft(const MuseJob& j) const noexcept {
+    return !j.need_logits || tree_job_eligible(j, job_needs_exact_lm_head(j));
+  }
+
   bool has_idle_slot() const {
     for (const auto& sl : slots_) {
       if (sl.job == nullptr) return true;
@@ -4040,7 +4045,7 @@ class MuseScheduler {
 
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       if (pool_limit > 0u) {
-        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks);
+        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks, may_draft(*job));
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
         const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
         if (opts_.elastic_kv && want_bytes > pool_limit) {
@@ -4088,7 +4093,7 @@ class MuseScheduler {
       int32_t first_tok = 0;
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
-          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
+          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
       // After a failed multi-chunk prefill the target and assistant may
       // have reached different positions. Never publish that prefix or
       // replay the request on top of it. Successful finishes are unaffected.
@@ -4097,7 +4102,7 @@ class MuseScheduler {
         if (job->is_cancelled() || !is_oom_error(gerr) || !engine_.evict_lru_slot(sid)) break;
         gerr.clear();
         ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
+            sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
       }
       if (cancel_slot_job_if_requested(sid)) {
         maybe_refresh_snapshots(q_left, /*force=*/true);

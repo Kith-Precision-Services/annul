@@ -10,10 +10,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace kps::keel::muse_test {
 
@@ -141,6 +145,41 @@ inline void build_synthetic_muse(MuseGlimmerArchConfig& arch, std::vector<uint8_
     ts.push_back(make_bf16_rand(p + "mlp.down_proj.weight", {D, H}, rng, 0.06f));
   }
   blob = serialize_safetensors(ts);
+}
+
+// A tiny DFlash-2 assistant for the model above, written where load_dflash2_dir can read it.
+inline std::filesystem::path write_tiny_assistant(int32_t window) {
+  const auto dir = std::filesystem::temp_directory_path() / ("muse-tiny-assistant-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "config.json") <<
+      R"({"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":4,)"
+      R"("num_key_value_heads":1,"head_dim":128,"vocab_size":128,"rms_norm_eps":1e-5,"sliding_window":)"
+      << window << R"(,)"
+      R"("rope_parameters":{"rope_theta":500000.0},"dflash_config":{"block_size":16,"mask_token_id":5,)"
+      R"("target_layer_ids":[1,3]}})";
+  DetRng rng(7ull);
+  std::vector<StTensor> t;
+  t.push_back(make_bf16_rand("fc.weight", {128, 256}, rng, 0.05f));
+  t.push_back(make_bf16_const("hidden_norm.weight", {128}, 1.0f));
+  t.push_back(make_bf16_const("norm.weight", {128}, 1.0f));
+  for (int l = 0; l < 2; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    t.push_back(make_bf16_const(p + "input_layernorm.weight", {128}, 1.0f));
+    t.push_back(make_bf16_const(p + "post_attention_layernorm.weight", {128}, 1.0f));
+    t.push_back(make_bf16_const(p + "self_attn.q_norm.weight", {128}, 1.0f));
+    t.push_back(make_bf16_const(p + "self_attn.k_norm.weight", {128}, 1.0f));
+    t.push_back(make_bf16_rand(p + "self_attn.q_proj.weight", {512, 128}, rng, 0.05f));
+    t.push_back(make_bf16_rand(p + "self_attn.k_proj.weight", {128, 128}, rng, 0.05f));
+    t.push_back(make_bf16_rand(p + "self_attn.v_proj.weight", {128, 128}, rng, 0.05f));
+    t.push_back(make_bf16_rand(p + "self_attn.o_proj.weight", {128, 512}, rng, 0.05f));
+    t.push_back(make_bf16_rand(p + "mlp.gate_proj.weight", {256, 128}, rng, 0.05f));
+    t.push_back(make_bf16_rand(p + "mlp.up_proj.weight", {256, 128}, rng, 0.05f));
+    t.push_back(make_bf16_rand(p + "mlp.down_proj.weight", {128, 256}, rng, 0.05f));
+  }
+  const auto blob = serialize_safetensors(t);
+  std::ofstream(dir / "model.safetensors", std::ios::binary)
+      .write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+  return dir;
 }
 
 }  // namespace kps::keel::muse_test
