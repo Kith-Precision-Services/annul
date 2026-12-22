@@ -488,6 +488,12 @@ if(ANNUL_BUILD_TESTS)
     if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_serve_test)
       target_compile_definitions(annul_nemochonk_serve_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
     endif()
+    annul_add_vellum_test(annul_muse_serve_test
+      "serve/tests/muse_serve_test.cpp"
+      annul_serve_vellum_http PCRE2::8BIT)
+    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_serve_test)
+      target_compile_definitions(annul_muse_serve_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
   endif()
 
   # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)

@@ -20,6 +20,7 @@
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
+#include "kps/serve/slot_choice.hpp"
 #include "kps/serve/slot_eviction.hpp"
 
 #include <algorithm>
@@ -623,7 +624,9 @@ class HearthServer {
     }
 
     std::string encode_err;
-    auto prompt_tokens = encode_hearth_harmony_prompt(tokenizer_, parsed, encode_err, cfg_.current_date);
+    int32_t first_message_end = 0;
+    auto prompt_tokens = encode_hearth_harmony_prompt(
+        tokenizer_, parsed, encode_err, cfg_.current_date, &first_message_end);
     if (prompt_tokens.empty()) {
       return error_result(400, "failed to encode Harmony prompt: " + encode_err, "invalid_request_error");
     }
@@ -648,6 +651,7 @@ class HearthServer {
     }
     task->req = std::move(parsed);
     task->prompt_tokens = std::move(prompt_tokens);
+    task->first_message_end = first_message_end;
     task->transport_cancelled = std::move(http_req.transport_cancelled);
 
     {
@@ -980,6 +984,7 @@ class HearthServer {
     int32_t adapter_id{0};
     HearthChatCompletionRequest req;
     std::vector<int32_t> prompt_tokens;
+    int32_t first_message_end{0};
     std::function<bool()> transport_cancelled;
 
     std::atomic<bool> cancelled{false};
@@ -1315,7 +1320,7 @@ class HearthServer {
     return static_cast<int32_t>(n);
   }
 
-  // Choose an idle slot: pinned id_slot -> scope-matched longest prefix -> empty -> LRU.
+  // Choose an idle slot: pinned id_slot, else by SlotChoice over the pages of this scope.
   int32_t pick_idle_slot(const LaneTask& task, int32_t& out_prefix_match) const {
     out_prefix_match = 0;
     const auto& arch = backend_.arch();
@@ -1340,38 +1345,14 @@ class HearthServer {
       return s.id;
     }
 
-    int32_t best_prefix_slot = -1;
-    int32_t best_prefix = 0;
-    uint64_t best_prefix_lru = 0;
-
-    int32_t empty_slot = -1;
-    int32_t lru_slot = -1;
-    uint64_t oldest_lru = std::numeric_limits<uint64_t>::max();
-
+    SlotChoice choice(task.first_message_end);
     for (const auto& sp : slots_) {
       const auto& s = *sp;
       if (s.phase != SlotPhase::Idle) continue;
-      const int32_t lcp = reusable_prefix(s);
-      if (lcp > best_prefix || (lcp > 0 && lcp == best_prefix && s.last_used_seq > best_prefix_lru)) {
-        best_prefix = lcp;
-        best_prefix_slot = s.id;
-        best_prefix_lru = s.last_used_seq;
-      }
-      if (s.cached_tokens.empty() && empty_slot < 0) {
-        empty_slot = s.id;
-      }
-      if (s.last_used_seq < oldest_lru) {
-        oldest_lru = s.last_used_seq;
-        lru_slot = s.id;
-      }
+      choice.offer({s.id, static_cast<int32_t>(s.cached_tokens.size()), reusable_prefix(s), s.last_used_seq});
     }
-
-    if (best_prefix_slot >= 0) {
-      out_prefix_match = best_prefix;
-      return best_prefix_slot;
-    }
-    if (empty_slot >= 0) return empty_slot;
-    return lru_slot;
+    out_prefix_match = choice.shared();
+    return choice.slot();
   }
 
   std::unique_ptr<kps::keel::NativeToolGrammarOwner> make_tool_constraint(

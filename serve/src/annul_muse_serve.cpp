@@ -12,6 +12,7 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/slot_choice.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 
 #include <algorithm>
@@ -1077,6 +1078,7 @@ using kps::serve::ToolChoiceMode;
 
 struct ParsedChatRequest {
   std::string prompt_str;
+  int32_t starts_through_first_message = 0;  // start tokens in prompt_str before the first message ends
   std::string effort;
   int32_t max_tokens = 8192;
   SamplingConfig sampling{};
@@ -2926,6 +2928,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   if (mit == root.end()) throw std::runtime_error("missing messages field");
   std::vector<std::string> sys_parts;
   std::ostringstream conv;
+  std::streamoff first_message_bytes = 0;
   for (auto mview : kps::serve::native_json_wire::array(mit->second)) {
     auto mobj = kps::serve::native_json_wire::object(mview);
     std::string role = mobj.count("role") ? kps::serve::native_json_wire::string(mobj["role"]) : "";
@@ -2975,6 +2978,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     } else {
       throw std::runtime_error("unsupported message role: " + role);
     }
+    if (first_message_bytes == 0) first_message_bytes = conv.tellp();
   }
   if (!tools_block.empty()) sys_parts.push_back(std::move(tools_block));
   if (req.tool_choice == ToolChoiceMode::None && had_tools_field) {
@@ -2988,11 +2992,18 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     if (i > 0) full << "\n\n";
     full << sys_parts[i];
   }
-  full << "<|eot|>" << conv.str() << "<|start|>assistant";
+  full << "<|eot|>";
+  const auto first_message_at = static_cast<size_t>(full.tellp() + first_message_bytes);
+  full << conv.str() << "<|start|>assistant";
   if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
     full << " to=" << req.forced_tool_name << "<|message|>";
   }
   req.prompt_str = full.str();
+  // Counted as the tokenizer will see them: a start token written inside a message is one too.
+  const std::string_view through_first = std::string_view(req.prompt_str).substr(0, first_message_at);
+  for (size_t p = 0; (p = through_first.find("<|start|>", p)) != std::string_view::npos; p += 9) {
+    ++req.starts_through_first_message;
+  }
   return req;
 }
 
@@ -3008,11 +3019,20 @@ bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs
   return false;
 }
 
+// Where the first message past the system opening ends: at the start token that follows it.
+int32_t first_message_end(std::span<const int32_t> ptoks, int32_t start_id, int32_t starts_through_it) {
+  for (size_t i = 0; i < ptoks.size(); ++i) {
+    if (ptoks[i] == start_id && starts_through_it-- == 0) return static_cast<int32_t>(i);
+  }
+  return static_cast<int32_t>(ptoks.size());
+}
+
 // One queued/active HTTP chat completion request owned exclusively by MuseScheduler.
 struct MuseJob {
   std::string comp_id;
   uint64_t req_seq = 0;
   std::vector<int32_t> ptoks;
+  int32_t first_message_end = 0;
   ParsedChatRequest req;
   // One root per request, including explicit seed zero, independent of slot reuse.
   const uint64_t sampling_seed;
@@ -3693,34 +3713,16 @@ class MuseScheduler {
   }
 
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
-  int32_t pick_idle_slot(std::span<const int32_t> ptoks) const {
+  int32_t pick_idle_slot(const MuseJob& job) const {
     const auto snaps = engine_.slot_snapshots();
-    int32_t best_reuse_slot = -1;
-    int32_t best_reuse = 0;
-    int32_t empty_slot = -1;
-    int32_t lru_slot = -1;
-    int64_t oldest_idle = -1;
+    kps::serve::SlotChoice choice(job.first_message_end);
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
-      const int32_t r = engine_.reusable_prefix_len(s, ptoks);
-      if (r > best_reuse) {
-        best_reuse = r;
-        best_reuse_slot = s;
-      }
-      if (static_cast<size_t>(s) < snaps.size()) {
-        if (!snaps[static_cast<size_t>(s)].touched && empty_slot < 0) empty_slot = s;
-        if (lru_slot < 0 || snaps[static_cast<size_t>(s)].idle_s > oldest_idle) {
-          oldest_idle = snaps[static_cast<size_t>(s)].idle_s;
-          lru_slot = s;
-        }
-      } else if (lru_slot < 0) {
-        lru_slot = s;
-      }
+      choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
+                    engine_.reusable_prefix_len(s, job.ptoks), snaps[static_cast<size_t>(s)].last_used_seq});
     }
-    if (best_reuse_slot >= 0) return best_reuse_slot;
-    if (empty_slot >= 0) return empty_slot;
-    return lru_slot;
+    return choice.slot();
   }
 
   void push_sse_delta(MuseJob& job, const MuseStreamChannelParser::Delta& d,
@@ -4005,7 +4007,7 @@ class MuseScheduler {
       }
 
       reclaim_idle_slots();
-      const int32_t sid = pick_idle_slot(job->ptoks);
+      const int32_t sid = pick_idle_slot(*job);
       if (sid < 0) {
         std::lock_guard<std::mutex> lk(q_mu_);
         pending_.push_front(std::move(job));
@@ -7840,6 +7842,8 @@ int main(int argc, char** argv) {
           comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint),
           opts.ink_prompt_reuse, opts.solospec_entropy_gate);
       job->transport_cancelled = std::move(http_req.transport_cancelled);
+      job->first_message_end = first_message_end(
+          job->ptoks, MuseSpecialTokens::resolve(tok, engine.arch()).start_id, job->req.starts_through_first_message);
       sched.enqueue(job);
 
       if (want_stream) {
