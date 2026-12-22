@@ -126,11 +126,6 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
 
 using Toks = std::vector<int32_t>;
 
-// How far one page read or written in other steps may stand, on any card. Another page's rows stand about 1 away.
-constexpr float kRounding = 6e-2f;
-
-// A draft wrote past a word its caller refused. The page then holds what the same words written plainly hold: what
-// comes next scores the same, and it drafts on from there.
 // Where a value ends, the rule must say as she writes it and the parser says when it is whole. At every tag they meet, a
 // call the parser reads is one the rule held to its name, and a tag inside a value the parser hands over is let be.
 void test_the_rule_and_the_parser_agree() {
@@ -171,52 +166,50 @@ void test_the_rule_and_the_parser_agree() {
   std::printf("[PASS] the rule and the parser agree: %d calls held to a name, %d tags in a value let be\n", called, inside);
 }
 
+// Drafts wrote past a word their caller refused. The page then is, to the last bit, the one that stopped drafting there:
+// what comes next scores the same. Both pages go by one road, so no card's rounding stands between them.
 void test_words_taken_back_leave_no_trace(kps::keel::MuseGlimmerEngine& engine) {
   using Engine = kps::keel::MuseGlimmerEngine;
   std::string err;
-  const auto draft = [&](int32_t slot, Toks& said, size_t n) {
-    std::vector<Engine::DFlash2TreeStepResult> out;
-    int32_t rows = 0;
-    while (said.size() < n) {
-      const Engine::DFlash2TreeBatchReq req{.slot_id = slot, .anchor_tok = said.back(), .max_nodes = 16};
-      assert(engine.dflash2_tree_decode_batch(std::span(&req, 1), {}, out, err));
-      said.insert(said.end(), out[0].committed_tokens.begin(), out[0].committed_tokens.end());
-      rows += out[0].keep_count;
-    }
-    return rows;
+  const auto after = [&](int32_t slot) {
+    std::vector<float> scores;
+    int32_t next = 0;
+    for (const int32_t t : {77, 91, 23}) assert(engine.prefill_slot(slot, Toks{t}, next, &scores, err));
+    return scores;
   };
-  for (const int32_t kept : {0, 1, 5, 12}) {
+  int32_t pages = 0;
+  for (int32_t seed = 0; seed < 8; ++seed) {
     Toks asked(300);
-    for (size_t i = 0; i < asked.size(); ++i) asked[i] = 6 + static_cast<int32_t>(i * 7 + static_cast<size_t>(kept) * 13) % 120;
-    int32_t first = 0;
-    assert(engine.prefill_slot(0, asked, first, nullptr, err));
-    Toks said{first};
-    const int32_t rows = draft(0, said, 14);
-    assert(rows == static_cast<int32_t>(said.size()) - 1 && engine.slot_pos(0) == 300 + rows);
-    assert(!engine.rewind_slot(0, 300 + rows + 1) && !engine.rewind_slot(0, -1));  // rows it never had: said, not guessed
-    assert(engine.slot_pos(0) == 300 + rows);
-    assert(engine.rewind_slot(0, rows - kept));
-    assert(engine.slot_pos(0) == 300 + kept && engine.slot_dflash2_synced(0));
-
-    const Toks next_words{77, 91, 23};
-    Toks plain = asked;
-    plain.insert(plain.end(), said.begin(), said.begin() + kept);
-    int32_t a = 0, b = 0;
-    std::vector<float> la, lb;
-    for (const int32_t t : next_words) {
-      plain.push_back(t);
-      assert(engine.prefill_slot(0, Toks{t}, a, &la, err));
+    for (size_t i = 0; i < asked.size(); ++i) asked[i] = 6 + static_cast<int32_t>(i * 7 + static_cast<size_t>(seed) * 13) % 120;
+    // Reads the page and drafts `steps` times. Returns how many rows the drafts wrote.
+    const auto write = [&](int32_t slot, int32_t steps) {
+      int32_t at = 0, rows = 0;
+      engine.reset_slot(slot);
+      assert(engine.prefill_slot(slot, asked, at, nullptr, err));
+      for (int32_t i = 0; i < steps; ++i) {
+        std::vector<Engine::DFlash2TreeStepResult> out;
+        const Engine::DFlash2TreeBatchReq req{.slot_id = slot, .anchor_tok = at, .max_nodes = 16};
+        assert(engine.dflash2_tree_decode_batch(std::span(&req, 1), {}, out, err));
+        rows += out[0].keep_count;
+        at = out[0].next_anchor;
+      }
+      assert(engine.slot_pos(slot) == 300 + rows);
+      return rows;
+    };
+    for (int32_t stop = 0; stop < 6; ++stop) {
+      const int32_t rows = write(0, 6), kept = write(1, stop);
+      assert(kept < rows);
+      assert(!engine.rewind_slot(0, 300 + rows + 1) && !engine.rewind_slot(0, -1));  // rows it never had: said, not guessed
+      assert(engine.slot_pos(0) == 300 + rows && engine.rewind_slot(0, rows - kept));
+      assert(engine.slot_pos(0) == 300 + kept && engine.slot_dflash2_synced(0));
+      assert(after(0) == after(1));
+      std::vector<Engine::DFlash2TreeStepResult> out;
+      const Engine::DFlash2TreeBatchReq req{.slot_id = 0, .anchor_tok = 23, .max_nodes = 16};
+      assert(engine.dflash2_tree_decode_batch(std::span(&req, 1), {}, out, err) && out[0].keep_count > 0);  // and it drafts on
+      ++pages;
     }
-    engine.reset_slot(1);
-    assert(engine.prefill_slot(1, plain, b, &lb, err) && la.size() == lb.size());
-    float worst = 0.0f;
-    for (size_t i = 0; i < la.size(); ++i) worst = std::max(worst, std::fabs(la[i] - lb[i]));
-    assert(worst < kRounding);
-    Toks on{a};
-    assert(draft(0, on, 4) > 0);
-    engine.reset_slot(0);
   }
-  std::printf("[PASS] words taken back leave no trace on the page\n");
+  std::printf("[PASS] words taken back leave no trace on the page: %d pages, to the last bit\n", pages);
 }
 
 std::shared_ptr<MuseJob> send(MuseScheduler& sched, const std::string& tools, const std::string& choice, int seed) {
