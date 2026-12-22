@@ -1064,6 +1064,68 @@ void test_prefix_cache_and_scope_fencing(const TokenizerTable& tok) {
   std::cout << "[PASS] test_prefix_cache_and_scope_fencing\n";
 }
 
+void test_a_warm_page_meets_strangers(const TokenizerTable& tok) {
+  auto resolver = [&](const std::string&) -> std::vector<int32_t> {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Kept.<|return|>");
+  };
+  MockHearthAqlBackend backend(tok, resolver, 0);
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.speculative_mode = HearthSpeculativeMode::None;
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  const auto cached = [&](const std::string& system, const std::vector<std::string>& turns) {
+    std::string body = R"({"model":"hearth-v6","messages":[{"role":"system","content":")" + system + "\"}";
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+      body += std::string(R"(,{"role":")") + (i % 2 == 0 ? "user" : "assistant") + R"(","content":")" + turns[i] + "\"}";
+    }
+    const auto r = server.handle_chat_json(body + "]}", "family");
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    const auto at = r.body.find(key);
+    assert(at != std::string::npos);
+    return std::atoi(r.body.c_str() + at + key.size());
+  };
+  const std::string soul = "One long opening the whole family shares.";
+  const std::string mine = "Tell me about the river, the lamp and the ladder.";
+
+  assert(cached(soul, {mine}) == 0);
+  const int again = cached(soul, {mine});
+  assert(again > 0);                                              // the same request again
+  assert(cached(soul, {"Name one stone."}) == 0);                 // a sister with the same opening
+  assert(cached("Another house.", {"What is the hour?"}) == 0);   // a stranger with the same template
+  assert(cached(soul, {mine}) == again);                          // the page they passed is whole
+  assert(cached(soul, {mine, "Kept.", "And the kettle?"}) > again);                 // the next turn
+  assert(cached(soul, {mine, "Kept.", "And the kettle, please?"}) > again);         // its last message edited
+
+  server.stop();
+  std::cout << "[PASS] test_a_warm_page_meets_strangers\n";
+}
+
+void test_slot_choice() {
+  const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
+    SlotChoice c(first_message_end, 2048);
+    for (const auto& s : slots) c.offer(s);
+    return std::pair{c.slot(), c.shared()};
+  };
+  using P = std::pair<int32_t, int32_t>;
+  const IdleSlot page{0, 1168, 15, 9}, empty{1, 0, 0, 0}, older{2, 900, 15, 3};
+  assert(pick(32, {page, empty}) == P(1, 0));                      // a 34-token stranger, 15 shared by template
+  assert(pick(32, {page, older}) == P(2, 0));                      // and with no empty slot, the oldest
+  assert(pick(900, {{0, 1168, 1100, 9}, empty}) == P(0, 1100));    // the first message whole: it continues
+  assert(pick(900, {{0, 400, 400, 9}, empty}) == P(0, 400));       // a page cut short in its first message
+  assert(pick(900, {{0, 1168, 700, 9}, empty}) == P(1, 0));        // a shared opening only
+  assert(pick(10, {{0, 50, 20, 9}, {1, 60, 40, 3}, {2, 70, 40, 5}}) == P(2, 40));  // longest, then most recent
+  const IdleSlot morning{3, 90000, 15, 1}, noon{4, 50000, 15, 2};  // long pages, older than any other
+  assert(pick(32, {morning, page, noon, older}) == P(2, 0));       // a small caller takes the oldest short one
+  assert(pick(32, {noon, morning}) == P(3, 0));                    // only long ones left: the oldest
+  assert(pick(10, {}) == P(-1, 0));
+  std::cout << "[PASS] test_slot_choice\n";
+}
+
 // ---------------------------------------------------------------------------
 // Test 6: Reasoning Budget Enforcement
 // ---------------------------------------------------------------------------
@@ -1662,6 +1724,8 @@ int main() {
   test_ngram_drafter_and_verify();
   test_28_concurrent_mixed_batch_and_speculative(tok);
   test_prefix_cache_and_scope_fencing(tok);
+  test_a_warm_page_meets_strangers(tok);
+  test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
   test_swa_wrap_prefix_guard_and_chat_template_kwargs(tok);
