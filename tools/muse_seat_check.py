@@ -284,29 +284,40 @@ def company(seat, out, stamp, slack):
     out.add("  same words after the stop", {"same": same}, None if same else "the kept page reads differently")
 
 
-def crowd(seat, out, n, stamp):
-    seat.wait_idle()
-    got, before, t0 = {}, seat.drafts(), time.time()
+def crowd(seat, out, n, runs):
+    """`n` callers at once, `runs` times. Each run has its own words and every body gets the same ones, so two bodies
+    can be laid side by side. Up to 8 callers draft together, and a run in which they did not is a fault."""
+    done = []
+    for run in range(runs):
+        seat.wait_idle()
+        got, before, t0 = {}, seat.drafts(), time.time()
 
-    def one(i):
-        word = f"{WORDS[i % len(WORDS)]}-{stamp % 1000 + i}"
-        r = seat.ask(user(f"The password is {word}. Reply with only the password."), 400, seed=i, **SEEDED)
-        got[i] = (word, r)
+        def one(i):
+            k = run * n + i
+            word = f"{WORDS[k % len(WORDS)]}-{100 + k}"
+            ask = user(f"The password is {word}. Reply with only the password.")
+            got[i] = (word, seat.ask(ask, 400, seed=k, **SEEDED))
 
-    together([lambda i=i: one(i) for i in range(n)])
-    wall, after = time.time() - t0, seat.drafts()
-    every = {w for w, _ in got.values()}
-    right = sum(w in r.get("text", "") for w, r in got.values())
-    crossed = sum(any(o in r.get("text", "") for o in every - {w}) for w, r in got.values())
-    errors = [r["error"] for _, r in got.values() if r.get("error")]
-    total = sum(r.get("tokens", 0) for _, r in got.values())
-    out.add(f"{n} together", {"right": right, "crossed": crossed, "errors": errors[:2], "wall_s": round(wall, 2),
-                              "tokens": total, "rate": round(total / wall, 2),
-                              "proposed": after[0] - before[0], "accepted": after[1] - before[1]},
-            None if right == n and not crossed else f"{n - right} wrong, {crossed} crossed")
+        together([lambda i=i: one(i) for i in range(n)])
+        wall, after = time.time() - t0, seat.drafts()
+        every = {w for w, _ in got.values()}
+        wrong = [f"{w} got {r.get('error') or r.get('text', '')[:60]!r}"
+                 for w, r in got.values() if w not in r.get("text", "")]
+        crossed = sum(any(o in r.get("text", "") for o in every - {w}) for w, r in got.values())
+        total = sum(r.get("tokens", 0) for _, r in got.values())
+        proposed, accepted = after[0] - before[0], after[1] - before[1]
+        fault = f"{len(wrong)} wrong, {crossed} crossed" if wrong or crossed else None
+        if n <= 8 and not proposed:
+            fault = f"nobody drafted{'; ' + fault if fault else ''}"
+        out.add(f"{n} together, run {run + 1}", {
+            "right": n - len(wrong), "crossed": crossed, "wrong": wrong, "wall_s": round(wall, 2), "tokens": total,
+            "rate": round(total / wall, 2), "proposed": proposed, "accepted": accepted}, fault)
+        done.append((total, wall))
+    out.add(f"{n} together, all", {"runs": runs, "rate": round(sum(t for t, _ in done) / sum(w for _, w in done), 2),
+                                   "slowest": round(min(t / w for t, w in done), 2)})
 
 
-COMPARED = ("draft_ms", "decode", "first_s", "cached", "lost", "rate", "accepted", "right")
+COMPARED = ("draft_ms", "decode", "first_s", "cached", "lost", "rate", "slowest", "proposed", "accepted", "right")
 
 
 def compare(now, then):
@@ -327,7 +338,8 @@ def main():
     p.add_argument("--model", default="muse-glimmer-1.5")
     p.add_argument("--slack", type=int, default=2048)
     p.add_argument("--beside", action="append", default=[], help="another server on the same GPU to wait for")
-    p.add_argument("--parts", default="solo,drafting,warm,tools,company,8,32")
+    p.add_argument("--parts", default="solo,drafting,warm,tools,company,8x5,32x2",
+                   help="any of these; 8x5 is eight callers at once, five times")
     p.add_argument("--repeats", type=int, default=4)
     p.add_argument("--tag", default="")
     p.add_argument("--out")
@@ -344,7 +356,11 @@ def main():
              "warm": lambda: warm(seat, out, stamp), "tools": lambda: tools(seat, out),
              "company": lambda: company(seat, out, stamp, a.slack)}
     for part in a.parts.split(","):
-        crowd(seat, out, int(part), stamp) if part.isdigit() else parts[part]()
+        if part in parts:
+            parts[part]()
+        else:
+            callers, _, runs = part.partition("x")
+            crowd(seat, out, int(callers), int(runs or 1))
     result = {"tag": a.tag, "url": a.url, "at": time.strftime("%F %T"), "health": health, "lines": out.lines,
               "faults": out.faults}
     if a.out:
