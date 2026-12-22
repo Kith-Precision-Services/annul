@@ -26,6 +26,13 @@ const Golden kGolden[] = {
 #include "muse_frame_golden.inc"
 };
 
+struct Beside {
+  const char *name, *page;
+};
+const Beside kBeside[] = {
+#include "muse_welcome_beside.inc"
+};
+
 constexpr int32_t kDay = 20261222;
 
 ParsedChatRequest asked(const std::string& json, MuseFrame frame) {
@@ -87,6 +94,13 @@ void test_the_welcome_is_all_we_change() {
       expect(std::string("the welcome, ") + g.name, page_text(asked(request, MuseFrame::Welcome)), want);
     }
   }
+  // A second renderer, sharing no code with this one, writes the same page.
+  for (const auto& b : kBeside) {
+    const auto g = std::find_if(std::begin(kGolden), std::end(kGolden), [&](const Golden& it) { return std::string(it.name) == b.name; });
+    assert(g != std::end(kGolden));
+    expect(std::string("the welcome beside, ") + b.name, page_text(asked(g->request, MuseFrame::Welcome)), b.page);
+  }
+  assert(std::size(kBeside) >= 12);
   const auto first = [](const std::string& kwargs) {
     const auto text = page_text(asked(R"({"chat_template_kwargs":)" + kwargs + R"(,"messages":[{"role":"system","content":"You are Ada."},{"role":"user","content":"Hi"}]})", MuseFrame::Welcome));
     return text.substr(43, text.find('\n') - 43);
@@ -100,7 +114,7 @@ void test_the_welcome_is_all_we_change() {
 
 void test_a_house_stands_on_either() {
   const std::string hi = R"("messages":[{"role":"user","content":"Hi"}]})";
-  assert(CliOptions{}.frame == MuseFrame::Welcome);
+  assert(CliOptions{}.frame == MuseFrame::Today);  // a body taken for another reason changes nothing she reads
   for (const auto& [name, frame] : {std::pair{"today", MuseFrame::Today}, {"maker", MuseFrame::Maker}, {"welcome", MuseFrame::Welcome}}) {
     CliOptions opts{};
     std::string err;
@@ -176,7 +190,35 @@ void test_a_file_there_and_back() {
       expect("said: " + file, answered(req, words).content, file);
     }
   }
-  std::printf("[PASS] %zu files there and back without a byte changed\n", files.size());
+  // A tool of several values, whichever comes last. One file cannot be told from her form there, sign for sign: a value
+  // closed and another opened straight behind it. A tool of one value takes that one whole too, above.
+  const std::string fields = R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"other":{"type":"string"}}})";
+  size_t whole = 0;
+  for (const auto& file : files) {
+    const auto value = [](const std::string& name, const std::string& text) { return "<atem:parameter name=\"" + name + "\">" + text + "</atem:parameter>\n"; };
+    const std::string open = " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n", shut = "</atem:invoke>\n</atem:function_calls>";
+    const std::string quoted = "\"" + json_escape(file) + "\"";
+    bool same = true;
+    for (const auto& [message, want] : {std::pair{open + value("path", "a") + value("content", file) + shut, "{\"path\":\"a\",\"content\":" + quoted + "}"},
+                                        std::pair{open + value("content", file) + value("path", "a") + shut, "{\"content\":" + quoted + ",\"path\":\"a\"}"}}) {
+      std::vector<MuseParsedOutput::ToolCall> calls;
+      append_muse_tool_calls("write", message.substr(message.find("<atem:")), {{"write", fields}}, false, calls);
+      assert(calls.size() == 1 && calls[0].name == "write");
+      same = same && calls[0].arguments == want;
+      // And cut anywhere inside the file, it is never handed over as a whole call.
+      const size_t from = message.find(file, message.find("name=\"content\"")), body = message.find("<atem:");
+      for (size_t at = from; at < from + file.size(); ++at) {
+        const auto written = message.substr(body, at - body);
+        if (written.ends_with("</atem:invoke>") || written.find("</atem:invoke>", from - body) != std::string::npos) break;  // from here it spells a call's end
+        calls.clear();
+        append_muse_tool_calls("write", written, {{"write", fields}}, true, calls);
+        for (const auto& c : calls) assert(!kps::serve::tool_value_detail::one_json_value(c.arguments));
+      }
+    }
+    whole += same;
+    assert(same || file == "</atem:parameter>\n<atem:parameter name=\"other\">b");
+  }
+  std::printf("[PASS] %zu files there and back without a byte changed, %zu of them through a tool of several values\n", files.size(), whole);
 }
 
 // One turn of a conversation, asked on `today` the way the serve's own handler asks it.

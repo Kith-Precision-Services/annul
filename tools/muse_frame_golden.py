@@ -6,6 +6,11 @@
 
 chat_template.jinja is meta-models/Muse-Glimmer-1.5-30B's. today.jsonl holds, a line a request, the page this serve wrote
 before it could write the maker's; `--requests` prints the requests, for the serve that writes that file.
+
+    … python tools/muse_frame_golden.py --beside <directory> <frame> > serve/tests/muse_welcome_beside.inc
+
+writes the welcome as a second renderer makes it, one that shares no code with this serve: `frames.render(frame, messages,
+tools, effort=…)` in that directory. What she is taught on and what she is greeted with are then held to one page.
 """
 import json
 import re
@@ -70,6 +75,11 @@ REQUESTS = {
     "names that need care": {"messages": [
         said("user", "Go"), said("assistant", "", tool_calls=[call("c1", "a&b<c>\"d'\ne", {"k&\"<'>": "v"})]), said("tool", "r", tool_call_id="c1"), said("tool", "s", tool_call_id="nobody"), said("user", "ok")],
         "tools": [tool("a&b<c>\"d'\ne")]},
+    "a tool that failed": {"messages": [
+        said("user", "Read it"), said("assistant", "", reasoning_content="I read.", tool_calls=[call("c1", "read_file", {"path": "gone.ts"})]),
+        said("tool", "error: no such file: gone.ts\n<Did you mean \"src/gone.ts\"?>", tool_call_id="c1", is_error=True, status="error"),
+        said("assistant", None, tool_calls=[call("c2", "read_file", {"path": "src/gone.ts"})]), said("tool", "", tool_call_id="c2")], "tools": [READ]},
+    "an empty tool list": {"messages": [said("system", "You help."), said("user", "Hi")], "tools": []},
     "an answer to go on with": {"messages": [said("user", "Go"), said("assistant", "So far")]},
 }
 
@@ -105,7 +115,22 @@ def literal(text):
     return "\n     ".join(out + [f'"{line}"'] if line or not out else out)
 
 
-if sys.argv[1] == "--requests":
+if sys.argv[1] == "--beside":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, sys.argv[2])
+    import frames
+    print("// SPDX-License-Identifier: Apache-2.0")
+    print("// Written by tools/muse_frame_golden.py --beside. {name, the welcome page as a second renderer writes it}")
+    for name, r in REQUESTS.items():
+        if "response_format" in r or any(isinstance(m["content"], list) for m in r["messages"]):
+            continue  # that renderer takes neither
+        messages = json.loads(json.dumps(r["messages"]))
+        for m in messages:
+            for c in m.get("tool_calls") or []:
+                c["function"]["arguments"] = json.loads(c["function"]["arguments"])
+        page = frames.render(sys.argv[3], messages, r.get("tools"), effort=r.get("reasoning_effort", "low"))
+        print(f'    {{"{name}",\n     {literal(page)}}},')
+elif sys.argv[1] == "--requests":
     for r in REQUESTS.values():
         print(json.dumps(r, ensure_ascii=False))
 else:

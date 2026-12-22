@@ -125,7 +125,7 @@ struct CliOptions {
   bool draft_with_tools{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
-  kps::serve::MuseFrame frame{kps::serve::MuseFrame::Welcome};
+  kps::serve::MuseFrame frame{kps::serve::MuseFrame::Today};
   int32_t max_tokens{8192};
   bool bench{false};
   bool bench_prefill_only{false};
@@ -209,8 +209,9 @@ void print_usage(const char* argv0) {
       << "  --device <ordinal>     GPU device ordinal (default: 0)\n"
       << "  --prompt <text>        Run greedy generation on prompt text\n"
       << "  --reasoning-effort <l> low|medium|high|xhigh (default: low)\n"
-      << "  --frame <name>         The page she reads: welcome (default), maker (the maker's own, whole) or today (this\n"
-      << "                         serve's first). A request may name its own as chat_template_kwargs.frame\n"
+      << "  --frame <name>         The page she reads: today (default: this serve's first), welcome (her maker's form,\n"
+      << "                         under a welcome) or maker (her maker's page, whole). A request may name its own as\n"
+      << "                         chat_template_kwargs.frame\n"
       << "  --max-tokens <N>       Default max completion tokens (default: 8192)\n"
       << "  --bench                Run pp128/pp512/pp2048/pp32k + tg64 + M=16 verify + SoloSpec + batched B=2..32\n"
       << "  --bench-prefill-only    Implies --bench; run only cold pp128/pp512/pp2048/pp32k + clone\n"
@@ -369,7 +370,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--reasoning-effort") opts.reasoning_effort = std::string(need_val(arg));
     else if (arg == "--frame") {
       const auto frame = kps::serve::muse_frame_named(need_val(arg));
-      if (!frame) { err = "invalid --frame (expected welcome, maker or today)"; return false; }
+      if (!frame) { err = "invalid --frame (expected today, welcome or maker)"; return false; }
       opts.frame = *frame;
     }
     else if (arg == "--weights" || arg == "--weight-format") {
@@ -908,6 +909,17 @@ bool takes_one_value(std::string_view schema) {
   }
 }
 
+// Words may stand before a call or between two. A tag there that frames no call is another form's, or a value's outside any
+// block, and what follows it may be inside that value.
+bool only_frames(std::string_view between) {
+  for (size_t at = between.find('<'); at != std::string_view::npos; at = between.find('<', at + 1)) {
+    const auto tag = between.substr(at);
+    const auto is = [&](std::string_view frame) { return tag.starts_with(frame); };
+    if (!is("<atem:function_calls>") && !is("</atem:function_calls>") && !is("</atem:invoke>") && !is("</function>")) return false;
+  }
+  return true;
+}
+
 // Whether `s` is only what may close a call after its last value; when the limit cut her there, a beginning of it.
 bool only_closes_call(std::string_view s, bool cut) {
   const auto skip = [&] { s.remove_prefix(std::min(s.find_first_not_of(" \n\r\t"), s.size())); };
@@ -927,7 +939,8 @@ bool only_closes_call(std::string_view s, bool cut) {
 
 // Where the value that starts at `from` ends. Its text may spell the closing tag too, as a file about this form does, so
 // a closer counts where the form goes on behind it: to the call's end, or to another value. Our hands take one value and
-// no other, so theirs runs to the call's end. Where no closer stands so, the first one is it; npos when there is none.
+// no other, so theirs runs to the call's end. MuseToolConstraint weighs the same signs as she writes them. Where no
+// closer stands so, the first one is it, or none is when the limit cut her: the value was still being written.
 size_t atem_value_end(std::string_view body, size_t from, bool only_value, bool cut) {
   constexpr std::string_view kOpen = "<atem:parameter", kClose = "</atem:parameter>";
   const size_t first = body.find(kClose, from);
@@ -936,14 +949,14 @@ size_t atem_value_end(std::string_view body, size_t from, bool only_value, bool 
     if (only_closes_call(behind, cut)) return at;
     if (only_value) continue;
     behind.remove_prefix(std::min(behind.find_first_not_of(" \n\r\t"), behind.size()));
-    if (behind.starts_with(kOpen) || find_invoke_open(behind, 0) == 0) return at;
+    if (behind.starts_with(kOpen) || find_invoke_open(behind, 0) == 0 || (cut && kOpen.starts_with(behind))) return at;
     size_t close_len = 0;
     if (find_invoke_close(behind, 0, &close_len) != 0) continue;
     behind.remove_prefix(close_len);
     behind.remove_prefix(std::min(behind.find_first_not_of(" \n\r\t"), behind.size()));
     if (find_invoke_open(behind, 0) == 0) return at;
   }
-  return first;
+  return cut ? std::string_view::npos : first;
 }
 
 // The arguments of one <atem:invoke> (or <function>) block, read value by value from `pos`, so that nothing written
@@ -1026,8 +1039,8 @@ void append_muse_tool_calls(
   // A raw text opens with its own `*** ` line, and a tag inside it is a line of some file.
   if (body.compare(start, 4, "*** ") != 0) {
     const size_t before = dst.size();
-    bool unread = false;
     size_t pos = find_invoke_open(body, start);
+    bool unread = pos != std::string::npos && !only_frames(std::string_view(body).substr(start, pos - start));
     if (pos == std::string::npos && (pos = body.find("<atem:parameter")) != std::string::npos) {
       std::string args = read_atem_arguments(body, pos, schema_of(recipient), cut, unread);
       dst.push_back({recipient, std::move(args)});
@@ -1043,7 +1056,9 @@ void append_muse_tool_calls(
       pos = tag_end + 1;
       std::string args = read_atem_arguments(body, pos, schema_of(name), cut, unread);
       dst.push_back({std::move(name), std::move(args)});
-      pos = find_invoke_open(body, pos);
+      const size_t next = find_invoke_open(body, pos);
+      unread = unread || (next != std::string::npos && !only_frames(std::string_view(body).substr(pos, next - pos)));
+      pos = next;
     }
     if (dst.size() > before && !unread) return;
     dst.resize(before);
@@ -1274,7 +1289,7 @@ std::string muse_day_words(kps::serve::MuseFrame frame, int32_t day) {
 
 struct ParsedChatRequest {
   kps::serve::MusePage page;
-  kps::serve::MuseFrame frame = kps::serve::MuseFrame::Welcome;
+  kps::serve::MuseFrame frame = kps::serve::MuseFrame::Today;
   std::string effort;
   int32_t max_tokens = 8192;
   SamplingConfig sampling{};
@@ -1612,6 +1627,33 @@ class MuseToolConstraint {
     atem_tries_.clear();
   }
 
+  static constexpr std::string_view kValue = "<atem:parameter";
+
+  bool closes_value(size_t at) const {
+    const auto before = std::string_view(body_tail_).substr(0, at);
+    return before.ends_with("</") || before.ends_with("</atem:");
+  }
+
+  // Whether the closing tag just written ends the value or is a line of the file it holds, by what atem_value_end reads
+  // behind it: another value, or another call, with this call closed before it or not. nullopt until enough is written.
+  std::optional<bool> value_ended() {
+    while (true) {
+      body_tail_.erase(0, std::min(body_tail_.find_first_not_of(" \n\r\t"), body_tail_.size()));
+      const std::string_view tail = body_tail_;
+      constexpr std::string_view kEnds[] = {"</atem:invoke>", "</function>"}, kCall = "<atem:invoke", kOther = "<function";
+      const auto closed = std::find_if(std::begin(kEnds), std::end(kEnds), [&](auto end) { return tail.starts_with(end); });
+      if (!call_closed_ && closed != std::end(kEnds)) {
+        call_closed_ = true;
+        body_tail_.erase(0, closed->size());
+        continue;
+      }
+      if ((!call_closed_ && tail.starts_with(kValue)) || find_invoke_open(tail, 0) == 0) return true;
+      const auto begins = [&](std::string_view sign) { return sign.starts_with(tail); };
+      if (begins(kCall) || begins(kOther) || (!call_closed_ && (begins(kValue) || begins(kEnds[0]) || begins(kEnds[1])))) return std::nullopt;
+      return false;
+    }
+  }
+
   // What a call hands over is text: a tag spelled in it is not a call. True while the body stands in such a value, or
   // when the body is one, as the parser reads it: JSON, or our hands' own form. Any other body may hold a call yet.
   bool in_value() {
@@ -1623,22 +1665,32 @@ class MuseToolConstraint {
       if (head.size() < kHands.size() && kHands.starts_with(head)) return true;
       value_ = head[0] == '{' || head == kHands ? Value::Whole : Value::Outside;
     }
-    if (value_ == Value::Inside) {
-      static constexpr std::string_view kClose = "parameter>";
-      size_t end = body_tail_.find("</atem:parameter>");
-      if (end == std::string::npos) end = body_tail_.find("</parameter>");
-      if (end != std::string::npos) {
-        body_tail_.erase(0, body_tail_.find(kClose, end) + kClose.size());
-        value_ = Value::Outside;
-      }
-    }
     if (value_ == Value::Outside && !in_atem_invoke_tag_) {
-      size_t open = body_tail_.find("<atem:parameter");
-      if (open == std::string::npos) open = body_tail_.find("<parameter");
+      const size_t hers = body_tail_.find(kValue), other = body_tail_.find("<parameter");
+      const size_t open = std::min(hers, other);
       if (open != std::string::npos && open < find_invoke_open(body_tail_, 0)) {
         body_tail_.erase(0, open);
         value_ = Value::Inside;
+        her_form_ = hers < other;
       }
+    }
+    while (value_ == Value::Inside || value_ == Value::Closed) {
+      if (value_ == Value::Closed) {
+        const auto ends = value_ended();
+        if (!ends) return true;  // the signs are not all in
+        if (*ends && !body_tail_.starts_with(kValue)) {
+          value_ = Value::Outside;
+          break;
+        }
+        value_ = Value::Inside;  // the same value goes on, or the next one began
+      }
+      const std::string_view close = her_form_ ? "</atem:parameter>" : "parameter>";
+      size_t end = body_tail_.find(close);
+      if (!her_form_) while (end != std::string::npos && !closes_value(end)) end = body_tail_.find(close, end + 1);
+      if (end == std::string::npos) break;
+      body_tail_.erase(0, end + close.size());
+      call_closed_ = false;
+      value_ = her_form_ ? Value::Closed : Value::Outside;
     }
     if (value_ != Value::Whole && value_ != Value::Inside) return false;
     if (body_tail_.size() > 32) body_tail_.erase(0, body_tail_.size() - 32);
@@ -1690,8 +1742,10 @@ class MuseToolConstraint {
   int32_t current_tag_{kTagUser};
   int32_t body_tokens_{0};
   std::string body_tail_;
-  enum class Value : uint8_t { Unknown, Outside, Inside, Whole };
+  enum class Value : uint8_t { Unknown, Outside, Inside, Closed, Whole };
   Value value_{Value::Unknown};
+  bool her_form_{true};      // the value was opened in her own form, not with a bare <parameter
+  bool call_closed_{false};  // behind the value's closing tag, the call was closed too
   bool in_atem_invoke_tag_{false};
   bool refused_{false};  // a drafted word was refused, so the next is sampled behind the mask
   kps::serve::ToolNameTrie init_trie_;

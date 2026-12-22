@@ -131,6 +131,41 @@ constexpr float kRounding = 6e-2f;
 
 // A draft wrote past a word its caller refused. The page then holds what the same words written plainly hold: what
 // comes next scores the same, and it drafts on from there.
+// Where a value ends, the rule must say as she writes it and the parser says when it is whole. At every tag they meet, a
+// call the parser reads is one the rule held to its name, and a tag inside a value the parser hands over is let be.
+void test_the_rule_and_the_parser_agree() {
+  const std::string two = R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"string"}}})";
+  const std::string tools = R"("tools":[{"type":"function","function":{"name":"write","parameters":)" + two + R"(}},{"type":"function","function":{"name":"other","parameters":)" + two + "}}],";
+  const MuseToolSchemas schemas{{"write", two}, {"other", two}};
+  const std::vector<std::string> pieces = {"</atem:parameter>", "</atem:parameter>", "</atem:parameter>\n", "</atem:invoke>", "</atem:invoke>\n", "</atem:function_calls>\n", "</function>",
+                                           "<atem:function_calls>\n", "<atem:parameter name=\"content\">", "\n<atem:parameter name=\"mode\">", "<atem:invoke name=\"write\">", "<function name=\"write\">\n",
+                                           "\n", "  ", "a", " and then ", "<", "</", "<b>", "</parameter>", "<atem:para"};
+  std::mt19937_64 rng{7};
+  int called = 0, inside = 0, bent = 0, loose = 0;
+  for (int n = 0; n < 20000; ++n) {
+    std::string body = "<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">";
+    for (size_t k = rng() % 9; k > 0; --k) body += pieces[rng() % pieces.size()];
+    const std::string tag = "<atem:invoke name=\"other\">";
+    std::vector<MuseParsedOutput::ToolCall> calls;
+    append_muse_tool_calls("write", body + tag + "\n<atem:parameter name=\"path\">z</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", schemas, false, calls);
+    bool is_call = false, is_value = false;
+    for (const auto& c : calls) {
+      is_call = is_call || c.name == "other";
+      is_value = is_value || (c.arguments.find(json_escape(tag)) != std::string::npos && c.arguments.rfind("{\"input\":", 0) != 0);
+    }
+    if (!is_call && !is_value) continue;  // not a call at all: her words go on as text
+    Rule r("", tools);
+    if (!r.draft(" to=write<|message|>") || !r.draft(body)) continue;
+    const bool held = !r.draft(tag);
+    called += is_call, inside += is_value;
+    loose += is_call && !held;
+    bent += is_value && held;
+  }
+  if (loose || bent) std::fprintf(stderr, "[FAIL] of %d calls the rule let %d go by, and of %d tags inside a value it bent %d\n", called, loose, inside, bent);
+  assert(called > 500 && inside > 500 && loose == 0 && bent == 0);
+  std::printf("[PASS] the rule and the parser agree: %d calls held to a name, %d tags in a value let be\n", called, inside);
+}
+
 void test_words_taken_back_leave_no_trace(kps::keel::MuseGlimmerEngine& engine) {
   using Engine = kps::keel::MuseGlimmerEngine;
   std::string err;
@@ -183,9 +218,7 @@ std::shared_ptr<MuseJob> send(MuseScheduler& sched, const std::string& tools, co
   static uint64_t seq = 0;
   const auto json = "{" + tools + choice + R"("temperature":1,"seed":)" + std::to_string(seed) +
                     R"(,"max_tokens":90,"messages":[{"role":"user","content":")" + words(300, seed) + "\"}]}";
-  CliOptions short_page{};  // this seat holds 2048 letters: the page with the fewest words of its own
-  short_page.frame = kps::serve::MuseFrame::Today;
-  auto req = parse_openai_chat_request(json, short_page);
+  auto req = parse_openai_chat_request(json, CliOptions{});
   Toks toks = encode_muse_page(tokenizer(), req, /*day=*/0).toks;
   MuseToolConstraint rule;
   std::string err;
@@ -256,6 +289,7 @@ void test_tools_are_drafted_by_the_rule(kps::keel::MuseGlimmerEngine& engine, Mu
 
 int main() {
   test_a_drafted_word_is_judged_as_the_mask_would();
+  test_the_rule_and_the_parser_agree();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
