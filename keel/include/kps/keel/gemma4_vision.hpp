@@ -243,6 +243,78 @@ inline void axpy_f32_simd(float* dst, const float* src, float alpha, size_t n) n
 #endif
 }
 
+struct MmVisionProjDesc {
+  const uint8_t* w_data = nullptr;
+  size_t w_bytes = 0u;
+  bool is_bf16 = true;
+  float in_min = -1e30f;
+  float in_max = 1e30f;
+  float out_min = -1e30f;
+  float out_max = 1e30f;
+};
+
+struct MmVisionLayerDesc {
+  const float* in_ln = nullptr;
+  const float* q_norm = nullptr;
+  const float* k_norm = nullptr;
+  const float* post_attn_ln = nullptr;
+  const float* pre_ffn_ln = nullptr;
+  const float* post_ffn_ln = nullptr;
+  MmVisionProjDesc q{}, k{}, v{}, o{}, gate{}, up{}, down{};
+};
+
+struct MmGpuHooks {
+  bool (*linear_fn)(void* ctx,
+                    const uint8_t* w_data,
+                    size_t w_bytes,
+                    bool is_bf16,
+                    const float* x,
+                    const float* bias_f32,
+                    float* y,
+                    uint32_t out_dim,
+                    uint32_t in_dim,
+                    uint32_t n_tokens) = nullptr;
+  bool (*vision_attn_fn)(void* ctx,
+                         const float* q,
+                         const float* k,
+                         const float* v,
+                         const uint32_t* valid_mask,
+                         float* out,
+                         uint32_t seq_len,
+                         uint32_t n_heads,
+                         uint32_t head_dim,
+                         float scale) = nullptr;
+  bool (*vision_layers_fn)(void* ctx,
+                           float* hidden_io,
+                           const int32_t* pos_xy,
+                           const uint32_t* valid_mask,
+                           uint32_t n_patches,
+                           uint32_t h,
+                           uint32_t nh,
+                           uint32_t hd,
+                           uint32_t ffn,
+                           float rms_eps,
+                           float rope_theta,
+                           bool use_clipped,
+                           const MmVisionLayerDesc* layers,
+                           uint32_t num_layers) = nullptr;
+  void* ctx = nullptr;
+};
+
+inline thread_local const MmGpuHooks* g_mm_gpu_hooks = nullptr;
+
+inline const MmGpuHooks* active_mm_gpu_hooks() noexcept { return g_mm_gpu_hooks; }
+
+struct ScopedMmGpuHooks {
+  const MmGpuHooks* prev{nullptr};
+  explicit ScopedMmGpuHooks(const MmGpuHooks* next) noexcept : prev(g_mm_gpu_hooks) {
+    g_mm_gpu_hooks = next;
+  }
+  ~ScopedMmGpuHooks() noexcept { g_mm_gpu_hooks = prev; }
+  ScopedMmGpuHooks(const ScopedMmGpuHooks&) = delete;
+  ScopedMmGpuHooks& operator=(const ScopedMmGpuHooks&) = delete;
+};
+
 inline void linear_f32(const MmTensorView& w,
                        const float* x,
                        size_t n_tokens,
@@ -251,6 +323,15 @@ inline void linear_f32(const MmTensorView& w,
                        float* y,
                        const float* bias_f32 = nullptr) noexcept {
   if (n_tokens == 0u || out_dim == 0u) return;
+  if (const auto* hooks = active_mm_gpu_hooks();
+      hooks && hooks->linear_fn && n_tokens >= 8u && in_dim > 0u &&
+      (w.format == VellumQuantFormat::BF16 || w.format == VellumQuantFormat::F32)) {
+    if (hooks->linear_fn(hooks->ctx, w.data, w.n_bytes, w.format == VellumQuantFormat::BF16,
+                         x, bias_f32, y, static_cast<uint32_t>(out_dim),
+                         static_cast<uint32_t>(in_dim), static_cast<uint32_t>(n_tokens))) {
+      return;
+    }
+  }
   if (n_tokens <= 3u || in_dim == 0u) {
     for (size_t t = 0; t < n_tokens; ++t) {
       const float* xt = x + t * in_dim;
@@ -963,9 +1044,62 @@ class Gemma4VisionEncoder {
     S.mlp_act.resize(static_cast<size_t>(n_patches) * ffn);
     S.row_acc.resize(static_cast<size_t>(VisionScratchArena::kTileQ) * hd);
 
-    // 3. 16 Vision Encoder Layers.
+    // 3. 16 Vision Encoder Layers (fast GPU-resident path when CUDA hooks are active).
+    bool gpu_layers_done = false;
+    if (const auto* hooks = mm_ops::active_mm_gpu_hooks();
+        hooks && hooks->vision_layers_fn && nh == nkv && hd <= 64u && n_patches >= 8u) {
+      std::vector<Gemma4VisionLayerWeights> staged_layers(static_cast<size_t>(cfg.num_hidden_layers));
+      std::vector<mm_ops::MmVisionLayerDesc> descs(static_cast<size_t>(cfg.num_hidden_layers));
+      bool all_ok = true;
+      auto pack_proj = [](const mm_ops::ClippableLinearWeights& cl, mm_ops::MmVisionProjDesc& out) -> bool {
+        if (cl.weight.format != VellumQuantFormat::BF16 && cl.weight.format != VellumQuantFormat::F32) return false;
+        out.w_data = cl.weight.data;
+        out.w_bytes = cl.weight.n_bytes;
+        out.is_bf16 = (cl.weight.format == VellumQuantFormat::BF16);
+        out.in_min = cl.bounds.input_min;
+        out.in_max = cl.bounds.input_max;
+        out.out_min = cl.bounds.output_min;
+        out.out_max = cl.bounds.output_max;
+        return true;
+      };
+      for (int32_t li = 0; li < cfg.num_hidden_layers; ++li) {
+        const Gemma4VisionLayerWeights* L_ptr = nullptr;
+        if (!fetch_layer(li, staged_layers[static_cast<size_t>(li)], L_ptr, err) || !L_ptr) {
+          return false;
+        }
+        const auto& L = *L_ptr;
+        auto& d = descs[static_cast<size_t>(li)];
+        d.in_ln = L.input_layernorm.data();
+        d.q_norm = L.q_norm.data();
+        d.k_norm = L.k_norm.data();
+        d.post_attn_ln = L.post_attention_layernorm.data();
+        d.pre_ffn_ln = L.pre_feedforward_layernorm.data();
+        d.post_ffn_ln = L.post_feedforward_layernorm.data();
+        if (!pack_proj(L.q_proj, d.q) || !pack_proj(L.k_proj, d.k) || !pack_proj(L.v_proj, d.v) ||
+            !pack_proj(L.o_proj, d.o) || !pack_proj(L.gate_proj, d.gate) ||
+            !pack_proj(L.up_proj, d.up) || !pack_proj(L.down_proj, d.down)) {
+          all_ok = false;
+          break;
+        }
+      }
+      if (all_ok) {
+        std::vector<int32_t> pos_xy(static_cast<size_t>(n_patches) * 2u);
+        std::vector<uint32_t> vmask(n_patches);
+        for (uint32_t p = 0; p < n_patches; ++p) {
+          pos_xy[static_cast<size_t>(p) * 2u + 0u] = std::max(0, img.pos_x[p]);
+          pos_xy[static_cast<size_t>(p) * 2u + 1u] = std::max(0, img.pos_y[p]);
+          vmask[p] = is_pad[p] ? 0u : 1u;
+        }
+        gpu_layers_done = hooks->vision_layers_fn(
+            hooks->ctx, S.hidden.data(), pos_xy.data(), vmask.data(),
+            n_patches, h, nh, hd, ffn, cfg.rms_norm_eps,
+            static_cast<float>(cfg.rope_theta), cfg.use_clipped_linears,
+            descs.data(), static_cast<uint32_t>(descs.size()));
+      }
+    }
+
     Gemma4VisionLayerWeights staged_layer;
-    for (int32_t li = 0; li < cfg.num_hidden_layers; ++li) {
+    for (int32_t li = 0; !gpu_layers_done && li < cfg.num_hidden_layers; ++li) {
       const Gemma4VisionLayerWeights* L_ptr = nullptr;
       if (!fetch_layer(li, staged_layer, L_ptr, err) || !L_ptr) return false;
       const auto& L = *L_ptr;
@@ -1089,11 +1223,22 @@ class Gemma4VisionEncoder {
         }
       };
 
+      bool gpu_attn_done = false;
+      if (const auto* hooks = mm_ops::active_mm_gpu_hooks();
+          hooks && hooks->vision_attn_fn && n_patches >= 32u && nh == nkv && hd <= 64u) {
+        std::vector<uint32_t> vmask(n_patches);
+        for (uint32_t p = 0; p < n_patches; ++p) vmask[p] = is_pad[p] ? 0u : 1u;
+        gpu_attn_done = hooks->vision_attn_fn(
+            hooks->ctx, S.q_buf.data(), S.k_buf.data(), S.v_buf.data(),
+            vmask.data(), S.attn_out.data(), n_patches, nh, hd, 1.0f);
+      }
       const size_t attn_hw = std::max<size_t>(1u, std::thread::hardware_concurrency());
       const uint32_t attn_threads = (n_patches >= 128u && nh >= 2u)
                                         ? static_cast<uint32_t>(std::min<size_t>(nh, std::min<size_t>(16u, attn_hw)))
                                         : 1u;
-      if (attn_threads <= 1u) {
+      if (gpu_attn_done) {
+        // Executed on GPU via gemma4_vision_attn_tiled_f32.
+      } else if (attn_threads <= 1u) {
         run_attn_head_range(0u, nh, S.score_tile, S.row_m, S.row_l, S.row_acc);
       } else {
         std::vector<std::thread> attn_pool;

@@ -817,6 +817,113 @@ void test_synthetic_dual_loader_and_engine() {
   }
 #endif
 
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  // Catalyst-CUDA vs CPU parity on synthetic model (ProfileA BF16 TC+Vec + ProfileB Q8 + SWA rollback + loop_passes).
+  {
+    const char* cubin_env = std::getenv("ANNUL_GEMMA4_CUDA_CUBIN");
+    if (!cubin_env || !*cubin_env) {
+      std::printf("[SKIP] test_cuda_synth_parity (set ANNUL_GEMMA4_CUDA_CUBIN to run live Catalyst-CUDA parity)\n");
+    } else {
+      kps::keel::catalyst_cuda::CudaRuntime cu_rt;
+      kps::keel::catalyst_cuda::CudaModule cu_mod;
+      kps::keel::gemma4_cuda::Gemma4CudaRuntime g4_cu;
+      std::string cerr;
+      if (!cu_rt.init(0, cerr)) {
+        std::printf("[SKIP] test_cuda_synth_parity (no CUDA device: %s)\n", cerr.c_str());
+      } else {
+        assert(cu_rt.load_cubin_file(cubin_env, cu_mod, cerr) && "load_cubin_file failed");
+        assert(g4_cu.init(&cu_rt, &cu_mod, cerr) && "Gemma4CudaRuntime::init failed");
+        Gemma4Engine cu_eng;
+        Gemma4EngineOptions opt_c;
+        opt_c.backend = Gemma4BackendKind::Cuda;
+        opt_c.cuda_rt = &g4_cu;
+        opt_c.vram_profile = Gemma4VramProfile::ProfileA_Bf16;
+        opt_c.max_full_ctx = 1024;
+        opt_c.elastic_global_kv = true;
+        assert(cu_eng.init(st_arc, opt_c, cerr) && "Gemma4Engine CUDA init failed");
+        assert(cu_eng.active_backend() == Gemma4BackendKind::Cuda);
+        cpu_ref.reset_slot(0);
+        cu_eng.reset_slot(0);
+        for (int len : {1, 2, 16, 33, 64, 511, 512, 513, 577}) {
+          std::vector<uint32_t> ids(static_cast<size_t>(len));
+          for (int i = 0; i < len; ++i) {
+            ids[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 17 + 3) % 256);
+          }
+          Gemma4ForwardResult r_cpu{}, r_cu{};
+          assert(cpu_ref.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cpu, err));
+          cpu_ref.reset_slot(0);
+          assert(cu_eng.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cu, err));
+          assert(cu_eng.elastic_full_bytes() > 0);
+          cu_eng.reset_slot(0);
+          assert(cu_eng.elastic_full_bytes() == 0);
+
+          const float h_diff = max_abs_diff(r_cpu.last_hidden, r_cu.last_hidden);
+          const float lm_diff = max_abs_diff(r_cpu.logits, r_cu.logits);
+          float choice_diff = 0.0f;
+          for (size_t c = 0; c < 26u; ++c) {
+            choice_diff = std::max(choice_diff, std::fabs(r_cpu.choice_logits[c] - r_cu.choice_logits[c]));
+          }
+          std::printf("  [CUDA BF16] len=%d h_diff=%.6f lm_diff=%.6f choice_diff=%.6f\n",
+                      len, h_diff, lm_diff, choice_diff);
+          assert(h_diff < 0.05f);
+          assert(lm_diff < 0.05f);
+          assert(choice_diff < 0.05f);
+          assert(argmax_vec(r_cpu.logits) == argmax_vec(r_cu.logits));
+        }
+
+        // Verify CUDA loop_passes=3 vs CPU loop_passes=3.
+        {
+          std::vector<uint32_t> ids = {2, 11, 22, 33, 44};
+          Gemma4ForwardResult r_cp3{}, r_cu1{}, r_cu3{};
+          assert(cpu_gguf_bf16.forward_tokens(ids, 3, true, r_cp3, err));
+          assert(cu_eng.forward_tokens(ids, 1, true, r_cu1, err));
+          assert(cu_eng.forward_tokens(ids, 3, true, r_cu3, err));
+          assert(max_abs_diff(r_cu1.last_hidden, r_cu3.last_hidden) > 1e-4f);
+          assert(max_abs_diff(r_cp3.logits, r_cu3.logits) < 0.05f);
+        }
+
+        // Verify CUDA SWA ring checkpoint + rollback across 580+64 boundary.
+        {
+          std::vector<uint32_t> base_ids(580);
+          for (size_t i = 0; i < base_ids.size(); ++i) base_ids[i] = static_cast<uint32_t>((i * 11 + 5) % 256);
+          std::vector<uint32_t> suffix(40, 42u);
+          std::vector<uint32_t> poison(130, 99u);
+          cu_eng.reset_slot(0);
+          cu_eng.reset_slot(1);
+          Gemma4ForwardResult tmp{}, r_clean{}, r_after{};
+          assert(cu_eng.prefill_and_eval(0, base_ids.data(), base_ids.size(), nullptr, 0, 1, false, false, tmp, err));
+          const auto cp = cu_eng.save_seal_checkpoint(0, 77u);
+          assert(cu_eng.prefill_and_eval(1, base_ids.data(), base_ids.size(), nullptr, 0, 1, false, false, tmp, err));
+          assert(cu_eng.prefill_and_eval(1, suffix.data(), suffix.size(), nullptr, 0, 1, true, false, r_clean, err));
+          int sub = 0;
+          assert(!cu_eng.prefill_and_eval(0, poison.data(), poison.size(), nullptr, 0, 1, false, false, tmp, err,
+                                          nullptr, [&]() { return (++sub) >= 2; }));
+          assert(cu_eng.rollback_slot(cp, err));
+          assert(cu_eng.prefill_and_eval(0, suffix.data(), suffix.size(), nullptr, 0, 1, true, false, r_after, err));
+          assert(max_abs_diff(r_clean.logits, r_after.logits) < 1e-4f);
+        }
+        cu_eng.shutdown();
+
+        // Verify CUDA Q8_0 parity vs CPU Q8_0.
+        Gemma4Engine cu_q8;
+        opt_c.vram_profile = Gemma4VramProfile::ProfileB_HybridQ8;
+        assert(cu_q8.init(st_arc, opt_c, cerr));
+        std::vector<uint32_t> ids = {2, 5, 19, 41, 88, 120};
+        Gemma4ForwardResult r_cq8{}, r_cuq8{};
+        cpu_gguf_q8.reset_slot(0);
+        assert(cpu_gguf_q8.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cq8, err));
+        assert(cu_q8.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, r_cuq8, err));
+        assert(max_abs_diff(r_cq8.logits, r_cuq8.logits) < 0.05f);
+        cu_q8.shutdown();
+        g4_cu.shutdown();
+        cu_rt.unload_module(cu_mod);
+        cu_rt.shutdown();
+        std::printf("[PASS] test_cuda_synth_parity (BF16 TC+Vec + Q8_0 + loop_passes + SWA rollback)\n");
+      }
+    }
+  }
+#endif
+
   // Red-Team validation guards:
   // 1) Auto + non-FP16 KV falls back cleanly (never aborts init on Vulkan=FP16-only).
   {
