@@ -286,7 +286,7 @@ def company(seat, out, stamp, slack):
     out.add("  same words after the stop", {"same": same}, None if same else "the kept page reads differently")
 
 
-def crowd(seat, out, n, runs):
+def crowd(seat, out, n, runs, room):
     """`n` callers at once, `runs` times. Each run has its own words and every body gets the same ones, so two bodies
     can be laid side by side. Up to 8 callers draft together, and a run in which they did not is a fault."""
     done = []
@@ -298,12 +298,12 @@ def crowd(seat, out, n, runs):
             k = run * n + i
             word = f"{WORDS[k % len(WORDS)]}-{100 + k}"
             ask = user(f"The password is {word}. Reply with only the password.")
-            got[i] = (word, seat.ask(ask, 1500, seed=k, **SEEDED))
+            got[i] = (word, seat.ask(ask, room, seed=k, **SEEDED))
 
         together([lambda i=i: one(i) for i in range(n)])
         wall, after = time.time() - t0, seat.drafts()
         every = {w for w, _ in got.values()}
-        wrong = [f"{w} got {r.get('error') or r.get('text', '')[:60]!r}"
+        wrong = [f"{w} got {r.get('error') or r.get('text', '')[:60]!r}, {r.get('finish')} at {r.get('tokens')}"
                  for w, r in got.values() if w not in r.get("text", "")]
         crossed = sum(any(o in r.get("text", "") for o in every - {w}) for w, r in got.values())
         total = sum(r.get("tokens", 0) for _, r in got.values())
@@ -377,6 +377,7 @@ def main():
     p.add_argument("--beside", action="append", default=[], help="another server on the same GPU to wait for")
     p.add_argument("--parts", default="solo,drafting,warm,tools,company,8x5,32x2",
                    help="any of these; 8x5 is eight callers at once, five times")
+    p.add_argument("--room", type=int, default=1500, help="the token limit of each caller in a crowd")
     p.add_argument("--repeats", type=int, default=4)
     p.add_argument("--tag", default="")
     p.add_argument("--out")
@@ -398,7 +399,7 @@ def main():
             parts[part]()
         else:
             callers, _, runs = part.partition("x")
-            crowd(seat, out, int(callers), int(runs or 1))
+            crowd(seat, out, int(callers), int(runs or 1), a.room)
     result = {"tag": a.tag, "url": a.url, "at": time.strftime("%F %T"), "health": health, "lines": out.lines,
               "faults": out.faults}
     if a.out:
