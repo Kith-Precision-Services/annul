@@ -210,6 +210,7 @@ struct MuseInitOptions {
   MusePrefillQuantMode prefill_mode = MusePrefillQuantMode::Exact;
   MusePrefillShadowMode prefill_shadow = MusePrefillShadowMode::Auto;
   float prefill_iu4_clip = 0.90f;
+  int32_t prefix_snapshots = 0;      // >0: copies of read prompts kept beside the slots, at most this many
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
   std::string hsaco_path;
 };
@@ -1219,6 +1220,9 @@ class MuseGlimmerEngine {
 
   // Evict the oldest idle touched slot (excluding `exclude_slot`). Returns true if one was evicted.
   bool evict_lru_slot(int32_t exclude_slot = -1) {
+#if ANNUL_MUSE_HAS_GPU
+    if (evict_one_prefix_snapshot()) return true;  // a copy goes before any slot's own page
+#endif
     int32_t victim = -1;
     std::chrono::steady_clock::time_point oldest{};
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
@@ -1230,12 +1234,7 @@ class MuseGlimmerEngine {
         oldest = s.last_used;
       }
     }
-    if (victim < 0) {
-#if ANNUL_MUSE_HAS_GPU
-      if (evict_one_prefix_snapshot()) return true;
-#endif
-      return false;
-    }
+    if (victim < 0) return false;
     reset_slot(victim);
     return true;
   }
@@ -6024,7 +6023,7 @@ class MuseGlimmerEngine {
     if (src_slot < 0 || src_slot >= static_cast<int32_t>(slots_.size())) return;
     const auto& src = slots_[static_cast<size_t>(src_slot)];
     const int32_t n_tok = static_cast<int32_t>(src.cached_tokens.size());
-    if (n_tok < 256 || src.pos != n_tok) return;
+    if (opts_.prefix_snapshots <= 0 || n_tok < 256 || src.pos != n_tok) return;
     const uint64_t hh = hash_prefix_head(src.cached_tokens);
     for (auto& ps : prefix_pool_) {
       if (ps.head_hash == hh && ps.tokens == src.cached_tokens) {
@@ -6032,7 +6031,7 @@ class MuseGlimmerEngine {
         return;
       }
     }
-    // Budget: at most 8 snapshots and min(2 GiB, kv_pool_limit / 4).
+    // Budget: at most prefix_snapshots of them, and min(2 GiB, kv_pool_limit / 4).
     const size_t cap_bytes = (kv_pool_limit_bytes_ > 0u)
         ? std::min<size_t>(2ull << 30, kv_pool_limit_bytes_ / 4u)
         : (512ull << 20);
@@ -6057,7 +6056,7 @@ class MuseGlimmerEngine {
     if (kv_pool_limit_bytes_ && (need_bytes > kv_pool_limit_bytes_ ||
                                  kv_resident_bytes() > kv_pool_limit_bytes_ - need_bytes)) return;
 
-    while ((prefix_pool_.size() >= 8u || prefix_pool_bytes_ + need_bytes > cap_bytes) &&
+    while ((prefix_pool_.size() >= static_cast<size_t>(opts_.prefix_snapshots) || prefix_pool_bytes_ + need_bytes > cap_bytes) &&
            evict_one_prefix_snapshot()) {}
     if (prefix_pool_bytes_ + need_bytes > cap_bytes) return;
 
@@ -6675,6 +6674,7 @@ class MuseGlimmerEngine {
 
   bool reclaim_idle_kv(int32_t slot_id, muse_kv::Hold hold) {
     if (!opts_.elastic_kv) return false;
+    if (evict_one_prefix_snapshot(hold.snapshot)) return true;
     int32_t victim = -1;
     auto oldest = std::chrono::steady_clock::time_point::max();
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
@@ -6682,7 +6682,7 @@ class MuseGlimmerEngine {
       if (i == slot_id || hold.keeps(i) || c.in_use || !slot_total_kv_resident_bytes(c)) continue;
       if (c.last_used < oldest) { oldest = c.last_used; victim = i; }
     }
-    if (victim < 0) return evict_one_prefix_snapshot(hold.snapshot);
+    if (victim < 0) return false;
     reset_slot(victim);
     return true;
   }
