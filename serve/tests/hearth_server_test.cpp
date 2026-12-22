@@ -1107,7 +1107,7 @@ void test_a_warm_page_meets_strangers(const TokenizerTable& tok) {
 
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
-    SlotChoice c(first_message_end);
+    SlotChoice c(first_message_end, 2048);
     for (const auto& s : slots) c.offer(s);
     return std::pair{c.slot(), c.shared()};
   };
@@ -1119,6 +1119,9 @@ void test_slot_choice() {
   assert(pick(900, {{0, 400, 400, 9}, empty}) == P(0, 400));       // a page cut short in its first message
   assert(pick(900, {{0, 1168, 700, 9}, empty}) == P(1, 0));        // a shared opening only
   assert(pick(10, {{0, 50, 20, 9}, {1, 60, 40, 3}, {2, 70, 40, 5}}) == P(2, 40));  // longest, then most recent
+  const IdleSlot morning{3, 90000, 15, 1}, noon{4, 50000, 15, 2};  // long pages, older than any other
+  assert(pick(32, {morning, page, noon, older}) == P(2, 0));       // a small caller takes the oldest short one
+  assert(pick(32, {noon, morning}) == P(3, 0));                    // only long ones left: the oldest
   assert(pick(10, {}) == P(-1, 0));
   std::cout << "[PASS] test_slot_choice\n";
 }

@@ -1345,7 +1345,7 @@ class HearthServer {
       return s.id;
     }
 
-    SlotChoice choice(task.first_message_end);
+    SlotChoice choice(task.first_message_end, arch.swa_ring);
     for (const auto& sp : slots_) {
       const auto& s = *sp;
       if (s.phase != SlotPhase::Idle) continue;

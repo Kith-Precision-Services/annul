@@ -3715,7 +3715,7 @@ class MuseScheduler {
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
   int32_t pick_idle_slot(const MuseJob& job) const {
     const auto snaps = engine_.slot_snapshots();
-    kps::serve::SlotChoice choice(job.first_message_end);
+    kps::serve::SlotChoice choice(job.first_message_end, engine_.swa_ring_tokens());
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;

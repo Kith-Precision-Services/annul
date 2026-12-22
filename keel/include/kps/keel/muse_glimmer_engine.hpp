@@ -1124,6 +1124,15 @@ class MuseGlimmerEngine {
 #endif
   }
 
+  // Tokens the sliding-window ring holds: a page within it can still be cut back.
+  [[nodiscard]] int32_t swa_ring_tokens() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return swa_ring_cap_;
+#else
+    return host_swa_ring_cap_;
+#endif
+  }
+
   struct SlotSnapshot {
     int32_t id = 0;
     int32_t pos = 0;
