@@ -40,7 +40,9 @@ kps::keel::TokenizerTable byte_tokenizer() {
     add(std::move(s), kps::keel::TokenType::Normal);
   }
   add("th", kps::keel::TokenType::Normal);
+  add("\">", kps::keel::TokenType::Normal);  // as her own tokenizer has it: one token closes a name and its tag
   t.bpe_ranks.emplace("t h", 0);
+  t.bpe_ranks.emplace("\" >", 1);
   for (const char* c : {"<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"}) {
     add(c, kps::keel::TokenType::Control);
   }
@@ -112,6 +114,14 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
     assert(!r.draft(eot) && r.sample(eot) != eot);                  // a call may not be empty
     assert(r.draft(word) && r.draft(eom));
     assert(!r.draft("<|start|>assistant to=write_file<|message|>"));  // and one that is not offered never gets through
+  }
+  for (const char* call : {"<atem:invoke name=\"read_file\">", "<atem:invoke name=\"read_file\" >", "<atem:invoke name=read_file>"}) {
+    Rule r("");
+    assert(r.draft(" to=read_file<|message|>") && r.draft(call) && r.draft(word));  // her own way of closing a name stands
+  }
+  {
+    Rule r("");
+    assert(r.draft(" to=read_file<|message|>") && !r.draft("<atem:invoke name=\"write_file\">"));
   }
   {
     Rule r(R"("parallel_tool_calls":false,)");

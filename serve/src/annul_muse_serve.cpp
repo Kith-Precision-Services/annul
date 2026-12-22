@@ -1248,11 +1248,11 @@ class MuseToolConstraint {
     atem_tries_.resize(req.offered_tool_names.size());
     for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
       const auto& name = req.offered_tool_names[i];
-      for (const std::string& suffix : {
-               "=\"" + name + "\"",
-               "=" + name + ">",
-               "=" + name + " ",
-               "=" + name + "\n"}) {
+      // One token often closes a name with what follows it: `">` and a newline, most of all. A rule that knew only the
+      // quote refused the mind's own spelling at every call, and what it wrote next came from a place it never writes.
+      for (const char* end : {"\"", "\">", "\">\n", "\">\n\n", "\"><", "\"></", "\"\n",
+                              ">", ">\n", ">\n\n", "><", "></", " ", "\n"}) {
+        const std::string suffix = (end[0] == '"' ? "=\"" : "=") + name + end;
         auto at = kps::keel::tokenize(tok, suffix, /*add_special=*/false, /*parse_special=*/false);
         std::vector<int32_t> aseq;
         aseq.reserve(at.size());
