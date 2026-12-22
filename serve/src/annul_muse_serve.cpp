@@ -92,7 +92,7 @@ struct CliOptions {
   int32_t max_batch{512};
   int32_t slots{4};
   bool slots_set{false};
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t swa_ring_cap{0};
   int64_t kv_pool_tokens{0};
   bool kv_pool_tokens_set{false};
@@ -187,7 +187,8 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
-      << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: 1800)\n"
+      << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: "
+      << kps::keel::kDefaultSlotIdleTtlS << ")\n"
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
       << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
@@ -454,7 +455,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.slots = static_cast<int32_t>(n);
       opts.slots_set = true;
     } else if (arg == "--slot-idle-ttl-s") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --slot-idle-ttl-s"; return false; }
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) { err = "invalid --slot-idle-ttl-s"; return false; }
       opts.slot_idle_ttl_s = static_cast<int32_t>(n);
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --min-free-ram-mib"; return false; }
