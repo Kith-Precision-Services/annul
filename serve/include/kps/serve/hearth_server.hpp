@@ -15,6 +15,7 @@
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/native_tool_grammar.hpp"
 #include "kps/keel/native_vellum_sampler.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -461,7 +462,7 @@ struct HearthServerConfig {
   int32_t max_ctx_per_slot{131072};
   int32_t default_max_tokens{4096};
   int32_t prefill_chunk_size{2048};
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
   HearthSpeculativeMode speculative_mode{HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
