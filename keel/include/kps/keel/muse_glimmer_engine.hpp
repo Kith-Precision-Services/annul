@@ -1112,7 +1112,8 @@ class MuseGlimmerEngine {
   [[nodiscard]] bool slot_dflash2_synced(int32_t slot_id) const noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
 #if ANNUL_MUSE_HAS_GPU
-    return dflash2_loaded_ && slots_[static_cast<size_t>(slot_id)].df_ctx_pos == slots_[static_cast<size_t>(slot_id)].pos;
+    const auto& s = slots_[static_cast<size_t>(slot_id)];
+    return dflash2_loaded_ && s.df_ctx_pos == s.pos && window_whole(s.df_from, s.pos, df_cfg_.sliding_window);
 #else
     return false;
 #endif
@@ -1123,6 +1124,7 @@ class MuseGlimmerEngine {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     s.pos = 0;
     s.max_written_pos = 0;
+    s.swa_from = 0;
     s.cached_tokens.clear();
     s.touched = false;
     s.last_used = {};
@@ -1131,6 +1133,7 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     ++s.kv_generation;
     s.df_ctx_pos = 0;
+    s.df_from = 0;
     if (s.ss_last_tap.size > 0) {
       std::string zerr;
       (void)gpu_zero(s.ss_last_tap, zerr);
@@ -1259,34 +1262,39 @@ class MuseGlimmerEngine {
     return evicted;
   }
 
-  // Computes SWA-safe reusable prefix length for `tokens` on `slot_id`.
-  // Never reuses a truncated prefix past the sliding window where ring entries were overwritten.
-  [[nodiscard]] int32_t reusable_prefix_len(int32_t slot_id, std::span<const int32_t> tokens) const noexcept {
-    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return 0;
-    const auto& cached = slots_[static_cast<size_t>(slot_id)].cached_tokens;
-    if (cached.empty() || tokens.empty()) return 0;
-    size_t lim = std::min(cached.size(), tokens.size());
-#if ANNUL_MUSE_HAS_GPU
-    // A target-only fallback may have advanced past the assistant's history.
-    if (dflash2_loaded_) {
-      const auto& s = slots_[static_cast<size_t>(slot_id)];
-      lim = std::min(lim, static_cast<size_t>(std::max(0, s.df_ctx_pos)));
-    }
-#endif
+  // Rows [end - window, end) were all written for this page, when its unbroken history begins at `from`.
+  [[nodiscard]] static bool window_whole(int32_t from, int32_t end, int32_t window) noexcept {
+    return from == 0 || (window > 0 && end - from >= window);
+  }
+
+  // What a slot's page can keep of `tokens`, SWA-safe: never a prefix whose window the ring has overwritten.
+  struct PageReuse {
+    int32_t tokens = 0;
+    bool drafter = false;  // the assistant's history is whole there too
+  };
+
+  // The assistant's history can end behind the target's, since a plain batch does not feed it. The page is cut
+  // back to the assistant while both rings still reach that far. Past that the target's own page is kept, and the
+  // assistant rebuilds its window from the tokens that follow.
+  [[nodiscard]] PageReuse page_reuse(int32_t slot_id, std::span<const int32_t> tokens) const noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return {};
+    const auto& s = slots_[static_cast<size_t>(slot_id)];
+    const auto& cached = s.cached_tokens;
+    if (cached.empty() || tokens.empty()) return {};
+    const size_t lim = std::min(cached.size(), tokens.size());
     size_t common = 0;
     while (common < lim && cached[common] == tokens[common]) ++common;
     // Leave at least 1 token to run forward and produce next-token logits!
     if (common == tokens.size() && common > 0) --common;
-    if (common == 0) return 0;
+    if (common == 0) return {};
     // Exact SWA ring-buffer overwrite check:
-    // Positions in [win_lo .. common) sit at ring slots p % C and are overwritten only if
+    // Positions in [win_lo .. keep) sit at ring slots p % C and are overwritten only if
     // writing up to L = max(cached.size(), max_written_pos) wraps past win_lo + C.
-    const size_t L = std::max(
-        cached.size(),
-        static_cast<size_t>(std::max(0, slots_[static_cast<size_t>(slot_id)].max_written_pos)));
-    auto ring_intact = [&](size_t W, size_t C) -> bool {
+    const size_t L = std::max(cached.size(), static_cast<size_t>(std::max(0, s.max_written_pos)));
+    const auto ring_intact = [&](size_t keep, size_t W, size_t C, int32_t from) -> bool {
       if (W == 0) return true;
-      const size_t win_lo = (common > W) ? (common - W) : 0u;
+      if (!window_whole(from, static_cast<int32_t>(keep), static_cast<int32_t>(W))) return false;
+      const size_t win_lo = (keep > W) ? (keep - W) : 0u;
       return (L - win_lo) <= C;
     };
     const size_t tgt_w = static_cast<size_t>(arch_.sliding_window);
@@ -1296,15 +1304,22 @@ class MuseGlimmerEngine {
 #else
         tgt_w;
 #endif
-    if (!ring_intact(tgt_w, tgt_c)) return 0;
 #if ANNUL_MUSE_HAS_GPU
-    if (dflash2_loaded_ && df_cfg_.sliding_window > 0) {
-      const size_t df_w = static_cast<size_t>(df_cfg_.sliding_window);
+    if (dflash2_loaded_) {
+      const size_t both = std::min(common, static_cast<size_t>(std::max(0, s.df_ctx_pos)));
+      const size_t df_w = static_cast<size_t>(std::max(0, df_cfg_.sliding_window));
       const size_t df_c = (df_swa_ring_cap_ > 0) ? static_cast<size_t>(df_swa_ring_cap_) : df_w;
-      if (!ring_intact(df_w, df_c)) return 0;
+      if (both > 0 && ring_intact(both, tgt_w, tgt_c, s.swa_from) && ring_intact(both, df_w, df_c, s.df_from)) {
+        return {static_cast<int32_t>(both), true};
+      }
     }
 #endif
-    return static_cast<int32_t>(common);
+    if (!ring_intact(common, tgt_w, tgt_c, s.swa_from)) return {};
+    return {static_cast<int32_t>(common), false};
+  }
+
+  [[nodiscard]] int32_t reusable_prefix_len(int32_t slot_id, std::span<const int32_t> tokens) const noexcept {
+    return page_reuse(slot_id, tokens).tokens;
   }
 
   void shutdown() {
@@ -1567,28 +1582,31 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     last_prefix_clone_ms_ = 0.0;
 #endif
-    const int32_t local_reuse = reusable_prefix_len(slot_id, full_prompt_tokens);
-    int32_t reuse = local_reuse;
+    PageReuse kept = page_reuse(slot_id, full_prompt_tokens);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     if (k_.kv_clone_2d != nullptr && k_.kv_clone_ring != nullptr) {
       int32_t donor_slot = -1;
       int32_t snap_idx = -1;
-      const int32_t ext_reuse = find_best_external_prefix(slot_id, full_prompt_tokens, donor_slot, snap_idx);
-      if (ext_reuse > local_reuse + 32) {
-        if (!clone_kv_prefix_to_slot(slot_id, donor_slot, snap_idx, full_prompt_tokens.subspan(0, static_cast<size_t>(ext_reuse)), err)) {
+      const PageReuse found = find_best_external_prefix(slot_id, full_prompt_tokens, donor_slot, snap_idx);
+      if (found.tokens > kept.tokens + 32) {
+        if (!clone_kv_prefix_to_slot(slot_id, donor_slot, snap_idx, found.drafter,
+                                     full_prompt_tokens.first(static_cast<size_t>(found.tokens)), err)) {
           return false;
         }
-        reuse = ext_reuse;
+        kept = found;
       }
     }
 #endif
+    const int32_t reuse = kept.tokens;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (reuse > 0) {
       s.pos = reuse;
       s.cached_tokens.resize(static_cast<size_t>(reuse));
 #if ANNUL_MUSE_HAS_GPU
-      if (s.df_ctx_pos >= reuse) s.df_ctx_pos = reuse;
+      // Rows the assistant's ring no longer holds must not read as history that ends here.
+      if (kept.drafter) s.df_ctx_pos = reuse;
+      else if (s.df_ctx_pos >= reuse) s.df_ctx_pos = s.df_from = 0;
 #endif
     } else {
       reset_slot(slot_id);
@@ -5703,6 +5721,7 @@ class MuseGlimmerEngine {
   struct MuseSlotState {
     int32_t pos = 0;
     int32_t max_written_pos = 0;
+    int32_t swa_from = 0;  // where its sliding rows begin; above 0 after a clone, which copies one window
     uint64_t kv_generation = 1;
     bool in_use = false;
     bool touched = false;
@@ -5736,6 +5755,7 @@ class MuseGlimmerEngine {
     GpuBuf df_ctx_k_buf{};
     GpuBuf df_ctx_v_buf{};
     int32_t df_ctx_pos = 0;
+    int32_t df_from = 0;  // where its unbroken history begins; above 0 after a gap
 
     // House Tail Hidden-Fusion SoloSpec last-token tap [K * D] F32 (allocated only when tail_fusion loaded)
     GpuBuf ss_last_tap{};
@@ -5803,19 +5823,19 @@ class MuseGlimmerEngine {
     return true;
   }
 
-  [[nodiscard]] int32_t find_best_external_prefix(
+  [[nodiscard]] PageReuse find_best_external_prefix(
       int32_t dst_slot,
       std::span<const int32_t> tokens,
       int32_t& out_donor_slot,
       int32_t& out_snap_idx) const noexcept {
     out_donor_slot = -1;
     out_snap_idx = -1;
-    int32_t best = 0;
+    PageReuse best{};
     // 1. Check ALL other slots (both ACTIVE decoding slots and IDLE slots!).
     for (int32_t d = 0; d < static_cast<int32_t>(slots_.size()); ++d) {
       if (d == dst_slot) continue;
-      const int32_t r = reusable_prefix_len(d, tokens);
-      if (r > best) {
+      const PageReuse r = page_reuse(d, tokens);
+      if (r.tokens > best.tokens) {
         best = r;
         out_donor_slot = d;
         out_snap_idx = -1;
@@ -5834,7 +5854,7 @@ class MuseGlimmerEngine {
       size_t common = 0;
       while (common < lim && ps.tokens[common] == tokens[common]) ++common;
       if (common == tokens.size() && common > 0) --common;
-      if (static_cast<int32_t>(common) <= best) continue;
+      if (static_cast<int32_t>(common) <= best.tokens) continue;
       const size_t swa_lo = (tgt_w > 0 && common > tgt_w) ? (common - tgt_w) : 0u;
       if (n_swa_layers_ > 0 && (swa_lo < static_cast<size_t>(ps.swa_start) ||
                                 common > static_cast<size_t>(ps.swa_start + ps.swa_count))) {
@@ -5847,7 +5867,7 @@ class MuseGlimmerEngine {
           continue;
         }
       }
-      best = static_cast<int32_t>(common);
+      best = {static_cast<int32_t>(common), ps.has_df};
       out_donor_slot = -1;
       out_snap_idx = static_cast<int32_t>(i);
     }
@@ -5858,6 +5878,7 @@ class MuseGlimmerEngine {
       int32_t dst_slot,
       int32_t donor_slot,
       int32_t snap_idx,
+      bool need_df,
       std::span<const int32_t> prefix_tokens,
       std::string& err) {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
@@ -5869,10 +5890,6 @@ class MuseGlimmerEngine {
 
     auto& dst = slots_[static_cast<size_t>(dst_slot)];
     const bool from_snap = (snap_idx >= 0);
-    const bool need_df = dflash2_loaded_ &&
-        (from_snap ? prefix_pool_[static_cast<size_t>(snap_idx)].has_df
-                   : (slots_[static_cast<size_t>(donor_slot)].df_ctx_k_buf.size > 0 &&
-                      slots_[static_cast<size_t>(donor_slot)].df_ctx_pos >= n_tok));
 
     const int32_t swa_w = (arch_.sliding_window > 0) ? arch_.sliding_window : 0;
     const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
@@ -5984,14 +6001,16 @@ class MuseGlimmerEngine {
 
     dst.pos = n_tok;
     dst.max_written_pos = n_tok;
+    dst.swa_from = swa_start;
     dst.df_ctx_pos = need_df ? n_tok : 0;
+    dst.df_from = need_df ? df_start : 0;
     dst.cached_tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
     ++dst.kv_generation;
     touch_slot_state(dst);
     last_prefix_clone_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
 #else
-    (void)dst_slot; (void)donor_slot; (void)snap_idx; (void)prefix_tokens; (void)err;
+    (void)dst_slot; (void)donor_slot; (void)snap_idx; (void)need_df; (void)prefix_tokens; (void)err;
     return false;
 #endif
   }
@@ -6017,7 +6036,8 @@ class MuseGlimmerEngine {
     const int32_t swa_w = (arch_.sliding_window > 0) ? arch_.sliding_window : 0;
     const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
     const int32_t swa_count = n_tok - swa_start;
-    const bool has_df = dflash2_loaded_ && src.df_ctx_k_buf.size > 0 && src.df_ctx_pos >= n_tok;
+    const bool has_df = slot_dflash2_synced(src_slot);
+    if (dflash2_loaded_ && !has_df) return;  // no one could draft from it
     const int32_t df_w = (has_df && df_cfg_.sliding_window > 0) ? df_cfg_.sliding_window : 0;
     const int32_t df_start = (df_w > 0 && n_tok > df_w) ? (n_tok - df_w) : 0;
     const int32_t df_count = has_df ? (n_tok - df_start) : 0;
@@ -10800,7 +10820,7 @@ class MuseGlimmerEngine {
         // rows in the same slot order before publishing the target positions.
         if (resume_sampled && capture_df && !capture_ss_tap &&
             std::all_of(batch_slots.begin(), batch_slots.end(), [&](int32_t sid) {
-              return slot_dflash2_synced(sid);
+              return slots_[static_cast<size_t>(sid)].df_ctx_pos == slots_[static_cast<size_t>(sid)].pos;
             })) {
           if (!commit_dflash2_taps_batch_aql(batch_slots, {}, {}, 0, M, err)) {
             for (int32_t sid : batch_slots) reset_slot(sid);
@@ -11610,8 +11630,7 @@ class MuseGlimmerEngine {
         err = "MuseGlimmerEngine: invalid slot_id in dflash2_tree_decode_batch";
         return false;
       }
-      const auto& s = slots_[static_cast<size_t>(r.slot_id)];
-      if (s.df_ctx_pos != s.pos) {
+      if (!slot_dflash2_synced(r.slot_id)) {
         err = "MuseGlimmerEngine: slot DFlash-2 KV not synced with target KV";
         return false;
       }
@@ -12706,9 +12725,11 @@ class MuseGlimmerEngine {
     if (!run_forward_aql(tokens, slot_id, {}, n_logit_rows, out_argmax, out_last_logits, err,
                          ForwardMode::Standard, nullptr, nullptr, nullptr, false, sparse)) return false;
     if (!dflash2_loaded_) return true;
-    const auto& s = slots_[static_cast<size_t>(slot_id)];
+    auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t n = static_cast<int32_t>(tokens.size());
-    return s.df_ctx_pos != s.pos - n || commit_dflash2_taps_aql(slot_id, n, err);
+    // An assistant that was behind starts its window again from these rows.
+    if (s.df_ctx_pos != s.pos - n) s.df_ctx_pos = s.df_from = s.pos - n;
+    return commit_dflash2_taps_aql(slot_id, n, err);
   }
 
   bool forward_decode_slots_impl(
@@ -12874,6 +12895,7 @@ class MuseGlimmerEngine {
   struct MuseSlotState {
     int32_t pos = 0;
     int32_t max_written_pos = 0;
+    int32_t swa_from = 0;  // where its sliding rows begin; above 0 after a clone, which copies one window
     uint64_t kv_generation = 1;
     bool in_use = false;
     bool touched = false;
