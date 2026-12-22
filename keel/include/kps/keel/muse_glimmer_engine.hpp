@@ -1266,7 +1266,7 @@ class MuseGlimmerEngine {
   // What a slot's page can keep of `tokens`, SWA-safe: never a prefix whose window the ring has overwritten.
   struct PageReuse {
     int32_t tokens = 0;
-    bool drafter = false;  // the assistant's history is whole there too
+    bool drafter = false;  // the assistant's rows run unbroken to there too, a whole window or the start of one
   };
 
   // The assistant's history can end behind the target's, since a plain batch does not feed it. For a request that
@@ -1288,11 +1288,13 @@ class MuseGlimmerEngine {
     // Positions in [win_lo .. keep) sit at ring slots p % C and are overwritten only if
     // writing up to L = max(cached.size(), max_written_pos) wraps past win_lo + C.
     const size_t L = std::max(cached.size(), static_cast<size_t>(std::max(0, s.max_written_pos)));
-    const auto ring_intact = [&](size_t keep, size_t W, size_t C, int32_t from) -> bool {
+    const auto ring_holds = [&](size_t keep, size_t W, size_t C, int32_t from) -> bool {
       if (W == 0) return true;
-      if (!window_whole(from, static_cast<int32_t>(keep), static_cast<int32_t>(W))) return false;
-      const size_t win_lo = (keep > W) ? (keep - W) : 0u;
-      return (L - win_lo) <= C;
+      const size_t win_lo = std::max((keep > W) ? (keep - W) : 0u, static_cast<size_t>(from));
+      return win_lo < keep && (L - win_lo) <= C;
+    };
+    const auto ring_intact = [&](size_t keep, size_t W, size_t C, int32_t from) -> bool {
+      return window_whole(from, static_cast<int32_t>(keep), static_cast<int32_t>(W)) && ring_holds(keep, W, C, from);
     };
     const size_t tgt_w = static_cast<size_t>(arch_.sliding_window);
     const size_t tgt_c =
@@ -1302,10 +1304,10 @@ class MuseGlimmerEngine {
         tgt_w;
 #endif
 #if ANNUL_MUSE_HAS_GPU
+    const size_t df_w = static_cast<size_t>(std::max(0, df_cfg_.sliding_window));
+    const size_t df_c = (df_swa_ring_cap_ > 0) ? static_cast<size_t>(df_swa_ring_cap_) : df_w;
     if (dflash2_loaded_) {
       const size_t both = std::min(common, static_cast<size_t>(std::max(0, s.df_ctx_pos)));
-      const size_t df_w = static_cast<size_t>(std::max(0, df_cfg_.sliding_window));
-      const size_t df_c = (df_swa_ring_cap_ > 0) ? static_cast<size_t>(df_swa_ring_cap_) : df_w;
       if (both > 0 && (may_draft || both == common) &&
           ring_intact(both, tgt_w, tgt_c, s.swa_from) && ring_intact(both, df_w, df_c, s.df_from)) {
         return {static_cast<int32_t>(both), true};
@@ -1313,6 +1315,12 @@ class MuseGlimmerEngine {
     }
 #endif
     if (!ring_intact(common, tgt_w, tgt_c, s.swa_from)) return {};
+#if ANNUL_MUSE_HAS_GPU
+    if (dflash2_loaded_ && static_cast<size_t>(std::max(0, s.df_ctx_pos)) >= common) {
+      // An assistant part-way through a new window keeps those rows, so short turns can finish it between them.
+      return {static_cast<int32_t>(common), ring_holds(common, df_w, df_c, s.df_from)};
+    }
+#endif
     return {static_cast<int32_t>(common), false};
   }
 
@@ -6005,7 +6013,7 @@ class MuseGlimmerEngine {
     dst.max_written_pos = n_tok;
     dst.swa_from = swa_start;
     dst.df_ctx_pos = need_df ? n_tok : 0;
-    dst.df_from = need_df ? df_start : 0;
+    dst.df_from = need_df ? std::max(df_start, from_snap ? 0 : slots_[static_cast<size_t>(donor_slot)].df_from) : 0;
     dst.cached_tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
     ++dst.kv_generation;
     touch_slot_state(dst);

@@ -274,6 +274,27 @@ void test_a_short_answer_in_company_is_cut_back_to_the_assistant(Seat& s) {
   std::printf("[PASS] a short answer in company is read again, and the assistant is whole\n");
 }
 
+void test_short_turns_rebuild_the_window_between_them(Seat& s) {
+  const Toks asked = page(60, 1);
+  s.read(1, page(20, 3));
+  Toks all = join(asked, s.write_in_company(s.read(0, asked).next, 40));
+  // Three turns, each adding three rows. No turn alone makes a window of 8; the three together do.
+  for (int turn = 1; turn <= 3; ++turn) {
+    all = join(all, page(3, 5 + turn));
+    const auto r = s.read(0, all);
+    assert(r.warm == static_cast<int32_t>(all.size()) - 3);
+    assert(s.engine.slot_dflash2_synced(0) == (turn == 3));
+    assert_same_mind(r, s.afresh(all));
+  }
+  // The same turn sent again steps back one row and is still whole; a branch before the rows began is not.
+  assert(s.read(0, all).warm == static_cast<int32_t>(all.size()) - 1 && s.engine.slot_dflash2_synced(0));
+  s.read(0, join(Toks(all.begin(), all.begin() + 98), page(9, 8)));
+  assert(s.engine.slot_dflash2_synced(0));  // 9 new rows: a whole window of their own
+  s.read(0, join(Toks(all.begin(), all.begin() + 90), page(4, 9)));
+  assert(!s.engine.slot_dflash2_synced(0));
+  std::printf("[PASS] short turns rebuild the assistant's window between them\n");
+}
+
 void test_a_branch_waits_for_its_own_window(Seat& s) {
   // The assistant restarted at 100 and was fed on to 120; a turn that branches at 104 has 4 of its rows.
   const Toks asked = page(60, 1);
@@ -393,6 +414,7 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_who_cannot_draft_keeps_every_token);
   on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page);
   on_a_fresh_seat(test_a_resuming_batch_brings_the_assistant_back, kServed);
+  on_a_fresh_seat(test_short_turns_rebuild_the_window_between_them);
   on_a_fresh_seat(test_a_branch_waits_for_its_own_window);
   on_a_fresh_seat(test_a_clone_claims_only_what_was_copied);
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);
