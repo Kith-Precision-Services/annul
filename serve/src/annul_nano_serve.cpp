@@ -95,7 +95,7 @@ void print_usage(const char* argv0) {
       << "  --triggers <path>              Path to triggers.json substrate (outage/calm/journal)\n"
       << "  --score-trim-tilt <f64>        Optional score rubric tilt (default: bundle config)\n"
       << "  --abstain-threshold <f64>      Optional choice abstain threshold in [0.0, 1.0]\n"
-      << "  --cubin <path>                 Optional Catalyst-CUDA .cubin module path\n"
+      << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
       << "  --require-auth-scope           Enforce HMAC scope auth before prefix-cache lookup\n"
       << "  --scope-hmac-key <hex_or_env>  HMAC key (hex, env:VAR, or env var name; fallback ANNUL_SCOPE_HMAC_KEY)\n"
       << "  -h, --help                     Show this help message\n";
