@@ -2336,6 +2336,16 @@ class NanoScheduler {
     }
   }
 
+  // Let a slot's page go: its KV and state, and all that was kept to continue it or send it again.
+  void forget_page(int32_t sid) {
+    auto& s = slots_[static_cast<size_t>(sid)];
+    engine_.reset_slot(sid);
+    s.cached_tokens.clear();
+    s.ckpt_tokens.clear();
+    s.ckpt_logits.clear();
+    s.phase = SlotPhase::Idle;
+  }
+
   void finish_slot(int32_t sid, const std::string& finish_reason) {
     auto& s = slots_[static_cast<size_t>(sid)];
     if (s.req && s.parser) {
@@ -2377,18 +2387,12 @@ class NanoScheduler {
     s.tc_trie_node = 0;
     s.last_active = std::chrono::steady_clock::now();
     if (opts_.slot_idle_ttl_s == 0) {
-      engine_.reset_slot(sid);
-      s.cached_tokens.clear();
-      s.ckpt_tokens.clear();
-      s.phase = SlotPhase::Idle;
+      forget_page(sid);
     } else if (!s.cached_tokens.empty() &&
                s.cached_tokens.size() == static_cast<size_t>(engine_.slot_pos(sid))) {
       s.phase = SlotPhase::Cached;
     } else {
-      engine_.reset_slot(sid);
-      s.cached_tokens.clear();
-      s.ckpt_tokens.clear();
-      s.phase = SlotPhase::Idle;
+      forget_page(sid);
     }
   }
 
@@ -2411,10 +2415,7 @@ class NanoScheduler {
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
     s.tc_trie_node = 0;
-    engine_.reset_slot(sid);
-    s.cached_tokens.clear();
-    s.ckpt_tokens.clear();
-    s.phase = SlotPhase::Idle;
+    forget_page(sid);
     s.last_active = std::chrono::steady_clock::now();
   }
 
@@ -2430,10 +2431,7 @@ class NanoScheduler {
       }
     }
     if (victim < 0) return false;
-    engine_.reset_slot(victim);
-    slots_[static_cast<size_t>(victim)].cached_tokens.clear();
-    slots_[static_cast<size_t>(victim)].ckpt_tokens.clear();
-    slots_[static_cast<size_t>(victim)].phase = SlotPhase::Idle;
+    forget_page(victim);
     ++pressure_evictions_;
     return true;
   }
@@ -2441,8 +2439,9 @@ class NanoScheduler {
   void enforce_memory_pressure(int32_t exclude_sid = -1) {
     if (opts_.min_free_ram_mib <= 0) return;
     const size_t min_bytes = static_cast<size_t>(opts_.min_free_ram_mib) << 20;
-    while (host_mem_available_bytes() < min_bytes) {
-      if (!try_evict_lru_cached(exclude_sid)) break;
+    for (;;) {
+      const uint64_t avail = kps::serve::next_host_mem_reading();
+      if (avail == 0 || avail >= min_bytes || !try_evict_lru_cached(exclude_sid)) break;
     }
   }
 
@@ -2902,10 +2901,7 @@ class NanoScheduler {
         if (s.phase == SlotPhase::Cached) {
           const double idle_s = std::chrono::duration<double>(now - s.last_active).count();
           if (idle_s >= static_cast<double>(opts_.slot_idle_ttl_s)) {
-            engine_.reset_slot(static_cast<int32_t>(i));
-            s.cached_tokens.clear();
-            s.ckpt_tokens.clear();
-            s.phase = SlotPhase::Idle;
+            forget_page(static_cast<int32_t>(i));
           } else {
             any_live = true;
           }
@@ -2964,9 +2960,7 @@ class NanoScheduler {
           auto& s = slots_[static_cast<size_t>(sid)];
           if (lcp == 0) {
             enforce_memory_pressure(sid);
-            engine_.reset_slot(sid);
-            s.cached_tokens.clear();
-            s.ckpt_tokens.clear();
+            forget_page(sid);
           } else if (use_ckpt) {
             int32_t restored_pos = 0;
             if (engine_.restore_slot_checkpoint(sid, restored_pos) &&
@@ -2976,9 +2970,7 @@ class NanoScheduler {
               ++partial_cache_hits_;
             } else {
               lcp = 0;
-              engine_.reset_slot(sid);
-              s.cached_tokens.clear();
-              s.ckpt_tokens.clear();
+              forget_page(sid);
             }
           } else {
             s.cache_hits++;
@@ -3137,9 +3129,7 @@ class NanoScheduler {
               // Guard invariant: cached_tokens.size() == engine_.slot_pos(sid) strictly.
               const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
               if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
-                engine_.reset_slot(sid);
-                s.cached_tokens.clear();
-                s.phase = SlotPhase::Idle;
+                forget_page(sid);
               }
             } else if (need_fallback_plain) {
               const bool wait_b4_plain = should_wait_b4_plain_for_fallback(
@@ -3178,9 +3168,7 @@ class NanoScheduler {
                   }
                   if (!done_tok && !emitted.empty()) s.next_tok = emitted.back();
                   if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
-                    engine_.reset_slot(sid);
-                    s.cached_tokens.clear();
-                    s.phase = SlotPhase::Idle;
+                    forget_page(sid);
                   }
                 }
               } else {
