@@ -3042,13 +3042,9 @@ class Gemma4Engine {
       return false;
     }
   };
-  [[nodiscard]] bool is_gpu_rt() const noexcept {
-    return active_backend_ == Gemma4BackendKind::Vulkan ||
-           active_backend_ == Gemma4BackendKind::Cuda;
-  }
   mutable GpuRuntimeProxy gpu_rt_;
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
-  std::unique_ptr<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime> owned_gpu_rt_;
+  std::unique_ptr<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime> owned_vulkan_rt_;
 #endif
   std::vector<kps::keel::gemma4_vulkan::VulkanBuffer> vk_allocs_;
   mutable std::mutex vulkan_exec_mu_;
@@ -3056,6 +3052,11 @@ class Gemma4Engine {
   std::vector<uint16_t> final_norm_host_;
   std::vector<float> upper_loop_g_res_host_;
 #endif
+  // The compute runtime path (Vulkan or Catalyst-CUDA). Asked in every build, CPU and Metal alike.
+  [[nodiscard]] bool is_gpu_rt() const noexcept {
+    return active_backend_ == Gemma4BackendKind::Vulkan ||
+           active_backend_ == Gemma4BackendKind::Cuda;
+  }
 };
 
 }  // namespace kps::keel::gemma4
