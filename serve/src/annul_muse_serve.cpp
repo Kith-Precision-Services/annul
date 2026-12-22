@@ -3046,6 +3046,37 @@ EncodedPrompt encode_prompt(const kps::keel::TokenizerTable& tok, const ParsedCh
   return out;
 }
 
+// Whether drafting pays for one caller, by this body's own clock. A draft costs several plain steps, so enough of its
+// words must be accepted; how many is the body's to say, and how many are is the text's. A caller whose drafts lose goes
+// on plainly and looks again later, each time after a longer rest while they keep losing.
+struct DraftPays {
+  static constexpr int32_t kLook = 6;    // drafts before judging
+  static constexpr int32_t kRest = 32;   // plain steps before looking again, doubled up to 8 times over
+  double ms = 0.0, words = 0.0;          // of the recent drafts, older ones fading
+  int32_t looked = 0, rest = 0, losses = 0;
+
+  // Asked before each step of a caller who may draft.
+  bool draft_now() noexcept { return rest == 0 || (--rest, false); }
+
+  // `plain_ms`: what a plain step costs this body now; 0 while it has not been seen.
+  void drafted(double step_ms, int32_t n, double plain_ms) noexcept {
+    ms = 0.8 * ms + step_ms;
+    words = 0.8 * words + n;
+    if (++looked < kLook) return;
+    if (plain_ms <= 0.0) {
+      rest = 3;  // see what plain costs, once
+      return;
+    }
+    if (ms <= plain_ms * words) {
+      losses = 0;
+      return;
+    }
+    rest = kRest << std::min(losses++, 3);
+    ms = words = 0.0;
+    looked = 0;
+  }
+};
+
 // One queued/active HTTP chat completion request owned exclusively by MuseScheduler.
 struct MuseJob {
   std::string comp_id;
@@ -3058,6 +3089,7 @@ struct MuseJob {
   std::mt19937_64 rng;
   bool need_sample = false;
   bool need_logits = false;
+  DraftPays draft;
 
   // Scheduler-thread-only decode state (touched ONLY by MuseScheduler::worker_loop).
   MuseStreamChannelParser parser{};
@@ -3958,6 +3990,10 @@ class MuseScheduler {
     return taken;
   }
 
+  static double ms_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+  }
+
   static void cancel_pending_job(MuseJob& job) {
     job.cancelled.store(true, std::memory_order_release);
     {
@@ -4626,7 +4662,8 @@ class MuseScheduler {
         if (!handled_step && engine_.slot_dflash2_synced(sid)) {
           const bool can_df_tree =
               opts_.dflash_tree_nodes > 0 &&
-              engine_.has_dflash2_gpu_tree() && tree_eligible;
+              engine_.has_dflash2_gpu_tree() && tree_eligible &&
+              (!job.need_sample || job.draft.draft_now());  // a greedy caller keeps one arithmetic throughout
           if (can_df_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
             const int32_t rem_gen = job.req.max_tokens - job.n_gen;
@@ -4660,6 +4697,7 @@ class MuseScheduler {
                 }
               }
               std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+              const auto t_draft = std::chrono::steady_clock::now();
               bool ok = engine_.dflash2_tree_decode_batch(
                   std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&dr, 1),
                   sv, outs, gerr);
@@ -4677,7 +4715,7 @@ class MuseScheduler {
                 }
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                accept_drafted(sid, sr.committed_tokens);
+                job_ptr->draft.drafted(ms_since(t_draft), accept_drafted(sid, sr.committed_tokens), plain_step_ms_);
               }
               handled_step = true;
             }
@@ -4712,7 +4750,11 @@ class MuseScheduler {
                        ? engine_.prefill_slot_sparse(sid, one, next_tok, sparse_logits, &all_logits, used_sparse, gerr)
                        : engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
           };
+          const auto t_plain = std::chrono::steady_clock::now();
           bool ok = run_one();
+          if (const double ms = ms_since(t_plain); ok) {
+            plain_step_ms_ = plain_step_ms_ > 0.0 ? 0.8 * plain_step_ms_ + 0.2 * ms : ms;
+          }
           while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
             ok = run_one();
           }
@@ -5190,6 +5232,7 @@ class MuseScheduler {
   std::string props_json_;
   std::string slots_json_;
 
+  double plain_step_ms_ = 0.0;  // what one caller's plain step costs here, by the recent ones
   std::atomic<uint64_t> mixed_tree_steps_{0};
   std::atomic<uint64_t> total_draft_proposed_{0};
   std::atomic<uint64_t> total_draft_accepted_{0};

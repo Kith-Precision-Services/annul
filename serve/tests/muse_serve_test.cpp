@@ -227,6 +227,45 @@ void test_tools_are_drafted_by_the_rule(MuseScheduler& sched) {
               headers, proposed);
 }
 
+// One caller's words written by a body's clock: `words(i)` is how many words the draft at word i would land.
+template <class Words>
+double written_ms(int n, double draft_ms, double plain_ms, Words words, bool known) {
+  DraftPays pays;
+  double seen = known ? plain_ms : 0.0, t = 0.0;
+  for (int i = 0; i < n;) {
+    if (pays.draft_now()) {
+      const int w = std::min(n - i, words(i));
+      t += draft_ms;
+      i += w;
+      pays.drafted(draft_ms, w, seen);
+    } else {
+      t += plain_ms;
+      seen = plain_ms;
+      ++i;
+    }
+  }
+  return t;
+}
+
+void test_a_drafter_steps_aside_only_where_it_loses() {
+  const auto prose = [](int i) { return 1 + (i * 7 % 3 == 0); };    // 1.3 words a draft
+  const auto code = [](int i) { return 6 + i % 3; };
+  // An Apple seat: a draft is 130 ms, a plain step 30. Prose drafted costs three times plain; now it is near plain.
+  const double plain = 2000 * 30.0;
+  assert(written_ms(2000, 130, 30, prose, true) < 1.12 * plain);
+  assert(written_ms(2000, 130, 30, prose, false) < 1.12 * plain);
+  // Its code drafts well and keeps drafting; and after prose it is found again.
+  assert(written_ms(2000, 130, 30, code, true) < 0.85 * plain);
+  assert(written_ms(4000, 130, 30, [&](int i) { return i < 500 ? prose(i) : code(i); }, true) < 0.92 * 2 * plain);
+  // An AMD seat: a draft is 125 ms, a plain step 74. Even prose wins, so it never rests, once plain has been seen.
+  const auto amd_prose = [](int i) { return 2 + (i % 5 != 0); };
+  double drafts = 0;
+  for (int i = 0; i < 2000; i += amd_prose(i)) drafts += 125;
+  assert(written_ms(2000, 125, 74, amd_prose, true) == drafts);
+  assert(written_ms(2000, 125, 74, amd_prose, false) < drafts + 3 * 74 + 1);
+  std::printf("[PASS] a drafter steps aside only where it loses\n");
+}
+
 void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
   const auto page = [](int i) { return body("S", {words(300, 60 + i)}); };
   for (int i = 0; i <= slots; ++i) assert(ask(sched, page(i)).warm < 300);   // the last takes page 0's slot
@@ -262,6 +301,7 @@ int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
   test_drafts_keep_to_a_body();
+  test_a_drafter_steps_aside_only_where_it_loses();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
