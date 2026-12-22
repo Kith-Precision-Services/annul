@@ -7,8 +7,10 @@
 #include "kps/keel/muse_glimmer_engine.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace kps::keel::muse_test {
@@ -180,6 +184,26 @@ inline std::filesystem::path write_tiny_assistant(int32_t window) {
   std::ofstream(dir / "model.safetensors", std::ios::binary)
       .write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
   return dir;
+}
+
+// A process may open an AMD card once, so there each engine runs in a child of its own.
+template <typename Fn>
+void run_isolated(Fn&& fn) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  std::fflush(nullptr);
+  const pid_t pid = ::fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    fn();
+    std::fflush(nullptr);
+    _exit(0);
+  }
+  int status = 0;
+  assert(::waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+  fn();
+#endif
 }
 
 }  // namespace kps::keel::muse_test
