@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import pathlib
 import statistics
 import sys
 import threading
@@ -340,6 +341,33 @@ def compare(now, then):
         print(f"{name:32s} {words:12s} {' | '.join(moved)}")
 
 
+# Where a run shows each summit: its line, its field, and whether more is better.
+SHOWN = {"raft, one caller": ("raft greedy 512", "decode", True), "code, one caller": ("code greedy 512", "decode", True),
+         "code at temperature 1, one caller": ("code seeded 512", "decode", True),
+         "eight together": ("8 together, all", "rate", True), "thirty-two together": ("32 together, all", "rate", True),
+         "the turn after a long answer in company": ("  the next turn, in company", "decode", True),
+         "first token of a tool call beside writers": ("tool beside 3 writers", "first_s", False)}
+
+
+def summits(now, house):
+    """Holds a run against the best this kind of card has reached: kept, lost, or why the two cannot be compared."""
+    with open(pathlib.Path(__file__).with_name("muse_summits.json")) as f:
+        best = json.load(f)[house]
+    print(f"\nsummits of {house}")
+    for name, top in best.items():
+        line, field, more = SHOWN.get(name, (None, None, True))
+        got = now["lines"].get(line, {}).get(field)
+        if top["kind"] == "bench":
+            verdict = "bench only; hold it against --bench"
+        elif got is None:
+            verdict = "not in this run"
+        else:
+            kept = got >= 0.97 * top["value"] if more else got <= 1.03 * top["value"]
+            verdict = f"{'KEPT' if kept else 'LOST'}, {got}"
+        why = f" (not like for like: {top['compare']})" if "compare" in top else ""
+        print(f"  {name:44s} {top['value']:>8} {top['kind']:5s} {top['from']:50s} {verdict}{why}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("url")
@@ -352,6 +380,7 @@ def main():
     p.add_argument("--tag", default="")
     p.add_argument("--out")
     p.add_argument("--against")
+    p.add_argument("--house", help="hold the run against this card's summits: strix, rtx3090, m5pro or m3ultra")
     a = p.parse_args()
     seat, out, stamp = Seat(a.url, a.model, a.beside), Report(), int(time.time())
     health = seat.get("/health")
@@ -377,6 +406,8 @@ def main():
     if a.against:
         with open(a.against) as f:
             compare(result, json.load(f))
+    if a.house:
+        summits(result, a.house)
     print("\nfaults:", *(out.faults or ["none"]), sep="\n  ")
     sys.exit(1 if out.faults else 0)
 

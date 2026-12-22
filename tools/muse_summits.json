@@ -1,0 +1,172 @@
+{
+ "note": "The best each kind of card has truly reached. `live` was measured over HTTP by muse_seat_check.py or a deployment check and can be held against its runs; `bench` is from --bench, which times decoding alone, and is held only against --bench. A summit that cannot be compared says why.",
+ "strix": {
+  "raft, one caller": {
+   "value": 34.87,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body eca857c"
+  },
+  "code, one caller": {
+   "value": 99.3,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body eca857c"
+  },
+  "code at temperature 1, one caller": {
+   "value": 80.13,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body eca857c"
+  },
+  "eight together": {
+   "value": 91.97,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body 4c341b3",
+   "compare": "one run, other words, a 400-token limit"
+  },
+  "thirty-two together": {
+   "value": 148.42,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body 2cf7260"
+  },
+  "the turn after a long answer in company": {
+   "value": 54.95,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body 2cf7260"
+  },
+  "first token of a tool call beside writers": {
+   "value": 0.68,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body 4c341b3"
+  },
+  "one caller drafting, greedy": {
+   "value": 28.15,
+   "kind": "bench",
+   "from": "#91"
+  },
+  "one caller drafting, temperature 1": {
+   "value": 27.33,
+   "kind": "bench",
+   "from": "#91"
+  },
+  "eight drafting": {
+   "value": 162.26,
+   "kind": "bench",
+   "from": "#95"
+  },
+  "sixteen plain": {
+   "value": 163.82,
+   "kind": "bench",
+   "from": "#38"
+  },
+  "prefill 512": {
+   "value": 1056.68,
+   "kind": "bench",
+   "from": "#96"
+  },
+  "prefill 2048": {
+   "value": 1101.25,
+   "kind": "bench",
+   "from": "#96"
+  },
+  "prefill 32k": {
+   "value": 938.14,
+   "kind": "bench",
+   "from": "#96"
+  }
+ },
+ "rtx3090": {
+  "raft, one caller": {
+   "value": 80.46,
+   "kind": "live",
+   "from": "deployment check, 2026-12-21, body #95",
+   "compare": "128 tokens, with an adapter"
+  },
+  "thirty-two together": {
+   "value": 376.1,
+   "kind": "live",
+   "from": "deployment check, 2026-12-22, body 4c341b3",
+   "compare": "other words"
+  },
+  "one caller plain": {
+   "value": 41.73,
+   "kind": "bench",
+   "from": "#61"
+  },
+  "sixteen plain": {
+   "value": 330.95,
+   "kind": "bench",
+   "from": "#43"
+  },
+  "thirty-two plain": {
+   "value": 514.1,
+   "kind": "bench",
+   "from": "#43"
+  },
+  "prefill 512": {
+   "value": 1047.54,
+   "kind": "bench",
+   "from": "#61"
+  },
+  "prefill 2048": {
+   "value": 984.67,
+   "kind": "bench",
+   "from": "#61"
+  }
+ },
+ "m5pro": {
+  "raft, one caller": {
+   "value": 31.93,
+   "kind": "live",
+   "from": "#49",
+   "compare": "other words"
+  },
+  "one caller plain": {
+   "value": 17.0,
+   "kind": "bench",
+   "from": "#49"
+  },
+  "prefill 512": {
+   "value": 327.53,
+   "kind": "bench",
+   "from": "#55"
+  },
+  "prefill 2048": {
+   "value": 310.13,
+   "kind": "bench",
+   "from": "#56"
+  }
+ },
+ "m3ultra": {
+  "raft, one caller": {
+   "value": 37.05,
+   "kind": "live",
+   "from": "deployment check, 2026-12-22, body 8310d89",
+   "compare": "128 tokens"
+  },
+  "code, one caller": {
+   "value": 75.76,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body 8310d89"
+  },
+  "thirty-two together": {
+   "value": 121.13,
+   "kind": "live",
+   "from": "muse_seat_check, 2026-12-22, body 8310d89",
+   "compare": "one run, other words"
+  },
+  "one caller plain": {
+   "value": 12.91,
+   "kind": "bench",
+   "from": "#56"
+  },
+  "prefill 512": {
+   "value": 100.72,
+   "kind": "bench",
+   "from": "#56"
+  },
+  "prefill 2048": {
+   "value": 98.52,
+   "kind": "bench",
+   "from": "#56"
+  }
+ }
+}
