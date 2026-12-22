@@ -19,6 +19,7 @@
 
 #include "kps/keel/muse_aql_kernels.hpp"
 #include "kps/keel/muse_glimmer_loader.hpp"
+#include "kps/keel/muse_kv_pressure.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
 #include "kps/keel/muse_tree_spec.hpp"
 #include "kps/keel/turboquant_kv.hpp"
@@ -224,6 +225,8 @@ struct MuseMemoryStats {
   size_t kv_reserved_bytes = 0;
   size_t kv_full_resident_bytes = 0;
   size_t kv_swa_resident_bytes = 0;
+  size_t kv_dflash_resident_bytes = 0;
+  size_t kv_snapshot_resident_bytes = 0;
   size_t kv_pool_limit_bytes = 0;
   size_t kv_pool_used_bytes = 0;
   int64_t kv_pool_tokens = 0;
@@ -499,12 +502,15 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     for (const auto& slab : weight_slabs_) st.weight_bytes += slab.size;
     st.weight_bytes += sl_weights_buf_.size;
+    st.kv_snapshot_resident_bytes = prefix_pool_bytes_;
+    st.kv_pool_used_bytes = st.kv_snapshot_resident_bytes;
     for (const auto& s : slots_) {
       st.kv_reserved_bytes += slot_full_reserved_bytes(s);
       st.kv_full_resident_bytes += slot_full_resident_bytes(s);
       st.kv_swa_resident_bytes += s.swa_k_buf.size + s.swa_v_buf.size;
+      st.kv_dflash_resident_bytes += s.df_ctx_k_buf.size + s.df_ctx_v_buf.size;
       st.kv_pool_used_bytes += slot_total_kv_resident_bytes(s);
-      if (s.pos > 0 || slot_full_resident_bytes(s) > 0 || s.swa_k_buf.size > 0) {
+      if (s.pos > 0 || slot_total_kv_resident_bytes(s) > 0) {
         ++st.active_slots;
       }
     }
@@ -581,6 +587,7 @@ class MuseGlimmerEngine {
     const int32_t clamped = std::min(n_tokens, opts_.max_ctx);
 #if ANNUL_MUSE_HAS_GPU
     size_t total = static_cast<size_t>(n_swa_layers_) * 2u * swa_kv_layer_bytes_;
+    total += 2u * dflash2_kv_buffer_bytes();
     if (n_full_layers_ > 0) {
       if (!opts_.elastic_kv) {
         total += static_cast<size_t>(n_full_layers_) * 2u * full_kv_layer_bytes_;
@@ -1257,7 +1264,14 @@ class MuseGlimmerEngine {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return 0;
     const auto& cached = slots_[static_cast<size_t>(slot_id)].cached_tokens;
     if (cached.empty() || tokens.empty()) return 0;
-    const size_t lim = std::min(cached.size(), tokens.size());
+    size_t lim = std::min(cached.size(), tokens.size());
+#if ANNUL_MUSE_HAS_GPU
+    // A target-only fallback may have advanced past the assistant's history.
+    if (dflash2_loaded_) {
+      const auto& s = slots_[static_cast<size_t>(slot_id)];
+      lim = std::min(lim, static_cast<size_t>(std::max(0, s.df_ctx_pos)));
+    }
+#endif
     size_t common = 0;
     while (common < lim && cached[common] == tokens[common]) ++common;
     // Leave at least 1 token to run forward and produce next-token logits!
@@ -5801,12 +5815,11 @@ class MuseGlimmerEngine {
     prefix_pool_bytes_ = 0u;
   }
 
-  bool evict_one_prefix_snapshot() noexcept {
-    if (prefix_pool_.empty()) return false;
-    size_t victim = 0;
-    for (size_t i = 1; i < prefix_pool_.size(); ++i) {
-      if (prefix_pool_[i].last_used_seq < prefix_pool_[victim].last_used_seq) victim = i;
-    }
+  bool evict_one_prefix_snapshot(int32_t* pinned = nullptr) noexcept {
+    const size_t victim = muse_kv::snapshot_victim(prefix_pool_, pinned);
+    if (victim == prefix_pool_.size()) return false;
+    // Erasing an earlier entry moves the pinned snapshot one position left.
+    if (pinned && *pinned > static_cast<int32_t>(victim)) --*pinned;
     free_prefix_snapshot(prefix_pool_[victim]);
     prefix_pool_.erase(prefix_pool_.begin() + static_cast<ptrdiff_t>(victim));
     return true;
@@ -5874,7 +5887,7 @@ class MuseGlimmerEngine {
     const int32_t n_tok = static_cast<int32_t>(prefix_tokens.size());
     if (n_tok <= 0) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!ensure_slot_backed(dst_slot, n_tok, err)) return false;
+    if (!ensure_slot_backed(dst_slot, n_tok, err, {.donor = donor_slot, .snapshot = &snap_idx})) return false;
 
     auto& dst = slots_[static_cast<size_t>(dst_slot)];
     const bool from_snap = (snap_idx >= 0);
@@ -5882,7 +5895,6 @@ class MuseGlimmerEngine {
         (from_snap ? prefix_pool_[static_cast<size_t>(snap_idx)].has_df
                    : (slots_[static_cast<size_t>(donor_slot)].df_ctx_k_buf.size > 0 &&
                       slots_[static_cast<size_t>(donor_slot)].df_ctx_pos >= n_tok));
-    if (need_df && !ensure_dflash2_slot_backed(dst_slot, err)) return false;
 
     const int32_t swa_w = (arch_.sliding_window > 0) ? arch_.sliding_window : 0;
     const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
@@ -6034,14 +6046,15 @@ class MuseGlimmerEngine {
     const int32_t df_row_b = has_df ? (static_cast<int32_t>(df_cfg_.n_kv_heads) * df_cfg_.head_dim * static_cast<int32_t>(sizeof(uint16_t))) : 0;
 
     const size_t full_layer_b = static_cast<size_t>(n_tok) * kv_row_bytes_;
-    const size_t full_tot = static_cast<size_t>(n_full_layers_) * full_layer_b;
+    const size_t full_tot = align_up(static_cast<size_t>(n_full_layers_) * full_layer_b, 4096u);
     const size_t swa_layer_b = static_cast<size_t>(swa_count) * kv_row_bytes_;
-    const size_t swa_tot = static_cast<size_t>(n_swa_layers_) * swa_layer_b;
+    const size_t swa_tot = align_up(static_cast<size_t>(n_swa_layers_) * swa_layer_b, 4096u);
     const size_t df_layer_b = static_cast<size_t>(df_count) * static_cast<size_t>(df_row_b);
-    const size_t df_tot = has_df ? (static_cast<size_t>(df_cfg_.n_layers) * df_layer_b) : 0u;
+    const size_t df_tot = has_df ? align_up(static_cast<size_t>(df_cfg_.n_layers) * df_layer_b, 4096u) : 0u;
     const size_t need_bytes = 2u * (full_tot + swa_tot + df_tot);
     if (need_bytes == 0u || need_bytes > cap_bytes) return;
-    if (kv_pool_limit_bytes_ > 0u && kv_resident_bytes() + need_bytes > kv_pool_limit_bytes_) return;
+    if (kv_pool_limit_bytes_ && (need_bytes > kv_pool_limit_bytes_ ||
+                                 kv_resident_bytes() > kv_pool_limit_bytes_ - need_bytes)) return;
 
     while ((prefix_pool_.size() >= 8u || prefix_pool_bytes_ + need_bytes > cap_bytes) &&
            evict_one_prefix_snapshot()) {}
@@ -6051,16 +6064,16 @@ class MuseGlimmerEngine {
     std::string serr;
     bool ok = true;
     if (full_tot > 0u) {
-      ok = gpu_alloc(align_up(full_tot, 4096u), 4096u, ps.full_k, serr) &&
-           gpu_alloc(align_up(full_tot, 4096u), 4096u, ps.full_v, serr);
+      ok = gpu_alloc(full_tot, 4096u, ps.full_k, serr) &&
+           gpu_alloc(full_tot, 4096u, ps.full_v, serr);
     }
     if (ok && swa_tot > 0u) {
-      ok = gpu_alloc(align_up(swa_tot, 4096u), 4096u, ps.swa_k, serr) &&
-           gpu_alloc(align_up(swa_tot, 4096u), 4096u, ps.swa_v, serr);
+      ok = gpu_alloc(swa_tot, 4096u, ps.swa_k, serr) &&
+           gpu_alloc(swa_tot, 4096u, ps.swa_v, serr);
     }
     if (ok && df_tot > 0u) {
-      ok = gpu_alloc(align_up(df_tot, 4096u), 4096u, ps.df_k, serr) &&
-           gpu_alloc(align_up(df_tot, 4096u), 4096u, ps.df_v, serr);
+      ok = gpu_alloc(df_tot, 4096u, ps.df_k, serr) &&
+           gpu_alloc(df_tot, 4096u, ps.df_v, serr);
     }
     if (!ok) {
       free_prefix_snapshot(ps);
@@ -6146,6 +6159,9 @@ class MuseGlimmerEngine {
 #endif
   }
 
+  [[nodiscard]] size_t dflash2_kv_buffer_bytes() const noexcept {
+    return dflash2_loaded_ ? static_cast<size_t>(df_cfg_.n_layers) * df_kv_layer_bytes_ : 0u;
+  }
   size_t slot_total_kv_resident_bytes(const MuseSlotState& s) const noexcept {
     return s.swa_k_buf.size + s.swa_v_buf.size + s.df_ctx_k_buf.size + s.df_ctx_v_buf.size +
            (opts_.elastic_kv ? slot_full_resident_bytes(s) : (s.full_k_buf.size + s.full_v_buf.size));
@@ -6656,45 +6672,40 @@ class MuseGlimmerEngine {
 #endif
   }
 
-  bool ensure_slot_backed(int32_t slot_id, int32_t needed_tokens, std::string& err) {
+  bool reclaim_idle_kv(int32_t slot_id, muse_kv::Hold hold) {
+    if (!opts_.elastic_kv) return false;
+    int32_t victim = -1;
+    auto oldest = std::chrono::steady_clock::time_point::max();
+    for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
+      const auto& c = slots_[static_cast<size_t>(i)];
+      if (i == slot_id || hold.keeps(i) || c.in_use || !slot_total_kv_resident_bytes(c)) continue;
+      if (c.last_used < oldest) { oldest = c.last_used; victim = i; }
+    }
+    if (victim < 0) return evict_one_prefix_snapshot(hold.snapshot);
+    reset_slot(victim);
+    return true;
+  }
+
+  bool back_kv_pair(int32_t sid, muse_kv::Hold hold, size_t bytes,
+                    GpuBuf& k, GpuBuf& v, std::string& err) {
+    return muse_kv::back_pair(bytes, opts_.elastic_kv ? kv_pool_limit_bytes_ : 0u, k, v,
+        [this] { return kv_resident_bytes(); },
+        [&] { return reclaim_idle_kv(sid, hold); },
+        [this](size_t n, GpuBuf& buf, std::string& why) { return gpu_alloc(n, 2ull << 20, buf, why); },
+        [this](GpuBuf& buf) { gpu_free(buf); }, err);
+  }
+
+  bool ensure_slot_backed(int32_t slot_id, int32_t needed_tokens, std::string& err,
+                          muse_kv::Hold hold = {}) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
+    // Allocate the assistant before advancing the target. A failed allocation
+    // must never leave an accepted target prefix with a missing assistant ring.
+    if (dflash2_loaded_ && !ensure_dflash2_slot_backed(slot_id, err, hold)) return false;
     if (!opts_.elastic_kv) return true;
-    auto try_evict_one_idle = [&]() -> bool {
-      int32_t victim = -1;
-      auto oldest = std::chrono::steady_clock::time_point::max();
-      for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
-        if (i == slot_id) continue;
-        const auto& c = slots_[static_cast<size_t>(i)];
-        if (c.in_use) continue;
-        if (c.swa_k_buf.size == 0 && c.backed_full_pages == 0 && c.df_ctx_k_buf.size == 0) continue;
-        if (c.last_used < oldest) { oldest = c.last_used; victim = i; }
-      }
-      if (victim >= 0) { reset_slot(victim); return true; }
-      return evict_one_prefix_snapshot();
-    };
-    auto reserve_kv_budget = [&](size_t delta_bytes) -> bool {
-      if (kv_pool_limit_bytes_ == 0u || delta_bytes == 0u) return true;
-      while (kv_resident_bytes() + delta_bytes > kv_pool_limit_bytes_) {
-        if (!try_evict_one_idle()) {
-          err = "Muse elastic KV pool budget exhausted (out of memory)";
-          return false;
-        }
-      }
-      return true;
-    };
 
     if (n_swa_layers_ > 0 && s.swa_k_buf.size == 0) {
       const size_t swa_tot = static_cast<size_t>(n_swa_layers_) * swa_kv_layer_bytes_;
-      if (!reserve_kv_budget(2u * swa_tot)) return false;
-      while (!gpu_alloc(swa_tot, 2ull << 20, s.swa_k_buf, err)) {
-        if (!try_evict_one_idle()) return false;
-      }
-      while (!gpu_alloc(swa_tot, 2ull << 20, s.swa_v_buf, err)) {
-        if (!try_evict_one_idle()) {
-          gpu_free(s.swa_k_buf);
-          return false;
-        }
-      }
+      if (!back_kv_pair(slot_id, hold, swa_tot, s.swa_k_buf, s.swa_v_buf, err)) return false;
       ++s.kv_generation;
     }
     if (opts_.prefill_sparse_pages > 0 && use_tq4_kv() && n_full_layers_ > 0 &&
@@ -6729,9 +6740,15 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
         page_delta = 2u * static_cast<size_t>(n_full_layers_) * full_page_layer_bytes_;
 #endif
-        if (!reserve_kv_budget(page_delta)) return false;
+        auto reclaim = [&] { return reclaim_idle_kv(slot_id, hold); };
+        if (!muse_kv::reserve(page_delta, kv_pool_limit_bytes_,
+                              [this] { return kv_resident_bytes(); }, reclaim, err)) return false;
         while (!slot_acquire_full_page(s, s.backed_full_pages, err)) {
-          if (!try_evict_one_idle()) return false;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          if (!muse_kv::is_oom_error(err)) return false;
+#endif
+          if (!reclaim()) return false;
+          err.clear();
         }
         ++s.backed_full_pages;
       }
@@ -7957,7 +7974,7 @@ class MuseGlimmerEngine {
             err = "MuseGlimmerEngine: batch slot exceeded max_ctx";
             return false;
           }
-          if (!ensure_slot_backed(sid, rpos + 1, err)) return false;
+          if (!ensure_slot_backed(sid, rpos + 1, err, {.peers = batch_slots})) return false;
         }
       }
       if (mode != ForwardMode::SoloSpecDraft) {
@@ -11038,15 +11055,12 @@ class MuseGlimmerEngine {
     return true;
   }
 
-  bool ensure_dflash2_slot_backed(int32_t slot_id, std::string& err) {
+  bool ensure_dflash2_slot_backed(int32_t slot_id, std::string& err, muse_kv::Hold hold = {}) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
-    if (s.df_ctx_k_buf.size > 0) return true;
-    const size_t tot = static_cast<size_t>(df_cfg_.n_layers) * df_kv_layer_bytes_;
-    if (!gpu_alloc(tot, 2ull << 20, s.df_ctx_k_buf, err)) return false;
-    if (!gpu_alloc(tot, 2ull << 20, s.df_ctx_v_buf, err)) {
-      gpu_free(s.df_ctx_k_buf);
-      return false;
-    }
+    if (s.df_ctx_k_buf.size && s.df_ctx_v_buf.size) return true;
+    if (!back_kv_pair(slot_id, hold, dflash2_kv_buffer_bytes(),
+                      s.df_ctx_k_buf, s.df_ctx_v_buf, err)) return false;
+    ++s.kv_generation;
     return true;
   }
 
@@ -11559,15 +11573,16 @@ class MuseGlimmerEngine {
     const int32_t bonus_tok = target_argmax[static_cast<size_t>(accepted)];
     const int32_t n_commit = accepted + 1;
 
-    // Zero-cost rollback of slot.pos + append committed tokens (anchor + accepted draft) to cached_tokens
+    // Publish only after the assistant has caught up with the accepted target rows.
+    if (!commit_dflash2_taps_aql(slot_id, n_commit, err)) {
+      reset_slot(slot_id);
+      return false;
+    }
     s.pos = pos_start + n_commit;
     for (int32_t i = 0; i < n_commit; ++i) {
       s.cached_tokens.push_back(verify_block[static_cast<size_t>(i)]);
     }
     touch_slot_state(s);
-
-    // Commit the n_commit accepted target context taps into DFlash-2's 5-layer SWA KV cache!
-    if (!commit_dflash2_taps_aql(slot_id, n_commit, err)) return false;
 
     const auto td2 = std::chrono::steady_clock::now();
     out.verify_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
@@ -11642,16 +11657,15 @@ class MuseGlimmerEngine {
     std::vector<int32_t> base_pos_b(static_cast<size_t>(C), 0);
     std::vector<int32_t> compact_sids(static_cast<size_t>(C), 0);
     int32_t max_seq_len = 0;
+    for (size_t b = 0; b < reqs.size(); ++b) compact_sids[b] = reqs[b].slot_id;
     for (int32_t b = 0; b < C; ++b) {
-      const int32_t sid = reqs[static_cast<size_t>(b)].slot_id;
-      compact_sids[static_cast<size_t>(b)] = sid;
-      if (!ensure_dflash2_slot_backed(sid, err)) return false;
+      const int32_t sid = compact_sids[static_cast<size_t>(b)];
       auto& s = slots_[static_cast<size_t>(sid)];
       if (s.pos + V_b > opts_.max_ctx) {
         err = "MuseGlimmerEngine: slot exceeds max_ctx for DFlash-2 tree verify";
         return false;
       }
-      if (!ensure_slot_backed(sid, s.pos + V_b, err)) return false;
+      if (!ensure_slot_backed(sid, s.pos + V_b, err, {.peers = compact_sids})) return false;
       base_pos_b[static_cast<size_t>(b)] = s.pos;
       max_seq_len = std::max(max_seq_len, s.pos + n_draft + 1);
       for (int32_t r = 0; r < V_b; ++r) {
@@ -12207,6 +12221,7 @@ class MuseGlimmerEngine {
       sum_keep += keeps[static_cast<size_t>(b)];
     }
     if (!commit_dflash2_taps_batch_aql(reqs, summaries, keeps, tight_offs, V_b, sum_keep, err)) {
+      for (const auto& request : reqs) reset_slot(request.slot_id);
       return false;
     }
 
@@ -12307,9 +12322,9 @@ class MuseGlimmerEngine {
     std::vector<int32_t> compact_sids(static_cast<size_t>(C), 0);
     int32_t max_seq_len = 0;
     const int32_t need_span = std::max(B_blk, V_b);
+    for (size_t b = 0; b < reqs.size(); ++b) compact_sids[b] = reqs[b].slot_id;
     for (int32_t b = 0; b < C; ++b) {
-      const int32_t sid = reqs[static_cast<size_t>(b)].slot_id;
-      compact_sids[static_cast<size_t>(b)] = sid;
+      const int32_t sid = compact_sids[static_cast<size_t>(b)];
       auto& s = slots_[static_cast<size_t>(sid)];
       if (need_span > opts_.max_ctx - s.pos) {
         err = "MuseGlimmerEngine: slot exceeds max_ctx for SoloSpec GPU tree verify";
@@ -12322,7 +12337,9 @@ class MuseGlimmerEngine {
       }
     }
     for (const int32_t sid : compact_sids) {
-      if (!ensure_slot_backed(sid, slots_[static_cast<size_t>(sid)].pos + need_span, err)) return false;
+      if (!ensure_slot_backed(sid, slots_[static_cast<size_t>(sid)].pos + need_span, err, {.peers = compact_sids})) {
+        return false;
+      }
     }
     // Stage 1a: Run batched SoloSpecDraft (tail layers + TailFusion) keeping sparse logits in GPU VRAM.
     const auto td0 = std::chrono::steady_clock::now();
