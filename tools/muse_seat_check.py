@@ -273,6 +273,7 @@ def company(seat, out, stamp, slack):
     r = seat.ask(turn, 40, tools=TOOL, **GREEDY)
     lost = a.get("prompt", 0) + a.get("tokens", 0) - r.get("cached", 0)
     out.add("  the next turn, tools offered", r, None if lost < 32 else f"{lost} tokens were read again", lost=lost)
+    seat.ask(ask, 20, **GREEDY)  # read it once, so both sides of the stop are asked of a warm page
     out.add("page before the stop", seat.ask(ask, 20, **GREEDY))
     out.add("  a stopped call", seat.ask(ask, 800, cut_after=6, **GREEDY))
     time.sleep(2)
