@@ -4,6 +4,9 @@
 #include "kps/keel/gemma4_audio.hpp"
 #include "kps/keel/gemma4_preproc.hpp"
 #include "kps/keel/gemma4_vision.hpp"
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#include "kps/keel/gemma4_cuda_runtime.hpp"
+#endif
 
 #include <cassert>
 #include <chrono>
@@ -402,6 +405,44 @@ void test_vision_encoder_and_padding_invariance() {
   assert(vis_peak_bytes < vw.total_weight_bytes());
   assert(scratch.attn_tile_scratch_bytes() < 2u * 1024u * 1024u);
   assert(emb_staged == emb_pad);
+
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  if (const char* cubin_env = std::getenv("ANNUL_GEMMA4_CUDA_CUBIN"); cubin_env && *cubin_env) {
+    kps::keel::catalyst_cuda::CudaRuntime cu_rt;
+    kps::keel::catalyst_cuda::CudaModule cu_mod;
+    kps::keel::gemma4_cuda::Gemma4CudaRuntime g4_cu;
+    std::string cerr;
+    if (cu_rt.init(0, cerr)) {
+      assert(cu_rt.load_cubin_file(cubin_env, cu_mod, cerr));
+      assert(g4_cu.init(&cu_rt, &cu_mod, cerr));
+      mm_ops::MmGpuHooks hooks{};
+      hooks.linear_fn = &kps::keel::gemma4_cuda::Gemma4CudaRuntime::mm_linear_trampoline;
+      hooks.vision_attn_fn = &kps::keel::gemma4_cuda::Gemma4CudaRuntime::mm_vision_attn_trampoline;
+      hooks.vision_layers_fn = &kps::keel::gemma4_cuda::Gemma4CudaRuntime::mm_vision_layers_trampoline;
+      hooks.ctx = &g4_cu;
+      std::vector<float> emb_cuda_unpad, emb_cuda_pad;
+      {
+        mm_ops::ScopedMmGpuHooks scoped(&hooks);
+        assert(enc.encode(pp_unpad, emb_cuda_unpad, err, &scratch));
+        assert(enc.encode(pp_pad, emb_cuda_pad, err, &scratch));
+      }
+      float d_unpad = 0.0f, d_pad = 0.0f, d_pad_inv = 0.0f;
+      for (size_t i = 0; i < emb_pad.size(); ++i) {
+        d_unpad = std::max(d_unpad, std::fabs(emb_unpad[i] - emb_cuda_unpad[i]));
+        d_pad = std::max(d_pad, std::fabs(emb_pad[i] - emb_cuda_pad[i]));
+        d_pad_inv = std::max(d_pad_inv, std::fabs(emb_cuda_unpad[i] - emb_cuda_pad[i]));
+      }
+      std::cout << "  [CUDA VISION] unpad_diff=" << d_unpad << " pad_diff=" << d_pad
+                << " pad_invariance=" << d_pad_inv << "\n";
+      assert(d_unpad < 0.05f);
+      assert(d_pad < 0.05f);
+      assert(d_pad_inv < 0.02f);
+      g4_cu.shutdown();
+      cu_rt.unload_module(cu_mod);
+      cu_rt.shutdown();
+    }
+  }
+#endif
 }
 
 void test_audio_preproc_and_masked_encoder() {
