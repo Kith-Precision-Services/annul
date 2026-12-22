@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 
 namespace {
 
@@ -53,8 +54,9 @@ const kps::keel::TokenizerTable& tokenizer() {
 }
 
 // The request body a caller posts: its system words, then user and assistant by turns.
-std::string body(const std::string& system, const std::vector<std::string>& turns) {
-  std::string j = R"({"temperature":0,"max_tokens":3,"messages":[{"role":"system","content":")" + system + "\"}";
+std::string body(const std::string& system, const std::vector<std::string>& turns, int max_tokens = 3) {
+  std::string j = R"({"temperature":0,"max_tokens":)" + std::to_string(max_tokens) +
+                  R"(,"messages":[{"role":"system","content":")" + system + "\"}";
   for (size_t i = 0; i < turns.size(); ++i) {
     j += std::string(R"(,{"role":")") + (i % 2 == 0 ? "user" : "assistant") + R"(","content":")" + turns[i] + "\"}";
   }
@@ -73,16 +75,18 @@ struct Asked {
   int32_t first_message_end{0};
 };
 
-Asked ask(MuseScheduler& sched, const std::string& json) {
+// `hangs_up`: asked by the scheduler whether the caller has gone, as the HTTP edge answers it.
+Asked ask(MuseScheduler& sched, const std::string& json, std::function<bool()> hangs_up = {}) {
   static uint64_t seq = 0;
   auto req = parse_openai_chat_request(json, CliOptions{});
   auto enc = encode_prompt(tokenizer(), req);
   auto job = std::make_shared<MuseJob>("t", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
   job->first_message_end = enc.first_message_end;
+  job->transport_cancelled = hangs_up;
   sched.enqueue(job);
   std::unique_lock<std::mutex> lk(job->mu);
   job->cv.wait(lk, [&] { return job->finished; });
-  assert(!job->failed);
+  assert(job->failed == static_cast<bool>(hangs_up));
   return {job->cached_toks, static_cast<int32_t>(job->ptoks.size()), job->first_message_end};
 }
 
@@ -104,6 +108,19 @@ void test_what_continues_a_page(MuseScheduler& sched) {
   assert(ask(sched, body("S", {u1, a1, u2.substr(0, 79) + "!"})).warm > first.first_message_end + 79);  // edited
   assert(ask(sched, body("S", {u1, a1, "short"})).warm > first.first_message_end);     // trimmed to another
   std::printf("[PASS] a repeat and an edited last message keep the page\n");
+}
+
+void test_a_stopped_call_keeps_the_page(MuseScheduler& sched) {
+  int seed = 20;
+  // The scheduler looks twice before it reads, so the third look is the moment a cold page has just been read.
+  for (const int looks : {2, 12}) {
+    const std::vector<std::string> said{words(1100, ++seed)};
+    int seen = 0;
+    const Asked cut = ask(sched, body("S", said, /*max_tokens=*/400), [&] { return ++seen > looks; });
+    assert(cut.warm < 300 && seen > looks);
+    assert(ask(sched, body("S", said)).warm == cut.prompt - 1);
+  }
+  std::printf("[PASS] a stopped call keeps the page it read\n");
 }
 
 void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
@@ -169,6 +186,7 @@ int main() {
   };
   fresh_seat(test_a_warm_page_meets_strangers);
   fresh_seat(test_what_continues_a_page);
+  fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
   return 0;
 }
