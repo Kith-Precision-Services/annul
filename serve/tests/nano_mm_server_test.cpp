@@ -2959,6 +2959,40 @@ void test_systemone_and_decisions() {
     bad2.body = R"({"input":"x","questions":[{"type":"choice","name":"q","choices":[]}]})";
     assert(server.handle_decisions_request(std::move(bad2)).http_status == 400);
   }
+  // Few-shot prefix hoist: zero-shot untouched, DecideBench ask hoisted + canonically sorted.
+  {
+    std::string st0 = "raw state";
+    std::string ask0 = "raw question?";
+    assert(!NanoMmServer::hoist_fewshot_examples_to_prefix(st0, ask0));
+    assert(st0 == "raw state" && ask0 == "raw question?");
+
+    const std::string hdr =
+        "Solved examples of this decision (the inputs below are not the input to decide):";
+    std::string st_a = "TARGET";
+    std::string ask_a = "Pick one.\n\n" + hdr +
+                        "\n\nExample 1.\nInput: second case\nAnswer: beta"
+                        "\n\nExample 2.\nInput: first case\nAnswer: alpha";
+    std::string st_b = "TARGET";
+    std::string ask_b = "Pick one.\n\n" + hdr +
+                        "\n\nExample 1.\nInput: first case\nAnswer: alpha"
+                        "\n\nExample 2.\nInput: second case\nAnswer: beta";
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st_a, ask_a));
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st_b, ask_b));
+    assert(ask_a == "Pick one." && ask_b == "Pick one.");
+    assert(st_a == st_b);  // canonical order independent of input shuffle!
+    assert(st_a.find("Answer: alpha") < st_a.find("Answer: beta"));
+    assert(st_a.find("Answer: beta") < st_a.find("Now decide this input:\nTARGET"));
+    assert(st_a.rfind("TARGET") > st_a.find(hdr));
+
+    // Verify /v1/systemone criteria.<k>.examples route still returns 200 and valid shape.
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/systemone";
+    req.body = R"({"state":"Check.","questions":{"q":{"type":"choice","instructions":"Pick.",)"
+               R"("criteria":{"beta":{"what":"b","examples":["b ex"]},"alpha":{"what":"a","examples":["a ex"]}}}}})";
+    const auto r = server.handle_systemone_request(std::move(req));
+    assert(r.http_status == 200);
+  }
   std::filesystem::remove_all(tmp_dir);
   std::printf("[PASS] test_systemone_and_decisions\n");
 }
