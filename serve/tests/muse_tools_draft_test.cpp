@@ -211,39 +211,58 @@ void test_words_taken_back_leave_no_trace(kps::keel::MuseGlimmerEngine& engine) 
   std::printf("[PASS] words taken back leave no trace on the page\n");
 }
 
+std::shared_ptr<MuseJob> send(MuseScheduler& sched, const std::string& tools, const std::string& choice, int seed) {
+  static uint64_t seq = 0;
+  const auto json = "{" + tools + choice + R"("temperature":1,"seed":)" + std::to_string(seed) +
+                    R"(,"max_tokens":90,"messages":[{"role":"user","content":")" + words(300, seed) + "\"}]}";
+  auto req = parse_openai_chat_request(json, CliOptions{});
+  Toks toks;
+  for (auto id : kps::keel::tokenize(tokenizer(), req.prompt_str, false, true)) toks.push_back(static_cast<int32_t>(id));
+  MuseToolConstraint rule;
+  std::string err;
+  assert(rule.init(tokenizer(), special_tokens(), req, err));
+  auto job = std::make_shared<MuseJob>("t", ++seq, std::move(toks), std::move(req), std::move(rule));
+  sched.enqueue(job);
+  return job;
+}
+
+void wait_for(const std::shared_ptr<MuseJob>& job) {
+  std::unique_lock<std::mutex> lk(job->mu);
+  job->cv.wait(lk, [&] { return job->finished; });
+  assert(!job->failed);
+}
+
+long long proposed(MuseScheduler& sched) {
+  const auto health = sched.health_json();
+  return std::strtoll(health.c_str() + health.find("\"draft_proposed\":") + 17, nullptr, 10);
+}
+
+// Without the switch, a request that offers tools is never drafted, alone or in company. One that offers none still is.
+void test_tools_are_not_drafted_unless_asked(MuseScheduler& sched) {
+  for (const int callers : {1, 4}) {
+    std::vector<std::shared_ptr<MuseJob>> jobs;
+    for (int i = 0; i < callers; ++i) jobs.push_back(send(sched, kTools, "", 1 + i));
+    for (const auto& job : jobs) wait_for(job);
+  }
+  assert(proposed(sched) == 0);
+  wait_for(send(sched, "", "", 9));
+  assert(proposed(sched) > 0);
+  std::printf("[PASS] tools are not drafted unless asked\n");
+}
+
 // Every word a request says is walked through the rule again, one at a time behind its mask: each must be one the rule
 // lets through there. And the page it leaves holds those words and no others. Alone, and four callers at once, who
 // must all be drafting.
 void test_tools_are_drafted_by_the_rule(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched) {
-  static uint64_t seq = 0;
-  const auto send = [&](const std::string& choice, int seed) {
-    const auto json = "{" + std::string(kTools) + choice + R"("temperature":1,"seed":)" + std::to_string(seed) +
-                      R"(,"max_tokens":90,"messages":[{"role":"user","content":")" + words(300, seed) + "\"}]}";
-    auto req = parse_openai_chat_request(json, CliOptions{});
-    Toks toks;
-    for (auto id : kps::keel::tokenize(tokenizer(), req.prompt_str, false, true)) toks.push_back(static_cast<int32_t>(id));
-    MuseToolConstraint rule;
-    std::string err;
-    assert(rule.init(tokenizer(), special_tokens(), req, err));
-    auto job = std::make_shared<MuseJob>("t", ++seq, std::move(toks), std::move(req), std::move(rule));
-    sched.enqueue(job);
-    return job;
-  };
-  const auto proposed = [&] {
-    const auto health = sched.health_json();
-    return std::strtoll(health.c_str() + health.find("\"draft_proposed\":") + 17, nullptr, 10);
-  };
   for (const int callers : {1, 4}) {
     size_t said = 0;
-    const long long before = proposed();
+    const long long before = proposed(sched);
     for (const char* choice : {"", R"("parallel_tool_calls":false,)", R"("tool_choice":"required",)"}) {
       for (int seed = 1; seed <= 8; seed += callers) {
         std::vector<std::shared_ptr<MuseJob>> jobs;
-        for (int i = 0; i < callers; ++i) jobs.push_back(send(choice, seed + i));
+        for (int i = 0; i < callers; ++i) jobs.push_back(send(sched, kTools, choice, seed + i));
         for (const auto& job : jobs) {
-          std::unique_lock<std::mutex> lk(job->mu);
-          job->cv.wait(lk, [&] { return job->finished; });
-          assert(!job->failed);
+          wait_for(job);
           Rule again(choice);
           for (const uint64_t t : job->gen_ids) assert(again.sample(static_cast<int32_t>(t)) == static_cast<int32_t>(t));
           said += job->gen_ids.size();
@@ -257,7 +276,7 @@ void test_tools_are_drafted_by_the_rule(kps::keel::MuseGlimmerEngine& engine, Mu
         }
       }
     }
-    const long long drafted = proposed() - before;
+    const long long drafted = proposed(sched) - before;
     std::printf("%d at once: %zu words, %lld proposed\n", callers, said, drafted);
     assert(drafted > static_cast<long long>(said));  // a wave on plain decoding proposes nothing
   }
@@ -298,6 +317,7 @@ int main() {
   opts.dflash_tree_nodes = 64;
   opts.mixed_tree = false;
   opts.dflash_resume_sampled = true;
+  opts.draft_with_tools = true;
   const auto fresh_seat = [&](auto&& test) {
     kps::keel::muse_test::run_isolated([&] {
       std::string err;
@@ -314,6 +334,11 @@ int main() {
   fresh_seat([&](kps::keel::MuseGlimmerEngine& engine) {
     MuseScheduler sched(engine, tokenizer(), opts);
     test_tools_are_drafted_by_the_rule(engine, sched);
+  });
+  opts.draft_with_tools = false;
+  fresh_seat([&](kps::keel::MuseGlimmerEngine& engine) {
+    MuseScheduler sched(engine, tokenizer(), opts);
+    test_tools_are_not_drafted_unless_asked(sched);
   });
   return 0;
 }

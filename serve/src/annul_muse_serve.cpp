@@ -120,6 +120,7 @@ struct CliOptions {
   double prefill_iu4_clip{0.90};
   bool dflash_live_tail{false};
   bool dflash_resume_sampled{false};
+  bool draft_with_tools{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
@@ -188,6 +189,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
+      << "  --draft-with-tools     Draft for requests that offer tools too, each word judged by the tool rule (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -444,6 +446,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.dflash_live_tail = true;
     } else if (arg == "--dflash-resume-sampled") {
       opts.dflash_resume_sampled = true;
+    } else if (arg == "--draft-with-tools") {
+      opts.draft_with_tools = true;
     } else if (arg == "--port") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
@@ -3766,6 +3770,7 @@ class MuseScheduler {
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
         << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
+        << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
         << ",\"mlp_sparse_keep\":" << engine_.mlp_sparse_keep()
         << ",\"mlp_sparse_active\":" << (engine_.has_mlp_sparse() ? "true" : "false")
@@ -3805,6 +3810,7 @@ class MuseScheduler {
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
+         << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -4114,6 +4120,9 @@ class MuseScheduler {
     return engine_.lm_head_shortlist_active() && (j.constraint.active() || sampling_needs_exact_head(j));
   }
 
+  // Off by default: a request that offers tools is then written one word at a time, from the first to the last.
+  bool tools_may_draft(const MuseJob& j) const noexcept { return opts_.draft_with_tools || !j.constraint.active(); }
+
   // A word behind a mask needs every score. One the tree samples needs them only when its sampling reaches that far.
   bool sampling_needs_exact_head(const MuseJob& j) const noexcept {
     if (!engine_.lm_head_shortlist_active() || !j.need_sample) return false;
@@ -4421,7 +4430,7 @@ class MuseScheduler {
         }
 
         // 2. House SoloSpec (GPU 63/64-node Coupled Gumbel-Max tree or legacy LoRA tree/chain).
-        const bool tree_eligible = tree_job_eligible(job, sampling_needs_exact_head(job));
+        const bool tree_eligible = tools_may_draft(job) && tree_job_eligible(job, sampling_needs_exact_head(job));
         kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(
             engine_, job_needs_exact_lm_head(job) && !tree_eligible);
         if (!handled_step && engine_.has_solospec() && solospec_batch_ok) {
@@ -4888,7 +4897,7 @@ class MuseScheduler {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
             const bool fits = (try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
-                              tree_job_fits(job, sampling_needs_exact_head(job)) &&
+                              tools_may_draft(job) && tree_job_fits(job, sampling_needs_exact_head(job)) &&
                               opts_.ctx - engine_.slot_pos(sid) >= need_span;
             if (fits && job.constraint.may_draft()) eligible[b] = &job.req.sampling;
             if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
