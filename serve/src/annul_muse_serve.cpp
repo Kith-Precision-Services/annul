@@ -1348,18 +1348,68 @@ class MuseToolConstraint {
     };
 
     if (state_ == State::InHeader) {
-      const auto& trie = after_eom_ ? after_eom_trie_ : init_trie_;
       int32_t extra_buf[2];
       size_t extra_n = 0;
-      const bool allow_eot =
-          after_eom_ && (mode_ == ToolChoiceMode::None || mode_ == ToolChoiceMode::Auto || had_tool_call_);
-      if (allow_eot) {
+      if (turn_may_end()) {
         if (special_.eot_id >= 0) extra_buf[extra_n++] = special_.eot_id;
         if (special_.eos_id >= 0 && special_.eos_id != special_.eot_id) extra_buf[extra_n++] = special_.eos_id;
       }
-      (void)trie.mask_logits(trie_node_, logits, std::span<const int32_t>(extra_buf, extra_n));
-      const int32_t tid = sample_logits_span(logits, cfg, rng);
-      if (allow_eot && (tid == special_.eot_id || tid == special_.eos_id)) return tid;
+      (void)header_trie().mask_logits(trie_node_, logits, std::span<const int32_t>(extra_buf, extra_n));
+    } else if (state_ == State::InAtemName) {
+      if (has_name_trie()) (void)atem_tries_[static_cast<size_t>(current_tag_)].mask_logits(trie_node_, logits);
+    } else {
+      for (const int32_t id : {special_.eom_id, special_.eot_id, special_.eos_id}) {
+        if (refuses(id)) mask_id(id);
+      }
+    }
+    const int32_t tid = sample_logits_span(logits, cfg, rng);
+    follow(tid, tok);
+    return tid;
+  }
+
+  // The tree samples without a mask. A word the rule allows is the word the mask would have left to draw, so it is
+  // taken; the first it refuses is not, and that place is sampled again behind the mask.
+  [[nodiscard]] bool may_draft() const noexcept { return !refused_; }
+
+  bool take_drafted(int32_t tid, const kps::keel::TokenizerTable& tok) {
+    if (!active_) return true;
+    refused_ = refuses(tid);
+    if (!refused_) follow(tid, tok);
+    return !refused_;
+  }
+
+ private:
+  [[nodiscard]] const kps::serve::ToolNameTrie& header_trie() const noexcept {
+    return after_eom_ ? after_eom_trie_ : init_trie_;
+  }
+  [[nodiscard]] bool has_name_trie() const noexcept {
+    return current_tag_ >= 0 && static_cast<size_t>(current_tag_) < atem_tries_.size();
+  }
+  [[nodiscard]] bool ends_turn(int32_t id) const noexcept { return id == special_.eot_id || id == special_.eos_id; }
+  [[nodiscard]] bool turn_may_end() const noexcept {
+    return after_eom_ && (mode_ == ToolChoiceMode::None || mode_ == ToolChoiceMode::Auto || had_tool_call_);
+  }
+
+  // Whether the rule forbids this word here: a header and a tool's name follow their tries, and a body may not have
+  // some endings yet.
+  [[nodiscard]] bool refuses(int32_t id) const noexcept {
+    if (id < 0) return false;
+    if (state_ == State::InHeader) {
+      return !(turn_may_end() && ends_turn(id)) && header_trie().step(trie_node_, id) < 0;
+    }
+    if (state_ == State::InAtemName) {
+      return has_name_trie() && atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, id) < 0;
+    }
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn(id);
+    if (current_tag_ < 0) return false;
+    if (body_tokens_ == 0) return ends_turn(id) || id == special_.eom_id;
+    return !parallel_tool_calls_ && id == special_.eom_id;
+  }
+
+  void follow(int32_t tid, const kps::keel::TokenizerTable& tok) {
+    if (state_ == State::InHeader) {
+      if (turn_may_end() && ends_turn(tid)) return;
+      const auto& trie = header_trie();
       const int32_t next = trie.step(trie_node_, tid);
       if (next >= 0 && trie.is_terminal(next)) {
         current_tag_ = trie.tag(next);
@@ -1371,21 +1421,10 @@ class MuseToolConstraint {
       } else if (next >= 0) {
         trie_node_ = next;
       }
-      return tid;
+      return;
     }
-
     if (state_ == State::InAtemName) {
-      const bool has_trie = current_tag_ >= 0 && static_cast<size_t>(current_tag_) < atem_tries_.size();
-      if (has_trie) {
-        (void)atem_tries_[static_cast<size_t>(current_tag_)].mask_logits(trie_node_, logits);
-      }
-      const int32_t tid = sample_logits_span(logits, cfg, rng);
-      if (!has_trie) {
-        state_ = State::InBody;
-        trie_node_ = 0;
-        return tid;
-      }
-      const int32_t next = atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, tid);
+      const int32_t next = has_name_trie() ? atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, tid) : -1;
       if (next < 0 || atem_tries_[static_cast<size_t>(current_tag_)].is_terminal(next)) {
         state_ = State::InBody;
         trie_node_ = 0;
@@ -1394,43 +1433,8 @@ class MuseToolConstraint {
       } else {
         trie_node_ = next;
       }
-      return tid;
+      return;
     }
-
-    // State::InBody
-    for (const int32_t id : {special_.eom_id, special_.eot_id, special_.eos_id}) {
-      if (body_refuses(id)) mask_id(id);
-    }
-    const int32_t tid = sample_logits_span(logits, cfg, rng);
-    follow_body(tid, tok);
-    return tid;
-  }
-
-  // In a message's body every word is allowed but an ending it may not have yet. There the tree may draft; a header
-  // or a tool's name is always sampled one token at a time, behind its mask.
-  [[nodiscard]] bool may_draft() const noexcept { return !active_ || (state_ == State::InBody && !refused_); }
-
-  // Takes a word the tree sampled without a mask. False when the rule refuses it: the word is not taken, and the next
-  // one is sampled behind the mask.
-  bool take_drafted(int32_t tid, const kps::keel::TokenizerTable& tok) {
-    if (!active_) return true;
-    refused_ = state_ != State::InBody || body_refuses(tid);
-    if (!refused_) follow_body(tid, tok);
-    return !refused_;
-  }
-
- private:
-  // The endings a body may not have yet.
-  [[nodiscard]] bool body_refuses(int32_t id) const noexcept {
-    if (id < 0) return false;
-    const bool ends_turn = id == special_.eot_id || id == special_.eos_id;
-    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn;
-    if (current_tag_ < 0) return false;
-    if (body_tokens_ == 0) return ends_turn || id == special_.eom_id;
-    return !parallel_tool_calls_ && id == special_.eom_id;
-  }
-
-  void follow_body(int32_t tid, const kps::keel::TokenizerTable& tok) {
     if (tid == special_.eom_id) {
       state_ = State::InHeader;
       after_eom_ = true;
@@ -1438,7 +1442,7 @@ class MuseToolConstraint {
       body_tokens_ = 0;
       body_tail_.clear();
       in_atem_invoke_tag_ = false;
-    } else if (current_tag_ >= 0 && tid != special_.eot_id && tid != special_.eos_id) {
+    } else if (current_tag_ >= 0 && !ends_turn(tid)) {
       ++body_tokens_;
       had_tool_call_ = true;
       if (static_cast<size_t>(current_tag_) < atem_tries_.size() &&
@@ -3191,11 +3195,17 @@ bool tree_sampling_compatible(const SamplingConfig& a, const SamplingConfig& b) 
          a.min_p == b.min_p && a.top_k == b.top_k;
 }
 
-bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
+// Whether the GPU tree can write for this request.
+bool tree_job_fits(const MuseJob& job, bool exact_head) noexcept {
   const auto& s = job.req.sampling;
-  return job.constraint.may_draft() && job.req.stop_seqs.empty() && !exact_head &&
+  return job.req.stop_seqs.empty() && !exact_head &&
          (s.temperature <= 1e-6 || (s.top_k >= 0 && s.top_k <= 256)) &&
          job.req.max_tokens > job.n_gen;
+}
+
+// Whether it can write the next word: not one its tool rule has just taken back.
+bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
+  return tree_job_fits(job, exact_head) && job.constraint.may_draft();
 }
 
 // Never move a greedy caller from ordinary decode to a different verifier
@@ -3993,17 +4003,22 @@ class MuseScheduler {
     return false;
   }
 
-  // Hands a request the words its draft wrote, up to its end or to the first its tool rule keeps for itself, and takes
-  // the rest back off the page. Returns how many it took.
-  int32_t accept_drafted(int32_t sid, std::span<const int32_t> toks) {
+  // Hands a request the words its draft wrote, up to its end or to the first its tool rule refuses, and takes the rest
+  // of the `rows` it wrote back off the page. A page then holds every word given but the last. Returns how many it took.
+  int32_t accept_drafted(int32_t sid, std::span<const int32_t> toks, int32_t rows) {
     const auto job = slots_[static_cast<size_t>(sid)].job;
     int32_t taken = 0;
+    bool finished = false;
     for (const int32_t t : toks) {
       if (!job->constraint.take_drafted(t, tok_)) break;
       ++taken;
-      if (accept_generated_token(sid, t) || !job->constraint.may_draft()) break;
+      finished = accept_generated_token(sid, t);
+      if (finished) break;
     }
-    engine_.rewind_slot(sid, static_cast<int32_t>(toks.size()) - taken);
+    if (!engine_.rewind_slot(sid, rows - taken) && !finished) {
+      engine_.reset_slot(sid);
+      fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+    }
     return taken;
   }
 
@@ -4723,7 +4738,7 @@ class MuseScheduler {
                 }
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                accept_drafted(sid, sr.committed_tokens);
+                accept_drafted(sid, sr.committed_tokens, sr.keep_count);
               }
               handled_step = true;
             }
@@ -4739,7 +4754,7 @@ class MuseScheduler {
             } else {
               total_draft_proposed_.fetch_add(static_cast<uint64_t>(sr.n_drafted), std::memory_order_relaxed);
               total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-              accept_drafted(sid, sr.committed_tokens);
+              accept_drafted(sid, sr.committed_tokens, static_cast<int32_t>(sr.committed_tokens.size()));
             }
             handled_step = true;
           }
@@ -4814,14 +4829,11 @@ class MuseScheduler {
           for (size_t b = 0; layout.per_stream_nodes >= 8 && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
-            if ((try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
-                tree_job_eligible(job, sampling_needs_exact_head(job)) &&
-                opts_.ctx - engine_.slot_pos(sid) >= need_span) {
-              eligible[b] = &job.req.sampling;
-            }
-            if (try_df_tree_batch && opts_.dflash_resume_sampled) {
-              fallback.observe(job, eligible[b] != nullptr);
-            }
+            const bool fits = (try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
+                              tree_job_fits(job, sampling_needs_exact_head(job)) &&
+                              opts_.ctx - engine_.slot_pos(sid) >= need_span;
+            if (fits && job.constraint.may_draft()) eligible[b] = &job.req.sampling;
+            if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
           }
           const auto wave = plan_muse_tree_wave(active_sids,
               std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
@@ -4876,7 +4888,7 @@ class MuseScheduler {
                 const auto& sr = tree_outs[b];
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                total_toks_acc += accept_drafted(sid, sr.committed_tokens);
+                total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count);
                 (void)cancel_slot_job_if_requested(sid);
               }
               if (wave.n_plain == 0) {

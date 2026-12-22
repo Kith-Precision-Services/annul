@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Requests that offer tools, drafted: the rule judges each drafted word, one it refuses is sampled again behind the
+// mask, and what the draft wrote past it leaves no trace on the page. Over a tiny target and a tiny DFlash-2 assistant.
+
+#define main annul_muse_serve_main
+#include "../src/annul_muse_serve.cpp"
+#undef main
+
+#include "../../keel/tests/muse_tiny_model.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+
+namespace {
+
+// One token a byte, and Muse's control tokens.
+kps::keel::TokenizerTable byte_tokenizer() {
+  kps::keel::TokenizerTable t;
+  t.model = "gpt2";
+  t.pre = "gpt-4o";
+  const auto add = [&](std::string piece, kps::keel::TokenType type) {
+    t.tokens.push_back(std::move(piece));
+    t.token_types.push_back(static_cast<uint8_t>(type));
+  };
+  uint32_t extra = 256;
+  for (uint32_t b = 0; b < 256; ++b) {
+    const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
+    const uint32_t cp = direct ? b : extra++;
+    std::string s;
+    if (cp < 0x80) {
+      s.push_back(static_cast<char>(cp));
+    } else {
+      s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    add(std::move(s), kps::keel::TokenType::Normal);
+  }
+  add("th", kps::keel::TokenType::Normal);
+  t.bpe_ranks.emplace("t h", 0);
+  for (const char* c : {"<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"}) {
+    add(c, kps::keel::TokenType::Control);
+  }
+  finalize_tokenizer_table(&t);
+  assert(t.loaded && t.encode_ready);
+  return t;
+}
+
+const kps::keel::TokenizerTable& tokenizer() {
+  static const auto tok = byte_tokenizer();
+  return tok;
+}
+
+std::string words(size_t n, int seed) {
+  std::string w;
+  for (size_t i = 0; i < n; ++i) w.push_back(static_cast<char>('a' + (i * 7u + static_cast<size_t>(seed) * 11u) % 26u));
+  return w;
+}
+
+int32_t id_of(const std::string& piece) { return static_cast<int32_t>(tokenizer().piece_to_id.at(piece)); }
+
+MuseSpecialTokens special_tokens() {
+  MuseSpecialTokens sp;
+  sp.start_id = id_of("<|start|>"), sp.message_id = id_of("<|message|>");
+  sp.eom_id = id_of("<|eom|>"), sp.eot_id = id_of("<|eot|>"), sp.eos_id = id_of("<|end_of_text|>");
+  return sp;
+}
+
+const char* kTools = R"("tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],)";
+
+// Walks the rule a request with tools is under, one word at a time.
+struct Rule {
+  MuseToolConstraint rule;
+  std::mt19937_64 rng{1};
+  explicit Rule(const std::string& choice) {
+    const auto req = parse_openai_chat_request("{" + std::string(kTools) + choice +
+        R"("messages":[{"role":"user","content":"hi"}]})", CliOptions{});
+    std::string err;
+    assert(rule.init(tokenizer(), special_tokens(), req, err));
+  }
+  // Behind the mask, wanting `want` most of all: what comes out is what the rule lets through.
+  int32_t sample(int32_t want) {
+    std::vector<float> logits(512, 0.0f);  // the tiny mind knows more ids than the tokenizer names
+    logits[static_cast<size_t>(want)] = 50.0f;
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0;
+    return rule.sample_next(logits, greedy, rng, tokenizer());
+  }
+  bool draft(int32_t id) { return rule.take_drafted(id, tokenizer()); }
+  bool draft(const std::string& text) {
+    for (auto id : kps::keel::tokenize(tokenizer(), text, false, true)) {
+      if (!draft(static_cast<int32_t>(id))) return false;
+    }
+    return true;
+  }
+};
+
+void test_a_drafted_word_is_judged_as_the_mask_would() {
+  const int32_t eom = id_of("<|eom|>"), eot = id_of("<|eot|>"), word = id_of("a");
+  {
+    Rule r("");
+    assert(!r.draft(word) && !r.rule.may_draft());       // no header begins so: refused,
+    assert(r.sample(word) != word && r.rule.may_draft());  // sampled again behind the mask, and drafting goes on
+  }
+  {
+    Rule r("");
+    assert(r.draft(" to=self<|message|>") && r.draft(word) && r.draft(eom));
+    assert(r.draft("<|start|>assistant to=read_file<|message|>"));  // a tool's name drafts too, when it is offered
+    assert(!r.draft(eot) && r.sample(eot) != eot);                  // a call may not be empty
+    assert(r.draft(word) && r.draft(eom));
+    assert(!r.draft("<|start|>assistant to=write_file<|message|>"));  // and one that is not offered never gets through
+  }
+  {
+    Rule r(R"("parallel_tool_calls":false,)");
+    assert(r.draft(" to=read_file<|message|>") && r.draft(word) && !r.draft(eom) && r.sample(eom) != eom && r.draft(eot));
+  }
+  {
+    Rule r(R"("tool_choice":"required",)");
+    assert(r.draft(" to=self<|message|>") && r.draft(word));
+    assert(!r.draft(eot) && r.sample(eot) != eot && r.draft(eom));  // thinking may not end the turn
+  }
+  std::printf("[PASS] a drafted word is judged as the mask would, in a header, a name and a body\n");
+}
+
+using Toks = std::vector<int32_t>;
+
+// How far one page read or written in other steps may stand, on any card. Another page's rows stand about 1 away.
+constexpr float kRounding = 6e-2f;
+
+// A draft wrote past a word its caller refused. The page then holds what the same words written plainly hold: what
+// comes next scores the same, and it drafts on from there.
+void test_words_taken_back_leave_no_trace(kps::keel::MuseGlimmerEngine& engine) {
+  using Engine = kps::keel::MuseGlimmerEngine;
+  std::string err;
+  const auto draft = [&](int32_t slot, Toks& said, size_t n) {
+    std::vector<Engine::DFlash2TreeStepResult> out;
+    int32_t rows = 0;
+    while (said.size() < n) {
+      const Engine::DFlash2TreeBatchReq req{.slot_id = slot, .anchor_tok = said.back(), .max_nodes = 16};
+      assert(engine.dflash2_tree_decode_batch(std::span(&req, 1), {}, out, err));
+      said.insert(said.end(), out[0].committed_tokens.begin(), out[0].committed_tokens.end());
+      rows += out[0].keep_count;
+    }
+    return rows;
+  };
+  for (const int32_t kept : {0, 1, 5, 12}) {
+    Toks asked(300);
+    for (size_t i = 0; i < asked.size(); ++i) asked[i] = 6 + static_cast<int32_t>(i * 7 + static_cast<size_t>(kept) * 13) % 120;
+    int32_t first = 0;
+    assert(engine.prefill_slot(0, asked, first, nullptr, err));
+    Toks said{first};
+    const int32_t rows = draft(0, said, 14);
+    assert(rows == static_cast<int32_t>(said.size()) - 1 && engine.slot_pos(0) == 300 + rows);
+    assert(!engine.rewind_slot(0, 300 + rows + 1) && !engine.rewind_slot(0, -1));  // rows it never had: said, not guessed
+    assert(engine.slot_pos(0) == 300 + rows);
+    assert(engine.rewind_slot(0, rows - kept));
+    assert(engine.slot_pos(0) == 300 + kept && engine.slot_dflash2_synced(0));
+
+    const Toks next_words{77, 91, 23};
+    Toks plain = asked;
+    plain.insert(plain.end(), said.begin(), said.begin() + kept);
+    int32_t a = 0, b = 0;
+    std::vector<float> la, lb;
+    for (const int32_t t : next_words) {
+      plain.push_back(t);
+      assert(engine.prefill_slot(0, Toks{t}, a, &la, err));
+    }
+    engine.reset_slot(1);
+    assert(engine.prefill_slot(1, plain, b, &lb, err) && la.size() == lb.size());
+    float worst = 0.0f;
+    for (size_t i = 0; i < la.size(); ++i) worst = std::max(worst, std::fabs(la[i] - lb[i]));
+    assert(worst < kRounding);
+    Toks on{a};
+    assert(draft(0, on, 4) > 0);
+    engine.reset_slot(0);
+  }
+  std::printf("[PASS] words taken back leave no trace on the page\n");
+}
+
+// Every word a request says is walked through the rule again, one at a time behind its mask: each must be one the rule
+// lets through there. And the page it leaves holds those words and no others. Alone, and four callers at once, who
+// must all be drafting.
+void test_tools_are_drafted_by_the_rule(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched) {
+  static uint64_t seq = 0;
+  const auto send = [&](const std::string& choice, int seed) {
+    const auto json = "{" + std::string(kTools) + choice + R"("temperature":1,"seed":)" + std::to_string(seed) +
+                      R"(,"max_tokens":90,"messages":[{"role":"user","content":")" + words(300, seed) + "\"}]}";
+    auto req = parse_openai_chat_request(json, CliOptions{});
+    Toks toks;
+    for (auto id : kps::keel::tokenize(tokenizer(), req.prompt_str, false, true)) toks.push_back(static_cast<int32_t>(id));
+    MuseToolConstraint rule;
+    std::string err;
+    assert(rule.init(tokenizer(), special_tokens(), req, err));
+    auto job = std::make_shared<MuseJob>("t", ++seq, std::move(toks), std::move(req), std::move(rule));
+    sched.enqueue(job);
+    return job;
+  };
+  const auto proposed = [&] {
+    const auto health = sched.health_json();
+    return std::strtoll(health.c_str() + health.find("\"draft_proposed\":") + 17, nullptr, 10);
+  };
+  for (const int callers : {1, 4}) {
+    size_t said = 0;
+    const long long before = proposed();
+    for (const char* choice : {"", R"("parallel_tool_calls":false,)", R"("tool_choice":"required",)"}) {
+      for (int seed = 1; seed <= 8; seed += callers) {
+        std::vector<std::shared_ptr<MuseJob>> jobs;
+        for (int i = 0; i < callers; ++i) jobs.push_back(send(choice, seed + i));
+        for (const auto& job : jobs) {
+          std::unique_lock<std::mutex> lk(job->mu);
+          job->cv.wait(lk, [&] { return job->finished; });
+          assert(!job->failed);
+          Rule again(choice);
+          for (const uint64_t t : job->gen_ids) assert(again.sample(static_cast<int32_t>(t)) == static_cast<int32_t>(t));
+          said += job->gen_ids.size();
+        }
+        for (const auto& job : jobs) {
+          Toks on = job->history;
+          on.push_back(3);  // no page holds this one
+          int32_t held = 0;
+          for (int32_t slot = 0; slot < 4; ++slot) held = std::max(held, engine.reusable_prefix_len(slot, on));
+          assert(held + 1 >= static_cast<int32_t>(job->history.size()));
+        }
+      }
+    }
+    const long long drafted = proposed() - before;
+    std::printf("%d at once: %zu words, %lld proposed\n", callers, said, drafted);
+    assert(drafted > static_cast<long long>(said));  // a wave on plain decoding proposes nothing
+  }
+  std::printf("[PASS] tools are drafted by the rule, alone and four at once\n");
+}
+
+}  // namespace
+
+int main() {
+  test_a_drafted_word_is_judged_as_the_mask_would();
+  const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  if (!hsaco || hsaco[0] == '\0') {
+    std::printf("[SKIP] ANNUL_MUSE_TEST_HSACO not set; skipping live GPU test\n");
+    return 0;
+  }
+#elif !((defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+        (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA))
+  std::printf("[SKIP] draft trees need a card\n");
+  return 0;
+#endif
+  // As a seat serves: an assistant, TQ4 pages and the token shortlist its trees need.
+  kps::keel::MuseGlimmerArchConfig arch;
+  std::vector<uint8_t> blob;
+  kps::keel::muse_test::build_synthetic_muse(arch, blob, 512);
+  arch.sliding_window = 512;
+  kps::keel::MuseInitOptions init{};
+  init.max_ctx = 2048;
+  init.max_batch = 320;
+  init.max_slots = 4;
+  init.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+  init.lm_head_shortlist_min_vocab = 0;
+  init.lm_head_shortlist_k = init.lm_head_shortlist_k1 = 512;
+  if (hsaco) init.hsaco_path = hsaco;
+  CliOptions opts{};
+  opts.ctx = init.max_ctx;
+  opts.min_free_ram_mib = 0;
+  opts.dflash_tree_nodes = 64;
+  opts.mixed_tree = false;
+  opts.dflash_resume_sampled = true;
+  const auto fresh_seat = [&](auto&& test) {
+    kps::keel::muse_test::run_isolated([&] {
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err) ||
+          !engine.load_dflash2_dir(kps::keel::muse_test::write_tiny_assistant(8, 512), err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      test(engine);
+    });
+  };
+  fresh_seat(test_words_taken_back_leave_no_trace);
+  fresh_seat([&](kps::keel::MuseGlimmerEngine& engine) {
+    MuseScheduler sched(engine, tokenizer(), opts);
+    test_tools_are_drafted_by_the_rule(engine, sched);
+  });
+  return 0;
+}
