@@ -10836,9 +10836,29 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared_tq4(
     if (ts < wg_t_start) wg_t_start = ts;
   }
   const int32_t prefix_len = max(0, base_p - wg_t_start);
+#if defined(__gfx1151__) && defined(ANNUL_MUSE_ALIGNED_KV_TILES) && ANNUL_MUSE_ALIGNED_KV_TILES
+  int32_t s_lo = 0;
+  int32_t s_hi = 0;
+  if (M == 64 && swa_window == 0 && active_splits > 4 && active_splits <= 64 && (active_splits % 4) == 0 && dev_n_splits_ptr == nullptr) {
+    const int32_t big = (prefix_len + 3) / 4;
+    const int32_t groupParts = active_splits / 4;
+    const int32_t parent = split_id / groupParts;
+    const int32_t child = split_id % groupParts;
+    const int32_t start = min(prefix_len, parent * big);
+    const int32_t stop = min(prefix_len, start + big);
+    const int32_t tiles = (stop - start + 31) / 32;
+    s_lo = min(stop, start + 32 * ((tiles * child) / groupParts));
+    s_hi = min(stop, start + 32 * ((tiles * (child + 1)) / groupParts));
+  } else {
+    const int32_t chunk = (prefix_len + max(1, active_splits) - 1) / max(1, active_splits);
+    s_lo = split_id * chunk;
+    s_hi = min(prefix_len, s_lo + chunk);
+  }
+#else
   const int32_t chunk = (prefix_len + max(1, active_splits) - 1) / max(1, active_splits);
   const int32_t s_lo = split_id * chunk;
   const int32_t s_hi = min(prefix_len, s_lo + chunk);
+#endif
   const int32_t range_len = max(0, s_hi - s_lo);
   const bool do_tail = (split_id == 0 && tail_len > 0);
   const bool use_split_out = (o_part != nullptr && m_part != nullptr && l_part != nullptr && n_splits > 1);

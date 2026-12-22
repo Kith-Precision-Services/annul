@@ -7625,9 +7625,11 @@ class MuseGlimmerEngine {
       while (p2 < runtime_n_splits && p2 * 2 <= cap_splits) p2 *= 2;
       n_splits_launch = std::min(cap_splits, std::max(p2, runtime_n_splits));
     }
+    // Reserve the extra partitions for long full attention.
     const int32_t full_tree_n_splits =
-        (kMuseVerifyKvSplits > 4 && use_shared_tree64 && M == 64 && max_possible_seq >= 8192)
-            ? kMuseVerifyKvSplits
+        (kMuseVerifyKvSplits > 4 && use_shared_tree64 && !is_batched && M == 64 &&
+         max_possible_seq >= 131072)
+            ? std::min<int32_t>(kMuseVerifyKvSplits, max_possible_seq >= 262144 ? 64 : 32)
             : n_splits_launch;
 
     // Populate graph_meta_buf_ whenever unified tree/meta kernels are active.
