@@ -137,11 +137,14 @@ void test_the_rule_and_the_parser_agree() {
   const std::string two = R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"string"}}})";
   const std::string tools = R"("tools":[{"type":"function","function":{"name":"write","parameters":)" + two + R"(}},{"type":"function","function":{"name":"other","parameters":)" + two + "}}],";
   const MuseToolSchemas schemas{{"write", two}, {"other", two}};
+  // Two calls in one message, each in its own frame. Both could misread it alike and still agree, so here the answer is
+  // known: whatever value stood open, a call behind this is a call.
+  const std::string kNextFrame = "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n<atem:function_calls>\n";
   const std::vector<std::string> pieces = {"</atem:parameter>", "</atem:parameter>", "</atem:parameter>\n", "</atem:invoke>", "</atem:invoke>\n", "</atem:function_calls>\n", "</function>",
-                                           "<atem:function_calls>\n", "<atem:parameter name=\"content\">", "\n<atem:parameter name=\"mode\">", "<atem:invoke name=\"write\">", "<function name=\"write\">\n",
+                                           "<atem:function_calls>\n", kNextFrame, "<atem:parameter name=\"content\">", "\n<atem:parameter name=\"mode\">", "<atem:invoke name=\"write\">", "<function name=\"write\">\n",
                                            "\n", "  ", "a", " and then ", "<", "</", "<b>", "</parameter>", "<atem:para"};
   std::mt19937_64 rng{7};
-  int called = 0, inside = 0, bent = 0, loose = 0;
+  int called = 0, inside = 0, bent = 0, loose = 0, framed = 0, swallowed = 0;
   for (int n = 0; n < 20000; ++n) {
     std::string body = "<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">";
     for (size_t k = rng() % 9; k > 0; --k) body += pieces[rng() % pieces.size()];
@@ -153,6 +156,7 @@ void test_the_rule_and_the_parser_agree() {
       is_call = is_call || c.name == "other";
       is_value = is_value || (c.arguments.find(json_escape(tag)) != std::string::npos && c.arguments.rfind("{\"input\":", 0) != 0);
     }
+    if (body.ends_with(kNextFrame) && (is_call || is_value)) ++framed, swallowed += !is_call;
     if (!is_call && !is_value) continue;  // not a call at all: her words go on as text
     Rule r("", tools);
     if (!r.draft(" to=write<|message|>") || !r.draft(body)) continue;
@@ -161,8 +165,9 @@ void test_the_rule_and_the_parser_agree() {
     loose += is_call && !held;
     bent += is_value && held;
   }
+  if (swallowed) std::fprintf(stderr, "[FAIL] of %d calls in a frame of their own, %d were read as the first one's text\n", framed, swallowed);
   if (loose || bent) std::fprintf(stderr, "[FAIL] of %d calls the rule let %d go by, and of %d tags inside a value it bent %d\n", called, loose, inside, bent);
-  assert(called > 500 && inside > 500 && loose == 0 && bent == 0);
+  assert(called > 500 && inside > 500 && framed > 200 && loose == 0 && bent == 0 && swallowed == 0);
   std::printf("[PASS] the rule and the parser agree: %d calls held to a name, %d tags in a value let be\n", called, inside);
 }
 

@@ -155,6 +155,11 @@ void test_each_call_keeps_its_own() {
   // A block that never closes ends at its message, or where the next call begins, and takes nothing of the other's.
   calls(open + param("path", "a") + "<|eom|>" + invoke("write", param("path", "b")), {{"read", R"({"path":"a"})"}, {"write", R"({"path":"b"})"}});
   calls(open + param("path", "a") + "<atem:invoke name=\"write\">\n" + param("path", "b") + "</atem:invoke>", {{"read", R"({"path":"a"})"}, {"write", R"({"path":"b"})"}});
+  const std::string frames = "</atem:invoke>\n</atem:function_calls>\n<atem:function_calls>\n";
+  for (const std::string between : {frames, frames.substr(0, frames.find("<atem:f")), std::string("</atem:invoke><atem:function_calls>")}) {  // each in its own frame
+    calls(open + param("path", "a") + between + "<atem:invoke name=\"write\">\n" + param("path", "b") + "</atem:invoke>\n</atem:function_calls>",
+          {{"read", R"({"path":"a"})"}, {"write", R"({"path":"b"})"}});
+  }
   // Nor does a value that never closes lose what it says.
   calls(open + "<atem:parameter name=\"path\">src/a.ts\n</atem:invoke>\n</atem:function_calls>", {{"read", R"({"path":"src/a.ts"})"}});
   calls(open + param("n", "1") + param("n", "2") + "</atem:invoke>", {{"read", R"({"n":2})"}});

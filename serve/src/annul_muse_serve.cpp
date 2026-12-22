@@ -909,13 +909,16 @@ bool takes_one_value(std::string_view schema) {
   }
 }
 
+// The frame a call stands in. Between a closed call and the next, these tags are neither's words.
+constexpr std::string_view kCallFrames[] = {"<atem:function_calls>", "</atem:function_calls>"};
+
 // Words may stand before a call or between two. A tag there that frames no call is another form's, or a value's outside any
 // block, and what follows it may be inside that value.
 bool only_frames(std::string_view between) {
   for (size_t at = between.find('<'); at != std::string_view::npos; at = between.find('<', at + 1)) {
     const auto tag = between.substr(at);
     const auto is = [&](std::string_view frame) { return tag.starts_with(frame); };
-    if (!is("<atem:function_calls>") && !is("</atem:function_calls>") && !is("</atem:invoke>") && !is("</function>")) return false;
+    if (std::none_of(std::begin(kCallFrames), std::end(kCallFrames), is) && !is("</atem:invoke>") && !is("</function>")) return false;
   }
   return true;
 }
@@ -939,21 +942,30 @@ bool only_closes_call(std::string_view s, bool cut) {
 
 // Where the value that starts at `from` ends. Its text may spell the closing tag too, as a file about this form does, so
 // a closer counts where the form goes on behind it: to the call's end, or to another value. Our hands take one value and
-// no other, so theirs runs to the call's end. MuseToolConstraint weighs the same signs as she writes them. Where no
-// closer stands so, the first one is it, or none is when the limit cut her: the value was still being written.
+// no other, so theirs runs to the call's end. Where no closer stands so, the first one is it, or none is when the limit
+// cut her: the value was still being written.
+// This rule and MuseToolConstraint::value_ended must agree; test_the_rule_and_the_parser_agree holds them together.
 size_t atem_value_end(std::string_view body, size_t from, bool only_value, bool cut) {
   constexpr std::string_view kOpen = "<atem:parameter", kClose = "</atem:parameter>";
+  const auto skip = [](std::string_view& s) { s.remove_prefix(std::min(s.find_first_not_of(" \n\r\t"), s.size())); };
   const size_t first = body.find(kClose, from);
   for (size_t at = first; at != std::string_view::npos; at = body.find(kClose, at + kClose.size())) {
     auto behind = body.substr(at + kClose.size());
     if (only_closes_call(behind, cut)) return at;
     if (only_value) continue;
-    behind.remove_prefix(std::min(behind.find_first_not_of(" \n\r\t"), behind.size()));
+    skip(behind);
     if (behind.starts_with(kOpen) || find_invoke_open(behind, 0) == 0 || (cut && kOpen.starts_with(behind))) return at;
     size_t close_len = 0;
     if (find_invoke_close(behind, 0, &close_len) != 0) continue;
     behind.remove_prefix(close_len);
-    behind.remove_prefix(std::min(behind.find_first_not_of(" \n\r\t"), behind.size()));
+    skip(behind);
+    const auto frame = [&] {
+      return std::find_if(std::begin(kCallFrames), std::end(kCallFrames), [&](auto tag) { return behind.starts_with(tag); });
+    };
+    for (auto tag = frame(); tag != std::end(kCallFrames); tag = frame()) {
+      behind.remove_prefix(tag->size());
+      skip(behind);
+    }
     if (find_invoke_open(behind, 0) == 0) return at;
   }
   return cut ? std::string_view::npos : first;
@@ -1636,6 +1648,7 @@ class MuseToolConstraint {
 
   // Whether the closing tag just written ends the value or is a line of the file it holds, by what atem_value_end reads
   // behind it: another value, or another call, with this call closed before it or not. nullopt until enough is written.
+  // This rule and atem_value_end must agree; test_the_rule_and_the_parser_agree holds them together.
   std::optional<bool> value_ended() {
     while (true) {
       body_tail_.erase(0, std::min(body_tail_.find_first_not_of(" \n\r\t"), body_tail_.size()));
@@ -1647,9 +1660,14 @@ class MuseToolConstraint {
         body_tail_.erase(0, closed->size());
         continue;
       }
+      const auto frame = std::find_if(std::begin(kCallFrames), std::end(kCallFrames), [&](auto tag) { return tail.starts_with(tag); });
+      if (call_closed_ && frame != std::end(kCallFrames)) {
+        body_tail_.erase(0, frame->size());
+        continue;
+      }
       if ((!call_closed_ && tail.starts_with(kValue)) || find_invoke_open(tail, 0) == 0) return true;
       const auto begins = [&](std::string_view sign) { return sign.starts_with(tail); };
-      if (begins(kCall) || begins(kOther) || (!call_closed_ && (begins(kValue) || begins(kEnds[0]) || begins(kEnds[1])))) return std::nullopt;
+      if (begins(kCall) || begins(kOther) || (call_closed_ && std::any_of(std::begin(kCallFrames), std::end(kCallFrames), begins)) || (!call_closed_ && (begins(kValue) || begins(kEnds[0]) || begins(kEnds[1])))) return std::nullopt;
       return false;
     }
   }
