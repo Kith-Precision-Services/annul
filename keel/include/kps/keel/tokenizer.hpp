@@ -114,6 +114,20 @@ std::vector<std::uint64_t> tokenize(const TokenizerTable& t,
                                     bool add_special = false,
                                     bool parse_special = false);
 
+// Bytes [begin, end) of a rendered prompt that arrived in a message rather than from the template.
+struct ContentSpan {
+  std::size_t begin{0};
+  std::size_t end{0};
+};
+
+// tokenize(parse_special=true) over a rendered prompt: a control token is one only where the
+// template wrote every byte of it. Spelled in `content` (sorted, disjoint), or reaching into it,
+// it is encoded as the words it is; text that spells none encodes exactly as before.
+std::vector<std::uint64_t> tokenize_rendered(const TokenizerTable& t,
+                                             std::string_view text,
+                                             const std::vector<ContentSpan>& content,
+                                             bool add_special = false);
+
 // Declared GPT-2/GPT-4o/Inkling2 Unicode pre-tokenization followed by byte-level BPE.
 // Returns empty if !encode_ready; invalid UTF-8/unsupported profiles or missing
 // fallback pieces refuse, never silently drop content.
