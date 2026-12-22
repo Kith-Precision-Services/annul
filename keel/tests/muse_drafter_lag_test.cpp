@@ -144,6 +144,15 @@ void assert_same_mind(const Seat::Read& a, const Seat::Read& b) {
   assert(worst < 2e-2f);
 }
 
+// Tree, batch and single-row decoding round differently, so two of them may part, and only where two words tie.
+void assert_parts_only_at_a_tie(Seat& s, Toks page, const Toks& a, const Toks& b) {
+  const auto [x, y] = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
+  if (x == a.end() || y == b.end()) return;
+  page.insert(page.end(), a.begin(), x);
+  const auto there = s.afresh(page).logits;
+  assert(std::fabs(there[static_cast<size_t>(*x)] - there[static_cast<size_t>(*y)]) < 6e-2f);
+}
+
 void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
   Toks turn;
   const auto next_turn = [&] {
@@ -204,25 +213,29 @@ void test_who_cannot_draft_keeps_every_token(Seat& s) {
 
 void test_a_resuming_batch_brings_the_assistant_back(Seat& s) {
   // Slot 0 has 3 of its assistant's 8 rows, slot 1 a whole window. Each tick must feed both.
+  Toks pages[2];
   const auto ticks_until_both_draft = [&]() -> Toks {
     const Toks asked = page(300, 1);
     for (int32_t slot : {0, 1}) s.engine.reset_slot(slot);
     s.read(1, page(20, 3));
     const Toks said = s.write_in_company(s.read(0, asked).next, 300);
-    const auto lagging = s.read(0, join(join(asked, said), page(3, 5)));
-    const auto whole = s.read(1, page(30, 4));
+    pages[0] = join(join(asked, said), page(3, 5));
+    pages[1] = page(30, 4);
+    const auto lagging = s.read(0, pages[0]);
+    const auto whole = s.read(1, pages[1]);
     assert(lagging.warm == 600);
     Toks at{lagging.next, whole.next};
     for (int32_t rows = 3; rows < 8; ++rows) {
       assert(!s.engine.slot_dflash2_synced(0) && s.engine.slot_dflash2_synced(1));
       assert(s.refuses_to_draft(0, at[0]));
+      for (size_t b = 0; b < 2; ++b) pages[b].push_back(at[b]);
       at = s.tick(at, /*resume_sampled=*/true);
     }
     assert(s.engine.slot_dflash2_synced(0) && s.engine.slot_dflash2_synced(1));
     return at;
   };
 
-  // From that same place, one tree cohort says what plain ticks say.
+  // From that same place, one tree cohort says what plain ticks say, but for a tie.
   Toks at = ticks_until_both_draft();
   Toks plain[2] = {{at[0]}, {at[1]}};
   while (plain[0].size() < 12) {
@@ -242,10 +255,7 @@ void test_a_resuming_batch_brings_the_assistant_back(Seat& s) {
       drafted[b].insert(drafted[b].end(), out[b].committed_tokens.begin(), out[b].committed_tokens.end());
     }
   }
-  for (size_t b = 0; b < 2; ++b) {
-    drafted[b].resize(12);
-    assert(drafted[b] == plain[b]);
-  }
+  for (size_t b = 0; b < 2; ++b) assert_parts_only_at_a_tie(s, pages[b], drafted[b], plain[b]);
   std::printf("[PASS] a resuming batch feeds both assistants, and the late one rejoins on a whole window\n");
 }
 
