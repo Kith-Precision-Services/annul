@@ -382,6 +382,36 @@ void test_a_read_cut_short_goes_on_from_there() {
   std::printf("[PASS] a read cut short goes on from there\n");
 }
 
+// A draft can write past a word its caller refuses. Those words come back off, and the page goes on as if they never were.
+void test_words_taken_back_leave_no_trace(Seat& s) {
+  const auto six = [&](int32_t slot, int32_t at) {
+    const MuseGlimmerEngine::DFlash2TreeBatchReq req{.slot_id = slot, .anchor_tok = at, .max_nodes = 16};
+    std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> out;
+    Toks said{at};
+    while (said.size() < 7) {
+      auto next = req;
+      next.anchor_tok = said.back();
+      assert(s.engine.dflash2_tree_decode_batch(std::span(&next, 1), {}, out, s.err));
+      said.insert(said.end(), out[0].committed_tokens.begin(), out[0].committed_tokens.end());
+    }
+    return said;
+  };
+  const Toks asked = page(300, 1);
+  const int32_t first = s.read(0, asked).next;
+  const Toks said = six(0, first);
+  // Its last words are taken back; what follows is what a page that never held them says.
+  const int32_t held = s.engine.slot_pos(0);
+  s.engine.rewind_slot(0, held - 303);
+  assert(s.engine.slot_pos(0) == 303 && s.engine.slot_dflash2_synced(0));
+  const Toks kept = join(asked, Toks(said.begin(), said.begin() + 3));
+  assert(s.engine.reusable_prefix_len(0, join(kept, Toks{77})) == 303);
+  Seat::Read after;
+  assert(s.engine.prefill_slot(0, Toks{77}, after.next, &after.logits, s.err));
+  assert_same_mind(after, s.afresh(join(kept, Toks{77})));
+  assert(six(0, after.next).size() >= 7);  // and it drafts on from there
+  std::printf("[PASS] words taken back leave no trace on the page\n");
+}
+
 // A page another slot already read is cloned on the GPU where the module can: AQL and CUDA.
 void test_a_clone_claims_only_what_was_copied(Seat& s) {
   const Toks asked = page(60, 1);
@@ -487,6 +517,7 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_a_resuming_batch_brings_the_assistant_back, kServed);
   on_a_fresh_seat(test_short_turns_rebuild_the_window_between_them, kTight);
   on_a_fresh_seat(test_a_branch_waits_for_its_own_window, kTight);
+  on_a_fresh_seat(test_words_taken_back_leave_no_trace, kServed);
   on_a_fresh_seat(test_a_clone_claims_only_what_was_copied);
   test_a_read_cut_short_goes_on_from_there();
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);

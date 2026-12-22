@@ -69,7 +69,17 @@ std::string words(size_t n, int seed) {
   return w;
 }
 
+int32_t id_of(const std::string& piece) { return static_cast<int32_t>(tokenizer().piece_to_id.at(piece)); }
+
+MuseSpecialTokens special_tokens() {
+  MuseSpecialTokens sp;
+  sp.start_id = id_of("<|start|>"), sp.message_id = id_of("<|message|>");
+  sp.eom_id = id_of("<|eom|>"), sp.eot_id = id_of("<|eot|>"), sp.eos_id = id_of("<|end_of_text|>");
+  return sp;
+}
+
 struct Asked {
+  std::vector<uint64_t> said;
   int32_t warm{0};    // tokens the request found on the slot it took
   int32_t prompt{0};
   int32_t first_message_end{0};
@@ -80,14 +90,17 @@ Asked ask(MuseScheduler& sched, const std::string& json, std::function<bool()> h
   static uint64_t seq = 0;
   auto req = parse_openai_chat_request(json, CliOptions{});
   auto enc = encode_prompt(tokenizer(), req);
-  auto job = std::make_shared<MuseJob>("t", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+  MuseToolConstraint rule;
+  std::string err;
+  assert(rule.init(tokenizer(), special_tokens(), req, err));
+  auto job = std::make_shared<MuseJob>("t", ++seq, std::move(enc.toks), std::move(req), std::move(rule));
   job->first_message_end = enc.first_message_end;
   job->transport_cancelled = hangs_up;
   sched.enqueue(job);
   std::unique_lock<std::mutex> lk(job->mu);
   job->cv.wait(lk, [&] { return job->finished; });
   assert(job->failed == static_cast<bool>(hangs_up));
-  return {job->cached_toks, static_cast<int32_t>(job->ptoks.size()), job->first_message_end};
+  return {job->gen_ids, job->cached_toks, static_cast<int32_t>(job->ptoks.size()), job->first_message_end};
 }
 
 void test_a_warm_page_meets_strangers(MuseScheduler& sched) {
@@ -136,6 +149,84 @@ void test_only_an_allocator_means_memory() {
   std::printf("[PASS] only an allocator's own words mean memory ran out\n");
 }
 
+const char* kTools = R"("tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],)";
+
+// Walks the rule a request with tools is under, one word at a time.
+struct Rule {
+  MuseToolConstraint rule;
+  std::mt19937_64 rng{1};
+  explicit Rule(const std::string& choice) {
+    const auto req = parse_openai_chat_request("{" + std::string(kTools) + choice +
+        R"("messages":[{"role":"user","content":"hi"}]})", CliOptions{});
+    std::string err;
+    assert(rule.init(tokenizer(), special_tokens(), req, err));
+  }
+  // Behind the mask, wanting `want` most of all: what comes out is what the rule lets through.
+  int32_t sample(int32_t want) {
+    std::vector<float> logits(512, 0.0f);  // the tiny mind knows more ids than the tokenizer names
+    logits[static_cast<size_t>(want)] = 50.0f;
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0;
+    return rule.sample_next(logits, greedy, rng, tokenizer());
+  }
+  bool draft(int32_t id) { return rule.take_drafted(id, tokenizer()); }
+  void header(const std::string& text) {
+    for (auto id : kps::keel::tokenize(tokenizer(), text, false, true)) {
+      assert(!rule.may_draft() && sample(static_cast<int32_t>(id)) == static_cast<int32_t>(id));
+    }
+    assert(rule.may_draft());  // the header is closed: the body is free
+  }
+};
+
+void test_drafts_keep_to_a_body() {
+  const int32_t eom = id_of("<|eom|>"), eot = id_of("<|eot|>"), word = id_of("a");
+  {
+    Rule r("");
+    assert(!r.rule.may_draft() && !r.draft(word));   // the header is never drafted
+    r.header(" to=self<|message|>");
+    assert(r.draft(word) && r.draft(word) && r.draft(eom) && !r.rule.may_draft());  // and neither is the next one
+    r.header("<|start|>assistant to=read_file<|message|>");
+    assert(!r.draft(eot) && !r.rule.may_draft());    // a call may not be empty: that word is refused,
+    assert(r.sample(eot) != eot && r.rule.may_draft());  // the next is sampled behind the mask, and drafting goes on
+    assert(r.draft(word) && r.draft(eom) && !r.rule.may_draft());
+  }
+  {
+    Rule r(R"("parallel_tool_calls":false,)");
+    r.header(" to=read_file<|message|>");
+    assert(r.draft(word) && !r.draft(eom) && r.sample(eom) != eom && r.draft(eot));
+  }
+  {
+    Rule r(R"("tool_choice":"required",)");
+    r.header(" to=self<|message|>");
+    assert(r.draft(word) && !r.draft(eot) && r.sample(eot) != eot && r.draft(eom));  // thinking may not end the turn
+  }
+  std::printf("[PASS] drafts keep to a body, and what the rule refuses is sampled again\n");
+}
+
+// Requests that offer tools, drafted. Every word they say is walked through the rule again, one at a time behind its
+// mask, and each must be one the rule lets through there.
+void test_tools_are_drafted_by_the_rule(MuseScheduler& sched) {
+  size_t words_said = 0, headers = 0;
+  for (const char* choice : {"", R"("parallel_tool_calls":false,)", R"("tool_choice":"required",)"}) {
+    for (int seed = 1; seed <= 8; ++seed) {
+      const auto json = "{" + std::string(kTools) + choice + R"("temperature":)" + (seed % 2 ? "0" : "1") +
+                        R"(,"seed":3,"max_tokens":90,"messages":[{"role":"user","content":")" + words(300, seed) + "\"}]}";
+      const Asked a = ask(sched, json);
+      Rule again(choice);
+      for (const uint64_t t : a.said) {
+        headers += !again.rule.may_draft();
+        assert(again.sample(static_cast<int32_t>(t)) == static_cast<int32_t>(t));
+      }
+      words_said += a.said.size();
+    }
+  }
+  const auto health = sched.health_json();
+  const long long proposed = std::strtoll(health.c_str() + health.find("\"draft_proposed\":") + 17, nullptr, 10);
+  assert(proposed > 0 && headers > 0);
+  std::printf("[PASS] tools are drafted by the rule: %zu words, %zu of them behind a mask, %lld proposed\n", words_said,
+              headers, proposed);
+}
+
 void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
   const auto page = [](int i) { return body("S", {words(300, 60 + i)}); };
   for (int i = 0; i <= slots; ++i) assert(ask(sched, page(i)).warm < 300);   // the last takes page 0's slot
@@ -170,6 +261,7 @@ void test_the_first_message_ends_where_the_tokenizer_says() {
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
+  test_drafts_keep_to_a_body();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
@@ -192,11 +284,13 @@ int main() {
   CliOptions opts{};
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
+  bool drafts = false;
   const auto fresh_seat = [&](auto&& test) {
     kps::keel::muse_test::run_isolated([&] {
       std::string err;
       kps::keel::MuseGlimmerEngine engine;
-      if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+      if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err) ||
+          (drafts && !engine.load_dflash2_dir(kps::keel::muse_test::write_tiny_assistant(8, 512), err))) {
         std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
         std::exit(1);
       }
@@ -208,5 +302,14 @@ int main() {
   fresh_seat(test_what_continues_a_page);
   fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
+
+  // As a seat serves: an assistant, TQ4 pages and the token shortlist its trees need.
+  drafts = true;
+  arch.sliding_window = 512;
+  init.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+  init.lm_head_shortlist_min_vocab = 0;
+  init.lm_head_shortlist_k = init.lm_head_shortlist_k1 = 512;
+  opts.dflash_tree_nodes = 16;
+  fresh_seat(test_tools_are_drafted_by_the_rule);
   return 0;
 }
