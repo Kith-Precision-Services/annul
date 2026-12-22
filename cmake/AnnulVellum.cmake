@@ -483,6 +483,16 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_wide_admission_test
       "serve/tests/wide_admission_test.cpp"
       annul_serve_vellum_http)
+    # What Muse writes to a tool is what reaches it: the parser alone, no model and no card
+    annul_add_vellum_test(annul_muse_calls_test
+      "serve/tests/muse_calls_test.cpp"
+      annul_serve_vellum_http)
+    annul_add_vellum_test(annul_muse_tools_draft_test
+      "serve/tests/muse_tools_draft_test.cpp"
+      annul_serve_vellum_http)
+    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_tools_draft_test)
+      target_compile_definitions(annul_muse_tools_draft_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
   endif()
 
   # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)

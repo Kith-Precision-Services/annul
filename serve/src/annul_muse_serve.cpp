@@ -12,7 +12,9 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/spelled_call.hpp"
 #include "kps/serve/tool_name_trie.hpp"
+#include "kps/serve/tool_value.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,9 +31,11 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <sstream>
@@ -116,6 +120,7 @@ struct CliOptions {
   double prefill_iu4_clip{0.90};
   bool dflash_live_tail{false};
   bool dflash_resume_sampled{false};
+  bool draft_with_tools{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
   int32_t max_tokens{8192};
@@ -184,6 +189,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
+      << "  --draft-with-tools     Draft for requests that offer tools too, each word judged by the tool rule (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
@@ -441,6 +447,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.dflash_live_tail = true;
     } else if (arg == "--dflash-resume-sampled") {
       opts.dflash_resume_sampled = true;
+    } else if (arg == "--draft-with-tools") {
+      opts.draft_with_tools = true;
     } else if (arg == "--port") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
@@ -773,6 +781,7 @@ struct MuseParsedOutput {
   struct ToolCall { std::string name; std::string arguments; };
   std::vector<ToolCall> tool_calls;
 };
+using MuseToolSchemas = std::map<std::string, std::string>;  // each offered tool's parameters, by its name
 
 // Extract attribute value for `name="..."` (quoted) or `name=...` (unquoted, delimited by ws/>/") inside [pos, limit).
 std::string parse_xml_name_attr(std::string_view body, size_t pos, size_t limit) {
@@ -804,36 +813,6 @@ std::string parse_xml_name_attr(std::string_view body, size_t pos, size_t limit)
     ++ve;
   }
   return (ve > vs) ? std::string(body.substr(vs, ve - vs)) : std::string{};
-}
-
-// Parse <atem:parameter name=...>...</atem:parameter> entries inside [from, block_end).
-std::string parse_atem_params_json(std::string_view body, size_t from, size_t block_end) {
-  std::ostringstream args;
-  args << "{";
-  bool first_p = true;
-  size_t pp = body.find("<atem:parameter", from);
-  while (pp != std::string_view::npos && pp < block_end) {
-    const size_t p_gt = body.find('>', pp);
-    if (p_gt == std::string_view::npos || p_gt >= block_end) break;
-    const std::string pname = parse_xml_name_attr(body, pp, p_gt);
-    const size_t p_close = body.find("</atem:parameter>", p_gt);
-    if (p_close == std::string_view::npos || p_close > block_end) break;
-    const std::string pval(body.substr(p_gt + 1, p_close - (p_gt + 1)));
-    if (!pname.empty()) {
-      if (!first_p) args << ",";
-      first_p = false;
-      args << "\"" << json_escape(pname) << "\":";
-      // Preserve JSON primitives/objects/arrays verbatim; quote plain strings.
-      const bool is_json_lit =
-          !pval.empty() &&
-          (pval.front() == '{' || pval.front() == '[' || pval == "true" || pval == "false" || pval == "null");
-      if (is_json_lit) args << pval;
-      else args << "\"" << json_escape(pval) << "\"";
-    }
-    pp = body.find("<atem:parameter", p_close + 17);
-  }
-  args << "}";
-  return args.str();
 }
 
 size_t find_invoke_open(std::string_view body, size_t from) {
@@ -871,50 +850,141 @@ size_t find_invoke_close(std::string_view body, size_t from, size_t* out_len) {
   return c2;
 }
 
-// Convert Muse Glimmer's native <atem:function_calls> XML (including <function name=...> or bare
-// <atem:parameter ...> blocks) or raw JSON/freeform text into valid OpenAI JSON ToolCall entries.
+// A value's text as the JSON its tool's schema means.
+std::string muse_value_json(std::string_view schema, const std::string& name, std::string_view text) {
+  const auto json = kps::serve::tool_value_as_json(schema, name, text);
+  return json ? *json : "\"" + json_escape(text) + "\"";
+}
+
+// The fields of a call as one JSON object, left open when the call was cut.
+std::string muse_arguments_json(const std::vector<std::pair<std::string, std::string>>& values, bool whole) {
+  std::string args = "{";
+  for (const auto& [name, value] : values) {
+    if (args.size() > 1) args += ',';
+    args += "\"" + json_escape(name) + "\":" + value;
+  }
+  return whole ? args + "}" : args;
+}
+
+// The arguments of one <atem:invoke> (or <function>) block, read value by value from `pos`, so that nothing written
+// inside a value is taken for the form around it. The tool's own schema says what each value is. `pos` ends past the block.
+// `unread`: the block holds words this form has no place for, a tag spelled another way or a body with no values at all.
+std::string read_atem_arguments(std::string_view body, size_t& pos, std::string_view schema, bool cut, bool& unread) {
+  constexpr std::string_view kOpen = "<atem:parameter", kClose = "</atem:parameter>";
+  std::vector<std::pair<std::string, std::string>> values;
+  std::string beside;  // what stands between the values
+  bool whole = !cut;
+  while (true) {
+    size_t close_len = 0;
+    const size_t close = find_invoke_close(body, pos, &close_len);
+    const size_t next = find_invoke_open(body, pos);
+    const size_t param = body.find(kOpen, pos);
+    if (param == std::string_view::npos || std::min(close, next) < param) {  // its close, or the next call begins
+      const bool ends = std::min(close, next) != std::string_view::npos;
+      whole = whole || ends;
+      unread = !ends && values.empty();  // opened, and no more
+      beside += body.substr(pos, std::min({close, next, body.find("</atem:function_calls>", pos), body.size()}) - pos);
+      pos = close < next ? close + close_len : std::min(next, body.size());
+      break;
+    }
+    const size_t tag_end = body.find('>', param);
+    if (tag_end == std::string_view::npos) {  // a tag left unfinished
+      beside += body.substr(pos);
+      pos = body.size();
+      break;
+    }
+    const std::string name = parse_xml_name_attr(body, param, tag_end);
+    beside += body.substr(pos, param - pos);
+    const size_t from = tag_end + 1;
+    size_t to = body.find(kClose, from);
+    const bool closed = to != std::string_view::npos;
+    const bool cut_here = !closed && cut;
+    pos = closed ? to + kClose.size() : body.size();
+    if (!closed) {
+      to = body.size();
+      if (!cut) {  // she closed the call around it: the value ends there, and the newline before that is the form's
+        to = std::min({to, find_invoke_close(body, from, &close_len), body.find("</atem:function_calls>", from)});
+        pos = to;
+        if (to < body.size() && to > from && body[to - 1] == '\n') --to;
+      }
+    }
+    if (name.empty()) {
+      beside += '<';
+      continue;
+    }
+    const std::string_view text = body.substr(from, to - from);
+    std::string value = cut_here ? "\"" + json_escape(text) : muse_value_json(schema, name, text);
+    const auto said = std::find_if(values.begin(), values.end(), [&](const auto& v) { return v.first == name; });
+    if (said != values.end()) said->second = std::move(value);  // said twice, the last stands, and a key is written once
+    else values.emplace_back(name, std::move(value));
+  }
+  unread = unread || beside.find('<') != std::string::npos ||
+           (values.empty() && beside.find_first_not_of(" \n\r\t") != std::string::npos);
+  return muse_arguments_json(values, whole);
+}
+
+// One message to a tool, as OpenAI tool calls: Muse's own <atem:function_calls> block (its <function name=...> and bare
+// <atem:parameter> spellings too), a JSON object as she wrote it, another form's tags where they are plainly this call, or
+// one raw text. A body not read whole goes on as the text it is, for the reader to see, never with something missing. `cut`: the token limit fell inside the
+// message. Its arguments are then left open where she stopped, so no reader takes them for a whole call.
 void append_muse_tool_calls(
     const std::string& recipient,
     const std::string& body,
+    const MuseToolSchemas& tools,
+    bool cut,
     std::vector<MuseParsedOutput::ToolCall>& dst) {
-  const size_t inv_first = find_invoke_open(body, 0);
-  if (inv_first == std::string::npos) {
-    if (body.find("<atem:parameter") != std::string::npos) {
-      dst.push_back({recipient, parse_atem_params_json(body, 0, body.size())});
-      return;
-    }
-    size_t first_non_ws = 0;
-    while (first_non_ws < body.size() &&
-           (body[first_non_ws] == ' ' || body[first_non_ws] == '\n' ||
-            body[first_non_ws] == '\r' || body[first_non_ws] == '\t')) {
-      ++first_non_ws;
-    }
-    if (first_non_ws < body.size() && body[first_non_ws] == '{') {
-      dst.push_back({recipient, body.substr(first_non_ws)});
-    } else {
-      // Always emit valid JSON arguments (matches Nano for x-kith-freeform / bare-text tool calls).
-      dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + "\"}"});
-    }
+  const auto schema_of = [&](const std::string& name) -> std::string_view {
+    const auto it = tools.find(name);
+    return it == tools.end() ? std::string_view{} : std::string_view(it->second);
+  };
+  const size_t start = std::min(body.find_first_not_of(" \n\r\t"), body.size());
+  if (body.compare(start, 1, "{") == 0) {
+    dst.push_back({recipient, body.substr(start)});
     return;
   }
-  size_t pos = inv_first;
-  while (pos != std::string::npos) {
-    const size_t tag_end = body.find('>', pos);
-    if (tag_end == std::string::npos) break;
-    std::string fn_name = parse_xml_name_attr(body, pos, tag_end);
-    if (fn_name.empty()) fn_name = recipient;
-    size_t close_len = 0;
-    const size_t inv_close = find_invoke_close(body, tag_end, &close_len);
-    const size_t block_end = (inv_close == std::string::npos) ? body.size() : inv_close;
-    dst.push_back({fn_name, parse_atem_params_json(body, tag_end, block_end)});
-    if (inv_close == std::string::npos) break;
-    pos = find_invoke_open(body, inv_close + close_len);
+  // A raw text opens with its own `*** ` line, and a tag inside it is a line of some file.
+  if (body.compare(start, 4, "*** ") != 0) {
+    const size_t before = dst.size();
+    bool unread = false;
+    size_t pos = find_invoke_open(body, start);
+    if (pos == std::string::npos && (pos = body.find("<atem:parameter")) != std::string::npos) {
+      std::string args = read_atem_arguments(body, pos, schema_of(recipient), cut, unread);
+      dst.push_back({recipient, std::move(args)});
+      pos = std::string::npos;
+    }
+    while (pos != std::string::npos && !unread) {
+      const size_t tag_end = body.find('>', pos);
+      if (tag_end == std::string::npos) break;
+      std::string name = parse_xml_name_attr(body, pos, tag_end);
+      if (name.empty()) name = recipient;
+      pos = tag_end + 1;
+      std::string args = read_atem_arguments(body, pos, schema_of(name), cut, unread);
+      dst.push_back({std::move(name), std::move(args)});
+      pos = find_invoke_open(body, pos);
+    }
+    if (dst.size() > before && !unread) return;
+    dst.resize(before);
+    if (const auto call = cut ? std::nullopt : kps::serve::read_spelled_call(body, recipient, schema_of(recipient))) {
+      std::vector<std::pair<std::string, std::string>> values;
+      for (const auto& [name, text] : call->fields) values.emplace_back(name, muse_value_json(schema_of(recipient), name, text));
+      dst.push_back({recipient, call->object.empty() ? muse_arguments_json(values, /*whole=*/true) : call->object});
+      return;
+    }
   }
+  dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + (cut ? "" : "\"}")});
 }
 
+// A header still being written, whatever the length of the tool's name: never words for the reader.
+bool muse_header_open(std::string_view s) {
+  return std::string_view("to=").starts_with(s.substr(0, 3)) && s.find_first_of(" \n\r\t") == std::string_view::npos;
+}
+
+// `cut`: the token limit ended the answer, so a message still open at its end was cut there.
 MuseParsedOutput parse_muse_channels(
     const std::string& raw,
-    std::string_view initial_recipient = {}) {
+    std::string_view initial_recipient = {},
+    const MuseToolSchemas& tools = {},
+    bool cut = false) {
   MuseParsedOutput out{};
   size_t pos = 0;
   bool use_initial = !initial_recipient.empty();
@@ -929,17 +999,13 @@ MuseParsedOutput parse_muse_channels(
       if (raw.compare(pos, 9, "assistant") == 0) pos += 9;
       while (pos < raw.size() && raw[pos] == ' ') ++pos;
 
-      if (raw.compare(pos, 3, "to=") == 0) {
-        pos += 3;
-        const size_t msg_tag = raw.find("<|message|>", pos);
-        if (msg_tag == std::string::npos) {
-          out.content += raw.substr(pos);
-          break;
-        }
-        recipient = raw.substr(pos, msg_tag - pos);
+      const size_t msg_tag = raw.find("<|message|>", pos);
+      if (msg_tag == std::string::npos) {
+        if (muse_header_open(std::string_view(raw).substr(pos))) break;
+      } else if (raw.compare(pos, 3, "to=") == 0) {
+        recipient = raw.substr(pos + 3, msg_tag - pos - 3);
         pos = msg_tag + 11;
-      } else if (const size_t msg_tag = raw.find("<|message|>", pos);
-                 msg_tag != std::string::npos && msg_tag - pos < 64) {
+      } else if (msg_tag - pos < 64) {
         pos = msg_tag + 11;
       }
     }
@@ -955,14 +1021,20 @@ MuseParsedOutput parse_muse_channels(
     } else if (recipient == "user" || recipient == "commentary") {
       if (!out.content.empty() && !body.empty()) out.content += "\n";
       out.content += body;
-    } else {
-      append_muse_tool_calls(recipient, body, out.tool_calls);
+    } else if (end_pos != std::string::npos || !body.empty()) {
+      append_muse_tool_calls(recipient, body, tools, cut && end_pos == std::string::npos, out.tool_calls);
     }
 
     if (end_pos == std::string::npos) break;
     pos = end_pos + 7;  // len("<|eom|>") == len("<|eot|>") == 7
   }
   return out;
+}
+
+// What an answer says it ended by, streamed or not. Calls name it only when the mind itself stopped: at the token limit
+// the last of them may be cut, and `length` is how the reader knows.
+std::string finish_of(bool has_calls, const std::string& reason) {
+  return has_calls && reason == "stop" ? "tool_calls" : reason;
 }
 
 // Incremental O(N) streaming parser for Muse Glimmer 1.5 channels.
@@ -981,6 +1053,9 @@ class MuseStreamChannelParser {
     tool_acc_.clear();
   }
 
+  // The tools the request offers; they outlive the parser.
+  void offer(const MuseToolSchemas& tools) { tools_ = &tools; }
+
   Delta feed(std::string_view chunk) {
     Delta out{};
     buf_.append(chunk.data(), chunk.size());
@@ -988,7 +1063,9 @@ class MuseStreamChannelParser {
     return out;
   }
 
-  Delta finish() {
+  // `cut`: the token limit ended the answer.
+  Delta finish(bool cut = false) {
+    cut_ = cut;
     Delta out{};
     process(out, /*eof=*/true);
     return out;
@@ -1000,6 +1077,9 @@ class MuseStreamChannelParser {
   std::string recipient_ = "user";
   std::string buf_;
   std::string tool_acc_;
+  inline static const MuseToolSchemas kNoTools{};
+  const MuseToolSchemas* tools_ = &kNoTools;
+  bool cut_ = false;
 
   void emit_body(std::string_view text, Delta& out) {
     if (text.empty()) return;
@@ -1012,9 +1092,9 @@ class MuseStreamChannelParser {
     }
   }
 
-  void flush_tool(Delta& out) {
+  void flush_tool(Delta& out, bool cut) {
     if (recipient_ != "self" && recipient_ != "user" && recipient_ != "commentary") {
-      append_muse_tool_calls(recipient_, tool_acc_, out.tool_calls);
+      append_muse_tool_calls(recipient_, tool_acc_, *tools_, cut, out.tool_calls);
       tool_acc_.clear();
     }
   }
@@ -1043,10 +1123,15 @@ class MuseStreamChannelParser {
           continue;
         }
         // Wait for header tag unless clearly plain text or EOF.
+        const bool header_open = muse_header_open(buf_);
         const bool maybe_hdr =
             (buf_.size() < 48) &&
             (buf_[0] == '<' || buf_[0] == 'a' || buf_[0] == 't');
-        if (!eof && maybe_hdr) break;
+        if (!eof && (header_open || maybe_hdr)) break;
+        if (header_open) {
+          buf_.clear();
+          break;
+        }
         recipient_ = "user";
         state_ = State::Body;
         continue;
@@ -1058,7 +1143,7 @@ class MuseStreamChannelParser {
       const size_t end_pos = std::min(end_eom, end_eot);
       if (end_pos != std::string::npos) {
         emit_body(std::string_view(buf_).substr(0, end_pos), out);
-        flush_tool(out);
+        flush_tool(out, /*cut=*/false);
         buf_.erase(0, end_pos + 7);
         state_ = State::Header;
         continue;
@@ -1066,7 +1151,7 @@ class MuseStreamChannelParser {
 
       if (eof) {
         emit_body(buf_, out);
-        flush_tool(out);
+        flush_tool(out, cut_);
         buf_.clear();
         break;
       }
@@ -1099,6 +1184,7 @@ struct ParsedChatRequest {
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
   std::vector<std::string> offered_tool_names;
+  MuseToolSchemas tool_schemas;
   std::vector<std::string> stop_seqs;
 
   bool tool_constraint_active() const noexcept {
@@ -1186,11 +1272,11 @@ class MuseToolConstraint {
     atem_tries_.resize(req.offered_tool_names.size());
     for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
       const auto& name = req.offered_tool_names[i];
-      for (const std::string& suffix : {
-               "=\"" + name + "\"",
-               "=" + name + ">",
-               "=" + name + " ",
-               "=" + name + "\n"}) {
+      // One token often closes a name with what follows it: `">` and a newline, most of all. A rule that knew only the
+      // quote refused the mind's own spelling at every call, and what it wrote next came from a place it never writes.
+      for (const char* end : {"\"", "\">", "\">\n", "\">\n\n", "\"><", "\"></", "\"\n",
+                              ">", ">\n", ">\n\n", "><", "></", " ", "\n"}) {
+        const std::string suffix = (end[0] == '"' ? "=\"" : "=") + name + end;
         auto at = kps::keel::tokenize(tok, suffix, /*add_special=*/false, /*parse_special=*/false);
         std::vector<int32_t> aseq;
         aseq.reserve(at.size());
@@ -1278,6 +1364,7 @@ class MuseToolConstraint {
       std::mt19937_64& rng,
       const kps::keel::TokenizerTable& tok) {
     if (!active_) return sample_logits_span(logits, cfg, rng);
+    refused_ = false;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
     auto mask_id = [&](int32_t id) {
@@ -1285,44 +1372,84 @@ class MuseToolConstraint {
     };
 
     if (state_ == State::InHeader) {
-      const auto& trie = after_eom_ ? after_eom_trie_ : init_trie_;
       int32_t extra_buf[2];
       size_t extra_n = 0;
-      const bool allow_eot =
-          after_eom_ && (mode_ == ToolChoiceMode::None || mode_ == ToolChoiceMode::Auto || had_tool_call_);
-      if (allow_eot) {
+      if (turn_may_end()) {
         if (special_.eot_id >= 0) extra_buf[extra_n++] = special_.eot_id;
         if (special_.eos_id >= 0 && special_.eos_id != special_.eot_id) extra_buf[extra_n++] = special_.eos_id;
       }
-      (void)trie.mask_logits(trie_node_, logits, std::span<const int32_t>(extra_buf, extra_n));
-      const int32_t tid = sample_logits_span(logits, cfg, rng);
-      if (allow_eot && (tid == special_.eot_id || tid == special_.eos_id)) return tid;
+      (void)header_trie().mask_logits(trie_node_, logits, std::span<const int32_t>(extra_buf, extra_n));
+    } else if (state_ == State::InAtemName) {
+      if (has_name_trie()) (void)atem_tries_[static_cast<size_t>(current_tag_)].mask_logits(trie_node_, logits);
+    } else {
+      for (const int32_t id : {special_.eom_id, special_.eot_id, special_.eos_id}) {
+        if (refuses(id)) mask_id(id);
+      }
+    }
+    const int32_t tid = sample_logits_span(logits, cfg, rng);
+    follow(tid, tok);
+    return tid;
+  }
+
+  // The tree samples without a mask. A word the rule allows is the word the mask would have left to draw, so it is
+  // taken; the first it refuses is not, and that place is sampled again behind the mask.
+  [[nodiscard]] bool may_draft() const noexcept { return !refused_; }
+
+  bool take_drafted(int32_t tid, const kps::keel::TokenizerTable& tok) {
+    if (!active_) return true;
+    refused_ = refuses(tid);
+    if (!refused_) follow(tid, tok);
+    return !refused_;
+  }
+
+ private:
+  [[nodiscard]] const kps::serve::ToolNameTrie& header_trie() const noexcept {
+    return after_eom_ ? after_eom_trie_ : init_trie_;
+  }
+  [[nodiscard]] bool has_name_trie() const noexcept {
+    return current_tag_ >= 0 && static_cast<size_t>(current_tag_) < atem_tries_.size();
+  }
+  [[nodiscard]] bool ends_turn(int32_t id) const noexcept { return id == special_.eot_id || id == special_.eos_id; }
+  [[nodiscard]] bool turn_may_end() const noexcept {
+    return after_eom_ && (mode_ == ToolChoiceMode::None || mode_ == ToolChoiceMode::Auto || had_tool_call_);
+  }
+
+  // Whether the rule forbids this word here: a header and a tool's name follow their tries, and a body may not have
+  // some endings yet.
+  [[nodiscard]] bool refuses(int32_t id) const noexcept {
+    if (id < 0) return false;
+    if (state_ == State::InHeader) {
+      return !(turn_may_end() && ends_turn(id)) && header_trie().step(trie_node_, id) < 0;
+    }
+    if (state_ == State::InAtemName) {
+      return has_name_trie() && atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, id) < 0;
+    }
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn(id);
+    if (current_tag_ < 0) return false;
+    if (body_tokens_ == 0) return ends_turn(id) || id == special_.eom_id;
+    return !parallel_tool_calls_ && id == special_.eom_id;
+  }
+
+  void follow(int32_t tid, const kps::keel::TokenizerTable& tok) {
+    if (state_ == State::InHeader) {
+      if (turn_may_end() && ends_turn(tid)) return;
+      const auto& trie = header_trie();
       const int32_t next = trie.step(trie_node_, tid);
       if (next >= 0 && trie.is_terminal(next)) {
         current_tag_ = trie.tag(next);
         state_ = State::InBody;
         trie_node_ = 0;
         body_tokens_ = 0;
+        value_ = Value::Unknown;
         body_tail_.clear();
         in_atem_invoke_tag_ = false;
       } else if (next >= 0) {
         trie_node_ = next;
       }
-      return tid;
+      return;
     }
-
     if (state_ == State::InAtemName) {
-      const bool has_trie = current_tag_ >= 0 && static_cast<size_t>(current_tag_) < atem_tries_.size();
-      if (has_trie) {
-        (void)atem_tries_[static_cast<size_t>(current_tag_)].mask_logits(trie_node_, logits);
-      }
-      const int32_t tid = sample_logits_span(logits, cfg, rng);
-      if (!has_trie) {
-        state_ = State::InBody;
-        trie_node_ = 0;
-        return tid;
-      }
-      const int32_t next = atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, tid);
+      const int32_t next = has_name_trie() ? atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, tid) : -1;
       if (next < 0 || atem_tries_[static_cast<size_t>(current_tag_)].is_terminal(next)) {
         state_ = State::InBody;
         trie_node_ = 0;
@@ -1331,29 +1458,17 @@ class MuseToolConstraint {
       } else {
         trie_node_ = next;
       }
-      return tid;
+      return;
     }
-
-    // State::InBody
-    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) {
-      mask_id(special_.eot_id);
-      mask_id(special_.eos_id);
-    } else if (current_tag_ >= 0 && body_tokens_ == 0) {
-      mask_id(special_.eom_id);
-      mask_id(special_.eot_id);
-      mask_id(special_.eos_id);
-    } else if (current_tag_ >= 0 && body_tokens_ > 0 && !parallel_tool_calls_) {
-      mask_id(special_.eom_id);
-    }
-    const int32_t tid = sample_logits_span(logits, cfg, rng);
     if (tid == special_.eom_id) {
       state_ = State::InHeader;
       after_eom_ = true;
       trie_node_ = 0;
       body_tokens_ = 0;
+      value_ = Value::Unknown;
       body_tail_.clear();
       in_atem_invoke_tag_ = false;
-    } else if (current_tag_ >= 0 && tid != special_.eot_id && tid != special_.eos_id) {
+    } else if (current_tag_ >= 0 && !ends_turn(tid)) {
       ++body_tokens_;
       had_tool_call_ = true;
       if (static_cast<size_t>(current_tag_) < atem_tries_.size() &&
@@ -1365,10 +1480,8 @@ class MuseToolConstraint {
         }
       }
     }
-    return tid;
   }
 
- private:
   static constexpr int32_t kTagSelf = -10;
   static constexpr int32_t kTagUser = -11;
   static constexpr int32_t kTagCommentary = -12;
@@ -1386,14 +1499,50 @@ class MuseToolConstraint {
     trie_node_ = 0;
     current_tag_ = kTagUser;
     body_tokens_ = 0;
+    value_ = Value::Unknown;
     body_tail_.clear();
     in_atem_invoke_tag_ = false;
+    refused_ = false;
     init_trie_.clear();
     after_eom_trie_.clear();
     atem_tries_.clear();
   }
 
+  // What a call hands over is text: a tag spelled in it is not a call. True while the body stands in such a value, or
+  // when the body is one, as the parser reads it: JSON, or our hands' own form. Any other body may hold a call yet.
+  bool in_value() {
+    if (value_ == Value::Unknown) {
+      constexpr std::string_view kHands = "*** ";
+      const size_t at = body_tail_.find_first_not_of(" \t\r\n");
+      if (at == std::string::npos) return true;
+      const auto head = std::string_view(body_tail_).substr(at, kHands.size());
+      if (head.size() < kHands.size() && kHands.starts_with(head)) return true;
+      value_ = head[0] == '{' || head == kHands ? Value::Whole : Value::Outside;
+    }
+    if (value_ == Value::Inside) {
+      static constexpr std::string_view kClose = "parameter>";
+      size_t end = body_tail_.find("</atem:parameter>");
+      if (end == std::string::npos) end = body_tail_.find("</parameter>");
+      if (end != std::string::npos) {
+        body_tail_.erase(0, body_tail_.find(kClose, end) + kClose.size());
+        value_ = Value::Outside;
+      }
+    }
+    if (value_ == Value::Outside && !in_atem_invoke_tag_) {
+      size_t open = body_tail_.find("<atem:parameter");
+      if (open == std::string::npos) open = body_tail_.find("<parameter");
+      if (open != std::string::npos && open < find_invoke_open(body_tail_, 0)) {
+        body_tail_.erase(0, open);
+        value_ = Value::Inside;
+      }
+    }
+    if (value_ != Value::Whole && value_ != Value::Inside) return false;
+    if (body_tail_.size() > 32) body_tail_.erase(0, body_tail_.size() - 32);
+    return true;
+  }
+
   bool scan_atem_name_trigger() {
+    if (in_value()) return false;
     if (!in_atem_invoke_tag_) {
       const size_t inv = find_invoke_open(body_tail_, 0);
       if (inv == std::string::npos) {
@@ -1406,11 +1555,11 @@ class MuseToolConstraint {
     }
     const size_t name_pos = body_tail_.find("name");
     const size_t gt_pos = body_tail_.find('>');
-    const bool word_boundary =
-        (name_pos == 0) ||
-        (!std::isalnum(static_cast<unsigned char>(body_tail_[name_pos - 1])) &&
-         body_tail_[name_pos - 1] != '_');
-    if (name_pos != std::string::npos && word_boundary &&
+    const bool stands_alone =
+        name_pos != std::string::npos &&
+        (name_pos == 0 || (!std::isalnum(static_cast<unsigned char>(body_tail_[name_pos - 1])) &&
+                           body_tail_[name_pos - 1] != '_'));
+    if (stands_alone &&
         (gt_pos == std::string::npos || name_pos < gt_pos) &&
         name_pos + 4 == body_tail_.size()) {
       body_tail_.clear();
@@ -1437,7 +1586,10 @@ class MuseToolConstraint {
   int32_t current_tag_{kTagUser};
   int32_t body_tokens_{0};
   std::string body_tail_;
+  enum class Value : uint8_t { Unknown, Outside, Inside, Whole };
+  Value value_{Value::Unknown};
   bool in_atem_invoke_tag_{false};
+  bool refused_{false};  // a drafted word was refused, so the next is sampled behind the mask
   kps::serve::ToolNameTrie init_trie_;
   kps::serve::ToolNameTrie after_eom_trie_;
   std::vector<kps::serve::ToolNameTrie> atem_tries_;
@@ -2880,6 +3032,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
                                             ? fobj["parameters"] : "{}";
         if (std::find(tool_names.begin(), tool_names.end(), name) == tool_names.end()) {
           tool_names.push_back(name);
+          req.tool_schemas.emplace(name, params);
         }
         ts << "- " << name;
         if (!desc.empty()) ts << ": " << desc;
@@ -3069,6 +3222,7 @@ struct MuseJob {
     if (ink_prompt_reuse) {
       prompt_index.reset(ptoks);
     }
+    parser.offer(req.tool_schemas);
     if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
       parser.start_with_recipient(req.forced_tool_name);
     }
@@ -3104,12 +3258,17 @@ bool tree_sampling_compatible(const SamplingConfig& a, const SamplingConfig& b) 
          a.min_p == b.min_p && a.top_k == b.top_k;
 }
 
-bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
+// Whether the GPU tree can write for this request.
+bool tree_job_fits(const MuseJob& job, bool exact_head) noexcept {
   const auto& s = job.req.sampling;
-  return !job.constraint.active() && job.req.stop_seqs.empty() &&
-         job.req.offered_tool_names.empty() && !exact_head &&
+  return job.req.stop_seqs.empty() && !exact_head &&
          (s.temperature <= 1e-6 || (s.top_k >= 0 && s.top_k <= 256)) &&
          job.req.max_tokens > job.n_gen;
+}
+
+// Whether it can write the next word: not one its tool rule has just taken back.
+bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
+  return tree_job_fits(job, exact_head) && job.constraint.may_draft();
 }
 
 // Never move a greedy caller from ordinary decode to a different verifier
@@ -3612,6 +3771,7 @@ class MuseScheduler {
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
         << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
+        << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
         << ",\"mlp_sparse_keep\":" << engine_.mlp_sparse_keep()
         << ",\"mlp_sparse_active\":" << (engine_.has_mlp_sparse() ? "true" : "false")
@@ -3651,6 +3811,7 @@ class MuseScheduler {
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
+         << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -3777,7 +3938,7 @@ class MuseScheduler {
     }
     std::vector<std::string> events;
     if (job->req.stream) {
-      build_finish_sse_events(*job, job->parser.finish(), finish_reason, job->n_gen, events);
+      build_finish_sse_events(*job, job->parser.finish(finish_reason == "length"), finish_reason, job->n_gen, events);
     }
     {
       std::lock_guard<std::mutex> lk(job->mu);
@@ -3795,7 +3956,7 @@ class MuseScheduler {
       int32_t final_n_gen,
       std::vector<std::string>& events) {
     push_sse_delta(job, tail_delta, events);
-    const std::string fr = job.had_tool_call ? "tool_calls" : finish_reason;
+    const std::string fr = finish_of(job.had_tool_call, finish_reason);
     std::ostringstream oss;
     oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
         << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
@@ -3907,6 +4068,25 @@ class MuseScheduler {
     return false;
   }
 
+  // Hands a request the words its draft wrote, up to its end or to the first its tool rule refuses, and takes the rest
+  // of the `rows` it wrote back off the page. A page then holds every word given but the last. Returns how many it took.
+  int32_t accept_drafted(int32_t sid, std::span<const int32_t> toks, int32_t rows) {
+    const auto job = slots_[static_cast<size_t>(sid)].job;
+    int32_t taken = 0;
+    bool finished = false;
+    for (const int32_t t : toks) {
+      if (!job->constraint.take_drafted(t, tok_)) break;
+      ++taken;
+      finished = accept_generated_token(sid, t);
+      if (finished) break;
+    }
+    if (!engine_.rewind_slot(sid, rows - taken) && !finished) {
+      engine_.reset_slot(sid);
+      fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+    }
+    return taken;
+  }
+
   static void cancel_pending_job(MuseJob& job) {
     job.cancelled.store(true, std::memory_order_release);
     {
@@ -3938,9 +4118,15 @@ class MuseScheduler {
   }
 
   bool job_needs_exact_lm_head(const MuseJob& j) const noexcept {
-    if (!engine_.lm_head_shortlist_active()) return false;
-    if (j.constraint.active()) return true;
-    if (!j.need_sample) return false;
+    return engine_.lm_head_shortlist_active() && (j.constraint.active() || sampling_needs_exact_head(j));
+  }
+
+  // Off by default: a request that offers tools is then written one word at a time, from the first to the last.
+  bool tools_may_draft(const MuseJob& j) const noexcept { return opts_.draft_with_tools || !j.constraint.active(); }
+
+  // A word behind a mask needs every score. One the tree samples needs them only when its sampling reaches that far.
+  bool sampling_needs_exact_head(const MuseJob& j) const noexcept {
+    if (!engine_.lm_head_shortlist_active() || !j.need_sample) return false;
     const int32_t tk = j.req.sampling.top_k;
     return (tk <= 0 || tk > (engine_.lm_head_shortlist_k() / 4));
   }
@@ -4245,7 +4431,9 @@ class MuseScheduler {
         }
 
         // 2. House SoloSpec (GPU 63/64-node Coupled Gumbel-Max tree or legacy LoRA tree/chain).
-        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(job));
+        const bool tree_eligible = tools_may_draft(job) && tree_job_eligible(job, sampling_needs_exact_head(job));
+        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(
+            engine_, job_needs_exact_lm_head(job) && !tree_eligible);
         if (!handled_step && engine_.has_solospec() && solospec_batch_ok) {
           const bool use_ss_gpu_tree =
               opts_.solospec_tree &&
@@ -4254,7 +4442,7 @@ class MuseScheduler {
               opts_.solospec_litetree_path.empty() &&
               !opts_.solospec_adaptive_b4 &&
               !opts_.solospec_entropy_gate &&
-              engine_.has_solospec_gpu_tree() &&
+              engine_.has_solospec_gpu_tree() && !job.constraint.active() &&
               tree_job_eligible(job, job_needs_exact_lm_head(job));
           if (use_ss_gpu_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
@@ -4567,8 +4755,7 @@ class MuseScheduler {
         if (!handled_step && engine_.slot_dflash2_synced(sid)) {
           const bool can_df_tree =
               opts_.dflash_tree_nodes > 0 &&
-              engine_.has_dflash2_gpu_tree() &&
-              tree_job_eligible(job, job_needs_exact_lm_head(job));
+              engine_.has_dflash2_gpu_tree() && tree_eligible;
           if (can_df_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
             const int32_t rem_gen = job.req.max_tokens - job.n_gen;
@@ -4619,9 +4806,7 @@ class MuseScheduler {
                 }
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                for (int32_t t : sr.committed_tokens) {
-                  if (accept_generated_token(sid, t)) break;
-                }
+                accept_drafted(sid, sr.committed_tokens, sr.keep_count);
               }
               handled_step = true;
             }
@@ -4637,14 +4822,13 @@ class MuseScheduler {
             } else {
               total_draft_proposed_.fetch_add(static_cast<uint64_t>(sr.n_drafted), std::memory_order_relaxed);
               total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-              for (int32_t t : sr.committed_tokens) {
-                if (accept_generated_token(sid, t)) break;
-              }
+              accept_drafted(sid, sr.committed_tokens, static_cast<int32_t>(sr.committed_tokens.size()));
             }
             handled_step = true;
           }
         }
         if (!handled_step) {
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead plain_guard(engine_, job_needs_exact_lm_head(job));
           const int32_t one[1] = {job.cur_tok};
           int32_t next_tok = 0;
           all_logits.clear();
@@ -4713,14 +4897,11 @@ class MuseScheduler {
           for (size_t b = 0; layout.per_stream_nodes >= 8 && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
-            if ((try_ss_tree_batch || engine_.slot_dflash2_synced(sid)) &&
-                tree_job_eligible(job, job_needs_exact_lm_head(job)) &&
-                opts_.ctx - engine_.slot_pos(sid) >= need_span) {
-              eligible[b] = &job.req.sampling;
-            }
-            if (try_df_tree_batch && opts_.dflash_resume_sampled) {
-              fallback.observe(job, eligible[b] != nullptr);
-            }
+            const bool fits = (try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
+                              tools_may_draft(job) && tree_job_fits(job, sampling_needs_exact_head(job)) &&
+                              opts_.ctx - engine_.slot_pos(sid) >= need_span;
+            if (fits && job.constraint.may_draft()) eligible[b] = &job.req.sampling;
+            if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
           }
           const auto wave = plan_muse_tree_wave(active_sids,
               std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
@@ -4775,10 +4956,7 @@ class MuseScheduler {
                 const auto& sr = tree_outs[b];
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                for (int32_t t : sr.committed_tokens) {
-                  ++total_toks_acc;
-                  if (accept_generated_token(sid, t)) break;
-                }
+                total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count);
                 (void)cancel_slot_job_if_requested(sid);
               }
               if (wave.n_plain == 0) {
@@ -5335,7 +5513,8 @@ class MuseScheduler {
             }
           }
         } else {
-          sched_.build_finish_sse_events(job, job.parser.finish(), it.finish_reason, it.final_n_gen, events);
+          sched_.build_finish_sse_events(job, job.parser.finish(it.finish_reason == "length"), it.finish_reason,
+                                         it.final_n_gen, events);
           std::lock_guard<std::mutex> lk(job.mu);
           if (!job.failed && !job.finished) {
             for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
@@ -6095,10 +6274,7 @@ bool test_muse_tree_wave() {
   if (unseeded_a.sampling_seed == unseeded_b.sampling_seed ||
       unseeded_a.rng() != std::mt19937_64{unseeded_a.sampling_seed}()) return false;
   if (tree_job_eligible(first, true)) return false;
-  first.req.stop_seqs = {"stop"};
-  if (tree_job_eligible(first, false)) return false;
-  first.req.stop_seqs.clear();
-  first.req.offered_tool_names = {"read_file"};
+  first.req.stop_seqs = {"stop"};  // from here on, the caller that cannot draft
   if (tree_job_eligible(first, false)) return false;
   {
     ParsedChatRequest sampled = seeded;
@@ -6120,7 +6296,7 @@ bool test_muse_tree_wave() {
     if (reverse.can_resume()) return false;
   }
 
-  // A tool caller may be anywhere in a non-contiguous, rotated wave.
+  // A caller that cannot draft may be anywhere in a non-contiguous, rotated wave.
   const std::array<int32_t, 8> ids{19, 0, 12, 4, 6, 8, 7, 2};
   std::array<const SamplingConfig*, 8> choices{};
   for (size_t n = 2; n <= ids.size(); ++n) {
@@ -7977,12 +8153,12 @@ int main(int argc, char** argv) {
           (job->req.tool_choice == ToolChoiceMode::Named)
               ? std::string_view(job->req.forced_tool_name)
               : std::string_view{};
-      auto parsed = parse_muse_channels(raw, initial_recipient);
+      auto parsed = parse_muse_channels(raw, initial_recipient, job->req.tool_schemas, job->finish_reason == "length");
       std::string finish_reason = job->finish_reason;
       if (!job->req.stop_seqs.empty()) {
         if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
       }
-      if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
+      finish_reason = finish_of(!parsed.tool_calls.empty(), finish_reason);
 
       res.http_status = 200;
       res.body = format_muse_chat_completion_json(
