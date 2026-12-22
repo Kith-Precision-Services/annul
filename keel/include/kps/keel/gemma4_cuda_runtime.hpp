@@ -8,11 +8,13 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "kps/keel/catalyst_cuda_runtime.hpp"
 #include "kps/keel/gemma4_vision.hpp"
@@ -355,6 +357,7 @@ class Gemma4CudaRuntime {
 
     std::lock_guard<std::mutex> lk(mm_mu_);
     std::string err;
+    if (find_mm_weight(w_data, need_w) == mm_weight_cache_.end()) make_mm_room(need_w);
     const Buffer* w_buf = get_or_upload_mm_weight(w_data, need_w, err);
     if (!w_buf) return false;
 
@@ -476,21 +479,38 @@ class Gemma4CudaRuntime {
       return false;
     }
 
+    // Room for every weight this encode is missing is made before the first pointer below is taken.
+    const auto proj_descs = [](const kps::keel::gemma4::mm_ops::MmVisionLayerDesc& L) {
+      return std::array<const kps::keel::gemma4::mm_ops::MmVisionProjDesc*, 7>{
+          &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down};
+    };
+    const std::array<uint32_t, 7> dims_o{h, h, h, h, ffn, ffn, h};
+    const std::array<uint32_t, 7> dims_i{h, h, h, h, h, h, ffn};
+    const auto weight_bytes = [&](const kps::keel::gemma4::mm_ops::MmVisionProjDesc& pd, size_t j) {
+      return static_cast<size_t>(dims_o[j]) * dims_i[j] * (pd.is_bf16 ? 2u : 4u);
+    };
+    size_t missing_bytes = 0u;
+    for (uint32_t li = 0u; li < num_layers; ++li) {
+      const auto ps = proj_descs(layers[li]);
+      for (size_t j = 0; j < ps.size(); ++j) {
+        const size_t need = weight_bytes(*ps[j], j);
+        if (ps[j]->w_bytes < need) return false;
+        if (find_mm_weight(ps[j]->w_data, need) == mm_weight_cache_.end()) missing_bytes += need;
+      }
+    }
+    make_mm_room(missing_bytes);
+
     // Pre-cache all layer linear weights & pack all tiny F32 layernorms in 2 single H2D uploads!
     std::vector<const Buffer*> w_ptrs(static_cast<size_t>(num_layers) * 7u, nullptr);
     std::vector<float> host_ln_h(static_cast<size_t>(num_layers) * 4u * h);
     std::vector<float> host_ln_hd(static_cast<size_t>(num_layers) * 2u * hd);
     for (uint32_t li = 0u; li < num_layers; ++li) {
       const auto& L = layers[li];
-      const kps::keel::gemma4::mm_ops::MmVisionProjDesc* ps[7] = {
-          &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down};
-      const uint32_t dims_o[7] = {h, h, h, h, ffn, ffn, h};
-      const uint32_t dims_i[7] = {h, h, h, h, h, h, ffn};
-      for (int j = 0; j < 7; ++j) {
-        const size_t need = static_cast<size_t>(dims_o[j]) * dims_i[j] * (ps[j]->is_bf16 ? 2u : 4u);
-        if (ps[j]->w_bytes < need) return false;
-        w_ptrs[static_cast<size_t>(li) * 7u + j] = get_or_upload_mm_weight(ps[j]->w_data, need, err);
-        if (!w_ptrs[static_cast<size_t>(li) * 7u + j]) return false;
+      const auto ps = proj_descs(L);
+      for (size_t j = 0; j < ps.size(); ++j) {
+        const Buffer* w = get_or_upload_mm_weight(ps[j]->w_data, weight_bytes(*ps[j], j), err);
+        if (!w) return false;
+        w_ptrs[static_cast<size_t>(li) * 7u + j] = w;
       }
       std::memcpy(host_ln_h.data() + (static_cast<size_t>(li) * 4u + 0u) * h, L.in_ln, ln_h_bytes);
       std::memcpy(host_ln_h.data() + (static_cast<size_t>(li) * 4u + 1u) * h, L.post_attn_ln, ln_h_bytes);
@@ -640,22 +660,34 @@ class Gemma4CudaRuntime {
     return alloc_buffer(alloc_sz, false, buf, err);
   }
 
-  const Buffer* get_or_upload_mm_weight(const uint8_t* p, size_t n_bytes, std::string& err) {
-    const uint64_t sig = weight_fingerprint(p, n_bytes);
+  using MmCacheIt = std::unordered_map<const uint8_t*, CachedMmWeight>::iterator;
+
+  // The entry that already holds these bytes, or end().
+  [[nodiscard]] MmCacheIt find_mm_weight(const uint8_t* p, size_t n_bytes) {
     auto it = mm_weight_cache_.find(p);
-    if (it != mm_weight_cache_.end() && it->second.n_bytes == n_bytes && it->second.sig == sig) {
-      return &it->second.buf;
+    if (it != mm_weight_cache_.end() && it->second.n_bytes == n_bytes &&
+        it->second.sig == weight_fingerprint(p, n_bytes)) {
+      return it;
     }
+    return mm_weight_cache_.end();
+  }
+
+  // Empties the cache when `new_bytes` more would pass the cap. Called once per encode, before any cached pointer is
+  // taken, so a weight an encode already holds is never freed under it.
+  void make_mm_room(size_t new_bytes) noexcept {
     constexpr size_t kMaxMmCacheBytes = 1024ull * 1024ull * 1024ull;  // 1 GiB cap
-    if (mm_weight_cache_bytes_ + n_bytes > kMaxMmCacheBytes) {
-      for (auto& kv : mm_weight_cache_) free_buffer(kv.second.buf);
-      mm_weight_cache_.clear();
-      mm_weight_cache_bytes_ = 0u;
-    }
-    if (it != mm_weight_cache_.end()) {
-      mm_weight_cache_bytes_ -= std::min(mm_weight_cache_bytes_, it->second.n_bytes);
-      free_buffer(it->second.buf);
-      mm_weight_cache_.erase(it);
+    if (new_bytes == 0u || mm_weight_cache_bytes_ + new_bytes <= kMaxMmCacheBytes) return;
+    for (auto& kv : mm_weight_cache_) free_buffer(kv.second.buf);
+    mm_weight_cache_.clear();
+    mm_weight_cache_bytes_ = 0u;
+  }
+
+  const Buffer* get_or_upload_mm_weight(const uint8_t* p, size_t n_bytes, std::string& err) {
+    if (auto hit = find_mm_weight(p, n_bytes); hit != mm_weight_cache_.end()) return &hit->second.buf;
+    if (auto stale = mm_weight_cache_.find(p); stale != mm_weight_cache_.end()) {
+      mm_weight_cache_bytes_ -= std::min(mm_weight_cache_bytes_, stale->second.n_bytes);
+      free_buffer(stale->second.buf);
+      mm_weight_cache_.erase(stale);
     }
     CachedMmWeight entry{};
     if (!alloc_buffer(n_bytes, false, entry.buf, err)) return nullptr;
@@ -664,7 +696,7 @@ class Gemma4CudaRuntime {
       return nullptr;
     }
     entry.n_bytes = n_bytes;
-    entry.sig = sig;
+    entry.sig = weight_fingerprint(p, n_bytes);
     mm_weight_cache_bytes_ += n_bytes;
     auto [ins, _] = mm_weight_cache_.emplace(p, entry);
     return &ins->second.buf;
