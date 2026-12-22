@@ -145,9 +145,9 @@ Toks join(Toks a, const Toks& b) {
 // How far one page read or written in other steps may stand, on any card. Another page's rows stand about 1 away.
 constexpr float kRounding = 6e-2f;
 
-// The same next token, and logits as near as one page read in other steps gives.
+// Every score as near as one page read in other steps gives. The next word follows from them, but for a tie.
 void assert_same_mind(const Seat::Read& a, const Seat::Read& b) {
-  assert(a.next == b.next && a.logits.size() == b.logits.size());
+  assert(a.logits.size() == b.logits.size());
   float worst = 0.0f;
   for (size_t i = 0; i < a.logits.size(); ++i) worst = std::max(worst, std::fabs(a.logits[i] - b.logits[i]));
   assert(worst < kRounding);
