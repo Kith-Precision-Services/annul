@@ -179,8 +179,8 @@ class Reader {
       if (!tag || !closes(*tag)) continue;
       std::string_view text = s_.substr(open.end, p - open.end);
       // A value set on its own lines: one newline beside each tag is the form's, every other byte is hers.
-      if (text.starts_with('\n')) text.remove_prefix(1);
-      if (text.ends_with('\n')) text.remove_suffix(1);
+      text.remove_prefix(text.starts_with("\r\n") ? 2 : text.starts_with('\n'));
+      text.remove_suffix(text.ends_with("\r\n") ? 2 : text.ends_with('\n'));
       at_ = tag->end;
       if (!is_field(name)) return name == "arguments" && call_.fields.empty() && call_.object.empty() && take_object(text);
       for (const auto& [said, unused] : call_.fields) {

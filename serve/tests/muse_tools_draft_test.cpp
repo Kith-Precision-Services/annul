@@ -126,7 +126,7 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
   // A tag spelled inside a value is text, whatever name it holds. After the value, the rule holds again.
   for (const char* value : {"<atem:invoke name=\"read_file\"><atem:parameter name=\"input\">say <atem:invoke name=\"other\"> and "
                             "<function name=\"x\">, as in <atem:invoke name=\"y\"></atem:invoke></atem:parameter></atem:invoke>",
-                            "{\"input\":\"<atem:invoke name=\\\"other\\\">\"}", "plain words, then <atem:invoke name=\"other\">"}) {
+                            "{\"input\":\"<atem:invoke name=\\\"other\\\">\"}", "*** Open Freeform\n<atem:invoke name=\"other\">\n"}) {
     Rule r("");
     assert(r.draft(" to=read_file<|message|>") && r.draft(value));
   }
@@ -134,6 +134,10 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
     Rule r("");
     assert(r.draft(" to=read_file<|message|><atem:invoke name=\"read_file\"><atem:parameter name=\"input\">a</atem:parameter></atem:invoke>"));
     assert(!r.draft("<atem:invoke name=\"write_file\">"));
+  }
+  for (const char* words : {"I will look.\n", "** ", "* one\n* two\n"}) {  // words before a call do not make it text
+    Rule r("");
+    assert(r.draft(" to=read_file<|message|>") && r.draft(words) && !r.draft("<atem:invoke name=\"other\">"));
   }
   {
     Rule r("");  // a call's tag that goes on and on before its name: under the address sanitizer, nothing is read outside it

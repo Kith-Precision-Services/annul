@@ -316,6 +316,8 @@ void test_the_calls_we_lost() {
   meant("grep", "<atem=\"grep\">\n<atem=\"pattern\">\nbuildQuery\n</atem=\"pattern\">\n</atem:invoke>", R"({"pattern":"buildQuery"})");
   meant("write_file", "<path>\nlib/noop.ts\n</path>\n<content>\n\n  export function noop() {}\t\r\n\n\n</content>",
         R"({"path":"lib/noop.ts","content":"\n  export function noop() {}\t\r\n\n"})");
+  meant("write_file", "<path>\r\nlib/noop.ts\r\n</path>\r\n<content>\r\none\r\ntwo\r\n\r\n</content>",
+        R"({"path":"lib/noop.ts","content":"one\r\ntwo\r\n"})");  // the one newline may be a carriage return and a line feed
   // Kept as she wrote them: a frame no form has, words beside the call, two calls in one.
   for (const auto& [name, message] : std::vector<std::pair<std::string, std::string>>{
            {"grep", "<grep, {\n\"pattern\": \"emitEvent\",\n\"path\": \"src/bus/\"\n}>"},

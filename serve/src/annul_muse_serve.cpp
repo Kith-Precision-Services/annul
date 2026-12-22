@@ -1504,12 +1504,15 @@ class MuseToolConstraint {
   }
 
   // What a call hands over is text: a tag spelled in it is not a call. True while the body stands in such a value, or
-  // when the body is one: JSON, or words with no tag at their head.
+  // when the body is one, as the parser reads it: JSON, or our hands' own form. Any other body may hold a call yet.
   bool in_value() {
     if (value_ == Value::Unknown) {
-      const size_t head = body_tail_.find_first_not_of(" \t\r\n");
-      if (head == std::string::npos) return true;
-      value_ = body_tail_[head] == '<' ? Value::Outside : Value::Whole;
+      constexpr std::string_view kHands = "*** ";
+      const size_t at = body_tail_.find_first_not_of(" \t\r\n");
+      if (at == std::string::npos) return true;
+      const auto head = std::string_view(body_tail_).substr(at, kHands.size());
+      if (head.size() < kHands.size() && kHands.starts_with(head)) return true;
+      value_ = head[0] == '{' || head == kHands ? Value::Whole : Value::Outside;
     }
     if (value_ == Value::Inside) {
       static constexpr std::string_view kClose = "parameter>";
