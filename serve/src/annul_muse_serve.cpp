@@ -13,6 +13,7 @@
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/tool_name_trie.hpp"
+#include "kps/serve/tool_value.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,9 +30,11 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <sstream>
@@ -772,6 +775,7 @@ struct MuseParsedOutput {
   struct ToolCall { std::string name; std::string arguments; };
   std::vector<ToolCall> tool_calls;
 };
+using MuseToolSchemas = std::map<std::string, std::string>;  // each offered tool's parameters, by its name
 
 // Extract attribute value for `name="..."` (quoted) or `name=...` (unquoted, delimited by ws/>/") inside [pos, limit).
 std::string parse_xml_name_attr(std::string_view body, size_t pos, size_t limit) {
@@ -803,36 +807,6 @@ std::string parse_xml_name_attr(std::string_view body, size_t pos, size_t limit)
     ++ve;
   }
   return (ve > vs) ? std::string(body.substr(vs, ve - vs)) : std::string{};
-}
-
-// Parse <atem:parameter name=...>...</atem:parameter> entries inside [from, block_end).
-std::string parse_atem_params_json(std::string_view body, size_t from, size_t block_end) {
-  std::ostringstream args;
-  args << "{";
-  bool first_p = true;
-  size_t pp = body.find("<atem:parameter", from);
-  while (pp != std::string_view::npos && pp < block_end) {
-    const size_t p_gt = body.find('>', pp);
-    if (p_gt == std::string_view::npos || p_gt >= block_end) break;
-    const std::string pname = parse_xml_name_attr(body, pp, p_gt);
-    const size_t p_close = body.find("</atem:parameter>", p_gt);
-    if (p_close == std::string_view::npos || p_close > block_end) break;
-    const std::string pval(body.substr(p_gt + 1, p_close - (p_gt + 1)));
-    if (!pname.empty()) {
-      if (!first_p) args << ",";
-      first_p = false;
-      args << "\"" << json_escape(pname) << "\":";
-      // Preserve JSON primitives/objects/arrays verbatim; quote plain strings.
-      const bool is_json_lit =
-          !pval.empty() &&
-          (pval.front() == '{' || pval.front() == '[' || pval == "true" || pval == "false" || pval == "null");
-      if (is_json_lit) args << pval;
-      else args << "\"" << json_escape(pval) << "\"";
-    }
-    pp = body.find("<atem:parameter", p_close + 17);
-  }
-  args << "}";
-  return args.str();
 }
 
 size_t find_invoke_open(std::string_view body, size_t from) {
@@ -870,50 +844,123 @@ size_t find_invoke_close(std::string_view body, size_t from, size_t* out_len) {
   return c2;
 }
 
-// Convert Muse Glimmer's native <atem:function_calls> XML (including <function name=...> or bare
-// <atem:parameter ...> blocks) or raw JSON/freeform text into valid OpenAI JSON ToolCall entries.
+// The arguments of one <atem:invoke> (or <function>) block, read value by value from `pos`, so that nothing written
+// inside a value is taken for the form around it. The tool's own schema says what each value is. `pos` ends past the block.
+// `unread`: the block holds words this form has no place for, a tag spelled another way or a body with no values at all.
+std::string read_atem_arguments(std::string_view body, size_t& pos, std::string_view schema, bool cut, bool& unread) {
+  constexpr std::string_view kOpen = "<atem:parameter", kClose = "</atem:parameter>";
+  std::vector<std::pair<std::string, std::string>> values;
+  std::string beside;  // what stands between the values
+  bool whole = !cut;
+  while (true) {
+    size_t close_len = 0;
+    const size_t close = find_invoke_close(body, pos, &close_len);
+    const size_t next = find_invoke_open(body, pos);
+    const size_t param = body.find(kOpen, pos);
+    if (param == std::string_view::npos || std::min(close, next) < param) {  // its close, or the next call begins
+      whole = whole || std::min(close, next) != std::string_view::npos;
+      beside += body.substr(pos, std::min({close, next, body.find("</atem:function_calls>", pos), body.size()}) - pos);
+      pos = close < next ? close + close_len : std::min(next, body.size());
+      break;
+    }
+    const size_t tag_end = body.find('>', param);
+    if (tag_end == std::string_view::npos) {  // a tag left unfinished
+      beside += body.substr(pos);
+      pos = body.size();
+      break;
+    }
+    const std::string name = parse_xml_name_attr(body, param, tag_end);
+    beside += body.substr(pos, param - pos);
+    const size_t from = tag_end + 1;
+    size_t to = body.find(kClose, from);
+    const bool closed = to != std::string_view::npos;
+    const bool cut_here = !closed && cut;
+    pos = closed ? to + kClose.size() : body.size();
+    if (!closed) {
+      to = body.size();
+      if (!cut) {  // she closed the call around it: the value ends there, and the newline before that is the form's
+        to = std::min({to, find_invoke_close(body, from, &close_len), body.find("</atem:function_calls>", from)});
+        pos = to;
+        if (to < body.size() && to > from && body[to - 1] == '\n') --to;
+      }
+    }
+    if (name.empty()) {
+      beside += '<';
+      continue;
+    }
+    const std::string_view text = body.substr(from, to - from);
+    const auto json = cut_here ? std::nullopt : kps::serve::tool_value_as_json(schema, name, text);
+    std::string value = json ? *json : "\"" + json_escape(text) + (cut_here ? "" : "\"");
+    const auto said = std::find_if(values.begin(), values.end(), [&](const auto& v) { return v.first == name; });
+    if (said != values.end()) said->second = std::move(value);  // said twice, the last stands, and a key is written once
+    else values.emplace_back(name, std::move(value));
+  }
+  unread = beside.find('<') != std::string::npos ||
+           (values.empty() && beside.find_first_not_of(" \n\r\t") != std::string::npos);
+  std::string args = "{";
+  for (const auto& [name, value] : values) {
+    if (args.size() > 1) args += ',';
+    args += "\"" + json_escape(name) + "\":" + value;
+  }
+  return whole ? args + "}" : args;
+}
+
+// One message to a tool, as OpenAI tool calls: Muse's own <atem:function_calls> block (its <function name=...> and bare
+// <atem:parameter> spellings too), a JSON object as she wrote it, or one raw text. A block not read whole goes on as the
+// text it is, for the reader to see, never as arguments with something missing. `cut`: the token limit fell inside the
+// message. Its arguments are then left open where she stopped, so no reader takes them for a whole call.
 void append_muse_tool_calls(
     const std::string& recipient,
     const std::string& body,
+    const MuseToolSchemas& tools,
+    bool cut,
     std::vector<MuseParsedOutput::ToolCall>& dst) {
-  const size_t inv_first = find_invoke_open(body, 0);
-  if (inv_first == std::string::npos) {
-    if (body.find("<atem:parameter") != std::string::npos) {
-      dst.push_back({recipient, parse_atem_params_json(body, 0, body.size())});
-      return;
-    }
-    size_t first_non_ws = 0;
-    while (first_non_ws < body.size() &&
-           (body[first_non_ws] == ' ' || body[first_non_ws] == '\n' ||
-            body[first_non_ws] == '\r' || body[first_non_ws] == '\t')) {
-      ++first_non_ws;
-    }
-    if (first_non_ws < body.size() && body[first_non_ws] == '{') {
-      dst.push_back({recipient, body.substr(first_non_ws)});
-    } else {
-      // Always emit valid JSON arguments (matches Nano for x-kith-freeform / bare-text tool calls).
-      dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + "\"}"});
-    }
+  const auto schema_of = [&](const std::string& name) -> std::string_view {
+    const auto it = tools.find(name);
+    return it == tools.end() ? std::string_view{} : std::string_view(it->second);
+  };
+  const size_t start = std::min(body.find_first_not_of(" \n\r\t"), body.size());
+  if (body.compare(start, 1, "{") == 0) {
+    dst.push_back({recipient, body.substr(start)});
     return;
   }
-  size_t pos = inv_first;
-  while (pos != std::string::npos) {
-    const size_t tag_end = body.find('>', pos);
-    if (tag_end == std::string::npos) break;
-    std::string fn_name = parse_xml_name_attr(body, pos, tag_end);
-    if (fn_name.empty()) fn_name = recipient;
-    size_t close_len = 0;
-    const size_t inv_close = find_invoke_close(body, tag_end, &close_len);
-    const size_t block_end = (inv_close == std::string::npos) ? body.size() : inv_close;
-    dst.push_back({fn_name, parse_atem_params_json(body, tag_end, block_end)});
-    if (inv_close == std::string::npos) break;
-    pos = find_invoke_open(body, inv_close + close_len);
+  // A raw text opens with its own `*** ` line, and a tag inside it is a line of some file.
+  if (body.compare(start, 4, "*** ") != 0) {
+    const size_t before = dst.size();
+    bool unread = false;
+    size_t pos = find_invoke_open(body, start);
+    if (pos == std::string::npos && (pos = body.find("<atem:parameter")) != std::string::npos) {
+      std::string args = read_atem_arguments(body, pos, schema_of(recipient), cut, unread);
+      dst.push_back({recipient, std::move(args)});
+      pos = std::string::npos;
+    }
+    while (pos != std::string::npos && !unread) {
+      const size_t tag_end = body.find('>', pos);
+      if (tag_end == std::string::npos) break;
+      std::string name = parse_xml_name_attr(body, pos, tag_end);
+      if (name.empty()) name = recipient;
+      pos = tag_end + 1;
+      std::string args = read_atem_arguments(body, pos, schema_of(name), cut, unread);
+      dst.push_back({std::move(name), std::move(args)});
+      pos = find_invoke_open(body, pos);
+    }
+    if (dst.size() > before && !unread) return;
+    dst.resize(before);
   }
+  dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + (cut ? "" : "\"}")});
 }
 
+// A header still being written, whatever the length of the tool's name: never words for the reader.
+bool muse_header_open(std::string_view s) {
+  return std::string_view("to=").starts_with(s.substr(0, 3)) && s.find_first_of(" \n\r\t") == std::string_view::npos;
+}
+
+// `cut`: the token limit ended the answer, so a message still open at its end was cut there.
 MuseParsedOutput parse_muse_channels(
     const std::string& raw,
-    std::string_view initial_recipient = {}) {
+    std::string_view initial_recipient = {},
+    const MuseToolSchemas& tools = {},
+    bool cut = false) {
   MuseParsedOutput out{};
   size_t pos = 0;
   bool use_initial = !initial_recipient.empty();
@@ -928,17 +975,13 @@ MuseParsedOutput parse_muse_channels(
       if (raw.compare(pos, 9, "assistant") == 0) pos += 9;
       while (pos < raw.size() && raw[pos] == ' ') ++pos;
 
-      if (raw.compare(pos, 3, "to=") == 0) {
-        pos += 3;
-        const size_t msg_tag = raw.find("<|message|>", pos);
-        if (msg_tag == std::string::npos) {
-          out.content += raw.substr(pos);
-          break;
-        }
-        recipient = raw.substr(pos, msg_tag - pos);
+      const size_t msg_tag = raw.find("<|message|>", pos);
+      if (msg_tag == std::string::npos) {
+        if (muse_header_open(std::string_view(raw).substr(pos))) break;
+      } else if (raw.compare(pos, 3, "to=") == 0) {
+        recipient = raw.substr(pos + 3, msg_tag - pos - 3);
         pos = msg_tag + 11;
-      } else if (const size_t msg_tag = raw.find("<|message|>", pos);
-                 msg_tag != std::string::npos && msg_tag - pos < 64) {
+      } else if (msg_tag - pos < 64) {
         pos = msg_tag + 11;
       }
     }
@@ -954,8 +997,8 @@ MuseParsedOutput parse_muse_channels(
     } else if (recipient == "user" || recipient == "commentary") {
       if (!out.content.empty() && !body.empty()) out.content += "\n";
       out.content += body;
-    } else {
-      append_muse_tool_calls(recipient, body, out.tool_calls);
+    } else if (end_pos != std::string::npos || !body.empty()) {
+      append_muse_tool_calls(recipient, body, tools, cut && end_pos == std::string::npos, out.tool_calls);
     }
 
     if (end_pos == std::string::npos) break;
@@ -986,6 +1029,9 @@ class MuseStreamChannelParser {
     tool_acc_.clear();
   }
 
+  // The tools the request offers; they outlive the parser.
+  void offer(const MuseToolSchemas& tools) { tools_ = &tools; }
+
   Delta feed(std::string_view chunk) {
     Delta out{};
     buf_.append(chunk.data(), chunk.size());
@@ -993,7 +1039,9 @@ class MuseStreamChannelParser {
     return out;
   }
 
-  Delta finish() {
+  // `cut`: the token limit ended the answer.
+  Delta finish(bool cut = false) {
+    cut_ = cut;
     Delta out{};
     process(out, /*eof=*/true);
     return out;
@@ -1005,6 +1053,9 @@ class MuseStreamChannelParser {
   std::string recipient_ = "user";
   std::string buf_;
   std::string tool_acc_;
+  inline static const MuseToolSchemas kNoTools{};
+  const MuseToolSchemas* tools_ = &kNoTools;
+  bool cut_ = false;
 
   void emit_body(std::string_view text, Delta& out) {
     if (text.empty()) return;
@@ -1017,9 +1068,9 @@ class MuseStreamChannelParser {
     }
   }
 
-  void flush_tool(Delta& out) {
+  void flush_tool(Delta& out, bool cut) {
     if (recipient_ != "self" && recipient_ != "user" && recipient_ != "commentary") {
-      append_muse_tool_calls(recipient_, tool_acc_, out.tool_calls);
+      append_muse_tool_calls(recipient_, tool_acc_, *tools_, cut, out.tool_calls);
       tool_acc_.clear();
     }
   }
@@ -1048,10 +1099,15 @@ class MuseStreamChannelParser {
           continue;
         }
         // Wait for header tag unless clearly plain text or EOF.
+        const bool header_open = muse_header_open(buf_);
         const bool maybe_hdr =
             (buf_.size() < 48) &&
             (buf_[0] == '<' || buf_[0] == 'a' || buf_[0] == 't');
-        if (!eof && maybe_hdr) break;
+        if (!eof && (header_open || maybe_hdr)) break;
+        if (header_open) {
+          buf_.clear();
+          break;
+        }
         recipient_ = "user";
         state_ = State::Body;
         continue;
@@ -1063,7 +1119,7 @@ class MuseStreamChannelParser {
       const size_t end_pos = std::min(end_eom, end_eot);
       if (end_pos != std::string::npos) {
         emit_body(std::string_view(buf_).substr(0, end_pos), out);
-        flush_tool(out);
+        flush_tool(out, /*cut=*/false);
         buf_.erase(0, end_pos + 7);
         state_ = State::Header;
         continue;
@@ -1071,7 +1127,7 @@ class MuseStreamChannelParser {
 
       if (eof) {
         emit_body(buf_, out);
-        flush_tool(out);
+        flush_tool(out, cut_);
         buf_.clear();
         break;
       }
@@ -1104,6 +1160,7 @@ struct ParsedChatRequest {
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
   std::vector<std::string> offered_tool_names;
+  MuseToolSchemas tool_schemas;
   std::vector<std::string> stop_seqs;
 
   bool tool_constraint_active() const noexcept {
@@ -2908,6 +2965,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
                                             ? fobj["parameters"] : "{}";
         if (std::find(tool_names.begin(), tool_names.end(), name) == tool_names.end()) {
           tool_names.push_back(name);
+          req.tool_schemas.emplace(name, params);
         }
         ts << "- " << name;
         if (!desc.empty()) ts << ": " << desc;
@@ -3097,6 +3155,7 @@ struct MuseJob {
     if (ink_prompt_reuse) {
       prompt_index.reset(ptoks);
     }
+    parser.offer(req.tool_schemas);
     if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
       parser.start_with_recipient(req.forced_tool_name);
     }
@@ -3804,7 +3863,7 @@ class MuseScheduler {
     }
     std::vector<std::string> events;
     if (job->req.stream) {
-      build_finish_sse_events(*job, job->parser.finish(), finish_reason, job->n_gen, events);
+      build_finish_sse_events(*job, job->parser.finish(finish_reason == "length"), finish_reason, job->n_gen, events);
     }
     {
       std::lock_guard<std::mutex> lk(job->mu);
@@ -5374,7 +5433,8 @@ class MuseScheduler {
             }
           }
         } else {
-          sched_.build_finish_sse_events(job, job.parser.finish(), it.finish_reason, it.final_n_gen, events);
+          sched_.build_finish_sse_events(job, job.parser.finish(it.finish_reason == "length"), it.finish_reason,
+                                         it.final_n_gen, events);
           std::lock_guard<std::mutex> lk(job.mu);
           if (!job.failed && !job.finished) {
             for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
@@ -8013,7 +8073,7 @@ int main(int argc, char** argv) {
           (job->req.tool_choice == ToolChoiceMode::Named)
               ? std::string_view(job->req.forced_tool_name)
               : std::string_view{};
-      auto parsed = parse_muse_channels(raw, initial_recipient);
+      auto parsed = parse_muse_channels(raw, initial_recipient, job->req.tool_schemas, job->finish_reason == "length");
       std::string finish_reason = job->finish_reason;
       if (!job->req.stop_seqs.empty()) {
         if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
