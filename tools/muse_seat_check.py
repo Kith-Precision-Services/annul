@@ -342,7 +342,8 @@ def compare(now, then):
 
 
 # Where a run shows each summit: its line, its field, and whether more is better.
-SHOWN = {"raft, one caller": ("raft greedy 512", "decode", True), "code, one caller": ("code greedy 512", "decode", True),
+SHOWN = {"raft, one caller": ("raft greedy 512", "decode", True),
+         "code, one caller": ("code greedy 512", "decode", True),
          "code at temperature 1, one caller": ("code seeded 512", "decode", True),
          "eight together": ("8 together, all", "rate", True), "thirty-two together": ("32 together, all", "rate", True),
          "the turn after a long answer in company": ("  the next turn, in company", "decode", True),
