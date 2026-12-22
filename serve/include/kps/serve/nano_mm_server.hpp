@@ -2921,6 +2921,50 @@ class NanoMmServer {
   // Shared single-pass choice_lm letter-logit forward across all 5 organs (choice, noul, score,
   // urgency, route_model). Returns un-scaled softcapped raw logits + seat_tau so caller temperature
   // overrides never double-divide by choice_tau.
+  size_t find_hoisted_prefix_tokens(
+      std::string_view prompt,
+      const kps::keel::gemma4::MultimodalSequence& qseq) const {
+    static constexpr std::string_view kMarker = "\n\nNow decide this input:\n";
+    static constexpr std::string_view kHdr = "Solved examples of this decision";
+    const size_t hpos = prompt.find(kHdr);
+    if (hpos == std::string_view::npos) return 0u;
+    const size_t mpos = prompt.find(kMarker, hpos);
+    if (mpos == std::string_view::npos) return 0u;
+    const size_t end_bytes = mpos + kMarker.size();
+    std::vector<uint32_t> pids;
+    std::string terr;
+    try {
+      if (!archive_.tokenize(prompt.substr(0u, end_bytes), pids,
+                             /*add_bos=*/true, /*parse_special=*/true, terr)) {
+        return 0u;
+      }
+    } catch (const std::exception&) {
+      return 0u;
+    }
+    const size_t max_len = (qseq.token_ids.size() > 1u) ? (qseq.token_ids.size() - 1u) : 0u;
+    const size_t n = std::min(pids.size(), max_len);
+    size_t lcp = 0u;
+    while (lcp < n && pids[lcp] == qseq.token_ids[lcp]) ++lcp;
+    return (lcp >= 16u) ? lcp : 0u;
+  }
+
+  static kps::keel::gemma4::MultimodalSequence slice_prefix_sequence(
+      const kps::keel::gemma4::MultimodalSequence& src,
+      size_t prefix_len) {
+    kps::keel::gemma4::MultimodalSequence out;
+    const auto p = static_cast<ptrdiff_t>(prefix_len);
+    out.token_ids.assign(src.token_ids.begin(), src.token_ids.begin() + p);
+    out.masked_token_ids.assign(src.masked_token_ids.begin(), src.masked_token_ids.begin() + p);
+    out.multimodal_mask.assign(src.multimodal_mask.begin(), src.multimodal_mask.begin() + p);
+    out.position_ids.assign(src.position_ids.begin(), src.position_ids.begin() + p);
+    for (const auto& sp : src.media_spans) {
+      if (sp.span_start + sp.span_len <= prefix_len) {
+        out.media_spans.push_back(sp);
+      }
+    }
+    return out;
+  }
+
   [[nodiscard]] bool eval_choice_lm_raw(
       const kps::keel::gemma4::ScopeAuthContext& scope,
       std::string_view scope_ns,
@@ -2987,16 +3031,71 @@ class NanoMmServer {
     const bool use_choice_lm = engine_.has_choice_lm();
     int32_t q_slot = -1;
     std::optional<SlotLease> q_lease;
-    if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
-                                      loop_passes, !use_choice_lm, use_choice_lm,
-                                      transport_cancelled, q_slot, q_lease,
-                                      fwd, out.cached_tokens, out_status, out_err)) {
-      return false;
+    const size_t hoisted_len =
+        (allow_shared_cache && media.payloads.empty())
+            ? find_hoisted_prefix_tokens(prompt, qseq)
+            : 0u;
+    if (hoisted_len > 0u) {
+      // Cache and park slot at the hoisted few-shot prefix so subsequent items
+      // on the same task reuse the entire worked-example KV cache.
+      const auto prefix_seq = slice_prefix_sequence(qseq, hoisted_len);
+      kps::keel::gemma4::Gemma4ForwardResult prefix_fwd;
+      if (!run_cached_prefill_auto_slot(scope, scope_ns, /*allow_shared_cache=*/true,
+                                        prefix_seq, qitems, loop_passes,
+                                        /*compute_logits=*/false, /*compute_choice=*/false,
+                                        transport_cancelled, q_slot, q_lease, prefix_fwd,
+                                        out.cached_tokens, out_status, out_err)) {
+        return false;
+      }
+      kps::keel::gemma4::Gemma4SlotCheckpoint prefix_cp{};
+      bool have_cp = false;
+      {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        const auto& sb = slot_states_[static_cast<size_t>(q_slot)];
+        if (sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
+            sb.checkpoint.seq_len == static_cast<int32_t>(hoisted_len)) {
+          prefix_cp = sb.checkpoint;
+          have_cp = true;
+        }
+      }
+      if (!have_cp) {
+        prefix_cp = engine_.save_seal_checkpoint(q_slot, scope.scope_id);
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        auto& sb = slot_states_[static_cast<size_t>(q_slot)];
+        sb.checkpoint = prefix_cp;
+        sb.has_checkpoint = true;
+      }
+      const size_t suffix_len = qseq.token_ids.size() - hoisted_len;
+      if (!engine_.prefill_and_eval(q_slot, qseq.token_ids.data() + hoisted_len, suffix_len,
+                                    nullptr, 0u, loop_passes, !use_choice_lm, use_choice_lm,
+                                    fwd, out_err, nullptr, transport_cancelled)) {
+        const bool cancelled =
+            (transport_cancelled && transport_cancelled()) ||
+            (out_err.find("cancelled") != std::string::npos);
+        (void)rollback_slot_safe(q_slot, scope.scope_id);
+        out_status = cancelled ? 499 : 500;
+        return false;
+      }
+      std::string rerr;
+      if (!engine_.rollback_slot(prefix_cp, rerr)) {
+        clear_ephemeral_slot(q_slot);
+      } else {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        slot_states_[static_cast<size_t>(q_slot)].seq_len = engine_.slot_seq_len(q_slot);
+      }
+      q_lease.reset();
+    } else {
+      if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
+                                        loop_passes, !use_choice_lm, use_choice_lm,
+                                        transport_cancelled, q_slot, q_lease,
+                                        fwd, out.cached_tokens, out_status, out_err)) {
+        return false;
+      }
+      if (!allow_shared_cache) {
+        clear_ephemeral_slot(q_slot);
+      }
+      q_lease.reset();
     }
-    if (!allow_shared_cache) {
-      clear_ephemeral_slot(q_slot);
-    }
-    q_lease.reset();
 
     return extract_choice_lm_out(
         options.size(), use_choice_lm, fwd, out, out_status, out_err);
@@ -3066,6 +3165,7 @@ class NanoMmServer {
       return false;
     }
 
+    std::string prompt0;
     std::vector<kps::keel::gemma4::MultimodalSequence> qseqs(shifts.size());
     size_t min_seq_len = std::numeric_limits<size_t>::max();
     for (size_t p = 0; p < shifts.size(); ++p) {
@@ -3073,6 +3173,7 @@ class NanoMmServer {
       const std::string prompt = build_lm_choice_prompt_text(
           prompt_style_, state, ask, rot_opts, static_cast<size_t>(cfg_.max_ctx),
           !media.payloads.empty(), tok_len, sandwich_ask);
+      if (p == 0u) prompt0 = prompt;
       if (!tokenize_sequence_with_items(prompt, media, qitems, qseqs[p], out_status, out_err)) {
         return false;
       }
@@ -3139,56 +3240,87 @@ class NanoMmServer {
     }
 
     // Build shared prefix sequence [0, shared_len) and prefill/reuse ONCE on a leased slot.
-    kps::keel::gemma4::MultimodalSequence prefix_seq;
-    prefix_seq.token_ids.assign(
-        qseqs[0].token_ids.begin(),
-        qseqs[0].token_ids.begin() + static_cast<ptrdiff_t>(shared_len));
-    prefix_seq.masked_token_ids.assign(
-        qseqs[0].masked_token_ids.begin(),
-        qseqs[0].masked_token_ids.begin() + static_cast<ptrdiff_t>(shared_len));
-    prefix_seq.multimodal_mask.assign(
-        qseqs[0].multimodal_mask.begin(),
-        qseqs[0].multimodal_mask.begin() + static_cast<ptrdiff_t>(shared_len));
-    prefix_seq.position_ids.assign(
-        qseqs[0].position_ids.begin(),
-        qseqs[0].position_ids.begin() + static_cast<ptrdiff_t>(shared_len));
-    for (const auto& sp : qseqs[0].media_spans) {
-      if (sp.span_start + sp.span_len <= shared_len) {
-        prefix_seq.media_spans.push_back(sp);
-      }
-    }
+    // When a hoisted few-shot prefix exists inside [0, shared_len), seal and park the slot at
+    // `hoisted_len` so subsequent items on the same task skip recomputing the worked examples.
+    const size_t raw_hoisted_len =
+        (allow_shared_cache && media.payloads.empty())
+            ? find_hoisted_prefix_tokens(prompt0, qseqs[0])
+            : 0u;
+    const size_t hoisted_len = (raw_hoisted_len > 0u && raw_hoisted_len < shared_len) ? raw_hoisted_len : 0u;
 
     kps::keel::gemma4::Gemma4ForwardResult prefix_fwd;
     int32_t slot = -1;
     std::optional<SlotLease> lease;
-    if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, prefix_seq, qitems,
-                                      loop_passes, /*compute_logits=*/false,
-                                      /*compute_choice=*/false, transport_cancelled,
-                                      slot, lease, prefix_fwd, out_prefix_cached_tokens,
-                                      out_status, out_err)) {
-      return false;
-    }
-
-    // Capture the sealed checkpoint at `shared_len` so every rotation restores cleanly.
     kps::keel::gemma4::Gemma4SlotCheckpoint prefix_cp{};
-    bool have_saved_cp = false;
-    if (allow_shared_cache) {
-      std::lock_guard<std::mutex> lk(slot_mu_);
-      const auto& sb = slot_states_[static_cast<size_t>(slot)];
-      if (sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
-          sb.checkpoint.seq_len == static_cast<int32_t>(shared_len)) {
-        prefix_cp = sb.checkpoint;
-        have_saved_cp = true;
+    kps::keel::gemma4::Gemma4SlotCheckpoint restore_cp{};
+    if (hoisted_len > 0u) {
+      const auto examples_seq = slice_prefix_sequence(qseqs[0], hoisted_len);
+      if (!run_cached_prefill_auto_slot(scope, scope_ns, /*allow_shared_cache=*/true,
+                                        examples_seq, qitems, loop_passes,
+                                        /*compute_logits=*/false, /*compute_choice=*/false,
+                                        transport_cancelled, slot, lease, prefix_fwd,
+                                        out_prefix_cached_tokens, out_status, out_err)) {
+        return false;
       }
-    }
-    if (!have_saved_cp) {
-      prefix_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
-      if (allow_shared_cache) {
+      bool have_ex_cp = false;
+      {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        const auto& sb = slot_states_[static_cast<size_t>(slot)];
+        if (sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
+            sb.checkpoint.seq_len == static_cast<int32_t>(hoisted_len)) {
+          restore_cp = sb.checkpoint;
+          have_ex_cp = true;
+        }
+      }
+      if (!have_ex_cp) {
+        restore_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
         std::lock_guard<std::mutex> lk(slot_mu_);
         auto& sb = slot_states_[static_cast<size_t>(slot)];
-        sb.checkpoint = prefix_cp;
+        sb.checkpoint = restore_cp;
         sb.has_checkpoint = true;
       }
+      const size_t state_tail_len = shared_len - hoisted_len;
+      if (!engine_.prefill_and_eval(
+              slot, qseqs[0].token_ids.data() + hoisted_len, state_tail_len,
+              nullptr, 0u, loop_passes, /*compute_logits=*/false, /*compute_choice=*/false,
+              prefix_fwd, out_err, nullptr, transport_cancelled)) {
+        const bool cancelled =
+            (transport_cancelled && transport_cancelled()) ||
+            (out_err.find("cancelled") != std::string::npos);
+        (void)rollback_slot_safe(slot, scope.scope_id);
+        out_status = cancelled ? 499 : 500;
+        return false;
+      }
+      prefix_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
+    } else {
+      const auto prefix_seq = slice_prefix_sequence(qseqs[0], shared_len);
+      if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, prefix_seq, qitems,
+                                        loop_passes, /*compute_logits=*/false,
+                                        /*compute_choice=*/false, transport_cancelled,
+                                        slot, lease, prefix_fwd, out_prefix_cached_tokens,
+                                        out_status, out_err)) {
+        return false;
+      }
+      bool have_saved_cp = false;
+      if (allow_shared_cache) {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        const auto& sb = slot_states_[static_cast<size_t>(slot)];
+        if (sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
+            sb.checkpoint.seq_len == static_cast<int32_t>(shared_len)) {
+          prefix_cp = sb.checkpoint;
+          have_saved_cp = true;
+        }
+      }
+      if (!have_saved_cp) {
+        prefix_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
+        if (allow_shared_cache) {
+          std::lock_guard<std::mutex> lk(slot_mu_);
+          auto& sb = slot_states_[static_cast<size_t>(slot)];
+          sb.checkpoint = prefix_cp;
+          sb.has_checkpoint = true;
+        }
+      }
+      restore_cp = prefix_cp;
     }
 
     const bool use_choice_lm = engine_.has_choice_lm();
@@ -3257,12 +3389,13 @@ class NanoMmServer {
       out_perms.push_back(std::move(one));
     }
 
-    // Restore slot cleanly to the sealed prefix checkpoint so the next question/request hits it.
+    // Restore slot cleanly to the parked checkpoint (hoisted examples prefix when present,
+    // otherwise the shared prompt prefix) so the next request hits it immediately.
     if (!allow_shared_cache) {
       clear_ephemeral_slot(slot);
     } else {
       std::string rerr;
-      if (!engine_.rollback_slot(prefix_cp, rerr)) {
+      if (!engine_.rollback_slot(restore_cp, rerr)) {
         clear_ephemeral_slot(slot);
       } else {
         std::lock_guard<std::mutex> lk(slot_mu_);

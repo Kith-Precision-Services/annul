@@ -2992,6 +2992,51 @@ void test_systemone_and_decisions() {
                R"("criteria":{"beta":{"what":"b","examples":["b ex"]},"alpha":{"what":"a","examples":["a ex"]}}}}})";
     const auto r = server.handle_systemone_request(std::move(req));
     assert(r.http_status == 200);
+
+    // Cross-request KV prefix-cache hit across THREE DIFFERENT states sharing hoisted examples
+    // (both choice_perms=1 and choice_perms=2!). Verify real usage.cached_tokens via /v1/decide.
+    const std::string ask_json =
+        R"("Pick the matching tier.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: small ticket with single user impact and easy workaround\nAnswer: alpha\n\nExample 2.\nInput: major outage affecting all production regions right now\nAnswer: beta")";
+    auto parse_cached = [](const std::string& body) -> uint32_t {
+      kps::keel::gemma4::JsonValue j;
+      std::string err;
+      assert(kps::keel::gemma4::parse_json(body, j, err));
+      const auto* u = j.get("usage");
+      assert(u && u->get("cached_tokens") && u->get("cached_tokens")->as_number());
+      return static_cast<uint32_t>(*u->get("cached_tokens")->as_number());
+    };
+    HttpRequest r1;
+    r1.method = "POST";
+    r1.target = "/v1/decide";
+    r1.body = R"({"state":"Target alpha case number one.","questions":{"q":{"type":"choice","choice_perms":1,"ask":)" +
+              ask_json + R"(,"criteria":{"alpha":"low","beta":"high"}}}})";
+    const auto res1 = server.handle_decide_request(std::move(r1));
+    assert(res1.http_status == 200);
+    const uint32_t c1 = parse_cached(res1.body);
+
+    HttpRequest r2;
+    r2.method = "POST";
+    r2.target = "/v1/decide";
+    r2.body = R"({"state":"Target beta case number two completely different.","questions":{"q":{"type":"choice","choice_perms":1,"ask":)" +
+              ask_json + R"(,"criteria":{"alpha":"low","beta":"high"}}}})";
+    const auto res2 = server.handle_decide_request(std::move(r2));
+    assert(res2.http_status == 200);
+    const uint32_t c2 = parse_cached(res2.body);
+
+    HttpRequest r3;
+    r3.method = "POST";
+    r3.target = "/v1/decide";
+    r3.body = R"({"state":"Third totally distinct case for perms path.","questions":{"q":{"type":"choice","choice_perms":2,"ask":)" +
+              ask_json + R"(,"criteria":{"alpha":"low","beta":"high"}}}})";
+    const auto res3 = server.handle_decide_request(std::move(r3));
+    assert(res3.http_status == 200);
+    const uint32_t c3 = parse_cached(res3.body);
+
+    std::printf("  [kv-hoist] cached_tokens: r1=%u r2(1p)=%u r3(2p)=%u\n", c1, c2, c3);
+    assert(c1 == 0u);
+    assert(c2 >= 16u);
+    assert(c3 >= 16u);
+    assert(c2 == c3);
   }
   std::filesystem::remove_all(tmp_dir);
   std::printf("[PASS] test_systemone_and_decisions\n");
