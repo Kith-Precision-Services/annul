@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -213,7 +214,7 @@ void print_usage(const char* argv0) {
       << "  --no-elastic-kv        Eagerly allocate full --ctx KV upfront\n"
       << "  --device <ordinal>     GPU device ordinal (default: 0)\n"
       << "  --prompt <text>        Run greedy generation on prompt text\n"
-      << "  --reasoning-effort <l> low|medium|high|xhigh (default: low)\n"
+      << "  --reasoning-effort <l> low|medium|high|xhigh, or a whole number from 1 to 512 (default: low)\n"
       << "  --frame <name>         The page she reads: today (default: this serve's first), welcome (her maker's form,\n"
       << "                         under a welcome) or maker (her maker's page, whole). A request may name its own as\n"
       << "                         chat_template_kwargs.frame\n"
@@ -613,14 +614,24 @@ std::string format_muse_tool_call_json(
   return oss.str();
 }
 
-int32_t effort_to_strength(std::string_view effort, bool& ok) {
-  ok = true;
-  if (effort == "low") return 8;
-  if (effort == "medium") return 32;
-  if (effort == "high") return 256;
-  if (effort == "xhigh") return 512;
-  ok = false;
-  return 8;
+// How hard she thinks: her maker's four names, or the number itself. Her maker never set one above 512.
+constexpr std::array<std::pair<const char*, int32_t>, 4> kStrengths{{{"low", 8}, {"medium", 32}, {"high", 256}, {"xhigh", 512}}};
+constexpr int32_t kTopStrength = 512;
+
+std::optional<int32_t> effort_to_strength(std::string_view effort) {
+  for (const auto& [name, strength] : kStrengths) {
+    if (effort == name) return strength;
+  }
+  int32_t strength = 0;
+  const auto [end, err] = std::from_chars(effort.data(), effort.data() + effort.size(), strength);
+  if (err != std::errc{} || end != effort.data() + effort.size() || strength < 1 || strength > kTopStrength) return std::nullopt;
+  return strength;
+}
+
+std::string strengths_json() {
+  std::string out = "{";
+  for (const auto& [name, strength] : kStrengths) out += "\"" + std::string(name) + "\":" + std::to_string(strength) + ",";
+  return out + "\"number\":[1," + std::to_string(kTopStrength) + "]}";
 }
 
 // Makers' card defaults for Muse Glimmer 1.5: temperature=1.0, top_p=0.95, top_k=64.
@@ -3149,13 +3160,17 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
       }
     }
   }
+  const auto effort_said = [](std::string_view v) {  // a name or a number in quotes, or a number bare
+    if (v.starts_with('"')) return kps::serve::native_json_wire::string(v);
+    return v.find_first_not_of("0123456789") == std::string_view::npos ? std::string(v) : std::string();
+  };
   if (auto it = root.find("reasoning_effort"); it != root.end() && it->second != "null") {
-    req.effort = kps::serve::native_json_wire::string(it->second);
+    req.effort = effort_said(it->second);
   }
   if (auto it = root.find("chat_template_kwargs"); it != root.end() && it->second != "null") {
     auto kw = kps::serve::native_json_wire::object(it->second);
     if (auto re = kw.find("reasoning_effort"); re != kw.end() && re->second != "null") {
-      req.effort = kps::serve::native_json_wire::string(re->second);
+      req.effort = effort_said(re->second);
     }
     if (auto f = kw.find("frame"); f != kw.end() && f->second != "null") {
       const auto frame = kps::serve::muse_frame_named(kps::serve::native_json_wire::string(f->second));
@@ -3169,9 +3184,10 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     }
   }
 
-  bool ok_e = false;
-  const int32_t strength = effort_to_strength(req.effort, ok_e);
-  if (!ok_e) throw std::runtime_error("reasoning_effort must be low, medium, high, or xhigh");
+  const auto strength = effort_to_strength(req.effort);
+  if (!strength) {
+    throw std::runtime_error("reasoning_effort must be low, medium, high, xhigh, or a whole number from 1 to " + std::to_string(kTopStrength));
+  }
 
   // Parse and validate optional OpenAI tools & tool_choice.
   if (auto it = root.find("tool_choice"); it != root.end() && it->second != "null") {
@@ -3281,7 +3297,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     frame.messages = mit->second;
     if (tools != root.end() && req.tool_choice != ToolChoiceMode::None) frame.tools = tools->second;
     if (format != root.end()) frame.response_format = format->second;
-    frame.strength = strength;
+    frame.strength = *strength;
     frame.someone_wakes = someone_wakes;
     frame.named_tool = req.tool_choice == ToolChoiceMode::Named ? std::string_view(req.forced_tool_name) : std::string_view{};
     req.page = kps::serve::render_muse_page(frame);
@@ -3346,7 +3362,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   if (req.tool_choice == ToolChoiceMode::None && had_tools_field) {
     sys_parts.push_back("Do not invoke any tools; reply directly to the user.");
   }
-  sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
+  sys_parts.push_back("Reasoning strength: " + std::to_string(*strength) + ".");
 
   req.page.to_day.tmpl("<|begin_of_text|><|start|>system<|message|>");
   for (size_t i = 0; i < sys_parts.size(); ++i) {
@@ -4063,7 +4079,8 @@ class MuseScheduler {
         << ",\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"min_p\":0.0"
         << ",\"reasoning_effort\":\"" << json_escape(opts_.reasoning_effort) << "\"}"
         << ",\"card_defaults\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"reasoning_effort\":\"xhigh\"}"
-        << ",\"reasoning_effort_differs_from_card\":" << (opts_.reasoning_effort != "xhigh" ? "true" : "false")
+        << ",\"reasoning_effort_differs_from_card\":" << (effort_to_strength(opts_.reasoning_effort) != kTopStrength ? "true" : "false")
+        << ",\"reasoning_effort_takes\":" << strengths_json()
         << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
         << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
         << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
@@ -4122,6 +4139,7 @@ class MuseScheduler {
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
          << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
          << ",\"frame\":\"" << kps::serve::muse_frame_name(opts_.frame) << "\""
+         << ",\"reasoning_effort_takes\":" << strengths_json()
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -8087,8 +8105,7 @@ int main(int argc, char** argv) {
       std::cerr << "[annul_muse] tokenizer not ready\n";
       return 1;
     }
-    bool ok_e = false;
-    const int32_t strength = effort_to_strength(opts.reasoning_effort, ok_e);
+    const int32_t strength = effort_to_strength(opts.reasoning_effort).value_or(8);
     const std::string formatted =
         "<|begin_of_text|><|start|>system<|message|>Reasoning strength: " + std::to_string(strength) +
         ".<|eot|><|start|>user<|message|>" + opts.prompt + "<|eot|><|start|>assistant";

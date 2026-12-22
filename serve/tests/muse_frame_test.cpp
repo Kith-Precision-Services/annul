@@ -136,6 +136,41 @@ void test_a_house_stands_on_either() {
   std::printf("[PASS] a house, or one request, stands on any of the three\n");
 }
 
+// How hard she thinks, by her maker's four names or by the number itself.
+void test_her_strength_by_name_or_number() {
+  const std::string hi = R"("messages":[{"role":"user","content":"Hi"}]})";
+  const auto root = [](const std::string& said) { return R"({"reasoning_effort":)" + said + ","; };
+  const auto kwarg = [](const std::string& said) { return R"({"chat_template_kwargs":{"reasoning_effort":)" + said + "},"; };
+  for (const auto frame : {MuseFrame::Today, MuseFrame::Maker, MuseFrame::Welcome}) {
+    const auto low = page_text(asked("{" + hi, frame));
+    const auto at = [&](int n) { return replaced(low, "Reasoning strength: 8.", "Reasoning strength: " + std::to_string(n) + "."); };
+    for (const auto& [name, n] : {std::pair{"low", 8}, {"medium", 32}, {"high", 256}, {"xhigh", 512}}) {
+      expect(name, page_text(asked(root(std::string("\"") + name + "\"") + hi, frame)), at(n));
+    }
+    for (const int n : {1, 8, 32, 111, 222, 256, 333, 512}) {
+      const auto bare = std::to_string(n), quoted = "\"" + bare + "\"";
+      for (const auto& said : {root(bare), root(quoted), kwarg(bare), kwarg(quoted)}) expect(said, page_text(asked(said + hi, frame)), at(n));
+      CliOptions house{};
+      house.frame = frame;
+      house.reasoning_effort = bare;
+      expect("a house at " + bare, page_text(parse_openai_chat_request("{" + hi, house)), at(n));
+      // Asked in the caller's own words, with nothing else beside them, the page is the same page.
+      const std::string words = R"({"messages":[{"role":"system","content":"Reasoning strength: )" + bare + R"(."},{"role":"user","content":"Hi"}]})";
+      if (frame != MuseFrame::Today) expect("in the caller's words, " + bare, page_text(asked(words, frame)), at(n));
+    }
+    expect("null is the house's own", page_text(asked(root("null") + hi, frame)), low);
+  }
+  for (const char* other : {"0", "-1", "513", "99999999999999999999", "111.0", "1e2", "true", "[111]", "{}", "low", R"("")", R"(" 111")", R"("111 ")", R"("+8")", R"("max")", R"("0x8")"}) {
+    for (const auto& said : {root(other), kwarg(other)}) {
+      std::string heard;
+      try { (void)asked(said + hi, MuseFrame::Maker); } catch (const std::exception& e) { heard = e.what(); }
+      expect(said, heard, "reasoning_effort must be low, medium, high, xhigh, or a whole number from 1 to 512");
+    }
+  }
+  expect("what the serve says of it", strengths_json(), R"({"low":8,"medium":32,"high":256,"xhigh":512,"number":[1,512]})");
+  std::printf("[PASS] her strength by name or by number, on every page\n");
+}
+
 // What an answer is to the serve: her words token by token, then the calls read out of them.
 MuseParsedOutput answered(const ParsedChatRequest& req, const std::vector<int32_t>& toks) {
   std::string raw;
@@ -265,6 +300,7 @@ int main() {
   test_the_makers_page_to_the_letter();
   test_the_welcome_is_all_we_change();
   test_a_house_stands_on_either();
+  test_her_strength_by_name_or_number();
   test_a_file_there_and_back();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -297,6 +333,8 @@ int main() {
     }
     MuseScheduler sched(engine, tokenizer(), opts);
     test_a_page_keeps_its_day(engine, sched);
+    assert(sched.health_json().find("\"reasoning_effort_takes\":" + strengths_json()) != std::string::npos);
+    assert(sched.props_json().find("\"reasoning_effort_takes\":" + strengths_json()) != std::string::npos);
   });
   return 0;
 }

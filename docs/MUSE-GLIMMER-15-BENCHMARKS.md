@@ -27,7 +27,7 @@ Clean-room device kernels (`keel/include/kps/keel/muse_aql_kernels.hpp`, composi
 3. **OpenAI-Compatible HTTP Server (`--serve`)**:
    - Endpoints: `/health`, `/props` (with `honoured_params`), `/slots`, `/v1/models`, `/v1/chat/completions`.
    - Real incremental SSE streaming (`stream: true`, `stream_options.include_usage`) with separate `reasoning_content` (`to=self`), `content` (`to=user`), and `tool_calls` (`to=<tool_name>`, parsing both `<atem:function_calls>` XML and raw JSON arguments).
-   - Full sampler (`temperature`, `top_p`, `min_p`, `top_k`, `seed`, `stop`), `developer` role support (HTTP `400` on unknown roles), `reasoning_effort` (`low`/`medium`/`high`/`xhigh`), `tools` + `tool_choice` (`auto`/`none`/`required`/named tool), SWA-safe prefix KV reuse, and DFlash-2 greedy speculative acceleration.
+   - Full sampler (`temperature`, `top_p`, `min_p`, `top_k`, `seed`, `stop`), `developer` role support (HTTP `400` on unknown roles), `reasoning_effort` (`low`/`medium`/`high`/`xhigh`, or a whole number from 1 to 512), `tools` + `tool_choice` (`auto`/`none`/`required`/named tool), SWA-safe prefix KV reuse, and DFlash-2 greedy speculative acceleration.
 
 ---
 
