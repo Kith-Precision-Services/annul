@@ -9,6 +9,7 @@
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
+#include "kps/serve/muse_frame.hpp"
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
@@ -123,6 +125,7 @@ struct CliOptions {
   bool draft_with_tools{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
+  kps::serve::MuseFrame frame{kps::serve::MuseFrame::Welcome};
   int32_t max_tokens{8192};
   bool bench{false};
   bool bench_prefill_only{false};
@@ -206,6 +209,8 @@ void print_usage(const char* argv0) {
       << "  --device <ordinal>     GPU device ordinal (default: 0)\n"
       << "  --prompt <text>        Run greedy generation on prompt text\n"
       << "  --reasoning-effort <l> low|medium|high|xhigh (default: low)\n"
+      << "  --frame <name>         The page she reads: welcome (default), maker (the maker's own, whole) or today (this\n"
+      << "                         serve's first). A request may name its own as chat_template_kwargs.frame\n"
       << "  --max-tokens <N>       Default max completion tokens (default: 8192)\n"
       << "  --bench                Run pp128/pp512/pp2048/pp32k + tg64 + M=16 verify + SoloSpec + batched B=2..32\n"
       << "  --bench-prefill-only    Implies --bench; run only cold pp128/pp512/pp2048/pp32k + clone\n"
@@ -362,6 +367,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));
     else if (arg == "--reasoning-effort") opts.reasoning_effort = std::string(need_val(arg));
+    else if (arg == "--frame") {
+      const auto frame = kps::serve::muse_frame_named(need_val(arg));
+      if (!frame) { err = "invalid --frame (expected welcome, maker or today)"; return false; }
+      opts.frame = *frame;
+    }
     else if (arg == "--weights" || arg == "--weight-format") {
       auto v = need_val(arg);
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
@@ -771,6 +781,29 @@ uint64_t make_unseeded_rng_seed() {
   return x ^ (x >> 31);
 }
 
+// What one token writes in an answer. Only a control token ends a message or opens a header: where she spells one letter
+// by letter, as in a file about this form, each `<` carries a byte no text can hold until her words are handed over.
+constexpr char kSpelled = '\xFF';
+
+std::string muse_answer_piece(const kps::keel::TokenizerTable& tok, uint64_t id) {
+  std::string piece = kps::keel::detokenize_ids(tok, {id});
+  if (kps::keel::is_control_token(tok, id)) return piece;
+  for (size_t p = 0; (p = piece.find('<', p)) != std::string::npos; p += 2) piece.insert(p + 1, 1, kSpelled);
+  return piece;
+}
+
+std::string muse_answer_text(const kps::keel::TokenizerTable& tok, const std::vector<uint64_t>& ids) {
+  std::string raw;
+  for (const auto id : ids) raw += muse_answer_piece(tok, id);
+  return raw;
+}
+
+std::string her_words(std::string_view text) {
+  std::string out(text);
+  out.erase(std::remove(out.begin(), out.end(), kSpelled), out.end());
+  return out;
+}
+
 // Parse Muse Glimmer 1.5 recipient channel output:
 //   to=self<|message|>...<|eom|>
 //   to=user<|message|>...<|eot|>
@@ -866,6 +899,53 @@ std::string muse_arguments_json(const std::vector<std::pair<std::string, std::st
   return whole ? args + "}" : args;
 }
 
+bool takes_one_value(std::string_view schema) {
+  try {
+    const auto properties = kps::serve::tool_value_detail::field(schema, "properties");
+    return properties && kps::serve::native_json_wire::object(*properties).size() == 1;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+// Whether `s` is only what may close a call after its last value; when the limit cut her there, a beginning of it.
+bool only_closes_call(std::string_view s, bool cut) {
+  const auto skip = [&] { s.remove_prefix(std::min(s.find_first_not_of(" \n\r\t"), s.size())); };
+  bool left = false;
+  const auto take = [&](std::string_view tag) {
+    skip();
+    if (s.starts_with(tag)) s.remove_prefix(tag.size());
+    else if (cut && !s.empty() && tag.starts_with(s)) left = true;
+    else return false;
+    return true;
+  };
+  (void)(take("</atem:invoke>") || take("</function>"));
+  if (!left) (void)take("</atem:function_calls>");
+  skip();
+  return left || s.empty();
+}
+
+// Where the value that starts at `from` ends. Its text may spell the closing tag too, as a file about this form does, so
+// a closer counts where the form goes on behind it: to the call's end, or to another value. Our hands take one value and
+// no other, so theirs runs to the call's end. Where no closer stands so, the first one is it; npos when there is none.
+size_t atem_value_end(std::string_view body, size_t from, bool only_value, bool cut) {
+  constexpr std::string_view kOpen = "<atem:parameter", kClose = "</atem:parameter>";
+  const size_t first = body.find(kClose, from);
+  for (size_t at = first; at != std::string_view::npos; at = body.find(kClose, at + kClose.size())) {
+    auto behind = body.substr(at + kClose.size());
+    if (only_closes_call(behind, cut)) return at;
+    if (only_value) continue;
+    behind.remove_prefix(std::min(behind.find_first_not_of(" \n\r\t"), behind.size()));
+    if (behind.starts_with(kOpen) || find_invoke_open(behind, 0) == 0) return at;
+    size_t close_len = 0;
+    if (find_invoke_close(behind, 0, &close_len) != 0) continue;
+    behind.remove_prefix(close_len);
+    behind.remove_prefix(std::min(behind.find_first_not_of(" \n\r\t"), behind.size()));
+    if (find_invoke_open(behind, 0) == 0) return at;
+  }
+  return first;
+}
+
 // The arguments of one <atem:invoke> (or <function>) block, read value by value from `pos`, so that nothing written
 // inside a value is taken for the form around it. The tool's own schema says what each value is. `pos` ends past the block.
 // `unread`: the block holds words this form has no place for, a tag spelled another way or a body with no values at all.
@@ -874,6 +954,7 @@ std::string read_atem_arguments(std::string_view body, size_t& pos, std::string_
   std::vector<std::pair<std::string, std::string>> values;
   std::string beside;  // what stands between the values
   bool whole = !cut;
+  const bool only_value = takes_one_value(schema);
   while (true) {
     size_t close_len = 0;
     const size_t close = find_invoke_close(body, pos, &close_len);
@@ -896,7 +977,7 @@ std::string read_atem_arguments(std::string_view body, size_t& pos, std::string_
     const std::string name = parse_xml_name_attr(body, param, tag_end);
     beside += body.substr(pos, param - pos);
     const size_t from = tag_end + 1;
-    size_t to = body.find(kClose, from);
+    size_t to = atem_value_end(body, from, only_value, cut);
     const bool closed = to != std::string_view::npos;
     const bool cut_here = !closed && cut;
     pos = closed ? to + kClose.size() : body.size();
@@ -957,6 +1038,8 @@ void append_muse_tool_calls(
       if (tag_end == std::string::npos) break;
       std::string name = parse_xml_name_attr(body, pos, tag_end);
       if (name.empty()) name = recipient;
+      if (name != recipient && !tools.empty() && tools.count(name) == 0) unread = true;  // no such tool was offered
+      if (unread) break;
       pos = tag_end + 1;
       std::string args = read_atem_arguments(body, pos, schema_of(name), cut, unread);
       dst.push_back({std::move(name), std::move(args)});
@@ -1013,7 +1096,7 @@ MuseParsedOutput parse_muse_channels(
     size_t end_eom = raw.find("<|eom|>", pos);
     size_t end_eot = raw.find("<|eot|>", pos);
     size_t end_pos = std::min(end_eom, end_eot);
-    std::string body = (end_pos == std::string::npos) ? raw.substr(pos) : raw.substr(pos, end_pos - pos);
+    const std::string body = her_words(std::string_view(raw).substr(pos, end_pos == std::string::npos ? end_pos : end_pos - pos));
 
     if (recipient == "self") {
       if (!out.reasoning.empty()) out.reasoning += "\n";
@@ -1081,14 +1164,14 @@ class MuseStreamChannelParser {
   const MuseToolSchemas* tools_ = &kNoTools;
   bool cut_ = false;
 
-  void emit_body(std::string_view text, Delta& out) {
-    if (text.empty()) return;
+  void emit_body(std::string_view as_written, Delta& out) {
+    const std::string text = her_words(as_written);
     if (recipient_ == "self") {
-      out.reasoning.append(text.data(), text.size());
+      out.reasoning += text;
     } else if (recipient_ == "user" || recipient_ == "commentary") {
-      out.content.append(text.data(), text.size());
+      out.content += text;
     } else {
-      tool_acc_.append(text.data(), text.size());
+      tool_acc_ += text;
     }
   }
 
@@ -1173,8 +1256,25 @@ class MuseStreamChannelParser {
 
 using kps::serve::ToolChoiceMode;
 
+// A day as year, month and day in one number, by the clock of the box.
+int32_t muse_day_number(std::time_t at) {
+  std::tm local{};
+  localtime_r(&at, &local);
+  return (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
+}
+
+std::string muse_day_words(kps::serve::MuseFrame frame, int32_t day) {
+  std::tm tm{};
+  tm.tm_year = day / 10000 - 1900;
+  tm.tm_mon = day / 100 % 100 - 1;
+  tm.tm_mday = day % 100;
+  (void)timegm(&tm);  // names the weekday
+  return kps::serve::muse_day(frame, tm);
+}
+
 struct ParsedChatRequest {
-  std::string prompt_str;
+  kps::serve::MusePage page;
+  kps::serve::MuseFrame frame = kps::serve::MuseFrame::Welcome;
   std::string effort;
   int32_t max_tokens = 8192;
   SamplingConfig sampling{};
@@ -1270,8 +1370,11 @@ class MuseToolConstraint {
     };
 
     atem_tries_.resize(req.offered_tool_names.size());
+    one_value_.assign(req.offered_tool_names.size(), false);
     for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
       const auto& name = req.offered_tool_names[i];
+      const auto schema = req.tool_schemas.find(name);
+      one_value_[i] = schema != req.tool_schemas.end() && takes_one_value(schema->second);
       // One token often closes a name with what follows it: `">` and a newline, most of all. A rule that knew only the
       // quote refused the mind's own spelling at every call, and what it wrote next came from a place it never writes.
       for (const char* end : {"\"", "\">", "\">\n", "\">\n\n", "\"><", "\"></", "\"\n",
@@ -1455,6 +1558,7 @@ class MuseToolConstraint {
         trie_node_ = 0;
         body_tail_.clear();
         in_atem_invoke_tag_ = false;
+        if (has_name_trie() && one_value_[static_cast<size_t>(current_tag_)]) value_ = Value::Whole;  // what follows is that value, to its end
       } else {
         trie_node_ = next;
       }
@@ -1593,6 +1697,7 @@ class MuseToolConstraint {
   kps::serve::ToolNameTrie init_trie_;
   kps::serve::ToolNameTrie after_eom_trie_;
   std::vector<kps::serve::ToolNameTrie> atem_tries_;
+  std::vector<bool> one_value_;  // for each, whether it takes one value and no other, as the parser reads it
 };
 
 // Muse-local B4 adaptive verify cost model supporting full M=16 verification trees.
@@ -2878,6 +2983,8 @@ std::string extract_message_content(std::string_view val) {
 ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const CliOptions& opts) {
   ParsedChatRequest req{};
   req.effort = opts.reasoning_effort;
+  req.frame = opts.frame;
+  bool someone_wakes = false;
   req.max_tokens = opts.max_tokens;
 
   auto parse_signed_i64 = [](std::string_view raw, const char* name) -> int64_t {
@@ -2958,6 +3065,16 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     auto kw = kps::serve::native_json_wire::object(it->second);
     if (auto re = kw.find("reasoning_effort"); re != kw.end() && re->second != "null") {
       req.effort = kps::serve::native_json_wire::string(re->second);
+    }
+    if (auto f = kw.find("frame"); f != kw.end() && f->second != "null") {
+      const auto frame = kps::serve::muse_frame_named(kps::serve::native_json_wire::string(f->second));
+      if (!frame) throw std::runtime_error("chat_template_kwargs.frame must be welcome, maker, or today");
+      req.frame = *frame;
+    }
+    // The caller's own page says who wakes, and this field says that it does. Without it the page is hers alone.
+    if (auto who = kw.find("model_identity"); who != kw.end() && !who->second.empty() && who->second.front() == '"') {
+      const auto name = kps::serve::native_json_wire::string(who->second);
+      someone_wakes = name.find_first_not_of(" \n\r\t") != std::string::npos && !name.starts_with("You are Muse");
     }
   }
 
@@ -3065,22 +3182,37 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
 
   auto mit = root.find("messages");
   if (mit == root.end()) throw std::runtime_error("missing messages field");
+  if (req.frame != kps::serve::MuseFrame::Today) {
+    const auto tools = root.find("tools");
+    const auto format = root.find("response_format");
+    kps::serve::MuseFrameRequest frame;
+    frame.frame = req.frame;
+    frame.messages = mit->second;
+    if (tools != root.end() && req.tool_choice != ToolChoiceMode::None) frame.tools = tools->second;
+    if (format != root.end()) frame.response_format = format->second;
+    frame.strength = strength;
+    frame.someone_wakes = someone_wakes;
+    frame.named_tool = req.tool_choice == ToolChoiceMode::Named ? std::string_view(req.forced_tool_name) : std::string_view{};
+    req.page = kps::serve::render_muse_page(frame);
+    return req;
+  }
+
   std::vector<std::string> sys_parts;
-  std::ostringstream conv;
   for (auto mview : kps::serve::native_json_wire::array(mit->second)) {
     auto mobj = kps::serve::native_json_wire::object(mview);
     std::string role = mobj.count("role") ? kps::serve::native_json_wire::string(mobj["role"]) : "";
     std::string content = mobj.count("content") ? extract_message_content(mobj["content"]) : "";
+    auto& conv = req.page.rest;
     if (role == "system" || role == "developer") {
       if (!content.empty()) sys_parts.push_back(content);
     } else if (role == "user") {
-      conv << "<|start|>user<|message|>" << content << "<|eot|>";
+      conv.tmpl("<|start|>user<|message|>").content(content).tmpl("<|eot|>");
     } else if (role == "assistant") {
       bool emitted = false;
       if (auto r_it = mobj.find("reasoning_content"); r_it != mobj.end() && r_it->second != "null") {
         const std::string rc = kps::serve::native_json_wire::string(r_it->second);
         if (!rc.empty()) {
-          conv << "<|start|>assistant to=self<|message|>" << rc << "<|eom|>";
+          conv.tmpl("<|start|>assistant to=self<|message|>").content(rc).tmpl("<|eom|>");
           emitted = true;
         }
       }
@@ -3088,7 +3220,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
         auto tc_arr = kps::serve::native_json_wire::array(tc_it->second);
         if (!tc_arr.empty()) {
           if (!content.empty()) {
-            conv << "<|start|>assistant to=commentary<|message|>" << content << "<|eom|>";
+            conv.tmpl("<|start|>assistant to=commentary<|message|>").content(content).tmpl("<|eom|>");
             content.clear();
           }
           for (size_t ti = 0; ti < tc_arr.size(); ++ti) {
@@ -3099,20 +3231,20 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
               const std::string args = (fn.count("arguments") && fn["arguments"] != "null")
                                            ? kps::serve::native_json_wire::string(fn["arguments"]) : "{}";
               const char* end_tok = (ti + 1 < tc_arr.size()) ? "<|eom|>" : "<|eot|>";
-              conv << "<|start|>assistant to=" << nm << "<|message|>" << args << end_tok;
+              conv.tmpl("<|start|>assistant to=").content(nm).tmpl("<|message|>").content(args).tmpl(end_tok);
               emitted = true;
             }
           }
         }
       }
       if (!content.empty() || !emitted) {
-        conv << "<|start|>assistant to=user<|message|>" << content << "<|eot|>";
+        conv.tmpl("<|start|>assistant to=user<|message|>").content(content).tmpl("<|eot|>");
       }
     } else if (role == "tool") {
       std::string tname = (mobj.count("name") && mobj["name"] != "null")
                               ? kps::serve::native_json_wire::string(mobj["name"]) : "tool";
-      conv << "<|start|>tool " << tname << "<|message|><tool_output name=\"" << tname
-           << "\">\n" << content << "\n</tool_output><|eot|>";
+      conv.tmpl("<|start|>tool ").content(tname).tmpl("<|message|><tool_output name=\"").content(tname);
+      conv.tmpl("\">\n").content(content).tmpl("\n</tool_output><|eot|>");
     } else {
       throw std::runtime_error("unsupported message role: " + role);
     }
@@ -3123,18 +3255,58 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   }
   sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
 
-  std::ostringstream full;
-  full << "<|begin_of_text|><|start|>system<|message|>";
+  req.page.to_day.tmpl("<|begin_of_text|><|start|>system<|message|>");
   for (size_t i = 0; i < sys_parts.size(); ++i) {
-    if (i > 0) full << "\n\n";
-    full << sys_parts[i];
+    if (i > 0) req.page.to_day.tmpl("\n\n");
+    req.page.to_day.content(sys_parts[i]);
   }
-  full << "<|eot|>" << conv.str() << "<|start|>assistant";
+  req.page.to_day.tmpl("<|eot|>");
+  req.page.rest.tmpl("<|start|>assistant");
   if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
-    full << " to=" << req.forced_tool_name << "<|message|>";
+    req.page.rest.tmpl(" to=").content(req.forced_tool_name).tmpl("<|message|>");
   }
-  req.prompt_str = full.str();
   return req;
+}
+
+// A page's tokens on one day, and where all she read before her first answer ends in them.
+struct MuseDayPage {
+  int32_t day = 0;
+  std::vector<int32_t> toks;
+  int32_t opening_end = 0;
+};
+
+// The page on `today` first; and where she has answered before, the same page on each earlier day a warm page was opened.
+// Its pieces each open with a start token, so one after another their tokens are the whole page's, and only the system
+// message is written again for another day.
+std::vector<MuseDayPage> muse_day_pages(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req, int32_t today,
+                                        const std::vector<int32_t>& earlier) {
+  const auto encode = [&](const kps::serve::RenderedPrompt& piece, std::vector<int32_t>& to) {
+    for (const auto id : piece.encode(tok, /*add_special=*/false)) to.push_back(static_cast<int32_t>(id));
+  };
+  std::vector<int32_t> after_system;
+  encode(req.page.opening, after_system);
+  const size_t opening = after_system.size();
+  encode(req.page.rest, after_system);
+  std::vector<MuseDayPage> out;
+  const auto write = [&](int32_t day) {
+    MuseDayPage page;
+    page.day = req.page.dated ? day : 0;
+    auto system = req.page.to_day;
+    if (req.page.dated) system.tmpl(muse_day_words(req.frame, day)).append(req.page.from_day);
+    encode(system, page.toks);
+    page.opening_end = static_cast<int32_t>(page.toks.size() + opening);
+    page.toks.insert(page.toks.end(), after_system.begin(), after_system.end());
+    out.push_back(std::move(page));
+  };
+  write(today);
+  if (req.page.dated && req.page.answered) {
+    for (const int32_t day : earlier) write(day);
+  }
+  return out;
+}
+
+MuseDayPage encode_muse_page(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req, int32_t day) {
+  return muse_day_pages(tok, req, day, {}).front();
 }
 
 bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs) {
@@ -3154,6 +3326,8 @@ struct MuseJob {
   std::string comp_id;
   uint64_t req_seq = 0;
   std::vector<int32_t> ptoks;
+  std::vector<MuseDayPage> days;  // the same page on today and on each day a warm page here was opened; empty when one will do
+  int32_t day = 0;
   ParsedChatRequest req;
   // One root per request, including explicit seed zero, independent of slot reuse.
   const uint64_t sampling_seed;
@@ -3167,6 +3341,7 @@ struct MuseJob {
   std::vector<uint64_t> gen_ids;
   std::vector<int32_t> history;
   kps::serve::InkwellPromptIndex prompt_index{};
+  bool prompt_index_used = false;
   kps::serve::NgramSessionState ngram_state{};
   SoloSpecEntropyGate entropy_gate{};
   kps::keel::solospec::SoloSpecCarryState carry_state{};
@@ -3219,6 +3394,7 @@ struct MuseJob {
         constraint(std::move(tool_constraint)) {
     history = ptoks;
     entropy_gate.enabled = solospec_entropy_gate;
+    prompt_index_used = ink_prompt_reuse;
     if (ink_prompt_reuse) {
       prompt_index.reset(ptoks);
     }
@@ -3226,6 +3402,19 @@ struct MuseJob {
     if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
       parser.start_with_recipient(req.forced_tool_name);
     }
+  }
+
+  void read_on(std::vector<MuseDayPage> pages) {
+    day = pages.front().day;
+    if (pages.size() > 1) days = std::move(pages);
+  }
+
+  // Before the page is read: the day it is read on.
+  void turn_to(const MuseDayPage& page) {
+    day = page.day;
+    if (ptoks == page.toks) return;
+    history = ptoks = page.toks;
+    if (prompt_index_used) prompt_index.reset(ptoks);
   }
 };
 
@@ -3615,6 +3804,16 @@ class MuseScheduler {
     emitter_.shutdown();
   }
 
+  // The days other than `today` that pages here were opened on. Only a hint of which to write: pick_page asks the pages.
+  std::vector<int32_t> earlier_days(int32_t today) const {
+    std::vector<int32_t> out;
+    for (const auto& held : page_days_) {
+      const int32_t day = held.load(std::memory_order_relaxed);
+      if (day != 0 && day != today && std::find(out.begin(), out.end(), day) == out.end()) out.push_back(day);
+    }
+    return out;
+  }
+
   void enqueue(std::shared_ptr<MuseJob> job) {
     {
       std::lock_guard<std::mutex> lk(q_mu_);
@@ -3651,6 +3850,7 @@ class MuseScheduler {
  private:
   struct SlotEntry {
     std::shared_ptr<MuseJob> job;
+    int32_t day = 0;  // the day its page names; 0 when it names none
   };
 
   static void fail_job_detached(MuseJob& job, int status, const std::string& msg) {
@@ -3772,6 +3972,7 @@ class MuseScheduler {
         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
         << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
         << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
+        << ",\"frame\":\"" << kps::serve::muse_frame_name(opts_.frame) << "\""
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
         << ",\"mlp_sparse_keep\":" << engine_.mlp_sparse_keep()
         << ",\"mlp_sparse_active\":" << (engine_.has_mlp_sparse() ? "true" : "false")
@@ -3812,6 +4013,7 @@ class MuseScheduler {
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
          << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
+         << ",\"frame\":\"" << kps::serve::muse_frame_name(opts_.frame) << "\""
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -3905,6 +4107,29 @@ class MuseScheduler {
     if (best_reuse_slot >= 0) return best_reuse_slot;
     if (empty_slot >= 0) return empty_slot;
     return lru_slot;
+  }
+
+  // The day is set when a page opens and stays for that page: a conversation that goes on after midnight finds its own
+  // warm page by the day it was opened on. Any other page opens today. A page gone meanwhile costs one cold read.
+  int32_t pick_page(MuseJob& job) const {
+    if (job.days.empty()) return pick_idle_slot(job.ptoks);
+    int32_t sid = pick_idle_slot(job.days.front().toks);
+    const MuseDayPage* page = &job.days.front();
+    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks);
+    for (size_t d = 1; d < job.days.size() && sid >= 0; ++d) {
+      const auto& earlier = job.days[d];
+      for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+        const auto& slot = slots_[static_cast<size_t>(s)];
+        if (slot.day != earlier.day || slot.job != nullptr || engine_.slot_in_use(s)) continue;
+        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks);
+        if (r < earlier.opening_end || r <= held) continue;  // another conversation that opened with the same words
+        held = r;
+        sid = s;
+        page = &earlier;
+      }
+    }
+    job.turn_to(*page);
+    return sid;
   }
 
   void push_sse_delta(MuseJob& job, const MuseStreamChannelParser::Delta& d,
@@ -4003,8 +4228,7 @@ class MuseScheduler {
     }
     const bool need_parse = job.req.stream || !job.req.stop_seqs.empty() || !job.req.offered_tool_names.empty();
     if (need_parse) {
-      const std::vector<uint64_t> one_id = {static_cast<uint64_t>(tid)};
-      const std::string piece = kps::keel::detokenize_ids(tok_, one_id);
+      const std::string piece = muse_answer_piece(tok_, static_cast<uint64_t>(tid));
       auto delta = job.parser.feed(piece);
       if (!delta.tool_calls.empty()) {
         std::vector<MuseParsedOutput::ToolCall> unique_calls;
@@ -4214,7 +4438,7 @@ class MuseScheduler {
       }
 
       reclaim_idle_slots();
-      const int32_t sid = pick_idle_slot(job->ptoks);
+      const int32_t sid = pick_page(*job);
       if (sid < 0) {
         std::lock_guard<std::mutex> lk(q_mu_);
         pending_.push_front(std::move(job));
@@ -4262,6 +4486,8 @@ class MuseScheduler {
 
       // Claim slot exclusively BEFORE prefill so no concurrent/eviction path can touch it.
       slots_[static_cast<size_t>(sid)].job = job;
+      slots_[static_cast<size_t>(sid)].day = job->day;
+      page_days_[static_cast<size_t>(sid)].store(job->day, std::memory_order_relaxed);
       engine_.set_slot_in_use(sid, true);
       maybe_refresh_snapshots(q_left, /*force=*/true);
 
@@ -5310,6 +5536,7 @@ class MuseScheduler {
   const CliOptions& opts_;
   const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_{nullptr};
   std::vector<SlotEntry> slots_;
+  std::array<std::atomic<int32_t>, 64> page_days_{};  // SlotEntry::day, for a request to know which days to write
 
   mutable std::mutex snap_mu_;
   std::string health_json_;
@@ -5501,8 +5728,7 @@ class MuseScheduler {
         if (job.is_cancelled()) continue;
         std::vector<std::string> events;
         if (!it.is_finish) {
-          const std::vector<uint64_t> one_id = {static_cast<uint64_t>(it.token_id)};
-          const std::string piece = kps::keel::detokenize_ids(sched_.tok_, one_id);
+          const std::string piece = muse_answer_piece(sched_.tok_, static_cast<uint64_t>(it.token_id));
           const auto delta = job.parser.feed(piece);
           sched_.push_sse_delta(job, delta, events);
           if (!events.empty()) {
@@ -8031,7 +8257,7 @@ int main(int argc, char** argv) {
       }
     }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-    const std::string raw = kps::keel::detokenize_ids(tok, gen_ids);
+    const std::string raw = muse_answer_text(tok, gen_ids);
     const auto parsed = parse_muse_channels(raw);
     std::cerr << "[annul_muse] prefill=" << ptoks.size() << " tok (" << pp_ms << " ms, "
               << (1000.0 * ptoks.size() / std::max(1e-3, pp_ms)) << " tok/s) | decode="
@@ -8097,10 +8323,9 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      auto u64_toks = kps::keel::tokenize(tok, req.prompt_str, /*add_special=*/false, /*parse_special=*/true);
-      std::vector<int32_t> ptoks;
-      ptoks.reserve(u64_toks.size());
-      for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));
+      const int32_t today = muse_day_number(std::time(nullptr));
+      auto days = muse_day_pages(tok, req, today, sched.earlier_days(today));
+      std::vector<int32_t> ptoks = days.front().toks;
       if (static_cast<int32_t>(ptoks.size()) >= opts.ctx) {
         res.http_status = 400;
         res.is_error = true;
@@ -8120,11 +8345,11 @@ int main(int argc, char** argv) {
       const uint64_t req_seq = g_completion_seq.fetch_add(1, std::memory_order_relaxed);
       const std::string comp_id =
           "chatcmpl-muse-" + process_boot_nonce() + "-" + std::to_string(req_seq);
-      const size_t prompt_tok_count = ptoks.size();
       const bool want_stream = req.stream;
       auto job = std::make_shared<MuseJob>(
           comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint),
           opts.ink_prompt_reuse, opts.solospec_entropy_gate);
+      job->read_on(std::move(days));
       job->transport_cancelled = std::move(http_req.transport_cancelled);
       sched.enqueue(job);
 
@@ -8148,7 +8373,7 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      const std::string raw = kps::keel::detokenize_ids(tok, job->gen_ids);
+      const std::string raw = muse_answer_text(tok, job->gen_ids);
       const std::string_view initial_recipient =
           (job->req.tool_choice == ToolChoiceMode::Named)
               ? std::string_view(job->req.forced_tool_name)
@@ -8163,7 +8388,7 @@ int main(int argc, char** argv) {
       res.http_status = 200;
       res.body = format_muse_chat_completion_json(
           comp_id, req_seq, opts.alias, parsed, finish_reason,
-          prompt_tok_count, job->gen_ids.size(), job->cached_toks);
+          job->ptoks.size(), job->gen_ids.size(), job->cached_toks);
       return res;
     });
 

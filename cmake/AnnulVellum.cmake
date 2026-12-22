@@ -487,6 +487,13 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_muse_calls_test
       "serve/tests/muse_calls_test.cpp"
       annul_serve_vellum_http)
+    # The page Muse reads: her maker's form to the letter, the welcome, a file there and back, the day a page keeps
+    annul_add_vellum_test(annul_muse_frame_test
+      "serve/tests/muse_frame_test.cpp"
+      annul_serve_vellum_http)
+    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_frame_test)
+      target_compile_definitions(annul_muse_frame_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
     annul_add_vellum_test(annul_muse_tools_draft_test
       "serve/tests/muse_tools_draft_test.cpp"
       annul_serve_vellum_http)

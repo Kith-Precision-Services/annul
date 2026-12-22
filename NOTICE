@@ -62,3 +62,9 @@ build time). All retained components are Apache-2.0 compatible:
    License: MIT
    Copyright (c) 2023-2026 The ggml authors
 
+
+9. Muse Glimmer 1.5 chat template
+   Used by: serve/include/kps/serve/muse_frame.hpp writes the same page (its
+   words for tools, calls and recipients); serve/tests/muse_frame_golden.inc
+   holds pages the template itself rendered
+   License: Apache-2.0 (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)

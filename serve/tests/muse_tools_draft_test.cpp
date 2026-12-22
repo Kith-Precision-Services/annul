@@ -9,6 +9,7 @@
 #undef main
 
 #include "../../keel/tests/muse_tiny_model.hpp"
+#include "muse_byte_tokenizer.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -16,45 +17,6 @@
 #include <functional>
 
 namespace {
-
-// One token a byte, and Muse's control tokens.
-kps::keel::TokenizerTable byte_tokenizer() {
-  kps::keel::TokenizerTable t;
-  t.model = "gpt2";
-  t.pre = "gpt-4o";
-  const auto add = [&](std::string piece, kps::keel::TokenType type) {
-    t.tokens.push_back(std::move(piece));
-    t.token_types.push_back(static_cast<uint8_t>(type));
-  };
-  uint32_t extra = 256;
-  for (uint32_t b = 0; b < 256; ++b) {
-    const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
-    const uint32_t cp = direct ? b : extra++;
-    std::string s;
-    if (cp < 0x80) {
-      s.push_back(static_cast<char>(cp));
-    } else {
-      s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-      s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    add(std::move(s), kps::keel::TokenType::Normal);
-  }
-  add("th", kps::keel::TokenType::Normal);
-  add("\">", kps::keel::TokenType::Normal);  // as her own tokenizer has it: one token closes a name and its tag
-  t.bpe_ranks.emplace("t h", 0);
-  t.bpe_ranks.emplace("\" >", 1);
-  for (const char* c : {"<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"}) {
-    add(c, kps::keel::TokenType::Control);
-  }
-  finalize_tokenizer_table(&t);
-  assert(t.loaded && t.encode_ready);
-  return t;
-}
-
-const kps::keel::TokenizerTable& tokenizer() {
-  static const auto tok = byte_tokenizer();
-  return tok;
-}
 
 std::string words(size_t n, int seed) {
   std::string w;
@@ -77,8 +39,8 @@ const char* kTools = R"("tools":[{"type":"function","function":{"name":"read_fil
 struct Rule {
   MuseToolConstraint rule;
   std::mt19937_64 rng{1};
-  explicit Rule(const std::string& choice) {
-    const auto req = parse_openai_chat_request("{" + std::string(kTools) + choice +
+  explicit Rule(const std::string& choice, const std::string& tools = kTools) {
+    const auto req = parse_openai_chat_request("{" + tools + choice +
         R"("messages":[{"role":"user","content":"hi"}]})", CliOptions{});
     std::string err;
     assert(rule.init(tokenizer(), special_tokens(), req, err));
@@ -134,6 +96,12 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
     Rule r("");
     assert(r.draft(" to=read_file<|message|><atem:invoke name=\"read_file\"><atem:parameter name=\"input\">a</atem:parameter></atem:invoke>"));
     assert(!r.draft("<atem:invoke name=\"write_file\">"));
+  }
+  {
+    // A tool that takes one value has nothing after it but the end: a second tag is a line of the file it holds.
+    Rule r("", R"("tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"input":{"type":"string"}}}}}],)");
+    assert(r.draft(" to=read_file<|message|><atem:invoke name=\"read_file\"><atem:parameter name=\"input\">As <atem:parameter name=\"a\">b</atem:parameter></atem:invoke>\n"));
+    assert(r.draft("<atem:invoke name=\"other\">") && r.draft("</atem:parameter></atem:invoke>"));
   }
   for (const char* words : {"I will look.\n", "** ", "* one\n* two\n"}) {  // words before a call do not make it text
     Rule r("");
@@ -215,9 +183,10 @@ std::shared_ptr<MuseJob> send(MuseScheduler& sched, const std::string& tools, co
   static uint64_t seq = 0;
   const auto json = "{" + tools + choice + R"("temperature":1,"seed":)" + std::to_string(seed) +
                     R"(,"max_tokens":90,"messages":[{"role":"user","content":")" + words(300, seed) + "\"}]}";
-  auto req = parse_openai_chat_request(json, CliOptions{});
-  Toks toks;
-  for (auto id : kps::keel::tokenize(tokenizer(), req.prompt_str, false, true)) toks.push_back(static_cast<int32_t>(id));
+  CliOptions short_page{};  // this seat holds 2048 letters: the page with the fewest words of its own
+  short_page.frame = kps::serve::MuseFrame::Today;
+  auto req = parse_openai_chat_request(json, short_page);
+  Toks toks = encode_muse_page(tokenizer(), req, /*day=*/0).toks;
   MuseToolConstraint rule;
   std::string err;
   assert(rule.init(tokenizer(), special_tokens(), req, err));
