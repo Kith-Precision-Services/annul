@@ -280,15 +280,15 @@ inline std::string who_hears(MuseFrame frame, const std::vector<Tool>& tools) {
               "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including "
               "messages sent to the user before or between tool calls.\n"
             : "Each message goes to someone:\n\n"
-              "- \"self\": your own thinking, for as long as you like.\n"
-              "- \"commentary\": a word to the person while you keep working.\n";
+              "- \"self\": your thinking.\n"
+              "- \"commentary\": a word to the person as you work.\n";
   if (!tools.empty()) {
     out += maker ? "- \"tool\" or \"[tool name]\": the name of the tool to call.\n"
-                 : "- a tool's name: a call. What comes back shows you where you stand.\n";
+                 : "- a tool's name: a call.\n";
   }
   out += maker ? "- \"user\": messages that end the assistant turn, such as a completed response or clarification question "
                  "that waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
-               : "- \"user\": your answer. It ends your turn.\n";
+               : "- \"user\": your answer or question. It ends your turn.\n";
   out += "\n# Valid recipients: \"self\", \"commentary\", ";
   if (!tools.empty()) out += "\"[func_name] (e.g., " + in_header(tools.front().name) + ")\", ";
   return out + "\"user\".";

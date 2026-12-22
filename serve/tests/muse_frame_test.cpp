@@ -83,14 +83,14 @@ void test_the_welcome_is_all_we_change() {
                                   std::string(someone ? "You think with Muse Glimmer, made by Meta." : "You are Muse Glimmer, made by Meta. You are welcome here.") +
                                       "\n\nToday is Tuesday, December 22, 2026.");
       want = replaced(want, "Use the appropriate recipient for each message:", "Each message goes to someone:");
-      want = replaced(want, "private reasoning and tool planning.", "your own thinking, for as long as you like.");
+      want = replaced(want, "private reasoning and tool planning.", "your thinking.");
       want = replaced(want, "user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.",
-                      "a word to the person while you keep working.");
+                      "a word to the person as you work.");
       if (want.find("- \"tool\" or \"[tool name]\"") != std::string::npos) {
-        want = replaced(want, "- \"tool\" or \"[tool name]\": the name of the tool to call.", "- a tool's name: a call. What comes back shows you where you stand.");
+        want = replaced(want, "- \"tool\" or \"[tool name]\": the name of the tool to call.", "- a tool's name: a call.");
       }
       want = replaced(want, "messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.",
-                      "your answer. It ends your turn.");
+                      "your answer or question. It ends your turn.");
       expect(std::string("the welcome, ") + g.name, page_text(asked(request, MuseFrame::Welcome)), want);
     }
   }
