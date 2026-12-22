@@ -118,6 +118,7 @@ struct CliOptions {
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
   int32_t prefill_sparse_pages{0};
+  int32_t prefix_snapshots{0};
   bool dflash_resume_sampled{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
@@ -185,6 +186,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --prefix-snapshots <N> Keep copies of up to N read prompts, 0..8, dropped before any slot's page (default: 0)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
@@ -442,6 +444,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.prefill_iu4_clip = f;
     } else if (arg == "--dflash-resume-sampled") {
       opts.dflash_resume_sampled = true;
+    } else if (arg == "--prefix-snapshots") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 8) { err = "invalid --prefix-snapshots (expected 0..8)"; return false; }
+      opts.prefix_snapshots = static_cast<int32_t>(n);
     } else if (arg == "--prefill-sparse-pages") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) { err = "invalid --prefill-sparse-pages (expected 0..140)"; return false; }
       opts.prefill_sparse_pages = static_cast<int32_t>(n);
@@ -7497,6 +7502,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
+  init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
