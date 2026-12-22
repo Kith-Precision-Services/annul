@@ -466,12 +466,31 @@ if(ANNUL_BUILD_TESTS)
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_engine_test)
     target_compile_definitions(annul_muse_engine_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
+  annul_add_vellum_test(annul_muse_drafter_lag_test
+    "keel/tests/muse_drafter_lag_test.cpp")
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_drafter_lag_test)
+    target_compile_definitions(annul_muse_drafter_lag_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
+  annul_add_vellum_test(annul_muse_soft_draft_cpu_test
+    "keel/tests/muse_soft_draft_cpu_test.cpp")
   annul_add_vellum_test(annul_muse_lm_head_shortlist_test
     "keel/tests/muse_lm_head_shortlist_test.cpp")
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_lm_head_shortlist_test)
     target_compile_definitions(annul_muse_lm_head_shortlist_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
   if(TARGET annul_serve_vellum_http)
+    # What a message says is only ever words: one test, built over each serve's own renderer
+    foreach(_mind muse nano vellum)
+      set(_test annul_text_stays_text_${_mind}_test)
+      annul_add_vellum_test(${_test}
+        "serve/tests/text_stays_text_test.cpp"
+        annul_serve_vellum_http PCRE2::8BIT)
+      string(TOUPPER ${_mind} _mind_upper)
+      target_compile_definitions(${_test} PRIVATE TEXT_STAYS_TEXT_${_mind_upper}=1)
+      if(ANNUL_BACKEND_CATALYST_METAL)
+        target_compile_definitions(${_test} PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+      endif()
+    endforeach()
     annul_add_vellum_test(annul_hearth_server_test
       "serve/tests/hearth_server_test.cpp"
       annul_serve_vellum_http)
@@ -481,6 +500,19 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_wide_admission_test
       "serve/tests/wide_admission_test.cpp"
       annul_serve_vellum_http)
+    # The Nano serve's own scheduler over the engine test's tiny model
+    annul_add_vellum_test(annul_nemochonk_serve_test
+      "serve/tests/nemochonk_serve_test.cpp"
+      annul_serve_vellum_http PCRE2::8BIT)
+    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_serve_test)
+      target_compile_definitions(annul_nemochonk_serve_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
+    annul_add_vellum_test(annul_muse_serve_test
+      "serve/tests/muse_serve_test.cpp"
+      annul_serve_vellum_http PCRE2::8BIT)
+    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_serve_test)
+      target_compile_definitions(annul_muse_serve_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
   endif()
 
   # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)
