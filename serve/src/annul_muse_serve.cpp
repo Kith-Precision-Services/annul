@@ -4440,12 +4440,12 @@ class MuseScheduler {
     job.cv.notify_all();
   }
 
+  // Asked only between engine steps, when the slot's tokens and its KV agree: the page stays, as after a finish.
   bool cancel_slot_job_if_requested(int32_t sid) {
     auto& job = slots_[static_cast<size_t>(sid)].job;
     if (!job || !job->is_cancelled()) return false;
     auto dead = job;
     release_slot(sid);
-    engine_.reset_slot(sid);
     snap_dirty_.store(true, std::memory_order_release);
     cancel_pending_job(*dead);
     return true;
