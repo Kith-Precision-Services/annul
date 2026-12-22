@@ -13,6 +13,7 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/slot_choice.hpp"
 #include "kps/serve/spelled_call.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 #include "kps/serve/tool_value.hpp"
@@ -3278,11 +3279,12 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   }
 
   std::vector<std::string> sys_parts;
+  bool in_opening = true;
   for (auto mview : kps::serve::native_json_wire::array(mit->second)) {
     auto mobj = kps::serve::native_json_wire::object(mview);
     std::string role = mobj.count("role") ? kps::serve::native_json_wire::string(mobj["role"]) : "";
     std::string content = mobj.count("content") ? extract_message_content(mobj["content"]) : "";
-    auto& conv = req.page.rest;
+    auto& conv = in_opening ? req.page.opening : req.page.rest;
     if (role == "system" || role == "developer") {
       if (!content.empty()) sys_parts.push_back(content);
     } else if (role == "user") {
@@ -3328,6 +3330,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     } else {
       throw std::runtime_error("unsupported message role: " + role);
     }
+    if (in_opening && role != "system" && role != "developer") in_opening = false;
   }
   if (!tools_block.empty()) sys_parts.push_back(std::move(tools_block));
   if (req.tool_choice == ToolChoiceMode::None && had_tools_field) {
@@ -3401,6 +3404,18 @@ bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs
   return false;
 }
 
+struct EncodedPrompt {
+  std::vector<int32_t> toks;
+  int32_t first_message_end = 0;
+};
+
+// Encoded in two parts, cut where the first message ends. The second part opens with a start token, so the two
+// parts' tokens are the whole prompt's, and the tokenizer itself says where the message ends.
+EncodedPrompt encode_prompt(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req) {
+  auto page = encode_muse_page(tok, req, /*day=*/0);
+  return {std::move(page.toks), page.opening_end};
+}
+
 // One queued/active HTTP chat completion request owned exclusively by MuseScheduler.
 struct MuseJob {
   std::string comp_id;
@@ -3408,6 +3423,7 @@ struct MuseJob {
   std::vector<int32_t> ptoks;
   std::vector<MuseDayPage> days;  // the same page on today and on each day a warm page here was opened; empty when one will do
   int32_t day = 0;
+  int32_t first_message_end = 0;
   ParsedChatRequest req;
   // One root per request, including explicit seed zero, independent of slot reuse.
   const uint64_t sampling_seed;
@@ -3486,12 +3502,14 @@ struct MuseJob {
 
   void read_on(std::vector<MuseDayPage> pages) {
     day = pages.front().day;
+    first_message_end = pages.front().opening_end;
     if (pages.size() > 1) days = std::move(pages);
   }
 
   // Before the page is read: the day it is read on.
   void turn_to(const MuseDayPage& page) {
     day = page.day;
+    first_message_end = page.opening_end;
     if (ptoks == page.toks) return;
     history = ptoks = page.toks;
     if (prompt_index_used) prompt_index.reset(ptoks);
@@ -4159,41 +4177,23 @@ class MuseScheduler {
   }
 
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
-  int32_t pick_idle_slot(std::span<const int32_t> ptoks) const {
+  int32_t pick_idle_slot(std::span<const int32_t> toks, int32_t first_message_end) const {
     const auto snaps = engine_.slot_snapshots();
-    int32_t best_reuse_slot = -1;
-    int32_t best_reuse = 0;
-    int32_t empty_slot = -1;
-    int32_t lru_slot = -1;
-    int64_t oldest_idle = -1;
+    kps::serve::SlotChoice choice(first_message_end, /*short_page=*/0);  // a full seat gives its oldest page
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
-      const int32_t r = engine_.reusable_prefix_len(s, ptoks);
-      if (r > best_reuse) {
-        best_reuse = r;
-        best_reuse_slot = s;
-      }
-      if (static_cast<size_t>(s) < snaps.size()) {
-        if (!snaps[static_cast<size_t>(s)].touched && empty_slot < 0) empty_slot = s;
-        if (lru_slot < 0 || snaps[static_cast<size_t>(s)].idle_s > oldest_idle) {
-          oldest_idle = snaps[static_cast<size_t>(s)].idle_s;
-          lru_slot = s;
-        }
-      } else if (lru_slot < 0) {
-        lru_slot = s;
-      }
+      choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
+                    engine_.reusable_prefix_len(s, toks), snaps[static_cast<size_t>(s)].last_used_seq});
     }
-    if (best_reuse_slot >= 0) return best_reuse_slot;
-    if (empty_slot >= 0) return empty_slot;
-    return lru_slot;
+    return choice.slot();
   }
 
   // The day is set when a page opens and stays for that page: a conversation that goes on after midnight finds its own
   // warm page by the day it was opened on. Any other page opens today. A page gone meanwhile costs one cold read.
   int32_t pick_page(MuseJob& job) const {
-    if (job.days.empty()) return pick_idle_slot(job.ptoks);
-    int32_t sid = pick_idle_slot(job.days.front().toks);
+    if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end);
+    int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end);
     const MuseDayPage* page = &job.days.front();
     int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks);
     for (size_t d = 1; d < job.days.size() && sid >= 0; ++d) {
@@ -8407,6 +8407,7 @@ int main(int argc, char** argv) {
       const int32_t today = muse_day_number(std::time(nullptr));
       auto days = muse_day_pages(tok, req, today, sched.earlier_days(today));
       std::vector<int32_t> ptoks = days.front().toks;
+      const int32_t first_message_end = days.front().opening_end;
       if (static_cast<int32_t>(ptoks.size()) >= opts.ctx) {
         res.http_status = 400;
         res.is_error = true;
@@ -8432,6 +8433,7 @@ int main(int argc, char** argv) {
           opts.ink_prompt_reuse, opts.solospec_entropy_gate);
       job->read_on(std::move(days));
       job->transport_cancelled = std::move(http_req.transport_cancelled);
+      job->first_message_end = first_message_end;
       sched.enqueue(job);
 
       if (want_stream) {

@@ -55,7 +55,7 @@ struct CliOptions {
 #else
   bool elastic_global_kv{false};
 #endif
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
   std::string hsaco_path;
   kps::serve::HearthSpeculativeMode speculative{kps::serve::HearthSpeculativeMode::NgramMapK};
@@ -88,7 +88,8 @@ void print_usage(const char* argv0) {
       << "  --kv-quant <tq4|tq8|fp16>      Global KV cache quantization (default: tq4)\n"
       << "  --elastic-global-kv            AQL: demand-backed reclaimable KV bands (default: on)\n"
       << "  --no-elastic-global-kv         AQL: eagerly allocate full global KV pool up front\n"
-      << "  --slot-idle-ttl-s <N>          Idle cached-slot TTL in seconds (default: 1800; 0 = immediate reclaim)\n"
+      << "  --slot-idle-ttl-s <N>          Idle cached-slot TTL in seconds (default: "
+      << kps::keel::kDefaultSlotIdleTtlS << "; 0 = immediate reclaim)\n"
       << "  --min-free-ram-mib <N>         Evict oldest idle cached slot below this MemAvailable MiB (default: 8192; 0 = off)\n"
       << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
       << "  --hsaco <path>                 Path to Catalyst HSACO kernel bundle\n"
@@ -266,7 +267,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       int64_t n = 0;
-      if (!parse_i64(v, n) || n < 0 || n > 86400 * 30) {
+      if (!parse_i64(v, n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) {
         err = "invalid --slot-idle-ttl-s: " + std::string(v);
         return false;
       }

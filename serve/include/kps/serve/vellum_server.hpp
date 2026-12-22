@@ -22,6 +22,7 @@
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/keel/native_tool_grammar.hpp"
 #include "kps/keel/native_vellum_sampler.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
@@ -564,7 +565,7 @@ struct VellumServerConfig {
   int32_t default_max_tokens{4096};
   int32_t prefill_chunk_size{1024};
   int32_t mixed_prefill_budget{1024};
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
   int32_t draft_max{2};
   bool enable_dspark{true};
