@@ -3,8 +3,8 @@
 # Copyright 2026 KPS Authors
 """One check for every Muse seat, before a body lands and after, on the same prompts.
 
-  python3 muse_seat_check.py http://10.0.0.78:8147 --slack 2048 --out before.json
-  python3 muse_seat_check.py http://10.0.0.78:8147 --slack 2048 --out after.json --against before.json
+  python3 muse_seat_check.py http://127.0.0.1:8146 --slack 2048 --out before.json
+  python3 muse_seat_check.py http://127.0.0.1:8146 --slack 2048 --out after.json --against before.json
 
 Python because it runs on the seat's own box, which has nothing else. It waits for the seat to be idle before each
 part, and for any server named by --beside that shares the GPU. It exits 1 when an answer is wrong or a page is lost.
