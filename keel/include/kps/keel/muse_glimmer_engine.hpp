@@ -716,6 +716,14 @@ class MuseGlimmerEngine {
       shutdown();
       return false;
     }
+    // The engine's grids and row counts follow the kernels of its own tree. An older cubin has nearly every name, and
+    // would draft on the wrong grid and leave rows 33 to 64 of the head unscored without a word.
+    if (k_.lm_head_2b_score_batch_m64 == nullptr) {
+      err = "MuseGlimmerEngine: this cubin is older than the engine; build it from the same "
+            "keel/src/catalyst_muse_kernels.cu";
+      shutdown();
+      return false;
+    }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     metal_ = std::make_unique<catalyst_metal::MetalDevice>();
     if (!metal_->init(std::max(0, opts_.device_ordinal), err)) {
