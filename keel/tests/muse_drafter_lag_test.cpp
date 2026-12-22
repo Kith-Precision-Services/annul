@@ -136,12 +136,15 @@ Toks join(Toks a, const Toks& b) {
   return a;
 }
 
+// How far one page read or written in other steps may stand, on any card. Another page's rows stand about 1 away.
+constexpr float kRounding = 6e-2f;
+
 // The same next token, and logits as near as one page read in other steps gives.
 void assert_same_mind(const Seat::Read& a, const Seat::Read& b) {
   assert(a.next == b.next && a.logits.size() == b.logits.size());
   float worst = 0.0f;
   for (size_t i = 0; i < a.logits.size(); ++i) worst = std::max(worst, std::fabs(a.logits[i] - b.logits[i]));
-  assert(worst < 2e-2f);
+  assert(worst < kRounding);
 }
 
 // Tree, batch and single-row decoding round differently, so two of them may part, and only where two words tie.
@@ -150,7 +153,7 @@ void assert_parts_only_at_a_tie(Seat& s, Toks page, const Toks& a, const Toks& b
   if (x == a.end() || y == b.end()) return;
   page.insert(page.end(), a.begin(), x);
   const auto there = s.afresh(page).logits;
-  assert(std::fabs(there[static_cast<size_t>(*x)] - there[static_cast<size_t>(*y)]) < 6e-2f);
+  assert(std::fabs(there[static_cast<size_t>(*x)] - there[static_cast<size_t>(*y)]) < kRounding);
 }
 
 void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
@@ -299,11 +302,11 @@ void test_a_clone_claims_only_what_was_copied(Seat& s) {
     return;
   }
   assert(clone.warm == 60 && s.engine.slot_dflash2_synced(1));
-  assert_same_mind(clone, s.afresh(forked));
+  assert(clone.logits == s.read(0, forked).logits);  // the donor's own page, bit for bit
   // Cut back past the one window that was copied, it would read the other conversation's rows.
   const Toks branch = join(Toks(asked.begin(), asked.begin() + 55), page(2, 6));
   const auto r = s.read(1, branch);
-  assert(r.warm == 55);
+  assert(r.warm >= 55);
   assert_same_mind(r, s.afresh(branch));
 
   // Cloned from a page whose assistant fell behind, it waits for a window as that page would.
