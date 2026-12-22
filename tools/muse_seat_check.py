@@ -37,6 +37,13 @@ TOOL = [{"type": "function", "function": {
     "name": "get_weather", "description": "Read the weather for a city",
     "parameters": {"type": "object", "required": ["city", "unit"], "properties": {
         "city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}}}}]
+WRITE = {"type": "function", "function": {
+    "name": "write_file", "description": "Write a text file, whole",
+    "parameters": {"type": "object", "required": ["path", "content"], "properties": {
+        "path": {"type": "string"}, "content": {"type": "string"}}}}}
+LONG_FILE = ("Write inventory.py with the write_file tool, in one call: a complete inventory module of about 200 lines, "
+             "with an Item dataclass, an Inventory class (add, remove, restock, search, low stock report, CSV load and "
+             "save), docstrings, and a small command line at the end.")
 GREEDY = {"temperature": 0}
 SEEDED = {"temperature": 1, "top_p": 1, "min_p": 0.005}
 WORDS = ("river candle marble falcon copper lantern willow harbor pepper violet anchor thunder saddle ribbon cedar "
@@ -159,14 +166,22 @@ def solo(seat, out, repeats):
 
 
 def drafting(seat, out):
-    """The same words asked twice, drafted and plain: a stop sequence that never comes turns drafting off."""
+    """The same ask three ways: drafted, plain (a stop sequence that never comes turns drafting off), and as a coding
+    session sends it, with tools offered. Then one long file written inside a single call."""
+    offered = {"tools": TOOL + [WRITE], "tool_choice": "auto"}
+
+    def timed(name, prompt, n, wrong=None, **kw):
+        seat.wait_idle()
+        before = seat.drafts()
+        r = seat.ask(user(prompt), n, seed=7, **SEEDED, **kw)
+        after = seat.drafts()
+        out.add(name, r, wrong(r) if wrong else None, proposed=after[0] - before[0], accepted=after[1] - before[1])
+
     for name, prompt in (("raft", RAFT), ("code", CODE), ("story", STORY)):
-        for way, stop in (("drafted", None), ("plain", ["<<never>>"])):
-            seat.wait_idle()
-            before = seat.drafts()
-            r = seat.ask(user(prompt), 400, seed=7, **SEEDED, **({"stop": stop} if stop else {}))
-            after = seat.drafts()
-            out.add(f"{name}, {way}", r, proposed=after[0] - before[0], accepted=after[1] - before[1])
+        for way, kw in (("drafted", {}), ("plain", {"stop": ["<<never>>"]}), ("tools offered", offered)):
+            timed(f"{name}, {way}", prompt, 400, **kw)
+    timed("a long file in one call", LONG_FILE, 4000,
+          lambda r: None if wrote_file(r) else "the call is not right", **offered)
 
 
 def page_of(entries, tag):
@@ -198,6 +213,16 @@ def called(r):
         args = json.loads(call["arguments"])
         return call["name"] == "get_weather" and args["city"].lower().startswith("oslo") and args["unit"] == "celsius"
     except (KeyError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def wrote_file(r):
+    try:
+        call, = r["tools"]
+        args = json.loads(call["arguments"])
+        compile(args["content"], "inventory.py", "exec")
+        return call["name"] == "write_file" and args["path"].endswith("inventory.py")
+    except (KeyError, ValueError, SyntaxError, TypeError):
         return False
 
 
