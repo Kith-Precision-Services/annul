@@ -96,7 +96,7 @@ inline std::vector<uint8_t> serialize_safetensors(const std::vector<StTensor>& t
   return out;
 }
 
-inline void build_synthetic_muse(MuseGlimmerArchConfig& arch, std::vector<uint8_t>& blob) {
+inline void build_synthetic_muse(MuseGlimmerArchConfig& arch, std::vector<uint8_t>& blob, int32_t vocab = 128) {
   arch = MuseGlimmerArchConfig{};
   arch.dim = 128;
   arch.intermediate_size = 256;
@@ -104,7 +104,7 @@ inline void build_synthetic_muse(MuseGlimmerArchConfig& arch, std::vector<uint8_
   arch.n_heads = 16;
   arch.n_kv_heads = 1;
   arch.head_dim = 128;  // Exact 16:1 GQA head_dim=128 -> exercises hardware FP16 WMMA attention!
-  arch.vocab_size = 128;
+  arch.vocab_size = vocab;
   arch.sliding_window = 8;  // Small window to test ring wrap cleanly!
   arch.rms_norm_eps = 1e-5f;
   arch.post_norm_eps = 1e-8f;

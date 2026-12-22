@@ -24,7 +24,7 @@ struct IdleSlot {
 class SlotChoice {
  public:
   // `first_message_end`: where the request's first message past the system opening ends, in tokens.
-  // `short_page`: the most tokens a page may hold and still be short; the serve's sliding-window ring.
+  // `short_page`: the most tokens a page may hold and still be short; 0 = no page is, and the oldest goes.
   SlotChoice(int32_t first_message_end, int32_t short_page) noexcept
       : first_message_end_(first_message_end), short_page_(short_page) {}
 

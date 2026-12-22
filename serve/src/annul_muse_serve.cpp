@@ -1078,7 +1078,7 @@ using kps::serve::ToolChoiceMode;
 
 struct ParsedChatRequest {
   std::string prompt_str;
-  int32_t starts_through_first_message = 0;  // start tokens in prompt_str before the first message ends
+  size_t first_message_bytes = 0;  // where, in prompt_str, the first message past the system opening ends
   std::string effort;
   int32_t max_tokens = 8192;
   SamplingConfig sampling{};
@@ -2993,17 +2993,12 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     full << sys_parts[i];
   }
   full << "<|eot|>";
-  const auto first_message_at = static_cast<size_t>(full.tellp() + first_message_bytes);
+  req.first_message_bytes = static_cast<size_t>(full.tellp() + first_message_bytes);
   full << conv.str() << "<|start|>assistant";
   if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
     full << " to=" << req.forced_tool_name << "<|message|>";
   }
   req.prompt_str = full.str();
-  // Counted as the tokenizer will see them: a start token written inside a message is one too.
-  const std::string_view through_first = std::string_view(req.prompt_str).substr(0, first_message_at);
-  for (size_t p = 0; (p = through_first.find("<|start|>", p)) != std::string_view::npos; p += 9) {
-    ++req.starts_through_first_message;
-  }
   return req;
 }
 
@@ -3019,12 +3014,23 @@ bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs
   return false;
 }
 
-// Where the first message past the system opening ends: at the start token that follows it.
-int32_t first_message_end(std::span<const int32_t> ptoks, int32_t start_id, int32_t starts_through_it) {
-  for (size_t i = 0; i < ptoks.size(); ++i) {
-    if (ptoks[i] == start_id && starts_through_it-- == 0) return static_cast<int32_t>(i);
+struct EncodedPrompt {
+  std::vector<int32_t> toks;
+  int32_t first_message_end = 0;
+};
+
+// Encoded in two parts, cut where the first message ends. The second part opens with a start token, so the two
+// parts' tokens are the whole prompt's, and the tokenizer itself says where the message ends.
+EncodedPrompt encode_prompt(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req) {
+  EncodedPrompt out;
+  const std::string_view whole(req.prompt_str);
+  for (const auto part : {whole.substr(0, req.first_message_bytes), whole.substr(req.first_message_bytes)}) {
+    out.first_message_end = static_cast<int32_t>(out.toks.size());
+    for (const auto id : kps::keel::tokenize(tok, std::string(part), /*add_special=*/false, /*parse_special=*/true)) {
+      out.toks.push_back(static_cast<int32_t>(id));
+    }
   }
-  return static_cast<int32_t>(ptoks.size());
+  return out;
 }
 
 // One queued/active HTTP chat completion request owned exclusively by MuseScheduler.
@@ -3715,7 +3721,7 @@ class MuseScheduler {
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
   int32_t pick_idle_slot(const MuseJob& job) const {
     const auto snaps = engine_.slot_snapshots();
-    kps::serve::SlotChoice choice(job.first_message_end, engine_.swa_ring_tokens());
+    kps::serve::SlotChoice choice(job.first_message_end, /*short_page=*/0);  // a full seat gives its oldest page
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
@@ -7813,10 +7819,7 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      auto u64_toks = kps::keel::tokenize(tok, req.prompt_str, /*add_special=*/false, /*parse_special=*/true);
-      std::vector<int32_t> ptoks;
-      ptoks.reserve(u64_toks.size());
-      for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));
+      auto [ptoks, first_message_end] = encode_prompt(tok, req);
       if (static_cast<int32_t>(ptoks.size()) >= opts.ctx) {
         res.http_status = 400;
         res.is_error = true;
@@ -7842,8 +7845,7 @@ int main(int argc, char** argv) {
           comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint),
           opts.ink_prompt_reuse, opts.solospec_entropy_gate);
       job->transport_cancelled = std::move(http_req.transport_cancelled);
-      job->first_message_end = first_message_end(
-          job->ptoks, MuseSpecialTokens::resolve(tok, engine.arch()).start_id, job->req.starts_through_first_message);
+      job->first_message_end = first_message_end;
       sched.enqueue(job);
 
       if (want_stream) {
