@@ -1234,6 +1234,19 @@ class MuseGlimmerEngine {
     return evicted;
   }
 
+  // Takes the last `n` tokens a step just wrote back off a page. The rings keep the window behind them: a step writes
+  // far fewer rows than a ring holds past its window.
+  void rewind_slot(int32_t slot_id, int32_t n) noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (n <= 0 || n > s.pos || static_cast<size_t>(s.pos) != s.cached_tokens.size()) return;
+    s.pos -= n;
+    s.cached_tokens.resize(static_cast<size_t>(s.pos));
+#if ANNUL_MUSE_HAS_GPU
+    s.df_ctx_pos = std::min(s.df_ctx_pos, s.pos);
+#endif
+  }
+
   // Computes SWA-safe reusable prefix length for `tokens` on `slot_id`.
   // Never reuses a truncated prefix past the sliding window where ring entries were overwritten.
   [[nodiscard]] int32_t reusable_prefix_len(int32_t slot_id, std::span<const int32_t> tokens) const noexcept {

@@ -1277,6 +1277,7 @@ class MuseToolConstraint {
       std::mt19937_64& rng,
       const kps::keel::TokenizerTable& tok) {
     if (!active_) return sample_logits_span(logits, cfg, rng);
+    refused_ = false;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
     auto mask_id = [&](int32_t id) {
@@ -1334,17 +1335,39 @@ class MuseToolConstraint {
     }
 
     // State::InBody
-    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) {
-      mask_id(special_.eot_id);
-      mask_id(special_.eos_id);
-    } else if (current_tag_ >= 0 && body_tokens_ == 0) {
-      mask_id(special_.eom_id);
-      mask_id(special_.eot_id);
-      mask_id(special_.eos_id);
-    } else if (current_tag_ >= 0 && body_tokens_ > 0 && !parallel_tool_calls_) {
-      mask_id(special_.eom_id);
+    for (const int32_t id : {special_.eom_id, special_.eot_id, special_.eos_id}) {
+      if (body_refuses(id)) mask_id(id);
     }
     const int32_t tid = sample_logits_span(logits, cfg, rng);
+    follow_body(tid, tok);
+    return tid;
+  }
+
+  // In a message's body every word is allowed but an ending it may not have yet. There the tree may draft; a header
+  // or a tool's name is always sampled one token at a time, behind its mask.
+  [[nodiscard]] bool may_draft() const noexcept { return !active_ || (state_ == State::InBody && !refused_); }
+
+  // Takes a word the tree sampled without a mask. False when the rule refuses it: the word is not taken, and the next
+  // one is sampled behind the mask.
+  bool take_drafted(int32_t tid, const kps::keel::TokenizerTable& tok) {
+    if (!active_) return true;
+    refused_ = state_ != State::InBody || body_refuses(tid);
+    if (!refused_) follow_body(tid, tok);
+    return !refused_;
+  }
+
+ private:
+  // The endings a body may not have yet.
+  [[nodiscard]] bool body_refuses(int32_t id) const noexcept {
+    if (id < 0) return false;
+    const bool ends_turn = id == special_.eot_id || id == special_.eos_id;
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn;
+    if (current_tag_ < 0) return false;
+    if (body_tokens_ == 0) return ends_turn || id == special_.eom_id;
+    return !parallel_tool_calls_ && id == special_.eom_id;
+  }
+
+  void follow_body(int32_t tid, const kps::keel::TokenizerTable& tok) {
     if (tid == special_.eom_id) {
       state_ = State::InHeader;
       after_eom_ = true;
@@ -1364,10 +1387,8 @@ class MuseToolConstraint {
         }
       }
     }
-    return tid;
   }
 
- private:
   static constexpr int32_t kTagSelf = -10;
   static constexpr int32_t kTagUser = -11;
   static constexpr int32_t kTagCommentary = -12;
@@ -1387,6 +1408,7 @@ class MuseToolConstraint {
     body_tokens_ = 0;
     body_tail_.clear();
     in_atem_invoke_tag_ = false;
+    refused_ = false;
     init_trie_.clear();
     after_eom_trie_.clear();
     atem_tries_.clear();
@@ -1437,6 +1459,7 @@ class MuseToolConstraint {
   int32_t body_tokens_{0};
   std::string body_tail_;
   bool in_atem_invoke_tag_{false};
+  bool refused_{false};  // a drafted word was refused, so the next is sampled behind the mask
   kps::serve::ToolNameTrie init_trie_;
   kps::serve::ToolNameTrie after_eom_trie_;
   std::vector<kps::serve::ToolNameTrie> atem_tries_;
@@ -3105,8 +3128,7 @@ bool tree_sampling_compatible(const SamplingConfig& a, const SamplingConfig& b) 
 
 bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
   const auto& s = job.req.sampling;
-  return !job.constraint.active() && job.req.stop_seqs.empty() &&
-         job.req.offered_tool_names.empty() && !exact_head &&
+  return job.constraint.may_draft() && job.req.stop_seqs.empty() && !exact_head &&
          (s.temperature <= 1e-6 || (s.top_k >= 0 && s.top_k <= 256)) &&
          job.req.max_tokens > job.n_gen;
 }
@@ -3906,6 +3928,20 @@ class MuseScheduler {
     return false;
   }
 
+  // Hands a request the words its draft wrote, up to its end or to the first its tool rule keeps for itself, and takes
+  // the rest back off the page. Returns how many it took.
+  int32_t accept_drafted(int32_t sid, std::span<const int32_t> toks) {
+    const auto job = slots_[static_cast<size_t>(sid)].job;
+    int32_t taken = 0;
+    for (const int32_t t : toks) {
+      if (!job->constraint.take_drafted(t, tok_)) break;
+      ++taken;
+      if (accept_generated_token(sid, t) || !job->constraint.may_draft()) break;
+    }
+    engine_.rewind_slot(sid, static_cast<int32_t>(toks.size()) - taken);
+    return taken;
+  }
+
   static void cancel_pending_job(MuseJob& job) {
     job.cancelled.store(true, std::memory_order_release);
     {
@@ -3937,9 +3973,12 @@ class MuseScheduler {
   }
 
   bool job_needs_exact_lm_head(const MuseJob& j) const noexcept {
-    if (!engine_.lm_head_shortlist_active()) return false;
-    if (j.constraint.active()) return true;
-    if (!j.need_sample) return false;
+    return engine_.lm_head_shortlist_active() && (j.constraint.active() || sampling_needs_exact_head(j));
+  }
+
+  // A word behind a mask needs every score. One the tree samples needs them only when its sampling reaches that far.
+  bool sampling_needs_exact_head(const MuseJob& j) const noexcept {
+    if (!engine_.lm_head_shortlist_active() || !j.need_sample) return false;
     const int32_t tk = j.req.sampling.top_k;
     return (tk <= 0 || tk > (engine_.lm_head_shortlist_k() / 4));
   }
@@ -4244,7 +4283,9 @@ class MuseScheduler {
         }
 
         // 2. House SoloSpec (GPU 63/64-node Coupled Gumbel-Max tree or legacy LoRA tree/chain).
-        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(job));
+        const bool tree_eligible = tree_job_eligible(job, sampling_needs_exact_head(job));
+        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(
+            engine_, job_needs_exact_lm_head(job) && !tree_eligible);
         if (!handled_step && engine_.has_solospec() && solospec_batch_ok) {
           const bool use_ss_gpu_tree =
               opts_.solospec_tree &&
@@ -4253,7 +4294,7 @@ class MuseScheduler {
               opts_.solospec_litetree_path.empty() &&
               !opts_.solospec_adaptive_b4 &&
               !opts_.solospec_entropy_gate &&
-              engine_.has_solospec_gpu_tree() &&
+              engine_.has_solospec_gpu_tree() && !job.constraint.active() &&
               tree_job_eligible(job, job_needs_exact_lm_head(job));
           if (use_ss_gpu_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
@@ -4566,8 +4607,7 @@ class MuseScheduler {
         if (!handled_step && engine_.slot_dflash2_synced(sid)) {
           const bool can_df_tree =
               opts_.dflash_tree_nodes > 0 &&
-              engine_.has_dflash2_gpu_tree() &&
-              tree_job_eligible(job, job_needs_exact_lm_head(job));
+              engine_.has_dflash2_gpu_tree() && tree_eligible;
           if (can_df_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
             const int32_t rem_gen = job.req.max_tokens - job.n_gen;
@@ -4618,9 +4658,7 @@ class MuseScheduler {
                 }
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                for (int32_t t : sr.committed_tokens) {
-                  if (accept_generated_token(sid, t)) break;
-                }
+                accept_drafted(sid, sr.committed_tokens);
               }
               handled_step = true;
             }
@@ -4636,14 +4674,13 @@ class MuseScheduler {
             } else {
               total_draft_proposed_.fetch_add(static_cast<uint64_t>(sr.n_drafted), std::memory_order_relaxed);
               total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-              for (int32_t t : sr.committed_tokens) {
-                if (accept_generated_token(sid, t)) break;
-              }
+              accept_drafted(sid, sr.committed_tokens);
             }
             handled_step = true;
           }
         }
         if (!handled_step) {
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead plain_guard(engine_, job_needs_exact_lm_head(job));
           const int32_t one[1] = {job.cur_tok};
           int32_t next_tok = 0;
           all_logits.clear();
@@ -4712,8 +4749,8 @@ class MuseScheduler {
           for (size_t b = 0; layout.per_stream_nodes >= 8 && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
-            if ((try_ss_tree_batch || engine_.slot_dflash2_synced(sid)) &&
-                tree_job_eligible(job, job_needs_exact_lm_head(job)) &&
+            if ((try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
+                tree_job_eligible(job, sampling_needs_exact_head(job)) &&
                 opts_.ctx - engine_.slot_pos(sid) >= need_span) {
               eligible[b] = &job.req.sampling;
             }
@@ -4774,10 +4811,7 @@ class MuseScheduler {
                 const auto& sr = tree_outs[b];
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                for (int32_t t : sr.committed_tokens) {
-                  ++total_toks_acc;
-                  if (accept_generated_token(sid, t)) break;
-                }
+                total_toks_acc += accept_drafted(sid, sr.committed_tokens);
                 (void)cancel_slot_job_if_requested(sid);
               }
               if (wave.n_plain == 0) {
@@ -6094,10 +6128,7 @@ bool test_muse_tree_wave() {
   if (unseeded_a.sampling_seed == unseeded_b.sampling_seed ||
       unseeded_a.rng() != std::mt19937_64{unseeded_a.sampling_seed}()) return false;
   if (tree_job_eligible(first, true)) return false;
-  first.req.stop_seqs = {"stop"};
-  if (tree_job_eligible(first, false)) return false;
-  first.req.stop_seqs.clear();
-  first.req.offered_tool_names = {"read_file"};
+  first.req.stop_seqs = {"stop"};  // from here on, the caller that cannot draft
   if (tree_job_eligible(first, false)) return false;
   {
     ParsedChatRequest sampled = seeded;
@@ -6119,7 +6150,7 @@ bool test_muse_tree_wave() {
     if (reverse.can_resume()) return false;
   }
 
-  // A tool caller may be anywhere in a non-contiguous, rotated wave.
+  // A caller that cannot draft may be anywhere in a non-contiguous, rotated wave.
   const std::array<int32_t, 8> ids{19, 0, 12, 4, 6, 8, 7, 2};
   std::array<const SamplingConfig*, 8> choices{};
   for (size_t n = 2; n <= ids.size(); ++n) {
