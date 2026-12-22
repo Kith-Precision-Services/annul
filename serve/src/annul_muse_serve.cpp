@@ -964,6 +964,12 @@ MuseParsedOutput parse_muse_channels(
   return out;
 }
 
+// What an answer says it ended by, streamed or not. Calls name it only when the mind itself stopped: at the token limit
+// the last of them may be cut, and `length` is how the reader knows.
+std::string finish_of(bool has_calls, const std::string& reason) {
+  return has_calls && reason == "stop" ? "tool_calls" : reason;
+}
+
 // Incremental O(N) streaming parser for Muse Glimmer 1.5 channels.
 // Emits live deltas for `reasoning` (to=self), `content` (to=user), and complete `tool_calls`.
 class MuseStreamChannelParser {
@@ -3816,7 +3822,7 @@ class MuseScheduler {
       int32_t final_n_gen,
       std::vector<std::string>& events) {
     push_sse_delta(job, tail_delta, events);
-    const std::string fr = job.had_tool_call ? "tool_calls" : finish_reason;
+    const std::string fr = finish_of(job.had_tool_call, finish_reason);
     std::ostringstream oss;
     oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
         << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
@@ -8012,7 +8018,7 @@ int main(int argc, char** argv) {
       if (!job->req.stop_seqs.empty()) {
         if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
       }
-      if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
+      finish_reason = finish_of(!parsed.tool_calls.empty(), finish_reason);
 
       res.http_status = 200;
       res.body = format_muse_chat_completion_json(
