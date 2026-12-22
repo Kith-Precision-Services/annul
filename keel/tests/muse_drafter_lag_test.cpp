@@ -107,6 +107,14 @@ struct Seat {
     return r;
   }
 
+  // On slot 2, from nothing: no page of its own, and none taken from another slot.
+  Read afresh(const Toks& prompt) {
+    Read r;
+    engine.reset_slot(2);
+    assert(engine.prefill_slot(2, prompt, r.next, &r.logits, err));
+    return r;
+  }
+
   // Slots 0 and 1 each say one token, in one batch. Returns what comes next.
   Toks tick(const Toks& at, bool resume_sampled) {
     Toks next;
@@ -181,21 +189,21 @@ void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
   const Toks turn = join(join(asked, said), page(3, 5));
   const auto warm = s.read(0, turn);
   assert(warm.warm == 100);                              // the target's whole page
-  assert_same_mind(warm, s.read(2, turn));               // as read afresh
+  assert_same_mind(warm, s.afresh(turn));               // as read afresh
   assert(!s.engine.slot_dflash2_synced(0));              // its assistant has 3 rows of 8
   assert(s.refuses_to_draft(0, warm.next));
   std::printf("[PASS] a long answer written in company keeps the page, and its assistant waits\n");
 
   // Five more rows make a whole window; the drafts then agree with the target alone.
   Toks more = s.write_alone(0, warm.next, 4);
-  const int32_t fifth = s.read(2, join(turn, more)).next;
+  const int32_t fifth = s.afresh(join(turn, more)).next;
   assert(s.refuses_to_draft(0, fifth));                  // 7 rows of 8
   more = join(more, s.write_alone(0, fifth, 1));
   assert(s.engine.slot_dflash2_synced(0));
   int32_t anchor = 0;
   const Toks all = join(turn, more);
   {
-    const auto again = s.read(2, all);
+    const auto again = s.afresh(all);
     anchor = again.next;
   }
   const Toks plain = s.write_alone(2, anchor, 12);
@@ -269,7 +277,7 @@ void test_a_short_answer_in_company_is_cut_back_to_the_assistant(Seat& s) {
   const auto r = s.read(0, turn);
   assert(r.warm == 60);
   assert(s.engine.slot_dflash2_synced(0));
-  assert_same_mind(r, s.read(2, turn));
+  assert_same_mind(r, s.afresh(turn));
   std::printf("[PASS] a short answer in company is read again, and the assistant is whole\n");
 }
 
@@ -285,7 +293,7 @@ void test_a_branch_waits_for_its_own_window(Seat& s) {
   const auto r = s.read(0, branch);
   assert(r.warm == 104);
   assert(!s.engine.slot_dflash2_synced(0));
-  assert_same_mind(r, s.read(2, branch));
+  assert_same_mind(r, s.afresh(branch));
   std::printf("[PASS] a branch waits for a window of its own\n");
 }
 
@@ -300,7 +308,7 @@ void test_rows_the_assistant_lost_never_count(Seat& s) {
   const Toks branch = join(Toks(asked.begin(), asked.end()), join(Toks(said.begin(), said.begin() + 20), page(4, 6)));
   const auto r = s.read(0, branch);
   assert(r.warm == 620);
-  assert_same_mind(r, s.read(2, branch));
+  assert_same_mind(r, s.afresh(branch));
   assert(!s.engine.slot_dflash2_synced(0));
   Toks rest = s.write_alone(0, r.next, 467);
   assert(!s.engine.slot_dflash2_synced(0));  // 471 rows of 472
@@ -349,8 +357,10 @@ int main(int argc, char** argv) {
   return 0;
 #endif
   const auto on_a_fresh_seat = [&](void (*test)(Seat&), const Shape& shape = {}) {
-    Seat s(shape, hsaco);
-    test(s);
+    run_isolated([&] {
+      Seat s(shape, hsaco);
+      test(s);
+    });
   };
   on_a_fresh_seat(test_alone_nothing_changes);
   if (argc > 1 && std::string_view(argv[1]) == "--alone") return 0;
