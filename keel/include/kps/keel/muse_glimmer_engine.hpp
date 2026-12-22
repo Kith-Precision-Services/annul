@@ -1270,10 +1270,11 @@ class MuseGlimmerEngine {
     bool drafter = false;  // the assistant's history is whole there too
   };
 
-  // The assistant's history can end behind the target's, since a plain batch does not feed it. The page is cut
-  // back to the assistant while both rings still reach that far. Past that the target's own page is kept, and the
-  // assistant rebuilds its window from the tokens that follow.
-  [[nodiscard]] PageReuse page_reuse(int32_t slot_id, std::span<const int32_t> tokens) const noexcept {
+  // The assistant's history can end behind the target's, since a plain batch does not feed it. For a request that
+  // may draft, the page is cut back to the assistant while both rings still reach that far. Otherwise the target's
+  // own page is kept, and the assistant rebuilds its window from the tokens that follow.
+  [[nodiscard]] PageReuse page_reuse(int32_t slot_id, std::span<const int32_t> tokens,
+                                     bool may_draft = true) const noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return {};
     const auto& s = slots_[static_cast<size_t>(slot_id)];
     const auto& cached = s.cached_tokens;
@@ -1306,7 +1307,8 @@ class MuseGlimmerEngine {
       const size_t both = std::min(common, static_cast<size_t>(std::max(0, s.df_ctx_pos)));
       const size_t df_w = static_cast<size_t>(std::max(0, df_cfg_.sliding_window));
       const size_t df_c = (df_swa_ring_cap_ > 0) ? static_cast<size_t>(df_swa_ring_cap_) : df_w;
-      if (both > 0 && ring_intact(both, tgt_w, tgt_c, s.swa_from) && ring_intact(both, df_w, df_c, s.df_from)) {
+      if (both > 0 && (may_draft || both == common) &&
+          ring_intact(both, tgt_w, tgt_c, s.swa_from) && ring_intact(both, df_w, df_c, s.df_from)) {
         return {static_cast<int32_t>(both), true};
       }
     }
@@ -1315,8 +1317,9 @@ class MuseGlimmerEngine {
     return {static_cast<int32_t>(common), false};
   }
 
-  [[nodiscard]] int32_t reusable_prefix_len(int32_t slot_id, std::span<const int32_t> tokens) const noexcept {
-    return page_reuse(slot_id, tokens).tokens;
+  [[nodiscard]] int32_t reusable_prefix_len(int32_t slot_id, std::span<const int32_t> tokens,
+                                            bool may_draft = true) const noexcept {
+    return page_reuse(slot_id, tokens, may_draft).tokens;
   }
 
   void shutdown() {
@@ -1575,17 +1578,19 @@ class MuseGlimmerEngine {
       int32_t& out_next_tok,
       int32_t& out_cached_tokens,
       std::vector<float>* out_last_logits,
-      std::string& err) {
+      std::string& err,
+      bool may_draft = true) {
 #if ANNUL_MUSE_HAS_GPU
     last_prefix_clone_ms_ = 0.0;
 #endif
-    PageReuse kept = page_reuse(slot_id, full_prompt_tokens);
+    PageReuse kept = page_reuse(slot_id, full_prompt_tokens, may_draft);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     if (k_.kv_clone_2d != nullptr && k_.kv_clone_ring != nullptr) {
       int32_t donor_slot = -1;
       int32_t snap_idx = -1;
-      const PageReuse found = find_best_external_prefix(slot_id, full_prompt_tokens, donor_slot, snap_idx);
+      const PageReuse found = find_best_external_prefix(
+          slot_id, full_prompt_tokens, may_draft, donor_slot, snap_idx);
       if (found.tokens > kept.tokens + 32) {
         if (!clone_kv_prefix_to_slot(slot_id, donor_slot, snap_idx, found.drafter,
                                      full_prompt_tokens.first(static_cast<size_t>(found.tokens)), err)) {
@@ -5823,6 +5828,7 @@ class MuseGlimmerEngine {
   [[nodiscard]] PageReuse find_best_external_prefix(
       int32_t dst_slot,
       std::span<const int32_t> tokens,
+      bool may_draft,
       int32_t& out_donor_slot,
       int32_t& out_snap_idx) const noexcept {
     out_donor_slot = -1;
@@ -5831,7 +5837,7 @@ class MuseGlimmerEngine {
     // 1. Check ALL other slots (both ACTIVE decoding slots and IDLE slots!).
     for (int32_t d = 0; d < static_cast<int32_t>(slots_.size()); ++d) {
       if (d == dst_slot) continue;
-      const PageReuse r = page_reuse(d, tokens);
+      const PageReuse r = page_reuse(d, tokens, may_draft);
       if (r.tokens > best.tokens) {
         best = r;
         out_donor_slot = d;
