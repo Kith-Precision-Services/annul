@@ -306,6 +306,16 @@ void test_the_calls_we_lost() {
   meant("grep", "grep {\"pattern\": \"title\", \"path\": \"src/\"}", R"({"pattern": "title", "path": "src/"})");
   meant("grep", "grep{\"pattern\":\"emitEvent\",\"path\":\"src/bus/\"}", R"({"pattern":"emitEvent","path":"src/bus/"})");
   meant("grep", "<tool_call>grep({\"pattern\": \"title\"})</tool_call>", R"({"pattern": "title"})");
+  // The same calls with each value on its own lines: one newline beside each tag is the form's, and never more.
+  meant("grep", "<function=grep>\n<parameter=pattern>\nfunction decodeJwt\n</parameter>\n<parameter=path>\nsrc/auth/\n</parameter>\n</function>",
+        R"({"pattern":"function decodeJwt","path":"src/auth/"})");
+  meant("read_file", "<parameter name=path>\npackage.json\n</parameter>", R"({"path":"package.json"})");
+  meant("read_file", "<path>\nsrc/main.py</path>", R"({"path":"src/main.py"})");
+  meant("read_file", "<path>src/main.py\n</path>", R"({"path":"src/main.py"})");
+  meant("read_file", "<path>\n</path>", R"({"path":""})");
+  meant("grep", "<atem=\"grep\">\n<atem=\"pattern\">\nbuildQuery\n</atem=\"pattern\">\n</atem:invoke>", R"({"pattern":"buildQuery"})");
+  meant("write_file", "<path>\nlib/noop.ts\n</path>\n<content>\n\n  export function noop() {}\t\r\n\n\n</content>",
+        R"({"path":"lib/noop.ts","content":"\n  export function noop() {}\t\r\n\n"})");
   // Kept as she wrote them: a frame no form has, words beside the call, two calls in one.
   for (const auto& [name, message] : std::vector<std::pair<std::string, std::string>>{
            {"grep", "<grep, {\n\"pattern\": \"emitEvent\",\n\"path\": \"src/bus/\"\n}>"},
