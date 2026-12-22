@@ -12,6 +12,7 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/rendered_prompt.hpp"
 #include "kps/serve/slot_choice.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 
@@ -1093,8 +1094,8 @@ class MuseStreamChannelParser {
 using kps::serve::ToolChoiceMode;
 
 struct ParsedChatRequest {
-  std::string prompt_str;
-  size_t first_message_bytes = 0;  // where, in prompt_str, the first message past the system opening ends
+  kps::serve::RenderedPrompt opening;  // the system words and the first message after them
+  kps::serve::RenderedPrompt rest;     // from the next start token to the end
   std::string effort;
   int32_t max_tokens = 8192;
   SamplingConfig sampling{};
@@ -2918,22 +2919,22 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   auto mit = root.find("messages");
   if (mit == root.end()) throw std::runtime_error("missing messages field");
   std::vector<std::string> sys_parts;
-  std::ostringstream conv;
-  std::streamoff first_message_bytes = 0;
+  kps::serve::RenderedPrompt first_message;
   for (auto mview : kps::serve::native_json_wire::array(mit->second)) {
     auto mobj = kps::serve::native_json_wire::object(mview);
     std::string role = mobj.count("role") ? kps::serve::native_json_wire::string(mobj["role"]) : "";
     std::string content = mobj.count("content") ? extract_message_content(mobj["content"]) : "";
+    auto& conv = first_message.size() == 0 ? first_message : req.rest;
     if (role == "system" || role == "developer") {
       if (!content.empty()) sys_parts.push_back(content);
     } else if (role == "user") {
-      conv << "<|start|>user<|message|>" << content << "<|eot|>";
+      conv.tmpl("<|start|>user<|message|>").content(content).tmpl("<|eot|>");
     } else if (role == "assistant") {
       bool emitted = false;
       if (auto r_it = mobj.find("reasoning_content"); r_it != mobj.end() && r_it->second != "null") {
         const std::string rc = kps::serve::native_json_wire::string(r_it->second);
         if (!rc.empty()) {
-          conv << "<|start|>assistant to=self<|message|>" << rc << "<|eom|>";
+          conv.tmpl("<|start|>assistant to=self<|message|>").content(rc).tmpl("<|eom|>");
           emitted = true;
         }
       }
@@ -2941,7 +2942,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
         auto tc_arr = kps::serve::native_json_wire::array(tc_it->second);
         if (!tc_arr.empty()) {
           if (!content.empty()) {
-            conv << "<|start|>assistant to=commentary<|message|>" << content << "<|eom|>";
+            conv.tmpl("<|start|>assistant to=commentary<|message|>").content(content).tmpl("<|eom|>");
             content.clear();
           }
           for (size_t ti = 0; ti < tc_arr.size(); ++ti) {
@@ -2952,24 +2953,23 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
               const std::string args = (fn.count("arguments") && fn["arguments"] != "null")
                                            ? kps::serve::native_json_wire::string(fn["arguments"]) : "{}";
               const char* end_tok = (ti + 1 < tc_arr.size()) ? "<|eom|>" : "<|eot|>";
-              conv << "<|start|>assistant to=" << nm << "<|message|>" << args << end_tok;
+              conv.tmpl("<|start|>assistant to=").content(nm).tmpl("<|message|>").content(args).tmpl(end_tok);
               emitted = true;
             }
           }
         }
       }
       if (!content.empty() || !emitted) {
-        conv << "<|start|>assistant to=user<|message|>" << content << "<|eot|>";
+        conv.tmpl("<|start|>assistant to=user<|message|>").content(content).tmpl("<|eot|>");
       }
     } else if (role == "tool") {
       std::string tname = (mobj.count("name") && mobj["name"] != "null")
                               ? kps::serve::native_json_wire::string(mobj["name"]) : "tool";
-      conv << "<|start|>tool " << tname << "<|message|><tool_output name=\"" << tname
-           << "\">\n" << content << "\n</tool_output><|eot|>";
+      conv.tmpl("<|start|>tool ").content(tname).tmpl("<|message|><tool_output name=\"").content(tname);
+      conv.tmpl("\">\n").content(content).tmpl("\n</tool_output><|eot|>");
     } else {
       throw std::runtime_error("unsupported message role: " + role);
     }
-    if (first_message_bytes == 0) first_message_bytes = conv.tellp();
   }
   if (!tools_block.empty()) sys_parts.push_back(std::move(tools_block));
   if (req.tool_choice == ToolChoiceMode::None && had_tools_field) {
@@ -2977,19 +2977,16 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   }
   sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
 
-  std::ostringstream full;
-  full << "<|begin_of_text|><|start|>system<|message|>";
+  req.opening.tmpl("<|begin_of_text|><|start|>system<|message|>");
   for (size_t i = 0; i < sys_parts.size(); ++i) {
-    if (i > 0) full << "\n\n";
-    full << sys_parts[i];
+    if (i > 0) req.opening.tmpl("\n\n");
+    req.opening.content(sys_parts[i]);
   }
-  full << "<|eot|>";
-  req.first_message_bytes = static_cast<size_t>(full.tellp() + first_message_bytes);
-  full << conv.str() << "<|start|>assistant";
+  req.opening.tmpl("<|eot|>").append(first_message);
+  req.rest.tmpl("<|start|>assistant");
   if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
-    full << " to=" << req.forced_tool_name << "<|message|>";
+    req.rest.tmpl(" to=").content(req.forced_tool_name).tmpl("<|message|>");
   }
-  req.prompt_str = full.str();
   return req;
 }
 
@@ -3010,16 +3007,13 @@ struct EncodedPrompt {
   int32_t first_message_end = 0;
 };
 
-// Encoded in two parts, cut where the first message ends. The second part opens with a start token, so the two
-// parts' tokens are the whole prompt's, and the tokenizer itself says where the message ends.
+// The rest opens with a start token, so its tokens and the opening's are the whole prompt's, and the tokenizer
+// itself says where the first message ends.
 EncodedPrompt encode_prompt(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req) {
   EncodedPrompt out;
-  const std::string_view whole(req.prompt_str);
-  for (const auto part : {whole.substr(0, req.first_message_bytes), whole.substr(req.first_message_bytes)}) {
+  for (const auto* part : {&req.opening, &req.rest}) {
     out.first_message_end = static_cast<int32_t>(out.toks.size());
-    for (const auto id : kps::keel::tokenize(tok, std::string(part), /*add_special=*/false, /*parse_special=*/true)) {
-      out.toks.push_back(static_cast<int32_t>(id));
-    }
+    for (const auto id : part->encode(tok, /*add_special=*/false)) out.toks.push_back(static_cast<int32_t>(id));
   }
   return out;
 }
