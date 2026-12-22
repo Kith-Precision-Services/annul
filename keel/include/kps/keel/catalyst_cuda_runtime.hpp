@@ -75,11 +75,38 @@ inline constexpr int kCuDevAttrComputeCapabilityMinor = 76;
 inline constexpr int kCuDevAttrMaxSharedMemPerBlockOptin = 97;
 inline constexpr int kCuFuncAttrMaxDynamicSharedSizeBytes = 8;
 
+static constexpr int kCuLaunchAttrProgrammaticStreamSerialization = 6;
+
+union CUlaunchAttributeValue {
+  char pad[64];
+  int programmaticStreamSerializationAllowed;
+};
+
+struct CUlaunchAttribute {
+  int id;
+  char pad[8 - sizeof(int)];
+  CUlaunchAttributeValue value;
+};
+
+struct CUlaunchConfig {
+  unsigned int gridDimX;
+  unsigned int gridDimY;
+  unsigned int gridDimZ;
+  unsigned int blockDimX;
+  unsigned int blockDimY;
+  unsigned int blockDimZ;
+  unsigned int sharedMemBytes;
+  CUstream hStream;
+  CUlaunchAttribute* attrs;
+  unsigned int numAttrs;
+};
+
 struct CudaKernelInfo {
   std::string name;
   std::string symbol;
   CUfunction func = nullptr;
   uint32_t dynamic_smem_bytes = 0;
+  bool pdl_wait_ready = false;
 };
 
 struct CudaModule {
@@ -260,6 +287,7 @@ class CudaRuntime {
     auto opt_sym = [&](auto& fn, const char* name) {
       fn = reinterpret_cast<std::decay_t<decltype(fn)>>(::dlsym(dl_, name));
     };
+    opt_sym(cuLaunchKernelEx_, "cuLaunchKernelEx");
     opt_sym(cuMemGetAllocationGranularity_, "cuMemGetAllocationGranularity");
     opt_sym(cuMemAddressReserve_, "cuMemAddressReserve");
     opt_sym(cuMemAddressFree_, "cuMemAddressFree");
@@ -324,6 +352,8 @@ class CudaRuntime {
         vmm_available_ = true;
       }
     }
+    pdl_disabled_ = (std::getenv("ANNUL_DISABLE_PDL") != nullptr &&
+                     std::string(std::getenv("ANNUL_DISABLE_PDL")) == "1");
     initialized_ = true;
     return true;
   }
@@ -350,6 +380,8 @@ class CudaRuntime {
     return "sm_" + std::to_string(cc_major_) + std::to_string(cc_minor_);
   }
   [[nodiscard]] int sm_count() const noexcept { return sm_count_; }
+  [[nodiscard]] int cc_major() const noexcept { return cc_major_; }
+  [[nodiscard]] int cc_minor() const noexcept { return cc_minor_; }
   [[nodiscard]] int warp_size() const noexcept { return warp_size_; }
   [[nodiscard]] size_t total_vram_bytes() const noexcept { return total_vram_bytes_; }
   [[nodiscard]] size_t free_vram_bytes() const noexcept { return free_vram_bytes_; }
@@ -474,10 +506,25 @@ class CudaRuntime {
         info.name = s;
         info.symbol = s;
         info.func = fn;
-        // Opt-in extended dynamic shared memory if needed by FlashAttn kernels.
+        // Opt-in extended dynamic shared memory if needed by FlashAttn / large-tile kernels.
         if (s.find("gqa3_q32_k64") != std::string::npos && max_optin_smem_ >= 65536) {
           (void)cuFuncSetAttribute_(fn, kCuFuncAttrMaxDynamicSharedSizeBytes, 65536);
           info.dynamic_smem_bytes = 65536u;
+        } else if (s.find("had128s4_mlp_gu_swiglu_iu4_m128") != std::string::npos) {
+          if (max_optin_smem_ >= 100864) {
+            (void)cuFuncSetAttribute_(fn, kCuFuncAttrMaxDynamicSharedSizeBytes, 100864);
+            info.dynamic_smem_bytes = 100864u;
+          } else {
+            continue;  // Skip exposing m128 fused MLP on GPUs with <98.5 KiB opt-in SMEM.
+          }
+        }
+        // Only enable Blackwell/Hopper PDL (programmatic stream serialization) on kernels
+        // that explicitly execute griddepcontrol.wait before reading producer-written memory.
+        if (s == "k_muse_had128s4_wmma128x128_iu4" ||
+            s == "k_muse_had128s4_wmma128x128_iu4_m128" ||
+            s == "k_muse_had128s4_mlp_gu_swiglu_iu4" ||
+            s == "k_muse_had128s4_mlp_gu_swiglu_iu4_m128") {
+          info.pdl_wait_ready = true;
         }
         out.kernels.push_back(std::move(info));
       }
@@ -621,8 +668,23 @@ class CudaRuntime {
       uint16_t bz,
       void** arg_ptrs,
       std::string& err) {
-    const CUresult rc = cuLaunchKernel_(
-        k.func, gx, gy, gz, bx, by, bz, k.dynamic_smem_bytes, stream_, arg_ptrs, nullptr);
+    CUresult rc = kCudaSuccess;
+    if (k.pdl_wait_ready && cc_major_ >= 9 && cuLaunchKernelEx_ != nullptr && !pdl_disabled_) {
+      CUlaunchAttribute attr{};
+      attr.id = kCuLaunchAttrProgrammaticStreamSerialization;
+      attr.value.programmaticStreamSerializationAllowed = 1;
+      CUlaunchConfig cfg{};
+      cfg.gridDimX = gx; cfg.gridDimY = gy; cfg.gridDimZ = gz;
+      cfg.blockDimX = bx; cfg.blockDimY = by; cfg.blockDimZ = bz;
+      cfg.sharedMemBytes = k.dynamic_smem_bytes;
+      cfg.hStream = stream_;
+      cfg.attrs = &attr;
+      cfg.numAttrs = 1u;
+      rc = cuLaunchKernelEx_(&cfg, k.func, arg_ptrs, nullptr);
+    } else {
+      rc = cuLaunchKernel_(
+          k.func, gx, gy, gz, bx, by, bz, k.dynamic_smem_bytes, stream_, arg_ptrs, nullptr);
+    }
     if (rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuLaunchKernel(" + k.name + ") failed rc=" + std::to_string(rc);
       return false;
@@ -715,6 +777,7 @@ class CudaRuntime {
   size_t vmm_granularity_ = 0;
   bool vmm_available_ = false;
   bool initialized_ = false;
+  bool pdl_disabled_ = false;
 
   CUresult (*cuInit_)(unsigned int) = nullptr;
   CUresult (*cuDeviceGetCount_)(int*) = nullptr;
@@ -742,6 +805,8 @@ class CudaRuntime {
       CUfunction, unsigned int, unsigned int, unsigned int,
       unsigned int, unsigned int, unsigned int,
       unsigned int, CUstream, void**, void**) = nullptr;
+  CUresult (*cuLaunchKernelEx_)(
+      const CUlaunchConfig*, CUfunction, void**, void**) = nullptr;
   CUresult (*cuStreamBeginCapture_)(CUstream, int) = nullptr;
   CUresult (*cuStreamEndCapture_)(CUstream, CUgraph*) = nullptr;
   CUresult (*cuGraphInstantiate_)(CUgraphExec*, CUgraph, uint64_t) = nullptr;
