@@ -3411,7 +3411,7 @@ struct EncodedPrompt {
 
 // Encoded in two parts, cut where the first message ends. The second part opens with a start token, so the two
 // parts' tokens are the whole prompt's, and the tokenizer itself says where the message ends.
-EncodedPrompt encode_prompt(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req) {
+[[maybe_unused]] EncodedPrompt encode_prompt(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req) {
   auto page = encode_muse_page(tok, req, /*day=*/0);
   return {std::move(page.toks), page.opening_end};
 }
