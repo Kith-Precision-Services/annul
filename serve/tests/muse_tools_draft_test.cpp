@@ -123,6 +123,18 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
     Rule r("");
     assert(r.draft(" to=read_file<|message|>") && !r.draft("<atem:invoke name=\"write_file\">"));
   }
+  // A tag spelled inside a value is text, whatever name it holds. After the value, the rule holds again.
+  for (const char* value : {"<atem:invoke name=\"read_file\"><atem:parameter name=\"input\">say <atem:invoke name=\"other\"> and "
+                            "<function name=\"x\">, as in <atem:invoke name=\"y\"></atem:invoke></atem:parameter></atem:invoke>",
+                            "{\"input\":\"<atem:invoke name=\\\"other\\\">\"}", "plain words, then <atem:invoke name=\"other\">"}) {
+    Rule r("");
+    assert(r.draft(" to=read_file<|message|>") && r.draft(value));
+  }
+  {
+    Rule r("");
+    assert(r.draft(" to=read_file<|message|><atem:invoke name=\"read_file\"><atem:parameter name=\"input\">a</atem:parameter></atem:invoke>"));
+    assert(!r.draft("<atem:invoke name=\"write_file\">"));
+  }
   {
     Rule r(R"("parallel_tool_calls":false,)");
     assert(r.draft(" to=read_file<|message|>") && r.draft(word) && !r.draft(eom) && r.sample(eom) != eom && r.draft(eot));

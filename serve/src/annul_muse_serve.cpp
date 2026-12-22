@@ -1416,6 +1416,7 @@ class MuseToolConstraint {
         state_ = State::InBody;
         trie_node_ = 0;
         body_tokens_ = 0;
+        value_ = Value::Unknown;
         body_tail_.clear();
         in_atem_invoke_tag_ = false;
       } else if (next >= 0) {
@@ -1440,6 +1441,7 @@ class MuseToolConstraint {
       after_eom_ = true;
       trie_node_ = 0;
       body_tokens_ = 0;
+      value_ = Value::Unknown;
       body_tail_.clear();
       in_atem_invoke_tag_ = false;
     } else if (current_tag_ >= 0 && !ends_turn(tid)) {
@@ -1473,6 +1475,7 @@ class MuseToolConstraint {
     trie_node_ = 0;
     current_tag_ = kTagUser;
     body_tokens_ = 0;
+    value_ = Value::Unknown;
     body_tail_.clear();
     in_atem_invoke_tag_ = false;
     refused_ = false;
@@ -1481,7 +1484,38 @@ class MuseToolConstraint {
     atem_tries_.clear();
   }
 
+  // What a call hands over is text: a tag spelled in it is not a call. True while the body stands in such a value, or
+  // when the body is one: JSON, or words with no tag at their head.
+  bool in_value() {
+    if (value_ == Value::Unknown) {
+      const size_t head = body_tail_.find_first_not_of(" \t\r\n");
+      if (head == std::string::npos) return true;
+      value_ = body_tail_[head] == '<' ? Value::Outside : Value::Whole;
+    }
+    if (value_ == Value::Inside) {
+      static constexpr std::string_view kClose = "parameter>";
+      size_t end = body_tail_.find("</atem:parameter>");
+      if (end == std::string::npos) end = body_tail_.find("</parameter>");
+      if (end != std::string::npos) {
+        body_tail_.erase(0, body_tail_.find(kClose, end) + kClose.size());
+        value_ = Value::Outside;
+      }
+    }
+    if (value_ == Value::Outside && !in_atem_invoke_tag_) {
+      size_t open = body_tail_.find("<atem:parameter");
+      if (open == std::string::npos) open = body_tail_.find("<parameter");
+      if (open != std::string::npos && open < find_invoke_open(body_tail_, 0)) {
+        body_tail_.erase(0, open);
+        value_ = Value::Inside;
+      }
+    }
+    if (value_ != Value::Whole && value_ != Value::Inside) return false;
+    if (body_tail_.size() > 32) body_tail_.erase(0, body_tail_.size() - 32);
+    return true;
+  }
+
   bool scan_atem_name_trigger() {
+    if (in_value()) return false;
     if (!in_atem_invoke_tag_) {
       const size_t inv = find_invoke_open(body_tail_, 0);
       if (inv == std::string::npos) {
@@ -1525,6 +1559,8 @@ class MuseToolConstraint {
   int32_t current_tag_{kTagUser};
   int32_t body_tokens_{0};
   std::string body_tail_;
+  enum class Value : uint8_t { Unknown, Outside, Inside, Whole };
+  Value value_{Value::Unknown};
   bool in_atem_invoke_tag_{false};
   bool refused_{false};  // a drafted word was refused, so the next is sampled behind the mask
   kps::serve::ToolNameTrie init_trie_;
