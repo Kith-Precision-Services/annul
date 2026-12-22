@@ -12,6 +12,7 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/spelled_call.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 #include "kps/serve/tool_value.hpp"
 
@@ -844,6 +845,22 @@ size_t find_invoke_close(std::string_view body, size_t from, size_t* out_len) {
   return c2;
 }
 
+// A value's text as the JSON its tool's schema means.
+std::string muse_value_json(std::string_view schema, const std::string& name, std::string_view text) {
+  const auto json = kps::serve::tool_value_as_json(schema, name, text);
+  return json ? *json : "\"" + json_escape(text) + "\"";
+}
+
+// The fields of a call as one JSON object, left open when the call was cut.
+std::string muse_arguments_json(const std::vector<std::pair<std::string, std::string>>& values, bool whole) {
+  std::string args = "{";
+  for (const auto& [name, value] : values) {
+    if (args.size() > 1) args += ',';
+    args += "\"" + json_escape(name) + "\":" + value;
+  }
+  return whole ? args + "}" : args;
+}
+
 // The arguments of one <atem:invoke> (or <function>) block, read value by value from `pos`, so that nothing written
 // inside a value is taken for the form around it. The tool's own schema says what each value is. `pos` ends past the block.
 // `unread`: the block holds words this form has no place for, a tag spelled another way or a body with no values at all.
@@ -858,7 +875,9 @@ std::string read_atem_arguments(std::string_view body, size_t& pos, std::string_
     const size_t next = find_invoke_open(body, pos);
     const size_t param = body.find(kOpen, pos);
     if (param == std::string_view::npos || std::min(close, next) < param) {  // its close, or the next call begins
-      whole = whole || std::min(close, next) != std::string_view::npos;
+      const bool ends = std::min(close, next) != std::string_view::npos;
+      whole = whole || ends;
+      unread = !ends && values.empty();  // opened, and no more
       beside += body.substr(pos, std::min({close, next, body.find("</atem:function_calls>", pos), body.size()}) - pos);
       pos = close < next ? close + close_len : std::min(next, body.size());
       break;
@@ -889,25 +908,19 @@ std::string read_atem_arguments(std::string_view body, size_t& pos, std::string_
       continue;
     }
     const std::string_view text = body.substr(from, to - from);
-    const auto json = cut_here ? std::nullopt : kps::serve::tool_value_as_json(schema, name, text);
-    std::string value = json ? *json : "\"" + json_escape(text) + (cut_here ? "" : "\"");
+    std::string value = cut_here ? "\"" + json_escape(text) : muse_value_json(schema, name, text);
     const auto said = std::find_if(values.begin(), values.end(), [&](const auto& v) { return v.first == name; });
     if (said != values.end()) said->second = std::move(value);  // said twice, the last stands, and a key is written once
     else values.emplace_back(name, std::move(value));
   }
-  unread = beside.find('<') != std::string::npos ||
+  unread = unread || beside.find('<') != std::string::npos ||
            (values.empty() && beside.find_first_not_of(" \n\r\t") != std::string::npos);
-  std::string args = "{";
-  for (const auto& [name, value] : values) {
-    if (args.size() > 1) args += ',';
-    args += "\"" + json_escape(name) + "\":" + value;
-  }
-  return whole ? args + "}" : args;
+  return muse_arguments_json(values, whole);
 }
 
 // One message to a tool, as OpenAI tool calls: Muse's own <atem:function_calls> block (its <function name=...> and bare
-// <atem:parameter> spellings too), a JSON object as she wrote it, or one raw text. A block not read whole goes on as the
-// text it is, for the reader to see, never as arguments with something missing. `cut`: the token limit fell inside the
+// <atem:parameter> spellings too), a JSON object as she wrote it, another form's tags where they are plainly this call, or
+// one raw text. A body not read whole goes on as the text it is, for the reader to see, never with something missing. `cut`: the token limit fell inside the
 // message. Its arguments are then left open where she stopped, so no reader takes them for a whole call.
 void append_muse_tool_calls(
     const std::string& recipient,
@@ -946,6 +959,12 @@ void append_muse_tool_calls(
     }
     if (dst.size() > before && !unread) return;
     dst.resize(before);
+    if (const auto call = cut ? std::nullopt : kps::serve::read_spelled_call(body, recipient, schema_of(recipient))) {
+      std::vector<std::pair<std::string, std::string>> values;
+      for (const auto& [name, text] : call->fields) values.emplace_back(name, muse_value_json(schema_of(recipient), name, text));
+      dst.push_back({recipient, call->object.empty() ? muse_arguments_json(values, /*whole=*/true) : call->object});
+      return;
+    }
   }
   dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + (cut ? "" : "\"}")});
 }

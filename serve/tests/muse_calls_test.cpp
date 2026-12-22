@@ -162,12 +162,15 @@ void test_each_call_keeps_its_own() {
   const auto on = [&](const std::string& message) {
     return std::vector<std::pair<std::string, std::string>>{{"read", "{\"input\":\"" + json_escape(message) + "\"}"}};
   };
-  for (const std::string inside : {"<tool:parameter name=\"path\">a</tool:parameter>\n", "{\"path\": \"a\"}\n", "<atem:parameter>a</atem:parameter>\n",
-                                   "<atem:parameter name=\"n\">1</atem:parameter>\n<parameter name=\"path\">a</parameter>\n"}) {
+  for (const std::string inside : {"<tool:parameter name=\"where\">a</tool:parameter>\n", "{\"where\": \"a\"}\n", "<atem:parameter>a</atem:parameter>\n",
+                                   "<atem:parameter name=\"n\">1</atem:parameter>\n<parameter name=\"where\">a</parameter>\n"}) {
     const std::string message = invoke("read", inside);
     calls(message, on(message.substr(message.find("<|message|>") + 11)));
   }
   calls(invoke("read", ""), {{"read", "{}"}});  // a tool that takes nothing
+  for (const std::string stopped : {"<function name=read>", "<atem:function_calls>\n<atem:invoke name=\"read\">\n"}) {  // opened, and no more
+    calls("<|start|>assistant to=read<|message|>" + stopped, on(stopped));
+  }
   calls(open + param("n", "1") + "<atem:parameter name=\"path\"", on(open.substr(open.find("<|message|>") + 11) + param("n", "1") + "<atem:parameter name=\"path\""));
   calls("<|start|>assistant to=read<|message|>" + param("path", "a") + "</atem:invoke>\n</atem:function_calls>", {{"read", R"({"path":"a"})"}});
   // A file may speak of the form itself.
@@ -223,26 +226,111 @@ void test_every_spelling_arrives() {
   one("look", input, input);
   one("find", R"({"arguments": {"query": "a"}})", R"({"arguments": {"query": "a"}})");  // her own JSON, byte for byte
 
-  // Seen, and not a spelling of the form: she wrote it, so the reader gets it. It never arrives as {}.
-  for (const std::string& message : {
-           std::string(R"(<tool:parameter name="query">MAX_RETRIES</atem:parameter>)"),
-           std::string(R"(<tool_call>{"name": "find", "arguments": {"query": "bus", "limit": 10}}</tool_call>)"),
-           std::string(R"(<tool_call>{"name": "find", "arguments": {"query": "bus"}})"),
-           std::string("<tool_call name=\"find\">\n<arguments>{\"query\": \"bus\"}</arguments>\n</tool_call>"),
-           std::string("query: bus")}) {
-    as_written("find", message);
-  }
+  // Seen, in another form's tags: the call she plainly meant, in any frame, closed or not.
+  const std::string bus = R"({"query":"bus"})";
   for (const std::string inside : {R"(<tool:parameter name="query">bus</tool:parameter>)", R"(<tool:parameter name="query">bus</atem:parameter>)",
-                                   R"(<parameter name="query">bus</parameter>)", "<parameter=query>bus</parameter>", "<query>bus</query>",
-                                   "<atem:query>bus</atem:query>", R"({"query": "bus"})", "bus", "<atem:parameter>bus</atem:parameter>"}) {
+                                   R"(<parameter name="query">bus</parameter>)", "<parameter name=query>bus</parameter>", "<parameter=query>bus</parameter>",
+                                   "<query>bus</query>", "<atem:query>bus</atem:query>", R"({"query":"bus"})"}) {
     for (const std::string gap : {"", "\n"}) {
-      as_written("find", open + "find\">" + gap + inside + gap + shut);
-      as_written("find", "<atem:invoke name=\"find\">" + gap + inside + gap + "</atem:invoke>");
-      as_written("find", "<function name=\"find\">" + gap + inside + gap + "</function>");
-      as_written("find", "<function name=\"find\">" + gap + inside);
+      one("find", open + "find\">" + gap + inside + gap + shut, bus);
+      one("find", "<atem:invoke name=\"find\">" + gap + inside + gap + "</invoke>", bus);
+      one("find", "<function=find>" + gap + inside + gap + "</function>", bus);
+      one("find", "<tool_call name=\"find\">" + gap + inside + gap + "</tool_call>", bus);
+      one("find", "<function name=\"find\">" + gap + inside, bus);
     }
   }
+  one("find", R"(<tool_call>{"name": "find", "arguments": {"query": "bus", "limit": 10}}</tool_call>)", R"({"query": "bus", "limit": 10})");
+  one("find", R"(<tool_call>{"name": "find", "arguments": {"query": "bus"}})", R"({"query": "bus"})");
+  one("find", param("query", "7") + "<parameter=limit>7</parameter>", R"({"query":"7","limit":7})");  // by the schema, as ever
+  // Seen, and not plainly a call: she wrote it, so the reader gets it. It never arrives as {}, and never as a guess.
+  for (const std::string& message : {
+           std::string("query: bus"), std::string("bus"), open + "find\">bus" + shut, open + "find\"><atem:parameter>bus</atem:parameter>" + shut,
+           std::string(R"(<tool_call>{"name": "look", "arguments": {"query": "bus"}}</tool_call>)"),    // another tool's name
+           std::string("<function=look><parameter=query>bus</parameter></function>"),
+           std::string("<query>a</query>\n<query>b</query>"),                                          // said twice
+           std::string("<query>bus</query>\n<where>src</where>"),                                      // not its field
+           std::string("<query>bus</query> in src"), std::string("Try <query>bus</query>"),            // words beside it
+           std::string("<query>bus"), std::string("<query>bus</limit>"),                               // never closed
+           std::string("<query>say </query> twice</query>")}) {                                        // where does it end?
+    as_written("find", message);
+  }
   std::printf("[PASS] every spelling she uses arrives\n");
+}
+
+// Each body as it was kept from real runs of these six tools, and what must reach the reader.
+void test_the_calls_we_lost() {
+  const auto takes = [](std::initializer_list<const char*> fields) {
+    std::string p;
+    for (const char* f : fields) p += (p.empty() ? "\"" : ",\"") + std::string(f) + R"(":{"type":"string"})";
+    return R"({"type":"object","properties":{)" + p + "}}";
+  };
+  const std::string tools = "[" + tool("grep", takes({"pattern", "path"})) + "," + tool("read_file", takes({"path"})) + "," + tool("list_dir", takes({"path"})) +
+                            "," + tool("glob", takes({"pattern"})) + "," + tool("run_tests", takes({"target"})) + "," +
+                            tool("write_file", takes({"path", "content"})) + "]";
+  const auto lost = [&](const std::string& name, const std::string& message, const std::string& want) {
+    const auto out = heard("<|start|>assistant to=" + name + "<|message|>" + message, tools);
+    assert(out.tool_calls.size() == 1 && out.tool_calls[0].name == name);
+    expect(out.tool_calls[0].arguments, want.empty() ? "{\"input\":\"" + json_escape(message) + "\"}" : want);
+  };
+  const auto kept = [&](const std::string& name, const std::string& message) { lost(name, message, ""); };
+  const auto meant = [&](const std::string& name, const std::string& message, const std::string& want) {
+    lost(name, message, want);
+    kept(name, "x " + message);        // one word beside it, and it is no longer plainly a call
+    kept(name, message + " x");
+    kept("unoffered", message);        // nor for a tool nobody offered
+  };
+  meant("glob", "<parameter name=\"pattern\">src/router.ts</parameter>\n</invoke>", R"({"pattern":"src/router.ts"})");
+  meant("grep", "<parameter name=\"path\">src</parameter>\n<parameter name=\"pattern\">export</parameter>\n</invoke>", R"({"path":"src","pattern":"export"})");
+  meant("grep", "<atem=\"grep\">\n<atem=\"pattern\">buildQuery</atem=\"pattern\">\n<atem=\"path\">src/sql/</atem=\"path\">\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+       R"({"pattern":"buildQuery","path":"src/sql/"})");
+  meant("grep", "<atem=\"grep\">\n<atem=\"pattern\">rateLimit</atem=\"pattern\">\n<atem=\"path\">src/http/</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+       R"({"pattern":"rateLimit","path":"src/http/"})");
+  meant("grep", "<function=grep>\n<parameter name=arguments>{\"pattern\": \"formatDate\", \"path\": \"src/util/\"}</parameter>\n</function>",
+       R"({"pattern": "formatDate", "path": "src/util/"})");
+  meant("grep", "<function=grep>\n<parameter=pattern>function decodeJwt</parameter>\n<parameter=path>src/auth/</parameter>\n</function>",
+       R"({"pattern":"function decodeJwt","path":"src/auth/"})");
+  meant("grep", "<function_call>{\"pattern\": \"function loadUser\", \"path\": \"src/\"}</function_call>", R"({"pattern": "function loadUser", "path": "src/"})");
+  meant("grep", "<grep>\n<grep>\n<parameter name=\"pattern\">loadUser</parameter>\n<parameter name=\"path\">lib</parameter>\n</grep>\n</grep>\n",
+       R"({"pattern":"loadUser","path":"lib"})");
+  meant("grep", "<pattern>hashPassword</pattern>\n<path>src/auth/</path>", R"({"pattern":"hashPassword","path":"src/auth/"})");
+  meant("grep", "<pattern>renderTemplate</pattern>", R"({"pattern":"renderTemplate"})");
+  meant("grep", "<tool_call name=\"grep\">\n{\"pattern\": \"sanitizeHtml\", \"path\": \"src/web/\"}\n</tool_call>", R"({"pattern": "sanitizeHtml", "path": "src/web/"})");
+  meant("list_dir", "<path>src</path>", R"({"path":"src"})");
+  meant("read_file", "<function=read_file>\n<parameter name=path>src/router.ts</parameter>\n</function=read_file>", R"({"path":"src/router.ts"})");
+  meant("read_file", "<parameter name=path>package.json</parameter>", R"({"path":"package.json"})");
+  meant("read_file", "<path>src/main.py</path>", R"({"path":"src/main.py"})");
+  meant("read_file", "<read_file>\n<parameter name=\"path\">src/main.py</parameter>\n</function>", R"({"path":"src/main.py"})");
+  meant("run_tests", "<run_tests>\n<parameter name=\"target\">src/auth.ts</parameter>\n</invoke>", R"({"target":"src/auth.ts"})");
+  meant("write_file", "<path>lib/noop.ts</path>\n<content>export function noop() {}</content>", R"({"path":"lib/noop.ts","content":"export function noop() {}"})");
+  meant("run_tests", "<function name=run_tests>\n<parameter name=target>src/auth.ts</parameter>\n</function>", R"({"target":"src/auth.ts"})");
+  meant("grep", "grep {\"pattern\": \"title\", \"path\": \"src/\"}", R"({"pattern": "title", "path": "src/"})");
+  meant("grep", "grep{\"pattern\":\"emitEvent\",\"path\":\"src/bus/\"}", R"({"pattern":"emitEvent","path":"src/bus/"})");
+  meant("grep", "<tool_call>grep({\"pattern\": \"title\"})</tool_call>", R"({"pattern": "title"})");
+  // Kept as she wrote them: a frame no form has, words beside the call, two calls in one.
+  for (const auto& [name, message] : std::vector<std::pair<std::string, std::string>>{
+           {"grep", "<grep, {\n\"pattern\": \"emitEvent\",\n\"path\": \"src/bus/\"\n}>"},
+           {"grep", "<schema> {\"pattern\": \"slug\", \"path\": \"src/\"}"},
+           {"grep", "grep the title in src"},
+           {"grep", "grep({\"pattern\": \"title\"}"},
+           {"grep", "read_file {\"path\": \"src/\"}"},
+           {"list_dir", "<path>.</path>\n<glob>{\"pattern\": \"**/*.ts\"}</glob>"},
+           {"read_file", "read_file<|message|>{\"path\": \"Makefile\"}"},
+           {"write_file", "<answer>\n<schema>\n- name: write_file\n<required_keys>\n- path\n- content\n</required_keys>\n</schema>\n<required_keys>\n"
+                          "<path>scripts/ping.sh</path>\n<content>echo ok</content>\n</required_keys>\n</answer>"}}) {
+    kept(name, message);
+  }
+
+  // A file that holds such tags is a file, in each way she can send one.
+  const std::string page = "<path>src</path>\n<content>\n<parameter name=\"path\">x</parameter>\n</content>\n<function=grep>\n{\"path\": \"y\"}\n</function>\n";
+  const std::string quoted = "\"" + json_escape(page) + "\"";
+  lost("write_file", "{\"path\":\"p.md\",\"content\":" + quoted + "}", "{\"path\":\"p.md\",\"content\":" + quoted + "}");
+  lost("write_file", "<atem:function_calls>\n<atem:invoke name=\"write_file\">\n" + param("path", "p.md") + param("content", page) + "</atem:invoke>\n</atem:function_calls>",
+       "{\"path\":\"p.md\",\"content\":" + quoted + "}");
+  lost("write_file", "*** Open Freeform\n*** Add File: p.md\n" + page + "*** End Freeform", "");
+  lost("write_file", "<path>p.md</path>\n<content>" + page + "</content>", "");       // its own closer stands inside: not plain
+  lost("write_file", "p.md\n" + page, "");
+  lost("write_file", page, "");
+  std::printf("[PASS] the calls we lost arrive as she meant them\n");
 }
 
 // The token limit fell inside the last call: it is handed over open, so that nobody runs half a command.
@@ -275,6 +363,7 @@ int main() {
   test_a_value_is_what_its_schema_says();
   test_each_call_keeps_its_own();
   test_every_spelling_arrives();
+  test_the_calls_we_lost();
   test_a_cut_call_stays_open();
   return 0;
 }
