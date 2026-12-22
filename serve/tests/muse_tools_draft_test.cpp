@@ -124,6 +124,11 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
     assert(r.draft(" to=read_file<|message|>") && !r.draft("<atem:invoke name=\"write_file\">"));
   }
   {
+    Rule r("");  // a call's tag that goes on and on before its name: under the address sanitizer, nothing is read outside it
+    assert(r.draft(" to=read_file<|message|><atem:invoke") && r.draft(std::string(60, ' ') + "id=\"a-long-attribute-that-comes-first\" "));
+    assert(r.draft("name=\"read_file\">"));
+  }
+  {
     Rule r(R"("parallel_tool_calls":false,)");
     assert(r.draft(" to=read_file<|message|>") && r.draft(word) && !r.draft(eom) && r.sample(eom) != eom && r.draft(eot));
   }

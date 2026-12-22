@@ -1494,11 +1494,11 @@ class MuseToolConstraint {
     }
     const size_t name_pos = body_tail_.find("name");
     const size_t gt_pos = body_tail_.find('>');
-    const bool word_boundary =
-        (name_pos == 0) ||
-        (!std::isalnum(static_cast<unsigned char>(body_tail_[name_pos - 1])) &&
-         body_tail_[name_pos - 1] != '_');
-    if (name_pos != std::string::npos && word_boundary &&
+    const bool stands_alone =
+        name_pos != std::string::npos &&
+        (name_pos == 0 || (!std::isalnum(static_cast<unsigned char>(body_tail_[name_pos - 1])) &&
+                           body_tail_[name_pos - 1] != '_'));
+    if (stands_alone &&
         (gt_pos == std::string::npos || name_pos < gt_pos) &&
         name_pos + 4 == body_tail_.size()) {
       body_tail_.clear();
