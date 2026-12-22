@@ -763,7 +763,7 @@ void test_synthetic_dual_loader_and_engine() {
         }
         std::printf("  [VULKAN BF16] len=%d h_diff=%.6f lm_diff=%.6f choice_diff=%.6f\n",
                     len, h_diff, lm_diff, choice_diff);
-        assert(h_diff < 0.05f);
+        assert(h_diff < 5e-3f);
         assert(lm_diff < 0.05f);
         assert(choice_diff < 0.05f);
         assert(argmax_vec(r_cpu.logits) == argmax_vec(r_vk.logits));
