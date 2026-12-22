@@ -103,6 +103,8 @@ class HttpEdge {
   void set_completion_request_handler(ChatRequestHandler h) { completion_request_ = std::move(h); }
   void set_decide_request_handler(ChatRequestHandler h) { decide_request_ = std::move(h); }
   void set_advise_request_handler(ChatRequestHandler h) { advise_request_ = std::move(h); }
+  void set_systemone_request_handler(ChatRequestHandler h) { systemone_request_ = std::move(h); }
+  void set_decisions_request_handler(ChatRequestHandler h) { decisions_request_ = std::move(h); }
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
@@ -144,6 +146,8 @@ class HttpEdge {
   ChatRequestHandler completion_request_;
   ChatRequestHandler decide_request_;
   ChatRequestHandler advise_request_;
+  ChatRequestHandler systemone_request_;
+  ChatRequestHandler decisions_request_;
   ModelUtilityHandler model_utility_;
   TextHandler interweave_;
   TextHandler slots_;

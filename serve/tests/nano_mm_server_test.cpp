@@ -2817,6 +2817,230 @@ void test_wave2a_audio_event_sidecar() {
   std::printf("[PASS] test_wave2a_audio_event_sidecar\n");
 }
 
+void test_systemone_and_decisions() {
+  // Unwired edge: GET -> 405, POST -> 503 for both new routes.
+  {
+    HttpEdgeConfig cfg;
+    cfg.port = 0;
+    cfg.workers = 2;
+    HttpEdge edge(cfg);
+    std::string err;
+    assert(edge.start(&err));
+    const uint16_t port = edge.bound_port();
+    std::thread t([&] { edge.serve_forever(); });
+    assert(http_roundtrip(port, "GET /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+               .find("405 Method Not Allowed") != std::string::npos);
+    assert(http_roundtrip(port, "GET /v1/decisions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+               .find("405 Method Not Allowed") != std::string::npos);
+    assert(http_roundtrip(port, build_http_post("/v1/systemone", "{}"))
+               .find("503 Service Unavailable") != std::string::npos);
+    assert(http_roundtrip(port, build_http_post("/v1/decisions", "{}"))
+               .find("503 Service Unavailable") != std::string::npos);
+    edge.stop();
+    t.join();
+  }
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_nano_sys1_test";
+  const auto cfg = make_synth_mm_arch();
+  write_synth_mm_bundle(tmp_dir, cfg);
+  NanoMmServerConfig scfg;
+  scfg.model_path = tmp_dir.string();
+  scfg.model_alias = "kith-nano-v3-synth";
+  scfg.device = RequestedDevice::Auto;
+  scfg.max_slots = 2;
+  scfg.max_ctx = 512;
+  NanoMmServer server(scfg);
+  std::string err;
+  assert(server.init(err));
+  auto parse = [](const std::string& body, kps::keel::gemma4::JsonValue& out) {
+    std::string jerr;
+    return kps::keel::gemma4::parse_json(body, out, jerr);
+  };
+  // systemone choice: dict criteria with plain + what/examples values.
+  {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/systemone";
+    req.body = R"({"state":"Pick the better fit.","questions":{
+      "q1":{"type":"choice","instructions":"Which fits?","criteria":{
+        "alpha":"the first option","beta":{"what":"the second option","examples":["ex one","ex two"]}}},
+      "q2":{"type":"noul","instructions":"Is it ready?"},
+      "q3":{"type":"score","instructions":"Rate it.","criteria":{"levels":["low","mid","high"]}}}})";
+    const auto r = server.handle_systemone_request(std::move(req));
+    assert(r.http_status == 200);
+    kps::keel::gemma4::JsonValue resp;
+    assert(parse(r.body, resp));
+    assert(resp.get_str("model").value_or("") == "kith-nano-v3-synth");
+    const auto* usage = resp.get("usage");
+    assert(usage && usage->get_i64("output_tokens").value_or(-1) == 0);
+    const auto* answers = resp.get("answers")->as_object();
+    const auto& a1 = answers->at("q1");
+    assert(a1.get_str("type").value_or("") == "choice");
+    assert(a1.get_str("choice").value_or("") == "alpha" || a1.get_str("choice").value_or("") == "beta");
+    double sum = 0.0;
+    for (const auto& [k, pv] : *a1.get("probabilities")->as_object()) {
+      assert(k == "alpha" || k == "beta");
+      sum += pv.as_number() ? *pv.as_number() : 0.0;
+    }
+    assert(std::abs(sum - 1.0) < 0.01);
+    const auto& a2 = answers->at("q2");
+    assert(a2.get_str("type").value_or("") == "noul");
+    assert(a2.get_f64("value").value_or(-1) == a2.get_f64("probability").value_or(-2));
+    assert(a2.get_str("choice").value_or("") == "yes" || a2.get_str("choice").value_or("") == "no");
+    const auto* probs = a2.get("probabilities")->as_object();
+    assert(std::abs((probs->at("yes").as_number() ? *probs->at("yes").as_number() : 0.0) +
+                        (probs->at("no").as_number() ? *probs->at("no").as_number() : 0.0) - 1.0) < 0.01);
+    const auto& a3 = answers->at("q3");
+    assert(a3.get_str("type").value_or("") == "score");
+    assert(a3.get_str("score").value_or("") == a3.get_str("choice").value_or("#"));
+    assert(a3.get("probabilities")->as_object()->count("low") &&
+           a3.get("probabilities")->as_object()->count("mid") &&
+           a3.get("probabilities")->as_object()->count("high"));
+  }
+  // systemone validation: missing questions, unknown type, empty choices -> 400.
+  {
+    HttpRequest bad;
+    bad.method = "POST";
+    bad.target = "/v1/systemone";
+    bad.body = R"({"state":"x"})";
+    assert(server.handle_systemone_request(std::move(bad)).http_status == 400);
+    HttpRequest bad2;
+    bad2.method = "POST";
+    bad2.target = "/v1/systemone";
+    bad2.body = R"({"state":"x","questions":{"q":{"type":"bogus"}}})";
+    assert(server.handle_systemone_request(std::move(bad2)).http_status == 400);
+    HttpRequest bad3;
+    bad3.method = "POST";
+    bad3.target = "/v1/systemone";
+    bad3.body = R"({"state":"x","questions":{"q":{"type":"choice","criteria":{}}}})";
+    assert(server.handle_systemone_request(std::move(bad3)).http_status == 400);
+    HttpRequest bad4;
+    bad4.method = "POST";
+    bad4.target = "/v1/systemone";
+    bad4.body = R"({"state":"x","questions":{"q":{"type":"choice","criteria":{"options":[]}}}})";
+    assert(server.handle_systemone_request(std::move(bad4)).http_status == 400);
+  }
+  // decisions: multi-question array, choice + noul, order preserved.
+  {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decisions";
+    req.body = R"({"input":"Decide.","questions":[
+      {"type":"choice","name":"pick","instructions":"Pick one.","choices":[
+        {"value":"red","description":"warm"},{"value":"blue","description":"cool"}]},
+      {"type":"noul","name":"ready","instructions":"Is it ready?"}]})";
+    const auto r = server.handle_decisions_request(std::move(req));
+    assert(r.http_status == 200);
+    kps::keel::gemma4::JsonValue resp;
+    assert(parse(r.body, resp));
+    const auto* usage = resp.get("usage");
+    assert(usage && usage->get_i64("output_tokens").value_or(-1) == 0);
+    const auto* answers = resp.get("answers")->as_array();
+    assert(answers && answers->size() == 2);
+    assert((*answers)[0].get_str("name").value_or("") == "pick");
+    assert((*answers)[1].get_str("name").value_or("") == "ready");
+    const auto* probs = (*answers)[0].get("probabilities")->as_array();
+    assert(probs && probs->size() == 2);
+    assert((*probs)[0].get_str("value").value_or("") == "red" ||
+           (*probs)[0].get_str("value").value_or("") == "blue");
+    assert((*answers)[1].get_str("type").value_or("") == "noul");
+    assert((*answers)[1].get_f64("value").value_or(-1) ==
+           (*answers)[1].get_f64("probability").value_or(-2));
+  }
+  // decisions validation: questions not an array / empty choices -> 400.
+  {
+    HttpRequest bad;
+    bad.method = "POST";
+    bad.target = "/v1/decisions";
+    bad.body = R"({"input":"x","questions":{"q":{}}})";
+    assert(server.handle_decisions_request(std::move(bad)).http_status == 400);
+    HttpRequest bad2;
+    bad2.method = "POST";
+    bad2.target = "/v1/decisions";
+    bad2.body = R"({"input":"x","questions":[{"type":"choice","name":"q","choices":[]}]})";
+    assert(server.handle_decisions_request(std::move(bad2)).http_status == 400);
+  }
+  // Few-shot prefix hoist: zero-shot untouched, DecideBench ask hoisted + canonically sorted.
+  {
+    std::string st0 = "raw state";
+    std::string ask0 = "raw question?";
+    assert(!NanoMmServer::hoist_fewshot_examples_to_prefix(st0, ask0));
+    assert(st0 == "raw state" && ask0 == "raw question?");
+
+    const std::string hdr =
+        "Solved examples of this decision (the inputs below are not the input to decide):";
+    std::string st_a = "TARGET";
+    std::string ask_a = "Pick one.\n\n" + hdr +
+                        "\n\nExample 1.\nInput: second case\nAnswer: beta"
+                        "\n\nExample 2.\nInput: first case\nAnswer: alpha";
+    std::string st_b = "TARGET";
+    std::string ask_b = "Pick one.\n\n" + hdr +
+                        "\n\nExample 1.\nInput: first case\nAnswer: alpha"
+                        "\n\nExample 2.\nInput: second case\nAnswer: beta";
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st_a, ask_a));
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st_b, ask_b));
+    assert(ask_a == "Pick one." && ask_b == "Pick one.");
+    assert(st_a == st_b);  // canonical order independent of input shuffle!
+    assert(st_a.find("Answer: alpha") < st_a.find("Answer: beta"));
+    assert(st_a.find("Answer: beta") < st_a.find("Now decide this input:\nTARGET"));
+    assert(st_a.rfind("TARGET") > st_a.find(hdr));
+
+    // Verify /v1/systemone criteria.<k>.examples route still returns 200 and valid shape.
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/systemone";
+    req.body = R"({"state":"Check.","questions":{"q":{"type":"choice","instructions":"Pick.",)"
+               R"("criteria":{"beta":{"what":"b","examples":["b ex"]},"alpha":{"what":"a","examples":["a ex"]}}}}})";
+    const auto r = server.handle_systemone_request(std::move(req));
+    assert(r.http_status == 200);
+
+    // Cross-request KV prefix-cache hit across THREE DIFFERENT states sharing hoisted examples
+    // (both choice_perms=1 and choice_perms=2!). Verify real usage.cached_tokens via /v1/decide.
+    const std::string ask_json =
+        R"("Pick the matching tier.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: small ticket with single user impact and easy workaround\nAnswer: alpha\n\nExample 2.\nInput: major outage affecting all production regions right now\nAnswer: beta")";
+    auto parse_cached = [](const std::string& body) -> uint32_t {
+      kps::keel::gemma4::JsonValue j;
+      std::string err;
+      assert(kps::keel::gemma4::parse_json(body, j, err));
+      const auto* u = j.get("usage");
+      assert(u && u->get("cached_tokens") && u->get("cached_tokens")->as_number());
+      return static_cast<uint32_t>(*u->get("cached_tokens")->as_number());
+    };
+    HttpRequest r1;
+    r1.method = "POST";
+    r1.target = "/v1/decide";
+    r1.body = R"({"state":"Target alpha case number one.","questions":{"q":{"type":"choice","choice_perms":1,"ask":)" +
+              ask_json + R"(,"criteria":{"alpha":"low","beta":"high"}}}})";
+    const auto res1 = server.handle_decide_request(std::move(r1));
+    assert(res1.http_status == 200);
+    const uint32_t c1 = parse_cached(res1.body);
+
+    HttpRequest r2;
+    r2.method = "POST";
+    r2.target = "/v1/decide";
+    r2.body = R"({"state":"Target beta case number two completely different.","questions":{"q":{"type":"choice","choice_perms":1,"ask":)" +
+              ask_json + R"(,"criteria":{"alpha":"low","beta":"high"}}}})";
+    const auto res2 = server.handle_decide_request(std::move(r2));
+    assert(res2.http_status == 200);
+    const uint32_t c2 = parse_cached(res2.body);
+
+    HttpRequest r3;
+    r3.method = "POST";
+    r3.target = "/v1/decide";
+    r3.body = R"({"state":"Third totally distinct case for perms path.","questions":{"q":{"type":"choice","choice_perms":2,"ask":)" +
+              ask_json + R"(,"criteria":{"alpha":"low","beta":"high"}}}})";
+    const auto res3 = server.handle_decide_request(std::move(r3));
+    assert(res3.http_status == 200);
+    const uint32_t c3 = parse_cached(res3.body);
+
+    std::printf("  [kv-hoist] cached_tokens: r1=%u r2(1p)=%u r3(2p)=%u\n", c1, c2, c3);
+    assert(c1 == 0u);
+    assert(c2 >= 16u);
+    assert(c3 >= 16u);
+    assert(c2 == c3);
+  }
+  std::filesystem::remove_all(tmp_dir);
+  std::printf("[PASS] test_systemone_and_decisions\n");
+}
 }  // namespace
 
 int main() {
@@ -2827,6 +3051,8 @@ int main() {
   test_fleet_readiness_capacity_scope_and_high_water();
   test_wave1a_cyclic_perms_and_sandwich_ask();
   test_wave2a_audio_event_sidecar();
+  test_wave2a_audio_event_sidecar();
+  test_systemone_and_decisions();
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

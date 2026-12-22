@@ -120,6 +120,7 @@ struct CliOptions {
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
+  int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
   bool dflash_resume_sampled{false};
   bool draft_with_tools{false};
@@ -454,6 +455,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--prefill-sparse-pages") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) {
+        err = "invalid --prefill-sparse-pages (expected 0..140)";
+        return false;
+      }
+      opts.prefill_sparse_pages = static_cast<int32_t>(n);
     } else if (arg == "--dflash-live-tail") {
       opts.dflash_live_tail = true;
     } else if (arg == "--dflash-resume-sampled") {
@@ -7956,6 +7964,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
