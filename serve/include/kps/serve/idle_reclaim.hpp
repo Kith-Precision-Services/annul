@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
 namespace kps::serve {
 
 inline uint64_t read_host_mem_available_bytes() noexcept {
@@ -31,6 +35,19 @@ inline uint64_t read_host_mem_available_bytes() noexcept {
   }
   std::fclose(fp);
   return avail_kib * 1024ull;
+#elif defined(__APPLE__)
+  static const mach_port_t host = mach_host_self();  // each call takes a new reference
+  vm_size_t page_size = 0;
+  vm_statistics64_data_t vm{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (host_page_size(host, &page_size) != KERN_SUCCESS ||
+      host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) !=
+          KERN_SUCCESS) {
+    return 0;
+  }
+  // free_count already holds the speculative pages; purgeable ones sit on the queues counted here.
+  const uint64_t pages = static_cast<uint64_t>(vm.free_count) + vm.inactive_count;
+  return pages * static_cast<uint64_t>(page_size);
 #else
   return 0;
 #endif
