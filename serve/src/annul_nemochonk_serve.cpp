@@ -8,10 +8,13 @@
 // 0.0 MiB, native Mistral 5 thinking/tool-call template & SSE streaming, and exact sampling.
 
 #include "kps/keel/nemochonk_aql_engine.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
 #include "kps/serve/http_edge.hpp"
+#include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/page_match.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 
 #include <algorithm>
@@ -39,9 +42,6 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
 
 namespace {
 
@@ -80,7 +80,7 @@ struct CliOptions {
   int32_t max_batch{512};
   int32_t prefill_chunk{512};
   int32_t slots{8};
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
@@ -119,7 +119,8 @@ void print_usage(const char* argv0) {
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
       << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
-      << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: 1800; 0=immediate)\n"
+      << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: "
+      << kps::keel::kDefaultSlotIdleTtlS << "; 0=immediate)\n"
       << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
       << "  --kv-quant <tq4|fp16>     KV cache quantization mode (default: tq4)\n"
@@ -230,7 +231,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.slots = static_cast<int32_t>(n);
     } else if (arg == "--slot-idle-ttl-s") {
       int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < 0 || n > 86400) { err = "invalid --slot-idle-ttl-s"; return false; }
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) { err = "invalid --slot-idle-ttl-s"; return false; }
       opts.slot_idle_ttl_s = static_cast<int32_t>(n);
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0;
@@ -407,32 +408,8 @@ int64_t unix_now_s() {
 }
 
 size_t host_mem_available_bytes() {
-#if defined(__linux__)
-  std::ifstream ifs("/proc/meminfo");
-  std::string key;
-  size_t val_kib = 0;
-  std::string unit;
-  while (ifs >> key >> val_kib >> unit) {
-    if (key == "MemAvailable:") return val_kib * 1024u;
-  }
-#elif defined(__APPLE__)
-  mach_port_t host = mach_host_self();
-  vm_size_t page_size = 0;
-  if (host_page_size(host, &page_size) == KERN_SUCCESS) {
-    vm_statistics64_data_t vm_stat{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64,
-                          reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS) {
-      const uint64_t avail_pages =
-          static_cast<uint64_t>(vm_stat.free_count) +
-          static_cast<uint64_t>(vm_stat.inactive_count) +
-          static_cast<uint64_t>(vm_stat.speculative_count) +
-          static_cast<uint64_t>(vm_stat.purgeable_count);
-      return static_cast<size_t>(avail_pages * static_cast<uint64_t>(page_size));
-    }
-  }
-#endif
-  return std::numeric_limits<size_t>::max();
+  const uint64_t avail = kps::serve::read_host_mem_available_bytes();
+  return avail > 0 ? static_cast<size_t>(avail) : std::numeric_limits<size_t>::max();
 }
 
 bool is_oom_error(std::string_view err) {
@@ -2207,6 +2184,8 @@ class NanoScheduler {
     SlotPhase phase{SlotPhase::Idle};
     std::vector<int32_t> cached_tokens;
     std::vector<int32_t> ckpt_tokens;
+    std::vector<float> ckpt_logits;
+    int32_t ckpt_first_tok{0};
     std::chrono::steady_clock::time_point last_active{std::chrono::steady_clock::now()};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
@@ -2357,6 +2336,16 @@ class NanoScheduler {
     }
   }
 
+  // Let a slot's page go: its KV and state, and all that was kept to continue it or send it again.
+  void forget_page(int32_t sid) {
+    auto& s = slots_[static_cast<size_t>(sid)];
+    engine_.reset_slot(sid);
+    s.cached_tokens.clear();
+    s.ckpt_tokens.clear();
+    s.ckpt_logits.clear();
+    s.phase = SlotPhase::Idle;
+  }
+
   void finish_slot(int32_t sid, const std::string& finish_reason) {
     auto& s = slots_[static_cast<size_t>(sid)];
     if (s.req && s.parser) {
@@ -2398,18 +2387,12 @@ class NanoScheduler {
     s.tc_trie_node = 0;
     s.last_active = std::chrono::steady_clock::now();
     if (opts_.slot_idle_ttl_s == 0) {
-      engine_.reset_slot(sid);
-      s.cached_tokens.clear();
-      s.ckpt_tokens.clear();
-      s.phase = SlotPhase::Idle;
+      forget_page(sid);
     } else if (!s.cached_tokens.empty() &&
                s.cached_tokens.size() == static_cast<size_t>(engine_.slot_pos(sid))) {
       s.phase = SlotPhase::Cached;
     } else {
-      engine_.reset_slot(sid);
-      s.cached_tokens.clear();
-      s.ckpt_tokens.clear();
-      s.phase = SlotPhase::Idle;
+      forget_page(sid);
     }
   }
 
@@ -2432,10 +2415,7 @@ class NanoScheduler {
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
     s.tc_trie_node = 0;
-    engine_.reset_slot(sid);
-    s.cached_tokens.clear();
-    s.ckpt_tokens.clear();
-    s.phase = SlotPhase::Idle;
+    forget_page(sid);
     s.last_active = std::chrono::steady_clock::now();
   }
 
@@ -2451,10 +2431,7 @@ class NanoScheduler {
       }
     }
     if (victim < 0) return false;
-    engine_.reset_slot(victim);
-    slots_[static_cast<size_t>(victim)].cached_tokens.clear();
-    slots_[static_cast<size_t>(victim)].ckpt_tokens.clear();
-    slots_[static_cast<size_t>(victim)].phase = SlotPhase::Idle;
+    forget_page(victim);
     ++pressure_evictions_;
     return true;
   }
@@ -2462,8 +2439,9 @@ class NanoScheduler {
   void enforce_memory_pressure(int32_t exclude_sid = -1) {
     if (opts_.min_free_ram_mib <= 0) return;
     const size_t min_bytes = static_cast<size_t>(opts_.min_free_ram_mib) << 20;
-    while (host_mem_available_bytes() < min_bytes) {
-      if (!try_evict_lru_cached(exclude_sid)) break;
+    for (;;) {
+      const uint64_t avail = kps::serve::next_host_mem_reading();
+      if (avail == 0 || avail >= min_bytes || !try_evict_lru_cached(exclude_sid)) break;
     }
   }
 
@@ -2889,22 +2867,15 @@ class NanoScheduler {
           lru_time = s.last_active;
           lru_cached = static_cast<int32_t>(i);
         }
-        const size_t csz = s.cached_tokens.size();
-        if (csz > 0 && csz < prompt.size() && csz > best_prefix_len) {
-          if (std::equal(s.cached_tokens.begin(), s.cached_tokens.end(), prompt.begin())) {
-            best_prefix_len = csz;
-            best_prefix_sid = static_cast<int32_t>(i);
-            best_use_ckpt = false;
-          }
-        }
-        const size_t ksz = s.ckpt_tokens.size();
-        if (ksz > 0 && ksz < prompt.size() && ksz > best_prefix_len &&
-            engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0) {
-          if (std::equal(s.ckpt_tokens.begin(), s.ckpt_tokens.end(), prompt.begin())) {
-            best_prefix_len = ksz;
-            best_prefix_sid = static_cast<int32_t>(i);
-            best_use_ckpt = true;
-          }
+        const bool has_ckpt = engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0;
+        const auto m = kps::serve::match_page(
+            prompt, s.cached_tokens,
+            has_ckpt ? std::span<const int32_t>(s.ckpt_tokens) : std::span<const int32_t>{},
+            !s.ckpt_logits.empty());
+        if (m.len > best_prefix_len) {
+          best_prefix_len = m.len;
+          best_prefix_sid = static_cast<int32_t>(i);
+          best_use_ckpt = m.use_ckpt;
         }
       }
     }
@@ -2924,20 +2895,19 @@ class NanoScheduler {
       // 1. Reclaim expired idle slots back to 0.0 MiB (GDP + elastic 4K KV bands + idx_scores)
       const auto now = std::chrono::steady_clock::now();
       bool any_live = false;
+      bool any_active = false;
       for (size_t i = 0; i < slots_.size(); ++i) {
         auto& s = slots_[i];
         if (s.phase == SlotPhase::Cached) {
           const double idle_s = std::chrono::duration<double>(now - s.last_active).count();
           if (idle_s >= static_cast<double>(opts_.slot_idle_ttl_s)) {
-            engine_.reset_slot(static_cast<int32_t>(i));
-            s.cached_tokens.clear();
-            s.ckpt_tokens.clear();
-            s.phase = SlotPhase::Idle;
+            forget_page(static_cast<int32_t>(i));
           } else {
             any_live = true;
           }
         } else if (s.phase != SlotPhase::Idle) {
           any_live = true;
+          any_active = true;
         }
       }
       enforce_memory_pressure();
@@ -2962,11 +2932,12 @@ class NanoScheduler {
           ema_batched_k_ = 0.0;
         }
         std::unique_lock<std::mutex> lk(mu_);
-        if (!any_live && queue_.empty() && !stop_) {
+        // A kept page needs no work: sleep beside it, and wake for a request, the TTL or RAM pressure.
+        if (!any_active && queue_.empty() && !stop_) {
           refresh_snapshot();
           cv_.wait_for(lk, std::chrono::milliseconds(500));
         }
-        if (stop_ && queue_.empty() && !any_live) break;
+        if (stop_ && queue_.empty() && !any_active) break;
         while (!queue_.empty()) {
           auto& front = queue_.front();
           if (is_req_cancelled(front)) {
@@ -2989,9 +2960,7 @@ class NanoScheduler {
           auto& s = slots_[static_cast<size_t>(sid)];
           if (lcp == 0) {
             enforce_memory_pressure(sid);
-            engine_.reset_slot(sid);
-            s.cached_tokens.clear();
-            s.ckpt_tokens.clear();
+            forget_page(sid);
           } else if (use_ckpt) {
             int32_t restored_pos = 0;
             if (engine_.restore_slot_checkpoint(sid, restored_pos) &&
@@ -3001,9 +2970,7 @@ class NanoScheduler {
               ++partial_cache_hits_;
             } else {
               lcp = 0;
-              engine_.reset_slot(sid);
-              s.cached_tokens.clear();
-              s.ckpt_tokens.clear();
+              forget_page(sid);
             }
           } else {
             s.cache_hits++;
@@ -3064,14 +3031,22 @@ class NanoScheduler {
         if (is_last) {
           enforce_memory_pressure(sid);
           const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+          // The same request sent again: its page was restored whole, and so are the logits at its end.
+          const bool whole_page = (chunk == 0);
           std::vector<float> logits;
           int32_t first_tok = 0;
           const bool want_warm_mtp = engine_.has_mtp() && opts_.mtp_depth > 0 && opts_.warm_mtp && !need_logits;
           const auto t_pp0 = std::chrono::steady_clock::now();
-          bool ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
-          if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
-            gerr.clear();
-            ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
+          bool ok = true;
+          if (whole_page) {
+            logits = s.ckpt_logits;
+            first_tok = s.ckpt_first_tok;
+          } else {
+            ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+            if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+              gerr.clear();
+              ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+            }
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - t_pp0)
@@ -3080,12 +3055,15 @@ class NanoScheduler {
             fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
           } else {
             s.req->prompt_ms += pp_ms;
-            if (need_logits) first_tok = sample_with_tool_choice(s, logits);
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
-            // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache!
-            if (opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
+            // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache,
+            // with the logits there so the same prompt sent again is sampled without a prefill.
+            if (!whole_page && opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
               s.ckpt_tokens = s.cached_tokens;
+              s.ckpt_logits = logits;
+              s.ckpt_first_tok = first_tok;
             }
+            if (need_logits) first_tok = sample_with_tool_choice(s, logits);
             s.prefill_off += chunk;
             if (s.req->sp.max_tokens <= 0) {
               finish_slot(sid, "length");
@@ -3151,9 +3129,7 @@ class NanoScheduler {
               // Guard invariant: cached_tokens.size() == engine_.slot_pos(sid) strictly.
               const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
               if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
-                engine_.reset_slot(sid);
-                s.cached_tokens.clear();
-                s.phase = SlotPhase::Idle;
+                forget_page(sid);
               }
             } else if (need_fallback_plain) {
               const bool wait_b4_plain = should_wait_b4_plain_for_fallback(
@@ -3192,9 +3168,7 @@ class NanoScheduler {
                   }
                   if (!done_tok && !emitted.empty()) s.next_tok = emitted.back();
                   if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
-                    engine_.reset_slot(sid);
-                    s.cached_tokens.clear();
-                    s.phase = SlotPhase::Idle;
+                    forget_page(sid);
                   }
                 }
               } else {

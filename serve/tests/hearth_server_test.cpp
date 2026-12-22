@@ -21,6 +21,7 @@
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/hearth_server.hpp"
+#include "kps/serve/page_match.hpp"
 #include "kps/serve/http_edge.hpp"
 
 #include <arpa/inet.h>
@@ -1577,15 +1578,17 @@ void test_idle_reclaim_ttl_and_pressure() {
     s->seq = seq;
     slots.push_back(std::move(s));
   };
-  add(true, 1900, 1);  // expired by TTL (1800s)
-  add(true, 100, 2);   // oldest surviving
-  add(true, 50, 3);    // newest surviving
-  add(false, 5000, 0); // already empty
+  const int32_t ttl_s = kps::keel::kDefaultSlotIdleTtlS;
+  assert(ttl_s == 104400);         // 29 hours
+  add(true, ttl_s + 100, 1);       // expired by TTL
+  add(true, ttl_s - 100, 2);       // oldest surviving: a day-old page is still kept
+  add(true, 50, 3);                // newest surviving
+  add(false, ttl_s + 5000, 0);     // already empty
 
   uint64_t fake_avail = 2ull << 30;  // TTL brings to 7 GiB (< 8 GiB) -> triggers 1 pressure eviction
   const auto rr = run_idle_reclaim(
       slots,
-      1800,
+      ttl_s,
       8192,
       now,
       [](const FakeSlot& s) { return s.cached; },
@@ -1602,7 +1605,52 @@ void test_idle_reclaim_ttl_and_pressure() {
   assert(!slots[0]->cached);
   assert(!slots[1]->cached);
   assert(slots[2]->cached);
+#if defined(__linux__) || defined(__APPLE__)
+  assert(read_host_mem_available_bytes() > 0);  // 0 reads as unknown and turns pressure eviction off
+#endif
   std::cout << "[PASS] test_idle_reclaim_ttl_and_pressure\n";
+}
+
+void test_ram_floor_drops_one_page_per_reading() {
+  struct FakeSlot {
+    bool cached{true};
+    uint64_t seq{0};
+  };
+  std::vector<std::unique_ptr<FakeSlot>> slots;
+  for (uint64_t seq : {3, 1, 2}) slots.push_back(std::make_unique<FakeSlot>(FakeSlot{true, seq}));
+  const auto pass = [&] {  // a floor no machine clears, judged on this machine's own reading
+    return run_idle_reclaim(
+        slots, 0, 1 << 30, std::chrono::steady_clock::now(),
+        [](const FakeSlot& s) { return s.cached; },
+        [](const FakeSlot&) { return std::chrono::steady_clock::time_point{}; },
+        [](const FakeSlot& s) { return s.seq; },
+        [](FakeSlot& s) { return !(s.cached = false); }).pressure_evictions;
+  };
+#if defined(__APPLE__)
+  assert(pass() == 1 && !slots[1]->cached);  // the oldest, and only it
+  assert(pass() == 0);                       // the counters have not moved yet
+  std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+  assert(pass() == 1 && !slots[2]->cached && slots[0]->cached);
+#elif defined(__linux__)
+  assert(pass() == 3);  // every read is a new one
+#endif
+  std::cout << "[PASS] test_ram_floor_drops_one_page_per_reading\n";
+}
+
+void test_match_page() {
+  using Toks = std::vector<int32_t>;
+  const Toks prompt{1, 2, 3, 4};
+  const Toks answered{1, 2, 3, 4, 9};  // the page after an answer: the prompt and what was generated
+  const auto same = [](PageMatch m, size_t len, bool ckpt) { return m.len == len && m.use_ckpt == ckpt; };
+
+  assert(same(match_page(Toks{1, 2, 3, 4, 9, 5}, answered, prompt, true), 5, false));  // next turn, answer kept
+  assert(same(match_page(Toks{1, 2, 3, 4, 7, 5}, answered, prompt, true), 4, true));   // next turn, answer re-rendered
+  assert(same(match_page(prompt, answered, prompt, true), 4, true));                   // the same request again
+  assert(same(match_page(prompt, answered, prompt, false), 0, false));                 // no logits: a token must run
+  assert(same(match_page(prompt, prompt, Toks{}, false), 0, false));                   // a live end cannot be sampled
+  assert(same(match_page(Toks{1, 2, 3}, answered, prompt, true), 0, false));           // no stepping back
+  assert(same(match_page(Toks{8, 2, 3, 4, 9, 5}, answered, prompt, true), 0, false));  // another page
+  std::cout << "[PASS] test_match_page\n";
 }
 
 }  // namespace
@@ -1620,6 +1668,8 @@ int main() {
   test_tool_grammar_enforcement_and_props(tok);
   test_dynamic_lora_routing_isolation_and_http_header(tok);
   test_idle_reclaim_ttl_and_pressure();
+  test_ram_floor_drops_one_page_per_reading();
+  test_match_page();
   std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
   return 0;
 }

@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
 namespace kps::serve {
 
 inline uint64_t read_host_mem_available_bytes() noexcept {
@@ -31,9 +35,35 @@ inline uint64_t read_host_mem_available_bytes() noexcept {
   }
   std::fclose(fp);
   return avail_kib * 1024ull;
+#elif defined(__APPLE__)
+  static const mach_port_t host = mach_host_self();  // each call takes a new reference
+  vm_size_t page_size = 0;
+  vm_statistics64_data_t vm{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (host_page_size(host, &page_size) != KERN_SUCCESS ||
+      host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) !=
+          KERN_SUCCESS) {
+    return 0;
+  }
+  // free_count already holds the speculative pages; purgeable ones sit on the queues counted here.
+  const uint64_t pages = static_cast<uint64_t>(vm.free_count) + vm.inactive_count;
+  return pages * static_cast<uint64_t>(page_size);
 #else
   return 0;
 #endif
+}
+
+// The reading a page is dropped on. macOS refreshes its counters once a second, so the reading that
+// dropped one page would drop them all: there each reading is given once, and 0 says no newer one yet.
+inline uint64_t next_host_mem_reading() noexcept {
+#if defined(__APPLE__)
+  using Clock = std::chrono::steady_clock;
+  thread_local Clock::time_point given{};
+  const auto now = Clock::now();
+  if (given != Clock::time_point{} && now - given < std::chrono::seconds(2)) return 0;
+  given = now;
+#endif
+  return read_host_mem_available_bytes();
 }
 
 struct IdleReclaimResult {
@@ -56,7 +86,7 @@ inline IdleReclaimResult run_idle_reclaim(
     LastUsedAtFn&& last_used_at,
     LastUsedSeqFn&& last_used_seq,
     EvictFn&& evict,
-    MemAvailFn mem_avail = &read_host_mem_available_bytes) {
+    MemAvailFn mem_avail = &next_host_mem_reading) {
   IdleReclaimResult res{};
 
   if (slot_idle_ttl_s > 0) {

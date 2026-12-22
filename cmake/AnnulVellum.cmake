@@ -483,6 +483,13 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_wide_admission_test
       "serve/tests/wide_admission_test.cpp"
       annul_serve_vellum_http)
+    # The Nano serve's own scheduler over the engine test's tiny model
+    annul_add_vellum_test(annul_nemochonk_serve_test
+      "serve/tests/nemochonk_serve_test.cpp"
+      annul_serve_vellum_http PCRE2::8BIT)
+    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_serve_test)
+      target_compile_definitions(annul_nemochonk_serve_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
   endif()
 
   # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)
