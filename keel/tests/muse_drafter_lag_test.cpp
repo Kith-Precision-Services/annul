@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string_view>
 #include <unistd.h>
 
@@ -27,6 +28,7 @@ struct Shape {
   int32_t target_window{8};
   int32_t assistant_window{8};
   int32_t ring{0};
+  bool trees{false};  // as a seat serves: TQ4 pages and the token shortlist, which the draft trees need
 };
 using Toks = std::vector<int32_t>;
 
@@ -78,6 +80,11 @@ struct Seat {
     o.swa_ring_cap = shape.ring;
     o.max_batch = kBatch;
     o.max_slots = 3;
+    if (shape.trees) {
+      o.kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+      o.lm_head_shortlist_min_vocab = 0;
+      o.lm_head_shortlist_k = o.lm_head_shortlist_k1 = 128;
+    }
     if (hsaco) o.hsaco_path = hsaco;
     const auto assistant = write_tiny_assistant(shape.assistant_window);
     const bool ok = engine.init(o, err) && engine.load_from_memory(blob, arch, err) &&
@@ -100,18 +107,38 @@ struct Seat {
     return r;
   }
 
+  // Slots 0 and 1 each say one token, in one batch. Returns what comes next.
+  Toks tick(const Toks& at, bool resume_sampled) {
+    Toks next;
+    assert(engine.decode_slots_batch(Toks{0, 1}, at, next, nullptr, err, resume_sampled));
+    return next;
+  }
+
   // Writes `n` tokens on slot 0 beside slot 1, as a batch that does not feed the assistant. Returns slot 0's.
   Toks write_in_company(int32_t first, int32_t n) {
-    Toks said;
-    int32_t a = first, b = 9;
+    Toks said, at{first, 9};
     for (int32_t i = 0; i < n; ++i) {
-      Toks next;
-      said.push_back(a);
-      assert(engine.decode_slots_batch(Toks{0, 1}, Toks{a, b}, next, nullptr, err, /*resume_sampled=*/false));
-      a = next[0];
-      b = next[1];
+      said.push_back(at[0]);
+      at = tick(at, /*resume_sampled=*/false);
     }
     return said;
+  }
+
+  // Neither drafting entry may start here: nothing is allocated, no step runs, and the slot stays as it was.
+  bool refuses_to_draft(int32_t slot, int32_t anchor) {
+    const int32_t pos = engine.slot_pos(slot);
+    const size_t held = engine.kv_resident_bytes();
+    MuseGlimmerEngine::DFlash2StepResult one{};
+    one.n_drafted = -7;  // a step that starts clears this
+    std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> many;
+    const MuseGlimmerEngine::DFlash2TreeBatchReq req{.slot_id = slot, .anchor_tok = anchor};
+    std::string why_one, why_many;
+    const bool refused = !engine.dflash2_decode_step(slot, anchor, 0, one, why_one) &&
+                         !engine.dflash2_tree_decode_batch(std::span(&req, 1), {}, many, why_many);
+    const auto behind = [](const std::string& why) { return why.find("not synced") != std::string::npos; };
+    return refused && one.n_drafted == -7 && behind(why_one) &&
+           (behind(why_many) || !engine.has_dflash2_gpu_tree()) &&
+           engine.slot_pos(slot) == pos && engine.kv_resident_bytes() == held;
   }
 
   Toks write_alone(int32_t slot, int32_t first, int32_t n) {
@@ -155,11 +182,15 @@ void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
   const auto warm = s.read(0, turn);
   assert(warm.warm == 100);                              // the target's whole page
   assert_same_mind(warm, s.read(2, turn));               // as read afresh
-  assert(!s.engine.slot_dflash2_synced(0));              // its assistant has 3 rows of 8, and may not draft
+  assert(!s.engine.slot_dflash2_synced(0));              // its assistant has 3 rows of 8
+  assert(s.refuses_to_draft(0, warm.next));
   std::printf("[PASS] a long answer written in company keeps the page, and its assistant waits\n");
 
   // Five more rows make a whole window; the drafts then agree with the target alone.
-  const Toks more = s.write_alone(0, warm.next, 5);
+  Toks more = s.write_alone(0, warm.next, 4);
+  const int32_t fifth = s.read(2, join(turn, more)).next;
+  assert(s.refuses_to_draft(0, fifth));                  // 7 rows of 8
+  more = join(more, s.write_alone(0, fifth, 1));
   assert(s.engine.slot_dflash2_synced(0));
   int32_t anchor = 0;
   const Toks all = join(turn, more);
@@ -178,6 +209,56 @@ void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
   drafted.resize(plain.size());
   assert(drafted == plain);
   std::printf("[PASS] with a whole window rebuilt it drafts again, and says what the target says\n");
+}
+
+// Ring 512, the target's window 256: an answer past 256 tokens cannot be cut back over.
+constexpr Shape kServed{256, 8, 512, true};
+
+void test_a_resuming_batch_brings_the_assistant_back(Seat& s) {
+  // Slot 0 has 3 of its assistant's 8 rows, slot 1 a whole window. Each tick must feed both.
+  const auto ticks_until_both_draft = [&]() -> Toks {
+    const Toks asked = page(300, 1);
+    for (int32_t slot : {0, 1}) s.engine.reset_slot(slot);
+    s.read(1, page(20, 3));
+    const Toks said = s.write_in_company(s.read(0, asked).next, 300);
+    const auto lagging = s.read(0, join(join(asked, said), page(3, 5)));
+    const auto whole = s.read(1, page(30, 4));
+    assert(lagging.warm == 600);
+    Toks at{lagging.next, whole.next};
+    for (int32_t rows = 3; rows < 8; ++rows) {
+      assert(!s.engine.slot_dflash2_synced(0) && s.engine.slot_dflash2_synced(1));
+      assert(s.refuses_to_draft(0, at[0]));
+      at = s.tick(at, /*resume_sampled=*/true);
+    }
+    assert(s.engine.slot_dflash2_synced(0) && s.engine.slot_dflash2_synced(1));
+    return at;
+  };
+
+  // From that same place, one tree cohort says what plain ticks say.
+  Toks at = ticks_until_both_draft();
+  Toks plain[2] = {{at[0]}, {at[1]}};
+  while (plain[0].size() < 12) {
+    at = s.tick(at, /*resume_sampled=*/true);
+    for (size_t b = 0; b < 2; ++b) plain[b].push_back(at[b]);
+  }
+  at = ticks_until_both_draft();
+  Toks drafted[2] = {{at[0]}, {at[1]}};
+  assert(s.engine.has_dflash2_gpu_tree());
+  while (std::min(drafted[0].size(), drafted[1].size()) < 12) {
+    std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> reqs;
+    for (int32_t b = 0; b < 2; ++b) reqs.push_back({.slot_id = b, .anchor_tok = drafted[b].back(), .max_nodes = 16});
+    std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> out;
+    assert(s.engine.dflash2_tree_decode_batch(reqs, {}, out, s.err));
+    for (size_t b = 0; b < 2; ++b) {
+      assert(!out[b].committed_tokens.empty());
+      drafted[b].insert(drafted[b].end(), out[b].committed_tokens.begin(), out[b].committed_tokens.end());
+    }
+  }
+  for (size_t b = 0; b < 2; ++b) {
+    drafted[b].resize(12);
+    assert(drafted[b] == plain[b]);
+  }
+  std::printf("[PASS] a resuming batch feeds both assistants, and the late one rejoins on a whole window\n");
 }
 
 void test_a_short_answer_in_company_is_cut_back_to_the_assistant(Seat& s) {
@@ -275,6 +356,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string_view(argv[1]) == "--alone") return 0;
   on_a_fresh_seat(test_a_short_answer_in_company_is_cut_back_to_the_assistant);
   on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page);
+  on_a_fresh_seat(test_a_resuming_batch_brings_the_assistant_back, kServed);
   on_a_fresh_seat(test_a_branch_waits_for_its_own_window);
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);
   return 0;

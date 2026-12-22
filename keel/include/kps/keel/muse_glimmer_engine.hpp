@@ -1068,10 +1068,7 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: DFlash-2 assistant not loaded";
       return false;
     }
-    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
-      err = "MuseGlimmerEngine: invalid slot_id";
-      return false;
-    }
+    if (!dflash2_may_draft(slot_id, err)) return false;
     return run_dflash2_step_aql(slot_id, anchor_tok, n_draft_override, out, err);
 #else
     (void)slot_id; (void)anchor_tok; (void)n_draft_override; (void)out;
@@ -10535,6 +10532,19 @@ class MuseGlimmerEngine {
     return s.df_from == 0 || (df_cfg_.sliding_window > 0 && end - s.df_from >= df_cfg_.sliding_window);
   }
 
+  // Every drafting entry passes here first, before it allocates or touches the GPU.
+  bool dflash2_may_draft(int32_t slot_id, std::string& err) const {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid slot_id";
+      return false;
+    }
+    if (!slot_dflash2_synced(slot_id)) {
+      err = "MuseGlimmerEngine: slot DFlash-2 KV not synced with target KV";
+      return false;
+    }
+    return true;
+  }
+
   bool ensure_dflash2_slot_backed(int32_t slot_id, std::string& err, muse_kv::Hold hold = {}) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (s.df_ctx_k_buf.size && s.df_ctx_v_buf.size) return true;
@@ -11099,14 +11109,7 @@ class MuseGlimmerEngine {
     int32_t max_nodes_req = 64;
     for (int32_t b = 0; b < C; ++b) {
       const auto& r = reqs[static_cast<size_t>(b)];
-      if (r.slot_id < 0 || r.slot_id >= static_cast<int32_t>(slots_.size())) {
-        err = "MuseGlimmerEngine: invalid slot_id in dflash2_tree_decode_batch";
-        return false;
-      }
-      if (!slot_dflash2_synced(r.slot_id)) {
-        err = "MuseGlimmerEngine: slot DFlash-2 KV not synced with target KV";
-        return false;
-      }
+      if (!dflash2_may_draft(r.slot_id, err)) return false;
       max_nodes_req = std::min(max_nodes_req, std::clamp<int32_t>(r.max_nodes, 1, 64));
     }
 
