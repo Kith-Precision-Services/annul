@@ -70,6 +70,8 @@ std::string words(size_t n, int seed) {
 }
 
 struct Asked {
+  std::string finish;
+  std::string sse;            // every event a streamed answer sent
   int32_t warm{0};    // tokens the request found on the slot it took
   int32_t prompt{0};
   int32_t first_message_end{0};
@@ -87,7 +89,9 @@ Asked ask(MuseScheduler& sched, const std::string& json, std::function<bool()> h
   std::unique_lock<std::mutex> lk(job->mu);
   job->cv.wait(lk, [&] { return job->finished; });
   assert(job->failed == static_cast<bool>(hangs_up));
-  return {job->cached_toks, static_cast<int32_t>(job->ptoks.size()), job->first_message_end};
+  std::string sse;
+  for (const auto& event : job->sse_queue) sse += event;
+  return {job->finish_reason, sse, job->cached_toks, static_cast<int32_t>(job->ptoks.size()), job->first_message_end};
 }
 
 void test_a_warm_page_meets_strangers(MuseScheduler& sched) {
@@ -121,6 +125,33 @@ void test_a_stopped_call_keeps_the_page(MuseScheduler& sched) {
     assert(ask(sched, body("S", said)).warm == cut.prompt - 1);
   }
   std::printf("[PASS] a stopped call keeps the page it read\n");
+}
+
+// A tool's name is already written when it is asked for by name, so the tiny mind's words are its call's body.
+void test_a_cut_call_says_length(MuseScheduler& sched) {
+  const std::string named = R"("tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],)"
+                            R"("tool_choice":{"type":"function","function":{"name":"read_file"}},)";
+  const Asked cut = ask(sched, "{" + named + R"("stream":true,"temperature":0,"max_tokens":12,"messages":[{"role":"user","content":")" +
+                                   words(40, 5) + "\"}]}");
+  assert(cut.sse.find("\"tool_calls\":[") != std::string::npos);  // what was written of it is handed over,
+  assert(cut.sse.find(R"("finish_reason":"length")") != std::string::npos);  // and the reader is told it was cut
+  assert(cut.sse.find(R"("finish_reason":"tool_calls")") == std::string::npos);
+}
+
+void test_what_an_answer_with_calls_says_it_ended_by() {
+  const auto calls = [](const std::string& raw) {
+    MuseStreamChannelParser p;
+    size_t n = p.feed(raw).tool_calls.size();
+    n += p.finish().tool_calls.size();
+    assert(parse_muse_channels(raw).tool_calls.size() == n);  // both roads see the same calls
+    return n;
+  };
+  const std::string whole = "<|start|>assistant to=read_file<|message|>{\"path\":\"a\"}", cut = "<|start|>assistant to=read_file<|message|>{\"pa";
+  assert(calls(whole) == 1 && finish_of(true, "stop") == "tool_calls");
+  assert(calls(cut) == 1 && finish_of(true, "length") == "length");
+  assert(calls(whole + "<|eom|>" + cut) == 2 && finish_of(true, "length") == "length");  // the last of them was cut
+  assert(finish_of(false, "stop") == "stop" && finish_of(false, "length") == "length");
+  std::printf("[PASS] a cut call says length, and a whole one tool_calls\n");
 }
 
 void test_only_an_allocator_means_memory() {
@@ -170,6 +201,7 @@ void test_the_first_message_ends_where_the_tokenizer_says() {
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
+  test_what_an_answer_with_calls_says_it_ended_by();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
@@ -207,6 +239,7 @@ int main() {
   fresh_seat(test_a_warm_page_meets_strangers);
   fresh_seat(test_what_continues_a_page);
   fresh_seat(test_a_stopped_call_keeps_the_page);
+  fresh_seat(test_a_cut_call_says_length);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
   return 0;
 }
