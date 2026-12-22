@@ -118,10 +118,10 @@ void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
 void test_the_first_message_ends_where_the_tokenizer_says() {
   const auto start = static_cast<int32_t>(tokenizer().piece_to_id.at("<|start|>"));
   const auto check = [&](const std::string& json) {
-    const auto req = parse_openai_chat_request(json, CliOptions{});
+    auto req = parse_openai_chat_request(json, CliOptions{});
     const auto enc = encode_prompt(tokenizer(), req);
     std::vector<int32_t> whole;
-    for (auto id : kps::keel::tokenize(tokenizer(), req.prompt_str, false, true)) whole.push_back(static_cast<int32_t>(id));
+    for (auto id : req.opening.append(req.rest).encode(tokenizer(), false)) whole.push_back(static_cast<int32_t>(id));
     assert(enc.toks == whole);  // cutting it changes no token
     assert(enc.toks[static_cast<size_t>(enc.first_message_end)] == start);
     return enc.first_message_end;
