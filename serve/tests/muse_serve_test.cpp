@@ -176,6 +176,10 @@ int main() {
     std::printf("[SKIP] ANNUL_MUSE_TEST_HSACO not set; skipping live GPU test\n");
     return 0;
   }
+#elif !((defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+        (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA))
+  std::printf("[SKIP] the CPU reference's ring holds one window and no more, so it keeps no answered page\n");
+  return 0;
 #endif
   kps::keel::MuseGlimmerArchConfig arch;
   std::vector<uint8_t> blob;
