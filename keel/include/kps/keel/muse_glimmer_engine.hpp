@@ -1481,23 +1481,32 @@ class MuseGlimmerEngine {
     (void)sparse;
 #endif
 
+    const int32_t start = s.pos;
     int32_t off = 0;
     std::vector<int32_t> argmax;
     while (off < N) {
       const int32_t chunk = std::min(opts_.max_batch, N - off);
       const bool is_last = (off + chunk == N);
       auto sub = tokens.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk));
+      const bool ok = forward_single_slot_chunk(slot_id, sub, is_last ? 1 : 0, argmax,
+                                                is_last ? out_last_logits : nullptr, err
 #if ANNUL_MUSE_HAS_GPU
-      if (!forward_single_slot_chunk(slot_id, sub, is_last ? 1 : 0, argmax,
-                                     is_last ? out_last_logits : nullptr, err,
-                                     is_last ? sparse : nullptr, off < discard, off == discard ? discard : 0)) {
-        if (discard > 0) reset_slot(slot_id);
+                                                , is_last ? sparse : nullptr,
+                                                off < discard, off == discard ? discard : 0
+#endif
+      );
+      if (!ok) {
+#if ANNUL_MUSE_HAS_GPU
+        if (discard > 0) {
+          reset_slot(slot_id);
+          return false;
+        }
+#endif
+        // The page keeps the chunks that were read, and counts the rows the failed one may have written over.
+        s.cached_tokens.insert(s.cached_tokens.end(), tokens.begin(), tokens.begin() + (s.pos - start));
+        s.max_written_pos = std::max(s.max_written_pos, start + off + chunk);
         return false;
       }
-#else
-      if (!forward_single_slot_chunk(slot_id, sub, is_last ? 1 : 0, argmax,
-                                     is_last ? out_last_logits : nullptr, err)) return false;
-#endif
       off += chunk;
     }
     out_next_tok = argmax[0];

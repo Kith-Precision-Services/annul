@@ -29,6 +29,8 @@ struct Shape {
   int32_t assistant_window{8};
   int32_t ring{0};
   bool trees{false};  // as a seat serves: TQ4 pages and the token shortlist, which the draft trees need
+  int32_t ctx{2048};
+  size_t pool{0};     // the most bytes all pages together may hold
 };
 using Toks = std::vector<int32_t>;
 
@@ -76,7 +78,8 @@ struct Seat {
     build_synthetic_muse(arch, blob);
     arch.sliding_window = shape.target_window;
     MuseInitOptions o{};
-    o.max_ctx = 2048;
+    o.max_ctx = shape.ctx;
+    o.kv_pool_bytes = shape.pool;
     o.swa_ring_cap = shape.ring;
     o.max_batch = kBatch;
     o.max_slots = 3;
@@ -360,6 +363,43 @@ void test_a_branch_waits_for_its_own_window(Seat& s) {
   std::printf("[PASS] a branch waits for a window of its own\n");
 }
 
+// Memory can run out part-way through a read. What was read stays, and the read goes on from there.
+void test_a_read_cut_short_goes_on_from_there() {
+  constexpr int32_t kCtx = 32000;
+  const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
+  const auto note = std::filesystem::temp_directory_path() / ("muse-tiny-pool-" + std::to_string(::getpid()));
+  run_isolated([&] {
+    Seat s(Shape{.ctx = kCtx}, hsaco);
+    int32_t edge = 1;  // the last token the first block of pages holds
+    while (edge < kCtx && s.engine.estimate_slot_kv_bytes(edge + 1) == s.engine.estimate_slot_kv_bytes(1)) ++edge;
+    std::ofstream(note) << edge << ' ' << s.engine.estimate_slot_kv_bytes(1) << ' ' << s.engine.estimate_slot_kv_bytes(edge + 1);
+  });
+  int32_t edge = 0;
+  size_t one = 0, two = 0;
+  std::ifstream(note) >> edge >> one >> two;
+  std::filesystem::remove(note);
+  assert(edge > 64 && edge + 200 < kCtx && two > one);
+  run_isolated([&] {
+    Seat s(Shape{.ctx = kCtx, .pool = 2 * one + (two - one) / 2}, hsaco);  // two callers' first blocks, and no more
+    s.read(1, page(20, 3));
+    s.engine.set_slot_in_use(1, true);
+    const Toks asked = page(100, 1), turn = join(asked, page(edge, 2));
+    s.read(0, asked);
+    Seat::Read r;
+    assert(!s.engine.prefill_with_reuse(0, turn, r.next, r.warm, &r.logits, s.err) && muse_kv::is_oom_error(s.err));
+    const int32_t read = s.engine.slot_pos(0);
+    assert(read > edge - 2 * kBatch && read <= edge);
+    assert(s.engine.reusable_prefix_len(0, turn) == read);
+    s.engine.set_slot_in_use(1, false);
+    s.engine.reset_slot(1);  // its owner has gone
+    r = s.read(0, turn);
+    assert(r.warm == read && s.engine.slot_dflash2_synced(0));
+    s.engine.reset_slot(0);
+    assert_same_mind(r, s.afresh(turn));
+  });
+  std::printf("[PASS] a read cut short goes on from there\n");
+}
+
 // A page another slot already read is cloned on the GPU where the module can: AQL and CUDA.
 void test_a_clone_claims_only_what_was_copied(Seat& s) {
   const Toks asked = page(60, 1);
@@ -481,6 +521,7 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_a_conversation_of_short_turns_drafts_again);
   on_a_fresh_seat(test_a_branch_waits_for_its_own_window);
   on_a_fresh_seat(test_a_clone_claims_only_what_was_copied);
+  test_a_read_cut_short_goes_on_from_there();
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);
   return 0;
 }
