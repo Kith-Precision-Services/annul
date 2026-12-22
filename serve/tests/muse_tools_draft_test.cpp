@@ -318,7 +318,64 @@ void test_linear_verify_keeps_dflash2_synced(kps::keel::MuseGlimmerEngine& engin
   assert(db0[0].committed_tokens == db1[0].committed_tokens);
   assert(db0[1].committed_tokens == db1[1].committed_tokens);
   assert(engine.slot_dflash2_synced(0) && engine.slot_dflash2_synced(1));
-  std::printf("[PASS] linear verify keeps DFlash-2 synced (single + batched C=2, bit-exact)\n");
+
+  // Page reused (linear verify), then drafted (DFlash-2), then drafted words taken back (rewind_slot),
+  // then reused again by a second turn (prefill_with_reuse + linear verify): bit-exact vs never drafted.
+  engine.reset_slot(0);
+  engine.reset_slot(1);
+  assert(engine.prefill_slot(0, prefix, next0, nullptr, err));
+  assert(engine.prefill_slot(1, prefix, next1, nullptr, err));
+  assert(engine.forward_linear_verify(0, chain0, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      0, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain0.size()),
+      std::span<const int32_t>(chain0.data(), static_cast<size_t>(keep0)), err));
+  assert(engine.forward_linear_verify(1, chain0, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      1, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain0.size()),
+      std::span<const int32_t>(chain0.data(), static_cast<size_t>(keep0)), err));
+
+  // Slot 0 drafts and takes every drafted word back; slot 1 never drafts.
+  std::vector<Engine::DFlash2TreeStepResult> taken_back;
+  const Engine::DFlash2TreeBatchReq rq_tb{.slot_id = 0, .anchor_tok = chain0[static_cast<size_t>(keep0)], .max_nodes = 16};
+  assert(engine.dflash2_tree_decode_batch(std::span(&rq_tb, 1), {}, taken_back, err));
+  assert(taken_back[0].keep_count > 0);
+  assert(engine.rewind_slot(0, taken_back[0].keep_count));
+  assert(engine.slot_pos(0) == engine.slot_pos(1) && engine.slot_dflash2_synced(0));
+
+  // Second turn reuses the kept page on both slots, then runs another linear verify and drafts on.
+  Toks turn2 = prefix;
+  turn2.insert(turn2.end(), chain0.begin(), chain0.begin() + keep0);
+  const Toks turn2_suffix = {11, 22, 33, 44, 55, 66};
+  turn2.insert(turn2.end(), turn2_suffix.begin(), turn2_suffix.end());
+  int32_t cached0 = 0, cached1 = 0;
+  std::vector<float> t2_s0, t2_s1;
+  assert(engine.prefill_with_reuse(0, turn2, next0, cached0, &t2_s0, err));
+  assert(engine.prefill_with_reuse(1, turn2, next1, cached1, &t2_s1, err));
+  assert(cached0 == static_cast<int32_t>(prefix.size()) + keep0 && cached0 == cached1);
+  assert(t2_s0 == t2_s1);
+
+  const Toks chain2 = {13, 26, 39, 52, 65, 78};
+  const int32_t keep2 = 4;
+  assert(engine.forward_linear_verify(0, chain2, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      0, static_cast<int32_t>(turn2.size()), static_cast<int32_t>(chain2.size()),
+      std::span<const int32_t>(chain2.data(), static_cast<size_t>(keep2)), err));
+  assert(engine.forward_linear_verify(1, chain2, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      1, static_cast<int32_t>(turn2.size()), static_cast<int32_t>(chain2.size()),
+      std::span<const int32_t>(chain2.data(), static_cast<size_t>(keep2)), err));
+  assert(engine.slot_dflash2_synced(0) && engine.slot_dflash2_synced(1));
+  std::vector<float> fin0, fin1;
+  assert(engine.prefill_slot(0, Toks{chain2[static_cast<size_t>(keep2)]}, next0, &fin0, err));
+  assert(engine.prefill_slot(1, Toks{chain2[static_cast<size_t>(keep2)]}, next1, &fin1, err));
+  assert(fin0 == fin1);
+  std::vector<Engine::DFlash2TreeStepResult> fd0, fd1;
+  const Engine::DFlash2TreeBatchReq frq0{.slot_id = 0, .anchor_tok = next0, .max_nodes = 16};
+  const Engine::DFlash2TreeBatchReq frq1{.slot_id = 1, .anchor_tok = next1, .max_nodes = 16};
+  assert(engine.dflash2_tree_decode_batch(std::span(&frq0, 1), {}, fd0, err));
+  assert(engine.dflash2_tree_decode_batch(std::span(&frq1, 1), {}, fd1, err));
+  assert(fd0[0].committed_tokens == fd1[0].committed_tokens);
+  std::printf("[PASS] linear verify keeps DFlash-2 synced (single + batched C=2 + reuse-draft-rewind-reuse, bit-exact)\n");
 }
 
 std::shared_ptr<MuseJob> send(MuseScheduler& sched, const std::string& tools, const std::string& choice, int seed) {
