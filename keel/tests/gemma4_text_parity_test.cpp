@@ -817,7 +817,7 @@ void test_synthetic_dual_loader_and_engine() {
   }
 #endif
 
-#if defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
   // Catalyst-CUDA vs CPU parity on synthetic model (ProfileA BF16 TC+Vec + ProfileB Q8 + SWA rollback + loop_passes).
   {
     const char* cubin_env = std::getenv("ANNUL_GEMMA4_CUDA_CUBIN");

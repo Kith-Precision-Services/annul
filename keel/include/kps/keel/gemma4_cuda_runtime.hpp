@@ -453,6 +453,8 @@ class Gemma4CudaRuntime {
         n_patches == 0u || h == 0u || nh == 0u || hd == 0u || hd > 64u || ffn == 0u || num_layers == 0u) {
       return false;
     }
+    // Q, K and V hold n_patches * h floats and are normed as n_patches * nh rows of hd.
+    if (static_cast<uint64_t>(nh) * hd != h) return false;
     std::lock_guard<std::mutex> lk(mm_mu_);
     std::string err;
 
