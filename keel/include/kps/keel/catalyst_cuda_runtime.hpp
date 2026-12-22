@@ -234,7 +234,6 @@ class CudaRuntime {
         !sym(cuMemGetInfo_, "cuMemGetInfo_v2") ||
         !sym(cuMemAlloc_, "cuMemAlloc_v2") ||
         !sym(cuMemFree_, "cuMemFree_v2") ||
-        !sym(cuMemcpyDtoH_, "cuMemcpyDtoH_v2") ||
         !sym(cuMemcpyHtoDAsync_, "cuMemcpyHtoDAsync_v2") ||
         !sym(cuMemcpyDtoHAsync_, "cuMemcpyDtoHAsync_v2") ||
         !sym(cuMemcpyDtoDAsync_, "cuMemcpyDtoDAsync_v2") ||
@@ -529,8 +528,9 @@ class CudaRuntime {
     buf = {};
   }
 
-  // Copies and fills to the card ride the stream the launches ride, and have landed on return: each one comes after
-  // every launch already sent and before every later one. On the default stream they would be ordered with neither.
+  // Copies to the card, from it and on it, and fills, ride the stream the launches ride, and are done on return: each
+  // comes after every launch already sent and before every later one. On the default stream they would be ordered with
+  // neither.
   [[nodiscard]] bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes, std::string& err) {
     return bytes == 0u || (copy_h2d_async(dst_dev, src_host, bytes, err) && synchronize(err));
   }
@@ -557,13 +557,13 @@ class CudaRuntime {
       err = "Catalyst-CUDA: runtime not initialized";
       return false;
     }
-    const CUresult rc = cuMemcpyDtoH_(
-        dst_host, static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(src_dev)), bytes);
+    const CUresult rc = cuMemcpyDtoHAsync_(
+        dst_host, static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(src_dev)), bytes, stream_);
     if (rc != kCudaSuccess) {
-      err = "Catalyst-CUDA: cuMemcpyDtoH failed rc=" + std::to_string(rc);
+      err = "Catalyst-CUDA: cuMemcpyDtoHAsync failed rc=" + std::to_string(rc);
       return false;
     }
-    return true;
+    return synchronize(err);
   }
 
   [[nodiscard]] bool copy_d2d(void* dst_dev, const void* src_dev, size_t bytes, std::string& err) {
@@ -727,7 +727,6 @@ class CudaRuntime {
   CUresult (*cuMemGetInfo_)(size_t*, size_t*) = nullptr;
   CUresult (*cuMemAlloc_)(CUdeviceptr*, size_t) = nullptr;
   CUresult (*cuMemFree_)(CUdeviceptr) = nullptr;
-  CUresult (*cuMemcpyDtoH_)(void*, CUdeviceptr, size_t) = nullptr;
   CUresult (*cuMemcpyHtoDAsync_)(CUdeviceptr, const void*, size_t, CUstream) = nullptr;
   CUresult (*cuMemcpyDtoHAsync_)(void*, CUdeviceptr, size_t, CUstream) = nullptr;
   CUresult (*cuMemcpyDtoDAsync_)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
