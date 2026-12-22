@@ -123,6 +123,19 @@ void test_a_stopped_call_keeps_the_page(MuseScheduler& sched) {
   std::printf("[PASS] a stopped call keeps the page it read\n");
 }
 
+void test_only_an_allocator_means_memory() {
+  for (const char* memory : {"Muse elastic KV pool budget exhausted (out of memory)",
+                             "AQL allocation would consume host reserve or available memory is unknown",
+                             "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed (errno=12: Cannot allocate memory)",
+                             "Catalyst-CUDA: cuMemAlloc(4096 B) failed rc=2 (free=0)",
+                             "Catalyst-CUDA OOM: cuMemCreate failed rc=2"}) assert(is_oom_error(memory));
+  for (const char* device : {"AMDKFD_IOC_CREATE_QUEUE failed (errno=12: Cannot allocate memory)",
+                             "Catalyst-CUDA: cuLaunchKernel(k) failed rc=2",
+                             "MuseGlimmerEngine: batched tail-fusion slot tap buffer is not allocated",
+                             "Catalyst-Metal: replay command buffer failed: Insufficient Memory"}) assert(!is_oom_error(device));
+  std::printf("[PASS] only an allocator's own words mean memory ran out\n");
+}
+
 void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
   const auto page = [](int i) { return body("S", {words(300, 60 + i)}); };
   for (int i = 0; i <= slots; ++i) assert(ask(sched, page(i)).warm < 300);   // the last takes page 0's slot
@@ -156,6 +169,7 @@ void test_the_first_message_ends_where_the_tokenizer_says() {
 
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
+  test_only_an_allocator_means_memory();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
