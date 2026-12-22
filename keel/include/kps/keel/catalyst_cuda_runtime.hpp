@@ -532,6 +532,15 @@ class CudaRuntime {
     buf = {};
   }
 
+  // A copy from pageable memory returns once it is staged, and a fill or a device copy sooner still. They run on the
+  // default stream, which our non-blocking stream does not wait for, so a launch could read what was there before.
+  [[nodiscard]] bool wait_until_landed(std::string& err) {
+    const CUresult rc = cuStreamSynchronize_(nullptr);
+    if (rc == kCudaSuccess) return true;
+    err = "Catalyst-CUDA: cuStreamSynchronize of the default stream failed rc=" + std::to_string(rc);
+    return false;
+  }
+
   [[nodiscard]] bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes, std::string& err) {
     if (bytes == 0u) return true;
     if (!ensure_context()) {
@@ -544,7 +553,7 @@ class CudaRuntime {
       err = "Catalyst-CUDA: cuMemcpyHtoD failed rc=" + std::to_string(rc);
       return false;
     }
-    return true;
+    return wait_until_landed(err);
   }
 
   [[nodiscard]] bool copy_h2d_async(
@@ -592,7 +601,7 @@ class CudaRuntime {
       err = "Catalyst-CUDA: cuMemcpyDtoD failed rc=" + std::to_string(rc);
       return false;
     }
-    return true;
+    return wait_until_landed(err);
   }
 
   [[nodiscard]] bool memset_d8(void* dst_dev, uint8_t val, size_t bytes, std::string& err) {
@@ -607,7 +616,7 @@ class CudaRuntime {
       err = "Catalyst-CUDA: cuMemsetD8 failed rc=" + std::to_string(rc);
       return false;
     }
-    return true;
+    return wait_until_landed(err);
   }
 
   [[nodiscard]] bool synchronize(std::string& err) {
