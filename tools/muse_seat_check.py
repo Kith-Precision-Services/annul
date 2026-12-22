@@ -114,6 +114,7 @@ class Seat:
                 "tokens": n, "finish": finish, "first_s": round(first - t0, 3) if first else None,
                 "whole_s": round(whole, 3), "whole_rate": round(n / whole, 2),
                 "decode": round((n - 1) / (last - first), 2) if first and last > first else None,
+                "began": first or t0, "ended": last or t0,
                 "sha": hashlib.sha256(said.encode()).hexdigest()[:12],
                 "think": think, "text": text, "tools": list(tools.values())}
 
@@ -125,7 +126,7 @@ class Report:
     def add(self, name, r, wrong=None, **more):
         r = {**r, **more}
         self.lines[name] = r
-        shown = {k: v for k, v in r.items() if k not in ("think", "text", "tools") and v is not None}
+        shown = {k: v for k, v in r.items() if k not in ("think", "text", "tools", "began", "ended") and v is not None}
         if r.get("error"):
             wrong = r["error"]
         if wrong:
@@ -296,7 +297,7 @@ def crowd(seat, out, n, runs):
             k = run * n + i
             word = f"{WORDS[k % len(WORDS)]}-{100 + k}"
             ask = user(f"The password is {word}. Reply with only the password.")
-            got[i] = (word, seat.ask(ask, 400, seed=k, **SEEDED))
+            got[i] = (word, seat.ask(ask, 1500, seed=k, **SEEDED))
 
         together([lambda i=i: one(i) for i in range(n)])
         wall, after = time.time() - t0, seat.drafts()
@@ -306,18 +307,25 @@ def crowd(seat, out, n, runs):
         crossed = sum(any(o in r.get("text", "") for o in every - {w}) for w, r in got.values())
         total = sum(r.get("tokens", 0) for _, r in got.values())
         proposed, accepted = after[0] - before[0], after[1] - before[1]
+        # The rate from the last caller's first word to the first caller's last: all of them writing, nobody reading.
+        rs = [r for _, r in got.values() if r.get("tokens")]
+        full = min((r["ended"] for r in rs), default=0) - max((r["began"] for r in rs), default=0)
+        writing = sum((r["tokens"] - 1) / (r["ended"] - r["began"]) for r in rs if r["ended"] > r["began"])
         fault = f"{len(wrong)} wrong, {crossed} crossed" if wrong or crossed else None
         if n <= 8 and not proposed:
             fault = f"nobody drafted{'; ' + fault if fault else ''}"
         out.add(f"{n} together, run {run + 1}", {
             "right": n - len(wrong), "crossed": crossed, "wrong": wrong, "wall_s": round(wall, 2), "tokens": total,
-            "rate": round(total / wall, 2), "proposed": proposed, "accepted": accepted}, fault)
-        done.append((total, wall))
-    out.add(f"{n} together, all", {"runs": runs, "rate": round(sum(t for t, _ in done) / sum(w for _, w in done), 2),
-                                   "slowest": round(min(t / w for t, w in done), 2)})
+            "rate": round(total / wall, 2), "all_writing_s": round(full, 2), "writing_rate": round(writing, 2),
+            "proposed": proposed, "accepted": accepted}, fault)
+        done.append((total, wall, writing))
+    out.add(f"{n} together, all", {"runs": runs, "rate": round(sum(d[0] for d in done) / sum(d[1] for d in done), 2),
+                                   "slowest": round(min(d[0] / d[1] for d in done), 2),
+                                   "writing_rate": round(statistics.median(d[2] for d in done), 2)})
 
 
-COMPARED = ("draft_ms", "decode", "first_s", "cached", "lost", "rate", "slowest", "proposed", "accepted", "right")
+COMPARED = ("draft_ms", "decode", "first_s", "cached", "lost", "rate", "slowest", "writing_rate",
+            "proposed", "accepted", "right")
 
 
 def compare(now, then):
