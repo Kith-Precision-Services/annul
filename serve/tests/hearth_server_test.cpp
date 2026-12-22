@@ -1605,6 +1605,31 @@ void test_idle_reclaim_ttl_and_pressure() {
   std::cout << "[PASS] test_idle_reclaim_ttl_and_pressure\n";
 }
 
+void test_ram_floor_drops_one_page_per_reading() {
+  struct FakeSlot {
+    bool cached{true};
+    uint64_t seq{0};
+  };
+  std::vector<std::unique_ptr<FakeSlot>> slots;
+  for (uint64_t seq : {3, 1, 2}) slots.push_back(std::make_unique<FakeSlot>(FakeSlot{true, seq}));
+  const auto pass = [&] {  // a floor no machine clears, judged on this machine's own reading
+    return run_idle_reclaim(
+        slots, 0, 1 << 30, std::chrono::steady_clock::now(),
+        [](const FakeSlot& s) { return s.cached; },
+        [](const FakeSlot&) { return std::chrono::steady_clock::time_point{}; },
+        [](const FakeSlot& s) { return s.seq; },
+        [](FakeSlot& s) { return !(s.cached = false); }).pressure_evictions;
+  };
+#if defined(__APPLE__)
+  assert(pass() == 1 && !slots[1]->cached);  // the oldest, and only it
+  assert(pass() == 0);                       // the counters have not moved yet
+  std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+  assert(pass() == 1 && !slots[2]->cached && slots[0]->cached);
+#elif defined(__linux__)
+  assert(pass() == 3);  // every read is a new one
+#endif
+  std::cout << "[PASS] test_ram_floor_drops_one_page_per_reading\n";
+}
 }  // namespace
 
 int main() {
@@ -1620,6 +1645,7 @@ int main() {
   test_tool_grammar_enforcement_and_props(tok);
   test_dynamic_lora_routing_isolation_and_http_header(tok);
   test_idle_reclaim_ttl_and_pressure();
+  test_ram_floor_drops_one_page_per_reading();
   std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
   return 0;
 }

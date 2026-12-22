@@ -12,7 +12,7 @@
 //         (0 MiB idle -> 52 MiB/4K active -> 0 MiB on reset/eviction, up to 1M ctx)
 //   - Hardware FP16 WMMA64 MXFP4 prefill/batch + 1-cycle v_perm_b32 M=1 GEMV
 //   - Hardware FP16 WMMA 16:1 GQA FlashAttention fused with * sigmoid(attn_gate)
-//   - SWA-safe prefix KV reuse + 30-min idle TTL + memory-pressure early eviction
+//   - SWA-safe prefix KV reuse + 29-hour idle TTL + memory-pressure early eviction
 //   - Full C++20 host reference when ANNUL_HAS_CATALYST_AQL=0.
 
 #pragma once
@@ -22,6 +22,7 @@
 #include "kps/keel/muse_kv_pressure.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
 #include "kps/keel/muse_tree_spec.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_solospec.hpp"
 
@@ -186,7 +187,7 @@ struct MuseInitOptions {
   int32_t max_batch = 512;
   int32_t max_logit_rows = 0;      // 0 = auto (max(32, max_slots)); set >32 for linear verify >32
   int32_t max_slots = 4;
-  int32_t slot_idle_ttl_s = 1800;
+  int32_t slot_idle_ttl_s = kDefaultSlotIdleTtlS;
   int32_t swa_ring_cap = 0;        // 0 = auto (max(sliding_window + max_batch, 4096))
   bool elastic_kv = true;
   bool use_graphs = true;
