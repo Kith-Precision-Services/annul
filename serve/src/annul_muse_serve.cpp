@@ -44,6 +44,8 @@
 
 namespace {
 
+using kps::keel::muse_kv::is_oom_error;
+
 std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
 std::atomic<bool> g_stop_requested{false};
 std::atomic<uint64_t> g_completion_seq{1};
@@ -2240,15 +2242,7 @@ struct SoloSpecCarryGroupMap {
   const auto td0 = std::chrono::steady_clock::now();
   bool dok = run_draft();
   if (allow_evict) {
-    auto is_oom = [](std::string_view m) {
-      return m.find("OOM") != std::string_view::npos ||
-             m.find("out of memory") != std::string_view::npos ||
-             m.find("Out of memory") != std::string_view::npos ||
-             m.find("ENOMEM") != std::string_view::npos ||
-             m.find("cuMemCreate") != std::string_view::npos ||
-             m.find("alloc") != std::string_view::npos;
-    };
-    while (!dok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+    while (!dok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
       dok = run_draft();
     }
   }
@@ -2308,15 +2302,7 @@ struct SoloSpecCarryGroupMap {
   };
   bool ok = run_once();
   if (allow_evict) {
-    auto is_oom = [](std::string_view m) {
-      return m.find("OOM") != std::string_view::npos ||
-             m.find("out of memory") != std::string_view::npos ||
-             m.find("Out of memory") != std::string_view::npos ||
-             m.find("ENOMEM") != std::string_view::npos ||
-             m.find("cuMemCreate") != std::string_view::npos ||
-             m.find("alloc") != std::string_view::npos;
-    };
-    while (!ok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+    while (!ok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
       ok = run_once();
     }
   }
@@ -2470,15 +2456,6 @@ void walk_solospec_tree_verify_sparse(
       },
       std::forward<CommitFn>(on_commit),
       accepted_path, out_keep_count, out_accepted_drafts, out_last_node);
-}
-
-bool is_oom_error(std::string_view err) {
-  return err.find("OOM") != std::string_view::npos ||
-         err.find("out of memory") != std::string_view::npos ||
-         err.find("Out of memory") != std::string_view::npos ||
-         err.find("ENOMEM") != std::string_view::npos ||
-         err.find("cuMemCreate") != std::string_view::npos ||
-         err.find("alloc") != std::string_view::npos;
 }
 
 [[nodiscard]] int32_t batched_solospec_slot_width(
@@ -3585,6 +3562,8 @@ class MuseScheduler {
         << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
         << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
         << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+        << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
+        << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
         << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
         << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
         << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -3650,6 +3629,8 @@ class MuseScheduler {
          << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
          << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
          << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+         << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
+         << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
          << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
          << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
@@ -4014,8 +3995,13 @@ class MuseScheduler {
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       if (pool_limit > 0u) {
         const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks);
-        const size_t want_bytes =
-            engine_.estimate_slot_kv_bytes(static_cast<int32_t>(job->ptoks.size()) + 1);
+        const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
+        const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
+        if (opts_.elastic_kv && want_bytes > pool_limit) {
+          fail_job_detached(*job, 507, "Muse request exceeds the elastic KV pool (out of memory)");
+          snap_dirty_.store(true, std::memory_order_release);
+          continue;
+        }
         const auto snaps = engine_.slot_snapshots();
         const size_t cur_slot_bytes =
             (static_cast<size_t>(sid) < snaps.size()) ? snaps[static_cast<size_t>(sid)].kv_resident_bytes : 0u;
@@ -4026,7 +4012,7 @@ class MuseScheduler {
         while (true) {
           const size_t cur_used = engine_.kv_resident_bytes();
           const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
-          if (base_used + add_bytes <= pool_limit) {
+          if (add_bytes <= pool_limit && base_used <= pool_limit - add_bytes) {
             pool_ready = true;
             break;
           }
@@ -4057,7 +4043,13 @@ class MuseScheduler {
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
           sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
-      while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+      // After a failed multi-chunk prefill the target and assistant may
+      // have reached different positions. Never publish that prefix or
+      // replay the request on top of it. Successful finishes are unaffected.
+      while (!ok) {
+        engine_.reset_slot(sid);
+        if (job->is_cancelled() || !is_oom_error(gerr) || !engine_.evict_lru_slot(sid)) break;
+        gerr.clear();
         ok = engine_.prefill_with_reuse(
             sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
       }
