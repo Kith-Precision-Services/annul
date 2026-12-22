@@ -13,6 +13,7 @@
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/tool_name_trie.hpp"
+#include "kps/serve/rendered_prompt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -547,7 +548,7 @@ int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParam
 bool render_mistral5_request(
     std::string_view json_body,
     int32_t default_max_tokens,
-    std::string& out_prompt,
+    kps::serve::RenderedPrompt& out_prompt,
     SamplingParams& out_sp,
     std::string& out_err) {
   namespace jw = kps::serve::native_json_wire;
@@ -704,7 +705,7 @@ bool render_mistral5_request(
     }
 
     // Build [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] block once
-    std::string tools_block;
+    kps::serve::RenderedPrompt tools_block;
     std::vector<std::string> tool_names;
     bool had_tools_field = false;
     if (auto tit = root.find("tools"); tit != root.end() && tit->second != "null") {
@@ -732,7 +733,7 @@ bool render_mistral5_request(
           tool_names.push_back(std::move(name));
         }
         if (!entries.empty() && out_sp.tool_choice != ToolChoiceMode::None) {
-          tools_block = "[AVAILABLE_TOOLS][" + entries + "][/AVAILABLE_TOOLS]";
+          tools_block.tmpl("[AVAILABLE_TOOLS][").content(entries).tmpl("][/AVAILABLE_TOOLS]");
         }
       }
     }
@@ -755,30 +756,51 @@ bool render_mistral5_request(
         }
       }
     }
-    std::string tool_choice_sys;
+    kps::serve::RenderedPrompt tool_choice_sys;
     if (out_sp.tool_choice == ToolChoiceMode::None && had_tools_field) {
-      tool_choice_sys = "[SYSTEM_PROMPT]Do not call any tools; reply directly to the user.[/SYSTEM_PROMPT]";
+      tool_choice_sys.tmpl("[SYSTEM_PROMPT]Do not call any tools; reply directly to the user.[/SYSTEM_PROMPT]");
     } else if (out_sp.tool_choice == ToolChoiceMode::Required) {
-      tool_choice_sys = "[SYSTEM_PROMPT]You MUST call at least one of the available tools in your response.[/SYSTEM_PROMPT]";
+      tool_choice_sys.tmpl("[SYSTEM_PROMPT]You MUST call at least one of the available tools in your response.[/SYSTEM_PROMPT]");
     } else if (out_sp.tool_choice == ToolChoiceMode::Named) {
-      tool_choice_sys = "[SYSTEM_PROMPT]You MUST call the tool \"" + out_sp.forced_tool_name +
-                        "\" in your response.[/SYSTEM_PROMPT]";
+      tool_choice_sys.tmpl("[SYSTEM_PROMPT]You MUST call the tool \"").content(out_sp.forced_tool_name);
+      tool_choice_sys.tmpl("\" in your response.[/SYSTEM_PROMPT]");
     }
 
-    std::string settings_block = "[MODEL_SETTINGS]{";
+    kps::serve::RenderedPrompt settings_block;
+    settings_block.tmpl("[MODEL_SETTINGS]{");
     if (!json_schema_raw.empty()) {
-      settings_block += "\"json_schema\": " + json_schema_raw + ", ";
+      settings_block.tmpl("\"json_schema\": ").content(json_schema_raw).tmpl(", ");
     }
-    settings_block += "\"reasoning_effort\": \"" + out_sp.reasoning_effort + "\"}[/MODEL_SETTINGS]";
+    settings_block.tmpl("\"reasoning_effort\": \"" + out_sp.reasoning_effort + "\"}[/MODEL_SETTINGS]");
 
-    auto extract_content = [&](std::string_view raw, const std::string& role, bool& had_text) -> std::string {
-      if (raw.empty() || raw == "null") return "";
-      std::string out;
+    // An open turn the caller hands over to be continued (`prefix`) carries its thinking marks in its
+    // text; everywhere else a mark in the text is text.
+    auto continued = [](kps::serve::RenderedPrompt& out, std::string_view s) {
+      constexpr std::string_view kMarks[] = {"[THINK]", "[/THINK]"};
+      while (!s.empty()) {
+        const size_t at = std::min(s.find(kMarks[0]), s.find(kMarks[1]));
+        out.content(s.substr(0, at));
+        if (at == std::string_view::npos) break;
+        const std::string_view mark = s.substr(at).starts_with(kMarks[0]) ? kMarks[0] : kMarks[1];
+        out.tmpl(mark);
+        s.remove_prefix(at + mark.size());
+      }
+    };
+
+    auto extract_content = [&](std::string_view raw, const std::string& role, bool& had_text,
+                               bool prefix = false) -> kps::serve::RenderedPrompt {
+      kps::serve::RenderedPrompt out;
+      if (raw.empty() || raw == "null") return out;
       std::string sep = had_text ? "\n\n" : "";
       if (raw.front() == '"') {
         std::string s = jw::string(raw);
         if (!s.empty()) {
-          out += sep + s;
+          out.tmpl(sep);
+          if (prefix && role == "assistant") {
+            continued(out, s);
+          } else {
+            out.content(s);
+          }
           had_text = true;
         }
         return out;
@@ -790,17 +812,17 @@ bool render_mistral5_request(
           if (ptype == "text" && p.count("text") && p["text"] != "null") {
             std::string t = jw::string(p["text"]);
             if (!t.empty()) {
-              out += sep + t;
+              out.tmpl(sep).content(t);
               sep.clear();
               had_text = true;
             }
           } else if (ptype == "thinking" && role == "assistant" && p.count("thinking") && p["thinking"] != "null") {
-            out += "[THINK]" + jw::string(p["thinking"]);
+            out.tmpl("[THINK]").content(jw::string(p["thinking"]));
             bool closed = true;
             if (auto cit = p.find("closed"); cit != p.end() && cit->second != "null") {
               closed = parse_json_bool(cit->second, "closed");
             }
-            if (closed) out += "[/THINK]";
+            if (closed) out.tmpl("[/THINK]");
             sep.clear();
             had_text = false;
           }
@@ -859,7 +881,7 @@ bool render_mistral5_request(
     size_t last_assistant_start = std::string::npos;
     out_sp.starts_in_think = false;
     std::vector<std::tuple<std::string, std::string, std::string>> pending_calls;
-    std::vector<std::pair<std::string, std::string>> pending_results;  // tool_call_id, content
+    std::vector<std::pair<std::string, kps::serve::RenderedPrompt>> pending_results;  // tool_call_id, content
 
     for (size_t i = 0; i < msgs.size(); ++i) {
       const auto& m = msgs[i];
@@ -867,31 +889,30 @@ bool render_mistral5_request(
       const bool last = (i + 1 == msgs.size()) || (msgs[i + 1].role != m.role);
       if (first || m.role == "system" || m.role == "developer") had_text = false;
       if (m.role == "system" || m.role == "developer") {
-        out_prompt += "[SYSTEM_PROMPT]" + extract_content(m.content_raw, m.role, had_text) + "[/SYSTEM_PROMPT]";
+        out_prompt.tmpl("[SYSTEM_PROMPT]").append(extract_content(m.content_raw, m.role, had_text));
+        out_prompt.tmpl("[/SYSTEM_PROMPT]");
       } else if (m.role == "user") {
         if (first_user) {
           first_user = false;
-          out_prompt += tool_choice_sys;
-          out_prompt += tools_block;
-          out_prompt += settings_block;
+          out_prompt.append(tool_choice_sys).append(tools_block).append(settings_block);
         }
-        if (first) out_prompt += "[INST]";
-        out_prompt += extract_content(m.content_raw, m.role, had_text);
-        if (last) out_prompt += "[/INST]";
+        if (first) out_prompt.tmpl("[INST]");
+        out_prompt.append(extract_content(m.content_raw, m.role, had_text));
+        if (last) out_prompt.tmpl("[/INST]");
       } else if (m.role == "assistant") {
         if (first) last_assistant_start = out_prompt.size();
         if (!m.reasoning_content.empty()) {
-          out_prompt += "[THINK]" + m.reasoning_content + "[/THINK]";
+          out_prompt.tmpl("[THINK]").content(m.reasoning_content).tmpl("[/THINK]");
           had_text = false;
         }
-        out_prompt += extract_content(m.content_raw, m.role, had_text);
+        out_prompt.append(extract_content(m.content_raw, m.role, had_text, m.prefix));
         if (first) pending_calls.clear();
         for (const auto& c : m.tool_calls) pending_calls.push_back(c);
         if (last) {
           for (const auto& [cid, cname, cargs] : pending_calls) {
-            out_prompt += "[TOOL_CALLS]" + cname + "[ARGS]" + (cargs.empty() ? "{}" : cargs);
+            out_prompt.tmpl("[TOOL_CALLS]").content(cname).tmpl("[ARGS]").content(cargs.empty() ? "{}" : cargs);
           }
-          if (!m.prefix) out_prompt += "</s>";
+          if (!m.prefix) out_prompt.tmpl("</s>");
         }
       } else if (m.role == "tool") {
         bool local_text = false;
@@ -904,13 +925,13 @@ bool render_mistral5_request(
             if (cid.empty()) continue;
             matched_ids.push_back(cid);
             for (const auto& [rid, rtxt] : pending_results) {
-              if (rid == cid) out_prompt += "[TOOL_RESULTS]" + rtxt + "[/TOOL_RESULTS]";
+              if (rid == cid) out_prompt.tmpl("[TOOL_RESULTS]").append(rtxt).tmpl("[/TOOL_RESULTS]");
             }
           }
           for (const auto& [rid, rtxt] : pending_results) {
             const bool matched = !rid.empty() &&
                                  std::find(matched_ids.begin(), matched_ids.end(), rid) != matched_ids.end();
-            if (!matched) out_prompt += "[TOOL_RESULTS]" + rtxt + "[/TOOL_RESULTS]";
+            if (!matched) out_prompt.tmpl("[TOOL_RESULTS]").append(rtxt).tmpl("[/TOOL_RESULTS]");
           }
           pending_results.clear();
           pending_calls.clear();
@@ -921,14 +942,12 @@ bool render_mistral5_request(
     }
     if (!msgs.empty() && msgs.back().role == "assistant" && msgs.back().prefix &&
         last_assistant_start != std::string::npos && last_assistant_start <= out_prompt.size()) {
-      const std::string_view tail(out_prompt.data() + last_assistant_start,
-                                  out_prompt.size() - last_assistant_start);
-      const size_t open_pos = tail.rfind("[THINK]");
-      if (open_pos != std::string_view::npos) {
-        const size_t close_pos = tail.rfind("[/THINK]");
-        const size_t tc_pos = tail.rfind("[TOOL_CALLS]");
-        const bool closed_after = (close_pos != std::string_view::npos && close_pos > open_pos);
-        const bool tc_after = (tc_pos != std::string_view::npos && tc_pos > open_pos);
+      const size_t open_pos = out_prompt.rfind_tmpl("[THINK]", last_assistant_start);
+      if (open_pos != std::string::npos) {
+        const size_t close_pos = out_prompt.rfind_tmpl("[/THINK]", last_assistant_start);
+        const size_t tc_pos = out_prompt.rfind_tmpl("[TOOL_CALLS]", last_assistant_start);
+        const bool closed_after = (close_pos != std::string::npos && close_pos > open_pos);
+        const bool tc_after = (tc_pos != std::string::npos && tc_pos > open_pos);
         if (!closed_after && !tc_after) {
           out_sp.starts_in_think = true;
         }
@@ -3760,7 +3779,8 @@ int run_self_test() {
                "SSE include_usage chunk contains reasoning_tokens and timings")) return 1;
 
     // Case 2b: Multi-turn render_mistral5_request & isolated Turn 2 ledger
-    std::string r_echo, r_strip, r_err;
+    kps::serve::RenderedPrompt r_echo, r_strip;
+    std::string r_err;
     SamplingParams sp_echo{}, sp_strip{};
     const std::string body_echo =
         "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
@@ -3773,8 +3793,8 @@ int run_self_test() {
     if (!check(render_mistral5_request(body_echo, 8192, r_echo, sp_echo, r_err), "render echoed")) return 1;
     if (!check(render_mistral5_request(body_strip, 8192, r_strip, sp_strip, r_err), "render stripped")) return 1;
     if (!check(sp_echo.max_tokens == 64 && sp_strip.max_tokens == 64, "max_completion_tokens == max_tokens")) return 1;
-    if (!check(r_echo.find("[THINK]long think[/THINK]") != std::string::npos &&
-               r_strip.find("[THINK]") == std::string::npos,
+    if (!check(r_echo.str().find("[THINK]long think[/THINK]") != std::string::npos &&
+               r_strip.str().find("[THINK]") == std::string::npos,
                "chat_template renders echoed reasoning_content and omits stripped")) return 1;
 
     // Turn 2 generates 28 tokens (10 think + 18 answer), cached_tokens = 1862, prompt_tokens = 2014
@@ -3820,7 +3840,8 @@ int run_self_test() {
     // Case 2e: prefix:true assistant turn ending in unclosed [THINK] sets starts_in_think and parser state
     {
       SamplingParams sp_open{}, sp_closed{}, sp_noprefix{};
-      std::string p_open, p_closed, p_noprefix, p_err;
+      kps::serve::RenderedPrompt p_open, p_closed, p_noprefix;
+      std::string p_err;
       const std::string body_open_blk =
           "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
           "{\"role\":\"assistant\",\"prefix\":true,"
@@ -4196,10 +4217,10 @@ int main(int argc, char** argv) {
     edge.set_models_handler([&]() { return sched.models_json(); });
     edge.set_chat_request_handler([&](kps::serve::HttpRequest&& http_req) -> kps::serve::ChatPathResult {
       kps::serve::ChatPathResult res{};
-      std::string prompt_str;
+      kps::serve::RenderedPrompt prompt;
       SamplingParams sp{};
       std::string perr;
-      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt_str, sp, perr)) {
+      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt, sp, perr)) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}";
         return res;
@@ -4214,7 +4235,7 @@ int main(int argc, char** argv) {
         res.body = "{\"error\":{\"message\":\"" + json_escape(tc_err) + "\"}}";
         return res;
       }
-      auto u64_toks = kps::keel::tokenize(tok, prompt_str, /*add_special=*/true, /*parse_special=*/true);
+      auto u64_toks = prompt.encode(tok, /*add_special=*/true);
       if (u64_toks.empty()) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"empty tokenized prompt\"}}";

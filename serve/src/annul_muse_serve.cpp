@@ -12,6 +12,7 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/rendered_prompt.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 
 #include <algorithm>
@@ -1075,7 +1076,7 @@ class MuseStreamChannelParser {
 using kps::serve::ToolChoiceMode;
 
 struct ParsedChatRequest {
-  std::string prompt_str;
+  kps::serve::RenderedPrompt prompt;
   std::string effort;
   int32_t max_tokens = 8192;
   SamplingConfig sampling{};
@@ -2924,7 +2925,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   auto mit = root.find("messages");
   if (mit == root.end()) throw std::runtime_error("missing messages field");
   std::vector<std::string> sys_parts;
-  std::ostringstream conv;
+  kps::serve::RenderedPrompt conv;
   for (auto mview : kps::serve::native_json_wire::array(mit->second)) {
     auto mobj = kps::serve::native_json_wire::object(mview);
     std::string role = mobj.count("role") ? kps::serve::native_json_wire::string(mobj["role"]) : "";
@@ -2932,13 +2933,13 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     if (role == "system" || role == "developer") {
       if (!content.empty()) sys_parts.push_back(content);
     } else if (role == "user") {
-      conv << "<|start|>user<|message|>" << content << "<|eot|>";
+      conv.tmpl("<|start|>user<|message|>").content(content).tmpl("<|eot|>");
     } else if (role == "assistant") {
       bool emitted = false;
       if (auto r_it = mobj.find("reasoning_content"); r_it != mobj.end() && r_it->second != "null") {
         const std::string rc = kps::serve::native_json_wire::string(r_it->second);
         if (!rc.empty()) {
-          conv << "<|start|>assistant to=self<|message|>" << rc << "<|eom|>";
+          conv.tmpl("<|start|>assistant to=self<|message|>").content(rc).tmpl("<|eom|>");
           emitted = true;
         }
       }
@@ -2946,7 +2947,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
         auto tc_arr = kps::serve::native_json_wire::array(tc_it->second);
         if (!tc_arr.empty()) {
           if (!content.empty()) {
-            conv << "<|start|>assistant to=commentary<|message|>" << content << "<|eom|>";
+            conv.tmpl("<|start|>assistant to=commentary<|message|>").content(content).tmpl("<|eom|>");
             content.clear();
           }
           for (size_t ti = 0; ti < tc_arr.size(); ++ti) {
@@ -2957,20 +2958,20 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
               const std::string args = (fn.count("arguments") && fn["arguments"] != "null")
                                            ? kps::serve::native_json_wire::string(fn["arguments"]) : "{}";
               const char* end_tok = (ti + 1 < tc_arr.size()) ? "<|eom|>" : "<|eot|>";
-              conv << "<|start|>assistant to=" << nm << "<|message|>" << args << end_tok;
+              conv.tmpl("<|start|>assistant to=").content(nm).tmpl("<|message|>").content(args).tmpl(end_tok);
               emitted = true;
             }
           }
         }
       }
       if (!content.empty() || !emitted) {
-        conv << "<|start|>assistant to=user<|message|>" << content << "<|eot|>";
+        conv.tmpl("<|start|>assistant to=user<|message|>").content(content).tmpl("<|eot|>");
       }
     } else if (role == "tool") {
       std::string tname = (mobj.count("name") && mobj["name"] != "null")
                               ? kps::serve::native_json_wire::string(mobj["name"]) : "tool";
-      conv << "<|start|>tool " << tname << "<|message|><tool_output name=\"" << tname
-           << "\">\n" << content << "\n</tool_output><|eot|>";
+      conv.tmpl("<|start|>tool ").content(tname).tmpl("<|message|><tool_output name=\"").content(tname);
+      conv.tmpl("\">\n").content(content).tmpl("\n</tool_output><|eot|>");
     } else {
       throw std::runtime_error("unsupported message role: " + role);
     }
@@ -2981,17 +2982,15 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
   }
   sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
 
-  std::ostringstream full;
-  full << "<|begin_of_text|><|start|>system<|message|>";
+  req.prompt.tmpl("<|begin_of_text|><|start|>system<|message|>");
   for (size_t i = 0; i < sys_parts.size(); ++i) {
-    if (i > 0) full << "\n\n";
-    full << sys_parts[i];
+    if (i > 0) req.prompt.tmpl("\n\n");
+    req.prompt.content(sys_parts[i]);
   }
-  full << "<|eot|>" << conv.str() << "<|start|>assistant";
+  req.prompt.tmpl("<|eot|>").append(conv).tmpl("<|start|>assistant");
   if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
-    full << " to=" << req.forced_tool_name << "<|message|>";
+    req.prompt.tmpl(" to=").content(req.forced_tool_name).tmpl("<|message|>");
   }
-  req.prompt_str = full.str();
   return req;
 }
 
@@ -7810,7 +7809,7 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      auto u64_toks = kps::keel::tokenize(tok, req.prompt_str, /*add_special=*/false, /*parse_special=*/true);
+      auto u64_toks = req.prompt.encode(tok, /*add_special=*/false);
       std::vector<int32_t> ptoks;
       ptoks.reserve(u64_toks.size());
       for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));

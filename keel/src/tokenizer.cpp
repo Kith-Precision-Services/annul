@@ -886,35 +886,59 @@ std::string detokenize_ids(const TokenizerTable& t,
 std::vector<std::uint64_t> tokenize(const TokenizerTable& t,
                                     std::string_view text, bool add_special,
                                     bool parse_special) {
+  if (parse_special) return tokenize_rendered(t, text, {}, add_special);
   std::vector<std::uint64_t> ids;
   if (!t.encode_ready) return ids;
   if (add_special && t.add_bos && t.bos_known) {
     ids.push_back(t.bos_id);
   }
   std::string scratch;
-  if (!parse_special || t.special_trie.empty()) {
-    encode_plain_fragment(t, text, &ids, &scratch);
-  } else {
-    std::size_t plain_start = 0;
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-      std::size_t mlen = 0;
-      std::uint64_t mid = 0;
-      if (match_special_trie(t.special_trie, text, pos, &mlen, &mid)) {
-        if (pos > plain_start) {
-          encode_plain_fragment(t, text.substr(plain_start, pos - plain_start),
-                                &ids, &scratch);
-        }
-        ids.push_back(mid);
-        pos += mlen;
-        plain_start = pos;
-      } else {
-        ++pos;
+  encode_plain_fragment(t, text, &ids, &scratch);
+  if (add_special && t.add_eos && t.eos_known) {
+    ids.push_back(t.eos_id);
+  }
+  return ids;
+}
+
+std::vector<std::uint64_t> tokenize_rendered(const TokenizerTable& t,
+                                             std::string_view text,
+                                             const std::vector<ContentSpan>& content,
+                                             bool add_special) {
+  std::vector<std::uint64_t> ids;
+  if (!t.encode_ready) return ids;
+  if (add_special && t.add_bos && t.bos_known) {
+    ids.push_back(t.bos_id);
+  }
+  std::string scratch;
+  std::size_t plain_start = 0;
+  std::size_t pos = 0;
+  auto span = content.begin();  // the first span that ends past pos
+  while (pos < text.size()) {
+    while (span != content.end() && span->end <= pos) ++span;
+    const std::size_t next_content = span != content.end() ? span->begin : text.size();
+    std::size_t mlen = 0;
+    std::uint64_t mid = 0;
+    bool hit = match_special_trie(t.special_trie, text, pos, &mlen, &mid);
+    if (hit && pos + mlen > next_content && is_control_token(t, mid)) {
+      // Spelled by a message, or begun by the template and finished by one: only what the template
+      // wrote alone can still be a token here.
+      hit = pos < next_content &&
+            match_special_trie(t.special_trie, text.substr(0, next_content), pos, &mlen, &mid);
+    }
+    if (hit) {
+      if (pos > plain_start) {
+        encode_plain_fragment(t, text.substr(plain_start, pos - plain_start),
+                              &ids, &scratch);
       }
+      ids.push_back(mid);
+      pos += mlen;
+      plain_start = pos;
+    } else {
+      ++pos;
     }
-    if (plain_start < text.size()) {
-      encode_plain_fragment(t, text.substr(plain_start), &ids, &scratch);
-    }
+  }
+  if (plain_start < text.size()) {
+    encode_plain_fragment(t, text.substr(plain_start), &ids, &scratch);
   }
   if (add_special && t.add_eos && t.eos_known) {
     ids.push_back(t.eos_id);

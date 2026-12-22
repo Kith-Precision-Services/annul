@@ -472,6 +472,18 @@ if(ANNUL_BUILD_TESTS)
     target_compile_definitions(annul_muse_lm_head_shortlist_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
   if(TARGET annul_serve_vellum_http)
+    # What a message says is only ever words: one test, built over each serve's own renderer
+    foreach(_mind muse nano vellum)
+      set(_test annul_text_stays_text_${_mind}_test)
+      annul_add_vellum_test(${_test}
+        "serve/tests/text_stays_text_test.cpp"
+        annul_serve_vellum_http PCRE2::8BIT)
+      string(TOUPPER ${_mind} _mind_upper)
+      target_compile_definitions(${_test} PRIVATE TEXT_STAYS_TEXT_${_mind_upper}=1)
+      if(ANNUL_BACKEND_CATALYST_METAL)
+        target_compile_definitions(${_test} PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+      endif()
+    endforeach()
     annul_add_vellum_test(annul_hearth_server_test
       "serve/tests/hearth_server_test.cpp"
       annul_serve_vellum_http)
