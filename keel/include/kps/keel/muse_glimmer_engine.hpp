@@ -2944,8 +2944,15 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: commit_linear_verify base_pos mismatch";
       return false;
     }
+    const int32_t tap_off = (s.last_lv_tap_row_off >= 0) ? s.last_lv_tap_row_off : 0;
+#if ANNUL_MUSE_HAS_GPU
+    if (dflash2_loaded_ && s.df_ctx_pos == base_pos) {
+      if (!commit_dflash2_taps_aql(slot_id, keep, err, /*skipped=*/0, tap_off)) {
+        return false;
+      }
+    }
+#endif
     if (solospec_tail_fusion_loaded_) {
-      const int32_t tap_off = (s.last_lv_tap_row_off >= 0) ? s.last_lv_tap_row_off : 0;
       const int32_t tap_row = tap_off + keep - 1;
 #if ANNUL_MUSE_HAS_GPU
       if (ss_tf_scratch_.va != 0ull && s.ss_last_tap.va != 0ull) {
@@ -2971,8 +2978,8 @@ class MuseGlimmerEngine {
         }
       }
 #endif
-      s.last_lv_tap_row_off = -1;
     }
+    s.last_lv_tap_row_off = -1;
     s.pos = base_pos + keep;
     s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
     s.cached_tokens.insert(s.cached_tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
@@ -3249,7 +3256,7 @@ class MuseGlimmerEngine {
                            ForwardMode::LinearVerify, nullptr, nullptr, nullptr, false, out_sparse)) {
       return false;
     }
-    if (solospec_tail_fusion_loaded_) {
+    if (solospec_tail_fusion_loaded_ || dflash2_loaded_) {
       slots_[static_cast<size_t>(slot_id)].last_lv_tap_row_off = 0;
     }
     return true;
@@ -3260,7 +3267,7 @@ class MuseGlimmerEngine {
                                    /*advance_pos=*/false, out_logits)) {
       return false;
     }
-    if (solospec_tail_fusion_loaded_) {
+    if (solospec_tail_fusion_loaded_ || dflash2_loaded_) {
       slots_[static_cast<size_t>(slot_id)].last_lv_tap_row_off = 0;
     }
     if (out_sparse) out_sparse->clear();
@@ -7966,7 +7973,9 @@ class MuseGlimmerEngine {
       bool skip_sparse_d2h = false,
       DFlashTaps taps = DFlashTaps::Default) {
     const bool capture_df = dflash2_loaded_ && taps != DFlashTaps::DiscardOverwritten &&
-                            (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify);
+                            (mode == ForwardMode::Standard ||
+                             mode == ForwardMode::TreeVerify ||
+                             mode == ForwardMode::LinearVerify);
     const bool is_batched = (single_slot_id < 0);
     const int32_t M = prepopulated_gpu_tree
                           ? prepopulated_M
@@ -10979,7 +10988,7 @@ class MuseGlimmerEngine {
                          out_sparse, nullptr, batch_row_pos, {})) {
       return false;
     }
-    if (solospec_tail_fusion_loaded_) {
+    if (solospec_tail_fusion_loaded_ || dflash2_loaded_) {
       int32_t tap_off = 0;
       for (const auto& r : reqs) {
         slots_[static_cast<size_t>(r.slot_id)].last_lv_tap_row_off = tap_off;
@@ -11151,19 +11160,22 @@ class MuseGlimmerEngine {
   }
 
   bool commit_dflash2_taps_aql(int32_t slot_id, int32_t n_commit, std::string& err,
-                                int32_t skipped = 0) {
+                                int32_t skipped = 0, int32_t tap_row_off = 0) {
     if (!dflash2_loaded_ || n_commit <= 0) return true;
     if (!ensure_dflash2_slot_backed(slot_id, err)) return false;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t D = df_cfg_.dim;
     const int32_t concat_dim = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
+    const size_t row_elems = static_cast<size_t>(std::max(0, tap_row_off)) * static_cast<size_t>(concat_dim);
+    const size_t tap_f32_src_off = df_sc_.tap_f32_off + row_elems * sizeof(float);
+    const size_t tap_f16_src_off = df_sc_.tap_f16_off + row_elems * sizeof(uint16_t);
 
     // tap_f16_off was written directly on GPU inside k_muse_post_res_pre_norm (zero CPU copy for MXFP4!).
     if (df_fc_.kind != DevMatKind::Mxfp4Soa) {
       const size_t total = static_cast<size_t>(n_commit) * static_cast<size_t>(concat_dim);
       std::vector<float> tmp_f32(total);
       std::vector<uint16_t> tmp_bf16(total);
-      if (!gpu_d2h(tmp_f32.data(), df_tap_buf_, df_sc_.tap_f32_off, total * sizeof(float), err)) return false;
+      if (!gpu_d2h(tmp_f32.data(), df_tap_buf_, tap_f32_src_off, total * sizeof(float), err)) return false;
       for (size_t i = 0; i < total; ++i) tmp_bf16[i] = f32_to_bf16_host(tmp_f32[i]);
       if (!gpu_h2d(df_tap_buf_, df_sc_.tap_bf16_off, tmp_bf16.data(), total * sizeof(uint16_t), err)) return false;
     }
@@ -11183,7 +11195,7 @@ class MuseGlimmerEngine {
     const uint64_t ctx_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
     const uint64_t ctx_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
     if (!emit_linear_aql(burst, df_fc_,
-                         tap_va(df_sc_.tap_f32_off), tap_va(df_sc_.tap_f16_off), tap_va(df_sc_.tap_bf16_off),
+                         tap_va(tap_f32_src_off), tap_va(tap_f16_src_off), tap_va(df_sc_.tap_bf16_off),
                          0ull, 0ull, df_va(df_sc_.ctx_proj_off), n_commit, 0, err) ||
         !emit(k_.rmsnorm, static_cast<uint32_t>(n_commit), 1, 1, 256, 1, 1,
               [&](GpuArgPacker& kp) {
