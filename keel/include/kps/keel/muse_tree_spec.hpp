@@ -79,6 +79,87 @@ MUSE_TREE_HD float muse_keyed_gumbel_noise_f32(
   return static_cast<float>(muse_keyed_gumbel_noise_f64(seed, pos, token_id));
 }
 
+static_assert(kMuseMaxSelectorTopK <= 32, "nucleus keep mask assumes k_top <= 32");
+
+MUSE_TREE_HD bool muse_tree_should_filter_nucleus(float top_p, float min_p) noexcept {
+  return (top_p > 0.0f && top_p < 0.9999f) || (min_p > 0.0f);
+}
+
+// Sorts [0..count) descending by (score, -token_id) into ord_buf[0..count), applies
+// min_p then top_p over p_i = exp_vals[i] / sum_e, and returns kept count (>= 1 if count > 0).
+// Callers on GPU pass LDS for ord_buf to avoid private-memory scratch spills.
+MUSE_TREE_HD int32_t muse_tree_nucleus_sort_and_cutoff(
+    const float* scores,
+    const int32_t* toks,
+    const double* exp_vals,
+    double sum_e,
+    int32_t count,
+    float top_p,
+    float min_p,
+    int32_t* ord_buf) noexcept {
+  if (count <= 0) return 0;
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t pos = i;
+    while (pos > 0) {
+      const int32_t prev = ord_buf[pos - 1];
+      const bool better = (scores[i] > scores[prev]) ||
+                          (scores[i] == scores[prev] && toks[i] < toks[prev]);
+      if (!better) break;
+      ord_buf[pos] = prev;
+      --pos;
+    }
+    ord_buf[pos] = i;
+  }
+  if (count == 1 || !(sum_e > 0.0) || !muse_tree_should_filter_nucleus(top_p, min_p)) {
+    return count;
+  }
+  int32_t keep_k = count;
+  const double inv_sum_e = 1.0 / sum_e;
+  const double p_max = exp_vals[ord_buf[0]] * inv_sum_e;
+  if (min_p > 0.0f && keep_k > 1) {
+    const double thresh = static_cast<double>(min_p) * p_max;
+    int32_t mp = 1;
+    while (mp < keep_k && (exp_vals[ord_buf[mp]] * inv_sum_e) >= thresh) ++mp;
+    keep_k = mp;
+  }
+  if (top_p > 0.0f && top_p < 0.9999f && keep_k > 1) {
+    double ktot = 0.0;
+    for (int32_t i = 0; i < keep_k; ++i) ktot += exp_vals[ord_buf[i]] * inv_sum_e;
+    const double inv_ktot = 1.0 / ((ktot > 1e-300) ? ktot : 1e-300);
+    double cum = 0.0;
+    for (int32_t i = 0; i < keep_k; ++i) {
+      cum += (exp_vals[ord_buf[i]] * inv_sum_e) * inv_ktot;
+      if (cum >= static_cast<double>(top_p)) {
+        keep_k = i + 1;
+        break;
+      }
+    }
+  }
+  return keep_k;
+}
+
+MUSE_TREE_HD uint32_t muse_tree_nucleus_keep_mask(
+    const float* scores,
+    const int32_t* toks,
+    const double* exp_vals,
+    double sum_e,
+    int32_t count,
+    float top_p,
+    float min_p,
+    int32_t* ord_buf) noexcept {
+  if (count <= 0) return 0u;
+  if (count == 1 || !(sum_e > 0.0) || !muse_tree_should_filter_nucleus(top_p, min_p)) {
+    return (count >= 32) ? 0xFFFFFFFFu : ((1u << static_cast<uint32_t>(count)) - 1u);
+  }
+  const int32_t keep_k = muse_tree_nucleus_sort_and_cutoff(
+      scores, toks, exp_vals, sum_e, count, top_p, min_p, ord_buf);
+  uint32_t mask = 0u;
+  for (int32_t i = 0; i < keep_k; ++i) {
+    mask |= (1u << static_cast<uint32_t>(ord_buf[i]));
+  }
+  return mask;
+}
+
 // ---------------------------------------------------------------------------
 // 2. Shared Flat-Bucket & Batched Multi-Stream Tree Layout Helpers
 // ---------------------------------------------------------------------------
@@ -195,6 +276,7 @@ struct MuseDFlash2TreeBuildArgs {
   uint64_t out_verify_plan;  // MuseTreeVerifyPlanDev* (populates n_nodes, parent, token_ids, logical_pos)
   uint64_t out_force_ids;    // int32_t*        nullable (deduped force IDs for 2-bit shortlist)
   uint64_t out_n_force;      // int32_t*        nullable
+  uint64_t out_gm_n_splits;  // int32_t*        nullable (writes verify_n_splits on GPU)
   uint64_t gumbel_seed;
   int32_t  anchor_tok;
   int32_t  base_pos;
@@ -212,8 +294,12 @@ struct MuseDFlash2TreeBuildArgs {
   float    edge_sigma;       // default 1.0f
   int32_t  max_depth;        // 0 = n_draft
   int32_t  write_scalars;    // 1 = write out_gm_base_pos/out_gm_seq_len
+  float    top_p;            // nucleus cutoff when coupled (<= 0 or >= 0.9999 disables)
+  float    min_p;            // min_p relative to p_max when coupled (<= 0 disables)
+  int32_t  verify_n_splits;  // value written to *out_gm_n_splits when non-null
+  int32_t  _pad0;
 };
-static_assert(sizeof(MuseDFlash2TreeBuildArgs) == 208u, "MuseDFlash2TreeBuildArgs ABI mismatch");
+static_assert(sizeof(MuseDFlash2TreeBuildArgs) == 232u, "MuseDFlash2TreeBuildArgs ABI mismatch");
 
 // ---------------------------------------------------------------------------
 // 4. Host 64-Node Tree Plan, Best-First Builder & Lossless Verifier
@@ -332,6 +418,8 @@ struct MuseTreeBuildParams {
   bool coupled_gumbel = true;
   float temperature = 1.0f;
   float edge_sigma = kMuseDefaultGumbelEdgeSigma;
+  float top_p = 1.0f;
+  float min_p = 0.0f;
   uint64_t gumbel_seed = 0;
 };
 
@@ -419,8 +507,26 @@ template <typename EdgeLogitFn>
     }
     if (!std::isfinite(max_s)) return;
     double sum_e = 0.0;
+    std::vector<double> exp_vals(U, 0.0);
     for (size_t i = 0; i < U; ++i) {
-      sum_e += std::exp((static_cast<double>(cond_scores[i]) - max_s) * static_cast<double>(inv_t));
+      const double ev = std::exp((static_cast<double>(cond_scores[i]) - max_s) * static_cast<double>(inv_t));
+      exp_vals[i] = ev;
+      sum_e += ev;
+    }
+
+    std::vector<uint8_t> keep(U, 1u);
+    if (use_coupled && U > 1u && muse_tree_should_filter_nucleus(params.top_p, params.min_p)) {
+      std::vector<int32_t> ord(U, 0);
+      const int32_t keep_k = muse_tree_nucleus_sort_and_cutoff(
+          cond_scores.data(), uniq_toks.data(), exp_vals.data(), sum_e,
+          static_cast<int32_t>(U), params.top_p, params.min_p, ord.data());
+      std::fill(keep.begin(), keep.end(), static_cast<uint8_t>(0u));
+      sum_e = 0.0;
+      for (int32_t i = 0; i < keep_k; ++i) {
+        const size_t idx = static_cast<size_t>(ord[static_cast<size_t>(i)]);
+        keep[idx] = 1u;
+        sum_e += exp_vals[idx];
+      }
     }
     const double lse = max_s * static_cast<double>(inv_t) + std::log(std::max(sum_e, 1e-300));
 
@@ -428,18 +534,25 @@ template <typename EdgeLogitFn>
     if (use_coupled) {
       const int32_t next_pos = base_pos + d + 1;
       double max_z = -std::numeric_limits<double>::infinity();
+      bool have_z = false;
       for (size_t i = 0; i < U; ++i) {
+        if (!keep[i]) continue;
         const double log_q = static_cast<double>(cond_scores[i]) * static_cast<double>(inv_t) - lse;
         const double z = log_q + muse_keyed_gumbel_noise_f64(params.gumbel_seed, next_pos, uniq_toks[i]);
         edge_lps[i] = static_cast<float>(z);
-        if (z > max_z) max_z = z;
+        if (!have_z || z > max_z) {
+          max_z = z;
+          have_z = true;
+        }
       }
       double sum_z = 0.0;
       for (size_t i = 0; i < U; ++i) {
+        if (!keep[i]) continue;
         sum_z += std::exp((static_cast<double>(edge_lps[i]) - max_z) * static_cast<double>(inv_sig));
       }
       const double lse_z = max_z * static_cast<double>(inv_sig) + std::log(std::max(sum_z, 1e-300));
       for (size_t i = 0; i < U; ++i) {
+        if (!keep[i]) continue;
         edge_lps[i] = static_cast<float>(static_cast<double>(edge_lps[i]) * static_cast<double>(inv_sig) - lse_z);
       }
     } else {
@@ -450,6 +563,7 @@ template <typename EdgeLogitFn>
 
     const double base_sc = node_cum[static_cast<size_t>(parent_u)];
     for (size_t i = 0; i < U; ++i) {
+      if (!keep[i]) continue;
       pq.push(ExpansionCand{
           base_sc + static_cast<double>(edge_lps[i]),
           parent_u,

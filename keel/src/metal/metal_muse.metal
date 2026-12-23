@@ -9056,6 +9056,7 @@ struct MuseDFlash2TreeBuildArgsMetal {
   device MuseTreeVerifyPlanDevMetal* out_verify_plan;
   device int*          out_force_ids;
   device int*          out_n_force;
+  device int*          out_gm_n_splits;
   ulong                gumbel_seed;
   int                  anchor_tok;
   int                  base_pos;
@@ -9073,8 +9074,12 @@ struct MuseDFlash2TreeBuildArgsMetal {
   float                edge_sigma;
   int                  max_depth;
   int                  write_scalars;
+  float                top_p;
+  float                min_p;
+  int                  verify_n_splits;
+  int                  _pad0;
 };
-static_assert(sizeof(MuseDFlash2TreeBuildArgsMetal) == 208u, "MuseDFlash2TreeBuildArgsMetal ABI mismatch");
+static_assert(sizeof(MuseDFlash2TreeBuildArgsMetal) == 232u, "MuseDFlash2TreeBuildArgsMetal ABI mismatch");
 
 struct MuseDFlash2BuildTreePtrArgs {
   device const MuseDFlash2TreeBuildArgsMetal* args;
@@ -9100,8 +9105,10 @@ kernel void k_muse_dflash2_build_tree(
   threadgroup float  s_wsum[8];
   threadgroup float  s_edge_sc[32];
   threadgroup float  s_edge_lp[32];
+  threadgroup float  s_exp[32];
   threadgroup float  s_z[32];
   threadgroup int    s_edge_tok[32];
+  threadgroup int    s_ord[32];
   threadgroup float  s_rv[8];
   threadgroup int    s_ri[8];
   threadgroup int    s_rd[8];
@@ -9124,6 +9131,7 @@ kernel void k_muse_dflash2_build_tree(
   const bool has_sel = (sel_rank > 0 && a.pred_cb_bf16 != nullptr && a.succ_cb_bf16 != nullptr &&
                         (a.hproj != nullptr || lt_additive));
   const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
+  const bool do_nuc = use_coupled && ((a.top_p > 0.0f && a.top_p < 0.9999f) || (a.min_p > 0.0f));
   const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
   const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
   const float neg_inf = as_type<float>(0xff800000u);
@@ -9215,21 +9223,78 @@ kernel void k_muse_dflash2_build_tree(
           float max_s = s_edge_sc[0];
           for (int i = 1; i < u_cnt; ++i) max_s = max(max_s, s_edge_sc[i]);
           float sum_e = 0.0f;
-          for (int i = 0; i < u_cnt; ++i) sum_e += exp((s_edge_sc[i] - max_s) * inv_t);
+          for (int i = 0; i < u_cnt; ++i) {
+            const float ev = exp((s_edge_sc[i] - max_s) * inv_t);
+            s_exp[i] = ev;
+            sum_e += ev;
+          }
+          uint keep_mask = (u_cnt >= 32) ? 0xFFFFFFFFu : ((1u << uint(u_cnt)) - 1u);
+          if (do_nuc && u_cnt > 1 && sum_e > 0.0f) {
+            for (int i = 0; i < u_cnt; ++i) {
+              int pos = i;
+              while (pos > 0) {
+                const int prev = s_ord[pos - 1];
+                const bool better = (s_edge_sc[i] > s_edge_sc[prev]) ||
+                                    (s_edge_sc[i] == s_edge_sc[prev] && s_edge_tok[i] < s_edge_tok[prev]);
+                if (!better) break;
+                s_ord[pos] = prev;
+                --pos;
+              }
+              s_ord[pos] = i;
+            }
+            int keep_k = u_cnt;
+            const float inv_sum_e = 1.0f / sum_e;
+            const float p_max = s_exp[s_ord[0]] * inv_sum_e;
+            if (a.min_p > 0.0f && keep_k > 1) {
+              const float thresh = a.min_p * p_max;
+              int mp = 1;
+              while (mp < keep_k && (s_exp[s_ord[mp]] * inv_sum_e) >= thresh) ++mp;
+              keep_k = mp;
+            }
+            if (a.top_p > 0.0f && a.top_p < 0.9999f && keep_k > 1) {
+              float ktot = 0.0f;
+              for (int i = 0; i < keep_k; ++i) ktot += s_exp[s_ord[i]] * inv_sum_e;
+              const float inv_ktot = 1.0f / max(ktot, 1e-30f);
+              float cum = 0.0f;
+              for (int i = 0; i < keep_k; ++i) {
+                cum += (s_exp[s_ord[i]] * inv_sum_e) * inv_ktot;
+                if (cum >= a.top_p) {
+                  keep_k = i + 1;
+                  break;
+                }
+              }
+            }
+            keep_mask = 0u;
+            sum_e = 0.0f;
+            for (int i = 0; i < keep_k; ++i) {
+              const int idx = s_ord[i];
+              keep_mask |= (1u << uint(idx));
+              sum_e += s_exp[idx];
+            }
+          }
           const float lse = max_s * inv_t + log(max(sum_e, 1e-30f));
           if (use_coupled) {
             const int next_pos = a.base_pos + d + 1;
             float max_z = neg_inf;
+            bool have_z = false;
             for (int i = 0; i < u_cnt; ++i) {
+              if ((keep_mask & (1u << uint(i))) == 0u) continue;
               const float lq = s_edge_sc[i] * inv_t - lse;
               const float z = lq + muse_metal_keyed_gumbel_f32(a.gumbel_seed, next_pos, s_edge_tok[i]);
               s_z[i] = z;
-              if (i == 0 || z > max_z) max_z = z;
+              if (!have_z || z > max_z) {
+                max_z = z;
+                have_z = true;
+              }
             }
             float sum_z = 0.0f;
-            for (int i = 0; i < u_cnt; ++i) sum_z += exp((s_z[i] - max_z) * inv_sig);
+            for (int i = 0; i < u_cnt; ++i) {
+              if ((keep_mask & (1u << uint(i))) != 0u) sum_z += exp((s_z[i] - max_z) * inv_sig);
+            }
             const float lse_z = max_z * inv_sig + log(max(sum_z, 1e-30f));
-            for (int i = 0; i < u_cnt; ++i) s_edge_lp[i] = s_z[i] * inv_sig - lse_z;
+            for (int i = 0; i < u_cnt; ++i) {
+              if ((keep_mask & (1u << uint(i))) != 0u) s_edge_lp[i] = s_z[i] * inv_sig - lse_z;
+            }
           } else {
             for (int i = 0; i < u_cnt; ++i) s_edge_lp[i] = s_edge_sc[i] * inv_t - lse;
           }
@@ -9239,6 +9304,7 @@ kernel void k_muse_dflash2_build_tree(
           float best_edge_lp = neg_inf;
           int best_edge_tok = 0;
           for (int i = 0; i < u_cnt; ++i) {
+            if ((keep_mask & (1u << uint(i))) == 0u) continue;
             const float lp = s_edge_lp[i];
             const int tok = s_edge_tok[i];
             const float cum = base_cum + lp;
@@ -9395,6 +9461,7 @@ kernel void k_muse_dflash2_build_tree(
     int max_d = 0;
     for (int r = 0; r < n_nodes; ++r) max_d = max(max_d, s_node_depth[r]);
     if (a.out_verify_plan != nullptr) a.out_verify_plan->n_nodes = n_nodes;
+    if (a.out_gm_n_splits != nullptr) a.out_gm_n_splits[0] = a.verify_n_splits;
     if ((a.write_scalars & 1) != 0) {
       if (a.out_gm_base_pos != nullptr) a.out_gm_base_pos[0] = a.base_pos;
       if (a.out_gm_seq_len != nullptr) a.out_gm_seq_len[0] = a.base_pos + max_d + 1;

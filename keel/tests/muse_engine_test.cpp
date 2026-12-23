@@ -28,6 +28,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#include "kps/keel/catalyst_metal_runtime.hpp"
+#endif
 
 using namespace kps::keel;
 using namespace kps::keel::muse_test;
@@ -4582,6 +4585,165 @@ void run_batched_solospec_tail_fusion_test(
 #endif
 }
 
+void run_tree_nucleus_filter_test(const char* hsaco_env) {
+  constexpr int32_t kDraft = 3;
+  constexpr int32_t kTop = 6;
+  constexpr int32_t kMaxNodes = 16;
+  constexpr int32_t kVocab = 128;
+  constexpr int32_t kAnchor = 5;
+  constexpr int32_t kBasePos = 10;
+  constexpr uint64_t kSeed = 12345ull;
+
+  // Scores per depth: top token (0.0), strong 2nd (-0.3), border 3rd (-1.1),
+  // tail tokens (-3.5, -5.0, -7.0) well below min_p=0.10 * p_max.
+  std::vector<solospec::DraftDepthCandidates> dcs(kDraft);
+  std::vector<float> flat_vals(static_cast<size_t>(kDraft * kTop), 0.0f);
+  std::vector<int32_t> flat_ids(static_cast<size_t>(kDraft * kTop), 0);
+  const float base_scores[kTop] = {0.0f, -0.3f, -1.1f, -3.5f, -5.0f, -7.0f};
+  for (int32_t d = 0; d < kDraft; ++d) {
+    dcs[d].token_ids.resize(kTop);
+    dcs[d].log_probs.resize(kTop);
+    for (int32_t k = 0; k < kTop; ++k) {
+      const int32_t tid = 20 + d * 16 + k;
+      const float sc = base_scores[k] - 0.02f * static_cast<float>(d);
+      dcs[d].token_ids[k] = tid;
+      dcs[d].log_probs[k] = sc;
+      flat_ids[static_cast<size_t>(d * kTop + k)] = tid;
+      flat_vals[static_cast<size_t>(d * kTop + k)] = sc;
+    }
+  }
+  auto no_sel = [](int32_t, int32_t, const std::vector<int32_t>&,
+                   const std::vector<float>&, std::vector<float>&) {};
+
+  auto check_no_tail = [&](const muse_tree::MuseTreePlan& p, int32_t min_tail_k) {
+    for (int32_t u = 1; u < p.n_nodes; ++u) {
+      const int32_t d = p.depth[static_cast<size_t>(u)] - 1;
+      const int32_t rel = p.token_ids[static_cast<size_t>(u)] - (20 + d * 16);
+      assert(rel >= 0 && rel < min_tail_k);
+    }
+  };
+
+  muse_tree::MuseTreeBuildParams p_g_raw{kMaxNodes, true, true, 1.0f, 1.0f, 1.0f, 0.0f, kSeed};
+  muse_tree::MuseTreeBuildParams p_g_nuc{kMaxNodes, true, true, 1.0f, 1.0f, 0.5f, 0.5f, kSeed};
+  muse_tree::MuseTreePlan h_g_raw, h_g_nuc;
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_g_raw, no_sel, h_g_raw));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_g_nuc, no_sel, h_g_nuc));
+  assert(h_g_raw.n_nodes == h_g_nuc.n_nodes);
+  for (int32_t u = 0; u < h_g_raw.n_nodes; ++u) {
+    assert(h_g_raw.token_ids[u] == h_g_nuc.token_ids[u]);
+    assert(h_g_raw.parent_idx[u] == h_g_nuc.parent_idx[u]);
+    assert(h_g_raw.logical_pos[u] == h_g_nuc.logical_pos[u]);
+  }
+
+  // Coupled unfiltered vs min_p=0.10 (exp(-3.5) ~= 0.030 < 0.10) vs top_p=0.75 (keeps top 2) vs min_p=0.999 (keeps 1).
+  muse_tree::MuseTreeBuildParams p_c_all{kMaxNodes, false, true, 1.0f, 1.0f, 1.0f, 0.0f, kSeed};
+  muse_tree::MuseTreeBuildParams p_c_mp{kMaxNodes, false, true, 1.0f, 1.0f, 1.0f, 0.10f, kSeed};
+  muse_tree::MuseTreeBuildParams p_c_tp{kMaxNodes, false, true, 1.0f, 1.0f, 0.75f, 0.01f, kSeed};
+  muse_tree::MuseTreeBuildParams p_c_one{kMaxNodes, false, true, 1.0f, 1.0f, 0.95f, 0.999f, kSeed};
+  muse_tree::MuseTreePlan h_c_all, h_c_mp, h_c_tp, h_c_one;
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_c_all, no_sel, h_c_all));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_c_mp, no_sel, h_c_mp));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_c_tp, no_sel, h_c_tp));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_c_one, no_sel, h_c_one));
+  assert(h_c_all.n_nodes == kMaxNodes);
+  check_no_tail(h_c_mp, 3);
+  check_no_tail(h_c_tp, 2);
+  assert(h_c_one.n_nodes == 1 + kDraft);
+  check_no_tail(h_c_one, 1);
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  {
+    catalyst_metal::MetalDevice dev;
+    catalyst_metal::MetalModule mod;
+    std::string err;
+    assert(dev.init(0, err));
+    if (hsaco_env && hsaco_env[0] != '\0') {
+      assert(mod.load_metallib_file(dev, hsaco_env, err));
+    } else {
+      assert(mod.load_default_directory(dev, err));
+    }
+    const catalyst_metal::MetalKernelInfo* k_build = nullptr;
+    assert(mod.resolve("k_muse_dflash2_build_tree", k_build, err));
+
+    catalyst_metal::MetalUmaAlloc b_vals{}, b_ids{}, b_args{}, b_vp{}, b_ns{}, b_tok{}, b_rope{}, b_kv{}, b_mask{};
+    assert(dev.alloc_shared(flat_vals.size() * sizeof(float), b_vals, err));
+    assert(dev.alloc_shared(flat_ids.size() * sizeof(int32_t), b_ids, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseDFlash2TreeBuildArgs), b_args, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseTreeVerifyPlanDev), b_vp, err));
+    assert(dev.alloc_shared(sizeof(int32_t), b_ns, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_tok, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_rope, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_kv, err));
+    assert(dev.alloc_shared(64u * sizeof(uint64_t), b_mask, err));
+    std::memcpy(b_vals.host_ptr, flat_vals.data(), flat_vals.size() * sizeof(float));
+    std::memcpy(b_ids.host_ptr, flat_ids.data(), flat_ids.size() * sizeof(int32_t));
+
+    auto run_gpu_case = [&](const muse_tree::MuseTreeBuildParams& bp, int32_t splits_in,
+                            const muse_tree::MuseTreePlan& expected) {
+      std::memset(b_vp.host_ptr, 0, sizeof(muse_tree::MuseTreeVerifyPlanDev));
+      *reinterpret_cast<int32_t*>(b_ns.host_ptr) = -1;
+      muse_tree::MuseDFlash2TreeBuildArgs a{};
+      a.topk_vals = b_vals.gpu_addr;
+      a.topk_ids = b_ids.gpu_addr;
+      a.out_tok_ids = b_tok.gpu_addr;
+      a.out_rope_pos = b_rope.gpu_addr;
+      a.out_kv_write_pos = b_kv.gpu_addr;
+      a.out_ancestry = b_mask.gpu_addr;
+      a.out_verify_plan = b_vp.gpu_addr;
+      a.out_gm_n_splits = b_ns.gpu_addr;
+      a.gumbel_seed = bp.gumbel_seed;
+      a.anchor_tok = kAnchor;
+      a.base_pos = kBasePos;
+      a.n_draft = kDraft;
+      a.k_top = kTop;
+      a.vocab_size = kVocab;
+      a.max_nodes = bp.max_nodes;
+      a.slot_rows = bp.max_nodes;
+      a.greedy = bp.greedy ? 1 : 0;
+      a.coupled_gumbel = bp.coupled_gumbel ? 1 : 0;
+      a.temperature = bp.temperature;
+      a.edge_sigma = bp.edge_sigma;
+      a.max_depth = kDraft;
+      a.write_scalars = 0;
+      a.top_p = bp.top_p;
+      a.min_p = bp.min_p;
+      a.verify_n_splits = splits_in;
+      std::memcpy(b_args.host_ptr, &a, sizeof(a));
+
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push_args(*k_build, 1, 1, 1, 256, 1, 1, false, err, b_args.gpu_addr));
+      assert(mb.submit_and_wait(err));
+
+      const auto* vp = reinterpret_cast<const muse_tree::MuseTreeVerifyPlanDev*>(b_vp.host_ptr);
+      assert(*reinterpret_cast<const int32_t*>(b_ns.host_ptr) == splits_in);
+      assert(vp->n_nodes == expected.n_nodes);
+      for (int32_t u = 0; u < expected.n_nodes; ++u) {
+        assert(vp->token_ids[u] == expected.token_ids[u]);
+        assert(vp->parent[u] == expected.parent_idx[u]);
+        assert(vp->logical_pos[u] == expected.logical_pos[u]);
+      }
+    };
+
+    run_gpu_case(p_g_nuc, 4, h_g_raw);
+    run_gpu_case(p_c_all, 3, h_c_all);
+    run_gpu_case(p_c_mp, 2, h_c_mp);
+    run_gpu_case(p_c_tp, 4, h_c_tp);
+    run_gpu_case(p_c_one, 1, h_c_one);
+
+    dev.free_shared(b_vals); dev.free_shared(b_ids); dev.free_shared(b_args); dev.free_shared(b_vp);
+    dev.free_shared(b_ns); dev.free_shared(b_tok); dev.free_shared(b_rope); dev.free_shared(b_kv);
+    dev.free_shared(b_mask);
+    mod.unload();
+    dev.shutdown();
+    std::printf("[TreeNucleusFilter] PASS: host + Metal GPU k_muse_dflash2_build_tree parity (greedy, unfiltered, min_p=0.10, top_p=0.75, min_p=0.999, out_gm_n_splits)\n");
+  }
+#else
+  (void)hsaco_env;
+  std::printf("[TreeNucleusFilter] PASS: host build_muse_tree_host (greedy, unfiltered, min_p=0.10, top_p=0.75, min_p=0.999)\n");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -4609,6 +4771,7 @@ int main() {
   const bool run_bf16 = (!mode_env || std::strcmp(mode_env, "bf16") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_mxfp4 = (!mode_env || std::strcmp(mode_env, "mxfp4") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_tq4 = (!mode_env || std::strcmp(mode_env, "tq4") == 0 || std::strcmp(mode_env, "all") == 0);
+  run_tree_nucleus_filter_test(hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });

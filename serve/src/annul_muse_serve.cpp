@@ -6277,8 +6277,8 @@ int run_benchmark(
           }
           reqs[static_cast<size_t>(b)].slot_id = b;
           reqs[static_cast<size_t>(b)].anchor_tok = first_tok;
-          reqs[static_cast<size_t>(b)].max_nodes = (C == 1) ? tree_nodes : layout.per_stream_nodes;
-          reqs[static_cast<size_t>(b)].max_accept = reqs[static_cast<size_t>(b)].max_nodes;
+          reqs[static_cast<size_t>(b)].max_nodes = layout.per_stream_nodes;
+          reqs[static_cast<size_t>(b)].max_accept = layout.per_stream_nodes;
           reqs[static_cast<size_t>(b)].gumbel_seed = 42ull + static_cast<uint64_t>(b) * 1337ull;
           if (b == 0) stream_first_seq.push_back(first_tok);
           if (C == 1 && arm.temp <= 1e-6 && base_greedy_seq.empty()) {
@@ -6298,7 +6298,7 @@ int run_benchmark(
         kps::keel::muse_tree::MuseTreeVerifySampling sv{};
         sv.eos_token_id = engine.arch().eos_token_id;
         sv.eot_token_id = engine.arch().eot_token_id;
-        sv.max_accept = (C == 1) ? tree_nodes : layout.per_stream_nodes;
+        sv.max_accept = layout.per_stream_nodes;
         sv.temperature = static_cast<float>(arm.temp);
         sv.top_p = static_cast<float>(arm.top_p);
         sv.top_k = arm.top_k;
@@ -6483,8 +6483,11 @@ int run_benchmark(
   }
 
   // 2b. SoloSpec speculative decode benchmarks (GPU 64-node Coupled Gumbel-Max tree + legacy arms)
-  if (engine.has_solospec() && engine.has_solospec_gpu_tree() && opts.solospec_tree_nodes > 0 &&
-      opts.max_batch >= 64 && opts.ctx >= 256) {
+  const int32_t ss_eff_nodes = (opts.verify_bucket > 0)
+      ? std::min(opts.solospec_tree_nodes, opts.verify_bucket)
+      : opts.solospec_tree_nodes;
+  if (engine.has_solospec() && engine.has_solospec_gpu_tree() && ss_eff_nodes > 0 &&
+      opts.max_batch >= ss_eff_nodes && opts.ctx >= 256) {
     const int32_t ss_b_blk = std::max<int32_t>(1, engine.solospec_config().block_size);
     const int32_t ss_max_c = std::min<int32_t>({8, opts.slots, engine.lm_head_shortlist_max_sparse_rows() / ss_b_blk});
     if (!run_gpu_tree_bench_suite(/*is_solospec=*/true, opts.solospec_tree_nodes, ss_max_c)) {

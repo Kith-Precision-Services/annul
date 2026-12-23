@@ -8923,7 +8923,8 @@ class MuseGlimmerEngine {
     const size_t meta_rows = static_cast<size_t>(std::max({kMaxTreeGraphTokens, opts_.max_slots,
                                                          std::min(opts_.max_batch, MuseSoftDraftScratch::kMaxRows)}));
     const MuseSlotMetaLayout layout(n_kv, meta_rows, true);
-    if (!gpu_alloc_host(align_up(layout.bytes, 4096u), 4096u, slot_meta_buf_, err)) return false;
+    slot_meta_stride_ = align_up(layout.bytes, 4096u);
+    if (!gpu_alloc_host(2u * slot_meta_stride_, 4096u, slot_meta_buf_, err)) return false;
 
     // Graph metadata + tree KV compaction visit tables (static VA across all steps!)
     const size_t gmeta_base = align_up(sizeof(GraphMetaHost), 256u);
@@ -11851,7 +11852,8 @@ class MuseGlimmerEngine {
       int32_t prepopulated_max_seq = 0,
       int32_t prepopulated_M = 0,
       bool skip_sparse_d2h = false,
-      DFlashTaps taps = DFlashTaps::Default) {
+      DFlashTaps taps = DFlashTaps::Default,
+      bool async_stage1 = false) {
     const bool capture_df = dflash2_loaded_ && taps != DFlashTaps::DiscardOverwritten &&
                             (mode == ForwardMode::Standard ||
                              mode == ForwardMode::TreeVerify ||
@@ -11934,10 +11936,12 @@ class MuseGlimmerEngine {
         std::memcpy(meta_host.data() + layout.end_offset, batch_bidir_end.data(), batch_bidir_end.size_bytes());
         slot_end_va = slot_meta_buf_.va + layout.end_offset;
       }
-      if (!gpu_h2d(slot_meta_buf_, 0, meta_host.data(), layout.bytes, err)) return false;
-      slot_k_base_va = slot_meta_buf_.va;
-      slot_v_base_va = slot_meta_buf_.va + layout.v_offset;
-      slot_pos_va = slot_meta_buf_.va + layout.pos_offset;
+      // Keep prepopulated batched TreeVerify metadata disjoint from in-flight async Stage 1a SoloSpecDraft metadata.
+      const size_t slot_meta_off = (is_batched && prepopulated_gpu_tree) ? slot_meta_stride_ : 0u;
+      if (!gpu_h2d(slot_meta_buf_, slot_meta_off, meta_host.data(), layout.bytes, err)) return false;
+      slot_k_base_va = slot_meta_buf_.va + slot_meta_off;
+      slot_v_base_va = slot_meta_buf_.va + slot_meta_off + layout.v_offset;
+      slot_pos_va = slot_meta_buf_.va + slot_meta_off + layout.pos_offset;
     }
 
     last_lm_head_fell_back_ = false;
@@ -12314,17 +12318,18 @@ class MuseGlimmerEngine {
                                            (use_shared_tree64 ? 16u : 0u) |
                                            ((is_batched && prepopulated_gpu_tree) ? 32u : 0u));
 
+      const bool wait_fwd = (fused_verify == nullptr) && !async_stage1;
       for (auto& e : graph_cache_) {
         if (e.key == cache_key) {
           e.lru_tick = ++graph_lru_clock_;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-          if (!cuda_->replay_sequence(e.cuda_seq, /*wait_completion=*/(fused_verify == nullptr), err)) return false;
+          if (!cuda_->replay_sequence(e.cuda_seq, /*wait_completion=*/wait_fwd, err)) return false;
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-          if (!ze_->replay_sequence(e.ze_seq, /*wait_completion=*/(fused_verify == nullptr), err)) return false;
+          if (!ze_->replay_sequence(e.ze_seq, /*wait_completion=*/wait_fwd, err)) return false;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-          if (!kfd_->submit_prebaked(e.aql_seq, /*wait_completion=*/(fused_verify == nullptr), err)) return false;
+          if (!kfd_->submit_prebaked(e.aql_seq, /*wait_completion=*/wait_fwd, err)) return false;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-          if (!metal_->replay_sequence(e.metal_seq, /*wait_completion=*/(fused_verify == nullptr), err)) return false;
+          if (!metal_->replay_sequence(e.metal_seq, /*wait_completion=*/wait_fwd, err)) return false;
 #endif
           goto readback_outputs;
         }
@@ -15321,7 +15326,8 @@ class MuseGlimmerEngine {
         }
       }
 
-      if (!burst.flush(err, /*wait_completion=*/(fused_verify == nullptr || has_margin_guard))) return false;
+      const bool wait_main = !async_stage1 && (fused_verify == nullptr || has_margin_guard);
+      if (!burst.flush(err, /*wait_completion=*/wait_main)) return false;
       if (has_margin_guard) {
         std::vector<float> margins(static_cast<size_t>(n_logit_rows), 0.0f);
         if (!gpu_d2h(margins.data(), sl_scratch_buf_, sl_out_margin_off_,
@@ -16668,6 +16674,7 @@ class MuseGlimmerEngine {
                                  static_cast<size_t>(b) * sizeof(muse_tree::MuseTreeVerifyPlanDev));
       ba.out_force_ids = 0ull;
       ba.out_n_force = 0ull;
+      ba.out_gm_n_splits = 0ull;
       ba.gumbel_seed = sv.gumbel_seed;
       ba.anchor_tok = r.anchor_tok;
       ba.base_pos = base_pos_b[static_cast<size_t>(b)];
@@ -16686,6 +16693,8 @@ class MuseGlimmerEngine {
       ba.max_depth = eff_draft;
       // bit 0: write single-slot scalars; bit 1: reserve deep spine before global best-first expansion.
       ba.write_scalars = ((C == 1 && b == 0) ? 1 : 0) | 2;
+      ba.top_p = use_coupled ? sampling.top_p : 1.0f;
+      ba.min_p = use_coupled ? ((sampling.min_p > 0.0f) ? sampling.min_p : 0.01f) : 0.0f;
     }
     // Compute runtime_n_splits identically to run_forward_aql and upload BEFORE Stage 1.
     const int32_t min_toks_per_split = (total_M <= 4) ? 64 : ((total_M > 32) ? 256 : 128);
@@ -16696,6 +16705,7 @@ class MuseGlimmerEngine {
       st1_n_splits = std::max(1, std::min(cap_splits, by_len));
       if (st1_n_splits < 2) st1_n_splits = 1;
     }
+    for (auto& ba : build_args) ba.verify_n_splits = st1_n_splits;
     if (!gpu_h2d(graph_meta_buf_, offsetof(GraphMetaHost, n_splits), &st1_n_splits, sizeof(int32_t), err) ||
         !gpu_h2d(graph_meta_buf_, df_tree_build_args_off_, build_args.data(),
                  build_args.size() * sizeof(muse_tree::MuseDFlash2TreeBuildArgs), err)) {
@@ -17245,67 +17255,8 @@ class MuseGlimmerEngine {
       auto& s = slots_[static_cast<size_t>(sid)];
       if (!ensure_slot_backed(sid, s.pos + need_span, err, {.peers = compact_sids})) return false;
     }
-    // Stage 1a: Run batched SoloSpecDraft (tail layers + TailFusion) keeping sparse logits in GPU VRAM.
-    const auto td0 = std::chrono::steady_clock::now();
-    const int32_t mask_id = solospec_adapter_.config.mask_token_id;
-    constexpr int32_t Kmax = solospec::kMaxCarryTopK;
-    std::vector<int32_t> soft_toks(static_cast<size_t>(M_ss) * Kmax, 0);
-    std::vector<float> soft_probs(static_cast<size_t>(M_ss) * Kmax, 0.0f);
-    std::vector<int32_t> soft_cnts(static_cast<size_t>(M_ss), 1);
-    std::vector<int32_t> draft_slots;
-    std::vector<int32_t> draft_row_pos;
-    std::vector<int32_t> draft_bidir_end;
-    if (C > 1) {
-      draft_slots.resize(static_cast<size_t>(M_ss), 0);
-      draft_row_pos.resize(static_cast<size_t>(M_ss), 0);
-      draft_bidir_end.resize(static_cast<size_t>(M_ss), 0);
-    }
-    for (int32_t b = 0; b < C; ++b) {
-      const int32_t off = b * B_blk;
-      const auto& sl_st = slots_[static_cast<size_t>(reqs[static_cast<size_t>(b)].slot_id)];
-      const bool use_prev_carry = (solospec_adapter_.config.carry_top_k > 0) &&
-                                  (sl_st.ss_tree_carry_pos == base_pos_b[static_cast<size_t>(b)]) &&
-                                  (sl_st.ss_tree_carry.valid_len > 0);
-      fill_soft_draft_rows(off, B_blk, reqs[static_cast<size_t>(b)].anchor_tok,
-                           use_prev_carry ? sl_st.ss_tree_carry_acc : 0,
-                           mask_id,
-                           use_prev_carry ? &sl_st.ss_tree_carry : nullptr,
-                           soft_toks, soft_probs, soft_cnts);
-      if (C > 1) {
-        const int32_t sid = reqs[static_cast<size_t>(b)].slot_id;
-        const int32_t bp = base_pos_b[static_cast<size_t>(b)];
-        for (int32_t j = 0; j < B_blk; ++j) {
-          draft_slots[static_cast<size_t>(off + j)] = sid;
-          draft_row_pos[static_cast<size_t>(off + j)] = bp + j;
-          draft_bidir_end[static_cast<size_t>(off + j)] = bp + B_blk;
-        }
-      }
-    }
-    if (!upload_soft_draft(soft_toks, soft_probs, soft_cnts, err)) return false;
-
-    SparseLogitsBatch sp_dummy;
-    std::vector<int32_t> argmax_dummy;
-    for (int32_t rp = 0; rp <= opts_.solospec_refine_passes; ++rp) {
-      if (!run_forward_aql({}, (C == 1) ? reqs[0].slot_id : -1,
-                           (C == 1) ? std::span<const int32_t>{} : std::span<const int32_t>(draft_slots),
-                           M_ss, argmax_dummy, nullptr, err,
-                           ForwardMode::SoloSpecDraft, nullptr, nullptr, nullptr, false,
-                           &sp_dummy, nullptr, draft_row_pos, draft_bidir_end, nullptr,
-                           false, 0, 0, /*skip_sparse_d2h=*/true)) {
-        return false;
-      }
-      if (last_lm_head_fell_back_) {
-        err = "MuseGlimmerEngine: SoloSpec GPU tree requires sparse shortlist draft logits";
-        return false;
-      }
-      if (rp < opts_.solospec_refine_passes) {
-        if (!emit_solospec_refine_step_gpu(C, B_blk, opts_.solospec_refine_carry_k, err)) {
-          return false;
-        }
-      }
-    }
-
-    // Stage 1b: Build 63/64-node Coupled Gumbel-Max tree directly on GPU from SoloSpec top-K.
+    // Prepare Stage 1b/2 tables + verify plan + tree builder args BEFORE Stage 1a so zero
+    // host writes or stalls occur between Stage 1a (SoloSpecDraft) -> Stage 1b -> Stage 2.
     const bool use_coupled = (!sampling.greedy && sampling.temperature > 1e-6f && sampling.coupled_gumbel);
     auto gm_va = [&](size_t o) -> uint64_t { return graph_meta_buf_.va + o; };
     const uint64_t topk_vals_va = sl_scratch_buf_.va + sl_ss_topk_vals_off_;
@@ -17313,6 +17264,15 @@ class MuseGlimmerEngine {
     const int32_t eff_draft = std::max<int32_t>(1, std::min(n_draft, V_b - 1));
 
     if (!upload_compact_batch_tables(compact_sids, err)) return false;
+
+    const int32_t min_toks_per_split = (total_M <= 4) ? 64 : ((total_M > 32) ? 256 : 128);
+    int32_t st1_n_splits = 1;
+    if (max_seq_len >= 2 * min_toks_per_split) {
+      const int32_t cap_splits = std::min<int32_t>(4, kFlashSplitSlots / total_M);
+      const int32_t by_len = (max_seq_len + min_toks_per_split - 1) / min_toks_per_split;
+      st1_n_splits = std::max(1, std::min(cap_splits, by_len));
+      if (st1_n_splits < 2) st1_n_splits = 1;
+    }
 
     std::vector<muse_tree::MuseDFlash2TreeBuildArgs> build_args(static_cast<size_t>(C));
     for (int32_t b = 0; b < C; ++b) {
@@ -17353,6 +17313,8 @@ class MuseGlimmerEngine {
                                  static_cast<size_t>(b) * sizeof(muse_tree::MuseTreeVerifyPlanDev));
       ba.out_force_ids = 0ull;
       ba.out_n_force = 0ull;
+      // Written on GPU after Stage 1a finishes so SoloSpecDraft's n_splits never collides with TreeVerify.
+      ba.out_gm_n_splits = (b == 0) ? gm_va(offsetof(GraphMetaHost, n_splits)) : 0ull;
       ba.gumbel_seed = sv.gumbel_seed;
       ba.anchor_tok = r.anchor_tok;
       ba.base_pos = base_pos_b[static_cast<size_t>(b)];
@@ -17371,22 +17333,81 @@ class MuseGlimmerEngine {
       ba.edge_sigma = muse_tree::kMuseDefaultGumbelEdgeSigma;
       ba.max_depth = eff_draft;
       ba.write_scalars = ((C == 1 && b == 0) ? 1 : 0) | 2 | (ss_lt_ready_ ? 4 : 0);
+      ba.top_p = use_coupled ? sampling.top_p : 1.0f;
+      ba.min_p = use_coupled ? ((sampling.min_p > 0.0f) ? sampling.min_p : 0.01f) : 0.0f;
+      ba.verify_n_splits = st1_n_splits;
     }
-
-    const int32_t min_toks_per_split = (total_M <= 4) ? 64 : ((total_M > 32) ? 256 : 128);
-    int32_t st1_n_splits = 1;
-    if (max_seq_len >= 2 * min_toks_per_split) {
-      const int32_t cap_splits = std::min<int32_t>(4, kFlashSplitSlots / total_M);
-      const int32_t by_len = (max_seq_len + min_toks_per_split - 1) / min_toks_per_split;
-      st1_n_splits = std::max(1, std::min(cap_splits, by_len));
-      if (st1_n_splits < 2) st1_n_splits = 1;
-    }
-    if (!gpu_h2d(graph_meta_buf_, offsetof(GraphMetaHost, n_splits), &st1_n_splits, sizeof(int32_t), err) ||
-        !gpu_h2d(graph_meta_buf_, df_tree_build_args_off_, build_args.data(),
+    if (!gpu_h2d(graph_meta_buf_, df_tree_build_args_off_, build_args.data(),
                  build_args.size() * sizeof(muse_tree::MuseDFlash2TreeBuildArgs), err)) {
       return false;
     }
 
+    // Stage 1a: Run batched SoloSpecDraft (tail layers + TailFusion) keeping sparse logits in GPU VRAM.
+    const auto td0 = std::chrono::steady_clock::now();
+    const int32_t mask_id = solospec_adapter_.config.mask_token_id;
+    constexpr int32_t Kmax = solospec::kMaxCarryTopK;
+    std::vector<int32_t> soft_toks(static_cast<size_t>(M_ss) * Kmax, 0);
+    std::vector<float> soft_probs(static_cast<size_t>(M_ss) * Kmax, 0.0f);
+    std::vector<int32_t> soft_cnts(static_cast<size_t>(M_ss), 1);
+    std::vector<int32_t> draft_slots;
+    std::vector<int32_t> draft_row_pos;
+    std::vector<int32_t> draft_bidir_end;
+    if (C > 1) {
+      draft_slots.resize(static_cast<size_t>(M_ss), 0);
+      draft_row_pos.resize(static_cast<size_t>(M_ss), 0);
+      draft_bidir_end.resize(static_cast<size_t>(M_ss), 0);
+    }
+    for (int32_t b = 0; b < C; ++b) {
+      const int32_t off = b * B_blk;
+      const auto& sl_st = slots_[static_cast<size_t>(reqs[static_cast<size_t>(b)].slot_id)];
+      const bool use_prev_carry = (solospec_adapter_.config.carry_top_k > 0) &&
+                                  (sl_st.ss_tree_carry_pos == base_pos_b[static_cast<size_t>(b)]) &&
+                                  (sl_st.ss_tree_carry.valid_len > 0);
+      fill_soft_draft_rows(off, B_blk, reqs[static_cast<size_t>(b)].anchor_tok,
+                           use_prev_carry ? sl_st.ss_tree_carry_acc : 0,
+                           mask_id,
+                           use_prev_carry ? &sl_st.ss_tree_carry : nullptr,
+                           soft_toks, soft_probs, soft_cnts);
+      if (C > 1) {
+        const int32_t sid = reqs[static_cast<size_t>(b)].slot_id;
+        const int32_t bp = base_pos_b[static_cast<size_t>(b)];
+        for (int32_t j = 0; j < B_blk; ++j) {
+          draft_slots[static_cast<size_t>(off + j)] = sid;
+          draft_row_pos[static_cast<size_t>(off + j)] = bp + j;
+          draft_bidir_end[static_cast<size_t>(off + j)] = bp + B_blk;
+        }
+      }
+    }
+    if (!upload_soft_draft(soft_toks, soft_probs, soft_cnts, err)) return false;
+
+    const bool use_wmma_attn = (arch_.head_dim == 128 && (arch_.n_heads / arch_.n_kv_heads) <= 16);
+    SparseLogitsBatch sp_dummy;
+    std::vector<int32_t> argmax_dummy;
+    for (int32_t rp = 0; rp <= opts_.solospec_refine_passes; ++rp) {
+      const bool async_st1 = !opts_.profile_phases && opts_.use_graphs && use_wmma_attn &&
+                             (opts_.lm_head_shortlist_margin_min <= 0.0f) &&
+                             (rp == opts_.solospec_refine_passes);
+      if (!run_forward_aql({}, (C == 1) ? reqs[0].slot_id : -1,
+                           (C == 1) ? std::span<const int32_t>{} : std::span<const int32_t>(draft_slots),
+                           M_ss, argmax_dummy, nullptr, err,
+                           ForwardMode::SoloSpecDraft, nullptr, nullptr, nullptr, false,
+                           &sp_dummy, nullptr, draft_row_pos, draft_bidir_end, nullptr,
+                           false, 0, 0, /*skip_sparse_d2h=*/true,
+                           DFlashTaps::Default, /*async_stage1=*/async_st1)) {
+        return false;
+      }
+      if (last_lm_head_fell_back_) {
+        err = "MuseGlimmerEngine: SoloSpec GPU tree requires sparse shortlist draft logits";
+        return false;
+      }
+      if (rp < opts_.solospec_refine_passes) {
+        if (!emit_solospec_refine_step_gpu(C, B_blk, opts_.solospec_refine_carry_k, err)) {
+          return false;
+        }
+      }
+    }
+
+    // Stage 1b: Build 63/64-node Coupled Gumbel-Max tree directly on GPU from SoloSpec top-K.
     GpuBurst burst(this, 16u, /*is_tail=*/false, /*is_stage1=*/true);
     if (ss_lt_ready_ && ss_lt_has_ctx_) {
       if (!burst.emit(k_.litetree_ctx_proj, static_cast<uint32_t>((ss_lt_rank_ + 3) / 4),
@@ -17869,6 +17890,7 @@ class MuseGlimmerEngine {
   }
 
   GpuBuf scratch_buf_{}, logits_buf_{}, kernarg_buf_{}, slot_meta_buf_{}, graph_meta_buf_{};
+  size_t slot_meta_stride_ = 0;
   size_t logit_cap_ = 32u;
   GpuBuf sl_weights_buf_{}, sl_scratch_buf_{};
   lm_head_sl::BitPlaneLayout sl_layout_{};
