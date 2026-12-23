@@ -20,9 +20,12 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unordered_set>
 #include <vector>
 
@@ -411,10 +414,11 @@ std::vector<uint8_t> serialize_safetensors(const std::vector<StTensor>& ts) {
 struct TempDirGuard {
   std::filesystem::path dir;
   explicit TempDirGuard(const char* prefix) {
-    dir = std::filesystem::temp_directory_path() /
-          (std::string(prefix) + "_" + std::to_string(static_cast<long long>(::getpid())));
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
+    std::string pattern = (std::filesystem::temp_directory_path() /
+                           (std::string(prefix) + "_XXXXXX")).string();
+    const char* created = ::mkdtemp(pattern.data());
+    if (!created) throw std::runtime_error("cannot create private Muse test directory");
+    dir = created;
   }
   ~TempDirGuard() {
     std::error_code ec;
@@ -527,7 +531,42 @@ void assert_sparse_matches_dense(
   }
 }
 
-void test_metal_engine_integration(const char* metal_dir) {
+template <typename T> void write_pod_vec(const std::filesystem::path& p, const std::vector<T>& v) {
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  assert(out.good());
+  const uint64_t n = static_cast<uint64_t>(v.size());
+  out.write(reinterpret_cast<const char*>(&n), sizeof(n));
+  if (n > 0) out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(n * sizeof(T)));
+  assert(out.good());
+  out.close();
+  assert(out.good());
+}
+template <typename T> std::vector<T> read_pod_vec(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  assert(in.good());
+  uint64_t n = 0;
+  in.read(reinterpret_cast<char*>(&n), sizeof(n));
+  assert(in.good());
+  assert(n && n <= (std::filesystem::file_size(p) - sizeof(n)) / sizeof(T));
+  std::vector<T> v(static_cast<size_t>(n));
+  if (n > 0) in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * sizeof(T)));
+  assert(in.good());
+  return v;
+}
+template <typename Fn> void run_isolated(Fn&& fn) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  std::fflush(nullptr);
+  const pid_t pid = ::fork();
+  assert(pid >= 0);
+  if (pid == 0) { fn(); std::fflush(nullptr); ::_exit(0); }
+  int status = 0;
+  assert(::waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#else
+  fn();
+#endif
+}
+MuseGlimmerArchConfig make_test_arch() {
   MuseGlimmerArchConfig arch{};
   arch.dim = 128;
   arch.intermediate_size = 256;
@@ -544,9 +583,10 @@ void test_metal_engine_integration(const char* metal_dir) {
   arch.post_norm_eps = 1e-6f;
   arch.is_sliding = {true, false};
   arch.layer_rope_theta = {10000.0f, 0.0f};
-
-  DetRng rng(0xD35E7ULL);
-  std::vector<StTensor> ts;
+  return arch;
+}
+std::vector<uint8_t> make_test_blob(const MuseGlimmerArchConfig& arch, DetRng& rng, std::vector<StTensor>& ts) {
+  ts.clear();
   ts.push_back(make_bf16_rand("model.language_model.embed_tokens.weight", {arch.vocab_size, arch.dim}, rng, 0.2f));
   ts.push_back(make_bf16_const("model.language_model.norm.weight", {arch.dim}, 1.0f));
   ts.push_back(make_bf16_rand("lm_head.weight", {arch.vocab_size, arch.dim}, rng, 0.1f));
@@ -565,176 +605,254 @@ void test_metal_engine_integration(const char* metal_dir) {
     ts.push_back(make_bf16_rand(p + ".mlp.up_proj.weight", {arch.intermediate_size, arch.dim}, rng, 0.05f));
     ts.push_back(make_bf16_rand(p + ".mlp.down_proj.weight", {arch.dim, arch.intermediate_size}, rng, 0.05f));
   }
-  const auto blob = serialize_safetensors(ts);
+  return serialize_safetensors(ts);
+}
+MuseInitOptions make_test_opts(MuseLmHeadShortlistMode mode, int32_t k, float margin, bool graphs, const char* metal_dir) {
+  MuseInitOptions o{};
+  o.max_ctx = 256;
+  o.max_batch = 160;
+  o.max_logit_rows = 128;
+  o.max_slots = 4;
+  o.elastic_kv = false;
+  o.use_graphs = graphs;
+  o.weight_mode = MuseWeightMode::Mxfp4;
+  o.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+  o.lm_head_shortlist_mode = mode;
+  o.lm_head_shortlist_k = k;
+  o.lm_head_shortlist_k1 = 256;
+  o.lm_head_shortlist_min_vocab = 0;
+  o.lm_head_shortlist_margin_min = margin;
+  if (metal_dir) o.hsaco_path = metal_dir;
+  return o;
+}
 
-  auto make_opts = [&](MuseLmHeadShortlistMode mode, int32_t k, float margin, bool graphs) {
-    MuseInitOptions o{};
-    o.max_ctx = 256;
-    o.max_batch = 160;
-    o.max_logit_rows = 128;
-    o.max_slots = 4;
-    o.elastic_kv = false;
-    o.use_graphs = graphs;
-    o.weight_mode = MuseWeightMode::Mxfp4;
-    o.kv_quant = tq_kv::VellumKvQuantMode::FP16;
-    o.lm_head_shortlist_mode = mode;
-    o.lm_head_shortlist_k = k;
-    o.lm_head_shortlist_k1 = 256;
-    o.lm_head_shortlist_min_vocab = 0;
-    o.lm_head_shortlist_margin_min = margin;
-    if (metal_dir) o.hsaco_path = metal_dir;
-    return o;
-  };
+solospec::VellumTreePlan make_test_tree_plan(int32_t base_pos, int32_t last) {
+  solospec::VellumTreePlan plan{};
+  plan.base_pos = base_pos;
+  plan.n_nodes = 4;
+  plan.token_ids[0] = 9; plan.token_ids[1] = 111; plan.token_ids[2] = 222; plan.token_ids[3] = last;
+  plan.parent_idx[0] = -1; plan.parent_idx[1] = 0; plan.parent_idx[2] = 0; plan.parent_idx[3] = 1;
+  assert(plan.rebuild_metadata() && plan.validate());
+  return plan;
+}
+MuseGlimmerEngine::TreeVerifyCarrySpec make_test_carry_spec(const solospec::VellumTreePlan& plan) {
+  MuseGlimmerEngine::TreeVerifyCarrySpec vc{};
+  vc.n_nodes = 4;
+  vc.apply_lora = true;
+  for (int32_t c = 0; c < vc.n_nodes; ++c) {
+    vc.token_ids[static_cast<size_t>(c)] = (c == 0) ? -1 : 126;
+    vc.logical_pos[static_cast<size_t>(c)] = plan.base_pos + 1 + c;
+    vc.ancestry_mask[static_cast<size_t>(c)] = 1u | (((1u << (c + 1)) - 1u) << 4u);
+  }
+  return vc;
+}
+constexpr int32_t kPrompt[] = {1, 7, 13, 42};
+constexpr int32_t kDecodeSlots[] = {0, 1, 2, 3};
+constexpr int32_t kDecodeTokens[] = {3, 11, 29, 47};
 
+std::vector<int32_t> linear_tokens(int32_t n, int32_t vocab_size) {
+  std::vector<int32_t> tokens(static_cast<size_t>(n));
+  for (int32_t i = 0; i < n; ++i) tokens[static_cast<size_t>(i)] = (i * 19 + 5) % vocab_size;
+  return tokens;
+}
+void run_dense_child(const std::filesystem::path& out_dir, const char* metal_dir) {
+  const MuseGlimmerArchConfig arch = make_test_arch();
+  DetRng rng(0xD35E7ULL);
+  std::vector<StTensor> ts;
+  const auto blob = make_test_blob(arch, rng, ts);
   std::string err;
-  MuseGlimmerEngine eng_full, eng_sl, eng_mg;
-  assert(eng_full.init(make_opts(MuseLmHeadShortlistMode::Off, 64, 0.0f, true), err));
-  assert(eng_full.load_from_memory(blob, arch, err));
-  assert(!eng_full.lm_head_shortlist_active());
+  MuseGlimmerEngine eng;
+  assert(eng.init(make_test_opts(MuseLmHeadShortlistMode::Off, 64, 0.0f, true, metal_dir), err));
+  assert(eng.load_from_memory(blob, arch, err));
+  assert(!eng.lm_head_shortlist_active());
+  const auto& prompt = kPrompt;
+  std::vector<float> l;
+  int32_t t = -1;
+  assert(eng.prefill_slot(0, prompt, t, &l, err));
+  write_pod_vec(out_dir / "dense_prefill_prompt.bin", l);
+  write_pod_vec(out_dir / "dense_t_prefill_prompt.bin", std::vector<int32_t>{t});
+  const int32_t one[1] = {5};
+  assert(eng.prefill_slot(0, one, t, &l, err));
+  write_pod_vec(out_dir / "dense_prefill_one.bin", l);
+  auto plan = make_test_tree_plan(eng.slot_pos(0), 511);
+  std::vector<float> tv;
+  assert(eng.forward_tree_verify(0, plan, tv, err));
+  write_pod_vec(out_dir / "dense_tree_verify.bin", tv);
+  plan.token_ids[3] = 333;
+  assert(eng.forward_tree_verify(0, plan, tv, err));
+  write_pod_vec(out_dir / "dense_tree_verify_333.bin", tv);
+  for (int32_t L : {16, 48, 64, 96, 128}) {
+    eng.reset_all_slots();
+    assert(eng.prefill_slot(0, prompt, t, &l, err));
+    const auto lin = linear_tokens(L, arch.vocab_size);
+    std::vector<float> lv;
+    std::vector<int32_t> am;
+    assert(eng.forward_linear_verify(0, lin, &lv, &am, err));
+    write_pod_vec(out_dir / ("dense_linear_" + std::to_string(L) + ".bin"), lv);
+    write_pod_vec(out_dir / ("dense_linear_" + std::to_string(L) + "_argmax.bin"), am);
+  }
+  {
+    eng.reset_all_slots();
+    assert(eng.prefill_slot(0, prompt, t, &l, err));
+    std::vector<int32_t> arg4;
+    std::vector<float> l4;
+    assert(eng.decode_slots_batch(kDecodeSlots, kDecodeTokens, arg4, &l4, err));
+    write_pod_vec(out_dir / "dense_decode_batch.bin", l4);
+  }
+  {
+    TempDirGuard ss_dir("muse_sl_solospec");
+    build_solospec_adapter_dir(ss_dir.dir, arch);
+    assert(eng.load_solospec_adapter(ss_dir.dir, err));
+    eng.reset_all_slots();
+    assert(eng.prefill_slot(0, prompt, t, &l, err));
+    solospec::SoloSpecCarryState carry{};
+    carry.block_size = 4; carry.carry_top_k = 4; carry.valid_len = 0;
+    for (int32_t anchor_tok : {17, 18}) {
+      std::vector<float> d_full, h_full;
+      assert(eng.forward_solospec_draft(0, anchor_tok, 0, &carry, d_full, &h_full, err));
+      write_pod_vec(out_dir / ("dense_solo_draft_" + std::to_string(anchor_tok) + ".bin"), d_full);
+      write_pod_vec(out_dir / ("dense_solo_hidden_" + std::to_string(anchor_tok) + ".bin"), h_full);
+    }
+    for (int rep = 0; rep < 2; ++rep) {
+      const auto plan = make_test_tree_plan(eng.slot_pos(0), (rep == 0) ? 511 : 333);
+      std::vector<float> tv;
+      assert(eng.forward_tree_verify(0, plan, tv, err));
+      write_pod_vec(out_dir / ("dense_adapter_tree_verify_" + std::to_string(rep) + ".bin"), tv);
+      const auto vc = make_test_carry_spec(plan);
+      std::vector<float> tvc;
+      assert(eng.forward_tree_verify_with_carry(0, plan, vc, tvc, err));
+      write_pod_vec(out_dir / ("dense_adapter_carry_" + std::to_string(rep) + ".bin"), tvc);
+    }
+  }
+}
 
-  assert(eng_sl.init(make_opts(MuseLmHeadShortlistMode::Auto, 64, 0.0f, true), err));
-  assert(eng_sl.load_from_memory(blob, arch, err));
-  assert(eng_sl.lm_head_shortlist_active());
-  assert(eng_sl.lm_head_shortlist_bytes() > 0u);
-
-  const std::vector<int32_t> prompt = {1, 7, 13, 42};
-  int32_t t_full = -1, t_full_prompt = -1, t_sl = -1, t_exact = -1;
-  std::vector<float> l_full, l_sl, l_exact;
-  assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
-  t_full = t_full_prompt;
-  assert(eng_sl.prefill_slot(0, prompt, t_sl, &l_sl, err));
+void run_shortlist_child(const std::filesystem::path& out_dir, const char* metal_dir) {
+  const MuseGlimmerArchConfig arch = make_test_arch();
+  DetRng rng(0xD35E7ULL);
+  std::vector<StTensor> ts;
+  const auto blob = make_test_blob(arch, rng, ts);
+  std::string err;
+  MuseGlimmerEngine eng;
+  assert(eng.init(make_test_opts(MuseLmHeadShortlistMode::Auto, 64, 0.0f, true, metal_dir), err));
+  assert(eng.load_from_memory(blob, arch, err));
+  assert(eng.lm_head_shortlist_active());
+  assert(eng.lm_head_shortlist_bytes() > 0u);
+  const std::vector<float> dense_prefill_prompt = read_pod_vec<float>(out_dir / "dense_prefill_prompt.bin");
+  const std::vector<float> dense_prefill_one = read_pod_vec<float>(out_dir / "dense_prefill_one.bin");
+  const std::vector<float> dense_tree_verify = read_pod_vec<float>(out_dir / "dense_tree_verify.bin");
+  const std::vector<float> dense_tree_verify_333 = read_pod_vec<float>(out_dir / "dense_tree_verify_333.bin");
+  const std::vector<float> dense_decode_batch = read_pod_vec<float>(out_dir / "dense_decode_batch.bin");
+  const std::vector<int32_t> dense_t_prefill_prompt = read_pod_vec<int32_t>(out_dir / "dense_t_prefill_prompt.bin");
+  const auto& prompt = kPrompt;
+  const int32_t one[1] = {5};
+  int32_t t = -1;
+  std::vector<float> l;
+  // Shortlist prefill: dense vs shortlist, exact count == 64.
+  assert(eng.prefill_slot(0, prompt, t, &l, err));
+  assert(t == dense_t_prefill_prompt[0]);
   int32_t n_exact_cnt = 0;
   for (int32_t r = 0; r < arch.vocab_size; ++r) {
-    if (l_sl[r] != kLmHeadShortlistSentinel) {
-      assert(std::fabs(l_sl[r] - l_full[r]) < 1e-4f);
+    if (l[r] != kLmHeadShortlistSentinel) {
+      assert(std::fabs(l[r] - dense_prefill_prompt[static_cast<size_t>(r)]) < 1e-4f);
       ++n_exact_cnt;
     }
   }
   assert(n_exact_cnt == 64);
-
-  // ScopedExactLmHead returns full exact logits even on shortlist-enabled engine (with graphs!).
-  eng_sl.reset_slot(0);
+  // ScopedExact returns full exact logits on shortlist-enabled engine.
+  eng.reset_slot(0);
+  int32_t t_exact = -1;
+  std::vector<float> l_exact;
   {
-    MuseGlimmerEngine::ScopedExactLmHead guard(eng_sl);
-    assert(eng_sl.prefill_slot(0, prompt, t_exact, &l_exact, err));
+    MuseGlimmerEngine::ScopedExactLmHead guard(eng);
+    assert(eng.prefill_slot(0, prompt, t_exact, &l_exact, err));
   }
-  assert(t_exact == t_full);
-  for (int32_t r = 0; r < arch.vocab_size; ++r) assert(std::fabs(l_exact[r] - l_full[r]) < 1e-5f);
-
-  // Decode M=1 graph record + replay with shortlist enabled.
-  const int32_t one[1] = {5};
-  assert(eng_sl.prefill_slot(0, one, t_sl, &l_sl, err));
-  assert(eng_full.prefill_slot(0, one, t_full, &l_full, err));
+  assert(t_exact == dense_t_prefill_prompt[0]);
+  for (int32_t r = 0; r < arch.vocab_size; ++r)
+    assert(std::fabs(l_exact[static_cast<size_t>(r)] - dense_prefill_prompt[static_cast<size_t>(r)]) < 1e-5f);
+  // Decode M=1 graph record + replay.
+  assert(eng.slot_pos(0) == static_cast<int32_t>(std::size(kPrompt)));
+  assert(eng.prefill_slot(0, one, t, &l, err));
   for (int32_t r = 0; r < arch.vocab_size; ++r) {
-    if (l_sl[r] != kLmHeadShortlistSentinel) {
-      assert(std::fabs(l_sl[r] - l_full[r]) < 1e-4f);
+    if (l[r] != kLmHeadShortlistSentinel)
+      assert(std::fabs(l[r] - dense_prefill_one[static_cast<size_t>(r)]) < 1e-4f);
+  }
+  // Tree verify with forced IDs, and replay with new ID 333.
+  auto make_plan = [&](int32_t last) { return make_test_tree_plan(eng.slot_pos(0), last); };
+  {
+    const auto plan = make_plan(511);
+    std::vector<float> tv_sl;
+    assert(eng.forward_tree_verify(0, plan, tv_sl, err));
+    for (int32_t m = 0; m < plan.n_nodes; ++m) {
+      const size_t base = static_cast<size_t>(m) * arch.vocab_size;
+      for (int32_t j = 0; j < plan.n_nodes; ++j) {
+        const int32_t fid = plan.token_ids[static_cast<size_t>(j)];
+        assert(tv_sl[base + fid] != kLmHeadShortlistSentinel);
+        assert(std::fabs(tv_sl[base + fid] - dense_tree_verify[base + fid]) < 2e-2f);
+      }
     }
   }
-
-  // Tree verify guarantees draft token IDs appear with exact Q8_0 logits (graph record + replay!).
-  solospec::VellumTreePlan plan{};
-  plan.base_pos = eng_sl.slot_pos(0);
-  plan.n_nodes = 4;
-  plan.token_ids[0] = 9;
-  plan.token_ids[1] = 111;
-  plan.token_ids[2] = 222;
-  plan.token_ids[3] = 511;
-  plan.parent_idx[0] = -1;
-  plan.parent_idx[1] = 0;
-  plan.parent_idx[2] = 0;
-  plan.parent_idx[3] = 1;
-  assert(plan.rebuild_metadata() && plan.validate());
-  std::vector<float> tv_full, tv_sl;
-  assert(eng_full.forward_tree_verify(0, plan, tv_full, err));
-  assert(eng_sl.forward_tree_verify(0, plan, tv_sl, err));
-  for (int32_t m = 0; m < plan.n_nodes; ++m) {
-    const size_t base = static_cast<size_t>(m) * arch.vocab_size;
-    for (int32_t j = 0; j < plan.n_nodes; ++j) {
-      const int32_t fid = plan.token_ids[static_cast<size_t>(j)];
-      assert(tv_sl[base + fid] != kLmHeadShortlistSentinel);
-      assert(std::fabs(tv_sl[base + fid] - tv_full[base + fid]) < 2e-2f);
+  {
+    const auto plan = make_plan(333);
+    std::vector<float> tv_sl;
+    assert(eng.forward_tree_verify(0, plan, tv_sl, err));
+    for (int32_t m = 0; m < plan.n_nodes; ++m) {
+      const size_t base = static_cast<size_t>(m) * arch.vocab_size;
+      assert(tv_sl[base + 333] != kLmHeadShortlistSentinel);
+      assert(std::fabs(tv_sl[base + 333] - dense_tree_verify_333[base + 333]) < 2e-2f);
     }
   }
-  // Replay the cached TreeVerify graph with a brand-new draft token ID (333) to confirm live force_ids!
-  plan.token_ids[3] = 333;
-  assert(eng_full.forward_tree_verify(0, plan, tv_full, err));
-  assert(eng_sl.forward_tree_verify(0, plan, tv_sl, err));
-  for (int32_t m = 0; m < plan.n_nodes; ++m) {
-    const size_t base = static_cast<size_t>(m) * arch.vocab_size;
-    assert(tv_sl[base + 333] != kLmHeadShortlistSentinel);
-    assert(std::fabs(tv_sl[base + 333] - tv_full[base + 333]) < 2e-2f);
-  }
-
-  // Margin guard fallback triggers exact full Q8_0 on Metal.
-  assert(eng_mg.init(make_opts(MuseLmHeadShortlistMode::Auto, 64, 1e6f, true), err));
-  assert(eng_mg.load_from_memory(blob, arch, err));
-  int32_t t_mg = -1;
-  std::vector<float> l_mg;
-  assert(eng_mg.prefill_slot(0, prompt, t_mg, &l_mg, err));
-  assert(eng_mg.last_lm_head_fell_back());
-  assert(t_mg == t_full_prompt);
-
-  // Compact sparse top-K path (prefill_slot_sparse + decode_slots_batch_sparse) + ScopedExact fallback!
+  // Compact sparse prefill + ScopedExact sparse fallback.
   MuseGlimmerEngine::SparseLogitsBatch sp{};
   bool used_sp = false;
-  int32_t t_sp = -1;
   std::vector<float> fb_sp;
-  eng_sl.reset_all_slots();
-  eng_full.reset_all_slots();
-  assert(eng_sl.prefill_slot_sparse(0, prompt, t_sp, sp, &fb_sp, used_sp, err));
+  int32_t t_sp = -1;
+  eng.reset_all_slots();
+  assert(eng.prefill_slot_sparse(0, prompt, t_sp, sp, &fb_sp, used_sp, err));
   assert(used_sp && sp.valid() && sp.n_rows == 1);
-  assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
+  assert(t_sp == dense_t_prefill_prompt[0]);
   {
     const auto rw = sp.row(0);
     assert(rw.count == 64);
-    for (int32_t i = 0; i < rw.count; ++i) {
-      assert(std::fabs(rw.logits[i] - l_full[rw.ids[i]]) < 1e-4f);
-    }
-    assert(t_sp == t_full_prompt);
+    for (int32_t i = 0; i < rw.count; ++i)
+      assert(std::fabs(rw.logits[i] - dense_prefill_prompt[rw.ids[i]]) < 1e-4f);
   }
-  // Batched B=4 sparse decode (replay-safe!)
-  const std::vector<int32_t> sids4 = {0, 1, 2, 3};
-  const std::vector<int32_t> toks4 = {3, 11, 29, 47};
-  std::vector<int32_t> arg4_sp, arg4_full;
-  std::vector<float> l4_full;
-  assert(eng_sl.decode_slots_batch_sparse(sids4, toks4, arg4_sp, sp, &fb_sp, used_sp, err));
+  // Batched B=4 sparse decode (replay-safe).
+  std::vector<int32_t> arg4_sp;
+  assert(eng.decode_slots_batch_sparse(kDecodeSlots, kDecodeTokens, arg4_sp, sp, &fb_sp, used_sp, err));
   assert(used_sp && sp.valid() && sp.n_rows == 4);
-  assert(eng_full.decode_slots_batch(sids4, toks4, arg4_full, &l4_full, err));
   for (int32_t b = 0; b < 4; ++b) {
     const auto rw = sp.row(b);
     assert(rw.count == 64);
     const size_t base = static_cast<size_t>(b) * arch.vocab_size;
-    for (int32_t i = 0; i < rw.count; ++i) {
-      assert(std::fabs(rw.logits[i] - l4_full[base + rw.ids[i]]) < 2e-2f);
-    }
+    for (int32_t i = 0; i < rw.count; ++i)
+      assert(std::fabs(rw.logits[i] - dense_decode_batch[base + rw.ids[i]]) < 2e-2f);
   }
-  // ScopedExactLmHead forces clean full fallback on sparse API.
+  // ScopedExact forces clean full fallback on sparse API.
   {
-    MuseGlimmerEngine::ScopedExactLmHead guard(eng_sl);
-    assert(eng_sl.decode_slots_batch_sparse(sids4, toks4, arg4_sp, sp, &fb_sp, used_sp, err));
+    MuseGlimmerEngine::ScopedExactLmHead guard(eng);
+    assert(eng.decode_slots_batch_sparse(kDecodeSlots, kDecodeTokens, arg4_sp, sp, &fb_sp, used_sp, err));
     assert(!used_sp && fb_sp.size() == 4u * static_cast<size_t>(arch.vocab_size));
   }
-
-  // End-to-end GPU-resident fused sparse verify + compact vs unfused D2H + CPU walk + compact_tree_kv!
-  if (eng_sl.gpu_fused_verify_available()) {
-    eng_sl.reset_all_slots();
-    eng_full.reset_all_slots();
-    int32_t tf0 = -1, tf1 = -1;
-    assert(eng_sl.prefill_slot(0, prompt, tf0, nullptr, err));
-    assert(eng_sl.prefill_slot(1, prompt, tf1, nullptr, err));
-    auto fplan = plan;
-    fplan.base_pos = static_cast<int32_t>(prompt.size());
-    for (int32_t i = 0; i < fplan.n_nodes; ++i) {
+  // Fused sparse verify: unfused vs fused, then 20-step latency sweep.
+  if (eng.gpu_fused_verify_available()) {
+    eng.reset_all_slots();
+    assert(eng.prefill_slot(0, prompt, t, nullptr, err));
+    assert(eng.prefill_slot(1, prompt, t, nullptr, err));
+    solospec::VellumTreePlan fplan{};
+    fplan.base_pos = static_cast<int32_t>(std::size(prompt));
+    fplan.n_nodes = 4;
+    fplan.token_ids[0] = 9; fplan.token_ids[1] = 111; fplan.token_ids[2] = 222; fplan.token_ids[3] = 511;
+    fplan.parent_idx[0] = -1; fplan.parent_idx[1] = 0; fplan.parent_idx[2] = 0; fplan.parent_idx[3] = 1;
+    assert(fplan.rebuild_metadata() && fplan.validate());
+    for (int32_t i = 0; i < fplan.n_nodes; ++i)
       fplan.logical_pos[static_cast<size_t>(i)] = fplan.base_pos + fplan.depth[static_cast<size_t>(i)];
-    }
-
     auto run_unfused = [&](int32_t sid, const solospec::VellumTreePlan& vp,
                            std::vector<int32_t>& path, std::vector<int32_t>& toks) {
       MuseGlimmerEngine::TreeVerifyCarrySpec empty_c{};
       MuseGlimmerEngine::SparseLogitsBatch sb;
       std::vector<float> fb;
       bool usp = false;
-      assert(eng_sl.forward_tree_verify_with_carry_sparse(sid, vp, empty_c, sb, &fb, usp, err));
+      assert(eng.forward_tree_verify_with_carry_sparse(sid, vp, empty_c, sb, &fb, usp, err));
       assert(usp && sb.valid());
       path = {0};
       toks.clear();
@@ -752,47 +870,42 @@ void test_metal_engine_integration(const char* metal_dir) {
         const int32_t ch = vp.find_child_by_token(cur, best);
         if (ch >= 0) { path.push_back(ch); cur = ch; } else break;
       }
-      assert(eng_sl.compact_tree_kv(sid, vp, path, err));
+      assert(eng.compact_tree_kv(sid, vp, path, err));
     };
-
     MuseGlimmerEngine::SparseVerifySampling svs{};
     svs.eos_token_id = arch.eos_token_id;
     svs.eot_token_id = arch.eot_token_id;
     svs.greedy = true;
     svs.max_accept = 16;
-
     std::vector<int32_t> ref_path, ref_toks;
     MuseGlimmerEngine::SparseVerifySummary sum{};
     run_unfused(0, fplan, ref_path, ref_toks);
-    assert(eng_sl.forward_tree_verify_and_compact_sparse(1, fplan, svs, sum, err));
-    assert(eng_sl.slot_pos(0) == eng_sl.slot_pos(1));
+    assert(eng.forward_tree_verify_and_compact_sparse(1, fplan, svs, sum, err));
+    assert(eng.slot_pos(0) == eng.slot_pos(1));
     assert(static_cast<size_t>(sum.keep_count) == ref_path.size());
     assert(static_cast<size_t>(sum.n_sampled) == ref_toks.size());
     for (size_t i = 0; i < ref_path.size(); ++i) assert(sum.accepted_path[i] == ref_path[i]);
     for (size_t i = 0; i < ref_toks.size(); ++i) assert(sum.emitted_tokens[i] == ref_toks[i]);
-
-    // Subsequent M=1 decode matches bit-for-bit after fused vs unfused KV compaction!
     const int32_t next_tok[1] = {17};
     int32_t ta = -1, tb = -1;
     std::vector<float> la, lb;
-    assert(eng_sl.prefill_slot(0, next_tok, ta, &la, err));
-    assert(eng_sl.prefill_slot(1, next_tok, tb, &lb, err));
+    assert(eng.prefill_slot(0, next_tok, ta, &la, err));
+    assert(eng.prefill_slot(1, next_tok, tb, &lb, err));
     assert(ta == tb);
     float post_md = 0.0f;
     for (size_t i = 0; i < la.size(); ++i) post_md = std::max(post_md, std::fabs(la[i] - lb[i]));
     assert(post_md <= 1e-5f);
-
-    // Measure warm graph-hit unfused vs fused wall latency across 20 steps (slot 0 vs slot 1).
     double unf_ms = 0.0, fus_ms = 0.0;
     for (int it = -3; it < 20; ++it) {
-      eng_sl.reset_slot(0);
-      eng_sl.reset_slot(1);
-      assert(eng_sl.prefill_slot(0, prompt, tf0, nullptr, err));
-      assert(eng_sl.prefill_slot(1, prompt, tf1, nullptr, err));
+      eng.reset_slot(0);
+      eng.reset_slot(1);
+      int32_t tf0 = -1, tf1 = -1;
+      assert(eng.prefill_slot(0, prompt, tf0, nullptr, err));
+      assert(eng.prefill_slot(1, prompt, tf1, nullptr, err));
       const auto a0 = std::chrono::steady_clock::now();
       run_unfused(0, fplan, ref_path, ref_toks);
       const auto a1 = std::chrono::steady_clock::now();
-      assert(eng_sl.forward_tree_verify_and_compact_sparse(1, fplan, svs, sum, err));
+      assert(eng.forward_tree_verify_and_compact_sparse(1, fplan, svs, sum, err));
       const auto a2 = std::chrono::steady_clock::now();
       if (it >= 0) {
         unf_ms += std::chrono::duration<double, std::milli>(a1 - a0).count();
@@ -802,126 +915,131 @@ void test_metal_engine_integration(const char* metal_dir) {
     std::printf("[PASS] gpu_fused_sparse_verify_and_compact (post_md=%.2e, keep=%d, unfused=%.3fms, fused=%.3fms, saved=%.3fms/step)\n",
                 post_md, sum.keep_count, unf_ms / 20.0, fus_ms / 20.0, (unf_ms - fus_ms) / 20.0);
   }
-
-  // SoloSpec draft + tree verify + tree verify with carry sparse shortlist parity (incl. graph replay!).
+  // SoloSpec draft + tree verify + tree verify with carry sparse parity.
   {
     TempDirGuard ss_dir("muse_sl_solospec");
     build_solospec_adapter_dir(ss_dir.dir, arch);
-    assert(eng_full.load_solospec_adapter(ss_dir.dir, err));
-    assert(eng_sl.load_solospec_adapter(ss_dir.dir, err));
-    eng_full.reset_all_slots();
-    eng_sl.reset_all_slots();
-    assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
-    assert(eng_sl.prefill_slot(0, prompt, t_sl, &l_sl, err));
-
-    // SoloSpec draft sparse: cold graph record + hot replay vs dense.
+    assert(eng.load_solospec_adapter(ss_dir.dir, err));
+    eng.reset_all_slots();
+    assert(eng.prefill_slot(0, prompt, t, &l, err));
     solospec::SoloSpecCarryState carry{};
     carry.block_size = 4;
     carry.carry_top_k = 4;
     carry.valid_len = 0;
     for (int rep = 0; rep < 2; ++rep) {
-      std::vector<float> d_full, d_fb, h_full, h_sp;
-      assert(eng_full.forward_solospec_draft(0, 17 + rep, 0, &carry, d_full, &h_full, err));
-      assert(eng_sl.forward_solospec_draft_sparse(0, 17 + rep, 0, &carry, sp, &d_fb, &h_sp, used_sp, err));
+      std::vector<float> d_fb, h_sp;
+      assert(eng.forward_solospec_draft_sparse(0, 17 + rep, 0, &carry, sp, &d_fb, &h_sp, used_sp, err));
       assert(used_sp && sp.valid() && sp.n_rows == 4);
       assert(d_fb.empty());
-      assert_sparse_matches_dense(sp, d_full, 4, arch.vocab_size, 64, 2e-2f, true);
-      assert(h_sp.size() == h_full.size());
-      for (size_t i = 0; i < h_full.size(); ++i) assert(std::fabs(h_sp[i] - h_full[i]) < 2e-2f);
+      const std::vector<float> dense_solo_draft =
+          read_pod_vec<float>(out_dir / ("dense_solo_draft_" + std::to_string(17 + rep) + ".bin"));
+      const std::vector<float> dense_solo_hidden =
+          read_pod_vec<float>(out_dir / ("dense_solo_hidden_" + std::to_string(17 + rep) + ".bin"));
+      assert_sparse_matches_dense(sp, dense_solo_draft, 4, arch.vocab_size, 64, 2e-2f, true);
+      assert(h_sp.size() == dense_solo_hidden.size());
+      for (size_t i = 0; i < dense_solo_hidden.size(); ++i)
+        assert(std::fabs(h_sp[i] - dense_solo_hidden[i]) < 2e-2f);
     }
-
-    // Tree verify sparse: cold record + hot replay with new forced draft token ID.
+    solospec::VellumTreePlan plan{};
+    MuseGlimmerEngine::TreeVerifyCarrySpec vc{};
     for (int rep = 0; rep < 2; ++rep) {
-      plan.base_pos = eng_sl.slot_pos(0);
-      plan.n_nodes = 4;
-      plan.token_ids[0] = 9;
-      plan.token_ids[1] = 111;
-      plan.token_ids[2] = 222;
-      plan.token_ids[3] = (rep == 0) ? 511 : 333;
-      plan.parent_idx[0] = -1;
-      plan.parent_idx[1] = 0;
-      plan.parent_idx[2] = 0;
-      plan.parent_idx[3] = 1;
-      assert(plan.rebuild_metadata() && plan.validate());
+      plan = make_plan((rep == 0) ? 511 : 333);
       const std::vector<int32_t> must_ids = {
           plan.token_ids[0], plan.token_ids[1], plan.token_ids[2], plan.token_ids[3]};
       std::vector<float> tv_fb;
-      assert(eng_full.forward_tree_verify(0, plan, tv_full, err));
-      assert(eng_sl.forward_tree_verify_sparse(0, plan, sp, &tv_fb, used_sp, err));
+      assert(eng.forward_tree_verify_sparse(0, plan, sp, &tv_fb, used_sp, err));
       assert(used_sp && sp.valid() && sp.n_rows == 4);
       assert(tv_fb.empty());
-      assert_sparse_matches_dense(sp, tv_full, 4, arch.vocab_size, 64, 2e-2f, true, &must_ids);
+      const std::vector<float> dense_adapter_tv =
+          read_pod_vec<float>(out_dir / ("dense_adapter_tree_verify_" + std::to_string(rep) + ".bin"));
+      assert_sparse_matches_dense(sp, dense_adapter_tv, 4, arch.vocab_size, 64, 2e-2f, true, &must_ids);
     }
-
-    // Tree verify with carry sparse: verify rows [0..3] + carry rows [4..7] (M=8).
-    MuseGlimmerEngine::TreeVerifyCarrySpec vc{};
-    vc.n_nodes = 4;
-    vc.apply_lora = true;
-    for (int32_t c = 0; c < vc.n_nodes; ++c) {
-      vc.token_ids[static_cast<size_t>(c)] = (c == 0) ? -1 : 126;
-      vc.logical_pos[static_cast<size_t>(c)] = plan.base_pos + 1 + c;
-      vc.ancestry_mask[static_cast<size_t>(c)] = 1u | (((1u << (c + 1)) - 1u) << 4u);
+    for (int rep = 0; rep < 2; ++rep) {
+      plan = make_plan((rep == 0) ? 511 : 333);
+      vc = make_test_carry_spec(plan);
+      std::vector<float> tvc_fb;
+      assert(eng.forward_tree_verify_with_carry_sparse(0, plan, vc, sp, &tvc_fb, used_sp, err));
+      assert(used_sp && sp.valid() && sp.n_rows == 8);
+      assert(tvc_fb.empty());
+      const std::vector<float> dense_adapter_carry =
+          read_pod_vec<float>(out_dir / ("dense_adapter_carry_" + std::to_string(rep) + ".bin"));
+      assert_sparse_matches_dense(sp, dense_adapter_carry, 8, arch.vocab_size, 64, 2e-2f, true);
     }
-    std::vector<float> tvc_full, tvc_fb;
-    assert(eng_full.forward_tree_verify_with_carry(0, plan, vc, tvc_full, err));
-    assert(eng_sl.forward_tree_verify_with_carry_sparse(0, plan, vc, sp, &tvc_fb, used_sp, err));
-    assert(used_sp && sp.valid() && sp.n_rows == 8);
-    assert(tvc_fb.empty());
-    assert_sparse_matches_dense(sp, tvc_full, 8, arch.vocab_size, 64, 2e-2f, true);
-
-    // ScopedExactLmHead forces clean full fallback on both sparse SoloSpec APIs.
     {
-      MuseGlimmerEngine::ScopedExactLmHead guard(eng_sl);
+      MuseGlimmerEngine::ScopedExactLmHead guard(eng);
       std::vector<float> d_fb, tvc_exact_fb;
-      assert(eng_sl.forward_solospec_draft_sparse(0, 19, 0, &carry, sp, &d_fb, nullptr, used_sp, err));
+      assert(eng.forward_solospec_draft_sparse(0, 19, 0, &carry, sp, &d_fb, nullptr, used_sp, err));
       assert(!used_sp && d_fb.size() == 4u * static_cast<size_t>(arch.vocab_size));
-      assert(eng_sl.forward_tree_verify_with_carry_sparse(0, plan, vc, sp, &tvc_exact_fb, used_sp, err));
+      assert(eng.forward_tree_verify_with_carry_sparse(0, plan, vc, sp, &tvc_exact_fb, used_sp, err));
       assert(!used_sp && tvc_exact_fb.size() == 8u * static_cast<size_t>(arch.vocab_size));
     }
   }
-
-  // Linear verify sparse: L=16 (1 chunk), L=48/64 (multi-chunk shortlist), L=96/128 (dense wmma64 fallback).
-  {
-    assert(eng_sl.max_logit_rows() == 128);
-    assert(eng_sl.lm_head_shortlist_max_sparse_rows() == 64);
-    for (int32_t L : {16, 48, 64, 96, 128}) {
-      eng_full.reset_all_slots();
-      eng_sl.reset_all_slots();
-      assert(eng_full.prefill_slot(0, prompt, t_full_prompt, &l_full, err));
-      assert(eng_sl.prefill_slot(0, prompt, t_sl, &l_sl, err));
-      std::vector<int32_t> lin(static_cast<size_t>(L));
-      for (int32_t i = 0; i < L; ++i) lin[static_cast<size_t>(i)] = (i * 19 + 5) % arch.vocab_size;
-
-      std::vector<float> lv_full, lv_fb;
-      std::vector<int32_t> am_full, am_sl, am_greedy;
-      assert(eng_full.forward_linear_verify(0, lin, &lv_full, &am_full, err));
-      assert(eng_sl.forward_linear_verify_sparse(0, lin, sp, &lv_fb, &am_sl, used_sp, err));
-      if (L <= 64) {
-        assert(used_sp && sp.valid() && sp.n_rows == L);
-        assert(lv_fb.empty());
-        assert_sparse_matches_dense(sp, lv_full, L, arch.vocab_size, 64, 2e-2f, true);
-      } else {
-        assert(!used_sp && lv_fb.size() == static_cast<size_t>(L) * static_cast<size_t>(arch.vocab_size));
-        for (size_t i = 0; i < lv_full.size(); ++i) assert(std::fabs(lv_fb[i] - lv_full[i]) < 2e-2f);
-      }
-      for (int32_t m = 0; m < L; ++m) {
-        if (am_sl[static_cast<size_t>(m)] != am_full[static_cast<size_t>(m)]) {
-          const size_t base = static_cast<size_t>(m) * static_cast<size_t>(arch.vocab_size);
-          assert(std::fabs(lv_full[base + am_sl[static_cast<size_t>(m)]] -
-                           lv_full[base + am_full[static_cast<size_t>(m)]]) <= 2e-2f);
-        }
-      }
-      // Argmax-only greedy path skips dense D2H cleanly.
-      assert(eng_sl.forward_linear_verify_sparse(0, lin, sp, nullptr, &am_greedy, used_sp, err));
-      assert(am_greedy == am_sl);
-      const int32_t base_pos = eng_sl.slot_pos(0);
-      const int32_t keep = std::min(L, 37);
-      assert(eng_sl.commit_linear_verify(
-          0, base_pos, L, std::span<const int32_t>(lin.data(), static_cast<size_t>(keep)), err));
-      assert(eng_sl.slot_pos(0) == base_pos + keep);
+  // Linear verify sparse: L=16, 48, 64, 96, 128.
+  assert(eng.max_logit_rows() == 128);
+  assert(eng.lm_head_shortlist_max_sparse_rows() == 64);
+  for (int32_t L : {16, 48, 64, 96, 128}) {
+    eng.reset_all_slots();
+    assert(eng.prefill_slot(0, prompt, t, &l, err));
+    const auto lin = linear_tokens(L, arch.vocab_size);
+    const std::vector<float> lv_full = read_pod_vec<float>(out_dir / ("dense_linear_" + std::to_string(L) + ".bin"));
+    const std::vector<int32_t> am_full = read_pod_vec<int32_t>(out_dir / ("dense_linear_" + std::to_string(L) + "_argmax.bin"));
+    std::vector<float> lv_fb;
+    std::vector<int32_t> am_sl, am_greedy;
+    assert(eng.forward_linear_verify_sparse(0, lin, sp, &lv_fb, &am_sl, used_sp, err));
+    if (L <= 64) {
+      assert(used_sp && sp.valid() && sp.n_rows == L);
+      assert(lv_fb.empty());
+      assert_sparse_matches_dense(sp, lv_full, L, arch.vocab_size, 64, 2e-2f, true);
+    } else {
+      assert(!used_sp && lv_fb.size() == static_cast<size_t>(L) * static_cast<size_t>(arch.vocab_size));
+      for (size_t i = 0; i < lv_full.size(); ++i) assert(std::fabs(lv_fb[i] - lv_full[i]) < 2e-2f);
     }
+    for (int32_t m = 0; m < L; ++m) {
+      if (am_sl[static_cast<size_t>(m)] != am_full[static_cast<size_t>(m)]) {
+        const size_t base = static_cast<size_t>(m) * static_cast<size_t>(arch.vocab_size);
+        assert(std::fabs(lv_full[base + am_sl[static_cast<size_t>(m)]] - lv_full[base + am_full[static_cast<size_t>(m)]]) <= 2e-2f);
+      }
+    }
+    assert(eng.forward_linear_verify_sparse(0, lin, sp, nullptr, &am_greedy, used_sp, err));
+    assert(am_greedy == am_sl);
+    const int32_t base_pos = eng.slot_pos(0);
+    const int32_t keep = std::min(L, 37);
+    assert(eng.commit_linear_verify(0, base_pos, L, std::span<const int32_t>(lin.data(), static_cast<size_t>(keep)), err));
+    assert(eng.slot_pos(0) == base_pos + keep);
   }
+}
 
+void run_margin_child(const std::filesystem::path& out_dir, const char* metal_dir) {
+  const MuseGlimmerArchConfig arch = make_test_arch();
+  DetRng rng(0xD35E7ULL);
+  std::vector<StTensor> ts;
+  const auto blob = make_test_blob(arch, rng, ts);
+  std::string err;
+  MuseGlimmerEngine eng;
+  assert(eng.init(make_test_opts(MuseLmHeadShortlistMode::Auto, 64, 1e6f, true, metal_dir), err));
+  assert(eng.load_from_memory(blob, arch, err));
+  assert(eng.lm_head_shortlist_active());
+  const auto& prompt = kPrompt;
+  const std::vector<float> dense_prefill_prompt = read_pod_vec<float>(out_dir / "dense_prefill_prompt.bin");
+  const std::vector<int32_t> dense_t_prefill_prompt = read_pod_vec<int32_t>(out_dir / "dense_t_prefill_prompt.bin");
+  int32_t t_mg = -1;
+  std::vector<float> l_mg;
+  assert(eng.prefill_slot(0, prompt, t_mg, &l_mg, err));
+  assert(eng.last_lm_head_fell_back());
+  assert(t_mg == dense_t_prefill_prompt[0]);
+  for (int32_t r = 0; r < arch.vocab_size; ++r)
+    assert(std::fabs(l_mg[static_cast<size_t>(r)] - dense_prefill_prompt[static_cast<size_t>(r)]) < 1e-4f);
+  write_pod_vec(out_dir / "margin_prefill_prompt.bin", l_mg);
+}
+
+void test_metal_engine_integration(const char* metal_dir) {
+  TempDirGuard workspace("muse_sl_case");
+  const auto& out_dir = workspace.dir;
+  run_isolated([&]() { run_dense_child(out_dir, metal_dir); });
+  run_isolated([&]() { run_shortlist_child(out_dir, metal_dir); });
+  run_isolated([&]() { run_margin_child(out_dir, metal_dir); });
+  assert(std::filesystem::exists(out_dir / "dense_prefill_prompt.bin"));
+  assert(std::filesystem::exists(out_dir / "margin_prefill_prompt.bin"));
   std::printf("[PASS] test_metal_engine_integration (Auto, ScopedExact, TreeVerify force_ids replay, margin fallback, Sparse top-K, SoloSpec draft/verify/carry sparse, LinearVerify 16..128)\n");
 }
 

@@ -15,7 +15,15 @@ cmake --build build-nano --target annul_nano_serve -j 4
 Use a separate build directory for each backend. For CPU omit the Metal option
 and pass `--device cpu`. For Vulkan replace the Metal option with
 `-DANNUL_BACKEND_VULKAN=ON`, install the Vulkan headers, loader and
-`glslangValidator`, then pass `--device vulkan`. See `--help` for device selection,
+`glslangValidator`, then pass `--device vulkan`. For NVIDIA use
+`-DANNUL_BACKEND_CATALYST_CUDA=ON`, build the kernels for the card and pass both:
+
+```sh
+nvcc -O3 -cubin -arch=sm_121 keel/src/catalyst_gemma4_kernels.cu -o gemma4_sm_121.cubin
+./build-nano/annul_nano_serve --model "${NANO_BUNDLE:?set NANO_BUNDLE}" --device cuda --cubin gemma4_sm_121.cubin
+```
+
+`--device cuda` without `--cubin` is refused. See `--help` for device selection,
 weight formats, model alias, routing assets and media limits.
 
 From another terminal:

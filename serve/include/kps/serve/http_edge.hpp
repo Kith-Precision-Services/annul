@@ -63,7 +63,7 @@ struct HttpRequest {
   int refusal_status{400};
   bool freeform_raw{false}; // only the validated x-kps-freeform header, never an ambient mode
   std::shared_ptr<const IngressPayload> payload;
-  std::function<bool()> transport_cancelled; // peer reset only; scoped independently of the descriptor number
+  std::function<bool()> transport_cancelled; // peer reset or close/EOF; scoped independently of the descriptor number
   std::string_view body_view() const noexcept { return payload ? std::string_view(payload->bytes) : std::string_view(body); }
   void replace_body(std::string_view replacement) {
     if (!payload) { body.assign(replacement); return; }
@@ -103,6 +103,8 @@ class HttpEdge {
   void set_completion_request_handler(ChatRequestHandler h) { completion_request_ = std::move(h); }
   void set_decide_request_handler(ChatRequestHandler h) { decide_request_ = std::move(h); }
   void set_advise_request_handler(ChatRequestHandler h) { advise_request_ = std::move(h); }
+  void set_systemone_request_handler(ChatRequestHandler h) { systemone_request_ = std::move(h); }
+  void set_decisions_request_handler(ChatRequestHandler h) { decisions_request_ = std::move(h); }
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
@@ -144,6 +146,8 @@ class HttpEdge {
   ChatRequestHandler completion_request_;
   ChatRequestHandler decide_request_;
   ChatRequestHandler advise_request_;
+  ChatRequestHandler systemone_request_;
+  ChatRequestHandler decisions_request_;
   ModelUtilityHandler model_utility_;
   TextHandler interweave_;
   TextHandler slots_;

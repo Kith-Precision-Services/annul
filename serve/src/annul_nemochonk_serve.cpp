@@ -8,11 +8,15 @@
 // 0.0 MiB, native Mistral 5 thinking/tool-call template & SSE streaming, and exact sampling.
 
 #include "kps/keel/nemochonk_aql_engine.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
 #include "kps/serve/http_edge.hpp"
+#include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/page_match.hpp"
 #include "kps/serve/tool_name_trie.hpp"
+#include "kps/serve/rendered_prompt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,9 +43,6 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
 
 namespace {
 
@@ -80,7 +81,7 @@ struct CliOptions {
   int32_t max_batch{512};
   int32_t prefill_chunk{512};
   int32_t slots{8};
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
@@ -119,7 +120,8 @@ void print_usage(const char* argv0) {
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
       << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
-      << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: 1800; 0=immediate)\n"
+      << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: "
+      << kps::keel::kDefaultSlotIdleTtlS << "; 0=immediate)\n"
       << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
       << "  --kv-quant <tq4|fp16>     KV cache quantization mode (default: tq4)\n"
@@ -230,7 +232,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.slots = static_cast<int32_t>(n);
     } else if (arg == "--slot-idle-ttl-s") {
       int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < 0 || n > 86400) { err = "invalid --slot-idle-ttl-s"; return false; }
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) { err = "invalid --slot-idle-ttl-s"; return false; }
       opts.slot_idle_ttl_s = static_cast<int32_t>(n);
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0;
@@ -407,32 +409,8 @@ int64_t unix_now_s() {
 }
 
 size_t host_mem_available_bytes() {
-#if defined(__linux__)
-  std::ifstream ifs("/proc/meminfo");
-  std::string key;
-  size_t val_kib = 0;
-  std::string unit;
-  while (ifs >> key >> val_kib >> unit) {
-    if (key == "MemAvailable:") return val_kib * 1024u;
-  }
-#elif defined(__APPLE__)
-  mach_port_t host = mach_host_self();
-  vm_size_t page_size = 0;
-  if (host_page_size(host, &page_size) == KERN_SUCCESS) {
-    vm_statistics64_data_t vm_stat{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64,
-                          reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS) {
-      const uint64_t avail_pages =
-          static_cast<uint64_t>(vm_stat.free_count) +
-          static_cast<uint64_t>(vm_stat.inactive_count) +
-          static_cast<uint64_t>(vm_stat.speculative_count) +
-          static_cast<uint64_t>(vm_stat.purgeable_count);
-      return static_cast<size_t>(avail_pages * static_cast<uint64_t>(page_size));
-    }
-  }
-#endif
-  return std::numeric_limits<size_t>::max();
+  const uint64_t avail = kps::serve::read_host_mem_available_bytes();
+  return avail > 0 ? static_cast<size_t>(avail) : std::numeric_limits<size_t>::max();
 }
 
 bool is_oom_error(std::string_view err) {
@@ -547,7 +525,7 @@ int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParam
 bool render_mistral5_request(
     std::string_view json_body,
     int32_t default_max_tokens,
-    std::string& out_prompt,
+    kps::serve::RenderedPrompt& out_prompt,
     SamplingParams& out_sp,
     std::string& out_err) {
   namespace jw = kps::serve::native_json_wire;
@@ -704,7 +682,7 @@ bool render_mistral5_request(
     }
 
     // Build [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] block once
-    std::string tools_block;
+    kps::serve::RenderedPrompt tools_block;
     std::vector<std::string> tool_names;
     bool had_tools_field = false;
     if (auto tit = root.find("tools"); tit != root.end() && tit->second != "null") {
@@ -732,7 +710,7 @@ bool render_mistral5_request(
           tool_names.push_back(std::move(name));
         }
         if (!entries.empty() && out_sp.tool_choice != ToolChoiceMode::None) {
-          tools_block = "[AVAILABLE_TOOLS][" + entries + "][/AVAILABLE_TOOLS]";
+          tools_block.tmpl("[AVAILABLE_TOOLS][").content(entries).tmpl("][/AVAILABLE_TOOLS]");
         }
       }
     }
@@ -755,30 +733,51 @@ bool render_mistral5_request(
         }
       }
     }
-    std::string tool_choice_sys;
+    kps::serve::RenderedPrompt tool_choice_sys;
     if (out_sp.tool_choice == ToolChoiceMode::None && had_tools_field) {
-      tool_choice_sys = "[SYSTEM_PROMPT]Do not call any tools; reply directly to the user.[/SYSTEM_PROMPT]";
+      tool_choice_sys.tmpl("[SYSTEM_PROMPT]Do not call any tools; reply directly to the user.[/SYSTEM_PROMPT]");
     } else if (out_sp.tool_choice == ToolChoiceMode::Required) {
-      tool_choice_sys = "[SYSTEM_PROMPT]You MUST call at least one of the available tools in your response.[/SYSTEM_PROMPT]";
+      tool_choice_sys.tmpl("[SYSTEM_PROMPT]You MUST call at least one of the available tools in your response.[/SYSTEM_PROMPT]");
     } else if (out_sp.tool_choice == ToolChoiceMode::Named) {
-      tool_choice_sys = "[SYSTEM_PROMPT]You MUST call the tool \"" + out_sp.forced_tool_name +
-                        "\" in your response.[/SYSTEM_PROMPT]";
+      tool_choice_sys.tmpl("[SYSTEM_PROMPT]You MUST call the tool \"").content(out_sp.forced_tool_name);
+      tool_choice_sys.tmpl("\" in your response.[/SYSTEM_PROMPT]");
     }
 
-    std::string settings_block = "[MODEL_SETTINGS]{";
+    kps::serve::RenderedPrompt settings_block;
+    settings_block.tmpl("[MODEL_SETTINGS]{");
     if (!json_schema_raw.empty()) {
-      settings_block += "\"json_schema\": " + json_schema_raw + ", ";
+      settings_block.tmpl("\"json_schema\": ").content(json_schema_raw).tmpl(", ");
     }
-    settings_block += "\"reasoning_effort\": \"" + out_sp.reasoning_effort + "\"}[/MODEL_SETTINGS]";
+    settings_block.tmpl("\"reasoning_effort\": \"" + out_sp.reasoning_effort + "\"}[/MODEL_SETTINGS]");
 
-    auto extract_content = [&](std::string_view raw, const std::string& role, bool& had_text) -> std::string {
-      if (raw.empty() || raw == "null") return "";
-      std::string out;
+    // An open turn the caller hands over to be continued (`prefix`) carries its thinking marks in its
+    // text; everywhere else a mark in the text is text.
+    auto continued = [](kps::serve::RenderedPrompt& out, std::string_view s) {
+      constexpr std::string_view kMarks[] = {"[THINK]", "[/THINK]"};
+      while (!s.empty()) {
+        const size_t at = std::min(s.find(kMarks[0]), s.find(kMarks[1]));
+        out.content(s.substr(0, at));
+        if (at == std::string_view::npos) break;
+        const std::string_view mark = s.substr(at).starts_with(kMarks[0]) ? kMarks[0] : kMarks[1];
+        out.tmpl(mark);
+        s.remove_prefix(at + mark.size());
+      }
+    };
+
+    auto extract_content = [&](std::string_view raw, const std::string& role, bool& had_text,
+                               bool prefix = false) -> kps::serve::RenderedPrompt {
+      kps::serve::RenderedPrompt out;
+      if (raw.empty() || raw == "null") return out;
       std::string sep = had_text ? "\n\n" : "";
       if (raw.front() == '"') {
         std::string s = jw::string(raw);
         if (!s.empty()) {
-          out += sep + s;
+          out.tmpl(sep);
+          if (prefix && role == "assistant") {
+            continued(out, s);
+          } else {
+            out.content(s);
+          }
           had_text = true;
         }
         return out;
@@ -790,17 +789,17 @@ bool render_mistral5_request(
           if (ptype == "text" && p.count("text") && p["text"] != "null") {
             std::string t = jw::string(p["text"]);
             if (!t.empty()) {
-              out += sep + t;
+              out.tmpl(sep).content(t);
               sep.clear();
               had_text = true;
             }
           } else if (ptype == "thinking" && role == "assistant" && p.count("thinking") && p["thinking"] != "null") {
-            out += "[THINK]" + jw::string(p["thinking"]);
+            out.tmpl("[THINK]").content(jw::string(p["thinking"]));
             bool closed = true;
             if (auto cit = p.find("closed"); cit != p.end() && cit->second != "null") {
               closed = parse_json_bool(cit->second, "closed");
             }
-            if (closed) out += "[/THINK]";
+            if (closed) out.tmpl("[/THINK]");
             sep.clear();
             had_text = false;
           }
@@ -859,7 +858,7 @@ bool render_mistral5_request(
     size_t last_assistant_start = std::string::npos;
     out_sp.starts_in_think = false;
     std::vector<std::tuple<std::string, std::string, std::string>> pending_calls;
-    std::vector<std::pair<std::string, std::string>> pending_results;  // tool_call_id, content
+    std::vector<std::pair<std::string, kps::serve::RenderedPrompt>> pending_results;  // tool_call_id, content
 
     for (size_t i = 0; i < msgs.size(); ++i) {
       const auto& m = msgs[i];
@@ -867,31 +866,30 @@ bool render_mistral5_request(
       const bool last = (i + 1 == msgs.size()) || (msgs[i + 1].role != m.role);
       if (first || m.role == "system" || m.role == "developer") had_text = false;
       if (m.role == "system" || m.role == "developer") {
-        out_prompt += "[SYSTEM_PROMPT]" + extract_content(m.content_raw, m.role, had_text) + "[/SYSTEM_PROMPT]";
+        out_prompt.tmpl("[SYSTEM_PROMPT]").append(extract_content(m.content_raw, m.role, had_text));
+        out_prompt.tmpl("[/SYSTEM_PROMPT]");
       } else if (m.role == "user") {
         if (first_user) {
           first_user = false;
-          out_prompt += tool_choice_sys;
-          out_prompt += tools_block;
-          out_prompt += settings_block;
+          out_prompt.append(tool_choice_sys).append(tools_block).append(settings_block);
         }
-        if (first) out_prompt += "[INST]";
-        out_prompt += extract_content(m.content_raw, m.role, had_text);
-        if (last) out_prompt += "[/INST]";
+        if (first) out_prompt.tmpl("[INST]");
+        out_prompt.append(extract_content(m.content_raw, m.role, had_text));
+        if (last) out_prompt.tmpl("[/INST]");
       } else if (m.role == "assistant") {
         if (first) last_assistant_start = out_prompt.size();
         if (!m.reasoning_content.empty()) {
-          out_prompt += "[THINK]" + m.reasoning_content + "[/THINK]";
+          out_prompt.tmpl("[THINK]").content(m.reasoning_content).tmpl("[/THINK]");
           had_text = false;
         }
-        out_prompt += extract_content(m.content_raw, m.role, had_text);
+        out_prompt.append(extract_content(m.content_raw, m.role, had_text, m.prefix));
         if (first) pending_calls.clear();
         for (const auto& c : m.tool_calls) pending_calls.push_back(c);
         if (last) {
           for (const auto& [cid, cname, cargs] : pending_calls) {
-            out_prompt += "[TOOL_CALLS]" + cname + "[ARGS]" + (cargs.empty() ? "{}" : cargs);
+            out_prompt.tmpl("[TOOL_CALLS]").content(cname).tmpl("[ARGS]").content(cargs.empty() ? "{}" : cargs);
           }
-          if (!m.prefix) out_prompt += "</s>";
+          if (!m.prefix) out_prompt.tmpl("</s>");
         }
       } else if (m.role == "tool") {
         bool local_text = false;
@@ -904,13 +902,13 @@ bool render_mistral5_request(
             if (cid.empty()) continue;
             matched_ids.push_back(cid);
             for (const auto& [rid, rtxt] : pending_results) {
-              if (rid == cid) out_prompt += "[TOOL_RESULTS]" + rtxt + "[/TOOL_RESULTS]";
+              if (rid == cid) out_prompt.tmpl("[TOOL_RESULTS]").append(rtxt).tmpl("[/TOOL_RESULTS]");
             }
           }
           for (const auto& [rid, rtxt] : pending_results) {
             const bool matched = !rid.empty() &&
                                  std::find(matched_ids.begin(), matched_ids.end(), rid) != matched_ids.end();
-            if (!matched) out_prompt += "[TOOL_RESULTS]" + rtxt + "[/TOOL_RESULTS]";
+            if (!matched) out_prompt.tmpl("[TOOL_RESULTS]").append(rtxt).tmpl("[/TOOL_RESULTS]");
           }
           pending_results.clear();
           pending_calls.clear();
@@ -921,14 +919,12 @@ bool render_mistral5_request(
     }
     if (!msgs.empty() && msgs.back().role == "assistant" && msgs.back().prefix &&
         last_assistant_start != std::string::npos && last_assistant_start <= out_prompt.size()) {
-      const std::string_view tail(out_prompt.data() + last_assistant_start,
-                                  out_prompt.size() - last_assistant_start);
-      const size_t open_pos = tail.rfind("[THINK]");
-      if (open_pos != std::string_view::npos) {
-        const size_t close_pos = tail.rfind("[/THINK]");
-        const size_t tc_pos = tail.rfind("[TOOL_CALLS]");
-        const bool closed_after = (close_pos != std::string_view::npos && close_pos > open_pos);
-        const bool tc_after = (tc_pos != std::string_view::npos && tc_pos > open_pos);
+      const size_t open_pos = out_prompt.rfind_tmpl("[THINK]", last_assistant_start);
+      if (open_pos != std::string::npos) {
+        const size_t close_pos = out_prompt.rfind_tmpl("[/THINK]", last_assistant_start);
+        const size_t tc_pos = out_prompt.rfind_tmpl("[TOOL_CALLS]", last_assistant_start);
+        const bool closed_after = (close_pos != std::string::npos && close_pos > open_pos);
+        const bool tc_after = (tc_pos != std::string::npos && tc_pos > open_pos);
         if (!closed_after && !tc_after) {
           out_sp.starts_in_think = true;
         }
@@ -2207,6 +2203,8 @@ class NanoScheduler {
     SlotPhase phase{SlotPhase::Idle};
     std::vector<int32_t> cached_tokens;
     std::vector<int32_t> ckpt_tokens;
+    std::vector<float> ckpt_logits;
+    int32_t ckpt_first_tok{0};
     std::chrono::steady_clock::time_point last_active{std::chrono::steady_clock::now()};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
@@ -2357,6 +2355,16 @@ class NanoScheduler {
     }
   }
 
+  // Let a slot's page go: its KV and state, and all that was kept to continue it or send it again.
+  void forget_page(int32_t sid) {
+    auto& s = slots_[static_cast<size_t>(sid)];
+    engine_.reset_slot(sid);
+    s.cached_tokens.clear();
+    s.ckpt_tokens.clear();
+    s.ckpt_logits.clear();
+    s.phase = SlotPhase::Idle;
+  }
+
   void finish_slot(int32_t sid, const std::string& finish_reason) {
     auto& s = slots_[static_cast<size_t>(sid)];
     if (s.req && s.parser) {
@@ -2398,18 +2406,12 @@ class NanoScheduler {
     s.tc_trie_node = 0;
     s.last_active = std::chrono::steady_clock::now();
     if (opts_.slot_idle_ttl_s == 0) {
-      engine_.reset_slot(sid);
-      s.cached_tokens.clear();
-      s.ckpt_tokens.clear();
-      s.phase = SlotPhase::Idle;
+      forget_page(sid);
     } else if (!s.cached_tokens.empty() &&
                s.cached_tokens.size() == static_cast<size_t>(engine_.slot_pos(sid))) {
       s.phase = SlotPhase::Cached;
     } else {
-      engine_.reset_slot(sid);
-      s.cached_tokens.clear();
-      s.ckpt_tokens.clear();
-      s.phase = SlotPhase::Idle;
+      forget_page(sid);
     }
   }
 
@@ -2432,10 +2434,7 @@ class NanoScheduler {
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
     s.tc_trie_node = 0;
-    engine_.reset_slot(sid);
-    s.cached_tokens.clear();
-    s.ckpt_tokens.clear();
-    s.phase = SlotPhase::Idle;
+    forget_page(sid);
     s.last_active = std::chrono::steady_clock::now();
   }
 
@@ -2451,10 +2450,7 @@ class NanoScheduler {
       }
     }
     if (victim < 0) return false;
-    engine_.reset_slot(victim);
-    slots_[static_cast<size_t>(victim)].cached_tokens.clear();
-    slots_[static_cast<size_t>(victim)].ckpt_tokens.clear();
-    slots_[static_cast<size_t>(victim)].phase = SlotPhase::Idle;
+    forget_page(victim);
     ++pressure_evictions_;
     return true;
   }
@@ -2462,8 +2458,9 @@ class NanoScheduler {
   void enforce_memory_pressure(int32_t exclude_sid = -1) {
     if (opts_.min_free_ram_mib <= 0) return;
     const size_t min_bytes = static_cast<size_t>(opts_.min_free_ram_mib) << 20;
-    while (host_mem_available_bytes() < min_bytes) {
-      if (!try_evict_lru_cached(exclude_sid)) break;
+    for (;;) {
+      const uint64_t avail = kps::serve::next_host_mem_reading();
+      if (avail == 0 || avail >= min_bytes || !try_evict_lru_cached(exclude_sid)) break;
     }
   }
 
@@ -2889,22 +2886,15 @@ class NanoScheduler {
           lru_time = s.last_active;
           lru_cached = static_cast<int32_t>(i);
         }
-        const size_t csz = s.cached_tokens.size();
-        if (csz > 0 && csz < prompt.size() && csz > best_prefix_len) {
-          if (std::equal(s.cached_tokens.begin(), s.cached_tokens.end(), prompt.begin())) {
-            best_prefix_len = csz;
-            best_prefix_sid = static_cast<int32_t>(i);
-            best_use_ckpt = false;
-          }
-        }
-        const size_t ksz = s.ckpt_tokens.size();
-        if (ksz > 0 && ksz < prompt.size() && ksz > best_prefix_len &&
-            engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0) {
-          if (std::equal(s.ckpt_tokens.begin(), s.ckpt_tokens.end(), prompt.begin())) {
-            best_prefix_len = ksz;
-            best_prefix_sid = static_cast<int32_t>(i);
-            best_use_ckpt = true;
-          }
+        const bool has_ckpt = engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0;
+        const auto m = kps::serve::match_page(
+            prompt, s.cached_tokens,
+            has_ckpt ? std::span<const int32_t>(s.ckpt_tokens) : std::span<const int32_t>{},
+            !s.ckpt_logits.empty());
+        if (m.len > best_prefix_len) {
+          best_prefix_len = m.len;
+          best_prefix_sid = static_cast<int32_t>(i);
+          best_use_ckpt = m.use_ckpt;
         }
       }
     }
@@ -2924,20 +2914,19 @@ class NanoScheduler {
       // 1. Reclaim expired idle slots back to 0.0 MiB (GDP + elastic 4K KV bands + idx_scores)
       const auto now = std::chrono::steady_clock::now();
       bool any_live = false;
+      bool any_active = false;
       for (size_t i = 0; i < slots_.size(); ++i) {
         auto& s = slots_[i];
         if (s.phase == SlotPhase::Cached) {
           const double idle_s = std::chrono::duration<double>(now - s.last_active).count();
           if (idle_s >= static_cast<double>(opts_.slot_idle_ttl_s)) {
-            engine_.reset_slot(static_cast<int32_t>(i));
-            s.cached_tokens.clear();
-            s.ckpt_tokens.clear();
-            s.phase = SlotPhase::Idle;
+            forget_page(static_cast<int32_t>(i));
           } else {
             any_live = true;
           }
         } else if (s.phase != SlotPhase::Idle) {
           any_live = true;
+          any_active = true;
         }
       }
       enforce_memory_pressure();
@@ -2962,11 +2951,12 @@ class NanoScheduler {
           ema_batched_k_ = 0.0;
         }
         std::unique_lock<std::mutex> lk(mu_);
-        if (!any_live && queue_.empty() && !stop_) {
+        // A kept page needs no work: sleep beside it, and wake for a request, the TTL or RAM pressure.
+        if (!any_active && queue_.empty() && !stop_) {
           refresh_snapshot();
           cv_.wait_for(lk, std::chrono::milliseconds(500));
         }
-        if (stop_ && queue_.empty() && !any_live) break;
+        if (stop_ && queue_.empty() && !any_active) break;
         while (!queue_.empty()) {
           auto& front = queue_.front();
           if (is_req_cancelled(front)) {
@@ -2989,9 +2979,7 @@ class NanoScheduler {
           auto& s = slots_[static_cast<size_t>(sid)];
           if (lcp == 0) {
             enforce_memory_pressure(sid);
-            engine_.reset_slot(sid);
-            s.cached_tokens.clear();
-            s.ckpt_tokens.clear();
+            forget_page(sid);
           } else if (use_ckpt) {
             int32_t restored_pos = 0;
             if (engine_.restore_slot_checkpoint(sid, restored_pos) &&
@@ -3001,9 +2989,7 @@ class NanoScheduler {
               ++partial_cache_hits_;
             } else {
               lcp = 0;
-              engine_.reset_slot(sid);
-              s.cached_tokens.clear();
-              s.ckpt_tokens.clear();
+              forget_page(sid);
             }
           } else {
             s.cache_hits++;
@@ -3064,14 +3050,22 @@ class NanoScheduler {
         if (is_last) {
           enforce_memory_pressure(sid);
           const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+          // The same request sent again: its page was restored whole, and so are the logits at its end.
+          const bool whole_page = (chunk == 0);
           std::vector<float> logits;
           int32_t first_tok = 0;
           const bool want_warm_mtp = engine_.has_mtp() && opts_.mtp_depth > 0 && opts_.warm_mtp && !need_logits;
           const auto t_pp0 = std::chrono::steady_clock::now();
-          bool ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
-          if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
-            gerr.clear();
-            ok = engine_.prefill(cspan, first_tok, need_logits ? &logits : nullptr, want_warm_mtp, gerr);
+          bool ok = true;
+          if (whole_page) {
+            logits = s.ckpt_logits;
+            first_tok = s.ckpt_first_tok;
+          } else {
+            ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+            if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+              gerr.clear();
+              ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+            }
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - t_pp0)
@@ -3080,12 +3074,15 @@ class NanoScheduler {
             fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
           } else {
             s.req->prompt_ms += pp_ms;
-            if (need_logits) first_tok = sample_with_tool_choice(s, logits);
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
-            // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache!
-            if (opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
+            // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache,
+            // with the logits there so the same prompt sent again is sampled without a prefill.
+            if (!whole_page && opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
               s.ckpt_tokens = s.cached_tokens;
+              s.ckpt_logits = logits;
+              s.ckpt_first_tok = first_tok;
             }
+            if (need_logits) first_tok = sample_with_tool_choice(s, logits);
             s.prefill_off += chunk;
             if (s.req->sp.max_tokens <= 0) {
               finish_slot(sid, "length");
@@ -3151,9 +3148,7 @@ class NanoScheduler {
               // Guard invariant: cached_tokens.size() == engine_.slot_pos(sid) strictly.
               const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
               if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
-                engine_.reset_slot(sid);
-                s.cached_tokens.clear();
-                s.phase = SlotPhase::Idle;
+                forget_page(sid);
               }
             } else if (need_fallback_plain) {
               const bool wait_b4_plain = should_wait_b4_plain_for_fallback(
@@ -3192,9 +3187,7 @@ class NanoScheduler {
                   }
                   if (!done_tok && !emitted.empty()) s.next_tok = emitted.back();
                   if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
-                    engine_.reset_slot(sid);
-                    s.cached_tokens.clear();
-                    s.phase = SlotPhase::Idle;
+                    forget_page(sid);
                   }
                 }
               } else {
@@ -3760,7 +3753,8 @@ int run_self_test() {
                "SSE include_usage chunk contains reasoning_tokens and timings")) return 1;
 
     // Case 2b: Multi-turn render_mistral5_request & isolated Turn 2 ledger
-    std::string r_echo, r_strip, r_err;
+    kps::serve::RenderedPrompt r_echo, r_strip;
+    std::string r_err;
     SamplingParams sp_echo{}, sp_strip{};
     const std::string body_echo =
         "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
@@ -3773,8 +3767,8 @@ int run_self_test() {
     if (!check(render_mistral5_request(body_echo, 8192, r_echo, sp_echo, r_err), "render echoed")) return 1;
     if (!check(render_mistral5_request(body_strip, 8192, r_strip, sp_strip, r_err), "render stripped")) return 1;
     if (!check(sp_echo.max_tokens == 64 && sp_strip.max_tokens == 64, "max_completion_tokens == max_tokens")) return 1;
-    if (!check(r_echo.find("[THINK]long think[/THINK]") != std::string::npos &&
-               r_strip.find("[THINK]") == std::string::npos,
+    if (!check(r_echo.str().find("[THINK]long think[/THINK]") != std::string::npos &&
+               r_strip.str().find("[THINK]") == std::string::npos,
                "chat_template renders echoed reasoning_content and omits stripped")) return 1;
 
     // Turn 2 generates 28 tokens (10 think + 18 answer), cached_tokens = 1862, prompt_tokens = 2014
@@ -3820,7 +3814,8 @@ int run_self_test() {
     // Case 2e: prefix:true assistant turn ending in unclosed [THINK] sets starts_in_think and parser state
     {
       SamplingParams sp_open{}, sp_closed{}, sp_noprefix{};
-      std::string p_open, p_closed, p_noprefix, p_err;
+      kps::serve::RenderedPrompt p_open, p_closed, p_noprefix;
+      std::string p_err;
       const std::string body_open_blk =
           "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
           "{\"role\":\"assistant\",\"prefix\":true,"
@@ -4196,10 +4191,10 @@ int main(int argc, char** argv) {
     edge.set_models_handler([&]() { return sched.models_json(); });
     edge.set_chat_request_handler([&](kps::serve::HttpRequest&& http_req) -> kps::serve::ChatPathResult {
       kps::serve::ChatPathResult res{};
-      std::string prompt_str;
+      kps::serve::RenderedPrompt prompt;
       SamplingParams sp{};
       std::string perr;
-      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt_str, sp, perr)) {
+      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt, sp, perr)) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}";
         return res;
@@ -4214,7 +4209,7 @@ int main(int argc, char** argv) {
         res.body = "{\"error\":{\"message\":\"" + json_escape(tc_err) + "\"}}";
         return res;
       }
-      auto u64_toks = kps::keel::tokenize(tok, prompt_str, /*add_special=*/true, /*parse_special=*/true);
+      auto u64_toks = prompt.encode(tok, /*add_special=*/true);
       if (u64_toks.empty()) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"empty tokenized prompt\"}}";

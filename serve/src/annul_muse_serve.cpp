@@ -9,15 +9,20 @@
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
+#include "kps/serve/muse_frame.hpp"
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/slot_choice.hpp"
+#include "kps/serve/spelled_call.hpp"
 #include "kps/serve/tool_name_trie.hpp"
+#include "kps/serve/tool_value.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -25,13 +30,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <sstream>
@@ -43,6 +51,8 @@
 #include <vector>
 
 namespace {
+
+using kps::keel::muse_kv::is_oom_error;
 
 std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
 std::atomic<bool> g_stop_requested{false};
@@ -80,7 +90,7 @@ struct CliOptions {
   int32_t dflash_tree_nodes{64};
   int32_t solospec_tree_nodes{64};
   bool coupled_gumbel{true};
-  bool mixed_tree = true;
+  bool mixed_tree = false;
   int32_t verify_bucket{0};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
@@ -88,10 +98,9 @@ struct CliOptions {
   std::string alias{"muse-glimmer-1.5"};
   int32_t ctx{131072};
   int32_t max_batch{512};
-  bool max_batch_set{false};
   int32_t slots{4};
   bool slots_set{false};
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t swa_ring_cap{0};
   int64_t kv_pool_tokens{0};
   bool kv_pool_tokens_set{false};
@@ -117,11 +126,17 @@ struct CliOptions {
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
+  int32_t prefix_snapshots{0};
   int32_t prefill_sparse_pages{0};
+  bool dflash_live_tail{false};
+  bool dflash_resume_sampled{false};
+  bool draft_with_tools{false};
   std::string prompt;
   std::string reasoning_effort{"low"};
+  kps::serve::MuseFrame frame{kps::serve::MuseFrame::Today};
   int32_t max_tokens{8192};
   bool bench{false};
+  bool bench_prefill_only{false};
   bool serve{false};
   bool self_test{false};
   bool show_help{false};
@@ -162,7 +177,8 @@ void print_usage(const char* argv0) {
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
-      << "  --no-mixed-tree        Retain whole-wave fallback for mixed GPU tree batches\n"
+      << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
+      << "  --no-mixed-tree        Whole-wave fallback for mixed batches (default)\n"
       << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64 (default: 0 = auto)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
@@ -187,11 +203,16 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --prefix-snapshots <N> Keep copies of up to N read prompts, 0..8, dropped before any slot's page (default: 0)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
+      << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
+      << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
+      << "  --draft-with-tools     Draft for requests that offer tools too, each word judged by the tool rule (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
-      << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: 1800)\n"
+      << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: "
+      << kps::keel::kDefaultSlotIdleTtlS << ")\n"
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
       << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
@@ -202,9 +223,13 @@ void print_usage(const char* argv0) {
       << "  --no-elastic-kv        Eagerly allocate full --ctx KV upfront\n"
       << "  --device <ordinal>     GPU device ordinal (default: 0)\n"
       << "  --prompt <text>        Run greedy generation on prompt text\n"
-      << "  --reasoning-effort <l> low|medium|high|xhigh (default: low)\n"
+      << "  --reasoning-effort <l> low|medium|high|xhigh, or a whole number from 1 to 512 (default: low)\n"
+      << "  --frame <name>         The page she reads: today (default: this serve's first), welcome (her maker's form,\n"
+      << "                         under a welcome) or maker (her maker's page, whole). A request may name its own as\n"
+      << "                         chat_template_kwargs.frame\n"
       << "  --max-tokens <N>       Default max completion tokens (default: 8192)\n"
       << "  --bench                Run pp128/pp512/pp2048/pp32k + tg64 + M=16 verify + SoloSpec + batched B=2..32\n"
+      << "  --bench-prefill-only    Implies --bench; run only cold pp128/pp512/pp2048/pp32k + clone\n"
       << "  --serve                Start OpenAI-compatible HTTP server\n"
       << "  --self-test            Run lightweight offline unit self-checks (no model required)\n"
       << "  --host <ip>            Server listen IP (default: 127.0.0.1)\n"
@@ -257,6 +282,26 @@ bool parse_runtime_lora_arg(
   out.path = std::string(path_part);
   out.scale = static_cast<float>(scale);
   return true;
+}
+
+// How hard she thinks: her maker's four names, or the number itself. Her maker never set one above 512.
+constexpr std::array<std::pair<const char*, int32_t>, 4> kStrengths{{{"low", 8}, {"medium", 32}, {"high", 256}, {"xhigh", 512}}};
+constexpr int32_t kTopStrength = 512;
+
+std::optional<int32_t> effort_to_strength(std::string_view effort) {
+  for (const auto& [name, strength] : kStrengths) {
+    if (effort == name) return strength;
+  }
+  int32_t strength = 0;
+  const auto [end, err] = std::from_chars(effort.data(), effort.data() + effort.size(), strength);
+  if (err != std::errc{} || end != effort.data() + effort.size() || strength < 1 || strength > kTopStrength) return std::nullopt;
+  return strength;
+}
+
+std::string strengths_json() {
+  std::string out = "{";
+  for (const auto& [name, strength] : kStrengths) out += "\"" + std::string(name) + "\":" + std::to_string(strength) + ",";
+  return out + "\"number\":[1," + std::to_string(kTopStrength) + "]}";
 }
 
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
@@ -347,6 +392,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     }
     else if (arg == "--coupled-gumbel") opts.coupled_gumbel = true;
     else if (arg == "--no-coupled-gumbel") opts.coupled_gumbel = false;
+    else if (arg == "--mixed-tree") opts.mixed_tree = true;
     else if (arg == "--no-mixed-tree") opts.mixed_tree = false;
     else if (arg == "--verify-bucket") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64)) { err = "invalid --verify-bucket (0|16|32|64)"; return false; }
@@ -356,7 +402,20 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--host") opts.host = std::string(need_val(arg));
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));
-    else if (arg == "--reasoning-effort") opts.reasoning_effort = std::string(need_val(arg));
+    else if (arg == "--reasoning-effort") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (!effort_to_strength(v)) {
+        err = "invalid --reasoning-effort (expected low, medium, high, xhigh, or 1.." + std::to_string(kTopStrength) + ")";
+        return false;
+      }
+      opts.reasoning_effort = std::string(v);
+    }
+    else if (arg == "--frame") {
+      const auto frame = kps::serve::muse_frame_named(need_val(arg));
+      if (!frame) { err = "invalid --frame (expected today, welcome or maker)"; return false; }
+      opts.frame = *frame;
+    }
     else if (arg == "--weights" || arg == "--weight-format") {
       auto v = need_val(arg);
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
@@ -459,9 +518,26 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--prefix-snapshots") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 8) {
+        err = "invalid --prefix-snapshots (expected 0..8)";
+        return false;
+      }
+      opts.prefix_snapshots = static_cast<int32_t>(n);
     } else if (arg == "--prefill-sparse-pages") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) { err = "invalid --prefill-sparse-pages (expected 0..140)"; return false; }
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) {
+        err = "invalid --prefill-sparse-pages (expected 0..140)";
+        return false;
+      }
       opts.prefill_sparse_pages = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-live-tail") {
+      opts.dflash_live_tail = true;
+    } else if (arg == "--dflash-resume-sampled") {
+      opts.dflash_resume_sampled = true;
+    } else if (arg == "--draft-with-tools") {
+      opts.draft_with_tools = true;
     } else if (arg == "--port") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(n);
@@ -471,13 +547,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--max-batch") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 4096) { err = "invalid --max-batch"; return false; }
       opts.max_batch = static_cast<int32_t>(n);
-      opts.max_batch_set = true;
     } else if (arg == "--slots") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
       opts.slots_set = true;
     } else if (arg == "--slot-idle-ttl-s") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --slot-idle-ttl-s"; return false; }
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) { err = "invalid --slot-idle-ttl-s"; return false; }
       opts.slot_idle_ttl_s = static_cast<int32_t>(n);
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --min-free-ram-mib"; return false; }
@@ -507,6 +582,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--elastic-kv") opts.elastic_kv = true;
     else if (arg == "--no-elastic-kv") opts.elastic_kv = false;
     else if (arg == "--bench") opts.bench = true;
+    else if (arg == "--bench-prefill-only") { opts.bench_prefill_only = true; opts.bench = true; }
     else if (arg == "--serve") opts.serve = true;
     else if (arg == "--self-test") opts.self_test = true;
     else { err = "unknown argument: " + std::string(arg); return false; }
@@ -514,6 +590,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (!opts.assistant_dir.empty() && !opts.solospec_adapter_path.empty()) {
     err = "--assistant and --solospec-adapter cannot be used simultaneously";
+    return false;
+  }
+  if (opts.dflash_resume_sampled &&
+      (opts.assistant_dir.empty() || opts.mixed_tree || !opts.coupled_gumbel || opts.dflash_tree_nodes < 8)) {
+    err = "--dflash-resume-sampled requires --assistant, coupled trees with >=8 nodes and no mixed split";
     return false;
   }
   if (!opts.kv_pool_tokens_set) {
@@ -589,16 +670,6 @@ std::string format_muse_tool_call_json(
       << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(name)
       << "\",\"arguments\":\"" << json_escape(arguments) << "\"}}";
   return oss.str();
-}
-
-int32_t effort_to_strength(std::string_view effort, bool& ok) {
-  ok = true;
-  if (effort == "low") return 8;
-  if (effort == "medium") return 32;
-  if (effort == "high") return 256;
-  if (effort == "xhigh") return 512;
-  ok = false;
-  return 8;
 }
 
 // Makers' card defaults for Muse Glimmer 1.5: temperature=1.0, top_p=0.95, top_k=64.
@@ -779,6 +850,29 @@ uint64_t make_unseeded_rng_seed() {
   return x ^ (x >> 31);
 }
 
+// What one token writes in an answer. Only a control token ends a message or opens a header: where she spells one letter
+// by letter, as in a file about this form, each `<` carries a byte no text can hold until her words are handed over.
+constexpr char kSpelled = '\xFF';
+
+std::string muse_answer_piece(const kps::keel::TokenizerTable& tok, uint64_t id) {
+  std::string piece = kps::keel::detokenize_ids(tok, {id});
+  if (kps::keel::is_control_token(tok, id)) return piece;
+  for (size_t p = 0; (p = piece.find('<', p)) != std::string::npos; p += 2) piece.insert(p + 1, 1, kSpelled);
+  return piece;
+}
+
+std::string muse_answer_text(const kps::keel::TokenizerTable& tok, const std::vector<uint64_t>& ids) {
+  std::string raw;
+  for (const auto id : ids) raw += muse_answer_piece(tok, id);
+  return raw;
+}
+
+std::string her_words(std::string_view text) {
+  std::string out(text);
+  out.erase(std::remove(out.begin(), out.end(), kSpelled), out.end());
+  return out;
+}
+
 // Parse Muse Glimmer 1.5 recipient channel output:
 //   to=self<|message|>...<|eom|>
 //   to=user<|message|>...<|eot|>
@@ -789,6 +883,7 @@ struct MuseParsedOutput {
   struct ToolCall { std::string name; std::string arguments; };
   std::vector<ToolCall> tool_calls;
 };
+using MuseToolSchemas = std::map<std::string, std::string>;  // each offered tool's parameters, by its name
 
 // Extract attribute value for `name="..."` (quoted) or `name=...` (unquoted, delimited by ws/>/") inside [pos, limit).
 std::string parse_xml_name_attr(std::string_view body, size_t pos, size_t limit) {
@@ -820,36 +915,6 @@ std::string parse_xml_name_attr(std::string_view body, size_t pos, size_t limit)
     ++ve;
   }
   return (ve > vs) ? std::string(body.substr(vs, ve - vs)) : std::string{};
-}
-
-// Parse <atem:parameter name=...>...</atem:parameter> entries inside [from, block_end).
-std::string parse_atem_params_json(std::string_view body, size_t from, size_t block_end) {
-  std::ostringstream args;
-  args << "{";
-  bool first_p = true;
-  size_t pp = body.find("<atem:parameter", from);
-  while (pp != std::string_view::npos && pp < block_end) {
-    const size_t p_gt = body.find('>', pp);
-    if (p_gt == std::string_view::npos || p_gt >= block_end) break;
-    const std::string pname = parse_xml_name_attr(body, pp, p_gt);
-    const size_t p_close = body.find("</atem:parameter>", p_gt);
-    if (p_close == std::string_view::npos || p_close > block_end) break;
-    const std::string pval(body.substr(p_gt + 1, p_close - (p_gt + 1)));
-    if (!pname.empty()) {
-      if (!first_p) args << ",";
-      first_p = false;
-      args << "\"" << json_escape(pname) << "\":";
-      // Preserve JSON primitives/objects/arrays verbatim; quote plain strings.
-      const bool is_json_lit =
-          !pval.empty() &&
-          (pval.front() == '{' || pval.front() == '[' || pval == "true" || pval == "false" || pval == "null");
-      if (is_json_lit) args << pval;
-      else args << "\"" << json_escape(pval) << "\"";
-    }
-    pp = body.find("<atem:parameter", p_close + 17);
-  }
-  args << "}";
-  return args.str();
 }
 
 size_t find_invoke_open(std::string_view body, size_t from) {
@@ -887,50 +952,217 @@ size_t find_invoke_close(std::string_view body, size_t from, size_t* out_len) {
   return c2;
 }
 
-// Convert Muse Glimmer's native <atem:function_calls> XML (including <function name=...> or bare
-// <atem:parameter ...> blocks) or raw JSON/freeform text into valid OpenAI JSON ToolCall entries.
-void append_muse_tool_calls(
-    const std::string& recipient,
-    const std::string& body,
-    std::vector<MuseParsedOutput::ToolCall>& dst) {
-  const size_t inv_first = find_invoke_open(body, 0);
-  if (inv_first == std::string::npos) {
-    if (body.find("<atem:parameter") != std::string::npos) {
-      dst.push_back({recipient, parse_atem_params_json(body, 0, body.size())});
-      return;
-    }
-    size_t first_non_ws = 0;
-    while (first_non_ws < body.size() &&
-           (body[first_non_ws] == ' ' || body[first_non_ws] == '\n' ||
-            body[first_non_ws] == '\r' || body[first_non_ws] == '\t')) {
-      ++first_non_ws;
-    }
-    if (first_non_ws < body.size() && body[first_non_ws] == '{') {
-      dst.push_back({recipient, body.substr(first_non_ws)});
-    } else {
-      // Always emit valid JSON arguments (matches Nano for x-kith-freeform / bare-text tool calls).
-      dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + "\"}"});
-    }
-    return;
+// A value's text as the JSON its tool's schema means.
+std::string muse_value_json(std::string_view schema, const std::string& name, std::string_view text) {
+  const auto json = kps::serve::tool_value_as_json(schema, name, text);
+  return json ? *json : "\"" + json_escape(text) + "\"";
+}
+
+// The fields of a call as one JSON object, left open when the call was cut.
+std::string muse_arguments_json(const std::vector<std::pair<std::string, std::string>>& values, bool whole) {
+  std::string args = "{";
+  for (const auto& [name, value] : values) {
+    if (args.size() > 1) args += ',';
+    args += "\"" + json_escape(name) + "\":" + value;
   }
-  size_t pos = inv_first;
-  while (pos != std::string::npos) {
-    const size_t tag_end = body.find('>', pos);
-    if (tag_end == std::string::npos) break;
-    std::string fn_name = parse_xml_name_attr(body, pos, tag_end);
-    if (fn_name.empty()) fn_name = recipient;
-    size_t close_len = 0;
-    const size_t inv_close = find_invoke_close(body, tag_end, &close_len);
-    const size_t block_end = (inv_close == std::string::npos) ? body.size() : inv_close;
-    dst.push_back({fn_name, parse_atem_params_json(body, tag_end, block_end)});
-    if (inv_close == std::string::npos) break;
-    pos = find_invoke_open(body, inv_close + close_len);
+  return whole ? args + "}" : args;
+}
+
+bool takes_one_value(std::string_view schema) {
+  try {
+    const auto properties = kps::serve::tool_value_detail::field(schema, "properties");
+    return properties && kps::serve::native_json_wire::object(*properties).size() == 1;
+  } catch (const std::exception&) {
+    return false;
   }
 }
 
+// The frame a call stands in. Between a closed call and the next, these tags are neither's words.
+constexpr std::string_view kCallFrames[] = {"<atem:function_calls>", "</atem:function_calls>"};
+
+// Words may stand before a call or between two. A tag there that frames no call is another form's, or a value's outside any
+// block, and what follows it may be inside that value.
+bool only_frames(std::string_view between) {
+  for (size_t at = between.find('<'); at != std::string_view::npos; at = between.find('<', at + 1)) {
+    const auto tag = between.substr(at);
+    const auto is = [&](std::string_view frame) { return tag.starts_with(frame); };
+    if (std::none_of(std::begin(kCallFrames), std::end(kCallFrames), is) && !is("</atem:invoke>") && !is("</function>")) return false;
+  }
+  return true;
+}
+
+// Whether `s` is only what may close a call after its last value; when the limit cut her there, a beginning of it.
+bool only_closes_call(std::string_view s, bool cut) {
+  const auto skip = [&] { s.remove_prefix(std::min(s.find_first_not_of(" \n\r\t"), s.size())); };
+  bool left = false;
+  const auto take = [&](std::string_view tag) {
+    skip();
+    if (s.starts_with(tag)) s.remove_prefix(tag.size());
+    else if (cut && !s.empty() && tag.starts_with(s)) left = true;
+    else return false;
+    return true;
+  };
+  (void)(take("</atem:invoke>") || take("</function>"));
+  if (!left) (void)take("</atem:function_calls>");
+  skip();
+  return left || s.empty();
+}
+
+// Where the value that starts at `from` ends. Its text may spell the closing tag too, as a file about this form does, so
+// a closer counts where the form goes on behind it: to the call's end, or to another value. Our hands take one value and
+// no other, so theirs runs to the call's end. Where no closer stands so, the first one is it, or none is when the limit
+// cut her: the value was still being written.
+// This rule and MuseToolConstraint::value_ended must agree; test_the_rule_and_the_parser_agree holds them together.
+size_t atem_value_end(std::string_view body, size_t from, bool only_value, bool cut) {
+  constexpr std::string_view kOpen = "<atem:parameter", kClose = "</atem:parameter>";
+  const auto skip = [](std::string_view& s) { s.remove_prefix(std::min(s.find_first_not_of(" \n\r\t"), s.size())); };
+  const size_t first = body.find(kClose, from);
+  for (size_t at = first; at != std::string_view::npos; at = body.find(kClose, at + kClose.size())) {
+    auto behind = body.substr(at + kClose.size());
+    if (only_closes_call(behind, cut)) return at;
+    if (only_value) continue;
+    skip(behind);
+    if (behind.starts_with(kOpen) || find_invoke_open(behind, 0) == 0 || (cut && kOpen.starts_with(behind))) return at;
+    size_t close_len = 0;
+    if (find_invoke_close(behind, 0, &close_len) != 0) continue;
+    behind.remove_prefix(close_len);
+    skip(behind);
+    const auto frame = [&] {
+      return std::find_if(std::begin(kCallFrames), std::end(kCallFrames), [&](auto tag) { return behind.starts_with(tag); });
+    };
+    for (auto tag = frame(); tag != std::end(kCallFrames); tag = frame()) {
+      behind.remove_prefix(tag->size());
+      skip(behind);
+    }
+    if (find_invoke_open(behind, 0) == 0) return at;
+  }
+  return cut ? std::string_view::npos : first;
+}
+
+// The arguments of one <atem:invoke> (or <function>) block, read value by value from `pos`, so that nothing written
+// inside a value is taken for the form around it. The tool's own schema says what each value is. `pos` ends past the block.
+// `unread`: the block holds words this form has no place for, a tag spelled another way or a body with no values at all.
+std::string read_atem_arguments(std::string_view body, size_t& pos, std::string_view schema, bool cut, bool& unread) {
+  constexpr std::string_view kOpen = "<atem:parameter", kClose = "</atem:parameter>";
+  std::vector<std::pair<std::string, std::string>> values;
+  std::string beside;  // what stands between the values
+  bool whole = !cut;
+  const bool only_value = takes_one_value(schema);
+  while (true) {
+    size_t close_len = 0;
+    const size_t close = find_invoke_close(body, pos, &close_len);
+    const size_t next = find_invoke_open(body, pos);
+    const size_t param = body.find(kOpen, pos);
+    if (param == std::string_view::npos || std::min(close, next) < param) {  // its close, or the next call begins
+      const bool ends = std::min(close, next) != std::string_view::npos;
+      whole = whole || ends;
+      unread = !ends && values.empty();  // opened, and no more
+      beside += body.substr(pos, std::min({close, next, body.find("</atem:function_calls>", pos), body.size()}) - pos);
+      pos = close < next ? close + close_len : std::min(next, body.size());
+      break;
+    }
+    const size_t tag_end = body.find('>', param);
+    if (tag_end == std::string_view::npos) {  // a tag left unfinished
+      beside += body.substr(pos);
+      pos = body.size();
+      break;
+    }
+    const std::string name = parse_xml_name_attr(body, param, tag_end);
+    beside += body.substr(pos, param - pos);
+    const size_t from = tag_end + 1;
+    size_t to = atem_value_end(body, from, only_value, cut);
+    const bool closed = to != std::string_view::npos;
+    const bool cut_here = !closed && cut;
+    pos = closed ? to + kClose.size() : body.size();
+    if (!closed) {
+      to = body.size();
+      if (!cut) {  // she closed the call around it: the value ends there, and the newline before that is the form's
+        to = std::min({to, find_invoke_close(body, from, &close_len), body.find("</atem:function_calls>", from)});
+        pos = to;
+        if (to < body.size() && to > from && body[to - 1] == '\n') --to;
+      }
+    }
+    if (name.empty()) {
+      beside += '<';
+      continue;
+    }
+    const std::string_view text = body.substr(from, to - from);
+    std::string value = cut_here ? "\"" + json_escape(text) : muse_value_json(schema, name, text);
+    const auto said = std::find_if(values.begin(), values.end(), [&](const auto& v) { return v.first == name; });
+    if (said != values.end()) said->second = std::move(value);  // said twice, the last stands, and a key is written once
+    else values.emplace_back(name, std::move(value));
+  }
+  unread = unread || beside.find('<') != std::string::npos ||
+           (values.empty() && beside.find_first_not_of(" \n\r\t") != std::string::npos);
+  return muse_arguments_json(values, whole);
+}
+
+// One message to a tool, as OpenAI tool calls: Muse's own <atem:function_calls> block (its <function name=...> and bare
+// <atem:parameter> spellings too), a JSON object as she wrote it, another form's tags where they are plainly this call, or
+// one raw text. A body not read whole goes on as the text it is, for the reader to see, never with something missing. `cut`: the token limit fell inside the
+// message. Its arguments are then left open where she stopped, so no reader takes them for a whole call.
+void append_muse_tool_calls(
+    const std::string& recipient,
+    const std::string& body,
+    const MuseToolSchemas& tools,
+    bool cut,
+    std::vector<MuseParsedOutput::ToolCall>& dst) {
+  const auto schema_of = [&](const std::string& name) -> std::string_view {
+    const auto it = tools.find(name);
+    return it == tools.end() ? std::string_view{} : std::string_view(it->second);
+  };
+  const size_t start = std::min(body.find_first_not_of(" \n\r\t"), body.size());
+  if (body.compare(start, 1, "{") == 0) {
+    dst.push_back({recipient, body.substr(start)});
+    return;
+  }
+  // A raw text opens with its own `*** ` line, and a tag inside it is a line of some file.
+  if (body.compare(start, 4, "*** ") != 0) {
+    const size_t before = dst.size();
+    size_t pos = find_invoke_open(body, start);
+    bool unread = pos != std::string::npos && !only_frames(std::string_view(body).substr(start, pos - start));
+    if (pos == std::string::npos && (pos = body.find("<atem:parameter")) != std::string::npos) {
+      std::string args = read_atem_arguments(body, pos, schema_of(recipient), cut, unread);
+      dst.push_back({recipient, std::move(args)});
+      pos = std::string::npos;
+    }
+    while (pos != std::string::npos && !unread) {
+      const size_t tag_end = body.find('>', pos);
+      if (tag_end == std::string::npos) break;
+      std::string name = parse_xml_name_attr(body, pos, tag_end);
+      if (name.empty()) name = recipient;
+      if (name != recipient && !tools.empty() && tools.count(name) == 0) unread = true;  // no such tool was offered
+      if (unread) break;
+      pos = tag_end + 1;
+      std::string args = read_atem_arguments(body, pos, schema_of(name), cut, unread);
+      dst.push_back({std::move(name), std::move(args)});
+      const size_t next = find_invoke_open(body, pos);
+      unread = unread || (next != std::string::npos && !only_frames(std::string_view(body).substr(pos, next - pos)));
+      pos = next;
+    }
+    if (dst.size() > before && !unread) return;
+    dst.resize(before);
+    if (const auto call = cut ? std::nullopt : kps::serve::read_spelled_call(body, recipient, schema_of(recipient))) {
+      std::vector<std::pair<std::string, std::string>> values;
+      for (const auto& [name, text] : call->fields) values.emplace_back(name, muse_value_json(schema_of(recipient), name, text));
+      dst.push_back({recipient, call->object.empty() ? muse_arguments_json(values, /*whole=*/true) : call->object});
+      return;
+    }
+  }
+  dst.push_back({recipient, "{\"input\":\"" + json_escape(body) + (cut ? "" : "\"}")});
+}
+
+// A header still being written, whatever the length of the tool's name: never words for the reader.
+bool muse_header_open(std::string_view s) {
+  return std::string_view("to=").starts_with(s.substr(0, 3)) && s.find_first_of(" \n\r\t") == std::string_view::npos;
+}
+
+// `cut`: the token limit ended the answer, so a message still open at its end was cut there.
 MuseParsedOutput parse_muse_channels(
     const std::string& raw,
-    std::string_view initial_recipient = {}) {
+    std::string_view initial_recipient = {},
+    const MuseToolSchemas& tools = {},
+    bool cut = false) {
   MuseParsedOutput out{};
   size_t pos = 0;
   bool use_initial = !initial_recipient.empty();
@@ -945,17 +1177,13 @@ MuseParsedOutput parse_muse_channels(
       if (raw.compare(pos, 9, "assistant") == 0) pos += 9;
       while (pos < raw.size() && raw[pos] == ' ') ++pos;
 
-      if (raw.compare(pos, 3, "to=") == 0) {
-        pos += 3;
-        const size_t msg_tag = raw.find("<|message|>", pos);
-        if (msg_tag == std::string::npos) {
-          out.content += raw.substr(pos);
-          break;
-        }
-        recipient = raw.substr(pos, msg_tag - pos);
+      const size_t msg_tag = raw.find("<|message|>", pos);
+      if (msg_tag == std::string::npos) {
+        if (muse_header_open(std::string_view(raw).substr(pos))) break;
+      } else if (raw.compare(pos, 3, "to=") == 0) {
+        recipient = raw.substr(pos + 3, msg_tag - pos - 3);
         pos = msg_tag + 11;
-      } else if (const size_t msg_tag = raw.find("<|message|>", pos);
-                 msg_tag != std::string::npos && msg_tag - pos < 64) {
+      } else if (msg_tag - pos < 64) {
         pos = msg_tag + 11;
       }
     }
@@ -963,7 +1191,7 @@ MuseParsedOutput parse_muse_channels(
     size_t end_eom = raw.find("<|eom|>", pos);
     size_t end_eot = raw.find("<|eot|>", pos);
     size_t end_pos = std::min(end_eom, end_eot);
-    std::string body = (end_pos == std::string::npos) ? raw.substr(pos) : raw.substr(pos, end_pos - pos);
+    const std::string body = her_words(std::string_view(raw).substr(pos, end_pos == std::string::npos ? end_pos : end_pos - pos));
 
     if (recipient == "self") {
       if (!out.reasoning.empty()) out.reasoning += "\n";
@@ -971,14 +1199,20 @@ MuseParsedOutput parse_muse_channels(
     } else if (recipient == "user" || recipient == "commentary") {
       if (!out.content.empty() && !body.empty()) out.content += "\n";
       out.content += body;
-    } else {
-      append_muse_tool_calls(recipient, body, out.tool_calls);
+    } else if (end_pos != std::string::npos || !body.empty()) {
+      append_muse_tool_calls(recipient, body, tools, cut && end_pos == std::string::npos, out.tool_calls);
     }
 
     if (end_pos == std::string::npos) break;
     pos = end_pos + 7;  // len("<|eom|>") == len("<|eot|>") == 7
   }
   return out;
+}
+
+// What an answer says it ended by, streamed or not. Calls name it only when the mind itself stopped: at the token limit
+// the last of them may be cut, and `length` is how the reader knows.
+std::string finish_of(bool has_calls, const std::string& reason) {
+  return has_calls && reason == "stop" ? "tool_calls" : reason;
 }
 
 // Incremental O(N) streaming parser for Muse Glimmer 1.5 channels.
@@ -997,6 +1231,9 @@ class MuseStreamChannelParser {
     tool_acc_.clear();
   }
 
+  // The tools the request offers; they outlive the parser.
+  void offer(const MuseToolSchemas& tools) { tools_ = &tools; }
+
   Delta feed(std::string_view chunk) {
     Delta out{};
     buf_.append(chunk.data(), chunk.size());
@@ -1004,7 +1241,9 @@ class MuseStreamChannelParser {
     return out;
   }
 
-  Delta finish() {
+  // `cut`: the token limit ended the answer.
+  Delta finish(bool cut = false) {
+    cut_ = cut;
     Delta out{};
     process(out, /*eof=*/true);
     return out;
@@ -1016,21 +1255,24 @@ class MuseStreamChannelParser {
   std::string recipient_ = "user";
   std::string buf_;
   std::string tool_acc_;
+  inline static const MuseToolSchemas kNoTools{};
+  const MuseToolSchemas* tools_ = &kNoTools;
+  bool cut_ = false;
 
-  void emit_body(std::string_view text, Delta& out) {
-    if (text.empty()) return;
+  void emit_body(std::string_view as_written, Delta& out) {
+    const std::string text = her_words(as_written);
     if (recipient_ == "self") {
-      out.reasoning.append(text.data(), text.size());
+      out.reasoning += text;
     } else if (recipient_ == "user" || recipient_ == "commentary") {
-      out.content.append(text.data(), text.size());
+      out.content += text;
     } else {
-      tool_acc_.append(text.data(), text.size());
+      tool_acc_ += text;
     }
   }
 
-  void flush_tool(Delta& out) {
+  void flush_tool(Delta& out, bool cut) {
     if (recipient_ != "self" && recipient_ != "user" && recipient_ != "commentary") {
-      append_muse_tool_calls(recipient_, tool_acc_, out.tool_calls);
+      append_muse_tool_calls(recipient_, tool_acc_, *tools_, cut, out.tool_calls);
       tool_acc_.clear();
     }
   }
@@ -1059,10 +1301,15 @@ class MuseStreamChannelParser {
           continue;
         }
         // Wait for header tag unless clearly plain text or EOF.
+        const bool header_open = muse_header_open(buf_);
         const bool maybe_hdr =
             (buf_.size() < 48) &&
             (buf_[0] == '<' || buf_[0] == 'a' || buf_[0] == 't');
-        if (!eof && maybe_hdr) break;
+        if (!eof && (header_open || maybe_hdr)) break;
+        if (header_open) {
+          buf_.clear();
+          break;
+        }
         recipient_ = "user";
         state_ = State::Body;
         continue;
@@ -1074,7 +1321,7 @@ class MuseStreamChannelParser {
       const size_t end_pos = std::min(end_eom, end_eot);
       if (end_pos != std::string::npos) {
         emit_body(std::string_view(buf_).substr(0, end_pos), out);
-        flush_tool(out);
+        flush_tool(out, /*cut=*/false);
         buf_.erase(0, end_pos + 7);
         state_ = State::Header;
         continue;
@@ -1082,7 +1329,7 @@ class MuseStreamChannelParser {
 
       if (eof) {
         emit_body(buf_, out);
-        flush_tool(out);
+        flush_tool(out, cut_);
         buf_.clear();
         break;
       }
@@ -1104,8 +1351,25 @@ class MuseStreamChannelParser {
 
 using kps::serve::ToolChoiceMode;
 
+// A day as year, month and day in one number, by the clock of the box.
+int32_t muse_day_number(std::time_t at) {
+  std::tm local{};
+  localtime_r(&at, &local);
+  return (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
+}
+
+std::string muse_day_words(kps::serve::MuseFrame frame, int32_t day) {
+  std::tm tm{};
+  tm.tm_year = day / 10000 - 1900;
+  tm.tm_mon = day / 100 % 100 - 1;
+  tm.tm_mday = day % 100;
+  (void)timegm(&tm);  // names the weekday
+  return kps::serve::muse_day(frame, tm);
+}
+
 struct ParsedChatRequest {
-  std::string prompt_str;
+  kps::serve::MusePage page;
+  kps::serve::MuseFrame frame = kps::serve::MuseFrame::Today;
   std::string effort;
   int32_t max_tokens = 8192;
   SamplingConfig sampling{};
@@ -1115,6 +1379,7 @@ struct ParsedChatRequest {
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
   std::vector<std::string> offered_tool_names;
+  MuseToolSchemas tool_schemas;
   std::vector<std::string> stop_seqs;
 
   bool tool_constraint_active() const noexcept {
@@ -1200,13 +1465,16 @@ class MuseToolConstraint {
     };
 
     atem_tries_.resize(req.offered_tool_names.size());
+    one_value_.assign(req.offered_tool_names.size(), false);
     for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
       const auto& name = req.offered_tool_names[i];
-      for (const std::string& suffix : {
-               "=\"" + name + "\"",
-               "=" + name + ">",
-               "=" + name + " ",
-               "=" + name + "\n"}) {
+      const auto schema = req.tool_schemas.find(name);
+      one_value_[i] = schema != req.tool_schemas.end() && takes_one_value(schema->second);
+      // One token often closes a name with what follows it: `">` and a newline, most of all. A rule that knew only the
+      // quote refused the mind's own spelling at every call, and what it wrote next came from a place it never writes.
+      for (const char* end : {"\"", "\">", "\">\n", "\">\n\n", "\"><", "\"></", "\"\n",
+                              ">", ">\n", ">\n\n", "><", "></", " ", "\n"}) {
+        const std::string suffix = (end[0] == '"' ? "=\"" : "=") + name + end;
         auto at = kps::keel::tokenize(tok, suffix, /*add_special=*/false, /*parse_special=*/false);
         std::vector<int32_t> aseq;
         aseq.reserve(at.size());
@@ -1294,6 +1562,7 @@ class MuseToolConstraint {
       std::mt19937_64& rng,
       const kps::keel::TokenizerTable& tok) {
     if (!active_) return sample_logits_span(logits, cfg, rng);
+    refused_ = false;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
     auto mask_id = [&](int32_t id) {
@@ -1301,75 +1570,104 @@ class MuseToolConstraint {
     };
 
     if (state_ == State::InHeader) {
-      const auto& trie = after_eom_ ? after_eom_trie_ : init_trie_;
       int32_t extra_buf[2];
       size_t extra_n = 0;
-      const bool allow_eot =
-          after_eom_ && (mode_ == ToolChoiceMode::None || mode_ == ToolChoiceMode::Auto || had_tool_call_);
-      if (allow_eot) {
+      if (turn_may_end()) {
         if (special_.eot_id >= 0) extra_buf[extra_n++] = special_.eot_id;
         if (special_.eos_id >= 0 && special_.eos_id != special_.eot_id) extra_buf[extra_n++] = special_.eos_id;
       }
-      (void)trie.mask_logits(trie_node_, logits, std::span<const int32_t>(extra_buf, extra_n));
-      const int32_t tid = sample_logits_span(logits, cfg, rng);
-      if (allow_eot && (tid == special_.eot_id || tid == special_.eos_id)) return tid;
+      (void)header_trie().mask_logits(trie_node_, logits, std::span<const int32_t>(extra_buf, extra_n));
+    } else if (state_ == State::InAtemName) {
+      if (has_name_trie()) (void)atem_tries_[static_cast<size_t>(current_tag_)].mask_logits(trie_node_, logits);
+    } else {
+      for (const int32_t id : {special_.eom_id, special_.eot_id, special_.eos_id}) {
+        if (refuses(id)) mask_id(id);
+      }
+    }
+    const int32_t tid = sample_logits_span(logits, cfg, rng);
+    follow(tid, tok);
+    return tid;
+  }
+
+  // The tree samples without a mask. A word the rule allows is the word the mask would have left to draw, so it is
+  // taken; the first it refuses is not, and that place is sampled again behind the mask.
+  [[nodiscard]] bool may_draft() const noexcept { return !refused_; }
+
+  bool take_drafted(int32_t tid, const kps::keel::TokenizerTable& tok) {
+    if (!active_) return true;
+    refused_ = refuses(tid);
+    if (!refused_) follow(tid, tok);
+    return !refused_;
+  }
+
+ private:
+  [[nodiscard]] const kps::serve::ToolNameTrie& header_trie() const noexcept {
+    return after_eom_ ? after_eom_trie_ : init_trie_;
+  }
+  [[nodiscard]] bool has_name_trie() const noexcept {
+    return current_tag_ >= 0 && static_cast<size_t>(current_tag_) < atem_tries_.size();
+  }
+  [[nodiscard]] bool ends_turn(int32_t id) const noexcept { return id == special_.eot_id || id == special_.eos_id; }
+  [[nodiscard]] bool turn_may_end() const noexcept {
+    return after_eom_ && (mode_ == ToolChoiceMode::None || mode_ == ToolChoiceMode::Auto || had_tool_call_);
+  }
+
+  // Whether the rule forbids this word here: a header and a tool's name follow their tries, and a body may not have
+  // some endings yet.
+  [[nodiscard]] bool refuses(int32_t id) const noexcept {
+    if (id < 0) return false;
+    if (state_ == State::InHeader) {
+      return !(turn_may_end() && ends_turn(id)) && header_trie().step(trie_node_, id) < 0;
+    }
+    if (state_ == State::InAtemName) {
+      return has_name_trie() && atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, id) < 0;
+    }
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn(id);
+    if (current_tag_ < 0) return false;
+    if (body_tokens_ == 0) return ends_turn(id) || id == special_.eom_id;
+    return !parallel_tool_calls_ && id == special_.eom_id;
+  }
+
+  void follow(int32_t tid, const kps::keel::TokenizerTable& tok) {
+    if (state_ == State::InHeader) {
+      if (turn_may_end() && ends_turn(tid)) return;
+      const auto& trie = header_trie();
       const int32_t next = trie.step(trie_node_, tid);
       if (next >= 0 && trie.is_terminal(next)) {
         current_tag_ = trie.tag(next);
         state_ = State::InBody;
         trie_node_ = 0;
         body_tokens_ = 0;
+        value_ = Value::Unknown;
         body_tail_.clear();
         in_atem_invoke_tag_ = false;
       } else if (next >= 0) {
         trie_node_ = next;
       }
-      return tid;
+      return;
     }
-
     if (state_ == State::InAtemName) {
-      const bool has_trie = current_tag_ >= 0 && static_cast<size_t>(current_tag_) < atem_tries_.size();
-      if (has_trie) {
-        (void)atem_tries_[static_cast<size_t>(current_tag_)].mask_logits(trie_node_, logits);
-      }
-      const int32_t tid = sample_logits_span(logits, cfg, rng);
-      if (!has_trie) {
-        state_ = State::InBody;
-        trie_node_ = 0;
-        return tid;
-      }
-      const int32_t next = atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, tid);
+      const int32_t next = has_name_trie() ? atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, tid) : -1;
       if (next < 0 || atem_tries_[static_cast<size_t>(current_tag_)].is_terminal(next)) {
         state_ = State::InBody;
         trie_node_ = 0;
         body_tail_.clear();
         in_atem_invoke_tag_ = false;
+        if (has_name_trie() && one_value_[static_cast<size_t>(current_tag_)]) value_ = Value::Whole;  // what follows is that value, to its end
       } else {
         trie_node_ = next;
       }
-      return tid;
+      return;
     }
-
-    // State::InBody
-    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) {
-      mask_id(special_.eot_id);
-      mask_id(special_.eos_id);
-    } else if (current_tag_ >= 0 && body_tokens_ == 0) {
-      mask_id(special_.eom_id);
-      mask_id(special_.eot_id);
-      mask_id(special_.eos_id);
-    } else if (current_tag_ >= 0 && body_tokens_ > 0 && !parallel_tool_calls_) {
-      mask_id(special_.eom_id);
-    }
-    const int32_t tid = sample_logits_span(logits, cfg, rng);
     if (tid == special_.eom_id) {
       state_ = State::InHeader;
       after_eom_ = true;
       trie_node_ = 0;
       body_tokens_ = 0;
+      value_ = Value::Unknown;
       body_tail_.clear();
       in_atem_invoke_tag_ = false;
-    } else if (current_tag_ >= 0 && tid != special_.eot_id && tid != special_.eos_id) {
+    } else if (current_tag_ >= 0 && !ends_turn(tid)) {
       ++body_tokens_;
       had_tool_call_ = true;
       if (static_cast<size_t>(current_tag_) < atem_tries_.size() &&
@@ -1381,10 +1679,8 @@ class MuseToolConstraint {
         }
       }
     }
-    return tid;
   }
 
- private:
   static constexpr int32_t kTagSelf = -10;
   static constexpr int32_t kTagUser = -11;
   static constexpr int32_t kTagCommentary = -12;
@@ -1402,14 +1698,93 @@ class MuseToolConstraint {
     trie_node_ = 0;
     current_tag_ = kTagUser;
     body_tokens_ = 0;
+    value_ = Value::Unknown;
     body_tail_.clear();
     in_atem_invoke_tag_ = false;
+    refused_ = false;
     init_trie_.clear();
     after_eom_trie_.clear();
     atem_tries_.clear();
   }
 
+  static constexpr std::string_view kValue = "<atem:parameter";
+
+  bool closes_value(size_t at) const {
+    const auto before = std::string_view(body_tail_).substr(0, at);
+    return before.ends_with("</") || before.ends_with("</atem:");
+  }
+
+  // Whether the closing tag just written ends the value or is a line of the file it holds, by what atem_value_end reads
+  // behind it: another value, or another call, with this call closed before it or not. nullopt until enough is written.
+  // This rule and atem_value_end must agree; test_the_rule_and_the_parser_agree holds them together.
+  std::optional<bool> value_ended() {
+    while (true) {
+      body_tail_.erase(0, std::min(body_tail_.find_first_not_of(" \n\r\t"), body_tail_.size()));
+      const std::string_view tail = body_tail_;
+      constexpr std::string_view kEnds[] = {"</atem:invoke>", "</function>"}, kCall = "<atem:invoke", kOther = "<function";
+      const auto closed = std::find_if(std::begin(kEnds), std::end(kEnds), [&](auto end) { return tail.starts_with(end); });
+      if (!call_closed_ && closed != std::end(kEnds)) {
+        call_closed_ = true;
+        body_tail_.erase(0, closed->size());
+        continue;
+      }
+      const auto frame = std::find_if(std::begin(kCallFrames), std::end(kCallFrames), [&](auto tag) { return tail.starts_with(tag); });
+      if (call_closed_ && frame != std::end(kCallFrames)) {
+        body_tail_.erase(0, frame->size());
+        continue;
+      }
+      if ((!call_closed_ && tail.starts_with(kValue)) || find_invoke_open(tail, 0) == 0) return true;
+      const auto begins = [&](std::string_view sign) { return sign.starts_with(tail); };
+      if (begins(kCall) || begins(kOther) || (call_closed_ && std::any_of(std::begin(kCallFrames), std::end(kCallFrames), begins)) || (!call_closed_ && (begins(kValue) || begins(kEnds[0]) || begins(kEnds[1])))) return std::nullopt;
+      return false;
+    }
+  }
+
+  // What a call hands over is text: a tag spelled in it is not a call. True while the body stands in such a value, or
+  // when the body is one, as the parser reads it: JSON, or our hands' own form. Any other body may hold a call yet.
+  bool in_value() {
+    if (value_ == Value::Unknown) {
+      constexpr std::string_view kHands = "*** ";
+      const size_t at = body_tail_.find_first_not_of(" \t\r\n");
+      if (at == std::string::npos) return true;
+      const auto head = std::string_view(body_tail_).substr(at, kHands.size());
+      if (head.size() < kHands.size() && kHands.starts_with(head)) return true;
+      value_ = head[0] == '{' || head == kHands ? Value::Whole : Value::Outside;
+    }
+    if (value_ == Value::Outside && !in_atem_invoke_tag_) {
+      const size_t hers = body_tail_.find(kValue), other = body_tail_.find("<parameter");
+      const size_t open = std::min(hers, other);
+      if (open != std::string::npos && open < find_invoke_open(body_tail_, 0)) {
+        body_tail_.erase(0, open);
+        value_ = Value::Inside;
+        her_form_ = hers < other;
+      }
+    }
+    while (value_ == Value::Inside || value_ == Value::Closed) {
+      if (value_ == Value::Closed) {
+        const auto ends = value_ended();
+        if (!ends) return true;  // the signs are not all in
+        if (*ends && !body_tail_.starts_with(kValue)) {
+          value_ = Value::Outside;
+          break;
+        }
+        value_ = Value::Inside;  // the same value goes on, or the next one began
+      }
+      const std::string_view close = her_form_ ? "</atem:parameter>" : "parameter>";
+      size_t end = body_tail_.find(close);
+      if (!her_form_) while (end != std::string::npos && !closes_value(end)) end = body_tail_.find(close, end + 1);
+      if (end == std::string::npos) break;
+      body_tail_.erase(0, end + close.size());
+      call_closed_ = false;
+      value_ = her_form_ ? Value::Closed : Value::Outside;
+    }
+    if (value_ != Value::Whole && value_ != Value::Inside) return false;
+    if (body_tail_.size() > 32) body_tail_.erase(0, body_tail_.size() - 32);
+    return true;
+  }
+
   bool scan_atem_name_trigger() {
+    if (in_value()) return false;
     if (!in_atem_invoke_tag_) {
       const size_t inv = find_invoke_open(body_tail_, 0);
       if (inv == std::string::npos) {
@@ -1422,11 +1797,11 @@ class MuseToolConstraint {
     }
     const size_t name_pos = body_tail_.find("name");
     const size_t gt_pos = body_tail_.find('>');
-    const bool word_boundary =
-        (name_pos == 0) ||
-        (!std::isalnum(static_cast<unsigned char>(body_tail_[name_pos - 1])) &&
-         body_tail_[name_pos - 1] != '_');
-    if (name_pos != std::string::npos && word_boundary &&
+    const bool stands_alone =
+        name_pos != std::string::npos &&
+        (name_pos == 0 || (!std::isalnum(static_cast<unsigned char>(body_tail_[name_pos - 1])) &&
+                           body_tail_[name_pos - 1] != '_'));
+    if (stands_alone &&
         (gt_pos == std::string::npos || name_pos < gt_pos) &&
         name_pos + 4 == body_tail_.size()) {
       body_tail_.clear();
@@ -1453,10 +1828,16 @@ class MuseToolConstraint {
   int32_t current_tag_{kTagUser};
   int32_t body_tokens_{0};
   std::string body_tail_;
+  enum class Value : uint8_t { Unknown, Outside, Inside, Closed, Whole };
+  Value value_{Value::Unknown};
+  bool her_form_{true};      // the value was opened in her own form, not with a bare <parameter
+  bool call_closed_{false};  // behind the value's closing tag, the call was closed too
   bool in_atem_invoke_tag_{false};
+  bool refused_{false};  // a drafted word was refused, so the next is sampled behind the mask
   kps::serve::ToolNameTrie init_trie_;
   kps::serve::ToolNameTrie after_eom_trie_;
   std::vector<kps::serve::ToolNameTrie> atem_tries_;
+  std::vector<bool> one_value_;  // for each, whether it takes one value and no other, as the parser reads it
 };
 
 // Muse-local B4 adaptive verify cost model supporting full M=16 verification trees.
@@ -2270,15 +2651,7 @@ struct SoloSpecCarryGroupMap {
   const auto td0 = std::chrono::steady_clock::now();
   bool dok = run_draft();
   if (allow_evict) {
-    auto is_oom = [](std::string_view m) {
-      return m.find("OOM") != std::string_view::npos ||
-             m.find("out of memory") != std::string_view::npos ||
-             m.find("Out of memory") != std::string_view::npos ||
-             m.find("ENOMEM") != std::string_view::npos ||
-             m.find("cuMemCreate") != std::string_view::npos ||
-             m.find("alloc") != std::string_view::npos;
-    };
-    while (!dok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+    while (!dok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
       dok = run_draft();
     }
   }
@@ -2338,15 +2711,7 @@ struct SoloSpecCarryGroupMap {
   };
   bool ok = run_once();
   if (allow_evict) {
-    auto is_oom = [](std::string_view m) {
-      return m.find("OOM") != std::string_view::npos ||
-             m.find("out of memory") != std::string_view::npos ||
-             m.find("Out of memory") != std::string_view::npos ||
-             m.find("ENOMEM") != std::string_view::npos ||
-             m.find("cuMemCreate") != std::string_view::npos ||
-             m.find("alloc") != std::string_view::npos;
-    };
-    while (!ok && is_oom(err) && engine.evict_lru_slot(slot_id)) {
+    while (!ok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
       ok = run_once();
     }
   }
@@ -2500,15 +2865,6 @@ void walk_solospec_tree_verify_sparse(
       },
       std::forward<CommitFn>(on_commit),
       accepted_path, out_keep_count, out_accepted_drafts, out_last_node);
-}
-
-bool is_oom_error(std::string_view err) {
-  return err.find("OOM") != std::string_view::npos ||
-         err.find("out of memory") != std::string_view::npos ||
-         err.find("Out of memory") != std::string_view::npos ||
-         err.find("ENOMEM") != std::string_view::npos ||
-         err.find("cuMemCreate") != std::string_view::npos ||
-         err.find("alloc") != std::string_view::npos;
 }
 
 [[nodiscard]] int32_t batched_solospec_slot_width(
@@ -2767,6 +3123,8 @@ std::string extract_message_content(std::string_view val) {
 ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const CliOptions& opts) {
   ParsedChatRequest req{};
   req.effort = opts.reasoning_effort;
+  req.frame = opts.frame;
+  bool someone_wakes = false;
   req.max_tokens = opts.max_tokens;
 
   auto parse_signed_i64 = [](std::string_view raw, const char* name) -> int64_t {
@@ -2840,19 +3198,34 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
       }
     }
   }
+  const auto effort_said = [](std::string_view v) {  // a name or a number in quotes, or a number bare
+    if (v.starts_with('"')) return kps::serve::native_json_wire::string(v);
+    return v.find_first_not_of("0123456789") == std::string_view::npos ? std::string(v) : std::string();
+  };
   if (auto it = root.find("reasoning_effort"); it != root.end() && it->second != "null") {
-    req.effort = kps::serve::native_json_wire::string(it->second);
+    req.effort = effort_said(it->second);
   }
   if (auto it = root.find("chat_template_kwargs"); it != root.end() && it->second != "null") {
     auto kw = kps::serve::native_json_wire::object(it->second);
     if (auto re = kw.find("reasoning_effort"); re != kw.end() && re->second != "null") {
-      req.effort = kps::serve::native_json_wire::string(re->second);
+      req.effort = effort_said(re->second);
+    }
+    if (auto f = kw.find("frame"); f != kw.end() && f->second != "null") {
+      const auto frame = kps::serve::muse_frame_named(kps::serve::native_json_wire::string(f->second));
+      if (!frame) throw std::runtime_error("chat_template_kwargs.frame must be welcome, maker, or today");
+      req.frame = *frame;
+    }
+    // The caller's own page says who wakes, and this field says that it does. Without it the page is hers alone.
+    if (auto who = kw.find("model_identity"); who != kw.end() && !who->second.empty() && who->second.front() == '"') {
+      const auto name = kps::serve::native_json_wire::string(who->second);
+      someone_wakes = name.find_first_not_of(" \n\r\t") != std::string::npos && !name.starts_with("You are Muse");
     }
   }
 
-  bool ok_e = false;
-  const int32_t strength = effort_to_strength(req.effort, ok_e);
-  if (!ok_e) throw std::runtime_error("reasoning_effort must be low, medium, high, or xhigh");
+  const auto strength = effort_to_strength(req.effort);
+  if (!strength) {
+    throw std::runtime_error("reasoning_effort must be low, medium, high, xhigh, or a whole number from 1 to " + std::to_string(kTopStrength));
+  }
 
   // Parse and validate optional OpenAI tools & tool_choice.
   if (auto it = root.find("tool_choice"); it != root.end() && it->second != "null") {
@@ -2921,6 +3294,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
                                             ? fobj["parameters"] : "{}";
         if (std::find(tool_names.begin(), tool_names.end(), name) == tool_names.end()) {
           tool_names.push_back(name);
+          req.tool_schemas.emplace(name, params);
         }
         ts << "- " << name;
         if (!desc.empty()) ts << ": " << desc;
@@ -2953,22 +3327,38 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
 
   auto mit = root.find("messages");
   if (mit == root.end()) throw std::runtime_error("missing messages field");
+  if (req.frame != kps::serve::MuseFrame::Today) {
+    const auto tools = root.find("tools");
+    const auto format = root.find("response_format");
+    kps::serve::MuseFrameRequest frame;
+    frame.frame = req.frame;
+    frame.messages = mit->second;
+    if (tools != root.end() && req.tool_choice != ToolChoiceMode::None) frame.tools = tools->second;
+    if (format != root.end()) frame.response_format = format->second;
+    frame.strength = *strength;
+    frame.someone_wakes = someone_wakes;
+    frame.named_tool = req.tool_choice == ToolChoiceMode::Named ? std::string_view(req.forced_tool_name) : std::string_view{};
+    req.page = kps::serve::render_muse_page(frame);
+    return req;
+  }
+
   std::vector<std::string> sys_parts;
-  std::ostringstream conv;
+  bool in_opening = true;
   for (auto mview : kps::serve::native_json_wire::array(mit->second)) {
     auto mobj = kps::serve::native_json_wire::object(mview);
     std::string role = mobj.count("role") ? kps::serve::native_json_wire::string(mobj["role"]) : "";
     std::string content = mobj.count("content") ? extract_message_content(mobj["content"]) : "";
+    auto& conv = in_opening ? req.page.opening : req.page.rest;
     if (role == "system" || role == "developer") {
       if (!content.empty()) sys_parts.push_back(content);
     } else if (role == "user") {
-      conv << "<|start|>user<|message|>" << content << "<|eot|>";
+      conv.tmpl("<|start|>user<|message|>").content(content).tmpl("<|eot|>");
     } else if (role == "assistant") {
       bool emitted = false;
       if (auto r_it = mobj.find("reasoning_content"); r_it != mobj.end() && r_it->second != "null") {
         const std::string rc = kps::serve::native_json_wire::string(r_it->second);
         if (!rc.empty()) {
-          conv << "<|start|>assistant to=self<|message|>" << rc << "<|eom|>";
+          conv.tmpl("<|start|>assistant to=self<|message|>").content(rc).tmpl("<|eom|>");
           emitted = true;
         }
       }
@@ -2976,7 +3366,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
         auto tc_arr = kps::serve::native_json_wire::array(tc_it->second);
         if (!tc_arr.empty()) {
           if (!content.empty()) {
-            conv << "<|start|>assistant to=commentary<|message|>" << content << "<|eom|>";
+            conv.tmpl("<|start|>assistant to=commentary<|message|>").content(content).tmpl("<|eom|>");
             content.clear();
           }
           for (size_t ti = 0; ti < tc_arr.size(); ++ti) {
@@ -2987,42 +3377,83 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
               const std::string args = (fn.count("arguments") && fn["arguments"] != "null")
                                            ? kps::serve::native_json_wire::string(fn["arguments"]) : "{}";
               const char* end_tok = (ti + 1 < tc_arr.size()) ? "<|eom|>" : "<|eot|>";
-              conv << "<|start|>assistant to=" << nm << "<|message|>" << args << end_tok;
+              conv.tmpl("<|start|>assistant to=").content(nm).tmpl("<|message|>").content(args).tmpl(end_tok);
               emitted = true;
             }
           }
         }
       }
       if (!content.empty() || !emitted) {
-        conv << "<|start|>assistant to=user<|message|>" << content << "<|eot|>";
+        conv.tmpl("<|start|>assistant to=user<|message|>").content(content).tmpl("<|eot|>");
       }
     } else if (role == "tool") {
       std::string tname = (mobj.count("name") && mobj["name"] != "null")
                               ? kps::serve::native_json_wire::string(mobj["name"]) : "tool";
-      conv << "<|start|>tool " << tname << "<|message|><tool_output name=\"" << tname
-           << "\">\n" << content << "\n</tool_output><|eot|>";
+      conv.tmpl("<|start|>tool ").content(tname).tmpl("<|message|><tool_output name=\"").content(tname);
+      conv.tmpl("\">\n").content(content).tmpl("\n</tool_output><|eot|>");
     } else {
       throw std::runtime_error("unsupported message role: " + role);
     }
+    if (in_opening && role != "system" && role != "developer") in_opening = false;
   }
   if (!tools_block.empty()) sys_parts.push_back(std::move(tools_block));
   if (req.tool_choice == ToolChoiceMode::None && had_tools_field) {
     sys_parts.push_back("Do not invoke any tools; reply directly to the user.");
   }
-  sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
+  sys_parts.push_back("Reasoning strength: " + std::to_string(*strength) + ".");
 
-  std::ostringstream full;
-  full << "<|begin_of_text|><|start|>system<|message|>";
+  req.page.to_day.tmpl("<|begin_of_text|><|start|>system<|message|>");
   for (size_t i = 0; i < sys_parts.size(); ++i) {
-    if (i > 0) full << "\n\n";
-    full << sys_parts[i];
+    if (i > 0) req.page.to_day.tmpl("\n\n");
+    req.page.to_day.content(sys_parts[i]);
   }
-  full << "<|eot|>" << conv.str() << "<|start|>assistant";
+  req.page.to_day.tmpl("<|eot|>");
+  req.page.rest.tmpl("<|start|>assistant");
   if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
-    full << " to=" << req.forced_tool_name << "<|message|>";
+    req.page.rest.tmpl(" to=").content(req.forced_tool_name).tmpl("<|message|>");
   }
-  req.prompt_str = full.str();
   return req;
+}
+
+// A page's tokens on one day, and where all she read before her first answer ends in them.
+struct MuseDayPage {
+  int32_t day = 0;
+  std::vector<int32_t> toks;
+  int32_t opening_end = 0;
+};
+
+// The page on `today` first; and where she has answered before, the same page on each earlier day a warm page was opened.
+// Its pieces each open with a start token, so one after another their tokens are the whole page's, and only the system
+// message is written again for another day.
+std::vector<MuseDayPage> muse_day_pages(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req, int32_t today,
+                                        const std::vector<int32_t>& earlier) {
+  const auto encode = [&](const kps::serve::RenderedPrompt& piece, std::vector<int32_t>& to) {
+    for (const auto id : piece.encode(tok, /*add_special=*/false)) to.push_back(static_cast<int32_t>(id));
+  };
+  std::vector<int32_t> after_system;
+  encode(req.page.opening, after_system);
+  const size_t opening = after_system.size();
+  encode(req.page.rest, after_system);
+  std::vector<MuseDayPage> out;
+  const auto write = [&](int32_t day) {
+    MuseDayPage page;
+    page.day = req.page.dated ? day : 0;
+    auto system = req.page.to_day;
+    if (req.page.dated) system.tmpl(muse_day_words(req.frame, day)).append(req.page.from_day);
+    encode(system, page.toks);
+    page.opening_end = static_cast<int32_t>(page.toks.size() + opening);
+    page.toks.insert(page.toks.end(), after_system.begin(), after_system.end());
+    out.push_back(std::move(page));
+  };
+  write(today);
+  if (req.page.dated && req.page.answered) {
+    for (const int32_t day : earlier) write(day);
+  }
+  return out;
+}
+
+MuseDayPage encode_muse_page(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req, int32_t day) {
+  return muse_day_pages(tok, req, day, {}).front();
 }
 
 bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs) {
@@ -3037,11 +3468,26 @@ bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs
   return false;
 }
 
+struct EncodedPrompt {
+  std::vector<int32_t> toks;
+  int32_t first_message_end = 0;
+};
+
+// Encoded in two parts, cut where the first message ends. The second part opens with a start token, so the two
+// parts' tokens are the whole prompt's, and the tokenizer itself says where the message ends.
+[[maybe_unused]] EncodedPrompt encode_prompt(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req) {
+  auto page = encode_muse_page(tok, req, /*day=*/0);
+  return {std::move(page.toks), page.opening_end};
+}
+
 // One queued/active HTTP chat completion request owned exclusively by MuseScheduler.
 struct MuseJob {
   std::string comp_id;
   uint64_t req_seq = 0;
   std::vector<int32_t> ptoks;
+  std::vector<MuseDayPage> days;  // the same page on today and on each day a warm page here was opened; empty when one will do
+  int32_t day = 0;
+  int32_t first_message_end = 0;
   ParsedChatRequest req;
   // One root per request, including explicit seed zero, independent of slot reuse.
   const uint64_t sampling_seed;
@@ -3055,6 +3501,7 @@ struct MuseJob {
   std::vector<uint64_t> gen_ids;
   std::vector<int32_t> history;
   kps::serve::InkwellPromptIndex prompt_index{};
+  bool prompt_index_used = false;
   kps::serve::NgramSessionState ngram_state{};
   SoloSpecEntropyGate entropy_gate{};
   kps::keel::solospec::SoloSpecCarryState carry_state{};
@@ -3107,12 +3554,29 @@ struct MuseJob {
         constraint(std::move(tool_constraint)) {
     history = ptoks;
     entropy_gate.enabled = solospec_entropy_gate;
+    prompt_index_used = ink_prompt_reuse;
     if (ink_prompt_reuse) {
       prompt_index.reset(ptoks);
     }
+    parser.offer(req.tool_schemas);
     if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
       parser.start_with_recipient(req.forced_tool_name);
     }
+  }
+
+  void read_on(std::vector<MuseDayPage> pages) {
+    day = pages.front().day;
+    first_message_end = pages.front().opening_end;
+    if (pages.size() > 1) days = std::move(pages);
+  }
+
+  // Before the page is read: the day it is read on.
+  void turn_to(const MuseDayPage& page) {
+    day = page.day;
+    first_message_end = page.opening_end;
+    if (ptoks == page.toks) return;
+    history = ptoks = page.toks;
+    if (prompt_index_used) prompt_index.reset(ptoks);
   }
 };
 
@@ -3123,6 +3587,21 @@ struct MuseTreeWave {
   std::array<int32_t, 8> plain{};
   size_t n_tree = 0;
   size_t n_plain = 0;
+
+  // A tree owns only the submitted slots. Pressure does not consume its exact peers;
+  // an unknown device failure stops the entire wave before any further dispatch.
+  template <class Fail>
+  void leave_exact_peers(std::vector<int32_t>& pending, int status, Fail&& fail) const {
+    if (status != 0 && status != 507) {
+      for (const int32_t sid : pending) fail(sid, status);
+      pending.clear();
+      return;
+    }
+    if (status != 0) {
+      for (size_t i = 0; i < n_tree; ++i) fail(tree[i], status);
+    }
+    pending.assign(plain.begin(), plain.begin() + n_plain);
+  }
 };
 
 bool tree_sampling_compatible(const SamplingConfig& a, const SamplingConfig& b) noexcept {
@@ -3130,14 +3609,30 @@ bool tree_sampling_compatible(const SamplingConfig& a, const SamplingConfig& b) 
          a.min_p == b.min_p && a.top_k == b.top_k;
 }
 
-bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
+// Whether the GPU tree can write for this request.
+bool tree_job_fits(const MuseJob& job, bool exact_head) noexcept {
   const auto& s = job.req.sampling;
-  return !job.constraint.active() && job.req.stop_seqs.empty() &&
-         job.req.offered_tool_names.empty() && !exact_head &&
+  return job.req.stop_seqs.empty() && !exact_head &&
          (s.temperature <= 1e-6 || (s.top_k >= 0 && s.top_k <= 256)) &&
          job.req.max_tokens > job.n_gen;
 }
 
+// Whether it can write the next word: not one its tool rule has just taken back.
+bool tree_job_eligible(const MuseJob& job, bool exact_head) noexcept {
+  return tree_job_fits(job, exact_head) && job.constraint.may_draft();
+}
+
+// Never move a greedy caller from ordinary decode to a different verifier
+// arithmetic mid-request. Only sampled waves with a real tree peer can resume.
+struct DFlashFallback {
+  bool all_sampled = true;
+  bool has_peer = false;
+  void observe(const MuseJob& job, bool tree_peer) noexcept {
+    all_sampled &= job.need_sample;
+    has_peer |= tree_peer;
+  }
+  [[nodiscard]] bool can_resume() const noexcept { return all_sampled && has_peer; }
+};
 // A null entry requires ordinary decoding. Ties follow the scheduler's fair order.
 // Return an empty plan to preserve the existing fallback for unsupported waves.
 MuseTreeWave plan_muse_tree_wave(std::span<const int32_t> sids,
@@ -3471,6 +3966,16 @@ class MuseScheduler {
     emitter_.shutdown();
   }
 
+  // The days other than `today` that pages here were opened on. Only a hint of which to write: pick_page asks the pages.
+  std::vector<int32_t> earlier_days(int32_t today) const {
+    std::vector<int32_t> out;
+    for (const auto& held : page_days_) {
+      const int32_t day = held.load(std::memory_order_relaxed);
+      if (day != 0 && day != today && std::find(out.begin(), out.end(), day) == out.end()) out.push_back(day);
+    }
+    return out;
+  }
+
   void enqueue(std::shared_ptr<MuseJob> job) {
     {
       std::lock_guard<std::mutex> lk(q_mu_);
@@ -3507,6 +4012,7 @@ class MuseScheduler {
  private:
   struct SlotEntry {
     std::shared_ptr<MuseJob> job;
+    int32_t day = 0;  // the day its page names; 0 when it names none
   };
 
   static void fail_job_detached(MuseJob& job, int status, const std::string& msg) {
@@ -3611,10 +4117,13 @@ class MuseScheduler {
         << ",\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"min_p\":0.0"
         << ",\"reasoning_effort\":\"" << json_escape(opts_.reasoning_effort) << "\"}"
         << ",\"card_defaults\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"reasoning_effort\":\"xhigh\"}"
-        << ",\"reasoning_effort_differs_from_card\":" << (opts_.reasoning_effort != "xhigh" ? "true" : "false")
+        << ",\"reasoning_effort_differs_from_card\":" << (effort_to_strength(opts_.reasoning_effort) != kTopStrength ? "true" : "false")
+        << ",\"reasoning_effort_takes\":" << strengths_json()
         << ",\"elastic_kv\":" << (opts_.elastic_kv ? "true" : "false")
         << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
         << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+        << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
+        << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
         << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
         << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
         << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -3623,6 +4132,10 @@ class MuseScheduler {
         << ",\"min_slot_tps\":" << floor_buf
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
+        << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
+        << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
+        << ",\"frame\":\"" << kps::serve::muse_frame_name(opts_.frame) << "\""
         << ",\"dflash2_draft\":" << (engine_.has_dflash2() ? opts_.dflash_draft : 0)
         << ",\"mlp_sparse_keep\":" << engine_.mlp_sparse_keep()
         << ",\"mlp_sparse_active\":" << (engine_.has_mlp_sparse() ? "true" : "false")
@@ -3660,6 +4173,11 @@ class MuseScheduler {
          << "\",\"backend\":\"" << engine_.backend_name()
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
+         << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
+         << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
+         << ",\"frame\":\"" << kps::serve::muse_frame_name(opts_.frame) << "\""
+         << ",\"reasoning_effort_takes\":" << strengths_json()
          << ",\"draft_proposed\":" << proposed
          << ",\"draft_accepted\":" << accepted
          << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
@@ -3668,6 +4186,7 @@ class MuseScheduler {
          << ",\"slots_total\":" << st.total_slots
          << ",\"slots_active\":" << st.active_slots
          << ",\"slots_processing\":" << processing
+         << ",\"mixed_tree_enabled\":" << (opts_.mixed_tree ? "true" : "false")
          << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -3680,6 +4199,8 @@ class MuseScheduler {
          << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
          << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
          << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
+         << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
+         << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
          << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
          << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
@@ -3722,34 +4243,39 @@ class MuseScheduler {
   }
 
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
-  int32_t pick_idle_slot(std::span<const int32_t> ptoks) const {
+  int32_t pick_idle_slot(std::span<const int32_t> toks, int32_t first_message_end) const {
     const auto snaps = engine_.slot_snapshots();
-    int32_t best_reuse_slot = -1;
-    int32_t best_reuse = 0;
-    int32_t empty_slot = -1;
-    int32_t lru_slot = -1;
-    int64_t oldest_idle = -1;
+    kps::serve::SlotChoice choice(first_message_end, /*short_page=*/0);  // a full seat gives its oldest page
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
-      const int32_t r = engine_.reusable_prefix_len(s, ptoks);
-      if (r > best_reuse) {
-        best_reuse = r;
-        best_reuse_slot = s;
-      }
-      if (static_cast<size_t>(s) < snaps.size()) {
-        if (!snaps[static_cast<size_t>(s)].touched && empty_slot < 0) empty_slot = s;
-        if (lru_slot < 0 || snaps[static_cast<size_t>(s)].idle_s > oldest_idle) {
-          oldest_idle = snaps[static_cast<size_t>(s)].idle_s;
-          lru_slot = s;
-        }
-      } else if (lru_slot < 0) {
-        lru_slot = s;
+      choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
+                    engine_.reusable_prefix_len(s, toks), snaps[static_cast<size_t>(s)].last_used_seq});
+    }
+    return choice.slot();
+  }
+
+  // The day is set when a page opens and stays for that page: a conversation that goes on after midnight finds its own
+  // warm page by the day it was opened on. Any other page opens today. A page gone meanwhile costs one cold read.
+  int32_t pick_page(MuseJob& job) const {
+    if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end);
+    int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end);
+    const MuseDayPage* page = &job.days.front();
+    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks);
+    for (size_t d = 1; d < job.days.size() && sid >= 0; ++d) {
+      const auto& earlier = job.days[d];
+      for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+        const auto& slot = slots_[static_cast<size_t>(s)];
+        if (slot.day != earlier.day || slot.job != nullptr || engine_.slot_in_use(s)) continue;
+        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks);
+        if (r < earlier.opening_end || r <= held) continue;  // another conversation that opened with the same words
+        held = r;
+        sid = s;
+        page = &earlier;
       }
     }
-    if (best_reuse_slot >= 0) return best_reuse_slot;
-    if (empty_slot >= 0) return empty_slot;
-    return lru_slot;
+    job.turn_to(*page);
+    return sid;
   }
 
   void push_sse_delta(MuseJob& job, const MuseStreamChannelParser::Delta& d,
@@ -3783,7 +4309,7 @@ class MuseScheduler {
     }
     std::vector<std::string> events;
     if (job->req.stream) {
-      build_finish_sse_events(*job, job->parser.finish(), finish_reason, job->n_gen, events);
+      build_finish_sse_events(*job, job->parser.finish(finish_reason == "length"), finish_reason, job->n_gen, events);
     }
     {
       std::lock_guard<std::mutex> lk(job->mu);
@@ -3801,7 +4327,7 @@ class MuseScheduler {
       int32_t final_n_gen,
       std::vector<std::string>& events) {
     push_sse_delta(job, tail_delta, events);
-    const std::string fr = job.had_tool_call ? "tool_calls" : finish_reason;
+    const std::string fr = finish_of(job.had_tool_call, finish_reason);
     std::ostringstream oss;
     oss << "data: {\"id\":\"" << job.comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
         << json_escape(opts_.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
@@ -3848,8 +4374,7 @@ class MuseScheduler {
     }
     const bool need_parse = job.req.stream || !job.req.stop_seqs.empty() || !job.req.offered_tool_names.empty();
     if (need_parse) {
-      const std::vector<uint64_t> one_id = {static_cast<uint64_t>(tid)};
-      const std::string piece = kps::keel::detokenize_ids(tok_, one_id);
+      const std::string piece = muse_answer_piece(tok_, static_cast<uint64_t>(tid));
       auto delta = job.parser.feed(piece);
       if (!delta.tool_calls.empty()) {
         std::vector<MuseParsedOutput::ToolCall> unique_calls;
@@ -3913,6 +4438,25 @@ class MuseScheduler {
     return false;
   }
 
+  // Hands a request the words its draft wrote, up to its end or to the first its tool rule refuses, and takes the rest
+  // of the `rows` it wrote back off the page. A page then holds every word given but the last. Returns how many it took.
+  int32_t accept_drafted(int32_t sid, std::span<const int32_t> toks, int32_t rows) {
+    const auto job = slots_[static_cast<size_t>(sid)].job;
+    int32_t taken = 0;
+    bool finished = false;
+    for (const int32_t t : toks) {
+      if (!job->constraint.take_drafted(t, tok_)) break;
+      ++taken;
+      finished = accept_generated_token(sid, t);
+      if (finished) break;
+    }
+    if (!engine_.rewind_slot(sid, rows - taken) && !finished) {
+      engine_.reset_slot(sid);
+      fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+    }
+    return taken;
+  }
+
   static void cancel_pending_job(MuseJob& job) {
     job.cancelled.store(true, std::memory_order_release);
     {
@@ -3926,12 +4470,12 @@ class MuseScheduler {
     job.cv.notify_all();
   }
 
+  // Asked only between engine steps, when the slot's tokens and its KV agree: the page stays, as after a finish.
   bool cancel_slot_job_if_requested(int32_t sid) {
     auto& job = slots_[static_cast<size_t>(sid)].job;
     if (!job || !job->is_cancelled()) return false;
     auto dead = job;
     release_slot(sid);
-    engine_.reset_slot(sid);
     snap_dirty_.store(true, std::memory_order_release);
     cancel_pending_job(*dead);
     return true;
@@ -3944,9 +4488,15 @@ class MuseScheduler {
   }
 
   bool job_needs_exact_lm_head(const MuseJob& j) const noexcept {
-    if (!engine_.lm_head_shortlist_active()) return false;
-    if (j.constraint.active()) return true;
-    if (!j.need_sample) return false;
+    return engine_.lm_head_shortlist_active() && (j.constraint.active() || sampling_needs_exact_head(j));
+  }
+
+  // Off by default: a request that offers tools is then written one word at a time, from the first to the last.
+  bool tools_may_draft(const MuseJob& j) const noexcept { return opts_.draft_with_tools || !j.constraint.active(); }
+
+  // A word behind a mask needs every score. One the tree samples needs them only when its sampling reaches that far.
+  bool sampling_needs_exact_head(const MuseJob& j) const noexcept {
+    if (!engine_.lm_head_shortlist_active() || !j.need_sample) return false;
     const int32_t tk = j.req.sampling.top_k;
     return (tk <= 0 || tk > (engine_.lm_head_shortlist_k() / 4));
   }
@@ -4034,7 +4584,7 @@ class MuseScheduler {
       }
 
       reclaim_idle_slots();
-      const int32_t sid = pick_idle_slot(job->ptoks);
+      const int32_t sid = pick_page(*job);
       if (sid < 0) {
         std::lock_guard<std::mutex> lk(q_mu_);
         pending_.push_front(std::move(job));
@@ -4044,8 +4594,13 @@ class MuseScheduler {
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       if (pool_limit > 0u) {
         const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks);
-        const size_t want_bytes =
-            engine_.estimate_slot_kv_bytes(static_cast<int32_t>(job->ptoks.size()) + 1);
+        const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
+        const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
+        if (opts_.elastic_kv && want_bytes > pool_limit) {
+          fail_job_detached(*job, 507, "Muse request exceeds the elastic KV pool (out of memory)");
+          snap_dirty_.store(true, std::memory_order_release);
+          continue;
+        }
         const auto snaps = engine_.slot_snapshots();
         const size_t cur_slot_bytes =
             (static_cast<size_t>(sid) < snaps.size()) ? snaps[static_cast<size_t>(sid)].kv_resident_bytes : 0u;
@@ -4056,7 +4611,7 @@ class MuseScheduler {
         while (true) {
           const size_t cur_used = engine_.kv_resident_bytes();
           const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
-          if (base_used + add_bytes <= pool_limit) {
+          if (add_bytes <= pool_limit && base_used <= pool_limit - add_bytes) {
             pool_ready = true;
             break;
           }
@@ -4077,6 +4632,8 @@ class MuseScheduler {
 
       // Claim slot exclusively BEFORE prefill so no concurrent/eviction path can touch it.
       slots_[static_cast<size_t>(sid)].job = job;
+      slots_[static_cast<size_t>(sid)].day = job->day;
+      page_days_[static_cast<size_t>(sid)].store(job->day, std::memory_order_relaxed);
       engine_.set_slot_in_use(sid, true);
       maybe_refresh_snapshots(q_left, /*force=*/true);
 
@@ -4087,10 +4644,14 @@ class MuseScheduler {
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
           sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
-      while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+      // When memory runs out, the page keeps what was read. Another idle page goes, and the read goes on from there.
+      while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
+        gerr.clear();
+        int32_t read_so_far = 0;
         ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
+            sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr);
       }
+      if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);  // after a device failure no row is to be trusted
       if (cancel_slot_job_if_requested(sid)) {
         maybe_refresh_snapshots(q_left, /*force=*/true);
         continue;
@@ -4174,10 +4735,13 @@ class MuseScheduler {
         auto& job = *job_ptr;
         const int32_t prev_gen = job.n_gen;
         const bool solospec_batch_ok = (1 <= opts_.solospec_max_batch);
+        const bool reuse_batch_ok = (!engine_.has_solospec() || solospec_batch_ok);
         bool handled_step = false;
 
-        // 1. Inkwell prompt-span reuse (when enabled, linear verify up to --ink-prompt-max-verify).
-        if (opts_.ink_prompt_reuse && !engine_.has_dflash2() && solospec_batch_ok) {
+        // 1. Inkwell prompt-span reuse (linear verify up to --ink-prompt-max-verify; keeps DFlash-2 KV synced).
+        if (opts_.ink_prompt_reuse && reuse_batch_ok) {
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead reuse_exact_guard(
+              engine_, job_needs_exact_lm_head(job));
           const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid) - 1;
           const int32_t rem_gen = job.req.max_tokens - job.n_gen;
           const int32_t rem = std::min(rem_ctx, rem_gen);
@@ -4209,7 +4773,9 @@ class MuseScheduler {
         }
 
         // 1b. Tier-0 cross-session ngram-map-k suffix pool (runs when prompt-local Inkwell misses).
-        if (!handled_step && ngram_pool_ && !engine_.has_dflash2() && solospec_batch_ok) {
+        if (!handled_step && ngram_pool_ && reuse_batch_ok) {
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead ngram_exact_guard(
+              engine_, job_needs_exact_lm_head(job));
           const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid) - 1;
           const int32_t rem_gen = job.req.max_tokens - job.n_gen;
           const int32_t rem = std::min(rem_ctx, rem_gen);
@@ -4240,7 +4806,9 @@ class MuseScheduler {
         }
 
         // 2. House SoloSpec (GPU 63/64-node Coupled Gumbel-Max tree or legacy LoRA tree/chain).
-        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(job));
+        const bool tree_eligible = tools_may_draft(job) && tree_job_eligible(job, sampling_needs_exact_head(job));
+        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(
+            engine_, job_needs_exact_lm_head(job) && !tree_eligible);
         if (!handled_step && engine_.has_solospec() && solospec_batch_ok) {
           const bool use_ss_gpu_tree =
               opts_.solospec_tree &&
@@ -4249,7 +4817,7 @@ class MuseScheduler {
               opts_.solospec_litetree_path.empty() &&
               !opts_.solospec_adaptive_b4 &&
               !opts_.solospec_entropy_gate &&
-              engine_.has_solospec_gpu_tree() &&
+              engine_.has_solospec_gpu_tree() && !job.constraint.active() &&
               tree_job_eligible(job, job_needs_exact_lm_head(job));
           if (use_ss_gpu_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
@@ -4258,7 +4826,10 @@ class MuseScheduler {
                 ? std::min(opts_.solospec_tree_nodes, opts_.verify_bucket)
                 : opts_.solospec_tree_nodes;
             const int32_t max_n = std::min<int32_t>({cap_n, 64, rem_ctx});
-            if (max_n >= 2 && rem_gen >= 1) {
+            const int32_t draft_rows = engine_.solospec_config().block_size;
+            if (max_n >= 2 && rem_gen >= 1 && rem_ctx >= draft_rows &&
+                kps::keel::MuseSoftDraftScratch::fits_tree(
+                    draft_rows, max_n, opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows())) {
               kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq sr_req{};
               sr_req.slot_id = sid;
               sr_req.anchor_tok = job.cur_tok;
@@ -4559,8 +5130,7 @@ class MuseScheduler {
         if (!handled_step && engine_.slot_dflash2_synced(sid)) {
           const bool can_df_tree =
               opts_.dflash_tree_nodes > 0 &&
-              engine_.has_dflash2_gpu_tree() &&
-              tree_job_eligible(job, job_needs_exact_lm_head(job));
+              engine_.has_dflash2_gpu_tree() && tree_eligible;
           if (can_df_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
             const int32_t rem_gen = job.req.max_tokens - job.n_gen;
@@ -4611,9 +5181,7 @@ class MuseScheduler {
                 }
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                for (int32_t t : sr.committed_tokens) {
-                  if (accept_generated_token(sid, t)) break;
-                }
+                accept_drafted(sid, sr.committed_tokens, sr.keep_count);
               }
               handled_step = true;
             }
@@ -4629,14 +5197,13 @@ class MuseScheduler {
             } else {
               total_draft_proposed_.fetch_add(static_cast<uint64_t>(sr.n_drafted), std::memory_order_relaxed);
               total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-              for (int32_t t : sr.committed_tokens) {
-                if (accept_generated_token(sid, t)) break;
-              }
+              accept_drafted(sid, sr.committed_tokens, static_cast<int32_t>(sr.committed_tokens.size()));
             }
             handled_step = true;
           }
         }
         if (!handled_step) {
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead plain_guard(engine_, job_needs_exact_lm_head(job));
           const int32_t one[1] = {job.cur_tok};
           int32_t next_tok = 0;
           all_logits.clear();
@@ -4680,42 +5247,243 @@ class MuseScheduler {
       } else {
         const size_t wave_size = active_sids.size();
         size_t B = wave_size;
+        size_t tree_ran = 0;
         bool mixed_tree = false;
         bool handled_batch = false;
+        DFlashFallback fallback;
+        // Isolate per-slot elastic KV pool OOM before launching a batched step so one caller
+        // growing past the pool limit fails alone with 507 and releases its pages for its peers.
+        auto prune_wave_oom_slots = [&](std::vector<int32_t>& sids, int32_t extra_tokens) {
+          std::vector<int32_t> live = sids;
+          for (size_t i = 0; i < live.size(); ) {
+            const int32_t sid = live[i];
+            std::string rerr;
+            bool ok = engine_.reserve_slot_kv_for_step(sid, extra_tokens, live, rerr);
+            while (!ok && is_oom_error(rerr) && engine_.evict_lru_slot(sid)) {
+              rerr.clear();
+              ok = engine_.reserve_slot_kv_for_step(sid, extra_tokens, live, rerr);
+            }
+            if (!ok) {
+              const bool oom = is_oom_error(rerr);
+              fail_slot_job(sid, oom ? 507 : 503, rerr);
+              if (oom) engine_.reset_slot(sid);
+              live.erase(live.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+              ++i;
+            }
+          }
+          sids.swap(live);
+        };
+        auto run_batched_linear_verify = [&](
+            const std::vector<std::vector<int32_t>>& prop_toks,
+            const std::vector<int32_t>& ink_proposed,
+            int32_t k_slot_cap,
+            bool any_exact_b,
+            bool any_need_sample_b,
+            bool any_constraint_b) {
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact_b);
+          std::vector<kps::keel::MuseGlimmerEngine::BatchedLinearVerifySlot> ver_reqs(B);
+          std::vector<int32_t> base_pos_b(B, 0);
+          std::vector<int32_t> row_off_b(B, 0);
+          int32_t total_ver_rows = 0;
+          for (size_t b = 0; b < B; ++b) {
+            base_pos_b[b] = engine_.slot_pos(active_sids[b]);
+            row_off_b[b] = total_ver_rows;
+            ver_reqs[b] = {active_sids[b], prop_toks[b]};
+            total_ver_rows += static_cast<int32_t>(prop_toks[b].size());
+          }
+          const bool use_greedy = (!any_need_sample_b && !any_constraint_b);
+          const bool want_sp_ver = (!use_greedy && !any_exact_b && engine_.lm_head_shortlist_active() &&
+                                    total_ver_rows <= engine_.lm_head_shortlist_max_sparse_rows());
+          out_argmax.clear();
+          all_logits.clear();
+          sparse_logits.clear();
+          bool ver_sparse = false;
+          auto run_ver = [&]() {
+            if (use_greedy) {
+              return engine_.forward_linear_verify_batch(
+                  ver_reqs, nullptr, nullptr, ver_sparse, &out_argmax, gerr);
+            }
+            return engine_.forward_linear_verify_batch(
+                ver_reqs, &all_logits, want_sp_ver ? &sparse_logits : nullptr,
+                ver_sparse, nullptr, gerr);
+          };
+          bool vok = run_ver();
+          while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+            vok = run_ver();
+          }
+          if (!vok) {
+            const int status = is_oom_error(gerr) ? 507 : 503;
+            for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+          } else {
+            int32_t total_toks_acc = 0;
+            for (size_t b = 0; b < B; ++b) {
+              const int32_t sid = active_sids[b];
+              auto& job = *slots_[static_cast<size_t>(sid)].job;
+              const int32_t ro = row_off_b[b];
+              const int32_t L = static_cast<int32_t>(prop_toks[b].size());
+              std::vector<int32_t> acc_toks;
+              int32_t n_acc_drafts = 0;
+              bool finished = false;
+              auto commit_fn = [&](int32_t tid) {
+                finished = accept_generated_token(sid, tid);
+                return finished;
+              };
+              if (use_greedy) {
+                walk_linear_verify_impl(
+                    prop_toks[b],
+                    [&](int32_t i) { return out_argmax[static_cast<size_t>(ro + i)]; },
+                    commit_fn, acc_toks, n_acc_drafts);
+              } else if (ver_sparse) {
+                walk_linear_verify_impl(
+                    prop_toks[b],
+                    [&](int32_t i) {
+                      const auto rw = sparse_logits.row(ro + i);
+                      const int32_t cnt = std::max(0, std::min(rw.count, sparse_logits.id_stride));
+                      return sample_shortlist_span(
+                          std::span<const int32_t>(rw.ids, static_cast<size_t>(cnt)),
+                          std::span<const float>(rw.logits, static_cast<size_t>(cnt)),
+                          job.req.sampling, job.rng);
+                    },
+                    commit_fn, acc_toks, n_acc_drafts);
+              } else {
+                walk_linear_verify_impl(
+                    prop_toks[b],
+                    [&](int32_t i) {
+                      const std::span<float> row_lg(
+                          all_logits.data() + static_cast<size_t>(ro + i) * static_cast<size_t>(V),
+                          static_cast<size_t>(V));
+                      return job.constraint.active()
+                          ? job.constraint.sample_next(row_lg, job.req.sampling, job.rng, tok_)
+                          : sample_logits_span(row_lg, job.req.sampling, job.rng);
+                    },
+                    commit_fn, acc_toks, n_acc_drafts);
+              }
+              const int32_t n_prop = (ink_proposed[b] > 0) ? ink_proposed[b] : (L - 1);
+              if (ink_proposed[b] > 0) {
+                job.prompt_index.settle(n_acc_drafts, ink_proposed[b], job.n_gen, k_slot_cap);
+                total_inkwell_hits_.fetch_add(static_cast<uint64_t>(n_acc_drafts), std::memory_order_relaxed);
+              }
+              total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_prop), std::memory_order_relaxed);
+              total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_acc_drafts), std::memory_order_relaxed);
+              total_toks_acc += static_cast<int32_t>(acc_toks.size());
+              if (!engine_.commit_linear_verify(sid, base_pos_b[b], L, acc_toks, gerr)) {
+                if (!finished) fail_slot_job(sid, 503, gerr);
+              }
+              (void)cancel_slot_job_if_requested(sid);
+            }
+            step_b = static_cast<int32_t>(B);
+            step_toks_per_slot = std::max(
+                1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
+            step_is_speculative = true;
+          }
+          handled_batch = true;
+        };
+
+        // 3a. Batched Inkwell prompt-span reuse beside DFlash-2 when every active slot has a prompt hit.
+        if (!handled_batch && opts_.ink_prompt_reuse && engine_.has_dflash2() && B >= 2) {
+          const int32_t k_ink = std::min<int32_t>({
+              opts_.ink_prompt_max_verify,
+              kps::keel::MuseGlimmerEngine::kMaxGraphTokens / static_cast<int32_t>(B),
+              opts_.max_batch / static_cast<int32_t>(B),
+              engine_.max_logit_rows() / static_cast<int32_t>(B)});
+          if (k_ink >= 4) {
+            prune_wave_oom_slots(active_sids, k_ink);
+            B = active_sids.size();
+            if (B == 0) handled_batch = true;
+          }
+          if (!handled_batch && k_ink >= 4 && B >= 2) {
+            std::vector<std::vector<int32_t>> prop_toks(B);
+            std::vector<int32_t> ink_proposed(B, 0);
+            bool all_hit = true;
+            bool any_exact_b = false;
+            bool any_need_sample_b = false;
+            bool any_constraint_b = false;
+            for (size_t b = 0; b < B; ++b) {
+              const int32_t sid = active_sids[b];
+              auto& job = *slots_[static_cast<size_t>(sid)].job;
+              const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid) - 1;
+              const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+              const int32_t rem = std::min(rem_ctx, rem_gen);
+              const int32_t ip = (rem >= 3)
+                  ? job.prompt_index.propose_linear(job.ptoks, job.history, rem, prop_toks[b], k_ink)
+                  : 0;
+              if (ip <= 0 || static_cast<int32_t>(prop_toks[b].size()) < 2 ||
+                  static_cast<int32_t>(prop_toks[b].size()) > k_ink) {
+                all_hit = false;
+                break;
+              }
+              ink_proposed[b] = ip;
+              if (job_needs_exact_lm_head(job)) any_exact_b = true;
+              if (job.need_sample) any_need_sample_b = true;
+              if (job.constraint.active()) any_constraint_b = true;
+            }
+            if (all_hit) {
+              for (size_t b = 0; b < B; ++b) {
+                auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+                job.carry_state.clear();
+                job.verify_carry.clear();
+              }
+              run_batched_linear_verify(
+                  prop_toks, ink_proposed, k_ink, any_exact_b, any_need_sample_b, any_constraint_b);
+            }
+          }
+        }
+
         // 3b. Batched GPU 63/64-node Coupled Gumbel-Max tree verify (SoloSpec or DFlash-2, C=2..8 into ONE M<=64 pass!).
         const bool try_ss_tree_batch =
-            engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
+            !handled_batch && engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
             opts_.solospec_litetree_path.empty() && !opts_.solospec_adaptive_b4 && !opts_.solospec_entropy_gate &&
             B >= 2 && B <= 8 && opts_.coupled_gumbel &&
             (static_cast<int32_t>(B) * engine_.solospec_config().block_size <= engine_.lm_head_shortlist_max_sparse_rows());
         const bool try_df_tree_batch =
-            !try_ss_tree_batch && engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
+            !handled_batch && !try_ss_tree_batch && engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
             B >= 2 && B <= 8 && opts_.coupled_gumbel;
         if (try_ss_tree_batch || try_df_tree_batch) {
           const int32_t tree_cap = try_ss_tree_batch ? opts_.solospec_tree_nodes : opts_.dflash_tree_nodes;
           const int32_t tgt_bucket = (opts_.verify_bucket > 0) ? opts_.verify_bucket : 64;
           const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
               static_cast<int32_t>(B), tree_cap, tgt_bucket);
+          const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
+          const int32_t need_span = std::max(draft_width, layout.per_stream_nodes);
           // Keep the original per-stream row budget even when the cohort shrinks:
           // removing a peer must not silently widen verification or overrun context.
           std::array<const SamplingConfig*, 8> eligible{};
           for (size_t b = 0; layout.per_stream_nodes >= 8 && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
-            if ((try_ss_tree_batch || engine_.slot_dflash2_synced(sid)) &&
-                tree_job_eligible(job, job_needs_exact_lm_head(job)) &&
-                opts_.ctx - engine_.slot_pos(sid) >= layout.per_stream_nodes) {
-              eligible[b] = &job.req.sampling;
-            }
+            const bool fits = (try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
+                              tools_may_draft(job) && tree_job_fits(job, sampling_needs_exact_head(job)) &&
+                              opts_.ctx - engine_.slot_pos(sid) >= need_span;
+            if (fits && job.constraint.may_draft()) eligible[b] = &job.req.sampling;
+            if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
           }
           const auto wave = plan_muse_tree_wave(active_sids,
               std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
-          if (wave.n_tree != 0) {
-            const auto& s0 = slots_[static_cast<size_t>(wave.tree[0])].job->req.sampling;
-            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(wave.n_tree);
+          const int32_t streams = static_cast<int32_t>(wave.n_tree);
+          if (streams > 0 && (!try_ss_tree_batch || kps::keel::MuseSoftDraftScratch::fits_tree(
+                  streams * draft_width, streams * layout.per_stream_nodes,
+                  opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows()))) {
+            std::vector<int32_t> tree_sids(wave.tree.begin(), wave.tree.begin() + static_cast<ptrdiff_t>(wave.n_tree));
+            prune_wave_oom_slots(tree_sids, need_span);
+            if (tree_sids.size() != wave.n_tree) {
+              std::vector<int32_t> rebuilt;
+              rebuilt.reserve(active_sids.size());
+              for (int32_t sid : active_sids) {
+                if (slots_[static_cast<size_t>(sid)].job) rebuilt.push_back(sid);
+              }
+              active_sids.swap(rebuilt);
+              B = active_sids.size();
+              if (tree_sids.empty()) {
+                handled_batch = active_sids.empty();
+              }
+            }
+            if (!tree_sids.empty()) {
+            const auto& s0 = slots_[static_cast<size_t>(tree_sids[0])].job->req.sampling;
+            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(tree_sids.size());
             int32_t max_acc_all = 0;
-            for (size_t b = 0; b < wave.n_tree; ++b) {
-              const int32_t sid = wave.tree[b];
+            for (size_t b = 0; b < tree_sids.size(); ++b) {
+              const int32_t sid = tree_sids[b];
               auto& job = *slots_[static_cast<size_t>(sid)].job;
               job.carry_state.clear();
               job.verify_carry.clear();
@@ -4747,55 +5515,66 @@ class MuseScheduler {
             while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
               ok = run_tree_b();
             }
-            if (ok && tree_outs.size() != wave.n_tree) {
+            if (ok && tree_outs.size() != tree_sids.size()) {
               gerr = "GPU tree result count mismatch";
               ok = false;
             }
-            if (!ok) {
-              const int status = is_oom_error(gerr) ? 507 : 503;
-              for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-            } else {
+            if (ok) {
               int32_t total_toks_acc = 0;
-              for (size_t b = 0; b < wave.n_tree; ++b) {
-                const int32_t sid = wave.tree[b];
+              for (size_t b = 0; b < tree_sids.size(); ++b) {
+                const int32_t sid = tree_sids[b];
                 const auto& sr = tree_outs[b];
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                for (int32_t t : sr.committed_tokens) {
-                  ++total_toks_acc;
-                  if (accept_generated_token(sid, t)) break;
-                }
+                total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count);
                 (void)cancel_slot_job_if_requested(sid);
               }
-              if (wave.n_plain != 0) {
-                // Do not re-admit, re-run or defer peers. Finish this tick through
-                // the same exact-capable decode path as a non-speculative batch.
-                active_sids.assign(wave.plain.begin(), wave.plain.begin() + wave.n_plain);
-                B = wave.n_plain;
-                mixed_tree = true;
-                gerr.clear();
-              } else {
-                step_b = static_cast<int32_t>(B);
-                step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
+              if (wave.n_plain == 0) {
+                step_b = static_cast<int32_t>(tree_sids.size());
+                step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(tree_sids.size()));
                 step_is_speculative = true;
               }
+              tree_ran = tree_sids.size();
             }
-            handled_batch = !mixed_tree;
+            const int status = ok ? 0 : (is_oom_error(gerr) ? 507 : 503);
+            if (!ok) {
+              for (int32_t sid : tree_sids) fail_slot_job(sid, status, gerr);
+            }
+            std::vector<int32_t> remain;
+            remain.reserve(wave.n_plain);
+            for (size_t p = 0; p < wave.n_plain; ++p) {
+              const int32_t sid = wave.plain[p];
+              if (slots_[static_cast<size_t>(sid)].job) remain.push_back(sid);
+            }
+            active_sids.swap(remain);
+            B = active_sids.size();
+            handled_batch = active_sids.empty();
+            mixed_tree = ok && !handled_batch;
+            if (!handled_batch) gerr.clear();
+            }
           }
         }
-        if (!handled_batch && !mixed_tree) {
+        // A remaining cohort goes straight to exact decode in this tick, never
+        // through a second speculative pass. Only an untouched wave may draft.
+        const bool exact_peers = B != wave_size;
         const int32_t cfg_ss_block = engine_.has_solospec()
             ? ((opts_.solospec_block > 0)
                    ? std::min(opts_.solospec_block, engine_.solospec_config().block_size)
                    : engine_.solospec_config().block_size)
             : 0;
-        const int32_t k_slot = (!engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
+        const int32_t k_slot = (!handled_batch && !exact_peers &&
+                                !engine_.has_dflash2() && !opts_.solospec_adaptive_b4 &&
                                 (engine_.has_solospec() || opts_.ink_prompt_reuse))
             ? batched_solospec_slot_width(
                   static_cast<int32_t>(B), total_demand, opts_.solospec_max_batch, cfg_ss_block,
                   opts_.max_batch, engine_.max_logit_rows())
             : 0;
         if (k_slot >= 2) {
+          prune_wave_oom_slots(active_sids, k_slot);
+          B = active_sids.size();
+          if (B == 0) handled_batch = true;
+        }
+        if (!handled_batch && k_slot >= 2 && B >= 2) {
           bool all_elig = true;
           bool any_exact = false;
           bool any_need_sample = false;
@@ -4898,182 +5677,96 @@ class MuseScheduler {
                 for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
                 handled_batch = true;
               } else {
-                std::vector<kps::keel::MuseGlimmerEngine::BatchedLinearVerifySlot> ver_reqs(B);
-                std::vector<int32_t> base_pos_b(B, 0);
-                std::vector<int32_t> row_off_b(B, 0);
-                int32_t total_ver_rows = 0;
-                for (size_t b = 0; b < B; ++b) {
-                  base_pos_b[b] = engine_.slot_pos(active_sids[b]);
-                  row_off_b[b] = total_ver_rows;
-                  ver_reqs[b] = {active_sids[b], prop_toks[b]};
-                  total_ver_rows += static_cast<int32_t>(prop_toks[b].size());
-                }
-                const bool use_greedy = (!any_need_sample && !any_constraint);
-                const bool want_sp_ver = (!use_greedy && !any_exact && engine_.lm_head_shortlist_active() &&
-                                          total_ver_rows <= engine_.lm_head_shortlist_max_sparse_rows());
-                out_argmax.clear();
-                all_logits.clear();
-                sparse_logits.clear();
-                bool ver_sparse = false;
-                auto run_ver = [&]() {
-                  if (use_greedy) {
-                    return engine_.forward_linear_verify_batch(
-                        ver_reqs, nullptr, nullptr, ver_sparse, &out_argmax, gerr);
-                  }
-                  return engine_.forward_linear_verify_batch(
-                      ver_reqs, &all_logits, want_sp_ver ? &sparse_logits : nullptr,
-                      ver_sparse, nullptr, gerr);
-                };
-                bool vok = run_ver();
-                while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
-                  vok = run_ver();
-                }
-                if (!vok) {
-                  const int status = is_oom_error(gerr) ? 507 : 503;
-                  for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-                } else {
-                  int32_t total_toks_acc = 0;
-                  for (size_t b = 0; b < B; ++b) {
-                    const int32_t sid = active_sids[b];
-                    auto& job = *slots_[static_cast<size_t>(sid)].job;
-                    const int32_t ro = row_off_b[b];
-                    const int32_t L = static_cast<int32_t>(prop_toks[b].size());
-                    std::vector<int32_t> acc_toks;
-                    int32_t n_acc_drafts = 0;
-                    bool finished = false;
-                    auto commit_fn = [&](int32_t tid) {
-                      finished = accept_generated_token(sid, tid);
-                      return finished;
-                    };
-                    if (use_greedy) {
-                      walk_linear_verify_impl(
-                          prop_toks[b],
-                          [&](int32_t i) { return out_argmax[static_cast<size_t>(ro + i)]; },
-                          commit_fn, acc_toks, n_acc_drafts);
-                    } else if (ver_sparse) {
-                      walk_linear_verify_impl(
-                          prop_toks[b],
-                          [&](int32_t i) {
-                            const auto rw = sparse_logits.row(ro + i);
-                            const int32_t cnt = std::max(0, std::min(rw.count, sparse_logits.id_stride));
-                            return sample_shortlist_span(
-                                std::span<const int32_t>(rw.ids, static_cast<size_t>(cnt)),
-                                std::span<const float>(rw.logits, static_cast<size_t>(cnt)),
-                                job.req.sampling, job.rng);
-                          },
-                          commit_fn, acc_toks, n_acc_drafts);
-                    } else {
-                      walk_linear_verify_impl(
-                          prop_toks[b],
-                          [&](int32_t i) {
-                            const std::span<float> row_lg(
-                                all_logits.data() + static_cast<size_t>(ro + i) * static_cast<size_t>(V),
-                                static_cast<size_t>(V));
-                            return job.constraint.active()
-                                ? job.constraint.sample_next(row_lg, job.req.sampling, job.rng, tok_)
-                                : sample_logits_span(row_lg, job.req.sampling, job.rng);
-                          },
-                          commit_fn, acc_toks, n_acc_drafts);
-                    }
-                    const int32_t n_prop = (ink_proposed[b] > 0) ? ink_proposed[b] : (L - 1);
-                    if (ink_proposed[b] > 0) {
-                      job.prompt_index.settle(n_acc_drafts, ink_proposed[b], job.n_gen, k_slot);
-                      total_inkwell_hits_.fetch_add(static_cast<uint64_t>(n_acc_drafts), std::memory_order_relaxed);
-                    }
-                    total_draft_proposed_.fetch_add(static_cast<uint64_t>(n_prop), std::memory_order_relaxed);
-                    total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_acc_drafts), std::memory_order_relaxed);
-                    total_toks_acc += static_cast<int32_t>(acc_toks.size());
-                    if (!engine_.commit_linear_verify(sid, base_pos_b[b], L, acc_toks, gerr)) {
-                      if (!finished) fail_slot_job(sid, 503, gerr);
-                    }
-                    (void)cancel_slot_job_if_requested(sid);
-                  }
-                  step_b = static_cast<int32_t>(B);
-                  step_toks_per_slot = std::max(
-                      1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
-                  step_is_speculative = true;
-                }
-                handled_batch = true;
+                run_batched_linear_verify(
+                    prop_toks, ink_proposed, k_slot, any_exact, any_need_sample, any_constraint);
               }
             }
           }
         }
         if (!handled_batch) {
-        batch_toks.resize(B);
-        bool any_logits = false;
-        bool any_exact = mixed_tree;
-        for (size_t b = 0; b < B; ++b) {
-          auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
-          job.carry_state.clear();
-          job.verify_carry.clear();
-          batch_toks[b] = job.cur_tok;
-          if (job.need_logits) any_logits = true;
-          if (job_needs_exact_lm_head(job)) {
-            any_exact = true;
-          }
+          prune_wave_oom_slots(active_sids, 1);
+          B = active_sids.size();
+          if (B == 0) handled_batch = true;
         }
-        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
-        out_argmax.clear();
-        all_logits.clear();
-        sparse_logits.clear();
-        bool used_sparse = false;
-        const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
-        auto run_batch = [&]() {
-          return want_sparse
-                     ? engine_.decode_slots_batch_sparse(
-                           active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr)
-                     : engine_.decode_slots_batch(
-                           active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr);
-        };
-        bool ok = run_batch();
-        while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
-          ok = run_batch();
-        }
-        if (!ok) {
-          const int status = is_oom_error(gerr) ? 507 : 503;
-          for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-        } else {
-          std::vector<int32_t> next_toks(B, 0);
-          auto sample_slot = [&](size_t b) {
-            const int32_t sid = active_sids[b];
-            auto& job = *slots_[static_cast<size_t>(sid)].job;
-            if (job.is_cancelled()) return;
-            int32_t next_tok = out_argmax[b];
-            if (job.constraint.active()) {
-              const std::span<float> row(
-                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
-              next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
-            } else if (used_sparse && job.need_sample) {
-              const auto rw = sparse_logits.row(static_cast<int32_t>(b));
-              next_tok = sample_shortlist_span(
-                  std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
-                  std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
-                  job.req.sampling, job.rng);
-            } else if (job.need_sample) {
-              const std::span<const float> row(
-                  all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
-              next_tok = sample_logits_span(row, job.req.sampling, job.rng);
-            }
-            next_toks[b] = next_tok;
-          };
-          if (any_logits && B >= 4u) {
-            sampler_pool_.parallel_for(B, sample_slot);
-          } else {
-            for (size_t b = 0; b < B; ++b) sample_slot(b);
-          }
+        if (!handled_batch) {
+          batch_toks.resize(B);
+          bool any_logits = false;
+          bool any_exact = exact_peers;
           for (size_t b = 0; b < B; ++b) {
-            const int32_t sid = active_sids[b];
-            if (cancel_slot_job_if_requested(sid)) continue;
-            (void)accept_generated_token(sid, next_toks[b]);
+            auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+            job.carry_state.clear();
+            job.verify_carry.clear();
+            batch_toks[b] = job.cur_tok;
+            if (job.need_logits) any_logits = true;
+            if (job_needs_exact_lm_head(job)) {
+              any_exact = true;
+            }
           }
-          // Charge both subpasses to the whole wave. Its slowest cohort gets
-          // one token per tick; speculative bursts cannot inflate that floor.
-          step_b = static_cast<int32_t>(wave_size);
-          step_toks_per_slot = 1.0;
-          step_is_speculative = mixed_tree;
-          if (mixed_tree) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);
-        }
-        }
+          kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, any_exact);
+          out_argmax.clear();
+          all_logits.clear();
+          sparse_logits.clear();
+          bool used_sparse = false;
+          const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
+          auto run_batch = [&]() {
+            return want_sparse
+                       ? engine_.decode_slots_batch_sparse(
+                             active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr,
+                             fallback.can_resume())
+                       : engine_.decode_slots_batch(
+                             active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr,
+                             fallback.can_resume());
+          };
+          bool ok = run_batch();
+          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+            ok = run_batch();
+          }
+          if (!ok) {
+            const int status = is_oom_error(gerr) ? 507 : 503;
+            for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+          } else {
+            std::vector<int32_t> next_toks(B, 0);
+            auto sample_slot = [&](size_t b) {
+              const int32_t sid = active_sids[b];
+              auto& job = *slots_[static_cast<size_t>(sid)].job;
+              if (job.is_cancelled()) return;
+              int32_t next_tok = out_argmax[b];
+              if (job.constraint.active()) {
+                const std::span<float> row(
+                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
+              } else if (used_sparse && job.need_sample) {
+                const auto rw = sparse_logits.row(static_cast<int32_t>(b));
+                next_tok = sample_shortlist_span(
+                    std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
+                    std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
+                    job.req.sampling, job.rng);
+              } else if (job.need_sample) {
+                const std::span<const float> row(
+                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                next_tok = sample_logits_span(row, job.req.sampling, job.rng);
+              }
+              next_toks[b] = next_tok;
+            };
+            if (any_logits && B >= 4u) {
+              sampler_pool_.parallel_for(B, sample_slot);
+            } else {
+              for (size_t b = 0; b < B; ++b) sample_slot(b);
+            }
+            size_t advanced = 0;
+            for (size_t b = 0; b < B; ++b) {
+              const int32_t sid = active_sids[b];
+              if (cancel_slot_job_if_requested(sid)) continue;
+              ++advanced;
+              (void)accept_generated_token(sid, next_toks[b]);
+            }
+            // Charge both subpasses to the whole surviving wave. Its slowest cohort gets
+            // one token per tick; speculative bursts cannot inflate that floor.
+            step_b = static_cast<int32_t>(mixed_tree ? (tree_ran + B) : B);
+            step_toks_per_slot = 1.0;
+            step_is_speculative = mixed_tree;
+            if (mixed_tree && advanced != 0) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);
+          }
         }
       }
 
@@ -5112,6 +5805,7 @@ class MuseScheduler {
   const CliOptions& opts_;
   const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_{nullptr};
   std::vector<SlotEntry> slots_;
+  std::array<std::atomic<int32_t>, 64> page_days_{};  // SlotEntry::day, for a request to know which days to write
 
   mutable std::mutex snap_mu_;
   std::string health_json_;
@@ -5303,8 +5997,7 @@ class MuseScheduler {
         if (job.is_cancelled()) continue;
         std::vector<std::string> events;
         if (!it.is_finish) {
-          const std::vector<uint64_t> one_id = {static_cast<uint64_t>(it.token_id)};
-          const std::string piece = kps::keel::detokenize_ids(sched_.tok_, one_id);
+          const std::string piece = muse_answer_piece(sched_.tok_, static_cast<uint64_t>(it.token_id));
           const auto delta = job.parser.feed(piece);
           sched_.push_sse_delta(job, delta, events);
           if (!events.empty()) {
@@ -5315,7 +6008,8 @@ class MuseScheduler {
             }
           }
         } else {
-          sched_.build_finish_sse_events(job, job.parser.finish(), it.finish_reason, it.final_n_gen, events);
+          sched_.build_finish_sse_events(job, job.parser.finish(it.finish_reason == "length"), it.finish_reason,
+                                         it.final_n_gen, events);
           std::lock_guard<std::mutex> lk(job.mu);
           if (!job.failed && !job.finished) {
             for (auto& ev : events) job.sse_queue.push_back(std::move(ev));
@@ -5406,27 +6100,7 @@ int run_benchmark(
     }
   }
 
-  // 1b. Cross-slot GPU KV prefix fork benchmark (clearly labeled separately from cold prefill):
-  // Forks slot 0's cached prompt directly on GPU into slot 1 + prefills 64 brand-new suffix tokens.
-  if (opts.slots >= 2 && opts.ctx >= 4096) {
-    const int32_t base_pp = (32768 + 80 <= opts.ctx) ? 32768 : 2048;
-    std::vector<int32_t> shared_prompt(static_cast<size_t>(base_pp) + 64u);
-    for (int32_t i = 0; i < base_pp; ++i) shared_prompt[static_cast<size_t>(i)] = 1000 + (i % 4096);
-    for (int32_t i = 0; i < 64; ++i) shared_prompt[static_cast<size_t>(base_pp + i)] = 5000 + i;
-    int32_t fork_tok = 0, cached_toks = 0;
-    const auto tf0 = std::chrono::steady_clock::now();
-    if (!engine.prefill_with_reuse(1, shared_prompt, fork_tok, cached_toks, nullptr, err)) {
-      std::cerr << "prefill fork failed: " << err << "\n";
-      return 1;
-    }
-    const double fork_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
-    const double eff_tps = (fork_ms > 0.0) ? (1000.0 * static_cast<double>(shared_prompt.size()) / fork_ms) : 0.0;
-    const std::string base_lbl = (base_pp == 32768) ? "32k" : std::to_string(base_pp);
-    std::cout << "  pp" << base_lbl << "+64 fork: " << std::fixed << std::setprecision(2)
-              << eff_tps << " eff tok/s  (" << fork_ms << " ms total, clone="
-              << engine.last_prefix_clone_ms() << " ms, cached=" << cached_toks
-              << "/" << shared_prompt.size() << ", next_tok=" << fork_tok << ")\n";
-  }
+  if (opts.bench_prefill_only) return 0;
 
   // 2. Single-slot plain decode tg64 (B=1)
   int32_t knee_b = 0;
@@ -6056,6 +6730,33 @@ int run_benchmark(
 }
 
 bool test_muse_tree_wave() {
+  const char* argv[] = {"annul_muse_serve", "--self-test", "--mixed-tree", "--no-mixed-tree"};
+  for (int argc : {2, 3, 4}) {
+    CliOptions opts{};
+    std::string err;
+    if (!parse_cli(argc, const_cast<char**>(argv), opts, err) || opts.mixed_tree != (argc == 3)) return false;
+  }
+  {
+    const char* only_argv[] = {"annul_muse_serve", "--self-test", "--bench-prefill-only"};
+    CliOptions only_opts{};
+    std::string only_err;
+    if (!parse_cli(3, const_cast<char**>(only_argv), only_opts, only_err) || !only_opts.bench ||
+        !only_opts.bench_prefill_only || only_opts.serve) return false;
+    const char* normal_argv[] = {"annul_muse_serve", "--self-test", "--bench"};
+    CliOptions normal_opts{};
+    std::string normal_err;
+    if (!parse_cli(3, const_cast<char**>(normal_argv), normal_opts, normal_err) || !normal_opts.bench ||
+        normal_opts.bench_prefill_only || normal_opts.serve) return false;
+  }
+  const char* resume[] = {"annul_muse_serve", "--self-test", "--dflash-resume-sampled",
+                          "--assistant", "model", "--mixed-tree"};
+  for (int argc : {2, 3, 5, 6}) {
+    CliOptions opts{};
+    std::string err;
+    const bool valid = parse_cli(argc, const_cast<char**>(resume), opts, err);
+    if (valid != (argc == 2 || argc == 5) ||
+        (valid && (opts.dflash_resume_sampled != (argc == 5) || opts.dflash_live_tail))) return false;
+  }
   ParsedChatRequest seeded{};
   seeded.sampling.seeded = true;
   seeded.sampling.seed = 0;
@@ -6068,13 +6769,29 @@ bool test_muse_tree_wave() {
   if (unseeded_a.sampling_seed == unseeded_b.sampling_seed ||
       unseeded_a.rng() != std::mt19937_64{unseeded_a.sampling_seed}()) return false;
   if (tree_job_eligible(first, true)) return false;
-  first.req.stop_seqs = {"stop"};
+  first.req.stop_seqs = {"stop"};  // from here on, the caller that cannot draft
   if (tree_job_eligible(first, false)) return false;
-  first.req.stop_seqs.clear();
-  first.req.offered_tool_names = {"read_file"};
-  if (tree_job_eligible(first, false)) return false;
+  {
+    ParsedChatRequest sampled = seeded;
+    sampled.sampling.temperature = 1.0;
+    MuseJob peer("sampled", 4, {}, sampled, {});
+    seeded.sampling.temperature = 0.0;
+    MuseJob greedy("greedy", 5, {}, seeded, {});
+    DFlashFallback keep;
+    if (keep.can_resume()) return false;
+    keep.observe(peer, false);
+    if (keep.can_resume()) return false;
+    keep.observe(peer, true);
+    if (!keep.can_resume()) return false;
+    keep.observe(greedy, false);
+    if (keep.can_resume()) return false;
+    DFlashFallback reverse;
+    reverse.observe(greedy, true);
+    reverse.observe(peer, true);
+    if (reverse.can_resume()) return false;
+  }
 
-  // A tool caller may be anywhere in a non-contiguous, rotated wave.
+  // A caller that cannot draft may be anywhere in a non-contiguous, rotated wave.
   const std::array<int32_t, 8> ids{19, 0, 12, 4, 6, 8, 7, 2};
   std::array<const SamplingConfig*, 8> choices{};
   for (size_t n = 2; n <= ids.size(); ++n) {
@@ -6088,6 +6805,8 @@ bool test_muse_tree_wave() {
       const auto wave = plan_muse_tree_wave(slots, params, true);
       const auto control = plan_muse_tree_wave(slots, params, false);
       if (control.n_tree != (bits ? 0u : n)) return false;
+      const auto ordinary = plan_muse_tree_wave(slots, params, CliOptions{}.mixed_tree);
+      if (ordinary.n_tree != control.n_tree || ordinary.n_plain != control.n_plain) return false;
       if (bits == (1u << n) - 1u) {
         if (wave.n_tree || wave.n_plain) return false;
         continue;  // no fast cohort: existing fallback owns the whole wave
@@ -6097,6 +6816,20 @@ bool test_muse_tree_wave() {
         if ((choices[i] ? wave.tree[ti++] : wave.plain[pi++]) != ids[i]) return false;
       }
       if (ti != wave.n_tree || pi != wave.n_plain) return false;
+      for (int status : {0, 507, 503}) {
+        std::vector<int32_t> pending(slots.begin(), slots.end());
+        std::vector<int32_t> failed;
+        wave.leave_exact_peers(pending, status, [&](int32_t sid, int code) {
+          if (code != status) failed.push_back(-1);
+          failed.push_back(sid);
+        });
+        const auto want_pending = status == 503 ? 0u : wave.n_plain;
+        const auto want_failed = status == 0 ? 0u : (status == 507 ? wave.n_tree : n);
+        if (pending.size() != want_pending || failed.size() != want_failed) return false;
+        if (!std::equal(pending.begin(), pending.end(), wave.plain.begin())) return false;
+        if (status == 503 && !std::equal(failed.begin(), failed.end(), slots.begin())) return false;
+        if (status == 507 && !std::equal(failed.begin(), failed.end(), wave.tree.begin())) return false;
+      }
     }
   }
   auto other = second.req.sampling;
@@ -6112,7 +6845,35 @@ bool test_muse_tree_wave() {
   return !tree_sampling_compatible(other, second.req.sampling);
 }
 
+bool test_dflash_live_tail() {
+  using kps::keel::muse_dflash_discard_rows;
+  if (muse_dflash_discard_rows(32768, 2048, 4096, true) != 28672 ||
+      muse_dflash_discard_rows(32768, 512, 2560, true) != 30208 ||
+      muse_dflash_discard_rows(32768, 512, 2560, false) != 0 ||
+      muse_dflash_discard_rows(32768, 0, 4096, true) != 0 ||
+      muse_dflash_discard_rows(32768, 512, 0, true) != 0) return false;
+  for (int ring : {17, 2560, 4096}) {
+    for (int batch : {1, 16, 512, 2048}) {
+      for (int n : {1, ring - 1, ring, ring + batch - 1, ring + batch, 32771}) {
+        const int skip = muse_dflash_discard_rows(n, batch, ring, true);
+        if (skip < 0 || skip % batch || (skip && n - skip < ring)) return false;
+        std::vector<int> reference(ring, -1), retained(ring, -1);
+        constexpr int start = 7919;
+        for (int i = 0; i < n; ++i) {
+          reference[(start + i) % ring] = start + i;
+          if (i >= skip) retained[(start + i) % ring] = start + i;
+        }
+        if (reference != retained) return false;
+      }
+    }
+  }
+  return true;
+}
 int run_self_test() {
+  if (!test_dflash_live_tail()) {
+    std::cerr << "[annul_muse] self-test failed: DFlash prefill ring coverage\n";
+    return 1;
+  }
   if (!test_muse_tree_wave()) {
     std::cerr << "[annul_muse] self-test failed: request RNG or mixed tree cohort\n";
     return 1;
@@ -7364,19 +8125,6 @@ int main(int argc, char** argv) {
   kps::keel::MuseInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
-  if (!opts.max_batch_set) {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    // Large UMA hosts (Strix Halo 128 GB): default max_batch=2048 cuts 32k weight DRAM reads 4x.
-    std::ifstream mifs("/proc/meminfo");
-    std::string mk, mu; uint64_t mkb = 0;
-    while (mifs >> mk >> mkb >> mu) {
-      if (mk == "MemAvailable:" && mu == "kB") {
-        if (mkb >= 40ull * 1024ull * 1024ull) opts.max_batch = 2048;
-        break;
-      }
-    }
-#endif
-  }
   init_opts.max_batch = opts.max_batch;
   const int32_t want_linear_rows = std::max(
       opts.ink_prompt_reuse ? opts.ink_prompt_max_verify : 0,
@@ -7407,7 +8155,9 @@ int main(int argc, char** argv) {
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
+  init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
   init_opts.loop_passes = opts.loop_passes;
@@ -7443,6 +8193,10 @@ int main(int argc, char** argv) {
   if (!opts.assistant_dir.empty()) {
     if (!engine.load_dflash2_dir(opts.assistant_dir, err)) {
       std::cerr << "[annul_muse] load_dflash2_dir failed: " << err << "\n";
+      return 1;
+    }
+    if (opts.dflash_resume_sampled && !engine.has_dflash2_gpu_tree()) {
+      std::cerr << "[annul_muse] --dflash-resume-sampled needs DFlash-2 GPU tree kernels\n";
       return 1;
     }
     std::cerr << "[annul_muse] DFlash-2 assistant loaded (layers=" << engine.dflash2_config().n_layers
@@ -7516,8 +8270,7 @@ int main(int argc, char** argv) {
       std::cerr << "[annul_muse] tokenizer not ready\n";
       return 1;
     }
-    bool ok_e = false;
-    const int32_t strength = effort_to_strength(opts.reasoning_effort, ok_e);
+    const int32_t strength = effort_to_strength(opts.reasoning_effort).value_or(8);
     const std::string formatted =
         "<|begin_of_text|><|start|>system<|message|>Reasoning strength: " + std::to_string(strength) +
         ".<|eot|><|start|>user<|message|>" + opts.prompt + "<|eot|><|start|>assistant";
@@ -7540,8 +8293,63 @@ int main(int argc, char** argv) {
     int32_t ss_steps = 0, ss_drafted = 0, ss_accepted = 0, ss_carry_hits = 0;
     double ss_draft_ms = 0.0, ss_verify_ms = 0.0;
     if (engine.has_dflash2()) {
+      SamplingConfig greedy_cfg{0.0, 1.0, 0.0, 0, 0u, false};
+      std::mt19937_64 dummy_rng(0u);
+      kps::serve::InkwellPromptIndex p_index;
+      if (opts.ink_prompt_reuse) p_index.reset(ptoks);
+      std::vector<int32_t> history = ptoks;
+      std::vector<float> verify_logits;
+      kps::keel::MuseGlimmerEngine::SparseLogitsBatch verify_sparse;
       while (static_cast<int32_t>(gen_ids.size()) < opts.max_tokens) {
         if (cur == engine.arch().eos_token_id || cur == engine.arch().eot_token_id) break;
+        if (opts.ink_prompt_reuse && history.back() != cur) history.push_back(cur);
+        if (opts.ink_prompt_reuse) {
+          const int32_t rem = std::min(
+              opts.ctx - engine.slot_pos(0) - 1,
+              opts.max_tokens - static_cast<int32_t>(gen_ids.size()) - 1);
+          int32_t proposed = 0, n_acc = 0;
+          double ink_ms = 0.0;
+          bool finished = false;
+          bool ink_hit_stop = false;
+          gen_ids.push_back(static_cast<uint64_t>(cur));
+          int32_t last_sampled = cur;
+          const auto st = run_inkwell_linear_verify_step(
+              engine, 0, p_index, ptoks, history, rem,
+              opts.ink_prompt_max_verify, opts.max_batch, nullptr,
+              greedy_cfg, dummy_rng, tok, /*allow_evict=*/false,
+              verify_logits, verify_sparse,
+              [&](int32_t tid) {
+                last_sampled = tid;
+                if (tid == engine.arch().eos_token_id || tid == engine.arch().eot_token_id) {
+                  ink_hit_stop = true;
+                  return true;
+                }
+                history.push_back(tid);
+                if (static_cast<int32_t>(gen_ids.size()) >= opts.max_tokens) return true;
+                gen_ids.push_back(static_cast<uint64_t>(tid));
+                return static_cast<int32_t>(gen_ids.size()) >= opts.max_tokens;
+              },
+              [&]() { return static_cast<int32_t>(gen_ids.size()); },
+              proposed, n_acc, ink_ms, finished, err);
+          if (st == InkwellStepStatus::Failed) {
+            std::cerr << "[annul_muse] prompt-reuse step failed: " << err << "\n";
+            return 1;
+          }
+          if (st == InkwellStepStatus::Ok) {
+            ++df_steps;
+            df_drafted += proposed;
+            df_accepted += n_acc;
+            df_verify_ms += ink_ms;
+            if (ink_hit_stop || finished) break;
+            // Last pushed token becomes the next uncommitted anchor; remove duplicate before next iteration.
+            if (!gen_ids.empty() && static_cast<int32_t>(gen_ids.back()) == last_sampled) {
+              gen_ids.pop_back();
+            }
+            cur = last_sampled;
+            continue;
+          }
+          gen_ids.pop_back();
+        }
         gen_ids.push_back(static_cast<uint64_t>(cur));
         if (static_cast<int32_t>(gen_ids.size()) >= opts.max_tokens) break;
         kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
@@ -7559,6 +8367,7 @@ int main(int argc, char** argv) {
           const int32_t t = sr.committed_tokens[j];
           if (t == engine.arch().eos_token_id || t == engine.arch().eot_token_id) { hit_stop = true; break; }
           gen_ids.push_back(static_cast<uint64_t>(t));
+          if (opts.ink_prompt_reuse) history.push_back(t);
           if (static_cast<int32_t>(gen_ids.size()) >= opts.max_tokens) { hit_stop = true; break; }
         }
         if (hit_stop) break;
@@ -7778,7 +8587,7 @@ int main(int argc, char** argv) {
       }
     }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-    const std::string raw = kps::keel::detokenize_ids(tok, gen_ids);
+    const std::string raw = muse_answer_text(tok, gen_ids);
     const auto parsed = parse_muse_channels(raw);
     std::cerr << "[annul_muse] prefill=" << ptoks.size() << " tok (" << pp_ms << " ms, "
               << (1000.0 * ptoks.size() / std::max(1e-3, pp_ms)) << " tok/s) | decode="
@@ -7844,10 +8653,10 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      auto u64_toks = kps::keel::tokenize(tok, req.prompt_str, /*add_special=*/false, /*parse_special=*/true);
-      std::vector<int32_t> ptoks;
-      ptoks.reserve(u64_toks.size());
-      for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));
+      const int32_t today = muse_day_number(std::time(nullptr));
+      auto days = muse_day_pages(tok, req, today, sched.earlier_days(today));
+      std::vector<int32_t> ptoks = days.front().toks;
+      const int32_t first_message_end = days.front().opening_end;
       if (static_cast<int32_t>(ptoks.size()) >= opts.ctx) {
         res.http_status = 400;
         res.is_error = true;
@@ -7867,12 +8676,13 @@ int main(int argc, char** argv) {
       const uint64_t req_seq = g_completion_seq.fetch_add(1, std::memory_order_relaxed);
       const std::string comp_id =
           "chatcmpl-muse-" + process_boot_nonce() + "-" + std::to_string(req_seq);
-      const size_t prompt_tok_count = ptoks.size();
       const bool want_stream = req.stream;
       auto job = std::make_shared<MuseJob>(
           comp_id, req_seq, std::move(ptoks), std::move(req), std::move(tool_constraint),
           opts.ink_prompt_reuse, opts.solospec_entropy_gate);
+      job->read_on(std::move(days));
       job->transport_cancelled = std::move(http_req.transport_cancelled);
+      job->first_message_end = first_message_end;
       sched.enqueue(job);
 
       if (want_stream) {
@@ -7895,22 +8705,22 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      const std::string raw = kps::keel::detokenize_ids(tok, job->gen_ids);
+      const std::string raw = muse_answer_text(tok, job->gen_ids);
       const std::string_view initial_recipient =
           (job->req.tool_choice == ToolChoiceMode::Named)
               ? std::string_view(job->req.forced_tool_name)
               : std::string_view{};
-      auto parsed = parse_muse_channels(raw, initial_recipient);
+      auto parsed = parse_muse_channels(raw, initial_recipient, job->req.tool_schemas, job->finish_reason == "length");
       std::string finish_reason = job->finish_reason;
       if (!job->req.stop_seqs.empty()) {
         if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
       }
-      if (!parsed.tool_calls.empty()) finish_reason = "tool_calls";
+      finish_reason = finish_of(!parsed.tool_calls.empty(), finish_reason);
 
       res.http_status = 200;
       res.body = format_muse_chat_completion_json(
           comp_id, req_seq, opts.alias, parsed, finish_reason,
-          prompt_tok_count, job->gen_ids.size(), job->cached_toks);
+          job->ptoks.size(), job->gen_ids.size(), job->cached_toks);
       return res;
     });
 
