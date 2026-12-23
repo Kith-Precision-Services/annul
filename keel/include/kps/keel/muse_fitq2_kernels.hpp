@@ -682,7 +682,11 @@ __device__ __forceinline__ int32_t muse_fitq2_eval_ksup_lds(
   constexpr uint32_t kTW = (CODE_ID == 0) ? 16u : (CODE_ID == 1) ? 20u : (CODE_ID == 2) ? 24u : 28u;
   int32_t isum_a = 0;
   int32_t isum_b = 0;
+#if defined(__CUDACC__)
+#pragma unroll 1
+#else
 #pragma unroll 4
+#endif
   for (int32_t S = 0; S < 8; ++S) {
     const uint2 xq = *reinterpret_cast<const uint2*>(sx + (static_cast<uint32_t>(S) << 2) + (lhi << 1));
     const uint32_t* tw = sw + static_cast<uint32_t>(S) * kTW;
@@ -1024,7 +1028,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_muse_fitq2_t3_gemv_m1_pai
       N0, N1, K_pad, dst_col_off0, dst_col_off1, code_id0, code_id1);
 }
 
+#if defined(__CUDACC__)
+extern "C" __global__ void __launch_bounds__(256, 2) k_muse_fitq2_gemv_m1_pair(
+#else
 extern "C" __global__ void __launch_bounds__(256, 4) k_muse_fitq2_gemv_m1_pair(
+#endif
     const uint32_t* __restrict__ tiles0, const float* __restrict__ s_eff0,
     const uint32_t* __restrict__ tiles1, const float* __restrict__ s_eff1,
     const int8_t* __restrict__ x_q8, const float2* __restrict__ x_ds,
