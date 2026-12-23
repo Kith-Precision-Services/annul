@@ -1174,19 +1174,25 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
 
   if (req.target == "/v1/chat/completions" || req.target == "/completion" ||
       req.target == "/v1/decide" || req.target == "/v1/advise" ||
-      req.target == "/v1/systemone" || req.target == "/v1/decisions") {
+      req.target == "/v1/systemone" || req.target == "/v1/decisions" ||
+      req.target == "/v1/embeddings" || req.target == "/v1/rerank" ||
+      req.target == "/rerank") {
     const bool is_completion = (req.target == "/completion");
     const bool is_decide = (req.target == "/v1/decide");
     const bool is_advise = (req.target == "/v1/advise");
     const bool is_systemone = (req.target == "/v1/systemone");
     const bool is_decisions = (req.target == "/v1/decisions");
+    const bool is_embeddings = (req.target == "/v1/embeddings");
+    const bool is_rerank = (req.target == "/v1/rerank" || req.target == "/rerank");
     const auto& handler = is_completion ? completion_request_
                         : is_decide     ? decide_request_
                         : is_advise     ? advise_request_
                         : is_systemone  ? systemone_request_
-                        : is_decisions ? decisions_request_
+                        : is_decisions  ? decisions_request_
+                        : is_embeddings ? embeddings_request_
+                        : is_rerank     ? rerank_request_
                                         : chat_request_;
-    const bool has_compat_chat = (!is_completion && !is_decide && !is_advise && !is_systemone && !is_decisions && static_cast<bool>(chat_));
+    const bool has_compat_chat = (!is_completion && !is_decide && !is_advise && !is_systemone && !is_decisions && !is_embeddings && !is_rerank && static_cast<bool>(chat_));
     if (req.method != "POST") {
       reply(405, req.method + " is not allowed on " + req.target + "; POST is the only method "
                               "this edge implements for it");
@@ -1345,7 +1351,7 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
   }
 
   reply(404, "unknown route \"" + req.target +
-                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/decide, POST /v1/advise, POST /tokenize, POST /apply-template, GET /health, and GET "
+                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/decide, POST /v1/advise, POST /v1/embeddings, POST /v1/rerank, POST /rerank, POST /tokenize, POST /apply-template, GET /health, and GET "
                  "/v1/annul/interweave, GET /slots, GET /props and GET /v1/models");
 }
 
