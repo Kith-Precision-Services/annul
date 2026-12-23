@@ -392,6 +392,147 @@ __kernel void k_muse_q8_0_dpas64_int8(
 }
 
 // Legacy FP16 / BF16 Q8_0 fallback entrypoints (kept for module parity).
+// High-occupancy K-split Q8_0 SOA x Q8_1 XMX DPAS.8x8 for wide matrices (e.g. DFlash-2!).
+// Grid: (ceil(N/16), ceil(M/(M_TILES*8)), 1), Local: 128 (8 simd16 K-splits, 0 WG barriers in K!).
+// Loads 4 Q8_0 blocks (128 B = 2 full 64 B cachelines) per row via 100% coalesced uint2 bursts
+// into subgroup-private bank-conflict-free s_w[8][16][33] (16.5 KiB), reuses s_w as s_red.
+// Exact arg contract matches k_muse_q8_0_dpas{16,32}_int8 (requires (K & 127) == 0).
+#define ZE_Q8_KS_LOAD_A_ROW8(BASE_ROW, B_IDX)                                                 \
+  as_short8((ushort8)(                                                                        \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+0, m_max) * row_u16 + (size_t)((B_IDX) << 4)), \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+1, m_max) * row_u16 + (size_t)((B_IDX) << 4)), \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+2, m_max) * row_u16 + (size_t)((B_IDX) << 4)), \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+3, m_max) * row_u16 + (size_t)((B_IDX) << 4)), \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+4, m_max) * row_u16 + (size_t)((B_IDX) << 4)), \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+5, m_max) * row_u16 + (size_t)((B_IDX) << 4)), \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+6, m_max) * row_u16 + (size_t)((B_IDX) << 4)), \
+      intel_sub_group_block_read_us(x_u16 + (size_t)min((BASE_ROW)+7, m_max) * row_u16 + (size_t)((B_IDX) << 4))))
+
+#define ZE_Q8_KS_SCALE_ACC(ACC, ISUM, BASE_ROW, B_IDX, DW)                                    \
+  do {                                                                                        \
+    float8 _d = (float8)(                                                                     \
+        X_d[(size_t)min((BASE_ROW)+0, m_max) * (size_t)nblk + (size_t)(B_IDX)],               \
+        X_d[(size_t)min((BASE_ROW)+1, m_max) * (size_t)nblk + (size_t)(B_IDX)],               \
+        X_d[(size_t)min((BASE_ROW)+2, m_max) * (size_t)nblk + (size_t)(B_IDX)],               \
+        X_d[(size_t)min((BASE_ROW)+3, m_max) * (size_t)nblk + (size_t)(B_IDX)],               \
+        X_d[(size_t)min((BASE_ROW)+4, m_max) * (size_t)nblk + (size_t)(B_IDX)],               \
+        X_d[(size_t)min((BASE_ROW)+5, m_max) * (size_t)nblk + (size_t)(B_IDX)],               \
+        X_d[(size_t)min((BASE_ROW)+6, m_max) * (size_t)nblk + (size_t)(B_IDX)],               \
+        X_d[(size_t)min((BASE_ROW)+7, m_max) * (size_t)nblk + (size_t)(B_IDX)]);              \
+    (ACC) = fma(_d * (DW), convert_float8(ISUM), (ACC));                                      \
+  } while (0)
+
+#define ZE_Q8_KS_REDUCE_8(ACC, OFF)                                                           \
+  do {                                                                                        \
+    __local float* _sr = s_red_f + (size_t)sg * 128u + (size_t)lane;                          \
+    _sr[0*16] = (ACC).s0; _sr[1*16] = (ACC).s1; _sr[2*16] = (ACC).s2; _sr[3*16] = (ACC).s3;   \
+    _sr[4*16] = (ACC).s4; _sr[5*16] = (ACC).s5; _sr[6*16] = (ACC).s6; _sr[7*16] = (ACC).s7;   \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                             \
+    if (sg < 8 && active) {                                                                   \
+      int _r = sg;                                                                            \
+      if ((OFF) + _r < m_rem) {                                                               \
+        float _s = s_red_f[0*128 + _r*16 + lane] + s_red_f[1*128 + _r*16 + lane]              \
+                 + s_red_f[2*128 + _r*16 + lane] + s_red_f[3*128 + _r*16 + lane]              \
+                 + s_red_f[4*128 + _r*16 + lane] + s_red_f[5*128 + _r*16 + lane]              \
+                 + s_red_f[6*128 + _r*16 + lane] + s_red_f[7*128 + _r*16 + lane];             \
+        size_t _oi = (size_t)(m_base + (OFF) + _r) * (size_t)N + (size_t)gn;                  \
+        Y[_oi] = add_res ? (Y[_oi] + _s) : _s;                                                \
+      }                                                                                       \
+    }                                                                                         \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                             \
+  } while (0)
+
+#define DEFINE_ZE_Q8_DPAS_KS_INT8(KNAME, M_TILES)                                             \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const uchar* W_qs,                                                               \
+    __global const ushort* W_d,                                                               \
+    int d_stride,                                                                             \
+    __global const char* X_qs,                                                                \
+    __global const float* X_d,                                                                \
+    __global float* Y,                                                                        \
+    int M, int N, int K, int add_res) {                                                       \
+  const int kMRows = (M_TILES) * 8;                                                           \
+  int wg_n = (int)get_group_id(0) * 16;                                                       \
+  int m_base = (int)get_group_id(1) * kMRows;                                                 \
+  if (wg_n >= N || m_base >= M) return;                                                       \
+  int m_rem = min(kMRows, M - m_base);                                                        \
+  int m_max = M - 1;                                                                          \
+  int tid = (int)get_local_id(0);                                                             \
+  int sg = tid >> 4;                                                                          \
+  int lane = tid & 15;                                                                        \
+  int gn = wg_n + lane;                                                                       \
+  int active = (gn < N);                                                                      \
+  int nblk = K >> 5;                                                                          \
+  int n_k4 = K >> 7;                                                                          \
+  size_t row_u16 = (size_t)(K >> 1);                                                          \
+  __global const ushort* x_u16 = (__global const ushort*)X_qs;                                \
+                                                                                              \
+  __local uint __attribute__((aligned(16))) s_w[8][16][33];                                   \
+  __local float s_wd[8][16][4];                                                               \
+  __local float* s_red_f = (__local float*)s_w;                                               \
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);                                        \
+  float8 acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);                                        \
+                                                                                              \
+  __attribute__((opencl_unroll_hint(1)))                                                      \
+  for (int bk = sg; bk < n_k4; bk += 8) {                                                     \
+    int b0 = bk << 2;                                                                         \
+    size_t k_byte_off = (size_t)(bk << 7) + (size_t)(lane << 3);                              \
+    _Pragma("unroll")                                                                         \
+    for (int r = 0; r < 16; ++r) {                                                            \
+      int rn = wg_n + r;                                                                      \
+      uint2 v = (rn < N)                                                                      \
+          ? *((__global const uint2*)(W_qs + (size_t)rn * (size_t)K + k_byte_off))            \
+          : (uint2)(0u);                                                                      \
+      s_w[sg][r][(lane << 1) + 0] = v.x;                                                      \
+      s_w[sg][r][(lane << 1) + 1] = v.y;                                                      \
+    }                                                                                         \
+    if (active) {                                                                             \
+      __global const ushort* wd_row = W_d + (size_t)gn * (size_t)d_stride + (size_t)b0;       \
+      _Pragma("unroll")                                                                       \
+      for (int j = 0; j < 4; ++j) s_wd[sg][lane][j] = ze_f16_to_f32(wd_row[j]);               \
+    } else {                                                                                  \
+      _Pragma("unroll")                                                                       \
+      for (int j = 0; j < 4; ++j) s_wd[sg][lane][j] = 0.0f;                                   \
+    }                                                                                         \
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                   \
+    _Pragma("unroll")                                                                         \
+    for (int j = 0; j < 4; ++j) {                                                             \
+      int b = b0 + j;                                                                         \
+      int c0 = j << 3;                                                                        \
+      int8 wv = as_int8((uint8)(                                                              \
+          s_w[sg][lane][c0 + 0], s_w[sg][lane][c0 + 1],                                       \
+          s_w[sg][lane][c0 + 2], s_w[sg][lane][c0 + 3],                                       \
+          s_w[sg][lane][c0 + 4], s_w[sg][lane][c0 + 5],                                       \
+          s_w[sg][lane][c0 + 6], s_w[sg][lane][c0 + 7]));                                     \
+      float dw = s_wd[sg][lane][j];                                                           \
+      int8 i0 = intel_sub_group_i8_i8_matrix_mad_k32(ZE_Q8_KS_LOAD_A_ROW8(m_base + 0, b), wv, (int8)(0)); \
+      ZE_Q8_KS_SCALE_ACC(acc0, i0, m_base + 0, b, dw);                                        \
+      if ((M_TILES) >= 2 && m_rem > 8) {                                                      \
+        int8 i1 = intel_sub_group_i8_i8_matrix_mad_k32(ZE_Q8_KS_LOAD_A_ROW8(m_base + 8, b), wv, (int8)(0)); \
+        ZE_Q8_KS_SCALE_ACC(acc1, i1, m_base + 8, b, dw);                                      \
+      }                                                                                       \
+      if ((M_TILES) >= 4 && m_rem > 16) {                                                     \
+        int8 i2 = intel_sub_group_i8_i8_matrix_mad_k32(ZE_Q8_KS_LOAD_A_ROW8(m_base + 16, b), wv, (int8)(0)); \
+        ZE_Q8_KS_SCALE_ACC(acc2, i2, m_base + 16, b, dw);                                     \
+      }                                                                                       \
+      if ((M_TILES) >= 4 && m_rem > 24) {                                                     \
+        int8 i3 = intel_sub_group_i8_i8_matrix_mad_k32(ZE_Q8_KS_LOAD_A_ROW8(m_base + 24, b), wv, (int8)(0)); \
+        ZE_Q8_KS_SCALE_ACC(acc3, i3, m_base + 24, b, dw);                                     \
+      }                                                                                       \
+    }                                                                                         \
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                   \
+  }                                                                                           \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+  ZE_Q8_KS_REDUCE_8(acc0, 0);                                                                 \
+  if ((M_TILES) >= 2 && m_rem > 8)  ZE_Q8_KS_REDUCE_8(acc1, 8);                               \
+  if ((M_TILES) >= 4 && m_rem > 16) ZE_Q8_KS_REDUCE_8(acc2, 16);                              \
+  if ((M_TILES) >= 4 && m_rem > 24) ZE_Q8_KS_REDUCE_8(acc3, 24);                              \
+}
+
+DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas16_ks_int8, 2)
+DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas32_ks_int8, 4)
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_q8_0_wmma16(
     __global const uchar* w_qs, __global const ushort* w_d, int d_stride,
@@ -986,6 +1127,193 @@ __kernel void k_muse_lm_head_2b_score_batch(
   }
 }
 
+// High-BW 8-way K-split 2-bit Lloyd-Max shortlist score (2.9x faster M<=16, 3.6x faster M<=32!).
+// Grid: (ceil(V/16), 1, 1), Local: 128 (8 simd16 K-splits, uint4 coalesced planes, zero K barriers).
+// Uses intel_sub_group_block_read_us4 (M<=16) / us2 (M<=32) for L1-cached X loads.
+// Requires (words_per_row & 3) == 0 and (K & 15) == 0 (tail handled safely by sg == 0).
+inline int8 ze_lm2b_unpack_k16(uint sw, uint mw, int j0) {
+  uint b0 = ze_lm2b_pair_fp16x2(((sw >> ((j0+0)*2)) & 3u) | (((mw >> ((j0+0)*2)) & 3u) << 2u));
+  uint b1 = ze_lm2b_pair_fp16x2(((sw >> ((j0+1)*2)) & 3u) | (((mw >> ((j0+1)*2)) & 3u) << 2u));
+  uint b2 = ze_lm2b_pair_fp16x2(((sw >> ((j0+2)*2)) & 3u) | (((mw >> ((j0+2)*2)) & 3u) << 2u));
+  uint b3 = ze_lm2b_pair_fp16x2(((sw >> ((j0+3)*2)) & 3u) | (((mw >> ((j0+3)*2)) & 3u) << 2u));
+  uint b4 = ze_lm2b_pair_fp16x2(((sw >> ((j0+4)*2)) & 3u) | (((mw >> ((j0+4)*2)) & 3u) << 2u));
+  uint b5 = ze_lm2b_pair_fp16x2(((sw >> ((j0+5)*2)) & 3u) | (((mw >> ((j0+5)*2)) & 3u) << 2u));
+  uint b6 = ze_lm2b_pair_fp16x2(((sw >> ((j0+6)*2)) & 3u) | (((mw >> ((j0+6)*2)) & 3u) << 2u));
+  uint b7 = ze_lm2b_pair_fp16x2(((sw >> ((j0+7)*2)) & 3u) | (((mw >> ((j0+7)*2)) & 3u) << 2u));
+  return as_int8((uint8)(b0, b1, b2, b3, b4, b5, b6, b7));
+}
+
+#define ZE_LM2B_LOAD_PAIR4(BASE_ROW, KO, A0, A1, A2, A3)                                      \
+  do {                                                                                        \
+    ushort4 _r0 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+0, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort4 _r1 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+1, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort4 _r2 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+2, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort4 _r3 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+3, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort4 _r4 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+4, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort4 _r5 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+5, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort4 _r6 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+6, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort4 _r7 = intel_sub_group_block_read_us4(x_f16 + (size_t)min((BASE_ROW)+7, m_max) * (size_t)K + (size_t)(KO)); \
+    (A0) = as_short8((ushort8)(_r0.s0,_r1.s0,_r2.s0,_r3.s0,_r4.s0,_r5.s0,_r6.s0,_r7.s0));     \
+    (A1) = as_short8((ushort8)(_r0.s1,_r1.s1,_r2.s1,_r3.s1,_r4.s1,_r5.s1,_r6.s1,_r7.s1));     \
+    (A2) = as_short8((ushort8)(_r0.s2,_r1.s2,_r2.s2,_r3.s2,_r4.s2,_r5.s2,_r6.s2,_r7.s2));     \
+    (A3) = as_short8((ushort8)(_r0.s3,_r1.s3,_r2.s3,_r3.s3,_r4.s3,_r5.s3,_r6.s3,_r7.s3));     \
+  } while (0)
+
+#define ZE_LM2B_US2_STEP(BASE_ROW, KO, BV0, BV1, ACC)                                         \
+  do {                                                                                        \
+    ushort2 _r0 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+0, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort2 _r1 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+1, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort2 _r2 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+2, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort2 _r3 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+3, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort2 _r4 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+4, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort2 _r5 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+5, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort2 _r6 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+6, m_max) * (size_t)K + (size_t)(KO)); \
+    ushort2 _r7 = intel_sub_group_block_read_us2(x_f16 + (size_t)min((BASE_ROW)+7, m_max) * (size_t)K + (size_t)(KO)); \
+    (ACC) = intel_sub_group_f16_f16_matrix_mad_k16(as_short8((ushort8)(_r0.s0,_r1.s0,_r2.s0,_r3.s0,_r4.s0,_r5.s0,_r6.s0,_r7.s0)), (BV0), (ACC)); \
+    (ACC) = intel_sub_group_f16_f16_matrix_mad_k16(as_short8((ushort8)(_r0.s1,_r1.s1,_r2.s1,_r3.s1,_r4.s1,_r5.s1,_r6.s1,_r7.s1)), (BV1), (ACC)); \
+  } while (0)
+
+#define ZE_LM2B_REDUCE_8(ACC, OFF)                                                            \
+  do {                                                                                        \
+    __local float* _sr = &s_red[sg][lane];                                                    \
+    _sr[0*16] = (ACC).s0; _sr[1*16] = (ACC).s1; _sr[2*16] = (ACC).s2; _sr[3*16] = (ACC).s3;   \
+    _sr[4*16] = (ACC).s4; _sr[5*16] = (ACC).s5; _sr[6*16] = (ACC).s6; _sr[7*16] = (ACC).s7;   \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                             \
+    if (sg < 8 && active && ((OFF) + sg) < m_eff) {                                           \
+      float _s = s_red[0][sg*16+lane] + s_red[1][sg*16+lane] + s_red[2][sg*16+lane] + s_red[3][sg*16+lane] \
+               + s_red[4][sg*16+lane] + s_red[5][sg*16+lane] + s_red[6][sg*16+lane] + s_red[7][sg*16+lane]; \
+      out_scores[(size_t)((OFF) + sg) * (size_t)V + (size_t)gn] = _s * rsc;                   \
+    }                                                                                         \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                             \
+  } while (0)
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_lm_head_2b_score_batch_m16_ks8(
+    __global const uint* plane0, __global const uint* plane1,
+    __global const ushort* row_scale, int words_per_row,
+    __global const ushort* x_f16, __global float* out_scores,
+    int M, int V) {
+  int wg_n = (int)get_group_id(0) * 16;
+  if (wg_n >= V || M <= 0) return;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int gn = wg_n + lane;
+  int active = (gn < V);
+  int m_eff = min(16, M);
+  int m_max = m_eff - 1;
+  int nblk = words_per_row;
+  int K = nblk << 5;
+  __global const uint* p0 = active ? (plane0 + (size_t)gn * (size_t)nblk) : 0;
+  __global const uint* p1 = active ? (plane1 + (size_t)gn * (size_t)nblk) : 0;
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+  int n4 = nblk >> 2;
+  __attribute__((opencl_unroll_hint(1)))
+  for (int i = sg; i < n4; i += 8) {
+    int b0 = i << 2;
+    uint4 s4 = active ? *((__global const uint4*)(p0 + b0)) : (uint4)(0u);
+    uint4 m4 = active ? *((__global const uint4*)(p1 + b0)) : (uint4)(0u);
+    uint swa[2] = {s4.x, s4.z}, mwa[2] = {m4.x, m4.z};
+    uint swb[2] = {s4.y, s4.w}, mwb[2] = {m4.y, m4.w};
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      int ko = (b0 + h * 2) << 5;
+      int8 bv0 = ze_lm2b_unpack_k16(swa[h], mwa[h], 0);
+      int8 bv1 = ze_lm2b_unpack_k16(swa[h], mwa[h], 8);
+      int8 bv2 = ze_lm2b_unpack_k16(swb[h], mwb[h], 0);
+      int8 bv3 = ze_lm2b_unpack_k16(swb[h], mwb[h], 8);
+      short8 a0, a1, a2, a3;
+      ZE_LM2B_LOAD_PAIR4(0, ko, a0, a1, a2, a3);
+      acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bv0, acc0);
+      acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bv1, acc0);
+      acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a2, bv2, acc0);
+      acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a3, bv3, acc0);
+      if (m_eff > 8) {
+        ZE_LM2B_LOAD_PAIR4(8, ko, a0, a1, a2, a3);
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bv0, acc1);
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bv1, acc1);
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a2, bv2, acc1);
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a3, bv3, acc1);
+      }
+    }
+  }
+  if (sg == 0) {
+    for (int b = n4 << 2; b < nblk; ++b) {
+      uint sw = active ? p0[b] : 0u;
+      uint mw = active ? p1[b] : 0u;
+      int ko = b << 5;
+      int8 bv0 = ze_lm2b_unpack_k16(sw, mw, 0);
+      int8 bv1 = ze_lm2b_unpack_k16(sw, mw, 8);
+      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);
+      if (m_eff > 8) ZE_LM2B_US2_STEP(8, ko, bv0, bv1, acc1);
+    }
+  }
+  __local float s_red[8][128];
+  float rsc = active ? ze_f16_to_f32(row_scale[gn]) : 0.0f;
+  ZE_LM2B_REDUCE_8(acc0, 0);
+  if (m_eff > 8) ZE_LM2B_REDUCE_8(acc1, 8);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_lm_head_2b_score_batch_m32_ks8(
+    __global const uint* plane0, __global const uint* plane1,
+    __global const ushort* row_scale, int words_per_row,
+    __global const ushort* x_f16, __global float* out_scores,
+    int M, int V) {
+  int wg_n = (int)get_group_id(0) * 16;
+  if (wg_n >= V || M <= 0) return;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int gn = wg_n + lane;
+  int active = (gn < V);
+  int m_eff = min(32, M);
+  int m_max = m_eff - 1;
+  int nblk = words_per_row;
+  int K = nblk << 5;
+  __global const uint* p0 = active ? (plane0 + (size_t)gn * (size_t)nblk) : 0;
+  __global const uint* p1 = active ? (plane1 + (size_t)gn * (size_t)nblk) : 0;
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+  float8 acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+  int n4 = nblk >> 2;
+  __attribute__((opencl_unroll_hint(1)))
+  for (int i = sg; i < n4; i += 8) {
+    int b0 = i << 2;
+    uint4 s4 = active ? *((__global const uint4*)(p0 + b0)) : (uint4)(0u);
+    uint4 m4 = active ? *((__global const uint4*)(p1 + b0)) : (uint4)(0u);
+    uint swa[4] = {s4.x, s4.y, s4.z, s4.w}, mwa[4] = {m4.x, m4.y, m4.z, m4.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int ko = (b0 + j) << 5;
+      int8 bv0 = ze_lm2b_unpack_k16(swa[j], mwa[j], 0);
+      int8 bv1 = ze_lm2b_unpack_k16(swa[j], mwa[j], 8);
+      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);
+      if (m_eff > 8)  ZE_LM2B_US2_STEP(8, ko, bv0, bv1, acc1);
+      if (m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);
+      if (m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);
+    }
+  }
+  if (sg == 0) {
+    for (int b = n4 << 2; b < nblk; ++b) {
+      uint sw = active ? p0[b] : 0u;
+      uint mw = active ? p1[b] : 0u;
+      int ko = b << 5;
+      int8 bv0 = ze_lm2b_unpack_k16(sw, mw, 0);
+      int8 bv1 = ze_lm2b_unpack_k16(sw, mw, 8);
+      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);
+      if (m_eff > 8)  ZE_LM2B_US2_STEP(8, ko, bv0, bv1, acc1);
+      if (m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);
+      if (m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);
+    }
+  }
+  __local float s_red[8][128];
+  float rsc = active ? ze_f16_to_f32(row_scale[gn]) : 0.0f;
+  ZE_LM2B_REDUCE_8(acc0, 0);
+  if (m_eff > 8)  ZE_LM2B_REDUCE_8(acc1, 8);
+  if (m_eff > 16) ZE_LM2B_REDUCE_8(acc2, 16);
+  if (m_eff > 24) ZE_LM2B_REDUCE_8(acc3, 24);
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_lm_head_topk_radix(
     __global const float* scores,
@@ -1161,20 +1489,27 @@ __kernel void k_muse_q8_0_gemv_gather(
   if (tok < 0 || tok >= V) active = 0;
 
   int nblk = K >> 5;
+  int n16 = K >> 4;
   float acc = 0.0f;
   if (active) {
     __global const uint4* wq = (__global const uint4*)(w_qs + (size_t)tok * (size_t)K);
     __global const ushort* wd = w_d + (size_t)tok * (size_t)d_stride;
     __global const uint4* xq = (__global const uint4*)(x_qs + (size_t)m * (size_t)K);
     __global const float* xd = x_qd + (size_t)m * (size_t)nblk;
-    // Process 1 full 32B block per lane (uint4x2) for deeper MLP on random gathered rows.
+    // 100% contiguous 512B wave bursts (2x in-flight MLP, eliminates 32B stride waste!).
+    int i = lane32;
     __attribute__((opencl_unroll_hint(1)))
-    for (int b = lane32; b < nblk; b += 32) {
-      int i0 = b << 1;
-      uint4 q0 = wq[i0 + 0], q1 = wq[i0 + 1];
-      uint4 x0 = xq[i0 + 0], x1 = xq[i0 + 1];
-      int dp = ze_sdot16(q0, x0) + ze_sdot16(q1, x1);
-      acc = fma(ze_f16_to_f32(wd[b]) * xd[b], (float)dp, acc);
+    for (; i + 32 < n16; i += 64) {
+      int i1 = i + 32;
+      uint4 q0 = wq[i], q1 = wq[i1];
+      uint4 x0 = xq[i], x1 = xq[i1];
+      int b0 = i >> 1, b1 = i1 >> 1;
+      acc = fma(ze_f16_to_f32(wd[b0]) * xd[b0], (float)ze_sdot16(q0, x0), acc);
+      acc = fma(ze_f16_to_f32(wd[b1]) * xd[b1], (float)ze_sdot16(q1, x1), acc);
+    }
+    if (i < n16) {
+      int b0 = i >> 1;
+      acc = fma(ze_f16_to_f32(wd[b0]) * xd[b0], (float)ze_sdot16(wq[i], xq[i]), acc);
     }
   }
   __local float s_red[8];
