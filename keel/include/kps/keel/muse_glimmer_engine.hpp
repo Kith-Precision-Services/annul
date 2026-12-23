@@ -9685,7 +9685,7 @@ class MuseGlimmerEngine {
       const uint16_t gemv_bx = 128u;
       const bool push_cid = true;
 #else
-      const uint32_t gx = exl3_balanced_persistent_gx(raw_gx, 160u);
+      const uint32_t gx = raw_gx;
       const uint16_t gemv_bx = 256u;
       const bool push_cid = !specialized;
 #endif
