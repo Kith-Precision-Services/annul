@@ -5120,6 +5120,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fitq2_t3_gemv_m1 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_gemv_m1 = nullptr;
     const GpuKernelInfo* fitq2_gemv_m1_pair = nullptr;
+    const GpuKernelInfo* fitq2_t3_gemv_m1_pair = nullptr;
     const GpuKernelInfo* fitq2_wmma16 = nullptr;
     const GpuKernelInfo* fitq2_t3_wmma16 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_wmma16 = nullptr;
@@ -5587,6 +5588,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_t3_gemv_m1", k_.fitq2_t3_gemv_m1);
     (void)try_find_sub("k_muse_fitq2_t3p5_gemv_m1", k_.fitq2_t3p5_gemv_m1);
     (void)try_find_sub("k_muse_fitq2_gemv_m1_pair", k_.fitq2_gemv_m1_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_gemv_m1_pair", k_.fitq2_t3_gemv_m1_pair);
     (void)try_find_sub("k_muse_fitq2_t3_wmma16", k_.fitq2_t3_wmma16);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma16", k_.fitq2_t3p5_wmma16);
     (void)try_find_sub("k_muse_fitq2_wmma16_pair", k_.fitq2_wmma16_pair);
@@ -10828,7 +10830,8 @@ class MuseGlimmerEngine {
       const uint16_t gemv_bx = 128u;
       const bool push_cid = !specialized;
 #else
-      const uint32_t gx = static_cast<uint32_t>((logical_N + 31) / 32);
+      const uint32_t raw_gx = static_cast<uint32_t>((logical_N + 31) / 32);
+      const uint32_t gx = exl3_balanced_persistent_gx(raw_gx, 256u);
       const uint16_t gemv_bx = 256u;
       const bool push_cid = !specialized;
 #endif
@@ -10964,7 +10967,7 @@ class MuseGlimmerEngine {
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     const uint32_t gx = raw_gx;
 #else
-    const uint32_t gx = (k_splits > 1) ? raw_gx : exl3_balanced_persistent_gx(raw_gx, 160u);
+    const uint32_t gx = (k_splits > 1) ? raw_gx : ((raw_gx <= 320u) ? raw_gx : exl3_balanced_persistent_gx(raw_gx, 256u));
 #endif
     const uint64_t dst_va = (k_splits > 1) ? split_tmp_va : y_va;
     if (!burst.emit(wk, gx, gy, static_cast<uint32_t>(k_splits), wmma_bx, 1, 1,
@@ -11172,12 +11175,17 @@ class MuseGlimmerEngine {
         return false;
       }
       if (M == 1 && k_.fitq2_gemv_m1_pair != nullptr) {
+        const bool both_t3 = (cid0 == 2 && cid1 == 2);
+        const GpuKernelInfo* gk_pair =
+            (both_t3 && k_.fitq2_t3_gemv_m1_pair != nullptr) ? k_.fitq2_t3_gemv_m1_pair
+                                                             : k_.fitq2_gemv_m1_pair;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
         const uint32_t gx = static_cast<uint32_t>((N0 + 15) / 16 + (N1 + 15) / 16);
 #else
-        const uint32_t gx = static_cast<uint32_t>((N0 + 31) / 32 + (N1 + 31) / 32);
+        const uint32_t raw_gx = static_cast<uint32_t>((N0 + 31) / 32 + (N1 + 31) / 32);
+        const uint32_t gx = exl3_balanced_persistent_gx(raw_gx, 256u);
 #endif
-        return burst.emit(k_.fitq2_gemv_m1_pair, gx, 1, 1, kFitq2PairGemvBx, 1, 1,
+        return burst.emit(gk_pair, gx, 1, 1, kFitq2PairGemvBx, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat0.sc_va, err) &&
                                    kp.push_ptr(mat1.va, err) && kp.push_ptr(mat1.sc_va, err) &&
