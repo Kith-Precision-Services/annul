@@ -10568,6 +10568,52 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemv(
   }
 }
 
+// BF16-weight M=1 GEMV with optional SiLU for TailFusion fc_down/fc_up (2x less VRAM & BW).
+// Grid: ((N + 3) / 4, 1, 1), Block: 128 (4 wave32s, 1 row/wave).
+extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemv_bf16(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int32_t N,
+    int32_t K,
+    int32_t apply_silu) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  if (n >= N || K <= 0) return;
+
+  const size_t row_off = static_cast<size_t>(n) * static_cast<size_t>(K);
+  float acc = 0.0f;
+  if ((K & 3) == 0) {
+    const int32_t k4 = K >> 2;
+    const uint2* w2 = reinterpret_cast<const uint2*>(w_bf16 + row_off);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int32_t i = lane; i < k4; i += 32) {
+      const uint2 wp = w2[i];
+      const float4 xv = x4[i];
+      const float w0 = __uint_as_float((wp.x & 0xFFFFu) << 16);
+      const float w1 = __uint_as_float(wp.x & 0xFFFF0000u);
+      const float w2f = __uint_as_float((wp.y & 0xFFFFu) << 16);
+      const float w3 = __uint_as_float(wp.y & 0xFFFF0000u);
+      acc = fmaf(w0, xv.x, acc);
+      acc = fmaf(w1, xv.y, acc);
+      acc = fmaf(w2f, xv.z, acc);
+      acc = fmaf(w3, xv.w, acc);
+    }
+  } else {
+    const uint16_t* wr = w_bf16 + row_off;
+    for (int32_t i = lane; i < K; i += 32) {
+      const float wf = __uint_as_float(static_cast<uint32_t>(wr[i]) << 16);
+      acc = fmaf(wf, x[i], acc);
+    }
+  }
+  acc = muse_wave_sum(acc);
+  if (lane == 0) {
+    y[n] = (apply_silu != 0) ? muse_silu(acc) : acc;
+  }
+}
+
 // Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject + optional depthwise slot_conv_w [3, D]:
 //   pre[j, c] = h[j, c] + pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
 //   out[j, c] = pre[j, c] + w0[c]*pre[j-1, c] + w1[c]*pre[j, c] + w2[c]*pre[j+1, c]

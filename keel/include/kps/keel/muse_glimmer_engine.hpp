@@ -4437,6 +4437,7 @@ class MuseGlimmerEngine {
     // Optional House Tail Hidden-Fusion SoloSpec kernels (resolved softly for old modules).
     const GpuKernelInfo* tf_norm = nullptr;
     const GpuKernelInfo* tf_gemv = nullptr;
+    const GpuKernelInfo* tf_gemv_bf16 = nullptr;
     const GpuKernelInfo* tf_norm_inject = nullptr;
     const GpuKernelInfo* tf_layer_mix = nullptr;
     const GpuKernelInfo* tf_bridge_rmsnorm = nullptr;
@@ -4551,6 +4552,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_topk_sparse_f32", k_.topk_sparse_f32);
     (void)try_find_sub("k_muse_tail_fusion_norm", k_.tf_norm);
     (void)try_find_sub("k_muse_tail_fusion_gemv", k_.tf_gemv);
+    (void)try_find_sub("k_muse_tail_fusion_gemv_bf16", k_.tf_gemv_bf16);
     (void)try_find_sub("k_muse_tail_fusion_norm_inject", k_.tf_norm_inject);
     (void)try_find_sub("k_muse_tail_fusion_layer_mix", k_.tf_layer_mix);
     (void)try_find_sub("k_muse_tail_fusion_bridge_rmsnorm", k_.tf_bridge_rmsnorm);
@@ -7362,10 +7364,15 @@ class MuseGlimmerEngine {
       uint64_t dev_n_force_va,
       bool sparse_only,
       std::string& err,
-      bool apply_softcap = true) {
+      bool apply_softcap = true,
+      int32_t k_override = 0) {
     const int32_t V = arch_.vocab_size;
     const int32_t D = arch_.dim;
     const int32_t wpr = sl_layout_.words_per_row;
+    const int32_t eff_k2 = (k_override > 0 && k_override < sl_k2_ && force_ids_va == 0ull) ? k_override : sl_k2_;
+    const int32_t eff_gather_k = (k_override > 0 && k_override < sl_id_stride_ && force_ids_va == 0ull)
+        ? eff_k2
+        : sl_id_stride_;
     const uint64_t p0_va = sl_weights_buf_.va + sl_layout_.plane0_off;
     const uint64_t p1_va = sl_weights_buf_.va + sl_layout_.plane1_off;
     const uint64_t rs_va = sl_weights_buf_.va + sl_layout_.row_scale_off;
@@ -7474,7 +7481,7 @@ class MuseGlimmerEngine {
                                  kp.push<int32_t>(0, err) && kp.push_ptr(oi_m, err) &&
                                  kp.push_ptr(oc_m, err) && kp.push_ptr(om_m, err) &&
                                  kp.push<int32_t>(mc, err) && kp.push<int32_t>(V, err) &&
-                                 kp.push<int32_t>(sl_k2_, err) && kp.push<int32_t>(sl_id_stride_, err) &&
+                                 kp.push<int32_t>(eff_k2, err) && kp.push<int32_t>(sl_id_stride_, err) &&
                                  kp.push<int32_t>(V, err);
                         }, err)) {
           return false;
@@ -7484,7 +7491,7 @@ class MuseGlimmerEngine {
 
     const uint64_t dst_dense_va = sparse_only ? 0ull : logits_buf_.va;
     const uint64_t dst_compact_va = sparse_only ? out_logits_va : 0ull;
-    return burst.emit(k_.q8_gemv_gather, static_cast<uint32_t>((sl_id_stride_ + 3) / 4),
+    return burst.emit(k_.q8_gemv_gather, static_cast<uint32_t>((eff_gather_k + 3) / 4),
                       static_cast<uint32_t>(n_logit_rows), 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dev_lm_head_.va, err) &&
@@ -7927,19 +7934,21 @@ class MuseGlimmerEngine {
     struct VecCopy {
       const std::vector<float>* src = nullptr;
       uint64_t* dst_va = nullptr;
+      bool as_bf16 = false;
     };
+    const bool use_bf16_fc = (k_.tf_gemv_bf16 != nullptr);
     size_t total_bytes = 0;
     std::vector<VecCopy> items = {
-        {&tf.tap_norm_w, &dev_tf_.tap_norm_w},
-        {&tf.fc_down, &dev_tf_.fc_down},
-        {&tf.fc_up, &dev_tf_.fc_up},
-        {&tf.out_norm_w, &dev_tf_.out_norm_w},
-        {&tf.pos_emb, &dev_tf_.pos_emb},
-        {&tf.slot_gate, &dev_tf_.slot_gate},
+        {&tf.tap_norm_w, &dev_tf_.tap_norm_w, false},
+        {&tf.fc_down, &dev_tf_.fc_down, use_bf16_fc},
+        {&tf.fc_up, &dev_tf_.fc_up, use_bf16_fc},
+        {&tf.out_norm_w, &dev_tf_.out_norm_w, false},
+        {&tf.pos_emb, &dev_tf_.pos_emb, false},
+        {&tf.slot_gate, &dev_tf_.slot_gate, false},
     };
     dev_tf_.slot_conv_w = 0ull;
     if (!tf.slot_conv_w.empty()) {
-      items.push_back({&tf.slot_conv_w, &dev_tf_.slot_conv_w});
+      items.push_back({&tf.slot_conv_w, &dev_tf_.slot_conv_w, false});
     }
     dev_tf_.layer_slot_conv_w = 0ull;
     dev_tf_.layer_ctx_gate = 0ull;
@@ -7948,8 +7957,8 @@ class MuseGlimmerEngine {
         err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_tail_fusion_layer_mix (rebuild module)";
         return false;
       }
-      items.push_back({&tf.layer_slot_conv_w, &dev_tf_.layer_slot_conv_w});
-      items.push_back({&tf.layer_ctx_gate, &dev_tf_.layer_ctx_gate});
+      items.push_back({&tf.layer_slot_conv_w, &dev_tf_.layer_slot_conv_w, false});
+      items.push_back({&tf.layer_ctx_gate, &dev_tf_.layer_ctx_gate, false});
     }
     dev_tf_.bridge_norm_w = 0ull;
     dev_tf_.bridge_down = 0ull;
@@ -7959,12 +7968,13 @@ class MuseGlimmerEngine {
         err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_tail_fusion_bridge_rmsnorm / k_muse_tail_fusion_gemm_m (rebuild module)";
         return false;
       }
-      items.push_back({&tf.bridge_norm_w, &dev_tf_.bridge_norm_w});
-      items.push_back({&tf.bridge_down, &dev_tf_.bridge_down});
-      items.push_back({&tf.bridge_up, &dev_tf_.bridge_up});
+      items.push_back({&tf.bridge_norm_w, &dev_tf_.bridge_norm_w, false});
+      items.push_back({&tf.bridge_down, &dev_tf_.bridge_down, false});
+      items.push_back({&tf.bridge_up, &dev_tf_.bridge_up, false});
     }
     for (const auto& it : items) {
-      total_bytes = align_up(total_bytes, 256u) + it.src->size() * sizeof(float);
+      const size_t elem_b = it.as_bf16 ? sizeof(uint16_t) : sizeof(float);
+      total_bytes = align_up(total_bytes, 256u) + it.src->size() * elem_b;
     }
     if (!gpu_alloc(align_up(total_bytes, 4096u), 2ull << 20, solospec_tf_slab_, err)) return false;
 
@@ -7972,10 +7982,18 @@ class MuseGlimmerEngine {
     size_t off = 0;
     for (const auto& it : items) {
       off = align_up(off, 256u);
-      const size_t bytes = it.src->size() * sizeof(float);
-      std::memcpy(staging.data() + off, it.src->data(), bytes);
-      *it.dst_va = solospec_tf_slab_.va + off;
-      off += bytes;
+      if (it.as_bf16) {
+        uint16_t* dst16 = reinterpret_cast<uint16_t*>(staging.data() + off);
+        const size_t n = it.src->size();
+        for (size_t i = 0; i < n; ++i) dst16[i] = f32_to_bf16_host((*it.src)[i]);
+        *it.dst_va = solospec_tf_slab_.va + off;
+        off += n * sizeof(uint16_t);
+      } else {
+        const size_t bytes = it.src->size() * sizeof(float);
+        std::memcpy(staging.data() + off, it.src->data(), bytes);
+        *it.dst_va = solospec_tf_slab_.va + off;
+        off += bytes;
+      }
     }
     if (!gpu_h2d(solospec_tf_slab_, 0, staging.data(), off, err)) return false;
 
@@ -9155,6 +9173,7 @@ class MuseGlimmerEngine {
               dev_tf_.has_layer_mix()
                   ? (fused_ctx_base_va + seg_idx * static_cast<size_t>(D) * sizeof(float))
                   : 0ull;
+          const GpuKernelInfo* k_tf_fc = (k_.tf_gemv_bf16 != nullptr) ? k_.tf_gemv_bf16 : k_.tf_gemv;
           return emit(k_.tf_norm, static_cast<uint32_t>(tf_k), 1, 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(raw_tap_va, err) &&
@@ -9164,7 +9183,7 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(D, err) &&
                                kp.push<float>(dev_tf_.eps, err);
                       }) &&
-                 emit(k_.tf_gemv, static_cast<uint32_t>((tf_r + 3) / 4), 1, 1, 128, 1, 1,
+                 emit(k_tf_fc, static_cast<uint32_t>((tf_r + 3) / 4), 1, 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dev_tf_.fc_down, err) &&
                                kp.push_ptr(normed_va, err) &&
@@ -9173,7 +9192,7 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(tf_in, err) &&
                                kp.push<int32_t>(1, err);
                       }) &&
-                 emit(k_.tf_gemv, static_cast<uint32_t>((D + 3) / 4), 1, 1, 128, 1, 1,
+                 emit(k_tf_fc, static_cast<uint32_t>((D + 3) / 4), 1, 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dev_tf_.fc_up, err) &&
                                kp.push_ptr(h_act_va, err) &&
@@ -11299,8 +11318,11 @@ class MuseGlimmerEngine {
         const uint64_t ln_qs = sc_va(sc_.act_q8_qs_off) + static_cast<size_t>(row_off) * D;
         const uint64_t ln_qd = sc_va(sc_.act_q8_d_off) + static_cast<size_t>(row_off) * (D / 32) * sizeof(float);
         if (want_shortlist) {
+          const int32_t draft_k_ov =
+              (mode == ForwardMode::SoloSpecDraft && sparse_only && sl_force_ids_va == 0ull) ? 192 : 0;
           if (!emit_lm_head_shortlist_aql(burst, ln_f16, ln_qs, ln_qd, n_logit_rows,
-                                          sl_force_ids_va, sl_dev_n_force_va, sparse_only, err)) {
+                                          sl_force_ids_va, sl_dev_n_force_va, sparse_only, err,
+                                          /*apply_softcap=*/true, draft_k_ov)) {
             return false;
           }
         } else {
