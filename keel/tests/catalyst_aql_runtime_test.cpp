@@ -1503,7 +1503,15 @@ void test_discrete_vram_private_flags_and_chained_agent_fences() {
   KfdTopologyNode apu{};
   apu.unique_id = 0ull;
   apu.vis_vram_bytes = 1ull << 30;
+  apu.local_mem_size = 16ull << 30;
   assert(!apu.is_discrete_vram());
+  // Non-ReBAR discrete GPU (e.g. OCuLink eGPU with 32 GiB private VRAM and 1 GiB BAR2):
+  KfdTopologyNode non_rebar{};
+  non_rebar.unique_id = 0x123456789abcdef1ull;
+  non_rebar.vis_vram_bytes = 1ull << 30;
+  non_rebar.local_mem_size = 32ull << 30;
+  assert(non_rebar.is_discrete_vram());
+  assert(!non_rebar.has_large_rebar());
 
   MockKfdState mock;
   auto ops = mock.make_ops();

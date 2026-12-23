@@ -83,10 +83,15 @@ struct KfdTopologyNode {
     return array_count * cu_per_simd_array;
   }
 
-  // Discrete AMD GPU with CPU-visible ReBAR VRAM (>= 4 GiB). APUs report unique_id == 0
-  // (or tiny carveout) and stay on coherent GTT UMA.
+  // Discrete AMD GPU with >= 4 GiB dedicated VRAM (either ReBAR CPU-visible or private
+  // non-ReBAR such as OCuLink / eGPU with 1 GiB BAR2). APUs report unique_id == 0 and
+  // stay on coherent GTT UMA.
   [[nodiscard]] constexpr bool is_discrete_vram() const noexcept {
-    return unique_id != 0 && vis_vram_bytes >= (4ull << 30);
+    return unique_id != 0 && (vis_vram_bytes >= (4ull << 30) || local_mem_size >= (4ull << 30));
+  }
+
+  [[nodiscard]] constexpr bool has_large_rebar() const noexcept {
+    return vis_vram_bytes >= (4ull << 30);
   }
 
   [[nodiscard]] inline std::string gcn_arch_name() const {
@@ -780,8 +785,9 @@ class KfdRuntime {
       // and KV pools never occupy CPU-visible PCIe BAR aperture on X99 / multi-GPU hosts.
       return kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable;
     }
-    if (kind == KfdMemKind::CoherentData && node_.is_discrete_vram()) {
-      // Discrete GPU CPU-visible ReBAR VRAM (reserved for small hot scratch only).
+    if (kind == KfdMemKind::CoherentData && node_.is_discrete_vram() && node_.has_large_rebar()) {
+      // Discrete GPU CPU-visible ReBAR VRAM (reserved for small hot scratch only;
+      // non-ReBAR discrete GPUs try public VRAM in alloc_buffer first and fall back to GTT).
       return kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable | kfd::kAllocMemFlagPublic;
     }
     uint32_t f = kfd::kAllocMemFlagGtt | kfd::kAllocMemFlagWritable |
@@ -825,10 +831,12 @@ class KfdRuntime {
       return false;
     }
     const bool is_aql = (kind == KfdMemKind::AqlQueueRing);
-    // On discrete GPUs with >= 8 GiB dedicated VRAM (e.g. R9700 32 GiB ReBAR), prefer
-    // VRAM for CoherentData allocations so model weights + KV sit in GDDR6 instead of
-    // hitting host GTT caps (~half of host RAM). Fall back cleanly to GTT if VRAM fails.
-    if (kind == KfdMemKind::CoherentData && node_.local_mem_size >= (8ull << 30)) {
+    // On discrete GPUs with >= 8 GiB dedicated VRAM and large ReBAR (CPU-visible BAR >= 4 GiB),
+    // prefer PUBLIC VRAM for CoherentData allocations so hot buffers sit in GDDR6 with direct CPU
+    // access. Non-ReBAR discrete GPUs (private heap_type 2 VRAM only) use DeviceLocal for GPU-hot
+    // weights/KV/scratch and HostStaging/GTT for CPU-mapped control buffers.
+    if (kind == KfdMemKind::CoherentData && node_.has_large_rebar() &&
+        node_.local_mem_size >= (8ull << 30)) {
       // Discrete VRAM with ReBAR: omit Coherent/ExtCoherent so weights & KV cache cleanly in L2/MALL.
       uint32_t vflags = kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable |
                         kfd::kAllocMemFlagPublic;
