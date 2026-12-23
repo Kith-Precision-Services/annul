@@ -4230,7 +4230,7 @@ class MuseScheduler {
               opts_.solospec_tree &&
               opts_.solospec_tree_nodes > 0 &&
               opts_.coupled_gumbel &&
-              opts_.solospec_litetree_path.empty() &&
+              (opts_.solospec_litetree_path.empty() || engine_.has_solospec_litetree_gpu()) &&
               !opts_.solospec_adaptive_b4 &&
               !opts_.solospec_entropy_gate &&
               engine_.has_solospec_gpu_tree() &&
@@ -4669,7 +4669,8 @@ class MuseScheduler {
         // 3b. Batched GPU 63/64-node Coupled Gumbel-Max tree verify (SoloSpec or DFlash-2, C=2..8 into ONE M<=64 pass!).
         const bool try_ss_tree_batch =
             engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
-            opts_.solospec_litetree_path.empty() && !opts_.solospec_adaptive_b4 && !opts_.solospec_entropy_gate &&
+            (opts_.solospec_litetree_path.empty() || engine_.has_solospec_litetree_gpu()) &&
+            !opts_.solospec_adaptive_b4 && !opts_.solospec_entropy_gate &&
             B >= 2 && B <= 8 && opts_.coupled_gumbel &&
             (static_cast<int32_t>(B) * engine_.solospec_config().block_size <= engine_.lm_head_shortlist_max_sparse_rows());
         const bool try_df_tree_batch =
@@ -5870,7 +5871,8 @@ int run_benchmark(
         const bool want_sp_ss = can_use_sparse_solospec_verify(engine, nullptr, arm.cfg);
         if (!prepare_solospec_step_plan(
                 engine, 0, cur, base_pos, cfg_block, eff_verify,
-                opts.solospec_tree, opts.ink_tree_mass, ss_cfg, litetree,
+                opts.solospec_tree, opts.ink_tree_mass, ss_cfg,
+                engine.has_solospec_litetree_gpu() ? nullptr : litetree,
                 arm.cfg, hseed, nullptr, /*allow_evict=*/false, carry, verify_carry,
                 draft_logits, draft_hidden, plan, used_carried, step_d_ms, err,
                 &draft_sparse, want_sp_ss)) {
@@ -7462,6 +7464,14 @@ int main(int argc, char** argv) {
             opts.solospec_litetree_path, litetree_head, err)) {
       std::cerr << "[annul_muse] load solospec litetree failed: " << err << "\n";
       return 1;
+    }
+    if (!engine.load_solospec_litetree(litetree_head, err)) {
+      std::cerr << "[annul_muse] warning: GPU LiteTree upload failed (falling back to CPU tree): "
+                << err << "\n";
+      err.clear();
+    } else if (engine.has_solospec_litetree_gpu()) {
+      std::cerr << "[annul_muse] GPU LiteTree 2-gram selector ready (rank="
+                << engine.solospec_litetree_rank() << ")\n";
     }
     std::cerr << "[annul_muse] SoloSpec LiteTree head loaded (proj_dim=" << litetree_head.proj_dim
               << " mlp_hidden=" << litetree_head.mlp_hidden << ")\n";

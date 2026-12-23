@@ -4101,10 +4101,18 @@ std::vector<float> host_tail_fusion_ref_draft(
     rmsnorm(emb.data() + static_cast<size_t>(tid) * D, nullptr, false,
             dh.data() + static_cast<size_t>(j) * D, D, arch.rms_norm_eps);
   }
-  assert(ad.tail_fusion.apply_host(taps.data(), dh.data(), B));
+  std::vector<float> fused_ctx;
+  assert(ad.tail_fusion.apply_host(taps.data(), dh.data(), B, &fused_ctx));
 
   // 3. Run ONLY draft_layer_ids with all 8 LoRA targets reusing prefix KV!
-  for (int32_t l : ad.config.draft_layer_ids) {
+  for (size_t li = 0; li < ad.config.draft_layer_ids.size(); ++li) {
+    const int32_t l = ad.config.draft_layer_ids[li];
+    if (ad.tail_fusion.has_bridge() && static_cast<int32_t>(li) == ad.tail_fusion.bridge_layer_idx) {
+      ad.tail_fusion.apply_bridge_host(dh.data(), B);
+    }
+    if (ad.tail_fusion.has_layer_mix() && li > 0 && static_cast<int32_t>(li) < ad.tail_fusion.num_draft_layers) {
+      ad.tail_fusion.apply_layer_mix_host(static_cast<int32_t>(li), fused_ctx.data(), dh.data(), B);
+    }
     run_layer(l, dh, B, L, true, true, pref_k[static_cast<size_t>(l)], pref_v[static_cast<size_t>(l)]);
   }
   const auto fn = load_f32("model.language_model.norm.weight");
@@ -4160,6 +4168,11 @@ void write_synthetic_tail_fusion_gguf(
   g.add_u32_array("solospec.tap_layers", tap_layers);
   g.add_u32("solospec.fusion_dim", static_cast<uint32_t>(R));
   g.add_f32("solospec.fusion_eps", 1e-5f);
+  if (draft_layers.size() >= 2) {
+    g.add_bool("solospec.per_layer_mix", true);
+    g.add_u32("solospec.bridge_layer_idx", 1u);
+    g.add_u32("solospec.bridge_dim", static_cast<uint32_t>(R));
+  }
 
   struct Td { const char* stem; int32_t in_d; int32_t out_d; float s; };
   const Td targets[8] = {
@@ -4184,6 +4197,14 @@ void write_synthetic_tail_fusion_gguf(
   g.add_f32_tensor("solospec_tail_fusion.pos_emb", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv(static_cast<size_t>(B) * D, 0.15f));
   g.add_f32_tensor("solospec_tail_fusion.slot_gate", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv_pos(static_cast<size_t>(B) * D, 1.0f, 0.3f));
   g.add_f32_tensor("solospec_tail_fusion.slot_conv_w", {static_cast<uint64_t>(D), 3u}, rv(3u * D, 0.25f));
+  if (draft_layers.size() >= 2) {
+    const uint64_t nl = static_cast<uint64_t>(draft_layers.size());
+    g.add_f32_tensor("solospec_tail_fusion.layer_slot_conv_w", {static_cast<uint64_t>(D), nl * 3u}, rv(nl * 3u * D, 0.20f));
+    g.add_f32_tensor("solospec_tail_fusion.layer_ctx_gate", {static_cast<uint64_t>(D), nl * static_cast<uint64_t>(B)}, rv(nl * B * D, 0.25f));
+    g.add_f32_tensor("solospec_tail_fusion.bridge_norm_w", {static_cast<uint64_t>(D)}, rv_pos(static_cast<size_t>(D), 1.0f, 0.25f));
+    g.add_f32_tensor("solospec_tail_fusion.bridge_down", {static_cast<uint64_t>(D), static_cast<uint64_t>(R)}, rv(static_cast<size_t>(R) * D, 0.15f));
+    g.add_f32_tensor("solospec_tail_fusion.bridge_up", {static_cast<uint64_t>(R), static_cast<uint64_t>(D)}, rv(static_cast<size_t>(D) * R, 0.18f));
+  }
   write_bytes_file(gguf_path, g.build());
 }
 

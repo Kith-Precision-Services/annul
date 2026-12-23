@@ -518,6 +518,9 @@ struct SoloSpecConfig {
   std::vector<int32_t> tap_layers{};       // Strictly increasing verifier tap layer IDs [l_0..l_{K-1}]
   int32_t fusion_dim = 0;                  // Bottleneck dim R for [K*D -> R -> D]
   float fusion_eps = 1e-5f;                // RMSNorm epsilon for per-tap and output norms
+  bool per_layer_mix = false;              // Optional per-layer slot conv + context re-injection
+  int32_t bridge_layer_idx = -1;           // Optional Core->Readout bridge draft-layer idx (-1 = off)
+  int32_t bridge_dim = 0;                  // Optional Core->Readout bridge bottleneck dim (0 = off)
 
   [[nodiscard]] static bool validate_layer_id_list(
       const std::vector<int32_t>& ids,
@@ -753,6 +756,15 @@ inline bool parse_solospec_config_json(
         prev = id;
       }
     }
+  }
+  if (const auto* plm = root.find("per_layer_mix")) {
+    if (const auto bv = plm->as_bool()) out.per_layer_mix = *bv;
+  }
+  if (const auto* bli = root.find("bridge_layer_idx")) {
+    if (const auto iv = bli->as_i64()) out.bridge_layer_idx = static_cast<int32_t>(*iv);
+  }
+  if (const auto* bd = root.find("bridge_dim")) {
+    if (const auto iv = bd->as_i64()) out.bridge_dim = static_cast<int32_t>(*iv);
   }
 
   if (!out.valid()) {
@@ -1480,10 +1492,25 @@ struct TailFusionWeights {
   std::vector<float> fc_up;       // [hidden_size, fusion_dim]
   std::vector<float> out_norm_w;  // [hidden_size]
   std::vector<float> pos_emb;     // [block_size, hidden_size]
-  std::vector<float> slot_gate;   // [block_size, hidden_size]
-  std::vector<float> slot_conv_w; // [3, hidden_size] optional depthwise bidirectional slot mixer (0 = identity)
+  std::vector<float> slot_gate;         // [block_size, hidden_size]
+  std::vector<float> slot_conv_w;       // [3, hidden_size] optional depthwise bidirectional slot mixer (0 = identity)
+  int32_t num_draft_layers = 0;         // >0 when per-layer slot conv + context re-injection is present
+  std::vector<float> layer_slot_conv_w; // [num_draft_layers * 3, hidden_size]
+  std::vector<float> layer_ctx_gate;    // [num_draft_layers * block_size, hidden_size]
+  int32_t bridge_layer_idx = -1;        // >=0 when Core->Readout residual bridge is active before draft layer li
+  int32_t bridge_dim = 0;               // bridge bottleneck dim R_b
+  std::vector<float> bridge_norm_w;     // [hidden_size]
+  std::vector<float> bridge_down;       // [bridge_dim, hidden_size]
+  std::vector<float> bridge_up;         // [hidden_size, bridge_dim]
 
   [[nodiscard]] int32_t in_dim() const noexcept { return num_taps * hidden_size; }
+  [[nodiscard]] bool has_layer_mix() const noexcept {
+    return num_draft_layers > 0 && !layer_slot_conv_w.empty() && !layer_ctx_gate.empty();
+  }
+  [[nodiscard]] bool has_bridge() const noexcept {
+    return bridge_layer_idx >= 0 && bridge_dim > 0 && !bridge_norm_w.empty() &&
+           !bridge_down.empty() && !bridge_up.empty();
+  }
 
   [[nodiscard]] bool valid() const noexcept {
     if (!present || num_taps <= 0 || hidden_size <= 0 || fusion_dim <= 0 || block_size <= 0) {
@@ -1494,13 +1521,23 @@ struct TailFusionWeights {
     const size_t d = static_cast<size_t>(hidden_size);
     const size_t r = static_cast<size_t>(fusion_dim);
     const size_t b = static_cast<size_t>(block_size);
+    const bool lm_ok = (!has_layer_mix() && layer_slot_conv_w.empty() && layer_ctx_gate.empty()) ||
+                       (num_draft_layers > 0 &&
+                        layer_slot_conv_w.size() == static_cast<size_t>(num_draft_layers) * 3u * d &&
+                        layer_ctx_gate.size() == static_cast<size_t>(num_draft_layers) * b * d);
+    const bool br_ok = (!has_bridge() && bridge_norm_w.empty() && bridge_down.empty() && bridge_up.empty()) ||
+                       (bridge_layer_idx >= 0 && bridge_dim > 0 &&
+                        bridge_norm_w.size() == d &&
+                        bridge_down.size() == static_cast<size_t>(bridge_dim) * d &&
+                        bridge_up.size() == d * static_cast<size_t>(bridge_dim));
     return tap_norm_w.size() == in_d &&
            fc_down.size() == r * in_d &&
            fc_up.size() == d * r &&
            out_norm_w.size() == d &&
            pos_emb.size() == b * d &&
            slot_gate.size() == b * d &&
-           (slot_conv_w.empty() || slot_conv_w.size() == 3u * d);
+           (slot_conv_w.empty() || slot_conv_w.size() == 3u * d) &&
+           lm_ok && br_ok;
   }
 
   // Exact host forward matching tail_fusion.rs (f64 accumulation, non-centered RMSNorm).
@@ -1508,7 +1545,8 @@ struct TailFusionWeights {
   [[nodiscard]] bool apply_host(
       const float* raw_taps,
       float* embeds,
-      int32_t block_len) const {
+      int32_t block_len,
+      std::vector<float>* out_fused_ctx = nullptr) const {
     if (!valid() || !raw_taps || !embeds || block_len <= 0 || block_len > block_size) return false;
     const int32_t d = hidden_size;
     const int32_t k = num_taps;
@@ -1550,6 +1588,10 @@ struct TailFusionWeights {
 
     std::vector<double> fused_ctx(static_cast<size_t>(d));
     rms_norm_w(ctx_raw.data(), out_norm_w.data(), d, fused_ctx.data());
+    if (out_fused_ctx) {
+      out_fused_ctx->resize(static_cast<size_t>(d));
+      for (int32_t di = 0; di < d; ++di) (*out_fused_ctx)[static_cast<size_t>(di)] = static_cast<float>(fused_ctx[static_cast<size_t>(di)]);
+    }
 
     std::vector<double> pre_conv(static_cast<size_t>(block_len) * static_cast<size_t>(d));
     for (int32_t j = 0; j < block_len; ++j) {
@@ -1577,6 +1619,59 @@ struct TailFusionWeights {
       for (size_t i = 0; i < pre_conv.size(); ++i) embeds[i] = static_cast<float>(pre_conv[i]);
     }
     return true;
+  }
+
+  // Host reference for per-layer residual slot conv + fused-context re-injection (li >= 1).
+  void apply_layer_mix_host(int32_t layer_idx, const float* fused_ctx, float* h_inout, int32_t block_len) const {
+    if (!has_layer_mix() || layer_idx <= 0 || layer_idx >= num_draft_layers || !fused_ctx || !h_inout) return;
+    const int32_t d = hidden_size;
+    const size_t conv_base = static_cast<size_t>(layer_idx) * 3u * static_cast<size_t>(d);
+    const float* cw0 = layer_slot_conv_w.data() + conv_base;
+    const float* cw1 = layer_slot_conv_w.data() + conv_base + static_cast<size_t>(d);
+    const float* cw2 = layer_slot_conv_w.data() + conv_base + 2u * static_cast<size_t>(d);
+    const size_t gate_base = static_cast<size_t>(layer_idx) * static_cast<size_t>(block_size) * static_cast<size_t>(d);
+    std::vector<float> src(h_inout, h_inout + static_cast<size_t>(block_len) * static_cast<size_t>(d));
+    for (int32_t j = 0; j < block_len; ++j) {
+      const size_t base = static_cast<size_t>(j) * static_cast<size_t>(d);
+      const float* lg = layer_ctx_gate.data() + gate_base + base;
+      for (int32_t di = 0; di < d; ++di) {
+        double v = static_cast<double>(src[base + di]) +
+                   static_cast<double>(cw1[di]) * static_cast<double>(src[base + di]) +
+                   static_cast<double>(lg[di]) * static_cast<double>(fused_ctx[di]);
+        if (j > 0) v += static_cast<double>(cw0[di]) * static_cast<double>(src[static_cast<size_t>(j - 1) * d + di]);
+        if (j + 1 < block_len) v += static_cast<double>(cw2[di]) * static_cast<double>(src[static_cast<size_t>(j + 1) * d + di]);
+        h_inout[base + di] = static_cast<float>(v);
+      }
+    }
+  }
+
+  // Host reference for Core->Readout residual bridge: h += bridge_up(SiLU(bridge_down(RMSNorm(h, bridge_norm_w)))).
+  void apply_bridge_host(float* h_inout, int32_t M) const {
+    if (!has_bridge() || !h_inout || M <= 0) return;
+    const int32_t d = hidden_size;
+    const int32_t r = bridge_dim;
+    const double eps_d = static_cast<double>(eps);
+    std::vector<double> xn(static_cast<size_t>(d));
+    std::vector<double> ha(static_cast<size_t>(r));
+    for (int32_t m = 0; m < M; ++m) {
+      float* row = h_inout + static_cast<size_t>(m) * static_cast<size_t>(d);
+      double ss = 0.0;
+      for (int32_t i = 0; i < d; ++i) ss += static_cast<double>(row[i]) * static_cast<double>(row[i]);
+      const double inv = 1.0 / std::sqrt(ss / static_cast<double>(d) + eps_d);
+      for (int32_t i = 0; i < d; ++i) xn[static_cast<size_t>(i)] = static_cast<double>(row[i]) * inv * static_cast<double>(bridge_norm_w[static_cast<size_t>(i)]);
+      for (int32_t ri = 0; ri < r; ++ri) {
+        const float* w = bridge_down.data() + static_cast<size_t>(ri) * static_cast<size_t>(d);
+        double acc = 0.0;
+        for (int32_t i = 0; i < d; ++i) acc += xn[static_cast<size_t>(i)] * static_cast<double>(w[i]);
+        ha[static_cast<size_t>(ri)] = acc / (1.0 + std::exp(-acc));
+      }
+      for (int32_t di = 0; di < d; ++di) {
+        const float* w = bridge_up.data() + static_cast<size_t>(di) * static_cast<size_t>(r);
+        double acc = 0.0;
+        for (int32_t ri = 0; ri < r; ++ri) acc += ha[static_cast<size_t>(ri)] * static_cast<double>(w[ri]);
+        row[di] = static_cast<float>(static_cast<double>(row[di]) + acc);
+      }
+    }
   }
 };
 
@@ -1942,6 +2037,15 @@ struct SoloSpecAdapter {
       }
       config.fusion_eps = static_cast<float>(*fe);
     }
+    if (const auto plm = doc.kv_bool("solospec.per_layer_mix")) {
+      config.per_layer_mix = *plm;
+    }
+    if (const auto bli = doc.kv_u64("solospec.bridge_layer_idx")) {
+      config.bridge_layer_idx = static_cast<int32_t>(*bli);
+    }
+    if (const auto bd = doc.kv_u64("solospec.bridge_dim")) {
+      config.bridge_dim = static_cast<int32_t>(*bd);
+    }
     const auto bm_str = doc.kv_string("solospec.bidir_rel_bias_mode")
                             ? doc.kv_string("solospec.bidir_rel_bias_mode")
                             : doc.kv_string("solospec.rel_bias_neg_mode");
@@ -2116,6 +2220,46 @@ struct SoloSpecAdapter {
         return false;
       }
     }
+    if (doc.find_tensor("solospec_tail_fusion.layer_slot_conv_w") != nullptr &&
+        doc.find_tensor("solospec_tail_fusion.layer_ctx_gate") != nullptr) {
+      int64_t lsc_r = 0, lsc_d = 0, lcg_r = 0, lcg_d = 0;
+      if (!load_f32("solospec_tail_fusion.layer_slot_conv_w", 2, lsc_r, lsc_d, tf.layer_slot_conv_w) ||
+          !load_f32("solospec_tail_fusion.layer_ctx_gate", 2, lcg_r, lcg_d, tf.layer_ctx_gate)) {
+        return false;
+      }
+      if (lsc_d != on_d || lcg_d != on_d || (lsc_r % 3) != 0 || lcg_r != (lsc_r / 3) * pe_b) {
+        err = "GGUF tail_fusion layer_slot_conv_w / layer_ctx_gate shape mismatch";
+        return false;
+      }
+      tf.num_draft_layers = static_cast<int32_t>(lsc_r / 3);
+      config.per_layer_mix = true;
+    }
+    if (doc.find_tensor("solospec_tail_fusion.bridge_down") != nullptr &&
+        doc.find_tensor("solospec_tail_fusion.bridge_up") != nullptr) {
+      int64_t bn_d = 0, bn_u = 0, bd_r = 0, bd_d = 0, bu_d = 0, bu_r = 0;
+      if (!load_f32("solospec_tail_fusion.bridge_norm_w", 1, bn_d, bn_u, tf.bridge_norm_w) ||
+          !load_f32("solospec_tail_fusion.bridge_down", 2, bd_r, bd_d, tf.bridge_down) ||
+          !load_f32("solospec_tail_fusion.bridge_up", 2, bu_d, bu_r, tf.bridge_up)) {
+        return false;
+      }
+      if (bn_d != on_d || bd_d != on_d || bu_d != on_d || bu_r != bd_r || bd_r <= 0) {
+        err = "GGUF tail_fusion bridge tensor shape mismatch";
+        return false;
+      }
+      tf.bridge_dim = static_cast<int32_t>(bd_r);
+      tf.bridge_layer_idx = config.bridge_layer_idx;
+      if (tf.bridge_layer_idx < 0 && config.draft_layer_ids.size() >= 2) {
+        for (size_t i = 1; i < config.draft_layer_ids.size(); ++i) {
+          if (config.draft_layer_ids[i] > config.draft_layer_ids[i - 1] + 1) {
+            tf.bridge_layer_idx = static_cast<int32_t>(i);
+            break;
+          }
+        }
+        if (tf.bridge_layer_idx < 0) tf.bridge_layer_idx = static_cast<int32_t>(config.draft_layer_ids.size() - 1);
+      }
+      config.bridge_layer_idx = tf.bridge_layer_idx;
+      config.bridge_dim = tf.bridge_dim;
+    }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;
     }
@@ -2175,6 +2319,46 @@ struct SoloSpecAdapter {
         err = "tail_fusion.safetensors slot_conv_w shape mismatch (expected [3, hidden_size])";
         return false;
       }
+    }
+    if (find_tv("solospec_tail_fusion.layer_slot_conv_w") != nullptr &&
+        find_tv("solospec_tail_fusion.layer_ctx_gate") != nullptr) {
+      int64_t lsc_r = 0, lsc_d = 0, lcg_r = 0, lcg_d = 0;
+      if (!load_f32("solospec_tail_fusion.layer_slot_conv_w", 2, lsc_r, lsc_d, tf.layer_slot_conv_w) ||
+          !load_f32("solospec_tail_fusion.layer_ctx_gate", 2, lcg_r, lcg_d, tf.layer_ctx_gate)) {
+        return false;
+      }
+      if (lsc_d != on_d || lcg_d != on_d || (lsc_r % 3) != 0 || lcg_r != (lsc_r / 3) * pe_b) {
+        err = "tail_fusion.safetensors layer_slot_conv_w / layer_ctx_gate shape mismatch";
+        return false;
+      }
+      tf.num_draft_layers = static_cast<int32_t>(lsc_r / 3);
+      config.per_layer_mix = true;
+    }
+    if (find_tv("solospec_tail_fusion.bridge_down") != nullptr &&
+        find_tv("solospec_tail_fusion.bridge_up") != nullptr) {
+      int64_t bn_d = 0, bn_u = 0, bd_r = 0, bd_d = 0, bu_d = 0, bu_r = 0;
+      if (!load_f32("solospec_tail_fusion.bridge_norm_w", 1, bn_d, bn_u, tf.bridge_norm_w) ||
+          !load_f32("solospec_tail_fusion.bridge_down", 2, bd_r, bd_d, tf.bridge_down) ||
+          !load_f32("solospec_tail_fusion.bridge_up", 2, bu_d, bu_r, tf.bridge_up)) {
+        return false;
+      }
+      if (bn_d != on_d || bd_d != on_d || bu_d != on_d || bu_r != bd_r || bd_r <= 0) {
+        err = "tail_fusion.safetensors bridge tensor shape mismatch";
+        return false;
+      }
+      tf.bridge_dim = static_cast<int32_t>(bd_r);
+      tf.bridge_layer_idx = config.bridge_layer_idx;
+      if (tf.bridge_layer_idx < 0 && config.draft_layer_ids.size() >= 2) {
+        for (size_t i = 1; i < config.draft_layer_ids.size(); ++i) {
+          if (config.draft_layer_ids[i] > config.draft_layer_ids[i - 1] + 1) {
+            tf.bridge_layer_idx = static_cast<int32_t>(i);
+            break;
+          }
+        }
+        if (tf.bridge_layer_idx < 0) tf.bridge_layer_idx = static_cast<int32_t>(config.draft_layer_ids.size() - 1);
+      }
+      config.bridge_layer_idx = tf.bridge_layer_idx;
+      config.bridge_dim = tf.bridge_dim;
     }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;

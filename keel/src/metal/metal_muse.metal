@@ -7616,6 +7616,7 @@ struct MuseTailFusionNormInjectArgs {
   device const float* pos_emb;
   device const float* slot_gate;
   device const float* slot_conv_w;
+  device float*       fused_ctx_out;
   device float*       h_inout;
   int                 B;
   int                 D;
@@ -7642,6 +7643,7 @@ kernel void k_muse_tail_fusion_norm_inject(
   const float inv = rsqrt(tot / float(a.D) + a.eps);
   for (int c = int(tid); c < a.D; c += 256) {
     const float fc = a.ctx_raw[c] * inv * a.out_norm_w[c];
+    if (a.fused_ctx_out != nullptr) a.fused_ctx_out[c] = fc;
     if (a.slot_conv_w == nullptr) {
       for (int j = 0; j < a.B; ++j) {
         const ulong idx = ulong(j) * ulong(a.D) + ulong(c);
@@ -7666,6 +7668,123 @@ kernel void k_muse_tail_fusion_norm_inject(
         cur = next;
       }
     }
+  }
+}
+
+struct MuseTailFusionLayerMixArgs {
+  device const float* fused_ctx;
+  device const float* layer_slot_conv_w;
+  device const float* layer_ctx_gate;
+  device float*       h_inout;
+  int                 B;
+  int                 D;
+};
+
+// Per-layer residual bidirectional slot conv + fused verifier context re-injection (li >= 1).
+// Grid: (1, 1, 1), Block: 256.
+kernel void k_muse_tail_fusion_layer_mix(
+    constant MuseTailFusionLayerMixArgs& a [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  if (a.B <= 0 || a.D <= 0) return;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float fc = a.fused_ctx[c];
+    const float w0 = a.layer_slot_conv_w[ulong(c)];
+    const float w1 = a.layer_slot_conv_w[ulong(a.D) + ulong(c)];
+    const float w2 = a.layer_slot_conv_w[ulong(2) * ulong(a.D) + ulong(c)];
+    float prev = 0.0f;
+    float cur = a.h_inout[ulong(c)];
+    for (int j = 0; j < a.B; ++j) {
+      float next = 0.0f;
+      if (j + 1 < a.B) {
+        next = a.h_inout[ulong(j + 1) * ulong(a.D) + ulong(c)];
+      }
+      const ulong idx = ulong(j) * ulong(a.D) + ulong(c);
+      const float g = a.layer_ctx_gate[idx];
+      a.h_inout[idx] = fma(g, fc, fma(w0, prev, fma(w1, cur, fma(w2, next, cur))));
+      prev = cur;
+      cur = next;
+    }
+  }
+}
+
+struct MuseTailFusionBridgeRmsNormArgs {
+  device const float* x;
+  device const float* w;
+  device float*       out;
+  int                 M;
+  int                 D;
+  float               eps;
+};
+
+// Batched non-centered RMSNorm with shared 1D weight w[D] for Core->Readout bridge.
+// Grid: (M, 1, 1), Block: 256.
+kernel void k_muse_tail_fusion_bridge_rmsnorm(
+    constant MuseTailFusionBridgeRmsNormArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M || a.D <= 0) return;
+  const ulong off = ulong(m) * ulong(a.D);
+  device const float* xm = a.x + off;
+  device float* om = a.out + off;
+  float ss = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float v = xm[c];
+    ss = fma(v, v, ss);
+  }
+  threadgroup float s_wave[8];
+  const float tot = metal_tg_sum256(ss, s_wave, lane, sg);
+  const float inv = rsqrt(tot / float(a.D) + a.eps);
+  for (int c = int(tid); c < a.D; c += 256) {
+    om[c] = xm[c] * inv * a.w[c];
+  }
+}
+
+struct MuseTailFusionGemmMArgs {
+  device const float* w;
+  device const float* x;
+  device float*       y;
+  int                 M;
+  int                 N;
+  int                 K;
+  int                 apply_silu;
+  int                 add_residual;
+};
+
+// Batched FP32 GEMM for small M (Core->Readout bridge).
+// Grid: ((N + 3) / 4, M, 1), Block: 128 (4 simdgroups, 1 output row/sg).
+kernel void k_muse_tail_fusion_gemm_m(
+    constant MuseTailFusionGemmMArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  const int m = int(tgid.y);
+  if (m >= a.M || n >= a.N || a.K <= 0) return;
+  const ulong w_off = ulong(n) * ulong(a.K);
+  const ulong x_off = ulong(m) * ulong(a.K);
+  float acc = 0.0f;
+  if ((a.K & 3) == 0) {
+    const int k4 = a.K >> 2;
+    device const float4* w4 = (device const float4*)(a.w + w_off);
+    device const float4* x4 = (device const float4*)(a.x + x_off);
+    for (int i = int(lane); i < k4; i += 32) {
+      acc += dot(w4[i], x4[i]);
+    }
+  } else {
+    device const float* wr = a.w + w_off;
+    device const float* xr = a.x + x_off;
+    for (int i = int(lane); i < a.K; i += 32) {
+      acc = fma(wr[i], xr[i], acc);
+    }
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    const float v = (a.apply_silu != 0) ? muse_silu(acc) : acc;
+    const ulong y_idx = ulong(m) * ulong(a.N) + ulong(n);
+    a.y[y_idx] = (a.add_residual != 0) ? (a.y[y_idx] + v) : v;
   }
 }
 
@@ -7732,6 +7851,72 @@ kernel void k_muse_solospec_refine_soft_carry(
       a.soft_probs[dst_off] = valid ? (e / sum) : 0.0f;
     }
     if (li == 0) a.soft_cnts[dst_row] = K;
+  }
+}
+
+struct MuseLiteTreeEmbedCbArgs {
+  device const uchar*  emb_w;
+  device const ushort* emb_sc;
+  int                  emb_sc_stride;
+  int                  fmt;
+  device const float*  w_mat;
+  device const float*  bias;
+  device ushort*       out_bf16;
+  int                  V;
+  int                  R;
+  int                  D;
+  float                scale;
+};
+
+kernel void k_muse_litetree_embed_cb(
+    constant MuseLiteTreeEmbedCbArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int v = int(tgid.x);
+  if (v >= a.V || a.R <= 0 || a.D <= 0) return;
+  for (int r = int(sg); r < a.R; r += 4) {
+    device const float* wr = a.w_mat + ulong(r) * ulong(a.D);
+    float acc = 0.0f;
+    for (int c = int(lane); c < a.D; c += 32) {
+      const float e = muse_load_embed_elem(a.emb_w, a.emb_sc, a.emb_sc_stride, a.fmt, a.D, v, c);
+      acc = fma(e, wr[c], acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+      const float b = (a.bias != nullptr) ? a.bias[r] : 0.0f;
+      a.out_bf16[ulong(v) * ulong(a.R) + ulong(r)] = f32_to_bf16((acc + b) * a.scale);
+    }
+  }
+}
+
+struct MuseLiteTreeCtxProjArgs {
+  device const float* h_in;
+  device const float* w_ctx;
+  device const float* b_ctx;
+  device float*       out_f32;
+  int                 M;
+  int                 R;
+  int                 D;
+  float               scale;
+};
+
+kernel void k_muse_litetree_ctx_proj(
+    constant MuseLiteTreeCtxProjArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r = int(tgid.x) * 4 + int(sg);
+  const int m = int(tgid.y);
+  if (r >= a.R || m >= a.M || a.D <= 0) return;
+  device const float* hm = a.h_in + ulong(m) * ulong(a.D);
+  device const float* wr = a.w_ctx + ulong(r) * ulong(a.D);
+  float acc = 0.0f;
+  for (int c = int(lane); c < a.D; c += 32) acc = fma(hm[c], wr[c], acc);
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    const float b = (a.b_ctx != nullptr) ? a.b_ctx[r] : 0.0f;
+    a.out_f32[ulong(m) * ulong(a.R) + ulong(r)] = (acc + b) * a.scale;
   }
 }
 
@@ -8935,7 +9120,9 @@ kernel void k_muse_dflash2_build_tree(
   const int n_draft = clamp(a.n_draft, 0, 15);
   const int max_depth = (a.max_depth > 0 && a.max_depth < n_draft) ? a.max_depth : n_draft;
   const int sel_rank = clamp(a.sel_rank, 0, 256);
-  const bool has_sel = (sel_rank > 0 && a.hproj != nullptr && a.pred_cb_bf16 != nullptr && a.succ_cb_bf16 != nullptr);
+  const bool lt_additive = ((a.write_scalars & 4) != 0);
+  const bool has_sel = (sel_rank > 0 && a.pred_cb_bf16 != nullptr && a.succ_cb_bf16 != nullptr &&
+                        (a.hproj != nullptr || lt_additive));
   const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
   const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
   const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
@@ -8968,11 +9155,11 @@ kernel void k_muse_dflash2_build_tree(
       device const float* tv = a.topk_vals + ulong(d_row) * ulong(k_top);
       device const int* ti = a.topk_ids + ulong(d_row) * ulong(k_top);
 
-      if (has_sel) {
+      if (has_sel && (!lt_additive || d >= 1)) {
         if (int(tid) < sel_rank && parent_tok >= 0 && parent_tok < a.vocab_size) {
-          const float hp = a.hproj[ulong(d_row) * ulong(sel_rank) + ulong(tid)];
-          const ushort pr = a.pred_cb_bf16[ulong(parent_tok) * ulong(sel_rank) + ulong(tid)];
-          s_gated[tid] = hp * bf16_to_f32(pr);
+          const float hp = (a.hproj != nullptr) ? a.hproj[ulong(d_row) * ulong(sel_rank) + ulong(tid)] : 0.0f;
+          const float prf = bf16_to_f32(a.pred_cb_bf16[ulong(parent_tok) * ulong(sel_rank) + ulong(tid)]);
+          s_gated[tid] = lt_additive ? (hp + prf) : (hp * prf);
         } else {
           s_gated[tid] = 0.0f;
         }

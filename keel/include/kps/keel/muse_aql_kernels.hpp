@@ -10451,6 +10451,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemv(
 // Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject + optional depthwise slot_conv_w [3, D]:
 //   pre[j, c] = h[j, c] + pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
 //   out[j, c] = pre[j, c] + w0[c]*pre[j-1, c] + w1[c]*pre[j, c] + w2[c]*pre[j+1, c]
+// Optionally writes fused_ctx[c] to fused_ctx_out (when non-null) for downstream per-layer re-injection.
 // Grid: (1, 1, 1), Block: 256.
 extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm_inject(
     const float* __restrict__ ctx_raw,
@@ -10458,6 +10459,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm_inject
     const float* __restrict__ pos_emb,
     const float* __restrict__ slot_gate,
     const float* __restrict__ slot_conv_w,
+    float* __restrict__ fused_ctx_out,
     float* __restrict__ h_inout,
     int32_t B,
     int32_t D,
@@ -10484,6 +10486,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm_inject
   const float inv = s_wave[0];
   for (int32_t c = tid; c < D; c += 256) {
     const float fc = ctx_raw[c] * inv * out_norm_w[c];
+    if (fused_ctx_out != nullptr) fused_ctx_out[c] = fc;
     if (slot_conv_w == nullptr) {
       for (int32_t j = 0; j < B; ++j) {
         const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(D) + static_cast<size_t>(c);
@@ -10507,6 +10510,124 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm_inject
         cur = next;
       }
     }
+  }
+}
+
+// Per-layer residual bidirectional slot conv + fused verifier context re-injection (li >= 1):
+//   out[j, c] = h[j, c] + w0*h[j-1, c] + w1*h[j, c] + w2*h[j+1, c] + gate[j, c] * fused_ctx[c]
+// Grid: (1, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_layer_mix(
+    const float* __restrict__ fused_ctx,
+    const float* __restrict__ layer_slot_conv_w,
+    const float* __restrict__ layer_ctx_gate,
+    float* __restrict__ h_inout,
+    int32_t B,
+    int32_t D) {
+  if (B <= 0 || D <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  for (int32_t c = tid; c < D; c += 256) {
+    const float fc = fused_ctx[c];
+    const float w0 = layer_slot_conv_w[static_cast<size_t>(c)];
+    const float w1 = layer_slot_conv_w[static_cast<size_t>(D) + static_cast<size_t>(c)];
+    const float w2 = layer_slot_conv_w[static_cast<size_t>(2) * static_cast<size_t>(D) + static_cast<size_t>(c)];
+    float prev = 0.0f;
+    float cur = h_inout[static_cast<size_t>(c)];
+    for (int32_t j = 0; j < B; ++j) {
+      const float next = (j + 1 < B) ? h_inout[static_cast<size_t>(j + 1) * static_cast<size_t>(D) + static_cast<size_t>(c)] : 0.0f;
+      const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(D) + static_cast<size_t>(c);
+      const float g = layer_ctx_gate[idx];
+      h_inout[idx] = fmaf(g, fc, fmaf(w0, prev, fmaf(w1, cur, fmaf(w2, next, cur))));
+      prev = cur;
+      cur = next;
+    }
+  }
+}
+
+// Batched non-centered RMSNorm with shared 1D weight w[D] for Core->Readout bridge:
+//   out[m, c] = x[m, c] * rsqrt(mean(x_m^2) + eps) * w[c]
+// Grid: (M, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_bridge_rmsnorm(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int32_t M,
+    int32_t D,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M || D <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const size_t off = static_cast<size_t>(m) * static_cast<size_t>(D);
+  const float* xm = x + off;
+  float* om = out + off;
+
+  float ss = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float v = xm[c];
+    ss = fmaf(v, v, ss);
+  }
+  ss = muse_wave_sum(ss);
+  __shared__ float s_wave[8];
+  if (lane == 0) s_wave[wave] = ss;
+  __syncthreads();
+  float tot = 0.0f;
+  if (tid < 8) tot = s_wave[tid];
+  tot = muse_wave_sum(tot);
+  if (tid == 0) s_wave[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+  __syncthreads();
+  const float inv = s_wave[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    om[c] = xm[c] * inv * w[c];
+  }
+}
+
+// Batched FP32 GEMM for small M (Core->Readout bridge):
+//   y[m, n] = (add_residual ? y[m, n] : 0) + (apply_silu ? silu(dot(w[n], x[m])) : dot(w[n], x[m]))
+// Grid: ((N + 3) / 4, M, 1), Block: 128 (4 wave32s, 1 output row/wave).
+extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemm_m(
+    const float* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t apply_silu,
+    int32_t add_residual) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || n >= N || K <= 0) return;
+
+  const size_t w_off = static_cast<size_t>(n) * static_cast<size_t>(K);
+  const size_t x_off = static_cast<size_t>(m) * static_cast<size_t>(K);
+  float acc = 0.0f;
+  if ((K & 3) == 0) {
+    const int32_t k4 = K >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(w + w_off);
+    const float4* x4 = reinterpret_cast<const float4*>(x + x_off);
+    for (int32_t i = lane; i < k4; i += 32) {
+      const float4 wv = w4[i];
+      const float4 xv = x4[i];
+      acc = fmaf(wv.x, xv.x, acc);
+      acc = fmaf(wv.y, xv.y, acc);
+      acc = fmaf(wv.z, xv.z, acc);
+      acc = fmaf(wv.w, xv.w, acc);
+    }
+  } else {
+    const float* wr = w + w_off;
+    const float* xr = x + x_off;
+    for (int32_t i = lane; i < K; i += 32) {
+      acc = fmaf(wr[i], xr[i], acc);
+    }
+  }
+  acc = muse_wave_sum(acc);
+  if (lane == 0) {
+    const float v = (apply_silu != 0) ? muse_silu(acc) : acc;
+    const size_t y_idx = static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n);
+    y[y_idx] = (add_residual != 0) ? (y[y_idx] + v) : v;
   }
 }
 
@@ -10564,6 +10685,97 @@ extern "C" __global__ void __launch_bounds__(32) k_muse_solospec_refine_soft_car
       soft_probs[dst_off] = valid ? (e / sum) : 0.0f;
     }
     if (lane == 0) soft_cnts[dst_row] = K;
+  }
+}
+
+// Precompute BF16 LiteTree codebook [V, R] = scale * (E[V, D] @ W[R, D]^T + bias[R]) once at load.
+// Grid: (V, 1, 1), Block: 128 (4 wave32s; E[v] stays hot in L1 across all R rows).
+extern "C" __global__ void __launch_bounds__(128) k_muse_litetree_embed_cb(
+    const uint8_t* __restrict__ emb_w,
+    const uint16_t* __restrict__ emb_sc,
+    int32_t emb_sc_stride,
+    int32_t fmt,
+    const float* __restrict__ w_mat,
+    const float* __restrict__ bias,
+    uint16_t* __restrict__ out_bf16,
+    int32_t V,
+    int32_t R,
+    int32_t D,
+    float scale) {
+  const int32_t v = static_cast<int32_t>(blockIdx.x);
+  if (v >= V || R <= 0 || D <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const size_t e_off = static_cast<size_t>(v) * static_cast<size_t>(D);
+  const uint16_t* sc_row = (fmt == 0 && emb_sc != nullptr)
+      ? (emb_sc + static_cast<size_t>(v) * static_cast<size_t>(emb_sc_stride))
+      : nullptr;
+
+  for (int32_t r = wave; r < R; r += 4) {
+    const float* wr = w_mat + static_cast<size_t>(r) * static_cast<size_t>(D);
+    float acc = 0.0f;
+    for (int32_t c = lane; c < D; c += 32) {
+      float e = 0.0f;
+      if (fmt == 0) {
+        const int8_t q = reinterpret_cast<const int8_t*>(emb_w)[e_off + static_cast<size_t>(c)];
+        e = dev_f16_to_f32(sc_row[c >> 5]) * static_cast<float>(q);
+      } else if (fmt == 1) {
+        e = dev_bf16_to_f32(reinterpret_cast<const uint16_t*>(emb_w)[e_off + static_cast<size_t>(c)]);
+      } else {
+        e = reinterpret_cast<const float*>(emb_w)[e_off + static_cast<size_t>(c)];
+      }
+      acc = fmaf(e, wr[c], acc);
+    }
+    acc = muse_wave_sum(acc);
+    if (lane == 0) {
+      const float b = (bias != nullptr) ? bias[r] : 0.0f;
+      out_bf16[static_cast<size_t>(v) * static_cast<size_t>(R) + static_cast<size_t>(r)] =
+          dev_f32_to_bf16_rn((acc + b) * scale);
+    }
+  }
+}
+
+// Per-step LiteTree context projection: out[m, r] = scale * (dot(h[m, :], w_ctx[r, :]) + b_ctx[r]).
+// Grid: ((R + 3) / 4, M, 1), Block: 128 (4 wave32s).
+extern "C" __global__ void __launch_bounds__(128) k_muse_litetree_ctx_proj(
+    const float* __restrict__ h_in,
+    const float* __restrict__ w_ctx,
+    const float* __restrict__ b_ctx,
+    float* __restrict__ out_f32,
+    int32_t M,
+    int32_t R,
+    int32_t D,
+    float scale) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t r = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (r >= R || m >= M || D <= 0) return;
+
+  const float* hm = h_in + static_cast<size_t>(m) * static_cast<size_t>(D);
+  const float* wr = w_ctx + static_cast<size_t>(r) * static_cast<size_t>(D);
+  float acc = 0.0f;
+  if ((D & 3) == 0) {
+    const int32_t d4 = D >> 2;
+    const float4* h4 = reinterpret_cast<const float4*>(hm);
+    const float4* w4 = reinterpret_cast<const float4*>(wr);
+    for (int32_t i = lane; i < d4; i += 32) {
+      const float4 hv = h4[i];
+      const float4 wv = w4[i];
+      acc = fmaf(hv.x, wv.x, acc);
+      acc = fmaf(hv.y, wv.y, acc);
+      acc = fmaf(hv.z, wv.z, acc);
+      acc = fmaf(hv.w, wv.w, acc);
+    }
+  } else {
+    for (int32_t c = lane; c < D; c += 32) acc = fmaf(hm[c], wr[c], acc);
+  }
+  acc = muse_wave_sum(acc);
+  if (lane == 0) {
+    const float b = (b_ctx != nullptr) ? b_ctx[r] : 0.0f;
+    out_f32[static_cast<size_t>(m) * static_cast<size_t>(R) + static_cast<size_t>(r)] = (acc + b) * scale;
   }
 }
 
