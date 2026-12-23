@@ -472,55 +472,247 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_fitq2_swiglu_prep_x(
   muse_fitq2_quant_store_wave32(v, x_q8, x_ds, m, blk, H_pad, H_pad >> 7, lane);
 }
 
-// 3. M == 1 Zero-LDS dot4_i8 GEMV (256 threads = 8 waves, 2 tile-rows = 32 outputs/WG).
+// 3. M == 1 Coalesced Double-Buffered dot4_i8 GEMV (256 threads = 8 waves, 2 tile-rows = 32 outputs/WG).
+//    Loads an entire 8-tile K_SUPER block (512..896 B) per row in 1..3 coalesced 128B vector
+//    loads (uint4/uint2/uint), double-buffered across ks -> wave-private LDS -> branchless
+//    funnel-shift/alignbit decode (0 global loads & 0 branches in the inner 8-tile loop).
+__device__ __forceinline__ uint32_t muse_fitq2_align_u32(
+    uint32_t hi,
+    uint32_t lo,
+    uint32_t bo) noexcept {
+#if defined(__CUDACC__)
+  return __funnelshift_l(lo, hi, bo);
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  return __builtin_amdgcn_alignbit(hi, lo, 32u - bo);
+#else
+  return (bo == 0u) ? hi : ((hi << bo) | (lo >> (32u - bo)));
+#endif
+}
+
+__device__ __forceinline__ void muse_fitq2_wave_lds_sync() noexcept {
+#if defined(__CUDACC__)
+  __syncwarp();
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+  // Wait for LDS (dscnt=0) only; leave in-flight global prefetches (loadcnt) running.
+  asm volatile("s_wait_dscnt 0" ::: "memory");
+  __builtin_amdgcn_wave_barrier();
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  // Wait for LDS (lgkmcnt=0) only; leave in-flight global prefetches (vmcnt) running.
+  __builtin_amdgcn_s_waitcnt(0xFC07);
+  __builtin_amdgcn_wave_barrier();
+#endif
+}
+
+template <int CODE_ID>
+struct Fitq2KSupWords;
+
+template <>
+struct Fitq2KSupWords<0> {
+  uint4 a;
+};
+
+template <>
+struct Fitq2KSupWords<1> {
+  uint4 a;
+  uint32_t b;
+};
+
+template <>
+struct Fitq2KSupWords<2> {
+  uint4 a;
+  uint2 b;
+};
+
+template <>
+struct Fitq2KSupWords<3> {
+  uint4 a;
+  uint2 b;
+  uint32_t c;
+};
+
+template <int CODE_ID>
+__device__ __forceinline__ Fitq2KSupWords<CODE_ID> muse_fitq2_load_ksup_vec(
+    const uint32_t* __restrict__ tbase,
+    int32_t lane) noexcept {
+  Fitq2KSupWords<CODE_ID> kw{};
+  kw.a = reinterpret_cast<const uint4*>(tbase)[lane];
+  if constexpr (CODE_ID == 1) {
+    kw.b = tbase[128 + lane];
+  } else if constexpr (CODE_ID == 2) {
+    kw.b = reinterpret_cast<const uint2*>(tbase + 128)[lane];
+  } else if constexpr (CODE_ID == 3) {
+    kw.b = reinterpret_cast<const uint2*>(tbase + 128)[lane];
+    kw.c = tbase[192 + lane];
+  }
+  return kw;
+}
+
+template <int CODE_ID>
+__device__ __forceinline__ void muse_fitq2_store_ksup_lds(
+    uint32_t* __restrict__ sw,
+    const Fitq2KSupWords<CODE_ID>& kw,
+    int32_t lane) noexcept {
+  *reinterpret_cast<uint4*>(sw + (lane << 2)) = kw.a;
+  if constexpr (CODE_ID == 1) {
+    sw[128 + lane] = kw.b;
+  } else if constexpr (CODE_ID == 2) {
+    *reinterpret_cast<uint2*>(sw + 128 + (lane << 1)) = kw.b;
+  } else if constexpr (CODE_ID == 3) {
+    *reinterpret_cast<uint2*>(sw + 128 + (lane << 1)) = kw.b;
+    sw[192 + lane] = kw.c;
+  }
+}
+
+template <int CODE_ID>
+__device__ __forceinline__ int32_t muse_fitq2_eval_ksup_lds(
+    const uint32_t* __restrict__ sw,
+    const uint32_t* __restrict__ sx,
+    uint32_t l16,
+    uint32_t lhi,
+    uint32_t w0_0,
+    uint32_t w1_0,
+    uint32_t bo_0,
+    uint32_t w1_1,
+    uint32_t bo_1,
+    bool sel_a,
+    uint32_t kt0,
+    uint32_t kt1,
+    uint32_t fsh0,
+    uint32_t fsh1) noexcept {
+  constexpr uint32_t kTW = (CODE_ID == 0) ? 16u : (CODE_ID == 1) ? 20u : (CODE_ID == 2) ? 24u : 28u;
+  int32_t isum = 0;
+#pragma unroll 2
+  for (int32_t S = 0; S < 8; ++S) {
+    const uint2 xq = *reinterpret_cast<const uint2*>(sx + (static_cast<uint32_t>(S) << 2) + (lhi << 1));
+    const uint32_t* tw = sw + static_cast<uint32_t>(S) * kTW;
+    const uint32_t a = tw[w0_0];
+    const uint32_t b = tw[w1_0];
+    const uint32_t c = tw[w1_1];
+    const uint32_t st0 = muse_fitq2_align_u32(a, b, bo_0);
+    const uint32_t st1 = muse_fitq2_align_u32(sel_a ? a : b, c, bo_1);
+    uint32_t w0, w1;
+    if constexpr (CODE_ID == 3) {
+      const uint32_t fw = tw[12u + l16];
+      const uint32_t A0 = (st0 >> 8u) * kt0;
+      const uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4u) & 0x0F0F0F0Fu);
+      const uint32_t f0 = (fw >> fsh0) & 0x03030303u;
+      w0 = ((c0 + (f0 << 2u)) + 0x6B6B6B6Bu) ^ 0x80808080u;
+      const uint32_t A1 = (st1 >> 8u) * kt1;
+      const uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4u) & 0x0F0F0F0Fu);
+      const uint32_t f1 = (fw >> fsh1) & 0x03030303u;
+      w1 = ((c1 + (f1 << 2u)) + 0x6B6B6B6Bu) ^ 0x80808080u;
+    } else {
+      const uint32_t r0 = st0 * kt0;
+      w0 = ((r0 & 0x87878787u) * 0x11u + r0) ^ 0x80808080u;
+      const uint32_t r1 = st1 * kt1;
+      w1 = ((r1 & 0x87878787u) * 0x11u + r1) ^ 0x80808080u;
+    }
+    isum = kps::keel::gpu_compat::dot4_i8(xq.x, w0, isum);
+    isum = kps::keel::gpu_compat::dot4_i8(xq.y, w1, isum);
+  }
+  return isum;
+}
+
 template <int CODE_ID>
 __device__ __forceinline__ void muse_fitq2_gemv_m1_body(
     const uint32_t* __restrict__ row_tiles0,
     const uint32_t* __restrict__ row_tiles1,
     const int8_t* __restrict__ x_q8,
     const float2* __restrict__ x_ds,
+    uint32_t* __restrict__ sw,
     int32_t n_ksup,
     int32_t wave,
+    int32_t lane,
     int32_t l16,
     int32_t lhi,
     float& acc0,
     float& acc1) noexcept {
+  if (wave >= n_ksup) return;
   constexpr uint32_t kTW = (CODE_ID == 0) ? 16u : (CODE_ID == 1) ? 20u : (CODE_ID == 2) ? 24u : 28u;
+  constexpr size_t kSupU32 = static_cast<size_t>(kTW) * 8u;
   constexpr float kBias = (CODE_ID == 3) ? 0.0f : kps::keel::muse_fitq2::kSyAvBiasI8;
+
+  // Precompute all bit-window indices & trellis multipliers once per wave lane (0 loop overhead).
   const uint32_t p0 = static_cast<uint32_t>(lhi << 1);
   const uint32_t p1 = p0 + 1u;
-  const int32_t half_off = lhi << 3;
+  const uint32_t t0 = (static_cast<uint32_t>(l16) << 2) | p0;
+  const uint32_t t1 = t0 + 1u;
+  constexpr uint32_t kS = (CODE_ID == 0) ? 8u : (CODE_ID == 1) ? 10u : (CODE_ID == 2) ? 12u : 6u;
+  constexpr uint32_t kW = (CODE_ID == 0) ? 16u : (CODE_ID == 1) ? 20u : (CODE_ID == 2) ? 24u : 12u;
+  constexpr uint32_t kWin = (CODE_ID == 3) ? 24u : 32u;
+  constexpr uint32_t kTotalBits = 64u * kS;
+  const uint32_t eb0 = (t0 + 1u) * kS;
+  const uint32_t sb0 = (eb0 >= kWin) ? (eb0 - kWin) : (eb0 + (kTotalBits - kWin));
+  const uint32_t w0_0 = sb0 >> 5;
+  const uint32_t bo_0 = sb0 & 31u;
+  const uint32_t w1_0 = (bo_0 == 0u) ? w0_0 : ((w0_0 + 1u == kW) ? 0u : (w0_0 + 1u));
+  const uint32_t eb1 = (t1 + 1u) * kS;
+  const uint32_t sb1 = (eb1 >= kWin) ? (eb1 - kWin) : (eb1 + (kTotalBits - kWin));
+  const uint32_t w0_1 = sb1 >> 5;
+  const uint32_t bo_1 = sb1 & 31u;
+  const uint32_t w1_1 = (bo_1 == 0u) ? w0_1 : ((w0_1 + 1u == kW) ? 0u : (w0_1 + 1u));
+  const bool sel_a = (w0_1 == w0_0);
+  const uint32_t kt0 = (CODE_ID == 3)
+      ? ((p0 == 0u) ? 0xA4B0A0D3u : 0x67BC822Du)
+      : ((p0 == 0u) ? 0x229C08B7u : 0x1CBE79B1u);
+  const uint32_t kt1 = (CODE_ID == 3)
+      ? ((p0 == 0u) ? 0x56A38BFBu : 0xED744423u)
+      : ((p0 == 0u) ? 0x1721C301u : 0xEF93FDEDu);
+  const uint32_t fsh0 = p0 << 1u;
+  const uint32_t fsh1 = p1 << 1u;
+  const bool has1 = (row_tiles1 != nullptr);
+  uint32_t* sx = sw + kSupU32;
 
-  for (int32_t ks = wave; ks < n_ksup; ks += 8) {
-    const float2 ds = x_ds[ks];
-    const int8_t* xk = x_q8 + (ks << 7) + half_off;
-    const uint32_t* tbase0 = row_tiles0 + static_cast<size_t>(ks * 8) * kTW;
-    const uint32_t* tbase1 = (row_tiles1 != nullptr) ? (row_tiles1 + static_cast<size_t>(ks * 8) * kTW) : nullptr;
-    int32_t isum0 = 0, isum1 = 0;
+  Fitq2KSupWords<CODE_ID> next0 =
+      muse_fitq2_load_ksup_vec<CODE_ID>(row_tiles0 + static_cast<size_t>(wave) * kSupU32, lane);
+  Fitq2KSupWords<CODE_ID> next1{};
+  if (has1) {
+    next1 = muse_fitq2_load_ksup_vec<CODE_ID>(row_tiles1 + static_cast<size_t>(wave) * kSupU32, lane);
+  }
+
 #pragma unroll 1
-    for (int32_t S = 0; S < 8; ++S) {
-      const uint2 xv = *reinterpret_cast<const uint2*>(xk + (S << 4));
-      const uint32_t* tw0 = tbase0 + static_cast<size_t>(S) * kTW;
-      const uint32_t w00 = muse_fitq2_decode_step_i8x4<CODE_ID>(tw0, static_cast<uint32_t>(l16), p0);
-      const uint32_t w01 = muse_fitq2_decode_step_i8x4<CODE_ID>(tw0, static_cast<uint32_t>(l16), p1);
-      isum0 = kps::keel::gpu_compat::dot4_i8(xv.x, w00, isum0);
-      isum0 = kps::keel::gpu_compat::dot4_i8(xv.y, w01, isum0);
-      if (tbase1 != nullptr) {
-        const uint32_t* tw1 = tbase1 + static_cast<size_t>(S) * kTW;
-        const uint32_t w10 = muse_fitq2_decode_step_i8x4<CODE_ID>(tw1, static_cast<uint32_t>(l16), p0);
-        const uint32_t w11 = muse_fitq2_decode_step_i8x4<CODE_ID>(tw1, static_cast<uint32_t>(l16), p1);
-        isum1 = kps::keel::gpu_compat::dot4_i8(xv.x, w10, isum1);
-        isum1 = kps::keel::gpu_compat::dot4_i8(xv.y, w11, isum1);
+  for (int32_t ks = wave; ks < n_ksup; ks += 8) {
+    const Fitq2KSupWords<CODE_ID> cur0 = next0;
+    const Fitq2KSupWords<CODE_ID> cur1 = next1;
+    // Consume L0-cached x_lane, ds, and cur0 into wave-private LDS BEFORE issuing the
+    // conditional GDDR6 prefetches for ks+8 so loadcnt NEVER stalls on next0/next1!
+    sx[lane] = reinterpret_cast<const uint32_t*>(x_q8 + (ks << 7))[lane];
+    if (lane == 0) {
+      *reinterpret_cast<float2*>(sx + 32) = x_ds[ks];
+    }
+    muse_fitq2_store_ksup_lds<CODE_ID>(sw, cur0, lane);
+    if (ks + 8 < n_ksup) {
+      next0 = muse_fitq2_load_ksup_vec<CODE_ID>(
+          row_tiles0 + static_cast<size_t>(ks + 8) * kSupU32, lane);
+      if (has1) {
+        next1 = muse_fitq2_load_ksup_vec<CODE_ID>(
+            row_tiles1 + static_cast<size_t>(ks + 8) * kSupU32, lane);
       }
     }
+
+    muse_fitq2_wave_lds_sync();
+    const float2 ds = *reinterpret_cast<const float2*>(sx + 32);
+    const int32_t isum0 = muse_fitq2_eval_ksup_lds<CODE_ID>(
+        sw, sx, static_cast<uint32_t>(l16), static_cast<uint32_t>(lhi),
+        w0_0, w1_0, bo_0, w1_1, bo_1, sel_a, kt0, kt1, fsh0, fsh1);
     acc0 = fmaf(ds.x, static_cast<float>(isum0), acc0);
-    if (tbase1 != nullptr) acc1 = fmaf(ds.x, static_cast<float>(isum1), acc1);
     if constexpr (CODE_ID != 3) {
-      if (lhi == 0) {
-        acc0 = fmaf(kBias, ds.y, acc0);
-        if (tbase1 != nullptr) acc1 = fmaf(kBias, ds.y, acc1);
+      if (lhi == 0) acc0 = fmaf(kBias, ds.y, acc0);
+    }
+
+    if (has1) {
+      muse_fitq2_wave_lds_sync();
+      muse_fitq2_store_ksup_lds<CODE_ID>(sw, cur1, lane);
+      muse_fitq2_wave_lds_sync();
+      const int32_t isum1 = muse_fitq2_eval_ksup_lds<CODE_ID>(
+          sw, sx, static_cast<uint32_t>(l16), static_cast<uint32_t>(lhi),
+          w0_0, w1_0, bo_0, w1_1, bo_1, sel_a, kt0, kt1, fsh0, fsh1);
+      acc1 = fmaf(ds.x, static_cast<float>(isum1), acc1);
+      if constexpr (CODE_ID != 3) {
+        if (lhi == 0) acc1 = fmaf(kBias, ds.y, acc1);
       }
     }
+    muse_fitq2_wave_lds_sync();
   }
 }
 
@@ -530,17 +722,19 @@ __device__ __forceinline__ void muse_fitq2_gemv_m1_dispatch(
     const uint32_t* __restrict__ row_tiles1,
     const int8_t* __restrict__ x_q8,
     const float2* __restrict__ x_ds,
+    uint32_t* __restrict__ sw,
     int32_t n_ksup,
     int32_t wave,
+    int32_t lane,
     int32_t l16,
     int32_t lhi,
     float& acc0,
     float& acc1) noexcept {
   switch (code_id) {
-    case 0: muse_fitq2_gemv_m1_body<0>(row_tiles0, row_tiles1, x_q8, x_ds, n_ksup, wave, l16, lhi, acc0, acc1); break;
-    case 1: muse_fitq2_gemv_m1_body<1>(row_tiles0, row_tiles1, x_q8, x_ds, n_ksup, wave, l16, lhi, acc0, acc1); break;
-    case 2: muse_fitq2_gemv_m1_body<2>(row_tiles0, row_tiles1, x_q8, x_ds, n_ksup, wave, l16, lhi, acc0, acc1); break;
-    default: muse_fitq2_gemv_m1_body<3>(row_tiles0, row_tiles1, x_q8, x_ds, n_ksup, wave, l16, lhi, acc0, acc1); break;
+    case 0: muse_fitq2_gemv_m1_body<0>(row_tiles0, row_tiles1, x_q8, x_ds, sw, n_ksup, wave, lane, l16, lhi, acc0, acc1); break;
+    case 1: muse_fitq2_gemv_m1_body<1>(row_tiles0, row_tiles1, x_q8, x_ds, sw, n_ksup, wave, lane, l16, lhi, acc0, acc1); break;
+    case 2: muse_fitq2_gemv_m1_body<2>(row_tiles0, row_tiles1, x_q8, x_ds, sw, n_ksup, wave, lane, l16, lhi, acc0, acc1); break;
+    default: muse_fitq2_gemv_m1_body<3>(row_tiles0, row_tiles1, x_q8, x_ds, sw, n_ksup, wave, lane, l16, lhi, acc0, acc1); break;
   }
 }
 
@@ -560,6 +754,9 @@ __device__ __forceinline__ void muse_fitq2_gemv_m1_entry(
   const int32_t num_wg_x = (tiles_r + 1) >> 1;
   if (static_cast<int32_t>(blockIdx.x) >= num_wg_x) return;
 
+  constexpr int32_t kWaveWords =
+      ((FIXED_CODE == 0) ? 128 : (FIXED_CODE == 1) ? 160 : (FIXED_CODE == 2) ? 192 : 224) + 34;
+  __shared__ uint32_t s_w[8][kWaveWords];
   __shared__ float s_part[8][32];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
@@ -580,9 +777,11 @@ __device__ __forceinline__ void muse_fitq2_gemv_m1_entry(
     const uint32_t* r1 = (tr1 < tiles_r) ? (r0 + row_stride_u32) : nullptr;
     float acc0 = 0.0f, acc1 = 0.0f;
     if constexpr (FIXED_CODE >= 0) {
-      muse_fitq2_gemv_m1_body<FIXED_CODE>(r0, r1, x_q8, x_ds, n_ksup, wave, l16, lhi, acc0, acc1);
+      muse_fitq2_gemv_m1_body<FIXED_CODE>(
+          r0, r1, x_q8, x_ds, s_w[wave], n_ksup, wave, lane, l16, lhi, acc0, acc1);
     } else {
-      muse_fitq2_gemv_m1_dispatch(cid, r0, r1, x_q8, x_ds, n_ksup, wave, l16, lhi, acc0, acc1);
+      muse_fitq2_gemv_m1_dispatch(
+          cid, r0, r1, x_q8, x_ds, s_w[wave], n_ksup, wave, lane, l16, lhi, acc0, acc1);
     }
 #if defined(__CUDACC__)
     acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 16, 32);
@@ -624,7 +823,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_muse_fitq2_t3p5_gemv_m1(
   muse_fitq2_gemv_m1_entry<3>(tiles, s_eff, x_q8, x_ds, y_out, N, K_pad, dst_col_off, 3, add_mode);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4) k_muse_fitq2_gemv_m1(
+extern "C" __global__ void __launch_bounds__(256, 2) k_muse_fitq2_gemv_m1(
     const uint32_t* __restrict__ tiles, const float* __restrict__ s_eff,
     const int8_t* __restrict__ x_q8, const float2* __restrict__ x_ds,
     float* __restrict__ y_out, int32_t N, int32_t K_pad, int32_t dst_col_off, int32_t code_id, int32_t add_mode) {
@@ -646,6 +845,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_muse_fitq2_gemv_m1_pair(
   const int32_t wg_x = static_cast<int32_t>(blockIdx.x);
   if (wg_x >= n_wg0 + n_wg1) return;
 
+  __shared__ uint32_t s_w[8][258];
   __shared__ float s_part[8][32];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
@@ -668,7 +868,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_muse_fitq2_gemv_m1_pair(
   const float* se = is_m0 ? s_eff0 : s_eff1;
 
   float acc0 = 0.0f, acc1 = 0.0f;
-  muse_fitq2_gemv_m1_dispatch(cid, r0, r1, x_q8, x_ds, n_ksup, wave, l16, lhi, acc0, acc1);
+  muse_fitq2_gemv_m1_dispatch(cid, r0, r1, x_q8, x_ds, s_w[wave], n_ksup, wave, lane, l16, lhi, acc0, acc1);
 #if defined(__CUDACC__)
   acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 16, 32);
   acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 16, 32);
