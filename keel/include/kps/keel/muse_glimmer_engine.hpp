@@ -2090,7 +2090,7 @@ class MuseGlimmerEngine {
     std::vector<float> topk_probs;
   };
 
-#if ANNUL_MUSE_HAS_GPU && defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if ANNUL_MUSE_HAS_GPU
   bool capture_solospec_teacher_row(
       std::span<const int32_t> tokens,
       int32_t p0,
