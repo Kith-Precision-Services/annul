@@ -83,7 +83,7 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
       << "  --elastic-global-kv            Grow full-attention KV per occupied slot (default: on)\n"
       << "  --no-elastic-global-kv         Eagerly allocate full-attention KV for all slots up front\n"
-      << "  --prefill-chunk <N>            Prefill subchunk rows 1..64 (default: 64)\n"
+      << "  --prefill-chunk <N>            Prefill subchunk rows 1..512 (default: 512 on Vulkan, 64 otherwise)\n"
       << "  --alias <name>                 Served model ID alias (default: kith-nano-v3)\n"
       << "  --serve-id <id>                Serve instance ID (default: annul-nano-serve)\n"
       << "  --assets-dir <dir>             Optional directory for triggers.json/route_profile.json\n"
@@ -266,11 +266,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       int64_t n = 0;
-      if (!parse_i64(v, n) || n < 1 || n > 64) {
-        err = "invalid --prefill-chunk (expected 1..64): " + std::string(v);
+      if (!parse_i64(v, n) || n < 1 || n > 512) {
+        err = "invalid --prefill-chunk (expected 1..512): " + std::string(v);
         return false;
       }
       opts.srv.prefill_chunk = static_cast<int32_t>(n);
+      opts.srv.prefill_chunk_explicit = true;
     } else if (arg == "--alias") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
