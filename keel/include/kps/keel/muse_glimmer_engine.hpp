@@ -4878,6 +4878,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* lora_up_add = nullptr;
     const GpuKernelInfo* lora_down_m16 = nullptr;
     const GpuKernelInfo* lora_up_add_m16 = nullptr;
+    const GpuKernelInfo* lora_down_wmma = nullptr;
+    const GpuKernelInfo* lora_up_add_wmma = nullptr;
     const GpuKernelInfo* lora_down_f32 = nullptr;
     const GpuKernelInfo* lora_up_add_f32 = nullptr;
     const GpuKernelInfo* solospec_soft_embed = nullptr;
@@ -5189,6 +5191,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_tail_fusion_copy_from_path", k_.tf_copy_from_path);
     (void)try_find_sub("k_muse_lora_down_m16", k_.lora_down_m16);
     (void)try_find_sub("k_muse_lora_up_add_m16", k_.lora_up_add_m16);
+    (void)try_find_sub("k_muse_lora_down_wmma", k_.lora_down_wmma);
+    (void)try_find_sub("k_muse_lora_up_add_wmma", k_.lora_up_add_wmma);
     (void)try_find_sub("k_muse_solospec_refine_soft_carry", k_.solospec_refine_soft_carry);
     (void)try_find_sub("k_muse_litetree_embed_cb", k_.litetree_embed_cb);
     (void)try_find_sub("k_muse_litetree_ctx_proj", k_.litetree_ctx_proj);
@@ -11365,15 +11369,30 @@ class MuseGlimmerEngine {
                       },
                       err);
 #else
-    const bool use_m16 = (site.w_fmt != 2u) && (M > 8) && (site.rank <= 256) &&
+    const bool use_wmma = (site.w_fmt == 0u) && (M >= 16) && (M <= 64) &&
+                          (site.rank > 0) && (site.rank <= 256) &&
+                          ((site.rank & 15) == 0) && ((site.in_dim & 15) == 0) &&
+                          ((site.out_dim & 15) == 0) &&
+                          (k_.lora_down_wmma != nullptr) && (k_.lora_up_add_wmma != nullptr);
+    const bool use_m16 = !use_wmma && (site.w_fmt != 2u) && (M > 8) && (site.rank <= 256) &&
                          (k_.lora_down_m16 != nullptr) && (k_.lora_up_add_m16 != nullptr);
-    const GpuKernelInfo* k_down = use_m16 ? k_.lora_down_m16
-                                          : ((site.w_fmt == 2u) ? k_.lora_down_f32 : k_.lora_down);
-    const GpuKernelInfo* k_up = use_m16 ? k_.lora_up_add_m16
-                                        : ((site.w_fmt == 2u) ? k_.lora_up_add_f32 : k_.lora_up_add);
-    const uint32_t m_tiles = use_m16 ? static_cast<uint32_t>((M + 15) / 16)
-                                     : static_cast<uint32_t>((M + 7) / 8);
-    return burst.emit(k_down, static_cast<uint32_t>(site.rank), m_tiles, 1, 256, 1, 1,
+    const GpuKernelInfo* k_down = use_wmma
+                                      ? k_.lora_down_wmma
+                                      : (use_m16 ? k_.lora_down_m16
+                                                 : ((site.w_fmt == 2u) ? k_.lora_down_f32 : k_.lora_down));
+    const GpuKernelInfo* k_up = use_wmma
+                                    ? k_.lora_up_add_wmma
+                                    : (use_m16 ? k_.lora_up_add_m16
+                                               : ((site.w_fmt == 2u) ? k_.lora_up_add_f32 : k_.lora_up_add));
+    const uint32_t down_gx = use_wmma ? static_cast<uint32_t>(site.rank / 16)
+                                      : static_cast<uint32_t>(site.rank);
+    const uint32_t up_gx = use_wmma ? static_cast<uint32_t>((site.out_dim + 31) / 32)
+                                    : static_cast<uint32_t>((site.out_dim + 15) / 16);
+    const uint32_t m_tiles = use_wmma ? 1u
+                                      : (use_m16 ? static_cast<uint32_t>((M + 15) / 16)
+                                                 : static_cast<uint32_t>((M + 7) / 8));
+    const uint16_t up_bx = use_wmma ? 256u : 128u;
+    return burst.emit(k_down, down_gx, m_tiles, 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(x_f32_va, err) &&
                                kp.push_ptr(x_f16_va, err) &&
@@ -11384,8 +11403,7 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(site.rank, err);
                       },
                       err) &&
-           burst.emit(k_up, static_cast<uint32_t>((site.out_dim + 15) / 16),
-                      m_tiles, 1, 128, 1, 1,
+           burst.emit(k_up, up_gx, m_tiles, 1, up_bx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(scratch_buf_.va + sc_.lora_z_off, err) &&
                                kp.push_ptr(site.b_va, err) &&
@@ -11988,8 +12006,10 @@ class MuseGlimmerEngine {
           (fused_verify->per_stream_rows >= 8) && ((fused_verify->per_stream_rows % 8) == 0)) ||
          batched_bidir_shared_ok);
     const bool use_graph_meta = (M <= kMaxGraphTokens || has_tree64 || is_batched_bidir) && !is_prefill_fa2;
-    const bool graph_eligible = opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
-                                ((M <= kMaxGraphTokens) || has_tree64) && use_wmma_attn && !is_prefill_fa2;
+    const bool graph_eligible =
+        opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
+        ((M <= kMaxGraphTokens) || has_tree64 || (is_batched_bidir && M <= kMaxTreeGraphTokens)) &&
+        use_wmma_attn && !is_prefill_fa2;
 
     // Compute runtime n_splits and bucket for graph capture / dynamic dispatch.
     int32_t max_possible_seq = prepopulated_gpu_tree ? prepopulated_max_seq : (max_batch_pos + 1);
