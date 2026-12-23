@@ -298,6 +298,7 @@ struct MuseInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 131072;
   int32_t max_batch = 512;
+  bool auto_max_batch_uma = false; // Auto-promote max_batch -> 2048 ONLY on large UMA AQL hosts (>=40 GiB RAM), never discrete VRAM
   int32_t max_logit_rows = 0;      // 0 = auto (max(32, max_slots)); set >32 for linear verify >32
   int32_t max_slots = 4;
   int32_t slot_idle_ttl_s = kDefaultSlotIdleTtlS;
@@ -537,6 +538,17 @@ class MuseGlimmerEngine {
 
   [[nodiscard]] bool lm_head_shortlist_active() const noexcept { return sl_ready_; }
   [[nodiscard]] int32_t lm_head_shortlist_k() const noexcept { return sl_k2_; }
+  [[nodiscard]] int32_t max_batch() const noexcept { return opts_.max_batch; }
+  [[nodiscard]] static int32_t resolve_auto_max_batch(
+      int32_t requested_max_batch,
+      bool auto_uma,
+      bool is_discrete_gpu,
+      size_t host_avail_ram_bytes) noexcept {
+    if (auto_uma && !is_discrete_gpu && host_avail_ram_bytes >= (40ull << 30)) {
+      return std::max<int32_t>(requested_max_batch, 2048);
+    }
+    return requested_max_batch;
+  }
   [[nodiscard]] int32_t max_logit_rows() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
     return static_cast<int32_t>(logit_cap_);
@@ -956,6 +968,9 @@ class MuseGlimmerEngine {
       kfd_.reset();
       return false;
     }
+    opts_.max_batch = resolve_auto_max_batch(
+        opts_.max_batch, opts_.auto_max_batch_uma, kfd_->is_discrete_vram(),
+        query_host_avail_ram_bytes());
     if (opts_.hsaco_path.empty()) {
       err = "MuseInitOptions::hsaco_path is required for Catalyst-AQL";
       shutdown();
@@ -8096,6 +8111,18 @@ class MuseGlimmerEngine {
   void reconcile_kv_pool_limit_after_dflash2() noexcept {
     update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
   }
+  // Under auto elastic-KV headroom, re-probe live free VRAM/RAM right before
+  // eviction so transient boot-time VRAM consumers never lock in an artificially
+  // small pool cap for the lifetime of the server.
+  void refresh_auto_kv_pool_limit_if_needed(size_t extra_bytes) noexcept {
+    if (!opts_.elastic_kv || opts_.kv_pool_bytes > 0u || opts_.kv_pool_tokens > 0 ||
+        opts_.min_free_ram_mib <= 0 || kv_pool_limit_bytes_ == 0u) {
+      return;
+    }
+    if (kv_resident_bytes() + extra_bytes > kv_pool_limit_bytes_) {
+      update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
+    }
+  }
   size_t slot_total_kv_resident_bytes(const MuseSlotState& s) const noexcept {
     const size_t full_b = opts_.elastic_kv
                               ? slot_full_resident_bytes(s)
@@ -8660,6 +8687,7 @@ class MuseGlimmerEngine {
 
   bool back_kv_pair(int32_t sid, muse_kv::Hold hold, size_t bytes,
                     GpuBuf& k, GpuBuf& v, std::string& err) {
+    refresh_auto_kv_pool_limit_if_needed(2u * bytes);
     return muse_kv::back_pair(bytes, opts_.elastic_kv ? kv_pool_limit_bytes_ : 0u, k, v,
         [this] { return kv_resident_bytes(); },
         [&] { return reclaim_idle_kv(sid, hold); },
@@ -8699,6 +8727,7 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       page_delta = 2u * static_cast<size_t>(g.n_layers) * g.page_layer_bytes;
 #endif
+      refresh_auto_kv_pool_limit_if_needed(page_delta);
       auto reclaim = [&] { return reclaim_idle_kv(slot_id, hold); };
       if (!muse_kv::reserve(page_delta, kv_pool_limit_bytes_,
                             [this] { return kv_resident_bytes(); }, reclaim, err)) return false;

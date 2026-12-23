@@ -220,6 +220,23 @@ void test_kv_pool_accounting() {
     const size_t cuda_tight = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
         0, 0, true, 2048, kSlots, kCtx, kPerTok, kFixedWithDf, 1600u * kMiB, true);
     assert(cuda_tight == 800u * kMiB);
+
+    // 5. Auto max_batch UMA guard: UMA >=40 GiB promotes 512 -> 2048,
+    //    while discrete 32 GiB VRAM GPU inside a 256 GiB host MUST stay 512!
+    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, true, /*is_discrete=*/false, 96u * kGiB) == 2048);
+    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, true, /*is_discrete=*/true, 230u * kGiB) == 512);
+    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, false, /*is_discrete=*/false, 96u * kGiB) == 512);
+    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, true, /*is_discrete=*/false, 32u * kGiB) == 512);
+
+    // 6. Transient boot-dip recovery on discrete 32 GiB R9700:
+    //    If another process momentarily holds ~10 GiB at boot (7.5 GiB free -> 5.5 GiB limit),
+    //    re-probing (raw_free + resident_kv = 19.5 GiB) recovers the full 17.5 GiB pool limit!
+    const size_t boot_dip_lim = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, 0, true, 2048, kSlots, kCtx, kPerTok, kFixedWithDf, 7680u * kMiB, true);
+    assert(boot_dip_lim == 5632u * kMiB);
+    const size_t recovered_lim = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, 0, true, 2048, kSlots, kCtx, kPerTok, kFixedWithDf, 19968u * kMiB, true);
+    assert(recovered_lim == 17920u * kMiB);
   }
   std::printf("[kv-pool-accounting] PASS\n");
 }
