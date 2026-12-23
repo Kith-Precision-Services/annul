@@ -5298,6 +5298,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fitq2_t3_dpas32_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_dpas32_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3_dpas64_iu4 = nullptr;
+    const GpuKernelInfo* fitq2_dpas128_iu4 = nullptr;
+    const GpuKernelInfo* fitq2_t3_dpas128_iu4 = nullptr;
+    const GpuKernelInfo* fitq2_t3p5_dpas128_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4 = nullptr;
 #endif
     const GpuKernelInfo* copy_cols_f32 = nullptr;
@@ -5586,8 +5589,13 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_t3_dpas32_iu4", k_.fitq2_t3_dpas32_iu4);
     (void)try_find_sub("k_muse_fitq2_t3p5_dpas32_iu4", k_.fitq2_t3p5_dpas32_iu4);
     (void)try_find_sub("k_muse_fitq2_t3_dpas64_iu4", k_.fitq2_t3_dpas64_iu4);
+    (void)try_find_sub("k_muse_fitq2_dpas128_iu4", k_.fitq2_dpas128_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3_dpas128_iu4", k_.fitq2_t3_dpas128_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3p5_dpas128_iu4", k_.fitq2_t3p5_dpas128_iu4);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4",
                        k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4",
+                       k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4);
     loop_kernels_ready_ =
         try_find_sub("k_muse_loop_copy_rms", k_.loop_copy_rms) &&
         try_find_sub("k_muse_loop_messages", k_.loop_messages) &&
@@ -10860,19 +10868,28 @@ class MuseGlimmerEngine {
     }
 
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    if (fitq2_ze_cur_iu4_ && M >= 128 && k_.fitq2_dpas32_iu4 != nullptr) {
-      const bool use_iu4_m64 = (cid == 2 && k_.fitq2_t3_dpas64_iu4 != nullptr);
-      const GpuKernelInfo* ik = use_iu4_m64
-          ? k_.fitq2_t3_dpas64_iu4
-          : ((cid == 2 && k_.fitq2_t3_dpas32_iu4 != nullptr)
-                 ? k_.fitq2_t3_dpas32_iu4
-                 : ((cid == 3 && k_.fitq2_t3p5_dpas32_iu4 != nullptr)
-                        ? k_.fitq2_t3p5_dpas32_iu4
-                        : k_.fitq2_dpas32_iu4));
-      const int32_t m_tile_iu4 = use_iu4_m64 ? 64 : 32;
+    if (fitq2_ze_cur_iu4_ && M >= 128 &&
+        (k_.fitq2_dpas128_iu4 != nullptr || k_.fitq2_dpas32_iu4 != nullptr)) {
+      const bool use_iu4_m128 = (k_.fitq2_dpas128_iu4 != nullptr);
+      const bool use_iu4_m64 = (!use_iu4_m128 && cid == 2 && k_.fitq2_t3_dpas64_iu4 != nullptr);
+      const GpuKernelInfo* ik = use_iu4_m128
+          ? ((cid == 2 && k_.fitq2_t3_dpas128_iu4 != nullptr)
+                 ? k_.fitq2_t3_dpas128_iu4
+                 : ((cid == 3 && k_.fitq2_t3p5_dpas128_iu4 != nullptr)
+                        ? k_.fitq2_t3p5_dpas128_iu4
+                        : k_.fitq2_dpas128_iu4))
+          : (use_iu4_m64
+                 ? k_.fitq2_t3_dpas64_iu4
+                 : ((cid == 2 && k_.fitq2_t3_dpas32_iu4 != nullptr)
+                        ? k_.fitq2_t3_dpas32_iu4
+                        : ((cid == 3 && k_.fitq2_t3p5_dpas32_iu4 != nullptr)
+                               ? k_.fitq2_t3p5_dpas32_iu4
+                               : k_.fitq2_dpas32_iu4)));
+      const int32_t m_tile_iu4 = use_iu4_m128 ? 128 : (use_iu4_m64 ? 64 : 32);
+      const uint16_t bx_iu4 = use_iu4_m128 ? 256u : 64u;
       const uint32_t gx_iu4 = static_cast<uint32_t>((logical_N + 63) / 64);
       const uint32_t gy_iu4 = static_cast<uint32_t>((M + m_tile_iu4 - 1) / m_tile_iu4);
-      return burst.emit(ik, gx_iu4, gy_iu4, 1, 64, 1, 1,
+      return burst.emit(ik, gx_iu4, gy_iu4, 1, bx_iu4, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                  kp.push_ptr(x_q8_va, err) && kp.push_ptr(x_ds_va, err) &&
@@ -14807,7 +14824,11 @@ class MuseGlimmerEngine {
 #else
               const GpuKernelInfo* fa2_k = k_.gqa16_prefill_fa2_tq4;
               const uint32_t gx_tq4 = gx_fa2;
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+              const uint16_t bx_tq4 = 256u;
+#else
               const uint16_t bx_tq4 = 128u;
+#endif
 #endif
               if (!emit(fa2_k, gx_tq4, gy_fa2, 1, bx_tq4, 1, 1,
                         [&](GpuArgPacker& kp) {
@@ -14857,7 +14878,12 @@ class MuseGlimmerEngine {
                 attn_fitq2_is_s4 = true;
               } else
 #endif
-              if (!emit(k_.gqa16_prefill_fa2, gx_fa2, gy_fa2, 1, 128, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+              const uint16_t bx_fa2_fp16 = 256u;
+#else
+              const uint16_t bx_fa2_fp16 = 128u;
+#endif
+              if (!emit(k_.gqa16_prefill_fa2, gx_fa2, gy_fa2, 1, bx_fa2_fp16, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
                                  kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
@@ -16045,7 +16071,8 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
           if (fitq2_ze_cur_iu4_ && M >= 128 &&
               k_.fitq2_prep_x_s4 != nullptr &&
-              k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4 != nullptr &&
+              (k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4 != nullptr ||
+               k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4 != nullptr) &&
               dl.is_mixa_split &&
               dl.mixa_ffn_gate.kind == DevMatKind::Fitq2 &&
               dl.mixa_ffn_up.kind == DevMatKind::Fitq2 &&
@@ -16068,6 +16095,12 @@ class MuseGlimmerEngine {
             const uint64_t x_ds_dn = x_q4_dn +
                 ((((static_cast<size_t>(M) * static_cast<size_t>(H)) >> 1) + 255u) & ~size_t{255u});
             const uint32_t prep_gx = static_cast<uint32_t>(((K_pad >> 7) + 7) / 8);
+            const bool use_ze_mlp_m64 = (k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4 != nullptr);
+            const GpuKernelInfo* ze_mlp_k = use_ze_mlp_m64
+                ? k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4
+                : k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4;
+            const int32_t ze_mlp_mt = use_ze_mlp_m64 ? 64 : 32;
+            const uint16_t ze_mlp_bx = use_ze_mlp_m64 ? 256u : 128u;
             if (!emit(k_.fitq2_prep_x_s4, prep_gx, static_cast<uint32_t>(M), 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
@@ -16079,9 +16112,9 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(K_pad, err) &&
                                kp.push<float>(iu4_clip, err);
                       }) ||
-                !emit(k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4,
+                !emit(ze_mlp_k,
                       static_cast<uint32_t>(H / 128),
-                      static_cast<uint32_t>((M + 31) / 32), 1, 128, 1, 1,
+                      static_cast<uint32_t>((M + ze_mlp_mt - 1) / ze_mlp_mt), 1, ze_mlp_bx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dl.mixa_ffn_gate.va, err) &&
                                kp.push_ptr(dl.mixa_ffn_gate.sc_va, err) &&

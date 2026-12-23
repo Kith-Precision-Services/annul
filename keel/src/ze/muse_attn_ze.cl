@@ -945,214 +945,297 @@ __kernel void k_muse_gqa16_flash_reduce_gate_meta(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Prefill FA2 (FP16 & TQ4): Grid (n_kv * ((G+3)/4), (M+15)/16, 1), Local 128
-//    Each WG handles 4 Q-heads x 16 tokens; loads each KV token ONCE into SLM
-//    and shares it across all 4 Q-heads x 16 tokens (64x KV reuse!).
+// 4. Prefill FA2 DPAS.f16 (FP16 & TQ4): Grid (n_kv * ((G+3)/4), (M+15)/16, 1), Local 256
+//    16 subgroups = 4 Q-heads x 2 M-halves x 2 D-halves (64 output dims/sg).
+//    Zero 4x KV re-read, coalesced uint TQ4 loads, native Xe2 DPAS.f16 Q@K^T & P@V.
 // ---------------------------------------------------------------------------
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_prefill_fa2(
-    __global const float* qkvg,
-    __global const ushort* k_cache,
-    __global const ushort* v_cache,
-    __global float* out_f32,
-    __global ushort* out_f16,
-    __global ushort* out_bf16,
-    int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap) {
-  if (head_dim != 128 || M <= 0) return;
-  int G = n_heads / n_kv;
-  int g_grp_cnt = (G + 3) / 4;
-  int bx = (int)get_group_id(0);
-  int kvh = bx / g_grp_cnt;
-  int g_grp = bx - kvh * g_grp_cnt;
-  int q_base_m = (int)get_group_id(1) * 16;
-  int q_cnt = min(16, M - q_base_m);
-  if (kvh >= n_kv || q_cnt <= 0) return;
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
-  int tid = (int)get_local_id(0);
-  int sg = tid >> 4;   // 0..7
-  int lane = tid & 15; // 0..15 (8 dims/lane)
-  int qdim = n_heads * 128;
-  int kvdim = n_kv * 128;
-  int stride = 2 * qdim + 2 * kvdim;
-  float scale = rsqrt(128.0f) * ZE_LOG2E;
-
-  int t_end_max = pos0 + q_base_m + q_cnt;
-  int t_start_min = (swa_window > 0 && (pos0 + q_base_m + 1) > swa_window)
-                        ? (pos0 + q_base_m + 1 - swa_window)
-                        : 0;
-
-  __local float sK[4][128], sV[4][128];
-  // 8 subgroups handle 4 Q-heads x 2 token-halves (each sg processes 8 tokens of 1 Q-head?
-  // Even simpler & zero spills: loop over the 4 Q-heads (2 passes of 2 Q-heads? No, 8 sg ->
-  // assign 1 subgroup = (h_local in 0..3, m_half in 0..1), loop 8 tokens per m_half!)
-  int h_loc = sg >> 1;      // 0..3
-  int m_half = sg & 1;      // 0..1 (tokens 0..7 or 8..15)
-  int gh = g_grp * 4 + h_loc;
-  int qh = kvh * G + gh;
-  int active_h = (gh < G);
-
-  // Process 8 tokens per subgroup in 4 passes of 2 tokens (0 spills, identical to wmma_attn_gate!)
-  for (int m_sub = 0; m_sub < 8; m_sub += 2) {
-    int m_off = m_half * 8 + m_sub;
-    float q0[8], q1[8], o0[8], o1[8];
-    int p0 = pos0 + q_base_m + m_off + 0;
-    int p1 = pos0 + q_base_m + m_off + 1;
-    int v0 = active_h && (m_off + 0 < q_cnt);
-    int v1 = active_h && (m_off + 1 < q_cnt);
-    for (int i = 0; i < 8; ++i) {
-      int d = lane * 8 + i;
-      q0[i] = v0 ? (qkvg[(size_t)(q_base_m + m_off + 0) * (size_t)stride + (size_t)qh * 128u + d] * scale) : 0.0f;
-      q1[i] = v1 ? (qkvg[(size_t)(q_base_m + m_off + 1) * (size_t)stride + (size_t)qh * 128u + d] * scale) : 0.0f;
-      o0[i] = 0.0f; o1[i] = 0.0f;
+inline void ze_fa2_load_kv_fp16_bx256(
+    __global const ushort* kc,
+    __global const ushort* vc,
+    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap, int tid,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  // 16 tokens x 128 half = 1024 uint32 -> 4 uint32 per thread (256 threads).
+  for (int idx = tid; idx < 1024; idx += 256) {
+    int tok = idx >> 6;
+    int u = idx & 63;
+    uint kv = 0u, vv = 0u;
+    if (tok < cnt) {
+      int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+      size_t off = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)(u << 1);
+      kv = *((__global const uint*)(kc + off));
+      vv = *((__global const uint*)(vc + off));
     }
-    float rm0 = -1e30f, rl0 = 0.0f, rm1 = -1e30f, rl1 = 0.0f;
-    for (int t = t_start_min; t < t_end_max; t += 4) {
-      int cnt = min(4, t_end_max - t);
-      for (int j = 0; j < cnt; ++j) {
-        int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-        ze_load_kv_fp16_slm(k_cache, v_cache, st, kvdim, kvh, tid, sK[j], sV[j]);
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-      for (int j = 0; j < cnt; ++j) {
-        int tj = t + j;
-        int ok0 = v0 && (tj <= p0) && (swa_window <= 0 || tj > p0 - swa_window);
-        int ok1 = v1 && (tj <= p1) && (swa_window <= 0 || tj > p1 - swa_window);
-        ze_gqa16_step_accum(sK[j], sV[j], lane, ok0, ok1, q0, q1, &rm0, &rl0, o0, &rm1, &rl1, o1);
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
+    sK[tok][u] = kv;
+    *((__local uint*)(&sV[tok][u << 1])) = vv;
+  }
+}
+
+inline void ze_fa2_load_kv_tq4_bx256(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap, int tid,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  // 16 tokens x 64 bytes = 256 uint32 -> EXACTLY 1 coalesced uint32 load per thread!
+  int tok = tid >> 4;
+  int u = tid & 15;
+  int d0 = u << 3;
+  if (tok < cnt) {
+    int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+    __global const uchar* krow = kc + (size_t)st * (size_t)tq4_row_bytes;
+    __global const uchar* vrow = vc + (size_t)st * (size_t)tq4_row_bytes;
+    size_t sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+    float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + sc_off)));
+    float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + sc_off)));
+    uint kp = ((__global const uint*)(krow + (size_t)kvh * 64u))[u];
+    uint vp = ((__global const uint*)(vrow + (size_t)kvh * 64u))[u];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      uint sh = (uint)(i << 3);
+      ushort k0 = ze_f32_to_f16(ze_tq4_centroid((kp >> sh) & 15u) * ksc);
+      ushort k1 = ze_f32_to_f16(ze_tq4_centroid((kp >> (sh + 4u)) & 15u) * ksc);
+      ushort v0 = ze_f32_to_f16(ze_tq4_centroid((vp >> sh) & 15u) * vsc);
+      ushort v1 = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh + 4u)) & 15u) * vsc);
+      sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
+      sV[tok][d0 + (i << 1) + 0] = v0;
+      sV[tok][d0 + (i << 1) + 1] = v1;
     }
-    if (v0) {
-      float inv0 = (rl0 > 0.0f) ? (1.0f / rl0) : 0.0f;
-      int m_idx = q_base_m + m_off;
-      __global const float* gp = qkvg + (size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qh * 128u;
-      size_t out_base = (size_t)m_idx * (size_t)qdim + (size_t)qh * 128u;
-      for (int i = 0; i < 8; ++i) {
-        int d = lane * 8 + i;
-        float val = (o0[i] * inv0) * ze_sigmoid(gp[d]);
-        out_f32[out_base + d] = val;
-        if (out_f16) out_f16[out_base + d] = ze_f32_to_f16(val);
-        if (out_bf16) out_bf16[out_base + d] = ze_f32_to_bf16_rn(val);
-      }
-    }
-    if (v1) {
-      float inv1 = (rl1 > 0.0f) ? (1.0f / rl1) : 0.0f;
-      int m_idx = q_base_m + m_off + 1;
-      __global const float* gp = qkvg + (size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qh * 128u;
-      size_t out_base = (size_t)m_idx * (size_t)qdim + (size_t)qh * 128u;
-      for (int i = 0; i < 8; ++i) {
-        int d = lane * 8 + i;
-        float val = (o1[i] * inv1) * ze_sigmoid(gp[d]);
-        out_f32[out_base + d] = val;
-        if (out_f16) out_f16[out_base + d] = ze_f32_to_f16(val);
-        if (out_bf16) out_bf16[out_base + d] = ze_f32_to_bf16_rn(val);
-      }
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      sK[tok][(u << 2) + i] = 0u;
+      sV[tok][d0 + (i << 1) + 0] = 0u;
+      sV[tok][d0 + (i << 1) + 1] = 0u;
     }
   }
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_prefill_fa2_tq4(
-    __global const float* qkvg,
-    __global const uchar* k_cache,
-    __global const uchar* v_cache,
-    __global float* out_f32,
-    __global ushort* out_f16,
-    __global ushort* out_bf16,
-    int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes) {
-  if (head_dim != 128 || M <= 0) return;
-  int G = n_heads / n_kv;
-  int g_grp_cnt = (G + 3) / 4;
-  int bx = (int)get_group_id(0);
-  int kvh = bx / g_grp_cnt;
-  int g_grp = bx - kvh * g_grp_cnt;
-  int q_base_m = (int)get_group_id(1) * 16;
-  int q_cnt = min(16, M - q_base_m);
-  if (kvh >= n_kv || q_cnt <= 0) return;
-
-  int tid = (int)get_local_id(0);
-  int sg = tid >> 4;
-  int lane = tid & 15;
-  int qdim = n_heads * 128;
-  int kvdim = n_kv * 128;
-  int stride = 2 * qdim + 2 * kvdim;
-  float scale = rsqrt(128.0f) * ZE_LOG2E;
-
-  int t_end_max = pos0 + q_base_m + q_cnt;
-  int t_start_min = (swa_window > 0 && (pos0 + q_base_m + 1) > swa_window)
-                        ? (pos0 + q_base_m + 1 - swa_window)
-                        : 0;
-
-  __local float sK[4][128], sV[4][128];
-  int h_loc = sg >> 1;
-  int m_half = sg & 1;
-  int gh = g_grp * 4 + h_loc;
-  int qh = kvh * G + gh;
-  int active_h = (gh < G);
-
-  for (int m_sub = 0; m_sub < 8; m_sub += 2) {
-    int m_off = m_half * 8 + m_sub;
-    float q0[8], q1[8], o0[8], o1[8];
-    int p0 = pos0 + q_base_m + m_off + 0;
-    int p1 = pos0 + q_base_m + m_off + 1;
-    int v0 = active_h && (m_off + 0 < q_cnt);
-    int v1 = active_h && (m_off + 1 < q_cnt);
-    for (int i = 0; i < 8; ++i) {
-      int d = lane * 8 + i;
-      q0[i] = v0 ? (qkvg[(size_t)(q_base_m + m_off + 0) * (size_t)stride + (size_t)qh * 128u + d] * scale) : 0.0f;
-      q1[i] = v1 ? (qkvg[(size_t)(q_base_m + m_off + 1) * (size_t)stride + (size_t)qh * 128u + d] * scale) : 0.0f;
-      o0[i] = 0.0f; o1[i] = 0.0f;
-    }
-    float rm0 = -1e30f, rl0 = 0.0f, rm1 = -1e30f, rl1 = 0.0f;
-    for (int t = t_start_min; t < t_end_max; t += 4) {
-      int cnt = min(4, t_end_max - t);
-      for (int j = 0; j < cnt; ++j) {
-        int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-        ze_load_kv_tq4_slm(k_cache, v_cache, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-      for (int j = 0; j < cnt; ++j) {
-        int tj = t + j;
-        int ok0 = v0 && (tj <= p0) && (swa_window <= 0 || tj > p0 - swa_window);
-        int ok1 = v1 && (tj <= p1) && (swa_window <= 0 || tj > p1 - swa_window);
-        ze_gqa16_step_accum(sK[j], sV[j], lane, ok0, ok1, q0, q1, &rm0, &rl0, o0, &rm1, &rl1, o1);
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    if (v0) {
-      float inv0 = (rl0 > 0.0f) ? (1.0f / rl0) : 0.0f;
-      for (int i = 0; i < 8; ++i) o0[i] *= inv0;
-      ze_tq4_inv_fwht128_sg16(o0, lane);
-      int m_idx = q_base_m + m_off;
-      __global const float* gp = qkvg + (size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qh * 128u;
-      size_t out_base = (size_t)m_idx * (size_t)qdim + (size_t)qh * 128u;
-      for (int i = 0; i < 8; ++i) {
-        int d = lane * 8 + i;
-        float val = o0[i] * ze_sigmoid(gp[d]);
-        out_f32[out_base + d] = val;
-        if (out_f16) out_f16[out_base + d] = ze_f32_to_f16(val);
-        if (out_bf16) out_bf16[out_base + d] = ze_f32_to_bf16_rn(val);
-      }
-    }
-    if (v1) {
-      float inv1 = (rl1 > 0.0f) ? (1.0f / rl1) : 0.0f;
-      for (int i = 0; i < 8; ++i) o1[i] *= inv1;
-      ze_tq4_inv_fwht128_sg16(o1, lane);
-      int m_idx = q_base_m + m_off + 1;
-      __global const float* gp = qkvg + (size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qh * 128u;
-      size_t out_base = (size_t)m_idx * (size_t)qdim + (size_t)qh * 128u;
-      for (int i = 0; i < 8; ++i) {
-        int d = lane * 8 + i;
-        float val = o1[i] * ze_sigmoid(gp[d]);
-        out_f32[out_base + d] = val;
-        if (out_f16) out_f16[out_base + d] = ze_f32_to_f16(val);
-        if (out_bf16) out_bf16[out_base + d] = ze_f32_to_bf16_rn(val);
-      }
+inline void ze_fa2_dpas_step(
+    __local const ushort sQ[4][16][128],
+    __local const uint sK[16][65],
+    __local const ushort sV[16][132],
+    int h_loc, int mb, int d_half, int lane,
+    int t_base, int cnt, int q_cnt, int pos0_row, int swa_window,
+    float rm[8], float rl[8],
+    float8* o0, float8* o1, float8* o2, float8* o3) {
+  float8 s = (float8)(0.0f);
+  // 1) S[8x16] = Q[8x128] @ K^T[128x16] via 8 native Xe2 DPAS.f16
+  __attribute__((opencl_unroll_hint(1)))
+  for (int ks = 0; ks < 8; ++ks) {
+    int k0 = ks << 4;
+    int kc = k0 + lane;
+    short8 a = as_short8((ushort8)(
+        sQ[h_loc][mb+0][kc], sQ[h_loc][mb+1][kc], sQ[h_loc][mb+2][kc], sQ[h_loc][mb+3][kc],
+        sQ[h_loc][mb+4][kc], sQ[h_loc][mb+5][kc], sQ[h_loc][mb+6][kc], sQ[h_loc][mb+7][kc]));
+    int u0 = ks << 3;
+    int8 b = as_int8((uint8)(
+        sK[lane][u0+0], sK[lane][u0+1], sK[lane][u0+2], sK[lane][u0+3],
+        sK[lane][u0+4], sK[lane][u0+5], sK[lane][u0+6], sK[lane][u0+7]));
+    s = intel_sub_group_f16_f16_matrix_mad_k16(a, b, s);
+  }
+  // 2) Exact register-only online softmax across lane=0..15 KV tokens (0 SLM, 0 barriers!)
+  float sa[8] = {s.s0, s.s1, s.s2, s.s3, s.s4, s.s5, s.s6, s.s7};
+  float alv[8];
+  ushort p16[8];
+  int tj = t_base + lane;
+  int t_ok = (lane < cnt);
+  #pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    int pm = pos0_row + m;
+    int ok = t_ok && (mb + m < q_cnt) && (tj <= pm) && (swa_window <= 0 || tj > pm - swa_window);
+    float sc = ok ? sa[m] : -1e30f;
+    float row_m = sub_group_reduce_max(sc);
+    if (row_m <= -1e29f) {
+      alv[m] = 1.0f;
+      p16[m] = 0u;
+    } else {
+      float nm = fmax(rm[m], row_m);
+      float al = (rm[m] <= -1e29f) ? 0.0f : exp2(rm[m] - nm);
+      float p = ok ? exp2(sc - nm) : 0.0f;
+      rl[m] = rl[m] * al + sub_group_reduce_add(p);
+      rm[m] = nm;
+      alv[m] = al;
+      p16[m] = ze_f32_to_f16(p);
     }
   }
+  float8 al8 = (float8)(alv[0], alv[1], alv[2], alv[3], alv[4], alv[5], alv[6], alv[7]);
+  *o0 *= al8; *o1 *= al8; *o2 *= al8; *o3 *= al8;
+  // 3) O[8x64] += P[8x16] @ V[16x64] via 4 native Xe2 DPAS.f16 (d_half selects 0..63 or 64..127)
+  short8 pa = as_short8((ushort8)(p16[0], p16[1], p16[2], p16[3], p16[4], p16[5], p16[6], p16[7]));
+  int d_base = (d_half << 6) + lane;
+  #define _FA2_PV(OACC, DC)                                                                   \
+    do {                                                                                      \
+      int _c = (DC);                                                                          \
+      int8 _bv = as_int8((uint8)(                                                             \
+          (uint)sV[0][_c]  | ((uint)sV[1][_c]  << 16u),                                       \
+          (uint)sV[2][_c]  | ((uint)sV[3][_c]  << 16u),                                       \
+          (uint)sV[4][_c]  | ((uint)sV[5][_c]  << 16u),                                       \
+          (uint)sV[6][_c]  | ((uint)sV[7][_c]  << 16u),                                       \
+          (uint)sV[8][_c]  | ((uint)sV[9][_c]  << 16u),                                       \
+          (uint)sV[10][_c] | ((uint)sV[11][_c] << 16u),                                       \
+          (uint)sV[12][_c] | ((uint)sV[13][_c] << 16u),                                       \
+          (uint)sV[14][_c] | ((uint)sV[15][_c] << 16u)));                                     \
+      *(OACC) = intel_sub_group_f16_f16_matrix_mad_k16(pa, _bv, *(OACC));                     \
+    } while (0)
+  _FA2_PV(o0, d_base + 0);
+  _FA2_PV(o1, d_base + 16);
+  _FA2_PV(o2, d_base + 32);
+  _FA2_PV(o3, d_base + 48);
+  #undef _FA2_PV
 }
+
+#define DEFINE_ZE_PREFILL_FA2(KNAME, IS_TQ4)                                                  \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const float* qkvg,                                                               \
+    __global const IS_TQ4_KV_TYPE* k_cache,                                                   \
+    __global const IS_TQ4_KV_TYPE* v_cache,                                                   \
+    __global float* out_f32,                                                                  \
+    __global ushort* out_f16,                                                                 \
+    __global ushort* out_bf16,                                                                \
+    int pos0, int M, int n_heads, int n_kv, int head_dim,                                     \
+    int swa_window, int swa_ring_cap IS_TQ4_ARG) {                                            \
+  if (head_dim != 128 || M <= 0) return;                                                      \
+  int G = n_heads / n_kv;                                                                     \
+  int g_grp_cnt = (G + 3) / 4;                                                                \
+  int bx_id = (int)get_group_id(0);                                                           \
+  int kvh = bx_id / g_grp_cnt;                                                                \
+  int g_grp = bx_id - kvh * g_grp_cnt;                                                        \
+  int q_base_m = (int)get_group_id(1) * 16;                                                   \
+  int q_cnt = min(16, M - q_base_m);                                                          \
+  if (kvh >= n_kv || q_cnt <= 0) return;                                                      \
+                                                                                              \
+  int tid = (int)get_local_id(0);                                                             \
+  int sg = tid >> 4;                                                                          \
+  int lane = tid & 15;                                                                        \
+  int d_half = sg & 1;                                                                        \
+  int m_half = (sg >> 1) & 1;                                                                 \
+  int h_loc = sg >> 2;                                                                        \
+  int gh = g_grp * 4 + h_loc;                                                                 \
+  int qh = kvh * G + gh;                                                                      \
+  int active_h = (gh < G);                                                                    \
+  int mb = m_half * 8;                                                                        \
+  int qdim = n_heads * 128;                                                                   \
+  int kvdim = n_kv * 128;                                                                     \
+  int stride = 2 * qdim + 2 * kvdim;                                                          \
+  float scale = rsqrt(128.0f) * ZE_LOG2E;                                                     \
+                                                                                              \
+  __local ushort __attribute__((aligned(16))) sQ[4][16][128];                                 \
+  __local uint __attribute__((aligned(16))) sK[16][65];                                       \
+  __local ushort __attribute__((aligned(16))) sV[16][132];                                    \
+                                                                                              \
+  /* Cooperative Q load into half SLM once (4 heads x 16 tok x 128 = 8192 elems / 256 = 32) */\
+  for (int idx = tid; idx < 4 * 16 * 128; idx += 256) {                                       \
+    int hl = idx >> 11;                                                                       \
+    int rm = (idx >> 7) & 15;                                                                 \
+    int d = idx & 127;                                                                        \
+    int ghh = g_grp * 4 + hl;                                                                 \
+    ushort qv = 0u;                                                                           \
+    if (ghh < G && rm < q_cnt) {                                                              \
+      int qhh = kvh * G + ghh;                                                                \
+      qv = ze_f32_to_f16(qkvg[(size_t)(q_base_m + rm) * (size_t)stride + (size_t)qhh * 128u + d] * scale); \
+    }                                                                                         \
+    sQ[hl][rm][d] = qv;                                                                       \
+  }                                                                                           \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+                                                                                              \
+  int t_end_max = pos0 + q_base_m + q_cnt;                                                    \
+  int t_start_min = (swa_window > 0 && (pos0 + q_base_m + 1) > swa_window)                    \
+                        ? (pos0 + q_base_m + 1 - swa_window) : 0;                             \
+  float rm[8] = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};                    \
+  float rl[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};                                            \
+  float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);  \
+                                                                                              \
+  __attribute__((opencl_unroll_hint(1)))                                                      \
+  for (int t = t_start_min; t < t_end_max; t += 16) {                                         \
+    int cnt = min(16, t_end_max - t);                                                         \
+    IS_TQ4_LOAD_KV;                                                                           \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                             \
+    if (active_h && mb < q_cnt) {                                                             \
+      ze_fa2_dpas_step(sQ, sK, sV, h_loc, mb, d_half, lane, t, cnt, q_cnt,                    \
+                       pos0 + q_base_m + mb, swa_window, rm, rl, &o0, &o1, &o2, &o3);         \
+    }                                                                                         \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                             \
+  }                                                                                           \
+                                                                                              \
+  /* Epilogue: for TQ4 reuse sQ (16 KiB = 32x128 f32) in 2 passes for inv FWHT-128! */        \
+  if (IS_TQ4) {                                                                               \
+    __local float* sO = (__local float*)sQ;                                                   \
+    for (int hp = 0; hp < 4; ++hp) {                                                          \
+      if (active_h && h_loc == hp && mb < q_cnt) {                                            \
+        float8 oa[4] = {o0, o1, o2, o3};                                                      \
+        _Pragma("unroll")                                                                     \
+        for (int nt = 0; nt < 4; ++nt) {                                                      \
+          float a[8] = {oa[nt].s0,oa[nt].s1,oa[nt].s2,oa[nt].s3,                              \
+                        oa[nt].s4,oa[nt].s5,oa[nt].s6,oa[nt].s7};                             \
+          int col = (d_half << 6) + (nt << 4) + lane;                                         \
+          for (int m = 0; m < 8 && (mb + m) < q_cnt; ++m) {                                   \
+            float inv = (rl[m] > 0.0f) ? (1.0f / rl[m]) : 0.0f;                               \
+            sO[(mb + m) * 128 + col] = a[m] * inv;                                            \
+          }                                                                                   \
+        }                                                                                     \
+      }                                                                                       \
+      barrier(CLK_LOCAL_MEM_FENCE);                                                           \
+      int ghh = g_grp * 4 + hp;                                                               \
+      if (ghh < G && sg < q_cnt) {                                                            \
+        int qhh = kvh * G + ghh;                                                              \
+        int m_idx = q_base_m + sg;                                                            \
+        float v[8];                                                                           \
+        int d0 = lane << 3;                                                                   \
+        _Pragma("unroll")                                                                     \
+        for (int i = 0; i < 8; ++i) v[i] = sO[sg * 128 + d0 + i];                             \
+        ze_tq4_inv_fwht128_sg16(v, lane);                                                     \
+        __global const float* gp = qkvg + (size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qhh * 128u; \
+        size_t ob = (size_t)m_idx * (size_t)qdim + (size_t)qhh * 128u;                        \
+        _Pragma("unroll")                                                                     \
+        for (int i = 0; i < 8; ++i) {                                                         \
+          int d = d0 + i;                                                                     \
+          float val = v[i] * ze_sigmoid(gp[d]);                                               \
+          out_f32[ob + d] = val;                                                              \
+          if (out_f16) out_f16[ob + d] = ze_f32_to_f16(val);                                  \
+          if (out_bf16) out_bf16[ob + d] = ze_f32_to_bf16_rn(val);                            \
+        }                                                                                     \
+      }                                                                                       \
+      barrier(CLK_LOCAL_MEM_FENCE);                                                           \
+    }                                                                                         \
+  } else if (active_h && mb < q_cnt) {                                                        \
+    float8 oa[4] = {o0, o1, o2, o3};                                                          \
+    _Pragma("unroll")                                                                         \
+    for (int nt = 0; nt < 4; ++nt) {                                                          \
+      float a[8] = {oa[nt].s0,oa[nt].s1,oa[nt].s2,oa[nt].s3,                                  \
+                    oa[nt].s4,oa[nt].s5,oa[nt].s6,oa[nt].s7};                                 \
+      int col = (d_half << 6) + (nt << 4) + lane;                                             \
+      for (int m = 0; m < 8 && (mb + m) < q_cnt; ++m) {                                       \
+        int m_idx = q_base_m + mb + m;                                                        \
+        float inv = (rl[m] > 0.0f) ? (1.0f / rl[m]) : 0.0f;                                   \
+        size_t ob = (size_t)m_idx * (size_t)qdim + (size_t)qh * 128u + (size_t)col;           \
+        float g = qkvg[(size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qh * 128u + (size_t)col]; \
+        float val = (a[m] * inv) * ze_sigmoid(g);                                             \
+        out_f32[ob] = val;                                                                    \
+        if (out_f16) out_f16[ob] = ze_f32_to_f16(val);                                        \
+        if (out_bf16) out_bf16[ob] = ze_f32_to_bf16_rn(val);                                  \
+      }                                                                                       \
+    }                                                                                         \
+  }                                                                                           \
+}
+
+#define IS_TQ4_KV_TYPE ushort
+#define IS_TQ4_ARG
+#define IS_TQ4_LOAD_KV ze_fa2_load_kv_fp16_bx256(k_cache, v_cache, t, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV)
+DEFINE_ZE_PREFILL_FA2(k_muse_gqa16_prefill_fa2, 0)
+#undef IS_TQ4_KV_TYPE
+#undef IS_TQ4_ARG
+#undef IS_TQ4_LOAD_KV
+
+#define IS_TQ4_KV_TYPE uchar
+#define IS_TQ4_ARG , int tq4_row_bytes
+#define IS_TQ4_LOAD_KV ze_fa2_load_kv_tq4_bx256(k_cache, v_cache, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, sK, sV)
+DEFINE_ZE_PREFILL_FA2(k_muse_gqa16_prefill_fa2_tq4, 1)
+#undef IS_TQ4_KV_TYPE
+#undef IS_TQ4_ARG
+#undef IS_TQ4_LOAD_KV
 
 // ---------------------------------------------------------------------------
 // 5. Tree / Bidir-Draft / Graph-Meta GQA-16 Attention (FP16 & TQ4, Single & Split-K)
