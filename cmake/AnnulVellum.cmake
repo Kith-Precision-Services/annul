@@ -500,6 +500,9 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_wide_admission_test
       "serve/tests/wide_admission_test.cpp"
       annul_serve_vellum_http)
+    annul_add_vellum_test(annul_peer_reset_watch_test
+      "serve/tests/peer_reset_watch_test.cpp"
+      annul_serve_vellum_http)
     # What Muse writes to a tool is what reaches it: the parser alone, no model and no card
     annul_add_vellum_test(annul_muse_calls_test
       "serve/tests/muse_calls_test.cpp"
