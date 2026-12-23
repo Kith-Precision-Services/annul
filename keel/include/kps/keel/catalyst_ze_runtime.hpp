@@ -315,8 +315,13 @@ class ZeArgPacker {
     return true;
   }
 
-  bool push_ptr(const void* ptr, std::string& err) { return push<const void*>(ptr, err); }
-  bool push_ptr(uint64_t va, std::string& err) {
+  template <typename P, std::enable_if_t<std::is_pointer_v<P> || std::is_null_pointer_v<P>, int> = 0>
+  bool push_ptr(P ptr, std::string& err) {
+    const void* p = static_cast<const void*>(ptr);
+    return push<const void*>(p, err);
+  }
+  template <typename I, std::enable_if_t<std::is_integral_v<I>, int> = 0>
+  bool push_ptr(I va, std::string& err) {
     void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(va));
     return push<void*>(p, err);
   }
@@ -335,6 +340,12 @@ struct ZeCommandList {
   uint32_t dispatch_count = 0;
 
   [[nodiscard]] bool valid() const noexcept { return handle != nullptr; }
+};
+
+struct PrebakedZeSequence {
+  ZeCommandList cl{};
+
+  [[nodiscard]] bool valid() const noexcept { return cl.valid() && cl.closed; }
 };
 
 // ---------------------------------------------------------------------------
@@ -803,7 +814,8 @@ class ZeRuntime {
       PackFn&& pack_fn,
       std::string& err) {
     if (!cl.valid() || cl.closed || !kernel || !kernel->valid()) {
-      err = "Catalyst-ZE: append_kernel invalid command list or kernel";
+      err = std::string("Catalyst-ZE: append_kernel invalid: ") +
+            (!cl.valid() ? "cl_invalid" : cl.closed ? "cl_closed" : !kernel ? "kernel_null" : "kernel_handle_null");
       return false;
     }
     ze_result_t rc = api_.zeKernelSetGroupSize(kernel->handle, bx, by, bz);
@@ -920,11 +932,52 @@ class ZeRuntime {
     return execute_sync(sync_cl_, err);
   }
 
+  bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes, std::string& err) {
+    return copy_sync(dst_dev, src_host, bytes, err);
+  }
+
+  bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
+    return copy_sync(dst_host, src_dev, bytes, err);
+  }
+
+  bool memset_d8(void* dst_dev, uint8_t value, size_t bytes, std::string& err) {
+    if (bytes == 0) return true;
+    if (value == 0u) return fill_zero_sync(dst_dev, bytes, err);
+    if (!reset_command_list(sync_cl_, err)) return false;
+    const ze_result_t rc = api_.zeCommandListAppendMemoryFill(
+        sync_cl_.handle, dst_dev, &value, 1u, bytes, nullptr, 0u, nullptr);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandListAppendMemoryFill(d8) failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    return execute_sync(sync_cl_, err);
+  }
+
+  bool replay_sequence(PrebakedZeSequence& seq, bool /*wait_completion*/, std::string& err) {
+    return execute_sync(seq.cl, err);
+  }
+
+  void destroy_sequence(PrebakedZeSequence& seq) noexcept {
+    destroy_command_list(seq.cl);
+  }
+
+  [[nodiscard]] size_t query_free_vram_bytes() const noexcept {
+    if (!initialized_) return 0u;
+    const size_t total = static_cast<size_t>(dev_.vram_bytes);
+    return (total > allocated_device_bytes_) ? (total - allocated_device_bytes_) : 0u;
+  }
+
+  void track_device_alloc(size_t bytes) noexcept { allocated_device_bytes_ += bytes; }
+  void track_device_free(size_t bytes) noexcept {
+    allocated_device_bytes_ = (allocated_device_bytes_ >= bytes) ? (allocated_device_bytes_ - bytes) : 0u;
+  }
+
  private:
   ZeApiTable api_{};
   bool owns_dl_ = false;
   bool initialized_ = false;
   ZeDeviceInfo dev_{};
+  size_t allocated_device_bytes_ = 0u;
   ze_context_handle_t context_ = nullptr;
   ze_command_queue_handle_t compute_queue_ = nullptr;
   ze_fence_handle_t sync_fence_ = nullptr;
