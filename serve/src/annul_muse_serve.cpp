@@ -119,6 +119,8 @@ struct CliOptions {
   bool exl3_fp16{false};
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
+  int32_t gpu_layers{-1};      // -1 = auto
+  int32_t prefetch_layers{3};  // 1..4 (default 3)
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   std::string kv_blendq{"off"};
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
@@ -198,6 +200,8 @@ void print_usage(const char* argv0) {
       << "  --exl3-i8              Use zero-recut cb12_i8 IU8 WMMA + dot4_i8 on EXL3T16 (default)\n"
       << "  --loop-sidecar <path>  Path to Gated Loop Transformer sidecar GGUF (e.g. r22-loop-20-32.gguf)\n"
       << "  --loop-passes <N>      Override loop pass count 1..16 (default: 0 = sidecar loop.count)\n"
+      << "  --gpu-layers <N|auto>  CUDA resident layer prefix (default: auto; all on UMA or when VRAM fits)\n"
+      << "  --prefetch-layers <K>  CUDA async lookahead staging ring slots for offloaded layers 1..4 (default: 3)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
@@ -462,6 +466,27 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.loop_passes = static_cast<int32_t>(n);
+    } else if (arg == "--gpu-layers") {
+      auto v = need_val(arg);
+      if (err.empty()) {
+        if (v == "auto") {
+          opts.gpu_layers = -1;
+        } else {
+          int64_t n = 0;
+          if (!parse_i64(v, n) || n < 0 || n > 4096) {
+            err = "invalid --gpu-layers (expected auto or 0..4096)";
+            return false;
+          }
+          opts.gpu_layers = static_cast<int32_t>(n);
+        }
+      }
+    } else if (arg == "--prefetch-layers") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > 4) {
+        err = "invalid --prefetch-layers (expected 1..4)";
+        return false;
+      }
+      opts.prefetch_layers = static_cast<int32_t>(n);
     } else if (arg == "--keep-bf16-o-proj") {
       auto v = need_val(arg);
       if (err.empty()) opts.keep_bf16_o_proj = std::string(v);
@@ -8220,6 +8245,8 @@ int main(int argc, char** argv) {
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
   init_opts.loop_passes = opts.loop_passes;
+  init_opts.gpu_layers = opts.gpu_layers;
+  init_opts.prefetch_layers = opts.prefetch_layers;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
     return 1;
@@ -8228,6 +8255,9 @@ int main(int argc, char** argv) {
   if (!engine.load_model_dir(opts.model_dir, err)) {
     std::cerr << "[annul_muse] load_model_dir failed: " << err << "\n";
     return 1;
+  }
+  if (engine.layer_offload_active()) {
+    opts.use_graphs = false;
   }
   if (engine.prefill_fast_active()) {
     const char* mname = (engine.active_prefill_mode() == kps::keel::MusePrefillQuantMode::Had128Iu4G128)

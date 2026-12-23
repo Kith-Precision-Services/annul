@@ -33,6 +33,7 @@ using CUcontext = void*;
 using CUmodule = void*;
 using CUfunction = void*;
 using CUstream = void*;
+using CUevent = void*;
 using CUgraph = void*;
 using CUgraphExec = void*;
 using CUmemGenericAllocationHandle = unsigned long long;
@@ -67,9 +68,12 @@ inline constexpr int kCuMemAllocGranularityMinimum = 0;
 
 inline constexpr CUresult kCudaSuccess = 0;
 inline constexpr unsigned int kCuStreamNonBlocking = 1u;
+inline constexpr unsigned int kCuMemHostAllocPortable = 0x01u;
+inline constexpr unsigned int kCuEventDisableTiming = 0x02u;
 inline constexpr int kCuStreamCaptureModeGlobal = 0;
-inline constexpr int kCuDevAttrMultiprocessorCount = 16;
 inline constexpr int kCuDevAttrWarpSize = 10;
+inline constexpr int kCuDevAttrMultiprocessorCount = 16;
+inline constexpr int kCuDevAttrIntegrated = 18;
 inline constexpr int kCuDevAttrComputeCapabilityMajor = 75;
 inline constexpr int kCuDevAttrComputeCapabilityMinor = 76;
 inline constexpr int kCuDevAttrMaxSharedMemPerBlockOptin = 97;
@@ -97,6 +101,14 @@ struct CudaDeviceBuffer {
   [[nodiscard]] void* dev_void_ptr() const noexcept {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(dptr));
   }
+};
+
+struct CudaHostBuffer {
+  void* ptr = nullptr;
+  size_t size = 0;
+
+  [[nodiscard]] bool valid() const noexcept { return ptr != nullptr && size > 0; }
+  [[nodiscard]] uint8_t* bytes() const noexcept { return static_cast<uint8_t*>(ptr); }
 };
 
 struct CudaDispatch {
@@ -234,6 +246,8 @@ class CudaRuntime {
         !sym(cuMemGetInfo_, "cuMemGetInfo_v2") ||
         !sym(cuMemAlloc_, "cuMemAlloc_v2") ||
         !sym(cuMemFree_, "cuMemFree_v2") ||
+        !sym(cuMemHostAlloc_, "cuMemHostAlloc") ||
+        !sym(cuMemFreeHost_, "cuMemFreeHost") ||
         !sym(cuMemcpyHtoDAsync_, "cuMemcpyHtoDAsync_v2") ||
         !sym(cuMemcpyDtoHAsync_, "cuMemcpyDtoHAsync_v2") ||
         !sym(cuMemcpyDtoDAsync_, "cuMemcpyDtoDAsync_v2") ||
@@ -241,6 +255,10 @@ class CudaRuntime {
         !sym(cuStreamCreate_, "cuStreamCreate") ||
         !sym(cuStreamDestroy_, "cuStreamDestroy_v2") ||
         !sym(cuStreamSynchronize_, "cuStreamSynchronize") ||
+        !sym(cuEventCreate_, "cuEventCreate") ||
+        !sym(cuEventDestroy_, "cuEventDestroy_v2") ||
+        !sym(cuEventRecord_, "cuEventRecord") ||
+        !sym(cuStreamWaitEvent_, "cuStreamWaitEvent") ||
         !sym(cuModuleLoadData_, "cuModuleLoadData") ||
         !sym(cuModuleUnload_, "cuModuleUnload") ||
         !sym(cuModuleGetFunction_, "cuModuleGetFunction") ||
@@ -292,6 +310,7 @@ class CudaRuntime {
     device_name_ = name_buf;
     (void)cuDeviceGetAttribute_(&sm_count_, kCuDevAttrMultiprocessorCount, dev_);
     (void)cuDeviceGetAttribute_(&warp_size_, kCuDevAttrWarpSize, dev_);
+    (void)cuDeviceGetAttribute_(&integrated_, kCuDevAttrIntegrated, dev_);
     (void)cuDeviceGetAttribute_(&cc_major_, kCuDevAttrComputeCapabilityMajor, dev_);
     (void)cuDeviceGetAttribute_(&cc_minor_, kCuDevAttrComputeCapabilityMinor, dev_);
     (void)cuDeviceGetAttribute_(&max_optin_smem_, kCuDevAttrMaxSharedMemPerBlockOptin, dev_);
@@ -351,6 +370,7 @@ class CudaRuntime {
   }
   [[nodiscard]] int sm_count() const noexcept { return sm_count_; }
   [[nodiscard]] int warp_size() const noexcept { return warp_size_; }
+  [[nodiscard]] bool is_unified_memory() const noexcept { return integrated_ != 0; }
   [[nodiscard]] size_t total_vram_bytes() const noexcept { return total_vram_bytes_; }
   [[nodiscard]] size_t free_vram_bytes() const noexcept { return free_vram_bytes_; }
   [[nodiscard]] size_t query_free_vram_bytes() const noexcept {
@@ -528,6 +548,119 @@ class CudaRuntime {
     buf = {};
   }
 
+  [[nodiscard]] bool alloc_host_pinned(
+      size_t bytes,
+      CudaHostBuffer& out,
+      std::string& err,
+      unsigned int flags = kCuMemHostAllocPortable) {
+    out = {};
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    const size_t alloc_sz = std::max<size_t>(bytes, 256u);
+    void* p = nullptr;
+    if (const CUresult rc = cuMemHostAlloc_(&p, alloc_sz, flags); rc != kCudaSuccess || !p) {
+      err = "Catalyst-CUDA: cuMemHostAlloc(" + std::to_string(alloc_sz) +
+            " B) failed rc=" + std::to_string(rc);
+      return false;
+    }
+    out.ptr = p;
+    out.size = alloc_sz;
+    return true;
+  }
+
+  void free_host_pinned(CudaHostBuffer& buf) noexcept {
+    if (buf.ptr && cuMemFreeHost_) {
+      (void)ensure_context();
+      (void)cuMemFreeHost_(buf.ptr);
+    }
+    buf = {};
+  }
+
+  [[nodiscard]] bool create_stream(
+      CUstream& out, std::string& err, unsigned int flags = kCuStreamNonBlocking) {
+    out = nullptr;
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    if (const CUresult rc = cuStreamCreate_(&out, flags); rc != kCudaSuccess || !out) {
+      out = nullptr;
+      err = "Catalyst-CUDA: cuStreamCreate failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
+  void destroy_stream(CUstream& s) noexcept {
+    if (s && cuStreamDestroy_) {
+      (void)ensure_context();
+      (void)cuStreamDestroy_(s);
+    }
+    s = nullptr;
+  }
+
+  [[nodiscard]] bool synchronize_stream(CUstream s, std::string& err) {
+    if (!s) return true;
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    if (const CUresult rc = cuStreamSynchronize_(s); rc != kCudaSuccess) {
+      err = "Catalyst-CUDA: cuStreamSynchronize failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool create_event(
+      CUevent& out, std::string& err, unsigned int flags = kCuEventDisableTiming) {
+    out = nullptr;
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    if (const CUresult rc = cuEventCreate_(&out, flags); rc != kCudaSuccess || !out) {
+      out = nullptr;
+      err = "Catalyst-CUDA: cuEventCreate failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
+  void destroy_event(CUevent& ev) noexcept {
+    if (ev && cuEventDestroy_) {
+      (void)ensure_context();
+      (void)cuEventDestroy_(ev);
+    }
+    ev = nullptr;
+  }
+
+  [[nodiscard]] bool record_event(CUevent ev, CUstream s, std::string& err) {
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    if (const CUresult rc = cuEventRecord_(ev, s); rc != kCudaSuccess) {
+      err = "Catalyst-CUDA: cuEventRecord failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool stream_wait_event(CUstream s, CUevent ev, std::string& err) {
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    if (const CUresult rc = cuStreamWaitEvent_(s, ev, 0u); rc != kCudaSuccess) {
+      err = "Catalyst-CUDA: cuStreamWaitEvent failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
   // Copies to the card, from it and on it, and fills, ride the stream the launches ride, and are done on return: each
   // comes after every launch already sent and before every later one. On the default stream they would be ordered with
   // neither.
@@ -537,13 +670,18 @@ class CudaRuntime {
 
   [[nodiscard]] bool copy_h2d_async(
       void* dst_dev, const void* src_host, size_t bytes, std::string& err) {
+    return copy_h2d_async_on(dst_dev, src_host, bytes, stream_, err);
+  }
+
+  [[nodiscard]] bool copy_h2d_async_on(
+      void* dst_dev, const void* src_host, size_t bytes, CUstream s, std::string& err) {
     if (bytes == 0u) return true;
     if (!ensure_context()) {
       err = "Catalyst-CUDA: runtime not initialized";
       return false;
     }
     const CUresult rc = cuMemcpyHtoDAsync_(
-        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(dst_dev)), src_host, bytes, stream_);
+        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(dst_dev)), src_host, bytes, s);
     if (rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuMemcpyHtoDAsync failed rc=" + std::to_string(rc);
       return false;
@@ -706,6 +844,7 @@ class CudaRuntime {
   std::string device_name_;
   int sm_count_ = 0;
   int warp_size_ = 32;
+  int integrated_ = 0;
   int cc_major_ = 0;
   int cc_minor_ = 0;
   int max_optin_smem_ = 0;
@@ -727,6 +866,8 @@ class CudaRuntime {
   CUresult (*cuMemGetInfo_)(size_t*, size_t*) = nullptr;
   CUresult (*cuMemAlloc_)(CUdeviceptr*, size_t) = nullptr;
   CUresult (*cuMemFree_)(CUdeviceptr) = nullptr;
+  CUresult (*cuMemHostAlloc_)(void**, size_t, unsigned int) = nullptr;
+  CUresult (*cuMemFreeHost_)(void*) = nullptr;
   CUresult (*cuMemcpyHtoDAsync_)(CUdeviceptr, const void*, size_t, CUstream) = nullptr;
   CUresult (*cuMemcpyDtoHAsync_)(void*, CUdeviceptr, size_t, CUstream) = nullptr;
   CUresult (*cuMemcpyDtoDAsync_)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
@@ -734,6 +875,10 @@ class CudaRuntime {
   CUresult (*cuStreamCreate_)(CUstream*, unsigned int) = nullptr;
   CUresult (*cuStreamDestroy_)(CUstream) = nullptr;
   CUresult (*cuStreamSynchronize_)(CUstream) = nullptr;
+  CUresult (*cuEventCreate_)(CUevent*, unsigned int) = nullptr;
+  CUresult (*cuEventDestroy_)(CUevent) = nullptr;
+  CUresult (*cuEventRecord_)(CUevent, CUstream) = nullptr;
+  CUresult (*cuStreamWaitEvent_)(CUstream, CUevent, unsigned int) = nullptr;
   CUresult (*cuModuleLoadData_)(CUmodule*, const void*) = nullptr;
   CUresult (*cuModuleUnload_)(CUmodule) = nullptr;
   CUresult (*cuModuleGetFunction_)(CUfunction*, CUmodule, const char*) = nullptr;
