@@ -3199,7 +3199,12 @@ class NanoMmServer {
       return false;
     }
     if (think_margin > 0.0) {
-      const std::vector<double> fast_probs = softmax_f64(out.raw_logits);  // T=1
+      const double eff_tau = choice_lm_seat_temp(out.seat_tau, "choice");
+      std::vector<double> scaled_logits(out.raw_logits.size());
+      for (size_t i = 0; i < out.raw_logits.size(); ++i) {
+        scaled_logits[i] = out.raw_logits[i] / eff_tau;
+      }
+      const std::vector<double> fast_probs = softmax_f64(scaled_logits);
       if (top1_top2_gap(fast_probs) >= think_margin) {
         out.thought_tokens_used = 0;
         out.thought_applied = false;
@@ -3348,10 +3353,8 @@ class NanoMmServer {
     const bool use_choice_lm = engine_.has_choice_lm();
     int32_t q_slot = -1;
     std::optional<SlotLease> q_lease;
-    // System-1.5: think only on the full-prompt, same-slot path below; the hoisted
-    // path rolls the slot back to a prefix checkpoint, so it must not run with think.
     const bool think_active = (think_tokens > 0 && use_choice_lm);
-    const size_t hoisted_len = (!think_active && allow_shared_cache && media.payloads.empty())
+    const size_t hoisted_len = (allow_shared_cache && media.payloads.empty())
                                    ? find_hoisted_prefix_tokens(prompt, qseq)
                                    : 0u;
     if (hoisted_len > 0u) {
@@ -3395,6 +3398,12 @@ class NanoMmServer {
         out_status = cancelled ? 499 : 500;
         return false;
       }
+      bool thought_ok = true;
+      if (think_active) {
+        thought_ok = apply_short_thought(
+            q_slot, loop_passes, options.size(), think_tokens, think_margin,
+            transport_cancelled, fwd, out, out_status, out_err);
+      }
       std::string rerr;
       if (!engine_.rollback_slot(prefix_cp, rerr)) {
         clear_ephemeral_slot(q_slot);
@@ -3403,6 +3412,7 @@ class NanoMmServer {
         slot_states_[static_cast<size_t>(q_slot)].seq_len = engine_.slot_seq_len(q_slot);
       }
       q_lease.reset();
+      if (think_active) return thought_ok;
     } else {
       if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
                                         loop_passes, !use_choice_lm, use_choice_lm,
