@@ -212,6 +212,220 @@ void test_words_taken_back_leave_no_trace(kps::keel::MuseGlimmerEngine& engine) 
   std::printf("[PASS] words taken back leave no trace on the page: %d pages, to the last bit\n", pages);
 }
 
+// Single-slot and batched linear verify (used by prompt reuse) must capture and commit DFlash-2 taps for only the
+// accepted prefix, keeping slot_dflash2_synced true and subsequent logits/drafts bit-identical to prefill_slot.
+void test_linear_verify_keeps_dflash2_synced(kps::keel::MuseGlimmerEngine& engine) {
+  using Engine = kps::keel::MuseGlimmerEngine;
+  std::string err;
+  Toks prefix(48);
+  for (size_t i = 0; i < prefix.size(); ++i) prefix[i] = 6 + static_cast<int32_t>((i * 11 + 3) % 120);
+  const Toks chain0 = {17, 29, 41, 53, 67, 79, 83, 97};
+  const int32_t keep0 = 5;
+
+  // Single-slot linear verify vs same-width prefill + rewind (same kernel road -> bit-exact target & DFlash-2 KV)
+  engine.reset_slot(0);
+  engine.reset_slot(1);
+  int32_t next0 = 0, next1 = 0;
+  assert(engine.prefill_slot(0, prefix, next0, nullptr, err));
+  assert(engine.prefill_slot(1, prefix, next1, nullptr, err));
+  assert(engine.slot_dflash2_synced(0) && engine.slot_dflash2_synced(1));
+
+  std::vector<int32_t> am0;
+  assert(engine.forward_linear_verify(0, chain0, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      0, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain0.size()),
+      std::span<const int32_t>(chain0.data(), static_cast<size_t>(keep0)), err));
+  assert(engine.slot_pos(0) == static_cast<int32_t>(prefix.size()) + keep0);
+  assert(engine.slot_dflash2_synced(0));
+
+  assert(engine.prefill_slot(1, chain0, next1, nullptr, err));
+  assert(engine.rewind_slot(1, static_cast<int32_t>(chain0.size()) - keep0));
+  assert(engine.slot_pos(1) == static_cast<int32_t>(prefix.size()) + keep0);
+  assert(engine.slot_dflash2_synced(1));
+
+  const auto same_draft = [](const Engine::DFlash2TreeStepResult& a,
+                             const Engine::DFlash2TreeStepResult& b) {
+    assert(a.committed_tokens == b.committed_tokens);
+    assert(a.next_anchor == b.next_anchor);
+    assert(a.n_nodes == b.n_nodes);
+    assert(a.n_accepted == b.n_accepted);
+    assert(a.keep_count == b.keep_count);
+  };
+
+  std::vector<float> s0, s1;
+  assert(engine.prefill_slot(0, Toks{chain0[static_cast<size_t>(keep0)]}, next0, &s0, err));
+  assert(engine.prefill_slot(1, Toks{chain0[static_cast<size_t>(keep0)]}, next1, &s1, err));
+  assert(s0 == s1);
+  std::vector<Engine::DFlash2TreeStepResult> d0, d1;
+  const Engine::DFlash2TreeBatchReq rq0{.slot_id = 0, .anchor_tok = next0, .max_nodes = 16};
+  const Engine::DFlash2TreeBatchReq rq1{.slot_id = 1, .anchor_tok = next1, .max_nodes = 16};
+  assert(engine.dflash2_tree_decode_batch(std::span(&rq0, 1), {}, d0, err));
+  assert(engine.dflash2_tree_decode_batch(std::span(&rq1, 1), {}, d1, err));
+  same_draft(d0[0], d1[0]);
+  assert(engine.slot_dflash2_synced(0));
+
+  // Single-slot linear-verify reference (tap_row_off=0) for chain_a (M=6) and chain_b (M=8),
+  // compared directly against batched C=2 (M=14 <= 16, same gemv_multi road) with non-zero tap_row_off
+  // on both committed tokens and DFlash-2 accepted counts.
+  const Toks chain_a = {19, 31, 43, 59, 71, 89};
+  const Toks chain_b = {23, 37, 47, 61, 73, 83, 97, 101};
+  const int32_t keep_a = 3, keep_b = 6;
+  auto reset_all_prefix = [&]() {
+    for (int32_t s = 0; s < 4; ++s) {
+      engine.reset_slot(s);
+      int32_t nt = 0;
+      assert(engine.prefill_slot(s, prefix, nt, nullptr, err));
+    }
+  };
+  reset_all_prefix();
+  assert(engine.forward_linear_verify(0, chain_a, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      0, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain_a.size()),
+      std::span<const int32_t>(chain_a.data(), static_cast<size_t>(keep_a)), err));
+  assert(engine.forward_linear_verify(1, chain_b, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      1, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain_b.size()),
+      std::span<const int32_t>(chain_b.data(), static_cast<size_t>(keep_b)), err));
+  int32_t ref_a = 0, ref_b = 0;
+  std::vector<float> sa_single, sb_single;
+  assert(engine.prefill_slot(0, Toks{55}, ref_a, &sa_single, err));
+  assert(engine.prefill_slot(1, Toks{65}, ref_b, &sb_single, err));
+  std::vector<Engine::DFlash2TreeStepResult> ds_a, ds_b;
+  const Engine::DFlash2TreeBatchReq srq_a{.slot_id = 0, .anchor_tok = ref_a, .max_nodes = 16};
+  const Engine::DFlash2TreeBatchReq srq_b{.slot_id = 1, .anchor_tok = ref_b, .max_nodes = 16};
+  assert(engine.dflash2_tree_decode_batch(std::span(&srq_a, 1), {}, ds_a, err));
+  assert(engine.dflash2_tree_decode_batch(std::span(&srq_b, 1), {}, ds_b, err));
+
+  // Batched C=2 linear verify with swapped slot order (M=14, distinct tap_row_off:
+  // slot 0 at off=0 vs slot 2 at off=8; slot 1 at off=6 vs slot 3 at off=0) -> bit-exact parity
+  // with each other and with the single-slot reference above (both tokens and n_accepted).
+  reset_all_prefix();
+  const std::array<Engine::BatchedLinearVerifySlot, 2> breqs1 = {{
+      {0, chain_a},
+      {1, chain_b},
+  }};
+  const std::array<Engine::BatchedLinearVerifySlot, 2> breqs2 = {{
+      {3, chain_b},
+      {2, chain_a},
+  }};
+  std::vector<int32_t> bam;
+  bool bsp = false;
+  assert(engine.forward_linear_verify_batch(breqs1, nullptr, nullptr, bsp, &bam, err));
+  assert(engine.commit_linear_verify(
+      0, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain_a.size()),
+      std::span<const int32_t>(chain_a.data(), static_cast<size_t>(keep_a)), err));
+  assert(engine.commit_linear_verify(
+      1, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain_b.size()),
+      std::span<const int32_t>(chain_b.data(), static_cast<size_t>(keep_b)), err));
+  assert(engine.slot_dflash2_synced(0) && engine.slot_dflash2_synced(1));
+
+  assert(engine.forward_linear_verify_batch(breqs2, nullptr, nullptr, bsp, &bam, err));
+  assert(engine.commit_linear_verify(
+      3, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain_b.size()),
+      std::span<const int32_t>(chain_b.data(), chain_b.size()), err));
+  assert(engine.commit_linear_verify(
+      2, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain_a.size()),
+      std::span<const int32_t>(chain_a.data(), chain_a.size()), err));
+  assert(engine.rewind_slot(3, static_cast<int32_t>(chain_b.size()) - keep_b));
+  assert(engine.rewind_slot(2, static_cast<int32_t>(chain_a.size()) - keep_a));
+  assert(engine.slot_dflash2_synced(2) && engine.slot_dflash2_synced(3));
+
+  std::vector<float> sa0, sa1, sb0, sb1;
+  assert(engine.prefill_slot(0, Toks{55}, ref_a, &sa0, err));
+  assert(engine.prefill_slot(2, Toks{55}, ref_a, &sa1, err));
+  assert(engine.prefill_slot(1, Toks{65}, ref_b, &sb0, err));
+  assert(engine.prefill_slot(3, Toks{65}, ref_b, &sb1, err));
+  assert(sa0 == sa1 && sb0 == sb1);
+  assert(sa0 == sa_single && sb0 == sb_single);
+
+  // Direct single-vs-batched check on non-zero tap_row_off slots (slot 2 off=8, slot 1 off=6),
+  // using the same B=1 assistant road as ds_a/ds_b so accepted counts and tokens match bit-exact.
+  std::vector<Engine::DFlash2TreeStepResult> db_a_one, db_b_one;
+  const Engine::DFlash2TreeBatchReq brq_a_one{.slot_id = 2, .anchor_tok = ref_a, .max_nodes = 16};
+  const Engine::DFlash2TreeBatchReq brq_b_one{.slot_id = 1, .anchor_tok = ref_b, .max_nodes = 16};
+  assert(engine.dflash2_tree_decode_batch(std::span(&brq_a_one, 1), {}, db_a_one, err));
+  assert(engine.dflash2_tree_decode_batch(std::span(&brq_b_one, 1), {}, db_b_one, err));
+  same_draft(ds_a[0], db_a_one[0]);
+  same_draft(ds_b[0], db_b_one[0]);
+  assert(engine.rewind_slot(2, db_a_one[0].keep_count));
+  assert(engine.rewind_slot(1, db_b_one[0].keep_count));
+  assert(engine.slot_dflash2_synced(2) && engine.slot_dflash2_synced(1));
+
+  std::vector<Engine::DFlash2TreeStepResult> db0, db1;
+  const std::array<Engine::DFlash2TreeBatchReq, 2> brq0 = {{
+      {.slot_id = 0, .anchor_tok = ref_a, .max_nodes = 16},
+      {.slot_id = 1, .anchor_tok = ref_b, .max_nodes = 16},
+  }};
+  const std::array<Engine::DFlash2TreeBatchReq, 2> brq1 = {{
+      {.slot_id = 2, .anchor_tok = ref_a, .max_nodes = 16},
+      {.slot_id = 3, .anchor_tok = ref_b, .max_nodes = 16},
+  }};
+  assert(engine.dflash2_tree_decode_batch(brq0, {}, db0, err));
+  assert(engine.dflash2_tree_decode_batch(brq1, {}, db1, err));
+  assert(db0.size() == 2u && db1.size() == 2u);
+  same_draft(db0[0], db1[0]);
+  same_draft(db0[1], db1[1]);
+  assert(engine.slot_dflash2_synced(0) && engine.slot_dflash2_synced(1));
+
+  // Page reused (linear verify), then drafted (DFlash-2), then drafted words taken back (rewind_slot),
+  // then reused again by a second turn (prefill_with_reuse + linear verify): bit-exact vs never drafted.
+  engine.reset_slot(0);
+  engine.reset_slot(1);
+  assert(engine.prefill_slot(0, prefix, next0, nullptr, err));
+  assert(engine.prefill_slot(1, prefix, next1, nullptr, err));
+  assert(engine.forward_linear_verify(0, chain0, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      0, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain0.size()),
+      std::span<const int32_t>(chain0.data(), static_cast<size_t>(keep0)), err));
+  assert(engine.forward_linear_verify(1, chain0, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      1, static_cast<int32_t>(prefix.size()), static_cast<int32_t>(chain0.size()),
+      std::span<const int32_t>(chain0.data(), static_cast<size_t>(keep0)), err));
+
+  // Slot 0 drafts and takes every drafted word back; slot 1 never drafts.
+  std::vector<Engine::DFlash2TreeStepResult> taken_back;
+  const Engine::DFlash2TreeBatchReq rq_tb{.slot_id = 0, .anchor_tok = chain0[static_cast<size_t>(keep0)], .max_nodes = 16};
+  assert(engine.dflash2_tree_decode_batch(std::span(&rq_tb, 1), {}, taken_back, err));
+  assert(taken_back[0].keep_count > 0);
+  assert(engine.rewind_slot(0, taken_back[0].keep_count));
+  assert(engine.slot_pos(0) == engine.slot_pos(1) && engine.slot_dflash2_synced(0));
+
+  // Second turn reuses the kept page on both slots, then runs another linear verify and drafts on.
+  Toks turn2 = prefix;
+  turn2.insert(turn2.end(), chain0.begin(), chain0.begin() + keep0);
+  const Toks turn2_suffix = {11, 22, 33, 44, 55, 66};
+  turn2.insert(turn2.end(), turn2_suffix.begin(), turn2_suffix.end());
+  int32_t cached0 = 0, cached1 = 0;
+  std::vector<float> t2_s0, t2_s1;
+  assert(engine.prefill_with_reuse(0, turn2, next0, cached0, &t2_s0, err));
+  assert(engine.prefill_with_reuse(1, turn2, next1, cached1, &t2_s1, err));
+  assert(cached0 == static_cast<int32_t>(prefix.size()) + keep0 && cached0 == cached1);
+  assert(t2_s0 == t2_s1);
+
+  const Toks chain2 = {13, 26, 39, 52, 65, 78};
+  const int32_t keep2 = 4;
+  assert(engine.forward_linear_verify(0, chain2, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      0, static_cast<int32_t>(turn2.size()), static_cast<int32_t>(chain2.size()),
+      std::span<const int32_t>(chain2.data(), static_cast<size_t>(keep2)), err));
+  assert(engine.forward_linear_verify(1, chain2, nullptr, &am0, err));
+  assert(engine.commit_linear_verify(
+      1, static_cast<int32_t>(turn2.size()), static_cast<int32_t>(chain2.size()),
+      std::span<const int32_t>(chain2.data(), static_cast<size_t>(keep2)), err));
+  assert(engine.slot_dflash2_synced(0) && engine.slot_dflash2_synced(1));
+  std::vector<float> fin0, fin1;
+  assert(engine.prefill_slot(0, Toks{chain2[static_cast<size_t>(keep2)]}, next0, &fin0, err));
+  assert(engine.prefill_slot(1, Toks{chain2[static_cast<size_t>(keep2)]}, next1, &fin1, err));
+  assert(fin0 == fin1);
+  std::vector<Engine::DFlash2TreeStepResult> fd0, fd1;
+  const Engine::DFlash2TreeBatchReq frq0{.slot_id = 0, .anchor_tok = next0, .max_nodes = 16};
+  const Engine::DFlash2TreeBatchReq frq1{.slot_id = 1, .anchor_tok = next1, .max_nodes = 16};
+  assert(engine.dflash2_tree_decode_batch(std::span(&frq0, 1), {}, fd0, err));
+  assert(engine.dflash2_tree_decode_batch(std::span(&frq1, 1), {}, fd1, err));
+  same_draft(fd0[0], fd1[0]);
+  std::printf("[PASS] linear verify keeps DFlash-2 synced (single + batched C=2 + reuse-draft-rewind-reuse, bit-exact)\n");
+}
+
 std::shared_ptr<MuseJob> send(MuseScheduler& sched, const std::string& tools, const std::string& choice, int seed) {
   static uint64_t seq = 0;
   const auto json = "{" + tools + choice + R"("temperature":1,"seed":)" + std::to_string(seed) +
@@ -332,6 +546,7 @@ int main() {
     });
   };
   fresh_seat(test_words_taken_back_leave_no_trace);
+  fresh_seat(test_linear_verify_keeps_dflash2_synced);
   fresh_seat([&](kps::keel::MuseGlimmerEngine& engine) {
     MuseScheduler sched(engine, tokenizer(), opts);
     test_tools_are_drafted_by_the_rule(engine, sched);
