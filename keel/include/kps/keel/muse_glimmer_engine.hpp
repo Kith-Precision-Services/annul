@@ -13310,6 +13310,21 @@ class MuseGlimmerEngine {
   }
 
   void free_pp_resources_gpu() noexcept {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    bool any_faulted = (ze_ != nullptr && ze_->device_faulted());
+    for (const auto& sp : pp_stages_) {
+      if (sp && sp->ze_ != nullptr && sp->ze_->device_faulted()) {
+        any_faulted = true;
+        break;
+      }
+    }
+    if (any_faulted) {
+      if (ze_ != nullptr) ze_->mark_device_faulted();
+      for (auto& sp : pp_stages_) {
+        if (sp && sp->ze_ != nullptr) sp->ze_->mark_device_faulted();
+      }
+    }
+#endif
     for (auto& edge : pp_bounce_) {
       for (auto& sl : edge) {
         pp_free_pinned(sl.h_buf);

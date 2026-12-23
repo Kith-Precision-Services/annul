@@ -785,6 +785,10 @@ class ZeRuntime {
 
   [[nodiscard]] bool initialized() const noexcept { return initialized_; }
   [[nodiscard]] bool device_faulted() const noexcept { return device_faulted_; }
+  void mark_device_faulted() noexcept {
+    device_faulted_ = true;
+    pending_fence_ = false;
+  }
   void clear_device_fault_for_test() noexcept { device_faulted_ = false; }
   [[nodiscard]] const ZeDeviceInfo& device_info() const noexcept { return dev_; }
   [[nodiscard]] const ZeApiTable& api() const noexcept { return api_; }
