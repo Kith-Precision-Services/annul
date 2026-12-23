@@ -734,4 +734,1063 @@ __kernel void k_muse_loop_copy_kv_rows(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. GPU-Resident 64-Node Speculative Tree & DFlash-2 Batch Kernels
+//    Exact ABI match to muse_tree_spec.hpp (MuseTreeVerifyPlanDev = 1136 B,
+//    MuseDFlash2TreeBuildArgs = 232 B) and muse_aql_kernels.hpp.
+// ---------------------------------------------------------------------------
+
+#define ZE_MAX_TREE_NODES 64
+#define ZE_TREE_CARRY_TOPK 16
+#define ZE_MAX_SEL_TOPK 32
+
+#ifdef cl_khr_fp64
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+typedef double ze_f64_t;
+#define ZE_LOG_F64(x) log(x)
+#define ZE_EXP_F64(x) exp(x)
+#define ZE_F64_C(x) (x)
+#define ZE_F64_MIN (-1e300)
+#else
+typedef float ze_f64_t;
+#define ZE_LOG_F64(x) log(x)
+#define ZE_EXP_F64(x) exp(x)
+#define ZE_F64_C(x) (x##f)
+#define ZE_F64_MIN (-1e30f)
+#endif
+
+inline ulong ze_splitmix64(ulong x) {
+  x += 0x9e3779b97f4a7c15ul;
+  x = (x ^ (x >> 30ul)) * 0xbf58476d1ce4e5b9ul;
+  x = (x ^ (x >> 27ul)) * 0x94d049bb133111ebul;
+  return x ^ (x >> 31ul);
+}
+
+inline ze_f64_t ze_keyed_gumbel_noise(ulong seed, int pos, int token_id) {
+  ulong h = seed ^ 0x517cc1b727220a95ul;
+  h = ze_splitmix64(h ^ ((ulong)(uint)pos * 0x9e3779b97f4a7c15ul));
+  h = ze_splitmix64(h ^ (ulong)(uint)token_id);
+#ifdef cl_khr_fp64
+  double u = ((double)(h >> 11ul) + 0.5) / (double)(1ul << 53ul);
+  return -log(-log(u));
+#else
+  float u = ((float)(uint)(h >> 40ul) + 0.5f) / (float)(1u << 24u);
+  return -log(-log(u));
+#endif
+}
+
+inline int ze_sv_better(float av, int aid, float bv, int bid) {
+  return (av != bv) ? (av > bv) : (aid < bid);
+}
+
+inline int ze_sv_better_f64(ze_f64_t av, int aid, ze_f64_t bv, int bid) {
+  return (av != bv) ? (av > bv) : (aid < bid);
+}
+
+// 256-thread (16 x simd16) argmax reduction with smallest-id tie-break.
+inline void ze_sv_pick_best(
+    float bv, int bi, int bidx, int bhave,
+    __local float* s_rv, __local int* s_ri, __local int* s_rx, __local int* s_rh,
+    int tid, int lane, int sg) {
+  #pragma unroll
+  for (uint off = 8u; off > 0u; off >>= 1) {
+    float ov = intel_sub_group_shuffle_down(bv, bv, off);
+    int oi = intel_sub_group_shuffle_down(bi, bi, off);
+    int ox = intel_sub_group_shuffle_down(bidx, bidx, off);
+    int oh = intel_sub_group_shuffle_down(bhave, bhave, off);
+    if (oh != 0 && (bhave == 0 || ze_sv_better(ov, oi, bv, bi))) {
+      bv = ov; bi = oi; bidx = ox; bhave = 1;
+    }
+  }
+  if (lane == 0) {
+    s_rv[sg] = bv; s_ri[sg] = bi; s_rx[sg] = bidx; s_rh[sg] = bhave;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (tid == 0) {
+    float gv = -INFINITY; int gi = 0; int gx = 0; int gh = 0;
+    for (int w = 0; w < 16; ++w) {
+      if (s_rh[w] != 0 && (gh == 0 || ze_sv_better(s_rv[w], s_ri[w], gv, gi))) {
+        gv = s_rv[w]; gi = s_ri[w]; gx = s_rx[w]; gh = 1;
+      }
+    }
+    s_rv[0] = gv; s_ri[0] = gi; s_rx[0] = gx; s_rh[0] = gh;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+typedef struct __attribute__((packed)) {
+  ulong ids;
+  ulong logits;
+  ulong counts;
+  ulong out_keep;
+  ulong out_path;
+  ulong out_summary;
+  ulong gumbel_seed;
+  int id_stride;
+  int n_nodes;
+  int eos_id;
+  int eot_id;
+  int max_accept;
+  int carry_top_k;
+  float temperature;
+  float top_p;
+  float min_p;
+  int top_k;
+  int greedy;
+  int coupled_gumbel;
+  int row_offset;
+  int _pad0;
+  int parent[ZE_MAX_TREE_NODES];
+  int token_ids[ZE_MAX_TREE_NODES];
+  int logical_pos[ZE_MAX_TREE_NODES];
+  float pre_u[ZE_MAX_TREE_NODES];
+} ZeMuseTreeVerifyPlanDev;
+
+typedef struct __attribute__((packed)) {
+  ulong topk_vals;
+  ulong topk_ids;
+  ulong hproj;
+  ulong pred_cb_bf16;
+  ulong succ_cb_bf16;
+  ulong out_tok_ids;
+  ulong out_rope_pos;
+  ulong out_kv_write_pos;
+  ulong out_ancestry;
+  ulong out_row_base_pos;
+  ulong out_row_tail_off;
+  ulong out_row_tail_len;
+  ulong out_gm_base_pos;
+  ulong out_gm_seq_len;
+  ulong out_verify_plan;
+  ulong out_force_ids;
+  ulong out_n_force;
+  ulong out_gm_n_splits;
+  ulong gumbel_seed;
+  int anchor_tok;
+  int base_pos;
+  int n_draft;
+  int draft_row_offset;
+  int k_top;
+  int sel_rank;
+  int vocab_size;
+  int max_nodes;
+  int slot_rows;
+  int row_offset;
+  int greedy;
+  int coupled_gumbel;
+  float temperature;
+  float edge_sigma;
+  int max_depth;
+  int write_scalars;
+  float top_p;
+  float min_p;
+  int verify_n_splits;
+  int _pad0;
+} ZeMuseDFlash2TreeBuildArgs;
+
+inline int ze_tree_should_filter_nucleus(float top_p, float min_p) {
+  return (top_p > 0.0f && top_p < 0.9999f) || (min_p > 0.0f);
+}
+
+inline uint ze_tree_nucleus_keep_mask(
+    __local const float* scores,
+    __local const int* toks,
+    __local const ze_f64_t* exp_vals,
+    ze_f64_t sum_e,
+    int count,
+    float top_p,
+    float min_p,
+    __local int* ord_buf) {
+  if (count <= 0) return 0u;
+  for (int i = 0; i < count; ++i) {
+    int pos = i;
+    while (pos > 0) {
+      int prev = ord_buf[pos - 1];
+      int better = (scores[i] > scores[prev]) ||
+                   (scores[i] == scores[prev] && toks[i] < toks[prev]);
+      if (!better) break;
+      ord_buf[pos] = prev;
+      --pos;
+    }
+    ord_buf[pos] = i;
+  }
+  int keep_k = count;
+  if (count > 1 && sum_e > ZE_F64_C(0.0) && ze_tree_should_filter_nucleus(top_p, min_p)) {
+    ze_f64_t inv_sum_e = ZE_F64_C(1.0) / sum_e;
+    ze_f64_t p_max = exp_vals[ord_buf[0]] * inv_sum_e;
+    if (min_p > 0.0f && keep_k > 1) {
+      ze_f64_t thresh = (ze_f64_t)min_p * p_max;
+      int mp = 1;
+      while (mp < keep_k && (exp_vals[ord_buf[mp]] * inv_sum_e) >= thresh) ++mp;
+      keep_k = mp;
+    }
+    if (top_p > 0.0f && top_p < 0.9999f && keep_k > 1) {
+      ze_f64_t ktot = ZE_F64_C(0.0);
+      for (int i = 0; i < keep_k; ++i) ktot += exp_vals[ord_buf[i]];
+      ze_f64_t inv_ktot = ZE_F64_C(1.0) / ((ktot > ZE_F64_C(1e-30)) ? ktot : ZE_F64_C(1e-30));
+      ze_f64_t cum = ZE_F64_C(0.0);
+      for (int i = 0; i < keep_k; ++i) {
+        cum += exp_vals[ord_buf[i]] * inv_ktot;
+        if (cum >= (ze_f64_t)top_p) { keep_k = i + 1; break; }
+      }
+    }
+  }
+  uint mask = 0u;
+  for (int i = 0; i < keep_k; ++i) mask |= (1u << (uint)ord_buf[i]);
+  return mask;
+}
+
+// Grid: (1, 1, 1), Block: 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_tree_coupled_verify(
+    __global const ZeMuseTreeVerifyPlanDev* args) {
+  __local float    s_v[2048];
+  __local int      s_id[2048];
+  __local float    s_top_v[256];
+  __local ze_f64_t s_gumbel_z[256];
+  __local int      s_top_id[256];
+  __local float    s_rv[16];
+  __local int      s_ri[16];
+  __local int      s_rx[16];
+  __local int      s_rh[16];
+  __local int      s_cur_node, s_keep, s_n_acc, s_last_node, s_n_samp, s_fin_eos;
+  __local int      s_done, s_stop_sel, s_n_top;
+  __local float    s_max_l;
+  __local int      s_path[ZE_MAX_TREE_NODES];
+  __local int      s_emit[ZE_MAX_TREE_NODES];
+
+  int tid = (int)get_local_id(0);
+  int lane = tid & 15;
+  int sg = tid >> 4;
+  __global const ZeMuseTreeVerifyPlanDev* a = args;
+  __global const int* ids = (__global const int*)a->ids;
+  __global const float* logits = (__global const float*)a->logits;
+  __global const int* counts = (__global const int*)a->counts;
+  __global int* out_keep = (__global int*)a->out_keep;
+  __global int* out_path = (__global int*)a->out_path;
+  __global int* out_summary = (__global int*)a->out_summary;
+
+  int n_nodes = clamp(a->n_nodes, 0, ZE_MAX_TREE_NODES);
+  int max_acc = clamp(a->max_accept, 0, ZE_MAX_TREE_NODES);
+  int id_stride = a->id_stride;
+  if (tid == 0) {
+    s_cur_node = 0; s_keep = 1; s_n_acc = 0; s_last_node = 0;
+    s_n_samp = 0; s_fin_eos = 0;
+    s_done = (n_nodes <= 0 || max_acc <= 0 || id_stride <= 0 || id_stride > 2048 ||
+              ids == 0 || counts == 0) ? 1 : 0;
+    s_path[0] = 0;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  int is_greedy = (a->greedy != 0 || a->temperature <= 1e-6f);
+  float inv_t = is_greedy ? 0.0f : (1.0f / a->temperature);
+
+  while (s_done == 0) {
+    int cur = s_cur_node;
+    int abs_row = a->row_offset + cur;
+    int cnt = clamp(counts[abs_row], 0, id_stride);
+    size_t row_off = (size_t)abs_row * (size_t)id_stride;
+    __global const int* r_ids = ids + row_off;
+    __global const float* r_lg = logits + row_off;
+
+    int sampled_tok = 0;
+    if (is_greedy || cnt <= 0) {
+      float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
+      for (int i = tid; i < cnt; i += 256) {
+        float v = r_lg[i]; int id = r_ids[i];
+        if (isfinite(v) && (bhave == 0 || ze_sv_better(v, id, bv, bi))) {
+          bv = v; bi = id; bidx = i; bhave = 1;
+        }
+      }
+      ze_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+      if (tid == 0) sampled_tok = (s_rh[0] != 0) ? s_ri[0] : 0;
+    } else {
+      for (int i = tid; i < cnt; i += 256) { s_v[i] = r_lg[i]; s_id[i] = r_ids[i]; }
+      if (tid == 0) { s_stop_sel = 0; s_n_top = 0; s_max_l = -INFINITY; }
+      barrier(CLK_LOCAL_MEM_FENCE);
+
+      int tk_raw = (a->top_k > 0) ? a->top_k : 256;
+      int k_lim = clamp(tk_raw, 1, min(cnt, 256));
+      for (int rank = 0; rank < k_lim; ++rank) {
+        float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
+        for (int i = tid; i < cnt; i += 256) {
+          float v = s_v[i]; int id = s_id[i];
+          if (isfinite(v) && (bhave == 0 || ze_sv_better(v, id, bv, bi))) {
+            bv = v; bi = id; bidx = i; bhave = 1;
+          }
+        }
+        ze_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+        if (tid == 0) {
+          if (s_rh[0] == 0) {
+            s_stop_sel = 1;
+          } else if (rank == 0) {
+            s_max_l = s_rv[0]; s_top_v[0] = s_rv[0]; s_top_id[0] = s_ri[0];
+            s_v[s_rx[0]] = NAN; s_n_top = 1;
+          } else if (((s_rv[0] - s_max_l) * inv_t) <= -20.0f) {
+            s_stop_sel = 1;
+          } else {
+            s_top_v[rank] = s_rv[0]; s_top_id[rank] = s_ri[0];
+            s_v[s_rx[0]] = NAN; s_n_top = rank + 1;
+          }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (s_stop_sel != 0) break;
+      }
+
+      if (a->coupled_gumbel != 0 && tid < s_n_top) {
+        int next_pos = a->logical_pos[cur] + 1;
+        float diff_t = (s_top_v[tid] - s_max_l) * inv_t;
+        s_gumbel_z[tid] = (ze_f64_t)diff_t + ze_keyed_gumbel_noise(a->gumbel_seed, next_pos, s_top_id[tid]);
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+
+      if (tid == 0) {
+        int n_top = s_n_top;
+        if (n_top <= 0) {
+          sampled_tok = 0;
+        } else {
+          int best_id = s_top_id[0];
+          float max_l = s_max_l;
+          float sum = 0.0f;
+          for (int i = 0; i < n_top; ++i) {
+            float p = exp((s_top_v[i] - max_l) * inv_t);
+            s_top_v[i] = p; sum += p;
+          }
+          if (!(sum > 0.0f) || !isfinite(sum)) {
+            sampled_tok = best_id;
+          } else {
+            int keep_k = n_top;
+            if (a->min_p > 0.0f && keep_k > 1) {
+              float thresh = a->min_p * s_top_v[0];
+              int mp = 1;
+              while (mp < keep_k && s_top_v[mp] >= thresh) ++mp;
+              keep_k = mp;
+            }
+            if (a->top_p > 0.0f && a->top_p < 1.0f && keep_k > 1) {
+              float ktot = 0.0f;
+              for (int i = 0; i < keep_k; ++i) ktot += s_top_v[i];
+              float inv_ktot = 1.0f / ((ktot > 1e-30f) ? ktot : 1e-30f);
+              float cum = 0.0f;
+              for (int i = 0; i < keep_k; ++i) {
+                cum += s_top_v[i] * inv_ktot;
+                if (cum >= a->top_p) { keep_k = i + 1; break; }
+              }
+            }
+            if (a->coupled_gumbel != 0) {
+              ze_f64_t best_z = ZE_F64_MIN;
+              int win_id = s_top_id[0];
+              for (int i = 0; i < keep_k; ++i) {
+                if (i == 0 || ze_sv_better_f64(s_gumbel_z[i], s_top_id[i], best_z, win_id)) {
+                  best_z = s_gumbel_z[i]; win_id = s_top_id[i];
+                }
+              }
+              sampled_tok = win_id;
+            } else {
+              float ksum = 0.0f;
+              for (int i = 0; i < keep_k; ++i) ksum += s_top_v[i];
+              float r = a->pre_u[s_n_samp] * ksum;
+              sampled_tok = s_top_id[keep_k - 1];
+              for (int i = 0; i < keep_k; ++i) {
+                r -= s_top_v[i];
+                if (r <= 0.0f) { sampled_tok = s_top_id[i]; break; }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (tid == 0) {
+      int ns = s_n_samp;
+      s_emit[ns] = sampled_tok;
+      s_n_samp = ns + 1;
+      if (sampled_tok == a->eos_id || sampled_tok == a->eot_id) {
+        s_fin_eos = 1; s_done = 1;
+      } else if (ns + 1 >= max_acc) {
+        s_done = 1;
+      } else {
+        int child = -1;
+        for (int c = 1; c < n_nodes; ++c) {
+          if (a->parent[c] == cur && a->token_ids[c] == sampled_tok) { child = c; break; }
+        }
+        if (child >= 0 && s_keep < ZE_MAX_TREE_NODES) {
+          s_path[s_keep] = child;
+          s_keep = s_keep + 1;
+          s_n_acc = s_n_acc + 1;
+          s_cur_node = child;
+          s_last_node = child;
+        } else {
+          s_done = 1;
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  int carry_cnt = 0;
+  if (a->carry_top_k > 0 && s_fin_eos == 0 && n_nodes > 0 && id_stride <= 2048) {
+    int abs_ln = a->row_offset + s_last_node;
+    int cnt = clamp(counts[abs_ln], 0, id_stride);
+    size_t row_off = (size_t)abs_ln * (size_t)id_stride;
+    for (int i = tid; i < cnt; i += 256) { s_v[i] = logits[row_off + i]; s_id[i] = ids[row_off + i]; }
+    if (tid == 0) s_stop_sel = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int ck = min(min(a->carry_top_k, ZE_TREE_CARRY_TOPK), cnt);
+    for (int rank = 0; rank < ck; ++rank) {
+      float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
+      for (int i = tid; i < cnt; i += 256) {
+        float v = s_v[i]; int id = s_id[i];
+        if (isfinite(v) && (bhave == 0 || ze_sv_better(v, id, bv, bi))) {
+          bv = v; bi = id; bidx = i; bhave = 1;
+        }
+      }
+      ze_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+      if (tid == 0) {
+        if (s_rh[0] == 0) s_stop_sel = 1;
+        else { s_top_v[rank] = s_rv[0]; s_top_id[rank] = s_ri[0]; s_v[s_rx[0]] = NAN; carry_cnt = rank + 1; }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      if (s_stop_sel != 0) break;
+    }
+  }
+
+  if (tid == 0) {
+    int keep = s_keep; int ns = s_n_samp;
+    if (out_keep) out_keep[0] = keep;
+    if (out_path) { for (int i = 0; i < keep; ++i) out_path[i] = s_path[i]; }
+    if (out_summary) {
+      out_summary[0] = keep; out_summary[1] = s_n_acc; out_summary[2] = s_last_node;
+      out_summary[3] = ns; out_summary[4] = s_fin_eos; out_summary[5] = carry_cnt;
+      for (int i = 0; i < ZE_MAX_TREE_NODES; ++i) {
+        out_summary[6 + i] = (i < keep) ? s_path[i] : 0;
+        out_summary[70 + i] = (i < ns) ? s_emit[i] : 0;
+      }
+      for (int i = 0; i < ZE_TREE_CARRY_TOPK; ++i) {
+        out_summary[134 + i] = (i < carry_cnt) ? s_top_id[i] : 0;
+        out_summary[150 + i] = (i < carry_cnt) ? as_int(s_top_v[i]) : 0;
+      }
+    }
+  }
+}
+
+// Grid: (C, 1, 1), Block: 256 (16 simd16 subgroups).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_dflash2_build_tree(
+    __global const ZeMuseDFlash2TreeBuildArgs* args) {
+  const int kPoolCap = 1024;
+  __local float    s_cand_sc[1024];
+  __local int      s_cand_tok[1024];
+  __local short    s_cand_parent[1024];
+  __local short    s_cand_depth[1024];
+  __local int      s_node_tok[ZE_MAX_TREE_NODES];
+  __local int      s_node_parent[ZE_MAX_TREE_NODES];
+  __local int      s_node_depth[ZE_MAX_TREE_NODES];
+  __local float    s_node_cum[ZE_MAX_TREE_NODES];
+  __local ulong    s_node_mask[ZE_MAX_TREE_NODES];
+  __local float    s_gated[256];
+  __local float    s_edge_sc[ZE_MAX_SEL_TOPK];
+  __local float    s_edge_lp[ZE_MAX_SEL_TOPK];
+  __local ze_f64_t s_z[ZE_MAX_SEL_TOPK];
+  __local ze_f64_t s_exp[ZE_MAX_SEL_TOPK];
+  __local ze_f64_t s_gumbel[ZE_MAX_SEL_TOPK];
+  __local int      s_edge_tok[ZE_MAX_SEL_TOPK];
+  __local int      s_ord[ZE_MAX_SEL_TOPK];
+  __local uint     s_keep_mask;
+  __local int      s_u_cnt;
+  __local float    s_max_s;
+  __local ze_f64_t s_max_z;
+  __local float    s_rv[16];
+  __local int      s_ri[16];
+  __local int      s_rd[16];
+  __local int      s_rp[16];
+  __local int      s_rx[16];
+  __local int      s_n_nodes, s_pool_cnt, s_exp_u, s_done, s_spine_rem, s_spine_idx;
+
+  int tid = (int)get_local_id(0);
+  int lane = tid & 15;
+  int sg = tid >> 4;
+  __global const ZeMuseDFlash2TreeBuildArgs* a = args + (int)get_group_id(0);
+  __global const float* topk_vals = (__global const float*)a->topk_vals;
+  __global const int* topk_ids = (__global const int*)a->topk_ids;
+  __global const float* hproj = (__global const float*)a->hproj;
+  __global const ushort* pred_cb = (__global const ushort*)a->pred_cb_bf16;
+  __global const ushort* succ_cb = (__global const ushort*)a->succ_cb_bf16;
+
+  int max_nodes = clamp(a->max_nodes, 1, ZE_MAX_TREE_NODES);
+  int k_top = clamp(a->k_top, 1, ZE_MAX_SEL_TOPK);
+  int n_draft = clamp(a->n_draft, 0, 15);
+  int max_depth = (a->max_depth > 0 && a->max_depth < n_draft) ? a->max_depth : n_draft;
+  int sel_rank = clamp(a->sel_rank, 0, 256);
+  int lt_additive = ((a->write_scalars & 4) != 0);
+  int lt_skip_d0 = ((a->write_scalars & 8) != 0);
+  int has_sel = (sel_rank > 0 && pred_cb != 0 && succ_cb != 0 && (hproj != 0 || lt_additive));
+  int use_coupled = (a->greedy == 0 && a->coupled_gumbel != 0 && a->temperature > 1e-6f);
+  int do_nuc = use_coupled && ze_tree_should_filter_nucleus(a->top_p, a->min_p);
+  float inv_t = use_coupled ? (1.0f / a->temperature) : 1.0f;
+  float inv_sig = (a->edge_sigma > 1e-4f) ? (1.0f / a->edge_sigma) : 1.0f;
+
+  if (tid == 0) {
+    s_node_tok[0] = a->anchor_tok; s_node_parent[0] = -1; s_node_depth[0] = 0;
+    s_node_cum[0] = 0.0f; s_node_mask[0] = 1ul;
+    s_n_nodes = 1; s_pool_cnt = 0; s_exp_u = 0;
+    int use_spine = ((a->write_scalars & 2) != 0);
+    int sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
+    s_spine_rem = use_spine ? min(sp_want, max_nodes - 1) : 0;
+    s_spine_idx = -1;
+    s_done = (max_nodes <= 1 || max_depth <= 0) ? 1 : 0;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  while (s_done == 0) {
+    int parent_u = s_exp_u;
+    int d = s_node_depth[parent_u];
+    int parent_tok = s_node_tok[parent_u];
+
+    if (d < max_depth) {
+      int d_row = a->draft_row_offset + d;
+      __global const float* tv = topk_vals + (size_t)d_row * (size_t)k_top;
+      __global const int* ti = topk_ids + (size_t)d_row * (size_t)k_top;
+
+      if (has_sel && ((!lt_additive && !lt_skip_d0) || d >= 1)) {
+        if (tid < sel_rank && parent_tok >= 0 && parent_tok < a->vocab_size) {
+          float hp = hproj ? hproj[(size_t)d_row * (size_t)sel_rank + (size_t)tid] : 0.0f;
+          float prf = ze_bf16_to_f32(pred_cb[(size_t)parent_tok * (size_t)sel_rank + (size_t)tid]);
+          s_gated[tid] = lt_additive ? (hp + prf) : (hp * prf);
+        } else {
+          s_gated[tid] = 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int k = sg; k < k_top; k += 16) {
+          int cand = ti[k];
+          float part = 0.0f;
+          if (cand >= 0 && cand < a->vocab_size) {
+            __global const ushort* sc_row = succ_cb + (size_t)cand * (size_t)sel_rank;
+            for (int c = lane; c < sel_rank; c += 16) {
+              part = fma(s_gated[c], ze_bf16_to_f32(sc_row[c]), part);
+            }
+          }
+          part = sub_group_reduce_add(part);
+          if (lane == 0) { s_edge_tok[k] = cand; s_edge_sc[k] = tv[k] + part; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+      } else {
+        if (tid < k_top) { s_edge_tok[tid] = ti[tid]; s_edge_sc[tid] = tv[tid]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+      }
+
+      if (tid == 0) {
+        int u_cnt = 0;
+        for (int k = 0; k < k_top; ++k) {
+          int tok = s_edge_tok[k]; float sc = s_edge_sc[k];
+          if (tok < 0 || tok >= a->vocab_size || !isfinite(sc)) continue;
+          int dup = 0;
+          for (int j = 0; j < u_cnt; ++j) {
+            if (s_edge_tok[j] == tok) { if (sc > s_edge_sc[j]) s_edge_sc[j] = sc; dup = 1; break; }
+          }
+          if (!dup) { s_edge_tok[u_cnt] = tok; s_edge_sc[u_cnt] = sc; ++u_cnt; }
+        }
+        s_u_cnt = u_cnt;
+        if (u_cnt > 0) {
+          float mx = s_edge_sc[0];
+          for (int i = 1; i < u_cnt; ++i) mx = fmax(mx, s_edge_sc[i]);
+          s_max_s = mx;
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+
+      int u_cnt_par = s_u_cnt;
+      if (u_cnt_par > 0) {
+        if (tid < u_cnt_par) {
+          s_exp[tid] = ZE_EXP_F64((ze_f64_t)(s_edge_sc[tid] - s_max_s) * (ze_f64_t)inv_t);
+          if (use_coupled) {
+            s_gumbel[tid] = ze_keyed_gumbel_noise(a->gumbel_seed, a->base_pos + d + 1, s_edge_tok[tid]);
+          }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (tid == 0) {
+          ze_f64_t sum_e = ZE_F64_C(0.0);
+          for (int i = 0; i < u_cnt_par; ++i) sum_e += s_exp[i];
+          uint keep_mask = do_nuc
+              ? ze_tree_nucleus_keep_mask(s_edge_sc, s_edge_tok, s_exp, sum_e, u_cnt_par, a->top_p, a->min_p, s_ord)
+              : ((u_cnt_par >= 32) ? 0xFFFFFFFFu : ((1u << (uint)u_cnt_par) - 1u));
+          s_keep_mask = keep_mask;
+          if (do_nuc) {
+            sum_e = ZE_F64_C(0.0);
+            for (int i = 0; i < u_cnt_par; ++i) if ((keep_mask & (1u << (uint)i)) != 0u) sum_e += s_exp[i];
+          }
+          ze_f64_t lse = (ze_f64_t)s_max_s * (ze_f64_t)inv_t +
+                         ZE_LOG_F64((sum_e > ZE_F64_C(1e-30)) ? sum_e : ZE_F64_C(1e-30));
+          if (use_coupled) {
+            ze_f64_t max_z = ZE_F64_MIN; int have_z = 0;
+            for (int i = 0; i < u_cnt_par; ++i) {
+              if ((keep_mask & (1u << (uint)i)) == 0u) continue;
+              ze_f64_t z = ((ze_f64_t)s_edge_sc[i] * (ze_f64_t)inv_t - lse) + s_gumbel[i];
+              s_z[i] = z;
+              if (!have_z || z > max_z) { max_z = z; have_z = 1; }
+            }
+            s_max_z = max_z;
+          } else {
+            for (int i = 0; i < u_cnt_par; ++i) {
+              s_edge_lp[i] = (float)((ze_f64_t)s_edge_sc[i] * (ze_f64_t)inv_t - lse);
+            }
+          }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (use_coupled) {
+          uint keep_mask = s_keep_mask;
+          if (tid < u_cnt_par && ((keep_mask & (1u << (uint)tid)) != 0u)) {
+            s_exp[tid] = ZE_EXP_F64((s_z[tid] - s_max_z) * (ze_f64_t)inv_sig);
+          }
+          barrier(CLK_LOCAL_MEM_FENCE);
+          if (tid == 0) {
+            ze_f64_t sum_z = ZE_F64_C(0.0);
+            for (int i = 0; i < u_cnt_par; ++i) if ((keep_mask & (1u << (uint)i)) != 0u) sum_z += s_exp[i];
+            ze_f64_t lse_z = s_max_z * (ze_f64_t)inv_sig +
+                             ZE_LOG_F64((sum_z > ZE_F64_C(1e-30)) ? sum_z : ZE_F64_C(1e-30));
+            for (int i = 0; i < u_cnt_par; ++i) {
+              if ((keep_mask & (1u << (uint)i)) != 0u) {
+                s_edge_lp[i] = (float)(s_z[i] * (ze_f64_t)inv_sig - lse_z);
+              }
+            }
+          }
+        }
+      }
+
+      if (tid == 0) {
+        int u_cnt = s_u_cnt;
+        if (u_cnt > 0) {
+          uint keep_mask = s_keep_mask;
+          float base_cum = s_node_cum[parent_u];
+          int best_ep = -1; float best_elp = -INFINITY; int best_et = 0;
+          for (int i = 0; i < u_cnt; ++i) {
+            if ((keep_mask & (1u << (uint)i)) == 0u) continue;
+            float lp = s_edge_lp[i]; int tok = s_edge_tok[i]; float cum = base_cum + lp;
+            int placed = -1;
+            if (s_pool_cnt < kPoolCap) {
+              placed = s_pool_cnt++;
+              s_cand_sc[placed] = cum; s_cand_tok[placed] = tok;
+              s_cand_parent[placed] = (short)parent_u; s_cand_depth[placed] = (short)(d + 1);
+            } else {
+              int wi = 0; float wv = s_cand_sc[0];
+              for (int j = 1; j < kPoolCap; ++j) if (s_cand_sc[j] < wv) { wv = s_cand_sc[j]; wi = j; }
+              if (cum > wv) {
+                placed = wi;
+                s_cand_sc[wi] = cum; s_cand_tok[wi] = tok;
+                s_cand_parent[wi] = (short)parent_u; s_cand_depth[wi] = (short)(d + 1);
+              }
+            }
+            if (s_spine_rem > 0 && placed >= 0 &&
+                (best_ep < 0 || lp > best_elp || (lp == best_elp && tok < best_et))) {
+              best_ep = placed; best_elp = lp; best_et = tok;
+            }
+          }
+          if (s_spine_rem > 0) s_spine_idx = best_ep;
+        } else if (s_spine_rem > 0) {
+          s_spine_idx = -1;
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+    } else if (tid == 0) {
+      s_spine_idx = -1;
+    }
+
+    int pc = s_pool_cnt;
+    float bv = -INFINITY; int bi = 0, bd = 0, bp = 0, bidx = -1;
+    for (int i = tid; i < pc; i += 256) {
+      float cv = s_cand_sc[i];
+      if (!isfinite(cv)) continue;
+      int ci = s_cand_tok[i]; int cd = (int)s_cand_depth[i]; int cp = (int)s_cand_parent[i];
+      int take = (bidx < 0) || (cv > bv) || (cv == bv && cd < bd) ||
+                 (cv == bv && cd == bd && cp < bp) || (cv == bv && cd == bd && cp == bp && ci < bi);
+      if (take) { bv = cv; bi = ci; bd = cd; bp = cp; bidx = i; }
+    }
+    #pragma unroll
+    for (uint off = 8u; off > 0u; off >>= 1) {
+      float ov = intel_sub_group_shuffle_down(bv, bv, off);
+      int oi = intel_sub_group_shuffle_down(bi, bi, off);
+      int od = intel_sub_group_shuffle_down(bd, bd, off);
+      int op = intel_sub_group_shuffle_down(bp, bp, off);
+      int ox = intel_sub_group_shuffle_down(bidx, bidx, off);
+      int take = (ox >= 0) && ((bidx < 0) || (ov > bv) || (ov == bv && od < bd) ||
+                 (ov == bv && od == bd && op < bp) || (ov == bv && od == bd && op == bp && oi < bi));
+      if (take) { bv = ov; bi = oi; bd = od; bp = op; bidx = ox; }
+    }
+    if (lane == 0) { s_rv[sg] = bv; s_ri[sg] = bi; s_rd[sg] = bd; s_rp[sg] = bp; s_rx[sg] = bidx; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid == 0) {
+      int best_x = -1; float best_v = -INFINITY; int best_i = 0, best_d = 0, best_p = 0;
+      for (int w = 0; w < 16; ++w) {
+        int ox = s_rx[w]; if (ox < 0) continue;
+        float ov = s_rv[w]; int oi = s_ri[w], od = s_rd[w], op = s_rp[w];
+        int take = (best_x < 0) || (ov > best_v) || (ov == best_v && od < best_d) ||
+                   (ov == best_v && od == best_d && op < best_p) || (ov == best_v && od == best_d && op == best_p && oi < best_i);
+        if (take) { best_v = ov; best_i = oi; best_d = od; best_p = op; best_x = ox; }
+      }
+      if (s_spine_rem > 0 && s_spine_idx >= 0 && s_spine_idx < s_pool_cnt) {
+        best_x = s_spine_idx;
+        best_v = s_cand_sc[best_x]; best_i = s_cand_tok[best_x];
+        best_d = (int)s_cand_depth[best_x]; best_p = (int)s_cand_parent[best_x];
+        s_spine_rem = s_spine_rem - 1; s_spine_idx = -1;
+      } else if (s_spine_rem > 0) {
+        s_spine_rem = 0; s_spine_idx = -1;
+      }
+      if (best_x < 0) {
+        s_done = 1;
+      } else {
+        int u = s_n_nodes;
+        s_node_tok[u] = best_i; s_node_parent[u] = best_p; s_node_depth[u] = best_d;
+        s_node_cum[u] = best_v; s_node_mask[u] = s_node_mask[best_p] | (1ul << (uint)u);
+        s_n_nodes = u + 1; s_exp_u = u;
+        int last = s_pool_cnt - 1;
+        if (best_x < last) {
+          s_cand_sc[best_x] = s_cand_sc[last]; s_cand_tok[best_x] = s_cand_tok[last];
+          s_cand_parent[best_x] = s_cand_parent[last]; s_cand_depth[best_x] = s_cand_depth[last];
+        }
+        s_pool_cnt = last;
+        if (u + 1 >= max_nodes) s_done = 1;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  int n_nodes = s_n_nodes;
+  int slot_rows = (a->slot_rows > n_nodes) ? a->slot_rows : n_nodes;
+  __global int* out_tok = (__global int*)a->out_tok_ids;
+  __global int* out_rope = (__global int*)a->out_rope_pos;
+  __global int* out_kv = (__global int*)a->out_kv_write_pos;
+  __global ulong* out_mask = (__global ulong*)a->out_ancestry;
+  __global int* out_rbp = (__global int*)a->out_row_base_pos;
+  __global int* out_rto = (__global int*)a->out_row_tail_off;
+  __global int* out_rtl = (__global int*)a->out_row_tail_len;
+  __global ZeMuseTreeVerifyPlanDev* vp = (__global ZeMuseTreeVerifyPlanDev*)a->out_verify_plan;
+
+  for (int r = tid; r < slot_rows; r += 256) {
+    int dst = a->row_offset + r;
+    int live = (r < n_nodes);
+    int tok = live ? s_node_tok[r] : a->anchor_tok;
+    int lp = live ? (a->base_pos + s_node_depth[r]) : a->base_pos;
+    if (out_tok) out_tok[dst] = tok;
+    if (out_rope) out_rope[dst] = lp;
+    if (out_kv) out_kv[dst] = a->base_pos + r;
+    if (out_mask) out_mask[dst] = live ? s_node_mask[r] : 1ul;
+    if (out_rbp) out_rbp[dst] = a->base_pos;
+    if (out_rto) out_rto[dst] = a->row_offset;
+    if (out_rtl) out_rtl[dst] = n_nodes;
+    if (vp && live) { vp->parent[r] = s_node_parent[r]; vp->token_ids[r] = tok; vp->logical_pos[r] = lp; }
+  }
+  if (tid == 0) {
+    int max_d = 0;
+    for (int r = 0; r < n_nodes; ++r) if (s_node_depth[r] > max_d) max_d = s_node_depth[r];
+    if (vp) vp->n_nodes = n_nodes;
+    if (a->out_gm_n_splits != 0ul) *(__global int*)a->out_gm_n_splits = a->verify_n_splits;
+    if ((a->write_scalars & 1) != 0) {
+      if (a->out_gm_base_pos != 0ul) *(__global int*)a->out_gm_base_pos = a->base_pos;
+      if (a->out_gm_seq_len != 0ul) *(__global int*)a->out_gm_seq_len = a->base_pos + max_d + 1;
+    }
+    if (a->out_force_ids != 0ul && a->out_n_force != 0ul) {
+      __global int* fi = (__global int*)a->out_force_ids;
+      int nf = 0;
+      for (int r = 0; r < n_nodes; ++r) {
+        int tok = s_node_tok[r];
+        if (tok < 0 || tok >= a->vocab_size) continue;
+        int seen = 0;
+        for (int j = 0; j < nf; ++j) if (fi[j] == tok) { seen = 1; break; }
+        if (!seen) fi[nf++] = tok;
+      }
+      *(__global int*)a->out_n_force = nf;
+    }
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_dedup_force_ids(
+    __global const int* in_ids,
+    int n_in, int vocab_size, int max_out,
+    __global int* out_ids,
+    __global int* out_n) {
+  if ((int)get_local_id(0) != 0) return;
+  int nf = 0;
+  for (int i = 0; i < n_in && nf < max_out; ++i) {
+    int tok = in_ids[i];
+    if (tok < 0 || tok >= vocab_size) continue;
+    int seen = 0;
+    for (int j = 0; j < nf; ++j) if (out_ids[j] == tok) { seen = 1; break; }
+    if (!seen) out_ids[nf++] = tok;
+  }
+  out_n[0] = nf;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_topk_sparse_f32(
+    __global const int* in_ids,
+    __global const float* in_logits,
+    __global const int* in_counts,
+    int id_stride,
+    __global float* out_vals,
+    __global int* out_ids,
+    int M, int dst_row_off, int K) {
+  int m = (int)get_group_id(0);
+  if (m >= M || id_stride <= 0 || id_stride > 2048 || K <= 0) return;
+  __local float s_v[2048];
+  __local int s_id[2048];
+  __local float s_rv[16];
+  __local int s_ri[16];
+  __local int s_rx[16];
+  __local int s_rh[16];
+  int tid = (int)get_local_id(0);
+  int lane = tid & 15;
+  int sg = tid >> 4;
+  int cnt = clamp(in_counts[m], 0, id_stride);
+  size_t src_off = (size_t)m * (size_t)id_stride;
+  for (int i = tid; i < cnt; i += 256) { s_v[i] = in_logits[src_off + i]; s_id[i] = in_ids[src_off + i]; }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  __global float* ov = out_vals + (size_t)(dst_row_off + m) * (size_t)K;
+  __global int* oi = out_ids + (size_t)(dst_row_off + m) * (size_t)K;
+  int k_lim = min(K, cnt);
+  for (int r = 0; r < k_lim; ++r) {
+    float bv = -INFINITY; int bi = 0, bidx = 0, bhave = 0;
+    for (int i = tid; i < cnt; i += 256) {
+      float v = s_v[i]; int id = s_id[i];
+      if (isfinite(v) && (bhave == 0 || ze_sv_better(v, id, bv, bi))) {
+        bv = v; bi = id; bidx = i; bhave = 1;
+      }
+    }
+    ze_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+    if (tid == 0) {
+      if (s_rh[0] != 0) { ov[r] = s_rv[0]; oi[r] = s_ri[0]; s_v[s_rx[0]] = NAN; }
+      else { ov[r] = -INFINITY; oi[r] = 0; }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (tid == 0) { for (int r = k_lim; r < K; ++r) { ov[r] = -INFINITY; oi[r] = 0; } }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_dflash2_pack_lm_rows(
+    __global const float* src_f32,
+    __global const ushort* src_f16,
+    __global const ushort* src_bf16,
+    __global const char* src_qs,
+    __global const float* src_qd,
+    __global float* dst_f32,
+    __global ushort* dst_f16,
+    __global ushort* dst_bf16,
+    __global char* dst_qs,
+    __global float* dst_qd,
+    int B_blk, int eff_draft, int D) {
+  int row_out = (int)get_group_id(1);
+  int c = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+  int b = row_out / eff_draft;
+  int d = row_out - b * eff_draft;
+  int row_in = b * B_blk + 1 + d;
+  if (c < D) {
+    size_t si = (size_t)row_in * (size_t)D + (size_t)c;
+    size_t di = (size_t)row_out * (size_t)D + (size_t)c;
+    dst_f32[di] = src_f32[si]; dst_f16[di] = src_f16[si];
+    dst_bf16[di] = src_bf16[si]; dst_qs[di] = src_qs[si];
+  }
+  int nb = D >> 5;
+  if (c < nb) dst_qd[(size_t)row_out * (size_t)nb + (size_t)c] = src_qd[(size_t)row_in * (size_t)nb + (size_t)c];
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_dflash2_compact_taps(
+    __global const ushort* src_f16,
+    __global const float* src_f32,
+    __global ushort* dst_f16,
+    __global float* dst_f32,
+    __global const int* accepted_path,
+    __global const int* dev_keep,
+    int src_row_base, int dst_row_off, int tap_dim, int max_keep) {
+  int i = (int)get_group_id(1);
+  int kp = dev_keep ? min(max_keep, *dev_keep) : max_keep;
+  if (i >= kp) return;
+  int c = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+  if (c >= tap_dim) return;
+  size_t si = (size_t)(src_row_base + accepted_path[i]) * (size_t)tap_dim + (size_t)c;
+  size_t di = (size_t)(dst_row_off + i) * (size_t)tap_dim + (size_t)c;
+  if (src_f16 && dst_f16) dst_f16[di] = src_f16[si];
+  if (src_f32 && dst_f32) dst_f32[di] = src_f32[si];
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_dflash_conv_batch(
+    __global const float* x,
+    __global const float* base_kernel,
+    __global const float* dyn_proj,
+    __global float* res,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    __global ushort* out_bf16,
+    int M, int B_blk, int D, int group_size, int side, int add_res) {
+  int c = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+  int t = (int)get_group_id(1);
+  if (c >= D || t >= M || B_blk <= 0) return;
+  int t_loc = t % B_blk;
+  int n_groups = D / group_size;
+  int grp = c / group_size;
+  __global const float* bk0 = base_kernel + (size_t)(side * 2 + 0) * (size_t)D;
+  __global const float* bk1 = base_kernel + (size_t)(side * 2 + 1) * (size_t)D;
+  __global const float* dt = dyn_proj + (size_t)t * (size_t)(4 * n_groups);
+  float w0 = bk0[c] + dt[(side * 2 + 0) * n_groups + grp];
+  float w1 = bk1[c] + dt[(side * 2 + 1) * n_groups + grp];
+  float x_cur = x[(size_t)t * (size_t)D + (size_t)c];
+  float x_prev = (t_loc > 0) ? x[(size_t)(t - 1) * (size_t)D + (size_t)c] : 0.0f;
+  float y = fma(w0, x_cur, w1 * x_prev);
+  size_t idx = (size_t)t * (size_t)D + (size_t)c;
+  if (add_res && res) res[idx] += y;
+  if (out_f32) out_f32[idx] = y;
+  if (out_f16) out_f16[idx] = ze_f32_to_f16(y);
+  if (out_bf16) out_bf16[idx] = ze_f32_to_bf16_rn(y);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_dflash_qk_norm_rope_batch(
+    __global float* qk_in,
+    __global const float* v_in,
+    __global const float* norm_w,
+    __global ushort* blk_k_dst,
+    __global ushort* blk_v_dst,
+    __global const int* pos_bases,
+    int B_blk, int M, int n_h, int head_dim, int is_q,
+    float rope_theta, float eps) {
+  int h = (int)get_group_id(0);
+  int m = (int)get_group_id(1);
+  if (h >= n_h || m >= M || B_blk <= 0) return;
+  int b_idx = m / B_blk;
+  int m_loc = m - b_idx * B_blk;
+  int pos = pos_bases[b_idx] + m_loc;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int half_hd = head_dim >> 1;
+  int row_dim = n_h * head_dim;
+  __global float* vec = qk_in + (size_t)m * (size_t)row_dim + (size_t)h * (size_t)head_dim;
+  float x0 = 0.0f, x1 = 0.0f, ss = 0.0f;
+  if (tid < half_hd) { x0 = vec[tid]; x1 = vec[tid + half_hd]; ss = fma(x0, x0, x1 * x1); }
+  __local float s_sum[4];
+  float s16 = sub_group_reduce_add(ss);
+  if (lane == 0) s_sum[sg] = s16;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float inv = rsqrt((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / (float)head_dim + eps);
+  if (tid < half_hd) {
+    float y0 = x0 * inv * norm_w[tid];
+    float y1 = x1 * inv * norm_w[tid + half_hd];
+    if (rope_theta > 0.0f) {
+      float freq = (float)pos * exp2(-log2(rope_theta) * (float)(2 * tid) / (float)head_dim);
+      float c_val;
+      float s_val = sincos(freq, &c_val);
+      float r0 = y0 * c_val - y1 * s_val;
+      float r1 = y1 * c_val + y0 * s_val;
+      y0 = r0; y1 = r1;
+    }
+    if (is_q) {
+      vec[tid] = y0; vec[tid + half_hd] = y1;
+    } else {
+      size_t off = (size_t)m * (size_t)row_dim + (size_t)h * (size_t)head_dim;
+      __global const float* vr = v_in + off;
+      blk_k_dst[off + tid] = ze_f32_to_f16(y0);
+      blk_k_dst[off + tid + half_hd] = ze_f32_to_f16(y1);
+      blk_v_dst[off + tid] = ze_f32_to_f16(vr[tid]);
+      blk_v_dst[off + tid + half_hd] = ze_f32_to_f16(vr[tid + half_hd]);
+    }
+  }
+}
+
+// Grid: (n_kv, C * B_blk, 1), Block: 128 (8 simd16 subgroups = 4 Q heads x 2 halves of hd=128).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_dflash_bidir_attn_tiled(
+    __global const float* q,
+    __global const ulong* ctx_k_ptrs,
+    __global const ulong* ctx_v_ptrs,
+    __global const int* ctx_lens,
+    __global const ushort* blk_k,
+    __global const ushort* blk_v,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    int B_blk, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap) {
+  int kvh = (int)get_group_id(0);
+  int bm = (int)get_group_id(1);
+  if (kvh >= n_kv || head_dim != 128 || n_kv <= 0 || B_blk <= 0) return;
+  int G = n_heads / n_kv;
+  if (G != 4) return;
+  int b_idx = bm / B_blk;
+  int m = bm - b_idx * B_blk;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int gh = sg >> 1;      // 0..3 Q heads sharing kvh
+  int d_half = sg & 1;   // 0..1 -> 64 dims each (4 floats/lane)
+  int qh = kvh * 4 + gh;
+  int qdim = n_heads * 128;
+  int kvdim = n_kv * 128;
+  __global const ushort* ctx_k = (__global const ushort*)ctx_k_ptrs[b_idx];
+  __global const ushort* ctx_v = (__global const ushort*)ctx_v_ptrs[b_idx];
+  int ctx_len = ctx_lens[b_idx];
+  int q_pos = ctx_len + m;
+  int ctx_start = (swa_window > 0 && q_pos + 1 > swa_window) ? max(0, q_pos + 1 - swa_window) : 0;
+
+  __local float sK[16][128];
+  __local float sV[16][128];
+  __local float sDot[4][2];
+  float scale = rsqrt(128.0f) * 1.4426950408889634f;
+  int d0 = d_half * 64 + lane * 4;
+  __global const float* q_ptr = q + (size_t)bm * (size_t)qdim + (size_t)qh * 128u + (size_t)d0;
+  float q0 = q_ptr[0] * scale, q1 = q_ptr[1] * scale, q2 = q_ptr[2] * scale, q3 = q_ptr[3] * scale;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float run_max = -1e30f, run_sum = 0.0f;
+
+  for (int phase = 0; phase < 2; ++phase) {
+    int t_beg = (phase == 0) ? ctx_start : 0;
+    int t_end = (phase == 0) ? ctx_len : B_blk;
+    for (int tb = t_beg; tb < t_end; tb += 16) {
+      int cnt = min(16, t_end - tb);
+      for (int idx = tid; idx < cnt * 128; idx += 128) {
+        int r = idx >> 7;
+        int c = idx & 127;
+        size_t off;
+        if (phase == 0) {
+          int st = (swa_ring_cap > 0) ? ((tb + r) % swa_ring_cap) : (tb + r);
+          off = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)c;
+          sK[r][c] = ze_f16_to_f32(ctx_k[off]);
+          sV[r][c] = ze_f16_to_f32(ctx_v[off]);
+        } else {
+          off = (size_t)(b_idx * B_blk + tb + r) * (size_t)kvdim + (size_t)kvh * 128u + (size_t)c;
+          sK[r][c] = ze_f16_to_f32(blk_k[off]);
+          sV[r][c] = ze_f16_to_f32(blk_v[off]);
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      for (int r = 0; r < cnt; ++r) {
+        float dot = q0 * sK[r][d0 + 0] + q1 * sK[r][d0 + 1] + q2 * sK[r][d0 + 2] + q3 * sK[r][d0 + 3];
+        dot = sub_group_reduce_add(dot);
+        if (lane == 0) sDot[gh][d_half] = dot;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float sc = sDot[gh][0] + sDot[gh][1];
+        float nm = fmax(run_max, sc);
+        float al = exp2(run_max - nm);
+        float p = exp2(sc - nm);
+        run_sum = run_sum * al + p;
+        run_max = nm;
+        a0 = fma(p, sV[r][d0 + 0], a0 * al);
+        a1 = fma(p, sV[r][d0 + 1], a1 * al);
+        a2 = fma(p, sV[r][d0 + 2], a2 * al);
+        a3 = fma(p, sV[r][d0 + 3], a3 * al);
+        barrier(CLK_LOCAL_MEM_FENCE);
+      }
+    }
+  }
+  float inv = (run_sum > 0.0f) ? (1.0f / run_sum) : 0.0f;
+  size_t oi = (size_t)bm * (size_t)qdim + (size_t)qh * 128u + (size_t)d0;
+  float o0 = a0 * inv, o1 = a1 * inv, o2 = a2 * inv, o3 = a3 * inv;
+  out_f32[oi + 0] = o0; out_f32[oi + 1] = o1; out_f32[oi + 2] = o2; out_f32[oi + 3] = o3;
+  if (out_f16) {
+    out_f16[oi + 0] = ze_f32_to_f16(o0); out_f16[oi + 1] = ze_f32_to_f16(o1);
+    out_f16[oi + 2] = ze_f32_to_f16(o2); out_f16[oi + 3] = ze_f32_to_f16(o3);
+  }
+}
+
 #endif  // ANNUL_MUSE_EXTRAS_ZE_CL
