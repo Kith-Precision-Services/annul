@@ -245,6 +245,29 @@ void test_wave32_3w_alignbit_exact() {
     const uint32_t t = r1 & 0x87878787u;
     assert((((t << 4u) + t) + r1) == (t * 0x11u + r1));
   }
+
+  // Verify v_permlanex16_b32 selector masks (0x76543210, 0xFEDCBA98) implement exact lane ^ 16
+  // swap for lhi-split pair decode across all 32 lanes.
+  constexpr uint32_t kSel0 = 0x76543210u;
+  constexpr uint32_t kSel1 = 0xFEDCBA98u;
+  uint32_t wave_vals[32];
+  for (uint32_t lane = 0u; lane < 32u; ++lane) {
+    const uint32_t l16 = lane & 15u;
+    const uint32_t lhi = lane >> 4u;
+    wave_vals[lane] = (lhi << 8u) | l16;  // half 0 holds S0[l16], half 1 holds S1[l16]
+  }
+  for (uint32_t lane = 0u; lane < 32u; ++lane) {
+    const uint32_t l16 = lane & 15u;
+    const uint32_t lhi = lane >> 4u;
+    const uint32_t opp_half = (lhi ^ 1u) << 4u;
+    const uint32_t sel = (l16 < 8u) ? ((kSel0 >> (4u * l16)) & 0xFu)
+                                    : ((kSel1 >> (4u * (l16 - 8u))) & 0xFu);
+    const uint32_t peer = wave_vals[opp_half | sel];
+    const uint32_t b_even = (lhi != 0u) ? peer : wave_vals[lane];
+    const uint32_t b_odd  = (lhi != 0u) ? wave_vals[lane] : peer;
+    assert(b_even == l16);
+    assert(b_odd == (0x100u | l16));
+  }
 }
 
 }  // namespace
