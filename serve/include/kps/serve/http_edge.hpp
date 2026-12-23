@@ -63,7 +63,7 @@ struct HttpRequest {
   int refusal_status{400};
   bool freeform_raw{false}; // only the validated x-kps-freeform header, never an ambient mode
   std::shared_ptr<const IngressPayload> payload;
-  std::function<bool()> transport_cancelled; // peer reset only; scoped independently of the descriptor number
+  std::function<bool()> transport_cancelled; // peer reset or close/EOF; scoped independently of the descriptor number
   std::string_view body_view() const noexcept { return payload ? std::string_view(payload->bytes) : std::string_view(body); }
   void replace_body(std::string_view replacement) {
     if (!payload) { body.assign(replacement); return; }
