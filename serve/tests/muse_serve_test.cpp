@@ -167,6 +167,93 @@ void test_the_first_message_ends_where_the_tokenizer_says() {
   std::printf("[PASS] the first message ends where the tokenizer says\n");
 }
 
+void test_one_oom_slot_does_not_fail_its_wave(const std::vector<uint8_t>& blob,
+                                             const kps::keel::MuseGlimmerArchConfig& arch,
+                                             const char* hsaco) {
+#if !(defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL)
+  (void)blob; (void)arch; (void)hsaco;
+  std::printf("[SKIP] elastic 16-token page wave OOM test targets AQL\n");
+  return;
+#else
+  kps::keel::muse_test::run_isolated([&] {
+    auto make_job = [&](const std::string& content, int max_toks) {
+      static uint64_t seq = 1000;
+      const std::string j = R"({"temperature":0,"max_tokens":)" + std::to_string(max_toks) +
+                            R"(,"messages":[{"role":"user","content":")" + content + R"("}]})";
+      auto req = parse_openai_chat_request(j, CliOptions{});
+      auto enc = encode_prompt(tokenizer(), req);
+      auto job = std::make_shared<MuseJob>("oom", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+      job->first_message_end = enc.first_message_end;
+      return job;
+    };
+
+    // On AQL with max_ctx >= 4096, elastic full-KV bands allocate in 4096-token bands.
+    // Size the pool to 3 bands + small headroom (< 4 bands) so 3 slots with aligned SWA
+    // all admit together, j0 starts at 4095 tokens (1 band at admission and step 1), and
+    // on batched decode step 2 j0 crosses into band 2 (token 4097) and fails alone with
+    // 507 while j1 and j2 remain inside band 1 and finish cleanly.
+    constexpr size_t kBandToks = 4096u;
+    const size_t edge_toks = kBandToks - 1u;
+    const size_t peer_toks = 3600u;
+
+    kps::keel::MuseInitOptions init{};
+    init.max_ctx = 8192;
+    init.max_batch = 512;
+    init.max_slots = 3;
+    init.elastic_kv = true;
+    init.kv_pool_tokens = static_cast<int64_t>(3u * kBandToks + 512u);
+    if (hsaco) init.hsaco_path = hsaco;
+    std::string err;
+    kps::keel::MuseGlimmerEngine engine;
+    if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+      std::fprintf(stderr, "tiny elastic model did not load: %s\n", err.c_str());
+      std::exit(1);
+    }
+    CliOptions opts{};
+    opts.ctx = init.max_ctx;
+    opts.elastic_kv = true;
+    opts.min_free_ram_mib = 0;
+    opts.max_active_decode = 3;
+    MuseScheduler sched(engine, tokenizer(), opts);
+
+    auto make_sized_prompt = [&](size_t want_toks, char fill) {
+      std::string s(want_toks - make_job("", 6)->ptoks.size(), fill);
+      while (make_job(s, 6)->ptoks.size() < want_toks) s.push_back(fill);
+      while (make_job(s, 6)->ptoks.size() > want_toks) s.pop_back();
+      assert(make_job(s, 6)->ptoks.size() == want_toks);
+      return s;
+    };
+    auto j0 = make_job(make_sized_prompt(edge_toks, 'a'), 6);
+    auto j1 = make_job(make_sized_prompt(peer_toks, 'b'), 12);
+    auto j2 = make_job(make_sized_prompt(peer_toks, 'c'), 12);
+    assert(j1->ptoks.size() + 12u <= kBandToks && j2->ptoks.size() + 12u <= kBandToks);
+
+    sched.enqueue(j0);
+    sched.enqueue(j1);
+    sched.enqueue(j2);
+    for (auto* jp : {&j0, &j1, &j2}) {
+      std::unique_lock<std::mutex> lk((*jp)->mu);
+      (*jp)->cv.wait(lk, [&] { return (*jp)->finished; });
+    }
+    if (!(j0->failed && j0->http_status == 507 && !j1->failed && j1->n_gen > 0 && !j2->failed && j2->n_gen > 0)) {
+      std::fprintf(stderr,
+                   "507 wave test mismatch: limit=%zu est1=%zu est2=%zu res=%zu j0(failed=%d status=%d gen=%d) j1(failed=%d status=%d gen=%d) j2(failed=%d status=%d gen=%d)\n",
+                   engine.kv_pool_limit_bytes(),
+                   engine.estimate_slot_kv_bytes(4096),
+                   engine.estimate_slot_kv_bytes(4097),
+                   engine.kv_resident_bytes(),
+                   int(j0->failed), j0->http_status, j0->n_gen,
+                   int(j1->failed), j1->http_status, j1->n_gen,
+                   int(j2->failed), j2->http_status, j2->n_gen);
+    }
+    assert(j0->failed && j0->http_status == 507);
+    assert(!j1->failed && j1->n_gen > 0);
+    assert(!j2->failed && j2->n_gen > 0);
+    std::printf("[PASS] one slot hitting 507 leaves its wave peers finishing cleanly\n");
+  });
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -206,5 +293,6 @@ int main() {
   fresh_seat(test_what_continues_a_page);
   fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
+  test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);
   return 0;
 }

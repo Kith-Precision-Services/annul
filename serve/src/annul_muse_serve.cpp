@@ -5217,9 +5217,33 @@ class MuseScheduler {
       } else {
         const size_t wave_size = active_sids.size();
         size_t B = wave_size;
+        size_t tree_ran = 0;
         bool mixed_tree = false;
         bool handled_batch = false;
         DFlashFallback fallback;
+        // Isolate per-slot elastic KV pool OOM before launching a batched step so one caller
+        // growing past the pool limit fails alone with 507 and releases its pages for its peers.
+        auto prune_wave_oom_slots = [&](std::vector<int32_t>& sids, int32_t extra_tokens) {
+          std::vector<int32_t> live = sids;
+          for (size_t i = 0; i < live.size(); ) {
+            const int32_t sid = live[i];
+            std::string rerr;
+            bool ok = engine_.reserve_slot_kv_for_step(sid, extra_tokens, live, rerr);
+            while (!ok && is_oom_error(rerr) && engine_.evict_lru_slot(sid)) {
+              rerr.clear();
+              ok = engine_.reserve_slot_kv_for_step(sid, extra_tokens, live, rerr);
+            }
+            if (!ok) {
+              const bool oom = is_oom_error(rerr);
+              fail_slot_job(sid, oom ? 507 : 503, rerr);
+              if (oom) engine_.reset_slot(sid);
+              live.erase(live.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+              ++i;
+            }
+          }
+          sids.swap(live);
+        };
         auto run_batched_linear_verify = [&](
             const std::vector<std::vector<int32_t>>& prop_toks,
             const std::vector<int32_t>& ink_proposed,
@@ -5334,6 +5358,11 @@ class MuseScheduler {
               opts_.max_batch / static_cast<int32_t>(B),
               engine_.max_logit_rows() / static_cast<int32_t>(B)});
           if (k_ink >= 4) {
+            prune_wave_oom_slots(active_sids, k_ink);
+            B = active_sids.size();
+            if (B == 0) handled_batch = true;
+          }
+          if (!handled_batch && k_ink >= 4 && B >= 2) {
             std::vector<std::vector<int32_t>> prop_toks(B);
             std::vector<int32_t> ink_proposed(B, 0);
             bool all_hit = true;
@@ -5405,11 +5434,26 @@ class MuseScheduler {
           if (streams > 0 && (!try_ss_tree_batch || kps::keel::MuseSoftDraftScratch::fits_tree(
                   streams * draft_width, streams * layout.per_stream_nodes,
                   opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows()))) {
-            const auto& s0 = slots_[static_cast<size_t>(wave.tree[0])].job->req.sampling;
-            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(wave.n_tree);
+            std::vector<int32_t> tree_sids(wave.tree.begin(), wave.tree.begin() + static_cast<ptrdiff_t>(wave.n_tree));
+            prune_wave_oom_slots(tree_sids, need_span);
+            if (tree_sids.size() != wave.n_tree) {
+              std::vector<int32_t> rebuilt;
+              rebuilt.reserve(active_sids.size());
+              for (int32_t sid : active_sids) {
+                if (slots_[static_cast<size_t>(sid)].job) rebuilt.push_back(sid);
+              }
+              active_sids.swap(rebuilt);
+              B = active_sids.size();
+              if (tree_sids.empty()) {
+                handled_batch = active_sids.empty();
+              }
+            }
+            if (!tree_sids.empty()) {
+            const auto& s0 = slots_[static_cast<size_t>(tree_sids[0])].job->req.sampling;
+            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(tree_sids.size());
             int32_t max_acc_all = 0;
-            for (size_t b = 0; b < wave.n_tree; ++b) {
-              const int32_t sid = wave.tree[b];
+            for (size_t b = 0; b < tree_sids.size(); ++b) {
+              const int32_t sid = tree_sids[b];
               auto& job = *slots_[static_cast<size_t>(sid)].job;
               job.carry_state.clear();
               job.verify_carry.clear();
@@ -5441,14 +5485,14 @@ class MuseScheduler {
             while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
               ok = run_tree_b();
             }
-            if (ok && tree_outs.size() != wave.n_tree) {
+            if (ok && tree_outs.size() != tree_sids.size()) {
               gerr = "GPU tree result count mismatch";
               ok = false;
             }
             if (ok) {
               int32_t total_toks_acc = 0;
-              for (size_t b = 0; b < wave.n_tree; ++b) {
-                const int32_t sid = wave.tree[b];
+              for (size_t b = 0; b < tree_sids.size(); ++b) {
+                const int32_t sid = tree_sids[b];
                 const auto& sr = tree_outs[b];
                 total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                 total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
@@ -5456,19 +5500,28 @@ class MuseScheduler {
                 (void)cancel_slot_job_if_requested(sid);
               }
               if (wave.n_plain == 0) {
-                step_b = static_cast<int32_t>(B);
-                step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(B));
+                step_b = static_cast<int32_t>(tree_sids.size());
+                step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(tree_sids.size()));
                 step_is_speculative = true;
               }
+              tree_ran = tree_sids.size();
             }
             const int status = ok ? 0 : (is_oom_error(gerr) ? 507 : 503);
-            wave.leave_exact_peers(active_sids, status, [&](int32_t sid, int code) {
-              fail_slot_job(sid, code, gerr);
-            });
+            if (!ok) {
+              for (int32_t sid : tree_sids) fail_slot_job(sid, status, gerr);
+            }
+            std::vector<int32_t> remain;
+            remain.reserve(wave.n_plain);
+            for (size_t p = 0; p < wave.n_plain; ++p) {
+              const int32_t sid = wave.plain[p];
+              if (slots_[static_cast<size_t>(sid)].job) remain.push_back(sid);
+            }
+            active_sids.swap(remain);
             B = active_sids.size();
             handled_batch = active_sids.empty();
             mixed_tree = ok && !handled_batch;
             if (!handled_batch) gerr.clear();
+            }
           }
         }
         // A remaining cohort goes straight to exact decode in this tick, never
@@ -5487,6 +5540,11 @@ class MuseScheduler {
                   opts_.max_batch, engine_.max_logit_rows())
             : 0;
         if (k_slot >= 2) {
+          prune_wave_oom_slots(active_sids, k_slot);
+          B = active_sids.size();
+          if (B == 0) handled_batch = true;
+        }
+        if (!handled_batch && k_slot >= 2 && B >= 2) {
           bool all_elig = true;
           bool any_exact = false;
           bool any_need_sample = false;
@@ -5596,6 +5654,11 @@ class MuseScheduler {
           }
         }
         if (!handled_batch) {
+          prune_wave_oom_slots(active_sids, 1);
+          B = active_sids.size();
+          if (B == 0) handled_batch = true;
+        }
+        if (!handled_batch) {
           batch_toks.resize(B);
           bool any_logits = false;
           bool any_exact = exact_peers;
@@ -5667,9 +5730,9 @@ class MuseScheduler {
               ++advanced;
               (void)accept_generated_token(sid, next_toks[b]);
             }
-            // Charge both subpasses to the whole wave. Its slowest cohort gets
+            // Charge both subpasses to the whole surviving wave. Its slowest cohort gets
             // one token per tick; speculative bursts cannot inflate that floor.
-            step_b = static_cast<int32_t>(mixed_tree ? wave_size : B);
+            step_b = static_cast<int32_t>(mixed_tree ? (tree_ran + B) : B);
             step_toks_per_slot = 1.0;
             step_is_speculative = mixed_tree;
             if (mixed_tree && advanced != 0) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);

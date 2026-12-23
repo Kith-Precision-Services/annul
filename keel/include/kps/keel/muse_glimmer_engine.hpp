@@ -534,6 +534,26 @@ class MuseGlimmerEngine {
 
   [[nodiscard]] size_t kv_pool_limit_bytes() const noexcept { return kv_pool_limit_bytes_; }
   [[nodiscard]] size_t kv_pool_bytes() const noexcept { return kv_pool_limit_bytes_; }
+  // Reserve elastic KV backing for `slot_id` to grow by `extra_tokens` without disturbing active `peers`.
+  bool reserve_slot_kv_for_step(
+      int32_t slot_id,
+      int32_t extra_tokens,
+      std::span<const int32_t> peers,
+      std::string& err) {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid slot_id";
+      return false;
+    }
+    const int32_t need = std::min<int32_t>(
+        opts_.max_ctx, slots_[static_cast<size_t>(slot_id)].pos + std::max(1, extra_tokens));
+#if ANNUL_MUSE_HAS_GPU
+    return ensure_slot_backed(slot_id, need, err, {.peers = peers});
+#else
+    (void)peers;
+    (void)need;
+    return true;
+#endif
+  }
   [[nodiscard]] size_t kv_resident_bytes() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
     size_t tot = prefix_pool_bytes_;
