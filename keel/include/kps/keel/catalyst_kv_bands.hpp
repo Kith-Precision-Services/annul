@@ -86,9 +86,11 @@ class DeviceKvBands {
     if (!b.refs) {
       const size_t start = page - page % band_pages_;
       const size_t bytes = std::min(band_pages_, pages_ - start) * page_bytes_;
+      const KfdMemKind band_kind =
+          (visits_ > 1u) ? KfdMemKind::DeviceLocal : KfdMemKind::CoherentData;
       for (size_t i = 0; i < b.buffers.size(); ++i) {
         const size_t off = ((i / n_planes_) * pages_ + start) * page_bytes_;
-        if (!rt_->back_gpu_range(*planes_[i % n_planes_], off, bytes, b.buffers[i], err)) {
+        if (!rt_->back_gpu_range(*planes_[i % n_planes_], off, bytes, b.buffers[i], err, band_kind)) {
           for (auto& bo : b.buffers) rt_->free_buffer(bo);
           return false;
         }

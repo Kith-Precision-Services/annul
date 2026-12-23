@@ -13477,6 +13477,44 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_loop_ctrl_apply(
   }
 }
 
+// Device-local VRAM staging copy & zero kernels (0 spills, vectorized uint4 fast path).
+extern "C" __global__ void __launch_bounds__(256) k_muse_memcpy_bytes(
+    uint8_t* __restrict__ dst,
+    const uint8_t* __restrict__ src,
+    uint64_t n_bytes) {
+  const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ull;
+  const bool aligned16 =
+      ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u;
+  if (aligned16) {
+    const uint64_t n16 = n_bytes >> 4u;
+    uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+    const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+    for (uint64_t i = tid; i < n16; i += stride) d4[i] = s4[i];
+    const uint64_t tail_base = n16 << 4u;
+    for (uint64_t i = tail_base + tid; i < n_bytes; i += stride) dst[i] = src[i];
+  } else {
+    for (uint64_t i = tid; i < n_bytes; i += stride) dst[i] = src[i];
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_memset_zero(
+    uint8_t* __restrict__ dst,
+    uint64_t n_bytes) {
+  const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ull;
+  if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+    const uint64_t n16 = n_bytes >> 4u;
+    uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    for (uint64_t i = tid; i < n16; i += stride) d4[i] = z4;
+    const uint64_t tail_base = n16 << 4u;
+    for (uint64_t i = tail_base + tid; i < n_bytes; i += stride) dst[i] = 0u;
+  } else {
+    for (uint64_t i = tid; i < n_bytes; i += stride) dst[i] = 0u;
+  }
+}
+
 #endif  // __HIP_PLATFORM_AMD__ || __HIPCC__ || __CUDACC__
 
 }  // namespace kps::keel::muse_kernels
