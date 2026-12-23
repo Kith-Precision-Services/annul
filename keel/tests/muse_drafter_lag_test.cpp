@@ -213,8 +213,8 @@ void test_who_cannot_draft_keeps_every_token(Seat& s) {
   assert(r.warm == 70);
   assert_same_mind(r, s.afresh(turn));
   assert(s.refuses_to_draft(0, r.next));
-  s.write_alone(0, r.next, 5);
-  assert(s.engine.slot_dflash2_synced(0));  // its assistant was fed all the while, and is whole again
+  // Its assistant waits where it stopped, so a next turn that may draft takes it up there.
+  assert(s.read(0, join(turn, Toks{r.next, 11})).warm >= 60 && s.engine.slot_dflash2_synced(0));
   std::printf("[PASS] a request that cannot draft keeps every token of its page\n");
 }
 
@@ -279,6 +279,23 @@ void test_a_page_steps_back_no_further_than_a_window(Seat& s) {
     assert_same_mind(r, s.afresh(turn));
   }
   std::printf("[PASS] a page steps back no further than makes its assistant whole\n");
+}
+
+void test_an_older_window_is_kept_while_it_can_be_reached(Seat& s) {
+  // Read, answered in company, then alone. The assistant stopped at the prompt's end, and that is where the same
+  // request, or the next turn, can take it up again.
+  const Toks asked = page(60, 1);
+  s.read(1, page(20, 3));
+  Toks said = s.write_in_company(s.read(0, asked).next, 6);
+  said = join(said, s.write_alone(0, 9, 5));
+  auto r = s.read(0, asked);
+  assert(r.warm == 59 && s.engine.slot_dflash2_synced(0));
+  assert_same_mind(r, s.afresh(asked));
+  // Written on past what the rings can step back over, it is out of reach, and a new window has begun meanwhile.
+  s.write_in_company(r.next, 2);
+  s.write_alone(0, 9, 45);
+  assert(s.engine.slot_dflash2_synced(0));
+  std::printf("[PASS] an older window is kept while the page can step back to it\n");
 }
 
 void test_a_stranger_is_not_held_back(Seat& s) {
@@ -519,6 +536,7 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_alone_nothing_changes);
   if (argc > 1 && std::string_view(argv[1]) == "--alone") return 0;
   on_a_fresh_seat(test_a_page_steps_back_no_further_than_a_window);
+  on_a_fresh_seat(test_an_older_window_is_kept_while_it_can_be_reached);
   on_a_fresh_seat(test_a_stranger_is_not_held_back);
   on_a_fresh_seat(test_who_cannot_draft_keeps_every_token);
   on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page, kTight);

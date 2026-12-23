@@ -1458,9 +1458,12 @@ class MuseGlimmerEngine {
   }
 
   // What a slot's page can keep of `tokens`, SWA-safe: never a prefix whose window the ring has overwritten.
+  // What becomes of the assistant there: its rows run unbroken to that point too; or it starts a window there; or it
+  // stopped earlier and waits, while the page can still step back to it.
+  enum class Drafter : uint8_t { Rides, Starts, Waits };
   struct PageReuse {
     int32_t tokens = 0;
-    bool drafter = false;  // the assistant's rows run unbroken to there too, a whole window or the start of one
+    Drafter drafter = Drafter::Starts;
   };
 
   // The assistant's history can end behind the target's, since a plain batch does not feed it. For a request that
@@ -1511,18 +1514,18 @@ class MuseGlimmerEngine {
         const size_t window_back = std::min(common, tokens.size() - std::min(tokens.size(), df_w));
         if (fed_to >= window_back && ring_intact(fed_to, tgt_w, tgt_c, s.swa_from) &&
             ring_intact(fed_to, df_w, df_c, s.df_from)) {
-          return {static_cast<int32_t>(fed_to), true};
+          return {static_cast<int32_t>(fed_to), Drafter::Rides};
         }
         if (df_w > 0 && (window_back == 0 || ring_intact(window_back, tgt_w, tgt_c, s.swa_from))) {
-          return {static_cast<int32_t>(window_back), false};
+          return {static_cast<int32_t>(window_back), Drafter::Starts};
         }
       }
       if (!ring_intact(common, tgt_w, tgt_c, s.swa_from)) return {};
-      return {static_cast<int32_t>(common), unbroken};
+      return {static_cast<int32_t>(common), unbroken ? Drafter::Rides : fed < common ? Drafter::Waits : Drafter::Starts};
     }
 #endif
     if (!ring_intact(common, tgt_w, tgt_c, s.swa_from)) return {};
-    return {static_cast<int32_t>(common), false};
+    return {static_cast<int32_t>(common), Drafter::Starts};
   }
 
   [[nodiscard]] int32_t reusable_prefix_len(int32_t slot_id, std::span<const int32_t> tokens,
@@ -1815,10 +1818,11 @@ class MuseGlimmerEngine {
     if (k_.kv_clone_2d != nullptr && k_.kv_clone_ring != nullptr) {
       int32_t donor_slot = -1;
       int32_t snap_idx = -1;
-      const PageReuse found = find_best_external_prefix(
+      PageReuse found = find_best_external_prefix(
           slot_id, full_prompt_tokens, may_draft, donor_slot, snap_idx);
       if (found.tokens > kept.tokens + 32) {
-        if (!clone_kv_prefix_to_slot(slot_id, donor_slot, snap_idx, found.drafter,
+        if (found.drafter == Drafter::Waits) found.drafter = Drafter::Starts;  // where it waits was not copied
+        if (!clone_kv_prefix_to_slot(slot_id, donor_slot, snap_idx, found.drafter == Drafter::Rides,
                                      full_prompt_tokens.first(static_cast<size_t>(found.tokens)), err)) {
           return false;
         }
@@ -1832,9 +1836,8 @@ class MuseGlimmerEngine {
       s.pos = reuse;
       s.cached_tokens.resize(static_cast<size_t>(reuse));
 #if ANNUL_MUSE_HAS_GPU
-      // Rows the assistant's ring no longer holds must not read as history that ends here.
-      if (kept.drafter) s.df_ctx_pos = reuse;
-      else if (s.df_ctx_pos >= reuse) s.df_ctx_pos = s.df_from = 0;
+      if (kept.drafter != Drafter::Waits) s.df_ctx_pos = reuse;
+      if (kept.drafter == Drafter::Starts) s.df_from = reuse;
 #endif
     } else {
       reset_slot(slot_id);
@@ -6110,7 +6113,7 @@ class MuseGlimmerEngine {
           continue;
         }
       }
-      best = {static_cast<int32_t>(common), ps.has_df};
+      best = {static_cast<int32_t>(common), ps.has_df ? Drafter::Rides : Drafter::Starts};
       out_donor_slot = -1;
       out_snap_idx = static_cast<int32_t>(i);
     }
@@ -11524,6 +11527,13 @@ class MuseGlimmerEngine {
     return s.df_from == 0 || (df_cfg_.sliding_window > 0 && end - s.df_from >= df_cfg_.sliding_window);
   }
 
+  // Whether a page whose assistant stopped behind it can still step back to a whole window there.
+  [[nodiscard]] bool dflash2_in_reach(const MuseSlotState& s) const noexcept {
+    const int32_t past = std::max(s.pos, s.max_written_pos) - s.df_ctx_pos;
+    return s.df_ctx_pos > 0 && past > 0 && window_whole(s.df_from, s.df_ctx_pos, df_cfg_.sliding_window) &&
+           past <= swa_ring_cap_ - arch_.sliding_window && past <= df_swa_ring_cap_ - df_cfg_.sliding_window;
+  }
+
   // Every drafting entry passes here first, before it allocates or touches the GPU.
   bool dflash2_may_draft(int32_t slot_id, std::string& err) const {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
@@ -13206,7 +13216,8 @@ class MuseGlimmerEngine {
         err = "MuseGlimmerEngine: DFlash prefix changed during prefill";
         return false;
       }
-      s.df_ctx_pos = s.df_from = s.pos - n;  // it was behind: start its window again from these rows
+      if (dflash2_in_reach(s)) return true;
+      s.df_ctx_pos = s.df_from = s.pos - n;  // its old window is out of reach: a new one starts with these rows
     }
     return commit_dflash2_taps_aql(slot_id, n, err, skipped);
   }
