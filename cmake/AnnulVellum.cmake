@@ -22,6 +22,7 @@ endif()
 option(ANNUL_BACKEND_HIP "Enable ROCm/HIP gfx1151 device compilation for Vellum kernels" OFF)
 option(ANNUL_BACKEND_CATALYST_AQL "Enable clean-room Catalyst-AQL direct /dev/kfd backend (zero HIP/HSA)" OFF)
 option(ANNUL_BACKEND_CATALYST_CUDA "Enable clean-room Catalyst-CUDA direct libcuda.so.1 backend (zero cudart/cublas)" OFF)
+option(ANNUL_BACKEND_CATALYST_ZE "Enable clean-room Catalyst-ZE direct libze_loader.so.1 backend (Intel Xe2 Battlemage)" OFF)
 option(ANNUL_CUDA_KV_VMM "Enable CUDA driver virtual-memory backing for elastic global KV" OFF)
 if(ANNUL_CUDA_KV_VMM)
   if(NOT ANNUL_BACKEND_CATALYST_CUDA OR ANNUL_BACKEND_CATALYST_AQL)
@@ -464,6 +465,9 @@ if(ANNUL_BUILD_TESTS)
   # Catalyst-AQL clean-room KFD UAPI, ELF64/MsgPack loader, and pre-baked ring tests
   annul_add_vellum_test(annul_catalyst_aql_runtime_test
     "keel/tests/catalyst_aql_runtime_test.cpp")
+  annul_add_vellum_test(annul_catalyst_ze_runtime_test
+    "keel/tests/catalyst_ze_runtime_test.cpp")
+  target_link_libraries(annul_catalyst_ze_runtime_test PRIVATE ${CMAKE_DL_LIBS})
 
   # Catalyst-Metal clean-room Apple Silicon runtime, UMA slab, burst & simdgroup tests
   if(ANNUL_BACKEND_CATALYST_METAL)

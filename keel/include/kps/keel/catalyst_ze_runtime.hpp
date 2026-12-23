@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// KPS Keel — Clean-Room Direct Level Zero Runtime (`libze_loader.so.1` via dlopen).
+//
+// Zero SYCL, zero oneAPI runtime, zero third-party SDK linkage: loads offline-compiled
+// .zebin (ZE_MODULE_FORMAT_NATIVE) or .spv modules via zeModuleCreate, selects discrete
+// Intel Xe2 Battlemage GPUs deterministically by PCI-BDF (e.g. 0000:05:00.0 / 0000:86:00.0),
+// allocates private device VRAM (zeMemAllocDevice) + pinned host staging USM (zeMemAllocHost),
+// and replays pre-baked command lists with single-fence synchronization.
+//
+// All Level Zero calls dispatch through an injectable ZeApiTable so host CPU mock unit
+// tests verify lifecycle, PCI-BDF selection, argument packing, and error handling with
+// zero GPU dependency.
+
+#pragma once
+
+#include "kps/keel/catalyst_ze_uapi.hpp"
+
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace kps::keel::catalyst_ze {
+
+// ---------------------------------------------------------------------------
+// Injectable Level Zero API Table (dlopen or CPU mock)
+// ---------------------------------------------------------------------------
+
+struct ZeApiTable {
+  ze_result_t (*zeInit)(ze_init_flags_t) = nullptr;
+  ze_result_t (*zeDriverGet)(uint32_t*, ze_driver_handle_t*) = nullptr;
+  ze_result_t (*zeDeviceGet)(ze_driver_handle_t, uint32_t*, ze_device_handle_t*) = nullptr;
+  ze_result_t (*zeDeviceGetProperties)(ze_device_handle_t, ze_device_properties_t*) = nullptr;
+  ze_result_t (*zeDevicePciGetPropertiesExt)(ze_device_handle_t, ze_pci_ext_properties_t*) =
+      nullptr;
+  ze_result_t (*zeDeviceGetMemoryProperties)(
+      ze_device_handle_t, uint32_t*, ze_device_memory_properties_t*) = nullptr;
+  ze_result_t (*zeDeviceGetCommandQueueGroupProperties)(
+      ze_device_handle_t, uint32_t*, ze_command_queue_group_properties_t*) = nullptr;
+  ze_result_t (*zeContextCreate)(
+      ze_driver_handle_t, const ze_context_desc_t*, ze_context_handle_t*) = nullptr;
+  ze_result_t (*zeContextDestroy)(ze_context_handle_t) = nullptr;
+  ze_result_t (*zeCommandQueueCreate)(
+      ze_context_handle_t, ze_device_handle_t, const ze_command_queue_desc_t*,
+      ze_command_queue_handle_t*) = nullptr;
+  ze_result_t (*zeCommandQueueDestroy)(ze_command_queue_handle_t) = nullptr;
+  ze_result_t (*zeCommandQueueExecuteCommandLists)(
+      ze_command_queue_handle_t, uint32_t, ze_command_list_handle_t*, ze_fence_handle_t) =
+      nullptr;
+  ze_result_t (*zeCommandQueueSynchronize)(ze_command_queue_handle_t, uint64_t) = nullptr;
+  ze_result_t (*zeCommandListCreate)(
+      ze_context_handle_t, ze_device_handle_t, const ze_command_list_desc_t*,
+      ze_command_list_handle_t*) = nullptr;
+  ze_result_t (*zeCommandListDestroy)(ze_command_list_handle_t) = nullptr;
+  ze_result_t (*zeCommandListClose)(ze_command_list_handle_t) = nullptr;
+  ze_result_t (*zeCommandListReset)(ze_command_list_handle_t) = nullptr;
+  ze_result_t (*zeCommandListAppendBarrier)(
+      ze_command_list_handle_t, ze_event_handle_t, uint32_t, ze_event_handle_t*) = nullptr;
+  ze_result_t (*zeCommandListAppendMemoryCopy)(
+      ze_command_list_handle_t, void*, const void*, size_t, ze_event_handle_t, uint32_t,
+      ze_event_handle_t*) = nullptr;
+  ze_result_t (*zeCommandListAppendMemoryFill)(
+      ze_command_list_handle_t, void*, const void*, size_t, size_t, ze_event_handle_t, uint32_t,
+      ze_event_handle_t*) = nullptr;
+  ze_result_t (*zeCommandListAppendLaunchKernel)(
+      ze_command_list_handle_t, ze_kernel_handle_t, const ze_group_count_t*, ze_event_handle_t,
+      uint32_t, ze_event_handle_t*) = nullptr;
+  ze_result_t (*zeMemAllocDevice)(
+      ze_context_handle_t, const ze_device_mem_alloc_desc_t*, size_t, size_t, ze_device_handle_t,
+      void**) = nullptr;
+  ze_result_t (*zeMemAllocHost)(
+      ze_context_handle_t, const ze_host_mem_alloc_desc_t*, size_t, size_t, void**) = nullptr;
+  ze_result_t (*zeMemFree)(ze_context_handle_t, void*) = nullptr;
+  ze_result_t (*zeModuleCreate)(
+      ze_context_handle_t, ze_device_handle_t, const ze_module_desc_t*, ze_module_handle_t*,
+      ze_module_build_log_handle_t*) = nullptr;
+  ze_result_t (*zeModuleDestroy)(ze_module_handle_t) = nullptr;
+  ze_result_t (*zeModuleGetKernelNames)(ze_module_handle_t, uint32_t*, const char**) = nullptr;
+  ze_result_t (*zeModuleBuildLogGetString)(ze_module_build_log_handle_t, size_t*, char*) = nullptr;
+  ze_result_t (*zeModuleBuildLogDestroy)(ze_module_build_log_handle_t) = nullptr;
+  ze_result_t (*zeKernelCreate)(
+      ze_module_handle_t, const ze_kernel_desc_t*, ze_kernel_handle_t*) = nullptr;
+  ze_result_t (*zeKernelDestroy)(ze_kernel_handle_t) = nullptr;
+  ze_result_t (*zeKernelSetGroupSize)(
+      ze_kernel_handle_t, uint32_t, uint32_t, uint32_t) = nullptr;
+  ze_result_t (*zeKernelSetArgumentValue)(
+      ze_kernel_handle_t, uint32_t, size_t, const void*) = nullptr;
+  ze_result_t (*zeFenceCreate)(
+      ze_command_queue_handle_t, const ze_fence_desc_t*, ze_fence_handle_t*) = nullptr;
+  ze_result_t (*zeFenceDestroy)(ze_fence_handle_t) = nullptr;
+  ze_result_t (*zeFenceHostSynchronize)(ze_fence_handle_t, uint64_t) = nullptr;
+  ze_result_t (*zeFenceReset)(ze_fence_handle_t) = nullptr;
+
+  void* dl_handle = nullptr;
+
+  [[nodiscard]] bool required_loaded() const noexcept {
+    return zeInit && zeDriverGet && zeDeviceGet && zeDeviceGetProperties &&
+           zeDeviceGetMemoryProperties && zeDeviceGetCommandQueueGroupProperties &&
+           zeContextCreate && zeContextDestroy && zeCommandQueueCreate && zeCommandQueueDestroy &&
+           zeCommandQueueExecuteCommandLists && zeCommandQueueSynchronize &&
+           zeCommandListCreate && zeCommandListDestroy && zeCommandListClose &&
+           zeCommandListReset && zeCommandListAppendBarrier && zeCommandListAppendMemoryCopy &&
+           zeCommandListAppendMemoryFill && zeCommandListAppendLaunchKernel && zeMemAllocDevice &&
+           zeMemAllocHost && zeMemFree && zeModuleCreate && zeModuleDestroy &&
+           zeModuleGetKernelNames && zeKernelCreate && zeKernelDestroy && zeKernelSetGroupSize &&
+           zeKernelSetArgumentValue && zeFenceCreate && zeFenceDestroy &&
+           zeFenceHostSynchronize && zeFenceReset;
+  }
+};
+
+namespace detail {
+
+inline std::string ze_result_hex(ze_result_t rc) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "0x%08x", rc);
+  return std::string(buf);
+}
+
+inline std::string format_pci_bdf(const ze_pci_address_ext_t& addr) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%u", addr.domain, addr.bus, addr.device,
+                addr.function);
+  return std::string(buf);
+}
+
+inline std::string to_lower_ascii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+inline bool pci_bdf_matches(std::string_view candidate, std::string_view requested) {
+  if (requested.empty()) return false;
+  const std::string cand = to_lower_ascii(candidate);
+  const std::string req = to_lower_ascii(requested);
+  if (cand == req) return true;
+  // Allow shorthand "05:00.0" to match "0000:05:00.0".
+  if (req.size() < cand.size() && cand.ends_with(req) &&
+      cand[cand.size() - req.size() - 1u] == ':') {
+    return true;
+  }
+  return false;
+}
+
+inline bool load_ze_api_from_dlopen(ZeApiTable& api, std::string& err) {
+  if (api.required_loaded()) return true;
+  void* h = ::dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_LOCAL);
+  if (!h) h = ::dlopen("libze_loader.so", RTLD_LAZY | RTLD_LOCAL);
+  if (!h) {
+    err = std::string("Catalyst-ZE: dlopen(libze_loader.so.1) failed: ") +
+          (::dlerror() ? ::dlerror() : "unknown");
+    return false;
+  }
+  auto sym = [&](auto& fn, const char* name, bool required = true) -> bool {
+    void* p = ::dlsym(h, name);
+    if (!p && required) {
+      err = std::string("Catalyst-ZE: missing required symbol ") + name;
+      return false;
+    }
+    fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(p);
+    return true;
+  };
+  bool ok =
+      sym(api.zeInit, "zeInit") &&
+      sym(api.zeDriverGet, "zeDriverGet") &&
+      sym(api.zeDeviceGet, "zeDeviceGet") &&
+      sym(api.zeDeviceGetProperties, "zeDeviceGetProperties") &&
+      sym(api.zeDevicePciGetPropertiesExt, "zeDevicePciGetPropertiesExt", false) &&
+      sym(api.zeDeviceGetMemoryProperties, "zeDeviceGetMemoryProperties") &&
+      sym(api.zeDeviceGetCommandQueueGroupProperties, "zeDeviceGetCommandQueueGroupProperties") &&
+      sym(api.zeContextCreate, "zeContextCreate") &&
+      sym(api.zeContextDestroy, "zeContextDestroy") &&
+      sym(api.zeCommandQueueCreate, "zeCommandQueueCreate") &&
+      sym(api.zeCommandQueueDestroy, "zeCommandQueueDestroy") &&
+      sym(api.zeCommandQueueExecuteCommandLists, "zeCommandQueueExecuteCommandLists") &&
+      sym(api.zeCommandQueueSynchronize, "zeCommandQueueSynchronize") &&
+      sym(api.zeCommandListCreate, "zeCommandListCreate") &&
+      sym(api.zeCommandListDestroy, "zeCommandListDestroy") &&
+      sym(api.zeCommandListClose, "zeCommandListClose") &&
+      sym(api.zeCommandListReset, "zeCommandListReset") &&
+      sym(api.zeCommandListAppendBarrier, "zeCommandListAppendBarrier") &&
+      sym(api.zeCommandListAppendMemoryCopy, "zeCommandListAppendMemoryCopy") &&
+      sym(api.zeCommandListAppendMemoryFill, "zeCommandListAppendMemoryFill") &&
+      sym(api.zeCommandListAppendLaunchKernel, "zeCommandListAppendLaunchKernel") &&
+      sym(api.zeMemAllocDevice, "zeMemAllocDevice") &&
+      sym(api.zeMemAllocHost, "zeMemAllocHost") &&
+      sym(api.zeMemFree, "zeMemFree") &&
+      sym(api.zeModuleCreate, "zeModuleCreate") &&
+      sym(api.zeModuleDestroy, "zeModuleDestroy") &&
+      sym(api.zeModuleGetKernelNames, "zeModuleGetKernelNames") &&
+      sym(api.zeModuleBuildLogGetString, "zeModuleBuildLogGetString", false) &&
+      sym(api.zeModuleBuildLogDestroy, "zeModuleBuildLogDestroy", false) &&
+      sym(api.zeKernelCreate, "zeKernelCreate") &&
+      sym(api.zeKernelDestroy, "zeKernelDestroy") &&
+      sym(api.zeKernelSetGroupSize, "zeKernelSetGroupSize") &&
+      sym(api.zeKernelSetArgumentValue, "zeKernelSetArgumentValue") &&
+      sym(api.zeFenceCreate, "zeFenceCreate") &&
+      sym(api.zeFenceDestroy, "zeFenceDestroy") &&
+      sym(api.zeFenceHostSynchronize, "zeFenceHostSynchronize") &&
+      sym(api.zeFenceReset, "zeFenceReset");
+  if (!ok) {
+    ::dlclose(h);
+    api = ZeApiTable{};
+    return false;
+  }
+  api.dl_handle = h;
+  return true;
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
+// Runtime Data Types
+// ---------------------------------------------------------------------------
+
+struct ZeDeviceInfo {
+  ze_driver_handle_t driver = nullptr;
+  ze_device_handle_t device = nullptr;
+  uint32_t driver_index = 0;
+  uint32_t device_index = 0;
+  std::string name;
+  std::string pci_bdf;
+  uint32_t vendor_id = 0;
+  uint32_t device_id = 0;
+  uint32_t subdevice_id = 0;
+  uint32_t core_clock_mhz = 0;
+  uint32_t num_slices = 0;
+  uint32_t num_subslices_per_slice = 0;
+  uint32_t num_eus_per_subslice = 0;
+  uint32_t num_threads_per_eu = 0;
+  uint32_t physical_simd_width = 16;
+  uint64_t vram_bytes = 0;
+  uint64_t max_mem_alloc_bytes = 0;
+  uint32_t compute_queue_ordinal = 0;
+  uint32_t copy_queue_ordinal = 0;
+  bool has_dedicated_copy_queue = false;
+
+  [[nodiscard]] constexpr uint32_t total_xve() const noexcept {
+    return num_slices * num_subslices_per_slice * num_eus_per_subslice;
+  }
+};
+
+struct ZeRuntimeOptions {
+  // Optional PCI BDF filter, e.g. "0000:05:00.0" or "05:00.0" (takes precedence over device_index).
+  std::string pci_bdf;
+  uint32_t device_index = 0;
+  // Require Intel vendor_id 0x8086 when true (default true).
+  bool require_intel_gpu = true;
+};
+
+struct ZeDeviceBuffer {
+  void* ptr = nullptr;
+  size_t size = 0;
+  bool is_host_staging = false;
+
+  [[nodiscard]] bool valid() const noexcept { return ptr != nullptr && size > 0; }
+  [[nodiscard]] uint64_t va() const noexcept {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+  }
+};
+
+struct ZeKernelInfo {
+  std::string name;
+  ze_kernel_handle_t handle = nullptr;
+
+  [[nodiscard]] bool valid() const noexcept { return handle != nullptr; }
+};
+
+struct ZeModule {
+  ze_module_handle_t handle = nullptr;
+  std::vector<ZeKernelInfo> kernels;
+
+  [[nodiscard]] bool valid() const noexcept { return handle != nullptr; }
+
+  [[nodiscard]] const ZeKernelInfo* find_kernel(std::string_view name) const noexcept {
+    for (const auto& k : kernels) {
+      if (k.name == name) return &k;
+    }
+    return nullptr;
+  }
+};
+
+// Typed argument packer matching Annul's GpuArgPacker interface.
+class ZeArgPacker {
+ public:
+  ZeArgPacker(const ZeApiTable& api, ze_kernel_handle_t kernel) noexcept
+      : api_(api), kernel_(kernel) {}
+
+  template <typename T>
+  bool push(const T& val, std::string& err) {
+    static_assert(std::is_trivially_copyable_v<T>, "ZeArgPacker requires trivially copyable arg");
+    const ze_result_t rc = api_.zeKernelSetArgumentValue(kernel_, index_, sizeof(T), &val);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeKernelSetArgumentValue(idx=" + std::to_string(index_) +
+            ") failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    ++index_;
+    return true;
+  }
+
+  bool push_ptr(const void* ptr, std::string& err) { return push<const void*>(ptr, err); }
+  bool push_ptr(uint64_t va, std::string& err) {
+    void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(va));
+    return push<void*>(p, err);
+  }
+
+  [[nodiscard]] uint32_t arg_count() const noexcept { return index_; }
+
+ private:
+  const ZeApiTable& api_;
+  ze_kernel_handle_t kernel_ = nullptr;
+  uint32_t index_ = 0;
+};
+
+struct ZeCommandList {
+  ze_command_list_handle_t handle = nullptr;
+  bool closed = false;
+  uint32_t dispatch_count = 0;
+
+  [[nodiscard]] bool valid() const noexcept { return handle != nullptr; }
+};
+
+// ---------------------------------------------------------------------------
+// Direct Level Zero Runtime
+// ---------------------------------------------------------------------------
+
+class ZeRuntime {
+ public:
+  ZeRuntime() = default;
+  ~ZeRuntime() { shutdown(); }
+
+  ZeRuntime(const ZeRuntime&) = delete;
+  ZeRuntime& operator=(const ZeRuntime&) = delete;
+
+  // Inject a mock or pre-loaded API table before init() (pure-CPU unit testing).
+  void set_api_table(const ZeApiTable& api) noexcept {
+    api_ = api;
+    owns_dl_ = false;
+  }
+
+  static bool enumerate_devices(
+      ZeApiTable& api,
+      std::vector<ZeDeviceInfo>& out,
+      std::string& err,
+      bool intel_gpu_only = true) {
+    out.clear();
+    if (!api.required_loaded()) {
+      if (!detail::load_ze_api_from_dlopen(api, err)) return false;
+    }
+    const ze_result_t init_rc = api.zeInit(ZE_INIT_FLAG_GPU_ONLY);
+    if (init_rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeInit failed: " + detail::ze_result_hex(init_rc);
+      return false;
+    }
+    uint32_t n_drv = 0;
+    ze_result_t rc = api.zeDriverGet(&n_drv, nullptr);
+    if (rc != ZE_RESULT_SUCCESS || n_drv == 0) {
+      err = "Catalyst-ZE: zeDriverGet count failed or zero drivers (" +
+            detail::ze_result_hex(rc) + ")";
+      return false;
+    }
+    std::vector<ze_driver_handle_t> drivers(n_drv, nullptr);
+    rc = api.zeDriverGet(&n_drv, drivers.data());
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeDriverGet failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+
+    for (uint32_t di = 0; di < n_drv; ++di) {
+      uint32_t n_dev = 0;
+      rc = api.zeDeviceGet(drivers[di], &n_dev, nullptr);
+      if (rc != ZE_RESULT_SUCCESS || n_dev == 0) continue;
+      std::vector<ze_device_handle_t> devs(n_dev, nullptr);
+      rc = api.zeDeviceGet(drivers[di], &n_dev, devs.data());
+      if (rc != ZE_RESULT_SUCCESS) continue;
+
+      for (uint32_t j = 0; j < n_dev; ++j) {
+        ze_device_properties_t props{};
+        props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+        if (api.zeDeviceGetProperties(devs[j], &props) != ZE_RESULT_SUCCESS) continue;
+        if (props.type != ZE_DEVICE_TYPE_GPU) continue;
+        if (intel_gpu_only && props.vendorId != 0x8086u) continue;
+
+        ZeDeviceInfo info{};
+        info.driver = drivers[di];
+        info.device = devs[j];
+        info.driver_index = di;
+        info.device_index = static_cast<uint32_t>(out.size());
+        props.name[ZE_MAX_DEVICE_NAME - 1u] = '\0';
+        info.name = props.name;
+        info.vendor_id = props.vendorId;
+        info.device_id = props.deviceId;
+        info.subdevice_id = props.subdeviceId;
+        info.core_clock_mhz = props.coreClockRate;
+        info.num_slices = props.numSlices;
+        info.num_subslices_per_slice = props.numSubslicesPerSlice;
+        info.num_eus_per_subslice = props.numEUsPerSubslice;
+        info.num_threads_per_eu = props.numThreadsPerEU;
+        info.physical_simd_width = props.physicalEUSimdWidth;
+        info.max_mem_alloc_bytes = props.maxMemAllocSize;
+
+        if (api.zeDevicePciGetPropertiesExt != nullptr) {
+          ze_pci_ext_properties_t pci{};
+          pci.stype = ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES;
+          if (api.zeDevicePciGetPropertiesExt(devs[j], &pci) == ZE_RESULT_SUCCESS) {
+            info.pci_bdf = detail::format_pci_bdf(pci.address);
+          }
+        }
+
+        uint32_t n_mem = 0;
+        if (api.zeDeviceGetMemoryProperties(devs[j], &n_mem, nullptr) == ZE_RESULT_SUCCESS &&
+            n_mem > 0) {
+          std::vector<ze_device_memory_properties_t> mems(n_mem);
+          for (auto& m : mems) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+          if (api.zeDeviceGetMemoryProperties(devs[j], &n_mem, mems.data()) == ZE_RESULT_SUCCESS) {
+            for (const auto& m : mems) {
+              info.vram_bytes = std::max(info.vram_bytes, m.totalSize);
+            }
+          }
+        }
+
+        uint32_t n_qg = 0;
+        if (api.zeDeviceGetCommandQueueGroupProperties(devs[j], &n_qg, nullptr) ==
+                ZE_RESULT_SUCCESS &&
+            n_qg > 0) {
+          std::vector<ze_command_queue_group_properties_t> qgs(n_qg);
+          for (auto& q : qgs) q.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+          if (api.zeDeviceGetCommandQueueGroupProperties(devs[j], &n_qg, qgs.data()) ==
+              ZE_RESULT_SUCCESS) {
+            bool found_compute = false;
+            for (uint32_t q = 0; q < n_qg; ++q) {
+              const auto f = qgs[q].flags;
+              if (!found_compute && (f & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) {
+                info.compute_queue_ordinal = q;
+                found_compute = true;
+              }
+              if ((f & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) &&
+                  !(f & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) {
+                info.copy_queue_ordinal = q;
+                info.has_dedicated_copy_queue = true;
+              }
+            }
+            if (!info.has_dedicated_copy_queue) {
+              info.copy_queue_ordinal = info.compute_queue_ordinal;
+            }
+          }
+        }
+        out.push_back(std::move(info));
+      }
+    }
+    return true;
+  }
+
+  bool init(const ZeRuntimeOptions& opts, std::string& err) {
+    shutdown();
+    if (!api_.required_loaded()) {
+      if (!detail::load_ze_api_from_dlopen(api_, err)) return false;
+      owns_dl_ = true;
+    }
+
+    std::vector<ZeDeviceInfo> devices;
+    if (!enumerate_devices(api_, devices, err, opts.require_intel_gpu)) return false;
+    if (devices.empty()) {
+      err = "Catalyst-ZE: no matching Level Zero GPU devices found";
+      return false;
+    }
+
+    const ZeDeviceInfo* chosen = nullptr;
+    if (!opts.pci_bdf.empty()) {
+      for (const auto& d : devices) {
+        if (detail::pci_bdf_matches(d.pci_bdf, opts.pci_bdf)) {
+          chosen = &d;
+          break;
+        }
+      }
+      if (!chosen) {
+        std::ostringstream oss;
+        oss << "Catalyst-ZE: requested PCI BDF '" << opts.pci_bdf << "' not found; available: ";
+        for (size_t i = 0; i < devices.size(); ++i) {
+          if (i) oss << ", ";
+          oss << devices[i].pci_bdf << " (" << devices[i].name << ")";
+        }
+        err = oss.str();
+        return false;
+      }
+    } else {
+      if (opts.device_index >= devices.size()) {
+        err = "Catalyst-ZE: device_index=" + std::to_string(opts.device_index) +
+              " out of range (found " + std::to_string(devices.size()) + ")";
+        return false;
+      }
+      chosen = &devices[opts.device_index];
+    }
+    dev_ = *chosen;
+
+    ze_context_desc_t ctx_desc{};
+    ctx_desc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
+    ze_result_t rc = api_.zeContextCreate(dev_.driver, &ctx_desc, &context_);
+    if (rc != ZE_RESULT_SUCCESS || !context_) {
+      err = "Catalyst-ZE: zeContextCreate failed: " + detail::ze_result_hex(rc);
+      shutdown();
+      return false;
+    }
+
+    ze_command_queue_desc_t q_desc{};
+    q_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    q_desc.ordinal = dev_.compute_queue_ordinal;
+    q_desc.index = 0;
+    q_desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    q_desc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    rc = api_.zeCommandQueueCreate(context_, dev_.device, &q_desc, &compute_queue_);
+    if (rc != ZE_RESULT_SUCCESS || !compute_queue_) {
+      err = "Catalyst-ZE: zeCommandQueueCreate(compute) failed: " + detail::ze_result_hex(rc);
+      shutdown();
+      return false;
+    }
+
+    ze_fence_desc_t f_desc{};
+    f_desc.stype = ZE_STRUCTURE_TYPE_FENCE_DESC;
+    rc = api_.zeFenceCreate(compute_queue_, &f_desc, &sync_fence_);
+    if (rc != ZE_RESULT_SUCCESS || !sync_fence_) {
+      err = "Catalyst-ZE: zeFenceCreate failed: " + detail::ze_result_hex(rc);
+      shutdown();
+      return false;
+    }
+
+    if (!create_command_list(sync_cl_, err)) {
+      shutdown();
+      return false;
+    }
+    initialized_ = true;
+    return true;
+  }
+
+  void shutdown() noexcept {
+    if (sync_cl_.handle && api_.zeCommandListDestroy) {
+      api_.zeCommandListDestroy(sync_cl_.handle);
+      sync_cl_ = ZeCommandList{};
+    }
+    if (sync_fence_ && api_.zeFenceDestroy) {
+      api_.zeFenceDestroy(sync_fence_);
+      sync_fence_ = nullptr;
+    }
+    if (compute_queue_ && api_.zeCommandQueueDestroy) {
+      api_.zeCommandQueueDestroy(compute_queue_);
+      compute_queue_ = nullptr;
+    }
+    if (context_ && api_.zeContextDestroy) {
+      api_.zeContextDestroy(context_);
+      context_ = nullptr;
+    }
+    if (owns_dl_ && api_.dl_handle) {
+      ::dlclose(api_.dl_handle);
+      api_ = ZeApiTable{};
+      owns_dl_ = false;
+    }
+    initialized_ = false;
+  }
+
+  [[nodiscard]] bool initialized() const noexcept { return initialized_; }
+  [[nodiscard]] const ZeDeviceInfo& device_info() const noexcept { return dev_; }
+  [[nodiscard]] const ZeApiTable& api() const noexcept { return api_; }
+
+  // Allocate private device-local VRAM (zero CPU BAR mapping stalls).
+  bool alloc_device_private(
+      size_t bytes, ZeDeviceBuffer& out, std::string& err, size_t alignment = 256u) {
+    out = ZeDeviceBuffer{};
+    if (!initialized_ || bytes == 0) {
+      err = "Catalyst-ZE: alloc_device_private invalid state or zero bytes";
+      return false;
+    }
+    ze_device_mem_alloc_desc_t desc{};
+    desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+    void* ptr = nullptr;
+    const ze_result_t rc =
+        api_.zeMemAllocDevice(context_, &desc, bytes, alignment, dev_.device, &ptr);
+    if (rc != ZE_RESULT_SUCCESS || !ptr) {
+      err = "Catalyst-ZE: zeMemAllocDevice(" + std::to_string(bytes) +
+            " B) failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    out.ptr = ptr;
+    out.size = bytes;
+    out.is_host_staging = false;
+    return true;
+  }
+
+  // Allocate pinned host USM staging memory for fast PCIe DMA transfers.
+  bool alloc_host_staging(
+      size_t bytes, ZeDeviceBuffer& out, std::string& err, size_t alignment = 256u) {
+    out = ZeDeviceBuffer{};
+    if (!initialized_ || bytes == 0) {
+      err = "Catalyst-ZE: alloc_host_staging invalid state or zero bytes";
+      return false;
+    }
+    ze_host_mem_alloc_desc_t desc{};
+    desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+    void* ptr = nullptr;
+    const ze_result_t rc = api_.zeMemAllocHost(context_, &desc, bytes, alignment, &ptr);
+    if (rc != ZE_RESULT_SUCCESS || !ptr) {
+      err = "Catalyst-ZE: zeMemAllocHost(" + std::to_string(bytes) +
+            " B) failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    out.ptr = ptr;
+    out.size = bytes;
+    out.is_host_staging = true;
+    return true;
+  }
+
+  void free_buffer(ZeDeviceBuffer& buf) noexcept {
+    if (buf.ptr && context_ && api_.zeMemFree) {
+      (void)api_.zeMemFree(context_, buf.ptr);
+    }
+    buf = ZeDeviceBuffer{};
+  }
+
+  // Load offline-compiled .zebin (ZE_MODULE_FORMAT_NATIVE) or SPIR-V (.spv) module.
+  bool load_module_bytes(
+      const std::vector<uint8_t>& bytes,
+      uint32_t format,
+      ZeModule& out,
+      std::string& err,
+      const char* build_flags = nullptr) {
+    destroy_module(out);
+    if (!initialized_ || bytes.empty()) {
+      err = "Catalyst-ZE: load_module_bytes invalid state or empty payload";
+      return false;
+    }
+    ze_module_desc_t desc{};
+    desc.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+    desc.format = format;
+    desc.inputSize = bytes.size();
+    desc.pInputModule = bytes.data();
+    desc.pBuildFlags = build_flags;
+
+    ze_module_build_log_handle_t log_h = nullptr;
+    const ze_result_t rc = api_.zeModuleCreate(context_, dev_.device, &desc, &out.handle, &log_h);
+    std::string build_log;
+    if (log_h && api_.zeModuleBuildLogGetString && api_.zeModuleBuildLogDestroy) {
+      size_t log_sz = 0;
+      if (api_.zeModuleBuildLogGetString(log_h, &log_sz, nullptr) == ZE_RESULT_SUCCESS &&
+          log_sz > 1u) {
+        build_log.resize(log_sz);
+        (void)api_.zeModuleBuildLogGetString(log_h, &log_sz, build_log.data());
+        while (!build_log.empty() && build_log.back() == '\0') build_log.pop_back();
+      }
+      (void)api_.zeModuleBuildLogDestroy(log_h);
+    }
+    if (rc != ZE_RESULT_SUCCESS || !out.handle) {
+      err = "Catalyst-ZE: zeModuleCreate failed: " + detail::ze_result_hex(rc);
+      if (!build_log.empty()) err += " | log: " + build_log;
+      return false;
+    }
+
+    uint32_t n_kern = 0;
+    ze_result_t krc = api_.zeModuleGetKernelNames(out.handle, &n_kern, nullptr);
+    if (krc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeModuleGetKernelNames(count) failed: " + detail::ze_result_hex(krc);
+      destroy_module(out);
+      return false;
+    }
+    if (n_kern > 0) {
+      std::vector<const char*> names(n_kern, nullptr);
+      krc = api_.zeModuleGetKernelNames(out.handle, &n_kern, names.data());
+      if (krc != ZE_RESULT_SUCCESS) {
+        err = "Catalyst-ZE: zeModuleGetKernelNames failed: " + detail::ze_result_hex(krc);
+        destroy_module(out);
+        return false;
+      }
+      out.kernels.reserve(n_kern);
+      for (uint32_t i = 0; i < n_kern; ++i) {
+        if (!names[i]) continue;
+        ze_kernel_desc_t kdesc{};
+        kdesc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+        kdesc.pKernelName = names[i];
+        ze_kernel_handle_t kh = nullptr;
+        const ze_result_t crc = api_.zeKernelCreate(out.handle, &kdesc, &kh);
+        if (crc != ZE_RESULT_SUCCESS || !kh) {
+          err = std::string("Catalyst-ZE: zeKernelCreate('") + names[i] +
+                "') failed: " + detail::ze_result_hex(crc);
+          destroy_module(out);
+          return false;
+        }
+        out.kernels.push_back(ZeKernelInfo{names[i], kh});
+      }
+    }
+    return true;
+  }
+
+  bool load_module_file(const std::filesystem::path& path, ZeModule& out, std::string& err) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+      err = "Catalyst-ZE: failed to open module file: " + path.string();
+      return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    if (sz <= 0) {
+      err = "Catalyst-ZE: empty module file: " + path.string();
+      return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+      err = "Catalyst-ZE: failed to read module file: " + path.string();
+      return false;
+    }
+    // Auto-detect SPIR-V magic (0x07230203 LE) vs native ELF64 .zebin.
+    uint32_t format = ZE_MODULE_FORMAT_NATIVE;
+    if (bytes.size() >= 4u && bytes[0] == 0x03u && bytes[1] == 0x02u && bytes[2] == 0x23u &&
+        bytes[3] == 0x07u) {
+      format = ZE_MODULE_FORMAT_IL_SPIRV;
+    }
+    return load_module_bytes(bytes, format, out, err);
+  }
+
+  void destroy_module(ZeModule& mod) noexcept {
+    if (api_.zeKernelDestroy) {
+      for (auto& k : mod.kernels) {
+        if (k.handle) api_.zeKernelDestroy(k.handle);
+      }
+    }
+    mod.kernels.clear();
+    if (mod.handle && api_.zeModuleDestroy) {
+      api_.zeModuleDestroy(mod.handle);
+      mod.handle = nullptr;
+    }
+  }
+
+  // Create a reusable command list (in-order by default for zero-overhead linear bursts).
+  bool create_command_list(
+      ZeCommandList& out,
+      std::string& err,
+      ze_command_list_flags_t flags = ZE_COMMAND_LIST_FLAG_IN_ORDER) {
+    destroy_command_list(out);
+    if (!context_ || !dev_.device) {
+      err = "Catalyst-ZE: create_command_list called before context creation";
+      return false;
+    }
+    ze_command_list_desc_t desc{};
+    desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+    desc.commandQueueGroupOrdinal = dev_.compute_queue_ordinal;
+    desc.flags = flags;
+    const ze_result_t rc = api_.zeCommandListCreate(context_, dev_.device, &desc, &out.handle);
+    if (rc != ZE_RESULT_SUCCESS || !out.handle) {
+      err = "Catalyst-ZE: zeCommandListCreate failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    out.closed = false;
+    out.dispatch_count = 0;
+    return true;
+  }
+
+  void destroy_command_list(ZeCommandList& cl) noexcept {
+    if (cl.handle && api_.zeCommandListDestroy) {
+      api_.zeCommandListDestroy(cl.handle);
+    }
+    cl = ZeCommandList{};
+  }
+
+  bool reset_command_list(ZeCommandList& cl, std::string& err) {
+    if (!cl.valid()) {
+      err = "Catalyst-ZE: reset_command_list invalid handle";
+      return false;
+    }
+    const ze_result_t rc = api_.zeCommandListReset(cl.handle);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandListReset failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    cl.closed = false;
+    cl.dispatch_count = 0;
+    return true;
+  }
+
+  template <typename PackFn>
+  bool append_kernel(
+      ZeCommandList& cl,
+      const ZeKernelInfo* kernel,
+      uint32_t gx,
+      uint32_t gy,
+      uint32_t gz,
+      uint32_t bx,
+      uint32_t by,
+      uint32_t bz,
+      PackFn&& pack_fn,
+      std::string& err) {
+    if (!cl.valid() || cl.closed || !kernel || !kernel->valid()) {
+      err = "Catalyst-ZE: append_kernel invalid command list or kernel";
+      return false;
+    }
+    ze_result_t rc = api_.zeKernelSetGroupSize(kernel->handle, bx, by, bz);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeKernelSetGroupSize(" + kernel->name +
+            ") failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    ZeArgPacker packer(api_, kernel->handle);
+    if (!pack_fn(packer)) return false;
+
+    const ze_group_count_t g{gx, gy, gz};
+    rc = api_.zeCommandListAppendLaunchKernel(cl.handle, kernel->handle, &g, nullptr, 0u, nullptr);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandListAppendLaunchKernel(" + kernel->name +
+            ") failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    ++cl.dispatch_count;
+    return true;
+  }
+
+  bool append_barrier(ZeCommandList& cl, std::string& err) {
+    if (!cl.valid() || cl.closed) {
+      err = "Catalyst-ZE: append_barrier invalid or closed command list";
+      return false;
+    }
+    const ze_result_t rc = api_.zeCommandListAppendBarrier(cl.handle, nullptr, 0u, nullptr);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandListAppendBarrier failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    return true;
+  }
+
+  bool append_memcpy(
+      ZeCommandList& cl, void* dst, const void* src, size_t bytes, std::string& err) {
+    if (!cl.valid() || cl.closed) {
+      err = "Catalyst-ZE: append_memcpy invalid or closed command list";
+      return false;
+    }
+    const ze_result_t rc =
+        api_.zeCommandListAppendMemoryCopy(cl.handle, dst, src, bytes, nullptr, 0u, nullptr);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandListAppendMemoryCopy failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    return true;
+  }
+
+  bool close_command_list(ZeCommandList& cl, std::string& err) {
+    if (!cl.valid()) {
+      err = "Catalyst-ZE: close_command_list invalid handle";
+      return false;
+    }
+    if (cl.closed) return true;
+    const ze_result_t rc = api_.zeCommandListClose(cl.handle);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandListClose failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    cl.closed = true;
+    return true;
+  }
+
+  // Execute a closed (pre-baked or one-shot) command list and wait on the reusable fence.
+  bool execute_sync(
+      ZeCommandList& cl,
+      std::string& err,
+      uint64_t timeout_ns = std::numeric_limits<uint64_t>::max()) {
+    if (!initialized_ || !cl.valid()) {
+      err = "Catalyst-ZE: execute_sync invalid state";
+      return false;
+    }
+    if (!cl.closed && !close_command_list(cl, err)) return false;
+
+    ze_result_t rc = api_.zeFenceReset(sync_fence_);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeFenceReset failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    ze_command_list_handle_t list_h = cl.handle;
+    rc = api_.zeCommandQueueExecuteCommandLists(compute_queue_, 1u, &list_h, sync_fence_);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandQueueExecuteCommandLists failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    rc = api_.zeFenceHostSynchronize(sync_fence_, timeout_ns);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeFenceHostSynchronize failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    return true;
+  }
+
+  bool copy_sync(void* dst, const void* src, size_t bytes, std::string& err) {
+    if (bytes == 0) return true;
+    if (!reset_command_list(sync_cl_, err)) return false;
+    if (!append_memcpy(sync_cl_, dst, src, bytes, err)) return false;
+    return execute_sync(sync_cl_, err);
+  }
+
+  bool fill_zero_sync(void* dst, size_t bytes, std::string& err) {
+    if (bytes == 0) return true;
+    if (!reset_command_list(sync_cl_, err)) return false;
+    const uint32_t zero = 0u;
+    const size_t pat_sz = ((bytes & 3u) == 0u) ? 4u : 1u;
+    const ze_result_t rc = api_.zeCommandListAppendMemoryFill(
+        sync_cl_.handle, dst, &zero, pat_sz, bytes, nullptr, 0u, nullptr);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeCommandListAppendMemoryFill failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    return execute_sync(sync_cl_, err);
+  }
+
+ private:
+  ZeApiTable api_{};
+  bool owns_dl_ = false;
+  bool initialized_ = false;
+  ZeDeviceInfo dev_{};
+  ze_context_handle_t context_ = nullptr;
+  ze_command_queue_handle_t compute_queue_ = nullptr;
+  ze_fence_handle_t sync_fence_ = nullptr;
+  ZeCommandList sync_cl_{};
+};
+
+}  // namespace kps::keel::catalyst_ze

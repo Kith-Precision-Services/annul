@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// KPS Keel — Catalyst-ZE Runtime Unit Tests (Pure-CPU Mock + Optional Live Hardware).
+//
+// By default runs 100% on CPU using an injected mock ZeApiTable (zero GPU touch,
+// safe for CI and ASan/UBSan). When ANNUL_ZE_LIVE_TEST=1 and ANNUL_ZE_ZEBIN=<path>
+// are set, also executes live end-to-end FITQ2 t3 & t3p5 parity + bandwidth checks
+// on Intel Xe2 Battlemage GPUs (Pharos 0000:05:00.0 / Dendera 0000:86:00.0).
+
+#include "kps/keel/catalyst_ze_runtime.hpp"
+#include "kps/keel/muse_fitq2_kernels.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace kps::keel::catalyst_ze;
+
+// ---------------------------------------------------------------------------
+// Pure-CPU Mock Level Zero Driver (Models 2x Arc Pro B70 on PCI 05:00.0 & 86:00.0)
+// ---------------------------------------------------------------------------
+
+struct MockZeState {
+  int init_calls = 0;
+  int ctx_create_calls = 0;
+  int ctx_destroy_calls = 0;
+  int dev_alloc_calls = 0;
+  int host_alloc_calls = 0;
+  int free_calls = 0;
+  int mod_create_calls = 0;
+  uint32_t last_mod_format = 99u;
+  int launch_calls = 0;
+  int barrier_calls = 0;
+  int memcpy_calls = 0;
+  int fill_calls = 0;
+  int exec_calls = 0;
+  int fence_sync_calls = 0;
+  uint32_t last_arg_count = 0;
+  ze_group_count_t last_group_count{};
+  bool fail_next_alloc = false;
+  std::vector<void*> live_allocs;
+};
+
+MockZeState* g_mock = nullptr;
+
+ze_driver_handle_t kMockDriver = reinterpret_cast<ze_driver_handle_t>(0x1001);
+ze_device_handle_t kMockPharos = reinterpret_cast<ze_device_handle_t>(0x2001);
+ze_device_handle_t kMockDendera = reinterpret_cast<ze_device_handle_t>(0x2002);
+ze_context_handle_t kMockCtx = reinterpret_cast<ze_context_handle_t>(0x3001);
+ze_command_queue_handle_t kMockQueue = reinterpret_cast<ze_command_queue_handle_t>(0x4001);
+ze_command_list_handle_t kMockCL = reinterpret_cast<ze_command_list_handle_t>(0x5001);
+ze_fence_handle_t kMockFence = reinterpret_cast<ze_fence_handle_t>(0x6001);
+ze_module_handle_t kMockMod = reinterpret_cast<ze_module_handle_t>(0x7001);
+ze_kernel_handle_t kMockKern0 = reinterpret_cast<ze_kernel_handle_t>(0x8001);
+ze_kernel_handle_t kMockKern1 = reinterpret_cast<ze_kernel_handle_t>(0x8002);
+
+ze_result_t mock_zeInit(ze_init_flags_t) {
+  ++g_mock->init_calls;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeDriverGet(uint32_t* n, ze_driver_handle_t* out) {
+  if (!out) {
+    *n = 1u;
+    return ZE_RESULT_SUCCESS;
+  }
+  if (*n >= 1u) out[0] = kMockDriver;
+  *n = 1u;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeDeviceGet(ze_driver_handle_t, uint32_t* n, ze_device_handle_t* out) {
+  if (!out) {
+    *n = 2u;
+    return ZE_RESULT_SUCCESS;
+  }
+  if (*n >= 1u) out[0] = kMockPharos;
+  if (*n >= 2u) out[1] = kMockDendera;
+  *n = 2u;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeDeviceGetProperties(ze_device_handle_t dev, ze_device_properties_t* p) {
+  assert(p->stype == ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES);
+  p->type = ZE_DEVICE_TYPE_GPU;
+  p->vendorId = 0x8086u;
+  p->deviceId = 0xe223u;
+  p->coreClockRate = 2800u;
+  p->maxMemAllocSize = 30ull << 30;
+  p->numSlices = 8u;
+  p->numSubslicesPerSlice = 4u;
+  p->numEUsPerSubslice = 8u;
+  p->numThreadsPerEU = 8u;
+  p->physicalEUSimdWidth = 16u;
+  std::snprintf(p->name, sizeof(p->name), "%s",
+                (dev == kMockPharos) ? "Intel(R) Arc(TM) Pro B70 Graphics [Pharos]"
+                                     : "Intel(R) Arc(TM) Pro B70 Graphics [Dendera]");
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeDevicePciGetPropertiesExt(ze_device_handle_t dev, ze_pci_ext_properties_t* p) {
+  assert(p->stype == ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES);
+  p->address.domain = 0u;
+  p->address.bus = (dev == kMockPharos) ? 0x05u : 0x86u;
+  p->address.device = 0u;
+  p->address.function = 0u;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeDeviceGetMemoryProperties(
+    ze_device_handle_t, uint32_t* n, ze_device_memory_properties_t* p) {
+  if (!p) {
+    *n = 1u;
+    return ZE_RESULT_SUCCESS;
+  }
+  assert(p[0].stype == ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES);
+  p[0].totalSize = 32ull << 30;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeDeviceGetCommandQueueGroupProperties(
+    ze_device_handle_t, uint32_t* n, ze_command_queue_group_properties_t* p) {
+  if (!p) {
+    *n = 2u;
+    return ZE_RESULT_SUCCESS;
+  }
+  p[0].flags = ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE |
+               ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY;
+  p[0].numQueues = 1u;
+  p[1].flags = ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY;
+  p[1].numQueues = 1u;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeContextCreate(
+    ze_driver_handle_t, const ze_context_desc_t*, ze_context_handle_t* out) {
+  ++g_mock->ctx_create_calls;
+  *out = kMockCtx;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeContextDestroy(ze_context_handle_t) {
+  ++g_mock->ctx_destroy_calls;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandQueueCreate(
+    ze_context_handle_t, ze_device_handle_t, const ze_command_queue_desc_t*,
+    ze_command_queue_handle_t* out) {
+  *out = kMockQueue;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandQueueDestroy(ze_command_queue_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t mock_zeCommandQueueExecuteCommandLists(
+    ze_command_queue_handle_t, uint32_t n, ze_command_list_handle_t*, ze_fence_handle_t) {
+  assert(n == 1u);
+  ++g_mock->exec_calls;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandQueueSynchronize(ze_command_queue_handle_t, uint64_t) {
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandListCreate(
+    ze_context_handle_t, ze_device_handle_t, const ze_command_list_desc_t*,
+    ze_command_list_handle_t* out) {
+  *out = kMockCL;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandListDestroy(ze_command_list_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t mock_zeCommandListClose(ze_command_list_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t mock_zeCommandListReset(ze_command_list_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t mock_zeCommandListAppendBarrier(
+    ze_command_list_handle_t, ze_event_handle_t, uint32_t, ze_event_handle_t*) {
+  ++g_mock->barrier_calls;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandListAppendMemoryCopy(
+    ze_command_list_handle_t, void* dst, const void* src, size_t sz, ze_event_handle_t, uint32_t,
+    ze_event_handle_t*) {
+  ++g_mock->memcpy_calls;
+  std::memcpy(dst, src, sz);
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandListAppendMemoryFill(
+    ze_command_list_handle_t, void* dst, const void* pat, size_t pat_sz, size_t sz,
+    ze_event_handle_t, uint32_t, ze_event_handle_t*) {
+  ++g_mock->fill_calls;
+  uint8_t* p = static_cast<uint8_t*>(dst);
+  for (size_t i = 0; i < sz; i += pat_sz) {
+    std::memcpy(p + i, pat, std::min(pat_sz, sz - i));
+  }
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeCommandListAppendLaunchKernel(
+    ze_command_list_handle_t, ze_kernel_handle_t, const ze_group_count_t* gc, ze_event_handle_t,
+    uint32_t, ze_event_handle_t*) {
+  ++g_mock->launch_calls;
+  g_mock->last_group_count = *gc;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeMemAllocDevice(
+    ze_context_handle_t, const ze_device_mem_alloc_desc_t*, size_t sz, size_t, ze_device_handle_t,
+    void** out) {
+  if (g_mock->fail_next_alloc) {
+    g_mock->fail_next_alloc = false;
+    return 0x70000001u;
+  }
+  ++g_mock->dev_alloc_calls;
+  *out = std::malloc(sz);
+  g_mock->live_allocs.push_back(*out);
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeMemAllocHost(
+    ze_context_handle_t, const ze_host_mem_alloc_desc_t*, size_t sz, size_t, void** out) {
+  ++g_mock->host_alloc_calls;
+  *out = std::malloc(sz);
+  g_mock->live_allocs.push_back(*out);
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeMemFree(ze_context_handle_t, void* ptr) {
+  ++g_mock->free_calls;
+  std::free(ptr);
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeModuleCreate(
+    ze_context_handle_t, ze_device_handle_t, const ze_module_desc_t* d, ze_module_handle_t* out,
+    ze_module_build_log_handle_t*) {
+  ++g_mock->mod_create_calls;
+  g_mock->last_mod_format = d->format;
+  *out = kMockMod;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeModuleDestroy(ze_module_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t mock_zeModuleGetKernelNames(ze_module_handle_t, uint32_t* n, const char** names) {
+  if (!names) {
+    *n = 2u;
+    return ZE_RESULT_SUCCESS;
+  }
+  if (*n >= 1u) names[0] = "k_muse_fitq2_prep_x";
+  if (*n >= 2u) names[1] = "k_muse_fitq2_t3_dpas32";
+  *n = 2u;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeKernelCreate(
+    ze_module_handle_t, const ze_kernel_desc_t* d, ze_kernel_handle_t* out) {
+  *out = (std::strcmp(d->pKernelName, "k_muse_fitq2_prep_x") == 0) ? kMockKern0 : kMockKern1;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeKernelDestroy(ze_kernel_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t mock_zeKernelSetGroupSize(ze_kernel_handle_t, uint32_t, uint32_t, uint32_t) {
+  g_mock->last_arg_count = 0u;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeKernelSetArgumentValue(
+    ze_kernel_handle_t, uint32_t idx, size_t, const void*) {
+  assert(idx == g_mock->last_arg_count);
+  ++g_mock->last_arg_count;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeFenceCreate(
+    ze_command_queue_handle_t, const ze_fence_desc_t*, ze_fence_handle_t* out) {
+  *out = kMockFence;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeFenceDestroy(ze_fence_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t mock_zeFenceHostSynchronize(ze_fence_handle_t, uint64_t) {
+  ++g_mock->fence_sync_calls;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t mock_zeFenceReset(ze_fence_handle_t) { return ZE_RESULT_SUCCESS; }
+
+ZeApiTable make_mock_api() {
+  ZeApiTable t{};
+  t.zeInit = mock_zeInit;
+  t.zeDriverGet = mock_zeDriverGet;
+  t.zeDeviceGet = mock_zeDeviceGet;
+  t.zeDeviceGetProperties = mock_zeDeviceGetProperties;
+  t.zeDevicePciGetPropertiesExt = mock_zeDevicePciGetPropertiesExt;
+  t.zeDeviceGetMemoryProperties = mock_zeDeviceGetMemoryProperties;
+  t.zeDeviceGetCommandQueueGroupProperties = mock_zeDeviceGetCommandQueueGroupProperties;
+  t.zeContextCreate = mock_zeContextCreate;
+  t.zeContextDestroy = mock_zeContextDestroy;
+  t.zeCommandQueueCreate = mock_zeCommandQueueCreate;
+  t.zeCommandQueueDestroy = mock_zeCommandQueueDestroy;
+  t.zeCommandQueueExecuteCommandLists = mock_zeCommandQueueExecuteCommandLists;
+  t.zeCommandQueueSynchronize = mock_zeCommandQueueSynchronize;
+  t.zeCommandListCreate = mock_zeCommandListCreate;
+  t.zeCommandListDestroy = mock_zeCommandListDestroy;
+  t.zeCommandListClose = mock_zeCommandListClose;
+  t.zeCommandListReset = mock_zeCommandListReset;
+  t.zeCommandListAppendBarrier = mock_zeCommandListAppendBarrier;
+  t.zeCommandListAppendMemoryCopy = mock_zeCommandListAppendMemoryCopy;
+  t.zeCommandListAppendMemoryFill = mock_zeCommandListAppendMemoryFill;
+  t.zeCommandListAppendLaunchKernel = mock_zeCommandListAppendLaunchKernel;
+  t.zeMemAllocDevice = mock_zeMemAllocDevice;
+  t.zeMemAllocHost = mock_zeMemAllocHost;
+  t.zeMemFree = mock_zeMemFree;
+  t.zeModuleCreate = mock_zeModuleCreate;
+  t.zeModuleDestroy = mock_zeModuleDestroy;
+  t.zeModuleGetKernelNames = mock_zeModuleGetKernelNames;
+  t.zeKernelCreate = mock_zeKernelCreate;
+  t.zeKernelDestroy = mock_zeKernelDestroy;
+  t.zeKernelSetGroupSize = mock_zeKernelSetGroupSize;
+  t.zeKernelSetArgumentValue = mock_zeKernelSetArgumentValue;
+  t.zeFenceCreate = mock_zeFenceCreate;
+  t.zeFenceDestroy = mock_zeFenceDestroy;
+  t.zeFenceHostSynchronize = mock_zeFenceHostSynchronize;
+  t.zeFenceReset = mock_zeFenceReset;
+  return t;
+}
+
+void test_mock_pci_bdf_and_lifecycle() {
+  MockZeState st{};
+  g_mock = &st;
+  ZeApiTable api = make_mock_api();
+
+  // 1. Enumerate Pharos & Dendera
+  std::vector<ZeDeviceInfo> devs;
+  std::string err;
+  assert(ZeRuntime::enumerate_devices(api, devs, err));
+  assert(devs.size() == 2u);
+  assert(devs[0].pci_bdf == "0000:05:00.0");
+  assert(devs[1].pci_bdf == "0000:86:00.0");
+  assert(devs[0].total_xve() == 256u);
+  assert(devs[0].has_dedicated_copy_queue);
+  assert(devs[0].compute_queue_ordinal == 0u);
+  assert(devs[0].copy_queue_ordinal == 1u);
+
+  // 2. Shorthand PCI-BDF selection ("86:00.0" -> Dendera)
+  {
+    ZeRuntime rt;
+    rt.set_api_table(api);
+    ZeRuntimeOptions opts{};
+    opts.pci_bdf = "86:00.0";
+    assert(rt.init(opts, err));
+    assert(rt.device_info().pci_bdf == "0000:86:00.0");
+    assert(rt.device_info().name.find("Dendera") != std::string::npos);
+
+    // 3. Unknown PCI-BDF fails cleanly with available list
+    ZeRuntime rt_bad;
+    rt_bad.set_api_table(api);
+    ZeRuntimeOptions bad_opts{};
+    bad_opts.pci_bdf = "0000:99:00.0";
+    assert(!rt_bad.init(bad_opts, err));
+    assert(err.find("0000:05:00.0") != std::string::npos);
+
+    // 4. Private VRAM + Host Staging + Copy + Zero-fill + Error propagation
+    ZeDeviceBuffer d_buf{}, h_buf{};
+    assert(rt.alloc_device_private(1024u, d_buf, err));
+    assert(d_buf.valid() && !d_buf.is_host_staging);
+    assert(rt.alloc_host_staging(1024u, h_buf, err));
+    assert(h_buf.valid() && h_buf.is_host_staging);
+
+    std::memset(h_buf.ptr, 0x5A, 1024u);
+    assert(rt.copy_sync(d_buf.ptr, h_buf.ptr, 1024u, err));
+    assert(static_cast<const uint8_t*>(d_buf.ptr)[511] == 0x5Au);
+    assert(rt.fill_zero_sync(d_buf.ptr, 1024u, err));
+    assert(static_cast<const uint8_t*>(d_buf.ptr)[511] == 0x00u);
+
+    st.fail_next_alloc = true;
+    ZeDeviceBuffer fail_buf{};
+    assert(!rt.alloc_device_private(64u, fail_buf, err));
+    assert(err.find("0x70000001") != std::string::npos);
+
+    // 5. Module load (.zebin native) + kernel discovery + pre-baked burst replay
+    ZeModule mod{};
+    std::vector<uint8_t> fake_zebin = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
+    assert(rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod, err));
+    assert(st.last_mod_format == ZE_MODULE_FORMAT_NATIVE);
+    const ZeKernelInfo* k0 = mod.find_kernel("k_muse_fitq2_prep_x");
+    const ZeKernelInfo* k1 = mod.find_kernel("k_muse_fitq2_t3_dpas32");
+    assert(k0 != nullptr && k1 != nullptr);
+    assert(mod.find_kernel("nonexistent") == nullptr);
+
+    ZeCommandList cl{};
+    assert(rt.create_command_list(cl, err));
+    assert(rt.append_kernel(
+        cl, k0, 4u, 1u, 1u, 128u, 1u, 1u,
+        [&](ZeArgPacker& p) {
+          return p.push_ptr(d_buf.va(), err) && p.push<int32_t>(128, err);
+        },
+        err));
+    assert(st.last_arg_count == 2u);
+    assert(rt.append_barrier(cl, err));
+    assert(rt.append_kernel(
+        cl, k1, 64u, 2u, 1u, 64u, 1u, 1u,
+        [&](ZeArgPacker& p) {
+          return p.push_ptr(d_buf.ptr, err) && p.push<int32_t>(32, err) &&
+                 p.push<int32_t>(4096, err);
+        },
+        err));
+    assert(cl.dispatch_count == 2u);
+    assert(rt.close_command_list(cl, err));
+    // Replay the exact same pre-baked command list 3 times
+    for (int r = 0; r < 3; ++r) {
+      assert(rt.execute_sync(cl, err));
+    }
+    assert(st.exec_calls >= 5);
+    assert(st.fence_sync_calls == st.exec_calls);
+
+    rt.destroy_command_list(cl);
+    rt.destroy_module(mod);
+    rt.free_buffer(d_buf);
+    rt.free_buffer(h_buf);
+  }
+  assert(st.ctx_create_calls == 1 && st.ctx_destroy_calls == 1);
+  assert(st.free_calls == 2);
+  g_mock = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Optional Live Hardware Verification on Intel Xe2 Battlemage (Pharos / Dendera)
+// Triggered ONLY when ANNUL_ZE_LIVE_TEST=1 and ANNUL_ZE_ZEBIN=<path> are set.
+// ---------------------------------------------------------------------------
+
+void had128_cpu(float* x, int K) {
+  constexpr float kInvSqrt128 = 0.08838834764831845f;
+  for (int blk = 0; blk < K; blk += 128) {
+    float* b = x + blk;
+    for (int len = 1; len < 128; len <<= 1) {
+      for (int i = 0; i < 128; i += (len << 1)) {
+        for (int j = 0; j < len; ++j) {
+          float u = b[i + j];
+          float v = b[i + j + len];
+          b[i + j] = u + v;
+          b[i + j + len] = u - v;
+        }
+      }
+    }
+    for (int i = 0; i < 128; ++i) b[i] *= kInvSqrt128;
+  }
+}
+
+void run_live_hardware_test(const char* zebin_path, const char* pci_bdf) {
+  std::string err;
+  ZeRuntime rt;
+  ZeRuntimeOptions opts{};
+  if (pci_bdf && pci_bdf[0] != '\0') opts.pci_bdf = pci_bdf;
+  if (!rt.init(opts, err)) {
+    std::cerr << "[LIVE-FAIL] init: " << err << "\n";
+    std::exit(1);
+  }
+  const auto& di = rt.device_info();
+  std::printf("[LIVE-ZE] Opened %s | PCI=%s | did=0x%04x | XVE=%u | VRAM=%.2f GiB\n",
+              di.name.c_str(), di.pci_bdf.c_str(), di.device_id, di.total_xve(),
+              static_cast<double>(di.vram_bytes) / (1024.0 * 1024.0 * 1024.0));
+
+  ZeModule mod{};
+  if (!rt.load_module_file(zebin_path, mod, err)) {
+    std::cerr << "[LIVE-FAIL] load_module_file: " << err << "\n";
+    std::exit(1);
+  }
+  std::printf("[LIVE-ZE] Loaded %zu kernels from %s\n", mod.kernels.size(), zebin_path);
+  const ZeKernelInfo* k_prep = mod.find_kernel("k_muse_fitq2_prep_x");
+  assert(k_prep != nullptr);
+
+  // Parity test on BOTH t3 (cid=2) and t3p5 (cid=3), M in {1, 16, 32}
+  constexpr int N = 256;
+  constexpr int K = 512;
+  for (int cid : {2, 3}) {
+    const uint32_t W = kps::keel::muse_fitq2::expected_tile_words(static_cast<uint32_t>(cid));
+    const int tr = N / 16;
+    const int tc = K / 16;
+    std::vector<uint32_t> tiles(static_cast<size_t>(tr * tc) * W);
+    uint64_t rng = 0x123456789ABCDEF0ull ^ static_cast<uint64_t>(cid * 97);
+    for (auto& w : tiles) {
+      rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+      w = static_cast<uint32_t>(rng >> 32);
+    }
+    std::vector<float> s_eff(N);
+    for (int i = 0; i < N; ++i) s_eff[i] = 0.002f * (1.0f + 0.01f * static_cast<float>(i % 19));
+    std::vector<uint8_t> suh(K / 8);
+    for (size_t i = 0; i < suh.size(); ++i) {
+      rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+      suh[i] = static_cast<uint8_t>(rng >> 56);
+    }
+
+    // Decode exact reference matrix W_rot[N, K] on CPU using locked host decoder
+    kps::keel::muse_fitq2::Fitq2TensorHeader hdr{};
+    hdr.code_id = static_cast<uint32_t>(cid);
+    hdr.centre_f32 = (cid == 3) ? 21.0f : (32347.0f / 256.0f);
+    std::vector<float> w_rot(static_cast<size_t>(N) * K, 0.0f);
+    for (int r = 0; r < tr; ++r) {
+      for (int c = 0; c < tc; ++c) {
+        float blk[256];
+        kps::keel::muse_fitq2::decode_tile_f32_host(
+            hdr, &tiles[(static_cast<size_t>(r) * tc + c) * W], &s_eff[r * 16], blk);
+        for (int lr = 0; lr < 16; ++lr) {
+          for (int lc = 0; lc < 16; ++lc) {
+            w_rot[(r * 16 + lr) * K + (c * 16 + lc)] = blk[lr * 16 + lc];
+          }
+        }
+      }
+    }
+
+    ZeDeviceBuffer d_tiles{}, d_seff{}, d_suh{};
+    assert(rt.alloc_device_private(tiles.size() * 4u, d_tiles, err));
+    assert(rt.alloc_device_private(s_eff.size() * 4u, d_seff, err));
+    assert(rt.alloc_device_private(suh.size(), d_suh, err));
+    assert(rt.copy_sync(d_tiles.ptr, tiles.data(), tiles.size() * 4u, err));
+    assert(rt.copy_sync(d_seff.ptr, s_eff.data(), s_eff.size() * 4u, err));
+    assert(rt.copy_sync(d_suh.ptr, suh.data(), suh.size(), err));
+
+    for (int M : {1, 16, 32}) {
+      std::vector<float> x_in(static_cast<size_t>(M) * K);
+      for (size_t i = 0; i < x_in.size(); ++i) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        x_in[i] = (static_cast<float>(static_cast<int32_t>(rng >> 40) % 2001 - 1000)) * 0.001f;
+      }
+
+      // Exact CPU reference with identical quantized-x (had128(suh*x) -> symmetric int8)
+      std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+      for (int m = 0; m < M; ++m) {
+        std::vector<float> xr(K);
+        for (int k = 0; k < K; ++k) {
+          float s = ((suh[k >> 3] >> (k & 7)) & 1u) ? -1.0f : 1.0f;
+          xr[k] = x_in[m * K + k] * s;
+        }
+        had128_cpu(xr.data(), K);
+        std::vector<float> xq_deq(K);
+        for (int blk = 0; blk < K; blk += 128) {
+          float amax = 0.0f;
+          for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(xr[blk + i]));
+          float d = amax / 127.0f;
+          float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+          for (int i = 0; i < 128; ++i) {
+            int q = std::clamp(static_cast<int>(std::nearbyintf(xr[blk + i] * inv_d)), -127, 127);
+            xq_deq[blk + i] = d * static_cast<float>(q);
+          }
+        }
+        for (int n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int k = 0; k < K; ++k) acc += static_cast<double>(w_rot[n * K + k]) * xq_deq[k];
+          y_ref[m * N + n] = static_cast<float>(acc);
+        }
+      }
+
+      ZeDeviceBuffer d_x{}, d_xq8{}, d_xds{}, d_y{};
+      assert(rt.alloc_device_private(x_in.size() * 4u, d_x, err));
+      assert(rt.alloc_device_private(static_cast<size_t>(M) * K, d_xq8, err));
+      assert(rt.alloc_device_private(static_cast<size_t>(M) * (K / 128) * 8u, d_xds, err));
+      assert(rt.alloc_device_private(static_cast<size_t>(M) * N * 4u, d_y, err));
+      assert(rt.copy_sync(d_x.ptr, x_in.data(), x_in.size() * 4u, err));
+
+      ZeCommandList cl{};
+      assert(rt.create_command_list(cl, err));
+      const uint32_t prep_gx = static_cast<uint32_t>(((K / 128) + 7) / 8);
+      assert(rt.append_kernel(
+          cl, k_prep, prep_gx, static_cast<uint32_t>(M), 1u, 128u, 1u, 1u,
+          [&](ZeArgPacker& p) {
+            return p.push_ptr(d_x.ptr, err) && p.push_ptr(d_suh.ptr, err) &&
+                   p.push_ptr(d_xq8.ptr, err) && p.push_ptr(d_xds.ptr, err) &&
+                   p.push<int32_t>(M, err) && p.push<int32_t>(K, err) && p.push<int32_t>(K, err);
+          },
+          err));
+      assert(rt.append_barrier(cl, err));
+
+      if (M == 1) {
+        const char* kn = (cid == 2) ? "k_muse_fitq2_t3_gemv_m1" : "k_muse_fitq2_t3p5_gemv_m1";
+        const ZeKernelInfo* kg = mod.find_kernel(kn);
+        assert(kg != nullptr);
+        assert(rt.append_kernel(
+            cl, kg, static_cast<uint32_t>((N + 31) / 32), 1u, 1u, 128u, 1u, 1u,
+            [&](ZeArgPacker& p) {
+              return p.push_ptr(d_tiles.ptr, err) && p.push_ptr(d_seff.ptr, err) &&
+                     p.push_ptr(d_xq8.ptr, err) && p.push_ptr(d_xds.ptr, err) &&
+                     p.push_ptr(d_y.ptr, err) && p.push<int32_t>(N, err) &&
+                     p.push<int32_t>(K, err) && p.push<int32_t>(0, err) &&
+                     p.push<int32_t>(cid, err) && p.push<int32_t>(0, err);
+            },
+            err));
+      } else {
+        const char* kn = (M <= 16)
+                             ? ((cid == 2) ? "k_muse_fitq2_t3_dpas16" : "k_muse_fitq2_t3p5_dpas16")
+                             : ((cid == 2) ? "k_muse_fitq2_t3_dpas32" : "k_muse_fitq2_t3p5_dpas32");
+        const ZeKernelInfo* kd = mod.find_kernel(kn);
+        assert(kd != nullptr);
+        const int m_tile = (M <= 16) ? 16 : 32;
+        assert(rt.append_kernel(
+            cl, kd, static_cast<uint32_t>((N + 63) / 64),
+            static_cast<uint32_t>((M + m_tile - 1) / m_tile), 1u, 64u, 1u, 1u,
+            [&](ZeArgPacker& p) {
+              return p.push_ptr(d_tiles.ptr, err) && p.push_ptr(d_seff.ptr, err) &&
+                     p.push_ptr(d_xq8.ptr, err) && p.push_ptr(d_xds.ptr, err) &&
+                     p.push_ptr(d_y.ptr, err) && p.push<int32_t>(M, err) &&
+                     p.push<int32_t>(N, err) && p.push<int32_t>(K, err) &&
+                     p.push<int32_t>(0, err) && p.push<int32_t>(N, err) &&
+                     p.push<int32_t>(cid, err) && p.push<int32_t>(0, err);
+            },
+            err));
+      }
+      assert(rt.execute_sync(cl, err));
+
+      std::vector<float> y_gpu(static_cast<size_t>(M) * N, 0.0f);
+      assert(rt.copy_sync(y_gpu.data(), d_y.ptr, y_gpu.size() * 4u, err));
+      float max_abs = 0.0f;
+      for (size_t i = 0; i < y_ref.size(); ++i) {
+        max_abs = std::max(max_abs, std::fabs(y_gpu[i] - y_ref[i]));
+      }
+      std::printf("[LIVE-ZE] PARITY cid=%d (%s) M=%2d -> max_|diff| = %.7f\n",
+                  cid, (cid == 2) ? "t3" : "t3p5", M, max_abs);
+      if (max_abs >= 5e-4f) {
+        std::cerr << "[LIVE-FAIL] parity mismatch cid=" << cid << " M=" << M
+                  << " max_abs=" << max_abs << "\n";
+        std::exit(1);
+      }
+
+      rt.destroy_command_list(cl);
+      rt.free_buffer(d_x);
+      rt.free_buffer(d_xq8);
+      rt.free_buffer(d_xds);
+      rt.free_buffer(d_y);
+    }
+
+    rt.free_buffer(d_tiles);
+    rt.free_buffer(d_seff);
+    rt.free_buffer(d_suh);
+  }
+
+  // Bandwidth & XMX DPAS throughput micro-benchmark on real Muse FFN shape (N=19968, K=6656)
+  constexpr int BN = 19968;
+  constexpr int BK = 6656;
+  constexpr uint32_t W_T3 = 24u;
+  const size_t tile_bytes = static_cast<size_t>(BN / 16) * (BK / 16) * W_T3 * 4u;
+  ZeDeviceBuffer d_wt{}, d_se{}, d_xq{}, d_xds{}, d_yo{};
+  assert(rt.alloc_device_private(tile_bytes, d_wt, err));
+  assert(rt.alloc_device_private(BN * 4u, d_se, err));
+  assert(rt.alloc_device_private(32u * BK, d_xq, err));
+  assert(rt.alloc_device_private(32u * (BK / 128) * 8u, d_xds, err));
+  assert(rt.alloc_device_private(32u * BN * 4u, d_yo, err));
+  assert(rt.fill_zero_sync(d_wt.ptr, tile_bytes, err));
+  assert(rt.fill_zero_sync(d_se.ptr, BN * 4u, err));
+  assert(rt.fill_zero_sync(d_xq.ptr, 32u * BK, err));
+  assert(rt.fill_zero_sync(d_xds.ptr, 32u * (BK / 128) * 8u, err));
+
+  for (int M : {1, 16, 32}) {
+    ZeCommandList cl{};
+    assert(rt.create_command_list(cl, err));
+    constexpr int kReps = 40;
+    for (int r = 0; r < kReps; ++r) {
+      if (M == 1) {
+        const ZeKernelInfo* kg = mod.find_kernel("k_muse_fitq2_t3_gemv_m1");
+        assert(rt.append_kernel(
+            cl, kg, static_cast<uint32_t>((BN + 31) / 32), 1u, 1u, 128u, 1u, 1u,
+            [&](ZeArgPacker& p) {
+              return p.push_ptr(d_wt.ptr, err) && p.push_ptr(d_se.ptr, err) &&
+                     p.push_ptr(d_xq.ptr, err) && p.push_ptr(d_xds.ptr, err) &&
+                     p.push_ptr(d_yo.ptr, err) && p.push<int32_t>(BN, err) &&
+                     p.push<int32_t>(BK, err) && p.push<int32_t>(0, err) &&
+                     p.push<int32_t>(2, err) && p.push<int32_t>(0, err);
+            },
+            err));
+      } else {
+        const ZeKernelInfo* kd =
+            mod.find_kernel((M == 16) ? "k_muse_fitq2_t3_dpas16" : "k_muse_fitq2_t3_dpas32");
+        assert(rt.append_kernel(
+            cl, kd, static_cast<uint32_t>((BN + 63) / 64), 1u, 1u, 64u, 1u, 1u,
+            [&](ZeArgPacker& p) {
+              return p.push_ptr(d_wt.ptr, err) && p.push_ptr(d_se.ptr, err) &&
+                     p.push_ptr(d_xq.ptr, err) && p.push_ptr(d_xds.ptr, err) &&
+                     p.push_ptr(d_yo.ptr, err) && p.push<int32_t>(M, err) &&
+                     p.push<int32_t>(BN, err) && p.push<int32_t>(BK, err) &&
+                     p.push<int32_t>(0, err) && p.push<int32_t>(BN, err) &&
+                     p.push<int32_t>(2, err) && p.push<int32_t>(0, err);
+            },
+            err));
+      }
+    }
+    assert(rt.close_command_list(cl, err));
+    assert(rt.execute_sync(cl, err));  // warmup
+    const auto t0 = std::chrono::steady_clock::now();
+    assert(rt.execute_sync(cl, err));
+    const auto t1 = std::chrono::steady_clock::now();
+    const double us =
+        std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(kReps);
+    const double gbps = (static_cast<double>(tile_bytes) / 1e9) / (us * 1e-6);
+    const double tops = (2.0 * static_cast<double>(M) * BN * BK / 1e12) / (us * 1e-6);
+    std::printf("[LIVE-ZE] BENCH FITQ2-T3 [%dx%d] M=%2d -> %.1f us | eff_BW=%.1f GB/s | %.2f TOPS\n",
+                BN, BK, M, us, gbps, tops);
+    rt.destroy_command_list(cl);
+  }
+
+  rt.free_buffer(d_wt);
+  rt.free_buffer(d_se);
+  rt.free_buffer(d_xq);
+  rt.free_buffer(d_xds);
+  rt.free_buffer(d_yo);
+  rt.destroy_module(mod);
+}
+
+}  // namespace
+
+int main() {
+  test_mock_pci_bdf_and_lifecycle();
+  std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
+  const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
+  const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");
+  const char* bdf = std::getenv("ANNUL_ZE_PCI_BDF");
+  if (live && std::strcmp(live, "1") == 0 && zebin && zebin[0] != '\0') {
+    run_live_hardware_test(zebin, bdf);
+    std::printf("annul_catalyst_ze_runtime_test: live hardware PASS\n");
+  }
+  return 0;
+}
