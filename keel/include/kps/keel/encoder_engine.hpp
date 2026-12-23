@@ -256,6 +256,11 @@ class EncoderEngine {
         return false;
       }
     }
+#else
+    if (opts_.device == EncoderDeviceMode::Aql) {
+      err = "binary built without ANNUL_BACKEND_CATALYST_AQL";
+      return false;
+    }
 #endif
     loaded_ = true;
     return true;

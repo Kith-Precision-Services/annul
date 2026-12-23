@@ -13,10 +13,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace kps::keel::encoder;
 
@@ -237,7 +243,37 @@ void build_tiny_modernbert(TinyGgufBuilder& b, int32_t d = 64, int32_t ff = 96,
   b.add_f32_tensor("cls.output.bias", {1u}, {0.15f});
 }
 
-void run_synthetic_suite(const std::string& hsaco_path) {
+template <typename Fn>
+void run_isolated(const char* label, Fn&& fn) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  std::fflush(nullptr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    std::cerr << "[fail] fork failed for " << label << "\n";
+    assert(false && "fork failed");
+  }
+  if (pid == 0) {
+    fn();
+    std::fflush(nullptr);
+    _exit(0);
+  }
+  int status = 0;
+  const pid_t waited = ::waitpid(pid, &status, 0);
+  if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    std::cerr << "[fail] isolated AQL case '" << label
+              << "' exited abnormally (wait=" << waited
+              << " exited=" << WIFEXITED(status)
+              << " code=" << (WIFEXITED(status) ? WEXITSTATUS(status) : -1)
+              << " sig=" << (WIFSIGNALED(status) ? WTERMSIG(status) : 0) << ")\n";
+    assert(false && "isolated AQL case failed");
+  }
+#else
+  (void)label;
+  fn();
+#endif
+}
+
+void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal) {
   const std::vector<int32_t> ids = {0, 3, 5, 7, 2};
   auto check_case = [&](const char* name, const std::vector<uint8_t>& blob,
                         EncoderPoolingKind expect_pool, size_t expect_dim) {
@@ -245,10 +281,16 @@ void run_synthetic_suite(const std::string& hsaco_path) {
     EncoderEngineOptions opts;
     opts.device = EncoderDeviceMode::Cpu;
     std::string err;
-    assert(eng.load_model_from_memory(blob, opts, err) && "load CPU failed");
+    if (!eng.load_model_from_memory(blob, opts, err)) {
+      std::cerr << "[fail] CPU load " << name << ": " << err << "\n";
+      assert(false && "load CPU failed");
+    }
     assert(eng.config().pooling == expect_pool);
     std::vector<float> cpu_out;
-    assert(eng.forward_ids_cpu(ids, cpu_out, err));
+    if (!eng.forward_ids_cpu(ids, cpu_out, err)) {
+      std::cerr << "[fail] CPU forward " << name << ": " << err << "\n";
+      assert(false && "forward CPU failed");
+    }
     assert(cpu_out.size() == expect_dim);
     for (float v : cpu_out) assert(std::isfinite(v));
     if (expect_pool == EncoderPoolingKind::Cls) {
@@ -262,17 +304,30 @@ void run_synthetic_suite(const std::string& hsaco_path) {
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (!hsaco_path.empty()) {
-      EncoderEngine gpu;
-      EncoderEngineOptions gopts;
-      gopts.device = EncoderDeviceMode::Aql;
-      gopts.hsaco_path = hsaco_path;
-      assert(gpu.load_model_from_memory(blob, gopts, err));
-      std::vector<float> gpu_out;
-      assert(gpu.forward_ids_aql(ids, gpu_out, err));
-      compare_vecs(name, cpu_out, gpu_out, 2e-4f);
+      // Fork each AQL case into its own process because Catalyst-AQL /dev/kfd
+      // cannot be reopened reliably multiple times in a single process.
+      run_isolated(name, [&]() {
+        EncoderEngine gpu;
+        EncoderEngineOptions gopts;
+        gopts.device = EncoderDeviceMode::Aql;
+        gopts.device_ordinal = device_ordinal;
+        gopts.hsaco_path = hsaco_path;
+        std::string gerr;
+        if (!gpu.load_model_from_memory(blob, gopts, gerr)) {
+          std::cerr << "[fail] AQL load " << name << ": " << gerr << "\n";
+          _exit(1);
+        }
+        std::vector<float> gpu_out;
+        if (!gpu.forward_ids_aql(ids, gpu_out, gerr)) {
+          std::cerr << "[fail] AQL forward " << name << ": " << gerr << "\n";
+          _exit(2);
+        }
+        compare_vecs(name, cpu_out, gpu_out, 2e-4f);
+      });
     }
 #else
     (void)hsaco_path;
+    (void)device_ordinal;
 #endif
   };
 
@@ -290,6 +345,7 @@ int main(int argc, char** argv) {
   std::string query;
   std::string doc;
   int32_t gelu_override = -1;
+  uint32_t device_ordinal = 0;
   bool dump_json = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -299,7 +355,9 @@ int main(int argc, char** argv) {
     else if (a == "--text" && i + 1 < argc) text = argv[++i];
     else if (a == "--query" && i + 1 < argc) query = argv[++i];
     else if (a == "--doc" && i + 1 < argc) doc = argv[++i];
-    else if (a == "--gelu" && i + 1 < argc) {
+    else if (a == "--device-ordinal" && i + 1 < argc) {
+      device_ordinal = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (a == "--gelu" && i + 1 < argc) {
       const std::string_view g(argv[++i]);
       gelu_override = (g == "tanh") ? 1 : 0;
     } else if (a == "--dump-json") {
@@ -308,7 +366,7 @@ int main(int argc, char** argv) {
   }
 
   if (model_path.empty()) {
-    run_synthetic_suite(hsaco_path);
+    run_synthetic_suite(hsaco_path, device_ordinal);
     std::cout << "ALL_SYNTHETIC_ENCODER_TESTS_PASS\n";
     return 0;
   }
@@ -316,6 +374,7 @@ int main(int argc, char** argv) {
   EncoderEngine cpu;
   EncoderEngineOptions opts;
   opts.device = EncoderDeviceMode::Cpu;
+  opts.device_ordinal = device_ordinal;
   opts.gelu_tanh_override = gelu_override;
   std::string err;
   if (!cpu.load(model_path, opts, err)) {
