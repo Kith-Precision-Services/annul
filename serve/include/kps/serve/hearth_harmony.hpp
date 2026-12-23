@@ -961,7 +961,8 @@ inline std::vector<int32_t> encode_hearth_harmony_prompt(
     const kps::keel::TokenizerTable& tok,
     const HearthChatCompletionRequest& req,
     std::string& err,
-    std::string_view current_date = "2026-01-01") {
+    std::string_view current_date = "2026-01-01",
+    int32_t* first_message_end = nullptr) {
   err.clear();
   if (!tok.loaded || !tok.encode_ready) {
     err = "tokenizer is not loaded or encode-ready";
@@ -982,9 +983,15 @@ inline std::vector<int32_t> encode_hearth_harmony_prompt(
   const auto segs = build_hearth_harmony_segments(req, current_date);
   std::vector<int32_t> out;
   out.reserve(segs.size() * 8);
+  int32_t own_messages = 0;  // past the system and developer opening
 
   for (std::size_t i = 0; i < segs.size(); ++i) {
     const auto& seg = segs[i];
+    if (seg.is_special && seg.text == "<|start|>" && i + 1 < segs.size() &&
+        segs[i + 1].text != "system" && segs[i + 1].text != "developer" && ++own_messages == 2 &&
+        first_message_end) {
+      *first_message_end = static_cast<int32_t>(out.size());
+    }
     if (seg.is_special) {
       const auto it = tok.piece_to_id.find(seg.text);
       if (it == tok.piece_to_id.end()) {

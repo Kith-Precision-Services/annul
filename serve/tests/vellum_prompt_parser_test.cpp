@@ -58,7 +58,7 @@ void test_effort_levels_and_placement() {
     VellumPromptInput in;
     in.options.reasoning_effort = c.effort;
     in.messages.push_back(VellumMessage{"user", {}, {}, {}, "hi", true, {}, {}});
-    const std::string got = render_vellum_prompt(in);
+    const std::string got = render_vellum_prompt(in).str();
     const std::string want =
         std::string("<|message_system|><|content_text|>Thinking effort level: ") +
         c.rendered + "<|end_message|><|message_user|><|content_text|>hi<|end_message|>";
@@ -69,7 +69,7 @@ void test_effort_levels_and_placement() {
   {
     VellumPromptInput in;
     in.messages.push_back(VellumMessage{"user", {}, {}, {}, "ping", true, {}, {}});
-    expect_eq(render_vellum_prompt(in),
+    expect_eq(render_vellum_prompt(in).str(),
               "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
               "<|message_user|><|content_text|>ping<|end_message|>",
               "default effort");
@@ -78,7 +78,7 @@ void test_effort_levels_and_placement() {
     VellumPromptInput in;
     in.options.numeric_reasoning_effort = 0.0;
     in.messages.push_back(VellumMessage{"user", {}, {}, {}, "ping", true, {}, {}});
-    expect_eq(render_vellum_prompt(in),
+    expect_eq(render_vellum_prompt(in).str(),
               "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
               "<|message_user|><|content_text|>ping<|end_message|>",
               "numeric 0.0 effort");
@@ -87,7 +87,7 @@ void test_effort_levels_and_placement() {
     VellumPromptInput in;
     in.options.numeric_reasoning_effort = 0.5;
     in.messages.push_back(VellumMessage{"user", {}, {}, {}, "ping", true, {}, {}});
-    expect_eq(render_vellum_prompt(in),
+    expect_eq(render_vellum_prompt(in).str(),
               "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|>"
               "<|message_user|><|content_text|>ping<|end_message|>",
               "numeric 0.5 effort");
@@ -99,7 +99,7 @@ void test_effort_levels_and_placement() {
     in.options.reasoning_effort = "low";
     in.messages.push_back(VellumMessage{"system", {}, {}, {}, "sys1", true, {}, {}});
     in.messages.push_back(VellumMessage{"system", {}, {}, {}, "sys2", true, {}, {}});
-    expect_eq(render_vellum_prompt(in),
+    expect_eq(render_vellum_prompt(in).str(),
               "<|message_system|><|content_text|>sys1<|end_message|>"
               "<|message_system|><|content_text|>sys2<|end_message|>"
               "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>",
@@ -188,7 +188,7 @@ void test_model_identity_tools_and_full_conversation() {
       "<|message_tool|>custom_tool<|content_text|>ok<|end_message|>"
       "<|message_user|><|content_text|>Thanks!<|end_message|>";
 
-  expect_eq(render_vellum_prompt(in), expected, "full multi-turn prompt parity");
+  expect_eq(render_vellum_prompt(in).str(), expected, "full multi-turn prompt parity");
 
   // Also test OpenAI JSON wire path directly (arguments as escaped JSON string).
   const std::string messages_json = R"([
@@ -207,7 +207,7 @@ void test_model_identity_tools_and_full_conversation() {
                    "properties":{"z_opt":{"type":"integer"},"path":{"type":"string"}}}}},
     {"type":"function","function":{"name":"stat_file"}}
   ])";
-  expect_eq(render_vellum_oaicompat_prompt(messages_json, tools_json, in.options),
+  expect_eq(render_vellum_oaicompat_prompt(messages_json, tools_json, in.options).str(),
             expected, "oaicompat JSON prompt parity");
   // Also test empty tools_json="[]" produces no tool_declare block, and escaped
   // newlines/quotes/backslashes/UTF-8 round-trip cleanly in tool_calls args.
@@ -216,7 +216,7 @@ void test_model_identity_tools_and_full_conversation() {
     opts.reasoning_effort = "none";
     const std::string got = render_vellum_oaicompat_prompt(
         R"([{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"write_file","arguments":"{\"content\":\"line1\\n\\\"q\\\"\\\\\\u0007\\u2713\",\"path\":\"a.txt\"}"}}]}])",
-        "[]", opts);
+        "[]", opts).str();
     const std::string want =
         "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
         "<|message_user|><|content_text|>hi<|end_message|>"
@@ -233,7 +233,7 @@ void test_prompt_edge_cases_and_refusals() {
     VellumPromptInput in;
     in.options.reasoning_effort = "none";
     in.messages.push_back(VellumMessage{"assistant", {}, {}, {}, "", true, {}, {}});
-    expect_eq(render_vellum_prompt(in),
+    expect_eq(render_vellum_prompt(in).str(),
               "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
               "<|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>",
               "empty plain assistant message");
@@ -249,7 +249,7 @@ void test_prompt_edge_cases_and_refusals() {
     m.content_parts.push_back({"text", "Look:"});
     m.content_parts.push_back({"image_url", ""});
     in.messages.push_back(m);
-    expect_eq(render_vellum_prompt(in),
+    expect_eq(render_vellum_prompt(in).str(),
               "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
               "<|message_user|><|content_text|>Look:<|end_message|>"
               "<|message_user|><|content_image|><|unused_200054|><|end_message|>",
@@ -270,11 +270,11 @@ void test_prompt_edge_cases_and_refusals() {
         "<|message_user|><|content_text|>hi<|end_message|>"
         "<|message_system|><|content_text|>Mid-turn reminder.<|end_message|>"
         "<|message_user|><|content_text|>next<|end_message|>";
-    expect_eq(render_vellum_prompt(in), want, "developer role renders as system in place");
+    expect_eq(render_vellum_prompt(in).str(), want, "developer role renders as system in place");
     expect_eq(
         render_vellum_oaicompat_prompt(
             R"([{"role":"developer","content":"Leading dev rule."},{"role":"user","content":"hi"},{"role":"developer","content":"Mid-turn reminder."},{"role":"user","content":"next"}])",
-            "[]", in.options),
+            "[]", in.options).str(),
         want, "oaicompat developer role renders as system in place");
   }
 

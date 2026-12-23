@@ -145,7 +145,8 @@ struct JsonValue {
     if (const auto* v = std::get_if<double>(&data)) {
       if (std::isfinite(*v) &&
           *v >= static_cast<double>(std::numeric_limits<int64_t>::min()) &&
-          *v <= static_cast<double>(std::numeric_limits<int64_t>::max())) {
+          // INT64_MAX rounds to 2^63 in double, which must be excluded.
+          *v < -static_cast<double>(std::numeric_limits<int64_t>::min())) {
         const auto iv = static_cast<int64_t>(*v);
         if (static_cast<double>(iv) == *v) return iv;
       }
@@ -628,7 +629,7 @@ inline bool parse_solospec_config_json(
   const auto read_f32 = [&](std::string_view key, float& dst) -> bool {
     if (const auto* v = root.find(key)) {
       const auto dv = v->as_double();
-      if (!dv || !std::isfinite(*dv)) {
+      if (!dv || !std::isfinite(*dv) || std::fabs(*dv) > std::numeric_limits<float>::max()) {
         err = "invalid float for solospec_config key '" + std::string(key) + "'";
         return false;
       }
@@ -644,6 +645,38 @@ inline bool parse_solospec_config_json(
         return false;
       }
       dst = *bv;
+    }
+    return true;
+  };
+  const auto read_id_list = [&](std::string_view key, std::vector<int32_t>& dst) -> bool {
+    if (const auto* v = root.find(key)) {
+      if (v->is_null()) {
+        dst.clear();
+        return true;
+      }
+      const auto* arr = v->as_array();
+      if (!arr) {
+        err = std::string(key) + " must be a JSON array";
+        return false;
+      }
+      std::vector<int32_t> ids{};
+      ids.reserve(arr->size());
+      int32_t prev = -1;
+      for (const auto& elem : *arr) {
+        const auto iv = elem.as_i64();
+        if (!iv || *iv < 0 || *iv > std::numeric_limits<int32_t>::max()) {
+          err = std::string(key) + " elements must be non-negative 32-bit integers";
+          return false;
+        }
+        const auto id = static_cast<int32_t>(*iv);
+        if (id <= prev) {
+          err = std::string(key) + " must be strictly increasing";
+          return false;
+        }
+        ids.push_back(id);
+        prev = id;
+      }
+      dst = std::move(ids);
     }
     return true;
   };
@@ -728,31 +761,22 @@ inline bool parse_solospec_config_json(
     }
   }
 
-  if (const auto* dl = root.find("draft_layer_ids")) {
-    out.draft_layer_ids.clear();
-    if (!dl->is_null()) {
-      const auto* arr = dl->as_array();
-      if (!arr) {
-        err = "draft_layer_ids must be a JSON array";
-        return false;
-      }
-      out.draft_layer_ids.reserve(arr->size());
-      int32_t prev = -1;
-      for (const auto& elem : *arr) {
-        const auto iv = elem.as_i64();
-        if (!iv || *iv < 0 || *iv > std::numeric_limits<int32_t>::max()) {
-          err = "draft_layer_ids elements must be non-negative 32-bit integers";
-          return false;
-        }
-        const auto id = static_cast<int32_t>(*iv);
-        if (id <= prev) {
-          err = "draft_layer_ids must be strictly increasing";
-          return false;
-        }
-        out.draft_layer_ids.push_back(id);
-        prev = id;
-      }
-    }
+  if (!read_id_list("draft_layer_ids", out.draft_layer_ids)) return false;
+  if (!read_id_list("tap_layers", out.tap_layers)) return false;
+  if (!read_bool("tail_fusion", out.tail_fusion)) return false;
+  if (!read_i32("fusion_dim", out.fusion_dim)) return false;
+  if (!read_f32("fusion_eps", out.fusion_eps)) return false;
+  if (out.tail_fusion && out.tap_layers.empty()) {
+    err = "tail_fusion requires tap_layers";
+    return false;
+  }
+  if (out.fusion_dim < 0) {
+    err = "fusion_dim must be non-negative";
+    return false;
+  }
+  if (!std::isfinite(out.fusion_eps) || out.fusion_eps <= 0.0f) {
+    err = "fusion_eps must be positive and finite";
+    return false;
   }
 
   if (!out.valid()) {
@@ -1703,16 +1727,28 @@ struct SoloSpecAdapter {
     if (!detail::read_text_file(adapter_cfg_path, adapter_json, err)) return false;
     if (!parse_peft_adapter_config_json(adapter_json, out.peft, err)) return false;
 
+    const std::string tf_path = dir_path + sep + "tail_fusion.safetensors";
+    const bool has_tf = detail::file_exists(tf_path);
+    // Legacy paired exports can omit the switch. Only an explicit true
+    // or this inferred default may enable the tensor sidecar.
+    out.config.tail_fusion = has_tf;
     if (detail::file_exists(solospec_cfg_path)) {
       std::string ss_json;
       if (!detail::read_text_file(solospec_cfg_path, ss_json, err)) return false;
       if (!parse_solospec_config_json(ss_json, out.config, err)) return false;
+    } else if (has_tf) {
+      err = "tail_fusion.safetensors requires tap_layers in solospec_config.json";
+      return false;
+    }
+    if (has_tf != out.config.tail_fusion) {
+      err = has_tf ? "tail_fusion disabled but tail_fusion.safetensors is present"
+                   : "tail_fusion enabled but tail_fusion.safetensors is missing";
+      return false;
     }
 
     if (!SafetensorsView::open(safetensors_path, out.safetensors_owner, err)) return false;
     if (!out.bind_safetensors_tensors(err)) return false;
-    const std::string tf_path = dir_path + sep + "tail_fusion.safetensors";
-    if (detail::file_exists(tf_path)) {
+    if (has_tf) {
       SafetensorsView tf_st;
       if (!SafetensorsView::open(tf_path, tf_st, err)) return false;
       if (!out.bind_tail_fusion_safetensors(tf_st, err)) return false;

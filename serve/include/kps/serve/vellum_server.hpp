@@ -22,6 +22,7 @@
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/keel/native_tool_grammar.hpp"
 #include "kps/keel/native_vellum_sampler.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
@@ -564,7 +565,7 @@ struct VellumServerConfig {
   int32_t default_max_tokens{4096};
   int32_t prefill_chunk_size{1024};
   int32_t mixed_prefill_budget{1024};
-  int32_t slot_idle_ttl_s{1800};
+  int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
   int32_t draft_max{2};
   bool enable_dspark{true};
@@ -727,15 +728,15 @@ class VellumServer {
       return error_result(400, "id_slot exceeds configured max_slots", "invalid_request_error");
     }
 
-    std::string prompt_text;
+    RenderedPrompt prompt;
     try {
-      prompt_text = render_vellum_prompt(parsed.prompt_input);
+      prompt = render_vellum_prompt(parsed.prompt_input);
     } catch (const std::exception& ex) {
       return error_result(400, std::string("failed to render Vellum prompt: ") + ex.what(),
                           "invalid_request_error");
     }
 
-    return admit_encoded_request(std::move(http_req), std::move(parsed), prompt_text);
+    return admit_encoded_request(std::move(http_req), std::move(parsed), prompt);
   }
 
   ChatPathResult handle_completion_request(HttpRequest&& http_req) {
@@ -751,8 +752,9 @@ class VellumServer {
       return error_result(400, "id_slot exceeds configured max_slots", "invalid_request_error");
     }
 
-    const std::string prompt_text = parsed.raw_prompt;
-    return admit_encoded_request(std::move(http_req), std::move(parsed), prompt_text);
+    // The caller renders this prompt itself, so it is the template: its control tokens are real.
+    const RenderedPrompt prompt = RenderedPrompt{}.tmpl(parsed.raw_prompt);
+    return admit_encoded_request(std::move(http_req), std::move(parsed), prompt);
   }
 
   ChatPathResult handle_chat_json(std::string_view json_body,
@@ -998,8 +1000,8 @@ class VellumServer {
         return HttpRouteResponse{400, format_error_json(parsed.error, "bad_request"), "application/json"};
       }
       try {
-        const std::string prompt = render_vellum_prompt(parsed.prompt_input);
-        return HttpRouteResponse{200, "{\"prompt\":" + vellum_json::quote(prompt) + "}", "application/json"};
+        const RenderedPrompt prompt = render_vellum_prompt(parsed.prompt_input);
+        return HttpRouteResponse{200, "{\"prompt\":" + vellum_json::quote(prompt.str()) + "}", "application/json"};
       } catch (const std::exception& ex) {
         return HttpRouteResponse{400, format_error_json(ex.what(), "bad_request"), "application/json"};
       }
@@ -1399,9 +1401,8 @@ class VellumServer {
 
   ChatPathResult admit_encoded_request(HttpRequest&& http_req,
                                        VellumChatRequest&& parsed,
-                                       std::string_view prompt_text) {
-    const auto raw_ids =
-        kps::keel::tokenize(tokenizer_, prompt_text, /*add_special=*/false, /*parse_special=*/true);
+                                       const RenderedPrompt& prompt) {
+    const auto raw_ids = prompt.encode(tokenizer_, /*add_special=*/false);
     if (raw_ids.empty()) {
       return error_result(400, "rendered prompt tokenized to zero tokens", "invalid_request_error");
     }

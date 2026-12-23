@@ -402,15 +402,15 @@ inline MiniWideToolResult generate_turn(
   const bool tools_allowed = tool_required || automatic;
 
   // 1. Render Vellum prompt deterministically (zero Jinja runtime).
-  std::string prompt_text;
+  RenderedPrompt prompt;
   if (raw_completion) {
     require(!extras.raw_prompt.empty(), "raw completion requires non-empty prompt");
-    prompt_text = extras.raw_prompt;
+    prompt.tmpl(extras.raw_prompt);  // the caller renders it itself: its control tokens are real
   } else {
     VellumPromptOptions prompt_opts;
     prompt_opts.model_identity = input.model_identity;
     prompt_opts.reasoning_effort = input.reasoning_effort;
-    prompt_text =
+    prompt =
         render_vellum_oaicompat_prompt(input.messages_json, input.tools_json, prompt_opts);
   }
 
@@ -497,9 +497,8 @@ inline MiniWideToolResult generate_turn(
   } prepare_guard{ctx.turns, ctx.dynamic_prompt_budget && ctx.multi_prefix_cohort &&
                                  ctx.mixed_gpu_frame && placement.scope != 0 && solo && !solo()};
 
-  // 4. Native GGUF BPE v2 tokenization (parse_special=true, ignore_merges=true for inkling2).
-  const auto raw_ids =
-      kps::keel::tokenize(tok, prompt_text, /*add_special=*/false, /*parse_special=*/true);
+  // 4. Native GGUF BPE v2 tokenization (ignore_merges=true for inkling2).
+  const auto raw_ids = prompt.encode(tok, /*add_special=*/false);
   std::vector<int32_t> ids;
   ids.reserve(raw_ids.size());
   for (const auto id : raw_ids) {

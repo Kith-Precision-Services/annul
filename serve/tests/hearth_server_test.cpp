@@ -21,6 +21,7 @@
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/hearth_server.hpp"
+#include "kps/serve/page_match.hpp"
 #include "kps/serve/http_edge.hpp"
 
 #include <arpa/inet.h>
@@ -1063,6 +1064,68 @@ void test_prefix_cache_and_scope_fencing(const TokenizerTable& tok) {
   std::cout << "[PASS] test_prefix_cache_and_scope_fencing\n";
 }
 
+void test_a_warm_page_meets_strangers(const TokenizerTable& tok) {
+  auto resolver = [&](const std::string&) -> std::vector<int32_t> {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Kept.<|return|>");
+  };
+  MockHearthAqlBackend backend(tok, resolver, 0);
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.speculative_mode = HearthSpeculativeMode::None;
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  const auto cached = [&](const std::string& system, const std::vector<std::string>& turns) {
+    std::string body = R"({"model":"hearth-v6","messages":[{"role":"system","content":")" + system + "\"}";
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+      body += std::string(R"(,{"role":")") + (i % 2 == 0 ? "user" : "assistant") + R"(","content":")" + turns[i] + "\"}";
+    }
+    const auto r = server.handle_chat_json(body + "]}", "family");
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    const auto at = r.body.find(key);
+    assert(at != std::string::npos);
+    return std::atoi(r.body.c_str() + at + key.size());
+  };
+  const std::string soul = "One long opening the whole family shares.";
+  const std::string mine = "Tell me about the river, the lamp and the ladder.";
+
+  assert(cached(soul, {mine}) == 0);
+  const int again = cached(soul, {mine});
+  assert(again > 0);                                              // the same request again
+  assert(cached(soul, {"Name one stone."}) == 0);                 // a sister with the same opening
+  assert(cached("Another house.", {"What is the hour?"}) == 0);   // a stranger with the same template
+  assert(cached(soul, {mine}) == again);                          // the page they passed is whole
+  assert(cached(soul, {mine, "Kept.", "And the kettle?"}) > again);                 // the next turn
+  assert(cached(soul, {mine, "Kept.", "And the kettle, please?"}) > again);         // its last message edited
+
+  server.stop();
+  std::cout << "[PASS] test_a_warm_page_meets_strangers\n";
+}
+
+void test_slot_choice() {
+  const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
+    SlotChoice c(first_message_end, 2048);
+    for (const auto& s : slots) c.offer(s);
+    return std::pair{c.slot(), c.shared()};
+  };
+  using P = std::pair<int32_t, int32_t>;
+  const IdleSlot page{0, 1168, 15, 9}, empty{1, 0, 0, 0}, older{2, 900, 15, 3};
+  assert(pick(32, {page, empty}) == P(1, 0));                      // a 34-token stranger, 15 shared by template
+  assert(pick(32, {page, older}) == P(2, 0));                      // and with no empty slot, the oldest
+  assert(pick(900, {{0, 1168, 1100, 9}, empty}) == P(0, 1100));    // the first message whole: it continues
+  assert(pick(900, {{0, 400, 400, 9}, empty}) == P(0, 400));       // a page cut short in its first message
+  assert(pick(900, {{0, 1168, 700, 9}, empty}) == P(1, 0));        // a shared opening only
+  assert(pick(10, {{0, 50, 20, 9}, {1, 60, 40, 3}, {2, 70, 40, 5}}) == P(2, 40));  // longest, then most recent
+  const IdleSlot morning{3, 90000, 15, 1}, noon{4, 50000, 15, 2};  // long pages, older than any other
+  assert(pick(32, {morning, page, noon, older}) == P(2, 0));       // a small caller takes the oldest short one
+  assert(pick(32, {noon, morning}) == P(3, 0));                    // only long ones left: the oldest
+  assert(pick(10, {}) == P(-1, 0));
+  std::cout << "[PASS] test_slot_choice\n";
+}
+
 // ---------------------------------------------------------------------------
 // Test 6: Reasoning Budget Enforcement
 // ---------------------------------------------------------------------------
@@ -1577,15 +1640,17 @@ void test_idle_reclaim_ttl_and_pressure() {
     s->seq = seq;
     slots.push_back(std::move(s));
   };
-  add(true, 1900, 1);  // expired by TTL (1800s)
-  add(true, 100, 2);   // oldest surviving
-  add(true, 50, 3);    // newest surviving
-  add(false, 5000, 0); // already empty
+  const int32_t ttl_s = kps::keel::kDefaultSlotIdleTtlS;
+  assert(ttl_s == 104400);         // 29 hours
+  add(true, ttl_s + 100, 1);       // expired by TTL
+  add(true, ttl_s - 100, 2);       // oldest surviving: a day-old page is still kept
+  add(true, 50, 3);                // newest surviving
+  add(false, ttl_s + 5000, 0);     // already empty
 
   uint64_t fake_avail = 2ull << 30;  // TTL brings to 7 GiB (< 8 GiB) -> triggers 1 pressure eviction
   const auto rr = run_idle_reclaim(
       slots,
-      1800,
+      ttl_s,
       8192,
       now,
       [](const FakeSlot& s) { return s.cached; },
@@ -1602,9 +1667,52 @@ void test_idle_reclaim_ttl_and_pressure() {
   assert(!slots[0]->cached);
   assert(!slots[1]->cached);
   assert(slots[2]->cached);
+#if defined(__linux__) || defined(__APPLE__)
+  assert(read_host_mem_available_bytes() > 0);  // 0 reads as unknown and turns pressure eviction off
+#endif
   std::cout << "[PASS] test_idle_reclaim_ttl_and_pressure\n";
 }
 
+void test_ram_floor_drops_one_page_per_reading() {
+  struct FakeSlot {
+    bool cached{true};
+    uint64_t seq{0};
+  };
+  std::vector<std::unique_ptr<FakeSlot>> slots;
+  for (uint64_t seq : {3, 1, 2}) slots.push_back(std::make_unique<FakeSlot>(FakeSlot{true, seq}));
+  const auto pass = [&] {  // a floor no machine clears, judged on this machine's own reading
+    return run_idle_reclaim(
+        slots, 0, 1 << 30, std::chrono::steady_clock::now(),
+        [](const FakeSlot& s) { return s.cached; },
+        [](const FakeSlot&) { return std::chrono::steady_clock::time_point{}; },
+        [](const FakeSlot& s) { return s.seq; },
+        [](FakeSlot& s) { return !(s.cached = false); }).pressure_evictions;
+  };
+#if defined(__APPLE__)
+  assert(pass() == 1 && !slots[1]->cached);  // the oldest, and only it
+  assert(pass() == 0);                       // the counters have not moved yet
+  std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+  assert(pass() == 1 && !slots[2]->cached && slots[0]->cached);
+#elif defined(__linux__)
+  assert(pass() == 3);  // every read is a new one
+#endif
+  std::cout << "[PASS] test_ram_floor_drops_one_page_per_reading\n";
+}
+void test_match_page() {
+  using Toks = std::vector<int32_t>;
+  const Toks prompt{1, 2, 3, 4};
+  const Toks answered{1, 2, 3, 4, 9};  // the page after an answer: the prompt and what was generated
+  const auto same = [](PageMatch m, size_t len, bool ckpt) { return m.len == len && m.use_ckpt == ckpt; };
+
+  assert(same(match_page(Toks{1, 2, 3, 4, 9, 5}, answered, prompt, true), 5, false));  // next turn, answer kept
+  assert(same(match_page(Toks{1, 2, 3, 4, 7, 5}, answered, prompt, true), 4, true));   // next turn, answer re-rendered
+  assert(same(match_page(prompt, answered, prompt, true), 4, true));                   // the same request again
+  assert(same(match_page(prompt, answered, prompt, false), 0, false));                 // no logits: a token must run
+  assert(same(match_page(prompt, prompt, Toks{}, false), 0, false));                   // a live end cannot be sampled
+  assert(same(match_page(Toks{1, 2, 3}, answered, prompt, true), 0, false));           // no stepping back
+  assert(same(match_page(Toks{8, 2, 3, 4, 9, 5}, answered, prompt, true), 0, false));  // another page
+  std::cout << "[PASS] test_match_page\n";
+}
 }  // namespace
 
 int main() {
@@ -1614,12 +1722,16 @@ int main() {
   test_ngram_drafter_and_verify();
   test_28_concurrent_mixed_batch_and_speculative(tok);
   test_prefix_cache_and_scope_fencing(tok);
+  test_a_warm_page_meets_strangers(tok);
+  test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
   test_swa_wrap_prefix_guard_and_chat_template_kwargs(tok);
   test_tool_grammar_enforcement_and_props(tok);
   test_dynamic_lora_routing_isolation_and_http_header(tok);
   test_idle_reclaim_ttl_and_pressure();
+  test_ram_floor_drops_one_page_per_reading();
+  test_match_page();
   std::cout << "ALL HEARTH SERVER TESTS PASSED!\n";
   return 0;
 }
