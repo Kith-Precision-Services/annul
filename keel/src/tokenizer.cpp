@@ -283,11 +283,12 @@ std::size_t utf8_char_len(std::string_view s, std::size_t pos) {
 
 std::string regex_profile_for(const std::string& pre) {
   if (pre == "inkling2") return "gpt-4o";
+  if (pre == "modern-bert") return "gpt2";
   return pre;
 }
 
 bool pre_profile_supported(const std::string& pre) {
-  return pre == "inkling2" || tokenizer_regex::supported(pre);
+  return pre == "inkling2" || pre == "modern-bert" || tokenizer_regex::supported(pre);
 }
 
 TokenType token_type_of(const TokenizerTable& t, std::uint64_t id) {
