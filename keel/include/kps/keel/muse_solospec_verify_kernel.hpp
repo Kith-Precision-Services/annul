@@ -436,6 +436,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tree_coupled_verify(
   __shared__ int32_t s_id[2048];
   __shared__ float   s_top_v[256];
   __shared__ float   s_raw_diff[256];
+  __shared__ double  s_gumbel_z[256];
   __shared__ int32_t s_top_id[256];
   __shared__ float   s_rv[8];
   __shared__ int32_t s_ri[8];
@@ -566,6 +567,14 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tree_coupled_verify(
         if (s_stop_sel != 0) break;
       }
 
+      if (a.coupled_gumbel != 0 && static_cast<int32_t>(tid) < s_n_top) {
+        const int32_t next_pos = a.logical_pos[cur] + 1;
+        const float diff_t = (s_top_v[tid] - s_max_l) * inv_t;
+        s_gumbel_z[tid] = static_cast<double>(diff_t) +
+                          muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_top_id[tid]);
+      }
+      __syncthreads();
+
       if (tid == 0u) {
         const int32_t n_top = s_n_top;
         if (n_top <= 0) {
@@ -606,13 +615,11 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tree_coupled_verify(
               }
             }
             if (a.coupled_gumbel != 0) {
-              const int32_t next_pos = a.logical_pos[cur] + 1;
               double best_z = -1e300;
               int32_t win_id = s_top_id[0];
               for (int32_t i = 0; i < keep_k; ++i) {
                 const int32_t id = s_top_id[i];
-                const double z = static_cast<double>(s_raw_diff[i]) +
-                                 muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, id);
+                const double z = s_gumbel_z[i];
                 if (i == 0 || muse_sv_better_f64(z, id, best_z, win_id)) {
                   best_z = z;
                   win_id = id;
@@ -768,7 +775,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
   __shared__ float    s_edge_sc[kMuseMaxSelectorTopK];
   __shared__ float    s_edge_lp[kMuseMaxSelectorTopK];
   __shared__ double   s_z[kMuseMaxSelectorTopK];
+  __shared__ double   s_exp[kMuseMaxSelectorTopK];
+  __shared__ double   s_gumbel[kMuseMaxSelectorTopK];
   __shared__ int32_t  s_edge_tok[kMuseMaxSelectorTopK];
+  __shared__ int32_t  s_u_cnt;
+  __shared__ float    s_max_s;
+  __shared__ double   s_max_z;
   __shared__ float    s_rv[8];
   __shared__ int32_t  s_ri[8];
   __shared__ int32_t  s_rd[8];
@@ -891,41 +903,71 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
             ++u_cnt;
           }
         }
+        s_u_cnt = u_cnt;
         if (u_cnt > 0) {
           float max_s = s_edge_sc[0];
           for (int32_t i = 1; i < u_cnt; ++i) {
             if (s_edge_sc[i] > max_s) max_s = s_edge_sc[i];
           }
-          double sum_e = 0.0;
-          for (int32_t i = 0; i < u_cnt; ++i) {
-            sum_e += exp(static_cast<double>(s_edge_sc[i] - max_s) * static_cast<double>(inv_t));
-          }
-          const double lse = static_cast<double>(max_s) * static_cast<double>(inv_t) +
-                             log((sum_e > 1e-300) ? sum_e : 1e-300);
+          s_max_s = max_s;
+        }
+      }
+      __syncthreads();
+
+      const int32_t u_cnt_par = s_u_cnt;
+      if (u_cnt_par > 0) {
+        if (static_cast<int32_t>(tid) < u_cnt_par) {
+          s_exp[tid] = exp(static_cast<double>(s_edge_sc[tid] - s_max_s) * static_cast<double>(inv_t));
           if (use_coupled) {
             const int32_t next_pos = a.base_pos + d + 1;
+            s_gumbel[tid] = muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_edge_tok[tid]);
+          }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+          double sum_e = 0.0;
+          for (int32_t i = 0; i < u_cnt_par; ++i) sum_e += s_exp[i];
+          const double lse = static_cast<double>(s_max_s) * static_cast<double>(inv_t) +
+                             log((sum_e > 1e-300) ? sum_e : 1e-300);
+          if (use_coupled) {
             double max_z = -1e300;
-            for (int32_t i = 0; i < u_cnt; ++i) {
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
               const double lq = static_cast<double>(s_edge_sc[i]) * static_cast<double>(inv_t) - lse;
-              const double z = lq + muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_edge_tok[i]);
+              const double z = lq + s_gumbel[i];
               s_z[i] = z;
               if (i == 0 || z > max_z) max_z = z;
             }
-            double sum_z = 0.0;
-            for (int32_t i = 0; i < u_cnt; ++i) {
-              sum_z += exp((s_z[i] - max_z) * static_cast<double>(inv_sig));
-            }
-            const double lse_z = max_z * static_cast<double>(inv_sig) +
-                                 log((sum_z > 1e-300) ? sum_z : 1e-300);
-            for (int32_t i = 0; i < u_cnt; ++i) {
-              s_edge_lp[i] = static_cast<float>(s_z[i] * static_cast<double>(inv_sig) - lse_z);
-            }
+            s_max_z = max_z;
           } else {
-            for (int32_t i = 0; i < u_cnt; ++i) {
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
               s_edge_lp[i] = static_cast<float>(
                   static_cast<double>(s_edge_sc[i]) * static_cast<double>(inv_t) - lse);
             }
           }
+        }
+        __syncthreads();
+
+        if (use_coupled) {
+          if (static_cast<int32_t>(tid) < u_cnt_par) {
+            s_exp[tid] = exp((s_z[tid] - s_max_z) * static_cast<double>(inv_sig));
+          }
+          __syncthreads();
+          if (tid == 0u) {
+            double sum_z = 0.0;
+            for (int32_t i = 0; i < u_cnt_par; ++i) sum_z += s_exp[i];
+            const double lse_z = s_max_z * static_cast<double>(inv_sig) +
+                                 log((sum_z > 1e-300) ? sum_z : 1e-300);
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
+              s_edge_lp[i] = static_cast<float>(s_z[i] * static_cast<double>(inv_sig) - lse_z);
+            }
+          }
+        }
+      }
+
+      if (tid == 0u) {
+        const int32_t u_cnt = s_u_cnt;
+        if (u_cnt > 0) {
 
           const float base_cum = s_node_cum[parent_u];
           int32_t best_edge_pool = -1;
