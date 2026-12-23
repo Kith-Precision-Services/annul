@@ -293,7 +293,7 @@ struct MuseDFlash2TreeBuildArgs {
   float    temperature;      // > 0 when !greedy
   float    edge_sigma;       // default 1.0f
   int32_t  max_depth;        // 0 = n_draft
-  int32_t  write_scalars;    // 1 = write out_gm_base_pos/out_gm_seq_len
+  int32_t  write_scalars;    // bit0: out_gm_base_pos/seq_len; bit1: reserve deep spine; bit2: lt_additive; bit3: lt_skip_d0
   float    top_p;            // nucleus cutoff when coupled (<= 0 or >= 0.9999 disables)
   float    min_p;            // min_p relative to p_max when coupled (<= 0 disables)
   int32_t  verify_n_splits;  // value written to *out_gm_n_splits when non-null

@@ -8293,16 +8293,17 @@ int main(int argc, char** argv) {
       std::cerr << "[annul_muse] load solospec litetree failed: " << err << "\n";
       return 1;
     }
+    const char* lt_mode = litetree_head.multiplicative ? "multiplicative" : "additive";
     if (!engine.load_solospec_litetree(litetree_head, err)) {
       std::cerr << "[annul_muse] warning: GPU LiteTree upload failed (falling back to CPU tree): "
                 << err << "\n";
       err.clear();
     } else if (engine.has_solospec_litetree_gpu()) {
       std::cerr << "[annul_muse] GPU LiteTree 2-gram selector ready (rank="
-                << engine.solospec_litetree_rank() << ")\n";
+                << engine.solospec_litetree_rank() << " mode=" << lt_mode << ")\n";
     }
     std::cerr << "[annul_muse] SoloSpec LiteTree head loaded (proj_dim=" << litetree_head.proj_dim
-              << " mlp_hidden=" << litetree_head.mlp_hidden << ")\n";
+              << " mlp_hidden=" << litetree_head.mlp_hidden << " mode=" << lt_mode << ")\n";
   }
   const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_ptr =
       litetree_head.loaded ? &litetree_head : nullptr;
