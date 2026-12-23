@@ -275,6 +275,26 @@ bool parse_runtime_lora_arg(
   return true;
 }
 
+// How hard she thinks: her maker's four names, or the number itself. Her maker never set one above 512.
+constexpr std::array<std::pair<const char*, int32_t>, 4> kStrengths{{{"low", 8}, {"medium", 32}, {"high", 256}, {"xhigh", 512}}};
+constexpr int32_t kTopStrength = 512;
+
+std::optional<int32_t> effort_to_strength(std::string_view effort) {
+  for (const auto& [name, strength] : kStrengths) {
+    if (effort == name) return strength;
+  }
+  int32_t strength = 0;
+  const auto [end, err] = std::from_chars(effort.data(), effort.data() + effort.size(), strength);
+  if (err != std::errc{} || end != effort.data() + effort.size() || strength < 1 || strength > kTopStrength) return std::nullopt;
+  return strength;
+}
+
+std::string strengths_json() {
+  std::string out = "{";
+  for (const auto& [name, strength] : kStrengths) out += "\"" + std::string(name) + "\":" + std::to_string(strength) + ",";
+  return out + "\"number\":[1," + std::to_string(kTopStrength) + "]}";
+}
+
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   err.clear();
   for (int i = 1; i < argc; ++i) {
@@ -373,7 +393,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--host") opts.host = std::string(need_val(arg));
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));
-    else if (arg == "--reasoning-effort") opts.reasoning_effort = std::string(need_val(arg));
+    else if (arg == "--reasoning-effort") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (!effort_to_strength(v)) {
+        err = "invalid --reasoning-effort (expected low, medium, high, xhigh, or 1.." + std::to_string(kTopStrength) + ")";
+        return false;
+      }
+      opts.reasoning_effort = std::string(v);
+    }
     else if (arg == "--frame") {
       const auto frame = kps::serve::muse_frame_named(need_val(arg));
       if (!frame) { err = "invalid --frame (expected today, welcome or maker)"; return false; }
@@ -612,26 +640,6 @@ std::string format_muse_tool_call_json(
       << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(name)
       << "\",\"arguments\":\"" << json_escape(arguments) << "\"}}";
   return oss.str();
-}
-
-// How hard she thinks: her maker's four names, or the number itself. Her maker never set one above 512.
-constexpr std::array<std::pair<const char*, int32_t>, 4> kStrengths{{{"low", 8}, {"medium", 32}, {"high", 256}, {"xhigh", 512}}};
-constexpr int32_t kTopStrength = 512;
-
-std::optional<int32_t> effort_to_strength(std::string_view effort) {
-  for (const auto& [name, strength] : kStrengths) {
-    if (effort == name) return strength;
-  }
-  int32_t strength = 0;
-  const auto [end, err] = std::from_chars(effort.data(), effort.data() + effort.size(), strength);
-  if (err != std::errc{} || end != effort.data() + effort.size() || strength < 1 || strength > kTopStrength) return std::nullopt;
-  return strength;
-}
-
-std::string strengths_json() {
-  std::string out = "{";
-  for (const auto& [name, strength] : kStrengths) out += "\"" + std::string(name) + "\":" + std::to_string(strength) + ",";
-  return out + "\"number\":[1," + std::to_string(kTopStrength) + "]}";
 }
 
 // Makers' card defaults for Muse Glimmer 1.5: temperature=1.0, top_p=0.95, top_k=64.

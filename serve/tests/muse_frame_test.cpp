@@ -168,6 +168,22 @@ void test_her_strength_by_name_or_number() {
     }
   }
   expect("what the serve says of it", strengths_json(), R"({"low":8,"medium":32,"high":256,"xhigh":512,"number":[1,512]})");
+  // The command line refuses a bad --reasoning-effort at startup rather than silently falling back or failing every call.
+  const auto cli_ok = [](const char* val, std::string* out_err = nullptr) {
+    CliOptions o{};
+    std::string e;
+    char prog[] = "annul_muse_serve", mflag[] = "--model", mval[] = "m", flag[] = "--reasoning-effort";
+    std::string v(val);
+    char* argv[] = {prog, mflag, mval, flag, v.data()};
+    const bool ok = parse_cli(5, argv, o, e);
+    if (out_err) *out_err = e;
+    return ok;
+  };
+  for (const char* good : {"low", "medium", "high", "xhigh", "1", "111", "512"}) assert(cli_ok(good));
+  for (const char* bad : {"", "0", "-1", "513", "max", " 8", "8 "}) {
+    std::string e;
+    assert(!cli_ok(bad, &e) && e.find("--reasoning-effort") != std::string::npos);
+  }
   std::printf("[PASS] her strength by name or by number, on every page\n");
 }
 
