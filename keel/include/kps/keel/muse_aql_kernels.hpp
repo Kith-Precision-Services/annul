@@ -14899,6 +14899,112 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_loop_ctrl_apply(
   }
 }
 
+// Compute per-row scale-invariant angular delta between cur_states[0, m, :] and prev_states[0, m, :]:
+//   out_deltas[m] = ||cur - prev||_2 / (||cur||_2 + 1e-6f)
+// Bounded in [0, 2] for RMS-normalized states (sqrt(2 * (1 - cos(cur, prev)))).
+// Grid: (M, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_loop_rel_delta(
+    const float* __restrict__ cur_states,   // [S, M, D] (reads state_idx=0)
+    const float* __restrict__ prev_states,  // [S, M, D] (reads state_idx=0)
+    float* __restrict__ out_deltas,         // [M]
+    int32_t M,
+    int32_t D) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (m >= M) return;
+
+  const int32_t d4 = D >> 2;
+  const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(D);
+  const float4* c4 = reinterpret_cast<const float4*>(cur_states + row_off);
+  const float4* p4 = reinterpret_cast<const float4*>(prev_states + row_off);
+
+  float diff_sq = 0.0f;
+  float cur_sq = 0.0f;
+  for (int32_t i = tid; i < d4; i += 256) {
+    const float4 cv = c4[i];
+    const float4 pv = p4[i];
+    const float dx = cv.x - pv.x;
+    const float dy = cv.y - pv.y;
+    const float dz = cv.z - pv.z;
+    const float dw = cv.w - pv.w;
+    diff_sq = fmaf(dx, dx, fmaf(dy, dy, fmaf(dz, dz, fmaf(dw, dw, diff_sq))));
+    cur_sq = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, fmaf(cv.w, cv.w, cur_sq))));
+  }
+  diff_sq = muse_wave_sum(diff_sq);
+  cur_sq = muse_wave_sum(cur_sq);
+  const int32_t lane = tid & 31;
+  const int32_t wave = tid >> 5;
+  __shared__ float sDiff[8];
+  __shared__ float sCur[8];
+  if (lane == 0) {
+    sDiff[wave] = diff_sq;
+    sCur[wave] = cur_sq;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float td = 0.0f, tc = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+      td += sDiff[w];
+      tc += sCur[w];
+    }
+    out_deltas[m] = sqrtf(td) / (sqrtf(tc) + 1e-6f);
+  }
+}
+
+// Copy M K/V rows (row_bytes each) from source pass cache to destination pass cache.
+// Works identically for TQ4 and FP16 KV caches (raw byte copy with uint4 fast path).
+// Grid: (M, 1, 1), Block: 128.
+extern "C" __global__ void __launch_bounds__(128) k_muse_loop_copy_kv_rows(
+    const uint8_t* __restrict__ src_k_single,
+    const uint8_t* __restrict__ src_v_single,
+    uint8_t* __restrict__ dst_k_single,
+    uint8_t* __restrict__ dst_v_single,
+    const uint64_t* __restrict__ src_k_ptrs,  // nullable [M]
+    const uint64_t* __restrict__ src_v_ptrs,  // nullable [M]
+    const uint64_t* __restrict__ dst_k_ptrs,  // nullable [M]
+    const uint64_t* __restrict__ dst_v_ptrs,  // nullable [M]
+    const int32_t* __restrict__ dev_kv_pos,   // nullable [M]
+    const int32_t* __restrict__ dev_base_pos, // nullable
+    int32_t pos0,
+    int32_t M,
+    int32_t row_bytes,
+    int32_t swa_ring_cap) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (m >= M || row_bytes <= 0) return;
+
+  const int32_t base_p = dev_base_pos ? (*dev_base_pos) : pos0;
+  const int32_t kv_pos = dev_kv_pos ? dev_kv_pos[m] : (base_p + m);
+  const int32_t wpos = (swa_ring_cap > 0) ? (kv_pos % swa_ring_cap) : kv_pos;
+  const size_t off = static_cast<size_t>(wpos) * static_cast<size_t>(row_bytes);
+
+  const uint8_t* sk = (src_k_ptrs ? reinterpret_cast<const uint8_t*>(src_k_ptrs[m]) : src_k_single) + off;
+  const uint8_t* sv = (src_v_ptrs ? reinterpret_cast<const uint8_t*>(src_v_ptrs[m]) : src_v_single) + off;
+  uint8_t* dk = (dst_k_ptrs ? reinterpret_cast<uint8_t*>(dst_k_ptrs[m]) : dst_k_single) + off;
+  uint8_t* dv = (dst_v_ptrs ? reinterpret_cast<uint8_t*>(dst_v_ptrs[m]) : dst_v_single) + off;
+
+  const bool aligned16 =
+      (((reinterpret_cast<uintptr_t>(sk) | reinterpret_cast<uintptr_t>(sv) |
+         reinterpret_cast<uintptr_t>(dk) | reinterpret_cast<uintptr_t>(dv) |
+         static_cast<uintptr_t>(row_bytes)) & 15u) == 0u);
+  if (aligned16) {
+    const int32_t n16 = row_bytes >> 4;
+    const uint4* sk4 = reinterpret_cast<const uint4*>(sk);
+    const uint4* sv4 = reinterpret_cast<const uint4*>(sv);
+    uint4* dk4 = reinterpret_cast<uint4*>(dk);
+    uint4* dv4 = reinterpret_cast<uint4*>(dv);
+    for (int32_t i = tid; i < n16; i += 128) {
+      dk4[i] = sk4[i];
+      dv4[i] = sv4[i];
+    }
+  } else {
+    for (int32_t i = tid; i < row_bytes; i += 128) {
+      dk[i] = sk[i];
+      dv[i] = sv[i];
+    }
+  }
+}
+
 // Device-local VRAM staging copy & zero kernels (0 spills, vectorized uint4 fast path).
 extern "C" __global__ void __launch_bounds__(256) k_muse_memcpy_bytes(
     uint8_t* __restrict__ dst,

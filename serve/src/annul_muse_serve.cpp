@@ -119,6 +119,8 @@ struct CliOptions {
   bool exl3_fp16{false};
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
+  double loop_exit_eps{0.0};
+  int32_t loop_min_passes{2};
   int32_t gpu_layers{-1};      // -1 = auto
   int32_t prefetch_layers{3};  // 1..4 (default 3)
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -200,6 +202,8 @@ void print_usage(const char* argv0) {
       << "  --exl3-i8              Use zero-recut cb12_i8 IU8 WMMA + dot4_i8 on EXL3T16 (default)\n"
       << "  --loop-sidecar <path>  Path to Gated Loop Transformer sidecar GGUF (e.g. r22-loop-20-32.gguf)\n"
       << "  --loop-passes <N>      Override loop pass count 1..16 (default: 0 = sidecar loop.count)\n"
+      << "  --loop-exit-eps <F>    Adaptive early-exit angular delta threshold (0 = off, default: 0.0)\n"
+      << "  --loop-min-passes <N>  Minimum loop passes before early exit 1..16 (default: 2, clamped to [1, loop_passes])\n"
       << "  --gpu-layers <N|auto>  CUDA resident layer prefix (default: auto; all on UMA or when VRAM fits)\n"
       << "  --prefetch-layers <K>  CUDA async lookahead staging ring slots for offloaded layers 1..4 (default: 3)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
@@ -466,6 +470,20 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.loop_passes = static_cast<int32_t>(n);
+    } else if (arg == "--loop-exit-eps") {
+      double f = 0.0;
+      if (!parse_f64(need_val(arg), f) || !std::isfinite(f) || f < 0.0) {
+        err = "invalid --loop-exit-eps (expected finite >= 0.0)";
+        return false;
+      }
+      opts.loop_exit_eps = f;
+    } else if (arg == "--loop-min-passes") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > 16) {
+        err = "invalid --loop-min-passes (expected 1..16)";
+        return false;
+      }
+      opts.loop_min_passes = static_cast<int32_t>(n);
     } else if (arg == "--gpu-layers") {
       auto v = need_val(arg);
       if (err.empty()) {
@@ -4224,11 +4242,28 @@ class MuseScheduler {
     char floor_buf[32];
     std::snprintf(floor_buf, sizeof(floor_buf), "%.2f", opts_.min_slot_tps);
 
+    const auto lst = engine_.loop_stats();
+    char loop_eps_buf[32];
+    std::snprintf(loop_eps_buf, sizeof(loop_eps_buf), "%.6g", static_cast<double>(lst.exit_eps));
+    char loop_avg_buf[32];
+    std::snprintf(loop_avg_buf, sizeof(loop_avg_buf), "%.4f", lst.avg_passes);
+    std::ostringstream lcnt;
+    lcnt << "[";
+    for (size_t i = 0; i < lst.exit_counts.size(); ++i) {
+      if (i > 0) lcnt << ",";
+      lcnt << lst.exit_counts[i];
+    }
+    lcnt << "]";
+
     std::ostringstream hoss;
     hoss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
          << "\",\"backend\":\"" << engine_.backend_name()
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
          << "\",\"kv_blendq\":\"" << json_escape(engine_.kv_blendq_summary())
+         << "\",\"loop_exit_eps\":" << loop_eps_buf
+         << ",\"loop_min_passes\":" << lst.min_passes
+         << ",\"loop_exit_counts\":" << lcnt.str()
+         << ",\"loop_avg_passes\":" << loop_avg_buf
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
@@ -8245,6 +8280,8 @@ int main(int argc, char** argv) {
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
   init_opts.loop_passes = opts.loop_passes;
+  init_opts.loop_exit_eps = static_cast<float>(opts.loop_exit_eps);
+  init_opts.loop_min_passes = opts.loop_min_passes;
   init_opts.gpu_layers = opts.gpu_layers;
   init_opts.prefetch_layers = opts.prefetch_layers;
   if (!engine.init(init_opts, err)) {
