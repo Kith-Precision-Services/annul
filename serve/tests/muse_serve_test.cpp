@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 
 namespace {
 
@@ -53,8 +54,9 @@ const kps::keel::TokenizerTable& tokenizer() {
 }
 
 // The request body a caller posts: its system words, then user and assistant by turns.
-std::string body(const std::string& system, const std::vector<std::string>& turns) {
-  std::string j = R"({"temperature":0,"max_tokens":3,"messages":[{"role":"system","content":")" + system + "\"}";
+std::string body(const std::string& system, const std::vector<std::string>& turns, int max_tokens = 3) {
+  std::string j = R"({"temperature":0,"max_tokens":)" + std::to_string(max_tokens) +
+                  R"(,"messages":[{"role":"system","content":")" + system + "\"}";
   for (size_t i = 0; i < turns.size(); ++i) {
     j += std::string(R"(,{"role":")") + (i % 2 == 0 ? "user" : "assistant") + R"(","content":")" + turns[i] + "\"}";
   }
@@ -73,16 +75,18 @@ struct Asked {
   int32_t first_message_end{0};
 };
 
-Asked ask(MuseScheduler& sched, const std::string& json) {
+// `hangs_up`: asked by the scheduler whether the caller has gone, as the HTTP edge answers it.
+Asked ask(MuseScheduler& sched, const std::string& json, std::function<bool()> hangs_up = {}) {
   static uint64_t seq = 0;
   auto req = parse_openai_chat_request(json, CliOptions{});
   auto enc = encode_prompt(tokenizer(), req);
   auto job = std::make_shared<MuseJob>("t", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
   job->first_message_end = enc.first_message_end;
+  job->transport_cancelled = hangs_up;
   sched.enqueue(job);
   std::unique_lock<std::mutex> lk(job->mu);
   job->cv.wait(lk, [&] { return job->finished; });
-  assert(!job->failed);
+  assert(job->failed == static_cast<bool>(hangs_up));
   return {job->cached_toks, static_cast<int32_t>(job->ptoks.size()), job->first_message_end};
 }
 
@@ -104,6 +108,32 @@ void test_what_continues_a_page(MuseScheduler& sched) {
   assert(ask(sched, body("S", {u1, a1, u2.substr(0, 79) + "!"})).warm > first.first_message_end + 79);  // edited
   assert(ask(sched, body("S", {u1, a1, "short"})).warm > first.first_message_end);     // trimmed to another
   std::printf("[PASS] a repeat and an edited last message keep the page\n");
+}
+
+void test_a_stopped_call_keeps_the_page(MuseScheduler& sched) {
+  int seed = 20;
+  // The scheduler looks twice before it reads, so the third look is the moment a cold page has just been read.
+  for (const int looks : {2, 12}) {
+    const std::vector<std::string> said{words(1100, ++seed)};
+    int seen = 0;
+    const Asked cut = ask(sched, body("S", said, /*max_tokens=*/400), [&] { return ++seen > looks; });
+    assert(cut.warm < 300 && seen > looks);
+    assert(ask(sched, body("S", said)).warm == cut.prompt - 1);
+  }
+  std::printf("[PASS] a stopped call keeps the page it read\n");
+}
+
+void test_only_an_allocator_means_memory() {
+  for (const char* memory : {"Muse elastic KV pool budget exhausted (out of memory)",
+                             "AQL allocation would consume host reserve or available memory is unknown",
+                             "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed (errno=12: Cannot allocate memory)",
+                             "Catalyst-CUDA: cuMemAlloc(4096 B) failed rc=2 (free=0)",
+                             "Catalyst-CUDA OOM: cuMemCreate failed rc=2"}) assert(is_oom_error(memory));
+  for (const char* device : {"AMDKFD_IOC_CREATE_QUEUE failed (errno=12: Cannot allocate memory)",
+                             "Catalyst-CUDA: cuLaunchKernel(k) failed rc=2",
+                             "MuseGlimmerEngine: batched tail-fusion slot tap buffer is not allocated",
+                             "Catalyst-Metal: replay command buffer failed: Insufficient Memory"}) assert(!is_oom_error(device));
+  std::printf("[PASS] only an allocator's own words mean memory ran out\n");
 }
 
 void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
@@ -141,6 +171,7 @@ void test_the_first_message_ends_where_the_tokenizer_says() {
 
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
+  test_only_an_allocator_means_memory();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
@@ -160,17 +191,20 @@ int main() {
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
   const auto fresh_seat = [&](auto&& test) {
-    std::string err;
-    kps::keel::MuseGlimmerEngine engine;
-    if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
-      std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
-      std::exit(1);
-    }
-    MuseScheduler sched(engine, tokenizer(), opts);
-    test(sched);
+    kps::keel::muse_test::run_isolated([&] {
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      MuseScheduler sched(engine, tokenizer(), opts);
+      test(sched);
+    });
   };
   fresh_seat(test_a_warm_page_meets_strangers);
   fresh_seat(test_what_continues_a_page);
+  fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
   return 0;
 }

@@ -25,11 +25,19 @@ inline bool is_oom_error(std::string_view message) noexcept {
               message.find("cuMemCreate ") != std::string_view::npos);
     }
   }
-  return message.find("OOM") != std::string_view::npos ||
-         message.find("out of memory") != std::string_view::npos ||
-         message.find("Out of memory") != std::string_view::npos ||
-         message.find("ENOMEM") != std::string_view::npos ||
-         message.find("alloc") != std::string_view::npos;
+  // Elsewhere only what an allocator of ours says. A device failure may speak of memory too, and its rows are lost.
+  for (const std::string_view said : {
+           "(out of memory)",                             // the elastic pool's own budget
+           "AQL allocation would consume host reserve",
+           "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed",
+           "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed",
+           "KFD VA reservation ",
+           "DRM render node mmap failed",
+           "Catalyst-Metal: allocation ",
+           "Catalyst-Metal: newBufferWithLength("}) {
+    if (message.find(said) != std::string_view::npos) return true;
+  }
+  return false;
 }
 
 // Valid only while the engine thread is backing one operation. A clone

@@ -4440,12 +4440,12 @@ class MuseScheduler {
     job.cv.notify_all();
   }
 
+  // Asked only between engine steps, when the slot's tokens and its KV agree: the page stays, as after a finish.
   bool cancel_slot_job_if_requested(int32_t sid) {
     auto& job = slots_[static_cast<size_t>(sid)].job;
     if (!job || !job->is_cancelled()) return false;
     auto dead = job;
     release_slot(sid);
-    engine_.reset_slot(sid);
     snap_dirty_.store(true, std::memory_order_release);
     cancel_pending_job(*dead);
     return true;
@@ -4614,16 +4614,14 @@ class MuseScheduler {
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
           sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
-      // After a failed multi-chunk prefill the target and assistant may
-      // have reached different positions. Never publish that prefix or
-      // replay the request on top of it. Successful finishes are unaffected.
-      while (!ok) {
-        engine_.reset_slot(sid);
-        if (job->is_cancelled() || !is_oom_error(gerr) || !engine_.evict_lru_slot(sid)) break;
+      // When memory runs out, the page keeps what was read. Another idle page goes, and the read goes on from there.
+      while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
         gerr.clear();
+        int32_t read_so_far = 0;
         ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
+            sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr);
       }
+      if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);  // after a device failure no row is to be trusted
       if (cancel_slot_job_if_requested(sid)) {
         maybe_refresh_snapshots(q_left, /*force=*/true);
         continue;
