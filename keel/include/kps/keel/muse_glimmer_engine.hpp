@@ -8865,6 +8865,7 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     catalyst_cuda::CudaElasticKvBand kv_vmm{};
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    catalyst_ze::ZeElasticKvBand kv_vmm{};
     size_t reserved_bytes = 0;
     size_t resident_bytes = 0;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -9318,8 +9319,9 @@ class MuseGlimmerEngine {
     return p.kv_bands.reserved_bytes();
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return p.kv_vmm.reserved_bytes();
-#elif (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
-      (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return p.kv_vmm.initialized() ? p.kv_vmm.reserved_bytes() : p.reserved_bytes;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return p.reserved_bytes;
 #endif
   }
@@ -9329,8 +9331,9 @@ class MuseGlimmerEngine {
     return p.kv_bands.resident_bytes();
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return p.kv_vmm.resident_bytes();
-#elif (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
-      (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return p.kv_vmm.initialized() ? p.kv_vmm.resident_bytes() : p.resident_bytes;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return p.resident_bytes;
 #endif
   }
@@ -9346,7 +9349,8 @@ class MuseGlimmerEngine {
   [[nodiscard]] size_t estimate_full_pool_bytes(const FullKvPoolGeom& g, int32_t clamped) const noexcept {
     if (g.n_layers <= 0) return 0u;
     if (!opts_.elastic_kv) return static_cast<size_t>(g.n_layers) * 2u * g.layer_bytes;
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     const size_t need_bytes = static_cast<size_t>(clamped) * g.row_bytes;
     const size_t need_pages = (g.page_bytes > 0u) ? ((need_bytes + g.page_bytes - 1u) / g.page_bytes) : 0u;
     return static_cast<size_t>(g.n_layers) * 2u * need_pages * g.page_bytes;
@@ -9413,10 +9417,12 @@ class MuseGlimmerEngine {
 #endif
   }
   void update_kv_pool_limit_bytes(bool include_resident_kv) noexcept {
-#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
-    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     const bool is_discrete_gpu = true;
     const int32_t min_free_mib = opts_.min_free_ram_mib;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    const bool is_discrete_gpu = true;
+    const int32_t min_free_mib = std::min<int32_t>(2048, opts_.min_free_ram_mib);
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     const bool is_discrete_gpu = (kfd_ != nullptr && kfd_->is_discrete_vram());
     const int32_t min_free_mib = is_discrete_gpu
@@ -9492,6 +9498,10 @@ class MuseGlimmerEngine {
     (void)g;
     return p.kv_vmm.ensure_page(page_idx, err);
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    if (p.kv_vmm.initialized()) {
+      (void)g;
+      return p.kv_vmm.ensure_page(page_idx, err);
+    }
     if (page_idx != 0u) {
       err = "Muse Catalyst-ZE elastic KV page outside single-slab reservation";
       return false;
@@ -9539,6 +9549,10 @@ class MuseGlimmerEngine {
     p.kv_vmm.release(page_idx);
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     (void)g;
+    if (p.kv_vmm.initialized()) {
+      p.kv_vmm.release(page_idx);
+      return;
+    }
     if (page_idx == 0u) {
       gpu_free(p.k_buf);
       gpu_free(p.v_buf);
@@ -9580,8 +9594,14 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     p.kv_vmm.shutdown();
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    gpu_free(p.k_buf);
-    gpu_free(p.v_buf);
+    if (p.kv_vmm.initialized()) {
+      p.kv_vmm.shutdown();
+      p.k_buf.va = 0u;
+      p.v_buf.va = 0u;
+    } else {
+      gpu_free(p.k_buf);
+      gpu_free(p.v_buf);
+    }
     p.reserved_bytes = 0u;
     p.resident_bytes = 0u;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -9614,11 +9634,22 @@ class MuseGlimmerEngine {
       g.pages = g.layer_bytes / page_bytes;
       g.band_pages = 1u;
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-      g.page_tokens = static_cast<size_t>(std::max<int32_t>(1, opts_.max_ctx));
-      g.layer_bytes = align_up(g.page_tokens * row_bytes, 4096u);
-      g.page_bytes = g.layer_bytes;
-      g.pages = 1u;
-      g.band_pages = 1u;
+      const size_t gran = ze_ ? ze_->vmm_granularity() : 0u;
+      if (gran > 0u) {
+        const size_t raw_layer = static_cast<size_t>(opts_.max_ctx) * row_bytes;
+        const size_t page_bytes = std::max(gran, static_cast<size_t>(2ull << 20));
+        g.page_bytes = page_bytes;
+        g.page_tokens = page_bytes / row_bytes;
+        g.layer_bytes = align_up(raw_layer, page_bytes);
+        g.pages = g.layer_bytes / page_bytes;
+        g.band_pages = 1u;
+      } else {
+        g.page_tokens = static_cast<size_t>(std::max<int32_t>(1, opts_.max_ctx));
+        g.layer_bytes = align_up(g.page_tokens * row_bytes, 4096u);
+        g.page_bytes = g.layer_bytes;
+        g.pages = 1u;
+        g.band_pages = 1u;
+      }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       g.page_tokens = (opts_.max_ctx >= 4096) ? 4096u : 16u;
       g.page_layer_bytes = align_up(g.page_tokens * row_bytes, 4096u);
@@ -9659,8 +9690,20 @@ class MuseGlimmerEngine {
       p.v_buf.va = p.kv_vmm.v_va();
       g.layer_bytes = p.kv_vmm.layer_stride();
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-      p.reserved_bytes = 2u * static_cast<size_t>(g.n_layers) * g.layer_bytes;
-      p.resident_bytes = 0u;
+      if (ze_ && ze_->vmm_available()) {
+        if (!p.kv_vmm.init(ze_.get(), static_cast<size_t>(g.n_layers),
+                           g.layer_bytes, g.page_bytes, err)) {
+          return false;
+        }
+        p.k_buf.va = p.kv_vmm.k_va();
+        p.v_buf.va = p.kv_vmm.v_va();
+        g.layer_bytes = p.kv_vmm.layer_stride();
+        p.reserved_bytes = p.kv_vmm.reserved_bytes();
+        p.resident_bytes = 0u;
+      } else {
+        p.reserved_bytes = 2u * static_cast<size_t>(g.n_layers) * g.layer_bytes;
+        p.resident_bytes = 0u;
+      }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       const size_t tbl_bytes = static_cast<size_t>(g.n_layers) * g.pages * sizeof(uint64_t);
       if (!gpu_alloc(tbl_bytes, 256u, p.k_ptrs_buf, err) ||
