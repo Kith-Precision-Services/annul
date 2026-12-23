@@ -4264,7 +4264,7 @@ class MuseScheduler {
          << ",\"loop_min_passes\":" << lst.min_passes
          << ",\"loop_exit_counts\":" << lcnt.str()
          << ",\"loop_avg_passes\":" << loop_avg_buf
-         << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
          << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
