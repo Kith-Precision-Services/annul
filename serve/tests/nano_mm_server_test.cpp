@@ -3041,18 +3041,333 @@ void test_systemone_and_decisions() {
   std::filesystem::remove_all(tmp_dir);
   std::printf("[PASS] test_systemone_and_decisions\n");
 }
+
+void test_shared_prefix_batch_parity_and_caching() {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "annul_nano_shared_prefix_batch_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto arch = make_synth_mm_arch();
+  write_synth_mm_bundle(tmp_dir, arch);
+
+  // 1. Engine-level parity: eval_shared_prefix_tails_batch vs sequential prefill_and_eval
+  //    for 1, 2, 12, and 32 tails (loop_passes=1 & loop_passes=2, plus prefix_len=0).
+  {
+    Gemma4ModelArchive archive;
+    std::string err;
+    assert(archive.open(tmp_dir.string(), err));
+    Gemma4EngineOptions opts;
+    opts.backend = Gemma4BackendKind::Cpu;
+    opts.max_slots = 2;
+    opts.max_full_ctx = 512;
+    Gemma4Engine eng;
+    assert(eng.init(archive, opts, err));
+
+    std::vector<uint32_t> prefix(48u);
+    for (size_t i = 0; i < prefix.size(); ++i) prefix[i] = static_cast<uint32_t>(4u + (i % 60u));
+
+    std::vector<std::vector<uint32_t>> tail_vecs(32u);
+    for (size_t q = 0; q < 32u; ++q) {
+      const size_t tlen = 3u + (q % 7u);
+      tail_vecs[q].resize(tlen);
+      for (size_t k = 0; k < tlen; ++k) {
+        tail_vecs[q][k] = static_cast<uint32_t>(10u + ((q * 13u + k * 7u) % 90u));
+      }
+    }
+
+    // Prefill shared prefix once into slot 0.
+    Gemma4ForwardResult pfx_out;
+    assert(eng.prefill_and_eval(0, prefix.data(), prefix.size(), nullptr, 0u, 1, false, false,
+                                pfx_out, err));
+    assert(eng.slot_seq_len(0) == static_cast<int32_t>(prefix.size()));
+
+    for (int32_t lp : {1, 2}) {
+      for (size_t nq : {size_t{1}, size_t{2}, size_t{12}, size_t{32}}) {
+        std::vector<Gemma4TailItem> items(nq);
+        for (size_t q = 0; q < nq; ++q) {
+          items[q].token_ids = tail_vecs[q].data();
+          items[q].n_tokens = tail_vecs[q].size();
+        }
+        std::vector<Gemma4ForwardResult> batch_res;
+        assert(eng.eval_shared_prefix_tails_batch(0, items.data(), nq, lp, false, true,
+                                                  batch_res, err));
+        // Prefix slot length must remain untouched after batched tail eval!
+        assert(eng.slot_seq_len(0) == static_cast<int32_t>(prefix.size()));
+        assert(batch_res.size() == nq);
+
+        // Compare against fresh sequential prefill_and_eval on slot 1.
+        double max_dlogit = 0.0;
+        for (size_t q = 0; q < nq; ++q) {
+          eng.reset_slot(1);
+          std::vector<uint32_t> full = prefix;
+          full.insert(full.end(), tail_vecs[q].begin(), tail_vecs[q].end());
+          Gemma4ForwardResult ref;
+          assert(eng.prefill_and_eval(1, full.data(), full.size(), nullptr, 0u, lp, false, true,
+                                      ref, err));
+          for (size_t c = 0; c < 26u; ++c) {
+            max_dlogit = std::max(max_dlogit,
+                                  std::abs(static_cast<double>(batch_res[q].choice_logits[c]) -
+                                           static_cast<double>(ref.choice_logits[c])));
+          }
+        }
+        assert(max_dlogit <= 1e-3);
+      }
+    }
+
+    // Also test zero-prefix batch (prefix_len == 0) parity.
+    eng.reset_slot(0);
+    assert(eng.slot_seq_len(0) == 0);
+    std::vector<Gemma4TailItem> zero_items(4u);
+    for (size_t q = 0; q < 4u; ++q) {
+      zero_items[q].token_ids = tail_vecs[q].data();
+      zero_items[q].n_tokens = tail_vecs[q].size();
+    }
+    std::vector<Gemma4ForwardResult> zero_res;
+    assert(eng.eval_shared_prefix_tails_batch(0, zero_items.data(), 4u, 1, false, true, zero_res,
+                                              err));
+    assert(eng.slot_seq_len(0) == 0);
+    for (size_t q = 0; q < 4u; ++q) {
+      eng.reset_slot(1);
+      Gemma4ForwardResult ref;
+      assert(eng.prefill_and_eval(1, tail_vecs[q].data(), tail_vecs[q].size(), nullptr, 0u, 1,
+                                  false, true, ref, err));
+      for (size_t c = 0; c < 26u; ++c) {
+        assert(std::abs(zero_res[q].choice_logits[c] - ref.choice_logits[c]) <= 1e-3f);
+      }
+    }
+  }
+
+  // 2. Server-level multi-question /v1/decide parity (12Q & 32Q), intra-request prefix caching
+  //    on BOTH loopback and non-loopback hosts, and cross-request partial-prefix LCP reuse.
+  auto make_multi_q_body = [](const std::string& state, size_t n_rows, bool sandwich) {
+    std::string body = "{\"state\":" + json_quote(state) + ",\"sandwich_ask\":" +
+                       std::string(sandwich ? "true" : "false") + ",\"questions\":{";
+    bool first = true;
+    for (size_t i = 0; i < n_rows; ++i) {
+      if (!first) body.push_back(',');
+      first = false;
+      body += "\"row_" + std::to_string(i) +
+              "\":{\"type\":\"score\",\"instructions\":\"How well does Row " +
+              std::to_string(i) +
+              " answer?\",\"criteria\":[\"none\",\"part\",\"mostly\",\"full\"]},";
+      body += "\"stale_" + std::to_string(i) +
+              "\":{\"type\":\"noul\",\"instructions\":\"Is Row " + std::to_string(i) +
+              " stale?\",\"criteria\":{\"true\":\"old\",\"false\":\"current\"}}";
+    }
+    body += "}}";
+    return body;
+  };
+
+  auto parse_json_or_die = [](const std::string& s) {
+    JsonValue j;
+    std::string err;
+    assert(parse_json(s, j, err));
+    return j;
+  };
+
+  const std::string shared_state =
+      "Shared multi-row operational state: alpha beta gamma delta epsilon zeta eta theta "
+      "Row 0: deploy guide; Row 1: health note; Row 2: cache note; Row 3: worker note.";
+
+  // Loopback server: verify 12-question (6-row) and 32-question (16-row) batch parity vs
+  // sequential single-question calls, plus cross-request partial-prefix LCP reuse.
+  {
+    NanoMmServerConfig cfg;
+    cfg.model_path = tmp_dir.string();
+    cfg.bind_host = "127.0.0.1";
+    cfg.device = RequestedDevice::Cpu;
+    cfg.max_slots = 2;
+    cfg.max_ctx = 512;
+    cfg.sandwich_ask = SandwichAskMode::Auto;
+    NanoMmServer server(cfg);
+    std::string err;
+    assert(server.init(err));
+
+    // Reference single-question answers for row_0, stale_0, row_5, stale_5.
+    std::map<std::string, std::vector<double>> ref_probs;
+    for (size_t i : {size_t{0}, size_t{5}}) {
+      {
+        HttpRequest req;
+        req.method = "POST";
+        req.target = "/v1/decide";
+        req.body = "{\"state\":" + json_quote(shared_state) +
+                   ",\"sandwich_ask\":false,\"questions\":{\"row_" + std::to_string(i) +
+                   "\":{\"type\":\"score\",\"instructions\":\"How well does Row " +
+                   std::to_string(i) +
+                   " answer?\",\"criteria\":[\"none\",\"part\",\"mostly\",\"full\"]}}}";
+        const auto res = server.handle_decide_request(std::move(req));
+        assert(res.http_status == 200);
+        const auto j = parse_json_or_die(res.body);
+        const auto* parr = j.get("answers")->get("row_" + std::to_string(i))->get("p")->as_array();
+        assert(parr && parr->size() == 4u);
+        std::vector<double> pv;
+        for (const auto& v : *parr) pv.push_back(*v.as_number());
+        ref_probs["row_" + std::to_string(i)] = pv;
+        // Second single-question call (i==5) should hit cross-request partial-prefix LCP!
+        if (i == 5u) {
+          const uint32_t cached =
+              static_cast<uint32_t>(*j.get("usage")->get("cached_tokens")->as_number());
+          assert(cached > 0u);
+        }
+      }
+      {
+        HttpRequest req;
+        req.method = "POST";
+        req.target = "/v1/decide";
+        req.body = "{\"state\":" + json_quote(shared_state) +
+                   ",\"sandwich_ask\":false,\"questions\":{\"stale_" + std::to_string(i) +
+                   "\":{\"type\":\"noul\",\"instructions\":\"Is Row " + std::to_string(i) +
+                   " stale?\",\"criteria\":{\"true\":\"old\",\"false\":\"current\"}}}}";
+        const auto res = server.handle_decide_request(std::move(req));
+        assert(res.http_status == 200);
+        const auto j = parse_json_or_die(res.body);
+        const auto* parr =
+            j.get("answers")->get("stale_" + std::to_string(i))->get("p")->as_array();
+        assert(parr && parr->size() == 2u);
+        ref_probs["stale_" + std::to_string(i)] = {*(*parr)[0].as_number(),
+                                                   *(*parr)[1].as_number()};
+      }
+    }
+
+    // Batched 12-question (6 rows) and 32-question (16 rows) calls.
+    for (size_t n_rows : {size_t{6}, size_t{16}}) {
+      HttpRequest req;
+      req.method = "POST";
+      req.target = "/v1/decide";
+      req.body = make_multi_q_body(shared_state, n_rows, false);
+      const auto res = server.handle_decide_request(std::move(req));
+      assert(res.http_status == 200);
+      const auto j = parse_json_or_die(res.body);
+      const uint32_t cached =
+          static_cast<uint32_t>(*j.get("usage")->get("cached_tokens")->as_number());
+      assert(cached > 0u);
+      for (const auto& [qid, rpv] : ref_probs) {
+        const auto* parr = j.get("answers")->get(qid)->get("p")->as_array();
+        assert(parr && parr->size() == rpv.size());
+        for (size_t k = 0; k < rpv.size(); ++k) {
+          assert(std::abs(*(*parr)[k].as_number() - rpv[k]) <= 1e-3);
+        }
+      }
+    }
+  }
+
+  // Non-loopback host without auth: intra-request multi-question caching works (cached_tokens > 0),
+  // while cross-request isolation remains strict (single-question repeat still has cached_tokens=0).
+  {
+    NanoMmServerConfig cfg;
+    cfg.model_path = tmp_dir.string();
+    cfg.bind_host = "10.0.0.2";
+    cfg.device = RequestedDevice::Cpu;
+    cfg.max_slots = 2;
+    cfg.max_ctx = 512;
+    NanoMmServer server(cfg);
+    std::string err;
+    assert(server.init(err));
+
+    HttpRequest req_multi;
+    req_multi.method = "POST";
+    req_multi.target = "/v1/decide";
+    req_multi.body = make_multi_q_body(shared_state, 6u, false);
+    const auto res_m = server.handle_decide_request(std::move(req_multi));
+    assert(res_m.http_status == 200);
+    const auto jm = parse_json_or_die(res_m.body);
+    const uint32_t cached_m =
+        static_cast<uint32_t>(*jm.get("usage")->get("cached_tokens")->as_number());
+    assert(cached_m > 0u);
+
+    // Next separate single-question request must NOT reuse unauthenticated cross-request state.
+    HttpRequest req_single;
+    req_single.method = "POST";
+    req_single.target = "/v1/decide";
+    req_single.body = "{\"state\":" + json_quote(shared_state) +
+                      ",\"sandwich_ask\":false,\"questions\":{\"row_0\":{\"type\":\"score\","
+                      "\"instructions\":\"How well does Row 0 answer?\","
+                      "\"criteria\":[\"none\",\"part\",\"mostly\",\"full\"]}}}";
+    const auto res_s = server.handle_decide_request(std::move(req_single));
+    assert(res_s.http_status == 200);
+    const auto js = parse_json_or_die(res_s.body);
+    const uint32_t cached_s =
+        static_cast<uint32_t>(*js.get("usage")->get("cached_tokens")->as_number());
+    assert(cached_s == 0u);
+  }
+
+  // Partial-prefix overwrite invalidation regression (single-slot A -> B -> A):
+  // B reuses a partial prefix of A and overwrites A's suffix on slot 0; the subsequent
+  // repeat of A must NOT match A's stale overwritten suffix and must match fresh A exactly.
+  {
+    NanoMmServerConfig cfg;
+    cfg.model_path = tmp_dir.string();
+    cfg.bind_host = "127.0.0.1";
+    cfg.device = RequestedDevice::Cpu;
+    cfg.max_slots = 1;
+    cfg.max_ctx = 512;
+    NanoMmServer server(cfg);
+    std::string err;
+    assert(server.init(err));
+
+    const std::string pfx =
+        "shared prefix context alpha beta gamma delta epsilon zeta eta theta iota kappa ";
+    const std::string state_a =
+        pfx + "suffix AAAAA alpha one two three four five six seven eight nine ten";
+    const std::string state_b =
+        pfx + "suffix BBBBB zebra yellow violet indigo blue green orange red";
+    auto make_one = [](const std::string& st) {
+      HttpRequest r;
+      r.method = "POST";
+      r.target = "/v1/decide";
+      r.body = "{\"state\":" + json_quote(st) +
+               ",\"sandwich_ask\":false,\"questions\":{\"q\":{\"type\":\"score\","
+               "\"instructions\":\"How well does this match?\","
+               "\"criteria\":[\"none\",\"part\",\"mostly\",\"full\"]}}}";
+      return r;
+    };
+    const auto ra1 = server.handle_decide_request(make_one(state_a));
+    assert(ra1.http_status == 200);
+    const auto ja1 = parse_json_or_die(ra1.body);
+    const auto* pa1 = ja1.get("answers")->get("q")->get("p")->as_array();
+    assert(pa1 && pa1->size() == 4u);
+
+    const auto rb = server.handle_decide_request(make_one(state_b));
+    assert(rb.http_status == 200);
+    const auto jb = parse_json_or_die(rb.body);
+    assert(static_cast<uint32_t>(*jb.get("usage")->get("cached_tokens")->as_number()) > 0u);
+
+    const auto ra2 = server.handle_decide_request(make_one(state_a));
+    assert(ra2.http_status == 200);
+    const auto ja2 = parse_json_or_die(ra2.body);
+    const auto* pa2 = ja2.get("answers")->get("q")->get("p")->as_array();
+    assert(pa2 && pa2->size() == 4u);
+    for (size_t k = 0; k < 4u; ++k) {
+      assert(std::abs(*(*pa2)[k].as_number() - *(*pa1)[k].as_number()) <= 1e-4);
+    }
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+  std::printf("[PASS] test_shared_prefix_batch_parity_and_caching\n");
+}
 }  // namespace
 
-int main() {
-  test_http_edge_32mib_and_routes();
-  test_server_organs_mm_cache_cancel_and_http();
-  test_five_organs_and_seven_substrates_full_parity();
-  test_http_video_and_pdf_ingest_and_fail_closed();
-  test_fleet_readiness_capacity_scope_and_high_water();
-  test_wave1a_cyclic_perms_and_sandwich_ask();
-  test_wave2a_audio_event_sidecar();
-  test_wave2a_audio_event_sidecar();
-  test_systemone_and_decisions();
+int main(int argc, char** argv) {
+  const std::string_view filter =
+      (argc >= 3 && std::string_view(argv[1]) == "--filter") ? std::string_view(argv[2])
+                                                             : std::string_view{};
+  auto run = [&](std::string_view name, void (*fn)()) {
+    if (filter.empty() || name.find(filter) != std::string_view::npos) {
+      fn();
+    }
+  };
+  run("http_edge_32mib_and_routes", test_http_edge_32mib_and_routes);
+  run("server_organs_mm_cache_cancel_and_http", test_server_organs_mm_cache_cancel_and_http);
+  run("five_organs_and_seven_substrates_full_parity",
+      test_five_organs_and_seven_substrates_full_parity);
+  run("http_video_and_pdf_ingest_and_fail_closed",
+      test_http_video_and_pdf_ingest_and_fail_closed);
+  run("fleet_readiness_capacity_scope_and_high_water",
+      test_fleet_readiness_capacity_scope_and_high_water);
+  run("wave1a_cyclic_perms_and_sandwich_ask", test_wave1a_cyclic_perms_and_sandwich_ask);
+  run("wave2a_audio_event_sidecar", test_wave2a_audio_event_sidecar);
+  run("systemone_and_decisions", test_systemone_and_decisions);
+  run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

@@ -505,6 +505,7 @@ struct NanoMmServerConfig {
   int32_t max_ctx{4096};
   bool elastic_global_kv{true};
   int32_t prefill_chunk{64};
+  bool prefill_chunk_explicit{false};
   int32_t lm_head_tile_rows{8192};
   int32_t default_loop_passes{1};
   bool loop_passes_explicit{false};
@@ -684,7 +685,9 @@ class NanoMmServer {
     eng_opts.max_slots = std::max(1, cfg_.max_slots);
     eng_opts.max_full_ctx = std::max(64, cfg_.max_ctx);
     eng_opts.elastic_global_kv = cfg_.elastic_global_kv;
-    eng_opts.prefill_chunk_size = std::clamp(cfg_.prefill_chunk, 1, 64);
+    const bool vk_backend = (engine_backend == kps::keel::gemma4::Gemma4BackendKind::Vulkan);
+    const int32_t default_chunk = (vk_backend && !cfg_.prefill_chunk_explicit) ? 512 : cfg_.prefill_chunk;
+    eng_opts.prefill_chunk_size = std::clamp(default_chunk, 1, vk_backend ? 512 : 64);
     eng_opts.lm_head_tile_rows = std::max(256, cfg_.lm_head_tile_rows);
     eng_opts.default_loop_passes = cfg_.default_loop_passes;
 
@@ -2683,15 +2686,27 @@ class NanoMmServer {
         }
       }
 
+      auto can_reuse_checkpoint = [&](const SlotBookkeeping& cand, uint32_t matched) -> bool {
+        if (cand.in_use || cand.scope_id != scope.scope_id || !cand.has_checkpoint ||
+            cand.checkpoint.scope_id != scope.scope_id || matched == 0u ||
+            matched > static_cast<uint32_t>(seq.token_ids.size())) {
+          return false;
+        }
+        if (cand.checkpoint.seq_len == static_cast<int32_t>(matched)) return true;
+        // Partial-prefix O(1) truncation reuse: require >= 16 matched tokens and never
+        // partially reuse across differing media spans.
+        if (matched < 16u || !seq.media_spans.empty()) return false;
+        return cand.checkpoint.seq_len > static_cast<int32_t>(matched) &&
+               engine_.can_truncate_slot_seq_len(cand.checkpoint.seq_len,
+                                                 static_cast<int32_t>(matched));
+      };
+
       int32_t chosen = -1;
-      // Priority 1: Free slot with an exact restorable checkpoint LCP hit (shared scopes only).
+      // Priority 1: Free slot with an exact or O(1)-truncatable checkpoint LCP hit (shared scopes only).
       if (allow_shared_cache && lcp_res.hit && lcp_res.matched_len > 0u &&
           lcp_res.slot_id < slot_states_.size()) {
         const auto& cand = slot_states_[lcp_res.slot_id];
-        if (!cand.in_use && cand.scope_id == scope.scope_id && cand.has_checkpoint &&
-            cand.checkpoint.scope_id == scope.scope_id &&
-            cand.checkpoint.seq_len == static_cast<int32_t>(lcp_res.matched_len) &&
-            lcp_res.matched_len <= static_cast<uint32_t>(seq.token_ids.size())) {
+        if (can_reuse_checkpoint(cand, lcp_res.matched_len)) {
           chosen = static_cast<int32_t>(lcp_res.slot_id);
         }
       }
@@ -2724,21 +2739,29 @@ class NanoMmServer {
       }
 
       auto& sb = slot_states_[static_cast<size_t>(chosen)];
+      const bool can_reuse =
+          allow_shared_cache && lcp_res.hit && static_cast<int32_t>(lcp_res.slot_id) == chosen &&
+          can_reuse_checkpoint(sb, lcp_res.matched_len);
       sb.in_use = true;
       sb.last_used_seq = ++slot_lru_clock_;
       slot = chosen;
-      if (allow_shared_cache && lcp_res.hit && static_cast<int32_t>(lcp_res.slot_id) == slot &&
-          sb.scope_id == scope.scope_id && lcp_res.matched_len > 0u &&
-          sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
-          sb.checkpoint.seq_len == static_cast<int32_t>(lcp_res.matched_len) &&
-          lcp_res.matched_len <= static_cast<uint32_t>(seq.token_ids.size())) {
+      if (can_reuse) {
         reuse_len = lcp_res.matched_len;
         snap_cp = sb.checkpoint;
         if (reuse_len == static_cast<uint32_t>(seq.token_ids.size())) {
-          if (sb.has_last_fwd && (!compute_logits || !sb.last_fwd.logits.empty()) &&
-              (!compute_choice || sb.last_fwd_has_choice)) {
+          if (!compute_logits && !compute_choice) {
+            exact_full_hit = true;
+            out_fwd = {};
+          } else if (sb.checkpoint.seq_len == static_cast<int32_t>(reuse_len) && sb.has_last_fwd &&
+                     (!compute_logits || !sb.last_fwd.logits.empty()) &&
+                     (!compute_choice || sb.last_fwd_has_choice)) {
             exact_full_hit = true;
             out_fwd = sb.last_fwd;
+          } else if (reuse_len > 1u &&
+                     engine_.can_truncate_slot_seq_len(sb.checkpoint.seq_len,
+                                                       static_cast<int32_t>(reuse_len - 1u))) {
+            // Evaluate only the final token to obtain logits/choice without recomputing the prefix.
+            reuse_len = reuse_len - 1u;
           } else {
             reuse_len = 0u;
           }
@@ -2749,12 +2772,20 @@ class NanoMmServer {
     out_slot = slot;
     out_lease.emplace(this, slot);
 
-    // Exact full-prompt cache hit: restore sealed checkpoint & cached final forward state.
+    // Exact full-prompt (or prefix-only) cache hit: restore/truncate without recomputing KV.
     if (exact_full_hit) {
       bool rollback_ok = true;
-      if (engine_.slot_seq_len(slot) != snap_cp.seq_len) {
-        std::string rerr;
-        rollback_ok = engine_.rollback_slot(snap_cp, rerr);
+      const int32_t target_len = static_cast<int32_t>(reuse_len);
+      const int32_t cur_slot_len = engine_.slot_seq_len(slot);
+      if (cur_slot_len != target_len) {
+        if (engine_.can_truncate_slot_seq_len(cur_slot_len, target_len)) {
+          rollback_ok = engine_.truncate_slot_seq_len(slot, target_len);
+        } else {
+          std::string rerr;
+          rollback_ok = engine_.rollback_slot(snap_cp, rerr) &&
+                        (snap_cp.seq_len == target_len ||
+                         engine_.truncate_slot_seq_len(slot, target_len));
+        }
       }
       if (rollback_ok) {
         const int32_t cur_len = engine_.slot_seq_len(slot);
@@ -2781,19 +2812,33 @@ class NanoMmServer {
       sb.seq_len = 0;
     } else {
       out_cached_tokens = reuse_len;
-      if (engine_.slot_seq_len(slot) != snap_cp.seq_len) {
+      const int32_t target_len = static_cast<int32_t>(reuse_len);
+      const int32_t cur_slot_len = engine_.slot_seq_len(slot);
+      bool restored = (cur_slot_len == target_len);
+      if (!restored && engine_.can_truncate_slot_seq_len(cur_slot_len, target_len)) {
+        restored = engine_.truncate_slot_seq_len(slot, target_len);
+      }
+      if (!restored) {
         std::string rerr;
-        if (!engine_.rollback_slot(snap_cp, rerr)) {
-          engine_.reset_slot(slot);
-          prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
-          reuse_len = 0u;
-          out_cached_tokens = 0u;
-          std::lock_guard<std::mutex> lk(slot_mu_);
-          auto& sb = slot_states_[static_cast<size_t>(slot)];
-          sb.has_last_fwd = false;
-          sb.last_fwd_has_choice = false;
-          sb.seq_len = 0;
-        }
+        restored = engine_.rollback_slot(snap_cp, rerr) &&
+                   (snap_cp.seq_len == target_len ||
+                    engine_.truncate_slot_seq_len(slot, target_len));
+      }
+      if (!restored) {
+        engine_.reset_slot(slot);
+        prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
+        reuse_len = 0u;
+        out_cached_tokens = 0u;
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        auto& sb = slot_states_[static_cast<size_t>(slot)];
+        sb.has_last_fwd = false;
+        sb.last_fwd_has_choice = false;
+        sb.seq_len = 0;
+      } else {
+        // We are about to overwrite slot KV at positions >= reuse_len; invalidate
+        // any older prefix-cache entries pointing at this slot so stale suffixes
+        // can never be matched against overwritten KV.
+        prefix_cache_.invalidate_slot(static_cast<uint32_t>(slot));
       }
     }
 
@@ -3366,22 +3411,9 @@ class NanoMmServer {
     }
 
     const bool use_choice_lm = engine_.has_choice_lm();
-    out_perms.reserve(shifts.size());
+    std::vector<std::vector<kps::keel::gemma4::Gemma4MediaSpan>> all_suffix_spans(shifts.size());
+    std::vector<kps::keel::gemma4::Gemma4TailItem> tail_items(shifts.size());
     for (size_t p = 0; p < shifts.size(); ++p) {
-      if (p > 0u) {
-        std::string rerr;
-        if (!engine_.rollback_slot(prefix_cp, rerr)) {
-          if (!allow_shared_cache) {
-            clear_ephemeral_slot(slot);
-          } else {
-            (void)rollback_slot_safe(slot, scope.scope_id);
-          }
-          out_status = 500;
-          out_err = "failed to restore shared prefix checkpoint between permutations: " + rerr;
-          return false;
-        }
-      }
-      std::vector<kps::keel::gemma4::Gemma4MediaSpan> suffix_spans;
       for (size_t mi = 0; mi < qseqs[p].media_spans.size(); ++mi) {
         const auto& sp = qseqs[p].media_spans[mi];
         if (sp.soft_start >= shared_len) {
@@ -3389,38 +3421,37 @@ class NanoMmServer {
           ms.start_pos = sp.soft_start - shared_len;
           ms.length = sp.soft_len;
           ms.embeddings = qitems[mi].embeddings.data();
-          suffix_spans.push_back(ms);
+          all_suffix_spans[p].push_back(ms);
         }
       }
-      kps::keel::gemma4::Gemma4ForwardResult fwd;
-      const size_t suffix_len = qseqs[p].token_ids.size() - shared_len;
-      if (!engine_.prefill_and_eval(
-              slot,
-              qseqs[p].token_ids.data() + shared_len,
-              suffix_len,
-              suffix_spans.data(),
-              suffix_spans.size(),
-              loop_passes,
-              !use_choice_lm,
-              use_choice_lm,
-              fwd,
-              out_err,
-              nullptr,
-              transport_cancelled)) {
-        const bool cancelled =
-            (transport_cancelled && transport_cancelled()) ||
-            (out_err.find("cancelled") != std::string::npos);
-        if (!allow_shared_cache) {
-          clear_ephemeral_slot(slot);
-        } else {
-          (void)rollback_slot_safe(slot, scope.scope_id);
-        }
-        out_status = cancelled ? 499 : 500;
-        return false;
+      tail_items[p].token_ids = qseqs[p].token_ids.data() + shared_len;
+      tail_items[p].n_tokens = qseqs[p].token_ids.size() - shared_len;
+      tail_items[p].media_spans =
+          all_suffix_spans[p].empty() ? nullptr : all_suffix_spans[p].data();
+      tail_items[p].n_media_spans = all_suffix_spans[p].size();
+    }
+
+    std::vector<kps::keel::gemma4::Gemma4ForwardResult> fwds;
+    if (!engine_.eval_shared_prefix_tails_batch(
+            slot, tail_items.data(), tail_items.size(), loop_passes, !use_choice_lm,
+            use_choice_lm, fwds, out_err, nullptr, transport_cancelled)) {
+      const bool cancelled =
+          (transport_cancelled && transport_cancelled()) ||
+          (out_err.find("cancelled") != std::string::npos);
+      if (!allow_shared_cache) {
+        clear_ephemeral_slot(slot);
+      } else {
+        (void)rollback_slot_safe(slot, scope.scope_id);
       }
+      out_status = cancelled ? 499 : 500;
+      return false;
+    }
+
+    out_perms.reserve(shifts.size());
+    for (size_t p = 0; p < shifts.size(); ++p) {
       ChoiceLmRawOut one;
       one.cached_tokens = (p == 0u) ? out_prefix_cached_tokens : static_cast<uint32_t>(shared_len);
-      if (!extract_choice_lm_out(options.size(), use_choice_lm, fwd, one, out_status, out_err)) {
+      if (!extract_choice_lm_out(options.size(), use_choice_lm, fwds[p], one, out_status, out_err)) {
         if (!allow_shared_cache) {
           clear_ephemeral_slot(slot);
         } else {
@@ -3435,7 +3466,7 @@ class NanoMmServer {
     // otherwise the shared prompt prefix) so the next request hits it immediately.
     if (!allow_shared_cache) {
       clear_ephemeral_slot(slot);
-    } else {
+    } else if (hoisted_len > 0u) {
       std::string rerr;
       if (!engine_.rollback_slot(restore_cp, rerr)) {
         clear_ephemeral_slot(slot);
@@ -3445,6 +3476,326 @@ class NanoMmServer {
       }
     }
     lease.reset();
+    out_status = 200;
+    return true;
+  }
+
+  struct ChoiceLmBatchItem {
+    std::string state;
+    std::string ask;
+    std::vector<std::pair<std::string, std::string>> options;
+    bool sandwich_ask{false};
+  };
+
+  // Evaluates N choice_lm items in a single /v1/decide or /v1/advise request by partitioning
+  // by state, prefilling each group's exact common token prefix ONCE into a leased slot, and
+  // evaluating all tails in one batched pass against the read-only prefix KV.
+  [[nodiscard]] bool eval_choice_lm_batch(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      const std::vector<ChoiceLmBatchItem>& items,
+      const ParsedMediaRequest& media,
+      int32_t loop_passes,
+      const std::function<bool()>& transport_cancelled,
+      std::vector<ChoiceLmRawOut>& out_results,
+      int& out_status,
+      std::string& out_err) {
+    out_results.clear();
+    if (items.empty()) {
+      out_status = 200;
+      return true;
+    }
+    for (const auto& it : items) {
+      if (it.options.empty()) {
+        out_status = 400;
+        out_err = "choice_lm requires at least 1 option";
+        return false;
+      }
+      if (it.options.size() > 26u) {
+        out_status = 400;
+        out_err = "choice criteria count (" + std::to_string(it.options.size()) +
+                  ") exceeds choice_lm limit of 26 options";
+        return false;
+      }
+    }
+    if (items.size() == 1u) {
+      out_results.resize(1u);
+      return eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, items[0].state, items[0].ask,
+                                items[0].options, media, loop_passes, transport_cancelled,
+                                out_results[0], out_status, out_err, items[0].sandwich_ask);
+    }
+
+    auto tok_len = [this](std::string_view txt) -> std::optional<size_t> {
+      std::vector<uint32_t> ids;
+      std::string terr;
+      try {
+        if (!archive_.tokenize(txt, ids, /*add_bos=*/true, /*parse_special=*/true, terr)) {
+          return std::nullopt;
+        }
+      } catch (const std::exception&) {
+        return std::nullopt;
+      }
+      return ids.size();
+    };
+
+    std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
+    if (!encode_media_items(media, qitems, out_status, out_err)) {
+      return false;
+    }
+
+    std::vector<std::string> prompts(items.size());
+    std::vector<kps::keel::gemma4::MultimodalSequence> qseqs(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      std::vector<std::pair<std::string, std::string>> safe_options;
+      const auto* opts_ptr = &items[i].options;
+      if (!tokenizer_supports_emdash_) {
+        safe_options = items[i].options;
+        for (auto& kv : safe_options) {
+          size_t pos = 0;
+          while ((pos = kv.second.find("\xe2\x80\x94", pos)) != std::string::npos) {
+            kv.second.replace(pos, 3u, "-");
+            pos += 1u;
+          }
+        }
+        opts_ptr = &safe_options;
+      }
+      prompts[i] = build_lm_choice_prompt_text(
+          prompt_style_, items[i].state, items[i].ask, *opts_ptr,
+          static_cast<size_t>(cfg_.max_ctx), !media.payloads.empty(), tok_len,
+          items[i].sandwich_ask);
+      if (!tokenize_sequence_with_items(prompts[i], media, qitems, qseqs[i], out_status, out_err)) {
+        return false;
+      }
+    }
+
+    // Partition items by state so questions with custom facts don't shrink the shared prefix
+    // of sibling questions that share the unmodified state.
+    std::vector<std::vector<size_t>> groups;
+    std::unordered_map<std::string, size_t> state_to_group;
+    for (size_t i = 0; i < items.size(); ++i) {
+      auto it = state_to_group.find(items[i].state);
+      if (it == state_to_group.end()) {
+        state_to_group.emplace(items[i].state, groups.size());
+        groups.push_back({i});
+      } else {
+        groups[it->second].push_back(i);
+      }
+    }
+
+    out_results.resize(items.size());
+    const bool use_choice_lm = engine_.has_choice_lm();
+
+    for (const auto& grp : groups) {
+      if (grp.size() == 1u) {
+        const size_t idx = grp[0];
+        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, items[idx].state,
+                                items[idx].ask, items[idx].options, media, loop_passes,
+                                transport_cancelled, out_results[idx], out_status, out_err,
+                                items[idx].sandwich_ask)) {
+          return false;
+        }
+        continue;
+      }
+
+      size_t min_seq_len = std::numeric_limits<size_t>::max();
+      for (size_t idx : grp) min_seq_len = std::min(min_seq_len, qseqs[idx].token_ids.size());
+      size_t shared_len = (min_seq_len > 1u) ? (min_seq_len - 1u) : 0u;
+      const auto& ref_seq = qseqs[grp[0]];
+      for (size_t g = 1u; g < grp.size() && shared_len > 0u; ++g) {
+        const auto& s = qseqs[grp[g]];
+        size_t lcp = 0u;
+        while (lcp < shared_len && s.token_ids[lcp] == ref_seq.token_ids[lcp]) ++lcp;
+        shared_len = lcp;
+      }
+      for (const auto& sp : ref_seq.media_spans) {
+        if (sp.span_start >= shared_len) break;
+        if (sp.span_start + sp.span_len > shared_len) {
+          shared_len = sp.span_start;
+          break;
+        }
+        bool all_match = true;
+        for (size_t g = 1u; g < grp.size(); ++g) {
+          bool matched = false;
+          for (const auto& qs : qseqs[grp[g]].media_spans) {
+            if (qs.span_start == sp.span_start && qs.span_len == sp.span_len &&
+                qs.kind == sp.kind && qs.content_sha256 == sp.content_sha256 &&
+                qs.preproc_params_sha256 == sp.preproc_params_sha256) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            all_match = false;
+            break;
+          }
+        }
+        if (!all_match) {
+          shared_len = sp.span_start;
+          break;
+        }
+      }
+
+      int32_t slot = -1;
+      std::optional<SlotLease> lease;
+      uint32_t prefix_cached_tokens = 0u;
+      size_t hoisted_len = 0u;
+      kps::keel::gemma4::Gemma4SlotCheckpoint restore_cp{};
+
+      if (shared_len > 0u) {
+        const size_t raw_hoisted_len =
+            (allow_shared_cache && media.payloads.empty())
+                ? find_hoisted_prefix_tokens(prompts[grp[0]], ref_seq)
+                : 0u;
+        hoisted_len = (raw_hoisted_len > 0u && raw_hoisted_len < shared_len) ? raw_hoisted_len : 0u;
+        kps::keel::gemma4::Gemma4ForwardResult prefix_fwd;
+        if (hoisted_len > 0u) {
+          const auto examples_seq = slice_prefix_sequence(ref_seq, hoisted_len);
+          if (!run_cached_prefill_auto_slot(scope, scope_ns, /*allow_shared_cache=*/true,
+                                            examples_seq, qitems, loop_passes,
+                                            /*compute_logits=*/false, /*compute_choice=*/false,
+                                            transport_cancelled, slot, lease, prefix_fwd,
+                                            prefix_cached_tokens, out_status, out_err)) {
+            return false;
+          }
+          bool have_ex_cp = false;
+          {
+            std::lock_guard<std::mutex> lk(slot_mu_);
+            const auto& sb = slot_states_[static_cast<size_t>(slot)];
+            if (sb.has_checkpoint && sb.checkpoint.scope_id == scope.scope_id &&
+                sb.checkpoint.seq_len == static_cast<int32_t>(hoisted_len)) {
+              restore_cp = sb.checkpoint;
+              have_ex_cp = true;
+            }
+          }
+          if (!have_ex_cp) {
+            restore_cp = engine_.save_seal_checkpoint(slot, scope.scope_id);
+            std::lock_guard<std::mutex> lk(slot_mu_);
+            auto& sb = slot_states_[static_cast<size_t>(slot)];
+            sb.checkpoint = restore_cp;
+            sb.has_checkpoint = true;
+          }
+          const size_t state_tail_len = shared_len - hoisted_len;
+          if (!engine_.prefill_and_eval(
+                  slot, ref_seq.token_ids.data() + hoisted_len, state_tail_len,
+                  nullptr, 0u, loop_passes, /*compute_logits=*/false, /*compute_choice=*/false,
+                  prefix_fwd, out_err, nullptr, transport_cancelled)) {
+            const bool cancelled =
+                (transport_cancelled && transport_cancelled()) ||
+                (out_err.find("cancelled") != std::string::npos);
+            (void)rollback_slot_safe(slot, scope.scope_id);
+            out_status = cancelled ? 499 : 500;
+            return false;
+          }
+        } else {
+          const auto prefix_seq = slice_prefix_sequence(ref_seq, shared_len);
+          if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, prefix_seq, qitems,
+                                            loop_passes, /*compute_logits=*/false,
+                                            /*compute_choice=*/false, transport_cancelled, slot,
+                                            lease, prefix_fwd, prefix_cached_tokens, out_status,
+                                            out_err)) {
+            return false;
+          }
+        }
+      } else {
+        // Acquire a free slot reset to seq_len=0 for zero-prefix batched evaluation.
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        if (reclaiming_) {
+          out_status = 503;
+          out_err = "all slots busy";
+          return false;
+        }
+        int32_t chosen = -1;
+        uint64_t best_lru = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < slot_states_.size(); ++i) {
+          const auto& cand = slot_states_[i];
+          if (!cand.in_use && cand.last_used_seq < best_lru) {
+            best_lru = cand.last_used_seq;
+            chosen = cand.slot_id;
+          }
+        }
+        if (chosen < 0) {
+          out_status = 503;
+          out_err = "all slots busy";
+          return false;
+        }
+        auto& sb = slot_states_[static_cast<size_t>(chosen)];
+        sb.in_use = true;
+        sb.last_used_seq = ++slot_lru_clock_;
+        slot = chosen;
+      }
+      if (!lease.has_value()) {
+        lease.emplace(this, slot);
+        clear_ephemeral_slot(slot);
+      }
+
+      std::vector<std::vector<kps::keel::gemma4::Gemma4MediaSpan>> all_suffix_spans(grp.size());
+      std::vector<kps::keel::gemma4::Gemma4TailItem> tail_items(grp.size());
+      for (size_t g = 0; g < grp.size(); ++g) {
+        const auto& s = qseqs[grp[g]];
+        for (size_t mi = 0; mi < s.media_spans.size(); ++mi) {
+          const auto& sp = s.media_spans[mi];
+          if (sp.soft_start >= shared_len) {
+            kps::keel::gemma4::Gemma4MediaSpan ms;
+            ms.start_pos = sp.soft_start - shared_len;
+            ms.length = sp.soft_len;
+            ms.embeddings = qitems[mi].embeddings.data();
+            all_suffix_spans[g].push_back(ms);
+          }
+        }
+        tail_items[g].token_ids = s.token_ids.data() + shared_len;
+        tail_items[g].n_tokens = s.token_ids.size() - shared_len;
+        tail_items[g].media_spans =
+            all_suffix_spans[g].empty() ? nullptr : all_suffix_spans[g].data();
+        tail_items[g].n_media_spans = all_suffix_spans[g].size();
+      }
+
+      std::vector<kps::keel::gemma4::Gemma4ForwardResult> fwds;
+      if (!engine_.eval_shared_prefix_tails_batch(
+              slot, tail_items.data(), tail_items.size(), loop_passes, !use_choice_lm,
+              use_choice_lm, fwds, out_err, nullptr, transport_cancelled)) {
+        const bool cancelled =
+            (transport_cancelled && transport_cancelled()) ||
+            (out_err.find("cancelled") != std::string::npos);
+        if (!allow_shared_cache || shared_len == 0u) {
+          clear_ephemeral_slot(slot);
+        } else if (hoisted_len > 0u) {
+          std::string rerr;
+          if (!engine_.rollback_slot(restore_cp, rerr)) clear_ephemeral_slot(slot);
+        }
+        out_status = cancelled ? 499 : 500;
+        return false;
+      }
+
+      for (size_t g = 0; g < grp.size(); ++g) {
+        const size_t idx = grp[g];
+        ChoiceLmRawOut one;
+        one.cached_tokens =
+            (g == 0u) ? prefix_cached_tokens : static_cast<uint32_t>(shared_len);
+        if (!extract_choice_lm_out(items[idx].options.size(), use_choice_lm, fwds[g], one,
+                                   out_status, out_err)) {
+          if (!allow_shared_cache || shared_len == 0u) {
+            clear_ephemeral_slot(slot);
+          }
+          return false;
+        }
+        out_results[idx] = std::move(one);
+      }
+
+      if (!allow_shared_cache || shared_len == 0u) {
+        clear_ephemeral_slot(slot);
+      } else if (hoisted_len > 0u) {
+        std::string rerr;
+        if (!engine_.rollback_slot(restore_cp, rerr)) {
+          clear_ephemeral_slot(slot);
+        } else {
+          std::lock_guard<std::mutex> lk(slot_mu_);
+          slot_states_[static_cast<size_t>(slot)].seq_len = engine_.slot_seq_len(slot);
+        }
+      }
+      lease.reset();
+    }
+
     out_status = 200;
     return true;
   }
@@ -3646,20 +3997,62 @@ class NanoMmServer {
       return false;
     };
 
-    for (const auto& qe : questions) {
-      if (!first_ans) answers_json.push_back(',');
-      first_ans = false;
+    enum class PrepKind : uint8_t {
+      EmptyKind = 0,
+      UnsupportedKind = 1,
+      EmptyChoice = 2,
+      ChoiceProfileRoute = 3,
+      ChoiceDirectSingle = 4,
+      ChoiceDirectPerms = 5,
+      Urgency = 6,
+      Score = 7,
+      NoulOrNs = 8,
+    };
 
+    struct PreparedQuestion {
+      size_t q_idx{0};
+      PrepKind kind{PrepKind::EmptyKind};
+      std::string qtype;
+      std::string ask;
+      std::optional<double> q_abstain;
+      std::optional<double> t_call;
+      size_t batch_start{0};
+      size_t batch_count{0};
+
+      // Choice / Route fields
+      std::vector<std::string> keys;
+      bool legacy_route{false};
+      std::optional<std::string> task_kind;
+      std::map<std::string, std::string> mapped;
+      std::set<std::string> uniq_eids;
+      std::map<std::string, RouteProfileSubstrate::SubSpec> subs;
+      size_t eff_perms{1u};
+      std::vector<size_t> shifts;
+
+      // Score / Urgency fields
+      std::vector<std::string> levels;
+      std::string premise;
+      size_t n_rungs{5u};
+      size_t n_score_pairs{0u};
+      std::optional<double> rerank;
+    };
+
+    std::vector<PreparedQuestion> prep_qs;
+    prep_qs.reserve(questions.size());
+    std::vector<ChoiceLmBatchItem> batch_items;
+
+    // Pass 1: Validate all questions fail-closed and collect all choice_lm items.
+    for (size_t qi = 0; qi < questions.size(); ++qi) {
+      const auto& qe = questions[qi];
       const auto& q = qe.spec;
-      const std::string qtype = std::string(
-          q.get_str("type").value_or(q.get_str("kind").value_or("")));
-      const std::string ask = std::string(
-          q.get_str("ask").value_or(q.get_str("instructions").value_or("")));
+      PreparedQuestion pq;
+      pq.q_idx = qi;
+      pq.qtype = std::string(q.get_str("type").value_or(q.get_str("kind").value_or("")));
+      pq.ask = std::string(q.get_str("ask").value_or(q.get_str("instructions").value_or("")));
 
-      if (qtype.empty()) {
-        answers_json += json_quote(qe.id) +
-                        ":{\"type\":\"unrouted\",\"confidence\":0.0,\"sure\":0.0,"
-                        "\"why\":\"the ask declares no kind\"}";
+      if (pq.qtype.empty()) {
+        pq.kind = PrepKind::EmptyKind;
+        prep_qs.push_back(std::move(pq));
         continue;
       }
 
@@ -3669,29 +4062,27 @@ class NanoMmServer {
         return error_result(400, cerr, "invalid_request_error");
       }
 
-      // Per-question abstain threshold override
-      std::optional<double> q_abstain = req_abstain_thr;
+      pq.q_abstain = req_abstain_thr;
       if (const auto* qav = q.get("abstain_threshold"); qav && !qav->is_null()) {
         double thr = 0.0;
         std::string aerr;
         if (!parse_finite_json_f64(*qav, "abstain_threshold", thr, aerr) || thr < 0.0 || thr > 1.0) {
           return error_result(400, "abstain_threshold must be in [0.0, 1.0]", "invalid_request_error");
         }
-        q_abstain = thr;
+        pq.q_abstain = thr;
       }
 
-      if (qtype == "choice") {
-        std::vector<std::string> keys;
+      if (pq.qtype == "choice") {
         std::vector<std::string> glosses;
         if (crit && crit->as_object()) {
           const auto& cobj = *crit->as_object();
           if (!crit->ordered_keys().empty()) {
-            keys = crit->ordered_keys();
+            pq.keys = crit->ordered_keys();
           } else {
-            for (const auto& [k, _] : cobj) keys.push_back(k);
-            std::sort(keys.begin(), keys.end());
+            for (const auto& [k, _] : cobj) pq.keys.push_back(k);
+            std::sort(pq.keys.begin(), pq.keys.end());
           }
-          for (const auto& k : keys) {
+          for (const auto& k : pq.keys) {
             const auto& v = cobj.at(k);
             if (const auto* s = v.as_string()) glosses.push_back(*s);
             else if (v.is_null()) glosses.push_back({});
@@ -3700,238 +4091,89 @@ class NanoMmServer {
         } else if (crit && crit->as_array()) {
           for (const auto& v : *crit->as_array()) {
             const std::string s = json_value_to_str(v);
-            keys.push_back(s);
+            pq.keys.push_back(s);
             glosses.push_back(s);
           }
         }
-        if (keys.empty()) {
-          answers_json += json_quote(qe.id) +
-                          ":{\"type\":\"choice\",\"choice\":\"unknown\",\"p\":{},"
-                          "\"probabilities\":{},\"confidence\":0.0,\"sure\":0.0}";
+        if (pq.keys.empty()) {
+          pq.kind = PrepKind::EmptyChoice;
+          prep_qs.push_back(std::move(pq));
           continue;
         }
 
         std::string terr;
-        const auto t_call = resolve_caller_temp(temps_v, q, "choice", terr);
+        pq.t_call = resolve_caller_temp(temps_v, q, "choice", terr);
         if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
 
-        const bool is_route_ask = (qe.id == "route_model" || trim_ws(ask) == kRouteAsk);
-        bool profile_route = false;
-        bool profile_attr = false;
-        double reported_t = 1.0;
-        const char* t_by = t_call ? "caller" : "seat";
-        std::vector<double> logits;
-        logits.reserve(keys.size());
-
-        // 1. Native Nano v3 672-combo attribute-profile marginalization + conditional substitutes
+        const bool is_route_ask = (qe.id == "route_model" || trim_ws(pq.ask) == kRouteAsk);
+        bool matched_full_route = false;
         if (is_route_ask && req_route_path != "direct" && route_profile_.has_full_profile()) {
-          const auto task_kind = RouteProfileSubstrate::parse_task_kind(state_raw);
-          const auto mapped = route_profile_.resolve_route_options(keys, task_kind);
-          std::set<std::string> uniq_eids;
-          for (const auto& [_, eid] : mapped) uniq_eids.insert(eid);
-
-          if (!mapped.empty() && uniq_eids.size() >= 2u && uniq_eids.size() == mapped.size()) {
-            std::map<std::string, RouteProfileSubstrate::SubSpec> subs;
+          pq.task_kind = RouteProfileSubstrate::parse_task_kind(state_raw);
+          pq.mapped = route_profile_.resolve_route_options(pq.keys, pq.task_kind);
+          for (const auto& [_, eid] : pq.mapped) pq.uniq_eids.insert(eid);
+          if (!pq.mapped.empty() && pq.uniq_eids.size() >= 2u &&
+              pq.uniq_eids.size() == pq.mapped.size()) {
             std::string serr;
-            if (!route_profile_.effective_substitutes(req_route_subs, req_route_variant, subs, serr)) {
+            if (!route_profile_.effective_substitutes(req_route_subs, req_route_variant, pq.subs,
+                                                      serr)) {
               return error_result(400, serr, "invalid_request_error");
             }
-            std::array<std::vector<double>, 5> gp;
             const bool eff_sandwich = should_sandwich_ask(
                 cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
+            pq.kind = PrepKind::ChoiceProfileRoute;
+            pq.batch_start = batch_items.size();
+            pq.batch_count = 5u;
             for (size_t gi = 0; gi < 5u; ++gi) {
               const auto [attr_ask, attr_opts] = route_attr_prompt(gi);
-              ChoiceLmRawOut g_out;
-              int est = 200;
-              std::string eerr;
-              if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, attr_ask,
-                                      attr_opts, parsed_media, loop_passes,
-                                      http_req.transport_cancelled, g_out, est, eerr,
-                                      eff_sandwich)) {
-                if (est == 503) return busy_result();
-                return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
-              }
-              total_cached += g_out.cached_tokens;
-              const size_t lo = kAttrGroups[gi].lo;
-              std::vector<double> scaled_g(g_out.raw_logits.size(), 0.0);
-              for (size_t j = 0; j < g_out.raw_logits.size(); ++j) {
-                const double bias = (route_attr_bias_.size() == 20u)
-                                        ? static_cast<double>(route_attr_bias_[lo + j])
-                                        : 0.0;
-                scaled_g[j] = g_out.raw_logits[j] / g_out.seat_tau + bias;
-              }
-              gp[gi] = softmax_f64(scaled_g);
+              batch_items.push_back(
+                  {state_raw, std::string(attr_ask), attr_opts, eff_sandwich});
             }
-            const auto pm =
-                route_profile_.marginalize_model_probs(gp, &uniq_eids, task_kind, &subs);
-            for (const auto& k : keys) {
-              double z = -30.0;
-              if (auto mit = mapped.find(k); mit != mapped.end()) {
-                double p_val = 0.0;
-                if (auto pit = pm.find(mit->second); pit != pm.end()) p_val = pit->second;
-                z = std::log(std::max(p_val, 1e-9));
-              }
-              logits.push_back(t_call ? (z / *t_call) : z);
-            }
-            if (!subs.empty()) {
-              const auto pr = softmax_f64(logits);
-              const auto np = route_profile_.apply_pick_substitutes(pr, keys, mapped, subs, task_kind);
-              if (np != pr) {
-                logits.resize(np.size());
-                for (size_t i = 0; i < np.size(); ++i) logits[i] = std::log(std::max(np[i], 1e-9));
-              }
-            }
-            profile_route = true;
-            profile_attr = true;
-            reported_t = t_call.value_or(1.0);
+            matched_full_route = true;
           }
         }
 
-        // 2. General choice_lm (also covers --route-path direct and legacy lightweight profiles)
-        size_t eff_perms = 1u;
-        std::vector<double> probs;
-        size_t best_i = 0;
-        double perm_js_div = 0.0;
-        double perm_agree_rate = 1.0;
-        if (!profile_route) {
+        if (!matched_full_route) {
           std::string eff_state;
           std::string ferr;
           if (!apply_structured_facts(state_raw, q.get("facts"), eff_state, ferr)) {
             return error_result(400, ferr, "invalid_request_error");
           }
-          const bool legacy_route =
+          pq.legacy_route =
               is_route_ask && req_route_path != "direct" && route_profile_.loaded() &&
               !route_profile_.has_full_profile();
           std::vector<std::pair<std::string, std::string>> pairs;
-          pairs.reserve(keys.size());
-          for (size_t i = 0; i < keys.size(); ++i) {
+          pairs.reserve(pq.keys.size());
+          for (size_t i = 0; i < pq.keys.size(); ++i) {
             const std::string label =
-                legacy_route ? route_profile_.resolve_option_legacy(keys[i]) : keys[i];
+                pq.legacy_route ? route_profile_.resolve_option_legacy(pq.keys[i]) : pq.keys[i];
             pairs.emplace_back(label, glosses[i]);
           }
-          std::string eff_ask = ask;
+          std::string eff_ask = pq.ask;
           (void)hoist_fewshot_examples_to_prefix(eff_state, eff_ask);
           const bool eff_sandwich = should_sandwich_ask(
               cfg_.sandwich_ask, req_sandwich_ask, eff_state, !parsed_media.payloads.empty());
-          eff_perms = resolve_effective_choice_perms(req_choice_perms, keys.size());
-          if (eff_perms <= 1u) {
-            ChoiceLmRawOut c_out;
-            int est = 200;
-            std::string eerr;
-            if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, eff_state, eff_ask, pairs,
-                                    parsed_media, loop_passes, http_req.transport_cancelled,
-                                    c_out, est, eerr, eff_sandwich)) {
-              if (est == 503) return busy_result();
-              return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
-            }
-            total_cached += c_out.cached_tokens;
-
-            const double t_seat = choice_lm_seat_temp(c_out.seat_tau, "choice");
-            const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
-            reported_t = t_eff;
-            for (size_t i = 0; i < keys.size(); ++i) {
-              double z = c_out.raw_logits[i] / t_eff;
-              if (legacy_route) {
-                if (const auto bonus = route_profile_.score_entry_legacy(
-                        route_profile_.resolve_option_legacy(keys[i]), c_out.last_hidden)) {
-                  z += *bonus / t_eff;
-                }
-              }
-              logits.push_back(z);
-            }
-            probs = softmax_f64(logits);
-            for (size_t i = 1; i < probs.size(); ++i) {
-              if (probs[i] > probs[best_i]) best_i = i;
-            }
+          pq.eff_perms = resolve_effective_choice_perms(req_choice_perms, pq.keys.size());
+          if (pq.eff_perms <= 1u) {
+            pq.kind = PrepKind::ChoiceDirectSingle;
+            pq.batch_start = batch_items.size();
+            pq.batch_count = 1u;
+            batch_items.push_back(
+                {std::move(eff_state), std::move(eff_ask), std::move(pairs), eff_sandwich});
           } else {
-            const auto shifts = build_cyclic_perm_shifts(keys.size(), eff_perms);
-            std::vector<ChoiceLmRawOut> perm_outs;
-            uint32_t pref_cached = 0u;
-            int est = 200;
-            std::string eerr;
-            if (!eval_choice_lm_perms(scope, scope_ns, allow_shared_cache, eff_state, eff_ask, pairs,
-                                      shifts, parsed_media, loop_passes, eff_sandwich,
-                                      http_req.transport_cancelled, perm_outs, pref_cached, est,
-                                      eerr)) {
-              if (est == 503) return busy_result();
-              return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+            pq.kind = PrepKind::ChoiceDirectPerms;
+            pq.shifts = build_cyclic_perm_shifts(pq.keys.size(), pq.eff_perms);
+            pq.batch_start = batch_items.size();
+            pq.batch_count = pq.shifts.size();
+            for (size_t p = 0; p < pq.shifts.size(); ++p) {
+              batch_items.push_back(
+                  {eff_state, eff_ask, rotate_options_cyclic(pairs, pq.shifts[p]), eff_sandwich});
             }
-            total_cached += pref_cached;
-
-            const double t_seat = choice_lm_seat_temp(perm_outs[0].seat_tau, "choice");
-            const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
-            reported_t = t_eff;
-            std::vector<std::vector<double>> unrot_probs;
-            unrot_probs.reserve(shifts.size());
-            for (size_t p = 0; p < shifts.size(); ++p) {
-              std::vector<double> rot_logits(keys.size(), 0.0);
-              for (size_t j = 0; j < keys.size(); ++j) {
-                const size_t orig_idx = (j + shifts[p]) % keys.size();
-                double z = perm_outs[p].raw_logits[j] / t_eff;
-                if (legacy_route) {
-                  if (const auto bonus = route_profile_.score_entry_legacy(
-                          route_profile_.resolve_option_legacy(keys[orig_idx]),
-                          perm_outs[p].last_hidden)) {
-                    z += *bonus / t_eff;
-                  }
-                }
-                rot_logits[j] = z;
-              }
-              unrot_probs.push_back(unrotate_vector_cyclic(softmax_f64(rot_logits), shifts[p]));
-            }
-            const auto agg = aggregate_perm_probs(unrot_probs);
-            probs = agg.mean_probs;
-            best_i = agg.best_idx;
-            perm_js_div = agg.perm_js_div;
-            perm_agree_rate = agg.perm_agree_rate;
-          }
-        } else {
-          probs = softmax_f64(logits);
-          for (size_t i = 1; i < probs.size(); ++i) {
-            if (probs[i] > probs[best_i]) best_i = i;
           }
         }
-        const double best_p = std::max(probs[best_i], 0.0);
-        const double sure = competing_log_odds(probs);
-
-        std::string dist_json = "{";
-        for (size_t i = 0; i < keys.size(); ++i) {
-          if (i > 0) dist_json.push_back(',');
-          dist_json += json_quote(keys[i]) + ":" + json_double(probs[i]);
-        }
-        dist_json.push_back('}');
-
-        answers_json += json_quote(qe.id) + ":{\"type\":\"choice\",\"choice\":" +
-                        json_quote(keys[best_i]) + ",\"p\":" + dist_json +
-                        ",\"probabilities\":" + dist_json +
-                        ",\"confidence\":" + json_double(best_p) +
-                        ",\"sure\":" + json_double(sure);
-        if (eff_perms > 1u) {
-          answers_json += ",\"perm_js_div\":" + json_double(perm_js_div) +
-                          ",\"perm_agree_rate\":" + json_double(perm_agree_rate) +
-                          ",\"choice_perms\":" + std::to_string(eff_perms);
-        }
-        if (profile_route) {
-          answers_json += ",\"profile_route\":true,\"profile_attr\":" +
-                          std::string(profile_attr ? "true" : "false");
-        }
-        if (q_abstain) {
-          answers_json += ",\"abstain\":" + std::string(best_p < *q_abstain ? "true" : "false");
-        }
-        answers_json += ",\"temperature\":" + json_double(round6(reported_t)) +
-                        ",\"temperature_by\":" + json_quote(t_by);
-        if (want_why) {
-          char wbuf[128];
-          std::snprintf(wbuf, sizeof(wbuf),
-                        "confidence %.2f; closed head, %d pass(es)", best_p, loop_passes);
-          answers_json += ",\"why\":" + json_quote(wbuf);
-        }
-        answers_json.push_back('}');
-      } else if (qtype == "score" || qtype == "urgency") {
-        const bool is_urg = is_urgency_question(qtype, ask, q, triggers_);
-        std::vector<std::string> levels;
+      } else if (pq.qtype == "score" || pq.qtype == "urgency") {
+        const bool is_urg = is_urgency_question(pq.qtype, pq.ask, q, triggers_);
         if (crit && crit->as_array() && !crit->as_array()->empty()) {
-          for (const auto& v : *crit->as_array()) levels.push_back(json_value_to_str(v));
+          for (const auto& v : *crit->as_array()) pq.levels.push_back(json_value_to_str(v));
         } else if (crit && crit->as_object() && !crit->as_object()->empty()) {
           const auto& cobj = *crit->as_object();
           std::vector<std::string> ckeys = crit->ordered_keys();
@@ -3939,66 +4181,48 @@ class NanoMmServer {
             for (const auto& [k, _] : cobj) ckeys.push_back(k);
             std::sort(ckeys.begin(), ckeys.end());
           }
-          for (const auto& k : ckeys) levels.push_back(json_value_to_str(cobj.at(k)));
+          for (const auto& k : ckeys) pq.levels.push_back(json_value_to_str(cobj.at(k)));
         } else {
-          for (auto lv : kLevels5) levels.emplace_back(lv);
+          for (auto lv : kLevels5) pq.levels.emplace_back(lv);
         }
 
-        std::vector<double> probs;
-        double reported_t = 1.0;
-        const char* t_by = "seat";
-
         if (is_urg) {
-          std::string premise;
           std::string ferr;
-          if (!apply_structured_facts(state_raw, q.get("facts"), premise, ferr)) {
+          if (!apply_structured_facts(state_raw, q.get("facts"), pq.premise, ferr)) {
             return error_result(400, ferr, "invalid_request_error");
           }
+          std::string terr;
+          pq.t_call = resolve_caller_temp(temps_v, q, "urgency", terr);
+          if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
+
+          const bool crit_non_empty =
+              (crit && crit->as_array() && !crit->as_array()->empty()) ||
+              (crit && crit->as_object() && !crit->as_object()->empty());
+          pq.n_rungs = crit_non_empty ? pq.levels.size() : 5u;
+          if (pq.n_rungs > 64u) {
+            return error_result(400, "urgency criteria count (" + std::to_string(pq.n_rungs) +
+                                         ") exceeds maximum of 64 rungs",
+                                "invalid_request_error");
+          }
+
           const std::string ask_eff =
-              trim_ws(ask).empty() ? std::string("How urgent is this?") : ask;
+              trim_ws(pq.ask).empty() ? std::string("How urgent is this?") : pq.ask;
           std::vector<std::pair<std::string, std::string>> urg_opts;
           urg_opts.reserve(5);
           for (size_t i = 0; i < 5u; ++i) {
             urg_opts.emplace_back(std::string(kUrgencyDefault[i]), std::string(kUrgencyDescs[i]));
           }
           const bool eff_sandwich = should_sandwich_ask(
-              cfg_.sandwich_ask, req_sandwich_ask, premise, !parsed_media.payloads.empty());
-          ChoiceLmRawOut u_out;
-          int est = 200;
-          std::string eerr;
-          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, premise, ask_eff, urg_opts,
-                                  parsed_media, loop_passes, http_req.transport_cancelled,
-                                  u_out, est, eerr, eff_sandwich)) {
-            if (est == 503) return busy_result();
-            return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
-          }
-          total_cached += u_out.cached_tokens;
-
-          std::string terr;
-          const auto t_call = resolve_caller_temp(temps_v, q, "urgency", terr);
-          if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
-          const double t_seat = choice_lm_seat_temp(u_out.seat_tau, "urgency");
-          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
-          reported_t = t_eff;
-          t_by = t_call ? "caller" : "seat";
-
-          const auto bias = urgency_substrate_logit_bias(premise, ask, triggers_);
-          std::vector<double> logits(5u, 0.0);
-          for (size_t i = 0; i < 5u; ++i) {
-            logits[i] = u_out.raw_logits[i] / t_eff + bias[i];
-          }
-          const auto u_probs = softmax_f64(logits);
-          const bool crit_non_empty =
-              (crit && crit->as_array() && !crit->as_array()->empty()) ||
-              (crit && crit->as_object() && !crit->as_object()->empty());
-          const size_t n_rungs = crit_non_empty ? levels.size() : 5u;
-          if (n_rungs > 64u) {
-            return error_result(400, "urgency criteria count (" + std::to_string(n_rungs) +
-                                         ") exceeds maximum of 64 rungs",
-                                "invalid_request_error");
-          }
-          probs = fold_to_ladder(u_probs, n_rungs);
+              cfg_.sandwich_ask, req_sandwich_ask, pq.premise, !parsed_media.payloads.empty());
+          pq.kind = PrepKind::Urgency;
+          pq.batch_start = batch_items.size();
+          pq.batch_count = 1u;
+          batch_items.push_back({pq.premise, ask_eff, std::move(urg_opts), eff_sandwich});
         } else {
+          std::string terr;
+          pq.t_call = resolve_caller_temp(temps_v, q, "score", terr);
+          if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
+
           std::vector<std::pair<std::string, std::string>> pairs;
           if (crit && crit->as_object() && !crit->as_object()->empty()) {
             const auto& cobj = *crit->as_object();
@@ -4013,40 +4237,249 @@ class NanoMmServer {
               pairs.emplace_back(k, std::move(desc));
             }
           } else {
-            for (const auto& r : levels) pairs.emplace_back(r, r);
+            for (const auto& r : pq.levels) pairs.emplace_back(r, r);
           }
           const std::string ask_eff =
-              trim_ws(ask).empty() ? std::string("Choose the best matching rating.") : ask;
+              trim_ws(pq.ask).empty() ? std::string("Choose the best matching rating.") : pq.ask;
           const bool eff_sandwich = should_sandwich_ask(
               cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
-          ChoiceLmRawOut s_out;
-          int est = 200;
-          std::string eerr;
-          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, pairs,
-                                  parsed_media, loop_passes, http_req.transport_cancelled,
-                                  s_out, est, eerr, eff_sandwich)) {
-            if (est == 503) return busy_result();
-            return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+          pq.kind = PrepKind::Score;
+          pq.n_score_pairs = pairs.size();
+          if (const auto rr = q.get_f64("rerank"); rr && std::isfinite(*rr)) {
+            pq.rerank = *rr;
           }
-          total_cached += s_out.cached_tokens;
+          pq.batch_start = batch_items.size();
+          pq.batch_count = 1u;
+          batch_items.push_back({state_raw, ask_eff, std::move(pairs), eff_sandwich});
+        }
+      } else if (pq.qtype == "noul" || pq.qtype == "ns") {
+        std::string terr;
+        pq.t_call = resolve_caller_temp(temps_v, q, pq.qtype, terr);
+        if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
 
-          std::string terr;
-          const auto t_call = resolve_caller_temp(temps_v, q, "score", terr);
-          if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
-          const double t_seat = choice_lm_seat_temp(s_out.seat_tau, "score");
-          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+        const std::string ask_eff =
+            trim_ws(pq.ask).empty() ? std::string("(empty)") : trim_ws(pq.ask);
+        const auto [yes_desc, no_desc] = noul_choice_lm_rubrics(crit);
+        std::vector<std::pair<std::string, std::string>> opts = {
+            {"yes", yes_desc.empty() ? "Yes" : ("Yes — " + yes_desc)},
+            {"no", no_desc.empty() ? "No" : ("No — " + no_desc)},
+        };
+        const bool eff_sandwich = should_sandwich_ask(
+            cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
+        pq.kind = PrepKind::NoulOrNs;
+        pq.batch_start = batch_items.size();
+        pq.batch_count = 1u;
+        batch_items.push_back({state_raw, ask_eff, std::move(opts), eff_sandwich});
+      } else {
+        pq.kind = PrepKind::UnsupportedKind;
+      }
+
+      prep_qs.push_back(std::move(pq));
+    }
+
+    // Pass 2: Evaluate all choice_lm items together using shared-prefix KV reuse & batched tails.
+    std::vector<ChoiceLmRawOut> batch_outs;
+    if (!batch_items.empty()) {
+      int est = 200;
+      std::string eerr;
+      if (!eval_choice_lm_batch(scope, scope_ns, allow_shared_cache, batch_items, parsed_media,
+                                loop_passes, http_req.transport_cancelled, batch_outs, est, eerr)) {
+        if (est == 503) return busy_result();
+        return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
+      }
+    }
+
+    // Pass 3: Render answers in exact question order with identical calibration & substrates.
+    for (const auto& pq : prep_qs) {
+      if (!first_ans) answers_json.push_back(',');
+      first_ans = false;
+      const auto& qe = questions[pq.q_idx];
+
+      if (pq.kind == PrepKind::EmptyKind) {
+        answers_json += json_quote(qe.id) +
+                        ":{\"type\":\"unrouted\",\"confidence\":0.0,\"sure\":0.0,"
+                        "\"why\":\"the ask declares no kind\"}";
+      } else if (pq.kind == PrepKind::EmptyChoice) {
+        answers_json += json_quote(qe.id) +
+                        ":{\"type\":\"choice\",\"choice\":\"unknown\",\"p\":{},"
+                        "\"probabilities\":{},\"confidence\":0.0,\"sure\":0.0}";
+      } else if (pq.kind == PrepKind::ChoiceProfileRoute ||
+                 pq.kind == PrepKind::ChoiceDirectSingle ||
+                 pq.kind == PrepKind::ChoiceDirectPerms) {
+        const bool profile_route = (pq.kind == PrepKind::ChoiceProfileRoute);
+        const bool profile_attr = profile_route;
+        double reported_t = 1.0;
+        const char* t_by = pq.t_call ? "caller" : "seat";
+        std::vector<double> probs;
+        size_t best_i = 0;
+        double perm_js_div = 0.0;
+        double perm_agree_rate = 1.0;
+
+        if (pq.kind == PrepKind::ChoiceProfileRoute) {
+          std::array<std::vector<double>, 5> gp;
+          for (size_t gi = 0; gi < 5u; ++gi) {
+            const auto& g_out = batch_outs[pq.batch_start + gi];
+            total_cached += g_out.cached_tokens;
+            const size_t lo = kAttrGroups[gi].lo;
+            std::vector<double> scaled_g(g_out.raw_logits.size(), 0.0);
+            for (size_t j = 0; j < g_out.raw_logits.size(); ++j) {
+              const double bias = (route_attr_bias_.size() == 20u)
+                                      ? static_cast<double>(route_attr_bias_[lo + j])
+                                      : 0.0;
+              scaled_g[j] = g_out.raw_logits[j] / g_out.seat_tau + bias;
+            }
+            gp[gi] = softmax_f64(scaled_g);
+          }
+          const auto pm = route_profile_.marginalize_model_probs(gp, &pq.uniq_eids, pq.task_kind,
+                                                                 &pq.subs);
+          std::vector<double> logits;
+          logits.reserve(pq.keys.size());
+          for (const auto& k : pq.keys) {
+            double z = -30.0;
+            if (auto mit = pq.mapped.find(k); mit != pq.mapped.end()) {
+              double p_val = 0.0;
+              if (auto pit = pm.find(mit->second); pit != pm.end()) p_val = pit->second;
+              z = std::log(std::max(p_val, 1e-9));
+            }
+            logits.push_back(pq.t_call ? (z / *pq.t_call) : z);
+          }
+          if (!pq.subs.empty()) {
+            const auto pr = softmax_f64(logits);
+            const auto np = route_profile_.apply_pick_substitutes(pr, pq.keys, pq.mapped, pq.subs,
+                                                                  pq.task_kind);
+            if (np != pr) {
+              logits.resize(np.size());
+              for (size_t i = 0; i < np.size(); ++i) logits[i] = std::log(std::max(np[i], 1e-9));
+            }
+          }
+          reported_t = pq.t_call.value_or(1.0);
+          probs = softmax_f64(logits);
+          for (size_t i = 1; i < probs.size(); ++i) {
+            if (probs[i] > probs[best_i]) best_i = i;
+          }
+        } else if (pq.kind == PrepKind::ChoiceDirectSingle) {
+          const auto& c_out = batch_outs[pq.batch_start];
+          total_cached += c_out.cached_tokens;
+          const double t_seat = choice_lm_seat_temp(c_out.seat_tau, "choice");
+          const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
           reported_t = t_eff;
-          t_by = t_call ? "caller" : "seat";
+          std::vector<double> logits;
+          logits.reserve(pq.keys.size());
+          for (size_t i = 0; i < pq.keys.size(); ++i) {
+            double z = c_out.raw_logits[i] / t_eff;
+            if (pq.legacy_route) {
+              if (const auto bonus = route_profile_.score_entry_legacy(
+                      route_profile_.resolve_option_legacy(pq.keys[i]), c_out.last_hidden)) {
+                z += *bonus / t_eff;
+              }
+            }
+            logits.push_back(z);
+          }
+          probs = softmax_f64(logits);
+          for (size_t i = 1; i < probs.size(); ++i) {
+            if (probs[i] > probs[best_i]) best_i = i;
+          }
+        } else {
+          total_cached += batch_outs[pq.batch_start].cached_tokens;
+          const double t_seat = choice_lm_seat_temp(batch_outs[pq.batch_start].seat_tau, "choice");
+          const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+          std::vector<std::vector<double>> unrot_probs;
+          unrot_probs.reserve(pq.shifts.size());
+          for (size_t p = 0; p < pq.shifts.size(); ++p) {
+            const auto& p_out = batch_outs[pq.batch_start + p];
+            std::vector<double> rot_logits(pq.keys.size(), 0.0);
+            for (size_t j = 0; j < pq.keys.size(); ++j) {
+              const size_t orig_idx = (j + pq.shifts[p]) % pq.keys.size();
+              double z = p_out.raw_logits[j] / t_eff;
+              if (pq.legacy_route) {
+                if (const auto bonus = route_profile_.score_entry_legacy(
+                        route_profile_.resolve_option_legacy(pq.keys[orig_idx]),
+                        p_out.last_hidden)) {
+                  z += *bonus / t_eff;
+                }
+              }
+              rot_logits[j] = z;
+            }
+            unrot_probs.push_back(unrotate_vector_cyclic(softmax_f64(rot_logits), pq.shifts[p]));
+          }
+          const auto agg = aggregate_perm_probs(unrot_probs);
+          probs = agg.mean_probs;
+          best_i = agg.best_idx;
+          perm_js_div = agg.perm_js_div;
+          perm_agree_rate = agg.perm_agree_rate;
+        }
 
-          std::vector<double> logits(pairs.size(), 0.0);
-          for (size_t i = 0; i < pairs.size(); ++i) logits[i] = s_out.raw_logits[i] / t_eff;
+        const double best_p = std::max(probs[best_i], 0.0);
+        const double sure = competing_log_odds(probs);
+
+        std::string dist_json = "{";
+        for (size_t i = 0; i < pq.keys.size(); ++i) {
+          if (i > 0) dist_json.push_back(',');
+          dist_json += json_quote(pq.keys[i]) + ":" + json_double(probs[i]);
+        }
+        dist_json.push_back('}');
+
+        answers_json += json_quote(qe.id) + ":{\"type\":\"choice\",\"choice\":" +
+                        json_quote(pq.keys[best_i]) + ",\"p\":" + dist_json +
+                        ",\"probabilities\":" + dist_json +
+                        ",\"confidence\":" + json_double(best_p) +
+                        ",\"sure\":" + json_double(sure);
+        if (pq.eff_perms > 1u) {
+          answers_json += ",\"perm_js_div\":" + json_double(perm_js_div) +
+                          ",\"perm_agree_rate\":" + json_double(perm_agree_rate) +
+                          ",\"choice_perms\":" + std::to_string(pq.eff_perms);
+        }
+        if (profile_route) {
+          answers_json += ",\"profile_route\":true,\"profile_attr\":" +
+                          std::string(profile_attr ? "true" : "false");
+        }
+        if (pq.q_abstain) {
+          answers_json +=
+              ",\"abstain\":" + std::string(best_p < *pq.q_abstain ? "true" : "false");
+        }
+        answers_json += ",\"temperature\":" + json_double(round6(reported_t)) +
+                        ",\"temperature_by\":" + json_quote(t_by);
+        if (want_why) {
+          char wbuf[128];
+          std::snprintf(wbuf, sizeof(wbuf),
+                        "confidence %.2f; closed head, %d pass(es)", best_p, loop_passes);
+          answers_json += ",\"why\":" + json_quote(wbuf);
+        }
+        answers_json.push_back('}');
+      } else if (pq.kind == PrepKind::Urgency || pq.kind == PrepKind::Score) {
+        std::vector<double> probs;
+        double reported_t = 1.0;
+        const char* t_by = pq.t_call ? "caller" : "seat";
+
+        if (pq.kind == PrepKind::Urgency) {
+          const auto& u_out = batch_outs[pq.batch_start];
+          total_cached += u_out.cached_tokens;
+          const double t_seat = choice_lm_seat_temp(u_out.seat_tau, "urgency");
+          const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+
+          const auto bias = urgency_substrate_logit_bias(pq.premise, pq.ask, triggers_);
+          std::vector<double> logits(5u, 0.0);
+          for (size_t i = 0; i < 5u; ++i) {
+            logits[i] = u_out.raw_logits[i] / t_eff + bias[i];
+          }
+          probs = fold_to_ladder(softmax_f64(logits), pq.n_rungs);
+        } else {
+          const auto& s_out = batch_outs[pq.batch_start];
+          total_cached += s_out.cached_tokens;
+          const double t_seat = choice_lm_seat_temp(s_out.seat_tau, "score");
+          const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+
+          std::vector<double> logits(pq.n_score_pairs, 0.0);
+          for (size_t i = 0; i < pq.n_score_pairs; ++i) logits[i] = s_out.raw_logits[i] / t_eff;
           if (score_trim_tilt_) {
             apply_score_trim_tilt(logits, *score_trim_tilt_);
-          } else if (!t_call && score_trim_weights_.size() == 4u && logits.size() >= 4u) {
-            if (const auto rr = q.get_f64("rerank"); rr && std::isfinite(*rr)) {
-              for (size_t j = 0; j < 4u; ++j) {
-                logits[j] += static_cast<double>(score_trim_weights_[j]) * (*rr);
-              }
+          } else if (!pq.t_call && score_trim_weights_.size() == 4u && logits.size() >= 4u &&
+                     pq.rerank) {
+            for (size_t j = 0; j < 4u; ++j) {
+              logits[j] += static_cast<double>(score_trim_weights_[j]) * (*pq.rerank);
             }
           }
           probs = softmax_f64(logits);
@@ -4061,13 +4494,13 @@ class NanoMmServer {
           sum_p += probs[i];
         }
         const size_t n_head = probs.size();
-        const size_t n_leg = std::max<size_t>(1, levels.size());
+        const size_t n_leg = std::max<size_t>(1, pq.levels.size());
         const double jev = expected * static_cast<double>(n_leg - 1) /
                            static_cast<double>(std::max<size_t>(1, n_head > 0 ? n_head - 1 : 0));
         const double best_p = probs.empty() ? 0.0 : std::max(probs[best_bin], 0.0);
         const double sure = competing_log_odds(probs);
 
-        answers_json += json_quote(qe.id) + ":{\"type\":" + json_quote(qtype) +
+        answers_json += json_quote(qe.id) + ":{\"type\":" + json_quote(pq.qtype) +
                         ",\"bin\":" + std::to_string(best_bin) +
                         ",\"score\":" + json_double(jev) + ",\"p\":[";
         for (size_t i = 0; i < probs.size(); ++i) {
@@ -4082,15 +4515,17 @@ class NanoMmServer {
         answers_json += "},\"legend\":{";
         for (size_t i = 0; i < probs.size(); ++i) {
           if (i > 0) answers_json.push_back(',');
-          const std::string lbl = (i < levels.size()) ? levels[i] : ("bin" + std::to_string(i));
+          const std::string lbl =
+              (i < pq.levels.size()) ? pq.levels[i] : ("bin" + std::to_string(i));
           answers_json += json_quote(std::to_string(i)) + ":" + json_quote(lbl);
         }
         answers_json += "},\"sum_p\":" + json_double(round6(sum_p)) +
                         ",\"confidence\":" + json_double(best_p) +
                         ",\"sure\":" + json_double(sure) +
                         ",\"shape\":\"legacy\"";
-        if (q_abstain) {
-          answers_json += ",\"abstain\":" + std::string(best_p < *q_abstain ? "true" : "false");
+        if (pq.q_abstain) {
+          answers_json +=
+              ",\"abstain\":" + std::string(best_p < *pq.q_abstain ? "true" : "false");
         }
         answers_json += ",\"temperature\":" + json_double(round6(reported_t)) +
                         ",\"temperature_by\":" + json_quote(t_by);
@@ -4101,48 +4536,27 @@ class NanoMmServer {
           answers_json += ",\"why\":" + json_quote(wbuf);
         }
         answers_json.push_back('}');
-      } else if (qtype == "noul" || qtype == "ns") {
-        std::string terr;
-        const auto t_call = resolve_caller_temp(temps_v, q, qtype, terr);
-        if (!terr.empty()) return error_result(400, terr, "invalid_request_error");
-
-        const std::string ask_eff =
-            trim_ws(ask).empty() ? std::string("(empty)") : trim_ws(ask);
-        const auto [yes_desc, no_desc] = noul_choice_lm_rubrics(crit);
-        std::vector<std::pair<std::string, std::string>> opts = {
-            {"yes", yes_desc.empty() ? "Yes" : ("Yes — " + yes_desc)},
-            {"no", no_desc.empty() ? "No" : ("No — " + no_desc)},
-        };
-        const bool eff_sandwich = should_sandwich_ask(
-            cfg_.sandwich_ask, req_sandwich_ask, state_raw, !parsed_media.payloads.empty());
-        ChoiceLmRawOut n_out;
-        int est = 200;
-        std::string eerr;
-        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state_raw, ask_eff, opts,
-                                parsed_media, loop_passes, http_req.transport_cancelled,
-                                n_out, est, eerr, eff_sandwich)) {
-          if (est == 503) return busy_result();
-          return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
-        }
+      } else if (pq.kind == PrepKind::NoulOrNs) {
+        const auto& n_out = batch_outs[pq.batch_start];
         total_cached += n_out.cached_tokens;
-
-        const double t_seat = choice_lm_seat_temp(n_out.seat_tau, qtype);
-        const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
-        const char* t_by = t_call ? "caller" : "seat";
+        const double t_seat = choice_lm_seat_temp(n_out.seat_tau, pq.qtype);
+        const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
+        const char* t_by = pq.t_call ? "caller" : "seat";
         const auto probs = softmax_f64({n_out.raw_logits[0] / t_eff, n_out.raw_logits[1] / t_eff});
         const double pyes = probs[0];
         const double pno = probs[1];
         const double conf = std::max(pno, pyes);
         const double sure = competing_log_odds({pno, pyes});
 
-        answers_json += json_quote(qe.id) + ":{\"type\":" + json_quote(qtype) +
+        answers_json += json_quote(qe.id) + ":{\"type\":" + json_quote(pq.qtype) +
                         ",\"noul\":" + json_double(pyes) +
                         ",\"p\":[" + json_double(pno) + "," + json_double(pyes) + "]" +
                         ",\"confidence\":" + json_double(conf) +
                         ",\"sure\":" + json_double(sure) +
                         ",\"shape\":\"legacy\"";
-        if (q_abstain) {
-          answers_json += ",\"abstain\":" + std::string(conf < *q_abstain ? "true" : "false");
+        if (pq.q_abstain) {
+          answers_json +=
+              ",\"abstain\":" + std::string(conf < *pq.q_abstain ? "true" : "false");
         }
         answers_json += ",\"temperature\":" + json_double(round6(t_eff)) +
                         ",\"temperature_by\":" + json_quote(t_by);
@@ -4156,7 +4570,7 @@ class NanoMmServer {
       } else {
         answers_json += json_quote(qe.id) +
                         ":{\"type\":\"unrouted\",\"confidence\":0.0,\"sure\":0.0,"
-                        "\"why\":" + json_quote("unsupported kind '" + qtype + "'") + "}";
+                        "\"why\":" + json_quote("unsupported kind '" + pq.qtype + "'") + "}";
       }
     }
     answers_json.push_back('}');
