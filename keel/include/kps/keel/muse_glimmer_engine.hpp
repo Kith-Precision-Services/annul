@@ -5301,6 +5301,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fitq2_dpas128_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3_dpas128_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_dpas128_iu4 = nullptr;
+    const GpuKernelInfo* fitq2_t3_dpas128x128_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4 = nullptr;
 #endif
     const GpuKernelInfo* copy_cols_f32 = nullptr;
@@ -5592,6 +5593,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_dpas128_iu4", k_.fitq2_dpas128_iu4);
     (void)try_find_sub("k_muse_fitq2_t3_dpas128_iu4", k_.fitq2_t3_dpas128_iu4);
     (void)try_find_sub("k_muse_fitq2_t3p5_dpas128_iu4", k_.fitq2_t3p5_dpas128_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3_dpas128x128_iu4", k_.fitq2_t3_dpas128x128_iu4);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4",
                        k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4",
@@ -10913,24 +10915,31 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (fitq2_ze_cur_iu4_ && M >= 128 &&
         (k_.fitq2_dpas128_iu4 != nullptr || k_.fitq2_dpas32_iu4 != nullptr)) {
-      const bool use_iu4_m128 = (k_.fitq2_dpas128_iu4 != nullptr);
-      const bool use_iu4_m64 = (!use_iu4_m128 && cid == 2 && k_.fitq2_t3_dpas64_iu4 != nullptr);
-      const GpuKernelInfo* ik = use_iu4_m128
-          ? ((cid == 2 && k_.fitq2_t3_dpas128_iu4 != nullptr)
-                 ? k_.fitq2_t3_dpas128_iu4
-                 : ((cid == 3 && k_.fitq2_t3p5_dpas128_iu4 != nullptr)
-                        ? k_.fitq2_t3p5_dpas128_iu4
-                        : k_.fitq2_dpas128_iu4))
-          : (use_iu4_m64
-                 ? k_.fitq2_t3_dpas64_iu4
-                 : ((cid == 2 && k_.fitq2_t3_dpas32_iu4 != nullptr)
-                        ? k_.fitq2_t3_dpas32_iu4
-                        : ((cid == 3 && k_.fitq2_t3p5_dpas32_iu4 != nullptr)
-                               ? k_.fitq2_t3p5_dpas32_iu4
-                               : k_.fitq2_dpas32_iu4)));
-      const int32_t m_tile_iu4 = use_iu4_m128 ? 128 : (use_iu4_m64 ? 64 : 32);
-      const uint16_t bx_iu4 = use_iu4_m128 ? 256u : 64u;
-      const uint32_t gx_iu4 = static_cast<uint32_t>((logical_N + 63) / 64);
+      const bool use_iu4_m128x128 =
+          (cid == 2 && logical_N >= 128 && k_.fitq2_t3_dpas128x128_iu4 != nullptr);
+      const bool use_iu4_m128 = (!use_iu4_m128x128 && k_.fitq2_dpas128_iu4 != nullptr);
+      const bool use_iu4_m64 =
+          (!use_iu4_m128x128 && !use_iu4_m128 && cid == 2 && k_.fitq2_t3_dpas64_iu4 != nullptr);
+      const GpuKernelInfo* ik = use_iu4_m128x128
+          ? k_.fitq2_t3_dpas128x128_iu4
+          : (use_iu4_m128
+                 ? ((cid == 2 && k_.fitq2_t3_dpas128_iu4 != nullptr)
+                        ? k_.fitq2_t3_dpas128_iu4
+                        : ((cid == 3 && k_.fitq2_t3p5_dpas128_iu4 != nullptr)
+                               ? k_.fitq2_t3p5_dpas128_iu4
+                               : k_.fitq2_dpas128_iu4))
+                 : (use_iu4_m64
+                        ? k_.fitq2_t3_dpas64_iu4
+                        : ((cid == 2 && k_.fitq2_t3_dpas32_iu4 != nullptr)
+                               ? k_.fitq2_t3_dpas32_iu4
+                               : ((cid == 3 && k_.fitq2_t3p5_dpas32_iu4 != nullptr)
+                                      ? k_.fitq2_t3p5_dpas32_iu4
+                                      : k_.fitq2_dpas32_iu4))));
+      const int32_t m_tile_iu4 = (use_iu4_m128x128 || use_iu4_m128) ? 128 : (use_iu4_m64 ? 64 : 32);
+      const uint16_t bx_iu4 = (use_iu4_m128x128 || use_iu4_m128) ? 256u : 64u;
+      const uint32_t gx_iu4 = use_iu4_m128x128
+          ? static_cast<uint32_t>((logical_N + 127) / 128)
+          : static_cast<uint32_t>((logical_N + 63) / 64);
       const uint32_t gy_iu4 = static_cast<uint32_t>((M + m_tile_iu4 - 1) / m_tile_iu4);
       return burst.emit(ik, gx_iu4, gy_iu4, 1, bx_iu4, 1, 1,
                         [&](GpuArgPacker& kp) {
@@ -10990,7 +10999,7 @@ class MuseGlimmerEngine {
     }
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     const int32_t m_tile = use_m128 ? 128 : (use_m16 ? 16 : 32);
-    const uint16_t wmma_bx = use_m128 ? 256u : (use_m16 ? 128u : 64u);
+    const uint16_t wmma_bx = use_m128 ? 256u : 128u;
     const uint32_t raw_gx = use_m128
         ? static_cast<uint32_t>((logical_N + 63) / 64)
         : static_cast<uint32_t>((logical_N + 15) / 16);
@@ -11198,7 +11207,7 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
       constexpr uint16_t kFitq2PairPrepBx = 128u;
       constexpr uint16_t kFitq2PairGemvBx = 128u;
-      constexpr uint16_t kFitq2PairWmmaBx = 64u;
+      constexpr uint16_t kFitq2PairWmmaBx = 128u;
       if (fitq2_ze_cur_iu4_ && M >= 128 && k_.fitq2_prep_x_s4 != nullptr) {
         const float clip = (opts_.prefill_iu4_clip > 0.0f) ? opts_.prefill_iu4_clip : 0.90f;
         if (!fitq2_prequant_ready &&
@@ -11289,7 +11298,7 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
           const int32_t mt = (M <= 16) ? 16 : 32;
           const uint32_t gx = static_cast<uint32_t>((N0 + 15) / 16 + (N1 + 15) / 16);
-          const uint16_t pair_bx = (M <= 16) ? 128u : 64u;
+          const uint16_t pair_bx = 128u;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
           const int32_t mt = (M <= 16) ? 16 : 32;
           const uint32_t gx = static_cast<uint32_t>((N0 + 63) / 64 + (N1 + 63) / 64);
