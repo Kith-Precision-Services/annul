@@ -180,32 +180,6 @@ __kernel void k_hearth_q8_0_gemv_multi(
     }                                                                                         \
   } while (0)
 
-// Coalesced W_qs loader: 64 rows x 32 B = 2048 B into bank-conflict-free sW[64][9] (2.25 KiB).
-// Consecutive lanes read contiguous K bytes (eliminates 4x-8x strided DRAM overfetch!).
-inline void ze_load_w_q8_coalesced(
-    __global const uchar* W_qs, int wg_n, int N, int K, int b,
-    int tid, int n_thr, __local uint sW[64][9]) {
-  if (n_thr == 128) {
-    int r = tid >> 1;
-    int u4 = tid & 1;
-    int gn = wg_n + r;
-    uint4 v = (gn < N)
-        ? *((__global const uint4*)(W_qs + (size_t)gn * (size_t)K + (size_t)((b << 5) + (u4 << 4))))
-        : (uint4)(0u);
-    int c = u4 << 2;
-    sW[r][c + 0] = v.x; sW[r][c + 1] = v.y; sW[r][c + 2] = v.z; sW[r][c + 3] = v.w;
-  } else {
-    int r = tid >> 2;
-    int u2 = tid & 3;
-    int gn = wg_n + r;
-    uint2 v = (gn < N)
-        ? *((__global const uint2*)(W_qs + (size_t)gn * (size_t)K + (size_t)((b << 5) + (u2 << 3))))
-        : (uint2)(0u);
-    int c = u2 << 1;
-    sW[r][c + 0] = v.x; sW[r][c + 1] = v.y;
-  }
-}
-
 // Coalesced BF16 W loader: 64 rows x 32 bf16 = 4096 B into bank-conflict-free sW[64][17] (4.25 KiB).
 inline void ze_load_w_bf16_coalesced(
     __global const ushort* W, int wg_n, int N, int K, int k0,
@@ -239,18 +213,17 @@ __kernel void k_muse_q8_0_dpas16_int8(
   int n_grp = sg & 3;
   int m_grp = sg >> 2;
   int gn = wg_n + n_grp * 16 + lane;
-  int rn = n_grp * 16 + lane;
   int active = (gn < N);
   int m_base = m_grp * 8;
   int m_rem = max(0, min(8, M - m_base));
   int nblk = K >> 5;
+  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
   __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
   __local short __attribute__((aligned(4))) sX[16][16];
   __local float sXd[16];
-  __local uint sW[64][9];
   float8 acc0 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
@@ -260,12 +233,11 @@ __kernel void k_muse_q8_0_dpas16_int8(
     int col = tid & 7;
     ((__local uint*)sX[mr])[col] = (mr < M) ? x_u32[(size_t)mr * (size_t)row_u32 + (b << 3) + col] : 0u;
     if (tid < 16) sXd[tid] = (tid < M) ? X_d[(size_t)tid * (size_t)nblk + (size_t)b] : 0.0f;
-    ze_load_w_q8_coalesced(W_qs, wg_n, N, K, b, tid, 128, sW);
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
-      int8 wv = as_int8((uint8)(
-          sW[rn][0], sW[rn][1], sW[rn][2], sW[rn][3],
-          sW[rn][4], sW[rn][5], sW[rn][6], sW[rn][7]));
+      uint4 lo = wq4[(b << 1) + 0];
+      uint4 hi = wq4[(b << 1) + 1];
+      int8 wv = as_int8((uint8)(lo, hi));
       short8 a0 = (short8)(sX[m_base+0][lane], sX[m_base+1][lane], sX[m_base+2][lane], sX[m_base+3][lane],
                            sX[m_base+4][lane], sX[m_base+5][lane], sX[m_base+6][lane], sX[m_base+7][lane]);
       int8 i0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, wv, (int8)(0));
@@ -299,19 +271,18 @@ __kernel void k_muse_q8_0_dpas32_int8(
   int n_grp = sg & 3;
   int m_grp = sg >> 2;
   int gn = wg_n + n_grp * 16 + lane;
-  int rn = n_grp * 16 + lane;
   int active = (gn < N);
   int m_base = m_tile + m_grp * 8;
   int m_rem = max(0, min(8, M - m_base));
   int m_tile_rem = min(32, M - m_tile);
   int nblk = K >> 5;
+  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
   __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
   __local short __attribute__((aligned(4))) sX[32][16];
   __local float sXd[32];
-  __local uint sW[64][9];
   float8 acc0 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
@@ -323,12 +294,11 @@ __kernel void k_muse_q8_0_dpas32_int8(
         ? x_u32[(size_t)(m_tile + mr) * (size_t)row_u32 + (b << 3) + col] : 0u;
     if (tid < 32) sXd[tid] = (tid < m_tile_rem)
         ? X_d[(size_t)(m_tile + tid) * (size_t)nblk + (size_t)b] : 0.0f;
-    ze_load_w_q8_coalesced(W_qs, wg_n, N, K, b, tid, 256, sW);
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
-      int8 wv = as_int8((uint8)(
-          sW[rn][0], sW[rn][1], sW[rn][2], sW[rn][3],
-          sW[rn][4], sW[rn][5], sW[rn][6], sW[rn][7]));
+      uint4 lo = wq4[(b << 1) + 0];
+      uint4 hi = wq4[(b << 1) + 1];
+      int8 wv = as_int8((uint8)(lo, hi));
       int mb = m_grp * 8;
       short8 a0 = (short8)(sX[mb+0][lane], sX[mb+1][lane], sX[mb+2][lane], sX[mb+3][lane],
                            sX[mb+4][lane], sX[mb+5][lane], sX[mb+6][lane], sX[mb+7][lane]);
@@ -363,19 +333,18 @@ __kernel void k_muse_q8_0_dpas64_int8(
   int n_grp = sg & 3;
   int m_grp = sg >> 2;
   int gn = wg_n + n_grp * 16 + lane;
-  int rn = n_grp * 16 + lane;
   int active = (gn < N);
   int m_base = m_tile + m_grp * 32;
   int m_rem = max(0, min(32, M - m_base));
   int m_tile_rem = min(64, M - m_tile);
   int nblk = K >> 5;
+  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
   __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
   __local short __attribute__((aligned(4))) sX[64][16];
   __local float sXd[64];
-  __local uint sW[64][9];
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
@@ -390,12 +359,11 @@ __kernel void k_muse_q8_0_dpas64_int8(
     }
     if (tid < 64) sXd[tid] = (tid < m_tile_rem)
         ? X_d[(size_t)(m_tile + tid) * (size_t)nblk + (size_t)b] : 0.0f;
-    ze_load_w_q8_coalesced(W_qs, wg_n, N, K, b, tid, 128, sW);
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
-      int8 wv = as_int8((uint8)(
-          sW[rn][0], sW[rn][1], sW[rn][2], sW[rn][3],
-          sW[rn][4], sW[rn][5], sW[rn][6], sW[rn][7]));
+      uint4 lo = wq4[(b << 1) + 0];
+      uint4 hi = wq4[(b << 1) + 1];
+      int8 wv = as_int8((uint8)(lo, hi));
       float d_w = ze_f16_to_f32(wd[b]);
       int mb = m_grp * 32;
       #define _Q8_STEP(ACC, OFF)                                                               \
