@@ -556,11 +556,28 @@ class ZeRuntime {
       shutdown();
       return false;
     }
+    // Optional reusable pinned host staging USM for zero-pin small H2D/D2H transfers.
+    // Failure is non-fatal (falls back to direct copy_sync) so mock/minimal tables pass cleanly.
+    {
+      std::string stage_err;
+      if (!alloc_host_staging(kHostStagingBytes, host_staging_, stage_err)) {
+        host_staging_ = ZeDeviceBuffer{};
+      }
+    }
+    pending_fence_ = false;
     initialized_ = true;
     return true;
   }
 
   void shutdown() noexcept {
+    if (pending_fence_ && sync_fence_ && api_.zeFenceHostSynchronize) {
+      (void)api_.zeFenceHostSynchronize(sync_fence_, std::numeric_limits<uint64_t>::max());
+      pending_fence_ = false;
+    }
+    if (host_staging_.ptr && context_ && api_.zeMemFree) {
+      (void)api_.zeMemFree(context_, host_staging_.ptr);
+      host_staging_ = ZeDeviceBuffer{};
+    }
     if (sync_cl_.handle && api_.zeCommandListDestroy) {
       api_.zeCommandListDestroy(sync_cl_.handle);
       sync_cl_ = ZeCommandList{};
@@ -881,16 +898,31 @@ class ZeRuntime {
     return true;
   }
 
-  // Execute a closed (pre-baked or one-shot) command list and wait on the reusable fence.
-  bool execute_sync(
+  bool wait_pending_fence(
+      std::string& err,
+      uint64_t timeout_ns = std::numeric_limits<uint64_t>::max()) {
+    if (!pending_fence_) return true;
+    pending_fence_ = false;
+    const ze_result_t rc = api_.zeFenceHostSynchronize(sync_fence_, timeout_ns);
+    if (rc != ZE_RESULT_SUCCESS) {
+      err = "Catalyst-ZE: zeFenceHostSynchronize failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    return true;
+  }
+
+  // Execute a closed (pre-baked or one-shot) command list, optionally asynchronously.
+  bool execute_list(
       ZeCommandList& cl,
+      bool wait_completion,
       std::string& err,
       uint64_t timeout_ns = std::numeric_limits<uint64_t>::max()) {
     if (!initialized_ || !cl.valid()) {
-      err = "Catalyst-ZE: execute_sync invalid state";
+      err = "Catalyst-ZE: execute_list invalid state";
       return false;
     }
     if (!cl.closed && !close_command_list(cl, err)) return false;
+    if (!wait_pending_fence(err, timeout_ns)) return false;
 
     ze_result_t rc = api_.zeFenceReset(sync_fence_);
     if (rc != ZE_RESULT_SUCCESS) {
@@ -903,16 +935,21 @@ class ZeRuntime {
       err = "Catalyst-ZE: zeCommandQueueExecuteCommandLists failed: " + detail::ze_result_hex(rc);
       return false;
     }
-    rc = api_.zeFenceHostSynchronize(sync_fence_, timeout_ns);
-    if (rc != ZE_RESULT_SUCCESS) {
-      err = "Catalyst-ZE: zeFenceHostSynchronize failed: " + detail::ze_result_hex(rc);
-      return false;
-    }
+    pending_fence_ = true;
+    if (wait_completion) return wait_pending_fence(err, timeout_ns);
     return true;
+  }
+
+  bool execute_sync(
+      ZeCommandList& cl,
+      std::string& err,
+      uint64_t timeout_ns = std::numeric_limits<uint64_t>::max()) {
+    return execute_list(cl, true, err, timeout_ns);
   }
 
   bool copy_sync(void* dst, const void* src, size_t bytes, std::string& err) {
     if (bytes == 0) return true;
+    if (!wait_pending_fence(err)) return false;
     if (!reset_command_list(sync_cl_, err)) return false;
     if (!append_memcpy(sync_cl_, dst, src, bytes, err)) return false;
     return execute_sync(sync_cl_, err);
@@ -920,6 +957,7 @@ class ZeRuntime {
 
   bool fill_zero_sync(void* dst, size_t bytes, std::string& err) {
     if (bytes == 0) return true;
+    if (!wait_pending_fence(err)) return false;
     if (!reset_command_list(sync_cl_, err)) return false;
     const uint32_t zero = 0u;
     const size_t pat_sz = ((bytes & 3u) == 0u) ? 4u : 1u;
@@ -933,16 +971,30 @@ class ZeRuntime {
   }
 
   bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes, std::string& err) {
+    if (bytes == 0) return true;
+    if (!wait_pending_fence(err)) return false;
+    if (host_staging_.valid() && bytes <= host_staging_.size) {
+      std::memcpy(host_staging_.ptr, src_host, bytes);
+      return copy_sync(dst_dev, host_staging_.ptr, bytes, err);
+    }
     return copy_sync(dst_dev, src_host, bytes, err);
   }
 
   bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
+    if (bytes == 0) return true;
+    if (!wait_pending_fence(err)) return false;
+    if (host_staging_.valid() && bytes <= host_staging_.size) {
+      if (!copy_sync(host_staging_.ptr, src_dev, bytes, err)) return false;
+      std::memcpy(dst_host, host_staging_.ptr, bytes);
+      return true;
+    }
     return copy_sync(dst_host, src_dev, bytes, err);
   }
 
   bool memset_d8(void* dst_dev, uint8_t value, size_t bytes, std::string& err) {
     if (bytes == 0) return true;
     if (value == 0u) return fill_zero_sync(dst_dev, bytes, err);
+    if (!wait_pending_fence(err)) return false;
     if (!reset_command_list(sync_cl_, err)) return false;
     const ze_result_t rc = api_.zeCommandListAppendMemoryFill(
         sync_cl_.handle, dst_dev, &value, 1u, bytes, nullptr, 0u, nullptr);
@@ -953,8 +1005,8 @@ class ZeRuntime {
     return execute_sync(sync_cl_, err);
   }
 
-  bool replay_sequence(PrebakedZeSequence& seq, bool /*wait_completion*/, std::string& err) {
-    return execute_sync(seq.cl, err);
+  bool replay_sequence(PrebakedZeSequence& seq, bool wait_completion, std::string& err) {
+    return execute_list(seq.cl, wait_completion, err);
   }
 
   void destroy_sequence(PrebakedZeSequence& seq) noexcept {
@@ -973,15 +1025,18 @@ class ZeRuntime {
   }
 
  private:
+  static constexpr size_t kHostStagingBytes = 256u * 1024u;
   ZeApiTable api_{};
   bool owns_dl_ = false;
   bool initialized_ = false;
+  bool pending_fence_ = false;
   ZeDeviceInfo dev_{};
   size_t allocated_device_bytes_ = 0u;
   ze_context_handle_t context_ = nullptr;
   ze_command_queue_handle_t compute_queue_ = nullptr;
   ze_fence_handle_t sync_fence_ = nullptr;
   ZeCommandList sync_cl_{};
+  ZeDeviceBuffer host_staging_{};
 };
 
 }  // namespace kps::keel::catalyst_ze
