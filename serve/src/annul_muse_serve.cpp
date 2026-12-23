@@ -4231,8 +4231,10 @@ class MuseScheduler {
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
+      // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
       choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
-                    engine_.reusable_prefix_len(s, toks), snaps[static_cast<size_t>(s)].last_used_seq});
+                    engine_.reusable_prefix_len(s, toks, /*may_draft=*/false),
+                    snaps[static_cast<size_t>(s)].last_used_seq});
     }
     return choice.slot();
   }
@@ -4243,13 +4245,13 @@ class MuseScheduler {
     if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end);
     int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end);
     const MuseDayPage* page = &job.days.front();
-    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks);
+    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks, /*may_draft=*/false);
     for (size_t d = 1; d < job.days.size() && sid >= 0; ++d) {
       const auto& earlier = job.days[d];
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
         const auto& slot = slots_[static_cast<size_t>(s)];
         if (slot.day != earlier.day || slot.job != nullptr || engine_.slot_in_use(s)) continue;
-        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks);
+        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks, /*may_draft=*/false);
         if (r < earlier.opening_end || r <= held) continue;  // another conversation that opened with the same words
         held = r;
         sid = s;
@@ -4483,6 +4485,12 @@ class MuseScheduler {
     return (tk <= 0 || tk > (engine_.lm_head_shortlist_k() / 4));
   }
 
+  // Requests that cannot draft (tools offered with tool drafting off, stop sequences when logits are needed,
+  // or sampling requiring the exact head) keep every token of their page instead of stepping back.
+  bool may_draft(const MuseJob& j) const noexcept {
+    return !j.need_logits || (tools_may_draft(j) && tree_job_eligible(j, sampling_needs_exact_head(j)));
+  }
+
   bool has_idle_slot() const {
     for (const auto& sl : slots_) {
       if (sl.job == nullptr) return true;
@@ -4575,7 +4583,7 @@ class MuseScheduler {
 
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       if (pool_limit > 0u) {
-        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks);
+        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks, may_draft(*job));
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
         const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
         if (opts_.elastic_kv && want_bytes > pool_limit) {
@@ -4625,13 +4633,13 @@ class MuseScheduler {
       int32_t first_tok = 0;
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
-          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
+          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
       // When memory runs out, the page keeps what was read. Another idle page goes, and the read goes on from there.
       while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
         gerr.clear();
         int32_t read_so_far = 0;
         ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr);
+            sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
       }
       if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);  // after a device failure no row is to be trusted
       if (cancel_slot_job_if_requested(sid)) {
