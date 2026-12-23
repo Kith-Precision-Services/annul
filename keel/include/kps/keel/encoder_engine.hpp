@@ -633,9 +633,12 @@ class EncoderEngine {
     }
     std::lock_guard<std::mutex> lock(aql_mutex_);
     std::memcpy(buf_ids_.cpu_ptr, ids.data(), static_cast<size_t>(seq) * sizeof(int32_t));
+    const bool use_wmma_attn =
+        (model_.cfg.head_dim == 64 && seq >= 16 && k_attn_wmma_ != nullptr);
+    const uint32_t attn_bq = use_wmma_attn ? 64u : 8u;
     if (!submit_packed_aql_burst_locked(/*batch_b=*/1, /*total_tokens=*/seq,
-                                        /*n_attn_blocks=*/static_cast<uint32_t>((seq + 7) / 8),
-                                        /*packed=*/false, err)) {
+                                        /*n_attn_blocks=*/static_cast<uint32_t>((static_cast<uint32_t>(seq) + attn_bq - 1u) / attn_bq),
+                                        /*packed=*/false, use_wmma_attn, err)) {
       return false;
     }
     const int32_t out_len = model_.cfg.output_dim();
@@ -697,35 +700,56 @@ class EncoderEngine {
     while (idx < seqs.size()) {
       int32_t total_tokens = 0;
       int32_t batch_b = 0;
-      uint32_t n_attn_blocks = 0;
+      int32_t max_slen_in_batch = 0;
       const size_t start_idx = idx;
 
-      while (idx < seqs.size()) {
-        const int32_t slen = static_cast<int32_t>(seqs[idx].size());
-        const uint32_t seq_blks = static_cast<uint32_t>((slen + 7) / 8);
+      // Pass 1: greedily determine which sequences fit in this mega-batch.
+      size_t end_idx = idx;
+      uint32_t worst_blks = 0;
+      while (end_idx < seqs.size()) {
+        const int32_t slen = static_cast<int32_t>(seqs[end_idx].size());
+        const uint32_t seq_blks_8 = static_cast<uint32_t>((slen + 7) / 8);
         if (batch_b > 0 &&
             (total_tokens + slen > max_batch_tokens_ ||
              batch_b >= max_out_batch_ ||
-             n_attn_blocks + seq_blks > max_attn_blocks_)) {
+             worst_blks + seq_blks_8 > max_attn_blocks_)) {
           break;
         }
-        offs_dst[batch_b] = total_tokens;
-        std::memcpy(ids_dst + total_tokens, seqs[idx].data(),
-                    static_cast<size_t>(slen) * sizeof(int32_t));
-        for (int32_t p = 0; p < slen; ++p) pos_dst[total_tokens + p] = p;
-        for (uint32_t qb = 0; qb < seq_blks; ++qb) {
-          blk_seq_dst[n_attn_blocks + qb] = batch_b;
-          blk_qoff_dst[n_attn_blocks + qb] = static_cast<int32_t>(qb * 8u);
-        }
         total_tokens += slen;
-        n_attn_blocks += seq_blks;
+        worst_blks += seq_blks_8;
+        if (slen > max_slen_in_batch) max_slen_in_batch = slen;
         ++batch_b;
-        ++idx;
+        ++end_idx;
+      }
+
+      // Pass 2: pack tokens, positions, offsets, and attention block map.
+      const bool use_wmma_attn =
+          (model_.cfg.head_dim == 64 && max_slen_in_batch >= 16 && k_attn_wmma_ != nullptr);
+      const uint32_t attn_bq = use_wmma_attn ? 64u : 8u;
+      int32_t tok_cursor = 0;
+      uint32_t n_attn_blocks = 0;
+      for (int32_t b = 0; b < batch_b; ++b) {
+        const auto& s = seqs[start_idx + static_cast<size_t>(b)];
+        const int32_t slen = static_cast<int32_t>(s.size());
+        const uint32_t seq_blks =
+            static_cast<uint32_t>((static_cast<uint32_t>(slen) + attn_bq - 1u) / attn_bq);
+        offs_dst[b] = tok_cursor;
+        std::memcpy(ids_dst + tok_cursor, s.data(),
+                    static_cast<size_t>(slen) * sizeof(int32_t));
+        for (int32_t p = 0; p < slen; ++p) pos_dst[tok_cursor + p] = p;
+        for (uint32_t qb = 0; qb < seq_blks; ++qb) {
+          blk_seq_dst[n_attn_blocks + qb] = b;
+          blk_qoff_dst[n_attn_blocks + qb] = static_cast<int32_t>(qb * attn_bq);
+        }
+        tok_cursor += slen;
+        n_attn_blocks += seq_blks;
       }
       offs_dst[batch_b] = total_tokens;
+      idx = end_idx;
 
       const bool packed = (batch_b > 1);
-      if (!submit_packed_aql_burst_locked(batch_b, total_tokens, n_attn_blocks, packed, err)) {
+      if (!submit_packed_aql_burst_locked(batch_b, total_tokens, n_attn_blocks,
+                                          packed, use_wmma_attn, err)) {
         return false;
       }
       for (int32_t b = 0; b < batch_b; ++b) {
@@ -747,6 +771,7 @@ class EncoderEngine {
       int32_t total_tokens,
       uint32_t n_attn_blocks,
       bool packed,
+      bool use_wmma_attn,
       std::string& err) {
     const auto& cfg = model_.cfg;
     pkts_scratch_.clear();
@@ -786,12 +811,17 @@ class EncoderEngine {
     auto gemm_m = [&](uint64_t x_va, uint64_t w_va, uint64_t b_va, uint64_t y_va,
                       int32_t m_rows, int32_t k, int32_t n,
                       const GgufTensorView* w_tv, const GgufTensorView* b_tv) {
-      const bool use_wmma = (m_rows >= 16 && k_gemm_wmma_ != nullptr);
-      const catalyst::AqlKernelInfo* kern = use_wmma ? k_gemm_wmma_ : k_gemm_;
-      const uint32_t gx = use_wmma ? static_cast<uint32_t>((n + 63) / 64)
-                                   : static_cast<uint32_t>((n + 7) / 8);
-      const uint32_t gy = use_wmma ? static_cast<uint32_t>((m_rows + 63) / 64)
-                                   : static_cast<uint32_t>((m_rows + 3) / 4);
+      const bool use_wmma_64x128 = (m_rows >= 48 && n >= 256 && k_gemm_wmma_64x128_ != nullptr);
+      const bool use_wmma_64x64 = (!use_wmma_64x128 && m_rows >= 12 && k_gemm_wmma_ != nullptr);
+      const catalyst::AqlKernelInfo* kern =
+          use_wmma_64x128 ? k_gemm_wmma_64x128_
+                          : (use_wmma_64x64 ? k_gemm_wmma_ : k_gemm_);
+      const uint32_t gx = use_wmma_64x128 ? static_cast<uint32_t>((n + 127) / 128)
+                                          : (use_wmma_64x64 ? static_cast<uint32_t>((n + 63) / 64)
+                                                            : static_cast<uint32_t>((n + 7) / 8));
+      const uint32_t gy = (use_wmma_64x128 || use_wmma_64x64)
+                              ? static_cast<uint32_t>((m_rows + 63) / 64)
+                              : static_cast<uint32_t>((m_rows + 3) / 4);
       return push_dispatch(kern, gx, gy, 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(x_va, err) &&
@@ -852,8 +882,10 @@ class EncoderEngine {
             !gemm(buf_h_.va, dly.v_w, dly.v_b, buf_v_.va, d, d, lw.attn_v_w, lw.attn_v_b)) {
           return false;
         }
-        if (!push_dispatch(k_attn_, n_attn_blocks,
-                           static_cast<uint32_t>(cfg.n_heads), 1u, 256u, 1u, 1u,
+        const catalyst::AqlKernelInfo* attn_kern = use_wmma_attn ? k_attn_wmma_ : k_attn_;
+        const uint16_t attn_bx = use_wmma_attn ? 128u : 256u;
+        if (!push_dispatch(attn_kern, n_attn_blocks,
+                           static_cast<uint32_t>(cfg.n_heads), 1u, attn_bx, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(buf_q_.va, err) &&
                                     p.push_ptr(buf_k_.va, err) &&
@@ -942,8 +974,10 @@ class EncoderEngine {
         const int32_t swa_half = (opts_.swa_window_override >= 0)
                                      ? (cfg.layer_is_global(l) ? 0 : opts_.swa_window_override / 2)
                                      : cfg.layer_swa_half_window(l);
-        if (!push_dispatch(k_attn_, n_attn_blocks,
-                           static_cast<uint32_t>(cfg.n_heads), 1u, 256u, 1u, 1u,
+        const catalyst::AqlKernelInfo* attn_kern = use_wmma_attn ? k_attn_wmma_ : k_attn_;
+        const uint16_t attn_bx = use_wmma_attn ? 128u : 256u;
+        if (!push_dispatch(attn_kern, n_attn_blocks,
+                           static_cast<uint32_t>(cfg.n_heads), 1u, attn_bx, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(buf_qkv_.va, err) &&
                                     p.push_ptr(buf_qkv_.va + static_cast<uint64_t>(d) * 4u, err) &&
@@ -1192,8 +1226,10 @@ class EncoderEngine {
     k_add_ = hsaco_.find_kernel("enc_residual_add_f32");
     k_gemm_ = hsaco_.find_kernel("enc_gemm_f16_f32");
     k_gemm_wmma_ = hsaco_.find_kernel("enc_gemm_f16_f32_wmma");
+    k_gemm_wmma_64x128_ = hsaco_.find_kernel("enc_gemm_f16_f32_wmma_64x128");
     k_rope_ = hsaco_.find_kernel("enc_rope_neox_qkv_f32");
     k_attn_ = hsaco_.find_kernel("enc_bidir_attn_f32");
+    k_attn_wmma_ = hsaco_.find_kernel("enc_bidir_attn_f32_wmma");
     k_gelu_ = hsaco_.find_kernel("enc_gelu_f32");
     k_geglu_ = hsaco_.find_kernel("enc_geglu_f32");
     k_pool_ = hsaco_.find_kernel("enc_pool_f32");
@@ -1350,8 +1386,10 @@ class EncoderEngine {
   const catalyst::AqlKernelInfo* k_add_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemm_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemm_wmma_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemm_wmma_64x128_ = nullptr;
   const catalyst::AqlKernelInfo* k_rope_ = nullptr;
   const catalyst::AqlKernelInfo* k_attn_ = nullptr;
+  const catalyst::AqlKernelInfo* k_attn_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_gelu_ = nullptr;
   const catalyst::AqlKernelInfo* k_geglu_ = nullptr;
   const catalyst::AqlKernelInfo* k_pool_ = nullptr;
