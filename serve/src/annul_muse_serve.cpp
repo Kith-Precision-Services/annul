@@ -423,10 +423,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       auto v = need_val(arg);
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
       else if (v == "had128s4") opts.weight_mode = kps::keel::MuseWeightMode::Had128S4;
-      else if (v == "mixa") opts.weight_mode = kps::keel::MuseWeightMode::MixA;
+      else if (v == "mixa" || v == "fitq2") opts.weight_mode = kps::keel::MuseWeightMode::MixA;
       else if (v == "bf16") opts.weight_mode = kps::keel::MuseWeightMode::Bf16;
-      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, mixa, or bf16)"; return false; }
-    } else if (arg == "--mixa-gguf" || arg == "--gguf") {
+      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, mixa, fitq2, or bf16)"; return false; }
+    } else if (arg == "--mixa-gguf" || arg == "--fitq2-gguf" || arg == "--gguf") {
       auto v = need_val(arg);
       if (err.empty()) {
         opts.mixa_gguf_path = std::string(v);

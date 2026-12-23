@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Pure-CPU exhaustive verification of FITQ2 (t2 / t2p5 / t3 / t3p5) wire header,
+// MSB-first tail-biting ring extraction, SWAR int8x4 decode, and exact quantized-x
+// SyAv bias fixup identity.
+
+#include "kps/keel/muse_fitq2_kernels.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+using namespace kps::keel::muse_fitq2;
+
+// Independent bit-by-bit reference matching fitq/format/header.py:symbols_to_words
+// and states_from_symbols (MSB-first circular ring).
+std::vector<uint32_t> pack_ring_ref(const std::vector<uint32_t>& syms, uint32_t kS) {
+  const uint32_t n = static_cast<uint32_t>(syms.size());
+  const uint32_t W = (n * kS + 31u) / 32u;
+  std::vector<uint32_t> words(W, 0u);
+  for (uint32_t t = 0u; t < n; ++t) {
+    const uint32_t sym = syms[t] & ((1u << kS) - 1u);
+    for (uint32_t b = 0u; b < kS; ++b) {
+      const uint32_t bit = (sym >> (kS - 1u - b)) & 1u;
+      const uint32_t pos = t * kS + b;
+      words[pos >> 5] |= (bit << (31u - (pos & 31u)));
+    }
+  }
+  return words;
+}
+
+uint32_t state_from_ring_ref(const std::vector<uint32_t>& syms, uint32_t t, uint32_t kS, uint32_t L) {
+  const uint32_t n = static_cast<uint32_t>(syms.size());
+  const uint32_t total = n * kS;
+  const uint32_t end_bit = (t + 1u) * kS;
+  const uint32_t start_bit = (end_bit + total - L) % total;
+  uint32_t acc = 0u;
+  for (uint32_t i = 0u; i < L; ++i) {
+    const uint32_t pos = (start_bit + i) % total;
+    const uint32_t s_idx = pos / kS;
+    const uint32_t s_off = pos % kS;
+    const uint32_t bit = (syms[s_idx] >> (kS - 1u - s_off)) & 1u;
+    acc = (acc << 1u) | bit;
+  }
+  return acc;
+}
+
+void test_header_parse_and_reject() {
+  Fitq2TensorHeader h{};
+  std::memcpy(h.magic, "FTQ2", 4u);
+  h.code_id = 2u;  // t3
+  h.kS = 12u;
+  h.L = 32u;
+  h.flags = kFitq2FlagHasSuhHad128;
+  h.rows = 32u;
+  h.cols = 128u;
+  h.tile_words = 24u;
+  h.reserved = 0u;
+  h.unit_f32 = kUnitT3;
+  h.centre_f32 = kSyAvCentre;
+
+  const size_t tiles_b = 2u * 8u * 24u * 4u;  // 1536 (already 32B aligned)
+  const size_t scales_b = 32u * 4u;
+  const size_t suh_b = 128u / 8u;
+  std::vector<uint8_t> blob(32u + tiles_b + scales_b + suh_b, 0u);
+  std::memcpy(blob.data(), &h, sizeof(h));
+
+  Fitq2TensorHeader out_h{};
+  Fitq2BlobLayout lay{};
+  assert(parse_fitq2_header(blob.data(), blob.size(), out_h, lay));
+  assert(lay.tiles_off == 32u && lay.tiles_bytes == tiles_b);
+  assert(lay.scales_off == 32u + tiles_b && (lay.scales_off & 31u) == 0u);
+  assert(lay.suh_off == lay.scales_off + scales_b && lay.suh_bytes == suh_b);
+  assert(lay.total_bytes == blob.size());
+
+  // Reject truncated blob, bad magic, mismatched kS, bad cols alignment with had128.
+  assert(!parse_fitq2_header(blob.data(), blob.size() - 1u, out_h, lay));
+  blob[0] = 'X';
+  assert(!parse_fitq2_header(blob.data(), blob.size(), out_h, lay));
+  blob[0] = 'F';
+  h.kS = 10u;
+  std::memcpy(blob.data(), &h, sizeof(h));
+  assert(!parse_fitq2_header(blob.data(), blob.size(), out_h, lay));
+  h.kS = 12u;
+  h.cols = 112u;
+  std::memcpy(blob.data(), &h, sizeof(h));
+  assert(!parse_fitq2_header(blob.data(), blob.size(), out_h, lay));
+}
+
+void test_ring_and_swar_bit_exact() {
+  uint64_t rng = 0x20261223CAFEBABEull;
+  auto next_u32 = [&]() -> uint32_t {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return static_cast<uint32_t>(rng);
+  };
+
+  // Test t2 (kS=8), t2p5 (kS=10), t3 (kS=12) across 16 random tiles each (64 steps/tile = wraparound t=0,1,2,63).
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}}) {
+    const uint32_t kS = expected_ks(cid);
+    const uint32_t W = expected_tile_words(cid);
+    for (int trial = 0; trial < 16; ++trial) {
+      std::vector<uint32_t> syms(64u);
+      for (uint32_t t = 0u; t < 64u; ++t) syms[t] = next_u32() & ((1u << kS) - 1u);
+      auto words = pack_ring_ref(syms, kS);
+      assert(words.size() == W);
+
+      int8_t dec_i8[256];
+      decode_tile_i8_host(cid, words.data(), dec_i8);
+      for (uint32_t t = 0u; t < 64u; ++t) {
+        const uint32_t st_ref = state_from_ring_ref(syms, t, kS, 32u);
+        const uint32_t r1 = st_ref * kSyAvK[t & 3u];
+        const uint32_t u_ref = (r1 & 0x87878787u) * 0x11u + r1;
+        const uint32_t r = t >> 2;
+        const uint32_t c0 = (t & 3u) << 2;
+        for (uint32_t v = 0u; v < 4u; ++v) {
+          const int32_t q_u8 = static_cast<int32_t>((u_ref >> (8u * v)) & 0xFFu);
+          const int32_t got_i8 = static_cast<int32_t>(dec_i8[r * 16u + c0 + v]);
+          assert(got_i8 == q_u8 - 128);
+        }
+      }
+    }
+  }
+
+  // Test t3p5 (L=24, kS_c=6, W_c=12 + planar f_bits=2 W_f=16) across 16 random tiles.
+  for (int trial = 0; trial < 16; ++trial) {
+    std::vector<uint32_t> c_syms(64u);
+    for (uint32_t t = 0u; t < 64u; ++t) c_syms[t] = next_u32() & 0x3Fu;
+    auto wc = pack_ring_ref(c_syms, 6u);
+    assert(wc.size() == 12u);
+
+    std::vector<uint32_t> tile(28u, 0u);
+    std::memcpy(tile.data(), wc.data(), 12u * sizeof(uint32_t));
+    uint8_t fine_raw[64][4];
+    for (uint32_t r = 0u; r < 16u; ++r) {
+      uint32_t fw = 0u;
+      for (uint32_t p = 0u; p < 4u; ++p) {
+        const uint32_t t = (r << 2) | p;
+        for (uint32_t v = 0u; v < 4u; ++v) {
+          const uint8_t f = static_cast<uint8_t>(next_u32() & 3u);
+          fine_raw[t][v] = f;
+          fw |= static_cast<uint32_t>(f) << (8u * v + 2u * p);
+        }
+      }
+      tile[12u + r] = fw;
+    }
+
+    int8_t dec_i8[256];
+    decode_tile_i8_host(3u, tile.data(), dec_i8);
+    for (uint32_t t = 0u; t < 64u; ++t) {
+      const uint32_t xc_ref = state_from_ring_ref(c_syms, t, 6u, 24u);
+      const uint32_t A = xc_ref * kSplitK0[t & 3u];
+      const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+      const uint32_t r = t >> 2;
+      const uint32_t c0 = (t & 3u) << 2;
+      for (uint32_t v = 0u; v < 4u; ++v) {
+        const int32_t cb = static_cast<int32_t>((c >> (8u * v)) & 0xFFu);
+        const int32_t q_u8 = cb + 4 * static_cast<int32_t>(fine_raw[t][v]);
+        assert(q_u8 >= 0 && q_u8 <= 42);
+        const int32_t got_i8 = static_cast<int32_t>(dec_i8[r * 16u + c0 + v]);
+        assert(got_i8 == q_u8 - 21);
+      }
+    }
+  }
+}
+
+void test_quantized_x_bias_identity() {
+  // Verify exact algebraic identity:
+  //   sum_{k=0..127} (x_d * x_q8[k]) * s_eff * (q_u8[k] - centre)
+  //   == s_eff * (x_d * sum_k (x_q8[k] * w_i8[k]) + (128 - centre) * (x_d * sum_k x_q8[k]))
+  uint64_t rng = 0x13579BDF2468ACE0ull;
+  auto next_i = [&]() -> int32_t {
+    rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<int32_t>((rng >> 33) % 255u) - 127;
+  };
+  for (int trial = 0; trial < 64; ++trial) {
+    const float x_d = 0.0137f * static_cast<float>(1 + (trial % 7));
+    const float s_eff = 0.0209f * static_cast<float>(1 + (trial % 5));
+    int8_t x_q8[128];
+    int32_t qsum = 0;
+    for (int k = 0; k < 128; ++k) {
+      x_q8[k] = static_cast<int8_t>(next_i());
+      qsum += static_cast<int32_t>(x_q8[k]);
+    }
+    int32_t idot = 0;
+    double ref = 0.0;
+    for (int k = 0; k < 128; ++k) {
+      const int32_t q_u8 = static_cast<int32_t>((rng = rng * 6364136223846793005ull + 1ull, (rng >> 56) & 0xFFu));
+      const int32_t w_i8 = q_u8 - 128;
+      idot += static_cast<int32_t>(x_q8[k]) * w_i8;
+      ref += (static_cast<double>(x_d) * static_cast<double>(x_q8[k])) *
+             static_cast<double>(s_eff) * (static_cast<double>(q_u8) - static_cast<double>(kSyAvCentre));
+    }
+    const float got = s_eff * (x_d * static_cast<float>(idot) + kSyAvBiasI8 * (x_d * static_cast<float>(qsum)));
+    const double err = std::abs(static_cast<double>(got) - ref);
+    assert(err < 1e-4);
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_header_parse_and_reject();
+  test_ring_and_swar_bit_exact();
+  test_quantized_x_bias_identity();
+  return 0;
+}
