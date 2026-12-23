@@ -935,7 +935,7 @@ __kernel void k_muse_lm_head_2b_score_gather(
   }
 }
 
-// Batched 2-bit Lloyd-Max score using TRUE Xe2 XMX DPAS.8x8 FP16 + coalesced uint4 bit-planes!
+// Batched 2-bit Lloyd-Max score using TRUE Xe2 XMX DPAS.8x8 FP16!
 // Grid: ((V + 63) / 64, 1, 1), Local: 128 (4 N-tiles x 2 M-halves, 16 rows/sg -> M<=32).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_lm_head_2b_score_batch(
@@ -953,80 +953,52 @@ __kernel void k_muse_lm_head_2b_score_batch(
   int lane = tid & 15;
   int n_grp = sg & 3;   // 4 N-tiles = 64 vocab rows
   int m_grp = sg >> 2;  // 2 M-halves = 32 tokens
-  int rn = n_grp * 16 + lane;
-  int gn = wg_n + rn;
+  int gn = wg_n + n_grp * 16 + lane;
   int active = (gn < V);
   int m_eff = min(32, M);
   int m_base = m_grp * 16;
   int m_rem = max(0, min(16, m_eff - m_base));
   int nblk = words_per_row;
   int K = nblk << 5;
+  __global const uint* p0 = active ? (plane0 + (size_t)gn * (size_t)nblk) : 0;
+  __global const uint* p1 = active ? (plane1 + (size_t)gn * (size_t)nblk) : 0;
   float rsc = active ? ze_f16_to_f32(row_scale[gn]) : 0.0f;
 
-  // 8 KiB X + 2.5 KiB bank-conflict-free bit-plane tiles = 10.5 KiB SLM; 4x fewer barriers!
-  __local ushort sX[32][128];
-  __local uint sP0[64][5];
-  __local uint sP1[64][5];
+  __local ushort sX[32][32];
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
-  for (int kb = 0; kb < nblk; kb += 4) {
-    int j_cnt = min(4, nblk - kb);
-    int k_cnt = j_cnt << 5;
-    for (int idx = tid; idx < m_eff * 128; idx += 128) {
-      int m = idx >> 7;
-      int k = idx & 127;
-      sX[m][k] = (k < k_cnt) ? x_f16[(size_t)m * (size_t)K + (size_t)((kb << 5) + k)] : (ushort)0;
-    }
-    int pr = tid & 63;
-    int is_p1 = tid >> 6;
-    int p_gn = wg_n + pr;
-    uint4 pv = (uint4)(0u);
-    if (p_gn < V) {
-      __global const uint* ps = (is_p1 ? plane1 : plane0) + (size_t)p_gn * (size_t)nblk + (size_t)kb;
-      if (j_cnt == 4) {
-        pv = vload4(0, ps);
-      } else {
-        pv.x = (j_cnt > 0) ? ps[0] : 0u;
-        pv.y = (j_cnt > 1) ? ps[1] : 0u;
-        pv.z = (j_cnt > 2) ? ps[2] : 0u;
-      }
-    }
-    if (is_p1) {
-      sP1[pr][0] = pv.x; sP1[pr][1] = pv.y; sP1[pr][2] = pv.z; sP1[pr][3] = pv.w;
-    } else {
-      sP0[pr][0] = pv.x; sP0[pr][1] = pv.y; sP0[pr][2] = pv.z; sP0[pr][3] = pv.w;
+  for (int b = 0; b < nblk; ++b) {
+    for (int idx = tid; idx < m_eff * 32; idx += 128) {
+      int m = idx >> 5, k = idx & 31;
+      sX[m][k] = x_f16[(size_t)m * (size_t)K + (size_t)(b * 32 + k)];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
-      __attribute__((opencl_unroll_hint(1)))
-      for (int jb = 0; jb < j_cnt; ++jb) {
-        uint sw = sP0[rn][jb];
-        uint mw = sP1[rn][jb];
-        int k_off = jb << 5;
+      uint sw = p0[b];
+      uint mw = p1[b];
+      #pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        int j0 = h * 8;
+        uint b_arr[8];
         #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          int j0 = h * 8;
-          uint b_arr[8];
-          #pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            int jj = j0 + j;
-            uint li = ((sw >> (jj * 2)) & 3u) | (((mw >> (jj * 2)) & 3u) << 2u);
-            b_arr[j] = ze_lm2b_pair_fp16x2(li);
-          }
-          int8 bv = as_int8((uint8)(b_arr[0], b_arr[1], b_arr[2], b_arr[3],
-                                    b_arr[4], b_arr[5], b_arr[6], b_arr[7]));
-          int kc = k_off + h * 16 + lane;
-          short8 a0 = as_short8((ushort8)(
-              sX[m_base+0][kc], sX[m_base+1][kc], sX[m_base+2][kc], sX[m_base+3][kc],
-              sX[m_base+4][kc], sX[m_base+5][kc], sX[m_base+6][kc], sX[m_base+7][kc]));
-          acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bv, acc0);
-          if (m_rem > 8) {
-            short8 a1 = as_short8((ushort8)(
-                sX[m_base+8][kc],  sX[m_base+9][kc],  sX[m_base+10][kc], sX[m_base+11][kc],
-                sX[m_base+12][kc], sX[m_base+13][kc], sX[m_base+14][kc], sX[m_base+15][kc]));
-            acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bv, acc1);
-          }
+        for (int j = 0; j < 8; ++j) {
+          int jj = j0 + j;
+          uint li = ((sw >> (jj * 2)) & 3u) | (((mw >> (jj * 2)) & 3u) << 2u);
+          b_arr[j] = ze_lm2b_pair_fp16x2(li);
+        }
+        int8 bv = as_int8((uint8)(b_arr[0], b_arr[1], b_arr[2], b_arr[3],
+                                  b_arr[4], b_arr[5], b_arr[6], b_arr[7]));
+        int kc = h * 16 + lane;
+        short8 a0 = as_short8((ushort8)(
+            sX[m_base+0][kc], sX[m_base+1][kc], sX[m_base+2][kc], sX[m_base+3][kc],
+            sX[m_base+4][kc], sX[m_base+5][kc], sX[m_base+6][kc], sX[m_base+7][kc]));
+        acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bv, acc0);
+        if (m_rem > 8) {
+          short8 a1 = as_short8((ushort8)(
+              sX[m_base+8][kc],  sX[m_base+9][kc],  sX[m_base+10][kc], sX[m_base+11][kc],
+              sX[m_base+12][kc], sX[m_base+13][kc], sX[m_base+14][kc], sX[m_base+15][kc]));
+          acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bv, acc1);
         }
       }
     }
