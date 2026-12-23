@@ -16031,21 +16031,26 @@ class MuseGlimmerEngine {
             const bool use_mlp_iu4 = can_fitq2_iu4(K_pad, false) &&
                                      (k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4 != nullptr ||
                                       k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4 != nullptr);
+            static const bool kForceFitq2MlpM64 = []() {
+              const char* e = std::getenv("ANNUL_FITQ2_MLP_M64");
+              return (e != nullptr && e[0] != '\0' && e[0] != '0');
+            }();
             const GpuKernelInfo* fk = (M == 1) ? k_.fitq2_t3_mlp_gu_swiglu_m1
                                                : k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16;
             int32_t fm_tile = (M == 1) ? 1 : 16;
             uint16_t f_bx = 256u;
             if (use_mlp_iu4) {
-              if (k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4 != nullptr) {
-                fk = k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4;
-                fm_tile = 128;
-                f_bx = 512u;
-              } else {
+              if ((kForceFitq2MlpM64 || k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4 == nullptr) &&
+                  k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4 != nullptr) {
                 fk = k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4;
                 fm_tile = 64;
                 f_bx = 256u;
+              } else {
+                fk = k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4;
+                fm_tile = 128;
+                f_bx = 512u;
               }
-            } else if (M >= 128 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128 != nullptr) {
+            } else if (M >= 128 && !kForceFitq2MlpM64 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128 != nullptr) {
               fk = k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128;
               fm_tile = 128;
               f_bx = 512u;
