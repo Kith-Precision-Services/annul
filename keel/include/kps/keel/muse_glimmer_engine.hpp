@@ -3917,9 +3917,11 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* had128s4_mlp_gu_swiglu_m1_q8 = nullptr;
     const GpuKernelInfo* had128s4_mlp_gu_swiglu_iu4 = nullptr;
     const GpuKernelInfo* had128s4_mlp_gu_swiglu64_iu4 = nullptr;
+    const GpuKernelInfo* had128s4_mlp_gu_swiglu64_i8 = nullptr;
     const GpuKernelInfo* had128s4_wmma16_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma32_int8 = nullptr;
     const GpuKernelInfo* had128s4_wmma64_int8 = nullptr;
+    const GpuKernelInfo* had128s4_wmma64x128_i8 = nullptr;
     const GpuKernelInfo* had128s4_wmma64x128_iu4 = nullptr;
     const GpuKernelInfo* had128s4_wmma128x128_iu4 = nullptr;
     const GpuKernelInfo* fwht128_f16 = nullptr;
@@ -4150,6 +4152,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_post_res_pre_norm_had128", k_.post_res_pre_norm_had128);
     (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu_iu4", k_.had128s4_mlp_gu_swiglu_iu4);
     (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu64_iu4", k_.had128s4_mlp_gu_swiglu64_iu4);
+    (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu64_i8", k_.had128s4_mlp_gu_swiglu64_i8);
+    (void)try_find_sub("k_muse_had128s4_wmma64x128_i8", k_.had128s4_wmma64x128_i8);
     (void)try_find_sub("k_muse_had128s4_wmma64x128_iu4", k_.had128s4_wmma64x128_iu4);
     (void)try_find_sub("k_muse_kv_clone_2d", k_.kv_clone_2d);
     (void)try_find_sub("k_muse_kv_clone_ring", k_.kv_clone_ring);
@@ -8553,12 +8557,28 @@ class MuseGlimmerEngine {
 
       // 2. First active layer pre-attention centered RMSNorm (+ Q8_1 or fused Had128 quant)
       const float iu4_clip = (opts_.prefill_iu4_clip > 0.0f) ? opts_.prefill_iu4_clip : 0.90f;
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+      static const int32_t env_had128_iu4_min_m = []() -> int32_t {
+        if (const char* v = std::getenv("ANNUL_HAD128_IU4_MIN_M"); v && *v) {
+          return std::atoi(v);
+        }
+        if (const char* v = std::getenv("ANNUL_TREE_IU4_ROWS"); v && *v) {
+          return std::atoi(v);
+        }
+        return 0;
+      }();
+#endif
       auto can_had128_iu4 = [&](int32_t K_dim, bool has_lora) -> bool {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+        const int32_t tree_min_m = (env_had128_iu4_min_m > 0)
+            ? env_had128_iu4_min_m
+            : ((k_.had128s4_wmma64x128_i8 != nullptr) ? 128 : 64);
+        const int32_t std_min_m = (env_had128_iu4_min_m > 128) ? env_had128_iu4_min_m : 128;
         return had128s4_iu4_kernels_ready_ &&
                (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify) &&
-               M >= (mode == ForwardMode::TreeVerify ? 64 : 128) &&
+               M >= (mode == ForwardMode::TreeVerify ? tree_min_m : std_min_m) &&
                (K_dim % 128 == 0) && !has_lora;
 #else
         (void)K_dim; (void)has_lora;
@@ -8806,7 +8826,10 @@ class MuseGlimmerEngine {
           return emit(kern, gx, 1, 1, bx, 1, 1, push_m_args);
 #endif
         }
-        return emit(k_.had128s4_wmma64_int8,
+        const GpuKernelInfo* k64 = (k_.had128s4_wmma64x128_i8 != nullptr)
+            ? k_.had128s4_wmma64x128_i8
+            : k_.had128s4_wmma64_int8;
+        return emit(k64,
                     static_cast<uint32_t>((N_dim + 127) / 128),
                     static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1, push_m_args);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -10185,13 +10208,21 @@ class MuseGlimmerEngine {
 #endif
         } else {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-          const bool use_fused_gu_swiglu =
+          const bool mlp_can_fuse_base =
               (dl.mlp_gu.kind == DevMatKind::Had128S4H75) &&
               (dl.mlp_down.kind == DevMatKind::Had128S4H75) &&
-              (k_.had128s4_mlp_gu_swiglu_iu4 != nullptr) &&
-              can_had128_iu4(D, rt_has_mlp_gu || ss_has_mlp_gu) &&
+              !rt_has_mlp_gu && !ss_has_mlp_gu &&
               !rt_has_mlp_down && !ss_has_mlp_down &&
               (H % 128 == 0) && ((D % 128) == 0);
+          const bool use_fused_gu_swiglu =
+              mlp_can_fuse_base &&
+              (k_.had128s4_mlp_gu_swiglu_iu4 != nullptr) &&
+              can_had128_iu4(D, false);
+          const bool use_fused_gu_swiglu_i8 =
+              !use_fused_gu_swiglu &&
+              mlp_can_fuse_base &&
+              (M > 32) &&
+              (k_.had128s4_mlp_gu_swiglu64_i8 != nullptr);
           if (use_fused_gu_swiglu) {
             const uint64_t x_gs_va = sc_va(sc_.act_q8_d_off) +
                                      static_cast<size_t>(M) * static_cast<size_t>(D >> 7) * sizeof(float);
@@ -10228,6 +10259,44 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(D, err) && kp.push<float>(iu4_clip, err);
                       }) ||
                 !emit_had128s4_gemm(dl.mlp_down, /*use_iu4=*/true,
+                                    sc_va(sc_.mlp_q8_qs_off), sc_va(sc_.mlp_q8_d_off), mlp_gs_va,
+                                    sc_va(sc_.delta_off), 0, sc_va(sc_.mlp_gu_off))) {
+              return false;
+            }
+          } else if (use_fused_gu_swiglu_i8) {
+            const uint64_t x_gs_va = sc_va(sc_.act_q8_d_off) +
+                                     static_cast<size_t>(M) * static_cast<size_t>(D >> 7) * sizeof(float);
+            const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) +
+                                       static_cast<size_t>(M) * static_cast<size_t>(H >> 7) * sizeof(float);
+            const uint32_t qgx = static_cast<uint32_t>(((D >> 7) + 7) / 8);
+            const bool q_ok = had128_mlp_ready ? true :
+                emit(k_.quant_x_had128_q8_gsum, qgx, static_cast<uint32_t>(M), 1, 256, 1, 1,
+                     [&](GpuArgPacker& kp) {
+                       return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
+                              kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                              kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                              kp.push_ptr(x_gs_va, err) &&
+                              kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err);
+                     });
+            if (!q_ok ||
+                !emit(k_.had128s4_mlp_gu_swiglu64_i8,
+                      static_cast<uint32_t>(H / 128),
+                      static_cast<uint32_t>((M + 63) / 64), 1,
+                      512, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(dl.mlp_gu.va, err) &&
+                               kp.push_ptr(dl.mlp_gu.sc_va, err) &&
+                               kp.push<int32_t>(dl.mlp_gu.sc_stride, err) &&
+                               kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.act_q8_d_off), err) &&
+                               kp.push_ptr(x_gs_va, err) &&
+                               kp.push_ptr(sc_va(sc_.mlp_q8_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.mlp_q8_d_off), err) &&
+                               kp.push_ptr(mlp_gs_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(H, err) &&
+                               kp.push<int32_t>(D, err);
+                      }) ||
+                !emit_had128s4_gemm(dl.mlp_down, /*use_iu4=*/false,
                                     sc_va(sc_.mlp_q8_qs_off), sc_va(sc_.mlp_q8_d_off), mlp_gs_va,
                                     sc_va(sc_.delta_off), 0, sc_va(sc_.mlp_gu_off))) {
               return false;
@@ -10285,10 +10354,7 @@ class MuseGlimmerEngine {
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
             const uint64_t mlp_gs_va = sc_va(sc_.mlp_q8_d_off) +
                                        static_cast<size_t>(M) * static_cast<size_t>(H >> 7) * sizeof(float);
-            const bool use_iu4_dn = had128s4_iu4_kernels_ready_ &&
-                                    (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify) &&
-                                    M >= (mode == ForwardMode::TreeVerify ? 64 : 128) &&
-                                    (H % 128 == 0) && !rt_has_mlp_down && !ss_has_mlp_down;
+            const bool use_iu4_dn = can_had128_iu4(H, rt_has_mlp_down || ss_has_mlp_down);
             const bool sw_ok = use_iu4_dn
                 ? emit(k_.swiglu_had128_s4_gsum, gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
                        [&](GpuArgPacker& kp) {

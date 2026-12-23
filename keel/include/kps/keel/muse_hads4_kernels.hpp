@@ -2618,6 +2618,490 @@ extern "C" __global__ void __launch_bounds__(512) k_muse_had128s4_mlp_gu_swiglu6
     }
   }
 }
+
+// Exact INT8-activation 64x128 kernels using even/odd v_perm deinterleave + packed 4-bit sB + wmma_iu8.
+static __device__ __forceinline__ void muse_deinterleave_i8x16_u2(
+    uint4 x, uint2& ev, uint2& od) noexcept {
+  ev.x = __builtin_amdgcn_perm(x.y, x.x, 0x06040200u);
+  od.x = __builtin_amdgcn_perm(x.y, x.x, 0x07050301u);
+  ev.y = __builtin_amdgcn_perm(x.w, x.z, 0x06040200u);
+  od.y = __builtin_amdgcn_perm(x.w, x.z, 0x07050301u);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_had128s4_wmma64x128_i8(
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ x_gsum,
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_res) {
+  using kps::keel::gpu_compat::i32_vec4_t;
+  using kps::keel::gpu_compat::i32_vec8_t;
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * 128;
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 64;
+  if (tile_m >= M || tile_n >= N) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t wm = (wave >> 2) * 32;
+  const int32_t wn = (wave & 3) * 32;
+
+  __shared__ uint4 sA_ev[64][5];
+  __shared__ uint4 sA_od[64][5];
+  __shared__ uint4 sB[128][5];
+  __shared__ float sAd[64];
+  __shared__ float sAg[64];
+  __shared__ float sBd[128];
+
+  f32_vec8_t acc[2][2];
+#pragma unroll
+  for (int32_t i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int32_t j = 0; j < 2; ++j) acc[i][j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  }
+
+  const int32_t n_grp = K >> 7;
+  const size_t w_row_bytes = static_cast<size_t>(K >> 1);
+  const size_t x_row_bytes = static_cast<size_t>(K);
+  const int32_t ar = tid >> 2;
+  const int32_t ac = tid & 3;
+  const int32_t ra0 = wm + l16;
+  const int32_t ra1 = wm + 16 + l16;
+  const int32_t rb0 = wn + l16;
+  const int32_t rb1 = wn + 16 + l16;
+  const bool full_fast = (tile_m + 64 <= M) && (tile_n + 128 <= N) &&
+                         ((n_grp & 3) == 0) && ((sc_stride & 3) == 0) &&
+                         (((reinterpret_cast<uintptr_t>(x_qd) | reinterpret_cast<uintptr_t>(x_gsum)) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(w_sc) & 7u) == 0u);
+
+  auto to_i32x4 = [](uint4 u) __attribute__((always_inline)) -> i32_vec4_t {
+    return i32_vec4_t{static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                      static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
+  };
+
+  auto run_k_loop = [&](auto full_fast_tag) __attribute__((always_inline)) {
+    constexpr bool kFast = (sizeof(full_fast_tag) == 1);
+    const int8_t* x_ptr = (kFast || tile_m + ar < M)
+        ? (x_q8 + static_cast<size_t>(tile_m + ar) * x_row_bytes + (static_cast<size_t>(ac) << 5)) : nullptr;
+    const uint8_t* w_ptr0 = (kFast || tile_n + ar < N)
+        ? (w_q4 + static_cast<size_t>(tile_n + ar) * w_row_bytes + (static_cast<size_t>(ac) << 4)) : nullptr;
+    const uint8_t* w_ptr1 = (kFast || tile_n + 64 + ar < N)
+        ? (w_q4 + static_cast<size_t>(tile_n + 64 + ar) * w_row_bytes + (static_cast<size_t>(ac) << 4)) : nullptr;
+    const float* xd_ptr = (tid < 64 && (kFast || tile_m + tid < M))
+        ? (x_qd + static_cast<size_t>(tile_m + tid) * n_grp) : nullptr;
+    const float* xg_ptr = (tid < 64 && (kFast || tile_m + tid < M))
+        ? (x_gsum + static_cast<size_t>(tile_m + tid) * n_grp) : nullptr;
+    const uint16_t* wd_ptr = (tid >= 128 && tid < 256 && (kFast || tile_n + (tid - 128) < N))
+        ? (w_sc + static_cast<size_t>(tile_n + (tid - 128)) * sc_stride) : nullptr;
+
+    uint4 vx0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vx1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vb0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vb1 = make_uint4(0u, 0u, 0u, 0u);
+    float rxd[4] = {0.f, 0.f, 0.f, 0.f};
+    float rxg[4] = {0.f, 0.f, 0.f, 0.f};
+    uint16_t rwd[4] = {0u, 0u, 0u, 0u};
+
+    auto fetch_ab = [&](int32_t g) __attribute__((always_inline)) {
+      const size_t g_off_x = static_cast<size_t>(g) * 128u;
+      const size_t g_off_w = static_cast<size_t>(g) * 64u;
+      if constexpr (kFast) {
+        vx0 = *reinterpret_cast<const uint4*>(x_ptr + g_off_x);
+        vx1 = *reinterpret_cast<const uint4*>(x_ptr + g_off_x + 16u);
+        vb0 = muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(w_ptr0 + g_off_w));
+        vb1 = muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(w_ptr1 + g_off_w));
+      } else {
+        vx0 = x_ptr ? *reinterpret_cast<const uint4*>(x_ptr + g_off_x) : make_uint4(0u, 0u, 0u, 0u);
+        vx1 = x_ptr ? *reinterpret_cast<const uint4*>(x_ptr + g_off_x + 16u) : make_uint4(0u, 0u, 0u, 0u);
+        vb0 = w_ptr0 ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(w_ptr0 + g_off_w)) : make_uint4(0u, 0u, 0u, 0u);
+        vb1 = w_ptr1 ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(w_ptr1 + g_off_w)) : make_uint4(0u, 0u, 0u, 0u);
+      }
+    };
+    auto fetch_sc4 = [&](int32_t g0) __attribute__((always_inline)) {
+      if (tid < 64) {
+        if constexpr (kFast) {
+          const float4 d4 = *reinterpret_cast<const float4*>(xd_ptr + g0);
+          const float4 g4 = *reinterpret_cast<const float4*>(xg_ptr + g0);
+          rxd[0] = d4.x; rxd[1] = d4.y; rxd[2] = d4.z; rxd[3] = d4.w;
+          rxg[0] = g4.x; rxg[1] = g4.y; rxg[2] = g4.z; rxg[3] = g4.w;
+        } else {
+#pragma unroll
+          for (int32_t s = 0; s < 4; ++s) {
+            const int32_t gs = g0 + s;
+            const bool ok = (xd_ptr != nullptr && gs < n_grp);
+            rxd[s] = ok ? xd_ptr[gs] : 0.f;
+            rxg[s] = ok ? xg_ptr[gs] : 0.f;
+          }
+        }
+      } else if (tid >= 128 && tid < 256) {
+        if constexpr (kFast) {
+          const uint2 w2 = *reinterpret_cast<const uint2*>(wd_ptr + g0);
+          const uint16_t* wp = reinterpret_cast<const uint16_t*>(&w2);
+          rwd[0] = wp[0]; rwd[1] = wp[1]; rwd[2] = wp[2]; rwd[3] = wp[3];
+        } else {
+#pragma unroll
+          for (int32_t s = 0; s < 4; ++s) {
+            const int32_t gs = g0 + s;
+            rwd[s] = (wd_ptr != nullptr && gs < n_grp) ? wd_ptr[gs] : 0u;
+          }
+        }
+      }
+    };
+
+    if (n_grp > 0) {
+      fetch_ab(0);
+      fetch_sc4(0);
+    }
+#pragma unroll 1
+    for (int32_t g = 0; g < n_grp; ++g) {
+      uint2 ev0, od0, ev1, od1;
+      muse_deinterleave_i8x16_u2(vx0, ev0, od0);
+      muse_deinterleave_i8x16_u2(vx1, ev1, od1);
+      sA_ev[ar][ac] = make_uint4(ev0.x, ev0.y, ev1.x, ev1.y);
+      sA_od[ar][ac] = make_uint4(od0.x, od0.y, od1.x, od1.y);
+      sB[ar][ac] = make_uint4(vb0.x ^ 0x88888888u, vb0.y ^ 0x88888888u,
+                              vb0.z ^ 0x88888888u, vb0.w ^ 0x88888888u);
+      sB[64 + ar][ac] = make_uint4(vb1.x ^ 0x88888888u, vb1.y ^ 0x88888888u,
+                                   vb1.z ^ 0x88888888u, vb1.w ^ 0x88888888u);
+      const int32_t sp = g & 3;
+      if (tid < 64) {
+        sAd[tid] = rxd[sp];
+        sAg[tid] = -15.0f * rxg[sp];
+      } else if (tid >= 128 && tid < 256) {
+        sBd[tid - 128] = dev_f16_to_f32(rwd[sp]);
+      }
+      __syncthreads();
+
+      if (g + 1 < n_grp) {
+        fetch_ab(g + 1);
+        if (((g + 1) & 3) == 0) fetch_sc4(g + 1);
+      }
+
+      i32_vec8_t z00 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t z01 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t z10 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t z11 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+      for (int32_t u = 0; u < 4; ++u) {
+        const uint4 ub0 = sB[rb0][u];
+        const uint4 ub1 = sB[rb1][u];
+        {
+          const i32_vec4_t a0 = to_i32x4(sA_ev[ra0][u]);
+          const i32_vec4_t a1 = to_i32x4(sA_ev[ra1][u]);
+          const i32_vec4_t b0 = {static_cast<int32_t>(ub0.x & 0x0F0F0F0Fu), static_cast<int32_t>(ub0.y & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>(ub0.z & 0x0F0F0F0Fu), static_cast<int32_t>(ub0.w & 0x0F0F0F0Fu)};
+          const i32_vec4_t b1 = {static_cast<int32_t>(ub1.x & 0x0F0F0F0Fu), static_cast<int32_t>(ub1.y & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>(ub1.z & 0x0F0F0F0Fu), static_cast<int32_t>(ub1.w & 0x0F0F0F0Fu)};
+          z00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0, z00);
+          z01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b1, z01);
+          z10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b0, z10);
+          z11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1, z11);
+        }
+        {
+          const i32_vec4_t a0 = to_i32x4(sA_od[ra0][u]);
+          const i32_vec4_t a1 = to_i32x4(sA_od[ra1][u]);
+          const i32_vec4_t b0 = {static_cast<int32_t>((ub0.x >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ub0.y >> 4u) & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>((ub0.z >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ub0.w >> 4u) & 0x0F0F0F0Fu)};
+          const i32_vec4_t b1 = {static_cast<int32_t>((ub1.x >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ub1.y >> 4u) & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>((ub1.z >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ub1.w >> 4u) & 0x0F0F0F0Fu)};
+          z00 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b0, z00);
+          z01 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b1, z01);
+          z10 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b0, z10);
+          z11 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b1, z11);
+        }
+      }
+
+      const float bd0 = sBd[wn + l16];
+      const float bd1 = sBd[wn + 16 + l16];
+#pragma unroll
+      for (int32_t k = 0; k < 8; ++k) {
+        const int32_t mr0 = wm + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+        const int32_t mr1 = mr0 + 16;
+        const float ad0 = sAd[mr0], ag0 = sAg[mr0];
+        const float ad1 = sAd[mr1], ag1 = sAg[mr1];
+        acc[0][0][k] = fmaf(ad0 * bd0, static_cast<float>(z00[k]) + ag0, acc[0][0][k]);
+        acc[0][1][k] = fmaf(ad0 * bd1, static_cast<float>(z01[k]) + ag0, acc[0][1][k]);
+        acc[1][0][k] = fmaf(ad1 * bd0, static_cast<float>(z10[k]) + ag1, acc[1][0][k]);
+        acc[1][1][k] = fmaf(ad1 * bd1, static_cast<float>(z11[k]) + ag1, acc[1][1][k]);
+      }
+      if (g + 1 < n_grp) __syncthreads();
+    }
+  };
+  struct BoolTrue { char _[1]; };
+  struct BoolFalse { char _[2]; };
+  if (full_fast) run_k_loop(BoolTrue{});
+  else run_k_loop(BoolFalse{});
+
+#pragma unroll
+  for (int32_t j = 0; j < 2; ++j) {
+    const int32_t out_n = tile_n + wn + j * 16 + l16;
+    if (out_n >= N) continue;
+#pragma unroll
+    for (int32_t i = 0; i < 2; ++i) {
+#pragma unroll
+      for (int32_t k = 0; k < 8; ++k) {
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+        if (out_m < M) {
+          float& dst = y[static_cast<size_t>(out_m) * N + out_n];
+          dst = add_res ? (dst + acc[i][j][k]) : acc[i][j][k];
+        }
+      }
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(512) k_muse_had128s4_mlp_gu_swiglu64_i8(
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ x_gsum,
+    int8_t* __restrict__ out_q8,
+    float* __restrict__ out_d,
+    float* __restrict__ out_gsum,
+    int32_t M,
+    int32_t H,
+    int32_t K) {
+  using kps::keel::gpu_compat::i32_vec4_t;
+  using kps::keel::gpu_compat::i32_vec8_t;
+  const int32_t g_out = static_cast<int32_t>(blockIdx.x);
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 64;
+  const int32_t tile_n_g = g_out * 128;
+  const int32_t tile_n_u = H + tile_n_g;
+  if (tile_m >= M || tile_n_g >= H) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t wm = (wave >> 3) * 32;
+  const int32_t wn = (wave & 7) * 16;
+
+  __shared__ union {
+    struct {
+      uint4 sA_ev[64][5];
+      uint4 sA_od[64][5];
+      uint4 sBg[128][5];
+      uint4 sBu[128][5];
+      float sAd[64];
+      float sAg[64];
+      float sBdg[128];
+      float sBdu[128];
+    } ab;
+    float sY[64][128];
+  } smem;
+
+  f32_vec8_t acc_g0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc_g1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc_u0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc_u1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const int32_t n_grp = K >> 7;
+  const size_t w_row_bytes = static_cast<size_t>(K >> 1);
+  const size_t x_row_bytes = static_cast<size_t>(K);
+  const int32_t ar = tid >> 2;
+  const int32_t ac = tid & 3;
+  const int32_t xr = tid >> 3;
+  const int32_t xc = tid & 7;
+  const int32_t ra0 = wm + l16;
+  const int32_t ra1 = wm + 16 + l16;
+  const int32_t rb = wn + l16;
+  const bool full_fast = (tile_m + 64 <= M) && (tile_n_g + 128 <= H) &&
+                         ((n_grp & 3) == 0) && ((sc_stride & 3) == 0) &&
+                         (((reinterpret_cast<uintptr_t>(x_qd) | reinterpret_cast<uintptr_t>(x_gsum)) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(w_sc) & 7u) == 0u);
+
+  auto to_i32x4 = [](uint4 u) __attribute__((always_inline)) -> i32_vec4_t {
+    return i32_vec4_t{static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                      static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
+  };
+
+  auto run_fused_k = [&](auto full_fast_tag) __attribute__((always_inline)) {
+    constexpr bool kFast = (sizeof(full_fast_tag) == 1);
+    const int8_t* x_ptr = (kFast || tile_m + xr < M)
+        ? (x_q8 + static_cast<size_t>(tile_m + xr) * x_row_bytes + (static_cast<size_t>(xc) << 4)) : nullptr;
+    const uint8_t* wg_ptr = (kFast || tile_n_g + ar < H)
+        ? (w_q4 + static_cast<size_t>(tile_n_g + ar) * w_row_bytes + (static_cast<size_t>(ac) << 4)) : nullptr;
+    const uint8_t* wu_ptr = (kFast || tile_n_g + ar < H)
+        ? (w_q4 + static_cast<size_t>(tile_n_u + ar) * w_row_bytes + (static_cast<size_t>(ac) << 4)) : nullptr;
+    const float* xd_ptr = (tid < 64 && (kFast || tile_m + tid < M))
+        ? (x_qd + static_cast<size_t>(tile_m + tid) * n_grp) : nullptr;
+    const float* xg_ptr = (tid < 64 && (kFast || tile_m + tid < M))
+        ? (x_gsum + static_cast<size_t>(tile_m + tid) * n_grp) : nullptr;
+    const uint16_t* wdg_ptr = (tid >= 128 && tid < 256 && (kFast || tile_n_g + (tid - 128) < H))
+        ? (w_sc + static_cast<size_t>(tile_n_g + (tid - 128)) * sc_stride) : nullptr;
+    const uint16_t* wdu_ptr = (tid >= 256 && tid < 384 && (kFast || tile_n_g + (tid - 256) < H))
+        ? (w_sc + static_cast<size_t>(tile_n_u + (tid - 256)) * sc_stride) : nullptr;
+
+    uint4 vx = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vbg = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vbu = make_uint4(0u, 0u, 0u, 0u);
+    float rxd[4] = {0.f, 0.f, 0.f, 0.f};
+    float rxg[4] = {0.f, 0.f, 0.f, 0.f};
+    uint16_t rw[4] = {0u, 0u, 0u, 0u};
+
+    auto fetch_ab = [&](int32_t g) __attribute__((always_inline)) {
+      const size_t g_off_x = static_cast<size_t>(g) * 128u;
+      const size_t g_off_w = static_cast<size_t>(g) * 64u;
+      if constexpr (kFast) {
+        vx = *reinterpret_cast<const uint4*>(x_ptr + g_off_x);
+        vbg = muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(wg_ptr + g_off_w));
+        vbu = muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(wu_ptr + g_off_w));
+      } else {
+        vx = x_ptr ? *reinterpret_cast<const uint4*>(x_ptr + g_off_x) : make_uint4(0u, 0u, 0u, 0u);
+        vbg = wg_ptr ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(wg_ptr + g_off_w)) : make_uint4(0u, 0u, 0u, 0u);
+        vbu = wu_ptr ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(wu_ptr + g_off_w)) : make_uint4(0u, 0u, 0u, 0u);
+      }
+    };
+    auto fetch_sc4 = [&](int32_t g0) __attribute__((always_inline)) {
+      if (tid < 64) {
+        if constexpr (kFast) {
+          const float4 d4 = *reinterpret_cast<const float4*>(xd_ptr + g0);
+          const float4 g4 = *reinterpret_cast<const float4*>(xg_ptr + g0);
+          rxd[0] = d4.x; rxd[1] = d4.y; rxd[2] = d4.z; rxd[3] = d4.w;
+          rxg[0] = g4.x; rxg[1] = g4.y; rxg[2] = g4.z; rxg[3] = g4.w;
+        } else {
+#pragma unroll
+          for (int32_t s = 0; s < 4; ++s) {
+            const int32_t gs = g0 + s;
+            const bool ok = (xd_ptr != nullptr && gs < n_grp);
+            rxd[s] = ok ? xd_ptr[gs] : 0.f;
+            rxg[s] = ok ? xg_ptr[gs] : 0.f;
+          }
+        }
+      } else if (tid >= 128 && tid < 384) {
+        const uint16_t* wp_src = (tid < 256) ? wdg_ptr : wdu_ptr;
+        if constexpr (kFast) {
+          const uint2 w2 = *reinterpret_cast<const uint2*>(wp_src + g0);
+          const uint16_t* wp = reinterpret_cast<const uint16_t*>(&w2);
+          rw[0] = wp[0]; rw[1] = wp[1]; rw[2] = wp[2]; rw[3] = wp[3];
+        } else {
+#pragma unroll
+          for (int32_t s = 0; s < 4; ++s) {
+            const int32_t gs = g0 + s;
+            rw[s] = (wp_src != nullptr && gs < n_grp) ? wp_src[gs] : 0u;
+          }
+        }
+      }
+    };
+
+    if (n_grp > 0) {
+      fetch_ab(0);
+      fetch_sc4(0);
+    }
+#pragma unroll 1
+    for (int32_t g = 0; g < n_grp; ++g) {
+      uint2 xev, xod;
+      muse_deinterleave_i8x16_u2(vx, xev, xod);
+      reinterpret_cast<uint2*>(&smem.ab.sA_ev[xr][xc >> 1])[xc & 1] = xev;
+      reinterpret_cast<uint2*>(&smem.ab.sA_od[xr][xc >> 1])[xc & 1] = xod;
+      smem.ab.sBg[ar][ac] = make_uint4(vbg.x ^ 0x88888888u, vbg.y ^ 0x88888888u,
+                                       vbg.z ^ 0x88888888u, vbg.w ^ 0x88888888u);
+      smem.ab.sBu[ar][ac] = make_uint4(vbu.x ^ 0x88888888u, vbu.y ^ 0x88888888u,
+                                       vbu.z ^ 0x88888888u, vbu.w ^ 0x88888888u);
+      const int32_t sp = g & 3;
+      if (tid < 64) {
+        smem.ab.sAd[tid] = rxd[sp];
+        smem.ab.sAg[tid] = -15.0f * rxg[sp];
+      } else if (tid >= 128 && tid < 256) {
+        smem.ab.sBdg[tid - 128] = dev_f16_to_f32(rw[sp]);
+      } else if (tid >= 256 && tid < 384) {
+        smem.ab.sBdu[tid - 256] = dev_f16_to_f32(rw[sp]);
+      }
+      __syncthreads();
+
+      if (g + 1 < n_grp) {
+        fetch_ab(g + 1);
+        if (((g + 1) & 3) == 0) fetch_sc4(g + 1);
+      }
+
+      i32_vec8_t ig0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t ig1 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t iu0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t iu1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+      for (int32_t u = 0; u < 4; ++u) {
+        const uint4 ubg = smem.ab.sBg[rb][u];
+        const uint4 ubu = smem.ab.sBu[rb][u];
+        {
+          const i32_vec4_t a0 = to_i32x4(smem.ab.sA_ev[ra0][u]);
+          const i32_vec4_t a1 = to_i32x4(smem.ab.sA_ev[ra1][u]);
+          const i32_vec4_t bg = {static_cast<int32_t>(ubg.x & 0x0F0F0F0Fu), static_cast<int32_t>(ubg.y & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>(ubg.z & 0x0F0F0F0Fu), static_cast<int32_t>(ubg.w & 0x0F0F0F0Fu)};
+          const i32_vec4_t bu = {static_cast<int32_t>(ubu.x & 0x0F0F0F0Fu), static_cast<int32_t>(ubu.y & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>(ubu.z & 0x0F0F0F0Fu), static_cast<int32_t>(ubu.w & 0x0F0F0F0Fu)};
+          ig0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, bg, ig0);
+          iu0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, bu, iu0);
+          ig1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, bg, ig1);
+          iu1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, bu, iu1);
+        }
+        {
+          const i32_vec4_t a0 = to_i32x4(smem.ab.sA_od[ra0][u]);
+          const i32_vec4_t a1 = to_i32x4(smem.ab.sA_od[ra1][u]);
+          const i32_vec4_t bg = {static_cast<int32_t>((ubg.x >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ubg.y >> 4u) & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>((ubg.z >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ubg.w >> 4u) & 0x0F0F0F0Fu)};
+          const i32_vec4_t bu = {static_cast<int32_t>((ubu.x >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ubu.y >> 4u) & 0x0F0F0F0Fu),
+                                 static_cast<int32_t>((ubu.z >> 4u) & 0x0F0F0F0Fu), static_cast<int32_t>((ubu.w >> 4u) & 0x0F0F0F0Fu)};
+          ig0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, bg, ig0);
+          iu0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, bu, iu0);
+          ig1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, bg, ig1);
+          iu1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, bu, iu1);
+        }
+      }
+
+      const float bdg = smem.ab.sBdg[rb];
+      const float bdu = smem.ab.sBdu[rb];
+#pragma unroll
+      for (int32_t k = 0; k < 8; ++k) {
+        const int32_t mr0 = wm + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+        const int32_t mr1 = mr0 + 16;
+        const float ad0 = smem.ab.sAd[mr0], ag0 = smem.ab.sAg[mr0];
+        const float ad1 = smem.ab.sAd[mr1], ag1 = smem.ab.sAg[mr1];
+        acc_g0[k] = fmaf(ad0 * bdg, static_cast<float>(ig0[k]) + ag0, acc_g0[k]);
+        acc_u0[k] = fmaf(ad0 * bdu, static_cast<float>(iu0[k]) + ag0, acc_u0[k]);
+        acc_g1[k] = fmaf(ad1 * bdg, static_cast<float>(ig1[k]) + ag1, acc_g1[k]);
+        acc_u1[k] = fmaf(ad1 * bdu, static_cast<float>(iu1[k]) + ag1, acc_u1[k]);
+      }
+      if (g + 1 < n_grp) __syncthreads();
+    }
+  };
+  struct BoolTrue { char _[1]; };
+  struct BoolFalse { char _[2]; };
+  if (full_fast) run_fused_k(BoolTrue{});
+  else run_fused_k(BoolFalse{});
+
+  __syncthreads();
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    const int32_t mr0 = wm + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+    smem.sY[mr0][rb] = muse_silu(acc_g0[k]) * acc_u0[k];
+    smem.sY[mr0 + 16][rb] = muse_silu(acc_g1[k]) * acc_u1[k];
+  }
+  __syncthreads();
+
+  const int32_t n_hgrp = H >> 7;
+  for (int32_t rr = wave; rr < 64; rr += 16) {
+    const int32_t m = tile_m + rr;
+    if (m < M) {
+      const float4 v = *reinterpret_cast<const float4*>(&smem.sY[rr][lane * 4]);
+      const size_t q_off = static_cast<size_t>(m) * static_cast<size_t>(H) +
+                           static_cast<size_t>(g_out) * 128u;
+      const size_t s_off = static_cast<size_t>(m) * n_hgrp + g_out;
+      muse_fwht128_pack_s8_gsum_wave32(
+          v, lane, out_q8 + q_off, out_d + s_off, out_gsum + s_off);
+    }
+  }
+}
 #endif
 
 }  // namespace kps::keel::muse_kernels
