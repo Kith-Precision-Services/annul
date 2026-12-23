@@ -13236,9 +13236,12 @@ class MuseGlimmerEngine {
   };
 
   struct PpBounceSlot {
-    PpPinnedBuf h_buf{};
-    PpPinnedBuf tap_f16_buf{};
-    PpPinnedBuf tap_f32_buf{};
+    PpPinnedBuf tx_h{};
+    PpPinnedBuf rx_h{};
+    PpPinnedBuf tx_tap_f16{};
+    PpPinnedBuf rx_tap_f16{};
+    PpPinnedBuf tx_tap_f32{};
+    PpPinnedBuf rx_tap_f32{};
   };
 
   struct PpPipelineJob {
@@ -13281,11 +13284,12 @@ class MuseGlimmerEngine {
 #endif
   }
 
-  bool pp_alloc_pinned(size_t bytes, PpPinnedBuf& out, std::string& err) {
-    pp_free_pinned(out);
+  bool pp_alloc_pinned_on(
+      MuseGlimmerEngine* owner, size_t bytes, PpPinnedBuf& out, std::string& err) {
+    pp_free_pinned_on(owner, out);
     if (bytes == 0u) return true;
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    if (ze_ && ze_->alloc_host_staging(bytes, out.ze_buf, err, 4096u)) {
+    if (owner && owner->ze_ && owner->ze_->alloc_host_staging(bytes, out.ze_buf, err, 4096u)) {
       out.ptr = out.ze_buf.ptr;
       out.size = out.ze_buf.size;
       std::memset(out.ptr, 0, out.size);
@@ -13293,6 +13297,7 @@ class MuseGlimmerEngine {
     }
     return false;
 #else
+    (void)owner;
     out.host_vec.assign(bytes, 0u);
     out.ptr = out.host_vec.data();
     out.size = bytes;
@@ -13300,9 +13305,11 @@ class MuseGlimmerEngine {
 #endif
   }
 
-  void pp_free_pinned(PpPinnedBuf& buf) noexcept {
+  void pp_free_pinned_on(MuseGlimmerEngine* owner, PpPinnedBuf& buf) noexcept {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    if (ze_ && buf.ze_buf.valid()) ze_->free_buffer(buf.ze_buf);
+    if (owner && owner->ze_ && buf.ze_buf.valid()) owner->ze_->free_buffer(buf.ze_buf);
+#else
+    (void)owner;
 #endif
     buf.host_vec.clear();
     buf.ptr = nullptr;
@@ -13310,26 +13317,18 @@ class MuseGlimmerEngine {
   }
 
   void free_pp_resources_gpu() noexcept {
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    bool any_faulted = (ze_ != nullptr && ze_->device_faulted());
-    for (const auto& sp : pp_stages_) {
-      if (sp && sp->ze_ != nullptr && sp->ze_->device_faulted()) {
-        any_faulted = true;
-        break;
-      }
-    }
-    if (any_faulted) {
-      if (ze_ != nullptr) ze_->mark_device_faulted();
-      for (auto& sp : pp_stages_) {
-        if (sp && sp->ze_ != nullptr) sp->ze_->mark_device_faulted();
-      }
-    }
-#endif
-    for (auto& edge : pp_bounce_) {
-      for (auto& sl : edge) {
-        pp_free_pinned(sl.h_buf);
-        pp_free_pinned(sl.tap_f16_buf);
-        pp_free_pinned(sl.tap_f32_buf);
+    // Each stage owns an independent ze_context_handle_t; free each tx/rx buffer
+    // strictly on its owning stage's context (ZeRuntime::free_buffer skips faulted devices).
+    for (size_t e = 0u; e < pp_bounce_.size(); ++e) {
+      MuseGlimmerEngine* tx_owner = pp_stage_ptr(e);
+      MuseGlimmerEngine* rx_owner = (e < pp_stages_.size()) ? pp_stages_[e].get() : nullptr;
+      for (auto& sl : pp_bounce_[e]) {
+        pp_free_pinned_on(tx_owner, sl.tx_h);
+        pp_free_pinned_on(rx_owner, sl.rx_h);
+        pp_free_pinned_on(tx_owner, sl.tx_tap_f16);
+        pp_free_pinned_on(rx_owner, sl.rx_tap_f16);
+        pp_free_pinned_on(tx_owner, sl.tx_tap_f32);
+        pp_free_pinned_on(rx_owner, sl.rx_tap_f32);
       }
     }
     pp_bounce_.clear();
@@ -13361,7 +13360,7 @@ class MuseGlimmerEngine {
       return false;
     }
 
-    // Configure stage 0 (this engine, owns shared ze_context_handle_t).
+    // Configure stage 0 (this engine, independent ze_context_handle_t).
     opts_.pp_layer_start = pp_specs_[0].layer_start;
     opts_.pp_layer_end = pp_specs_[0].layer_end;
     opts_.pp_has_embed = pp_specs_[0].has_embed;
@@ -13376,7 +13375,8 @@ class MuseGlimmerEngine {
       copts.pp_devices.clear();
       copts.pp_layers.clear();
       copts.ze_pci_bdf = pp_specs_[si].pci_bdf;
-      copts.ze_shared_context = ze_->context();
+      // Independent context per GPU avoids cross-device driver P2P/residency faults.
+      copts.ze_shared_context = nullptr;
       copts.ze_use_dedicated_copy_queue = true;
       copts.pp_layer_start = pp_specs_[si].layer_start;
       copts.pp_layer_end = pp_specs_[si].layer_end;
@@ -13389,12 +13389,6 @@ class MuseGlimmerEngine {
         free_pp_resources_gpu();
         return false;
       }
-      if (child->ze_->driver() != ze_->driver()) {
-        err = "MuseGlimmerEngine: PP stage " + std::to_string(si) +
-              " uses a different Level Zero driver handle";
-        free_pp_resources_gpu();
-        return false;
-      }
       pp_stages_.push_back(std::move(child));
     }
 
@@ -13402,34 +13396,27 @@ class MuseGlimmerEngine {
         ? (model_dir / "model.mixa.gguf")
         : std::filesystem::path(opts_.mixa_gguf_path);
 
-    // Pour all N stages' disjoint layer slices in parallel threads.
-    std::vector<std::string> stage_errs(n_stages);
-    std::vector<bool> stage_ok(n_stages, false);
-    std::vector<std::thread> loaders;
-    loaders.reserve(n_stages - 1u);
-    for (size_t si = 1u; si < n_stages; ++si) {
-      loaders.emplace_back([&, si]() {
-        MuseGlimmerEngine* eng = pp_stages_[si - 1u].get();
-        stage_ok[si] = eng->load_mixa_gguf_aql(gguf_path, arch, stage_errs[si]);
-      });
-    }
-    stage_ok[0] = load_mixa_gguf_aql(gguf_path, arch, stage_errs[0]);
-    for (auto& th : loaders) th.join();
+    // Load stages sequentially to avoid concurrent multi-GiB H2D paging spikes.
     for (size_t si = 0u; si < n_stages; ++si) {
-      if (!stage_ok[si]) {
-        err = "PP stage " + std::to_string(si) + " (" + pp_specs_[si].pci_bdf + "): " + stage_errs[si];
+      MuseGlimmerEngine* eng = pp_stage_ptr(si);
+      std::string serr;
+      if (!eng->load_mixa_gguf_aql(gguf_path, arch, serr)) {
+        err = "PP stage " + std::to_string(si) + " (" + pp_specs_[si].pci_bdf + "): " + serr;
         free_pp_resources_gpu();
         return false;
       }
     }
 
-    // Allocate double-buffered pinned-host USM activation bounce slots between adjacent stages.
+    // Allocate per-stage pinned-host USM tx/rx activation bounce slots between adjacent stages.
     const size_t h_bytes =
         static_cast<size_t>(opts_.max_batch) * static_cast<size_t>(arch_.dim) * sizeof(float);
     pp_bounce_.resize(n_stages - 1u);
     for (size_t e = 0u; e + 1u < n_stages; ++e) {
+      MuseGlimmerEngine* tx_owner = pp_stage_ptr(e);
+      MuseGlimmerEngine* rx_owner = pp_stage_ptr(e + 1u);
       for (int bi = 0; bi < 2; ++bi) {
-        if (!pp_alloc_pinned(h_bytes, pp_bounce_[e][bi].h_buf, err)) {
+        if (!pp_alloc_pinned_on(tx_owner, h_bytes, pp_bounce_[e][bi].tx_h, err) ||
+            !pp_alloc_pinned_on(rx_owner, h_bytes, pp_bounce_[e][bi].rx_h, err)) {
           free_pp_resources_gpu();
           return false;
         }
@@ -13478,10 +13465,18 @@ class MuseGlimmerEngine {
     const size_t tap16_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(uint16_t);
     const size_t tap32_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(float);
     for (size_t e = 0u; e < pp_bounce_.size(); ++e) {
+      MuseGlimmerEngine* tx_owner = pp_stage_ptr(e);
+      MuseGlimmerEngine* rx_owner = pp_stage_ptr(e + 1u);
       for (int bi = 0; bi < 2; ++bi) {
-        if (!pp_alloc_pinned(tap16_b, pp_bounce_[e][bi].tap_f16_buf, err)) return false;
+        if (!pp_alloc_pinned_on(tx_owner, tap16_b, pp_bounce_[e][bi].tx_tap_f16, err) ||
+            !pp_alloc_pinned_on(rx_owner, tap16_b, pp_bounce_[e][bi].rx_tap_f16, err)) {
+          return false;
+        }
         if (pp_need_f32_taps_) {
-          if (!pp_alloc_pinned(tap32_b, pp_bounce_[e][bi].tap_f32_buf, err)) return false;
+          if (!pp_alloc_pinned_on(tx_owner, tap32_b, pp_bounce_[e][bi].tx_tap_f32, err) ||
+              !pp_alloc_pinned_on(rx_owner, tap32_b, pp_bounce_[e][bi].rx_tap_f32, err)) {
+            return false;
+          }
         }
       }
     }
@@ -13503,31 +13498,31 @@ class MuseGlimmerEngine {
                             job.mode == ForwardMode::TreeVerify ||
                             job.mode == ForwardMode::LinearVerify);
     if (si > 0u) {
-      io.h_in_pinned = pp_bounce_[si - 1u][slot_idx].h_buf.ptr;
+      io.h_in_pinned = pp_bounce_[si - 1u][slot_idx].rx_h.ptr;
       if (want_taps) {
-        io.ext_taps_f16_pinned = pp_bounce_[si - 1u][slot_idx].tap_f16_buf.ptr;
-        if (pp_need_f32_taps_) io.ext_taps_f32_pinned = pp_bounce_[si - 1u][slot_idx].tap_f32_buf.ptr;
+        io.ext_taps_f16_pinned = pp_bounce_[si - 1u][slot_idx].rx_tap_f16.ptr;
+        if (pp_need_f32_taps_) io.ext_taps_f32_pinned = pp_bounce_[si - 1u][slot_idx].rx_tap_f32.ptr;
       }
     }
     if (si + 1u < n_stages) {
-      io.h_out_pinned = pp_bounce_[si][slot_idx].h_buf.ptr;
-      if (want_taps && si > 0u && pp_bounce_[si - 1u][slot_idx].tap_f16_buf.ptr &&
-          pp_bounce_[si][slot_idx].tap_f16_buf.ptr) {
+      io.h_out_pinned = pp_bounce_[si][slot_idx].tx_h.ptr;
+      if (want_taps && si > 0u && pp_bounce_[si - 1u][slot_idx].rx_tap_f16.ptr &&
+          pp_bounce_[si][slot_idx].tx_tap_f16.ptr) {
         const size_t rows = job.tokens.size();
         const size_t bytes16 = rows * static_cast<size_t>(pp_total_taps_) *
                                static_cast<size_t>(arch_.dim) * sizeof(uint16_t);
-        std::memcpy(pp_bounce_[si][slot_idx].tap_f16_buf.ptr,
-                    pp_bounce_[si - 1u][slot_idx].tap_f16_buf.ptr, bytes16);
+        std::memcpy(pp_bounce_[si][slot_idx].tx_tap_f16.ptr,
+                    pp_bounce_[si - 1u][slot_idx].rx_tap_f16.ptr, bytes16);
         if (pp_need_f32_taps_) {
           const size_t bytes32 = rows * static_cast<size_t>(pp_total_taps_) *
                                  static_cast<size_t>(arch_.dim) * sizeof(float);
-          std::memcpy(pp_bounce_[si][slot_idx].tap_f32_buf.ptr,
-                      pp_bounce_[si - 1u][slot_idx].tap_f32_buf.ptr, bytes32);
+          std::memcpy(pp_bounce_[si][slot_idx].tx_tap_f32.ptr,
+                      pp_bounce_[si - 1u][slot_idx].rx_tap_f32.ptr, bytes32);
         }
       }
       if (want_taps && !eng->opts_.pp_tap_layers.empty()) {
-        io.taps_f16_out_pinned = pp_bounce_[si][slot_idx].tap_f16_buf.ptr;
-        if (pp_need_f32_taps_) io.taps_f32_out_pinned = pp_bounce_[si][slot_idx].tap_f32_buf.ptr;
+        io.taps_f16_out_pinned = pp_bounce_[si][slot_idx].tx_tap_f16.ptr;
+        if (pp_need_f32_taps_) io.taps_f32_out_pinned = pp_bounce_[si][slot_idx].tx_tap_f32.ptr;
       }
     }
 
@@ -13541,6 +13536,24 @@ class MuseGlimmerEngine {
             job.mode, job.tree_plan, nullptr, nullptr, false, sp_ptr, nullptr,
             {}, {}, nullptr, false, 0, 0, false, job.taps_mode, false, &io)) {
       return false;
+    }
+
+    // Host-side copy between independent per-stage pinned USM contexts (~0.4 us for M=1).
+    if (si + 1u < n_stages) {
+      auto& edge = pp_bounce_[si][slot_idx];
+      const size_t rows = job.tokens.size();
+      const size_t h_bytes = rows * static_cast<size_t>(arch_.dim) * sizeof(float);
+      std::memcpy(edge.rx_h.ptr, edge.tx_h.ptr, h_bytes);
+      if (want_taps && edge.tx_tap_f16.ptr && edge.rx_tap_f16.ptr) {
+        const size_t bytes16 = rows * static_cast<size_t>(pp_total_taps_) *
+                               static_cast<size_t>(arch_.dim) * sizeof(uint16_t);
+        std::memcpy(edge.rx_tap_f16.ptr, edge.tx_tap_f16.ptr, bytes16);
+        if (pp_need_f32_taps_ && edge.tx_tap_f32.ptr && edge.rx_tap_f32.ptr) {
+          const size_t bytes32 = rows * static_cast<size_t>(pp_total_taps_) *
+                                 static_cast<size_t>(arch_.dim) * sizeof(float);
+          std::memcpy(edge.rx_tap_f32.ptr, edge.tx_tap_f32.ptr, bytes32);
+        }
+      }
     }
 
     if (si + 1u == n_stages && job.commit_df_taps && eng->dflash2_loaded_ && !job.discard_taps &&
