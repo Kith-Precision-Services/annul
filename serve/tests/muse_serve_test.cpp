@@ -191,14 +191,16 @@ int main() {
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
   const auto fresh_seat = [&](auto&& test) {
-    std::string err;
-    kps::keel::MuseGlimmerEngine engine;
-    if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
-      std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
-      std::exit(1);
-    }
-    MuseScheduler sched(engine, tokenizer(), opts);
-    test(sched);
+    kps::keel::muse_test::run_isolated([&] {
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      MuseScheduler sched(engine, tokenizer(), opts);
+      test(sched);
+    });
   };
   fresh_seat(test_a_warm_page_meets_strangers);
   fresh_seat(test_what_continues_a_page);
