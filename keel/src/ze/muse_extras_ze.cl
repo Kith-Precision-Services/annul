@@ -647,4 +647,91 @@ __kernel void k_muse_loop_ctrl_apply(
   }
 }
 
+// Grid: (M, 1, 1), Local: 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_rel_delta(
+    __global const float* cur_states,
+    __global const float* prev_states,
+    __global float* out_deltas,
+    int M,
+    int D) {
+  int m = (int)get_group_id(0);
+  int tid = (int)get_local_id(0);
+  if (m >= M) return;
+
+  int d4 = D >> 2;
+  size_t row_off = (size_t)m * (size_t)D;
+  __global const float4* c4 = (__global const float4*)(cur_states + row_off);
+  __global const float4* p4 = (__global const float4*)(prev_states + row_off);
+  float diff_sq = 0.0f;
+  float cur_sq = 0.0f;
+  for (int i = tid; i < d4; i += 256) {
+    float4 cv = c4[i];
+    float4 pv = p4[i];
+    float dx = cv.x - pv.x;
+    float dy = cv.y - pv.y;
+    float dz = cv.z - pv.z;
+    float dw = cv.w - pv.w;
+    diff_sq = fma(dx, dx, fma(dy, dy, fma(dz, dz, fma(dw, dw, diff_sq))));
+    cur_sq = fma(cv.x, cv.x, fma(cv.y, cv.y, fma(cv.z, cv.z, fma(cv.w, cv.w, cur_sq))));
+  }
+  __local float sDiff[16];
+  __local float sCur[16];
+  float td = ze_wg256_sum(diff_sq, sDiff, tid);
+  float tc = ze_wg256_sum(cur_sq, sCur, tid);
+  if (tid == 0) {
+    out_deltas[m] = sqrt(td) / (sqrt(tc) + 1e-6f);
+  }
+}
+
+// Grid: (M, 1, 1), Local: 128.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_copy_kv_rows(
+    __global const uchar* src_k_single,
+    __global const uchar* src_v_single,
+    __global uchar* dst_k_single,
+    __global uchar* dst_v_single,
+    __global const ulong* src_k_ptrs,
+    __global const ulong* src_v_ptrs,
+    __global const ulong* dst_k_ptrs,
+    __global const ulong* dst_v_ptrs,
+    __global const int* dev_kv_pos,
+    __global const int* dev_base_pos,
+    int pos0,
+    int M,
+    int row_bytes,
+    int swa_ring_cap) {
+  int m = (int)get_group_id(0);
+  int tid = (int)get_local_id(0);
+  if (m >= M || row_bytes <= 0) return;
+
+  int base_p = dev_base_pos ? (*dev_base_pos) : pos0;
+  int kv_pos = dev_kv_pos ? dev_kv_pos[m] : (base_p + m);
+  int wpos = (swa_ring_cap > 0) ? (kv_pos % swa_ring_cap) : kv_pos;
+  size_t off = (size_t)wpos * (size_t)row_bytes;
+
+  __global const uchar* sk = (src_k_ptrs ? (__global const uchar*)src_k_ptrs[m] : src_k_single) + off;
+  __global const uchar* sv = (src_v_ptrs ? (__global const uchar*)src_v_ptrs[m] : src_v_single) + off;
+  __global uchar* dk = (dst_k_ptrs ? (__global uchar*)dst_k_ptrs[m] : dst_k_single) + off;
+  __global uchar* dv = (dst_v_ptrs ? (__global uchar*)dst_v_ptrs[m] : dst_v_single) + off;
+
+  if ((((ulong)sk) | ((ulong)sv) | ((ulong)dk) | ((ulong)dv) |
+       (ulong)row_bytes) & 15ul) {
+    for (int i = tid; i < row_bytes; i += 128) {
+      dk[i] = sk[i];
+      dv[i] = sv[i];
+    }
+  } else {
+    int n16 = row_bytes >> 4;
+    __global const uint4* sk4 = (__global const uint4*)sk;
+    __global const uint4* sv4 = (__global const uint4*)sv;
+    __global uint4* dk4 = (__global uint4*)dk;
+    __global uint4* dv4 = (__global uint4*)dv;
+    for (int i = tid; i < n16; i += 128) {
+      dk4[i] = sk4[i];
+      dv4[i] = sv4[i];
+    }
+  }
+}
+
 #endif  // ANNUL_MUSE_EXTRAS_ZE_CL

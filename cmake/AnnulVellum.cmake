@@ -519,6 +519,8 @@ if(ANNUL_BUILD_TESTS)
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_blendq_test)
     target_compile_definitions(annul_muse_blendq_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
+  annul_add_vellum_test(annul_muse_loop_early_exit_test
+    "keel/tests/muse_loop_early_exit_test.cpp")
   annul_add_vellum_test(annul_muse_fitq2_test
     "keel/tests/muse_fitq2_test.cpp")
   annul_add_vellum_test(annul_muse_drafter_lag_test
