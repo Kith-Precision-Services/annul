@@ -8139,6 +8139,7 @@ int main(int argc, char** argv) {
   init_opts.solospec_sparse_draft = static_cast<float>(opts.solospec_sparse_draft);
   init_opts.solospec_refine_passes = opts.solospec_refine_passes;
   init_opts.solospec_refine_carry_k = opts.solospec_refine_carry_k;
+  init_opts.solospec_tree_carry = opts.solospec_carry;
   init_opts.prefill_mode = opts.prefill_mode;
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);

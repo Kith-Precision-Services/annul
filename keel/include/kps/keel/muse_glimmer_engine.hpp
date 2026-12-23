@@ -201,6 +201,7 @@ struct MuseInitOptions {
   float solospec_sparse_draft = 1.0f;  // Opt-in block-shared sparse MLP for SoloSpecDraft only (0, 1]; 1.0 = off
   int32_t solospec_refine_passes = 0;  // In-block soft-embedding refine passes (0 = 1-pass, 1 = 2-pass)
   int32_t solospec_refine_carry_k = 16; // Top-K tokens carried into soft embeddings per refine pass (1..32)
+  int32_t solospec_tree_carry = -1;    // GPU tree cross-tick carry: -1=branch-guarded auto, 0=off, 1=always on
   std::vector<MuseRuntimeLoraSpec> runtime_loras;  // Optional zero-repack FP32 runtime LoRA overlays
   MuseWeightMode weight_mode = MuseWeightMode::Mxfp4;
   tq_kv::VellumKvQuantMode kv_quant = tq_kv::VellumKvQuantMode::FP16;
@@ -13481,7 +13482,9 @@ class MuseGlimmerEngine {
     const double v_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
 
     // Save cross-tick on-policy soft carry from Stage 1's top-K draft logits (~2 KB D2H total).
-    const int32_t carry_k = std::min<int32_t>({solospec_adapter_.config.carry_top_k, Ktop, solospec::kMaxCarryTopK});
+    const int32_t carry_k = (opts_.solospec_tree_carry == 0)
+        ? 0
+        : std::min<int32_t>({solospec_adapter_.config.carry_top_k, Ktop, solospec::kMaxCarryTopK});
     std::vector<float> host_tk_vals;
     std::vector<int32_t> host_tk_ids;
     bool have_tk = false;
@@ -13507,7 +13510,19 @@ class MuseGlimmerEngine {
       }
       touch_slot_state(s);
 
-      if (have_tk) {
+      bool carry_on_policy = have_tk && (opts_.solospec_tree_carry > 0);
+      if (have_tk && opts_.solospec_tree_carry < 0) {
+        carry_on_policy = true;
+        const int32_t n_chk = std::min<int32_t>(std::max(0, sum.n_accepted), B_blk - 1);
+        for (int32_t j = 0; j < n_chk; ++j) {
+          const int32_t pred_top1 = host_tk_ids[static_cast<size_t>(b * B_blk + j) * static_cast<size_t>(Ktop)];
+          if (sum.emitted_tokens[j] != pred_top1) {
+            carry_on_policy = false;
+            break;
+          }
+        }
+      }
+      if (carry_on_policy) {
         s.ss_tree_carry.clear();
         const int32_t lim_b = std::min<int32_t>(B_blk, solospec::kMaxBlockSize);
         s.ss_tree_carry.valid_len = lim_b;
