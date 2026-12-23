@@ -757,17 +757,71 @@ class MuseGlimmerEngine {
            static_cast<size_t>(n_full_hi_layers_) * 2u * host_kv_row_bytes(false);
 #endif
   }
+  [[nodiscard]] static size_t compute_kv_pool_limit_bytes(
+      size_t kv_pool_bytes,
+      int64_t kv_pool_tokens,
+      bool elastic_kv,
+      int32_t min_free_ram_mib,
+      int32_t max_slots,
+      int32_t max_ctx,
+      size_t per_tok_full_bytes,
+      size_t per_slot_fixed_bytes,
+      size_t avail_mem_bytes,
+      bool is_discrete_gpu) noexcept {
+    const size_t min_free =
+        (min_free_ram_mib > 0) ? (static_cast<size_t>(min_free_ram_mib) << 20) : 0u;
+    auto avail_budget = [&]() noexcept -> size_t {
+      if (avail_mem_bytes > min_free) return avail_mem_bytes - min_free;
+      if (avail_mem_bytes > 0u) return avail_mem_bytes / 2u;
+      return 0u;
+    };
+    if (kv_pool_bytes > 0u) {
+      return kv_pool_bytes;
+    }
+    if (kv_pool_tokens > 0 && per_tok_full_bytes > 0u) {
+      const size_t slots = (max_slots > 0) ? static_cast<size_t>(max_slots) : 0u;
+      const size_t desired =
+          static_cast<size_t>(kv_pool_tokens) * per_tok_full_bytes +
+          slots * per_slot_fixed_bytes;
+      if (is_discrete_gpu && avail_mem_bytes > 0u && min_free_ram_mib > 0) {
+        return std::min(desired, avail_budget());
+      }
+      return desired;
+    }
+    if (elastic_kv && min_free_ram_mib > 0 && max_slots > 1 && max_ctx >= 32768) {
+      return avail_budget();
+    }
+    return 0u;
+  }
+  [[nodiscard]] static int64_t compute_kv_pool_tokens(
+      size_t kv_pool_limit_bytes,
+      size_t kv_pool_bytes_opt,
+      int64_t kv_pool_tokens_opt,
+      int32_t max_slots,
+      size_t per_tok_full_bytes,
+      size_t per_slot_fixed_bytes) noexcept {
+    if (kv_pool_limit_bytes == 0u) return kv_pool_tokens_opt > 0 ? kv_pool_tokens_opt : 0;
+    if (per_tok_full_bytes == 0u) {
+      return (kv_pool_tokens_opt > 0 && kv_pool_bytes_opt == 0u) ? kv_pool_tokens_opt : 0;
+    }
+    const size_t slots = (max_slots > 0) ? static_cast<size_t>(max_slots) : 0u;
+    const size_t fixed_res = slots * per_slot_fixed_bytes;
+    if (kv_pool_limit_bytes <= fixed_res) return 0;
+    const int64_t derived =
+        static_cast<int64_t>((kv_pool_limit_bytes - fixed_res) / per_tok_full_bytes);
+    if (kv_pool_tokens_opt > 0 && kv_pool_bytes_opt == 0u) {
+      return std::min(kv_pool_tokens_opt, derived);
+    }
+    return derived;
+  }
   [[nodiscard]] int64_t kv_pool_tokens() const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return compute_kv_pool_tokens(
+        kv_pool_limit_bytes_, opts_.kv_pool_bytes, opts_.kv_pool_tokens,
+        opts_.max_slots, full_kv_bytes_per_token(), per_slot_fixed_kv_bytes());
+#else
     if (kv_pool_limit_bytes_ == 0u) return opts_.kv_pool_tokens > 0 ? opts_.kv_pool_tokens : 0;
     if (opts_.kv_pool_tokens > 0 && opts_.kv_pool_bytes == 0u) return opts_.kv_pool_tokens;
-#if ANNUL_MUSE_HAS_GPU
-    const size_t per_tok = full_kv_bytes_per_token();
-    if (per_tok == 0u) return 0;
-    const size_t swa_res = static_cast<size_t>(opts_.max_slots) *
-                           static_cast<size_t>(n_swa_layers_) * 2u * swa_kv_layer_bytes_;
-    if (kv_pool_limit_bytes_ <= swa_res) return 0;
-    return static_cast<int64_t>((kv_pool_limit_bytes_ - swa_res) / per_tok);
-#else
     return 0;
 #endif
   }
@@ -1233,6 +1287,7 @@ class MuseGlimmerEngine {
     if (!upload_dflash2_weights_aql(dw, *archive, err)) return false;
     if (!alloc_dflash2_scratch_aql(err)) return false;
     dflash2_loaded_ = true;
+    reconcile_kv_pool_limit_after_dflash2();
     return true;
 #else
     (void)dw;
@@ -5641,6 +5696,7 @@ class MuseGlimmerEngine {
     }
     if (!alloc_dflash2_scratch_aql(err)) return false;
     dflash2_loaded_ = true;
+    reconcile_kv_pool_limit_after_dflash2();
     return true;
   }
 
@@ -6476,6 +6532,36 @@ class MuseGlimmerEngine {
   [[nodiscard]] size_t dflash2_kv_buffer_bytes() const noexcept {
     return dflash2_loaded_ ? static_cast<size_t>(df_cfg_.n_layers) * df_kv_layer_bytes_ : 0u;
   }
+  [[nodiscard]] size_t per_slot_fixed_kv_bytes() const noexcept {
+    return static_cast<size_t>(n_swa_layers_) * 2u * swa_kv_layer_bytes_ +
+           2u * dflash2_kv_buffer_bytes();
+  }
+  [[nodiscard]] size_t query_avail_kv_memory_bytes() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    return cuda_ ? cuda_->query_free_vram_bytes() : 0u;
+#else
+    return query_host_avail_ram_bytes();
+#endif
+  }
+  void update_kv_pool_limit_bytes(bool include_resident_kv) noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    constexpr bool kIsDiscreteGpu = true;
+#else
+    constexpr bool kIsDiscreteGpu = false;
+#endif
+    const size_t raw_avail = query_avail_kv_memory_bytes();
+    const size_t avail = (include_resident_kv && raw_avail > 0u)
+                             ? (raw_avail + kv_resident_bytes())
+                             : raw_avail;
+    kv_pool_limit_bytes_ = compute_kv_pool_limit_bytes(
+        opts_.kv_pool_bytes, opts_.kv_pool_tokens, opts_.elastic_kv,
+        opts_.min_free_ram_mib, opts_.max_slots, opts_.max_ctx,
+        full_kv_bytes_per_token(), per_slot_fixed_kv_bytes(),
+        avail, kIsDiscreteGpu);
+  }
+  void reconcile_kv_pool_limit_after_dflash2() noexcept {
+    update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
+  }
   size_t slot_total_kv_resident_bytes(const MuseSlotState& s) const noexcept {
     const size_t full_b = opts_.elastic_kv
                               ? slot_full_resident_bytes(s)
@@ -6814,27 +6900,7 @@ class MuseGlimmerEngine {
     if (!gpu_alloc(align_up(gmeta_tot, 4096u), 4096u, graph_meta_buf_, err)) return false;
     if (!gpu_zero(graph_meta_buf_, err)) return false;
 
-    const size_t per_tok_full_bytes = full_kv_bytes_per_token();
-    const size_t per_slot_swa_bytes = static_cast<size_t>(n_swa_layers_) * 2u * swa_kv_layer_bytes_;
-    if (opts_.kv_pool_bytes > 0u) {
-      kv_pool_limit_bytes_ = opts_.kv_pool_bytes;
-    } else if (opts_.kv_pool_tokens > 0 && per_tok_full_bytes > 0u) {
-      kv_pool_limit_bytes_ =
-          static_cast<size_t>(opts_.kv_pool_tokens) * per_tok_full_bytes +
-          static_cast<size_t>(opts_.max_slots) * per_slot_swa_bytes;
-    } else if (opts_.elastic_kv && opts_.min_free_ram_mib > 0 && opts_.max_slots > 1 && opts_.max_ctx >= 32768) {
-      const size_t avail = query_host_avail_ram_bytes();
-      const size_t min_free = static_cast<size_t>(opts_.min_free_ram_mib) << 20;
-      if (avail > min_free) {
-        kv_pool_limit_bytes_ = avail - min_free;
-      } else if (avail > 0u) {
-        kv_pool_limit_bytes_ = avail / 2u;
-      } else {
-        kv_pool_limit_bytes_ = 0u;
-      }
-    } else {
-      kv_pool_limit_bytes_ = 0u;
-    }
+    update_kv_pool_limit_bytes(/*include_resident_kv=*/false);
     return true;
   }
 
@@ -6936,14 +7002,13 @@ class MuseGlimmerEngine {
 
     bool use_stream = (opts_.prefill_shadow == MusePrefillShadowMode::Stream);
     if (opts_.prefill_shadow == MusePrefillShadowMode::Auto) {
+      const size_t avail = query_avail_kv_memory_bytes();
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-      const size_t avail = cuda_ ? cuda_->query_free_vram_bytes() : 0u;
       constexpr size_t kCudaHeadroom = 4ull << 30;
       if (avail > 0u && avail < est_persistent_bytes + kCudaHeadroom) {
         use_stream = true;
       }
 #else
-      const size_t avail = query_host_avail_ram_bytes();
       const size_t headroom = std::max<size_t>(
           10ull << 30, static_cast<size_t>(std::max<int32_t>(0, opts_.min_free_ram_mib)) << 20);
       if (avail > 0u && avail < est_persistent_bytes + headroom) {
