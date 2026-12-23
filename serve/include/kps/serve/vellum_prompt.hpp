@@ -8,6 +8,7 @@
 
 #include "kps/keel/native_json_constraint.hpp"
 #include "kps/keel/native_json_wire.hpp"
+#include "kps/serve/rendered_prompt.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -282,39 +283,38 @@ inline std::string resolve_effort_text(const VellumPromptOptions& opts) {
   return format_effort_number(num);
 }
 
-inline void append_thinking_effort(std::string& out, const std::string& effort_text) {
-  out += kTokMessageSystem;
-  out += kTokContentText;
-  out += "Thinking effort level: ";
-  out += effort_text;
-  out += kTokEndMessage;
+inline void append_thinking_effort(RenderedPrompt& out, const std::string& effort_text) {
+  out.tmpl(kTokMessageSystem);
+  out.tmpl(kTokContentText);
+  out.tmpl("Thinking effort level: ");
+  out.tmpl(effort_text);
+  out.tmpl(kTokEndMessage);
 }
 
 }  // namespace detail
 
 // Render a Vellum (Inkling 2) prompt byte-for-byte identically to
 // vellum-mini-caller-identity.jinja without any Jinja runtime dependency.
-inline std::string render_vellum_prompt(const VellumPromptInput& input) {
+inline RenderedPrompt render_vellum_prompt(const VellumPromptInput& input) {
   using namespace detail;
 
   const std::string effort_text = resolve_effort_text(input.options);
-  std::string out;
-  out.reserve(512);
+  RenderedPrompt out;
 
   // 1. Optional caller-supplied model identity system block.
   if (!input.options.model_identity.empty()) {
-    out += kTokMessageSystem;
-    out += kTokContentText;
-    out += input.options.model_identity;
-    out += kTokEndMessage;
+    out.tmpl(kTokMessageSystem);
+    out.tmpl(kTokContentText);
+    out.content(input.options.model_identity);
+    out.tmpl(kTokEndMessage);
   }
 
   // 2. Optional sorted-key tool declarations block.
   if (!input.tools.empty()) {
-    out += kTokMessageSystem;
-    out += "tool_declare";
-    out += kTokContentXml;
-    out.push_back('[');
+    out.tmpl(kTokMessageSystem);
+    out.tmpl("tool_declare");
+    out.tmpl(kTokContentXml);
+    out.tmpl("[");
     for (std::size_t i = 0; i < input.tools.size(); ++i) {
       const auto& tool = input.tools[i];
       if (tool.name.empty()) {
@@ -328,20 +328,20 @@ inline std::string render_vellum_prompt(const VellumPromptInput& input) {
       }
       const std::string_view type_str =
           tool.type.empty() ? std::string_view("function") : std::string_view(tool.type);
-      if (i != 0) out.push_back(',');
+      if (i != 0) out.tmpl(",");
       // Keys in exact sorted order: description, name, parameters, type.
-      out += "{\"description\":";
-      out += json_quote_utf8(tool.description);
-      out += ",\"name\":";
-      out += json_quote_utf8(tool.name);
-      out += ",\"parameters\":";
-      out += params_canonical;
-      out += ",\"type\":";
-      out += json_quote_utf8(type_str);
-      out.push_back('}');
+      out.tmpl("{\"description\":");
+      out.content(json_quote_utf8(tool.description));
+      out.tmpl(",\"name\":");
+      out.content(json_quote_utf8(tool.name));
+      out.tmpl(",\"parameters\":");
+      out.content(params_canonical);
+      out.tmpl(",\"type\":");
+      out.content(json_quote_utf8(type_str));
+      out.tmpl("}");
     }
-    out.push_back(']');
-    out += kTokEndMessage;
+    out.tmpl("]");
+    out.tmpl(kTokEndMessage);
   }
 
   // 3. Conversation messages, injecting thinking effort before first non-system turn.
@@ -353,56 +353,53 @@ inline std::string render_vellum_prompt(const VellumPromptInput& input) {
       effort_emitted = true;
     }
 
-    std::string rtok(base_role_tok);
+    std::string speaker;
     if (message.role == "tool") {
       if (!message.name.empty()) {
-        rtok += message.name;
+        speaker += message.name;
       } else if (!message.tool_call_id.empty()) {
         for (const auto& prev : input.messages) {
           if (prev.role == "assistant" && !prev.tool_calls.empty()) {
             for (const auto& tc : prev.tool_calls) {
               if (!tc.id.empty() && tc.id == message.tool_call_id && !tc.name.empty()) {
-                rtok += tc.name;
+                speaker += tc.name;
               }
             }
           }
         }
       }
     } else if (message.role == "assistant" && !message.name.empty()) {
-      rtok += message.name;
+      speaker += message.name;
     }
+    const auto open = [&](std::string_view kind) { out.tmpl(base_role_tok).content(speaker).tmpl(kind); };
 
     // 3a. Assistant reasoning block.
     if (message.role == "assistant" && !message.reasoning_content.empty()) {
-      out += rtok;
-      out += kTokContentThinking;
-      out += message.reasoning_content;
-      out += kTokEndMessage;
+      open(kTokContentThinking);
+      out.content(message.reasoning_content);
+      out.tmpl(kTokEndMessage);
     }
 
     // 3b. Message content (string or multipart array).
     const bool suppress_empty_assistant_content =
         message.role == "assistant" && (!message.tool_calls.empty() || !message.reasoning_content.empty());
     if (message.has_string_content && (!message.content.empty() || !suppress_empty_assistant_content)) {
-      out += rtok;
-      out += kTokContentText;
-      out += message.content;
-      out += kTokEndMessage;
+      open(kTokContentText);
+      out.content(message.content);
+      out.tmpl(kTokEndMessage);
     } else if (!message.content_parts.empty()) {
       for (const auto& part : message.content_parts) {
         if (part.type.empty() || part.type == "text" || part.type == "input_text") {
-          out += rtok;
-          out += kTokContentText;
-          out += part.text;
-          out += kTokEndMessage;
+          open(kTokContentText);
+          out.content(part.text);
+          out.tmpl(kTokEndMessage);
         } else if (part.type == "image" || part.type == "input_image" || part.type == "image_url") {
           if (message.role != "user" && message.role != "tool") {
             throw std::invalid_argument("Image content is only supported for user and tool messages");
           }
-          out += rtok;
-          out += kTokContentImage;
-          out += kTokImagePlaceholder;
-          out += kTokEndMessage;
+          open(kTokContentImage);
+          out.tmpl(kTokImagePlaceholder);
+          out.tmpl(kTokEndMessage);
         } else if (part.type == "audio" || part.type == "input_audio" || part.type == "audio_url") {
           throw std::invalid_argument("Inkling 2 does not accept audio input");
         } else {
@@ -433,26 +430,23 @@ inline std::string render_vellum_prompt(const VellumPromptInput& input) {
         std::sort(arg_fields.begin(), arg_fields.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
 
-        out += kTokMessageModel;
-        out += tc.name;
-        out += kTokInvokeToolJson;
-        out += "{\"name\":";
-        out += json_quote_utf8(tc.name);
-        out += ",\"args\":{";
+        std::string args;
         for (std::size_t i = 0; i < arg_fields.size(); ++i) {
-          if (i != 0) out.push_back(',');
-          out += json_quote_utf8(arg_fields[i].first);
-          out.push_back(':');
-          serialize_compact_json_impl(arg_fields[i].second, /*sort_keys=*/false, out, 0);
+          if (i != 0) args.push_back(',');
+          args += json_quote_utf8(arg_fields[i].first);
+          args.push_back(':');
+          serialize_compact_json_impl(arg_fields[i].second, /*sort_keys=*/false, args, 0);
         }
-        out += "}}";
-        out += kTokEndMessage;
+        out.tmpl(kTokMessageModel).content(tc.name).tmpl(kTokInvokeToolJson);
+        out.tmpl("{\"name\":").content(json_quote_utf8(tc.name)).tmpl(",\"args\":{");
+        out.content(args);
+        out.tmpl("}}").tmpl(kTokEndMessage);
       }
     }
 
     // 3d. End-of-sampling marker terminates every assistant turn in history.
     if (message.role == "assistant") {
-      out += kTokEndSampling;
+      out.tmpl(kTokEndSampling);
     }
   }
 
@@ -579,9 +573,9 @@ inline VellumPromptInput parse_vellum_oaicompat_input(std::string_view messages_
   return out;
 }
 
-inline std::string render_vellum_oaicompat_prompt(std::string_view messages_json,
-                                                  std::string_view tools_json,
-                                                  VellumPromptOptions options = {}) {
+inline RenderedPrompt render_vellum_oaicompat_prompt(std::string_view messages_json,
+                                                     std::string_view tools_json,
+                                                     VellumPromptOptions options = {}) {
   return render_vellum_prompt(parse_vellum_oaicompat_input(messages_json, tools_json, std::move(options)));
 }
 
