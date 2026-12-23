@@ -21,15 +21,22 @@ namespace {
 
 #include "gemma4_gemv_q8.inc"
 #include "gemma4_gemm_bf16.inc"
+#include "gemma4_gemm_bf16_tiled.inc"
+#include "gemma4_gemm_bf16_wmma.inc"
+#include "gemma4_gemm_f16_wmma_m32.inc"
+#include "gemma4_gemm_f16_wmma_n32.inc"
+#include "gemma4_gemm_f16_wmma_m32n16.inc"
 #include "gemma4_rmsnorm.inc"
 #include "gemma4_rope.inc"
 #include "gemma4_attn.inc"
+#include "gemma4_attn_tail.inc"
 #include "gemma4_geglu_clip.inc"
 #include "gemma4_vision_attn.inc"
 #include "gemma4_kv_write.inc"
+#include "gemma4_layout_ops.inc"
 
 constexpr uint64_t kDefaultMaxVramBudget = 4500000000ULL;  // < 4.50 GB strict ceiling
-constexpr uint32_t kMaxDescriptorSetsPerBatch = 512u;
+constexpr uint32_t kMaxDescriptorSetsPerBatch = 4096u;
 
 template <typename T>
 T vk_struct(VkStructureType st) noexcept {
@@ -74,7 +81,8 @@ bool create_compute_pipeline(VkDevice dev,
                              uint32_t num_storage_bindings,
                              uint32_t push_constant_bytes,
                              PipelineBundle& out,
-                             std::string& err) {
+                             std::string& err,
+                             uint32_t required_subgroup_size = 0u) {
   if (!spv_words || spv_byte_size < 20 || (spv_byte_size % 4u) != 0u ||
       spv_words[0] != 0x07230203u) {
     err = "Gemma4VulkanRuntime: invalid SPIR-V module";
@@ -123,11 +131,17 @@ bool create_compute_pipeline(VkDevice dev,
     return false;
   }
 
+  VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{};
   auto cp_ci = vk_struct<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
   cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   cp_ci.stage.module = out.shader;
   cp_ci.stage.pName = "main";
+  if (required_subgroup_size > 0u) {
+    req_sg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    req_sg.requiredSubgroupSize = required_subgroup_size;
+    cp_ci.stage.pNext = &req_sg;
+  }
   cp_ci.layout = out.layout;
   if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &out.pipeline) !=
       VK_SUCCESS) {
@@ -157,6 +171,7 @@ struct Gemma4VulkanRuntime::Impl {
   VkFence fence{VK_NULL_HANDLE};
   VkDescriptorPool desc_pool{VK_NULL_HANDLE};
   bool in_batch{false};
+  bool auto_barrier{true};
 
   // Dummy 256-byte zero buffer for optional bindings (bias / unscaled weight)
   VulkanBuffer dummy_zero{};
@@ -165,12 +180,20 @@ struct Gemma4VulkanRuntime::Impl {
 
   PipelineBundle gemv_q8{};
   PipelineBundle gemm_bf16{};
+  PipelineBundle gemm_bf16_tiled{};
+  PipelineBundle gemm_bf16_wmma{};
+  PipelineBundle gemm_f16_wmma_m32{};
+  PipelineBundle gemm_f16_wmma_n32{};
+  PipelineBundle gemm_f16_wmma_m32n16{};
+  bool has_coop_mat{false};
   PipelineBundle rmsnorm{};
   PipelineBundle rope{};
   PipelineBundle attn{};
+  PipelineBundle attn_tail{};
   PipelineBundle elementwise{};
   PipelineBundle vision_attn{};
   PipelineBundle kv_write{};
+  PipelineBundle layout_ops{};
 
   bool ensure_staging(uint64_t need, std::string& err) {
     if (staging.valid() && staging.size >= need) return true;
@@ -413,13 +436,15 @@ struct Gemma4VulkanRuntime::Impl {
     vkCmdDispatch(cmd_buf, gx, gy, gz);
 
     if (in_batch) {
-      auto mb = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-      vkCmdPipelineBarrier(cmd_buf,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           0, 1, &mb, 0, nullptr, 0, nullptr);
+      if (auto_barrier) {
+        auto mb = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd_buf,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+      }
       return true;
     }
 
@@ -449,12 +474,20 @@ struct Gemma4VulkanRuntime::Impl {
       free_buffer_locked(dummy_zero);
       destroy_pipeline(device, gemv_q8);
       destroy_pipeline(device, gemm_bf16);
+      destroy_pipeline(device, gemm_bf16_tiled);
+      destroy_pipeline(device, gemm_bf16_wmma);
+      destroy_pipeline(device, gemm_f16_wmma_m32);
+      destroy_pipeline(device, gemm_f16_wmma_n32);
+      destroy_pipeline(device, gemm_f16_wmma_m32n16);
+      has_coop_mat = false;
       destroy_pipeline(device, rmsnorm);
       destroy_pipeline(device, rope);
       destroy_pipeline(device, attn);
+      destroy_pipeline(device, attn_tail);
       destroy_pipeline(device, elementwise);
       destroy_pipeline(device, vision_attn);
       destroy_pipeline(device, kv_write);
+      destroy_pipeline(device, layout_ops);
       if (desc_pool != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(device, desc_pool, nullptr);
         desc_pool = VK_NULL_HANDLE;
@@ -492,7 +525,15 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
   app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
   app.pEngineName = "kps-keel";
   app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-  app.apiVersion = VK_API_VERSION_1_2;
+  uint32_t inst_api = VK_API_VERSION_1_2;
+  if (auto enum_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+          vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
+    uint32_t supported = VK_API_VERSION_1_2;
+    if (enum_ver(&supported) == VK_SUCCESS && supported >= VK_API_VERSION_1_3) {
+      inst_api = VK_API_VERSION_1_3;
+    }
+  }
+  app.apiVersion = inst_api;
 
   auto ici = vk_struct<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
   ici.pApplicationInfo = &app;
@@ -573,6 +614,103 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
     return false;
   }
 
+  // Probe optional VK_KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) support.
+  bool enable_coop_mat = false;
+  bool enable_sg_size_ctrl = false;
+  uint32_t wmma_req_sg_size = 0u;
+  std::vector<const char*> dev_exts;
+  if (props.apiVersion >= VK_API_VERSION_1_3 && inst_api >= VK_API_VERSION_1_3) {
+    uint32_t ec = 0;
+    vkEnumerateDeviceExtensionProperties(impl_->physical, nullptr, &ec, nullptr);
+    std::vector<VkExtensionProperties> exts(ec);
+    vkEnumerateDeviceExtensionProperties(impl_->physical, nullptr, &ec, exts.data());
+    auto has_ext = [&](const char* name) {
+      for (const auto& e : exts) {
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+      }
+      return false;
+    };
+    const bool has_cm = has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    const bool has_f16 = has_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    if (has_cm && has_f16) {
+      auto fn_cm = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+          vkGetInstanceProcAddr(impl_->instance,
+                                "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+      bool supports_16x16x16_f16_f32 = false;
+      if (fn_cm) {
+        uint32_t mc = 0;
+        if (fn_cm(impl_->physical, &mc, nullptr) == VK_SUCCESS && mc > 0) {
+          std::vector<VkCooperativeMatrixPropertiesKHR> mp(mc);
+          for (auto& m : mp) {
+            m = vk_struct<VkCooperativeMatrixPropertiesKHR>(
+                VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR);
+          }
+          if (fn_cm(impl_->physical, &mc, mp.data()) == VK_SUCCESS) {
+            for (const auto& m : mp) {
+              if (m.MSize == 16u && m.NSize == 16u && m.KSize == 16u &&
+                  m.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                  m.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                  m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                  m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                  m.scope == VK_SCOPE_SUBGROUP_KHR) {
+                supports_16x16x16_f16_f32 = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (supports_16x16x16_f16_f32) {
+        auto sg_props = vk_struct<VkPhysicalDeviceSubgroupSizeControlProperties>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES);
+        auto sg_basic = vk_struct<VkPhysicalDeviceSubgroupProperties>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
+        sg_basic.pNext = &sg_props;
+        auto props2 = vk_struct<VkPhysicalDeviceProperties2>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        props2.pNext = &sg_basic;
+        vkGetPhysicalDeviceProperties2(impl_->physical, &props2);
+
+        const bool can_req_32 =
+            (sg_props.minSubgroupSize <= 32u && sg_props.maxSubgroupSize >= 32u &&
+             (sg_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u);
+        auto q_vk11_feat = vk_struct<VkPhysicalDeviceVulkan11Features>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+        auto q_feats2 = vk_struct<VkPhysicalDeviceFeatures2>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+        q_feats2.pNext = &q_vk11_feat;
+        vkGetPhysicalDeviceFeatures2(impl_->physical, &q_feats2);
+        if (q_vk11_feat.storageBuffer16BitAccess == VK_TRUE &&
+            (sg_basic.subgroupSize == 32u || can_req_32)) {
+          enable_coop_mat = true;
+          dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+          if (can_req_32) {
+            enable_sg_size_ctrl = true;
+            wmma_req_sg_size = 32u;
+          }
+        }
+      }
+    }
+  }
+
+  auto cm_feat = vk_struct<VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+  cm_feat.cooperativeMatrix = VK_TRUE;
+  auto vk11_feat = vk_struct<VkPhysicalDeviceVulkan11Features>(
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+  vk11_feat.storageBuffer16BitAccess = VK_TRUE;
+  vk11_feat.pNext = &cm_feat;
+  auto vk12_feat = vk_struct<VkPhysicalDeviceVulkan12Features>(
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+  vk12_feat.shaderFloat16 = VK_TRUE;
+  vk12_feat.vulkanMemoryModel = VK_TRUE;
+  vk12_feat.vulkanMemoryModelDeviceScope = VK_TRUE;
+  vk12_feat.pNext = &vk11_feat;
+  auto vk13_feat = vk_struct<VkPhysicalDeviceVulkan13Features>(
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+  vk13_feat.subgroupSizeControl = enable_sg_size_ctrl ? VK_TRUE : VK_FALSE;
+  vk13_feat.pNext = &vk12_feat;
+
   float q_prio = 1.0f;
   auto dqci = vk_struct<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
   dqci.queueFamilyIndex = impl_->queue_family;
@@ -582,10 +720,27 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
   auto dci = vk_struct<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &dqci;
+  if (enable_coop_mat) {
+    dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+    dci.ppEnabledExtensionNames = dev_exts.data();
+    dci.pNext = &vk13_feat;
+  }
   if (vkCreateDevice(impl_->physical, &dci, nullptr, &impl_->device) != VK_SUCCESS) {
-    err = "Gemma4VulkanRuntime: vkCreateDevice failed";
-    impl_->shutdown_locked();
-    return false;
+    if (enable_coop_mat) {
+      enable_coop_mat = false;
+      dci.enabledExtensionCount = 0;
+      dci.ppEnabledExtensionNames = nullptr;
+      dci.pNext = nullptr;
+      if (vkCreateDevice(impl_->physical, &dci, nullptr, &impl_->device) != VK_SUCCESS) {
+        err = "Gemma4VulkanRuntime: vkCreateDevice failed";
+        impl_->shutdown_locked();
+        return false;
+      }
+    } else {
+      err = "Gemma4VulkanRuntime: vkCreateDevice failed";
+      impl_->shutdown_locked();
+      return false;
+    }
   }
   vkGetDeviceQueue(impl_->device, impl_->queue_family, 0, &impl_->queue);
 
@@ -617,7 +772,7 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
 
   VkDescriptorPoolSize pool_size{};
   pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  pool_size.descriptorCount = kMaxDescriptorSetsPerBatch * 6u;
+  pool_size.descriptorCount = kMaxDescriptorSetsPerBatch * 7u;
   auto dpci = vk_struct<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
   dpci.maxSets = kMaxDescriptorSetsPerBatch;
   dpci.poolSizeCount = 1;
@@ -638,20 +793,49 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
                                impl_->gemv_q8, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_bf16, sizeof(kGemma4Spv_gemma4_gemm_bf16), 4, 24,
                                impl_->gemm_bf16, err) ||
+      !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_bf16_tiled, sizeof(kGemma4Spv_gemma4_gemm_bf16_tiled), 4, 24,
+                               impl_->gemm_bf16_tiled, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_rmsnorm, sizeof(kGemma4Spv_gemma4_rmsnorm), 3, 16,
                                impl_->rmsnorm, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_rope, sizeof(kGemma4Spv_gemma4_rope), 2, 24,
                                impl_->rope, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_attn, sizeof(kGemma4Spv_gemma4_attn), 4, 32,
                                impl_->attn, err) ||
+      !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_attn_tail, sizeof(kGemma4Spv_gemma4_attn_tail), 7, 24,
+                               impl_->attn_tail, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_geglu_clip, sizeof(kGemma4Spv_gemma4_geglu_clip), 3,
                                16, impl_->elementwise, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_vision_attn, sizeof(kGemma4Spv_gemma4_vision_attn), 5,
                                16, impl_->vision_attn, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_kv_write, sizeof(kGemma4Spv_gemma4_kv_write), 4,
-                               20, impl_->kv_write, err)) {
+                               20, impl_->kv_write, err) ||
+      !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_layout_ops, sizeof(kGemma4Spv_gemma4_layout_ops), 3,
+                               24, impl_->layout_ops, err)) {
     impl_->shutdown_locked();
     return false;
+  }
+
+  if (enable_coop_mat) {
+    std::string cm_err;
+    if (create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_bf16_wmma,
+                                sizeof(kGemma4Spv_gemma4_gemm_bf16_wmma), 4, 24,
+                                impl_->gemm_bf16_wmma, cm_err, wmma_req_sg_size) &&
+        create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_f16_wmma_m32,
+                                sizeof(kGemma4Spv_gemma4_gemm_f16_wmma_m32), 4, 24,
+                                impl_->gemm_f16_wmma_m32, cm_err, wmma_req_sg_size) &&
+        create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_f16_wmma_n32,
+                                sizeof(kGemma4Spv_gemma4_gemm_f16_wmma_n32), 4, 24,
+                                impl_->gemm_f16_wmma_n32, cm_err, wmma_req_sg_size) &&
+        create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_f16_wmma_m32n16,
+                                sizeof(kGemma4Spv_gemma4_gemm_f16_wmma_m32n16), 4, 24,
+                                impl_->gemm_f16_wmma_m32n16, cm_err, wmma_req_sg_size)) {
+      impl_->has_coop_mat = true;
+    } else {
+      destroy_pipeline(impl_->device, impl_->gemm_bf16_wmma);
+      destroy_pipeline(impl_->device, impl_->gemm_f16_wmma_m32);
+      destroy_pipeline(impl_->device, impl_->gemm_f16_wmma_n32);
+      destroy_pipeline(impl_->device, impl_->gemm_f16_wmma_m32n16);
+    }
   }
 
   impl_->initialized = true;
@@ -664,6 +848,7 @@ void Gemma4VulkanRuntime::shutdown() noexcept {
 }
 
 bool Gemma4VulkanRuntime::is_initialized() const noexcept { return impl_->initialized; }
+bool Gemma4VulkanRuntime::supports_fp16_wmma() const noexcept { return impl_->has_coop_mat; }
 const VulkanDeviceInfo& Gemma4VulkanRuntime::device_info() const noexcept { return impl_->info; }
 uint64_t Gemma4VulkanRuntime::max_vram_budget_bytes() const noexcept { return impl_->max_vram_budget; }
 void Gemma4VulkanRuntime::set_max_vram_budget_bytes(uint64_t bytes) noexcept {
@@ -750,7 +935,25 @@ bool Gemma4VulkanRuntime::begin_batch(std::string& err) {
     return false;
   }
   impl_->in_batch = true;
+  impl_->auto_barrier = true;
   return true;
+}
+
+void Gemma4VulkanRuntime::set_auto_barrier(bool enable) noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->auto_barrier = enable;
+}
+
+void Gemma4VulkanRuntime::emit_barrier() noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->in_batch) return;
+  auto mb = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(impl_->cmd_buf,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 bool Gemma4VulkanRuntime::end_and_submit(std::string& err) {
@@ -830,6 +1033,42 @@ bool Gemma4VulkanRuntime::dispatch_gemm(const VulkanBuffer& w_buf,
       rows, cols, batch, static_cast<uint32_t>(dtype), bias_f32 ? 1u : 0u,
       out_stride ? out_stride : rows};
   std::lock_guard<std::mutex> lock(impl_->mu);
+  if (dtype == GemmDtype::F16 && impl_->has_coop_mat && batch >= 8u) {
+    if (rows >= 4096u && (rows % 64u) == 0u && (cols % 64u) == 0u) {
+      const uint32_t gx = (rows + 63u) / 64u;
+      if (batch >= 192u) {
+        const uint32_t gy = (batch + 127u) / 128u;
+        return impl_->record_and_maybe_submit(
+            impl_->gemm_bf16_wmma, {&w_buf, &x_f32, bias_f32, &y_f32}, &pc, sizeof(pc), gx, gy, 1u,
+            err);
+      }
+      const uint32_t gy = (batch + 31u) / 32u;
+      return impl_->record_and_maybe_submit(
+          impl_->gemm_f16_wmma_m32, {&w_buf, &x_f32, bias_f32, &y_f32}, &pc, sizeof(pc), gx, gy, 1u,
+          err);
+    }
+    if (batch < 64u && (rows % 16u) == 0u && (cols % 128u) == 0u) {
+      const uint32_t gx = (rows + 15u) / 16u;
+      const uint32_t gy = (batch + 31u) / 32u;
+      return impl_->record_and_maybe_submit(
+          impl_->gemm_f16_wmma_m32n16, {&w_buf, &x_f32, bias_f32, &y_f32}, &pc, sizeof(pc), gx, gy,
+          1u, err);
+    }
+    if ((rows % 32u) == 0u && (cols % 64u) == 0u) {
+      const uint32_t gx = (rows + 31u) / 32u;
+      const uint32_t gy = (batch + 63u) / 64u;
+      return impl_->record_and_maybe_submit(
+          impl_->gemm_f16_wmma_n32, {&w_buf, &x_f32, bias_f32, &y_f32}, &pc, sizeof(pc), gx, gy, 1u,
+          err);
+    }
+  }
+  if ((dtype == GemmDtype::BF16 || dtype == GemmDtype::F16) && batch >= 4u) {
+    const uint32_t gx = (rows + 63u) / 64u;
+    const uint32_t gy = (batch + 31u) / 32u;
+    return impl_->record_and_maybe_submit(
+        impl_->gemm_bf16_tiled, {&w_buf, &x_f32, bias_f32, &y_f32}, &pc, sizeof(pc), gx, gy, 1u,
+        err);
+  }
   return impl_->record_and_maybe_submit(
       impl_->gemm_bf16, {&w_buf, &x_f32, bias_f32, &y_f32}, &pc, sizeof(pc), rows, batch, 1u, err);
 }
@@ -889,7 +1128,8 @@ bool Gemma4VulkanRuntime::dispatch_attn(const VulkanBuffer& q_f32,
                                         uint32_t ring_cap,
                                         float scale,
                                         std::string& err) {
-  if (n_q_heads == 0 || n_kv_heads == 0 || (head_dim != 256u && head_dim != 512u) || q_rows == 0) {
+  if (n_q_heads == 0 || n_kv_heads == 0 || (n_q_heads % n_kv_heads) != 0u ||
+      (head_dim != 256u && head_dim != 512u) || q_rows == 0) {
     err = "Gemma4VulkanRuntime: invalid attention dimensions";
     return false;
   }
@@ -897,10 +1137,64 @@ bool Gemma4VulkanRuntime::dispatch_attn(const VulkanBuffer& q_f32,
     uint32_t n_q_heads, n_kv_heads, head_dim, kv_len, q_pos, sliding_win, ring_cap;
     float scale;
   } pc{n_q_heads, n_kv_heads, head_dim, kv_len, q_pos, sliding_window, ring_cap, scale};
+  const uint32_t heads_per_kv = n_q_heads / n_kv_heads;
+  const uint32_t gx = n_kv_heads * ((heads_per_kv + 3u) / 4u);
   std::lock_guard<std::mutex> lock(impl_->mu);
   return impl_->record_and_maybe_submit(
-      impl_->attn, {&q_f32, &k_fp16, &v_fp16, &out_f32}, &pc, sizeof(pc), n_q_heads, q_rows, 1u,
+      impl_->attn, {&q_f32, &k_fp16, &v_fp16, &out_f32}, &pc, sizeof(pc), gx, q_rows, 1u,
       err);
+}
+
+bool Gemma4VulkanRuntime::dispatch_attn_shared_prefix(const VulkanBuffer& q_f32,
+                                                      const VulkanBuffer& prefix_k_fp16,
+                                                      const VulkanBuffer& prefix_v_fp16,
+                                                      const VulkanBuffer& tail_k_fp16,
+                                                      const VulkanBuffer& tail_v_fp16,
+                                                      const VulkanBuffer& meta_uvec4,
+                                                      const VulkanBuffer& out_f32,
+                                                      uint32_t n_q_heads,
+                                                      uint32_t n_kv_heads,
+                                                      uint32_t head_dim,
+                                                      uint32_t q_rows,
+                                                      uint32_t sliding_window,
+                                                      uint32_t ring_cap,
+                                                      float scale,
+                                                      std::string& err) {
+  if (n_q_heads == 0 || n_kv_heads == 0 || (n_q_heads % n_kv_heads) != 0u ||
+      (head_dim != 256u && head_dim != 512u) || q_rows == 0) {
+    err = "Gemma4VulkanRuntime: invalid shared-prefix attention dimensions";
+    return false;
+  }
+  struct Push {
+    uint32_t n_q_heads, n_kv_heads, head_dim, sliding_win, ring_cap;
+    float scale;
+  } pc{n_q_heads, n_kv_heads, head_dim, sliding_window, ring_cap, scale};
+  const uint32_t heads_per_kv = n_q_heads / n_kv_heads;
+  const uint32_t gx = n_kv_heads * ((heads_per_kv + 3u) / 4u);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->record_and_maybe_submit(
+      impl_->attn_tail,
+      {&q_f32, &prefix_k_fp16, &prefix_v_fp16, &tail_k_fp16, &tail_v_fp16, &meta_uvec4, &out_f32},
+      &pc, sizeof(pc), gx, q_rows, 1u, err);
+}
+
+bool Gemma4VulkanRuntime::dispatch_layout_ops(const VulkanBuffer& src_f32,
+                                              const VulkanBuffer* idx_u32,
+                                              const VulkanBuffer& dst_f32,
+                                              uint32_t mode,
+                                              uint32_t d0,
+                                              uint32_t d1,
+                                              uint32_t d2,
+                                              uint32_t d3,
+                                              uint32_t d4,
+                                              uint32_t total_elems,
+                                              std::string& err) {
+  if (total_elems == 0u) return true;
+  struct Push { uint32_t mode, d0, d1, d2, d3, d4; } pc{mode, d0, d1, d2, d3, d4};
+  const uint32_t gx = (total_elems + 255u) / 256u;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->record_and_maybe_submit(
+      impl_->layout_ops, {&src_f32, idx_u32, &dst_f32}, &pc, sizeof(pc), gx, 1u, 1u, err);
 }
 
 bool Gemma4VulkanRuntime::dispatch_elementwise(const VulkanBuffer& a_f32,
@@ -988,6 +1282,7 @@ bool Gemma4VulkanRuntime::init(int, std::string& err) {
 }
 void Gemma4VulkanRuntime::shutdown() noexcept {}
 bool Gemma4VulkanRuntime::is_initialized() const noexcept { return false; }
+bool Gemma4VulkanRuntime::supports_fp16_wmma() const noexcept { return false; }
 const VulkanDeviceInfo& Gemma4VulkanRuntime::device_info() const noexcept { return impl_->info; }
 uint64_t Gemma4VulkanRuntime::max_vram_budget_bytes() const noexcept {
   return impl_->max_vram_budget;
@@ -1018,6 +1313,8 @@ bool Gemma4VulkanRuntime::end_and_submit(std::string& err) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }
+void Gemma4VulkanRuntime::set_auto_barrier(bool) noexcept {}
+void Gemma4VulkanRuntime::emit_barrier() noexcept {}
 bool Gemma4VulkanRuntime::synchronize(std::string& err) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
@@ -1050,6 +1347,20 @@ bool Gemma4VulkanRuntime::dispatch_attn(const VulkanBuffer&, const VulkanBuffer&
                                         const VulkanBuffer&, const VulkanBuffer&, uint32_t,
                                         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                         uint32_t, float, std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::dispatch_attn_shared_prefix(
+    const VulkanBuffer&, const VulkanBuffer&, const VulkanBuffer&, const VulkanBuffer&,
+    const VulkanBuffer&, const VulkanBuffer&, const VulkanBuffer&, uint32_t, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, float, std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::dispatch_layout_ops(const VulkanBuffer&, const VulkanBuffer*,
+                                              const VulkanBuffer&, uint32_t, uint32_t, uint32_t,
+                                              uint32_t, uint32_t, uint32_t, uint32_t,
+                                              std::string& err) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }

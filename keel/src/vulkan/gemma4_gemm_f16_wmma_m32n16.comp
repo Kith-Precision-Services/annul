@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Cooperative-Matrix (16x16x16 FP16->FP32 WMMA)
+// FP16-weight GEMM (BM=32, BN=16, BK=128) with in-workgroup 2-way K-split across
+// 2 subgroups for high CU occupancy on narrow-N, small-M projections (e.g., upper
+// double-wide down_proj N=1536, K=12288 at M=12..32) with zero duplicate weight reads.
+
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WeightsBuf {
+    float16_t w_f16[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputAct {
+    vec4 x_v4[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float bias_data[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;       // N (multiple of 16)
+    uint cols;       // K (multiple of 128)
+    uint batch;      // M
+    uint mode;       // 2 = F16
+    uint has_bias;   // 1 if bias_data valid
+    uint out_stride; // stride between batch rows in y_data
+} pc;
+
+const uint kStrideX = 136u; // 128 + 8 padding
+shared float16_t s_X[32u * kStrideX];
+shared float s_C[4u * 256u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..63 (2 subgroups of 32)
+    uint sg = gl_SubgroupID;           // 0..1
+
+    uint bn = gl_WorkGroupID.x * 16u;
+    uint bm = gl_WorkGroupID.y * 32u;
+    bool has_m1 = (bm + 16u < pc.batch);
+    uint sg_k = sg * 64u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // X: 32 rows x 32 vec4 = 1024 vec4 across 64 threads -> 16 vec4/thread
+    uint xk_v4 = tid & 31u;
+    uint xr0 = tid >> 5u; // 0..1
+    uint cols_v4_x = pc.cols >> 2u;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 128u) {
+        uint kx_base = (k0 >> 2u) + xk_v4;
+        for (uint s = 0u; s < 16u; ++s) {
+            uint lm = xr0 + s * 2u;
+            uint gm = bm + lm;
+            vec4 v = (gm < pc.batch) ? x_v4[gm * cols_v4_x + kx_base] : vec4(0.0);
+            uint dst = lm * kStrideX + (xk_v4 << 2u);
+            s_X[dst + 0u] = float16_t(clamp(v.x, -65504.0, 65504.0));
+            s_X[dst + 1u] = float16_t(clamp(v.y, -65504.0, 65504.0));
+            s_X[dst + 2u] = float16_t(clamp(v.z, -65504.0, 65504.0));
+            s_X[dst + 3u] = float16_t(clamp(v.w, -65504.0, 65504.0));
+        }
+        barrier();
+
+        for (uint ks = 0u; ks < 64u; ks += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(b, w_f16, bn * pc.cols + k0 + sg_k + ks, pc.cols,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+            coopMatLoad(a0, s_X, sg_k + ks, kStrideX, gl_CooperativeMatrixLayoutRowMajor);
+            c0 = coopMatMulAdd(a0, b, c0);
+            if (has_m1) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+                coopMatLoad(a1, s_X, 16u * kStrideX + sg_k + ks, kStrideX,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                c1 = coopMatMulAdd(a1, b, c1);
+            }
+        }
+        barrier();
+    }
+
+    uint c0_off = sg * 512u;
+    coopMatStore(c0, s_C, c0_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    if (has_m1) {
+        coopMatStore(c1, s_C, c0_off + 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    for (uint i = tid; i < 256u; i += 64u) {
+        uint lm = i >> 4u;
+        uint ln = i & 15u;
+        uint gm = bm + lm;
+        uint gr = bn + ln;
+        if (gm < pc.batch && gr < pc.rows) {
+            float v = s_C[i] + s_C[512u + i];
+            if (pc.has_bias != 0u) v += bias_data[gr];
+            y_data[gm * pc.out_stride + gr] = v;
+        }
+        if (has_m1) {
+            uint gm1 = bm + 16u + lm;
+            if (gm1 < pc.batch && gr < pc.rows) {
+                float v1 = s_C[256u + i] + s_C[768u + i];
+                if (pc.has_bias != 0u) v1 += bias_data[gr];
+                y_data[gm1 * pc.out_stride + gr] = v1;
+            }
+        }
+    }
+}
