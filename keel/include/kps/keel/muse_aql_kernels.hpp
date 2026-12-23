@@ -6511,6 +6511,223 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add_m16(
   }
 }
 
+// Hardware WMMA16 (16x16x16 FP16->FP32) FP16 LoRA for M in 16..64:
+// Reads A/B weights from VRAM exactly ONCE across all M <= 64 rows (4x less
+// weight traffic than m16 at C=4 / M=64) while coalescing global loads/stores
+// and aliasing the wave-reduction buffer with sX to keep LDS at 12-20 KiB.
+//   k_muse_lora_down_wmma:   Grid: (rank / 16, 1, 1),          Block: 256 (N_TILE=16, BK=128)
+//   k_muse_lora_up_add_wmma: Grid: ((out_dim + 31) / 32, 1, 1), Block: 256 (N_TILE=32, BK=64)
+__device__ __forceinline__ uint2 muse_pack_f4_to_f16x4(float4 v) noexcept {
+  fp16_t h[4] = {muse_f32_to_fp16_val(v.x), muse_f32_to_fp16_val(v.y),
+                 muse_f32_to_fp16_val(v.z), muse_f32_to_fp16_val(v.w)};
+  uint2 out;
+  __builtin_memcpy(&out, h, 8);
+  return out;
+}
+
+template <int32_t kNBlocks, int32_t kBk>
+struct alignas(16) MuseLoraWmmaSharedX {
+  union {
+    uint4 u4[64][kBk / 8];
+    uint2 u2[64][kBk / 4];
+    float red[kNBlocks][8 / kNBlocks][16][16];
+  };
+};
+
+template <int32_t kNBlocks, int32_t kBk, bool kAddScaled, bool kAllowX16, int32_t kMTiles>
+__device__ __forceinline__ void muse_lora_wmma_impl(
+    const float* __restrict__ x_f32,
+    const uint16_t* __restrict__ x_f16,
+    const uint16_t* __restrict__ w_f16,
+    float* __restrict__ y,
+    int32_t y_stride,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float scale,
+    MuseLoraWmmaSharedX<kNBlocks, kBk>& sh_x,
+    uint4 (&sh_w)[kNBlocks * 16][kBk / 8]) {
+  constexpr int32_t kNTile = kNBlocks * 16;
+  constexpr int32_t kBkU4 = kBk / 8;
+  constexpr int32_t kBkF4 = kBk / 4;
+  constexpr int32_t kWaveK = 8 / kNBlocks;
+  constexpr int32_t kXRowsPerStep = 256 / kBkF4;
+  constexpr int32_t kEpRowsPerStep = 256 / kNTile;
+  static_assert(kWaveK * 16 == kBk, "kWaveK * 16 must equal kBk");
+  static_assert(kNTile * kBkU4 == 256, "kNTile * kBkU4 must map 1 uint4 per thread");
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t wn_idx = wave & (kNBlocks - 1);
+  const int32_t wk_idx = wave / kNBlocks;
+  const int32_t wn = wn_idx * 16;
+  const int32_t c0 = wk_idx * 2;
+  const int32_t c1 = c0 + 1;
+  const int32_t n0 = static_cast<int32_t>(blockIdx.x) * kNTile;
+
+  const int32_t wr = tid / kBkU4;
+  const int32_t wc = tid & (kBkU4 - 1);
+  const int32_t w_row = n0 + wr;
+  const bool w_row_ok = (w_row < N);
+  const uint16_t* w_ptr = w_row_ok ? (w_f16 + static_cast<size_t>(w_row) * K) : nullptr;
+
+  auto load_w = [&](int32_t k0) __attribute__((always_inline)) -> uint4 {
+    const int32_t k_col = k0 + wc * 8;
+    return (w_row_ok && k_col < K)
+        ? *reinterpret_cast<const uint4*>(w_ptr + k_col)
+        : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  f32_vec8_t acc[kMTiles];
+#pragma unroll
+  for (int32_t mt = 0; mt < kMTiles; ++mt) {
+    acc[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  }
+
+  uint4 pf_w = load_w(0);
+  const int32_t xr = tid / kBkF4;
+  const int32_t xc = tid & (kBkF4 - 1);
+  const int32_t sw_l = l16 & 7;
+
+  for (int32_t k0 = 0; k0 < K; k0 += kBk) {
+    sh_w[wr][wc ^ (wr & 7)] = pf_w;
+    if (!kAllowX16 || x_f32 != nullptr) {
+      const int32_t k_col = k0 + xc * 4;
+      const bool k_ok = (k_col < K);
+#pragma unroll
+      for (int32_t m_off = 0; m_off < kMTiles * 16; m_off += kXRowsPerStep) {
+        const int32_t m_row = m_off + xr;
+        const float4 fv = (m_row < M && k_ok)
+            ? *reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m_row) * K + k_col)
+            : make_float4(0.f, 0.f, 0.f, 0.f);
+        sh_x.u2[m_row][((xc >> 1) ^ (m_row & 7)) * 2 + (xc & 1)] = muse_pack_f4_to_f16x4(fv);
+      }
+    } else {
+      const int32_t k_col = k0 + wc * 8;
+      const bool k_ok = (k_col < K);
+#pragma unroll
+      for (int32_t m_off = 0; m_off < kMTiles * 16; m_off += kNTile) {
+        const int32_t m_row = m_off + wr;
+        sh_x.u4[m_row][wc ^ (m_row & 7)] = (m_row < M && k_ok)
+            ? *reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(m_row) * K + k_col)
+            : make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    if (k0 + kBk < K) pf_w = load_w(k0 + kBk);
+
+    const uint4 b_pair[2] = {sh_w[wn + l16][c0 ^ sw_l], sh_w[wn + l16][c1 ^ sw_l]};
+    fp16_vec16_t b_frag;
+    __builtin_memcpy(&b_frag, b_pair, 32);
+
+#pragma unroll
+    for (int32_t mt = 0; mt < kMTiles; ++mt) {
+      const int32_t r = mt * 16 + l16;
+      const uint4 a_pair[2] = {sh_x.u4[r][c0 ^ sw_l], sh_x.u4[r][c1 ^ sw_l]};
+      fp16_vec16_t a_frag;
+      __builtin_memcpy(&a_frag, a_pair, 32);
+      acc[mt] = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_frag, b_frag, acc[mt]);
+    }
+    __syncthreads();
+  }
+
+  const int32_t ep_cc = tid & (kNTile - 1);
+  const int32_t ep_wn = ep_cc >> 4;
+  const int32_t ep_col16 = ep_cc & 15;
+  const int32_t ep_rr0 = tid / kNTile;
+  const int32_t n_idx = n0 + ep_cc;
+
+#pragma unroll
+  for (int32_t mt = 0; mt < kMTiles; ++mt) {
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k) {
+      const int32_t r = kps::keel::gpu_compat::wmma_row_off(lhi, k);
+      sh_x.red[wn_idx][wk_idx][r][l16] = acc[mt][k];
+    }
+    __syncthreads();
+    if (n_idx < N) {
+#pragma unroll
+      for (int32_t rr = ep_rr0; rr < 16; rr += kEpRowsPerStep) {
+        const int32_t m_idx = mt * 16 + rr;
+        if (m_idx < M) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int32_t s = 0; s < kWaveK; ++s) {
+            sum += sh_x.red[ep_wn][s][rr][ep_col16];
+          }
+          float& dst = y[static_cast<size_t>(m_idx) * y_stride + n_idx];
+          dst = kAddScaled ? (dst + sum * scale) : sum;
+        }
+      }
+    }
+    if (mt + 1 < kMTiles) __syncthreads();
+  }
+}
+
+template <int32_t kNBlocks, int32_t kBk, bool kAddScaled, bool kAllowX16>
+__device__ __forceinline__ void muse_lora_wmma_dispatch(
+    const float* __restrict__ x_f32,
+    const uint16_t* __restrict__ x_f16,
+    const uint16_t* __restrict__ w_f16,
+    float* __restrict__ y,
+    int32_t y_stride,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float scale,
+    MuseLoraWmmaSharedX<kNBlocks, kBk>& sh_x,
+    uint4 (&sh_w)[kNBlocks * 16][kBk / 8]) {
+  if (M <= 16) {
+    muse_lora_wmma_impl<kNBlocks, kBk, kAddScaled, kAllowX16, 1>(
+        x_f32, x_f16, w_f16, y, y_stride, M, N, K, scale, sh_x, sh_w);
+  } else if (M <= 32) {
+    muse_lora_wmma_impl<kNBlocks, kBk, kAddScaled, kAllowX16, 2>(
+        x_f32, x_f16, w_f16, y, y_stride, M, N, K, scale, sh_x, sh_w);
+  } else if (M <= 48) {
+    muse_lora_wmma_impl<kNBlocks, kBk, kAddScaled, kAllowX16, 3>(
+        x_f32, x_f16, w_f16, y, y_stride, M, N, K, scale, sh_x, sh_w);
+  } else {
+    muse_lora_wmma_impl<kNBlocks, kBk, kAddScaled, kAllowX16, 4>(
+        x_f32, x_f16, w_f16, y, y_stride, M, N, K, scale, sh_x, sh_w);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) k_muse_lora_down_wmma(
+    const float* __restrict__ x_f32,     // nullable (if null, reads x_f16)
+    const uint16_t* __restrict__ x_f16,  // nullable
+    const uint16_t* __restrict__ a_f16,  // [rank, in_dim] FP16
+    float* __restrict__ z_f32,           // [M, rank] FP32
+    int32_t M,
+    int32_t in_dim,
+    int32_t rank) {
+  if (M <= 0 || M > 64 || (in_dim & 15) != 0 || (rank & 15) != 0) return;
+  if (x_f32 == nullptr && x_f16 == nullptr) return;
+  __shared__ MuseLoraWmmaSharedX<1, 128> sh_x;
+  __shared__ uint4 sh_w[16][16];
+  muse_lora_wmma_dispatch<1, 128, false, true>(
+      x_f32, x_f16, a_f16, z_f32, rank, M, rank, in_dim, 1.0f, sh_x, sh_w);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) k_muse_lora_up_add_wmma(
+    const float* __restrict__ z_f32,     // [M, rank] FP32
+    const uint16_t* __restrict__ b_f16,  // [out_dim, rank] FP16
+    float* __restrict__ y,               // [M, y_stride] F32 (updated in-place!)
+    int32_t y_stride,
+    int32_t M,
+    int32_t out_dim,
+    int32_t rank,
+    float lora_scale) {
+  if (M <= 0 || M > 64 || (rank & 15) != 0 || (out_dim & 15) != 0) return;
+  __shared__ MuseLoraWmmaSharedX<2, 64> sh_x;
+  __shared__ uint4 sh_w[32][8];
+  muse_lora_wmma_dispatch<2, 64, true, false>(
+      z_f32, nullptr, b_f16, y, y_stride, M, out_dim, rank, lora_scale, sh_x, sh_w);
+}
+
 // ---------------------------------------------------------------------------
 // 16b. SoloSpec Soft-Embedding Draft Block + Weightless RMSNorm (embed_norm convention).
 // fmt: 0 = Q8_0 SOA, 1 = BF16, 2 = F32.
