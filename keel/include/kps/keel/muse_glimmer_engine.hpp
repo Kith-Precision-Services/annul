@@ -35,6 +35,9 @@
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
 #include "kps/keel/catalyst_cuda_runtime.hpp"
 #define ANNUL_MUSE_HAS_GPU 1
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#include "kps/keel/catalyst_ze_runtime.hpp"
+#define ANNUL_MUSE_HAS_GPU 1
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
 #include "kps/keel/catalyst_metal_runtime.hpp"
 #define ANNUL_MUSE_HAS_GPU 1
@@ -296,6 +299,7 @@ enum class MusePrefillShadowMode : uint8_t {
 
 struct MuseInitOptions {
   int32_t device_ordinal = 0;
+  std::string ze_pci_bdf;
   int32_t max_ctx = 131072;
   int32_t max_batch = 512;
   bool auto_max_batch_uma = false; // Auto-promote max_batch -> 2048 ONLY on large UMA AQL hosts (>=40 GiB RAM), never discrete VRAM
@@ -589,10 +593,19 @@ class MuseGlimmerEngine {
     const int8_t* q_row = nullptr;
     const uint16_t* sc_row = nullptr;
     const uint16_t* b_row = nullptr;
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     try {
       std::string err;
-      auto* rt = const_cast<catalyst_cuda::CudaRuntime*>(cuda_.get());
+      auto d2h = [&](void* dst, uint64_t src_va, size_t n) -> bool {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        return const_cast<catalyst_cuda::CudaRuntime*>(cuda_.get())->copy_d2h(
+            dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src_va)), n, err);
+#else
+        return const_cast<catalyst_ze::ZeRuntime*>(ze_.get())->copy_d2h(
+            dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src_va)), n, err);
+#endif
+      };
       thread_local std::vector<uint8_t> row_buf;
       if (dev_embed_.kind == DevMatKind::Q8Soa) {
         if (dev_embed_.sc_va == 0 || dev_embed_.sc_stride < ((D + 31) >> 5)) return false;
@@ -600,16 +613,8 @@ class MuseGlimmerEngine {
         const size_t sc_bytes = static_cast<size_t>(dev_embed_.sc_stride) * sizeof(uint16_t);
         const size_t sc_off = (q_bytes + 15u) & ~size_t{15u};
         row_buf.resize(sc_off + sc_bytes);
-        if (!rt->copy_d2h(
-                row_buf.data(),
-                reinterpret_cast<const void*>(
-                    static_cast<uintptr_t>(dev_embed_.va + row * q_bytes)),
-                q_bytes, err) ||
-            !rt->copy_d2h(
-                row_buf.data() + sc_off,
-                reinterpret_cast<const void*>(
-                    static_cast<uintptr_t>(dev_embed_.sc_va + row * sc_bytes)),
-                sc_bytes, err)) {
+        if (!d2h(row_buf.data(), dev_embed_.va + row * q_bytes, q_bytes) ||
+            !d2h(row_buf.data() + sc_off, dev_embed_.sc_va + row * sc_bytes, sc_bytes)) {
           return false;
         }
         q_row = reinterpret_cast<const int8_t*>(row_buf.data());
@@ -617,11 +622,7 @@ class MuseGlimmerEngine {
       } else if (dev_embed_.kind == DevMatKind::Bf16) {
         const size_t row_bytes = static_cast<size_t>(D) * sizeof(uint16_t);
         row_buf.resize(row_bytes);
-        if (!rt->copy_d2h(
-                row_buf.data(),
-                reinterpret_cast<const void*>(
-                    static_cast<uintptr_t>(dev_embed_.va + row * row_bytes)),
-                row_bytes, err)) {
+        if (!d2h(row_buf.data(), dev_embed_.va + row * row_bytes, row_bytes)) {
           return false;
         }
         b_row = reinterpret_cast<const uint16_t*>(row_buf.data());
@@ -996,6 +997,32 @@ class MuseGlimmerEngine {
       return false;
     }
     if (!cuda_->load_cubin_file(opts_.hsaco_path, cubin_, err)) {
+      shutdown();
+      return false;
+    }
+    if (!resolve_kernels(err)) {
+      shutdown();
+      return false;
+    }
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    ze_ = std::make_unique<catalyst_ze::ZeRuntime>();
+    catalyst_ze::ZeRuntimeOptions zopts{};
+    zopts.pci_bdf = opts_.ze_pci_bdf;
+    zopts.device_index = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
+    if (!ze_->init(zopts, err)) {
+      ze_.reset();
+      return false;
+    }
+    if (opts_.hsaco_path.empty()) {
+      err = "MuseInitOptions::hsaco_path (--zebin) is required for Catalyst-ZE";
+      shutdown();
+      return false;
+    }
+    if (!ze_->load_module_file(opts_.hsaco_path, ze_mod_, err)) {
+      shutdown();
+      return false;
+    }
+    if (!ze_->create_command_list(ze_burst_cl_, err)) {
       shutdown();
       return false;
     }
@@ -1477,6 +1504,8 @@ class MuseGlimmerEngine {
     return "catalyst-aql";
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return "catalyst-cuda";
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return "catalyst-ze";
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return "catalyst-metal";
 #else
@@ -1745,6 +1774,11 @@ class MuseGlimmerEngine {
       cuda_->unload_module(cubin_);
       cuda_->shutdown();
       cuda_.reset();
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      ze_->destroy_command_list(ze_burst_cl_);
+      ze_->destroy_module(ze_mod_);
+      ze_->shutdown();
+      ze_.reset();
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       metal_mod_.unload();
       metal_->shutdown();
@@ -4089,6 +4123,16 @@ class MuseGlimmerEngine {
     }
   };
   using GpuArgPacker = CudaArgPacker;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+  using GpuKernelInfo = catalyst_ze::ZeKernelInfo;
+  struct GpuBuf {
+    catalyst_ze::ZeDeviceBuffer dev{};
+    void* cpu_ptr = nullptr;
+    uint64_t va = 0;
+    size_t size = 0;
+    [[nodiscard]] uint8_t* cpu_bytes() const noexcept { return nullptr; }
+  };
+  using GpuArgPacker = catalyst_ze::ZeArgPacker;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   using GpuKernelInfo = catalyst_metal::MetalKernelInfo;
   struct GpuBuf {
@@ -4120,6 +4164,8 @@ class MuseGlimmerEngine {
     return kfd_ != nullptr;
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return cuda_ != nullptr;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return ze_ != nullptr;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return metal_ != nullptr;
 #endif
@@ -4133,6 +4179,14 @@ class MuseGlimmerEngine {
     out = GpuBuf{};
     if (!cuda_->alloc_device(bytes, out.dev, err)) return false;
     out.va = out.dev.dptr;
+    out.size = out.dev.size;
+    return true;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    out = GpuBuf{};
+    const size_t al = std::max<size_t>(256u, align);
+    if (!ze_->alloc_device_private(bytes, out.dev, err, al)) return false;
+    ze_->track_device_alloc(out.dev.size);
+    out.va = out.dev.va();
     out.size = out.dev.size;
     return true;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -4268,6 +4322,13 @@ class MuseGlimmerEngine {
     if (cuda_ && buf.dev.valid()) cuda_->free_device(buf.dev);
     buf.va = 0;
     buf.size = 0;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    if (ze_ && buf.dev.valid()) {
+      ze_->track_device_free(buf.dev.size);
+      ze_->free_buffer(buf.dev);
+    }
+    buf.va = 0;
+    buf.size = 0;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (metal_ && buf.alloc.handle != nullptr) metal_->free_shared(buf.alloc);
     buf.cpu_ptr = nullptr;
@@ -4288,6 +4349,8 @@ class MuseGlimmerEngine {
     return true;
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return cuda_->memset_d8(reinterpret_cast<void*>(static_cast<uintptr_t>(buf.va)), 0, buf.size, err);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return ze_->memset_d8(reinterpret_cast<void*>(static_cast<uintptr_t>(buf.va)), 0, buf.size, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     (void)err;
     if (buf.cpu_ptr) std::memset(buf.cpu_ptr, 0, buf.size);
@@ -4306,6 +4369,8 @@ class MuseGlimmerEngine {
     return gpu_h2d_va(dst.va + off, src, bytes, err);
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return cuda_->copy_h2d(reinterpret_cast<void*>(static_cast<uintptr_t>(dst.va + off)), src, bytes, err);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return ze_->copy_h2d(reinterpret_cast<void*>(static_cast<uintptr_t>(dst.va + off)), src, bytes, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     (void)err;
     std::memcpy(dst.cpu_bytes() + off, src, bytes);
@@ -4325,6 +4390,8 @@ class MuseGlimmerEngine {
     return gpu_d2h_va(dst, src.va + off, bytes, err);
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return cuda_->copy_d2h(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src.va + off)), bytes, err);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return ze_->copy_d2h(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src.va + off)), bytes, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     (void)err;
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -4345,6 +4412,9 @@ class MuseGlimmerEngine {
     catalyst::PrebakedAqlSequence* record_aql_seq = nullptr;
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     catalyst_cuda::PrebakedCudaSequence* record_cuda_seq = nullptr;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    catalyst_ze::PrebakedZeSequence* record_ze_seq = nullptr;
+    bool ze_started = false;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     catalyst_metal::MetalBurstBuilder mb;
     catalyst_metal::PrebakedMetalSequence* record_metal_seq = nullptr;
@@ -4402,6 +4472,15 @@ class MuseGlimmerEngine {
         return eng->cuda_->replay_sequence(*record_cuda_seq, wait_completion, err);
       }
       return wait_completion ? eng->cuda_->synchronize(err) : true;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      if (record_ze_seq != nullptr) {
+        if (!record_ze_seq->cl.valid()) return true;
+        if (!eng->ze_->close_command_list(record_ze_seq->cl, err)) return false;
+        return eng->ze_->replay_sequence(*record_ze_seq, wait_completion, err);
+      }
+      if (!ze_started) return true;
+      ze_started = false;
+      return eng->ze_->execute_sync(eng->ze_burst_cl_, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       if (record_metal_seq != nullptr) {
         return eng->metal_->replay_sequence(*record_metal_seq, wait_completion, err);
@@ -4485,6 +4564,20 @@ class MuseGlimmerEngine {
         return true;
       }
       return eng->cuda_->launch_raw(*ki, gx, gy, gz, bx, by, bz, kp.ptrs.data(), err);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      if (record_ze_seq != nullptr) {
+        if (!record_ze_seq->cl.valid()) {
+          if (!eng->ze_->create_command_list(record_ze_seq->cl, err)) return false;
+        }
+        return eng->ze_->append_kernel(
+            record_ze_seq->cl, ki, gx, gy, gz, bx, by, bz, pack_fn, err);
+      }
+      if (!ze_started) {
+        if (!eng->ze_->reset_command_list(eng->ze_burst_cl_, err)) return false;
+        ze_started = true;
+      }
+      return eng->ze_->append_kernel(
+          eng->ze_burst_cl_, ki, gx, gy, gz, bx, by, bz, pack_fn, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       MetalMuseArgPacker kp{};
       if (!pack_fn(kp)) return false;
@@ -4787,6 +4880,8 @@ class MuseGlimmerEngine {
       const auto& list = hsaco_.parsed.kernels;
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
       const auto& list = cubin_.kernels;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      const auto& list = ze_mod_.kernels;
 #endif
       for (const auto& ki : list) {
         if (ki.name == needle ||
@@ -4810,10 +4905,12 @@ class MuseGlimmerEngine {
         find_sub("k_muse_embed_norm", k_.embed_norm) &&
         find_sub("k_muse_centered_rmsnorm", k_.centered_rmsnorm) &&
         find_sub("k_muse_post_res_pre_norm", k_.post_res_pre_norm) &&
+#if !defined(ANNUL_HAS_CATALYST_ZE) || !ANNUL_HAS_CATALYST_ZE
         find_sub("k_muse_mxfp4_gemv_m1", k_.mxfp4_gemv_m1) &&
         find_sub("k_muse_mxfp4_wmma16", k_.mxfp4_wmma16) &&
         find_sub("k_muse_mxfp4_wmma16_hw", k_.mxfp4_wmma16_hw) &&
         find_sub("k_muse_mxfp4_wmma64", k_.mxfp4_wmma64) &&
+#endif
         find_sub("k_muse_q8_0_wmma16", k_.q8_wmma16) &&
         find_sub("k_muse_qk_norm_rope_kv_write", k_.qk_norm_rope_kv) &&
         find_sub("k_muse_qk_norm_rope_kv_write_tq4", k_.qk_norm_rope_kv_tq4) &&
@@ -4968,6 +5065,45 @@ class MuseGlimmerEngine {
     err.clear();
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    (void)try_find_sub("k_muse_centered_rmsnorm_q8", k_.centered_rmsnorm_q8);
+    (void)try_find_sub("k_muse_quant_x_q8_1", k_.quant_x_q8_1);
+    (void)try_find_sub("k_muse_swiglu_q8", k_.swiglu_q8);
+    (void)try_find_sub("k_muse_copy_cols_f32", k_.copy_cols_f32);
+    (void)try_find_sub("k_muse_lora_down", k_.lora_down);
+    (void)try_find_sub("k_muse_lora_down_f32", k_.lora_down_f32);
+    (void)try_find_sub("k_muse_lora_up_add_f32", k_.lora_up_add_f32);
+    fitq2_kernels_ready_ =
+        try_find_sub("k_muse_fitq2_prep_x", k_.fitq2_prep_x) &&
+        try_find_sub("k_muse_fitq2_gemv_m1", k_.fitq2_gemv_m1) &&
+        try_find_sub("k_muse_fitq2_dpas16_ks", k_.fitq2_wmma16) &&
+        try_find_sub("k_muse_fitq2_dpas32_ks", k_.fitq2_wmma64_regb);
+    (void)try_find_sub("k_muse_fitq2_swiglu_prep_x", k_.fitq2_swiglu_prep_x);
+    (void)try_find_sub("k_muse_fitq2_t3_gemv_m1", k_.fitq2_t3_gemv_m1);
+    (void)try_find_sub("k_muse_fitq2_t3p5_gemv_m1", k_.fitq2_t3p5_gemv_m1);
+    (void)try_find_sub("k_muse_fitq2_gemv_m1_pair", k_.fitq2_gemv_m1_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_dpas16_ks", k_.fitq2_t3_wmma16);
+    (void)try_find_sub("k_muse_fitq2_t3p5_dpas16_ks", k_.fitq2_t3p5_wmma16);
+    (void)try_find_sub("k_muse_fitq2_dpas32_ks", k_.fitq2_wmma32_regb);
+    (void)try_find_sub("k_muse_fitq2_t3_dpas32_ks", k_.fitq2_t3_wmma32_regb);
+    (void)try_find_sub("k_muse_fitq2_t3p5_dpas32_ks", k_.fitq2_t3p5_wmma32_regb);
+    (void)try_find_sub("k_muse_fitq2_t3_dpas32_ks", k_.fitq2_t3_wmma64_regb);
+    (void)try_find_sub("k_muse_fitq2_t3p5_dpas32_ks", k_.fitq2_t3p5_wmma64_regb);
+    (void)try_find_sub("k_muse_fitq2_dpas16_pair", k_.fitq2_wmma16_pair);
+    // For M > 16 on Catalyst-ZE, prefer two specialized single-matrix 0-spill dpas32_ks launches
+    // (1 weight read per 32 rows) over the 2x16 pair fallback.
+    k_.fitq2_wmma32_regb_pair = nullptr;
+    k_.fitq2_wmma64_regb_pair = nullptr;
+    (void)try_find_sub("k_muse_fitq2_reduce_splitk", k_.fitq2_reduce_splitk);
+    loop_kernels_ready_ =
+        try_find_sub("k_muse_loop_copy_rms", k_.loop_copy_rms) &&
+        try_find_sub("k_muse_loop_messages", k_.loop_messages) &&
+        try_find_sub("k_muse_loop_ctrl_prep", k_.loop_ctrl_prep) &&
+        try_find_sub("k_muse_loop_ctrl_down", k_.loop_ctrl_down) &&
+        try_find_sub("k_muse_loop_ctrl_apply", k_.loop_ctrl_apply) &&
+        (k_.copy_cols_f32 != nullptr);
+    err.clear();
+    return fitq2_kernels_ready_;
 #else
     (void)find_sub("k_muse_lora_down_f32", k_.lora_down_f32);
     (void)find_sub("k_muse_lora_up_add_f32", k_.lora_up_add_f32);
@@ -5258,6 +5394,8 @@ class MuseGlimmerEngine {
     uint64_t lru_tick = 0;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     catalyst_cuda::PrebakedCudaSequence cuda_seq{};
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    catalyst_ze::PrebakedZeSequence ze_seq{};
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     catalyst::PrebakedAqlSequence aql_seq{};
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -5777,7 +5915,8 @@ class MuseGlimmerEngine {
 
     const int8_t* w_qs = reinterpret_cast<const int8_t*>(lm_head_host_base);
     const uint16_t* w_d = reinterpret_cast<const uint16_t*>(lm_head_host_base + sc_off);
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     const bool stage_sl = true;
 #else
     const bool stage_sl = (sl_weights_buf_.cpu_ptr == nullptr);
@@ -5932,7 +6071,8 @@ class MuseGlimmerEngine {
       const uint64_t alloc_sz = slab_sizes[sidx];
       GpuBuf slab{};
       if (!gpu_alloc_device(static_cast<size_t>(alloc_sz), 2ull << 20, slab, err)) return false;
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
       const bool stage_amuse = true;
 #else
       const bool stage_amuse = (slab.cpu_ptr == nullptr);
@@ -6395,7 +6535,8 @@ class MuseGlimmerEngine {
       const size_t alloc_sz = std::max<size_t>(4096u, align_up(slab_sz, 4096u));
       GpuBuf slab{};
       if (!gpu_alloc_device(alloc_sz, 2ull << 20, slab, err)) return false;
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
       std::vector<uint8_t> host_buf(alloc_sz, 0u);
       uint8_t* slab_ptr = host_buf.data();
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -6480,7 +6621,8 @@ class MuseGlimmerEngine {
         }
         off += jb.bytes;
       }
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
       if (!gpu_h2d(slab, 0, host_buf.data(), alloc_sz, err)) {
         gpu_free(slab);
         return false;
@@ -6773,7 +6915,8 @@ class MuseGlimmerEngine {
       if (!gpu_alloc_device(alloc_sz, 2ull << 20, loop_weight_slab_, err)) return false;
       std::vector<uint8_t> host_buf;
       uint8_t* dst_base = nullptr;
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
       host_buf.assign(alloc_sz, 0u);
       dst_base = host_buf.data();
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -6798,7 +6941,8 @@ class MuseGlimmerEngine {
         }
         *jb.dst_va = loop_weight_slab_.va + jb.off;
       }
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
       if (!gpu_h2d(loop_weight_slab_, 0, host_buf.data(), alloc_sz, err)) return false;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       if (stage_host) {
@@ -6893,7 +7037,8 @@ class MuseGlimmerEngine {
     return true;
   }
 
-#if !defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA
+#if (!defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA) && \
+    (!defined(ANNUL_HAS_CATALYST_ZE) || !ANNUL_HAS_CATALYST_ZE)
   const uint8_t* weight_va_to_cpu_ptr(uint64_t va, size_t bytes = 1u) const noexcept {
     for (const auto& sl : weight_slabs_) {
       if (sl.cpu_ptr != nullptr && va >= sl.va && bytes <= sl.size &&
@@ -6914,7 +7059,8 @@ class MuseGlimmerEngine {
   static constexpr int32_t kMlpSparsePartials = 246;
 #endif
   const uint8_t* slab_va_to_cpu_ptr(uint64_t va) const noexcept {
-#if !defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA
+#if (!defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA) && \
+    (!defined(ANNUL_HAS_CATALYST_ZE) || !ANNUL_HAS_CATALYST_ZE)
     return weight_va_to_cpu_ptr(va);
 #else
     (void)va;
@@ -7185,6 +7331,12 @@ class MuseGlimmerEngine {
 
     size_t k = 0;
     bind_amuse_mat(metas[k++], slab_vas, df_fc_);
+    const bool has_mxfp4_kernels =
+        (k_.mxfp4_gemv_m1 != nullptr && k_.mxfp4_wmma16 != nullptr && k_.mxfp4_wmma64 != nullptr);
+    if (df_fc_.kind == DevMatKind::Mxfp4Soa && !has_mxfp4_kernels) {
+      err = "muse_dflash2.amuse uses MXFP4 weights, which this backend does not support; load from safetensors instead";
+      return false;
+    }
     df_hidden_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
     df_final_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
     df_layers_.resize(static_cast<size_t>(dcfg.n_layers));
@@ -7256,7 +7408,8 @@ class MuseGlimmerEngine {
         off += items[i].bytes;
       }
 
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
       const bool stage_up = true;
 #else
       const bool stage_up = (slab.cpu_ptr == nullptr);
@@ -7360,8 +7513,12 @@ class MuseGlimmerEngine {
   bool upload_dflash2_weights_aql(const MuseDFlash2Weights& dw, MuseSafetensorsArchive& archive, std::string& err) {
     std::vector<PackItem> items;
     items.reserve(static_cast<size_t>(df_cfg_.n_layers) * 14u + 6u);
+    const bool has_mxfp4_kernels =
+        (k_.mxfp4_gemv_m1 != nullptr && k_.mxfp4_wmma16 != nullptr && k_.mxfp4_wmma64 != nullptr);
     const DevMatKind block_kind =
-        (opts_.weight_mode != MuseWeightMode::Bf16) ? DevMatKind::Mxfp4Soa : DevMatKind::Bf16;
+        (opts_.weight_mode == MuseWeightMode::Bf16) ? DevMatKind::Bf16
+        : has_mxfp4_kernels                         ? DevMatKind::Mxfp4Soa
+                                                    : DevMatKind::Q8Soa;
 
     append_matrix_item(items, {dw.fc}, block_kind, df_fc_);
     append_vec_f32_item(items, dw.hidden_norm, &df_hidden_norm_);
@@ -7548,6 +7705,9 @@ class MuseGlimmerEngine {
     catalyst::KvBands kv_bands{};
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     catalyst_cuda::CudaElasticKvBand kv_vmm{};
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    size_t reserved_bytes = 0;
+    size_t resident_bytes = 0;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     GpuBuf k_ptrs_buf{};
     GpuBuf v_ptrs_buf{};
@@ -7995,7 +8155,8 @@ class MuseGlimmerEngine {
     return p.kv_bands.reserved_bytes();
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return p.kv_vmm.reserved_bytes();
-#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#elif (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+      (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     return p.reserved_bytes;
 #endif
   }
@@ -8005,7 +8166,8 @@ class MuseGlimmerEngine {
     return p.kv_bands.resident_bytes();
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return p.kv_vmm.resident_bytes();
-#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#elif (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+      (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     return p.resident_bytes;
 #endif
   }
@@ -8076,6 +8238,8 @@ class MuseGlimmerEngine {
   [[nodiscard]] size_t query_avail_kv_memory_bytes() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return cuda_ ? cuda_->query_free_vram_bytes() : 0u;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return ze_ ? ze_->query_free_vram_bytes() : 0u;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (kfd_ != nullptr && kfd_->is_discrete_vram()) {
       return static_cast<size_t>(kfd_->read_vram_free_bytes());
@@ -8086,7 +8250,8 @@ class MuseGlimmerEngine {
 #endif
   }
   void update_kv_pool_limit_bytes(bool include_resident_kv) noexcept {
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     const bool is_discrete_gpu = true;
     const int32_t min_free_mib = opts_.min_free_ram_mib;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -8163,6 +8328,19 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     (void)g;
     return p.kv_vmm.ensure_page(page_idx, err);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    if (page_idx != 0u) {
+      err = "Muse Catalyst-ZE elastic KV page outside single-slab reservation";
+      return false;
+    }
+    const size_t tot = static_cast<size_t>(g.n_layers) * g.layer_bytes;
+    if (!gpu_alloc_device(tot, 2ull << 20, p.k_buf, err)) return false;
+    if (!gpu_alloc_device(tot, 2ull << 20, p.v_buf, err)) {
+      gpu_free(p.k_buf);
+      return false;
+    }
+    p.resident_bytes = p.k_buf.size + p.v_buf.size;
+    return true;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (page_idx >= g.pages) {
       err = "Muse Metal elastic KV page outside reservation";
@@ -8196,6 +8374,13 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     (void)g;
     p.kv_vmm.release(page_idx);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    (void)g;
+    if (page_idx == 0u) {
+      gpu_free(p.k_buf);
+      gpu_free(p.v_buf);
+      p.resident_bytes = 0u;
+    }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (page_idx < p.k_pages.size()) {
       auto* ktbl = reinterpret_cast<uint64_t*>(p.k_ptrs_buf.cpu_ptr);
@@ -8231,6 +8416,11 @@ class MuseGlimmerEngine {
     p.kv_bands.shutdown();
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     p.kv_vmm.shutdown();
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    gpu_free(p.k_buf);
+    gpu_free(p.v_buf);
+    p.reserved_bytes = 0u;
+    p.resident_bytes = 0u;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     for (auto& pg : p.k_pages) gpu_free(pg);
     for (auto& pg : p.v_pages) gpu_free(pg);
@@ -8259,6 +8449,12 @@ class MuseGlimmerEngine {
       g.page_tokens = page_bytes / row_bytes;
       g.layer_bytes = align_up(raw_layer, page_bytes);
       g.pages = g.layer_bytes / page_bytes;
+      g.band_pages = 1u;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      g.page_tokens = static_cast<size_t>(std::max<int32_t>(1, opts_.max_ctx));
+      g.layer_bytes = align_up(g.page_tokens * row_bytes, 4096u);
+      g.page_bytes = g.layer_bytes;
+      g.pages = 1u;
       g.band_pages = 1u;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       g.page_tokens = (opts_.max_ctx >= 4096) ? 4096u : 16u;
@@ -8299,6 +8495,9 @@ class MuseGlimmerEngine {
       p.k_buf.va = p.kv_vmm.k_va();
       p.v_buf.va = p.kv_vmm.v_va();
       g.layer_bytes = p.kv_vmm.layer_stride();
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      p.reserved_bytes = 2u * static_cast<size_t>(g.n_layers) * g.layer_bytes;
+      p.resident_bytes = 0u;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       const size_t tbl_bytes = static_cast<size_t>(g.n_layers) * g.pages * sizeof(uint64_t);
       if (!gpu_alloc(tbl_bytes, 256u, p.k_ptrs_buf, err) ||
@@ -8724,6 +8923,8 @@ class MuseGlimmerEngine {
       }
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
       page_delta = 2u * static_cast<size_t>(g.n_layers) * g.page_bytes;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      page_delta = 2u * static_cast<size_t>(g.n_layers) * g.layer_bytes;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       page_delta = 2u * static_cast<size_t>(g.n_layers) * g.page_layer_bytes;
 #endif
@@ -9461,8 +9662,16 @@ class MuseGlimmerEngine {
       if (cid == 2 && k_.fitq2_t3_gemv_m1 != nullptr) { gk = k_.fitq2_t3_gemv_m1; specialized = true; }
       else if (cid == 3 && k_.fitq2_t3p5_gemv_m1 != nullptr) { gk = k_.fitq2_t3p5_gemv_m1; specialized = true; }
       const uint32_t raw_gx = static_cast<uint32_t>((logical_N + 31) / 32);
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      const uint32_t gx = raw_gx;
+      const uint16_t gemv_bx = 128u;
+      const bool push_cid = true;
+#else
       const uint32_t gx = exl3_balanced_persistent_gx(raw_gx, 160u);
-      return burst.emit(gk, gx, 1, 1, 256, 1, 1,
+      const uint16_t gemv_bx = 256u;
+      const bool push_cid = !specialized;
+#endif
+      return burst.emit(gk, gx, 1, 1, gemv_bx, 1, 1,
                         [&](GpuArgPacker& kp) {
                           bool ok = kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                     kp.push_ptr(x_q8_va, err) && kp.push_ptr(x_ds_va, err) &&
@@ -9470,7 +9679,7 @@ class MuseGlimmerEngine {
                                     kp.push<int32_t>(logical_N, err) &&
                                     kp.push<int32_t>(K_pad, err) &&
                                     kp.push<int32_t>(dst_col_off, err);
-                          if (!specialized) ok = ok && kp.push<int32_t>(cid, err);
+                          if (push_cid) ok = ok && kp.push<int32_t>(cid, err);
                           return ok && kp.push<int32_t>(add_res, err);
                         }, err);
     }
@@ -9489,11 +9698,19 @@ class MuseGlimmerEngine {
       if (cid == 2 && k_.fitq2_t3_wmma64_regb != nullptr) wk = k_.fitq2_t3_wmma64_regb;
       else if (cid == 3 && k_.fitq2_t3p5_wmma64_regb != nullptr) wk = k_.fitq2_t3p5_wmma64_regb;
     }
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    const int32_t m_tile = use_m16 ? 16 : 32;
+    const uint16_t wmma_bx = use_m16 ? 128u : 64u;
+    const uint32_t raw_gx = static_cast<uint32_t>((logical_N + 15) / 16);
+#else
     const int32_t m_tile = use_m16 ? 16 : (use_m32 ? 32 : 64);
+    const uint16_t wmma_bx = 128u;
     const uint32_t raw_gx = static_cast<uint32_t>((logical_N + 63) / 64);
+#endif
     const uint32_t gy = static_cast<uint32_t>((M + m_tile - 1) / m_tile);
     auto choose_fitq2_ksplits = [&]() -> int32_t {
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
       return 1;
 #else
       if (k_.fitq2_reduce_splitk == nullptr || gy != 1u || raw_gx > 128u ||
@@ -9512,13 +9729,14 @@ class MuseGlimmerEngine {
 #endif
     };
     const int32_t k_splits = choose_fitq2_ksplits();
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     const uint32_t gx = raw_gx;
 #else
     const uint32_t gx = (k_splits > 1) ? raw_gx : exl3_balanced_persistent_gx(raw_gx, 160u);
 #endif
     const uint64_t dst_va = (k_splits > 1) ? split_tmp_va : y_va;
-    if (!burst.emit(wk, gx, gy, static_cast<uint32_t>(k_splits), 128, 1, 1,
+    if (!burst.emit(wk, gx, gy, static_cast<uint32_t>(k_splits), wmma_bx, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                              kp.push_ptr(x_q8_va, err) && kp.push_ptr(x_ds_va, err) &&
@@ -9568,7 +9786,12 @@ class MuseGlimmerEngine {
     const uint64_t x_ds = exl3_scratch_buf_.va + exl3i8_x_d_off_;
     const uint64_t split_tmp = exl3_scratch_buf_.va + exl3_y_rot_f32_off_;
     const uint32_t prep_gx = static_cast<uint32_t>(((K_pad >> 7) + 7) / 8);
-    if (!burst.emit(k_.fitq2_prep_x, prep_gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    constexpr uint16_t kFitq2PrepBx = 128u;
+#else
+    constexpr uint16_t kFitq2PrepBx = 256u;
+#endif
+    if (!burst.emit(k_.fitq2_prep_x, prep_gx, static_cast<uint32_t>(M), 1, kFitq2PrepBx, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(x_f32_va, err) &&
                              kp.push_ptr(mat.suh_va, err) &&
@@ -9646,7 +9869,16 @@ class MuseGlimmerEngine {
       const uint64_t x_ds = exl3_scratch_buf_.va + exl3i8_x_d_off_;
       const uint64_t split_tmp = exl3_scratch_buf_.va + exl3_y_rot_f32_off_;
       const uint32_t prep_gx = static_cast<uint32_t>(((K_pad >> 7) + 7) / 8);
-      if (!burst.emit(k_.fitq2_prep_x, prep_gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      constexpr uint16_t kFitq2PairPrepBx = 128u;
+      constexpr uint16_t kFitq2PairGemvBx = 128u;
+      constexpr uint16_t kFitq2PairWmmaBx = 64u;
+#else
+      constexpr uint16_t kFitq2PairPrepBx = 256u;
+      constexpr uint16_t kFitq2PairGemvBx = 256u;
+      constexpr uint16_t kFitq2PairWmmaBx = 128u;
+#endif
+      if (!burst.emit(k_.fitq2_prep_x, prep_gx, static_cast<uint32_t>(M), 1, kFitq2PairPrepBx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(x_f32_va, err) &&
                                kp.push_ptr(mat0.suh_va, err) &&
@@ -9660,7 +9892,7 @@ class MuseGlimmerEngine {
       }
       if (M == 1 && k_.fitq2_gemv_m1_pair != nullptr) {
         const uint32_t gx = static_cast<uint32_t>((N0 + 31) / 32 + (N1 + 31) / 32);
-        return burst.emit(k_.fitq2_gemv_m1_pair, gx, 1, 1, 256, 1, 1,
+        return burst.emit(k_.fitq2_gemv_m1_pair, gx, 1, 1, kFitq2PairGemvBx, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat0.sc_va, err) &&
                                    kp.push_ptr(mat1.va, err) && kp.push_ptr(mat1.sc_va, err) &&
@@ -9678,9 +9910,16 @@ class MuseGlimmerEngine {
                                                    ? k_.fitq2_wmma32_regb_pair
                                                    : k_.fitq2_wmma64_regb_pair);
         if (pk != nullptr) {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+          const int32_t mt = (M <= 16) ? 16 : 32;
+          const uint32_t gx = static_cast<uint32_t>((N0 + 15) / 16 + (N1 + 15) / 16);
+          const uint16_t pair_bx = (M <= 16) ? 128u : 64u;
+#else
           const int32_t mt = (M <= 16) ? 16 : ((M <= 32 && k_.fitq2_wmma32_regb_pair != nullptr) ? 32 : 64);
           const uint32_t gx = static_cast<uint32_t>((N0 + 63) / 64 + (N1 + 63) / 64);
-          return burst.emit(pk, gx, static_cast<uint32_t>((M + mt - 1) / mt), 1, 128, 1, 1,
+          const uint16_t pair_bx = kFitq2PairWmmaBx;
+#endif
+          return burst.emit(pk, gx, static_cast<uint32_t>((M + mt - 1) / mt), 1, pair_bx, 1, 1,
                             [&](GpuArgPacker& kp) {
                               return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat0.sc_va, err) &&
                                      kp.push_ptr(mat1.va, err) && kp.push_ptr(mat1.sc_va, err) &&
@@ -10359,11 +10598,21 @@ class MuseGlimmerEngine {
                         });
       }
 #else
-      if (M == 1 && x_qs_va != 0ull && x_qd_va != 0ull) {
+      if (M == 1 && x_qs_va != 0ull && x_qd_va != 0ull && k_.q8_gemv_m1_q8 != nullptr) {
         return emit_one(k_.q8_gemv_m1_q8, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                  kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
+                                 kp.push_ptr(y_va, err) && kp.push<int32_t>(N, err) &&
+                                 kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                        });
+      }
+      if (M == 1 && x_qs_va != 0ull && x_qd_va != 0ull && k_.q8_gemv_m1 != nullptr) {
+        return emit_one(k_.q8_gemv_m1, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                 kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
                                  kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                  kp.push_ptr(y_va, err) && kp.push<int32_t>(N, err) &&
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -10385,7 +10634,7 @@ class MuseGlimmerEngine {
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
                         });
 #else
-        if (x_qs_va != 0ull && x_qd_va != 0ull) {
+        if (x_qs_va != 0ull && x_qd_va != 0ull && k_.q8_wmma16_int8 != nullptr) {
           return emit_one(k_.q8_wmma16_int8, static_cast<uint32_t>((N + 63) / 64), 1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
@@ -10488,6 +10737,8 @@ class MuseGlimmerEngine {
   void destroy_graph_entry(CachedGraphEntry& e) noexcept {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     if (cuda_) cuda_->destroy_sequence(e.cuda_seq);
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    if (ze_) ze_->destroy_sequence(e.ze_seq);
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (kfd_) kfd_->free_buffer(e.aql_seq.owned_kernarg_slab);
     e.aql_seq.dispatches.clear();
@@ -11675,6 +11926,8 @@ class MuseGlimmerEngine {
           e.lru_tick = ++graph_lru_clock_;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           if (!cuda_->replay_sequence(e.cuda_seq, /*wait_completion=*/(fused_verify == nullptr), err)) return false;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+          if (!ze_->replay_sequence(e.ze_seq, /*wait_completion=*/(fused_verify == nullptr), err)) return false;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
           if (!kfd_->submit_prebaked(e.aql_seq, /*wait_completion=*/(fused_verify == nullptr), err)) return false;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -11705,6 +11958,8 @@ class MuseGlimmerEngine {
       if (pending_armed) {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
         burst.record_cuda_seq = &pending_entry.cuda_seq;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+        burst.record_ze_seq = &pending_entry.ze_seq;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
         burst.record_aql_seq = &pending_entry.aql_seq;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -11948,8 +12203,10 @@ class MuseGlimmerEngine {
         }
         had128_norm_ready = true;
       } else if (first_want_q8) {
+        const bool has_q8_int8_wmma =
+            (k_.q8_wmma16_int8 != nullptr && (k_.q8_wmma32_int8 != nullptr || k_.q8_wmma64_int8 != nullptr));
         const bool first_skip_f16 =
-            dev_layers_[static_cast<size_t>(first_l)].is_mixa_split && !first_has_lora;
+            dev_layers_[static_cast<size_t>(first_l)].is_mixa_split && !first_has_lora && has_q8_int8_wmma;
         if (!emit(k_.centered_rmsnorm_q8, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -12346,7 +12603,10 @@ class MuseGlimmerEngine {
           sub_had_preq = true;
         } else if (sub_mat.kind == DevMatKind::Q8Soa ||
                    (want_mxfp4_q8 && sub_mat.kind == DevMatKind::Mxfp4Soa)) {
-          const bool skip_sub_f16 = (sub_mat.kind == DevMatKind::Q8Soa && !has_lora_sub);
+          const bool has_q8_int8_wmma =
+              (k_.q8_wmma16_int8 != nullptr && (k_.q8_wmma32_int8 != nullptr || k_.q8_wmma64_int8 != nullptr));
+          const bool skip_sub_f16 =
+              (sub_mat.kind == DevMatKind::Q8Soa && !has_lora_sub && has_q8_int8_wmma);
           if (!emit(k_.centered_rmsnorm_q8, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(x_unnorm_va, err) && kp.push_ptr(ln_w_va, err) &&
@@ -13412,9 +13672,11 @@ class MuseGlimmerEngine {
         (void)mlp_gu_has_lora;
         const bool use_iu4_mlp_gu = can_iu4(l, dl.mlp_gu, rt_has_mlp_gu_pre);
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
+        const bool has_q8_int8_wmma_pf =
+            (k_.q8_wmma16_int8 != nullptr && (k_.q8_wmma32_int8 != nullptr || k_.q8_wmma64_int8 != nullptr));
         const bool skip_pf_f16 = use_iu4_mlp_gu ||
             (dl.mlp_gu.kind == DevMatKind::Had128S4H75 && !rt_has_mlp_gu_pre) ||
-            (dl.is_mixa_split && !mlp_gu_has_lora);
+            (dl.is_mixa_split && !mlp_gu_has_lora && has_q8_int8_wmma_pf);
 #else
         const bool skip_pf_f16 = use_iu4_mlp_gu ||
             (dl.mlp_gu.kind == DevMatKind::Had128S4H75 && !rt_has_mlp_gu_pre);
@@ -14142,7 +14404,12 @@ class MuseGlimmerEngine {
             const uint64_t x_ds_dn = exl3_scratch_buf_.va + exl3i8_x_d_off_;
             const uint64_t split_tmp_dn = exl3_scratch_buf_.va + exl3_y_rot_f32_off_;
             const uint32_t prep_gx = static_cast<uint32_t>(((H_pad >> 7) + 7) / 8);
-            if (!emit(k_.fitq2_swiglu_prep_x, prep_gx, static_cast<uint32_t>(M), 1, 256, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+            constexpr uint16_t kFitq2SwigluBx = 128u;
+#else
+            constexpr uint16_t kFitq2SwigluBx = 256u;
+#endif
+            if (!emit(k_.fitq2_swiglu_prep_x, prep_gx, static_cast<uint32_t>(M), 1, kFitq2SwigluBx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(sc_va(sc_.mlp_gu_off), err) &&
                                kp.push_ptr(dl.mlp_down.suh_va, err) &&
@@ -14313,7 +14580,9 @@ class MuseGlimmerEngine {
               (runtime_lora_loaded_ && static_cast<size_t>(next_l) < runtime_lora_dev_layers_.size() &&
                runtime_lora_dev_layers_[static_cast<size_t>(next_l)].has_any) ||
               (M_lora > 0);
-          skip_next_f16 = !next_has_lora;
+          const bool has_q8_int8_wmma_nxt =
+              (k_.q8_wmma16_int8 != nullptr && (k_.q8_wmma32_int8 != nullptr || k_.q8_wmma64_int8 != nullptr));
+          skip_next_f16 = !next_has_lora && has_q8_int8_wmma_nxt;
           write_next_q8 = true;
         } else if (want_mxfp4_q8 && !is_last_active && !next_skip_prenorm &&
                    dev_layers_[static_cast<size_t>(next_l)].qkvg.kind == DevMatKind::Mxfp4Soa) {
@@ -15060,8 +15329,13 @@ class MuseGlimmerEngine {
 
   bool df_use_q8_int8() const noexcept {
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-    return (k_.quant_x_q8_1 != nullptr && k_.swiglu_q8 != nullptr &&
-            (df_fc_.kind == DevMatKind::Mxfp4Soa || df_fc_.kind == DevMatKind::Q8Soa));
+    const bool has_q8_int8_mm =
+        (df_fc_.kind == DevMatKind::Mxfp4Soa)
+            ? (k_.mxfp4_wmma16_int8 != nullptr && k_.mxfp4_wmma64_int8 != nullptr)
+            : (df_fc_.kind == DevMatKind::Q8Soa)
+                  ? (k_.q8_wmma16_int8 != nullptr && k_.q8_wmma64_int8 != nullptr)
+                  : false;
+    return (k_.quant_x_q8_1 != nullptr && k_.swiglu_q8 != nullptr && has_q8_int8_mm);
 #else
     return false;
 #endif
@@ -16766,6 +17040,10 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
   std::unique_ptr<catalyst_cuda::CudaRuntime> cuda_;
   catalyst_cuda::CudaModule cubin_{};
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+  std::unique_ptr<catalyst_ze::ZeRuntime> ze_;
+  catalyst_ze::ZeModule ze_mod_{};
+  catalyst_ze::ZeCommandList ze_burst_cl_{};
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   std::unique_ptr<catalyst_metal::MetalDevice> metal_;
   catalyst_metal::MetalModule metal_mod_{};

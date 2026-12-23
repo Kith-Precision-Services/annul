@@ -112,6 +112,7 @@ struct CliOptions {
   std::string keep_bf16_o_proj;
   std::vector<kps::keel::MuseRuntimeLoraSpec> runtime_loras;
   int32_t device_ordinal{0};
+  std::string ze_pci_bdf;
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
   std::string mixa_gguf_path;
@@ -185,6 +186,8 @@ void print_usage(const char* argv0) {
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
+      << "  --zebin <path>         Alias for --hsaco (Catalyst-ZE .zebin module)\n"
+      << "  --ze-pci-bdf <bdf>     Select Catalyst-ZE Intel GPU by PCI BDF (e.g. 05:00.0 or 86:00.0)\n"
       << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
       << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
       << "  --exl3-fp16            Force legacy FP16 WMMA / fdot2 on EXL3T16 (default: cb12_i8 IU8 WMMA + dot4_i8)\n"
@@ -401,7 +404,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64)) { err = "invalid --verify-bucket (0|16|32|64)"; return false; }
       opts.verify_bucket = static_cast<int32_t>(n);
     }
-    else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib") opts.hsaco_path = std::string(need_val(arg));
+    else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib" || arg == "--zebin") opts.hsaco_path = std::string(need_val(arg));
+    else if (arg == "--ze-pci-bdf") opts.ze_pci_bdf = std::string(need_val(arg));
     else if (arg == "--host") opts.host = std::string(need_val(arg));
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));
@@ -8146,6 +8150,7 @@ int main(int argc, char** argv) {
   kps::keel::MuseGlimmerEngine engine;
   kps::keel::MuseInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
+  init_opts.ze_pci_bdf = opts.ze_pci_bdf;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
