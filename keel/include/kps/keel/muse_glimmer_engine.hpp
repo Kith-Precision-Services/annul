@@ -1464,8 +1464,9 @@ class MuseGlimmerEngine {
   };
 
   // The assistant's history can end behind the target's, since a plain batch does not feed it. For a request that
-  // may draft, the page is cut back to the assistant while both rings still reach that far. Otherwise the target's
-  // own page is kept, and the assistant rebuilds its window from the tokens that follow.
+  // may draft, the page then steps back as little as makes the assistant whole: to where it stopped, or a window
+  // before the prompt's end, so that this read rebuilds it. Where the rings no longer reach that far, or the request
+  // cannot draft, the target's own page is kept, and the assistant rebuilds from the tokens that follow.
   [[nodiscard]] PageReuse page_reuse(int32_t slot_id, std::span<const int32_t> tokens,
                                      bool may_draft = true) const noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return {};
@@ -1498,23 +1499,29 @@ class MuseGlimmerEngine {
         tgt_w;
 #endif
 #if ANNUL_MUSE_HAS_GPU
-    const size_t df_w = static_cast<size_t>(std::max(0, df_cfg_.sliding_window));
-    const size_t df_c = (df_swa_ring_cap_ > 0) ? static_cast<size_t>(df_swa_ring_cap_) : df_w;
     if (dflash2_loaded_) {
-      const size_t both = std::min(common, static_cast<size_t>(std::max(0, s.df_ctx_pos)));
-      if (both > 0 && (may_draft || both == common) &&
-          ring_intact(both, tgt_w, tgt_c, s.swa_from) && ring_intact(both, df_w, df_c, s.df_from)) {
-        return {static_cast<int32_t>(both), true};
+      const size_t df_w = static_cast<size_t>(std::max(0, df_cfg_.sliding_window));
+      const size_t df_c = (df_swa_ring_cap_ > 0) ? static_cast<size_t>(df_swa_ring_cap_) : df_w;
+      const size_t fed = static_cast<size_t>(std::max(0, s.df_ctx_pos));
+      const bool unbroken = fed >= common && ring_holds(common, df_w, df_c, s.df_from);
+      const bool whole_after =
+          unbroken && window_whole(s.df_from, static_cast<int32_t>(tokens.size()), df_cfg_.sliding_window);
+      if (may_draft && !whole_after) {
+        const size_t fed_to = std::min(common, fed);
+        const size_t window_back = std::min(common, tokens.size() - std::min(tokens.size(), df_w));
+        if (fed_to >= window_back && ring_intact(fed_to, tgt_w, tgt_c, s.swa_from) &&
+            ring_intact(fed_to, df_w, df_c, s.df_from)) {
+          return {static_cast<int32_t>(fed_to), true};
+        }
+        if (df_w > 0 && (window_back == 0 || ring_intact(window_back, tgt_w, tgt_c, s.swa_from))) {
+          return {static_cast<int32_t>(window_back), false};
+        }
       }
+      if (!ring_intact(common, tgt_w, tgt_c, s.swa_from)) return {};
+      return {static_cast<int32_t>(common), unbroken};
     }
 #endif
     if (!ring_intact(common, tgt_w, tgt_c, s.swa_from)) return {};
-#if ANNUL_MUSE_HAS_GPU
-    if (dflash2_loaded_ && static_cast<size_t>(std::max(0, s.df_ctx_pos)) >= common) {
-      // An assistant part-way through a new window keeps those rows, so short turns can finish it between them.
-      return {static_cast<int32_t>(common), ring_holds(common, df_w, df_c, s.df_from)};
-    }
-#endif
     return {static_cast<int32_t>(common), false};
   }
 

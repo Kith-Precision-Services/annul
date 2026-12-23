@@ -4231,8 +4231,10 @@ class MuseScheduler {
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
+      // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
       choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
-                    engine_.reusable_prefix_len(s, toks), snaps[static_cast<size_t>(s)].last_used_seq});
+                    engine_.reusable_prefix_len(s, toks, /*may_draft=*/false),
+                    snaps[static_cast<size_t>(s)].last_used_seq});
     }
     return choice.slot();
   }
@@ -4243,13 +4245,13 @@ class MuseScheduler {
     if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end);
     int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end);
     const MuseDayPage* page = &job.days.front();
-    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks);
+    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks, /*may_draft=*/false);
     for (size_t d = 1; d < job.days.size() && sid >= 0; ++d) {
       const auto& earlier = job.days[d];
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
         const auto& slot = slots_[static_cast<size_t>(s)];
         if (slot.day != earlier.day || slot.job != nullptr || engine_.slot_in_use(s)) continue;
-        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks);
+        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks, /*may_draft=*/false);
         if (r < earlier.opening_end || r <= held) continue;  // another conversation that opened with the same words
         held = r;
         sid = s;
