@@ -180,6 +180,22 @@ __kernel void k_hearth_q8_0_gemv_multi(
     }                                                                                         \
   } while (0)
 
+// Coalesced BF16 W loader: 64 rows x 32 bf16 = 4096 B into bank-conflict-free sW[64][17] (4.25 KiB).
+inline void ze_load_w_bf16_coalesced(
+    __global const ushort* W, int wg_n, int N, int K, int k0,
+    int tid, int n_thr, __local uint sW[64][17]) {
+  for (int idx = tid; idx < 256; idx += n_thr) {
+    int r = idx >> 2;
+    int u4 = idx & 3;
+    int gn = wg_n + r;
+    uint4 v = (gn < N)
+        ? *((__global const uint4*)(W + (size_t)gn * (size_t)K + (size_t)(k0 + (u4 << 3))))
+        : (uint4)(0u);
+    int c = u4 << 2;
+    sW[r][c + 0] = v.x; sW[r][c + 1] = v.y; sW[r][c + 2] = v.z; sW[r][c + 3] = v.w;
+  }
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_q8_0_dpas16_int8(
     __global const uchar* W_qs,
@@ -578,13 +594,10 @@ __kernel void k_hearth_bf16_gemv_m1(
   }
 }
 
-// DFlash-2 assistant hot path (M<=16, 2.96 GiB BF16 -> Xe2 XMX DPAS.8x8 BF16!)
-// Grid: (ceil(N/64), ceil(M/8), 1), Local: 128 (8 subgroups = 4 N-tiles x 2 K-splits?
-// Actually 16 rows/pass with 64 cols/WG: wait caller uses gx=(N+7)/8, gy=(M+7)/8, local=128!).
-// So keep exact caller grid contract: gx = ceil(N/8), gy = ceil(M/8), local = 128 (16 cols/WG?
-// Wait: N/8 WGs -> 16 cols/WG? If we update caller to gx=(N+63)/64, gy=(M+7)/8, bx=128,
-// we get 8x fewer WGs, full 64B cacheline K=32 bursts, and 100% XMX DPAS.8x8!).
-// Keep exact signature; caller in muse_glimmer_engine.hpp updated under ANNUL_HAS_CATALYST_ZE.
+// DFlash-2 assistant hot path (M<=16 -> Xe2 XMX DPAS.8x8 BF16, SINGLE pass gy=1!).
+// Grid: (ceil(N/64), 1, 1), Local: 128 (8 subgroups = 4 N-tiles x 2 M-halves).
+// Coalesced uint4 W[64][32] bursts into bank-conflict-free sW[64][17] (4.25 KiB SLM),
+// eliminating both the 4x-8x strided DRAM overfetch and the 2x gy=2 weight re-read!
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_hearth_bf16_gemv_multi(
     __global const ushort* W,
@@ -593,49 +606,57 @@ __kernel void k_hearth_bf16_gemv_multi(
     __global float* Y,
     int M, int N, int K, int add_residual) {
   int wg_n = (int)get_group_id(0) * 64;
-  int m_base = (int)get_group_id(1) * 8;
-  if (wg_n >= N || m_base >= M) return;
-  int m_rem = min(8, M - m_base);
+  int m_tile = (int)get_group_id(1) * 16;
+  if (wg_n >= N || m_tile >= M) return;
+  int m_tile_rem = min(16, M - m_tile);
   int tid = (int)get_local_id(0);
   int sg = tid >> 4;
   int lane = tid & 15;
   int n_grp = sg & 3;   // 4 N-tiles = 64 cols
-  int k_grp = sg >> 2;  // 2 K-splits (K=32 -> 1 exact 64B cacheline per tile!)
-  int gn = wg_n + n_grp * 16 + lane;
+  int m_grp = sg >> 2;  // 2 M-halves = rows 0..7 and 8..15 (zero K-split reduction!)
+  int rn = n_grp * 16 + lane;
+  int gn = wg_n + rn;
   int active = (gn < N);
-  __global const ushort* wr = active ? (W + (size_t)gn * (size_t)K) : 0;
+  int m_off = m_grp * 8;
+  int m_base = m_tile + m_off;
+  int m_rem = max(0, min(8, M - m_base));
 
-  __local ushort sX[8][32];
+  __local ushort sX[16][32];
+  __local uint sW[64][17];
   float8 acc = (float8)(0.0f);
   int n_k32 = K >> 5;
 
   __attribute__((opencl_unroll_hint(1)))
   for (int kb = 0; kb < n_k32; ++kb) {
     int k0 = kb << 5;
-    for (int idx = tid; idx < m_rem * 32; idx += 128) {
+    for (int idx = tid; idx < m_tile_rem * 32; idx += 128) {
       int m = idx >> 5, k = idx & 31;
-      sX[m][k] = ze_f32_to_bf16_rn(X[(size_t)(m_base + m) * (size_t)K + (size_t)(k0 + k)]);
+      sX[m][k] = ze_f32_to_bf16_rn(X[(size_t)(m_tile + m) * (size_t)K + (size_t)(k0 + k)]);
     }
+    ze_load_w_bf16_coalesced(W, wg_n, N, K, k0, tid, 128, sW);
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (active) {
-      int kc_off = k_grp * 16;
-      __global const uint4* w4 = (__global const uint4*)(wr + k0 + kc_off);
-      uint4 lo = w4[0];
-      uint4 hi = w4[1];
-      int8 bv = as_int8((uint8)(lo, hi));
-      int kc = kc_off + lane;
-      short8 av = as_short8((ushort8)(
-          sX[0][kc], (m_rem > 1) ? sX[1][kc] : (ushort)0,
-          (m_rem > 2) ? sX[2][kc] : (ushort)0, (m_rem > 3) ? sX[3][kc] : (ushort)0,
-          (m_rem > 4) ? sX[4][kc] : (ushort)0, (m_rem > 5) ? sX[5][kc] : (ushort)0,
-          (m_rem > 6) ? sX[6][kc] : (ushort)0, (m_rem > 7) ? sX[7][kc] : (ushort)0));
-      acc = intel_sub_group_bf16_bf16_matrix_mad_k16(av, bv, acc);
+    if (active && m_rem > 0) {
+      #pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        int b0 = h << 3;
+        int8 bv = as_int8((uint8)(
+            sW[rn][b0 + 0], sW[rn][b0 + 1], sW[rn][b0 + 2], sW[rn][b0 + 3],
+            sW[rn][b0 + 4], sW[rn][b0 + 5], sW[rn][b0 + 6], sW[rn][b0 + 7]));
+        int kc = (h << 4) + lane;
+        short8 av = as_short8((ushort8)(
+            sX[m_off + 0][kc], (m_rem > 1) ? sX[m_off + 1][kc] : (ushort)0,
+            (m_rem > 2) ? sX[m_off + 2][kc] : (ushort)0, (m_rem > 3) ? sX[m_off + 3][kc] : (ushort)0,
+            (m_rem > 4) ? sX[m_off + 4][kc] : (ushort)0, (m_rem > 5) ? sX[m_off + 5][kc] : (ushort)0,
+            (m_rem > 6) ? sX[m_off + 6][kc] : (ushort)0, (m_rem > 7) ? sX[m_off + 7][kc] : (ushort)0));
+        acc = intel_sub_group_bf16_bf16_matrix_mad_k16(av, bv, acc);
+      }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   // Tail K % 32 (if any)
   int k_tail = n_k32 << 5;
-  if (k_tail < K && k_grp == 0 && active) {
+  if (k_tail < K && active && m_rem > 0) {
+    __global const ushort* wr = W + (size_t)gn * (size_t)K;
     float a[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
     for (int k = k_tail; k < K; ++k) {
       float wv = ze_bf16_to_f32(wr[k]);
@@ -644,13 +665,9 @@ __kernel void k_hearth_bf16_gemv_multi(
     acc += (float8)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
   }
 
-  __local float8 s_red[4][2][16];
-  s_red[n_grp][k_grp][lane] = acc;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (k_grp == 0 && active) {
-    float8 tot = s_red[n_grp][0][lane] + s_red[n_grp][1][lane];
+  if (active && m_rem > 0) {
     float b_val = bias ? bias[gn] : 0.0f;
-    float a[8] = {tot.s0, tot.s1, tot.s2, tot.s3, tot.s4, tot.s5, tot.s6, tot.s7};
+    float a[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
     for (int i = 0; i < 8 && i < m_rem; ++i) {
       size_t oi = (size_t)(m_base + i) * (size_t)N + (size_t)gn;
       float v = a[i] + b_val;
@@ -659,7 +676,7 @@ __kernel void k_hearth_bf16_gemv_multi(
   }
 }
 
-// BF16 WMMA64 (M > 16) — True Xe2 XMX DPAS.8x8 BF16!
+// BF16 WMMA64 (M > 16) — True Xe2 XMX DPAS.8x8 BF16 with coalesced sW[64][17]!
 // Grid: (ceil(N/64), ceil(M/64), 1), Local: 256 (4 N-tiles x 4 M-quarters, 16 rows/sg -> 0 spills).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_hearth_bf16_wmma64(
@@ -676,7 +693,8 @@ __kernel void k_hearth_bf16_wmma64(
   int lane = tid & 15;
   int n_grp = sg & 3;
   int m_grp = sg >> 2;
-  int gn = wg_n + n_grp * 16 + lane;
+  int rn = n_grp * 16 + lane;
+  int gn = wg_n + rn;
   int active = (gn < N);
   int m_base = m_tile + m_grp * 16;
   int m_rem = max(0, min(16, M - m_base));
@@ -685,6 +703,7 @@ __kernel void k_hearth_bf16_wmma64(
   float b_val = (active && bias) ? bias[gn] : 0.0f;
 
   __local ushort sX[64][32];
+  __local uint sW[64][17];
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
@@ -694,6 +713,7 @@ __kernel void k_hearth_bf16_wmma64(
       int m = idx >> 5, k = idx & 31;
       sX[m][k] = (k < k_cnt) ? X_bf16[(size_t)(m_tile + m) * (size_t)K + (size_t)(k0 + k)] : (ushort)0;
     }
+    if (k_cnt == 32) ze_load_w_bf16_coalesced(W, wg_n, N, K, k0, tid, 256, sW);
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
       int mb = m_grp * 16;
@@ -701,9 +721,11 @@ __kernel void k_hearth_bf16_wmma64(
         int ko = h * 16;
         if (ko >= k_cnt) break;
         int8 bv;
-        if (ko + 16 <= k_cnt) {
-          __global const uint4* w4 = (__global const uint4*)(wr + k0 + ko);
-          bv = as_int8((uint8)(w4[0], w4[1]));
+        if (k_cnt == 32) {
+          int b0 = h << 3;
+          bv = as_int8((uint8)(
+              sW[rn][b0 + 0], sW[rn][b0 + 1], sW[rn][b0 + 2], sW[rn][b0 + 3],
+              sW[rn][b0 + 4], sW[rn][b0 + 5], sW[rn][b0 + 6], sW[rn][b0 + 7]));
         } else {
           uint ba[8];
           for (int j = 0; j < 8; ++j) {

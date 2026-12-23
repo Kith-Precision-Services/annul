@@ -10930,8 +10930,11 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (fitq2_ze_cur_iu4_ && M >= 128 &&
         (k_.fitq2_dpas128_iu4 != nullptr || k_.fitq2_dpas32_iu4 != nullptr)) {
+      const int64_t wgs_128x128 =
+          static_cast<int64_t>((logical_N + 127) / 128) * static_cast<int64_t>((M + 127) / 128);
       const bool use_iu4_m128x128 =
-          (cid == 2 && logical_N >= 128 && k_.fitq2_t3_dpas128x128_iu4 != nullptr);
+          (cid == 2 && logical_N >= 128 && wgs_128x128 >= 64 &&
+           k_.fitq2_t3_dpas128x128_iu4 != nullptr);
       const bool use_iu4_m128 = (!use_iu4_m128x128 && k_.fitq2_dpas128_iu4 != nullptr);
       const bool use_iu4_m64 =
           (!use_iu4_m128x128 && !use_iu4_m128 && cid == 2 && k_.fitq2_t3_dpas64_iu4 != nullptr);
@@ -12138,11 +12141,12 @@ class MuseGlimmerEngine {
     if (M <= 16) {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
       const uint32_t bf16_gx = static_cast<uint32_t>((N + 63) / 64);
+      const uint32_t bf16_gy = 1u;
 #else
       const uint32_t bf16_gx = static_cast<uint32_t>((N + 7) / 8);
+      const uint32_t bf16_gy = static_cast<uint32_t>((M + 7) / 8);
 #endif
-      return emit_one(k_.bf16_gemv_multi, bf16_gx,
-                      static_cast<uint32_t>((M + 7) / 8), 1, 128, 1, 1,
+      return emit_one(k_.bf16_gemv_multi, bf16_gx, bf16_gy, 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(mat.va, err) && kp.push_ptr(0ull, err) &&
                                kp.push_ptr(x_f32_va, err) && kp.push_ptr(y_va, err) &&

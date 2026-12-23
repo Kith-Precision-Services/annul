@@ -1699,7 +1699,9 @@ __kernel void k_muse_dflash_qk_norm_rope_batch(
   }
 }
 
-// Grid: (n_kv, C * B_blk, 1), Block: 128 (8 simd16 subgroups = 4 Q heads x 2 halves of hd=128).
+// Grid: (n_kv, C * B_blk, 1), Block: 128 (8 simd16 subgroups = 4 Q heads x 2 token-halves).
+// Each subgroup owns all 128 dims (8 floats/lane) -> zero per-token barriers (16x fewer!)
+// and FP16 SLM (8 KiB vs 16 KiB, 2x occupancy), with one final exact online-softmax merge.
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_dflash_bidir_attn_tiled(
     __global const float* q,
@@ -1722,8 +1724,8 @@ __kernel void k_muse_dflash_bidir_attn_tiled(
   int tid = (int)get_local_id(0);
   int sg = tid >> 4;
   int lane = tid & 15;
-  int gh = sg >> 1;      // 0..3 Q heads sharing kvh
-  int d_half = sg & 1;   // 0..1 -> 64 dims each (4 floats/lane)
+  int gh = sg & 3;       // 0..3 Q heads sharing kvh
+  int r_par = sg >> 2;   // 0..1 even/odd KV tokens per tile (0 per-token barriers!)
   int qh = kvh * 4 + gh;
   int qdim = n_heads * 128;
   int kvdim = n_kv * 128;
@@ -1733,63 +1735,90 @@ __kernel void k_muse_dflash_bidir_attn_tiled(
   int q_pos = ctx_len + m;
   int ctx_start = (swa_window > 0 && q_pos + 1 > swa_window) ? max(0, q_pos + 1 - swa_window) : 0;
 
-  __local float sK[16][128];
-  __local float sV[16][128];
-  __local float sDot[4][2];
+  __local ushort __attribute__((aligned(16))) sK[16][128];
+  __local ushort __attribute__((aligned(16))) sV[16][128];
+  __local float sM[4][2];
+  __local float sL[4][2];
   float scale = rsqrt(128.0f) * 1.4426950408889634f;
-  int d0 = d_half * 64 + lane * 4;
+  int d0 = lane << 3;
   __global const float* q_ptr = q + (size_t)bm * (size_t)qdim + (size_t)qh * 128u + (size_t)d0;
   float q0 = q_ptr[0] * scale, q1 = q_ptr[1] * scale, q2 = q_ptr[2] * scale, q3 = q_ptr[3] * scale;
+  float q4 = q_ptr[4] * scale, q5 = q_ptr[5] * scale, q6 = q_ptr[6] * scale, q7 = q_ptr[7] * scale;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   float run_max = -1e30f, run_sum = 0.0f;
 
+  __attribute__((opencl_unroll_hint(1)))
   for (int phase = 0; phase < 2; ++phase) {
     int t_beg = (phase == 0) ? ctx_start : 0;
     int t_end = (phase == 0) ? ctx_len : B_blk;
+    __attribute__((opencl_unroll_hint(1)))
     for (int tb = t_beg; tb < t_end; tb += 16) {
       int cnt = min(16, t_end - tb);
-      for (int idx = tid; idx < cnt * 128; idx += 128) {
-        int r = idx >> 7;
-        int c = idx & 127;
+      /* 16 * 64 uint32 = 1024 uint32 -> coalesced uint32 loads (2x fewer instructions!). */
+      for (int idx = tid; idx < cnt * 64; idx += 128) {
+        int r = idx >> 6;
+        int u = idx & 63;
         size_t off;
         if (phase == 0) {
           int st = (swa_ring_cap > 0) ? ((tb + r) % swa_ring_cap) : (tb + r);
-          off = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)c;
-          sK[r][c] = ze_f16_to_f32(ctx_k[off]);
-          sV[r][c] = ze_f16_to_f32(ctx_v[off]);
+          off = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)(u << 1);
+          ((__local uint*)sK[r])[u] = *((__global const uint*)(ctx_k + off));
+          ((__local uint*)sV[r])[u] = *((__global const uint*)(ctx_v + off));
         } else {
-          off = (size_t)(b_idx * B_blk + tb + r) * (size_t)kvdim + (size_t)kvh * 128u + (size_t)c;
-          sK[r][c] = ze_f16_to_f32(blk_k[off]);
-          sV[r][c] = ze_f16_to_f32(blk_v[off]);
+          off = (size_t)(b_idx * B_blk + tb + r) * (size_t)kvdim + (size_t)kvh * 128u + (size_t)(u << 1);
+          ((__local uint*)sK[r])[u] = *((__global const uint*)(blk_k + off));
+          ((__local uint*)sV[r])[u] = *((__global const uint*)(blk_v + off));
         }
       }
       barrier(CLK_LOCAL_MEM_FENCE);
-      for (int r = 0; r < cnt; ++r) {
-        float dot = q0 * sK[r][d0 + 0] + q1 * sK[r][d0 + 1] + q2 * sK[r][d0 + 2] + q3 * sK[r][d0 + 3];
-        dot = sub_group_reduce_add(dot);
-        if (lane == 0) sDot[gh][d_half] = dot;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float sc = sDot[gh][0] + sDot[gh][1];
+      for (int r = r_par; r < cnt; r += 2) {
+        float dot = q0 * ze_f16_to_f32(sK[r][d0 + 0]) + q1 * ze_f16_to_f32(sK[r][d0 + 1])
+                  + q2 * ze_f16_to_f32(sK[r][d0 + 2]) + q3 * ze_f16_to_f32(sK[r][d0 + 3])
+                  + q4 * ze_f16_to_f32(sK[r][d0 + 4]) + q5 * ze_f16_to_f32(sK[r][d0 + 5])
+                  + q6 * ze_f16_to_f32(sK[r][d0 + 6]) + q7 * ze_f16_to_f32(sK[r][d0 + 7]);
+        float sc = sub_group_reduce_add(dot);
         float nm = fmax(run_max, sc);
         float al = exp2(run_max - nm);
         float p = exp2(sc - nm);
         run_sum = run_sum * al + p;
         run_max = nm;
-        a0 = fma(p, sV[r][d0 + 0], a0 * al);
-        a1 = fma(p, sV[r][d0 + 1], a1 * al);
-        a2 = fma(p, sV[r][d0 + 2], a2 * al);
-        a3 = fma(p, sV[r][d0 + 3], a3 * al);
-        barrier(CLK_LOCAL_MEM_FENCE);
+        a0 = fma(p, ze_f16_to_f32(sV[r][d0 + 0]), a0 * al);
+        a1 = fma(p, ze_f16_to_f32(sV[r][d0 + 1]), a1 * al);
+        a2 = fma(p, ze_f16_to_f32(sV[r][d0 + 2]), a2 * al);
+        a3 = fma(p, ze_f16_to_f32(sV[r][d0 + 3]), a3 * al);
+        a4 = fma(p, ze_f16_to_f32(sV[r][d0 + 4]), a4 * al);
+        a5 = fma(p, ze_f16_to_f32(sV[r][d0 + 5]), a5 * al);
+        a6 = fma(p, ze_f16_to_f32(sV[r][d0 + 6]), a6 * al);
+        a7 = fma(p, ze_f16_to_f32(sV[r][d0 + 7]), a7 * al);
       }
+      barrier(CLK_LOCAL_MEM_FENCE);
     }
   }
-  float inv = (run_sum > 0.0f) ? (1.0f / run_sum) : 0.0f;
-  size_t oi = (size_t)bm * (size_t)qdim + (size_t)qh * 128u + (size_t)d0;
-  float o0 = a0 * inv, o1 = a1 * inv, o2 = a2 * inv, o3 = a3 * inv;
-  out_f32[oi + 0] = o0; out_f32[oi + 1] = o1; out_f32[oi + 2] = o2; out_f32[oi + 3] = o3;
-  if (out_f16) {
-    out_f16[oi + 0] = ze_f32_to_f16(o0); out_f16[oi + 1] = ze_f32_to_f16(o1);
-    out_f16[oi + 2] = ze_f32_to_f16(o2); out_f16[oi + 3] = ze_f32_to_f16(o3);
+  /* Reuse dead sK (4 KiB = 1024 floats == 4*2*128) for the single merge. */
+  __local float* sO = (__local float*)sK;
+  if (lane == 0) { sM[gh][r_par] = run_max; sL[gh][r_par] = run_sum; }
+  __local float* my_o = sO + (size_t)(gh * 2 + r_par) * 128u + (size_t)d0;
+  my_o[0] = a0; my_o[1] = a1; my_o[2] = a2; my_o[3] = a3;
+  my_o[4] = a4; my_o[5] = a5; my_o[6] = a6; my_o[7] = a7;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (r_par == 0) {
+    float m0 = sM[gh][0], m1 = sM[gh][1];
+    float l0 = sL[gh][0], l1 = sL[gh][1];
+    float nm = fmax(m0, m1);
+    float w0 = (l0 > 0.0f) ? exp2(m0 - nm) : 0.0f;
+    float w1 = (l1 > 0.0f) ? exp2(m1 - nm) : 0.0f;
+    float den = l0 * w0 + l1 * w1;
+    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f;
+    __local const float* o0p = sO + (size_t)(gh * 2 + 0) * 128u + (size_t)d0;
+    __local const float* o1p = sO + (size_t)(gh * 2 + 1) * 128u + (size_t)d0;
+    size_t oi = (size_t)bm * (size_t)qdim + (size_t)qh * 128u + (size_t)d0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float v = (o0p[i] * w0 + o1p[i] * w1) * inv;
+      out_f32[oi + (size_t)i] = v;
+      if (out_f16) out_f16[oi + (size_t)i] = ze_f32_to_f16(v);
+    }
   }
 }
 
