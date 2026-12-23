@@ -298,42 +298,100 @@ __kernel void k_muse_dflash_bidir_attn(
   int sg = tid >> 4;
   int lane = tid & 15;
   __local float s_w[8];
-  float scale = rsqrt((float)head_dim);
+  __local float s_k[4][128];
+  __local float s_v[4][128];
+  float scale = rsqrt((float)head_dim) * 1.4426950408889634f;
   float qv = (tid < head_dim) ? (q_ptr[tid] * scale) : 0.0f;
   float run_max = -1e30f, run_sum = 0.0f, acc = 0.0f;
 
-  for (int t = ctx_start; t < ctx_len; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    size_t koff = (size_t)st * (size_t)kvdim + (size_t)kvh * (size_t)head_dim;
-    float dot = (tid < head_dim) ? (qv * ze_f16_to_f32(ctx_k[koff + tid])) : 0.0f;
-    float s16 = sub_group_reduce_add(dot);
-    if (lane == 0) s_w[sg] = s16;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float score = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
-    float nm = fmax(run_max, score);
-    float al = exp(run_max - nm);
-    float p = exp(score - nm);
-    run_sum = run_sum * al + p;
-    run_max = nm;
-    float vv = (tid < head_dim) ? ze_f16_to_f32(ctx_v[koff + tid]) : 0.0f;
-    acc = fma(p, vv, acc * al);
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  for (int j = 0; j < B_blk; ++j) {
-    size_t koff = (size_t)j * (size_t)kvdim + (size_t)kvh * (size_t)head_dim;
-    float dot = (tid < head_dim) ? (qv * ze_f16_to_f32(blk_k[koff + tid])) : 0.0f;
-    float s16 = sub_group_reduce_add(dot);
-    if (lane == 0) s_w[sg] = s16;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float score = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
-    float nm = fmax(run_max, score);
-    float al = exp(run_max - nm);
-    float p = exp(score - nm);
-    run_sum = run_sum * al + p;
-    run_max = nm;
-    float vv = (tid < head_dim) ? ze_f16_to_f32(blk_v[koff + tid]) : 0.0f;
-    acc = fma(p, vv, acc * al);
-    barrier(CLK_LOCAL_MEM_FENCE);
+  if (head_dim <= 128) {
+    for (int t = ctx_start; t < ctx_len; t += 4) {
+      int cnt = min(4, ctx_len - t);
+      if (tid < head_dim) {
+        for (int j = 0; j < cnt; ++j) {
+          int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+          size_t koff = (size_t)st * (size_t)kvdim + (size_t)kvh * (size_t)head_dim;
+          s_k[j][tid] = ze_f16_to_f32(ctx_k[koff + tid]);
+          s_v[j][tid] = ze_f16_to_f32(ctx_v[koff + tid]);
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      for (int j = 0; j < cnt; ++j) {
+        float dot = (tid < head_dim) ? (qv * s_k[j][tid]) : 0.0f;
+        float s16 = sub_group_reduce_add(dot);
+        if (lane == 0) s_w[sg] = s16;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float score = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
+        float nm = fmax(run_max, score);
+        float al = exp2(run_max - nm);
+        float p = exp2(score - nm);
+        run_sum = run_sum * al + p;
+        run_max = nm;
+        float vv = (tid < head_dim) ? s_v[j][tid] : 0.0f;
+        acc = fma(p, vv, acc * al);
+        barrier(CLK_LOCAL_MEM_FENCE);
+      }
+    }
+    for (int j0 = 0; j0 < B_blk; j0 += 4) {
+      int cnt = min(4, B_blk - j0);
+      if (tid < head_dim) {
+        for (int j = 0; j < cnt; ++j) {
+          size_t koff = (size_t)(j0 + j) * (size_t)kvdim + (size_t)kvh * (size_t)head_dim;
+          s_k[j][tid] = ze_f16_to_f32(blk_k[koff + tid]);
+          s_v[j][tid] = ze_f16_to_f32(blk_v[koff + tid]);
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      for (int j = 0; j < cnt; ++j) {
+        float dot = (tid < head_dim) ? (qv * s_k[j][tid]) : 0.0f;
+        float s16 = sub_group_reduce_add(dot);
+        if (lane == 0) s_w[sg] = s16;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float score = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
+        float nm = fmax(run_max, score);
+        float al = exp2(run_max - nm);
+        float p = exp2(score - nm);
+        run_sum = run_sum * al + p;
+        run_max = nm;
+        float vv = (tid < head_dim) ? s_v[j][tid] : 0.0f;
+        acc = fma(p, vv, acc * al);
+        barrier(CLK_LOCAL_MEM_FENCE);
+      }
+    }
+  } else {
+    for (int t = ctx_start; t < ctx_len; ++t) {
+      int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
+      size_t koff = (size_t)st * (size_t)kvdim + (size_t)kvh * (size_t)head_dim;
+      float dot = (tid < head_dim) ? (qv * ze_f16_to_f32(ctx_k[koff + tid])) : 0.0f;
+      float s16 = sub_group_reduce_add(dot);
+      if (lane == 0) s_w[sg] = s16;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float score = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
+      float nm = fmax(run_max, score);
+      float al = exp2(run_max - nm);
+      float p = exp2(score - nm);
+      run_sum = run_sum * al + p;
+      run_max = nm;
+      float vv = (tid < head_dim) ? ze_f16_to_f32(ctx_v[koff + tid]) : 0.0f;
+      acc = fma(p, vv, acc * al);
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int j = 0; j < B_blk; ++j) {
+      size_t koff = (size_t)j * (size_t)kvdim + (size_t)kvh * (size_t)head_dim;
+      float dot = (tid < head_dim) ? (qv * ze_f16_to_f32(blk_k[koff + tid])) : 0.0f;
+      float s16 = sub_group_reduce_add(dot);
+      if (lane == 0) s_w[sg] = s16;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float score = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
+      float nm = fmax(run_max, score);
+      float al = exp2(run_max - nm);
+      float p = exp2(score - nm);
+      run_sum = run_sum * al + p;
+      run_max = nm;
+      float vv = (tid < head_dim) ? ze_f16_to_f32(blk_v[koff + tid]) : 0.0f;
+      acc = fma(p, vv, acc * al);
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
   }
   if (tid < head_dim) {
     float v = (run_sum > 0.0f) ? (acc / run_sum) : 0.0f;

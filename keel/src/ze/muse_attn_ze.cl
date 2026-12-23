@@ -364,8 +364,8 @@ inline void ze_gqa16_step_accum(
               q0[4] * k4 + q0[5] * k5 + q0[6] * k6 + q0[7] * k7;
     float sc = sub_group_reduce_add(d);
     float nm = fmax(*m0, sc);
-    float al = exp(*m0 - nm);
-    float p = exp(sc - nm);
+    float al = exp2(*m0 - nm);
+    float p = exp2(sc - nm);
     *l0 = (*l0) * al + p;
     *m0 = nm;
     o0[0] = fma(p, v0, o0[0] * al); o0[1] = fma(p, v1, o0[1] * al);
@@ -378,8 +378,8 @@ inline void ze_gqa16_step_accum(
               q1[4] * k4 + q1[5] * k5 + q1[6] * k6 + q1[7] * k7;
     float sc = sub_group_reduce_add(d);
     float nm = fmax(*m1, sc);
-    float al = exp(*m1 - nm);
-    float p = exp(sc - nm);
+    float al = exp2(*m1 - nm);
+    float p = exp2(sc - nm);
     *l1 = (*l1) * al + p;
     *m1 = nm;
     o1[0] = fma(p, v0, o1[0] * al); o1[1] = fma(p, v1, o1[1] * al);
@@ -417,8 +417,13 @@ inline void ze_load_kv_tq4_slm(
   sV[tid] = ze_tq4_centroid(vq) * vsc;
 }
 
-// Inverse FWHT-128 in registers across 16 lanes x 8 floats/lane (ZERO SLM!).
-inline void ze_tq4_inv_fwht128_sg16(float v[8], int lane) {
+// Register-only 128-element TurboQuant FWHT across 16 lanes x 8 floats/lane (ZERO SLM/barriers!).
+inline void ze_tq4_fwht128_sg16(float v[8], int lane, int inverse) {
+  int d0 = lane << 3;
+  if (!inverse) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= ze_tq4_fwht_sign(d0 + i);
+  }
   #pragma unroll
   for (int i = 0; i < 8; i += 2) {
     float a = v[i], b = v[i + 1];
@@ -444,10 +449,64 @@ inline void ze_tq4_inv_fwht128_sg16(float v[8], int lane) {
       v[i] = hi ? (other - v[i]) : (v[i] + other);
     }
   }
-  int d0 = lane << 3;
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    v[i] = v[i] * ZE_INV_SQRT_128 * ze_tq4_fwht_sign(d0 + i);
+    float val = v[i] * ZE_INV_SQRT_128;
+    v[i] = inverse ? (val * ze_tq4_fwht_sign(d0 + i)) : val;
+  }
+}
+
+// Inverse FWHT-128 in registers across 16 lanes x 8 floats/lane (ZERO SLM!).
+inline void ze_tq4_inv_fwht128_sg16(float v[8], int lane) {
+  ze_tq4_fwht128_sg16(v, lane, 1);
+}
+
+#define ZE_LOG2E 1.4426950408889634f
+
+// Batched 4-token GQA-16 online-softmax step (uses pre-multiplied LOG2E scale + exp2!).
+inline void ze_gqa16_tile4_accum(
+    __local const float sK[4][128],
+    __local const float sV[4][128],
+    int count,
+    int lane,
+    int has0,
+    int has1,
+    const float q0[8],
+    const float q1[8],
+    float* m0, float* l0, float o0[8],
+    float* m1, float* l1, float o1[8]) {
+  int d0 = lane << 3;
+  for (int j = 0; j < count; ++j) {
+    float k0 = sK[j][d0+0], k1 = sK[j][d0+1], k2 = sK[j][d0+2], k3 = sK[j][d0+3],
+          k4 = sK[j][d0+4], k5 = sK[j][d0+5], k6 = sK[j][d0+6], k7 = sK[j][d0+7];
+    float v0 = sV[j][d0+0], v1 = sV[j][d0+1], v2 = sV[j][d0+2], v3 = sV[j][d0+3],
+          v4 = sV[j][d0+4], v5 = sV[j][d0+5], v6 = sV[j][d0+6], v7 = sV[j][d0+7];
+    if (has0) {
+      float d = q0[0]*k0 + q0[1]*k1 + q0[2]*k2 + q0[3]*k3 + q0[4]*k4 + q0[5]*k5 + q0[6]*k6 + q0[7]*k7;
+      float sc = sub_group_reduce_add(d);
+      float nm = fmax(*m0, sc);
+      float al = exp2(*m0 - nm);
+      float p = exp2(sc - nm);
+      *l0 = (*l0) * al + p;
+      *m0 = nm;
+      o0[0] = fma(p, v0, o0[0]*al); o0[1] = fma(p, v1, o0[1]*al);
+      o0[2] = fma(p, v2, o0[2]*al); o0[3] = fma(p, v3, o0[3]*al);
+      o0[4] = fma(p, v4, o0[4]*al); o0[5] = fma(p, v5, o0[5]*al);
+      o0[6] = fma(p, v6, o0[6]*al); o0[7] = fma(p, v7, o0[7]*al);
+    }
+    if (has1) {
+      float d = q1[0]*k0 + q1[1]*k1 + q1[2]*k2 + q1[3]*k3 + q1[4]*k4 + q1[5]*k5 + q1[6]*k6 + q1[7]*k7;
+      float sc = sub_group_reduce_add(d);
+      float nm = fmax(*m1, sc);
+      float al = exp2(*m1 - nm);
+      float p = exp2(sc - nm);
+      *l1 = (*l1) * al + p;
+      *m1 = nm;
+      o1[0] = fma(p, v0, o1[0]*al); o1[1] = fma(p, v1, o1[1]*al);
+      o1[2] = fma(p, v2, o1[2]*al); o1[3] = fma(p, v3, o1[3]*al);
+      o1[4] = fma(p, v4, o1[4]*al); o1[5] = fma(p, v5, o1[5]*al);
+      o1[6] = fma(p, v6, o1[6]*al); o1[7] = fma(p, v7, o1[7]*al);
+    }
   }
 }
 
@@ -486,7 +545,7 @@ __kernel void k_muse_gqa16_wmma_attn_gate(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -494,12 +553,15 @@ __kernel void k_muse_gqa16_wmma_attn_gate(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start; t < t_end; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start; t < t_end; t += 4) {
+    int cnt = min(4, t_end - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   __global float* om = out_f32 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u;
@@ -562,7 +624,7 @@ __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -570,12 +632,15 @@ __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start; t < t_end; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start; t < t_end; t += 4) {
+    int cnt = min(4, t_end - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   __global float* om = out_f32 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u;
@@ -657,7 +722,7 @@ __kernel void k_muse_gqa16_flash_split(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -665,12 +730,15 @@ __kernel void k_muse_gqa16_flash_split(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start + s_lo; t < t_start + s_hi; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start + s_lo; t < t_start + s_hi; t += 4) {
+    int cnt = min(4, (t_start + s_hi) - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (has0) {
@@ -731,7 +799,7 @@ __kernel void k_muse_gqa16_flash_split_tq4(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -739,12 +807,15 @@ __kernel void k_muse_gqa16_flash_split_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start + s_lo; t < t_start + s_hi; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start + s_lo; t < t_start + s_hi; t += 4) {
+    int cnt = min(4, (t_start + s_hi) - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (has0) {
@@ -793,7 +864,7 @@ inline void ze_flash_reduce_gate_impl(
     float l_tot = 0.0f;
     for (int s = 0; s < n_splits_eff; ++s) {
       if (s_l[s] > 0.0f) {
-        float w = exp(s_m[s] - m_tot);
+        float w = exp2(s_m[s] - m_tot);
         s_w[s] = w;
         l_tot = fma(w, s_l[s], l_tot);
       } else {
@@ -814,7 +885,16 @@ inline void ze_flash_reduce_gate_impl(
   if (is_tq4 != 0 && head_dim == 128) {
     s_o[d] = o_val;
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_tq4_fwht128_slm(s_o, d, 128, 1);
+    if (d < 16) {
+      float v[8];
+      int c0 = d << 3;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = s_o[c0 + i];
+      ze_tq4_inv_fwht128_sg16(v, d);
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) s_o[c0 + i] = v[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
     o_val = s_o[d];
   }
   int qdim = n_heads * head_dim;
@@ -896,14 +976,14 @@ __kernel void k_muse_gqa16_prefill_fa2(
   int qdim = n_heads * 128;
   int kvdim = n_kv * 128;
   int stride = 2 * qdim + 2 * kvdim;
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
 
   int t_end_max = pos0 + q_base_m + q_cnt;
   int t_start_min = (swa_window > 0 && (pos0 + q_base_m + 1) > swa_window)
                         ? (pos0 + q_base_m + 1 - swa_window)
                         : 0;
 
-  __local float sK[128], sV[128];
+  __local float sK[4][128], sV[4][128];
   // 8 subgroups handle 4 Q-heads x 2 token-halves (each sg processes 8 tokens of 1 Q-head?
   // Even simpler & zero spills: loop over the 4 Q-heads (2 passes of 2 Q-heads? No, 8 sg ->
   // assign 1 subgroup = (h_local in 0..3, m_half in 0..1), loop 8 tokens per m_half!)
@@ -928,13 +1008,19 @@ __kernel void k_muse_gqa16_prefill_fa2(
       o0[i] = 0.0f; o1[i] = 0.0f;
     }
     float rm0 = -1e30f, rl0 = 0.0f, rm1 = -1e30f, rl1 = 0.0f;
-    for (int t = t_start_min; t < t_end_max; ++t) {
-      int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_fp16_slm(k_cache, v_cache, st, kvdim, kvh, tid, sK, sV);
+    for (int t = t_start_min; t < t_end_max; t += 4) {
+      int cnt = min(4, t_end_max - t);
+      for (int j = 0; j < cnt; ++j) {
+        int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+        ze_load_kv_fp16_slm(k_cache, v_cache, st, kvdim, kvh, tid, sK[j], sV[j]);
+      }
       barrier(CLK_LOCAL_MEM_FENCE);
-      int ok0 = v0 && (t <= p0) && (swa_window <= 0 || t > p0 - swa_window);
-      int ok1 = v1 && (t <= p1) && (swa_window <= 0 || t > p1 - swa_window);
-      ze_gqa16_step_accum(sK, sV, lane, ok0, ok1, q0, q1, &rm0, &rl0, o0, &rm1, &rl1, o1);
+      for (int j = 0; j < cnt; ++j) {
+        int tj = t + j;
+        int ok0 = v0 && (tj <= p0) && (swa_window <= 0 || tj > p0 - swa_window);
+        int ok1 = v1 && (tj <= p1) && (swa_window <= 0 || tj > p1 - swa_window);
+        ze_gqa16_step_accum(sK[j], sV[j], lane, ok0, ok1, q0, q1, &rm0, &rl0, o0, &rm1, &rl1, o1);
+      }
       barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (v0) {
@@ -992,14 +1078,14 @@ __kernel void k_muse_gqa16_prefill_fa2_tq4(
   int qdim = n_heads * 128;
   int kvdim = n_kv * 128;
   int stride = 2 * qdim + 2 * kvdim;
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
 
   int t_end_max = pos0 + q_base_m + q_cnt;
   int t_start_min = (swa_window > 0 && (pos0 + q_base_m + 1) > swa_window)
                         ? (pos0 + q_base_m + 1 - swa_window)
                         : 0;
 
-  __local float sK[128], sV[128];
+  __local float sK[4][128], sV[4][128];
   int h_loc = sg >> 1;
   int m_half = sg & 1;
   int gh = g_grp * 4 + h_loc;
@@ -1020,13 +1106,19 @@ __kernel void k_muse_gqa16_prefill_fa2_tq4(
       o0[i] = 0.0f; o1[i] = 0.0f;
     }
     float rm0 = -1e30f, rl0 = 0.0f, rm1 = -1e30f, rl1 = 0.0f;
-    for (int t = t_start_min; t < t_end_max; ++t) {
-      int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_tq4_slm(k_cache, v_cache, st, tq4_row_bytes, n_kv, kvh, tid, sK, sV);
+    for (int t = t_start_min; t < t_end_max; t += 4) {
+      int cnt = min(4, t_end_max - t);
+      for (int j = 0; j < cnt; ++j) {
+        int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+        ze_load_kv_tq4_slm(k_cache, v_cache, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
+      }
       barrier(CLK_LOCAL_MEM_FENCE);
-      int ok0 = v0 && (t <= p0) && (swa_window <= 0 || t > p0 - swa_window);
-      int ok1 = v1 && (t <= p1) && (swa_window <= 0 || t > p1 - swa_window);
-      ze_gqa16_step_accum(sK, sV, lane, ok0, ok1, q0, q1, &rm0, &rl0, o0, &rm1, &rl1, o1);
+      for (int j = 0; j < cnt; ++j) {
+        int tj = t + j;
+        int ok0 = v0 && (tj <= p0) && (swa_window <= 0 || tj > p0 - swa_window);
+        int ok1 = v1 && (tj <= p1) && (swa_window <= 0 || tj > p1 - swa_window);
+        ze_gqa16_step_accum(sK[j], sV[j], lane, ok0, ok1, q0, q1, &rm0, &rl0, o0, &rm1, &rl1, o1);
+      }
       barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (v0) {
@@ -1110,7 +1202,7 @@ __kernel void k_muse_gqa16_tree_attn_gate(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -1118,12 +1210,15 @@ __kernel void k_muse_gqa16_tree_attn_gate(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start; t < prefix_end; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start; t < prefix_end; t += 4) {
+    int cnt = min(4, prefix_end - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (tree_or_bidir) {
@@ -1134,9 +1229,9 @@ __kernel void k_muse_gqa16_tree_attn_gate(
       if (!ok) continue;
       int t = base_p + j;
       int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK, sV);
+      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK[0], sV[0]);
       barrier(CLK_LOCAL_MEM_FENCE);
-      ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+      ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
       barrier(CLK_LOCAL_MEM_FENCE);
     }
   }
@@ -1205,7 +1300,7 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -1213,12 +1308,15 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start; t < prefix_end; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start; t < prefix_end; t += 4) {
+    int cnt = min(4, prefix_end - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (tree_or_bidir) {
@@ -1229,9 +1327,9 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
       if (!ok) continue;
       int t = base_p + j;
       int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK, sV);
+      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[0], sV[0]);
       barrier(CLK_LOCAL_MEM_FENCE);
-      ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+      ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
       barrier(CLK_LOCAL_MEM_FENCE);
     }
   }
@@ -1318,7 +1416,7 @@ __kernel void k_muse_gqa16_flash_split_tree(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -1326,12 +1424,15 @@ __kernel void k_muse_gqa16_flash_split_tree(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start + s_lo; t < t_start + s_hi; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start + s_lo; t < t_start + s_hi; t += 4) {
+    int cnt = min(4, (t_start + s_hi) - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (do_tree) {
@@ -1342,9 +1443,9 @@ __kernel void k_muse_gqa16_flash_split_tree(
       if (!ok) continue;
       int t = base_p + j;
       int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK, sV);
+      ze_load_kv_fp16_slm(kc, vc, st, kvdim, kvh, tid, sK[0], sV[0]);
       barrier(CLK_LOCAL_MEM_FENCE);
-      ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+      ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
       barrier(CLK_LOCAL_MEM_FENCE);
     }
   }
@@ -1418,7 +1519,7 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
   int lane = tid & 15;
   int gh0 = sg * 2, gh1 = sg * 2 + 1;
   int has0 = (gh0 < G), has1 = (gh1 < G);
-  float scale = rsqrt(128.0f);
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
   float q0[8], q1[8], o0[8], o1[8];
   for (int i = 0; i < 8; ++i) {
     q0[i] = has0 ? (q_ptr[(size_t)gh0 * 128u + (size_t)(lane * 8 + i)] * scale) : 0.0f;
@@ -1426,12 +1527,15 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[128], sV[128];
-  for (int t = t_start + s_lo; t < t_start + s_hi; ++t) {
-    int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-    ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK, sV);
+  __local float sK[4][128], sV[4][128];
+  for (int t = t_start + s_lo; t < t_start + s_hi; t += 4) {
+    int cnt = min(4, (t_start + s_hi) - t);
+    for (int j = 0; j < cnt; ++j) {
+      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
+      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (do_tree) {
@@ -1442,9 +1546,9 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
       if (!ok) continue;
       int t = base_p + j;
       int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK, sV);
+      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[0], sV[0]);
       barrier(CLK_LOCAL_MEM_FENCE);
-      ze_gqa16_step_accum(sK, sV, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+      ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
       barrier(CLK_LOCAL_MEM_FENCE);
     }
   }
