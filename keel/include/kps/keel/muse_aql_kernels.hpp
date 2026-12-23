@@ -6243,15 +6243,16 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add_m16(
     float lora_scale) {
   const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 16;
   const int32_t cnt = min(16, M - m0);
-  if (cnt <= 0 || rank > 128) return;
+  if (cnt <= 0 || rank > 256) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t o = static_cast<int32_t>(blockIdx.x) * 16 + (tid >> 3);
   const int32_t l8 = tid & 7;
 
-  __shared__ float s_z[16][128];
+  __shared__ float s_z[16][256];
   for (int32_t i = 0; i < cnt; ++i) {
-    if (tid < rank) {
-      s_z[i][tid] = z_f32[static_cast<size_t>(m0 + i) * rank + tid];
+    const float* zm = z_f32 + static_cast<size_t>(m0 + i) * rank;
+    for (int32_t r = tid; r < rank; r += 128) {
+      s_z[i][r] = zm[r];
     }
   }
   __syncthreads();

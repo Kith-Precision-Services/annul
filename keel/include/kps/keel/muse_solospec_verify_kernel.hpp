@@ -854,27 +854,25 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
         }
         __syncthreads();
 
-        for (int32_t k = 0; k < k_top; ++k) {
+        for (int32_t k = static_cast<int32_t>(sg); k < k_top; k += 8) {
           const int32_t cand = ti[k];
           float part = 0.0f;
-          if (static_cast<int32_t>(tid) < sel_rank && cand >= 0 && cand < a.vocab_size) {
-            const uint16_t sc_b = succ_cb[static_cast<size_t>(cand) * static_cast<size_t>(sel_rank) + tid];
-            part = s_gated[tid] * muse_bf16_to_f32_dev(sc_b);
+          if (cand >= 0 && cand < a.vocab_size) {
+            const uint16_t* sc_row = succ_cb + static_cast<size_t>(cand) * static_cast<size_t>(sel_rank);
+            for (int32_t c = static_cast<int32_t>(lane); c < sel_rank; c += 32) {
+              part = fmaf(s_gated[c], muse_bf16_to_f32_dev(sc_row[c]), part);
+            }
           }
 #pragma unroll
           for (int off = 16; off > 0; off >>= 1) {
             part += muse_sv_shfl_down_f32(part, off);
           }
-          if (lane == 0u) s_wsum[sg] = part;
-          __syncthreads();
-          if (tid == 0u) {
-            float trans = 0.0f;
-            for (int w = 0; w < 8; ++w) trans += s_wsum[w];
+          if (lane == 0u) {
             s_edge_tok[k] = cand;
-            s_edge_sc[k] = tv[k] + trans;
+            s_edge_sc[k] = tv[k] + part;
           }
-          __syncthreads();
         }
+        __syncthreads();
       } else {
         if (static_cast<int32_t>(tid) < k_top) {
           s_edge_tok[tid] = ti[tid];

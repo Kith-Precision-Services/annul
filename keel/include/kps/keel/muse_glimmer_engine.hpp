@@ -8161,7 +8161,7 @@ class MuseGlimmerEngine {
                       },
                       err);
 #else
-    const bool use_m16 = (site.w_fmt != 2u) && (M > 8) && (site.rank <= 128) &&
+    const bool use_m16 = (site.w_fmt != 2u) && (M > 8) && (site.rank <= 256) &&
                          (k_.lora_down_m16 != nullptr) && (k_.lora_up_add_m16 != nullptr);
     const GpuKernelInfo* k_down = use_m16 ? k_.lora_down_m16
                                           : ((site.w_fmt == 2u) ? k_.lora_down_f32 : k_.lora_down);
@@ -13481,10 +13481,12 @@ class MuseGlimmerEngine {
     const double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     const double v_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
 
-    // Save cross-tick on-policy soft carry from Stage 1's top-K draft logits (~2 KB D2H total).
-    const int32_t carry_k = (opts_.solospec_tree_carry == 0)
-        ? 0
-        : std::min<int32_t>({solospec_adapter_.config.carry_top_k, Ktop, solospec::kMaxCarryTopK});
+    // Save cross-tick on-policy soft carry only when explicitly opted in (--solospec-carry).
+    // Live V=64 tree decode beats cross-tick carry by +1.3..+2.5 tok/s using pure MASK slots
+    // because any rejected step's bonus token disagrees with the previous tick's carry condition.
+    const int32_t carry_k = (opts_.solospec_tree_carry > 0)
+        ? std::min<int32_t>({solospec_adapter_.config.carry_top_k, Ktop, solospec::kMaxCarryTopK})
+        : 0;
     std::vector<float> host_tk_vals;
     std::vector<int32_t> host_tk_ids;
     bool have_tk = false;
