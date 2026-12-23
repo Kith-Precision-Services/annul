@@ -1167,10 +1167,10 @@ class MuseGlimmerEngine {
     s.last_used = {};
     s.last_used_seq = 0;
     s.last_lv_tap_row_off = -1;
+#if ANNUL_MUSE_HAS_GPU
     s.ss_tree_carry.clear();
     s.ss_tree_carry_pos = -1;
     s.ss_tree_carry_acc = 0;
-#if ANNUL_MUSE_HAS_GPU
     ++s.kv_generation;
     s.df_ctx_pos = 0;
     s.df_from = 0;
@@ -4350,6 +4350,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* topk_f32 = nullptr;
     const GpuKernelInfo* lora_down = nullptr;
     const GpuKernelInfo* lora_up_add = nullptr;
+    const GpuKernelInfo* lora_down_m16 = nullptr;
+    const GpuKernelInfo* lora_up_add_m16 = nullptr;
     const GpuKernelInfo* lora_down_f32 = nullptr;
     const GpuKernelInfo* lora_up_add_f32 = nullptr;
     const GpuKernelInfo* solospec_soft_embed = nullptr;
@@ -4439,6 +4441,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* tf_bridge_rmsnorm = nullptr;
     const GpuKernelInfo* tf_gemm_m = nullptr;
     const GpuKernelInfo* tf_copy = nullptr;
+    const GpuKernelInfo* tf_copy_from_path = nullptr;
     const GpuKernelInfo* solospec_refine_soft_carry = nullptr;
     const GpuKernelInfo* litetree_embed_cb = nullptr;
     const GpuKernelInfo* litetree_ctx_proj = nullptr;
@@ -4552,6 +4555,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_tail_fusion_bridge_rmsnorm", k_.tf_bridge_rmsnorm);
     (void)try_find_sub("k_muse_tail_fusion_gemm_m", k_.tf_gemm_m);
     (void)try_find_sub("k_muse_tail_fusion_copy", k_.tf_copy);
+    (void)try_find_sub("k_muse_tail_fusion_copy_from_path", k_.tf_copy_from_path);
+    (void)try_find_sub("k_muse_lora_down_m16", k_.lora_down_m16);
+    (void)try_find_sub("k_muse_lora_up_add_m16", k_.lora_up_add_m16);
     (void)try_find_sub("k_muse_solospec_refine_soft_carry", k_.solospec_refine_soft_carry);
     (void)try_find_sub("k_muse_litetree_embed_cb", k_.litetree_embed_cb);
     (void)try_find_sub("k_muse_litetree_ctx_proj", k_.litetree_ctx_proj);
@@ -8154,10 +8160,15 @@ class MuseGlimmerEngine {
                       },
                       err);
 #else
-    const GpuKernelInfo* k_down = (site.w_fmt == 2u) ? k_.lora_down_f32 : k_.lora_down;
-    const GpuKernelInfo* k_up = (site.w_fmt == 2u) ? k_.lora_up_add_f32 : k_.lora_up_add;
-    const uint32_t m_tiles8 = static_cast<uint32_t>((M + 7) / 8);
-    return burst.emit(k_down, static_cast<uint32_t>(site.rank), m_tiles8, 1, 256, 1, 1,
+    const bool use_m16 = (site.w_fmt != 2u) && (M > 8) && (site.rank <= 128) &&
+                         (k_.lora_down_m16 != nullptr) && (k_.lora_up_add_m16 != nullptr);
+    const GpuKernelInfo* k_down = use_m16 ? k_.lora_down_m16
+                                          : ((site.w_fmt == 2u) ? k_.lora_down_f32 : k_.lora_down);
+    const GpuKernelInfo* k_up = use_m16 ? k_.lora_up_add_m16
+                                        : ((site.w_fmt == 2u) ? k_.lora_up_add_f32 : k_.lora_up_add);
+    const uint32_t m_tiles = use_m16 ? static_cast<uint32_t>((M + 15) / 16)
+                                     : static_cast<uint32_t>((M + 7) / 8);
+    return burst.emit(k_down, static_cast<uint32_t>(site.rank), m_tiles, 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(x_f32_va, err) &&
                                kp.push_ptr(x_f16_va, err) &&
@@ -8169,7 +8180,7 @@ class MuseGlimmerEngine {
                       },
                       err) &&
            burst.emit(k_up, static_cast<uint32_t>((site.out_dim + 15) / 16),
-                      m_tiles8, 1, 128, 1, 1,
+                      m_tiles, 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(scratch_buf_.va + sc_.lora_z_off, err) &&
                                kp.push_ptr(site.b_va, err) &&
@@ -8664,13 +8675,31 @@ class MuseGlimmerEngine {
     const bool tq4 = use_tq4_kv();
     const bool is_prefill_fa2 = (!is_batched && is_linear && M > 16 && use_wmma_attn);
     const bool has_tree64 = (tree_plan64 != nullptr) || prepopulated_gpu_tree;
+    bool batched_bidir_shared_ok = false;
+    if (is_batched_bidir && M >= 8 && M <= kMaxTreeGraphTokens) {
+      batched_bidir_shared_ok = true;
+      int32_t seg_start = 0;
+      while (seg_start < M) {
+        const int32_t sid = batch_slots[static_cast<size_t>(seg_start)];
+        int32_t seg_end = seg_start + 1;
+        while (seg_end < M && batch_slots[static_cast<size_t>(seg_end)] == sid) ++seg_end;
+        const int32_t seg_w = seg_end - seg_start;
+        if (seg_w < 8 || (seg_w % 8) != 0) {
+          batched_bidir_shared_ok = false;
+          break;
+        }
+        seg_start = seg_end;
+      }
+    }
     const bool use_shared_tree64 =
         use_tq4_kv() && k_.gqa16_tree_shared_tq4 != nullptr &&
-        mode == ForwardMode::TreeVerify && M >= 4 && M <= kMaxTreeGraphTokens &&
+        (mode == ForwardMode::TreeVerify || mode == ForwardMode::SoloSpecDraft) &&
+        M >= 4 && M <= kMaxTreeGraphTokens &&
         use_wmma_attn && !is_prefill_fa2 &&
-        (!is_batched || (prepopulated_gpu_tree && fused_verify != nullptr &&
-                         (fused_verify->per_stream_rows >= 8) &&
-                         ((fused_verify->per_stream_rows % 8) == 0)));
+        (!is_batched ||
+         (mode == ForwardMode::TreeVerify && prepopulated_gpu_tree && fused_verify != nullptr &&
+          (fused_verify->per_stream_rows >= 8) && ((fused_verify->per_stream_rows % 8) == 0)) ||
+         batched_bidir_shared_ok);
     const bool use_graph_meta = (M <= kMaxGraphTokens || has_tree64 || is_batched_bidir) && !is_prefill_fa2;
     const bool graph_eligible = opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
                                 ((M <= kMaxGraphTokens) || has_tree64) && use_wmma_attn && !is_prefill_fa2;
@@ -8771,6 +8800,21 @@ class MuseGlimmerEngine {
             gm.row_tail_len[dst] = M;
           }
         }
+      } else if (batched_bidir_shared_ok) {
+        int32_t seg_start = 0;
+        while (seg_start < M) {
+          const int32_t sid = batch_slots[static_cast<size_t>(seg_start)];
+          int32_t seg_end = seg_start + 1;
+          while (seg_end < M && batch_slots[static_cast<size_t>(seg_end)] == sid) ++seg_end;
+          const int32_t seg_w = seg_end - seg_start;
+          const int32_t seg_bp = batch_row_pos[static_cast<size_t>(seg_start)];
+          for (int32_t m = seg_start; m < seg_end; ++m) {
+            gm.row_base_pos[m] = seg_bp;
+            gm.row_tail_off[m] = seg_start;
+            gm.row_tail_len[m] = seg_w;
+          }
+          seg_start = seg_end;
+        }
       } else if (!is_batched) {
         for (int32_t m = 0; m < M; ++m) {
           gm.rope_pos[m] = pos0 + m;
@@ -8836,11 +8880,17 @@ class MuseGlimmerEngine {
     const uint64_t dev_mask64_va =
         (mode == ForwardMode::TreeVerify) ? gm_va(offsetof(GraphMetaHost, ancestry_mask64)) : 0ull;
     const uint64_t dev_rbp_va =
-        (is_batched && prepopulated_gpu_tree) ? gm_va(offsetof(GraphMetaHost, row_base_pos)) : 0ull;
+        ((is_batched && prepopulated_gpu_tree) || batched_bidir_shared_ok)
+            ? gm_va(offsetof(GraphMetaHost, row_base_pos))
+            : 0ull;
     const uint64_t dev_rto_va =
-        (is_batched && prepopulated_gpu_tree) ? gm_va(offsetof(GraphMetaHost, row_tail_off)) : 0ull;
+        ((is_batched && prepopulated_gpu_tree) || batched_bidir_shared_ok)
+            ? gm_va(offsetof(GraphMetaHost, row_tail_off))
+            : 0ull;
     const uint64_t dev_rtl_va =
-        (is_batched && prepopulated_gpu_tree) ? gm_va(offsetof(GraphMetaHost, row_tail_len)) : 0ull;
+        ((is_batched && prepopulated_gpu_tree) || batched_bidir_shared_ok)
+            ? gm_va(offsetof(GraphMetaHost, row_tail_len))
+            : 0ull;
     const uint64_t dev_nsplits_va = use_graph_meta ? gm_va(offsetof(GraphMetaHost, n_splits)) : 0ull;
 
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
@@ -11380,6 +11430,23 @@ class MuseGlimmerEngine {
                                     fused_verify->stream_base_pos[static_cast<size_t>(b)], 1, err)) {
           return false;
         }
+        if (solospec_tail_fusion_loaded_ && ss_tf_scratch_.va != 0ull && k_.tf_copy_from_path != nullptr) {
+          const int32_t sid = fused_verify->stream_slots[static_cast<size_t>(b)];
+          const auto& s_tf = slots_[static_cast<size_t>(sid)];
+          if (s_tf.ss_last_tap.va != 0ull) {
+            const int32_t in_d = dev_tf_.num_taps * D;
+            const uint64_t src_va = ss_tf_scratch_.va + dev_tf_.tap_scratch_off;
+            if (!tail.emit(k_.tf_copy_from_path, static_cast<uint32_t>((in_d + 255) / 256), 1, 1, 256, 1, 1,
+                           [&](GpuArgPacker& kp) {
+                             return kp.push_ptr(src_va, err) && kp.push_ptr(s_tf.ss_last_tap.va, err) &&
+                                    kp.push_ptr(dev_path, err) && kp.push_ptr(dev_kp, err) &&
+                                    kp.push<int32_t>(b * V_b, err) && kp.push<int32_t>(V_b, err) &&
+                                    kp.push<int32_t>(in_d, err);
+                           }, err)) {
+              return false;
+            }
+          }
+        }
         if (dflash2_loaded_ && C == 1 && k_.dflash2_compact_taps != nullptr) {
           const uint64_t src_f16 = df_tap_buf_.va + df_sc_.tap_f16_off;
           const uint64_t src_f32 = (df_fc_.kind == DevMatKind::Mxfp4Soa) ? 0ull : (df_tap_buf_.va + df_sc_.tap_f32_off);
@@ -13385,8 +13452,9 @@ class MuseGlimmerEngine {
       return false;
     }
 
-    // Stage 3: Copy accepted tail-fusion tap vector [K*D] per stream (zero extra KV commit!).
-    if (solospec_tail_fusion_loaded_ && ss_tf_scratch_.va != 0ull && k_.tf_copy != nullptr) {
+    // Stage 3: Fallback accepted tail-fusion tap copy when module lacks fused k_muse_tail_fusion_copy_from_path.
+    if (solospec_tail_fusion_loaded_ && ss_tf_scratch_.va != 0ull &&
+        k_.tf_copy_from_path == nullptr && k_.tf_copy != nullptr) {
       const int32_t in_d = dev_tf_.num_taps * arch_.dim;
       const uint64_t src_va = ss_tf_scratch_.va + dev_tf_.tap_scratch_off;
       GpuBurst tap_burst(this, static_cast<size_t>(C) + 1u);

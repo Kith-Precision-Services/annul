@@ -6160,6 +6160,133 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add_f32(
   muse_lora_up_add_body<float>(z_f32, b_f32, y, y_stride, M, out_dim, rank, lora_scale);
 }
 
+// 16-row register-batched FP16 LoRA for M in 9..16 (e.g. SoloSpec B_blk=16, r<=128):
+// halves A/B DRAM reads vs 8-row tile while keeping LDS at 8 KiB and zero spills.
+extern "C" __global__ void __launch_bounds__(256) k_muse_lora_down_m16(
+    const float* __restrict__ x_f32,     // nullable (if null, reads x_f16)
+    const uint16_t* __restrict__ x_f16,  // nullable
+    const uint16_t* __restrict__ a_f16,  // [rank, in_dim] FP16
+    float* __restrict__ z_f32,           // [M, rank] FP32
+    int32_t M,
+    int32_t in_dim,
+    int32_t rank) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 16;
+  const int32_t cnt = min(16, M - m0);
+  if (r >= rank || cnt <= 0) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const uint16_t* arow = a_f16 + static_cast<size_t>(r) * in_dim;
+
+  float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                   0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  if (x_f32) {
+    const float* xbase = x_f32 + static_cast<size_t>(m0) * in_dim;
+    if (cnt == 16) {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = dev_f16_to_f32(arow[c]);
+#pragma unroll
+        for (int32_t i = 0; i < 16; ++i) {
+          acc[i] = fmaf(xbase[static_cast<size_t>(i) * in_dim + c], aw, acc[i]);
+        }
+      }
+    } else {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = dev_f16_to_f32(arow[c]);
+        for (int32_t i = 0; i < cnt; ++i) {
+          acc[i] = fmaf(xbase[static_cast<size_t>(i) * in_dim + c], aw, acc[i]);
+        }
+      }
+    }
+  } else if (x_f16) {
+    const uint16_t* xbase = x_f16 + static_cast<size_t>(m0) * in_dim;
+    if (cnt == 16) {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = dev_f16_to_f32(arow[c]);
+#pragma unroll
+        for (int32_t i = 0; i < 16; ++i) {
+          acc[i] = fmaf(dev_f16_to_f32(xbase[static_cast<size_t>(i) * in_dim + c]), aw, acc[i]);
+        }
+      }
+    } else {
+      for (int32_t c = tid; c < in_dim; c += 256) {
+        const float aw = dev_f16_to_f32(arow[c]);
+        for (int32_t i = 0; i < cnt; ++i) {
+          acc[i] = fmaf(dev_f16_to_f32(xbase[static_cast<size_t>(i) * in_dim + c]), aw, acc[i]);
+        }
+      }
+    }
+  }
+
+  __shared__ float s_w[16][8];
+  for (int32_t i = 0; i < cnt; ++i) {
+    const float ws = muse_wave_sum(acc[i]);
+    if (lane == 0) s_w[i][wave] = ws;
+  }
+  __syncthreads();
+  for (int32_t i = wave; i < cnt; i += 8) {
+    const float tot = muse_wave_sum((lane < 8) ? s_w[i][lane] : 0.0f);
+    if (lane == 0) z_f32[static_cast<size_t>(m0 + i) * rank + r] = tot;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_muse_lora_up_add_m16(
+    const float* __restrict__ z_f32,     // [M, rank] FP32
+    const uint16_t* __restrict__ b_f16,  // [out_dim, rank] FP16
+    float* __restrict__ y,               // [M, y_stride] F32 (updated in-place!)
+    int32_t y_stride,
+    int32_t M,
+    int32_t out_dim,
+    int32_t rank,
+    float lora_scale) {
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 16;
+  const int32_t cnt = min(16, M - m0);
+  if (cnt <= 0 || rank > 128) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t o = static_cast<int32_t>(blockIdx.x) * 16 + (tid >> 3);
+  const int32_t l8 = tid & 7;
+
+  __shared__ float s_z[16][128];
+  for (int32_t i = 0; i < cnt; ++i) {
+    if (tid < rank) {
+      s_z[i][tid] = z_f32[static_cast<size_t>(m0 + i) * rank + tid];
+    }
+  }
+  __syncthreads();
+
+  if (o >= out_dim) return;
+  const uint16_t* brow = b_f16 + static_cast<size_t>(o) * rank;
+  float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                   0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  if (cnt == 16) {
+    for (int32_t r = l8; r < rank; r += 8) {
+      const float bw = dev_f16_to_f32(brow[r]);
+#pragma unroll
+      for (int32_t i = 0; i < 16; ++i) {
+        acc[i] = fmaf(s_z[i][r], bw, acc[i]);
+      }
+    }
+  } else {
+    for (int32_t r = l8; r < rank; r += 8) {
+      const float bw = dev_f16_to_f32(brow[r]);
+      for (int32_t i = 0; i < cnt; ++i) {
+        acc[i] = fmaf(s_z[i][r], bw, acc[i]);
+      }
+    }
+  }
+  for (int32_t i = 0; i < cnt; ++i) {
+    float v = acc[i];
+    v += __shfl_xor(v, 4, 8);
+    v += __shfl_xor(v, 2, 8);
+    v += __shfl_xor(v, 1, 8);
+    if (l8 == 0) {
+      y[static_cast<size_t>(m0 + i) * y_stride + o] += v * lora_scale;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 16b. SoloSpec Soft-Embedding Draft Block + Weightless RMSNorm (embed_norm convention).
 // fmt: 0 = Q8_0 SOA, 1 = BF16, 2 = F32.
@@ -10633,6 +10760,26 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_copy(
   const int32_t i = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
   if (i >= n_elems) return;
   dst[i] = src[static_cast<size_t>(src_off_elems) + static_cast<size_t>(i)];
+}
+
+// Fused TailFusion accepted-tap copy driven directly from TreeVerify's device path & keep:
+//   last_node = clamp(dev_path[clamp(*dev_keep, 1, V_b) - 1], 0, V_b - 1)
+//   dst[i] = src[(row_base + last_node) * n_elems + i]
+// Grid: ((n_elems + 255) / 256, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_copy_from_path(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int32_t* __restrict__ dev_path,
+    const int32_t* __restrict__ dev_keep,
+    int32_t row_base,
+    int32_t V_b,
+    int32_t n_elems) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (i >= n_elems || V_b <= 0) return;
+  const int32_t kp = max(1, min(V_b, *dev_keep));
+  const int32_t last_node = max(0, min(V_b - 1, dev_path[kp - 1]));
+  const size_t src_off = static_cast<size_t>(row_base + last_node) * static_cast<size_t>(n_elems);
+  dst[i] = src[src_off + static_cast<size_t>(i)];
 }
 
 // In-block soft-embedding refine: converts pass p's top-K logits at row (b*B + j - 1)
