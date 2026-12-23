@@ -104,6 +104,9 @@ struct CliOptions {
   int32_t device_ordinal{0};
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
+  std::string mixa_gguf_path;
+  std::string loop_sidecar_path;
+  int32_t loop_passes{0};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
@@ -163,7 +166,10 @@ void print_usage(const char* argv0) {
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
-      << "  --weights <mxfp4|had128s4|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
+      << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
+      << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
+      << "  --loop-sidecar <path>  Path to Gated Loop Transformer sidecar GGUF (e.g. r22-loop-20-32.gguf)\n"
+      << "  --loop-passes <N>      Override loop pass count 1..16 (default: 0 = sidecar loop.count)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
@@ -352,8 +358,25 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       auto v = need_val(arg);
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
       else if (v == "had128s4") opts.weight_mode = kps::keel::MuseWeightMode::Had128S4;
+      else if (v == "mixa") opts.weight_mode = kps::keel::MuseWeightMode::MixA;
       else if (v == "bf16") opts.weight_mode = kps::keel::MuseWeightMode::Bf16;
-      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, or bf16)"; return false; }
+      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, mixa, or bf16)"; return false; }
+    } else if (arg == "--mixa-gguf" || arg == "--gguf") {
+      auto v = need_val(arg);
+      if (err.empty()) {
+        opts.mixa_gguf_path = std::string(v);
+        opts.weight_mode = kps::keel::MuseWeightMode::MixA;
+      }
+    } else if (arg == "--loop-sidecar") {
+      auto v = need_val(arg);
+      if (err.empty()) opts.loop_sidecar_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--loop-passes") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 16) {
+        err = "invalid --loop-passes (expected 0..16)";
+        return false;
+      }
+      opts.loop_passes = static_cast<int32_t>(n);
     } else if (arg == "--keep-bf16-o-proj") {
       auto v = need_val(arg);
       if (err.empty()) opts.keep_bf16_o_proj = std::string(v);
@@ -7365,6 +7388,7 @@ int main(int argc, char** argv) {
   init_opts.keep_bf16_o_proj = opts.keep_bf16_o_proj;
   init_opts.runtime_loras = opts.runtime_loras;
   init_opts.weight_mode = opts.weight_mode;
+  init_opts.mixa_gguf_path = opts.mixa_gguf_path;
   init_opts.kv_quant = opts.kv_quant;
   init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
   init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
@@ -7377,6 +7401,8 @@ int main(int argc, char** argv) {
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.hsaco_path = opts.hsaco_path;
+  init_opts.loop_sidecar_path = opts.loop_sidecar_path;
+  init_opts.loop_passes = opts.loop_passes;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
     return 1;
