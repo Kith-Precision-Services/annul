@@ -14341,7 +14341,7 @@ class MuseGlimmerEngine {
 #endif
           if (((M == 1 && k_.fitq2_t3_mlp_gu_swiglu_m1 != nullptr) ||
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-               (M > 1 && M <= 32 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16 != nullptr)
+               (M > 1 && M <= 16 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16 != nullptr)
 #else
                (M > 1 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16 != nullptr)
 #endif
