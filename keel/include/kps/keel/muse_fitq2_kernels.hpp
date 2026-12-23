@@ -756,7 +756,7 @@ __device__ __forceinline__ void muse_fitq2_gemv_m1_entry(
 
   constexpr int32_t kWaveWords =
       ((FIXED_CODE == 0) ? 128 : (FIXED_CODE == 1) ? 160 : (FIXED_CODE == 2) ? 192 : 224) + 36;
-  __shared__ alignas(16) uint32_t s_w[8][kWaveWords];
+  alignas(16) __shared__ uint32_t s_w[8][kWaveWords];
   __shared__ float s_part[8][32];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
@@ -845,7 +845,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_muse_fitq2_gemv_m1_pair(
   const int32_t wg_x = static_cast<int32_t>(blockIdx.x);
   if (wg_x >= n_wg0 + n_wg1) return;
 
-  __shared__ alignas(16) uint32_t s_w[8][260];
+  alignas(16) __shared__ uint32_t s_w[8][260];
   __shared__ float s_part[8][32];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
