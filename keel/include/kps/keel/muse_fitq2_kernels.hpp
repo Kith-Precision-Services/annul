@@ -634,7 +634,7 @@ __device__ __forceinline__ void muse_fitq2_rescale_ksup_cuda(
     const int32_t ilo[4],
     const int32_t ihi[4],
     kps::keel::gpu_compat::f32_vec8_t& acc) noexcept {
-  constexpr float kBias = 0.5f;
+  constexpr float kBias = kps::keel::muse_fitq2::kSyAvBiasI8;
   const float2 ds0 = sXds[m_off + gid];
   const float2 ds1 = sXds[m_off + gid + 8];
   if constexpr (CODE_ID == 3) {
