@@ -1062,6 +1062,14 @@ class MuseGlimmerEngine {
       shutdown();
       return false;
     }
+    // The engine's grids and row counts follow the kernels of its own tree. An older cubin has nearly every name, and
+    // would draft on the wrong grid and leave rows 33 to 64 of the head unscored without a word.
+    if (k_.lm_head_2b_score_batch_m64 == nullptr) {
+      err = "MuseGlimmerEngine: this cubin is older than the engine; build it from the same "
+            "keel/src/catalyst_muse_kernels.cu";
+      shutdown();
+      return false;
+    }
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     ze_ = std::make_unique<catalyst_ze::ZeRuntime>();
     catalyst_ze::ZeRuntimeOptions zopts{};
@@ -4996,6 +5004,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* lm_head_1b_score = nullptr;
     const GpuKernelInfo* lm_head_2b_score_gather = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch = nullptr;
+    const GpuKernelInfo* lm_head_2b_score_batch_m64 = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_1sg_m8 = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_1sg_m16 = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_m32 = nullptr;
@@ -5020,6 +5029,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* had128s4_gemv_m1_q8 = nullptr;
     const GpuKernelInfo* had128s4_mlp_gu_swiglu_m1_q8 = nullptr;
     const GpuKernelInfo* had128s4_mlp_gu_swiglu_iu4 = nullptr;
+    const GpuKernelInfo* had128s4_mlp_gu_swiglu_iu4_m128 = nullptr;
+    const GpuKernelInfo* had128s4_wmma128x128_iu4_m128 = nullptr;
     const GpuKernelInfo* had128s4_mlp_gu_swiglu64_iu4 = nullptr;
     const GpuKernelInfo* had128s4_mlp_gu_swiglu64_i8 = nullptr;
     const GpuKernelInfo* had128s4_wmma16_int8 = nullptr;
@@ -5262,6 +5273,7 @@ class MuseGlimmerEngine {
         try_find_sub("k_muse_lm_head_1b_score", k_.lm_head_1b_score) &&
         try_find_sub("k_muse_lm_head_2b_score_gather", k_.lm_head_2b_score_gather) &&
         try_find_sub("k_muse_lm_head_2b_score_batch", k_.lm_head_2b_score_batch) &&
+        (try_find_sub("k_muse_lm_head_2b_score_batch_m64", k_.lm_head_2b_score_batch_m64), true) &&
         try_find_sub("k_muse_lm_head_topk_radix", k_.lm_head_topk_radix) &&
         try_find_sub("k_muse_q8_0_gemv_gather", k_.q8_gemv_gather);
     (void)try_find_sub("k_muse_solospec_sparse_verify", k_.solospec_sparse_verify);
@@ -5503,6 +5515,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_centered_rmsnorm_had128", k_.centered_rmsnorm_had128);
     (void)try_find_sub("k_muse_post_res_pre_norm_had128", k_.post_res_pre_norm_had128);
     (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu_iu4", k_.had128s4_mlp_gu_swiglu_iu4);
+    (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu_iu4_m128", k_.had128s4_mlp_gu_swiglu_iu4_m128);
+    (void)try_find_sub("k_muse_had128s4_wmma128x128_iu4_m128", k_.had128s4_wmma128x128_iu4_m128);
     (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu64_iu4", k_.had128s4_mlp_gu_swiglu64_iu4);
     (void)try_find_sub("k_muse_had128s4_mlp_gu_swiglu64_i8", k_.had128s4_mlp_gu_swiglu64_i8);
     (void)try_find_sub("k_muse_had128s4_wmma64x128_i8", k_.had128s4_wmma64x128_i8);
@@ -6779,7 +6793,7 @@ class MuseGlimmerEngine {
     sl_max_rows_ = static_cast<size_t>(std::max<int32_t>(32, opts_.max_slots));
     logit_cap_ = compute_logit_cap();
     sl_max_out_rows_ = std::max(sl_max_rows_, std::min(logit_cap_, static_cast<size_t>(64)));
-    const size_t score_rows = std::min(sl_max_rows_, static_cast<size_t>(sl_batch_chunk_rows()));
+    const size_t score_rows = std::min(sl_max_out_rows_, static_cast<size_t>(sl_batch_chunk_rows()));
     size_t off = 0;
     auto carve = [&](size_t bytes, size_t& out_off) {
       off = align_up(off, 256u);
@@ -10125,6 +10139,8 @@ class MuseGlimmerEngine {
   int32_t sl_batch_chunk_rows() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (k_.lm_head_2b_score_batch_m32 != nullptr) return 32;
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (k_.q8_wmma32_int8 != nullptr) return 64;
 #else
     if (k_.q8_wmma32_int8 != nullptr) return 32;
 #endif
@@ -10228,7 +10244,10 @@ class MuseGlimmerEngine {
         const uint64_t oi_m = out_ids_va + static_cast<size_t>(m0) * static_cast<size_t>(sl_id_stride_) * sizeof(int32_t);
         const uint64_t oc_m = out_cnt_va + static_cast<size_t>(m0) * sizeof(int32_t);
         const uint64_t om_m = out_margin_va + static_cast<size_t>(m0) * sizeof(float);
-        const GpuKernelInfo* sl_2b_k = k_.lm_head_2b_score_batch;
+        const GpuKernelInfo* sl_2b_k =
+            (mc > 32 && k_.lm_head_2b_score_batch_m64 != nullptr)
+                ? k_.lm_head_2b_score_batch_m64
+                : k_.lm_head_2b_score_batch;
         uint32_t sl_gx = static_cast<uint32_t>((V + 63) / 64);
         uint16_t sl_bx = 128;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -15885,7 +15904,8 @@ class MuseGlimmerEngine {
           }
 #endif
         } else {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
           const bool mlp_can_fuse_base =
               (dl.mlp_gu.kind == DevMatKind::Had128S4H75) &&
               (dl.mlp_down.kind == DevMatKind::Had128S4H75) &&
@@ -15920,12 +15940,22 @@ class MuseGlimmerEngine {
                               kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                               kp.push<float>(iu4_clip, err);
                      });
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+            const GpuKernelInfo* fused_gu_k = k_.had128s4_mlp_gu_swiglu_iu4;
+            const uint32_t fused_gu_gy = static_cast<uint32_t>((M + 63) / 64);
+            const uint16_t fused_gu_bx = 256;
+#else
             const bool use_gu64 = (M <= 64 && k_.had128s4_mlp_gu_swiglu64_iu4 != nullptr);
+            const GpuKernelInfo* fused_gu_k =
+                use_gu64 ? k_.had128s4_mlp_gu_swiglu64_iu4 : k_.had128s4_mlp_gu_swiglu_iu4;
+            const uint32_t fused_gu_gy =
+                static_cast<uint32_t>(use_gu64 ? ((M + 63) / 64) : ((M + 127) / 128));
+            const uint16_t fused_gu_bx = 512;
+#endif
             if (!q_ok ||
-                !emit(use_gu64 ? k_.had128s4_mlp_gu_swiglu64_iu4 : k_.had128s4_mlp_gu_swiglu_iu4,
-                      static_cast<uint32_t>(H / 128),
-                      static_cast<uint32_t>(use_gu64 ? ((M + 63) / 64) : ((M + 127) / 128)), 1,
-                      512, 1, 1,
+                !emit(fused_gu_k,
+                      static_cast<uint32_t>(H / 128), fused_gu_gy, 1,
+                      fused_gu_bx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dl.mlp_gu.va, err) &&
                                kp.push_ptr(dl.mlp_gu.sc_va, err) &&
@@ -17720,8 +17750,13 @@ class MuseGlimmerEngine {
                          kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err) &&
                          kp.push<float>(df_cfg_.rope_theta, err) && kp.push<float>(df_cfg_.rms_norm_eps, err);
                 }) ||
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          !emit(k_.dflash_bidir_attn, static_cast<uint32_t>(df_cfg_.n_heads), 1,
+                1, 128, 1, 1,
+#else
           !emit(k_.dflash_bidir_attn, static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(B_blk),
                 1, 128, 1, 1,
+#endif
                 [&](GpuArgPacker& kp) {
                   return kp.push_ptr(df_va(df_sc_.q_off), err) &&
                          kp.push_ptr(ctx_k, err) && kp.push_ptr(ctx_v, err) &&
@@ -18358,8 +18393,13 @@ class MuseGlimmerEngine {
       if (use_tiled_attn) {
         const uint64_t layer_kp_va = df_layer_kptrs_buf_.va + static_cast<size_t>(l) * 8u * sizeof(uint64_t);
         const uint64_t layer_vp_va = df_layer_vptrs_buf_.va + static_cast<size_t>(l) * 8u * sizeof(uint64_t);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        if (!emit(k_.dflash_bidir_attn_tiled, static_cast<uint32_t>(df_cfg_.n_heads),
+                  static_cast<uint32_t>(C), 1, 128, 1, 1,
+#else
         if (!emit(k_.dflash_bidir_attn_tiled, static_cast<uint32_t>(df_cfg_.n_kv_heads),
                   static_cast<uint32_t>(M_df), 1, 128, 1, 1,
+#endif
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(df_va(df_sc_.q_off), err) &&
                            kp.push_ptr(layer_kp_va, err) && kp.push_ptr(layer_vp_va, err) &&

@@ -760,7 +760,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
   using kps::keel::muse_tree::kMuseMaxSelectorTopK;
   using kps::keel::muse_tree::muse_keyed_gumbel_noise_f64;
 
+#if defined(__CUDACC__)
+  // 63 tree node expansions * 32 top-k edges = 2,016 <= 2,048 -> zero eviction scans!
+  static constexpr int32_t kPoolCap = 2048;
+#else
   static constexpr int32_t kPoolCap = 1024;
+#endif
   __shared__ float    s_cand_sc[kPoolCap];
   __shared__ int32_t  s_cand_tok[kPoolCap];
   __shared__ int16_t  s_cand_parent[kPoolCap];
@@ -863,6 +868,20 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
           float part = 0.0f;
           if (cand >= 0 && cand < a.vocab_size) {
             const uint16_t* sc_row = succ_cb + static_cast<size_t>(cand) * static_cast<size_t>(sel_rank);
+#if defined(__CUDACC__)
+            if (sel_rank == 256 && ((reinterpret_cast<uintptr_t>(sc_row) & 15u) == 0u)) {
+              const uint4 raw = reinterpret_cast<const uint4*>(sc_row)[lane];
+              const int32_t base_r = static_cast<int32_t>(lane) * 8;
+              part = fmaf(s_gated[base_r + 0], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.x & 0xFFFFu)), part);
+              part = fmaf(s_gated[base_r + 1], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.x >> 16u)), part);
+              part = fmaf(s_gated[base_r + 2], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.y & 0xFFFFu)), part);
+              part = fmaf(s_gated[base_r + 3], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.y >> 16u)), part);
+              part = fmaf(s_gated[base_r + 4], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.z & 0xFFFFu)), part);
+              part = fmaf(s_gated[base_r + 5], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.z >> 16u)), part);
+              part = fmaf(s_gated[base_r + 6], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.w & 0xFFFFu)), part);
+              part = fmaf(s_gated[base_r + 7], muse_bf16_to_f32_dev(static_cast<uint16_t>(raw.w >> 16u)), part);
+            } else
+#endif
             for (int32_t c = static_cast<int32_t>(lane); c < sel_rank; c += 32) {
               part = fmaf(s_gated[c], muse_bf16_to_f32_dev(sc_row[c]), part);
             }
