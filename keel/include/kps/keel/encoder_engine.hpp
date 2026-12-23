@@ -233,14 +233,18 @@ class EncoderEngine {
     return true;
   }
 
-  // Test helper: load from an in-memory GGUF buffer (CPU or AQL without tokenizer).
+  // Test helper: load from an in-memory GGUF buffer (optionally with tokenizer).
   [[nodiscard]] bool load_model_from_memory(
       std::span<const uint8_t> bytes,
       const EncoderEngineOptions& opts,
-      std::string& err) {
+      std::string& err,
+      bool load_tokenizer = false) {
     shutdown();
     opts_ = opts;
     if (!load_encoder_from_memory(bytes, model_, err)) return false;
+    if (load_tokenizer) {
+      if (!tokenizer_.load_from_memory(bytes, err)) return false;
+    }
     apply_option_overrides();
     max_seq_ = (opts_.max_seq > 0)
                    ? std::min(opts_.max_seq, model_.cfg.n_ctx)
@@ -315,6 +319,22 @@ class EncoderEngine {
     return forward_ids(ids, out, err);
   }
 
+  [[nodiscard]] bool encode_batch(
+      std::span<const std::string> texts,
+      std::vector<std::vector<float>>& outs,
+      int64_t& total_tokens,
+      std::string& err) {
+    outs.clear();
+    outs.resize(texts.size());
+    total_tokens = 0;
+    for (size_t i = 0; i < texts.size(); ++i) {
+      int32_t ntok = 0;
+      if (!encode_text(texts[i], outs[i], ntok, err)) return false;
+      total_tokens += ntok;
+    }
+    return true;
+  }
+
   [[nodiscard]] bool score_pair(
       std::string_view query,
       std::string_view doc,
@@ -334,6 +354,23 @@ class EncoderEngine {
       return false;
     }
     out_logit = out[0];
+    return true;
+  }
+
+  [[nodiscard]] bool score_batch(
+      std::string_view query,
+      std::span<const std::string> docs,
+      std::vector<float>& out_logits,
+      int64_t& total_tokens,
+      std::string& err) {
+    out_logits.clear();
+    out_logits.resize(docs.size(), 0.0f);
+    total_tokens = 0;
+    for (size_t i = 0; i < docs.size(); ++i) {
+      int32_t ntok = 0;
+      if (!score_pair(query, docs[i], out_logits[i], ntok, err)) return false;
+      total_tokens += ntok;
+    }
     return true;
   }
 
@@ -599,11 +636,8 @@ class EncoderEngine {
     const int32_t d = cfg.hidden;
     const int32_t ff = cfg.ffn_dim;
     const int32_t sd = seq * d;
-    const uint32_t m_tiles = static_cast<uint32_t>((seq + 31) / 32);
-    const uint32_t d_tiles = static_cast<uint32_t>((d + 31) / 32);
-    const uint32_t d3_tiles = static_cast<uint32_t>((3 * d + 31) / 32);
-    const uint32_t ff_tiles = static_cast<uint32_t>((ff + 31) / 32);
-    const uint32_t ff2_tiles = static_cast<uint32_t>((2 * ff + 31) / 32);
+    const uint32_t attn_q_tiles = static_cast<uint32_t>((seq + 7) / 8);
+    const bool use_wmma = (seq >= 16 && k_gemm_wmma_ != nullptr);
     const int32_t tanh_flag = cfg.gelu_tanh_approx ? 1 : 0;
 
     // 1. Embeddings + token_embd_norm.
@@ -636,9 +670,14 @@ class EncoderEngine {
                        })) return false;
 
     auto gemm = [&](uint64_t x_va, uint64_t w_va, uint64_t b_va, uint64_t y_va,
-                    int32_t k, int32_t n, uint32_t n_tiles,
+                    int32_t k, int32_t n,
                     const GgufTensorView* w_tv, const GgufTensorView* b_tv) {
-      return push_dispatch(k_gemm_, n_tiles, m_tiles, 1u, 16u, 16u, 1u,
+      const catalyst::AqlKernelInfo* kern = use_wmma ? k_gemm_wmma_ : k_gemm_;
+      const uint32_t gx = use_wmma ? static_cast<uint32_t>((n + 63) / 64)
+                                   : static_cast<uint32_t>((n + 7) / 8);
+      const uint32_t gy = use_wmma ? static_cast<uint32_t>((seq + 63) / 64)
+                                   : static_cast<uint32_t>((seq + 3) / 4);
+      return push_dispatch(kern, gx, gy, 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(x_va, err) &&
                                     p.push_ptr(w_va, err) &&
@@ -657,13 +696,13 @@ class EncoderEngine {
       const auto& lw = model_.layers[static_cast<size_t>(l)];
       const auto& dly = dev_layers_[static_cast<size_t>(l)];
       if (cfg.arch == EncoderArchKind::Bert) {
-        if (!gemm(buf_h_.va, dly.q_w, dly.q_b, buf_q_.va, d, d, d_tiles, lw.attn_q_w, lw.attn_q_b) ||
-            !gemm(buf_h_.va, dly.k_w, dly.k_b, buf_k_.va, d, d, d_tiles, lw.attn_k_w, lw.attn_k_b) ||
-            !gemm(buf_h_.va, dly.v_w, dly.v_b, buf_v_.va, d, d, d_tiles, lw.attn_v_w, lw.attn_v_b)) {
+        if (!gemm(buf_h_.va, dly.q_w, dly.q_b, buf_q_.va, d, d, lw.attn_q_w, lw.attn_q_b) ||
+            !gemm(buf_h_.va, dly.k_w, dly.k_b, buf_k_.va, d, d, lw.attn_k_w, lw.attn_k_b) ||
+            !gemm(buf_h_.va, dly.v_w, dly.v_b, buf_v_.va, d, d, lw.attn_v_w, lw.attn_v_b)) {
           return false;
         }
-        if (!push_dispatch(k_attn_, static_cast<uint32_t>(seq),
-                           static_cast<uint32_t>(cfg.n_heads), 1u, 32u, 1u, 1u,
+        if (!push_dispatch(k_attn_, attn_q_tiles,
+                           static_cast<uint32_t>(cfg.n_heads), 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(buf_q_.va, err) &&
                                     p.push_ptr(buf_k_.va, err) &&
@@ -675,7 +714,7 @@ class EncoderEngine {
                                     p.push<int32_t>(d, err) &&
                                     p.push<int32_t>(0, err);
                            })) return false;
-        if (!gemm(buf_attn_.va, dly.o_w, dly.o_b, buf_tmp_.va, d, d, d_tiles, lw.attn_o_w, lw.attn_o_b)) {
+        if (!gemm(buf_attn_.va, dly.o_w, dly.o_b, buf_tmp_.va, d, d, lw.attn_o_w, lw.attn_o_b)) {
           return false;
         }
         if (!push_dispatch(k_ln_, static_cast<uint32_t>(seq), 1u, 1u, 256u, 1u, 1u,
@@ -692,7 +731,7 @@ class EncoderEngine {
                                     p.push<int32_t>(is_f16(lw.attn_out_norm_b), err);
                            })) return false;
         if (!gemm(buf_norm_.va, dly.ffn_up_w, dly.ffn_up_b, buf_ffn_act_.va,
-                  d, ff, ff_tiles, lw.ffn_up_w, lw.ffn_up_b)) return false;
+                  d, ff, lw.ffn_up_w, lw.ffn_up_b)) return false;
         if (!push_dispatch(k_gelu_, static_cast<uint32_t>((seq * ff + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(buf_ffn_act_.va, err) &&
@@ -700,7 +739,7 @@ class EncoderEngine {
                                     p.push<int32_t>(tanh_flag, err);
                            })) return false;
         if (!gemm(buf_ffn_act_.va, dly.ffn_down_w, dly.ffn_down_b, buf_tmp_.va,
-                  ff, d, d_tiles, lw.ffn_down_w, lw.ffn_down_b)) return false;
+                  ff, d, lw.ffn_down_w, lw.ffn_down_b)) return false;
         if (!push_dispatch(k_ln_, static_cast<uint32_t>(seq), 1u, 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(buf_tmp_.va, err) &&
@@ -732,7 +771,7 @@ class EncoderEngine {
                              })) return false;
           attn_in_va = buf_norm_.va;
         }
-        if (!gemm(attn_in_va, dly.qkv_w, 0ull, buf_qkv_.va, d, 3 * d, d3_tiles, lw.attn_qkv_w, nullptr)) {
+        if (!gemm(attn_in_va, dly.qkv_w, 0ull, buf_qkv_.va, d, 3 * d, lw.attn_qkv_w, nullptr)) {
           return false;
         }
         if (!push_dispatch(k_rope_, static_cast<uint32_t>(seq),
@@ -747,8 +786,8 @@ class EncoderEngine {
         const int32_t swa_half = (opts_.swa_window_override >= 0)
                                      ? (cfg.layer_is_global(l) ? 0 : opts_.swa_window_override / 2)
                                      : cfg.layer_swa_half_window(l);
-        if (!push_dispatch(k_attn_, static_cast<uint32_t>(seq),
-                           static_cast<uint32_t>(cfg.n_heads), 1u, 32u, 1u, 1u,
+        if (!push_dispatch(k_attn_, attn_q_tiles,
+                           static_cast<uint32_t>(cfg.n_heads), 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(buf_qkv_.va, err) &&
                                     p.push_ptr(buf_qkv_.va + static_cast<uint64_t>(d) * 4u, err) &&
@@ -760,7 +799,7 @@ class EncoderEngine {
                                     p.push<int32_t>(3 * d, err) &&
                                     p.push<int32_t>(swa_half, err);
                            })) return false;
-        if (!gemm(buf_attn_.va, dly.o_w, 0ull, buf_tmp_.va, d, d, d_tiles, lw.attn_o_w, nullptr)) {
+        if (!gemm(buf_attn_.va, dly.o_w, 0ull, buf_tmp_.va, d, d, lw.attn_o_w, nullptr)) {
           return false;
         }
         if (!push_dispatch(k_add_, static_cast<uint32_t>((sd + 255) / 256), 1u, 1u, 256u, 1u, 1u,
@@ -784,7 +823,7 @@ class EncoderEngine {
                                     p.push<int32_t>(0, err);
                            })) return false;
         if (!gemm(buf_norm_.va, dly.ffn_up_w, 0ull, buf_ffn_up_.va,
-                  d, 2 * ff, ff2_tiles, lw.ffn_up_w, nullptr)) return false;
+                  d, 2 * ff, lw.ffn_up_w, nullptr)) return false;
         if (!push_dispatch(k_geglu_, static_cast<uint32_t>((ff + 255) / 256),
                            static_cast<uint32_t>(seq), 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
@@ -795,7 +834,7 @@ class EncoderEngine {
                                     p.push<int32_t>(tanh_flag, err);
                            })) return false;
         if (!gemm(buf_ffn_act_.va, dly.ffn_down_w, 0ull, buf_tmp_.va,
-                  ff, d, d_tiles, lw.ffn_down_w, nullptr)) return false;
+                  ff, d, lw.ffn_down_w, nullptr)) return false;
         if (!push_dispatch(k_add_, static_cast<uint32_t>((sd + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                            [&](catalyst::KernargPacker& p) {
                              return p.push_ptr(buf_h_.va, err) &&
@@ -828,7 +867,7 @@ class EncoderEngine {
     int32_t out_len = cfg.output_dim();
     if (cfg.pooling == EncoderPoolingKind::SpladeMlm) {
       if (!gemm(final_h_va, va_cls_w_, va_cls_b_, buf_norm_.va,
-                d, d, d_tiles, model_.cls_w, model_.cls_b)) return false;
+                d, d, model_.cls_w, model_.cls_b)) return false;
       if (!push_dispatch(k_gelu_, static_cast<uint32_t>((sd + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                          [&](catalyst::KernargPacker& p) {
                            return p.push_ptr(buf_norm_.va, err) &&
@@ -956,6 +995,11 @@ class EncoderEngine {
       err = "--hsaco <encoder_gfx1151.hsaco> required for Catalyst-AQL";
       return false;
     }
+    if (model_.cfg.head_dim > 128) {
+      err = "Catalyst-AQL encoder attention requires head_dim <= 128, got " +
+            std::to_string(model_.cfg.head_dim);
+      return false;
+    }
     catalyst::KfdRuntimeConfig rcfg{};
     rcfg.device_ordinal = opts_.device_ordinal;
     rcfg.queue_ring_packets = 4096;
@@ -975,13 +1019,14 @@ class EncoderEngine {
     k_ln_ = hsaco_.find_kernel("enc_layernorm_f32");
     k_add_ = hsaco_.find_kernel("enc_residual_add_f32");
     k_gemm_ = hsaco_.find_kernel("enc_gemm_f16_f32");
+    k_gemm_wmma_ = hsaco_.find_kernel("enc_gemm_f16_f32_wmma");
     k_rope_ = hsaco_.find_kernel("enc_rope_neox_qkv_f32");
     k_attn_ = hsaco_.find_kernel("enc_bidir_attn_f32");
     k_gelu_ = hsaco_.find_kernel("enc_gelu_f32");
     k_geglu_ = hsaco_.find_kernel("enc_geglu_f32");
     k_pool_ = hsaco_.find_kernel("enc_pool_f32");
     k_splade_ = hsaco_.find_kernel("enc_splade_pool_f32");
-    if (!k_embed_ || !k_ln_ || !k_add_ || !k_gemm_ || !k_rope_ ||
+    if (!k_embed_ || !k_ln_ || !k_add_ || !k_gemm_ || !k_gemm_wmma_ || !k_rope_ ||
         !k_attn_ || !k_gelu_ || !k_geglu_ || !k_pool_ || !k_splade_) {
       err = "encoder_gfx1151.hsaco missing one or more required kernels";
       shutdown();
@@ -1103,6 +1148,7 @@ class EncoderEngine {
   const catalyst::AqlKernelInfo* k_ln_ = nullptr;
   const catalyst::AqlKernelInfo* k_add_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemm_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemm_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_rope_ = nullptr;
   const catalyst::AqlKernelInfo* k_attn_ = nullptr;
   const catalyst::AqlKernelInfo* k_gelu_ = nullptr;

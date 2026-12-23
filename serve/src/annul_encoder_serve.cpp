@@ -7,22 +7,16 @@
 // Catalyst-AQL (gfx1151) or exact FP32 CPU reference.
 
 #include "kps/keel/encoder_engine.hpp"
-#include "kps/keel/native_json_wire.hpp"
+#include "kps/keel/encoder_http_wire.hpp"
 #include "kps/serve/http_edge.hpp"
 
-#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
-#include <iomanip>
 #include <iostream>
-#include <numeric>
-#include <sstream>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace {
 
@@ -34,46 +28,10 @@ void handle_signal(int) noexcept {
   }
 }
 
-std::string json_esc(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 4u);
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20u) {
-          static constexpr char kHex[] = "0123456789abcdef";
-          out += "\\u00";
-          out.push_back(kHex[(c >> 4u) & 0xFu]);
-          out.push_back(kHex[c & 0xFu]);
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-    }
-  }
-  return out;
-}
-
-void append_float_json(std::string& out, float v) {
-  if (!std::isfinite(v)) {
-    out += "0";
-    return;
-  }
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), "%.7g", static_cast<double>(v));
-  out += buf;
-}
-
-kps::serve::ChatPathResult json_error(int status, std::string_view msg) {
+kps::serve::ChatPathResult to_chat_result(kps::keel::encoder::wire::WireResponse&& wr) {
   kps::serve::ChatPathResult r;
-  r.http_status = status;
-  r.body = "{\"error\":{\"message\":\"" + json_esc(msg) + "\"}}";
+  r.http_status = wr.http_status;
+  r.body = std::move(wr.body);
   return r;
 }
 
@@ -211,127 +169,27 @@ int main(int argc, char** argv) {
   kps::serve::HttpEdge edge(edge_cfg);
 
   edge.set_health_handler([&]() {
-    return std::string("{\"status\":\"ok\",\"arch\":\"") + json_esc(cfg.arch_name) +
+    return std::string("{\"status\":\"ok\",\"arch\":\"") +
+           kps::keel::encoder::wire::json_esc(cfg.arch_name) +
            "\",\"pooling\":\"" + pool_str + "\",\"device\":\"" + engine.device_name() +
            "\",\"max_seq\":" + std::to_string(engine.max_seq()) +
            ",\"output_dim\":" + std::to_string(cfg.output_dim()) + "}";
   });
 
   edge.set_models_handler([&]() {
-    return std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") + json_esc(model_id) +
+    return std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") +
+           kps::keel::encoder::wire::json_esc(model_id) +
            "\",\"object\":\"model\",\"owned_by\":\"annul\"}]}";
   });
 
   edge.set_embeddings_request_handler([&](kps::serve::HttpRequest&& req) {
-    try {
-      const auto fields = kps::keel::native_json_wire::object(req.body_view());
-      const auto it = fields.find("input");
-      if (it == fields.end()) return json_error(400, "missing 'input' field");
-      std::vector<std::string> inputs;
-      std::string_view iv = it->second;
-      if (!iv.empty() && iv.front() == '"') {
-        inputs.push_back(kps::keel::native_json_wire::string(iv));
-      } else if (!iv.empty() && iv.front() == '[') {
-        for (const auto elem : kps::keel::native_json_wire::array(iv)) {
-          inputs.push_back(kps::keel::native_json_wire::string(elem));
-        }
-      } else {
-        return json_error(400, "'input' must be a string or string array");
-      }
-      if (inputs.empty()) return json_error(400, "'input' must not be empty");
-
-      int64_t total_tokens = 0;
-      std::string out = "{\"model\":\"" + json_esc(model_id) + "\",\"object\":\"list\",\"data\":[";
-      std::vector<float> vec;
-      for (size_t i = 0; i < inputs.size(); ++i) {
-        int32_t ntok = 0;
-        std::string run_err;
-        if (!engine.encode_text(inputs[i], vec, ntok, run_err)) {
-          return json_error(500, run_err);
-        }
-        total_tokens += ntok;
-        if (i > 0) out += ",";
-        out += "{\"object\":\"embedding\",\"index\":" + std::to_string(i) + ",\"embedding\":[";
-        for (size_t j = 0; j < vec.size(); ++j) {
-          if (j > 0) out += ",";
-          append_float_json(out, vec[j]);
-        }
-        out += "]}";
-      }
-      out += "],\"usage\":{\"prompt_tokens\":" + std::to_string(total_tokens) +
-             ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";
-
-      kps::serve::ChatPathResult r;
-      r.http_status = 200;
-      r.body = std::move(out);
-      return r;
-    } catch (const std::exception& e) {
-      return json_error(400, e.what());
-    }
+    return to_chat_result(
+        kps::keel::encoder::wire::handle_embeddings_json(engine, model_id, req.body_view()));
   });
 
   edge.set_rerank_request_handler([&](kps::serve::HttpRequest&& req) {
-    try {
-      const auto fields = kps::keel::native_json_wire::object(req.body_view());
-      const auto qit = fields.find("query");
-      if (qit == fields.end()) return json_error(400, "missing 'query' field");
-      const std::string query = kps::keel::native_json_wire::string(qit->second);
-
-      auto dit = fields.find("documents");
-      if (dit == fields.end()) dit = fields.find("texts");
-      if (dit == fields.end()) return json_error(400, "missing 'documents' or 'texts' array");
-      std::vector<std::string> docs;
-      for (const auto elem : kps::keel::native_json_wire::array(dit->second)) {
-        docs.push_back(kps::keel::native_json_wire::string(elem));
-      }
-      if (docs.empty()) return json_error(400, "'documents' must not be empty");
-
-      size_t top_n = docs.size();
-      if (const auto tit = fields.find("top_n"); tit != fields.end()) {
-        top_n = std::min(docs.size(),
-                         static_cast<size_t>(kps::keel::native_json_wire::unsigned_integer(
-                             tit->second, "top_n")));
-      }
-
-      struct Scored {
-        size_t index;
-        float score;
-      };
-      std::vector<Scored> scored;
-      scored.reserve(docs.size());
-      int64_t total_tokens = 0;
-      for (size_t i = 0; i < docs.size(); ++i) {
-        float sc = 0.0f;
-        int32_t ntok = 0;
-        std::string run_err;
-        if (!engine.score_pair(query, docs[i], sc, ntok, run_err)) {
-          return json_error(500, run_err);
-        }
-        total_tokens += ntok;
-        scored.push_back({i, sc});
-      }
-      std::stable_sort(scored.begin(), scored.end(),
-                       [](const Scored& a, const Scored& b) { return a.score > b.score; });
-
-      std::string out = "{\"model\":\"" + json_esc(model_id) +
-                        "\",\"object\":\"list\",\"usage\":{\"prompt_tokens\":" +
-                        std::to_string(total_tokens) + ",\"total_tokens\":" +
-                        std::to_string(total_tokens) + "},\"results\":[";
-      for (size_t i = 0; i < top_n; ++i) {
-        if (i > 0) out += ",";
-        out += "{\"index\":" + std::to_string(scored[i].index) + ",\"relevance_score\":";
-        append_float_json(out, scored[i].score);
-        out += "}";
-      }
-      out += "]}";
-
-      kps::serve::ChatPathResult r;
-      r.http_status = 200;
-      r.body = std::move(out);
-      return r;
-    } catch (const std::exception& e) {
-      return json_error(400, e.what());
-    }
+    return to_chat_result(
+        kps::keel::encoder::wire::handle_rerank_json(engine, model_id, req.body_view()));
   });
 
   if (!edge.start(&err)) {

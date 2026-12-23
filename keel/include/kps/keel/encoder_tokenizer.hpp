@@ -68,6 +68,25 @@ class EncoderTokenizer {
     }
   }
 
+  // Load tokenizer directly from an in-memory GGUF buffer (supports t5, bert, gpt2).
+  [[nodiscard]] bool load_from_memory(std::span<const uint8_t> bytes, std::string& err) {
+    try {
+      if (!parse_gguf_tok_metadata(bytes, err)) return false;
+      if (kind_ == EncoderTokKind::Gpt2Bpe) {
+        finalize_tokenizer_table(&bpe_);
+        if (!bpe_.loaded || !bpe_.encode_ready) {
+          err = "failed to initialize in-memory GPT-2/ModernBERT BPE tokenizer: " + bpe_.note;
+          return false;
+        }
+      }
+      loaded_ = true;
+      return true;
+    } catch (const std::exception& e) {
+      err = e.what();
+      return false;
+    }
+  }
+
   [[nodiscard]] bool loaded() const noexcept { return loaded_; }
 
   [[nodiscard]] std::vector<int32_t> encode_raw(std::string_view text) const {
@@ -101,6 +120,9 @@ class EncoderTokenizer {
     if (body.size() > max_body) body.resize(max_body);
     ids.insert(ids.end(), body.begin(), body.end());
     if (add_eos_) ids.push_back(eos_id_);
+    if (static_cast<int32_t>(ids.size()) > max_seq) {
+      ids.resize(static_cast<size_t>(max_seq));
+    }
     return ids;
   }
 
@@ -126,6 +148,9 @@ class EncoderTokenizer {
     if (add_sep_) ids.push_back(sep_id_);
     ids.insert(ids.end(), d.begin(), d.end());
     if (add_eos_) ids.push_back(eos_id_);
+    if (static_cast<int32_t>(ids.size()) > max_seq) {
+      ids.resize(static_cast<size_t>(max_seq));
+    }
     return ids;
   }
 
@@ -195,8 +220,16 @@ class EncoderTokenizer {
     const uint64_t n_kv = r.read_le<uint64_t>();
 
     std::string tok_model;
+    std::string tok_pre;
+    std::vector<std::string> merges;
     bool sep_known = false;
     bool eos_known = false;
+
+    tokens_.clear();
+    scores_.clear();
+    token_types_.clear();
+    piece_to_id_.clear();
+    bpe_ = {};
 
     for (uint64_t i = 0; i < n_kv; ++i) {
       const std::string key = r.read_str();
@@ -204,6 +237,8 @@ class EncoderTokenizer {
 
       if (key == "tokenizer.ggml.model" && vt == 8u) {
         tok_model = r.read_str();
+      } else if (key == "tokenizer.ggml.pre" && vt == 8u) {
+        tok_pre = r.read_str();
       } else if (key == "tokenizer.ggml.tokens" && vt == 9u) {
         const uint32_t at = r.read_le<uint32_t>();
         const uint64_t n = r.read_le<uint64_t>();
@@ -211,6 +246,13 @@ class EncoderTokenizer {
         tokens_.clear();
         tokens_.reserve(static_cast<size_t>(n));
         for (uint64_t j = 0; j < n; ++j) tokens_.push_back(r.read_str());
+      } else if (key == "tokenizer.ggml.merges" && vt == 9u) {
+        const uint32_t at = r.read_le<uint32_t>();
+        const uint64_t n = r.read_le<uint64_t>();
+        if (at != 8u) { err = "tokenizer.ggml.merges must be string array"; return false; }
+        merges.clear();
+        merges.reserve(static_cast<size_t>(n));
+        for (uint64_t j = 0; j < n; ++j) merges.push_back(r.read_str());
       } else if (key == "tokenizer.ggml.scores" && vt == 9u) {
         const uint32_t at = r.read_le<uint32_t>();
         const uint64_t n = r.read_le<uint64_t>();
@@ -298,14 +340,41 @@ class EncoderTokenizer {
       if (tokens_.empty()) { err = "bert tokenizer missing tokens"; return false; }
       piece_to_id_.reserve(tokens_.size() * 2u);
       wp_sp_prefix_ = false;
+      bool has_upper_word = false;
       for (size_t i = 0; i < tokens_.size(); ++i) {
-        piece_to_id_.emplace(tokens_[i], static_cast<int32_t>(i));
-        if (!wp_sp_prefix_ && tokens_[i].rfind("\xE2\x96\x81", 0) == 0) {
+        const auto& tk = tokens_[i];
+        piece_to_id_.emplace(tk, static_cast<int32_t>(i));
+        if (!wp_sp_prefix_ && tk.rfind("\xE2\x96\x81", 0) == 0) {
           wp_sp_prefix_ = true;
         }
+        if (!has_upper_word && !tk.empty() && tk.front() != '[') {
+          for (unsigned char ch : tk) {
+            if (ch >= 'A' && ch <= 'Z') { has_upper_word = true; break; }
+          }
+        }
       }
+      bert_lowercase_ = !has_upper_word;
+      bert_strip_accents_ = !has_upper_word;
     } else if (tok_model == "gpt2") {
       kind_ = EncoderTokKind::Gpt2Bpe;
+      bpe_.model = tok_model;
+      bpe_.pre = tok_pre;
+      bpe_.tokens = std::move(tokens_);
+      bpe_.token_types.reserve(token_types_.size());
+      for (int32_t tt : token_types_) {
+        bpe_.token_types.push_back(static_cast<uint8_t>(tt & 0xFF));
+      }
+      bpe_.n_merges = merges.size();
+      bpe_.bpe_ranks.reserve(merges.size() * 2u);
+      for (size_t mi = 0; mi < merges.size(); ++mi) {
+        bpe_.bpe_ranks.emplace(std::move(merges[mi]), static_cast<int>(mi));
+      }
+      bpe_.bos_id = static_cast<uint64_t>(bos_id_);
+      bpe_.eos_id = static_cast<uint64_t>(eos_id_);
+      bpe_.pad_id = static_cast<uint64_t>(pad_id_);
+      bpe_.unk_id = static_cast<uint64_t>(unk_id_);
+      bpe_.bos_known = true;
+      bpe_.eos_known = eos_known;
       tokens_.clear();
       scores_.clear();
       token_types_.clear();
@@ -341,9 +410,23 @@ class EncoderTokenizer {
     return 0xFFFDu;
   }
 
+  static bool is_unicode_ws(uint32_t cp) noexcept {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' ||
+           cp == '\v' || cp == '\f' || cp == 0x00A0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u ||
+           cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+  }
+
   static bool is_bert_punct(uint32_t cp) noexcept {
     if ((cp >= 33u && cp <= 47u) || (cp >= 58u && cp <= 64u) ||
         (cp >= 91u && cp <= 96u) || (cp >= 123u && cp <= 126u)) {
+      return true;
+    }
+    if ((cp >= 0x2010u && cp <= 0x2027u) || (cp >= 0x2030u && cp <= 0x205Eu) ||
+        (cp >= 0x3001u && cp <= 0x303Fu) || (cp >= 0xFF01u && cp <= 0xFF0Fu) ||
+        (cp >= 0xFF1Au && cp <= 0xFF20u) || (cp >= 0xFF3Bu && cp <= 0xFF40u) ||
+        (cp >= 0xFF5Bu && cp <= 0xFF65u) || cp == 0x00A1u || cp == 0x00ABu ||
+        cp == 0x00B7u || cp == 0x00BBu || cp == 0x00BFu) {
       return true;
     }
     return false;
@@ -351,11 +434,47 @@ class EncoderTokenizer {
 
   static bool is_cjk(uint32_t cp) noexcept {
     return (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
-           (cp >= 0x20000u && cp <= 0x2A6DFu) || (cp >= 0xF900u && cp <= 0xFAFFu);
+           (cp >= 0x20000u && cp <= 0x2A6DFu) || (cp >= 0x2A700u && cp <= 0x2CEAFu) ||
+           (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0x2F800u && cp <= 0x2FA1Fu);
+  }
+
+  static bool is_combining_accent(uint32_t cp) noexcept {
+    return (cp >= 0x0300u && cp <= 0x036Fu);
+  }
+
+  // NFD accent-strip + lowercase for common Latin-1 precomposed codepoints.
+  // Returns ASCII base char or 0 if not a decomposable Latin-1 accented letter.
+  static char strip_latin1_accent_lower(uint32_t cp) noexcept {
+    switch (cp) {
+      case 0x00C0u: case 0x00C1u: case 0x00C2u: case 0x00C3u: case 0x00C4u: case 0x00C5u:
+      case 0x00E0u: case 0x00E1u: case 0x00E2u: case 0x00E3u: case 0x00E4u: case 0x00E5u:
+        return 'a';
+      case 0x00C7u: case 0x00E7u:
+        return 'c';
+      case 0x00C8u: case 0x00C9u: case 0x00CAu: case 0x00CBu:
+      case 0x00E8u: case 0x00E9u: case 0x00EAu: case 0x00EBu:
+        return 'e';
+      case 0x00CCu: case 0x00CDu: case 0x00CEu: case 0x00CFu:
+      case 0x00ECu: case 0x00EDu: case 0x00EEu: case 0x00EFu:
+        return 'i';
+      case 0x00D1u: case 0x00F1u:
+        return 'n';
+      case 0x00D2u: case 0x00D3u: case 0x00D4u: case 0x00D5u: case 0x00D6u:
+      case 0x00F2u: case 0x00F3u: case 0x00F4u: case 0x00F5u: case 0x00F6u:
+        return 'o';
+      case 0x00D9u: case 0x00DAu: case 0x00DBu: case 0x00DCu:
+      case 0x00F9u: case 0x00FAu: case 0x00FBu: case 0x00FCu:
+        return 'u';
+      case 0x00DDu: case 0x00FDu: case 0x00FFu:
+        return 'y';
+      default:
+        return 0;
+    }
   }
 
   [[nodiscard]] std::vector<int32_t> encode_wordpiece(std::string_view text) const {
-    // 1. BertNormalizer: clean control chars, pad CJK, lowercase ASCII, split ws/punct.
+    // 1. BertNormalizer: clean control chars, strip combining/Latin-1 accents (uncased),
+    //    pad CJK, lowercase (uncased), split Unicode ws/punct.
     std::vector<std::string> words;
     std::string cur;
     auto flush = [&]() {
@@ -368,11 +487,15 @@ class EncoderTokenizer {
     while (pos < text.size()) {
       const size_t start = pos;
       const uint32_t cp = next_utf8(text, pos);
-      if (cp == 0u || cp == 0xFFFDu || (cp < 0x20u && cp != '\t' && cp != '\n' && cp != '\r')) {
+      if (cp == 0u || cp == 0xFFFDu ||
+          (cp < 0x20u && cp != '\t' && cp != '\n' && cp != '\r' && cp != '\v' && cp != '\f')) {
         continue;
       }
-      if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') {
+      if (is_unicode_ws(cp)) {
         flush();
+        continue;
+      }
+      if (bert_strip_accents_ && is_combining_accent(cp)) {
         continue;
       }
       if (is_cjk(cp)) {
@@ -382,10 +505,16 @@ class EncoderTokenizer {
       }
       if (is_bert_punct(cp)) {
         flush();
-        words.emplace_back(1u, static_cast<char>(cp));
+        words.emplace_back(text.substr(start, pos - start));
         continue;
       }
-      if (cp >= 'A' && cp <= 'Z') {
+      if (bert_strip_accents_) {
+        if (const char base = strip_latin1_accent_lower(cp); base != 0) {
+          cur.push_back(base);
+          continue;
+        }
+      }
+      if (bert_lowercase_ && cp >= 'A' && cp <= 'Z') {
         cur.push_back(static_cast<char>(cp - 'A' + 'a'));
       } else {
         cur.append(text.substr(start, pos - start));
@@ -418,7 +547,7 @@ class EncoderTokenizer {
             piece = (start > 0u) ? ("##" + w.substr(start, end - start))
                                  : w.substr(start, end - start);
           }
-          const auto it = piece_to_id_.find(piece);
+          const auto it = piece_to_id_.find(std::string_view(piece));
           if (it != piece_to_id_.end()) {
             found = it->second;
             break;
@@ -450,19 +579,22 @@ class EncoderTokenizer {
     norm.reserve(text.size() + 8u);
     if (add_space_prefix_) norm.append(kSpSpace);
     bool prev_ws = true;
-    for (size_t i = 0; i < text.size(); ++i) {
-      const char c = text[i];
-      const bool is_ws = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
-      if (is_ws) {
+    bool seen_non_ws = false;
+    size_t pos = 0;
+    while (pos < text.size()) {
+      const size_t start = pos;
+      const uint32_t cp = next_utf8(text, pos);
+      if (is_unicode_ws(cp)) {
         if (remove_extra_ws_ && prev_ws) continue;
         norm.append(kSpSpace);
         prev_ws = true;
       } else {
-        norm.push_back(c);
+        norm.append(text.substr(start, pos - start));
         prev_ws = false;
+        seen_non_ws = true;
       }
     }
-    if (norm.empty()) return {};
+    if (norm.empty() || (remove_extra_ws_ && !seen_non_ws)) return {};
     // Trim trailing lone space marker produced by trailing whitespace when removing extra ws.
     if (remove_extra_ws_ && norm.size() > kSpSpace.size() &&
         std::string_view(norm).ends_with(kSpSpace)) {
@@ -489,7 +621,7 @@ class EncoderTokenizer {
       const size_t limit = std::min(n, i + max_piece_bytes_);
 
       for (size_t j = cp_end; j <= limit; ) {
-        const auto it = piece_to_id_.find(std::string(sv.substr(i, j - i)));
+        const auto it = piece_to_id_.find(sv.substr(i, j - i));
         if (it != piece_to_id_.end()) {
           const int32_t id = it->second;
           const float sc = (id >= 0 && static_cast<size_t>(id) < scores_.size())
@@ -532,6 +664,19 @@ class EncoderTokenizer {
     return out;
   }
 
+  struct TransparentStrHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+  struct TransparentStrEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+      return a == b;
+    }
+  };
+
   bool loaded_ = false;
   EncoderTokKind kind_ = EncoderTokKind::Unigram;
   int32_t bos_id_ = 0;
@@ -545,13 +690,15 @@ class EncoderTokenizer {
   bool add_space_prefix_ = true;
   bool remove_extra_ws_ = true;
   bool wp_sp_prefix_ = false;
+  bool bert_lowercase_ = true;
+  bool bert_strip_accents_ = true;
   float unk_score_ = -20.0f;
   size_t max_piece_bytes_ = 1u;
 
   std::vector<std::string> tokens_;
   std::vector<float> scores_;
   std::vector<int32_t> token_types_;
-  std::unordered_map<std::string, int32_t> piece_to_id_;
+  std::unordered_map<std::string, int32_t, TransparentStrHash, TransparentStrEq> piece_to_id_;
   std::array<int32_t, 256> byte_tok_{[]() {
     std::array<int32_t, 256> a{};
     a.fill(-1);
