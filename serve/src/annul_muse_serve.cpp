@@ -98,6 +98,7 @@ struct CliOptions {
   std::string alias{"muse-glimmer-1.5"};
   int32_t ctx{131072};
   int32_t max_batch{512};
+  bool max_batch_set{false};
   int32_t slots{4};
   bool slots_set{false};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
@@ -202,7 +203,7 @@ void print_usage(const char* argv0) {
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
       << "  --draft-with-tools     Draft for requests that offer tools too, each word judged by the tool rule (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
-      << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
+      << "  --max-batch <N>        Max prefill chunk rows (default: 512, auto 2048 on >=40 GiB AQL)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: "
       << kps::keel::kDefaultSlotIdleTtlS << ")\n"
@@ -528,6 +529,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--max-batch") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 4096) { err = "invalid --max-batch"; return false; }
       opts.max_batch = static_cast<int32_t>(n);
+      opts.max_batch_set = true;
     } else if (arg == "--slots") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
@@ -8115,6 +8117,21 @@ int main(int argc, char** argv) {
   kps::keel::MuseInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
+  if (!opts.max_batch_set) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    // Large UMA hosts (>=40 GiB MemAvailable): default max_batch=2048 (~1.25 GiB scratch)
+    // cuts 32k weight DRAM reads 4x versus 512-row chunks.
+    std::ifstream mifs("/proc/meminfo");
+    std::string mk, mu;
+    uint64_t mkb = 0;
+    while (mifs >> mk >> mkb >> mu) {
+      if (mk == "MemAvailable:" && mu == "kB") {
+        if (mkb >= 40ull * 1024ull * 1024ull) opts.max_batch = 2048;
+        break;
+      }
+    }
+#endif
+  }
   init_opts.max_batch = opts.max_batch;
   const int32_t want_linear_rows = std::max(
       opts.ink_prompt_reuse ? opts.ink_prompt_max_verify : 0,
