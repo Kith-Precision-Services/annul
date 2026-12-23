@@ -1493,6 +1493,77 @@ void test_catalyst_gov_telemetry() {
   fs::remove_all(root, ec);
 }
 
+void test_discrete_vram_private_flags_and_chained_agent_fences() {
+  using namespace kps::keel::catalyst;
+  // 1. Verify DeviceLocal drops kAllocMemFlagPublic on discrete ReBAR GPUs while HostStaging stays GTT.
+  KfdTopologyNode disc{};
+  disc.unique_id = 0x123456789abcdef0ull;
+  disc.vis_vram_bytes = 32ull << 30;
+  assert(disc.is_discrete_vram());
+  KfdTopologyNode apu{};
+  apu.unique_id = 0ull;
+  apu.vis_vram_bytes = 1ull << 30;
+  assert(!apu.is_discrete_vram());
+
+  MockKfdState mock;
+  auto ops = mock.make_ops();
+  auto base_topo = ops.discover_topology_fn;
+  ops.discover_topology_fn = [base_topo, disc](std::string& e) -> std::vector<KfdTopologyNode> {
+    auto nodes = base_topo(e);
+    for (auto& n : nodes) {
+      n.gfx_target_version = 120001;
+      n.unique_id = disc.unique_id;
+      n.vis_vram_bytes = disc.vis_vram_bytes;
+    }
+    return nodes;
+  };
+  KfdRuntimeConfig cfg{};
+  cfg.probe_ext_coherent = false;
+  KfdRuntime rt(cfg, ops);
+  std::string err;
+  assert(rt.init(err));
+  assert(rt.is_discrete_vram());
+
+  const uint32_t dev_flags = rt.flags_for_kind(KfdMemKind::DeviceLocal);
+  assert((dev_flags & kfd::kAllocMemFlagVram) != 0u);
+  assert((dev_flags & kfd::kAllocMemFlagWritable) != 0u);
+  assert((dev_flags & kfd::kAllocMemFlagPublic) == 0u);
+
+  const uint32_t host_flags = rt.flags_for_kind(KfdMemKind::HostStaging);
+  assert((host_flags & kfd::kAllocMemFlagGtt) != 0u);
+  assert((host_flags & kfd::kAllocMemFlagPublic) != 0u);
+  assert((host_flags & kfd::kAllocMemFlagVram) == 0u);
+
+  KfdBuffer dev_bo{};
+  assert(rt.alloc_device_local(4096u, 4096u, dev_bo, err));
+  assert(dev_bo.valid() && dev_bo.gpu_mapped && !dev_bo.cpu_mapped && dev_bo.cpu_ptr == nullptr);
+  assert((dev_bo.flags & kfd::kAllocMemFlagPublic) == 0u);
+  rt.free_buffer(dev_bo);
+
+  KfdBuffer host_bo{};
+  assert(rt.alloc_host_staging(4096u, 4096u, host_bo, err));
+  assert(host_bo.valid() && host_bo.gpu_mapped && host_bo.cpu_mapped && host_bo.cpu_ptr != nullptr);
+  assert((host_bo.flags & kfd::kAllocMemFlagGtt) != 0u);
+  rt.free_buffer(host_bo);
+  rt.shutdown();
+
+  // 2. Verify apply_burst_fence_scopes uses device-scope (Agent) release on non-waiting bursts
+  //    and System release only when signalling host completion (terminal_signal_va != 0).
+  std::vector<AqlKernelDispatchPacket> pkts(3);
+  for (auto& p : pkts) p.header = make_aql_header(kAqlPacketTypeKernelDispatch, true, 0, 0);
+  apply_burst_fence_scopes(pkts, 0ull);
+  assert(((pkts[0].header >> 9u) & 3u) == kAqlFenceScopeSystem);
+  assert(((pkts[0].header >> 11u) & 3u) == kAqlFenceScopeAgent);
+  assert(((pkts[1].header >> 9u) & 3u) == kAqlFenceScopeAgent);
+  assert(((pkts[1].header >> 11u) & 3u) == kAqlFenceScopeAgent);
+  assert(((pkts[2].header >> 9u) & 3u) == kAqlFenceScopeAgent);
+  assert(((pkts[2].header >> 11u) & 3u) == kAqlFenceScopeAgent);
+
+  apply_burst_fence_scopes(pkts, 0x1000ull);
+  assert(((pkts[2].header >> 11u) & 3u) == kAqlFenceScopeSystem);
+  assert(pkts[2].completion_signal == 0x1000ull);
+}
+
 }  // namespace
 
 int main() {
@@ -1505,5 +1576,6 @@ int main() {
   test_reinit_acquire_vm_ebusy_retry_and_two_step_apertures();
   test_gate2_edge_case_regressions();
   test_catalyst_gov_telemetry();
+  test_discrete_vram_private_flags_and_chained_agent_fences();
   return 0;
 }

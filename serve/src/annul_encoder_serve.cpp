@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Apache-2.0 Unified Bidirectional Encoder Serving Binary.
+// Serves OpenAI-compatible /v1/embeddings (dense CLS/mean + L2 or SPLADE MLM)
+// and Jina/TEI-compatible /v1/rerank (/rerank) over HttpEdge using
+// Catalyst-AQL (gfx1151) or exact FP32 CPU reference.
+
+#include "kps/keel/encoder_engine.hpp"
+#include "kps/keel/encoder_http_wire.hpp"
+#include "kps/serve/http_edge.hpp"
+
+#include <atomic>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+namespace {
+
+std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
+
+void handle_signal(int) noexcept {
+  if (auto* edge = g_active_edge.load(std::memory_order_acquire)) {
+    edge->stop();
+  }
+}
+
+kps::serve::ChatPathResult to_chat_result(kps::keel::encoder::wire::WireResponse&& wr) {
+  kps::serve::ChatPathResult r;
+  r.http_status = wr.http_status;
+  r.body = std::move(wr.body);
+  return r;
+}
+
+struct CliOptions {
+  std::string model_path;
+  std::string host{"127.0.0.1"};
+  uint16_t port{8322};
+  std::string alias;
+  kps::keel::encoder::EncoderEngineOptions eng;
+  bool show_help{false};
+};
+
+void print_usage(const char* argv0) {
+  std::cerr
+      << "Usage: " << argv0 << " --model <path-to-gguf> [options]\n"
+      << "  --host <ip>                   Listen IPv4 (default: 127.0.0.1)\n"
+      << "  --port <port>                 Listen port (default: 8322)\n"
+      << "  --alias <name>                Served model ID (default: model path/name)\n"
+      << "  --hsaco <path>                Compiled encoder_gfx1151.hsaco for Catalyst-AQL\n"
+      << "  --device <auto|cpu|aql>       Execution backend (default: auto)\n"
+      << "  --device-ordinal <N>          GPU ordinal (default: 0)\n"
+      << "  --max-seq <N>                 Max sequence tokens (0 = model ctx, capped 8192)\n"
+      << "  --pooling <auto|cls|mean|splade|rank>\n"
+      << "  --normalize <auto|on|off>     L2-normalize dense embeddings\n"
+      << "  --gelu <erf|tanh>             Override GELU approximation\n"
+      << "  -h, --help                    Show help\n";
+}
+
+bool parse_i32(std::string_view s, int32_t& out) {
+  if (s.empty()) return false;
+  char* end = nullptr;
+  std::string tmp(s);
+  const long v = std::strtol(tmp.c_str(), &end, 10);
+  if (!end || *end != '\0') return false;
+  out = static_cast<int32_t>(v);
+  return true;
+}
+
+bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    auto need = [&]() -> std::string_view {
+      if (i + 1 >= argc) { err = "missing value for " + std::string(arg); return {}; }
+      return std::string_view(argv[++i]);
+    };
+    if (arg == "-h" || arg == "--help") { opts.show_help = true; return true; }
+    else if (arg == "--model") { opts.model_path = std::string(need()); }
+    else if (arg == "--host") { opts.host = std::string(need()); }
+    else if (arg == "--port") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0 || v > 65535) { err = "invalid --port"; return false; }
+      opts.port = static_cast<uint16_t>(v);
+    } else if (arg == "--alias") { opts.alias = std::string(need()); }
+    else if (arg == "--hsaco") { opts.eng.hsaco_path = std::string(need()); }
+    else if (arg == "--device") {
+      const auto v = need();
+      if (v == "auto") opts.eng.device = kps::keel::encoder::EncoderDeviceMode::Auto;
+      else if (v == "cpu") opts.eng.device = kps::keel::encoder::EncoderDeviceMode::Cpu;
+      else if (v == "aql") opts.eng.device = kps::keel::encoder::EncoderDeviceMode::Aql;
+      else { err = "invalid --device: " + std::string(v); return false; }
+    } else if (arg == "--device-ordinal") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0) { err = "invalid --device-ordinal"; return false; }
+      opts.eng.device_ordinal = static_cast<uint32_t>(v);
+    } else if (arg == "--max-seq") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0) { err = "invalid --max-seq"; return false; }
+      opts.eng.max_seq = v;
+    } else if (arg == "--pooling") {
+      const auto v = need();
+      if (v == "auto") opts.eng.pooling_override = -1;
+      else if (v == "cls") opts.eng.pooling_override = 0;
+      else if (v == "mean") opts.eng.pooling_override = 1;
+      else if (v == "splade") opts.eng.pooling_override = 2;
+      else if (v == "rank") opts.eng.pooling_override = 3;
+      else { err = "invalid --pooling: " + std::string(v); return false; }
+    } else if (arg == "--normalize") {
+      const auto v = need();
+      if (v == "auto") opts.eng.l2_norm_override = -1;
+      else if (v == "on") opts.eng.l2_norm_override = 1;
+      else if (v == "off") opts.eng.l2_norm_override = 0;
+      else { err = "invalid --normalize: " + std::string(v); return false; }
+    } else if (arg == "--gelu") {
+      const auto v = need();
+      if (v == "erf") opts.eng.gelu_tanh_override = 0;
+      else if (v == "tanh") opts.eng.gelu_tanh_override = 1;
+      else { err = "invalid --gelu: " + std::string(v); return false; }
+    } else {
+      err = "unknown option: " + std::string(arg);
+      return false;
+    }
+    if (!err.empty()) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  CliOptions opts;
+  std::string err;
+  if (!parse_cli(argc, argv, opts, err)) {
+    std::cerr << "annul_encoder_serve: " << err << "\n";
+    print_usage(argv[0]);
+    return 2;
+  }
+  if (opts.show_help) {
+    print_usage(argv[0]);
+    return 0;
+  }
+  if (opts.model_path.empty()) {
+    std::cerr << "annul_encoder_serve: --model <path> is required\n";
+    print_usage(argv[0]);
+    return 2;
+  }
+
+  kps::keel::encoder::EncoderEngine engine;
+  if (!engine.load(opts.model_path, opts.eng, err)) {
+    std::cerr << "annul_encoder_serve: load failed: " << err << "\n";
+    return 1;
+  }
+
+  const std::string model_id = opts.alias.empty() ? opts.model_path : opts.alias;
+  const auto& cfg = engine.config();
+  const char* pool_str = kps::keel::encoder::EncoderEngine::pooling_name(cfg.pooling);
+
+  kps::serve::HttpEdgeConfig edge_cfg;
+  edge_cfg.host = opts.host;
+  edge_cfg.port = opts.port;
+  edge_cfg.workers = 8;
+  edge_cfg.max_body_bytes = 32ull << 20;
+  edge_cfg.backlog = 64;
+  edge_cfg.keep_alive_idle_ms = 30000;
+
+  kps::serve::HttpEdge edge(edge_cfg);
+
+  edge.set_health_handler([&]() {
+    return std::string("{\"status\":\"ok\",\"arch\":\"") +
+           kps::keel::encoder::wire::json_esc(cfg.arch_name) +
+           "\",\"pooling\":\"" + pool_str + "\",\"device\":\"" + engine.device_name() +
+           "\",\"max_seq\":" + std::to_string(engine.max_seq()) +
+           ",\"output_dim\":" + std::to_string(cfg.output_dim()) + "}";
+  });
+
+  edge.set_models_handler([&]() {
+    return std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") +
+           kps::keel::encoder::wire::json_esc(model_id) +
+           "\",\"object\":\"model\",\"owned_by\":\"annul\"}]}";
+  });
+
+  edge.set_embeddings_request_handler([&](kps::serve::HttpRequest&& req) {
+    return to_chat_result(
+        kps::keel::encoder::wire::handle_embeddings_json(engine, model_id, req.body_view()));
+  });
+
+  edge.set_rerank_request_handler([&](kps::serve::HttpRequest&& req) {
+    return to_chat_result(
+        kps::keel::encoder::wire::handle_rerank_json(engine, model_id, req.body_view()));
+  });
+
+  if (!edge.start(&err)) {
+    std::cerr << "annul_encoder_serve: bind failed: " << err << "\n";
+    return 1;
+  }
+  g_active_edge.store(&edge, std::memory_order_release);
+  std::signal(SIGINT, handle_signal);
+  std::signal(SIGTERM, handle_signal);
+
+  std::cerr << "annul_encoder_serve: listening on http://" << opts.host << ":" << edge.bound_port()
+            << " arch=" << cfg.arch_name << " pooling=" << pool_str
+            << " device=" << engine.device_name() << " max_seq=" << engine.max_seq() << "\n";
+
+  edge.serve_forever();
+  g_active_edge.store(nullptr, std::memory_order_release);
+  engine.shutdown();
+  return 0;
+}

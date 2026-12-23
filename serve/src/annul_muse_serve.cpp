@@ -98,6 +98,7 @@ struct CliOptions {
   std::string alias{"muse-glimmer-1.5"};
   int32_t ctx{131072};
   int32_t max_batch{512};
+  bool max_batch_set{false};
   int32_t slots{4};
   bool slots_set{false};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
@@ -111,9 +112,15 @@ struct CliOptions {
   std::string keep_bf16_o_proj;
   std::vector<kps::keel::MuseRuntimeLoraSpec> runtime_loras;
   int32_t device_ordinal{0};
+  std::string ze_pci_bdf;
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
+  std::string mixa_gguf_path;
+  bool exl3_fp16{false};
+  std::string loop_sidecar_path;
+  int32_t loop_passes{0};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
+  std::string kv_blendq{"off"};
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   double lm_head_shortlist_margin{0.0};
@@ -183,10 +190,18 @@ void print_usage(const char* argv0) {
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
-      << "  --weights <mxfp4|had128s4|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
+      << "  --zebin <path>         Alias for --hsaco (Catalyst-ZE .zebin module)\n"
+      << "  --ze-pci-bdf <bdf>     Select Catalyst-ZE Intel GPU by PCI BDF (e.g. 05:00.0 or 86:00.0)\n"
+      << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
+      << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
+      << "  --exl3-fp16            Force legacy FP16 WMMA / fdot2 on EXL3T16 (default: cb12_i8 IU8 WMMA + dot4_i8)\n"
+      << "  --exl3-i8              Use zero-recut cb12_i8 IU8 WMMA + dot4_i8 on EXL3T16 (default)\n"
+      << "  --loop-sidecar <path>  Path to Gated Loop Transformer sidecar GGUF (e.g. r22-loop-20-32.gguf)\n"
+      << "  --loop-passes <N>      Override loop pass count 1..16 (default: 0 = sidecar loop.count)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
+      << "  --kv-blendq <spec>     Selective FP16 KV promotion: off|swa-f16|global-early|balanced|full:<list> (default: off)\n"
       << "  --no-lm-head-shortlist Disable 2-bit split bit-plane lm_head shortlist\n"
       << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
       << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"
@@ -204,7 +219,7 @@ void print_usage(const char* argv0) {
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
       << "  --draft-with-tools     Draft for requests that offer tools too, each word judged by the tool rule (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
-      << "  --max-batch <N>        Max prefill chunk rows (default: 512)\n"
+      << "  --max-batch <N>        Max prefill chunk rows (default: 512, auto 2048 on >=40 GiB AQL)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: "
       << kps::keel::kDefaultSlotIdleTtlS << ")\n"
@@ -401,7 +416,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64)) { err = "invalid --verify-bucket (0|16|32|64)"; return false; }
       opts.verify_bucket = static_cast<int32_t>(n);
     }
-    else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib") opts.hsaco_path = std::string(need_val(arg));
+    else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib" || arg == "--zebin") opts.hsaco_path = std::string(need_val(arg));
+    else if (arg == "--ze-pci-bdf") opts.ze_pci_bdf = std::string(need_val(arg));
     else if (arg == "--host") opts.host = std::string(need_val(arg));
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));
@@ -423,8 +439,29 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       auto v = need_val(arg);
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
       else if (v == "had128s4") opts.weight_mode = kps::keel::MuseWeightMode::Had128S4;
+      else if (v == "mixa" || v == "fitq2") opts.weight_mode = kps::keel::MuseWeightMode::MixA;
       else if (v == "bf16") opts.weight_mode = kps::keel::MuseWeightMode::Bf16;
-      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, or bf16)"; return false; }
+      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, mixa, fitq2, or bf16)"; return false; }
+    } else if (arg == "--mixa-gguf" || arg == "--fitq2-gguf" || arg == "--gguf") {
+      auto v = need_val(arg);
+      if (err.empty()) {
+        opts.mixa_gguf_path = std::string(v);
+        opts.weight_mode = kps::keel::MuseWeightMode::MixA;
+      }
+    } else if (arg == "--exl3-fp16") {
+      opts.exl3_fp16 = true;
+    } else if (arg == "--exl3-i8") {
+      opts.exl3_fp16 = false;
+    } else if (arg == "--loop-sidecar") {
+      auto v = need_val(arg);
+      if (err.empty()) opts.loop_sidecar_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--loop-passes") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 16) {
+        err = "invalid --loop-passes (expected 0..16)";
+        return false;
+      }
+      opts.loop_passes = static_cast<int32_t>(n);
     } else if (arg == "--keep-bf16-o-proj") {
       auto v = need_val(arg);
       if (err.empty()) opts.keep_bf16_o_proj = std::string(v);
@@ -440,6 +477,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (v == "tq4") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
       else if (v == "fp16") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
       else { err = "invalid --kv-quant (expected tq4 or fp16)"; return false; }
+    } else if (arg == "--kv-blendq") {
+      auto v = need_val(arg);
+      if (!err.empty()) return false;
+      bool dummy_swa = false;
+      std::vector<uint8_t> dummy_hi;
+      if (!kps::keel::MuseGlimmerEngine::parse_kv_blendq_spec(v, -1, dummy_swa, dummy_hi, err)) {
+        return false;
+      }
+      opts.kv_blendq = std::string(v);
     } else if (arg == "--no-lm-head-shortlist") {
       opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
     } else if (arg == "--lm-head-shortlist-k") {
@@ -529,6 +575,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--max-batch") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 4096) { err = "invalid --max-batch"; return false; }
       opts.max_batch = static_cast<int32_t>(n);
+      opts.max_batch_set = true;
     } else if (arg == "--slots") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
@@ -4156,6 +4203,7 @@ class MuseScheduler {
     hoss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
          << "\",\"backend\":\"" << engine_.backend_name()
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
+         << "\",\"kv_blendq\":\"" << json_escape(engine_.kv_blendq_summary())
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
@@ -4233,8 +4281,10 @@ class MuseScheduler {
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
+      // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
       choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
-                    engine_.reusable_prefix_len(s, toks), snaps[static_cast<size_t>(s)].last_used_seq});
+                    engine_.reusable_prefix_len(s, toks, /*may_draft=*/false),
+                    snaps[static_cast<size_t>(s)].last_used_seq});
     }
     return choice.slot();
   }
@@ -4245,13 +4295,13 @@ class MuseScheduler {
     if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end);
     int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end);
     const MuseDayPage* page = &job.days.front();
-    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks);
+    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks, /*may_draft=*/false);
     for (size_t d = 1; d < job.days.size() && sid >= 0; ++d) {
       const auto& earlier = job.days[d];
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
         const auto& slot = slots_[static_cast<size_t>(s)];
         if (slot.day != earlier.day || slot.job != nullptr || engine_.slot_in_use(s)) continue;
-        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks);
+        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks, /*may_draft=*/false);
         if (r < earlier.opening_end || r <= held) continue;  // another conversation that opened with the same words
         held = r;
         sid = s;
@@ -4485,6 +4535,12 @@ class MuseScheduler {
     return (tk <= 0 || tk > (engine_.lm_head_shortlist_k() / 4));
   }
 
+  // Requests that cannot draft (tools offered with tool drafting off, stop sequences when logits are needed,
+  // or sampling requiring the exact head) keep every token of their page instead of stepping back.
+  bool may_draft(const MuseJob& j) const noexcept {
+    return !j.need_logits || (tools_may_draft(j) && tree_job_eligible(j, sampling_needs_exact_head(j)));
+  }
+
   bool has_idle_slot() const {
     for (const auto& sl : slots_) {
       if (sl.job == nullptr) return true;
@@ -4577,7 +4633,7 @@ class MuseScheduler {
 
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       if (pool_limit > 0u) {
-        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks);
+        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks, may_draft(*job));
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
         const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
         if (opts_.elastic_kv && want_bytes > pool_limit) {
@@ -4627,13 +4683,13 @@ class MuseScheduler {
       int32_t first_tok = 0;
       std::vector<float> logits;
       bool ok = engine_.prefill_with_reuse(
-          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr);
+          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
       // When memory runs out, the page keeps what was read. Another idle page goes, and the read goes on from there.
       while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
         gerr.clear();
         int32_t read_so_far = 0;
         ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr);
+            sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
       }
       if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);  // after a device failure no row is to be trusted
       if (cancel_slot_job_if_requested(sid)) {
@@ -8112,8 +8168,16 @@ int main(int argc, char** argv) {
   kps::keel::MuseGlimmerEngine engine;
   kps::keel::MuseInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
+  init_opts.ze_pci_bdf = opts.ze_pci_bdf;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  // Large UMA hosts (>=40 GiB MemAvailable): promote default max_batch -> 2048
+  // inside engine.init() ONLY after verifying !kfd_->is_discrete_vram(), so
+  // discrete 32 GiB VRAM GPUs (e.g. R9700 in 256 GiB hosts) keep max_batch=512
+  // and preserve ~3.4 GiB of GDDR6 for elastic KV.
+  init_opts.auto_max_batch_uma = !opts.max_batch_set;
+#endif
   const int32_t want_linear_rows = std::max(
       opts.ink_prompt_reuse ? opts.ink_prompt_max_verify : 0,
       ngram_map_k_active(opts) ? kps::serve::NgramMapPool::kMaxLinearWidth : 0);
@@ -8131,7 +8195,10 @@ int main(int argc, char** argv) {
   init_opts.keep_bf16_o_proj = opts.keep_bf16_o_proj;
   init_opts.runtime_loras = opts.runtime_loras;
   init_opts.weight_mode = opts.weight_mode;
+  init_opts.mixa_gguf_path = opts.mixa_gguf_path;
+  init_opts.exl3_fp16 = opts.exl3_fp16;
   init_opts.kv_quant = opts.kv_quant;
+  init_opts.kv_blendq = opts.kv_blendq;
   init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
   init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
   init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
@@ -8148,10 +8215,13 @@ int main(int argc, char** argv) {
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.hsaco_path = opts.hsaco_path;
+  init_opts.loop_sidecar_path = opts.loop_sidecar_path;
+  init_opts.loop_passes = opts.loop_passes;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
     return 1;
   }
+  opts.max_batch = engine.max_batch();
   if (!engine.load_model_dir(opts.model_dir, err)) {
     std::cerr << "[annul_muse] load_model_dir failed: " << err << "\n";
     return 1;
@@ -8248,6 +8318,7 @@ int main(int argc, char** argv) {
   std::cerr << "[annul_muse] loaded in " << std::fixed << std::setprecision(2) << load_s << "s "
             << "(backend=" << engine.backend_name()
             << " kv_quant=" << (engine.use_tq4_kv() ? "tq4" : "fp16")
+            << " kv_blendq=" << engine.kv_blendq_summary()
             << " graphs=" << (opts.use_graphs ? "on" : "off")
             << " layers=" << engine.arch().n_layers << " weights=" << (ms.weight_bytes / (1024.0 * 1024.0 * 1024.0))
             << "GiB slots=" << opts.slots << " ctx=" << opts.ctx

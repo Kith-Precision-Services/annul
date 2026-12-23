@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Annul Contributors
 //
-// Clean-room Vulkan compute shader: BF16 or F32 weight GEMV/GEMM.
+// Clean-room Vulkan compute shader: BF16, F32, or F16 weight GEMV/GEMM.
 // mode == 0: BF16 packed weights (2x uint16 per uint32)
 // mode == 1: F32 weights
+// mode == 2: F16 packed weights (2x fp16 per uint32)
 
 #version 450
 
@@ -63,7 +64,26 @@ void main() {
                 float w0 = bf16_to_f32(packed & 0xFFFFu);
                 float w1 = bf16_to_f32(packed >> 16u);
                 sum += w0 * x_data[x_base + k] + w1 * x_data[x_base + k + 1u];
+            } else if (pc.mode == 2u) {
+        uint elem_base = row * pc.cols;
+        for (uint k = tid * 2u; k + 1u < pc.cols; k += 512u) {
+            uint e = elem_base + k;
+            if ((e & 1u) == 0u) {
+                vec2 w = unpackHalf2x16(w_words[e >> 1u]);
+                sum += w.x * x_data[x_base + k] + w.y * x_data[x_base + k + 1u];
             } else {
+                vec2 w0 = unpackHalf2x16(w_words[e >> 1u]);
+                vec2 w1 = unpackHalf2x16(w_words[(e + 1u) >> 1u]);
+                sum += w0.y * x_data[x_base + k] + w1.x * x_data[x_base + k + 1u];
+            }
+        }
+        if ((pc.cols & 1u) != 0u && tid == 0u) {
+            uint k = pc.cols - 1u;
+            uint e = elem_base + k;
+            vec2 w = unpackHalf2x16(w_words[e >> 1u]);
+            sum += (((e & 1u) == 0u) ? w.x : w.y) * x_data[x_base + k];
+        }
+    } else {
                 uint p0 = w_words[e >> 1u];
                 uint p1 = w_words[(e + 1u) >> 1u];
                 float w0 = bf16_to_f32(p0 >> 16u);
@@ -77,6 +97,25 @@ void main() {
             uint p = w_words[e >> 1u];
             uint h = ((e & 1u) == 0u) ? (p & 0xFFFFu) : (p >> 16u);
             sum += bf16_to_f32(h) * x_data[x_base + k];
+        }
+    } else if (pc.mode == 2u) {
+        uint elem_base = row * pc.cols;
+        for (uint k = tid * 2u; k + 1u < pc.cols; k += 512u) {
+            uint e = elem_base + k;
+            if ((e & 1u) == 0u) {
+                vec2 w = unpackHalf2x16(w_words[e >> 1u]);
+                sum += w.x * x_data[x_base + k] + w.y * x_data[x_base + k + 1u];
+            } else {
+                vec2 w0 = unpackHalf2x16(w_words[e >> 1u]);
+                vec2 w1 = unpackHalf2x16(w_words[(e + 1u) >> 1u]);
+                sum += w0.y * x_data[x_base + k] + w1.x * x_data[x_base + k + 1u];
+            }
+        }
+        if ((pc.cols & 1u) != 0u && tid == 0u) {
+            uint k = pc.cols - 1u;
+            uint e = elem_base + k;
+            vec2 w = unpackHalf2x16(w_words[e >> 1u]);
+            sum += (((e & 1u) == 0u) ? w.x : w.y) * x_data[x_base + k];
         }
     } else {
         uint elem_base = row * pc.cols;

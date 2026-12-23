@@ -1054,20 +1054,34 @@ __device__ __forceinline__ uint16_t muse_extract_u16_from_u4(uint4 v, int32_t id
   return static_cast<uint16_t>((idx & 1) ? (w >> 16u) : (w & 0xFFFFu));
 }
 
-__device__ __forceinline__ uint32_t muse_pack_nib8_amd(uint32_t w0, uint32_t w1) noexcept {
-  const uint32_t t0 = (w0 & 0x00FF00FFu) | ((w0 & 0xFF00FF00u) >> 4u);
-  const uint32_t t1 = (w1 & 0x00FF00FFu) | ((w1 & 0xFF00FF00u) >> 4u);
-  return __builtin_amdgcn_perm(t1, t0, 0x06040200u);
+__device__ __forceinline__ uint32_t muse_amd_bfi_b32(
+    uint32_t mask, uint32_t a, uint32_t b) noexcept {
+  uint32_t r;
+  asm("v_bfi_b32 %0, %1, %2, %3" : "=v"(r) : "s"(mask), "v"(a), "v"(b));
+  return r;
 }
 
 // Exact algebraic bit-slice of 16 signed int8 activations into s4_hi + u4_lo
 // where q_x == 16 * s4_hi + u4_lo for every q_x in [-128..+127].
+// Uses v_bfi_b32 + v_perm_b32 (bytes 1 and 3 are discarded by selector 0x06040200).
 __device__ __forceinline__ void muse_split_i8x16_to_hilo_u2(
     uint4 v, uint2& hi, uint2& lo) noexcept {
-  hi.x = muse_pack_nib8_amd((v.x >> 4u) & 0x0F0F0F0Fu, (v.y >> 4u) & 0x0F0F0F0Fu);
-  hi.y = muse_pack_nib8_amd((v.z >> 4u) & 0x0F0F0F0Fu, (v.w >> 4u) & 0x0F0F0F0Fu);
-  lo.x = muse_pack_nib8_amd(v.x & 0x0F0F0F0Fu, v.y & 0x0F0F0F0Fu);
-  lo.y = muse_pack_nib8_amd(v.z & 0x0F0F0F0Fu, v.w & 0x0F0F0F0Fu);
+  constexpr uint32_t kLoNibMask = 0x000F000Fu;
+  auto pack2 = [](uint32_t w0, uint32_t w1, uint32_t& ohi, uint32_t& olo)
+      __attribute__((always_inline)) {
+    const uint32_t s4_0 = w0 >> 4u;
+    const uint32_t s4_1 = w1 >> 4u;
+    const uint32_t s8_0 = w0 >> 8u;
+    const uint32_t s8_1 = w1 >> 8u;
+    const uint32_t t0_lo = muse_amd_bfi_b32(kLoNibMask, w0, s4_0);
+    const uint32_t t1_lo = muse_amd_bfi_b32(kLoNibMask, w1, s4_1);
+    const uint32_t t0_hi = muse_amd_bfi_b32(kLoNibMask, s4_0, s8_0);
+    const uint32_t t1_hi = muse_amd_bfi_b32(kLoNibMask, s4_1, s8_1);
+    olo = __builtin_amdgcn_perm(t1_lo, t0_lo, 0x06040200u);
+    ohi = __builtin_amdgcn_perm(t1_hi, t0_hi, 0x06040200u);
+  };
+  pack2(v.x, v.y, hi.x, lo.x);
+  pack2(v.z, v.w, hi.y, lo.y);
 }
 
 template <int32_t M_TILE, int32_t STAGES = 2>
@@ -2585,7 +2599,481 @@ extern "C" __global__ void __launch_bounds__(512) k_muse_had128s4_mlp_gu_swiglu6
     }
   }
 }
+
+// Shared split-nibble iu4 WMMA step for a pair of N-tiles (zero weight unpack/XOR).
+__device__ __forceinline__ void muse_wmma_pair_i8_iu4(
+    const uint4& ah,
+    const uint4& al,
+    const uint4& b0,
+    const uint4& b1,
+    kps::keel::gpu_compat::i32_vec8_t& zh0,
+    kps::keel::gpu_compat::i32_vec8_t& zl0,
+    kps::keel::gpu_compat::i32_vec8_t& zh1,
+    kps::keel::gpu_compat::i32_vec8_t& zl1) {
+  zh0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(ah.x), static_cast<int32_t>(ah.y)},
+      muse_i32_vec2_t{static_cast<int32_t>(b0.x), static_cast<int32_t>(b0.y)}, zh0);
+  zl0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(al.x), static_cast<int32_t>(al.y)},
+      muse_i32_vec2_t{static_cast<int32_t>(b0.x), static_cast<int32_t>(b0.y)}, zl0);
+  zh1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(ah.x), static_cast<int32_t>(ah.y)},
+      muse_i32_vec2_t{static_cast<int32_t>(b1.x), static_cast<int32_t>(b1.y)}, zh1);
+  zl1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(al.x), static_cast<int32_t>(al.y)},
+      muse_i32_vec2_t{static_cast<int32_t>(b1.x), static_cast<int32_t>(b1.y)}, zl1);
+  zh0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(ah.z), static_cast<int32_t>(ah.w)},
+      muse_i32_vec2_t{static_cast<int32_t>(b0.z), static_cast<int32_t>(b0.w)}, zh0);
+  zl0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(al.z), static_cast<int32_t>(al.w)},
+      muse_i32_vec2_t{static_cast<int32_t>(b0.z), static_cast<int32_t>(b0.w)}, zl0);
+  zh1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<true, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(ah.z), static_cast<int32_t>(ah.w)},
+      muse_i32_vec2_t{static_cast<int32_t>(b1.z), static_cast<int32_t>(b1.w)}, zh1);
+  zl1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu4<false, true, false>(
+      muse_i32_vec2_t{static_cast<int32_t>(al.z), static_cast<int32_t>(al.w)},
+      muse_i32_vec2_t{static_cast<int32_t>(b1.z), static_cast<int32_t>(b1.w)}, zl1);
+}
+
+// Fully unrolled combine helper (avoids v_movrels/v_movreld dynamic VGPR indexing).
+// ChunkSize=8 batches all scale loads in parallel; ChunkSize=2 bounds peak VGPRs.
+template <int32_t ChunkSize>
+__device__ __forceinline__ void muse_combine_pair_i8_iu4(
+    const float* __restrict__ sAd,
+    const float* __restrict__ sAg,
+    int32_t mbase,
+    int32_t lhi,
+    float bd0,
+    float bd1,
+    const kps::keel::gpu_compat::i32_vec8_t& zh0,
+    const kps::keel::gpu_compat::i32_vec8_t& zl0,
+    const kps::keel::gpu_compat::i32_vec8_t& zh1,
+    const kps::keel::gpu_compat::i32_vec8_t& zl1,
+    f32_vec8_t& a0,
+    f32_vec8_t& a1) {
+#pragma unroll
+  for (int32_t k0 = 0; k0 < 8; k0 += ChunkSize) {
+#pragma unroll
+    for (int32_t dk = 0; dk < ChunkSize; ++dk) {
+      const int32_t k = k0 + dk;
+      const int32_t mr = mbase + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+      const float ad = sAd[mr];
+      const float ag = sAg[mr];
+      a0[k] = fmaf(ad * bd0, static_cast<float>((zh0[k] << 4) + zl0[k]) + ag, a0[k]);
+      a1[k] = fmaf(ad * bd1, static_cast<float>((zh1[k] << 4) + zl1[k]) + ag, a1[k]);
+    }
+    if constexpr (ChunkSize < 8) {
+      if (k0 + ChunkSize < 8) __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+}
+
+// Exact INT8-activation 64x128 Had128S4H75 GEMM via split-nibble iu4 WMMA (V6).
+// Block=256 (2x4 waves = 32x32/wave), 21,504 B LDS, <=120 VGPRs (6 WGs/WGP = 3 WGs/CU),
+// zero movrel, normal cached global_load_b128 with weight-only register prefetch
+// (activations stay hot in L2/MALL), single-rounding FP32 gsum combine, and
+// deterministic Split-K via gridDim.z > 1 (zero atomics).
+// Grid: ((N + 127) / 128, (M + 63) / 64, k_splits), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 12)))
+k_muse_had128s4_wmma64x128_i8(
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ x_gsum,
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_res) {
+  using kps::keel::gpu_compat::i32_vec8_t;
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * 128;
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 64;
+  if (tile_m >= M || tile_n >= N) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t wm = (wave >> 2) * 32;  // 0, 32
+  const int32_t wn = (wave & 3) * 32;   // 0, 32, 64, 96
+
+  const int32_t n_grp_tot = K >> 7;
+  const int32_t k_splits = static_cast<int32_t>(gridDim.z);
+  const int32_t split_id = static_cast<int32_t>(blockIdx.z);
+  const int32_t g_chunk = (k_splits > 1)
+      ? ((n_grp_tot + k_splits - 1) / k_splits) : n_grp_tot;
+  const int32_t g_start = (k_splits > 1) ? min(n_grp_tot, split_id * g_chunk) : 0;
+  const int32_t g_end = (k_splits > 1) ? min(n_grp_tot, g_start + g_chunk) : n_grp_tot;
+
+  __shared__ uint4 sAh[64][5];
+  __shared__ uint4 sAl[64][5];
+  __shared__ uint4 sB[128][5];
+  __shared__ float sAd[64];
+  __shared__ float sAg[64];
+  __shared__ float sBd[128];
+
+  f32_vec8_t acc00 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc01 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc10 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc11 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const size_t w_row_bytes = static_cast<size_t>(K >> 1);
+  const size_t x_row_bytes = static_cast<size_t>(K);
+  const int32_t ar = tid >> 2;  // 0..63
+  const int32_t ac = tid & 3;   // 0..3
+  const int32_t rb0 = wn + l16;
+  const int32_t rb1 = wn + 16 + l16;
+
+  uint4 vb0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 vb1 = make_uint4(0u, 0u, 0u, 0u);
+  const bool x_ok = (tile_m + ar < M);
+  const bool w0_ok = (tile_n + ar < N);
+  const bool w1_ok = (tile_n + 64 + ar < N);
+  auto fetch_w = [&](int32_t g) __attribute__((always_inline)) {
+    const size_t gw = static_cast<size_t>(g) << 6;
+    vb0 = w0_ok
+        ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(
+              w_q4 + static_cast<size_t>(tile_n + ar) * w_row_bytes +
+              gw + (static_cast<size_t>(ac) << 4)))
+        : make_uint4(0u, 0u, 0u, 0u);
+    vb1 = w1_ok
+        ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(
+              w_q4 + static_cast<size_t>(tile_n + 64 + ar) * w_row_bytes +
+              gw + (static_cast<size_t>(ac) << 4)))
+        : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  if (g_start < g_end) fetch_w(g_start);
+#pragma unroll 1
+  for (int32_t g = g_start; g < g_end; ++g) {
+    uint4 vx0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vx1 = make_uint4(0u, 0u, 0u, 0u);
+    if (x_ok) {
+      const int8_t* xp = x_q8 + static_cast<size_t>(tile_m + ar) * x_row_bytes +
+                         (static_cast<size_t>(g) << 7) + (static_cast<size_t>(ac) << 5);
+      vx0 = *reinterpret_cast<const uint4*>(xp);
+      vx1 = *reinterpret_cast<const uint4*>(xp + 16u);
+    }
+    uint2 h0, l0, h1, l1;
+    muse_split_i8x16_to_hilo_u2(vx0, h0, l0);
+    muse_split_i8x16_to_hilo_u2(vx1, h1, l1);
+    sAh[ar][ac] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    sAl[ar][ac] = make_uint4(l0.x, l0.y, l1.x, l1.y);
+    sB[ar][ac] = vb0;
+    sB[64 + ar][ac] = vb1;
+    if (tid < 64) {
+      if (tile_m + tid < M) {
+        const size_t xso = static_cast<size_t>(tile_m + tid) * n_grp_tot + g;
+        sAd[tid] = x_qd[xso];
+        sAg[tid] = x_gsum[xso];
+      } else {
+        sAd[tid] = 0.0f;
+        sAg[tid] = 0.0f;
+      }
+    } else if (tid >= 128) {
+      const int32_t nr = tile_n + (tid - 128);
+      sBd[tid - 128] = (nr < N)
+          ? dev_f16_to_f32(w_sc[static_cast<size_t>(nr) * sc_stride + g])
+          : 0.0f;
+    }
+    __syncthreads();
+
+    if (g + 1 < g_end) fetch_w(g + 1);
+
+    const float bd0 = sBd[rb0];
+    const float bd1 = sBd[rb1];
+#pragma unroll 1
+    for (int32_t i = 0; i < 2; ++i) {
+      const int32_t ra = wm + i * 16 + l16;
+      i32_vec8_t zh0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t zl0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t zh1 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t zl1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+      for (int32_t u = 0; u < 4; ++u) {
+        muse_wmma_pair_i8_iu4(
+            sAh[ra][u], sAl[ra][u], sB[rb0][u], sB[rb1][u], zh0, zl0, zh1, zl1);
+      }
+      if (i == 0) {
+        muse_combine_pair_i8_iu4<8>(sAd, sAg, wm, lhi, bd0, bd1, zh0, zl0, zh1, zl1, acc00, acc01);
+      } else {
+        muse_combine_pair_i8_iu4<8>(sAd, sAg, wm + 16, lhi, bd0, bd1, zh0, zl0, zh1, zl1, acc10, acc11);
+      }
+    }
+    if (g + 1 < g_end) __syncthreads();
+  }
+
+  float* const y_out = (k_splits > 1)
+      ? (y + static_cast<size_t>(split_id) * static_cast<size_t>(M) * static_cast<size_t>(N))
+      : y;
+  const int32_t eff_add_res = (k_splits > 1) ? 0 : add_res;
+  const int32_t n0 = tile_n + rb0;
+  const int32_t n1 = tile_n + rb1;
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    const int32_t m0 = tile_m + wm + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+    const int32_t m1 = m0 + 16;
+    if (m0 < M) {
+      if (n0 < N) { float& dst = y_out[static_cast<size_t>(m0) * N + n0]; dst = eff_add_res ? (dst + acc00[k]) : acc00[k]; }
+      if (n1 < N) { float& dst = y_out[static_cast<size_t>(m0) * N + n1]; dst = eff_add_res ? (dst + acc01[k]) : acc01[k]; }
+    }
+    if (m1 < M) {
+      if (n0 < N) { float& dst = y_out[static_cast<size_t>(m1) * N + n0]; dst = eff_add_res ? (dst + acc10[k]) : acc10[k]; }
+      if (n1 < N) { float& dst = y_out[static_cast<size_t>(m1) * N + n1]; dst = eff_add_res ? (dst + acc11[k]) : acc11[k]; }
+    }
+  }
+}
+
+// Single-loop shared-sA exact INT8 64x128 fused gate+up+SwiGLU+FWHT-128+s8+gsum (V6).
+// Block=256 (2x4 waves = 32x32 gate + 32x32 up per wave), time-muxed sB[128][5] and
+// two-half sY[32][128] epilogue unioned into 21,504 B LDS, <=144 VGPRs (5 WGs/WGP =
+// 2.5 WGs/CU), zero spills/scratch, zero movrel, normal cached global_load_b128 with
+// weight-only register prefetch (W_up overlaps gate WMMA; W_gate(g+1) overlaps up WMMA).
+// Callers ensure H * K < 2^32, M * K < 2^32, and 2 * H * sc_stride < 2^32 for 32-bit offsets.
+// Grid: (H / 128, (M + 63) / 64, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
+k_muse_had128s4_mlp_gu_swiglu64_i8(
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    int32_t sc_stride,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_qd,
+    const float* __restrict__ x_gsum,
+    int8_t* __restrict__ out_q8,
+    float* __restrict__ out_d,
+    float* __restrict__ out_gsum,
+    int32_t M,
+    int32_t H,
+    int32_t K) {
+  using kps::keel::gpu_compat::i32_vec8_t;
+  const int32_t g_out = static_cast<int32_t>(blockIdx.x);
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 64;
+  const int32_t tile_n_g = g_out * 128;
+  const int32_t tile_n_u = H + tile_n_g;
+  if (tile_m >= M || tile_n_g >= H) return;
+
+  const uint32_t n_grp = static_cast<uint32_t>(K >> 7);
+  const uint32_t w_row = static_cast<uint32_t>(K >> 1);
+  const uint32_t x_row = static_cast<uint32_t>(K);
+  const uint32_t gu_off = static_cast<uint32_t>(H) * w_row;
+
+  __shared__ union {
+    struct {
+      uint4 sAh[64][5];
+      uint4 sAl[64][5];
+      uint4 sB[128][5];
+      float sAd[64];
+      float sAg[64];
+      float sBd[128];
+    } ab;
+    float sY[32][128];
+  } smem;
+
+  f32_vec8_t ag00 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t ag01 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t ag10 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t ag11 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t au00 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t au01 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t au10 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t au11 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t wm = (wave >> 2) * 32;  // 0, 32
+  const int32_t wn = (wave & 3) * 32;   // 0, 32, 64, 96
+  const int32_t ar = tid >> 2;          // 0..63
+  const int32_t ac = tid & 3;           // 0..3
+  const int32_t rb0 = wn + l16;
+  const int32_t rb1 = wn + 16 + l16;
+
+  const uint32_t ar_w_off = static_cast<uint32_t>(tile_n_g + ar) * w_row +
+                            (static_cast<uint32_t>(ac) << 4);
+  const uint32_t ar_x_off = static_cast<uint32_t>(tile_m + ar) * x_row +
+                            (static_cast<uint32_t>(ac) << 5);
+  const uint32_t w64_off = 64u * w_row;
+  const bool x_ok = (tile_m + ar < M);
+  const bool w0_ok = (tile_n_g + ar < H);
+  const bool w1_ok = (tile_n_g + 64 + ar < H);
+
+  uint4 vb0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 vb1 = make_uint4(0u, 0u, 0u, 0u);
+  auto fetch_w = [&](bool is_u, uint32_t g) __attribute__((always_inline)) {
+    const uint32_t off = ar_w_off + (g << 6) + (is_u ? gu_off : 0u);
+    vb0 = w0_ok ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(w_q4 + off))
+                : make_uint4(0u, 0u, 0u, 0u);
+    vb1 = w1_ok ? muse_ld_cs_v4_u32(reinterpret_cast<const uint4*>(w_q4 + off + w64_off))
+                : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  if (n_grp > 0u) fetch_w(false, 0u);
+#pragma unroll 1
+  for (uint32_t g = 0u; g < n_grp; ++g) {
+    uint4 vx0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vx1 = make_uint4(0u, 0u, 0u, 0u);
+    if (x_ok) {
+      const int8_t* xp = x_q8 + ar_x_off + (g << 7);
+      vx0 = *reinterpret_cast<const uint4*>(xp);
+      vx1 = *reinterpret_cast<const uint4*>(xp + 16u);
+    }
+    uint2 h0, l0, h1, l1;
+    muse_split_i8x16_to_hilo_u2(vx0, h0, l0);
+    muse_split_i8x16_to_hilo_u2(vx1, h1, l1);
+    smem.ab.sAh[ar][ac] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    smem.ab.sAl[ar][ac] = make_uint4(l0.x, l0.y, l1.x, l1.y);
+    smem.ab.sB[ar][ac] = vb0;
+    smem.ab.sB[64 + ar][ac] = vb1;
+    if (tid < 64) {
+      if (tile_m + tid < M) {
+        const uint32_t xso = static_cast<uint32_t>(tile_m + tid) * n_grp + g;
+        smem.ab.sAd[tid] = x_qd[xso];
+        smem.ab.sAg[tid] = x_gsum[xso];
+      } else {
+        smem.ab.sAd[tid] = 0.0f;
+        smem.ab.sAg[tid] = 0.0f;
+      }
+    } else if (tid >= 128) {
+      const int32_t nr = tid - 128;
+      smem.ab.sBd[nr] = (tile_n_g + nr < H)
+          ? dev_f16_to_f32(w_sc[static_cast<uint32_t>(tile_n_g + nr) * static_cast<uint32_t>(sc_stride) + g])
+          : 0.0f;
+    }
+    __syncthreads();
+
+    fetch_w(true, g);
+    {
+      const float bd0 = smem.ab.sBd[rb0];
+      const float bd1 = smem.ab.sBd[rb1];
+#pragma unroll 1
+      for (int32_t i = 0; i < 2; ++i) {
+        const int32_t ra = wm + i * 16 + l16;
+        i32_vec8_t zh0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t zl0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t zh1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t zl1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int32_t u = 0; u < 4; ++u) {
+          muse_wmma_pair_i8_iu4(
+              smem.ab.sAh[ra][u], smem.ab.sAl[ra][u],
+              smem.ab.sB[rb0][u], smem.ab.sB[rb1][u], zh0, zl0, zh1, zl1);
+        }
+        if (i == 0) {
+          muse_combine_pair_i8_iu4<2>(
+              smem.ab.sAd, smem.ab.sAg, wm, lhi, bd0, bd1, zh0, zl0, zh1, zl1, ag00, ag01);
+        } else {
+          muse_combine_pair_i8_iu4<2>(
+              smem.ab.sAd, smem.ab.sAg, wm + 16, lhi, bd0, bd1, zh0, zl0, zh1, zl1, ag10, ag11);
+        }
+      }
+    }
+    __syncthreads();
+
+    smem.ab.sB[ar][ac] = vb0;
+    smem.ab.sB[64 + ar][ac] = vb1;
+    if (tid >= 128) {
+      const int32_t nr = tid - 128;
+      smem.ab.sBd[nr] = (tile_n_g + nr < H)
+          ? dev_f16_to_f32(w_sc[static_cast<uint32_t>(tile_n_u + nr) * static_cast<uint32_t>(sc_stride) + g])
+          : 0.0f;
+    }
+    __syncthreads();
+
+    if (g + 1u < n_grp) fetch_w(false, g + 1u);
+    {
+      const float bd0 = smem.ab.sBd[rb0];
+      const float bd1 = smem.ab.sBd[rb1];
+#pragma unroll 1
+      for (int32_t i = 0; i < 2; ++i) {
+        const int32_t ra = wm + i * 16 + l16;
+        i32_vec8_t zh0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t zl0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t zh1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t zl1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int32_t u = 0; u < 4; ++u) {
+          muse_wmma_pair_i8_iu4(
+              smem.ab.sAh[ra][u], smem.ab.sAl[ra][u],
+              smem.ab.sB[rb0][u], smem.ab.sB[rb1][u], zh0, zl0, zh1, zl1);
+        }
+        if (i == 0) {
+          muse_combine_pair_i8_iu4<2>(
+              smem.ab.sAd, smem.ab.sAg, wm, lhi, bd0, bd1, zh0, zl0, zh1, zl1, au00, au01);
+        } else {
+          muse_combine_pair_i8_iu4<2>(
+              smem.ab.sAd, smem.ab.sAg, wm + 16, lhi, bd0, bd1, zh0, zl0, zh1, zl1, au10, au11);
+        }
+      }
+    }
+    if (g + 1u < n_grp) __syncthreads();
+  }
+
+  const int32_t n_hgrp = H >> 7;
+#pragma unroll 1
+  for (int32_t mh = 0; mh < 2; ++mh) {
+    __syncthreads();
+    if ((wave >> 2) == mh) {
+#pragma unroll
+      for (int32_t k = 0; k < 8; ++k) {
+        const int32_t r0 = kps::keel::gpu_compat::wmma_row_off(lhi, k);
+        smem.sY[r0][rb0] = muse_silu(ag00[k]) * au00[k];
+        smem.sY[r0][rb1] = muse_silu(ag01[k]) * au01[k];
+        smem.sY[r0 + 16][rb0] = muse_silu(ag10[k]) * au10[k];
+        smem.sY[r0 + 16][rb1] = muse_silu(ag11[k]) * au11[k];
+      }
+    }
+    __syncthreads();
+    for (int32_t rr = wave; rr < 32; rr += 8) {
+      const int32_t m = tile_m + mh * 32 + rr;
+      if (m < M) {
+        const float4 v = *reinterpret_cast<const float4*>(&smem.sY[rr][lane * 4]);
+        const size_t q_off = static_cast<size_t>(m) * static_cast<size_t>(H) +
+                             static_cast<size_t>(g_out) * 128u;
+        const size_t s_off = static_cast<size_t>(m) * n_hgrp + g_out;
+        muse_fwht128_pack_s8_gsum_wave32(
+            v, lane, out_q8 + q_off, out_d + s_off, out_gsum + s_off);
+      }
+    }
+  }
+}
 #endif
+
+// Fused TQ4 prefill FA2 (8 waves/WG) + exact FWHT-128 + s4 + FP32 gsum epilogue.
+// Eliminates intermediate attn_out/act_f16/act_bf16 DRAM writes/reads and the
+// standalone k_muse_quant_x_had128_s4_gsum launch on Had128S4H75 o_proj layers.
+extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w8_hads4(
+    const float* __restrict__ qkvg,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    uint8_t* __restrict__ out_q4,
+    float* __restrict__ out_d,
+    float* __restrict__ out_gsum,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t tq4_row_bytes,
+    float clip) {
+  muse_gqa16_prefill_fa2_tq4_w8_impl(
+      qkvg, k_cache, v_cache, pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes,
+      [&](int32_t r_abs, int32_t qh, int32_t qdim, int32_t n_heads_v, int32_t lane, int32_t /*d4*/, float4 v) __attribute__((always_inline)) {
+        const size_t q_off = static_cast<size_t>(r_abs) * static_cast<size_t>(qdim >> 1) +
+                             static_cast<size_t>(qh) * 64u;
+        const size_t s_off = static_cast<size_t>(r_abs) * static_cast<size_t>(n_heads_v) +
+                             static_cast<size_t>(qh);
+        muse_fwht128_pack_s4_gsum_wave32(
+            v, lane, clip, out_q4 + q_off, out_d + s_off, out_gsum + s_off);
+      });
+}
 
 }  // namespace kps::keel::muse_kernels
 

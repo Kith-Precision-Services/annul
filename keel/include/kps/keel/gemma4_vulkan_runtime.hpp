@@ -37,6 +37,7 @@ struct VulkanDeviceInfo {
 enum class GemmDtype : uint32_t {
   BF16 = 0,
   F32 = 1,
+  F16 = 2,
 };
 
 enum class RmsNormMode : uint32_t {
@@ -70,6 +71,7 @@ class Gemma4VulkanRuntime {
   void shutdown() noexcept;
 
   [[nodiscard]] bool is_initialized() const noexcept;
+  [[nodiscard]] bool supports_fp16_wmma() const noexcept;
   [[nodiscard]] const VulkanDeviceInfo& device_info() const noexcept;
   [[nodiscard]] uint64_t max_vram_budget_bytes() const noexcept;
   void set_max_vram_budget_bytes(uint64_t bytes) noexcept;
@@ -95,6 +97,8 @@ class Gemma4VulkanRuntime {
   // Vulkan command submission with memory barriers between dependent ops.
   [[nodiscard]] bool begin_batch(std::string& err);
   [[nodiscard]] bool end_and_submit(std::string& err);
+  void set_auto_barrier(bool enable) noexcept;
+  void emit_barrier() noexcept;
   [[nodiscard]] bool synchronize(std::string& err);
 
   [[nodiscard]] bool dispatch_gemv_q8(const VulkanBuffer& w_q8,
@@ -151,6 +155,34 @@ class Gemma4VulkanRuntime {
                                    uint32_t ring_cap,
                                    float scale,
                                    std::string& err);
+
+  [[nodiscard]] bool dispatch_attn_shared_prefix(const VulkanBuffer& q_f32,
+                                                 const VulkanBuffer& prefix_k_fp16,
+                                                 const VulkanBuffer& prefix_v_fp16,
+                                                 const VulkanBuffer& tail_k_fp16,
+                                                 const VulkanBuffer& tail_v_fp16,
+                                                 const VulkanBuffer& meta_uvec4,
+                                                 const VulkanBuffer& out_f32,
+                                                 uint32_t n_q_heads,
+                                                 uint32_t n_kv_heads,
+                                                 uint32_t head_dim,
+                                                 uint32_t q_rows,
+                                                 uint32_t sliding_window,
+                                                 uint32_t ring_cap,
+                                                 float scale,
+                                                 std::string& err);
+
+  [[nodiscard]] bool dispatch_layout_ops(const VulkanBuffer& src_f32,
+                                         const VulkanBuffer* idx_u32,
+                                         const VulkanBuffer& dst_f32,
+                                         uint32_t mode,
+                                         uint32_t d0,
+                                         uint32_t d1,
+                                         uint32_t d2,
+                                         uint32_t d3,
+                                         uint32_t d4,
+                                         uint32_t total_elems,
+                                         std::string& err);
 
   [[nodiscard]] bool dispatch_elementwise(const VulkanBuffer& a_f32,
                                           const VulkanBuffer* b_f32,

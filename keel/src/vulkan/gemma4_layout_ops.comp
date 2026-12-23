@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: On-GPU layout & gather helpers to eliminate
+// host roundtrips during PLE layer-major transpose and batched tail slicing.
+//   mode == 0: PLE transpose [M, n_l, ple_d] -> [n_l, dst_layer_stride]
+//              (d0=M, d1=n_l, d2=ple_d, d3=dst_layer_stride)
+//   mode == 1: Row gather dst[(dst_row_off + q) * dim + d] = src[idx[q] * dim + d]
+//              (d0=Q, d1=dim, d2=dst_row_off)
+//   mode == 2: PLE row gather dst[li * dst_layer_stride + (dst_row_off + q) * ple_d + d]
+//              = src[(idx[q] * n_l + li) * ple_d + d]
+//              (d0=Q, d1=n_l, d2=ple_d, d3=dst_layer_stride, d4=dst_row_off)
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float src_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer IdxBuf {
+    uint idx_data[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    float dst_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint d0;
+    uint d1;
+    uint d2;
+    uint d3;
+    uint d4;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.mode == 0u) {
+        uint total = pc.d0 * pc.d1 * pc.d2;
+        if (i >= total) return;
+        uint d = i % pc.d2;
+        uint tmp = i / pc.d2;
+        uint li = tmp % pc.d1;
+        uint m = tmp / pc.d1;
+        dst_data[li * pc.d3 + m * pc.d2 + d] = src_data[i];
+    } else if (pc.mode == 1u) {
+        uint total = pc.d0 * pc.d1;
+        if (i >= total) return;
+        uint q = i / pc.d1;
+        uint d = i % pc.d1;
+        uint src_row = idx_data[q];
+        dst_data[(pc.d2 + q) * pc.d1 + d] = src_data[src_row * pc.d1 + d];
+    } else if (pc.mode == 2u) {
+        uint total = pc.d0 * pc.d1 * pc.d2;
+        if (i >= total) return;
+        uint d = i % pc.d2;
+        uint tmp = i / pc.d2;
+        uint li = tmp % pc.d1;
+        uint q = tmp / pc.d1;
+        uint src_row = idx_data[q];
+        dst_data[li * pc.d3 + (pc.d4 + q) * pc.d2 + d] =
+            src_data[(src_row * pc.d1 + li) * pc.d2 + d];
+    }
+}

@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Tiled BF16/F16 GEMM (BM=32, BN=64, BK=32)
+// with FP32 register accumulation and bank-conflict-free LDS tiling.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WeightsBuf {
+    uint w_words[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputAct {
+    float x_data[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float bias_data[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;       // N
+    uint cols;       // K
+    uint batch;      // M
+    uint mode;       // 0 = BF16
+    uint has_bias;   // 1 if bias_data valid
+    uint out_stride; // stride between batch rows in y_data
+} pc;
+
+shared float s_W[64][33];
+shared float s_X[32][33];
+
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16u);
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;  // 0..7  (4 batch cols/thread -> 32)
+    uint ty = gl_LocalInvocationID.y;  // 0..15 (4 weight rows/thread -> 64)
+    uint tid = ty * 8u + tx;           // 0..127
+
+    uint bn = gl_WorkGroupID.x * 64u;
+    uint bm = gl_WorkGroupID.y * 32u;
+
+    float c00 = 0.0, c01 = 0.0, c02 = 0.0, c03 = 0.0;
+    float c10 = 0.0, c11 = 0.0, c12 = 0.0, c13 = 0.0;
+    float c20 = 0.0, c21 = 0.0, c22 = 0.0, c23 = 0.0;
+    float c30 = 0.0, c31 = 0.0, c32 = 0.0, c33 = 0.0;
+
+    uint w_k_pair = tid & 15u;         // 0..15 -> k_local = w_k_pair * 2
+    uint w_r0 = tid >> 4u;             // 0..7
+    uint x_k = tid & 31u;              // 0..31
+    uint x_m0 = tid >> 5u;             // 0..3
+
+    uint wr = ty * 4u;
+    uint xr = tx * 4u;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        // Cooperatively load W[bn..bn+63, k0..k0+31] (8 BF16 pairs / thread)
+        uint k_pair_abs = k0 + (w_k_pair << 1u);
+        for (uint s = 0u; s < 8u; ++s) {
+            uint lr = w_r0 + (s << 3u);
+            uint gr = bn + lr;
+            float w0 = 0.0;
+            float w1 = 0.0;
+            if (gr < pc.rows && k_pair_abs < pc.cols) {
+                uint e = gr * pc.cols + k_pair_abs;
+                if (k_pair_abs + 1u < pc.cols) {
+                    if ((e & 1u) == 0u) {
+                        uint packed = w_words[e >> 1u];
+                        if (pc.mode == 2u) {
+                            vec2 wv = unpackHalf2x16(packed);
+                            w0 = wv.x;
+                            w1 = wv.y;
+                        } else {
+                            w0 = bf16_to_f32(packed & 0xFFFFu);
+                            w1 = bf16_to_f32(packed >> 16u);
+                        }
+                    } else {
+                        uint p0 = w_words[e >> 1u];
+                        uint p1 = w_words[(e + 1u) >> 1u];
+                        if (pc.mode == 2u) {
+                            w0 = unpackHalf2x16(p0).y;
+                            w1 = unpackHalf2x16(p1).x;
+                        } else {
+                            w0 = bf16_to_f32(p0 >> 16u);
+                            w1 = bf16_to_f32(p1 & 0xFFFFu);
+                        }
+                    }
+                } else {
+                    uint p = w_words[e >> 1u];
+                    if (pc.mode == 2u) {
+                        vec2 wv = unpackHalf2x16(p);
+                        w0 = ((e & 1u) == 0u) ? wv.x : wv.y;
+                    } else {
+                        uint h = ((e & 1u) == 0u) ? (p & 0xFFFFu) : (p >> 16u);
+                        w0 = bf16_to_f32(h);
+                    }
+                }
+            }
+            s_W[lr][(w_k_pair << 1u)] = w0;
+            s_W[lr][(w_k_pair << 1u) + 1u] = w1;
+        }
+
+        // Cooperatively load X[bm..bm+31, k0..k0+31] (8 floats / thread)
+        uint gx_k = k0 + x_k;
+        for (uint s = 0u; s < 8u; ++s) {
+            uint lm = x_m0 + (s << 2u);
+            uint gm = bm + lm;
+            float xv = 0.0;
+            if (gm < pc.batch && gx_k < pc.cols) {
+                xv = x_data[gm * pc.cols + gx_k];
+            }
+            s_X[lm][x_k] = xv;
+        }
+
+        barrier();
+
+        for (uint k = 0u; k < 32u; ++k) {
+            float w0 = s_W[wr + 0u][k];
+            float w1 = s_W[wr + 1u][k];
+            float w2 = s_W[wr + 2u][k];
+            float w3 = s_W[wr + 3u][k];
+
+            float x0 = s_X[xr + 0u][k];
+            float x1 = s_X[xr + 1u][k];
+            float x2 = s_X[xr + 2u][k];
+            float x3 = s_X[xr + 3u][k];
+
+            c00 = fma(w0, x0, c00); c01 = fma(w0, x1, c01);
+            c02 = fma(w0, x2, c02); c03 = fma(w0, x3, c03);
+            c10 = fma(w1, x0, c10); c11 = fma(w1, x1, c11);
+            c12 = fma(w1, x2, c12); c13 = fma(w1, x3, c13);
+            c20 = fma(w2, x0, c20); c21 = fma(w2, x1, c21);
+            c22 = fma(w2, x2, c22); c23 = fma(w2, x3, c23);
+            c30 = fma(w3, x0, c30); c31 = fma(w3, x1, c31);
+            c32 = fma(w3, x2, c32); c33 = fma(w3, x3, c33);
+        }
+
+        barrier();
+    }
+
+    uint r0 = bn + wr + 0u;
+    uint r1 = bn + wr + 1u;
+    uint r2 = bn + wr + 2u;
+    uint r3 = bn + wr + 3u;
+
+    float b0 = (pc.has_bias != 0u && r0 < pc.rows) ? bias_data[r0] : 0.0;
+    float b1 = (pc.has_bias != 0u && r1 < pc.rows) ? bias_data[r1] : 0.0;
+    float b2 = (pc.has_bias != 0u && r2 < pc.rows) ? bias_data[r2] : 0.0;
+    float b3 = (pc.has_bias != 0u && r3 < pc.rows) ? bias_data[r3] : 0.0;
+
+    uint m0 = bm + xr + 0u;
+    uint m1 = bm + xr + 1u;
+    uint m2 = bm + xr + 2u;
+    uint m3 = bm + xr + 3u;
+
+    if (m0 < pc.batch) {
+        uint base = m0 * pc.out_stride;
+        if (r0 < pc.rows) y_data[base + r0] = c00 + b0;
+        if (r1 < pc.rows) y_data[base + r1] = c10 + b1;
+        if (r2 < pc.rows) y_data[base + r2] = c20 + b2;
+        if (r3 < pc.rows) y_data[base + r3] = c30 + b3;
+    }
+    if (m1 < pc.batch) {
+        uint base = m1 * pc.out_stride;
+        if (r0 < pc.rows) y_data[base + r0] = c01 + b0;
+        if (r1 < pc.rows) y_data[base + r1] = c11 + b1;
+        if (r2 < pc.rows) y_data[base + r2] = c21 + b2;
+        if (r3 < pc.rows) y_data[base + r3] = c31 + b3;
+    }
+    if (m2 < pc.batch) {
+        uint base = m2 * pc.out_stride;
+        if (r0 < pc.rows) y_data[base + r0] = c02 + b0;
+        if (r1 < pc.rows) y_data[base + r1] = c12 + b1;
+        if (r2 < pc.rows) y_data[base + r2] = c22 + b2;
+        if (r3 < pc.rows) y_data[base + r3] = c32 + b3;
+    }
+    if (m3 < pc.batch) {
+        uint base = m3 * pc.out_stride;
+        if (r0 < pc.rows) y_data[base + r0] = c03 + b0;
+        if (r1 < pc.rows) y_data[base + r1] = c13 + b1;
+        if (r2 < pc.rows) y_data[base + r2] = c23 + b2;
+        if (r3 < pc.rows) y_data[base + r3] = c33 + b3;
+    }
+}

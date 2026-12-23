@@ -145,6 +145,10 @@ __device__ __forceinline__ i32_vec8_t wmma_i32_16x16x16_iu4(
   return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(ASign, a, BSign, b, c, Clamp);
 #endif
 }
+
+__device__ __forceinline__ int32_t dot4_i8(uint32_t a, uint32_t b, int32_t c) noexcept {
+  return __builtin_amdgcn_sudot4(true, static_cast<int32_t>(a), true, static_cast<int32_t>(b), c, false);
+}
 }  // namespace kps::keel::gpu_compat
 
 #elif defined(__CUDACC__)
@@ -977,9 +981,103 @@ __device__ __forceinline__ f32_vec8_t wmma_f32_16x16x16_bf16(
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
 template <bool ASign, bool BSign, bool Clamp>
+__device__ __forceinline__ i32_vec8_t wmma_i32_16x16x16_iu8(
+    i32_vec4_t a, i32_vec4_t b, i32_vec8_t c) noexcept {
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  uint32_t a0 = 0u, a1 = 0u, b_lo = 0u, b_hi = 0u;
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const uint32_t ta0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(a.v[p]), gid);
+    const uint32_t ta1 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(a.v[p]), gid + 8);
+    const uint32_t tbl = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b.v[p]), gid);
+    const uint32_t tbh = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b.v[p]), gid + 8);
+    if (tid4 == p) {
+      a0 = ta0;
+      a1 = ta1;
+      b_lo = tbl;
+      b_hi = tbh;
+    }
+  }
+  int32_t d_lo0 = 0, d_lo1 = 0, d_lo2 = 0, d_lo3 = 0;
+  int32_t d_hi0 = 0, d_hi1 = 0, d_hi2 = 0, d_hi3 = 0;
+  if constexpr (ASign && BSign) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  } else if constexpr (!ASign && BSign) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  } else if constexpr (ASign && !BSign) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  }
+  const int col = lane & 15;
+  const int hi_half = lane >> 4;
+  const int t_src = (col & 7) >> 1;
+  const bool is_hi = (col >= 8);
+  const bool odd_c = ((col & 1) != 0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int g_src = (i << 1) | hi_half;
+    const int src_lane = (g_src << 2) | t_src;
+    const int32_t v_l0 = __shfl_sync(0xFFFFFFFFu, d_lo0, src_lane);
+    const int32_t v_l1 = __shfl_sync(0xFFFFFFFFu, d_lo1, src_lane);
+    const int32_t v_h0 = __shfl_sync(0xFFFFFFFFu, d_hi0, src_lane);
+    const int32_t v_h1 = __shfl_sync(0xFFFFFFFFu, d_hi1, src_lane);
+    c.v[i] += is_hi ? (odd_c ? v_h1 : v_h0) : (odd_c ? v_l1 : v_l0);
+    const int32_t w_l2 = __shfl_sync(0xFFFFFFFFu, d_lo2, src_lane);
+    const int32_t w_l3 = __shfl_sync(0xFFFFFFFFu, d_lo3, src_lane);
+    const int32_t w_h2 = __shfl_sync(0xFFFFFFFFu, d_hi2, src_lane);
+    const int32_t w_h3 = __shfl_sync(0xFFFFFFFFu, d_hi3, src_lane);
+    c.v[i + 4] += is_hi ? (odd_c ? w_h3 : w_h2) : (odd_c ? w_l3 : w_l2);
+  }
+  return c;
+}
+
+template <bool ASign, bool BSign, bool Clamp>
 __device__ __forceinline__ i32_vec8_t wmma_i32_16x16x16_iu4(
     i32_vec2_t a, i32_vec2_t b, i32_vec8_t c) noexcept {
   return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(ASign, a, BSign, b, c, Clamp);
+}
+
+__device__ __forceinline__ int32_t dot4_i8(uint32_t a, uint32_t b, int32_t c) noexcept {
+  return __dp4a(static_cast<int>(a), static_cast<int>(b), c);
 }
 #endif
 
