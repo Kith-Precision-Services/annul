@@ -48,6 +48,29 @@ using ze_memory_access_attribute_t = uint32_t;
 
 inline constexpr ze_result_t ZE_RESULT_SUCCESS = 0u;
 inline constexpr ze_result_t ZE_RESULT_NOT_READY = 1u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_DEVICE_LOST = 0x70000001u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY = 0x70000002u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY = 0x70000003u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_MODULE_BUILD_FAILURE = 0x70000004u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_MODULE_LINK_FAILURE = 0x70000005u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_DEVICE_REQUIRES_RESET = 0x70000006u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_DEVICE_IN_LOW_POWER_STATE = 0x70000007u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS = 0x70010000u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_NOT_AVAILABLE = 0x70010001u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE = 0x70020000u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_UNINITIALIZED = 0x78000001u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_UNSUPPORTED_VERSION = 0x78000002u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_UNSUPPORTED_FEATURE = 0x78000003u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INVALID_ARGUMENT = 0x78000004u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INVALID_NULL_HANDLE = 0x78000005u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE = 0x78000006u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INVALID_NULL_POINTER = 0x78000007u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INVALID_SIZE = 0x78000008u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_UNSUPPORTED_SIZE = 0x78000009u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INVALID_ENUMERATION = 0x7800000bu;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INVALID_NATIVE_BINARY = 0x7800000eu;
+inline constexpr ze_result_t ZE_RESULT_ERROR_INVALID_SYNCHRONIZATION_OBJECT = 0x78000011u;
+inline constexpr ze_result_t ZE_RESULT_ERROR_UNKNOWN = 0x7ffffffeu;
 
 inline constexpr ze_init_flags_t ZE_INIT_FLAG_GPU_ONLY = 1u << 0;
 
