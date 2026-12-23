@@ -203,11 +203,49 @@ void test_quantized_x_bias_identity() {
   }
 }
 
+void test_wave32_3w_alignbit_exact() {
+  uint64_t rng = 0x9E3779B97F4A7C15ull;
+  auto next_u32 = [&]() -> uint32_t {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return static_cast<uint32_t>(rng);
+  };
+
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+    const uint32_t W = expected_tile_words(cid);
+    for (int trial = 0; trial < 32; ++trial) {
+      std::vector<uint32_t> tile(W);
+      for (uint32_t w = 0u; w < W; ++w) tile[w] = next_u32();
+
+      int8_t ref_i8[256];
+      decode_tile_i8_host(cid, tile.data(), ref_i8);
+
+      for (uint32_t r = 0u; r < 16u; ++r) {
+        uint32_t i0 = 0u, i1 = 0u, i2 = 0u, bo0 = 0u;
+        fitq2_row_window_params(cid, r, i0, i1, i2, bo0);
+        const uint32_t w0 = tile[i0];
+        const uint32_t w1 = tile[i1];
+        const uint32_t w2 = tile[i2];
+        const uint32_t wf = (cid == 3u) ? tile[12u + r] : 0u;
+        uint32_t got_i8x4[4] = {0u, 0u, 0u, 0u};
+        decode_row16_from_3w_host(cid, r, w0, w1, w2, wf, bo0, got_i8x4);
+        for (uint32_t p = 0u; p < 4u; ++p) {
+          uint32_t ref_i8x4 = 0u;
+          std::memcpy(&ref_i8x4, &ref_i8[r * 16u + p * 4u], 4u);
+          assert(got_i8x4[p] == ref_i8x4);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   test_header_parse_and_reject();
   test_ring_and_swar_bit_exact();
   test_quantized_x_bias_identity();
+  test_wave32_3w_alignbit_exact();
   return 0;
 }
