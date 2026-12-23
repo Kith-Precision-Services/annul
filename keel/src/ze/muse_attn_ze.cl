@@ -239,6 +239,7 @@ inline void ze_qk_norm_rope_kv_tq4_impl(
     if (lane == 0) s_red[sg] = uu16;
     barrier(CLK_LOCAL_MEM_FENCE);
     float uu = s_red[0] + s_red[1];
+    barrier(CLK_LOCAL_MEM_FENCE);
     float rms = sqrt(uu * (1.0f / 128.0f));
     ushort pk = 0u;
     ushort sc = 0u;
@@ -257,6 +258,7 @@ inline void ze_qk_norm_rope_kv_tq4_impl(
       if (lane == 0) s_red[sg] = zz16;
       barrier(CLK_LOCAL_MEM_FENCE);
       float zz = s_red[0] + s_red[1];
+      barrier(CLK_LOCAL_MEM_FENCE);
       float alpha = (pass == 0) ? ((uz > 1e-12f) ? (uu / uz) : rms)
                                 : ((zz > 1e-12f) ? (uz / zz) : rms);
       pk = (ushort)(q0 | (q1 << 4u) | (q2 << 8u) | (q3 << 12u));
@@ -1535,36 +1537,32 @@ __kernel void k_muse_kv_tree_compact(
     __global const int* dev_base_pos,
     __global const int* dev_keep,
     int base_pos, int keep, int n_layers, int n_kv, int head_dim, int swa_ring_cap) {
-  int lyr = (int)get_group_id(0);
-  if (lyr >= n_layers) return;
+  int kvh = (int)get_group_id(0);
+  int lyr = (int)get_group_id(1);
+  int d = (int)get_local_id(0);
+  if (kvh >= n_kv || lyr >= n_layers || d >= head_dim || head_dim > 128) return;
   int bp = dev_base_pos ? (*dev_base_pos) : base_pos;
-  int kp = dev_keep ? (*dev_keep) : keep;
+  int kp = min(32, dev_keep ? (*dev_keep) : keep);
   if (kp <= 0) return;
   int rc = layer_ring_caps ? layer_ring_caps[lyr] : swa_ring_cap;
   __global ushort* kc = layer_k_ptrs ? (__global ushort*)layer_k_ptrs[lyr] : k_cache_single;
   __global ushort* vc = layer_v_ptrs ? (__global ushort*)layer_v_ptrs[lyr] : v_cache_single;
-  int row_elems = n_kv * head_dim;
-  int tid = (int)get_local_id(0);
-  __local ushort tmp_k[256];
-  __local ushort tmp_v[256];
+  int kvdim = n_kv * head_dim;
+  size_t kh_off = (size_t)kvh * (size_t)head_dim + (size_t)d;
+  __local ushort sK[32][128];
+  __local ushort sV[32][128];
   for (int i = 0; i < kp; ++i) {
-    int node = accepted_path[i];
-    if (node == i) continue;
-    int src_p = (rc > 0) ? ((bp + node) % rc) : (bp + node);
-    int dst_p = (rc > 0) ? ((bp + i) % rc) : (bp + i);
-    for (int e0 = 0; e0 < row_elems; e0 += 256) {
-      int rem = min(256, row_elems - e0);
-      for (int c = tid; c < rem; c += 128) {
-        tmp_k[c] = kc[(size_t)src_p * (size_t)row_elems + (size_t)(e0 + c)];
-        tmp_v[c] = vc[(size_t)src_p * (size_t)row_elems + (size_t)(e0 + c)];
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-      for (int c = tid; c < rem; c += 128) {
-        kc[(size_t)dst_p * (size_t)row_elems + (size_t)(e0 + c)] = tmp_k[c];
-        vc[(size_t)dst_p * (size_t)row_elems + (size_t)(e0 + c)] = tmp_v[c];
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    int src_pos = bp + accepted_path[i];
+    int src_slot = (rc > 0) ? (src_pos % rc) : src_pos;
+    sK[i][d] = kc[(size_t)src_slot * (size_t)kvdim + kh_off];
+    sV[i][d] = vc[(size_t)src_slot * (size_t)kvdim + kh_off];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = 0; i < kp; ++i) {
+    int dst_pos = bp + i;
+    int dst_slot = (rc > 0) ? (dst_pos % rc) : dst_pos;
+    kc[(size_t)dst_slot * (size_t)kvdim + kh_off] = sK[i][d];
+    vc[(size_t)dst_slot * (size_t)kvdim + kh_off] = sV[i][d];
   }
 }
 
@@ -1580,38 +1578,47 @@ __kernel void k_muse_kv_tree_compact_tq4(
     __global const int* dev_keep,
     int base_pos, int keep, int n_layers, int n_kv, int head_dim, int swa_ring_cap,
     int tq4_row_bytes) {
-  int lyr = (int)get_group_id(0);
-  if (lyr >= n_layers) return;
+  int kvh = (int)get_group_id(0);
+  int lyr = (int)get_group_id(1);
+  int tid = (int)get_local_id(0);
+  if (kvh >= n_kv || lyr >= n_layers || head_dim != 128) return;
   int bp = dev_base_pos ? (*dev_base_pos) : base_pos;
-  int kp = dev_keep ? (*dev_keep) : keep;
+  int kp = min(32, dev_keep ? (*dev_keep) : keep);
   if (kp <= 0) return;
   int rc = layer_ring_caps ? layer_ring_caps[lyr] : swa_ring_cap;
   __global uchar* kc = layer_k_ptrs ? (__global uchar*)layer_k_ptrs[lyr] : k_cache_single;
   __global uchar* vc = layer_v_ptrs ? (__global uchar*)layer_v_ptrs[lyr] : v_cache_single;
-  int tid = (int)get_local_id(0);
-  __local uchar tmp_k[512];
-  __local uchar tmp_v[512];
+  size_t pay_off = (size_t)kvh * 64u;
+  size_t sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+  __local ushort sK_pay[32][32];
+  __local ushort sV_pay[32][32];
+  __local ushort sK_sc[32];
+  __local ushort sV_sc[32];
   for (int i = 0; i < kp; ++i) {
-    int node = accepted_path[i];
-    if (node == i) continue;
-    int src_p = (rc > 0) ? ((bp + node) % rc) : (bp + node);
-    int dst_p = (rc > 0) ? ((bp + i) % rc) : (bp + i);
-    for (int e0 = 0; e0 < tq4_row_bytes; e0 += 512) {
-      int rem = min(512, tq4_row_bytes - e0);
-      for (int c = tid; c < rem; c += 64) {
-        tmp_k[c] = kc[(size_t)src_p * (size_t)tq4_row_bytes + (size_t)(e0 + c)];
-        tmp_v[c] = vc[(size_t)src_p * (size_t)tq4_row_bytes + (size_t)(e0 + c)];
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-      for (int c = tid; c < rem; c += 64) {
-        kc[(size_t)dst_p * (size_t)tq4_row_bytes + (size_t)(e0 + c)] = tmp_k[c];
-        vc[(size_t)dst_p * (size_t)tq4_row_bytes + (size_t)(e0 + c)] = tmp_v[c];
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
+    int src_pos = bp + accepted_path[i];
+    int src_slot = (rc > 0) ? (src_pos % rc) : src_pos;
+    size_t row_off = (size_t)src_slot * (size_t)tq4_row_bytes;
+    if (tid < 32) {
+      sK_pay[i][tid] = ((__global const ushort*)(kc + row_off + pay_off))[tid];
+      sV_pay[i][tid] = ((__global const ushort*)(vc + row_off + pay_off))[tid];
+    } else if (tid == 32) {
+      sK_sc[i] = *((__global const ushort*)(kc + row_off + sc_off));
+      sV_sc[i] = *((__global const ushort*)(vc + row_off + sc_off));
     }
   }
-  (void)n_kv;
-  (void)head_dim;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = 0; i < kp; ++i) {
+    int dst_pos = bp + i;
+    int dst_slot = (rc > 0) ? (dst_pos % rc) : dst_pos;
+    size_t row_off = (size_t)dst_slot * (size_t)tq4_row_bytes;
+    if (tid < 32) {
+      ((__global ushort*)(kc + row_off + pay_off))[tid] = sK_pay[i][tid];
+      ((__global ushort*)(vc + row_off + pay_off))[tid] = sV_pay[i][tid];
+    } else if (tid == 32) {
+      *((__global ushort*)(kc + row_off + sc_off)) = sK_sc[i];
+      *((__global ushort*)(vc + row_off + sc_off)) = sV_sc[i];
+    }
+  }
 }
 
 #endif  // ANNUL_MUSE_ATTN_ZE_CL

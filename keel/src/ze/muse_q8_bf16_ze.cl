@@ -353,29 +353,52 @@ __kernel void k_hearth_bf16_gemv_multi(
   int lane = tid & 15;
   int wave = tid >> 5;
   int lane32 = tid & 31;
-  int n = (int)get_group_id(0) * 4 + wave;
-  int active = (n < N);
-  __global const ushort* wr = active ? (W + (size_t)n * (size_t)K) : 0;
-  float acc[16];
-  for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
-  if (active) {
+  int n0 = ((int)get_group_id(0) * 4 + wave) * 2;
+  int m_base = (int)get_group_id(1) * 8;
+  int m_cnt = min(8, M - m_base);
+  if (m_cnt <= 0) return;
+  int has0 = (n0 < N);
+  int has1 = (n0 + 1 < N);
+  __global const ushort* w0 = has0 ? (W + (size_t)n0 * (size_t)K) : 0;
+  __global const ushort* w1 = has1 ? (W + (size_t)(n0 + 1) * (size_t)K) : 0;
+  float a0[8];
+  float a1[8];
+  for (int m = 0; m < 8; ++m) {
+    a0[m] = 0.0f;
+    a1[m] = 0.0f;
+  }
+  if (has0) {
     for (int c = lane32; c < K; c += 32) {
-      float wv = ze_bf16_to_f32(wr[c]);
-      for (int m = 0; m < M && m < 16; ++m) {
-        acc[m] = fma(wv, X[(size_t)m * (size_t)K + (size_t)c], acc[m]);
+      float wv0 = ze_bf16_to_f32(w0[c]);
+      float wv1 = has1 ? ze_bf16_to_f32(w1[c]) : 0.0f;
+      for (int m = 0; m < m_cnt; ++m) {
+        float xv = X[(size_t)(m_base + m) * (size_t)K + (size_t)c];
+        a0[m] = fma(wv0, xv, a0[m]);
+        if (has1) a1[m] = fma(wv1, xv, a1[m]);
       }
     }
   }
-  __local float sr[8];
-  float b0 = (active && bias) ? bias[n] : 0.0f;
-  for (int m = 0; m < M && m < 16; ++m) {
-    float s = sub_group_reduce_add(acc[m]);
-    if (lane == 0) sr[sg] = s;
+  __local float sr0[8];
+  __local float sr1[8];
+  float b0 = (has0 && bias) ? bias[n0] : 0.0f;
+  float b1 = (has1 && bias) ? bias[n0 + 1] : 0.0f;
+  for (int m = 0; m < m_cnt; ++m) {
+    float s0 = sub_group_reduce_add(a0[m]);
+    float s1 = sub_group_reduce_add(a1[m]);
+    if (lane == 0) {
+      sr0[sg] = s0;
+      sr1[sg] = s1;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (lane32 == 0 && active) {
-      float tot = sr[wave * 2] + sr[wave * 2 + 1] + b0;
-      size_t oi = (size_t)m * (size_t)N + (size_t)n;
-      Y[oi] = add_residual ? (Y[oi] + tot) : tot;
+    if (lane32 == 0 && has0) {
+      float tot0 = sr0[wave * 2] + sr0[wave * 2 + 1] + b0;
+      size_t oi0 = (size_t)(m_base + m) * (size_t)N + (size_t)n0;
+      Y[oi0] = add_residual ? (Y[oi0] + tot0) : tot0;
+      if (has1) {
+        float tot1 = sr1[wave * 2] + sr1[wave * 2 + 1] + b1;
+        size_t oi1 = oi0 + 1u;
+        Y[oi1] = add_residual ? (Y[oi1] + tot1) : tot1;
+      }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }

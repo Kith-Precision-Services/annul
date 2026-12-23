@@ -67,7 +67,9 @@ inline float ze_wg256_sum(float v, __local float* s16, int tid) {
   tot = sub_group_reduce_add(tot);
   if (tid == 0) s16[0] = tot;
   barrier(CLK_LOCAL_MEM_FENCE);
-  return s16[0];
+  float res = s16[0];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return res;
 }
 
 // Uniform-barrier Q8_1 block-32 quantizer for 256-thread workgroups (8 blocks/iter).
@@ -506,8 +508,16 @@ __kernel void k_muse_copy_cols_f32(
 
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_fill_f32(__global float* dst, int count, float value) {
-  int i = (int)get_group_id(0) * 256 + (int)get_local_id(0);
-  if (i < count) dst[i] = value;
+  int idx4 = ((int)get_group_id(0) * 256 + (int)get_local_id(0)) * 4;
+  if (idx4 >= count) return;
+  if (idx4 + 3 < count) {
+    dst[idx4 + 0] = value;
+    dst[idx4 + 1] = value;
+    dst[idx4 + 2] = value;
+    dst[idx4 + 3] = value;
+  } else {
+    for (int i = idx4; i < count; ++i) dst[i] = value;
+  }
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))

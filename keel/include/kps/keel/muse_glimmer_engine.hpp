@@ -7331,6 +7331,12 @@ class MuseGlimmerEngine {
 
     size_t k = 0;
     bind_amuse_mat(metas[k++], slab_vas, df_fc_);
+    const bool has_mxfp4_kernels =
+        (k_.mxfp4_gemv_m1 != nullptr && k_.mxfp4_wmma16 != nullptr && k_.mxfp4_wmma64 != nullptr);
+    if (df_fc_.kind == DevMatKind::Mxfp4Soa && !has_mxfp4_kernels) {
+      err = "muse_dflash2.amuse uses MXFP4 weights, which this backend does not support; load from safetensors instead";
+      return false;
+    }
     df_hidden_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
     df_final_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
     df_layers_.resize(static_cast<size_t>(dcfg.n_layers));
@@ -7507,8 +7513,12 @@ class MuseGlimmerEngine {
   bool upload_dflash2_weights_aql(const MuseDFlash2Weights& dw, MuseSafetensorsArchive& archive, std::string& err) {
     std::vector<PackItem> items;
     items.reserve(static_cast<size_t>(df_cfg_.n_layers) * 14u + 6u);
+    const bool has_mxfp4_kernels =
+        (k_.mxfp4_gemv_m1 != nullptr && k_.mxfp4_wmma16 != nullptr && k_.mxfp4_wmma64 != nullptr);
     const DevMatKind block_kind =
-        (opts_.weight_mode != MuseWeightMode::Bf16) ? DevMatKind::Mxfp4Soa : DevMatKind::Bf16;
+        (opts_.weight_mode == MuseWeightMode::Bf16) ? DevMatKind::Bf16
+        : has_mxfp4_kernels                         ? DevMatKind::Mxfp4Soa
+                                                    : DevMatKind::Q8Soa;
 
     append_matrix_item(items, {dw.fc}, block_kind, df_fc_);
     append_vec_f32_item(items, dw.hidden_norm, &df_hidden_norm_);
@@ -15319,8 +15329,13 @@ class MuseGlimmerEngine {
 
   bool df_use_q8_int8() const noexcept {
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-    return (k_.quant_x_q8_1 != nullptr && k_.swiglu_q8 != nullptr &&
-            (df_fc_.kind == DevMatKind::Mxfp4Soa || df_fc_.kind == DevMatKind::Q8Soa));
+    const bool has_q8_int8_mm =
+        (df_fc_.kind == DevMatKind::Mxfp4Soa)
+            ? (k_.mxfp4_wmma16_int8 != nullptr && k_.mxfp4_wmma64_int8 != nullptr)
+            : (df_fc_.kind == DevMatKind::Q8Soa)
+                  ? (k_.q8_wmma16_int8 != nullptr && k_.q8_wmma64_int8 != nullptr)
+                  : false;
+    return (k_.quant_x_q8_1 != nullptr && k_.swiglu_q8 != nullptr && has_q8_int8_mm);
 #else
     return false;
 #endif
