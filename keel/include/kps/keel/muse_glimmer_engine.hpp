@@ -9696,13 +9696,16 @@ class MuseGlimmerEngine {
       bool specialized = false;
       if (cid == 2 && k_.fitq2_t3_gemv_m1 != nullptr) { gk = k_.fitq2_t3_gemv_m1; specialized = true; }
       else if (cid == 3 && k_.fitq2_t3p5_gemv_m1 != nullptr) { gk = k_.fitq2_t3p5_gemv_m1; specialized = true; }
-      const uint32_t raw_gx = static_cast<uint32_t>((logical_N + 31) / 32);
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-      const uint32_t gx = raw_gx;
+      const uint32_t gx = static_cast<uint32_t>((logical_N + 31) / 32);
       const uint16_t gemv_bx = 128u;
       const bool push_cid = true;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      const uint32_t gx = static_cast<uint32_t>((logical_N + 15) / 16);
+      const uint16_t gemv_bx = 128u;
+      const bool push_cid = !specialized;
 #else
-      const uint32_t gx = raw_gx;
+      const uint32_t gx = static_cast<uint32_t>((logical_N + 31) / 32);
       const uint16_t gemv_bx = 256u;
       const bool push_cid = !specialized;
 #endif
@@ -9742,6 +9745,12 @@ class MuseGlimmerEngine {
     const int32_t m_tile = use_m16 ? 16 : 32;
     const uint16_t wmma_bx = use_m16 ? 128u : 64u;
     const uint32_t raw_gx = static_cast<uint32_t>((logical_N + 15) / 16);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    const int32_t m_tile = use_m16 ? 16 : (use_m32 ? 32 : 64);
+    const uint16_t wmma_bx = use_m16 ? 32u : 128u;
+    const uint32_t raw_gx = use_m16
+        ? static_cast<uint32_t>((logical_N + 15) / 16)
+        : static_cast<uint32_t>((logical_N + 63) / 64);
 #else
     const int32_t m_tile = use_m128 ? 128 : (use_m16 ? 16 : (use_m32 ? 32 : 64));
     const uint16_t wmma_bx = use_m128 ? 256u : 128u;
@@ -9914,6 +9923,10 @@ class MuseGlimmerEngine {
       constexpr uint16_t kFitq2PairPrepBx = 128u;
       constexpr uint16_t kFitq2PairGemvBx = 128u;
       constexpr uint16_t kFitq2PairWmmaBx = 64u;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      constexpr uint16_t kFitq2PairPrepBx = 256u;
+      constexpr uint16_t kFitq2PairGemvBx = 128u;
+      constexpr uint16_t kFitq2PairWmmaBx = 128u;
 #else
       constexpr uint16_t kFitq2PairPrepBx = 256u;
       constexpr uint16_t kFitq2PairGemvBx = 256u;
@@ -9932,7 +9945,11 @@ class MuseGlimmerEngine {
         return false;
       }
       if (M == 1 && k_.fitq2_gemv_m1_pair != nullptr) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        const uint32_t gx = static_cast<uint32_t>((N0 + 15) / 16 + (N1 + 15) / 16);
+#else
         const uint32_t gx = static_cast<uint32_t>((N0 + 31) / 32 + (N1 + 31) / 32);
+#endif
         return burst.emit(k_.fitq2_gemv_m1_pair, gx, 1, 1, kFitq2PairGemvBx, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat0.sc_va, err) &&
@@ -9963,6 +9980,12 @@ class MuseGlimmerEngine {
           const int32_t mt = (M <= 16) ? 16 : 32;
           const uint32_t gx = static_cast<uint32_t>((N0 + 15) / 16 + (N1 + 15) / 16);
           const uint16_t pair_bx = (M <= 16) ? 128u : 64u;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+          const int32_t mt = (M <= 16) ? 16 : ((M <= 32 && k_.fitq2_wmma32_regb_pair != nullptr) ? 32 : 64);
+          const uint32_t gx = (M <= 16)
+              ? static_cast<uint32_t>((N0 + 15) / 16 + (N1 + 15) / 16)
+              : static_cast<uint32_t>((N0 + 63) / 64 + (N1 + 63) / 64);
+          const uint16_t pair_bx = (M <= 16) ? 32u : kFitq2PairWmmaBx;
 #else
           const int32_t mt = (M <= 16) ? 16 : ((M <= 32 && k_.fitq2_wmma32_regb_pair != nullptr) ? 32 : 64);
           const uint32_t gx = static_cast<uint32_t>((N0 + 63) / 64 + (N1 + 63) / 64);
