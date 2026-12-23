@@ -289,9 +289,11 @@ namespace detail {
   if (arch == "bert") {
     out.cfg.arch = EncoderArchKind::Bert;
     out.cfg.norm_has_bias = true;
+    out.cfg.gelu_tanh_approx = false;
   } else if (arch == "modern-bert") {
     out.cfg.arch = EncoderArchKind::ModernBert;
     out.cfg.norm_has_bias = false;
+    out.cfg.gelu_tanh_approx = true;
   } else {
     err = "unsupported encoder architecture '" + arch + "' (expected bert or modern-bert)";
     return false;

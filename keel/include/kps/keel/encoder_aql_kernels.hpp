@@ -63,10 +63,12 @@ __device__ __forceinline__ float enc_gelu(float x, int32_t tanh_approx) noexcept
 
 // ---------------------------------------------------------------------------
 // 1. Token (+ optional Position + optional TokenType[0]) Embedding Gather
-//    Grid: (seq_len, 1, 1), Block: (256, 1, 1)
+//    Supports packed varlen batches via optional pos_ids[t] (nullptr => pos=t).
+//    Grid: (total_tokens, 1, 1), Block: (256, 1, 1)
 // ---------------------------------------------------------------------------
 extern "C" __global__ void enc_embed_gather_f16_f32(
     const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ pos_ids,
     const uint16_t* __restrict__ tok_embd,
     const float* __restrict__ pos_embd,
     const float* __restrict__ type_embd,
@@ -79,11 +81,13 @@ extern "C" __global__ void enc_embed_gather_f16_f32(
   const int32_t t = static_cast<int32_t>(blockIdx.x);
   if (t >= seq_len) return;
   const int32_t id = ids[t];
+  const int32_t pos = (pos_ids != nullptr) ? pos_ids[t] : t;
   const float* tok_f32 = reinterpret_cast<const float*>(tok_embd);
   const uint16_t* pos_f16 = reinterpret_cast<const uint16_t*>(pos_embd);
   const uint16_t* type_f16 = reinterpret_cast<const uint16_t*>(type_embd);
   const int64_t row_tok = static_cast<int64_t>(id) * hidden;
-  const int64_t row_pos = static_cast<int64_t>(t) * hidden;
+  const int64_t row_pos = static_cast<int64_t>(pos) * hidden;
+  const int64_t row_out = static_cast<int64_t>(t) * hidden;
 
   for (int32_t d = static_cast<int32_t>(threadIdx.x); d < hidden; d += 256) {
     float v = tok_is_f32 ? tok_f32[row_tok + d] : enc_f16_to_f32(tok_embd[row_tok + d]);
@@ -93,7 +97,7 @@ extern "C" __global__ void enc_embed_gather_f16_f32(
     if (type_embd != nullptr) {
       v += type_is_f16 ? enc_f16_to_f32(type_f16[d]) : type_embd[d];
     }
-    out[row_pos + d] = v;
+    out[row_out + d] = v;
   }
 }
 
@@ -485,11 +489,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma(
 }
 
 // ---------------------------------------------------------------------------
-// 5. NeoX Half-Split RoPE on fused QKV [seq, 3 * n_heads * head_dim]
-//    Grid: (seq_len, n_heads, 1), Block: (64, 1, 1) (supports head_dim <= 128)
+// 5. NeoX Half-Split RoPE on fused QKV [total_tokens, 3 * n_heads * head_dim]
+//    Supports packed varlen batches via optional pos_ids[t] (nullptr => pos=t).
+//    Grid: (total_tokens, n_heads, 1), Block: (64, 1, 1) (supports head_dim <= 128)
 // ---------------------------------------------------------------------------
 extern "C" __global__ void enc_rope_neox_qkv_f32(
     float* __restrict__ qkv,
+    const int32_t* __restrict__ pos_ids,
     int32_t seq_len,
     int32_t n_heads,
     int32_t head_dim,
@@ -500,8 +506,9 @@ extern "C" __global__ void enc_rope_neox_qkv_f32(
   const int32_t p = static_cast<int32_t>(threadIdx.x);
   if (t >= seq_len || h >= n_heads || p >= half) return;
 
+  const int32_t pos = (pos_ids != nullptr) ? pos_ids[t] : t;
   const int32_t hidden = n_heads * head_dim;
-  const float freq = static_cast<float>(t) *
+  const float freq = static_cast<float>(pos) *
                      powf(rope_theta, -2.0f * static_cast<float>(p) / static_cast<float>(head_dim));
   const float c = cosf(freq);
   const float s = sinf(freq);
@@ -520,16 +527,21 @@ extern "C" __global__ void enc_rope_neox_qkv_f32(
 // ---------------------------------------------------------------------------
 // 6. Tiled Bidirectional FlashAttention-Style Online-Softmax Attention
 //    Supports separate Q/K/V or fused QKV, head_dim <= 128 (optimized for 64),
-//    both global (swa_half_window == 0) and bidirectional SWA (|q-k| <= swa_half_window)
-//    up to seq_len = 8192+ with zero O(N^2) global scratch.
+//    both global (swa_half_window == 0) and bidirectional SWA (|q-k| <= swa_half_window),
+//    and packed varlen batches via optional (seq_offsets, blk_seq_id, blk_q_off)
+//    so every WG stays 100% inside a single sequence [seq_start, seq_end) with
+//    zero cross-sequence leakage and zero O(N^2) global scratch.
 //    8 Wave32s per WG (BQ=8 queries sharing BK=32 K/V tiles in LDS).
-//    Grid: (ceil(seq_len / 8), n_heads, 1), Block: (256, 1, 1)
+//    Grid: (n_q_blocks, n_heads, 1), Block: (256, 1, 1)
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 2) void enc_bidir_attn_f32(
     const float* __restrict__ q_ptr,
     const float* __restrict__ k_ptr,
     const float* __restrict__ v_ptr,
     float* __restrict__ out,
+    const int32_t* __restrict__ seq_offsets,
+    const int32_t* __restrict__ blk_seq_id,
+    const int32_t* __restrict__ blk_q_off,
     int32_t seq_len,
     int32_t n_heads,
     int32_t head_dim,
@@ -541,21 +553,32 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_bidir_attn_f32(
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const int32_t qi_lo = static_cast<int32_t>(blockIdx.x) * 8;
-  const int32_t qi = qi_lo + warp;
   const int32_t h = static_cast<int32_t>(blockIdx.y);
-  if (qi_lo >= seq_len || h >= n_heads) return;
+  if (h >= n_heads) return;
 
+  int32_t seq_start = 0;
+  int32_t seq_len_local = seq_len;
+  int32_t qi_local_lo = static_cast<int32_t>(blockIdx.x) * 8;
+  if (seq_offsets != nullptr) {
+    const int32_t b = blk_seq_id[blockIdx.x];
+    seq_start = seq_offsets[b];
+    seq_len_local = seq_offsets[b + 1] - seq_start;
+    qi_local_lo = blk_q_off[blockIdx.x];
+  }
+  if (qi_local_lo >= seq_len_local) return;
+
+  const int32_t qi_local = qi_local_lo + warp;
+  const int32_t qi_global = seq_start + qi_local;
   const int32_t hidden = n_heads * head_dim;
   const float scale = rsqrtf(static_cast<float>(head_dim));
   const int64_t h_off = static_cast<int64_t>(h) * head_dim;
-  const bool q_valid = (qi < seq_len);
+  const bool q_valid = (qi_local < seq_len_local);
   const bool hd64 = (head_dim <= 64);
 
   float qv0 = 0.0f, qv1 = 0.0f, qv2 = 0.0f, qv3 = 0.0f;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
   if (q_valid) {
-    const float* qr = q_ptr + static_cast<int64_t>(qi) * qkv_stride + h_off;
+    const float* qr = q_ptr + static_cast<int64_t>(qi_global) * qkv_stride + h_off;
     if (lane < head_dim) qv0 = qr[lane];
     if (lane + 32 < head_dim) qv1 = qr[lane + 32];
     if (!hd64) {
@@ -564,20 +587,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_bidir_attn_f32(
     }
   }
 
-  const int32_t qi_hi = (qi_lo + 7 < seq_len) ? (qi_lo + 7) : (seq_len - 1);
-  const int32_t wg_k_start = (swa_half_window > 0 && qi_lo > swa_half_window)
-                                 ? (qi_lo - swa_half_window)
+  const int32_t qi_hi = (qi_local_lo + 7 < seq_len_local) ? (qi_local_lo + 7) : (seq_len_local - 1);
+  const int32_t wg_k_start = (swa_half_window > 0 && qi_local_lo > swa_half_window)
+                                 ? (qi_local_lo - swa_half_window)
                                  : 0;
-  const int32_t wg_k_end = (swa_half_window > 0 && qi_hi + swa_half_window + 1 < seq_len)
+  const int32_t wg_k_end = (swa_half_window > 0 && qi_hi + swa_half_window + 1 < seq_len_local)
                                ? (qi_hi + swa_half_window + 1)
-                               : seq_len;
+                               : seq_len_local;
 
-  const int32_t q_k_start = (swa_half_window > 0 && qi > swa_half_window)
-                                ? (qi - swa_half_window)
+  const int32_t q_k_start = (swa_half_window > 0 && qi_local > swa_half_window)
+                                ? (qi_local - swa_half_window)
                                 : 0;
-  const int32_t q_k_end = (swa_half_window > 0 && qi + swa_half_window + 1 < seq_len)
-                              ? (qi + swa_half_window + 1)
-                              : seq_len;
+  const int32_t q_k_end = (swa_half_window > 0 && qi_local + swa_half_window + 1 < seq_len_local)
+                              ? (qi_local + swa_half_window + 1)
+                              : seq_len_local;
 
   float m = -1e30f;
   float l = 0.0f;
@@ -590,7 +613,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_bidir_attn_f32(
     for (int32_t p = 0; p < 4; ++p) {
       const int32_t r = warp * 4 + p;
       if (r < kn) {
-        const int64_t kv_off = static_cast<int64_t>(kb + r) * qkv_stride + h_off;
+        const int64_t kv_off = static_cast<int64_t>(seq_start + kb + r) * qkv_stride + h_off;
         const float* kr = k_ptr + kv_off;
         const float* vr = v_ptr + kv_off;
         if (lane < head_dim) {
@@ -666,7 +689,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_bidir_attn_f32(
 
   if (q_valid) {
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    float* orow = out + static_cast<int64_t>(qi) * hidden + h_off;
+    float* orow = out + static_cast<int64_t>(qi_global) * hidden + h_off;
     if (lane < head_dim) orow[lane] = acc0 * inv_l;
     if (lane + 32 < head_dim) orow[lane + 32] = acc1 * inv_l;
     if (!hd64) {
@@ -705,32 +728,42 @@ extern "C" __global__ void enc_geglu_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 9. Pooling: mode==0 CLS (row 0), mode==1 Mean; optional L2 normalize
-//    Grid: (1, 1, 1), Block: (256, 1, 1)
+// 9. Pooling: mode==0 CLS (first token of seq), mode==1 Mean; optional L2 norm
+//    Supports packed varlen batches via optional seq_offsets[B+1] (Grid.x = B).
+//    Grid: (B, 1, 1), Block: (256, 1, 1)
 // ---------------------------------------------------------------------------
 extern "C" __global__ void enc_pool_f32(
     const float* __restrict__ hidden_seq,
     float* __restrict__ out,
+    const int32_t* __restrict__ seq_offsets,
     int32_t seq_len,
     int32_t hidden,
     int32_t mode,
     int32_t l2_norm) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
   const int32_t warp = tid >> 5;
   __shared__ float s_sq[8];
 
+  const int32_t seq_start = (seq_offsets != nullptr) ? seq_offsets[b] : 0;
+  const int32_t seq_end = (seq_offsets != nullptr) ? seq_offsets[b + 1] : seq_len;
+  const int32_t slen = seq_end - seq_start;
+  float* out_b = out + static_cast<int64_t>(b) * hidden;
+
   float sq = 0.0f;
-  const float inv_s = (seq_len > 0) ? (1.0f / static_cast<float>(seq_len)) : 0.0f;
+  const float inv_s = (slen > 0) ? (1.0f / static_cast<float>(slen)) : 0.0f;
   for (int32_t d = tid; d < hidden; d += 256) {
     float v = 0.0f;
     if (mode == 0) {
-      v = hidden_seq[d];
+      v = (slen > 0) ? hidden_seq[static_cast<int64_t>(seq_start) * hidden + d] : 0.0f;
     } else {
-      for (int32_t t = 0; t < seq_len; ++t) v += hidden_seq[static_cast<int64_t>(t) * hidden + d];
+      for (int32_t t = seq_start; t < seq_end; ++t) {
+        v += hidden_seq[static_cast<int64_t>(t) * hidden + d];
+      }
       v *= inv_s;
     }
-    out[d] = v;
+    out_b[d] = v;
     sq += v * v;
   }
   if (l2_norm == 0) return;
@@ -744,20 +777,21 @@ extern "C" __global__ void enc_pool_f32(
   }
   __syncthreads();
   const float inv_n = s_sq[0];
-  for (int32_t d = tid; d < hidden; d += 256) out[d] *= inv_n;
+  for (int32_t d = tid; d < hidden; d += 256) out_b[d] *= inv_n;
 }
 
 // ---------------------------------------------------------------------------
 // 10. Fused SPLADE Max-Pool:
-//     out[v] = max_{t in 0..seq} log(1 + max(0, dot(h[t], E[v]) + bias[v]))
-//     Avoids materializing a [seq, vocab] buffer!
-//     Grid: (ceil(vocab / 8), 1, 1), Block: (256, 1, 1) (1 Wave32 per vocab row)
+//     out[b, v] = max_{t in seq_b} log(1 + max(0, dot(h[t], E[v]) + bias[v]))
+//     Supports packed varlen batches via optional seq_offsets[B+1] (Grid.y = B).
+//     Grid: (ceil(vocab / 8), B, 1), Block: (256, 1, 1) (1 Wave32 per vocab row)
 // ---------------------------------------------------------------------------
 extern "C" __global__ void enc_splade_pool_f32(
     const float* __restrict__ h,
     const uint16_t* __restrict__ embd,
     const float* __restrict__ bias,
     float* __restrict__ out,
+    const int32_t* __restrict__ seq_offsets,
     int32_t seq_len,
     int32_t hidden,
     int32_t vocab_size,
@@ -769,6 +803,10 @@ extern "C" __global__ void enc_splade_pool_f32(
   const int32_t v = static_cast<int32_t>(blockIdx.x) * 8 + warp;
   if (v >= vocab_size) return;
 
+  const int32_t b = static_cast<int32_t>(blockIdx.y);
+  const int32_t seq_start = (seq_offsets != nullptr) ? seq_offsets[b] : 0;
+  const int32_t seq_end = (seq_offsets != nullptr) ? seq_offsets[b + 1] : seq_len;
+
   const float* embd_f32 = reinterpret_cast<const float*>(embd);
   const uint16_t* b16 = reinterpret_cast<const uint16_t*>(bias);
   const float bv = (bias != nullptr)
@@ -777,7 +815,7 @@ extern "C" __global__ void enc_splade_pool_f32(
   const int64_t row = static_cast<int64_t>(v) * hidden;
 
   float best = 0.0f;
-  for (int32_t t = 0; t < seq_len; ++t) {
+  for (int32_t t = seq_start; t < seq_end; ++t) {
     const float* ht = h + static_cast<int64_t>(t) * hidden;
     float dot = 0.0f;
     for (int32_t d = lane; d < hidden; d += 32) {
@@ -789,7 +827,7 @@ extern "C" __global__ void enc_splade_pool_f32(
       best = fmaxf(best, log1pf(logit));
     }
   }
-  if (lane == 0) out[v] = best;
+  if (lane == 0) out[static_cast<int64_t>(b) * vocab_size + v] = best;
 }
 
 #endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)

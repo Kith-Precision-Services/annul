@@ -93,7 +93,10 @@ class EncoderTokenizer {
     if (!loaded_ || text.empty()) return {};
     switch (kind_) {
       case EncoderTokKind::Gpt2Bpe: {
-        const auto u = tokenize(bpe_, text, false, false);
+        // Match UserDefined added tokens (e.g. ModernBERT multi-space tokens)
+        // while keeping Control tokens inside user text as plain text.
+        const std::vector<ContentSpan> content{{0u, text.size()}};
+        const auto u = tokenize_rendered(bpe_, text, content, false);
         std::vector<int32_t> out;
         out.reserve(u.size());
         for (uint64_t id : u) out.push_back(static_cast<int32_t>(id));
