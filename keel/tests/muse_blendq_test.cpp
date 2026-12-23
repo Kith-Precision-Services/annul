@@ -115,6 +115,115 @@ void test_parser() {
   std::printf("[blendq-parser] PASS\n");
 }
 
+void test_kv_pool_accounting() {
+  constexpr size_t kMiB = 1ull << 20;
+  constexpr size_t kGiB = 1ull << 30;
+  // Realistic Muse-Glimmer-1.5 TQ4 full-KV geometry:
+  //   13 full layers * 2 (K,V) * 132 B/tok = 3,432 B/tok
+  //   39 SWA layers * 2 * 4096 * 132 B ~ 40.2 MiB/slot
+  //   DFlash-2 context ring: 2 * 40 MiB = 80 MiB/slot
+  constexpr size_t kPerTok = 3432u;
+  constexpr size_t kSwaSlot = 40u * kMiB;
+  constexpr size_t kDfSlot = 80u * kMiB;
+  constexpr size_t kFixedNoDf = kSwaSlot;
+  constexpr size_t kFixedWithDf = kSwaSlot + kDfSlot;
+  constexpr int32_t kSlots = 8;
+  constexpr int32_t kCtx = 1048576;
+
+  // 1. Explicit kv_pool_bytes: hard byte cap is never raised after DFlash-2 loads,
+  //    and kv_pool_tokens() subtracts BOTH SWA and DFlash-2 rings.
+  {
+    constexpr size_t kHardCap = 2u * kGiB;
+    const size_t lim_pre = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        kHardCap, 0, true, 8192, kSlots, kCtx, kPerTok, kFixedNoDf, 64u * kGiB, false);
+    const size_t lim_post = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        kHardCap, 0, true, 8192, kSlots, kCtx, kPerTok, kFixedWithDf, 60u * kGiB, false);
+    assert(lim_pre == kHardCap);
+    assert(lim_post == kHardCap);
+    const int64_t tok_pre = MuseGlimmerEngine::compute_kv_pool_tokens(
+        lim_pre, kHardCap, 0, kSlots, kPerTok, kFixedNoDf);
+    const int64_t tok_post = MuseGlimmerEngine::compute_kv_pool_tokens(
+        lim_post, kHardCap, 0, kSlots, kPerTok, kFixedWithDf);
+    assert(tok_pre == static_cast<int64_t>((kHardCap - kSlots * kFixedNoDf) / kPerTok));
+    assert(tok_post == static_cast<int64_t>((kHardCap - kSlots * kFixedWithDf) / kPerTok));
+    assert(tok_post < tok_pre);
+    // Cap smaller than fixed rings reports 0 available full-KV tokens (no underflow).
+    assert(MuseGlimmerEngine::compute_kv_pool_tokens(
+               kSlots * kFixedWithDf - 1u, kSlots * kFixedWithDf - 1u, 0, kSlots, kPerTok, kFixedWithDf) == 0);
+  }
+
+  // 2. Explicit kv_pool_tokens on UMA: raises pool limit by max_slots * 2 * dflash2_kv_buffer_bytes
+  //    while keeping reported full-KV token capacity exact.
+  {
+    constexpr int64_t kReqTok = 524288;
+    const size_t lim_pre = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, kReqTok, true, 8192, kSlots, kCtx, kPerTok, kFixedNoDf, 64u * kGiB, false);
+    const size_t lim_post = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, kReqTok, true, 8192, kSlots, kCtx, kPerTok, kFixedWithDf, 60u * kGiB, false);
+    assert(lim_post - lim_pre == static_cast<size_t>(kSlots) * kDfSlot);
+    assert(MuseGlimmerEngine::compute_kv_pool_tokens(
+               lim_pre, 0, kReqTok, kSlots, kPerTok, kFixedNoDf) == kReqTok);
+    assert(MuseGlimmerEngine::compute_kv_pool_tokens(
+               lim_post, 0, kReqTok, kSlots, kPerTok, kFixedWithDf) == kReqTok);
+  }
+
+  // 3. Explicit kv_pool_tokens on a 24 GiB discrete CUDA GPU:
+  //    clamps safely against (avail_vram - min_free) and (avail_vram / 2) when avail <= min_free,
+  //    so DFlash-2 rings can never blow past discrete VRAM floor!
+  {
+    constexpr int64_t kReqTok = 1048576;  // ~3.6 GiB full KV + ~960 MiB fixed = ~4.56 GiB desired
+    // Case 3a: 4 GiB free VRAM post-weights, 2 GiB min_free -> clamped to 2 GiB!
+    const size_t lim_clamped = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, kReqTok, true, 2048, kSlots, kCtx, kPerTok, kFixedWithDf, 4u * kGiB, true);
+    assert(lim_clamped == 2u * kGiB);
+    const int64_t tok_clamped = MuseGlimmerEngine::compute_kv_pool_tokens(
+        lim_clamped, 0, kReqTok, kSlots, kPerTok, kFixedWithDf);
+    assert(tok_clamped == static_cast<int64_t>((2u * kGiB - kSlots * kFixedWithDf) / kPerTok));
+    assert(tok_clamped < kReqTok);
+
+    // Case 3b: tight 24 GiB card where avail (1.5 GiB) <= min_free (2 GiB) -> clamped to avail / 2 (768 MiB)!
+    const size_t lim_tight = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, kReqTok, true, 2048, kSlots, kCtx, kPerTok, kFixedWithDf, 1536u * kMiB, true);
+    assert(lim_tight == 768u * kMiB);
+    assert(MuseGlimmerEngine::compute_kv_pool_tokens(
+               lim_tight, 0, kReqTok, kSlots, kPerTok, kFixedWithDf) == 0);
+  }
+
+  // 4. Auto elastic (min_free_ram_mib) before & after DFlash-2 on UMA and 24 GiB discrete GPU:
+  {
+    // UMA 128 GiB host: 80 GiB free pre-DF2 -> 77 GiB free post-DF2 (min_free=8 GiB)
+    const size_t uma_pre = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, 0, true, 8192, kSlots, kCtx, kPerTok, kFixedNoDf, 80u * kGiB, false);
+    const size_t uma_post = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, 0, true, 8192, kSlots, kCtx, kPerTok, kFixedWithDf, 77u * kGiB, false);
+    assert(uma_pre == 72u * kGiB);
+    assert(uma_post == 69u * kGiB);
+    const int64_t uma_tok_pre = MuseGlimmerEngine::compute_kv_pool_tokens(
+        uma_pre, 0, 0, kSlots, kPerTok, kFixedNoDf);
+    const int64_t uma_tok_post = MuseGlimmerEngine::compute_kv_pool_tokens(
+        uma_post, 0, 0, kSlots, kPerTok, kFixedWithDf);
+    assert(uma_tok_post < uma_tok_pre);
+    assert(uma_tok_post == static_cast<int64_t>((69u * kGiB - kSlots * kFixedWithDf) / kPerTok));
+
+    // Discrete 24 GiB GPU: 6 GiB free VRAM pre-DF2 -> 4 GiB free post-DF2 (min_free=2 GiB)
+    const size_t cuda_pre = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, 0, true, 2048, kSlots, kCtx, kPerTok, kFixedNoDf, 6u * kGiB, true);
+    const size_t cuda_post = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, 0, true, 2048, kSlots, kCtx, kPerTok, kFixedWithDf, 4u * kGiB, true);
+    assert(cuda_pre == 4u * kGiB);
+    assert(cuda_post == 2u * kGiB);
+    const int64_t cuda_tok_post = MuseGlimmerEngine::compute_kv_pool_tokens(
+        cuda_post, 0, 0, kSlots, kPerTok, kFixedWithDf);
+    assert(cuda_tok_post == static_cast<int64_t>((2u * kGiB - kSlots * kFixedWithDf) / kPerTok));
+
+    // Discrete GPU where avail <= min_free -> avail / 2
+    const size_t cuda_tight = MuseGlimmerEngine::compute_kv_pool_limit_bytes(
+        0, 0, true, 2048, kSlots, kCtx, kPerTok, kFixedWithDf, 1600u * kMiB, true);
+    assert(cuda_tight == 800u * kMiB);
+  }
+  std::printf("[kv-pool-accounting] PASS\n");
+}
+
 struct RunOut {
   std::vector<float> logits;
   std::vector<float> clone_logits;
@@ -322,6 +431,7 @@ RunOut run_config_isolated(
 
 int main() {
   test_parser();
+  test_kv_pool_accounting();
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
   build_synthetic_muse_8l(arch, blob);
