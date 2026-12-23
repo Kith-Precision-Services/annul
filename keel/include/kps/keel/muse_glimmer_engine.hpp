@@ -12555,9 +12555,17 @@ class MuseGlimmerEngine {
       auto can_had128_iu4 = [&](int32_t K_dim, bool has_lora) -> bool {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+        // PR #128's exact-INT8 64x128 Had128S4 kernels win on Strix (gfx1151), but on RDNA4
+        // (gfx12+) k_muse_had128s4_mlp_gu_swiglu64_i8 spills 7 VGPRs and adds +25 ms at M=64
+        // compared to native IU4 WMMA. Keep tree_min_m=64 on gfx12+ unless overridden.
+        const bool prefer_iu4_m64 =
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+            (kfd_ != nullptr && kfd_->node().gfx_target_version >= 120000u) ||
+#endif
+            (k_.had128s4_wmma64x128_i8 == nullptr);
         const int32_t tree_min_m = (env_had128_iu4_min_m > 0)
             ? env_had128_iu4_min_m
-            : ((k_.had128s4_wmma64x128_i8 != nullptr) ? 128 : 64);
+            : (prefer_iu4_m64 ? 64 : 128);
         const int32_t std_min_m = (env_had128_iu4_min_m > 128) ? env_had128_iu4_min_m : 128;
         return had128s4_iu4_kernels_ready_ &&
                (mode == ForwardMode::Standard || mode == ForwardMode::TreeVerify) &&
