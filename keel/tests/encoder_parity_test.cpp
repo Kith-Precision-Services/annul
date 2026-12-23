@@ -426,6 +426,11 @@ void add_gpt2_bpe_tokenizer(TinyGgufBuilder& b, int32_t pad_to_vocab = 0) {
     toks.push_back(mt);
     types.push_back(1);
   }
+  // UserDefined multi-space tokens (matching ModernBERT vocab 50254..50276)
+  toks.push_back("    "); types.push_back(4);
+  toks.push_back("   ");  types.push_back(4);
+  toks.push_back("  ");   types.push_back(4);
+  toks.push_back("|||EMAIL_ADDRESS|||"); types.push_back(4);
   while (static_cast<int32_t>(toks.size()) < pad_to_vocab) {
     toks.push_back("<extra_" + std::to_string(toks.size()) + ">");
     types.push_back(5);
@@ -559,7 +564,18 @@ void run_tokenizer_edge_case_suite() {
     const auto trunc_pair = tok.encode_pair("hello hello hello hello", " world world world world", 10);
     assert(trunc_pair.size() == 10u);
     assert(trunc_pair.front() == 0 && trunc_pair.back() == 2);
-    std::cout << "[ok] tokenizer gpt2/modern-bert BPE edge cases + encode_pair framing\n";
+
+    // ModernBERT UserDefined multi-space & sentinel tokens are matched while Control tokens stay plain
+    const auto ud_sp4 = tok.encode_raw("hello    hello");
+    assert(ud_sp4.size() == 3u && ud_sp4[0] == 263 && ud_sp4[1] == 269 && ud_sp4[2] == 263);
+    const auto ud_sp3 = tok.encode_raw("hello   hello");
+    assert(ud_sp3.size() == 3u && ud_sp3[0] == 263 && ud_sp3[1] == 270 && ud_sp3[2] == 263);
+    const auto ud_em = tok.encode_raw("|||EMAIL_ADDRESS|||");
+    assert(ud_em.size() == 1u && ud_em[0] == 272);
+    const auto ctrl_lit = tok.encode_raw("<cls>");
+    assert(ctrl_lit.size() > 1u && ctrl_lit[0] != 0);  // Control token NOT injected from user text
+
+    std::cout << "[ok] tokenizer gpt2/modern-bert BPE edge cases + UserDefined + encode_pair framing\n";
   }
 }
 
@@ -614,7 +630,7 @@ void run_wire_contract_suite() {
 
   // 2. /v1/rerank contract on synthetic ModernBERT + gpt2 BPE (raw logit, sort, top_n, documents vs texts)
   for (float bias_val : {-2.5f, 3.25f}) {
-    constexpr int32_t kVocab = 272;
+    constexpr int32_t kVocab = 280;
     TinyGgufBuilder b;
     build_tiny_modernbert(b, 64, 96, kVocab, 64, 2, 2, 4u, bias_val);
     add_gpt2_bpe_tokenizer(b, kVocab);
@@ -624,6 +640,7 @@ void run_wire_contract_suite() {
     EncoderEngineOptions opts;
     opts.device = EncoderDeviceMode::Cpu;
     assert(eng.load_model_from_memory(blob, opts, err, /*load_tokenizer=*/true));
+    assert(eng.config().gelu_tanh_approx == true);
 
     const std::vector<std::string> docs = {" world", "alpha", "hello world", "beta gamma"};
     std::vector<float> direct_logits;
@@ -754,6 +771,79 @@ void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal)
   // WMMA (>=16) + Tiled FlashAttention (global + SWA, multi-tile M=68 > 64)
   { TinyGgufBuilder b; build_tiny_bert(b, false, 128, 256, 32, 32, 2); check_case("bert_cls_wmma24", b.build(), ids_wmma24, EncoderPoolingKind::Cls, 128u, 3e-3f); }
   { TinyGgufBuilder b; build_tiny_modernbert(b, 128, 192, 32, 128, 3, 2, 16u); check_case("modernbert_rank_wmma68", b.build(), ids_wmma68, EncoderPoolingKind::RankMeanGelu, 1u, 3e-3f); }
+
+  // Packed varlen batching parity (B=1, 4, 8, 20 heterogeneous lengths)
+  auto check_varlen_batch = [&](const char* name, const std::vector<uint8_t>& blob,
+                                const std::vector<int32_t>& lens) {
+    std::vector<std::vector<int32_t>> seqs;
+    seqs.reserve(lens.size());
+    for (size_t b = 0; b < lens.size(); ++b) {
+      std::vector<int32_t> s(static_cast<size_t>(lens[b]));
+      for (int32_t i = 0; i < lens[b]; ++i) {
+        s[static_cast<size_t>(i)] = static_cast<int32_t>((b * 11u + static_cast<size_t>(i) * 5u + 1u) % 32u);
+      }
+      seqs.push_back(std::move(s));
+    }
+
+    EncoderEngine cpu;
+    EncoderEngineOptions copts;
+    copts.device = EncoderDeviceMode::Cpu;
+    std::string err;
+    assert(cpu.load_model_from_memory(blob, copts, err));
+    std::vector<std::vector<float>> cpu_seq(seqs.size());
+    for (size_t i = 0; i < seqs.size(); ++i) {
+      assert(cpu.forward_ids_cpu(seqs[i], cpu_seq[i], err));
+    }
+    std::vector<std::vector<float>> cpu_bat;
+    assert(cpu.forward_batch_ids(seqs, cpu_bat, err));
+    assert(cpu_bat.size() == seqs.size());
+    for (size_t i = 0; i < seqs.size(); ++i) {
+      compare_vecs(name, cpu_seq[i], cpu_bat[i], 1e-6f);
+    }
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (!hsaco_path.empty()) {
+      run_isolated(name, [&]() {
+        EncoderEngine gpu;
+        EncoderEngineOptions gopts;
+        gopts.device = EncoderDeviceMode::Aql;
+        gopts.device_ordinal = device_ordinal;
+        gopts.hsaco_path = hsaco_path;
+        std::string gerr;
+        if (!gpu.load_model_from_memory(blob, gopts, gerr)) {
+          std::cerr << "[fail] AQL load " << name << ": " << gerr << "\n";
+          _exit(1);
+        }
+        std::vector<std::vector<float>> gpu_bat;
+        if (!gpu.forward_batch_ids_aql(seqs, gpu_bat, gerr)) {
+          std::cerr << "[fail] AQL varlen batch " << name << ": " << gerr << "\n";
+          _exit(2);
+        }
+        assert(gpu_bat.size() == seqs.size());
+        double max_vs_cpu = 0.0;
+        for (size_t i = 0; i < seqs.size(); ++i) {
+          assert(gpu_bat[i].size() == cpu_seq[i].size());
+          for (size_t j = 0; j < gpu_bat[i].size(); ++j) {
+            max_vs_cpu = std::max(max_vs_cpu,
+                                  std::fabs(static_cast<double>(gpu_bat[i][j]) -
+                                            static_cast<double>(cpu_seq[i][j])));
+          }
+        }
+        std::cout << "[parity] AQL varlen " << name << " B=" << seqs.size()
+                  << " max_abs_vs_cpu=" << max_vs_cpu << "\n";
+        assert(max_vs_cpu <= 3e-3);
+      });
+    }
+#endif
+  };
+
+  { TinyGgufBuilder b; build_tiny_bert(b, false, 64, 128, 32, 64, 2);
+    check_varlen_batch("varlen_bert_b8", b.build(), {3, 19, 7, 35, 1, 16, 24, 5}); }
+  { TinyGgufBuilder b; build_tiny_bert(b, true, 64, 128, 32, 64, 2);
+    check_varlen_batch("varlen_splade_b4", b.build(), {4, 18, 9, 25}); }
+  { TinyGgufBuilder b; build_tiny_modernbert(b, 64, 96, 32, 64, 3, 2, 16u);
+    check_varlen_batch("varlen_modernbert_b20", b.build(),
+                       {3, 17, 6, 29, 2, 16, 21, 9, 14, 33, 5, 18, 8, 27, 4, 15, 22, 11, 7, 19}); }
 
   run_tokenizer_edge_case_suite();
   run_wire_contract_suite();
