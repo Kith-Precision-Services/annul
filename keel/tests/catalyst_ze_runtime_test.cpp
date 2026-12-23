@@ -47,6 +47,7 @@ struct MockZeState {
   uint32_t last_arg_count = 0;
   ze_group_count_t last_group_count{};
   bool fail_next_alloc = false;
+  ze_result_t force_fence_rc = ZE_RESULT_SUCCESS;
   std::vector<void*> live_allocs;
 };
 
@@ -265,7 +266,7 @@ ze_result_t mock_zeFenceCreate(
 ze_result_t mock_zeFenceDestroy(ze_fence_handle_t) { return ZE_RESULT_SUCCESS; }
 ze_result_t mock_zeFenceHostSynchronize(ze_fence_handle_t, uint64_t) {
   ++g_mock->fence_sync_calls;
-  return ZE_RESULT_SUCCESS;
+  return g_mock->force_fence_rc;
 }
 ze_result_t mock_zeFenceReset(ze_fence_handle_t) { return ZE_RESULT_SUCCESS; }
 
@@ -690,8 +691,86 @@ void run_live_hardware_test(const char* zebin_path, const char* pci_bdf) {
 
 }  // namespace
 
+void test_flight_recorder_and_watchdog() {
+  assert(std::strcmp(detail::ze_result_name(ZE_RESULT_ERROR_DEVICE_LOST),
+                     "ZE_RESULT_ERROR_DEVICE_LOST") == 0);
+  assert(std::strcmp(detail::ze_result_name(ZE_RESULT_NOT_READY),
+                     "ZE_RESULT_NOT_READY") == 0);
+  assert(std::strcmp(detail::ze_result_name(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY),
+                     "ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY") == 0);
+  assert(std::strcmp(detail::ze_result_name(0x12345678u),
+                     "ZE_RESULT_UNKNOWN_CODE") == 0);
+
+  MockZeState st{};
+  g_mock = &st;
+  ZeApiTable api = make_mock_api();
+  ZeRuntime rt;
+  rt.set_api_table(api);
+  ZeRuntimeOptions opts{};
+  opts.pci_bdf = "05:00.0";
+  std::string err;
+  assert(rt.init(opts, err));
+  const char* pci_ord = std::getenv("ZE_ENABLE_PCI_ID_DEVICE_ORDER");
+  assert(pci_ord != nullptr && pci_ord[0] == '1');
+
+  ZeModule mod{};
+  assert(rt.load_module_bytes(std::vector<uint8_t>{0x7f, 'E', 'L', 'F'},
+                              ZE_MODULE_FORMAT_NATIVE, mod, err));
+  const ZeKernelInfo* k0 = mod.find_kernel("k_muse_fitq2_prep_x");
+  const ZeKernelInfo* k1 = mod.find_kernel("k_muse_fitq2_t3_dpas32");
+  assert(k0 && k1);
+
+  ZeCommandList cl{};
+  assert(rt.create_command_list(cl, err));
+  for (int i = 0; i < 70; ++i) {
+    const ZeKernelInfo* ki = (i % 2 == 0) ? k0 : k1;
+    assert(rt.append_kernel(
+        cl, ki, static_cast<uint32_t>(i + 1), 1u, 1u, 128u, 1u, 1u,
+        [&](ZeArgPacker& p) { return p.push<int32_t>(i, err); }, err));
+  }
+  assert(rt.flight_recorder_count() == ZeRuntime::kFlightRingSize);
+  const auto snap = rt.flight_recorder_snapshot();
+  assert(snap.size() == ZeRuntime::kFlightRingSize);
+  assert(snap.front().gx == 7u);   // oldest surviving entry after 70 appends into 64-ring
+  assert(snap.back().gx == 70u);   // newest entry
+  assert(!snap.back().in_replay);
+
+  // Replay records a replay marker entry.
+  PrebakedZeSequence seq{};
+  assert(rt.close_command_list(cl, err));
+  seq.cl = cl;
+  assert(rt.replay_sequence(seq, true, err));
+  const auto rsnap = rt.flight_recorder_snapshot(1u);
+  assert(rsnap.size() == 1u && rsnap[0].in_replay);
+  assert(std::strcmp(rsnap[0].name, "<replay_command_list>") == 0);
+
+  // Bounded fence watchdog fails fast on persistent ZE_RESULT_NOT_READY.
+  rt.set_fence_timeout_ms(20u);
+  st.force_fence_rc = ZE_RESULT_NOT_READY;
+  assert(!rt.replay_sequence(seq, true, err));
+  assert(err.find("WATCHDOG_TIMEOUT") != std::string::npos);
+  assert(err.find("ZE_RESULT_NOT_READY") != std::string::npos);
+  assert(err.find("bdf=0000:05:00.0") != std::string::npos);
+  assert(err.find("last_dispatches") != std::string::npos);
+  assert(err.find("<replay_command_list>") != std::string::npos);
+
+  // Device-lost error fails immediately with decoded name + crime scene.
+  st.force_fence_rc = ZE_RESULT_ERROR_DEVICE_LOST;
+  const int sync_before = st.fence_sync_calls;
+  assert(!rt.replay_sequence(seq, true, err));
+  assert(st.fence_sync_calls == sync_before + 1);
+  assert(err.find("ZE_RESULT_ERROR_DEVICE_LOST") != std::string::npos);
+  assert(err.find("k_muse_fitq2_t3_dpas32") != std::string::npos);
+
+  st.force_fence_rc = ZE_RESULT_SUCCESS;
+  rt.destroy_sequence(seq);
+  rt.destroy_module(mod);
+  rt.shutdown();
+}
+
 int main() {
   test_mock_pci_bdf_and_lifecycle();
+  test_flight_recorder_and_watchdog();
   std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
   const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
   const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");
