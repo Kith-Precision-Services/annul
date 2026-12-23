@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KPS Authors
+//
+// Fast Had128S4 teacher-cache dumper for Muse Glimmer 1.5 SoloSpec training.
+// Streams rows through MuseGlimmerEngine (exact served Had128S4 weights, FP16 KV,
+// exact softcapped full-vocab lm_head) and writes solospec_cache.safetensors + meta.json.
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "kps/keel/muse_glimmer_engine.hpp"
+#include "kps/serve/native_json_wire.hpp"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::vector<int32_t> parse_layer_spec(std::string_view spec) {
+  std::vector<int32_t> out;
+  size_t pos = 0;
+  while (pos < spec.size()) {
+    size_t comma = spec.find(',', pos);
+    if (comma == std::string_view::npos) comma = spec.size();
+    std::string_view tok = spec.substr(pos, comma - pos);
+    while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+    while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+    if (!tok.empty()) {
+      const size_t dash = tok.find('-');
+      if (dash != std::string_view::npos) {
+        const int32_t a = std::stoi(std::string(tok.substr(0, dash)));
+        const int32_t b = std::stoi(std::string(tok.substr(dash + 1)));
+        for (int32_t x = a; x <= b; ++x) out.push_back(x);
+      } else {
+        out.push_back(std::stoi(std::string(tok)));
+      }
+    }
+    pos = comma + 1;
+  }
+  return out;
+}
+
+struct InputRow {
+  int32_t row_index = 0;
+  std::vector<int32_t> ids;
+  int32_t p0 = 0;
+  int32_t n_pos = 0;
+};
+
+struct TensorEntry {
+  std::string name;
+  std::string dtype;
+  std::vector<int64_t> shape;
+  size_t nbytes = 0;
+  size_t offset = 0;
+};
+
+void write_u64_le(std::ostream& os, uint64_t v) {
+  char buf[8];
+  for (int i = 0; i < 8; ++i) buf[i] = static_cast<char>((v >> (8 * i)) & 0xffu);
+  os.write(buf, 8);
+}
+
+bool write_safetensors_file(
+    const fs::path& path,
+    const std::vector<TensorEntry>& entries,
+    const std::vector<std::vector<uint8_t>>& blobs,
+    std::string& err) {
+  std::ostringstream hdr;
+  hdr << "{";
+  size_t off = 0;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) hdr << ",";
+    const auto& e = entries[i];
+    const size_t end = off + e.nbytes;
+    hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+    for (size_t d = 0; d < e.shape.size(); ++d) {
+      if (d > 0) hdr << ",";
+      hdr << e.shape[d];
+    }
+    hdr << "],\"data_offsets\":[" << off << "," << end << "]}";
+    off = end;
+  }
+  hdr << "}";
+  std::string hstr = hdr.str();
+  while ((hstr.size() % 8u) != 0u) hstr.push_back(' ');
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  if (!ofs) {
+    err = "failed to open output safetensors: " + path.string();
+    return false;
+  }
+  write_u64_le(ofs, static_cast<uint64_t>(hstr.size()));
+  ofs.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+  for (const auto& b : blobs) {
+    if (!b.empty()) ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+  }
+  if (!ofs.good()) {
+    err = "write failed for safetensors: " + path.string();
+    return false;
+  }
+  return true;
+}
+
+template <typename T>
+std::vector<uint8_t> to_bytes(const std::vector<T>& v) {
+  std::vector<uint8_t> out(v.size() * sizeof(T));
+  if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
+  return out;
+}
+
+void write_int_vec_json(std::ostream& os, const std::vector<int32_t>& v) {
+  os << "[";
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (i > 0) os << ",";
+    os << v[i];
+  }
+  os << "]";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string model_dir, hsaco_path, rows_path, out_dir;
+  std::string draft_spec = "48-51";
+  std::string tap_spec = "9,19,29,39,47";
+  std::string weight_fmt = "had128s4";
+  int32_t top_k = 64;
+  int32_t max_rows = 0;
+  int32_t max_turn_tokens = 0;
+  int32_t max_ctx = 8192;
+  int32_t max_batch = 512;
+  int32_t max_logit_rows = 128;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string_view a = argv[i];
+    auto need = [&](const char* flag) -> std::string {
+      if (i + 1 >= argc) {
+        std::cerr << "missing value for " << flag << "\n";
+        std::exit(2);
+      }
+      return argv[++i];
+    };
+    if (a == "--model") model_dir = need("--model");
+    else if (a == "--hsaco") hsaco_path = need("--hsaco");
+    else if (a == "--rows") rows_path = need("--rows");
+    else if (a == "--out-dir") out_dir = need("--out-dir");
+    else if (a == "--draft-layers") draft_spec = need("--draft-layers");
+    else if (a == "--tap-layers") tap_spec = need("--tap-layers");
+    else if (a == "--weight-format") weight_fmt = need("--weight-format");
+    else if (a == "--top-k") top_k = std::stoi(need("--top-k"));
+    else if (a == "--max-rows") max_rows = std::stoi(need("--max-rows"));
+    else if (a == "--max-turn-tokens") max_turn_tokens = std::stoi(need("--max-turn-tokens"));
+    else if (a == "--max-ctx") max_ctx = std::stoi(need("--max-ctx"));
+    else if (a == "--max-batch") max_batch = std::stoi(need("--max-batch"));
+    else if (a == "--max-logit-rows") max_logit_rows = std::stoi(need("--max-logit-rows"));
+    else {
+      std::cerr << "unknown arg: " << a << "\n";
+      return 2;
+    }
+  }
+  if (model_dir.empty() || hsaco_path.empty() || rows_path.empty() || out_dir.empty()) {
+    std::cerr << "usage: annul_muse_solospec_cache --model DIR --hsaco FILE --rows JSONL --out-dir DIR "
+                 "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--top-k 64] [--max-ctx 8192] "
+                 "[--max-batch 512] [--max-logit-rows 128]\n";
+    return 2;
+  }
+
+  std::vector<int32_t> draft_layers = parse_layer_spec(draft_spec);
+  std::vector<int32_t> tap_layers = parse_layer_spec(tap_spec);
+  if (draft_layers.empty()) {
+    std::cerr << "empty --draft-layers\n";
+    return 2;
+  }
+
+  std::vector<InputRow> rows;
+  {
+    std::ifstream ifs(rows_path);
+    if (!ifs) {
+      std::cerr << "failed to open rows file: " << rows_path << "\n";
+      return 1;
+    }
+    std::string line;
+    int32_t idx = 0;
+    while (std::getline(ifs, line)) {
+      if (line.empty()) continue;
+      auto obj = kps::serve::native_json_wire::object(line);
+      auto ids_arr = kps::serve::native_json_wire::array(obj.at("ids"));
+      auto mask_arr = kps::serve::native_json_wire::array(obj.at("loss_mask"));
+      if (ids_arr.size() < 2 || mask_arr.size() != ids_arr.size()) {
+        std::cerr << "row " << idx << ": invalid ids/loss_mask lengths\n";
+        return 1;
+      }
+      InputRow r{};
+      r.row_index = idx;
+      r.ids.reserve(ids_arr.size());
+      for (auto v : ids_arr) r.ids.push_back(static_cast<int32_t>(std::stoll(std::string(v))));
+      int32_t p0 = -1;
+      for (size_t j = 0; j < mask_arr.size(); ++j) {
+        if (mask_arr[j] == "true") {
+          p0 = static_cast<int32_t>(j);
+          break;
+        }
+      }
+      if (p0 < 0) {
+        std::cerr << "row " << idx << ": zero supervised tokens\n";
+        return 1;
+      }
+      const int32_t avail = static_cast<int32_t>(r.ids.size()) - 1 - p0;
+      r.p0 = p0;
+      r.n_pos = (max_turn_tokens > 0) ? std::min(avail, max_turn_tokens) : avail;
+      if (r.n_pos <= 0) continue;
+      rows.push_back(std::move(r));
+      ++idx;
+      if (max_rows > 0 && static_cast<int32_t>(rows.size()) >= max_rows) break;
+    }
+  }
+  if (rows.empty()) {
+    std::cerr << "no valid rows loaded\n";
+    return 1;
+  }
+
+  kps::keel::MuseInitOptions opts{};
+  opts.max_ctx = max_ctx;
+  opts.max_batch = max_batch;
+  opts.max_logit_rows = max_logit_rows;
+  opts.max_slots = 1;
+  opts.elastic_kv = false;
+  opts.use_graphs = false;
+  opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+  opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
+  opts.hsaco_path = hsaco_path;
+  if (weight_fmt == "had128s4") opts.weight_mode = kps::keel::MuseWeightMode::Had128S4;
+  else if (weight_fmt == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
+  else {
+    std::cerr << "unsupported --weight-format: " << weight_fmt << "\n";
+    return 2;
+  }
+
+  kps::keel::MuseGlimmerEngine engine;
+  std::string err;
+  const auto t_load0 = std::chrono::steady_clock::now();
+  if (!engine.init(opts, err)) {
+    std::cerr << "engine init failed: " << err << "\n";
+    return 1;
+  }
+  if (!engine.load_model_dir(model_dir, err)) {
+    std::cerr << "engine load_model_dir failed: " << err << "\n";
+    return 1;
+  }
+  const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+  std::cerr << "[tcache] loaded " << weight_fmt << " in " << load_s << "s; rows=" << rows.size()
+            << " taps=" << tap_layers.size() << " draft=" << draft_layers.size()
+            << " top_k=" << top_k << "\n";
+
+  kps::keel::MuseGlimmerEngine::MuseTeacherCaptureSpec spec{};
+  spec.draft_layers = draft_layers;
+  spec.tap_layers = tap_layers;
+  spec.top_k = top_k;
+
+  std::vector<TensorEntry> entries;
+  std::vector<std::vector<uint8_t>> blobs;
+  std::ostringstream rows_meta;
+  rows_meta << "[";
+
+  int64_t total_toks = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (size_t ri = 0; ri < rows.size(); ++ri) {
+    const auto& r = rows[ri];
+    kps::keel::MuseGlimmerEngine::MuseTeacherRowCapture cap{};
+    if (!engine.capture_solospec_teacher_row(r.ids, r.p0, r.n_pos, spec, cap, err)) {
+      std::cerr << "row " << ri << " capture failed: " << err << "\n";
+      return 1;
+    }
+    const int64_t D = engine.arch().dim;
+    const int64_t kvdim = static_cast<int64_t>(engine.arch().n_kv_heads) * engine.arch().head_dim;
+    const int64_t n_tap_rows = cap.cap_len - cap.tap_start;
+    for (size_t ti = 0; ti < tap_layers.size(); ++ti) {
+      std::vector<uint8_t> b = to_bytes(cap.htap_bf16[ti]);
+      entries.push_back({"r." + std::to_string(ri) + ".htap." + std::to_string(tap_layers[ti]),
+                         "BF16", {n_tap_rows, D}, b.size(), 0});
+      blobs.push_back(std::move(b));
+    }
+    for (size_t di = 0; di < draft_layers.size(); ++di) {
+      std::vector<uint8_t> kb = to_bytes(cap.k_bf16[di]);
+      std::vector<uint8_t> vb = to_bytes(cap.v_bf16[di]);
+      entries.push_back({"r." + std::to_string(ri) + ".k." + std::to_string(draft_layers[di]),
+                         "BF16", {cap.cap_len, kvdim}, kb.size(), 0});
+      blobs.push_back(std::move(kb));
+      entries.push_back({"r." + std::to_string(ri) + ".v." + std::to_string(draft_layers[di]),
+                         "BF16", {cap.cap_len, kvdim}, vb.size(), 0});
+      blobs.push_back(std::move(vb));
+    }
+    {
+      std::vector<uint8_t> ib = to_bytes(cap.topk_ids);
+      std::vector<uint8_t> pb = to_bytes(cap.topk_probs);
+      entries.push_back({"r." + std::to_string(ri) + ".topk_ids", "U32", {cap.n_pos, top_k}, ib.size(), 0});
+      blobs.push_back(std::move(ib));
+      entries.push_back({"r." + std::to_string(ri) + ".topk_probs", "F32", {cap.n_pos, top_k}, pb.size(), 0});
+      blobs.push_back(std::move(pb));
+    }
+    if (ri > 0) rows_meta << ",";
+    rows_meta << "{\"row_index\":" << ri << ",\"ids\":";
+    write_int_vec_json(rows_meta, r.ids);
+    rows_meta << ",\"p0\":" << cap.p0 << ",\"n_pos\":" << cap.n_pos
+              << ",\"tap_start\":" << cap.tap_start << "}";
+    total_toks += cap.cap_len;
+    if ((ri + 1) % 10 == 0 || ri + 1 == rows.size()) {
+      const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::cerr << "[tcache] row=" << (ri + 1) << "/" << rows.size()
+                << " toks=" << total_toks << " dt=" << dt << "s"
+                << " tps=" << (static_cast<double>(total_toks) / std::max(1e-6, dt)) << "\n";
+    }
+  }
+  rows_meta << "]";
+
+  fs::create_directories(out_dir);
+  const fs::path st_path = fs::path(out_dir) / "solospec_cache.safetensors";
+  if (!write_safetensors_file(st_path, entries, blobs, err)) {
+    std::cerr << err << "\n";
+    return 1;
+  }
+  {
+    std::ofstream mfs(fs::path(out_dir) / "meta.json", std::ios::trunc);
+    const int64_t kvdim = static_cast<int64_t>(engine.arch().n_kv_heads) * engine.arch().head_dim;
+    mfs << "{\"draft_layer_ids\":";
+    write_int_vec_json(mfs, draft_layers);
+    mfs << ",\"tap_layer_ids\":";
+    write_int_vec_json(mfs, tap_layers);
+    mfs << ",\"hidden_size\":" << engine.arch().dim
+        << ",\"top_k\":" << top_k
+        << ",\"kv_dim\":" << kvdim
+        << ",\"rows\":" << rows_meta.str() << "}\n";
+  }
+  const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::cout << "{\"ok\":true,\"rows\":" << rows.size()
+            << ",\"tokens\":" << total_toks
+            << ",\"elapsed_s\":" << total_s
+            << ",\"tok_per_s\":" << (static_cast<double>(total_toks) / std::max(1e-6, total_s))
+            << ",\"out_dir\":\"" << out_dir << "\"}\n";
+  return 0;
+}

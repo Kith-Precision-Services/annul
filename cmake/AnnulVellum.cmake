@@ -344,6 +344,32 @@ if(ANNUL_BUILD_MUSE_SERVE
   annul_apply_common_flags(annul_muse_serve)
 endif()
 
+if(ANNUL_BUILD_MUSE_SERVE
+   AND NOT TARGET annul_muse_solospec_cache
+   AND TARGET annul_serve_vellum_http
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_muse_solospec_cache.cpp")
+  add_executable(annul_muse_solospec_cache
+    "${ANNUL_REPO_ROOT}/serve/src/annul_muse_solospec_cache.cpp")
+  target_include_directories(annul_muse_solospec_cache
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_muse_solospec_cache
+    PRIVATE
+      annul_serve_vellum_http
+      annul_keel_vellum
+      Threads::Threads)
+  if(ANNUL_BACKEND_CATALYST_AQL)
+    target_compile_definitions(annul_muse_solospec_cache PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_muse_solospec_cache PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_muse_solospec_cache PRIVATE ${CMAKE_DL_LIBS})
+  elseif(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_muse_solospec_cache PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
+  annul_apply_common_flags(annul_muse_solospec_cache)
+endif()
+
 # ---------------------------------------------------------------------------
 # 5. Clean-Room Wave 1..4 CTest Unit & Integration Suites
 # ---------------------------------------------------------------------------

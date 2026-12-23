@@ -76,9 +76,17 @@ struct KfdTopologyNode {
   uint32_t array_count = 0;
   uint32_t cu_per_simd_array = 0;
   uint32_t max_engine_clk_fcompute = 0;
+  uint64_t unique_id = 0;
+  uint64_t vis_vram_bytes = 0;
 
   [[nodiscard]] constexpr uint32_t compute_units() const noexcept {
     return array_count * cu_per_simd_array;
+  }
+
+  // Discrete AMD GPU with CPU-visible ReBAR VRAM (>= 4 GiB). APUs report unique_id == 0
+  // (or tiny carveout) and stay on coherent GTT UMA.
+  [[nodiscard]] constexpr bool is_discrete_vram() const noexcept {
+    return unique_id != 0 && vis_vram_bytes >= (4ull << 30);
   }
 
   [[nodiscard]] inline std::string gcn_arch_name() const {
@@ -172,8 +180,16 @@ namespace detail {
       else if (key == "array_count") node.array_count = static_cast<uint32_t>(val);
       else if (key == "cu_per_simd_array") node.cu_per_simd_array = static_cast<uint32_t>(val);
       else if (key == "max_engine_clk_fcompute") node.max_engine_clk_fcompute = static_cast<uint32_t>(val);
+      else if (key == "unique_id") node.unique_id = val;
     }
     if (node.simd_count > 0) {
+      if (node.unique_id != 0 && node.drm_render_minor > 0) {
+        std::ifstream vifs(
+            "/sys/class/drm/renderD" + std::to_string(node.drm_render_minor) +
+            "/device/mem_info_vis_vram_total");
+        uint64_t vis_b = 0;
+        if (vifs >> vis_b) node.vis_vram_bytes = vis_b;
+      }
       nodes.push_back(node);
     }
   }
@@ -289,6 +305,8 @@ enum class KfdMemKind : uint8_t {
   UncachedSignal,
   ExecutableCode,
   AqlQueueRing,
+  DeviceLocal,   // Private non-Public VRAM on discrete GPUs (0 BAR aperture); UMA GTT on APUs.
+  HostStaging,   // CPU-cached coherent GTT for staging, kernargs, metadata & host readback.
 };
 
 struct KfdBuffer {
@@ -341,20 +359,24 @@ struct PrebakedScalarPatch {
   uint32_t size = 0;
 };
 
-// Apply GFX11 fence-scope rule across a single- or multi-dispatch burst:
-//   - N == 1: barrier=1, acq=system(2), rel=system(2), completion_signal=term
+// Apply GFX11/GFX12 fence-scope rule across a single- or multi-dispatch burst:
+//   - N == 1: barrier=1, acq=system(2), rel=(term ? system(2) : agent(1)), completion_signal=term
 //   - N >= 2:
 //       [0]:     barrier=1, acq=system(2), rel=agent(1),  completion_signal=0
 //       [1..N-2]:barrier=1, acq=agent(1),  rel=agent(1),  completion_signal=0
-//       [N-1]:   barrier=1, acq=agent(1),  rel=system(2), completion_signal=term
+//       [N-1]:   barrier=1, acq=agent(1),  rel=(term ? system(2) : agent(1)), completion_signal=term
+// Keeping intermediate and non-waiting bursts at device scope (agent) eliminates
+// unnecessary PCIe/QPI system-scope L2 flushes between GPU-to-GPU dispatches.
 inline void apply_burst_fence_scopes(
     std::span<AqlKernelDispatchPacket> pkts,
     uint64_t terminal_signal_va) noexcept {
   const size_t n = pkts.size();
   if (n == 0) return;
+  const uint8_t tail_rel =
+      (terminal_signal_va != 0ull) ? kAqlFenceScopeSystem : kAqlFenceScopeAgent;
   if (n == 1u) {
     pkts[0].header = make_aql_header(
-        kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, kAqlFenceScopeSystem);
+        kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, tail_rel);
     pkts[0].completion_signal = terminal_signal_va;
     return;
   }
@@ -370,7 +392,7 @@ inline void apply_burst_fence_scopes(
     pkts[i].completion_signal = 0;
   }
   pkts[n - 1u].header = make_aql_header(
-      kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeAgent, kAqlFenceScopeSystem);
+      kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeAgent, tail_rel);
   pkts[n - 1u].completion_signal = terminal_signal_va;
 }
 
@@ -414,9 +436,11 @@ struct PrebakedAqlSequence {
     }
     completion_signal_va = terminal_signal_va;
     const size_t n = dispatches.size();
+    const uint8_t tail_rel =
+        (terminal_signal_va != 0ull) ? kAqlFenceScopeSystem : kAqlFenceScopeAgent;
     if (n == 1u) {
       dispatches[0].packet.header = make_aql_header(
-          kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, kAqlFenceScopeSystem);
+          kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, tail_rel);
       dispatches[0].packet.completion_signal = terminal_signal_va;
       return true;
     }
@@ -431,7 +455,7 @@ struct PrebakedAqlSequence {
       dispatches[i].packet.completion_signal = 0;
     }
     dispatches[n - 1u].packet.header = make_aql_header(
-        kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeAgent, kAqlFenceScopeSystem);
+        kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeAgent, tail_rel);
     dispatches[n - 1u].packet.completion_signal = terminal_signal_va;
     return true;
   }
@@ -697,6 +721,19 @@ class KfdRuntime {
   [[nodiscard]] bool ext_coherent_supported() const noexcept {
     return ext_coherent_supported_;
   }
+  [[nodiscard]] bool is_discrete_vram() const noexcept {
+    return node_.is_discrete_vram();
+  }
+  [[nodiscard]] uint64_t read_vram_free_bytes() const noexcept {
+    if (!node_.is_discrete_vram() || node_.drm_render_minor == 0) return 0;
+    const std::string base =
+        "/sys/class/drm/renderD" + std::to_string(node_.drm_render_minor) + "/device/";
+    uint64_t total = 0, used = 0;
+    std::ifstream ft(base + "mem_info_vram_total");
+    std::ifstream fu(base + "mem_info_vram_used");
+    if (!(ft >> total) || !(fu >> used) || total <= used) return 0;
+    return total - used;
+  }
   [[nodiscard]] uint32_t queue_id() const noexcept { return queue_id_; }
   [[nodiscard]] uint32_t event_id() const noexcept { return event_id_; }
   [[nodiscard]] uint64_t write_dispatch_id() const noexcept {
@@ -721,10 +758,21 @@ class KfdRuntime {
   [[nodiscard]] const KfdBuffer& eop_buffer() const noexcept { return eop_buf_; }
 
   [[nodiscard]] uint32_t flags_for_kind(KfdMemKind kind) const noexcept {
+    if (kind == KfdMemKind::DeviceLocal && node_.is_discrete_vram()) {
+      // Private device-local GDDR6 VRAM: omit kAllocMemFlagPublic so multi-GiB weights
+      // and KV pools never occupy CPU-visible PCIe BAR aperture on X99 / multi-GPU hosts.
+      return kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable;
+    }
+    if (kind == KfdMemKind::CoherentData && node_.is_discrete_vram()) {
+      // Discrete GPU CPU-visible ReBAR VRAM (reserved for small hot scratch only).
+      return kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable | kfd::kAllocMemFlagPublic;
+    }
     uint32_t f = kfd::kAllocMemFlagGtt | kfd::kAllocMemFlagWritable |
                  kfd::kAllocMemFlagPublic | kfd::kAllocMemFlagCoherent;
     switch (kind) {
       case KfdMemKind::CoherentData:
+      case KfdMemKind::DeviceLocal:
+      case KfdMemKind::HostStaging:
         if (cfg_.prefer_ext_coherent && ext_coherent_supported_) {
           f |= kfd::kAllocMemFlagExtCoherent;
         }
@@ -771,6 +819,21 @@ class KfdRuntime {
         bytes, alignment, KfdMemKind::CoherentData, true, true, out, err);
   }
 
+  [[nodiscard]] bool alloc_device_local(
+      size_t bytes, size_t alignment, KfdBuffer& out, std::string& err) {
+    if (node_.is_discrete_vram()) {
+      return alloc_buffer(
+          bytes, alignment, KfdMemKind::DeviceLocal, false, true, out, err);
+    }
+    return alloc_coherent_uma(bytes, alignment, out, err);
+  }
+
+  [[nodiscard]] bool alloc_host_staging(
+      size_t bytes, size_t alignment, KfdBuffer& out, std::string& err) {
+    return alloc_buffer(
+        bytes, alignment, KfdMemKind::HostStaging, true, true, out, err);
+  }
+
   // GPU-only bands borrow an address from an owning PROT_NONE reservation.
   // No CPU mapping is installed, so freeing a band cannot punch a hole in it.
   [[nodiscard]] bool reserve_gpu_range(size_t bytes, KfdBuffer& range, std::string& err) {
@@ -783,14 +846,15 @@ class KfdRuntime {
   }
 
   [[nodiscard]] bool back_gpu_range(const KfdBuffer& range, size_t offset, size_t bytes,
-                                    KfdBuffer& band, std::string& err) {
+                                    KfdBuffer& band, std::string& err,
+                                    KfdMemKind kind = KfdMemKind::CoherentData) {
     const size_t page = std::max<size_t>(ops_.page_size_fn(), 4096u);
     if (!range.va_reserved || range.handle || !range.va || band.va || !bytes ||
         offset % page || bytes % page || offset > range.size || bytes > range.size - offset) {
       err = "Invalid GPU backing interval";
       return false;
     }
-    return alloc_buffer_with_flags(bytes, page, flags_for_kind(KfdMemKind::CoherentData),
+    return alloc_buffer_with_flags(bytes, page, flags_for_kind(kind),
                                    false, false, true, band, err, range.va + offset);
   }
 
@@ -1078,6 +1142,11 @@ class KfdRuntime {
       }
     } else {
       scratch_pkts_[n - 1u].completion_signal = 0;
+      scratch_pkts_[n - 1u].header = make_aql_header(
+          kAqlPacketTypeKernelDispatch,
+          true,
+          (n == 1u) ? kAqlFenceScopeSystem : kAqlFenceScopeAgent,
+          kAqlFenceScopeAgent);
     }
 
     if (!emit_packets_locked(scratch_pkts_, err)) {
