@@ -114,6 +114,7 @@ struct CliOptions {
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
+  std::string kv_blendq{"off"};
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   double lm_head_shortlist_margin{0.0};
@@ -183,6 +184,7 @@ void print_usage(const char* argv0) {
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
+      << "  --kv-blendq <spec>     Selective FP16 KV promotion: off|swa-f16|global-early|balanced|full:<list> (default: off)\n"
       << "  --no-lm-head-shortlist Disable 2-bit split bit-plane lm_head shortlist\n"
       << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
       << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"
@@ -428,6 +430,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (v == "tq4") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
       else if (v == "fp16") opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
       else { err = "invalid --kv-quant (expected tq4 or fp16)"; return false; }
+    } else if (arg == "--kv-blendq") {
+      auto v = need_val(arg);
+      if (!err.empty()) return false;
+      bool dummy_swa = false;
+      std::vector<uint8_t> dummy_hi;
+      if (!kps::keel::MuseGlimmerEngine::parse_kv_blendq_spec(v, -1, dummy_swa, dummy_hi, err)) {
+        return false;
+      }
+      opts.kv_blendq = std::string(v);
     } else if (arg == "--no-lm-head-shortlist") {
       opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
     } else if (arg == "--lm-head-shortlist-k") {
@@ -4142,6 +4153,7 @@ class MuseScheduler {
     hoss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
          << "\",\"backend\":\"" << engine_.backend_name()
          << "\",\"kv_quant\":\"" << (engine_.use_tq4_kv() ? "tq4" : "fp16")
+         << "\",\"kv_blendq\":\"" << json_escape(engine_.kv_blendq_summary())
          << "\",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
@@ -8114,6 +8126,7 @@ int main(int argc, char** argv) {
   init_opts.runtime_loras = opts.runtime_loras;
   init_opts.weight_mode = opts.weight_mode;
   init_opts.kv_quant = opts.kv_quant;
+  init_opts.kv_blendq = opts.kv_blendq;
   init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
   init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
   init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
@@ -8219,6 +8232,7 @@ int main(int argc, char** argv) {
   std::cerr << "[annul_muse] loaded in " << std::fixed << std::setprecision(2) << load_s << "s "
             << "(backend=" << engine.backend_name()
             << " kv_quant=" << (engine.use_tq4_kv() ? "tq4" : "fp16")
+            << " kv_blendq=" << engine.kv_blendq_summary()
             << " graphs=" << (opts.use_graphs ? "on" : "off")
             << " layers=" << engine.arch().n_layers << " weights=" << (ms.weight_bytes / (1024.0 * 1024.0 * 1024.0))
             << "GiB slots=" << opts.slots << " ctx=" << opts.ctx

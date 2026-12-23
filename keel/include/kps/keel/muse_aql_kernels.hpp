@@ -11502,6 +11502,521 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared_tq4(
 }
 
 // ---------------------------------------------------------------------------
+// 21b. Shared-KV Multi-Query Tree Verify Attention (FP16 exact, up to M=64, split-K).
+// Same ABI & semantics as k_muse_gqa16_tree_shared_tq4 minus tq4_row_bytes:
+//   - Single-slot TreeVerify up to M=64 (64-bit uint64_t ancestry_mask)
+//   - Batched multi-stream GPU tree verify (slot_k_ptrs + dev_row_* arrays)
+//   - Split-K partial outputs compatible with k_muse_gqa16_flash_reduce_gate_meta(is_tq4=0)
+// Grid: (n_kv, (M + 7) / 8, n_splits), Block: 256 (8 Wave32s).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared(
+    const float* __restrict__ qkvg,
+    const uint16_t* __restrict__ k_cache_single,
+    const uint16_t* __restrict__ v_cache_single,
+    const uint64_t* __restrict__ slot_k_ptrs,       // nullable [M]
+    const uint64_t* __restrict__ slot_v_ptrs,       // nullable [M]
+    const int32_t* __restrict__ dev_rope_pos,       // nullable [M]
+    const int32_t* __restrict__ dev_base_pos,       // nullable scalar (single-slot)
+    const uint64_t* __restrict__ dev_ancestry_mask, // nullable [M] (64-bit local mask)
+    const int32_t* __restrict__ dev_row_base_pos,   // nullable [M] (batched)
+    const int32_t* __restrict__ dev_row_tail_off,   // nullable [M] (batched)
+    const int32_t* __restrict__ dev_row_tail_len,   // nullable [M] (batched)
+    const int32_t* __restrict__ dev_n_splits_ptr,   // nullable scalar
+    float* __restrict__ out_f32,                    // nullable when split-K
+    uint16_t* __restrict__ out_f16,                 // nullable
+    uint16_t* __restrict__ out_bf16,                // nullable
+    float* __restrict__ o_part,                     // nullable when n_splits == 1
+    float* __restrict__ m_part,                     // nullable when n_splits == 1
+    float* __restrict__ l_part,                     // nullable when n_splits == 1
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t n_splits,
+    int32_t is_bidir) {
+  if (head_dim != 128 || M <= 0) return;
+  const int32_t G = n_heads / n_kv;
+  if (G > 16) return;
+  const int32_t kvh = static_cast<int32_t>(blockIdx.x);
+  const int32_t wg_m = static_cast<int32_t>(blockIdx.y) * 8;
+  const int32_t split_id = static_cast<int32_t>(blockIdx.z);
+  const int32_t active_splits = dev_n_splits_ptr ? (*dev_n_splits_ptr) : n_splits;
+  if (kvh >= n_kv || wg_m >= M || split_id >= n_splits) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t m_row = wg_m + wave;
+  const int32_t q_cnt = min(8, M - wg_m);
+  const int32_t q_base = kvh * G;
+  const bool active_wave = (wave < q_cnt);
+
+  if (split_id >= active_splits) {
+    if (m_part != nullptr && l_part != nullptr && active_wave && lane < G) {
+      const size_t ml_idx =
+          (static_cast<size_t>(m_row) * n_heads + static_cast<size_t>(q_base + lane)) * n_splits + split_id;
+      m_part[ml_idx] = -1e30f;
+      l_part[ml_idx] = 0.0f;
+    }
+    return;
+  }
+
+  const bool is_batched = (slot_k_ptrs != nullptr);
+  const uint16_t* kc = is_batched ? reinterpret_cast<const uint16_t*>(slot_k_ptrs[wg_m]) : k_cache_single;
+  const uint16_t* vc = is_batched ? reinterpret_cast<const uint16_t*>(slot_v_ptrs[wg_m]) : v_cache_single;
+  const int32_t base_p = dev_row_base_pos ? dev_row_base_pos[wg_m] : (dev_base_pos ? (*dev_base_pos) : pos0);
+  const int32_t tail_off = dev_row_tail_off ? dev_row_tail_off[wg_m] : 0;
+  const int32_t tail_len = dev_row_tail_len ? dev_row_tail_len[wg_m] : M;
+
+  const int32_t q_pos_w = dev_rope_pos ? dev_rope_pos[min(m_row, M - 1)] : (base_p + min(m_row, M - 1));
+  const int32_t t_start_w = (swa_window > 0 && (q_pos_w + 1) > swa_window)
+      ? min(base_p, max(0, q_pos_w + 1 - swa_window)) : 0;
+  int32_t wg_t_start = base_p;
+  int32_t wg_t_start_max = 0;
+  for (int32_t r = 0; r < q_cnt; ++r) {
+    const int32_t qp = dev_rope_pos ? dev_rope_pos[wg_m + r] : (base_p + wg_m + r);
+    const int32_t ts = (swa_window > 0 && (qp + 1) > swa_window)
+        ? min(base_p, max(0, qp + 1 - swa_window)) : 0;
+    if (ts < wg_t_start) wg_t_start = ts;
+    if (ts > wg_t_start_max) wg_t_start_max = ts;
+  }
+  const int32_t prefix_len = max(0, base_p - wg_t_start);
+  const int32_t chunk = (prefix_len + max(1, active_splits) - 1) / max(1, active_splits);
+  const int32_t s_lo = split_id * chunk;
+  const int32_t s_hi = min(prefix_len, s_lo + chunk);
+  const int32_t range_len = max(0, s_hi - s_lo);
+  const bool do_tail = (split_id == 0 && tail_len > 0);
+  const bool use_split_out = (o_part != nullptr && m_part != nullptr && l_part != nullptr && n_splits > 1);
+
+  if (range_len <= 0 && !do_tail) {
+    if (use_split_out && active_wave && lane < G) {
+      const size_t ml_idx =
+          (static_cast<size_t>(m_row) * n_heads + static_cast<size_t>(q_base + lane)) * n_splits + split_id;
+      m_part[ml_idx] = -1e30f;
+      l_part[ml_idx] = 0.0f;
+    }
+    return;
+  }
+
+  const int32_t qdim = n_heads * 128;
+  const int32_t kvdim = n_kv * 128;
+  const int32_t stride = 2 * qdim + 2 * kvdim;
+  const float scale = rsqrtf(128.0f);
+  const bool has_ring = (swa_ring_cap > 0);
+  const size_t kh_off = static_cast<size_t>(kvh) * 128u;
+  const uint64_t mask_w = (dev_ancestry_mask && active_wave) ? dev_ancestry_mask[m_row] : 0ull;
+
+  const int32_t n_pref_tiles = (range_len > 0) ? ((range_len + 31) >> 5) : 0;
+  const int32_t n_tail_tiles = do_tail ? ((tail_len + 31) >> 5) : 0;
+  const int32_t n_tot_tiles = n_pref_tiles + n_tail_tiles;
+  const float* row_q_ptr = active_wave
+      ? (qkvg + static_cast<size_t>(m_row) * stride + static_cast<size_t>(q_base) * 128u)
+      : nullptr;
+
+#if defined(__CUDACC__)
+  struct TreeSharedF16Cuda {
+    uint16_t k_f16[16][136];
+    uint16_t vt_f16[128][24];
+    uint16_t p_f16[8][16][24];
+  };
+  __shared__ TreeSharedF16Cuda sh;
+
+  const int32_t gid = lane >> 2;
+  const int32_t tid4 = lane & 3;
+  const int32_t c0 = tid4 * 2;
+  auto pack_q_f16x2 = [&](int32_t gh, int32_t col) -> uint32_t {
+    if (!active_wave || gh >= G) return 0u;
+    const float* qp = row_q_ptr + static_cast<size_t>(gh) * 128u + col;
+    return static_cast<uint32_t>(dev_f32_to_f16(qp[0])) |
+           (static_cast<uint32_t>(dev_f32_to_f16(qp[1])) << 16u);
+  };
+  uint32_t qa0[8], qa1[8], qa2[8], qa3[8];
+#pragma unroll
+  for (int32_t ks = 0; ks < 8; ++ks) {
+    const int32_t d = ks * 16;
+    qa0[ks] = pack_q_f16x2(gid, d + c0);
+    qa1[ks] = pack_q_f16x2(gid + 8, d + c0);
+    qa2[ks] = pack_q_f16x2(gid, d + c0 + 8);
+    qa3[ks] = pack_q_f16x2(gid + 8, d + c0 + 8);
+  }
+
+  float o_c[16][4];
+#pragma unroll
+  for (int32_t t = 0; t < 16; ++t) {
+    o_c[t][0] = 0.0f; o_c[t][1] = 0.0f; o_c[t][2] = 0.0f; o_c[t][3] = 0.0f;
+  }
+  float m_lo = -INFINITY, l_lo = 0.0f;
+  float m_hi = -INFINITY, l_hi = 0.0f;
+
+  const int32_t ti0 = tid >> 4;  // 0..15
+  const int32_t w8 = tid & 15;   // 0..15 (8 FP16s = 1 uint4)
+  const int32_t d8 = w8 << 3;
+
+  auto run_subtile = [&](int32_t kb_abs, int32_t t_cnt, bool is_tail, int32_t tail_tb) {
+    uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+    uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+    if (ti0 < t_cnt) {
+      const int32_t slot_t = muse_fa2_ring_slot_fast(kb_abs + ti0, swa_ring_cap, has_ring);
+      const size_t roff = static_cast<size_t>(slot_t) * static_cast<size_t>(kvdim) + kh_off + d8;
+      kv = *reinterpret_cast<const uint4*>(kc + roff);
+      vv = *reinterpret_cast<const uint4*>(vc + roff);
+    }
+    *reinterpret_cast<uint4*>(&sh.k_f16[ti0][d8]) = kv;
+    sh.vt_f16[d8 + 0][ti0] = static_cast<uint16_t>(vv.x & 0xFFFFu);
+    sh.vt_f16[d8 + 1][ti0] = static_cast<uint16_t>(vv.x >> 16u);
+    sh.vt_f16[d8 + 2][ti0] = static_cast<uint16_t>(vv.y & 0xFFFFu);
+    sh.vt_f16[d8 + 3][ti0] = static_cast<uint16_t>(vv.y >> 16u);
+    sh.vt_f16[d8 + 4][ti0] = static_cast<uint16_t>(vv.z & 0xFFFFu);
+    sh.vt_f16[d8 + 5][ti0] = static_cast<uint16_t>(vv.z >> 16u);
+    sh.vt_f16[d8 + 6][ti0] = static_cast<uint16_t>(vv.w & 0xFFFFu);
+    sh.vt_f16[d8 + 7][ti0] = static_cast<uint16_t>(vv.w >> 16u);
+    __syncthreads();
+
+    if (active_wave) {
+      float sc_lo[4] = {0.f, 0.f, 0.f, 0.f};
+      float sc_hi[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int32_t ks = 0; ks < 8; ++ks) {
+        const int32_t d = ks * 16;
+        const uint32_t b0_lo = *reinterpret_cast<const uint32_t*>(&sh.k_f16[gid][d + c0]);
+        const uint32_t b1_lo = *reinterpret_cast<const uint32_t*>(&sh.k_f16[gid][d + c0 + 8]);
+        const uint32_t b0_hi = *reinterpret_cast<const uint32_t*>(&sh.k_f16[gid + 8][d + c0]);
+        const uint32_t b1_hi = *reinterpret_cast<const uint32_t*>(&sh.k_f16[gid + 8][d + c0 + 8]);
+        muse_cuda_mma_m16n8k16_f32_f16(sc_lo, qa0[ks], qa1[ks], qa2[ks], qa3[ks], b0_lo, b1_lo, sc_lo);
+        muse_cuda_mma_m16n8k16_f32_f16(sc_hi, qa0[ks], qa1[ks], qa2[ks], qa3[ks], b0_hi, b1_hi, sc_hi);
+      }
+
+      auto is_vis = [&](int32_t ti_loc) -> bool {
+        if (ti_loc >= t_cnt) return false;
+        if (!is_tail) {
+          const int32_t kp = kb_abs + ti_loc;
+          return (kp >= t_start_w) && (kp < base_p);
+        }
+        const int32_t j = tail_tb + ti_loc;
+        if (j >= tail_len) return false;
+        bool vis = (is_bidir != 0) ? true : ((mask_w != 0ull) ? (((mask_w >> static_cast<uint32_t>(j)) & 1ull) != 0ull)
+                                                               : ((tail_off + j) <= m_row));
+        if (vis && swa_window > 0) {
+          const int32_t k_pos = (is_bidir == 0 && dev_rope_pos) ? dev_rope_pos[tail_off + j] : (base_p + j);
+          if ((q_pos_w - k_pos) >= swa_window) vis = false;
+        }
+        return vis;
+      };
+
+      auto sm_half = [&](int32_t gh_loc, float s0, float s1, float s2, float s3,
+                         float& m_r, float& l_r, int32_t o_slot) {
+        const bool rg = (gh_loc < G);
+        const float x0 = (rg && is_vis(c0 + 0)) ? (s0 * scale) : -INFINITY;
+        const float x1 = (rg && is_vis(c0 + 1)) ? (s1 * scale) : -INFINITY;
+        const float x2 = (rg && is_vis(c0 + 8)) ? (s2 * scale) : -INFINITY;
+        const float x3 = (rg && is_vis(c0 + 9)) ? (s3 * scale) : -INFINITY;
+        float tmax = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1, 4));
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2, 4));
+        if (isfinite(tmax)) {
+          const float m_new = isfinite(m_r) ? fmaxf(m_r, tmax) : tmax;
+          const float alpha = isfinite(m_r) ? __expf(m_r - m_new) : 0.0f;
+          const float p0 = isfinite(x0) ? __expf(x0 - m_new) : 0.0f;
+          const float p1 = isfinite(x1) ? __expf(x1 - m_new) : 0.0f;
+          const float p2 = isfinite(x2) ? __expf(x2 - m_new) : 0.0f;
+          const float p3 = isfinite(x3) ? __expf(x3 - m_new) : 0.0f;
+          float psum = (p0 + p1) + (p2 + p3);
+          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1, 4);
+          psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2, 4);
+          m_r = m_new;
+          l_r = l_r * alpha + psum;
+#pragma unroll
+          for (int32_t t = 0; t < 16; ++t) {
+            o_c[t][o_slot + 0] *= alpha;
+            o_c[t][o_slot + 1] *= alpha;
+          }
+          sh.p_f16[wave][gh_loc][c0 + 0] = dev_f32_to_f16(p0);
+          sh.p_f16[wave][gh_loc][c0 + 1] = dev_f32_to_f16(p1);
+          sh.p_f16[wave][gh_loc][c0 + 8] = dev_f32_to_f16(p2);
+          sh.p_f16[wave][gh_loc][c0 + 9] = dev_f32_to_f16(p3);
+        } else {
+          sh.p_f16[wave][gh_loc][c0 + 0] = 0u;
+          sh.p_f16[wave][gh_loc][c0 + 1] = 0u;
+          sh.p_f16[wave][gh_loc][c0 + 8] = 0u;
+          sh.p_f16[wave][gh_loc][c0 + 9] = 0u;
+        }
+      };
+      sm_half(gid, sc_lo[0], sc_lo[1], sc_hi[0], sc_hi[1], m_lo, l_lo, 0);
+      sm_half(gid + 8, sc_lo[2], sc_lo[3], sc_hi[2], sc_hi[3], m_hi, l_hi, 2);
+
+      uint32_t pa0, pa1, pa2, pa3;
+      muse_cuda_load_a_m16k16(&sh.p_f16[wave][0][0], 24, gid, tid4, pa0, pa1, pa2, pa3);
+#pragma unroll
+      for (int32_t db = 0; db < 8; ++db) {
+        const int32_t d0 = db * 16 + gid;
+        const int32_t d1 = d0 + 8;
+        const uint32_t vb0_lo = *reinterpret_cast<const uint32_t*>(&sh.vt_f16[d0][c0]);
+        const uint32_t vb1_lo = *reinterpret_cast<const uint32_t*>(&sh.vt_f16[d0][c0 + 8]);
+        const uint32_t vb0_hi = *reinterpret_cast<const uint32_t*>(&sh.vt_f16[d1][c0]);
+        const uint32_t vb1_hi = *reinterpret_cast<const uint32_t*>(&sh.vt_f16[d1][c0 + 8]);
+        muse_cuda_mma_m16n8k16_f32_f16(o_c[db * 2 + 0], pa0, pa1, pa2, pa3, vb0_lo, vb1_lo, o_c[db * 2 + 0]);
+        muse_cuda_mma_m16n8k16_f32_f16(o_c[db * 2 + 1], pa0, pa1, pa2, pa3, vb0_hi, vb1_hi, o_c[db * 2 + 1]);
+      }
+    }
+    __syncthreads();
+  };
+
+  for (int32_t kb = s_lo; kb < s_hi; kb += 16) {
+    run_subtile(wg_t_start + kb, min(16, s_hi - kb), false, 0);
+  }
+  if (do_tail) {
+    for (int32_t tb = 0; tb < tail_len; tb += 16) {
+      run_subtile(base_p + tb, min(16, tail_len - tb), true, tb);
+    }
+  }
+#else
+  // AMD RDNA3.5/RDNA4 (gfx1151/gfx1201): 24 KiB LDS, exact FP16 WMMA, 0 quantization, 0 FWHT.
+  struct TreeSharedF16 {
+    uint16_t k_f16[32][128];
+    uint16_t vt_f16[128][32];
+    uint16_t p_f16[8][16][32];
+  };
+  __shared__ TreeSharedF16 sh;
+
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const float scale_log2e = scale * kMuseLog2e;
+
+  f32_vec8_t o_acc[8];
+#pragma unroll
+  for (int32_t db = 0; db < 8; ++db) o_acc[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float m_cur[8] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  float l_cur[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const int32_t ti0 = tid >> 4;  // 0..15
+  const int32_t w8 = tid & 15;   // 0..15
+  const int32_t d8 = w8 << 3;
+
+  auto store_v = [&](int32_t row, const uint4& vv) __attribute__((always_inline)) {
+    sh.vt_f16[d8 + 0][row] = static_cast<uint16_t>(vv.x & 0xFFFFu);
+    sh.vt_f16[d8 + 1][row] = static_cast<uint16_t>(vv.x >> 16u);
+    sh.vt_f16[d8 + 2][row] = static_cast<uint16_t>(vv.y & 0xFFFFu);
+    sh.vt_f16[d8 + 3][row] = static_cast<uint16_t>(vv.y >> 16u);
+    sh.vt_f16[d8 + 4][row] = static_cast<uint16_t>(vv.z & 0xFFFFu);
+    sh.vt_f16[d8 + 5][row] = static_cast<uint16_t>(vv.z >> 16u);
+    sh.vt_f16[d8 + 6][row] = static_cast<uint16_t>(vv.w & 0xFFFFu);
+    sh.vt_f16[d8 + 7][row] = static_cast<uint16_t>(vv.w >> 16u);
+  };
+
+  for (int32_t ti = 0; ti < n_tot_tiles; ++ti) {
+    const bool is_tail = (ti >= n_pref_tiles);
+    const int32_t tail_tb = is_tail ? ((ti - n_pref_tiles) << 5) : 0;
+    const int32_t kb_abs = is_tail ? (base_p + tail_tb) : (wg_t_start + s_lo + (ti << 5));
+    const int32_t t_cnt = is_tail ? min(32, tail_len - tail_tb) : min(32, s_hi - (s_lo + (ti << 5)));
+    const bool full_interior = (!is_tail) && (t_cnt == 32) && (kb_abs >= wg_t_start_max) && (kb_abs + 32 <= base_p);
+
+    uint4 k0 = make_uint4(0u, 0u, 0u, 0u), k1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v0 = make_uint4(0u, 0u, 0u, 0u), v1 = make_uint4(0u, 0u, 0u, 0u);
+    if (ti0 < t_cnt) {
+      const int32_t s0 = muse_fa2_ring_slot_fast(kb_abs + ti0, swa_ring_cap, has_ring);
+      const size_t o0 = static_cast<size_t>(s0) * static_cast<size_t>(kvdim) + kh_off + d8;
+      k0 = *reinterpret_cast<const uint4*>(kc + o0);
+      v0 = *reinterpret_cast<const uint4*>(vc + o0);
+    }
+    if (ti0 + 16 < t_cnt) {
+      const int32_t s1 = muse_fa2_ring_slot_fast(kb_abs + ti0 + 16, swa_ring_cap, has_ring);
+      const size_t o1 = static_cast<size_t>(s1) * static_cast<size_t>(kvdim) + kh_off + d8;
+      k1 = *reinterpret_cast<const uint4*>(kc + o1);
+      v1 = *reinterpret_cast<const uint4*>(vc + o1);
+    }
+    *reinterpret_cast<uint4*>(&sh.k_f16[ti0][d8]) = k0;
+    *reinterpret_cast<uint4*>(&sh.k_f16[ti0 + 16][d8]) = k1;
+    store_v(ti0, v0);
+    store_v(ti0 + 16, v1);
+    __syncthreads();
+
+    if (active_wave) {
+      f32_vec8_t s0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      f32_vec8_t s1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+      for (int32_t ks = 0; ks < 8; ++ks) {
+        const int32_t d = ks * 16;
+        uint16_t qt[16];
+        if (l16 < G) {
+          const float* qp = row_q_ptr + static_cast<size_t>(l16) * 128u + d;
+#pragma unroll
+          for (int32_t j = 0; j < 16; ++j) qt[j] = dev_f32_to_f16(qp[j]);
+        } else {
+#pragma unroll
+          for (int32_t j = 0; j < 16; ++j) qt[j] = 0u;
+        }
+        fp16_vec16_t qf, kb0, kb1;
+        __builtin_memcpy(&qf, qt, 32);
+        __builtin_memcpy(&kb0, &sh.k_f16[l16][d], 32);
+        __builtin_memcpy(&kb1, &sh.k_f16[16 + l16][d], 32);
+        s0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(qf, kb0, s0);
+        s1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(qf, kb1, s1);
+      }
+
+      auto is_vis = [&](int32_t ti_loc) -> bool {
+        if (ti_loc >= t_cnt) return false;
+        if (!is_tail) {
+          const int32_t kp = kb_abs + ti_loc;
+          return (kp >= t_start_w) && (kp < base_p);
+        }
+        const int32_t j = tail_tb + ti_loc;
+        if (j >= tail_len) return false;
+        bool vis = (is_bidir != 0) ? true : ((mask_w != 0ull) ? (((mask_w >> static_cast<uint32_t>(j)) & 1ull) != 0ull)
+                                                               : ((tail_off + j) <= m_row));
+        if (vis && swa_window > 0) {
+          const int32_t k_pos = (is_bidir == 0 && dev_rope_pos) ? dev_rope_pos[tail_off + j] : (base_p + j);
+          if ((q_pos_w - k_pos) >= swa_window) vis = false;
+        }
+        return vis;
+      };
+
+#pragma unroll
+      for (int32_t k = 0; k < 8; ++k) {
+        const int32_t gh_loc = kps::keel::gpu_compat::wmma_row_off(lhi, k);
+        const bool row_g = (gh_loc < G);
+        const bool v0 = full_interior ? row_g : (row_g && is_vis(l16));
+        const bool v1 = full_interior ? row_g : (row_g && is_vis(16 + l16));
+        const float x0 = v0 ? (s0[k] * scale_log2e) : -INFINITY;
+        const float x1 = v1 ? (s1[k] * scale_log2e) : -INFINITY;
+        float tmax = muse_dpp_row16_max(fmaxf(x0, x1));
+        const bool row_valid = full_interior ? row_g : isfinite(tmax);
+        if (row_valid) {
+          const float m_prev = m_cur[k];
+          const bool need_rescale = isfinite(m_prev) && (tmax > m_prev);
+          const float m_new = need_rescale ? tmax : (isfinite(m_prev) ? m_prev : tmax);
+          const float p0 = v0 ? muse_exp2f(x0 - m_new) : 0.0f;
+          const float p1 = v1 ? muse_exp2f(x1 - m_new) : 0.0f;
+          const float psum = muse_dpp_row16_sum(p0 + p1);
+          m_cur[k] = m_new;
+          if (need_rescale) {
+            const float alpha = muse_exp2f(m_prev - m_new);
+            l_cur[k] = l_cur[k] * alpha + psum;
+#pragma unroll
+            for (int32_t db = 0; db < 8; ++db) o_acc[db][k] *= alpha;
+          } else {
+            l_cur[k] += psum;
+          }
+          sh.p_f16[wave][gh_loc][l16] = dev_f32_to_f16(p0);
+          sh.p_f16[wave][gh_loc][16 + l16] = dev_f32_to_f16(p1);
+        } else {
+          sh.p_f16[wave][gh_loc][l16] = 0u;
+          sh.p_f16[wave][gh_loc][16 + l16] = 0u;
+        }
+      }
+
+      kps::keel::gpu_compat::wait_lds();
+#pragma unroll 1
+      for (int32_t kt = 0; kt < 2; ++kt) {
+        if (kt * 16 >= t_cnt) break;
+        const int32_t k_off = kt * 16;
+        fp16_vec16_t pa, vb;
+        __builtin_memcpy(&pa, &sh.p_f16[wave][l16][k_off], 32);
+#pragma unroll
+        for (int32_t db = 0; db < 8; ++db) {
+          __builtin_memcpy(&vb, &sh.vt_f16[db * 16 + l16][k_off], 32);
+          o_acc[db] = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(pa, vb, o_acc[db]);
+        }
+      }
+    }
+    if (ti + 1 < n_tot_tiles) __syncthreads();
+  }
+#endif
+
+  if (!active_wave) return;
+
+  if (use_split_out) {
+#if defined(__CUDACC__)
+    if (tid4 == 0 && gid < G) {
+      const size_t ml = (static_cast<size_t>(m_row) * n_heads + static_cast<size_t>(q_base + gid)) * n_splits + split_id;
+      m_part[ml] = m_lo; l_part[ml] = l_lo;
+    }
+    if (tid4 == 0 && gid + 8 < G) {
+      const size_t ml = (static_cast<size_t>(m_row) * n_heads + static_cast<size_t>(q_base + gid + 8)) * n_splits + split_id;
+      m_part[ml] = m_hi; l_part[ml] = l_hi;
+    }
+#pragma unroll
+    for (int32_t t = 0; t < 16; ++t) {
+      const int32_t col0 = t * 8 + c0;
+      if (gid < G) {
+        const size_t ob = ((static_cast<size_t>(m_row) * n_heads + static_cast<size_t>(q_base + gid)) * n_splits + split_id) * 128u;
+        o_part[ob + col0] = o_c[t][0]; o_part[ob + col0 + 1] = o_c[t][1];
+      }
+      if (gid + 8 < G) {
+        const size_t ob = ((static_cast<size_t>(m_row) * n_heads + static_cast<size_t>(q_base + gid + 8)) * n_splits + split_id) * 128u;
+        o_part[ob + col0] = o_c[t][2]; o_part[ob + col0 + 1] = o_c[t][3];
+      }
+    }
+#else
+    constexpr float kLn2 = 0.69314718055994530942f;
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k) {
+      const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
+      if (gh < G) {
+        const size_t ml = (static_cast<size_t>(m_row) * n_heads + static_cast<size_t>(q_base + gh)) * n_splits + split_id;
+        if (l16 == 0) {
+          m_part[ml] = isfinite(m_cur[k]) ? (m_cur[k] * kLn2) : -1e30f;
+          l_part[ml] = l_cur[k];
+        }
+        const size_t ob = ml * 128u;
+#pragma unroll
+        for (int32_t db = 0; db < 8; ++db) o_part[ob + db * 16 + l16] = o_acc[db][k];
+      }
+    }
+#endif
+    return;
+  }
+
+  const float* g_ptr = qkvg + static_cast<size_t>(m_row) * stride + qdim + static_cast<size_t>(q_base) * 128u;
+  float* om = out_f32 + static_cast<size_t>(m_row) * qdim + static_cast<size_t>(q_base) * 128u;
+  uint16_t* of = out_f16 ? (out_f16 + static_cast<size_t>(m_row) * qdim + static_cast<size_t>(q_base) * 128u) : nullptr;
+  uint16_t* ob = out_bf16 ? (out_bf16 + static_cast<size_t>(m_row) * qdim + static_cast<size_t>(q_base) * 128u) : nullptr;
+#if defined(__CUDACC__)
+  const float inv0 = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
+  const float inv1 = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+#pragma unroll
+  for (int32_t t = 0; t < 16; ++t) {
+    const int32_t col0 = t * 8 + c0;
+    if (gid < G) {
+      const size_t base = static_cast<size_t>(gid) * 128u + col0;
+      const float v0 = (o_c[t][0] * inv0) * muse_sigmoid(g_ptr[base]);
+      const float v1 = (o_c[t][1] * inv0) * muse_sigmoid(g_ptr[base + 1]);
+      om[base] = v0; om[base + 1] = v1;
+      if (of) { of[base] = dev_f32_to_f16(v0); of[base + 1] = dev_f32_to_f16(v1); }
+      if (ob) { ob[base] = dev_f32_to_bf16_rn(v0); ob[base + 1] = dev_f32_to_bf16_rn(v1); }
+    }
+    if (gid + 8 < G) {
+      const size_t base = static_cast<size_t>(gid + 8) * 128u + col0;
+      const float v2 = (o_c[t][2] * inv1) * muse_sigmoid(g_ptr[base]);
+      const float v3 = (o_c[t][3] * inv1) * muse_sigmoid(g_ptr[base + 1]);
+      om[base] = v2; om[base + 1] = v3;
+      if (of) { of[base] = dev_f32_to_f16(v2); of[base + 1] = dev_f32_to_f16(v3); }
+      if (ob) { ob[base] = dev_f32_to_bf16_rn(v2); ob[base + 1] = dev_f32_to_bf16_rn(v3); }
+    }
+  }
+#else
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    const int32_t gh = kps::keel::gpu_compat::wmma_row_off(lhi, k);
+    if (gh < G) {
+      const float inv_l = (l_cur[k] > 0.0f) ? (1.0f / l_cur[k]) : 0.0f;
+      const size_t gbase = static_cast<size_t>(gh) * 128u;
+#pragma unroll
+      for (int32_t db = 0; db < 8; ++db) {
+        const int32_t d = db * 16 + l16;
+        const float v = (o_acc[db][k] * inv_l) * muse_sigmoid(g_ptr[gbase + d]);
+        om[gbase + d] = v;
+        if (of) of[gbase + d] = dev_f32_to_f16(v);
+        if (ob) ob[gbase + d] = dev_f32_to_bf16_rn(v);
+      }
+    }
+  }
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // 22. 64-Node KV Tree Compaction (FP16 & TQ4).
 // Grid: (n_kv, n_layers, 1).
 // ---------------------------------------------------------------------------
