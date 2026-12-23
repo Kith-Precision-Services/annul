@@ -423,10 +423,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       auto v = need_val(arg);
       if (v == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
       else if (v == "had128s4") opts.weight_mode = kps::keel::MuseWeightMode::Had128S4;
-      else if (v == "mixa") opts.weight_mode = kps::keel::MuseWeightMode::MixA;
+      else if (v == "mixa" || v == "fitq2") opts.weight_mode = kps::keel::MuseWeightMode::MixA;
       else if (v == "bf16") opts.weight_mode = kps::keel::MuseWeightMode::Bf16;
-      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, mixa, or bf16)"; return false; }
-    } else if (arg == "--mixa-gguf" || arg == "--gguf") {
+      else { err = "invalid --weights/--weight-format (expected mxfp4, had128s4, mixa, fitq2, or bf16)"; return false; }
+    } else if (arg == "--mixa-gguf" || arg == "--fitq2-gguf" || arg == "--gguf") {
       auto v = need_val(arg);
       if (err.empty()) {
         opts.mixa_gguf_path = std::string(v);
@@ -8147,22 +8147,14 @@ int main(int argc, char** argv) {
   kps::keel::MuseInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
-  if (!opts.max_batch_set) {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    // Large UMA hosts (>=40 GiB MemAvailable): default max_batch=2048 (~1.25 GiB scratch)
-    // cuts 32k weight DRAM reads 4x versus 512-row chunks.
-    std::ifstream mifs("/proc/meminfo");
-    std::string mk, mu;
-    uint64_t mkb = 0;
-    while (mifs >> mk >> mkb >> mu) {
-      if (mk == "MemAvailable:" && mu == "kB") {
-        if (mkb >= 40ull * 1024ull * 1024ull) opts.max_batch = 2048;
-        break;
-      }
-    }
-#endif
-  }
   init_opts.max_batch = opts.max_batch;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  // Large UMA hosts (>=40 GiB MemAvailable): promote default max_batch -> 2048
+  // inside engine.init() ONLY after verifying !kfd_->is_discrete_vram(), so
+  // discrete 32 GiB VRAM GPUs (e.g. R9700 in 256 GiB hosts) keep max_batch=512
+  // and preserve ~3.4 GiB of GDDR6 for elastic KV.
+  init_opts.auto_max_batch_uma = !opts.max_batch_set;
+#endif
   const int32_t want_linear_rows = std::max(
       opts.ink_prompt_reuse ? opts.ink_prompt_max_verify : 0,
       ngram_map_k_active(opts) ? kps::serve::NgramMapPool::kMaxLinearWidth : 0);
@@ -8203,6 +8195,7 @@ int main(int argc, char** argv) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
     return 1;
   }
+  opts.max_batch = engine.max_batch();
   if (!engine.load_model_dir(opts.model_dir, err)) {
     std::cerr << "[annul_muse] load_model_dir failed: " << err << "\n";
     return 1;
