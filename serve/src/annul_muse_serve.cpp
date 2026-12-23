@@ -113,6 +113,8 @@ struct CliOptions {
   std::vector<kps::keel::MuseRuntimeLoraSpec> runtime_loras;
   int32_t device_ordinal{0};
   std::string ze_pci_bdf;
+  std::vector<std::string> pp_devices;
+  std::vector<int32_t> pp_layers;
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
   std::string mixa_gguf_path;
@@ -196,6 +198,8 @@ void print_usage(const char* argv0) {
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --zebin <path>         Alias for --hsaco (Catalyst-ZE .zebin module)\n"
       << "  --ze-pci-bdf <bdf>     Select Catalyst-ZE Intel GPU by PCI BDF (e.g. 05:00.0 or 86:00.0)\n"
+      << "  --pp-devices <a,b,c>   Asymmetric pipeline-parallel PCI BDFs (Catalyst-ZE)\n"
+      << "  --pp-layers <n0,n1,..> Layer counts per PP stage (sum must equal n_layers)\n"
       << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
       << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
       << "  --exl3-fp16            Force legacy FP16 WMMA / fdot2 on EXL3T16 (default: cb12_i8 IU8 WMMA + dot4_i8)\n"
@@ -426,6 +430,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     }
     else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib" || arg == "--zebin") opts.hsaco_path = std::string(need_val(arg));
     else if (arg == "--ze-pci-bdf") opts.ze_pci_bdf = std::string(need_val(arg));
+    else if (arg == "--pp-devices") {
+      if (!kps::keel::muse_pp::parse_pp_devices(need_val(arg), opts.pp_devices, err)) return false;
+    } else if (arg == "--pp-layers") {
+      if (!kps::keel::muse_pp::parse_pp_layers(need_val(arg), opts.pp_layers, err)) return false;
+    }
     else if (arg == "--host") opts.host = std::string(need_val(arg));
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
     else if (arg == "--prompt") opts.prompt = std::string(need_val(arg));
@@ -6898,6 +6907,18 @@ bool test_muse_tree_wave() {
     if (!parse_cli(3, const_cast<char**>(normal_argv), normal_opts, normal_err) || !normal_opts.bench ||
         normal_opts.bench_prefill_only || normal_opts.serve) return false;
   }
+  {
+    const char* pp_argv[] = {"annul_muse_serve", "--self-test",
+                             "--pp-devices", "05:00.0,09:00.0,86:00.0",
+                             "--pp-layers", "24,14,14"};
+    CliOptions pp_opts{};
+    std::string pp_err;
+    if (!parse_cli(6, const_cast<char**>(pp_argv), pp_opts, pp_err) ||
+        pp_opts.pp_devices.size() != 3u || pp_opts.pp_layers.size() != 3u ||
+        pp_opts.pp_layers[0] != 24 || pp_opts.pp_layers[1] != 14 || pp_opts.pp_layers[2] != 14) {
+      return false;
+    }
+  }
   const char* resume[] = {"annul_muse_serve", "--self-test", "--dflash-resume-sampled",
                           "--assistant", "model", "--mixed-tree"};
   for (int argc : {2, 3, 5, 6}) {
@@ -8275,6 +8296,8 @@ int main(int argc, char** argv) {
   kps::keel::MuseInitOptions init_opts{};
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.ze_pci_bdf = opts.ze_pci_bdf;
+  init_opts.pp_devices = opts.pp_devices;
+  init_opts.pp_layers = opts.pp_layers;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -8442,6 +8465,26 @@ int main(int argc, char** argv) {
             << " kv_pool_limit=" << (ms.kv_pool_limit_bytes / (1024.0 * 1024.0)) << "MiB"
             << " max_active_decode=" << opts.max_active_decode
             << " min_slot_tps=" << opts.min_slot_tps << ")\n";
+  if (engine.pp_active()) {
+    std::cerr << "[annul_muse] PP active: stages=" << engine.pp_stage_count()
+              << " bottleneck_kv_tokens=" << ms.kv_pool_tokens;
+    for (const auto& st : engine.pp_stage_specs()) {
+      std::cerr << " | s" << st.stage_idx << "=" << st.pci_bdf
+                << "[" << st.layer_start << "," << st.layer_end << ")";
+      if (st.has_embed) std::cerr << "+emb";
+      if (st.has_lm_head) std::cerr << "+lm";
+      if (engine.has_dflash2() && st.has_lm_head) std::cerr << "+df2";
+      if (!st.tap_layers.empty()) {
+        std::cerr << "+taps{";
+        for (size_t ti = 0; ti < st.tap_layers.size(); ++ti) {
+          if (ti) std::cerr << ",";
+          std::cerr << st.tap_layers[ti];
+        }
+        std::cerr << "}";
+      }
+    }
+    std::cerr << "\n";
+  }
 
   if (opts.bench) return run_benchmark(engine, tok, opts, litetree_ptr);
 

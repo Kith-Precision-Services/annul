@@ -339,6 +339,11 @@ struct ZeRuntimeOptions {
   uint32_t device_index = 0;
   // Require Intel vendor_id 0x8086 when true (default true).
   bool require_intel_gpu = true;
+  // Optional non-owning shared Level Zero context for multi-GPU handoffs on one driver.
+  ze_context_handle_t shared_context = nullptr;
+  // When true and the device exposes a dedicated COPY queue ordinal, allocate a
+  // separate command queue/fence/list for zero-contention pinned-host USM handoffs.
+  bool use_dedicated_copy_queue = false;
 };
 
 struct ZeDeviceBuffer {
@@ -568,6 +573,37 @@ class ZeRuntime {
     return true;
   }
 
+  static bool create_shared_context(
+      ZeApiTable& api,
+      ze_driver_handle_t driver,
+      ze_context_handle_t& out_ctx,
+      std::string& err) {
+    out_ctx = nullptr;
+    if (!api.required_loaded()) {
+      if (!detail::load_ze_api_from_dlopen(api, err)) return false;
+    }
+    if (!driver) {
+      err = "Catalyst-ZE: create_shared_context called with null driver";
+      return false;
+    }
+    ze_context_desc_t ctx_desc{};
+    ctx_desc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
+    const ze_result_t rc = api.zeContextCreate(driver, &ctx_desc, &out_ctx);
+    if (rc != ZE_RESULT_SUCCESS || !out_ctx) {
+      err = "Catalyst-ZE: zeContextCreate(shared) failed: " + detail::ze_result_hex(rc);
+      out_ctx = nullptr;
+      return false;
+    }
+    return true;
+  }
+
+  static void destroy_shared_context(ZeApiTable& api, ze_context_handle_t& ctx) noexcept {
+    if (ctx && api.zeContextDestroy) {
+      (void)api.zeContextDestroy(ctx);
+    }
+    ctx = nullptr;
+  }
+
   bool init(const ZeRuntimeOptions& opts, std::string& err) {
     shutdown();
     detail::ze_apply_safe_env_defaults();
@@ -617,14 +653,21 @@ class ZeRuntime {
     }
     dev_ = *chosen;
 
-    ze_context_desc_t ctx_desc{};
-    ctx_desc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
-    ze_result_t rc = api_.zeContextCreate(dev_.driver, &ctx_desc, &context_);
-    if (rc != ZE_RESULT_SUCCESS || !context_) {
-      err = "Catalyst-ZE: zeContextCreate failed: " + detail::ze_result_hex(rc);
-      shutdown();
-      return false;
+    if (opts.shared_context != nullptr) {
+      context_ = opts.shared_context;
+      owns_context_ = false;
+    } else {
+      ze_context_desc_t ctx_desc{};
+      ctx_desc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
+      ze_result_t rc_ctx = api_.zeContextCreate(dev_.driver, &ctx_desc, &context_);
+      if (rc_ctx != ZE_RESULT_SUCCESS || !context_) {
+        err = "Catalyst-ZE: zeContextCreate failed: " + detail::ze_result_hex(rc_ctx);
+        shutdown();
+        return false;
+      }
+      owns_context_ = true;
     }
+    ze_result_t rc = ZE_RESULT_SUCCESS;
 
     ze_command_queue_desc_t q_desc{};
     q_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
@@ -651,6 +694,32 @@ class ZeRuntime {
     if (!create_command_list(sync_cl_, err)) {
       shutdown();
       return false;
+    }
+
+    if (opts.use_dedicated_copy_queue && dev_.has_dedicated_copy_queue) {
+      ze_command_queue_desc_t cq_desc{};
+      cq_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+      cq_desc.ordinal = dev_.copy_queue_ordinal;
+      cq_desc.index = 0;
+      cq_desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+      cq_desc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+      ze_command_list_desc_t ccl_desc{};
+      ccl_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+      ccl_desc.commandQueueGroupOrdinal = dev_.copy_queue_ordinal;
+      ccl_desc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
+      if (api_.zeCommandQueueCreate(context_, dev_.device, &cq_desc, &copy_queue_) ==
+              ZE_RESULT_SUCCESS &&
+          copy_queue_ &&
+          api_.zeFenceCreate(copy_queue_, &f_desc, &copy_fence_) == ZE_RESULT_SUCCESS &&
+          copy_fence_ &&
+          api_.zeCommandListCreate(context_, dev_.device, &ccl_desc, &copy_cl_.handle) ==
+              ZE_RESULT_SUCCESS &&
+          copy_cl_.handle) {
+        copy_cl_.closed = false;
+        copy_cl_.dispatch_count = 0;
+      } else {
+        destroy_copy_queue_handles();
+      }
     }
     // Optional reusable pinned host staging USM for zero-pin small H2D/D2H transfers.
     // Failure is non-fatal (falls back to direct copy_sync) so mock/minimal tables pass cleanly.
@@ -682,6 +751,7 @@ class ZeRuntime {
       if (host_staging_.ptr && context_ && api_.zeMemFree) {
         (void)api_.zeMemFree(context_, host_staging_.ptr);
       }
+      destroy_copy_queue_handles();
       if (sync_cl_.handle && api_.zeCommandListDestroy) {
         api_.zeCommandListDestroy(sync_cl_.handle);
       }
@@ -691,7 +761,7 @@ class ZeRuntime {
       if (compute_queue_ && api_.zeCommandQueueDestroy) {
         api_.zeCommandQueueDestroy(compute_queue_);
       }
-      if (context_ && api_.zeContextDestroy) {
+      if (owns_context_ && context_ && api_.zeContextDestroy) {
         api_.zeContextDestroy(context_);
       }
       if (owns_dl_ && api_.dl_handle) {
@@ -702,10 +772,14 @@ class ZeRuntime {
     }
     pending_fence_ = false;
     host_staging_ = ZeDeviceBuffer{};
+    copy_cl_ = ZeCommandList{};
+    copy_fence_ = nullptr;
+    copy_queue_ = nullptr;
     sync_cl_ = ZeCommandList{};
     sync_fence_ = nullptr;
     compute_queue_ = nullptr;
     context_ = nullptr;
+    owns_context_ = false;
     initialized_ = false;
   }
 
@@ -714,6 +788,11 @@ class ZeRuntime {
   void clear_device_fault_for_test() noexcept { device_faulted_ = false; }
   [[nodiscard]] const ZeDeviceInfo& device_info() const noexcept { return dev_; }
   [[nodiscard]] const ZeApiTable& api() const noexcept { return api_; }
+  [[nodiscard]] ze_context_handle_t context() const noexcept { return context_; }
+  [[nodiscard]] ze_driver_handle_t driver() const noexcept { return dev_.driver; }
+  [[nodiscard]] bool has_dedicated_copy_queue_active() const noexcept {
+    return copy_queue_ != nullptr && copy_fence_ != nullptr && copy_cl_.valid();
+  }
 
   // Allocate private device-local VRAM (zero CPU BAR mapping stalls).
   bool alloc_device_private(
@@ -1027,38 +1106,7 @@ class ZeRuntime {
     }
     if (!pending_fence_) return true;
     pending_fence_ = false;
-    const auto t0 = std::chrono::steady_clock::now();
-    // Bounded polling watchdog: never spin forever on UINT64_MAX when a device hangs or drops.
-    uint64_t budget_ms = fence_timeout_ms_;
-    if (timeout_ns != std::numeric_limits<uint64_t>::max()) {
-      budget_ms = std::max<uint64_t>(1u, timeout_ns / 1000000ull);
-    }
-    const bool infinite = (budget_ms == 0u);
-    const uint64_t slice_ms = infinite ? 500u : std::min<uint64_t>(500u, std::max<uint64_t>(1u, budget_ms));
-    const uint64_t slice_ns = slice_ms * 1000000ull;
-
-    for (;;) {
-      const ze_result_t rc = api_.zeFenceHostSynchronize(sync_fence_, slice_ns);
-      const double elapsed_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      if (rc == ZE_RESULT_SUCCESS) {
-        if (trace_enabled_) {
-          std::fprintf(stderr, "[catalyst-ze] sync ok seq=%llu replay=%d elapsed=%.2f ms\n",
-                       static_cast<unsigned long long>(submit_seq_), last_exec_replay_ ? 1 : 0,
-                       elapsed_ms);
-        }
-        return true;
-      }
-      if (rc != ZE_RESULT_NOT_READY) {
-        report_failure("zeFenceHostSynchronize", rc, elapsed_ms, last_exec_replay_, err);
-        return false;
-      }
-      if (!infinite && elapsed_ms >= static_cast<double>(budget_ms)) {
-        report_failure("zeFenceHostSynchronize(WATCHDOG_TIMEOUT)", rc, elapsed_ms,
-                       last_exec_replay_, err);
-        return false;
-      }
-    }
+    return wait_fence_bounded(sync_fence_, "zeFenceHostSynchronize", err, timeout_ns);
   }
 
   // Execute a closed (pre-baked or one-shot) command list, optionally asynchronously.
@@ -1181,6 +1229,20 @@ class ZeRuntime {
       return true;
     }
     return copy_sync(dst_host, src_dev, bytes, err);
+  }
+
+  // Zero-CPU-copy transfer between device VRAM and caller-owned pinned host USM
+  // using the dedicated copy queue when available (falls back to compute queue).
+  bool copy_h2d_copyq(
+      void* dst_dev, const void* src_host_pinned, size_t bytes, std::string& err,
+      bool sync_compute = true) {
+    return copy_via_copyq(dst_dev, src_host_pinned, bytes, err, sync_compute);
+  }
+
+  bool copy_d2h_copyq(
+      void* dst_host_pinned, const void* src_dev, size_t bytes, std::string& err,
+      bool sync_compute = true) {
+    return copy_via_copyq(dst_host_pinned, src_dev, bytes, err, sync_compute);
   }
 
   bool memset_d8(void* dst_dev, uint8_t value, size_t bytes, std::string& err) {
@@ -1353,6 +1415,83 @@ class ZeRuntime {
   }
 
  private:
+  void destroy_copy_queue_handles() noexcept {
+    if (!device_faulted_) {
+      if (copy_cl_.handle && api_.zeCommandListDestroy) api_.zeCommandListDestroy(copy_cl_.handle);
+      if (copy_fence_ && api_.zeFenceDestroy) api_.zeFenceDestroy(copy_fence_);
+      if (copy_queue_ && api_.zeCommandQueueDestroy) api_.zeCommandQueueDestroy(copy_queue_);
+    }
+    copy_cl_ = ZeCommandList{};
+    copy_fence_ = nullptr;
+    copy_queue_ = nullptr;
+  }
+
+  bool wait_fence_bounded(
+      ze_fence_handle_t fence,
+      std::string_view op,
+      std::string& err,
+      uint64_t timeout_ns = std::numeric_limits<uint64_t>::max()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t budget_ms = fence_timeout_ms_;
+    if (timeout_ns != std::numeric_limits<uint64_t>::max()) {
+      budget_ms = std::max<uint64_t>(1u, timeout_ns / 1000000ull);
+    }
+    const bool infinite = (budget_ms == 0u);
+    const uint64_t slice_ms = infinite ? 500u : std::min<uint64_t>(500u, std::max<uint64_t>(1u, budget_ms));
+    const uint64_t slice_ns = slice_ms * 1000000ull;
+
+    for (;;) {
+      const ze_result_t rc = api_.zeFenceHostSynchronize(fence, slice_ns);
+      const double elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (rc == ZE_RESULT_SUCCESS) {
+        if (trace_enabled_) {
+          std::fprintf(stderr, "[catalyst-ze] sync ok seq=%llu replay=%d elapsed=%.2f ms\n",
+                       static_cast<unsigned long long>(submit_seq_), last_exec_replay_ ? 1 : 0,
+                       elapsed_ms);
+        }
+        return true;
+      }
+      if (rc != ZE_RESULT_NOT_READY) {
+        report_failure(op, rc, elapsed_ms, last_exec_replay_, err);
+        return false;
+      }
+      if (!infinite && elapsed_ms >= static_cast<double>(budget_ms)) {
+        report_failure(std::string(op) + "(WATCHDOG_TIMEOUT)", rc, elapsed_ms,
+                       last_exec_replay_, err);
+        return false;
+      }
+    }
+  }
+
+  bool copy_via_copyq(
+      void* dst, const void* src, size_t bytes, std::string& err, bool sync_compute) {
+    if (bytes == 0) return true;
+    if (device_faulted_) {
+      err = "Catalyst-ZE: device already faulted";
+      return false;
+    }
+    if (sync_compute && !wait_pending_fence(err)) return false;
+    if (!has_dedicated_copy_queue_active()) {
+      return copy_sync(dst, src, bytes, err);
+    }
+    if (!reset_command_list(copy_cl_, err)) return false;
+    if (!append_memcpy(copy_cl_, dst, src, bytes, err)) return false;
+    if (!close_command_list(copy_cl_, err)) return false;
+    ze_result_t rc = api_.zeFenceReset(copy_fence_);
+    if (rc != ZE_RESULT_SUCCESS) {
+      report_failure("zeFenceReset(copyq)", rc, 0.0, false, err);
+      return false;
+    }
+    ze_command_list_handle_t list_h = copy_cl_.handle;
+    rc = api_.zeCommandQueueExecuteCommandLists(copy_queue_, 1u, &list_h, copy_fence_);
+    if (rc != ZE_RESULT_SUCCESS) {
+      report_failure("zeCommandQueueExecuteCommandLists(copyq)", rc, 0.0, false, err);
+      return false;
+    }
+    return wait_fence_bounded(copy_fence_, "zeFenceHostSynchronize(copyq)", err);
+  }
+
   void record_flight(
       std::string_view name, uint32_t gx, uint32_t gy, uint32_t gz,
       uint32_t bx, uint32_t by, uint32_t bz, bool in_replay) noexcept {
@@ -1395,9 +1534,13 @@ class ZeRuntime {
   ZeDeviceInfo dev_{};
   size_t allocated_device_bytes_ = 0u;
   ze_context_handle_t context_ = nullptr;
+  bool owns_context_ = false;
   ze_command_queue_handle_t compute_queue_ = nullptr;
   ze_fence_handle_t sync_fence_ = nullptr;
   ZeCommandList sync_cl_{};
+  ze_command_queue_handle_t copy_queue_ = nullptr;
+  ze_fence_handle_t copy_fence_ = nullptr;
+  ZeCommandList copy_cl_{};
   ZeDeviceBuffer host_staging_{};
 };
 

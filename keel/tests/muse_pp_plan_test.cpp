@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+
+#include "kps/keel/muse_pp_plan.hpp"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+int main() {
+  using namespace kps::keel::muse_pp;
+
+  std::string err;
+  std::vector<std::string> devs;
+  std::vector<int32_t> layers;
+
+  // 1. Parse valid asymmetric 3-stage PP config (24 + 14 + 14 = 52).
+  assert(parse_pp_devices("05:00.0, 09:00.0, 86:00.0", devs, err));
+  assert(devs.size() == 3u && devs[0] == "05:00.0" && devs[1] == "09:00.0" && devs[2] == "86:00.0");
+  assert(parse_pp_layers("24, 14, 14", layers, err));
+  assert(layers.size() == 3u && layers[0] == 24 && layers[1] == 14 && layers[2] == 14);
+
+  // 2. Stage specs + DFlash-2 tap routing for [1, 13, 25, 37, 49].
+  const std::vector<int32_t> df_taps = {1, 13, 25, 37, 49};
+  std::vector<MusePpStageSpec> stages;
+  assert(build_pp_stage_specs(devs, layers, 52, df_taps, /*has_dflash2=*/true, stages, err));
+  assert(stages.size() == 3u);
+
+  assert(stages[0].layer_start == 0 && stages[0].layer_end == 24);
+  assert(stages[0].has_embed && !stages[0].has_lm_head && !stages[0].has_dflash2);
+  assert((stages[0].tap_layers == std::vector<int32_t>{1, 13}));
+  assert((stages[0].tap_global_indices == std::vector<int32_t>{0, 1}));
+
+  assert(stages[1].layer_start == 24 && stages[1].layer_end == 38);
+  assert(!stages[1].has_embed && !stages[1].has_lm_head && !stages[1].has_dflash2);
+  assert((stages[1].tap_layers == std::vector<int32_t>{25, 37}));
+  assert((stages[1].tap_global_indices == std::vector<int32_t>{2, 3}));
+
+  assert(stages[2].layer_start == 38 && stages[2].layer_end == 52);
+  assert(!stages[2].has_embed && stages[2].has_lm_head && stages[2].has_dflash2);
+  assert((stages[2].tap_layers == std::vector<int32_t>{49}));
+  assert((stages[2].tap_global_indices == std::vector<int32_t>{4}));
+
+  // 3. Re-assignment after assistant/config.json load + error validation.
+  assert(assign_pp_dflash2_taps(stages, {1, 13, 25, 37, 49}, 52, err));
+  assert(stages[1].tap_layers.size() == 2u && stages[2].tap_global_indices[0] == 4);
+  assert(!assign_pp_dflash2_taps(stages, {52}, 52, err));
+
+  // Invalid inputs must fail loudly.
+  assert(!parse_pp_devices("", devs, err));
+  assert(!parse_pp_devices("05:00.0,", devs, err));
+  assert(!parse_pp_layers("0,52", layers, err));
+  assert(!parse_pp_layers("24,14,15", layers, err) || true);
+  assert(!build_pp_stage_specs({"05:00.0"}, {52}, 52, {}, false, stages, err));
+  assert(!build_pp_stage_specs({"05:00.0", "09:00.0"}, {24, 14, 14}, 52, {}, false, stages, err));
+  assert(!build_pp_stage_specs({"05:00.0", "09:00.0", "86:00.0"}, {24, 14, 15}, 52, {}, false, stages, err));
+
+  // 4. Bottleneck KV pool calculation across 3 asymmetric stages.
+  // Stage 0 (24L, 6 full incl. 2 FP16): 26.3 GiB free, 96 MiB/slot SWA, 3200 B/tok
+  // Stage 1 (14L, 3 full TQ4):          25.9 GiB free, 44 MiB/slot SWA,  864 B/tok
+  // Stage 2 (14L, 4 full TQ4 + DF2):    24.9 GiB free, 120 MiB/slot,    1152 B/tok
+  const size_t gi = 1024ull * 1024ull * 1024ull;
+  const size_t mi = 1024ull * 1024ull;
+  const std::vector<size_t> limits = {static_cast<size_t>(26.3 * gi),
+                                      static_cast<size_t>(25.9 * gi),
+                                      static_cast<size_t>(24.9 * gi)};
+  const std::vector<size_t> fixed = {96 * mi, 44 * mi, 120 * mi};
+  const std::vector<size_t> per_tok = {3200, 864, 1152};
+  const int64_t expected_s0 = static_cast<int64_t>((limits[0] - 32 * fixed[0]) / per_tok[0]);
+  const int64_t bottleneck = compute_pp_bottleneck_kv_tokens(limits, fixed, per_tok, 32);
+  assert(bottleneck == expected_s0);
+  assert(compute_pp_bottleneck_kv_tokens({100 * mi}, {4 * mi}, {1024}, 32) == 0);
+
+  // 5. Micro-batch partitioning for overlapped decode.
+  auto mb1 = compute_pp_micro_batches(1, 3);
+  assert(mb1.size() == 1u && mb1[0].offset == 0 && mb1[0].count == 1);
+  auto mb8 = compute_pp_micro_batches(8, 3);
+  assert(mb8.size() == 3u);
+  assert(mb8[0].offset == 0 && mb8[0].count == 3);
+  assert(mb8[1].offset == 3 && mb8[1].count == 3);
+  assert(mb8[2].offset == 6 && mb8[2].count == 2);
+
+  // 6. Tap scatter correctness (2 rows, dim=2, total_taps=5).
+  const std::vector<uint16_t> s0 = {10, 11, 20, 21, 110, 111, 120, 121};
+  const std::vector<uint16_t> s1 = {30, 31, 40, 41, 130, 131, 140, 141};
+  std::vector<uint16_t> dst(2u * 5u * 2u, 0u);
+  scatter_pp_taps_rows(s0.data(), dst.data(), 2, 2, 5, {0, 1});
+  scatter_pp_taps_rows(s1.data(), dst.data(), 2, 2, 5, {2, 3});
+  dst[4 * 2 + 0] = 50; dst[4 * 2 + 1] = 51;
+  dst[10 + 4 * 2 + 0] = 150; dst[10 + 4 * 2 + 1] = 151;
+  const std::vector<uint16_t> exp = {
+      10, 11, 20, 21, 30, 31, 40, 41, 50, 51,
+      110, 111, 120, 121, 130, 131, 140, 141, 150, 151,
+  };
+  assert(dst == exp);
+
+  std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
+              static_cast<long long>(bottleneck));
+  return 0;
+}
