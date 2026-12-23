@@ -1906,15 +1906,16 @@ __kernel void k_muse_kv_tree_compact64_tq4(
 // ---------------------------------------------------------------------------
 
 inline void ze_tree_shared_accum_tile(
-    __local const float sK[4][128],
-    __local const float sV[4][128],
+    __local const uint sK[16][65],
+    __local const ushort sV[16][132],
     int cnt,
     __global const float* q_ptr,
     int G, int h_half, int lane, float scale,
     int valid_row, int t_ok_mask,
     __local float* rm, __local float* rl, float o[8][8]) {
-  if (!valid_row) return;
+  if (!valid_row || t_ok_mask == 0) return;
   int d0 = lane << 3;
+  int u0 = lane << 2;
   __attribute__((opencl_unroll_hint(1)))
   for (int h = 0; h < 8; ++h) {
     int gh = h_half * 8 + h;
@@ -1925,8 +1926,11 @@ inline void ze_tree_shared_accum_tile(
     float m = rm[h], l = rl[h];
     for (int j = 0; j < cnt; ++j) {
       if (((t_ok_mask >> j) & 1) == 0) continue;
-      float d = q0 * sK[j][d0 + 0] + q1 * sK[j][d0 + 1] + q2 * sK[j][d0 + 2] + q3 * sK[j][d0 + 3]
-              + q4 * sK[j][d0 + 4] + q5 * sK[j][d0 + 5] + q6 * sK[j][d0 + 6] + q7 * sK[j][d0 + 7];
+      uint kp0 = sK[j][u0 + 0], kp1 = sK[j][u0 + 1], kp2 = sK[j][u0 + 2], kp3 = sK[j][u0 + 3];
+      float d = q0 * ze_f16_to_f32((ushort)(kp0 & 0xFFFFu)) + q1 * ze_f16_to_f32((ushort)(kp0 >> 16u))
+              + q2 * ze_f16_to_f32((ushort)(kp1 & 0xFFFFu)) + q3 * ze_f16_to_f32((ushort)(kp1 >> 16u))
+              + q4 * ze_f16_to_f32((ushort)(kp2 & 0xFFFFu)) + q5 * ze_f16_to_f32((ushort)(kp2 >> 16u))
+              + q6 * ze_f16_to_f32((ushort)(kp3 & 0xFFFFu)) + q7 * ze_f16_to_f32((ushort)(kp3 >> 16u));
       float sc = sub_group_reduce_add(d);
       float nm = fmax(m, sc);
       float al = exp2(m - nm);
@@ -1934,7 +1938,7 @@ inline void ze_tree_shared_accum_tile(
       l = l * al + p;
       m = nm;
       #pragma unroll
-      for (int i = 0; i < 8; ++i) o[h][i] = fma(p, sV[j][d0 + i], o[h][i] * al);
+      for (int i = 0; i < 8; ++i) o[h][i] = fma(p, ze_f16_to_f32(sV[j][d0 + i]), o[h][i] * al);
     }
     if (lane == 0) { rm[h] = m; rl[h] = l; }
   }
@@ -1963,7 +1967,7 @@ inline void ze_gqa16_tree_shared_impl(
     int swa_window, int swa_ring_cap,
     int is_tq4, int tq4_row_bytes,
     int n_splits, int is_bidir,
-    __local float sK[4][128], __local float sV[4][128],
+    __local uint sK[16][65], __local ushort sV[16][132],
     __local float s_rm[16][8], __local float s_rl[16][8]) {
   if (head_dim != 128 || M <= 0) return;
   int G = n_heads / n_kv;
@@ -2045,15 +2049,12 @@ inline void ze_gqa16_tree_shared_impl(
     #pragma unroll
     for (int i = 0; i < 8; ++i) o[h][i] = 0.0f;
   }
-  for (int t = wg_t_start + s_lo; t < wg_t_start + s_hi; t += 4) {
-    int cnt = min(4, (wg_t_start + s_hi) - t);
-    if (tid < 128) {
-      for (int j = 0; j < cnt; ++j) {
-        int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-        if (is_tq4) ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
-        else ze_load_kv_fp16_slm((__global const ushort*)kc, (__global const ushort*)vc, st, kvdim, kvh, tid, sK[j], sV[j]);
-      }
-    }
+  /* 16-token coalesced FP16 SLM tiles reusing ze_fa2_load_kv_*_bx256:
+   * all 256 threads active, 4x fewer barriers & 4x fewer redundant q_ptr reads! */
+  for (int t = wg_t_start + s_lo; t < wg_t_start + s_hi; t += 16) {
+    int cnt = min(16, (wg_t_start + s_hi) - t);
+    if (is_tq4) ze_fa2_load_kv_tq4_bx256(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, sK, sV);
+    else ze_fa2_load_kv_fp16_bx256((__global const ushort*)kc, (__global const ushort*)vc, t, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
     int t_ok = 0;
     for (int j = 0; j < cnt; ++j) { if ((t + j) >= t_start_w) t_ok |= (1 << j); }
@@ -2061,16 +2062,10 @@ inline void ze_gqa16_tree_shared_impl(
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (do_tail) {
-    for (int j0 = 0; j0 < tail_len; j0 += 4) {
-      int cnt = min(4, tail_len - j0);
-      if (tid < 128) {
-        for (int j = 0; j < cnt; ++j) {
-          int tp = base_p + j0 + j;
-          int st = (swa_ring_cap > 0) ? (tp % swa_ring_cap) : tp;
-          if (is_tq4) ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
-          else ze_load_kv_fp16_slm((__global const ushort*)kc, (__global const ushort*)vc, st, kvdim, kvh, tid, sK[j], sV[j]);
-        }
-      }
+    for (int j0 = 0; j0 < tail_len; j0 += 16) {
+      int cnt = min(16, tail_len - j0);
+      if (is_tq4) ze_fa2_load_kv_tq4_bx256(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, sK, sV);
+      else ze_fa2_load_kv_fp16_bx256((__global const ushort*)kc, (__global const ushort*)vc, base_p + j0, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV);
       barrier(CLK_LOCAL_MEM_FENCE);
       int t_ok = 0;
       if (valid_row) {
@@ -2135,7 +2130,9 @@ __kernel void k_muse_gqa16_tree_shared(
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int n_splits, int is_bidir) {
-  __local float sK[4][128], sV[4][128], s_rm[16][8], s_rl[16][8];
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  __local float s_rm[16][8], s_rl[16][8];
   ze_gqa16_tree_shared_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
       dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,
@@ -2167,7 +2164,9 @@ __kernel void k_muse_gqa16_tree_shared_tq4(
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir) {
-  __local float sK[4][128], sV[4][128], s_rm[16][8], s_rl[16][8];
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  __local float s_rm[16][8], s_rl[16][8];
   ze_gqa16_tree_shared_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
       dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,
