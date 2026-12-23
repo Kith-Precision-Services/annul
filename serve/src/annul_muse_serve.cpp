@@ -689,22 +689,65 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 std::string json_escape(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 16);
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"':  out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-          out += buf;
-        } else out.push_back(static_cast<char>(c));
+  const auto is_cont = [](unsigned char b) noexcept { return (b & 0xC0u) == 0x80u; };
+  constexpr const char* kReplacementUtf8 = "\xEF\xBF\xBD";  // U+FFFD
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80u) {
+      switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if (c < 0x20u) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+            out += buf;
+          } else {
+            out.push_back(static_cast<char>(c));
+          }
+      }
+      ++i;
+      continue;
     }
+    // Validate UTF-8 multi-byte sequence (RFC 8259 / Unicode 3.9); replace ill-formed bytes with U+FFFD.
+    if (c >= 0xC2u && c <= 0xDFu && i + 1 < s.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if (is_cont(b1)) {
+        out.append(s.data() + i, 2);
+        i += 2;
+        continue;
+      }
+    } else if (c >= 0xE0u && c <= 0xEFu && i + 2 < s.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      const bool valid_b1 = (c == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                          : (c == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu)  // reject UTF-16 surrogates
+                                         : is_cont(b1);
+      if (valid_b1 && is_cont(b2)) {
+        out.append(s.data() + i, 3);
+        i += 3;
+        continue;
+      }
+    } else if (c >= 0xF0u && c <= 0xF4u && i + 3 < s.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+      const bool valid_b1 = (c == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu)
+                          : (c == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu)  // reject > U+10FFFF
+                                         : is_cont(b1);
+      if (valid_b1 && is_cont(b2) && is_cont(b3)) {
+        out.append(s.data() + i, 4);
+        i += 4;
+        continue;
+      }
+    }
+    out += kReplacementUtf8;
+    ++i;
   }
   return out;
 }

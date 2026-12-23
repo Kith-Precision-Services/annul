@@ -373,6 +373,24 @@ void test_a_cut_call_stays_open() {
   std::printf("[PASS] a cut call stays open, and an answer's last words arrive\n");
 }
 
+void test_json_escape_utf8_sanitization() {
+  // Valid ASCII + 2/3/4-byte UTF-8 sequences pass through verbatim.
+  const std::string valid = "caf\xC3\xA9 \xE2\x80\x94 \xE4\xB8\xAD \xF0\x9F\x9A\x80";
+  assert(json_escape(valid) == valid);
+  // Lone continuation byte (e.g. stray 0xaf from a split BPE token) becomes U+FFFD.
+  assert(json_escape(std::string("a\xAF" "b")) == "a\xEF\xBF\xBD" "b");
+  // Truncated 2/3/4-byte lead bytes at end-of-string become U+FFFD per ill-formed byte.
+  assert(json_escape(std::string("x\xC3")) == "x\xEF\xBF\xBD");
+  assert(json_escape(std::string("x\xE2\x80")) == "x\xEF\xBF\xBD\xEF\xBF\xBD");
+  assert(json_escape(std::string("x\xF0\x9F\x9A")) == "x\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
+  // Overlong 2-byte encoding (0xC0 0xAF) and UTF-16 surrogate (U+D800 = ED A0 80) rejected.
+  assert(json_escape(std::string("\xC0\xAF")) == "\xEF\xBF\xBD\xEF\xBF\xBD");
+  assert(json_escape(std::string("\xED\xA0\x80")) == "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
+  // Out-of-range (> U+10FFFF: F4 90 80 80) rejected.
+  assert(json_escape(std::string("\xF4\x90\x80\x80")) == "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
+  std::printf("[PASS] json_escape emits valid UTF-8 for stray/truncated BPE bytes\n");
+}
+
 }  // namespace
 
 int main() {
@@ -382,5 +400,6 @@ int main() {
   test_every_spelling_arrives();
   test_the_calls_we_lost();
   test_a_cut_call_stays_open();
+  test_json_escape_utf8_sanitization();
   return 0;
 }
