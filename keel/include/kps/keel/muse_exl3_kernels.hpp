@@ -1076,12 +1076,19 @@ __device__ __forceinline__ void muse_exl3_icdf_wu4_scaled(
   wu3 = static_cast<uint32_t>(dev_f32_to_f16(g6 * scale)) | (static_cast<uint32_t>(dev_f32_to_f16(g7 * scale)) << 16u);
 }
 
+__device__ __forceinline__ kps::keel::gpu_compat::fp16_vec16_t muse_exl3_u32x8_to_fp16x16(
+    const uint32_t (&u)[8]) noexcept {
+  kps::keel::gpu_compat::fp16_vec16_t out;
+  __builtin_memcpy(&out, u, sizeof(out));
+  return out;
+}
+
 __device__ __forceinline__ kps::keel::gpu_compat::fp16_vec16_t muse_exl3_pack_bvec_w32(
     uint32_t wu0, uint32_t wu1, uint32_t wu2, uint32_t wu3, int32_t lhi) noexcept {
 #if defined(ANNUL_AMD_GFX12) && ANNUL_AMD_GFX12
   (void)lhi;
   const uint32_t bu[8] = {wu0, wu1, wu2, wu3, wu0, wu1, wu2, wu3};
-  return __builtin_bit_cast(kps::keel::gpu_compat::fp16_vec16_t, bu);
+  return muse_exl3_u32x8_to_fp16x16(bu);
 #else
   const uint32_t p0 = muse_exl3_swap_lane16(wu0);
   const uint32_t p1 = muse_exl3_swap_lane16(wu1);
@@ -1091,7 +1098,7 @@ __device__ __forceinline__ kps::keel::gpu_compat::fp16_vec16_t muse_exl3_pack_bv
       lhi ? p0 : wu0, lhi ? p1 : wu1, lhi ? p2 : wu2, lhi ? p3 : wu3,
       lhi ? wu0 : p0, lhi ? wu1 : p1, lhi ? wu2 : p2, lhi ? wu3 : p3,
   };
-  return __builtin_bit_cast(kps::keel::gpu_compat::fp16_vec16_t, bu);
+  return muse_exl3_u32x8_to_fp16x16(bu);
 #endif
 }
 
@@ -1695,7 +1702,7 @@ __device__ __forceinline__ void muse_exl3_wmma16_tile(
   const uint4 u0 = sX[l16][(S * 2) ^ swz];
   const uint4 u1 = sX[l16][(S * 2 + 1) ^ swz];
   const uint32_t au[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
-  acc0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(__builtin_bit_cast(fp16_vec16_t, au), b_vec, acc0);
+  acc0 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(muse_exl3_u32x8_to_fp16x16(au), b_vec, acc0);
 }
 
 template <int B_BITS, int L_BITS>
@@ -1930,7 +1937,7 @@ __device__ __forceinline__ kps::keel::gpu_compat::fp16_vec16_t muse_exl3_pack_u4
     const uint4& u0,
     const uint4& u1) noexcept {
   const uint32_t au[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
-  return __builtin_bit_cast(kps::keel::gpu_compat::fp16_vec16_t, au);
+  return muse_exl3_u32x8_to_fp16x16(au);
 }
 
 template <int B_BITS, int L_BITS, int S>
