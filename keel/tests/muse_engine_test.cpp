@@ -4183,6 +4183,7 @@ void write_synthetic_tail_fusion_gguf(
   g.add_f32_tensor("solospec_tail_fusion.out_norm_w", {static_cast<uint64_t>(D)}, rv_pos(static_cast<size_t>(D), 1.0f, 0.25f));
   g.add_f32_tensor("solospec_tail_fusion.pos_emb", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv(static_cast<size_t>(B) * D, 0.15f));
   g.add_f32_tensor("solospec_tail_fusion.slot_gate", {static_cast<uint64_t>(D), static_cast<uint64_t>(B)}, rv_pos(static_cast<size_t>(B) * D, 1.0f, 0.3f));
+  g.add_f32_tensor("solospec_tail_fusion.slot_conv_w", {static_cast<uint64_t>(D), 3u}, rv(3u * D, 0.25f));
   write_bytes_file(gguf_path, g.build());
 }
 
@@ -4378,6 +4379,29 @@ void run_tail_fusion_solospec_test(
   assert(m_fresh < 1e-2f);
   assert(m_b2 < 1e-2f);
   assert(m_lv < 1e-2f);
+
+  // In-block soft-embedding refine (solospec_refine_passes=1) graph vs ungraphed + non-triviality check.
+  std::vector<float> ref1_off, ref1_on;
+  auto run_ref1 = [&](bool use_graphs, std::vector<float>& out_r1) {
+    MuseGlimmerEngine eng;
+    std::string lerr;
+    auto opts = make_opts(MuseWeightMode::Bf16, use_graphs);
+    opts.solospec_refine_passes = 1;
+    opts.solospec_refine_carry_k = 16;
+    assert(init_engine_with_retry(eng, opts, lerr));
+    assert(eng.load_from_memory(blob, arch, lerr));
+    assert(eng.load_solospec_adapter(gguf_path, lerr));
+    int32_t dummy = -1;
+    assert(eng.prefill_slot(0, prompt, dummy, nullptr, lerr));
+    assert(eng.forward_solospec_draft(0, pending0, 0, nullptr, out_r1, nullptr, lerr));
+  };
+  run_isolated([&]() { run_ref1(false, ref1_off); });
+  run_isolated([&]() { run_ref1(true, ref1_on); });
+  const float ref1_graph = max_abs_diff(ref1_on, ref1_off);
+  const float ref1_vs_0 = max_abs_diff(ref1_on, on_d0);
+  std::printf("[tail-fusion-refine1] graph=%.2e diff_vs_refine0=%.2e\n", ref1_graph, ref1_vs_0);
+  assert(ref1_graph <= 1e-5f);
+  assert(ref1_vs_0 > 1e-3f);
 }
 
 void run_batched_solospec_tail_fusion_test(

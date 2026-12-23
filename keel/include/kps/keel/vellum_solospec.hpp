@@ -1481,6 +1481,7 @@ struct TailFusionWeights {
   std::vector<float> out_norm_w;  // [hidden_size]
   std::vector<float> pos_emb;     // [block_size, hidden_size]
   std::vector<float> slot_gate;   // [block_size, hidden_size]
+  std::vector<float> slot_conv_w; // [3, hidden_size] optional depthwise bidirectional slot mixer (0 = identity)
 
   [[nodiscard]] int32_t in_dim() const noexcept { return num_taps * hidden_size; }
 
@@ -1498,7 +1499,8 @@ struct TailFusionWeights {
            fc_up.size() == d * r &&
            out_norm_w.size() == d &&
            pos_emb.size() == b * d &&
-           slot_gate.size() == b * d;
+           slot_gate.size() == b * d &&
+           (slot_conv_w.empty() || slot_conv_w.size() == 3u * d);
   }
 
   // Exact host forward matching tail_fusion.rs (f64 accumulation, non-centered RMSNorm).
@@ -1549,14 +1551,30 @@ struct TailFusionWeights {
     std::vector<double> fused_ctx(static_cast<size_t>(d));
     rms_norm_w(ctx_raw.data(), out_norm_w.data(), d, fused_ctx.data());
 
+    std::vector<double> pre_conv(static_cast<size_t>(block_len) * static_cast<size_t>(d));
     for (int32_t j = 0; j < block_len; ++j) {
       const size_t base = static_cast<size_t>(j) * static_cast<size_t>(d);
       for (int32_t di = 0; di < d; ++di) {
-        const double v = static_cast<double>(embeds[base + di]) +
-                         static_cast<double>(pos_emb[base + di]) +
-                         static_cast<double>(slot_gate[base + di]) * fused_ctx[static_cast<size_t>(di)];
-        embeds[base + di] = static_cast<float>(v);
+        pre_conv[base + di] = static_cast<double>(embeds[base + di]) +
+                              static_cast<double>(pos_emb[base + di]) +
+                              static_cast<double>(slot_gate[base + di]) * fused_ctx[static_cast<size_t>(di)];
       }
+    }
+    if (slot_conv_w.size() == 3u * static_cast<size_t>(d)) {
+      const float* cw0 = slot_conv_w.data();
+      const float* cw1 = slot_conv_w.data() + static_cast<size_t>(d);
+      const float* cw2 = slot_conv_w.data() + 2u * static_cast<size_t>(d);
+      for (int32_t j = 0; j < block_len; ++j) {
+        const size_t base = static_cast<size_t>(j) * static_cast<size_t>(d);
+        for (int32_t di = 0; di < d; ++di) {
+          double v = pre_conv[base + di] + static_cast<double>(cw1[di]) * pre_conv[base + di];
+          if (j > 0) v += static_cast<double>(cw0[di]) * pre_conv[static_cast<size_t>(j - 1) * d + di];
+          if (j + 1 < block_len) v += static_cast<double>(cw2[di]) * pre_conv[static_cast<size_t>(j + 1) * d + di];
+          embeds[base + di] = static_cast<float>(v);
+        }
+      }
+    } else {
+      for (size_t i = 0; i < pre_conv.size(); ++i) embeds[i] = static_cast<float>(pre_conv[i]);
     }
     return true;
   }
@@ -2034,6 +2052,12 @@ struct SoloSpecAdapter {
     tf.fusion_dim = static_cast<int32_t>(fd_r);
     tf.block_size = static_cast<int32_t>(pe_b);
     tf.eps = config.fusion_eps;
+    if (tf.slot_conv_w.empty()) {
+      tf.slot_conv_w.assign(3u * static_cast<size_t>(on_d), 0.0f);
+    } else if (tf.slot_conv_w.size() != 3u * static_cast<size_t>(on_d)) {
+      err = "tail_fusion slot_conv_w shape mismatch (expected [3, hidden_size])";
+      return false;
+    }
     config.tail_fusion = true;
     config.fusion_dim = tf.fusion_dim;
     return tf.valid();
@@ -2083,6 +2107,14 @@ struct SoloSpecAdapter {
         !load_f32("solospec_tail_fusion.pos_emb", 2, pe_b, pe_d, tf.pos_emb) ||
         !load_f32("solospec_tail_fusion.slot_gate", 2, sg_b, sg_d, tf.slot_gate)) {
       return false;
+    }
+    if (doc.find_tensor("solospec_tail_fusion.slot_conv_w") != nullptr) {
+      int64_t sc_k = 0, sc_d = 0;
+      if (!load_f32("solospec_tail_fusion.slot_conv_w", 2, sc_k, sc_d, tf.slot_conv_w)) return false;
+      if (sc_k != 3 || sc_d != on_d) {
+        err = "GGUF tail_fusion slot_conv_w shape mismatch (expected [3, hidden_size])";
+        return false;
+      }
     }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;
@@ -2135,6 +2167,14 @@ struct SoloSpecAdapter {
         !load_f32("solospec_tail_fusion.pos_emb", 2, pe_b, pe_d, tf.pos_emb) ||
         !load_f32("solospec_tail_fusion.slot_gate", 2, sg_b, sg_d, tf.slot_gate)) {
       return false;
+    }
+    if (find_tv("solospec_tail_fusion.slot_conv_w") != nullptr) {
+      int64_t sc_k = 0, sc_d = 0;
+      if (!load_f32("solospec_tail_fusion.slot_conv_w", 2, sc_k, sc_d, tf.slot_conv_w)) return false;
+      if (sc_k != 3 || sc_d != on_d) {
+        err = "tail_fusion.safetensors slot_conv_w shape mismatch (expected [3, hidden_size])";
+        return false;
+      }
     }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;

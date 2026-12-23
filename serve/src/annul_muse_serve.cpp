@@ -110,6 +110,8 @@ struct CliOptions {
   double lm_head_shortlist_margin{0.0};
   double mlp_sparse_keep{1.0};
   double solospec_sparse_draft{1.0};
+  int32_t solospec_refine_passes{0};
+  int32_t solospec_refine_carry_k{16};
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
@@ -156,6 +158,8 @@ void print_usage(const char* argv0) {
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
+      << "  --solospec-refine-passes <N> In-block soft-embedding refine passes 0..4 (default: 0)\n"
+      << "  --solospec-refine-carry-k <K> Top-K soft-carry tokens per refine pass 1..32 (default: 16)\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
       << "  --no-mixed-tree        Retain whole-wave fallback for mixed GPU tree batches\n"
@@ -335,6 +339,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
       opts.solospec_tree_nodes = static_cast<int32_t>(n);
+    }
+    else if (arg == "--solospec-refine-passes") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 4) { err = "invalid --solospec-refine-passes (0..4)"; return false; }
+      opts.solospec_refine_passes = static_cast<int32_t>(n);
+    }
+    else if (arg == "--solospec-refine-carry-k") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > kps::keel::solospec::kMaxCarryTopK) { err = "invalid --solospec-refine-carry-k (1..32)"; return false; }
+      opts.solospec_refine_carry_k = static_cast<int32_t>(n);
     }
     else if (arg == "--coupled-gumbel") opts.coupled_gumbel = true;
     else if (arg == "--no-coupled-gumbel") opts.coupled_gumbel = false;
@@ -3531,6 +3543,8 @@ class MuseScheduler {
          << ",\"carry_hits\":" << carry_hits
          << ",\"sparse_draft\":" << engine_.solospec_sparse_draft()
          << ",\"sparse_draft_active\":" << (engine_.has_solospec_sparse_draft() ? "true" : "false")
+         << ",\"refine_passes\":" << engine_.solospec_refine_passes()
+         << ",\"refine_carry_k\":" << engine_.solospec_refine_carry_k()
          << ",\"graphs_enabled\":" << (opts_.use_graphs ? "true" : "false") << "}";
     return soss.str();
   }
@@ -5347,6 +5361,8 @@ int run_benchmark(
                                                  ? ("on(keep=" + std::to_string(engine.solospec_sparse_draft()) +
                                                     ",K=" + std::to_string(engine.solospec_sparse_draft_k()) + ")")
                                                  : "off")
+            << " solospec_refine=" << engine.solospec_refine_passes()
+            << "(K=" << engine.solospec_refine_carry_k() << ")"
             << "\n\n";
 
   // 1. Prefill benchmarks: pp128, pp512, pp2048, pp32k
@@ -7371,6 +7387,8 @@ int main(int argc, char** argv) {
   init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
   init_opts.mlp_sparse_keep = static_cast<float>(opts.mlp_sparse_keep);
   init_opts.solospec_sparse_draft = static_cast<float>(opts.solospec_sparse_draft);
+  init_opts.solospec_refine_passes = opts.solospec_refine_passes;
+  init_opts.solospec_refine_carry_k = opts.solospec_refine_carry_k;
   init_opts.prefill_mode = opts.prefill_mode;
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);

@@ -196,6 +196,8 @@ struct MuseInitOptions {
   std::string keep_bf16_o_proj;    // Optional layer spec (e.g. "48-51") whose o_proj stays BF16 under Mxfp4
   float mlp_sparse_keep = 1.0f;    // Opt-in B=1 exact-gate sparse MLP fraction (0, 1]; 1.0 = off
   float solospec_sparse_draft = 1.0f;  // Opt-in block-shared sparse MLP for SoloSpecDraft only (0, 1]; 1.0 = off
+  int32_t solospec_refine_passes = 0;  // In-block soft-embedding refine passes (0 = 1-pass, 1 = 2-pass)
+  int32_t solospec_refine_carry_k = 16; // Top-K tokens carried into soft embeddings per refine pass (1..32)
   std::vector<MuseRuntimeLoraSpec> runtime_loras;  // Optional zero-repack FP32 runtime LoRA overlays
   MuseWeightMode weight_mode = MuseWeightMode::Mxfp4;
   tq_kv::VellumKvQuantMode kv_quant = tq_kv::VellumKvQuantMode::FP16;
@@ -614,6 +616,14 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: solospec_sparse_draft must be finite and in (0, 1]";
       return false;
     }
+    if (opts_.solospec_refine_passes < 0 || opts_.solospec_refine_passes > 4) {
+      err = "MuseGlimmerEngine: solospec_refine_passes must be in [0, 4]";
+      return false;
+    }
+    if (opts_.solospec_refine_carry_k < 1 || opts_.solospec_refine_carry_k > solospec::kMaxCarryTopK) {
+      err = "MuseGlimmerEngine: solospec_refine_carry_k must be in [1, 32]";
+      return false;
+    }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     catalyst::KfdRuntimeConfig rcfg{};
     rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
@@ -794,6 +804,8 @@ class MuseGlimmerEngine {
 #endif
   }
   [[nodiscard]] float solospec_sparse_draft() const noexcept { return opts_.solospec_sparse_draft; }
+  [[nodiscard]] int32_t solospec_refine_passes() const noexcept { return opts_.solospec_refine_passes; }
+  [[nodiscard]] int32_t solospec_refine_carry_k() const noexcept { return opts_.solospec_refine_carry_k; }
   [[nodiscard]] size_t mlp_sparse_shadow_bytes() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
     return mlp_sparse_bytes_;
@@ -1453,7 +1465,7 @@ class MuseGlimmerEngine {
                           static_cast<size_t>(D) * sizeof(float);
       if (tc_tap_buf_.size < need) {
         gpu_free(tc_tap_buf_);
-        if (!gpu_alloc(align_up(need, 4096u), 2ull << 20, tc_tap_buf_, err)) return false;
+        if (!gpu_alloc_readback(align_up(need, 4096u), 2ull << 20, tc_tap_buf_, err)) return false;
       }
     }
 
@@ -3333,6 +3345,56 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  static void build_dense_refine_carry(
+      const float* logits,
+      int32_t B,
+      int32_t V,
+      int32_t Kref,
+      solospec::SoloSpecCarryState& out_carry) {
+    out_carry.clear();
+    out_carry.valid_len = std::min(B, solospec::kMaxBlockSize);
+    const int32_t K = std::clamp<int32_t>(Kref, 1, solospec::kMaxCarryTopK);
+    std::vector<std::pair<float, int32_t>> top(static_cast<size_t>(K));
+    for (int32_t j = 1; j < out_carry.valid_len; ++j) {
+      const float* row = logits + static_cast<size_t>(j - 1) * static_cast<size_t>(V);
+      int32_t n_top = 0;
+      for (int32_t v = 0; v < V; ++v) {
+        const float val = row[v];
+        if (n_top < K) {
+          top[static_cast<size_t>(n_top++)] = {val, v};
+          if (n_top == K) {
+            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+          }
+        } else if (val > top.back().first) {
+          int32_t p = K - 1;
+          while (p > 0 && val > top[static_cast<size_t>(p - 1)].first) {
+            top[static_cast<size_t>(p)] = top[static_cast<size_t>(p - 1)];
+            --p;
+          }
+          top[static_cast<size_t>(p)] = {val, v};
+        }
+      }
+      if (n_top < K) {
+        std::sort(top.begin(), top.begin() + n_top,
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+      }
+      const float mx = (n_top > 0) ? top[0].first : 0.0f;
+      double sm = 0.0;
+      for (int32_t k = 0; k < n_top; ++k) {
+        sm += std::exp(static_cast<double>(top[static_cast<size_t>(k)].first - mx));
+      }
+      if (sm > 0.0) {
+        auto& sl = out_carry.slots[static_cast<size_t>(j)];
+        sl.count = n_top;
+        for (int32_t k = 0; k < n_top; ++k) {
+          sl.entries[static_cast<size_t>(k)].token_id = top[static_cast<size_t>(k)].second;
+          sl.entries[static_cast<size_t>(k)].prob =
+              static_cast<float>(std::exp(static_cast<double>(top[static_cast<size_t>(k)].first - mx)) / sm);
+        }
+      }
+    }
+  }
+
   static void fill_soft_draft_rows(
       int32_t row_off,
       int32_t width,
@@ -3679,6 +3741,14 @@ class MuseGlimmerEngine {
     return cuda_ != nullptr;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return metal_ != nullptr;
+#endif
+  }
+
+  bool gpu_alloc_readback(size_t bytes, size_t align, GpuBuf& out, std::string& err) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return kfd_->alloc_coherent_gtt(bytes, align, out, err);
+#else
+    return gpu_alloc(bytes, align, out, err);
 #endif
   }
 
@@ -4120,6 +4190,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* tf_gemv = nullptr;
     const GpuKernelInfo* tf_norm_inject = nullptr;
     const GpuKernelInfo* tf_copy = nullptr;
+    const GpuKernelInfo* solospec_refine_soft_carry = nullptr;
   };
 
   bool resolve_kernels(std::string& err) {
@@ -4227,6 +4298,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_tail_fusion_gemv", k_.tf_gemv);
     (void)try_find_sub("k_muse_tail_fusion_norm_inject", k_.tf_norm_inject);
     (void)try_find_sub("k_muse_tail_fusion_copy", k_.tf_copy);
+    (void)try_find_sub("k_muse_solospec_refine_soft_carry", k_.solospec_refine_soft_carry);
     if (!common_ok) return false;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     (void)try_find_sub("k_muse_mxfp4_gemv_m2", k_.mxfp4_gemv_m2);
@@ -4397,6 +4469,7 @@ class MuseGlimmerEngine {
     uint64_t out_norm_w = 0;
     uint64_t pos_emb = 0;
     uint64_t slot_gate = 0;
+    uint64_t slot_conv_w = 0;
     int32_t num_taps = 0;
     int32_t hidden_size = 0;
     int32_t fusion_dim = 0;
@@ -5146,18 +5219,42 @@ class MuseGlimmerEngine {
         }
       }
 #else
-      ifs.read(reinterpret_cast<char*>(slab.cpu_bytes()), static_cast<std::streamsize>(alloc_sz));
-      if (!ifs) { gpu_free(slab); err = "amuse: truncated slab data"; return false; }
-      std::atomic_thread_fence(std::memory_order_release);
-      if (lm_head_meta != nullptr &&
-          lm_head_meta->kind == static_cast<uint32_t>(PackKind::MatrixQ8) &&
-          lm_head_meta->slab_idx == static_cast<uint32_t>(sidx)) {
+      const bool need_lm_shortlist =
+          (lm_head_meta != nullptr &&
+           lm_head_meta->kind == static_cast<uint32_t>(PackKind::MatrixQ8) &&
+           lm_head_meta->slab_idx == static_cast<uint32_t>(sidx));
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      const bool discrete_vram = (kfd_ != nullptr && kfd_->node().local_mem_size >= (8ull << 30));
+#else
+      const bool discrete_vram = false;
+#endif
+      if (need_lm_shortlist && discrete_vram) {
+        // Stage in host RAM so 2-bit shortlist packing reads host RAM (~40 GB/s) instead of
+        // uncached discrete PCIe BAR (~16 MB/s), then bulk-write to ReBAR VRAM.
+        std::vector<uint8_t> host_slab(static_cast<size_t>(alloc_sz));
+        ifs.read(reinterpret_cast<char*>(host_slab.data()), static_cast<std::streamsize>(alloc_sz));
+        if (!ifs) { gpu_free(slab); err = "amuse: truncated slab data"; return false; }
+        std::memcpy(slab.cpu_bytes(), host_slab.data(), static_cast<size_t>(alloc_sz));
+        std::atomic_thread_fence(std::memory_order_release);
         if (!init_lm_head_shortlist_from_q8_host(
-                slab.cpu_bytes() + lm_head_meta->slab_off,
+                host_slab.data() + lm_head_meta->slab_off,
                 static_cast<size_t>(lm_head_meta->sc_off),
                 lm_head_meta->rows, lm_head_meta->cols, lm_head_meta->sc_stride, err)) {
           gpu_free(slab);
           return false;
+        }
+      } else {
+        ifs.read(reinterpret_cast<char*>(slab.cpu_bytes()), static_cast<std::streamsize>(alloc_sz));
+        if (!ifs) { gpu_free(slab); err = "amuse: truncated slab data"; return false; }
+        std::atomic_thread_fence(std::memory_order_release);
+        if (need_lm_shortlist) {
+          if (!init_lm_head_shortlist_from_q8_host(
+                  slab.cpu_bytes() + lm_head_meta->slab_off,
+                  static_cast<size_t>(lm_head_meta->sc_off),
+                  lm_head_meta->rows, lm_head_meta->cols, lm_head_meta->sc_stride, err)) {
+            gpu_free(slab);
+            return false;
+          }
         }
       }
 #endif
@@ -6611,9 +6708,9 @@ class MuseGlimmerEngine {
     carve(M * H * sizeof(int8_t), sc_.mlp_q8_qs_off);
     carve(M * (H / 32u) * sizeof(float), sc_.mlp_q8_d_off);
     carve(M * 256u * sizeof(float), sc_.lora_z_off);
-    carve(32u * 32u * sizeof(int32_t), sc_.soft_tok_off);
-    carve(32u * 32u * sizeof(float), sc_.soft_prob_off);
-    carve(32u * sizeof(int32_t), sc_.soft_cnt_off);
+    carve(128u * 32u * sizeof(int32_t), sc_.soft_tok_off);
+    carve(128u * 32u * sizeof(float), sc_.soft_prob_off);
+    carve(128u * sizeof(int32_t), sc_.soft_cnt_off);
     carve(M * sizeof(int32_t), sc_.argmax_off);
     // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashSplitSlots (128) -> ~2.03 MiB total!
     const size_t flash_heads = static_cast<size_t>(kFlashSplitSlots) * static_cast<size_t>(arch_.n_heads);
@@ -6623,8 +6720,8 @@ class MuseGlimmerEngine {
 
     if (!gpu_alloc(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
     logit_cap_ = compute_logit_cap();
-    if (!gpu_alloc(logit_cap_ * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
-                   2ull << 20, logits_buf_, err)) {
+    if (!gpu_alloc_readback(logit_cap_ * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
+                            2ull << 20, logits_buf_, err)) {
       return false;
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -7547,6 +7644,10 @@ class MuseGlimmerEngine {
         {&tf.pos_emb, &dev_tf_.pos_emb},
         {&tf.slot_gate, &dev_tf_.slot_gate},
     };
+    dev_tf_.slot_conv_w = 0ull;
+    if (!tf.slot_conv_w.empty()) {
+      items.push_back({&tf.slot_conv_w, &dev_tf_.slot_conv_w});
+    }
     for (const auto& it : items) {
       total_bytes = align_up(total_bytes, 256u) + it.src->size() * sizeof(float);
     }
@@ -8693,6 +8794,7 @@ class MuseGlimmerEngine {
                                kp.push_ptr(dev_tf_.out_norm_w, err) &&
                                kp.push_ptr(dev_tf_.pos_emb, err) &&
                                kp.push_ptr(dev_tf_.slot_gate, err) &&
+                               kp.push_ptr(dev_tf_.slot_conv_w, err) &&
                                kp.push_ptr(h_seg_va, err) &&
                                kp.push<int32_t>(width, err) &&
                                kp.push<int32_t>(D, err) &&
@@ -11044,6 +11146,47 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  bool emit_solospec_refine_step_gpu(
+      int32_t C,
+      int32_t B_blk,
+      int32_t Kcarry,
+      std::string& err) {
+    if (!k_.topk_sparse_f32 || !k_.solospec_refine_soft_carry) {
+      err = "MuseGlimmerEngine: GPU module missing k_muse_solospec_refine_soft_carry (rebuild module)";
+      return false;
+    }
+    if (C <= 0 || B_blk <= 1) return true;
+    const int32_t M_ss = C * B_blk;
+    const int32_t Kref = std::clamp<int32_t>(Kcarry, 1, muse_tree::kMuseMaxSelectorTopK);
+    const uint64_t topk_vals_va = sl_scratch_buf_.va + sl_ss_topk_vals_off_;
+    const uint64_t topk_ids_va = sl_scratch_buf_.va + sl_ss_topk_ids_off_;
+    GpuBurst burst(this, 4u);
+    return burst.emit(k_.topk_sparse_f32, static_cast<uint32_t>(M_ss), 1, 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(sl_scratch_buf_.va + sl_out_ids_off_, err) &&
+                               kp.push_ptr(sl_scratch_buf_.va + sl_out_logits_off_, err) &&
+                               kp.push_ptr(sl_scratch_buf_.va + sl_out_cnt_off_, err) &&
+                               kp.push<int32_t>(sl_id_stride_, err) &&
+                               kp.push_ptr(topk_vals_va, err) &&
+                               kp.push_ptr(topk_ids_va, err) &&
+                               kp.push<int32_t>(M_ss, err) && kp.push<int32_t>(0, err) &&
+                               kp.push<int32_t>(Kref, err);
+                      }, err) &&
+           burst.emit(k_.solospec_refine_soft_carry, static_cast<uint32_t>(C * (B_blk - 1)), 1, 1, 32, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(topk_vals_va, err) &&
+                               kp.push_ptr(topk_ids_va, err) &&
+                               kp.push_ptr(scratch_buf_.va + sc_.soft_tok_off, err) &&
+                               kp.push_ptr(scratch_buf_.va + sc_.soft_prob_off, err) &&
+                               kp.push_ptr(scratch_buf_.va + sc_.soft_cnt_off, err) &&
+                               kp.push<int32_t>(B_blk, err) &&
+                               kp.push<int32_t>(Kref, err) &&
+                               kp.push<int32_t>(Kref, err) &&
+                               kp.push<int32_t>(solospec::kMaxCarryTopK, err);
+                      }, err) &&
+           burst.flush(err, /*wait_completion=*/false);
+  }
+
   bool forward_solospec_draft_impl(
       int32_t slot_id,
       int32_t pending_tok,
@@ -11068,8 +11211,46 @@ class MuseGlimmerEngine {
     }
 
     std::vector<int32_t> argmax_dummy;
-    return run_forward_aql({}, slot_id, {}, B, argmax_dummy, out_logits, err,
-                           ForwardMode::SoloSpecDraft, nullptr, out_hidden, nullptr, false, out_sparse);
+    const int32_t n_refine = opts_.solospec_refine_passes;
+    if (n_refine <= 0) {
+      return run_forward_aql({}, slot_id, {}, B, argmax_dummy, out_logits, err,
+                             ForwardMode::SoloSpecDraft, nullptr, out_hidden, nullptr, false, out_sparse);
+    }
+    const int32_t Kref = std::clamp<int32_t>(opts_.solospec_refine_carry_k, 1, Kmax);
+    for (int32_t rp = 0; rp <= n_refine; ++rp) {
+      const bool is_last = (rp == n_refine);
+      const bool gpu_sparse_mid = (!is_last && out_sparse != nullptr && sl_ready_ &&
+                                   k_.topk_sparse_f32 != nullptr && k_.solospec_refine_soft_carry != nullptr);
+      std::vector<float> tmp_logits;
+      std::vector<float>* pass_logits = is_last ? out_logits : (gpu_sparse_mid ? nullptr : &tmp_logits);
+      SparseLogitsBatch sp_mid;
+      SparseLogitsBatch* pass_sparse = is_last ? out_sparse : (gpu_sparse_mid ? &sp_mid : nullptr);
+      if (!run_forward_aql({}, slot_id, {}, B, argmax_dummy, pass_logits, err,
+                           ForwardMode::SoloSpecDraft, nullptr, is_last ? out_hidden : nullptr,
+                           nullptr, false, pass_sparse, nullptr, {}, {}, nullptr, false, 0, 0,
+                           /*skip_sparse_d2h=*/gpu_sparse_mid)) {
+        return false;
+      }
+      if (is_last) break;
+      if (gpu_sparse_mid && !last_lm_head_fell_back_) {
+        if (!emit_solospec_refine_step_gpu(1, B, Kref, err)) return false;
+      } else {
+        const int32_t V = arch_.vocab_size;
+        if (static_cast<int32_t>(tmp_logits.size()) < B * V) {
+          err = "MuseGlimmerEngine: dense refine pass missing logits";
+          return false;
+        }
+        solospec::SoloSpecCarryState ref_carry{};
+        build_dense_refine_carry(tmp_logits.data(), B, V, Kref, ref_carry);
+        fill_soft_draft_rows(0, B, pending_tok, 0, mask_id, &ref_carry, soft_toks, soft_probs, soft_cnts);
+        if (!gpu_h2d(scratch_buf_, sc_.soft_tok_off, soft_toks.data(), soft_toks.size() * sizeof(int32_t), err) ||
+            !gpu_h2d(scratch_buf_, sc_.soft_prob_off, soft_probs.data(), soft_probs.size() * sizeof(float), err) ||
+            !gpu_h2d(scratch_buf_, sc_.soft_cnt_off, soft_cnts.data(), soft_cnts.size() * sizeof(int32_t), err)) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   bool forward_solospec_draft_batch_impl(
@@ -12579,17 +12760,24 @@ class MuseGlimmerEngine {
 
     SparseLogitsBatch sp_dummy;
     std::vector<int32_t> argmax_dummy;
-    if (!run_forward_aql({}, (C == 1) ? reqs[0].slot_id : -1,
+    for (int32_t rp = 0; rp <= opts_.solospec_refine_passes; ++rp) {
+      if (!run_forward_aql({}, (C == 1) ? reqs[0].slot_id : -1,
                            (C == 1) ? std::span<const int32_t>{} : std::span<const int32_t>(draft_slots),
                            M_ss, argmax_dummy, nullptr, err,
                            ForwardMode::SoloSpecDraft, nullptr, nullptr, nullptr, false,
                            &sp_dummy, nullptr, draft_row_pos, draft_bidir_end, nullptr,
                            false, 0, 0, /*skip_sparse_d2h=*/true)) {
-      return false;
-    }
-    if (last_lm_head_fell_back_) {
-      err = "MuseGlimmerEngine: SoloSpec GPU tree requires sparse shortlist draft logits";
-      return false;
+        return false;
+      }
+      if (last_lm_head_fell_back_) {
+        err = "MuseGlimmerEngine: SoloSpec GPU tree requires sparse shortlist draft logits";
+        return false;
+      }
+      if (rp < opts_.solospec_refine_passes) {
+        if (!emit_solospec_refine_step_gpu(C, B_blk, opts_.solospec_refine_carry_k, err)) {
+          return false;
+        }
+      }
     }
 
     // Stage 1b: Build 63/64-node Coupled Gumbel-Max tree directly on GPU from SoloSpec top-K.
@@ -13697,52 +13885,73 @@ class MuseGlimmerEngine {
     const int32_t D = arch_.dim;
     const int32_t base_pos = s.pos;
 
-    std::vector<float> init_h(static_cast<size_t>(B) * D, 0.0f);
-    std::vector<float> tmp_row(static_cast<size_t>(D), 0.0f);
-    read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(pending_tok), init_h.data(), static_cast<size_t>(D));
-    host_rmsnorm(init_h.data(), nullptr, false, init_h.data(), D, arch_.rms_norm_eps);
-
-    const int32_t carry_limit = std::max(1, B - std::max(0, committed_count));
-    for (int32_t j = 1; j < B; ++j) {
-      float* dst = init_h.data() + static_cast<size_t>(j) * D;
-      const int32_t src_idx = committed_count + j;
-      const bool use_carry = (carry != nullptr) && (j < carry_limit) &&
-                             (src_idx >= 0) && (src_idx < carry->valid_len) &&
-                             (src_idx < solospec::kMaxBlockSize) &&
-                             (carry->slots[static_cast<size_t>(src_idx)].count > 0);
-      if (use_carry) {
-        const auto& sl = carry->slots[static_cast<size_t>(src_idx)];
-        const int32_t cnt = std::min(sl.count, solospec::kMaxCarryTopK);
-        std::fill_n(dst, D, 0.0f);
-        for (int32_t k = 0; k < cnt; ++k) {
-          const int32_t tid = sl.entries[static_cast<size_t>(k)].token_id;
-          const float prob = sl.entries[static_cast<size_t>(k)].prob;
-          if (prob == 0.0f || tid < 0 || tid >= arch_.vocab_size) continue;
-          read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(tid), tmp_row.data(), static_cast<size_t>(D));
-          for (int32_t c = 0; c < D; ++c) dst[c] += prob * tmp_row[static_cast<size_t>(c)];
-        }
-      } else {
-        read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(mask_id), dst, static_cast<size_t>(D));
-      }
-      host_rmsnorm(dst, nullptr, false, dst, D, arch_.rms_norm_eps);
-    }
-
-    if (solospec_tail_fusion_loaded_) {
-      if (!solospec_adapter_.tail_fusion.apply_host(s.host_ss_last_tap.data(), init_h.data(), B)) {
-        err = "Host SoloSpec tail_fusion apply_host failed";
-        return false;
-      }
-    }
-
     std::vector<int32_t> rpos(static_cast<size_t>(B));
     std::vector<int32_t> wpos(static_cast<size_t>(B));
     for (int32_t j = 0; j < B; ++j) {
       rpos[static_cast<size_t>(j)] = base_pos + j;
       wpos[static_cast<size_t>(j)] = base_pos + j;
     }
-    return forward_host_unified(
-        slot_id, base_pos, B, init_h, rpos, wpos, nullptr, true,
-        solospec_active_layers_, true, *out_logits, out_hidden, err, 0, false);
+
+    auto run_one_host_draft = [&](const solospec::SoloSpecCarryState* cur_carry,
+                                  int32_t cur_committed,
+                                  std::vector<float>* cur_hidden) -> bool {
+      std::vector<float> init_h(static_cast<size_t>(B) * D, 0.0f);
+      std::vector<float> tmp_row(static_cast<size_t>(D), 0.0f);
+      read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(pending_tok), init_h.data(), static_cast<size_t>(D));
+      host_rmsnorm(init_h.data(), nullptr, false, init_h.data(), D, arch_.rms_norm_eps);
+
+      const int32_t carry_limit = std::max(1, B - std::max(0, cur_committed));
+      for (int32_t j = 1; j < B; ++j) {
+        float* dst = init_h.data() + static_cast<size_t>(j) * D;
+        const int32_t src_idx = cur_committed + j;
+        const bool use_carry = (cur_carry != nullptr) && (j < carry_limit) &&
+                               (src_idx >= 0) && (src_idx < cur_carry->valid_len) &&
+                               (src_idx < solospec::kMaxBlockSize) &&
+                               (cur_carry->slots[static_cast<size_t>(src_idx)].count > 0);
+        if (use_carry) {
+          const auto& sl = cur_carry->slots[static_cast<size_t>(src_idx)];
+          const int32_t cnt = std::min(sl.count, solospec::kMaxCarryTopK);
+          std::fill_n(dst, D, 0.0f);
+          for (int32_t k = 0; k < cnt; ++k) {
+            const int32_t tid = sl.entries[static_cast<size_t>(k)].token_id;
+            const float prob = sl.entries[static_cast<size_t>(k)].prob;
+            if (prob == 0.0f || tid < 0 || tid >= arch_.vocab_size) continue;
+            read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(tid), tmp_row.data(), static_cast<size_t>(D));
+            for (int32_t c = 0; c < D; ++c) dst[c] += prob * tmp_row[static_cast<size_t>(c)];
+          }
+        } else {
+          read_tensor_row_f32(host_weights_.embed_tokens, static_cast<size_t>(mask_id), dst, static_cast<size_t>(D));
+        }
+        host_rmsnorm(dst, nullptr, false, dst, D, arch_.rms_norm_eps);
+      }
+
+      if (solospec_tail_fusion_loaded_) {
+        if (!solospec_adapter_.tail_fusion.apply_host(s.host_ss_last_tap.data(), init_h.data(), B)) {
+          err = "Host SoloSpec tail_fusion apply_host failed";
+          return false;
+        }
+      }
+      return forward_host_unified(
+          slot_id, base_pos, B, init_h, rpos, wpos, nullptr, true,
+          solospec_active_layers_, true, *out_logits, cur_hidden, err, 0, false);
+    };
+
+    const solospec::SoloSpecCarryState* cur_carry = carry;
+    int32_t cur_committed = committed_count;
+    solospec::SoloSpecCarryState ref_carry{};
+    const int32_t n_refine = opts_.solospec_refine_passes;
+    for (int32_t rp = 0; rp <= n_refine; ++rp) {
+      const bool is_last = (rp == n_refine);
+      if (!run_one_host_draft(cur_carry, cur_committed, is_last ? out_hidden : nullptr)) {
+        return false;
+      }
+      if (!is_last) {
+        build_dense_refine_carry(out_logits->data(), B, arch_.vocab_size, opts_.solospec_refine_carry_k, ref_carry);
+        cur_carry = &ref_carry;
+        cur_committed = 0;
+      }
+    }
+    return true;
   }
 
   bool forward_solospec_draft_batch_impl(

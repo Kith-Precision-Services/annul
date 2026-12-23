@@ -7615,14 +7615,16 @@ struct MuseTailFusionNormInjectArgs {
   device const float* out_norm_w;
   device const float* pos_emb;
   device const float* slot_gate;
+  device const float* slot_conv_w;
   device float*       h_inout;
   int                 B;
   int                 D;
   float               eps;
 };
 
-// Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject:
-//   h[j, c] += pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
+// Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject + optional depthwise slot_conv_w [3, D]:
+//   pre[j, c] = h[j, c] + pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
+//   out[j, c] = pre[j, c] + w0[c]*pre[j-1, c] + w1[c]*pre[j, c] + w2[c]*pre[j+1, c]
 // Grid: (1, 1, 1), Block: 256.
 kernel void k_muse_tail_fusion_norm_inject(
     constant MuseTailFusionNormInjectArgs& a [[buffer(0)]],
@@ -7640,9 +7642,29 @@ kernel void k_muse_tail_fusion_norm_inject(
   const float inv = rsqrt(tot / float(a.D) + a.eps);
   for (int c = int(tid); c < a.D; c += 256) {
     const float fc = a.ctx_raw[c] * inv * a.out_norm_w[c];
-    for (int j = 0; j < a.B; ++j) {
-      const ulong idx = ulong(j) * ulong(a.D) + ulong(c);
-      a.h_inout[idx] += a.pos_emb[idx] + a.slot_gate[idx] * fc;
+    if (a.slot_conv_w == nullptr) {
+      for (int j = 0; j < a.B; ++j) {
+        const ulong idx = ulong(j) * ulong(a.D) + ulong(c);
+        a.h_inout[idx] += a.pos_emb[idx] + a.slot_gate[idx] * fc;
+      }
+    } else {
+      const float w0 = a.slot_conv_w[ulong(c)];
+      const float w1 = a.slot_conv_w[ulong(a.D) + ulong(c)];
+      const float w2 = a.slot_conv_w[ulong(2) * ulong(a.D) + ulong(c)];
+      float prev = 0.0f;
+      ulong idx0 = ulong(c);
+      float cur = a.h_inout[idx0] + a.pos_emb[idx0] + a.slot_gate[idx0] * fc;
+      for (int j = 0; j < a.B; ++j) {
+        float next = 0.0f;
+        if (j + 1 < a.B) {
+          const ulong nidx = ulong(j + 1) * ulong(a.D) + ulong(c);
+          next = a.h_inout[nidx] + a.pos_emb[nidx] + a.slot_gate[nidx] * fc;
+        }
+        const ulong idx = ulong(j) * ulong(a.D) + ulong(c);
+        a.h_inout[idx] = fma(w0, prev, fma(w1, cur, fma(w2, next, cur)));
+        prev = cur;
+        cur = next;
+      }
     }
   }
 }
@@ -7663,6 +7685,54 @@ kernel void k_muse_tail_fusion_copy(
   const int i = int(tgid.x) * 256 + int(tid);
   if (i >= a.n_elems) return;
   a.dst[i] = a.src[a.src_off_elems + i];
+}
+
+struct MuseSoloSpecRefineSoftCarryArgs {
+  device const float* topk_vals;
+  device const int*   topk_ids;
+  device int*         soft_toks;
+  device float*       soft_probs;
+  device int*         soft_cnts;
+  int                 B;
+  int                 Ktop;
+  int                 Kcarry;
+  int                 Kmax;
+};
+
+// In-block soft-embedding refine: Grid: (C * (B - 1), 1, 1), Block: 32.
+kernel void k_muse_solospec_refine_soft_carry(
+    constant MuseSoloSpecRefineSoftCarryArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  if (a.B <= 1 || a.Ktop <= 0 || a.Kcarry <= 0 || a.Kmax <= 0) return;
+  const int idx = int(tgid.x);
+  const int b = idx / (a.B - 1);
+  const int j = 1 + (idx % (a.B - 1));
+  const int src_row = b * a.B + (j - 1);
+  const int dst_row = b * a.B + j;
+  const int K = min(32, min(a.Kcarry, min(a.Ktop, a.Kmax)));
+  const int li = int(lane);
+
+  int tok = -1;
+  float val = -1e30f;
+  bool valid = false;
+  if (li < K) {
+    tok = a.topk_ids[ulong(src_row) * ulong(a.Ktop) + ulong(li)];
+    val = a.topk_vals[ulong(src_row) * ulong(a.Ktop) + ulong(li)];
+    valid = (tok >= 0 && isfinite(val));
+    if (!valid) val = -1e30f;
+  }
+  const float mx = simd_max(val);
+  const float e = valid ? exp(val - mx) : 0.0f;
+  const float sum = simd_sum(e);
+  if (sum > 0.0f) {
+    if (li < K) {
+      const ulong dst_off = ulong(dst_row) * ulong(a.Kmax) + ulong(li);
+      a.soft_toks[dst_off] = valid ? tok : 0;
+      a.soft_probs[dst_off] = valid ? (e / sum) : 0.0f;
+    }
+    if (li == 0) a.soft_cnts[dst_row] = K;
+  }
 }
 
 // ===========================================================================

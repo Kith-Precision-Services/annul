@@ -173,6 +173,22 @@ namespace detail {
       else if (key == "cu_per_simd_array") node.cu_per_simd_array = static_cast<uint32_t>(val);
       else if (key == "max_engine_clk_fcompute") node.max_engine_clk_fcompute = static_cast<uint32_t>(val);
     }
+    if (node.local_mem_size == 0) {
+      std::error_code mb_ec;
+      const auto mb_dir = entry.path() / "mem_banks";
+      if (std::filesystem::is_directory(mb_dir, mb_ec)) {
+        for (const auto& bank : std::filesystem::directory_iterator(mb_dir, mb_ec)) {
+          std::ifstream bfs(bank.path() / "properties");
+          std::string bk;
+          uint64_t bv = 0, heap_type = 0, sz = 0;
+          while (bfs >> bk >> bv) {
+            if (bk == "heap_type") heap_type = bv;
+            else if (bk == "size_in_bytes") sz = bv;
+          }
+          if ((heap_type == 1u || heap_type == 2u) && sz > 0) node.local_mem_size += sz;
+        }
+      }
+    }
     if (node.simd_count > 0) {
       nodes.push_back(node);
     }
@@ -658,6 +674,7 @@ class KfdRuntime {
     ring_pkts_ = nullptr;
     batch_signal_ = nullptr;
     free_buffer(signal_buf_);
+    free_buffer(scratch_buf_);
     free_buffer(cwsr_buf_);
     free_buffer(eop_buf_);
     free_buffer(ring_buf_);
@@ -760,6 +777,18 @@ class KfdRuntime {
       return false;
     }
     const bool is_aql = (kind == KfdMemKind::AqlQueueRing);
+    // On discrete GPUs with >= 8 GiB dedicated VRAM (e.g. R9700 32 GiB ReBAR), prefer
+    // VRAM for CoherentData allocations so model weights + KV sit in GDDR6 instead of
+    // hitting host GTT caps (~half of host RAM). Fall back cleanly to GTT if VRAM fails.
+    if (kind == KfdMemKind::CoherentData && node_.local_mem_size >= (8ull << 30)) {
+      // Discrete VRAM with ReBAR: omit Coherent/ExtCoherent so weights & KV cache cleanly in L2/MALL.
+      uint32_t vflags = kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable |
+                        kfd::kAllocMemFlagPublic;
+      std::string verr;
+      if (alloc_buffer_with_flags(bytes, alignment, vflags, false, map_cpu, map_gpu, out, verr)) {
+        return true;
+      }
+    }
     const uint32_t flags = flags_for_kind(kind);
     return alloc_buffer_with_flags(
         bytes, alignment, flags, is_aql, map_cpu, map_gpu, out, err);
@@ -769,6 +798,18 @@ class KfdRuntime {
       size_t bytes, size_t alignment, KfdBuffer& out, std::string& err) {
     return alloc_buffer(
         bytes, alignment, KfdMemKind::CoherentData, true, true, out, err);
+  }
+
+  // Explicit host-RAM GTT coherent allocation for CPU-readback buffers (logits, taps) on
+  // discrete GPUs so CPU memcpy reads host RAM (~40 GB/s) instead of uncached PCIe BAR (~16 MB/s).
+  [[nodiscard]] bool alloc_coherent_gtt(
+      size_t bytes, size_t alignment, KfdBuffer& out, std::string& err) {
+    if (kfd_fd_ < 0 || drm_fd_ < 0) {
+      err = "KfdRuntime is not open";
+      return false;
+    }
+    const uint32_t flags = flags_for_kind(KfdMemKind::CoherentData);
+    return alloc_buffer_with_flags(bytes, alignment, flags, false, true, true, out, err);
   }
 
   // GPU-only bands borrow an address from an owning PROT_NONE reservation.
@@ -1407,7 +1448,45 @@ class KfdRuntime {
         static_cast<uint32_t>(apertures_.lds_base >> 32);
     ctrl_->private_segment_aperture_base_hi =
         static_cast<uint32_t>(apertures_.scratch_base >> 32);
-    ctrl_->compute_tmpring_size = 0;
+    {
+      // Allocate GPU scratch backing for kernels with non-zero private_segment_fixed_size
+      // (e.g. RDNA4 gfx1201 register spills). On GFX11/GFX12 COMPUTE_TMPRING_SIZE uses
+      // bits [11:0] = max waves per SE (<= 1023) and bits [24:12] = per-wave bytes / 256.
+      const uint32_t total_waves = std::max<uint32_t>(
+          256u, std::min<uint32_t>(2048u, node_.simd_count * std::max<uint32_t>(1u, node_.max_waves_per_simd)));
+      const uint32_t wave_bytes = 16384u;
+      const size_t scratch_bytes = static_cast<size_t>(total_waves) * static_cast<size_t>(wave_bytes);
+      const uint32_t scratch_vram_flags =
+          kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable | kfd::kAllocMemFlagNoSubstitute;
+      std::string sc_err;
+      bool sc_ok = alloc_buffer_with_flags(
+          scratch_bytes, 4096u, scratch_vram_flags, false, false, true, scratch_buf_, sc_err);
+      if (!sc_ok) {
+        sc_ok = alloc_buffer(scratch_bytes, 4096u, KfdMemKind::CoherentData, false, true, scratch_buf_, sc_err);
+      }
+      if (sc_ok) {
+        ctrl_->scratch_backing_memory_location = scratch_buf_.va;
+        ctrl_->scratch_backing_memory_byte_size = scratch_buf_.size;
+        ctrl_->scratch_wave64_lane_byte_size = wave_bytes / 64u;
+        const uint32_t se_count = std::max<uint32_t>(1u, node_.array_count);
+        const uint32_t waves_per_se = std::max<uint32_t>(1u, std::min<uint32_t>(1023u, total_waves / se_count));
+        const uint32_t wavesize_256 = wave_bytes / 256u;
+        ctrl_->compute_tmpring_size = (wavesize_256 << 12u) | (waves_per_se & 0x3FFu);
+        ctrl_->scratch_resource_descriptor[0] = static_cast<uint32_t>(scratch_buf_.va & 0xFFFFFFFFull);
+        ctrl_->scratch_resource_descriptor[1] = static_cast<uint32_t>((scratch_buf_.va >> 32u) & 0xFFFFull);
+        ctrl_->scratch_resource_descriptor[2] = static_cast<uint32_t>(std::min<size_t>(scratch_buf_.size, 0xFFFFFFFFull));
+        ctrl_->scratch_resource_descriptor[3] = 0x20000000u;
+        {
+          struct ScratchVaArgs { uint64_t va_addr; uint32_t gpu_id; uint32_t pad; };
+          ScratchVaArgs sva{scratch_buf_.va, node_.gpu_id, 0u};
+          const unsigned long kIocSetScratchVa = _IOWR('K', 0x11, ScratchVaArgs);
+          int serr = 0;
+          (void)ops_.ioctl_fn(kfd_fd_, kIocSetScratchVa, &sva, serr);
+        }
+      } else {
+        ctrl_->compute_tmpring_size = 0;
+      }
+    }
     ctrl_->queue_properties =
         kAqlQueuePropIsPtr64 |
         (cfg_.enable_profiling ? kAqlQueuePropEnableProfiling : 0u);
@@ -1714,6 +1793,7 @@ class KfdRuntime {
   KfdBuffer ring_buf_{};
   KfdBuffer eop_buf_{};
   KfdBuffer cwsr_buf_{};
+  KfdBuffer scratch_buf_{};
   KfdBuffer signal_buf_{};
 
   AqlQueueControl* ctrl_ = nullptr;

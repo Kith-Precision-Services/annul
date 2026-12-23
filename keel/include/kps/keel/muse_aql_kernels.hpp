@@ -5248,7 +5248,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_gqa16_prefill_fa2_tq4(
     i32_vec8_t s0 = {0, 0, 0, 0, 0, 0, 0, 0};
     i32_vec8_t s1 = {0, 0, 0, 0, 0, 0, 0, 0};
     if (active_wave) {
-#pragma unroll 1
+#pragma unroll
       for (int32_t ks = 0; ks < 8; ++ks) {
         const int32_t xk = ks * 4;
         const i32_vec4_t qa = {static_cast<int32_t>(sh.q_or_o.q_i8[wave][l16][xk + 0]),
@@ -8695,7 +8695,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     if (active_wave) {
       i32_vec8_t s0 = {0, 0, 0, 0, 0, 0, 0, 0};
       i32_vec8_t s1 = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll 1
+#pragma unroll
       for (int32_t ks = 0; ks < 8; ++ks) {
         const int32_t xk = ks * 4;
         const i32_vec4_t qa = {static_cast<int32_t>(q_or_o.q_i8[wave][l16][xk + 0]),
@@ -10448,14 +10448,16 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemv(
   }
 }
 
-// Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject:
-//   h[j, c] += pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
+// Non-centered RMSNorm(ctx_raw) * out_norm_w + in-place inject + optional depthwise slot_conv_w [3, D]:
+//   pre[j, c] = h[j, c] + pos_emb[j, c] + slot_gate[j, c] * fused_ctx[c]
+//   out[j, c] = pre[j, c] + w0[c]*pre[j-1, c] + w1[c]*pre[j, c] + w2[c]*pre[j+1, c]
 // Grid: (1, 1, 1), Block: 256.
 extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm_inject(
     const float* __restrict__ ctx_raw,
     const float* __restrict__ out_norm_w,
     const float* __restrict__ pos_emb,
     const float* __restrict__ slot_gate,
+    const float* __restrict__ slot_conv_w,
     float* __restrict__ h_inout,
     int32_t B,
     int32_t D,
@@ -10482,9 +10484,28 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_norm_inject
   const float inv = s_wave[0];
   for (int32_t c = tid; c < D; c += 256) {
     const float fc = ctx_raw[c] * inv * out_norm_w[c];
-    for (int32_t j = 0; j < B; ++j) {
-      const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(D) + static_cast<size_t>(c);
-      h_inout[idx] += pos_emb[idx] + slot_gate[idx] * fc;
+    if (slot_conv_w == nullptr) {
+      for (int32_t j = 0; j < B; ++j) {
+        const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(D) + static_cast<size_t>(c);
+        h_inout[idx] += pos_emb[idx] + slot_gate[idx] * fc;
+      }
+    } else {
+      const float w0 = slot_conv_w[static_cast<size_t>(c)];
+      const float w1 = slot_conv_w[static_cast<size_t>(D) + static_cast<size_t>(c)];
+      const float w2 = slot_conv_w[static_cast<size_t>(2) * static_cast<size_t>(D) + static_cast<size_t>(c)];
+      const auto load_pre = [&](int32_t j) noexcept -> float {
+        const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(D) + static_cast<size_t>(c);
+        return h_inout[idx] + pos_emb[idx] + slot_gate[idx] * fc;
+      };
+      float prev = 0.0f;
+      float cur = load_pre(0);
+      for (int32_t j = 0; j < B; ++j) {
+        const float next = (j + 1 < B) ? load_pre(j + 1) : 0.0f;
+        const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(D) + static_cast<size_t>(c);
+        h_inout[idx] = fmaf(w0, prev, fmaf(w1, cur, fmaf(w2, next, cur)));
+        prev = cur;
+        cur = next;
+      }
     }
   }
 }
@@ -10499,6 +10520,51 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_copy(
   const int32_t i = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
   if (i >= n_elems) return;
   dst[i] = src[static_cast<size_t>(src_off_elems) + static_cast<size_t>(i)];
+}
+
+// In-block soft-embedding refine: converts pass p's top-K logits at row (b*B + j - 1)
+// into a normalized top-K probability distribution in soft_toks/soft_probs/soft_cnts
+// at row (b*B + j) for j = 1..B-1 (anchor row b*B + 0 stays untouched).
+// Grid: (C * (B - 1), 1, 1), Block: 32 (1 wave32 per refined slot).
+extern "C" __global__ void __launch_bounds__(32) k_muse_solospec_refine_soft_carry(
+    const float* __restrict__ topk_vals,
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ soft_toks,
+    float* __restrict__ soft_probs,
+    int32_t* __restrict__ soft_cnts,
+    int32_t B,
+    int32_t Ktop,
+    int32_t Kcarry,
+    int32_t Kmax) {
+  if (B <= 1 || Ktop <= 0 || Kcarry <= 0 || Kmax <= 0) return;
+  const int32_t idx = static_cast<int32_t>(blockIdx.x);
+  const int32_t b = idx / (B - 1);
+  const int32_t j = 1 + (idx % (B - 1));
+  const int32_t src_row = b * B + (j - 1);
+  const int32_t dst_row = b * B + j;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t K = min(32, min(Kcarry, min(Ktop, Kmax)));
+
+  int32_t tok = -1;
+  float val = -1e30f;
+  bool valid = false;
+  if (lane < K) {
+    tok = topk_ids[static_cast<size_t>(src_row) * static_cast<size_t>(Ktop) + static_cast<size_t>(lane)];
+    val = topk_vals[static_cast<size_t>(src_row) * static_cast<size_t>(Ktop) + static_cast<size_t>(lane)];
+    valid = (tok >= 0 && isfinite(val));
+    if (!valid) val = -1e30f;
+  }
+  const float mx = muse_wave_max(val);
+  const float e = valid ? expf(val - mx) : 0.0f;
+  const float sum = muse_wave_sum(e);
+  if (sum > 0.0f) {
+    if (lane < K) {
+      const size_t dst_off = static_cast<size_t>(dst_row) * static_cast<size_t>(Kmax) + static_cast<size_t>(lane);
+      soft_toks[dst_off] = valid ? tok : 0;
+      soft_probs[dst_off] = valid ? (e / sum) : 0.0f;
+    }
+    if (lane == 0) soft_cnts[dst_row] = K;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -11130,7 +11196,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared_tq4(
     i32_vec8_t s0 = {0, 0, 0, 0, 0, 0, 0, 0};
     i32_vec8_t s1 = {0, 0, 0, 0, 0, 0, 0, 0};
     if (active_wave) {
-#pragma unroll 1
+#pragma unroll
       for (int32_t ks = 0; ks < 8; ++ks) {
         const int32_t xk = ks * 4;
         const i32_vec4_t qa = {static_cast<int32_t>(sh.q_or_o.q_i8[wave][l16][xk + 0]),
@@ -12211,7 +12277,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     if (active_wave) {
       i32_vec8_t s0 = {0, 0, 0, 0, 0, 0, 0, 0};
       i32_vec8_t s1 = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll 1
+#pragma unroll
       for (int32_t ks = 0; ks < 8; ++ks) {
         const int32_t xk = ks * 4;
         const i32_vec4_t qa = {static_cast<int32_t>(q_or_o.q_i8[wave][l16][xk + 0]),
