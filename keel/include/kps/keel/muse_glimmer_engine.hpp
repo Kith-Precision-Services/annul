@@ -4317,6 +4317,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* exl3_wmma16_cb12i8 = nullptr;
     const GpuKernelInfo* exl3_b_wmma16_cb12i8[4] = {nullptr, nullptr, nullptr, nullptr};
     const GpuKernelInfo* exl3_wmma16_cb12i8_pair = nullptr;
+    const GpuKernelInfo* exl3_wmma32_regb_cb12i8 = nullptr;
+    const GpuKernelInfo* exl3_b_wmma32_regb_cb12i8[4] = {nullptr, nullptr, nullptr, nullptr};
+    const GpuKernelInfo* exl3_wmma32_regb_cb12i8_pair = nullptr;
     const GpuKernelInfo* exl3_wmma64_regb_cb12i8 = nullptr;
     const GpuKernelInfo* exl3_b_wmma64_regb_cb12i8[4] = {nullptr, nullptr, nullptr, nullptr};
     const GpuKernelInfo* exl3_wmma64_regb_cb12i8_pair = nullptr;
@@ -4330,6 +4333,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* exl3i8_wmma16 = nullptr;
     const GpuKernelInfo* exl3i8_b_wmma16[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     const GpuKernelInfo* exl3i8_wmma16_pair = nullptr;
+    const GpuKernelInfo* exl3i8_wmma32_regb = nullptr;
+    const GpuKernelInfo* exl3i8_b_wmma32_regb[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    const GpuKernelInfo* exl3i8_wmma32_regb_pair = nullptr;
     const GpuKernelInfo* exl3i8_wmma64_regb = nullptr;
     const GpuKernelInfo* exl3i8_b_wmma64_regb[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     const GpuKernelInfo* exl3i8_wmma64_regb_pair = nullptr;
@@ -4511,6 +4517,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_exl3i8_swiglu_prep_x", k_.exl3i8_swiglu_prep_x);
     (void)try_find_sub("k_muse_exl3i8_gemv_m1_pair", k_.exl3i8_gemv_m1_pair);
     (void)try_find_sub("k_muse_exl3i8_wmma16_pair", k_.exl3i8_wmma16_pair);
+    (void)try_find_sub("k_muse_exl3i8_wmma32_regb", k_.exl3i8_wmma32_regb);
+    (void)try_find_sub("k_muse_exl3i8_wmma32_regb_pair", k_.exl3i8_wmma32_regb_pair);
     (void)try_find_sub("k_muse_exl3i8_wmma64_regb_pair", k_.exl3i8_wmma64_regb_pair);
     (void)try_find_sub("k_muse_exl3i8_unrot_y_pair", k_.exl3i8_unrot_y_pair);
     exl3_cb12i8_kernels_ready_ =
@@ -4520,6 +4528,7 @@ class MuseGlimmerEngine {
         try_find_sub("k_muse_exl3_wmma64_regb_cb12i8", k_.exl3_wmma64_regb_cb12i8) &&
         try_find_sub("k_muse_exl3_unrot_y", k_.exl3_unrot_y) &&
         (k_.copy_cols_f32 != nullptr);
+    (void)try_find_sub("k_muse_exl3_wmma32_regb_cb12i8", k_.exl3_wmma32_regb_cb12i8);
     err.clear();
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
@@ -4612,12 +4621,15 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_exl3i8_swiglu_prep_x", k_.exl3i8_swiglu_prep_x);
     (void)try_find_sub("k_muse_exl3i8_gemv_m1_pair", k_.exl3i8_gemv_m1_pair);
     (void)try_find_sub("k_muse_exl3i8_wmma16_pair", k_.exl3i8_wmma16_pair);
+    (void)try_find_sub("k_muse_exl3i8_wmma32_regb", k_.exl3i8_wmma32_regb);
+    (void)try_find_sub("k_muse_exl3i8_wmma32_regb_pair", k_.exl3i8_wmma32_regb_pair);
     (void)try_find_sub("k_muse_exl3i8_wmma64_regb_pair", k_.exl3i8_wmma64_regb_pair);
     (void)try_find_sub("k_muse_exl3i8_unrot_y_pair", k_.exl3i8_unrot_y_pair);
     for (int bi = 0; bi < 5; ++bi) {
       const std::string pfx = "k_muse_exl3i8_b" + std::to_string(4 + bi) + "_";
       (void)try_find_sub(pfx + "gemv_m1", k_.exl3i8_b_gemv_m1[bi]);
       (void)try_find_sub(pfx + "wmma16", k_.exl3i8_b_wmma16[bi]);
+      (void)try_find_sub(pfx + "wmma32_regb", k_.exl3i8_b_wmma32_regb[bi]);
       (void)try_find_sub(pfx + "wmma64_regb", k_.exl3i8_b_wmma64_regb[bi]);
     }
     exl3_cb12i8_kernels_ready_ =
@@ -4629,11 +4641,14 @@ class MuseGlimmerEngine {
         (k_.copy_cols_f32 != nullptr);
     (void)try_find_sub("k_muse_exl3_gemv_m1_cb12i8_pair", k_.exl3_gemv_m1_cb12i8_pair);
     (void)try_find_sub("k_muse_exl3_wmma16_cb12i8_pair", k_.exl3_wmma16_cb12i8_pair);
+    (void)try_find_sub("k_muse_exl3_wmma32_regb_cb12i8", k_.exl3_wmma32_regb_cb12i8);
+    (void)try_find_sub("k_muse_exl3_wmma32_regb_cb12i8_pair", k_.exl3_wmma32_regb_cb12i8_pair);
     (void)try_find_sub("k_muse_exl3_wmma64_regb_cb12i8_pair", k_.exl3_wmma64_regb_cb12i8_pair);
     for (int bi = 0; bi < 4; ++bi) {
       const std::string pfx = "k_muse_exl3_b" + std::to_string(4 + bi) + "_";
       (void)try_find_sub(pfx + "gemv_m1_cb12i8", k_.exl3_b_gemv_m1_cb12i8[bi]);
       (void)try_find_sub(pfx + "wmma16_cb12i8", k_.exl3_b_wmma16_cb12i8[bi]);
+      (void)try_find_sub(pfx + "wmma32_regb_cb12i8", k_.exl3_b_wmma32_regb_cb12i8[bi]);
       (void)try_find_sub(pfx + "wmma64_regb_cb12i8", k_.exl3_b_wmma64_regb_cb12i8[bi]);
     }
     loop_kernels_ready_ =
@@ -8375,6 +8390,25 @@ class MuseGlimmerEngine {
     const int32_t logical_N = (mat.logical_rows > 0) ? mat.logical_rows : N_pad;
     const int32_t b_bits = static_cast<int32_t>(mat.exl3_b_bits);
     const int32_t bi = (b_bits >= 4 && b_bits <= 7) ? (b_bits - 4) : -1;
+    int32_t k_splits = 1;
+    auto choose_cb12i8_ksplits = [&](uint32_t raw_gx, uint32_t gy) -> int32_t {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      (void)raw_gx; (void)gy;
+      return 1;
+#else
+      if (gy != 1u || raw_gx > 128u || yr_f32 != (exl3_scratch_buf_.va + exl3_y_rot_f32_off_)) {
+        return 1;
+      }
+      const int32_t n_ksup = K_pad >> 7;
+      int32_t ks = (n_ksup >= 96) ? 3 : ((n_ksup >= 32) ? 2 : 1);
+      const size_t avail = (exl3_scratch_buf_.size > exl3_y_rot_f32_off_)
+                               ? (exl3_scratch_buf_.size - exl3_y_rot_f32_off_)
+                               : 0u;
+      const size_t slice_b = static_cast<size_t>(M) * static_cast<size_t>(N_pad) * sizeof(float);
+      while (ks > 1 && static_cast<size_t>(ks) * slice_b > avail) --ks;
+      return ks;
+#endif
+    };
     if (M == 1) {
       const GpuKernelInfo* gemv_ki =
           (bi >= 0 && k_.exl3_b_gemv_m1_cb12i8[bi] != nullptr) ? k_.exl3_b_gemv_m1_cb12i8[bi]
@@ -8402,13 +8436,42 @@ class MuseGlimmerEngine {
       const GpuKernelInfo* w16_ki =
           (bi >= 0 && k_.exl3_b_wmma16_cb12i8[bi] != nullptr) ? k_.exl3_b_wmma16_cb12i8[bi]
                                                               : k_.exl3_wmma16_cb12i8;
+      const uint32_t raw_gx = static_cast<uint32_t>((N_pad + 63) / 64);
+      const uint32_t gy = static_cast<uint32_t>((M + 15) / 16);
+      k_splits = choose_cb12i8_ksplits(raw_gx, gy);
       const uint32_t gx =
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-          static_cast<uint32_t>((N_pad + 63) / 64);
+          raw_gx;
 #else
-          exl3_balanced_persistent_gx(static_cast<uint32_t>((N_pad + 63) / 64), 192u);
+          (k_splits > 1) ? raw_gx : exl3_balanced_persistent_gx(raw_gx, 256u);
 #endif
-      if (!burst.emit(w16_ki, gx, static_cast<uint32_t>((M + 15) / 16), 1, 128, 1, 1,
+      if (!burst.emit(w16_ki, gx, gy, static_cast<uint32_t>(k_splits), 128, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(mat.va, err) &&
+                               kp.push_ptr(exl3_cb_buf_.va, err) &&
+                               kp.push_ptr(x_q8_va, err) &&
+                               kp.push_ptr(x_d_va, err) &&
+                               kp.push_ptr(yr_f32, err) &&
+                               kp.push<int32_t>(M, err) &&
+                               kp.push<int32_t>(N_pad, err) &&
+                               kp.push<int32_t>(K_pad, err) &&
+                               kp.push<int32_t>(b_bits, err);
+                      }, err)) {
+        return false;
+      }
+    } else if (M <= 32 && k_.exl3_wmma32_regb_cb12i8 != nullptr) {
+      const GpuKernelInfo* w32_ki =
+          (bi >= 0 && k_.exl3_b_wmma32_regb_cb12i8[bi] != nullptr) ? k_.exl3_b_wmma32_regb_cb12i8[bi]
+                                                                   : k_.exl3_wmma32_regb_cb12i8;
+      const uint32_t raw_gx = static_cast<uint32_t>((N_pad + 63) / 64);
+      k_splits = choose_cb12i8_ksplits(raw_gx, 1u);
+      const uint32_t gx =
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+          raw_gx;
+#else
+          (k_splits > 1) ? raw_gx : exl3_balanced_persistent_gx(raw_gx, 256u);
+#endif
+      if (!burst.emit(w32_ki, gx, 1, static_cast<uint32_t>(k_splits), 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(mat.va, err) &&
                                kp.push_ptr(exl3_cb_buf_.va, err) &&
@@ -8428,13 +8491,14 @@ class MuseGlimmerEngine {
                                                                    : k_.exl3_wmma64_regb_cb12i8;
       const uint32_t gy = static_cast<uint32_t>((M + 63) / 64);
       const uint32_t raw_gx = static_cast<uint32_t>((N_pad + 63) / 64);
+      k_splits = choose_cb12i8_ksplits(raw_gx, gy);
       const uint32_t gx =
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
           raw_gx;
 #else
-          exl3_balanced_persistent_gx(raw_gx, std::max<uint32_t>(1u, 192u / gy));
+          (k_splits > 1) ? raw_gx : exl3_balanced_persistent_gx(raw_gx, std::max<uint32_t>(1u, 256u / gy));
 #endif
-      if (!burst.emit(wr_ki, gx, gy, 1, 128, 1, 1,
+      if (!burst.emit(wr_ki, gx, gy, static_cast<uint32_t>(k_splits), 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(mat.va, err) &&
                                kp.push_ptr(exl3_cb_buf_.va, err) &&
@@ -8461,7 +8525,7 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(dst_col_off, err) &&
                                kp.push<int32_t>(dst_stride, err) &&
                                kp.push<int32_t>(add_res, err) &&
-                               kp.push<int32_t>(1, err);
+                               kp.push<int32_t>(k_splits, err);
                       }, err);
   }
 
@@ -8572,6 +8636,24 @@ class MuseGlimmerEngine {
           (bi >= 0 && k_.exl3i8_b_wmma16[bi] != nullptr) ? k_.exl3i8_b_wmma16[bi] : k_.exl3i8_wmma16;
       const uint32_t gx = static_cast<uint32_t>((N_pad + 63) / 64);
       if (!burst.emit(w16_ki, gx, static_cast<uint32_t>((M + 15) / 16), 1, 128, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(mat.va, err) &&
+                               kp.push_ptr(x_q8_va, err) &&
+                               kp.push_ptr(x_d_va, err) &&
+                               kp.push_ptr(yr_f32, err) &&
+                               kp.push<int32_t>(M, err) &&
+                               kp.push<int32_t>(N_pad, err) &&
+                               kp.push<int32_t>(K_pad, err) &&
+                               kp.push<int32_t>(b_bits, err);
+                      }, err)) {
+        return false;
+      }
+    } else if (M <= 32 && k_.exl3i8_wmma32_regb != nullptr) {
+      const GpuKernelInfo* w32_ki =
+          (bi >= 0 && k_.exl3i8_b_wmma32_regb[bi] != nullptr) ? k_.exl3i8_b_wmma32_regb[bi]
+                                                              : k_.exl3i8_wmma32_regb;
+      const uint32_t gx = static_cast<uint32_t>((N_pad + 63) / 64);
+      if (!burst.emit(w32_ki, gx, 1, 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(mat.va, err) &&
                                kp.push_ptr(x_q8_va, err) &&
@@ -8735,6 +8817,21 @@ class MuseGlimmerEngine {
                         }, err)) {
           return false;
         }
+      } else if (M <= 32 && k_.exl3i8_wmma32_regb_pair != nullptr) {
+        const uint32_t gx = static_cast<uint32_t>((N_pad0 + 63) / 64 + (N_pad1 + 63) / 64);
+        if (!burst.emit(k_.exl3i8_wmma32_regb_pair, gx, 1, 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat1.va, err) &&
+                                 kp.push_ptr(xq0, err) && kp.push_ptr(xd0, err) &&
+                                 kp.push_ptr(xq1_use, err) && kp.push_ptr(xd1_use, err) &&
+                                 kp.push_ptr(yr0, err) && kp.push_ptr(yr1, err) &&
+                                 kp.push<int32_t>(M, err) &&
+                                 kp.push<int32_t>(N_pad0, err) && kp.push<int32_t>(N_pad1, err) &&
+                                 kp.push<int32_t>(K_pad, err) &&
+                                 kp.push<int32_t>(b_bits0, err) && kp.push<int32_t>(b_bits1, err);
+                        }, err)) {
+          return false;
+        }
       } else {
         const uint32_t gy = static_cast<uint32_t>((M + 63) / 64);
         const uint32_t gx = static_cast<uint32_t>((N_pad0 + 63) / 64 + (N_pad1 + 63) / 64);
@@ -8829,6 +8926,22 @@ class MuseGlimmerEngine {
       } else if (M <= 16) {
         const uint32_t gx = static_cast<uint32_t>((N_pad0 + 63) / 64 + (N_pad1 + 63) / 64);
         if (!burst.emit(k_.exl3_wmma16_cb12i8_pair, gx, static_cast<uint32_t>((M + 15) / 16), 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat1.va, err) &&
+                                 kp.push_ptr(exl3_cb_buf_.va, err) &&
+                                 kp.push_ptr(xq0, err) && kp.push_ptr(xd0, err) &&
+                                 kp.push_ptr(xq1_use, err) && kp.push_ptr(xd1_use, err) &&
+                                 kp.push_ptr(yr0, err) && kp.push_ptr(yr1, err) &&
+                                 kp.push<int32_t>(M, err) &&
+                                 kp.push<int32_t>(N_pad0, err) && kp.push<int32_t>(N_pad1, err) &&
+                                 kp.push<int32_t>(K_pad, err) &&
+                                 kp.push<int32_t>(b_bits0, err) && kp.push<int32_t>(b_bits1, err);
+                        }, err)) {
+          return false;
+        }
+      } else if (M <= 32 && k_.exl3_wmma32_regb_cb12i8_pair != nullptr) {
+        const uint32_t gx = static_cast<uint32_t>((N_pad0 + 63) / 64 + (N_pad1 + 63) / 64);
+        if (!burst.emit(k_.exl3_wmma32_regb_cb12i8_pair, gx, 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat1.va, err) &&
                                  kp.push_ptr(exl3_cb_buf_.va, err) &&

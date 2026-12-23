@@ -10394,6 +10394,23 @@ kernel void k_muse_exl3i8_wmma16(
       m_base, int(tgid.x), 16, tid, lane, sg, sX, sW, sXd, sC);
 }
 
+kernel void k_muse_exl3i8_wmma32_regb(
+    constant MuseExl3I8WmmaArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sX[256];
+  threadgroup half sW[4 * 256];
+  threadgroup float sXd[16];
+  threadgroup float sC[4 * 256];
+  const int m_base = int(tgid.y) * 32;
+  if (m_base >= a.M) return;
+  muse_exl3i8_metal_wmma_impl(
+      a.tiles, a.x_q8, a.x_d, a.y_rot_f32, a.M, a.N_pad, a.K_pad, a.b_bits,
+      m_base, int(tgid.x), 32, tid, lane, sg, sX, sW, sXd, sC);
+}
+
 kernel void k_muse_exl3i8_wmma64_regb(
     constant MuseExl3I8WmmaArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -10729,6 +10746,24 @@ kernel void k_muse_exl3_wmma16_cb12i8(
   muse_exl3_cb12i8_metal_wmma_impl(
       a.tiles, a.cb_f32x2, a.x_q8, a.x_d, a.y_rot_f32, a.M, a.N_pad, a.K_pad, a.b_bits,
       m_base, int(tgid.x), 16, tid, lane, sg, s_cb12_i8, sX, sW, sXd, sC);
+}
+
+kernel void k_muse_exl3_wmma32_regb_cb12i8(
+    constant MuseExl3Cb12I8WmmaArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup ushort s_cb12_i8[4096];
+  threadgroup half sX[256];
+  threadgroup half sW[4 * 256];
+  threadgroup float sXd[16];
+  threadgroup float sC[4 * 256];
+  const int m_base = int(tgid.y) * 32;
+  if (m_base >= a.M) return;
+  muse_exl3_cb12i8_metal_wmma_impl(
+      a.tiles, a.cb_f32x2, a.x_q8, a.x_d, a.y_rot_f32, a.M, a.N_pad, a.K_pad, a.b_bits,
+      m_base, int(tgid.x), 32, tid, lane, sg, s_cb12_i8, sX, sW, sXd, sC);
 }
 
 kernel void k_muse_exl3_wmma64_regb_cb12i8(
