@@ -3044,6 +3044,37 @@ k_muse_had128s4_mlp_gu_swiglu64_i8(
 }
 #endif
 
+// Fused TQ4 prefill FA2 (8 waves/WG) + exact FWHT-128 + s4 + FP32 gsum epilogue.
+// Eliminates intermediate attn_out/act_f16/act_bf16 DRAM writes/reads and the
+// standalone k_muse_quant_x_had128_s4_gsum launch on Had128S4H75 o_proj layers.
+extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w8_hads4(
+    const float* __restrict__ qkvg,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    uint8_t* __restrict__ out_q4,
+    float* __restrict__ out_d,
+    float* __restrict__ out_gsum,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t tq4_row_bytes,
+    float clip) {
+  muse_gqa16_prefill_fa2_tq4_w8_impl(
+      qkvg, k_cache, v_cache, pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes,
+      [&](int32_t r_abs, int32_t qh, int32_t qdim, int32_t n_heads_v, int32_t lane, int32_t /*d4*/, float4 v) __attribute__((always_inline)) {
+        const size_t q_off = static_cast<size_t>(r_abs) * static_cast<size_t>(qdim >> 1) +
+                             static_cast<size_t>(qh) * 64u;
+        const size_t s_off = static_cast<size_t>(r_abs) * static_cast<size_t>(n_heads_v) +
+                             static_cast<size_t>(qh);
+        muse_fwht128_pack_s4_gsum_wave32(
+            v, lane, clip, out_q4 + q_off, out_d + s_off, out_gsum + s_off);
+      });
+}
+
 }  // namespace kps::keel::muse_kernels
 
 #endif  // defined(__HIPCC__) || defined(__CUDACC__)

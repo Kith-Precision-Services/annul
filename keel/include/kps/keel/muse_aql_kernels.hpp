@@ -8220,13 +8220,11 @@ __device__ __forceinline__ uint32_t muse_xpose_4x4_t4(uint32_t u, int32_t t4) no
 }
 #endif
 
-extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w8(
+template <typename EpilogueFn>
+__device__ __forceinline__ void muse_gqa16_prefill_fa2_tq4_w8_impl(
     const float* __restrict__ qkvg,
     const uint8_t* __restrict__ k_cache,
     const uint8_t* __restrict__ v_cache,
-    float* __restrict__ out_f32,
-    uint16_t* __restrict__ out_f16,
-    uint16_t* __restrict__ out_bf16,
     int32_t pos0,
     int32_t M,
     int32_t n_heads,
@@ -8234,7 +8232,8 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     int32_t head_dim,
     int32_t swa_window,
     int32_t swa_ring_cap,
-    int32_t tq4_row_bytes) {
+    int32_t tq4_row_bytes,
+    EpilogueFn&& emit_head) noexcept {
   if (head_dim != 128 || M <= 0) return;
   const int32_t G = n_heads / n_kv;
   const int32_t g_grp_cnt = (G + 7) / 8;
@@ -8565,15 +8564,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     const float v1 = ov.y * muse_rcpf(1.0f + muse_exp2f(-gv.y * kMuseLog2e));
     const float v2 = ov.z * muse_rcpf(1.0f + muse_exp2f(-gv.z * kMuseLog2e));
     const float v3 = ov.w * muse_rcpf(1.0f + muse_exp2f(-gv.w * kMuseLog2e));
-    out_f32[o_off + 0] = v0; out_f32[o_off + 1] = v1; out_f32[o_off + 2] = v2; out_f32[o_off + 3] = v3;
-    if (out_f16) {
-      out_f16[o_off + 0] = dev_f32_to_f16(v0); out_f16[o_off + 1] = dev_f32_to_f16(v1);
-      out_f16[o_off + 2] = dev_f32_to_f16(v2); out_f16[o_off + 3] = dev_f32_to_f16(v3);
-    }
-    if (out_bf16) {
-      out_bf16[o_off + 0] = dev_f32_to_bf16_rn(v0); out_bf16[o_off + 1] = dev_f32_to_bf16_rn(v1);
-      out_bf16[o_off + 2] = dev_f32_to_bf16_rn(v2); out_bf16[o_off + 3] = dev_f32_to_bf16_rn(v3);
-    }
+    emit_head(r_abs, qh, qdim, n_heads, lane, d4, make_float4(v0, v1, v2, v3));
   }
 #else
   // AMD RDNA3.5/RDNA4 (gfx1151/gfx1201): 31,616 B LDS (2 WGs/CU = 16 waves/CU),
@@ -8815,17 +8806,40 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     const float v1 = ov.y * muse_rcpf(1.0f + muse_exp2f(-gv.y * kMuseLog2e));
     const float v2 = ov.z * muse_rcpf(1.0f + muse_exp2f(-gv.z * kMuseLog2e));
     const float v3 = ov.w * muse_rcpf(1.0f + muse_exp2f(-gv.w * kMuseLog2e));
-    out_f32[o_off + 0] = v0; out_f32[o_off + 1] = v1; out_f32[o_off + 2] = v2; out_f32[o_off + 3] = v3;
-    if (out_f16) {
-      out_f16[o_off + 0] = dev_f32_to_f16(v0); out_f16[o_off + 1] = dev_f32_to_f16(v1);
-      out_f16[o_off + 2] = dev_f32_to_f16(v2); out_f16[o_off + 3] = dev_f32_to_f16(v3);
-    }
-    if (out_bf16) {
-      out_bf16[o_off + 0] = dev_f32_to_bf16_rn(v0); out_bf16[o_off + 1] = dev_f32_to_bf16_rn(v1);
-      out_bf16[o_off + 2] = dev_f32_to_bf16_rn(v2); out_bf16[o_off + 3] = dev_f32_to_bf16_rn(v3);
-    }
+    emit_head(r_abs, qh, qdim, n_heads, lane, d4, make_float4(v0, v1, v2, v3));
   }
 #endif
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w8(
+    const float* __restrict__ qkvg,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    uint16_t* __restrict__ out_bf16,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t tq4_row_bytes) {
+  muse_gqa16_prefill_fa2_tq4_w8_impl(
+      qkvg, k_cache, v_cache, pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes,
+      [&](int32_t r_abs, int32_t qh, int32_t qdim, int32_t /*n_heads*/, int32_t /*lane*/, int32_t d4, float4 v) __attribute__((always_inline)) {
+        const size_t o_off = static_cast<size_t>(r_abs) * qdim + static_cast<size_t>(qh) * 128u + d4;
+        out_f32[o_off + 0] = v.x; out_f32[o_off + 1] = v.y; out_f32[o_off + 2] = v.z; out_f32[o_off + 3] = v.w;
+        if (out_f16) {
+          out_f16[o_off + 0] = dev_f32_to_f16(v.x); out_f16[o_off + 1] = dev_f32_to_f16(v.y);
+          out_f16[o_off + 2] = dev_f32_to_f16(v.z); out_f16[o_off + 3] = dev_f32_to_f16(v.w);
+        }
+        if (out_bf16) {
+          out_bf16[o_off + 0] = dev_f32_to_bf16_rn(v.x); out_bf16[o_off + 1] = dev_f32_to_bf16_rn(v.y);
+          out_bf16[o_off + 2] = dev_f32_to_bf16_rn(v.z); out_bf16[o_off + 3] = dev_f32_to_bf16_rn(v.w);
+        }
+      });
 }
 
 // Shared Wave32 helper: applies orthogonal FWHT-128 and packs signed int4 [-7..+7]
