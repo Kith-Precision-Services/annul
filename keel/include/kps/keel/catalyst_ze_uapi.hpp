@@ -30,6 +30,7 @@ using ze_event_handle_t = struct _ze_event_handle_t*;
 using ze_module_handle_t = struct _ze_module_handle_t*;
 using ze_module_build_log_handle_t = struct _ze_module_build_log_handle_t*;
 using ze_kernel_handle_t = struct _ze_kernel_handle_t*;
+using ze_physical_mem_handle_t = struct _ze_physical_mem_handle_t*;
 
 using ze_result_t = uint32_t;
 using ze_structure_type_t = uint32_t;
@@ -42,6 +43,8 @@ using ze_device_mem_alloc_flags_t = uint32_t;
 using ze_host_mem_alloc_flags_t = uint32_t;
 using ze_fence_flags_t = uint32_t;
 using ze_kernel_flags_t = uint32_t;
+using ze_physical_mem_flags_t = uint32_t;
+using ze_memory_access_attribute_t = uint32_t;
 
 inline constexpr ze_result_t ZE_RESULT_SUCCESS = 0u;
 inline constexpr ze_result_t ZE_RESULT_NOT_READY = 1u;
@@ -61,7 +64,12 @@ inline constexpr ze_structure_type_t ZE_STRUCTURE_TYPE_KERNEL_DESC = 0x11u;
 inline constexpr ze_structure_type_t ZE_STRUCTURE_TYPE_CONTEXT_DESC = 0x16u;
 inline constexpr ze_structure_type_t ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC = 0x1au;
 inline constexpr ze_structure_type_t ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC = 0x1bu;
+inline constexpr ze_structure_type_t ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC = 0x20u;
 inline constexpr ze_structure_type_t ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES = 0x00010006u;
+
+inline constexpr ze_physical_mem_flags_t ZE_PHYSICAL_MEM_FLAG_ALLOCATE_ON_DEVICE = 1u << 0;
+inline constexpr ze_memory_access_attribute_t ZE_MEMORY_ACCESS_ATTRIBUTE_NONE = 0u;
+inline constexpr ze_memory_access_attribute_t ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE = 1u;
 
 inline constexpr uint32_t ZE_DEVICE_TYPE_GPU = 1u;
 
@@ -225,6 +233,13 @@ struct ze_group_count_t {
   uint32_t groupCountZ = 1;
 };
 
+struct ze_physical_mem_desc_t {
+  ze_structure_type_t stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+  const void* pNext = nullptr;
+  ze_physical_mem_flags_t flags = 0;
+  size_t size = 0;
+};
+
 // Verify LP64 ABI layout invariants against Level Zero 1.x specification.
 static_assert(sizeof(void*) != 8u || sizeof(ze_device_properties_t) == 368u,
               "ze_device_properties_t size mismatch");
@@ -242,5 +257,7 @@ static_assert(sizeof(void*) != 8u || sizeof(ze_command_queue_group_properties_t)
               "ze_command_queue_group_properties_t size mismatch");
 static_assert(sizeof(void*) != 8u || sizeof(ze_module_desc_t) == 56u,
               "ze_module_desc_t size mismatch");
+static_assert(sizeof(void*) != 8u || sizeof(ze_physical_mem_desc_t) == 32u,
+              "ze_physical_mem_desc_t size mismatch");
 
 }  // namespace kps::keel::catalyst_ze

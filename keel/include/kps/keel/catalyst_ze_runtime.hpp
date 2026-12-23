@@ -104,6 +104,22 @@ struct ZeApiTable {
   ze_result_t (*zeFenceDestroy)(ze_fence_handle_t) = nullptr;
   ze_result_t (*zeFenceHostSynchronize)(ze_fence_handle_t, uint64_t) = nullptr;
   ze_result_t (*zeFenceReset)(ze_fence_handle_t) = nullptr;
+  ze_result_t (*zeVirtualMemQueryPageSize)(
+      ze_context_handle_t, ze_device_handle_t, size_t, size_t*) = nullptr;
+  ze_result_t (*zeVirtualMemReserve)(
+      ze_context_handle_t, const void*, size_t, void**) = nullptr;
+  ze_result_t (*zeVirtualMemFree)(
+      ze_context_handle_t, const void*, size_t) = nullptr;
+  ze_result_t (*zePhysicalMemCreate)(
+      ze_context_handle_t, ze_device_handle_t, ze_physical_mem_desc_t*,
+      ze_physical_mem_handle_t*) = nullptr;
+  ze_result_t (*zePhysicalMemDestroy)(
+      ze_context_handle_t, ze_physical_mem_handle_t) = nullptr;
+  ze_result_t (*zeVirtualMemMap)(
+      ze_context_handle_t, const void*, size_t, ze_physical_mem_handle_t, size_t,
+      ze_memory_access_attribute_t) = nullptr;
+  ze_result_t (*zeVirtualMemUnmap)(
+      ze_context_handle_t, const void*, size_t) = nullptr;
 
   void* dl_handle = nullptr;
 
@@ -213,7 +229,14 @@ inline bool load_ze_api_from_dlopen(ZeApiTable& api, std::string& err) {
       sym(api.zeFenceCreate, "zeFenceCreate") &&
       sym(api.zeFenceDestroy, "zeFenceDestroy") &&
       sym(api.zeFenceHostSynchronize, "zeFenceHostSynchronize") &&
-      sym(api.zeFenceReset, "zeFenceReset");
+      sym(api.zeFenceReset, "zeFenceReset") &&
+      sym(api.zeVirtualMemQueryPageSize, "zeVirtualMemQueryPageSize", false) &&
+      sym(api.zeVirtualMemReserve, "zeVirtualMemReserve", false) &&
+      sym(api.zeVirtualMemFree, "zeVirtualMemFree", false) &&
+      sym(api.zePhysicalMemCreate, "zePhysicalMemCreate", false) &&
+      sym(api.zePhysicalMemDestroy, "zePhysicalMemDestroy", false) &&
+      sym(api.zeVirtualMemMap, "zeVirtualMemMap", false) &&
+      sym(api.zeVirtualMemUnmap, "zeVirtualMemUnmap", false);
   if (!ok) {
     ::dlclose(h);
     api = ZeApiTable{};
@@ -1024,6 +1047,90 @@ class ZeRuntime {
     allocated_device_bytes_ = (allocated_device_bytes_ >= bytes) ? (allocated_device_bytes_ - bytes) : 0u;
   }
 
+  [[nodiscard]] bool vmm_symbols_loaded() const noexcept {
+    return api_.zeVirtualMemQueryPageSize && api_.zeVirtualMemReserve &&
+           api_.zeVirtualMemFree && api_.zePhysicalMemCreate && api_.zePhysicalMemDestroy &&
+           api_.zeVirtualMemMap && api_.zeVirtualMemUnmap;
+  }
+
+  [[nodiscard]] size_t vmm_granularity() const noexcept {
+    if (!initialized_ || !vmm_symbols_loaded()) return 0u;
+    size_t ps = 0u;
+    if (api_.zeVirtualMemQueryPageSize(context_, dev_.device, 2ull << 20, &ps) != ZE_RESULT_SUCCESS) {
+      return 0u;
+    }
+    return ps;
+  }
+
+  [[nodiscard]] bool vmm_available() const noexcept { return vmm_granularity() > 0u; }
+
+  bool vmm_reserve(size_t bytes, uint64_t& out_va, std::string& err) {
+    out_va = 0u;
+    if (!initialized_ || !vmm_symbols_loaded() || bytes == 0u) {
+      err = "Catalyst-ZE: vmm_reserve invalid state or zero bytes";
+      return false;
+    }
+    void* ptr = nullptr;
+    const ze_result_t rc = api_.zeVirtualMemReserve(context_, nullptr, bytes, &ptr);
+    if (rc != ZE_RESULT_SUCCESS || !ptr) {
+      err = "Catalyst-ZE: zeVirtualMemReserve(" + std::to_string(bytes) +
+            " B) failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    out_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    return true;
+  }
+
+  void vmm_free_va(uint64_t va, size_t bytes) noexcept {
+    if (va && bytes && context_ && api_.zeVirtualMemFree) {
+      (void)api_.zeVirtualMemFree(
+          context_, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), bytes);
+    }
+  }
+
+  bool vmm_map_chunk(uint64_t va, size_t bytes, ze_physical_mem_handle_t& out_pmem, std::string& err) {
+    out_pmem = nullptr;
+    if (!initialized_ || !vmm_symbols_loaded() || !va || bytes == 0u) {
+      err = "Catalyst-ZE: vmm_map_chunk invalid state";
+      return false;
+    }
+    ze_physical_mem_desc_t desc{};
+    desc.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+    desc.flags = ZE_PHYSICAL_MEM_FLAG_ALLOCATE_ON_DEVICE;
+    desc.size = bytes;
+    ze_physical_mem_handle_t pmem = nullptr;
+    ze_result_t rc = api_.zePhysicalMemCreate(context_, dev_.device, &desc, &pmem);
+    if (rc != ZE_RESULT_SUCCESS || !pmem) {
+      err = "Catalyst-ZE: zePhysicalMemCreate(" + std::to_string(bytes) +
+            " B) failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    rc = api_.zeVirtualMemMap(
+        context_, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), bytes,
+        pmem, 0u, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+    if (rc != ZE_RESULT_SUCCESS) {
+      (void)api_.zePhysicalMemDestroy(context_, pmem);
+      err = "Catalyst-ZE: zeVirtualMemMap(" + std::to_string(bytes) +
+            " B) failed: " + detail::ze_result_hex(rc);
+      return false;
+    }
+    out_pmem = pmem;
+    track_device_alloc(bytes);
+    return true;
+  }
+
+  void vmm_unmap_chunk(uint64_t va, size_t bytes, ze_physical_mem_handle_t pmem) noexcept {
+    if (!context_) return;
+    if (va && bytes && api_.zeVirtualMemUnmap) {
+      (void)api_.zeVirtualMemUnmap(
+          context_, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), bytes);
+    }
+    if (pmem && api_.zePhysicalMemDestroy) {
+      (void)api_.zePhysicalMemDestroy(context_, pmem);
+    }
+    track_device_free(bytes);
+  }
+
  private:
   static constexpr size_t kHostStagingBytes = 256u * 1024u;
   ZeApiTable api_{};
@@ -1037,6 +1144,145 @@ class ZeRuntime {
   ze_fence_handle_t sync_fence_ = nullptr;
   ZeCommandList sync_cl_{};
   ZeDeviceBuffer host_staging_{};
+};
+
+// Contiguous virtual address reservation backed on demand by physical Level Zero pages.
+class ZeElasticKvBand {
+ public:
+  ZeElasticKvBand() = default;
+  ~ZeElasticKvBand() { shutdown(); }
+
+  ZeElasticKvBand(const ZeElasticKvBand&) = delete;
+  ZeElasticKvBand& operator=(const ZeElasticKvBand&) = delete;
+
+  static constexpr size_t align_up(size_t v, size_t a) noexcept {
+    return (a == 0u) ? v : ((v + a - 1u) & ~(a - 1u));
+  }
+
+  [[nodiscard]] bool init(
+      ZeRuntime* rt,
+      size_t n_layers,
+      size_t layer_stride_bytes,
+      size_t requested_page_bytes,
+      std::string& err) {
+    shutdown();
+    if (!rt || !rt->vmm_available()) {
+      err = "ZeElasticKvBand: Level Zero VMM not available";
+      return false;
+    }
+    const size_t gran = rt->vmm_granularity();
+    page_bytes_ = align_up(std::max(requested_page_bytes, gran), gran);
+    layer_stride_ = align_up(layer_stride_bytes, page_bytes_);
+    n_layers_ = n_layers;
+    n_pages_ = (layer_stride_ + page_bytes_ - 1u) / page_bytes_;
+    total_half_bytes_ = n_layers_ * layer_stride_;
+    rt_ = rt;
+
+    if (!rt_->vmm_reserve(total_half_bytes_, k_va_, err)) return false;
+    if (!rt_->vmm_reserve(total_half_bytes_, v_va_, err)) {
+      rt_->vmm_free_va(k_va_, total_half_bytes_);
+      k_va_ = 0u;
+      return false;
+    }
+    k_handles_.assign(n_pages_ * n_layers_, nullptr);
+    v_handles_.assign(n_pages_ * n_layers_, nullptr);
+    page_backed_.assign(n_pages_, 0u);
+    resident_bytes_ = 0u;
+    return true;
+  }
+
+  [[nodiscard]] bool ensure_page(size_t page_idx, std::string& err) {
+    if (page_idx >= n_pages_) {
+      err = "ZeElasticKvBand: page_idx out of range";
+      return false;
+    }
+    if (page_backed_[page_idx]) return true;
+    for (size_t l = 0u; l < n_layers_; ++l) {
+      const size_t off = l * layer_stride_ + page_idx * page_bytes_;
+      const size_t slot = page_idx * n_layers_ + l;
+      if (!rt_->vmm_map_chunk(k_va_ + off, page_bytes_, k_handles_[slot], err) ||
+          !rt_->vmm_map_chunk(v_va_ + off, page_bytes_, v_handles_[slot], err)) {
+        for (size_t rl = 0u; rl <= l; ++rl) {
+          const size_t roff = rl * layer_stride_ + page_idx * page_bytes_;
+          const size_t rslot = page_idx * n_layers_ + rl;
+          if (k_handles_[rslot]) {
+            rt_->vmm_unmap_chunk(k_va_ + roff, page_bytes_, k_handles_[rslot]);
+            k_handles_[rslot] = nullptr;
+          }
+          if (v_handles_[rslot]) {
+            rt_->vmm_unmap_chunk(v_va_ + roff, page_bytes_, v_handles_[rslot]);
+            v_handles_[rslot] = nullptr;
+          }
+        }
+        return false;
+      }
+    }
+    page_backed_[page_idx] = 1u;
+    resident_bytes_ += 2u * n_layers_ * page_bytes_;
+    return true;
+  }
+
+  void release(size_t page_idx) noexcept {
+    if (!rt_ || page_idx >= n_pages_ || !page_backed_[page_idx]) return;
+    for (size_t l = 0u; l < n_layers_; ++l) {
+      const size_t off = l * layer_stride_ + page_idx * page_bytes_;
+      const size_t slot = page_idx * n_layers_ + l;
+      if (k_handles_[slot]) {
+        rt_->vmm_unmap_chunk(k_va_ + off, page_bytes_, k_handles_[slot]);
+        k_handles_[slot] = nullptr;
+      }
+      if (v_handles_[slot]) {
+        rt_->vmm_unmap_chunk(v_va_ + off, page_bytes_, v_handles_[slot]);
+        v_handles_[slot] = nullptr;
+      }
+    }
+    page_backed_[page_idx] = 0u;
+    const size_t dec = 2u * n_layers_ * page_bytes_;
+    resident_bytes_ = (resident_bytes_ >= dec) ? (resident_bytes_ - dec) : 0u;
+  }
+
+  void shutdown() noexcept {
+    if (rt_) {
+      for (size_t p = 0u; p < n_pages_; ++p) release(p);
+      if (k_va_) rt_->vmm_free_va(k_va_, total_half_bytes_);
+      if (v_va_) rt_->vmm_free_va(v_va_, total_half_bytes_);
+    }
+    rt_ = nullptr;
+    k_va_ = 0u;
+    v_va_ = 0u;
+    n_layers_ = 0u;
+    layer_stride_ = 0u;
+    page_bytes_ = 0u;
+    n_pages_ = 0u;
+    total_half_bytes_ = 0u;
+    resident_bytes_ = 0u;
+    k_handles_.clear();
+    v_handles_.clear();
+    page_backed_.clear();
+  }
+
+  [[nodiscard]] bool initialized() const noexcept { return rt_ != nullptr && k_va_ != 0u && v_va_ != 0u; }
+  [[nodiscard]] uint64_t k_va() const noexcept { return k_va_; }
+  [[nodiscard]] uint64_t v_va() const noexcept { return v_va_; }
+  [[nodiscard]] size_t layer_stride() const noexcept { return layer_stride_; }
+  [[nodiscard]] size_t page_bytes() const noexcept { return page_bytes_; }
+  [[nodiscard]] size_t n_pages() const noexcept { return n_pages_; }
+  [[nodiscard]] size_t reserved_bytes() const noexcept { return 2u * total_half_bytes_; }
+  [[nodiscard]] size_t resident_bytes() const noexcept { return resident_bytes_; }
+
+ private:
+  ZeRuntime* rt_ = nullptr;
+  uint64_t k_va_ = 0u;
+  uint64_t v_va_ = 0u;
+  size_t n_layers_ = 0u;
+  size_t layer_stride_ = 0u;
+  size_t page_bytes_ = 0u;
+  size_t n_pages_ = 0u;
+  size_t total_half_bytes_ = 0u;
+  size_t resident_bytes_ = 0u;
+  std::vector<ze_physical_mem_handle_t> k_handles_{};
+  std::vector<ze_physical_mem_handle_t> v_handles_{};
+  std::vector<uint8_t> page_backed_{};
 };
 
 }  // namespace kps::keel::catalyst_ze

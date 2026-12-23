@@ -16,9 +16,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
 // ---------------------------------------------------------------------------
-// 1. Q8_0 SOA x Q8_1 GEMV M=1 Using Native Xe2 XMX DPAS.8x1
-//    Grid: (ceil(N/16), 1, 1), Local: 128 (8 simd16 subgroups split K).
-//    Each lane owns 1 output row n = tr*16 + lane, reads 32B/block via uint4x2.
+// 1. Q8_0 SOA x Q8_1 GEMV M=1 — K-Coalesced uint4 Bursts (0 SLM, 0 Barriers!)
+//    Grid: (ceil(N/16), 1, 1), Local: 128 (8 simd16 subgroups x 2 rows = 16 rows/WG).
+//    All 16 lanes sweep contiguous 256B chunks (8 Q8_0 blocks = 4 x 64B cachelines),
+//    sharing X_qs/X_d across both rows with 100% cacheline utilization.
 // ---------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_hearth_q8_0_gemv_m1(
@@ -32,39 +33,44 @@ __kernel void k_hearth_q8_0_gemv_m1(
     int N,
     int K,
     int add_residual) {
-  int n0 = (int)get_group_id(0) * 16;
-  if (n0 >= N) return;
   int tid = (int)get_local_id(0);
   int sg = tid >> 4;
   int lane = tid & 15;
-  int gn = n0 + lane;
-  int active = (gn < N);
+  int r0 = (int)get_group_id(0) * 16 + (sg << 1);
+  int has0 = (r0 < N);
+  if (!has0) return;
+  int r1 = r0 + 1;
+  int has1 = (r1 < N);
   int nblk = K >> 5;
-  __global const uint4* wq4 =
-      active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
-  __global const ushort* wd =
-      active ? (W_d + (size_t)gn * (size_t)d_row_stride) : 0;
-  __global const ushort* x_u16 = (__global const ushort*)X_qs;
+  int n16 = K >> 4;
+  __global const uint4* w0_4 = (__global const uint4*)(W_qs + (size_t)r0 * (size_t)K);
+  __global const uint4* w1_4 = has1 ? (__global const uint4*)(W_qs + (size_t)r1 * (size_t)K) : 0;
+  __global const ushort* d0 = W_d + (size_t)r0 * (size_t)d_row_stride;
+  __global const ushort* d1 = has1 ? (W_d + (size_t)r1 * (size_t)d_row_stride) : 0;
+  __global const uint4* x4 = (__global const uint4*)X_qs;
 
-  float acc = 0.0f;
-  if (active) {
-    __attribute__((opencl_unroll_hint(1)))
-    for (int b = sg; b < nblk; b += 8) {
-      ushort ax = x_u16[(b << 4) + lane];
-      uint4 lo = wq4[(b << 1) + 0];
-      uint4 hi = wq4[(b << 1) + 1];
-      int isum = intel_sub_group_i8_i8_matrix_mad_k32(as_short(ax), as_int8((uint8)(lo, hi)), 0);
-      acc = fma(ze_f16_to_f32(wd[b]) * X_d[b], (float)isum, acc);
+  float acc0 = 0.0f, acc1 = 0.0f;
+  __attribute__((opencl_unroll_hint(1)))
+  for (int i = lane; i < n16; i += 16) {
+    int b = i >> 1;
+    uint4 xv = x4[i];
+    float xd = X_d[b];
+    int dp0 = ze_sdot16(w0_4[i], xv);
+    acc0 = fma(ze_f16_to_f32(d0[b]) * xd, (float)dp0, acc0);
+    if (has1) {
+      int dp1 = ze_sdot16(w1_4[i], xv);
+      acc1 = fma(ze_f16_to_f32(d1[b]) * xd, (float)dp1, acc1);
     }
   }
-  __local float s_red[8][16];
-  s_red[sg][lane] = acc;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg == 0 && active) {
-    float tot = s_red[0][lane] + s_red[1][lane] + s_red[2][lane] + s_red[3][lane]
-              + s_red[4][lane] + s_red[5][lane] + s_red[6][lane] + s_red[7][lane]
-              + (bias ? bias[gn] : 0.0f);
-    Y[gn] = add_residual ? (Y[gn] + tot) : tot;
+  acc0 = sub_group_reduce_add(acc0);
+  if (has1) acc1 = sub_group_reduce_add(acc1);
+  if (lane == 0) {
+    float v0 = acc0 + (bias ? bias[r0] : 0.0f);
+    Y[r0] = add_residual ? (Y[r0] + v0) : v0;
+    if (has1) {
+      float v1 = acc1 + (bias ? bias[r1] : 0.0f);
+      Y[r1] = add_residual ? (Y[r1] + v1) : v1;
+    }
   }
 }
 
