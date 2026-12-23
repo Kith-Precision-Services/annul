@@ -164,6 +164,60 @@ inline void build_t16_codebook_f32x2(std::vector<float>& out_f32) {
   }
 }
 
+// Shared 8-tile bitstream -> SIMD32 MSB-first plane packer (`uint32_t planes[b_bits][32]`).
+// Used by both EXL3T16 (zero-overhead repack) and EXL3I8 (16B-aligned ksup repack).
+inline void pack_exl3_ksup_planes_simd32(
+    const uint8_t* const tile_pays[8],
+    const bool tile_active[8],
+    uint8_t b_bits,
+    uint32_t* dst_planes) noexcept {
+  const uint32_t sym_mask = (1u << b_bits) - 1u;
+  const size_t pay_bytes = 16u * static_cast<size_t>(b_bits);
+  uint32_t msb_tile_lane[8][32];
+  for (size_t s = 0; s < 8u; ++s) {
+    if (!tile_active[s]) {
+      std::memset(msb_tile_lane[s], 0, sizeof(msb_tile_lane[s]));
+      continue;
+    }
+    const uint8_t* pay = tile_pays[s];
+    for (uint32_t lane = 0; lane < 32u; ++lane) {
+      const uint32_t chunk_k = ((lane & 15u) << 1u) | (lane >> 4u);
+      const size_t bit0 = static_cast<size_t>(chunk_k) * (4u * static_cast<size_t>(b_bits));
+      const size_t byte0 = bit0 >> 3u;
+      const uint32_t sh0 = static_cast<uint32_t>(bit0 & 7u);
+      uint64_t raw64 = 0u;
+      const size_t n_copy = std::min<size_t>(8u, pay_bytes - byte0);
+      std::memcpy(&raw64, pay + byte0, n_copy);
+      const uint32_t raw_m = static_cast<uint32_t>(raw64 >> sh0);
+      const uint32_t sym0 = (raw_m >> (0u * b_bits)) & sym_mask;
+      const uint32_t sym1 = (raw_m >> (1u * b_bits)) & sym_mask;
+      const uint32_t sym2 = (raw_m >> (2u * b_bits)) & sym_mask;
+      const uint32_t sym3 = (raw_m >> (3u * b_bits)) & sym_mask;
+      msb_tile_lane[s][lane] =
+          (sym0 << (3u * b_bits)) |
+          (sym1 << (2u * b_bits)) |
+          (sym2 << (1u * b_bits)) |
+          sym3;
+    }
+  }
+  for (uint32_t lane = 0; lane < 32u; ++lane) {
+    uint32_t lw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    for (uint32_t s = 0; s < 8u; ++s) {
+      const uint32_t cm = msb_tile_lane[s][lane];
+      const uint32_t bpos = s * (4u * b_bits);
+      const uint32_t wi = bpos >> 5u;
+      const uint32_t sh = bpos & 31u;
+      lw[wi] |= (cm << sh);
+      if (sh > 0u && (sh + 4u * b_bits) > 32u) {
+        lw[wi + 1u] |= (cm >> (32u - sh));
+      }
+    }
+    for (uint32_t p = 0; p < b_bits; ++p) {
+      dst_planes[p * 32u + lane] = lw[p];
+    }
+  }
+}
+
 // Lossless, zero-byte-overhead (`total_tiles_bytes` identical!) on-load repacker from serial GGUF
 // EXL3T16 tiles into 16-byte-aligned `K_SUPER=8` (`128` K-col) SIMD32 MSB-first lane planes:
 //   `[uint16_t sc_h[8] (16 B)] + [uint32_t planes[b_bits][32] (128 * b_bits B)]`
@@ -179,8 +233,6 @@ inline void repack_exl3t16_simd32_k8_rows(
   const size_t n_ksup = tiles_c >> 3u;
   const size_t tile_bytes = 2u + 16u * static_cast<size_t>(b_bits);
   const size_t ksup_bytes = 8u * tile_bytes;
-  const uint32_t sym_mask = (1u << b_bits) - 1u;
-  const size_t pay_bytes = 16u * static_cast<size_t>(b_bits);
 
   for (int32_t tr = tr_beg; tr < tr_end; ++tr) {
     const uint8_t* src_row = src_tiles + static_cast<size_t>(tr) * tiles_c * tile_bytes;
@@ -188,60 +240,78 @@ inline void repack_exl3t16_simd32_k8_rows(
     for (size_t ks = 0; ks < n_ksup; ++ks) {
       uint8_t* dst_ks = dst_row + ks * ksup_bytes;
       uint16_t sc_arr[8];
-      uint32_t msb_tile_lane[8][32];
+      const uint8_t* tile_pays[8];
+      bool tile_active[8];
       for (size_t s = 0; s < 8u; ++s) {
         const uint8_t* st = src_row + (ks * 8u + s) * tile_bytes;
         uint16_t sc_h = 0;
         std::memcpy(&sc_h, st, 2u);
         sc_arr[s] = sc_h;
-        if ((sc_h & 0x7FFFu) == 0u) {
-          std::memset(msb_tile_lane[s], 0, sizeof(msb_tile_lane[s]));
-          continue;
-        }
-        const uint8_t* pay = st + 2u;
-        for (uint32_t lane = 0; lane < 32u; ++lane) {
-          const uint32_t chunk_k = ((lane & 15u) << 1u) | (lane >> 4u);
-          const size_t bit0 = static_cast<size_t>(chunk_k) * (4u * static_cast<size_t>(b_bits));
-          const size_t byte0 = bit0 >> 3u;
-          const uint32_t sh0 = static_cast<uint32_t>(bit0 & 7u);
-          uint64_t raw64 = 0u;
-          const size_t n_copy = std::min<size_t>(8u, pay_bytes - byte0);
-          std::memcpy(&raw64, pay + byte0, n_copy);
-          const uint32_t raw_m = static_cast<uint32_t>(raw64 >> sh0);
-          const uint32_t sym0 = (raw_m >> (0u * b_bits)) & sym_mask;
-          const uint32_t sym1 = (raw_m >> (1u * b_bits)) & sym_mask;
-          const uint32_t sym2 = (raw_m >> (2u * b_bits)) & sym_mask;
-          const uint32_t sym3 = (raw_m >> (3u * b_bits)) & sym_mask;
-          msb_tile_lane[s][lane] =
-              (sym0 << (3u * b_bits)) |
-              (sym1 << (2u * b_bits)) |
-              (sym2 << (1u * b_bits)) |
-              sym3;
-        }
+        tile_pays[s] = st + 2u;
+        tile_active[s] = ((sc_h & 0x7FFFu) != 0u);
       }
       std::memcpy(dst_ks, sc_arr, 16u);
-      uint32_t* dst_planes = reinterpret_cast<uint32_t*>(dst_ks + 16u);
-      for (uint32_t lane = 0; lane < 32u; ++lane) {
-        uint32_t lw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-        for (uint32_t s = 0; s < 8u; ++s) {
-          const uint32_t cm = msb_tile_lane[s][lane];
-          const uint32_t bpos = s * (4u * b_bits);
-          const uint32_t wi = bpos >> 5u;
-          const uint32_t sh = bpos & 31u;
-          lw[wi] |= (cm << sh);
-          if (sh > 0u && (sh + 4u * b_bits) > 32u) {
-            lw[wi + 1u] |= (cm >> (32u - sh));
-          }
-        }
-        for (uint32_t p = 0; p < b_bits; ++p) {
-          dst_planes[p * 32u + lane] = lw[p];
-        }
-      }
+      pack_exl3_ksup_planes_simd32(
+          tile_pays, tile_active, b_bits, reinterpret_cast<uint32_t*>(dst_ks + 16u));
     }
   }
 }
 
+// On-load repacker from serial GGUF EXL3I8 ksup blocks (`[f32 d_ksup (4B)] + [8 * 16*b_bits B]`)
+// into 16-byte-aligned SIMD32 MSB-first lane planes matching `Exl3KSupWords<B_BITS>`:
+//   `[float d_ksup, uint32_t pad[3] (16 B)] + [uint32_t planes[b_bits][32] (128 * b_bits B)]`.
+inline void repack_exl3i8_simd32_k8_rows(
+    const uint8_t* src_ksup,
+    uint8_t* dst_ksup,
+    int32_t in_dim,
+    uint8_t b_bits,
+    int32_t tr_beg,
+    int32_t tr_end) noexcept {
+  const size_t n_ksup = static_cast<size_t>(in_dim) >> 7u;
+  const size_t pay_bytes = 16u * static_cast<size_t>(b_bits);
+  const size_t src_ksup_bytes = 4u + 8u * pay_bytes;
+  const size_t dst_ksup_bytes = 16u + 8u * pay_bytes;
+
+  for (int32_t tr = tr_beg; tr < tr_end; ++tr) {
+    const uint8_t* src_row = src_ksup + static_cast<size_t>(tr) * n_ksup * src_ksup_bytes;
+    uint8_t* dst_row = dst_ksup + static_cast<size_t>(tr) * n_ksup * dst_ksup_bytes;
+    for (size_t ks = 0; ks < n_ksup; ++ks) {
+      const uint8_t* sk = src_row + ks * src_ksup_bytes;
+      uint8_t* dk = dst_row + ks * dst_ksup_bytes;
+      float d_ksup = 0.0f;
+      std::memcpy(&d_ksup, sk, 4u);
+      const bool active = (d_ksup != 0.0f) && std::isfinite(d_ksup);
+      const uint32_t hdr[4] = {0u, 0u, 0u, 0u};
+      std::memcpy(dk, hdr, 16u);
+      std::memcpy(dk, &d_ksup, 4u);
+      const uint8_t* tile_pays[8];
+      bool tile_active[8];
+      for (size_t s = 0; s < 8u; ++s) {
+        tile_pays[s] = sk + 4u + s * pay_bytes;
+        tile_active[s] = active;
+      }
+      pack_exl3_ksup_planes_simd32(
+          tile_pays, tile_active, b_bits, reinterpret_cast<uint32_t*>(dk + 16u));
+    }
+  }
+}
+
+// Folds `svh_bits` sign (`0 -> +1, 1 -> -1`) with per-row FP32 scale `row_scale_f32` on load.
+inline void fold_exl3i8_svh_scale_f32(
+    const uint8_t* svh_bits,
+    const uint8_t* row_scale_raw,
+    int32_t out_dim,
+    float* dst_svh_scale) noexcept {
+  for (int32_t i = 0; i < out_dim; ++i) {
+    float rs = 0.0f;
+    std::memcpy(&rs, row_scale_raw + static_cast<size_t>(i) * 4u, 4u);
+    const float sgn = ((svh_bits[i >> 3] >> (i & 7)) & 1u) ? -1.0f : 1.0f;
+    dst_svh_scale[i] = sgn * rs;
+  }
+}
+
 struct Exl3ParsedHeader {
+  bool is_i8 = false;
   int32_t out_dim = 0;
   int32_t in_dim = 0;
   uint8_t b_bits = 0;
@@ -253,10 +323,89 @@ struct Exl3ParsedHeader {
   size_t suh_bytes = 0;
   size_t svh_off = 0;
   size_t svh_bytes = 0;
+  size_t row_scale_off = 0;
+  size_t row_scale_bytes = 0;
   size_t tiles_off = 0;
   size_t tile_bytes = 0;
   size_t total_tiles_bytes = 0;
+  size_t repacked_tiles_bytes = 0;
 };
+
+[[nodiscard]] inline bool is_exl3i8_magic(const uint8_t* bytes, size_t len) noexcept {
+  return bytes != nullptr && len >= 24u && std::memcmp(bytes, "EXL3I8\0\0", 8u) == 0;
+}
+
+[[nodiscard]] inline bool parse_exl3i8_header(
+    const uint8_t* bytes,
+    size_t len,
+    Exl3ParsedHeader& out,
+    std::string& err) {
+  if (!is_exl3i8_magic(bytes, len)) {
+    err = "invalid EXL3I8 magic header";
+    return false;
+  }
+  uint32_t out_d = 0, in_d = 0;
+  uint16_t had_in = 0, had_out = 0, pad_delta = 0;
+  std::memcpy(&out_d, bytes + 8u, 4u);
+  std::memcpy(&in_d, bytes + 12u, 4u);
+  const uint8_t b = bytes[16u];
+  const uint8_t l = bytes[17u];
+  std::memcpy(&had_in, bytes + 18u, 2u);
+  std::memcpy(&had_out, bytes + 20u, 2u);
+  std::memcpy(&pad_delta, bytes + 22u, 2u);
+
+  if (out_d == 0u || in_d == 0u || (out_d % 16u) != 0u || (in_d % 16u) != 0u) {
+    err = "EXL3I8 matrix dims must be positive multiples of 16";
+    return false;
+  }
+  if (b < 4u || b > 8u || l != 12u) {
+    err = "EXL3I8 requires b_bits in 4..8 and l_bits == 12";
+    return false;
+  }
+  if (had_in == 0u) had_in = 128u;
+  if (had_out == 0u) had_out = 128u;
+  if (had_in != 128u || had_out != 128u || (in_d % 128u) != 0u || (out_d % 128u) != 0u) {
+    err = "EXL3I8 GPU fast path requires 128-divisible padded dims (had_in=had_out=128)";
+    return false;
+  }
+
+  const size_t suh_b = (static_cast<size_t>(in_d) + 7u) / 8u;
+  const size_t svh_b = (static_cast<size_t>(out_d) + 7u) / 8u;
+  const size_t rs_b = static_cast<size_t>(out_d) * 4u;
+  const size_t n_tiles_r = static_cast<size_t>(out_d) / 16u;
+  const size_t n_ksup = static_cast<size_t>(in_d) / 128u;
+  const size_t src_ksup_b = 4u + 128u * static_cast<size_t>(b);
+  const size_t dst_ksup_b = 16u + 128u * static_cast<size_t>(b);
+  const size_t tiles_b = n_tiles_r * n_ksup * src_ksup_b;
+  const size_t repacked_b = n_tiles_r * n_ksup * dst_ksup_b;
+  const size_t expected = 24u + suh_b + svh_b + rs_b + tiles_b;
+  if (len != expected) {
+    err = "EXL3I8 payload byte length mismatch (got " + std::to_string(len) +
+          ", expected " + std::to_string(expected) + ")";
+    return false;
+  }
+
+  out = Exl3ParsedHeader{};
+  out.is_i8 = true;
+  out.out_dim = static_cast<int32_t>(out_d);
+  out.in_dim = static_cast<int32_t>(in_d);
+  out.b_bits = b;
+  out.l_bits = l;
+  out.had_in_blk = had_in;
+  out.had_out_blk = had_out;
+  out.pad_in_delta = pad_delta;
+  out.suh_off = 24u;
+  out.suh_bytes = suh_b;
+  out.svh_off = 24u + suh_b;
+  out.svh_bytes = svh_b;
+  out.row_scale_off = 24u + suh_b + svh_b;
+  out.row_scale_bytes = rs_b;
+  out.tiles_off = 24u + suh_b + svh_b + rs_b;
+  out.tile_bytes = src_ksup_b;
+  out.total_tiles_bytes = tiles_b;
+  out.repacked_tiles_bytes = repacked_b;
+  return true;
+}
 
 [[nodiscard]] inline bool parse_exl3t16_header(
     const uint8_t* bytes,
@@ -318,6 +467,7 @@ struct Exl3ParsedHeader {
   out.tiles_off = 24u + suh_b + svh_b;
   out.tile_bytes = tile_b;
   out.total_tiles_bytes = tiles_b;
+  out.repacked_tiles_bytes = tiles_b;
   return true;
 }
 
@@ -2780,6 +2930,963 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_copy_cols_f32(
   if (m >= M || c >= cols) return;
   dst[static_cast<size_t>(m) * static_cast<size_t>(dst_stride) + dst_col_off + c] =
       src[static_cast<size_t>(m) * static_cast<size_t>(cols) + c];
+}
+
+// ===========================================================================
+// Mix-A-I8 (`EXL3I8\0\0`, Zero-LUT 6-Field Weighted Irwin-Hall INT8 Trellis)
+// Native `dot4_i8` (M=1, 1 KiB LDS) + `wmma_i32_16x16x16_iu8` (M>1, 8.25 KiB LDS).
+// ===========================================================================
+
+// Exact cross-platform integer pair decode matching Rust / CUDA / Metal bit-for-bit.
+// Symmetric in [-119..+119], mean = 0, analytical variance = 1060.5 (std = 32.5653189759).
+__device__ __forceinline__ uint32_t muse_exl3i8_decode_pair_u16(uint32_t idx12) noexcept {
+  uint32_t h0 = ((idx12 & 0xFFFu) ^ 0xA53u) * 0x9E3779B1u;
+  h0 ^= h0 >> 15u;
+  h0 *= 0x85EBCA77u;
+  const int32_t q0 =
+      7 * static_cast<int32_t>((h0 & 7u) + ((h0 >> 3u) & 7u)) +
+      6 * static_cast<int32_t>(((h0 >> 6u) & 7u) + ((h0 >> 9u) & 7u)) +
+      4 * static_cast<int32_t>(((h0 >> 12u) & 7u) + ((h0 >> 15u) & 7u)) - 119;
+
+  uint32_t h1 = ((idx12 & 0xFFFu) ^ 0x5CAu) * 0xC2B2AE3Du;
+  h1 ^= h1 >> 15u;
+  h1 *= 0x27D4EB2Fu;
+  const int32_t q1 =
+      7 * static_cast<int32_t>((h1 & 7u) + ((h1 >> 3u) & 7u)) +
+      6 * static_cast<int32_t>(((h1 >> 6u) & 7u) + ((h1 >> 9u) & 7u)) +
+      4 * static_cast<int32_t>(((h1 >> 12u) & 7u) + ((h1 >> 15u) & 7u)) - 119;
+
+  return (static_cast<uint32_t>(q0) & 0xFFu) | ((static_cast<uint32_t>(q1) & 0xFFu) << 8u);
+}
+
+__device__ __forceinline__ void muse_exl3i8_decode_t4_i8x8(
+    uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
+    uint32_t& w0, uint32_t& w1) noexcept {
+  w0 = muse_exl3i8_decode_pair_u16(t0) | (muse_exl3i8_decode_pair_u16(t1) << 16u);
+  w1 = muse_exl3i8_decode_pair_u16(t2) | (muse_exl3i8_decode_pair_u16(t3) << 16u);
+}
+
+__device__ __forceinline__ kps::keel::gpu_compat::i32_vec4_t muse_exl3i8_pack_bvec_w32(
+    uint32_t w0, uint32_t w1, int32_t lhi) noexcept {
+  const uint32_t p0 = muse_exl3_swap_lane16(w0);
+  const uint32_t p1 = muse_exl3_swap_lane16(w1);
+  return {
+      static_cast<int32_t>(lhi ? p0 : w0),
+      static_cast<int32_t>(lhi ? p1 : w1),
+      static_cast<int32_t>(lhi ? w0 : p0),
+      static_cast<int32_t>(lhi ? w1 : p1),
+  };
+}
+
+__device__ __forceinline__ void muse_exl3i8_quant_store_wave32(
+    const float4& v,
+    int8_t* __restrict__ x_q8,
+    float* __restrict__ x_d,
+    int32_t m,
+    int32_t blk,
+    int32_t K_pad,
+    int32_t n_ksup,
+    int32_t lane) noexcept {
+  float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+  for (int32_t mask = 16; mask > 0; mask >>= 1) {
+#if defined(__CUDACC__)
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask, 32));
+#else
+    amax = fmaxf(amax, __shfl_xor(amax, mask, 32));
+#endif
+  }
+  const float d = amax * (1.0f / 127.0f);
+  const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  if (lane == 0) {
+    x_d[static_cast<size_t>(m) * static_cast<size_t>(n_ksup) + blk] = d;
+  }
+  const int32_t q0 = max(-127, min(127, __float2int_rn(v.x * inv_d)));
+  const int32_t q1 = max(-127, min(127, __float2int_rn(v.y * inv_d)));
+  const int32_t q2 = max(-127, min(127, __float2int_rn(v.z * inv_d)));
+  const int32_t q3 = max(-127, min(127, __float2int_rn(v.w * inv_d)));
+  const uint32_t pk =
+      (static_cast<uint32_t>(q0) & 0xFFu) |
+      ((static_cast<uint32_t>(q1) & 0xFFu) << 8u) |
+      ((static_cast<uint32_t>(q2) & 0xFFu) << 16u) |
+      ((static_cast<uint32_t>(q3) & 0xFFu) << 24u);
+  *reinterpret_cast<uint32_t*>(
+      x_q8 + static_cast<size_t>(m) * static_cast<size_t>(K_pad) + (blk << 7) + (lane << 2)) = pk;
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_exl3i8_prep_x(
+    const float* __restrict__ x_f32,
+    const uint8_t* __restrict__ suh_bits,
+    int8_t* __restrict__ x_q8,
+    float* __restrict__ x_d,
+    int32_t M,
+    int32_t logical_K,
+    int32_t K_pad) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t blk = static_cast<int32_t>(blockIdx.x) * 8 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || (blk << 7) >= K_pad) return;
+
+  const int32_t c0 = (blk << 7) + (lane << 2);
+  const float* xm = x_f32 + static_cast<size_t>(m) * static_cast<size_t>(logical_K);
+  float4 v;
+  v.x = (c0 + 0 < logical_K) ? (xm[c0 + 0] * muse_exl3_sign_at(suh_bits, c0 + 0)) : 0.0f;
+  v.y = (c0 + 1 < logical_K) ? (xm[c0 + 1] * muse_exl3_sign_at(suh_bits, c0 + 1)) : 0.0f;
+  v.z = (c0 + 2 < logical_K) ? (xm[c0 + 2] * muse_exl3_sign_at(suh_bits, c0 + 2)) : 0.0f;
+  v.w = (c0 + 3 < logical_K) ? (xm[c0 + 3] * muse_exl3_sign_at(suh_bits, c0 + 3)) : 0.0f;
+
+  muse_exl3_fwht128_wave32(v, lane);
+  muse_exl3i8_quant_store_wave32(v, x_q8, x_d, m, blk, K_pad, K_pad >> 7, lane);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_exl3i8_prep_x_pair(
+    const float* __restrict__ x_f32,
+    const uint8_t* __restrict__ suh0_bits,
+    const uint8_t* __restrict__ suh1_bits,
+    int8_t* __restrict__ x_q8_0,
+    float* __restrict__ x_d_0,
+    int8_t* __restrict__ x_q8_1,
+    float* __restrict__ x_d_1,
+    int32_t M,
+    int32_t logical_K,
+    int32_t K_pad) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t blk = static_cast<int32_t>(blockIdx.x) * 8 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || (blk << 7) >= K_pad) return;
+
+  const int32_t n_ksup = K_pad >> 7;
+  const int32_t c0 = (blk << 7) + (lane << 2);
+  const float* xm = x_f32 + static_cast<size_t>(m) * static_cast<size_t>(logical_K);
+  float4 raw;
+  raw.x = (c0 + 0 < logical_K) ? xm[c0 + 0] : 0.0f;
+  raw.y = (c0 + 1 < logical_K) ? xm[c0 + 1] : 0.0f;
+  raw.z = (c0 + 2 < logical_K) ? xm[c0 + 2] : 0.0f;
+  raw.w = (c0 + 3 < logical_K) ? xm[c0 + 3] : 0.0f;
+
+  float4 v0;
+  v0.x = (c0 + 0 < logical_K) ? (raw.x * muse_exl3_sign_at(suh0_bits, c0 + 0)) : 0.0f;
+  v0.y = (c0 + 1 < logical_K) ? (raw.y * muse_exl3_sign_at(suh0_bits, c0 + 1)) : 0.0f;
+  v0.z = (c0 + 2 < logical_K) ? (raw.z * muse_exl3_sign_at(suh0_bits, c0 + 2)) : 0.0f;
+  v0.w = (c0 + 3 < logical_K) ? (raw.w * muse_exl3_sign_at(suh0_bits, c0 + 3)) : 0.0f;
+  muse_exl3_fwht128_wave32(v0, lane);
+  muse_exl3i8_quant_store_wave32(v0, x_q8_0, x_d_0, m, blk, K_pad, n_ksup, lane);
+
+  if (x_q8_1 == nullptr || x_d_1 == nullptr) return;
+  const uint4 s0 = *reinterpret_cast<const uint4*>(suh0_bits + (blk << 4));
+  const uint4 s1 = *reinterpret_cast<const uint4*>(suh1_bits + (blk << 4));
+  if (s0.x == s1.x && s0.y == s1.y && s0.z == s1.z && s0.w == s1.w) {
+    muse_exl3i8_quant_store_wave32(v0, x_q8_1, x_d_1, m, blk, K_pad, n_ksup, lane);
+    return;
+  }
+  float4 v1;
+  v1.x = (c0 + 0 < logical_K) ? (raw.x * muse_exl3_sign_at(suh1_bits, c0 + 0)) : 0.0f;
+  v1.y = (c0 + 1 < logical_K) ? (raw.y * muse_exl3_sign_at(suh1_bits, c0 + 1)) : 0.0f;
+  v1.z = (c0 + 2 < logical_K) ? (raw.z * muse_exl3_sign_at(suh1_bits, c0 + 2)) : 0.0f;
+  v1.w = (c0 + 3 < logical_K) ? (raw.w * muse_exl3_sign_at(suh1_bits, c0 + 3)) : 0.0f;
+  muse_exl3_fwht128_wave32(v1, lane);
+  muse_exl3i8_quant_store_wave32(v1, x_q8_1, x_d_1, m, blk, K_pad, n_ksup, lane);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_exl3i8_swiglu_prep_x(
+    const float* __restrict__ gu,
+    const uint8_t* __restrict__ suh_bits,
+    float* __restrict__ out_sw_f32,
+    int8_t* __restrict__ x_q8,
+    float* __restrict__ x_d,
+    int32_t M,
+    int32_t logical_H,
+    int32_t H_pad) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t blk = static_cast<int32_t>(blockIdx.x) * 8 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || (blk << 7) >= H_pad) return;
+
+  const int32_t c0 = (blk << 7) + (lane << 2);
+  const float* row = gu + static_cast<size_t>(m) * static_cast<size_t>(2 * logical_H);
+  float4 sw = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (c0 + 3 < logical_H) {
+    const float4 g = *reinterpret_cast<const float4*>(row + c0);
+    const float4 u = *reinterpret_cast<const float4*>(row + logical_H + c0);
+    sw.x = muse_silu(g.x) * u.x;
+    sw.y = muse_silu(g.y) * u.y;
+    sw.z = muse_silu(g.z) * u.z;
+    sw.w = muse_silu(g.w) * u.w;
+    if (out_sw_f32 != nullptr) {
+      *reinterpret_cast<float4*>(
+          out_sw_f32 + static_cast<size_t>(m) * static_cast<size_t>(logical_H) + c0) = sw;
+    }
+  } else {
+    float* sw_row = out_sw_f32 ? (out_sw_f32 + static_cast<size_t>(m) * static_cast<size_t>(logical_H)) : nullptr;
+    if (c0 + 0 < logical_H) { sw.x = muse_silu(row[c0 + 0]) * row[logical_H + c0 + 0]; if (sw_row) sw_row[c0 + 0] = sw.x; }
+    if (c0 + 1 < logical_H) { sw.y = muse_silu(row[c0 + 1]) * row[logical_H + c0 + 1]; if (sw_row) sw_row[c0 + 1] = sw.y; }
+    if (c0 + 2 < logical_H) { sw.z = muse_silu(row[c0 + 2]) * row[logical_H + c0 + 2]; if (sw_row) sw_row[c0 + 2] = sw.z; }
+    if (c0 + 3 < logical_H) { sw.w = muse_silu(row[c0 + 3]) * row[logical_H + c0 + 3]; if (sw_row) sw_row[c0 + 3] = sw.w; }
+  }
+
+  float4 v;
+  v.x = (c0 + 0 < logical_H) ? (sw.x * muse_exl3_sign_at(suh_bits, c0 + 0)) : 0.0f;
+  v.y = (c0 + 1 < logical_H) ? (sw.y * muse_exl3_sign_at(suh_bits, c0 + 1)) : 0.0f;
+  v.z = (c0 + 2 < logical_H) ? (sw.z * muse_exl3_sign_at(suh_bits, c0 + 2)) : 0.0f;
+  v.w = (c0 + 3 < logical_H) ? (sw.w * muse_exl3_sign_at(suh_bits, c0 + 3)) : 0.0f;
+
+  muse_exl3_fwht128_wave32(v, lane);
+  muse_exl3i8_quant_store_wave32(v, x_q8, x_d, m, blk, H_pad, H_pad >> 7, lane);
+}
+
+// ---------------------------------------------------------------------------
+// EXL3I8 M=1 GEMV: Zero LUT LDS (`1 KiB` total `s_part[8][32]`), `dot4_i8` (`sudot4`/`__dp4a`).
+// ---------------------------------------------------------------------------
+template <int B_BITS, int S>
+__device__ __forceinline__ void muse_exl3i8_gemv_tile(
+    const Exl3KSupWords<B_BITS>& kw,
+    const uint2& xq,
+    int32_t lhi,
+    int32_t prev_hw_lane,
+    int32_t& iz) noexcept {
+  const uint32_t curr_msb = muse_exl3_extract_tile_msb<B_BITS, S>(kw.pw);
+  const uint32_t prev_msb = muse_exl3_prev_chunk_msb(curr_msb, lhi, prev_hw_lane);
+  uint32_t t0, t1, t2, t3;
+  muse_exl3_unpack_msb_trans4<B_BITS, 12>(prev_msb, curr_msb, 12, t0, t1, t2, t3);
+  uint32_t w0, w1;
+  muse_exl3i8_decode_t4_i8x8(t0, t1, t2, t3, w0, w1);
+  iz = kps::keel::gpu_compat::dot4_i8(w0, xq.x, iz);
+  iz = kps::keel::gpu_compat::dot4_i8(w1, xq.y, iz);
+}
+
+template <int B_BITS>
+__device__ __forceinline__ void muse_exl3i8_gemv_m1_2row_ksup(
+    const uint8_t* __restrict__ row_ks0,
+    const uint8_t* __restrict__ row_ks1,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_d,
+    int32_t n_ksup,
+    int32_t wave,
+    int32_t lane,
+    int32_t lhi,
+    int32_t prev_hw_lane,
+    int32_t half_col,
+    float& acc0,
+    float& acc1) noexcept {
+  constexpr size_t kSupBytes = static_cast<size_t>(16 + 128 * B_BITS);
+  acc0 = 0.0f;
+  acc1 = 0.0f;
+  if (wave >= n_ksup) return;
+
+  Exl3KSupWords<B_BITS> kw0 =
+      muse_exl3_load_ksup<B_BITS, true>(row_ks0 + static_cast<size_t>(wave) * kSupBytes, lane);
+  Exl3KSupWords<B_BITS> kw1{};
+  if (row_ks1 != nullptr) {
+    kw1 = muse_exl3_load_ksup<B_BITS, true>(row_ks1 + static_cast<size_t>(wave) * kSupBytes, lane);
+  }
+
+#pragma unroll 1
+  for (int32_t ks = wave; ks < n_ksup; ks += 8) {
+    const Exl3KSupWords<B_BITS> cur0 = kw0;
+    const Exl3KSupWords<B_BITS> cur1 = kw1;
+    if (ks + 8 < n_ksup) {
+      kw0 = muse_exl3_load_ksup<B_BITS, true>(row_ks0 + static_cast<size_t>(ks + 8) * kSupBytes, lane);
+      if (row_ks1 != nullptr) {
+        kw1 = muse_exl3_load_ksup<B_BITS, true>(row_ks1 + static_cast<size_t>(ks + 8) * kSupBytes, lane);
+      }
+    }
+    const float xd_ks = x_d[ks];
+    const float d0 = __uint_as_float(cur0.sc_vec.x);
+    const float d1 = (row_ks1 != nullptr) ? __uint_as_float(cur1.sc_vec.x) : 0.0f;
+    if (d0 == 0.0f && d1 == 0.0f) continue;
+
+    const int8_t* x_base = x_q8 + (ks << 7) + half_col;
+    const uint2 x0 = *reinterpret_cast<const uint2*>(x_base + 0 * 16);
+    const uint2 x1 = *reinterpret_cast<const uint2*>(x_base + 1 * 16);
+    const uint2 x2 = *reinterpret_cast<const uint2*>(x_base + 2 * 16);
+    const uint2 x3 = *reinterpret_cast<const uint2*>(x_base + 3 * 16);
+    const uint2 x4 = *reinterpret_cast<const uint2*>(x_base + 4 * 16);
+    const uint2 x5 = *reinterpret_cast<const uint2*>(x_base + 5 * 16);
+    const uint2 x6 = *reinterpret_cast<const uint2*>(x_base + 6 * 16);
+    const uint2 x7 = *reinterpret_cast<const uint2*>(x_base + 7 * 16);
+
+    if (d0 != 0.0f) {
+      int32_t iz0 = 0;
+      muse_exl3i8_gemv_tile<B_BITS, 0>(cur0, x0, lhi, prev_hw_lane, iz0);
+      muse_exl3i8_gemv_tile<B_BITS, 1>(cur0, x1, lhi, prev_hw_lane, iz0);
+      muse_exl3i8_gemv_tile<B_BITS, 2>(cur0, x2, lhi, prev_hw_lane, iz0);
+      muse_exl3i8_gemv_tile<B_BITS, 3>(cur0, x3, lhi, prev_hw_lane, iz0);
+      muse_exl3i8_gemv_tile<B_BITS, 4>(cur0, x4, lhi, prev_hw_lane, iz0);
+      muse_exl3i8_gemv_tile<B_BITS, 5>(cur0, x5, lhi, prev_hw_lane, iz0);
+      muse_exl3i8_gemv_tile<B_BITS, 6>(cur0, x6, lhi, prev_hw_lane, iz0);
+      muse_exl3i8_gemv_tile<B_BITS, 7>(cur0, x7, lhi, prev_hw_lane, iz0);
+      acc0 = fmaf(d0 * xd_ks, static_cast<float>(iz0), acc0);
+    }
+    if (d1 != 0.0f) {
+      int32_t iz1 = 0;
+      muse_exl3i8_gemv_tile<B_BITS, 0>(cur1, x0, lhi, prev_hw_lane, iz1);
+      muse_exl3i8_gemv_tile<B_BITS, 1>(cur1, x1, lhi, prev_hw_lane, iz1);
+      muse_exl3i8_gemv_tile<B_BITS, 2>(cur1, x2, lhi, prev_hw_lane, iz1);
+      muse_exl3i8_gemv_tile<B_BITS, 3>(cur1, x3, lhi, prev_hw_lane, iz1);
+      muse_exl3i8_gemv_tile<B_BITS, 4>(cur1, x4, lhi, prev_hw_lane, iz1);
+      muse_exl3i8_gemv_tile<B_BITS, 5>(cur1, x5, lhi, prev_hw_lane, iz1);
+      muse_exl3i8_gemv_tile<B_BITS, 6>(cur1, x6, lhi, prev_hw_lane, iz1);
+      muse_exl3i8_gemv_tile<B_BITS, 7>(cur1, x7, lhi, prev_hw_lane, iz1);
+      acc1 = fmaf(d1 * xd_ks, static_cast<float>(iz1), acc1);
+    }
+  }
+}
+
+template <int FIXED_B>
+__device__ __forceinline__ void muse_exl3i8_gemv_m1_dispatch(
+    const uint8_t* __restrict__ row_ks0,
+    const uint8_t* __restrict__ row_ks1,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_d,
+    int32_t n_ksup,
+    int32_t b_bits,
+    int32_t wave,
+    int32_t lane,
+    int32_t lhi,
+    int32_t prev_hw_lane,
+    int32_t half_col,
+    float& acc0,
+    float& acc1) noexcept {
+  if constexpr (FIXED_B > 0) {
+    (void)b_bits;
+    muse_exl3i8_gemv_m1_2row_ksup<FIXED_B>(
+        row_ks0, row_ks1, x_q8, x_d, n_ksup, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1);
+  } else {
+    switch (b_bits) {
+      case 4: muse_exl3i8_gemv_m1_2row_ksup<4>(row_ks0, row_ks1, x_q8, x_d, n_ksup, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1); break;
+      case 5: muse_exl3i8_gemv_m1_2row_ksup<5>(row_ks0, row_ks1, x_q8, x_d, n_ksup, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1); break;
+      case 6: muse_exl3i8_gemv_m1_2row_ksup<6>(row_ks0, row_ks1, x_q8, x_d, n_ksup, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1); break;
+      case 7: muse_exl3i8_gemv_m1_2row_ksup<7>(row_ks0, row_ks1, x_q8, x_d, n_ksup, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1); break;
+      default: muse_exl3i8_gemv_m1_2row_ksup<8>(row_ks0, row_ks1, x_q8, x_d, n_ksup, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1); break;
+    }
+  }
+}
+
+template <int FIXED_B>
+__device__ __forceinline__ void muse_exl3i8_gemv_m1_entry(
+    const uint8_t* __restrict__ tiles,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_d,
+    float* __restrict__ y_rot_f32,
+    int32_t N_pad,
+    int32_t K_pad,
+    int32_t b_bits) noexcept {
+  const int32_t tiles_r = N_pad >> 4;
+  const int32_t num_wg_x = (tiles_r + 1) >> 1;
+  if (static_cast<int32_t>(blockIdx.x) >= num_wg_x) return;
+
+  __shared__ float s_part[8][32];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = muse_exl3_wave_id(tid);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t chunk_k = (l16 << 1) | lhi;
+  const int32_t prev_ck = (chunk_k + 31) & 31;
+  const int32_t prev_hw_lane = ((prev_ck & 1) << 4) | (prev_ck >> 1);
+  const int32_t half_col = lhi << 3;
+  const int32_t n_ksup = K_pad >> 7;
+  const int32_t eb = (FIXED_B > 0) ? FIXED_B : b_bits;
+  const size_t row_ks_stride = static_cast<size_t>(n_ksup) * static_cast<size_t>(16 + 128 * eb);
+
+  for (int32_t wg_x = static_cast<int32_t>(blockIdx.x);
+       wg_x < num_wg_x;
+       wg_x += static_cast<int32_t>(gridDim.x)) {
+    const int32_t tr0 = wg_x << 1;
+    const int32_t tr1 = tr0 + 1;
+    const uint8_t* row_ks0 = tiles + static_cast<size_t>(tr0) * row_ks_stride;
+    const uint8_t* row_ks1 = (tr1 < tiles_r) ? (row_ks0 + row_ks_stride) : nullptr;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    muse_exl3i8_gemv_m1_dispatch<FIXED_B>(
+        row_ks0, row_ks1, x_q8, x_d, n_ksup, b_bits, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1);
+#if defined(__CUDACC__)
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 16, 32);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 16, 32);
+#else
+    acc0 += __shfl_xor(acc0, 16, 32);
+    acc1 += __shfl_xor(acc1, 16, 32);
+#endif
+    if (lane < 16) {
+      s_part[wave][lane] = acc0;
+      s_part[wave][16 + lane] = acc1;
+    }
+    __syncthreads();
+    if (tid < 32 && ((tr0 << 4) + tid) < N_pad) {
+      y_rot_f32[(tr0 << 4) + tid] =
+          s_part[0][tid] + s_part[1][tid] + s_part[2][tid] + s_part[3][tid] +
+          s_part[4][tid] + s_part[5][tid] + s_part[6][tid] + s_part[7][tid];
+    }
+    if (wg_x + static_cast<int32_t>(gridDim.x) < num_wg_x) __syncthreads();
+  }
+}
+
+#define ANNUL_DEFINE_EXL3I8_GEMV_M1(NAME, BVAL) \
+  extern "C" __global__ void __launch_bounds__(256, 3) NAME( \
+      const uint8_t* __restrict__ tiles, \
+      const int8_t* __restrict__ x_q8, \
+      const float* __restrict__ x_d, \
+      float* __restrict__ y_rot_f32, \
+      int32_t N_pad, int32_t K_pad, int32_t b_bits) { \
+    muse_exl3i8_gemv_m1_entry<BVAL>(tiles, x_q8, x_d, y_rot_f32, N_pad, K_pad, b_bits); \
+  }
+
+ANNUL_DEFINE_EXL3I8_GEMV_M1(k_muse_exl3i8_b4_gemv_m1, 4)
+ANNUL_DEFINE_EXL3I8_GEMV_M1(k_muse_exl3i8_b5_gemv_m1, 5)
+ANNUL_DEFINE_EXL3I8_GEMV_M1(k_muse_exl3i8_b6_gemv_m1, 6)
+ANNUL_DEFINE_EXL3I8_GEMV_M1(k_muse_exl3i8_b7_gemv_m1, 7)
+ANNUL_DEFINE_EXL3I8_GEMV_M1(k_muse_exl3i8_b8_gemv_m1, 8)
+ANNUL_DEFINE_EXL3I8_GEMV_M1(k_muse_exl3i8_gemv_m1, 0)
+
+#undef ANNUL_DEFINE_EXL3I8_GEMV_M1
+
+// ---------------------------------------------------------------------------
+// EXL3I8 WMMA16 (`2 <= M <= 16`, `2.06 KiB` LDS) & WMMA64-RegB (`M > 16`, `8.25 KiB` LDS):
+//   Native `wmma_i32_16x16x16_iu8<true, true, false>` (2x FP16 WMMA TOPS on gfx1151!).
+// ---------------------------------------------------------------------------
+template <int B_BITS, int S, int M_TILES>
+__device__ __forceinline__ void muse_exl3i8_wmma_tile(
+    const Exl3KSupWords<B_BITS>& kw,
+    const uint4 (*sXq)[8],
+    int32_t m_rem,
+    int32_t l16,
+    int32_t lhi,
+    int32_t prev_hw_lane,
+    kps::keel::gpu_compat::i32_vec8_t& iacc0,
+    kps::keel::gpu_compat::i32_vec8_t& iacc1,
+    kps::keel::gpu_compat::i32_vec8_t& iacc2,
+    kps::keel::gpu_compat::i32_vec8_t& iacc3) noexcept {
+  using kps::keel::gpu_compat::i32_vec4_t;
+  const uint32_t curr_msb = muse_exl3_extract_tile_msb<B_BITS, S>(kw.pw);
+  const uint32_t prev_msb = muse_exl3_prev_chunk_msb(curr_msb, lhi, prev_hw_lane);
+  uint32_t t0, t1, t2, t3;
+  muse_exl3_unpack_msb_trans4<B_BITS, 12>(prev_msb, curr_msb, 12, t0, t1, t2, t3);
+  uint32_t w0, w1;
+  muse_exl3i8_decode_t4_i8x8(t0, t1, t2, t3, w0, w1);
+  const i32_vec4_t b_vec = muse_exl3i8_pack_bvec_w32(w0, w1, lhi);
+  const int32_t col = S ^ (l16 & 7);
+  {
+    const uint4 u = sXq[l16][col];
+    const i32_vec4_t a0 = {static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                           static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
+    iacc0 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a0, b_vec, iacc0);
+  }
+  if constexpr (M_TILES >= 4) {
+    if (m_rem > 16) {
+      const uint4 u = sXq[16 + l16][col];
+      const i32_vec4_t a1 = {static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                             static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
+      iacc1 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a1, b_vec, iacc1);
+    }
+    if (m_rem > 32) {
+      const uint4 u = sXq[32 + l16][col];
+      const i32_vec4_t a2 = {static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                             static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
+      iacc2 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a2, b_vec, iacc2);
+    }
+    if (m_rem > 48) {
+      const uint4 u = sXq[48 + l16][col];
+      const i32_vec4_t a3 = {static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                             static_cast<int32_t>(u.z), static_cast<int32_t>(u.w)};
+      iacc3 = kps::keel::gpu_compat::wmma_i32_16x16x16_iu8<true, true, false>(a3, b_vec, iacc3);
+    }
+  }
+}
+
+__device__ __forceinline__ void muse_exl3i8_rescale_tile(
+    float d_ksup,
+    const float* __restrict__ sXd,
+    int32_t m_off,
+    int32_t lhi,
+    const kps::keel::gpu_compat::i32_vec8_t& iacc,
+    kps::keel::gpu_compat::f32_vec8_t& acc) noexcept {
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    const float s = d_ksup * sXd[m_off + kps::keel::gpu_compat::wmma_row_off(lhi, k)];
+    acc[k] = fmaf(s, static_cast<float>(iacc[k]), acc[k]);
+  }
+}
+
+template <int B_BITS, int M_TILES>
+__device__ __forceinline__ void muse_exl3i8_wmma_ksup_body(
+    const uint8_t* __restrict__ row_ks,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_d,
+    uint4 (*sXq)[8],
+    float* __restrict__ sXd,
+    int32_t m_base,
+    int32_t m_rem,
+    int32_t K_pad,
+    int32_t n_ksup,
+    int32_t tid,
+    int32_t lane,
+    int32_t l16,
+    int32_t lhi,
+    int32_t prev_hw_lane,
+    kps::keel::gpu_compat::f32_vec8_t& acc0,
+    kps::keel::gpu_compat::f32_vec8_t& acc1,
+    kps::keel::gpu_compat::f32_vec8_t& acc2,
+    kps::keel::gpu_compat::f32_vec8_t& acc3) noexcept {
+  constexpr size_t kSupBytes = static_cast<size_t>(16 + 128 * B_BITS);
+  constexpr int32_t kMRows = M_TILES * 16;
+  constexpr int32_t kLoadIters = kMRows / 16;
+  const int32_t c8 = tid & 7;
+  const int32_t mr0 = tid >> 3;
+  const bool has_row = (row_ks != nullptr);
+
+  Exl3KSupWords<B_BITS> kw{};
+  if (has_row && n_ksup > 0) {
+    kw = muse_exl3_load_ksup<B_BITS, true>(row_ks, lane);
+  }
+
+#pragma unroll 1
+  for (int32_t ks = 0; ks < n_ksup; ++ks) {
+    const int32_t gk = (ks << 7) + (c8 << 4);
+#pragma unroll
+    for (int32_t mi = 0; mi < kLoadIters; ++mi) {
+      const int32_t mr = mr0 + (mi << 4);
+      sXq[mr][c8 ^ (mr & 7)] = (mr < m_rem)
+          ? *reinterpret_cast<const uint4*>(
+                x_q8 + static_cast<size_t>(m_base + mr) * static_cast<size_t>(K_pad) + gk)
+          : make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < kMRows) {
+      sXd[tid] = (tid < m_rem)
+          ? x_d[static_cast<size_t>(m_base + tid) * static_cast<size_t>(n_ksup) + ks]
+          : 0.0f;
+    }
+    __syncthreads();
+
+    const Exl3KSupWords<B_BITS> cur = kw;
+    if (has_row && ks + 1 < n_ksup) {
+      kw = muse_exl3_load_ksup<B_BITS, true>(row_ks + static_cast<size_t>(ks + 1) * kSupBytes, lane);
+    }
+
+    if (has_row) {
+      const float d_ksup = __uint_as_float(cur.sc_vec.x);
+      if (d_ksup != 0.0f) {
+        using kps::keel::gpu_compat::i32_vec8_t;
+        i32_vec8_t iacc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t iacc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t iacc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32_vec8_t iacc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+        muse_exl3i8_wmma_tile<B_BITS, 0, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_wmma_tile<B_BITS, 1, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_wmma_tile<B_BITS, 2, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_wmma_tile<B_BITS, 3, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_wmma_tile<B_BITS, 4, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_wmma_tile<B_BITS, 5, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_wmma_tile<B_BITS, 6, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_wmma_tile<B_BITS, 7, M_TILES>(cur, sXq, m_rem, l16, lhi, prev_hw_lane, iacc0, iacc1, iacc2, iacc3);
+        muse_exl3i8_rescale_tile(d_ksup, sXd, 0, lhi, iacc0, acc0);
+        if constexpr (M_TILES >= 4) {
+          if (m_rem > 16) muse_exl3i8_rescale_tile(d_ksup, sXd, 16, lhi, iacc1, acc1);
+          if (m_rem > 32) muse_exl3i8_rescale_tile(d_ksup, sXd, 32, lhi, iacc2, acc2);
+          if (m_rem > 48) muse_exl3i8_rescale_tile(d_ksup, sXd, 48, lhi, iacc3, acc3);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int FIXED_B, int M_TILES>
+__device__ __forceinline__ void muse_exl3i8_wmma_dispatch(
+    const uint8_t* __restrict__ row_ks,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_d,
+    uint4 (*sXq)[8],
+    float* __restrict__ sXd,
+    int32_t m_base,
+    int32_t m_rem,
+    int32_t K_pad,
+    int32_t n_ksup,
+    int32_t b_bits,
+    int32_t tid,
+    int32_t lane,
+    int32_t l16,
+    int32_t lhi,
+    int32_t prev_hw_lane,
+    kps::keel::gpu_compat::f32_vec8_t& acc0,
+    kps::keel::gpu_compat::f32_vec8_t& acc1,
+    kps::keel::gpu_compat::f32_vec8_t& acc2,
+    kps::keel::gpu_compat::f32_vec8_t& acc3) noexcept {
+  if constexpr (FIXED_B > 0) {
+    (void)b_bits;
+    muse_exl3i8_wmma_ksup_body<FIXED_B, M_TILES>(
+        row_ks, x_q8, x_d, sXq, sXd, m_base, m_rem, K_pad, n_ksup,
+        tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3);
+  } else {
+    switch (b_bits) {
+      case 4: muse_exl3i8_wmma_ksup_body<4, M_TILES>(row_ks, x_q8, x_d, sXq, sXd, m_base, m_rem, K_pad, n_ksup, tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3); break;
+      case 5: muse_exl3i8_wmma_ksup_body<5, M_TILES>(row_ks, x_q8, x_d, sXq, sXd, m_base, m_rem, K_pad, n_ksup, tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3); break;
+      case 6: muse_exl3i8_wmma_ksup_body<6, M_TILES>(row_ks, x_q8, x_d, sXq, sXd, m_base, m_rem, K_pad, n_ksup, tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3); break;
+      case 7: muse_exl3i8_wmma_ksup_body<7, M_TILES>(row_ks, x_q8, x_d, sXq, sXd, m_base, m_rem, K_pad, n_ksup, tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3); break;
+      default: muse_exl3i8_wmma_ksup_body<8, M_TILES>(row_ks, x_q8, x_d, sXq, sXd, m_base, m_rem, K_pad, n_ksup, tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3); break;
+    }
+  }
+}
+
+template <int FIXED_B, int M_TILES>
+__device__ __forceinline__ void muse_exl3i8_wmma_entry(
+    const uint8_t* __restrict__ tiles,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_d,
+    float* __restrict__ y_rot_f32,
+    int32_t M,
+    int32_t N_pad,
+    int32_t K_pad,
+    int32_t b_bits) noexcept {
+  constexpr int32_t kMRows = M_TILES * 16;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kMRows;
+  const int32_t tiles_r = N_pad >> 4;
+  const int32_t num_wg_x = (tiles_r + 3) >> 2;
+  if (static_cast<int32_t>(blockIdx.x) >= num_wg_x || m_base >= M) return;
+
+  __shared__ uint4 sXq[kMRows][8];
+  __shared__ float sXd[kMRows];
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = muse_exl3_wave_id(tid);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t chunk_k = (l16 << 1) | lhi;
+  const int32_t prev_ck = (chunk_k + 31) & 31;
+  const int32_t prev_hw_lane = ((prev_ck & 1) << 4) | (prev_ck >> 1);
+  const int32_t m_rem = min(kMRows, M - m_base);
+  const int32_t n_ksup = K_pad >> 7;
+  const int32_t eb = (FIXED_B > 0) ? FIXED_B : b_bits;
+  const size_t row_ks_stride = static_cast<size_t>(n_ksup) * static_cast<size_t>(16 + 128 * eb);
+
+  // Non-persistent 1 WG per tile: EXL3I8 has zero codebook LDS to amortize.
+  const int32_t tr = (static_cast<int32_t>(blockIdx.x) << 2) + wave;
+  const uint8_t* row_ks =
+      (tr < tiles_r) ? (tiles + static_cast<size_t>(tr) * row_ks_stride) : nullptr;
+  using kps::keel::gpu_compat::f32_vec8_t;
+  f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc2 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc3 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  muse_exl3i8_wmma_dispatch<FIXED_B, M_TILES>(
+      row_ks, x_q8, x_d, sXq, sXd, m_base, m_rem, K_pad, n_ksup, b_bits,
+      tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3);
+  if (row_ks != nullptr) {
+    const int32_t out_n = (tr << 4) + l16;
+    if (out_n < N_pad) {
+      muse_exl3_wmma64_regb_store_tile(y_rot_f32, M, N_pad, m_base, 0, out_n, lhi, acc0);
+      if constexpr (M_TILES >= 4) {
+        if (m_rem > 16) muse_exl3_wmma64_regb_store_tile(y_rot_f32, M, N_pad, m_base, 16, out_n, lhi, acc1);
+        if (m_rem > 32) muse_exl3_wmma64_regb_store_tile(y_rot_f32, M, N_pad, m_base, 32, out_n, lhi, acc2);
+        if (m_rem > 48) muse_exl3_wmma64_regb_store_tile(y_rot_f32, M, N_pad, m_base, 48, out_n, lhi, acc3);
+      }
+    }
+  }
+}
+
+#define ANNUL_DEFINE_EXL3I8_WMMA16(NAME, BVAL) \
+  extern "C" __global__ void __launch_bounds__(128, 4) NAME( \
+      const uint8_t* __restrict__ tiles, \
+      const int8_t* __restrict__ x_q8, \
+      const float* __restrict__ x_d, \
+      float* __restrict__ y_rot_f32, \
+      int32_t M, int32_t N_pad, int32_t K_pad, int32_t b_bits) { \
+    muse_exl3i8_wmma_entry<BVAL, 1>(tiles, x_q8, x_d, y_rot_f32, M, N_pad, K_pad, b_bits); \
+  }
+
+#define ANNUL_DEFINE_EXL3I8_WMMA64_REGB(NAME, BVAL) \
+  extern "C" __global__ void __launch_bounds__(128, 4) NAME( \
+      const uint8_t* __restrict__ tiles, \
+      const int8_t* __restrict__ x_q8, \
+      const float* __restrict__ x_d, \
+      float* __restrict__ y_rot_f32, \
+      int32_t M, int32_t N_pad, int32_t K_pad, int32_t b_bits) { \
+    muse_exl3i8_wmma_entry<BVAL, 4>(tiles, x_q8, x_d, y_rot_f32, M, N_pad, K_pad, b_bits); \
+  }
+
+ANNUL_DEFINE_EXL3I8_WMMA16(k_muse_exl3i8_b4_wmma16, 4)
+ANNUL_DEFINE_EXL3I8_WMMA16(k_muse_exl3i8_b5_wmma16, 5)
+ANNUL_DEFINE_EXL3I8_WMMA16(k_muse_exl3i8_b6_wmma16, 6)
+ANNUL_DEFINE_EXL3I8_WMMA16(k_muse_exl3i8_b7_wmma16, 7)
+ANNUL_DEFINE_EXL3I8_WMMA16(k_muse_exl3i8_b8_wmma16, 8)
+ANNUL_DEFINE_EXL3I8_WMMA16(k_muse_exl3i8_wmma16, 0)
+
+ANNUL_DEFINE_EXL3I8_WMMA64_REGB(k_muse_exl3i8_b4_wmma64_regb, 4)
+ANNUL_DEFINE_EXL3I8_WMMA64_REGB(k_muse_exl3i8_b5_wmma64_regb, 5)
+ANNUL_DEFINE_EXL3I8_WMMA64_REGB(k_muse_exl3i8_b6_wmma64_regb, 6)
+ANNUL_DEFINE_EXL3I8_WMMA64_REGB(k_muse_exl3i8_b7_wmma64_regb, 7)
+ANNUL_DEFINE_EXL3I8_WMMA64_REGB(k_muse_exl3i8_b8_wmma64_regb, 8)
+ANNUL_DEFINE_EXL3I8_WMMA64_REGB(k_muse_exl3i8_wmma64_regb, 0)
+
+#undef ANNUL_DEFINE_EXL3I8_WMMA16
+#undef ANNUL_DEFINE_EXL3I8_WMMA64_REGB
+
+// ---------------------------------------------------------------------------
+// EXL3I8 Fused Pair GEMV / WMMA16 / WMMA64-RegB Kernels
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 3) k_muse_exl3i8_gemv_m1_pair(
+    const uint8_t* __restrict__ tiles0,
+    const uint8_t* __restrict__ tiles1,
+    const int8_t* __restrict__ x_q8_0,
+    const float* __restrict__ x_d_0,
+    const int8_t* __restrict__ x_q8_1,
+    const float* __restrict__ x_d_1,
+    float* __restrict__ y_rot_f32_0,
+    float* __restrict__ y_rot_f32_1,
+    int32_t N_pad0,
+    int32_t N_pad1,
+    int32_t K_pad,
+    int32_t b_bits0,
+    int32_t b_bits1) {
+  const int32_t tiles_r0 = N_pad0 >> 4;
+  const int32_t tiles_r1 = N_pad1 >> 4;
+  const int32_t n_wg0 = (tiles_r0 + 1) >> 1;
+  const int32_t n_wg1 = (tiles_r1 + 1) >> 1;
+  const int32_t total_wg = n_wg0 + n_wg1;
+  if (static_cast<int32_t>(blockIdx.x) >= total_wg) return;
+
+  __shared__ float s_part[8][32];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = muse_exl3_wave_id(tid);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t chunk_k = (l16 << 1) | lhi;
+  const int32_t prev_ck = (chunk_k + 31) & 31;
+  const int32_t prev_hw_lane = ((prev_ck & 1) << 4) | (prev_ck >> 1);
+  const int32_t half_col = lhi << 3;
+  const int32_t n_ksup = K_pad >> 7;
+  const size_t stride0 = static_cast<size_t>(n_ksup) * static_cast<size_t>(16 + 128 * b_bits0);
+  const size_t stride1 = static_cast<size_t>(n_ksup) * static_cast<size_t>(16 + 128 * b_bits1);
+
+  for (int32_t wg_x = static_cast<int32_t>(blockIdx.x);
+       wg_x < total_wg;
+       wg_x += static_cast<int32_t>(gridDim.x)) {
+    const bool is_m0 = (wg_x < n_wg0);
+    const int32_t tr0 = (is_m0 ? wg_x : (wg_x - n_wg0)) << 1;
+    const int32_t tr1 = tr0 + 1;
+    const int32_t tiles_r = is_m0 ? tiles_r0 : tiles_r1;
+    const int32_t N_pad = is_m0 ? N_pad0 : N_pad1;
+    const int32_t eb = is_m0 ? b_bits0 : b_bits1;
+    const size_t row_ks_stride = is_m0 ? stride0 : stride1;
+    const uint8_t* row_ks0 = (is_m0 ? tiles0 : tiles1) + static_cast<size_t>(tr0) * row_ks_stride;
+    const uint8_t* row_ks1 = (tr1 < tiles_r) ? (row_ks0 + row_ks_stride) : nullptr;
+    const int8_t* xq = is_m0 ? x_q8_0 : x_q8_1;
+    const float* xd = is_m0 ? x_d_0 : x_d_1;
+    float* yr = is_m0 ? y_rot_f32_0 : y_rot_f32_1;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    muse_exl3i8_gemv_m1_dispatch<0>(
+        row_ks0, row_ks1, xq, xd, n_ksup, eb, wave, lane, lhi, prev_hw_lane, half_col, acc0, acc1);
+#if defined(__CUDACC__)
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 16, 32);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 16, 32);
+#else
+    acc0 += __shfl_xor(acc0, 16, 32);
+    acc1 += __shfl_xor(acc1, 16, 32);
+#endif
+    if (lane < 16) {
+      s_part[wave][lane] = acc0;
+      s_part[wave][16 + lane] = acc1;
+    }
+    __syncthreads();
+    if (tid < 32 && ((tr0 << 4) + tid) < N_pad) {
+      yr[(tr0 << 4) + tid] =
+          s_part[0][tid] + s_part[1][tid] + s_part[2][tid] + s_part[3][tid] +
+          s_part[4][tid] + s_part[5][tid] + s_part[6][tid] + s_part[7][tid];
+    }
+    if (wg_x + static_cast<int32_t>(gridDim.x) < total_wg) __syncthreads();
+  }
+}
+
+template <int M_TILES>
+__device__ __forceinline__ void muse_exl3i8_wmma_pair_entry(
+    const uint8_t* __restrict__ tiles0,
+    const uint8_t* __restrict__ tiles1,
+    const int8_t* __restrict__ x_q8_0,
+    const float* __restrict__ x_d_0,
+    const int8_t* __restrict__ x_q8_1,
+    const float* __restrict__ x_d_1,
+    float* __restrict__ y_rot_f32_0,
+    float* __restrict__ y_rot_f32_1,
+    int32_t M,
+    int32_t N_pad0,
+    int32_t N_pad1,
+    int32_t K_pad,
+    int32_t b_bits0,
+    int32_t b_bits1) noexcept {
+  constexpr int32_t kMRows = M_TILES * 16;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kMRows;
+  const int32_t tiles_r0 = N_pad0 >> 4;
+  const int32_t tiles_r1 = N_pad1 >> 4;
+  const int32_t n_wg0 = (tiles_r0 + 3) >> 2;
+  const int32_t n_wg1 = (tiles_r1 + 3) >> 2;
+  const int32_t total_wg = n_wg0 + n_wg1;
+  if (static_cast<int32_t>(blockIdx.x) >= total_wg || m_base >= M) return;
+
+  __shared__ uint4 sXq[kMRows][8];
+  __shared__ float sXd[kMRows];
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = muse_exl3_wave_id(tid);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t chunk_k = (l16 << 1) | lhi;
+  const int32_t prev_ck = (chunk_k + 31) & 31;
+  const int32_t prev_hw_lane = ((prev_ck & 1) << 4) | (prev_ck >> 1);
+  const int32_t m_rem = min(kMRows, M - m_base);
+  const int32_t n_ksup = K_pad >> 7;
+
+  // Non-persistent 1 WG per tile: EXL3I8 has zero codebook LDS to amortize, and dropping
+  // the outer wg_x loop lets all pair pointers/dims die before the ks loop (0 SGPR spills!).
+  const int32_t wg_x = static_cast<int32_t>(blockIdx.x);
+  const bool is_m0 = (wg_x < n_wg0);
+  const int32_t local_wg = is_m0 ? wg_x : (wg_x - n_wg0);
+  const int32_t tiles_r = is_m0 ? tiles_r0 : tiles_r1;
+  const int32_t N_pad = is_m0 ? N_pad0 : N_pad1;
+  const int32_t eb = is_m0 ? b_bits0 : b_bits1;
+  const size_t row_ks_stride = static_cast<size_t>(n_ksup) * static_cast<size_t>(16 + 128 * eb);
+  const int32_t tr = (local_wg << 2) + wave;
+  const uint8_t* row_ks =
+      (tr < tiles_r) ? ((is_m0 ? tiles0 : tiles1) + static_cast<size_t>(tr) * row_ks_stride) : nullptr;
+  const int8_t* xq = is_m0 ? x_q8_0 : x_q8_1;
+  const float* xd = is_m0 ? x_d_0 : x_d_1;
+  float* yr = is_m0 ? y_rot_f32_0 : y_rot_f32_1;
+
+  using kps::keel::gpu_compat::f32_vec8_t;
+  f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc2 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc3 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  muse_exl3i8_wmma_dispatch<0, M_TILES>(
+      row_ks, xq, xd, sXq, sXd, m_base, m_rem, K_pad, n_ksup, eb,
+      tid, lane, l16, lhi, prev_hw_lane, acc0, acc1, acc2, acc3);
+  if (row_ks != nullptr) {
+    const int32_t out_n = (tr << 4) + l16;
+    if (out_n < N_pad) {
+      muse_exl3_wmma64_regb_store_tile(yr, M, N_pad, m_base, 0, out_n, lhi, acc0);
+      if constexpr (M_TILES >= 4) {
+        if (m_rem > 16) muse_exl3_wmma64_regb_store_tile(yr, M, N_pad, m_base, 16, out_n, lhi, acc1);
+        if (m_rem > 32) muse_exl3_wmma64_regb_store_tile(yr, M, N_pad, m_base, 32, out_n, lhi, acc2);
+        if (m_rem > 48) muse_exl3_wmma64_regb_store_tile(yr, M, N_pad, m_base, 48, out_n, lhi, acc3);
+      }
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) k_muse_exl3i8_wmma16_pair(
+    const uint8_t* __restrict__ tiles0,
+    const uint8_t* __restrict__ tiles1,
+    const int8_t* __restrict__ x_q8_0,
+    const float* __restrict__ x_d_0,
+    const int8_t* __restrict__ x_q8_1,
+    const float* __restrict__ x_d_1,
+    float* __restrict__ y_rot_f32_0,
+    float* __restrict__ y_rot_f32_1,
+    int32_t M, int32_t N_pad0, int32_t N_pad1, int32_t K_pad,
+    int32_t b_bits0, int32_t b_bits1) {
+  muse_exl3i8_wmma_pair_entry<1>(
+      tiles0, tiles1, x_q8_0, x_d_0, x_q8_1, x_d_1, y_rot_f32_0, y_rot_f32_1,
+      M, N_pad0, N_pad1, K_pad, b_bits0, b_bits1);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) k_muse_exl3i8_wmma64_regb_pair(
+    const uint8_t* __restrict__ tiles0,
+    const uint8_t* __restrict__ tiles1,
+    const int8_t* __restrict__ x_q8_0,
+    const float* __restrict__ x_d_0,
+    const int8_t* __restrict__ x_q8_1,
+    const float* __restrict__ x_d_1,
+    float* __restrict__ y_rot_f32_0,
+    float* __restrict__ y_rot_f32_1,
+    int32_t M, int32_t N_pad0, int32_t N_pad1, int32_t K_pad,
+    int32_t b_bits0, int32_t b_bits1) {
+  muse_exl3i8_wmma_pair_entry<4>(
+      tiles0, tiles1, x_q8_0, x_d_0, x_q8_1, x_d_1, y_rot_f32_0, y_rot_f32_1,
+      M, N_pad0, N_pad1, K_pad, b_bits0, b_bits1);
+}
+
+// ---------------------------------------------------------------------------
+// EXL3I8 Output FWHT-128 + Pre-Folded `svh_scale_f32` (`svh_sign * row_scale_f32`) + Unpad Store.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void muse_exl3i8_unrot_y_impl(
+    const float* __restrict__ y_rot_f32,
+    const float* __restrict__ svh_scale_f32,
+    float* __restrict__ y_dst,
+    int32_t M,
+    int32_t logical_N,
+    int32_t N_pad,
+    int32_t dst_col_off,
+    int32_t dst_stride,
+    int32_t add_res) noexcept {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t blk = static_cast<int32_t>(blockIdx.x) * 8 + wave;
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || (blk << 7) >= N_pad) return;
+
+  const int32_t n0 = (blk << 7) + (lane << 2);
+  float4 v = *reinterpret_cast<const float4*>(
+      y_rot_f32 + static_cast<size_t>(m) * static_cast<size_t>(N_pad) + n0);
+
+  muse_exl3_fwht128_wave32(v, lane);
+
+  const float4 sc = *reinterpret_cast<const float4*>(svh_scale_f32 + n0);
+  v.x *= sc.x;
+  v.y *= sc.y;
+  v.z *= sc.z;
+  v.w *= sc.w;
+
+  float* dst_row = y_dst + static_cast<size_t>(m) * static_cast<size_t>(dst_stride) + dst_col_off;
+  if (n0 + 0 < logical_N) dst_row[n0 + 0] = add_res ? (dst_row[n0 + 0] + v.x) : v.x;
+  if (n0 + 1 < logical_N) dst_row[n0 + 1] = add_res ? (dst_row[n0 + 1] + v.y) : v.y;
+  if (n0 + 2 < logical_N) dst_row[n0 + 2] = add_res ? (dst_row[n0 + 2] + v.z) : v.z;
+  if (n0 + 3 < logical_N) dst_row[n0 + 3] = add_res ? (dst_row[n0 + 3] + v.w) : v.w;
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_exl3i8_unrot_y(
+    const float* __restrict__ y_rot_f32,
+    const float* __restrict__ svh_scale_f32,
+    float* __restrict__ y_dst,
+    int32_t M,
+    int32_t logical_N,
+    int32_t N_pad,
+    int32_t dst_col_off,
+    int32_t dst_stride,
+    int32_t add_res) {
+  muse_exl3i8_unrot_y_impl(
+      y_rot_f32, svh_scale_f32, y_dst, M, logical_N, N_pad, dst_col_off, dst_stride, add_res);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_exl3i8_unrot_y_pair(
+    const float* __restrict__ y_rot_f32_0,
+    const float* __restrict__ y_rot_f32_1,
+    const float* __restrict__ svh0_scale_f32,
+    const float* __restrict__ svh1_scale_f32,
+    float* __restrict__ y_dst,
+    int32_t M,
+    int32_t logical_N0,
+    int32_t N_pad0,
+    int32_t dst_col_off0,
+    int32_t logical_N1,
+    int32_t N_pad1,
+    int32_t dst_col_off1,
+    int32_t dst_stride,
+    int32_t add_res) {
+  if (blockIdx.z == 0u) {
+    muse_exl3i8_unrot_y_impl(
+        y_rot_f32_0, svh0_scale_f32, y_dst, M, logical_N0, N_pad0, dst_col_off0, dst_stride, add_res);
+  } else {
+    muse_exl3i8_unrot_y_impl(
+        y_rot_f32_1, svh1_scale_f32, y_dst, M, logical_N1, N_pad1, dst_col_off1, dst_stride, add_res);
+  }
 }
 
 }  // namespace kps::keel::muse_kernels

@@ -983,12 +983,20 @@ __device__ __forceinline__ i32_vec8_t wmma_i32_16x16x16_iu8(
   const int lane = static_cast<int>(threadIdx.x & 31u);
   const int gid = lane >> 2;
   const int tid4 = lane & 3;
-  const uint32_t av = static_cast<uint32_t>(a.v[tid4]);
-  const uint32_t bv = static_cast<uint32_t>(b.v[tid4]);
-  const uint32_t a0 = __shfl_sync(0xFFFFFFFFu, av, (gid << 2) | tid4);
-  const uint32_t a1 = __shfl_sync(0xFFFFFFFFu, av, ((gid + 8) << 2) | tid4);
-  const uint32_t b_lo = __shfl_sync(0xFFFFFFFFu, bv, (gid << 2) | tid4);
-  const uint32_t b_hi = __shfl_sync(0xFFFFFFFFu, bv, ((gid + 8) << 2) | tid4);
+  uint32_t a0 = 0u, a1 = 0u, b_lo = 0u, b_hi = 0u;
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const uint32_t ta0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(a.v[p]), gid);
+    const uint32_t ta1 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(a.v[p]), gid + 8);
+    const uint32_t tbl = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b.v[p]), gid);
+    const uint32_t tbh = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b.v[p]), gid + 8);
+    if (tid4 == p) {
+      a0 = ta0;
+      a1 = ta1;
+      b_lo = tbl;
+      b_hi = tbh;
+    }
+  }
   int32_t d_lo0 = 0, d_lo1 = 0, d_lo2 = 0, d_lo3 = 0;
   int32_t d_hi0 = 0, d_hi1 = 0, d_hi2 = 0, d_hi3 = 0;
   if constexpr (ASign && BSign) {
