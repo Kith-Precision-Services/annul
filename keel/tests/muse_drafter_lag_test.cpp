@@ -34,40 +34,6 @@ struct Shape {
 };
 using Toks = std::vector<int32_t>;
 
-std::filesystem::path write_tiny_assistant(int32_t window) {
-  const auto dir = std::filesystem::temp_directory_path() / ("muse-tiny-assistant-" + std::to_string(::getpid()));
-  std::filesystem::create_directories(dir);
-  std::ofstream(dir / "config.json") <<
-      R"({"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":4,)"
-      R"("num_key_value_heads":1,"head_dim":128,"vocab_size":128,"rms_norm_eps":1e-5,"sliding_window":)"
-      << window << R"(,)"
-      R"("rope_parameters":{"rope_theta":500000.0},"dflash_config":{"block_size":16,"mask_token_id":5,)"
-      R"("target_layer_ids":[1,3]}})";
-  DetRng rng(7ull);
-  std::vector<StTensor> t;
-  t.push_back(make_bf16_rand("fc.weight", {128, 256}, rng, 0.05f));
-  t.push_back(make_bf16_const("hidden_norm.weight", {128}, 1.0f));
-  t.push_back(make_bf16_const("norm.weight", {128}, 1.0f));
-  for (int l = 0; l < 2; ++l) {
-    const std::string p = "layers." + std::to_string(l) + ".";
-    t.push_back(make_bf16_const(p + "input_layernorm.weight", {128}, 1.0f));
-    t.push_back(make_bf16_const(p + "post_attention_layernorm.weight", {128}, 1.0f));
-    t.push_back(make_bf16_const(p + "self_attn.q_norm.weight", {128}, 1.0f));
-    t.push_back(make_bf16_const(p + "self_attn.k_norm.weight", {128}, 1.0f));
-    t.push_back(make_bf16_rand(p + "self_attn.q_proj.weight", {512, 128}, rng, 0.05f));
-    t.push_back(make_bf16_rand(p + "self_attn.k_proj.weight", {128, 128}, rng, 0.05f));
-    t.push_back(make_bf16_rand(p + "self_attn.v_proj.weight", {128, 128}, rng, 0.05f));
-    t.push_back(make_bf16_rand(p + "self_attn.o_proj.weight", {128, 512}, rng, 0.05f));
-    t.push_back(make_bf16_rand(p + "mlp.gate_proj.weight", {256, 128}, rng, 0.05f));
-    t.push_back(make_bf16_rand(p + "mlp.up_proj.weight", {256, 128}, rng, 0.05f));
-    t.push_back(make_bf16_rand(p + "mlp.down_proj.weight", {128, 256}, rng, 0.05f));
-  }
-  const auto blob = serialize_safetensors(t);
-  std::ofstream(dir / "model.safetensors", std::ios::binary)
-      .write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
-  return dir;
-}
-
 struct Seat {
   MuseGlimmerEngine engine;
   std::string err;
@@ -234,6 +200,22 @@ void test_a_long_answer_in_company_keeps_the_page(Seat& s) {
 
 // Ring 512, the target's window 256: an answer past 256 tokens cannot be cut back over.
 constexpr Shape kServed{256, 8, 512, true};
+
+void test_who_cannot_draft_keeps_every_token(Seat& s) {
+  const Toks asked = page(60, 1);
+  s.read(1, page(20, 3));
+  const Toks said = s.write_in_company(s.read(0, asked).next, 10);
+  const Toks turn = join(join(asked, said), page(3, 5));
+  Seat::Read r;
+  assert(s.engine.reusable_prefix_len(0, turn) == 60 && s.engine.reusable_prefix_len(0, turn, /*may_draft=*/false) == 70);
+  assert(s.engine.prefill_with_reuse(0, turn, r.next, r.warm, &r.logits, s.err, /*may_draft=*/false));
+  assert(r.warm == 70);
+  assert_same_mind(r, s.afresh(turn));
+  assert(s.refuses_to_draft(0, r.next));
+  s.write_alone(0, r.next, 5);
+  assert(s.engine.slot_dflash2_synced(0));  // its assistant was fed all the while, and is whole again
+  std::printf("[PASS] a request that cannot draft keeps every token of its page\n");
+}
 
 void test_a_resuming_batch_brings_the_assistant_back(Seat& s) {
   // Slot 0 has 3 of its assistant's 8 rows, slot 1 a whole window. Each tick must feed both.
@@ -515,6 +497,7 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_alone_nothing_changes);
   if (argc > 1 && std::string_view(argv[1]) == "--alone") return 0;
   on_a_fresh_seat(test_a_short_answer_in_company_is_cut_back_to_the_assistant);
+  on_a_fresh_seat(test_who_cannot_draft_keeps_every_token);
   on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page);
   on_a_fresh_seat(test_a_resuming_batch_brings_the_assistant_back, kServed);
   on_a_fresh_seat(test_short_turns_rebuild_the_window_between_them);
