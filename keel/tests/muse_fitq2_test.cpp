@@ -239,11 +239,78 @@ void test_wave32_3w_alignbit_exact() {
     }
   }
 
-  // Verify shift-add SyAv identity ((t << 4) + t) + r1 == (r1 & 0x87878787u) * 0x11u + r1.
+  // Verify shift-or SyAv identity ((t << 4) | t) + r1 == (r1 & 0x87878787u) * 0x11u + r1
+  // (0x87878787u << 4) & 0x87878787u == 0 -> exact v_lshl_or_b32 replacement for quarter-rate v_mad_u64_u32.
+  static_assert(((0x87878787u << 4u) & 0x87878787u) == 0u);
   for (int i = 0; i < 4096; ++i) {
     const uint32_t r1 = next_u32();
     const uint32_t t = r1 & 0x87878787u;
-    assert((((t << 4u) + t) + r1) == (t * 0x11u + r1));
+    assert((((t << 4u) | t) + r1) == (t * 0x11u + r1));
+  }
+
+  // Verify RDNA4 (gfx12) half-wave decoder (lhi==0 -> p=0,1; lhi==1 -> p=2,3) matches decode_tile_i8_host.
+  auto syav_kt_host = [](uint32_t st, uint32_t kt) -> uint32_t {
+    const uint32_t r1 = st * kt;
+    const uint32_t t = r1 & 0x87878787u;
+    return (((t << 4u) | t) + r1) ^ 0x80808080u;
+  };
+  auto t3p5_k0_host = [](uint32_t x_c, uint32_t wf_sh, uint32_t k0) -> uint32_t {
+    const uint32_t A = x_c * k0;
+    const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+    const uint32_t f = wf_sh & 0x03030303u;
+    return ((c + (f << 2u)) + 0x6B6B6B6Bu) ^ 0x80808080u;
+  };
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+    const uint32_t W = expected_tile_words(cid);
+    for (int trial = 0; trial < 16; ++trial) {
+      std::vector<uint32_t> tile(W);
+      for (uint32_t w = 0u; w < W; ++w) tile[w] = next_u32();
+      int8_t ref_i8[256];
+      decode_tile_i8_host(cid, tile.data(), ref_i8);
+      for (uint32_t r = 0u; r < 16u; ++r) {
+        uint32_t i0 = 0u, i1 = 0u, i2 = 0u, bo0 = 0u;
+        fitq2_row_window_params(cid, r, i0, i1, i2, bo0);
+        const uint32_t w0 = tile[i0], w1 = tile[i1], w2 = tile[i2];
+        const uint32_t wf = (cid == 3u) ? tile[12u + r] : 0u;
+        for (uint32_t lhi = 0u; lhi < 2u; ++lhi) {
+          const bool hi = (lhi != 0u);
+          uint32_t out0 = 0u, out1 = 0u;
+          if (cid == 0u) {
+            const uint32_t st_a = alignbit_u32_host(w0, w1, hi ? 8u : 24u);
+            const uint32_t st_b = hi ? w1 : alignbit_u32_host(w0, w1, 16u);
+            out0 = syav_kt_host(st_a, hi ? 0x1CBE79B1u : 0x229C08B7u);
+            out1 = syav_kt_host(st_b, hi ? 0xEF93FDEDu : 0x1721C301u);
+          } else if (cid == 1u) {
+            const uint32_t p_off = hi ? 20u : 0u;
+            out0 = syav_kt_host(extract_3w_host(w0, w1, w2, bo0 + p_off), hi ? 0x1CBE79B1u : 0x229C08B7u);
+            out1 = syav_kt_host(extract_3w_host(w0, w1, w2, bo0 + p_off + 10u), hi ? 0xEF93FDEDu : 0x1721C301u);
+          } else if (cid == 2u) {
+            const bool odd = (r & 1u) != 0u;
+            const uint32_t st_a = alignbit_u32_host(
+                hi ? w1 : w0, hi ? w2 : w1,
+                hi ? (odd ? 12u : 28u) : (odd ? 4u : 20u));
+            const uint32_t sb_hi = (hi || odd) ? w1 : w0;
+            const uint32_t sb_lo = (hi || odd) ? w2 : w1;
+            const uint32_t sb_sh = hi ? 16u : (odd ? 24u : 8u);
+            const uint32_t st_b = (hi && odd) ? w2 : alignbit_u32_host(sb_hi, sb_lo, sb_sh);
+            out0 = syav_kt_host(st_a, hi ? 0x1CBE79B1u : 0x229C08B7u);
+            out1 = syav_kt_host(st_b, hi ? 0xEF93FDEDu : 0x1721C301u);
+          } else {
+            const uint32_t p_off = hi ? 12u : 0u;
+            const uint32_t wf_sh = hi ? 4u : 0u;
+            out0 = t3p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off) >> 8u, wf >> wf_sh,
+                                hi ? 0x67BC822Du : 0xA4B0A0D3u);
+            out1 = t3p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off + 6u) >> 8u, wf >> (wf_sh + 2u),
+                                hi ? 0xED744423u : 0x56A38BFBu);
+          }
+          uint32_t ref0 = 0u, ref1 = 0u;
+          std::memcpy(&ref0, &ref_i8[r * 16u + (lhi * 2u + 0u) * 4u], 4u);
+          std::memcpy(&ref1, &ref_i8[r * 16u + (lhi * 2u + 1u) * 4u], 4u);
+          assert(out0 == ref0);
+          assert(out1 == ref1);
+        }
+      }
+    }
   }
 
   // Verify v_permlanex16_b32 selector masks (0x76543210, 0xFEDCBA98) implement exact lane ^ 16
