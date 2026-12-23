@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 KPS Authors
 //
-// Fast Had128S4 teacher-cache dumper for Muse Glimmer 1.5 SoloSpec training.
-// Streams rows through MuseGlimmerEngine (exact served Had128S4 weights, FP16 KV,
+// Fast Had128S4 / Mix-A (FITQ2) teacher-cache dumper for Muse Glimmer 1.5 SoloSpec training.
+// Streams rows through MuseGlimmerEngine (exact served weights, FP16 KV,
 // exact softcapped full-vocab lm_head) and writes solospec_cache.safetensors + meta.json.
 
 #include <algorithm>
@@ -127,13 +127,21 @@ void write_int_vec_json(std::ostream& os, const std::vector<int32_t>& v) {
   os << "]";
 }
 
+void print_usage(std::ostream& os) {
+  os << "usage: annul_muse_solospec_cache --model DIR --hsaco FILE --rows JSONL --out-dir DIR "
+        "[--weight-format had128s4|mxfp4|mixa|fitq2] [--mixa-gguf FILE] "
+        "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--top-k 64] [--max-ctx 8192] "
+        "[--max-batch 512] [--max-logit-rows 128] [--max-rows 0] [--max-turn-tokens 0]\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir, hsaco_path, rows_path, out_dir;
+  std::string model_dir, hsaco_path, rows_path, out_dir, mixa_gguf_path;
   std::string draft_spec = "48-51";
   std::string tap_spec = "9,19,29,39,47";
   std::string weight_fmt = "had128s4";
+  bool weight_fmt_explicit = false;
   int32_t top_k = 64;
   int32_t max_rows = 0;
   int32_t max_turn_tokens = 0;
@@ -150,13 +158,21 @@ int main(int argc, char** argv) {
       }
       return argv[++i];
     };
-    if (a == "--model") model_dir = need("--model");
+    if (a == "--help" || a == "-h") {
+      print_usage(std::cout);
+      return 0;
+    } else if (a == "--model") model_dir = need("--model");
     else if (a == "--hsaco") hsaco_path = need("--hsaco");
     else if (a == "--rows") rows_path = need("--rows");
     else if (a == "--out-dir") out_dir = need("--out-dir");
     else if (a == "--draft-layers") draft_spec = need("--draft-layers");
     else if (a == "--tap-layers") tap_spec = need("--tap-layers");
-    else if (a == "--weight-format") weight_fmt = need("--weight-format");
+    else if (a == "--weight-format" || a == "--weights") {
+      weight_fmt = need(a == "--weights" ? "--weights" : "--weight-format");
+      weight_fmt_explicit = true;
+    } else if (a == "--mixa-gguf" || a == "--fitq2-gguf" || a == "--gguf") {
+      mixa_gguf_path = need(a == "--fitq2-gguf" ? "--fitq2-gguf" : (a == "--gguf" ? "--gguf" : "--mixa-gguf"));
+    }
     else if (a == "--top-k") top_k = std::stoi(need("--top-k"));
     else if (a == "--max-rows") max_rows = std::stoi(need("--max-rows"));
     else if (a == "--max-turn-tokens") max_turn_tokens = std::stoi(need("--max-turn-tokens"));
@@ -169,10 +185,41 @@ int main(int argc, char** argv) {
     }
   }
   if (model_dir.empty() || hsaco_path.empty() || rows_path.empty() || out_dir.empty()) {
-    std::cerr << "usage: annul_muse_solospec_cache --model DIR --hsaco FILE --rows JSONL --out-dir DIR "
-                 "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--top-k 64] [--max-ctx 8192] "
-                 "[--max-batch 512] [--max-logit-rows 128]\n";
+    print_usage(std::cerr);
     return 2;
+  }
+
+  if (!mixa_gguf_path.empty()) {
+    if (weight_fmt_explicit && weight_fmt != "mixa" && weight_fmt != "fitq2") {
+      std::cerr << "--mixa-gguf cannot be combined with --weight-format " << weight_fmt << "\n";
+      return 2;
+    }
+    if (!weight_fmt_explicit) weight_fmt = "mixa";
+  }
+
+  kps::keel::MuseWeightMode weight_mode = kps::keel::MuseWeightMode::Had128S4;
+  if (weight_fmt == "had128s4") weight_mode = kps::keel::MuseWeightMode::Had128S4;
+  else if (weight_fmt == "mxfp4") weight_mode = kps::keel::MuseWeightMode::Mxfp4;
+  else if (weight_fmt == "mixa" || weight_fmt == "fitq2") weight_mode = kps::keel::MuseWeightMode::MixA;
+  else {
+    std::cerr << "unsupported --weight-format: " << weight_fmt
+              << " (expected had128s4, mxfp4, mixa, or fitq2)\n";
+    return 2;
+  }
+
+  if (weight_mode == kps::keel::MuseWeightMode::MixA) {
+    if (mixa_gguf_path.empty()) {
+      const fs::path default_gguf = fs::path(model_dir) / "model.mixa.gguf";
+      if (!fs::is_regular_file(default_gguf)) {
+        std::cerr << "--weight-format " << weight_fmt
+                  << " requires --mixa-gguf FILE (default " << default_gguf.string() << " not found)\n";
+        return 2;
+      }
+      mixa_gguf_path = default_gguf.string();
+    } else if (!fs::is_regular_file(mixa_gguf_path)) {
+      std::cerr << "--mixa-gguf file not found: " << mixa_gguf_path << "\n";
+      return 2;
+    }
   }
 
   std::vector<int32_t> draft_layers = parse_layer_spec(draft_spec);
@@ -239,12 +286,8 @@ int main(int argc, char** argv) {
   opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
   opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
   opts.hsaco_path = hsaco_path;
-  if (weight_fmt == "had128s4") opts.weight_mode = kps::keel::MuseWeightMode::Had128S4;
-  else if (weight_fmt == "mxfp4") opts.weight_mode = kps::keel::MuseWeightMode::Mxfp4;
-  else {
-    std::cerr << "unsupported --weight-format: " << weight_fmt << "\n";
-    return 2;
-  }
+  opts.weight_mode = weight_mode;
+  opts.mixa_gguf_path = mixa_gguf_path;
 
   kps::keel::MuseGlimmerEngine engine;
   std::string err;
@@ -258,7 +301,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-  std::cerr << "[tcache] loaded " << weight_fmt << " in " << load_s << "s; rows=" << rows.size()
+  std::cerr << "[tcache] loaded " << weight_fmt;
+  if (!opts.mixa_gguf_path.empty()) std::cerr << " (" << opts.mixa_gguf_path << ")";
+  std::cerr << " in " << load_s << "s; rows=" << rows.size()
             << " taps=" << tap_layers.size() << " draft=" << draft_layers.size()
             << " top_k=" << top_k << "\n";
 
