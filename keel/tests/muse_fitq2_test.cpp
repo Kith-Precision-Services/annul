@@ -239,11 +239,78 @@ void test_wave32_3w_alignbit_exact() {
     }
   }
 
-  // Verify shift-add SyAv identity ((t << 4) + t) + r1 == (r1 & 0x87878787u) * 0x11u + r1.
+  // Verify shift-or SyAv identity ((t << 4) | t) + r1 == (r1 & 0x87878787u) * 0x11u + r1
+  // (0x87878787u << 4) & 0x87878787u == 0 -> exact v_lshl_or_b32 replacement for quarter-rate v_mad_u64_u32.
+  static_assert(((0x87878787u << 4u) & 0x87878787u) == 0u);
   for (int i = 0; i < 4096; ++i) {
     const uint32_t r1 = next_u32();
     const uint32_t t = r1 & 0x87878787u;
-    assert((((t << 4u) + t) + r1) == (t * 0x11u + r1));
+    assert((((t << 4u) | t) + r1) == (t * 0x11u + r1));
+  }
+
+  // Verify RDNA4 (gfx12) half-wave decoder (lhi==0 -> p=0,1; lhi==1 -> p=2,3) matches decode_tile_i8_host.
+  auto syav_kt_host = [](uint32_t st, uint32_t kt) -> uint32_t {
+    const uint32_t r1 = st * kt;
+    const uint32_t t = r1 & 0x87878787u;
+    return (((t << 4u) | t) + r1) ^ 0x80808080u;
+  };
+  auto t3p5_k0_host = [](uint32_t x_c, uint32_t wf_sh, uint32_t k0) -> uint32_t {
+    const uint32_t A = x_c * k0;
+    const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+    const uint32_t f = wf_sh & 0x03030303u;
+    return ((c + (f << 2u)) + 0x6B6B6B6Bu) ^ 0x80808080u;
+  };
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+    const uint32_t W = expected_tile_words(cid);
+    for (int trial = 0; trial < 16; ++trial) {
+      std::vector<uint32_t> tile(W);
+      for (uint32_t w = 0u; w < W; ++w) tile[w] = next_u32();
+      int8_t ref_i8[256];
+      decode_tile_i8_host(cid, tile.data(), ref_i8);
+      for (uint32_t r = 0u; r < 16u; ++r) {
+        uint32_t i0 = 0u, i1 = 0u, i2 = 0u, bo0 = 0u;
+        fitq2_row_window_params(cid, r, i0, i1, i2, bo0);
+        const uint32_t w0 = tile[i0], w1 = tile[i1], w2 = tile[i2];
+        const uint32_t wf = (cid == 3u) ? tile[12u + r] : 0u;
+        for (uint32_t lhi = 0u; lhi < 2u; ++lhi) {
+          const bool hi = (lhi != 0u);
+          uint32_t out0 = 0u, out1 = 0u;
+          if (cid == 0u) {
+            const uint32_t st_a = alignbit_u32_host(w0, w1, hi ? 8u : 24u);
+            const uint32_t st_b = hi ? w1 : alignbit_u32_host(w0, w1, 16u);
+            out0 = syav_kt_host(st_a, hi ? 0x1CBE79B1u : 0x229C08B7u);
+            out1 = syav_kt_host(st_b, hi ? 0xEF93FDEDu : 0x1721C301u);
+          } else if (cid == 1u) {
+            const uint32_t p_off = hi ? 20u : 0u;
+            out0 = syav_kt_host(extract_3w_host(w0, w1, w2, bo0 + p_off), hi ? 0x1CBE79B1u : 0x229C08B7u);
+            out1 = syav_kt_host(extract_3w_host(w0, w1, w2, bo0 + p_off + 10u), hi ? 0xEF93FDEDu : 0x1721C301u);
+          } else if (cid == 2u) {
+            const bool odd = (r & 1u) != 0u;
+            const uint32_t st_a = alignbit_u32_host(
+                hi ? w1 : w0, hi ? w2 : w1,
+                hi ? (odd ? 12u : 28u) : (odd ? 4u : 20u));
+            const uint32_t sb_hi = (hi || odd) ? w1 : w0;
+            const uint32_t sb_lo = (hi || odd) ? w2 : w1;
+            const uint32_t sb_sh = hi ? 16u : (odd ? 24u : 8u);
+            const uint32_t st_b = (hi && odd) ? w2 : alignbit_u32_host(sb_hi, sb_lo, sb_sh);
+            out0 = syav_kt_host(st_a, hi ? 0x1CBE79B1u : 0x229C08B7u);
+            out1 = syav_kt_host(st_b, hi ? 0xEF93FDEDu : 0x1721C301u);
+          } else {
+            const uint32_t p_off = hi ? 12u : 0u;
+            const uint32_t wf_sh = hi ? 4u : 0u;
+            out0 = t3p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off) >> 8u, wf >> wf_sh,
+                                hi ? 0x67BC822Du : 0xA4B0A0D3u);
+            out1 = t3p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off + 6u) >> 8u, wf >> (wf_sh + 2u),
+                                hi ? 0xED744423u : 0x56A38BFBu);
+          }
+          uint32_t ref0 = 0u, ref1 = 0u;
+          std::memcpy(&ref0, &ref_i8[r * 16u + (lhi * 2u + 0u) * 4u], 4u);
+          std::memcpy(&ref1, &ref_i8[r * 16u + (lhi * 2u + 1u) * 4u], 4u);
+          assert(out0 == ref0);
+          assert(out1 == ref1);
+        }
+      }
+    }
   }
 
   // Verify v_permlanex16_b32 selector masks (0x76543210, 0xFEDCBA98) implement exact lane ^ 16
@@ -270,6 +337,145 @@ void test_wave32_3w_alignbit_exact() {
   }
 }
 
+void test_iu4_zero_upscale_s4_exact_and_sqnr() {
+  uint64_t rng = 0xD1B54A32D192ED03ull;
+  auto next_u32 = [&]() -> uint32_t {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return static_cast<uint32_t>(rng);
+  };
+  auto perm_host = [](uint32_t hi, uint32_t lo, uint32_t sel) -> uint32_t {
+    uint8_t bytes[8];
+    for (int i = 0; i < 4; ++i) bytes[i] = static_cast<uint8_t>((lo >> (i * 8)) & 0xFFu);
+    for (int i = 0; i < 4; ++i) bytes[4 + i] = static_cast<uint8_t>((hi >> (i * 8)) & 0xFFu);
+    uint32_t out = 0u;
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t idx = (sel >> (i * 8)) & 0x7u;
+      out |= static_cast<uint32_t>(bytes[idx]) << (i * 8);
+    }
+    return out;
+  };
+  auto unpack_s4 = [](uint32_t w8, int k) -> int32_t {
+    int32_t v = static_cast<int32_t>((w8 >> (k * 4)) & 0xFu);
+    return (v >= 8) ? (v - 16) : v;
+  };
+
+  // 1. Exhaustively verify t3p5 SWAR div3_pair for all 43^2 pairs and 4-byte packing.
+  auto div3_pair_host = [](uint32_t x) -> uint32_t {
+    const uint32_t x5 = (x << 2u) + x;
+    const uint32_t x21 = (x5 << 2u) + x;
+    const uint32_t x86 = (x21 << 2u) + (x << 1u);
+    return ((x86 >> 8u) + 0x00090009u) & 0x000F000Fu;
+  };
+  for (uint32_t a = 0u; a <= 42u; ++a) {
+    for (uint32_t b = 0u; b <= 42u; ++b) {
+      const uint32_t got = div3_pair_host(a | (b << 16u));
+      const uint32_t exp_a = ((a / 3u) + 9u) & 0xFu;
+      const uint32_t exp_b = ((b / 3u) + 9u) & 0xFu;
+      assert((got & 0xFFFFu) == exp_a);
+      assert((got >> 16u) == exp_b);
+    }
+  }
+
+  // 2. Verify sequential nibble packing & exact algebraic affine identity + SQNR across all 4 code_ids.
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+    const uint32_t W = expected_tile_words(cid);
+    const float kScaleW = (cid == 3u) ? 3.0f : 16.0f;
+    const float kBiasS4 = (cid == 3u) ? 1.0f : (135.5f - kSyAvCentre);
+    const float kOrigCentre = (cid == 3u) ? 21.0f : kSyAvCentre;
+    double sig_pow = 0.0, err_pow = 0.0;
+
+    for (int trial = 0; trial < 32; ++trial) {
+      // Build 8 tiles (128 K-cols) for 16 output rows.
+      int8_t w_i8[16][128];
+      uint32_t w_s4_packed[16][16];  // 16 uint32s = 128 nibbles per row
+      for (int S = 0; S < 8; ++S) {
+        std::vector<uint32_t> tile(W);
+        for (uint32_t w = 0u; w < W; ++w) tile[w] = next_u32();
+        int8_t ref_i8[256];
+        decode_tile_i8_host(cid, tile.data(), ref_i8);
+        for (int r = 0; r < 16; ++r) {
+          for (int c = 0; c < 16; ++c) w_i8[r][S * 16 + c] = ref_i8[r * 16 + c];
+          uint32_t u[4];
+          std::memcpy(u, &ref_i8[r * 16], 16u);
+          for (int half = 0; half < 2; ++half) {
+            uint32_t pk = 0u;
+            if (cid == 3u) {
+              // Recover raw u in [0..42] from ref_i8 (q_u8 = (q_i8 ^ 0x80) - 0x6B).
+              auto recover_u = [](uint32_t qi8_w) -> uint32_t {
+                uint32_t out = 0u;
+                for (int j = 0; j < 4; ++j) {
+                  const uint32_t b = ((qi8_w >> (j * 8)) & 0xFFu) ^ 0x80u;
+                  const uint32_t raw = (b - 0x6Bu) & 0xFFu;
+                  assert(raw <= 42u);
+                  out |= raw << (j * 8);
+                }
+                return out;
+              };
+              auto u4x4 = [&](uint32_t ru) -> uint32_t {
+                return div3_pair_host(ru & 0x00FF00FFu) | (div3_pair_host((ru >> 8u) & 0x00FF00FFu) << 4u);
+              };
+              pk = perm_host(u4x4(recover_u(u[half * 2 + 1])), u4x4(recover_u(u[half * 2 + 0])), 0x06040200u);
+            } else {
+              uint32_t a = (u[half * 2 + 0] >> 4u) & 0x0F0F0F0Fu; a |= (a >> 4u);
+              uint32_t b = (u[half * 2 + 1] >> 4u) & 0x0F0F0F0Fu; b |= (b >> 4u);
+              pk = perm_host(b, a, 0x06040200u);
+            }
+            w_s4_packed[r][S * 2 + half] = pk;
+          }
+        }
+      }
+
+      // Quantize synthetic activation x[128] to sequential s4 [-7, +7] with clip=0.90.
+      float x_f[128];
+      float amax = 0.0f;
+      for (int k = 0; k < 128; ++k) {
+        x_f[k] = (static_cast<float>(static_cast<int32_t>(next_u32() % 2001u) - 1000)) * 0.001f;
+        amax = std::fmax(amax, std::fabs(x_f[k]));
+      }
+      const float d_x = (amax * 0.90f) / 7.0f;
+      const float inv_d = 7.0f / (amax * 0.90f);
+      uint8_t x_q4[64];
+      int32_t qsum = 0;
+      for (int k = 0; k < 128; k += 2) {
+        const int32_t q0 = std::min(7, std::max(-7, static_cast<int32_t>(std::nearbyint(x_f[k] * inv_d))));
+        const int32_t q1 = std::min(7, std::max(-7, static_cast<int32_t>(std::nearbyint(x_f[k + 1] * inv_d))));
+        qsum += q0 + q1;
+        x_q4[k >> 1] = static_cast<uint8_t>((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
+      }
+      const float x_sum = d_x * static_cast<float>(qsum);
+
+      // Verify exact algebraic identity & measure weight-projection SQNR per row.
+      for (int r = 0; r < 16; ++r) {
+        int32_t idot = 0;
+        double ref_s4_dot = 0.0;
+        double exact_w_dot = 0.0;
+        for (int k = 0; k < 128; ++k) {
+          const int32_t xs4_u = (x_q4[k >> 1] >> ((k & 1) * 4)) & 0xFu;
+          const int32_t xs4 = (xs4_u >= 8) ? (xs4_u - 16) : xs4_u;
+          const int32_t ws4 = unpack_s4(w_s4_packed[r][k >> 3], k & 7);
+          idot += xs4 * ws4;
+          const double w_approx = static_cast<double>(kScaleW) * static_cast<double>(ws4) + static_cast<double>(kBiasS4);
+          ref_s4_dot += (static_cast<double>(d_x) * static_cast<double>(xs4)) * w_approx;
+          const int32_t w_u8 = (cid == 3u)
+              ? ((static_cast<int32_t>(static_cast<uint8_t>(w_i8[r][k])) ^ 0x80) - 0x6B)
+              : (static_cast<int32_t>(w_i8[r][k]) + 128);
+          exact_w_dot += (static_cast<double>(d_x) * static_cast<double>(xs4)) *
+                         (static_cast<double>(w_u8) - static_cast<double>(kOrigCentre));
+        }
+        const float got = kScaleW * d_x * static_cast<float>(idot) + kBiasS4 * x_sum;
+        assert(std::abs(static_cast<double>(got) - ref_s4_dot) < 1e-3);
+        sig_pow += exact_w_dot * exact_w_dot;
+        const double diff = static_cast<double>(got) - exact_w_dot;
+        err_pow += diff * diff;
+      }
+    }
+    const double sqnr_db = 10.0 * std::log10(sig_pow / std::max(1e-18, err_pow));
+    assert(sqnr_db >= 19.5);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -277,5 +483,6 @@ int main() {
   test_ring_and_swar_bit_exact();
   test_quantized_x_bias_identity();
   test_wave32_3w_alignbit_exact();
+  test_iu4_zero_upscale_s4_exact_and_sqnr();
   return 0;
 }
