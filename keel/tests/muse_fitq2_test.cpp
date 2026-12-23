@@ -776,6 +776,37 @@ void test_iu4_zero_upscale_math_and_packing() {
   }
 }
 
+void test_swizzle_grid_bijective() {
+  const uint32_t gxs[] = {1u, 3u, 52u, 96u, 156u};
+  const uint32_t gys[] = {1u, 2u, 7u, 8u, 9u, 16u, 17u, 32u};
+  for (uint32_t gx : gxs) {
+    for (uint32_t gy : gys) {
+      std::vector<uint8_t> seen(static_cast<size_t>(gx) * static_cast<size_t>(gy), 0u);
+      for (uint32_t by_in = 0u; by_in < gy; ++by_in) {
+        for (uint32_t bx_in = 0u; bx_in < gx; ++bx_in) {
+          uint32_t bx = bx_in;
+          uint32_t by = by_in;
+          if (gy > 1u) {
+            const uint32_t lin = by_in * gx + bx_in;
+            constexpr uint32_t kGrp = 8u;
+            const uint32_t stripe_w = gx * kGrp;
+            const uint32_t stripe = lin / stripe_w;
+            const uint32_t rem = lin - stripe * stripe_w;
+            const uint32_t m_cnt = std::min(kGrp, gy - stripe * kGrp);
+            bx = rem / m_cnt;
+            by = stripe * kGrp + (rem % m_cnt);
+          }
+          assert(bx < gx && by < gy);
+          const size_t idx = static_cast<size_t>(by) * static_cast<size_t>(gx) + static_cast<size_t>(bx);
+          assert(seen[idx] == 0u);
+          seen[idx] = 1u;
+        }
+      }
+      for (uint8_t v : seen) assert(v == 1u);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -785,5 +816,6 @@ int main() {
   test_wave32_3w_alignbit_exact();
   test_iu4_zero_upscale_s4_exact_and_sqnr();
   test_iu4_zero_upscale_math_and_packing();
+  test_swizzle_grid_bijective();
   return 0;
 }

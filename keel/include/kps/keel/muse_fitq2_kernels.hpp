@@ -999,6 +999,36 @@ __device__ __forceinline__ void muse_fitq2_rescale_ksup_tile(
 }
 
 #if !defined(__CUDACC__)
+// Pure LDS workgroup barrier: syncs wave LDS reads/writes without flushing global L1/SE caches
+// or stalling in-flight overlapped global weight/activation prefetches.
+__device__ __forceinline__ __attribute__((convergent)) void muse_fitq2_lds_barrier() noexcept {
+#if defined(ANNUL_AMD_GFX12) && ANNUL_AMD_GFX12
+  asm volatile("s_wait_dscnt 0\n\ts_barrier_signal -1\n\ts_barrier_wait 0xffff" ::: "memory");
+#else
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#endif
+}
+
+// Bijective M-grouped grid swizzle (8 M-tiles per N-column) so concurrent workgroups share
+// N-tile weights in L2 / Infinity Cache rather than streaming all N columns before M reuse.
+__device__ __forceinline__ void muse_fitq2_swizzle_grid(int32_t& bx, int32_t& by) noexcept {
+  const uint32_t gx = gridDim.x;
+  const uint32_t gy = gridDim.y;
+  if (gy <= 1u) {
+    bx = static_cast<int32_t>(blockIdx.x);
+    by = static_cast<int32_t>(blockIdx.y);
+    return;
+  }
+  const uint32_t lin = blockIdx.y * gx + blockIdx.x;
+  constexpr uint32_t kGrp = 8u;
+  const uint32_t stripe_w = gx * kGrp;
+  const uint32_t stripe = lin / stripe_w;
+  const uint32_t rem = lin - stripe * stripe_w;
+  const uint32_t m_cnt = min(kGrp, gy - stripe * kGrp);
+  bx = static_cast<int32_t>(rem / m_cnt);
+  by = static_cast<int32_t>(stripe * kGrp + (rem % m_cnt));
+}
+
 __device__ __forceinline__ uint32_t muse_fitq2_extract_3w(
     uint32_t w0,
     uint32_t w1,
@@ -1400,7 +1430,7 @@ __device__ __forceinline__ void muse_fitq2_wmma_ksup_body_amd(
       load_w_burst(tptr, pf0, pf1);
       store_w_burst(pf0, pf1);
     }
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
 #pragma unroll 1
     for (int32_t ks = ks_beg; ks < ks_end; ++ks) {
@@ -1445,7 +1475,7 @@ __device__ __forceinline__ void muse_fitq2_wmma_ksup_body_amd(
         }
         if (tid < kMRows) sXds[nxt][tid] = xds_pf;
         if (has_row) store_w_burst(pf0, pf1);
-        __syncthreads();
+        muse_fitq2_lds_barrier();
       }
     }
   } else {
@@ -1471,7 +1501,7 @@ __device__ __forceinline__ void muse_fitq2_wmma_ksup_body_amd(
             : make_float2(0.0f, 0.0f);
       }
       if (has_row) store_w_burst(pf0, pf1);
-      __syncthreads();
+      muse_fitq2_lds_barrier();
 
       if (has_row) {
         if (has_next) {
@@ -1481,7 +1511,7 @@ __device__ __forceinline__ void muse_fitq2_wmma_ksup_body_amd(
         muse_fitq2_wmma_ksup_compute_amd<CODE_ID, M_TILES>(
             sXq[0], sXds[0], w_raw, l16, lhi, i0, i1, i2, bo0, acc0, acc1, acc2, acc3);
       }
-      if (has_next) __syncthreads();
+      if (has_next) muse_fitq2_lds_barrier();
     }
   }
 }
@@ -2279,7 +2309,7 @@ __device__ __forceinline__ void muse_fitq2_wmma_entry(
       }
     }
     if (wg_x + static_cast<int32_t>(gridDim.x) < num_wg_x) {
-      __syncthreads();
+      muse_fitq2_lds_barrier();
     }
 #endif
   }
@@ -2598,7 +2628,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_prefill_body(
         w_raw, pf0, has_row0, sW, s_base, n_wbase, lane, l16, lhi, i0, i1, i2, bo0);
     muse_fitq2_decode_1x_half_to_sW<CODE_ID, 8>(
         w_raw, pf1, has_row1, sW, s_base, n_wbase + 1, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     if (has_next) {
       muse_fitq2_load_x_pf<2, 32, 64>(x_q8, x_ds, m_base, m_rem, K_pad, n_ksup, ks + 1, tid, mr0, c8, x_pf, xds_pf);
@@ -2612,7 +2642,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_prefill_body(
       muse_fitq2_wmma_2x2_compute_amd<CODE_ID, 8>(
           sXq, sXds, sW, m_wbase, n_wbase, lane, l16, lhi, acc00, acc01, acc10, acc11);
     }
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 }
 
@@ -2666,10 +2696,12 @@ __device__ __forceinline__ void muse_fitq2_wmma128_prefill_entry(
     int32_t dst_stride,
     int32_t code_id,
     int32_t add_mode) noexcept {
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 64;
+  int32_t swz_bx = 0, swz_by = 0;
+  muse_fitq2_swizzle_grid(swz_bx, swz_by);
+  const int32_t m_base = swz_by * 64;
   const int32_t tiles_r = N >> 4;
   const int32_t num_wg_x = (tiles_r + 7) >> 3;
-  if (static_cast<int32_t>(blockIdx.x) >= num_wg_x || m_base >= M) return;
+  if (swz_bx >= num_wg_x || m_base >= M) return;
 
   constexpr int32_t kWRawHalfStride = (FIXED_CODE == 2) ? 96 : 112;
   alignas(16) __shared__ muse_fitq2_sxq_elem_t sXq[64][kFitq2SXqCols];
@@ -2716,7 +2748,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_prefill_entry(
     }
   };
 
-  for (int32_t wg_x = static_cast<int32_t>(blockIdx.x);
+  for (int32_t wg_x = swz_bx;
        wg_x < num_wg_x;
        wg_x += static_cast<int32_t>(gridDim.x)) {
     const int32_t tr0 = (wg_x << 3) + (wn << 1);
@@ -2747,7 +2779,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_prefill_entry(
       if (has_row1) store_ntile(tr1, acc01, acc11);
     }
     if (wg_x + static_cast<int32_t>(gridDim.x) < num_wg_x) {
-      __syncthreads();
+      muse_fitq2_lds_barrier();
     }
   }
 }
@@ -2826,7 +2858,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128x64_prefill_body(
     muse_fitq2_store_x_pf<4, 32, 128>(sXq, sXds, tid, mr0, c8, x_pf, xds_pf);
     muse_fitq2_decode_1x_half_to_sW<CODE_ID, 4>(
         w_raw, pf, has_load, sW, s_base, load_nt, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     if (has_next) {
       muse_fitq2_load_x_pf<4, 32, 128>(x_q8, x_ds, m_base, m_rem, K_pad, n_ksup, ks + 1, tid, mr0, c8, x_pf, xds_pf);
@@ -2838,7 +2870,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128x64_prefill_body(
       muse_fitq2_wmma_2x2_compute_amd<CODE_ID, 4>(
           sXq, sXds, sW, m_wbase, n_wbase, lane, l16, lhi, acc00, acc01, acc10, acc11);
     }
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 }
 
@@ -2893,10 +2925,12 @@ __device__ __forceinline__ void muse_fitq2_wmma128x64_prefill_entry(
     int32_t dst_stride,
     int32_t code_id,
     int32_t add_mode) noexcept {
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 128;
+  int32_t swz_bx = 0, swz_by = 0;
+  muse_fitq2_swizzle_grid(swz_bx, swz_by);
+  const int32_t m_base = swz_by * 128;
   const int32_t tiles_r = N >> 4;
   const int32_t num_wg_x = (tiles_r + 3) >> 2;
-  if (static_cast<int32_t>(blockIdx.x) >= num_wg_x || m_base >= M) return;
+  if (swz_bx >= num_wg_x || m_base >= M) return;
 
   constexpr int32_t kWRawHalfStride = (FIXED_CODE == 2) ? 96 : 112;
   alignas(16) __shared__ muse_fitq2_sxq_elem_t sXq[128][kFitq2SXqCols];
@@ -2945,7 +2979,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128x64_prefill_entry(
     }
   };
 
-  for (int32_t wg_x = static_cast<int32_t>(blockIdx.x);
+  for (int32_t wg_x = swz_bx;
        wg_x < num_wg_x;
        wg_x += static_cast<int32_t>(gridDim.x)) {
     const int32_t tr_load = (wg_x << 2) + load_nt;
@@ -2976,7 +3010,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128x64_prefill_entry(
       if (has_row1) store_ntile(tr1, acc01, acc11);
     }
     if (wg_x + static_cast<int32_t>(gridDim.x) < num_wg_x) {
-      __syncthreads();
+      muse_fitq2_lds_barrier();
     }
   }
 }
@@ -3094,7 +3128,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_entry(
           : make_float2(0.0f, 0.0f);
     }
     store_t3_burst(pf0, pf1);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     // Prefetch up weights into pf0/pf1 while computing gate WMMAs.
     load_t3_burst(tp_u, pf0, pf1);
@@ -3102,7 +3136,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_entry(
         smem.gemm.sXq, smem.gemm.sXds, w_raw, l16, lhi, i0, i1, i2, bo0,
         accG0, accG1, accG2, accG3);
 
-    // Stage up weights into wave-private sW_raw (no __syncthreads needed), prefetch ks+1 gate!
+    // Stage up weights into wave-private sW_raw (no barrier needed), prefetch ks+1 gate!
     store_t3_burst(pf0, pf1);
     kps::keel::gpu_compat::wait_lds();
     if (has_next) {
@@ -3113,11 +3147,11 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_entry(
     muse_fitq2_wmma_ksup_compute_amd<2, M_TILES>(
         smem.gemm.sXq, smem.gemm.sXds, w_raw, l16, lhi, i0, i1, i2, bo0,
         accU0, accU1, accU2, accU3);
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 
   // Epilogue: wait for GEMM LDS use before reusing union smem.sH[16][128].
-  __syncthreads();
+  muse_fitq2_lds_barrier();
   const int32_t out_col = (blk << 7) + (wave << 4) + l16;
   const float sg = s_eff_g[out_col];
   const float su = s_eff_u[out_col];
@@ -3135,7 +3169,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_entry(
       const float val = (g / (1.0f + expf(-g))) * (su * au[k]);
       smem.sH[r_loc][(wave << 4) + l16] = val * sgn_col;
     }
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 #pragma unroll 1
     for (int32_t pass = 0; pass < 2; ++pass) {
       const int32_t r = wave + (pass << 3);
@@ -3146,7 +3180,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_entry(
         muse_fitq2_quant_store_wave32(v, x_q8_dn, x_ds_dn, gm, blk, H, n_hblk, lane);
       }
     }
-    if (need_post_sync) __syncthreads();
+    if (need_post_sync) muse_fitq2_lds_barrier();
   };
 
   emit_swiglu_tile(0, accG0, accU0, M_TILES > 1);
@@ -3213,7 +3247,7 @@ __device__ __forceinline__ void muse_fitq2_mlp_2x2_epilogue_amd(
   for (int32_t mh = 0; mh < N_PASSES; ++mh) {
     const int32_t m_half_base = m_base + (mh << 5);
     if (m_half_base >= M) break;
-    __syncthreads();
+    muse_fitq2_lds_barrier();
     if (wm == mh) {
 #pragma unroll
       for (int32_t k = 0; k < 8; ++k) {
@@ -3228,7 +3262,7 @@ __device__ __forceinline__ void muse_fitq2_mlp_2x2_epilogue_amd(
         sH[r0 + 16][col1] = (g11 / (1.0f + expf(-g11))) * (su1 * au11[k]) * sgn1;
       }
     }
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 #pragma unroll 1
     for (int32_t rr = wave; rr < 32; rr += N_WAVES) {
       const int32_t gm = m_half_base + rr;
@@ -3264,8 +3298,9 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64(
     int32_t K_pad) {
   constexpr uint32_t kTW = 24u;
   constexpr int32_t kWRawHalfStride = 96;
-  const int32_t blk = static_cast<int32_t>(blockIdx.x);
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 64;
+  int32_t blk = 0, swz_by = 0;
+  muse_fitq2_swizzle_grid(blk, swz_by);
+  const int32_t m_base = swz_by * 64;
   if (m_base >= M || (blk << 7) >= H) return;
 
   __shared__ union {
@@ -3333,19 +3368,19 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64(
         w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16, lhi, i0, i1, i2, bo0);
     muse_fitq2_decode_1x_half_to_sW<2, 8>(
         w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_load_1x_half_nt<2>(tp_u0, true, lane, pf0);
     muse_fitq2_load_1x_half_nt<2>(tp_u1, true, lane, pf1);
     muse_fitq2_wmma_2x2_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, ag00, ag01, ag10, ag11);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_decode_1x_half_to_sW<2, 8>(
         w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16, lhi, i0, i1, i2, bo0);
     muse_fitq2_decode_1x_half_to_sW<2, 8>(
         w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     if (has_next) {
       tp_g0 += static_cast<size_t>(8) * kTW;
@@ -3358,7 +3393,7 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64(
     }
     muse_fitq2_wmma_2x2_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, au00, au01, au10, au11);
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 
   muse_fitq2_mlp_2x2_epilogue_amd<8, 2, false>(
@@ -3387,8 +3422,9 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128(
     int32_t K_pad) {
   constexpr uint32_t kTW = 24u;
   constexpr int32_t kWRawHalfStride = 96;
-  const int32_t blk = static_cast<int32_t>(blockIdx.x);
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 128;
+  int32_t blk = 0, swz_by = 0;
+  muse_fitq2_swizzle_grid(blk, swz_by);
+  const int32_t m_base = swz_by * 128;
   if (m_base >= M || (blk << 7) >= H) return;
 
   __shared__ union {
@@ -3453,16 +3489,16 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128(
     muse_fitq2_store_x_pf<2, 64, 128>(smem.gemm.sXq, smem.gemm.sXds, tid, mr0, c8, x_pf, xds_pf);
     muse_fitq2_decode_1x_half_to_sW<2, 8>(
         w_raw, pf, true, smem.gemm.sW, s_base, load_nt, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_load_1x_half_nt<2>(tp_u, true, lane, pf);
     muse_fitq2_wmma_2x2_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, ag00, ag01, ag10, ag11);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_decode_1x_half_to_sW<2, 8>(
         w_raw, pf, true, smem.gemm.sW, s_base, load_nt, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     if (has_next) {
       tp_g += static_cast<size_t>(8) * kTW;
@@ -3472,7 +3508,7 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128(
     }
     muse_fitq2_wmma_2x2_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, au00, au01, au10, au11);
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 
   muse_fitq2_mlp_2x2_epilogue_amd<16, 4, false>(
@@ -4234,7 +4270,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_iu4_body(
     muse_fitq2_store_x4_pf<128>(sXq, sXds, tid, mr, c4, x_pf, xds_pf);
     muse_fitq2_decode_1x_half_to_sW4<CODE_ID, 8>(
         w_raw, pf, has_load, sW, s_base, load_nt, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     if (has_next) {
       muse_fitq2_load_x4_pf<128>(x_q4, x_ds, m_base, m_rem, K_pad, n_ksup, ks + 1, tid, mr, c4, x_pf, xds_pf);
@@ -4246,7 +4282,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_iu4_body(
       muse_fitq2_wmma_2x2_iu4_compute_amd<CODE_ID, 8>(
           sXq, sXds, sW, m_wbase, n_wbase, lane, l16, lhi, acc00, acc01, acc10, acc11);
     }
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 }
 
@@ -4301,10 +4337,12 @@ __device__ __forceinline__ void muse_fitq2_wmma128_iu4_entry(
     int32_t dst_stride,
     int32_t code_id,
     int32_t add_mode) noexcept {
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 128;
+  int32_t swz_bx = 0, swz_by = 0;
+  muse_fitq2_swizzle_grid(swz_bx, swz_by);
+  const int32_t m_base = swz_by * 128;
   const int32_t tiles_r = N >> 4;
   const int32_t num_wg_x = (tiles_r + 7) >> 3;
-  if (static_cast<int32_t>(blockIdx.x) >= num_wg_x || m_base >= M) return;
+  if (swz_bx >= num_wg_x || m_base >= M) return;
 
   constexpr int32_t kWRawHalfStride = (FIXED_CODE == 2) ? 96 : 112;
   alignas(16) __shared__ muse_fitq2_sxq4_elem_t sXq[128][kFitq2SXq4Cols];
@@ -4353,7 +4391,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_iu4_entry(
     }
   };
 
-  for (int32_t wg_x = static_cast<int32_t>(blockIdx.x);
+  for (int32_t wg_x = swz_bx;
        wg_x < num_wg_x;
        wg_x += static_cast<int32_t>(gridDim.x)) {
     const int32_t tr_load = (wg_x << 3) + load_nt;
@@ -4384,7 +4422,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_iu4_entry(
       if (has_row1) store_ntile(tr1, acc01, acc11);
     }
     if (wg_x + static_cast<int32_t>(gridDim.x) < num_wg_x) {
-      __syncthreads();
+      muse_fitq2_lds_barrier();
     }
   }
 }
@@ -4422,8 +4460,9 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4(
     float clip) {
   constexpr uint32_t kTW = 24u;
   constexpr int32_t kWRawHalfStride = 96;
-  const int32_t blk = static_cast<int32_t>(blockIdx.x);
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 64;
+  int32_t blk = 0, swz_by = 0;
+  muse_fitq2_swizzle_grid(blk, swz_by);
+  const int32_t m_base = swz_by * 64;
   if (m_base >= M || (blk << 7) >= H) return;
 
   __shared__ union {
@@ -4491,19 +4530,19 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4(
         w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16, lhi, i0, i1, i2, bo0);
     muse_fitq2_decode_1x_half_to_sW4<2, 8>(
         w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_load_1x_half_nt<2>(tp_u0, true, lane, pf0);
     muse_fitq2_load_1x_half_nt<2>(tp_u1, true, lane, pf1);
     muse_fitq2_wmma_2x2_iu4_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, ag00, ag01, ag10, ag11);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_decode_1x_half_to_sW4<2, 8>(
         w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16, lhi, i0, i1, i2, bo0);
     muse_fitq2_decode_1x_half_to_sW4<2, 8>(
         w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     if (has_next) {
       tp_g0 += static_cast<size_t>(8) * kTW;
@@ -4516,7 +4555,7 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4(
     }
     muse_fitq2_wmma_2x2_iu4_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, au00, au01, au10, au11);
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 
   muse_fitq2_mlp_2x2_epilogue_amd<8, 2, true>(
@@ -4543,8 +4582,9 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4(
     float clip) {
   constexpr uint32_t kTW = 24u;
   constexpr int32_t kWRawHalfStride = 96;
-  const int32_t blk = static_cast<int32_t>(blockIdx.x);
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 128;
+  int32_t blk = 0, swz_by = 0;
+  muse_fitq2_swizzle_grid(blk, swz_by);
+  const int32_t m_base = swz_by * 128;
   if (m_base >= M || (blk << 7) >= H) return;
 
   __shared__ union {
@@ -4609,16 +4649,16 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4(
     muse_fitq2_store_x4_pf<128>(smem.gemm.sXq, smem.gemm.sXds, tid, mr, c4, x_pf, xds_pf);
     muse_fitq2_decode_1x_half_to_sW4<2, 8>(
         w_raw, pf, true, smem.gemm.sW, s_base, load_nt, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_load_1x_half_nt<2>(tp_u, true, lane, pf);
     muse_fitq2_wmma_2x2_iu4_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, ag00, ag01, ag10, ag11);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     muse_fitq2_decode_1x_half_to_sW4<2, 8>(
         w_raw, pf, true, smem.gemm.sW, s_base, load_nt, lane, l16, lhi, i0, i1, i2, bo0);
-    __syncthreads();
+    muse_fitq2_lds_barrier();
 
     if (has_next) {
       tp_g += static_cast<size_t>(8) * kTW;
@@ -4628,7 +4668,7 @@ k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4(
     }
     muse_fitq2_wmma_2x2_iu4_compute_amd<2, 8>(
         smem.gemm.sXq, smem.gemm.sXds, smem.gemm.sW, m_wbase, n_wbase, lane, l16, lhi, au00, au01, au10, au11);
-    if (has_next) __syncthreads();
+    if (has_next) muse_fitq2_lds_barrier();
   }
 
   muse_fitq2_mlp_2x2_epilogue_amd<16, 4, true>(

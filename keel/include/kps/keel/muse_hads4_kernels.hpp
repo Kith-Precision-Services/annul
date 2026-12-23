@@ -91,9 +91,14 @@ __device__ __forceinline__ uint16_t muse_ld_cached_u16(const uint16_t* ptr) noex
 
 #if !defined(__CUDACC__)
 __device__ __forceinline__ uint4 muse_ld_nt_v4_u32_amd(const uint4* ptr) noexcept {
+#if defined(ANNUL_AMD_GFX12) && ANNUL_AMD_GFX12
+  // RDNA4 (64 MiB Infinity Cache): keep weight loads cached so M-blocks reuse N-tiles in MALL.
+  return *ptr;
+#else
   using u32_vec4_t = uint32_t __attribute__((ext_vector_type(4)));
   const u32_vec4_t v = __builtin_nontemporal_load(reinterpret_cast<const u32_vec4_t*>(ptr));
   return make_uint4(v.x, v.y, v.z, v.w);
+#endif
 }
 
 // Shared AMD non-temporal pipelined dot product over one Had128S4H75 weight row.
