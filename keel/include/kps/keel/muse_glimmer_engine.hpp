@@ -14852,6 +14852,11 @@ class MuseGlimmerEngine {
               }
 #endif
             } else {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+              constexpr uint16_t kBxFa2Fp16 = 256u;
+#else
+              constexpr uint16_t kBxFa2Fp16 = 128u;
+#endif
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
               if ((k_.gqa16_prefill_fa2_f16_fitq2_s4 != nullptr) &&
                   (dl.o_proj.kind == DevMatKind::Fitq2) &&
@@ -14878,12 +14883,7 @@ class MuseGlimmerEngine {
                 attn_fitq2_is_s4 = true;
               } else
 #endif
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-              const uint16_t bx_fa2_fp16 = 256u;
-#else
-              const uint16_t bx_fa2_fp16 = 128u;
-#endif
-              if (!emit(k_.gqa16_prefill_fa2, gx_fa2, gy_fa2, 1, bx_fa2_fp16, 1, 1,
+              if (!emit(k_.gqa16_prefill_fa2, gx_fa2, gy_fa2, 1, kBxFa2Fp16, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
                                  kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
