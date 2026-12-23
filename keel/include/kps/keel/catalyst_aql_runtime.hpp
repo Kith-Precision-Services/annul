@@ -76,9 +76,17 @@ struct KfdTopologyNode {
   uint32_t array_count = 0;
   uint32_t cu_per_simd_array = 0;
   uint32_t max_engine_clk_fcompute = 0;
+  uint64_t unique_id = 0;
+  uint64_t vis_vram_bytes = 0;
 
   [[nodiscard]] constexpr uint32_t compute_units() const noexcept {
     return array_count * cu_per_simd_array;
+  }
+
+  // Discrete AMD GPU with CPU-visible ReBAR VRAM (>= 4 GiB). APUs report unique_id == 0
+  // (or tiny carveout) and stay on coherent GTT UMA.
+  [[nodiscard]] constexpr bool is_discrete_vram() const noexcept {
+    return unique_id != 0 && vis_vram_bytes >= (4ull << 30);
   }
 
   [[nodiscard]] inline std::string gcn_arch_name() const {
@@ -172,8 +180,16 @@ namespace detail {
       else if (key == "array_count") node.array_count = static_cast<uint32_t>(val);
       else if (key == "cu_per_simd_array") node.cu_per_simd_array = static_cast<uint32_t>(val);
       else if (key == "max_engine_clk_fcompute") node.max_engine_clk_fcompute = static_cast<uint32_t>(val);
+      else if (key == "unique_id") node.unique_id = val;
     }
     if (node.simd_count > 0) {
+      if (node.unique_id != 0 && node.drm_render_minor > 0) {
+        std::ifstream vifs(
+            "/sys/class/drm/renderD" + std::to_string(node.drm_render_minor) +
+            "/device/mem_info_vis_vram_total");
+        uint64_t vis_b = 0;
+        if (vifs >> vis_b) node.vis_vram_bytes = vis_b;
+      }
       nodes.push_back(node);
     }
   }
@@ -697,6 +713,19 @@ class KfdRuntime {
   [[nodiscard]] bool ext_coherent_supported() const noexcept {
     return ext_coherent_supported_;
   }
+  [[nodiscard]] bool is_discrete_vram() const noexcept {
+    return node_.is_discrete_vram();
+  }
+  [[nodiscard]] uint64_t read_vram_free_bytes() const noexcept {
+    if (!node_.is_discrete_vram() || node_.drm_render_minor == 0) return 0;
+    const std::string base =
+        "/sys/class/drm/renderD" + std::to_string(node_.drm_render_minor) + "/device/";
+    uint64_t total = 0, used = 0;
+    std::ifstream ft(base + "mem_info_vram_total");
+    std::ifstream fu(base + "mem_info_vram_used");
+    if (!(ft >> total) || !(fu >> used) || total <= used) return 0;
+    return total - used;
+  }
   [[nodiscard]] uint32_t queue_id() const noexcept { return queue_id_; }
   [[nodiscard]] uint32_t event_id() const noexcept { return event_id_; }
   [[nodiscard]] uint64_t write_dispatch_id() const noexcept {
@@ -721,6 +750,11 @@ class KfdRuntime {
   [[nodiscard]] const KfdBuffer& eop_buffer() const noexcept { return eop_buf_; }
 
   [[nodiscard]] uint32_t flags_for_kind(KfdMemKind kind) const noexcept {
+    if (kind == KfdMemKind::CoherentData && node_.is_discrete_vram()) {
+      // Discrete GPU with full CPU-visible ReBAR VRAM: place weights, KV, and scratch
+      // in L2-cached GDDR6 VRAM (burst acquire/release system scopes maintain coherency).
+      return kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable | kfd::kAllocMemFlagPublic;
+    }
     uint32_t f = kfd::kAllocMemFlagGtt | kfd::kAllocMemFlagWritable |
                  kfd::kAllocMemFlagPublic | kfd::kAllocMemFlagCoherent;
     switch (kind) {

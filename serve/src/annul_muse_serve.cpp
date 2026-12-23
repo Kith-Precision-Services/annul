@@ -105,6 +105,7 @@ struct CliOptions {
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
   std::string mixa_gguf_path;
+  bool exl3_fp16{false};
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -168,6 +169,8 @@ void print_usage(const char* argv0) {
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
       << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
+      << "  --exl3-fp16            Force legacy FP16 WMMA / fdot2 on EXL3T16 (default: cb12_i8 IU8 WMMA + dot4_i8)\n"
+      << "  --exl3-i8              Use zero-recut cb12_i8 IU8 WMMA + dot4_i8 on EXL3T16 (default)\n"
       << "  --loop-sidecar <path>  Path to Gated Loop Transformer sidecar GGUF (e.g. r22-loop-20-32.gguf)\n"
       << "  --loop-passes <N>      Override loop pass count 1..16 (default: 0 = sidecar loop.count)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
@@ -367,6 +370,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         opts.mixa_gguf_path = std::string(v);
         opts.weight_mode = kps::keel::MuseWeightMode::MixA;
       }
+    } else if (arg == "--exl3-fp16") {
+      opts.exl3_fp16 = true;
+    } else if (arg == "--exl3-i8") {
+      opts.exl3_fp16 = false;
     } else if (arg == "--loop-sidecar") {
       auto v = need_val(arg);
       if (err.empty()) opts.loop_sidecar_path = (v == "off") ? std::string() : std::string(v);
@@ -7389,6 +7396,7 @@ int main(int argc, char** argv) {
   init_opts.runtime_loras = opts.runtime_loras;
   init_opts.weight_mode = opts.weight_mode;
   init_opts.mixa_gguf_path = opts.mixa_gguf_path;
+  init_opts.exl3_fp16 = opts.exl3_fp16;
   init_opts.kv_quant = opts.kv_quant;
   init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
   init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
