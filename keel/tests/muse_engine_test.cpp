@@ -4744,6 +4744,325 @@ void run_tree_nucleus_filter_test(const char* hsaco_env) {
 #endif
 }
 
+void run_litetree_multiplicative_test(const char* hsaco_env) {
+  constexpr int32_t kV = 64;
+  constexpr int32_t kE = 4;
+  constexpr int32_t kH = 4;
+  constexpr int32_t kR = 4;
+  constexpr int32_t kDraft = 3;
+  constexpr int32_t kTop = 4;
+  constexpr int32_t kMaxNodes = 12;
+  constexpr int32_t kAnchor = 2;
+  constexpr int32_t kBasePos = 10;
+
+  auto f32_bytes = [](const std::vector<float>& vals) {
+    std::vector<uint8_t> b(vals.size() * sizeof(float));
+    std::memcpy(b.data(), vals.data(), b.size());
+    return b;
+  };
+  auto make_st = [&](bool has_mode, float mode_val) {
+    std::vector<float> wp(static_cast<size_t>(kR * kE), 0.0f);
+    std::vector<float> bp = {0.25f, -0.5f, 0.0f, 0.1f};
+    std::vector<float> wc(static_cast<size_t>(kR * kE), 0.0f);
+    std::vector<float> bc = {0.1f, 0.0f, -0.2f, 0.05f};
+    std::vector<float> wctx(static_cast<size_t>(kR * kH), 0.0f);
+    std::vector<float> bctx = {0.5f, 1.0f, -0.25f, 0.0f};
+    // Distinct coordinates so additive vs multiplicative clearly separate candidates.
+    wp[0 * kE + 0] = 2.0f;
+    wp[1 * kE + 1] = -1.5f;
+    wctx[0 * kH + 0] = 3.0f;
+    wctx[1 * kH + 1] = 2.0f;
+    wc[0 * kE + 2] = 1.5f;
+    wc[1 * kE + 3] = 2.5f;
+    wc[0 * kE + 0] = -0.5f;
+    std::vector<TypedStTensor> ts = {
+        {"litetree.w_parent", "F32", {kR, kE}, f32_bytes(wp)},
+        {"litetree.b_parent", "F32", {kR}, f32_bytes(bp)},
+        {"litetree.w_child", "F32", {kR, kE}, f32_bytes(wc)},
+        {"litetree.b_child", "F32", {kR}, f32_bytes(bc)},
+        {"litetree.w_ctx", "F32", {kR, kH}, f32_bytes(wctx)},
+        {"litetree.b_ctx", "F32", {kR}, f32_bytes(bctx)},
+        {"litetree.tau", "F32", {1}, f32_bytes({2.0f})},
+    };
+    if (has_mode) {
+      ts.push_back({"litetree.bilinear_mode", "F32", {1}, f32_bytes({mode_val})});
+    }
+    return serialize_safetensors_typed(ts);
+  };
+
+  auto load_head = [&](const std::vector<uint8_t>& blob, bool expect_ok,
+                       solospec::SoloSpecLiteTreeHead& out) {
+    solospec::SafetensorsView sv;
+    std::string err;
+    assert(solospec::SafetensorsView::from_memory(blob, sv, err));
+    const bool ok = solospec::SoloSpecLiteTreeHead::load_from_safetensors(sv, out, err);
+    assert(ok == expect_ok);
+  };
+
+  solospec::SoloSpecLiteTreeHead h_default{}, h_add{}, h_mult{}, h_bad{};
+  load_head(make_st(false, 0.0f), true, h_default);
+  assert(!h_default.multiplicative);
+  load_head(make_st(true, 0.0f), true, h_add);
+  assert(!h_add.multiplicative);
+  load_head(make_st(true, 1.0f), true, h_mult);
+  assert(h_mult.multiplicative);
+  load_head(make_st(true, 2.0f), false, h_bad);
+  load_head(make_st(true, -1.0f), false, h_bad);
+  load_head(make_st(true, std::numeric_limits<float>::quiet_NaN()), false, h_bad);
+
+  // Verify init_zero resets multiplicative flag back to false.
+  h_mult.init_zero(kH, kE, kR, 2);
+  assert(!h_mult.multiplicative);
+  load_head(make_st(true, 1.0f), true, h_mult);
+  assert(h_mult.multiplicative);
+
+  // Exact score_candidates parity check for multiplicative (with ctx, without ctx, vs additive).
+  std::vector<float> emb(static_cast<size_t>(kV * kE), 0.0f);
+  for (int32_t t = 0; t < kV; ++t) {
+    emb[static_cast<size_t>(t * kE + (t % kE))] = 1.0f;
+  }
+  const std::vector<float> h_j = {1.5f, -2.0f, 0.25f, 0.75f};
+  const std::vector<int32_t> cands = {0, 2, 3, 5};
+  const std::vector<float> log_q = {-0.2f, -0.5f, -0.9f, -1.4f};
+  std::vector<float> got_mult(cands.size()), got_add(cands.size()), got_noctx(cands.size());
+  assert(h_mult.score_candidates(0, 1, cands, log_q, emb.data(), kV, h_j.data(), got_mult));
+  assert(h_add.score_candidates(0, 1, cands, log_q, emb.data(), kV, h_j.data(), got_add));
+  assert(h_mult.score_candidates(0, 1, cands, log_q, emb.data(), kV, nullptr, got_noctx));
+
+  // Reference calculation matching tau * log_q + dot(u_p * h_ctx, v_c) renormalized to top-K mass.
+  auto ref_scores = [&](bool mult, const float* ctx, std::vector<float>& out) {
+    std::vector<double> raw_z(cands.size(), 0.0);
+    double max_z = -1e300;
+    for (size_t i = 0; i < cands.size(); ++i) {
+      double bm = 0.0;
+      for (int32_t r = 0; r < kR; ++r) {
+        double up = h_mult.b_parent[r];
+        double vc = h_mult.b_child[r];
+        for (int32_t d = 0; d < kE; ++d) {
+          up += static_cast<double>(h_mult.w_parent[r * kE + d]) * emb[0 * kE + d];
+          vc += static_cast<double>(h_mult.w_child[r * kE + d]) * emb[cands[i] * kE + d];
+        }
+        double ue = up;
+        if (ctx != nullptr) {
+          double hc = h_mult.b_ctx[r];
+          for (int32_t d = 0; d < kH; ++d) {
+            hc += static_cast<double>(h_mult.w_ctx[r * kH + d]) * ctx[d];
+          }
+          ue = mult ? (up * hc) : (up + hc);
+        }
+        bm += ue * vc;
+      }
+      raw_z[i] = static_cast<double>(h_mult.tau) * log_q[i] + bm;
+      max_z = std::max(max_z, raw_z[i]);
+    }
+    double max_q = -1e300;
+    for (float lq : log_q) max_q = std::max(max_q, static_cast<double>(lq));
+    double sq = 0.0;
+    for (float lq : log_q) sq += std::exp(static_cast<double>(lq) - max_q);
+    const double log_mass = std::min(0.0, max_q + std::log(sq));
+    double sz = 0.0;
+    for (double z : raw_z) sz += std::exp(z - max_z);
+    const double lse = max_z + std::log(sz);
+    out.resize(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) out[i] = static_cast<float>((raw_z[i] - lse) + log_mass);
+  };
+  std::vector<float> ref_mult, ref_add, ref_noctx;
+  ref_scores(true, h_j.data(), ref_mult);
+  ref_scores(false, h_j.data(), ref_add);
+  ref_scores(true, nullptr, ref_noctx);
+  bool differs_from_add = false;
+  for (size_t i = 0; i < cands.size(); ++i) {
+    assert(std::fabs(got_mult[i] - ref_mult[i]) < 1e-5f);
+    assert(std::fabs(got_add[i] - ref_add[i]) < 1e-5f);
+    assert(std::fabs(got_noctx[i] - ref_noctx[i]) < 1e-5f);
+    if (std::fabs(got_mult[i] - got_add[i]) > 1e-2f) differs_from_add = true;
+  }
+  assert(differs_from_add);
+
+  // Direct host + Metal GPU k_muse_dflash2_build_tree parity with write_scalars=8 (mult + skip_d0)
+  // and write_scalars=12 (add + skip_d0), using inv_tau=0.5 baked into pred_cb only (hproj scale=1.0 for mult).
+  std::vector<solospec::DraftDepthCandidates> dcs(kDraft);
+  std::vector<float> flat_vals(static_cast<size_t>(kDraft * kTop), 0.0f);
+  std::vector<int32_t> flat_ids(static_cast<size_t>(kDraft * kTop), 0);
+  const float base_sc[kTop] = {-0.1f, -0.4f, -0.65f, -0.9f};
+  for (int32_t d = 0; d < kDraft; ++d) {
+    dcs[d].token_ids.resize(kTop);
+    dcs[d].log_probs.resize(kTop);
+    for (int32_t k = 0; k < kTop; ++k) {
+      const int32_t tid = 8 + d * 8 + k;
+      dcs[d].token_ids[k] = tid;
+      dcs[d].log_probs[k] = base_sc[k];
+      flat_ids[static_cast<size_t>(d * kTop + k)] = tid;
+      flat_vals[static_cast<size_t>(d * kTop + k)] = base_sc[k];
+    }
+  }
+
+  std::vector<uint16_t> pred_cb_bf16(static_cast<size_t>(kV * kR), 0u);
+  std::vector<uint16_t> succ_cb_bf16(static_cast<size_t>(kV * kR), 0u);
+  std::vector<float> hproj_mult(static_cast<size_t>(kDraft * kR), 0.0f);
+  std::vector<float> hproj_add(static_cast<size_t>(kDraft * kR), 0.0f);
+  constexpr float kInvTau = 0.5f;
+  auto set_bf16 = [](std::vector<uint16_t>& cb, int32_t tok, int32_t r, float v) {
+    cb[static_cast<size_t>(tok * kR + r)] = quant::f32_to_bf16(v);
+  };
+  // Depth 0 anchor (tok 2): huge positive bias on d=1 tail token 11 if selector were NOT skipped.
+  set_bf16(pred_cb_bf16, kAnchor, 0, 8.0f * kInvTau);
+  set_bf16(succ_cb_bf16, 11, 0, 10.0f);
+  // Depth 1 parent tokens (8..11): boost d=2 token 19 strongly under multiplicative (hp * prf),
+  // while additive (hp + prf) keeps token 16 ahead via negative hp[1].
+  for (int32_t p = 8; p < 12; ++p) {
+    set_bf16(pred_cb_bf16, p, 0, -4.0f * kInvTau);
+    set_bf16(pred_cb_bf16, p, 1, 2.0f * kInvTau);
+  }
+  set_bf16(succ_cb_bf16, 19, 0, 3.0f);   // mult: (-2.0 * -2.0)*3.0 = +12.0; add: (-1.0 + -2.0)*3.0 = -9.0
+  set_bf16(succ_cb_bf16, 16, 1, 2.0f);   // mult: (1.0 * 1.0)*2.0 = +2.0; add: (0.5 + 1.0)*2.0 = +3.0
+  // Depth 2 parents (16..19): modest bias promoting token 26 over 24.
+  for (int32_t p = 16; p < 20; ++p) {
+    set_bf16(pred_cb_bf16, p, 2, 3.0f * kInvTau);
+  }
+  set_bf16(succ_cb_bf16, 26, 2, 2.0f);
+  for (int32_t d = 0; d < kDraft; ++d) {
+    const float h0 = (d == 0) ? 4.0f : ((d == 1) ? -2.0f : 1.0f);
+    const float h1 = 1.0f;
+    const float h2 = 1.5f;
+    hproj_mult[static_cast<size_t>(d * kR + 0)] = h0;
+    hproj_mult[static_cast<size_t>(d * kR + 1)] = h1;
+    hproj_mult[static_cast<size_t>(d * kR + 2)] = h2;
+    hproj_add[static_cast<size_t>(d * kR + 0)] = h0 * kInvTau;
+    hproj_add[static_cast<size_t>(d * kR + 1)] = h1 * kInvTau;
+    hproj_add[static_cast<size_t>(d * kR + 2)] = h2 * kInvTau;
+  }
+
+  auto make_sel_fn = [&](bool additive, const std::vector<float>& hp_buf) {
+    return [&, additive](int32_t d, int32_t parent_tok, const std::vector<int32_t>& ct,
+                         const std::vector<float>& base, std::vector<float>& out) {
+      out = base;
+      if (d == 0) return;  // lt_skip_d0
+      for (size_t k = 0; k < ct.size(); ++k) {
+        float acc = 0.0f;
+        for (int32_t r = 0; r < kR; ++r) {
+          const float hp = hp_buf[static_cast<size_t>(d * kR + r)];
+          const float prf = quant::bf16_to_f32(pred_cb_bf16[static_cast<size_t>(parent_tok * kR + r)]);
+          const float sc = quant::bf16_to_f32(succ_cb_bf16[static_cast<size_t>(ct[k] * kR + r)]);
+          const float g = additive ? (hp + prf) : (hp * prf);
+          acc = std::fmaf(g, sc, acc);
+        }
+        out[k] = base[k] + acc;
+      }
+    };
+  };
+
+  muse_tree::MuseTreeBuildParams bp{kMaxNodes, true, false, 1.0f, 1.0f, 1.0f, 0.0f, 0ull};
+  muse_tree::MuseTreePlan h_plan_mult{}, h_plan_add{}, h_plan_raw{};
+  auto no_sel = [](int32_t, int32_t, const std::vector<int32_t>&,
+                   const std::vector<float>&, std::vector<float>&) {};
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, bp, no_sel, h_plan_raw));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, bp, make_sel_fn(false, hproj_mult), h_plan_mult));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, bp, make_sel_fn(true, hproj_add), h_plan_add));
+  // Confirm d=0 was skipped (first node at depth 1 is raw top token 8, not boosted token 11).
+  assert(h_plan_mult.token_ids[1] == 8);
+  assert(h_plan_add.token_ids[1] == 8);
+  // Confirm d>=1 multiplicative diverges from both raw and additive (promotes token 19 at depth 2).
+  bool mult_has_19_early = false, add_has_19_early = false;
+  for (int32_t u = 1; u < h_plan_mult.n_nodes; ++u) {
+    if (h_plan_mult.depth[u] == 2 && h_plan_mult.token_ids[u] == 19) mult_has_19_early = true;
+    if (h_plan_add.depth[u] == 2 && h_plan_add.token_ids[u] == 19) add_has_19_early = true;
+  }
+  assert(mult_has_19_early && !add_has_19_early);
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  {
+    catalyst_metal::MetalDevice dev;
+    catalyst_metal::MetalModule mod;
+    std::string err;
+    assert(dev.init(0, err));
+    if (hsaco_env && hsaco_env[0] != '\0') {
+      assert(mod.load_metallib_file(dev, hsaco_env, err));
+    } else {
+      assert(mod.load_default_directory(dev, err));
+    }
+    const catalyst_metal::MetalKernelInfo* k_build = nullptr;
+    assert(mod.resolve("k_muse_dflash2_build_tree", k_build, err));
+
+    catalyst_metal::MetalUmaAlloc b_vals{}, b_ids{}, b_pred{}, b_succ{}, b_hp{}, b_args{}, b_vp{}, b_tok{}, b_rope{}, b_kv{}, b_mask{};
+    assert(dev.alloc_shared(flat_vals.size() * sizeof(float), b_vals, err));
+    assert(dev.alloc_shared(flat_ids.size() * sizeof(int32_t), b_ids, err));
+    assert(dev.alloc_shared(pred_cb_bf16.size() * sizeof(uint16_t), b_pred, err));
+    assert(dev.alloc_shared(succ_cb_bf16.size() * sizeof(uint16_t), b_succ, err));
+    assert(dev.alloc_shared(hproj_mult.size() * sizeof(float), b_hp, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseDFlash2TreeBuildArgs), b_args, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseTreeVerifyPlanDev), b_vp, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_tok, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_rope, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_kv, err));
+    assert(dev.alloc_shared(64u * sizeof(uint64_t), b_mask, err));
+    std::memcpy(b_vals.host_ptr, flat_vals.data(), flat_vals.size() * sizeof(float));
+    std::memcpy(b_ids.host_ptr, flat_ids.data(), flat_ids.size() * sizeof(int32_t));
+    std::memcpy(b_pred.host_ptr, pred_cb_bf16.data(), pred_cb_bf16.size() * sizeof(uint16_t));
+    std::memcpy(b_succ.host_ptr, succ_cb_bf16.data(), succ_cb_bf16.size() * sizeof(uint16_t));
+
+    auto run_gpu = [&](int32_t ws, const std::vector<float>& hp_buf, const muse_tree::MuseTreePlan& expected) {
+      std::memcpy(b_hp.host_ptr, hp_buf.data(), hp_buf.size() * sizeof(float));
+      std::memset(b_vp.host_ptr, 0, sizeof(muse_tree::MuseTreeVerifyPlanDev));
+      muse_tree::MuseDFlash2TreeBuildArgs a{};
+      a.topk_vals = b_vals.gpu_addr;
+      a.topk_ids = b_ids.gpu_addr;
+      a.hproj = b_hp.gpu_addr;
+      a.pred_cb_bf16 = b_pred.gpu_addr;
+      a.succ_cb_bf16 = b_succ.gpu_addr;
+      a.out_tok_ids = b_tok.gpu_addr;
+      a.out_rope_pos = b_rope.gpu_addr;
+      a.out_kv_write_pos = b_kv.gpu_addr;
+      a.out_ancestry = b_mask.gpu_addr;
+      a.out_verify_plan = b_vp.gpu_addr;
+      a.anchor_tok = kAnchor;
+      a.base_pos = kBasePos;
+      a.n_draft = kDraft;
+      a.k_top = kTop;
+      a.sel_rank = kR;
+      a.vocab_size = kV;
+      a.max_nodes = kMaxNodes;
+      a.slot_rows = kMaxNodes;
+      a.greedy = 1;
+      a.coupled_gumbel = 0;
+      a.temperature = 1.0f;
+      a.edge_sigma = 1.0f;
+      a.max_depth = kDraft;
+      a.write_scalars = ws;
+      a.top_p = 1.0f;
+      a.min_p = 0.0f;
+      std::memcpy(b_args.host_ptr, &a, sizeof(a));
+
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push_args(*k_build, 1, 1, 1, 256, 1, 1, false, err, b_args.gpu_addr));
+      assert(mb.submit_and_wait(err));
+
+      const auto* vp = reinterpret_cast<const muse_tree::MuseTreeVerifyPlanDev*>(b_vp.host_ptr);
+      assert(vp->n_nodes == expected.n_nodes);
+      for (int32_t u = 0; u < expected.n_nodes; ++u) {
+        assert(vp->token_ids[u] == expected.token_ids[u]);
+        assert(vp->parent[u] == expected.parent_idx[u]);
+        assert(vp->logical_pos[u] == expected.logical_pos[u]);
+      }
+    };
+
+    run_gpu(/*write_scalars=*/8, hproj_mult, h_plan_mult);     // lt_additive=0, lt_skip_d0=1
+    run_gpu(/*write_scalars=*/4 | 8, hproj_add, h_plan_add);   // lt_additive=1, lt_skip_d0=1
+
+    dev.free_shared(b_vals); dev.free_shared(b_ids); dev.free_shared(b_pred); dev.free_shared(b_succ);
+    dev.free_shared(b_hp); dev.free_shared(b_args); dev.free_shared(b_vp); dev.free_shared(b_tok);
+    dev.free_shared(b_rope); dev.free_shared(b_kv); dev.free_shared(b_mask);
+    mod.unload();
+    dev.shutdown();
+    std::printf("[LiteTreeMult] PASS: safetensors bilinear_mode round-trip + score_candidates + Metal GPU k_muse_dflash2_build_tree (ws=8 mult+skip_d0, ws=12 add+skip_d0)\n");
+  }
+#else
+  (void)hsaco_env;
+  std::printf("[LiteTreeMult] PASS: safetensors bilinear_mode round-trip + score_candidates + host tree parity\n");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -4772,6 +5091,7 @@ int main() {
   const bool run_mxfp4 = (!mode_env || std::strcmp(mode_env, "mxfp4") == 0 || std::strcmp(mode_env, "all") == 0);
   const bool run_tq4 = (!mode_env || std::strcmp(mode_env, "tq4") == 0 || std::strcmp(mode_env, "all") == 0);
   run_tree_nucleus_filter_test(hsaco_env);
+  run_litetree_multiplicative_test(hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });

@@ -2831,12 +2831,13 @@ struct SoloSpecLiteTreeHead {
   int32_t proj_dim = 0;
   int32_t mlp_hidden = 0;
   float tau = 1.0f;
+  bool multiplicative = false;
 
   // Bilinear match parameters:
   //   u_p = w_parent [proj_dim, embed_dim] @ E[parent] + b_parent
   //   v_c = w_child  [proj_dim, embed_dim] @ E[c]      + b_child
   //   g_j = w_ctx    [proj_dim, hidden_dim] @ h_j      + b_ctx
-  //   bilinear = dot(u_p + g_j, v_c)
+  //   bilinear = dot(u_p + g_j, v_c)  (additive) or dot(u_p * g_j, v_c) (multiplicative)
   std::vector<float> w_parent;
   std::vector<float> b_parent;
   std::vector<float> w_child;
@@ -2858,6 +2859,7 @@ struct SoloSpecLiteTreeHead {
     proj_dim = proj;
     mlp_hidden = mlp_h;
     tau = 1.0f;
+    multiplicative = false;
     w_parent.assign(static_cast<size_t>(proj) * static_cast<size_t>(embed), 0.0f);
     b_parent.assign(static_cast<size_t>(proj), 0.0f);
     w_child.assign(static_cast<size_t>(proj) * static_cast<size_t>(embed), 0.0f);
@@ -2971,6 +2973,16 @@ struct SoloSpecLiteTreeHead {
       out.tau = tmp[0];
     }
 
+    if (const auto* t_mode = find_any("bilinear_mode")) {
+      std::vector<float> tmp;
+      if (!decode_vec(*t_mode, tmp) || tmp.size() != 1 ||
+          !std::isfinite(tmp[0]) || tmp[0] < -0.5f || tmp[0] > 1.5f) {
+        err = "invalid LiteTree bilinear_mode scalar (expected finite value in [-0.5, 1.5])";
+        return false;
+      }
+      out.multiplicative = (tmp[0] >= 0.5f);
+    }
+
     if (const auto* mw1 = find_any("mlp_w1")) {
       if (mw1->shape.size() != 2 || mw1->shape[1] != 2) {
         err = "invalid LiteTree mlp_w1 shape (expected [mlp_hidden, 2])";
@@ -3043,7 +3055,7 @@ struct SoloSpecLiteTreeHead {
       return true;
     }
 
-    // Precompute parent + context projection vector u_eff = u_p + g_j in R^{proj_dim},
+    // Precompute parent + context projection vector u_eff = u_p (+ or *) g_j in R^{proj_dim},
     // then factor w_eff = W_child^T @ u_eff in R^{embed_dim} so each candidate is a single dot!
     std::vector<float> e_buf;
     auto fetch_embed = [&](int32_t tok) -> const float* {
@@ -3067,21 +3079,24 @@ struct SoloSpecLiteTreeHead {
     double child_bias_dot = 0.0;
     if (use_bilinear) {
       std::vector<float> u_eff(static_cast<size_t>(proj_dim), 0.0f);
+      const bool use_ctx = (h_j != nullptr && hidden_dim > 0 && !w_ctx.empty());
       for (int32_t p = 0; p < proj_dim; ++p) {
-        double acc = static_cast<double>(b_parent[static_cast<size_t>(p)]);
+        double u_par = static_cast<double>(b_parent[static_cast<size_t>(p)]);
         const float* wp_row = w_parent.data() + static_cast<size_t>(p) * static_cast<size_t>(embed_dim);
         for (int32_t d = 0; d < embed_dim; ++d) {
-          acc += static_cast<double>(wp_row[d]) * static_cast<double>(e_p[d]);
+          u_par += static_cast<double>(wp_row[d]) * static_cast<double>(e_p[d]);
         }
-        if (h_j != nullptr && hidden_dim > 0 && !w_ctx.empty()) {
-          acc += static_cast<double>(b_ctx[static_cast<size_t>(p)]);
+        double u_eff_p = u_par;
+        if (use_ctx) {
+          double h_ctx = static_cast<double>(b_ctx[static_cast<size_t>(p)]);
           const float* wc_row = w_ctx.data() + static_cast<size_t>(p) * static_cast<size_t>(hidden_dim);
           for (int32_t d = 0; d < hidden_dim; ++d) {
-            acc += static_cast<double>(wc_row[d]) * static_cast<double>(h_j[d]);
+            h_ctx += static_cast<double>(wc_row[d]) * static_cast<double>(h_j[d]);
           }
+          u_eff_p = multiplicative ? (u_par * h_ctx) : (u_par + h_ctx);
         }
-        u_eff[static_cast<size_t>(p)] = static_cast<float>(acc);
-        child_bias_dot += acc * static_cast<double>(b_child[static_cast<size_t>(p)]);
+        u_eff[static_cast<size_t>(p)] = static_cast<float>(u_eff_p);
+        child_bias_dot += u_eff_p * static_cast<double>(b_child[static_cast<size_t>(p)]);
       }
       w_eff.assign(static_cast<size_t>(embed_dim), 0.0f);
       for (int32_t p = 0; p < proj_dim; ++p) {

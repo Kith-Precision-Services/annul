@@ -812,6 +812,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
   const int32_t max_depth = (a.max_depth > 0 && a.max_depth < n_draft) ? a.max_depth : n_draft;
   const int32_t sel_rank = muse_sv_clamp_i32(a.sel_rank, 0, 256);
   const bool lt_additive = ((a.write_scalars & 4) != 0);
+  const bool lt_skip_d0 = ((a.write_scalars & 8) != 0);
   const bool has_sel = (sel_rank > 0 && pred_cb != nullptr && succ_cb != nullptr &&
                         (hproj != nullptr || lt_additive));
   const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
@@ -847,7 +848,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
       const float* tv = topk_vals + static_cast<size_t>(d_row) * static_cast<size_t>(k_top);
       const int32_t* ti = topk_ids + static_cast<size_t>(d_row) * static_cast<size_t>(k_top);
 
-      if (has_sel && (!lt_additive || d >= 1)) {
+      if (has_sel && ((!lt_additive && !lt_skip_d0) || d >= 1)) {
         if (static_cast<int32_t>(tid) < sel_rank && parent_tok >= 0 && parent_tok < a.vocab_size) {
           const float hp = (hproj != nullptr) ? hproj[static_cast<size_t>(d_row) * static_cast<size_t>(sel_rank) + tid] : 0.0f;
           const float prf = muse_bf16_to_f32_dev(pred_cb[static_cast<size_t>(parent_tok) * static_cast<size_t>(sel_rank) + tid]);

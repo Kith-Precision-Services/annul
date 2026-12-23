@@ -2880,6 +2880,7 @@ class MuseGlimmerEngine {
     }
     ss_lt_rank_ = R;
     ss_lt_inv_tau_ = inv_tau;
+    ss_lt_multiplicative_ = head.multiplicative;
     ss_lt_ready_ = true;
     return true;
 #else
@@ -17924,7 +17925,10 @@ class MuseGlimmerEngine {
       ba.temperature = sampling.temperature;
       ba.edge_sigma = muse_tree::kMuseDefaultGumbelEdgeSigma;
       ba.max_depth = eff_draft;
-      ba.write_scalars = ((C == 1 && b == 0) ? 1 : 0) | 2 | (ss_lt_ready_ ? 4 : 0);
+      // bit 0: single-slot scalars; bit 1: reserve deep spine; bit 2: lt_additive; bit 3: lt_skip_d0.
+      ba.write_scalars = ((C == 1 && b == 0) ? 1 : 0) | 2 |
+                         ((ss_lt_ready_ && !ss_lt_multiplicative_) ? 4 : 0) |
+                         (ss_lt_ready_ ? 8 : 0);
       ba.top_p = use_coupled ? sampling.top_p : 1.0f;
       ba.min_p = use_coupled ? ((sampling.min_p > 0.0f) ? sampling.min_p : 0.01f) : 0.0f;
       ba.verify_n_splits = st1_n_splits;
@@ -18012,7 +18016,7 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(M_ss, err) &&
                                kp.push<int32_t>(ss_lt_rank_, err) &&
                                kp.push<int32_t>(arch_.dim, err) &&
-                               kp.push<float>(ss_lt_inv_tau_, err);
+                               kp.push<float>(ss_lt_multiplicative_ ? 1.0f : ss_lt_inv_tau_, err);
                       }, err)) {
         return false;
       }
@@ -18526,6 +18530,7 @@ class MuseGlimmerEngine {
     ss_lt_has_ctx_ = false;
     ss_lt_rank_ = 0;
     ss_lt_inv_tau_ = 1.0f;
+    ss_lt_multiplicative_ = false;
   }
 
   GpuBuf ss_lt_pred_cb_{};
@@ -18537,6 +18542,7 @@ class MuseGlimmerEngine {
   bool ss_lt_has_ctx_ = false;
   int32_t ss_lt_rank_ = 0;
   float ss_lt_inv_tau_ = 1.0f;
+  bool ss_lt_multiplicative_ = false;
 
   size_t sl_ss_topk_vals_off_ = 0, sl_ss_topk_ids_off_ = 0;
   ScratchOffsets sc_{};

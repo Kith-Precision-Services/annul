@@ -9128,6 +9128,7 @@ kernel void k_muse_dflash2_build_tree(
   const int max_depth = (a.max_depth > 0 && a.max_depth < n_draft) ? a.max_depth : n_draft;
   const int sel_rank = clamp(a.sel_rank, 0, 256);
   const bool lt_additive = ((a.write_scalars & 4) != 0);
+  const bool lt_skip_d0 = ((a.write_scalars & 8) != 0);
   const bool has_sel = (sel_rank > 0 && a.pred_cb_bf16 != nullptr && a.succ_cb_bf16 != nullptr &&
                         (a.hproj != nullptr || lt_additive));
   const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
@@ -9163,7 +9164,7 @@ kernel void k_muse_dflash2_build_tree(
       device const float* tv = a.topk_vals + ulong(d_row) * ulong(k_top);
       device const int* ti = a.topk_ids + ulong(d_row) * ulong(k_top);
 
-      if (has_sel && (!lt_additive || d >= 1)) {
+      if (has_sel && ((!lt_additive && !lt_skip_d0) || d >= 1)) {
         if (int(tid) < sel_rank && parent_tok >= 0 && parent_tok < a.vocab_size) {
           const float hp = (a.hproj != nullptr) ? a.hproj[ulong(d_row) * ulong(sel_rank) + ulong(tid)] : 0.0f;
           const float prf = bf16_to_f32(a.pred_cb_bf16[ulong(parent_tok) * ulong(sel_rank) + ulong(tid)]);
