@@ -8136,10 +8136,18 @@ class MuseGlimmerEngine {
       while (p2 < runtime_n_splits && p2 * 2 <= cap_splits) p2 *= 2;
       n_splits_launch = std::min(cap_splits, std::max(p2, runtime_n_splits));
     }
-    const int32_t full_tree_n_splits =
-        (kMuseVerifyKvSplits > 4 && use_shared_tree64 && M == 64 && max_possible_seq >= 8192)
-            ? kMuseVerifyKvSplits
-            : n_splits_launch;
+    int32_t full_tree_n_splits = n_splits_launch;
+    if (kMuseVerifyKvSplits > 4 && use_shared_tree64 && M <= 64 && max_possible_seq >= 8192) {
+      if (M <= 32) {
+        // M<=32 launches <=8 WGs/split (gx=2, gy<=4); 8..16 splits fill all 40 CUs
+        // while keeping split-K partial traffic small (~0.5..1 ms across 13 full layers).
+        const int32_t want = (max_possible_seq >= 32768) ? 16 : 8;
+        full_tree_n_splits = std::min<int32_t>(kMuseVerifyKvSplits, want);
+      } else if (max_possible_seq >= 32768) {
+        // M=64 launches 16 WGs/split; cap at 8 splits (128 WGs) to avoid L2/o_part thrashing.
+        full_tree_n_splits = std::min<int32_t>(kMuseVerifyKvSplits, 8);
+      }
+    }
 
     // Populate graph_meta_buf_ whenever unified tree/meta kernels are active.
     // When prepopulated_gpu_tree is true, n_splits was uploaded prior to Stage 1
@@ -12822,8 +12830,13 @@ class MuseGlimmerEngine {
   }
 
   static constexpr int32_t kFlashSplitSlots = 256;
-  #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL && defined(ANNUL_MUSE_VERIFY_KV_SPLITS)
+  #if ((defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+       (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)) && \
+      defined(ANNUL_MUSE_VERIFY_KV_SPLITS)
     static constexpr int32_t kMuseVerifyKvSplits = ANNUL_MUSE_VERIFY_KV_SPLITS;
+  #elif (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+        (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    static constexpr int32_t kMuseVerifyKvSplits = 16;
   #else
     static constexpr int32_t kMuseVerifyKvSplits = 4;
   #endif
