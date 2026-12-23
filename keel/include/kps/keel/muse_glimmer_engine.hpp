@@ -2991,10 +2991,10 @@ class MuseGlimmerEngine {
       free_solospec_litetree_gpu();
       return false;
     };
-    if (!gpu_alloc(align_up(w_bytes, 4096u), 4096u, tmp_w, err) ||
-        !gpu_alloc(align_up(b_bytes, 4096u), 4096u, tmp_b, err) ||
-        !gpu_alloc(cb_bytes, 2ull << 20, ss_lt_pred_cb_, err) ||
-        !gpu_alloc(cb_bytes, 2ull << 20, ss_lt_succ_cb_, err)) {
+    if (!gpu_alloc_scratch(align_up(w_bytes, 4096u), 4096u, tmp_w, err) ||
+        !gpu_alloc_scratch(align_up(b_bytes, 4096u), 4096u, tmp_b, err) ||
+        !gpu_alloc_device(cb_bytes, 2ull << 20, ss_lt_pred_cb_, err) ||
+        !gpu_alloc_device(cb_bytes, 2ull << 20, ss_lt_succ_cb_, err)) {
       return fail_lt();
     }
     auto build_one_cb = [&](const std::vector<float>& w, const std::vector<float>& b,
@@ -3028,9 +3028,9 @@ class MuseGlimmerEngine {
 
     ss_lt_has_ctx_ = (head.hidden_dim == D && head.w_ctx.size() == static_cast<size_t>(R) * static_cast<size_t>(D));
     if (ss_lt_has_ctx_) {
-      if (!gpu_alloc(align_up(w_bytes, 4096u), 4096u, ss_lt_w_ctx_, err) ||
-          !gpu_alloc(align_up(b_bytes, 4096u), 4096u, ss_lt_b_ctx_, err) ||
-          !gpu_alloc(align_up(128u * static_cast<size_t>(R) * sizeof(float), 4096u), 4096u, ss_lt_hproj_, err) ||
+      if (!gpu_alloc_device(align_up(w_bytes, 4096u), 4096u, ss_lt_w_ctx_, err) ||
+          !gpu_alloc_device(align_up(b_bytes, 4096u), 4096u, ss_lt_b_ctx_, err) ||
+          !gpu_alloc_device(align_up(128u * static_cast<size_t>(R) * sizeof(float), 4096u), 4096u, ss_lt_hproj_, err) ||
           !gpu_h2d(ss_lt_w_ctx_, 0, head.w_ctx.data(), w_bytes, err)) {
         return fail_lt();
       }
@@ -4601,6 +4601,20 @@ class MuseGlimmerEngine {
 #else
     return gpu_alloc(bytes, align, out, err);
 #endif
+  }
+
+  // Hot GPU activation/shortlist/draft scratch accessed every layer by GPU and only
+  // via tiny gpu_h2d/gpu_d2h transfers by CPU. On ReBAR discrete GPUs and APUs,
+  // gpu_alloc() keeps CPU-mapped VRAM/UMA for zero-dispatch tiny transfers; on
+  // non-ReBAR discrete GPUs (private VRAM only, no PUBLIC VRAM bank), place in
+  // private DeviceLocal VRAM so activations never spill into host GTT over PCIe.
+  bool gpu_alloc_scratch(size_t bytes, size_t align, GpuBuf& out, std::string& err) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (kfd_ && kfd_->is_discrete_vram() && !kfd_->node().has_large_rebar()) {
+      return gpu_alloc_device(bytes, align, out, err);
+    }
+#endif
+    return gpu_alloc(bytes, align, out, err);
   }
 
   // CPU-cached coherent GTT for small host-written/host-read buffers (kernargs,
@@ -6956,9 +6970,10 @@ class MuseGlimmerEngine {
     const size_t ss_topk_cap = MuseSoftDraftScratch::kMaxRows * static_cast<size_t>(muse_tree::kMuseMaxSelectorTopK);
     carve(ss_topk_cap * sizeof(float), sl_ss_topk_vals_off_);
     carve(ss_topk_cap * sizeof(int32_t), sl_ss_topk_ids_off_);
-    // Keep sl_scratch_buf_ (~34 MiB) in CoherentData VRAM: GPU writes/reads the full
-    // vocab score table at GDDR6 speed while CPU reads/writes tiny force_ids/out_ids.
-    if (!gpu_alloc(align_up(off, 4096u), 2ull << 20, sl_scratch_buf_, err)) {
+    // Keep sl_scratch_buf_ (~34 MiB) in GDDR6 VRAM (CoherentData on ReBAR, private
+    // DeviceLocal on non-ReBAR): GPU writes/reads the full vocab score table at GDDR6
+    // speed while CPU reads/writes tiny force_ids/out_ids.
+    if (!gpu_alloc_scratch(align_up(off, 4096u), 2ull << 20, sl_scratch_buf_, err)) {
       gpu_free(sl_weights_buf_);
       return false;
     }
@@ -8845,7 +8860,7 @@ class MuseGlimmerEngine {
     carve(B * static_cast<size_t>(std::max(1, df_cfg_.selector_top_k)) * sizeof(float), df_sc_.topk_vals_off);
     carve(B * static_cast<size_t>(std::max(1, df_cfg_.selector_top_k)) * sizeof(int32_t), df_sc_.topk_ids_off);
     carve(B * static_cast<size_t>(std::max(1, df_cfg_.selector_rank)) * sizeof(float), df_sc_.hproj_out_off);
-    return gpu_alloc(align_up(off, 4096u), 2ull << 20, df_scratch_buf_, err);
+    return gpu_alloc_scratch(align_up(off, 4096u), 2ull << 20, df_scratch_buf_, err);
   }
 
   struct FullKvPoolGeom {
@@ -9830,7 +9845,7 @@ class MuseGlimmerEngine {
     carve(flash_heads * sizeof(float), sc_.flash_m_off);
     carve(flash_heads * sizeof(float), sc_.flash_l_off);
 
-    if (!gpu_alloc(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
+    if (!gpu_alloc_scratch(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
     logit_cap_ = compute_logit_cap();
     if (!gpu_alloc_device(logit_cap_ * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
                           2ull << 20, logits_buf_, err)) {
