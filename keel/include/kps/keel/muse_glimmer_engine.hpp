@@ -4850,14 +4850,17 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fitq2_t3_wmma16 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_wmma16 = nullptr;
     const GpuKernelInfo* fitq2_wmma16_pair = nullptr;
+    const GpuKernelInfo* fitq2_t3_wmma16_pair = nullptr;
     const GpuKernelInfo* fitq2_wmma32_regb = nullptr;
     const GpuKernelInfo* fitq2_t3_wmma32_regb = nullptr;
     const GpuKernelInfo* fitq2_t3p5_wmma32_regb = nullptr;
     const GpuKernelInfo* fitq2_wmma32_regb_pair = nullptr;
+    const GpuKernelInfo* fitq2_t3_wmma32_regb_pair = nullptr;
     const GpuKernelInfo* fitq2_wmma64_regb = nullptr;
     const GpuKernelInfo* fitq2_t3_wmma64_regb = nullptr;
     const GpuKernelInfo* fitq2_t3p5_wmma64_regb = nullptr;
     const GpuKernelInfo* fitq2_wmma64_regb_pair = nullptr;
+    const GpuKernelInfo* fitq2_t3_wmma64_regb_pair = nullptr;
     const GpuKernelInfo* fitq2_wmma128_prefill = nullptr;
     const GpuKernelInfo* fitq2_t3_wmma128_prefill = nullptr;
     const GpuKernelInfo* fitq2_t3p5_wmma128_prefill = nullptr;
@@ -5243,13 +5246,16 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_t3_wmma16", k_.fitq2_t3_wmma16);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma16", k_.fitq2_t3p5_wmma16);
     (void)try_find_sub("k_muse_fitq2_wmma16_pair", k_.fitq2_wmma16_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma16_pair", k_.fitq2_t3_wmma16_pair);
     (void)try_find_sub("k_muse_fitq2_wmma32_regb", k_.fitq2_wmma32_regb);
     (void)try_find_sub("k_muse_fitq2_t3_wmma32_regb", k_.fitq2_t3_wmma32_regb);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma32_regb", k_.fitq2_t3p5_wmma32_regb);
     (void)try_find_sub("k_muse_fitq2_wmma32_regb_pair", k_.fitq2_wmma32_regb_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma32_regb_pair", k_.fitq2_t3_wmma32_regb_pair);
     (void)try_find_sub("k_muse_fitq2_t3_wmma64_regb", k_.fitq2_t3_wmma64_regb);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma64_regb", k_.fitq2_t3p5_wmma64_regb);
     (void)try_find_sub("k_muse_fitq2_wmma64_regb_pair", k_.fitq2_wmma64_regb_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma64_regb_pair", k_.fitq2_t3_wmma64_regb_pair);
     (void)try_find_sub("k_muse_fitq2_wmma128_prefill", k_.fitq2_wmma128_prefill);
     (void)try_find_sub("k_muse_fitq2_t3_wmma128_prefill", k_.fitq2_t3_wmma128_prefill);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma128_prefill", k_.fitq2_t3p5_wmma128_prefill);
@@ -9916,10 +9922,18 @@ class MuseGlimmerEngine {
                           }, err);
       }
       if (M > 1 && !(M >= 128 && k_.fitq2_wmma128_prefill != nullptr)) {
-        const GpuKernelInfo* pk = (M <= 16) ? k_.fitq2_wmma16_pair
-                                            : ((M <= 32 && k_.fitq2_wmma32_regb_pair != nullptr)
-                                                   ? k_.fitq2_wmma32_regb_pair
-                                                   : k_.fitq2_wmma64_regb_pair);
+        const bool both_t3 = (cid0 == 2 && cid1 == 2);
+        const GpuKernelInfo* pk = nullptr;
+        if (M <= 16) {
+          pk = (both_t3 && k_.fitq2_t3_wmma16_pair != nullptr) ? k_.fitq2_t3_wmma16_pair
+                                                               : k_.fitq2_wmma16_pair;
+        } else if (M <= 32 && k_.fitq2_wmma32_regb_pair != nullptr) {
+          pk = (both_t3 && k_.fitq2_t3_wmma32_regb_pair != nullptr) ? k_.fitq2_t3_wmma32_regb_pair
+                                                                    : k_.fitq2_wmma32_regb_pair;
+        } else {
+          pk = (both_t3 && k_.fitq2_t3_wmma64_regb_pair != nullptr) ? k_.fitq2_t3_wmma64_regb_pair
+                                                                    : k_.fitq2_wmma64_regb_pair;
+        }
         if (pk != nullptr) {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
           const int32_t mt = (M <= 16) ? 16 : 32;

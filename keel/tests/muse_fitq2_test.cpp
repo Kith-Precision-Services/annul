@@ -238,6 +238,13 @@ void test_wave32_3w_alignbit_exact() {
       }
     }
   }
+
+  // Verify shift-add SyAv identity ((t << 4) + t) + r1 == (r1 & 0x87878787u) * 0x11u + r1.
+  for (int i = 0; i < 4096; ++i) {
+    const uint32_t r1 = next_u32();
+    const uint32_t t = r1 & 0x87878787u;
+    assert((((t << 4u) + t) + r1) == (t * 0x11u + r1));
+  }
 }
 
 }  // namespace
