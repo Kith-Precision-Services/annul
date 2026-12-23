@@ -6,7 +6,7 @@
 // By default runs 100% on CPU using an injected mock ZeApiTable (zero GPU touch,
 // safe for CI and ASan/UBSan). When ANNUL_ZE_LIVE_TEST=1 and ANNUL_ZE_ZEBIN=<path>
 // are set, also executes live end-to-end FITQ2 t3 & t3p5 parity + bandwidth checks
-// on Intel Xe2 Battlemage GPUs (Pharos 0000:05:00.0 / Dendera 0000:86:00.0).
+// on Intel Xe2 Battlemage GPUs (MockGpuA 0000:05:00.0 / MockGpuB 0000:86:00.0).
 
 #include "kps/keel/catalyst_ze_runtime.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
@@ -53,8 +53,8 @@ struct MockZeState {
 MockZeState* g_mock = nullptr;
 
 ze_driver_handle_t kMockDriver = reinterpret_cast<ze_driver_handle_t>(0x1001);
-ze_device_handle_t kMockPharos = reinterpret_cast<ze_device_handle_t>(0x2001);
-ze_device_handle_t kMockDendera = reinterpret_cast<ze_device_handle_t>(0x2002);
+ze_device_handle_t kMockGpuA = reinterpret_cast<ze_device_handle_t>(0x2001);
+ze_device_handle_t kMockGpuB = reinterpret_cast<ze_device_handle_t>(0x2002);
 ze_context_handle_t kMockCtx = reinterpret_cast<ze_context_handle_t>(0x3001);
 ze_command_queue_handle_t kMockQueue = reinterpret_cast<ze_command_queue_handle_t>(0x4001);
 ze_command_list_handle_t kMockCL = reinterpret_cast<ze_command_list_handle_t>(0x5001);
@@ -81,8 +81,8 @@ ze_result_t mock_zeDeviceGet(ze_driver_handle_t, uint32_t* n, ze_device_handle_t
     *n = 2u;
     return ZE_RESULT_SUCCESS;
   }
-  if (*n >= 1u) out[0] = kMockPharos;
-  if (*n >= 2u) out[1] = kMockDendera;
+  if (*n >= 1u) out[0] = kMockGpuA;
+  if (*n >= 2u) out[1] = kMockGpuB;
   *n = 2u;
   return ZE_RESULT_SUCCESS;
 }
@@ -99,14 +99,14 @@ ze_result_t mock_zeDeviceGetProperties(ze_device_handle_t dev, ze_device_propert
   p->numThreadsPerEU = 8u;
   p->physicalEUSimdWidth = 16u;
   std::snprintf(p->name, sizeof(p->name), "%s",
-                (dev == kMockPharos) ? "Intel(R) Arc(TM) Pro B70 Graphics [Pharos]"
-                                     : "Intel(R) Arc(TM) Pro B70 Graphics [Dendera]");
+                (dev == kMockGpuA) ? "Intel(R) Arc(TM) Pro B70 Graphics [MockGpuA]"
+                                   : "Intel(R) Arc(TM) Pro B70 Graphics [MockGpuB]");
   return ZE_RESULT_SUCCESS;
 }
 ze_result_t mock_zeDevicePciGetPropertiesExt(ze_device_handle_t dev, ze_pci_ext_properties_t* p) {
   assert(p->stype == ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES);
   p->address.domain = 0u;
-  p->address.bus = (dev == kMockPharos) ? 0x05u : 0x86u;
+  p->address.bus = (dev == kMockGpuA) ? 0x05u : 0x86u;
   p->address.device = 0u;
   p->address.function = 0u;
   return ZE_RESULT_SUCCESS;
@@ -314,7 +314,7 @@ void test_mock_pci_bdf_and_lifecycle() {
   g_mock = &st;
   ZeApiTable api = make_mock_api();
 
-  // 1. Enumerate Pharos & Dendera
+  // 1. Enumerate MockGpuA & MockGpuB
   std::vector<ZeDeviceInfo> devs;
   std::string err;
   assert(ZeRuntime::enumerate_devices(api, devs, err));
@@ -326,7 +326,7 @@ void test_mock_pci_bdf_and_lifecycle() {
   assert(devs[0].compute_queue_ordinal == 0u);
   assert(devs[0].copy_queue_ordinal == 1u);
 
-  // 2. Shorthand PCI-BDF selection ("86:00.0" -> Dendera)
+  // 2. Shorthand PCI-BDF selection ("86:00.0" -> MockGpuB)
   {
     ZeRuntime rt;
     rt.set_api_table(api);
@@ -334,7 +334,7 @@ void test_mock_pci_bdf_and_lifecycle() {
     opts.pci_bdf = "86:00.0";
     assert(rt.init(opts, err));
     assert(rt.device_info().pci_bdf == "0000:86:00.0");
-    assert(rt.device_info().name.find("Dendera") != std::string::npos);
+    assert(rt.device_info().name.find("MockGpuB") != std::string::npos);
 
     // 3. Unknown PCI-BDF fails cleanly with available list
     ZeRuntime rt_bad;
@@ -409,7 +409,7 @@ void test_mock_pci_bdf_and_lifecycle() {
 }
 
 // ---------------------------------------------------------------------------
-// Optional Live Hardware Verification on Intel Xe2 Battlemage (Pharos / Dendera)
+// Optional Live Hardware Verification on Intel Xe2 Battlemage (MockGpuA / MockGpuB)
 // Triggered ONLY when ANNUL_ZE_LIVE_TEST=1 and ANNUL_ZE_ZEBIN=<path> are set.
 // ---------------------------------------------------------------------------
 
