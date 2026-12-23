@@ -4048,8 +4048,10 @@ class MuseGlimmerEngine {
   using GpuKernelInfo = catalyst_cuda::CudaKernelInfo;
   struct GpuBuf {
     catalyst_cuda::CudaDeviceBuffer dev{};
+    void* cpu_ptr = nullptr;
     uint64_t va = 0;
     size_t size = 0;
+    [[nodiscard]] uint8_t* cpu_bytes() const noexcept { return nullptr; }
   };
   struct CudaArgPacker {
     std::array<uint64_t, 28> storage{};
@@ -6773,11 +6775,14 @@ class MuseGlimmerEngine {
   // 246 = 3 * 82 SMs (RTX 3090) and ~6 * 40 CUs (gfx1151), saturating DRAM BW.
   static constexpr int32_t kMlpSparsePartials = 246;
 #endif
-#if !defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA
   const uint8_t* slab_va_to_cpu_ptr(uint64_t va) const noexcept {
+#if !defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA
     return weight_va_to_cpu_ptr(va);
-  }
+#else
+    (void)va;
+    return nullptr;
 #endif
+  }
 
   bool build_mlp_down_transpose_gpu(std::string& err) {
     mlp_sparse_ready_ = false;
