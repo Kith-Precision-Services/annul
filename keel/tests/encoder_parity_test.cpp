@@ -772,7 +772,15 @@ void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal)
   { TinyGgufBuilder b; build_tiny_bert(b, false, 128, 256, 32, 32, 2); check_case("bert_cls_wmma24", b.build(), ids_wmma24, EncoderPoolingKind::Cls, 128u, 3e-3f); }
   { TinyGgufBuilder b; build_tiny_modernbert(b, 128, 192, 32, 128, 3, 2, 16u); check_case("modernbert_rank_wmma68", b.build(), ids_wmma68, EncoderPoolingKind::RankMeanGelu, 1u, 3e-3f); }
 
-  // Packed varlen batching parity (B=1, 4, 8, 20 heterogeneous lengths)
+  // Wave32 WMMA FlashAttention-2 (hd=64, multi-BQ64 tiles) + 64x128 WMMA GEMM
+  std::vector<int32_t> ids_fa135(135u);
+  for (size_t i = 0; i < ids_fa135.size(); ++i) ids_fa135[i] = static_cast<int32_t>((i * 13u + 5u) % 32u);
+  std::vector<int32_t> ids_fa150(150u);
+  for (size_t i = 0; i < ids_fa150.size(); ++i) ids_fa150[i] = static_cast<int32_t>((i * 9u + 7u) % 32u);
+  { TinyGgufBuilder b; build_tiny_bert(b, false, 256, 512, 32, 256, 4); check_case("bert_cls_wmma_fa135", b.build(), ids_fa135, EncoderPoolingKind::Cls, 256u, 3e-3f); }
+  { TinyGgufBuilder b; build_tiny_modernbert(b, 256, 384, 32, 256, 3, 4, 64u); check_case("modernbert_rank_wmma_fa150", b.build(), ids_fa150, EncoderPoolingKind::RankMeanGelu, 1u, 3e-3f); }
+
+  // Packed varlen batching parity (B=1, 4, 6, 8, 20 heterogeneous lengths)
   auto check_varlen_batch = [&](const char* name, const std::vector<uint8_t>& blob,
                                 const std::vector<int32_t>& lens) {
     std::vector<std::vector<int32_t>> seqs;
@@ -844,6 +852,11 @@ void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal)
   { TinyGgufBuilder b; build_tiny_modernbert(b, 64, 96, 32, 64, 3, 2, 16u);
     check_varlen_batch("varlen_modernbert_b20", b.build(),
                        {3, 17, 6, 29, 2, 16, 21, 9, 14, 33, 5, 18, 8, 27, 4, 15, 22, 11, 7, 19}); }
+  // Varlen WMMA FlashAttention-2 (hd=64, multi-BQ64 + short seqs mixed) + 64x128 WMMA GEMM
+  { TinyGgufBuilder b; build_tiny_bert(b, false, 256, 512, 32, 256, 4);
+    check_varlen_batch("varlen_bert_fa_b6", b.build(), {5, 130, 64, 71, 19, 145}); }
+  { TinyGgufBuilder b; build_tiny_modernbert(b, 256, 384, 32, 256, 3, 4, 64u);
+    check_varlen_batch("varlen_modernbert_fa_b6", b.build(), {5, 130, 64, 71, 19, 145}); }
 
   run_tokenizer_edge_case_suite();
   run_wire_contract_suite();
