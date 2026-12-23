@@ -476,6 +476,306 @@ void test_iu4_zero_upscale_s4_exact_and_sqnr() {
   }
 }
 
+uint32_t byte_perm_host(uint32_t x, uint32_t y, uint32_t sel) noexcept {
+  uint8_t src[8];
+  std::memcpy(&src[0], &x, 4u);
+  std::memcpy(&src[4], &y, 4u);
+  uint8_t dst[4];
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    dst[i] = src[(sel >> (4u * i)) & 7u];
+  }
+  uint32_t out = 0u;
+  std::memcpy(&out, dst, 4u);
+  return out;
+}
+
+uint32_t pack_u4x8_syav_host(uint32_t u0, uint32_t u1) noexcept {
+  uint32_t a = (u0 >> 4u) & 0x0F0F0F0Fu;
+  a |= (a >> 4u);
+  uint32_t b = (u1 >> 4u) & 0x0F0F0F0Fu;
+  b |= (b >> 4u);
+  return byte_perm_host(a, b, 0x6420u);
+}
+
+uint32_t pack_u4x8_t3p5_host(uint32_t u0, uint32_t u1) noexcept {
+  const uint32_t lo0 = ((u0 & 0x00FF00FFu) * 86u) >> 8u;
+  const uint32_t hi0 = (((u0 >> 8u) & 0x00FF00FFu) * 86u) >> 4u;
+  const uint32_t a = (lo0 & 0x000F000Fu) | (hi0 & 0x00F000F0u);
+  const uint32_t lo1 = ((u1 & 0x00FF00FFu) * 86u) >> 8u;
+  const uint32_t hi1 = (((u1 >> 8u) & 0x00FF00FFu) * 86u) >> 4u;
+  const uint32_t b = (lo1 & 0x000F000Fu) | (hi1 & 0x00F000F0u);
+  return byte_perm_host(a, b, 0x6420u);
+}
+
+void test_iu4_zero_upscale_math_and_packing() {
+  uint64_t rng = 0x517CC1B727220A95ull;
+  auto next_u32 = [&]() -> uint32_t {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return static_cast<uint32_t>(rng);
+  };
+  auto next_f32 = [&]() -> float {
+    // Symmetric [-1, +1] float from top 24 bits.
+    const float u = static_cast<float>(next_u32() >> 8) * (1.0f / 16777216.0f);
+    return 2.0f * u - 1.0f;
+  };
+
+  // 1. Exhaustively verify t3p5 exact division-by-3 reciprocal ((q * 86) >> 8) == q / 3 for all q in [0..42].
+  for (uint32_t q = 0u; q <= 42u; ++q) {
+    assert(((q * 86u) >> 8u) == (q / 3u));
+    assert(((q * 86u) >> 8u) <= 14u);
+  }
+
+  // 2. Verify shift-OR SyAv identity ((t << 4) | t) + r1 == (r1 & 0x87878787) * 0x11 + r1.
+  for (int i = 0; i < 4096; ++i) {
+    const uint32_t r1 = next_u32();
+    const uint32_t t = r1 & 0x87878787u;
+    assert((((t << 4u) | t) + r1) == (t * 0x11u + r1));
+  }
+
+  // 3. Verify 8-nibble SWAR packers (SyAv + t3p5) bit-exact against scalar nibble extraction.
+  for (int i = 0; i < 1024; ++i) {
+    const uint32_t u0 = next_u32();
+    const uint32_t u1 = next_u32();
+    const uint32_t pk_syav = pack_u4x8_syav_host(u0, u1);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+      const uint32_t src_b = ((k < 4u ? u0 : u1) >> (8u * (k & 3u))) & 0xFFu;
+      const uint32_t got_n = (pk_syav >> (4u * k)) & 0xFu;
+      assert(got_n == (src_b >> 4u));
+    }
+
+    uint32_t t0 = 0u, t1 = 0u;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+      t0 |= (next_u32() % 43u) << (8u * k);
+      t1 |= (next_u32() % 43u) << (8u * k);
+    }
+    const uint32_t pk_t3p5 = pack_u4x8_t3p5_host(t0, t1);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+      const uint32_t src_b = ((k < 4u ? t0 : t1) >> (8u * (k & 3u))) & 0xFFu;
+      const uint32_t got_n = (pk_t3p5 >> (4u * k)) & 0xFu;
+      assert(got_n == (src_b / 3u));
+    }
+  }
+
+  // 4. Verify s4 activation quantization + sequential uint16_t nibble packing + exact IU4 affine
+  //    rescale + m16n8k64 fragment/swizzle layout for all 4 FITQ2 code_ids (t2, t2p5, t3, t3p5)
+  //    against both exact IU4 scalar reference and FP32 FITQ2 reference.
+  constexpr float kBiasSyAvIu4 = 7.5f - kSyAvCentre;  // -118.85546875f
+  constexpr int32_t kM = 16;
+  constexpr int32_t kN = 16;
+  constexpr int32_t kK = 1024;  // 8 K_SUPER blocks
+  constexpr int32_t kNSup = kK / 128;
+
+  std::vector<float> x_f32(static_cast<size_t>(kM) * kK);
+  for (float& v : x_f32) {
+    // Sum of 4 uniforms -> smooth Gaussian-like distribution matching Hadamard-rotated activations.
+    v = 0.5f * (next_f32() + next_f32() + next_f32() + next_f32());
+  }
+
+  // Quantize x_f32 -> x_q4[M, K/2], x_ds[M, n_ksup] matching muse_fitq2_quant_store_s4_wave32.
+  std::vector<uint8_t> x_q4(static_cast<size_t>(kM) * (kK / 2), 0u);
+  std::vector<float> x_d(static_cast<size_t>(kM) * kNSup, 0.0f);
+  std::vector<float> x_sum(static_cast<size_t>(kM) * kNSup, 0.0f);
+  const float eff_clip = 0.90f;
+  for (int32_t m = 0; m < kM; ++m) {
+    for (int32_t ks = 0; ks < kNSup; ++ks) {
+      float amax = 0.0f;
+      for (int32_t k = 0; k < 128; ++k) {
+        amax = std::fmax(amax, std::fabs(x_f32[m * kK + ks * 128 + k]));
+      }
+      const float clipped = amax * eff_clip;
+      const float d = clipped * (1.0f / 7.0f);
+      const float inv_d = (clipped > 0.0f) ? (7.0f / clipped) : 0.0f;
+      int32_t qsum = 0;
+      for (int32_t lane = 0; lane < 32; ++lane) {
+        int32_t q[4];
+        for (int32_t j = 0; j < 4; ++j) {
+          const float xf = x_f32[m * kK + ks * 128 + lane * 4 + j];
+          int32_t qi = static_cast<int32_t>(std::nearbyint(xf * inv_d));
+          if (qi > 7) qi = 7;
+          if (qi < -7) qi = -7;
+          q[j] = qi;
+          qsum += qi;
+        }
+        const uint16_t pk = static_cast<uint16_t>(
+            (static_cast<uint32_t>(q[0]) & 0xFu) |
+            ((static_cast<uint32_t>(q[1]) & 0xFu) << 4u) |
+            ((static_cast<uint32_t>(q[2]) & 0xFu) << 8u) |
+            ((static_cast<uint32_t>(q[3]) & 0xFu) << 12u));
+        std::memcpy(
+            x_q4.data() + static_cast<size_t>(m) * (kK / 2) + static_cast<size_t>(ks) * 64u +
+                static_cast<size_t>(lane) * 2u,
+            &pk, 2u);
+      }
+      x_d[m * kNSup + ks] = d;
+      x_sum[m * kNSup + ks] = d * static_cast<float>(qsum);
+    }
+  }
+
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+    const uint32_t tw = expected_tile_words(cid);
+    const uint32_t n_tiles_k = kK / 16;
+    std::vector<uint32_t> tiles(static_cast<size_t>(n_tiles_k) * tw);
+    for (uint32_t& w : tiles) w = next_u32();
+
+    float s_eff[kN];
+    for (int32_t n = 0; n < kN; ++n) {
+      s_eff[n] = (cid == 3u ? kUnitT3P5 : kUnitT3) * (0.75f + 0.05f * static_cast<float>(n));
+    }
+
+    // Build exact FP32 reference W_f32[16][K] and exact zero-upscale IU4 reference W_iu4[16][K].
+    Fitq2TensorHeader hdr{};
+    std::memcpy(hdr.magic, "FTQ2", 4u);
+    hdr.code_id = cid;
+    hdr.kS = expected_ks(cid);
+    hdr.L = expected_L(cid);
+    hdr.rows = kN;
+    hdr.cols = kK;
+    hdr.tile_words = tw;
+    hdr.unit_f32 = (cid == 3u) ? kUnitT3P5 : kUnitT3;
+    hdr.centre_f32 = (cid == 3u) ? kSplitT3P5Centre : kSyAvCentre;
+
+    std::vector<float> w_f32(static_cast<size_t>(kN) * kK, 0.0f);
+    std::vector<float> w_iu4_mid(static_cast<size_t>(kN) * kK, 0.0f);
+    for (uint32_t tk = 0u; tk < n_tiles_k; ++tk) {
+      float dec_f[256];
+      int8_t dec_i8[256];
+      decode_tile_f32_host(hdr, tiles.data() + static_cast<size_t>(tk) * tw, s_eff, dec_f);
+      decode_tile_i8_host(cid, tiles.data() + static_cast<size_t>(tk) * tw, dec_i8);
+      for (int32_t r = 0; r < 16; ++r) {
+        for (int32_t c = 0; c < 16; ++c) {
+          w_f32[r * kK + tk * 16 + c] = dec_f[r * 16 + c];
+          if (cid == 3u) {
+            const uint32_t q_u8 = static_cast<uint32_t>(static_cast<int32_t>(dec_i8[r * 16 + c]) + 21);
+            const uint32_t q_u4 = (q_u8 * 86u) >> 8u;
+            w_iu4_mid[r * kK + tk * 16 + c] = s_eff[r] * (3.0f * static_cast<float>(q_u4) - 20.0f);
+          } else {
+            const uint32_t q_u8 = static_cast<uint32_t>(static_cast<int32_t>(dec_i8[r * 16 + c]) + 128);
+            const uint32_t q_u4 = q_u8 >> 4u;
+            w_iu4_mid[r * kK + tk * 16 + c] = s_eff[r] * (16.0f * static_cast<float>(q_u4) + kBiasSyAvIu4);
+          }
+        }
+      }
+    }
+
+    // Simulate exact CUDA m16n8k64.s4.u4 kernel layout (sXq[16][4] swizzled by (mr>>1)&3,
+    // sW_dec[4][16][4] decoded by tid4 phase pairs (p0,p1), affine rescale per K_SUPER=128).
+    std::vector<float> y_sim(static_cast<size_t>(kM) * kN, 0.0f);
+    for (int32_t ks = 0; ks < kNSup; ++ks) {
+      uint32_t sXq[16][4][4];
+      for (int32_t mr = 0; mr < 16; ++mr) {
+        for (int32_t c4 = 0; c4 < 4; ++c4) {
+          const int32_t swz_col = c4 ^ ((mr >> 1) & 3);
+          std::memcpy(
+              sXq[mr][swz_col],
+              x_q4.data() + static_cast<size_t>(mr) * (kK / 2) + static_cast<size_t>(ks) * 64u +
+                  static_cast<size_t>(c4) * 16u,
+              16u);
+        }
+      }
+
+      uint32_t sW_dec[4][16][4];
+      for (int32_t sp = 0; sp < 4; ++sp) {
+        for (int32_t r = 0; r < 16; ++r) {
+          for (int32_t tid4 = 0; tid4 < 4; ++tid4) {
+            const int32_t sl = (sp << 1) | (tid4 >> 1);
+            const uint32_t p0 = static_cast<uint32_t>((tid4 & 1) << 1);
+            const uint32_t p1 = p0 | 1u;
+            const uint32_t* tile_w = tiles.data() + static_cast<size_t>(ks * 8 + sl) * tw;
+            uint32_t u[2] = {0u, 0u};
+            for (int32_t pi = 0; pi < 2; ++pi) {
+              const uint32_t p = (pi == 0) ? p0 : p1;
+              const uint32_t t = (static_cast<uint32_t>(r) << 2) | p;
+              if (cid == 3u) {
+                const uint32_t end_bit = (t + 1u) * 6u;
+                const uint32_t start_bit = (end_bit + 384u - 24u) % 384u;
+                const uint32_t xc = read_ring_u32_window_host(tile_w, 12u, 384u, start_bit) >> 8u;
+                u[pi] = decode_t3p5_word_host(xc, tile_w[12u + r], p);
+              } else {
+                const uint32_t kS = expected_ks(cid);
+                const uint32_t total_bits = 64u * kS;
+                const uint32_t end_bit = (t + 1u) * kS;
+                const uint32_t start_bit = (end_bit + total_bits - 32u) % total_bits;
+                const uint32_t st = read_ring_u32_window_host(tile_w, tw, total_bits, start_bit);
+                u[pi] = decode_syav_word_host(st, p);
+              }
+            }
+            sW_dec[sp][r][tid4] =
+                (cid == 3u) ? pack_u4x8_t3p5_host(u[0], u[1]) : pack_u4x8_syav_host(u[0], u[1]);
+          }
+        }
+      }
+
+      // Compute exact m16n8k64 s4 x u4 dot product across c = 0, 1 for all 16x16 outputs.
+      auto dot_s4_u4_8 = [](uint32_t a, uint32_t b) -> int32_t {
+        int32_t sum = 0;
+        for (uint32_t e = 0u; e < 8u; ++e) {
+          int32_t sa = static_cast<int32_t>((a >> (4u * e)) & 0xFu);
+          if (sa >= 8) sa -= 16;  // 4-bit two's complement sign extension
+          const int32_t ub = static_cast<int32_t>((b >> (4u * e)) & 0xFu);
+          sum += sa * ub;
+        }
+        return sum;
+      };
+
+      const float step = (cid == 3u) ? 3.0f : 16.0f;
+      const float bias = (cid == 3u) ? -20.0f : kBiasSyAvIu4;
+      for (int32_t m = 0; m < 16; ++m) {
+        const int32_t swz = (m & 7) >> 1;
+        for (int32_t n = 0; n < 16; ++n) {
+          int32_t iacc = 0;
+          for (int32_t c = 0; c < 2; ++c) {
+            const int32_t cb0 = (2 * c) ^ swz;
+            const int32_t cb1 = (2 * c + 1) ^ swz;
+            for (int32_t tid4 = 0; tid4 < 4; ++tid4) {
+              iacc += dot_s4_u4_8(sXq[m][cb0][tid4], sW_dec[2 * c][n][tid4]);
+              iacc += dot_s4_u4_8(sXq[m][cb1][tid4], sW_dec[2 * c + 1][n][tid4]);
+            }
+          }
+          y_sim[m * kN + n] = std::fma(
+              step * x_d[m * kNSup + ks],
+              static_cast<float>(iacc),
+              std::fma(bias, x_sum[m * kNSup + ks], y_sim[m * kN + n]));
+        }
+      }
+    }
+    for (int32_t m = 0; m < kM; ++m) {
+      for (int32_t n = 0; n < kN; ++n) {
+        y_sim[m * kN + n] *= s_eff[n];
+      }
+    }
+
+    // Verify 1) bit-exact algebraic match with scalar IU4 reference (err < 1e-4)
+    // and    2) high cosine similarity (> 0.97) against unquantized FP32 reference!
+    double dot_ref_sim = 0.0;
+    double norm_ref = 0.0;
+    double norm_sim = 0.0;
+    for (int32_t m = 0; m < kM; ++m) {
+      for (int32_t n = 0; n < kN; ++n) {
+        double scalar_iu4 = 0.0;
+        double ref_f32 = 0.0;
+        for (int32_t k = 0; k < kK; ++k) {
+          const int32_t ks = k >> 7;
+          const uint8_t byte = x_q4[m * (kK / 2) + (k >> 1)];
+          int32_t xq = static_cast<int32_t>((k & 1) ? (byte >> 4) : (byte & 0xFu));
+          if (xq >= 8) xq -= 16;
+          const double xd_val = static_cast<double>(x_d[m * kNSup + ks]) * static_cast<double>(xq);
+          scalar_iu4 += xd_val * static_cast<double>(w_iu4_mid[n * kK + k]);
+          ref_f32 += static_cast<double>(x_f32[m * kK + k]) * static_cast<double>(w_f32[n * kK + k]);
+        }
+        const double alg_err = std::abs(static_cast<double>(y_sim[m * kN + n]) - scalar_iu4);
+        assert(alg_err < 1e-4);
+        dot_ref_sim += ref_f32 * static_cast<double>(y_sim[m * kN + n]);
+        norm_ref += ref_f32 * ref_f32;
+        norm_sim += static_cast<double>(y_sim[m * kN + n]) * static_cast<double>(y_sim[m * kN + n]);
+      }
+    }
+    const double cos_sim = dot_ref_sim / (std::sqrt(norm_ref) * std::sqrt(norm_sim));
+    assert(cos_sim > 0.97);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -484,5 +784,6 @@ int main() {
   test_quantized_x_bias_identity();
   test_wave32_3w_alignbit_exact();
   test_iu4_zero_upscale_s4_exact_and_sqnr();
+  test_iu4_zero_upscale_math_and_packing();
   return 0;
 }
