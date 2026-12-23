@@ -5069,7 +5069,24 @@ class MuseGlimmerEngine {
         try_find_sub("k_muse_fitq2_wmma16", k_.fitq2_wmma16) &&
         try_find_sub("k_muse_fitq2_wmma64_regb", k_.fitq2_wmma64_regb);
     (void)try_find_sub("k_muse_fitq2_swiglu_prep_x", k_.fitq2_swiglu_prep_x);
+    (void)try_find_sub("k_muse_fitq2_t3_gemv_m1", k_.fitq2_t3_gemv_m1);
+    (void)try_find_sub("k_muse_fitq2_t3p5_gemv_m1", k_.fitq2_t3p5_gemv_m1);
+    (void)try_find_sub("k_muse_fitq2_gemv_m1_pair", k_.fitq2_gemv_m1_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma16", k_.fitq2_t3_wmma16);
+    (void)try_find_sub("k_muse_fitq2_t3p5_wmma16", k_.fitq2_t3p5_wmma16);
+    (void)try_find_sub("k_muse_fitq2_wmma16_pair", k_.fitq2_wmma16_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma16_pair", k_.fitq2_t3_wmma16_pair);
     (void)try_find_sub("k_muse_fitq2_wmma32_regb", k_.fitq2_wmma32_regb);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma32_regb", k_.fitq2_t3_wmma32_regb);
+    (void)try_find_sub("k_muse_fitq2_t3p5_wmma32_regb", k_.fitq2_t3p5_wmma32_regb);
+    (void)try_find_sub("k_muse_fitq2_wmma32_regb_pair", k_.fitq2_wmma32_regb_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma32_regb_pair", k_.fitq2_t3_wmma32_regb_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma64_regb", k_.fitq2_t3_wmma64_regb);
+    (void)try_find_sub("k_muse_fitq2_t3p5_wmma64_regb", k_.fitq2_t3p5_wmma64_regb);
+    (void)try_find_sub("k_muse_fitq2_wmma64_regb_pair", k_.fitq2_wmma64_regb_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_wmma64_regb_pair", k_.fitq2_t3_wmma64_regb_pair);
+    (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16);
+    (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m32", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32);
     (void)try_find_sub("k_muse_fitq2_reduce_splitk", k_.fitq2_reduce_splitk);
     err.clear();
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
@@ -9734,8 +9751,7 @@ class MuseGlimmerEngine {
 #endif
     const uint32_t gy = static_cast<uint32_t>((M + m_tile - 1) / m_tile);
     auto choose_fitq2_ksplits = [&]() -> int32_t {
-#if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
-    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
       return 1;
 #else
       if (k_.fitq2_reduce_splitk == nullptr || gy != 1u || raw_gx > 128u ||
