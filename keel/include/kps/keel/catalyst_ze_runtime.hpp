@@ -668,44 +668,50 @@ class ZeRuntime {
                    static_cast<unsigned long long>(fence_timeout_ms_));
     }
     pending_fence_ = false;
+    device_faulted_ = false;
     initialized_ = true;
     return true;
   }
 
   void shutdown() noexcept {
-    if (pending_fence_ && sync_fence_ && api_.zeFenceHostSynchronize) {
-      (void)api_.zeFenceHostSynchronize(sync_fence_, std::numeric_limits<uint64_t>::max());
-      pending_fence_ = false;
+    if (!device_faulted_) {
+      if (pending_fence_ && sync_fence_ && api_.zeFenceHostSynchronize) {
+        std::string ignore_err;
+        (void)wait_pending_fence(ignore_err, 5000000000ull);
+      }
+      if (host_staging_.ptr && context_ && api_.zeMemFree) {
+        (void)api_.zeMemFree(context_, host_staging_.ptr);
+      }
+      if (sync_cl_.handle && api_.zeCommandListDestroy) {
+        api_.zeCommandListDestroy(sync_cl_.handle);
+      }
+      if (sync_fence_ && api_.zeFenceDestroy) {
+        api_.zeFenceDestroy(sync_fence_);
+      }
+      if (compute_queue_ && api_.zeCommandQueueDestroy) {
+        api_.zeCommandQueueDestroy(compute_queue_);
+      }
+      if (context_ && api_.zeContextDestroy) {
+        api_.zeContextDestroy(context_);
+      }
+      if (owns_dl_ && api_.dl_handle) {
+        ::dlclose(api_.dl_handle);
+        api_ = ZeApiTable{};
+        owns_dl_ = false;
+      }
     }
-    if (host_staging_.ptr && context_ && api_.zeMemFree) {
-      (void)api_.zeMemFree(context_, host_staging_.ptr);
-      host_staging_ = ZeDeviceBuffer{};
-    }
-    if (sync_cl_.handle && api_.zeCommandListDestroy) {
-      api_.zeCommandListDestroy(sync_cl_.handle);
-      sync_cl_ = ZeCommandList{};
-    }
-    if (sync_fence_ && api_.zeFenceDestroy) {
-      api_.zeFenceDestroy(sync_fence_);
-      sync_fence_ = nullptr;
-    }
-    if (compute_queue_ && api_.zeCommandQueueDestroy) {
-      api_.zeCommandQueueDestroy(compute_queue_);
-      compute_queue_ = nullptr;
-    }
-    if (context_ && api_.zeContextDestroy) {
-      api_.zeContextDestroy(context_);
-      context_ = nullptr;
-    }
-    if (owns_dl_ && api_.dl_handle) {
-      ::dlclose(api_.dl_handle);
-      api_ = ZeApiTable{};
-      owns_dl_ = false;
-    }
+    pending_fence_ = false;
+    host_staging_ = ZeDeviceBuffer{};
+    sync_cl_ = ZeCommandList{};
+    sync_fence_ = nullptr;
+    compute_queue_ = nullptr;
+    context_ = nullptr;
     initialized_ = false;
   }
 
   [[nodiscard]] bool initialized() const noexcept { return initialized_; }
+  [[nodiscard]] bool device_faulted() const noexcept { return device_faulted_; }
+  void clear_device_fault_for_test() noexcept { device_faulted_ = false; }
   [[nodiscard]] const ZeDeviceInfo& device_info() const noexcept { return dev_; }
   [[nodiscard]] const ZeApiTable& api() const noexcept { return api_; }
 
@@ -757,7 +763,7 @@ class ZeRuntime {
   }
 
   void free_buffer(ZeDeviceBuffer& buf) noexcept {
-    if (buf.ptr && context_ && api_.zeMemFree) {
+    if (!device_faulted_ && buf.ptr && context_ && api_.zeMemFree) {
       (void)api_.zeMemFree(context_, buf.ptr);
     }
     buf = ZeDeviceBuffer{};
@@ -863,16 +869,16 @@ class ZeRuntime {
   }
 
   void destroy_module(ZeModule& mod) noexcept {
-    if (api_.zeKernelDestroy) {
+    if (!device_faulted_ && api_.zeKernelDestroy) {
       for (auto& k : mod.kernels) {
         if (k.handle) api_.zeKernelDestroy(k.handle);
       }
     }
     mod.kernels.clear();
-    if (mod.handle && api_.zeModuleDestroy) {
+    if (!device_faulted_ && mod.handle && api_.zeModuleDestroy) {
       api_.zeModuleDestroy(mod.handle);
-      mod.handle = nullptr;
     }
+    mod.handle = nullptr;
   }
 
   // Create a reusable command list (in-order by default for zero-overhead linear bursts).
@@ -900,13 +906,17 @@ class ZeRuntime {
   }
 
   void destroy_command_list(ZeCommandList& cl) noexcept {
-    if (cl.handle && api_.zeCommandListDestroy) {
+    if (!device_faulted_ && cl.handle && api_.zeCommandListDestroy) {
       api_.zeCommandListDestroy(cl.handle);
     }
     cl = ZeCommandList{};
   }
 
   bool reset_command_list(ZeCommandList& cl, std::string& err) {
+    if (device_faulted_) {
+      err = "Catalyst-ZE: device already faulted";
+      return false;
+    }
     if (!cl.valid()) {
       err = "Catalyst-ZE: reset_command_list invalid handle";
       return false;
@@ -1010,6 +1020,11 @@ class ZeRuntime {
   bool wait_pending_fence(
       std::string& err,
       uint64_t timeout_ns = std::numeric_limits<uint64_t>::max()) {
+    if (device_faulted_) {
+      pending_fence_ = false;
+      err = "Catalyst-ZE: device already faulted";
+      return false;
+    }
     if (!pending_fence_) return true;
     pending_fence_ = false;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1053,6 +1068,10 @@ class ZeRuntime {
       std::string& err,
       uint64_t timeout_ns = std::numeric_limits<uint64_t>::max(),
       bool is_replay = false) {
+    if (device_faulted_) {
+      err = "Catalyst-ZE: device already faulted";
+      return false;
+    }
     if (!initialized_ || !cl.valid()) {
       err = "Catalyst-ZE: execute_list invalid state";
       return false;
@@ -1282,7 +1301,7 @@ class ZeRuntime {
   }
 
   void vmm_free_va(uint64_t va, size_t bytes) noexcept {
-    if (va && bytes && context_ && api_.zeVirtualMemFree) {
+    if (!device_faulted_ && va && bytes && context_ && api_.zeVirtualMemFree) {
       (void)api_.zeVirtualMemFree(
           context_, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), bytes);
     }
@@ -1321,12 +1340,14 @@ class ZeRuntime {
 
   void vmm_unmap_chunk(uint64_t va, size_t bytes, ze_physical_mem_handle_t pmem) noexcept {
     if (!context_) return;
-    if (va && bytes && api_.zeVirtualMemUnmap) {
-      (void)api_.zeVirtualMemUnmap(
-          context_, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), bytes);
-    }
-    if (pmem && api_.zePhysicalMemDestroy) {
-      (void)api_.zePhysicalMemDestroy(context_, pmem);
+    if (!device_faulted_) {
+      if (va && bytes && api_.zeVirtualMemUnmap) {
+        (void)api_.zeVirtualMemUnmap(
+            context_, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), bytes);
+      }
+      if (pmem && api_.zePhysicalMemDestroy) {
+        (void)api_.zePhysicalMemDestroy(context_, pmem);
+      }
     }
     track_device_free(bytes);
   }
@@ -1349,7 +1370,9 @@ class ZeRuntime {
 
   void report_failure(
       std::string_view op, ze_result_t rc, double elapsed_ms, bool is_replay,
-      std::string& err) const {
+      std::string& err) {
+    device_faulted_ = true;
+    pending_fence_ = false;
     const std::string diag = format_crime_scene(op, rc, elapsed_ms, is_replay);
     std::fprintf(stderr, "%s", diag.c_str());
     std::fflush(stderr);
@@ -1360,6 +1383,7 @@ class ZeRuntime {
   ZeApiTable api_{};
   bool owns_dl_ = false;
   bool initialized_ = false;
+  bool device_faulted_ = false;
   bool pending_fence_ = false;
   bool trace_enabled_ = false;
   bool last_exec_replay_ = false;

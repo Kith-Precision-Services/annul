@@ -744,28 +744,39 @@ void test_flight_recorder_and_watchdog() {
   assert(rsnap.size() == 1u && rsnap[0].in_replay);
   assert(std::strcmp(rsnap[0].name, "<replay_command_list>") == 0);
 
-  // Bounded fence watchdog fails fast on persistent ZE_RESULT_NOT_READY.
+  // Bounded fence watchdog fails fast on persistent ZE_RESULT_NOT_READY and latches device_faulted.
   rt.set_fence_timeout_ms(20u);
   st.force_fence_rc = ZE_RESULT_NOT_READY;
   assert(!rt.replay_sequence(seq, true, err));
+  assert(rt.device_faulted());
   assert(err.find("WATCHDOG_TIMEOUT") != std::string::npos);
   assert(err.find("ZE_RESULT_NOT_READY") != std::string::npos);
   assert(err.find("bdf=0000:05:00.0") != std::string::npos);
   assert(err.find("last_dispatches") != std::string::npos);
   assert(err.find("<replay_command_list>") != std::string::npos);
 
+  // Subsequent operations on a faulted device fail immediately with 0 driver calls.
+  const int sync_after_fault = st.fence_sync_calls;
+  assert(!rt.replay_sequence(seq, true, err));
+  assert(st.fence_sync_calls == sync_after_fault);
+  assert(err.find("already faulted") != std::string::npos);
+
   // Device-lost error fails immediately with decoded name + crime scene.
+  rt.clear_device_fault_for_test();
   st.force_fence_rc = ZE_RESULT_ERROR_DEVICE_LOST;
   const int sync_before = st.fence_sync_calls;
   assert(!rt.replay_sequence(seq, true, err));
+  assert(rt.device_faulted());
   assert(st.fence_sync_calls == sync_before + 1);
   assert(err.find("ZE_RESULT_ERROR_DEVICE_LOST") != std::string::npos);
   assert(err.find("k_muse_fitq2_t3_dpas32") != std::string::npos);
 
-  st.force_fence_rc = ZE_RESULT_SUCCESS;
+  // Teardown on a faulted device skips driver calls (never hangs in libze teardown).
+  const int sync_before_shutdown = st.fence_sync_calls;
   rt.destroy_sequence(seq);
   rt.destroy_module(mod);
   rt.shutdown();
+  assert(st.fence_sync_calls == sync_before_shutdown);
 }
 
 int main() {

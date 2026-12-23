@@ -1018,7 +1018,7 @@ inline void ze_fa2_dpas_step(
     __local const ushort sV[16][132],
     int h_loc, int mb, int d_half, int lane,
     int t_base, int cnt, int q_cnt, int pos0_row, int swa_window,
-    float rm[8], float rl[8],
+    __local float* rm_s, __local float* rl_s,
     float8* o0, float8* o1, float8* o2, float8* o3) {
   float8 s = (float8)(0.0f);
   // 1) S[8x16] = Q[8x128] @ K^T[128x16] via 8 native Xe2 DPAS.f16
@@ -1035,33 +1035,41 @@ inline void ze_fa2_dpas_step(
         sK[lane][u0+4], sK[lane][u0+5], sK[lane][u0+6], sK[lane][u0+7]));
     s = intel_sub_group_f16_f16_matrix_mad_k16(a, b, s);
   }
-  // 2) Exact register-only online softmax across lane=0..15 KV tokens (0 SLM, 0 barriers!)
-  float sa[8] = {s.s0, s.s1, s.s2, s.s3, s.s4, s.s5, s.s6, s.s7};
-  float alv[8];
+  // 2) Online softmax with subgroup-private SLM rm/rl & immediate per-row O scaling
+  //    (drops rm[8], rl[8], alv[8], and al8 -> -24 GRFs with 0 WG barriers!).
   ushort p16[8];
   int tj = t_base + lane;
   int t_ok = (lane < cnt);
-  #pragma unroll
-  for (int m = 0; m < 8; ++m) {
-    int pm = pos0_row + m;
-    int ok = t_ok && (mb + m < q_cnt) && (tj <= pm) && (swa_window <= 0 || tj > pm - swa_window);
-    float sc = ok ? sa[m] : -1e30f;
-    float row_m = sub_group_reduce_max(sc);
-    if (row_m <= -1e29f) {
-      alv[m] = 1.0f;
-      p16[m] = 0u;
-    } else {
-      float nm = fmax(rm[m], row_m);
-      float al = (rm[m] <= -1e29f) ? 0.0f : exp2(rm[m] - nm);
-      float p = ok ? exp2(sc - nm) : 0.0f;
-      rl[m] = rl[m] * al + sub_group_reduce_add(p);
-      rm[m] = nm;
-      alv[m] = al;
-      p16[m] = ze_f32_to_f16(p);
-    }
-  }
-  float8 al8 = (float8)(alv[0], alv[1], alv[2], alv[3], alv[4], alv[5], alv[6], alv[7]);
-  *o0 *= al8; *o1 *= al8; *o2 *= al8; *o3 *= al8;
+  #define _FA2_SOFTMAX_ROW(M)                                                                 \
+    do {                                                                                      \
+      int _pm = pos0_row + (M);                                                               \
+      int _ok = t_ok && (mb + (M) < q_cnt) && (tj <= _pm) && (swa_window <= 0 || tj > _pm - swa_window); \
+      float _sc = _ok ? s.s##M : -1e30f;                                                      \
+      float _row_m = sub_group_reduce_max(_sc);                                               \
+      if (_row_m <= -1e29f) {                                                                 \
+        p16[M] = 0u;                                                                          \
+      } else {                                                                                \
+        float _cur_rm = rm_s[M];                                                              \
+        float _cur_rl = rl_s[M];                                                              \
+        float _nm = fmax(_cur_rm, _row_m);                                                    \
+        float _al = (_cur_rm <= -1e29f) ? 0.0f : exp2(_cur_rm - _nm);                         \
+        float _p = _ok ? exp2(_sc - _nm) : 0.0f;                                              \
+        float _rl_new = _cur_rl * _al + sub_group_reduce_add(_p);                             \
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                               \
+        if (lane == 0) { rm_s[M] = _nm; rl_s[M] = _rl_new; }                                  \
+        o0->s##M *= _al; o1->s##M *= _al; o2->s##M *= _al; o3->s##M *= _al;                   \
+        p16[M] = ze_f32_to_f16(_p);                                                           \
+      }                                                                                       \
+    } while (0)
+  _FA2_SOFTMAX_ROW(0);
+  _FA2_SOFTMAX_ROW(1);
+  _FA2_SOFTMAX_ROW(2);
+  _FA2_SOFTMAX_ROW(3);
+  _FA2_SOFTMAX_ROW(4);
+  _FA2_SOFTMAX_ROW(5);
+  _FA2_SOFTMAX_ROW(6);
+  _FA2_SOFTMAX_ROW(7);
+  #undef _FA2_SOFTMAX_ROW
   // 3) O[8x64] += P[8x16] @ V[16x64] via 4 native Xe2 DPAS.f16 (d_half selects 0..63 or 64..127)
   short8 pa = as_short8((ushort8)(p16[0], p16[1], p16[2], p16[3], p16[4], p16[5], p16[6], p16[7]));
   int d_base = (d_half << 6) + lane;
@@ -1125,6 +1133,11 @@ __kernel void KNAME(                                                            
   __local ushort __attribute__((aligned(16))) sQ[4][16][128];                                 \
   __local uint __attribute__((aligned(16))) sK[16][65];                                       \
   __local ushort __attribute__((aligned(16))) sV[16][132];                                    \
+  __local float s_rm[16][8];                                                                  \
+  __local float s_rl[16][8];                                                                  \
+  __local float* rm_s = s_rm[sg];                                                             \
+  __local float* rl_s = s_rl[sg];                                                             \
+  if (lane < 8) { rm_s[lane] = -1e30f; rl_s[lane] = 0.0f; }                                   \
                                                                                               \
   /* Cooperative Q load into half SLM once (4 heads x 16 tok x 128 = 8192 elems / 256 = 32) */\
   for (int idx = tid; idx < 4 * 16 * 128; idx += 256) {                                       \
@@ -1144,8 +1157,6 @@ __kernel void KNAME(                                                            
   int t_end_max = pos0 + q_base_m + q_cnt;                                                    \
   int t_start_min = (swa_window > 0 && (pos0 + q_base_m + 1) > swa_window)                    \
                         ? (pos0 + q_base_m + 1 - swa_window) : 0;                             \
-  float rm[8] = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};                    \
-  float rl[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};                                            \
   float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);  \
                                                                                               \
   __attribute__((opencl_unroll_hint(1)))                                                      \
@@ -1155,7 +1166,7 @@ __kernel void KNAME(                                                            
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
     if (active_h && mb < q_cnt) {                                                             \
       ze_fa2_dpas_step(sQ, sK, sV, h_loc, mb, d_half, lane, t, cnt, q_cnt,                    \
-                       pos0 + q_base_m + mb, swa_window, rm, rl, &o0, &o1, &o2, &o3);         \
+                       pos0 + q_base_m + mb, swa_window, rm_s, rl_s, &o0, &o1, &o2, &o3);     \
     }                                                                                         \
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
   }                                                                                           \
@@ -1172,7 +1183,8 @@ __kernel void KNAME(                                                            
                         oa[nt].s4,oa[nt].s5,oa[nt].s6,oa[nt].s7};                             \
           int col = (d_half << 6) + (nt << 4) + lane;                                         \
           for (int m = 0; m < 8 && (mb + m) < q_cnt; ++m) {                                   \
-            float inv = (rl[m] > 0.0f) ? (1.0f / rl[m]) : 0.0f;                               \
+            float l_m = rl_s[m];                                                              \
+            float inv = (l_m > 0.0f) ? (1.0f / l_m) : 0.0f;                                   \
             sO[(mb + m) * 128 + col] = a[m] * inv;                                            \
           }                                                                                   \
         }                                                                                     \
@@ -1209,7 +1221,8 @@ __kernel void KNAME(                                                            
       int col = (d_half << 6) + (nt << 4) + lane;                                             \
       for (int m = 0; m < 8 && (mb + m) < q_cnt; ++m) {                                       \
         int m_idx = q_base_m + mb + m;                                                        \
-        float inv = (rl[m] > 0.0f) ? (1.0f / rl[m]) : 0.0f;                                   \
+        float l_m = rl_s[m];                                                                  \
+        float inv = (l_m > 0.0f) ? (1.0f / l_m) : 0.0f;                                       \
         size_t ob = (size_t)m_idx * (size_t)qdim + (size_t)qh * 128u + (size_t)col;           \
         float g = qkvg[(size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qh * 128u + (size_t)col]; \
         float val = (a[m] * inv) * ze_sigmoid(g);                                             \
