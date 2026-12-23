@@ -15141,11 +15141,8 @@ class MuseGlimmerEngine {
         const uint64_t ln_qs = sc_va(sc_.act_q8_qs_off) + static_cast<size_t>(row_off) * D;
         const uint64_t ln_qd = sc_va(sc_.act_q8_d_off) + static_cast<size_t>(row_off) * (D / 32) * sizeof(float);
         if (want_shortlist) {
-          const int32_t draft_k_ov =
-              (mode == ForwardMode::SoloSpecDraft && sparse_only && sl_force_ids_va == 0ull) ? 192 : 0;
           if (!emit_lm_head_shortlist_aql(burst, ln_f16, ln_qs, ln_qd, n_logit_rows,
-                                          sl_force_ids_va, sl_dev_n_force_va, sparse_only, err,
-                                          /*apply_softcap=*/true, draft_k_ov)) {
+                                          sl_force_ids_va, sl_dev_n_force_va, sparse_only, err)) {
             return false;
           }
         } else {
