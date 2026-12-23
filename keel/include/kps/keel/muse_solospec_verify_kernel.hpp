@@ -436,6 +436,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tree_coupled_verify(
   __shared__ int32_t s_id[2048];
   __shared__ float   s_top_v[256];
   __shared__ float   s_raw_diff[256];
+  __shared__ double  s_gumbel_z[256];
   __shared__ int32_t s_top_id[256];
   __shared__ float   s_rv[8];
   __shared__ int32_t s_ri[8];
@@ -566,6 +567,14 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tree_coupled_verify(
         if (s_stop_sel != 0) break;
       }
 
+      if (a.coupled_gumbel != 0 && static_cast<int32_t>(tid) < s_n_top) {
+        const int32_t next_pos = a.logical_pos[cur] + 1;
+        const float diff_t = (s_top_v[tid] - s_max_l) * inv_t;
+        s_gumbel_z[tid] = static_cast<double>(diff_t) +
+                          muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_top_id[tid]);
+      }
+      __syncthreads();
+
       if (tid == 0u) {
         const int32_t n_top = s_n_top;
         if (n_top <= 0) {
@@ -606,13 +615,11 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tree_coupled_verify(
               }
             }
             if (a.coupled_gumbel != 0) {
-              const int32_t next_pos = a.logical_pos[cur] + 1;
               double best_z = -1e300;
               int32_t win_id = s_top_id[0];
               for (int32_t i = 0; i < keep_k; ++i) {
                 const int32_t id = s_top_id[i];
-                const double z = static_cast<double>(s_raw_diff[i]) +
-                                 muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, id);
+                const double z = s_gumbel_z[i];
                 if (i == 0 || muse_sv_better_f64(z, id, best_z, win_id)) {
                   best_z = z;
                   win_id = id;
@@ -768,7 +775,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
   __shared__ float    s_edge_sc[kMuseMaxSelectorTopK];
   __shared__ float    s_edge_lp[kMuseMaxSelectorTopK];
   __shared__ double   s_z[kMuseMaxSelectorTopK];
+  __shared__ double   s_exp[kMuseMaxSelectorTopK];
+  __shared__ double   s_gumbel[kMuseMaxSelectorTopK];
   __shared__ int32_t  s_edge_tok[kMuseMaxSelectorTopK];
+  __shared__ int32_t  s_ord[kMuseMaxSelectorTopK];
+  __shared__ uint32_t s_keep_mask;
+  __shared__ int32_t  s_u_cnt;
+  __shared__ float    s_max_s;
+  __shared__ double   s_max_z;
   __shared__ float    s_rv[8];
   __shared__ int32_t  s_ri[8];
   __shared__ int32_t  s_rd[8];
@@ -797,8 +811,11 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
   const int32_t n_draft = muse_sv_clamp_i32(a.n_draft, 0, 15);
   const int32_t max_depth = (a.max_depth > 0 && a.max_depth < n_draft) ? a.max_depth : n_draft;
   const int32_t sel_rank = muse_sv_clamp_i32(a.sel_rank, 0, 256);
-  const bool has_sel = (sel_rank > 0 && hproj != nullptr && pred_cb != nullptr && succ_cb != nullptr);
+  const bool lt_additive = ((a.write_scalars & 4) != 0);
+  const bool has_sel = (sel_rank > 0 && pred_cb != nullptr && succ_cb != nullptr &&
+                        (hproj != nullptr || lt_additive));
   const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
+  const bool do_nuc = use_coupled && kps::keel::muse_tree::muse_tree_should_filter_nucleus(a.top_p, a.min_p);
   const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
   const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
   const float neg_inf = __int_as_float(0xff800000);
@@ -830,37 +847,35 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
       const float* tv = topk_vals + static_cast<size_t>(d_row) * static_cast<size_t>(k_top);
       const int32_t* ti = topk_ids + static_cast<size_t>(d_row) * static_cast<size_t>(k_top);
 
-      if (has_sel) {
+      if (has_sel && (!lt_additive || d >= 1)) {
         if (static_cast<int32_t>(tid) < sel_rank && parent_tok >= 0 && parent_tok < a.vocab_size) {
-          const float hp = hproj[static_cast<size_t>(d_row) * static_cast<size_t>(sel_rank) + tid];
-          const uint16_t pr = pred_cb[static_cast<size_t>(parent_tok) * static_cast<size_t>(sel_rank) + tid];
-          s_gated[tid] = hp * muse_bf16_to_f32_dev(pr);
+          const float hp = (hproj != nullptr) ? hproj[static_cast<size_t>(d_row) * static_cast<size_t>(sel_rank) + tid] : 0.0f;
+          const float prf = muse_bf16_to_f32_dev(pred_cb[static_cast<size_t>(parent_tok) * static_cast<size_t>(sel_rank) + tid]);
+          s_gated[tid] = lt_additive ? (hp + prf) : (hp * prf);
         } else {
           s_gated[tid] = 0.0f;
         }
         __syncthreads();
 
-        for (int32_t k = 0; k < k_top; ++k) {
+        for (int32_t k = static_cast<int32_t>(sg); k < k_top; k += 8) {
           const int32_t cand = ti[k];
           float part = 0.0f;
-          if (static_cast<int32_t>(tid) < sel_rank && cand >= 0 && cand < a.vocab_size) {
-            const uint16_t sc_b = succ_cb[static_cast<size_t>(cand) * static_cast<size_t>(sel_rank) + tid];
-            part = s_gated[tid] * muse_bf16_to_f32_dev(sc_b);
+          if (cand >= 0 && cand < a.vocab_size) {
+            const uint16_t* sc_row = succ_cb + static_cast<size_t>(cand) * static_cast<size_t>(sel_rank);
+            for (int32_t c = static_cast<int32_t>(lane); c < sel_rank; c += 32) {
+              part = fmaf(s_gated[c], muse_bf16_to_f32_dev(sc_row[c]), part);
+            }
           }
 #pragma unroll
           for (int off = 16; off > 0; off >>= 1) {
             part += muse_sv_shfl_down_f32(part, off);
           }
-          if (lane == 0u) s_wsum[sg] = part;
-          __syncthreads();
-          if (tid == 0u) {
-            float trans = 0.0f;
-            for (int w = 0; w < 8; ++w) trans += s_wsum[w];
+          if (lane == 0u) {
             s_edge_tok[k] = cand;
-            s_edge_sc[k] = tv[k] + trans;
+            s_edge_sc[k] = tv[k] + part;
           }
-          __syncthreads();
         }
+        __syncthreads();
       } else {
         if (static_cast<int32_t>(tid) < k_top) {
           s_edge_tok[tid] = ti[tid];
@@ -889,47 +904,99 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
             ++u_cnt;
           }
         }
+        s_u_cnt = u_cnt;
         if (u_cnt > 0) {
           float max_s = s_edge_sc[0];
           for (int32_t i = 1; i < u_cnt; ++i) {
             if (s_edge_sc[i] > max_s) max_s = s_edge_sc[i];
           }
-          double sum_e = 0.0;
-          for (int32_t i = 0; i < u_cnt; ++i) {
-            sum_e += exp(static_cast<double>(s_edge_sc[i] - max_s) * static_cast<double>(inv_t));
-          }
-          const double lse = static_cast<double>(max_s) * static_cast<double>(inv_t) +
-                             log((sum_e > 1e-300) ? sum_e : 1e-300);
+          s_max_s = max_s;
+        }
+      }
+      __syncthreads();
+
+      const int32_t u_cnt_par = s_u_cnt;
+      if (u_cnt_par > 0) {
+        if (static_cast<int32_t>(tid) < u_cnt_par) {
+          s_exp[tid] = exp(static_cast<double>(s_edge_sc[tid] - s_max_s) * static_cast<double>(inv_t));
           if (use_coupled) {
             const int32_t next_pos = a.base_pos + d + 1;
+            s_gumbel[tid] = muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_edge_tok[tid]);
+          }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+          double sum_e = 0.0;
+          for (int32_t i = 0; i < u_cnt_par; ++i) sum_e += s_exp[i];
+          const uint32_t keep_mask = do_nuc
+              ? kps::keel::muse_tree::muse_tree_nucleus_keep_mask(
+                    s_edge_sc, s_edge_tok, s_exp, sum_e, u_cnt_par, a.top_p, a.min_p, s_ord)
+              : ((u_cnt_par >= 32) ? 0xFFFFFFFFu : ((1u << static_cast<uint32_t>(u_cnt_par)) - 1u));
+          s_keep_mask = keep_mask;
+          if (do_nuc) {
+            sum_e = 0.0;
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
+              if ((keep_mask & (1u << static_cast<uint32_t>(i))) != 0u) sum_e += s_exp[i];
+            }
+          }
+          const double lse = static_cast<double>(s_max_s) * static_cast<double>(inv_t) +
+                             log((sum_e > 1e-300) ? sum_e : 1e-300);
+          if (use_coupled) {
             double max_z = -1e300;
-            for (int32_t i = 0; i < u_cnt; ++i) {
+            bool have_z = false;
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
+              if ((keep_mask & (1u << static_cast<uint32_t>(i))) == 0u) continue;
               const double lq = static_cast<double>(s_edge_sc[i]) * static_cast<double>(inv_t) - lse;
-              const double z = lq + muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_edge_tok[i]);
+              const double z = lq + s_gumbel[i];
               s_z[i] = z;
-              if (i == 0 || z > max_z) max_z = z;
+              if (!have_z || z > max_z) {
+                max_z = z;
+                have_z = true;
+              }
             }
-            double sum_z = 0.0;
-            for (int32_t i = 0; i < u_cnt; ++i) {
-              sum_z += exp((s_z[i] - max_z) * static_cast<double>(inv_sig));
-            }
-            const double lse_z = max_z * static_cast<double>(inv_sig) +
-                                 log((sum_z > 1e-300) ? sum_z : 1e-300);
-            for (int32_t i = 0; i < u_cnt; ++i) {
-              s_edge_lp[i] = static_cast<float>(s_z[i] * static_cast<double>(inv_sig) - lse_z);
-            }
+            s_max_z = max_z;
           } else {
-            for (int32_t i = 0; i < u_cnt; ++i) {
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
               s_edge_lp[i] = static_cast<float>(
                   static_cast<double>(s_edge_sc[i]) * static_cast<double>(inv_t) - lse);
             }
           }
+        }
+        __syncthreads();
 
+        if (use_coupled) {
+          const uint32_t keep_mask = s_keep_mask;
+          if (static_cast<int32_t>(tid) < u_cnt_par && ((keep_mask & (1u << tid)) != 0u)) {
+            s_exp[tid] = exp((s_z[tid] - s_max_z) * static_cast<double>(inv_sig));
+          }
+          __syncthreads();
+          if (tid == 0u) {
+            double sum_z = 0.0;
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
+              if ((keep_mask & (1u << static_cast<uint32_t>(i))) != 0u) sum_z += s_exp[i];
+            }
+            const double lse_z = s_max_z * static_cast<double>(inv_sig) +
+                                 log((sum_z > 1e-300) ? sum_z : 1e-300);
+            for (int32_t i = 0; i < u_cnt_par; ++i) {
+              if ((keep_mask & (1u << static_cast<uint32_t>(i))) != 0u) {
+                s_edge_lp[i] = static_cast<float>(s_z[i] * static_cast<double>(inv_sig) - lse_z);
+              }
+            }
+          }
+        }
+      }
+
+      if (tid == 0u) {
+        const int32_t u_cnt = s_u_cnt;
+        if (u_cnt > 0) {
+          const uint32_t keep_mask = s_keep_mask;
           const float base_cum = s_node_cum[parent_u];
           int32_t best_edge_pool = -1;
           float best_edge_lp = neg_inf;
           int32_t best_edge_tok = 0;
           for (int32_t i = 0; i < u_cnt; ++i) {
+            if ((keep_mask & (1u << static_cast<uint32_t>(i))) == 0u) continue;
             const float lp = s_edge_lp[i];
             const int32_t tok = s_edge_tok[i];
             const float cum = base_cum + lp;
@@ -1111,6 +1178,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
       if (s_node_depth[r] > max_d) max_d = s_node_depth[r];
     }
     if (vp != nullptr) vp->n_nodes = n_nodes;
+    if (a.out_gm_n_splits != 0ull) {
+      *reinterpret_cast<int32_t*>(a.out_gm_n_splits) = a.verify_n_splits;
+    }
     if ((a.write_scalars & 1) != 0) {
       if (a.out_gm_base_pos != 0ull) *reinterpret_cast<int32_t*>(a.out_gm_base_pos) = a.base_pos;
       if (a.out_gm_seq_len != 0ull) *reinterpret_cast<int32_t*>(a.out_gm_seq_len) = a.base_pos + max_d + 1;

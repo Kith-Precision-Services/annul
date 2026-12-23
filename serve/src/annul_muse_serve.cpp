@@ -126,6 +126,8 @@ struct CliOptions {
   double lm_head_shortlist_margin{0.0};
   double mlp_sparse_keep{1.0};
   double solospec_sparse_draft{1.0};
+  int32_t solospec_refine_passes{0};
+  int32_t solospec_refine_carry_k{16};
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
@@ -178,6 +180,8 @@ void print_usage(const char* argv0) {
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
+      << "  --solospec-refine-passes <N> In-block soft-embedding refine passes 0..4 (default: 0)\n"
+      << "  --solospec-refine-carry-k <K> Top-K soft-carry tokens per refine pass 1..32 (default: 16)\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
       << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
@@ -395,6 +399,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
       opts.solospec_tree_nodes = static_cast<int32_t>(n);
+    }
+    else if (arg == "--solospec-refine-passes") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 4) { err = "invalid --solospec-refine-passes (0..4)"; return false; }
+      opts.solospec_refine_passes = static_cast<int32_t>(n);
+    }
+    else if (arg == "--solospec-refine-carry-k") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > kps::keel::solospec::kMaxCarryTopK) { err = "invalid --solospec-refine-carry-k (1..32)"; return false; }
+      opts.solospec_refine_carry_k = static_cast<int32_t>(n);
     }
     else if (arg == "--coupled-gumbel") opts.coupled_gumbel = true;
     else if (arg == "--no-coupled-gumbel") opts.coupled_gumbel = false;
@@ -4084,6 +4096,8 @@ class MuseScheduler {
          << ",\"carry_hits\":" << carry_hits
          << ",\"sparse_draft\":" << engine_.solospec_sparse_draft()
          << ",\"sparse_draft_active\":" << (engine_.has_solospec_sparse_draft() ? "true" : "false")
+         << ",\"refine_passes\":" << engine_.solospec_refine_passes()
+         << ",\"refine_carry_k\":" << engine_.solospec_refine_carry_k()
          << ",\"graphs_enabled\":" << (opts_.use_graphs ? "true" : "false") << "}";
     return soss.str();
   }
@@ -4840,7 +4854,7 @@ class MuseScheduler {
               opts_.solospec_tree &&
               opts_.solospec_tree_nodes > 0 &&
               opts_.coupled_gumbel &&
-              opts_.solospec_litetree_path.empty() &&
+              (opts_.solospec_litetree_path.empty() || engine_.has_solospec_litetree_gpu()) &&
               !opts_.solospec_adaptive_b4 &&
               !opts_.solospec_entropy_gate &&
               engine_.has_solospec_gpu_tree() && !job.constraint.active() &&
@@ -5459,7 +5473,8 @@ class MuseScheduler {
         // 3b. Batched GPU 63/64-node Coupled Gumbel-Max tree verify (SoloSpec or DFlash-2, C=2..8 into ONE M<=64 pass!).
         const bool try_ss_tree_batch =
             !handled_batch && engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
-            opts_.solospec_litetree_path.empty() && !opts_.solospec_adaptive_b4 && !opts_.solospec_entropy_gate &&
+            (opts_.solospec_litetree_path.empty() || engine_.has_solospec_litetree_gpu()) &&
+            !opts_.solospec_adaptive_b4 && !opts_.solospec_entropy_gate &&
             B >= 2 && B <= 8 && opts_.coupled_gumbel &&
             (static_cast<int32_t>(B) * engine_.solospec_config().block_size <= engine_.lm_head_shortlist_max_sparse_rows());
         const bool try_df_tree_batch =
@@ -6097,6 +6112,8 @@ int run_benchmark(
                                                  ? ("on(keep=" + std::to_string(engine.solospec_sparse_draft()) +
                                                     ",K=" + std::to_string(engine.solospec_sparse_draft_k()) + ")")
                                                  : "off")
+            << " solospec_refine=" << engine.solospec_refine_passes()
+            << "(K=" << engine.solospec_refine_carry_k() << ")"
             << "\n\n";
 
   // 1. Prefill benchmarks: pp128, pp512, pp2048, pp32k
@@ -6260,8 +6277,8 @@ int run_benchmark(
           }
           reqs[static_cast<size_t>(b)].slot_id = b;
           reqs[static_cast<size_t>(b)].anchor_tok = first_tok;
-          reqs[static_cast<size_t>(b)].max_nodes = (C == 1) ? tree_nodes : layout.per_stream_nodes;
-          reqs[static_cast<size_t>(b)].max_accept = reqs[static_cast<size_t>(b)].max_nodes;
+          reqs[static_cast<size_t>(b)].max_nodes = layout.per_stream_nodes;
+          reqs[static_cast<size_t>(b)].max_accept = layout.per_stream_nodes;
           reqs[static_cast<size_t>(b)].gumbel_seed = 42ull + static_cast<uint64_t>(b) * 1337ull;
           if (b == 0) stream_first_seq.push_back(first_tok);
           if (C == 1 && arm.temp <= 1e-6 && base_greedy_seq.empty()) {
@@ -6281,7 +6298,7 @@ int run_benchmark(
         kps::keel::muse_tree::MuseTreeVerifySampling sv{};
         sv.eos_token_id = engine.arch().eos_token_id;
         sv.eot_token_id = engine.arch().eot_token_id;
-        sv.max_accept = (C == 1) ? tree_nodes : layout.per_stream_nodes;
+        sv.max_accept = layout.per_stream_nodes;
         sv.temperature = static_cast<float>(arm.temp);
         sv.top_p = static_cast<float>(arm.top_p);
         sv.top_k = arm.top_k;
@@ -6466,8 +6483,11 @@ int run_benchmark(
   }
 
   // 2b. SoloSpec speculative decode benchmarks (GPU 64-node Coupled Gumbel-Max tree + legacy arms)
-  if (engine.has_solospec() && engine.has_solospec_gpu_tree() && opts.solospec_tree_nodes > 0 &&
-      opts.max_batch >= 64 && opts.ctx >= 256) {
+  const int32_t ss_eff_nodes = (opts.verify_bucket > 0)
+      ? std::min(opts.solospec_tree_nodes, opts.verify_bucket)
+      : opts.solospec_tree_nodes;
+  if (engine.has_solospec() && engine.has_solospec_gpu_tree() && ss_eff_nodes > 0 &&
+      opts.max_batch >= ss_eff_nodes && opts.ctx >= 256) {
     const int32_t ss_b_blk = std::max<int32_t>(1, engine.solospec_config().block_size);
     const int32_t ss_max_c = std::min<int32_t>({8, opts.slots, engine.lm_head_shortlist_max_sparse_rows() / ss_b_blk});
     if (!run_gpu_tree_bench_suite(/*is_solospec=*/true, opts.solospec_tree_nodes, ss_max_c)) {
@@ -6584,7 +6604,8 @@ int run_benchmark(
         const bool want_sp_ss = can_use_sparse_solospec_verify(engine, nullptr, arm.cfg);
         if (!prepare_solospec_step_plan(
                 engine, 0, cur, base_pos, cfg_block, eff_verify,
-                opts.solospec_tree, opts.ink_tree_mass, ss_cfg, litetree,
+                opts.solospec_tree, opts.ink_tree_mass, ss_cfg,
+                engine.has_solospec_litetree_gpu() ? nullptr : litetree,
                 arm.cfg, hseed, nullptr, /*allow_evict=*/false, carry, verify_carry,
                 draft_logits, draft_hidden, plan, used_carried, step_d_ms, err,
                 &draft_sparse, want_sp_ss)) {
@@ -8186,6 +8207,9 @@ int main(int argc, char** argv) {
   init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
   init_opts.mlp_sparse_keep = static_cast<float>(opts.mlp_sparse_keep);
   init_opts.solospec_sparse_draft = static_cast<float>(opts.solospec_sparse_draft);
+  init_opts.solospec_refine_passes = opts.solospec_refine_passes;
+  init_opts.solospec_refine_carry_k = opts.solospec_refine_carry_k;
+  init_opts.solospec_tree_carry = opts.solospec_carry;
   init_opts.prefill_mode = opts.prefill_mode;
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
@@ -8268,6 +8292,14 @@ int main(int argc, char** argv) {
             opts.solospec_litetree_path, litetree_head, err)) {
       std::cerr << "[annul_muse] load solospec litetree failed: " << err << "\n";
       return 1;
+    }
+    if (!engine.load_solospec_litetree(litetree_head, err)) {
+      std::cerr << "[annul_muse] warning: GPU LiteTree upload failed (falling back to CPU tree): "
+                << err << "\n";
+      err.clear();
+    } else if (engine.has_solospec_litetree_gpu()) {
+      std::cerr << "[annul_muse] GPU LiteTree 2-gram selector ready (rank="
+                << engine.solospec_litetree_rank() << ")\n";
     }
     std::cerr << "[annul_muse] SoloSpec LiteTree head loaded (proj_dim=" << litetree_head.proj_dim
               << " mlp_hidden=" << litetree_head.mlp_hidden << ")\n";

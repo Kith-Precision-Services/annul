@@ -5,6 +5,7 @@
 // Define once here and compose across all device headers so one clean-room
 // kernel codebase compiles identically for:
 //   - AMD RDNA3.5 (gfx1151, __HIPCC__)  -> zero-overhead native pass-through
+//   - AMD RDNA4 (gfx1200/gfx1201, __HIPCC__) -> Wave32 WMMA fragment adaptation
 //   - NVIDIA Ampere+ (sm_86+, __CUDACC__) -> native Warp32 & Tensor Core MMA
 
 #pragma once
@@ -13,13 +14,15 @@
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1152__) || defined(__gfx1153__) || defined(__CUDA_ARCH__)
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || \
+    defined(__gfx1201__) || defined(__CUDA_ARCH__)
 #define ANNUL_HAS_WMMA_W32 1
 #else
 #define ANNUL_HAS_WMMA_W32 0
 #endif
 
-#if defined(__gfx1151__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__) || \
+    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
 #define ANNUL_HAS_WMMA_IU4_W32 1
 #else
 #define ANNUL_HAS_WMMA_IU4_W32 0
