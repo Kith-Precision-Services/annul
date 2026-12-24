@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -802,6 +803,7 @@ class ZeRuntime {
     kprof_pending_.clear();
     kprof_stats_.clear();
     kprof_slot_used_ = 0u;
+    kprof_dropped_ = 0u;
     copy_cl_ = ZeCommandList{};
     copy_fence_ = nullptr;
     copy_queue_ = nullptr;
@@ -853,9 +855,13 @@ class ZeRuntime {
     }
     std::sort(rows.begin(), rows.end(),
               [](const Row& a, const Row& b) { return a.total_ms > b.total_ms; });
-    std::fprintf(stderr, "\n[catalyst-ze kprof] %.*s (grand=%.3f ms, entries=%zu, timer_res=%lluns)\n",
+    std::fprintf(stderr, "\n[catalyst-ze kprof] %.*s (grand=%.3f ms, entries=%zu, timer_res=%lluns",
                  static_cast<int>(label.size()), label.data(), grand_ms, rows.size(),
                  static_cast<unsigned long long>(dev_.timer_resolution_ns));
+    if (kprof_dropped_ > 0u) {
+      std::fprintf(stderr, ", dropped=%llu", static_cast<unsigned long long>(kprof_dropped_));
+    }
+    std::fprintf(stderr, ")\n");
     const size_t lim = std::min<size_t>(rows.size(), 40u);
     for (size_t i = 0; i < lim; ++i) {
       const auto& r = rows[i];
@@ -867,12 +873,36 @@ class ZeRuntime {
     }
     std::fflush(stderr);
     kprof_stats_.clear();
+    kprof_dropped_ = 0u;
   }
 
   void kprof_reset() noexcept {
     kprof_pending_.clear();
     kprof_slot_used_ = 0u;
     kprof_stats_.clear();
+    kprof_dropped_ = 0u;
+  }
+
+  [[nodiscard]] uint64_t kprof_dropped_count() const noexcept { return kprof_dropped_; }
+
+  // Pure-CPU timestamp delta validator exposed for unit tests.
+  [[nodiscard]] static bool kprof_compute_valid_delta_ns(
+      uint64_t raw_t0,
+      uint64_t raw_t1,
+      uint32_t valid_bits,
+      uint64_t timer_res_ns,
+      double& out_ns) noexcept {
+    const uint64_t bits = (valid_bits > 0u && valid_bits < 64u) ? valid_bits : 64u;
+    const uint64_t mask = (bits == 64u) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1u);
+    const uint64_t mt0 = raw_t0 & mask;
+    const uint64_t mt1 = raw_t1 & mask;
+    if (mt0 == 0u || mt1 == 0u) return false;
+    const uint64_t dt = (mt1 - mt0) & mask;
+    // Reject inverted/stale slot reads (> half counter wrap period) while preserving real wraps.
+    if (dt > (mask >> 1)) return false;
+    const double res = (timer_res_ns > 0u) ? static_cast<double>(timer_res_ns) : 1.0;
+    out_ns = static_cast<double>(dt) * res;
+    return true;
   }
 
   // Allocate private device-local VRAM (zero CPU BAR mapping stalls).
@@ -1119,13 +1149,16 @@ class ZeRuntime {
 
     const ze_group_count_t g{gx, gy, gz};
     size_t kprof_slot = kKprofMaxSlots;
-    if (kprof_enabled_ && api_.zeCommandListAppendWriteGlobalTimestamp &&
+    bool kprof_t0_ok = false;
+    if (kprof_enabled_ && !pending_fence_ && api_.zeCommandListAppendWriteGlobalTimestamp &&
         kprof_ts_buf_.ptr && kprof_slot_used_ < kKprofMaxSlots) {
       kprof_slot = kprof_slot_used_++;
       uint64_t* ts_ptr = static_cast<uint64_t*>(kprof_ts_buf_.ptr) + kprof_slot * 8u;
       ts_ptr[0] = 0u;
       ts_ptr[1] = 0u;
-      (void)api_.zeCommandListAppendWriteGlobalTimestamp(cl.handle, &ts_ptr[0], nullptr, 0u, nullptr);
+      std::atomic_thread_fence(std::memory_order_release);
+      kprof_t0_ok = (api_.zeCommandListAppendWriteGlobalTimestamp(
+                         cl.handle, &ts_ptr[0], nullptr, 0u, nullptr) == ZE_RESULT_SUCCESS);
     }
     rc = api_.zeCommandListAppendLaunchKernel(cl.handle, kernel->handle, &g, nullptr, 0u, nullptr);
     if (rc != ZE_RESULT_SUCCESS) {
@@ -1133,10 +1166,12 @@ class ZeRuntime {
                      last_exec_replay_, err);
       return false;
     }
-    if (kprof_slot < kKprofMaxSlots) {
+    if (kprof_slot < kKprofMaxSlots && kprof_t0_ok) {
       uint64_t* ts_ptr = static_cast<uint64_t*>(kprof_ts_buf_.ptr) + kprof_slot * 8u;
-      (void)api_.zeCommandListAppendWriteGlobalTimestamp(cl.handle, &ts_ptr[1], nullptr, 0u, nullptr);
-      kprof_pending_.push_back({kernel->name, gx, gy, bx, kprof_slot});
+      if (api_.zeCommandListAppendWriteGlobalTimestamp(
+              cl.handle, &ts_ptr[1], nullptr, 0u, nullptr) == ZE_RESULT_SUCCESS) {
+        kprof_pending_.push_back({kernel->name, gx, gy, bx, kprof_slot});
+      }
     }
     record_flight(kernel->name, gx, gy, gz, bx, by, bz, /*in_replay=*/false);
     if (trace_enabled_) {
@@ -1635,16 +1670,17 @@ class ZeRuntime {
       kprof_slot_used_ = 0u;
       return;
     }
+    std::atomic_thread_fence(std::memory_order_acquire);
     const uint64_t* base = static_cast<const uint64_t*>(kprof_ts_buf_.ptr);
-    const double res = (dev_.timer_resolution_ns > 0u) ? static_cast<double>(dev_.timer_resolution_ns) : 1.0;
-    const uint64_t bits = (dev_.kernel_ts_valid_bits > 0u && dev_.kernel_ts_valid_bits < 64u)
-        ? dev_.kernel_ts_valid_bits : 64u;
-    const uint64_t mask = (bits == 64u) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1u);
     for (const auto& p : kprof_pending_) {
       const uint64_t t0 = base[p.slot * 8u + 0u];
       const uint64_t t1 = base[p.slot * 8u + 1u];
-      if (t0 == 0u && t1 == 0u) continue;
-      const double ns = static_cast<double>((t1 - t0) & mask) * res;
+      double ns = 0.0;
+      if (!kprof_compute_valid_delta_ns(
+              t0, t1, dev_.kernel_ts_valid_bits, dev_.timer_resolution_ns, ns)) {
+        ++kprof_dropped_;
+        continue;
+      }
       char key_buf[160];
       std::snprintf(key_buf, sizeof(key_buf), "%s (g=%ux%u,b=%u)", p.name.c_str(), p.gx, p.gy, p.bx);
       auto& st = kprof_stats_[std::string(key_buf)];
@@ -1685,6 +1721,7 @@ class ZeRuntime {
   ZeDeviceBuffer host_staging_{};
   ZeDeviceBuffer kprof_ts_buf_{};
   size_t kprof_slot_used_ = 0u;
+  uint64_t kprof_dropped_ = 0u;
   std::vector<KprofPending> kprof_pending_{};
   std::map<std::string, KprofStat> kprof_stats_{};
 };
