@@ -1526,14 +1526,44 @@ struct TailFusionWeights {
   std::vector<float> bridge_norm_w;     // [hidden_size]
   std::vector<float> bridge_down;       // [bridge_dim, hidden_size]
   std::vector<float> bridge_up;         // [hidden_size, bridge_dim]
+  int32_t dyn_conv_rank = 0;            // >0 when DFlash-2-style GroupedDynamicCausalConv is active
+  int32_t dyn_conv_group_size = 0;      // channel group size dividing hidden_size
+  std::vector<float> dyn_conv_base;     // [num_draft_layers * 2, hidden_size] (bk0, bk1 per layer)
+  std::vector<float> dyn_conv_down;     // [num_draft_layers * dyn_conv_rank, hidden_size]
+  std::vector<float> dyn_conv_up;       // [num_draft_layers * 2 * n_groups, dyn_conv_rank]
+  int32_t tap_window = 0;               // >0 when rolling multi-position TapCrossAttn is active
+  int32_t tap_attn_heads = 0;           // H
+  int32_t tap_attn_head_dim = 0;        // hd (d_tap = H * hd)
+  std::vector<float> tap_attn_norm_w;   // [num_draft_layers, hidden_size]
+  std::vector<float> tap_attn_q;        // [num_draft_layers * d_tap, hidden_size]
+  std::vector<float> tap_attn_k;        // [num_draft_layers * d_tap, hidden_size]
+  std::vector<float> tap_attn_v;        // [num_draft_layers * d_tap, hidden_size]
+  std::vector<float> tap_attn_o;        // [num_draft_layers * hidden_size, d_tap]
+  std::vector<float> tap_attn_rel_bias; // [num_draft_layers * H, tap_window + 16]
 
   [[nodiscard]] int32_t in_dim() const noexcept { return num_taps * hidden_size; }
+  [[nodiscard]] int32_t tap_attn_dim() const noexcept { return tap_attn_heads * tap_attn_head_dim; }
+  [[nodiscard]] int32_t dyn_conv_n_groups() const noexcept {
+    return (dyn_conv_group_size > 0 && hidden_size > 0 && (hidden_size % dyn_conv_group_size) == 0)
+               ? (hidden_size / dyn_conv_group_size)
+               : 0;
+  }
   [[nodiscard]] bool has_layer_mix() const noexcept {
     return num_draft_layers > 0 && !layer_slot_conv_w.empty() && !layer_ctx_gate.empty();
   }
   [[nodiscard]] bool has_bridge() const noexcept {
     return bridge_layer_idx >= 0 && bridge_dim > 0 && !bridge_norm_w.empty() &&
            !bridge_down.empty() && !bridge_up.empty();
+  }
+  [[nodiscard]] bool has_dyn_conv() const noexcept {
+    return num_draft_layers > 0 && dyn_conv_rank > 0 && dyn_conv_n_groups() > 0 &&
+           !dyn_conv_base.empty() && !dyn_conv_down.empty() && !dyn_conv_up.empty();
+  }
+  [[nodiscard]] bool has_tap_attn() const noexcept {
+    return num_draft_layers > 0 && tap_window > 0 && tap_attn_heads > 0 &&
+           tap_attn_head_dim > 0 && !tap_attn_norm_w.empty() &&
+           !tap_attn_q.empty() && !tap_attn_k.empty() &&
+           !tap_attn_v.empty() && !tap_attn_o.empty() && !tap_attn_rel_bias.empty();
   }
 
   [[nodiscard]] bool valid() const noexcept {
@@ -1554,6 +1584,32 @@ struct TailFusionWeights {
                         bridge_norm_w.size() == d &&
                         bridge_down.size() == static_cast<size_t>(bridge_dim) * d &&
                         bridge_up.size() == d * static_cast<size_t>(bridge_dim));
+    const int32_t dc_ng = dyn_conv_n_groups();
+    const bool dc_empty = dyn_conv_rank == 0 && dyn_conv_group_size == 0 &&
+                          dyn_conv_base.empty() && dyn_conv_down.empty() && dyn_conv_up.empty();
+    const bool dc_ok = dc_empty ||
+                       (has_dyn_conv() &&
+                        dyn_conv_base.size() == static_cast<size_t>(num_draft_layers) * 2u * d &&
+                        dyn_conv_down.size() == static_cast<size_t>(num_draft_layers) *
+                                                    static_cast<size_t>(dyn_conv_rank) * d &&
+                        dyn_conv_up.size() == static_cast<size_t>(num_draft_layers) * 2u *
+                                                  static_cast<size_t>(dc_ng) *
+                                                  static_cast<size_t>(dyn_conv_rank));
+    const bool ta_empty = tap_window == 0 && tap_attn_heads == 0 && tap_attn_head_dim == 0 &&
+                          tap_attn_norm_w.empty() && tap_attn_q.empty() && tap_attn_k.empty() &&
+                          tap_attn_v.empty() && tap_attn_o.empty() && tap_attn_rel_bias.empty();
+    const size_t d_tap = static_cast<size_t>(tap_attn_dim());
+    const size_t l_sz = static_cast<size_t>(std::max<int32_t>(0, num_draft_layers));
+    const size_t h_sz = static_cast<size_t>(std::max<int32_t>(0, tap_attn_heads));
+    const size_t rb_c = static_cast<size_t>(std::max<int32_t>(0, tap_window)) + 16u;
+    const bool ta_ok = ta_empty ||
+                       (has_tap_attn() &&
+                        tap_attn_norm_w.size() == l_sz * d &&
+                        tap_attn_q.size() == l_sz * d_tap * d &&
+                        tap_attn_k.size() == l_sz * d_tap * d &&
+                        tap_attn_v.size() == l_sz * d_tap * d &&
+                        tap_attn_o.size() == l_sz * d * d_tap &&
+                        tap_attn_rel_bias.size() == l_sz * h_sz * rb_c);
     return tap_norm_w.size() == in_d &&
            fc_down.size() == r * in_d &&
            fc_up.size() == d * r &&
@@ -1561,17 +1617,11 @@ struct TailFusionWeights {
            pos_emb.size() == b * d &&
            slot_gate.size() == b * d &&
            (slot_conv_w.empty() || slot_conv_w.size() == 3u * d) &&
-           lm_ok && br_ok;
+           lm_ok && br_ok && dc_ok && ta_ok;
   }
 
-  // Exact host forward matching tail_fusion.rs (f64 accumulation, non-centered RMSNorm).
-  // Injects `pos_emb[j] + slot_gate[j] * fused_ctx(raw_taps)` onto in/out `embeds[block_len, hidden_size]`.
-  [[nodiscard]] bool apply_host(
-      const float* raw_taps,
-      float* embeds,
-      int32_t block_len,
-      std::vector<float>* out_fused_ctx = nullptr) const {
-    if (!valid() || !raw_taps || !embeds || block_len <= 0 || block_len > block_size) return false;
+  // Shared TailFusion projection helper (f64 accumulation, non-centered RMSNorm).
+  void compute_fused_ctx_d(const float* raw_taps, std::vector<double>& fused_ctx) const {
     const int32_t d = hidden_size;
     const int32_t k = num_taps;
     const int32_t in_d = k * d;
@@ -1610,8 +1660,32 @@ struct TailFusionWeights {
       ctx_raw[static_cast<size_t>(di)] = acc;
     }
 
-    std::vector<double> fused_ctx(static_cast<size_t>(d));
+    fused_ctx.resize(static_cast<size_t>(d));
     rms_norm_w(ctx_raw.data(), out_norm_w.data(), d, fused_ctx.data());
+  }
+
+  [[nodiscard]] bool fuse_ctx_host(const float* raw_taps, std::vector<float>& out_fused_ctx) const {
+    if (!valid() || !raw_taps) return false;
+    std::vector<double> fc_d;
+    compute_fused_ctx_d(raw_taps, fc_d);
+    out_fused_ctx.resize(static_cast<size_t>(hidden_size));
+    for (int32_t di = 0; di < hidden_size; ++di) {
+      out_fused_ctx[static_cast<size_t>(di)] = static_cast<float>(fc_d[static_cast<size_t>(di)]);
+    }
+    return true;
+  }
+
+  // Exact host forward matching tail_fusion.rs (f64 accumulation, non-centered RMSNorm).
+  // Injects `pos_emb[j] + slot_gate[j] * fused_ctx(raw_taps)` onto in/out `embeds[block_len, hidden_size]`.
+  [[nodiscard]] bool apply_host(
+      const float* raw_taps,
+      float* embeds,
+      int32_t block_len,
+      std::vector<float>* out_fused_ctx = nullptr) const {
+    if (!valid() || !raw_taps || !embeds || block_len <= 0 || block_len > block_size) return false;
+    const int32_t d = hidden_size;
+    std::vector<double> fused_ctx;
+    compute_fused_ctx_d(raw_taps, fused_ctx);
     if (out_fused_ctx) {
       out_fused_ctx->resize(static_cast<size_t>(d));
       for (int32_t di = 0; di < d; ++di) (*out_fused_ctx)[static_cast<size_t>(di)] = static_cast<float>(fused_ctx[static_cast<size_t>(di)]);
@@ -1694,6 +1768,154 @@ struct TailFusionWeights {
         double acc = 0.0;
         for (int32_t ri = 0; ri < r; ++ri) acc += ha[static_cast<size_t>(ri)] * static_cast<double>(w[ri]);
         row[di] = static_cast<float>(static_cast<double>(row[di]) + acc);
+      }
+    }
+  }
+
+  // Host reference for per-layer DFlash-2 GroupedDynamicCausalConv applied before layer li's input_norm.
+  void apply_dyn_conv_host(int32_t layer_idx, float* x_inout, int32_t block_len) const {
+    if (!has_dyn_conv() || layer_idx < 0 || layer_idx >= num_draft_layers || !x_inout || block_len <= 0) return;
+    const int32_t d = hidden_size;
+    const int32_t r = dyn_conv_rank;
+    const int32_t gs = dyn_conv_group_size;
+    const int32_t ng = d / gs;
+    const float* bk0 = dyn_conv_base.data() + static_cast<size_t>(layer_idx) * 2u * static_cast<size_t>(d);
+    const float* bk1 = bk0 + static_cast<size_t>(d);
+    const float* w_down = dyn_conv_down.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(r) * static_cast<size_t>(d);
+    const float* w_up = dyn_conv_up.data() + static_cast<size_t>(layer_idx) * 2u * static_cast<size_t>(ng) * static_cast<size_t>(r);
+
+    std::vector<float> src(x_inout, x_inout + static_cast<size_t>(block_len) * static_cast<size_t>(d));
+    std::vector<double> z_act(static_cast<size_t>(r));
+    std::vector<double> dyn(static_cast<size_t>(2 * ng));
+    for (int32_t t = 0; t < block_len; ++t) {
+      const float* xm = src.data() + static_cast<size_t>(t) * static_cast<size_t>(d);
+      const float* xp = (t > 0) ? (src.data() + static_cast<size_t>(t - 1) * static_cast<size_t>(d)) : nullptr;
+      for (int32_t ri = 0; ri < r; ++ri) {
+        const float* row = w_down + static_cast<size_t>(ri) * static_cast<size_t>(d);
+        double acc = 0.0;
+        for (int32_t c = 0; c < d; ++c) acc += static_cast<double>(xm[c]) * static_cast<double>(row[c]);
+        z_act[static_cast<size_t>(ri)] = acc / (1.0 + std::exp(-acc));
+      }
+      for (int32_t oi = 0; oi < 2 * ng; ++oi) {
+        const float* row = w_up + static_cast<size_t>(oi) * static_cast<size_t>(r);
+        double acc = 0.0;
+        for (int32_t ri = 0; ri < r; ++ri) acc += z_act[static_cast<size_t>(ri)] * static_cast<double>(row[ri]);
+        dyn[static_cast<size_t>(oi)] = acc;
+      }
+      float* ym = x_inout + static_cast<size_t>(t) * static_cast<size_t>(d);
+      for (int32_t c = 0; c < d; ++c) {
+        const int32_t g = c / gs;
+        const float w0 = bk0[c] + static_cast<float>(dyn[static_cast<size_t>(g)]);
+        const float w1 = bk1[c] + static_cast<float>(dyn[static_cast<size_t>(ng + g)]);
+        const float x_prev = xp ? xp[c] : 0.0f;
+        ym[c] = std::fmaf(w0, xm[c], w1 * x_prev);
+      }
+    }
+  }
+
+  // Host reference for rolling multi-position fused-tap cross-attention (TapCrossAttn),
+  // applied after bridge, layer_mix, and dyn_conv, and strictly before layer li's input_norm.
+  // fused_ctx_win holds `win_len` committed prefix fused_ctx rows ordered oldest-to-newest.
+  void apply_tap_attn_host(
+      int32_t layer_idx,
+      float* x_inout,
+      int32_t block_len,
+      const float* fused_ctx_win,
+      int32_t win_len) const {
+    if (!has_tap_attn() || layer_idx < 0 || layer_idx >= num_draft_layers ||
+        !x_inout || block_len <= 0 || !fused_ctx_win || win_len <= 0) {
+      return;
+    }
+    const int32_t d = hidden_size;
+    const int32_t H = tap_attn_heads;
+    const int32_t hd = tap_attn_head_dim;
+    const int32_t d_tap = H * hd;
+    const int32_t W = tap_window;
+    const int32_t rb_stride = W + 16;
+    const int32_t W_eff = std::min(win_len, W);
+    const float* win_src = fused_ctx_win + static_cast<size_t>(win_len - W_eff) * static_cast<size_t>(d);
+
+    const float* nw = tap_attn_norm_w.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(d);
+    const float* wq = tap_attn_q.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(d_tap) * static_cast<size_t>(d);
+    const float* wk = tap_attn_k.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(d_tap) * static_cast<size_t>(d);
+    const float* wv = tap_attn_v.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(d_tap) * static_cast<size_t>(d);
+    const float* wo = tap_attn_o.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(d) * static_cast<size_t>(d_tap);
+    const float* rb = tap_attn_rel_bias.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(H) * static_cast<size_t>(rb_stride);
+
+    const double eps_d = static_cast<double>(eps);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+
+    std::vector<double> K(static_cast<size_t>(W_eff) * static_cast<size_t>(d_tap), 0.0);
+    std::vector<double> V(static_cast<size_t>(W_eff) * static_cast<size_t>(d_tap), 0.0);
+    for (int32_t w = 0; w < W_eff; ++w) {
+      const float* fc = win_src + static_cast<size_t>(w) * static_cast<size_t>(d);
+      double* kw = K.data() + static_cast<size_t>(w) * static_cast<size_t>(d_tap);
+      double* vw = V.data() + static_cast<size_t>(w) * static_cast<size_t>(d_tap);
+      for (int32_t o = 0; o < d_tap; ++o) {
+        const float* kr = wk + static_cast<size_t>(o) * static_cast<size_t>(d);
+        const float* vr = wv + static_cast<size_t>(o) * static_cast<size_t>(d);
+        double ak = 0.0, av = 0.0;
+        for (int32_t c = 0; c < d; ++c) {
+          const double fv = static_cast<double>(fc[c]);
+          ak += fv * static_cast<double>(kr[c]);
+          av += fv * static_cast<double>(vr[c]);
+        }
+        kw[o] = ak;
+        vw[o] = av;
+      }
+    }
+
+    std::vector<double> xn(static_cast<size_t>(d));
+    std::vector<double> q(static_cast<size_t>(d_tap));
+    std::vector<double> aout(static_cast<size_t>(d_tap));
+    std::vector<double> scores(static_cast<size_t>(W_eff));
+    for (int32_t j = 0; j < block_len; ++j) {
+      float* xj = x_inout + static_cast<size_t>(j) * static_cast<size_t>(d);
+      double ss = 0.0;
+      for (int32_t c = 0; c < d; ++c) ss += static_cast<double>(xj[c]) * static_cast<double>(xj[c]);
+      const double inv = 1.0 / std::sqrt(ss / static_cast<double>(d) + eps_d);
+      for (int32_t c = 0; c < d; ++c) xn[static_cast<size_t>(c)] = static_cast<double>(xj[c]) * inv * static_cast<double>(nw[c]);
+      for (int32_t o = 0; o < d_tap; ++o) {
+        const float* qr = wq + static_cast<size_t>(o) * static_cast<size_t>(d);
+        double aq = 0.0;
+        for (int32_t c = 0; c < d; ++c) aq += xn[static_cast<size_t>(c)] * static_cast<double>(qr[c]);
+        q[static_cast<size_t>(o)] = aq;
+      }
+      for (int32_t h = 0; h < H; ++h) {
+        const double* qh = q.data() + static_cast<size_t>(h) * static_cast<size_t>(hd);
+        const float* rbh = rb + static_cast<size_t>(h) * static_cast<size_t>(rb_stride);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (int32_t w = 0; w < W_eff; ++w) {
+          const double* kh = K.data() + static_cast<size_t>(w) * static_cast<size_t>(d_tap) +
+                             static_cast<size_t>(h) * static_cast<size_t>(hd);
+          double dot = 0.0;
+          for (int32_t i = 0; i < hd; ++i) dot += qh[i] * kh[i];
+          const int32_t dist = std::min((W_eff - w) + j, W + 15);
+          const double sc = dot * scale + static_cast<double>(rbh[dist]);
+          scores[static_cast<size_t>(w)] = sc;
+          if (sc > mx) mx = sc;
+        }
+        double denom = 0.0;
+        for (int32_t w = 0; w < W_eff; ++w) {
+          const double e = std::exp(scores[static_cast<size_t>(w)] - mx);
+          scores[static_cast<size_t>(w)] = e;
+          denom += e;
+        }
+        const double inv_den = 1.0 / denom;
+        double* ah = aout.data() + static_cast<size_t>(h) * static_cast<size_t>(hd);
+        std::fill_n(ah, hd, 0.0);
+        for (int32_t w = 0; w < W_eff; ++w) {
+          const double p = scores[static_cast<size_t>(w)] * inv_den;
+          const double* vh = V.data() + static_cast<size_t>(w) * static_cast<size_t>(d_tap) +
+                             static_cast<size_t>(h) * static_cast<size_t>(hd);
+          for (int32_t i = 0; i < hd; ++i) ah[i] += p * vh[i];
+        }
+      }
+      for (int32_t c = 0; c < d; ++c) {
+        const float* orow = wo + static_cast<size_t>(c) * static_cast<size_t>(d_tap);
+        double acc = 0.0;
+        for (int32_t o = 0; o < d_tap; ++o) acc += aout[static_cast<size_t>(o)] * static_cast<double>(orow[o]);
+        xj[c] = static_cast<float>(static_cast<double>(xj[c]) + acc);
       }
     }
   }
@@ -2203,6 +2425,194 @@ struct SoloSpecAdapter {
     return tf.valid();
   }
 
+  template <typename HasFn, typename LoadFn>
+  bool load_optional_dyn_conv(
+      TailFusionWeights& tf,
+      int64_t on_d,
+      std::optional<int64_t> meta_gs,
+      const char* src_label,
+      HasFn&& has_tensor,
+      LoadFn&& load_f32,
+      std::string& err) const {
+    const bool has_b = has_tensor("solospec_tail_fusion.dyn_conv_base");
+    const bool has_d = has_tensor("solospec_tail_fusion.dyn_conv_down");
+    const bool has_u = has_tensor("solospec_tail_fusion.dyn_conv_up");
+    if (!has_b && !has_d && !has_u) return true;
+    if (!has_b || !has_d || !has_u) {
+      err = std::string(src_label) + " tail_fusion dyn_conv requires all three tensors (base, down, up)";
+      return false;
+    }
+    int64_t b_r = 0, b_c = 0, d_r = 0, d_c = 0, u_r = 0, u_c = 0;
+    if (!load_f32("solospec_tail_fusion.dyn_conv_base", 2, b_r, b_c, tf.dyn_conv_base) ||
+        !load_f32("solospec_tail_fusion.dyn_conv_down", 2, d_r, d_c, tf.dyn_conv_down) ||
+        !load_f32("solospec_tail_fusion.dyn_conv_up", 2, u_r, u_c, tf.dyn_conv_up)) {
+      return false;
+    }
+    if (on_d <= 0 || b_c != on_d || d_c != on_d || b_r <= 0 || (b_r % 2) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv base/down shape mismatch";
+      return false;
+    }
+    const int64_t L = b_r / 2;
+    if (!config.draft_layer_ids.empty() && L != static_cast<int64_t>(config.draft_layer_ids.size())) {
+      err = std::string(src_label) + " tail_fusion dyn_conv L mismatch with draft_layer_ids";
+      return false;
+    }
+    if (tf.num_draft_layers > 0 && L != static_cast<int64_t>(tf.num_draft_layers)) {
+      err = std::string(src_label) + " tail_fusion dyn_conv L mismatch with layer_slot_conv_w";
+      return false;
+    }
+    if (d_r <= 0 || (d_r % L) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv_down rows not divisible by L";
+      return false;
+    }
+    const int64_t r = d_r / L;
+    if (u_c != r || u_r <= 0 || (u_r % (L * 2)) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv_up shape mismatch";
+      return false;
+    }
+    const int64_t n_groups = u_r / (L * 2);
+    if (n_groups <= 0 || (on_d % n_groups) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv n_groups does not divide hidden_size";
+      return false;
+    }
+    const int64_t inferred_gs = on_d / n_groups;
+    int64_t gs = inferred_gs;
+    if (meta_gs.has_value()) {
+      gs = *meta_gs;
+      if (gs <= 0 || (on_d % gs) != 0 || u_r != L * 2 * (on_d / gs)) {
+        err = std::string(src_label) + " tail_fusion dyn_conv_group_size mismatch with tensor shapes";
+        return false;
+      }
+    }
+    tf.num_draft_layers = static_cast<int32_t>(L);
+    tf.dyn_conv_rank = static_cast<int32_t>(r);
+    tf.dyn_conv_group_size = static_cast<int32_t>(gs);
+    return true;
+  }
+
+  static bool read_gguf_pos_i32(
+      const GgufDocument& doc,
+      const char* key,
+      std::optional<int64_t>& out,
+      std::string& err) {
+    if (doc.find_kv(key) == nullptr) return true;
+    const auto gv = doc.kv_u64(key);
+    if (!gv || *gv == 0 || *gv > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      err = std::string("GGUF KV ") + key + " must be a positive int32";
+      return false;
+    }
+    out = static_cast<int64_t>(*gv);
+    return true;
+  }
+
+  static bool read_st_pos_i32(
+      const SafetensorsView& st,
+      const char* key,
+      std::optional<int64_t>& out,
+      std::string& err) {
+    const auto it = st.metadata().find(key);
+    if (it == st.metadata().end()) return true;
+    const std::string& s = it->second;
+    char* endp = nullptr;
+    errno = 0;
+    const long long val = std::strtoll(s.c_str(), &endp, 10);
+    if (s.empty() || errno == ERANGE || endp != s.c_str() + s.size() ||
+        val <= 0 || val > std::numeric_limits<int32_t>::max()) {
+      err = std::string("tail_fusion.safetensors metadata ") + key + " must be a positive int32";
+      return false;
+    }
+    out = static_cast<int64_t>(val);
+    return true;
+  }
+
+  template <typename HasFn, typename LoadFn>
+  bool load_optional_tap_attn(
+      TailFusionWeights& tf,
+      int64_t on_d,
+      std::optional<int64_t> meta_w,
+      std::optional<int64_t> meta_h,
+      std::optional<int64_t> meta_hd,
+      const char* src_label,
+      HasFn&& has_tensor,
+      LoadFn&& load_f32,
+      std::string& err) const {
+    const bool has_nw = has_tensor("solospec_tail_fusion.tap_attn_norm_w");
+    const bool has_q = has_tensor("solospec_tail_fusion.tap_attn_q");
+    const bool has_k = has_tensor("solospec_tail_fusion.tap_attn_k");
+    const bool has_v = has_tensor("solospec_tail_fusion.tap_attn_v");
+    const bool has_o = has_tensor("solospec_tail_fusion.tap_attn_o");
+    const bool has_rb = has_tensor("solospec_tail_fusion.tap_attn_rel_bias");
+    const bool any_t = has_nw || has_q || has_k || has_v || has_o || has_rb;
+    const bool all_t = has_nw && has_q && has_k && has_v && has_o && has_rb;
+    if (!any_t) {
+      if (meta_w.has_value() || meta_h.has_value() || meta_hd.has_value()) {
+        err = std::string(src_label) + " tail_fusion tap_attn metadata present without tensors";
+        return false;
+      }
+      return true;
+    }
+    if (!all_t) {
+      err = std::string(src_label) +
+            " tail_fusion tap_attn requires all six tensors (norm_w, q, k, v, o, rel_bias)";
+      return false;
+    }
+    int64_t nw_r = 0, nw_c = 0, q_r = 0, q_c = 0, k_r = 0, k_c = 0;
+    int64_t v_r = 0, v_c = 0, o_r = 0, o_c = 0, rb_r = 0, rb_c = 0;
+    if (!load_f32("solospec_tail_fusion.tap_attn_norm_w", 2, nw_r, nw_c, tf.tap_attn_norm_w) ||
+        !load_f32("solospec_tail_fusion.tap_attn_q", 2, q_r, q_c, tf.tap_attn_q) ||
+        !load_f32("solospec_tail_fusion.tap_attn_k", 2, k_r, k_c, tf.tap_attn_k) ||
+        !load_f32("solospec_tail_fusion.tap_attn_v", 2, v_r, v_c, tf.tap_attn_v) ||
+        !load_f32("solospec_tail_fusion.tap_attn_o", 2, o_r, o_c, tf.tap_attn_o) ||
+        !load_f32("solospec_tail_fusion.tap_attn_rel_bias", 2, rb_r, rb_c, tf.tap_attn_rel_bias)) {
+      return false;
+    }
+    if (on_d <= 0 || nw_r <= 0 || nw_c != on_d) {
+      err = std::string(src_label) + " tail_fusion tap_attn_norm_w shape mismatch";
+      return false;
+    }
+    const int64_t L = nw_r;
+    if (!config.draft_layer_ids.empty() && L != static_cast<int64_t>(config.draft_layer_ids.size())) {
+      err = std::string(src_label) + " tail_fusion tap_attn L mismatch with draft_layer_ids";
+      return false;
+    }
+    if (tf.num_draft_layers > 0 && L != static_cast<int64_t>(tf.num_draft_layers)) {
+      err = std::string(src_label) + " tail_fusion tap_attn L mismatch with prior TailFusion tensors";
+      return false;
+    }
+    if (q_c != on_d || k_c != on_d || v_c != on_d || q_r <= 0 || k_r != q_r || v_r != q_r ||
+        (q_r % L) != 0) {
+      err = std::string(src_label) + " tail_fusion tap_attn q/k/v shape mismatch";
+      return false;
+    }
+    const int64_t d_tap = q_r / L;
+    if (o_r != L * on_d || o_c != d_tap) {
+      err = std::string(src_label) + " tail_fusion tap_attn_o shape mismatch";
+      return false;
+    }
+    if (rb_r <= 0 || (rb_r % L) != 0 || rb_c <= 16) {
+      err = std::string(src_label) + " tail_fusion tap_attn_rel_bias shape mismatch";
+      return false;
+    }
+    const int64_t H = rb_r / L;
+    if (H <= 0 || (d_tap % H) != 0) {
+      err = std::string(src_label) + " tail_fusion tap_attn_heads does not divide d_tap";
+      return false;
+    }
+    const int64_t hd = d_tap / H;
+    const int64_t W = rb_c - 16;
+    if ((meta_w.has_value() && *meta_w != W) ||
+        (meta_h.has_value() && *meta_h != H) ||
+        (meta_hd.has_value() && *meta_hd != hd)) {
+      err = std::string(src_label) + " tail_fusion tap_attn metadata mismatch with tensor shapes";
+      return false;
+    }
+    tf.num_draft_layers = static_cast<int32_t>(L);
+    tf.tap_window = static_cast<int32_t>(W);
+    tf.tap_attn_heads = static_cast<int32_t>(H);
+    tf.tap_attn_head_dim = static_cast<int32_t>(hd);
+    return true;
+  }
+
   bool bind_tail_fusion_gguf(const GgufDocument& doc, std::string& err) {
     auto load_f32 = [&](const char* name, int32_t exp_dims,
                         int64_t& d0, int64_t& d1, std::vector<float>& dst) -> bool {
@@ -2295,6 +2705,28 @@ struct SoloSpecAdapter {
       }
       config.bridge_layer_idx = tf.bridge_layer_idx;
       config.bridge_dim = tf.bridge_dim;
+    }
+    std::optional<int64_t> dc_gs;
+    if (!read_gguf_pos_i32(doc, "solospec.tail_fusion.dyn_conv_group_size", dc_gs, err)) {
+      return false;
+    }
+    if (!load_optional_dyn_conv(
+            tf, on_d, dc_gs, "GGUF",
+            [&](const char* name) { return doc.find_tensor(name) != nullptr; },
+            load_f32, err)) {
+      return false;
+    }
+    std::optional<int64_t> ta_w, ta_h, ta_hd;
+    if (!read_gguf_pos_i32(doc, "solospec.tail_fusion.tap_window", ta_w, err) ||
+        !read_gguf_pos_i32(doc, "solospec.tail_fusion.tap_attn_heads", ta_h, err) ||
+        !read_gguf_pos_i32(doc, "solospec.tail_fusion.tap_attn_head_dim", ta_hd, err)) {
+      return false;
+    }
+    if (!load_optional_tap_attn(
+            tf, on_d, ta_w, ta_h, ta_hd, "GGUF",
+            [&](const char* name) { return doc.find_tensor(name) != nullptr; },
+            load_f32, err)) {
+      return false;
     }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;
@@ -2395,6 +2827,28 @@ struct SoloSpecAdapter {
       }
       config.bridge_layer_idx = tf.bridge_layer_idx;
       config.bridge_dim = tf.bridge_dim;
+    }
+    std::optional<int64_t> dc_gs;
+    if (!read_st_pos_i32(st, "dyn_conv_group_size", dc_gs, err)) {
+      return false;
+    }
+    if (!load_optional_dyn_conv(
+            tf, on_d, dc_gs, "tail_fusion.safetensors",
+            [&](const char* name) { return find_tv(name) != nullptr; },
+            load_f32, err)) {
+      return false;
+    }
+    std::optional<int64_t> ta_w, ta_h, ta_hd;
+    if (!read_st_pos_i32(st, "solospec.tail_fusion.tap_window", ta_w, err) ||
+        !read_st_pos_i32(st, "solospec.tail_fusion.tap_attn_heads", ta_h, err) ||
+        !read_st_pos_i32(st, "solospec.tail_fusion.tap_attn_head_dim", ta_hd, err)) {
+      return false;
+    }
+    if (!load_optional_tap_attn(
+            tf, on_d, ta_w, ta_h, ta_hd, "tail_fusion.safetensors",
+            [&](const char* name) { return find_tv(name) != nullptr; },
+            load_f32, err)) {
+      return false;
     }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;
