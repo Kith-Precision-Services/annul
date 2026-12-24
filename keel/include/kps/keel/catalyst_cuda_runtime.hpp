@@ -234,13 +234,10 @@ class CudaRuntime {
         !sym(cuMemGetInfo_, "cuMemGetInfo_v2") ||
         !sym(cuMemAlloc_, "cuMemAlloc_v2") ||
         !sym(cuMemFree_, "cuMemFree_v2") ||
-        !sym(cuMemcpyHtoD_, "cuMemcpyHtoD_v2") ||
         !sym(cuMemcpyDtoH_, "cuMemcpyDtoH_v2") ||
-        !sym(cuMemcpyDtoD_, "cuMemcpyDtoD_v2") ||
         !sym(cuMemcpyHtoDAsync_, "cuMemcpyHtoDAsync_v2") ||
         !sym(cuMemcpyDtoHAsync_, "cuMemcpyDtoHAsync_v2") ||
         !sym(cuMemcpyDtoDAsync_, "cuMemcpyDtoDAsync_v2") ||
-        !sym(cuMemsetD8_, "cuMemsetD8_v2") ||
         !sym(cuMemsetD8Async_, "cuMemsetD8Async") ||
         !sym(cuStreamCreate_, "cuStreamCreate") ||
         !sym(cuStreamDestroy_, "cuStreamDestroy_v2") ||
@@ -532,19 +529,10 @@ class CudaRuntime {
     buf = {};
   }
 
+  // Copies and fills to the card ride the stream the launches ride, and have landed on return: each one comes after
+  // every launch already sent and before every later one. On the default stream they would be ordered with neither.
   [[nodiscard]] bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes, std::string& err) {
-    if (bytes == 0u) return true;
-    if (!ensure_context()) {
-      err = "Catalyst-CUDA: runtime not initialized";
-      return false;
-    }
-    const CUresult rc = cuMemcpyHtoD_(
-        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(dst_dev)), src_host, bytes);
-    if (rc != kCudaSuccess) {
-      err = "Catalyst-CUDA: cuMemcpyHtoD failed rc=" + std::to_string(rc);
-      return false;
-    }
-    return true;
+    return bytes == 0u || (copy_h2d_async(dst_dev, src_host, bytes, err) && synchronize(err));
   }
 
   [[nodiscard]] bool copy_h2d_async(
@@ -584,15 +572,15 @@ class CudaRuntime {
       err = "Catalyst-CUDA: runtime not initialized";
       return false;
     }
-    const CUresult rc = cuMemcpyDtoD_(
+    const CUresult rc = cuMemcpyDtoDAsync_(
         static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(dst_dev)),
         static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(src_dev)),
-        bytes);
+        bytes, stream_);
     if (rc != kCudaSuccess) {
-      err = "Catalyst-CUDA: cuMemcpyDtoD failed rc=" + std::to_string(rc);
+      err = "Catalyst-CUDA: cuMemcpyDtoDAsync failed rc=" + std::to_string(rc);
       return false;
     }
-    return true;
+    return synchronize(err);
   }
 
   [[nodiscard]] bool memset_d8(void* dst_dev, uint8_t val, size_t bytes, std::string& err) {
@@ -601,13 +589,13 @@ class CudaRuntime {
       err = "Catalyst-CUDA: runtime not initialized";
       return false;
     }
-    const CUresult rc = cuMemsetD8_(
-        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(dst_dev)), val, bytes);
+    const CUresult rc = cuMemsetD8Async_(
+        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(dst_dev)), val, bytes, stream_);
     if (rc != kCudaSuccess) {
-      err = "Catalyst-CUDA: cuMemsetD8 failed rc=" + std::to_string(rc);
+      err = "Catalyst-CUDA: cuMemsetD8Async failed rc=" + std::to_string(rc);
       return false;
     }
-    return true;
+    return synchronize(err);
   }
 
   [[nodiscard]] bool synchronize(std::string& err) {
@@ -739,13 +727,10 @@ class CudaRuntime {
   CUresult (*cuMemGetInfo_)(size_t*, size_t*) = nullptr;
   CUresult (*cuMemAlloc_)(CUdeviceptr*, size_t) = nullptr;
   CUresult (*cuMemFree_)(CUdeviceptr) = nullptr;
-  CUresult (*cuMemcpyHtoD_)(CUdeviceptr, const void*, size_t) = nullptr;
   CUresult (*cuMemcpyDtoH_)(void*, CUdeviceptr, size_t) = nullptr;
-  CUresult (*cuMemcpyDtoD_)(CUdeviceptr, CUdeviceptr, size_t) = nullptr;
   CUresult (*cuMemcpyHtoDAsync_)(CUdeviceptr, const void*, size_t, CUstream) = nullptr;
   CUresult (*cuMemcpyDtoHAsync_)(void*, CUdeviceptr, size_t, CUstream) = nullptr;
   CUresult (*cuMemcpyDtoDAsync_)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
-  CUresult (*cuMemsetD8_)(CUdeviceptr, unsigned char, size_t) = nullptr;
   CUresult (*cuMemsetD8Async_)(CUdeviceptr, unsigned char, size_t, CUstream) = nullptr;
   CUresult (*cuStreamCreate_)(CUstream*, unsigned int) = nullptr;
   CUresult (*cuStreamDestroy_)(CUstream) = nullptr;
