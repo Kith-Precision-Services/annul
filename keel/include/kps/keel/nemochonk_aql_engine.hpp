@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "kps/keel/muse_fitq2_kernels.hpp"
 #include "kps/keel/nemochonk_aql_kernels.hpp"
 #include "kps/keel/nemochonk_gguf_loader.hpp"
 #include "kps/keel/turboquant_kv.hpp"
@@ -1256,6 +1257,8 @@ class NemoChonkAqlEngine {
   };
 
   struct DevMxfp4Exps {
+    bool is_fitq2 = false;
+    uint64_t fm2e_va = 0;
     uint64_t qs_va = 0;
     uint64_t sc_va = 0;
     size_t qs_exp_stride = 0;
@@ -1451,9 +1454,20 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* q8_multi_proj_m1 = nullptr;
     const catalyst::AqlKernelInfo* q8_multi_proj_m8 = nullptr;
     const catalyst::AqlKernelInfo* bf16_gemv_m4 = nullptr;
+    const catalyst::AqlKernelInfo* bf16_multi_proj = nullptr;
+    const catalyst::AqlKernelInfo* bf16_wmma16 = nullptr;
+    const catalyst::AqlKernelInfo* bf16_multi_wmma16 = nullptr;
+    const catalyst::AqlKernelInfo* bf16_wmma64_supertile = nullptr;
     const catalyst::AqlKernelInfo* router_topk = nullptr;
     const catalyst::AqlKernelInfo* moe_w1 = nullptr;
     const catalyst::AqlKernelInfo* moe_w2 = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_group_sort = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_prep_act = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_moe_w1 = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_moe_w2 = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_moe_grouped_m16 = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_moe_grouped = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_moe_block_shared = nullptr;
     const catalyst::AqlKernelInfo* moe_group_sort = nullptr;
     const catalyst::AqlKernelInfo* moe_w1_grouped = nullptr;
     const catalyst::AqlKernelInfo* moe_w2_grouped = nullptr;
@@ -1564,9 +1578,20 @@ class NemoChonkAqlEngine {
            find_sub("k_nc_q8_multi_proj_m1", k_.q8_multi_proj_m1) &&
            find_sub("k_nc_q8_multi_proj_m8", k_.q8_multi_proj_m8) &&
            find_sub("k_nc_bf16_gemv_m4", k_.bf16_gemv_m4) &&
+           find_sub("k_nc_bf16_multi_proj", k_.bf16_multi_proj) &&
+           find_sub("k_nc_bf16_wmma16", k_.bf16_wmma16) &&
+           find_sub("k_nc_bf16_multi_wmma16", k_.bf16_multi_wmma16) &&
+           find_sub("k_nc_bf16_wmma64_supertile", k_.bf16_wmma64_supertile) &&
            find_sub("k_nc_router_sigmoid_bias_topk", k_.router_topk) &&
            find_sub("k_nc_mxfp4_moe_w1_crelu2", k_.moe_w1) &&
            find_sub("k_nc_mxfp4_moe_w2_accum", k_.moe_w2) &&
+           find_sub("k_nc_fitq2_group_sort", k_.fitq2_group_sort) &&
+           find_sub("k_nc_fitq2_prep_act", k_.fitq2_prep_act) &&
+           find_sub("k_nc_fitq2_moe_w1_crelu2", k_.fitq2_moe_w1) &&
+           find_sub("k_nc_fitq2_moe_w2_accum", k_.fitq2_moe_w2) &&
+           find_sub("k_nc_fitq2_moe_iu8_grouped_m16", k_.fitq2_moe_grouped_m16) &&
+           find_sub("k_nc_fitq2_moe_iu8_grouped", k_.fitq2_moe_grouped) &&
+           find_sub("k_nc_fitq2_moe_iu8_block_shared", k_.fitq2_moe_block_shared) &&
            find_sub("k_nc_moe_group_sort", k_.moe_group_sort) &&
            find_sub("k_nc_mxfp4_moe_w1_grouped", k_.moe_w1_grouped) &&
            find_sub("k_nc_mxfp4_moe_w2_grouped", k_.moe_w2_grouped) &&
@@ -1709,6 +1734,18 @@ class NemoChonkAqlEngine {
 
     auto add_mxfp4_exps = [&](const GgufTensorView& tv, DevMxfp4Exps& de) {
       if (!tv.data) return;
+      if (is_fm2e_tensor(tv)) {
+        uint32_t ne = 0, mr = 0, mc = 0;
+        if (!parse_fm2e_dims(tv, ne, mr, mc)) {
+          throw std::runtime_error("Invalid FM2E FITQ2 MoE blob during Catalyst-AQL upload");
+        }
+        de.is_fitq2 = true;
+        de.rows = static_cast<int32_t>(mr);
+        de.cols = static_cast<int32_t>(mc);
+        add_raw(tv, &de.fm2e_va);
+        return;
+      }
+      de.is_fitq2 = false;
       de.cols = static_cast<int32_t>(tv.ne[0]);
       de.rows = static_cast<int32_t>(tv.ne[1]);
       const size_t n_exp = static_cast<size_t>(tv.ne[2]);
@@ -2198,9 +2235,16 @@ class NemoChonkAqlEngine {
     carve(M * max_moe_k * static_cast<size_t>(arch_.moe_latent_dim) * sizeof(float), sc_.moe_lat_part_off);
     carve(M * static_cast<size_t>(arch_.moe_latent_dim) * sizeof(float), sc_.lat_out_off);
     carve((static_cast<size_t>(arch_.n_experts) + 1u) * sizeof(int32_t), sc_.moe_goff_off);
+    carve(static_cast<size_t>(arch_.n_experts) * sizeof(int32_t), sc_.moe_gactive_off);
     carve(M * max_moe_k * sizeof(int32_t), sc_.moe_gm_off);
     carve(M * max_moe_k * sizeof(int32_t), sc_.moe_gslot_off);
     carve(M * max_moe_k * sizeof(float), sc_.moe_gw_off);
+    const size_t fitq2_pairs_cap = std::max<size_t>(
+        M * static_cast<size_t>(arch_.top_k),
+        static_cast<size_t>(std::max<int32_t>(solospec::kMaxBlockSize, solospec::kMaxTreeNodes)) * max_moe_k);
+    const size_t fitq2_max_k = static_cast<size_t>(std::max<int32_t>(arch_.moe_latent_dim, arch_.expert_hidden_dim));
+    carve(fitq2_pairs_cap * fitq2_max_k * sizeof(int8_t), sc_.fitq2_rot_off);
+    carve(fitq2_pairs_cap * std::max<size_t>(1u, fitq2_max_k / 128u) * sizeof(float) * 2u, sc_.fitq2_sum_off);
 
     // DSA indexer & GPU radix top-K scratch (idx_scores_buf_ is lazy and capped at 64 MiB!)
     carve(M * D * sizeof(float), sc_.idx_qnorm_off);
@@ -2669,11 +2713,41 @@ class NemoChonkAqlEngine {
                          });
       }
       if (mat.kind == MatKind::BF16) {
+        if (m_rows >= 4 && m_rows <= 16 && (K & 63) == 0 && x_bf16_va != 0) {
+          return emit_impl(k_.bf16_wmma16, static_cast<uint32_t>((N + 15) / 16), 1, 1, 32, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(x_bf16_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
+                           });
+        }
+        if (m_rows <= 4 && (K & 7) == 0 && add_res == 0 && (N & 1) == 0 && (m_rows > 1 || K >= 2048)) {
+          return emit_impl(k_.bf16_multi_proj, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(y_va, err) && kp.push<int32_t>(N, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(x_f32_va, err) && kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(K, err);
+                           });
+        }
         if (m_rows == 1) {
           return emit_impl(k_.bf16_gemv_m1, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1, barrier,
                            [&](catalyst::KernargPacker& kp) {
                              return kp.push_ptr(mat.va, err) && kp.push_ptr(0ull, err) &&
                                     kp.push_ptr(x_f32_va, err) && kp.push_ptr(y_va, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
+                           });
+        }
+        if (m_rows <= 4 && (K & 7) == 0) {
+          return emit_impl(k_.bf16_gemv_m4, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(x_f32_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
                                     kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
                                     kp.push<int32_t>(add_res, err);
                            });
@@ -2686,6 +2760,16 @@ class NemoChonkAqlEngine {
                                     kp.push_ptr(x_f32_va, err) && kp.push_ptr(y_va, err) &&
                                     kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(N, err) &&
                                     kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                           });
+        }
+        if ((K & 63) == 0 && m_rows >= 32 && N >= 128) {
+          return emit_impl(k_.bf16_wmma64_supertile, static_cast<uint32_t>((N + 127) / 128),
+                           static_cast<uint32_t>((m_rows + 63) / 64), 1, 256, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(x_bf16_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
                            });
         }
         return emit_impl(k_.bf16_wmma64, static_cast<uint32_t>((N + 63) / 64),
@@ -2698,7 +2782,7 @@ class NemoChonkAqlEngine {
                          });
       }
       if (mat.kind == MatKind::F32 && mat.bf16_va != 0) {
-        if (m_rows <= 4) {
+        if (m_rows <= 4 && (K & 7) == 0) {
           return emit_impl(k_.bf16_gemv_m4, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, barrier,
                            [&](catalyst::KernargPacker& kp) {
                              return kp.push_ptr(mat.bf16_va, err) && kp.push_ptr(x_f32_va, err) &&
@@ -2708,6 +2792,15 @@ class NemoChonkAqlEngine {
                            });
         }
         if (m_rows <= 16) {
+          if ((K & 63) == 0 && x_bf16_va != 0) {
+            return emit_impl(k_.bf16_wmma16, static_cast<uint32_t>((N + 15) / 16), 1, 1, 32, 1, 1, barrier,
+                             [&](catalyst::KernargPacker& kp) {
+                               return kp.push_ptr(mat.bf16_va, err) && kp.push_ptr(x_bf16_va, err) &&
+                                      kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                      kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                      kp.push<int32_t>(add_res, err);
+                             });
+          }
           return emit_impl(k_.bf16_gemv_multi, static_cast<uint32_t>((N + 7) / 8),
                            static_cast<uint32_t>((m_rows + 7) / 8), 1, 128, 1, 1, barrier,
                            [&](catalyst::KernargPacker& kp) {
@@ -2718,6 +2811,16 @@ class NemoChonkAqlEngine {
                            });
         }
         if (x_bf16_va != 0) {
+          if ((K & 63) == 0 && m_rows >= 32 && N >= 128) {
+            return emit_impl(k_.bf16_wmma64_supertile, static_cast<uint32_t>((N + 127) / 128),
+                             static_cast<uint32_t>((m_rows + 63) / 64), 1, 256, 1, 1, barrier,
+                             [&](catalyst::KernargPacker& kp) {
+                               return kp.push_ptr(mat.bf16_va, err) && kp.push_ptr(x_bf16_va, err) &&
+                                      kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                      kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                      kp.push<int32_t>(add_res, err);
+                             });
+          }
           return emit_impl(k_.bf16_wmma64, static_cast<uint32_t>((N + 63) / 64),
                            static_cast<uint32_t>((m_rows + 63) / 64), 1, 128, 1, 1, barrier,
                            [&](catalyst::KernargPacker& kp) {
@@ -2786,10 +2889,198 @@ class NemoChonkAqlEngine {
                            kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(K, err);
                   });
     };
+    auto try_emit_bf16_multi = [&](const DevMatrix* mats[6], const uint64_t ys[6], int32_t n_mats,
+                                   uint64_t x_f32_va, uint64_t x_bf16_va, int32_t m_rows, bool& handled) -> bool {
+      handled = false;
+      if (m_rows > 16 || n_mats <= 1) return true;
+      const int32_t K = mats[0]->cols;
+      if (m_rows >= 4 && (K & 63) == 0 && x_bf16_va != 0 && k_.bf16_multi_wmma16 != nullptr) {
+        int32_t total_g = 0;
+        for (int32_t i = 0; i < n_mats; ++i) {
+          if (!mats[i] || mats[i]->kind != MatKind::BF16 || mats[i]->cols != K) return true;
+          total_g += (mats[i]->rows + 15) / 16;
+        }
+        handled = true;
+        auto g_va = [&](int32_t i) -> uint64_t { return (i < n_mats) ? mats[i]->va : 0ull; };
+        auto g_y  = [&](int32_t i) -> uint64_t { return (i < n_mats) ? ys[i] : 0ull; };
+        auto g_n  = [&](int32_t i) -> int32_t  { return (i < n_mats) ? mats[i]->rows : 0; };
+        return emit(k_.bf16_multi_wmma16, static_cast<uint32_t>(total_g), 1, 1, 32, 1, 1,
+                    [&](catalyst::KernargPacker& kp) {
+                      return kp.push_ptr(g_va(0), err) && kp.push_ptr(g_y(0), err) && kp.push<int32_t>(g_n(0), err) &&
+                             kp.push_ptr(g_va(1), err) && kp.push_ptr(g_y(1), err) && kp.push<int32_t>(g_n(1), err) &&
+                             kp.push_ptr(g_va(2), err) && kp.push_ptr(g_y(2), err) && kp.push<int32_t>(g_n(2), err) &&
+                             kp.push_ptr(g_va(3), err) && kp.push_ptr(g_y(3), err) && kp.push<int32_t>(g_n(3), err) &&
+                             kp.push_ptr(g_va(4), err) && kp.push_ptr(g_y(4), err) && kp.push<int32_t>(g_n(4), err) &&
+                             kp.push_ptr(g_va(5), err) && kp.push_ptr(g_y(5), err) && kp.push<int32_t>(g_n(5), err) &&
+                             kp.push_ptr(x_bf16_va, err) && kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(K, err);
+                    });
+      }
+      if (m_rows > 4 || k_.bf16_multi_proj == nullptr || (K & 7) != 0) return true;
+      int32_t total_n = 0;
+      for (int32_t i = 0; i < n_mats; ++i) {
+        if (!mats[i] || mats[i]->kind != MatKind::BF16 || mats[i]->cols != K || (mats[i]->rows & 1) != 0) {
+          return true;
+        }
+        total_n += mats[i]->rows;
+      }
+      handled = true;
+      auto g_va = [&](int32_t i) -> uint64_t { return (i < n_mats) ? mats[i]->va : 0ull; };
+      auto g_y  = [&](int32_t i) -> uint64_t { return (i < n_mats) ? ys[i] : 0ull; };
+      auto g_n  = [&](int32_t i) -> int32_t  { return (i < n_mats) ? mats[i]->rows : 0; };
+      return emit(k_.bf16_multi_proj, static_cast<uint32_t>((total_n + 7) / 8), 1, 1, 128, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(g_va(0), err) && kp.push_ptr(g_y(0), err) && kp.push<int32_t>(g_n(0), err) &&
+                           kp.push_ptr(g_va(1), err) && kp.push_ptr(g_y(1), err) && kp.push<int32_t>(g_n(1), err) &&
+                           kp.push_ptr(g_va(2), err) && kp.push_ptr(g_y(2), err) && kp.push<int32_t>(g_n(2), err) &&
+                           kp.push_ptr(g_va(3), err) && kp.push_ptr(g_y(3), err) && kp.push<int32_t>(g_n(3), err) &&
+                           kp.push_ptr(g_va(4), err) && kp.push_ptr(g_y(4), err) && kp.push<int32_t>(g_n(4), err) &&
+                           kp.push_ptr(g_va(5), err) && kp.push_ptr(g_y(5), err) && kp.push<int32_t>(g_n(5), err) &&
+                           kp.push_ptr(x_f32_va, err) && kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(K, err);
+                  });
+    };
+
     const bool want_trace =
         !is_multi && ((has_mtp() && M >= 2 && M <= 4 && n_logit_rows == M) || tree_mode);
     if (want_trace && !ensure_gdp_trace_backed(err)) return false;
     const bool record_gdp_trace = (want_trace && gdp_ssm_trace_buf_.cpu_ptr != nullptr);
+
+    // Clean composable FITQ2 MoE helpers (define once, compose across GDP/DSA overlap + non-overlap!)
+    auto emit_fitq2_prep = [&](uint64_t fm2e_va, uint64_t x_f32_va, uint64_t x_h16_va,
+                               int32_t k_dim, int32_t is_f32, bool bar) -> bool {
+      return emit_impl(k_.fitq2_prep_act, static_cast<uint32_t>(arch_.top_k),
+                       static_cast<uint32_t>(M), 1, 256, 1, 1, bar,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(fm2e_va, err) &&
+                                kp.push_ptr(x_f32_va, err) &&
+                                kp.push_ptr(x_h16_va, err) &&
+                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                                kp.push<int32_t>(k_dim, err) && kp.push<int32_t>(is_f32, err);
+                       });
+    };
+    auto emit_fitq2_sort = [&](bool bar) -> bool {
+      if (arch_.n_experts > 512) {
+        err = "k_nc_fitq2_group_sort supports at most 512 experts";
+        return false;
+      }
+      return emit_impl(k_.fitq2_group_sort, 1, 1, 1, 256, 1, 1, bar,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                                kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                                kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                                kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                                kp.push_ptr(sc_va(sc_.moe_gactive_off), err) &&
+                                kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_experts, err) &&
+                                kp.push<int32_t>(arch_.top_k, err);
+                       });
+    };
+    const uint32_t fitq2_act_gy = static_cast<uint32_t>(std::min<int32_t>(arch_.n_experts, M * arch_.top_k));
+    auto emit_fitq2_w1 = [&](uint64_t fm2e_va, int32_t H_exp, int32_t L, bool bar) -> bool {
+      if (M > 16) {
+        return emit_impl(k_.fitq2_moe_grouped, static_cast<uint32_t>((H_exp + 63) / 64),
+                         static_cast<uint32_t>(arch_.n_experts), 1, 128, 1, 1, bar,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push<int32_t>(arch_.top_k, err) &&
+                                  kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                                  kp.push<float>(arch_.clamp_scale, err);
+                         });
+      }
+      if (M >= 4) {
+        return emit_impl(k_.fitq2_moe_grouped_m16, static_cast<uint32_t>((H_exp + 63) / 64),
+                         fitq2_act_gy, 1, 128, 1, 1, bar,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gactive_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push<int32_t>(arch_.top_k, err) &&
+                                  kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                                  kp.push<float>(arch_.clamp_scale, err);
+                         });
+      }
+      return emit_impl(k_.fitq2_moe_w1, static_cast<uint32_t>((H_exp + 31) / 32),
+                       static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 192, 1, 1, bar,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(fm2e_va, err) &&
+                                kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                                kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                                kp.push<float>(arch_.clamp_scale, err);
+                       });
+    };
+    auto emit_fitq2_w2 = [&](uint64_t fm2e_va, int32_t L, int32_t H_exp, bool bar) -> bool {
+      if (M > 16) {
+        return emit_impl(k_.fitq2_moe_grouped, static_cast<uint32_t>((L + 63) / 64),
+                         static_cast<uint32_t>(arch_.n_experts), 1, 128, 1, 1, bar,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                  kp.push<int32_t>(arch_.top_k, err) &&
+                                  kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err) &&
+                                  kp.push<float>(0.0f, err);
+                         });
+      }
+      if (M >= 4) {
+        return emit_impl(k_.fitq2_moe_grouped_m16, static_cast<uint32_t>((L + 63) / 64),
+                         fitq2_act_gy, 1, 128, 1, 1, bar,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_gactive_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                  kp.push<int32_t>(arch_.top_k, err) &&
+                                  kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err) &&
+                                  kp.push<float>(0.0f, err);
+                         });
+      }
+      return emit_impl(k_.fitq2_moe_w2, static_cast<uint32_t>((L + 31) / 32),
+                       static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 256, 1, 1, bar,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(fm2e_va, err) &&
+                                kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                                kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err);
+                       });
+    };
 
     // 1. Embed & replicate to 3 streams
     if (!emit(k_.embed_streams, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
@@ -2820,8 +3111,8 @@ class NemoChonkAqlEngine {
       const int32_t H_exp_ov = arch_.expert_hidden_dim;
 
       // Wide-residual read + RMSNorm for mixer (already done by previous block's fused wide_write_read_rms when b > 0!)
-      const uint64_t x1_bf16_va = 0ull;  // Q8_0 GEMV/WMMA reads X_qs+X_d directly; no kernel reads x_bf16!
-      const uint64_t x2_bf16_va = (M > 16) ? sc_va(sc_.x2_bf16_off) : 0ull;  // Only bf16_wmma64 router reads x2_bf16 at M>16!
+      const uint64_t x1_bf16_va = (M >= 4) ? sc_va(sc_.x_bf16_off) : 0ull;
+      const uint64_t x2_bf16_va = (M >= 4) ? sc_va(sc_.x2_bf16_off) : 0ull;
       if (!next_attn_preloaded) {
         if (!emit(k_.wide_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                   [&](catalyst::KernargPacker& kp) {
@@ -2855,6 +3146,11 @@ class NemoChonkAqlEngine {
                                     sc_va(sc_.decay_off), sc_va(sc_.beta_off), sc_va(sc_.gate_off)};
         if (!try_emit_q8_multi(gdp_mats, gdp_ys, 6, sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), M, gdp_fused)) {
           return false;
+        }
+        if (!gdp_fused) {
+          if (!try_emit_bf16_multi(gdp_mats, gdp_ys, 6, sc_va(sc_.norm1_f32_off), x1_bf16_va, M, gdp_fused)) {
+            return false;
+          }
         }
         if (!gdp_fused) {
           if (!emit_linear(db.attn_q, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off),
@@ -2913,6 +3209,7 @@ class NemoChonkAqlEngine {
                              kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
+                             kp.push_ptr(x1_bf16_va, err) &&
                              kp.push<int32_t>(M, err) &&
                              kp.push<int32_t>(arch_.gdp_n_v_heads, err) &&
                              kp.push<int32_t>(arch_.gdp_num_householder, err) &&
@@ -2986,7 +3283,7 @@ class NemoChonkAqlEngine {
                              kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                             kp.push_ptr(0ull, err) &&
+                             kp.push_ptr(x1_bf16_va, err) &&
                              kp.push<int32_t>(M, err) &&
                              kp.push<int32_t>(arch_.gdp_n_v_heads, err) &&
                              kp.push<float>(arch_.norm_eps, err);
@@ -3020,7 +3317,7 @@ class NemoChonkAqlEngine {
                                kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                               kp.push_ptr(0ull, err) &&
+                               kp.push_ptr(x1_bf16_va, err) &&
                                kp.push_ptr(ssm_tr_va, err) &&
                                kp.push_ptr(conv_tr_va, err) &&
                                kp.push<int32_t>(M, err) &&
@@ -3050,7 +3347,7 @@ class NemoChonkAqlEngine {
                                kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                               kp.push_ptr(0ull, err) &&
+                               kp.push_ptr(x1_bf16_va, err) &&
                                kp.push_ptr(ssm_tr_va, err) &&
                                kp.push_ptr(conv_tr_va, err) &&
                                kp.push<int32_t>(M, err) &&
@@ -3086,22 +3383,27 @@ class NemoChonkAqlEngine {
           return false;
         }
         if (use_shortcut_overlap) {
-          // Stage 3 overlap: moe_w1 runs concurrently with gdp attn_out!
-          if (!emit_nb(k_.moe_w1, static_cast<uint32_t>((H_exp_ov + 31) / 32),
-                       static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 128, 1, 1,
-                       [&](catalyst::KernargPacker& kp) {
-                         return kp.push_ptr(db.ffn_up_exps.qs_va, err) &&
-                                kp.push_ptr(db.ffn_up_exps.sc_va, err) &&
-                                kp.push<uint64_t>(db.ffn_up_exps.qs_exp_stride, err) &&
-                                kp.push<uint64_t>(db.ffn_up_exps.sc_exp_stride, err) &&
-                                kp.push<int32_t>(db.ffn_up_exps.sc_row_stride, err) &&
-                                kp.push_ptr(sc_va(sc_.lat_in_off), err) &&
-                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
-                                kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
-                                kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
-                                kp.push<int32_t>(H_exp_ov, err) && kp.push<int32_t>(L_ov, err) &&
-                                kp.push<float>(arch_.clamp_scale, err);
-                       })) {
+          // Stage 3 overlap: FITQ2 prep_act W1 (+ active sort for M>=4) hides 100% inside gdp attn_out!
+          if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+            if ((M >= 4 && !emit_fitq2_sort(false)) ||
+                !emit_fitq2_prep(db.ffn_up_exps.fm2e_va, sc_va(sc_.lat_in_off), 0ull, L_ov, 1, false)) {
+              return false;
+            }
+          } else if (!emit_nb(k_.moe_w1, static_cast<uint32_t>((H_exp_ov + 31) / 32),
+                              static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 128, 1, 1,
+                              [&](catalyst::KernargPacker& kp) {
+                                return kp.push_ptr(db.ffn_up_exps.qs_va, err) &&
+                                       kp.push_ptr(db.ffn_up_exps.sc_va, err) &&
+                                       kp.push<uint64_t>(db.ffn_up_exps.qs_exp_stride, err) &&
+                                       kp.push<uint64_t>(db.ffn_up_exps.sc_exp_stride, err) &&
+                                       kp.push<int32_t>(db.ffn_up_exps.sc_row_stride, err) &&
+                                       kp.push_ptr(sc_va(sc_.lat_in_off), err) &&
+                                       kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                       kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                       kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                                       kp.push<int32_t>(H_exp_ov, err) && kp.push<int32_t>(L_ov, err) &&
+                                       kp.push<float>(arch_.clamp_scale, err);
+                              })) {
             return false;
           }
         }
@@ -3526,21 +3828,26 @@ class NemoChonkAqlEngine {
           return false;
         }
         if (use_shortcut_overlap) {
-          if (!emit_nb(k_.moe_w1, static_cast<uint32_t>((H_exp_ov + 31) / 32),
-                       static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 128, 1, 1,
-                       [&](catalyst::KernargPacker& kp) {
-                         return kp.push_ptr(db.ffn_up_exps.qs_va, err) &&
-                                kp.push_ptr(db.ffn_up_exps.sc_va, err) &&
-                                kp.push<uint64_t>(db.ffn_up_exps.qs_exp_stride, err) &&
-                                kp.push<uint64_t>(db.ffn_up_exps.sc_exp_stride, err) &&
-                                kp.push<int32_t>(db.ffn_up_exps.sc_row_stride, err) &&
-                                kp.push_ptr(sc_va(sc_.lat_in_off), err) &&
-                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
-                                kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
-                                kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
-                                kp.push<int32_t>(H_exp_ov, err) && kp.push<int32_t>(L_ov, err) &&
-                                kp.push<float>(arch_.clamp_scale, err);
-                       })) {
+          if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+            if ((M >= 4 && !emit_fitq2_sort(false)) ||
+                !emit_fitq2_prep(db.ffn_up_exps.fm2e_va, sc_va(sc_.lat_in_off), 0ull, L_ov, 1, false)) {
+              return false;
+            }
+          } else if (!emit_nb(k_.moe_w1, static_cast<uint32_t>((H_exp_ov + 31) / 32),
+                              static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 128, 1, 1,
+                              [&](catalyst::KernargPacker& kp) {
+                                return kp.push_ptr(db.ffn_up_exps.qs_va, err) &&
+                                       kp.push_ptr(db.ffn_up_exps.sc_va, err) &&
+                                       kp.push<uint64_t>(db.ffn_up_exps.qs_exp_stride, err) &&
+                                       kp.push<uint64_t>(db.ffn_up_exps.sc_exp_stride, err) &&
+                                       kp.push<int32_t>(db.ffn_up_exps.sc_row_stride, err) &&
+                                       kp.push_ptr(sc_va(sc_.lat_in_off), err) &&
+                                       kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                       kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                       kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                                       kp.push<int32_t>(H_exp_ov, err) && kp.push<int32_t>(L_ov, err) &&
+                                       kp.push<float>(arch_.clamp_scale, err);
+                              })) {
             return false;
           }
         }
@@ -3560,7 +3867,7 @@ class NemoChonkAqlEngine {
                            kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
                            kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                            kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                           kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(x1_bf16_va, err) &&
                            kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
                            kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
                            kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
@@ -3570,22 +3877,26 @@ class NemoChonkAqlEngine {
           return false;
         }
         if (use_shortcut_overlap) {
-          // Stage 4 overlap: 1-WG wide_write_read_rms hides 100% inside 960-WG moe_w2!
-          if (!emit_nb(k_.moe_w2, static_cast<uint32_t>((L_ov + 7) / 8),
-                       static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 128, 1, 1,
-                       [&](catalyst::KernargPacker& kp) {
-                         return kp.push_ptr(db.ffn_down_exps.qs_va, err) &&
-                                kp.push_ptr(db.ffn_down_exps.sc_va, err) &&
-                                kp.push<uint64_t>(db.ffn_down_exps.qs_exp_stride, err) &&
-                                kp.push<uint64_t>(db.ffn_down_exps.sc_exp_stride, err) &&
-                                kp.push<int32_t>(db.ffn_down_exps.sc_row_stride, err) &&
-                                kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
-                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
-                                kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
-                                kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
-                                kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
-                                kp.push<int32_t>(L_ov, err) && kp.push<int32_t>(H_exp_ov, err);
-                       })) {
+          // Stage 4 overlap: 1-WG wide_write_read_rms hides 100% inside FITQ2 W1 (or MXFP4 W2)!
+          if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+            if (!emit_fitq2_w1(db.ffn_up_exps.fm2e_va, H_exp_ov, L_ov, false)) {
+              return false;
+            }
+          } else if (!emit_nb(k_.moe_w2, static_cast<uint32_t>((L_ov + 7) / 8),
+                              static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M), 128, 1, 1,
+                              [&](catalyst::KernargPacker& kp) {
+                                return kp.push_ptr(db.ffn_down_exps.qs_va, err) &&
+                                       kp.push_ptr(db.ffn_down_exps.sc_va, err) &&
+                                       kp.push<uint64_t>(db.ffn_down_exps.qs_exp_stride, err) &&
+                                       kp.push<uint64_t>(db.ffn_down_exps.sc_exp_stride, err) &&
+                                       kp.push<int32_t>(db.ffn_down_exps.sc_row_stride, err) &&
+                                       kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                       kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                       kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                       kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                       kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                                       kp.push<int32_t>(L_ov, err) && kp.push<int32_t>(H_exp_ov, err);
+                              })) {
             return false;
           }
         }
@@ -3622,7 +3933,7 @@ class NemoChonkAqlEngine {
                                kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                               kp.push_ptr(0ull, err) &&
+                               kp.push_ptr(x1_bf16_va, err) &&
                                kp.push_ptr(nxt_dual ? nb.hc_moe_read : 0ull, err) &&
                                kp.push_ptr(nxt_dual ? nb.ffn_pre_exp_norm : 0ull, err) &&
                                kp.push_ptr(nxt_dual ? sc_va(sc_.norm2_f32_off) : 0ull, err) &&
@@ -3678,7 +3989,7 @@ class NemoChonkAqlEngine {
                              kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                             kp.push_ptr(0ull, err) &&
+                             kp.push_ptr(x1_bf16_va, err) &&
                              kp.push<int32_t>(M, err) && kp.push<int32_t>(H_ffn, err) &&
                              kp.push<float>(arch_.clamp_scale, err);
                     }) ||
@@ -3688,12 +3999,51 @@ class NemoChonkAqlEngine {
             return false;
           }
         } else if (db.has_moe && use_shortcut_overlap) {
+          const int32_t H_sh = db.ffn_up_shexp.rows;
+          if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+            // FITQ2 Zero-Extra-Barrier Co-Schedule (Stages 5-8):
+            // Stage 5: shexp_up (bar) + fitq2_prep_act W2 (nb)
+            // Stage 6: clamped_relu2 (bar)
+            // Stage 7: shexp_down (bar) + fitq2_moe W2 (nb) — 100% concurrent!
+            // Stage 8: moe_reduce_rmsnorm -> ffn_latent_up -> wide_write_read_rms
+            if (!emit_linear(db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off),
+                             sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.ffn_h_off), M, 0, true) ||
+                !emit_fitq2_prep(db.ffn_down_exps.fm2e_va, 0ull, sc_va(sc_.moe_act_off), H_exp_ov, 0, false) ||
+                !emit(k_.clamped_relu2, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
+                               kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
+                               kp.push_ptr(x1_bf16_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(H_sh, err) &&
+                               kp.push<float>(arch_.clamp_scale, err);
+                      }) ||
+                !emit_linear(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off),
+                             sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), M, 0, true) ||
+                !emit_fitq2_w2(db.ffn_down_exps.fm2e_va, L_ov, H_exp_ov, false) ||
+                !emit(k_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                               kp.push_ptr(db.ffn_routed_norm, err) &&
+                               kp.push_ptr(sc_va(sc_.lat_out_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x2_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x2_qd_off), err) &&
+                               kp.push_ptr(x2_bf16_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                               kp.push<int32_t>(L_ov, err) && kp.push<float>(arch_.norm_eps, err);
+                      }) ||
+                !emit_linear(db.ffn_latent_up, sc_va(sc_.lat_out_off), sc_va(sc_.x2_qs_off),
+                             sc_va(sc_.x2_qd_off), sc_va(sc_.x2_bf16_off), sc_va(sc_.upd2_off), M, 0, true) ||
+                !emit_ffn_write_and_next(sc_va(sc_.upd2_off))) {
+              return false;
+            }
+          } else {
           // Stages 5-8 of Shortcut MoE Dual-Stream Co-Schedule:
           // Stage 5: shexp_up (bar) + moe_reduce_rmsnorm -> x2_* (nb)
           // Stage 6: clamped_relu2 -> x_* (bar) + ffn_latent_up(x2_*) -> upd2 (nb)
           // Stage 7: shexp_down(x_*) -> upd1 (bar)
           // Stage 8: wide_write_read_rms(upd1 + upd2) -> next block (bar)
-          const int32_t H_sh = db.ffn_up_shexp.rows;
           if (!emit_linear(db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off),
                            sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.ffn_h_off), M, 0, true) ||
               !emit_nb(k_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
@@ -3713,7 +4063,7 @@ class NemoChonkAqlEngine {
                              kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                             kp.push_ptr(0ull, err) &&
+                             kp.push_ptr(x1_bf16_va, err) &&
                              kp.push<int32_t>(M, err) && kp.push<int32_t>(H_sh, err) &&
                              kp.push<float>(arch_.clamp_scale, err);
                     }) ||
@@ -3723,6 +4073,7 @@ class NemoChonkAqlEngine {
                            sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), M, 0, true) ||
               !emit_ffn_write_and_next(sc_va(sc_.upd2_off))) {
             return false;
+          }
           }
         } else if (db.has_moe) {
           // Overlapped Group A: Shared up_proj (bar) + Router (nb) + Latent down_proj (nb)
@@ -3744,7 +4095,7 @@ class NemoChonkAqlEngine {
                              kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                             kp.push_ptr(0ull, err) &&
+                             kp.push_ptr(x1_bf16_va, err) &&
                              kp.push<int32_t>(M, err) && kp.push<int32_t>(H_sh, err) &&
                              kp.push<float>(arch_.clamp_scale, err);
                     }) ||
@@ -3764,7 +4115,32 @@ class NemoChonkAqlEngine {
                            sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), M, 0, true)) {
             return false;
           }
-          if (M >= 8) {
+          if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+            if (!emit_fitq2_prep(db.ffn_up_exps.fm2e_va, sc_va(sc_.lat_in_off), 0ull, L, 1, false)) {
+              return false;
+            }
+            if (M > 16) {
+              if (!emit_nb(k_.moe_group_sort, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                           kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                           kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_experts, err) &&
+                           kp.push<int32_t>(arch_.top_k, err);
+                  })) {
+                return false;
+              }
+            } else if (M >= 4) {
+              if (!emit_fitq2_sort(false)) return false;
+            }
+            if (!emit_fitq2_w1(db.ffn_up_exps.fm2e_va, H_exp, L, true) ||
+                !emit_fitq2_prep(db.ffn_down_exps.fm2e_va, 0ull, sc_va(sc_.moe_act_off), H_exp, 0, true) ||
+                !emit_fitq2_w2(db.ffn_down_exps.fm2e_va, L, H_exp, true)) {
+              return false;
+            }
+          } else if (M >= 8) {
             const bool use_iu8_moe = ((L & 31) == 0 && (H_exp & 31) == 0 && arch_.n_experts <= 512);
             if (!emit_nb(k_.moe_group_sort, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
                   return kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
@@ -3901,7 +4277,7 @@ class NemoChonkAqlEngine {
                              kp.push_ptr(sc_va(sc_.lat_out_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                              kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                             kp.push_ptr(0ull, err) &&
+                             kp.push_ptr(x1_bf16_va, err) &&
                              kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.top_k, err) &&
                              kp.push<int32_t>(L, err) && kp.push<float>(arch_.norm_eps, err);
                     }) ||
@@ -4161,6 +4537,18 @@ class NemoChonkAqlEngine {
                          });
       }
       if (mat.kind == MatKind::BF16) {
+        if ((mat.cols & 7) == 0 && add_r == 0 && (mat.rows & 1) == 0 && mat.cols >= 2048 && k_.bf16_multi_proj != nullptr) {
+          return emit_impl(k_.bf16_multi_proj, static_cast<uint32_t>((mat.rows + 7) / 8), 1, 1, 128, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(y, err) && kp.push<int32_t>(mat.rows, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(xf, err) && kp.push<int32_t>(1, err) && kp.push<int32_t>(mat.cols, err);
+                           });
+        }
         return emit_impl(k_.bf16_gemv_m1, static_cast<uint32_t>((mat.rows + 7) / 8), 1, 1, 128, 1, 1, barrier,
                          [&](catalyst::KernargPacker& kp) {
                            return kp.push_ptr(mat.va, err) && kp.push_ptr(0ull, err) &&
@@ -4385,8 +4773,57 @@ class NemoChonkAqlEngine {
                  kp.push<int32_t>(arch_.top_k, err) && kp.push<float>(arch_.routed_scale, err) &&
                  kp.push<int32_t>(arch_.router_bias_in_score_space ? 1 : 0, err);
         }) ||
-        !emit_lin1(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.upd1_off), 0, true) ||
-        !emit_nb(k_.moe_w1, static_cast<uint32_t>((H_exp + 31) / 32), static_cast<uint32_t>(arch_.top_k), 1, 128, 1, 1,
+        !emit_lin1(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.upd1_off), 0, true)) {
+      return false;
+    }
+    if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+      if (!emit_nb(k_.fitq2_prep_act, static_cast<uint32_t>(arch_.top_k), 1, 1, 256, 1, 1,
+                   [&](catalyst::KernargPacker& kp) {
+                     return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                            kp.push_ptr(sc_va(sc_.lat_in_off), err) &&
+                            kp.push_ptr(0ull, err) &&
+                            kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                            kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                            kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                            kp.push<int32_t>(1, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                            kp.push<int32_t>(L, err) && kp.push<int32_t>(1, err);
+                   }) ||
+          !emit(k_.fitq2_moe_w1, static_cast<uint32_t>((H_exp + 31) / 32), static_cast<uint32_t>(arch_.top_k), 1, 192, 1, 1,
+                [&](catalyst::KernargPacker& kp) {
+                  return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                         kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                         kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                         kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                         kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                         kp.push<int32_t>(1, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                         kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                         kp.push<float>(arch_.clamp_scale, err);
+                }) ||
+          !emit(k_.fitq2_prep_act, static_cast<uint32_t>(arch_.top_k), 1, 1, 256, 1, 1,
+                [&](catalyst::KernargPacker& kp) {
+                  return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                         kp.push_ptr(0ull, err) &&
+                         kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                         kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                         kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                         kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                         kp.push<int32_t>(1, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                         kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(0, err);
+                }) ||
+          !emit(k_.fitq2_moe_w2, static_cast<uint32_t>((L + 31) / 32), static_cast<uint32_t>(arch_.top_k), 1, 256, 1, 1,
+                [&](catalyst::KernargPacker& kp) {
+                  return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                         kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                         kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                         kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                         kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                         kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                         kp.push<int32_t>(1, err) && kp.push<int32_t>(arch_.top_k, err) &&
+                         kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err);
+                })) {
+        return false;
+      }
+    } else if (!emit_nb(k_.moe_w1, static_cast<uint32_t>((H_exp + 31) / 32), static_cast<uint32_t>(arch_.top_k), 1, 128, 1, 1,
                  [&](catalyst::KernargPacker& kp) {
                    return kp.push_ptr(db.ffn_up_exps.qs_va, err) && kp.push_ptr(db.ffn_up_exps.sc_va, err) &&
                           kp.push<uint64_t>(db.ffn_up_exps.qs_exp_stride, err) &&
@@ -4407,8 +4844,10 @@ class NemoChonkAqlEngine {
                        kp.push_ptr(sc_va(sc_.topk_w_off), err) && kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
                        kp.push<int32_t>(1, err) && kp.push<int32_t>(arch_.top_k, err) &&
                        kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err);
-              }) ||
-        !emit(k_.moe_reduce_rmsnorm, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+              })) {
+      return false;
+    }
+    if (!emit(k_.moe_reduce_rmsnorm, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
           return kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) && kp.push_ptr(db.ffn_routed_norm, err) &&
                  kp.push_ptr(sc_va(sc_.lat_out_off), err) && kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                  kp.push_ptr(sc_va(sc_.x_qd_off), err) && kp.push_ptr(sc_va(sc_.x_bf16_off), err) &&
@@ -4758,11 +5197,41 @@ class NemoChonkAqlEngine {
                          });
       }
       if (mat.kind == MatKind::BF16) {
+        if (m_rows >= 4 && m_rows <= 16 && (K & 63) == 0 && x_bf16_va != 0) {
+          return emit_impl(k_.bf16_wmma16, static_cast<uint32_t>((N + 15) / 16), 1, 1, 32, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(x_bf16_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
+                           });
+        }
+        if (m_rows <= 4 && (K & 7) == 0 && add_res == 0 && (N & 1) == 0 && (m_rows > 1 || K >= 2048)) {
+          return emit_impl(k_.bf16_multi_proj, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(y_va, err) && kp.push<int32_t>(N, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
+                                    kp.push_ptr(x_f32_va, err) && kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(K, err);
+                           });
+        }
         if (m_rows == 1) {
           return emit_impl(k_.bf16_gemv_m1, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1, barrier,
                            [&](catalyst::KernargPacker& kp) {
                              return kp.push_ptr(mat.va, err) && kp.push_ptr(0ull, err) &&
                                     kp.push_ptr(x_f32_va, err) && kp.push_ptr(y_va, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
+                           });
+        }
+        if (m_rows <= 4 && (K & 7) == 0) {
+          return emit_impl(k_.bf16_gemv_m4, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(x_f32_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
                                     kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
                                     kp.push<int32_t>(add_res, err);
                            });
@@ -4777,6 +5246,16 @@ class NemoChonkAqlEngine {
                                     kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
                            });
         }
+        if ((K & 63) == 0 && m_rows >= 32 && N >= 128) {
+          return emit_impl(k_.bf16_wmma64_supertile, static_cast<uint32_t>((N + 127) / 128),
+                           static_cast<uint32_t>((m_rows + 63) / 64), 1, 256, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.va, err) && kp.push_ptr(x_bf16_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
+                           });
+        }
         return emit_impl(k_.bf16_wmma64, static_cast<uint32_t>((N + 63) / 64),
                          static_cast<uint32_t>((m_rows + 63) / 64), 1, 128, 1, 1, barrier,
                          [&](catalyst::KernargPacker& kp) {
@@ -4785,6 +5264,26 @@ class NemoChonkAqlEngine {
                                   kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(N, err) &&
                                   kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
                          });
+      }
+      if (mat.kind == MatKind::F32 && mat.bf16_va != 0) {
+        if (m_rows <= 4 && (K & 7) == 0) {
+          return emit_impl(k_.bf16_gemv_m4, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.bf16_va, err) && kp.push_ptr(x_f32_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
+                           });
+        }
+        if (m_rows <= 16 && (K & 63) == 0 && x_bf16_va != 0) {
+          return emit_impl(k_.bf16_wmma16, static_cast<uint32_t>((N + 15) / 16), 1, 1, 32, 1, 1, barrier,
+                           [&](catalyst::KernargPacker& kp) {
+                             return kp.push_ptr(mat.bf16_va, err) && kp.push_ptr(x_bf16_va, err) &&
+                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                    kp.push<int32_t>(add_res, err);
+                           });
+        }
       }
       const int32_t wf = (mat.kind == MatKind::F32) ? 0 : 1;
       return emit_impl(k_.dense_gemv_any, static_cast<uint32_t>((N + 7) / 8),
@@ -4914,7 +5413,8 @@ class NemoChonkAqlEngine {
 
     const auto& layer_ids = solospec_config_.draft_layer_ids;
     const bool tq4 = use_tq4_kv();
-    const uint64_t x2_bf16_va = (B > 16) ? sc_va(sc_.x2_bf16_off) : 0ull;
+    const uint64_t x1_bf16_va = (B >= 4) ? sc_va(sc_.x_bf16_off) : 0ull;
+    const uint64_t x2_bf16_va = (B >= 4) ? sc_va(sc_.x2_bf16_off) : 0ull;
     bool next_draft_preloaded = false;
     bool final_draft_head_preloaded = false;
 
@@ -4929,7 +5429,8 @@ class NemoChonkAqlEngine {
       const bool draft_overlap =
           dual_shortcut && solospec_config_.draft_shared_experts > 0 && B >= 4 &&
           (arch_.moe_latent_dim & 31) == 0 && (arch_.expert_hidden_dim & 31) == 0 &&
-          k_.moe_w1_block_shared != nullptr && k_.moe_w2_block_shared != nullptr;
+          ((db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2 && k_.fitq2_moe_block_shared != nullptr) ||
+           (!db.ffn_up_exps.is_fitq2 && k_.moe_w1_block_shared != nullptr && k_.moe_w2_block_shared != nullptr));
 
       if (li == 0 || !next_draft_preloaded) {
         if (!emit(k_.wide_read_rms, static_cast<uint32_t>(B), 1, 1, 256, 1, 1,
@@ -4940,7 +5441,7 @@ class NemoChonkAqlEngine {
                            kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
                            kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                            kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                           kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(x1_bf16_va, err) &&
                            kp.push_ptr(dual_shortcut ? db.hc_moe_read : 0ull, err) &&
                            kp.push_ptr(dual_shortcut ? db.ffn_pre_exp_norm : 0ull, err) &&
                            kp.push_ptr(dual_shortcut ? sc_va(sc_.norm2_f32_off) : 0ull, err) &&
@@ -4963,6 +5464,61 @@ class NemoChonkAqlEngine {
                                     sc_va(sc_.decay_off), sc_va(sc_.beta_off), sc_va(sc_.gate_off)};
         if (!try_emit_q8_multi_draft(gdp_mats, gdp_ys, 6, sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), B, gdp_fused)) {
           return false;
+        }
+        if (!gdp_fused && B >= 4 && B <= 16 && x1_bf16_va != 0 && k_.bf16_multi_wmma16 != nullptr) {
+          const int32_t K = gdp_mats[0]->cols;
+          bool all_bf16 = ((K & 63) == 0);
+          int32_t total_g = 0;
+          for (int32_t i = 0; i < 6 && all_bf16; ++i) {
+            if (!gdp_mats[i] || gdp_mats[i]->kind != MatKind::BF16 || gdp_mats[i]->cols != K) {
+              all_bf16 = false;
+            } else {
+              total_g += (gdp_mats[i]->rows + 15) / 16;
+            }
+          }
+          if (all_bf16) {
+            gdp_fused = true;
+            if (!emit(k_.bf16_multi_wmma16, static_cast<uint32_t>(total_g), 1, 1, 32, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(gdp_mats[0]->va, err) && kp.push_ptr(gdp_ys[0], err) && kp.push<int32_t>(gdp_mats[0]->rows, err) &&
+                               kp.push_ptr(gdp_mats[1]->va, err) && kp.push_ptr(gdp_ys[1], err) && kp.push<int32_t>(gdp_mats[1]->rows, err) &&
+                               kp.push_ptr(gdp_mats[2]->va, err) && kp.push_ptr(gdp_ys[2], err) && kp.push<int32_t>(gdp_mats[2]->rows, err) &&
+                               kp.push_ptr(gdp_mats[3]->va, err) && kp.push_ptr(gdp_ys[3], err) && kp.push<int32_t>(gdp_mats[3]->rows, err) &&
+                               kp.push_ptr(gdp_mats[4]->va, err) && kp.push_ptr(gdp_ys[4], err) && kp.push<int32_t>(gdp_mats[4]->rows, err) &&
+                               kp.push_ptr(gdp_mats[5]->va, err) && kp.push_ptr(gdp_ys[5], err) && kp.push<int32_t>(gdp_mats[5]->rows, err) &&
+                               kp.push_ptr(x1_bf16_va, err) && kp.push<int32_t>(B, err) && kp.push<int32_t>(K, err);
+                      })) {
+              return false;
+            }
+          }
+        }
+        if (!gdp_fused && B <= 4 && k_.bf16_multi_proj != nullptr) {
+          const int32_t K = gdp_mats[0]->cols;
+          bool all_bf16 = ((K & 7) == 0);
+          int32_t total_n = 0;
+          for (int32_t i = 0; i < 6 && all_bf16; ++i) {
+            if (!gdp_mats[i] || gdp_mats[i]->kind != MatKind::BF16 ||
+                gdp_mats[i]->cols != K || (gdp_mats[i]->rows & 1) != 0) {
+              all_bf16 = false;
+            } else {
+              total_n += gdp_mats[i]->rows;
+            }
+          }
+          if (all_bf16) {
+            gdp_fused = true;
+            if (!emit(k_.bf16_multi_proj, static_cast<uint32_t>((total_n + 7) / 8), 1, 1, 128, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(gdp_mats[0]->va, err) && kp.push_ptr(gdp_ys[0], err) && kp.push<int32_t>(gdp_mats[0]->rows, err) &&
+                               kp.push_ptr(gdp_mats[1]->va, err) && kp.push_ptr(gdp_ys[1], err) && kp.push<int32_t>(gdp_mats[1]->rows, err) &&
+                               kp.push_ptr(gdp_mats[2]->va, err) && kp.push_ptr(gdp_ys[2], err) && kp.push<int32_t>(gdp_mats[2]->rows, err) &&
+                               kp.push_ptr(gdp_mats[3]->va, err) && kp.push_ptr(gdp_ys[3], err) && kp.push<int32_t>(gdp_mats[3]->rows, err) &&
+                               kp.push_ptr(gdp_mats[4]->va, err) && kp.push_ptr(gdp_ys[4], err) && kp.push<int32_t>(gdp_mats[4]->rows, err) &&
+                               kp.push_ptr(gdp_mats[5]->va, err) && kp.push_ptr(gdp_ys[5], err) && kp.push<int32_t>(gdp_mats[5]->rows, err) &&
+                               kp.push_ptr(sc_va(sc_.norm1_f32_off), err) && kp.push<int32_t>(B, err) && kp.push<int32_t>(K, err);
+                      })) {
+              return false;
+            }
+          }
         }
         if (!gdp_fused) {
           if (!emit_linear(db.attn_q, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off),
@@ -5011,7 +5567,7 @@ class NemoChonkAqlEngine {
                            kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
                            kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                            kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                           kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(x1_bf16_va, err) &&
                            kp.push<int32_t>(B, err) &&
                            kp.push<int32_t>(arch_.gdp_n_v_heads, err) &&
                            kp.push<int32_t>(arch_.gdp_num_householder, err) &&
@@ -5032,6 +5588,24 @@ class NemoChonkAqlEngine {
         if (!emit_linear(db.attn_out, sc_va(sc_.attn_out_off), sc_va(sc_.x_qs_off),
                          sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), B, 0)) {
           return false;
+        }
+        if (draft_overlap && db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+          const int32_t eff_topk_ov = std::min<int32_t>(
+              solospec_config_.draft_shared_experts, std::min<int32_t>(arch_.n_experts, 64));
+          if (!emit_nb(k_.router_block_shared, 1, 1, 1, 256, 1, 1,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(sc_va(sc_.router_logits_off), err) &&
+                                kp.push_ptr(db.ffn_exp_probs_b, err) &&
+                                kp.push_ptr(sc_va(sc_.draft_depth_w_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.n_experts, err) &&
+                                kp.push<int32_t>(eff_topk_ov, err) &&
+                                kp.push<float>(solospec_config_.draft_shared_eta, err) &&
+                                kp.push<float>(arch_.routed_scale, err);
+                       })) {
+            return false;
+          }
         }
         if (ll && !emit_lora(ll->projs[static_cast<size_t>(solospec::LoraTargetProj::O)],
                              sc_va(sc_.attn_out_off), sc_va(sc_.upd1_off))) {
@@ -5193,6 +5767,24 @@ class NemoChonkAqlEngine {
                          sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), B, 0)) {
           return false;
         }
+        if (draft_overlap && db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+          const int32_t eff_topk_ov = std::min<int32_t>(
+              solospec_config_.draft_shared_experts, std::min<int32_t>(arch_.n_experts, 64));
+          if (!emit_nb(k_.router_block_shared, 1, 1, 1, 256, 1, 1,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(sc_va(sc_.router_logits_off), err) &&
+                                kp.push_ptr(db.ffn_exp_probs_b, err) &&
+                                kp.push_ptr(sc_va(sc_.draft_depth_w_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.n_experts, err) &&
+                                kp.push<int32_t>(eff_topk_ov, err) &&
+                                kp.push<float>(solospec_config_.draft_shared_eta, err) &&
+                                kp.push<float>(arch_.routed_scale, err);
+                       })) {
+            return false;
+          }
+        }
         if (ll && !emit_lora(ll->projs[static_cast<size_t>(solospec::LoraTargetProj::O)],
                              sc_va(sc_.attn_out_off), sc_va(sc_.upd1_off))) {
           return false;
@@ -5218,7 +5810,7 @@ class NemoChonkAqlEngine {
                                kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
                                kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                               kp.push_ptr(0ull, err) &&
+                               kp.push_ptr(x1_bf16_va, err) &&
                                kp.push_ptr(nxt_dual ? nb.hc_moe_read : 0ull, err) &&
                                kp.push_ptr(nxt_dual ? nb.ffn_pre_exp_norm : 0ull, err) &&
                                kp.push_ptr(nxt_dual ? sc_va(sc_.norm2_f32_off) : 0ull, err) &&
@@ -5298,7 +5890,93 @@ class NemoChonkAqlEngine {
           const int32_t H_exp = arch_.expert_hidden_dim;
           const int32_t eff_topk = std::min<int32_t>(
               solospec_config_.draft_shared_experts, std::min<int32_t>(arch_.n_experts, 64));
-          if (!emit_nb(k_.router_block_shared, 1, 1, 1, 256, 1, 1,
+          if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+            // True Zero-Extra-Barrier Draft Overlap:
+            // router_block_shared already ran concurrently with attn_out!
+            // prep_act W1 (nb) hides in wide_write_read_rms;
+            // block_shared W1 (nb) runs 100% concurrently with ffn_up_shexp (bar);
+            // prep_act W2 (nb) hides in clamped_relu2 (bar);
+            // block_shared W2 (nb) runs 100% concurrently with ffn_down_shexp (bar)!
+            if (!emit_nb(k_.fitq2_prep_act, static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 1, 256, 1, 1,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.lat_in_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                  kp.push<int32_t>(L, err) && kp.push<int32_t>(1, err);
+                         }) ||
+                !emit_linear(db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off),
+                             sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.ffn_h_off), B, 0, true) ||
+                !emit_nb(k_.fitq2_moe_block_shared, static_cast<uint32_t>((H_exp + 63) / 64),
+                         static_cast<uint32_t>(eff_topk), 1, 128, 1, 1,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                  kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                                  kp.push<float>(arch_.clamp_scale, err);
+                         }) ||
+                !emit(k_.clamped_relu2, static_cast<uint32_t>(B), 1, 1, 256, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
+                               kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
+                               kp.push_ptr(x1_bf16_va, err) &&
+                               kp.push<int32_t>(B, err) && kp.push<int32_t>(H_sh, err) &&
+                               kp.push<float>(arch_.clamp_scale, err);
+                      }) ||
+                !emit_nb(k_.fitq2_prep_act, static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 1, 256, 1, 1,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                  kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(0, err);
+                         }) ||
+                !emit_linear(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off),
+                             sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), B, 0, true) ||
+                !emit_nb(k_.fitq2_moe_block_shared, static_cast<uint32_t>((L + 63) / 64),
+                         static_cast<uint32_t>(eff_topk), 1, 128, 1, 1,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                  kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                  kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err) &&
+                                  kp.push<float>(0.0f, err);
+                         }) ||
+                !emit(k_.moe_reduce_rmsnorm, static_cast<uint32_t>(B), 1, 1, 256, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                               kp.push_ptr(db.ffn_routed_norm, err) &&
+                               kp.push_ptr(sc_va(sc_.lat_out_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
+                               kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
+                               kp.push_ptr(x1_bf16_va, err) &&
+                               kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                               kp.push<int32_t>(L, err) && kp.push<float>(arch_.norm_eps, err);
+                      }) ||
+                !emit_linear(db.ffn_latent_up, sc_va(sc_.lat_out_off), sc_va(sc_.x_qs_off),
+                             sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd2_off), B, 0)) {
+              return false;
+            }
+          } else if (!emit_nb(k_.router_block_shared, 1, 1, 1, 256, 1, 1,
                        [&](catalyst::KernargPacker& kp) {
                          return kp.push_ptr(sc_va(sc_.router_logits_off), err) &&
                                 kp.push_ptr(db.ffn_exp_probs_b, err) &&
@@ -5443,7 +6121,158 @@ class NemoChonkAqlEngine {
                            sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), B, 0, true)) {
             return false;
           }
-          if (solospec_config_.draft_shared_experts > 0 && B >= 4 && (L & 31) == 0 && (H_exp & 31) == 0 &&
+          if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+            if (!emit_nb(k_.fitq2_prep_act, static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 1, 256, 1, 1,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                                  kp.push_ptr(sc_va(sc_.lat_in_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                  kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                  kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                  kp.push<int32_t>(L, err) && kp.push<int32_t>(1, err);
+                         })) {
+              return false;
+            }
+            if (solospec_config_.draft_shared_experts > 0 && B >= 4 && k_.fitq2_moe_block_shared != nullptr) {
+              if (!emit(k_.fitq2_moe_block_shared, static_cast<uint32_t>((H_exp + 63) / 64),
+                        static_cast<uint32_t>(eff_topk), 1, 128, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                 kp.push_ptr(0ull, err) &&
+                                 kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                                 kp.push<float>(arch_.clamp_scale, err);
+                        }) ||
+                  !emit(k_.fitq2_prep_act, static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 1, 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                 kp.push_ptr(0ull, err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(0, err);
+                        }) ||
+                  !emit(k_.fitq2_moe_block_shared, static_cast<uint32_t>((L + 63) / 64),
+                        static_cast<uint32_t>(eff_topk), 1, 128, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                 kp.push_ptr(0ull, err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                 kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err) &&
+                                 kp.push<float>(0.0f, err);
+                        })) {
+                return false;
+              }
+            } else if (B >= 8) {
+              if (!emit_nb(k_.moe_group_sort, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                           kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                           kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                           kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.n_experts, err) &&
+                           kp.push<int32_t>(eff_topk, err);
+                  }) ||
+                  !emit(k_.fitq2_moe_grouped, static_cast<uint32_t>((H_exp + 63) / 64),
+                        static_cast<uint32_t>(arch_.n_experts), 1, 128, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                 kp.push_ptr(0ull, err) &&
+                                 kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                                 kp.push<float>(arch_.clamp_scale, err);
+                        }) ||
+                  !emit(k_.fitq2_prep_act, static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 1, 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                 kp.push_ptr(0ull, err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(0, err);
+                        }) ||
+                  !emit(k_.fitq2_moe_grouped, static_cast<uint32_t>((L + 63) / 64),
+                        static_cast<uint32_t>(arch_.n_experts), 1, 128, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_gm_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_gslot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_gw_off), err) &&
+                                 kp.push_ptr(0ull, err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                 kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err) &&
+                                 kp.push<float>(0.0f, err);
+                        })) {
+                return false;
+              }
+            } else {
+              if (!emit(k_.fitq2_moe_w1, static_cast<uint32_t>((H_exp + 31) / 32),
+                        static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 192, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                 kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(L, err) &&
+                                 kp.push<float>(arch_.clamp_scale, err);
+                        }) ||
+                  !emit(k_.fitq2_prep_act, static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 1, 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                 kp.push_ptr(0ull, err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_act_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(0, err);
+                        }) ||
+                  !emit(k_.fitq2_moe_w2, static_cast<uint32_t>((L + 31) / 32),
+                        static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B), 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.topk_w_off), err) &&
+                                 kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
+                                 kp.push<int32_t>(B, err) && kp.push<int32_t>(eff_topk, err) &&
+                                 kp.push<int32_t>(L, err) && kp.push<int32_t>(H_exp, err);
+                        })) {
+                return false;
+              }
+            }
+          } else if (solospec_config_.draft_shared_experts > 0 && B >= 4 && (L & 31) == 0 && (H_exp & 31) == 0 &&
               k_.moe_w1_block_shared != nullptr && k_.moe_w2_block_shared != nullptr) {
             if (!emit_quant(sc_va(sc_.lat_in_off), sc_va(sc_.lat_in_qs_off),
                             sc_va(sc_.lat_in_qd_off), 0ull, B, L) ||
@@ -5636,7 +6465,8 @@ class NemoChonkAqlEngine {
     size_t ffn_h_off = 0, router_logits_off = 0, topk_ids_off = 0, topk_w_off = 0;
     size_t lat_in_off = 0, lat_in_qs_off = 0, lat_in_qd_off = 0;
     size_t moe_act_off = 0, moe_act_d_off = 0, moe_lat_part_off = 0, lat_out_off = 0;
-    size_t moe_goff_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
+    size_t fitq2_rot_off = 0, fitq2_sum_off = 0;
+    size_t moe_goff_off = 0, moe_gactive_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
     size_t idx_qnorm_off = 0, idx_q_off = 0, idx_q_rot_off = 0, idx_k_off = 0, idx_w_off = 0;
     size_t idx_topk_off = 0;
     size_t dsa_topk_seq_lens_off = 0, dsa_topk_state_off = 0, dsa_topk_hist_off = 0;
@@ -5690,6 +6520,7 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* q8_wmma16_amx = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_wmma64_amx = nullptr;
     const catalyst_metal::MetalKernelInfo* dense_gemv_any = nullptr;
+    const catalyst_metal::MetalKernelInfo* bf16_wmma16_amx = nullptr;
     const catalyst_metal::MetalKernelInfo* dense_gemm_sg = nullptr;
     const catalyst_metal::MetalKernelInfo* gdp_step = nullptr;
     const catalyst_metal::MetalKernelInfo* gdp_step_slots = nullptr;
@@ -5735,6 +6566,10 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* router_block_shared = nullptr;
     const catalyst_metal::MetalKernelInfo* moe_w1 = nullptr;
     const catalyst_metal::MetalKernelInfo* moe_w2 = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_prep_act = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_w1 = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_w2 = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_grouped = nullptr;
     const catalyst_metal::MetalKernelInfo* mxfp4_wmma64_amx = nullptr;
     const catalyst_metal::MetalKernelInfo* moe_group_sort = nullptr;
     const catalyst_metal::MetalKernelInfo* moe_w1_grouped = nullptr;
@@ -5761,6 +6596,7 @@ class NemoChonkAqlEngine {
            metal_mod_.resolve("k_ncm_q8_wmma16_amx", mk_.q8_wmma16_amx, err) &&
            metal_mod_.resolve("k_ncm_q8_wmma64_amx", mk_.q8_wmma64_amx, err) &&
            metal_mod_.resolve("k_ncm_dense_gemv_any", mk_.dense_gemv_any, err) &&
+           metal_mod_.resolve("k_ncm_bf16_wmma16_amx", mk_.bf16_wmma16_amx, err) &&
            metal_mod_.resolve("k_ncm_dense_gemm_sg", mk_.dense_gemm_sg, err) &&
            metal_mod_.resolve("k_ncm_gdp_conv_delta3_norm_gate", mk_.gdp_step, err) &&
            metal_mod_.resolve("k_ncm_gdp_step_slots", mk_.gdp_step_slots, err) &&
@@ -5806,6 +6642,10 @@ class NemoChonkAqlEngine {
            metal_mod_.resolve("k_ncm_router_block_shared", mk_.router_block_shared, err) &&
            metal_mod_.resolve("k_ncm_mxfp4_moe_w1_crelu2", mk_.moe_w1, err) &&
            metal_mod_.resolve("k_ncm_mxfp4_moe_w2_accum", mk_.moe_w2, err) &&
+           metal_mod_.resolve("k_ncm_fitq2_prep_act", mk_.fitq2_prep_act, err) &&
+           metal_mod_.resolve("k_ncm_fitq2_moe_w1_crelu2", mk_.fitq2_moe_w1, err) &&
+           metal_mod_.resolve("k_ncm_fitq2_moe_w2_accum", mk_.fitq2_moe_w2, err) &&
+           metal_mod_.resolve("k_ncm_fitq2_moe_grouped", mk_.fitq2_moe_grouped, err) &&
            metal_mod_.resolve("k_ncm_mxfp4_wmma64_amx", mk_.mxfp4_wmma64_amx, err) &&
            metal_mod_.resolve("k_ncm_moe_group_sort", mk_.moe_group_sort, err) &&
            metal_mod_.resolve("k_ncm_mxfp4_moe_w1_grouped", mk_.moe_w1_grouped, err) &&
@@ -5891,6 +6731,18 @@ class NemoChonkAqlEngine {
     };
     auto add_mxfp4_exps = [&](const GgufTensorView& tv, DevMxfp4Exps& de) {
       if (!tv.data) return;
+      if (is_fm2e_tensor(tv)) {
+        uint32_t ne = 0, mr = 0, mc = 0;
+        if (!parse_fm2e_dims(tv, ne, mr, mc)) {
+          throw std::runtime_error("Invalid FM2E FITQ2 MoE blob during Metal upload");
+        }
+        de.is_fitq2 = true;
+        de.rows = static_cast<int32_t>(mr);
+        de.cols = static_cast<int32_t>(mc);
+        add_raw(tv, &de.fm2e_va);
+        return;
+      }
+      de.is_fitq2 = false;
       de.cols = static_cast<int32_t>(tv.ne[0]);
       de.rows = static_cast<int32_t>(tv.ne[1]);
       const size_t n_exp = static_cast<size_t>(tv.ne[2]);
@@ -6334,6 +7186,9 @@ class NemoChonkAqlEngine {
     carve(moe_pairs_cap * sizeof(int32_t), sc_.moe_gm_off);
     carve(moe_pairs_cap * sizeof(int32_t), sc_.moe_gslot_off);
     carve(moe_pairs_cap * sizeof(float), sc_.moe_gw_off);
+    const size_t fitq2_max_k = static_cast<size_t>(std::max<int32_t>(arch_.moe_latent_dim, arch_.expert_hidden_dim));
+    carve(moe_pairs_cap * fitq2_max_k * sizeof(uint16_t), sc_.fitq2_rot_off);
+    carve(moe_pairs_cap * sizeof(float), sc_.fitq2_sum_off);
 
     carve(M * D * sizeof(float), sc_.idx_qnorm_off);
     carve(M * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float), sc_.idx_q_off);
@@ -6428,6 +7283,119 @@ class NemoChonkAqlEngine {
                                           nullptr, nullptr, slot_ids, out_logits, false, err);
   }
 
+  bool emit_metal_moe_exps(
+      catalyst_metal::MetalBurstBuilder& burst,
+      const DevBlock& db,
+      int32_t M,
+      int32_t eff_topk,
+      int32_t H_exp,
+      int32_t L,
+      std::string& err) {
+    auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
+    if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
+      if (!burst.push_args(*mk_.fitq2_prep_act, static_cast<uint32_t>(eff_topk),
+                           static_cast<uint32_t>(M), 1u, 256u, 1u, 1u, true, err,
+                           db.ffn_up_exps.fm2e_va,
+                           sc_va(sc_.lat_in_off), uint64_t{0}, sc_va(sc_.topk_ids_off),
+                           sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                           M, eff_topk, L, 1)) {
+        return false;
+      }
+      if (M >= 8) {
+        return burst.push_args(*mk_.moe_group_sort, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
+                               sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gm_off),
+                               sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
+                               M, arch_.n_experts, eff_topk) &&
+               burst.push_args(*mk_.fitq2_moe_grouped, static_cast<uint32_t>((H_exp + 63) / 64),
+                               static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
+                               db.ffn_up_exps.fm2e_va,
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gm_off),
+                               sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
+                               sc_va(sc_.moe_act_off), uint64_t{0},
+                               eff_topk, H_exp, L, arch_.clamp_scale) &&
+               burst.push_args(*mk_.fitq2_prep_act, static_cast<uint32_t>(eff_topk),
+                               static_cast<uint32_t>(M), 1u, 256u, 1u, 1u, true, err,
+                               db.ffn_down_exps.fm2e_va,
+                               uint64_t{0}, sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off),
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               M, eff_topk, H_exp, 0) &&
+               burst.push_args(*mk_.fitq2_moe_grouped, static_cast<uint32_t>((L + 63) / 64),
+                               static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
+                               db.ffn_down_exps.fm2e_va,
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gm_off),
+                               sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
+                               uint64_t{0}, sc_va(sc_.moe_lat_part_off),
+                               eff_topk, L, H_exp, 0.0f);
+      }
+      if (L > 1024) {
+        err = "k_ncm_fitq2_moe_w1_crelu2 supports moe_latent_dim <= 1024";
+        return false;
+      }
+      return burst.push_args(*mk_.fitq2_moe_w1, static_cast<uint32_t>((H_exp + 31) / 32),
+                             static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(M),
+                             128u, 1u, 1u, true, err,
+                             db.ffn_up_exps.fm2e_va,
+                             sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                             sc_va(sc_.topk_ids_off), sc_va(sc_.moe_act_off),
+                             M, eff_topk, H_exp, L, arch_.clamp_scale) &&
+             burst.push_args(*mk_.fitq2_prep_act, static_cast<uint32_t>(eff_topk),
+                             static_cast<uint32_t>(M), 1u, 256u, 1u, 1u, true, err,
+                             db.ffn_down_exps.fm2e_va,
+                             uint64_t{0}, sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off),
+                             sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                             M, eff_topk, H_exp, 0) &&
+             burst.push_args(*mk_.fitq2_moe_w2, static_cast<uint32_t>((L + 15) / 16),
+                             static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(M),
+                             128u, 1u, 1u, true, err,
+                             db.ffn_down_exps.fm2e_va,
+                             sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                             sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                             sc_va(sc_.moe_lat_part_off), M, eff_topk, L, H_exp);
+    }
+    if (M >= 8) {
+      return burst.push_args(*mk_.moe_group_sort, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
+                             sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                             sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gm_off),
+                             sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
+                             M, arch_.n_experts, eff_topk) &&
+             burst.push_args(*mk_.moe_w1_grouped, static_cast<uint32_t>((H_exp + 63) / 64),
+                             static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
+                             db.ffn_up_exps.qs_va, db.ffn_up_exps.sc_va,
+                             db.ffn_up_exps.qs_exp_stride, db.ffn_up_exps.sc_exp_stride,
+                             db.ffn_up_exps.sc_row_stride,
+                             sc_va(sc_.lat_in_off), sc_va(sc_.moe_goff_off),
+                             sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_act_off),
+                             eff_topk, H_exp, L, arch_.clamp_scale) &&
+             burst.push_args(*mk_.moe_w2_grouped, static_cast<uint32_t>((L + 63) / 64),
+                             static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
+                             db.ffn_down_exps.qs_va, db.ffn_down_exps.sc_va,
+                             db.ffn_down_exps.qs_exp_stride, db.ffn_down_exps.sc_exp_stride,
+                             db.ffn_down_exps.sc_row_stride,
+                             sc_va(sc_.moe_act_off), sc_va(sc_.moe_goff_off),
+                             sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
+                             sc_va(sc_.moe_lat_part_off), eff_topk, L, H_exp);
+    }
+    return burst.push_args(*mk_.moe_w1, static_cast<uint32_t>((H_exp + 15) / 16),
+                           static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(M),
+                           128u, 1u, 1u, true, err,
+                           db.ffn_up_exps.qs_va, db.ffn_up_exps.sc_va,
+                           db.ffn_up_exps.qs_exp_stride, db.ffn_up_exps.sc_exp_stride,
+                           db.ffn_up_exps.sc_row_stride,
+                           sc_va(sc_.lat_in_off), sc_va(sc_.topk_ids_off), sc_va(sc_.moe_act_off),
+                           M, eff_topk, H_exp, L, arch_.clamp_scale) &&
+           burst.push_args(*mk_.moe_w2, static_cast<uint32_t>((L + 15) / 16),
+                           static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(M),
+                           128u, 1u, 1u, true, err,
+                           db.ffn_down_exps.qs_va, db.ffn_down_exps.sc_va,
+                           db.ffn_down_exps.qs_exp_stride, db.ffn_down_exps.sc_exp_stride,
+                           db.ffn_down_exps.sc_row_stride,
+                           sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                           sc_va(sc_.moe_lat_part_off), M, eff_topk, L, H_exp);
+  }
+
   bool emit_metal_linear(
       catalyst_metal::MetalBurstBuilder& burst,
       const DevMatrix& mat, uint64_t x_f32_va, uint64_t x_qs_va, uint64_t x_qd_va,
@@ -6455,9 +7423,14 @@ class NemoChonkAqlEngine {
                              mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
     }
     const int32_t wf = (mat.kind == MatKind::F32) ? 0 : ((mat.kind == MatKind::F16) ? 1 : 2);
-    if (m_rows <= 16) {
+    if (m_rows <= 4) {
       return burst.push_args(*mk_.dense_gemv_any, static_cast<uint32_t>((N + 7) / 8),
-                             static_cast<uint32_t>((m_rows + 3) / 4), 1u, 128u, 1u, 1u, true, err,
+                             1u, 1u, 128u, 1u, 1u, true, err,
+                             mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
+    }
+    if (m_rows <= 16 && wf != 0 && (K & 7) == 0) {
+      return burst.push_args(*mk_.bf16_wmma16_amx, static_cast<uint32_t>((N + 63) / 64),
+                             1u, 1u, 128u, 1u, 1u, true, err,
                              mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
     }
     return burst.push_args(*mk_.dense_gemm_sg, static_cast<uint32_t>((N + 63) / 64),
@@ -7065,49 +8038,8 @@ class NemoChonkAqlEngine {
                                sc_va(sc_.upd1_off), M, 0, err)) {
           return false;
         }
-        if (M >= 8) {
-          if (!burst.push_args(*mk_.moe_group_sort, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
-                               sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
-                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gm_off),
-                               sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
-                               M, arch_.n_experts, arch_.top_k) ||
-              !burst.push_args(*mk_.moe_w1_grouped, static_cast<uint32_t>((H_exp + 63) / 64),
-                               static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
-                               db.ffn_up_exps.qs_va, db.ffn_up_exps.sc_va,
-                               db.ffn_up_exps.qs_exp_stride, db.ffn_up_exps.sc_exp_stride,
-                               db.ffn_up_exps.sc_row_stride,
-                               sc_va(sc_.lat_in_off), sc_va(sc_.moe_goff_off),
-                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_act_off),
-                               arch_.top_k, H_exp, L, arch_.clamp_scale) ||
-              !burst.push_args(*mk_.moe_w2_grouped, static_cast<uint32_t>((L + 63) / 64),
-                               static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
-                               db.ffn_down_exps.qs_va, db.ffn_down_exps.sc_va,
-                               db.ffn_down_exps.qs_exp_stride, db.ffn_down_exps.sc_exp_stride,
-                               db.ffn_down_exps.sc_row_stride,
-                               sc_va(sc_.moe_act_off), sc_va(sc_.moe_goff_off),
-                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
-                               sc_va(sc_.moe_lat_part_off), arch_.top_k, L, H_exp)) {
-            return false;
-          }
-        } else {
-          if (!burst.push_args(*mk_.moe_w1, static_cast<uint32_t>((H_exp + 15) / 16),
-                               static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M),
-                               128u, 1u, 1u, true, err,
-                               db.ffn_up_exps.qs_va, db.ffn_up_exps.sc_va,
-                               db.ffn_up_exps.qs_exp_stride, db.ffn_up_exps.sc_exp_stride,
-                               db.ffn_up_exps.sc_row_stride,
-                               sc_va(sc_.lat_in_off), sc_va(sc_.topk_ids_off), sc_va(sc_.moe_act_off),
-                               M, arch_.top_k, H_exp, L, arch_.clamp_scale) ||
-              !burst.push_args(*mk_.moe_w2, static_cast<uint32_t>((L + 15) / 16),
-                               static_cast<uint32_t>(arch_.top_k), static_cast<uint32_t>(M),
-                               128u, 1u, 1u, true, err,
-                               db.ffn_down_exps.qs_va, db.ffn_down_exps.sc_va,
-                               db.ffn_down_exps.qs_exp_stride, db.ffn_down_exps.sc_exp_stride,
-                               db.ffn_down_exps.sc_row_stride,
-                               sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
-                               sc_va(sc_.moe_lat_part_off), M, arch_.top_k, L, H_exp)) {
-            return false;
-          }
+        if (!emit_metal_moe_exps(burst, db, M, arch_.top_k, H_exp, L, err)) {
+          return false;
         }
         if (!burst.push_args(*mk_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
                              sc_va(sc_.moe_lat_part_off), db.ffn_routed_norm, sc_va(sc_.lat_out_off),
@@ -7361,20 +8293,7 @@ class NemoChonkAqlEngine {
                          1, arch_.n_experts, arch_.top_k, arch_.routed_scale,
                          arch_.router_bias_in_score_space ? 1 : 0) ||
         !emit_lin1(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.upd1_off), 0) ||
-        !burst.push_args(*mk_.moe_w1, static_cast<uint32_t>((H_exp + 15) / 16), static_cast<uint32_t>(arch_.top_k), 1u,
-                         128u, 1u, 1u, true, err,
-                         db.ffn_up_exps.qs_va, db.ffn_up_exps.sc_va,
-                         db.ffn_up_exps.qs_exp_stride, db.ffn_up_exps.sc_exp_stride,
-                         db.ffn_up_exps.sc_row_stride,
-                         sc_va(sc_.lat_in_off), sc_va(sc_.topk_ids_off), sc_va(sc_.moe_act_off),
-                         1, arch_.top_k, H_exp, L, arch_.clamp_scale) ||
-        !burst.push_args(*mk_.moe_w2, static_cast<uint32_t>((L + 15) / 16), static_cast<uint32_t>(arch_.top_k), 1u,
-                         128u, 1u, 1u, true, err,
-                         db.ffn_down_exps.qs_va, db.ffn_down_exps.sc_va,
-                         db.ffn_down_exps.qs_exp_stride, db.ffn_down_exps.sc_exp_stride,
-                         db.ffn_down_exps.sc_row_stride,
-                         sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
-                         sc_va(sc_.moe_lat_part_off), 1, arch_.top_k, L, H_exp) ||
+        !emit_metal_moe_exps(burst, db, 1, arch_.top_k, H_exp, L, err) ||
         !burst.push_args(*mk_.moe_reduce_rmsnorm, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
                          sc_va(sc_.moe_lat_part_off), db.ffn_routed_norm, sc_va(sc_.lat_out_off),
                          sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), 1, arch_.top_k, L, arch_.norm_eps) ||
@@ -7762,49 +8681,8 @@ class NemoChonkAqlEngine {
                                  sc_va(sc_.upd1_off), B, 0, err)) {
             return false;
           }
-          if (B >= 8) {
-            if (!burst.push_args(*mk_.moe_group_sort, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
-                                 sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
-                                 sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gm_off),
-                                 sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
-                                 B, arch_.n_experts, eff_topk) ||
-                !burst.push_args(*mk_.moe_w1_grouped, static_cast<uint32_t>((H_exp + 63) / 64),
-                                 static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
-                                 db.ffn_up_exps.qs_va, db.ffn_up_exps.sc_va,
-                                 db.ffn_up_exps.qs_exp_stride, db.ffn_up_exps.sc_exp_stride,
-                                 db.ffn_up_exps.sc_row_stride,
-                                 sc_va(sc_.lat_in_off), sc_va(sc_.moe_goff_off),
-                                 sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_act_off),
-                                 eff_topk, H_exp, L, arch_.clamp_scale) ||
-                !burst.push_args(*mk_.moe_w2_grouped, static_cast<uint32_t>((L + 63) / 64),
-                                 static_cast<uint32_t>(arch_.n_experts), 1u, 256u, 1u, 1u, true, err,
-                                 db.ffn_down_exps.qs_va, db.ffn_down_exps.sc_va,
-                                 db.ffn_down_exps.qs_exp_stride, db.ffn_down_exps.sc_exp_stride,
-                                 db.ffn_down_exps.sc_row_stride,
-                                 sc_va(sc_.moe_act_off), sc_va(sc_.moe_goff_off),
-                                 sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
-                                 sc_va(sc_.moe_lat_part_off), eff_topk, L, H_exp)) {
-              return false;
-            }
-          } else {
-            if (!burst.push_args(*mk_.moe_w1, static_cast<uint32_t>((H_exp + 15) / 16),
-                                 static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B),
-                                 128u, 1u, 1u, true, err,
-                                 db.ffn_up_exps.qs_va, db.ffn_up_exps.sc_va,
-                                 db.ffn_up_exps.qs_exp_stride, db.ffn_up_exps.sc_exp_stride,
-                                 db.ffn_up_exps.sc_row_stride,
-                                 sc_va(sc_.lat_in_off), sc_va(sc_.topk_ids_off), sc_va(sc_.moe_act_off),
-                                 B, eff_topk, H_exp, L, arch_.clamp_scale) ||
-                !burst.push_args(*mk_.moe_w2, static_cast<uint32_t>((L + 15) / 16),
-                                 static_cast<uint32_t>(eff_topk), static_cast<uint32_t>(B),
-                                 128u, 1u, 1u, true, err,
-                                 db.ffn_down_exps.qs_va, db.ffn_down_exps.sc_va,
-                                 db.ffn_down_exps.qs_exp_stride, db.ffn_down_exps.sc_exp_stride,
-                                 db.ffn_down_exps.sc_row_stride,
-                                 sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
-                                 sc_va(sc_.moe_lat_part_off), B, eff_topk, L, H_exp)) {
-              return false;
-            }
+          if (!emit_metal_moe_exps(burst, db, B, eff_topk, H_exp, L, err)) {
+            return false;
           }
           if (!burst.push_args(*mk_.moe_reduce_rmsnorm, static_cast<uint32_t>(B), 1u, 1u, 256u, 1u, 1u, true, err,
                                sc_va(sc_.moe_lat_part_off), db.ffn_routed_norm, sc_va(sc_.lat_out_off),
@@ -7864,7 +8742,8 @@ class NemoChonkAqlEngine {
     size_t flash_part_m_off = 0, flash_part_l_off = 0, flash_part_o_off = 0;
     size_t ffn_h_off = 0, router_logits_off = 0, topk_ids_off = 0, topk_w_off = 0;
     size_t lat_in_off = 0, moe_act_off = 0, moe_lat_part_off = 0, lat_out_off = 0;
-    size_t moe_goff_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
+    size_t fitq2_rot_off = 0, fitq2_sum_off = 0;
+    size_t moe_goff_off = 0, moe_gactive_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
     size_t idx_qnorm_off = 0, idx_q_off = 0, idx_q_rot_off = 0, idx_k_off = 0, idx_w_off = 0;
     size_t idx_topk_off = 0;
     size_t dsa_topk_seq_lens_off = 0, dsa_topk_state_off = 0, dsa_topk_hist_off = 0;
@@ -8130,7 +9009,67 @@ class NemoChonkAqlEngine {
     return kLut2x[nib & 0x0fu];
   }
 
-  static void host_mxfp4_matvec_exp(const GgufTensorView& tv, int32_t eid, const float* x, float* y) {
+  static void host_mxfp4_matvec_exp(
+      const GgufTensorView& tv, int32_t eid, const float* x, float* y,
+      bool is_w1 = false, uint32_t max_out = 0u) {
+    if (is_fm2e_tensor(tv)) {
+      Fm2eExpertEntry ent{};
+      std::memcpy(&ent, tv.data + 16u + static_cast<size_t>(eid) * 32u, 32u);
+      const uint8_t* ftq = tv.data + ent.byte_offset;
+      muse_fitq2::Fitq2TensorHeader hdr{};
+      muse_fitq2::Fitq2BlobLayout lay{};
+      if (!muse_fitq2::parse_fitq2_header(ftq, ent.byte_len, hdr, lay)) {
+        throw std::runtime_error("host_mxfp4_matvec_exp: invalid FTQ2 blob in FM2E");
+      }
+      const uint32_t rows = hdr.rows, cols = hdr.cols;
+      const uint32_t tr = rows >> 4u, tc = cols >> 4u, tw = hdr.tile_words;
+      const uint32_t* tiles = reinterpret_cast<const uint32_t*>(ftq + lay.tiles_off);
+      const float* s_eff = reinterpret_cast<const float*>(ftq + lay.scales_off);
+      const uint8_t* suh = ftq + lay.suh_off;
+      std::vector<float> x_rot(cols, 0.0f);
+      for (uint32_t c = 0; c < cols; ++c) {
+        float xv = (!is_w1 && c >= ent.live_dim) ? 0.0f : x[c];
+        if ((hdr.flags & muse_fitq2::kFitq2FlagHasSuhHad128) && ((suh[c >> 3u] >> (c & 7u)) & 1u)) {
+          xv = -xv;
+        }
+        x_rot[c] = xv;
+      }
+      if (hdr.flags & muse_fitq2::kFitq2FlagHasSuhHad128) {
+        for (uint32_t sb = 0; sb < cols; sb += 128u) {
+          for (uint32_t stride = 1u; stride < 128u; stride <<= 1u) {
+            for (uint32_t i = 0; i < 128u; i += stride * 2u) {
+              for (uint32_t j = 0; j < stride; ++j) {
+                const float a = x_rot[sb + i + j];
+                const float b = x_rot[sb + i + j + stride];
+                x_rot[sb + i + j] = a + b;
+                x_rot[sb + i + j + stride] = a - b;
+              }
+            }
+          }
+          for (uint32_t i = 0; i < 128u; ++i) x_rot[sb + i] *= 0.08838834764831845f;
+        }
+      }
+      const uint32_t out_n = (max_out > rows) ? max_out : rows;
+      for (uint32_t r = 0; r < out_n; ++r) y[r] = 0.0f;
+      float tile_f32[256];
+      for (uint32_t rt = 0; rt < tr; ++rt) {
+        for (uint32_t ct = 0; ct < tc; ++ct) {
+          muse_fitq2::decode_tile_f32_host(
+              hdr, tiles + (static_cast<size_t>(rt) * tc + ct) * tw, s_eff + rt * 16u, tile_f32);
+          for (uint32_t lr = 0; lr < 16u; ++lr) {
+            float acc = 0.0f;
+            for (uint32_t lc = 0; lc < 16u; ++lc) {
+              acc += tile_f32[lr * 16u + lc] * x_rot[ct * 16u + lc];
+            }
+            y[rt * 16u + lr] += acc;
+          }
+        }
+      }
+      if (is_w1 && ent.live_dim < out_n) {
+        for (uint32_t r = ent.live_dim; r < out_n; ++r) y[r] = 0.0f;
+      }
+      return;
+    }
     const int32_t K = static_cast<int32_t>(tv.ne[0]);
     const int32_t N = static_cast<int32_t>(tv.ne[1]);
     const int32_t nblk = K / 32;
@@ -8478,9 +9417,9 @@ class NemoChonkAqlEngine {
             for (int32_t k = 0; k < arch_.top_k; ++k) {
               const int32_t eid = -keys[k].second;
               const float wk = scs[eid] / wsum * arch_.routed_scale;
-              host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data() + m * L, eh.data());
+              host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data() + m * L, eh.data(), true, static_cast<uint32_t>(He));
               for (auto& v : eh) v = host_clamped_relu2(v, arch_.clamp_scale);
-              host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data());
+              host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data(), false, static_cast<uint32_t>(L));
               for (int32_t j = 0; j < L; ++j) lout[m * L + j] += wk * eo[j];
             }
           }
@@ -8884,9 +9823,9 @@ class NemoChonkAqlEngine {
               for (int32_t k = 0; k < Ke; ++k) {
                 const int32_t eid = sel.selected_experts[static_cast<size_t>(k)];
                 const float wk = sel.weights[static_cast<size_t>(m) * Ke + k] * arch_.routed_scale;
-                host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data() + m * L, eh.data());
+                host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data() + m * L, eh.data(), true, static_cast<uint32_t>(He));
                 for (auto& v : eh) v = host_clamped_relu2(v, arch_.clamp_scale);
-                host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data());
+                host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data(), false, static_cast<uint32_t>(L));
                 for (int32_t j = 0; j < L; ++j) lout[m * L + j] += wk * eo[j];
               }
             }
@@ -8906,9 +9845,9 @@ class NemoChonkAqlEngine {
               for (int32_t k = 0; k < arch_.top_k; ++k) {
                 const int32_t eid = -keys[k].second;
                 const float wk = scs[eid] / wsum * arch_.routed_scale;
-                host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data() + m * L, eh.data());
+                host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data() + m * L, eh.data(), true, static_cast<uint32_t>(He));
                 for (auto& v : eh) v = host_clamped_relu2(v, arch_.clamp_scale);
-                host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data());
+                host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data(), false, static_cast<uint32_t>(L));
                 for (int32_t j = 0; j < L; ++j) lout[m * L + j] += wk * eo[j];
               }
             }
@@ -9052,9 +9991,9 @@ class NemoChonkAqlEngine {
     for (int32_t k = 0; k < arch_.top_k; ++k) {
       const int32_t eid = -keys[k].second;
       const float wk = scs[eid] / wsum * arch_.routed_scale;
-      host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data(), eh.data());
+      host_mxfp4_matvec_exp(blk.ffn_up_exps, eid, lin.data(), eh.data(), true, static_cast<uint32_t>(He));
       for (auto& v : eh) v = host_clamped_relu2(v, arch_.clamp_scale);
-      host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data());
+      host_mxfp4_matvec_exp(blk.ffn_down_exps, eid, eh.data(), eo.data(), false, static_cast<uint32_t>(L));
       for (int32_t j = 0; j < L; ++j) lout[j] += wk * eo[j];
     }
     host_rmsnorm(lout.data(), tensor_to_f32_vec(blk.ffn_routed_norm), lout.data(), 1, L, arch_.norm_eps);

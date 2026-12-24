@@ -10,13 +10,59 @@
 
 #include "kps/keel/hearth_gguf_loader.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace kps::keel {
+
+struct Fm2eExpertEntry {
+  uint64_t byte_offset;
+  uint32_t byte_len;
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t live_dim;
+  uint8_t code_id;
+  uint8_t pad[7];
+};
+static_assert(sizeof(Fm2eExpertEntry) == 32u, "Fm2eExpertEntry must be 32 bytes");
+
+inline bool is_fm2e_tensor(const GgufTensorView& tv) noexcept {
+  return tv.data != nullptr && tv.raw_type_id == 24u && tv.n_bytes >= 16u &&
+         tv.data[0] == 'F' && tv.data[1] == 'M' && tv.data[2] == '2' && tv.data[3] == 'E';
+}
+
+inline bool parse_fm2e_dims(
+    const GgufTensorView& tv, uint32_t& n_experts, uint32_t& max_rows, uint32_t& max_cols) noexcept {
+  if (!is_fm2e_tensor(tv)) return false;
+  uint32_t ver = 0;
+  std::memcpy(&ver, tv.data + 4, 4);
+  std::memcpy(&n_experts, tv.data + 8, 4);
+  if (ver != 1u || n_experts == 0u ||
+      static_cast<uint64_t>(n_experts) > (tv.n_bytes - 16u) / 32u) {
+    return false;
+  }
+  const uint64_t hdr_end = 16u + static_cast<uint64_t>(n_experts) * 32u;
+  max_rows = 0;
+  max_cols = 0;
+  for (uint32_t e = 0; e < n_experts; ++e) {
+    Fm2eExpertEntry ent{};
+    std::memcpy(&ent, tv.data + 16u + static_cast<size_t>(e) * 32u, 32u);
+    if (ent.byte_offset < hdr_end || (ent.byte_offset & 31u) != 0u ||
+        ent.byte_offset > tv.n_bytes || ent.byte_len > tv.n_bytes - ent.byte_offset ||
+        ent.code_id > 3u || ent.rows == 0u || ent.cols == 0u ||
+        (ent.rows & 15u) != 0u || (ent.cols & 127u) != 0u || ent.live_dim > ent.rows) {
+      return false;
+    }
+    max_rows = std::max(max_rows, ent.rows);
+    max_cols = std::max(max_cols, ent.cols);
+  }
+  return max_rows > 0u && max_cols > 0u;
+}
 
 struct NemoChonkArchConfig {
   int32_t dim = 3072;
@@ -67,6 +113,7 @@ struct NemoChonkBlockWeights {
   bool has_dsa_indexer = false;
   bool has_dense_ffn = false;
   bool has_moe = false;
+  bool is_fitq2_moe = false;
   bool has_wide_residual = false;
   bool has_shortcut_moe = false;
 
@@ -238,6 +285,7 @@ class NemoChonkGgufLoader {
     w.output_weight = opt("output.weight");
     if (!w.output_weight.data) w.output_weight = w.token_embd;
 
+    bool seen_fitq2_moe = false;
     w.blocks.resize(static_cast<size_t>(total_blocks));
     for (int32_t b = 0; b < total_blocks; ++b) {
       auto& blk = w.blocks[static_cast<size_t>(b)];
@@ -315,8 +363,31 @@ class NemoChonkGgufLoader {
         blk.ffn_latent_up = req(p + "ffn_latent_up.weight");
         blk.ffn_up_shexp = req(p + "ffn_up_shexp.weight");
         blk.ffn_down_shexp = req(p + "ffn_down_shexp.weight");
-        a.expert_hidden_dim = static_cast<int32_t>(blk.ffn_up_exps.ne[1]);
-        a.moe_latent_dim = static_cast<int32_t>(blk.ffn_up_exps.ne[0]);
+        const bool up_fm2e = is_fm2e_tensor(blk.ffn_up_exps);
+        const bool dn_fm2e = is_fm2e_tensor(blk.ffn_down_exps);
+        if (up_fm2e != dn_fm2e) {
+          throw std::runtime_error("Mixed FM2E/non-FM2E MoE tensors at block " + std::to_string(b));
+        }
+        if (up_fm2e) {
+          blk.is_fitq2_moe = true;
+          uint32_t ne_up = 0, mr_up = 0, mc_up = 0;
+          uint32_t ne_dn = 0, mr_dn = 0, mc_dn = 0;
+          if (!parse_fm2e_dims(blk.ffn_up_exps, ne_up, mr_up, mc_up) ||
+              !parse_fm2e_dims(blk.ffn_down_exps, ne_dn, mr_dn, mc_dn)) {
+            throw std::runtime_error("Invalid FM2E FITQ2 MoE header at block " + std::to_string(b));
+          }
+          if (ne_up != ne_dn || static_cast<int32_t>(ne_up) != a.n_experts || mc_up != mr_dn) {
+            throw std::runtime_error("FM2E FITQ2 MoE shape/expert mismatch at block " + std::to_string(b));
+          }
+          a.moe_latent_dim = static_cast<int32_t>(mc_up);
+          a.expert_hidden_dim = seen_fitq2_moe
+              ? std::max<int32_t>(a.expert_hidden_dim, static_cast<int32_t>(mr_up))
+              : static_cast<int32_t>(mr_up);
+          seen_fitq2_moe = true;
+        } else {
+          a.expert_hidden_dim = static_cast<int32_t>(blk.ffn_up_exps.ne[1]);
+          a.moe_latent_dim = static_cast<int32_t>(blk.ffn_up_exps.ne[0]);
+        }
       }
 
       if (blk.is_mtp) {
