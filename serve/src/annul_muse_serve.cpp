@@ -68,6 +68,8 @@ void on_signal(int) noexcept {
 struct CliOptions {
   std::string model_dir;
   std::string assistant_dir;
+  std::string vision_model_path;
+  int32_t vision_max_tokens{1024};
   std::string solospec_adapter_path;
   std::string solospec_litetree_path;
   int32_t solospec_block{0};
@@ -166,6 +168,8 @@ void print_usage(const char* argv0) {
       << "Options:\n"
       << "  --model <dir>          Directory with config.json, tokenizer.json, and Safetensors\n"
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
+      << "  --vision-model <path>  Optional Muse Glimmer 1.5 BF16 vision safetensors (or model dir)\n"
+      << "  --vision-max-tokens <N> Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --solospec-adapter <p> Path to SoloSpec LoRA adapter dir or GGUF sidecar ('off' clears)\n"
       << "  --solospec-litetree <p> Optional path to SoloSpec LiteTree head safetensors\n"
       << "  --solospec-block <N>   SoloSpec draft block width 2..32 (default: 0 = adapter config)\n"
@@ -429,6 +433,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       else { err = "invalid --dflash-kv-quant (expected fp16 or tq4)"; return false; }
     } else if (arg == "--assistant-fitq2-gguf") {
       opts.assistant_fitq2_gguf_path = std::string(need_val(arg));
+    } else if (arg == "--vision-model") {
+      opts.vision_model_path = std::string(need_val(arg));
+    } else if (arg == "--vision-max-tokens") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 64 || n > 4096) {
+        err = "invalid --vision-max-tokens (expected 64..4096)";
+        return false;
+      }
+      opts.vision_max_tokens = static_cast<int32_t>(n);
     }
     else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
@@ -1544,6 +1557,8 @@ struct ParsedChatRequest {
   std::vector<std::string> offered_tool_names;
   MuseToolSchemas tool_schemas;
   std::vector<std::string> stop_seqs;
+  std::vector<kps::keel::muse_vision::PreprocessedMuseImage> images;
+  uint64_t vision_sig = 0u;
 
   bool tool_constraint_active() const noexcept {
     return tool_choice != ToolChoiceMode::Auto || !offered_tool_names.empty();
@@ -3283,7 +3298,87 @@ std::string extract_message_content(std::string_view val) {
   return {};
 }
 
-ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const CliOptions& opts) {
+// Appends user message parts into `conv`, decoding inline base64 data-URI images into `req.images`
+// and emitting exact <|image_start|> + N * <|patch|> + <|image_end|> template tokens.
+void append_user_content_with_images(
+    std::string_view val,
+    const CliOptions& opts,
+    bool allow_images,
+    kps::serve::RenderedPrompt& conv,
+    ParsedChatRequest& req) {
+  if (val == "null" || val.empty()) return;
+  if (val.front() == '"') {
+    conv.content(kps::serve::native_json_wire::string(val));
+    return;
+  }
+  if (val.front() != '[') return;
+  const auto vcfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
+  bool need_nl = false;
+  for (auto part_v : kps::serve::native_json_wire::array(val)) {
+    auto pobj = kps::serve::native_json_wire::object(part_v);
+    std::string ptype;
+    if (auto it = pobj.find("type"); it != pobj.end() && it->second != "null") {
+      ptype = kps::serve::native_json_wire::string(it->second);
+    }
+    if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+      if (!allow_images) {
+        throw std::runtime_error("vision model is not loaded on this server");
+      }
+      std::string url;
+      if (auto it = pobj.find("image_url"); it != pobj.end() && it->second != "null") {
+        if (it->second.front() == '"') {
+          url = kps::serve::native_json_wire::string(it->second);
+        } else if (it->second.front() == '{') {
+          auto uobj = kps::serve::native_json_wire::object(it->second);
+          if (auto uit = uobj.find("url"); uit != uobj.end() && uit->second != "null") {
+            url = kps::serve::native_json_wire::string(uit->second);
+          }
+        }
+      } else if (auto uit = pobj.find("url"); uit != pobj.end() && uit->second != "null") {
+        url = kps::serve::native_json_wire::string(uit->second);
+      }
+      if (url.empty() || url.rfind("data:", 0) != 0) {
+        throw std::runtime_error("image_url must be a base64 data: URI");
+      }
+      const size_t comma = url.find(',');
+      if (comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos) {
+        throw std::runtime_error("image_url data URI must specify ;base64,");
+      }
+      std::vector<uint8_t> raw_bytes;
+      std::string derr;
+      constexpr size_t kMaxImgBytes = 20ull << 20;
+      if (!kps::keel::gemma4::decode_base64(
+              std::string_view(url).substr(comma + 1), raw_bytes, derr, kMaxImgBytes)) {
+        throw std::runtime_error("invalid image_url base64: " + derr);
+      }
+      kps::keel::gemma4::ImageBuffer img;
+      if (!kps::keel::muse_vision::decode_image_bytes_muse(raw_bytes, img, derr)) {
+        throw std::runtime_error("failed to decode image: " + derr);
+      }
+      auto pre = kps::keel::muse_vision::preprocess_muse_image(img, vcfg, opts.vision_max_tokens);
+      if (req.vision_sig == 0u) req.vision_sig = 14695981039346656037ull;
+      req.vision_sig = kps::keel::muse_vision::fnv1a_update(
+          req.vision_sig, &pre.content_hash, sizeof(pre.content_hash));
+      const int32_t n_img_toks = pre.num_merged_tokens;
+      req.images.push_back(std::move(pre));
+      conv.tmpl("<|image_start|>");
+      std::string patches;
+      patches.reserve(static_cast<size_t>(n_img_toks) * 9u);
+      for (int32_t k = 0; k < n_img_toks; ++k) patches.append("<|patch|>");
+      conv.tmpl(patches).tmpl("<|image_end|>");
+      need_nl = false;
+    } else if (auto tit = pobj.find("text"); tit != pobj.end() && tit->second != "null") {
+      if (need_nl) conv.content("\n");
+      conv.content(kps::serve::native_json_wire::string(tit->second));
+      need_nl = true;
+    }
+  }
+}
+
+ParsedChatRequest parse_openai_chat_request(
+    const std::string& json_body,
+    const CliOptions& opts,
+    bool allow_images = false) {
   ParsedChatRequest req{};
   req.effort = opts.reasoning_effort;
   req.frame = opts.frame;
@@ -3515,7 +3610,11 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     if (role == "system" || role == "developer") {
       if (!content.empty()) sys_parts.push_back(content);
     } else if (role == "user") {
-      conv.tmpl("<|start|>user<|message|>").content(content).tmpl("<|eot|>");
+      conv.tmpl("<|start|>user<|message|>");
+      if (auto cit = mobj.find("content"); cit != mobj.end()) {
+        append_user_content_with_images(cit->second, opts, allow_images, conv, req);
+      }
+      conv.tmpl("<|eot|>");
     } else if (role == "assistant") {
       bool emitted = false;
       if (auto r_it = mobj.find("reasoning_content"); r_it != mobj.end() && r_it->second != "null") {
@@ -4300,6 +4399,9 @@ class MuseScheduler {
         << ",\"min_slot_tps\":" << floor_buf
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+        << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
         << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
         << ",\"dflash_swa_ring_cap\":" << engine_.dflash_swa_ring_cap()
@@ -4363,6 +4465,9 @@ class MuseScheduler {
          << ",\"loop_exit_counts\":" << lcnt.str()
          << ",\"loop_avg_passes\":" << loop_avg_buf
          << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+         << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
          << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
          << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
          << ",\"dflash_swa_ring_cap\":" << engine_.dflash_swa_ring_cap()
@@ -4802,8 +4907,9 @@ class MuseScheduler {
       }
 
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
+      const bool has_vision_req = !job->req.images.empty();
       if (pool_limit > 0u) {
-        const int32_t reuse = engine_.reusable_prefix_len(sid, job->ptoks, may_draft(*job));
+        const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->ptoks, may_draft(*job));
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
         const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
         if (opts_.elastic_kv && want_bytes > pool_limit) {
@@ -4854,14 +4960,42 @@ class MuseScheduler {
       std::string gerr;
       int32_t first_tok = 0;
       std::vector<float> logits;
-      bool ok = engine_.prefill_with_reuse(
-          sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
-      // When memory runs out, the page keeps what was read. Another idle page goes, and the read goes on from there.
-      while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
-        gerr.clear();
-        int32_t read_so_far = 0;
+      bool ok = false;
+      if (has_vision_req) {
+        if (!engine_.has_vision()) {
+          fail_slot_job(sid, 400, "vision model is not loaded on this server");
+          maybe_refresh_snapshots(q_left, /*force=*/true);
+          continue;
+        }
+        std::vector<float> vis_embeds;
+        double vis_ms = 0.0;
+        ok = engine_.encode_vision_images(job->req.images, vis_embeds, vis_ms, gerr);
+        if (ok) {
+          size_t total_vis_toks = 0;
+          for (const auto& im : job->req.images) total_vis_toks += static_cast<size_t>(im.num_merged_tokens);
+          std::cerr << "[annul_muse] vision encoded " << job->req.images.size()
+                    << " image(s) (" << total_vis_toks << " tok) in " << vis_ms << " ms\n";
+          job->cached_toks = 0;
+          ok = engine_.prefill_slot_multimodal(
+              sid, job->ptoks, vis_embeds, job->req.vision_sig,
+              first_tok, job->need_logits ? &logits : nullptr, gerr);
+          while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
+            gerr.clear();
+            ok = engine_.prefill_slot_multimodal(
+                sid, job->ptoks, vis_embeds, job->req.vision_sig,
+                first_tok, job->need_logits ? &logits : nullptr, gerr);
+          }
+        }
+      } else {
         ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
+            sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
+        // When memory runs out, the page keeps what was read. Another idle page goes, and the read goes on from there.
+        while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
+          gerr.clear();
+          int32_t read_so_far = 0;
+          ok = engine_.prefill_with_reuse(
+              sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
+        }
       }
       if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);  // after a device failure no row is to be trusted
       if (cancel_slot_job_if_requested(sid)) {
@@ -8616,6 +8750,15 @@ int main(int argc, char** argv) {
               << " block_size=" << engine.dflash2_config().block_size
               << " draft=" << opts.dflash_draft << ")\n";
   }
+  if (!opts.vision_model_path.empty()) {
+    if (!engine.load_vision_model(opts.vision_model_path, opts.vision_max_tokens, err)) {
+      std::cerr << "[annul_muse] load_vision_model failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] Vision tower loaded ("
+              << (engine.vision_weights_bytes() >> 20)
+              << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
+  }
   if (!opts.solospec_adapter_path.empty()) {
     if (!engine.load_solospec_adapter(opts.solospec_adapter_path, err)) {
       std::cerr << "[annul_muse] load_solospec_adapter failed: " << err << "\n";
@@ -9081,7 +9224,7 @@ int main(int argc, char** argv) {
       ParsedChatRequest req{};
       try {
         const std::string json_body(http_req.body_view());
-        req = parse_openai_chat_request(json_body, opts);
+        req = parse_openai_chat_request(json_body, opts, engine.has_vision());
       } catch (const std::exception& ex) {
         res.http_status = 400;
         res.is_error = true;
@@ -9093,6 +9236,13 @@ int main(int argc, char** argv) {
         res.http_status = 500;
         res.is_error = true;
         res.body = "{\"error\":{\"message\":\"tokenizer not ready\"}}";
+        return res;
+      }
+
+      if (!req.images.empty() && !engine.has_vision()) {
+        res.http_status = 400;
+        res.is_error = true;
+        res.body = "{\"error\":{\"message\":\"vision model not loaded on this server\"}}";
         return res;
       }
 
