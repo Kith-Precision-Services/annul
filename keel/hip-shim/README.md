@@ -4,7 +4,7 @@ This directory is an optional, clean-room device-header shim for building Annul
 HSACO files with clang without a ROCm installation. It is not used by normal
 ROCm/HIP builds.
 
-Build the Muse device module on BB8 with:
+Build the Muse device module for an AMD RDNA4 (`gfx1201`) host with:
 
 ```sh
 clang++-20 -x hip --cuda-device-only --offload-arch=gfx1201 \
