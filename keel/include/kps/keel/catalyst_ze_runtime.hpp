@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -82,6 +83,9 @@ struct ZeApiTable {
   ze_result_t (*zeCommandListAppendLaunchKernel)(
       ze_command_list_handle_t, ze_kernel_handle_t, const ze_group_count_t*, ze_event_handle_t,
       uint32_t, ze_event_handle_t*) = nullptr;
+  ze_result_t (*zeCommandListAppendWriteGlobalTimestamp)(
+      ze_command_list_handle_t, uint64_t*, ze_event_handle_t, uint32_t,
+      ze_event_handle_t*) = nullptr;
   ze_result_t (*zeMemAllocDevice)(
       ze_context_handle_t, const ze_device_mem_alloc_desc_t*, size_t, size_t, ze_device_handle_t,
       void**) = nullptr;
@@ -268,6 +272,8 @@ inline bool load_ze_api_from_dlopen(ZeApiTable& api, std::string& err) {
       sym(api.zeCommandListAppendMemoryCopy, "zeCommandListAppendMemoryCopy") &&
       sym(api.zeCommandListAppendMemoryFill, "zeCommandListAppendMemoryFill") &&
       sym(api.zeCommandListAppendLaunchKernel, "zeCommandListAppendLaunchKernel") &&
+      sym(api.zeCommandListAppendWriteGlobalTimestamp,
+          "zeCommandListAppendWriteGlobalTimestamp", false) &&
       sym(api.zeMemAllocDevice, "zeMemAllocDevice") &&
       sym(api.zeMemAllocHost, "zeMemAllocHost") &&
       sym(api.zeMemFree, "zeMemFree") &&
@@ -322,6 +328,8 @@ struct ZeDeviceInfo {
   uint32_t num_eus_per_subslice = 0;
   uint32_t num_threads_per_eu = 0;
   uint32_t physical_simd_width = 16;
+  uint64_t timer_resolution_ns = 0;
+  uint32_t kernel_ts_valid_bits = 64;
   uint64_t vram_bytes = 0;
   uint64_t max_mem_alloc_bytes = 0;
   uint32_t compute_queue_ordinal = 0;
@@ -519,6 +527,8 @@ class ZeRuntime {
         info.num_eus_per_subslice = props.numEUsPerSubslice;
         info.num_threads_per_eu = props.numThreadsPerEU;
         info.physical_simd_width = props.physicalEUSimdWidth;
+        info.timer_resolution_ns = props.timerResolution;
+        info.kernel_ts_valid_bits = props.kernelTimestampValidBits;
         info.max_mem_alloc_bytes = props.maxMemAllocSize;
 
         if (api.zeDevicePciGetPropertiesExt != nullptr) {
@@ -609,6 +619,7 @@ class ZeRuntime {
     detail::ze_apply_safe_env_defaults();
     fence_timeout_ms_ = detail::ze_env_u64_default("ANNUL_ZE_FENCE_TIMEOUT_MS", kDefaultFenceTimeoutMs);
     trace_enabled_ = detail::ze_env_flag("ANNUL_ZE_TRACE");
+    kprof_enabled_ = detail::ze_env_flag("ANNUL_ZE_KPROF");
     flight_head_ = 0u;
     flight_count_ = 0u;
     submit_seq_ = 0u;
@@ -739,6 +750,15 @@ class ZeRuntime {
     pending_fence_ = false;
     device_faulted_ = false;
     initialized_ = true;
+    if (kprof_enabled_ && api_.zeCommandListAppendWriteGlobalTimestamp) {
+      std::string kprof_err;
+      if (!alloc_host_staging(kKprofMaxSlots * 8u * sizeof(uint64_t), kprof_ts_buf_, kprof_err)) {
+        kprof_enabled_ = false;
+      }
+      kprof_slot_used_ = 0u;
+      kprof_pending_.clear();
+      kprof_stats_.clear();
+    }
     return true;
   }
 
@@ -750,6 +770,12 @@ class ZeRuntime {
       }
       if (host_staging_.ptr && context_ && api_.zeMemFree) {
         (void)api_.zeMemFree(context_, host_staging_.ptr);
+      }
+      if (kprof_enabled_ && !kprof_stats_.empty()) {
+        kprof_dump_and_reset("shutdown");
+      }
+      if (kprof_ts_buf_.ptr && context_ && api_.zeMemFree) {
+        (void)api_.zeMemFree(context_, kprof_ts_buf_.ptr);
       }
       destroy_copy_queue_handles();
       if (sync_cl_.handle && api_.zeCommandListDestroy) {
@@ -772,6 +798,10 @@ class ZeRuntime {
     }
     pending_fence_ = false;
     host_staging_ = ZeDeviceBuffer{};
+    kprof_ts_buf_ = ZeDeviceBuffer{};
+    kprof_pending_.clear();
+    kprof_stats_.clear();
+    kprof_slot_used_ = 0u;
     copy_cl_ = ZeCommandList{};
     copy_fence_ = nullptr;
     copy_queue_ = nullptr;
@@ -785,6 +815,7 @@ class ZeRuntime {
 
   [[nodiscard]] bool initialized() const noexcept { return initialized_; }
   [[nodiscard]] bool device_faulted() const noexcept { return device_faulted_; }
+  [[nodiscard]] bool kprof_enabled() const noexcept { return kprof_enabled_; }
   void mark_device_faulted() noexcept {
     device_faulted_ = true;
     pending_fence_ = false;
@@ -796,6 +827,52 @@ class ZeRuntime {
   [[nodiscard]] ze_driver_handle_t driver() const noexcept { return dev_.driver; }
   [[nodiscard]] bool has_dedicated_copy_queue_active() const noexcept {
     return copy_queue_ != nullptr && copy_fence_ != nullptr && copy_cl_.valid();
+  }
+
+  void kprof_dump_and_reset(std::string_view label) {
+    if (!kprof_enabled_) return;
+    if (pending_fence_) {
+      std::string ignore_err;
+      (void)wait_pending_fence(ignore_err);
+    }
+    kprof_harvest_pending();
+    if (kprof_stats_.empty()) return;
+    struct Row {
+      std::string key;
+      uint64_t calls = 0;
+      double total_ms = 0.0;
+      double min_us = 0.0;
+      double max_us = 0.0;
+    };
+    std::vector<Row> rows;
+    rows.reserve(kprof_stats_.size());
+    double grand_ms = 0.0;
+    for (const auto& [k, st] : kprof_stats_) {
+      rows.push_back({k, st.calls, st.total_ns * 1e-6, st.min_ns * 1e-3, st.max_ns * 1e-3});
+      grand_ms += st.total_ns * 1e-6;
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const Row& a, const Row& b) { return a.total_ms > b.total_ms; });
+    std::fprintf(stderr, "\n[catalyst-ze kprof] %.*s (grand=%.3f ms, entries=%zu, timer_res=%lluns)\n",
+                 static_cast<int>(label.size()), label.data(), grand_ms, rows.size(),
+                 static_cast<unsigned long long>(dev_.timer_resolution_ns));
+    const size_t lim = std::min<size_t>(rows.size(), 40u);
+    for (size_t i = 0; i < lim; ++i) {
+      const auto& r = rows[i];
+      const double avg_us = (r.calls > 0) ? (r.total_ms * 1000.0 / r.calls) : 0.0;
+      const double pct = (grand_ms > 0.0) ? (100.0 * r.total_ms / grand_ms) : 0.0;
+      std::fprintf(stderr, "  %5.1f%%  %8.3f ms  %5llu x  avg=%7.2f us  [%7.2f..%7.2f]  %s\n",
+                   pct, r.total_ms, static_cast<unsigned long long>(r.calls),
+                   avg_us, r.min_us, r.max_us, r.key.c_str());
+    }
+    std::fflush(stderr);
+    kprof_stats_.clear();
+  }
+
+  void kprof_reset() noexcept {
+    kprof_pending_.clear();
+    kprof_slot_used_ = 0u;
+    kprof_stats_.clear();
   }
 
   // Allocate private device-local VRAM (zero CPU BAR mapping stalls).
@@ -1041,11 +1118,25 @@ class ZeRuntime {
     if (!pack_fn(packer)) return false;
 
     const ze_group_count_t g{gx, gy, gz};
+    size_t kprof_slot = kKprofMaxSlots;
+    if (kprof_enabled_ && api_.zeCommandListAppendWriteGlobalTimestamp &&
+        kprof_ts_buf_.ptr && kprof_slot_used_ < kKprofMaxSlots) {
+      kprof_slot = kprof_slot_used_++;
+      uint64_t* ts_ptr = static_cast<uint64_t*>(kprof_ts_buf_.ptr) + kprof_slot * 8u;
+      ts_ptr[0] = 0u;
+      ts_ptr[1] = 0u;
+      (void)api_.zeCommandListAppendWriteGlobalTimestamp(cl.handle, &ts_ptr[0], nullptr, 0u, nullptr);
+    }
     rc = api_.zeCommandListAppendLaunchKernel(cl.handle, kernel->handle, &g, nullptr, 0u, nullptr);
     if (rc != ZE_RESULT_SUCCESS) {
       report_failure("zeCommandListAppendLaunchKernel(" + kernel->name + ")", rc, 0.0,
                      last_exec_replay_, err);
       return false;
+    }
+    if (kprof_slot < kKprofMaxSlots) {
+      uint64_t* ts_ptr = static_cast<uint64_t*>(kprof_ts_buf_.ptr) + kprof_slot * 8u;
+      (void)api_.zeCommandListAppendWriteGlobalTimestamp(cl.handle, &ts_ptr[1], nullptr, 0u, nullptr);
+      kprof_pending_.push_back({kernel->name, gx, gy, bx, kprof_slot});
     }
     record_flight(kernel->name, gx, gy, gz, bx, by, bz, /*in_replay=*/false);
     if (trace_enabled_) {
@@ -1110,7 +1201,9 @@ class ZeRuntime {
     }
     if (!pending_fence_) return true;
     pending_fence_ = false;
-    return wait_fence_bounded(sync_fence_, "zeFenceHostSynchronize", err, timeout_ns);
+    const bool ok = wait_fence_bounded(sync_fence_, "zeFenceHostSynchronize", err, timeout_ns);
+    if (ok && kprof_enabled_) kprof_harvest_pending();
+    return ok;
   }
 
   // Execute a closed (pre-baked or one-shot) command list, optionally asynchronously.
@@ -1522,13 +1615,57 @@ class ZeRuntime {
     err = diag;
   }
 
+  struct KprofPending {
+    std::string name;
+    uint32_t gx = 0;
+    uint32_t gy = 0;
+    uint32_t bx = 0;
+    size_t slot = 0;
+  };
+  struct KprofStat {
+    uint64_t calls = 0;
+    double total_ns = 0.0;
+    double min_ns = 1e30;
+    double max_ns = 0.0;
+  };
+
+  void kprof_harvest_pending() {
+    if (!kprof_ts_buf_.ptr || kprof_pending_.empty()) {
+      kprof_pending_.clear();
+      kprof_slot_used_ = 0u;
+      return;
+    }
+    const uint64_t* base = static_cast<const uint64_t*>(kprof_ts_buf_.ptr);
+    const double res = (dev_.timer_resolution_ns > 0u) ? static_cast<double>(dev_.timer_resolution_ns) : 1.0;
+    const uint64_t bits = (dev_.kernel_ts_valid_bits > 0u && dev_.kernel_ts_valid_bits < 64u)
+        ? dev_.kernel_ts_valid_bits : 64u;
+    const uint64_t mask = (bits == 64u) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1u);
+    for (const auto& p : kprof_pending_) {
+      const uint64_t t0 = base[p.slot * 8u + 0u];
+      const uint64_t t1 = base[p.slot * 8u + 1u];
+      if (t0 == 0u && t1 == 0u) continue;
+      const double ns = static_cast<double>((t1 - t0) & mask) * res;
+      char key_buf[160];
+      std::snprintf(key_buf, sizeof(key_buf), "%s (g=%ux%u,b=%u)", p.name.c_str(), p.gx, p.gy, p.bx);
+      auto& st = kprof_stats_[std::string(key_buf)];
+      ++st.calls;
+      st.total_ns += ns;
+      st.min_ns = std::min(st.min_ns, ns);
+      st.max_ns = std::max(st.max_ns, ns);
+    }
+    kprof_pending_.clear();
+    kprof_slot_used_ = 0u;
+  }
+
   static constexpr size_t kHostStagingBytes = 256u * 1024u;
+  static constexpr size_t kKprofMaxSlots = 4096u;
   ZeApiTable api_{};
   bool owns_dl_ = false;
   bool initialized_ = false;
   bool device_faulted_ = false;
   bool pending_fence_ = false;
   bool trace_enabled_ = false;
+  bool kprof_enabled_ = false;
   bool last_exec_replay_ = false;
   uint64_t fence_timeout_ms_ = kDefaultFenceTimeoutMs;
   uint64_t submit_seq_ = 0u;
@@ -1546,6 +1683,10 @@ class ZeRuntime {
   ze_fence_handle_t copy_fence_ = nullptr;
   ZeCommandList copy_cl_{};
   ZeDeviceBuffer host_staging_{};
+  ZeDeviceBuffer kprof_ts_buf_{};
+  size_t kprof_slot_used_ = 0u;
+  std::vector<KprofPending> kprof_pending_{};
+  std::map<std::string, KprofStat> kprof_stats_{};
 };
 
 // Contiguous virtual address reservation backed on demand by physical Level Zero pages.
@@ -1625,7 +1766,7 @@ class ZeElasticKvBand {
   }
 
   void release(size_t page_idx) noexcept {
-    if (!rt_ || page_idx >= n_pages_ || !page_backed_[page_idx]) return;
+    if (!rt_ || rt_->device_faulted() || page_idx >= n_pages_ || !page_backed_[page_idx]) return;
     for (size_t l = 0u; l < n_layers_; ++l) {
       const size_t off = l * layer_stride_ + page_idx * page_bytes_;
       const size_t slot = page_idx * n_layers_ + l;
@@ -1644,7 +1785,7 @@ class ZeElasticKvBand {
   }
 
   void shutdown() noexcept {
-    if (rt_) {
+    if (rt_ && !rt_->device_faulted()) {
       for (size_t p = 0u; p < n_pages_; ++p) release(p);
       if (k_va_) rt_->vmm_free_va(k_va_, total_half_bytes_);
       if (v_va_) rt_->vmm_free_va(v_va_, total_half_bytes_);

@@ -422,7 +422,7 @@ __kernel void k_muse_q8_0_dpas64_int8(
     (ACC) = fma(_d * (DW), convert_float8(ISUM), (ACC));                                      \
   } while (0)
 
-#define ZE_Q8_KS_REDUCE_8(ACC, OFF)                                                           \
+#define ZE_Q8_KS_REDUCE_8(ACC, OFF, K_SPLITS)                                                 \
   do {                                                                                        \
     __local float* _sr = s_red_f + (size_t)sg * 128u + (size_t)lane;                          \
     _sr[0*16] = (ACC).s0; _sr[1*16] = (ACC).s1; _sr[2*16] = (ACC).s2; _sr[3*16] = (ACC).s3;   \
@@ -431,10 +431,9 @@ __kernel void k_muse_q8_0_dpas64_int8(
     if (sg < 8 && active) {                                                                   \
       int _r = sg;                                                                            \
       if ((OFF) + _r < m_rem) {                                                               \
-        float _s = s_red_f[0*128 + _r*16 + lane] + s_red_f[1*128 + _r*16 + lane]              \
-                 + s_red_f[2*128 + _r*16 + lane] + s_red_f[3*128 + _r*16 + lane]              \
-                 + s_red_f[4*128 + _r*16 + lane] + s_red_f[5*128 + _r*16 + lane]              \
-                 + s_red_f[6*128 + _r*16 + lane] + s_red_f[7*128 + _r*16 + lane];             \
+        float _s = 0.0f;                                                                      \
+        _Pragma("unroll")                                                                     \
+        for (int _k = 0; _k < (K_SPLITS); ++_k) _s += s_red_f[_k * 128 + _r * 16 + lane];     \
         size_t _oi = (size_t)(m_base + (OFF) + _r) * (size_t)N + (size_t)gn;                  \
         Y[_oi] = add_res ? (Y[_oi] + _s) : _s;                                                \
       }                                                                                       \
@@ -442,7 +441,7 @@ __kernel void k_muse_q8_0_dpas64_int8(
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
   } while (0)
 
-#define DEFINE_ZE_Q8_DPAS_KS_INT8(KNAME, M_TILES)                                             \
+#define DEFINE_ZE_Q8_DPAS_KS_INT8(KNAME, M_TILES, K_SPLITS)                                   \
 __attribute__((intel_reqd_sub_group_size(16)))                                                \
 __kernel void KNAME(                                                                          \
     __global const uchar* W_qs,                                                               \
@@ -468,14 +467,14 @@ __kernel void KNAME(                                                            
   size_t row_u16 = (size_t)(K >> 1);                                                          \
   __global const ushort* x_u16 = (__global const ushort*)X_qs;                                \
                                                                                               \
-  __local uint __attribute__((aligned(16))) s_w[8][16][33];                                   \
-  __local float s_wd[8][16][4];                                                               \
+  __local uint __attribute__((aligned(16))) s_w[K_SPLITS][16][33];                            \
+  __local float s_wd[K_SPLITS][16][4];                                                        \
   __local float* s_red_f = (__local float*)s_w;                                               \
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);                                        \
   float8 acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);                                        \
                                                                                               \
   __attribute__((opencl_unroll_hint(1)))                                                      \
-  for (int bk = sg; bk < n_k4; bk += 8) {                                                     \
+  for (int bk = sg; bk < n_k4; bk += (K_SPLITS)) {                                            \
     int b0 = bk << 2;                                                                         \
     size_t k_byte_off = (size_t)(bk << 7) + (size_t)(lane << 3);                              \
     _Pragma("unroll")                                                                         \
@@ -524,14 +523,98 @@ __kernel void KNAME(                                                            
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                   \
   }                                                                                           \
   barrier(CLK_LOCAL_MEM_FENCE);                                                               \
-  ZE_Q8_KS_REDUCE_8(acc0, 0);                                                                 \
-  if ((M_TILES) >= 2 && m_rem > 8)  ZE_Q8_KS_REDUCE_8(acc1, 8);                               \
-  if ((M_TILES) >= 4 && m_rem > 16) ZE_Q8_KS_REDUCE_8(acc2, 16);                              \
-  if ((M_TILES) >= 4 && m_rem > 24) ZE_Q8_KS_REDUCE_8(acc3, 24);                              \
+  ZE_Q8_KS_REDUCE_8(acc0, 0, K_SPLITS);                                                       \
+  if ((M_TILES) >= 2 && m_rem > 8)  ZE_Q8_KS_REDUCE_8(acc1, 8, K_SPLITS);                     \
+  if ((M_TILES) >= 4 && m_rem > 16) ZE_Q8_KS_REDUCE_8(acc2, 16, K_SPLITS);                    \
+  if ((M_TILES) >= 4 && m_rem > 24) ZE_Q8_KS_REDUCE_8(acc3, 24, K_SPLITS);                    \
 }
 
-DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas16_ks_int8, 2)
-DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas32_ks_int8, 4)
+DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas16_ks_int8, 2, 8)
+DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas32_ks_int8, 4, 8)
+DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas16_ks16_int8, 2, 16)
+DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas32_ks16_int8, 4, 16)
+
+// Coalesced zero-K-barrier K-split Q8_0 SOA x FP16 XMX DPAS.f16 (replaces scalar wmma16).
+// Grid: (ceil(N/16), 1, 1), Local: 128 (8 simd16 K-splits/N-tile, 8 KiB epilogue SLM).
+// Packs 2x uint4 raw signed-byte weights -> exact FP16, applying block scale d once after DPAS.
+inline uint ze_pack_i8_pair_f16(int lo, int hi) {
+  return (uint)ze_f32_to_f16((float)lo) | ((uint)ze_f32_to_f16((float)hi) << 16u);
+}
+
+inline int8 ze_unpack_u4_to_f16_b(uint4 w) {
+  char4 c0 = as_char4(w.x), c1 = as_char4(w.y), c2 = as_char4(w.z), c3 = as_char4(w.w);
+  return as_int8((uint8)(
+      ze_pack_i8_pair_f16(c0.x, c0.y), ze_pack_i8_pair_f16(c0.z, c0.w),
+      ze_pack_i8_pair_f16(c1.x, c1.y), ze_pack_i8_pair_f16(c1.z, c1.w),
+      ze_pack_i8_pair_f16(c2.x, c2.y), ze_pack_i8_pair_f16(c2.z, c2.w),
+      ze_pack_i8_pair_f16(c3.x, c3.y), ze_pack_i8_pair_f16(c3.z, c3.w)));
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_q8_0_wmma16_ks(
+    __global const uchar* w_qs, __global const ushort* w_d, int d_stride,
+    __global const ushort* x_f16, __global float* y,
+    int M, int N, int K, int add_res) {
+  int tr = (int)get_group_id(0);
+  int gn = (tr << 4) + ((int)get_local_id(0) & 15);
+  if ((tr << 4) >= N || M <= 0) return;
+  int sg = (int)get_local_id(0) >> 4;
+  int lane = (int)get_local_id(0) & 15;
+  int active = (gn < N);
+  int m_rem = min(16, M);
+  int m_max = M - 1;
+  int nblk = K >> 5;
+  __global const uint4* wq4 = active ? (__global const uint4*)(w_qs + (size_t)gn * (size_t)K) : 0;
+  __global const ushort* dr = active ? (w_d + (size_t)gn * (size_t)d_stride) : 0;
+  __local float s_red[8][128];
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+  if (active) {
+    __attribute__((opencl_unroll_hint(1)))
+    for (int b = sg; b < nblk; b += 8) {
+      float d = ze_f16_to_f32(dr[b]);
+      int8 b0 = ze_unpack_u4_to_f16_b(wq4[(b << 1) + 0]);
+      int8 b1 = ze_unpack_u4_to_f16_b(wq4[(b << 1) + 1]);
+      size_t k0 = (size_t)(b << 5);
+      #define _LD_F16_A8(R0, KO) as_short8((ushort8)( \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+0, m_max) * (size_t)K + (KO)), \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+1, m_max) * (size_t)K + (KO)), \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+2, m_max) * (size_t)K + (KO)), \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+3, m_max) * (size_t)K + (KO)), \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+4, m_max) * (size_t)K + (KO)), \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+5, m_max) * (size_t)K + (KO)), \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+6, m_max) * (size_t)K + (KO)), \
+          intel_sub_group_block_read_us(x_f16 + (size_t)min((R0)+7, m_max) * (size_t)K + (KO))))
+      float8 p0 = intel_sub_group_f16_f16_matrix_mad_k16(_LD_F16_A8(0, k0), b0, (float8)(0.0f));
+      p0 = intel_sub_group_f16_f16_matrix_mad_k16(_LD_F16_A8(0, k0 + 16u), b1, p0);
+      acc0 = fma((float8)(d), p0, acc0);
+      if (m_rem > 8) {
+        float8 p1 = intel_sub_group_f16_f16_matrix_mad_k16(_LD_F16_A8(8, k0), b0, (float8)(0.0f));
+        p1 = intel_sub_group_f16_f16_matrix_mad_k16(_LD_F16_A8(8, k0 + 16u), b1, p1);
+        acc1 = fma((float8)(d), p1, acc1);
+      }
+      #undef _LD_F16_A8
+    }
+  }
+  #define _RED_F16_8(ACC, OFF)                                                                \
+    do {                                                                                      \
+      s_red[sg][(0 << 4) + lane] = (ACC).s0; s_red[sg][(1 << 4) + lane] = (ACC).s1;           \
+      s_red[sg][(2 << 4) + lane] = (ACC).s2; s_red[sg][(3 << 4) + lane] = (ACC).s3;           \
+      s_red[sg][(4 << 4) + lane] = (ACC).s4; s_red[sg][(5 << 4) + lane] = (ACC).s5;           \
+      s_red[sg][(6 << 4) + lane] = (ACC).s6; s_red[sg][(7 << 4) + lane] = (ACC).s7;           \
+      barrier(CLK_LOCAL_MEM_FENCE);                                                           \
+      if (active && (OFF) + sg < m_rem) {                                                     \
+        float _s = 0.0f;                                                                      \
+        _Pragma("unroll")                                                                     \
+        for (int _k = 0; _k < 8; ++_k) _s += s_red[_k][(sg << 4) + lane];                     \
+        size_t _oi = (size_t)((OFF) + sg) * (size_t)N + (size_t)gn;                           \
+        y[_oi] = add_res ? (y[_oi] + _s) : _s;                                                \
+      }                                                                                       \
+      barrier(CLK_LOCAL_MEM_FENCE);                                                           \
+    } while (0)
+  _RED_F16_8(acc0, 0);
+  if (m_rem > 8) _RED_F16_8(acc1, 8);
+  #undef _RED_F16_8
+}
 
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_q8_0_wmma16(

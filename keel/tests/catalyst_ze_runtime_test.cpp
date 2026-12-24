@@ -772,6 +772,7 @@ void test_flight_recorder_and_watchdog() {
   assert(err.find("k_muse_fitq2_t3_dpas32") != std::string::npos);
 
   // Teardown on a faulted device skips driver calls (never hangs in libze teardown).
+  assert(!rt.kprof_enabled());
   const int sync_before_shutdown = st.fence_sync_calls;
   rt.destroy_sequence(seq);
   rt.destroy_module(mod);

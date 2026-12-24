@@ -589,6 +589,109 @@ __kernel void k_muse_gqa16_wmma_attn_gate(
   }
 }
 
+// Shared TQ4 -> packed FP16 tile loader & GQA online-softmax step helpers
+// (defined once above all attention callers: decode, flash-split, prefill FA2, shared-KV tree).
+inline void ze_tq4_unpack_pair_f16(uint kp, uint vp, float ksc, float vsc,
+                                  int tok, int u,
+                                  __local uint sK[16][65], __local ushort sV[16][132]) {
+  int d0 = u << 3;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    uint sh = (uint)(i << 3);
+    ushort k0 = ze_f32_to_f16(ze_tq4_centroid((kp >> sh) & 15u) * ksc);
+    ushort k1 = ze_f32_to_f16(ze_tq4_centroid((kp >> (sh + 4u)) & 15u) * ksc);
+    ushort v0 = ze_f32_to_f16(ze_tq4_centroid((vp >> sh) & 15u) * vsc);
+    ushort v1 = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh + 4u)) & 15u) * vsc);
+    sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
+    sV[tok][d0 + (i << 1) + 0] = v0;
+    sV[tok][d0 + (i << 1) + 1] = v1;
+  }
+}
+
+inline void ze_fa2_load_kv_tq4_bx(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
+    int tid, int n_thr,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  // 16 tokens x 64 bytes = 256 uint32 -> coalesced uint32 bursts (1/thr @ 256, 2/thr @ 128).
+  for (int idx = tid; idx < 256; idx += n_thr) {
+    int tok = idx >> 4;
+    int u = idx & 15;
+    int d0 = u << 3;
+    if (tok < cnt) {
+      int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+      __global const uchar* krow = kc + (size_t)st * (size_t)tq4_row_bytes;
+      __global const uchar* vrow = vc + (size_t)st * (size_t)tq4_row_bytes;
+      size_t sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+      float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + sc_off)));
+      float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + sc_off)));
+      uint kp = ((__global const uint*)(krow + (size_t)kvh * 64u))[u];
+      uint vp = ((__global const uint*)(vrow + (size_t)kvh * 64u))[u];
+      ze_tq4_unpack_pair_f16(kp, vp, ksc, vsc, tok, u, sK, sV);
+    } else {
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        sK[tok][(u << 2) + i] = 0u;
+        sV[tok][d0 + (i << 1) + 0] = 0u;
+        sV[tok][d0 + (i << 1) + 1] = 0u;
+      }
+    }
+  }
+}
+
+inline void ze_fa2_load_kv_tq4_bx256(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap, int tid,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  ze_fa2_load_kv_tq4_bx(kc, vc, t_base, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 256, sK, sV);
+}
+
+inline void ze_unpack_kv_f16_row(
+    __local const uint* sk_row, __local const ushort* sv_row,
+    int lane, float k[8], float v[8]) {
+  int u0 = lane << 2;
+  int d0 = lane << 3;
+  uint kp0 = sk_row[u0 + 0], kp1 = sk_row[u0 + 1], kp2 = sk_row[u0 + 2], kp3 = sk_row[u0 + 3];
+  k[0] = ze_f16_to_f32((ushort)(kp0 & 0xFFFFu)); k[1] = ze_f16_to_f32((ushort)(kp0 >> 16u));
+  k[2] = ze_f16_to_f32((ushort)(kp1 & 0xFFFFu)); k[3] = ze_f16_to_f32((ushort)(kp1 >> 16u));
+  k[4] = ze_f16_to_f32((ushort)(kp2 & 0xFFFFu)); k[5] = ze_f16_to_f32((ushort)(kp2 >> 16u));
+  k[6] = ze_f16_to_f32((ushort)(kp3 & 0xFFFFu)); k[7] = ze_f16_to_f32((ushort)(kp3 >> 16u));
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = ze_f16_to_f32(sv_row[d0 + i]);
+}
+
+inline void ze_gqa_head_step_regs(
+    const float q[8], const float k[8], const float v[8],
+    float* m, float* l, float o[8]) {
+  float d = q[0]*k[0] + q[1]*k[1] + q[2]*k[2] + q[3]*k[3]
+          + q[4]*k[4] + q[5]*k[5] + q[6]*k[6] + q[7]*k[7];
+  float sc = sub_group_reduce_add(d);
+  float nm = fmax(*m, sc);
+  float al = exp2(*m - nm);
+  float p = exp2(sc - nm);
+  *l = (*l) * al + p;
+  *m = nm;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) o[i] = fma(p, v[i], o[i] * al);
+}
+
+inline void ze_gqa16_f16_tile_accum(
+    __local const uint sK[16][65],
+    __local const ushort sV[16][132],
+    int count, int lane, int has0, int has1,
+    const float q0[8], const float q1[8],
+    float* m0, float* l0, float o0[8],
+    float* m1, float* l1, float o1[8]) {
+  for (int j = 0; j < count; ++j) {
+    float kv[8], vv[8];
+    ze_unpack_kv_f16_row(sK[j], sV[j], lane, kv, vv);
+    if (has0) ze_gqa_head_step_regs(q0, kv, vv, m0, l0, o0);
+    if (has1) ze_gqa_head_step_regs(q1, kv, vv, m1, l1, o1);
+  }
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
     __global const float* qkvg,
@@ -632,15 +735,13 @@ __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[4][128], sV[4][128];
-  for (int t = t_start; t < t_end; t += 4) {
-    int cnt = min(4, t_end - t);
-    for (int j = 0; j < cnt; ++j) {
-      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
-    }
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  for (int t = t_start; t < t_end; t += 16) {
+    int cnt = min(16, t_end - t);
+    ze_fa2_load_kv_tq4_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_f16_tile_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   __global float* om = out_f32 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u;
@@ -807,15 +908,13 @@ __kernel void k_muse_gqa16_flash_split_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[4][128], sV[4][128];
-  for (int t = t_start + s_lo; t < t_start + s_hi; t += 4) {
-    int cnt = min(4, (t_start + s_hi) - t);
-    for (int j = 0; j < cnt; ++j) {
-      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
-    }
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  for (int t = t_start + s_lo; t < t_start + s_hi; t += 16) {
+    int cnt = min(16, (t_start + s_hi) - t);
+    ze_fa2_load_kv_tq4_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_f16_tile_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (has0) {
@@ -970,45 +1069,6 @@ inline void ze_fa2_load_kv_fp16_bx256(
     }
     sK[tok][u] = kv;
     *((__local uint*)(&sV[tok][u << 1])) = vv;
-  }
-}
-
-inline void ze_fa2_load_kv_tq4_bx256(
-    __global const uchar* kc,
-    __global const uchar* vc,
-    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap, int tid,
-    __local uint sK[16][65], __local ushort sV[16][132]) {
-  // 16 tokens x 64 bytes = 256 uint32 -> EXACTLY 1 coalesced uint32 load per thread!
-  int tok = tid >> 4;
-  int u = tid & 15;
-  int d0 = u << 3;
-  if (tok < cnt) {
-    int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
-    __global const uchar* krow = kc + (size_t)st * (size_t)tq4_row_bytes;
-    __global const uchar* vrow = vc + (size_t)st * (size_t)tq4_row_bytes;
-    size_t sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
-    float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + sc_off)));
-    float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + sc_off)));
-    uint kp = ((__global const uint*)(krow + (size_t)kvh * 64u))[u];
-    uint vp = ((__global const uint*)(vrow + (size_t)kvh * 64u))[u];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      uint sh = (uint)(i << 3);
-      ushort k0 = ze_f32_to_f16(ze_tq4_centroid((kp >> sh) & 15u) * ksc);
-      ushort k1 = ze_f32_to_f16(ze_tq4_centroid((kp >> (sh + 4u)) & 15u) * ksc);
-      ushort v0 = ze_f32_to_f16(ze_tq4_centroid((vp >> sh) & 15u) * vsc);
-      ushort v1 = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh + 4u)) & 15u) * vsc);
-      sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
-      sV[tok][d0 + (i << 1) + 0] = v0;
-      sV[tok][d0 + (i << 1) + 1] = v1;
-    }
-  } else {
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      sK[tok][(u << 2) + i] = 0u;
-      sV[tok][d0 + (i << 1) + 0] = 0u;
-      sV[tok][d0 + (i << 1) + 1] = 0u;
-    }
   }
 }
 
@@ -1915,32 +1975,29 @@ inline void ze_tree_shared_accum_tile(
     __local float* rm, __local float* rl, float o[8][8]) {
   if (!valid_row || t_ok_mask == 0) return;
   int d0 = lane << 3;
-  int u0 = lane << 2;
-  __attribute__((opencl_unroll_hint(1)))
-  for (int h = 0; h < 8; ++h) {
-    int gh = h_half * 8 + h;
-    if (gh >= G) continue;
-    __global const float* qh = q_ptr + (size_t)gh * 128u + (size_t)d0;
-    float q0 = qh[0] * scale, q1 = qh[1] * scale, q2 = qh[2] * scale, q3 = qh[3] * scale;
-    float q4 = qh[4] * scale, q5 = qh[5] * scale, q6 = qh[6] * scale, q7 = qh[7] * scale;
-    float m = rm[h], l = rl[h];
-    for (int j = 0; j < cnt; ++j) {
-      if (((t_ok_mask >> j) & 1) == 0) continue;
-      uint kp0 = sK[j][u0 + 0], kp1 = sK[j][u0 + 1], kp2 = sK[j][u0 + 2], kp3 = sK[j][u0 + 3];
-      float d = q0 * ze_f16_to_f32((ushort)(kp0 & 0xFFFFu)) + q1 * ze_f16_to_f32((ushort)(kp0 >> 16u))
-              + q2 * ze_f16_to_f32((ushort)(kp1 & 0xFFFFu)) + q3 * ze_f16_to_f32((ushort)(kp1 >> 16u))
-              + q4 * ze_f16_to_f32((ushort)(kp2 & 0xFFFFu)) + q5 * ze_f16_to_f32((ushort)(kp2 >> 16u))
-              + q6 * ze_f16_to_f32((ushort)(kp3 & 0xFFFFu)) + q7 * ze_f16_to_f32((ushort)(kp3 >> 16u));
-      float sc = sub_group_reduce_add(d);
-      float nm = fmax(m, sc);
-      float al = exp2(m - nm);
-      float p = exp2(sc - nm);
-      l = l * al + p;
-      m = nm;
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) o[h][i] = fma(p, ze_f16_to_f32(sV[j][d0 + i]), o[h][i] * al);
+  float mr[8], lr[8];
+  #pragma unroll
+  for (int h = 0; h < 8; ++h) { mr[h] = rm[h]; lr[h] = rl[h]; }
+  // Token-outer loop unpacks each KV row ONCE across all 8 heads (8x fewer SLM reads & f16->f32!).
+  for (int j = 0; j < cnt; ++j) {
+    if (((t_ok_mask >> j) & 1) == 0) continue;
+    float kv[8], vv[8];
+    ze_unpack_kv_f16_row(sK[j], sV[j], lane, kv, vv);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int h = 0; h < 8; ++h) {
+      int gh = h_half * 8 + h;
+      if (gh >= G) continue;
+      __global const float* qh = q_ptr + (size_t)gh * 128u + (size_t)d0;
+      float4 qa = vload4(0, qh);
+      float4 qb = vload4(1, qh);
+      float q[8] = {qa.x * scale, qa.y * scale, qa.z * scale, qa.w * scale,
+                    qb.x * scale, qb.y * scale, qb.z * scale, qb.w * scale};
+      ze_gqa_head_step_regs(q, kv, vv, &mr[h], &lr[h], o[h]);
     }
-    if (lane == 0) { rm[h] = m; rl[h] = l; }
+  }
+  if (lane == 0) {
+    #pragma unroll
+    for (int h = 0; h < 8; ++h) { rm[h] = mr[h]; rl[h] = lr[h]; }
   }
 }
 

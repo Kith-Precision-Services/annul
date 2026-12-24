@@ -93,6 +93,19 @@ inline void ze_quant_q8_block32_wg256(
   }
 }
 
+// Zero-WG-barrier Q8_1 block-32 quantizer: each simd16 subgroup owns one full 32-element block.
+inline void ze_quant_q8_block32_sg16(
+    float y0, int act0, float y1, int act1, int lane,
+    __global char* out_qs_blk, __global float* out_qd_blk) {
+  float a = fmax(act0 ? fabs(y0) : 0.0f, act1 ? fabs(y1) : 0.0f);
+  float amax = sub_group_reduce_max(a);
+  float d = amax * (1.0f / 127.0f);
+  float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  if (act0) out_qs_blk[lane] = (char)clamp((int)rint(y0 * inv_d), -127, 127);
+  if (act1) out_qs_blk[16 + lane] = (char)clamp((int)rint(y1 * inv_d), -127, 127);
+  if (lane == 0) *out_qd_blk = d;
+}
+
 // ---------------------------------------------------------------------------
 // House TurboQuant FWHT-128 + TQ4 Lloyd-Max Helpers (Exact Match to turboquant_kv.hpp)
 // ---------------------------------------------------------------------------
@@ -364,10 +377,109 @@ __kernel void k_muse_post_res_pre_norm(
   int m = (int)get_group_id(0);
   if (m >= M) return;
   int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
   __local float s16[16];
+  __local float s_buf[8192];
 
   __global float* rm = res + (size_t)m * (size_t)D;
   __global const float* dm = delta + (size_t)m * (size_t)D;
+  __global float* tapm = tap_dst ? (tap_dst + (size_t)m * (size_t)tap_stride) : 0;
+  __global ushort* tap16m = tap_f16_dst ? (tap_f16_dst + (size_t)m * (size_t)tap_stride) : 0;
+  __global float* ym = out_f32 ? (out_f32 + (size_t)m * (size_t)D) : 0;
+  __global ushort* yf = out_f16 ? (out_f16 + (size_t)m * (size_t)D) : 0;
+  __global ushort* yb = out_bf16 ? (out_bf16 + (size_t)m * (size_t)D) : 0;
+  int nblk = D >> 5;
+  __global char* qsm = out_qs ? (out_qs + (size_t)m * (size_t)D) : 0;
+  __global float* qdm = out_qd ? (out_qd + (size_t)m * (size_t)nblk) : 0;
+
+  // Fast SLM-cached float4 path (1x global read of delta/res, 0 WG barriers in q8 loop!).
+  if (D <= 8192 && (D & 3) == 0) {
+    int d4 = D >> 2;
+    __global const float4* dm4 = (__global const float4*)dm;
+    __global float4* rm4 = (__global float4*)rm;
+    __global const float4* pw4 = (__global const float4*)post_w;
+    __local float4* sb4 = (__local float4*)s_buf;
+    float ss1 = 0.0f;
+    for (int i = tid; i < d4; i += 256) {
+      float4 d = dm4[i];
+      sb4[i] = d;
+      ss1 = fma(d.x, d.x, fma(d.y, d.y, fma(d.z, d.z, fma(d.w, d.w, ss1))));
+    }
+    float t1 = ze_wg256_sum(ss1, s16, tid);
+    float inv1 = rsqrt(t1 / (float)D + post_eps);
+
+    float ss2 = 0.0f;
+    for (int i = tid; i < d4; i += 256) {
+      float4 d = sb4[i];
+      float4 r = rm4[i];
+      float4 pw = pw4[i];
+      float4 h = r + d * inv1 * ((float4)(1.0f) + pw);
+      rm4[i] = h;
+      sb4[i] = h;
+      if (tapm) {
+        int c = i << 2;
+        vstore4(h, 0, tapm + c);
+      }
+      if (tap16m) {
+        int c = i << 2;
+        tap16m[c + 0] = ze_f32_to_f16(h.x);
+        tap16m[c + 1] = ze_f32_to_f16(h.y);
+        tap16m[c + 2] = ze_f32_to_f16(h.z);
+        tap16m[c + 3] = ze_f32_to_f16(h.w);
+      }
+      ss2 = fma(h.x, h.x, fma(h.y, h.y, fma(h.z, h.z, fma(h.w, h.w, ss2))));
+    }
+    if (!pre_w) return;
+    float t2 = ze_wg256_sum(ss2, s16, tid);
+    float inv2 = rsqrt(t2 / (float)D + pre_eps);
+
+    if (qsm && qdm) {
+      for (int c_base = 0; c_base < D; c_base += 512) {
+        int b0 = c_base + (sg << 5);
+        if (b0 >= D) break;
+        int c0 = b0 + lane;
+        int c1 = b0 + 16 + lane;
+        int a0 = (c0 < D);
+        int a1 = (c1 < D);
+        float y0 = 0.0f, y1 = 0.0f;
+        if (a0) {
+          float wv = pre_centered ? (1.0f + pre_w[c0]) : pre_w[c0];
+          y0 = s_buf[c0] * inv2 * wv;
+          if (ym) ym[c0] = y0;
+          if (yf) yf[c0] = ze_f32_to_f16(y0);
+          if (yb) yb[c0] = ze_f32_to_bf16_rn(y0);
+        }
+        if (a1) {
+          float wv = pre_centered ? (1.0f + pre_w[c1]) : pre_w[c1];
+          y1 = s_buf[c1] * inv2 * wv;
+          if (ym) ym[c1] = y1;
+          if (yf) yf[c1] = ze_f32_to_f16(y1);
+          if (yb) yb[c1] = ze_f32_to_bf16_rn(y1);
+        }
+        int blk = b0 >> 5;
+        ze_quant_q8_block32_sg16(y0, a0, y1, a1, lane, qsm + (size_t)blk * 32u, qdm + blk);
+      }
+    } else {
+      for (int i = tid; i < d4; i += 256) {
+        int c = i << 2;
+        float4 pw = vload4(0, pre_w + c);
+        float4 wv = pre_centered ? ((float4)(1.0f) + pw) : pw;
+        float4 y = sb4[i] * inv2 * wv;
+        if (ym) vstore4(y, 0, ym + c);
+        if (yf) {
+          yf[c + 0] = ze_f32_to_f16(y.x); yf[c + 1] = ze_f32_to_f16(y.y);
+          yf[c + 2] = ze_f32_to_f16(y.z); yf[c + 3] = ze_f32_to_f16(y.w);
+        }
+        if (yb) {
+          yb[c + 0] = ze_f32_to_bf16_rn(y.x); yb[c + 1] = ze_f32_to_bf16_rn(y.y);
+          yb[c + 2] = ze_f32_to_bf16_rn(y.z); yb[c + 3] = ze_f32_to_bf16_rn(y.w);
+        }
+      }
+    }
+    return;
+  }
+
   float ss1 = 0.0f;
   for (int c = tid; c < D; c += 256) {
     float d = dm[c];
@@ -376,8 +488,6 @@ __kernel void k_muse_post_res_pre_norm(
   float t1 = ze_wg256_sum(ss1, s16, tid);
   float inv1 = rsqrt(t1 / (float)D + post_eps);
 
-  __global float* tapm = tap_dst ? (tap_dst + (size_t)m * (size_t)tap_stride) : 0;
-  __global ushort* tap16m = tap_f16_dst ? (tap_f16_dst + (size_t)m * (size_t)tap_stride) : 0;
   float ss2 = 0.0f;
   for (int c = tid; c < D; c += 256) {
     float h = rm[c] + dm[c] * inv1 * (1.0f + post_w[c]);
@@ -391,14 +501,7 @@ __kernel void k_muse_post_res_pre_norm(
   float t2 = ze_wg256_sum(ss2, s16, tid);
   float inv2 = rsqrt(t2 / (float)D + pre_eps);
 
-  __global float* ym = out_f32 ? (out_f32 + (size_t)m * (size_t)D) : 0;
-  __global ushort* yf = out_f16 ? (out_f16 + (size_t)m * (size_t)D) : 0;
-  __global ushort* yb = out_bf16 ? (out_bf16 + (size_t)m * (size_t)D) : 0;
-  int nblk = D >> 5;
-  __global char* qsm = out_qs ? (out_qs + (size_t)m * (size_t)D) : 0;
-  __global float* qdm = out_qd ? (out_qd + (size_t)m * (size_t)nblk) : 0;
   int lim = (D + 255) & ~255;
-
   for (int c = tid; c < lim; c += 256) {
     int active = (c < D);
     float y = 0.0f;
