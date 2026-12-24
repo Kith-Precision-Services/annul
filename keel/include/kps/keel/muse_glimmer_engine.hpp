@@ -403,9 +403,12 @@ struct MuseMemoryStats {
   int32_t total_slots = 0;
   size_t offload_host_bytes = 0;
   size_t offload_ring_bytes = 0;
+  size_t offload_bounce_bytes = 0;
   int32_t gpu_layers_resident = 0;
   int32_t gpu_layers_offloaded = 0;
   int32_t offload_ring_slots = 0;
+  int32_t offload_bounce_slots = 0;
+  bool offload_bounce_active = false;
 };
 
 struct MuseSlotInfo {
@@ -829,9 +832,12 @@ class MuseGlimmerEngine {
       st.offload_ring_bytes += rbuf.size;
     }
     st.offload_host_bytes = offload_host_total_bytes_;
+    st.offload_bounce_bytes = offload_bounce_bytes_;
     st.gpu_layers_resident = cuda_gpu_layers_resident_;
     st.gpu_layers_offloaded = cuda_gpu_layers_offloaded_;
     st.offload_ring_slots = offload_ring_slots_;
+    st.offload_bounce_slots = offload_bounce_slots_;
+    st.offload_bounce_active = offload_bounce_mode_;
 #else
     st.gpu_layers_resident = (opts_.pp_layer_end >= 0)
                                  ? (opts_.pp_layer_end - opts_.pp_layer_start)
@@ -902,6 +908,20 @@ class MuseGlimmerEngine {
   [[nodiscard]] int32_t offload_ring_slots() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     return offload_ring_slots_;
+#else
+    return 0;
+#endif
+  }
+  [[nodiscard]] bool offload_bounce_active() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    return offload_bounce_mode_;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] int32_t offload_bounce_slots() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    return offload_bounce_slots_;
 #else
     return 0;
 #endif
@@ -6726,6 +6746,7 @@ class MuseGlimmerEngine {
   static constexpr uint64_t kOffloadNullOff = ~uint64_t{0};
   static constexpr uint64_t kCudaOffloadTempBase = 0x100000000ull;
   static constexpr int32_t kMaxCudaOffloadRingSlots = 4;
+  static constexpr int32_t kMaxCudaOffloadBounceSlots = 3;
 
   struct OffloadLayerLayout {
     std::array<uint64_t, kDevLayerVaCount> offs{};
@@ -6796,7 +6817,57 @@ class MuseGlimmerEngine {
     });
   }
 
+  [[nodiscard]] bool demote_offload_slabs_to_pageable_cuda(std::string& err) {
+    for (size_t j = 0; j < offload_host_slabs_.size(); ++j) {
+      if (!offload_host_slabs_[j].valid()) continue;
+      if (j >= offload_host_slab_is_pinned_.size() || !offload_host_slab_is_pinned_[j]) continue;
+      catalyst_cuda::CudaHostBuffer pg{};
+      const size_t sz = offload_host_slabs_[j].size;
+      if (!catalyst_cuda::detail::alloc_aligned_host_pageable(sz, pg, err)) {
+        return false;
+      }
+      std::memcpy(pg.ptr, offload_host_slabs_[j].ptr, sz);
+      cuda_->free_host_pinned(offload_host_slabs_[j]);
+      offload_host_slabs_[j] = pg;
+      offload_host_slab_is_pinned_[j] = 0u;
+    }
+    offload_bounce_mode_ = true;
+    return true;
+  }
+
+  [[nodiscard]] bool alloc_offload_host_slab_cuda(int32_t layer, size_t bytes, std::string& err) {
+    const size_t lidx = static_cast<size_t>(layer);
+    if (offload_host_slab_is_pinned_.size() < offload_host_slabs_.size()) {
+      offload_host_slab_is_pinned_.resize(offload_host_slabs_.size(), 0u);
+    }
+    const bool force_bounce =
+        (std::getenv("ANNUL_CUDA_OFFLOAD_FORCE_BOUNCE") != nullptr &&
+         std::getenv("ANNUL_CUDA_OFFLOAD_FORCE_BOUNCE")[0] == '1');
+    if (force_bounce) {
+      offload_bounce_mode_ = true;
+    }
+    if (!offload_bounce_mode_) {
+      std::string pin_err;
+      if (cuda_->alloc_host_pinned(bytes, offload_host_slabs_[lidx], pin_err)) {
+        offload_host_slab_is_pinned_[lidx] = 1u;
+        return true;
+      }
+      // Pinned allocation hit OS/WSL2 ceiling (e.g. dxgkrnl ~1.03 GiB cap): reclaim all
+      // pinned slabs into 4096B-aligned pageable RAM first so bounce buffers fit cleanly.
+      if (!demote_offload_slabs_to_pageable_cuda(err)) {
+        return false;
+      }
+    }
+    if (!catalyst_cuda::detail::alloc_aligned_host_pageable(bytes, offload_host_slabs_[lidx], err)) {
+      return false;
+    }
+    offload_host_slab_is_pinned_[lidx] = 0u;
+    return true;
+  }
+
   void cleanup_cuda_offload_state() noexcept {
+    // Always stop and join the pure-CPU bounce worker before touching any host or CUDA buffers.
+    offload_bounce_coord_.shutdown();
     if (cuda_) {
       std::string ignored;
       (void)cuda_->synchronize(ignored);
@@ -6805,17 +6876,34 @@ class MuseGlimmerEngine {
       }
       for (auto& ev : offload_ready_ev_) cuda_->destroy_event(ev);
       for (auto& ev : offload_done_ev_) cuda_->destroy_event(ev);
+      for (auto& ev : offload_bounce_h2d_done_ev_) cuda_->destroy_event(ev);
       cuda_->destroy_stream(offload_copy_stream_);
       for (auto& rbuf : offload_ring_bufs_) gpu_free(rbuf);
-      for (auto& hbuf : offload_host_slabs_) cuda_->free_host_pinned(hbuf);
+      for (auto& bbuf : offload_bounce_bufs_) cuda_->free_host_pinned(bbuf);
+      for (size_t i = 0; i < offload_host_slabs_.size(); ++i) {
+        if (i < offload_host_slab_is_pinned_.size() && offload_host_slab_is_pinned_[i]) {
+          cuda_->free_host_pinned(offload_host_slabs_[i]);
+        } else {
+          catalyst_cuda::detail::free_aligned_host_pageable(offload_host_slabs_[i]);
+        }
+      }
+    } else {
+      for (auto& hbuf : offload_host_slabs_) {
+        catalyst_cuda::detail::free_aligned_host_pageable(hbuf);
+      }
     }
     offload_ring_bufs_.clear();
     offload_host_slabs_.clear();
+    offload_host_slab_is_pinned_.clear();
     offload_host_slab_bytes_.clear();
     offload_layouts_.clear();
     offload_slot_owner_.fill(-1);
     offload_slot_has_done_ev_.fill(false);
+    offload_bounce_has_h2d_ev_.fill(false);
     offload_ring_slots_ = 0;
+    offload_bounce_slots_ = 0;
+    offload_bounce_bytes_ = 0u;
+    offload_bounce_mode_ = false;
     offload_slot_bytes_ = 0;
     offload_host_total_bytes_ = 0;
     cuda_gpu_layers_resident_ = 0;
@@ -6996,6 +7084,9 @@ class MuseGlimmerEngine {
     offload_ring_bufs_.resize(static_cast<size_t>(ring_slots));
     offload_slot_owner_.fill(-1);
     offload_slot_has_done_ev_.fill(false);
+    offload_bounce_has_h2d_ev_.fill(false);
+    offload_bounce_slots_ = 0;
+    offload_bounce_bytes_ = 0u;
 
     if (!cuda_->create_stream(offload_copy_stream_, err, catalyst_cuda::kCuStreamNonBlocking)) {
       cleanup_cuda_offload_state();
@@ -7009,13 +7100,73 @@ class MuseGlimmerEngine {
         return false;
       }
     }
+
+    if (offload_bounce_mode_) {
+      // All offloaded layers are in pageable RAM (0 pinned bytes held by slabs). Allocate up to
+      // min(ring_slots, 3) reusable pinned bounce slabs (~370-550 MiB, under WSL2's ~1.03 GiB cap),
+      // stepping down cleanly to 1 or 0 (direct pageable H2D fallback) if pinned budget is tighter.
+      const int32_t max_b = std::min<int32_t>(ring_slots, kMaxCudaOffloadBounceSlots);
+      for (int32_t b_try = max_b; b_try >= 1; --b_try) {
+        bool ok = true;
+        std::string pin_err;
+        for (int32_t b = 0; b < b_try; ++b) {
+          if (!cuda_->alloc_host_pinned(alloc_slot_b, offload_bounce_bufs_[static_cast<size_t>(b)], pin_err)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          offload_bounce_slots_ = b_try;
+          offload_bounce_bytes_ = static_cast<size_t>(b_try) * alloc_slot_b;
+          break;
+        }
+        for (int32_t b = 0; b < b_try; ++b) {
+          cuda_->free_host_pinned(offload_bounce_bufs_[static_cast<size_t>(b)]);
+        }
+      }
+      if (offload_bounce_slots_ > 0) {
+        for (int32_t b = 0; b < offload_bounce_slots_; ++b) {
+          if (!cuda_->create_event(
+                  offload_bounce_h2d_done_ev_[static_cast<size_t>(b)],
+                  err,
+                  catalyst_cuda::kCuEventDisableTiming)) {
+            cleanup_cuda_offload_state();
+            return false;
+          }
+        }
+        offload_bounce_coord_.init(offload_bounce_slots_);
+        std::fprintf(stderr,
+            "[annul_muse] CUDA layer offload bounce mode: %d layers in pageable host RAM (%.2f GiB), "
+            "%d pinned bounce slots (%.1f MiB pinned) with async CPU->pinned->VRAM overlap\n",
+            cuda_gpu_layers_offloaded_,
+            static_cast<double>(offload_host_total_bytes_) / (1024.0 * 1024.0 * 1024.0),
+            offload_bounce_slots_,
+            static_cast<double>(offload_bounce_bytes_) / (1024.0 * 1024.0));
+      } else {
+        std::fprintf(stderr,
+            "[annul_muse] CUDA layer offload bounce mode: %d layers in pageable host RAM (%.2f GiB), "
+            "0 pinned bounce slots (direct pageable H2D fallback)\n",
+            cuda_gpu_layers_offloaded_,
+            static_cast<double>(offload_host_total_bytes_) / (1024.0 * 1024.0 * 1024.0));
+      }
+    }
+
     cuda_offload_active_ = true;
     clear_graph_cache();
-    std::fprintf(stderr,
-        "[annul_muse] CUDA layer offload active: resident=%d/%d offloaded=%d ring=%d slots (%.1f MiB VRAM, %.2f GiB pinned host), CUDA graphs=off\n",
-        cuda_gpu_layers_resident_, n_layers, cuda_gpu_layers_offloaded_, offload_ring_slots_,
-        static_cast<double>(static_cast<size_t>(offload_ring_slots_) * alloc_slot_b) / (1024.0 * 1024.0),
-        static_cast<double>(offload_host_total_bytes_) / (1024.0 * 1024.0 * 1024.0));
+    if (!offload_bounce_mode_) {
+      std::fprintf(stderr,
+          "[annul_muse] CUDA layer offload active: resident=%d/%d offloaded=%d ring=%d slots (%.1f MiB VRAM, %.2f GiB pinned host), CUDA graphs=off\n",
+          cuda_gpu_layers_resident_, n_layers, cuda_gpu_layers_offloaded_, offload_ring_slots_,
+          static_cast<double>(static_cast<size_t>(offload_ring_slots_) * alloc_slot_b) / (1024.0 * 1024.0),
+          static_cast<double>(offload_host_total_bytes_) / (1024.0 * 1024.0 * 1024.0));
+    } else {
+      std::fprintf(stderr,
+          "[annul_muse] CUDA layer offload active: resident=%d/%d offloaded=%d ring=%d slots (%.1f MiB VRAM, %.2f GiB pageable host, %.1f MiB pinned bounce), CUDA graphs=off\n",
+          cuda_gpu_layers_resident_, n_layers, cuda_gpu_layers_offloaded_, offload_ring_slots_,
+          static_cast<double>(static_cast<size_t>(offload_ring_slots_) * alloc_slot_b) / (1024.0 * 1024.0),
+          static_cast<double>(offload_host_total_bytes_) / (1024.0 * 1024.0 * 1024.0),
+          static_cast<double>(offload_bounce_bytes_) / (1024.0 * 1024.0));
+    }
     return true;
   }
 
@@ -7042,16 +7193,72 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  [[nodiscard]] bool enqueue_offload_bounce_dma_cuda(
+      int32_t slot, int32_t layer, int32_t bounce_slot, std::string& err) {
+    const size_t sidx = static_cast<size_t>(slot);
+    const size_t lidx = static_cast<size_t>(layer);
+    const size_t bidx = static_cast<size_t>(bounce_slot);
+    if (offload_slot_has_done_ev_[sidx]) {
+      if (!cuda_->stream_wait_event(offload_copy_stream_, offload_done_ev_[sidx], err)) {
+        return false;
+      }
+    }
+    if (!cuda_->copy_h2d_async_on(
+            offload_ring_bufs_[sidx].dev.dev_void_ptr(),
+            offload_bounce_bufs_[bidx].ptr,
+            offload_host_slab_bytes_[lidx],
+            offload_copy_stream_,
+            err)) {
+      return false;
+    }
+    if (!cuda_->record_event(offload_bounce_h2d_done_ev_[bidx], offload_copy_stream_, err) ||
+        !cuda_->record_event(offload_ready_ev_[sidx], offload_copy_stream_, err)) {
+      return false;
+    }
+    offload_bounce_has_h2d_ev_[bidx] = true;
+    offload_slot_owner_[sidx] = layer;
+    return true;
+  }
+
   struct CudaOffloadForwardCtx {
     MuseGlimmerEngine* eng = nullptr;
     bool active = false;
+    bool bounce_active = false;
     int32_t P = 0;
     int32_t K = 0;
+    int32_t B = 0;
     std::vector<int32_t> ov;
     std::vector<int32_t> visit_to_p;
     std::vector<uint8_t> acquired;
     std::vector<uint8_t> released;
+    std::vector<uint8_t> dma_enqueued;
     bool failed = false;
+
+    [[nodiscard]] bool pump_bounce(std::string& err) {
+      if (!bounce_active) return true;
+      auto issue_dma = [this](int32_t slot, int32_t layer, int32_t bslot, std::string& e) -> bool {
+        return eng->enqueue_offload_bounce_dma_cuda(slot, layer, bslot, e);
+      };
+      return eng->offload_bounce_coord_.pump_ready(issue_dma, dma_enqueued, err);
+    }
+
+    [[nodiscard]] bool schedule_bounce(int32_t p, int32_t slot, int32_t layer, std::string& err) {
+      const int32_t b = p % B;
+      auto issue_dma = [this](int32_t s, int32_t l, int32_t bslot, std::string& e) -> bool {
+        return eng->enqueue_offload_bounce_dma_cuda(s, l, bslot, e);
+      };
+      auto wait_h2d = [this](int32_t bslot, std::string& e) -> bool {
+        const size_t bi = static_cast<size_t>(bslot);
+        if (!eng->offload_bounce_has_h2d_ev_[bi]) return true;
+        return eng->cuda_->synchronize_event(eng->offload_bounce_h2d_done_ev_[bi], e);
+      };
+      return eng->offload_bounce_coord_.schedule_copy(
+          p, slot, layer,
+          eng->offload_bounce_bufs_[static_cast<size_t>(b)].ptr,
+          eng->offload_host_slabs_[static_cast<size_t>(layer)].ptr,
+          eng->offload_host_slab_bytes_[static_cast<size_t>(layer)],
+          issue_dma, wait_h2d, dma_enqueued, err);
+    }
 
     template <typename VisitVec>
     bool begin(MuseGlimmerEngine* e, const VisitVec& visits, std::string& err) {
@@ -7070,12 +7277,32 @@ class MuseGlimmerEngine {
       P = static_cast<int32_t>(ov.size());
       if (P == 0) return true;
       K = eng->offload_ring_slots_;
+      B = eng->offload_bounce_slots_;
+      bounce_active = (eng->offload_bounce_mode_ && B > 0);
       acquired.assign(static_cast<size_t>(P), 0u);
       released.assign(static_cast<size_t>(P), 0u);
       active = true;
       const int32_t init_n = std::min(K, P);
-      for (int32_t p = 0; p < init_n; ++p) {
-        if (!eng->enqueue_offload_prefetch_cuda(p % K, ov[static_cast<size_t>(p)], err)) {
+      if (!bounce_active) {
+        for (int32_t p = 0; p < init_n; ++p) {
+          if (!eng->enqueue_offload_prefetch_cuda(p % K, ov[static_cast<size_t>(p)], err)) {
+            failed = true;
+            return false;
+          }
+        }
+      } else {
+        dma_enqueued.assign(static_cast<size_t>(P), 0u);
+        for (int32_t p = 0; p < init_n; ++p) {
+          if (!schedule_bounce(p, p % K, ov[static_cast<size_t>(p)], err)) {
+            failed = true;
+            return false;
+          }
+        }
+        // Kick off visit 0's async PCIe H2D immediately so it overlaps with resident prefix layers.
+        auto issue_dma = [this](int32_t s, int32_t l, int32_t bslot, std::string& e) -> bool {
+          return eng->enqueue_offload_bounce_dma_cuda(s, l, bslot, e);
+        };
+        if (!eng->offload_bounce_coord_.ensure_enqueued(0, issue_dma, dma_enqueued, err)) {
           failed = true;
           return false;
         }
@@ -7085,10 +7312,25 @@ class MuseGlimmerEngine {
 
     bool acquire_visit(int32_t li, std::string& err) {
       if (!active) return true;
+      if (bounce_active) {
+        if (!pump_bounce(err)) {
+          failed = true;
+          return false;
+        }
+      }
       const int32_t p = visit_to_p[static_cast<size_t>(li)];
       if (p < 0 || acquired[static_cast<size_t>(p)]) return true;
       const int32_t slot = p % K;
       const int32_t layer = ov[static_cast<size_t>(p)];
+      if (bounce_active) {
+        auto issue_dma = [this](int32_t s, int32_t l, int32_t bslot, std::string& e) -> bool {
+          return eng->enqueue_offload_bounce_dma_cuda(s, l, bslot, e);
+        };
+        if (!eng->offload_bounce_coord_.ensure_enqueued(p, issue_dma, dma_enqueued, err)) {
+          failed = true;
+          return false;
+        }
+      }
       if (!eng->cuda_->stream_wait_event(
               eng->cuda_->stream(), eng->offload_ready_ev_[static_cast<size_t>(slot)], err)) {
         failed = true;
@@ -7120,7 +7362,19 @@ class MuseGlimmerEngine {
       released[static_cast<size_t>(p)] = 1u;
       const int32_t next_p = p + K;
       if (next_p < P) {
-        if (!eng->enqueue_offload_prefetch_cuda(slot, ov[static_cast<size_t>(next_p)], err)) {
+        if (!bounce_active) {
+          if (!eng->enqueue_offload_prefetch_cuda(slot, ov[static_cast<size_t>(next_p)], err)) {
+            failed = true;
+            return false;
+          }
+        } else {
+          if (!schedule_bounce(next_p, slot, ov[static_cast<size_t>(next_p)], err)) {
+            failed = true;
+            return false;
+          }
+        }
+      } else if (bounce_active) {
+        if (!pump_bounce(err)) {
           failed = true;
           return false;
         }
@@ -7130,7 +7384,7 @@ class MuseGlimmerEngine {
 
     ~CudaOffloadForwardCtx() {
       if (!active || !eng || !eng->cuda_) return;
-      bool any_unreleased = failed;
+      bool any_unreleased = failed || (bounce_active && eng->offload_bounce_coord_.has_pending());
       if (!any_unreleased) {
         for (int32_t p = 0; p < P; ++p) {
           if (!released[static_cast<size_t>(p)]) { any_unreleased = true; break; }
@@ -7141,6 +7395,10 @@ class MuseGlimmerEngine {
         (void)eng->cuda_->synchronize(ignored);
         if (eng->offload_copy_stream_) {
           (void)eng->cuda_->synchronize_stream(eng->offload_copy_stream_, ignored);
+        }
+        if (bounce_active) {
+          eng->offload_bounce_coord_.reset_after_abort();
+          eng->offload_bounce_has_h2d_ev_.fill(false);
         }
         for (int32_t p = 0; p < P; ++p) {
           if (!released[static_cast<size_t>(p)]) {
@@ -7968,7 +8226,7 @@ class MuseGlimmerEngine {
       std::vector<size_t> layer_write_off(static_cast<size_t>(arch.n_layers), 0u);
       for (int32_t l = amuse_gpu_layers; l < arch.n_layers; ++l) {
         const size_t lb = std::max<size_t>(256u, amuse_layer_bytes[static_cast<size_t>(l)]);
-        if (!cuda_->alloc_host_pinned(lb, offload_host_slabs_[static_cast<size_t>(l)], err)) {
+        if (!alloc_offload_host_slab_cuda(l, lb, err)) {
           cleanup_cuda_offload_state();
           return false;
         }
@@ -8587,7 +8845,7 @@ class MuseGlimmerEngine {
       offload_host_slab_bytes_.assign(static_cast<size_t>(arch.n_layers), 0u);
       for (int32_t l = mixa_gpu_layers; l < arch.n_layers; ++l) {
         const size_t lb = std::max<size_t>(256u, layer_slab_bytes[static_cast<size_t>(l)]);
-        if (!cuda_->alloc_host_pinned(lb, offload_host_slabs_[static_cast<size_t>(l)], err)) {
+        if (!alloc_offload_host_slab_cuda(l, lb, err)) {
           cleanup_cuda_offload_state();
           return false;
         }
@@ -9357,7 +9615,7 @@ class MuseGlimmerEngine {
       offload_host_slab_bytes_.assign(static_cast<size_t>(arch_.n_layers), 0u);
       for (int32_t l = gpu_layers; l < arch_.n_layers; ++l) {
         const size_t lb = std::max<size_t>(256u, layer_slab_bytes[static_cast<size_t>(l)]);
-        if (!cuda_->alloc_host_pinned(lb, offload_host_slabs_[static_cast<size_t>(l)], err)) {
+        if (!alloc_offload_host_slab_cuda(l, lb, err)) {
           cleanup_cuda_offload_state();
           return false;
         }
@@ -23874,12 +24132,16 @@ class MuseGlimmerEngine {
   std::vector<DevLayer> dev_layers_;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
   bool cuda_offload_active_ = false;
+  bool offload_bounce_mode_ = false;
   int32_t cuda_gpu_layers_resident_ = 0;
   int32_t cuda_gpu_layers_offloaded_ = 0;
   int32_t offload_ring_slots_ = 0;
+  int32_t offload_bounce_slots_ = 0;
   size_t offload_slot_bytes_ = 0u;
+  size_t offload_bounce_bytes_ = 0u;
   size_t offload_host_total_bytes_ = 0u;
   std::vector<catalyst_cuda::CudaHostBuffer> offload_host_slabs_;
+  std::vector<uint8_t> offload_host_slab_is_pinned_;
   std::vector<size_t> offload_host_slab_bytes_;
   std::vector<OffloadLayerLayout> offload_layouts_;
   std::vector<GpuBuf> offload_ring_bufs_;
@@ -23888,6 +24150,10 @@ class MuseGlimmerEngine {
   std::array<catalyst_cuda::CUevent, kMaxCudaOffloadRingSlots> offload_done_ev_{};
   std::array<int32_t, kMaxCudaOffloadRingSlots> offload_slot_owner_{-1, -1, -1, -1};
   std::array<bool, kMaxCudaOffloadRingSlots> offload_slot_has_done_ev_{false, false, false, false};
+  std::array<catalyst_cuda::CudaHostBuffer, kMaxCudaOffloadBounceSlots> offload_bounce_bufs_{};
+  std::array<catalyst_cuda::CUevent, kMaxCudaOffloadBounceSlots> offload_bounce_h2d_done_ev_{};
+  std::array<bool, kMaxCudaOffloadBounceSlots> offload_bounce_has_h2d_ev_{false, false, false};
+  catalyst_cuda::detail::OffloadBounceCoordinator<kMaxCudaOffloadBounceSlots> offload_bounce_coord_;
 #endif
   std::deque<MuseSlotState> slots_;
   [[nodiscard]] size_t compute_logit_cap() const noexcept {
