@@ -125,16 +125,21 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
     }
     if (op == PpIpcOpcode::CloneSlot) {
       const bool from_snap = (c->flags & 1u) != 0u;
-      const bool ok = (c->slot_id == 7 && c->int_arg1 == 512 &&
-                       ((!from_snap && c->int_arg0 == 3) || (from_snap && c->u64_arg0 == 42u)));
+      const bool dst_ok = (c->slot_id == 7 || (c->slot_id == 8 && c->int_arg1 == 3021));
+      const bool len_ok = (c->int_arg1 == 512 || c->int_arg1 == 3021);
+      const bool src_ok = (!from_snap && c->int_arg0 == 3) ||
+                          (from_snap && ((c->u64_arg0 == 42u && c->int_arg1 == 512) ||
+                                         (c->u64_arg0 == 43u && c->int_arg1 == 3021)));
+      const bool ok = dst_ok && len_ok && src_ok;
       c->meta.slot_df_ctx_pos = ok ? c->int_arg1 : 0;
-      c->meta.df_synced_mask[0] = (ok && c->int_arg2 != 0) ? (1ull << 7) : 0ull;
+      c->meta.df_synced_mask[0] = (ok && c->int_arg2 != 0) ? (1ull << static_cast<uint32_t>(c->slot_id)) : 0ull;
       w.finish_cmd(seq, ok, ok ? "" : "bad CloneSlot");
       continue;
     }
     if (op == PpIpcOpcode::SavePrefixSnapshot) {
       // Simulate stage 1 failing to test coordinator rollback across all stages.
       const bool ok = (c->u64_arg0 == 42u && c->int_arg0 == 512) ||
+                      (c->u64_arg0 == 43u && c->int_arg0 == 3021) ||
                       (c->u64_arg0 == 99u && stage_idx != 1);
       w.finish_cmd(seq, ok, ok ? "" : "snapshot OOM on stage 1");
       continue;
@@ -191,6 +196,7 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
           }
           const auto* tap_in = reinterpret_cast<const uint16_t*>(w.edge_tap16(stage_idx - 1, buf_idx));
           c->meta.df_num_taps = static_cast<int32_t>(tap_in[0] ^ tap_in[1]);
+          c->meta.slot_df_ctx_pos = static_cast<int32_t>(c->taps_mode);
         }
       }
       w.finish_cmd(seq, true);
@@ -313,6 +319,51 @@ void test_three_stage_shm_handoff() {
         ci->flags = 1u;
       }
       assert(coord.call_parallel(all_stages, PpIpcOpcode::CloneSlot, 5000u, err));
+
+      // Save & clone prefix exceeding a 2560-token sliding-window ring cap (n_tok = 3021)
+      // into two slots, then run a B=2 ResumeSampled (taps_mode=2) batch with kWantTaps.
+      for (int32_t si : all_stages) {
+        auto* ci = coord.ctrl(si);
+        ci->slot_id = 3;
+        ci->int_arg0 = 3021;
+        ci->u64_arg0 = 43u;
+      }
+      assert(coord.call_parallel(all_stages, PpIpcOpcode::SavePrefixSnapshot, 5000u, err));
+      for (int32_t dst_slot : {7, 8}) {
+        for (int32_t si : all_stages) {
+          auto* ci = coord.ctrl(si);
+          ci->slot_id = dst_slot;
+          ci->int_arg0 = -1;
+          ci->int_arg1 = 3021;
+          ci->int_arg2 = 1;
+          ci->u64_arg0 = 43u;
+          ci->flags = 1u;
+        }
+        assert(coord.call_parallel(all_stages, PpIpcOpcode::CloneSlot, 5000u, err));
+        assert(coord.ctrl(2)->meta.slot_df_ctx_pos == 3021);
+        assert((coord.ctrl(2)->meta.df_synced_mask[0] & (1ull << static_cast<uint32_t>(dst_slot))) != 0ull);
+      }
+      {
+        const int32_t batch_toks[2] = {51, 52};
+        const int32_t batch_slots[2] = {7, 8};
+        for (int32_t si : all_stages) {
+          auto* ci = coord.ctrl(si);
+          ci->slot_id = -1;
+          ci->n_tokens = 2u;
+          ci->n_batch_slots = 2u;
+          ci->int_arg2 = 0;
+          ci->taps_mode = 2u;  // DFlashTaps::ResumeSampled
+          ci->flags = pp_flag::kWantTaps;
+          std::memcpy(coord.slice_base(si) + ci->tokens_off, batch_toks, sizeof(batch_toks));
+          std::memcpy(coord.slice_base(si) + ci->batch_slots_off, batch_slots, sizeof(batch_slots));
+          assert(coord.call(si, PpIpcOpcode::RunForward, 5000u, err));
+        }
+        const auto* c2_rs = coord.ctrl(2);
+        const auto* am_rs = reinterpret_cast<const int32_t*>(coord.slice_base(2) + c2_rs->argmax_off);
+        assert(am_rs[0] == 51 + 10 + 20 && am_rs[1] == 52 + 10 + 20);
+        assert(c2_rs->meta.df_num_taps == (0x1234 ^ 0x5678));
+        assert(c2_rs->meta.slot_df_ctx_pos == 2);
+      }
 
       // Partial snapshot failure (stage 1 OOM on snap_id=99) reports error and waits all peers.
       for (int32_t si : all_stages) {
