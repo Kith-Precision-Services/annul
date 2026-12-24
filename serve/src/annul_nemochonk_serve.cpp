@@ -8,6 +8,7 @@
 // 0.0 MiB, native Mistral 5 thinking/tool-call template & SSE streaming, and exact sampling.
 
 #include "kps/keel/nemochonk_aql_engine.hpp"
+#include "kps/keel/pixtral_vision_config.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
@@ -73,6 +74,8 @@ bool parse_kv_quant(std::string_view v, kps::keel::tq_kv::VellumKvQuantMode& out
 
 struct CliOptions {
   std::string model_path;
+  std::string vision_model_path;
+  int32_t vision_max_tokens{1024};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8145};
@@ -85,6 +88,7 @@ struct CliOptions {
   int32_t min_free_ram_mib{8192};
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
+  int32_t mtp_batch_depth{-1};  // -1 = auto (min(mtp_depth,1) for B>=2; 0..3 explicit override)
   int32_t warm_mtp_max_tokens{32};
   bool warm_mtp{true};
   bool elastic_kv{true};
@@ -115,6 +119,8 @@ void print_usage(const char* argv0) {
       << "Usage: " << argv0 << " --model <gguf-path> [options]\n"
       << "Options:\n"
       << "  --model <path>            Path to NemoChonk MXFP4+MTP GGUF\n"
+      << "  --vision-model <path>     Optional Pixtral BF16 vision safetensors (or dir)\n"
+      << "  --vision-max-tokens <N>   Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --hsaco <path>            Path to Catalyst-AQL nemochonk_gfx1151.hsaco\n"
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
@@ -204,6 +210,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       return true;
     } else if (arg == "--model") {
       opts.model_path = std::string(need_val(arg));
+    } else if (arg == "--vision-model") {
+      opts.vision_model_path = std::string(need_val(arg));
+    } else if (arg == "--vision-max-tokens") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 64 || n > 4096) {
+        err = "invalid --vision-max-tokens (expected 64..4096)";
+        return false;
+      }
+      opts.vision_max_tokens = static_cast<int32_t>(n);
     } else if (arg == "--hsaco") {
       opts.hsaco_path = std::string(need_val(arg));
     } else if (arg == "--host") {
@@ -254,6 +269,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 3) { err = "invalid --mtp-depth (0..3)"; return false; }
       opts.mtp_depth = static_cast<int32_t>(n);
+    } else if (arg == "--mtp-batch-depth") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < -1 || n > 3) { err = "invalid --mtp-batch-depth (-1..3)"; return false; }
+      opts.mtp_batch_depth = static_cast<int32_t>(n);
     } else if (arg == "--warm-mtp-tokens") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 4096) { err = "invalid --warm-mtp-tokens"; return false; }
@@ -449,9 +468,24 @@ struct SamplingParams {
   }
 };
 
-int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParams& sp, std::mt19937_64& rng) {
+struct SparseProbEntry {
+  int32_t id{0};
+  double p{0.0};
+};
+
+// Single source of truth for filtered, normalized sampling probabilities (reused by
+// sample_logits_host and exact lossless speculative rejection sampling).
+inline void build_filtered_probs(
+    const SamplingParams& sp,
+    std::span<const float> logits,
+    std::vector<SparseProbEntry>& out_probs,
+    int32_t& out_best_idx) {
+  out_probs.clear();
   const int32_t V = static_cast<int32_t>(logits.size());
-  if (V <= 0) return 0;
+  if (V <= 0) {
+    out_best_idx = 0;
+    return;
+  }
   int32_t best_idx = 0;
   double max_l = static_cast<double>(logits[0]);
   for (int32_t i = 1; i < V; ++i) {
@@ -461,13 +495,14 @@ int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParam
       best_idx = i;
     }
   }
+  out_best_idx = best_idx;
   if (sp.temperature <= 0.0 || sp.min_p >= 1.0 || !std::isfinite(max_l)) {
-    return best_idx;
+    out_probs.push_back(SparseProbEntry{best_idx, 1.0});
+    return;
   }
   const double inv_t = 1.0 / sp.temperature;
   std::vector<int32_t> cand;
   if (sp.min_p > 0.0) {
-    // p < min_p * max_p <=> exp((li - max_l) / T) < min_p (max_p unnormalized = exp(0) = 1.0).
     const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
     for (int32_t i = 0; i < V; ++i) {
       const double li = static_cast<double>(logits[static_cast<size_t>(i)]);
@@ -475,50 +510,255 @@ int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParam
         cand.push_back(i);
       }
     }
-    if (cand.empty()) return best_idx;
+    if (cand.empty()) {
+      out_probs.push_back(SparseProbEntry{best_idx, 1.0});
+      return;
+    }
   } else {
     cand.reserve(static_cast<size_t>(V));
     for (int32_t i = 0; i < V; ++i) {
       if (std::isfinite(logits[static_cast<size_t>(i)])) cand.push_back(i);
     }
-    if (cand.empty()) return best_idx;
+    if (cand.empty()) {
+      out_probs.push_back(SparseProbEntry{best_idx, 1.0});
+      return;
+    }
   }
-  auto cmp_desc = [&](int32_t a, int32_t b) { return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)]; };
+  auto cmp_desc = [&](int32_t a, int32_t b) {
+    return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)];
+  };
   if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < cand.size()) {
     std::partial_sort(cand.begin(), cand.begin() + sp.top_k, cand.end(), cmp_desc);
     cand.resize(static_cast<size_t>(sp.top_k));
   } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && cand.size() > 1) {
     std::sort(cand.begin(), cand.end(), cmp_desc);
   }
-  if (cand.size() == 1) return cand[0];
-  std::vector<double> probs(cand.size());
+  if (cand.size() == 1) {
+    out_probs.push_back(SparseProbEntry{cand[0], 1.0});
+    return;
+  }
+  out_probs.resize(cand.size());
   double sum = 0.0;
   for (size_t i = 0; i < cand.size(); ++i) {
     const double p = std::exp((static_cast<double>(logits[static_cast<size_t>(cand[i])]) - max_l) * inv_t);
-    probs[i] = p;
+    out_probs[i] = SparseProbEntry{cand[i], p};
     sum += p;
   }
-  if (sum <= 0.0 || !std::isfinite(sum)) return best_idx;
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{best_idx, 1.0});
+    return;
+  }
   size_t keep = cand.size();
   if (sp.top_p > 0.0 && sp.top_p < 1.0) {
     double cum = 0.0;
     for (size_t i = 0; i < cand.size(); ++i) {
-      cum += probs[i] / sum;
+      cum += out_probs[i].p / sum;
       if (cum >= sp.top_p) {
         keep = i + 1;
         break;
       }
     }
+    out_probs.resize(keep);
     sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) sum += probs[i];
+    for (const auto& e : out_probs) sum += e.p;
   }
-  std::uniform_real_distribution<double> u(0.0, sum);
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{best_idx, 1.0});
+    return;
+  }
+  const double inv_sum = 1.0 / sum;
+  for (auto& e : out_probs) e.p *= inv_sum;
+}
+
+// Builds exact same filtered probs from GPU-extracted sparse min_p candidates (falls back to full row on overflow).
+inline void build_filtered_probs_from_minp(
+    const SamplingParams& sp,
+    const kps::keel::NemoChonkAqlEngine::MinpRowData& row,
+    int32_t vocab_size,
+    std::vector<SparseProbEntry>& out_probs,
+    int32_t& out_best_idx) {
+  if (row.overflow != 0 && row.raw_full_row != nullptr) {
+    build_filtered_probs(sp, std::span<const float>(row.raw_full_row, static_cast<size_t>(vocab_size)),
+                         out_probs, out_best_idx);
+    return;
+  }
+  out_probs.clear();
+  out_best_idx = row.best_id;
+  const double max_l = static_cast<double>(row.max_logit);
+  if (sp.temperature <= 0.0 || sp.min_p >= 1.0 || !std::isfinite(max_l) || row.count <= 0) {
+    out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  const double inv_t = 1.0 / sp.temperature;
+  const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
+  std::vector<SparseProbEntry> cand;
+  cand.reserve(static_cast<size_t>(row.count));
+  std::vector<float> cand_logits;
+  cand_logits.reserve(static_cast<size_t>(row.count));
+  for (int32_t i = 0; i < row.count; ++i) {
+    const double li = static_cast<double>(row.logits[static_cast<size_t>(i)]);
+    if (std::isfinite(li) && li >= logit_floor && std::exp((li - max_l) * inv_t) >= sp.min_p) {
+      cand.push_back(SparseProbEntry{row.ids[static_cast<size_t>(i)], 0.0});
+      cand_logits.push_back(row.logits[static_cast<size_t>(i)]);
+    }
+  }
+  if (cand.empty()) {
+    out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  std::vector<size_t> order(cand.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  auto cmp_desc = [&](size_t a, size_t b) { return cand_logits[a] > cand_logits[b]; };
+  if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < order.size()) {
+    std::partial_sort(order.begin(), order.begin() + sp.top_k, order.end(), cmp_desc);
+    order.resize(static_cast<size_t>(sp.top_k));
+  } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && order.size() > 1) {
+    std::sort(order.begin(), order.end(), cmp_desc);
+  }
+  if (order.size() == 1) {
+    out_probs.push_back(SparseProbEntry{cand[order[0]].id, 1.0});
+    return;
+  }
+  out_probs.resize(order.size());
+  double sum = 0.0;
+  for (size_t i = 0; i < order.size(); ++i) {
+    const size_t oi = order[i];
+    const double p = std::exp((static_cast<double>(cand_logits[oi]) - max_l) * inv_t);
+    out_probs[i] = SparseProbEntry{cand[oi].id, p};
+    sum += p;
+  }
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  if (sp.top_p > 0.0 && sp.top_p < 1.0) {
+    double cum = 0.0;
+    size_t keep = order.size();
+    for (size_t i = 0; i < order.size(); ++i) {
+      cum += out_probs[i].p / sum;
+      if (cum >= sp.top_p) {
+        keep = i + 1;
+        break;
+      }
+    }
+    out_probs.resize(keep);
+    sum = 0.0;
+    for (const auto& e : out_probs) sum += e.p;
+  }
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  const double inv_sum = 1.0 / sum;
+  for (auto& e : out_probs) e.p *= inv_sum;
+}
+
+inline int32_t sample_from_sparse_probs(
+    const std::vector<SparseProbEntry>& probs, int32_t best_idx, std::mt19937_64& rng) {
+  if (probs.empty()) return best_idx;
+  if (probs.size() == 1) return probs[0].id;
+  std::uniform_real_distribution<double> u(0.0, 1.0);
   double r = u(rng);
-  for (size_t i = 0; i < keep; ++i) {
-    r -= probs[i];
-    if (r <= 0.0) return cand[i];
+  for (const auto& e : probs) {
+    r -= e.p;
+    if (r <= 0.0) return e.id;
   }
-  return cand[keep - 1];
+  return probs.back().id;
+}
+
+// Mathematically lossless speculative rejection sampling (Leviathan/Chen 2023):
+// accepts x ~ q with min(1, p(x)/q(x)), otherwise resamples from norm(max(0, p - q)).
+inline bool spec_verify_probs_exact(
+    const SamplingParams& sp,
+    const std::vector<SparseProbEntry>& p_probs,
+    int32_t best_idx,
+    int32_t draft_tok,
+    const std::vector<SparseProbEntry>& q_probs,
+    std::mt19937_64& rng,
+    int32_t& out_tok,
+    std::vector<SparseProbEntry>& scratch_diff) {
+  if (sp.temperature <= 0.0 || sp.min_p >= 1.0) {
+    out_tok = best_idx;
+    return draft_tok == best_idx;
+  }
+  auto lookup_prob = [](const std::vector<SparseProbEntry>& vec, int32_t id) -> double {
+    for (const auto& e : vec) {
+      if (e.id == id) return e.p;
+    }
+    return 0.0;
+  };
+  const double p_x = lookup_prob(p_probs, draft_tok);
+  const double q_x = lookup_prob(q_probs, draft_tok);
+  if (q_x <= 0.0) {
+    if (p_x > 0.0) {
+      out_tok = draft_tok;
+      return true;
+    }
+  } else if (p_x >= q_x) {
+    out_tok = draft_tok;
+    return true;
+  } else if (p_x > 0.0) {
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    if (u(rng) * q_x < p_x) {
+      out_tok = draft_tok;
+      return true;
+    }
+  }
+  scratch_diff.clear();
+  scratch_diff.reserve(p_probs.size());
+  double diff_sum = 0.0;
+  if (p_probs.size() * q_probs.size() > 1024u) {
+    std::vector<SparseProbEntry> q_sorted = q_probs;
+    std::sort(q_sorted.begin(), q_sorted.end(),
+              [](const SparseProbEntry& a, const SparseProbEntry& b) { return a.id < b.id; });
+    for (const auto& pe : p_probs) {
+      auto it = std::lower_bound(q_sorted.begin(), q_sorted.end(), pe.id,
+                                 [](const SparseProbEntry& a, int32_t id) { return a.id < id; });
+      const double qv = (it != q_sorted.end() && it->id == pe.id) ? it->p : 0.0;
+      const double rv = pe.p - qv;
+      if (rv > 0.0) {
+        scratch_diff.push_back(SparseProbEntry{pe.id, rv});
+        diff_sum += rv;
+      }
+    }
+  } else {
+    for (const auto& pe : p_probs) {
+      const double rv = pe.p - lookup_prob(q_probs, pe.id);
+      if (rv > 0.0) {
+        scratch_diff.push_back(SparseProbEntry{pe.id, rv});
+        diff_sum += rv;
+      }
+    }
+  }
+  if (diff_sum <= 0.0 || scratch_diff.empty()) {
+    out_tok = sample_from_sparse_probs(p_probs, best_idx, rng);
+    return false;
+  }
+  const double inv_sum = 1.0 / diff_sum;
+  for (auto& e : scratch_diff) e.p *= inv_sum;
+  out_tok = sample_from_sparse_probs(scratch_diff, best_idx, rng);
+  return false;
+}
+
+inline bool spec_verify_step_exact(
+    const SamplingParams& sp,
+    std::span<const float> target_logits,
+    int32_t draft_tok,
+    const std::vector<SparseProbEntry>& q_probs,
+    std::mt19937_64& rng,
+    int32_t& out_tok,
+    std::vector<SparseProbEntry>& scratch_p,
+    std::vector<SparseProbEntry>& scratch_diff) {
+  int32_t best_idx = 0;
+  build_filtered_probs(sp, target_logits, scratch_p, best_idx);
+  return spec_verify_probs_exact(sp, scratch_p, best_idx, draft_tok, q_probs, rng, out_tok, scratch_diff);
+}
+
+int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParams& sp, std::mt19937_64& rng) {
+  std::vector<SparseProbEntry> probs;
+  int32_t best_idx = 0;
+  build_filtered_probs(sp, logits, probs, best_idx);
+  return sample_from_sparse_probs(probs, best_idx, rng);
 }
 
 // Clean-room renderer matching Mistral 5 Nano's GGUF chat_template.
@@ -527,11 +767,15 @@ bool render_mistral5_request(
     int32_t default_max_tokens,
     kps::serve::RenderedPrompt& out_prompt,
     SamplingParams& out_sp,
-    std::string& out_err) {
+    std::string& out_err,
+    bool vision_enabled = false,
+    int32_t vision_max_tokens = 1024,
+    std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage>* out_images = nullptr) {
   namespace jw = kps::serve::native_json_wire;
   out_prompt.clear();
   out_sp = SamplingParams{};
   out_sp.max_tokens = default_max_tokens;
+  if (out_images) out_images->clear();
   try {
     auto root = jw::object(json_body);
     if (auto it = root.find("max_tokens"); it != root.end() && it->second != "null") {
@@ -793,6 +1037,43 @@ bool render_mistral5_request(
               sep.clear();
               had_text = true;
             }
+          } else if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+            if (role != "user" && role != "tool") {
+              throw std::runtime_error("Unsupported content for " + role);
+            }
+            if (!vision_enabled || !out_images) {
+              throw std::runtime_error("vision model is not loaded on this server");
+            }
+            std::string url;
+            if (auto it = p.find("image_url"); it != p.end() && it->second != "null") {
+              if (!it->second.empty() && it->second.front() == '"') {
+                url = jw::string(it->second);
+              } else if (!it->second.empty() && it->second.front() == '{') {
+                auto uobj = jw::object(it->second);
+                if (auto uit = uobj.find("url"); uit != uobj.end() && uit->second != "null") {
+                  url = jw::string(uit->second);
+                }
+              }
+            } else if (auto uit = p.find("url"); uit != p.end() && uit->second != "null") {
+              url = jw::string(uit->second);
+            }
+            std::vector<uint8_t> raw_bytes;
+            std::string derr;
+            if (!kps::keel::pixtral_vision::parse_pixtral_data_uri(url, raw_bytes, derr)) {
+              throw std::runtime_error(derr);
+            }
+            kps::keel::gemma4::ImageBuffer img;
+            if (!kps::keel::muse_vision::decode_image_bytes_muse(raw_bytes, img, derr)) {
+              throw std::runtime_error("failed to decode image: " + derr);
+            }
+            const auto vcfg = kps::keel::pixtral_vision::PixtralVisionConfig::DefaultNemoChonkNano();
+            auto pre = kps::keel::pixtral_vision::preprocess_pixtral_image(img, vcfg, vision_max_tokens);
+            const std::string markers =
+                kps::keel::pixtral_vision::build_pixtral_image_token_markers(pre.merged_h, pre.merged_w);
+            out_images->push_back(std::move(pre));
+            out.tmpl(sep).tmpl(markers);
+            sep.clear();
+            had_text = false;
           } else if (ptype == "thinking" && role == "assistant" && p.count("thinking") && p["thinking"] != "null") {
             out.tmpl("[THINK]").content(jw::string(p["thinking"]));
             bool closed = true;
@@ -1259,8 +1540,14 @@ struct NanoRequest {
   std::string id;
   int64_t created{0};
   std::vector<int32_t> prompt_tokens;
+  std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
+  std::vector<float> vision_embeds;
+  std::vector<int32_t> vision_rows;
+  bool vision_encoded{false};
   SamplingParams sp;
   std::function<bool()> transport_cancelled;
+
+  [[nodiscard]] bool has_vision() const noexcept { return !images.empty(); }
 
   std::atomic<bool> cancelled{false};
   std::mutex mu;
@@ -2039,12 +2326,14 @@ class NanoScheduler {
   std::shared_ptr<NanoRequest> submit(
       std::vector<int32_t> prompt_tokens,
       SamplingParams sp,
-      std::function<bool()> transport_cancelled) {
+      std::function<bool()> transport_cancelled,
+      std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images = {}) {
     auto req = std::make_shared<NanoRequest>();
     const uint64_t seq = next_req_id_.fetch_add(1, std::memory_order_relaxed);
     req->id = "chatcmpl-nc-" + std::to_string(seq);
     req->created = unix_now_s();
     req->prompt_tokens = std::move(prompt_tokens);
+    req->images = std::move(images);
     req->sp = std::move(sp);
     req->transport_cancelled = std::move(transport_cancelled);
     {
@@ -2091,6 +2380,10 @@ class NanoScheduler {
     oss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
         << "\",\"backend\":\"" << engine_.backend_name() << "\""
         << ",\"kv_quant\":\"" << engine_.kv_quant_name() << "\""
+        << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+        << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_depth\":" << (engine_.has_mtp() ? opts_.mtp_depth : 0)
         << ",\"solospec\":" << (engine_.has_solospec_adapter() ? "true" : "false")
@@ -2175,7 +2468,10 @@ class NanoScheduler {
            "\"tools\",\"tool_choice\",\"response_format\"]"
         << ",\"reasoning_efforts\":[\"low\",\"high\",\"max\"]"
         << ",\"supports_tools\":true,\"supports_stream\":true,\"supports_sampling\":true"
-        << ",\"supports_vision\":false,\"mtp_with_sampling\":false"
+        << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"mtp_with_sampling\":" << (engine_.has_mtp() ? "true" : "false")
+        << ",\"mtp_batched\":" << (engine_.supports_batched_mtp() ? "true" : "false")
+        << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
         << ",\"solospec_with_sampling\":true"
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false") << "}";
     return oss.str();
@@ -2201,6 +2497,7 @@ class NanoScheduler {
 
   struct SlotRuntime {
     SlotPhase phase{SlotPhase::Idle};
+    bool has_vision{false};
     std::vector<int32_t> cached_tokens;
     std::vector<int32_t> ckpt_tokens;
     std::vector<float> ckpt_logits;
@@ -2362,6 +2659,7 @@ class NanoScheduler {
     s.cached_tokens.clear();
     s.ckpt_tokens.clear();
     s.ckpt_logits.clear();
+    s.has_vision = false;
     s.phase = SlotPhase::Idle;
   }
 
@@ -2868,7 +3166,7 @@ class NanoScheduler {
 
   // Match full cached_tokens first; otherwise fall back to saved prompt-end GDP checkpoint
   // so stripped assistant thinking on Turn N+1 still reuses the entire prior prompt KV+GDP!
-  int32_t pick_slot_for(const std::vector<int32_t>& prompt, size_t& out_lcp, bool& out_use_ckpt) {
+  int32_t pick_slot_for(const std::vector<int32_t>& prompt, bool has_vision, size_t& out_lcp, bool& out_use_ckpt) {
     out_lcp = 0;
     out_use_ckpt = false;
     int32_t best_prefix_sid = -1;
@@ -2886,6 +3184,7 @@ class NanoScheduler {
           lru_time = s.last_active;
           lru_cached = static_cast<int32_t>(i);
         }
+        if (has_vision || s.has_vision) continue;
         const bool has_ckpt = engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0;
         const auto m = kps::serve::match_page(
             prompt, s.cached_tokens,
@@ -2972,7 +3271,7 @@ class NanoScheduler {
           }
           size_t lcp = 0;
           bool use_ckpt = false;
-          const int32_t sid = pick_slot_for(front->prompt_tokens, lcp, use_ckpt);
+          const int32_t sid = pick_slot_for(front->prompt_tokens, front->has_vision(), lcp, use_ckpt);
           if (sid < 0) break;
           auto req = std::move(front);
           queue_.pop_front();
@@ -2996,6 +3295,7 @@ class NanoScheduler {
           }
           s.total_requests++;
           s.req = std::move(req);
+          s.has_vision = s.req->has_vision();
           s.req->cached_tokens = lcp;
           s.req->speculative_active =
               engine_.has_solospec_adapter() || opts_.ink_prompt_reuse ||
@@ -3042,11 +3342,56 @@ class NanoScheduler {
           finish_slot(sid, "stop");
         } else {
         engine_.select_slot(sid);
+        std::string gerr;
+        bool vis_prep_ok = true;
+        if (s.req->has_vision() && !s.req->vision_encoded) {
+          if (!engine_.has_vision()) {
+            fail_slot(sid, "vision model is not loaded on this server", 400);
+            vis_prep_ok = false;
+          } else {
+            double vis_ms = 0.0;
+            if (!engine_.encode_vision_images(s.req->images, s.req->vision_embeds, vis_ms, gerr)) {
+              fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+              vis_prep_ok = false;
+            } else {
+              s.req->vision_rows.clear();
+              for (size_t i = 0; i < s.req->prompt_tokens.size(); ++i) {
+                if (s.req->prompt_tokens[i] == kps::keel::pixtral_vision::kPixtralImageTokenId) {
+                  s.req->vision_rows.push_back(static_cast<int32_t>(i));
+                }
+              }
+              const size_t expect_rows =
+                  s.req->vision_embeds.size() / static_cast<size_t>(engine_.arch().dim);
+              if (s.req->vision_rows.size() != expect_rows) {
+                fail_slot(sid, "image token count mismatch with encoded vision embeddings", 400);
+                vis_prep_ok = false;
+              } else {
+                s.req->prompt_ms += vis_ms;
+                s.req->vision_encoded = true;
+                std::cerr << "[annul_nemochonk] vision encoded " << s.req->images.size()
+                          << " image(s) -> " << expect_rows << " tokens in "
+                          << std::fixed << std::setprecision(1) << vis_ms << " ms\n";
+              }
+            }
+          }
+        }
+        if (vis_prep_ok) {
         const size_t rem = s.req->prompt_tokens.size() - s.prefill_off;
         const size_t chunk = std::min<size_t>(rem, static_cast<size_t>(opts_.prefill_chunk));
         const bool is_last = (s.prefill_off + chunk == s.req->prompt_tokens.size());
         std::span<const int32_t> cspan(s.req->prompt_tokens.data() + s.prefill_off, chunk);
-        std::string gerr;
+        std::vector<int32_t> c_vrows;
+        std::vector<float> c_vembeds;
+        kps::keel::VisionScatterView c_vview{};
+        if (s.req->has_vision()) {
+          kps::keel::VisionScatterView full_vview{
+              s.req->vision_embeds.data(),
+              s.req->vision_rows.data(),
+              static_cast<int32_t>(s.req->vision_rows.size())};
+          kps::keel::NemoChonkAqlEngine::slice_vision_scatter(
+              full_vview, static_cast<int32_t>(s.prefill_off), static_cast<int32_t>(chunk),
+              engine_.arch().dim, c_vrows, c_vembeds, c_vview);
+        }
         if (is_last) {
           enforce_memory_pressure(sid);
           const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
@@ -3061,10 +3406,14 @@ class NanoScheduler {
             logits = s.ckpt_logits;
             first_tok = s.ckpt_first_tok;
           } else {
-            ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+            ok = (c_vview.n_rows > 0)
+                     ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
+                     : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
             if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
               gerr.clear();
-              ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+              ok = (c_vview.n_rows > 0)
+                       ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
+                       : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
             }
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
@@ -3077,7 +3426,7 @@ class NanoScheduler {
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
             // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache,
             // with the logits there so the same prompt sent again is sampled without a prefill.
-            if (!whole_page && opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
+            if (!whole_page && !s.has_vision && opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
               s.ckpt_tokens = s.cached_tokens;
               s.ckpt_logits = logits;
               s.ckpt_first_tok = first_tok;
@@ -3099,10 +3448,14 @@ class NanoScheduler {
           enforce_memory_pressure(sid);
           std::vector<int32_t> dummy_am;
           const auto t_pp0 = std::chrono::steady_clock::now();
-          bool ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
+          bool ok = (c_vview.n_rows > 0)
+                        ? engine_.forward_trunk_multimodal(cspan, c_vview, 0, dummy_am, nullptr, gerr)
+                        : engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
           if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
             gerr.clear();
-            ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
+            ok = (c_vview.n_rows > 0)
+                     ? engine_.forward_trunk_multimodal(cspan, c_vview, 0, dummy_am, nullptr, gerr)
+                     : engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - t_pp0)
@@ -3114,6 +3467,7 @@ class NanoScheduler {
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
             s.prefill_off += chunk;
           }
+        }
         }
         }
         s.last_active = std::chrono::steady_clock::now();
@@ -3153,16 +3507,25 @@ class NanoScheduler {
             } else if (need_fallback_plain) {
               const bool wait_b4_plain = should_wait_b4_plain_for_fallback(
                   opts_.adaptive_b4, allow_solospec, s.b4_costs, b4_draft_ms);
-              if (!wait_b4_plain && s.req->sp.temperature <= 0.0 && !s.req->sp.needs_tool_enforcement() &&
+              if (!wait_b4_plain && !s.req->sp.needs_tool_enforcement() &&
                   engine_.has_mtp() && opts_.mtp_depth > 0) {
                 std::vector<int32_t> emitted;
                 kps::keel::NemoChonkStepStats st{};
                 const int32_t feed_tok = s.next_tok;
                 const auto t_mtp0 = std::chrono::steady_clock::now();
-                bool ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
-                if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
-                  gerr.clear();
+                bool ok = true;
+                if (s.req->sp.temperature <= 0.0) {
                   ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
+                  if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                    gerr.clear();
+                    ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
+                  }
+                } else {
+                  ok = decode_sampled_step_mtp_single(sid, opts_.mtp_depth, emitted, st, gerr);
+                  if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                    gerr.clear();
+                    ok = decode_sampled_step_mtp_single(sid, opts_.mtp_depth, emitted, st, gerr);
+                  }
                 }
                 if (!ok) {
                   fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
@@ -3246,45 +3609,80 @@ class NanoScheduler {
             if (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement()) any_sampled = true;
           }
           if (!run_sids.empty()) {
-            std::vector<int32_t> am;
-            std::vector<std::vector<float>> all_logits;
-            const auto t_bat0 = std::chrono::steady_clock::now();
-            bool ok = engine_.forward_decode_slots(run_sids, run_toks, am,
-                                                   any_sampled ? &all_logits : nullptr, gerr);
-            if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
-              gerr.clear();
-              ok = engine_.forward_decode_slots(run_sids, run_toks, am,
-                                                any_sampled ? &all_logits : nullptr, gerr);
+            const int32_t B = static_cast<int32_t>(run_sids.size());
+            int32_t bat_mtp_d = 0;
+            if (engine_.supports_batched_mtp() && opts_.mtp_depth > 0 && B >= 2) {
+              if (opts_.mtp_batch_depth >= 0) {
+                bat_mtp_d = std::min<int32_t>(opts_.mtp_batch_depth, 3);
+              } else {
+                bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
+              }
             }
-            if (!ok) {
-              const int code = is_oom_error(gerr) ? 507 : 500;
-              for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
-            } else {
-              const double bat_ms = std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - t_bat0)
-                                        .count();
-              if (run_sids.size() >= 2 && bat_ms > 0.0) {
-                const double step_tps = 1000.0 / bat_ms;
-                if (ema_batched_slot_tps_ <= 0.0) {
-                  ema_batched_slot_tps_ = step_tps;
-                  ema_batched_k_ = static_cast<double>(run_sids.size());
-                } else {
-                  ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
-                  ema_batched_k_ = 0.3 * static_cast<double>(run_sids.size()) + 0.7 * ema_batched_k_;
+            bool can_bat_mtp =
+                (bat_mtp_d > 0) &&
+                (static_cast<int64_t>(run_sids.size()) * static_cast<int64_t>(bat_mtp_d + 1) <=
+                 static_cast<int64_t>(opts_.max_batch));
+            if (can_bat_mtp) {
+              for (int32_t sid : run_sids) {
+                const auto& s = slots_[static_cast<size_t>(sid)];
+                if (s.req->sp.needs_tool_enforcement() ||
+                    engine_.slot_pos(sid) + bat_mtp_d + 2 > opts_.ctx) {
+                  can_bat_mtp = false;
+                  break;
                 }
               }
-              const double per_slot_ms = bat_ms / static_cast<double>(run_sids.size());
-              for (size_t i = 0; i < run_sids.size(); ++i) {
-                const int32_t sid = run_sids[i];
-                auto& s = slots_[static_cast<size_t>(sid)];
-                s.req->predicted_ms += per_slot_ms;
-                s.cached_tokens.push_back(run_toks[i]);
-                const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
-                const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
-                bool done_tok = false;
-                handle_emitted_token(sid, tok_out, done_tok);
-                if (!done_tok) s.next_tok = tok_out;
-                s.last_active = std::chrono::steady_clock::now();
+            }
+            if (can_bat_mtp) {
+              bool ok = decode_slots_with_mtp(run_sids, bat_mtp_d, gerr);
+              if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
+                gerr.clear();
+                ok = decode_slots_with_mtp(run_sids, bat_mtp_d, gerr);
+              }
+              if (!ok) {
+                const int code = is_oom_error(gerr) ? 507 : 500;
+                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
+              }
+            } else {
+              std::vector<int32_t> am;
+              std::vector<std::vector<float>> all_logits;
+              const auto t_bat0 = std::chrono::steady_clock::now();
+              bool ok = engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                     any_sampled ? &all_logits : nullptr, gerr);
+              if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
+                gerr.clear();
+                ok = engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                  any_sampled ? &all_logits : nullptr, gerr);
+              }
+              if (!ok) {
+                const int code = is_oom_error(gerr) ? 507 : 500;
+                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
+              } else {
+                const double bat_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - t_bat0)
+                                          .count();
+                if (run_sids.size() >= 2 && bat_ms > 0.0) {
+                  const double step_tps = 1000.0 / bat_ms;
+                  if (ema_batched_slot_tps_ <= 0.0) {
+                    ema_batched_slot_tps_ = step_tps;
+                    ema_batched_k_ = static_cast<double>(run_sids.size());
+                  } else {
+                    ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
+                    ema_batched_k_ = 0.3 * static_cast<double>(run_sids.size()) + 0.7 * ema_batched_k_;
+                  }
+                }
+                const double per_slot_ms = bat_ms / static_cast<double>(run_sids.size());
+                for (size_t i = 0; i < run_sids.size(); ++i) {
+                  const int32_t sid = run_sids[i];
+                  auto& s = slots_[static_cast<size_t>(sid)];
+                  s.req->predicted_ms += per_slot_ms;
+                  s.cached_tokens.push_back(run_toks[i]);
+                  const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+                  const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
+                  bool done_tok = false;
+                  handle_emitted_token(sid, tok_out, done_tok);
+                  if (!done_tok) s.next_tok = tok_out;
+                  s.last_active = std::chrono::steady_clock::now();
+                }
               }
             }
           }
@@ -3294,6 +3692,282 @@ class NanoScheduler {
       refresh_snapshot();
     }
     refresh_snapshot();
+  }
+
+  bool decode_sampled_step_mtp_single(
+      int32_t sid,
+      int32_t mtp_depth,
+      std::vector<int32_t>& emitted,
+      kps::keel::NemoChonkStepStats& stats,
+      std::string& err) {
+    emitted.clear();
+    stats = {};
+    auto& s = slots_[static_cast<size_t>(sid)];
+    const int32_t base_pos = engine_.active_pos();
+    const int32_t D_draft = std::clamp<int32_t>(mtp_depth, 1, 3);
+    if (base_pos + D_draft + 2 > opts_.ctx) {
+      std::vector<int32_t> am;
+      std::vector<float> logits;
+      const int32_t one[1] = {s.next_tok};
+      if (!engine_.forward_trunk(one, 1, am, &logits, err)) return false;
+      emitted.push_back(sample_logits_host(logits, s.req->sp, s.rng));
+      stats.tokens_emitted = 1;
+      return true;
+    }
+
+    std::vector<int32_t> draft_toks;
+    draft_toks.reserve(static_cast<size_t>(D_draft + 1));
+    draft_toks.push_back(s.next_tok);
+    std::vector<std::vector<SparseProbEntry>> draft_qs(static_cast<size_t>(D_draft));
+    int32_t prev_tok = s.next_tok;
+    int32_t m_pos = std::max(0, base_pos - 1);
+    bool use_trunk_h = true;
+    for (int32_t d = 0; d < D_draft; ++d) {
+      int32_t dummy_am = 0;
+      if (!engine_.forward_mtp_step_one(prev_tok, m_pos, use_trunk_h, dummy_am, &mtp_draft_logits_, err)) {
+        return false;
+      }
+      int32_t best_q = 0;
+      build_filtered_probs(s.req->sp, mtp_draft_logits_, draft_qs[static_cast<size_t>(d)], best_q);
+      const int32_t dtok = sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng);
+      draft_toks.push_back(dtok);
+      prev_tok = dtok;
+      m_pos += 1;
+      use_trunk_h = false;
+    }
+    stats.mtp_proposed = D_draft;
+
+    std::vector<int32_t> v_am;
+    std::vector<std::vector<float>> v_logits;
+    if (!engine_.verify_mtp_chain(draft_toks, v_am, &v_logits, err)) return false;
+
+    int32_t n_acc = 0;
+    bool hit_eog = false;
+    for (int32_t d = 0; d < D_draft; ++d) {
+      int32_t out_tok = 0;
+      const bool acc = spec_verify_step_exact(
+          s.req->sp, v_logits[static_cast<size_t>(d)],
+          draft_toks[static_cast<size_t>(d + 1)], draft_qs[static_cast<size_t>(d)],
+          s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+      emitted.push_back(out_tok);
+      if (acc) {
+        n_acc++;
+        if (kps::keel::is_eog(tok_, static_cast<uint64_t>(out_tok))) {
+          hit_eog = true;
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    if (n_acc == D_draft && !hit_eog) {
+      int32_t best_b = 0;
+      build_filtered_probs(s.req->sp, v_logits[static_cast<size_t>(D_draft)], mtp_scratch_p_, best_b);
+      emitted.push_back(sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng));
+    }
+    const int32_t n_keep = 1 + n_acc;
+    if (!engine_.rollback_mtp_chain(base_pos, n_keep, D_draft + 1, err)) return false;
+    stats.mtp_accepted = n_acc;
+    stats.tokens_emitted = static_cast<int32_t>(emitted.size());
+    return true;
+  }
+
+  bool decode_slots_with_mtp(
+      const std::vector<int32_t>& run_sids,
+      int32_t mtp_depth,
+      std::string& err) {
+    const int32_t B = static_cast<int32_t>(run_sids.size());
+    const int32_t D_draft = std::clamp<int32_t>(mtp_depth, 1, 3);
+    const int32_t W = 1 + D_draft;
+    const int32_t V = engine_.arch().vocab_size;
+
+    bool any_sampled = false;
+    bool use_gpu_minp = engine_.supports_minp_extract();
+    std::vector<int32_t> base_pos(static_cast<size_t>(B));
+    std::vector<int32_t> cur_toks(static_cast<size_t>(B));
+    std::vector<int32_t> m_pos(static_cast<size_t>(B));
+    std::vector<int32_t> flat_verify(static_cast<size_t>(B) * static_cast<size_t>(W));
+    std::vector<float> draft_deltas(static_cast<size_t>(B), 1.0f);
+    std::vector<float> verify_deltas(static_cast<size_t>(B) * static_cast<size_t>(W), 1.0f);
+    for (int32_t b = 0; b < B; ++b) {
+      const auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+      base_pos[static_cast<size_t>(b)] = engine_.slot_pos(run_sids[static_cast<size_t>(b)]);
+      cur_toks[static_cast<size_t>(b)] = s.next_tok;
+      m_pos[static_cast<size_t>(b)] = std::max(0, base_pos[static_cast<size_t>(b)] - 1);
+      flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W)] = s.next_tok;
+      if (s.req->sp.temperature > 0.0 && s.req->sp.min_p < 1.0) {
+        any_sampled = true;
+        if (s.req->sp.min_p > 0.0) {
+          const float delta = static_cast<float>(s.req->sp.temperature * std::log(s.req->sp.min_p) - 1e-4);
+          draft_deltas[static_cast<size_t>(b)] = delta;
+          for (int32_t w = 0; w < W; ++w) {
+            verify_deltas[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(w)] = delta;
+          }
+        } else {
+          use_gpu_minp = false;
+        }
+      }
+    }
+    if (!any_sampled) use_gpu_minp = false;
+
+    const auto t_bat0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<std::vector<SparseProbEntry>>> draft_qs(
+        static_cast<size_t>(D_draft), std::vector<std::vector<SparseProbEntry>>(static_cast<size_t>(B)));
+    std::vector<int32_t> d_am;
+    std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> d_minp, v_minp;
+    for (int32_t d = 0; d < D_draft; ++d) {
+      if (use_gpu_minp) {
+        if (!engine_.forward_mtp_slots_minp(
+                run_sids, cur_toks, m_pos, /*from_trunk_h=*/(d == 0),
+                draft_deltas, d_am, d_minp, err)) {
+          return false;
+        }
+      } else if (!engine_.forward_mtp_slots(
+                     run_sids, cur_toks, m_pos, /*from_trunk_h=*/(d == 0),
+                     d_am, any_sampled ? &mtp_draft_logits_ : nullptr, err)) {
+        return false;
+      }
+      for (int32_t b = 0; b < B; ++b) {
+        auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+        int32_t dtok = d_am[static_cast<size_t>(b)];
+        if (s.req->sp.temperature > 0.0 && s.req->sp.min_p < 1.0) {
+          int32_t best_q = 0;
+          if (use_gpu_minp) {
+            build_filtered_probs_from_minp(
+                s.req->sp, d_minp[static_cast<size_t>(b)], V,
+                draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)], best_q);
+          } else {
+            std::span<const float> row(
+                mtp_draft_logits_.data() + static_cast<size_t>(b) * static_cast<size_t>(V),
+                static_cast<size_t>(V));
+            build_filtered_probs(s.req->sp, row, draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)], best_q);
+          }
+          dtok = sample_from_sparse_probs(
+              draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)], best_q, s.draft_rng);
+        }
+        cur_toks[static_cast<size_t>(b)] = dtok;
+        flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] = dtok;
+        m_pos[static_cast<size_t>(b)] += 1;
+      }
+    }
+
+    std::vector<int32_t> v_am;
+    if (use_gpu_minp) {
+      if (!engine_.forward_verify_slots_minp(run_sids, flat_verify, W, verify_deltas, v_am, v_minp, err)) {
+        return false;
+      }
+    } else if (!engine_.forward_verify_slots(
+                   run_sids, flat_verify, W, v_am, any_sampled ? &mtp_verify_logits_ : nullptr, err)) {
+      return false;
+    }
+
+    std::vector<std::vector<int32_t>> emitted(static_cast<size_t>(B));
+    std::vector<int32_t> n_acc(static_cast<size_t>(B), 0);
+    std::vector<int32_t> n_keep(static_cast<size_t>(B), 1);
+    size_t total_emitted = 0;
+    for (int32_t b = 0; b < B; ++b) {
+      auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+      const bool sampled_slot = (s.req->sp.temperature > 0.0 && s.req->sp.min_p < 1.0);
+      bool hit_eog = false;
+      for (int32_t d = 0; d < D_draft; ++d) {
+        const size_t row_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d);
+        const int32_t dtok = flat_verify[row_idx + 1u];
+        int32_t out_tok = 0;
+        bool acc = false;
+        if (sampled_slot) {
+          if (use_gpu_minp) {
+            int32_t best_p = 0;
+            build_filtered_probs_from_minp(s.req->sp, v_minp[row_idx], V, mtp_scratch_p_, best_p);
+            acc = spec_verify_probs_exact(
+                s.req->sp, mtp_scratch_p_, best_p, dtok,
+                draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)],
+                s.rng, out_tok, mtp_scratch_diff_);
+          } else {
+            std::span<const float> row(
+                mtp_verify_logits_.data() + row_idx * static_cast<size_t>(V), static_cast<size_t>(V));
+            acc = spec_verify_step_exact(
+                s.req->sp, row, dtok, draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)],
+                s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+          }
+        } else {
+          out_tok = v_am[row_idx];
+          acc = (out_tok == dtok);
+        }
+        emitted[static_cast<size_t>(b)].push_back(out_tok);
+        if (acc) {
+          n_acc[static_cast<size_t>(b)]++;
+          if (kps::keel::is_eog(tok_, static_cast<uint64_t>(out_tok))) {
+            hit_eog = true;
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+      if (n_acc[static_cast<size_t>(b)] == D_draft && !hit_eog) {
+        const size_t bonus_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(D_draft);
+        int32_t bonus_tok = v_am[bonus_idx];
+        if (sampled_slot) {
+          int32_t best_b = 0;
+          if (use_gpu_minp) {
+            build_filtered_probs_from_minp(s.req->sp, v_minp[bonus_idx], V, mtp_scratch_p_, best_b);
+          } else {
+            std::span<const float> row(
+                mtp_verify_logits_.data() + bonus_idx * static_cast<size_t>(V), static_cast<size_t>(V));
+            build_filtered_probs(s.req->sp, row, mtp_scratch_p_, best_b);
+          }
+          bonus_tok = sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng);
+        }
+        emitted[static_cast<size_t>(b)].push_back(bonus_tok);
+      }
+      n_keep[static_cast<size_t>(b)] = 1 + n_acc[static_cast<size_t>(b)];
+      total_emitted += emitted[static_cast<size_t>(b)].size();
+    }
+
+    if (!engine_.rollback_verify_slots(run_sids, base_pos, W, n_keep, err)) return false;
+
+    const double bat_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t_bat0)
+                              .count();
+    if (B >= 2 && bat_ms > 0.0) {
+      const double avg_tok_per_slot = static_cast<double>(total_emitted) / static_cast<double>(B);
+      const double step_tps = (1000.0 * avg_tok_per_slot) / bat_ms;
+      if (ema_batched_slot_tps_ <= 0.0) {
+        ema_batched_slot_tps_ = step_tps;
+        ema_batched_k_ = static_cast<double>(B);
+      } else {
+        ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
+        ema_batched_k_ = 0.3 * static_cast<double>(B) + 0.7 * ema_batched_k_;
+      }
+    }
+    const double per_slot_ms = bat_ms / static_cast<double>(B);
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = run_sids[static_cast<size_t>(b)];
+      auto& s = slots_[static_cast<size_t>(sid)];
+      s.req->predicted_ms += per_slot_ms;
+      s.req->draft_proposed += static_cast<uint64_t>(D_draft);
+      s.req->draft_accepted += static_cast<uint64_t>(n_acc[static_cast<size_t>(b)]);
+      total_draft_proposed_.fetch_add(static_cast<uint64_t>(D_draft), std::memory_order_relaxed);
+      total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_acc[static_cast<size_t>(b)]), std::memory_order_relaxed);
+      const size_t base_f = static_cast<size_t>(b) * static_cast<size_t>(W);
+      for (int32_t k = 0; k < n_keep[static_cast<size_t>(b)]; ++k) {
+        s.cached_tokens.push_back(flat_verify[base_f + static_cast<size_t>(k)]);
+      }
+      bool done_tok = false;
+      for (int32_t tid : emitted[static_cast<size_t>(b)]) {
+        handle_emitted_token(sid, tid, done_tok);
+        if (done_tok) break;
+      }
+      if (!done_tok && !emitted[static_cast<size_t>(b)].empty()) {
+        s.next_tok = emitted[static_cast<size_t>(b)].back();
+      }
+      const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
+      if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
+        forget_page(sid);
+      }
+      s.last_active = std::chrono::steady_clock::now();
+    }
+    return true;
   }
 
   kps::keel::NemoChonkAqlEngine& engine_;
@@ -3316,6 +3990,10 @@ class NanoScheduler {
   double ema_batched_slot_tps_{0.0};
   double ema_batched_k_{0.0};
   std::vector<float> flat_verify_logits_;
+  std::vector<float> mtp_draft_logits_;
+  std::vector<float> mtp_verify_logits_;
+  std::vector<SparseProbEntry> mtp_scratch_p_;
+  std::vector<SparseProbEntry> mtp_scratch_diff_;
 
   mutable std::mutex stats_mu_;
   Snapshot snap_{};
@@ -4055,9 +4733,126 @@ int run_self_test() {
                  !can_admit_active(32, 32, 0, 0.0, 5.0, 16.0),
                  "min_slot_tps=0 disables dynamic throttle up to slots_cap")) return 1;
     }
+
+    // Exact lossless speculative rejection sampling (model-card temp=1.0, top_p=1.0, min_p=0.005)
+    {
+      CliOptions o_mb{};
+      std::string e_mb;
+      const char* argv_mb[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-batch-depth", "2"};
+      if (!check(parse_cli(5, const_cast<char**>(argv_mb), o_mb, e_mb) && o_mb.mtp_batch_depth == 2,
+                 "--mtp-batch-depth parses cleanly")) return 1;
+
+      SamplingParams sp_mc{};
+      sp_mc.temperature = 1.0;
+      sp_mc.top_p = 1.0;
+      sp_mc.min_p = 0.005;
+      // Target puts mass on {0, 1, 2, 3}; draft is badly mismatched & puts mass on {1, 2, 4} (disjoint {0,3} vs {4}!)
+      const std::vector<float> t_logits = {2.0f, 1.5f, 0.5f, -0.5f, -20.0f, -20.0f};
+      const std::vector<float> q_logits = {-20.0f, 2.2f, -0.3f, -20.0f, 1.0f, -20.0f};
+      std::vector<SparseProbEntry> p_true, q_true, sp_p, sp_diff;
+      int32_t bp = 0, bq = 0;
+      build_filtered_probs(sp_mc, t_logits, p_true, bp);
+      build_filtered_probs(sp_mc, q_logits, q_true, bq);
+      std::vector<double> expected(6, 0.0);
+      for (const auto& e : p_true) expected[static_cast<size_t>(e.id)] = e.p;
+
+      std::mt19937_64 drng(12345), vrng(67890);
+      std::vector<int64_t> counts(6, 0);
+      constexpr int64_t kTrials = 100000;
+      for (int64_t i = 0; i < kTrials; ++i) {
+        const int32_t dtok = sample_from_sparse_probs(q_true, bq, drng);
+        int32_t out = -1;
+        (void)spec_verify_step_exact(sp_mc, t_logits, dtok, q_true, vrng, out, sp_p, sp_diff);
+        counts[static_cast<size_t>(out)]++;
+      }
+      double max_err = 0.0;
+      for (size_t v = 0; v < 6; ++v) {
+        const double emp = static_cast<double>(counts[v]) / static_cast<double>(kTrials);
+        max_err = std::max(max_err, std::fabs(emp - expected[v]));
+      }
+      if (!check(counts[4] == 0 && counts[5] == 0 && max_err < 0.008,
+                 "spec_verify_step_exact reproduces target distribution exactly (max_err < 0.008)")) return 1;
+
+      // Greedy edge case
+      SamplingParams sp_g{};
+      sp_g.temperature = 0.0;
+      int32_t out_g = -1;
+      const bool acc_hit = spec_verify_step_exact(sp_g, t_logits, 0, q_true, vrng, out_g, sp_p, sp_diff);
+      const bool acc_miss = spec_verify_step_exact(sp_g, t_logits, 1, q_true, vrng, out_g, sp_p, sp_diff);
+      if (!check(acc_hit && !acc_miss && out_g == 0,
+                 "spec_verify_step_exact handles greedy exact accept/reject")) return 1;
+    }
   }
 
-  std::cout << "[annul_nemochonk_serve] --self-test PASSED (CLI, --kv-quant, #66777, SoloSpec tree/trie/B4, #67230)\n";
+  // 5. Pixtral Vision config, CLI flags, early reject, 2D axial RoPE, patch merge & token grid
+  {
+    CliOptions o_vis{};
+    std::string e_vis;
+    const char* argv_vis[] = {
+        "annul_nemochonk_serve", "--model", "m.gguf",
+        "--vision-model", "/tmp/vis.safetensors", "--vision-max-tokens", "512"};
+    if (!check(parse_cli(7, const_cast<char**>(argv_vis), o_vis, e_vis) &&
+               o_vis.vision_model_path == "/tmp/vis.safetensors" &&
+               o_vis.vision_max_tokens == 512,
+               "--vision-model and --vision-max-tokens parse")) return 1;
+    CliOptions o_vbad{};
+    const char* argv_vbad[] = {
+        "annul_nemochonk_serve", "--model", "m.gguf", "--vision-max-tokens", "16"};
+    if (!check(!parse_cli(5, const_cast<char**>(argv_vbad), o_vbad, e_vis),
+               "invalid --vision-max-tokens rejected")) return 1;
+
+    // Early reject image_url when vision is disabled (before base64 decode / subprocess)
+    kps::serve::RenderedPrompt vp;
+    SamplingParams vsp{};
+    std::string verr;
+    const std::string img_body =
+        "{\"messages\":[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"text\",\"text\":\"read\"},"
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,NOTVALID\"}}]}]}";
+    if (!check(!render_mistral5_request(img_body, 128, vp, vsp, verr, /*vision_enabled=*/false) &&
+               verr.find("vision model is not loaded") != std::string::npos,
+               "image_url rejected before base64 decode when vision disabled")) return 1;
+
+    // Exact native Mistral Pixtral interleaved 2D axial RoPE check: [S, 64]
+    const auto vcfg = kps::keel::pixtral_vision::PixtralVisionConfig::DefaultNemoChonkNano();
+    std::vector<float> rcos, rsin;
+    kps::keel::pixtral_vision::build_pixtral_rope_tables(4, 6, vcfg, rcos, rsin);
+    if (!check(rcos.size() == 24u * 64u && rsin.size() == 24u * 64u, "pixtral rope shape")) return 1;
+    // Patch (0, 0): all cos=1, sin=0
+    if (!check(std::fabs(rcos[0] - 1.0f) < 1e-6f && std::fabs(rsin[0]) < 1e-6f &&
+               std::fabs(rcos[32] - 1.0f) < 1e-6f && std::fabs(rsin[32]) < 1e-6f,
+               "pixtral rope (0,0) identity")) return 1;
+    // Patch (2, 3) = index 2*6 + 3 = 15: verify h uses theta^(-4k/128), w uses theta^(-(4k+2)/128)
+    const size_t p15 = 15u * 64u;
+    const float exp_h1 = 2.0f / std::pow(10000.0f, 4.0f / 128.0f);
+    const float exp_w1 = 3.0f / std::pow(10000.0f, 6.0f / 128.0f);
+    if (!check(std::fabs(rcos[p15 + 1] - std::cos(exp_h1)) < 1e-5f &&
+               std::fabs(rsin[p15 + 1] - std::sin(exp_h1)) < 1e-5f &&
+               std::fabs(rcos[p15 + 32 + 1] - std::cos(exp_w1)) < 1e-5f &&
+               std::fabs(rsin[p15 + 32 + 1] - std::sin(exp_w1)) < 1e-5f,
+               "pixtral 2D axial rope exact interleaved frequencies")) return 1;
+
+    // 2x2 patch merge F.unfold gather order
+    const auto midx = kps::keel::pixtral_vision::build_pixtral_patch_merge_src_indices(4, 6, 2);
+    if (!check(midx.size() == 2u * 3u * 4u &&
+               midx[0] == 0 && midx[1] == 1 && midx[2] == 6 && midx[3] == 7 &&
+               midx[4] == 2 && midx[5] == 3 && midx[6] == 8 && midx[7] == 9 &&
+               midx[12] == 12 && midx[13] == 13 && midx[14] == 18 && midx[15] == 19,
+               "pixtral 2x2 patch merge src indices")) return 1;
+
+    // Image token grid markers
+    const std::string mk = kps::keel::pixtral_vision::build_pixtral_image_token_markers(2, 3);
+    if (!check(mk == "[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]",
+               "pixtral image token grid markers")) return 1;
+
+    // Resize bounds & unit-28 alignment
+    const auto [th, tw] = kps::keel::pixtral_vision::smart_resize_pixtral(3000, 1500, vcfg, 512);
+    if (!check(th % 28 == 0 && tw % 28 == 0 && th <= 1540 && tw <= 1540 &&
+               (th / 28) * (tw / 28) <= 512,
+               "pixtral smart_resize alignment and caps")) return 1;
+  }
+
+  std::cout << "[annul_nemochonk_serve] --self-test PASSED (CLI, --kv-quant, #66777, SoloSpec tree/trie/B4, #67230, Pixtral vision)\n";
   return 0;
 }
 
@@ -4104,6 +4899,15 @@ int main(int argc, char** argv) {
   if (!engine.load_model(opts.model_path, err)) {
     std::cerr << "[annul_nemochonk] load_model failed: " << err << "\n";
     return 1;
+  }
+  if (!opts.vision_model_path.empty()) {
+    if (!engine.load_vision_model(opts.vision_model_path, opts.vision_max_tokens, err)) {
+      std::cerr << "[annul_nemochonk] load_vision_model failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_nemochonk] loaded Pixtral vision ("
+              << (engine.vision_weights_bytes() >> 20)
+              << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
   }
 
   if (!opts.solospec_adapter_path.empty()) {
@@ -4193,10 +4997,17 @@ int main(int argc, char** argv) {
       kps::serve::ChatPathResult res{};
       kps::serve::RenderedPrompt prompt;
       SamplingParams sp{};
+      std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
       std::string perr;
-      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt, sp, perr)) {
+      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt, sp, perr,
+                                   engine.has_vision(), opts.vision_max_tokens, &images)) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}";
+        return res;
+      }
+      if (!images.empty() && !engine.has_vision()) {
+        res.http_status = 400;
+        res.body = "{\"error\":{\"message\":\"vision model is not loaded on this server\"}}";
         return res;
       }
       if (!tok.loaded || !tok.encode_ready) {
@@ -4224,7 +5035,8 @@ int main(int argc, char** argv) {
       ptoks.reserve(u64_toks.size());
       for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));
 
-      auto nreq = sched.submit(std::move(ptoks), std::move(sp), std::move(http_req.transport_cancelled));
+      auto nreq = sched.submit(std::move(ptoks), std::move(sp), std::move(http_req.transport_cancelled),
+                               std::move(images));
       if (nreq->sp.stream) {
         res.http_status = 200;
         res.stream = std::make_shared<NanoSseStream>(nreq, [&sched]() { sched.wake(); });

@@ -1395,5 +1395,509 @@ int main() {
     test_r3_kernel_parity(shards, hsaco_env);
     test_gate2_regressions(hsaco_env);
   }
+
+#if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+    (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL)
+  // 8. Native Zero-LDS FITQ2 ("FM2E" / "FTQ2") GPU kernel parity (t2p5 + t3 + t3p5 + pruned live_dim)
+  run_isolated([&]() {
+    const auto fq_gguf = build_fitq2_nemochonk_gguf();
+    std::vector<std::span<const uint8_t>> fq_shards = {
+        std::span<const uint8_t>(fq_gguf.data(), fq_gguf.size())};
+
+    // 8a. Loader binding check
+    auto bundle = HearthGgufBundle::from_memory_shards(fq_shards);
+    auto w = NemoChonkGgufLoader::bind(bundle);
+    assert(w.blocks[1].is_fitq2_moe && w.blocks[2].is_fitq2_moe);
+    assert(w.arch.expert_hidden_dim == 256);
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    // 8b. Direct Metal GPU kernel vs CPU decode_tile_f32_host reference parity on ALL 8 experts!
+    {
+      catalyst_metal::MetalDevice dev;
+      catalyst_metal::MetalModule mod;
+      std::string merr;
+      assert(dev.init(0, merr));
+      assert(mod.load_default_directory(dev, merr));
+      const catalyst_metal::MetalKernelInfo* kprep = nullptr;
+      const catalyst_metal::MetalKernelInfo* kw1 = nullptr;
+      const catalyst_metal::MetalKernelInfo* kw2 = nullptr;
+      const catalyst_metal::MetalKernelInfo* ksort = nullptr;
+      const catalyst_metal::MetalKernelInfo* kgrp = nullptr;
+      assert(mod.resolve("k_ncm_fitq2_prep_act", kprep, merr));
+      assert(mod.resolve("k_ncm_fitq2_moe_w1_crelu2", kw1, merr));
+      assert(mod.resolve("k_ncm_fitq2_moe_w2_accum", kw2, merr));
+      assert(mod.resolve("k_ncm_moe_group_sort", ksort, merr));
+      assert(mod.resolve("k_ncm_fitq2_moe_grouped", kgrp, merr));
+
+      const auto& up_tv = w.blocks[1].ffn_up_exps;
+      const auto& dn_tv = w.blocks[1].ffn_down_exps;
+      constexpr int32_t M = 2, K_LAT = 128, MAX_H = 256, TOPK = 4, N_EXP = 8;
+      catalyst_metal::MetalUmaAlloc b_w1, b_w2, b_x, b_ids, b_wts, b_act, b_out, b_out_grp;
+      catalyst_metal::MetalUmaAlloc b_rot, b_sum, b_goff, b_gm, b_gslot, b_gw;
+      assert(dev.alloc_shared(up_tv.n_bytes, b_w1, merr));
+      assert(dev.alloc_shared(dn_tv.n_bytes, b_w2, merr));
+      assert(dev.alloc_shared(M * K_LAT * sizeof(float), b_x, merr));
+      assert(dev.alloc_shared(M * TOPK * sizeof(int32_t), b_ids, merr));
+      assert(dev.alloc_shared(M * TOPK * sizeof(float), b_wts, merr));
+      assert(dev.alloc_shared(M * TOPK * MAX_H * sizeof(uint16_t), b_act, merr));
+      assert(dev.alloc_shared(M * TOPK * K_LAT * sizeof(float), b_out, merr));
+      assert(dev.alloc_shared(M * TOPK * K_LAT * sizeof(float), b_out_grp, merr));
+      assert(dev.alloc_shared(M * TOPK * MAX_H * sizeof(uint16_t), b_rot, merr));
+      assert(dev.alloc_shared(M * TOPK * sizeof(float), b_sum, merr));
+      assert(dev.alloc_shared((N_EXP + 1) * sizeof(int32_t), b_goff, merr));
+      assert(dev.alloc_shared(M * TOPK * sizeof(int32_t), b_gm, merr));
+      assert(dev.alloc_shared(M * TOPK * sizeof(int32_t), b_gslot, merr));
+      assert(dev.alloc_shared(M * TOPK * sizeof(float), b_gw, merr));
+      std::memcpy(b_w1.host_ptr, up_tv.data, up_tv.n_bytes);
+      std::memcpy(b_w2.host_ptr, dn_tv.data, dn_tv.n_bytes);
+
+      std::mt19937 rng(42u);
+      std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+      auto* xp = static_cast<float*>(b_x.host_ptr);
+      for (int i = 0; i < M * K_LAT; ++i) xp[i] = ud(rng);
+      auto* idp = static_cast<int32_t*>(b_ids.host_ptr);
+      auto* wtp = static_cast<float*>(b_wts.host_ptr);
+      // Cover ALL 8 experts across M=2 x TOPK=4 (all 3 codes t2p5/t3/t3p5 + pruned & full live_dims!)
+      for (int i = 0; i < M * TOPK; ++i) {
+        idp[i] = i;
+        wtp[i] = 0.25f + 0.1f * static_cast<float>(i);
+      }
+
+      struct PrepArgs {
+        uint64_t fm2e_blob, X_f32, X_h16, topk_ids, X_rot_out, X_sum_out;
+        int32_t M, top_k, K_stride, is_f32_in;
+      } ap1{b_w1.gpu_addr, b_x.gpu_addr, 0u, b_ids.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, M, TOPK, K_LAT, 1},
+        ap2{b_w2.gpu_addr, 0u, b_act.gpu_addr, b_ids.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, M, TOPK, MAX_H, 0};
+      struct W1Args {
+        uint64_t fm2e_blob, X_rot, X_sum, topk_ids, act_out;
+        int32_t M, top_k, max_N, K;
+        float clamp_scale;
+      } a1{b_w1.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, b_ids.gpu_addr, b_act.gpu_addr,
+           M, TOPK, MAX_H, K_LAT, 16.0f};
+      struct W2Args {
+        uint64_t fm2e_blob, X_rot, X_sum, topk_ids, topk_weights, lat_partial;
+        int32_t M, top_k, N, max_K;
+      } a2{b_w2.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, b_ids.gpu_addr, b_wts.gpu_addr, b_out.gpu_addr,
+           M, TOPK, K_LAT, MAX_H};
+      struct SortArgs {
+        uint64_t topk_ids, topk_w, g_off, g_m, g_slot, g_w;
+        int32_t M, E, top_k;
+      } asort{b_ids.gpu_addr, b_wts.gpu_addr, b_goff.gpu_addr, b_gm.gpu_addr, b_gslot.gpu_addr, b_gw.gpu_addr, M, N_EXP, TOPK};
+      struct GrpArgs {
+        uint64_t fm2e_blob, X_rot, X_sum, g_off, g_m, g_slot, g_w, act_out, lat_partial;
+        int32_t top_k, N_stride, K_stride;
+        float clamp_scale;
+      } ag1{b_w1.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, b_goff.gpu_addr, b_gm.gpu_addr, b_gslot.gpu_addr, b_gw.gpu_addr,
+            b_act.gpu_addr, 0u, TOPK, MAX_H, K_LAT, 16.0f},
+        ag2{b_w2.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, b_goff.gpu_addr, b_gm.gpu_addr, b_gslot.gpu_addr, b_gw.gpu_addr,
+            0u, b_out_grp.gpu_addr, TOPK, K_LAT, MAX_H, 0.0f};
+
+      catalyst_metal::MetalBurstBuilder burst(dev);
+      assert(burst.begin(merr));
+      assert(burst.push(*kprep, TOPK, M, 1, 256, 1, 1, &ap1, sizeof(ap1), true, merr));
+      assert(burst.push(*kw1, static_cast<uint32_t>((MAX_H + 31) / 32), TOPK, M, 128, 1, 1, &a1, sizeof(a1), true, merr));
+      assert(burst.push(*kprep, TOPK, M, 1, 256, 1, 1, &ap2, sizeof(ap2), true, merr));
+      assert(burst.push(*kw2, static_cast<uint32_t>((K_LAT + 15) / 16), TOPK, M, 128, 1, 1, &a2, sizeof(a2), true, merr));
+      // Also test Grouped AMX path on the exact same inputs!
+      assert(burst.push(*ksort, 1, 1, 1, 256, 1, 1, &asort, sizeof(asort), true, merr));
+      assert(burst.push(*kprep, TOPK, M, 1, 256, 1, 1, &ap1, sizeof(ap1), true, merr));
+      assert(burst.push(*kgrp, static_cast<uint32_t>((MAX_H + 63) / 64), N_EXP, 1, 256, 1, 1, &ag1, sizeof(ag1), true, merr));
+      assert(burst.push(*kprep, TOPK, M, 1, 256, 1, 1, &ap2, sizeof(ap2), true, merr));
+      assert(burst.push(*kgrp, static_cast<uint32_t>((K_LAT + 63) / 64), N_EXP, 1, 256, 1, 1, &ag2, sizeof(ag2), true, merr));
+      assert(burst.submit_and_wait(merr));
+
+      // Exact CPU reference using muse_fitq2::decode_tile_f32_host
+      auto cpu_fm2e_mv = [](const GgufTensorView& tv, int32_t eid, const float* x, float* y, bool is_w1, uint32_t max_out) {
+        Fm2eExpertEntry ent{};
+        std::memcpy(&ent, tv.data + 16u + static_cast<size_t>(eid) * 32u, 32u);
+        const uint8_t* ftq = tv.data + ent.byte_offset;
+        muse_fitq2::Fitq2TensorHeader hdr{};
+        muse_fitq2::Fitq2BlobLayout lay{};
+        assert(muse_fitq2::parse_fitq2_header(ftq, ent.byte_len, hdr, lay));
+        std::vector<float> xr(hdr.cols, 0.0f);
+        const uint8_t* suh = ftq + lay.suh_off;
+        for (uint32_t c = 0; c < hdr.cols; ++c) {
+          float xv = (!is_w1 && c >= ent.live_dim) ? 0.0f : x[c];
+          if ((hdr.flags & muse_fitq2::kFitq2FlagHasSuhHad128) && ((suh[c >> 3u] >> (c & 7u)) & 1u)) xv = -xv;
+          xr[c] = xv;
+        }
+        if (hdr.flags & muse_fitq2::kFitq2FlagHasSuhHad128) {
+          for (uint32_t sb = 0; sb < hdr.cols; sb += 128u) {
+            for (uint32_t st = 1u; st < 128u; st <<= 1u) {
+              for (uint32_t i = 0; i < 128u; i += st * 2u) {
+                for (uint32_t j = 0; j < st; ++j) {
+                  float a = xr[sb + i + j], b = xr[sb + i + j + st];
+                  xr[sb + i + j] = a + b;
+                  xr[sb + i + j + st] = a - b;
+                }
+              }
+            }
+            for (uint32_t i = 0; i < 128u; ++i) xr[sb + i] *= 0.08838834764831845f;
+          }
+        }
+        std::fill(y, y + max_out, 0.0f);
+        const uint32_t* tiles = reinterpret_cast<const uint32_t*>(ftq + lay.tiles_off);
+        const float* s_eff = reinterpret_cast<const float*>(ftq + lay.scales_off);
+        float tf[256];
+        for (uint32_t rt = 0; rt < (hdr.rows >> 4u); ++rt) {
+          for (uint32_t ct = 0; ct < (hdr.cols >> 4u); ++ct) {
+            muse_fitq2::decode_tile_f32_host(hdr, tiles + (rt * (hdr.cols >> 4u) + ct) * hdr.tile_words, s_eff + rt * 16u, tf);
+            for (uint32_t lr = 0; lr < 16u; ++lr) {
+              float acc = 0.0f;
+              for (uint32_t lc = 0; lc < 16u; ++lc) acc += tf[lr * 16u + lc] * xr[ct * 16u + lc];
+              y[rt * 16u + lr] += acc;
+            }
+          }
+        }
+        if (is_w1) {
+          for (uint32_t r = ent.live_dim; r < max_out; ++r) y[r] = 0.0f;
+        }
+      };
+
+      const auto* gpu_out = static_cast<const float*>(b_out.host_ptr);
+      const auto* grp_out = static_cast<const float*>(b_out_grp.host_ptr);
+      std::vector<float> cpu_all, gpu_all, grp_all;
+      for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < TOPK; ++k) {
+          const int eid = idp[m * TOPK + k];
+          const float wk = wtp[m * TOPK + k];
+          std::vector<float> h(MAX_H, 0.0f), o(K_LAT, 0.0f);
+          cpu_fm2e_mv(up_tv, eid, xp + m * K_LAT, h.data(), true, MAX_H);
+          for (float& v : h) {
+            const float r = std::max(0.0f, v);
+            v = 16.0f * std::tanh((r * r) / 16.0f);
+          }
+          cpu_fm2e_mv(dn_tv, eid, h.data(), o.data(), false, K_LAT);
+          for (int j = 0; j < K_LAT; ++j) {
+            cpu_all.push_back(o[j] * wk);
+            gpu_all.push_back(gpu_out[(m * TOPK + k) * K_LAT + j]);
+            grp_all.push_back(grp_out[(m * TOPK + k) * K_LAT + j]);
+          }
+        }
+      }
+      const float md = max_abs_diff_vec(gpu_all, cpu_all);
+      const float cs = cosine_similarity_vec(gpu_all, cpu_all);
+      const float md_g = max_abs_diff_vec(grp_all, cpu_all);
+      const float cs_g = cosine_similarity_vec(grp_all, cpu_all);
+      std::printf("[PASS] FITQ2 FM2E Metal decode vs CPU parity: cos=%.6f max_diff=%.3e | AMX grouped: cos=%.6f max_diff=%.3e\n",
+                  cs, md, cs_g, md_g);
+      assert(cs >= 0.9999f && md < 1e-2f);
+      assert(cs_g >= 0.9999f && md_g < 1e-2f);
+      dev.free_shared(b_w1); dev.free_shared(b_w2); dev.free_shared(b_x); dev.free_shared(b_ids);
+      dev.free_shared(b_wts); dev.free_shared(b_act); dev.free_shared(b_out); dev.free_shared(b_out_grp);
+      dev.free_shared(b_rot); dev.free_shared(b_sum); dev.free_shared(b_goff);
+      dev.free_shared(b_gm); dev.free_shared(b_gslot); dev.free_shared(b_gw);
+      mod.unload();
+      dev.shutdown();
+    }
+#elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    // 8b. Direct Catalyst-AQL gfx1151 GPU kernel vs CPU decode_tile_f32_host parity on ALL 8 experts!
+    {
+      catalyst::KfdRuntime kfd;
+      catalyst::HsacoModule mod{};
+      std::string kerr;
+      assert(kfd.init(kerr));
+      const std::string hp = hsaco_env ? std::string(hsaco_env) : std::string("nemochonk_gfx1151.hsaco");
+      assert(kfd.load_hsaco_file(hp, mod, kerr));
+      auto find_k = [&](std::string_view name) -> const catalyst::AqlKernelInfo* {
+        for (const auto& ki : mod.parsed.kernels) {
+          if (ki.name == name || (ki.name.size() > name.size() && ki.name.compare(0, name.size(), name) == 0 && ki.name[name.size()] == '.')) {
+            return &ki;
+          }
+        }
+        assert(false && "missing FITQ2 AQL kernel");
+        return nullptr;
+      };
+      const auto* kprep = find_k("k_nc_fitq2_prep_act");
+      const auto* kw1   = find_k("k_nc_fitq2_moe_w1_crelu2");
+      const auto* kw2   = find_k("k_nc_fitq2_moe_w2_accum");
+      const auto* ksort = find_k("k_nc_fitq2_group_sort");
+      const auto* kgrp  = find_k("k_nc_fitq2_moe_iu8_grouped_m16");
+      const auto* kbs   = find_k("k_nc_fitq2_moe_iu8_block_shared");
+
+      const auto& up_tv = w.blocks[1].ffn_up_exps;
+      const auto& dn_tv = w.blocks[1].ffn_down_exps;
+      constexpr int32_t M = 2, K_LAT = 128, MAX_H = 256, TOPK = 4, N_EXP = 8;
+      catalyst::KfdBuffer b_w1{}, b_w2{}, b_x{}, b_ids{}, b_wts{}, b_act{}, b_out{}, b_out_grp{}, b_out_bs{};
+      catalyst::KfdBuffer b_q8{}, b_ds{}, b_goff{}, b_gact{}, b_gm{}, b_gslot{}, b_gw{}, b_ids_bs{};
+      auto alloc_u = [&](size_t bytes, catalyst::KfdBuffer& buf) {
+        assert(kfd.alloc_coherent_uma(std::max<size_t>(4096u, bytes), 4096u, buf, kerr));
+      };
+      alloc_u(up_tv.n_bytes, b_w1);
+      alloc_u(dn_tv.n_bytes, b_w2);
+      alloc_u(M * K_LAT * sizeof(float), b_x);
+      alloc_u(M * TOPK * sizeof(int32_t), b_ids);
+      alloc_u(M * TOPK * sizeof(int32_t), b_ids_bs);
+      alloc_u(M * TOPK * sizeof(float), b_wts);
+      alloc_u(M * TOPK * MAX_H * sizeof(uint16_t), b_act);
+      alloc_u(M * TOPK * K_LAT * sizeof(float), b_out);
+      alloc_u(M * TOPK * K_LAT * sizeof(float), b_out_grp);
+      alloc_u(M * TOPK * K_LAT * sizeof(float), b_out_bs);
+      alloc_u(M * TOPK * MAX_H * sizeof(int8_t), b_q8);
+      alloc_u(M * TOPK * (MAX_H / 128) * 2 * sizeof(float), b_ds);
+      alloc_u((N_EXP + 1) * sizeof(int32_t), b_goff);
+      alloc_u(N_EXP * sizeof(int32_t), b_gact);
+      alloc_u(M * TOPK * sizeof(int32_t), b_gm);
+      alloc_u(M * TOPK * sizeof(int32_t), b_gslot);
+      alloc_u(M * TOPK * sizeof(float), b_gw);
+      std::memcpy(b_w1.cpu_ptr, up_tv.data, up_tv.n_bytes);
+      std::memcpy(b_w2.cpu_ptr, dn_tv.data, dn_tv.n_bytes);
+
+      std::mt19937 rng(42u);
+      std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+      auto* xp = static_cast<float*>(b_x.cpu_ptr);
+      for (int i = 0; i < M * K_LAT; ++i) xp[i] = ud(rng);
+      auto* idp = static_cast<int32_t*>(b_ids.cpu_ptr);
+      auto* idbs = static_cast<int32_t*>(b_ids_bs.cpu_ptr);
+      auto* wtp = static_cast<float*>(b_wts.cpu_ptr);
+      for (int i = 0; i < M * TOPK; ++i) {
+        idp[i] = i;
+        idbs[i] = i % TOPK;  // shared experts {0,1,2,3} across both M rows
+        wtp[i] = 0.25f + 0.1f * static_cast<float>(i);
+      }
+
+      catalyst::KfdBuffer ka_buf{};
+      alloc_u(65536u, ka_buf);
+      size_t ka_off = 0;
+      std::vector<catalyst::AqlKernelDispatchPacket> pkts;
+      auto emit = [&](const catalyst::AqlKernelInfo* ki, uint32_t gx, uint32_t gy, uint32_t gz,
+                      uint16_t bx, uint16_t by, uint16_t bz, auto&& pack_fn) {
+        const size_t align = std::max<size_t>(64u, ki->kernarg_segment_align);
+        ka_off = (ka_off + align - 1u) & ~(align - 1u);
+        assert(ka_off + ki->kernarg_segment_size <= ka_buf.size);
+        catalyst::KernargPacker kp(*ki, std::span<uint8_t>(ka_buf.cpu_bytes() + ka_off, ki->kernarg_segment_size));
+        assert(pack_fn(kp));
+        assert(kp.finalize(gx, gy, gz, bx, by, bz, kerr, kfd.hidden_kernarg_context()));
+        catalyst::AqlKernelDispatchPacket pkt{};
+        assert(kfd.make_dispatch_packet(mod, *ki, ka_buf.va + ka_off, gx, gy, gz, bx, by, bz, pkt, kerr));
+        pkts.push_back(pkt);
+        ka_off += ki->kernarg_segment_size;
+      };
+      // Decode path
+      emit(kprep, TOPK, M, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w1.va, kerr) && kp.push_ptr(b_x.va, kerr) && kp.push_ptr(0ull, kerr) &&
+               kp.push_ptr(b_ids.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<int32_t>(1, kerr);
+      });
+      emit(kw1, static_cast<uint32_t>((MAX_H + 31) / 32), TOPK, M, 192, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w1.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push_ptr(b_ids.va, kerr) && kp.push_ptr(b_act.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(MAX_H, kerr) &&
+               kp.push<int32_t>(K_LAT, kerr) && kp.push<float>(16.0f, kerr);
+      });
+      emit(kprep, TOPK, M, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w2.va, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(b_act.va, kerr) &&
+               kp.push_ptr(b_ids.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(MAX_H, kerr) && kp.push<int32_t>(0, kerr);
+      });
+      emit(kw2, static_cast<uint32_t>((K_LAT + 31) / 32), TOPK, M, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w2.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push_ptr(b_ids.va, kerr) && kp.push_ptr(b_wts.va, kerr) && kp.push_ptr(b_out.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<int32_t>(MAX_H, kerr);
+      });
+      // Active-Only Compacted Grouped M16 IU8 WMMA path
+      emit(ksort, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_ids.va, kerr) && kp.push_ptr(b_wts.va, kerr) &&
+               kp.push_ptr(b_goff.va, kerr) && kp.push_ptr(b_gm.va, kerr) &&
+               kp.push_ptr(b_gslot.va, kerr) && kp.push_ptr(b_gw.va, kerr) &&
+               kp.push_ptr(b_gact.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(N_EXP, kerr) && kp.push<int32_t>(TOPK, kerr);
+      });
+      emit(kprep, TOPK, M, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w1.va, kerr) && kp.push_ptr(b_x.va, kerr) && kp.push_ptr(0ull, kerr) &&
+               kp.push_ptr(b_ids.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<int32_t>(1, kerr);
+      });
+      emit(kgrp, static_cast<uint32_t>((MAX_H + 63) / 64), N_EXP, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w1.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push_ptr(b_goff.va, kerr) && kp.push_ptr(b_gm.va, kerr) && kp.push_ptr(b_gslot.va, kerr) &&
+               kp.push_ptr(b_gw.va, kerr) && kp.push_ptr(b_gact.va, kerr) && kp.push_ptr(b_act.va, kerr) && kp.push_ptr(0ull, kerr) &&
+               kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(MAX_H, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<float>(16.0f, kerr);
+      });
+      emit(kprep, TOPK, M, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w2.va, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(b_act.va, kerr) &&
+               kp.push_ptr(b_ids.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(MAX_H, kerr) && kp.push<int32_t>(0, kerr);
+      });
+      emit(kgrp, static_cast<uint32_t>((K_LAT + 63) / 64), N_EXP, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w2.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push_ptr(b_goff.va, kerr) && kp.push_ptr(b_gm.va, kerr) && kp.push_ptr(b_gslot.va, kerr) &&
+               kp.push_ptr(b_gw.va, kerr) && kp.push_ptr(b_gact.va, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(b_out_grp.va, kerr) &&
+               kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<int32_t>(MAX_H, kerr) && kp.push<float>(0.0f, kerr);
+      });
+      // Block-Shared IU8 WMMA path
+      emit(kprep, TOPK, M, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w1.va, kerr) && kp.push_ptr(b_x.va, kerr) && kp.push_ptr(0ull, kerr) &&
+               kp.push_ptr(b_ids_bs.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<int32_t>(1, kerr);
+      });
+      emit(kbs, static_cast<uint32_t>((MAX_H + 63) / 64), TOPK, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w1.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push_ptr(b_ids_bs.va, kerr) && kp.push_ptr(b_wts.va, kerr) && kp.push_ptr(b_act.va, kerr) && kp.push_ptr(0ull, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(MAX_H, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<float>(16.0f, kerr);
+      });
+      emit(kprep, TOPK, M, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w2.va, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(b_act.va, kerr) &&
+               kp.push_ptr(b_ids_bs.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(MAX_H, kerr) && kp.push<int32_t>(0, kerr);
+      });
+      emit(kbs, static_cast<uint32_t>((K_LAT + 63) / 64), TOPK, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(b_w2.va, kerr) && kp.push_ptr(b_q8.va, kerr) && kp.push_ptr(b_ds.va, kerr) &&
+               kp.push_ptr(b_ids_bs.va, kerr) && kp.push_ptr(b_wts.va, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(b_out_bs.va, kerr) &&
+               kp.push<int32_t>(M, kerr) && kp.push<int32_t>(TOPK, kerr) && kp.push<int32_t>(K_LAT, kerr) && kp.push<int32_t>(MAX_H, kerr) && kp.push<float>(0.0f, kerr);
+      });
+      assert(kfd.submit_raw_burst(pkts, true, kerr));
+
+      auto cpu_fm2e_mv = [](const GgufTensorView& tv, int32_t eid, const float* x, float* y, bool is_w1, uint32_t max_out) {
+        Fm2eExpertEntry ent{};
+        std::memcpy(&ent, tv.data + 16u + static_cast<size_t>(eid) * 32u, 32u);
+        const uint8_t* ftq = tv.data + ent.byte_offset;
+        muse_fitq2::Fitq2TensorHeader hdr{};
+        muse_fitq2::Fitq2BlobLayout lay{};
+        assert(muse_fitq2::parse_fitq2_header(ftq, ent.byte_len, hdr, lay));
+        std::vector<float> xr(hdr.cols, 0.0f);
+        const uint8_t* suh = ftq + lay.suh_off;
+        for (uint32_t c = 0; c < hdr.cols; ++c) {
+          float xv = (!is_w1 && c >= ent.live_dim) ? 0.0f : x[c];
+          if ((hdr.flags & muse_fitq2::kFitq2FlagHasSuhHad128) && ((suh[c >> 3u] >> (c & 7u)) & 1u)) xv = -xv;
+          xr[c] = xv;
+        }
+        if (hdr.flags & muse_fitq2::kFitq2FlagHasSuhHad128) {
+          for (uint32_t sb = 0; sb < hdr.cols; sb += 128u) {
+            for (uint32_t st = 1u; st < 128u; st <<= 1u) {
+              for (uint32_t i = 0; i < 128u; i += st * 2u) {
+                for (uint32_t j = 0; j < st; ++j) {
+                  float a = xr[sb + i + j], b = xr[sb + i + j + st];
+                  xr[sb + i + j] = a + b;
+                  xr[sb + i + j + st] = a - b;
+                }
+              }
+            }
+            for (uint32_t i = 0; i < 128u; ++i) xr[sb + i] *= 0.08838834764831845f;
+          }
+        }
+        std::fill(y, y + max_out, 0.0f);
+        const uint32_t* tiles = reinterpret_cast<const uint32_t*>(ftq + lay.tiles_off);
+        const float* s_eff = reinterpret_cast<const float*>(ftq + lay.scales_off);
+        float tf[256];
+        for (uint32_t rt = 0; rt < (hdr.rows >> 4u); ++rt) {
+          for (uint32_t ct = 0; ct < (hdr.cols >> 4u); ++ct) {
+            muse_fitq2::decode_tile_f32_host(hdr, tiles + (rt * (hdr.cols >> 4u) + ct) * hdr.tile_words, s_eff + rt * 16u, tf);
+            for (uint32_t lr = 0; lr < 16u; ++lr) {
+              float acc = 0.0f;
+              for (uint32_t lc = 0; lc < 16u; ++lc) acc += tf[lr * 16u + lc] * xr[ct * 16u + lc];
+              y[rt * 16u + lr] += acc;
+            }
+          }
+        }
+        if (is_w1) {
+          for (uint32_t r = ent.live_dim; r < max_out; ++r) y[r] = 0.0f;
+        }
+      };
+
+      const auto* gpu_out = static_cast<const float*>(b_out.cpu_ptr);
+      const auto* grp_out = static_cast<const float*>(b_out_grp.cpu_ptr);
+      const auto* bs_out  = static_cast<const float*>(b_out_bs.cpu_ptr);
+      std::vector<float> cpu_all, gpu_all, grp_all, cpu_bs, gpu_bs;
+      for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < TOPK; ++k) {
+          const int eid = idp[m * TOPK + k];
+          const float wk = wtp[m * TOPK + k];
+          std::vector<float> h(MAX_H, 0.0f), o(K_LAT, 0.0f);
+          cpu_fm2e_mv(up_tv, eid, xp + m * K_LAT, h.data(), true, MAX_H);
+          for (float& v : h) {
+            const float r = std::max(0.0f, v);
+            v = 16.0f * std::tanh((r * r) / 16.0f);
+          }
+          cpu_fm2e_mv(dn_tv, eid, h.data(), o.data(), false, K_LAT);
+          for (int j = 0; j < K_LAT; ++j) {
+            cpu_all.push_back(o[j] * wk);
+            gpu_all.push_back(gpu_out[(m * TOPK + k) * K_LAT + j]);
+            grp_all.push_back(grp_out[(m * TOPK + k) * K_LAT + j]);
+          }
+          const int eid_bs = idbs[m * TOPK + k];
+          cpu_fm2e_mv(up_tv, eid_bs, xp + m * K_LAT, h.data(), true, MAX_H);
+          for (float& v : h) {
+            const float r = std::max(0.0f, v);
+            v = 16.0f * std::tanh((r * r) / 16.0f);
+          }
+          cpu_fm2e_mv(dn_tv, eid_bs, h.data(), o.data(), false, K_LAT);
+          for (int j = 0; j < K_LAT; ++j) {
+            cpu_bs.push_back(o[j] * wk);
+            gpu_bs.push_back(bs_out[(m * TOPK + k) * K_LAT + j]);
+          }
+        }
+      }
+      const float md = max_abs_diff_vec(gpu_all, cpu_all);
+      const float cs = cosine_similarity_vec(gpu_all, cpu_all);
+      const float md_g = max_abs_diff_vec(grp_all, cpu_all);
+      const float cs_g = cosine_similarity_vec(grp_all, cpu_all);
+      const float md_b = max_abs_diff_vec(gpu_bs, cpu_bs);
+      const float cs_b = cosine_similarity_vec(gpu_bs, cpu_bs);
+      const float md_dg = max_abs_diff_vec(gpu_all, grp_all);
+      std::printf("[PASS] FITQ2 FM2E gfx1151 AQL vs CPU: dec cos=%.6f max=%.3e | grp cos=%.6f max=%.3e (dec-grp=%.3e) | bs cos=%.6f max=%.3e\n",
+                  cs, md, cs_g, md_g, md_dg, cs_b, md_b);
+      std::fflush(stdout);
+      assert(cs >= 0.9999f && md < 2e-2f);
+      assert(cs_g >= 0.9999f && md_g < 2e-2f);
+      assert(cs_b >= 0.9999f && md_b < 2e-2f);
+      assert(md_dg < 1e-4f);
+      kfd.free_buffer(ka_buf); kfd.free_buffer(b_w1); kfd.free_buffer(b_w2); kfd.free_buffer(b_x);
+      kfd.free_buffer(b_ids); kfd.free_buffer(b_ids_bs); kfd.free_buffer(b_wts); kfd.free_buffer(b_act);
+      kfd.free_buffer(b_out); kfd.free_buffer(b_out_grp); kfd.free_buffer(b_out_bs);
+      kfd.free_buffer(b_q8); kfd.free_buffer(b_ds); kfd.free_buffer(b_goff); kfd.free_buffer(b_gact);
+      kfd.free_buffer(b_gm); kfd.free_buffer(b_gslot); kfd.free_buffer(b_gw);
+      kfd.unload_hsaco(mod);
+      kfd.shutdown();
+    }
+#endif
+  });
+
+  run_isolated([&]() {
+    const auto fq_gguf = build_fitq2_nemochonk_gguf();
+    std::vector<std::span<const uint8_t>> fq_shards = {
+        std::span<const uint8_t>(fq_gguf.data(), fq_gguf.size())};
+
+    // 8c. Full end-to-end engine prefill vs sequential decode + MTP depth-3 parity on FM2E GGUF
+    NemoChonkAqlEngine fq_eng;
+    NemoChonkInitOptions fq_opts = make_test_init_opts(128, 32, 2, tq_kv::VellumKvQuantMode::TQ4, hsaco_env);
+    assert(fq_eng.init(fq_opts, err));
+    assert(fq_eng.load_model_from_memory(fq_shards, err));
+    const std::vector<int32_t> p = {3, 11, 7, 29, 14, 5, 42, 19, 8, 61, 22, 1};
+    int32_t tok_b = -1;
+    std::vector<float> lg_b, lg_s;
+    assert(fq_eng.prefill(p, tok_b, &lg_b, false, err));
+    fq_eng.reset_state();
+    std::vector<int32_t> am_s;
+    for (size_t i = 0; i < p.size(); ++i) {
+      const int32_t one[1] = {p[i]};
+      const bool last = (i + 1 == p.size());
+      assert(fq_eng.forward_trunk(one, last ? 1 : 0, am_s, last ? &lg_s : nullptr, err));
+    }
+    assert(am_s[0] == tok_b);
+    const float md_e2e = max_abs_diff_vec(lg_b, lg_s);
+    assert(md_e2e < 5e-2f);
+    auto run_fq_gen = [&](int32_t mtp_d) -> std::vector<int32_t> {
+      fq_eng.reset_state();
+      int32_t cur = 0;
+      assert(fq_eng.prefill(p, cur, nullptr, mtp_d > 0, err));
+      std::vector<int32_t> out = {cur};
+      std::vector<int32_t> em;
+      NemoChonkStepStats st{};
+      while (out.size() < 12) {
+        assert(fq_eng.decode_greedy_step(cur, mtp_d, em, st, err));
+        for (int32_t t : em) {
+          out.push_back(t);
+          if (out.size() >= 12) break;
+        }
+        cur = em.back();
+      }
+      return out;
+    };
+    assert(run_fq_gen(0) == run_fq_gen(3));
+    std::printf("[PASS] FITQ2 FM2E end-to-end NemoChonkAqlEngine prefill/decode (max_diff=%.2e) + MTP depth-3 (12/12) exact parity!\n",
+                md_e2e);
+  });
+#endif
   return 0;
 }

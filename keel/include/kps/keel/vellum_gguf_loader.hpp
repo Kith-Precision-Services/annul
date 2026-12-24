@@ -517,17 +517,33 @@ class GgufDocument {
       }
       tv.raw_type_id = r.read_le<uint32_t>("tensor type");
       tv.rel_offset = r.read_le<uint64_t>("tensor offset");
-      const auto fmt = gguf_type_to_vellum_format(tv.raw_type_id);
-      if (!fmt) {
-        throw std::runtime_error("unsupported GGUF tensor quant format " +
-                                 std::to_string(tv.raw_type_id) + " for: " + tv.name);
+      if (tv.raw_type_id == 24u) {
+        // GGML_TYPE_I8 raw byte container (e.g. canonical "FTQ2" / "FM2E" packed payloads).
+        tv.format = VellumQuantFormat::F32;
+        uint64_t total_elems = 1;
+        for (uint32_t d = 0; d < tv.n_dims; ++d) {
+          if (tv.ne[d] > std::numeric_limits<uint64_t>::max() / total_elems) {
+            throw std::runtime_error("tensor byte size overflow for: " + tv.name);
+          }
+          total_elems *= tv.ne[d];
+        }
+        if (total_elems > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+          throw std::runtime_error("tensor byte size exceeds size_t for: " + tv.name);
+        }
+        tv.n_bytes = static_cast<size_t>(total_elems);
+      } else {
+        const auto fmt = gguf_type_to_vellum_format(tv.raw_type_id);
+        if (!fmt) {
+          throw std::runtime_error("unsupported GGUF tensor quant format " +
+                                   std::to_string(tv.raw_type_id) + " for: " + tv.name);
+        }
+        tv.format = *fmt;
+        const auto nbytes = compute_gguf_tensor_bytes(tv.format, tv.n_dims, tv.ne);
+        if (!nbytes) {
+          throw std::runtime_error("invalid tensor shape/block alignment for: " + tv.name);
+        }
+        tv.n_bytes = *nbytes;
       }
-      tv.format = *fmt;
-      const auto nbytes = compute_gguf_tensor_bytes(tv.format, tv.n_dims, tv.ne);
-      if (!nbytes) {
-        throw std::runtime_error("invalid tensor shape/block alignment for: " + tv.name);
-      }
-      tv.n_bytes = *nbytes;
       if ((tv.rel_offset % alignment_) != 0) {
         throw std::runtime_error("tensor offset misaligned for: " + tv.name);
       }

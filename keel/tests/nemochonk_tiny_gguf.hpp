@@ -436,4 +436,250 @@ inline std::vector<uint8_t> build_sparse_dsa_nemochonk_gguf(
   return w.out;
 }
 
+// Build a valid canonical "FTQ2" blob for a single [rows, cols] matrix with random valid trellis words.
+inline std::vector<uint8_t> make_ftq2_blob(
+    uint8_t code_id, uint32_t rows, uint32_t cols, std::mt19937& rng, float scale, bool with_suh = true) {
+  assert(rows % 16 == 0 && cols % 128 == 0);
+  const uint32_t tr = rows >> 4u;
+  const uint32_t tc = cols >> 4u;
+  const uint32_t tw = muse_fitq2::expected_tile_words(code_id);
+  const uint8_t ks = static_cast<uint8_t>(muse_fitq2::expected_ks(code_id));
+  const uint8_t l_bits = (code_id == 3u) ? 24u : 32u;
+  const float unit = (code_id == 3u) ? muse_fitq2::kUnitT3P5
+                   : ((code_id == 2u) ? muse_fitq2::kUnitT3 : muse_fitq2::kUnitT2P5);
+  const float centre = (code_id == 3u) ? muse_fitq2::kSplitT3P5Centre : muse_fitq2::kSyAvCentre;
+
+  muse_fitq2::Fitq2TensorHeader hdr{};
+  std::memcpy(hdr.magic, "FTQ2", 4);
+  hdr.code_id = code_id;
+  hdr.kS = ks;
+  hdr.L = l_bits;
+  hdr.flags = with_suh ? muse_fitq2::kFitq2FlagHasSuhHad128 : 0u;
+  hdr.rows = rows;
+  hdr.cols = cols;
+  hdr.tile_words = tw;
+  hdr.unit_f32 = unit;
+  hdr.centre_f32 = centre;
+  hdr.reserved = 0u;
+
+  const size_t tiles_bytes = static_cast<size_t>(tr) * tc * tw * 4u;
+  const size_t scales_off = (sizeof(hdr) + tiles_bytes + 31u) & ~size_t{31u};
+  const size_t suh_off = scales_off + static_cast<size_t>(rows) * 4u;
+  const size_t suh_bytes = with_suh ? (cols >> 3u) : 0u;
+  std::vector<uint8_t> out(suh_off + suh_bytes, 0u);
+  std::memcpy(out.data(), &hdr, sizeof(hdr));
+
+  uint32_t* tp = reinterpret_cast<uint32_t*>(out.data() + sizeof(hdr));
+  std::uniform_int_distribution<uint32_t> u32d(0u, 0xFFFFFFFFu);
+  for (size_t i = 0; i < static_cast<size_t>(tr) * tc * tw; ++i) tp[i] = u32d(rng);
+
+  float* sp = reinterpret_cast<float*>(out.data() + scales_off);
+  std::uniform_real_distribution<float> sd(0.5f * scale, 1.5f * scale);
+  for (uint32_t r = 0; r < rows; ++r) sp[r] = sd(rng) * unit;
+
+  if (with_suh) {
+    std::uniform_int_distribution<int> bd(0, 255);
+    for (size_t i = 0; i < suh_bytes; ++i) out[suh_off + i] = static_cast<uint8_t>(bd(rng));
+  }
+  return out;
+}
+
+// Build a canonical "FM2E" packed multi-expert FITQ2 tensor (GGML_TYPE_I8 raw byte container)
+// exercising mixed t2p5/t3/t3p5 codes + heterogeneous dead-neuron pruned live_dim per expert!
+inline TensorBlob make_fm2e_exps(
+    const std::string& name,
+    uint32_t max_rows,
+    uint32_t max_cols,
+    uint32_t n_exp,
+    bool is_w1,
+    const std::vector<uint32_t>& live_dims,
+    const std::vector<uint8_t>& code_ids,
+    std::mt19937& rng,
+    float scale) {
+  assert(live_dims.size() == n_exp && code_ids.size() == n_exp);
+  std::vector<std::vector<uint8_t>> blobs(n_exp);
+  std::vector<Fm2eExpertEntry> entries(n_exp);
+  uint64_t cur_off = 16u + static_cast<uint64_t>(n_exp) * 32u;
+  cur_off = (cur_off + 31u) & ~uint64_t{31u};
+  for (uint32_t e = 0; e < n_exp; ++e) {
+    const uint32_t live = live_dims[e];
+    const uint32_t padded = ((live + 127u) / 128u) * 128u;
+    const uint32_t rows = is_w1 ? padded : max_rows;
+    const uint32_t cols = is_w1 ? max_cols : padded;
+    blobs[e] = make_ftq2_blob(code_ids[e], rows, cols, rng, scale, true);
+    Fm2eExpertEntry ent{};
+    ent.byte_offset = cur_off;
+    ent.byte_len = static_cast<uint32_t>(blobs[e].size());
+    ent.rows = rows;
+    ent.cols = cols;
+    ent.live_dim = live;
+    ent.code_id = code_ids[e];
+    entries[e] = ent;
+    cur_off = (cur_off + blobs[e].size() + 31u) & ~uint64_t{31u};
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(cur_off), 0u);
+  std::memcpy(buf.data(), "FM2E", 4);
+  const uint32_t hdr_u32[3] = {1u, n_exp, 0u};
+  std::memcpy(buf.data() + 4, hdr_u32, 12);
+  std::memcpy(buf.data() + 16, entries.data(), static_cast<size_t>(n_exp) * 32u);
+  for (uint32_t e = 0; e < n_exp; ++e) {
+    std::memcpy(buf.data() + entries[e].byte_offset, blobs[e].data(), blobs[e].size());
+  }
+  return TensorBlob{name, 24u, {static_cast<uint64_t>(buf.size())}, std::move(buf)};
+}
+
+inline std::vector<uint8_t> build_fitq2_nemochonk_gguf() {
+  constexpr uint32_t D = 128;
+  constexpr uint32_t S = 3;
+  constexpr uint32_t V = 64;
+  constexpr uint32_t NH = 4;
+  constexpr uint32_t HD = 256;
+  constexpr uint32_t GDP_H = 2;
+  constexpr uint32_t GDP_DK = 128;
+  constexpr uint32_t GDP_DV = 64;
+  constexpr uint32_t GDP_HH = 3;
+  constexpr uint32_t DENSE_H = 128;
+  constexpr uint32_t N_EXP = 8;
+  constexpr uint32_t TOP_K = 2;
+  constexpr uint32_t LAT = 128;
+  constexpr uint32_t EXP_H = 256;
+  // Mix all 3 codes (t2p5=1, t3=2, t3p5=3) + pruned live_dims (both full 256 and pruned 113 -> padded 128)!
+  const std::vector<uint32_t> live_dims = {256, 113, 240, 128, 197, 96, 256, 113};
+  const std::vector<uint8_t> code_ids_w1 = {1, 2, 3, 2, 1, 3, 2, 3};
+  const std::vector<uint8_t> code_ids_w2 = {2, 3, 1, 3, 2, 2, 3, 1};
+
+  std::mt19937 rng(20261223u);
+  std::vector<TensorBlob> ts;
+  ts.push_back(make_q8_0_tensor("token_embd.weight", D, V, rng, 0.25f));
+  ts.push_back(make_f32_const("hc_head_read.weight", {S}, {0.35f, 0.35f, 0.30f}));
+  ts.push_back(make_f32_const("output_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+  ts.push_back(make_q8_0_tensor("output.weight", D, V, rng, 0.2f));
+
+  auto add_hc = [&](const std::string& p, const std::string& kind) {
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_read.weight", {S}, {0.4f, 0.3f, 0.3f}));
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_write.weight", {S}, {0.5f, 0.4f, 0.3f}));
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_mix.weight", {S, S},
+                                {0.98f, 0.0f, 0.0f, 0.0f, 0.97f, 0.0f, 0.0f, 0.0f, 0.99f}));
+  };
+
+  // blk.0: GDP + Dense FFN
+  {
+    const std::string p = "blk.0.";
+    add_hc(p, "attn");
+    add_hc(p, "ffn");
+    ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    const uint32_t qd = GDP_H * GDP_DK;
+    const uint32_t kd = GDP_HH * GDP_H * GDP_DK;
+    const uint32_t vd = GDP_HH * GDP_H * GDP_DV;
+    ts.push_back(make_q8_0_tensor(p + "attn_q.weight", D, qd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_k.weight", D, kd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, vd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ssm_out.weight", GDP_H * GDP_DV, D, rng, 0.15f));
+    ts.push_back(make_f32_tensor(p + "ssm_conv1d.weight", {4, qd + kd + vd}, rng, 0.2f));
+    ts.push_back(make_f32_const(p + "ssm_a", {GDP_H}, {-0.5f, -0.8f}));
+    ts.push_back(make_f32_const(p + "ssm_dt.bias", {GDP_H}, {0.1f, -0.1f}));
+    ts.push_back(make_f32_tensor(p + "ssm_alpha.weight", {D, GDP_H}, rng, 0.1f));
+    ts.push_back(make_f32_tensor(p + "ssm_beta.weight", {D, GDP_HH * GDP_H}, rng, 0.1f));
+    ts.push_back(make_q8_0_tensor(p + "attn_gate.weight", D, GDP_H * GDP_DV, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "ssm_norm.weight", {GDP_H * GDP_DV},
+                                std::vector<float>(GDP_H * GDP_DV, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "ffn_up.weight", D, DENSE_H, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_down.weight", DENSE_H, D, rng, 0.15f));
+  }
+
+  // blk.1: DSA + Latent Shortcut FITQ2 ("FM2E") MoE
+  {
+    const std::string p = "blk.1.";
+    add_hc(p, "attn");
+    add_hc(p, "ffn");
+    ts.push_back(make_f32_const(p + "hc_moe_read.weight", {S}, {0.3f, 0.4f, 0.3f}));
+    ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_pre_exp_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "attn_q.weight", D, NH * HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_k.weight", D, HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_output.weight", NH * HD, D, rng, 0.15f));
+    ts.push_back(make_f32_tensor(p + "ffn_gate_inp.weight", {D, N_EXP}, rng, 0.2f));
+    ts.push_back(make_f32_tensor(p + "ffn_exp_probs_b.bias", {N_EXP}, rng, 0.05f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_down.weight", D, LAT, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "ffn_routed_norm.weight", {LAT}, std::vector<float>(LAT, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_up.weight", LAT, D, rng, 0.15f));
+    ts.push_back(make_fm2e_exps(p + "ffn_up_exps.weight", EXP_H, LAT, N_EXP, true, live_dims, code_ids_w1, rng, 0.12f));
+    ts.push_back(make_fm2e_exps(p + "ffn_down_exps.weight", LAT, EXP_H, N_EXP, false, live_dims, code_ids_w2, rng, 0.12f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_up_shexp.weight", D, EXP_H, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_down_shexp.weight", EXP_H, D, rng, 0.15f));
+  }
+
+  // blk.2: Built-in MTP + FITQ2 ("FM2E") MoE
+  {
+    const std::string p = "blk.2.";
+    ts.push_back(make_f32_tensor(p + "nextn.eh_proj.weight", {2 * D, D}, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "nextn.enorm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "nextn.hnorm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "nextn.shared_head_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_pre_exp_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "attn_q.weight", D, NH * HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_k.weight", D, HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_output.weight", NH * HD, D, rng, 0.15f));
+    ts.push_back(make_f32_tensor(p + "ffn_gate_inp.weight", {D, N_EXP}, rng, 0.2f));
+    ts.push_back(make_f32_tensor(p + "ffn_exp_probs_b.bias", {N_EXP}, rng, 0.05f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_down.weight", D, LAT, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "ffn_routed_norm.weight", {LAT}, std::vector<float>(LAT, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_up.weight", LAT, D, rng, 0.15f));
+    ts.push_back(make_fm2e_exps(p + "ffn_up_exps.weight", EXP_H, LAT, N_EXP, true, live_dims, code_ids_w1, rng, 0.12f));
+    ts.push_back(make_fm2e_exps(p + "ffn_down_exps.weight", LAT, EXP_H, N_EXP, false, live_dims, code_ids_w2, rng, 0.12f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_up_shexp.weight", D, EXP_H, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_down_shexp.weight", EXP_H, D, rng, 0.15f));
+  }
+
+  GgufWriter w;
+  w.out.insert(w.out.end(), {'G', 'G', 'U', 'F'});
+  w.u32(3);
+  w.u64(ts.size());
+  w.u64(22);
+  w.kv_str("general.architecture", "nemochonk");
+  w.kv_str("nemochonk.router_bias_space", "score");
+  w.kv_u32("nemochonk.embedding_length", D);
+  w.kv_u32("nemochonk.block_count", 3);
+  w.kv_u32("nemochonk.nextn_predict_layers", 1);
+  w.kv_u32("nemochonk.attention.head_count", NH);
+  w.kv_u32("nemochonk.attention.head_count_kv", 1);
+  w.kv_u32("nemochonk.attention.key_length", HD);
+  w.kv_u32("nemochonk.context_length", 256);
+  w.kv_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+  w.kv_u32("nemochonk.hyper_connection_count", S);
+  w.kv_u32("nemochonk.ssm.group_count", GDP_H);
+  w.kv_u32("nemochonk.ssm.state_size", GDP_DK);
+  w.kv_u32("nemochonk.ssm.time_step_rank", GDP_H);
+  w.kv_u32("nemochonk.ssm.inner_size", GDP_H * GDP_DV);
+  w.kv_u32("nemochonk.ssm.conv_kernel", 4);
+  w.kv_u32("nemochonk.expert_count", N_EXP);
+  w.kv_u32("nemochonk.expert_used_count", TOP_K);
+  w.kv_u32("nemochonk.expert_shared_count", 1);
+  w.kv_u32("nemochonk.moe_latent_size", LAT);
+  w.kv_f32("nemochonk.expert_weights_scale", 3.16f);
+  w.kv_f32("nemochonk.ffn_activation_clamp", 16.0f);
+
+  uint64_t rel = 0;
+  for (const auto& t : ts) {
+    w.str(t.name);
+    w.u32(static_cast<uint32_t>(t.ne.size()));
+    for (uint64_t d : t.ne) w.u64(d);
+    w.u32(t.raw_type);
+    w.u64(rel);
+    rel += ((t.bytes.size() + 31u) / 32u) * 32u;
+  }
+  w.align32();
+  for (const auto& t : ts) {
+    w.out.insert(w.out.end(), t.bytes.begin(), t.bytes.end());
+    w.align32();
+  }
+  return w.out;
+}
+
 }  // namespace kps::keel::nemochonk_test
