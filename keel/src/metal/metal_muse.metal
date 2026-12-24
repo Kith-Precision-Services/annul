@@ -7707,6 +7707,42 @@ kernel void k_muse_tail_fusion_layer_mix(
   }
 }
 
+struct MuseTailFusionDynConvArgs {
+  device const float* x_in;
+  device const float* bk_base;
+  device const float* dyn_proj;
+  device float*       x_out;
+  int                 M;
+  int                 B_blk;
+  int                 D;
+  int                 group_size;
+};
+
+// Per-layer DFlash-2-style grouped dynamic causal conv for SoloSpec TailFusion.
+// Grid: ((D + 255) / 256, M, 1), Block: 256.
+kernel void k_muse_tail_fusion_dyn_conv(
+    constant MuseTailFusionDynConvArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int c = int(tgid.x) * 256 + int(tid);
+  const int m = int(tgid.y);
+  if (c >= a.D || m >= a.M || a.B_blk <= 0 || a.group_size <= 0) return;
+
+  const int t = m % a.B_blk;
+  const int n_groups = a.D / a.group_size;
+  const int grp = c / a.group_size;
+  device const float* bk0 = a.bk_base;
+  device const float* bk1 = a.bk_base + ulong(a.D);
+  device const float* dt = a.dyn_proj + ulong(m) * ulong(2 * n_groups);
+  const float w0 = bk0[c] + dt[grp];
+  const float w1 = bk1[c] + dt[n_groups + grp];
+
+  const ulong idx = ulong(m) * ulong(a.D) + ulong(c);
+  const float x_cur = a.x_in[idx];
+  const float x_prev = (t > 0) ? a.x_in[idx - ulong(a.D)] : 0.0f;
+  a.x_out[idx] = fma(w0, x_cur, w1 * x_prev);
+}
+
 struct MuseTailFusionBridgeRmsNormArgs {
   device const float* x;
   device const float* w;

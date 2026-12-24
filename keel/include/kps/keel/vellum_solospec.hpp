@@ -1526,14 +1526,28 @@ struct TailFusionWeights {
   std::vector<float> bridge_norm_w;     // [hidden_size]
   std::vector<float> bridge_down;       // [bridge_dim, hidden_size]
   std::vector<float> bridge_up;         // [hidden_size, bridge_dim]
+  int32_t dyn_conv_rank = 0;            // >0 when DFlash-2-style GroupedDynamicCausalConv is active
+  int32_t dyn_conv_group_size = 0;      // channel group size dividing hidden_size
+  std::vector<float> dyn_conv_base;     // [num_draft_layers * 2, hidden_size] (bk0, bk1 per layer)
+  std::vector<float> dyn_conv_down;     // [num_draft_layers * dyn_conv_rank, hidden_size]
+  std::vector<float> dyn_conv_up;       // [num_draft_layers * 2 * n_groups, dyn_conv_rank]
 
   [[nodiscard]] int32_t in_dim() const noexcept { return num_taps * hidden_size; }
+  [[nodiscard]] int32_t dyn_conv_n_groups() const noexcept {
+    return (dyn_conv_group_size > 0 && hidden_size > 0 && (hidden_size % dyn_conv_group_size) == 0)
+               ? (hidden_size / dyn_conv_group_size)
+               : 0;
+  }
   [[nodiscard]] bool has_layer_mix() const noexcept {
     return num_draft_layers > 0 && !layer_slot_conv_w.empty() && !layer_ctx_gate.empty();
   }
   [[nodiscard]] bool has_bridge() const noexcept {
     return bridge_layer_idx >= 0 && bridge_dim > 0 && !bridge_norm_w.empty() &&
            !bridge_down.empty() && !bridge_up.empty();
+  }
+  [[nodiscard]] bool has_dyn_conv() const noexcept {
+    return num_draft_layers > 0 && dyn_conv_rank > 0 && dyn_conv_n_groups() > 0 &&
+           !dyn_conv_base.empty() && !dyn_conv_down.empty() && !dyn_conv_up.empty();
   }
 
   [[nodiscard]] bool valid() const noexcept {
@@ -1554,6 +1568,17 @@ struct TailFusionWeights {
                         bridge_norm_w.size() == d &&
                         bridge_down.size() == static_cast<size_t>(bridge_dim) * d &&
                         bridge_up.size() == d * static_cast<size_t>(bridge_dim));
+    const int32_t dc_ng = dyn_conv_n_groups();
+    const bool dc_empty = dyn_conv_rank == 0 && dyn_conv_group_size == 0 &&
+                          dyn_conv_base.empty() && dyn_conv_down.empty() && dyn_conv_up.empty();
+    const bool dc_ok = dc_empty ||
+                       (has_dyn_conv() &&
+                        dyn_conv_base.size() == static_cast<size_t>(num_draft_layers) * 2u * d &&
+                        dyn_conv_down.size() == static_cast<size_t>(num_draft_layers) *
+                                                    static_cast<size_t>(dyn_conv_rank) * d &&
+                        dyn_conv_up.size() == static_cast<size_t>(num_draft_layers) * 2u *
+                                                  static_cast<size_t>(dc_ng) *
+                                                  static_cast<size_t>(dyn_conv_rank));
     return tap_norm_w.size() == in_d &&
            fc_down.size() == r * in_d &&
            fc_up.size() == d * r &&
@@ -1561,7 +1586,7 @@ struct TailFusionWeights {
            pos_emb.size() == b * d &&
            slot_gate.size() == b * d &&
            (slot_conv_w.empty() || slot_conv_w.size() == 3u * d) &&
-           lm_ok && br_ok;
+           lm_ok && br_ok && dc_ok;
   }
 
   // Exact host forward matching tail_fusion.rs (f64 accumulation, non-centered RMSNorm).
@@ -1694,6 +1719,47 @@ struct TailFusionWeights {
         double acc = 0.0;
         for (int32_t ri = 0; ri < r; ++ri) acc += ha[static_cast<size_t>(ri)] * static_cast<double>(w[ri]);
         row[di] = static_cast<float>(static_cast<double>(row[di]) + acc);
+      }
+    }
+  }
+
+  // Host reference for per-layer DFlash-2 GroupedDynamicCausalConv applied before layer li's input_norm.
+  void apply_dyn_conv_host(int32_t layer_idx, float* x_inout, int32_t block_len) const {
+    if (!has_dyn_conv() || layer_idx < 0 || layer_idx >= num_draft_layers || !x_inout || block_len <= 0) return;
+    const int32_t d = hidden_size;
+    const int32_t r = dyn_conv_rank;
+    const int32_t gs = dyn_conv_group_size;
+    const int32_t ng = d / gs;
+    const float* bk0 = dyn_conv_base.data() + static_cast<size_t>(layer_idx) * 2u * static_cast<size_t>(d);
+    const float* bk1 = bk0 + static_cast<size_t>(d);
+    const float* w_down = dyn_conv_down.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(r) * static_cast<size_t>(d);
+    const float* w_up = dyn_conv_up.data() + static_cast<size_t>(layer_idx) * 2u * static_cast<size_t>(ng) * static_cast<size_t>(r);
+
+    std::vector<float> src(x_inout, x_inout + static_cast<size_t>(block_len) * static_cast<size_t>(d));
+    std::vector<double> z_act(static_cast<size_t>(r));
+    std::vector<double> dyn(static_cast<size_t>(2 * ng));
+    for (int32_t t = 0; t < block_len; ++t) {
+      const float* xm = src.data() + static_cast<size_t>(t) * static_cast<size_t>(d);
+      const float* xp = (t > 0) ? (src.data() + static_cast<size_t>(t - 1) * static_cast<size_t>(d)) : nullptr;
+      for (int32_t ri = 0; ri < r; ++ri) {
+        const float* row = w_down + static_cast<size_t>(ri) * static_cast<size_t>(d);
+        double acc = 0.0;
+        for (int32_t c = 0; c < d; ++c) acc += static_cast<double>(xm[c]) * static_cast<double>(row[c]);
+        z_act[static_cast<size_t>(ri)] = acc / (1.0 + std::exp(-acc));
+      }
+      for (int32_t oi = 0; oi < 2 * ng; ++oi) {
+        const float* row = w_up + static_cast<size_t>(oi) * static_cast<size_t>(r);
+        double acc = 0.0;
+        for (int32_t ri = 0; ri < r; ++ri) acc += z_act[static_cast<size_t>(ri)] * static_cast<double>(row[ri]);
+        dyn[static_cast<size_t>(oi)] = acc;
+      }
+      float* ym = x_inout + static_cast<size_t>(t) * static_cast<size_t>(d);
+      for (int32_t c = 0; c < d; ++c) {
+        const int32_t g = c / gs;
+        const float w0 = bk0[c] + static_cast<float>(dyn[static_cast<size_t>(g)]);
+        const float w1 = bk1[c] + static_cast<float>(dyn[static_cast<size_t>(ng + g)]);
+        const float x_prev = xp ? xp[c] : 0.0f;
+        ym[c] = std::fmaf(w0, xm[c], w1 * x_prev);
       }
     }
   }
@@ -2203,6 +2269,71 @@ struct SoloSpecAdapter {
     return tf.valid();
   }
 
+  template <typename HasFn, typename LoadFn>
+  bool load_optional_dyn_conv(
+      TailFusionWeights& tf,
+      int64_t on_d,
+      std::optional<int64_t> meta_gs,
+      const char* src_label,
+      HasFn&& has_tensor,
+      LoadFn&& load_f32,
+      std::string& err) const {
+    const bool has_b = has_tensor("solospec_tail_fusion.dyn_conv_base");
+    const bool has_d = has_tensor("solospec_tail_fusion.dyn_conv_down");
+    const bool has_u = has_tensor("solospec_tail_fusion.dyn_conv_up");
+    if (!has_b && !has_d && !has_u) return true;
+    if (!has_b || !has_d || !has_u) {
+      err = std::string(src_label) + " tail_fusion dyn_conv requires all three tensors (base, down, up)";
+      return false;
+    }
+    int64_t b_r = 0, b_c = 0, d_r = 0, d_c = 0, u_r = 0, u_c = 0;
+    if (!load_f32("solospec_tail_fusion.dyn_conv_base", 2, b_r, b_c, tf.dyn_conv_base) ||
+        !load_f32("solospec_tail_fusion.dyn_conv_down", 2, d_r, d_c, tf.dyn_conv_down) ||
+        !load_f32("solospec_tail_fusion.dyn_conv_up", 2, u_r, u_c, tf.dyn_conv_up)) {
+      return false;
+    }
+    if (on_d <= 0 || b_c != on_d || d_c != on_d || b_r <= 0 || (b_r % 2) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv base/down shape mismatch";
+      return false;
+    }
+    const int64_t L = b_r / 2;
+    if (!config.draft_layer_ids.empty() && L != static_cast<int64_t>(config.draft_layer_ids.size())) {
+      err = std::string(src_label) + " tail_fusion dyn_conv L mismatch with draft_layer_ids";
+      return false;
+    }
+    if (tf.num_draft_layers > 0 && L != static_cast<int64_t>(tf.num_draft_layers)) {
+      err = std::string(src_label) + " tail_fusion dyn_conv L mismatch with layer_slot_conv_w";
+      return false;
+    }
+    if (d_r <= 0 || (d_r % L) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv_down rows not divisible by L";
+      return false;
+    }
+    const int64_t r = d_r / L;
+    if (u_c != r || u_r <= 0 || (u_r % (L * 2)) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv_up shape mismatch";
+      return false;
+    }
+    const int64_t n_groups = u_r / (L * 2);
+    if (n_groups <= 0 || (on_d % n_groups) != 0) {
+      err = std::string(src_label) + " tail_fusion dyn_conv n_groups does not divide hidden_size";
+      return false;
+    }
+    const int64_t inferred_gs = on_d / n_groups;
+    int64_t gs = inferred_gs;
+    if (meta_gs.has_value()) {
+      gs = *meta_gs;
+      if (gs <= 0 || (on_d % gs) != 0 || u_r != L * 2 * (on_d / gs)) {
+        err = std::string(src_label) + " tail_fusion dyn_conv_group_size mismatch with tensor shapes";
+        return false;
+      }
+    }
+    tf.num_draft_layers = static_cast<int32_t>(L);
+    tf.dyn_conv_rank = static_cast<int32_t>(r);
+    tf.dyn_conv_group_size = static_cast<int32_t>(gs);
+    return true;
+  }
+
   bool bind_tail_fusion_gguf(const GgufDocument& doc, std::string& err) {
     auto load_f32 = [&](const char* name, int32_t exp_dims,
                         int64_t& d0, int64_t& d1, std::vector<float>& dst) -> bool {
@@ -2295,6 +2426,21 @@ struct SoloSpecAdapter {
       }
       config.bridge_layer_idx = tf.bridge_layer_idx;
       config.bridge_dim = tf.bridge_dim;
+    }
+    std::optional<int64_t> dc_gs;
+    if (doc.find_kv("solospec.tail_fusion.dyn_conv_group_size") != nullptr) {
+      const auto gv = doc.kv_u64("solospec.tail_fusion.dyn_conv_group_size");
+      if (!gv || *gv == 0 || *gv > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        err = "GGUF KV solospec.tail_fusion.dyn_conv_group_size must be a positive int32";
+        return false;
+      }
+      dc_gs = static_cast<int64_t>(*gv);
+    }
+    if (!load_optional_dyn_conv(
+            tf, on_d, dc_gs, "GGUF",
+            [&](const char* name) { return doc.find_tensor(name) != nullptr; },
+            load_f32, err)) {
+      return false;
     }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;
@@ -2395,6 +2541,25 @@ struct SoloSpecAdapter {
       }
       config.bridge_layer_idx = tf.bridge_layer_idx;
       config.bridge_dim = tf.bridge_dim;
+    }
+    std::optional<int64_t> dc_gs;
+    if (const auto it = st.metadata().find("dyn_conv_group_size"); it != st.metadata().end()) {
+      const std::string& s = it->second;
+      char* endp = nullptr;
+      errno = 0;
+      const long long val = std::strtoll(s.c_str(), &endp, 10);
+      if (s.empty() || errno == ERANGE || endp != s.c_str() + s.size() ||
+          val <= 0 || val > std::numeric_limits<int32_t>::max()) {
+        err = "tail_fusion.safetensors metadata dyn_conv_group_size must be a positive int32";
+        return false;
+      }
+      dc_gs = static_cast<int64_t>(val);
+    }
+    if (!load_optional_dyn_conv(
+            tf, on_d, dc_gs, "tail_fusion.safetensors",
+            [&](const char* name) { return find_tv(name) != nullptr; },
+            load_f32, err)) {
+      return false;
     }
     if (!validate_and_finalize_tail_fusion(tf, tn_d, fd_r, fd_in, fu_d, fu_r, on_d, pe_b, pe_d, sg_b, sg_d, err)) {
       return false;
