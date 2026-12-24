@@ -152,12 +152,13 @@ inline void build_synthetic_muse(MuseGlimmerArchConfig& arch, std::vector<uint8_
 }
 
 // A tiny DFlash-2 assistant for the model above, written where load_dflash2_dir can read it.
-inline std::filesystem::path write_tiny_assistant(int32_t window, int32_t vocab = 128) {
-  const auto dir = std::filesystem::temp_directory_path() / ("muse-tiny-assistant-" + std::to_string(::getpid()));
+inline std::filesystem::path write_tiny_assistant(int32_t window, int32_t vocab = 128, int32_t n_layers = 2) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("muse-tiny-assistant-" + std::to_string(::getpid()) + "-" + std::to_string(n_layers));
   std::filesystem::create_directories(dir);
   std::ofstream(dir / "config.json") <<
-      R"({"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":4,)"
-      R"("num_key_value_heads":1,"head_dim":128,"rms_norm_eps":1e-5,"vocab_size":)"
+      R"({"hidden_size":128,"intermediate_size":256,"num_hidden_layers":)" << n_layers
+      << R"(,"num_attention_heads":4,"num_key_value_heads":1,"head_dim":128,"rms_norm_eps":1e-5,"vocab_size":)"
       << vocab << R"(,"sliding_window":)" << window << R"(,)"
       R"("rope_parameters":{"rope_theta":500000.0},"dflash_config":{"block_size":16,"mask_token_id":5,)"
       R"("target_layer_ids":[1,3]}})";
@@ -166,7 +167,7 @@ inline std::filesystem::path write_tiny_assistant(int32_t window, int32_t vocab 
   t.push_back(make_bf16_rand("fc.weight", {128, 256}, rng, 0.05f));
   t.push_back(make_bf16_const("hidden_norm.weight", {128}, 1.0f));
   t.push_back(make_bf16_const("norm.weight", {128}, 1.0f));
-  for (int l = 0; l < 2; ++l) {
+  for (int l = 0; l < n_layers; ++l) {
     const std::string p = "layers." + std::to_string(l) + ".";
     t.push_back(make_bf16_const(p + "input_layernorm.weight", {128}, 1.0f));
     t.push_back(make_bf16_const(p + "post_attention_layernorm.weight", {128}, 1.0f));

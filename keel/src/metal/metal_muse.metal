@@ -3812,6 +3812,106 @@ kernel void k_muse_dflash_qk_norm_rope(
 }
 
 // ---------------------------------------------------------------------------
+// 13b. DFlash-2 Weighted QK-Norm + NeoX RoPE + FWHT-128 (+ TQ4 ctx KV write).
+// Unified single/batched kernel for head_dim == 128. Grid: (n_h, M, 1), Block: 32.
+//   mode == 0: Q in-place (norm + RoPE + forward FWHT-128)
+//   mode == 1: draft block K,V (norm + RoPE + forward FWHT-128 -> linear FP16)
+//   mode == 2: context ring K,V (norm + RoPE + forward FWHT-128 -> TQ4 ring at tq4_row_bytes)
+// ---------------------------------------------------------------------------
+
+struct MuseDFlashQkNormRopeTq4Args {
+  device float*       qk_in;
+  device const float* v_in;
+  device const float* norm_w;
+  device uchar*       k_dst;
+  device uchar*       v_dst;
+  device const int*   pos_bases;
+  int                 B_blk;
+  int                 pos0;
+  int                 M;
+  int                 n_h;
+  int                 swa_ring_cap;
+  int                 tq4_row_bytes;
+  int                 mode;
+  float               rope_theta;
+  float               eps;
+};
+
+kernel void k_muse_dflash_qk_norm_rope_tq4(
+    constant MuseDFlashQkNormRopeTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int h = int(tgid.x);
+  const int m = int(tgid.y);
+  if (h >= a.n_h || m >= a.M) return;
+
+  const int d4 = int(lane) << 2;
+  const int row_dim = a.n_h * 128;
+  const int pos = (a.pos_bases != nullptr && a.B_blk > 0)
+                      ? (a.pos_bases[m / a.B_blk] + (m % a.B_blk))
+                      : (a.pos0 + m);
+  device float* vec = a.qk_in + ulong(m) * ulong(row_dim) + ulong(h) * 128ul;
+  float4 v = float4(vec[d4 + 0], vec[d4 + 1], vec[d4 + 2], vec[d4 + 3]);
+  const float ss = simd_sum(dot(v, v));
+  const float inv = rsqrt(ss * (1.0f / 128.0f) + a.eps);
+  v *= inv * float4(a.norm_w[d4 + 0], a.norm_w[d4 + 1], a.norm_w[d4 + 2], a.norm_w[d4 + 3]);
+
+  if (a.rope_theta > 0.0f) {
+    const float px = simd_shuffle_xor(v.x, ushort(16));
+    const float py = simd_shuffle_xor(v.y, ushort(16));
+    const float pz = simd_shuffle_xor(v.z, ushort(16));
+    const float pw = simd_shuffle_xor(v.w, ushort(16));
+    const bool is_hi = (lane >= 16u);
+    const int d_pair0 = int(lane & 15u) << 2;
+    float sv[4] = {v.x, v.y, v.z, v.w};
+    float pv[4] = {px, py, pz, pw};
+    float r[4];
+    for (int j = 0; j < 4; ++j) {
+      const float freq = float(pos) * powr(a.rope_theta, -float(2 * (d_pair0 + j)) * (1.0f / 128.0f));
+      float c_val = 0.0f;
+      const float s_val = sincos(freq, c_val);
+      r[j] = is_hi ? (sv[j] * c_val + pv[j] * s_val) : (sv[j] * c_val - pv[j] * s_val);
+    }
+    v = float4(r[0], r[1], r[2], r[3]);
+  }
+
+  tq_fwht128_simd32(v, lane, false);
+  if (a.mode == 0) {
+    vec[d4 + 0] = v.x; vec[d4 + 1] = v.y; vec[d4 + 2] = v.z; vec[d4 + 3] = v.w;
+    return;
+  }
+
+  device const float* vr = a.v_in + ulong(m) * ulong(row_dim) + ulong(h) * 128ul;
+  float4 vv = float4(vr[d4 + 0], vr[d4 + 1], vr[d4 + 2], vr[d4 + 3]);
+  tq_fwht128_simd32(vv, lane, false);
+
+  if (a.mode == 1) {
+    const ulong off = ulong(m) * ulong(row_dim) + ulong(h) * 128ul + ulong(d4);
+    device ushort* kd = (device ushort*)a.k_dst;
+    device ushort* vd = (device ushort*)a.v_dst;
+    kd[off + 0] = f32_to_f16(v.x);  kd[off + 1] = f32_to_f16(v.y);
+    kd[off + 2] = f32_to_f16(v.z);  kd[off + 3] = f32_to_f16(v.w);
+    vd[off + 0] = f32_to_f16(vv.x); vd[off + 1] = f32_to_f16(vv.y);
+    vd[off + 2] = f32_to_f16(vv.z); vd[off + 3] = f32_to_f16(vv.w);
+    return;
+  }
+
+  ushort k_pk = 0u, k_sc = 0u, v_pk = 0u, v_sc = 0u;
+  muse_quant_tq4_simd32(v, true, k_pk, k_sc);
+  muse_quant_tq4_simd32(vv, false, v_pk, v_sc);
+  const int wpos = (a.swa_ring_cap > 0) ? (pos % a.swa_ring_cap) : pos;
+  device uchar* krow = a.k_dst + ulong(wpos) * ulong(a.tq4_row_bytes);
+  device uchar* vrow = a.v_dst + ulong(wpos) * ulong(a.tq4_row_bytes);
+  ((device ushort*)(krow + ulong(h) * 64ul))[lane] = k_pk;
+  ((device ushort*)(vrow + ulong(h) * 64ul))[lane] = v_pk;
+  if (lane == 0u) {
+    const ulong sc_off = ulong(a.n_h) * 64ul + ulong(h) * 2ul;
+    *((device ushort*)(krow + sc_off)) = k_sc;
+    *((device ushort*)(vrow + sc_off)) = v_sc;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 14. DFlash-2 Bidirectional Cross-Context + Block-Diffusion Attention.
 // Grid: (n_heads, B_blk, 1), Block: 128.
 // ---------------------------------------------------------------------------
@@ -3899,6 +3999,99 @@ kernel void k_muse_dflash_bidir_attn(
     const ulong idx = ulong(m) * ulong(qdim) + ulong(qh) * ulong(a.head_dim) + ulong(tid);
     a.out_f32[idx] = v;
     if (a.out_f16 != nullptr) a.out_f16[idx] = f32_to_f16(v);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 14b. DFlash-2 TQ4 Bidirectional Cross-Context + Block-Diffusion Attention.
+// Works for any n_heads/n_kv >= 1 (head_dim == 128). Grid: (n_heads, B_blk, 1), Block: 32.
+// ---------------------------------------------------------------------------
+
+struct MuseDFlashBidirAttnTq4Args {
+  device const float*  q;
+  device const uchar*  ctx_k;
+  device const uchar*  ctx_v;
+  device const ushort* blk_k;
+  device const ushort* blk_v;
+  device float*        out_f32;
+  device ushort*       out_f16;
+  int                  ctx_len;
+  int                  B_blk;
+  int                  n_heads;
+  int                  n_kv;
+  int                  swa_window;
+  int                  swa_ring_cap;
+  int                  tq4_row_bytes;
+};
+
+kernel void k_muse_dflash_bidir_attn_tq4(
+    constant MuseDFlashBidirAttnTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int qh = int(tgid.x);
+  const int m = int(tgid.y);
+  if (qh >= a.n_heads || m >= a.B_blk || a.n_kv <= 0) return;
+
+  const int kvh = qh / (a.n_heads / a.n_kv);
+  const int d4 = int(lane) << 2;
+  const int qdim = a.n_heads * 128;
+  const int kvdim = a.n_kv * 128;
+  const int q_pos = a.ctx_len + m;
+  const int ctx_start =
+      (a.swa_window > 0 && q_pos + 1 > a.swa_window) ? max(0, q_pos + 1 - a.swa_window) : 0;
+
+  const float scale = rsqrt(128.0f);
+  device const float* qp = a.q + ulong(m) * ulong(qdim) + ulong(qh) * 128ul + ulong(d4);
+  const float4 qv = float4(qp[0], qp[1], qp[2], qp[3]) * scale;
+  float4 acc = float4(0.0f);
+  float run_max = -1e30f;
+  float run_sum = 0.0f;
+  const ulong sc_off = ulong(a.n_kv) * 64ul + ulong(kvh) * 2ul;
+
+  for (int t = ctx_start; t < a.ctx_len; ++t) {
+    const int st = (a.swa_ring_cap > 0) ? (t % a.swa_ring_cap) : t;
+    device const uchar* krow = a.ctx_k + ulong(st) * ulong(a.tq4_row_bytes);
+    device const uchar* vrow = a.ctx_v + ulong(st) * ulong(a.tq4_row_bytes);
+    const ushort kpk = ((device const ushort*)(krow + ulong(kvh) * 64ul))[lane];
+    const ushort vpk = ((device const ushort*)(vrow + ulong(kvh) * 64ul))[lane];
+    const half ksc = *((device const half*)(krow + sc_off));
+    const half vsc = *((device const half*)(vrow + sc_off));
+    const float4 kv = float4(muse_tq4_unpack_h4(kpk, ksc));
+    const float4 vv = float4(muse_tq4_unpack_h4(vpk, vsc));
+    const float score = simd_sum(dot(qv, kv));
+    const float new_max = max(run_max, score);
+    const float alpha = (run_sum > 0.0f) ? exp(run_max - new_max) : 0.0f;
+    const float p = exp(score - new_max);
+    run_sum = run_sum * alpha + p;
+    run_max = new_max;
+    acc = acc * alpha + p * vv;
+  }
+
+  for (int j = 0; j < a.B_blk; ++j) {
+    const ulong koff = ulong(j) * ulong(kvdim) + ulong(kvh) * 128ul + ulong(d4);
+    const float4 kv = float4(f16_to_f32(a.blk_k[koff + 0]), f16_to_f32(a.blk_k[koff + 1]),
+                             f16_to_f32(a.blk_k[koff + 2]), f16_to_f32(a.blk_k[koff + 3]));
+    const float4 vv = float4(f16_to_f32(a.blk_v[koff + 0]), f16_to_f32(a.blk_v[koff + 1]),
+                             f16_to_f32(a.blk_v[koff + 2]), f16_to_f32(a.blk_v[koff + 3]));
+    const float score = simd_sum(dot(qv, kv));
+    const float new_max = max(run_max, score);
+    const float alpha = (run_sum > 0.0f) ? exp(run_max - new_max) : 0.0f;
+    const float p = exp(score - new_max);
+    run_sum = run_sum * alpha + p;
+    run_max = new_max;
+    acc = acc * alpha + p * vv;
+  }
+
+  const float inv = (run_sum > 0.0f) ? (1.0f / run_sum) : 0.0f;
+  float4 ov = acc * inv;
+  tq_fwht128_simd32(ov, lane, true);
+  const ulong oi = ulong(m) * ulong(qdim) + ulong(qh) * 128ul + ulong(d4);
+  a.out_f32[oi + 0] = ov.x; a.out_f32[oi + 1] = ov.y; a.out_f32[oi + 2] = ov.z; a.out_f32[oi + 3] = ov.w;
+  if (a.out_f16 != nullptr) {
+    a.out_f16[oi + 0] = f32_to_f16(ov.x);
+    a.out_f16[oi + 1] = f32_to_f16(ov.y);
+    a.out_f16[oi + 2] = f32_to_f16(ov.z);
+    a.out_f16[oi + 3] = f32_to_f16(ov.w);
   }
 }
 
@@ -9944,36 +10137,50 @@ struct MuseDFlashBidirAttnTiledArgs {
   int                  swa_ring_cap;
 };
 
-kernel void k_muse_dflash_bidir_attn_tiled(
-    constant MuseDFlashBidirAttnTiledArgs& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+template <bool TQ4_KV>
+inline void muse_dflash_bidir_attn_tiled_impl(
+    device const float*  q,
+    device const ulong*  ctx_k_ptrs,
+    device const ulong*  ctx_v_ptrs,
+    device const int*    ctx_lens,
+    device const ushort* blk_k,
+    device const ushort* blk_v,
+    device float*        out_f32,
+    device ushort*       out_f16,
+    int                  B_blk,
+    int                  n_heads,
+    int                  n_kv,
+    int                  head_dim,
+    int                  swa_window,
+    int                  swa_ring_cap,
+    int                  tq4_row_bytes,
+    threadgroup half     (*sK)[128],
+    threadgroup half     (*sV)[128],
+    uint3                tgid,
+    uint                 tid,
+    uint                 lane,
+    uint                 sg) {
   const int kvh = int(tgid.x);
   const int bm = int(tgid.y);
-  if (kvh >= a.n_kv || a.head_dim != 128) return;
-  const int G = a.n_heads / a.n_kv;
+  if (kvh >= n_kv || head_dim != 128) return;
+  const int G = n_heads / n_kv;
   if (G != 4) return;
-  const int b_idx = bm / a.B_blk;
-  const int m = bm - b_idx * a.B_blk;
+  const int b_idx = bm / B_blk;
+  const int m = bm - b_idx * B_blk;
   const int qh = kvh * 4 + int(sg);
-  const int qdim = a.n_heads * 128;
-  const int kvdim = a.n_kv * 128;
+  const int qdim = n_heads * 128;
+  const int kvdim = n_kv * 128;
 
-  device const ushort* ctx_k = (device const ushort*)a.ctx_k_ptrs[b_idx];
-  device const ushort* ctx_v = (device const ushort*)a.ctx_v_ptrs[b_idx];
-  const int ctx_len = a.ctx_lens[b_idx];
+  device const uchar* ctx_k = (device const uchar*)ctx_k_ptrs[b_idx];
+  device const uchar* ctx_v = (device const uchar*)ctx_v_ptrs[b_idx];
+  const int ctx_len = ctx_lens[b_idx];
   const int q_pos = ctx_len + m;
-  const int ctx_start = (a.swa_window > 0 && q_pos + 1 > a.swa_window)
-                            ? max(0, q_pos + 1 - a.swa_window) : 0;
-
-  threadgroup half sK[16][128];
-  threadgroup half sV[16][128];
+  const int ctx_start = (swa_window > 0 && q_pos + 1 > swa_window)
+                            ? max(0, q_pos + 1 - swa_window) : 0;
 
   const float scale = rsqrt(128.0f);
   const int d4 = int(lane) * 4;
-  device const float* qp = a.q + ulong(bm) * ulong(qdim) + ulong(qh) * 128ul + ulong(d4);
+  device const float* qp = q + ulong(bm) * ulong(qdim) + ulong(qh) * 128ul + ulong(d4);
   const float4 qv = float4(qp[0], qp[1], qp[2], qp[3]) * scale;
   float4 acc = float4(0.0f);
   float run_max = -1e30f;
@@ -9981,29 +10188,52 @@ kernel void k_muse_dflash_bidir_attn_tiled(
 
   const int lr = int(tid) >> 4;
   const int lc = (int(tid) & 15) * 8;
+  const ulong sc_off = ulong(n_kv) * 64ul + ulong(kvh) * 2ul;
 
   for (int phase = 0; phase < 2; ++phase) {
     const bool from_blk = (phase == 1);
     const int lo = from_blk ? 0 : ctx_start;
-    const int hi = from_blk ? a.B_blk : ctx_len;
+    const int hi = from_blk ? B_blk : ctx_len;
     for (int tb = lo; tb < hi; tb += 16) {
       const int t_cnt = min(16, hi - tb);
       for (int pass = 0; pass < 2; ++pass) {
         const int r = lr + pass * 8;
         if (r < t_cnt) {
-          device const ushort* kp;
-          device const ushort* vp;
-          if (from_blk) {
-            const ulong off = ulong(b_idx * a.B_blk + tb + r) * ulong(kvdim) + ulong(kvh) * 128ul + ulong(lc);
-            kp = a.blk_k + off; vp = a.blk_v + off;
+          if (TQ4_KV && !from_blk) {
+            const int st = (swa_ring_cap > 0) ? ((tb + r) % swa_ring_cap) : (tb + r);
+            device const uchar* krow = ctx_k + ulong(st) * ulong(tq4_row_bytes);
+            device const uchar* vrow = ctx_v + ulong(st) * ulong(tq4_row_bytes);
+            const ulong pk_off = ulong(kvh) * 64ul + ulong(lc >> 1);
+            const ushort kpk0 = *((device const ushort*)(krow + pk_off));
+            const ushort kpk1 = *((device const ushort*)(krow + pk_off + 2ul));
+            const ushort vpk0 = *((device const ushort*)(vrow + pk_off));
+            const ushort vpk1 = *((device const ushort*)(vrow + pk_off + 2ul));
+            const half ksc = *((device const half*)(krow + sc_off));
+            const half vsc = *((device const half*)(vrow + sc_off));
+            const half4 kh0 = muse_tq4_unpack_h4(kpk0, ksc);
+            const half4 kh1 = muse_tq4_unpack_h4(kpk1, ksc);
+            const half4 vh0 = muse_tq4_unpack_h4(vpk0, vsc);
+            const half4 vh1 = muse_tq4_unpack_h4(vpk1, vsc);
+            sK[r][lc + 0] = kh0.x; sK[r][lc + 1] = kh0.y; sK[r][lc + 2] = kh0.z; sK[r][lc + 3] = kh0.w;
+            sK[r][lc + 4] = kh1.x; sK[r][lc + 5] = kh1.y; sK[r][lc + 6] = kh1.z; sK[r][lc + 7] = kh1.w;
+            sV[r][lc + 0] = vh0.x; sV[r][lc + 1] = vh0.y; sV[r][lc + 2] = vh0.z; sV[r][lc + 3] = vh0.w;
+            sV[r][lc + 4] = vh1.x; sV[r][lc + 5] = vh1.y; sV[r][lc + 6] = vh1.z; sV[r][lc + 7] = vh1.w;
           } else {
-            const int st = (a.swa_ring_cap > 0) ? ((tb + r) % a.swa_ring_cap) : (tb + r);
-            const ulong off = ulong(st) * ulong(kvdim) + ulong(kvh) * 128ul + ulong(lc);
-            kp = ctx_k + off; vp = ctx_v + off;
-          }
-          for (int i = 0; i < 8; ++i) {
-            sK[r][lc + i] = as_type<half>(kp[i]);
-            sV[r][lc + i] = as_type<half>(vp[i]);
+            device const ushort* kp;
+            device const ushort* vp;
+            if (from_blk) {
+              const ulong off = ulong(b_idx * B_blk + tb + r) * ulong(kvdim) + ulong(kvh) * 128ul + ulong(lc);
+              kp = blk_k + off; vp = blk_v + off;
+            } else {
+              const int st = (swa_ring_cap > 0) ? ((tb + r) % swa_ring_cap) : (tb + r);
+              const ulong off = ulong(st) * ulong(kvdim) + ulong(kvh) * 128ul + ulong(lc);
+              kp = (device const ushort*)ctx_k + off;
+              vp = (device const ushort*)ctx_v + off;
+            }
+            for (int i = 0; i < 8; ++i) {
+              sK[r][lc + i] = as_type<half>(kp[i]);
+              sV[r][lc + i] = as_type<half>(vp[i]);
+            }
           }
         }
       }
@@ -10026,15 +10256,64 @@ kernel void k_muse_dflash_bidir_attn_tiled(
   }
 
   const float inv = (run_sum > 0.0f) ? (1.0f / run_sum) : 0.0f;
-  const float4 ov = acc * inv;
-  const ulong oi = ulong(bm) * ulong(qdim) + ulong(qh) * 128ul + ulong(d4);
-  a.out_f32[oi + 0] = ov.x; a.out_f32[oi + 1] = ov.y; a.out_f32[oi + 2] = ov.z; a.out_f32[oi + 3] = ov.w;
-  if (a.out_f16 != nullptr) {
-    a.out_f16[oi + 0] = f32_to_f16(ov.x);
-    a.out_f16[oi + 1] = f32_to_f16(ov.y);
-    a.out_f16[oi + 2] = f32_to_f16(ov.z);
-    a.out_f16[oi + 3] = f32_to_f16(ov.w);
+  float4 ov = acc * inv;
+  if (TQ4_KV) {
+    tq_fwht128_simd32(ov, lane, true);
   }
+  const ulong oi = ulong(bm) * ulong(qdim) + ulong(qh) * 128ul + ulong(d4);
+  out_f32[oi + 0] = ov.x; out_f32[oi + 1] = ov.y; out_f32[oi + 2] = ov.z; out_f32[oi + 3] = ov.w;
+  if (out_f16 != nullptr) {
+    out_f16[oi + 0] = f32_to_f16(ov.x);
+    out_f16[oi + 1] = f32_to_f16(ov.y);
+    out_f16[oi + 2] = f32_to_f16(ov.z);
+    out_f16[oi + 3] = f32_to_f16(ov.w);
+  }
+}
+
+kernel void k_muse_dflash_bidir_attn_tiled(
+    constant MuseDFlashBidirAttnTiledArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_dflash_bidir_attn_tiled_impl<false>(
+      a.q, a.ctx_k_ptrs, a.ctx_v_ptrs, a.ctx_lens, a.blk_k, a.blk_v,
+      a.out_f32, a.out_f16, a.B_blk, a.n_heads, a.n_kv, a.head_dim,
+      a.swa_window, a.swa_ring_cap, 0, sK, sV, tgid, tid, lane, sg);
+}
+
+struct MuseDFlashBidirAttnTiledTq4Args {
+  device const float*  q;
+  device const ulong*  ctx_k_ptrs;
+  device const ulong*  ctx_v_ptrs;
+  device const int*    ctx_lens;
+  device const ushort* blk_k;
+  device const ushort* blk_v;
+  device float*        out_f32;
+  device ushort*       out_f16;
+  int                  B_blk;
+  int                  n_heads;
+  int                  n_kv;
+  int                  head_dim;
+  int                  swa_window;
+  int                  swa_ring_cap;
+  int                  tq4_row_bytes;
+};
+
+kernel void k_muse_dflash_bidir_attn_tiled_tq4(
+    constant MuseDFlashBidirAttnTiledTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_dflash_bidir_attn_tiled_impl<true>(
+      a.q, a.ctx_k_ptrs, a.ctx_v_ptrs, a.ctx_lens, a.blk_k, a.blk_v,
+      a.out_f32, a.out_f16, a.B_blk, a.n_heads, a.n_kv, a.head_dim,
+      a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, sK, sV, tgid, tid, lane, sg);
 }
 
 struct MuseGqaFlashReduceMetaArgs {
