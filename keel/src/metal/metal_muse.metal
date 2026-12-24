@@ -7842,6 +7842,249 @@ kernel void k_muse_tail_fusion_copy(
   a.dst[i] = a.src[a.src_off_elems + i];
 }
 
+struct MuseTailFusionNormBatchArgs {
+  device const float* x;
+  device const float* w;
+  device float*       out;
+  int                 M;
+  int                 K;
+  int                 D;
+  float               eps;
+};
+
+// Batched per-tap non-centered RMSNorm for TapCrossAttn ring commit.
+// Grid: (K, M, 1), Block: 256.
+kernel void k_muse_tail_fusion_norm_batch(
+    constant MuseTailFusionNormBatchArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int k = int(tgid.x);
+  const int m = int(tgid.y);
+  if (m >= a.M || k >= a.K || a.D <= 0) return;
+  const ulong w_off = ulong(k) * ulong(a.D);
+  const ulong x_off = (ulong(m) * ulong(a.K) + ulong(k)) * ulong(a.D);
+  device const float* xk = a.x + x_off;
+  device const float* wk = a.w + w_off;
+  device float* ok = a.out + x_off;
+
+  float ss = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float v = xk[c];
+    ss = fma(v, v, ss);
+  }
+  threadgroup float s_wave[8];
+  const float tot = metal_tg_sum256(ss, s_wave, lane, sg);
+  const float inv = rsqrt(tot / float(a.D) + a.eps);
+  for (int c = int(tid); c < a.D; c += 256) {
+    ok[c] = xk[c] * inv * wk[c];
+  }
+}
+
+struct MuseTailFusionGatherPathTapsArgs {
+  device const float* src;
+  device float*       dst;
+  device const int*   dev_path;
+  device const int*   dev_kp;
+  int                 row_base;
+  int                 V_b;
+  int                 in_d;
+  int                 max_cap;
+};
+
+// Gathers the last n_eff = min(clamp(*dev_kp, 1, V_b), max_cap) accepted-path raw tap rows.
+// Grid: ((in_d + 255) / 256, max_cap, 1), Block: 256.
+kernel void k_muse_tail_fusion_gather_path_taps(
+    constant MuseTailFusionGatherPathTapsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x) * 256 + int(tid);
+  const int k = int(tgid.y);
+  if (i >= a.in_d || k >= a.max_cap || a.V_b <= 0 || a.max_cap <= 0) return;
+  const int kp = max(1, min(a.V_b, *a.dev_kp));
+  const int n_eff = min(kp, a.max_cap);
+  if (k >= n_eff) return;
+  const int nid = max(0, min(a.V_b - 1, a.dev_path[kp - n_eff + k]));
+  const ulong src_off = ulong(a.row_base + nid) * ulong(a.in_d);
+  a.dst[ulong(k) * ulong(a.in_d) + ulong(i)] = a.src[src_off + ulong(i)];
+}
+
+struct MuseTailFusionRingStoreBf16Args {
+  device const float* k_f32;
+  device const float* v_f32;
+  device ushort*      ring_bf16;
+  device const int*   dev_kp;
+  int                 layer_idx;
+  int                 W;
+  int                 d_tap;
+  int                 max_cap;
+  int                 V_b;
+  int                 base_pos;
+};
+
+// Writes projected K_tap/V_tap F32 rows into a slot's BF16 rolling ring [L, W, 2, d_tap].
+// Grid: ((d_tap + 255) / 256, max_cap, 1), Block: 256.
+kernel void k_muse_tail_fusion_ring_store_bf16(
+    constant MuseTailFusionRingStoreBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int c = int(tgid.x) * 256 + int(tid);
+  const int k = int(tgid.y);
+  if (c >= a.d_tap || k >= a.max_cap || a.W <= 0 || a.layer_idx < 0 || a.max_cap <= 0) return;
+  int pos_k = a.base_pos + k;
+  if (a.dev_kp != nullptr) {
+    const int kp = max(1, min(a.V_b, *a.dev_kp));
+    const int n_eff = min(kp, a.max_cap);
+    if (k >= n_eff) return;
+    pos_k = a.base_pos + (kp - n_eff) + k;
+  }
+  const int ridx = pos_k % a.W;
+  const ulong src_idx = ulong(k) * ulong(a.d_tap) + ulong(c);
+  const ulong dst_off =
+      ((ulong(a.layer_idx) * ulong(a.W) + ulong(ridx)) * 2ul) * ulong(a.d_tap) + ulong(c);
+  a.ring_bf16[dst_off] = f32_to_bf16(a.k_f32[src_idx]);
+  a.ring_bf16[dst_off + ulong(a.d_tap)] = f32_to_bf16(a.v_f32[src_idx]);
+}
+
+struct MuseTailFusionTapAttnArgs {
+  device const float*  q;
+  device const ulong*  row_ring_ptrs;
+  device const int*    row_ring_pos;
+  device const int*    row_j;
+  device const float*  rel_bias_l;
+  device float*        out;
+  int                  M;
+  int                  H;
+  int                  hd;
+  int                  W;
+  int                  layer_idx;
+  float                scale;
+};
+
+// Rolling multi-position fused-tap cross-attention (TapCrossAttn), online softmax.
+// Grid: (H, M, 1), Block: 32 (1 simdgroup per (head, draft row)).
+kernel void k_muse_tail_fusion_tap_attn(
+    constant MuseTailFusionTapAttnArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int h = int(tgid.x);
+  const int m = int(tgid.y);
+  if (h >= a.H || m >= a.M || a.hd <= 0 || a.W <= 0 || a.layer_idx < 0) return;
+  const int li = int(lane);
+  const int d_tap = a.H * a.hd;
+  const ulong q_off = ulong(m) * ulong(d_tap) + ulong(h) * ulong(a.hd);
+  device const float* q_row = a.q + q_off;
+  device float* o_row = a.out + q_off;
+
+  const ulong ring_va = a.row_ring_ptrs[m];
+  const int win_pos = a.row_ring_pos[m];
+  if (ring_va == 0ul || win_pos <= 0) {
+    for (int i = li; i < a.hd; i += 32) o_row[i] = 0.0f;
+    return;
+  }
+
+  const int W_eff = min(win_pos, a.W);
+  const int start_p = win_pos - W_eff;
+  const int j = a.row_j[m];
+  const int rb_max = a.W + 15;
+  device const ushort* ring_l =
+      (device const ushort*)ring_va + ulong(a.layer_idx) * ulong(a.W) * 2ul * ulong(d_tap);
+  device const float* rb_row = a.rel_bias_l + ulong(h) * ulong(a.W + 16);
+
+  if (a.hd <= 128) {
+    const int i0 = li;
+    const int i1 = li + 32;
+    const int i2 = li + 64;
+    const int i3 = li + 96;
+    const float q0 = (i0 < a.hd) ? q_row[i0] : 0.0f;
+    const float q1 = (i1 < a.hd) ? q_row[i1] : 0.0f;
+    const float q2 = (i2 < a.hd) ? q_row[i2] : 0.0f;
+    const float q3 = (i3 < a.hd) ? q_row[i3] : 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float m_max = -3.402823466e+38f;
+    float l_sum = 0.0f;
+
+    for (int w = 0; w < W_eff; ++w) {
+      const int ridx = (start_p + w) % a.W;
+      device const ushort* k_row =
+          ring_l + (ulong(ridx) * 2ul) * ulong(d_tap) + ulong(h) * ulong(a.hd);
+      device const ushort* v_row = k_row + ulong(d_tap);
+      float dot = 0.0f;
+      if (i0 < a.hd) dot = fma(q0, as_type<float>(uint(k_row[i0]) << 16), dot);
+      if (i1 < a.hd) dot = fma(q1, as_type<float>(uint(k_row[i1]) << 16), dot);
+      if (i2 < a.hd) dot = fma(q2, as_type<float>(uint(k_row[i2]) << 16), dot);
+      if (i3 < a.hd) dot = fma(q3, as_type<float>(uint(k_row[i3]) << 16), dot);
+      dot = simd_sum(dot);
+      int dist = min((W_eff - w) + j, rb_max);
+      const float sc = fma(dot, a.scale, rb_row[dist]);
+      const float n_max = (w == 0) ? sc : max(m_max, sc);
+      const float alpha = (w == 0) ? 0.0f : exp(m_max - n_max);
+      const float p = exp(sc - n_max);
+      m_max = n_max;
+      l_sum = fma(l_sum, alpha, p);
+      if (i0 < a.hd) o0 = fma(o0, alpha, p * as_type<float>(uint(v_row[i0]) << 16));
+      if (i1 < a.hd) o1 = fma(o1, alpha, p * as_type<float>(uint(v_row[i1]) << 16));
+      if (i2 < a.hd) o2 = fma(o2, alpha, p * as_type<float>(uint(v_row[i2]) << 16));
+      if (i3 < a.hd) o3 = fma(o3, alpha, p * as_type<float>(uint(v_row[i3]) << 16));
+    }
+    const float inv_l = 1.0f / l_sum;
+    if (i0 < a.hd) o_row[i0] = o0 * inv_l;
+    if (i1 < a.hd) o_row[i1] = o1 * inv_l;
+    if (i2 < a.hd) o_row[i2] = o2 * inv_l;
+    if (i3 < a.hd) o_row[i3] = o3 * inv_l;
+    return;
+  }
+
+  float m_max = -3.402823466e+38f;
+  float l_sum = 0.0f;
+  for (int w = 0; w < W_eff; ++w) {
+    const int ridx = (start_p + w) % a.W;
+    device const ushort* k_row =
+        ring_l + (ulong(ridx) * 2ul) * ulong(d_tap) + ulong(h) * ulong(a.hd);
+    float dot = 0.0f;
+    for (int i = li; i < a.hd; i += 32) {
+      dot = fma(q_row[i], as_type<float>(uint(k_row[i]) << 16), dot);
+    }
+    dot = simd_sum(dot);
+    int dist = min((W_eff - w) + j, rb_max);
+    const float sc = fma(dot, a.scale, rb_row[dist]);
+    const float n_max = (w == 0) ? sc : max(m_max, sc);
+    const float alpha = (w == 0) ? 0.0f : exp(m_max - n_max);
+    m_max = n_max;
+    l_sum = fma(l_sum, alpha, exp(sc - n_max));
+  }
+  const float inv_l = 1.0f / l_sum;
+  for (int c0 = 0; c0 < a.hd; c0 += 128) {
+    const int i0 = c0 + li;
+    const int i1 = c0 + li + 32;
+    const int i2 = c0 + li + 64;
+    const int i3 = c0 + li + 96;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int w = 0; w < W_eff; ++w) {
+      const int ridx = (start_p + w) % a.W;
+      device const ushort* k_row =
+          ring_l + (ulong(ridx) * 2ul) * ulong(d_tap) + ulong(h) * ulong(a.hd);
+      device const ushort* v_row = k_row + ulong(d_tap);
+      float dot = 0.0f;
+      for (int i = li; i < a.hd; i += 32) {
+        dot = fma(q_row[i], as_type<float>(uint(k_row[i]) << 16), dot);
+      }
+      dot = simd_sum(dot);
+      int dist = min((W_eff - w) + j, rb_max);
+      const float p = exp(fma(dot, a.scale, rb_row[dist]) - m_max) * inv_l;
+      if (i0 < a.hd) o0 = fma(p, as_type<float>(uint(v_row[i0]) << 16), o0);
+      if (i1 < a.hd) o1 = fma(p, as_type<float>(uint(v_row[i1]) << 16), o1);
+      if (i2 < a.hd) o2 = fma(p, as_type<float>(uint(v_row[i2]) << 16), o2);
+      if (i3 < a.hd) o3 = fma(p, as_type<float>(uint(v_row[i3]) << 16), o3);
+    }
+    if (i0 < a.hd) o_row[i0] = o0;
+    if (i1 < a.hd) o_row[i1] = o1;
+    if (i2 < a.hd) o_row[i2] = o2;
+    if (i3 < a.hd) o_row[i3] = o3;
+  }
+}
+
 struct MuseSoloSpecRefineSoftCarryArgs {
   device const float* topk_vals;
   device const int*   topk_ids;

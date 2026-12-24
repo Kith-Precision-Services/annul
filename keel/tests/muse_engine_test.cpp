@@ -3981,6 +3981,7 @@ std::vector<float> host_tail_fusion_ref_draft(
     }
   };
 
+  std::vector<float> taps_all(ad.tail_fusion.has_tap_attn() ? static_cast<size_t>(L) * K * D : 0u, 0.0f);
   if (L > 0) {
     for (int32_t l = 0; l < arch.n_layers; ++l) {
       run_layer(l, h, L, 0, false, false, pref_k[static_cast<size_t>(l)], pref_v[static_cast<size_t>(l)]);
@@ -3989,11 +3990,31 @@ std::vector<float> host_tail_fusion_ref_draft(
           std::memcpy(taps.data() + static_cast<size_t>(ti) * D,
                       h.data() + static_cast<size_t>(L - 1) * D,
                       static_cast<size_t>(D) * sizeof(float));
+          if (ad.tail_fusion.has_tap_attn()) {
+            for (int32_t p = 0; p < L; ++p) {
+              std::memcpy(taps_all.data() + (static_cast<size_t>(p) * K + static_cast<size_t>(ti)) * D,
+                          h.data() + static_cast<size_t>(p) * D,
+                          static_cast<size_t>(D) * sizeof(float));
+            }
+          }
         }
       }
     }
   }
   if (out_taps) *out_taps = taps;
+  std::vector<float> fc_win;
+  int32_t fc_win_len = 0;
+  if (ad.tail_fusion.has_tap_attn() && L > 0) {
+    fc_win_len = std::min(L, ad.tail_fusion.tap_window);
+    fc_win.resize(static_cast<size_t>(fc_win_len) * static_cast<size_t>(D));
+    for (int32_t w = 0; w < fc_win_len; ++w) {
+      const int32_t p = L - fc_win_len + w;
+      std::vector<float> fc;
+      assert(ad.tail_fusion.fuse_ctx_host(taps_all.data() + static_cast<size_t>(p) * K * D, fc));
+      std::memcpy(fc_win.data() + static_cast<size_t>(w) * static_cast<size_t>(D),
+                  fc.data(), static_cast<size_t>(D) * sizeof(float));
+    }
+  }
 
   // 2. Build draft canvas + apply tail_fusion injection.
   std::vector<float> dh(static_cast<size_t>(B) * D);
@@ -4016,6 +4037,11 @@ std::vector<float> host_tail_fusion_ref_draft(
     }
     if (ad.tail_fusion.has_dyn_conv() && static_cast<int32_t>(li) < ad.tail_fusion.num_draft_layers) {
       ad.tail_fusion.apply_dyn_conv_host(static_cast<int32_t>(li), dh.data(), B);
+    }
+    if (ad.tail_fusion.has_tap_attn() && static_cast<int32_t>(li) < ad.tail_fusion.num_draft_layers &&
+        fc_win_len > 0) {
+      ad.tail_fusion.apply_tap_attn_host(static_cast<int32_t>(li), dh.data(), B,
+                                         fc_win.data(), fc_win_len);
     }
     run_layer(l, dh, B, L, true, true, pref_k[static_cast<size_t>(l)], pref_v[static_cast<size_t>(l)]);
   }
@@ -4049,7 +4075,12 @@ void write_synthetic_tail_fusion_gguf(
     int32_t dyn_conv_rank = 0,
     int32_t dyn_conv_group_size = 0,
     bool emit_dyn_conv_meta = true,
-    bool dyn_conv_identity = false) {
+    bool dyn_conv_identity = false,
+    int32_t tap_window = 0,
+    int32_t tap_attn_heads = 0,
+    int32_t tap_attn_head_dim = 0,
+    bool emit_tap_attn_meta = true,
+    bool tap_attn_identity = false) {
   const int32_t D = arch.dim, H = arch.intermediate_size;
   const int32_t qdim = arch.n_heads * arch.head_dim;
   const int32_t kvdim = arch.n_kv_heads * arch.head_dim;
@@ -4143,6 +4174,32 @@ void write_synthetic_tail_fusion_gguf(
     g.add_f32_tensor("solospec_tail_fusion.dyn_conv_base", {static_cast<uint64_t>(D), nl * 2u}, base);
     g.add_f32_tensor("solospec_tail_fusion.dyn_conv_down", {static_cast<uint64_t>(D), nl * dr}, down);
     g.add_f32_tensor("solospec_tail_fusion.dyn_conv_up", {dr, nl * 2u * ng}, up);
+  }
+  if (tap_window > 0 && tap_attn_heads > 0 && tap_attn_head_dim > 0) {
+    const uint64_t nl = static_cast<uint64_t>(draft_layers.size());
+    const uint64_t W = static_cast<uint64_t>(tap_window);
+    const uint64_t H = static_cast<uint64_t>(tap_attn_heads);
+    const uint64_t hd = static_cast<uint64_t>(tap_attn_head_dim);
+    const uint64_t d_tap = H * hd;
+    const uint64_t rb_c = W + 16u;
+    if (emit_tap_attn_meta) {
+      g.add_u32("solospec.tail_fusion.tap_window", static_cast<uint32_t>(tap_window));
+      g.add_u32("solospec.tail_fusion.tap_attn_heads", static_cast<uint32_t>(tap_attn_heads));
+      g.add_u32("solospec.tail_fusion.tap_attn_head_dim", static_cast<uint32_t>(tap_attn_head_dim));
+    }
+    auto nw = rv_pos(nl * static_cast<uint64_t>(D), 1.0f, 0.25f);
+    auto wq = rv(nl * d_tap * static_cast<uint64_t>(D), 0.14f);
+    auto wk = rv(nl * d_tap * static_cast<uint64_t>(D), 0.14f);
+    auto wv = rv(nl * d_tap * static_cast<uint64_t>(D), 0.16f);
+    auto wo = tap_attn_identity ? std::vector<float>(nl * static_cast<uint64_t>(D) * d_tap, 0.0f)
+                                : rv(nl * static_cast<uint64_t>(D) * d_tap, 0.18f);
+    auto rb = rv(nl * H * rb_c, 0.20f);
+    g.add_f32_tensor("solospec_tail_fusion.tap_attn_norm_w", {static_cast<uint64_t>(D), nl}, nw);
+    g.add_f32_tensor("solospec_tail_fusion.tap_attn_q", {static_cast<uint64_t>(D), nl * d_tap}, wq);
+    g.add_f32_tensor("solospec_tail_fusion.tap_attn_k", {static_cast<uint64_t>(D), nl * d_tap}, wk);
+    g.add_f32_tensor("solospec_tail_fusion.tap_attn_v", {static_cast<uint64_t>(D), nl * d_tap}, wv);
+    g.add_f32_tensor("solospec_tail_fusion.tap_attn_o", {d_tap, nl * static_cast<uint64_t>(D)}, wo);
+    g.add_f32_tensor("solospec_tail_fusion.tap_attn_rel_bias", {rb_c, nl * H}, rb);
   }
   write_bytes_file(gguf_path, g.build());
 }
@@ -4387,6 +4444,475 @@ void run_tail_fusion_dyn_conv_test(
   assert(cos_d0 > 0.9999f && cos_b > 0.9999f);
 #else
   assert(md_d0 < 1e-4f && md_b < 1e-4f && md_id < 1e-4f);
+#endif
+}
+
+void run_tail_fusion_tap_attn_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+  const int32_t D = arch.dim;
+  const int32_t qdim = arch.n_heads * arch.head_dim;
+  const int32_t K = 2, R = 16, B = 6, lora_r = 4, mask_id = 17;
+  const int32_t dc_r = 8, dc_gs = std::max(1, D / 4);
+  const int32_t W = 64, ta_H = 4, ta_hd = 16;
+  const int32_t d_tap = ta_H * ta_hd;
+  const std::vector<uint32_t> draft_layers = {2u, 3u};
+  const std::vector<uint32_t> tap_layers = {0u, 1u};
+
+  TempDirGuard dir("muse_tf_tap_attn");
+  const auto gguf_meta = dir.dir / "tf_ta_meta.gguf";
+  const auto gguf_nometa = dir.dir / "tf_ta_nometa.gguf";
+  const auto gguf_ident = dir.dir / "tf_ta_ident.gguf";
+  write_synthetic_tail_fusion_gguf(arch, gguf_meta, K, R, B, lora_r, mask_id, draft_layers, tap_layers,
+                                   dc_r, dc_gs, true, false, W, ta_H, ta_hd, true, false);
+  write_synthetic_tail_fusion_gguf(arch, gguf_nometa, K, R, B, lora_r, mask_id, draft_layers, tap_layers,
+                                   dc_r, dc_gs, false, false, W, ta_H, ta_hd, false, false);
+  write_synthetic_tail_fusion_gguf(arch, gguf_ident, K, R, B, lora_r, mask_id, draft_layers, tap_layers,
+                                   dc_r, dc_gs, true, false, W, ta_H, ta_hd, true, true);
+
+  solospec::SoloSpecAdapter ad_meta{}, ad_nometa{}, ad_ident{};
+  std::string err;
+  assert(solospec::SoloSpecAdapter::load_from_gguf(gguf_meta.string(), ad_meta, err));
+  assert(solospec::SoloSpecAdapter::load_from_gguf(gguf_nometa.string(), ad_nometa, err));
+  assert(solospec::SoloSpecAdapter::load_from_gguf(gguf_ident.string(), ad_ident, err));
+  assert(ad_meta.tail_fusion.has_tap_attn() && ad_nometa.tail_fusion.has_tap_attn() && ad_ident.tail_fusion.has_tap_attn());
+  assert(ad_meta.tail_fusion.has_dyn_conv() && ad_nometa.tail_fusion.has_dyn_conv());
+  assert(ad_meta.tail_fusion.tap_window == W && ad_meta.tail_fusion.tap_attn_heads == ta_H &&
+         ad_meta.tail_fusion.tap_attn_head_dim == ta_hd);
+  assert(ad_nometa.tail_fusion.tap_window == W && ad_nometa.tail_fusion.tap_attn_heads == ta_H &&
+         ad_nometa.tail_fusion.tap_attn_head_dim == ta_hd);
+  assert(ad_meta.tail_fusion.valid() && ad_nometa.tail_fusion.valid() && ad_ident.tail_fusion.valid());
+
+  // Safetensors directory round-trip (with/without metadata) + strict rejection tests.
+  {
+    const auto st_dir = dir.dir / "st_ta";
+    std::filesystem::create_directories(st_dir);
+    write_text_file(st_dir / "adapter_config.json",
+                    "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8.0,\"target_modules\":[\"q_proj\"]}");
+    write_text_file(st_dir / "solospec_config.json",
+                    "{\"block_size\":6,\"verify_nodes\":5,\"mask_token_id\":17,\"draft_layer_ids\":[2,3],\"tail_fusion\":true,\"tap_layers\":[0,1],\"fusion_dim\":16,\"fusion_eps\":1e-5}");
+    const auto& tf = ad_meta.tail_fusion;
+    const int64_t nl = static_cast<int64_t>(draft_layers.size());
+    std::vector<float> dummy_a(static_cast<size_t>(lora_r) * D, 0.01f), dummy_b(static_cast<size_t>(qdim) * lora_r, 0.01f);
+    write_bytes_file(st_dir / "adapter_model.safetensors", serialize_safetensors_typed({
+        make_typed_tensor("base_model.model.model.layers.2.self_attn.q_proj.lora_A.weight", "F32", {lora_r, D}, dummy_a),
+        make_typed_tensor("base_model.model.model.layers.2.self_attn.q_proj.lora_B.weight", "F32", {qdim, lora_r}, dummy_b),
+    }));
+    const std::vector<TypedStTensor> base_tensors = {
+        make_typed_tensor("solospec_tail_fusion.tap_norm_w", "F32", {K * D}, tf.tap_norm_w),
+        make_typed_tensor("solospec_tail_fusion.fc_down", "F32", {R, K * D}, tf.fc_down),
+        make_typed_tensor("solospec_tail_fusion.fc_up", "F32", {D, R}, tf.fc_up),
+        make_typed_tensor("solospec_tail_fusion.out_norm_w", "F32", {D}, tf.out_norm_w),
+        make_typed_tensor("solospec_tail_fusion.pos_emb", "F32", {B, D}, tf.pos_emb),
+        make_typed_tensor("solospec_tail_fusion.slot_gate", "F32", {B, D}, tf.slot_gate),
+    };
+    std::vector<TypedStTensor> ta_tensors = base_tensors;
+    ta_tensors.push_back(make_typed_tensor("solospec_tail_fusion.tap_attn_norm_w", "F32", {nl, D}, tf.tap_attn_norm_w));
+    ta_tensors.push_back(make_typed_tensor("solospec_tail_fusion.tap_attn_q", "F32", {nl * d_tap, D}, tf.tap_attn_q));
+    ta_tensors.push_back(make_typed_tensor("solospec_tail_fusion.tap_attn_k", "F32", {nl * d_tap, D}, tf.tap_attn_k));
+    ta_tensors.push_back(make_typed_tensor("solospec_tail_fusion.tap_attn_v", "F32", {nl * d_tap, D}, tf.tap_attn_v));
+    ta_tensors.push_back(make_typed_tensor("solospec_tail_fusion.tap_attn_o", "F32", {nl * D, d_tap}, tf.tap_attn_o));
+    ta_tensors.push_back(make_typed_tensor("solospec_tail_fusion.tap_attn_rel_bias", "F32", {nl * ta_H, W + 16}, tf.tap_attn_rel_bias));
+
+    const std::vector<std::pair<std::string, std::string>> good_meta = {
+        {"solospec.tail_fusion.tap_window", std::to_string(W)},
+        {"solospec.tail_fusion.tap_attn_heads", std::to_string(ta_H)},
+        {"solospec.tail_fusion.tap_attn_head_dim", std::to_string(ta_hd)},
+    };
+    write_bytes_file(st_dir / "tail_fusion.safetensors", serialize_safetensors_typed(ta_tensors, good_meta));
+    solospec::SoloSpecAdapter st_ad{};
+    assert(solospec::SoloSpecAdapter::load_from_directory(st_dir.string(), st_ad, err));
+    assert(st_ad.tail_fusion.has_tap_attn() && st_ad.tail_fusion.tap_window == W &&
+           st_ad.tail_fusion.tap_attn_heads == ta_H && st_ad.tail_fusion.tap_attn_head_dim == ta_hd);
+    assert(max_abs_diff(st_ad.tail_fusion.tap_attn_rel_bias, tf.tap_attn_rel_bias) == 0.0f);
+
+    // Without metadata -> infer W, H, hd cleanly.
+    write_bytes_file(st_dir / "tail_fusion.safetensors", serialize_safetensors_typed(ta_tensors));
+    assert(solospec::SoloSpecAdapter::load_from_directory(st_dir.string(), st_ad, err));
+    assert(st_ad.tail_fusion.has_tap_attn() && st_ad.tail_fusion.tap_window == W &&
+           st_ad.tail_fusion.tap_attn_heads == ta_H && st_ad.tail_fusion.tap_attn_head_dim == ta_hd);
+
+    // Mismatched metadata -> fail loudly.
+    auto bad_meta = good_meta;
+    bad_meta[0].second = std::to_string(W + 4);
+    write_bytes_file(st_dir / "tail_fusion.safetensors", serialize_safetensors_typed(ta_tensors, bad_meta));
+    assert(!solospec::SoloSpecAdapter::load_from_directory(st_dir.string(), st_ad, err));
+
+    // Partial tensors (5 of 6) -> fail loudly.
+    std::vector<TypedStTensor> partial(ta_tensors.begin(), ta_tensors.end() - 1);
+    write_bytes_file(st_dir / "tail_fusion.safetensors", serialize_safetensors_typed(partial));
+    assert(!solospec::SoloSpecAdapter::load_from_directory(st_dir.string(), st_ad, err));
+
+    // Metadata present without tensors -> fail loudly.
+    write_bytes_file(st_dir / "tail_fusion.safetensors", serialize_safetensors_typed(base_tensors, good_meta));
+    assert(!solospec::SoloSpecAdapter::load_from_directory(st_dir.string(), st_ad, err));
+  }
+
+  // Host identity checks (W_eff == 0 skip, W_o == 0 exact identity) + active delta check.
+  DetRng rng(0x7A9A7711ULL);
+  std::vector<float> x_in(static_cast<size_t>(B * D));
+  for (float& v : x_in) v = rng.next_normal(0.7f);
+  const int32_t pos0_wrap = 73;  // wraps past W=64 (oldest = pos 9, newest = pos 72)
+  std::vector<float> fc_all0(static_cast<size_t>(pos0_wrap) * D);
+  for (float& v : fc_all0) v = rng.next_normal(0.5f);
+  {
+    std::vector<float> y_empty = x_in;
+    ad_meta.tail_fusion.apply_tap_attn_host(1, y_empty.data(), B, fc_all0.data(), 0);
+    assert(max_abs_diff(y_empty, x_in) == 0.0f);
+
+    std::vector<float> y_wo0 = x_in;
+    ad_ident.tail_fusion.apply_tap_attn_host(1, y_wo0.data(), B, fc_all0.data(), pos0_wrap);
+    assert(max_abs_diff(y_wo0, x_in) == 0.0f);
+
+    std::vector<float> y_act = x_in;
+    ad_meta.tail_fusion.apply_tap_attn_host(1, y_act.data(), B, fc_all0.data(), pos0_wrap);
+    assert(max_abs_diff(y_act, x_in) > 1e-2f);
+  }
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  {
+    // Standalone Metal kernel parity (<= 1e-4) covering C=1, C=2, ring wraparound past W=64,
+    // partial window, empty window (pos=0), ring_store_bf16, norm_batch, and gather_path_taps.
+    catalyst_metal::MetalDevice dev;
+    catalyst_metal::MetalModule mod;
+    assert(dev.init(0, err));
+    if (hsaco_env && hsaco_env[0] != '\0') {
+      assert(mod.load_metallib_file(dev, hsaco_env, err));
+    } else {
+      assert(mod.load_default_directory(dev, err));
+    }
+    const catalyst_metal::MetalKernelInfo* k_norm_b = nullptr;
+    const catalyst_metal::MetalKernelInfo* k_store = nullptr;
+    const catalyst_metal::MetalKernelInfo* k_tattn = nullptr;
+    const catalyst_metal::MetalKernelInfo* k_gather = nullptr;
+    assert(mod.resolve("k_muse_tail_fusion_norm_batch", k_norm_b, err));
+    assert(mod.resolve("k_muse_tail_fusion_ring_store_bf16", k_store, err));
+    assert(mod.resolve("k_muse_tail_fusion_tap_attn", k_tattn, err));
+    assert(mod.resolve("k_muse_tail_fusion_gather_path_taps", k_gather, err));
+
+    const auto& tf = ad_meta.tail_fusion;
+    const int32_t nl = static_cast<int32_t>(draft_layers.size());
+    const int32_t li = 1;
+    const int32_t pos_s0 = pos0_wrap;  // 73 (wrapped past W=64)
+    const int32_t pos_s1 = 5;          // partial window
+    const size_t ring_elems = static_cast<size_t>(nl) * W * 2u * d_tap;
+    const auto f32_to_bf16 = [](float f) -> uint16_t {
+      uint32_t x = 0;
+      std::memcpy(&x, &f, sizeof(float));
+      x += 0x7FFFu + ((x >> 16u) & 1u);
+      return static_cast<uint16_t>(x >> 16u);
+    };
+    const auto bf16_to_f32 = [](uint16_t b) -> float {
+      uint32_t u = static_cast<uint32_t>(b) << 16u;
+      float f = 0.0f;
+      std::memcpy(&f, &u, sizeof(float));
+      return f;
+    };
+
+    // Build K/V projections on host and write into GPU rings via k_muse_tail_fusion_ring_store_bf16 (wraparound!).
+    std::vector<float> k_s0(static_cast<size_t>(pos_s0) * d_tap), v_s0(static_cast<size_t>(pos_s0) * d_tap);
+    std::vector<float> k_s1(static_cast<size_t>(pos_s1) * d_tap), v_s1(static_cast<size_t>(pos_s1) * d_tap);
+    for (float& x : k_s0) x = rng.next_normal(0.5f);
+    for (float& x : v_s0) x = rng.next_normal(0.5f);
+    for (float& x : k_s1) x = rng.next_normal(0.5f);
+    for (float& x : v_s1) x = rng.next_normal(0.5f);
+
+    // Reference ring-quantized tap_attn output on host.
+    auto ref_tap_attn = [&](const std::vector<float>& q_rows,
+                            const std::vector<float>& k_all, const std::vector<float>& v_all,
+                            int32_t win_pos, int32_t M_rows) -> std::vector<float> {
+      std::vector<float> out(static_cast<size_t>(M_rows) * d_tap, 0.0f);
+      if (win_pos <= 0) return out;
+      const int32_t W_eff = std::min(win_pos, W);
+      const int32_t sp = win_pos - W_eff;
+      const float scale = 1.0f / std::sqrt(static_cast<float>(ta_hd));
+      const float* rb_l = tf.tap_attn_rel_bias.data() + static_cast<size_t>(li) * ta_H * (W + 16);
+      for (int32_t j = 0; j < M_rows; ++j) {
+        for (int32_t h = 0; h < ta_H; ++h) {
+          std::vector<double> sc(static_cast<size_t>(W_eff));
+          double mx = -1e30;
+          for (int32_t w = 0; w < W_eff; ++w) {
+            const int32_t p = sp + w;
+            double dot = 0.0;
+            for (int32_t i = 0; i < ta_hd; ++i) {
+              const float kf = bf16_to_f32(f32_to_bf16(k_all[static_cast<size_t>(p) * d_tap + h * ta_hd + i]));
+              dot += static_cast<double>(q_rows[static_cast<size_t>(j) * d_tap + h * ta_hd + i]) * kf;
+            }
+            const int32_t dist = std::min((W_eff - w) + j, W + 15);
+            sc[static_cast<size_t>(w)] = dot * scale + rb_l[static_cast<size_t>(h) * (W + 16) + dist];
+            mx = std::max(mx, sc[static_cast<size_t>(w)]);
+          }
+          double den = 0.0;
+          for (int32_t w = 0; w < W_eff; ++w) {
+            sc[static_cast<size_t>(w)] = std::exp(sc[static_cast<size_t>(w)] - mx);
+            den += sc[static_cast<size_t>(w)];
+          }
+          for (int32_t w = 0; w < W_eff; ++w) {
+            const int32_t p = sp + w;
+            const double pr = sc[static_cast<size_t>(w)] / den;
+            for (int32_t i = 0; i < ta_hd; ++i) {
+              const float vf = bf16_to_f32(f32_to_bf16(v_all[static_cast<size_t>(p) * d_tap + h * ta_hd + i]));
+              out[static_cast<size_t>(j) * d_tap + h * ta_hd + i] += static_cast<float>(pr * vf);
+            }
+          }
+        }
+      }
+      return out;
+    };
+
+    catalyst_metal::MetalUmaAlloc br0{}, br1{}, bk0{}, bv0{}, bk1{}, bv1{}, bq{}, brb{}, bout{};
+    catalyst_metal::MetalUmaAlloc bptrs{}, bpos{}, brj{};
+    assert(dev.alloc_shared(ring_elems * sizeof(uint16_t), br0, err));
+    assert(dev.alloc_shared(ring_elems * sizeof(uint16_t), br1, err));
+    assert(dev.alloc_shared(k_s0.size() * sizeof(float), bk0, err));
+    assert(dev.alloc_shared(v_s0.size() * sizeof(float), bv0, err));
+    assert(dev.alloc_shared(k_s1.size() * sizeof(float), bk1, err));
+    assert(dev.alloc_shared(v_s1.size() * sizeof(float), bv1, err));
+    assert(dev.alloc_shared(static_cast<size_t>(2 * B) * d_tap * sizeof(float), bq, err));
+    assert(dev.alloc_shared(static_cast<size_t>(ta_H) * (W + 16) * sizeof(float), brb, err));
+    assert(dev.alloc_shared(static_cast<size_t>(2 * B) * d_tap * sizeof(float), bout, err));
+    assert(dev.alloc_shared(static_cast<size_t>(2 * B) * sizeof(uint64_t), bptrs, err));
+    assert(dev.alloc_shared(static_cast<size_t>(2 * B) * sizeof(int32_t), bpos, err));
+    assert(dev.alloc_shared(static_cast<size_t>(2 * B) * sizeof(int32_t), brj, err));
+    std::memset(br0.host_ptr, 0, ring_elems * sizeof(uint16_t));
+    std::memset(br1.host_ptr, 0, ring_elems * sizeof(uint16_t));
+    std::memcpy(bk0.host_ptr, k_s0.data(), k_s0.size() * sizeof(float));
+    std::memcpy(bv0.host_ptr, v_s0.data(), v_s0.size() * sizeof(float));
+    std::memcpy(bk1.host_ptr, k_s1.data(), k_s1.size() * sizeof(float));
+    std::memcpy(bv1.host_ptr, v_s1.data(), v_s1.size() * sizeof(float));
+    std::vector<float> q_c2(static_cast<size_t>(2 * B) * d_tap);
+    for (float& x : q_c2) x = rng.next_normal(0.6f);
+    std::memcpy(bq.host_ptr, q_c2.data(), q_c2.size() * sizeof(float));
+    std::memcpy(brb.host_ptr,
+                tf.tap_attn_rel_bias.data() + static_cast<size_t>(li) * ta_H * (W + 16),
+                static_cast<size_t>(ta_H) * (W + 16) * sizeof(float));
+
+    // Store in two chunks (first 40, then 33) for s0 to prove wraparound across 64 works.
+    {
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push_args(*k_store, static_cast<uint32_t>((d_tap + 255) / 256), 40u, 1, 256, 1, 1, true, err,
+                          bk0.gpu_addr, bv0.gpu_addr, br0.gpu_addr, uint64_t{0}, li, W, d_tap, 40, 0, 0));
+      assert(mb.push_args(*k_store, static_cast<uint32_t>((d_tap + 255) / 256), 33u, 1, 256, 1, 1, true, err,
+                          bk0.gpu_addr + static_cast<uint64_t>(40 * d_tap) * sizeof(float),
+                          bv0.gpu_addr + static_cast<uint64_t>(40 * d_tap) * sizeof(float),
+                          br0.gpu_addr, uint64_t{0}, li, W, d_tap, 33, 0, 40));
+      assert(mb.push_args(*k_store, static_cast<uint32_t>((d_tap + 255) / 256), static_cast<uint32_t>(pos_s1), 1, 256, 1, 1, true, err,
+                          bk1.gpu_addr, bv1.gpu_addr, br1.gpu_addr, uint64_t{0}, li, W, d_tap, pos_s1, 0, 0));
+      assert(mb.submit_and_wait(err));
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(ta_hd));
+    auto run_metal_ta = [&](int32_t C, int32_t p0_s0, int32_t p0_s1) -> std::vector<float> {
+      const int32_t M = C * B;
+      auto* pt = reinterpret_cast<uint64_t*>(bptrs.host_ptr);
+      auto* pp = reinterpret_cast<int32_t*>(bpos.host_ptr);
+      auto* rj = reinterpret_cast<int32_t*>(brj.host_ptr);
+      for (int32_t j = 0; j < B; ++j) { pt[j] = br0.gpu_addr; pp[j] = p0_s0; rj[j] = j; }
+      if (C == 2) {
+        for (int32_t j = 0; j < B; ++j) { pt[B + j] = br1.gpu_addr; pp[B + j] = p0_s1; rj[B + j] = j; }
+      }
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push_args(*k_tattn, static_cast<uint32_t>(ta_H), static_cast<uint32_t>(M), 1, 32, 1, 1, true, err,
+                          bq.gpu_addr, bptrs.gpu_addr, bpos.gpu_addr, brj.gpu_addr, brb.gpu_addr, bout.gpu_addr,
+                          M, ta_H, ta_hd, W, li, scale));
+      assert(mb.submit_and_wait(err));
+      std::vector<float> got(static_cast<size_t>(M) * d_tap);
+      std::memcpy(got.data(), bout.host_ptr, got.size() * sizeof(float));
+      return got;
+    };
+    const auto got_c1 = run_metal_ta(1, pos_s0, 0);
+    const auto ref_c1 = ref_tap_attn(std::vector<float>(q_c2.begin(), q_c2.begin() + static_cast<ptrdiff_t>(B * d_tap)),
+                                     k_s0, v_s0, pos_s0, B);
+    const auto got_c2 = run_metal_ta(2, pos_s0, pos_s1);
+    auto ref_c2 = ref_c1;
+    const auto ref_s1 = ref_tap_attn(std::vector<float>(q_c2.begin() + static_cast<ptrdiff_t>(B * d_tap), q_c2.end()),
+                                     k_s1, v_s1, pos_s1, B);
+    ref_c2.insert(ref_c2.end(), ref_s1.begin(), ref_s1.end());
+    const auto got_zero = run_metal_ta(1, 0, 0);
+    float max_zero = 0.0f;
+    for (float z : got_zero) max_zero = std::max(max_zero, std::fabs(z));
+
+    const float md_c1 = max_abs_diff(got_c1, ref_c1);
+    const float md_c2 = max_abs_diff(got_c2, ref_c2);
+
+    // Quick parity check for k_muse_tail_fusion_norm_batch + k_muse_tail_fusion_gather_path_taps.
+    float md_norm = 0.0f, md_gather = 0.0f;
+    {
+      const int32_t in_d = K * D, M_n = 4, V_b = 6;
+      std::vector<float> raw(static_cast<size_t>(V_b) * in_d);
+      for (float& x : raw) x = rng.next_normal(0.8f);
+      catalyst_metal::MetalUmaAlloc braw{}, bnw{}, bno{}, bg{}, bpath{}, bkp{};
+      assert(dev.alloc_shared(raw.size() * sizeof(float), braw, err));
+      assert(dev.alloc_shared(static_cast<size_t>(in_d) * sizeof(float), bnw, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_n) * in_d * sizeof(float), bno, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M_n) * in_d * sizeof(float), bg, err));
+      assert(dev.alloc_shared(static_cast<size_t>(V_b) * sizeof(int32_t), bpath, err));
+      assert(dev.alloc_shared(sizeof(int32_t), bkp, err));
+      std::memcpy(braw.host_ptr, raw.data(), raw.size() * sizeof(float));
+      std::memcpy(bnw.host_ptr, tf.tap_norm_w.data(), static_cast<size_t>(in_d) * sizeof(float));
+      const int32_t path[6] = {0, 2, 4, 5, 1, 3};
+      const int32_t kp = 4;
+      std::memcpy(bpath.host_ptr, path, sizeof(path));
+      std::memcpy(bkp.host_ptr, &kp, sizeof(kp));
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push_args(*k_gather, static_cast<uint32_t>((in_d + 255) / 256), static_cast<uint32_t>(M_n), 1, 256, 1, 1, true, err,
+                          braw.gpu_addr, bg.gpu_addr, bpath.gpu_addr, bkp.gpu_addr, 0, V_b, in_d, M_n));
+      assert(mb.push_args(*k_norm_b, static_cast<uint32_t>(K), static_cast<uint32_t>(M_n), 1, 256, 1, 1, true, err,
+                          bg.gpu_addr, bnw.gpu_addr, bno.gpu_addr, M_n, K, D, tf.eps));
+      assert(mb.submit_and_wait(err));
+      std::vector<float> got_g(static_cast<size_t>(M_n) * in_d), got_n(static_cast<size_t>(M_n) * in_d);
+      std::memcpy(got_g.data(), bg.host_ptr, got_g.size() * sizeof(float));
+      std::memcpy(got_n.data(), bno.host_ptr, got_n.size() * sizeof(float));
+      for (int32_t r = 0; r < M_n; ++r) {
+        const int32_t nid = path[r];
+        for (int32_t i = 0; i < in_d; ++i) {
+          md_gather = std::max(md_gather, std::fabs(got_g[static_cast<size_t>(r) * in_d + i] -
+                                                    raw[static_cast<size_t>(nid) * in_d + i]));
+        }
+        for (int32_t k = 0; k < K; ++k) {
+          const float* xk = raw.data() + static_cast<size_t>(nid) * in_d + static_cast<size_t>(k) * D;
+          const float* wk = tf.tap_norm_w.data() + static_cast<size_t>(k) * D;
+          double ss = 0.0;
+          for (int32_t c = 0; c < D; ++c) ss += static_cast<double>(xk[c]) * static_cast<double>(xk[c]);
+          const double inv = 1.0 / std::sqrt(ss / static_cast<double>(D) + static_cast<double>(tf.eps));
+          for (int32_t c = 0; c < D; ++c) {
+            const float ref_v = static_cast<float>(static_cast<double>(xk[c]) * inv * static_cast<double>(wk[c]));
+            md_norm = std::max(md_norm, std::fabs(got_n[static_cast<size_t>(r) * in_d + static_cast<size_t>(k) * D + c] - ref_v));
+          }
+        }
+      }
+      dev.free_shared(braw); dev.free_shared(bnw); dev.free_shared(bno);
+      dev.free_shared(bg); dev.free_shared(bpath); dev.free_shared(bkp);
+    }
+
+    dev.free_shared(br0); dev.free_shared(br1); dev.free_shared(bk0); dev.free_shared(bv0);
+    dev.free_shared(bk1); dev.free_shared(bv1); dev.free_shared(bq); dev.free_shared(brb);
+    dev.free_shared(bout); dev.free_shared(bptrs); dev.free_shared(bpos); dev.free_shared(brj);
+    mod.unload();
+    dev.shutdown();
+    std::printf("[tail-fusion-tap-attn-metal] c1_md=%.2e c2_md=%.2e zero=%.2e gather=%.2e norm=%.2e\n",
+                md_c1, md_c2, max_zero, md_gather, md_norm);
+    assert(md_c1 <= 1e-4f && md_c2 <= 1e-4f && max_zero == 0.0f && md_gather == 0.0f && md_norm <= 1e-5f);
+  }
+#endif
+
+  // End-to-end engine test (prompt0 length 72 > W=64 for wraparound, C=1 and C=2, graph on/off,
+  // linear verify + commit, tree verify + compact, identity at W_o=0).
+  assert(ad_meta.convert_weights_to_fp16(err));
+  assert(ad_ident.convert_weights_to_fp16(err));
+  std::vector<int32_t> prompt0(72), prompt1(6);
+  for (size_t i = 0; i < prompt0.size(); ++i) prompt0[i] = static_cast<int32_t>((i * 37 + 5) % arch.vocab_size);
+  prompt1 = {12, 64, 9, 31, 77, 21};
+  const int32_t pend0 = 23, pend1 = 58;
+  const auto ref_d0 = host_tail_fusion_ref_draft(arch, blob, ad_meta, prompt0, pend0);
+  const auto ref_d1 = host_tail_fusion_ref_draft(arch, blob, ad_meta, prompt1, pend1);
+  const auto ref_id0 = host_tail_fusion_ref_draft(arch, blob, ad_ident, prompt0, pend0);
+
+  auto run_eng = [&](const std::filesystem::path& gp, bool use_graphs,
+                     std::vector<float>& out0, std::vector<float>& out_batch,
+                     std::vector<float>& out_after_lv, std::vector<float>& out_after_tv) {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.max_ctx = 256;
+    opts.max_batch = 80;
+    opts.max_logit_rows = 80;
+    opts.max_slots = 4;
+    opts.elastic_kv = false;
+    opts.use_graphs = use_graphs;
+    opts.weight_mode = MuseWeightMode::Bf16;
+    opts.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    std::string lerr;
+    assert(init_engine_with_retry(eng, opts, lerr));
+    assert(eng.load_from_memory(blob, arch, lerr));
+    assert(eng.load_solospec_adapter(gp, lerr));
+    int32_t dummy = -1;
+    assert(eng.prefill_slot(0, prompt0, dummy, nullptr, lerr));
+    assert(eng.prefill_slot(1, prompt1, dummy, nullptr, lerr));
+    assert(eng.forward_solospec_draft(0, pend0, 0, nullptr, out0, nullptr, lerr));
+    std::vector<MuseGlimmerEngine::BatchedDraftSlot> reqs = {
+        {0, pend0, B, nullptr, 0}, {1, pend1, B, nullptr, 0},
+    };
+    bool used_sp = false;
+    assert(eng.forward_solospec_draft_batch(reqs, &out_batch, nullptr, used_sp, nullptr, lerr));
+    assert(!used_sp);
+
+    // Exercise LinearVerify + commit_linear_verify ring update.
+    std::vector<int32_t> lv_toks = {pend0, 11, 29};
+    std::vector<float> lv_logits;
+    assert(eng.forward_linear_verify(0, lv_toks, &lv_logits, nullptr, lerr));
+    const std::vector<int32_t> lv_acc = {pend0, 11};
+    assert(eng.commit_linear_verify(0, static_cast<int32_t>(prompt0.size()), 3, lv_acc, lerr));
+    assert(eng.forward_solospec_draft(0, 29, 0, nullptr, out_after_lv, nullptr, lerr));
+
+    // Exercise TreeVerify + compact_tree_kv ring update.
+    solospec::VellumTreePlan plan{};
+    plan.base_pos = static_cast<int32_t>(prompt0.size()) + 2;
+    plan.n_nodes = 3;
+    plan.token_ids[0] = 29;
+    plan.token_ids[1] = 7;
+    plan.token_ids[2] = 15;
+    plan.parent_idx[0] = -1;
+    plan.parent_idx[1] = 0;
+    plan.parent_idx[2] = 1;
+    assert(plan.rebuild_metadata());
+    assert(plan.validate());
+    std::vector<float> tv_logits;
+    assert(eng.forward_tree_verify(0, plan, tv_logits, lerr));
+    const std::vector<int32_t> acc_path = {0, 1};
+    const std::vector<int32_t> acc_toks = {29, 7};
+    assert(eng.compact_tree_kv(0, plan.base_pos, plan.n_nodes, acc_path, acc_toks, lerr));
+    assert(eng.forward_solospec_draft(0, 15, 0, nullptr, out_after_tv, nullptr, lerr));
+  };
+
+  std::vector<float> off0, offb, off_lv, off_tv, on0, onb, on_lv, on_tv, id0, idb, id_lv, id_tv;
+  run_isolated([&]() { run_eng(gguf_meta, false, off0, offb, off_lv, off_tv); });
+  run_isolated([&]() { run_eng(gguf_meta, true, on0, onb, on_lv, on_tv); });
+  run_isolated([&]() { run_eng(gguf_ident, true, id0, idb, id_lv, id_tv); });
+
+  std::vector<int32_t> full_seq = prompt0;
+  full_seq.push_back(pend0);
+  full_seq.push_back(11);
+  const auto ref_lv = host_tail_fusion_ref_draft(arch, blob, ad_meta, full_seq, 29);
+  full_seq.push_back(29);
+  full_seq.push_back(7);
+  const auto ref_tv = host_tail_fusion_ref_draft(arch, blob, ad_meta, full_seq, 15);
+
+  std::vector<float> ref_b = ref_d0;
+  ref_b.insert(ref_b.end(), ref_d1.begin(), ref_d1.end());
+  const float md_d0 = max_abs_diff(on0, ref_d0);
+  const float cos_d0 = cosine_similarity(on0, ref_d0);
+  const std::vector<float> got_d1(onb.begin() + static_cast<ptrdiff_t>(B * arch.vocab_size), onb.end());
+  const float md_d1 = max_abs_diff(got_d1, ref_d1);
+  const float cos_d1 = cosine_similarity(got_d1, ref_d1);
+  const float md_b = max_abs_diff(onb, ref_b);
+  const float cos_b = cosine_similarity(onb, ref_b);
+  const float md_lv = max_abs_diff(on_lv, ref_lv);
+  const float md_tv = max_abs_diff(on_tv, ref_tv);
+  const float md_graph = std::max({max_abs_diff(on0, off0), max_abs_diff(onb, offb),
+                                   max_abs_diff(on_lv, off_lv), max_abs_diff(on_tv, off_tv)});
+  const float md_active = max_abs_diff(on0, id0);
+  const float md_id = max_abs_diff(id0, ref_id0);
+  std::vector<float> got_delta(on0.size()), ref_delta(ref_d0.size());
+  for (size_t i = 0; i < on0.size(); ++i) {
+    got_delta[i] = on0[i] - id0[i];
+    ref_delta[i] = ref_d0[i] - ref_id0[i];
+  }
+  const float cos_delta = cosine_similarity(got_delta, ref_delta);
+  const float md_delta = max_abs_diff(got_delta, ref_delta);
+  std::printf("[tail-fusion-tap-attn] d0(md=%.2e cos=%.6f) d1(md=%.2e cos=%.6f) batch2(md=%.2e cos=%.6f) lv=%.2e tv=%.2e graph=%.2e id_md=%.2e active_diff=%.2e delta(md=%.2e cos=%.6f)\n",
+              md_d0, cos_d0, md_d1, cos_d1, md_b, cos_b, md_lv, md_tv, md_graph, md_id, md_active, md_delta, cos_delta);
+  assert(md_graph <= 1e-5f);
+  assert(md_active > 1e-2f);
+#if ANNUL_MUSE_HAS_GPU
+  assert(md_d0 < 5e-2f && md_b < 5e-2f && md_lv < 5e-2f && md_tv < 5e-2f && md_id < 5e-2f);
+  assert(md_d1 < 5e-3f && cos_d1 > 0.99999f);
+  assert(cos_d0 > 0.9995f && cos_b > 0.9995f && cos_delta > 0.999f);
+#else
+  assert(md_d0 < 1e-4f && md_b < 1e-4f && md_lv < 1e-4f && md_tv < 1e-4f && md_id < 1e-4f);
 #endif
 }
 
@@ -5440,6 +5966,7 @@ int main() {
     run_runtime_lora_test(arch, blob, hsaco_env);
     run_tail_fusion_solospec_test(arch, blob, hsaco_env);
     run_tail_fusion_dyn_conv_test(arch, blob, hsaco_env);
+    run_tail_fusion_tap_attn_test(arch, blob, hsaco_env);
     run_batched_solospec_tail_fusion_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV");
   }
   if (run_mxfp4) {
