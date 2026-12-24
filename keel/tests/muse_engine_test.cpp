@@ -4908,7 +4908,9 @@ void run_tail_fusion_tap_attn_test(
   assert(md_graph <= 1e-5f);
   assert(md_active > 1e-2f);
 #if ANNUL_MUSE_HAS_GPU
-  for (auto* wv : {&ad_meta.tail_fusion.tap_attn_q, &ad_meta.tail_fusion.tap_attn_k,
+  for (auto* wv : {&ad_meta.tail_fusion.fc_down, &ad_meta.tail_fusion.fc_up,
+                   &ad_meta.tail_fusion.bridge_down, &ad_meta.tail_fusion.bridge_up,
+                   &ad_meta.tail_fusion.tap_attn_q, &ad_meta.tail_fusion.tap_attn_k,
                    &ad_meta.tail_fusion.tap_attn_v, &ad_meta.tail_fusion.tap_attn_o}) {
     for (float& x : *wv) x = quant::bf16_to_f32(quant::f32_to_bf16(x));
   }
@@ -7902,6 +7904,162 @@ void run_metal_vision_parity_test(const char* hsaco_env) {
 #endif
 }
 
+void run_metal_solospec_bf16_path_parity_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+  else assert(mod.load_default_directory(dev, err));
+
+  auto must_resolve = [&](const char* name) -> const catalyst_metal::MetalKernelInfo* {
+    const catalyst_metal::MetalKernelInfo* k = nullptr;
+    assert(mod.resolve(name, k, err));
+    return k;
+  };
+  const auto* k_tf_gemv   = must_resolve("k_muse_tail_fusion_gemv_bf16");
+  const auto* k_tf_copyp  = must_resolve("k_muse_tail_fusion_copy_from_path");
+  const auto* k_tf_gemm_m = must_resolve("k_muse_tail_fusion_gemm_m_bf16");
+
+  auto f32_to_bf16 = [](float v) -> uint16_t { return muse_vision::f32_to_bf16_rn(v); };
+  auto bf16_to_f32 = [](uint16_t h) -> float {
+    uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4u);
+    return f;
+  };
+  auto silu_ref = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+  auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki, const void* arg, size_t sz,
+                   uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx_t) {
+    catalyst_metal::MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    assert(mb.push(*ki, gx, gy, gz, bx_t, 1u, 1u, arg, sz, true, err));
+    assert(mb.submit_and_wait(err));
+  };
+
+  DetRng rng(20261225ull);
+  auto rand_f = [&](float lo, float hi) -> float {
+    const float u = static_cast<float>(rng.next_u64() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+    return lo + (hi - lo) * u;
+  };
+
+  // 1. k_muse_tail_fusion_gemv_bf16 (vec4 + odd K, SiLU on/off)
+  {
+    struct GemvArgs { uint64_t w, x, y; int32_t N, K, apply_silu; };
+    for (int32_t K : {384, 131}) {
+      for (int32_t silu : {0, 1}) {
+        const int32_t N = 97;
+        std::vector<uint16_t> W(static_cast<size_t>(N) * K);
+        std::vector<float> X(K), ref(N);
+        for (auto& h : W) h = f32_to_bf16(rand_f(-0.5f, 0.5f));
+        for (auto& v : X) v = rand_f(-1.0f, 1.0f);
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t k = 0; k < K; ++k) {
+            acc += static_cast<double>(bf16_to_f32(W[static_cast<size_t>(n) * K + k])) * X[k];
+          }
+          ref[n] = silu ? silu_ref(static_cast<float>(acc)) : static_cast<float>(acc);
+        }
+        catalyst_metal::MetalUmaAlloc bw{}, bx{}, by{};
+        assert(dev.alloc_shared(W.size() * 2u, bw, err));
+        assert(dev.alloc_shared(X.size() * 4u, bx, err));
+        assert(dev.alloc_shared(ref.size() * 4u, by, err));
+        std::memcpy(bw.host_ptr, W.data(), W.size() * 2u);
+        std::memcpy(bx.host_ptr, X.data(), X.size() * 4u);
+        GemvArgs args{bw.gpu_addr, bx.gpu_addr, by.gpu_addr, N, K, silu};
+        run_k(k_tf_gemv, &args, sizeof(args), static_cast<uint32_t>((N + 3) / 4), 1u, 1u, 128u);
+        const auto* got = static_cast<const float*>(by.host_ptr);
+        float max_diff = 0.0f;
+        for (int32_t n = 0; n < N; ++n) max_diff = std::max(max_diff, std::fabs(got[n] - ref[n]));
+        assert(max_diff < 2e-5f);
+        for (auto* b : {&bw, &bx, &by}) dev.free_shared(*b);
+      }
+    }
+  }
+
+  // 2. k_muse_tail_fusion_copy_from_path (normal + clamped keep + clamped node)
+  {
+    struct CopyPathArgs { uint64_t src, dst, dev_path, dev_keep; int32_t row_base, V_b, n_elems; };
+    const int32_t V_b = 8, row_base = 16, n_elems = 517;
+    const int32_t total_rows = row_base + V_b + 2;
+    std::vector<float> src(static_cast<size_t>(total_rows) * n_elems);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<float>(i) * 0.25f - 10.0f;
+    const std::vector<int32_t> path = {0, 3, 2, 6, 5, 99, 1, 7};
+    catalyst_metal::MetalUmaAlloc bsrc{}, bdst{}, bp{}, bk{};
+    assert(dev.alloc_shared(src.size() * 4u, bsrc, err));
+    assert(dev.alloc_shared(n_elems * 4u, bdst, err));
+    assert(dev.alloc_shared(path.size() * 4u, bp, err));
+    assert(dev.alloc_shared(4u, bk, err));
+    std::memcpy(bsrc.host_ptr, src.data(), src.size() * 4u);
+    std::memcpy(bp.host_ptr, path.data(), path.size() * 4u);
+    for (int32_t keep_in : {0, 1, 4, 6, 99}) {
+      *static_cast<int32_t*>(bk.host_ptr) = keep_in;
+      std::memset(bdst.host_ptr, 0, n_elems * 4u);
+      CopyPathArgs args{bsrc.gpu_addr, bdst.gpu_addr, bp.gpu_addr, bk.gpu_addr, row_base, V_b, n_elems};
+      run_k(k_tf_copyp, &args, sizeof(args), static_cast<uint32_t>((n_elems + 255) / 256), 1u, 1u, 256u);
+      const int32_t kp = std::max(1, std::min(V_b, keep_in));
+      const int32_t last_node = std::max(0, std::min(V_b - 1, path[kp - 1]));
+      const float* expected = src.data() + static_cast<size_t>(row_base + last_node) * n_elems;
+      assert(std::memcmp(bdst.host_ptr, expected, static_cast<size_t>(n_elems) * 4u) == 0);
+    }
+    for (auto* b : {&bsrc, &bdst, &bp, &bk}) dev.free_shared(*b);
+  }
+
+  // 3. k_muse_tail_fusion_gemm_m_bf16 (vec4 + odd K, SiLU on/off, add_residual on/off)
+  {
+    struct GemmMArgs { uint64_t w, x, y; int32_t M, N, K, apply_silu, add_residual; };
+    const int32_t M = 7, N = 99;
+    for (int32_t K : {256, 129}) {
+      for (int32_t silu : {0, 1}) {
+        for (int32_t add_res : {0, 1}) {
+          std::vector<uint16_t> W(static_cast<size_t>(N) * K);
+          std::vector<float> X(static_cast<size_t>(M) * K);
+          std::vector<float> Y0(static_cast<size_t>(M) * N);
+          std::vector<float> ref(static_cast<size_t>(M) * N);
+          for (auto& h : W) h = f32_to_bf16(rand_f(-0.5f, 0.5f));
+          for (auto& v : X) v = rand_f(-1.0f, 1.0f);
+          for (auto& v : Y0) v = rand_f(-2.0f, 2.0f);
+          for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+              double acc = 0.0;
+              for (int32_t k = 0; k < K; ++k) {
+                acc += static_cast<double>(bf16_to_f32(W[static_cast<size_t>(n) * K + k])) *
+                       X[static_cast<size_t>(m) * K + k];
+              }
+              const float v = silu ? silu_ref(static_cast<float>(acc)) : static_cast<float>(acc);
+              const size_t yi = static_cast<size_t>(m) * N + n;
+              ref[yi] = add_res ? (Y0[yi] + v) : v;
+            }
+          }
+          catalyst_metal::MetalUmaAlloc bw{}, bx{}, by{};
+          assert(dev.alloc_shared(W.size() * 2u, bw, err));
+          assert(dev.alloc_shared(X.size() * 4u, bx, err));
+          assert(dev.alloc_shared(ref.size() * 4u, by, err));
+          std::memcpy(bw.host_ptr, W.data(), W.size() * 2u);
+          std::memcpy(bx.host_ptr, X.data(), X.size() * 4u);
+          std::memcpy(by.host_ptr, Y0.data(), Y0.size() * 4u);
+          GemmMArgs args{bw.gpu_addr, bx.gpu_addr, by.gpu_addr, M, N, K, silu, add_res};
+          run_k(k_tf_gemm_m, &args, sizeof(args),
+                static_cast<uint32_t>((N + 3) / 4), static_cast<uint32_t>(M), 1u, 128u);
+          const auto* got = static_cast<const float*>(by.host_ptr);
+          float max_diff = 0.0f;
+          for (size_t i = 0; i < ref.size(); ++i) max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+          assert(max_diff < 2e-5f);
+          for (auto* b : {&bw, &bx, &by}) dev.free_shared(*b);
+        }
+      }
+    }
+  }
+
+  mod.unload();
+  dev.shutdown();
+  std::printf("[Metal-SoloSpec-BF16-Path] PASS: k_muse_tail_fusion_gemv_bf16 + gemm_m_bf16 + copy_from_path verified vs FP64 CPU oracle\n");
+#else
+  (void)hsaco_env;
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -7935,6 +8093,7 @@ int main() {
   run_dflash2_tq4_swa_kv_test(hsaco_env);
   run_metal_fitq2_sg_tg_parity_test(hsaco_env);
   run_metal_vision_parity_test(hsaco_env);
+  run_metal_solospec_bf16_path_parity_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
