@@ -12099,6 +12099,38 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_layer_mix(
   }
 }
 
+// Per-layer DFlash-2-style grouped dynamic causal conv for SoloSpec TailFusion:
+//   x_out[m, c] = (bk0[c] + dyn[m, g]) * x_in[m, c] + (t > 0 ? (bk1[c] + dyn[m, n_groups + g]) * x_in[m - 1, c] : 0)
+// where t = m % B_blk (resetting x_prev at per-stream block boundaries), g = c / group_size.
+// Grid: ((D + 255) / 256, M, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_dyn_conv(
+    const float* __restrict__ x_in,
+    const float* __restrict__ bk_base,
+    const float* __restrict__ dyn_proj,
+    float* __restrict__ x_out,
+    int32_t M,
+    int32_t B_blk,
+    int32_t D,
+    int32_t group_size) {
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (c >= D || m >= M || B_blk <= 0 || group_size <= 0) return;
+
+  const int32_t t = m % B_blk;
+  const int32_t n_groups = D / group_size;
+  const int32_t grp = c / group_size;
+  const float* bk0 = bk_base;
+  const float* bk1 = bk_base + static_cast<size_t>(D);
+  const float* dt = dyn_proj + static_cast<size_t>(m) * static_cast<size_t>(2 * n_groups);
+  const float w0 = bk0[c] + dt[grp];
+  const float w1 = bk1[c] + dt[n_groups + grp];
+
+  const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(D) + static_cast<size_t>(c);
+  const float x_cur = x_in[idx];
+  const float x_prev = (t > 0) ? x_in[idx - static_cast<size_t>(D)] : 0.0f;
+  x_out[idx] = fmaf(w0, x_cur, w1 * x_prev);
+}
+
 // Batched non-centered RMSNorm with shared 1D weight w[D] for Core->Readout bridge:
 //   out[m, c] = x[m, c] * rsqrt(mean(x_m^2) + eps) * w[c]
 // Grid: (M, 1, 1), Block: 256.

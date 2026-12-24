@@ -3518,6 +3518,11 @@ class MuseGlimmerEngine {
     } else {
       active_layers = loaded.config.draft_layer_ids;
     }
+    if (use_tf && loaded.tail_fusion.has_dyn_conv() &&
+        loaded.tail_fusion.num_draft_layers != static_cast<int32_t>(active_layers.size())) {
+      err = "MuseGlimmerEngine: tail_fusion dyn_conv num_draft_layers mismatch with draft_layer_ids";
+      return false;
+    }
 
     std::vector<int32_t> tap_index(static_cast<size_t>(arch_.n_layers), -1);
     if (use_tf) {
@@ -5765,6 +5770,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* tf_gemv_bf16 = nullptr;
     const GpuKernelInfo* tf_norm_inject = nullptr;
     const GpuKernelInfo* tf_layer_mix = nullptr;
+    const GpuKernelInfo* tf_dyn_conv = nullptr;
     const GpuKernelInfo* tf_bridge_rmsnorm = nullptr;
     const GpuKernelInfo* tf_gemm_m = nullptr;
     const GpuKernelInfo* tf_copy = nullptr;
@@ -6016,6 +6022,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_tail_fusion_gemv_bf16", k_.tf_gemv_bf16);
     (void)try_find_sub("k_muse_tail_fusion_norm_inject", k_.tf_norm_inject);
     (void)try_find_sub("k_muse_tail_fusion_layer_mix", k_.tf_layer_mix);
+    (void)try_find_sub("k_muse_tail_fusion_dyn_conv", k_.tf_dyn_conv);
     (void)try_find_sub("k_muse_tail_fusion_bridge_rmsnorm", k_.tf_bridge_rmsnorm);
     (void)try_find_sub("k_muse_tail_fusion_gemm_m", k_.tf_gemm_m);
     (void)try_find_sub("k_muse_tail_fusion_copy", k_.tf_copy);
@@ -6494,6 +6501,9 @@ class MuseGlimmerEngine {
     uint64_t bridge_norm_w = 0;
     uint64_t bridge_down = 0;
     uint64_t bridge_up = 0;
+    uint64_t dyn_conv_base = 0;
+    uint64_t dyn_conv_down = 0;
+    uint64_t dyn_conv_up = 0;
     int32_t num_taps = 0;
     int32_t hidden_size = 0;
     int32_t fusion_dim = 0;
@@ -6501,6 +6511,8 @@ class MuseGlimmerEngine {
     int32_t num_draft_layers = 0;
     int32_t bridge_layer_idx = -1;
     int32_t bridge_dim = 0;
+    int32_t dyn_conv_rank = 0;
+    int32_t dyn_conv_group_size = 0;
     float eps = 1e-5f;
     size_t normed_taps_off = 0;
     size_t h_act_off = 0;
@@ -6508,6 +6520,9 @@ class MuseGlimmerEngine {
     size_t fused_ctx_off = 0;
     size_t bridge_norm_off = 0;
     size_t bridge_h_off = 0;
+    size_t dyn_z_off = 0;
+    size_t dyn_out_off = 0;
+    size_t dyn_y_off = 0;
     size_t tap_scratch_off = 0;
 
     [[nodiscard]] bool has_layer_mix() const noexcept {
@@ -6516,6 +6531,11 @@ class MuseGlimmerEngine {
     [[nodiscard]] bool has_bridge() const noexcept {
       return bridge_layer_idx >= 0 && bridge_dim > 0 && bridge_norm_w != 0ull &&
              bridge_down != 0ull && bridge_up != 0ull;
+    }
+    [[nodiscard]] bool has_dyn_conv() const noexcept {
+      return num_draft_layers > 0 && dyn_conv_rank > 0 && dyn_conv_group_size > 0 &&
+             hidden_size > 0 && (hidden_size % dyn_conv_group_size) == 0 &&
+             dyn_conv_base != 0ull && dyn_conv_down != 0ull && dyn_conv_up != 0ull;
     }
   };
 
@@ -13474,6 +13494,18 @@ class MuseGlimmerEngine {
       items.push_back({&tf.bridge_down, &dev_tf_.bridge_down, false});
       items.push_back({&tf.bridge_up, &dev_tf_.bridge_up, false});
     }
+    dev_tf_.dyn_conv_base = 0ull;
+    dev_tf_.dyn_conv_down = 0ull;
+    dev_tf_.dyn_conv_up = 0ull;
+    if (tf.has_dyn_conv()) {
+      if (!k_.tf_dyn_conv || !k_.tf_gemm_m) {
+        err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_tail_fusion_dyn_conv / k_muse_tail_fusion_gemm_m (rebuild module)";
+        return false;
+      }
+      items.push_back({&tf.dyn_conv_base, &dev_tf_.dyn_conv_base, false});
+      items.push_back({&tf.dyn_conv_down, &dev_tf_.dyn_conv_down, false});
+      items.push_back({&tf.dyn_conv_up, &dev_tf_.dyn_conv_up, false});
+    }
     for (const auto& it : items) {
       const size_t elem_b = it.as_bf16 ? sizeof(uint16_t) : sizeof(float);
       total_bytes = align_up(total_bytes, 256u) + it.src->size() * elem_b;
@@ -13506,6 +13538,8 @@ class MuseGlimmerEngine {
     dev_tf_.num_draft_layers = tf.num_draft_layers;
     dev_tf_.bridge_layer_idx = tf.bridge_layer_idx;
     dev_tf_.bridge_dim = tf.bridge_dim;
+    dev_tf_.dyn_conv_rank = tf.dyn_conv_rank;
+    dev_tf_.dyn_conv_group_size = tf.dyn_conv_group_size;
     dev_tf_.eps = tf.eps;
 
     const size_t in_d = static_cast<size_t>(tf.in_dim());
@@ -13529,6 +13563,16 @@ class MuseGlimmerEngine {
     } else {
       dev_tf_.bridge_norm_off = 0;
       dev_tf_.bridge_h_off = 0;
+    }
+    if (tf.has_dyn_conv()) {
+      const size_t ng = static_cast<size_t>(tf.dyn_conv_n_groups());
+      carve(max_rows * static_cast<size_t>(tf.dyn_conv_rank) * sizeof(float), dev_tf_.dyn_z_off);
+      carve(max_rows * 2u * ng * sizeof(float), dev_tf_.dyn_out_off);
+      carve(max_rows * d * sizeof(float), dev_tf_.dyn_y_off);
+    } else {
+      dev_tf_.dyn_z_off = 0;
+      dev_tf_.dyn_out_off = 0;
+      dev_tf_.dyn_y_off = 0;
     }
     carve(max_rows * in_d * sizeof(float), dev_tf_.tap_scratch_off);
     if (!gpu_alloc_device(align_up(sc_off, 4096u), 2ull << 20, ss_tf_scratch_, err)) return false;
@@ -16798,6 +16842,85 @@ class MuseGlimmerEngine {
       }
 
       // 1b. House Tail Hidden-Fusion SoloSpec injection onto block embeddings before draft_layers[0]
+      auto emit_tf_dyn_conv = [&](int32_t layer_idx) -> bool {
+        if (!use_tf_draft || !dev_tf_.has_dyn_conv() || layer_idx < 0 ||
+            layer_idx >= dev_tf_.num_draft_layers) {
+          return true;
+        }
+        const int32_t r = dev_tf_.dyn_conv_rank;
+        const int32_t gs = dev_tf_.dyn_conv_group_size;
+        const int32_t ng = D / gs;
+        const int32_t n2g = 2 * ng;
+        const uint64_t bk_va =
+            dev_tf_.dyn_conv_base +
+            static_cast<size_t>(layer_idx) * 2u * static_cast<size_t>(D) * sizeof(float);
+        const uint64_t wd_va =
+            dev_tf_.dyn_conv_down +
+            static_cast<size_t>(layer_idx) * static_cast<size_t>(r) * static_cast<size_t>(D) * sizeof(float);
+        const uint64_t wu_va =
+            dev_tf_.dyn_conv_up +
+            static_cast<size_t>(layer_idx) * static_cast<size_t>(n2g) * static_cast<size_t>(r) * sizeof(float);
+        const uint64_t z_va = ss_tf_scratch_.va + dev_tf_.dyn_z_off;
+        const uint64_t dyn_va = ss_tf_scratch_.va + dev_tf_.dyn_out_off;
+        const uint64_t y_va = ss_tf_scratch_.va + dev_tf_.dyn_y_off;
+        const uint64_t h_va = sc_va(sc_.h_off);
+        if (!emit(k_.tf_gemm_m, static_cast<uint32_t>((r + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(wd_va, err) && kp.push_ptr(h_va, err) && kp.push_ptr(z_va, err) &&
+                           kp.push<int32_t>(M, err) && kp.push<int32_t>(r, err) && kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(1, err) && kp.push<int32_t>(0, err);
+                  }) ||
+            !emit(k_.tf_gemm_m, static_cast<uint32_t>((n2g + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(wu_va, err) && kp.push_ptr(z_va, err) && kp.push_ptr(dyn_va, err) &&
+                           kp.push<int32_t>(M, err) && kp.push<int32_t>(n2g, err) && kp.push<int32_t>(r, err) &&
+                           kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
+                  })) {
+          return false;
+        }
+        auto emit_conv_range = [&](int32_t row_off, int32_t width) -> bool {
+          const uint64_t x_seg = h_va + static_cast<size_t>(row_off) * static_cast<size_t>(D) * sizeof(float);
+          const uint64_t d_seg = dyn_va + static_cast<size_t>(row_off) * static_cast<size_t>(n2g) * sizeof(float);
+          const uint64_t y_seg = y_va + static_cast<size_t>(row_off) * static_cast<size_t>(D) * sizeof(float);
+          return emit(k_.tf_dyn_conv, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(width), 1,
+                      256, 1, 1, [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(x_seg, err) && kp.push_ptr(bk_va, err) &&
+                               kp.push_ptr(d_seg, err) && kp.push_ptr(y_seg, err) &&
+                               kp.push<int32_t>(width, err) && kp.push<int32_t>(width, err) &&
+                               kp.push<int32_t>(D, err) && kp.push<int32_t>(gs, err);
+                      });
+        };
+        if (!is_batched) {
+          if (!emit_conv_range(0, M)) return false;
+        } else {
+          bool uniform_w = !tf_segs.empty();
+          const int32_t w0 = uniform_w ? tf_segs[0].width : 0;
+          for (size_t b = 1; b < tf_segs.size() && uniform_w; ++b) {
+            uniform_w = (tf_segs[b].width == w0);
+          }
+          if (uniform_w && w0 > 0) {
+            if (!emit(k_.tf_dyn_conv, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1,
+                      256, 1, 1, [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(h_va, err) && kp.push_ptr(bk_va, err) &&
+                               kp.push_ptr(dyn_va, err) && kp.push_ptr(y_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(w0, err) &&
+                               kp.push<int32_t>(D, err) && kp.push<int32_t>(gs, err);
+                      })) {
+              return false;
+            }
+          } else {
+            for (const auto& seg : tf_segs) {
+              if (!emit_conv_range(seg.row_off, seg.width)) return false;
+            }
+          }
+        }
+        const int32_t total_elems = M * D;
+        return emit(k_.tf_copy, static_cast<uint32_t>((total_elems + 255) / 256), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(y_va, err) && kp.push_ptr(h_va, err) &&
+                             kp.push<int32_t>(0, err) && kp.push<int32_t>(total_elems, err);
+                    });
+      };
       if (use_tf_draft) {
         const uint64_t normed_va = ss_tf_scratch_.va + dev_tf_.normed_taps_off;
         const uint64_t h_act_va = ss_tf_scratch_.va + dev_tf_.h_act_off;
@@ -16868,6 +16991,9 @@ class MuseGlimmerEngine {
               return false;
             }
           }
+        }
+        if (!emit_tf_dyn_conv(0)) {
+          return false;
         }
       }
 
@@ -20041,6 +20167,7 @@ class MuseGlimmerEngine {
           const int32_t next_li = li + 1;
           const bool run_bridge = dev_tf_.has_bridge() && (next_li == dev_tf_.bridge_layer_idx);
           const bool run_lmix = dev_tf_.has_layer_mix() && (next_li < dev_tf_.num_draft_layers);
+          const bool run_dyn_conv = dev_tf_.has_dyn_conv() && (next_li < dev_tf_.num_draft_layers);
           if (run_bridge) {
             const uint64_t bn_va = ss_tf_scratch_.va + dev_tf_.bridge_norm_off;
             const uint64_t bh_va = ss_tf_scratch_.va + dev_tf_.bridge_h_off;
@@ -20110,7 +20237,10 @@ class MuseGlimmerEngine {
               }
             }
           }
-          if (run_bridge || run_lmix) {
+          if (run_dyn_conv) {
+            if (!emit_tf_dyn_conv(next_li)) return false;
+          }
+          if (run_bridge || run_lmix || run_dyn_conv) {
             if (!emit_input_norm_for_layer(next_l)) return false;
           }
         }
@@ -24076,6 +24206,9 @@ class MuseGlimmerEngine {
         if (tf.has_layer_mix() && li > 0 && static_cast<int32_t>(li) < tf.num_draft_layers &&
             host_tf_fused_ctx != nullptr) {
           tf.apply_layer_mix_host(static_cast<int32_t>(li), host_tf_fused_ctx, h.data(), M);
+        }
+        if (tf.has_dyn_conv() && static_cast<int32_t>(li) < tf.num_draft_layers) {
+          tf.apply_dyn_conv_host(static_cast<int32_t>(li), h.data(), M);
         }
       }
       const auto& L = host_weights_.layers[static_cast<size_t>(l)];
