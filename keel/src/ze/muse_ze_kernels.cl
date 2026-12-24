@@ -10,6 +10,7 @@
 //     -output muse_bmg_g31
 
 #include "muse_core_ze.cl"
+#include "muse_mxfp4_ze.cl"
 #include "muse_fitq2_ze.cl"
 #include "muse_q8_bf16_ze.cl"
 #include "muse_attn_ze.cl"
