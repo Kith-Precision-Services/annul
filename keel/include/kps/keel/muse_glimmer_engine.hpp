@@ -26250,9 +26250,11 @@ class MuseGlimmerEngine {
   MuseDFlash2Config pp_df_cfg_{};
   std::vector<uint8_t> pp_slot_df_synced_;
   std::vector<int32_t> pp_slot_df_ctx_pos_;
+#if ANNUL_MUSE_HAS_GPU
   std::vector<PpPrefixSnapshotMeta> pp_prefix_snaps_;
   uint64_t pp_prefix_snap_next_id_ = 1u;
   bool pp_worker_mode_ = false;
+#endif
   MuseGlimmerArchConfig arch_{};
   MuseDFlash2Config df_cfg_{};
   std::vector<int32_t> swa_map_, full_map_;
