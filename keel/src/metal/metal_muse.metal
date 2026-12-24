@@ -9137,9 +9137,11 @@ struct MuseDFlash2TreeBuildArgsMetal {
   float                top_p;
   float                min_p;
   int                  verify_n_splits;
-  int                  _pad0;
+  float                lt_tau;
+  int                  spine_max_depth;
+  float                spine_min_cum_logp;
 };
-static_assert(sizeof(MuseDFlash2TreeBuildArgsMetal) == 232u, "MuseDFlash2TreeBuildArgsMetal ABI mismatch");
+static_assert(sizeof(MuseDFlash2TreeBuildArgsMetal) == 240u, "MuseDFlash2TreeBuildArgsMetal ABI mismatch");
 
 struct MuseDFlash2BuildTreePtrArgs {
   device const MuseDFlash2TreeBuildArgsMetal* args;
@@ -9195,6 +9197,7 @@ kernel void k_muse_dflash2_build_tree(
   const bool do_nuc = use_coupled && ((a.top_p > 0.0f && a.top_p < 0.9999f) || (a.min_p > 0.0f));
   const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
   const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
+  const float lt_tau = (a.lt_tau > 0.0f && isfinite(a.lt_tau)) ? a.lt_tau : 1.0f;
   const float neg_inf = as_type<float>(0xff800000u);
 
   if (tid == 0u) {
@@ -9206,8 +9209,9 @@ kernel void k_muse_dflash2_build_tree(
     s_n_nodes = 1;
     s_pool_cnt = 0;
     s_exp_u = 0;
-    const bool use_spine = ((a.write_scalars & 2) != 0);
-    const int sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
+    const bool use_spine = ((a.write_scalars & 2) != 0) && (a.spine_max_depth >= 0);
+    int sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
+    if (a.spine_max_depth > 0 && a.spine_max_depth < sp_want) sp_want = a.spine_max_depth;
     s_spine_rem = use_spine ? min(sp_want, max_nodes - 1) : 0;
     s_spine_idx = -1;
     s_done = (max_nodes <= 1 || max_depth <= 0) ? 1 : 0;
@@ -9248,7 +9252,7 @@ kernel void k_muse_dflash2_build_tree(
             float trans = 0.0f;
             for (int w = 0; w < 8; ++w) trans += s_wsum[w];
             s_edge_tok[k] = cand;
-            s_edge_sc[k] = tv[k] + trans;
+            s_edge_sc[k] = lt_tau * tv[k] + trans;
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -9400,7 +9404,15 @@ kernel void k_muse_dflash2_build_tree(
               best_edge_tok = tok;
             }
           }
-          if (s_spine_rem > 0) s_spine_idx = best_edge_pool;
+          if (s_spine_rem > 0) {
+            if (a.spine_min_cum_logp > -1e20f &&
+                (best_edge_pool < 0 || (base_cum + best_edge_lp) < a.spine_min_cum_logp)) {
+              s_spine_rem = 0;
+              s_spine_idx = -1;
+            } else {
+              s_spine_idx = best_edge_pool;
+            }
+          }
         } else if (s_spine_rem > 0) {
           s_spine_idx = -1;
         }

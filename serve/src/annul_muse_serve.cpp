@@ -136,6 +136,8 @@ struct CliOptions {
   double solospec_sparse_draft{1.0};
   int32_t solospec_refine_passes{0};
   int32_t solospec_refine_carry_k{16};
+  int32_t tree_spine_depth{0};
+  double tree_spine_min_prob{0.0};
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   double prefill_iu4_clip{0.90};
@@ -190,6 +192,8 @@ void print_usage(const char* argv0) {
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --solospec-refine-passes <N> In-block soft-embedding refine passes 0..4 (default: 0)\n"
       << "  --solospec-refine-carry-k <K> Top-K soft-carry tokens per refine pass 1..32 (default: 16)\n"
+      << "  --tree-spine-depth <N> GPU tree spine cap -1..15 (0=default heuristic, -1=off/best-first; alias: --solospec-spine-cap)\n"
+      << "  --tree-spine-min-prob <f> GPU tree spine cum-prob gate 0..1 (0=off, (0,1]=stop spine below prob)\n"
       << "  --coupled-gumbel       Use Coupled Gumbel-Max tree speculation & verify (default: on)\n"
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
       << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
@@ -421,6 +425,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--solospec-refine-carry-k") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > kps::keel::solospec::kMaxCarryTopK) { err = "invalid --solospec-refine-carry-k (1..32)"; return false; }
       opts.solospec_refine_carry_k = static_cast<int32_t>(n);
+    }
+    else if (arg == "--tree-spine-depth" || arg == "--solospec-spine-cap") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < -1 || n > kps::keel::muse_tree::kMuseMaxDFlashDraftSteps) { err = "invalid --tree-spine-depth (-1..15)"; return false; }
+      opts.tree_spine_depth = static_cast<int32_t>(n);
+    }
+    else if (arg == "--tree-spine-min-prob") {
+      double v = 0.0; if (!parse_f64(need_val(arg), v) || v < 0.0 || v > 1.0) { err = "invalid --tree-spine-min-prob (0..1)"; return false; }
+      opts.tree_spine_min_prob = v;
     }
     else if (arg == "--coupled-gumbel") opts.coupled_gumbel = true;
     else if (arg == "--no-coupled-gumbel") opts.coupled_gumbel = false;
@@ -8479,6 +8491,8 @@ int main(int argc, char** argv) {
   init_opts.solospec_refine_passes = opts.solospec_refine_passes;
   init_opts.solospec_refine_carry_k = opts.solospec_refine_carry_k;
   init_opts.solospec_tree_carry = opts.solospec_carry;
+  init_opts.tree_spine_depth = opts.tree_spine_depth;
+  init_opts.tree_spine_min_prob = static_cast<float>(opts.tree_spine_min_prob);
   init_opts.prefill_mode = opts.prefill_mode;
   init_opts.prefill_shadow = opts.prefill_shadow;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);

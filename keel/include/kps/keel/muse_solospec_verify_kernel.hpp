@@ -824,6 +824,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
   const bool do_nuc = use_coupled && kps::keel::muse_tree::muse_tree_should_filter_nucleus(a.top_p, a.min_p);
   const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
   const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
+  const float lt_tau = kps::keel::muse_tree::muse_tree_effective_lt_tau(a.lt_tau);
   const float neg_inf = __int_as_float(0xff800000);
 
   if (tid == 0u) {
@@ -835,9 +836,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
     s_n_nodes = 1;
     s_pool_cnt = 0;
     s_exp_u = 0;
-    const bool use_spine = ((a.write_scalars & 2) != 0);
-    const int32_t sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
-    s_spine_rem = use_spine ? ((sp_want < max_nodes - 1) ? sp_want : (max_nodes - 1)) : 0;
+    s_spine_rem = kps::keel::muse_tree::muse_tree_initial_spine_rem(
+        (a.write_scalars & 2) != 0, max_nodes, max_depth, a.spine_max_depth);
     s_spine_idx = -1;
     s_done = (max_nodes <= 1 || max_depth <= 0) ? 1 : 0;
   }
@@ -892,7 +892,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
           }
           if (lane == 0u) {
             s_edge_tok[k] = cand;
-            s_edge_sc[k] = tv[k] + part;
+            s_edge_sc[k] = lt_tau * tv[k] + part;
           }
         }
         __syncthreads();
@@ -1052,7 +1052,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
             }
           }
           if (s_spine_rem > 0) {
-            s_spine_idx = best_edge_pool;
+            if (kps::keel::muse_tree::muse_tree_spine_gate_stops(
+                    base_cum, best_edge_lp, best_edge_pool, a.spine_min_cum_logp)) {
+              s_spine_rem = 0;
+              s_spine_idx = -1;
+            } else {
+              s_spine_idx = best_edge_pool;
+            }
           }
         } else if (s_spine_rem > 0) {
           s_spine_idx = -1;

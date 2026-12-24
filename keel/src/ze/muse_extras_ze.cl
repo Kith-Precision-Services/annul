@@ -737,7 +737,7 @@ __kernel void k_muse_loop_copy_kv_rows(
 // ---------------------------------------------------------------------------
 // 5. GPU-Resident 64-Node Speculative Tree & DFlash-2 Batch Kernels
 //    Exact ABI match to muse_tree_spec.hpp (MuseTreeVerifyPlanDev = 1136 B,
-//    MuseDFlash2TreeBuildArgs = 232 B) and muse_aql_kernels.hpp.
+//    MuseDFlash2TreeBuildArgs = 240 B) and muse_aql_kernels.hpp.
 // ---------------------------------------------------------------------------
 
 #define ZE_MAX_TREE_NODES 64
@@ -885,7 +885,9 @@ typedef struct __attribute__((packed)) {
   float top_p;
   float min_p;
   int verify_n_splits;
-  int _pad0;
+  float lt_tau;
+  int spine_max_depth;
+  float spine_min_cum_logp;
 } ZeMuseDFlash2TreeBuildArgs;
 
 inline int ze_tree_should_filter_nucleus(float top_p, float min_p) {
@@ -1228,13 +1230,15 @@ __kernel void k_muse_dflash2_build_tree(
   int do_nuc = use_coupled && ze_tree_should_filter_nucleus(a->top_p, a->min_p);
   float inv_t = use_coupled ? (1.0f / a->temperature) : 1.0f;
   float inv_sig = (a->edge_sigma > 1e-4f) ? (1.0f / a->edge_sigma) : 1.0f;
+  float lt_tau = (a->lt_tau > 0.0f && isfinite(a->lt_tau)) ? a->lt_tau : 1.0f;
 
   if (tid == 0) {
     s_node_tok[0] = a->anchor_tok; s_node_parent[0] = -1; s_node_depth[0] = 0;
     s_node_cum[0] = 0.0f; s_node_mask[0] = 1ul;
     s_n_nodes = 1; s_pool_cnt = 0; s_exp_u = 0;
-    int use_spine = ((a->write_scalars & 2) != 0);
+    int use_spine = ((a->write_scalars & 2) != 0) && (a->spine_max_depth >= 0);
     int sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
+    if (a->spine_max_depth > 0 && a->spine_max_depth < sp_want) sp_want = a->spine_max_depth;
     s_spine_rem = use_spine ? min(sp_want, max_nodes - 1) : 0;
     s_spine_idx = -1;
     s_done = (max_nodes <= 1 || max_depth <= 0) ? 1 : 0;
@@ -1270,7 +1274,7 @@ __kernel void k_muse_dflash2_build_tree(
             }
           }
           part = sub_group_reduce_add(part);
-          if (lane == 0) { s_edge_tok[k] = cand; s_edge_sc[k] = tv[k] + part; }
+          if (lane == 0) { s_edge_tok[k] = cand; s_edge_sc[k] = lt_tau * tv[k] + part; }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
       } else {
@@ -1386,7 +1390,15 @@ __kernel void k_muse_dflash2_build_tree(
               best_ep = placed; best_elp = lp; best_et = tok;
             }
           }
-          if (s_spine_rem > 0) s_spine_idx = best_ep;
+          if (s_spine_rem > 0) {
+            if (a->spine_min_cum_logp > -1e20f &&
+                (best_ep < 0 || (base_cum + best_elp) < a->spine_min_cum_logp)) {
+              s_spine_rem = 0;
+              s_spine_idx = -1;
+            } else {
+              s_spine_idx = best_ep;
+            }
+          }
         } else if (s_spine_rem > 0) {
           s_spine_idx = -1;
         }
