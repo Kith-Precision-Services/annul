@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Apache-2.0 Offline AMDGPU (gfx1151 / gfx1201) Muse Glimmer 1.5
+// Vision Tower Kernels (ViT-G/14 Perception Encoder + Pixel Shuffle + Adapter).
+//
+// Included by catalyst_muse_kernels.hip after muse_aql_kernels.hpp so all
+// hearth_kernels BF16 helpers and gpu_compat::wmma_f32_16x16x16_bf16 are reused.
+
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+
+namespace kps::keel::muse_vision_kernels {
+
+using kps::keel::gpu_compat::bf16_vec16_t;
+using kps::keel::gpu_compat::f32_vec8_t;
+using kps::keel::hearth_kernels::dev_bf16_to_f32;
+using kps::keel::hearth_kernels::dev_f32_to_bf16_rn;
+using kps::keel::hearth_kernels::dev_ld_bf16_frag16;
+
+__device__ __forceinline__ float vis_gelu_exact(float x) noexcept {
+  // Exact erf GELU matching PyTorch ACT2FN["gelu"] (tanh-free).
+  // Clamp huge magnitude to prevent NaN in erff on strict IEEE paths.
+  if (x > 10.0f) return x;
+  if (x < -10.0f) return 0.0f;
+  return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
+}
+
+__device__ __forceinline__ float vis_wave_sum(float v) noexcept {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+  return v;
+}
+
+__device__ __forceinline__ float vis_wave_max(float v) noexcept {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
+  return v;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wave32 BF16xBF16 -> FP32 WMMA 64x64 GEMM (arbitrary K, tail-safe M/N/K).
+//    Supports optional BF16 bias, exact GELU epilogue, residual add into out_f32,
+//    and optional BF16 direct output (avoiding FP32 DRAM roundtrips).
+//    Grid: (ceil(N / 64), ceil(M / 64), 1), Block: 128 (2x2 waves, each 32x32).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) k_muse_vis_bf16_wmma64(
+    const uint16_t* __restrict__ X_bf16,    // [M, K]
+    const uint16_t* __restrict__ W_bf16,    // [N, K] (PyTorch Linear layout)
+    const uint16_t* __restrict__ bias_bf16, // [N] or null
+    float* __restrict__ out_f32,            // [M, N] or null
+    uint16_t* __restrict__ out_bf16,        // [M, N] or null
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_residual,
+    int32_t act_gelu) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * 64;
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 64;
+  if (tile_n >= N || tile_m >= M) return;
+
+  const int32_t wm = (wave >> 1) * 32;
+  const int32_t wn = (wave & 1) * 32;
+  const int32_t nblk = (K + 31) >> 5;
+
+  // Stride 40 BF16s (80 bytes) prevents LDS bank conflicts across 32 lanes.
+  __shared__ uint16_t sA[64][40];
+  __shared__ uint16_t sB[64][40];
+
+  f32_vec8_t acc[2][2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      acc[i][j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+  }
+
+  const int32_t load_row = tid >> 1;  // 0..63
+  const int32_t load_half = tid & 1;  // 0..1 (16 BF16s each)
+  const int32_t g_m = tile_m + load_row;
+  const int32_t g_n = tile_n + load_row;
+
+  for (int32_t blk = 0; blk < nblk; ++blk) {
+    const int32_t k0 = blk << 5;
+    const int32_t kc = k0 + load_half * 16;
+    uint4* da = reinterpret_cast<uint4*>(&sA[load_row][load_half * 16]);
+    uint4* db = reinterpret_cast<uint4*>(&sB[load_row][load_half * 16]);
+
+    if (kc + 16 <= K) {
+      if (g_m < M) {
+        const uint4* xp = reinterpret_cast<const uint4*>(
+            X_bf16 + static_cast<size_t>(g_m) * static_cast<size_t>(K) + kc);
+        da[0] = xp[0];
+        da[1] = xp[1];
+      } else {
+        da[0] = make_uint4(0u, 0u, 0u, 0u);
+        da[1] = make_uint4(0u, 0u, 0u, 0u);
+      }
+      if (g_n < N) {
+        const uint4* wp = reinterpret_cast<const uint4*>(
+            W_bf16 + static_cast<size_t>(g_n) * static_cast<size_t>(K) + kc);
+        db[0] = wp[0];
+        db[1] = wp[1];
+      } else {
+        db[0] = make_uint4(0u, 0u, 0u, 0u);
+        db[1] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    } else {
+      uint16_t* da16 = &sA[load_row][load_half * 16];
+      uint16_t* db16 = &sB[load_row][load_half * 16];
+      const uint16_t* xrow = (g_m < M) ? (X_bf16 + static_cast<size_t>(g_m) * static_cast<size_t>(K)) : nullptr;
+      const uint16_t* wrow = (g_n < N) ? (W_bf16 + static_cast<size_t>(g_n) * static_cast<size_t>(K)) : nullptr;
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const int32_t k = kc + c;
+        da16[c] = (xrow && k < K) ? xrow[k] : 0u;
+        db16[c] = (wrow && k < K) ? wrow[k] : 0u;
+      }
+    }
+    __syncthreads();
+
+    const int32_t l16 = lane & 15;
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int32_t ko = ks * 16;
+      bf16_vec16_t a_frag[2];
+      bf16_vec16_t b_frag[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) a_frag[i] = dev_ld_bf16_frag16(&sA[wm + i * 16 + l16][ko]);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) b_frag[j] = dev_ld_bf16_frag16(&sB[wn + j * 16 + l16][ko]);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          acc[i][j] = kps::keel::gpu_compat::wmma_f32_16x16x16_bf16(a_frag[i], b_frag[j], acc[i][j]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int32_t out_n = tile_n + wn + j * 16 + l16;
+      if (out_n >= N) continue;
+      const float bv = bias_bf16 ? dev_bf16_to_f32(bias_bf16[out_n]) : 0.0f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::wmma_row_off(lhi, k);
+        if (out_m < M) {
+          const size_t idx = static_cast<size_t>(out_m) * static_cast<size_t>(N) + out_n;
+          float v = acc[i][j][k] + bv;
+          if (act_gelu) v = vis_gelu_exact(v);
+          if (out_f32) {
+            const float res = add_residual ? (out_f32[idx] + v) : v;
+            out_f32[idx] = res;
+            if (out_bf16) out_bf16[idx] = dev_f32_to_bf16_rn(res);
+          } else if (out_bf16) {
+            out_bf16[idx] = dev_f32_to_bf16_rn(v);
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Patch Embed + Bilinear Pos Table + ln_pre + Window-Index Gather.
+//    Reads raster patch embeddings [S, D], adds 4-tap bilinear pos table,
+//    writes FP32 residual hidden_win[dst, :] and BF16 norm_win[dst, :] where
+//    orig = window_index[dst].
+//    Grid: (S, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_vis_pos_ln_gather_bf16(
+    const float* __restrict__ patch_f32,     // [S, D]
+    const uint16_t* __restrict__ pos_table,  // [pos_table_rows, D] BF16
+    const int32_t* __restrict__ pos_idx,     // [S * 4]
+    const float* __restrict__ pos_w,         // [S * 4]
+    const int32_t* __restrict__ win_idx,     // [S]
+    const uint16_t* __restrict__ ln_w,       // [D] BF16
+    const uint16_t* __restrict__ ln_b,       // [D] BF16
+    float* __restrict__ out_h_f32,           // [S, D]
+    uint16_t* __restrict__ out_norm_bf16,    // [S, D]
+    int32_t S,
+    int32_t D,
+    float eps) {
+  const int32_t dst = static_cast<int32_t>(blockIdx.x);
+  if (dst >= S) return;
+  const int32_t orig = win_idx[dst];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const float* prow = patch_f32 + static_cast<size_t>(orig) * static_cast<size_t>(D);
+  float* hrow = out_h_f32 + static_cast<size_t>(dst) * static_cast<size_t>(D);
+  uint16_t* nrow = out_norm_bf16 + static_cast<size_t>(dst) * static_cast<size_t>(D);
+  const int32_t i0 = pos_idx[orig * 4 + 0];
+  const int32_t i1 = pos_idx[orig * 4 + 1];
+  const int32_t i2 = pos_idx[orig * 4 + 2];
+  const int32_t i3 = pos_idx[orig * 4 + 3];
+  const float w0 = pos_w[orig * 4 + 0];
+  const float w1 = pos_w[orig * 4 + 1];
+  const float w2 = pos_w[orig * 4 + 2];
+  const float w3 = pos_w[orig * 4 + 3];
+
+  const uint16_t* p0 = pos_table + static_cast<size_t>(i0) * static_cast<size_t>(D);
+  const uint16_t* p1 = pos_table + static_cast<size_t>(i1) * static_cast<size_t>(D);
+  const uint16_t* p2 = pos_table + static_cast<size_t>(i2) * static_cast<size_t>(D);
+  const uint16_t* p3 = pos_table + static_cast<size_t>(i3) * static_cast<size_t>(D);
+
+  __shared__ float s_sum[8];
+  __shared__ float s_sq[8];
+
+  float local_sum = 0.0f;
+  float local_sq = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float pe = w0 * dev_bf16_to_f32(p0[c]) + w1 * dev_bf16_to_f32(p1[c]) +
+                     w2 * dev_bf16_to_f32(p2[c]) + w3 * dev_bf16_to_f32(p3[c]);
+    const float x = prow[c] + pe;
+    hrow[c] = x;
+    local_sum += x;
+    local_sq = fmaf(x, x, local_sq);
+  }
+  local_sum = vis_wave_sum(local_sum);
+  local_sq = vis_wave_sum(local_sq);
+  if (lane == 0) {
+    s_sum[wave] = local_sum;
+    s_sq[wave] = local_sq;
+  }
+  __syncthreads();
+
+  float total_sum = 0.0f, total_sq = 0.0f;
+  if (wave == 0) {
+    total_sum = vis_wave_sum(lane < 8 ? s_sum[lane] : 0.0f);
+    total_sq = vis_wave_sum(lane < 8 ? s_sq[lane] : 0.0f);
+    if (lane == 0) {
+      const float mean = total_sum / static_cast<float>(D);
+      const float var = fmaxf(0.0f, total_sq / static_cast<float>(D) - mean * mean);
+      s_sum[0] = mean;
+      s_sq[0] = rsqrtf(var + eps);
+    }
+  }
+  __syncthreads();
+
+  const float mean = s_sum[0];
+  const float inv_std = s_sq[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    const float xn = (hrow[c] - mean) * inv_std;
+    const float y = xn * dev_bf16_to_f32(ln_w[c]) + dev_bf16_to_f32(ln_b[c]);
+    nrow[c] = dev_f32_to_bf16_rn(y);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Row-wise LayerNorm (with weight + bias) outputting BF16 directly.
+//    Grid: (S, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_vis_layernorm_bf16(
+    const float* __restrict__ in_f32,
+    const uint16_t* __restrict__ ln_w,
+    const uint16_t* __restrict__ ln_b,
+    uint16_t* __restrict__ out_bf16,
+    int32_t S,
+    int32_t D,
+    float eps) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  if (r >= S) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const float* xrow = in_f32 + static_cast<size_t>(r) * static_cast<size_t>(D);
+  uint16_t* yrow = out_bf16 + static_cast<size_t>(r) * static_cast<size_t>(D);
+
+  __shared__ float s_sum[8];
+  __shared__ float s_sq[8];
+
+  float local_sum = 0.0f;
+  float local_sq = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float x = xrow[c];
+    local_sum += x;
+    local_sq = fmaf(x, x, local_sq);
+  }
+  local_sum = vis_wave_sum(local_sum);
+  local_sq = vis_wave_sum(local_sq);
+  if (lane == 0) {
+    s_sum[wave] = local_sum;
+    s_sq[wave] = local_sq;
+  }
+  __syncthreads();
+
+  if (wave == 0) {
+    const float total_sum = vis_wave_sum(lane < 8 ? s_sum[lane] : 0.0f);
+    const float total_sq = vis_wave_sum(lane < 8 ? s_sq[lane] : 0.0f);
+    if (lane == 0) {
+      const float mean = total_sum / static_cast<float>(D);
+      const float var = fmaxf(0.0f, total_sq / static_cast<float>(D) - mean * mean);
+      s_sum[0] = mean;
+      s_sq[0] = rsqrtf(var + eps);
+    }
+  }
+  __syncthreads();
+
+  const float mean = s_sum[0];
+  const float inv_std = s_sq[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    const float xn = (xrow[c] - mean) * inv_std;
+    yrow[c] = dev_f32_to_bf16_rn(xn * dev_bf16_to_f32(ln_w[c]) + dev_bf16_to_f32(ln_b[c]));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. In-place 2D Axial RoPE on Vision Q and K ([S, H * head_dim]).
+//    Uses rotate_half(x) = [-x[hd/2..hd-1], x[0..hd/2-1]].
+//    Grid: (S, H, 1), Block: 64 (covers half_hd = 48).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(64) k_muse_vis_rope2d_f32(
+    float* __restrict__ q_f32,
+    float* __restrict__ k_f32,
+    const float* __restrict__ cos_tbl,  // [S, head_dim]
+    const float* __restrict__ sin_tbl,  // [S, head_dim]
+    int32_t S,
+    int32_t H,
+    int32_t head_dim) {
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  const int32_t h = static_cast<int32_t>(blockIdx.y);
+  const int32_t d = static_cast<int32_t>(threadIdx.x);
+  const int32_t half_hd = head_dim >> 1;
+  if (s >= S || h >= H || d >= half_hd) return;
+
+  const size_t base = (static_cast<size_t>(s) * static_cast<size_t>(H) + static_cast<size_t>(h)) *
+                      static_cast<size_t>(head_dim);
+  const size_t cb = static_cast<size_t>(s) * static_cast<size_t>(head_dim);
+  const float c0 = cos_tbl[cb + d];
+  const float s0 = sin_tbl[cb + d];
+  const float c1 = cos_tbl[cb + d + half_hd];
+  const float s1 = sin_tbl[cb + d + half_hd];
+
+  const float q0 = q_f32[base + d];
+  const float q1 = q_f32[base + d + half_hd];
+  q_f32[base + d] = q0 * c0 - q1 * s0;
+  q_f32[base + d + half_hd] = q1 * c1 + q0 * s1;
+
+  const float k0 = k_f32[base + d];
+  const float k1 = k_f32[base + d + half_hd];
+  k_f32[base + d] = k0 * c0 - k1 * s0;
+  k_f32[base + d + half_hd] = k1 * c1 + k0 * s1;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Bidirectional Multi-Segment Online-Softmax FlashAttention (FP32 exact).
+//    Supports head_dim <= 96 (hard-sized LDS for Muse ViT-G/14 head_dim=96).
+//    Grid: (ceil(max_seg_len / 4), n_heads, n_segs), Block: 128 (4 waves = 4 Q rows).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) k_muse_vis_attn_f32(
+    const float* __restrict__ q_f32,       // [S, H * hd]
+    const float* __restrict__ k_f32,       // [S, H * hd]
+    const float* __restrict__ v_f32,       // [S, H * hd]
+    const int32_t* __restrict__ cu_lens,   // [n_segs + 1]
+    uint16_t* __restrict__ out_bf16,       // [S, H * hd]
+    int32_t H,
+    int32_t head_dim,
+    int32_t n_segs,
+    float scale) {
+  const int32_t seg = static_cast<int32_t>(blockIdx.z);
+  const int32_t h = static_cast<int32_t>(blockIdx.y);
+  if (seg >= n_segs || h >= H) return;
+
+  const int32_t seg_start = cu_lens[seg];
+  const int32_t seg_end = cu_lens[seg + 1];
+  const int32_t seg_len = seg_end - seg_start;
+  const int32_t q_base_rel = static_cast<int32_t>(blockIdx.x) * 4;
+  if (q_base_rel >= seg_len) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t row_stride = H * head_dim;
+  const int32_t h_off = h * head_dim;
+
+  const int32_t q_rel = q_base_rel + wave;
+  const bool q_valid = (q_rel < seg_len);
+  const int32_t q_idx = seg_start + q_rel;
+
+  float q_reg[3] = {0.0f, 0.0f, 0.0f};
+  float o_acc[3] = {0.0f, 0.0f, 0.0f};
+  if (q_valid) {
+    const float* qp = q_f32 + static_cast<size_t>(q_idx) * row_stride + h_off;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const int32_t d = lane + j * 32;
+      if (d < head_dim) q_reg[j] = qp[d] * scale;
+    }
+  }
+
+  float m_run = -1e30f;
+  float l_run = 0.0f;
+
+  // BC=32, HD<=96 -> 25,600 bytes LDS total.
+  __shared__ float sK[32][100];
+  __shared__ float sV[32][100];
+
+  for (int32_t k0 = 0; k0 < seg_len; k0 += 32) {
+    const int32_t k_cnt = min(32, seg_len - k0);
+    // Cooperative load of K and V tile [k_cnt, head_dim]
+    for (int32_t idx = tid; idx < 32 * head_dim; idx += 128) {
+      const int32_t r = idx / head_dim;
+      const int32_t d = idx - r * head_dim;
+      if (r < k_cnt) {
+        const size_t goff = static_cast<size_t>(seg_start + k0 + r) * row_stride + h_off + d;
+        sK[r][d] = k_f32[goff];
+        sV[r][d] = v_f32[goff];
+      } else {
+        sK[r][d] = 0.0f;
+        sV[r][d] = 0.0f;
+      }
+    }
+    __syncthreads();
+
+    if (q_valid) {
+      for (int32_t r = 0; r < k_cnt; ++r) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          const int32_t d = lane + j * 32;
+          if (d < head_dim) dot = fmaf(q_reg[j], sK[r][d], dot);
+        }
+        const float score = vis_wave_sum(dot);
+        const float m_new = fmaxf(m_run, score);
+        const float alpha = expf(m_run - m_new);
+        const float p = expf(score - m_new);
+        l_run = l_run * alpha + p;
+        m_run = m_new;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          const int32_t d = lane + j * 32;
+          if (d < head_dim) o_acc[j] = fmaf(p, sV[r][d], o_acc[j] * alpha);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (q_valid) {
+    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    uint16_t* op = out_bf16 + static_cast<size_t>(q_idx) * row_stride + h_off;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const int32_t d = lane + j * 32;
+      if (d < head_dim) op[d] = dev_f32_to_bf16_rn(o_acc[j] * inv_l);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fused Reverse-Window-Permute + ln_post + 2x2 Pixel Shuffle ([dim, 4]).
+//    merged_src_idx[m*4 + k] = inv_window_index[pixel_shuffle_idx[m*4 + k]].
+//    Writes directly to out_merged_bf16[m, c * 4 + k] ([N_merged, D * 4]).
+//    Grid: (N_merged, 4, 1), Block: 256 (one block per (merged_tok, subpatch k)).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_vis_unperm_ln_shuffle_bf16(
+    const float* __restrict__ hidden_win_f32,   // [S, D]
+    const int32_t* __restrict__ merged_src_idx, // [N_merged * 4]
+    const uint16_t* __restrict__ ln_w,          // [D] BF16
+    const uint16_t* __restrict__ ln_b,          // [D] BF16
+    uint16_t* __restrict__ out_merged_bf16,     // [N_merged, D * 4]
+    int32_t N_merged,
+    int32_t D,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  const int32_t k = static_cast<int32_t>(blockIdx.y);
+  if (m >= N_merged || k >= 4) return;
+  const int32_t src_row = merged_src_idx[m * 4 + k];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const float* xrow = hidden_win_f32 + static_cast<size_t>(src_row) * static_cast<size_t>(D);
+  uint16_t* yrow = out_merged_bf16 + static_cast<size_t>(m) * static_cast<size_t>(D * 4);
+
+  __shared__ float s_sum[8];
+  __shared__ float s_sq[8];
+
+  float local_sum = 0.0f;
+  float local_sq = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float x = xrow[c];
+    local_sum += x;
+    local_sq = fmaf(x, x, local_sq);
+  }
+  local_sum = vis_wave_sum(local_sum);
+  local_sq = vis_wave_sum(local_sq);
+  if (lane == 0) {
+    s_sum[wave] = local_sum;
+    s_sq[wave] = local_sq;
+  }
+  __syncthreads();
+
+  if (wave == 0) {
+    const float total_sum = vis_wave_sum(lane < 8 ? s_sum[lane] : 0.0f);
+    const float total_sq = vis_wave_sum(lane < 8 ? s_sq[lane] : 0.0f);
+    if (lane == 0) {
+      const float mean = total_sum / static_cast<float>(D);
+      const float var = fmaxf(0.0f, total_sq / static_cast<float>(D) - mean * mean);
+      s_sum[0] = mean;
+      s_sq[0] = rsqrtf(var + eps);
+    }
+  }
+  __syncthreads();
+
+  const float mean = s_sum[0];
+  const float inv_std = s_sq[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    const float xn = (xrow[c] - mean) * inv_std;
+    const float y = xn * dev_bf16_to_f32(ln_w[c]) + dev_bf16_to_f32(ln_b[c]);
+    yrow[c * 4 + k] = dev_f32_to_bf16_rn(y);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. In-place Weightless RMSNorm (perception_emb_norm).
+//    Grid: (N_merged, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_vis_rmsnorm_f32(
+    float* __restrict__ x_f32,
+    int32_t rows,
+    int32_t D,
+    float eps) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  if (r >= rows) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  float* row = x_f32 + static_cast<size_t>(r) * static_cast<size_t>(D);
+
+  __shared__ float s_sq[8];
+  float ss = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float v = row[c];
+    ss = fmaf(v, v, ss);
+  }
+  ss = vis_wave_sum(ss);
+  if (lane == 0) s_sq[wave] = ss;
+  __syncthreads();
+  if (wave == 0) {
+    const float total = vis_wave_sum(lane < 8 ? s_sq[lane] : 0.0f);
+    if (lane == 0) s_sq[0] = rsqrtf(total / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+  const float inv = s_sq[0];
+  for (int32_t c = tid; c < D; c += 256) row[c] *= inv;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Scatter precomputed vision embeddings into LLM residual h_off rows.
+//    Grid: (n_rows, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_scatter_rows_f32(
+    const float* __restrict__ src_embeds,   // [n_rows, D]
+    const int32_t* __restrict__ dst_rows,   // [n_rows] row index in [0, M)
+    float* __restrict__ out_h_f32,          // [M, D]
+    int32_t n_rows,
+    int32_t D) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  if (i >= n_rows) return;
+  const int32_t dst = dst_rows[i];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const float* sp = src_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
+  float* dp = out_h_f32 + static_cast<size_t>(dst) * static_cast<size_t>(D);
+  for (int32_t c = tid; c < D; c += 256) dp[c] = sp[c];
+}
+
+}  // namespace kps::keel::muse_vision_kernels
