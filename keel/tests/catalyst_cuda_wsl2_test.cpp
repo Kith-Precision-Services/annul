@@ -149,9 +149,13 @@ void test_cubin_abi_preflight() {
     assert(validate_cubin_driver_compat(cubin126, 12060, "muse_sm86_cu126.cubin", err));
     assert(err.empty());
     assert(validate_cubin_driver_compat(cubin126, 13000, "muse_sm86_cu126.cubin", err));
-    assert(!validate_cubin_driver_compat(cubin126, 12040, "muse_sm86_cu126.cubin", err));
+    // Same-major newer-minor (12.6 on 12.4) allowed under CUDA minor-version compatibility.
+    assert(validate_cubin_driver_compat(cubin126, 12040, "muse_sm86_cu126.cubin", err));
+    assert(err.empty());
+    // Cross-major (12.6 on 11.8) MUST REJECT cleanly.
+    assert(!validate_cubin_driver_compat(cubin126, 11080, "muse_sm86_cu126.cubin", err));
     assert(err.find("12.6") != std::string::npos);
-    assert(err.find("12.4") != std::string::npos);
+    assert(err.find("11.8") != std::string::npos);
   }
 
   // 2. CUDA 13.0 cubin (ABI v8, cuinfo=130 -> 13000, sm_86) on Driver 560.94 (12060): MUST REJECT cleanly!
@@ -196,14 +200,25 @@ void test_cubin_abi_preflight() {
     assert(validate_cubin_driver_compat(stripped130, 13000, "stripped.cubin", err));
   }
 
-  // 4. tkinfo-only cubin (ABI v7, release 12.8) on CUDA 12.6 vs 12.8 driver.
+  // 4. Same-major minor-version compatibility (CUDA 12.8 on 12.6; CUDA 13.2 ABI v8 on 13.0 R580)
+  //    MUST PASS, while cross-major CUDA 13.2 on 12.6 MUST REJECT cleanly.
   {
     const auto tk128 = build_synthetic_cubin(
         190u, 7u, {make_tkinfo_note("Cuda compilation tools, release 12.8, V12.8.61")});
     err.clear();
-    assert(!validate_cubin_driver_compat(tk128, 12060, "tk128.cubin", err));
-    assert(err.find("12.8") != std::string::npos);
+    assert(validate_cubin_driver_compat(tk128, 12060, "tk128.cubin", err));
+    assert(err.empty());
     assert(validate_cubin_driver_compat(tk128, 12080, "tk128.cubin", err));
+
+    const auto cubin132 = build_synthetic_cubin(
+        190u, 8u,
+        {make_tkinfo_note("Cuda compilation tools, release 13.2, V13.2.10"),
+         make_cuinfo_note(121u, 132u)});
+    err.clear();
+    assert(validate_cubin_driver_compat(cubin132, 13000, "muse_sm121_cu132.cubin", err));
+    assert(err.empty());
+    assert(!validate_cubin_driver_compat(cubin132, 12060, "muse_sm121_cu132.cubin", err));
+    assert(err.find("13.2") != std::string::npos);
   }
 
   // 5. Non-ELF PTX text, non-CUDA ELF, unknown driver (0), and truncated bytes: NEVER crash or falsely reject.
