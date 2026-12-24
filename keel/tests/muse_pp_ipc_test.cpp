@@ -3,11 +3,17 @@
 
 #include "kps/keel/muse_pp_ipc.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -54,6 +60,45 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
       w.finish_cmd(seq, ok, err);
       continue;
     }
+    if (op == PpIpcOpcode::DFlash2TreeDraft) {
+      if (stage_idx + 1 != h->n_stages || c->n_tree_reqs != 2u) {
+        w.finish_cmd(seq, false, "unexpected tree draft request");
+        continue;
+      }
+      auto* meta_out = reinterpret_cast<uint32_t*>(w.slice_base() + c->tree_meta_off);
+      meta_out[0] = 0xCAFE1234u;
+      auto* toks_out = reinterpret_cast<int32_t*>(w.slice_base() + c->tokens_off);
+      toks_out[0] = 101;
+      toks_out[1] = 202;
+      c->meta.tree_n_streams = 2;
+      c->meta.tree_per_stream_rows = 8;
+      c->meta.tree_total_rows = 16;
+      c->meta.tree_max_seq = 64;
+      c->meta.tree_n_splits = 2;
+      c->meta.dflash2_gpu_tree_ready = 1;
+      w.finish_cmd(seq, true);
+      continue;
+    }
+    if (op == PpIpcOpcode::RewindSlot) {
+      // Simulates a PP worker whose s.cached_tokens is empty (only s.pos is tracked).
+      static int32_t mock_pos = 12;
+      const int32_t n = c->int_arg0;
+      const bool ok = (c->slot_id == 95 && n >= 0 && n <= mock_pos);
+      if (ok) mock_pos -= n;
+      c->meta.slot_df_ctx_pos = mock_pos;
+      c->meta.df_synced_mask[1] = ok ? (1ull << (95u - 64u)) : 0ull;
+      w.finish_cmd(seq, ok, ok ? "" : "bad rewind");
+      continue;
+    }
+    if (op == PpIpcOpcode::KvTreeCompact64) {
+      const auto* cp = reinterpret_cast<const PpTreeCompactPayload*>(
+          w.slice_base() + c->tree_compact_off);
+      const bool ok = (cp->n_streams == 2 && cp->per_stream_rows == 8 &&
+                       cp->keeps[0] == 3 && cp->paths[1][2] == 5);
+      c->meta.tree_n_streams = cp->keeps[0] + cp->paths[1][2];
+      w.finish_cmd(seq, ok, ok ? "" : "bad compact payload");
+      continue;
+    }
     if (op == PpIpcOpcode::RunForward) {
       if (crash_on_fwd) ::_exit(42);
       const int32_t buf_idx = c->int_arg2 & 1;
@@ -90,8 +135,10 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
         }
       } else {
         auto* am = reinterpret_cast<int32_t*>(w.slice_base() + c->argmax_off);
-        am[0] = static_cast<int32_t>(buf[0]);
-        c->meta.n_out_argmax = 1u;
+        for (int32_t r = 0; r < n_tok; ++r) {
+          am[r] = static_cast<int32_t>(buf[static_cast<size_t>(r) * h->dim]);
+        }
+        c->meta.n_out_argmax = static_cast<uint32_t>(n_tok);
         if (c->flags & pp_flag::kWantTaps) {
           if (!w.ensure_tap_shm(err)) {
             w.finish_cmd(seq, false, err);
@@ -114,9 +161,11 @@ void test_three_stage_shm_handoff() {
   assert(build_pp_stage_specs({"05:00.0", "09:00.0", "86:00.0"}, {14, 24, 14}, 52, {}, false, specs, err));
 
   PpIpcCoordinator coord;
-  assert(coord.init_shm(specs, /*dim=*/16, /*max_batch=*/8, /*max_logit_rows=*/16,
-                        /*vocab_size=*/64, /*max_slots=*/4, /*tree_plan_bytes=*/64,
-                        /*max_draft_rows=*/16, err));
+  assert(coord.init_shm(specs, /*dim=*/16, /*max_batch=*/64, /*max_logit_rows=*/64,
+                        /*vocab_size=*/64, /*max_slots=*/48, /*tree_plan_bytes=*/64,
+                        /*max_draft_rows=*/16, err,
+                        /*tree_meta_bytes=*/128, /*tree_sampling_bytes=*/64,
+                        /*tree_summary_bytes=*/32));
   const std::string shm_name = coord.shm_name();
 
   for (int32_t si = 0; si < 3; ++si) {
@@ -147,6 +196,147 @@ void test_three_stage_shm_handoff() {
     const auto* am = reinterpret_cast<const int32_t*>(coord.slice_base(2) + c2->argmax_off);
     assert(am[0] == tok + 10 + 20);
     assert(c2->meta.df_num_taps == (0x1234 ^ 0x5678));
+  }
+  // Verify DFlash-2 tree draft + compact IPC payloads round-trip cleanly.
+  {
+    auto* c2 = coord.ctrl(2);
+    c2->n_tree_reqs = 2u;
+    assert(coord.call(2, PpIpcOpcode::DFlash2TreeDraft, 5000u, err));
+    assert(c2->meta.dflash2_gpu_tree_ready == 1);
+    assert(c2->meta.tree_total_rows == 16 && c2->meta.tree_n_splits == 2);
+    const auto* meta_in = reinterpret_cast<const uint32_t*>(coord.slice_base(2) + c2->tree_meta_off);
+    assert(meta_in[0] == 0xCAFE1234u);
+    PpTreeCompactPayload cp{};
+    cp.n_streams = 2;
+    cp.per_stream_rows = 8;
+    cp.keeps[0] = 3;
+    cp.paths[1][2] = 5;
+    for (int32_t si = 0; si < 2; ++si) {
+      auto* ci = coord.ctrl(si);
+      std::memcpy(coord.slice_base(si) + ci->tree_compact_off, &cp, sizeof(cp));
+      assert(coord.call(si, PpIpcOpcode::KvTreeCompact64, 5000u, err));
+      assert(ci->meta.tree_n_streams == 8);
+    }
+  }
+  // Verify continuous 3-cohort zero-bubble ring matches sequential output token-for-token
+  // (B=48 -> [16, 16, 16], 8 rounds = 24 ticks over 3 isolated worker processes).
+  {
+    const int32_t B = 48;
+    const int32_t steps = 8;
+    const auto mbs = compute_pp_micro_batches(B, 3);
+    assert(mbs.size() == 3u && mbs[0].count == 16 && mbs[1].count == 16 && mbs[2].count == 16);
+    std::vector<int32_t> init_toks(static_cast<size_t>(B));
+    for (int32_t i = 0; i < B; ++i) init_toks[static_cast<size_t>(i)] = i + 1;
+    std::vector<int32_t> seq_out = init_toks;
+    for (int32_t i = 0; i < B; ++i) seq_out[static_cast<size_t>(i)] += steps * 30;
+
+    struct Ticket { size_t ci; int32_t round; int slot_idx; };
+    struct Edge { std::mutex mu; std::condition_variable cv; std::deque<Ticket> q; bool done = false; };
+    struct Cohort { std::mutex mu; std::condition_variable cv; int32_t ready = 0; std::vector<int32_t> cur, snap; };
+    std::vector<Edge> edges(2);
+    std::vector<Cohort> cohorts(3);
+    for (size_t c = 0; c < 3; ++c) {
+      cohorts[c].cur.assign(init_toks.begin() + mbs[c].offset,
+                            init_toks.begin() + mbs[c].offset + mbs[c].count);
+    }
+    std::atomic<int64_t> emitted{0};
+    auto stage_fn = [&](size_t si) {
+      if (si == 0u) {
+        for (int32_t r = 0; r < steps; ++r) {
+          for (size_t c = 0; c < 3u; ++c) {
+            const size_t ti = static_cast<size_t>(r) * 3u + c;
+            {
+              std::unique_lock<std::mutex> lk(cohorts[c].mu);
+              cohorts[c].cv.wait(lk, [&]() { return cohorts[c].ready >= r; });
+              cohorts[c].snap = cohorts[c].cur;
+            }
+            {
+              std::unique_lock<std::mutex> lk(edges[0].mu);
+              edges[0].cv.wait(lk, [&]() { return edges[0].q.size() < 2u; });
+            }
+            auto* ctrl0 = coord.ctrl(0);
+            ctrl0->n_tokens = static_cast<uint32_t>(cohorts[c].snap.size());
+            ctrl0->int_arg2 = static_cast<int32_t>(ti & 1u);
+            ctrl0->flags = 0u;
+            std::memcpy(coord.slice_base(0) + ctrl0->tokens_off, cohorts[c].snap.data(),
+                        cohorts[c].snap.size() * sizeof(int32_t));
+            std::string lerr;
+            assert(coord.call(0, PpIpcOpcode::RunForward, 5000u, lerr));
+            std::lock_guard<std::mutex> lk(edges[0].mu);
+            edges[0].q.push_back(Ticket{c, r, static_cast<int>(ti & 1u)});
+            edges[0].cv.notify_one();
+          }
+        }
+        std::lock_guard<std::mutex> lk(edges[0].mu);
+        edges[0].done = true;
+        edges[0].cv.notify_all();
+        return;
+      }
+      const bool is_tail = (si == 2u);
+      while (true) {
+        Ticket tk{};
+        {
+          std::unique_lock<std::mutex> lk(edges[si - 1u].mu);
+          edges[si - 1u].cv.wait(lk, [&]() { return !edges[si - 1u].q.empty() || edges[si - 1u].done; });
+          if (edges[si - 1u].q.empty()) break;
+          tk = edges[si - 1u].q.front();
+        }
+        if (!is_tail) {
+          std::unique_lock<std::mutex> lk(edges[si].mu);
+          edges[si].cv.wait(lk, [&]() { return edges[si].q.size() < 2u; });
+        }
+        auto* ci = coord.ctrl(static_cast<int32_t>(si));
+        ci->n_tokens = static_cast<uint32_t>(mbs[tk.ci].count);
+        ci->int_arg2 = tk.slot_idx;
+        ci->flags = 0u;
+        std::string lerr;
+        assert(coord.call(static_cast<int32_t>(si), PpIpcOpcode::RunForward, 5000u, lerr));
+        {
+          std::lock_guard<std::mutex> lk(edges[si - 1u].mu);
+          edges[si - 1u].q.pop_front();
+          edges[si - 1u].cv.notify_one();
+        }
+        if (!is_tail) {
+          std::lock_guard<std::mutex> lk(edges[si].mu);
+          edges[si].q.push_back(tk);
+          edges[si].cv.notify_one();
+        } else {
+          const auto* am = reinterpret_cast<const int32_t*>(coord.slice_base(2) + ci->argmax_off);
+          std::lock_guard<std::mutex> lk(cohorts[tk.ci].mu);
+          cohorts[tk.ci].cur.assign(am, am + mbs[tk.ci].count);
+          cohorts[tk.ci].ready = tk.round + 1;
+          emitted.fetch_add(mbs[tk.ci].count, std::memory_order_relaxed);
+          cohorts[tk.ci].cv.notify_one();
+        }
+      }
+      if (!is_tail) {
+        std::lock_guard<std::mutex> lk(edges[si].mu);
+        edges[si].done = true;
+        edges[si].cv.notify_all();
+      }
+    };
+    std::thread t0(stage_fn, 0u);
+    std::thread t1(stage_fn, 1u);
+    stage_fn(2u);
+    t0.join();
+    t1.join();
+    assert(emitted.load() == static_cast<int64_t>(B) * steps);
+    for (size_t c = 0; c < 3u; ++c) {
+      for (int32_t i = 0; i < mbs[c].count; ++i) {
+        assert(cohorts[c].cur[static_cast<size_t>(i)] == seq_out[static_cast<size_t>(mbs[c].offset + i)]);
+      }
+    }
+  }
+  // Verify slot >= 64 df_synced_mask[1] + RewindSlot on empty-cached_tokens worker.
+  {
+    auto* c2 = coord.ctrl(2);
+    c2->slot_id = 95;
+    c2->int_arg0 = 5;
+    assert(coord.call(2, PpIpcOpcode::RewindSlot, 5000u, err));
+    assert(c2->meta.slot_df_ctx_pos == 7);
+    assert(((c2->meta.df_synced_mask[1] >> (95u - 64u)) & 1ull) == 1ull);
+    c2->int_arg0 = 99;
+    assert(!coord.call(2, PpIpcOpcode::RewindSlot, 5000u, err));
   }
   coord.shutdown();
   assert(!coord.active());

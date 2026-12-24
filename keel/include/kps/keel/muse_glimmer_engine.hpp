@@ -1779,6 +1779,11 @@ class MuseGlimmerEngine {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
 #if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
+      if (slot_id < 128 && !pp_worker_meta_.empty()) {
+        const size_t wi = static_cast<size_t>(slot_id >> 6);
+        const uint32_t bi = static_cast<uint32_t>(slot_id & 63);
+        return ((pp_worker_meta_.back().df_synced_mask[wi] >> bi) & 1ull) != 0ull;
+      }
       return static_cast<size_t>(slot_id) < pp_slot_df_synced_.size() &&
              pp_slot_df_synced_[static_cast<size_t>(slot_id)] != 0u;
     }
@@ -1944,21 +1949,39 @@ class MuseGlimmerEngine {
     return evicted;
   }
 
+  [[nodiscard]] bool rewind_slot_kv_state(int32_t slot_id, int32_t n) noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (n < 0 || n > s.pos) return false;
+    s.pos -= n;
+    if (s.pos < s.swa_from) s.swa_from = 0;
+#if ANNUL_MUSE_HAS_GPU
+    s.df_ctx_pos = std::min(s.df_ctx_pos, s.pos);
+    if (s.pos < s.df_from) s.df_from = 0;
+#endif
+    return true;
+  }
+
   // Takes the last `n` rows a step just wrote back off a page. The rings keep the window behind them: a step writes
   // far fewer rows than a ring holds past its window. False when the page does not hold them: it is out of step.
   [[nodiscard]] bool rewind_slot(int32_t slot_id, int32_t n) noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
-#if ANNUL_MUSE_HAS_GPU
-    if (pp_active()) {
-      if (!pp_ipc_rewind_slot(slot_id, n)) return false;
-    }
-#endif
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (n < 0 || n > s.pos || static_cast<size_t>(s.pos) != s.cached_tokens.size()) return false;
+#if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      if (!pp_ipc_rewind_slot(slot_id, n)) {
+        reset_slot(slot_id);
+        return false;
+      }
+    }
+#endif
     s.pos -= n;
     s.cached_tokens.resize(static_cast<size_t>(s.pos));
+    if (s.pos < s.swa_from) s.swa_from = 0;
 #if ANNUL_MUSE_HAS_GPU
     s.df_ctx_pos = std::min(s.df_ctx_pos, s.pos);
+    if (s.pos < s.df_from) s.df_from = 0;
 #endif
     return true;
   }
@@ -2707,6 +2730,15 @@ class MuseGlimmerEngine {
     const int32_t reuse = kept.tokens;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (reuse > 0) {
+#if ANNUL_MUSE_HAS_GPU
+      if (pp_active() && reuse < s.pos) {
+        if (!pp_ipc_rewind_slot(slot_id, s.pos - reuse)) {
+          reset_slot(slot_id);
+          out_cached_tokens = 0;
+          return prefill_slot(slot_id, full_prompt_tokens, out_next_tok, out_last_logits, err);
+        }
+      }
+#endif
       s.pos = reuse;
       s.cached_tokens.resize(static_cast<size_t>(reuse));
 #if ANNUL_MUSE_HAS_GPU
@@ -3585,8 +3617,10 @@ class MuseGlimmerEngine {
   }
 
   [[nodiscard]] bool has_dflash2_gpu_tree() const noexcept {
-    if (pp_active()) return false;
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      return !pp_worker_meta_.empty() && pp_worker_meta_.back().dflash2_gpu_tree_ready != 0;
+    }
     return dflash2_loaded_ &&
            has_tree64_gpu_kernels() &&
            k_.dflash2_build_tree != nullptr &&
@@ -3715,10 +3749,101 @@ class MuseGlimmerEngine {
       std::string& err) {
     outs.assign(reqs.size(), DFlash2TreeStepResult{});
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      return dflash2_tree_decode_batch_pp(reqs, sampling, outs, err);
+    }
     return run_dflash2_tree_batch_aql(reqs, sampling, outs, err);
 #else
     (void)reqs; (void)sampling;
     err = "MuseGlimmerEngine: DFlash-2 GPU tree decode requires GPU backend";
+    return false;
+#endif
+  }
+
+  struct PpRingCohortResult {
+    std::vector<int32_t> argmax;
+    SparseLogitsBatch sparse;
+    std::vector<float> logits;
+    bool used_sparse = false;
+  };
+  using PpRingCompleteFn = std::function<bool(
+      size_t cohort_idx,
+      std::span<const int32_t> cohort_slots,
+      PpRingCohortResult& res,
+      std::vector<int32_t>& out_next_tokens,
+      bool& out_continue)>;
+
+  // Zero-bubble continuous cohort ring across PP stages for steady-state batched decode.
+  // Partitions `slot_ids` into `min(B, n_stages)` disjoint cohorts circulating across all
+  // stages concurrently; `complete_fn` runs strictly on the caller thread right after Stage
+  // N-1 completes each cohort (so SSE streaming & scheduler state stay single-threaded).
+  bool run_pp_cohort_ring(
+      std::span<const int32_t> slot_ids,
+      std::span<const int32_t> init_tokens,
+      int32_t max_rounds,
+      bool want_logits,
+      bool want_sparse,
+      bool resume_sampled,
+      const PpRingCompleteFn& complete_fn,
+      int64_t& out_total_tokens,
+      std::string& err) {
+    out_total_tokens = 0;
+#if ANNUL_MUSE_HAS_GPU
+    if (!pp_active()) {
+      err = "MuseGlimmerEngine: run_pp_cohort_ring requires active PP";
+      return false;
+    }
+    return run_pp_cohort_ring_gpu(
+        slot_ids, init_tokens, max_rounds, want_logits, want_sparse, resume_sampled,
+        complete_fn, out_total_tokens, err);
+#else
+    (void)slot_ids; (void)init_tokens; (void)max_rounds; (void)want_logits;
+    (void)want_sparse; (void)resume_sampled; (void)complete_fn;
+    err = "MuseGlimmerEngine: run_pp_cohort_ring requires Catalyst-ZE backend";
+    return false;
+#endif
+  }
+
+  bool decode_pp_ring_steps(
+      std::span<const int32_t> slot_ids,
+      std::vector<int32_t>& io_tokens,
+      int32_t steps,
+      int64_t& out_total_tokens,
+      std::string& err) {
+    out_total_tokens = 0;
+#if ANNUL_MUSE_HAS_GPU
+    if (!pp_active()) {
+      err = "MuseGlimmerEngine: decode_pp_ring_steps requires active PP";
+      return false;
+    }
+    const auto mbs = muse_pp::compute_pp_micro_batches(
+        static_cast<int32_t>(slot_ids.size()), pp_stage_count());
+    const bool use_sp = lm_head_shortlist_active() && force_exact_lm_head_depth_ == 0 &&
+                        opts_.lm_head_shortlist_mode != MuseLmHeadShortlistMode::Off;
+    std::vector<int32_t> out_final(io_tokens.size(), 0);
+    std::vector<int32_t> done_rounds(mbs.size(), 0);
+    const PpRingCompleteFn fn = [&](size_t ci, std::span<const int32_t>,
+                                    PpRingCohortResult& res,
+                                    std::vector<int32_t>& next_toks,
+                                    bool& keep_going) -> bool {
+      const auto mb = mbs[ci];
+      if (static_cast<int32_t>(res.argmax.size()) != mb.count) return false;
+      next_toks = res.argmax;
+      ++done_rounds[ci];
+      if (done_rounds[ci] >= steps) {
+        std::copy_n(res.argmax.data(), static_cast<size_t>(mb.count), out_final.data() + mb.offset);
+      }
+      keep_going = true;
+      return true;
+    };
+    const bool ok = run_pp_cohort_ring_gpu(
+        slot_ids, io_tokens, steps, /*want_logits=*/false, use_sp, /*resume_sampled=*/false,
+        fn, out_total_tokens, err);
+    if (ok) io_tokens.swap(out_final);
+    return ok;
+#else
+    (void)slot_ids; (void)io_tokens; (void)steps;
+    err = "MuseGlimmerEngine: decode_pp_ring_steps requires Catalyst-ZE backend";
     return false;
 #endif
   }
@@ -4106,7 +4231,7 @@ class MuseGlimmerEngine {
     out_used_sparse = false;
 #if ANNUL_MUSE_HAS_GPU
     if (can_emit_sparse_lm_head() &&
-        tokens.size() <= sl_max_out_rows_) {
+        tokens.size() <= static_cast<size_t>(std::max<int32_t>(0, lm_head_shortlist_max_sparse_rows()))) {
       if (!forward_linear_verify_checked(
               slot_id, tokens, out_fallback_logits, &out_sparse, out_argmax, err)) {
         return false;
@@ -4253,12 +4378,12 @@ class MuseGlimmerEngine {
       return false;
     }
 #if ANNUL_MUSE_HAS_GPU
-    if (out_logits && total_m > static_cast<int32_t>(logit_cap_)) {
+    if (out_logits && total_m > max_logit_rows()) {
       err = "MuseGlimmerEngine: batched draft rows exceed max_logit_rows";
       return false;
     }
     const bool try_sparse = (out_sparse != nullptr && can_emit_sparse_lm_head() &&
-                             static_cast<size_t>(total_m) <= sl_max_out_rows_);
+                             total_m <= std::max<int32_t>(0, lm_head_shortlist_max_sparse_rows()));
     if (!try_sparse && !out_logits) {
       err = "MuseGlimmerEngine: batched draft sparse shortlist unavailable without fallback logits";
       return false;
@@ -4318,12 +4443,12 @@ class MuseGlimmerEngine {
       return false;
     }
 #if ANNUL_MUSE_HAS_GPU
-    if (out_logits && total_m > static_cast<int32_t>(logit_cap_)) {
+    if (out_logits && total_m > max_logit_rows()) {
       err = "MuseGlimmerEngine: batched linear verify rows exceed max_logit_rows";
       return false;
     }
     const bool try_sparse = (out_sparse != nullptr && can_emit_sparse_lm_head() &&
-                             static_cast<size_t>(total_m) <= sl_max_out_rows_);
+                             total_m <= std::max<int32_t>(0, lm_head_shortlist_max_sparse_rows()));
     if (!try_sparse && !out_logits && !out_argmax) {
       err = "MuseGlimmerEngine: batched linear verify sparse shortlist unavailable without fallback";
       return false;
@@ -4485,9 +4610,10 @@ class MuseGlimmerEngine {
       return false;
     }
 #if ANNUL_MUSE_HAS_GPU
-    if (L > static_cast<int32_t>(logit_cap_)) {
+    const int32_t max_l = max_logit_rows();
+    if (L > max_l) {
       err = "MuseGlimmerEngine: linear verify length exceeds max_logit_rows (" +
-            std::to_string(logit_cap_) + ")";
+            std::to_string(max_l) + ")";
       return false;
     }
     if (n_swa_layers_ > 0 && arch_.sliding_window > 0 &&
@@ -10057,11 +10183,7 @@ class MuseGlimmerEngine {
                             : 0u;
     kv_row_bytes_ = tq4 ? tq4_kv_row_bytes_ : f16_kv_row_bytes_;
     swa_kv_row_bytes_ = swa_kv_tq4() ? tq4_kv_row_bytes_ : f16_kv_row_bytes_;
-    const int32_t swa_min_cap = arch_.sliding_window + opts_.max_batch;
-    const int32_t swa_target = (opts_.swa_ring_cap > 0) ? opts_.swa_ring_cap : 4096;
-    swa_ring_cap_ = (n_swa_layers_ > 0 && arch_.sliding_window > 0)
-                        ? ((arch_.sliding_window >= 256) ? std::max<int32_t>(swa_min_cap, swa_target) : swa_min_cap)
-                        : 0;
+    swa_ring_cap_ = compute_swa_ring_cap();
     swa_kv_layer_bytes_ = static_cast<size_t>(swa_ring_cap_) * swa_kv_row_bytes_;
 
     full_lo_geom_ = init_full_pool_geom(n_full_lo_layers_, kv_row_bytes_);
@@ -13614,10 +13736,12 @@ class MuseGlimmerEngine {
     if (!configure_kv_layer_maps(err)) return false;
 
     pp_ipc_ = std::make_unique<muse_pp::PpIpcCoordinator>();
-    const int32_t eff_logit_rows = std::max<int32_t>(64, opts_.max_logit_rows);
+    const int32_t eff_logit_rows = static_cast<int32_t>(std::max<size_t>(64u, compute_logit_cap()));
     if (!pp_ipc_->init_shm(
             pp_specs_, arch.dim, opts_.max_batch, eff_logit_rows, arch.vocab_size,
-            opts_.max_slots, sizeof(solospec::VellumTreePlan), 64, err)) {
+            opts_.max_slots, sizeof(solospec::VellumTreePlan), 128, err,
+            sizeof(GraphMetaHost), sizeof(muse_tree::MuseTreeVerifySampling),
+            sizeof(muse_tree::MuseTreeVerifySummary))) {
       free_pp_resources_gpu();
       return false;
     }
@@ -13646,6 +13770,7 @@ class MuseGlimmerEngine {
       }
     }
 
+    swa_ring_cap_ = compute_swa_ring_cap();
     slots_.clear();
     slots_.resize(static_cast<size_t>(opts_.max_slots));
     pp_slot_df_synced_.assign(static_cast<size_t>(opts_.max_slots), 0u);
@@ -13691,6 +13816,7 @@ class MuseGlimmerEngine {
       return false;
     }
     pp_df_cfg_ = std::move(dcfg);
+    df_swa_ring_cap_ = wm.df_swa_ring_cap;
     pp_total_taps_ = static_cast<int32_t>(pp_df_cfg_.target_layer_ids.size());
     pp_need_f32_taps_ = (wm.df_need_f32_taps != 0);
 
@@ -13750,7 +13876,15 @@ class MuseGlimmerEngine {
     if (stage_i + 1 == n_stages && job.out_sparse) flags |= muse_pp::pp_flag::kWantSparse;
     if (force_exact_lm_head_depth_ > 0) flags |= muse_pp::pp_flag::kExactLmHead;
     if (job.tree_plan) flags |= muse_pp::pp_flag::kHasTreePlan;
-    if (want_taps) flags |= muse_pp::pp_flag::kWantTaps;
+    if (want_taps) {
+      flags |= muse_pp::pp_flag::kWantTaps;
+      for (int32_t p = 0; p < stage_i; ++p) {
+        if (!pp_specs_[static_cast<size_t>(p)].tap_layers.empty()) {
+          flags |= muse_pp::pp_flag::kPriorHasTaps;
+          break;
+        }
+      }
+    }
     c->flags = flags;
 
     if (!job.tokens.empty()) {
@@ -13807,9 +13941,273 @@ class MuseGlimmerEngine {
 
   bool run_pp_single_job(PpPipelineJob& job, std::string& err) {
     const size_t n_stages = static_cast<size_t>(pp_ipc_->n_stages());
-    for (size_t si = 0u; si < n_stages; ++si) {
-      if (!run_pp_stage_step(si, 0, job, err)) return false;
+    if (!opts_.profile_phases) {
+      for (size_t si = 0u; si < n_stages; ++si) {
+        if (!run_pp_stage_step(si, 0, job, err)) return false;
+      }
+      return true;
     }
+    double ms_arr[32]{};
+    for (size_t si = 0u; si < n_stages; ++si) {
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!run_pp_stage_step(si, 0, job, err)) return false;
+      if (si < 32u) {
+        ms_arr[si] = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+      }
+    }
+    std::fprintf(stderr, "[pp_profile] M=%zu mode=%d",
+                 job.tokens.size(), static_cast<int>(job.mode));
+    for (size_t si = 0u; si < n_stages && si < 32u; ++si) {
+      std::fprintf(stderr, " s%zu=%.2fms", si, ms_arr[si]);
+    }
+    std::fprintf(stderr, "\n");
+    return true;
+  }
+
+  bool run_pp_cohort_ring_gpu(
+      std::span<const int32_t> slot_ids,
+      std::span<const int32_t> init_tokens,
+      int32_t max_rounds,
+      bool want_logits,
+      bool want_sparse,
+      bool resume_sampled,
+      const PpRingCompleteFn& complete_fn,
+      int64_t& out_total_tokens,
+      std::string& err) {
+    const int32_t B = static_cast<int32_t>(slot_ids.size());
+    if (B <= 0 || static_cast<int32_t>(init_tokens.size()) != B || max_rounds <= 0 || !complete_fn) {
+      err = "MuseGlimmerEngine: invalid run_pp_cohort_ring arguments";
+      return false;
+    }
+    const size_t n_stages = static_cast<size_t>(pp_ipc_->n_stages());
+    const auto mbs = muse_pp::compute_pp_micro_batches(B, static_cast<int32_t>(n_stages));
+    const size_t K = mbs.size();
+    const DFlashTaps taps = resume_sampled ? DFlashTaps::ResumeSampled : DFlashTaps::Default;
+
+    struct PpTicket {
+      size_t ci = 0u;
+      int32_t round = 0;
+      int slot_idx = 0;
+    };
+    struct PpEdge {
+      std::mutex mu;
+      std::condition_variable cv;
+      std::deque<PpTicket> q;
+      bool done = false;
+      bool abort = false;
+    };
+    struct CohortState {
+      std::mutex mu;
+      std::condition_variable cv;
+      int32_t ready_round = 0;
+      std::vector<int32_t> cur_toks;
+      std::vector<int32_t> in_toks_snap;
+      std::vector<int32_t> slot_ids;
+      bool abort = false;
+    };
+    std::vector<PpEdge> edges(n_stages - 1u);
+    std::vector<CohortState> cohorts(K);
+    for (size_t c = 0u; c < K; ++c) {
+      const auto mb = mbs[c];
+      cohorts[c].cur_toks.assign(
+          init_tokens.begin() + mb.offset, init_tokens.begin() + mb.offset + mb.count);
+      cohorts[c].slot_ids.assign(
+          slot_ids.begin() + mb.offset, slot_ids.begin() + mb.offset + mb.count);
+    }
+    std::atomic<bool> drain_req{false};
+    std::atomic<int64_t> total_toks{0};
+    std::vector<std::string> stage_errs(n_stages);
+    std::vector<bool> stage_ok(n_stages, true);
+
+    auto notify_drain = [&]() {
+      drain_req.store(true, std::memory_order_release);
+      for (auto& ch : cohorts) {
+        std::lock_guard<std::mutex> lk(ch.mu);
+        ch.cv.notify_all();
+      }
+    };
+    auto abort_all = [&]() {
+      drain_req.store(true, std::memory_order_release);
+      for (auto& e : edges) {
+        std::lock_guard<std::mutex> lk(e.mu);
+        e.abort = true;
+        e.done = true;
+        e.cv.notify_all();
+      }
+      for (auto& ch : cohorts) {
+        std::lock_guard<std::mutex> lk(ch.mu);
+        ch.abort = true;
+        ch.cv.notify_all();
+      }
+    };
+
+    auto stage_loop = [&](size_t si) {
+      if (si == 0u) {
+        size_t ti = 0u;
+        while (true) {
+          const int32_t round = static_cast<int32_t>(ti / K);
+          const size_t ci = ti % K;
+          if (round >= max_rounds || drain_req.load(std::memory_order_acquire)) break;
+          {
+            auto& ch = cohorts[ci];
+            std::unique_lock<std::mutex> lk(ch.mu);
+            ch.cv.wait(lk, [&]() {
+              return ch.ready_round >= round || drain_req.load(std::memory_order_acquire) || ch.abort;
+            });
+            if (ch.abort) {
+              stage_ok[0] = false;
+              return;
+            }
+            if (drain_req.load(std::memory_order_acquire)) break;
+            ch.in_toks_snap = ch.cur_toks;
+          }
+          if (n_stages > 1u) {
+            auto& out_e = edges[0];
+            std::unique_lock<std::mutex> lk(out_e.mu);
+            out_e.cv.wait(lk, [&]() { return out_e.q.size() < 2u || out_e.abort; });
+            if (out_e.abort) {
+              stage_ok[0] = false;
+              return;
+            }
+          }
+          const PpTicket tk{ci, round, static_cast<int>(ti & 1u)};
+          PpPipelineJob jb{};
+          jb.tokens = cohorts[ci].in_toks_snap;
+          jb.single_slot_id = -1;
+          jb.batch_slots = cohorts[ci].slot_ids;
+          jb.n_logit_rows = 0;
+          jb.mode = ForwardMode::Standard;
+          jb.taps_mode = taps;
+          if (!run_pp_stage_step(0u, tk.slot_idx, jb, stage_errs[0])) {
+            stage_ok[0] = false;
+            abort_all();
+            return;
+          }
+          {
+            auto& out_e = edges[0];
+            std::lock_guard<std::mutex> lk(out_e.mu);
+            out_e.q.push_back(tk);
+            out_e.cv.notify_one();
+          }
+          ++ti;
+        }
+        auto& out_e = edges[0];
+        std::lock_guard<std::mutex> lk(out_e.mu);
+        out_e.done = true;
+        out_e.cv.notify_all();
+        return;
+      }
+
+      const bool is_tail = (si + 1u == n_stages);
+      while (true) {
+        PpTicket tk{};
+        {
+          auto& in_e = edges[si - 1u];
+          std::unique_lock<std::mutex> lk(in_e.mu);
+          in_e.cv.wait(lk, [&]() { return !in_e.q.empty() || in_e.done || in_e.abort; });
+          if (in_e.abort) {
+            stage_ok[si] = false;
+            return;
+          }
+          if (in_e.q.empty()) break;
+          tk = in_e.q.front();
+        }
+        if (!is_tail) {
+          auto& out_e = edges[si];
+          std::unique_lock<std::mutex> lk(out_e.mu);
+          out_e.cv.wait(lk, [&]() { return out_e.q.size() < 2u || out_e.abort; });
+          if (out_e.abort) {
+            stage_ok[si] = false;
+            return;
+          }
+        }
+
+        PpRingCohortResult res{};
+        PpPipelineJob jb{};
+        jb.tokens = cohorts[tk.ci].in_toks_snap;
+        jb.single_slot_id = -1;
+        jb.batch_slots = cohorts[tk.ci].slot_ids;
+        jb.n_logit_rows = is_tail ? static_cast<int32_t>(cohorts[tk.ci].slot_ids.size()) : 0;
+        jb.mode = ForwardMode::Standard;
+        jb.out_argmax = is_tail ? &res.argmax : nullptr;
+        jb.out_logits = (is_tail && want_logits) ? &res.logits : nullptr;
+        jb.out_sparse = (is_tail && want_sparse) ? &res.sparse : nullptr;
+        jb.taps_mode = taps;
+        const bool ok = run_pp_stage_step(si, tk.slot_idx, jb, stage_errs[si]);
+        if (!ok) {
+          stage_ok[si] = false;
+          abort_all();
+          return;
+        }
+        {
+          auto& in_e = edges[si - 1u];
+          std::lock_guard<std::mutex> lk(in_e.mu);
+          in_e.q.pop_front();
+          in_e.cv.notify_one();
+        }
+        if (!is_tail) {
+          auto& out_e = edges[si];
+          std::lock_guard<std::mutex> lk(out_e.mu);
+          out_e.q.push_back(tk);
+          out_e.cv.notify_one();
+        } else {
+          // Runs strictly on the caller thread: update coordinator slots before callback.
+          res.used_sparse = want_sparse && res.sparse.valid();
+          const auto now = std::chrono::steady_clock::now();
+          const auto& sids_c = cohorts[tk.ci].slot_ids;
+          const auto& in_snap = cohorts[tk.ci].in_toks_snap;
+          for (size_t i = 0u; i < sids_c.size(); ++i) {
+            auto& s = slots_[static_cast<size_t>(sids_c[i])];
+            ++s.pos;
+            s.max_written_pos = std::max(s.max_written_pos, s.pos);
+            if (i < in_snap.size()) s.cached_tokens.push_back(in_snap[i]);
+            touch_slot_state(s, /*set_touched=*/true, now);
+          }
+          total_toks.fetch_add(static_cast<int64_t>(sids_c.size()), std::memory_order_relaxed);
+          std::vector<int32_t> next_toks;
+          bool keep_going = true;
+          if (!complete_fn(tk.ci, sids_c, res, next_toks, keep_going)) {
+            stage_errs[si] = "PP cohort ring callback aborted";
+            stage_ok[si] = false;
+            abort_all();
+            return;
+          }
+          if (!keep_going || next_toks.size() != sids_c.size()) {
+            notify_drain();
+          } else {
+            auto& ch = cohorts[tk.ci];
+            {
+              std::lock_guard<std::mutex> lk(ch.mu);
+              ch.cur_toks.swap(next_toks);
+              ch.ready_round = tk.round + 1;
+            }
+            ch.cv.notify_one();
+          }
+        }
+      }
+      if (!is_tail) {
+        auto& out_e = edges[si];
+        std::lock_guard<std::mutex> lk(out_e.mu);
+        out_e.done = true;
+        out_e.cv.notify_all();
+      }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(n_stages - 1u);
+    for (size_t si = 0u; si + 1u < n_stages; ++si) workers.emplace_back(stage_loop, si);
+    stage_loop(n_stages - 1u);
+    for (auto& w : workers) w.join();
+    for (size_t si = 0u; si < n_stages; ++si) {
+      if (!stage_ok[si]) {
+        err = "PP ring stage " + std::to_string(si) + ": " +
+              (stage_errs[si].empty() ? "aborted by peer stage" : stage_errs[si]);
+        return false;
+      }
+    }
+    out_total_tokens = total_toks.load(std::memory_order_relaxed);
     return true;
   }
 
@@ -14191,6 +14589,18 @@ class MuseGlimmerEngine {
     m.sl_max_out_rows = static_cast<int32_t>(sl_max_out_rows_);
     m.last_lm_head_fell_back = last_lm_head_fell_back_ ? 1 : 0;
     m.dflash2_loaded = dflash2_loaded_ ? 1 : 0;
+    m.dflash2_gpu_tree_ready = has_dflash2_gpu_tree() ? 1 : 0;
+    uint64_t synced_mask[2]{};
+    if (dflash2_loaded_) {
+      const int32_t n_chk = std::min<int32_t>(128, static_cast<int32_t>(slots_.size()));
+      for (int32_t sid = 0; sid < n_chk; ++sid) {
+        if (slot_dflash2_synced(sid)) {
+          synced_mask[static_cast<size_t>(sid >> 6)] |= (1ull << static_cast<uint32_t>(sid & 63));
+        }
+      }
+    }
+    m.df_synced_mask[0] = synced_mask[0];
+    m.df_synced_mask[1] = synced_mask[1];
     m.max_batch = opts_.max_batch;
     if (dflash2_loaded_) {
       m.df_dim = df_cfg_.dim;
@@ -14363,9 +14773,11 @@ class MuseGlimmerEngine {
       } else if (op == muse_pp::PpIpcOpcode::RunForward) {
         const int slot_idx = c->int_arg2 & 1;
         const bool want_taps = (c->flags & muse_pp::pp_flag::kWantTaps) != 0u;
+        const bool prior_has_taps = (c->flags & muse_pp::pp_flag::kPriorHasTaps) != 0u;
         const bool want_logits = (c->flags & muse_pp::pp_flag::kWantLogits) != 0u;
         const bool want_sparse = (c->flags & muse_pp::pp_flag::kWantSparse) != 0u;
         const bool has_tp = (c->flags & muse_pp::pp_flag::kHasTreePlan) != 0u;
+        const bool prepop_tree = (c->flags & muse_pp::pp_flag::kPrepopulatedTreeMeta) != 0u;
         const bool commit_df = (c->flags & muse_pp::pp_flag::kCommitDfTaps) != 0u;
         const bool discard_taps = (c->flags & muse_pp::pp_flag::kDiscardTaps) != 0u;
         const size_t rows = c->n_tokens;
@@ -14383,7 +14795,7 @@ class MuseGlimmerEngine {
         if (ok && stage_idx > 0) {
           std::memcpy(bounce[slot_idx].rx_h.ptr, w.edge_h(stage_idx - 1, slot_idx), h_bytes);
           io.h_in_pinned = bounce[slot_idx].rx_h.ptr;
-          if (want_taps && stage_idx + 1 == n_stages) {
+          if (want_taps && prior_has_taps && stage_idx + 1 == n_stages) {
             std::memcpy(bounce[slot_idx].rx_tap_f16.ptr, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
             io.ext_taps_f16_pinned = bounce[slot_idx].rx_tap_f16.ptr;
             if (pp_need_f32_taps_) {
@@ -14395,11 +14807,14 @@ class MuseGlimmerEngine {
         if (ok && stage_idx + 1 < n_stages) {
           io.h_out_pinned = bounce[slot_idx].tx_h.ptr;
           if (want_taps && !opts_.pp_tap_layers.empty()) {
-            if (stage_idx > 0) {
+            if (stage_idx > 0 && prior_has_taps) {
               std::memcpy(bounce[slot_idx].tx_tap_f16.ptr, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
               if (pp_need_f32_taps_) {
                 std::memcpy(bounce[slot_idx].tx_tap_f32.ptr, w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
               }
+            } else if (stage_idx > 0) {
+              std::memset(bounce[slot_idx].tx_tap_f16.ptr, 0, tap16_b);
+              if (pp_need_f32_taps_) std::memset(bounce[slot_idx].tx_tap_f32.ptr, 0, tap32_b);
             }
             io.taps_f16_out_pinned = bounce[slot_idx].tx_tap_f16.ptr;
             if (pp_need_f32_taps_) io.taps_f32_out_pinned = bounce[slot_idx].tx_tap_f32.ptr;
@@ -14421,12 +14836,68 @@ class MuseGlimmerEngine {
           std::vector<float> lg_out;
           SparseLogitsBatch sp_out;
           ScopedExactLmHead exact_guard(*this, (c->flags & muse_pp::pp_flag::kExactLmHead) != 0u);
-          ok = run_forward_aql(
-              toks, c->slot_id, bslots, c->int_arg0, am_out,
-              want_logits ? &lg_out : nullptr, op_err,
-              static_cast<ForwardMode>(c->mode), tp_ptr, nullptr, nullptr, false,
-              want_sparse ? &sp_out : nullptr, nullptr, {}, {}, nullptr, false, 0, 0, false,
-              static_cast<DFlashTaps>(c->taps_mode), false, &io);
+          if (prepop_tree && stage_idx + 1 < n_stages) {
+            const int32_t total_M = static_cast<int32_t>(c->n_tokens);
+            const int32_t C_tr = static_cast<int32_t>(c->n_tree_reqs);
+            const int32_t V_b = c->meta.tree_per_stream_rows;
+            const int32_t max_seq = c->int_arg1;
+            if (C_tr == 1 && c->slot_id >= 0) {
+              ok = ensure_slot_backed(c->slot_id, slots_[static_cast<size_t>(c->slot_id)].pos + V_b, op_err);
+            } else if (C_tr > 1 && static_cast<int32_t>(bslots.size()) == total_M) {
+              std::vector<int32_t> csids;
+              csids.reserve(static_cast<size_t>(C_tr));
+              for (int32_t b = 0; b < C_tr; ++b) csids.push_back(bslots[static_cast<size_t>(b * V_b)]);
+              for (int32_t b = 0; b < C_tr && ok; ++b) {
+                const int32_t sid = csids[static_cast<size_t>(b)];
+                ok = ensure_slot_backed(sid, slots_[static_cast<size_t>(sid)].pos + V_b, op_err, {.peers = csids});
+              }
+            }
+            if (ok) {
+              ok = gpu_h2d(graph_meta_buf_, 0, base + c->tree_meta_off, sizeof(GraphMetaHost), op_err) &&
+                   gpu_h2d(scratch_buf_, sc_.tok_off, toks.data(), static_cast<size_t>(total_M) * sizeof(int32_t), op_err);
+            }
+            if (ok) {
+              FusedVerifySpec stub_fv{};
+              stub_fv.n_streams = C_tr;
+              stub_fv.per_stream_rows = V_b;
+              ok = run_forward_aql(
+                  {}, c->slot_id, bslots, 0, am_out, nullptr, op_err,
+                  ForwardMode::TreeVerify, nullptr, nullptr, nullptr, false,
+                  nullptr, &stub_fv, {}, {}, nullptr,
+                  /*prepopulated_gpu_tree=*/true,
+                  /*prepopulated_max_seq=*/max_seq,
+                  /*prepopulated_M=*/total_M,
+                  false, DFlashTaps::Default, false, &io);
+            }
+          } else if (prepop_tree && stage_idx + 1 == n_stages) {
+            std::vector<DFlash2TreeStepResult> outs_local;
+            ok = finish_pp_dflash2_tree_stage2_aql(outs_local, op_err, &io);
+            if (ok) {
+              const auto& pt = pp_pending_tree_;
+              const int32_t C_tr = static_cast<int32_t>(pt.reqs.size());
+              std::memcpy(base + c->tree_summaries_off, pt.summaries.data(),
+                          static_cast<size_t>(C_tr) * sizeof(muse_tree::MuseTreeVerifySummary));
+              muse_pp::PpTreeCompactPayload cp{};
+              cp.n_streams = C_tr;
+              cp.per_stream_rows = pt.V_b;
+              for (int32_t b = 0; b < C_tr; ++b) {
+                cp.slot_ids[b] = pt.compact_sids[static_cast<size_t>(b)];
+                cp.base_pos[b] = pt.base_pos_b[static_cast<size_t>(b)];
+                cp.keeps[b] = pt.keeps[static_cast<size_t>(b)];
+                std::memcpy(cp.paths[b], pt.paths[static_cast<size_t>(b)].data(),
+                            sizeof(cp.paths[b]));
+              }
+              std::memcpy(base + c->tree_compact_off, &cp, sizeof(cp));
+              c->meta.tree_verify_ms = pt.verify_ms;
+            }
+          } else {
+            ok = run_forward_aql(
+                toks, c->slot_id, bslots, c->int_arg0, am_out,
+                want_logits ? &lg_out : nullptr, op_err,
+                static_cast<ForwardMode>(c->mode), tp_ptr, nullptr, nullptr, false,
+                want_sparse ? &sp_out : nullptr, nullptr, {}, {}, nullptr, false, 0, 0, false,
+                static_cast<DFlashTaps>(c->taps_mode), false, &io);
+          }
 
           if (ok && stage_idx + 1 < n_stages) {
             std::memcpy(w.edge_h(stage_idx, slot_idx), bounce[slot_idx].tx_h.ptr, h_bytes);
@@ -14436,7 +14907,7 @@ class MuseGlimmerEngine {
                 if (pp_need_f32_taps_) {
                   std::memcpy(w.edge_tap32(stage_idx, slot_idx), bounce[slot_idx].tx_tap_f32.ptr, tap32_b);
                 }
-              } else if (stage_idx > 0) {
+              } else if (stage_idx > 0 && prior_has_taps) {
                 std::memcpy(w.edge_tap16(stage_idx, slot_idx), w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
                 if (pp_need_f32_taps_) {
                   std::memcpy(w.edge_tap32(stage_idx, slot_idx), w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
@@ -14444,7 +14915,7 @@ class MuseGlimmerEngine {
               }
             }
           }
-          if (ok && stage_idx + 1 == n_stages) {
+          if (ok && !prepop_tree && stage_idx + 1 == n_stages) {
             c->meta.n_out_argmax = static_cast<uint32_t>(am_out.size());
             if (!am_out.empty()) {
               std::memcpy(base + c->argmax_off, am_out.data(), am_out.size() * sizeof(int32_t));
@@ -14529,8 +15000,8 @@ class MuseGlimmerEngine {
       } else if (op == muse_pp::PpIpcOpcode::ResetSlot) {
         reset_slot(c->slot_id);
       } else if (op == muse_pp::PpIpcOpcode::RewindSlot) {
-        ok = rewind_slot(c->slot_id, c->int_arg0);
-        if (!ok) op_err = "MuseGlimmerEngine: rewind_slot failed on PP worker";
+        ok = rewind_slot_kv_state(c->slot_id, c->int_arg0);
+        if (!ok) op_err = "MuseGlimmerEngine: rewind_slot_kv_state failed on PP worker";
       } else if (op == muse_pp::PpIpcOpcode::ReserveSlotKv) {
         std::span<const int32_t> peers(
             reinterpret_cast<const int32_t*>(base + c->batch_slots_off), c->n_batch_slots);
@@ -14541,6 +15012,90 @@ class MuseGlimmerEngine {
         std::span<const int32_t> toks(
             reinterpret_cast<const int32_t*>(base + c->tokens_off), c->n_tokens);
         ok = compact_tree_kv_impl(c->slot_id, c->int_arg0, c->int_arg1, path, toks, op_err);
+      } else if (op == muse_pp::PpIpcOpcode::DFlash2TreeDraft) {
+        const int32_t C_tr = static_cast<int32_t>(c->n_tree_reqs);
+        const auto* rw = reinterpret_cast<const muse_pp::PpTreeBatchReqWire*>(base + c->tree_reqs_off);
+        std::vector<DFlash2TreeBatchReq> reqs_local(static_cast<size_t>(C_tr));
+        for (int32_t b = 0; b < C_tr; ++b) {
+          reqs_local[static_cast<size_t>(b)] = DFlash2TreeBatchReq{
+              rw[b].slot_id, rw[b].anchor_tok, rw[b].max_nodes, rw[b].max_accept, rw[b].gumbel_seed};
+        }
+        muse_tree::MuseTreeVerifySampling sv_local{};
+        std::memcpy(&sv_local, base + c->tree_sampling_off, sizeof(sv_local));
+        const float* emb_all = reinterpret_cast<const float*>(base + c->draft_emb_off);
+        const float* mask_emb = emb_all + static_cast<size_t>(C_tr) * static_cast<size_t>(arch_.dim);
+        std::vector<DFlash2TreeStepResult> outs_dummy;
+        pp_pending_tree_ = PpPendingTreeState{};
+        ok = run_dflash2_tree_batch_aql(
+            reqs_local, sv_local, outs_dummy, op_err, &pp_pending_tree_, emb_all, mask_emb);
+        if (ok) {
+          GraphMetaHost gm_tmp{};
+          ok = gpu_d2h(&gm_tmp, graph_meta_buf_, 0, sizeof(gm_tmp), op_err) &&
+               gpu_d2h(base + c->tokens_off, scratch_buf_, sc_.tok_off,
+                       static_cast<size_t>(pp_pending_tree_.total_M) * sizeof(int32_t), op_err);
+          if (ok) {
+            std::memcpy(base + c->tree_meta_off, &gm_tmp, sizeof(gm_tmp));
+            c->meta.tree_n_streams = C_tr;
+            c->meta.tree_per_stream_rows = pp_pending_tree_.V_b;
+            c->meta.tree_total_rows = pp_pending_tree_.total_M;
+            c->meta.tree_max_seq = pp_pending_tree_.max_seq_len;
+            c->meta.tree_n_splits = gm_tmp.n_splits;
+            c->meta.tree_draft_ms = pp_pending_tree_.draft_ms;
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::KvTreeCompact64) {
+        muse_pp::PpTreeCompactPayload cp{};
+        std::memcpy(&cp, base + c->tree_compact_off, sizeof(cp));
+        const int32_t C_tr = cp.n_streams;
+        bool valid_cp = (C_tr > 0 && C_tr <= muse_pp::kMaxPpTreeStreams &&
+                         cp.per_stream_rows >= 1 && cp.per_stream_rows <= muse_pp::kMaxPpTreeNodes);
+        for (int32_t b = 0; valid_cp && b < C_tr; ++b) {
+          if (cp.slot_ids[b] < 0 || static_cast<size_t>(cp.slot_ids[b]) >= slots_.size() ||
+              cp.base_pos[b] < 0) {
+            valid_cp = false;
+          }
+        }
+        if (!valid_cp) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: invalid KvTreeCompact64 payload bounds";
+        } else {
+          std::vector<int32_t> csids(cp.slot_ids, cp.slot_ids + C_tr);
+          ok = upload_compact_batch_tables(csids, op_err);
+          if (ok) {
+            ok = gpu_h2d(graph_meta_buf_, offsetof(GraphMetaHost, batch_keep),
+                         cp.keeps, static_cast<size_t>(C_tr) * sizeof(int32_t), op_err) &&
+                 gpu_h2d(graph_meta_buf_, offsetof(GraphMetaHost, batch_path),
+                         cp.paths, static_cast<size_t>(C_tr) * sizeof(cp.paths[0]), op_err);
+          }
+          if (ok) {
+            const int32_t nl = kv_visit_count();
+            const uint64_t dev_caps = graph_meta_buf_.va + compact_ring_caps_off_;
+            GpuBurst tail(this, static_cast<size_t>(C_tr) * 4u, /*is_tail=*/true);
+            for (int32_t b = 0; b < C_tr && ok; ++b) {
+              const uint64_t dev_kp = graph_meta_buf_.va + offsetof(GraphMetaHost, batch_keep) +
+                                      static_cast<size_t>(b) * sizeof(int32_t);
+              const uint64_t dev_path = graph_meta_buf_.va + offsetof(GraphMetaHost, batch_path) +
+                                        static_cast<size_t>(b) * static_cast<size_t>(kMaxTreeGraphTokens) * sizeof(int32_t);
+              const uint64_t dev_kptrs = graph_meta_buf_.va + compact_batch_k_off_ +
+                                         static_cast<size_t>(b) * static_cast<size_t>(nl) * sizeof(uint64_t);
+              const uint64_t dev_vptrs = graph_meta_buf_.va + compact_batch_v_off_ +
+                                         static_cast<size_t>(b) * static_cast<size_t>(nl) * sizeof(uint64_t);
+              ok = emit_kv_tree_compact64(
+                  tail, dev_kptrs, dev_vptrs, dev_caps, dev_path, 0ull, dev_kp, cp.base_pos[b], 1, op_err);
+            }
+            if (ok) ok = tail.flush(op_err, /*wait_completion=*/true);
+          }
+          if (ok) {
+            const auto now = std::chrono::steady_clock::now();
+            for (int32_t b = 0; b < C_tr; ++b) {
+              const int32_t keep = std::clamp<int32_t>(cp.keeps[b], 1, cp.per_stream_rows);
+              auto& s = slots_[static_cast<size_t>(cp.slot_ids[b])];
+              s.pos = cp.base_pos[b] + keep;
+              s.max_written_pos = std::max(s.max_written_pos, cp.base_pos[b] + cp.per_stream_rows);
+              touch_slot_state(s, /*set_touched=*/true, now);
+            }
+          }
+        }
       } else if (op == muse_pp::PpIpcOpcode::CommitLinearVerify) {
         const int32_t base_pos = c->int_arg0;
         const int32_t n_written = c->int_arg1;
@@ -14663,8 +15218,11 @@ class MuseGlimmerEngine {
           return false;
         }
       }
+    }
+    // Always ingest inter-stage PP activations/taps even when prepopulated_gpu_tree=true.
+    if (stage_io != nullptr) {
       if (!opts_.pp_has_embed) {
-        if (!stage_io || !stage_io->h_in_pinned) {
+        if (!stage_io->h_in_pinned) {
           err = "MuseGlimmerEngine: non-initial PP stage missing h_in_pinned";
           return false;
         }
@@ -14673,7 +15231,7 @@ class MuseGlimmerEngine {
           return false;
         }
       }
-      if (capture_df && stage_io != nullptr && stage_io->ext_taps_f16_pinned != nullptr) {
+      if (capture_df && stage_io->ext_taps_f16_pinned != nullptr) {
         const size_t total_taps = static_cast<size_t>(df_cfg_.target_layer_ids.size());
         const size_t bytes16 = static_cast<size_t>(M) * total_taps * static_cast<size_t>(D) * sizeof(uint16_t);
         if (!pp_copy_h2d(df_tap_buf_.va + df_sc_.tap_f16_off, stage_io->ext_taps_f16_pinned, bytes16, err)) {
@@ -20018,13 +20576,301 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  bool dflash2_tree_decode_batch_pp(
+      std::span<const DFlash2TreeBatchReq> reqs,
+      const muse_tree::MuseTreeVerifySampling& sampling,
+      std::vector<DFlash2TreeStepResult>& outs,
+      std::string& err) {
+    static_assert(std::is_trivially_copyable_v<muse_tree::MuseTreeVerifySampling>);
+    static_assert(std::is_trivially_copyable_v<muse_tree::MuseTreeVerifySummary>);
+    static_assert(std::is_trivially_copyable_v<GraphMetaHost>);
+    const int32_t C = static_cast<int32_t>(reqs.size());
+    if (C <= 0 || C > muse_pp::kMaxPpTreeStreams) {
+      err = "MuseGlimmerEngine: PP dflash2_tree_decode_batch requires 1 <= C <= 8";
+      return false;
+    }
+    if (!has_dflash2_gpu_tree()) {
+      err = "MuseGlimmerEngine: PP DFlash-2 GPU tree kernels unavailable";
+      return false;
+    }
+    const int32_t D = arch_.dim;
+    if (pp_mask_embed_id_ != pp_df_cfg_.mask_token_id ||
+        static_cast<int32_t>(pp_mask_embed_f32_.size()) != D) {
+      pp_mask_embed_f32_.assign(static_cast<size_t>(D), 0.0f);
+      if (!pp_ipc_read_embed(pp_df_cfg_.mask_token_id, pp_mask_embed_f32_, err)) return false;
+      pp_mask_embed_id_ = pp_df_cfg_.mask_token_id;
+    }
+
+    const int32_t n_stages = pp_ipc_->n_stages();
+    const int32_t tail_si = n_stages - 1;
+    auto* tc = pp_ipc_->ctrl(tail_si);
+    uint8_t* tbase = pp_ipc_->slice_base(tail_si);
+    const size_t need_emb_bytes = static_cast<size_t>(C + 1) * static_cast<size_t>(D) * sizeof(float);
+    if (need_emb_bytes > tc->draft_emb_cap_bytes) {
+      err = "MuseGlimmerEngine: PP tree draft anchor embed buffer too small";
+      return false;
+    }
+    float* emb_dst = reinterpret_cast<float*>(tbase + tc->draft_emb_off);
+    auto* req_wire = reinterpret_cast<muse_pp::PpTreeBatchReqWire*>(tbase + tc->tree_reqs_off);
+    for (int32_t b = 0; b < C; ++b) {
+      const auto& r = reqs[static_cast<size_t>(b)];
+      if (!dflash2_may_draft(r.slot_id, err)) return false;
+      if (!pp_ipc_read_embed(
+              r.anchor_tok,
+              std::span<float>(emb_dst + static_cast<size_t>(b) * static_cast<size_t>(D),
+                              static_cast<size_t>(D)),
+              err)) {
+        return false;
+      }
+      req_wire[b] = muse_pp::PpTreeBatchReqWire{
+          r.slot_id, r.anchor_tok, r.max_nodes, r.max_accept, r.gumbel_seed};
+    }
+    std::copy_n(pp_mask_embed_f32_.data(), static_cast<size_t>(D),
+                emb_dst + static_cast<size_t>(C) * static_cast<size_t>(D));
+    std::memcpy(tbase + tc->tree_sampling_off, &sampling, sizeof(sampling));
+    tc->n_tree_reqs = static_cast<uint32_t>(C);
+    tc->n_draft_emb_rows = static_cast<uint32_t>(C + 1);
+    tc->slot_id = (C == 1) ? reqs[0].slot_id : -1;
+    if (!pp_ipc_call_and_sync(tail_si, muse_pp::PpIpcOpcode::DFlash2TreeDraft, err)) return false;
+
+    const int32_t V_b = tc->meta.tree_per_stream_rows;
+    const int32_t total_M = tc->meta.tree_total_rows;
+    const int32_t max_seq = tc->meta.tree_max_seq;
+    const int32_t n_splits = tc->meta.tree_n_splits;
+    const double d_ms = tc->meta.tree_draft_ms;
+    std::vector<int32_t> batch_slots;
+    if (C > 1) {
+      batch_slots.resize(static_cast<size_t>(total_M));
+      for (int32_t b = 0; b < C; ++b) {
+        for (int32_t r = 0; r < V_b; ++r) {
+          batch_slots[static_cast<size_t>(b * V_b + r)] = reqs[static_cast<size_t>(b)].slot_id;
+        }
+      }
+    }
+    const uint8_t* tail_meta_ptr = tbase + tc->tree_meta_off;
+    const uint8_t* tail_toks_ptr = tbase + tc->tokens_off;
+
+    // Run TreeVerify sequentially across stages 0 -> 1 -> ... -> N-1 with shared tree metadata.
+    for (int32_t si = 0; si < n_stages; ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      uint8_t* sbase = pp_ipc_->slice_base(si);
+      c->slot_id = (C == 1) ? reqs[0].slot_id : -1;
+      c->int_arg0 = (si + 1 == n_stages) ? total_M : 0;
+      c->int_arg1 = max_seq;
+      c->int_arg2 = 0;  // edge buf slot 0
+      c->mode = static_cast<uint32_t>(ForwardMode::TreeVerify);
+      c->taps_mode = static_cast<uint32_t>(DFlashTaps::Default);
+      c->n_tokens = static_cast<uint32_t>(total_M);
+      c->n_batch_slots = static_cast<uint32_t>(batch_slots.size());
+      c->n_tree_reqs = static_cast<uint32_t>(C);
+      c->flags = muse_pp::pp_flag::kWantTaps | muse_pp::pp_flag::kPrepopulatedTreeMeta;
+      for (int32_t p = 0; p < si; ++p) {
+        if (!pp_specs_[static_cast<size_t>(p)].tap_layers.empty()) {
+          c->flags |= muse_pp::pp_flag::kPriorHasTaps;
+          break;
+        }
+      }
+      if (si + 1 < n_stages) {
+        std::memcpy(sbase + c->tree_meta_off, tail_meta_ptr, sizeof(GraphMetaHost));
+        std::memcpy(sbase + c->tokens_off, tail_toks_ptr,
+                    static_cast<size_t>(total_M) * sizeof(int32_t));
+        if (!batch_slots.empty()) {
+          std::memcpy(sbase + c->batch_slots_off, batch_slots.data(),
+                      batch_slots.size() * sizeof(int32_t));
+        }
+        c->meta.tree_n_streams = C;
+        c->meta.tree_per_stream_rows = V_b;
+        c->meta.tree_total_rows = total_M;
+        c->meta.tree_max_seq = max_seq;
+        c->meta.tree_n_splits = n_splits;
+      }
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::RunForward, err)) {
+        if (si > 0) {
+          for (const auto& r : reqs) reset_slot(r.slot_id);
+        }
+        return false;
+      }
+    }
+
+    // Read compact payload & summaries from Stage N-1 and broadcast KV compact to Stages 0..N-2.
+    muse_pp::PpTreeCompactPayload cp{};
+    std::memcpy(&cp, tbase + tc->tree_compact_off, sizeof(cp));
+    std::vector<muse_tree::MuseTreeVerifySummary> summaries(static_cast<size_t>(C));
+    std::memcpy(summaries.data(), tbase + tc->tree_summaries_off,
+                static_cast<size_t>(C) * sizeof(muse_tree::MuseTreeVerifySummary));
+    const double v_ms = tc->meta.tree_verify_ms;
+
+    for (int32_t si = 0; si + 1 < n_stages; ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      std::memcpy(pp_ipc_->slice_base(si) + c->tree_compact_off, &cp, sizeof(cp));
+      c->slot_id = (C == 1) ? reqs[0].slot_id : -1;
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::KvTreeCompact64, err)) {
+        for (const auto& r : reqs) reset_slot(r.slot_id);
+        return false;
+      }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    for (int32_t b = 0; b < C; ++b) {
+      const auto& r = reqs[static_cast<size_t>(b)];
+      const auto& sum = summaries[static_cast<size_t>(b)];
+      const int32_t keep = std::clamp<int32_t>(cp.keeps[b], 1, V_b);
+      auto& s = slots_[static_cast<size_t>(r.slot_id)];
+      s.pos = cp.base_pos[b] + keep;
+      s.max_written_pos = std::max(s.max_written_pos, cp.base_pos[b] + V_b);
+      for (int32_t i = 0; i < keep; ++i) {
+        s.cached_tokens.push_back(i == 0 ? r.anchor_tok : sum.emitted_tokens[i - 1]);
+      }
+      touch_slot_state(s, /*set_touched=*/true, now);
+      if (static_cast<size_t>(r.slot_id) < pp_slot_df_ctx_pos_.size()) {
+        pp_slot_df_ctx_pos_[static_cast<size_t>(r.slot_id)] = s.pos;
+      }
+
+      auto& o = outs[static_cast<size_t>(b)];
+      o.n_nodes = std::clamp<int32_t>(r.max_nodes, 1, V_b);
+      o.n_accepted = std::max(0, sum.n_accepted);
+      o.keep_count = keep;
+      o.finished_eos = (sum.finished_eos != 0);
+      o.draft_ms = d_ms;
+      o.verify_ms = v_ms;
+      const int32_t ns = std::clamp<int32_t>(sum.n_sampled, 1, V_b);
+      o.committed_tokens.assign(sum.emitted_tokens, sum.emitted_tokens + ns);
+      o.next_anchor = o.committed_tokens.back();
+    }
+    return true;
+  }
+
+  struct PpPendingTreeState {
+    std::vector<DFlash2TreeBatchReq> reqs;
+    std::vector<int32_t> compact_sids;
+    std::vector<int32_t> base_pos_b;
+    std::vector<int32_t> batch_slots;
+    std::vector<int32_t> keeps;
+    std::vector<std::array<int32_t, muse_pp::kMaxPpTreeNodes>> paths;
+    std::vector<muse_tree::MuseTreeVerifySummary> summaries;
+    muse_tree::MuseTreeVerifySampling sampling{};
+    int32_t V_b = 0;
+    int32_t total_M = 0;
+    int32_t max_seq_len = 0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    std::chrono::steady_clock::time_point t_draft1{};
+  };
+  PpPendingTreeState pp_pending_tree_{};
+
+  bool finish_dflash2_tree_batch_tail_aql(
+      std::span<const DFlash2TreeBatchReq> reqs,
+      const std::vector<int32_t>& compact_sids,
+      const std::vector<int32_t>& base_pos_b,
+      int32_t V_b,
+      const std::vector<muse_tree::MuseTreeVerifySummary>& summaries,
+      std::vector<int32_t>& out_keeps,
+      double d_ms,
+      double v_ms,
+      std::vector<DFlash2TreeStepResult>& outs,
+      std::string& err) {
+    const int32_t C = static_cast<int32_t>(reqs.size());
+    int32_t sum_keep = 0;
+    out_keeps.assign(static_cast<size_t>(C), 1);
+    std::vector<int32_t> tight_offs(static_cast<size_t>(C), 0);
+    for (int32_t b = 0; b < C; ++b) {
+      out_keeps[static_cast<size_t>(b)] =
+          std::clamp<int32_t>(summaries[static_cast<size_t>(b)].keep_count, 1, V_b);
+      tight_offs[static_cast<size_t>(b)] = sum_keep;
+      sum_keep += out_keeps[static_cast<size_t>(b)];
+    }
+    if (!commit_dflash2_taps_batch_aql(compact_sids, out_keeps, tight_offs, V_b, sum_keep, err)) {
+      for (const auto& request : reqs) reset_slot(request.slot_id);
+      return false;
+    }
+    for (int32_t b = 0; b < C; ++b) {
+      const auto& r = reqs[static_cast<size_t>(b)];
+      const auto& sum = summaries[static_cast<size_t>(b)];
+      const int32_t keep = out_keeps[static_cast<size_t>(b)];
+      auto& s = slots_[static_cast<size_t>(r.slot_id)];
+      s.pos = base_pos_b[static_cast<size_t>(b)] + keep;
+      s.max_written_pos = std::max(s.max_written_pos, base_pos_b[static_cast<size_t>(b)] + V_b);
+      for (int32_t i = 0; i < keep; ++i) {
+        s.cached_tokens.push_back(i == 0 ? r.anchor_tok : sum.emitted_tokens[i - 1]);
+      }
+      touch_slot_state(s);
+      if (b < static_cast<int32_t>(outs.size())) {
+        auto& o = outs[static_cast<size_t>(b)];
+        o.n_nodes = std::clamp<int32_t>(r.max_nodes, 1, V_b);
+        o.n_accepted = std::max(0, sum.n_accepted);
+        o.keep_count = keep;
+        o.finished_eos = (sum.finished_eos != 0);
+        o.draft_ms = d_ms;
+        o.verify_ms = v_ms;
+        const int32_t ns = std::clamp<int32_t>(sum.n_sampled, 1, V_b);
+        o.committed_tokens.assign(sum.emitted_tokens, sum.emitted_tokens + ns);
+        o.next_anchor = o.committed_tokens.back();
+      }
+    }
+    return true;
+  }
+
+  bool finish_pp_dflash2_tree_stage2_aql(
+      std::vector<DFlash2TreeStepResult>& outs,
+      std::string& err,
+      StageIo* stage_io) {
+    auto& pt = pp_pending_tree_;
+    const int32_t C = static_cast<int32_t>(pt.reqs.size());
+    pt.summaries.assign(static_cast<size_t>(C), muse_tree::MuseTreeVerifySummary{});
+    FusedVerifySpec fv{};
+    fv.sampling64 = &pt.sampling;
+    fv.n_streams = C;
+    fv.per_stream_rows = pt.V_b;
+    for (int32_t b = 0; b < C; ++b) {
+      fv.stream_slots[static_cast<size_t>(b)] = pt.reqs[static_cast<size_t>(b)].slot_id;
+      fv.stream_base_pos[static_cast<size_t>(b)] = pt.base_pos_b[static_cast<size_t>(b)];
+      fv.stream_max_nodes[static_cast<size_t>(b)] =
+          std::clamp<int32_t>(pt.reqs[static_cast<size_t>(b)].max_nodes, 1, pt.V_b);
+    }
+    fv.out_batch_summaries = pt.summaries.data();
+    SparseLogitsBatch sp_dummy;
+    std::vector<int32_t> argmax_dummy;
+    if (!run_forward_aql({}, (C == 1) ? pt.reqs[0].slot_id : -1,
+                         (C == 1) ? std::span<const int32_t>{} : std::span<const int32_t>(pt.batch_slots),
+                         pt.total_M, argmax_dummy, nullptr, err,
+                         ForwardMode::TreeVerify, nullptr, nullptr, nullptr, false,
+                         &sp_dummy, &fv, {}, {}, nullptr,
+                         /*prepopulated_gpu_tree=*/true,
+                         /*prepopulated_max_seq=*/pt.max_seq_len,
+                         /*prepopulated_M=*/pt.total_M,
+                         false, DFlashTaps::Default, false, stage_io)) {
+      return false;
+    }
+    if (!finish_dflash2_tree_batch_tail_aql(
+            pt.reqs, pt.compact_sids, pt.base_pos_b, pt.V_b, pt.summaries, pt.keeps,
+            pt.draft_ms, 0.0, outs, err)) {
+      return false;
+    }
+    pt.paths.assign(static_cast<size_t>(C), {});
+    for (int32_t b = 0; b < C; ++b) {
+      if (!gpu_d2h(pt.paths[static_cast<size_t>(b)].data(), graph_meta_buf_,
+                   offsetof(GraphMetaHost, batch_path) +
+                       static_cast<size_t>(b) * static_cast<size_t>(kMaxTreeGraphTokens) * sizeof(int32_t),
+                   static_cast<size_t>(muse_pp::kMaxPpTreeNodes) * sizeof(int32_t), err)) {
+        return false;
+      }
+    }
+    pt.verify_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - pt.t_draft1)
+                       .count();
+    return true;
+  }
+
   // Batched GPU-resident DFlash-2 tree speculation (C=1..8 streams sharing ONE M<=64 verify pass).
   // Zero CPU round-trip between draft -> tree build -> verify -> Coupled Gumbel-Max -> KV/tap compact.
   bool run_dflash2_tree_batch_aql(
       std::span<const DFlash2TreeBatchReq> reqs,
       const muse_tree::MuseTreeVerifySampling& sampling,
       std::vector<DFlash2TreeStepResult>& outs,
-      std::string& err) {
+      std::string& err,
+      PpPendingTreeState* pp_stage1_out = nullptr,
+      const float* ext_anchor_embeds = nullptr,
+      const float* ext_mask_embed = nullptr) {
     const int32_t C = static_cast<int32_t>(reqs.size());
     if (C <= 0 || C > 8) {
       err = "MuseGlimmerEngine: dflash2_tree_decode_batch requires 1 <= C <= 8";
@@ -20228,19 +21074,36 @@ class MuseGlimmerEngine {
     };
 
     // 1. Raw unnormed embed for all C * B_blk tokens.
-    const int32_t emb_fmt = (dev_embed_.kind == DevMatKind::Q8Soa) ? 0 : 1;
-    if (!emit(k_.embed_norm, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1,
-              [&](GpuArgPacker& kp) {
-                return kp.push_ptr(dev_embed_.va, err) &&
-                       kp.push_ptr(dev_embed_.sc_va, err) &&
-                       kp.push<int32_t>(dev_embed_.sc_stride, err) &&
-                       kp.push_ptr(df_va(df_sc_.tok_off), err) &&
-                       kp.push_ptr(df_va(df_sc_.delta_off), err) &&
-                       kp.push_ptr(df_va(df_sc_.h_off), err) &&
-                       kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err) &&
-                       kp.push<int32_t>(emb_fmt, err) && kp.push<float>(arch_.rms_norm_eps, err);
-              })) {
-      return false;
+    if (ext_anchor_embeds != nullptr && ext_mask_embed != nullptr) {
+      std::vector<float> host_emb(static_cast<size_t>(M_df) * static_cast<size_t>(D), 0.0f);
+      for (int32_t b = 0; b < C; ++b) {
+        const size_t base_r = static_cast<size_t>(b * B_blk);
+        std::copy_n(ext_anchor_embeds + static_cast<size_t>(b) * static_cast<size_t>(D),
+                    static_cast<size_t>(D), host_emb.data() + base_r * static_cast<size_t>(D));
+        for (int32_t r = 1; r < B_blk; ++r) {
+          std::copy_n(ext_mask_embed, static_cast<size_t>(D),
+                      host_emb.data() + (base_r + static_cast<size_t>(r)) * static_cast<size_t>(D));
+        }
+      }
+      if (!gpu_h2d(df_scratch_buf_, df_sc_.h_off, host_emb.data(),
+                   host_emb.size() * sizeof(float), err)) {
+        return false;
+      }
+    } else {
+      const int32_t emb_fmt = (dev_embed_.kind == DevMatKind::Q8Soa) ? 0 : 1;
+      if (!emit(k_.embed_norm, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1,
+                [&](GpuArgPacker& kp) {
+                  return kp.push_ptr(dev_embed_.va, err) &&
+                         kp.push_ptr(dev_embed_.sc_va, err) &&
+                         kp.push<int32_t>(dev_embed_.sc_stride, err) &&
+                         kp.push_ptr(df_va(df_sc_.tok_off), err) &&
+                         kp.push_ptr(df_va(df_sc_.delta_off), err) &&
+                         kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                         kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err) &&
+                         kp.push<int32_t>(emb_fmt, err) && kp.push<float>(arch_.rms_norm_eps, err);
+                })) {
+        return false;
+      }
     }
 
     const bool use_conv_batch = (C > 1 && k_.dflash_conv_batch != nullptr);
@@ -20607,8 +21470,22 @@ class MuseGlimmerEngine {
       return false;
     }
 
-    if (!burst.flush(err, /*wait_completion=*/opts_.profile_phases)) return false;
+    if (!burst.flush(err, /*wait_completion=*/(opts_.profile_phases || pp_stage1_out != nullptr))) return false;
     const auto td1 = std::chrono::steady_clock::now();
+
+    if (pp_stage1_out != nullptr) {
+      pp_stage1_out->reqs.assign(reqs.begin(), reqs.end());
+      pp_stage1_out->compact_sids = std::move(compact_sids);
+      pp_stage1_out->base_pos_b = std::move(base_pos_b);
+      pp_stage1_out->batch_slots = std::move(batch_slots);
+      pp_stage1_out->sampling = sampling;
+      pp_stage1_out->V_b = V_b;
+      pp_stage1_out->total_M = total_M;
+      pp_stage1_out->max_seq_len = max_seq_len;
+      pp_stage1_out->draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+      pp_stage1_out->t_draft1 = td1;
+      return true;
+    }
 
     // 5. Shared ONE M<=64 30B TreeVerify + Coupled Gumbel-Max + KV compact + tap compact!
     std::vector<muse_tree::MuseTreeVerifySummary> summaries(static_cast<size_t>(C));
@@ -20637,46 +21514,12 @@ class MuseGlimmerEngine {
     }
 
     // 6. Batched DFlash-2 tap commit (ONE df_fc + k_proj + v_proj pass across sum(keep_b) accepted rows!).
-    int32_t sum_keep = 0;
-    std::vector<int32_t> keeps(static_cast<size_t>(C), 1);
-    std::vector<int32_t> tight_offs(static_cast<size_t>(C), 0);
-    for (int32_t b = 0; b < C; ++b) {
-      keeps[static_cast<size_t>(b)] = std::clamp<int32_t>(summaries[static_cast<size_t>(b)].keep_count, 1, V_b);
-      tight_offs[static_cast<size_t>(b)] = sum_keep;
-      sum_keep += keeps[static_cast<size_t>(b)];
-    }
-    if (!commit_dflash2_taps_batch_aql(compact_sids, keeps, tight_offs, V_b, sum_keep, err)) {
-      for (const auto& request : reqs) reset_slot(request.slot_id);
-      return false;
-    }
-
+    std::vector<int32_t> keeps;
     const auto td2 = std::chrono::steady_clock::now();
     const double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     const double v_ms = std::chrono::duration<double, std::milli>(td2 - td1).count();
-    for (int32_t b = 0; b < C; ++b) {
-      const auto& r = reqs[static_cast<size_t>(b)];
-      const auto& sum = summaries[static_cast<size_t>(b)];
-      const int32_t keep = keeps[static_cast<size_t>(b)];
-      auto& s = slots_[static_cast<size_t>(r.slot_id)];
-      s.pos = base_pos_b[static_cast<size_t>(b)] + keep;
-      s.max_written_pos = std::max(s.max_written_pos, base_pos_b[static_cast<size_t>(b)] + V_b);
-      for (int32_t i = 0; i < keep; ++i) {
-        s.cached_tokens.push_back(i == 0 ? r.anchor_tok : sum.emitted_tokens[i - 1]);
-      }
-      touch_slot_state(s);
-
-      auto& o = outs[static_cast<size_t>(b)];
-      o.n_nodes = std::clamp<int32_t>(r.max_nodes, 1, V_b);
-      o.n_accepted = std::max(0, sum.n_accepted);
-      o.keep_count = keep;
-      o.finished_eos = (sum.finished_eos != 0);
-      o.draft_ms = d_ms;
-      o.verify_ms = v_ms;
-      const int32_t ns = std::clamp<int32_t>(sum.n_sampled, 1, V_b);
-      o.committed_tokens.assign(sum.emitted_tokens, sum.emitted_tokens + ns);
-      o.next_anchor = o.committed_tokens.back();
-    }
-    return true;
+    return finish_dflash2_tree_batch_tail_aql(
+        reqs, compact_sids, base_pos_b, V_b, summaries, keeps, d_ms, v_ms, outs, err);
   }
 
   bool run_solospec_tree_batch_aql(
@@ -21440,6 +22283,13 @@ class MuseGlimmerEngine {
     const int32_t tree_floor = (opts_.max_batch >= 64) ? 64 : 32;
     return static_cast<size_t>(std::max<int32_t>(
         {tree_floor, opts_.max_slots, std::min(opts_.max_batch, std::max<int32_t>(0, opts_.max_logit_rows))}));
+  }
+  [[nodiscard]] int32_t compute_swa_ring_cap() const noexcept {
+    const int32_t swa_min_cap = arch_.sliding_window + opts_.max_batch;
+    const int32_t swa_target = (opts_.swa_ring_cap > 0) ? opts_.swa_ring_cap : 4096;
+    return (n_swa_layers_ > 0 && arch_.sliding_window > 0)
+               ? ((arch_.sliding_window >= 256) ? std::max<int32_t>(swa_min_cap, swa_target) : swa_min_cap)
+               : 0;
   }
 
   GpuBuf scratch_buf_{}, logits_buf_{}, kernarg_buf_{}, slot_meta_buf_{}, graph_meta_buf_{};

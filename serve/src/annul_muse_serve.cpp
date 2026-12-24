@@ -234,7 +234,7 @@ void print_usage(const char* argv0) {
       << "  --draft-with-tools     Draft for requests that offer tools too, each word judged by the tool rule (opt-in)\n"
       << "  --ctx <N>              Max context length per slot (default: 131072, up to 1048576)\n"
       << "  --max-batch <N>        Max prefill chunk rows (default: 512, auto 2048 on >=40 GiB AQL)\n"
-      << "  --slots <N>            Concurrent elastic KV slots (1..64, default: 4, bench: >=32)\n"
+      << "  --slots <N>            Concurrent elastic KV slots (1..128, default: 4, bench: >=32)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: "
       << kps::keel::kDefaultSlotIdleTtlS << ")\n"
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
@@ -640,7 +640,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.max_batch = static_cast<int32_t>(n);
       opts.max_batch_set = true;
     } else if (arg == "--slots") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 128) { err = "invalid --slots (1..128)"; return false; }
       opts.slots = static_cast<int32_t>(n);
       opts.slots_set = true;
     } else if (arg == "--slot-idle-ttl-s") {
@@ -654,10 +654,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.kv_pool_tokens = n;
       opts.kv_pool_tokens_set = true;
     } else if (arg == "--max-active-decode") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --max-active-decode (0..64)"; return false; }
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 128) { err = "invalid --max-active-decode (0..128)"; return false; }
       opts.max_active_decode = static_cast<int32_t>(n);
     } else if (arg == "--min-active-decode") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --min-active-decode (1..64)"; return false; }
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 128) { err = "invalid --min-active-decode (1..128)"; return false; }
       opts.min_active_decode = static_cast<int32_t>(n);
     } else if (arg == "--min-slot-tps") {
       double d = 0.0; if (!parse_f64(need_val(arg), d) || d < 0.0 || d > 100000.0) { err = "invalid --min-slot-tps"; return false; }
@@ -4077,7 +4077,10 @@ class MuseScheduler {
         tok_(tok),
         opts_(opts),
         litetree_(litetree),
-        slots_(static_cast<size_t>(std::max(1, engine.max_slots()))) {
+        slots_(static_cast<size_t>(std::max(1, engine.max_slots()))),
+        page_days_size_(static_cast<size_t>(std::max(1, engine.max_slots()))),
+        page_days_(std::make_unique<std::atomic<int32_t>[]>(page_days_size_)) {
+    for (size_t i = 0; i < page_days_size_; ++i) page_days_[i].store(0, std::memory_order_relaxed);
     if (ngram_map_k_active(opts)) {
       ngram_pool_ = std::make_unique<kps::serve::NgramMapPool>();
     }
@@ -4104,8 +4107,8 @@ class MuseScheduler {
   // The days other than `today` that pages here were opened on. Only a hint of which to write: pick_page asks the pages.
   std::vector<int32_t> earlier_days(int32_t today) const {
     std::vector<int32_t> out;
-    for (const auto& held : page_days_) {
-      const int32_t day = held.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < page_days_size_; ++i) {
+      const int32_t day = page_days_[i].load(std::memory_order_relaxed);
       if (day != 0 && day != today && std::find(out.begin(), out.end(), day) == out.end()) out.push_back(day);
     }
     return out;
@@ -4800,7 +4803,9 @@ class MuseScheduler {
       // Claim slot exclusively BEFORE prefill so no concurrent/eviction path can touch it.
       slots_[static_cast<size_t>(sid)].job = job;
       slots_[static_cast<size_t>(sid)].day = job->day;
-      page_days_[static_cast<size_t>(sid)].store(job->day, std::memory_order_relaxed);
+      if (static_cast<size_t>(sid) < page_days_size_) {
+        page_days_[static_cast<size_t>(sid)].store(job->day, std::memory_order_relaxed);
+      }
       engine_.set_slot_in_use(sid, true);
       maybe_refresh_snapshots(q_left, /*force=*/true);
 
@@ -5876,64 +5881,137 @@ class MuseScheduler {
           sparse_logits.clear();
           bool used_sparse = false;
           const bool want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
-          auto run_batch = [&]() {
-            return want_sparse
-                       ? engine_.decode_slots_batch_sparse(
-                             active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr,
-                             fallback.can_resume())
-                       : engine_.decode_slots_batch(
-                             active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr,
-                             fallback.can_resume());
-          };
-          bool ok = run_batch();
-          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
-            ok = run_batch();
-          }
-          if (!ok) {
-            const int status = is_oom_error(gerr) ? 507 : 503;
-            for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
-          } else {
-            std::vector<int32_t> next_toks(B, 0);
-            auto sample_slot = [&](size_t b) {
-              const int32_t sid = active_sids[b];
+          auto sample_rows = [&](std::span<const int32_t> sids_r,
+                                 std::span<const int32_t> am_r,
+                                 const kps::keel::MuseGlimmerEngine::SparseLogitsBatch& sp_r,
+                                 bool used_sp_r,
+                                 std::vector<float>& lg_r,
+                                 std::vector<int32_t>& out_toks) {
+            const size_t nr = sids_r.size();
+            out_toks.assign(nr, 0);
+            auto sample_one = [&](size_t b) {
+              const int32_t sid = sids_r[b];
               auto& job = *slots_[static_cast<size_t>(sid)].job;
               if (job.is_cancelled()) return;
-              int32_t next_tok = out_argmax[b];
+              int32_t next_tok = am_r[b];
               if (job.constraint.active()) {
                 const std::span<float> row(
-                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                    lg_r.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
                 next_tok = job.constraint.sample_next(row, job.req.sampling, job.rng, tok_);
-              } else if (used_sparse && job.need_sample) {
-                const auto rw = sparse_logits.row(static_cast<int32_t>(b));
+              } else if (used_sp_r && job.need_sample) {
+                const auto rw = sp_r.row(static_cast<int32_t>(b));
                 next_tok = sample_shortlist_span(
                     std::span<const int32_t>(rw.ids, static_cast<size_t>(rw.count)),
                     std::span<const float>(rw.logits, static_cast<size_t>(rw.count)),
                     job.req.sampling, job.rng);
               } else if (job.need_sample) {
                 const std::span<const float> row(
-                    all_logits.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
+                    lg_r.data() + b * static_cast<size_t>(V), static_cast<size_t>(V));
                 next_tok = sample_logits_span(row, job.req.sampling, job.rng);
               }
-              next_toks[b] = next_tok;
+              out_toks[b] = next_tok;
             };
-            if (any_logits && B >= 4u) {
-              sampler_pool_.parallel_for(B, sample_slot);
-            } else {
-              for (size_t b = 0; b < B; ++b) sample_slot(b);
+            if (any_logits && nr >= 4u) sampler_pool_.parallel_for(nr, sample_one);
+            else for (size_t b = 0; b < nr; ++b) sample_one(b);
+          };
+          int32_t ring_max_rounds = 16;
+          if (engine_.pp_active() && !mixed_tree && B >= static_cast<size_t>(engine_.pp_stage_count())) {
+            for (int32_t sid : active_sids) {
+              ring_max_rounds = std::min(ring_max_rounds, opts_.ctx - engine_.slot_pos(sid));
             }
-            size_t advanced = 0;
+            if (ring_max_rounds >= 1) {
+              prune_wave_oom_slots(active_sids, ring_max_rounds);
+              B = active_sids.size();
+              if (B == 0) handled_batch = true;
+            }
+          }
+          if (!handled_batch && engine_.pp_active() && !mixed_tree && ring_max_rounds >= 1 &&
+              B >= static_cast<size_t>(engine_.pp_stage_count())) {
+            // Re-sync batch_toks/flags if prune_wave_oom_slots dropped any slot.
+            batch_toks.resize(B);
+            any_logits = false;
+            any_exact = exact_peers;
             for (size_t b = 0; b < B; ++b) {
-              const int32_t sid = active_sids[b];
-              if (cancel_slot_job_if_requested(sid)) continue;
-              ++advanced;
-              (void)accept_generated_token(sid, next_toks[b]);
+              const auto& job = *slots_[static_cast<size_t>(active_sids[b])].job;
+              batch_toks[b] = job.cur_tok;
+              if (job.need_logits) any_logits = true;
+              if (job_needs_exact_lm_head(job)) any_exact = true;
             }
-            // Charge both subpasses to the whole surviving wave. Its slowest cohort gets
-            // one token per tick; speculative bursts cannot inflate that floor.
-            step_b = static_cast<int32_t>(mixed_tree ? (tree_ran + B) : B);
-            step_toks_per_slot = 1.0;
-            step_is_speculative = mixed_tree;
-            if (mixed_tree && advanced != 0) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);
+            const bool ring_want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
+            // Zero-bubble continuous cohort ring across PP stages: circulates min(B, n_stages)
+            // disjoint cohorts without per-token drain bubbles, stopping cleanly when a slot
+            // finishes/cancels or a new HTTP prompt arrives.
+            const auto has_pending_req = [&]() {
+              std::lock_guard<std::mutex> lk(q_mu_);
+              return stop_ || !pending_.empty();
+            };
+            int64_t ring_toks = 0;
+            const auto ring_cb = [&](size_t, std::span<const int32_t> csids,
+                                     kps::keel::MuseGlimmerEngine::PpRingCohortResult& res,
+                                     std::vector<int32_t>& next_out,
+                                     bool& keep_going) -> bool {
+              std::vector<int32_t> next_toks;
+              sample_rows(csids, res.argmax, res.sparse, res.used_sparse, res.logits, next_toks);
+              bool cohort_alive = true;
+              for (size_t b = 0; b < csids.size(); ++b) {
+                const int32_t sid = csids[b];
+                if (cancel_slot_job_if_requested(sid)) {
+                  cohort_alive = false;
+                  continue;
+                }
+                if (accept_generated_token(sid, next_toks[b])) cohort_alive = false;
+              }
+              keep_going = cohort_alive && !has_pending_req();
+              if (keep_going) next_out.swap(next_toks);
+              return true;
+            };
+            if (!engine_.run_pp_cohort_ring(
+                    active_sids, batch_toks, ring_max_rounds, any_logits, ring_want_sparse,
+                    fallback.can_resume(), ring_cb, ring_toks, gerr)) {
+              const int status = is_oom_error(gerr) ? 507 : 503;
+              for (int32_t sid : active_sids) {
+                engine_.reset_slot(sid);
+                fail_slot_job(sid, status, gerr);
+              }
+            } else if (ring_toks > 0) {
+              step_b = static_cast<int32_t>(B);
+              step_toks_per_slot = static_cast<double>(ring_toks) / static_cast<double>(B);
+              step_is_speculative = false;
+            }
+          } else if (!handled_batch) {
+            auto run_batch = [&]() {
+              return want_sparse
+                         ? engine_.decode_slots_batch_sparse(
+                               active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr,
+                               fallback.can_resume())
+                         : engine_.decode_slots_batch(
+                               active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr,
+                               fallback.can_resume());
+            };
+            bool ok = run_batch();
+            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+              ok = run_batch();
+            }
+            if (!ok) {
+              const int status = is_oom_error(gerr) ? 507 : 503;
+              for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
+            } else {
+              std::vector<int32_t> next_toks;
+              sample_rows(active_sids, out_argmax, sparse_logits, used_sparse, all_logits, next_toks);
+              size_t advanced = 0;
+              for (size_t b = 0; b < B; ++b) {
+                const int32_t sid = active_sids[b];
+                if (cancel_slot_job_if_requested(sid)) continue;
+                ++advanced;
+                (void)accept_generated_token(sid, next_toks[b]);
+              }
+              // Charge both subpasses to the whole surviving wave. Its slowest cohort gets
+              // one token per tick; speculative bursts cannot inflate that floor.
+              step_b = static_cast<int32_t>(mixed_tree ? (tree_ran + B) : B);
+              step_toks_per_slot = 1.0;
+              step_is_speculative = mixed_tree;
+              if (mixed_tree && advanced != 0) mixed_tree_steps_.fetch_add(1, std::memory_order_relaxed);
+            }
           }
         }
       }
@@ -5973,7 +6051,8 @@ class MuseScheduler {
   const CliOptions& opts_;
   const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_{nullptr};
   std::vector<SlotEntry> slots_;
-  std::array<std::atomic<int32_t>, 64> page_days_{};  // SlotEntry::day, for a request to know which days to write
+  size_t page_days_size_{0};
+  std::unique_ptr<std::atomic<int32_t>[]> page_days_;  // SlotEntry::day, for a request to know which days to write
 
   mutable std::mutex snap_mu_;
   std::string health_json_;
@@ -6839,8 +6918,8 @@ int run_benchmark(
               << (1000.0 * n_gen / ms) << " tok/s  (" << ms << " ms, " << (ms / n_gen) << " ms/tok)\n";
   }
 
-  // 3. Multi-slot batched decode (B=2, 4, 8, 16, 28, 32, 48, 64 up to opts.slots)
-  for (int32_t B : {2, 4, 8, 16, 28, 32, 48, 64}) {
+  // 3. Multi-slot batched decode (B=2, 4, 8, 16, 28, 32, 48, 64, 96 up to opts.slots)
+  for (int32_t B : {2, 4, 8, 16, 28, 32, 48, 64, 96}) {
     if (B > opts.slots) continue;
     engine.ze_kprof_reset();
     engine.reset_all_slots();
@@ -6890,6 +6969,40 @@ int run_benchmark(
     std::cout << "  tg 32 (B=" << B << ") : " << std::fixed << std::setprecision(2)
               << agg << " agg tok/s  (" << per_slot << " tok/s/slot, " << ms << " ms)  ["
               << (meets_floor ? "OK" : "BELOW_FLOOR") << "]\n";
+    if (engine.pp_active() && B >= engine.pp_stage_count() &&
+        (B == 16 || B == 28 || B == 32 || B == 48 || B == 64 || B == 96)) {
+      std::vector<int32_t> sync_final = toks;
+      engine.reset_all_slots();
+      std::vector<int32_t> rtoks(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) {
+        std::vector<int32_t> seed = {200000, 1000 + b * 10, 1001 + b * 10, 1002 + b * 10};
+        int32_t nt = 0;
+        if (!engine.prefill_slot(b, seed, nt, nullptr, err)) {
+          std::cerr << "ring prefill failed: " << err << "\n";
+          return 1;
+        }
+        rtoks[static_cast<size_t>(b)] = nt;
+      }
+      int64_t rtot = 0;
+      const auto tr0 = std::chrono::steady_clock::now();
+      if (!engine.decode_pp_ring_steps(sids, rtoks, steps, rtot, err)) {
+        std::cerr << "ring decode B=" << B << " failed: " << err << "\n";
+        return 1;
+      }
+      const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+      const double ragg = (rms > 0.0) ? (1000.0 * static_cast<double>(rtot) / rms) : 0.0;
+      const double rps = ragg / B;
+      const bool rmatch = (rtoks == sync_final);
+      const bool rfloor = (opts.min_slot_tps <= 0.0) || (rps >= opts.min_slot_tps);
+      if (rfloor && rps > knee_tps) {
+        knee_b = B;
+        knee_tps = rps;
+      }
+      std::cout << "  tg 32 ring (B=" << B << ") : " << std::fixed << std::setprecision(2)
+                << ragg << " agg tok/s  (" << rps << " tok/s/slot, " << rms << " ms, parity="
+                << (rmatch ? "EXACT" : "DIFF") << ")  ["
+                << (rfloor ? "OK" : "BELOW_FLOOR") << "]\n";
+    }
   }
 
   std::cout << "  concurrency_knee : max_B=" << knee_b
