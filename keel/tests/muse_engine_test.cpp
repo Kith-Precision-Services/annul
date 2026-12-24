@@ -6834,10 +6834,13 @@ void run_dflash2_fitq2_overlay_test(
 
       const catalyst_metal::MetalKernelInfo* k_prep = nullptr;
       const catalyst_metal::MetalKernelInfo* k_gemv = nullptr;
-      const catalyst_metal::MetalKernelInfo* k_mm16 = nullptr;
+      const catalyst_metal::MetalKernelInfo* k_sg16 = nullptr;
+      const catalyst_metal::MetalKernelInfo* k_mpp16 = nullptr;
       assert(mod.resolve("k_muse_fitq2_prep_x", k_prep, err));
       assert(mod.resolve("k_muse_fitq2_t3_gemv_m1", k_gemv, err));
-      assert(mod.resolve("k_muse_fitq2_mpp_i8_tg_m16", k_mm16, err));
+      assert(mod.resolve("k_muse_fitq2_sg_tg_m16", k_sg16, err));
+      const bool has_mpp16 = mod.resolve("k_muse_fitq2_mpp_i8_tg_m16", k_mpp16, err);
+      err.clear();
 
       muse_fitq2::Fitq2TensorHeader h{};
       muse_fitq2::Fitq2BlobLayout lay{};
@@ -6920,10 +6923,16 @@ void run_dflash2_fitq2_overlay_test(
       assert(vec_cosine_f32(y1, y1_ref) > 0.9999);
 
       MmArgs ma{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr, M, N, K, 0, N, 2, 0};
-      run_k(k_mm16, &ma, sizeof(ma), (N + 63) / 64, (M + 15) / 16, 128);
+      run_k(k_sg16, &ma, sizeof(ma), (N + 63) / 64, (M + 15) / 16, 128);
       std::vector<float> ym(y_ref.size());
       std::memcpy(ym.data(), by.host_ptr, ym.size() * 4u);
       assert(vec_cosine_f32(ym, y_ref) > 0.9999);
+      if (has_mpp16 && k_mpp16 != nullptr) {
+        std::memset(by.host_ptr, 0, ym.size() * 4u);
+        run_k(k_mpp16, &ma, sizeof(ma), (N + 63) / 64, (M + 15) / 16, 128);
+        std::memcpy(ym.data(), by.host_ptr, ym.size() * 4u);
+        assert(vec_cosine_f32(ym, y_ref) > 0.9999);
+      }
 
       for (auto* b : {&bt, &bsc, &bsuh, &bx, &bxq, &bxd, &by, &barg}) dev.free_shared(*b);
       mod.unload();
@@ -7112,6 +7121,352 @@ void run_tap_attn_tiled_bf16_test(const char* hsaco_env) {
 #endif
 }
 
+void run_metal_fitq2_sg_tg_parity_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+  else assert(mod.load_default_directory(dev, err));
+
+  auto must_resolve = [&](const char* name) -> const catalyst_metal::MetalKernelInfo* {
+    const catalyst_metal::MetalKernelInfo* k = nullptr;
+    assert(mod.resolve(name, k, err));
+    return k;
+  };
+  const auto* k_prep = must_resolve("k_muse_fitq2_prep_x");
+  const auto* k_gemv = must_resolve("k_muse_fitq2_gemv_m1");
+  const auto* k_gemv_t3 = must_resolve("k_muse_fitq2_t3_gemv_m1");
+  const auto* k_gemv_t3p5 = must_resolve("k_muse_fitq2_t3p5_gemv_m1");
+  const auto* k_mlp1 = must_resolve("k_muse_fitq2_t3_mlp_gu_swiglu_m1");
+  const auto* k_red = must_resolve("k_muse_fitq2_reduce_splitk");
+  const auto* k_sg_m8 = must_resolve("k_muse_fitq2_sg_tg_m8");
+  const auto* k_sg_m16 = must_resolve("k_muse_fitq2_sg_tg_m16");
+  const auto* k_sg_m32 = must_resolve("k_muse_fitq2_sg_tg_m32");
+  const auto* k_sg_m64 = must_resolve("k_muse_fitq2_sg_tg_m64");
+  const auto* k_sg_m128 = must_resolve("k_muse_fitq2_sg_tg_m128x64");
+  const auto* k_q8_32 = must_resolve("k_muse_q8_0_wmma32");
+  const auto* k_q8_64 = must_resolve("k_hearth_q8_0_wmma64");
+
+  struct PrepArgs { uint64_t x, suh, xq, xd; int32_t M, lK, K_pad; };
+  struct GemvSpecArgs { uint64_t t, sc, xq, xd, y; int32_t N, K_pad, dcol, add; };
+  struct GemvGenArgs { uint64_t t, sc, xq, xd, y; int32_t N, K_pad, dcol, cid, add; };
+  struct MmArgs { uint64_t t, sc, xq, xd, y; int32_t M, N, K_pad, dcol, dstr, cid, add; };
+  struct RedArgs { uint64_t part, sc, y; int32_t M, N, dcol, dstr, k_splits, add; };
+  struct Mlp1Args { uint64_t tg, sg, tu, su, xq, xd, suh_dn, xq_dn, xd_dn; int32_t M, H, K_pad; };
+  struct Q8Args { uint64_t W_qs, W_d; int32_t d_stride, _pad; uint64_t bias, X_bf16, Y; int32_t M, N, K, add; };
+
+  auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki, const void* arg, size_t sz,
+                   uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx_t) {
+    catalyst_metal::MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    assert(mb.push(*ki, gx, gy, gz, bx_t, 1, 1, arg, sz, true, err));
+    assert(mb.submit_and_wait(err));
+  };
+
+  auto fwht128_plain = [](float* p) {
+    for (int len = 1; len < 128; len <<= 1) {
+      for (int i = 0; i < 128; i += 2 * len) {
+        for (int j = 0; j < len; ++j) {
+          const float a = p[i + j], b = p[i + j + len];
+          p[i + j] = a + b;
+          p[i + j + len] = a - b;
+        }
+      }
+    }
+    const float s = 1.0f / std::sqrt(128.0f);
+    for (int i = 0; i < 128; ++i) p[i] *= s;
+  };
+
+  // Test all 4 code_ids (0=t2, 1=t2p5, 2=t3, 3=t3p5) with non-aligned N tail (logical_N=100, N_pad=112)
+  // and K=256 across M=1, 7, 8, 16, 31, 32, 64, 128 plus Split-K, strided dst_col_off, and add_mode=1!
+  DetRng rng(20261225ull);
+  const int32_t N_pad = 112;
+  const int32_t N_log = 100;
+  const int32_t K = 256;
+  const int32_t maxM = 128;
+  const int32_t dst_off = 13;
+  const int32_t dst_stride = 144;
+
+  std::vector<uint8_t> suh(static_cast<size_t>(K / 8));
+  for (auto& b : suh) b = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+  std::vector<float> x(static_cast<size_t>(maxM) * K);
+  for (auto& v : x) v = (static_cast<float>(rng.next_u64() & 0xFFFFu) / 32768.0f) - 1.0f;
+
+  // Host quantized x matching k_muse_fitq2_prep_x (so we measure exact kernel parity vs host decode_tile_f32_host)
+  std::vector<float> xr = x;
+  for (int32_t m = 0; m < maxM; ++m) {
+    float* row = xr.data() + static_cast<size_t>(m) * K;
+    for (int32_t c = 0; c < K; ++c) {
+      if ((suh[c >> 3] >> (c & 7)) & 1u) row[c] = -row[c];
+    }
+    for (int32_t c = 0; c < K; c += 128) fwht128_plain(row + c);
+  }
+
+  catalyst_metal::MetalUmaAlloc bsuh{}, bx{}, bxq{}, bxd{}, by{}, bpart{};
+  assert(dev.alloc_shared(suh.size(), bsuh, err));
+  assert(dev.alloc_shared(x.size() * 4u, bx, err));
+  assert(dev.alloc_shared(x.size(), bxq, err));
+  assert(dev.alloc_shared(static_cast<size_t>(maxM) * (K / 128) * 8u, bxd, err));
+  assert(dev.alloc_shared(static_cast<size_t>(maxM) * dst_stride * 4u, by, err));
+  assert(dev.alloc_shared(2u * static_cast<size_t>(maxM) * N_log * 4u, bpart, err));
+  std::memcpy(bsuh.host_ptr, suh.data(), suh.size());
+  std::memcpy(bx.host_ptr, x.data(), x.size() * 4u);
+
+  PrepArgs pa{bx.gpu_addr, bsuh.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, maxM, K, K};
+  run_k(k_prep, &pa, sizeof(pa), ((K >> 7) + 7) / 8, maxM, 1, 256);
+
+  for (uint8_t cid = 0u; cid <= 3u; ++cid) {
+    const uint32_t tw = muse_fitq2::expected_tile_words(cid);
+    muse_fitq2::Fitq2TensorHeader h{};
+    h.magic[0] = 'F'; h.magic[1] = 'T'; h.magic[2] = 'Q'; h.magic[3] = '2';
+    h.code_id = cid;
+    h.kS = muse_fitq2::expected_ks(cid);
+    h.L = muse_fitq2::expected_L(cid);
+    h.flags = muse_fitq2::kFitq2FlagHasSuhHad128;
+    h.rows = static_cast<uint32_t>(N_pad);
+    h.cols = static_cast<uint32_t>(K);
+    h.tile_words = tw;
+    h.unit_f32 = (cid == 3u) ? muse_fitq2::kUnitT3P5 : muse_fitq2::kUnitT3;
+    h.centre_f32 = (cid == 3u) ? muse_fitq2::kSplitT3P5Centre : muse_fitq2::kSyAvCentre;
+
+    std::vector<uint32_t> tiles(static_cast<size_t>(N_pad / 16) * (K / 16) * tw);
+    for (auto& w : tiles) w = static_cast<uint32_t>(rng.next_u64());
+    std::vector<float> s_eff(N_pad);
+    for (int32_t i = 0; i < N_pad; ++i) {
+      s_eff[i] = 0.005f + 0.002f * static_cast<float>(i % 7);
+    }
+
+    // Decode exact host weights via decode_tile_f32_host
+    std::vector<float> w_rot(static_cast<size_t>(N_log) * K, 0.0f);
+    for (int32_t tr = 0; tr < N_pad / 16; ++tr) {
+      for (int32_t tc = 0; tc < K / 16; ++tc) {
+        float tile[256];
+        muse_fitq2::decode_tile_f32_host(
+            h, tiles.data() + (static_cast<size_t>(tr) * (K / 16) + tc) * tw,
+            s_eff.data() + tr * 16, tile);
+        for (int r = 0; r < 16; ++r) {
+          const int gr = tr * 16 + r;
+          if (gr >= N_log) continue;
+          for (int c = 0; c < 16; ++c) {
+            w_rot[static_cast<size_t>(gr) * K + (tc * 16 + c)] = tile[r * 16 + c];
+          }
+        }
+      }
+    }
+    std::vector<float> y_ref(static_cast<size_t>(maxM) * N_log, 0.0f);
+    for (int32_t m = 0; m < maxM; ++m) {
+      for (int32_t n = 0; n < N_log; ++n) {
+        double acc = 0.0;
+        for (int32_t c = 0; c < K; ++c) acc += xr[m * K + c] * w_rot[n * K + c];
+        y_ref[m * N_log + n] = static_cast<float>(acc);
+      }
+    }
+
+    catalyst_metal::MetalUmaAlloc bt{}, bsc{};
+    assert(dev.alloc_shared(tiles.size() * 4u, bt, err));
+    assert(dev.alloc_shared(s_eff.size() * 4u, bsc, err));
+    std::memcpy(bt.host_ptr, tiles.data(), tiles.size() * 4u);
+    std::memcpy(bsc.host_ptr, s_eff.data(), s_eff.size() * 4u);
+
+    // 1. M=1 GEMV (generic + specialized for cid 2/3)
+    {
+      std::memset(by.host_ptr, 0, by.size);
+      GemvGenArgs ga{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr, N_log, K, dst_off, cid, 0};
+      run_k(k_gemv, &ga, sizeof(ga), (N_log + 15) / 16, 1, 1, 128);
+      std::vector<float> got(N_log), ref(y_ref.begin(), y_ref.begin() + N_log);
+      std::memcpy(got.data(), static_cast<const float*>(by.host_ptr) + dst_off, N_log * 4u);
+      assert(vec_cosine_f32(got, ref) > 0.9999);
+      float max_abs = 0.0f;
+      for (int i = 0; i < N_log; ++i) max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
+      assert(max_abs < 0.25f);
+      if (cid == 2u || cid == 3u) {
+        std::memset(by.host_ptr, 0, by.size);
+        GemvSpecArgs sa{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr, N_log, K, dst_off, 0};
+        run_k(cid == 2u ? k_gemv_t3 : k_gemv_t3p5, &sa, sizeof(sa), (N_log + 15) / 16, 1, 1, 128);
+        std::memcpy(got.data(), static_cast<const float*>(by.host_ptr) + dst_off, N_log * 4u);
+        assert(vec_cosine_f32(got, ref) > 0.9999);
+      }
+    }
+
+    // 2. All 5 sg_tg kernels across M = 1, 7, 8, 16, 31, 32, 64, 128 (strided + add_mode + Split-K!)
+    struct SgCase {
+      const catalyst_metal::MetalKernelInfo* ki;
+      int32_t mt;
+      uint32_t bx;
+      int32_t M;
+      int32_t k_splits;
+      int32_t add_mode;
+    };
+    SgCase cases[] = {
+        {k_sg_m8,   8,   128, 1,   1, 0},
+        {k_sg_m8,   8,   128, 7,   2, 0},
+        {k_sg_m8,   8,   128, 8,   1, 1},
+        {k_sg_m16,  16,  128, 16,  2, 0},
+        {k_sg_m32,  32,  128, 31,  1, 0},
+        {k_sg_m32,  32,  128, 32,  2, 1},
+        {k_sg_m64,  64,  128, 64,  2, 0},
+        {k_sg_m128, 128, 256, 128, 1, 0},
+    };
+    for (const auto& tc : cases) {
+      const float init_val = (tc.add_mode != 0) ? 1.25f : 0.0f;
+      auto* y_ptr = static_cast<float*>(by.host_ptr);
+      for (int32_t m = 0; m < tc.M; ++m) {
+        for (int32_t n = 0; n < dst_stride; ++n) y_ptr[m * dst_stride + n] = init_val;
+      }
+      const uint32_t gx = static_cast<uint32_t>((N_log + 63) / 64);
+      const uint32_t gy = static_cast<uint32_t>((tc.M + tc.mt - 1) / tc.mt);
+      if (tc.k_splits > 1) {
+        MmArgs ma{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, bpart.gpu_addr,
+                  tc.M, N_log, K, dst_off, dst_stride, cid, tc.add_mode};
+        run_k(tc.ki, &ma, sizeof(ma), gx, gy, static_cast<uint32_t>(tc.k_splits), tc.bx);
+        RedArgs ra{bpart.gpu_addr, bsc.gpu_addr, by.gpu_addr,
+                   tc.M, N_log, dst_off, dst_stride, tc.k_splits, tc.add_mode};
+        run_k(k_red, &ra, sizeof(ra), (N_log + 255) / 256, tc.M, 1, 256);
+      } else {
+        MmArgs ma{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr,
+                  tc.M, N_log, K, dst_off, dst_stride, cid, tc.add_mode};
+        run_k(tc.ki, &ma, sizeof(ma), gx, gy, 1, tc.bx);
+      }
+      std::vector<float> got(static_cast<size_t>(tc.M) * N_log);
+      std::vector<float> ref(static_cast<size_t>(tc.M) * N_log);
+      float max_abs = 0.0f;
+      for (int32_t m = 0; m < tc.M; ++m) {
+        for (int32_t n = 0; n < N_log; ++n) {
+          const float g = y_ptr[m * dst_stride + dst_off + n];
+          const float r = y_ref[m * N_log + n] + init_val;
+          got[m * N_log + n] = g;
+          ref[m * N_log + n] = r;
+          max_abs = std::max(max_abs, std::fabs(g - r));
+        }
+        // Verify guard columns outside [dst_off, dst_off + N_log) untouched
+        for (int32_t n = 0; n < dst_off; ++n) assert(y_ptr[m * dst_stride + n] == init_val);
+        for (int32_t n = dst_off + N_log; n < dst_stride; ++n) assert(y_ptr[m * dst_stride + n] == init_val);
+      }
+      assert(vec_cosine_f32(got, ref) > 0.9999);
+      assert(max_abs < 0.25f);
+    }
+
+    dev.free_shared(bt);
+    dev.free_shared(bsc);
+  }
+
+  // 3. Fused M=1 t3 MLP (k_muse_fitq2_t3_mlp_gu_swiglu_m1) parity check (H=128, K=256)
+  {
+    const int32_t H = 128;
+    std::vector<uint32_t> tg(static_cast<size_t>(H / 16) * (K / 16) * 24u);
+    std::vector<uint32_t> tu(tg.size());
+    for (auto& w : tg) w = static_cast<uint32_t>(rng.next_u64());
+    for (auto& w : tu) w = static_cast<uint32_t>(rng.next_u64());
+    std::vector<float> sg(H, 0.008f), su(H, 0.007f);
+    catalyst_metal::MetalUmaAlloc btg{}, bsg{}, btu{}, bsu{}, bxq_dn{}, bxd_dn{}, byg{}, byu{};
+    assert(dev.alloc_shared(tg.size() * 4u, btg, err));
+    assert(dev.alloc_shared(H * 4u, bsg, err));
+    assert(dev.alloc_shared(tu.size() * 4u, btu, err));
+    assert(dev.alloc_shared(H * 4u, bsu, err));
+    assert(dev.alloc_shared(H, bxq_dn, err));
+    assert(dev.alloc_shared(8u, bxd_dn, err));
+    assert(dev.alloc_shared(H * 4u, byg, err));
+    assert(dev.alloc_shared(H * 4u, byu, err));
+    std::memcpy(btg.host_ptr, tg.data(), tg.size() * 4u);
+    std::memcpy(bsg.host_ptr, sg.data(), H * 4u);
+    std::memcpy(btu.host_ptr, tu.data(), tu.size() * 4u);
+    std::memcpy(bsu.host_ptr, su.data(), H * 4u);
+
+    GemvSpecArgs gg{btg.gpu_addr, bsg.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, byg.gpu_addr, H, K, 0, 0};
+    GemvSpecArgs gu{btu.gpu_addr, bsu.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, byu.gpu_addr, H, K, 0, 0};
+    run_k(k_gemv_t3, &gg, sizeof(gg), H / 16, 1, 1, 128);
+    run_k(k_gemv_t3, &gu, sizeof(gu), H / 16, 1, 1, 128);
+    Mlp1Args m1a{btg.gpu_addr, bsg.gpu_addr, btu.gpu_addr, bsu.gpu_addr,
+                 bxq.gpu_addr, bxd.gpu_addr, 0ull, bxq_dn.gpu_addr, bxd_dn.gpu_addr, 1, H, K};
+    run_k(k_mlp1, &m1a, sizeof(m1a), H / 128, 1, 1, 256);
+
+    std::vector<float> sw_ref(H), sw_got(H);
+    const auto* gp = static_cast<const float*>(byg.host_ptr);
+    const auto* up = static_cast<const float*>(byu.host_ptr);
+    const auto* qp = static_cast<const int8_t*>(bxq_dn.host_ptr);
+    const float d_dn = static_cast<const float*>(bxd_dn.host_ptr)[0];
+    for (int i = 0; i < H; ++i) {
+      sw_ref[i] = (gp[i] / (1.0f + std::exp(-gp[i]))) * up[i];
+      sw_got[i] = static_cast<float>(qp[i]) * d_dn;
+    }
+    assert(vec_cosine_f32(sw_got, sw_ref) > 0.9995);
+    for (auto* b : {&btg, &bsg, &btu, &bsu, &bxq_dn, &bxd_dn, &byg, &byu}) dev.free_shared(*b);
+  }
+
+  // 4. Upgraded Q8_0 WMMA (k_muse_q8_0_wmma32 & k_hearth_q8_0_wmma64) parity vs FP64 CPU reference
+  {
+    const int32_t qN = 100, qK = 256, qM = 69;
+    std::vector<int8_t> wqs(static_cast<size_t>(qN) * qK);
+    std::vector<uint16_t> wd(static_cast<size_t>(qN) * (qK / 32));
+    std::vector<uint16_t> xbf(static_cast<size_t>(qM) * qK);
+    std::vector<float> bias(qN);
+    auto f32_to_bf16 = [](float v) -> uint16_t {
+      uint32_t u; std::memcpy(&u, &v, 4); return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t h) -> float {
+      uint32_t u = static_cast<uint32_t>(h) << 16; float f; std::memcpy(&f, &u, 4); return f;
+    };
+    for (auto& q : wqs) q = static_cast<int8_t>((rng.next_u64() % 255u) - 127);
+    for (auto& d : wd) d = 0x2C00u;  // fp16 0.0625
+    for (auto& h : xbf) h = f32_to_bf16((static_cast<float>(rng.next_u64() & 0xFFFFu) / 32768.0f) - 1.0f);
+    for (auto& b : bias) b = (static_cast<float>(rng.next_u64() & 0xFFFFu) / 65536.0f) - 0.5f;
+
+    std::vector<float> qref(static_cast<size_t>(qM) * qN);
+    for (int32_t m = 0; m < qM; ++m) {
+      for (int32_t n = 0; n < qN; ++n) {
+        double acc = bias[n];
+        for (int32_t c = 0; c < qK; ++c) {
+          acc += static_cast<double>(bf16_to_f32(xbf[m * qK + c])) *
+                 (static_cast<double>(wqs[n * qK + c]) * 0.0625);
+        }
+        qref[m * qN + n] = static_cast<float>(acc);
+      }
+    }
+
+    catalyst_metal::MetalUmaAlloc bwq{}, bwd{}, bbi{}, bxb{}, bqy{};
+    assert(dev.alloc_shared(wqs.size(), bwq, err));
+    assert(dev.alloc_shared(wd.size() * 2u, bwd, err));
+    assert(dev.alloc_shared(bias.size() * 4u, bbi, err));
+    assert(dev.alloc_shared(xbf.size() * 2u, bxb, err));
+    assert(dev.alloc_shared(qref.size() * 4u, bqy, err));
+    std::memcpy(bwq.host_ptr, wqs.data(), wqs.size());
+    std::memcpy(bwd.host_ptr, wd.data(), wd.size() * 2u);
+    std::memcpy(bbi.host_ptr, bias.data(), bias.size() * 4u);
+    std::memcpy(bxb.host_ptr, xbf.data(), xbf.size() * 2u);
+
+    // Test wmma32 on M=29 and wmma64 on M=69 (with add_residual=1)
+    {
+      const int32_t m32 = 29;
+      std::memset(bqy.host_ptr, 0, qref.size() * 4u);
+      Q8Args qa{bwq.gpu_addr, bwd.gpu_addr, qK / 32, 0, bbi.gpu_addr, bxb.gpu_addr, bqy.gpu_addr, m32, qN, qK, 0};
+      run_k(k_q8_32, &qa, sizeof(qa), (qN + 63) / 64, 1, 1, 128);
+      std::vector<float> got(m32 * qN), ref(qref.begin(), qref.begin() + m32 * qN);
+      std::memcpy(got.data(), bqy.host_ptr, got.size() * 4u);
+      assert(vec_cosine_f32(got, ref) > 0.99999);
+    }
+    {
+      auto* yp = static_cast<float*>(bqy.host_ptr);
+      for (size_t i = 0; i < qref.size(); ++i) yp[i] = 0.5f;
+      Q8Args qa{bwq.gpu_addr, bwd.gpu_addr, qK / 32, 0, bbi.gpu_addr, bxb.gpu_addr, bqy.gpu_addr, qM, qN, qK, 1};
+      run_k(k_q8_64, &qa, sizeof(qa), (qN + 63) / 64, (qM + 63) / 64, 1, 128);
+      std::vector<float> got(qref.size()), ref(qref.size());
+      for (size_t i = 0; i < qref.size(); ++i) { got[i] = yp[i]; ref[i] = qref[i] + 0.5f; }
+      assert(vec_cosine_f32(got, ref) > 0.99999);
+    }
+    for (auto* b : {&bwq, &bwd, &bbi, &bxb, &bqy}) dev.free_shared(*b);
+  }
+
+  for (auto* b : {&bsuh, &bx, &bxq, &bxd, &by, &bpart}) dev.free_shared(*b);
+  mod.unload();
+  dev.shutdown();
+  std::printf("[Metal-FITQ2-SG-TG] PASS: sg_tg_m8/m16/m32/m64/m128x64 (code_id 0..3, tails, strided, add, splitK) + gemv_m1 + mlp_m1 + q8_wmma32/64\n");
+#else
+  (void)hsaco_env;
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -7143,6 +7498,7 @@ int main() {
   run_tree_adaptive_spine_test(hsaco_env);
   run_tap_attn_tiled_bf16_test(hsaco_env);
   run_dflash2_tq4_swa_kv_test(hsaco_env);
+  run_metal_fitq2_sg_tg_parity_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
