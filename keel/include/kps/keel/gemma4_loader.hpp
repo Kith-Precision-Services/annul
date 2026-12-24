@@ -1576,6 +1576,10 @@ class Gemma4ModelArchive {
     } else {
       arch_.upper_loop.start_layer = arch_.first_kv_shared_layer();
       arch_.upper_loop.end_layer = arch_.num_hidden_layers;
+      if (arch_.num_kv_shared_layers == 0) {
+        arch_.upper_loop.default_passes = 1;
+        arch_.upper_loop.max_passes = 1;
+      }
     }
     return true;
   }

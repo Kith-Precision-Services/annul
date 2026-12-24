@@ -4105,6 +4105,241 @@ void test_upper_loop_bidir_and_choice_span_parity() {
       "causal_chunk=%.2e t1_zero=%.2e t1_act=%.4f)\n",
       bz_zero, ba_act, ba_chunk, cz_zero, ca_act, ca_chunk, t1z_zero, t1a_act);
 }
+
+void test_compare_facts_parity_and_inference_debias_rev_margin() {
+  using kps::keel::gemma4::extract_compare_facts;
+  using kps::keel::gemma4::kCompareFactsMax;
+
+  // 1. Exact byte-for-byte parity with Rust `compare_facts_extraction_and_unit_norm_parity`.
+  const std::string f1 =
+      extract_compare_facts(R"({"error_rate": 0.012})", "Is error_rate <= 0.010?", {});
+  assert(f1 == "[COMPARE] error_rate: 0.012 vs <= 0.01 => GREATER (+0.002; FAIL)");
+
+  const std::string f2 =
+      extract_compare_facts("latency: 180 ms", "Check latency <= 0.2 s", {});
+  assert(f2 == "[COMPARE] latency: 180ms vs <= 0.2s => LESS (-0.02s; PASS)");
+
+  const std::string f3 =
+      extract_compare_facts("availability=99.4%", "Must availability be at least 99.5%?", {});
+  assert(f3 == "[COMPARE] availability: 99.4% vs >= 99.5% => LESS (-0.1%; FAIL)");
+
+  const std::string f4 =
+      extract_compare_facts("| latency | 150 ms |", "Require latency between 100 and 200 ms", {});
+  assert(f4 ==
+         "[COMPARE] latency: 150ms vs <= 200ms => LESS (-50ms; PASS)\n"
+         "[COMPARE] latency: 150ms vs >= 100ms => GREATER (+50ms; PASS)");
+
+  const std::string f5 = extract_compare_facts(R"({"ratio": 0.012})", "ratio <= 1%", {});
+  assert(f5 == "[COMPARE] ratio: 0.012 vs <= 1% => GREATER (+0.2%; FAIL)");
+  assert(extract_compare_facts("age: 15 days", "discount >= 10%", {}).empty());
+
+  const std::string f6 = extract_compare_facts(
+      "| age | 14.5 days |", "Pick decision", {{"ok", "Allow if age within 30 days"}});
+  assert(f6 == "[COMPARE] age: 14.5d vs <= 30d => LESS (-15.5d; PASS)");
+  assert(extract_compare_facts("hello world", "pick one", {}).empty());
+
+  std::string st_many;
+  std::string ask_many;
+  for (int i = 0; i < 16; ++i) {
+    char sbuf[64];
+    char abuf[64];
+    std::snprintf(sbuf, sizeof(sbuf), "metric_%02d: %d.0\n", i, i + 10);
+    std::snprintf(abuf, sizeof(abuf), "metric_%02d <= %d.0\n", i, i + 5);
+    st_many += sbuf;
+    ask_many += abuf;
+  }
+  const std::string f_cap = extract_compare_facts(st_many, ask_many, {});
+  size_t n_lines = 0u;
+  std::string prev;
+  size_t pos = 0u;
+  while (pos <= f_cap.size()) {
+    const size_t nl = f_cap.find('\n', pos);
+    const std::string ln =
+        (nl == std::string::npos) ? f_cap.substr(pos) : f_cap.substr(pos, nl - pos);
+    if (!ln.empty()) {
+      if (!prev.empty()) assert(prev < ln);
+      prev = ln;
+      ++n_lines;
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1u;
+  }
+  assert(n_lines == kCompareFactsMax);
+
+  // 2. Server /health flags + bundle `compare_facts_on` detection + selective rev + cached prior debias.
+  auto cfg = make_synth_mm_arch();
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+
+  const auto cf_dir = std::filesystem::temp_directory_path() / "annul_wave2_compare_facts";
+  const auto plain_dir = std::filesystem::temp_directory_path() / "annul_wave2_plain";
+  write_synth_mm_bundle(cf_dir, cfg, {{"compare_facts_on", {1u}, true, {1.0f}}});
+  write_synth_mm_bundle(plain_dir, cfg, {});
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto post_decide = [](NanoMmServer& srv, const std::string& body) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body;
+    const auto resp = srv.handle_decide_request(std::move(req));
+    assert(resp.http_status == 200);
+    return resp.body;
+  };
+
+  // Bundle with compare_facts_on=1 automatically enables compare_facts in /health and changes numeric prompt.
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = cf_dir.string();
+    scfg.model_alias = "kith-nano-cf";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.choice_rev_margin = 0.99;
+    scfg.fewshot_debias_gamma = 0.25;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+    const std::string h = srv.health_json();
+    assert(h.find("\"compare_facts\":true") != std::string::npos);
+    assert(h.find("\"choice_rev_margin\":0.99") != std::string::npos);
+    assert(h.find("\"fewshot_debias_gamma\":0.25") != std::string::npos);
+
+    // Narrow margin triggers selective reversal (`choice_rev_applied: true`).
+    const std::string body_rev_on =
+        R"({"state":"error_rate: 0.012","questions":{"q1":{"type":"choice","ask":"Is error_rate <= 0.010?","criteria":["allow","block","hold"]}}})";
+    const auto j_rev_on = parse_or_die(post_decide(srv, body_rev_on));
+    const auto* a_rev = j_rev_on.get("answers")->get("q1");
+    assert(a_rev->get_bool("choice_rev_applied").value_or(false));
+
+    // Tiny margin (or 0.0) skips reversal cleanly.
+    const std::string body_rev_skip =
+        R"({"state":"error_rate: 0.012","choice_rev_margin":0.0,"questions":{"q1":{"type":"choice","ask":"Is error_rate <= 0.010?","criteria":["allow","block","hold"]}}})";
+    const auto j_rev_skip = parse_or_die(post_decide(srv, body_rev_skip));
+    assert(!j_rev_skip.get("answers")->get("q1")->get("choice_rev_applied"));
+
+    // Few-shot prompt triggers cached contextual calibration (`fewshot_debias_applied: true`) and populates LRU.
+    assert(srv.prior_cache_size() == 0u);
+    const std::string body_fs_off =
+        R"({"state":"Example 1. Input: ok -> allow\nNow error_rate: 0.012","choice_rev_margin":0.0,"fewshot_debias_gamma":0.0,"questions":{"q1":{"type":"choice","ask":"Is error_rate <= 0.010?","criteria":["allow","block","hold"]}}})";
+    const std::string body_fs_on =
+        R"({"state":"Example 1. Input: ok -> allow\nNow error_rate: 0.012","choice_rev_margin":0.0,"fewshot_debias_gamma":0.5,"questions":{"q1":{"type":"choice","ask":"Is error_rate <= 0.010?","criteria":["allow","block","hold"]}}})";
+    const auto j_fs_off = parse_or_die(post_decide(srv, body_fs_off));
+    const auto j_fs_on = parse_or_die(post_decide(srv, body_fs_on));
+    assert(!j_fs_off.get("answers")->get("q1")->get("fewshot_debias_applied"));
+    assert(j_fs_on.get("answers")->get("q1")->get_bool("fewshot_debias_applied").value_or(false));
+    assert(srv.prior_cache_size() == 1u);
+
+    // Verify probabilities shifted cleanly under contextual calibration.
+    double max_shift = 0.0;
+    const auto* p_off = j_fs_off.get("answers")->get("q1")->get("probabilities")->as_object();
+    const auto* p_on = j_fs_on.get("answers")->get("q1")->get("probabilities")->as_object();
+    for (const auto& [k, va] : *p_off) {
+      max_shift = std::max(max_shift, std::abs(*va.as_number() - *p_on->at(k).as_number()));
+    }
+    assert(max_shift > 1e-6);
+
+    // Repeat with different state and same ask+options -> hits same cached prior (exact same cache size == 1).
+    const std::string body_fs_on2 =
+        R"({"state":"Example 1. Input: ok -> allow\nNow error_rate: 0.004","choice_rev_margin":0.0,"fewshot_debias_gamma":0.5,"questions":{"q1":{"type":"choice","ask":"Is error_rate <= 0.010?","criteria":["allow","block","hold"]}}})";
+    const auto j_fs_on2 = parse_or_die(post_decide(srv, body_fs_on2));
+    assert(j_fs_on2.get("answers")->get("q1")->get_bool("fewshot_debias_applied").value_or(false));
+    assert(srv.prior_cache_size() == 1u);
+
+    // Verify confident margin (`gap >= threshold`) skips reversal even when `choice_rev_margin > 0`.
+    double p1_mx = 0.0, p2_mx = 0.0;
+    for (const auto& [k, va] : *j_rev_skip.get("answers")->get("q1")->get("probabilities")->as_object()) {
+      (void)k;
+      const double pv = *va.as_number();
+      if (pv > p1_mx) { p2_mx = p1_mx; p1_mx = pv; }
+      else if (pv > p2_mx) { p2_mx = pv; }
+    }
+    if (p1_mx - p2_mx > 1e-6) {
+      const double tiny = (p1_mx - p2_mx) * 0.5;
+      char mbuf[256];
+      std::snprintf(
+          mbuf, sizeof(mbuf),
+          R"({"state":"error_rate: 0.012","choice_rev_margin":%.8f,"questions":{"q1":{"type":"choice","ask":"Is error_rate <= 0.010?","criteria":["allow","block","hold"]}}})",
+          tiny);
+      const auto j_skip_m = parse_or_die(post_decide(srv, mbuf));
+      assert(!j_skip_m.get("answers")->get("q1")->get("choice_rev_applied"));
+    }
+
+    // Invalid per-request overrides fail closed with 400.
+    HttpRequest bad_req;
+    bad_req.method = "POST";
+    bad_req.target = "/v1/decide";
+    bad_req.body = R"({"state":"x","choice_rev_margin":1.5,"questions":{"q1":{"type":"choice","criteria":["a","b"]}}})";
+    assert(srv.handle_decide_request(std::move(bad_req)).http_status == 400);
+    HttpRequest bad_req2;
+    bad_req2.method = "POST";
+    bad_req2.target = "/v1/decide";
+    bad_req2.body = R"({"state":"x","fewshot_debias_gamma":-0.1,"questions":{"q1":{"type":"choice","criteria":["a","b"]}}})";
+    assert(srv.handle_decide_request(std::move(bad_req2)).http_status == 400);
+  }
+
+  // Verify `compare_facts:false` by default on plain bundle, and `compare_facts` alters decision probs when CLI flag enabled.
+  {
+    NanoMmServerConfig scfg_plain;
+    scfg_plain.model_path = plain_dir.string();
+    scfg_plain.device = RequestedDevice::Cpu;
+    scfg_plain.max_slots = 2;
+    scfg_plain.max_ctx = 512;
+    NanoMmServer srv_plain(scfg_plain);
+    std::string err;
+    assert(srv_plain.init(err));
+    assert(srv_plain.health_json().find("\"compare_facts\":false") != std::string::npos);
+    assert(srv_plain.health_json().find("\"choice_rev_margin\":0") != std::string::npos);
+    assert(srv_plain.health_json().find("\"fewshot_debias_gamma\":0") != std::string::npos);
+    const std::string body =
+        R"({"state":"error_rate: 0.012","questions":{"q1":{"type":"choice","ask":"Is error_rate <= 0.010?","criteria":["allow","block"]}}})";
+    const auto j_plain = parse_or_die(post_decide(srv_plain, body));
+
+    NanoMmServerConfig scfg_cf = scfg_plain;
+    scfg_cf.compare_facts = true;
+    NanoMmServer srv_cf(scfg_cf);
+    assert(srv_cf.init(err));
+    assert(srv_cf.health_json().find("\"compare_facts\":true") != std::string::npos);
+    const auto j_cf = parse_or_die(post_decide(srv_cf, body));
+
+    double diff_cf = 0.0;
+    const auto* pp = j_plain.get("answers")->get("q1")->get("probabilities")->as_object();
+    const auto* pc = j_cf.get("answers")->get("q1")->get("probabilities")->as_object();
+    for (const auto& [k, va] : *pp) {
+      diff_cf = std::max(diff_cf, std::abs(*va.as_number() - *pc->at(k).as_number()));
+    }
+    assert(diff_cf > 1e-6);
+  }
+
+  // 3. Gemma-4-31B-it (`num_kv_shared_layers == 0`) loads cleanly at max_passes == 1, fails closed if max_passes > 1.
+  {
+    auto cfg31 = make_synth_mm_arch();
+    cfg31.num_kv_shared_layers = 0;
+    cfg31.recompute_kv_producer_and_head_dims();
+    cfg31.upper_loop.start_layer = cfg31.first_kv_shared_layer();
+    cfg31.upper_loop.end_layer = cfg31.num_hidden_layers;
+    cfg31.upper_loop.default_passes = 1;
+    cfg31.upper_loop.max_passes = 1;
+    std::string verr;
+    assert(cfg31.validate(verr));
+    cfg31.upper_loop.max_passes = 2;
+    assert(!cfg31.validate(verr));
+  }
+
+  std::filesystem::remove_all(cf_dir);
+  std::filesystem::remove_all(plain_dir);
+  std::printf("[PASS] test_compare_facts_parity_and_inference_debias_rev_margin\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4134,6 +4369,8 @@ int main(int argc, char** argv) {
       test_bidirectional_full_differs_from_causal_and_chunk_invariance);
   run("choice_span_and_xval_num_parity", test_choice_span_and_xval_num_parity);
   run("upper_loop_bidir_and_choice_span_parity", test_upper_loop_bidir_and_choice_span_parity);
+  run("compare_facts_parity_and_inference_debias_rev_margin",
+      test_compare_facts_parity_and_inference_debias_rev_margin);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

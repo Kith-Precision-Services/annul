@@ -351,15 +351,17 @@ struct Gemma4ArchConfig {
       err = "Gemma4ArchConfig: invalid RoPE configuration";
       return false;
     }
-    if (upper_loop.start_layer < first_shared ||
-        upper_loop.end_layer > num_hidden_layers ||
-        upper_loop.start_layer >= upper_loop.end_layer) {
-      err = "Gemma4ArchConfig: upper_loop layer bounds must lie within KV-shared layers";
-      return false;
-    }
     if (upper_loop.default_passes <= 0 || upper_loop.max_passes < upper_loop.default_passes) {
       err = "Gemma4ArchConfig: invalid upper_loop passes";
       return false;
+    }
+    if (num_kv_shared_layers > 0 || upper_loop.max_passes > 1) {
+      if (upper_loop.start_layer < first_shared ||
+          upper_loop.end_layer > num_hidden_layers ||
+          upper_loop.start_layer >= upper_loop.end_layer) {
+        err = "Gemma4ArchConfig: upper_loop layer bounds must lie within KV-shared layers";
+        return false;
+      }
     }
     if (check_upper_loop_damping && upper_loop.max_passes > 1 && !upper_loop.has_trained_g_res &&
         (!std::isfinite(upper_loop.damping_alpha) ||

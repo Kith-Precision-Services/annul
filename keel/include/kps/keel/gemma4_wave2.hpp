@@ -16,10 +16,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -510,6 +512,814 @@ inline void apply_xval_num_host(
     out_s_raw[k] = static_cast<float>(dot * static_cast<double>(inv_sqrt_r) + unary);
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// General deterministic `[COMPARE]` numeric-comparison substrate (byte-identical
+// with Rust `incubator/src/nano/wave2.rs`).
+// ---------------------------------------------------------------------------
+
+inline constexpr size_t kCompareFactsMax = 12u;
+
+namespace compare_detail {
+
+enum class UnitFamily : uint8_t {
+  None = 0,
+  Time = 1,
+  Pct = 2,
+  Size = 3,
+  Currency = 4,
+};
+
+struct Unit {
+  UnitFamily family{UnitFamily::None};
+  double scale{1.0};
+  const char* label{""};
+};
+
+enum class CmpOp : uint8_t { Lt = 0, Le = 1, Gt = 2, Ge = 3 };
+
+inline const char* op_str(CmpOp op) noexcept {
+  switch (op) {
+    case CmpOp::Lt: return "<";
+    case CmpOp::Le: return "<=";
+    case CmpOp::Gt: return ">";
+    case CmpOp::Ge: return ">=";
+  }
+  return "";
+}
+
+struct Measurement {
+  std::string norm_key;
+  std::vector<std::string> tokens;
+  double value{0.0};
+  Unit unit{};
+};
+
+struct Threshold {
+  std::string norm_key;
+  std::vector<std::string> tokens;
+  CmpOp op{CmpOp::Le};
+  double value{0.0};
+  Unit unit{};
+};
+
+inline bool is_alnum(unsigned char c) noexcept {
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+inline bool is_word(unsigned char c) noexcept {
+  return is_alnum(c) || c == '_';
+}
+
+inline bool is_space(unsigned char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+inline std::string ascii_lower(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (c >= 'A' && c <= 'Z') out.push_back(static_cast<char>(c - 'A' + 'a'));
+    else out.push_back(static_cast<char>(c));
+  }
+  return out;
+}
+
+inline bool lookup_unit(std::string_view tok_low, Unit& out) noexcept {
+  if (tok_low == "ms" || tok_low == "msec" || tok_low == "msecs" ||
+      tok_low == "millisecond" || tok_low == "milliseconds") {
+    out = {UnitFamily::Time, 0.001, "ms"};
+    return true;
+  }
+  if (tok_low == "s" || tok_low == "sec" || tok_low == "secs" ||
+      tok_low == "second" || tok_low == "seconds") {
+    out = {UnitFamily::Time, 1.0, "s"};
+    return true;
+  }
+  if (tok_low == "min" || tok_low == "mins" || tok_low == "minute" || tok_low == "minutes") {
+    out = {UnitFamily::Time, 60.0, "min"};
+    return true;
+  }
+  if (tok_low == "h" || tok_low == "hr" || tok_low == "hrs" ||
+      tok_low == "hour" || tok_low == "hours") {
+    out = {UnitFamily::Time, 3600.0, "h"};
+    return true;
+  }
+  if (tok_low == "d" || tok_low == "day" || tok_low == "days") {
+    out = {UnitFamily::Time, 86400.0, "d"};
+    return true;
+  }
+  if (tok_low == "%" || tok_low == "pct" || tok_low == "percent" || tok_low == "percentage") {
+    out = {UnitFamily::Pct, 0.01, "%"};
+    return true;
+  }
+  if (tok_low == "b" || tok_low == "byte" || tok_low == "bytes") {
+    out = {UnitFamily::Size, 1.0, "B"};
+    return true;
+  }
+  if (tok_low == "kb" || tok_low == "kib") {
+    out = {UnitFamily::Size, 1024.0, "KB"};
+    return true;
+  }
+  if (tok_low == "mb" || tok_low == "mib") {
+    out = {UnitFamily::Size, 1024.0 * 1024.0, "MB"};
+    return true;
+  }
+  if (tok_low == "gb" || tok_low == "gib") {
+    out = {UnitFamily::Size, 1024.0 * 1024.0 * 1024.0, "GB"};
+    return true;
+  }
+  if (tok_low == "tb" || tok_low == "tib") {
+    out = {UnitFamily::Size, 1024.0 * 1024.0 * 1024.0 * 1024.0, "TB"};
+    return true;
+  }
+  if (tok_low == "$" || tok_low == "usd") {
+    out = {UnitFamily::Currency, 1.0, "USD"};
+    return true;
+  }
+  return false;
+}
+
+inline bool is_clause_stop_word(std::string_view w) noexcept {
+  return w == "if" || w == "when" || w == "while" || w == "where" ||
+         w == "whether" || w == "unless" || w == "then";
+}
+
+inline bool is_glue_word(std::string_view w) noexcept {
+  return w == "is" || w == "are" || w == "was" || w == "were" || w == "be" ||
+         w == "been" || w == "being" || w == "must" || w == "should" || w == "may" ||
+         w == "can" || w == "will" || w == "would" || w == "shall" || w == "do" ||
+         w == "does" || w == "did" || w == "has" || w == "have" || w == "had" ||
+         w == "that" || w == "which" || w == "who" || w == "the" || w == "a" ||
+         w == "an" || w == "of" || w == "to" || w == "for" || w == "in" || w == "on" ||
+         w == "at" || w == "by" || w == "with" || w == "from" || w == "as" ||
+         w == "than" || w == "and" || w == "or" || w == "not" || w == "no" ||
+         w == "all" || w == "any" || w == "check" || w == "verify" || w == "ensure" ||
+         w == "stays" || w == "remains" || w == "falls" || w == "drops" || w == "rises";
+}
+
+inline bool is_pure_number_word(std::string_view w) noexcept {
+  if (w.empty()) return false;
+  for (unsigned char c : w) {
+    if (!((c >= '0' && c <= '9') || c == '.')) return false;
+  }
+  return true;
+}
+
+inline std::string normalize_display_key(std::string_view raw) {
+  std::string out;
+  bool prev_us = true;
+  for (unsigned char c : raw) {
+    if (is_alnum(c)) {
+      out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                           : static_cast<char>(c));
+      prev_us = false;
+    } else if (!prev_us) {
+      out.push_back('_');
+      prev_us = true;
+    }
+  }
+  while (!out.empty() && out.back() == '_') out.pop_back();
+  return out;
+}
+
+inline std::vector<std::string> key_tokens(std::string_view raw, bool filter_glue) {
+  std::vector<std::string> out;
+  size_t i = 0u;
+  while (i < raw.size()) {
+    while (i < raw.size() && !is_alnum(static_cast<unsigned char>(raw[i]))) ++i;
+    const size_t s = i;
+    while (i < raw.size() && is_alnum(static_cast<unsigned char>(raw[i]))) ++i;
+    if (i > s) {
+      const std::string tok = ascii_lower(raw.substr(s, i - s));
+      if (tok.size() >= 2u && (!filter_glue || !is_glue_word(tok))) {
+        out.push_back(tok);
+      }
+    }
+  }
+  return out;
+}
+
+inline bool parse_num_and_unit(std::string_view s, size_t start, bool allow_leading_dollar,
+                               double& out_val, Unit& out_unit, size_t& out_end) {
+  const size_t n = s.size();
+  size_t i = start;
+  while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+  if (i >= n) return false;
+
+  Unit unit{};
+  bool has_dollar = false;
+  if (allow_leading_dollar && s[i] == '$') {
+    has_dollar = true;
+    unit = {UnitFamily::Currency, 1.0, "USD"};
+    ++i;
+  }
+  const size_t num_start = i;
+  if (i < n && s[i] == '-') ++i;
+  const size_t d0 = i;
+  while (i < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[i]))) ++i;
+  if (i == d0) return false;
+  if (i < n && s[i] == '.' && i + 1u < n &&
+      wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[i + 1u]))) {
+    ++i;
+    while (i < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[i]))) ++i;
+  }
+  const size_t num_end = i;
+  if (num_end < n) {
+    const unsigned char nxt = static_cast<unsigned char>(s[num_end]);
+    if (nxt == '.' && num_end + 1u < n &&
+        wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[num_end + 1u]))) {
+      return false;
+    }
+    if (nxt == ':' && num_end + 1u < n &&
+        wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[num_end + 1u]))) {
+      return false;
+    }
+    if (nxt == '_') return false;
+  }
+  if (num_end <= num_start || (num_end - num_start) > 64u) return false;
+  std::string buf(s.substr(num_start, num_end - num_start));
+  char* parse_end = nullptr;
+  const double val = std::strtod(buf.c_str(), &parse_end);
+  if (parse_end != buf.c_str() + buf.size() || !std::isfinite(val) || std::fabs(val) >= 1e15) {
+    return false;
+  }
+  out_val = (val == 0.0) ? 0.0 : val;
+
+  size_t u_pos = num_end;
+  bool had_space = false;
+  while (u_pos < n && (s[u_pos] == ' ' || s[u_pos] == '\t')) {
+    had_space = true;
+    ++u_pos;
+  }
+  size_t end_pos = num_end;
+  if (u_pos < n && s[u_pos] == '%') {
+    if (!has_dollar) {
+      unit = {UnitFamily::Pct, 0.01, "%"};
+      end_pos = u_pos + 1u;
+    }
+  } else if (u_pos < n &&
+             ((static_cast<unsigned char>(s[u_pos]) >= 'A' &&
+               static_cast<unsigned char>(s[u_pos]) <= 'Z') ||
+              (static_cast<unsigned char>(s[u_pos]) >= 'a' &&
+               static_cast<unsigned char>(s[u_pos]) <= 'z'))) {
+    const size_t u_start = u_pos;
+    while (u_pos < n &&
+           ((static_cast<unsigned char>(s[u_pos]) >= 'A' &&
+             static_cast<unsigned char>(s[u_pos]) <= 'Z') ||
+            (static_cast<unsigned char>(s[u_pos]) >= 'a' &&
+             static_cast<unsigned char>(s[u_pos]) <= 'z'))) {
+      ++u_pos;
+    }
+    const size_t u_end = u_pos;
+    const std::string u_low = ascii_lower(s.substr(u_start, u_end - u_start));
+    Unit found{};
+    if (lookup_unit(u_low, found)) {
+      if (u_end >= n || !is_word(static_cast<unsigned char>(s[u_end]))) {
+        if (!has_dollar || found.family == UnitFamily::Currency) {
+          unit = found;
+          end_pos = u_end;
+        }
+      }
+    } else if (!had_space) {
+      return false;
+    }
+  }
+  out_unit = unit;
+  out_end = end_pos;
+  return true;
+}
+
+inline std::string_view trim_ascii(std::string_view sv) noexcept {
+  while (!sv.empty() && is_space(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1u);
+  while (!sv.empty() && is_space(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1u);
+  return sv;
+}
+
+inline bool parse_strict_measurement(std::string_view cell, double& out_v, Unit& out_u) {
+  const auto tr = trim_ascii(cell);
+  if (tr.empty()) return false;
+  size_t end = 0u;
+  if (!parse_num_and_unit(tr, 0u, true, out_v, out_u, end)) return false;
+  return trim_ascii(tr.substr(end)).empty();
+}
+
+inline std::pair<std::string, std::vector<std::string>> extract_preceding_key(
+    std::string_view s, size_t end_pos, bool is_threshold) {
+  size_t i = std::min(end_pos, s.size());
+  while (i > 0u && is_space(static_cast<unsigned char>(s[i - 1u]))) --i;
+  size_t clause_start = i;
+  while (clause_start > 0u) {
+    const char c = s[clause_start - 1u];
+    if (c == '\n' || c == '\r' || c == ',' || c == ';' || c == '?' || c == '!' ||
+        c == '|' || c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == '"') {
+      break;
+    }
+    if (c == '.' && clause_start < s.size() &&
+        is_space(static_cast<unsigned char>(s[clause_start]))) {
+      break;
+    }
+    --clause_start;
+  }
+  const std::string_view slice = s.substr(clause_start, i - clause_start);
+  std::vector<std::string_view> raw_words;
+  size_t p = 0u;
+  while (p < slice.size()) {
+    while (p < slice.size() &&
+           !(is_alnum(static_cast<unsigned char>(slice[p])) || slice[p] == '_' ||
+             slice[p] == '-')) {
+      ++p;
+    }
+    const size_t ws = p;
+    while (p < slice.size() &&
+           (is_alnum(static_cast<unsigned char>(slice[p])) || slice[p] == '_' ||
+            slice[p] == '-')) {
+      ++p;
+    }
+    if (p > ws) raw_words.push_back(slice.substr(ws, p - ws));
+  }
+  std::vector<std::string_view> kept_rev;
+  for (size_t ri = raw_words.size(); ri > 0u; --ri) {
+    const std::string_view w = raw_words[ri - 1u];
+    const std::string low = ascii_lower(w);
+    if (is_threshold && is_clause_stop_word(low)) break;
+    if (is_pure_number_word(low)) continue;
+    if (is_threshold && is_glue_word(low)) continue;
+    bool has_alnum = false;
+    for (unsigned char c : low) {
+      if (is_alnum(c)) {
+        has_alnum = true;
+        break;
+      }
+    }
+    if (!has_alnum) continue;
+    if (key_tokens(w, is_threshold).empty()) continue;
+    kept_rev.push_back(w);
+    if (kept_rev.size() >= 4u) break;
+  }
+  if (kept_rev.empty()) return {{}, {}};
+  std::string phrase;
+  for (size_t ri = kept_rev.size(); ri > 0u; --ri) {
+    if (!phrase.empty()) phrase.push_back(' ');
+    phrase.append(kept_rev[ri - 1u]);
+  }
+  return {normalize_display_key(phrase), key_tokens(phrase, is_threshold)};
+}
+
+inline void push_measurement(std::vector<Measurement>& out, std::string norm_key,
+                             std::vector<std::string> tokens, double value, Unit unit) {
+  if (out.size() >= 64u || norm_key.empty() || tokens.empty()) return;
+  out.push_back({std::move(norm_key), std::move(tokens), value, unit});
+}
+
+inline std::vector<std::string_view> split_lines(std::string_view s) {
+  std::vector<std::string_view> lines;
+  size_t pos = 0u;
+  while (pos <= s.size()) {
+    const size_t nl = s.find('\n', pos);
+    std::string_view line = (nl == std::string_view::npos) ? s.substr(pos) : s.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1u);
+    lines.push_back(line);
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1u;
+  }
+  return lines;
+}
+
+inline std::vector<Measurement> extract_state_measurements(std::string_view state) {
+  std::vector<Measurement> out;
+  const size_t n = state.size();
+
+  // 1. JSON `"key": value` (numeric or quoted numeric+unit).
+  size_t i = 0u;
+  while (i < n) {
+    if (state[i] == '"') {
+      const size_t ks = i + 1u;
+      size_t ke = ks;
+      while (ke < n && state[ke] != '"' && state[ke] != '\n' && state[ke] != '\r') {
+        if (state[ke] == '\\' && ke + 1u < n) ke += 2u;
+        else ++ke;
+      }
+      if (ke < n && state[ke] == '"' && ke > ks && (ke - ks) <= 80u) {
+        size_t p = ke + 1u;
+        while (p < n && (state[p] == ' ' || state[p] == '\t')) ++p;
+        if (p < n && state[p] == ':') {
+          ++p;
+          while (p < n && (state[p] == ' ' || state[p] == '\t')) ++p;
+          const std::string_view key_raw = state.substr(ks, ke - ks);
+          std::string norm_key = normalize_display_key(key_raw);
+          auto tokens = key_tokens(key_raw, false);
+          if (p < n && state[p] == '"') {
+            const size_t vs = p + 1u;
+            size_t ve = vs;
+            while (ve < n && state[ve] != '"' && state[ve] != '\n') ++ve;
+            if (ve < n && state[ve] == '"') {
+              double v = 0.0;
+              Unit u{};
+              if (parse_strict_measurement(state.substr(vs, ve - vs), v, u)) {
+                push_measurement(out, std::move(norm_key), std::move(tokens), v, u);
+              }
+              i = ve + 1u;
+              continue;
+            }
+          } else {
+            double v = 0.0;
+            Unit u{};
+            size_t end = 0u;
+            if (parse_num_and_unit(state, p, true, v, u, end)) {
+              if (end >= n || state[end] == ',' || state[end] == '}' || state[end] == ']' ||
+                  state[end] == ')' || state[end] == ';' || state[end] == ' ' ||
+                  state[end] == '\t' || state[end] == '\r' || state[end] == '\n') {
+                push_measurement(out, std::move(norm_key), std::move(tokens), v, u);
+                i = end;
+                continue;
+              }
+            }
+          }
+        }
+        i = ke + 1u;
+        continue;
+      }
+    }
+    ++i;
+  }
+
+  // 2. Markdown table rows (`| key | 14.5 days |`).
+  const auto lines = split_lines(state);
+  for (const auto line : lines) {
+    if (line.find('|') == std::string_view::npos) continue;
+    std::vector<std::string_view> cells;
+    size_t pos = 0u;
+    while (pos <= line.size()) {
+      const size_t bar = line.find('|', pos);
+      const std::string_view raw =
+          (bar == std::string_view::npos) ? line.substr(pos) : line.substr(pos, bar - pos);
+      const std::string_view tr = trim_ascii(raw);
+      if (!tr.empty()) cells.push_back(tr);
+      if (bar == std::string_view::npos) break;
+      pos = bar + 1u;
+    }
+    if (cells.size() < 2u) continue;
+    bool is_sep = true;
+    for (const auto c : cells) {
+      for (char ch : c) {
+        if (ch != '-' && ch != ':' && ch != ' ') {
+          is_sep = false;
+          break;
+        }
+      }
+      if (!is_sep) break;
+    }
+    if (is_sep) continue;
+    for (size_t ci = 0u; ci + 1u < cells.size(); ++ci) {
+      double dummy_v = 0.0;
+      Unit dummy_u{};
+      if (parse_strict_measurement(cells[ci], dummy_v, dummy_u)) continue;
+      double v = 0.0;
+      Unit u{};
+      if (parse_strict_measurement(cells[ci + 1u], v, u)) {
+        push_measurement(out, normalize_display_key(cells[ci]), key_tokens(cells[ci], false), v, u);
+      }
+    }
+  }
+
+  // 3. Inline `key: value [unit]` and `key=value [unit]`.
+  for (const auto line : lines) {
+    const size_t ln = line.size();
+    size_t p = 0u;
+    while (p < ln) {
+      const char c = line[p];
+      if (c == ':' || c == '=') {
+        if (c == '=') {
+          const char prev = (p > 0u) ? line[p - 1u] : '\0';
+          const char next = (p + 1u < ln) ? line[p + 1u] : '\0';
+          if (prev == '<' || prev == '>' || prev == '=' || prev == '!' || next == '=') {
+            ++p;
+            continue;
+          }
+        }
+        size_t prev_ns = p;
+        while (prev_ns > 0u && (line[prev_ns - 1u] == ' ' || line[prev_ns - 1u] == '\t')) --prev_ns;
+        if (prev_ns > 0u && line[prev_ns - 1u] == '"') {
+          ++p;
+          continue;
+        }
+        double v = 0.0;
+        Unit u{};
+        size_t end = 0u;
+        if (parse_num_and_unit(line, p + 1u, true, v, u, end)) {
+          if (end >= ln || !is_word(static_cast<unsigned char>(line[end]))) {
+            auto [norm_key, tokens] = extract_preceding_key(line, p, false);
+            push_measurement(out, std::move(norm_key), std::move(tokens), v, u);
+            p = end;
+            continue;
+          }
+        }
+      }
+      ++p;
+    }
+  }
+  return out;
+}
+
+inline bool match_word_op(std::string_view low, size_t pos, size_t& out_len,
+                          bool& out_is_between, CmpOp& out_op) noexcept {
+  if (pos > 0u && is_word(static_cast<unsigned char>(low[pos - 1u]))) return false;
+  struct WordOp {
+    std::string_view pat;
+    bool is_between;
+    CmpOp op;
+  };
+  static constexpr WordOp kWordOps[] = {
+      {"no more than", false, CmpOp::Le},
+      {"no less than", false, CmpOp::Ge},
+      {"greater than", false, CmpOp::Gt},
+      {"less than", false, CmpOp::Lt},
+      {"more than", false, CmpOp::Gt},
+      {"exceeding", false, CmpOp::Gt},
+      {"at most", false, CmpOp::Le},
+      {"at least", false, CmpOp::Ge},
+      {"maximum", false, CmpOp::Le},
+      {"minimum", false, CmpOp::Ge},
+      {"between", true, CmpOp::Le},
+      {"exceeds", false, CmpOp::Gt},
+      {"exceed", false, CmpOp::Gt},
+      {"within", false, CmpOp::Le},
+      {"under", false, CmpOp::Lt},
+      {"below", false, CmpOp::Lt},
+      {"above", false, CmpOp::Gt},
+      {"over", false, CmpOp::Gt},
+      {"max", false, CmpOp::Le},
+      {"min", false, CmpOp::Ge},
+  };
+  for (const auto& entry : kWordOps) {
+    const size_t plen = entry.pat.size();
+    if (pos + plen <= low.size() && low.substr(pos, plen) == entry.pat) {
+      if (pos + plen >= low.size() || !is_word(static_cast<unsigned char>(low[pos + plen]))) {
+        out_len = plen;
+        out_is_between = entry.is_between;
+        out_op = entry.op;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline void extract_thresholds_from_text(std::string_view text, std::vector<Threshold>& out) {
+  for (const auto line : split_lines(text)) {
+    const std::string low = ascii_lower(line);
+    const size_t ln = low.size();
+    size_t p = 0u;
+    while (p < ln) {
+      size_t op_len = 0u;
+      bool matched = false;
+      bool is_between = false;
+      CmpOp op = CmpOp::Le;
+      if (p + 2u <= ln && low.substr(p, 2u) == "<=") {
+        matched = true;
+        op_len = 2u;
+        op = CmpOp::Le;
+      } else if (p + 2u <= ln && low.substr(p, 2u) == ">=") {
+        matched = true;
+        op_len = 2u;
+        op = CmpOp::Ge;
+      } else if (low[p] == '<') {
+        if (p + 1u < ln &&
+            ((low[p + 1u] >= 'a' && low[p + 1u] <= 'z') ||
+             (low[p + 1u] >= 'A' && low[p + 1u] <= 'Z'))) {
+          ++p;
+          continue;
+        }
+        matched = true;
+        op_len = 1u;
+        op = CmpOp::Lt;
+      } else if (low[p] == '>') {
+        if (p > 0u && (low[p - 1u] == '-' || low[p - 1u] == '=')) {
+          ++p;
+          continue;
+        }
+        matched = true;
+        op_len = 1u;
+        op = CmpOp::Gt;
+      } else if (match_word_op(low, p, op_len, is_between, op)) {
+        matched = true;
+      }
+
+      if (!matched) {
+        ++p;
+        continue;
+      }
+      size_t after = p + op_len;
+      while (after < ln && (low[after] == ' ' || low[after] == '\t')) ++after;
+      if (after < ln && (low[after] == ':' || low[after] == '=')) ++after;
+      auto [norm_key, tokens] = extract_preceding_key(line, p, true);
+      if (norm_key.empty() || tokens.empty()) {
+        p += op_len;
+        continue;
+      }
+      if (!is_between) {
+        double v = 0.0;
+        Unit u{};
+        size_t end = 0u;
+        if (parse_num_and_unit(line, after, true, v, u, end)) {
+          out.push_back({std::move(norm_key), std::move(tokens), op, v, u});
+          p = end;
+          continue;
+        }
+      } else {
+        double v1 = 0.0;
+        Unit u1{};
+        size_t mid = 0u;
+        if (parse_num_and_unit(line, after, true, v1, u1, mid)) {
+          size_t q = mid;
+          while (q < ln && (low[q] == ' ' || low[q] == '\t')) ++q;
+          if (q + 3u <= ln && low.substr(q, 3u) == "and" &&
+              (q + 3u >= ln || !is_word(static_cast<unsigned char>(low[q + 3u])))) {
+            double v2 = 0.0;
+            Unit u2{};
+            size_t end = 0u;
+            if (parse_num_and_unit(line, q + 3u, true, v2, u2, end)) {
+              if (u1.family == UnitFamily::None && u2.family != UnitFamily::None) u1 = u2;
+              out.push_back({norm_key, tokens, CmpOp::Ge, v1, u1});
+              out.push_back({std::move(norm_key), std::move(tokens), CmpOp::Le, v2, u2});
+              p = end;
+              continue;
+            }
+          }
+        }
+      }
+      p += op_len;
+    }
+  }
+}
+
+inline bool convert_state_to_thresh_unit(const Measurement& m, const Threshold& th,
+                                         double& out_val) noexcept {
+  if (m.unit.family == th.unit.family) {
+    out_val = m.value * (m.unit.scale / th.unit.scale);
+    return true;
+  }
+  if (m.unit.family == UnitFamily::None && th.unit.family == UnitFamily::Pct &&
+      m.value >= 0.0 && m.value <= 1.0) {
+    out_val = m.value * 100.0;
+    return true;
+  }
+  if (m.unit.family == UnitFamily::Pct && th.unit.family == UnitFamily::None &&
+      th.value >= 0.0 && th.value <= 1.0) {
+    out_val = m.value * 0.01;
+    return true;
+  }
+  return false;
+}
+
+inline std::string format_num(double v) {
+  const double val = (std::fabs(v) < 1e-12) ? 0.0 : v;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.6f", val);
+  std::string s(buf);
+  if (s.find('.') != std::string::npos) {
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+  }
+  return (s == "-0") ? std::string("0") : s;
+}
+
+inline std::string format_signed(double v) {
+  if (std::fabs(v) < 1e-9) return "0";
+  if (v > 0.0) return "+" + format_num(v);
+  return "-" + format_num(-v);
+}
+
+}  // namespace compare_detail
+
+// Extract up to 12 deterministic, sorted, domain-agnostic `[COMPARE]` numeric-comparison facts
+// matching Rust `wave2.rs::extract_compare_facts` byte-for-byte.
+[[nodiscard]] inline std::string extract_compare_facts(
+    std::string_view state,
+    std::string_view ask,
+    const std::vector<std::pair<std::string, std::string>>& options) {
+  const auto measurements = compare_detail::extract_state_measurements(state);
+  if (measurements.empty()) return {};
+
+  std::vector<compare_detail::Threshold> thresholds;
+  compare_detail::extract_thresholds_from_text(ask, thresholds);
+  for (const auto& [k, desc] : options) {
+    (void)k;
+    if (!desc.empty()) compare_detail::extract_thresholds_from_text(desc, thresholds);
+  }
+  if (thresholds.empty()) return {};
+
+  struct MatchScore {
+    uint8_t exact{0};
+    size_t overlap_cnt{0};
+    size_t overlap_len{0};
+    int64_t neg_extra{0};
+    bool operator>(const MatchScore& o) const noexcept {
+      if (exact != o.exact) return exact > o.exact;
+      if (overlap_cnt != o.overlap_cnt) return overlap_cnt > o.overlap_cnt;
+      if (overlap_len != o.overlap_len) return overlap_len > o.overlap_len;
+      return neg_extra > o.neg_extra;
+    }
+    bool operator==(const MatchScore& o) const noexcept {
+      return exact == o.exact && overlap_cnt == o.overlap_cnt &&
+             overlap_len == o.overlap_len && neg_extra == o.neg_extra;
+    }
+  };
+
+  std::set<std::string> facts;
+  for (const auto& th : thresholds) {
+    bool has_best = false;
+    MatchScore best_score{};
+    size_t best_mi = 0u;
+    double best_state_in_t = 0.0;
+    for (size_t mi = 0u; mi < measurements.size(); ++mi) {
+      const auto& m = measurements[mi];
+      double state_in_t = 0.0;
+      if (!compare_detail::convert_state_to_thresh_unit(m, th, state_in_t)) continue;
+      const uint8_t exact = (m.norm_key == th.norm_key) ? 1u : 0u;
+      size_t overlap_cnt = 0u;
+      size_t overlap_len = 0u;
+      for (const auto& t : th.tokens) {
+        if (std::find(m.tokens.begin(), m.tokens.end(), t) != m.tokens.end()) {
+          ++overlap_cnt;
+          overlap_len += t.size();
+        }
+      }
+      if (exact == 0u && overlap_cnt == 0u) continue;
+      const int64_t extra = (m.tokens.size() > overlap_cnt)
+                                ? static_cast<int64_t>(m.tokens.size() - overlap_cnt)
+                                : 0;
+      const MatchScore sc{exact, overlap_cnt, overlap_len, -extra};
+      const bool replace =
+          !has_best || sc > best_score ||
+          (sc == best_score &&
+           (m.norm_key < measurements[best_mi].norm_key ||
+            (m.norm_key == measurements[best_mi].norm_key && mi < best_mi)));
+      if (replace) {
+        has_best = true;
+        best_score = sc;
+        best_mi = mi;
+        best_state_in_t = state_in_t;
+      }
+    }
+    if (!has_best) continue;
+    const auto& m = measurements[best_mi];
+    const double raw_diff = best_state_in_t - th.value;
+    const double eps = 1e-9 * std::max({std::fabs(best_state_in_t), std::fabs(th.value), 1.0});
+    const char* rel = "EQUAL";
+    double diff = 0.0;
+    if (std::fabs(raw_diff) <= eps) {
+      rel = "EQUAL";
+      diff = 0.0;
+    } else if (raw_diff < 0.0) {
+      rel = "LESS";
+      diff = raw_diff;
+    } else {
+      rel = "GREATER";
+      diff = raw_diff;
+    }
+    bool pass = false;
+    switch (th.op) {
+      case compare_detail::CmpOp::Lt: pass = (raw_diff < -eps); break;
+      case compare_detail::CmpOp::Le: pass = (raw_diff <= eps); break;
+      case compare_detail::CmpOp::Gt: pass = (raw_diff > eps); break;
+      case compare_detail::CmpOp::Ge: pass = (raw_diff >= -eps); break;
+    }
+    std::string line = "[COMPARE] " + m.norm_key + ": " +
+                       compare_detail::format_num(m.value) + m.unit.label + " vs " +
+                       compare_detail::op_str(th.op) + " " +
+                       compare_detail::format_num(th.value) + th.unit.label + " => " +
+                       rel + " (" + compare_detail::format_signed(diff) + th.unit.label +
+                       "; " + (pass ? "PASS" : "FAIL") + ")";
+    facts.insert(std::move(line));
+  }
+  if (facts.empty()) return {};
+  std::string out;
+  size_t count = 0u;
+  for (const auto& f : facts) {
+    if (count >= kCompareFactsMax) break;
+    if (count > 0u) out.push_back('\n');
+    out.append(f);
+    ++count;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string append_compare_facts_to_state(
+    std::string_view state,
+    std::string_view ask,
+    const std::vector<std::pair<std::string, std::string>>& options) {
+  const std::string facts = extract_compare_facts(state, ask, options);
+  if (facts.empty()) return std::string(state);
+  if (state.empty()) return facts;
+  std::string out;
+  out.reserve(state.size() + 2u + facts.size());
+  out.append(state);
+  out.append("\n\n");
+  out.append(facts);
+  return out;
 }
 
 }  // namespace kps::keel::gemma4

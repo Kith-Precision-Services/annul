@@ -665,6 +665,14 @@ class Gemma4Engine {
       }
     }
 
+    // Load optional Wave-2 deterministic `[COMPARE]` numeric-comparison substrate flag.
+    compare_facts_on_ = false;
+    if (const auto* cf_on = archive.find_tensor("compare_facts_on")) {
+      float flag = 0.0f;
+      if (!cf_on->read_scalar_f32(flag, err)) return false;
+      compare_facts_on_ = std::isfinite(flag) && flag >= 0.5f;
+    }
+
     // Load 35 decoder layers.
     layers_.resize(static_cast<size_t>(arch_.num_hidden_layers));
     for (int32_t i = 0; i < arch_.num_hidden_layers; ++i) {
@@ -1002,6 +1010,7 @@ class Gemma4Engine {
   [[nodiscard]] bool has_choice_lm() const noexcept { return has_choice_lm_; }
   [[nodiscard]] bool has_choice_span() const noexcept { return choice_span_.active; }
   [[nodiscard]] bool has_xval_num() const noexcept { return xval_num_.active; }
+  [[nodiscard]] bool has_compare_facts() const noexcept { return compare_facts_on_; }
   [[nodiscard]] const ChoiceSpanWeights& choice_span_weights() const noexcept {
     return choice_span_;
   }
@@ -5562,6 +5571,7 @@ class Gemma4Engine {
   float choice_tau_ = 1.0f;
   ChoiceSpanWeights choice_span_{};
   XvalNumWeights xval_num_{};
+  bool compare_facts_on_ = false;
 
   std::vector<LayerWeights> layers_;
   Buffer rope_slide_buf_;

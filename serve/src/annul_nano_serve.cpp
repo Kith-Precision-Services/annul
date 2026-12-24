@@ -97,6 +97,9 @@ void print_usage(const char* argv0) {
       << "  --abstain-threshold <f64>      Optional choice abstain threshold in [0.0, 1.0]\n"
       << "  --think-tokens <N>             System-1.5 short-thought budget 0..128 (default: 0, fast path only)\n"
       << "  --think-margin <f64>           Skip thinking when top1-top2 >= margin, in [0.0, 1.0] (default: 0.0)\n"
+      << "  --compare-facts                Append deterministic [COMPARE] numeric-comparison facts to state\n"
+      << "  --choice-rev-margin <f64>      Run reversed-option T=1 pass & average logits when top1-top2 < margin (default: 0.0)\n"
+      << "  --fewshot-debias-gamma <f64>   Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
       << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
       << "  --require-auth-scope           Enforce HMAC scope auth before prefix-cache lookup\n"
       << "  --scope-hmac-key <hex_or_env>  HMAC key (hex, env:VAR, or env var name; fallback ANNUL_SCOPE_HMAC_KEY)\n"
@@ -353,6 +356,26 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.default_think_margin = d;
+    } else if (arg == "--compare-facts") {
+      opts.srv.compare_facts = true;
+    } else if (arg == "--choice-rev-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --choice-rev-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.choice_rev_margin = d;
+    } else if (arg == "--fewshot-debias-gamma") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 2.0) {
+        err = "invalid --fewshot-debias-gamma (expected float in [0.0, 2.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_debias_gamma = d;
     } else if (arg == "--require-auth-scope") {
       opts.srv.require_authenticated_scope = true;
     } else if (arg == "--scope-hmac-key") {
