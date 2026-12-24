@@ -116,7 +116,43 @@ struct Gemma4SlotCheckpoint {
   int32_t seq_len = 0;
   uint64_t scope_id = 0u;
   std::vector<std::vector<uint8_t>> swa_ring_backups;
+  std::vector<uint32_t> token_history;
 };
+
+// Deterministic `engram.v1` host-RAM multi-head bigram/trigram hashing matching
+// `incubator/src/nano/engram.rs` byte-for-byte.
+struct EngramTriple {
+  uint32_t prev2 = 0u;
+  uint32_t prev1 = 0u;
+  uint32_t cur = 0u;
+  int32_t abs_pos = 0;
+};
+
+static constexpr int32_t kEngramHeads = 4;
+static constexpr int32_t kEngramHeadDim = 64;
+static constexpr int32_t kEngramDim = kEngramHeads * kEngramHeadDim;  // 256
+static constexpr uint64_t kEngramSeeds[4] = {
+    0x1111222233334444ULL, 0x5555666677778888ULL,
+    0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL};
+static constexpr uint64_t kEngramM1 = 0x9E3779B97F4A7C15ULL;
+static constexpr uint64_t kEngramM2 = 0xBF58476D1CE4E5B9ULL;
+static constexpr uint64_t kEngramM3 = 0x517CC1B727220A95ULL;
+static constexpr uint64_t kEngramMix = 0x94D049BB133111EBULL;
+
+[[nodiscard]] inline size_t engram_hash2(uint32_t a, uint32_t b, uint64_t seed,
+                                         size_t buckets) noexcept {
+  const uint64_t x =
+      ((uint64_t(a) * kEngramM1) ^ (uint64_t(b) * kEngramM2) ^ seed) * kEngramMix;
+  return static_cast<size_t>(x >> 32) % buckets;
+}
+
+[[nodiscard]] inline size_t engram_hash3(uint32_t a, uint32_t b, uint32_t c, uint64_t seed,
+                                         size_t buckets) noexcept {
+  const uint64_t x =
+      ((uint64_t(a) * kEngramM1) ^ (uint64_t(b) * kEngramM2) ^
+       (uint64_t(c) * kEngramM3) ^ seed) * kEngramMix;
+  return static_cast<size_t>(x >> 32) % buckets;
+}
 
 // Build split-half RoPE table [max_seq, hd] packed as [cos(0..hd/2-1), sin(0..hd/2-1)].
 // Pairs dimension i with i + hd/2 for i in [0, floor(partial_rotary_factor * hd / 2)),
@@ -586,6 +622,42 @@ class Gemma4Engine {
       } else {
         lw.layer_scalar = 1.0f;
       }
+
+      // Optional `engram.v1` conditional memory hook (host-RAM mmap table, 0 GPU VRAM).
+      const std::string epfx = "engram.l" + std::to_string(i) + ".";
+      if (const auto* tbl_tv = archive.find_tensor(epfx + "table")) {
+        const auto* wk_tv = archive.find_tensor(epfx + "w_k");
+        const auto* wv_tv = archive.find_tensor(epfx + "w_v");
+        const auto* qn_tv = archive.find_tensor(epfx + "q_norm");
+        const auto* kn_tv = archive.find_tensor(epfx + "k_norm");
+        if (wk_tv && wv_tv && qn_tv && kn_tv) {
+          if (tbl_tv->shape.size() != 2u ||
+              tbl_tv->shape[1] != static_cast<size_t>(kEngramHeadDim) ||
+              tbl_tv->shape[0] == 0u ||
+              (tbl_tv->shape[0] % static_cast<size_t>(kEngramHeads)) != 0u) {
+            err = "Gemma4Engine: invalid " + epfx + "table shape";
+            return false;
+          }
+          lw.engram.table_tv = tbl_tv;
+          lw.engram.buckets = tbl_tv->shape[0] / static_cast<size_t>(kEngramHeads);
+          if (!wk_tv->read_f32(lw.engram.w_k, err) ||
+              !wv_tv->read_f32(lw.engram.w_v, err) ||
+              !qn_tv->read_f32(lw.engram.q_norm, err) ||
+              !kn_tv->read_f32(lw.engram.k_norm, err)) {
+            return false;
+          }
+          const size_t h_sz = static_cast<size_t>(arch_.hidden_size);
+          if (lw.engram.w_k.size() != h_sz * static_cast<size_t>(kEngramDim) ||
+              lw.engram.w_v.size() != h_sz * static_cast<size_t>(kEngramDim) ||
+              lw.engram.q_norm.size() != h_sz ||
+              lw.engram.k_norm.size() != h_sz) {
+            err = "Gemma4Engine: invalid " + epfx + " gate weight dimensions";
+            return false;
+          }
+          lw.engram.active = true;
+          vram_.host_mapped_bytes += tbl_tv->n_bytes;
+        }
+      }
     }
 
     // Build & upload RoPE tables up to max_full_ctx (capped to max_position_embeddings).
@@ -849,6 +921,7 @@ class Gemma4Engine {
     auto& sl = slots_[static_cast<size_t>(slot)];
     std::lock_guard<std::mutex> lk(sl.mu);
     sl.seq_len = 0;
+    sl.token_history.clear();
     if (opts_.elastic_global_kv) reset_full(sl);
   }
 
@@ -870,6 +943,9 @@ class Gemma4Engine {
     std::lock_guard<std::mutex> lk(sl.mu);
     if (!can_truncate_slot_seq_len(sl.seq_len, new_seq_len)) return false;
     sl.seq_len = new_seq_len;
+    if (sl.token_history.size() > static_cast<size_t>(new_seq_len)) {
+      sl.token_history.resize(static_cast<size_t>(new_seq_len));
+    }
     return true;
   }
 
@@ -882,6 +958,7 @@ class Gemma4Engine {
     cp.generation = sl.generation;
     cp.seq_len = sl.seq_len;
     cp.scope_id = scope_id;
+    cp.token_history = sl.token_history;
     if (sl.seq_len > 0) {
 #if ANNUL_HAS_GEMMA4_GPU_RT
       if (is_gpu_rt() && gpu_rt_) {
@@ -925,6 +1002,7 @@ class Gemma4Engine {
       return false;
     }
     sl.seq_len = cp.seq_len;
+    sl.token_history = cp.token_history;
     if (cp.seq_len > 0) {
 #if ANNUL_HAS_GEMMA4_GPU_RT
       if (is_gpu_rt() && gpu_rt_) {
@@ -1063,6 +1141,12 @@ class Gemma4Engine {
       if (opts_.elastic_global_kv && !grow_full(sl, size_t(pos_start) + cur_m, err))
         return false;
 
+      if (sl.token_history.size() != static_cast<size_t>(pos_start)) {
+        sl.token_history.resize(static_cast<size_t>(pos_start), 0u);
+      }
+      sl.token_history.insert(sl.token_history.end(), token_ids + offset,
+                              token_ids + offset + cur_m);
+
       if (!run_subchunk(
               sl,
               token_ids + offset,
@@ -1073,6 +1157,7 @@ class Gemma4Engine {
               eff_passes,
               out,
               err)) {
+        sl.token_history.resize(static_cast<size_t>(pos_start));
         return false;
       }
       sl.seq_len += static_cast<int32_t>(cur_m);
@@ -1276,6 +1361,16 @@ class Gemma4Engine {
     bool is_f16 = false;
   };
 
+  struct EngramSiteWeights {
+    bool active = false;
+    size_t buckets = 0u;
+    const Gemma4TensorView* table_tv = nullptr;
+    std::vector<float> w_k;
+    std::vector<float> w_v;
+    std::vector<float> q_norm;
+    std::vector<float> k_norm;
+  };
+
   struct LayerWeights {
     bool is_full = false;
     bool is_kv_shared = false;
@@ -1298,6 +1393,7 @@ class Gemma4Engine {
     WeightMat ple_proj;
     Buffer post_ple_ln;
     float layer_scalar = 1.0f;
+    EngramSiteWeights engram;
   };
 
   struct SlotScratch {
@@ -1344,6 +1440,7 @@ class Gemma4Engine {
     size_t full_capacity = 0;
     size_t full_bytes = 0;
     int32_t seq_len = 0;
+    std::vector<uint32_t> token_history;
     std::vector<Buffer> slide_pools;
     std::vector<Buffer> full_pools;
 #if ANNUL_HAS_GEMMA4_GPU_RT
@@ -1844,6 +1941,94 @@ class Gemma4Engine {
     }
   }
 
+  // Apply `engram.v1` context-aware gated residual directly on host f32 hidden states `[M, h]`.
+  // Shared bit-exact implementation across CPU, Vulkan, and shared-prefix batching.
+  bool apply_engram_triples_host(
+      float* h_io,
+      const EngramTriple* triples,
+      int32_t M,
+      const EngramSiteWeights& eg,
+      int32_t h,
+      float eps,
+      std::string& err) const {
+    if (!eg.active || M <= 0) return true;
+    const size_t um = static_cast<size_t>(M);
+    const size_t buckets = eg.buckets;
+    std::vector<uint32_t> row_ids(um * static_cast<size_t>(kEngramHeads));
+    for (size_t m = 0; m < um; ++m) {
+      const auto& tr = triples[m];
+      const size_t b0 = engram_hash2(tr.prev1, tr.cur, kEngramSeeds[0], buckets);
+      const size_t b1 = engram_hash2(tr.prev1, tr.cur, kEngramSeeds[1], buckets);
+      const size_t b2 = engram_hash3(tr.prev2, tr.prev1, tr.cur, kEngramSeeds[2], buckets);
+      const size_t b3 = engram_hash3(tr.prev2, tr.prev1, tr.cur, kEngramSeeds[3], buckets);
+      row_ids[m * 4u + 0u] = static_cast<uint32_t>(b0);
+      row_ids[m * 4u + 1u] = static_cast<uint32_t>(buckets + b1);
+      row_ids[m * 4u + 2u] = static_cast<uint32_t>(2u * buckets + b2);
+      row_ids[m * 4u + 3u] = static_cast<uint32_t>(3u * buckets + b3);
+    }
+    std::vector<float> e_all(um * static_cast<size_t>(kEngramDim));
+    if (!eg.table_tv->gather_rows_f32(
+            row_ids.data(), row_ids.size(), static_cast<size_t>(kEngramHeadDim), 1.0f,
+            e_all.data(), err)) {
+      return false;
+    }
+    const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(h));
+    std::vector<float> k_raw(static_cast<size_t>(h));
+    for (size_t m = 0; m < um; ++m) {
+      float* e = e_all.data() + m * static_cast<size_t>(kEngramDim);
+      if (triples[m].abs_pos <= 0) {
+        std::fill(e, e + kEngramDim, 0.0f);
+      } else if (triples[m].abs_pos == 1) {
+        std::fill(e + 2 * kEngramHeadDim, e + kEngramDim, 0.0f);
+      }
+      float* hr = h_io + m * static_cast<size_t>(h);
+      double sum_h2 = 0.0;
+      for (int32_t d = 0; d < h; ++d) sum_h2 += double(hr[d]) * double(hr[d]);
+      const float inv_rms_h = 1.0f / std::sqrt(static_cast<float>(sum_h2 / double(h)) + eps);
+
+      double sum_k2 = 0.0;
+      for (int32_t d = 0; d < h; ++d) {
+        const float* wk = eg.w_k.data() + static_cast<size_t>(d) * static_cast<size_t>(kEngramDim);
+        float acc = 0.0f;
+        for (int32_t j = 0; j < kEngramDim; ++j) acc += e[j] * wk[j];
+        k_raw[static_cast<size_t>(d)] = acc;
+        sum_k2 += double(acc) * double(acc);
+      }
+      const float inv_rms_k = 1.0f / std::sqrt(static_cast<float>(sum_k2 / double(h)) + eps);
+
+      double dot = 0.0;
+      for (int32_t d = 0; d < h; ++d) {
+        const float qh = hr[d] * inv_rms_h * eg.q_norm[static_cast<size_t>(d)];
+        const float ke = k_raw[static_cast<size_t>(d)] * inv_rms_k * eg.k_norm[static_cast<size_t>(d)];
+        dot += double(qh) * double(ke);
+      }
+      const float gate = 1.0f / (1.0f + std::exp(-static_cast<float>(dot) * inv_sqrt_h));
+
+      for (int32_t d = 0; d < h; ++d) {
+        const float* wv = eg.w_v.data() + static_cast<size_t>(d) * static_cast<size_t>(kEngramDim);
+        float acc = 0.0f;
+        for (int32_t j = 0; j < kEngramDim; ++j) acc += e[j] * wv[j];
+        hr[d] += gate * acc;
+      }
+    }
+    return true;
+  }
+
+  static void build_slot_engram_triples(
+      const std::vector<uint32_t>& history,
+      int32_t pos_start,
+      int32_t M,
+      std::vector<EngramTriple>& out) {
+    out.resize(static_cast<size_t>(M));
+    for (int32_t m = 0; m < M; ++m) {
+      const int32_t p = pos_start + m;
+      const uint32_t cur = (p >= 0 && static_cast<size_t>(p) < history.size()) ? history[static_cast<size_t>(p)] : 0u;
+      const uint32_t p1 = (p >= 1 && static_cast<size_t>(p - 1) < history.size()) ? history[static_cast<size_t>(p - 1)] : 0u;
+      const uint32_t p2 = (p >= 2 && static_cast<size_t>(p - 2) < history.size()) ? history[static_cast<size_t>(p - 2)] : 0u;
+      out[static_cast<size_t>(m)] = {p2, p1, cur, p};
+    }
+  }
+
   void cpu_run_layer(
       SlotState& sl,
       int32_t layer_idx,
@@ -1861,6 +2046,13 @@ class Gemma4Engine {
     const auto& layout = lw.is_full ? full_page_layout_ : slide_page_layout_;
     const int32_t ring = lw.is_full ? 0 : slot_ring_tokens_;
     const int32_t swa = lw.is_full ? 0 : arch_.sliding_window;
+
+    if (lw.engram.active) {
+      std::vector<EngramTriple> triples;
+      build_slot_engram_triples(sl.token_history, pos_start, M, triples);
+      std::string eerr;
+      (void)apply_engram_triples_host(sl.sc.h.f32_mut(), triples.data(), M, lw.engram, h, eps, eerr);
+    }
 
     // 1. Attention
     detail::rmsnorm_f32_host(sl.sc.h.f32(), lw.input_ln.bf16(), sl.sc.norm.f32_mut(), M, h, eps);
@@ -2385,6 +2577,29 @@ class Gemma4Engine {
         }
 
         for (int32_t i = 0; i < first_shared; ++i) {
+          if (layers_[static_cast<size_t>(i)].engram.active) {
+            std::vector<EngramTriple> triples(static_cast<size_t>(M));
+            for (int32_t m = 0; m < M; ++m) {
+              const int32_t loc = static_cast<int32_t>(offset) + m;
+              const int32_t p = prefix_len + loc;
+              auto tok_at = [&](int32_t ap) -> uint32_t {
+                if (ap < 0) return 0u;
+                if (ap < prefix_len) {
+                  return (static_cast<size_t>(ap) < sl.token_history.size())
+                             ? sl.token_history[static_cast<size_t>(ap)]
+                             : 0u;
+                }
+                const size_t li = static_cast<size_t>(ap - prefix_len);
+                return (li < t.n_tokens) ? t.token_ids[li] : 0u;
+              };
+              triples[static_cast<size_t>(m)] = {tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+            }
+            if (!apply_engram_triples_host(sl.sc.h.f32_mut(), triples.data(), M,
+                                           layers_[static_cast<size_t>(i)].engram, h,
+                                           arch_.rms_norm_eps, err)) {
+              return false;
+            }
+          }
           cpu_run_layer_shared_prefix(sl, tail_slide_pools, tail_full_pools, i, M, prefix_len,
                                       static_cast<int32_t>(offset), 0);
         }
@@ -2397,8 +2612,27 @@ class Gemma4Engine {
           }
           const int32_t local_up = static_cast<int32_t>(offset) + (M - 1);
           const int32_t ple_off = M - 1;
+          auto apply_cpu_upper_engram = [&](int32_t layer_i) -> bool {
+            if (!layers_[static_cast<size_t>(layer_i)].engram.active) return true;
+            const int32_t p = prefix_len + local_up;
+            auto tok_at = [&](int32_t ap) -> uint32_t {
+              if (ap < 0) return 0u;
+              if (ap < prefix_len) {
+                return (static_cast<size_t>(ap) < sl.token_history.size())
+                           ? sl.token_history[static_cast<size_t>(ap)]
+                           : 0u;
+              }
+              const size_t li = static_cast<size_t>(ap - prefix_len);
+              return (li < t.n_tokens) ? t.token_ids[li] : 0u;
+            };
+            const EngramTriple tr{tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+            return apply_engram_triples_host(sl.sc.h.f32_mut(), &tr, 1,
+                                             layers_[static_cast<size_t>(layer_i)].engram, h,
+                                             arch_.rms_norm_eps, err);
+          };
           if (loop_passes <= 1) {
             for (int32_t i = first_shared; i < n_l; ++i) {
+              if (!apply_cpu_upper_engram(i)) return false;
               cpu_run_layer_shared_prefix(sl, tail_slide_pools, tail_full_pools, i, 1, prefix_len,
                                           local_up, ple_off);
             }
@@ -2406,6 +2640,7 @@ class Gemma4Engine {
             const int32_t loop_s = arch_.upper_loop.start_layer;
             const int32_t loop_e = arch_.upper_loop.end_layer;
             for (int32_t i = first_shared; i < loop_s; ++i) {
+              if (!apply_cpu_upper_engram(i)) return false;
               cpu_run_layer_shared_prefix(sl, tail_slide_pools, tail_full_pools, i, 1, prefix_len,
                                           local_up, ple_off);
             }
@@ -2439,11 +2674,13 @@ class Gemma4Engine {
                 std::memcpy(sl.sc.h.f32_mut(), hi, static_cast<size_t>(h) * sizeof(float));
               }
               for (int32_t i = loop_s; i < loop_e; ++i) {
+                if (!apply_cpu_upper_engram(i)) return false;
                 cpu_run_layer_shared_prefix(sl, tail_slide_pools, tail_full_pools, i, 1, prefix_len,
                                             local_up, ple_off);
               }
             }
             for (int32_t i = loop_e; i < n_l; ++i) {
+              if (!apply_cpu_upper_engram(i)) return false;
               cpu_run_layer_shared_prefix(sl, tail_slide_pools, tail_full_pools, i, 1, prefix_len,
                                           local_up, ple_off);
             }
@@ -2901,6 +3138,29 @@ class Gemma4Engine {
         lw.is_full ? arch_.full_rope.partial_rotary_factor : arch_.sliding_rope.partial_rotary_factor;
     const uint32_t rot_dim =
         static_cast<uint32_t>(std::max(2, static_cast<int32_t>(std::lround(hd * p_rot))));
+
+    if (lw.engram.active) {
+      if (in_batch) {
+        if (!gpu_rt_->end_and_submit(err)) return false;
+        in_batch = false;
+        batch_ops = 0u;
+      }
+      const size_t h_bytes = static_cast<size_t>(mh) * sizeof(float);
+      if (sl.sc.vk_host_h.size() < static_cast<size_t>(mh)) {
+        sl.sc.vk_host_h.resize(static_cast<size_t>(mh));
+      }
+      if (!gpu_rt_->download(sl.sc.vk_host_h.data(), sl.sc.h.vk_buf, h_bytes, 0u, err)) {
+        return false;
+      }
+      std::vector<EngramTriple> triples;
+      build_slot_engram_triples(sl.token_history, pos_start, M, triples);
+      if (!apply_engram_triples_host(sl.sc.vk_host_h.data(), triples.data(), M, lw.engram, h, eps,
+                                     err) ||
+          !gpu_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(), h_bytes, 0u, err) ||
+          !vk_ensure_batch(in_batch, batch_ops, 30u, err)) {
+        return false;
+      }
+    }
 
     // 1. Attention
     if (!gpu_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &lw.input_ln.vk_buf,
@@ -4046,6 +4306,41 @@ class Gemma4Engine {
           }
 
           for (int32_t i = 0; i < first_shared; ++i) {
+            if (layers_[static_cast<size_t>(i)].engram.active) {
+              if (in_batch) {
+                if (!gpu_rt_->end_and_submit(err)) return false;
+                in_batch = false;
+                batch_ops = 0u;
+              }
+              const size_t h_bytes = cur_m * static_cast<size_t>(h) * sizeof(float);
+              if (!gpu_rt_->download(ws.host_h.data(), ws.h, h_bytes, 0u, err)) return false;
+              std::vector<EngramTriple> triples(cur_m);
+              for (size_t m = 0; m < cur_m; ++m) {
+                const size_t gi = c_start + m;
+                const size_t gq = packed_owner[gi];
+                const int32_t loc = static_cast<int32_t>(packed_local_pos[gi]);
+                const int32_t p = prefix_len + loc;
+                const uint32_t tbase = tail_bases[gq];
+                const uint32_t tlen = tail_lens[gq];
+                auto tok_at = [&](int32_t ap) -> uint32_t {
+                  if (ap < 0) return 0u;
+                  if (ap < prefix_len) {
+                    return (static_cast<size_t>(ap) < sl.token_history.size())
+                               ? sl.token_history[static_cast<size_t>(ap)]
+                               : 0u;
+                  }
+                  const uint32_t li = static_cast<uint32_t>(ap - prefix_len);
+                  return (li < tlen) ? packed_ids[tbase + li] : 0u;
+                };
+                triples[m] = {tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+              }
+              if (!apply_engram_triples_host(ws.host_h.data(), triples.data(), M,
+                                             layers_[static_cast<size_t>(i)].engram, h,
+                                             arch_.rms_norm_eps, err) ||
+                  !gpu_rt_->upload(ws.h, ws.host_h.data(), h_bytes, 0u, err)) {
+                return false;
+              }
+            }
             if (!vk_run_layer_shared_prefix(
                     sl, ws, i, M, prefix_len, static_cast<uint32_t>(c_start),
                     ws.pos_buf, ws.meta_buf, ws.ple_all, ple_layer_stride_f32,
@@ -4092,8 +4387,45 @@ class Gemma4Engine {
           return false;
         }
 
+        auto apply_vk_upper_engram = [&](int32_t layer_i) -> bool {
+          if (!layers_[static_cast<size_t>(layer_i)].engram.active) return true;
+          if (in_batch) {
+            if (!gpu_rt_->end_and_submit(err)) return false;
+            in_batch = false;
+            batch_ops = 0u;
+          }
+          const size_t h_bytes = q_cnt * static_cast<size_t>(h) * sizeof(float);
+          if (ws.host_h.size() < q_cnt * static_cast<size_t>(h)) {
+            ws.host_h.resize(q_cnt * static_cast<size_t>(h));
+          }
+          if (!gpu_rt_->download(ws.host_h.data(), ws.h, h_bytes, 0u, err)) return false;
+          std::vector<EngramTriple> triples(q_cnt);
+          for (size_t gq = 0; gq < q_cnt; ++gq) {
+            const uint32_t tbase = tail_bases[gq];
+            const uint32_t tlen = tail_lens[gq];
+            const int32_t loc = static_cast<int32_t>(tlen - 1u);
+            const int32_t p = prefix_len + loc;
+            auto tok_at = [&](int32_t ap) -> uint32_t {
+              if (ap < 0) return 0u;
+              if (ap < prefix_len) {
+                return (static_cast<size_t>(ap) < sl.token_history.size())
+                           ? sl.token_history[static_cast<size_t>(ap)]
+                           : 0u;
+              }
+              const uint32_t li = static_cast<uint32_t>(ap - prefix_len);
+              return (li < tlen) ? packed_ids[tbase + li] : 0u;
+            };
+            triples[gq] = {tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+          }
+          return apply_engram_triples_host(ws.host_h.data(), triples.data(), mq,
+                                           layers_[static_cast<size_t>(layer_i)].engram, h,
+                                           arch_.rms_norm_eps, err) &&
+                 gpu_rt_->upload(ws.h, ws.host_h.data(), h_bytes, 0u, err);
+        };
+
         if (loop_passes <= 1) {
           for (int32_t i = first_shared; i < n_l; ++i) {
+            if (!apply_vk_upper_engram(i)) return false;
             if (!vk_run_layer_shared_prefix(
                     sl, ws, i, mq, prefix_len, 0u, ws.pos_buf, ws.meta_buf,
                     ws.up_ple, up_ple_stride_f32, in_batch, batch_ops, err)) {
@@ -4104,6 +4436,7 @@ class Gemma4Engine {
           const int32_t loop_s = arch_.upper_loop.start_layer;
           const int32_t loop_e = arch_.upper_loop.end_layer;
           for (int32_t i = first_shared; i < loop_s; ++i) {
+            if (!apply_vk_upper_engram(i)) return false;
             if (!vk_run_layer_shared_prefix(
                     sl, ws, i, mq, prefix_len, 0u, ws.pos_buf, ws.meta_buf,
                     ws.up_ple, up_ple_stride_f32, in_batch, batch_ops, err)) {
@@ -4162,6 +4495,7 @@ class Gemma4Engine {
               }
             }
             for (int32_t i = loop_s; i < loop_e; ++i) {
+              if (!apply_vk_upper_engram(i)) return false;
               if (!vk_run_layer_shared_prefix(
                       sl, ws, i, mq, prefix_len, 0u, ws.pos_buf, ws.meta_buf,
                       ws.up_ple, up_ple_stride_f32, in_batch, batch_ops, err)) {
@@ -4170,6 +4504,7 @@ class Gemma4Engine {
             }
           }
           for (int32_t i = loop_e; i < n_l; ++i) {
+            if (!apply_vk_upper_engram(i)) return false;
             if (!vk_run_layer_shared_prefix(
                     sl, ws, i, mq, prefix_len, 0u, ws.pos_buf, ws.meta_buf,
                     ws.up_ple, up_ple_stride_f32, in_batch, batch_ops, err)) {

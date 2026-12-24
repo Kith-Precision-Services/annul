@@ -233,7 +233,8 @@ Gemma4ArchConfig make_synth_mm_arch() {
   return cfg;
 }
 
-void write_synth_mm_bundle(const std::filesystem::path& dir, const Gemma4ArchConfig& cfg) {
+void write_synth_mm_bundle(const std::filesystem::path& dir, const Gemma4ArchConfig& cfg,
+                           const std::vector<SynthTensor>& extra_tensors = {}) {
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
 
@@ -536,6 +537,8 @@ void write_synth_mm_bundle(const std::filesystem::path& dir, const Gemma4ArchCon
     std::ofstream ofs(dir / "route_profile.json");
     ofs << "{\"entries\": [{\"id\": \"nano\", \"aliases\": [\"fast\"], \"attr_weights\": [0.5, -0.2], \"cost_bias\": 0.1}, {\"id\": \"hearth\", \"aliases\": [\"deep\"], \"attr_weights\": [-0.3, 0.4], \"cost_bias\": -0.1}], \"substitutes\": {\"legacy_fast\": \"nano\"}}\n";
   }
+
+  for (const auto& et : extra_tensors) ts.push_back(et);
 
   // model.safetensors
   std::string hdr = "{";
@@ -3491,6 +3494,142 @@ void test_system15_short_thought_and_chat_generation() {
   std::filesystem::remove_all(tmp_dir);
   std::printf("[PASS] test_system15_short_thought_and_chat_generation\n");
 }
+
+void test_engram_v1_birth_identity_and_active_delta() {
+  const auto cfg = make_synth_mm_arch();
+  const uint64_t h = static_cast<uint64_t>(cfg.hidden_size);
+  const uint64_t d_e = 256u;   // 4 heads * 64 dim
+  const uint64_t buckets = 64u;
+
+  std::mt19937 rng(20261223);
+  std::normal_distribution<float> dist(0.0f, 0.25f);
+  std::vector<float> table(static_cast<size_t>(buckets * 4u * 64u));
+  for (float& x : table) x = dist(rng);
+  std::vector<float> wk(static_cast<size_t>(h * d_e));
+  for (float& x : wk) x = dist(rng);
+  std::vector<float> wv_zero(static_cast<size_t>(h * d_e), 0.0f);
+  std::vector<float> wv_active(static_cast<size_t>(h * d_e));
+  for (float& x : wv_active) x = dist(rng) * 0.5f;
+  std::vector<float> ones_h(static_cast<size_t>(h), 1.0f);
+
+  auto make_engram_tensors = [&](const std::vector<float>& wv) {
+    return std::vector<SynthTensor>{
+        {"engram.l1.table", {buckets * 4u, 64u}, false, table},
+        {"engram.l1.w_k", {h, d_e}, true, wk},
+        {"engram.l1.w_v", {h, d_e}, true, wv},
+        {"engram.l1.q_norm", {h}, true, ones_h},
+        {"engram.l1.k_norm", {h}, true, ones_h},
+        {"engram.l2.table", {buckets * 4u, 64u}, false, table},
+        {"engram.l2.w_k", {h, d_e}, true, wk},
+        {"engram.l2.w_v", {h, d_e}, true, wv},
+        {"engram.l2.q_norm", {h}, true, ones_h},
+        {"engram.l2.k_norm", {h}, true, ones_h},
+    };
+  };
+
+  const auto base_dir = std::filesystem::temp_directory_path() / "annul_engram_base_test";
+  const auto zero_dir = std::filesystem::temp_directory_path() / "annul_engram_zero_test";
+  const auto active_dir = std::filesystem::temp_directory_path() / "annul_engram_active_test";
+  write_synth_mm_bundle(base_dir, cfg);
+  write_synth_mm_bundle(zero_dir, cfg, make_engram_tensors(wv_zero));
+  write_synth_mm_bundle(active_dir, cfg, make_engram_tensors(wv_active));
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto run_decide = [&](const std::filesystem::path& dir, const std::string& body) {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.model_alias = "kith-nano-engram-synth";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.default_loop_passes = 1;
+    NanoMmServer server(scfg);
+    std::string err;
+    assert(server.init(err));
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body;
+    const auto resp = server.handle_decide_request(std::move(req));
+    assert(resp.http_status == 200);
+    return parse_or_die(resp.body);
+  };
+
+  const std::string single_q1 =
+      R"({"state":"Deployment canary latency spiked 4x while error budget burned.","questions":{"q1":{"type":"choice","criteria":["hold","promote","rollback"]}}})";
+  const std::string single_q2 =
+      R"({"state":"Deployment canary latency spiked 4x while error budget burned.","questions":{"q2":{"type":"choice","criteria":["page","log"]}}})";
+  const std::string batch_q12 =
+      R"({"state":"Deployment canary latency spiked 4x while error budget burned.","questions":{"q1":{"type":"choice","criteria":["hold","promote","rollback"]},"q2":{"type":"choice","criteria":["page","log"]}}})";
+
+  // 1. Birth identity (w_v == 0): exact parity with base bundle.
+  const auto j_base = run_decide(base_dir, batch_q12);
+  const auto j_zero = run_decide(zero_dir, batch_q12);
+  for (const char* qk : {"q1", "q2"}) {
+    const auto* pb = j_base.get("answers")->get(qk)->get("probabilities")->as_object();
+    const auto* pz = j_zero.get("answers")->get(qk)->get("probabilities")->as_object();
+    assert(pb && pz && pb->size() == pz->size());
+    for (const auto& [k, vb] : *pb) {
+      assert(pz->count(k));
+      const double d = std::abs(*vb.as_number() - *pz->at(k).as_number());
+      assert(d < 1e-6);
+    }
+  }
+
+  // 2. Active Engram (w_v != 0): measurable shift vs base + shared-prefix batching parity!
+  const auto j_act_batch = run_decide(active_dir, batch_q12);
+  const auto j_act_q1 = run_decide(active_dir, single_q1);
+  const auto j_act_q2 = run_decide(active_dir, single_q2);
+  double max_shift = 0.0;
+  for (const auto& [k, vb] : *j_base.get("answers")->get("q1")->get("probabilities")->as_object()) {
+    const double va = *j_act_batch.get("answers")->get("q1")->get("probabilities")->get(k)->as_number();
+    max_shift = std::max(max_shift, std::abs(*vb.as_number() - va));
+  }
+  assert(max_shift > 1e-4);
+
+  for (const auto& [k, v_single] : *j_act_q1.get("answers")->get("q1")->get("probabilities")->as_object()) {
+    const double v_batch = *j_act_batch.get("answers")->get("q1")->get("probabilities")->get(k)->as_number();
+    assert(std::abs(*v_single.as_number() - v_batch) < 1e-4);
+  }
+  for (const auto& [k, v_single] : *j_act_q2.get("answers")->get("q2")->get("probabilities")->as_object()) {
+    const double v_batch = *j_act_batch.get("answers")->get("q2")->get("probabilities")->get(k)->as_number();
+    assert(std::abs(*v_single.as_number() - v_batch) < 1e-4);
+  }
+
+  // 3. System-1.5 short-thought generation with active Engram (via /v1/advise).
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = active_dir.string();
+    scfg.model_alias = "kith-nano-engram-synth";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.default_loop_passes = 1;
+    NanoMmServer server(scfg);
+    std::string err;
+    assert(server.init(err));
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/advise";
+    req.body =
+        R"({"state":"Deployment canary latency spiked 4x.","questions":{"q1":{"type":"choice","criteria":["hold","rollback"]}},"think_tokens":4,"think_margin":1.0})";
+    const auto resp = server.handle_advise_request(std::move(req));
+    assert(resp.http_status == 200);
+    const auto j_s15 = parse_or_die(resp.body);
+    assert(j_s15.get("usage") && j_s15.get("usage")->get_i64("thought_tokens").value_or(-1) >= 0);
+    assert(j_s15.get("answers")->get("q1")->get("thought") != nullptr);
+  }
+
+  std::filesystem::remove_all(base_dir);
+  std::filesystem::remove_all(zero_dir);
+  std::filesystem::remove_all(active_dir);
+  std::printf("[PASS] test_engram_v1_birth_identity_and_active_delta (max_shift=%.4f)\n", max_shift);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3515,6 +3654,7 @@ int main(int argc, char** argv) {
   run("systemone_and_decisions", test_systemone_and_decisions);
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
   run("system15_short_thought_and_chat_generation", test_system15_short_thought_and_chat_generation);
+  run("engram_v1_birth_identity_and_active_delta", test_engram_v1_birth_identity_and_active_delta);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
