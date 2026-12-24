@@ -8,6 +8,7 @@
 // 0.0 MiB, native Mistral 5 thinking/tool-call template & SSE streaming, and exact sampling.
 
 #include "kps/keel/nemochonk_aql_engine.hpp"
+#include "kps/keel/pixtral_vision_config.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
@@ -73,6 +74,8 @@ bool parse_kv_quant(std::string_view v, kps::keel::tq_kv::VellumKvQuantMode& out
 
 struct CliOptions {
   std::string model_path;
+  std::string vision_model_path;
+  int32_t vision_max_tokens{1024};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8145};
@@ -115,6 +118,8 @@ void print_usage(const char* argv0) {
       << "Usage: " << argv0 << " --model <gguf-path> [options]\n"
       << "Options:\n"
       << "  --model <path>            Path to NemoChonk MXFP4+MTP GGUF\n"
+      << "  --vision-model <path>     Optional Pixtral BF16 vision safetensors (or dir)\n"
+      << "  --vision-max-tokens <N>   Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --hsaco <path>            Path to Catalyst-AQL nemochonk_gfx1151.hsaco\n"
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
@@ -204,6 +209,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       return true;
     } else if (arg == "--model") {
       opts.model_path = std::string(need_val(arg));
+    } else if (arg == "--vision-model") {
+      opts.vision_model_path = std::string(need_val(arg));
+    } else if (arg == "--vision-max-tokens") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 64 || n > 4096) {
+        err = "invalid --vision-max-tokens (expected 64..4096)";
+        return false;
+      }
+      opts.vision_max_tokens = static_cast<int32_t>(n);
     } else if (arg == "--hsaco") {
       opts.hsaco_path = std::string(need_val(arg));
     } else if (arg == "--host") {
@@ -527,11 +541,15 @@ bool render_mistral5_request(
     int32_t default_max_tokens,
     kps::serve::RenderedPrompt& out_prompt,
     SamplingParams& out_sp,
-    std::string& out_err) {
+    std::string& out_err,
+    bool vision_enabled = false,
+    int32_t vision_max_tokens = 1024,
+    std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage>* out_images = nullptr) {
   namespace jw = kps::serve::native_json_wire;
   out_prompt.clear();
   out_sp = SamplingParams{};
   out_sp.max_tokens = default_max_tokens;
+  if (out_images) out_images->clear();
   try {
     auto root = jw::object(json_body);
     if (auto it = root.find("max_tokens"); it != root.end() && it->second != "null") {
@@ -793,6 +811,43 @@ bool render_mistral5_request(
               sep.clear();
               had_text = true;
             }
+          } else if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+            if (role != "user" && role != "tool") {
+              throw std::runtime_error("Unsupported content for " + role);
+            }
+            if (!vision_enabled || !out_images) {
+              throw std::runtime_error("vision model is not loaded on this server");
+            }
+            std::string url;
+            if (auto it = p.find("image_url"); it != p.end() && it->second != "null") {
+              if (!it->second.empty() && it->second.front() == '"') {
+                url = jw::string(it->second);
+              } else if (!it->second.empty() && it->second.front() == '{') {
+                auto uobj = jw::object(it->second);
+                if (auto uit = uobj.find("url"); uit != uobj.end() && uit->second != "null") {
+                  url = jw::string(uit->second);
+                }
+              }
+            } else if (auto uit = p.find("url"); uit != p.end() && uit->second != "null") {
+              url = jw::string(uit->second);
+            }
+            std::vector<uint8_t> raw_bytes;
+            std::string derr;
+            if (!kps::keel::pixtral_vision::parse_pixtral_data_uri(url, raw_bytes, derr)) {
+              throw std::runtime_error(derr);
+            }
+            kps::keel::gemma4::ImageBuffer img;
+            if (!kps::keel::muse_vision::decode_image_bytes_muse(raw_bytes, img, derr)) {
+              throw std::runtime_error("failed to decode image: " + derr);
+            }
+            const auto vcfg = kps::keel::pixtral_vision::PixtralVisionConfig::DefaultNemoChonkNano();
+            auto pre = kps::keel::pixtral_vision::preprocess_pixtral_image(img, vcfg, vision_max_tokens);
+            const std::string markers =
+                kps::keel::pixtral_vision::build_pixtral_image_token_markers(pre.merged_h, pre.merged_w);
+            out_images->push_back(std::move(pre));
+            out.tmpl(sep).tmpl(markers);
+            sep.clear();
+            had_text = false;
           } else if (ptype == "thinking" && role == "assistant" && p.count("thinking") && p["thinking"] != "null") {
             out.tmpl("[THINK]").content(jw::string(p["thinking"]));
             bool closed = true;
@@ -1259,8 +1314,14 @@ struct NanoRequest {
   std::string id;
   int64_t created{0};
   std::vector<int32_t> prompt_tokens;
+  std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
+  std::vector<float> vision_embeds;
+  std::vector<int32_t> vision_rows;
+  bool vision_encoded{false};
   SamplingParams sp;
   std::function<bool()> transport_cancelled;
+
+  [[nodiscard]] bool has_vision() const noexcept { return !images.empty(); }
 
   std::atomic<bool> cancelled{false};
   std::mutex mu;
@@ -2039,12 +2100,14 @@ class NanoScheduler {
   std::shared_ptr<NanoRequest> submit(
       std::vector<int32_t> prompt_tokens,
       SamplingParams sp,
-      std::function<bool()> transport_cancelled) {
+      std::function<bool()> transport_cancelled,
+      std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images = {}) {
     auto req = std::make_shared<NanoRequest>();
     const uint64_t seq = next_req_id_.fetch_add(1, std::memory_order_relaxed);
     req->id = "chatcmpl-nc-" + std::to_string(seq);
     req->created = unix_now_s();
     req->prompt_tokens = std::move(prompt_tokens);
+    req->images = std::move(images);
     req->sp = std::move(sp);
     req->transport_cancelled = std::move(transport_cancelled);
     {
@@ -2091,6 +2154,10 @@ class NanoScheduler {
     oss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
         << "\",\"backend\":\"" << engine_.backend_name() << "\""
         << ",\"kv_quant\":\"" << engine_.kv_quant_name() << "\""
+        << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+        << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_depth\":" << (engine_.has_mtp() ? opts_.mtp_depth : 0)
         << ",\"solospec\":" << (engine_.has_solospec_adapter() ? "true" : "false")
@@ -2175,7 +2242,8 @@ class NanoScheduler {
            "\"tools\",\"tool_choice\",\"response_format\"]"
         << ",\"reasoning_efforts\":[\"low\",\"high\",\"max\"]"
         << ",\"supports_tools\":true,\"supports_stream\":true,\"supports_sampling\":true"
-        << ",\"supports_vision\":false,\"mtp_with_sampling\":false"
+        << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"mtp_with_sampling\":false"
         << ",\"solospec_with_sampling\":true"
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false") << "}";
     return oss.str();
@@ -2201,6 +2269,7 @@ class NanoScheduler {
 
   struct SlotRuntime {
     SlotPhase phase{SlotPhase::Idle};
+    bool has_vision{false};
     std::vector<int32_t> cached_tokens;
     std::vector<int32_t> ckpt_tokens;
     std::vector<float> ckpt_logits;
@@ -2362,6 +2431,7 @@ class NanoScheduler {
     s.cached_tokens.clear();
     s.ckpt_tokens.clear();
     s.ckpt_logits.clear();
+    s.has_vision = false;
     s.phase = SlotPhase::Idle;
   }
 
@@ -2868,7 +2938,7 @@ class NanoScheduler {
 
   // Match full cached_tokens first; otherwise fall back to saved prompt-end GDP checkpoint
   // so stripped assistant thinking on Turn N+1 still reuses the entire prior prompt KV+GDP!
-  int32_t pick_slot_for(const std::vector<int32_t>& prompt, size_t& out_lcp, bool& out_use_ckpt) {
+  int32_t pick_slot_for(const std::vector<int32_t>& prompt, bool has_vision, size_t& out_lcp, bool& out_use_ckpt) {
     out_lcp = 0;
     out_use_ckpt = false;
     int32_t best_prefix_sid = -1;
@@ -2886,6 +2956,7 @@ class NanoScheduler {
           lru_time = s.last_active;
           lru_cached = static_cast<int32_t>(i);
         }
+        if (has_vision || s.has_vision) continue;
         const bool has_ckpt = engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0;
         const auto m = kps::serve::match_page(
             prompt, s.cached_tokens,
@@ -2972,7 +3043,7 @@ class NanoScheduler {
           }
           size_t lcp = 0;
           bool use_ckpt = false;
-          const int32_t sid = pick_slot_for(front->prompt_tokens, lcp, use_ckpt);
+          const int32_t sid = pick_slot_for(front->prompt_tokens, front->has_vision(), lcp, use_ckpt);
           if (sid < 0) break;
           auto req = std::move(front);
           queue_.pop_front();
@@ -2996,6 +3067,7 @@ class NanoScheduler {
           }
           s.total_requests++;
           s.req = std::move(req);
+          s.has_vision = s.req->has_vision();
           s.req->cached_tokens = lcp;
           s.req->speculative_active =
               engine_.has_solospec_adapter() || opts_.ink_prompt_reuse ||
@@ -3042,11 +3114,56 @@ class NanoScheduler {
           finish_slot(sid, "stop");
         } else {
         engine_.select_slot(sid);
+        std::string gerr;
+        bool vis_prep_ok = true;
+        if (s.req->has_vision() && !s.req->vision_encoded) {
+          if (!engine_.has_vision()) {
+            fail_slot(sid, "vision model is not loaded on this server", 400);
+            vis_prep_ok = false;
+          } else {
+            double vis_ms = 0.0;
+            if (!engine_.encode_vision_images(s.req->images, s.req->vision_embeds, vis_ms, gerr)) {
+              fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+              vis_prep_ok = false;
+            } else {
+              s.req->vision_rows.clear();
+              for (size_t i = 0; i < s.req->prompt_tokens.size(); ++i) {
+                if (s.req->prompt_tokens[i] == kps::keel::pixtral_vision::kPixtralImageTokenId) {
+                  s.req->vision_rows.push_back(static_cast<int32_t>(i));
+                }
+              }
+              const size_t expect_rows =
+                  s.req->vision_embeds.size() / static_cast<size_t>(engine_.arch().dim);
+              if (s.req->vision_rows.size() != expect_rows) {
+                fail_slot(sid, "image token count mismatch with encoded vision embeddings", 400);
+                vis_prep_ok = false;
+              } else {
+                s.req->prompt_ms += vis_ms;
+                s.req->vision_encoded = true;
+                std::cerr << "[annul_nemochonk] vision encoded " << s.req->images.size()
+                          << " image(s) -> " << expect_rows << " tokens in "
+                          << std::fixed << std::setprecision(1) << vis_ms << " ms\n";
+              }
+            }
+          }
+        }
+        if (vis_prep_ok) {
         const size_t rem = s.req->prompt_tokens.size() - s.prefill_off;
         const size_t chunk = std::min<size_t>(rem, static_cast<size_t>(opts_.prefill_chunk));
         const bool is_last = (s.prefill_off + chunk == s.req->prompt_tokens.size());
         std::span<const int32_t> cspan(s.req->prompt_tokens.data() + s.prefill_off, chunk);
-        std::string gerr;
+        std::vector<int32_t> c_vrows;
+        std::vector<float> c_vembeds;
+        kps::keel::VisionScatterView c_vview{};
+        if (s.req->has_vision()) {
+          kps::keel::VisionScatterView full_vview{
+              s.req->vision_embeds.data(),
+              s.req->vision_rows.data(),
+              static_cast<int32_t>(s.req->vision_rows.size())};
+          kps::keel::NemoChonkAqlEngine::slice_vision_scatter(
+              full_vview, static_cast<int32_t>(s.prefill_off), static_cast<int32_t>(chunk),
+              engine_.arch().dim, c_vrows, c_vembeds, c_vview);
+        }
         if (is_last) {
           enforce_memory_pressure(sid);
           const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
@@ -3061,10 +3178,14 @@ class NanoScheduler {
             logits = s.ckpt_logits;
             first_tok = s.ckpt_first_tok;
           } else {
-            ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+            ok = (c_vview.n_rows > 0)
+                     ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
+                     : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
             if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
               gerr.clear();
-              ok = engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+              ok = (c_vview.n_rows > 0)
+                       ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
+                       : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
             }
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
@@ -3077,7 +3198,7 @@ class NanoScheduler {
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
             // Save prompt-end GDP checkpoint so stripped thinking on Turn N+1 still hits cache,
             // with the logits there so the same prompt sent again is sampled without a prefill.
-            if (!whole_page && opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
+            if (!whole_page && !s.has_vision && opts_.slot_idle_ttl_s > 0 && engine_.save_slot_checkpoint(sid)) {
               s.ckpt_tokens = s.cached_tokens;
               s.ckpt_logits = logits;
               s.ckpt_first_tok = first_tok;
@@ -3099,10 +3220,14 @@ class NanoScheduler {
           enforce_memory_pressure(sid);
           std::vector<int32_t> dummy_am;
           const auto t_pp0 = std::chrono::steady_clock::now();
-          bool ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
+          bool ok = (c_vview.n_rows > 0)
+                        ? engine_.forward_trunk_multimodal(cspan, c_vview, 0, dummy_am, nullptr, gerr)
+                        : engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
           if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
             gerr.clear();
-            ok = engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
+            ok = (c_vview.n_rows > 0)
+                     ? engine_.forward_trunk_multimodal(cspan, c_vview, 0, dummy_am, nullptr, gerr)
+                     : engine_.forward_trunk(cspan, 0, dummy_am, nullptr, gerr);
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - t_pp0)
@@ -3114,6 +3239,7 @@ class NanoScheduler {
             s.cached_tokens.insert(s.cached_tokens.end(), cspan.begin(), cspan.end());
             s.prefill_off += chunk;
           }
+        }
         }
         }
         s.last_active = std::chrono::steady_clock::now();
@@ -4057,7 +4183,75 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_nemochonk_serve] --self-test PASSED (CLI, --kv-quant, #66777, SoloSpec tree/trie/B4, #67230)\n";
+  // 5. Pixtral Vision config, CLI flags, early reject, 2D axial RoPE, patch merge & token grid
+  {
+    CliOptions o_vis{};
+    std::string e_vis;
+    const char* argv_vis[] = {
+        "annul_nemochonk_serve", "--model", "m.gguf",
+        "--vision-model", "/tmp/vis.safetensors", "--vision-max-tokens", "512"};
+    if (!check(parse_cli(7, const_cast<char**>(argv_vis), o_vis, e_vis) &&
+               o_vis.vision_model_path == "/tmp/vis.safetensors" &&
+               o_vis.vision_max_tokens == 512,
+               "--vision-model and --vision-max-tokens parse")) return 1;
+    CliOptions o_vbad{};
+    const char* argv_vbad[] = {
+        "annul_nemochonk_serve", "--model", "m.gguf", "--vision-max-tokens", "16"};
+    if (!check(!parse_cli(5, const_cast<char**>(argv_vbad), o_vbad, e_vis),
+               "invalid --vision-max-tokens rejected")) return 1;
+
+    // Early reject image_url when vision is disabled (before base64 decode / subprocess)
+    kps::serve::RenderedPrompt vp;
+    SamplingParams vsp{};
+    std::string verr;
+    const std::string img_body =
+        "{\"messages\":[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"text\",\"text\":\"read\"},"
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,NOTVALID\"}}]}]}";
+    if (!check(!render_mistral5_request(img_body, 128, vp, vsp, verr, /*vision_enabled=*/false) &&
+               verr.find("vision model is not loaded") != std::string::npos,
+               "image_url rejected before base64 decode when vision disabled")) return 1;
+
+    // Exact native Mistral Pixtral interleaved 2D axial RoPE check: [S, 64]
+    const auto vcfg = kps::keel::pixtral_vision::PixtralVisionConfig::DefaultNemoChonkNano();
+    std::vector<float> rcos, rsin;
+    kps::keel::pixtral_vision::build_pixtral_rope_tables(4, 6, vcfg, rcos, rsin);
+    if (!check(rcos.size() == 24u * 64u && rsin.size() == 24u * 64u, "pixtral rope shape")) return 1;
+    // Patch (0, 0): all cos=1, sin=0
+    if (!check(std::fabs(rcos[0] - 1.0f) < 1e-6f && std::fabs(rsin[0]) < 1e-6f &&
+               std::fabs(rcos[32] - 1.0f) < 1e-6f && std::fabs(rsin[32]) < 1e-6f,
+               "pixtral rope (0,0) identity")) return 1;
+    // Patch (2, 3) = index 2*6 + 3 = 15: verify h uses theta^(-4k/128), w uses theta^(-(4k+2)/128)
+    const size_t p15 = 15u * 64u;
+    const float exp_h1 = 2.0f / std::pow(10000.0f, 4.0f / 128.0f);
+    const float exp_w1 = 3.0f / std::pow(10000.0f, 6.0f / 128.0f);
+    if (!check(std::fabs(rcos[p15 + 1] - std::cos(exp_h1)) < 1e-5f &&
+               std::fabs(rsin[p15 + 1] - std::sin(exp_h1)) < 1e-5f &&
+               std::fabs(rcos[p15 + 32 + 1] - std::cos(exp_w1)) < 1e-5f &&
+               std::fabs(rsin[p15 + 32 + 1] - std::sin(exp_w1)) < 1e-5f,
+               "pixtral 2D axial rope exact interleaved frequencies")) return 1;
+
+    // 2x2 patch merge F.unfold gather order
+    const auto midx = kps::keel::pixtral_vision::build_pixtral_patch_merge_src_indices(4, 6, 2);
+    if (!check(midx.size() == 2u * 3u * 4u &&
+               midx[0] == 0 && midx[1] == 1 && midx[2] == 6 && midx[3] == 7 &&
+               midx[4] == 2 && midx[5] == 3 && midx[6] == 8 && midx[7] == 9 &&
+               midx[12] == 12 && midx[13] == 13 && midx[14] == 18 && midx[15] == 19,
+               "pixtral 2x2 patch merge src indices")) return 1;
+
+    // Image token grid markers
+    const std::string mk = kps::keel::pixtral_vision::build_pixtral_image_token_markers(2, 3);
+    if (!check(mk == "[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]",
+               "pixtral image token grid markers")) return 1;
+
+    // Resize bounds & unit-28 alignment
+    const auto [th, tw] = kps::keel::pixtral_vision::smart_resize_pixtral(3000, 1500, vcfg, 512);
+    if (!check(th % 28 == 0 && tw % 28 == 0 && th <= 1540 && tw <= 1540 &&
+               (th / 28) * (tw / 28) <= 512,
+               "pixtral smart_resize alignment and caps")) return 1;
+  }
+
+  std::cout << "[annul_nemochonk_serve] --self-test PASSED (CLI, --kv-quant, #66777, SoloSpec tree/trie/B4, #67230, Pixtral vision)\n";
   return 0;
 }
 
@@ -4104,6 +4298,15 @@ int main(int argc, char** argv) {
   if (!engine.load_model(opts.model_path, err)) {
     std::cerr << "[annul_nemochonk] load_model failed: " << err << "\n";
     return 1;
+  }
+  if (!opts.vision_model_path.empty()) {
+    if (!engine.load_vision_model(opts.vision_model_path, opts.vision_max_tokens, err)) {
+      std::cerr << "[annul_nemochonk] load_vision_model failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_nemochonk] loaded Pixtral vision ("
+              << (engine.vision_weights_bytes() >> 20)
+              << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
   }
 
   if (!opts.solospec_adapter_path.empty()) {
@@ -4193,10 +4396,17 @@ int main(int argc, char** argv) {
       kps::serve::ChatPathResult res{};
       kps::serve::RenderedPrompt prompt;
       SamplingParams sp{};
+      std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
       std::string perr;
-      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt, sp, perr)) {
+      if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt, sp, perr,
+                                   engine.has_vision(), opts.vision_max_tokens, &images)) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}";
+        return res;
+      }
+      if (!images.empty() && !engine.has_vision()) {
+        res.http_status = 400;
+        res.body = "{\"error\":{\"message\":\"vision model is not loaded on this server\"}}";
         return res;
       }
       if (!tok.loaded || !tok.encode_ready) {
@@ -4224,7 +4434,8 @@ int main(int argc, char** argv) {
       ptoks.reserve(u64_toks.size());
       for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));
 
-      auto nreq = sched.submit(std::move(ptoks), std::move(sp), std::move(http_req.transport_cancelled));
+      auto nreq = sched.submit(std::move(ptoks), std::move(sp), std::move(http_req.transport_cancelled),
+                               std::move(images));
       if (nreq->sp.stream) {
         res.http_status = 200;
         res.stream = std::make_shared<NanoSseStream>(nreq, [&sched]() { sched.wake(); });

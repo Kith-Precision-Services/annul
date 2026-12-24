@@ -15,6 +15,7 @@
 #include "kps/keel/muse_fitq2_kernels.hpp"
 #include "kps/keel/nemochonk_aql_kernels.hpp"
 #include "kps/keel/nemochonk_gguf_loader.hpp"
+#include "kps/keel/pixtral_vision_engine.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_solospec.hpp"
 
@@ -66,6 +67,12 @@ struct NemoChonkStepStats {
   int32_t mtp_proposed = 0;
   int32_t mtp_accepted = 0;
   double wall_ms = 0.0;
+};
+
+struct VisionScatterView {
+  const float* host_embeds = nullptr;   // [n_rows, arch.dim] FP32
+  const int32_t* local_rows = nullptr;  // [n_rows] row index in [0, chunk_len)
+  int32_t n_rows = 0;
 };
 
 class NemoChonkAqlEngine {
@@ -629,6 +636,13 @@ class NemoChonkAqlEngine {
       kfd_->free_buffer(gdp_ssm_trace_buf_);
       kfd_->free_buffer(gdp_conv_trace_buf_);
       kfd_->free_buffer(solospec_lora_slab_);
+      kfd_->free_buffer(vis_weights_slab_);
+      kfd_->free_buffer(vis_scratch_slab_);
+      kfd_->free_buffer(vis_scatter_buf_);
+      kfd_->free_buffer(vis_scatter_rows_buf_);
+      vis_loaded_ = false;
+      vis_weights_ = {};
+      vis_scratch_layout_ = {};
       dev_lora_layers_.clear();
       host_token_embd_ = nullptr;
       dsa_kv_pages_ = 0;
@@ -681,6 +695,26 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       bool warm_mtp,
       std::string& err) {
+    return prefill_impl(tokens, nullptr, out_next_tok, out_last_logits, warm_mtp, err);
+  }
+
+  bool prefill_multimodal(
+      std::span<const int32_t> tokens,
+      const VisionScatterView& vis,
+      int32_t& out_next_tok,
+      std::vector<float>* out_last_logits,
+      bool warm_mtp,
+      std::string& err) {
+    return prefill_impl(tokens, &vis, out_next_tok, out_last_logits, warm_mtp, err);
+  }
+
+  bool prefill_impl(
+      std::span<const int32_t> tokens,
+      const VisionScatterView* vis,
+      int32_t& out_next_tok,
+      std::vector<float>* out_last_logits,
+      bool warm_mtp,
+      std::string& err) {
     if (tokens.empty()) {
       err = "NemoChonk prefill requires at least 1 token";
       return false;
@@ -690,7 +724,8 @@ class NemoChonkAqlEngine {
     std::vector<float> all_h;
     std::vector<int32_t> argmax;
     const bool need_h = (warm_mtp && has_mtp() && N > 1 && opts_.warm_mtp_max_tokens > 0);
-    if (!forward_trunk_impl(tokens, 1, argmax, out_last_logits, need_h ? &all_h : nullptr, err)) {
+    if (!forward_trunk_impl(tokens, 1, argmax, out_last_logits, need_h ? &all_h : nullptr, err,
+                            nullptr, vis)) {
       return false;
     }
     out_next_tok = argmax[0];
@@ -726,7 +761,46 @@ class NemoChonkAqlEngine {
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_last_logits,
       std::string& err) {
-    return forward_trunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits, nullptr, err, nullptr);
+    return forward_trunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits, nullptr, err,
+                              nullptr, nullptr);
+  }
+
+  bool forward_trunk_multimodal(
+      std::span<const int32_t> tokens,
+      const VisionScatterView& vis,
+      int32_t n_logit_rows,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>* out_last_logits,
+      std::string& err) {
+    return forward_trunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits, nullptr, err,
+                              nullptr, &vis);
+  }
+
+  static void slice_vision_scatter(
+      const VisionScatterView& vis,
+      int32_t off,
+      int32_t chunk,
+      int32_t D,
+      std::vector<int32_t>& out_rows,
+      std::vector<float>& out_embeds,
+      VisionScatterView& out_view) {
+    out_rows.clear();
+    out_embeds.clear();
+    out_view = VisionScatterView{};
+    if (!vis.host_embeds || !vis.local_rows || vis.n_rows <= 0 || chunk <= 0) return;
+    for (int32_t i = 0; i < vis.n_rows; ++i) {
+      const int32_t r = vis.local_rows[i];
+      if (r >= off && r < off + chunk) {
+        out_rows.push_back(r - off);
+        const float* sp = vis.host_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
+        out_embeds.insert(out_embeds.end(), sp, sp + D);
+      }
+    }
+    if (!out_rows.empty()) {
+      out_view.host_embeds = out_embeds.data();
+      out_view.local_rows = out_rows.data();
+      out_view.n_rows = static_cast<int32_t>(out_rows.size());
+    }
   }
 
   bool forward_trunk_impl(
@@ -736,7 +810,8 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      std::vector<std::vector<float>>* out_all_logits = nullptr) {
+      std::vector<std::vector<float>>* out_all_logits = nullptr,
+      const VisionScatterView* vis_scatter = nullptr) {
     if (!model_loaded_) {
       err = "NemoChonk model not loaded";
       return false;
@@ -760,13 +835,21 @@ class NemoChonkAqlEngine {
         return false;
       }
       int32_t off = 0;
+      std::vector<int32_t> chunk_vrows;
+      std::vector<float> chunk_vembeds;
       while (off < M) {
         const int32_t chunk = std::min(opts_.max_batch, M - off);
         const bool is_last = (off + chunk == M);
         const int32_t lr = is_last ? std::min(n_logit_rows, chunk) : 0;
+        VisionScatterView cview{};
+        const VisionScatterView* cview_ptr = nullptr;
+        if (vis_scatter && vis_scatter->n_rows > 0) {
+          slice_vision_scatter(*vis_scatter, off, chunk, arch_.dim, chunk_vrows, chunk_vembeds, cview);
+          if (cview.n_rows > 0) cview_ptr = &cview;
+        }
         if (!forward_trunk_chunk(tokens.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk)),
                                  lr, out_argmax, is_last ? out_last_logits : nullptr, out_all_h, err,
-                                 is_last ? out_all_logits : nullptr)) {
+                                 is_last ? out_all_logits : nullptr, cview_ptr)) {
           return false;
         }
         off += chunk;
@@ -774,7 +857,7 @@ class NemoChonkAqlEngine {
       return true;
     }
     return forward_trunk_chunk(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h, err,
-                               out_all_logits);
+                               out_all_logits, vis_scatter);
   }
 
   // SoloSpec + Tree Verification + Draft Block + Token Embed + MTP Composition APIs
@@ -1522,6 +1605,16 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* bf16_gemv_multi = nullptr;
     const catalyst::AqlKernelInfo* bf16_wmma64 = nullptr;
     const catalyst::AqlKernelInfo* argmax_f32 = nullptr;
+
+    // Optional Pixtral Vision kernels (reusing k_muse_vis_bf16_wmma64 + k_muse_vis_rope2d_f32).
+    const catalyst::AqlKernelInfo* vis_bf16_wmma64 = nullptr;
+    const catalyst::AqlKernelInfo* vis_rope2d_f32 = nullptr;
+    const catalyst::AqlKernelInfo* vis_rmsnorm_bf16 = nullptr;
+    const catalyst::AqlKernelInfo* vis_attn_hd128_f32 = nullptr;
+    const catalyst::AqlKernelInfo* vis_swiglu_bf16 = nullptr;
+    const catalyst::AqlKernelInfo* vis_gelu_tanh_bf16 = nullptr;
+    const catalyst::AqlKernelInfo* vis_patch_merge_bf16 = nullptr;
+    const catalyst::AqlKernelInfo* vis_scatter_streams = nullptr;
   };
 
   bool resolve_kernels(std::string& err) {
@@ -1543,7 +1636,7 @@ class NemoChonkAqlEngine {
       err = "HSACO missing NemoChonk kernel matching: " + std::string(needle);
       return false;
     };
-    return find_sub("k_nc_quant_x_q8_1_bf16", k_.quant_x) &&
+    const bool ok_base = find_sub("k_nc_quant_x_q8_1_bf16", k_.quant_x) &&
            find_sub("k_nc_embed_init_streams", k_.embed_streams) &&
            find_sub("k_nc_wide_read_rms", k_.wide_read_rms) &&
            find_sub("k_nc_wide_write", k_.wide_write) &&
@@ -1641,6 +1734,20 @@ class NemoChonkAqlEngine {
            find_sub("k_hearth_bf16_gemv_multi", k_.bf16_gemv_multi) &&
            find_sub("k_hearth_bf16_wmma64", k_.bf16_wmma64) &&
            find_sub("k_hearth_argmax_f32", k_.argmax_f32);
+    if (!ok_base) return false;
+    auto try_find = [&](std::string_view needle, const catalyst::AqlKernelInfo*& dst) {
+      (void)find_sub(needle, dst);
+      err.clear();
+    };
+    try_find("k_muse_vis_bf16_wmma64", k_.vis_bf16_wmma64);
+    try_find("k_pixtral_rope2d_interleaved_f32", k_.vis_rope2d_f32);
+    try_find("k_pixtral_rmsnorm_bf16", k_.vis_rmsnorm_bf16);
+    try_find("k_pixtral_attn_hd128_f32", k_.vis_attn_hd128_f32);
+    try_find("k_pixtral_swiglu_bf16", k_.vis_swiglu_bf16);
+    try_find("k_pixtral_gelu_tanh_bf16", k_.vis_gelu_tanh_bf16);
+    try_find("k_pixtral_patch_merge_bf16", k_.vis_patch_merge_bf16);
+    try_find("k_nc_scatter_embeds_streams_f32", k_.vis_scatter_streams);
+    return true;
   }
 
   bool upload_weights_aql(const NemoChonkModelWeights& w, std::string& err) {
@@ -2384,9 +2491,11 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      std::vector<std::vector<float>>* out_all_logits = nullptr) {
+      std::vector<std::vector<float>>* out_all_logits = nullptr,
+      const VisionScatterView* vis_scatter = nullptr) {
     return forward_trunk_chunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
-                                    std::span<const int32_t>{}, out_all_logits, false, err);
+                                    std::span<const int32_t>{}, out_all_logits, false, err,
+                                    vis_scatter);
   }
 
   bool forward_slots_aql(
@@ -2396,7 +2505,7 @@ class NemoChonkAqlEngine {
       std::vector<std::vector<float>>* out_logits,
       std::string& err) {
     return forward_trunk_chunk_impl(tokens, static_cast<int32_t>(tokens.size()), out_argmax,
-                                    nullptr, nullptr, slot_ids, out_logits, false, err);
+                                    nullptr, nullptr, slot_ids, out_logits, false, err, nullptr);
   }
 
   bool forward_trunk_chunk_impl(
@@ -2408,8 +2517,14 @@ class NemoChonkAqlEngine {
       std::span<const int32_t> multi_slots,
       std::vector<std::vector<float>>* out_all_logits,
       bool tree_mode,
-      std::string& err) {
+      std::string& err,
+      const VisionScatterView* vis_scatter = nullptr) {
     const bool is_multi = !multi_slots.empty();
+    const bool has_vis_scatter = (vis_scatter != nullptr && vis_scatter->n_rows > 0);
+    if (has_vis_scatter && is_multi) {
+      err = "NemoChonk multimodal scatter is not supported in multi-slot decode";
+      return false;
+    }
     const int32_t M = static_cast<int32_t>(tokens.size());
     const int32_t D = arch_.dim;
     const int32_t S = arch_.num_residuals;
@@ -2493,7 +2608,7 @@ class NemoChonkAqlEngine {
     // Fast-path Pre-Baked AQL Ring for single-slot M=1..4 decode / MTP verify (pos0 + M <= dsa_topk):
     const int32_t flash_regime = (!is_multi && (pos0 + 1 >= 256)) ? 1 : 0;
     const bool can_use_baked =
-        (!tree_mode && !is_multi && M >= 1 && M <= 4 && n_logit_rows == M &&
+        (!has_vis_scatter && !tree_mode && !is_multi && M >= 1 && M <= 4 && n_logit_rows == M &&
          out_all_h == nullptr && out_all_logits == nullptr && (pos0 + M) <= arch_.dsa_topk);
     if (can_use_baked && sl.baked_plans[M][flash_regime].valid) {
       auto& bp = sl.baked_plans[M][flash_regime];
@@ -3092,6 +3207,53 @@ class NemoChonkAqlEngine {
                        kp.push<int32_t>(S, err) && kp.push<int32_t>(embed_fmt_, err);
               })) {
       return false;
+    }
+
+    // 1b. Optional Pixtral Vision embedding scatter into all wide-residual streams
+    if (has_vis_scatter) {
+      if (!k_.vis_scatter_streams) {
+        err = "NemoChonk HSACO missing k_nc_scatter_embeds_streams_f32 kernel";
+        return false;
+      }
+      const int32_t vn = vis_scatter->n_rows;
+      if (vn > M || !vis_scatter->host_embeds || !vis_scatter->local_rows) {
+        err = "NemoChonk invalid VisionScatterView";
+        return false;
+      }
+      for (int32_t i = 0; i < vn; ++i) {
+        const int32_t lr = vis_scatter->local_rows[i];
+        if (lr < 0 || lr >= M) {
+          err = "NemoChonk VisionScatterView row out of chunk bounds";
+          return false;
+        }
+      }
+      const size_t emb_bytes = static_cast<size_t>(vn) * static_cast<size_t>(D) * sizeof(float);
+      const size_t row_bytes = static_cast<size_t>(vn) * sizeof(int32_t);
+      if (vis_scatter_buf_.size < emb_bytes) {
+        kfd_->free_buffer(vis_scatter_buf_);
+        const size_t cap = std::max<size_t>(emb_bytes, static_cast<size_t>(opts_.max_batch) * D * sizeof(float));
+        if (!kfd_->alloc_coherent_uma(cap, 2ull << 20, vis_scatter_buf_, err)) return false;
+      }
+      if (vis_scatter_rows_buf_.size < row_bytes) {
+        kfd_->free_buffer(vis_scatter_rows_buf_);
+        const size_t cap = std::max<size_t>(row_bytes, static_cast<size_t>(opts_.max_batch) * sizeof(int32_t));
+        if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, cap), 2ull << 20, vis_scatter_rows_buf_, err)) {
+          return false;
+        }
+      }
+      std::memcpy(vis_scatter_buf_.cpu_bytes(), vis_scatter->host_embeds, emb_bytes);
+      std::memcpy(vis_scatter_rows_buf_.cpu_bytes(), vis_scatter->local_rows, row_bytes);
+      std::atomic_thread_fence(std::memory_order_release);
+      if (!emit(k_.vis_scatter_streams, static_cast<uint32_t>(vn), 1, 1, 256, 1, 1,
+                [&](catalyst::KernargPacker& kp) {
+                  return kp.push_ptr(vis_scatter_buf_.va, err) &&
+                         kp.push_ptr(vis_scatter_rows_buf_.va, err) &&
+                         kp.push_ptr(sc_va(sc_.streams_off), err) &&
+                         kp.push<int32_t>(vn, err) && kp.push<int32_t>(D, err) &&
+                         kp.push<int32_t>(S, err);
+                })) {
+        return false;
+      }
     }
 
     // 2. All 40 trunk blocks (with fused wide_write_read_rms deleting 79+ barriers!)
@@ -6495,7 +6657,281 @@ class NemoChonkAqlEngine {
   catalyst::KfdBuffer gdp_ssm_trace_buf_{}, gdp_conv_trace_buf_{};
   catalyst::KfdBuffer solospec_lora_slab_{};
   std::vector<DevLoraLayer> dev_lora_layers_;
+  catalyst::KfdBuffer vis_weights_slab_{}, vis_scratch_slab_{};
+  catalyst::KfdBuffer vis_scatter_buf_{}, vis_scatter_rows_buf_{};
+  pixtral_vision::PixtralWeightsLayout vis_weights_{};
+  pixtral_vision::PixtralScratchLayout vis_scratch_layout_{};
+  bool vis_loaded_ = false;
+  int32_t vis_max_image_tokens_ = 1024;
   catalyst::KfdBuffer idx_scores_buf_{};
+
+ public:
+  [[nodiscard]] bool has_vision() const noexcept { return vis_loaded_; }
+  [[nodiscard]] size_t vision_weights_bytes() const noexcept {
+    return vis_loaded_ ? vis_weights_.total_bytes : 0u;
+  }
+  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return vis_max_image_tokens_; }
+
+  bool load_vision_model(const std::filesystem::path& path, int32_t max_image_tokens, std::string& err) {
+    if (!model_loaded_) {
+      err = "NemoChonkAqlEngine: load_model must run before load_vision_model";
+      return false;
+    }
+    if (!k_.vis_bf16_wmma64 || !k_.vis_rope2d_f32 || !k_.vis_rmsnorm_bf16 ||
+        !k_.vis_attn_hd128_f32 || !k_.vis_swiglu_bf16 || !k_.vis_gelu_tanh_bf16 ||
+        !k_.vis_patch_merge_bf16 || !k_.vis_scatter_streams) {
+      err = "NemoChonkAqlEngine: HSACO missing Pixtral vision kernels (k_pixtral_* / k_muse_vis_* / k_nc_scatter_embeds_streams_f32)";
+      return false;
+    }
+    const int32_t eff_max_tokens = std::clamp<int32_t>(max_image_tokens, 64, 4096);
+    pixtral_vision::PixtralWeightsLayout next{};
+    catalyst::KfdBuffer next_slab{};
+    const bool ok = pixtral_vision::load_pixtral_weights_to_slab(
+        path, next,
+        [&](size_t bytes, uint64_t& base_va, std::string& aerr) -> bool {
+          if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, bytes), 2ull << 20, next_slab, aerr)) {
+            return false;
+          }
+          base_va = next_slab.va;
+          return true;
+        },
+        [&](size_t off, const void* src, size_t bytes, std::string&) -> bool {
+          std::memcpy(next_slab.cpu_bytes() + off, src, bytes);
+          return true;
+        },
+        err);
+    if (!ok) {
+      kfd_->free_buffer(next_slab);
+      return false;
+    }
+    if (next.cfg.text_hidden_size != arch_.dim) {
+      kfd_->free_buffer(next_slab);
+      err = "NemoChonkAqlEngine: Pixtral text_hidden_size mismatch with loaded GGUF";
+      return false;
+    }
+    const int32_t cap_patches = std::max<int32_t>(1024, eff_max_tokens * next.cfg.merge_area());
+    const auto sc_layout = pixtral_vision::PixtralScratchLayout::Build(cap_patches, next.cfg);
+    catalyst::KfdBuffer next_scratch{};
+    if (!kfd_->alloc_coherent_uma(sc_layout.total_bytes, 2ull << 20, next_scratch, err)) {
+      kfd_->free_buffer(next_slab);
+      return false;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    kfd_->free_buffer(vis_weights_slab_);
+    kfd_->free_buffer(vis_scratch_slab_);
+    vis_weights_slab_ = std::move(next_slab);
+    vis_scratch_slab_ = std::move(next_scratch);
+    vis_weights_ = std::move(next);
+    vis_scratch_layout_ = sc_layout;
+    vis_max_image_tokens_ = eff_max_tokens;
+    vis_loaded_ = true;
+    return true;
+  }
+
+  bool encode_vision_images(
+      std::span<const pixtral_vision::PreprocessedPixtralImage> images,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
+      std::string& err) {
+    out_embeds_f32.clear();
+    out_encode_ms = 0.0;
+    if (!vis_loaded_) {
+      err = "NemoChonkAqlEngine: vision model not loaded";
+      return false;
+    }
+    if (images.empty()) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto& cfg = vis_weights_.cfg;
+    const auto& sc = vis_scratch_layout_;
+    const int32_t D = cfg.hidden_size;
+    const int32_t F = cfg.intermediate_size;
+    const int32_t H = cfg.num_heads;
+    const int32_t hd = cfg.head_dim;
+    const int32_t TD = cfg.text_hidden_size;
+    const int32_t pdim = cfg.patch_dim();
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    auto sva = [&](size_t off) -> uint64_t { return vis_scratch_slab_.va + off; };
+
+    size_t total_merged = 0;
+    for (const auto& img : images) total_merged += static_cast<size_t>(img.num_merged_tokens);
+    out_embeds_f32.reserve(total_merged * static_cast<size_t>(TD));
+
+    uint8_t* ka_host = kernarg_buf_.cpu_bytes();
+    const uint64_t ka_va = kernarg_buf_.va;
+    const size_t ka_cap = kernarg_buf_.size;
+    const auto hctx = kfd_->hidden_kernarg_context();
+    std::vector<catalyst::AqlKernelDispatchPacket> pkts;
+    pkts.reserve(512);
+    size_t ka_off = 0;
+
+    auto flush = [&]() -> bool {
+      if (pkts.empty()) return true;
+      if (!kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err)) return false;
+      pkts.clear();
+      ka_off = 0;
+      return true;
+    };
+    auto emit = [&](const catalyst::AqlKernelInfo* ki,
+                    uint32_t gx, uint32_t gy, uint32_t gz,
+                    uint16_t bx, uint16_t by, uint16_t bz,
+                    auto&& pack_fn) -> bool {
+      const size_t align = std::max<size_t>(16u, ki->kernarg_segment_align);
+      ka_off = align_up(ka_off, align);
+      if (ka_off + ki->kernarg_segment_size > ka_cap) {
+        if (!flush()) return false;
+        ka_off = align_up(ka_off, align);
+      }
+      catalyst::KernargPacker kp(*ki, std::span<uint8_t>(ka_host + ka_off, ki->kernarg_segment_size));
+      if (!pack_fn(kp)) return false;
+      if (!kp.finalize(gx, gy, gz, bx, by, bz, err, hctx)) return false;
+      catalyst::AqlKernelDispatchPacket pkt{};
+      if (!kfd_->make_dispatch_packet(hsaco_, *ki, ka_va + ka_off, gx, gy, gz, bx, by, bz, pkt, err)) {
+        return false;
+      }
+      pkts.push_back(pkt);
+      ka_off += ki->kernarg_segment_size;
+      return true;
+    };
+    auto emit_gemm = [&](uint64_t x_bf16, uint64_t w_bf16, uint64_t out_f32, uint64_t out_bf16,
+                         int32_t M, int32_t N, int32_t K, int32_t add_res) -> bool {
+      return emit(k_.vis_bf16_wmma64,
+                  static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 63) / 64), 1,
+                  128, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(x_bf16, err) && kp.push_ptr(w_bf16, err) &&
+                           kp.push_ptr(0ull, err) && kp.push_ptr(out_f32, err) &&
+                           kp.push_ptr(out_bf16, err) && kp.push<int32_t>(M, err) &&
+                           kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                           kp.push<int32_t>(add_res, err) && kp.push<int32_t>(0, err);
+                  });
+    };
+    auto emit_rmsnorm = [&](uint64_t in_f32, uint64_t norm_w, uint64_t out_bf16,
+                            int32_t S, int32_t dim, float eps, int32_t write_in_f32) -> bool {
+      return emit(k_.vis_rmsnorm_bf16, static_cast<uint32_t>(S), 1, 1, 256, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(in_f32, err) && kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(norm_w, err) && kp.push_ptr(out_bf16, err) &&
+                           kp.push<int32_t>(S, err) && kp.push<int32_t>(dim, err) &&
+                           kp.push<float>(eps, err) && kp.push<int32_t>(write_in_f32, err);
+                  });
+    };
+
+    std::vector<float> rope_cos, rope_sin;
+    for (const auto& img : images) {
+      const int32_t S = img.num_patches;
+      const int32_t N = img.num_merged_tokens;
+      if (S <= 0 || N <= 0 || S > sc.cap_patches) {
+        err = "NemoChonkAqlEngine: image patch count exceeds vision scratch capacity";
+        return false;
+      }
+      if (img.pixel_values_bf16.size() != static_cast<size_t>(S) * static_cast<size_t>(pdim)) {
+        err = "NemoChonkAqlEngine: image pixel_values_bf16 size mismatch";
+        return false;
+      }
+      pixtral_vision::build_pixtral_rope_tables(img.grid_h, img.grid_w, cfg, rope_cos, rope_sin);
+      const auto merge_idx = pixtral_vision::build_pixtral_patch_merge_src_indices(
+          img.grid_h, img.grid_w, cfg.spatial_merge_size);
+
+      uint8_t* sb = vis_scratch_slab_.cpu_bytes();
+      std::memcpy(sb + sc.pixel_bf16_off, img.pixel_values_bf16.data(),
+                  img.pixel_values_bf16.size() * sizeof(uint16_t));
+      std::memcpy(sb + sc.merge_src_idx_off, merge_idx.data(), merge_idx.size() * sizeof(int32_t));
+      std::memcpy(sb + sc.rope_cos_off, rope_cos.data(), rope_cos.size() * sizeof(float));
+      std::memcpy(sb + sc.rope_sin_off, rope_sin.data(), rope_sin.size() * sizeof(float));
+      std::atomic_thread_fence(std::memory_order_release);
+
+      // 1. patch_conv -> in-place ln_pre (residual entering layer 0 is ln_pre(patch_conv(x)))
+      if (!emit_gemm(sva(sc.pixel_bf16_off), vis_weights_.patch_conv_w,
+                     sva(sc.hidden_f32_off), 0ull, S, D, pdim, 0) ||
+          !emit_rmsnorm(sva(sc.hidden_f32_off), vis_weights_.ln_pre_w,
+                        0ull, S, D, cfg.norm_eps, /*write_in_f32=*/1)) {
+        return false;
+      }
+
+      // 2. 30 Pixtral ViT layers (bidirectional attention + 2D RoPE + SwiGLU)
+      for (int32_t l = 0; l < cfg.num_layers; ++l) {
+        const auto& lp = vis_weights_.layers[static_cast<size_t>(l)];
+        if (!emit_rmsnorm(sva(sc.hidden_f32_off), lp.attn_norm_w,
+                          sva(sc.norm_bf16_off), S, D, cfg.norm_eps, /*write_in_f32=*/0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wq, sva(sc.q_f32_off), 0ull, S, D, D, 0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wk, sva(sc.k_f32_off), 0ull, S, D, D, 0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wv, sva(sc.v_f32_off), 0ull, S, D, D, 0) ||
+            !emit(k_.vis_rope2d_f32, static_cast<uint32_t>(S), static_cast<uint32_t>(H), 1,
+                  static_cast<uint16_t>(hd / 2), 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(sva(sc.q_f32_off), err) &&
+                           kp.push_ptr(sva(sc.k_f32_off), err) &&
+                           kp.push_ptr(sva(sc.rope_cos_off), err) &&
+                           kp.push_ptr(sva(sc.rope_sin_off), err) &&
+                           kp.push<int32_t>(S, err) && kp.push<int32_t>(H, err) &&
+                           kp.push<int32_t>(hd, err);
+                  }) ||
+            !emit(k_.vis_attn_hd128_f32,
+                  static_cast<uint32_t>((S + 7) / 8), static_cast<uint32_t>(H), 1, 256, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(sva(sc.q_f32_off), err) &&
+                           kp.push_ptr(sva(sc.k_f32_off), err) &&
+                           kp.push_ptr(sva(sc.v_f32_off), err) &&
+                           kp.push_ptr(sva(sc.norm_bf16_off), err) &&
+                           kp.push<int32_t>(S, err) && kp.push<int32_t>(H, err) &&
+                           kp.push<float>(attn_scale, err);
+                  }) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wo, sva(sc.hidden_f32_off), 0ull, S, D, D, 1) ||
+            !emit_rmsnorm(sva(sc.hidden_f32_off), lp.ffn_norm_w,
+                          sva(sc.norm_bf16_off), S, D, cfg.norm_eps, /*write_in_f32=*/0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.w1, sva(sc.gate_f32_off), 0ull, S, F, D, 0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.w3, sva(sc.q_f32_off), 0ull, S, F, D, 0) ||
+            !emit(k_.vis_swiglu_bf16,
+                  static_cast<uint32_t>((S * F + 255) / 256), 1, 1, 256, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(sva(sc.gate_f32_off), err) &&
+                           kp.push_ptr(sva(sc.q_f32_off), err) &&
+                           kp.push_ptr(sva(sc.mlp_bf16_off), err) &&
+                           kp.push<int32_t>(S * F, err);
+                  }) ||
+            !emit_gemm(sva(sc.mlp_bf16_off), lp.w2, sva(sc.hidden_f32_off), 0ull, S, D, F, 1)) {
+          return false;
+        }
+      }
+
+      // 3. pre_mm_projector_norm + 2x2 patch merge + merging_layer + w_in -> GELU(tanh) -> w_out
+      if (!emit(k_.vis_patch_merge_bf16, static_cast<uint32_t>(N), 4, 1, 256, 1, 1,
+                [&](catalyst::KernargPacker& kp) {
+                  return kp.push_ptr(sva(sc.hidden_f32_off), err) &&
+                         kp.push_ptr(sva(sc.merge_src_idx_off), err) &&
+                         kp.push_ptr(vis_weights_.pre_mm_projector_norm_w, err) &&
+                         kp.push_ptr(sva(sc.merged_bf16_off), err) &&
+                         kp.push<int32_t>(N, err) && kp.push<int32_t>(D, err) &&
+                         kp.push<float>(cfg.projector_norm_eps, err);
+                }) ||
+          !emit_gemm(sva(sc.merged_bf16_off), vis_weights_.merging_layer_w,
+                     0ull, sva(sc.proj_bf16_off), N, D, cfg.merged_hidden_size(), 0) ||
+          !emit_gemm(sva(sc.proj_bf16_off), vis_weights_.adapter_w_in,
+                     sva(sc.ad1_f32_off), 0ull, N, TD, D, 0) ||
+          !emit(k_.vis_gelu_tanh_bf16,
+                static_cast<uint32_t>((N * TD + 255) / 256), 1, 1, 256, 1, 1,
+                [&](catalyst::KernargPacker& kp) {
+                  return kp.push_ptr(sva(sc.ad1_f32_off), err) &&
+                         kp.push_ptr(sva(sc.ad1_bf16_off), err) &&
+                         kp.push<int32_t>(N * TD, err);
+                }) ||
+          !emit_gemm(sva(sc.ad1_bf16_off), vis_weights_.adapter_w_out,
+                     sva(sc.out_f32_off), 0ull, N, TD, TD, 0)) {
+        return false;
+      }
+
+      if (!flush()) return false;
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const float* out_ptr = reinterpret_cast<const float*>(sb + sc.out_f32_off);
+      out_embeds_f32.insert(out_embeds_f32.end(), out_ptr, out_ptr + static_cast<size_t>(N) * TD);
+    }
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return true;
+  }
+
+ private:
   bool elastic_kv_active_ = false;
   size_t kv_page_tokens_ = 16;
   size_t dsa_kv_pages_ = 0;
@@ -7268,10 +7704,34 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      std::vector<std::vector<float>>* out_all_logits = nullptr) {
+      std::vector<std::vector<float>>* out_all_logits = nullptr,
+      const VisionScatterView* vis_scatter = nullptr) {
+    if (vis_scatter && vis_scatter->n_rows > 0) {
+      err = "NemoChonk Metal backend does not yet support Pixtral vision scatter";
+      return false;
+    }
     return forward_trunk_chunk_metal_impl(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
                                           std::span<const int32_t>{}, out_all_logits, false, err);
   }
+
+ public:
+  [[nodiscard]] bool has_vision() const noexcept { return false; }
+  [[nodiscard]] size_t vision_weights_bytes() const noexcept { return 0u; }
+  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return 0; }
+  bool load_vision_model(const std::filesystem::path&, int32_t, std::string& err) {
+    err = "NemoChonk Metal backend does not yet support Pixtral vision";
+    return false;
+  }
+  bool encode_vision_images(
+      std::span<const pixtral_vision::PreprocessedPixtralImage>,
+      std::vector<float>&,
+      double&,
+      std::string& err) {
+    err = "NemoChonk Metal backend does not yet support Pixtral vision";
+    return false;
+  }
+
+ private:
 
   bool forward_slots_metal(
       std::span<const int32_t> slot_ids,
@@ -9101,6 +9561,7 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_all_h,
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
+      const VisionScatterView* vis_scatter = nullptr,
       std::span<const int32_t> parent_idx = {},
       std::span<const uint32_t> ancestry_mask = {},
       bool tree_mode = false) {
@@ -9136,6 +9597,17 @@ class NemoChonkAqlEngine {
       for (int32_t s = 0; s < S; ++s) {
         std::memcpy(streams.data() + (static_cast<size_t>(m) * S + s) * D, e.data(),
                     static_cast<size_t>(D) * sizeof(float));
+      }
+    }
+    if (vis_scatter && vis_scatter->n_rows > 0) {
+      for (int32_t i = 0; i < vis_scatter->n_rows; ++i) {
+        const int32_t dst = vis_scatter->local_rows[i];
+        if (dst < 0 || dst >= M) continue;
+        const float* sp = vis_scatter->host_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
+        for (int32_t s = 0; s < S; ++s) {
+          std::memcpy(streams.data() + (static_cast<size_t>(dst) * S + s) * D, sp,
+                      static_cast<size_t>(D) * sizeof(float));
+        }
       }
     }
 
@@ -9481,7 +9953,7 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_all_h,
       std::string& err) {
     return forward_trunk_chunk(tree_tokens, static_cast<int32_t>(tree_tokens.size()), out_argmax,
-                               nullptr, out_all_h, err, &out_all_logits, parent_idx, ancestry_mask, true);
+                               nullptr, out_all_h, err, &out_all_logits, nullptr, parent_idx, ancestry_mask, true);
   }
 
   bool commit_tree_path_host(
@@ -10019,6 +10491,25 @@ class NemoChonkAqlEngine {
   std::unique_ptr<HearthGgufBundle> host_bundle_;
   NemoChonkModelWeights host_weights_{};
   std::vector<HostSlotState> host_slots_;
+
+ public:
+  [[nodiscard]] bool has_vision() const noexcept { return false; }
+  [[nodiscard]] size_t vision_weights_bytes() const noexcept { return 0u; }
+  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return 0; }
+  bool load_vision_model(const std::filesystem::path&, int32_t, std::string& err) {
+    err = "NemoChonk host-ref backend does not support Pixtral vision";
+    return false;
+  }
+  bool encode_vision_images(
+      std::span<const pixtral_vision::PreprocessedPixtralImage>,
+      std::vector<float>&,
+      double&,
+      std::string& err) {
+    err = "NemoChonk host-ref backend does not support Pixtral vision";
+    return false;
+  }
+
+ private:
 #endif
 
   NemoChonkInitOptions opts_{};
