@@ -37,7 +37,11 @@ inline bool is_fm2e_tensor(const GgufTensorView& tv) noexcept {
 }
 
 inline bool parse_fm2e_dims(
-    const GgufTensorView& tv, uint32_t& n_experts, uint32_t& max_rows, uint32_t& max_cols) noexcept {
+    const GgufTensorView& tv,
+    uint32_t& n_experts,
+    uint32_t& max_rows,
+    uint32_t& max_cols,
+    bool is_w1) noexcept {
   if (!is_fm2e_tensor(tv)) return false;
   uint32_t ver = 0;
   std::memcpy(&ver, tv.data + 4, 4);
@@ -52,10 +56,11 @@ inline bool parse_fm2e_dims(
   for (uint32_t e = 0; e < n_experts; ++e) {
     Fm2eExpertEntry ent{};
     std::memcpy(&ent, tv.data + 16u + static_cast<size_t>(e) * 32u, 32u);
+    const uint32_t live_cap = is_w1 ? ent.rows : ent.cols;
     if (ent.byte_offset < hdr_end || (ent.byte_offset & 31u) != 0u ||
         ent.byte_offset > tv.n_bytes || ent.byte_len > tv.n_bytes - ent.byte_offset ||
         ent.code_id > 3u || ent.rows == 0u || ent.cols == 0u ||
-        (ent.rows & 15u) != 0u || (ent.cols & 127u) != 0u || ent.live_dim > ent.rows) {
+        (ent.rows & 15u) != 0u || (ent.cols & 127u) != 0u || ent.live_dim > live_cap) {
       return false;
     }
     max_rows = std::max(max_rows, ent.rows);
@@ -372,8 +377,8 @@ class NemoChonkGgufLoader {
           blk.is_fitq2_moe = true;
           uint32_t ne_up = 0, mr_up = 0, mc_up = 0;
           uint32_t ne_dn = 0, mr_dn = 0, mc_dn = 0;
-          if (!parse_fm2e_dims(blk.ffn_up_exps, ne_up, mr_up, mc_up) ||
-              !parse_fm2e_dims(blk.ffn_down_exps, ne_dn, mr_dn, mc_dn)) {
+          if (!parse_fm2e_dims(blk.ffn_up_exps, ne_up, mr_up, mc_up, /*is_w1=*/true) ||
+              !parse_fm2e_dims(blk.ffn_down_exps, ne_dn, mr_dn, mc_dn, /*is_w1=*/false)) {
             throw std::runtime_error("Invalid FM2E FITQ2 MoE header at block " + std::to_string(b));
           }
           if (ne_up != ne_dn || static_cast<int32_t>(ne_up) != a.n_experts || mc_up != mr_dn) {

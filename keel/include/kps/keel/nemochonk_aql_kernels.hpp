@@ -3480,39 +3480,40 @@ extern "C" __global__ void __launch_bounds__(64) k_nc_gdp_norm_gate_quant(
 // 31. Multi-Slot Continuous Batching & 1M-Context GPU-Resident DSA Top-K!
 // ---------------------------------------------------------------------------
 
-// 31A. Batched multi-slot 1-token GDP step (grid=(n_heads=24, B, 1), block=256).
-// Each slot b has its own conv_state/ssm_state pointers so B concurrent requests
-// run in ONE kernel launch across all 40 CUs!
-extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
-    const float* __restrict__ Q_in,       // [B, n_heads * 128]
-    const float* __restrict__ K_in,       // [B, H * n_heads * 128]
-    const float* __restrict__ V_in,       // [B, H * n_heads * 64]
-    const float* __restrict__ decay_in,   // [B, n_heads]
-    const float* __restrict__ beta_in,    // [B, H * n_heads]
-    const float* __restrict__ gate_in,    // [B, n_heads * 64]
-    const float* __restrict__ conv_w,     // [total_conv_dim, 4] F32
-    const float* __restrict__ ssm_a,      // [n_heads]
-    const float* __restrict__ dt_bias,    // [n_heads] (nullable)
-    const float* __restrict__ o_norm_w,   // [n_heads * 64]
-    const uint64_t* __restrict__ conv_ptrs, // [B] device pointers to layer conv_state
-    const uint64_t* __restrict__ ssm_ptrs,  // [B] device pointers to layer ssm_state
-    float* __restrict__ out,              // [B, n_heads * 64]
-    int8_t* __restrict__ out_qs,          // optional [B, n_heads * 64]
-    float* __restrict__ out_qd,           // optional [B, n_heads * 2]
-    uint16_t* __restrict__ out_bf16,      // optional [B, n_heads * 64]
-    int32_t B,
+// Shared single-row GDP update keeping S[8][4] in registers so single-step and
+// multi-token speculative verify share one exact implementation.
+__device__ __forceinline__ void nc_gdp_step_row_in_regs(
+    float S[8][4],
+    float* __restrict__ conv_state,
+    const float* __restrict__ Q_in,
+    const float* __restrict__ K_in,
+    const float* __restrict__ V_in,
+    const float* __restrict__ decay_in,
+    const float* __restrict__ beta_in,
+    const float* __restrict__ gate_in,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ o_norm_w,
+    float* __restrict__ out,
+    int8_t* __restrict__ out_qs,
+    float* __restrict__ out_qd,
+    uint16_t* __restrict__ out_bf16,
+    int32_t row,
+    int32_t h,
+    int32_t tid,
+    int32_t wave,
+    int32_t lane,
     int32_t n_heads,
     int32_t num_householder,
     int32_t has_decay_min,
     float decay_min,
-    float rms_eps) {
-  const int32_t h = static_cast<int32_t>(blockIdx.x);
-  const int32_t b = static_cast<int32_t>(blockIdx.y);
-  if (h >= n_heads || b >= B) return;
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t wave = tid >> 5;
-  const int32_t lane = tid & 31;
-
+    float rms_eps,
+    float* __restrict__ s_q,
+    float s_k[kNcGdpMaxHouseholder][128],
+    float s_v[kNcGdpMaxHouseholder][64],
+    float* __restrict__ s_og,
+    float* __restrict__ s_norm_ss) {
   constexpr int32_t kDk = 128;
   constexpr int32_t kDv = 64;
   const int32_t q_dim = n_heads * kDk;
@@ -3520,27 +3521,9 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
   const int32_t v_dim = num_householder * n_heads * kDv;
   const int32_t total_conv = q_dim + k_dim + v_dim;
 
-  float* conv_state = reinterpret_cast<float*>(conv_ptrs[b]);
-  float* ssm_state = reinterpret_cast<float*>(ssm_ptrs[b]);
-  float* sh_base = ssm_state + static_cast<size_t>(h) * (kDv * kDk);
-
-  float S[8][4];
-#pragma unroll
-  for (int32_t r = 0; r < 8; ++r) {
-    const int32_t v_idx = wave * 8 + r;
-    const float4 v4 = *reinterpret_cast<const float4*>(sh_base + v_idx * kDk + lane * 4);
-    S[r][0] = v4.x; S[r][1] = v4.y; S[r][2] = v4.z; S[r][3] = v4.w;
-  }
-
-  __shared__ float s_q[kDk];
-  __shared__ float s_k[kNcGdpMaxHouseholder][kDk];
-  __shared__ float s_v[kNcGdpMaxHouseholder][kDv];
-  __shared__ float s_og[kDv];
-  __shared__ float s_norm_ss[8];
-
   const int32_t q_ch = h * kDk + tid;
   if (tid < kDk) {
-    const float xq = Q_in[static_cast<size_t>(b) * q_dim + q_ch];
+    const float xq = Q_in[static_cast<size_t>(row) * q_dim + q_ch];
     const float4 qw4 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(q_ch) * 4u);
     const float h0 = conv_state[0 * total_conv + q_ch];
     const float h1 = conv_state[1 * total_conv + q_ch];
@@ -3552,7 +3535,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
     for (int32_t u = 0; u < num_householder; ++u) {
       const int32_t k_off = (u * n_heads + h) * kDk + tid;
       const int32_t c_ch = q_dim + k_off;
-      const float xk = K_in[static_cast<size_t>(b) * k_dim + k_off];
+      const float xk = K_in[static_cast<size_t>(row) * k_dim + k_off];
       const float4 kw4 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c_ch) * 4u);
       const float kh0 = conv_state[0 * total_conv + c_ch];
       const float kh1 = conv_state[1 * total_conv + c_ch];
@@ -3567,7 +3550,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
     for (int32_t u = 0; u < num_householder; ++u) {
       const int32_t v_off = (u * n_heads + h) * kDv + vi;
       const int32_t c_ch = q_dim + k_dim + v_off;
-      const float xv = V_in[static_cast<size_t>(b) * v_dim + v_off];
+      const float xv = V_in[static_cast<size_t>(row) * v_dim + v_off];
       const float4 vw4 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c_ch) * 4u);
       const float vh0 = conv_state[0 * total_conv + c_ch];
       const float vh1 = conv_state[1 * total_conv + c_ch];
@@ -3603,7 +3586,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
 
   const float a_h = ssm_a[h];
   const float bias_h = dt_bias ? dt_bias[h] : 0.0f;
-  float log_g = a_h * nc_softplus(decay_in[static_cast<size_t>(b) * n_heads + h] + bias_h);
+  float log_g = a_h * nc_softplus(decay_in[static_cast<size_t>(row) * n_heads + h] + bias_h);
   if (has_decay_min && log_g < decay_min) log_g = decay_min;
   const float g_decay = expf(log_g);
 #pragma unroll
@@ -3613,7 +3596,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
   }
 
   for (int32_t u = 0; u < num_householder; ++u) {
-    const float beta_u = nc_sigmoid(beta_in[static_cast<size_t>(b) * (num_householder * n_heads) + u * n_heads + h]);
+    const float beta_u = nc_sigmoid(beta_in[static_cast<size_t>(row) * (num_householder * n_heads) + u * n_heads + h]);
     const float k0 = s_k[u][lane * 4 + 0];
     const float k1 = s_k[u][lane * 4 + 1];
     const float k2 = s_k[u][lane * 4 + 2];
@@ -3652,7 +3635,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
     nc_wave_sum4(ov0, ov1, ov2, ov3);
     if (lane == 0) {
       const float ovs[4] = {ov0, ov1, ov2, ov3};
-      const size_t gb = static_cast<size_t>(b) * (n_heads * kDv) + h * kDv + wave * 8 + r0;
+      const size_t gb = static_cast<size_t>(row) * (n_heads * kDv) + h * kDv + wave * 8 + r0;
 #pragma unroll
       for (int32_t j = 0; j < 4; ++j) {
         const float og = ovs[j] * nc_silu_fast(gate_in[gb + j]);
@@ -3671,14 +3654,192 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
     const float inv_rms = rsqrtf(tot / static_cast<float>(kDv) + rms_eps);
     const int32_t ch = h * kDv + tid;
     const float val = s_og[tid] * inv_rms * o_norm_w[ch];
-    out[static_cast<size_t>(b) * (n_heads * kDv) + ch] = val;
+    out[static_cast<size_t>(row) * (n_heads * kDv) + ch] = val;
     if (out_qs || out_bf16) {
       const int32_t blk = h * 2 + wave;
       const int32_t nblk_out = n_heads * 2;
       nc_quant_block32(val, lane,
-                       out_qs ? (out_qs + static_cast<size_t>(b) * (n_heads * kDv) + (blk << 5)) : nullptr,
-                       out_qd ? (out_qd + static_cast<size_t>(b) * nblk_out + blk) : nullptr,
-                       out_bf16 ? (out_bf16 + static_cast<size_t>(b) * (n_heads * kDv) + (blk << 5)) : nullptr);
+                       out_qs ? (out_qs + static_cast<size_t>(row) * (n_heads * kDv) + (blk << 5)) : nullptr,
+                       out_qd ? (out_qd + static_cast<size_t>(row) * nblk_out + blk) : nullptr,
+                       out_bf16 ? (out_bf16 + static_cast<size_t>(row) * (n_heads * kDv) + (blk << 5)) : nullptr);
+    }
+  }
+}
+
+// 31A. Batched multi-slot 1-token GDP step (grid=(n_heads=24, B, 1), block=256).
+// Each slot b has its own conv_state/ssm_state pointers so B concurrent requests
+// run in ONE kernel launch across all 40 CUs!
+extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
+    const float* __restrict__ Q_in,       // [B, n_heads * 128]
+    const float* __restrict__ K_in,       // [B, H * n_heads * 128]
+    const float* __restrict__ V_in,       // [B, H * n_heads * 64]
+    const float* __restrict__ decay_in,   // [B, n_heads]
+    const float* __restrict__ beta_in,    // [B, H * n_heads]
+    const float* __restrict__ gate_in,    // [B, n_heads * 64]
+    const float* __restrict__ conv_w,     // [total_conv_dim, 4] F32
+    const float* __restrict__ ssm_a,      // [n_heads]
+    const float* __restrict__ dt_bias,    // [n_heads] (nullable)
+    const float* __restrict__ o_norm_w,   // [n_heads * 64]
+    const uint64_t* __restrict__ conv_ptrs, // [B] device pointers to layer conv_state
+    const uint64_t* __restrict__ ssm_ptrs,  // [B] device pointers to layer ssm_state
+    float* __restrict__ out,              // [B, n_heads * 64]
+    int8_t* __restrict__ out_qs,          // optional [B, n_heads * 64]
+    float* __restrict__ out_qd,           // optional [B, n_heads * 2]
+    uint16_t* __restrict__ out_bf16,      // optional [B, n_heads * 64]
+    int32_t B,
+    int32_t n_heads,
+    int32_t num_householder,
+    int32_t has_decay_min,
+    float decay_min,
+    float rms_eps) {
+  const int32_t h = static_cast<int32_t>(blockIdx.x);
+  const int32_t b = static_cast<int32_t>(blockIdx.y);
+  if (h >= n_heads || b >= B) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  constexpr int32_t kDk = 128;
+  constexpr int32_t kDv = 64;
+  float* conv_state = reinterpret_cast<float*>(conv_ptrs[b]);
+  float* ssm_state = reinterpret_cast<float*>(ssm_ptrs[b]);
+  float* sh_base = ssm_state + static_cast<size_t>(h) * (kDv * kDk);
+
+  float S[8][4];
+#pragma unroll
+  for (int32_t r = 0; r < 8; ++r) {
+    const int32_t v_idx = wave * 8 + r;
+    const float4 v4 = *reinterpret_cast<const float4*>(sh_base + v_idx * kDk + lane * 4);
+    S[r][0] = v4.x; S[r][1] = v4.y; S[r][2] = v4.z; S[r][3] = v4.w;
+  }
+
+  __shared__ float s_q[kDk];
+  __shared__ float s_k[kNcGdpMaxHouseholder][kDk];
+  __shared__ float s_v[kNcGdpMaxHouseholder][kDv];
+  __shared__ float s_og[kDv];
+  __shared__ float s_norm_ss[8];
+
+  nc_gdp_step_row_in_regs(
+      S, conv_state, Q_in, K_in, V_in, decay_in, beta_in, gate_in,
+      conv_w, ssm_a, dt_bias, o_norm_w, out, out_qs, out_qd, out_bf16,
+      b, h, tid, wave, lane, n_heads, num_householder, has_decay_min, decay_min, rms_eps,
+      s_q, s_k, s_v, s_og, s_norm_ss);
+
+#pragma unroll
+  for (int32_t r = 0; r < 8; ++r) {
+    const int32_t v_idx = wave * 8 + r;
+    *reinterpret_cast<float4*>(sh_base + v_idx * kDk + lane * 4) =
+        make_float4(S[r][0], S[r][1], S[r][2], S[r][3]);
+  }
+}
+
+// 31A2. Batched multi-slot W-token speculative verify GDP step (grid=(n_heads=24, B, 1), block=256).
+// Keeps S[8][4] in registers across w=0..W-1, writes snapshots w=0..W-2 to trace_conv/trace_ssm,
+// and commits w=W-1 to live conv_state/ssm_state.
+extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots_verify(
+    const float* __restrict__ Q_in,       // [B * W, n_heads * 128]
+    const float* __restrict__ K_in,       // [B * W, H * n_heads * 128]
+    const float* __restrict__ V_in,       // [B * W, H * n_heads * 64]
+    const float* __restrict__ decay_in,   // [B * W, n_heads]
+    const float* __restrict__ beta_in,    // [B * W, H * n_heads]
+    const float* __restrict__ gate_in,    // [B * W, n_heads * 64]
+    const float* __restrict__ conv_w,     // [total_conv_dim, 4] F32
+    const float* __restrict__ ssm_a,      // [n_heads]
+    const float* __restrict__ dt_bias,    // [n_heads] (nullable)
+    const float* __restrict__ o_norm_w,   // [n_heads * 64]
+    const uint64_t* __restrict__ conv_ptrs, // [B] device pointers to layer conv_state
+    const uint64_t* __restrict__ ssm_ptrs,  // [B] device pointers to layer ssm_state
+    float* __restrict__ trace_conv,       // [B, W - 1, 3 * total_conv]
+    float* __restrict__ trace_ssm,        // [B, W - 1, n_heads * 64 * 128]
+    float* __restrict__ out,              // [B * W, n_heads * 64]
+    int8_t* __restrict__ out_qs,          // optional [B * W, n_heads * 64]
+    float* __restrict__ out_qd,           // optional [B * W, n_heads * 2]
+    uint16_t* __restrict__ out_bf16,      // optional [B * W, n_heads * 64]
+    int32_t B,
+    int32_t W,
+    int32_t n_heads,
+    int32_t num_householder,
+    int32_t has_decay_min,
+    float decay_min,
+    float rms_eps) {
+  const int32_t h = static_cast<int32_t>(blockIdx.x);
+  const int32_t b = static_cast<int32_t>(blockIdx.y);
+  if (h >= n_heads || b >= B || W < 1) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  constexpr int32_t kDk = 128;
+  constexpr int32_t kDv = 64;
+  const int32_t q_dim = n_heads * kDk;
+  const int32_t k_dim = num_householder * n_heads * kDk;
+  const int32_t v_dim = num_householder * n_heads * kDv;
+  const int32_t total_conv = q_dim + k_dim + v_dim;
+  const size_t ssm_layer_elems = static_cast<size_t>(n_heads) * (kDv * kDk);
+  const size_t conv_layer_elems = 3u * static_cast<size_t>(total_conv);
+
+  float* conv_state = reinterpret_cast<float*>(conv_ptrs[b]);
+  float* ssm_state = reinterpret_cast<float*>(ssm_ptrs[b]);
+  float* sh_base = ssm_state + static_cast<size_t>(h) * (kDv * kDk);
+
+  float S[8][4];
+#pragma unroll
+  for (int32_t r = 0; r < 8; ++r) {
+    const int32_t v_idx = wave * 8 + r;
+    const float4 v4 = *reinterpret_cast<const float4*>(sh_base + v_idx * kDk + lane * 4);
+    S[r][0] = v4.x; S[r][1] = v4.y; S[r][2] = v4.z; S[r][3] = v4.w;
+  }
+
+  __shared__ float s_q[kDk];
+  __shared__ float s_k[kNcGdpMaxHouseholder][kDk];
+  __shared__ float s_v[kNcGdpMaxHouseholder][kDv];
+  __shared__ float s_og[kDv];
+  __shared__ float s_norm_ss[8];
+
+  const int32_t wm1 = W - 1;
+  for (int32_t w = 0; w < W; ++w) {
+    const int32_t row = b * W + w;
+    nc_gdp_step_row_in_regs(
+        S, conv_state, Q_in, K_in, V_in, decay_in, beta_in, gate_in,
+        conv_w, ssm_a, dt_bias, o_norm_w, out, out_qs, out_qd, out_bf16,
+        row, h, tid, wave, lane, n_heads, num_householder, has_decay_min, decay_min, rms_eps,
+        s_q, s_k, s_v, s_og, s_norm_ss);
+
+    if (w < wm1) {
+      const size_t snap_idx = static_cast<size_t>(b) * static_cast<size_t>(wm1) + static_cast<size_t>(w);
+      if (trace_ssm) {
+        float* ts_base = trace_ssm + snap_idx * ssm_layer_elems + static_cast<size_t>(h) * (kDv * kDk);
+#pragma unroll
+        for (int32_t r = 0; r < 8; ++r) {
+          const int32_t v_idx = wave * 8 + r;
+          *reinterpret_cast<float4*>(ts_base + v_idx * kDk + lane * 4) =
+              make_float4(S[r][0], S[r][1], S[r][2], S[r][3]);
+        }
+      }
+      if (trace_conv) {
+        float* tc = trace_conv + snap_idx * conv_layer_elems;
+        if (tid < kDk) {
+          const int32_t q_ch = h * kDk + tid;
+          tc[0 * total_conv + q_ch] = conv_state[0 * total_conv + q_ch];
+          tc[1 * total_conv + q_ch] = conv_state[1 * total_conv + q_ch];
+          tc[2 * total_conv + q_ch] = conv_state[2 * total_conv + q_ch];
+          for (int32_t u = 0; u < num_householder; ++u) {
+            const int32_t c_ch = q_dim + (u * n_heads + h) * kDk + tid;
+            tc[0 * total_conv + c_ch] = conv_state[0 * total_conv + c_ch];
+            tc[1 * total_conv + c_ch] = conv_state[1 * total_conv + c_ch];
+            tc[2 * total_conv + c_ch] = conv_state[2 * total_conv + c_ch];
+          }
+        } else if (tid < 128 + kDv) {
+          const int32_t vi = tid - 128;
+          for (int32_t u = 0; u < num_householder; ++u) {
+            const int32_t c_ch = q_dim + k_dim + (u * n_heads + h) * kDv + vi;
+            tc[0 * total_conv + c_ch] = conv_state[0 * total_conv + c_ch];
+            tc[1 * total_conv + c_ch] = conv_state[1 * total_conv + c_ch];
+            tc[2 * total_conv + c_ch] = conv_state[2 * total_conv + c_ch];
+          }
+        }
+      }
+      __syncthreads();
     }
   }
 
@@ -3687,6 +3848,51 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_step_slots(
     const int32_t v_idx = wave * 8 + r;
     *reinterpret_cast<float4*>(sh_base + v_idx * kDk + lane * 4) =
         make_float4(S[r][0], S[r][1], S[r][2], S[r][3]);
+  }
+}
+
+// 31A3. One-launch GDP trace rollback for all layers & rejected slots (grid=(n_heads, B, n_gdp_layers), block=256).
+extern "C" __global__ void __launch_bounds__(256) k_nc_gdp_restore_slots_trace(
+    const uint64_t* __restrict__ conv_ptrs, // [n_gdp_layers, ns_stride]
+    const uint64_t* __restrict__ ssm_ptrs,  // [n_gdp_layers, ns_stride]
+    const float* __restrict__ trace_conv,   // [n_gdp_layers, B, W - 1, 3 * total_conv]
+    const float* __restrict__ trace_ssm,    // [n_gdp_layers, B, W - 1, n_heads * 64 * 128]
+    const int32_t* __restrict__ keep_arr,   // [B]
+    int32_t B,
+    int32_t ns_stride,
+    int32_t W,
+    int32_t n_heads,
+    int32_t total_conv) {
+  const int32_t h = static_cast<int32_t>(blockIdx.x);
+  const int32_t b = static_cast<int32_t>(blockIdx.y);
+  const int32_t g = static_cast<int32_t>(blockIdx.z);
+  if (h >= n_heads || b >= B || W < 2) return;
+  const int32_t keep = keep_arr[b];
+  if (keep < 1 || keep >= W) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wm1 = W - 1;
+  const size_t snap_global = (static_cast<size_t>(g) * static_cast<size_t>(B) + static_cast<size_t>(b)) *
+                                 static_cast<size_t>(wm1) +
+                             static_cast<size_t>(keep - 1);
+  constexpr int32_t kHeadElems = 64 * 128;
+  const size_t ssm_layer_elems = static_cast<size_t>(n_heads) * static_cast<size_t>(kHeadElems);
+  const float4* src_s = reinterpret_cast<const float4*>(
+      trace_ssm + snap_global * ssm_layer_elems + static_cast<size_t>(h) * static_cast<size_t>(kHeadElems));
+  float4* dst_s = reinterpret_cast<float4*>(
+      reinterpret_cast<float*>(ssm_ptrs[static_cast<size_t>(g) * static_cast<size_t>(ns_stride) + static_cast<size_t>(b)]) +
+      static_cast<size_t>(h) * static_cast<size_t>(kHeadElems));
+  for (int32_t i = tid; i < kHeadElems / 4; i += 256) {
+    dst_s[i] = src_s[i];
+  }
+  if (h == 0) {
+    const int32_t conv_elems = 3 * total_conv;
+    const float* src_c = trace_conv + snap_global * static_cast<size_t>(conv_elems);
+    float* dst_c = reinterpret_cast<float*>(
+        conv_ptrs[static_cast<size_t>(g) * static_cast<size_t>(ns_stride) + static_cast<size_t>(b)]);
+    for (int32_t i = tid; i < conv_elems; i += 256) {
+      dst_c[i] = src_c[i];
+    }
   }
 }
 
@@ -9636,6 +9842,114 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_fitq2_moe_iu8_block_sh
       }
     }
     __syncthreads();
+  }
+}
+
+// 37. Fast GPU sparse min_p + argmax extractor for lossless speculative sampling.
+// Replaces 32-96 MiB CPU logits memcpy + 262K-elem scalar scans with <= 8 KiB/row!
+// When row_deltas[r] >= 0.0f (greedy) only best_id/max_logit are written.
+// Grid: (n_rows, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_nc_logits_minp_extract(
+    const float* __restrict__ logits,     // [n_rows, V]
+    const float* __restrict__ row_deltas, // [n_rows] negative floor offset (T*log(min_p)-1e-4) or >=0 for greedy
+    int32_t* __restrict__ out_cnt,        // [n_rows]
+    int32_t* __restrict__ out_ovf,        // [n_rows]
+    int32_t* __restrict__ out_best,       // [n_rows]
+    float* __restrict__ out_max,          // [n_rows]
+    int32_t* __restrict__ out_ids,        // [n_rows, max_cands]
+    float* __restrict__ out_logits,       // [n_rows, max_cands]
+    int32_t n_rows,
+    int32_t V,
+    int32_t max_cands) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  if (r >= n_rows || V <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const float* row = logits + static_cast<size_t>(r) * static_cast<size_t>(V);
+
+  float best_v = -3.402823466e+38f;
+  int32_t best_i = 0;
+  const int32_t v4 = V & ~3;
+  for (int32_t c = tid * 4; c < v4; c += 1024) {
+    const float4 x = *reinterpret_cast<const float4*>(row + c);
+    if (x.x > best_v || (x.x == best_v && c < best_i)) { best_v = x.x; best_i = c; }
+    if (x.y > best_v || (x.y == best_v && c + 1 < best_i)) { best_v = x.y; best_i = c + 1; }
+    if (x.z > best_v || (x.z == best_v && c + 2 < best_i)) { best_v = x.z; best_i = c + 2; }
+    if (x.w > best_v || (x.w == best_v && c + 3 < best_i)) { best_v = x.w; best_i = c + 3; }
+  }
+  for (int32_t c = v4 + tid; c < V; c += 256) {
+    const float x = row[c];
+    if (x > best_v || (x == best_v && c < best_i)) { best_v = x; best_i = c; }
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor(best_v, off, 32);
+    const int32_t oi = __shfl_xor(best_i, off, 32);
+    if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+  }
+  __shared__ float s_max[8];
+  __shared__ int32_t s_idx[8];
+  __shared__ int32_t s_cnt;
+  __shared__ int32_t s_ovf;
+  if (lane == 0) {
+    s_max[wave] = best_v;
+    s_idx[wave] = best_i;
+    if (wave == 0) { s_cnt = 0; s_ovf = 0; }
+  }
+  __syncthreads();
+
+  float g_max = s_max[0];
+  int32_t g_idx = s_idx[0];
+#pragma unroll
+  for (int32_t w = 1; w < 8; ++w) {
+    if (s_max[w] > g_max || (s_max[w] == g_max && s_idx[w] < g_idx)) {
+      g_max = s_max[w];
+      g_idx = s_idx[w];
+    }
+  }
+  const float delta = row_deltas ? row_deltas[r] : 0.0f;
+  if (tid == 0) {
+    out_best[r] = g_idx;
+    out_max[r] = g_max;
+  }
+  if (delta >= 0.0f || max_cands <= 0 || !isfinite(g_max)) {
+    if (tid == 0) { out_cnt[r] = 0; out_ovf[r] = 0; }
+    return;
+  }
+
+  const float floor_l = g_max + delta;
+  int32_t* dst_i = out_ids + static_cast<size_t>(r) * static_cast<size_t>(max_cands);
+  float* dst_v = out_logits + static_cast<size_t>(r) * static_cast<size_t>(max_cands);
+  auto push_cand = [&](int32_t id, float val) __attribute__((always_inline)) {
+    if (val >= floor_l && isfinite(val)) {
+      const int32_t pos = atomicAdd(&s_cnt, 1);
+      if (pos < max_cands) {
+        dst_i[pos] = id;
+        dst_v[pos] = val;
+      } else {
+        s_ovf = 1;
+      }
+    }
+  };
+  for (int32_t c = tid * 4; c < v4; c += 1024) {
+    const float4 x = *reinterpret_cast<const float4*>(row + c);
+    if (x.x >= floor_l || x.y >= floor_l || x.z >= floor_l || x.w >= floor_l) {
+      push_cand(c, x.x);
+      push_cand(c + 1, x.y);
+      push_cand(c + 2, x.z);
+      push_cand(c + 3, x.w);
+    }
+  }
+  for (int32_t c = v4 + tid; c < V; c += 256) {
+    const float x = row[c];
+    if (x >= floor_l) push_cand(c, x);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const int32_t c = s_cnt;
+    out_cnt[r] = (c < max_cands) ? c : max_cands;
+    out_ovf[r] = (s_ovf != 0 || c > max_cands) ? 1 : 0;
   }
 }
 

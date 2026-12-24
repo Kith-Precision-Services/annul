@@ -88,6 +88,7 @@ struct CliOptions {
   int32_t min_free_ram_mib{8192};
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
+  int32_t mtp_batch_depth{-1};  // -1 = auto (min(mtp_depth,1) for B>=2; 0..3 explicit override)
   int32_t warm_mtp_max_tokens{32};
   bool warm_mtp{true};
   bool elastic_kv{true};
@@ -268,6 +269,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 3) { err = "invalid --mtp-depth (0..3)"; return false; }
       opts.mtp_depth = static_cast<int32_t>(n);
+    } else if (arg == "--mtp-batch-depth") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < -1 || n > 3) { err = "invalid --mtp-batch-depth (-1..3)"; return false; }
+      opts.mtp_batch_depth = static_cast<int32_t>(n);
     } else if (arg == "--warm-mtp-tokens") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 4096) { err = "invalid --warm-mtp-tokens"; return false; }
@@ -463,9 +468,24 @@ struct SamplingParams {
   }
 };
 
-int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParams& sp, std::mt19937_64& rng) {
+struct SparseProbEntry {
+  int32_t id{0};
+  double p{0.0};
+};
+
+// Single source of truth for filtered, normalized sampling probabilities (reused by
+// sample_logits_host and exact lossless speculative rejection sampling).
+inline void build_filtered_probs(
+    const SamplingParams& sp,
+    std::span<const float> logits,
+    std::vector<SparseProbEntry>& out_probs,
+    int32_t& out_best_idx) {
+  out_probs.clear();
   const int32_t V = static_cast<int32_t>(logits.size());
-  if (V <= 0) return 0;
+  if (V <= 0) {
+    out_best_idx = 0;
+    return;
+  }
   int32_t best_idx = 0;
   double max_l = static_cast<double>(logits[0]);
   for (int32_t i = 1; i < V; ++i) {
@@ -475,13 +495,14 @@ int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParam
       best_idx = i;
     }
   }
+  out_best_idx = best_idx;
   if (sp.temperature <= 0.0 || sp.min_p >= 1.0 || !std::isfinite(max_l)) {
-    return best_idx;
+    out_probs.push_back(SparseProbEntry{best_idx, 1.0});
+    return;
   }
   const double inv_t = 1.0 / sp.temperature;
   std::vector<int32_t> cand;
   if (sp.min_p > 0.0) {
-    // p < min_p * max_p <=> exp((li - max_l) / T) < min_p (max_p unnormalized = exp(0) = 1.0).
     const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
     for (int32_t i = 0; i < V; ++i) {
       const double li = static_cast<double>(logits[static_cast<size_t>(i)]);
@@ -489,50 +510,255 @@ int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParam
         cand.push_back(i);
       }
     }
-    if (cand.empty()) return best_idx;
+    if (cand.empty()) {
+      out_probs.push_back(SparseProbEntry{best_idx, 1.0});
+      return;
+    }
   } else {
     cand.reserve(static_cast<size_t>(V));
     for (int32_t i = 0; i < V; ++i) {
       if (std::isfinite(logits[static_cast<size_t>(i)])) cand.push_back(i);
     }
-    if (cand.empty()) return best_idx;
+    if (cand.empty()) {
+      out_probs.push_back(SparseProbEntry{best_idx, 1.0});
+      return;
+    }
   }
-  auto cmp_desc = [&](int32_t a, int32_t b) { return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)]; };
+  auto cmp_desc = [&](int32_t a, int32_t b) {
+    return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)];
+  };
   if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < cand.size()) {
     std::partial_sort(cand.begin(), cand.begin() + sp.top_k, cand.end(), cmp_desc);
     cand.resize(static_cast<size_t>(sp.top_k));
   } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && cand.size() > 1) {
     std::sort(cand.begin(), cand.end(), cmp_desc);
   }
-  if (cand.size() == 1) return cand[0];
-  std::vector<double> probs(cand.size());
+  if (cand.size() == 1) {
+    out_probs.push_back(SparseProbEntry{cand[0], 1.0});
+    return;
+  }
+  out_probs.resize(cand.size());
   double sum = 0.0;
   for (size_t i = 0; i < cand.size(); ++i) {
     const double p = std::exp((static_cast<double>(logits[static_cast<size_t>(cand[i])]) - max_l) * inv_t);
-    probs[i] = p;
+    out_probs[i] = SparseProbEntry{cand[i], p};
     sum += p;
   }
-  if (sum <= 0.0 || !std::isfinite(sum)) return best_idx;
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{best_idx, 1.0});
+    return;
+  }
   size_t keep = cand.size();
   if (sp.top_p > 0.0 && sp.top_p < 1.0) {
     double cum = 0.0;
     for (size_t i = 0; i < cand.size(); ++i) {
-      cum += probs[i] / sum;
+      cum += out_probs[i].p / sum;
       if (cum >= sp.top_p) {
         keep = i + 1;
         break;
       }
     }
+    out_probs.resize(keep);
     sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) sum += probs[i];
+    for (const auto& e : out_probs) sum += e.p;
   }
-  std::uniform_real_distribution<double> u(0.0, sum);
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{best_idx, 1.0});
+    return;
+  }
+  const double inv_sum = 1.0 / sum;
+  for (auto& e : out_probs) e.p *= inv_sum;
+}
+
+// Builds exact same filtered probs from GPU-extracted sparse min_p candidates (falls back to full row on overflow).
+inline void build_filtered_probs_from_minp(
+    const SamplingParams& sp,
+    const kps::keel::NemoChonkAqlEngine::MinpRowData& row,
+    int32_t vocab_size,
+    std::vector<SparseProbEntry>& out_probs,
+    int32_t& out_best_idx) {
+  if (row.overflow != 0 && row.raw_full_row != nullptr) {
+    build_filtered_probs(sp, std::span<const float>(row.raw_full_row, static_cast<size_t>(vocab_size)),
+                         out_probs, out_best_idx);
+    return;
+  }
+  out_probs.clear();
+  out_best_idx = row.best_id;
+  const double max_l = static_cast<double>(row.max_logit);
+  if (sp.temperature <= 0.0 || sp.min_p >= 1.0 || !std::isfinite(max_l) || row.count <= 0) {
+    out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  const double inv_t = 1.0 / sp.temperature;
+  const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
+  std::vector<SparseProbEntry> cand;
+  cand.reserve(static_cast<size_t>(row.count));
+  std::vector<float> cand_logits;
+  cand_logits.reserve(static_cast<size_t>(row.count));
+  for (int32_t i = 0; i < row.count; ++i) {
+    const double li = static_cast<double>(row.logits[static_cast<size_t>(i)]);
+    if (std::isfinite(li) && li >= logit_floor && std::exp((li - max_l) * inv_t) >= sp.min_p) {
+      cand.push_back(SparseProbEntry{row.ids[static_cast<size_t>(i)], 0.0});
+      cand_logits.push_back(row.logits[static_cast<size_t>(i)]);
+    }
+  }
+  if (cand.empty()) {
+    out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  std::vector<size_t> order(cand.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  auto cmp_desc = [&](size_t a, size_t b) { return cand_logits[a] > cand_logits[b]; };
+  if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < order.size()) {
+    std::partial_sort(order.begin(), order.begin() + sp.top_k, order.end(), cmp_desc);
+    order.resize(static_cast<size_t>(sp.top_k));
+  } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && order.size() > 1) {
+    std::sort(order.begin(), order.end(), cmp_desc);
+  }
+  if (order.size() == 1) {
+    out_probs.push_back(SparseProbEntry{cand[order[0]].id, 1.0});
+    return;
+  }
+  out_probs.resize(order.size());
+  double sum = 0.0;
+  for (size_t i = 0; i < order.size(); ++i) {
+    const size_t oi = order[i];
+    const double p = std::exp((static_cast<double>(cand_logits[oi]) - max_l) * inv_t);
+    out_probs[i] = SparseProbEntry{cand[oi].id, p};
+    sum += p;
+  }
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  if (sp.top_p > 0.0 && sp.top_p < 1.0) {
+    double cum = 0.0;
+    size_t keep = order.size();
+    for (size_t i = 0; i < order.size(); ++i) {
+      cum += out_probs[i].p / sum;
+      if (cum >= sp.top_p) {
+        keep = i + 1;
+        break;
+      }
+    }
+    out_probs.resize(keep);
+    sum = 0.0;
+    for (const auto& e : out_probs) sum += e.p;
+  }
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
+    return;
+  }
+  const double inv_sum = 1.0 / sum;
+  for (auto& e : out_probs) e.p *= inv_sum;
+}
+
+inline int32_t sample_from_sparse_probs(
+    const std::vector<SparseProbEntry>& probs, int32_t best_idx, std::mt19937_64& rng) {
+  if (probs.empty()) return best_idx;
+  if (probs.size() == 1) return probs[0].id;
+  std::uniform_real_distribution<double> u(0.0, 1.0);
   double r = u(rng);
-  for (size_t i = 0; i < keep; ++i) {
-    r -= probs[i];
-    if (r <= 0.0) return cand[i];
+  for (const auto& e : probs) {
+    r -= e.p;
+    if (r <= 0.0) return e.id;
   }
-  return cand[keep - 1];
+  return probs.back().id;
+}
+
+// Mathematically lossless speculative rejection sampling (Leviathan/Chen 2023):
+// accepts x ~ q with min(1, p(x)/q(x)), otherwise resamples from norm(max(0, p - q)).
+inline bool spec_verify_probs_exact(
+    const SamplingParams& sp,
+    const std::vector<SparseProbEntry>& p_probs,
+    int32_t best_idx,
+    int32_t draft_tok,
+    const std::vector<SparseProbEntry>& q_probs,
+    std::mt19937_64& rng,
+    int32_t& out_tok,
+    std::vector<SparseProbEntry>& scratch_diff) {
+  if (sp.temperature <= 0.0 || sp.min_p >= 1.0) {
+    out_tok = best_idx;
+    return draft_tok == best_idx;
+  }
+  auto lookup_prob = [](const std::vector<SparseProbEntry>& vec, int32_t id) -> double {
+    for (const auto& e : vec) {
+      if (e.id == id) return e.p;
+    }
+    return 0.0;
+  };
+  const double p_x = lookup_prob(p_probs, draft_tok);
+  const double q_x = lookup_prob(q_probs, draft_tok);
+  if (q_x <= 0.0) {
+    if (p_x > 0.0) {
+      out_tok = draft_tok;
+      return true;
+    }
+  } else if (p_x >= q_x) {
+    out_tok = draft_tok;
+    return true;
+  } else if (p_x > 0.0) {
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    if (u(rng) * q_x < p_x) {
+      out_tok = draft_tok;
+      return true;
+    }
+  }
+  scratch_diff.clear();
+  scratch_diff.reserve(p_probs.size());
+  double diff_sum = 0.0;
+  if (p_probs.size() * q_probs.size() > 1024u) {
+    std::vector<SparseProbEntry> q_sorted = q_probs;
+    std::sort(q_sorted.begin(), q_sorted.end(),
+              [](const SparseProbEntry& a, const SparseProbEntry& b) { return a.id < b.id; });
+    for (const auto& pe : p_probs) {
+      auto it = std::lower_bound(q_sorted.begin(), q_sorted.end(), pe.id,
+                                 [](const SparseProbEntry& a, int32_t id) { return a.id < id; });
+      const double qv = (it != q_sorted.end() && it->id == pe.id) ? it->p : 0.0;
+      const double rv = pe.p - qv;
+      if (rv > 0.0) {
+        scratch_diff.push_back(SparseProbEntry{pe.id, rv});
+        diff_sum += rv;
+      }
+    }
+  } else {
+    for (const auto& pe : p_probs) {
+      const double rv = pe.p - lookup_prob(q_probs, pe.id);
+      if (rv > 0.0) {
+        scratch_diff.push_back(SparseProbEntry{pe.id, rv});
+        diff_sum += rv;
+      }
+    }
+  }
+  if (diff_sum <= 0.0 || scratch_diff.empty()) {
+    out_tok = sample_from_sparse_probs(p_probs, best_idx, rng);
+    return false;
+  }
+  const double inv_sum = 1.0 / diff_sum;
+  for (auto& e : scratch_diff) e.p *= inv_sum;
+  out_tok = sample_from_sparse_probs(scratch_diff, best_idx, rng);
+  return false;
+}
+
+inline bool spec_verify_step_exact(
+    const SamplingParams& sp,
+    std::span<const float> target_logits,
+    int32_t draft_tok,
+    const std::vector<SparseProbEntry>& q_probs,
+    std::mt19937_64& rng,
+    int32_t& out_tok,
+    std::vector<SparseProbEntry>& scratch_p,
+    std::vector<SparseProbEntry>& scratch_diff) {
+  int32_t best_idx = 0;
+  build_filtered_probs(sp, target_logits, scratch_p, best_idx);
+  return spec_verify_probs_exact(sp, scratch_p, best_idx, draft_tok, q_probs, rng, out_tok, scratch_diff);
+}
+
+int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParams& sp, std::mt19937_64& rng) {
+  std::vector<SparseProbEntry> probs;
+  int32_t best_idx = 0;
+  build_filtered_probs(sp, logits, probs, best_idx);
+  return sample_from_sparse_probs(probs, best_idx, rng);
 }
 
 // Clean-room renderer matching Mistral 5 Nano's GGUF chat_template.
@@ -2243,7 +2469,9 @@ class NanoScheduler {
         << ",\"reasoning_efforts\":[\"low\",\"high\",\"max\"]"
         << ",\"supports_tools\":true,\"supports_stream\":true,\"supports_sampling\":true"
         << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
-        << ",\"mtp_with_sampling\":false"
+        << ",\"mtp_with_sampling\":" << (engine_.has_mtp() ? "true" : "false")
+        << ",\"mtp_batched\":" << (engine_.supports_batched_mtp() ? "true" : "false")
+        << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
         << ",\"solospec_with_sampling\":true"
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false") << "}";
     return oss.str();
@@ -3279,16 +3507,25 @@ class NanoScheduler {
             } else if (need_fallback_plain) {
               const bool wait_b4_plain = should_wait_b4_plain_for_fallback(
                   opts_.adaptive_b4, allow_solospec, s.b4_costs, b4_draft_ms);
-              if (!wait_b4_plain && s.req->sp.temperature <= 0.0 && !s.req->sp.needs_tool_enforcement() &&
+              if (!wait_b4_plain && !s.req->sp.needs_tool_enforcement() &&
                   engine_.has_mtp() && opts_.mtp_depth > 0) {
                 std::vector<int32_t> emitted;
                 kps::keel::NemoChonkStepStats st{};
                 const int32_t feed_tok = s.next_tok;
                 const auto t_mtp0 = std::chrono::steady_clock::now();
-                bool ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
-                if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
-                  gerr.clear();
+                bool ok = true;
+                if (s.req->sp.temperature <= 0.0) {
                   ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
+                  if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                    gerr.clear();
+                    ok = engine_.decode_greedy_step(feed_tok, opts_.mtp_depth, emitted, st, gerr);
+                  }
+                } else {
+                  ok = decode_sampled_step_mtp_single(sid, opts_.mtp_depth, emitted, st, gerr);
+                  if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                    gerr.clear();
+                    ok = decode_sampled_step_mtp_single(sid, opts_.mtp_depth, emitted, st, gerr);
+                  }
                 }
                 if (!ok) {
                   fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
@@ -3372,45 +3609,77 @@ class NanoScheduler {
             if (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement()) any_sampled = true;
           }
           if (!run_sids.empty()) {
-            std::vector<int32_t> am;
-            std::vector<std::vector<float>> all_logits;
-            const auto t_bat0 = std::chrono::steady_clock::now();
-            bool ok = engine_.forward_decode_slots(run_sids, run_toks, am,
-                                                   any_sampled ? &all_logits : nullptr, gerr);
-            if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
-              gerr.clear();
-              ok = engine_.forward_decode_slots(run_sids, run_toks, am,
-                                                any_sampled ? &all_logits : nullptr, gerr);
+            const int32_t B = static_cast<int32_t>(run_sids.size());
+            int32_t bat_mtp_d = 0;
+            if (engine_.supports_batched_mtp() && opts_.mtp_depth > 0 && B >= 2) {
+              if (opts_.mtp_batch_depth >= 0) {
+                bat_mtp_d = std::min<int32_t>(opts_.mtp_batch_depth, 3);
+              } else {
+                bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
+              }
             }
-            if (!ok) {
-              const int code = is_oom_error(gerr) ? 507 : 500;
-              for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
-            } else {
-              const double bat_ms = std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - t_bat0)
-                                        .count();
-              if (run_sids.size() >= 2 && bat_ms > 0.0) {
-                const double step_tps = 1000.0 / bat_ms;
-                if (ema_batched_slot_tps_ <= 0.0) {
-                  ema_batched_slot_tps_ = step_tps;
-                  ema_batched_k_ = static_cast<double>(run_sids.size());
-                } else {
-                  ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
-                  ema_batched_k_ = 0.3 * static_cast<double>(run_sids.size()) + 0.7 * ema_batched_k_;
+            bool can_bat_mtp = (bat_mtp_d > 0);
+            if (can_bat_mtp) {
+              for (int32_t sid : run_sids) {
+                const auto& s = slots_[static_cast<size_t>(sid)];
+                if (s.req->sp.needs_tool_enforcement() ||
+                    engine_.slot_pos(sid) + bat_mtp_d + 2 > opts_.ctx) {
+                  can_bat_mtp = false;
+                  break;
                 }
               }
-              const double per_slot_ms = bat_ms / static_cast<double>(run_sids.size());
-              for (size_t i = 0; i < run_sids.size(); ++i) {
-                const int32_t sid = run_sids[i];
-                auto& s = slots_[static_cast<size_t>(sid)];
-                s.req->predicted_ms += per_slot_ms;
-                s.cached_tokens.push_back(run_toks[i]);
-                const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
-                const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
-                bool done_tok = false;
-                handle_emitted_token(sid, tok_out, done_tok);
-                if (!done_tok) s.next_tok = tok_out;
-                s.last_active = std::chrono::steady_clock::now();
+            }
+            if (can_bat_mtp) {
+              bool ok = decode_slots_with_mtp(run_sids, bat_mtp_d, gerr);
+              if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
+                gerr.clear();
+                ok = decode_slots_with_mtp(run_sids, bat_mtp_d, gerr);
+              }
+              if (!ok) {
+                const int code = is_oom_error(gerr) ? 507 : 500;
+                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
+              }
+            } else {
+              std::vector<int32_t> am;
+              std::vector<std::vector<float>> all_logits;
+              const auto t_bat0 = std::chrono::steady_clock::now();
+              bool ok = engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                     any_sampled ? &all_logits : nullptr, gerr);
+              if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
+                gerr.clear();
+                ok = engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                  any_sampled ? &all_logits : nullptr, gerr);
+              }
+              if (!ok) {
+                const int code = is_oom_error(gerr) ? 507 : 500;
+                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
+              } else {
+                const double bat_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - t_bat0)
+                                          .count();
+                if (run_sids.size() >= 2 && bat_ms > 0.0) {
+                  const double step_tps = 1000.0 / bat_ms;
+                  if (ema_batched_slot_tps_ <= 0.0) {
+                    ema_batched_slot_tps_ = step_tps;
+                    ema_batched_k_ = static_cast<double>(run_sids.size());
+                  } else {
+                    ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
+                    ema_batched_k_ = 0.3 * static_cast<double>(run_sids.size()) + 0.7 * ema_batched_k_;
+                  }
+                }
+                const double per_slot_ms = bat_ms / static_cast<double>(run_sids.size());
+                for (size_t i = 0; i < run_sids.size(); ++i) {
+                  const int32_t sid = run_sids[i];
+                  auto& s = slots_[static_cast<size_t>(sid)];
+                  s.req->predicted_ms += per_slot_ms;
+                  s.cached_tokens.push_back(run_toks[i]);
+                  const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+                  const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
+                  bool done_tok = false;
+                  handle_emitted_token(sid, tok_out, done_tok);
+                  if (!done_tok) s.next_tok = tok_out;
+                  s.last_active = std::chrono::steady_clock::now();
+                }
               }
             }
           }
@@ -3420,6 +3689,282 @@ class NanoScheduler {
       refresh_snapshot();
     }
     refresh_snapshot();
+  }
+
+  bool decode_sampled_step_mtp_single(
+      int32_t sid,
+      int32_t mtp_depth,
+      std::vector<int32_t>& emitted,
+      kps::keel::NemoChonkStepStats& stats,
+      std::string& err) {
+    emitted.clear();
+    stats = {};
+    auto& s = slots_[static_cast<size_t>(sid)];
+    const int32_t base_pos = engine_.active_pos();
+    const int32_t D_draft = std::clamp<int32_t>(mtp_depth, 1, 3);
+    if (base_pos + D_draft + 2 > opts_.ctx) {
+      std::vector<int32_t> am;
+      std::vector<float> logits;
+      const int32_t one[1] = {s.next_tok};
+      if (!engine_.forward_trunk(one, 1, am, &logits, err)) return false;
+      emitted.push_back(sample_logits_host(logits, s.req->sp, s.rng));
+      stats.tokens_emitted = 1;
+      return true;
+    }
+
+    std::vector<int32_t> draft_toks;
+    draft_toks.reserve(static_cast<size_t>(D_draft + 1));
+    draft_toks.push_back(s.next_tok);
+    std::vector<std::vector<SparseProbEntry>> draft_qs(static_cast<size_t>(D_draft));
+    int32_t prev_tok = s.next_tok;
+    int32_t m_pos = std::max(0, base_pos - 1);
+    bool use_trunk_h = true;
+    for (int32_t d = 0; d < D_draft; ++d) {
+      int32_t dummy_am = 0;
+      if (!engine_.forward_mtp_step_one(prev_tok, m_pos, use_trunk_h, dummy_am, &mtp_draft_logits_, err)) {
+        return false;
+      }
+      int32_t best_q = 0;
+      build_filtered_probs(s.req->sp, mtp_draft_logits_, draft_qs[static_cast<size_t>(d)], best_q);
+      const int32_t dtok = sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng);
+      draft_toks.push_back(dtok);
+      prev_tok = dtok;
+      m_pos += 1;
+      use_trunk_h = false;
+    }
+    stats.mtp_proposed = D_draft;
+
+    std::vector<int32_t> v_am;
+    std::vector<std::vector<float>> v_logits;
+    if (!engine_.verify_mtp_chain(draft_toks, v_am, &v_logits, err)) return false;
+
+    int32_t n_acc = 0;
+    bool hit_eog = false;
+    for (int32_t d = 0; d < D_draft; ++d) {
+      int32_t out_tok = 0;
+      const bool acc = spec_verify_step_exact(
+          s.req->sp, v_logits[static_cast<size_t>(d)],
+          draft_toks[static_cast<size_t>(d + 1)], draft_qs[static_cast<size_t>(d)],
+          s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+      emitted.push_back(out_tok);
+      if (acc) {
+        n_acc++;
+        if (kps::keel::is_eog(tok_, static_cast<uint64_t>(out_tok))) {
+          hit_eog = true;
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    if (n_acc == D_draft && !hit_eog) {
+      int32_t best_b = 0;
+      build_filtered_probs(s.req->sp, v_logits[static_cast<size_t>(D_draft)], mtp_scratch_p_, best_b);
+      emitted.push_back(sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng));
+    }
+    const int32_t n_keep = 1 + n_acc;
+    if (!engine_.rollback_mtp_chain(base_pos, n_keep, D_draft + 1, err)) return false;
+    stats.mtp_accepted = n_acc;
+    stats.tokens_emitted = static_cast<int32_t>(emitted.size());
+    return true;
+  }
+
+  bool decode_slots_with_mtp(
+      const std::vector<int32_t>& run_sids,
+      int32_t mtp_depth,
+      std::string& err) {
+    const int32_t B = static_cast<int32_t>(run_sids.size());
+    const int32_t D_draft = std::clamp<int32_t>(mtp_depth, 1, 3);
+    const int32_t W = 1 + D_draft;
+    const int32_t V = engine_.arch().vocab_size;
+
+    bool any_sampled = false;
+    bool use_gpu_minp = engine_.supports_minp_extract();
+    std::vector<int32_t> base_pos(static_cast<size_t>(B));
+    std::vector<int32_t> cur_toks(static_cast<size_t>(B));
+    std::vector<int32_t> m_pos(static_cast<size_t>(B));
+    std::vector<int32_t> flat_verify(static_cast<size_t>(B) * static_cast<size_t>(W));
+    std::vector<float> draft_deltas(static_cast<size_t>(B), 1.0f);
+    std::vector<float> verify_deltas(static_cast<size_t>(B) * static_cast<size_t>(W), 1.0f);
+    for (int32_t b = 0; b < B; ++b) {
+      const auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+      base_pos[static_cast<size_t>(b)] = engine_.slot_pos(run_sids[static_cast<size_t>(b)]);
+      cur_toks[static_cast<size_t>(b)] = s.next_tok;
+      m_pos[static_cast<size_t>(b)] = std::max(0, base_pos[static_cast<size_t>(b)] - 1);
+      flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W)] = s.next_tok;
+      if (s.req->sp.temperature > 0.0 && s.req->sp.min_p < 1.0) {
+        any_sampled = true;
+        if (s.req->sp.min_p > 0.0) {
+          const float delta = static_cast<float>(s.req->sp.temperature * std::log(s.req->sp.min_p) - 1e-4);
+          draft_deltas[static_cast<size_t>(b)] = delta;
+          for (int32_t w = 0; w < W; ++w) {
+            verify_deltas[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(w)] = delta;
+          }
+        } else {
+          use_gpu_minp = false;
+        }
+      }
+    }
+    if (!any_sampled) use_gpu_minp = false;
+
+    const auto t_bat0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<std::vector<SparseProbEntry>>> draft_qs(
+        static_cast<size_t>(D_draft), std::vector<std::vector<SparseProbEntry>>(static_cast<size_t>(B)));
+    std::vector<int32_t> d_am;
+    std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> d_minp, v_minp;
+    for (int32_t d = 0; d < D_draft; ++d) {
+      if (use_gpu_minp) {
+        if (!engine_.forward_mtp_slots_minp(
+                run_sids, cur_toks, m_pos, /*from_trunk_h=*/(d == 0),
+                draft_deltas, d_am, d_minp, err)) {
+          return false;
+        }
+      } else if (!engine_.forward_mtp_slots(
+                     run_sids, cur_toks, m_pos, /*from_trunk_h=*/(d == 0),
+                     d_am, any_sampled ? &mtp_draft_logits_ : nullptr, err)) {
+        return false;
+      }
+      for (int32_t b = 0; b < B; ++b) {
+        auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+        int32_t dtok = d_am[static_cast<size_t>(b)];
+        if (s.req->sp.temperature > 0.0 && s.req->sp.min_p < 1.0) {
+          int32_t best_q = 0;
+          if (use_gpu_minp) {
+            build_filtered_probs_from_minp(
+                s.req->sp, d_minp[static_cast<size_t>(b)], V,
+                draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)], best_q);
+          } else {
+            std::span<const float> row(
+                mtp_draft_logits_.data() + static_cast<size_t>(b) * static_cast<size_t>(V),
+                static_cast<size_t>(V));
+            build_filtered_probs(s.req->sp, row, draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)], best_q);
+          }
+          dtok = sample_from_sparse_probs(
+              draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)], best_q, s.draft_rng);
+        }
+        cur_toks[static_cast<size_t>(b)] = dtok;
+        flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] = dtok;
+        m_pos[static_cast<size_t>(b)] += 1;
+      }
+    }
+
+    std::vector<int32_t> v_am;
+    if (use_gpu_minp) {
+      if (!engine_.forward_verify_slots_minp(run_sids, flat_verify, W, verify_deltas, v_am, v_minp, err)) {
+        return false;
+      }
+    } else if (!engine_.forward_verify_slots(
+                   run_sids, flat_verify, W, v_am, any_sampled ? &mtp_verify_logits_ : nullptr, err)) {
+      return false;
+    }
+
+    std::vector<std::vector<int32_t>> emitted(static_cast<size_t>(B));
+    std::vector<int32_t> n_acc(static_cast<size_t>(B), 0);
+    std::vector<int32_t> n_keep(static_cast<size_t>(B), 1);
+    size_t total_emitted = 0;
+    for (int32_t b = 0; b < B; ++b) {
+      auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+      const bool sampled_slot = (s.req->sp.temperature > 0.0 && s.req->sp.min_p < 1.0);
+      bool hit_eog = false;
+      for (int32_t d = 0; d < D_draft; ++d) {
+        const size_t row_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d);
+        const int32_t dtok = flat_verify[row_idx + 1u];
+        int32_t out_tok = 0;
+        bool acc = false;
+        if (sampled_slot) {
+          if (use_gpu_minp) {
+            int32_t best_p = 0;
+            build_filtered_probs_from_minp(s.req->sp, v_minp[row_idx], V, mtp_scratch_p_, best_p);
+            acc = spec_verify_probs_exact(
+                s.req->sp, mtp_scratch_p_, best_p, dtok,
+                draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)],
+                s.rng, out_tok, mtp_scratch_diff_);
+          } else {
+            std::span<const float> row(
+                mtp_verify_logits_.data() + row_idx * static_cast<size_t>(V), static_cast<size_t>(V));
+            acc = spec_verify_step_exact(
+                s.req->sp, row, dtok, draft_qs[static_cast<size_t>(d)][static_cast<size_t>(b)],
+                s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+          }
+        } else {
+          out_tok = v_am[row_idx];
+          acc = (out_tok == dtok);
+        }
+        emitted[static_cast<size_t>(b)].push_back(out_tok);
+        if (acc) {
+          n_acc[static_cast<size_t>(b)]++;
+          if (kps::keel::is_eog(tok_, static_cast<uint64_t>(out_tok))) {
+            hit_eog = true;
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+      if (n_acc[static_cast<size_t>(b)] == D_draft && !hit_eog) {
+        const size_t bonus_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(D_draft);
+        int32_t bonus_tok = v_am[bonus_idx];
+        if (sampled_slot) {
+          int32_t best_b = 0;
+          if (use_gpu_minp) {
+            build_filtered_probs_from_minp(s.req->sp, v_minp[bonus_idx], V, mtp_scratch_p_, best_b);
+          } else {
+            std::span<const float> row(
+                mtp_verify_logits_.data() + bonus_idx * static_cast<size_t>(V), static_cast<size_t>(V));
+            build_filtered_probs(s.req->sp, row, mtp_scratch_p_, best_b);
+          }
+          bonus_tok = sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng);
+        }
+        emitted[static_cast<size_t>(b)].push_back(bonus_tok);
+      }
+      n_keep[static_cast<size_t>(b)] = 1 + n_acc[static_cast<size_t>(b)];
+      total_emitted += emitted[static_cast<size_t>(b)].size();
+    }
+
+    if (!engine_.rollback_verify_slots(run_sids, base_pos, W, n_keep, err)) return false;
+
+    const double bat_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t_bat0)
+                              .count();
+    if (B >= 2 && bat_ms > 0.0) {
+      const double avg_tok_per_slot = static_cast<double>(total_emitted) / static_cast<double>(B);
+      const double step_tps = (1000.0 * avg_tok_per_slot) / bat_ms;
+      if (ema_batched_slot_tps_ <= 0.0) {
+        ema_batched_slot_tps_ = step_tps;
+        ema_batched_k_ = static_cast<double>(B);
+      } else {
+        ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
+        ema_batched_k_ = 0.3 * static_cast<double>(B) + 0.7 * ema_batched_k_;
+      }
+    }
+    const double per_slot_ms = bat_ms / static_cast<double>(B);
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = run_sids[static_cast<size_t>(b)];
+      auto& s = slots_[static_cast<size_t>(sid)];
+      s.req->predicted_ms += per_slot_ms;
+      s.req->draft_proposed += static_cast<uint64_t>(D_draft);
+      s.req->draft_accepted += static_cast<uint64_t>(n_acc[static_cast<size_t>(b)]);
+      total_draft_proposed_.fetch_add(static_cast<uint64_t>(D_draft), std::memory_order_relaxed);
+      total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_acc[static_cast<size_t>(b)]), std::memory_order_relaxed);
+      const size_t base_f = static_cast<size_t>(b) * static_cast<size_t>(W);
+      for (int32_t k = 0; k < n_keep[static_cast<size_t>(b)]; ++k) {
+        s.cached_tokens.push_back(flat_verify[base_f + static_cast<size_t>(k)]);
+      }
+      bool done_tok = false;
+      for (int32_t tid : emitted[static_cast<size_t>(b)]) {
+        handle_emitted_token(sid, tid, done_tok);
+        if (done_tok) break;
+      }
+      if (!done_tok && !emitted[static_cast<size_t>(b)].empty()) {
+        s.next_tok = emitted[static_cast<size_t>(b)].back();
+      }
+      const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
+      if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
+        forget_page(sid);
+      }
+      s.last_active = std::chrono::steady_clock::now();
+    }
+    return true;
   }
 
   kps::keel::NemoChonkAqlEngine& engine_;
@@ -3442,6 +3987,10 @@ class NanoScheduler {
   double ema_batched_slot_tps_{0.0};
   double ema_batched_k_{0.0};
   std::vector<float> flat_verify_logits_;
+  std::vector<float> mtp_draft_logits_;
+  std::vector<float> mtp_verify_logits_;
+  std::vector<SparseProbEntry> mtp_scratch_p_;
+  std::vector<SparseProbEntry> mtp_scratch_diff_;
 
   mutable std::mutex stats_mu_;
   Snapshot snap_{};
@@ -4180,6 +4729,55 @@ int run_self_test() {
       if (!check(can_admit_active(31, 32, 0, 0.0, 5.0, 16.0) &&
                  !can_admit_active(32, 32, 0, 0.0, 5.0, 16.0),
                  "min_slot_tps=0 disables dynamic throttle up to slots_cap")) return 1;
+    }
+
+    // Exact lossless speculative rejection sampling (model-card temp=1.0, top_p=1.0, min_p=0.005)
+    {
+      CliOptions o_mb{};
+      std::string e_mb;
+      const char* argv_mb[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-batch-depth", "2"};
+      if (!check(parse_cli(5, const_cast<char**>(argv_mb), o_mb, e_mb) && o_mb.mtp_batch_depth == 2,
+                 "--mtp-batch-depth parses cleanly")) return 1;
+
+      SamplingParams sp_mc{};
+      sp_mc.temperature = 1.0;
+      sp_mc.top_p = 1.0;
+      sp_mc.min_p = 0.005;
+      // Target puts mass on {0, 1, 2, 3}; draft is badly mismatched & puts mass on {1, 2, 4} (disjoint {0,3} vs {4}!)
+      const std::vector<float> t_logits = {2.0f, 1.5f, 0.5f, -0.5f, -20.0f, -20.0f};
+      const std::vector<float> q_logits = {-20.0f, 2.2f, -0.3f, -20.0f, 1.0f, -20.0f};
+      std::vector<SparseProbEntry> p_true, q_true, sp_p, sp_diff;
+      int32_t bp = 0, bq = 0;
+      build_filtered_probs(sp_mc, t_logits, p_true, bp);
+      build_filtered_probs(sp_mc, q_logits, q_true, bq);
+      std::vector<double> expected(6, 0.0);
+      for (const auto& e : p_true) expected[static_cast<size_t>(e.id)] = e.p;
+
+      std::mt19937_64 drng(12345), vrng(67890);
+      std::vector<int64_t> counts(6, 0);
+      constexpr int64_t kTrials = 100000;
+      for (int64_t i = 0; i < kTrials; ++i) {
+        const int32_t dtok = sample_from_sparse_probs(q_true, bq, drng);
+        int32_t out = -1;
+        (void)spec_verify_step_exact(sp_mc, t_logits, dtok, q_true, vrng, out, sp_p, sp_diff);
+        counts[static_cast<size_t>(out)]++;
+      }
+      double max_err = 0.0;
+      for (size_t v = 0; v < 6; ++v) {
+        const double emp = static_cast<double>(counts[v]) / static_cast<double>(kTrials);
+        max_err = std::max(max_err, std::fabs(emp - expected[v]));
+      }
+      if (!check(counts[4] == 0 && counts[5] == 0 && max_err < 0.008,
+                 "spec_verify_step_exact reproduces target distribution exactly (max_err < 0.008)")) return 1;
+
+      // Greedy edge case
+      SamplingParams sp_g{};
+      sp_g.temperature = 0.0;
+      int32_t out_g = -1;
+      const bool acc_hit = spec_verify_step_exact(sp_g, t_logits, 0, q_true, vrng, out_g, sp_p, sp_diff);
+      const bool acc_miss = spec_verify_step_exact(sp_g, t_logits, 1, q_true, vrng, out_g, sp_p, sp_diff);
+      if (!check(acc_hit && !acc_miss && out_g == 0,
+                 "spec_verify_step_exact handles greedy exact accept/reject")) return 1;
     }
   }
 
