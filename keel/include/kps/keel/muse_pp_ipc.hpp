@@ -62,6 +62,8 @@ enum class PpIpcOpcode : uint32_t {
   ReserveSlotKv = 11,
   CompactTreeKv = 12,
   CommitLinearVerify = 13,
+  DFlash2TreeDraft = 14,
+  KvTreeCompact64 = 15,
 };
 
 namespace pp_flag {
@@ -73,7 +75,29 @@ inline constexpr uint32_t kResumeSampled = 1u << 4;
 inline constexpr uint32_t kExactLmHead = 1u << 5;
 inline constexpr uint32_t kHasTreePlan = 1u << 6;
 inline constexpr uint32_t kWantTaps = 1u << 7;
+inline constexpr uint32_t kPrepopulatedTreeMeta = 1u << 8;
+inline constexpr uint32_t kPriorHasTaps = 1u << 9;
 }  // namespace pp_flag
+
+inline constexpr int32_t kMaxPpTreeStreams = 8;
+inline constexpr int32_t kMaxPpTreeNodes = 64;
+
+struct PpTreeBatchReqWire {
+  int32_t slot_id = 0;
+  int32_t anchor_tok = 0;
+  int32_t max_nodes = 0;
+  int32_t max_accept = 0;
+  uint64_t gumbel_seed = 0;
+};
+
+struct PpTreeCompactPayload {
+  int32_t n_streams = 0;
+  int32_t per_stream_rows = 0;
+  int32_t slot_ids[kMaxPpTreeStreams]{};
+  int32_t base_pos[kMaxPpTreeStreams]{};
+  int32_t keeps[kMaxPpTreeStreams]{};
+  int32_t paths[kMaxPpTreeStreams][kMaxPpTreeNodes]{};
+};
 
 [[nodiscard]] inline constexpr size_t pp_align_up(size_t v, size_t a) noexcept {
   return (v + (a - 1u)) & ~(a - 1u);
@@ -248,8 +272,10 @@ struct PpWorkerMeta {
   int32_t sl_max_out_rows = 0;
   int32_t last_lm_head_fell_back = 0;
   int32_t dflash2_loaded = 0;
+  int32_t dflash2_gpu_tree_ready = 0;
   int32_t slot_df_synced = 0;
   int32_t slot_df_ctx_pos = 0;
+  uint64_t df_synced_mask[2]{};
   int32_t max_batch = 0;
   int32_t df_dim = 0;
   int32_t df_intermediate_size = 0;
@@ -266,6 +292,13 @@ struct PpWorkerMeta {
   int32_t df_need_f32_taps = 0;
   int32_t df_tap_layers[kMaxPpDFlashTaps]{};
   double draft_ms = 0.0;
+  double tree_draft_ms = 0.0;
+  double tree_verify_ms = 0.0;
+  int32_t tree_n_streams = 0;
+  int32_t tree_per_stream_rows = 0;
+  int32_t tree_total_rows = 0;
+  int32_t tree_max_seq = 0;
+  int32_t tree_n_splits = 1;
   uint32_t n_out_argmax = 0;
   uint32_t n_out_logits = 0;
   uint32_t sparse_n_rows = 0;
@@ -326,7 +359,7 @@ struct alignas(64) PpWorkerControl {
   uint32_t total_taps = 0;
   uint32_t need_f32_taps = 0;
   uint32_t n_draft_emb_rows = 0;
-  uint32_t reserved1 = 0;
+  uint32_t n_tree_reqs = 0;
   char path_arg[512]{};
   char err_msg[512]{};
   PpWorkerMeta meta{};
@@ -345,6 +378,14 @@ struct alignas(64) PpWorkerControl {
   size_t draft_emb_off = 0;
   size_t draft_emb_cap_bytes = 0;
   size_t verify_block_off = 0;
+  size_t tree_meta_off = 0;
+  size_t tree_meta_bytes = 0;
+  size_t tree_reqs_off = 0;
+  size_t tree_sampling_off = 0;
+  size_t tree_sampling_bytes = 0;
+  size_t tree_summaries_off = 0;
+  size_t tree_summaries_bytes = 0;
+  size_t tree_compact_off = 0;
   size_t slice_bytes = 0;
 };
 
@@ -485,7 +526,10 @@ class PpIpcCoordinator {
       int32_t max_slots,
       size_t tree_plan_bytes,
       int32_t max_draft_rows,
-      std::string& err) {
+      std::string& err,
+      size_t tree_meta_bytes = 0u,
+      size_t tree_sampling_bytes = 0u,
+      size_t tree_summary_bytes = 0u) {
     shutdown();
     const int32_t n_stages = static_cast<int32_t>(specs.size());
     if (n_stages < 2 || n_stages > 32 || dim <= 0 || max_batch <= 0 || vocab_size <= 0) {
@@ -535,6 +579,9 @@ class PpIpcCoordinator {
       carve(static_cast<size_t>(std::max(max_batch, max_slots)) * sizeof(int32_t), c.batch_slots_off);
       carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.accepted_path_off);
       carve(tree_plan_bytes, c.tree_plan_off);
+      c.tree_meta_bytes = tree_meta_bytes;
+      carve(tree_meta_bytes, c.tree_meta_off);
+      carve(sizeof(PpTreeCompactPayload), c.tree_compact_off);
       if (sp.has_lm_head) {
         carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.argmax_off);
         c.logits_cap_bytes =
@@ -549,6 +596,11 @@ class PpIpcCoordinator {
             static_cast<size_t>(eff_draft_rows) * static_cast<size_t>(dim) * sizeof(float);
         carve(c.draft_emb_cap_bytes, c.draft_emb_off);
         carve(static_cast<size_t>(eff_draft_rows) * sizeof(int32_t), c.verify_block_off);
+        carve(static_cast<size_t>(kMaxPpTreeStreams) * sizeof(PpTreeBatchReqWire), c.tree_reqs_off);
+        c.tree_sampling_bytes = tree_sampling_bytes;
+        carve(tree_sampling_bytes, c.tree_sampling_off);
+        c.tree_summaries_bytes = static_cast<size_t>(kMaxPpTreeStreams) * tree_summary_bytes;
+        carve(c.tree_summaries_bytes, c.tree_summaries_off);
       }
       if (sp.has_embed) {
         carve(static_cast<size_t>(dim) * sizeof(float), c.embed_f32_off);
@@ -587,6 +639,14 @@ class PpIpcCoordinator {
       dst->draft_emb_off = src.draft_emb_off;
       dst->draft_emb_cap_bytes = src.draft_emb_cap_bytes;
       dst->verify_block_off = src.verify_block_off;
+      dst->tree_meta_off = src.tree_meta_off;
+      dst->tree_meta_bytes = src.tree_meta_bytes;
+      dst->tree_reqs_off = src.tree_reqs_off;
+      dst->tree_sampling_off = src.tree_sampling_off;
+      dst->tree_sampling_bytes = src.tree_sampling_bytes;
+      dst->tree_summaries_off = src.tree_summaries_off;
+      dst->tree_summaries_bytes = src.tree_summaries_bytes;
+      dst->tree_compact_off = src.tree_compact_off;
       dst->slice_bytes = src.slice_bytes;
     }
     pids_.assign(static_cast<size_t>(n_stages), -1);
