@@ -88,6 +88,9 @@ struct CliOptions {
   std::string pack_had128s4_dir;
   int32_t dflash_draft{15};
   int32_t dflash_tree_nodes{64};
+  int32_t dflash_swa_window{0};
+  kps::keel::tq_kv::VellumKvQuantMode dflash_kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
+  std::string assistant_fitq2_gguf_path;
   int32_t solospec_tree_nodes{64};
   bool coupled_gumbel{true};
   bool mixed_tree = false;
@@ -189,6 +192,9 @@ void print_usage(const char* argv0) {
       << "  --pack-had128s4 <dir>  Pack BF16 Safetensors offline on CPU into ~14.75 GiB AMUSE001 v2 cache\n"
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
+      << "  --dflash-swa-window <W> DFlash-2 SWA context window (alias: --dflash-swa-cap; 0=cfg default)\n"
+      << "  --dflash-kv-quant <m>  DFlash-2 context KV format: fp16|tq4 (default: fp16)\n"
+      << "  --assistant-fitq2-gguf <p> Optional companion FTQ2 GGUF overlay for DFlash-2 weights\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --solospec-refine-passes <N> In-block soft-embedding refine passes 0..4 (default: 0)\n"
       << "  --solospec-refine-carry-k <K> Top-K soft-carry tokens per refine pass 1..32 (default: 16)\n"
@@ -413,6 +419,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--dflash-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --dflash-tree-nodes (0..64)"; return false; }
       opts.dflash_tree_nodes = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-swa-window" || arg == "--dflash-swa-cap") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65536) { err = "invalid --dflash-swa-window/--dflash-swa-cap (0..65536)"; return false; }
+      opts.dflash_swa_window = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-kv-quant") {
+      auto v = need_val(arg);
+      if (v == "fp16") opts.dflash_kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+      else if (v == "tq4") opts.dflash_kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+      else { err = "invalid --dflash-kv-quant (expected fp16 or tq4)"; return false; }
+    } else if (arg == "--assistant-fitq2-gguf") {
+      opts.assistant_fitq2_gguf_path = std::string(need_val(arg));
     }
     else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
@@ -4284,6 +4300,10 @@ class MuseScheduler {
         << ",\"min_slot_tps\":" << floor_buf
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
+        << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
+        << ",\"dflash_swa_ring_cap\":" << engine_.dflash_swa_ring_cap()
+        << ",\"dflash_fitq2\":" << (engine_.dflash2_has_fitq2_weights() ? "true" : "false")
         << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
         << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
         << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
@@ -4343,6 +4363,10 @@ class MuseScheduler {
          << ",\"loop_exit_counts\":" << lcnt.str()
          << ",\"loop_avg_passes\":" << loop_avg_buf
          << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
+         << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
+         << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
+         << ",\"dflash_swa_ring_cap\":" << engine_.dflash_swa_ring_cap()
+         << ",\"dflash_fitq2\":" << (engine_.dflash2_has_fitq2_weights() ? "true" : "false")
          << ",\"dflash_live_tail\":" << ((engine_.has_dflash2() && opts_.dflash_live_tail) ? "true" : "false")
          << ",\"dflash_resume_sampled\":" << ((engine_.has_dflash2() && opts_.dflash_resume_sampled) ? "true" : "false")
          << ",\"draft_with_tools\":" << ((engine_.has_dflash2() && opts_.draft_with_tools) ? "true" : "false")
@@ -7189,9 +7213,36 @@ bool test_dflash_live_tail() {
   }
   return true;
 }
+bool test_dflash_move2_cli() {
+  for (const char* swa_flag : {"--dflash-swa-window", "--dflash-swa-cap"}) {
+    CliOptions o{};
+    std::string e;
+    const char* argv[] = {"annul_muse_serve", "--self-test", swa_flag, "512",
+                          "--dflash-kv-quant", "tq4",
+                          "--assistant-fitq2-gguf", "/tmp/df_t3.gguf"};
+    if (!parse_cli(8, const_cast<char**>(argv), o, e) ||
+        o.dflash_swa_window != 512 ||
+        o.dflash_kv_quant != kps::keel::tq_kv::VellumKvQuantMode::TQ4 ||
+        o.assistant_fitq2_gguf_path != "/tmp/df_t3.gguf") {
+      return false;
+    }
+  }
+  {
+    CliOptions o{};
+    std::string e;
+    const char* bad[] = {"annul_muse_serve", "--self-test", "--dflash-kv-quant", "int9"};
+    if (parse_cli(4, const_cast<char**>(bad), o, e)) return false;
+  }
+  return true;
+}
+
 int run_self_test() {
   if (!test_dflash_live_tail()) {
     std::cerr << "[annul_muse] self-test failed: DFlash prefill ring coverage\n";
+    return 1;
+  }
+  if (!test_dflash_move2_cli()) {
+    std::cerr << "[annul_muse] self-test failed: DFlash-2 Move #2 CLI flags\n";
     return 1;
   }
   if (!test_muse_tree_wave()) {
@@ -8500,6 +8551,9 @@ int main(int argc, char** argv) {
   init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
+  init_opts.dflash_swa_window = opts.dflash_swa_window;
+  init_opts.dflash_kv_quant = opts.dflash_kv_quant;
+  init_opts.assistant_fitq2_gguf_path = opts.assistant_fitq2_gguf_path;
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
   init_opts.loop_passes = opts.loop_passes;

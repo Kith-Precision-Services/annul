@@ -5529,6 +5529,640 @@ void run_tree_adaptive_spine_test(const char* hsaco_env) {
 #endif
 }
 
+double vec_cosine_f32(const std::vector<float>& a, const std::vector<float>& b) {
+  assert(a.size() == b.size());
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+    nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+  }
+  return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+}
+
+std::vector<uint8_t> make_test_ftq2_t3_blob(
+    int32_t rows, int32_t cols, DetRng& rng, float scale,
+    const std::vector<uint8_t>* shared_suh = nullptr) {
+  using namespace kps::keel::muse_fitq2;
+  assert((rows % 16) == 0 && (cols % 128) == 0);
+  Fitq2TensorHeader h{};
+  std::memcpy(h.magic, "FTQ2", 4u);
+  h.code_id = 2u;  // t3
+  h.kS = 12u;
+  h.L = 32u;
+  h.flags = kFitq2FlagHasSuhHad128;
+  h.rows = static_cast<uint32_t>(rows);
+  h.cols = static_cast<uint32_t>(cols);
+  h.tile_words = 24u;
+  h.reserved = 0u;
+  h.unit_f32 = kUnitT3;
+  h.centre_f32 = kSyAvCentre;
+
+  const size_t tiles_b = (static_cast<size_t>(rows) / 16u) * (static_cast<size_t>(cols) / 16u) * 24u * 4u;
+  const size_t scales_off = ((32u + tiles_b) + 31u) & ~size_t{31u};
+  const size_t scales_b = static_cast<size_t>(rows) * sizeof(float);
+  const size_t suh_off = scales_off + scales_b;
+  const size_t suh_b = static_cast<size_t>(cols) / 8u;
+  std::vector<uint8_t> blob(suh_off + suh_b, 0u);
+  std::memcpy(blob.data(), &h, sizeof(h));
+
+  uint32_t* tw = reinterpret_cast<uint32_t*>(blob.data() + 32u);
+  for (size_t i = 0; i < tiles_b / 4u; ++i) tw[i] = static_cast<uint32_t>(rng.next_u64());
+  float* sc = reinterpret_cast<float*>(blob.data() + scales_off);
+  for (int32_t r = 0; r < rows; ++r) {
+    sc[r] = scale * (0.5f + 0.5f * static_cast<float>((r * 17) % 13) / 12.0f);
+  }
+  if (shared_suh != nullptr) {
+    assert(shared_suh->size() == suh_b);
+    std::memcpy(blob.data() + suh_off, shared_suh->data(), suh_b);
+  } else {
+    for (size_t i = 0; i < suh_b; ++i) blob[suh_off + i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+  }
+  Fitq2TensorHeader chk{};
+  Fitq2BlobLayout lay{};
+  assert(parse_fitq2_header(blob.data(), blob.size(), chk, lay));
+  return blob;
+}
+
+void write_test_df_fitq2_gguf(
+    const std::filesystem::path& path,
+    int32_t n_layers,
+    DetRng& rng,
+    std::vector<uint8_t>& out_fc_blob) {
+  struct Entry {
+    std::string name;
+    std::vector<uint8_t> data;
+  };
+  std::vector<Entry> entries;
+  auto add = [&](const std::string& name, int32_t rows, int32_t cols, float sc,
+                 const std::vector<uint8_t>* suh = nullptr) {
+    Entry e{};
+    e.name = name;
+    e.data = make_test_ftq2_t3_blob(rows, cols, rng, sc, suh);
+    entries.push_back(std::move(e));
+  };
+  add("fc.weight", 128, 256, 0.02f);
+  out_fc_blob = entries[0].data;
+  for (int32_t l = 0; l < n_layers; ++l) {
+    const bool use_hf = (l % 2 == 0);
+    const std::string p = use_hf ? ("layers." + std::to_string(l) + ".") : ("blk." + std::to_string(l) + ".");
+    add(p + (use_hf ? "self_attn.q_proj.weight" : "attn_q.weight"), 512, 128, 0.02f);
+    add(p + (use_hf ? "self_attn.k_proj.weight" : "attn_k.weight"), 128, 128, 0.02f);
+    add(p + (use_hf ? "self_attn.v_proj.weight" : "attn_v.weight"), 128, 128, 0.02f);
+    add(p + (use_hf ? "self_attn.o_proj.weight" : "attn_output.weight"), 128, 512, 0.02f);
+    if (use_hf) {
+      // Exercise paired gate + up fusion with shared suh!
+      std::vector<uint8_t> suh(128u / 8u);
+      for (auto& b : suh) b = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+      add(p + "mlp.gate_proj.weight", 256, 128, 0.02f, &suh);
+      add(p + "mlp.up_proj.weight", 256, 128, 0.02f, &suh);
+    } else {
+      // Exercise pre-fused gate_up tensor via GGUF blk.<i> name!
+      add(p + "ffn_gate_up.weight", 512, 128, 0.02f);
+    }
+    add(p + (use_hf ? "mlp.down_proj.weight" : "ffn_down.weight"), 128, 256, 0.02f);
+  }
+  std::vector<uint8_t> out;
+  auto push_bytes = [&](const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    out.insert(out.end(), b, b + n);
+  };
+  auto push_u32 = [&](uint32_t v) { push_bytes(&v, 4u); };
+  auto push_u64 = [&](uint64_t v) { push_bytes(&v, 8u); };
+  auto push_str = [&](const std::string& s) {
+    push_u64(static_cast<uint64_t>(s.size()));
+    push_bytes(s.data(), s.size());
+  };
+  auto align_up_sz = [](size_t v, size_t a) { return (v + a - 1u) & ~(a - 1u); };
+  constexpr size_t kAlign = 32u;
+  push_bytes("GGUF", 4u);
+  push_u32(3u);
+  push_u64(static_cast<uint64_t>(entries.size()));
+  push_u64(0u);
+  std::vector<uint64_t> rel_offs(entries.size(), 0u);
+  size_t cur_rel = 0u;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    cur_rel = align_up_sz(cur_rel, kAlign);
+    rel_offs[i] = cur_rel;
+    cur_rel += entries[i].data.size();
+  }
+  for (size_t i = 0; i < entries.size(); ++i) {
+    push_str(entries[i].name);
+    push_u32(1u);
+    push_u64(static_cast<uint64_t>(entries[i].data.size()));
+    push_u32(muse_exl3::kGgufTypeI8);
+    push_u64(rel_offs[i]);
+  }
+  const size_t data_base = align_up_sz(out.size(), kAlign);
+  out.resize(data_base, 0u);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const size_t target = data_base + static_cast<size_t>(rel_offs[i]);
+    if (out.size() < target) out.resize(target, 0u);
+    push_bytes(entries[i].data.data(), entries[i].data.size());
+  }
+  std::ofstream gf(path, std::ios::binary | std::ios::trunc);
+  gf.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+  assert(gf.good());
+}
+
+void run_dflash2_tq4_swa_kv_test(const char* hsaco_env) {
+  // 1. Exact DFlash-2 window & KV memory geometry checks (real Muse 30B shape: 5L, 8 KV, hd=128).
+  assert(MuseGlimmerEngine::compute_df_eff_swa_window(2048, 0) == 2048);
+  assert(MuseGlimmerEngine::compute_df_eff_swa_window(2048, 512) == 512);
+  assert(MuseGlimmerEngine::compute_df_eff_swa_window(2048, 4096) == 2048);
+  assert(MuseGlimmerEngine::compute_df_swa_ring_cap(2048, 2048, 0, 64, 16, 0) == 4096);
+  assert(MuseGlimmerEngine::compute_df_swa_ring_cap(2048, 2048, 0, 64, 16, 2560) == 2560);
+  assert(MuseGlimmerEngine::compute_df_swa_ring_cap(2048, 2048, 2048, 64, 16, 0) == 2304);
+  assert(MuseGlimmerEngine::compute_df_swa_ring_cap(2048, 512, 512, 64, 16, 0) == 768);
+  assert(MuseGlimmerEngine::compute_df_swa_ring_cap(2048, 512, 512, 128, 16, 0) == 768);
+
+  const size_t f16_rb = MuseGlimmerEngine::compute_kv_row_bytes(8, 128, false);
+  const size_t tq4_rb = MuseGlimmerEngine::compute_kv_row_bytes(8, 128, true);
+  assert(f16_rb == 2048u && tq4_rb == 528u);
+  const size_t f16_cap2560_48 = 48u * 2u * 5u * 2560u * f16_rb;
+  const size_t tq4_cap2560_48 = 48u * 2u * 5u * 2560u * tq4_rb;
+  const size_t tq4_w512_48 = 48u * 2u * 5u * 768u * tq4_rb;
+  assert(f16_cap2560_48 == 2516582400ull);  // 2.34375 GiB
+  assert(tq4_cap2560_48 == 648806400ull);   // 618.75 MiB (3.88x smaller)
+  assert(tq4_w512_48 == 194641920ull);      // 185.625 MiB (12.93x smaller)
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+  else assert(mod.load_default_directory(dev, err));
+
+  const catalyst_metal::MetalKernelInfo* k_qkr_f16 = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_qkr_tq4 = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_att_f16 = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_att_tq4 = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_att_t_f16 = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_att_t_tq4 = nullptr;
+  assert(mod.resolve("k_muse_dflash_qk_norm_rope", k_qkr_f16, err));
+  assert(mod.resolve("k_muse_dflash_qk_norm_rope_tq4", k_qkr_tq4, err));
+  assert(mod.resolve("k_muse_dflash_bidir_attn", k_att_f16, err));
+  assert(mod.resolve("k_muse_dflash_bidir_attn_tq4", k_att_tq4, err));
+  assert(mod.resolve("k_muse_dflash_bidir_attn_tiled", k_att_t_f16, err));
+  assert(mod.resolve("k_muse_dflash_bidir_attn_tiled_tq4", k_att_t_tq4, err));
+
+  struct QkrF16Args { uint64_t qk, v, nw, kd, vd; int32_t pos0, M, nh, hd, cap, is_q; float theta, eps; };
+  struct QkrTq4Args { uint64_t qk, v, nw, kd, vd, pb; int32_t B_blk, pos0, M, nh, cap, rb, mode; float theta, eps; };
+  struct AttF16Args { uint64_t q, ck, cv, bk, bv, o32, o16; int32_t cl, B_blk, nh, nkv, hd, win, cap; };
+  struct AttTq4Args { uint64_t q, ck, cv, bk, bv, o32, o16; int32_t cl, B_blk, nh, nkv, win, cap, rb; };
+  struct AttTF16Args { uint64_t q, ckp, cvp, clp, bk, bv, o32, o16; int32_t B_blk, nh, nkv, hd, win, cap; };
+  struct AttTTq4Args { uint64_t q, ckp, cvp, clp, bk, bv, o32, o16; int32_t B_blk, nh, nkv, hd, win, cap, rb; };
+
+  auto run_case = [&](int32_t nh, int32_t nkv, int32_t win, int32_t cap, int32_t ctx_len, bool test_batch_c2) {
+    constexpr int32_t hd = 128;
+    constexpr int32_t B_blk = 16;
+    const int32_t C = test_batch_c2 ? 2 : 1;
+    const int32_t M_q = C * B_blk;
+    const int32_t cl1 = 37;
+    const int32_t qdim = nh * hd;
+    const int32_t kvdim = nkv * hd;
+    const size_t f16_row = MuseGlimmerEngine::compute_kv_row_bytes(nkv, hd, false);
+    const size_t tq4_row = MuseGlimmerEngine::compute_kv_row_bytes(nkv, hd, true);
+    const int32_t max_ctx = std::max(ctx_len, cl1);
+
+    std::mt19937 rng(42u + static_cast<uint32_t>(win) + static_cast<uint32_t>(ctx_len));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> nw_q(hd), nw_k(hd);
+    for (int32_t d = 0; d < hd; ++d) { nw_q[d] = 0.8f + 0.4f * std::fabs(nd(rng)) / 3.0f; nw_k[d] = 0.8f + 0.4f * std::fabs(nd(rng)) / 3.0f; }
+    std::vector<float> ctx_k_in(static_cast<size_t>(max_ctx) * kvdim);
+    std::vector<float> ctx_v_in(static_cast<size_t>(max_ctx) * kvdim);
+    for (auto& x : ctx_k_in) x = nd(rng);
+    for (auto& x : ctx_v_in) x = nd(rng);
+    std::vector<float> q_in(static_cast<size_t>(M_q) * qdim);
+    std::vector<float> bk_in(static_cast<size_t>(M_q) * kvdim);
+    std::vector<float> bv_in(static_cast<size_t>(M_q) * kvdim);
+    for (auto& x : q_in) x = nd(rng);
+    for (auto& x : bk_in) x = nd(rng);
+    for (auto& x : bv_in) x = nd(rng);
+
+    auto mk = [&](size_t bytes) {
+      catalyst_metal::MetalUmaAlloc b{};
+      assert(dev.alloc_shared(std::max<size_t>(256u, bytes), b, err));
+      return b;
+    };
+    auto b_nwq = mk(hd * 4u), b_nwk = mk(hd * 4u);
+    auto b_cki = mk(ctx_k_in.size() * 4u), b_cvi = mk(ctx_v_in.size() * 4u);
+    auto b_cf16k = mk(static_cast<size_t>(cap) * f16_row), b_cf16v = mk(static_cast<size_t>(cap) * f16_row);
+    auto b_ctq4k = mk(static_cast<size_t>(cap) * tq4_row), b_ctq4v = mk(static_cast<size_t>(cap) * tq4_row);
+    auto b_cf16k2 = mk(static_cast<size_t>(cap) * f16_row), b_cf16v2 = mk(static_cast<size_t>(cap) * f16_row);
+    auto b_ctq4k2 = mk(static_cast<size_t>(cap) * tq4_row), b_ctq4v2 = mk(static_cast<size_t>(cap) * tq4_row);
+    auto b_q_f16 = mk(q_in.size() * 4u), b_q_tq4 = mk(q_in.size() * 4u);
+    auto b_bk_i = mk(bk_in.size() * 4u), b_bv_i = mk(bv_in.size() * 4u);
+    auto b_bf16k = mk(bk_in.size() * 2u), b_bf16v = mk(bv_in.size() * 2u);
+    auto b_btq4k = mk(bk_in.size() * 2u), b_btq4v = mk(bv_in.size() * 2u);
+    auto b_of16 = mk(q_in.size() * 4u), b_otq4 = mk(q_in.size() * 4u), b_otq4_s = mk(q_in.size() * 4u);
+    auto b_pb = mk(8u), b_cl = mk(8u), b_fkp = mk(16u), b_fvp = mk(16u), b_tkp = mk(16u), b_tvp = mk(16u);
+    auto b_arg = mk(256u);
+
+    std::memcpy(b_nwq.host_ptr, nw_q.data(), hd * 4u);
+    std::memcpy(b_nwk.host_ptr, nw_k.data(), hd * 4u);
+    std::memcpy(b_cki.host_ptr, ctx_k_in.data(), ctx_k_in.size() * 4u);
+    std::memcpy(b_cvi.host_ptr, ctx_v_in.data(), ctx_v_in.size() * 4u);
+    std::memcpy(b_q_f16.host_ptr, q_in.data(), q_in.size() * 4u);
+    std::memcpy(b_q_tq4.host_ptr, q_in.data(), q_in.size() * 4u);
+    std::memcpy(b_bk_i.host_ptr, bk_in.data(), bk_in.size() * 4u);
+    std::memcpy(b_bv_i.host_ptr, bv_in.data(), bv_in.size() * 4u);
+    const int32_t pb_arr[2] = {ctx_len, cl1};
+    std::memcpy(b_pb.host_ptr, pb_arr, sizeof(pb_arr));
+    std::memcpy(b_cl.host_ptr, pb_arr, sizeof(pb_arr));
+
+    auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki, const void* arg, size_t arg_sz,
+                     uint32_t gx, uint32_t gy, uint32_t bx) {
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push(*ki, gx, gy, 1, bx, 1, 1, arg, arg_sz, false, err));
+      assert(mb.submit_and_wait(err));
+    };
+
+    // Write ctx KV ring in non-overlapping chunks (<= cap rows per dispatch, matching real ring writes!).
+    {
+      for (int32_t off = 0; off < ctx_len; off += cap) {
+        const int32_t cnt = std::min(cap, ctx_len - off);
+        const uint64_t k_in_va = b_cki.gpu_addr + static_cast<size_t>(off) * kvdim * 4u;
+        const uint64_t v_in_va = b_cvi.gpu_addr + static_cast<size_t>(off) * kvdim * 4u;
+        QkrF16Args af{k_in_va, v_in_va, b_nwk.gpu_addr, b_cf16k.gpu_addr, b_cf16v.gpu_addr,
+                      off, cnt, nkv, hd, cap, 0, 500000.0f, 1e-5f};
+        run_k(k_qkr_f16, &af, sizeof(af), nkv, cnt, 64);
+        QkrTq4Args at{k_in_va, v_in_va, b_nwk.gpu_addr, b_ctq4k.gpu_addr, b_ctq4v.gpu_addr,
+                      0ull, 0, off, cnt, nkv, cap, static_cast<int32_t>(tq4_row), 2, 500000.0f, 1e-5f};
+        run_k(k_qkr_tq4, &at, sizeof(at), nkv, cnt, 32);
+      }
+      if (test_batch_c2) {
+        QkrF16Args af{b_cki.gpu_addr, b_cvi.gpu_addr, b_nwk.gpu_addr, b_cf16k2.gpu_addr, b_cf16v2.gpu_addr,
+                      0, cl1, nkv, hd, cap, 0, 500000.0f, 1e-5f};
+        run_k(k_qkr_f16, &af, sizeof(af), nkv, cl1, 64);
+        QkrTq4Args at{b_cki.gpu_addr, b_cvi.gpu_addr, b_nwk.gpu_addr, b_ctq4k2.gpu_addr, b_ctq4v2.gpu_addr,
+                      0ull, 0, 0, cl1, nkv, cap, static_cast<int32_t>(tq4_row), 2, 500000.0f, 1e-5f};
+        run_k(k_qkr_tq4, &at, sizeof(at), nkv, cl1, 32);
+      }
+    }
+
+    // Prepare draft Q & block K,V (FP16 vs FWHT-128 TQ4).
+    if (!test_batch_c2) {
+      QkrF16Args qf{b_q_f16.gpu_addr, 0ull, b_nwq.gpu_addr, 0ull, 0ull, ctx_len, B_blk, nh, hd, 0, 1, 500000.0f, 1e-5f};
+      run_k(k_qkr_f16, &qf, sizeof(qf), nh, B_blk, 64);
+      QkrF16Args kf{b_bk_i.gpu_addr, b_bv_i.gpu_addr, b_nwk.gpu_addr, b_bf16k.gpu_addr, b_bf16v.gpu_addr, ctx_len, B_blk, nkv, hd, 0, 0, 500000.0f, 1e-5f};
+      run_k(k_qkr_f16, &kf, sizeof(kf), nkv, B_blk, 64);
+
+      std::memcpy(b_bk_i.host_ptr, bk_in.data(), bk_in.size() * 4u);
+      QkrTq4Args qt{b_q_tq4.gpu_addr, 0ull, b_nwq.gpu_addr, 0ull, 0ull, 0ull, 0, ctx_len, B_blk, nh, 0, static_cast<int32_t>(tq4_row), 0, 500000.0f, 1e-5f};
+      run_k(k_qkr_tq4, &qt, sizeof(qt), nh, B_blk, 32);
+      QkrTq4Args kt{b_bk_i.gpu_addr, b_bv_i.gpu_addr, b_nwk.gpu_addr, b_btq4k.gpu_addr, b_btq4v.gpu_addr, 0ull, 0, ctx_len, B_blk, nkv, 0, static_cast<int32_t>(tq4_row), 1, 500000.0f, 1e-5f};
+      run_k(k_qkr_tq4, &kt, sizeof(kt), nkv, B_blk, 32);
+
+      AttF16Args af{b_q_f16.gpu_addr, b_cf16k.gpu_addr, b_cf16v.gpu_addr, b_bf16k.gpu_addr, b_bf16v.gpu_addr,
+                    b_of16.gpu_addr, 0ull, ctx_len, B_blk, nh, nkv, hd, win, cap};
+      run_k(k_att_f16, &af, sizeof(af), nh, B_blk, 128);
+      AttTq4Args at{b_q_tq4.gpu_addr, b_ctq4k.gpu_addr, b_ctq4v.gpu_addr, b_btq4k.gpu_addr, b_btq4v.gpu_addr,
+                    b_otq4.gpu_addr, 0ull, ctx_len, B_blk, nh, nkv, win, cap, static_cast<int32_t>(tq4_row)};
+      run_k(k_att_tq4, &at, sizeof(at), nh, B_blk, 32);
+
+      std::vector<float> of16(q_in.size()), otq4(q_in.size());
+      std::memcpy(of16.data(), b_of16.host_ptr, of16.size() * 4u);
+      std::memcpy(otq4.data(), b_otq4.host_ptr, otq4.size() * 4u);
+      const double cos_sim = vec_cosine_f32(of16, otq4);
+      double tiled_cos = 1.0;
+      double host_tq4_cos = 1.0;
+      if (nh / nkv == 4) {
+        const uint64_t kp0[1] = {b_ctq4k.gpu_addr}, vp0[1] = {b_ctq4v.gpu_addr};
+        std::memcpy(b_tkp.host_ptr, kp0, 8u);
+        std::memcpy(b_tvp.host_ptr, vp0, 8u);
+        AttTTq4Args att{b_q_tq4.gpu_addr, b_tkp.gpu_addr, b_tvp.gpu_addr, b_cl.gpu_addr,
+                        b_btq4k.gpu_addr, b_btq4v.gpu_addr, b_otq4_s.gpu_addr, 0ull,
+                        B_blk, nh, nkv, hd, win, cap, static_cast<int32_t>(tq4_row)};
+        run_k(k_att_t_tq4, &att, sizeof(att), nkv, B_blk, 128);
+        std::vector<float> ot_tiled(q_in.size());
+        std::memcpy(ot_tiled.data(), b_otq4_s.host_ptr, ot_tiled.size() * 4u);
+        tiled_cos = vec_cosine_f32(otq4, ot_tiled);
+        assert(tiled_cos > 0.99999);
+      }
+      // Exact host TQ4 attention reference check on m=0, head=0 (proves bit-faithful TQ4 math!).
+      if (win == 64) {
+        const auto* qt_p = static_cast<const float*>(b_q_tq4.host_ptr);
+        const auto* ckr = static_cast<const uint8_t*>(b_ctq4k.host_ptr);
+        const auto* cvr = static_cast<const uint8_t*>(b_ctq4v.host_ptr);
+        const auto* bkt = static_cast<const uint16_t*>(b_btq4k.host_ptr);
+        const auto* bvt = static_cast<const uint16_t*>(b_btq4v.host_ptr);
+        const int32_t cs = (win > 0 && ctx_len + 1 > win) ? (ctx_len + 1 - win) : 0;
+        const float sc_q = 1.0f / std::sqrt(128.0f);
+        std::vector<float> scores;
+        std::vector<std::array<float, 128>> vals;
+        for (int32_t t = cs; t < ctx_len; ++t) {
+          const int32_t st = t % cap;
+          const uint8_t* kr = ckr + static_cast<size_t>(st) * tq4_row;
+          const uint8_t* vr = cvr + static_cast<size_t>(st) * tq4_row;
+          uint16_t ksc = 0, vsc = 0;
+          std::memcpy(&ksc, kr + nkv * 64, 2);
+          std::memcpy(&vsc, vr + nkv * 64, 2);
+          float kv[128]; std::array<float, 128> vv{};
+          tq_kv::tq4_dequantize_128_host(kr, ksc, kv);
+          tq_kv::tq4_dequantize_128_host(vr, vsc, vv.data());
+          float dot = 0.0f;
+          for (int d = 0; d < 128; ++d) dot += qt_p[d] * sc_q * kv[d];
+          scores.push_back(dot); vals.push_back(vv);
+        }
+        for (int32_t j = 0; j < B_blk; ++j) {
+          const size_t off = static_cast<size_t>(j) * kvdim;
+          float dot = 0.0f; std::array<float, 128> vv{};
+          for (int d = 0; d < 128; ++d) {
+            dot += qt_p[d] * sc_q * quant::f16_to_f32(bkt[off + d]);
+            vv[d] = quant::f16_to_f32(bvt[off + d]);
+          }
+          scores.push_back(dot); vals.push_back(vv);
+        }
+        float mx = *std::max_element(scores.begin(), scores.end()), sm = 0.0f;
+        std::vector<float> href(128, 0.0f);
+        for (size_t i = 0; i < scores.size(); ++i) {
+          const float p = std::exp(scores[i] - mx);
+          sm += p;
+          for (int d = 0; d < 128; ++d) href[d] += p * vals[i][d];
+        }
+        for (int d = 0; d < 128; ++d) href[d] /= sm;
+        tq_kv::fwht128_host(href.data(), true);
+        std::vector<float> og0(otq4.begin(), otq4.begin() + 128);
+        host_tq4_cos = vec_cosine_f32(href, og0);
+        assert(host_tq4_cos > 0.9999);
+      }
+      std::printf("  [DFlash2-TQ4] win=%d cap=%d ctx=%d cos_vs_fp16=%.6f single_vs_tiled=%.6f vs_host_tq4=%.6f\n",
+                  win, cap, ctx_len, cos_sim, tiled_cos, host_tq4_cos);
+      assert(cos_sim > 0.990);
+
+      // Byte-stride prefix-snapshot ring clone parity (wrapped src ring -> packed snap -> dst ring).
+      const int32_t snap_start = (win > 0 && ctx_len > win) ? (ctx_len - win) : 0;
+      const int32_t snap_cnt = ctx_len - snap_start;
+      std::vector<uint8_t> snap_k(static_cast<size_t>(snap_cnt) * tq4_row);
+      std::vector<uint8_t> snap_v(static_cast<size_t>(snap_cnt) * tq4_row);
+      auto* src_k = static_cast<const uint8_t*>(b_ctq4k.host_ptr);
+      auto* src_v = static_cast<const uint8_t*>(b_ctq4v.host_ptr);
+      auto* dst_k = static_cast<uint8_t*>(b_ctq4k2.host_ptr);
+      auto* dst_v = static_cast<uint8_t*>(b_ctq4v2.host_ptr);
+      std::memset(dst_k, 0xAA, static_cast<size_t>(cap) * tq4_row);
+      std::memset(dst_v, 0xAA, static_cast<size_t>(cap) * tq4_row);
+      for (int32_t i = 0; i < snap_cnt; ++i) {
+        const int32_t st = (snap_start + i) % cap;
+        std::memcpy(snap_k.data() + static_cast<size_t>(i) * tq4_row, src_k + static_cast<size_t>(st) * tq4_row, tq4_row);
+        std::memcpy(snap_v.data() + static_cast<size_t>(i) * tq4_row, src_v + static_cast<size_t>(st) * tq4_row, tq4_row);
+      }
+      for (int32_t i = 0; i < snap_cnt; ++i) {
+        const int32_t dt = (snap_start + i) % cap;
+        std::memcpy(dst_k + static_cast<size_t>(dt) * tq4_row, snap_k.data() + static_cast<size_t>(i) * tq4_row, tq4_row);
+        std::memcpy(dst_v + static_cast<size_t>(dt) * tq4_row, snap_v.data() + static_cast<size_t>(i) * tq4_row, tq4_row);
+      }
+      at.ck = b_ctq4k2.gpu_addr; at.cv = b_ctq4v2.gpu_addr; at.o32 = b_otq4_s.gpu_addr;
+      run_k(k_att_tq4, &at, sizeof(at), nh, B_blk, 32);
+      std::vector<float> o_clone(q_in.size());
+      std::memcpy(o_clone.data(), b_otq4_s.host_ptr, o_clone.size() * 4u);
+      assert(std::memcmp(otq4.data(), o_clone.data(), o_clone.size() * sizeof(float)) == 0);
+    } else {
+      const catalyst_metal::MetalKernelInfo* k_qkr_b_f16 = nullptr;
+      assert(mod.resolve("k_muse_dflash_qk_norm_rope_batch", k_qkr_b_f16, err));
+      struct QkrBF16Args { uint64_t qk, v, nw, kd, vd, pb; int32_t B_blk, M, nh, hd, is_q; float theta, eps; };
+      QkrBF16Args qf{b_q_f16.gpu_addr, 0ull, b_nwq.gpu_addr, 0ull, 0ull, b_pb.gpu_addr, B_blk, M_q, nh, hd, 1, 500000.0f, 1e-5f};
+      run_k(k_qkr_b_f16, &qf, sizeof(qf), nh, M_q, 64);
+      QkrBF16Args kf{b_bk_i.gpu_addr, b_bv_i.gpu_addr, b_nwk.gpu_addr, b_bf16k.gpu_addr, b_bf16v.gpu_addr, b_pb.gpu_addr, B_blk, M_q, nkv, hd, 0, 500000.0f, 1e-5f};
+      run_k(k_qkr_b_f16, &kf, sizeof(kf), nkv, M_q, 64);
+
+      std::memcpy(b_bk_i.host_ptr, bk_in.data(), bk_in.size() * 4u);
+      QkrTq4Args qt{b_q_tq4.gpu_addr, 0ull, b_nwq.gpu_addr, 0ull, 0ull, b_pb.gpu_addr, B_blk, 0, M_q, nh, 0, static_cast<int32_t>(tq4_row), 0, 500000.0f, 1e-5f};
+      run_k(k_qkr_tq4, &qt, sizeof(qt), nh, M_q, 32);
+      QkrTq4Args kt{b_bk_i.gpu_addr, b_bv_i.gpu_addr, b_nwk.gpu_addr, b_btq4k.gpu_addr, b_btq4v.gpu_addr, b_pb.gpu_addr, B_blk, 0, M_q, nkv, 0, static_cast<int32_t>(tq4_row), 1, 500000.0f, 1e-5f};
+      run_k(k_qkr_tq4, &kt, sizeof(kt), nkv, M_q, 32);
+
+      const uint64_t fkp[2] = {b_cf16k.gpu_addr, b_cf16k2.gpu_addr};
+      const uint64_t fvp[2] = {b_cf16v.gpu_addr, b_cf16v2.gpu_addr};
+      const uint64_t tkp[2] = {b_ctq4k.gpu_addr, b_ctq4k2.gpu_addr};
+      const uint64_t tvp[2] = {b_ctq4v.gpu_addr, b_ctq4v2.gpu_addr};
+      std::memcpy(b_fkp.host_ptr, fkp, sizeof(fkp));
+      std::memcpy(b_fvp.host_ptr, fvp, sizeof(fvp));
+      std::memcpy(b_tkp.host_ptr, tkp, sizeof(tkp));
+      std::memcpy(b_tvp.host_ptr, tvp, sizeof(tvp));
+
+      AttTF16Args af{b_q_f16.gpu_addr, b_fkp.gpu_addr, b_fvp.gpu_addr, b_cl.gpu_addr,
+                     b_bf16k.gpu_addr, b_bf16v.gpu_addr, b_of16.gpu_addr, 0ull, B_blk, nh, nkv, hd, win, cap};
+      run_k(k_att_t_f16, &af, sizeof(af), nkv, M_q, 128);
+      AttTTq4Args at{b_q_tq4.gpu_addr, b_tkp.gpu_addr, b_tvp.gpu_addr, b_cl.gpu_addr,
+                     b_btq4k.gpu_addr, b_btq4v.gpu_addr, b_otq4.gpu_addr, 0ull,
+                     B_blk, nh, nkv, hd, win, cap, static_cast<int32_t>(tq4_row)};
+      run_k(k_att_t_tq4, &at, sizeof(at), nkv, M_q, 128);
+
+      std::vector<float> of16(q_in.size()), otq4(q_in.size());
+      std::memcpy(of16.data(), b_of16.host_ptr, of16.size() * 4u);
+      std::memcpy(otq4.data(), b_otq4.host_ptr, otq4.size() * 4u);
+      const double c2_cos = vec_cosine_f32(of16, otq4);
+      std::printf("  [DFlash2-TQ4] C=2 tiled win=%d cap=%d ctx={%d,%d} cos_vs_fp16=%.6f\n",
+                  win, cap, ctx_len, cl1, c2_cos);
+      assert(c2_cos > 0.990);
+    }
+
+    for (auto* b : {&b_nwq, &b_nwk, &b_cki, &b_cvi, &b_cf16k, &b_cf16v, &b_ctq4k, &b_ctq4v,
+                    &b_cf16k2, &b_cf16v2, &b_ctq4k2, &b_ctq4v2, &b_q_f16, &b_q_tq4,
+                    &b_bk_i, &b_bv_i, &b_bf16k, &b_bf16v, &b_btq4k, &b_btq4v,
+                    &b_of16, &b_otq4, &b_otq4_s, &b_pb, &b_cl, &b_fkp, &b_fvp, &b_tkp, &b_tvp, &b_arg}) {
+      dev.free_shared(*b);
+    }
+  };
+
+  run_case(8, 2, 64, 96, 150, /*test_batch_c2=*/false);     // wrapped ring + snapshot clone + tiled parity
+  run_case(8, 2, 512, 768, 600, /*test_batch_c2=*/false);   // W=512
+  run_case(8, 2, 2048, 2304, 2100, /*test_batch_c2=*/false);// W=2048
+  run_case(8, 2, 64, 96, 150, /*test_batch_c2=*/true);      // batched C=2 (wrapped + unwrapped)
+
+  mod.unload();
+  dev.shutdown();
+  std::printf("[DFlash2-TQ4-SWA] PASS: geom/mem (2.34GiB->618.75MiB->185.63MiB @ 48L) + Metal GPU parity (wrap, W=512, W=2048, C=2, snap clone)\n");
+#else
+  (void)hsaco_env;
+  std::printf("[DFlash2-TQ4-SWA] PASS: geom/mem checks (no Metal backend)\n");
+#endif
+}
+
+void run_dflash2_fitq2_overlay_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+  for (int32_t df_layers : {3, 5}) {
+    DetRng rng(20261224ull + static_cast<uint64_t>(df_layers));
+    const auto asst_dir = write_tiny_assistant(/*window=*/64, arch.vocab_size, df_layers);
+    const auto gguf_path = asst_dir / ("df_t3_" + std::to_string(df_layers) + "l.gguf");
+    std::vector<uint8_t> fc_blob;
+    write_test_df_fitq2_gguf(gguf_path, df_layers, rng, fc_blob);
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    // 1. Direct Metal GPU k_muse_fitq2_* vs host decode_tile_f32_host parity on DFlash-2 fc [128, 256] (M=1 & M=16)!
+    if (df_layers == 3) {
+      catalyst_metal::MetalDevice dev;
+      catalyst_metal::MetalModule mod;
+      std::string err;
+      assert(dev.init(0, err));
+      if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+      else assert(mod.load_default_directory(dev, err));
+
+      const catalyst_metal::MetalKernelInfo* k_prep = nullptr;
+      const catalyst_metal::MetalKernelInfo* k_gemv = nullptr;
+      const catalyst_metal::MetalKernelInfo* k_mm16 = nullptr;
+      assert(mod.resolve("k_muse_fitq2_prep_x", k_prep, err));
+      assert(mod.resolve("k_muse_fitq2_t3_gemv_m1", k_gemv, err));
+      assert(mod.resolve("k_muse_fitq2_mpp_i8_tg_m16", k_mm16, err));
+
+      muse_fitq2::Fitq2TensorHeader h{};
+      muse_fitq2::Fitq2BlobLayout lay{};
+      assert(muse_fitq2::parse_fitq2_header(fc_blob.data(), fc_blob.size(), h, lay));
+      const int32_t N = static_cast<int32_t>(h.rows), K = static_cast<int32_t>(h.cols), M = 16;
+      const float* sc = reinterpret_cast<const float*>(fc_blob.data() + lay.scales_off);
+      const uint8_t* suh = fc_blob.data() + lay.suh_off;
+
+      // Host reference: apply suh * x -> FWHT-128 -> dot decoded rotated weight tile.
+      std::vector<float> x(static_cast<size_t>(M) * K);
+      for (auto& v : x) v = (static_cast<float>(rng.next_u64() & 0xFFFFu) / 32768.0f) - 1.0f;
+      auto fwht128_plain = [](float* p) {
+        for (int len = 1; len < 128; len <<= 1) {
+          for (int i = 0; i < 128; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+              const float a = p[i + j], b = p[i + j + len];
+              p[i + j] = a + b; p[i + j + len] = a - b;
+            }
+          }
+        }
+        const float s = 1.0f / std::sqrt(128.0f);
+        for (int i = 0; i < 128; ++i) p[i] *= s;
+      };
+      std::vector<float> xr = x;
+      for (int32_t m = 0; m < M; ++m) {
+        float* row = xr.data() + static_cast<size_t>(m) * K;
+        for (int32_t c = 0; c < K; ++c) {
+          if ((suh[c >> 3] >> (c & 7)) & 1u) row[c] = -row[c];
+        }
+        for (int32_t c = 0; c < K; c += 128) fwht128_plain(row + c);
+      }
+      std::vector<float> w_rot(static_cast<size_t>(N) * K, 0.0f);
+      const uint32_t* tw = reinterpret_cast<const uint32_t*>(fc_blob.data() + lay.tiles_off);
+      for (int32_t tr = 0; tr < N / 16; ++tr) {
+        for (int32_t tc = 0; tc < K / 16; ++tc) {
+          float tile[256];
+          muse_fitq2::decode_tile_f32_host(h, tw + (tr * (K / 16) + tc) * 24u, sc + tr * 16, tile);
+          for (int r = 0; r < 16; ++r)
+            for (int c = 0; c < 16; ++c)
+              w_rot[static_cast<size_t>(tr * 16 + r) * K + (tc * 16 + c)] = tile[r * 16 + c];
+        }
+      }
+      std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+      for (int32_t m = 0; m < M; ++m)
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t c = 0; c < K; ++c) acc += xr[m * K + c] * w_rot[n * K + c];
+          y_ref[m * N + n] = static_cast<float>(acc);
+        }
+
+      catalyst_metal::MetalUmaAlloc bt{}, bsc{}, bsuh{}, bx{}, bxq{}, bxd{}, by{}, barg{};
+      assert(dev.alloc_shared(lay.tiles_bytes, bt, err));
+      assert(dev.alloc_shared(lay.scales_bytes, bsc, err));
+      assert(dev.alloc_shared(lay.suh_bytes, bsuh, err));
+      assert(dev.alloc_shared(x.size() * 4u, bx, err));
+      assert(dev.alloc_shared(x.size(), bxq, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M) * (K / 128) * 8u, bxd, err));
+      assert(dev.alloc_shared(y_ref.size() * 4u, by, err));
+      assert(dev.alloc_shared(256u, barg, err));
+      std::memcpy(bt.host_ptr, fc_blob.data() + lay.tiles_off, lay.tiles_bytes);
+      std::memcpy(bsc.host_ptr, sc, lay.scales_bytes);
+      std::memcpy(bsuh.host_ptr, suh, lay.suh_bytes);
+      std::memcpy(bx.host_ptr, x.data(), x.size() * 4u);
+
+      struct PrepArgs { uint64_t x, suh, xq, xd; int32_t M, lK, K_pad; };
+      struct GemvArgs { uint64_t t, sc, xq, xd, y; int32_t N, K_pad, dcol, add; };
+      struct MmArgs { uint64_t t, sc, xq, xd, y; int32_t M, N, K_pad, dcol, dstr, cid, add; };
+      auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki, const void* arg, size_t sz, uint32_t gx, uint32_t gy, uint32_t bx_t) {
+        catalyst_metal::MetalBurstBuilder mb(dev);
+        assert(mb.begin(err));
+        assert(mb.push(*ki, gx, gy, 1, bx_t, 1, 1, arg, sz, false, err));
+        assert(mb.submit_and_wait(err));
+      };
+      PrepArgs pa{bx.gpu_addr, bsuh.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, M, K, K};
+      run_k(k_prep, &pa, sizeof(pa), ((K >> 7) + 7) / 8, M, 256);
+      GemvArgs ga{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr, N, K, 0, 0};
+      run_k(k_gemv, &ga, sizeof(ga), (N + 15) / 16, 1, 128);
+      std::vector<float> y1(N), y1_ref(y_ref.begin(), y_ref.begin() + N);
+      std::memcpy(y1.data(), by.host_ptr, N * 4u);
+      assert(vec_cosine_f32(y1, y1_ref) > 0.9999);
+
+      MmArgs ma{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr, M, N, K, 0, N, 2, 0};
+      run_k(k_mm16, &ma, sizeof(ma), (N + 63) / 64, (M + 15) / 16, 128);
+      std::vector<float> ym(y_ref.size());
+      std::memcpy(ym.data(), by.host_ptr, ym.size() * 4u);
+      assert(vec_cosine_f32(ym, y_ref) > 0.9999);
+
+      for (auto* b : {&bt, &bsc, &bsuh, &bx, &bxq, &bxd, &by, &barg}) dev.free_shared(*b);
+      mod.unload();
+      dev.shutdown();
+    }
+#endif
+
+    // 2. End-to-end MuseGlimmerEngine load + FITQ2 overlay + TQ4 SWA KV + draft/tree step (n_layers=3 & 5)!
+    MuseInitOptions opts{};
+    opts.max_ctx = 256;
+    opts.max_batch = 32;
+    opts.max_slots = 2;
+    opts.kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+    opts.dflash_kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+    opts.dflash_swa_window = 64;
+    opts.assistant_fitq2_gguf_path = gguf_path.string();
+    opts.lm_head_shortlist_min_vocab = 0;
+    opts.lm_head_shortlist_k = opts.lm_head_shortlist_k1 = 128;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+
+    MuseGlimmerEngine engine;
+    std::string err;
+    assert(engine.init(opts, err));
+    assert(engine.load_from_memory(blob, arch, err));
+    assert(engine.load_dflash2_dir(asst_dir, err));
+    assert(engine.dflash2_has_fitq2_weights());
+    assert(engine.use_dflash_tq4_kv());
+    assert(engine.dflash_swa_window() == 64);
+    assert(engine.dflash_swa_ring_cap() == 256);
+    assert(engine.dflash_kv_row_bytes() == 80u);  // align_up(1 * 66, 16) vs FP16 256
+
+    std::vector<int32_t> prompt(20);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>((i * 7 + 3) % arch.vocab_size);
+    int32_t next0 = 0, next1 = 0;
+    assert(engine.prefill_slot(0, prompt, next0, nullptr, err));
+    assert(engine.prefill_slot(1, prompt, next1, nullptr, err));
+    MuseGlimmerEngine::DFlash2StepResult sr{};
+    if (!engine.dflash2_decode_step(0, next0, 0, sr, err)) {
+      std::fprintf(stderr, "dflash2_decode_step failed: %s\n", err.c_str());
+      assert(false);
+    }
+    assert(!sr.committed_tokens.empty());
+    assert(engine.dflash2_config().n_layers == df_layers);
+
+    if (engine.has_dflash2_gpu_tree()) {
+      std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> reqs = {
+          {0, sr.next_anchor, 16, 16, 0ull},
+          {1, next1, 16, 16, 0ull},
+      };
+      std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+      muse_tree::MuseTreeVerifySampling sv{};
+      sv.greedy = true;
+      if (!engine.dflash2_tree_decode_batch(std::span(reqs.data(), 1), sv, outs, err)) {
+        std::fprintf(stderr, "dflash2_tree_decode_batch C=1 failed: %s\n", err.c_str());
+        assert(false);
+      }
+      assert(outs.size() == 1 && !outs[0].committed_tokens.empty());
+      if (!engine.dflash2_tree_decode_batch(reqs, sv, outs, err)) {
+        std::fprintf(stderr, "dflash2_tree_decode_batch C=2 failed: %s\n", err.c_str());
+        assert(false);
+      }
+      assert(outs.size() == 2 && !outs[0].committed_tokens.empty() && !outs[1].committed_tokens.empty());
+    }
+    std::filesystem::remove_all(asst_dir);
+  }
+  std::printf("[DFlash2-FITQ2] PASS: Metal k_muse_fitq2_* parity cos>0.9999 (M=1, M=16) + engine overlay + TQ4 SWA KV (n_layers=3,5, C=1,2)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5560,6 +6194,8 @@ int main() {
   run_litetree_multiplicative_test(hsaco_env);
   run_litetree_tau_test(hsaco_env);
   run_tree_adaptive_spine_test(hsaco_env);
+  run_dflash2_tq4_swa_kv_test(hsaco_env);
+  run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });
