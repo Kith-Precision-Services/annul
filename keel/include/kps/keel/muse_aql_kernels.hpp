@@ -12343,6 +12343,160 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemm_m_bf16
   }
 }
 
+// Register-tiled multi-row BF16-weight GEMM with optional device-driven active-row cap.
+// Reads each BF16 weight row once per TM=8 tile across up to 8 FP32 input rows using explicit
+// scalar accumulators (zero dynamic local array indexing -> zero VGPR spill on gfx1201).
+// When dev_kp != nullptr: m_eff = min(max(1, min(V_b, *dev_kp)), M); unused tiles exit immediately.
+// Grid: ((N + 3) / 4, (M + 7) / 8, 1), Block: 128 (4 wave32s, 1 output row/wave).
+extern "C" __global__ void __launch_bounds__(128) k_muse_tail_fusion_gemm_m_bf16_tiled(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    const int32_t* __restrict__ dev_kp,
+    int32_t M,
+    int32_t V_b,
+    int32_t N,
+    int32_t K,
+    int32_t apply_silu,
+    int32_t add_residual) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+  const int32_t m_eff = (dev_kp != nullptr) ? min(max(1, min(V_b, *dev_kp)), M) : M;
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 8;
+  if (m0 >= m_eff || n >= N || K <= 0) return;
+
+  const int32_t m_tile = min(8, m_eff - m0);
+  const size_t w_off = static_cast<size_t>(n) * static_cast<size_t>(K);
+  const size_t k_sz = static_cast<size_t>(K);
+  auto store_row = [&](int32_t r, float acc) {
+    acc = muse_wave_sum(acc);
+    if (lane == 0) {
+      const float v = (apply_silu != 0) ? muse_silu(acc) : acc;
+      const size_t y_idx = static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + static_cast<size_t>(n);
+      y[y_idx] = (add_residual != 0) ? (y[y_idx] + v) : v;
+    }
+  };
+  auto unpack_fma4 = [](const uint2& wp, const float4& xv, float& acc) {
+    acc = fmaf(__uint_as_float((wp.x & 0xFFFFu) << 16), xv.x, acc);
+    acc = fmaf(__uint_as_float(wp.x & 0xFFFF0000u), xv.y, acc);
+    acc = fmaf(__uint_as_float((wp.y & 0xFFFFu) << 16), xv.z, acc);
+    acc = fmaf(__uint_as_float(wp.y & 0xFFFF0000u), xv.w, acc);
+  };
+
+  if (m_tile == 1) {
+    float a0 = 0.0f;
+    const float* x0 = x + static_cast<size_t>(m0) * k_sz;
+    if ((K & 3) == 0) {
+      const int32_t k4 = K >> 2;
+      const uint2* w2 = reinterpret_cast<const uint2*>(w_bf16 + w_off);
+      const float4* x4_0 = reinterpret_cast<const float4*>(x0);
+      for (int32_t i = lane; i < k4; i += 32) {
+        unpack_fma4(w2[i], x4_0[i], a0);
+      }
+    } else {
+      const uint16_t* wr = w_bf16 + w_off;
+      for (int32_t i = lane; i < K; i += 32) {
+        const float wf = __uint_as_float(static_cast<uint32_t>(wr[i]) << 16);
+        a0 = fmaf(wf, x0[i], a0);
+      }
+    }
+    store_row(0, a0);
+  } else if (m_tile <= 4) {
+    const int32_t mt1 = m_tile - 1;
+    const float* x0 = x + static_cast<size_t>(m0) * k_sz;
+    const float* x1 = x + static_cast<size_t>(m0 + min(1, mt1)) * k_sz;
+    const float* x2 = x + static_cast<size_t>(m0 + min(2, mt1)) * k_sz;
+    const float* x3 = x + static_cast<size_t>(m0 + min(3, mt1)) * k_sz;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if ((K & 3) == 0) {
+      const int32_t k4 = K >> 2;
+      const uint2* w2 = reinterpret_cast<const uint2*>(w_bf16 + w_off);
+      const float4* x4_0 = reinterpret_cast<const float4*>(x0);
+      const float4* x4_1 = reinterpret_cast<const float4*>(x1);
+      const float4* x4_2 = reinterpret_cast<const float4*>(x2);
+      const float4* x4_3 = reinterpret_cast<const float4*>(x3);
+      for (int32_t i = lane; i < k4; i += 32) {
+        const uint2 wp = w2[i];
+        unpack_fma4(wp, x4_0[i], a0);
+        unpack_fma4(wp, x4_1[i], a1);
+        unpack_fma4(wp, x4_2[i], a2);
+        unpack_fma4(wp, x4_3[i], a3);
+      }
+    } else {
+      const uint16_t* wr = w_bf16 + w_off;
+      for (int32_t i = lane; i < K; i += 32) {
+        const float wf = __uint_as_float(static_cast<uint32_t>(wr[i]) << 16);
+        a0 = fmaf(wf, x0[i], a0);
+        a1 = fmaf(wf, x1[i], a1);
+        a2 = fmaf(wf, x2[i], a2);
+        a3 = fmaf(wf, x3[i], a3);
+      }
+    }
+    store_row(0, a0);
+    if (m_tile > 1) store_row(1, a1);
+    if (m_tile > 2) store_row(2, a2);
+    if (m_tile > 3) store_row(3, a3);
+  } else {
+    const int32_t mt1 = m_tile - 1;
+    const float* x0 = x + static_cast<size_t>(m0) * k_sz;
+    const float* x1 = x + static_cast<size_t>(m0 + min(1, mt1)) * k_sz;
+    const float* x2 = x + static_cast<size_t>(m0 + min(2, mt1)) * k_sz;
+    const float* x3 = x + static_cast<size_t>(m0 + min(3, mt1)) * k_sz;
+    const float* x4 = x + static_cast<size_t>(m0 + min(4, mt1)) * k_sz;
+    const float* x5 = x + static_cast<size_t>(m0 + min(5, mt1)) * k_sz;
+    const float* x6 = x + static_cast<size_t>(m0 + min(6, mt1)) * k_sz;
+    const float* x7 = x + static_cast<size_t>(m0 + min(7, mt1)) * k_sz;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    if ((K & 3) == 0) {
+      const int32_t k4 = K >> 2;
+      const uint2* w2 = reinterpret_cast<const uint2*>(w_bf16 + w_off);
+      const float4* x4_0 = reinterpret_cast<const float4*>(x0);
+      const float4* x4_1 = reinterpret_cast<const float4*>(x1);
+      const float4* x4_2 = reinterpret_cast<const float4*>(x2);
+      const float4* x4_3 = reinterpret_cast<const float4*>(x3);
+      const float4* x4_4 = reinterpret_cast<const float4*>(x4);
+      const float4* x4_5 = reinterpret_cast<const float4*>(x5);
+      const float4* x4_6 = reinterpret_cast<const float4*>(x6);
+      const float4* x4_7 = reinterpret_cast<const float4*>(x7);
+      for (int32_t i = lane; i < k4; i += 32) {
+        const uint2 wp = w2[i];
+        unpack_fma4(wp, x4_0[i], a0);
+        unpack_fma4(wp, x4_1[i], a1);
+        unpack_fma4(wp, x4_2[i], a2);
+        unpack_fma4(wp, x4_3[i], a3);
+        unpack_fma4(wp, x4_4[i], a4);
+        unpack_fma4(wp, x4_5[i], a5);
+        unpack_fma4(wp, x4_6[i], a6);
+        unpack_fma4(wp, x4_7[i], a7);
+      }
+    } else {
+      const uint16_t* wr = w_bf16 + w_off;
+      for (int32_t i = lane; i < K; i += 32) {
+        const float wf = __uint_as_float(static_cast<uint32_t>(wr[i]) << 16);
+        a0 = fmaf(wf, x0[i], a0);
+        a1 = fmaf(wf, x1[i], a1);
+        a2 = fmaf(wf, x2[i], a2);
+        a3 = fmaf(wf, x3[i], a3);
+        a4 = fmaf(wf, x4[i], a4);
+        a5 = fmaf(wf, x5[i], a5);
+        a6 = fmaf(wf, x6[i], a6);
+        a7 = fmaf(wf, x7[i], a7);
+      }
+    }
+    store_row(0, a0);
+    store_row(1, a1);
+    store_row(2, a2);
+    store_row(3, a3);
+    store_row(4, a4);
+    if (m_tile > 5) store_row(5, a5);
+    if (m_tile > 6) store_row(6, a6);
+    if (m_tile > 7) store_row(7, a7);
+  }
+}
+
 // Gathers the last n_eff = min(clamp(*dev_kp, 1, V_b), max_cap) accepted-path raw tap rows.
 // Grid: ((in_d + 255) / 256, max_cap, 1), Block: 256.
 extern "C" __global__ void __launch_bounds__(256) k_muse_tail_fusion_gather_path_taps(

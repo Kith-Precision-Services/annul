@@ -4908,8 +4908,17 @@ void run_tail_fusion_tap_attn_test(
   assert(md_graph <= 1e-5f);
   assert(md_active > 1e-2f);
 #if ANNUL_MUSE_HAS_GPU
+  for (auto* wv : {&ad_meta.tail_fusion.tap_attn_q, &ad_meta.tail_fusion.tap_attn_k,
+                   &ad_meta.tail_fusion.tap_attn_v, &ad_meta.tail_fusion.tap_attn_o}) {
+    for (float& x : *wv) x = quant::bf16_to_f32(quant::f32_to_bf16(x));
+  }
+  const auto ref_d1_bf16 = host_tail_fusion_ref_draft(arch, blob, ad_meta, prompt1, pend1);
+  const float md_d1_bf16 = max_abs_diff(got_d1, ref_d1_bf16);
+  const float cos_d1_bf16 = cosine_similarity(got_d1, ref_d1_bf16);
+  std::printf("[tail-fusion-tap-attn] d1_bf16_ref(md=%.2e cos=%.6f)\n", md_d1_bf16, cos_d1_bf16);
   assert(md_d0 < 5e-2f && md_b < 5e-2f && md_lv < 5e-2f && md_tv < 5e-2f && md_id < 5e-2f);
-  assert(md_d1 < 5e-3f && cos_d1 > 0.99999f);
+  assert(md_d1 < 1.5e-2f && cos_d1 > 0.9999f);
+  assert(md_d1_bf16 < 5e-3f && cos_d1_bf16 > 0.99999f);
   assert(cos_d0 > 0.9995f && cos_b > 0.9995f && cos_delta > 0.999f);
 #else
   assert(md_d0 < 1e-4f && md_b < 1e-4f && md_lv < 1e-4f && md_tv < 1e-4f && md_id < 1e-4f);
@@ -6985,6 +6994,124 @@ void run_dflash2_fitq2_overlay_test(
 
 }  // namespace
 
+void run_tap_attn_tiled_bf16_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') {
+    assert(mod.load_metallib_file(dev, hsaco_env, err));
+  } else {
+    assert(mod.load_default_directory(dev, err));
+  }
+  const catalyst_metal::MetalKernelInfo* k_tiled = nullptr;
+  assert(mod.resolve("k_muse_tail_fusion_gemm_m_bf16_tiled", k_tiled, err));
+
+  DetRng rng(0xB16F71EDULL);
+  constexpr float kSentinel = -12345.0f;
+  auto silu_f32 = [](float v) { return v / (1.0f + std::exp(-v)); };
+
+  auto run_case = [&](int32_t M, int32_t V_b, int32_t N, int32_t K,
+                      int32_t apply_silu, int32_t add_res, int32_t kp_val) {
+    const bool use_kp = (kp_val > 0);
+    const int32_t m_eff = use_kp ? std::min(std::max(1, std::min(V_b, kp_val)), M) : M;
+
+    std::vector<uint16_t> w_bf16(static_cast<size_t>(N) * K);
+    std::vector<float> w_f32(static_cast<size_t>(N) * K);
+    std::vector<float> x(static_cast<size_t>(M) * K);
+    std::vector<float> y_init(static_cast<size_t>(M) * N, kSentinel);
+    for (size_t i = 0; i < w_bf16.size(); ++i) {
+      const uint16_t b = quant::f32_to_bf16(rng.next_normal(0.35f));
+      w_bf16[i] = b;
+      w_f32[i] = quant::bf16_to_f32(b);
+    }
+    for (float& v : x) v = rng.next_normal(0.75f);
+    if (add_res != 0) {
+      for (int32_t m = 0; m < m_eff; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          y_init[static_cast<size_t>(m) * N + n] = rng.next_normal(1.2f);
+        }
+      }
+    }
+
+    std::vector<float> ref = y_init;
+    for (int32_t m = 0; m < m_eff; ++m) {
+      for (int32_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (int32_t k = 0; k < K; ++k) {
+          acc += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) *
+                 static_cast<double>(x[static_cast<size_t>(m) * K + k]);
+        }
+        float v = static_cast<float>(acc);
+        if (apply_silu != 0) v = silu_f32(v);
+        const size_t idx = static_cast<size_t>(m) * N + n;
+        ref[idx] = (add_res != 0) ? (y_init[idx] + v) : v;
+      }
+    }
+
+    catalyst_metal::MetalUmaAlloc bw{}, bx{}, by{}, bkp{};
+    assert(dev.alloc_shared(w_bf16.size() * sizeof(uint16_t), bw, err));
+    assert(dev.alloc_shared(x.size() * sizeof(float), bx, err));
+    assert(dev.alloc_shared(y_init.size() * sizeof(float), by, err));
+    assert(dev.alloc_shared(sizeof(int32_t), bkp, err));
+    std::memcpy(bw.host_ptr, w_bf16.data(), w_bf16.size() * sizeof(uint16_t));
+    std::memcpy(bx.host_ptr, x.data(), x.size() * sizeof(float));
+    std::memcpy(by.host_ptr, y_init.data(), y_init.size() * sizeof(float));
+    *reinterpret_cast<int32_t*>(bkp.host_ptr) = kp_val;
+
+    catalyst_metal::MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    assert(mb.push_args(*k_tiled,
+                        static_cast<uint32_t>((N + 3) / 4),
+                        static_cast<uint32_t>((M + 7) / 8),
+                        1, 128, 1, 1, true, err,
+                        bw.gpu_addr, bx.gpu_addr, by.gpu_addr,
+                        use_kp ? bkp.gpu_addr : uint64_t{0},
+                        M, V_b, N, K, apply_silu, add_res));
+    assert(mb.submit_and_wait(err));
+
+    const float* got = reinterpret_cast<const float*>(by.host_ptr);
+    float max_d = 0.0f;
+    for (int32_t m = 0; m < m_eff; ++m) {
+      for (int32_t n = 0; n < N; ++n) {
+        const size_t idx = static_cast<size_t>(m) * N + n;
+        max_d = std::max(max_d, std::fabs(got[idx] - ref[idx]));
+      }
+    }
+    for (int32_t m = m_eff; m < M; ++m) {
+      for (int32_t n = 0; n < N; ++n) {
+        const size_t idx = static_cast<size_t>(m) * N + n;
+        assert(got[idx] == kSentinel);
+      }
+    }
+    dev.free_shared(bw); dev.free_shared(bx); dev.free_shared(by); dev.free_shared(bkp);
+    assert(max_d <= 1e-4f);
+  };
+
+  for (int32_t K : {128, 37}) {
+    const int32_t N = (K == 128) ? 19 : 11;
+    for (int32_t M : {1, 3, 4, 5, 8, 16}) {
+      for (int32_t silu : {0, 1}) {
+        for (int32_t res : {0, 1}) {
+          run_case(M, 0, N, K, silu, res, 0);
+        }
+      }
+    }
+    for (int32_t kp : {1, 2, 5, 11}) {
+      run_case(32, 32, N, K, 0, 0, kp);
+      run_case(32, 32, N, K, 1, 1, kp);
+    }
+  }
+  mod.unload();
+  dev.shutdown();
+  std::printf("[TapAttnTiledBf16] PASS: Metal k_muse_tail_fusion_gemm_m_bf16_tiled (M=1,3,4,5,8,16, K=128/37, silu/res, dev_kp=1,2,5,11 sentinel intact)\n");
+#else
+  (void)hsaco_env;
+  std::printf("[TapAttnTiledBf16] SKIP: Catalyst-Metal not enabled\n");
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -7014,6 +7141,7 @@ int main() {
   run_litetree_multiplicative_test(hsaco_env);
   run_litetree_tau_test(hsaco_env);
   run_tree_adaptive_spine_test(hsaco_env);
+  run_tap_attn_tiled_bf16_test(hsaco_env);
   run_dflash2_tq4_swa_kv_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);

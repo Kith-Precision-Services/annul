@@ -1506,6 +1506,7 @@ class MuseGlimmerEngine {
   }
   [[nodiscard]] bool use_dflash_tq4_kv() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.back().df_kv_tq4 != 0;
     if (dflash2_loaded_) return df_kv_tq4_;
 #endif
     return opts_.dflash_kv_quant == tq_kv::VellumKvQuantMode::TQ4;
@@ -1777,11 +1778,9 @@ class MuseGlimmerEngine {
     const std::filesystem::path df_amuse_path = assistant_dir / "muse_dflash2.amuse";
     if ((opts_.weight_mode == MuseWeightMode::Mxfp4 || opts_.weight_mode == MuseWeightMode::Had128S4 ||
          opts_.weight_mode == MuseWeightMode::MixA) &&
+        opts_.assistant_fitq2_gguf_path.empty() &&
         std::filesystem::is_regular_file(df_amuse_path)) {
       if (!load_dflash2_amuse_aql(df_amuse_path, dcfg, err)) return false;
-      if (!opts_.assistant_fitq2_gguf_path.empty()) {
-        if (!overlay_dflash2_fitq2_gguf_aql(opts_.assistant_fitq2_gguf_path, err)) return false;
-      }
       return true;
     }
 #endif
@@ -5846,6 +5845,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* tf_copy_from_path = nullptr;
     const GpuKernelInfo* tf_norm_batch = nullptr;
     const GpuKernelInfo* tf_gemm_m_bf16 = nullptr;
+    const GpuKernelInfo* tf_gemm_m_bf16_tiled = nullptr;
     const GpuKernelInfo* tf_gather_path_taps = nullptr;
     const GpuKernelInfo* tf_ring_store_bf16 = nullptr;
     const GpuKernelInfo* tf_tap_attn = nullptr;
@@ -6103,6 +6103,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_tail_fusion_copy_from_path", k_.tf_copy_from_path);
     (void)try_find_sub("k_muse_tail_fusion_norm_batch", k_.tf_norm_batch);
     (void)try_find_sub("k_muse_tail_fusion_gemm_m_bf16", k_.tf_gemm_m_bf16);
+    (void)try_find_sub("k_muse_tail_fusion_gemm_m_bf16_tiled", k_.tf_gemm_m_bf16_tiled);
     (void)try_find_sub("k_muse_tail_fusion_gather_path_taps", k_.tf_gather_path_taps);
     (void)try_find_sub("k_muse_tail_fusion_ring_store_bf16", k_.tf_ring_store_bf16);
     (void)try_find_sub("k_muse_tail_fusion_tap_attn", k_.tf_tap_attn);
@@ -6602,6 +6603,8 @@ class MuseGlimmerEngine {
     int32_t tap_attn_heads = 0;
     int32_t tap_attn_head_dim = 0;
     bool fc_is_bf16 = false;
+    bool tap_attn_is_bf16 = false;
+    bool bridge_is_bf16 = false;
     float eps = 1e-5f;
     size_t normed_taps_off = 0;
     size_t h_act_off = 0;
@@ -13568,7 +13571,11 @@ class MuseGlimmerEngine {
       uint64_t* dst_va = nullptr;
       bool as_bf16 = false;
     };
-    const bool use_bf16_fc = (k_.tf_gemv_bf16 != nullptr);
+    const bool use_bf16_tiled = (k_.tf_gemm_m_bf16_tiled != nullptr);
+    const bool use_bf16_fc = (k_.tf_gemv_bf16 != nullptr) &&
+                             (use_bf16_tiled || k_.tf_gemm_m_bf16 != nullptr || !tf.has_tap_attn());
+    const bool use_bf16_bridge = use_bf16_tiled;
+    const bool use_bf16_tap_attn = use_bf16_tiled;
     size_t total_bytes = 0;
     std::vector<VecCopy> items = {
         {&tf.tap_norm_w, &dev_tf_.tap_norm_w, false},
@@ -13596,13 +13603,13 @@ class MuseGlimmerEngine {
     dev_tf_.bridge_down = 0ull;
     dev_tf_.bridge_up = 0ull;
     if (tf.has_bridge()) {
-      if (!k_.tf_bridge_rmsnorm || !k_.tf_gemm_m) {
-        err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_tail_fusion_bridge_rmsnorm / k_muse_tail_fusion_gemm_m (rebuild module)";
+      if (!k_.tf_bridge_rmsnorm || (use_bf16_bridge ? !k_.tf_gemm_m_bf16_tiled : !k_.tf_gemm_m)) {
+        err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_tail_fusion_bridge_rmsnorm / k_muse_tail_fusion_gemm_m* (rebuild module)";
         return false;
       }
       items.push_back({&tf.bridge_norm_w, &dev_tf_.bridge_norm_w, false});
-      items.push_back({&tf.bridge_down, &dev_tf_.bridge_down, false});
-      items.push_back({&tf.bridge_up, &dev_tf_.bridge_up, false});
+      items.push_back({&tf.bridge_down, &dev_tf_.bridge_down, use_bf16_bridge});
+      items.push_back({&tf.bridge_up, &dev_tf_.bridge_up, use_bf16_bridge});
     }
     dev_tf_.dyn_conv_base = 0ull;
     dev_tf_.dyn_conv_down = 0ull;
@@ -13623,17 +13630,18 @@ class MuseGlimmerEngine {
     dev_tf_.tap_attn_o = 0ull;
     dev_tf_.tap_attn_rel_bias = 0ull;
     if (tf.has_tap_attn()) {
-      if (!k_.tf_norm_batch || !k_.tf_bridge_rmsnorm || !k_.tf_gemm_m ||
+      if (!k_.tf_norm_batch || !k_.tf_bridge_rmsnorm ||
+          (use_bf16_tap_attn ? !k_.tf_gemm_m_bf16_tiled : !k_.tf_gemm_m) ||
           !k_.tf_gather_path_taps || !k_.tf_ring_store_bf16 || !k_.tf_tap_attn ||
-          (use_bf16_fc && !k_.tf_gemm_m_bf16)) {
+          (use_bf16_fc && !k_.tf_gemm_m_bf16 && !k_.tf_gemm_m_bf16_tiled)) {
         err = "MuseGlimmerEngine: loaded GPU module is missing k_muse_tail_fusion_* TapCrossAttn kernels (rebuild module)";
         return false;
       }
       items.push_back({&tf.tap_attn_norm_w, &dev_tf_.tap_attn_norm_w, false});
-      items.push_back({&tf.tap_attn_q, &dev_tf_.tap_attn_q, false});
-      items.push_back({&tf.tap_attn_k, &dev_tf_.tap_attn_k, false});
-      items.push_back({&tf.tap_attn_v, &dev_tf_.tap_attn_v, false});
-      items.push_back({&tf.tap_attn_o, &dev_tf_.tap_attn_o, false});
+      items.push_back({&tf.tap_attn_q, &dev_tf_.tap_attn_q, use_bf16_tap_attn});
+      items.push_back({&tf.tap_attn_k, &dev_tf_.tap_attn_k, use_bf16_tap_attn});
+      items.push_back({&tf.tap_attn_v, &dev_tf_.tap_attn_v, use_bf16_tap_attn});
+      items.push_back({&tf.tap_attn_o, &dev_tf_.tap_attn_o, use_bf16_tap_attn});
       items.push_back({&tf.tap_attn_rel_bias, &dev_tf_.tap_attn_rel_bias, false});
     }
     for (const auto& it : items) {
@@ -13674,6 +13682,8 @@ class MuseGlimmerEngine {
     dev_tf_.tap_attn_heads = tf.tap_attn_heads;
     dev_tf_.tap_attn_head_dim = tf.tap_attn_head_dim;
     dev_tf_.fc_is_bf16 = use_bf16_fc;
+    dev_tf_.tap_attn_is_bf16 = use_bf16_tap_attn;
+    dev_tf_.bridge_is_bf16 = use_bf16_bridge;
     dev_tf_.eps = tf.eps;
 
     const size_t in_d = static_cast<size_t>(tf.in_dim());
@@ -13761,6 +13771,43 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  bool emit_tf_gemm_m(
+      GpuBurst& burst,
+      bool is_bf16,
+      uint64_t w_va,
+      uint64_t x_va,
+      uint64_t y_va,
+      uint64_t dev_kp,
+      int32_t M,
+      int32_t V_b,
+      int32_t N,
+      int32_t K,
+      int32_t apply_silu,
+      int32_t add_residual,
+      std::string& err) {
+    const uint32_t gx = static_cast<uint32_t>((N + 3) / 4);
+    if (is_bf16 && k_.tf_gemm_m_bf16_tiled != nullptr) {
+      return burst.emit(k_.tf_gemm_m_bf16_tiled, gx, static_cast<uint32_t>((M + 7) / 8), 1, 128, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(w_va, err) && kp.push_ptr(x_va, err) &&
+                                 kp.push_ptr(y_va, err) && kp.push_ptr(dev_kp, err) &&
+                                 kp.push<int32_t>(M, err) && kp.push<int32_t>(V_b, err) &&
+                                 kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                 kp.push<int32_t>(apply_silu, err) &&
+                                 kp.push<int32_t>(add_residual, err);
+                        }, err);
+    }
+    const GpuKernelInfo* ki = is_bf16 ? k_.tf_gemm_m_bf16 : k_.tf_gemm_m;
+    return burst.emit(ki, gx, static_cast<uint32_t>(M), 1, 128, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(w_va, err) && kp.push_ptr(x_va, err) &&
+                               kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
+                               kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                               kp.push<int32_t>(apply_silu, err) &&
+                               kp.push<int32_t>(add_residual, err);
+                      }, err);
+  }
+
   // Projects n_cap raw tap rows [n_cap, K*D] -> fused_ctx -> BF16 K/V ring entries for all draft layers.
   // When dev_kp != 0, ring_store_bf16 writes only the last min(*dev_kp, n_cap) rows at
   // (base_pos + (kp - n_eff) + k) % W on device with zero CPU sync.
@@ -13792,7 +13839,6 @@ class MuseGlimmerEngine {
     const uint64_t fused_va = ss_tf_scratch_.va + dev_tf_.ring_fused_off;
     const uint64_t k_tmp_va = ss_tf_scratch_.va + dev_tf_.ring_k_off;
     const uint64_t v_tmp_va = ss_tf_scratch_.va + dev_tf_.ring_v_off;
-    const GpuKernelInfo* k_fc = dev_tf_.fc_is_bf16 ? k_.tf_gemm_m_bf16 : k_.tf_gemm_m;
     if (!burst.emit(k_.tf_norm_batch, static_cast<uint32_t>(K), static_cast<uint32_t>(n_cap), 1,
                     256, 1, 1, [&](GpuArgPacker& kp) {
                       return kp.push_ptr(raw_taps_va, err) && kp.push_ptr(dev_tf_.tap_norm_w, err) &&
@@ -13800,20 +13846,10 @@ class MuseGlimmerEngine {
                              kp.push<int32_t>(K, err) && kp.push<int32_t>(D, err) &&
                              kp.push<float>(dev_tf_.eps, err);
                     }, err) ||
-        !burst.emit(k_fc, static_cast<uint32_t>((R + 3) / 4), static_cast<uint32_t>(n_cap), 1,
-                    128, 1, 1, [&](GpuArgPacker& kp) {
-                      return kp.push_ptr(dev_tf_.fc_down, err) && kp.push_ptr(normed_va, err) &&
-                             kp.push_ptr(h_va, err) && kp.push<int32_t>(n_cap, err) &&
-                             kp.push<int32_t>(R, err) && kp.push<int32_t>(in_d, err) &&
-                             kp.push<int32_t>(1, err) && kp.push<int32_t>(0, err);
-                    }, err) ||
-        !burst.emit(k_fc, static_cast<uint32_t>((D + 3) / 4), static_cast<uint32_t>(n_cap), 1,
-                    128, 1, 1, [&](GpuArgPacker& kp) {
-                      return kp.push_ptr(dev_tf_.fc_up, err) && kp.push_ptr(h_va, err) &&
-                             kp.push_ptr(ctx_raw_va, err) && kp.push<int32_t>(n_cap, err) &&
-                             kp.push<int32_t>(D, err) && kp.push<int32_t>(R, err) &&
-                             kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
-                    }, err) ||
+        !emit_tf_gemm_m(burst, dev_tf_.fc_is_bf16, dev_tf_.fc_down, normed_va, h_va,
+                        dev_kp, n_cap, V_b, R, in_d, 1, 0, err) ||
+        !emit_tf_gemm_m(burst, dev_tf_.fc_is_bf16, dev_tf_.fc_up, h_va, ctx_raw_va,
+                        dev_kp, n_cap, V_b, D, R, 0, 0, err) ||
         !burst.emit(k_.tf_bridge_rmsnorm, static_cast<uint32_t>(n_cap), 1, 1,
                     256, 1, 1, [&](GpuArgPacker& kp) {
                       return kp.push_ptr(ctx_raw_va, err) && kp.push_ptr(dev_tf_.out_norm_w, err) &&
@@ -13822,24 +13858,15 @@ class MuseGlimmerEngine {
                     }, err)) {
       return false;
     }
+    const size_t ta_elem_b = dev_tf_.tap_attn_is_bf16 ? sizeof(uint16_t) : sizeof(float);
     for (int32_t li = 0; li < L; ++li) {
-      const size_t kv_off = static_cast<size_t>(li) * static_cast<size_t>(d_tap) * static_cast<size_t>(D) * sizeof(float);
+      const size_t kv_off = static_cast<size_t>(li) * static_cast<size_t>(d_tap) * static_cast<size_t>(D) * ta_elem_b;
       const uint64_t wk_va = dev_tf_.tap_attn_k + kv_off;
       const uint64_t wv_va = dev_tf_.tap_attn_v + kv_off;
-      if (!burst.emit(k_.tf_gemm_m, static_cast<uint32_t>((d_tap + 3) / 4), static_cast<uint32_t>(n_cap), 1,
-                      128, 1, 1, [&](GpuArgPacker& kp) {
-                        return kp.push_ptr(wk_va, err) && kp.push_ptr(fused_va, err) &&
-                               kp.push_ptr(k_tmp_va, err) && kp.push<int32_t>(n_cap, err) &&
-                               kp.push<int32_t>(d_tap, err) && kp.push<int32_t>(D, err) &&
-                               kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
-                      }, err) ||
-          !burst.emit(k_.tf_gemm_m, static_cast<uint32_t>((d_tap + 3) / 4), static_cast<uint32_t>(n_cap), 1,
-                      128, 1, 1, [&](GpuArgPacker& kp) {
-                        return kp.push_ptr(wv_va, err) && kp.push_ptr(fused_va, err) &&
-                               kp.push_ptr(v_tmp_va, err) && kp.push<int32_t>(n_cap, err) &&
-                               kp.push<int32_t>(d_tap, err) && kp.push<int32_t>(D, err) &&
-                               kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
-                      }, err) ||
+      if (!emit_tf_gemm_m(burst, dev_tf_.tap_attn_is_bf16, wk_va, fused_va, k_tmp_va,
+                          dev_kp, n_cap, V_b, d_tap, D, 0, 0, err) ||
+          !emit_tf_gemm_m(burst, dev_tf_.tap_attn_is_bf16, wv_va, fused_va, v_tmp_va,
+                          dev_kp, n_cap, V_b, d_tap, D, 0, 0, err) ||
           !burst.emit(k_.tf_ring_store_bf16, static_cast<uint32_t>((d_tap + 255) / 256), static_cast<uint32_t>(n_cap), 1,
                       256, 1, 1, [&](GpuArgPacker& kp) {
                         return kp.push_ptr(k_tmp_va, err) && kp.push_ptr(v_tmp_va, err) &&
@@ -15834,6 +15861,7 @@ class MuseGlimmerEngine {
       m.df_mask_token_id = df_cfg_.mask_token_id;
       m.df_swa_ring_cap = df_swa_ring_cap_;
       m.df_need_f32_taps = (df_fc_.kind != DevMatKind::Mxfp4Soa) ? 1 : 0;
+      m.df_kv_tq4 = df_kv_tq4_ ? 1 : 0;
       const int32_t nt = std::min<int32_t>(
           static_cast<int32_t>(df_cfg_.target_layer_ids.size()), muse_pp::kMaxPpDFlashTaps);
       m.df_num_taps = nt;
@@ -17258,12 +17286,13 @@ class MuseGlimmerEngine {
         const int32_t hd = dev_tf_.tap_attn_head_dim;
         const int32_t d_tap = H * hd;
         const int32_t W = dev_tf_.tap_window;
+        const size_t ta_elem_b = dev_tf_.tap_attn_is_bf16 ? sizeof(uint16_t) : sizeof(float);
         const uint64_t nw_va =
             dev_tf_.tap_attn_norm_w + static_cast<size_t>(layer_idx) * static_cast<size_t>(D) * sizeof(float);
         const uint64_t wq_va =
-            dev_tf_.tap_attn_q + static_cast<size_t>(layer_idx) * static_cast<size_t>(d_tap) * static_cast<size_t>(D) * sizeof(float);
+            dev_tf_.tap_attn_q + static_cast<size_t>(layer_idx) * static_cast<size_t>(d_tap) * static_cast<size_t>(D) * ta_elem_b;
         const uint64_t wo_va =
-            dev_tf_.tap_attn_o + static_cast<size_t>(layer_idx) * static_cast<size_t>(D) * static_cast<size_t>(d_tap) * sizeof(float);
+            dev_tf_.tap_attn_o + static_cast<size_t>(layer_idx) * static_cast<size_t>(D) * static_cast<size_t>(d_tap) * ta_elem_b;
         const uint64_t rb_va =
             dev_tf_.tap_attn_rel_bias + static_cast<size_t>(layer_idx) * static_cast<size_t>(H) * static_cast<size_t>(W + 16) * sizeof(float);
         const uint64_t h_va = sc_va(sc_.h_off);
@@ -17280,12 +17309,8 @@ class MuseGlimmerEngine {
                              kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                              kp.push<float>(dev_tf_.eps, err);
                     }) &&
-               emit(k_.tf_gemm_m, static_cast<uint32_t>((d_tap + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
-                    [&](GpuArgPacker& kp) {
-                      return kp.push_ptr(wq_va, err) && kp.push_ptr(n_va, err) && kp.push_ptr(q_va, err) &&
-                             kp.push<int32_t>(M, err) && kp.push<int32_t>(d_tap, err) && kp.push<int32_t>(D, err) &&
-                             kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
-                    }) &&
+               emit_tf_gemm_m(burst, dev_tf_.tap_attn_is_bf16, wq_va, n_va, q_va,
+                              0ull, M, 0, d_tap, D, 0, 0, err) &&
                emit(k_.tf_tap_attn, static_cast<uint32_t>(H), static_cast<uint32_t>(M), 1, 32, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(q_va, err) && kp.push_ptr(ptrs_va, err) &&
@@ -17295,12 +17320,8 @@ class MuseGlimmerEngine {
                              kp.push<int32_t>(hd, err) && kp.push<int32_t>(W, err) &&
                              kp.push<int32_t>(layer_idx, err) && kp.push<float>(attn_scale, err);
                     }) &&
-               emit(k_.tf_gemm_m, static_cast<uint32_t>((D + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
-                    [&](GpuArgPacker& kp) {
-                      return kp.push_ptr(wo_va, err) && kp.push_ptr(out_va, err) && kp.push_ptr(h_va, err) &&
-                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) && kp.push<int32_t>(d_tap, err) &&
-                             kp.push<int32_t>(0, err) && kp.push<int32_t>(1, err);
-                    });
+               emit_tf_gemm_m(burst, dev_tf_.tap_attn_is_bf16, wo_va, out_va, h_va,
+                              0ull, M, 0, D, d_tap, 0, 1, err);
       };
       if (use_tf_draft) {
         const uint64_t normed_va = ss_tf_scratch_.va + dev_tf_.normed_taps_off;
@@ -20566,28 +20587,10 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(D, err) &&
                                kp.push<float>(dev_tf_.eps, err);
                       }) ||
-                !emit(k_.tf_gemm_m, static_cast<uint32_t>((br + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
-                      [&](GpuArgPacker& kp) {
-                        return kp.push_ptr(dev_tf_.bridge_down, err) &&
-                               kp.push_ptr(bn_va, err) &&
-                               kp.push_ptr(bh_va, err) &&
-                               kp.push<int32_t>(M, err) &&
-                               kp.push<int32_t>(br, err) &&
-                               kp.push<int32_t>(D, err) &&
-                               kp.push<int32_t>(1, err) &&
-                               kp.push<int32_t>(0, err);
-                      }) ||
-                !emit(k_.tf_gemm_m, static_cast<uint32_t>((D + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
-                      [&](GpuArgPacker& kp) {
-                        return kp.push_ptr(dev_tf_.bridge_up, err) &&
-                               kp.push_ptr(bh_va, err) &&
-                               kp.push_ptr(sc_va(sc_.h_off), err) &&
-                               kp.push<int32_t>(M, err) &&
-                               kp.push<int32_t>(D, err) &&
-                               kp.push<int32_t>(br, err) &&
-                               kp.push<int32_t>(0, err) &&
-                               kp.push<int32_t>(1, err);
-                      })) {
+                !emit_tf_gemm_m(burst, dev_tf_.bridge_is_bf16, dev_tf_.bridge_down, bn_va, bh_va,
+                                0ull, M, 0, br, D, 1, 0, err) ||
+                !emit_tf_gemm_m(burst, dev_tf_.bridge_is_bf16, dev_tf_.bridge_up, bh_va, sc_va(sc_.h_off),
+                                0ull, M, 0, D, br, 0, 1, err)) {
               return false;
             }
           }

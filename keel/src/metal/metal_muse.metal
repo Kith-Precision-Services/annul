@@ -8077,6 +8077,177 @@ kernel void k_muse_tail_fusion_gemm_m(
   }
 }
 
+struct MuseTailFusionGemmMBf16TiledArgs {
+  device const ushort* w_bf16;
+  device const float*  x;
+  device float*        y;
+  device const int*    dev_kp;
+  int                  M;
+  int                  V_b;
+  int                  N;
+  int                  K;
+  int                  apply_silu;
+  int                  add_residual;
+};
+
+inline void muse_tf_tiled_store_row(
+    device float* y,
+    int m_row,
+    int N,
+    int n,
+    float acc,
+    int apply_silu,
+    int add_residual,
+    uint lane) {
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    const float v = (apply_silu != 0) ? muse_silu(acc) : acc;
+    const ulong y_idx = ulong(m_row) * ulong(N) + ulong(n);
+    y[y_idx] = (add_residual != 0) ? (y[y_idx] + v) : v;
+  }
+}
+
+// Register-tiled multi-row BF16-weight GEMM with optional device-driven active-row cap.
+// Reads each BF16 weight row once per TM=8 tile across up to 8 FP32 input rows using explicit
+// scalar accumulators (zero dynamic local array indexing).
+// Grid: ((N + 3) / 4, (M + 7) / 8, 1), Block: 128 (4 simdgroups, 1 output row/sg).
+kernel void k_muse_tail_fusion_gemm_m_bf16_tiled(
+    constant MuseTailFusionGemmMBf16TiledArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  const int m_eff = (a.dev_kp != nullptr) ? min(max(1, min(a.V_b, *a.dev_kp)), a.M) : a.M;
+  const int m0 = int(tgid.y) * 8;
+  if (m0 >= m_eff || n >= a.N || a.K <= 0) return;
+
+  const int m_tile = min(8, m_eff - m0);
+  const ulong w_off = ulong(n) * ulong(a.K);
+  const ulong k_sz = ulong(a.K);
+  if (m_tile == 1) {
+    float a0 = 0.0f;
+    device const float* x0 = a.x + ulong(m0) * k_sz;
+    if ((a.K & 3) == 0) {
+      const int k4 = a.K >> 2;
+      device const uint2* w2 = (device const uint2*)(a.w_bf16 + w_off);
+      device const float4* x4_0 = (device const float4*)x0;
+      for (int i = int(lane); i < k4; i += 32) {
+        const uint2 wp = w2[i];
+        const float4 wv = float4(bf16_to_f32(ushort(wp.x & 0xFFFFu)),
+                                 bf16_to_f32(ushort(wp.x >> 16u)),
+                                 bf16_to_f32(ushort(wp.y & 0xFFFFu)),
+                                 bf16_to_f32(ushort(wp.y >> 16u)));
+        a0 += dot(wv, x4_0[i]);
+      }
+    } else {
+      device const ushort* wr = a.w_bf16 + w_off;
+      for (int i = int(lane); i < a.K; i += 32) {
+        a0 = fma(bf16_to_f32(wr[i]), x0[i], a0);
+      }
+    }
+    muse_tf_tiled_store_row(a.y, m0, a.N, n, a0, a.apply_silu, a.add_residual, lane);
+  } else if (m_tile <= 4) {
+    const int mt1 = m_tile - 1;
+    device const float* x0 = a.x + ulong(m0) * k_sz;
+    device const float* x1 = a.x + ulong(m0 + min(1, mt1)) * k_sz;
+    device const float* x2 = a.x + ulong(m0 + min(2, mt1)) * k_sz;
+    device const float* x3 = a.x + ulong(m0 + min(3, mt1)) * k_sz;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if ((a.K & 3) == 0) {
+      const int k4 = a.K >> 2;
+      device const uint2* w2 = (device const uint2*)(a.w_bf16 + w_off);
+      device const float4* x4_0 = (device const float4*)x0;
+      device const float4* x4_1 = (device const float4*)x1;
+      device const float4* x4_2 = (device const float4*)x2;
+      device const float4* x4_3 = (device const float4*)x3;
+      for (int i = int(lane); i < k4; i += 32) {
+        const uint2 wp = w2[i];
+        const float4 wv = float4(bf16_to_f32(ushort(wp.x & 0xFFFFu)),
+                                 bf16_to_f32(ushort(wp.x >> 16u)),
+                                 bf16_to_f32(ushort(wp.y & 0xFFFFu)),
+                                 bf16_to_f32(ushort(wp.y >> 16u)));
+        a0 += dot(wv, x4_0[i]);
+        a1 += dot(wv, x4_1[i]);
+        a2 += dot(wv, x4_2[i]);
+        a3 += dot(wv, x4_3[i]);
+      }
+    } else {
+      device const ushort* wr = a.w_bf16 + w_off;
+      for (int i = int(lane); i < a.K; i += 32) {
+        const float wf = bf16_to_f32(wr[i]);
+        a0 = fma(wf, x0[i], a0);
+        a1 = fma(wf, x1[i], a1);
+        a2 = fma(wf, x2[i], a2);
+        a3 = fma(wf, x3[i], a3);
+      }
+    }
+    muse_tf_tiled_store_row(a.y, m0 + 0, a.N, n, a0, a.apply_silu, a.add_residual, lane);
+    if (m_tile > 1) muse_tf_tiled_store_row(a.y, m0 + 1, a.N, n, a1, a.apply_silu, a.add_residual, lane);
+    if (m_tile > 2) muse_tf_tiled_store_row(a.y, m0 + 2, a.N, n, a2, a.apply_silu, a.add_residual, lane);
+    if (m_tile > 3) muse_tf_tiled_store_row(a.y, m0 + 3, a.N, n, a3, a.apply_silu, a.add_residual, lane);
+  } else {
+    const int mt1 = m_tile - 1;
+    device const float* x0 = a.x + ulong(m0) * k_sz;
+    device const float* x1 = a.x + ulong(m0 + min(1, mt1)) * k_sz;
+    device const float* x2 = a.x + ulong(m0 + min(2, mt1)) * k_sz;
+    device const float* x3 = a.x + ulong(m0 + min(3, mt1)) * k_sz;
+    device const float* x4 = a.x + ulong(m0 + min(4, mt1)) * k_sz;
+    device const float* x5 = a.x + ulong(m0 + min(5, mt1)) * k_sz;
+    device const float* x6 = a.x + ulong(m0 + min(6, mt1)) * k_sz;
+    device const float* x7 = a.x + ulong(m0 + min(7, mt1)) * k_sz;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    if ((a.K & 3) == 0) {
+      const int k4 = a.K >> 2;
+      device const uint2* w2 = (device const uint2*)(a.w_bf16 + w_off);
+      device const float4* x4_0 = (device const float4*)x0;
+      device const float4* x4_1 = (device const float4*)x1;
+      device const float4* x4_2 = (device const float4*)x2;
+      device const float4* x4_3 = (device const float4*)x3;
+      device const float4* x4_4 = (device const float4*)x4;
+      device const float4* x4_5 = (device const float4*)x5;
+      device const float4* x4_6 = (device const float4*)x6;
+      device const float4* x4_7 = (device const float4*)x7;
+      for (int i = int(lane); i < k4; i += 32) {
+        const uint2 wp = w2[i];
+        const float4 wv = float4(bf16_to_f32(ushort(wp.x & 0xFFFFu)),
+                                 bf16_to_f32(ushort(wp.x >> 16u)),
+                                 bf16_to_f32(ushort(wp.y & 0xFFFFu)),
+                                 bf16_to_f32(ushort(wp.y >> 16u)));
+        a0 += dot(wv, x4_0[i]);
+        a1 += dot(wv, x4_1[i]);
+        a2 += dot(wv, x4_2[i]);
+        a3 += dot(wv, x4_3[i]);
+        a4 += dot(wv, x4_4[i]);
+        a5 += dot(wv, x4_5[i]);
+        a6 += dot(wv, x4_6[i]);
+        a7 += dot(wv, x4_7[i]);
+      }
+    } else {
+      device const ushort* wr = a.w_bf16 + w_off;
+      for (int i = int(lane); i < a.K; i += 32) {
+        const float wf = bf16_to_f32(wr[i]);
+        a0 = fma(wf, x0[i], a0);
+        a1 = fma(wf, x1[i], a1);
+        a2 = fma(wf, x2[i], a2);
+        a3 = fma(wf, x3[i], a3);
+        a4 = fma(wf, x4[i], a4);
+        a5 = fma(wf, x5[i], a5);
+        a6 = fma(wf, x6[i], a6);
+        a7 = fma(wf, x7[i], a7);
+      }
+    }
+    muse_tf_tiled_store_row(a.y, m0 + 0, a.N, n, a0, a.apply_silu, a.add_residual, lane);
+    muse_tf_tiled_store_row(a.y, m0 + 1, a.N, n, a1, a.apply_silu, a.add_residual, lane);
+    muse_tf_tiled_store_row(a.y, m0 + 2, a.N, n, a2, a.apply_silu, a.add_residual, lane);
+    muse_tf_tiled_store_row(a.y, m0 + 3, a.N, n, a3, a.apply_silu, a.add_residual, lane);
+    muse_tf_tiled_store_row(a.y, m0 + 4, a.N, n, a4, a.apply_silu, a.add_residual, lane);
+    if (m_tile > 5) muse_tf_tiled_store_row(a.y, m0 + 5, a.N, n, a5, a.apply_silu, a.add_residual, lane);
+    if (m_tile > 6) muse_tf_tiled_store_row(a.y, m0 + 6, a.N, n, a6, a.apply_silu, a.add_residual, lane);
+    if (m_tile > 7) muse_tf_tiled_store_row(a.y, m0 + 7, a.N, n, a7, a.apply_silu, a.add_residual, lane);
+  }
+}
+
 struct MuseTailFusionCopyArgs {
   device const float* src;
   device float*       dst;

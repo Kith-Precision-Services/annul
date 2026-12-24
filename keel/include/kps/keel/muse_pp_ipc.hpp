@@ -295,6 +295,7 @@ struct PpWorkerMeta {
   int32_t df_swa_ring_cap = 0;
   int32_t df_num_taps = 0;
   int32_t df_need_f32_taps = 0;
+  int32_t df_kv_tq4 = 0;
   int32_t df_tap_layers[kMaxPpDFlashTaps]{};
   double draft_ms = 0.0;
   double tree_draft_ms = 0.0;
