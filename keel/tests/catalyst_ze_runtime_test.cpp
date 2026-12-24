@@ -779,9 +779,60 @@ void test_flight_recorder_and_watchdog() {
   assert(st.fence_sync_calls == sync_before_shutdown);
 }
 
+void test_shared_context_and_copy_queue() {
+  MockZeState st{};
+  g_mock = &st;
+  ZeApiTable api = make_mock_api();
+
+  ZeRuntime rt0;
+  rt0.set_api_table(api);
+  ZeRuntimeOptions o0{};
+  o0.pci_bdf = "05:00.0";
+  o0.use_dedicated_copy_queue = true;
+  std::string err;
+  assert(rt0.init(o0, err));
+  assert(st.ctx_create_calls == 1);
+  assert(st.ctx_destroy_calls == 0);
+  assert(rt0.has_dedicated_copy_queue_active());
+
+  // Child shares rt0's context without taking ownership.
+  ZeRuntime rt1;
+  rt1.set_api_table(api);
+  ZeRuntimeOptions o1{};
+  o1.pci_bdf = "86:00.0";
+  o1.shared_context = rt0.context();
+  o1.use_dedicated_copy_queue = true;
+  assert(rt1.init(o1, err));
+  assert(st.ctx_create_calls == 1);
+  assert(rt1.context() == rt0.context());
+  assert(rt1.has_dedicated_copy_queue_active());
+
+  // Exercise dedicated copy-queue H2D and D2H with pinned host staging.
+  ZeDeviceBuffer dev0{}, host{};
+  assert(rt0.alloc_device_private(4096u, dev0, err));
+  assert(rt0.alloc_host_staging(4096u, host, err));
+  const int prev_memcpy = st.memcpy_calls;
+  const int prev_exec = st.exec_calls;
+  assert(rt0.copy_h2d_copyq(dev0.ptr, host.ptr, 4096u, err));
+  assert(rt1.copy_d2h_copyq(host.ptr, dev0.ptr, 4096u, err));
+  assert(st.memcpy_calls == prev_memcpy + 2);
+  assert(st.exec_calls == prev_exec + 2);
+  rt0.free_buffer(dev0);
+  rt0.free_buffer(host);
+
+  // Destroying child must NOT destroy the shared context.
+  rt1.shutdown();
+  assert(st.ctx_destroy_calls == 0);
+  rt0.shutdown();
+  assert(st.ctx_destroy_calls == 1);
+  assert(st.free_calls == st.dev_alloc_calls + st.host_alloc_calls);
+  g_mock = nullptr;
+}
+
 int main() {
   test_mock_pci_bdf_and_lifecycle();
   test_flight_recorder_and_watchdog();
+  test_shared_context_and_copy_queue();
   std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
   const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
   const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");
