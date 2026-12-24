@@ -16422,7 +16422,7 @@ class MuseGlimmerEngine {
       m.df_block_size = df_cfg_.block_size;
       m.df_mask_token_id = df_cfg_.mask_token_id;
       m.df_swa_ring_cap = df_swa_ring_cap_;
-      m.df_need_f32_taps = (df_fc_.kind != DevMatKind::Mxfp4Soa) ? 1 : 0;
+      m.df_need_f32_taps = df_taps_need_f32() ? 1 : 0;
       m.df_kv_tq4 = df_kv_tq4_ ? 1 : 0;
       const int32_t nt = std::min<int32_t>(
           static_cast<int32_t>(df_cfg_.target_layer_ids.size()), muse_pp::kMaxPpDFlashTaps);
@@ -21557,10 +21557,11 @@ class MuseGlimmerEngine {
           }
         }
         if (dflash2_loaded_ && C == 1 && k_.dflash2_compact_taps != nullptr) {
+          const bool need_f32 = df_taps_need_f32();
           const uint64_t src_f16 = df_tap_buf_.va + df_sc_.tap_f16_off;
-          const uint64_t src_f32 = (df_fc_.kind == DevMatKind::Mxfp4Soa) ? 0ull : (df_tap_buf_.va + df_sc_.tap_f32_off);
+          const uint64_t src_f32 = need_f32 ? (df_tap_buf_.va + df_sc_.tap_f32_off) : 0ull;
           const uint64_t dst_f16 = df_tap_compact_buf_.va + df_sc_.ctap_f16_off;
-          const uint64_t dst_f32 = (df_fc_.kind == DevMatKind::Mxfp4Soa) ? 0ull : (df_tap_compact_buf_.va + df_sc_.ctap_f32_off);
+          const uint64_t dst_f32 = need_f32 ? (df_tap_compact_buf_.va + df_sc_.ctap_f32_off) : 0ull;
           if (!tail.emit(k_.dflash2_compact_taps,
                          static_cast<uint32_t>((tap_dim + 255) / 256),
                          static_cast<uint32_t>(V_b), 1, 256, 1, 1,
@@ -22257,6 +22258,18 @@ class MuseGlimmerEngine {
 #endif
   }
 
+  bool df_fc_needs_q8() const noexcept {
+    return df_use_q8_int8() && df_fc_.kind == DevMatKind::Mxfp4Soa;
+  }
+
+  bool df_taps_need_f32() const noexcept {
+    return df_fc_.kind != DevMatKind::Mxfp4Soa || df_fc_needs_q8();
+  }
+
+  bool df_taps_need_bf16() const noexcept {
+    return df_fc_.kind != DevMatKind::Mxfp4Soa && df_fc_.kind != DevMatKind::Fitq2;
+  }
+
   bool commit_dflash2_taps_aql(int32_t slot_id, int32_t n_commit, std::string& err,
                                 int32_t skipped = 0, int32_t tap_row_off = 0) {
     if (!dflash2_loaded_ || n_commit <= 0) return true;
@@ -22269,7 +22282,7 @@ class MuseGlimmerEngine {
     const size_t tap_f16_src_off = df_sc_.tap_f16_off + row_elems * sizeof(uint16_t);
 
     // tap_f16_off was written directly on GPU inside k_muse_post_res_pre_norm (zero CPU copy for MXFP4 / FITQ2!).
-    if (df_fc_.kind != DevMatKind::Mxfp4Soa && df_fc_.kind != DevMatKind::Fitq2) {
+    if (df_taps_need_bf16()) {
       const size_t total = static_cast<size_t>(n_commit) * static_cast<size_t>(concat_dim);
       std::vector<float> tmp_f32(total);
       std::vector<uint16_t> tmp_bf16(total);
@@ -22292,7 +22305,7 @@ class MuseGlimmerEngine {
     const bool use_q8 = df_use_q8_int8();
     const uint64_t ctx_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
     const uint64_t ctx_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
-    const bool fc_needs_q8 = (use_q8 && df_fc_.kind == DevMatKind::Mxfp4Soa);
+    const bool fc_needs_q8 = df_fc_needs_q8();
     if (fc_needs_q8 && !emit_df_q8_quant(burst, tap_va(tap_f32_src_off), n_commit, df_fc_.cols, err)) {
       return false;
     }
@@ -24179,8 +24192,8 @@ class MuseGlimmerEngine {
     auto offset = [&](size_t i) { return direct ? i : static_cast<size_t>(tight_offs[i]); };
     const int32_t D = df_cfg_.dim;
     const int32_t tap_dim = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
-    const bool need_f32 = (df_fc_.kind != DevMatKind::Mxfp4Soa);
-    const bool need_bf16 = need_f32 && (df_fc_.kind != DevMatKind::Fitq2);
+    const bool need_f32 = df_taps_need_f32();
+    const bool need_bf16 = df_taps_need_bf16();
     auto df_va = [&](size_t o) -> uint64_t { return df_scratch_buf_.va + o; };
     auto gm_va = [&](size_t o) -> uint64_t { return graph_meta_buf_.va + o; };
 
@@ -24235,7 +24248,7 @@ class MuseGlimmerEngine {
     const bool use_q8 = df_use_q8_int8();
     const uint64_t ctx_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
     const uint64_t ctx_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
-    const bool fc_needs_q8 = (use_q8 && df_fc_.kind == DevMatKind::Mxfp4Soa);
+    const bool fc_needs_q8 = df_fc_needs_q8();
     if (fc_needs_q8 && !emit_df_q8_quant(burst, tap_f32_va, sum_keep, df_fc_.cols, err)) {
       return false;
     }
