@@ -601,6 +601,12 @@ class NanoMmServer {
       }
     }
 
+    // Honor bundle upper_loop.default_passes when --loop-passes was not explicitly set.
+    if (!cfg_.loop_passes_explicit && cfg_.default_loop_passes == 1 &&
+        archive_.arch().upper_loop.default_passes > 1) {
+      cfg_.default_loop_passes = archive_.arch().upper_loop.default_passes;
+    }
+
     // Validate default_loop_passes against archive config.
     const int32_t max_passes = std::max(1, archive_.arch().upper_loop.max_passes);
     if (cfg_.default_loop_passes < 1 || cfg_.default_loop_passes > max_passes) {
@@ -863,6 +869,7 @@ class NanoMmServer {
     out += ",\"" + std::string(limit_key) + "\":0.05";
     out += ",\"zero_q4\":true";
     out += ",\"loop_passes\":" + std::to_string(cfg_.default_loop_passes);
+    out += ",\"upper_loop_passes\":" + std::to_string(cfg_.default_loop_passes);
     out += ",\"loop_max_passes\":" + std::to_string(arch.upper_loop.max_passes);
     out += ",\"max_seq\":" + std::to_string(cfg_.max_ctx);
     out += ",\"elastic_kv\":" + std::string(cfg_.elastic_global_kv ? "true" : "false");

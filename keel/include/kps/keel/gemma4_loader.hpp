@@ -1435,7 +1435,7 @@ class Gemma4ModelArchive {
       if (has_explicit_kv_prods) arch_.kv_producer_layer = saved_kv;
       if (has_explicit_head_dims) arch_.head_dim_per_layer = saved_hd;
     }
-    return arch_.validate(err);
+    return arch_.validate(err, /*check_upper_loop_damping=*/false);
   }
 
   bool parse_text_config(
@@ -1747,8 +1747,9 @@ class Gemma4ModelArchive {
       tensor_map_.emplace(tname, idx);
     }
 
-    // Update trained upper_loop.g_res presence flag.
+    // Update trained upper_loop.g_res presence flag and complete damping validation.
     arch_.upper_loop.has_trained_g_res = (find_tensor("upper_loop.g_res") != nullptr);
+    if (!arch_.validate(err, /*check_upper_loop_damping=*/true)) return false;
     is_gguf_ = false;
     source_path_ = st_path.string();
 
@@ -1866,7 +1867,7 @@ class Gemma4ModelArchive {
       }
     }
 
-    if (!arch_.validate(err)) return false;
+    if (!arch_.validate(err, /*check_upper_loop_damping=*/false)) return false;
 
     const auto& g_tensors = gguf_doc_->tensors();
     tensors_.reserve(g_tensors.size());
@@ -1889,6 +1890,7 @@ class Gemma4ModelArchive {
     }
 
     arch_.upper_loop.has_trained_g_res = (find_tensor("upper_loop.g_res") != nullptr);
+    if (!arch_.validate(err, /*check_upper_loop_damping=*/true)) return false;
     is_gguf_ = true;
     source_path_ = gguf_path;
 

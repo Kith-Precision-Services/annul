@@ -1371,24 +1371,43 @@ class Gemma4Engine {
     if (use_span && active_backend_ == Gemma4BackendKind::Cpu) {
       const int32_t tk_i = static_cast<int32_t>(tail_k_causal);
       const int32_t first_shared = arch_.first_kv_shared_layer();
-      h_span_tail.resize(tail_k_causal * static_cast<size_t>(h_sz));
-      for (int32_t i = first_shared; i < n_l; ++i) {
-        for (int32_t c = 0; c < tk_i; c += static_cast<int32_t>(chunk_max)) {
-          const int32_t cm = std::min(static_cast<int32_t>(chunk_max), tk_i - c);
-          std::memcpy(sl.sc.h.f32_mut(),
-                      causal_h_mid.data() + static_cast<size_t>(c) * h_sz,
-                      static_cast<size_t>(cm * h_sz) * sizeof(float));
-          if (ple_d > 0) {
-            std::memcpy(sl.sc.ple_all.f32_mut(),
-                        causal_ple_mid.data() + static_cast<size_t>(c) * n_l * ple_d,
-                        static_cast<size_t>(cm) * n_l * ple_d * sizeof(float));
+      auto run_upper_span_cpu = [&](int32_t ls, int32_t le) {
+        for (int32_t i = ls; i < le; ++i) {
+          for (int32_t c = 0; c < tk_i; c += static_cast<int32_t>(chunk_max)) {
+            const int32_t cm = std::min(static_cast<int32_t>(chunk_max), tk_i - c);
+            std::memcpy(sl.sc.h.f32_mut(),
+                        causal_h_mid.data() + static_cast<size_t>(c) * h_sz,
+                        static_cast<size_t>(cm * h_sz) * sizeof(float));
+            if (ple_d > 0) {
+              std::memcpy(sl.sc.ple_all.f32_mut(),
+                          causal_ple_mid.data() + static_cast<size_t>(c) * n_l * ple_d,
+                          static_cast<size_t>(cm) * n_l * ple_d * sizeof(float));
+            }
+            cpu_run_layer(sl, i, cm, static_cast<int32_t>(options_start) + c, 0,
+                          /*skip_kv_write=*/false, /*bidir_kv_len=*/0, /*skip_engram=*/true);
+            std::memcpy(causal_h_mid.data() + static_cast<size_t>(c) * h_sz,
+                        sl.sc.h.f32(),
+                        static_cast<size_t>(cm * h_sz) * sizeof(float));
           }
-          cpu_run_layer(sl, i, cm, static_cast<int32_t>(options_start) + c, 0);
-          std::memcpy(causal_h_mid.data() + static_cast<size_t>(c) * h_sz,
-                      sl.sc.h.f32(),
-                      static_cast<size_t>(cm * h_sz) * sizeof(float));
         }
+      };
+      if (eff_passes <= 1) {
+        run_upper_span_cpu(first_shared, n_l);
+      } else {
+        const int32_t loop_s = arch_.upper_loop.start_layer;
+        const int32_t loop_e = arch_.upper_loop.end_layer;
+        run_upper_span_cpu(first_shared, loop_s);
+        std::vector<float> h_base = causal_h_mid;
+        for (int32_t pass = 0; pass < eff_passes; ++pass) {
+          if (pass > 0) {
+            apply_upper_loop_feedback_host(h_base.data(), causal_h_mid.data(),
+                                           causal_h_mid.data(), tk_i);
+          }
+          run_upper_span_cpu(loop_s, loop_e);
+        }
+        run_upper_span_cpu(loop_e, n_l);
       }
+      h_span_tail.resize(tail_k_causal * static_cast<size_t>(h_sz));
       detail::rmsnorm_f32_host(causal_h_mid.data(), final_norm_.bf16(), h_span_tail.data(),
                                tk_i, h_sz, arch_.rms_norm_eps);
       out.last_hidden.assign(
@@ -3575,6 +3594,46 @@ class Gemma4Engine {
     return true;
   }
 
+  // Exact per-row upper-loop feedback shared across CPU and Vulkan paths:
+  //   with trained g_res: h_out = h_base + tanh(g_res) * (h_prev - h_base)
+  //   without g_res:      RMS-matched damping (1 - alpha) * h_base + alpha * h_prev * (rms_b / rms_p)
+  // Aliasing-safe for `h_out == h_prev`.
+  void apply_upper_loop_feedback_host(const float* h_base,
+                                      const float* h_prev,
+                                      float* h_out,
+                                      int32_t rows) const {
+    const int32_t h = arch_.hidden_size;
+    const bool use_host_vec = !upper_loop_g_res_host_.empty();
+    const float* gr = use_host_vec ? upper_loop_g_res_host_.data()
+                                   : ((upper_loop_g_res_len_ > 0) ? upper_loop_g_res_.f32() : nullptr);
+    const int32_t glen = use_host_vec ? static_cast<int32_t>(upper_loop_g_res_host_.size())
+                                      : upper_loop_g_res_len_;
+    for (int32_t r = 0; r < rows; ++r) {
+      const float* rb = h_base + static_cast<size_t>(r) * h;
+      const float* rp = h_prev + static_cast<size_t>(r) * h;
+      float* ro = h_out + static_cast<size_t>(r) * h;
+      if (gr != nullptr && glen > 0) {
+        for (int32_t d = 0; d < h; ++d) {
+          const float g = (glen == 1) ? gr[0] : gr[d];
+          ro[d] = rb[d] + std::tanh(g) * (rp[d] - rb[d]);
+        }
+      } else {
+        double sb = 0.0, sp = 0.0;
+        for (int32_t d = 0; d < h; ++d) {
+          sb += static_cast<double>(rb[d]) * rb[d];
+          sp += static_cast<double>(rp[d]) * rp[d];
+        }
+        const float rms_b = static_cast<float>(std::sqrt(sb / h));
+        const float rms_p = std::max(static_cast<float>(std::sqrt(sp / h)), 1e-6f);
+        const float ratio = rms_b / rms_p;
+        const float alpha = arch_.upper_loop.damping_alpha;
+        for (int32_t d = 0; d < h; ++d) {
+          ro[d] = (1.0f - alpha) * rb[d] + alpha * (rp[d] * ratio);
+        }
+      }
+    }
+  }
+
   // Exact full-sequence prefill for `bidirectional_full` Gemma-4 models (global full_attention
   // layers attend bidirectionally across [0, n_tokens); sliding local layers remain causal).
   // Processes in `prefill_chunk_size` chunks so GPU scratch stays constant and chunk-invariant.
@@ -3806,36 +3865,57 @@ class Gemma4Engine {
       // else the single final token `n_tokens - 1`.
       if (span_options_start >= 0 && out_span_h_tail != nullptr) {
         const int32_t tail_k = n_tokens - span_options_start;
-        for (int32_t i = first_shared; i < n_l; ++i) {
-          for (int32_t c = span_options_start; c < n_tokens; c += chunk_max) {
-            const int32_t cur_m = std::min(chunk_max, n_tokens - c);
-            std::vector<int32_t> pos_arr(static_cast<size_t>(cur_m));
-            for (int32_t m = 0; m < cur_m; ++m) pos_arr[static_cast<size_t>(m)] = c + m;
-            if (!gpu_rt_->upload(sl.sc.h.vk_buf, h_seq.data() + static_cast<size_t>(c) * h,
-                                 static_cast<size_t>(cur_m * h) * sizeof(float), 0u, err) ||
-                !gpu_rt_->upload(sl.sc.vk_pos_buf.vk_buf, pos_arr.data(),
-                                 static_cast<size_t>(cur_m) * sizeof(int32_t), 0u, err)) {
-              return false;
-            }
-            if (ple_d > 0) {
-              if (!gpu_rt_->upload(sl.sc.ple_all.vk_buf,
-                                   ple_by_layer[static_cast<size_t>(i)].data() +
-                                       static_cast<size_t>(c) * ple_d,
-                                   static_cast<size_t>(cur_m * ple_d) * sizeof(float), 0u, err)) {
+        auto run_upper_span_vk = [&](int32_t ls, int32_t le) -> bool {
+          for (int32_t i = ls; i < le; ++i) {
+            for (int32_t c = span_options_start; c < n_tokens; c += chunk_max) {
+              const int32_t cur_m = std::min(chunk_max, n_tokens - c);
+              std::vector<int32_t> pos_arr(static_cast<size_t>(cur_m));
+              for (int32_t m = 0; m < cur_m; ++m) pos_arr[static_cast<size_t>(m)] = c + m;
+              if (!gpu_rt_->upload(sl.sc.h.vk_buf, h_seq.data() + static_cast<size_t>(c) * h,
+                                   static_cast<size_t>(cur_m * h) * sizeof(float), 0u, err) ||
+                  !gpu_rt_->upload(sl.sc.vk_pos_buf.vk_buf, pos_arr.data(),
+                                   static_cast<size_t>(cur_m) * sizeof(int32_t), 0u, err)) {
+                return false;
+              }
+              if (ple_d > 0) {
+                if (!gpu_rt_->upload(sl.sc.ple_all.vk_buf,
+                                     ple_by_layer[static_cast<size_t>(i)].data() +
+                                         static_cast<size_t>(c) * ple_d,
+                                     static_cast<size_t>(cur_m * ple_d) * sizeof(float), 0u, err)) {
+                  return false;
+                }
+              }
+              bool in_b = false;
+              uint32_t b_ops = 0u;
+              if (!vk_run_layer(sl, i, cur_m, c, sl.sc.vk_pos_buf.vk_buf, sl.sc.ple_all.vk_buf,
+                                /*ple_layer_stride_f32=*/0u, in_b, b_ops, err,
+                                /*skip_kv_write=*/true, /*bidir_kv_len=*/0u, /*skip_engram=*/true) ||
+                  (in_b && !gpu_rt_->end_and_submit(err)) ||
+                  !gpu_rt_->download(h_seq.data() + static_cast<size_t>(c) * h, sl.sc.h.vk_buf,
+                                     static_cast<size_t>(cur_m * h) * sizeof(float), 0u, err)) {
                 return false;
               }
             }
-            bool in_b = false;
-            uint32_t b_ops = 0u;
-            if (!vk_run_layer(sl, i, cur_m, c, sl.sc.vk_pos_buf.vk_buf, sl.sc.ple_all.vk_buf,
-                              /*ple_layer_stride_f32=*/0u, in_b, b_ops, err,
-                              /*skip_kv_write=*/true, /*bidir_kv_len=*/0u, /*skip_engram=*/true) ||
-                (in_b && !gpu_rt_->end_and_submit(err)) ||
-                !gpu_rt_->download(h_seq.data() + static_cast<size_t>(c) * h, sl.sc.h.vk_buf,
-                                   static_cast<size_t>(cur_m * h) * sizeof(float), 0u, err)) {
-              return false;
-            }
           }
+          return true;
+        };
+        if (loop_passes <= 1) {
+          if (!run_upper_span_vk(first_shared, n_l)) return false;
+        } else {
+          const int32_t loop_s = arch_.upper_loop.start_layer;
+          const int32_t loop_e = arch_.upper_loop.end_layer;
+          if (!run_upper_span_vk(first_shared, loop_s)) return false;
+          const size_t tail_off = static_cast<size_t>(span_options_start) * static_cast<size_t>(h);
+          std::vector<float> h_base(h_seq.data() + tail_off,
+                                    h_seq.data() + tail_off + static_cast<size_t>(tail_k) * h);
+          for (int32_t pass = 0; pass < loop_passes; ++pass) {
+            if (pass > 0) {
+              apply_upper_loop_feedback_host(h_base.data(), h_seq.data() + tail_off,
+                                             h_seq.data() + tail_off, tail_k);
+            }
+            if (!run_upper_span_vk(loop_s, loop_e)) return false;
+          }
+          if (!run_upper_span_vk(loop_e, n_l)) return false;
         }
         out_span_h_tail->resize(static_cast<size_t>(tail_k) * static_cast<size_t>(h));
         for (int32_t c = span_options_start; c < n_tokens; c += chunk_max) {
@@ -3884,11 +3964,54 @@ class Gemma4Engine {
       }
       bool in_b = false;
       uint32_t b_ops = 0u;
-      for (int32_t i = first_shared; i < n_l; ++i) {
-        if (!vk_run_layer(sl, i, 1, pos_up, sl.sc.vk_pos_up_buf.vk_buf, sl.sc.ple_last.vk_buf,
-                          padded_row_f32, in_b, b_ops, err)) {
+      auto run_upper_one_vk = [&](int32_t ls, int32_t le) -> bool {
+        for (int32_t i = ls; i < le; ++i) {
+          if (!vk_run_layer(sl, i, 1, pos_up, sl.sc.vk_pos_up_buf.vk_buf, sl.sc.ple_last.vk_buf,
+                            padded_row_f32, in_b, b_ops, err,
+                            /*skip_kv_write=*/false, /*bidir_kv_len=*/0u, /*skip_engram=*/true)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (loop_passes <= 1) {
+        if (!run_upper_one_vk(first_shared, n_l)) return false;
+      } else {
+        const int32_t loop_s = arch_.upper_loop.start_layer;
+        const int32_t loop_e = arch_.upper_loop.end_layer;
+        if (!run_upper_one_vk(first_shared, loop_s)) return false;
+        if (in_b) {
+          if (!gpu_rt_->end_and_submit(err)) return false;
+          in_b = false;
+          b_ops = 0u;
+        }
+        std::vector<float> hb(static_cast<size_t>(h));
+        std::vector<float> hp(static_cast<size_t>(h));
+        std::vector<float> hi(static_cast<size_t>(h));
+        if (!gpu_rt_->download(hb.data(), sl.sc.h.vk_buf,
+                               static_cast<size_t>(h) * sizeof(float), 0u, err)) {
           return false;
         }
+        for (int32_t pass = 0; pass < loop_passes; ++pass) {
+          if (pass > 0) {
+            if (in_b) {
+              if (!gpu_rt_->end_and_submit(err)) return false;
+              in_b = false;
+              b_ops = 0u;
+            }
+            if (!gpu_rt_->download(hp.data(), sl.sc.h.vk_buf,
+                                   static_cast<size_t>(h) * sizeof(float), 0u, err)) {
+              return false;
+            }
+            apply_upper_loop_feedback_host(hb.data(), hp.data(), hi.data(), 1);
+            if (!gpu_rt_->upload(sl.sc.h.vk_buf, hi.data(),
+                                 static_cast<size_t>(h) * sizeof(float), 0u, err)) {
+              return false;
+            }
+          }
+          if (!run_upper_one_vk(loop_s, loop_e)) return false;
+        }
+        if (!run_upper_one_vk(loop_e, n_l)) return false;
       }
       if (!vk_ensure_batch(in_b, b_ops, 2u, err) ||
           !gpu_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &final_norm_.vk_buf, sl.sc.norm.vk_buf,
@@ -3964,24 +4087,44 @@ class Gemma4Engine {
 
     if (span_options_start >= 0 && out_span_h_tail != nullptr) {
       const int32_t tail_k = n_tokens - span_options_start;
-      for (int32_t i = first_shared; i < n_l; ++i) {
-        for (int32_t c = span_options_start; c < n_tokens; c += chunk_max) {
-          const int32_t cur_m = std::min(chunk_max, n_tokens - c);
-          std::memcpy(sl.sc.h.f32_mut(), h_seq.data() + static_cast<size_t>(c) * h,
-                      static_cast<size_t>(cur_m * h) * sizeof(float));
-          if (ple_d > 0) {
-            for (int32_t m = 0; m < cur_m; ++m) {
-              std::memcpy(sl.sc.ple_all.f32_mut() + (static_cast<size_t>(m) * n_l + i) * ple_d,
-                          ple_by_layer[static_cast<size_t>(i)].data() +
-                              static_cast<size_t>(c + m) * ple_d,
-                          static_cast<size_t>(ple_d) * sizeof(float));
+      auto run_upper_span_cpu = [&](int32_t ls, int32_t le) {
+        for (int32_t i = ls; i < le; ++i) {
+          for (int32_t c = span_options_start; c < n_tokens; c += chunk_max) {
+            const int32_t cur_m = std::min(chunk_max, n_tokens - c);
+            std::memcpy(sl.sc.h.f32_mut(), h_seq.data() + static_cast<size_t>(c) * h,
+                        static_cast<size_t>(cur_m * h) * sizeof(float));
+            if (ple_d > 0) {
+              for (int32_t m = 0; m < cur_m; ++m) {
+                std::memcpy(sl.sc.ple_all.f32_mut() + (static_cast<size_t>(m) * n_l + i) * ple_d,
+                            ple_by_layer[static_cast<size_t>(i)].data() +
+                                static_cast<size_t>(c + m) * ple_d,
+                            static_cast<size_t>(ple_d) * sizeof(float));
+              }
             }
+            cpu_run_layer(sl, i, cur_m, c, 0, /*skip_kv_write=*/true,
+                          /*bidir_kv_len=*/0, /*skip_engram=*/true);
+            std::memcpy(h_seq.data() + static_cast<size_t>(c) * h, sl.sc.h.f32(),
+                        static_cast<size_t>(cur_m * h) * sizeof(float));
           }
-          cpu_run_layer(sl, i, cur_m, c, 0, /*skip_kv_write=*/true,
-                        /*bidir_kv_len=*/0, /*skip_engram=*/true);
-          std::memcpy(h_seq.data() + static_cast<size_t>(c) * h, sl.sc.h.f32(),
-                      static_cast<size_t>(cur_m * h) * sizeof(float));
         }
+      };
+      if (loop_passes <= 1) {
+        run_upper_span_cpu(first_shared, n_l);
+      } else {
+        const int32_t loop_s = arch_.upper_loop.start_layer;
+        const int32_t loop_e = arch_.upper_loop.end_layer;
+        run_upper_span_cpu(first_shared, loop_s);
+        const size_t tail_off = static_cast<size_t>(span_options_start) * static_cast<size_t>(h);
+        std::vector<float> h_base(h_seq.data() + tail_off,
+                                  h_seq.data() + tail_off + static_cast<size_t>(tail_k) * h);
+        for (int32_t pass = 0; pass < loop_passes; ++pass) {
+          if (pass > 0) {
+            apply_upper_loop_feedback_host(h_base.data(), h_seq.data() + tail_off,
+                                           h_seq.data() + tail_off, tail_k);
+          }
+          run_upper_span_cpu(loop_s, loop_e);
+        }
+        run_upper_span_cpu(loop_e, n_l);
       }
       out_span_h_tail->resize(static_cast<size_t>(tail_k) * static_cast<size_t>(h));
       detail::rmsnorm_f32_host(
@@ -3990,7 +4133,6 @@ class Gemma4Engine {
       out.last_hidden.assign(
           out_span_h_tail->data() + static_cast<size_t>(tail_k - 1) * h,
           out_span_h_tail->data() + static_cast<size_t>(tail_k) * h);
-      (void)loop_passes;
       return true;
     }
 
@@ -4005,12 +4147,31 @@ class Gemma4Engine {
                     static_cast<size_t>(ple_d) * sizeof(float));
       }
     }
-    for (int32_t i = first_shared; i < n_l; ++i) {
-      cpu_run_layer(sl, i, 1, pos_up, 0);
+    auto run_upper_one_cpu = [&](int32_t ls, int32_t le) {
+      for (int32_t i = ls; i < le; ++i) {
+        cpu_run_layer(sl, i, 1, pos_up, 0, /*skip_kv_write=*/false,
+                      /*bidir_kv_len=*/0, /*skip_engram=*/true);
+      }
+    };
+    if (loop_passes <= 1) {
+      run_upper_one_cpu(first_shared, n_l);
+    } else {
+      const int32_t loop_s = arch_.upper_loop.start_layer;
+      const int32_t loop_e = arch_.upper_loop.end_layer;
+      run_upper_one_cpu(first_shared, loop_s);
+      std::memcpy(sl.sc.loop_base.f32_mut(), sl.sc.h.f32(), static_cast<size_t>(h) * sizeof(float));
+      for (int32_t pass = 0; pass < loop_passes; ++pass) {
+        if (pass > 0) {
+          apply_upper_loop_feedback_host(sl.sc.loop_base.f32(), sl.sc.h.f32(),
+                                         sl.sc.loop_in.f32_mut(), 1);
+          std::memcpy(sl.sc.h.f32_mut(), sl.sc.loop_in.f32(), static_cast<size_t>(h) * sizeof(float));
+        }
+        run_upper_one_cpu(loop_s, loop_e);
+      }
+      run_upper_one_cpu(loop_e, n_l);
     }
     out.last_hidden.resize(static_cast<size_t>(h));
     detail::rmsnorm_f32_host(sl.sc.h.f32(), final_norm_.bf16(), out.last_hidden.data(), 1, h, eps);
-    (void)loop_passes;
     return true;
   }
 

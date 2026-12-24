@@ -276,7 +276,7 @@ struct Gemma4ArchConfig {
     return cfg;
   }
 
-  [[nodiscard]] bool validate(std::string& err) const {
+  [[nodiscard]] bool validate(std::string& err, bool check_upper_loop_damping = true) const {
     if (vocab_size == 0u || hidden_size <= 0 || num_hidden_layers <= 0 ||
         num_attention_heads <= 0 || num_key_value_heads <= 0 ||
         (num_attention_heads % num_key_value_heads) != 0) {
@@ -361,7 +361,7 @@ struct Gemma4ArchConfig {
       err = "Gemma4ArchConfig: invalid upper_loop passes";
       return false;
     }
-    if (upper_loop.max_passes > 1 && !upper_loop.has_trained_g_res &&
+    if (check_upper_loop_damping && upper_loop.max_passes > 1 && !upper_loop.has_trained_g_res &&
         (!std::isfinite(upper_loop.damping_alpha) ||
          upper_loop.damping_alpha <= 0.0f ||
          upper_loop.damping_alpha > 1.0f)) {
