@@ -333,7 +333,7 @@ inline void inspect_cubin_elf(const std::vector<uint8_t>& bytes, CubinElfInfo& o
 
     size_t cur = static_cast<size_t>(sec_off);
     const size_t sec_end = static_cast<size_t>(sec_off + sec_sz);
-    while (cur + 12u <= sec_end) {
+    while (sec_end - cur >= 12u) {
       const uint32_t namesz = rd32(cur + 0u);
       const uint32_t descsz = rd32(cur + 4u);
       const uint32_t ntype = rd32(cur + 8u);
@@ -419,8 +419,20 @@ inline void inspect_cubin_elf(const std::vector<uint8_t>& bytes, CubinElfInfo& o
   }
 
   const bool abi_too_new = (info.abi_version >= 8u && driver_version < 13000);
-  const bool toolkit_too_new = (req_ver > 0 && req_ver > driver_version);
-  if (!abi_too_new && !toolkit_too_new) return true;
+  const bool major_too_new =
+      (req_ver > 0 && (req_ver / 1000) > (driver_version / 1000));
+  if (!abi_too_new && !major_too_new) {
+    if (req_ver > 0 && req_ver > driver_version) {
+      std::fprintf(stderr,
+          "[annul_cuda] NOTE: cubin '%.*s' built with CUDA %s on same-major driver CUDA %s "
+          "(cuDriverGetVersion=%d); proceeding under CUDA minor-version compatibility\n",
+          static_cast<int>(label.size()), label.data(),
+          format_cuda_version(req_ver).c_str(),
+          format_cuda_version(driver_version).c_str(),
+          driver_version);
+    }
+    return true;
+  }
 
   const std::string drv_str = format_cuda_version(driver_version);
   const std::string req_str = format_cuda_version(req_ver > 0 ? req_ver : 13000);
