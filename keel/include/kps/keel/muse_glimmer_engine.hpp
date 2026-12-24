@@ -4231,7 +4231,7 @@ class MuseGlimmerEngine {
     out_used_sparse = false;
 #if ANNUL_MUSE_HAS_GPU
     if (can_emit_sparse_lm_head() &&
-        tokens.size() <= sl_max_out_rows_) {
+        tokens.size() <= static_cast<size_t>(std::max<int32_t>(0, lm_head_shortlist_max_sparse_rows()))) {
       if (!forward_linear_verify_checked(
               slot_id, tokens, out_fallback_logits, &out_sparse, out_argmax, err)) {
         return false;
@@ -4378,12 +4378,12 @@ class MuseGlimmerEngine {
       return false;
     }
 #if ANNUL_MUSE_HAS_GPU
-    if (out_logits && total_m > static_cast<int32_t>(logit_cap_)) {
+    if (out_logits && total_m > max_logit_rows()) {
       err = "MuseGlimmerEngine: batched draft rows exceed max_logit_rows";
       return false;
     }
     const bool try_sparse = (out_sparse != nullptr && can_emit_sparse_lm_head() &&
-                             static_cast<size_t>(total_m) <= sl_max_out_rows_);
+                             total_m <= std::max<int32_t>(0, lm_head_shortlist_max_sparse_rows()));
     if (!try_sparse && !out_logits) {
       err = "MuseGlimmerEngine: batched draft sparse shortlist unavailable without fallback logits";
       return false;
@@ -4443,12 +4443,12 @@ class MuseGlimmerEngine {
       return false;
     }
 #if ANNUL_MUSE_HAS_GPU
-    if (out_logits && total_m > static_cast<int32_t>(logit_cap_)) {
+    if (out_logits && total_m > max_logit_rows()) {
       err = "MuseGlimmerEngine: batched linear verify rows exceed max_logit_rows";
       return false;
     }
     const bool try_sparse = (out_sparse != nullptr && can_emit_sparse_lm_head() &&
-                             static_cast<size_t>(total_m) <= sl_max_out_rows_);
+                             total_m <= std::max<int32_t>(0, lm_head_shortlist_max_sparse_rows()));
     if (!try_sparse && !out_logits && !out_argmax) {
       err = "MuseGlimmerEngine: batched linear verify sparse shortlist unavailable without fallback";
       return false;
@@ -4610,9 +4610,10 @@ class MuseGlimmerEngine {
       return false;
     }
 #if ANNUL_MUSE_HAS_GPU
-    if (L > static_cast<int32_t>(logit_cap_)) {
+    const int32_t max_l = max_logit_rows();
+    if (L > max_l) {
       err = "MuseGlimmerEngine: linear verify length exceeds max_logit_rows (" +
-            std::to_string(logit_cap_) + ")";
+            std::to_string(max_l) + ")";
       return false;
     }
     if (n_swa_layers_ > 0 && arch_.sliding_window > 0 &&
@@ -10182,11 +10183,7 @@ class MuseGlimmerEngine {
                             : 0u;
     kv_row_bytes_ = tq4 ? tq4_kv_row_bytes_ : f16_kv_row_bytes_;
     swa_kv_row_bytes_ = swa_kv_tq4() ? tq4_kv_row_bytes_ : f16_kv_row_bytes_;
-    const int32_t swa_min_cap = arch_.sliding_window + opts_.max_batch;
-    const int32_t swa_target = (opts_.swa_ring_cap > 0) ? opts_.swa_ring_cap : 4096;
-    swa_ring_cap_ = (n_swa_layers_ > 0 && arch_.sliding_window > 0)
-                        ? ((arch_.sliding_window >= 256) ? std::max<int32_t>(swa_min_cap, swa_target) : swa_min_cap)
-                        : 0;
+    swa_ring_cap_ = compute_swa_ring_cap();
     swa_kv_layer_bytes_ = static_cast<size_t>(swa_ring_cap_) * swa_kv_row_bytes_;
 
     full_lo_geom_ = init_full_pool_geom(n_full_lo_layers_, kv_row_bytes_);
@@ -13739,7 +13736,7 @@ class MuseGlimmerEngine {
     if (!configure_kv_layer_maps(err)) return false;
 
     pp_ipc_ = std::make_unique<muse_pp::PpIpcCoordinator>();
-    const int32_t eff_logit_rows = std::max<int32_t>(64, opts_.max_logit_rows);
+    const int32_t eff_logit_rows = static_cast<int32_t>(std::max<size_t>(64u, compute_logit_cap()));
     if (!pp_ipc_->init_shm(
             pp_specs_, arch.dim, opts_.max_batch, eff_logit_rows, arch.vocab_size,
             opts_.max_slots, sizeof(solospec::VellumTreePlan), 128, err,
@@ -13773,6 +13770,7 @@ class MuseGlimmerEngine {
       }
     }
 
+    swa_ring_cap_ = compute_swa_ring_cap();
     slots_.clear();
     slots_.resize(static_cast<size_t>(opts_.max_slots));
     pp_slot_df_synced_.assign(static_cast<size_t>(opts_.max_slots), 0u);
@@ -13818,6 +13816,7 @@ class MuseGlimmerEngine {
       return false;
     }
     pp_df_cfg_ = std::move(dcfg);
+    df_swa_ring_cap_ = wm.df_swa_ring_cap;
     pp_total_taps_ = static_cast<int32_t>(pp_df_cfg_.target_layer_ids.size());
     pp_need_f32_taps_ = (wm.df_need_f32_taps != 0);
 
@@ -22284,6 +22283,13 @@ class MuseGlimmerEngine {
     const int32_t tree_floor = (opts_.max_batch >= 64) ? 64 : 32;
     return static_cast<size_t>(std::max<int32_t>(
         {tree_floor, opts_.max_slots, std::min(opts_.max_batch, std::max<int32_t>(0, opts_.max_logit_rows))}));
+  }
+  [[nodiscard]] int32_t compute_swa_ring_cap() const noexcept {
+    const int32_t swa_min_cap = arch_.sliding_window + opts_.max_batch;
+    const int32_t swa_target = (opts_.swa_ring_cap > 0) ? opts_.swa_ring_cap : 4096;
+    return (n_swa_layers_ > 0 && arch_.sliding_window > 0)
+               ? ((arch_.sliding_window >= 256) ? std::max<int32_t>(swa_min_cap, swa_target) : swa_min_cap)
+               : 0;
   }
 
   GpuBuf scratch_buf_{}, logits_buf_{}, kernarg_buf_{}, slot_meta_buf_{}, graph_meta_buf_{};
