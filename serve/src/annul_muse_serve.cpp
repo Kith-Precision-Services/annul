@@ -4503,6 +4503,10 @@ class MuseScheduler {
   }
 
   void fail_slot_job(int32_t sid, int status, const std::string& msg) {
+    if (status >= 500) {
+      std::fprintf(stderr, "[annul_muse] HTTP %d slot=%d: %s\n", status, sid, msg.c_str());
+      std::fflush(stderr);
+    }
     auto job = slots_[static_cast<size_t>(sid)].job;
     release_slot(sid);
     snap_dirty_.store(true, std::memory_order_release);

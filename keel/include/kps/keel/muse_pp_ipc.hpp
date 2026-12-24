@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
@@ -64,6 +65,9 @@ enum class PpIpcOpcode : uint32_t {
   CommitLinearVerify = 13,
   DFlash2TreeDraft = 14,
   KvTreeCompact64 = 15,
+  CloneSlot = 16,
+  SavePrefixSnapshot = 17,
+  EvictPrefixSnapshot = 18,
 };
 
 namespace pp_flag {
@@ -77,6 +81,7 @@ inline constexpr uint32_t kHasTreePlan = 1u << 6;
 inline constexpr uint32_t kWantTaps = 1u << 7;
 inline constexpr uint32_t kPrepopulatedTreeMeta = 1u << 8;
 inline constexpr uint32_t kPriorHasTaps = 1u << 9;
+inline constexpr uint32_t kHasBatchRowPos = 1u << 10;
 }  // namespace pp_flag
 
 inline constexpr int32_t kMaxPpTreeStreams = 8;
@@ -350,6 +355,7 @@ struct alignas(64) PpWorkerControl {
   int32_t int_arg0 = 0;
   int32_t int_arg1 = 0;
   int32_t int_arg2 = 0;
+  uint64_t u64_arg0 = 0u;
   uint32_t n_tokens = 0;
   uint32_t n_batch_slots = 0;
   uint32_t n_accepted = 0;
@@ -366,10 +372,12 @@ struct alignas(64) PpWorkerControl {
 
   size_t tokens_off = 0;
   size_t batch_slots_off = 0;
+  size_t batch_row_pos_off = 0;
   size_t accepted_path_off = 0;
   size_t tree_plan_off = 0;
   size_t argmax_off = 0;
   size_t embed_f32_off = 0;
+  size_t embed_f32_cap_bytes = 0;
   size_t logits_off = 0;
   size_t logits_cap_bytes = 0;
   size_t sparse_ids_off = 0;
@@ -577,6 +585,7 @@ class PpIpcCoordinator {
       };
       carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.tokens_off);
       carve(static_cast<size_t>(std::max(max_batch, max_slots)) * sizeof(int32_t), c.batch_slots_off);
+      carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.batch_row_pos_off);
       carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.accepted_path_off);
       carve(tree_plan_bytes, c.tree_plan_off);
       c.tree_meta_bytes = tree_meta_bytes;
@@ -603,7 +612,10 @@ class PpIpcCoordinator {
         carve(c.tree_summaries_bytes, c.tree_summaries_off);
       }
       if (sp.has_embed) {
-        carve(static_cast<size_t>(dim) * sizeof(float), c.embed_f32_off);
+        c.embed_f32_cap_bytes =
+            static_cast<size_t>(std::max<int32_t>(kMaxPpTreeStreams + 1, eff_draft_rows)) *
+            static_cast<size_t>(dim) * sizeof(float);
+        carve(c.embed_f32_cap_bytes, c.embed_f32_off);
       }
       c.slice_bytes = pp_align_up(off, 4096u);
       hdr.worker_offs[si] = cursor;
@@ -627,10 +639,12 @@ class PpIpcCoordinator {
       std::memcpy(dst->pci_bdf, src.pci_bdf, sizeof(dst->pci_bdf));
       dst->tokens_off = src.tokens_off;
       dst->batch_slots_off = src.batch_slots_off;
+      dst->batch_row_pos_off = src.batch_row_pos_off;
       dst->accepted_path_off = src.accepted_path_off;
       dst->tree_plan_off = src.tree_plan_off;
       dst->argmax_off = src.argmax_off;
       dst->embed_f32_off = src.embed_f32_off;
+      dst->embed_f32_cap_bytes = src.embed_f32_cap_bytes;
       dst->logits_off = src.logits_off;
       dst->logits_cap_bytes = src.logits_cap_bytes;
       dst->sparse_ids_off = src.sparse_ids_off;
@@ -767,7 +781,8 @@ class PpIpcCoordinator {
     return true;
   }
 
-  bool call(int32_t si, PpIpcOpcode op, uint32_t timeout_ms, std::string& err) {
+  bool submit_stage_cmd(int32_t si, PpIpcOpcode op, uint32_t& out_seq, std::string& err) {
+    out_seq = 0u;
     if (!shm_.valid() || si < 0 || si >= n_stages_) {
       err = "PP IPC: invalid worker stage";
       return false;
@@ -776,10 +791,14 @@ class PpIpcCoordinator {
     c->opcode = static_cast<uint32_t>(op);
     c->ok = 0;
     c->err_msg[0] = '\0';
-    const uint32_t seq = ++last_cmd_seq_[static_cast<size_t>(si)];
-    c->cmd_seq.store(seq, std::memory_order_release);
+    out_seq = ++last_cmd_seq_[static_cast<size_t>(si)];
+    c->cmd_seq.store(out_seq, std::memory_order_release);
     pp_futex_wake_one(&c->cmd_seq);
+    return true;
+  }
 
+  bool wait_stage_ack(int32_t si, uint32_t seq, uint32_t timeout_ms, std::string& err) {
+    PpWorkerControl* c = ctrl(si);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (int spin = 0; spin < 512; ++spin) {
       if (c->ack_seq.load(std::memory_order_acquire) == seq) goto done;
@@ -800,6 +819,62 @@ class PpIpcCoordinator {
       return false;
     }
     return true;
+  }
+
+  bool call(int32_t si, PpIpcOpcode op, uint32_t timeout_ms, std::string& err) {
+    uint32_t seq = 0u;
+    if (!submit_stage_cmd(si, op, seq, err)) return false;
+    return wait_stage_ack(si, seq, timeout_ms, err);
+  }
+
+  // Dispatches `op` to every stage in `stages` before waiting on all of them so
+  // workers execute concurrently and no peer is left with an unacked command.
+  bool call_parallel(
+      std::span<const int32_t> stages,
+      PpIpcOpcode op,
+      uint32_t timeout_ms,
+      std::string& err) {
+    if (stages.empty()) return true;
+    uint32_t seqs[32]{};
+    bool submitted[32]{};
+    if (stages.size() > 32u) {
+      err = "PP IPC: call_parallel exceeds max stages (32)";
+      return false;
+    }
+    uint32_t seen_mask = 0u;
+    for (int32_t si : stages) {
+      if (si < 0 || si >= n_stages_ || si >= 32) {
+        err = "PP IPC: call_parallel stage index out of range";
+        return false;
+      }
+      const uint32_t bit = 1u << static_cast<uint32_t>(si);
+      if ((seen_mask & bit) != 0u) {
+        err = "PP IPC: call_parallel duplicate stage index";
+        return false;
+      }
+      seen_mask |= bit;
+    }
+    bool all_ok = true;
+    std::string first_err;
+    for (size_t i = 0u; i < stages.size(); ++i) {
+      std::string serr;
+      if (submit_stage_cmd(stages[i], op, seqs[i], serr)) {
+        submitted[i] = true;
+      } else if (all_ok) {
+        all_ok = false;
+        first_err = std::move(serr);
+      }
+    }
+    for (size_t i = 0u; i < stages.size(); ++i) {
+      if (!submitted[i]) continue;
+      std::string werr;
+      if (!wait_stage_ack(stages[i], seqs[i], timeout_ms, werr) && all_ok) {
+        all_ok = false;
+        first_err = std::move(werr);
+      }
+    }
+    if (!all_ok) err = std::move(first_err);
+    return all_ok;
   }
 
   void shutdown() noexcept {

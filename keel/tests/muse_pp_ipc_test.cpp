@@ -95,8 +95,58 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
           w.slice_base() + c->tree_compact_off);
       const bool ok = (cp->n_streams == 2 && cp->per_stream_rows == 8 &&
                        cp->keeps[0] == 3 && cp->paths[1][2] == 5);
+      // Small delay lets the test prove stages 0 and 1 run concurrently under call_parallel.
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
       c->meta.tree_n_streams = cp->keeps[0] + cp->paths[1][2];
       w.finish_cmd(seq, ok, ok ? "" : "bad compact payload");
+      continue;
+    }
+    if (op == PpIpcOpcode::ReadEmbed) {
+      if (stage_idx != 0) {
+        w.finish_cmd(seq, false, "ReadEmbed only valid on stage 0");
+        continue;
+      }
+      const uint32_t cnt = (c->n_tokens > 0u) ? c->n_tokens : 1u;
+      const size_t need_b = static_cast<size_t>(cnt) * static_cast<size_t>(h->dim) * sizeof(float);
+      if (need_b > c->embed_f32_cap_bytes) {
+        w.finish_cmd(seq, false, "ReadEmbed overflow");
+        continue;
+      }
+      const auto* tids = reinterpret_cast<const int32_t*>(w.slice_base() + c->tokens_off);
+      auto* dst = reinterpret_cast<float*>(w.slice_base() + c->embed_f32_off);
+      for (uint32_t i = 0u; i < cnt; ++i) {
+        const int32_t tok = (c->n_tokens > 0u) ? tids[i] : c->int_arg0;
+        for (int32_t d = 0; d < h->dim; ++d) {
+          dst[static_cast<size_t>(i) * h->dim + d] = static_cast<float>(tok * 100 + d);
+        }
+      }
+      w.finish_cmd(seq, true);
+      continue;
+    }
+    if (op == PpIpcOpcode::CloneSlot) {
+      const bool from_snap = (c->flags & 1u) != 0u;
+      const bool dst_ok = (c->slot_id == 7 || (c->slot_id == 8 && c->int_arg1 == 3021));
+      const bool len_ok = (c->int_arg1 == 512 || c->int_arg1 == 3021);
+      const bool src_ok = (!from_snap && c->int_arg0 == 3) ||
+                          (from_snap && ((c->u64_arg0 == 42u && c->int_arg1 == 512) ||
+                                         (c->u64_arg0 == 43u && c->int_arg1 == 3021)));
+      const bool ok = dst_ok && len_ok && src_ok;
+      c->meta.slot_df_ctx_pos = ok ? c->int_arg1 : 0;
+      c->meta.df_synced_mask[0] = (ok && c->int_arg2 != 0) ? (1ull << static_cast<uint32_t>(c->slot_id)) : 0ull;
+      w.finish_cmd(seq, ok, ok ? "" : "bad CloneSlot");
+      continue;
+    }
+    if (op == PpIpcOpcode::SavePrefixSnapshot) {
+      // Simulate stage 1 failing to test coordinator rollback across all stages.
+      const bool ok = (c->u64_arg0 == 42u && c->int_arg0 == 512) ||
+                      (c->u64_arg0 == 43u && c->int_arg0 == 3021) ||
+                      (c->u64_arg0 == 99u && stage_idx != 1);
+      w.finish_cmd(seq, ok, ok ? "" : "snapshot OOM on stage 1");
+      continue;
+    }
+    if (op == PpIpcOpcode::EvictPrefixSnapshot) {
+      c->meta.tree_n_streams = static_cast<int32_t>(c->u64_arg0);
+      w.finish_cmd(seq, true);
       continue;
     }
     if (op == PpIpcOpcode::RunForward) {
@@ -146,6 +196,11 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
           }
           const auto* tap_in = reinterpret_cast<const uint16_t*>(w.edge_tap16(stage_idx - 1, buf_idx));
           c->meta.df_num_taps = static_cast<int32_t>(tap_in[0] ^ tap_in[1]);
+          c->meta.slot_df_ctx_pos = static_cast<int32_t>(c->taps_mode);
+          if (c->flags & pp_flag::kHasBatchRowPos) {
+            const auto* rpos = reinterpret_cast<const int32_t*>(w.slice_base() + c->batch_row_pos_off);
+            c->meta.tree_n_streams = rpos[0] + rpos[static_cast<size_t>(c->n_batch_slots - 1u)];
+          }
         }
       }
       w.finish_cmd(seq, true);
@@ -211,11 +266,145 @@ void test_three_stage_shm_handoff() {
     cp.per_stream_rows = 8;
     cp.keeps[0] = 3;
     cp.paths[1][2] = 5;
-    for (int32_t si = 0; si < 2; ++si) {
+    const int32_t compact_stages[2] = {0, 1};
+    for (int32_t si : compact_stages) {
       auto* ci = coord.ctrl(si);
       std::memcpy(coord.slice_base(si) + ci->tree_compact_off, &cp, sizeof(cp));
-      assert(coord.call(si, PpIpcOpcode::KvTreeCompact64, 5000u, err));
-      assert(ci->meta.tree_n_streams == 8);
+    }
+    assert(coord.call_parallel(compact_stages, PpIpcOpcode::KvTreeCompact64, 5000u, err));
+    for (int32_t si : compact_stages) {
+      assert(coord.ctrl(si)->meta.tree_n_streams == 8);
+    }
+    // Verify batched ReadEmbed returns all C=4 anchor embeddings in a single RPC.
+    {
+      auto* c0 = coord.ctrl(0);
+      const int32_t batch_toks[4] = {11, 22, 33, 44};
+      c0->n_tokens = 4u;
+      std::memcpy(coord.slice_base(0) + c0->tokens_off, batch_toks, sizeof(batch_toks));
+      assert(coord.call(0, PpIpcOpcode::ReadEmbed, 5000u, err));
+      const auto* emb = reinterpret_cast<const float*>(coord.slice_base(0) + c0->embed_f32_off);
+      for (int32_t b = 0; b < 4; ++b) {
+        assert(emb[b * 16 + 3] == static_cast<float>(batch_toks[b] * 100 + 3));
+      }
+    }
+    // Verify parallel SavePrefixSnapshot, CloneSlot (donor + snapshot), and rollback Evict.
+    {
+      const int32_t all_stages[3] = {0, 1, 2};
+      for (int32_t si : all_stages) {
+        auto* ci = coord.ctrl(si);
+        ci->slot_id = 3;
+        ci->int_arg0 = 512;
+        ci->u64_arg0 = 42u;
+      }
+      assert(coord.call_parallel(all_stages, PpIpcOpcode::SavePrefixSnapshot, 5000u, err));
+
+      // Clone from donor slot 3 -> dst slot 7.
+      for (int32_t si : all_stages) {
+        auto* ci = coord.ctrl(si);
+        ci->slot_id = 7;
+        ci->int_arg0 = 3;
+        ci->int_arg1 = 512;
+        ci->int_arg2 = 1;
+        ci->u64_arg0 = 0u;
+        ci->flags = 0u;
+      }
+      assert(coord.call_parallel(all_stages, PpIpcOpcode::CloneSlot, 5000u, err));
+      assert(coord.ctrl(2)->meta.slot_df_ctx_pos == 512);
+      assert((coord.ctrl(2)->meta.df_synced_mask[0] & (1ull << 7)) != 0ull);
+
+      // Clone from snapshot 42 -> dst slot 7.
+      for (int32_t si : all_stages) {
+        auto* ci = coord.ctrl(si);
+        ci->slot_id = 7;
+        ci->int_arg0 = -1;
+        ci->int_arg1 = 512;
+        ci->int_arg2 = 1;
+        ci->u64_arg0 = 42u;
+        ci->flags = 1u;
+      }
+      assert(coord.call_parallel(all_stages, PpIpcOpcode::CloneSlot, 5000u, err));
+
+      // Save & clone prefix exceeding a 2560-token sliding-window ring cap (n_tok = 3021)
+      // into two slots, then run a B=2 ResumeSampled (taps_mode=2) batch with kWantTaps.
+      for (int32_t si : all_stages) {
+        auto* ci = coord.ctrl(si);
+        ci->slot_id = 3;
+        ci->int_arg0 = 3021;
+        ci->u64_arg0 = 43u;
+      }
+      assert(coord.call_parallel(all_stages, PpIpcOpcode::SavePrefixSnapshot, 5000u, err));
+      for (int32_t dst_slot : {7, 8}) {
+        for (int32_t si : all_stages) {
+          auto* ci = coord.ctrl(si);
+          ci->slot_id = dst_slot;
+          ci->int_arg0 = -1;
+          ci->int_arg1 = 3021;
+          ci->int_arg2 = 1;
+          ci->u64_arg0 = 43u;
+          ci->flags = 1u;
+        }
+        assert(coord.call_parallel(all_stages, PpIpcOpcode::CloneSlot, 5000u, err));
+        assert(coord.ctrl(2)->meta.slot_df_ctx_pos == 3021);
+        assert((coord.ctrl(2)->meta.df_synced_mask[0] & (1ull << static_cast<uint32_t>(dst_slot))) != 0ull);
+      }
+      {
+        const int32_t batch_toks[2] = {51, 52};
+        const int32_t batch_slots[2] = {7, 8};
+        for (int32_t si : all_stages) {
+          auto* ci = coord.ctrl(si);
+          ci->slot_id = -1;
+          ci->n_tokens = 2u;
+          ci->n_batch_slots = 2u;
+          ci->int_arg2 = 0;
+          ci->taps_mode = 2u;  // DFlashTaps::ResumeSampled
+          ci->flags = pp_flag::kWantTaps;
+          std::memcpy(coord.slice_base(si) + ci->tokens_off, batch_toks, sizeof(batch_toks));
+          std::memcpy(coord.slice_base(si) + ci->batch_slots_off, batch_slots, sizeof(batch_slots));
+          assert(coord.call(si, PpIpcOpcode::RunForward, 5000u, err));
+        }
+        const auto* c2_rs = coord.ctrl(2);
+        const auto* am_rs = reinterpret_cast<const int32_t*>(coord.slice_base(2) + c2_rs->argmax_off);
+        assert(am_rs[0] == 51 + 10 + 20 && am_rs[1] == 52 + 10 + 20);
+        assert(c2_rs->meta.df_num_taps == (0x1234 ^ 0x5678));
+        assert(c2_rs->meta.slot_df_ctx_pos == 2);
+      }
+      // Verify batched LinearVerify batch_row_pos wire round-trip (kHasBatchRowPos).
+      {
+        const int32_t lv_toks[4] = {10, 11, 20, 21};
+        const int32_t lv_slots[4] = {7, 7, 8, 8};
+        const int32_t lv_rpos[4] = {3021, 3022, 3021, 3022};
+        for (int32_t si : all_stages) {
+          auto* ci = coord.ctrl(si);
+          ci->slot_id = -1;
+          ci->n_tokens = 4u;
+          ci->n_batch_slots = 4u;
+          ci->int_arg2 = 0;
+          ci->mode = 3u;  // ForwardMode::LinearVerify
+          ci->taps_mode = 0u;
+          ci->flags = pp_flag::kWantTaps | pp_flag::kHasBatchRowPos;
+          std::memcpy(coord.slice_base(si) + ci->tokens_off, lv_toks, sizeof(lv_toks));
+          std::memcpy(coord.slice_base(si) + ci->batch_slots_off, lv_slots, sizeof(lv_slots));
+          std::memcpy(coord.slice_base(si) + ci->batch_row_pos_off, lv_rpos, sizeof(lv_rpos));
+          assert(coord.call(si, PpIpcOpcode::RunForward, 5000u, err));
+        }
+        const auto* c2_lv = coord.ctrl(2);
+        const auto* am_lv = reinterpret_cast<const int32_t*>(coord.slice_base(2) + c2_lv->argmax_off);
+        assert(am_lv[0] == 10 + 30 && am_lv[3] == 21 + 30);
+        assert(c2_lv->meta.tree_n_streams == 3021 + 3022);
+      }
+
+      // Partial snapshot failure (stage 1 OOM on snap_id=99) reports error and waits all peers.
+      for (int32_t si : all_stages) {
+        auto* ci = coord.ctrl(si);
+        ci->slot_id = 3;
+        ci->int_arg0 = 512;
+        ci->u64_arg0 = 99u;
+      }
+      assert(!coord.call_parallel(all_stages, PpIpcOpcode::SavePrefixSnapshot, 5000u, err));
+      assert(err.find("snapshot OOM on stage 1") != std::string::npos);
+      for (int32_t si : all_stages) coord.ctrl(si)->u64_arg0 = 99u;
+      assert(coord.call_parallel(all_stages, PpIpcOpcode::EvictPrefixSnapshot, 5000u, err));
+      for (int32_t si : all_stages) assert(coord.ctrl(si)->meta.tree_n_streams == 99);
     }
   }
   // Verify continuous 3-cohort zero-bubble ring matches sequential output token-for-token
@@ -337,6 +526,18 @@ void test_three_stage_shm_handoff() {
     assert(((c2->meta.df_synced_mask[1] >> (95u - 64u)) & 1ull) == 1ull);
     c2->int_arg0 = 99;
     assert(!coord.call(2, PpIpcOpcode::RewindSlot, 5000u, err));
+  }
+  // Verify call_parallel rejects duplicate or out-of-range stage IDs before dispatch.
+  {
+    const int32_t dup_stages[2] = {0, 0};
+    assert(!coord.call_parallel(dup_stages, PpIpcOpcode::CompactTreeKv, 5000u, err));
+    assert(err.find("duplicate") != std::string::npos);
+    const int32_t neg_stages[2] = {-1, 1};
+    assert(!coord.call_parallel(neg_stages, PpIpcOpcode::CompactTreeKv, 5000u, err));
+    assert(err.find("out of range") != std::string::npos);
+    const int32_t oob_stages[2] = {0, 3};
+    assert(!coord.call_parallel(oob_stages, PpIpcOpcode::CompactTreeKv, 5000u, err));
+    assert(err.find("out of range") != std::string::npos);
   }
   coord.shutdown();
   assert(!coord.active());

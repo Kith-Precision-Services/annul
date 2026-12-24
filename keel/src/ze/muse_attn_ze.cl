@@ -1876,6 +1876,69 @@ inline void ze_kv_tree_compact_tq4_impl(
   }
 }
 
+inline void ze_copy_row_vec(
+    __global uchar* d, __global const uchar* s, int row_bytes, int lane16) {
+  if ((((ulong)d | (ulong)s | (ulong)row_bytes) & 15ul) == 0ul) {
+    int n_u4 = row_bytes >> 4;
+    __global uint4* d4 = (__global uint4*)d;
+    __global const uint4* s4 = (__global const uint4*)s;
+    for (int i = lane16; i < n_u4; i += 16) d4[i] = s4[i];
+  } else if ((((ulong)d | (ulong)s | (ulong)row_bytes) & 3ul) == 0ul) {
+    int n_u1 = row_bytes >> 2;
+    __global uint* d1 = (__global uint*)d;
+    __global const uint* s1 = (__global const uint*)s;
+    for (int i = lane16; i < n_u1; i += 16) d1[i] = s1[i];
+  } else {
+    for (int b = lane16; b < row_bytes; b += 16) d[b] = s[b];
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_kv_clone_2d(
+    __global uchar* dst,
+    __global const uchar* src,
+    ulong dst_layer_stride,
+    ulong src_layer_stride,
+    int row_bytes,
+    int n_layers,
+    int n_rows) {
+  int tid = (int)get_local_id(0);
+  int local_r = tid >> 4;
+  int lane16 = tid & 15;
+  int r = (int)get_group_id(0) * 16 + local_r;
+  int l = (int)get_group_id(1);
+  if (r >= n_rows || l >= n_layers || row_bytes <= 0) return;
+  __global uchar* d = dst + (ulong)l * dst_layer_stride + (ulong)r * (ulong)row_bytes;
+  __global const uchar* s = src + (ulong)l * src_layer_stride + (ulong)r * (ulong)row_bytes;
+  ze_copy_row_vec(d, s, row_bytes, lane16);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_kv_clone_ring(
+    __global uchar* dst,
+    __global const uchar* src,
+    ulong dst_layer_stride,
+    ulong src_layer_stride,
+    int row_bytes,
+    int n_layers,
+    int pos_start,
+    int n_rows,
+    int dst_ring_cap,
+    int src_ring_cap) {
+  int tid = (int)get_local_id(0);
+  int local_r = tid >> 4;
+  int lane16 = tid & 15;
+  int i_row = (int)get_group_id(0) * 16 + local_r;
+  int l = (int)get_group_id(1);
+  if (i_row >= n_rows || l >= n_layers || row_bytes <= 0) return;
+  int pos = pos_start + i_row;
+  int dst_r = (dst_ring_cap > 0) ? (pos % dst_ring_cap) : i_row;
+  int src_r = (src_ring_cap > 0) ? (pos % src_ring_cap) : i_row;
+  __global uchar* d = dst + (ulong)l * dst_layer_stride + (ulong)dst_r * (ulong)row_bytes;
+  __global const uchar* s = src + (ulong)l * src_layer_stride + (ulong)src_r * (ulong)row_bytes;
+  ze_copy_row_vec(d, s, row_bytes, lane16);
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_kv_tree_compact(
     __global ushort* k_cache_single,

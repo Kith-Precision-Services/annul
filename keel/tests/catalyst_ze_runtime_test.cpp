@@ -830,10 +830,36 @@ void test_shared_context_and_copy_queue() {
   g_mock = nullptr;
 }
 
+void test_kprof_timestamp_validation() {
+  double ns = 0.0;
+  // Normal delta.
+  assert(ZeRuntime::kprof_compute_valid_delta_ns(1000u, 1500u, 36u, 52u, ns));
+  assert(std::fabs(ns - 26000.0) < 1e-6);
+
+  // Legitimate 36-bit counter wraparound.
+  const uint64_t wrap36 = uint64_t{1} << 36;
+  assert(ZeRuntime::kprof_compute_valid_delta_ns(wrap36 - 100u, 200u, 36u, 52u, ns));
+  assert(std::fabs(ns - 15600.0) < 1e-6);
+
+  // Upper garbage bits above valid_bits are masked out cleanly.
+  assert(ZeRuntime::kprof_compute_valid_delta_ns((uint64_t{1} << 40) | 1000u, 1500u, 36u, 52u, ns));
+  assert(std::fabs(ns - 26000.0) < 1e-6);
+
+  // Unwritten start or end timestamp (e.g. t0 == 0, t1 == raw GPU uptime) MUST be rejected.
+  assert(!ZeRuntime::kprof_compute_valid_delta_ns(0u, 0x10198f1f7du, 64u, 52u, ns));
+  assert(!ZeRuntime::kprof_compute_valid_delta_ns(5000u, 0u, 36u, 52u, ns));
+  assert(!ZeRuntime::kprof_compute_valid_delta_ns(0u, 0u, 36u, 52u, ns));
+
+  // Inverted / stale-slot timestamp delta (> half wrap period) MUST be rejected.
+  assert(!ZeRuntime::kprof_compute_valid_delta_ns(5000u, 4000u, 36u, 52u, ns));
+  assert(!ZeRuntime::kprof_compute_valid_delta_ns(0x00001000u, 0x10198f1f7du, 37u, 52u, ns));
+}
+
 int main() {
   test_mock_pci_bdf_and_lifecycle();
   test_flight_recorder_and_watchdog();
   test_shared_context_and_copy_queue();
+  test_kprof_timestamp_validation();
   std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
   const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
   const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");
