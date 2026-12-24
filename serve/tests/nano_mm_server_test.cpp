@@ -479,7 +479,13 @@ void write_synth_mm_bundle(const std::filesystem::path& dir, const Gemma4ArchCon
         << "    \"use_double_wide_mlp\": true,\n"
         << "    \"final_logit_softcapping\": " << cfg.final_logit_softcapping << ",\n"
         << "    \"upper_loop\": {\"start_layer\": 2, \"end_layer\": 4, \"default_passes\": 1, \"max_passes\": 4, \"damping_alpha\": 0.25},\n"
-        << "    \"layer_types\": [\"sliding_attention\", \"full_attention\", \"sliding_attention\", \"full_attention\"]\n"
+        << "    \"layer_types\": [";
+    for (size_t li = 0; li < cfg.layer_types.size(); ++li) {
+      if (li > 0) ofs << ", ";
+      ofs << (cfg.layer_types[li] == Gemma4LayerType::FullAttention ? "\"full_attention\""
+                                                                     : "\"sliding_attention\"");
+    }
+    ofs << "]\n"
         << "  },\n"
         << "  \"vision_config\": {\n"
         << "    \"hidden_size\": " << cfg.vision.hidden_size << ",\n"
@@ -3630,6 +3636,88 @@ void test_engram_v1_birth_identity_and_active_delta() {
   std::filesystem::remove_all(active_dir);
   std::printf("[PASS] test_engram_v1_birth_identity_and_active_delta (max_shift=%.4f)\n", max_shift);
 }
+
+void test_bidirectional_full_differs_from_causal_and_chunk_invariance() {
+  auto cfg = make_synth_mm_arch();
+  // Put full_attention at L0 so L1 (sliding) consumes L0's bidirectional earlier-token states!
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+  const auto causal_dir = std::filesystem::temp_directory_path() / "annul_bidir_causal_test";
+  const auto bidir_dir = std::filesystem::temp_directory_path() / "annul_bidir_on_test";
+  write_synth_mm_bundle(causal_dir, cfg);
+  write_synth_mm_bundle(bidir_dir, cfg);
+  // Flip bidirectional_full=true inside bidir_dir/config.json -> text_config.
+  {
+    std::ifstream ifs(bidir_dir / "config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string needle = "\"use_double_wide_mlp\": true,";
+    const size_t pos = txt.find(needle);
+    assert(pos != std::string::npos);
+    txt.replace(pos, needle.size(), "\"use_double_wide_mlp\": true,\n    \"bidirectional_full\": true,");
+    std::ofstream ofs(bidir_dir / "config.json");
+    ofs << txt;
+  }
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto run_decide = [&](const std::filesystem::path& dir, int32_t prefill_chunk,
+                        const std::string& body) {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.model_alias = "kith-nano-bidir-synth";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.prefill_chunk = prefill_chunk;
+    scfg.default_loop_passes = 1;
+    NanoMmServer server(scfg);
+    std::string err;
+    assert(server.init(err));
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body;
+    const auto resp = server.handle_decide_request(std::move(req));
+    assert(resp.http_status == 200);
+    return parse_or_die(resp.body);
+  };
+
+  const std::string body =
+      R"({"state":"Canary error rate jumped to 4.8 percent while p99 latency doubled across two availability zones.","questions":{"q1":{"type":"choice","criteria":["hold","promote","rollback"]}}})";
+
+  const auto j_causal = run_decide(causal_dir, 64, body);
+  const auto j_bidir_big = run_decide(bidir_dir, 512, body);
+  const auto j_bidir_chunked = run_decide(bidir_dir, 8, body);
+
+  double max_causal_diff = 0.0;
+  double max_chunk_diff = 0.0;
+  const auto* pc = j_causal.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* pb = j_bidir_big.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* p8 = j_bidir_chunked.get("answers")->get("q1")->get("probabilities")->as_object();
+  assert(pc && pb && p8 && pc->size() == 3u);
+  for (const auto& [k, vc] : *pc) {
+    const double d_c = std::abs(*vc.as_number() - *pb->at(k).as_number());
+    const double d_8 = std::abs(*pb->at(k).as_number() - *p8->at(k).as_number());
+    max_causal_diff = std::max(max_causal_diff, d_c);
+    max_chunk_diff = std::max(max_chunk_diff, d_8);
+  }
+  assert(max_causal_diff > 1e-4);
+  assert(max_chunk_diff < 1e-5);
+
+  std::filesystem::remove_all(causal_dir);
+  std::filesystem::remove_all(bidir_dir);
+  std::printf("[PASS] test_bidirectional_full_differs_from_causal_and_chunk_invariance (causal_diff=%.4f chunk_diff=%.2e)\n",
+              max_causal_diff, max_chunk_diff);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3655,6 +3743,8 @@ int main(int argc, char** argv) {
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
   run("system15_short_thought_and_chat_generation", test_system15_short_thought_and_chat_generation);
   run("engram_v1_birth_identity_and_active_delta", test_engram_v1_birth_identity_and_active_delta);
+  run("bidirectional_full_differs_from_causal_and_chunk_invariance",
+      test_bidirectional_full_differs_from_causal_and_chunk_invariance);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

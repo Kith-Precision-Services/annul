@@ -874,6 +874,8 @@ class NanoMmServer {
     out += ",\"mem_available_bytes\":" + std::to_string(read_host_mem_available_bytes());
     out += ",\"max_body_bytes\":" + std::to_string(cfg_.max_body_bytes);
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
+    out += ",\"bidirectional_full\":" +
+           std::string(engine_.arch().bidirectional_full ? "true" : "false");
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
     out += ",\"think_tokens\":" + std::to_string(cfg_.default_think_tokens);
     out += ",\"think_margin\":" + json_double(cfg_.default_think_margin);
@@ -2238,6 +2240,7 @@ class NanoMmServer {
     out_ns = std::string(root.get_str("scope_key").value_or("default"));
     out_scope.caller_id = http_req.caller_request_id.empty() ? out_ns : http_req.caller_request_id;
     out_allow_shared_cache = false;
+    const bool allow_cache_arch = !engine_.arch().bidirectional_full;
 
 #if defined(ANNUL_WIDE_SIGNED_SCOPE) && ANNUL_WIDE_SIGNED_SCOPE
     if (cfg_.hop_verifier && !http_req.vellum_hop_envelope.empty()) {
@@ -2253,7 +2256,7 @@ class NanoMmServer {
       std::memcpy(&sid, verified->bytes().data(), sizeof(sid));
       out_scope.scope_id = sid ? sid : 1u;
       out_ns = "verified:" + kps::keel::gemma4::sha256_to_hex(verified->bytes());
-      out_allow_shared_cache = true;
+      out_allow_shared_cache = allow_cache_arch;
       return true;
     }
 #endif
@@ -2277,7 +2280,7 @@ class NanoMmServer {
         out_status = 403;
         return false;
       }
-      out_allow_shared_cache = true;
+      out_allow_shared_cache = allow_cache_arch;
       return true;
     }
 
@@ -2296,7 +2299,7 @@ class NanoMmServer {
       uint64_t sid = 0u;
       std::memcpy(&sid, digest.data(), sizeof(sid));
       out_scope.scope_id = sid ? sid : 1u;
-      out_allow_shared_cache = true;
+      out_allow_shared_cache = allow_cache_arch;
       return true;
     }
 
@@ -3566,7 +3569,7 @@ class NanoMmServer {
     clamp_spans(qseqs[0].media_spans);
 
     // Degenerate zero-prefix fallback: score each rotation independently.
-    if (shared_len == 0u) {
+    if (shared_len == 0u || engine_.arch().bidirectional_full) {
       out_perms.reserve(shifts.size());
       for (size_t p = 0; p < shifts.size(); ++p) {
         const auto rot_opts = rotate_options_cyclic(options, shifts[p]);
@@ -3847,13 +3850,14 @@ class NanoMmServer {
     const bool use_choice_lm = engine_.has_choice_lm();
 
     for (const auto& grp : groups) {
-      if (grp.size() == 1u) {
-        const size_t idx = grp[0];
-        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, items[idx].state,
-                                items[idx].ask, items[idx].options, media, loop_passes,
-                                transport_cancelled, out_results[idx], out_status, out_err,
-                                items[idx].sandwich_ask)) {
-          return false;
+      if (grp.size() == 1u || engine_.arch().bidirectional_full) {
+        for (size_t idx : grp) {
+          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, items[idx].state,
+                                  items[idx].ask, items[idx].options, media, loop_passes,
+                                  transport_cancelled, out_results[idx], out_status, out_err,
+                                  items[idx].sandwich_ask)) {
+            return false;
+          }
         }
         continue;
       }

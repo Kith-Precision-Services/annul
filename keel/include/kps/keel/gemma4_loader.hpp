@@ -1461,6 +1461,7 @@ class Gemma4ModelArchive {
     if (const auto v = tc.get_i64("max_position_embeddings")) arch_.max_position_embeddings = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("max_seq")) arch_.max_position_embeddings = static_cast<int32_t>(*v);
     if (const auto v = tc.get_bool("use_double_wide_mlp")) arch_.use_double_wide_mlp = *v;
+    if (const auto v = tc.get_bool("bidirectional_full")) arch_.bidirectional_full = *v;
     if (const auto v = tc.get_bool("tie_word_embeddings")) arch_.tie_word_embeddings = *v;
     if (const auto v = tc.get_bool("attention_bias")) arch_.attention_bias = *v;
     if (const auto v = tc.get_bool("attention_k_eq_v")) arch_.attention_k_eq_v = *v;
@@ -1801,6 +1802,9 @@ class Gemma4ModelArchive {
     }
     if (const auto v = gguf_doc_->kv_bool("gemma4.use_double_wide_mlp")) {
       arch_.use_double_wide_mlp = *v;
+    }
+    if (const auto v = gguf_doc_->kv_bool("gemma4.bidirectional_full")) {
+      arch_.bidirectional_full = *v;
     }
 
     // Explicit per-layer arrays in GGUF metadata (fail closed if malformed).

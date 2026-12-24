@@ -140,6 +140,7 @@ struct Gemma4ArchConfig {
   int32_t num_kv_shared_layers = kGemma4E2BNumKvSharedLayers;
   int32_t max_position_embeddings = 131072;
   bool use_double_wide_mlp = true;
+  bool bidirectional_full = false;
   bool tie_word_embeddings = true;
   bool attention_bias = false;
   bool attention_k_eq_v = false;
