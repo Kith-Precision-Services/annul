@@ -490,6 +490,18 @@ class Gemma4Engine {
 #endif
 
     // Check required host-mmap embeddings.
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (active_backend_ == Gemma4BackendKind::Vulkan && gpu_rt_.is_vulkan()) {
+      auto* vk_ptr = opts_.vulkan_rt ? opts_.vulkan_rt : owned_vulkan_rt_.get();
+      if (vk_ptr) {
+        if (arch_.hidden_size > 3072) {
+          vk_ptr->set_max_vram_budget_bytes(80ULL * 1024ULL * 1024ULL * 1024ULL);
+        } else if (arch_.hidden_size > 1536) {
+          vk_ptr->set_max_vram_budget_bytes(16ULL * 1024ULL * 1024ULL * 1024ULL);
+        }
+      }
+    }
+#endif
     const int32_t max_chunk = (active_backend_ == Gemma4BackendKind::Vulkan) ? 512 : 64;
     opts_.prefill_chunk_size = std::clamp(opts_.prefill_chunk_size, 1, max_chunk);
     slot_ring_tokens_ = std::max<int32_t>(
@@ -603,7 +615,12 @@ class Gemma4Engine {
 
       if (!lw.is_kv_shared) {
         if (!load_linear(pfx + "self_attn.k_proj.weight", q8_attn, lw.k_proj, err)) return false;
-        if (!load_linear(pfx + "self_attn.v_proj.weight", q8_attn, lw.v_proj, err)) return false;
+        if (arch_.attention_k_eq_v && lw.is_full &&
+            archive.find_tensor(pfx + "self_attn.v_proj.weight") == nullptr) {
+          lw.k_eq_v = true;
+        } else {
+          if (!load_linear(pfx + "self_attn.v_proj.weight", q8_attn, lw.v_proj, err)) return false;
+        }
         if (!load_norm_bf16(pfx + "self_attn.k_norm.weight", lw.k_norm, err)) return false;
       }
 
@@ -683,7 +700,7 @@ class Gemma4Engine {
     slide_page_layout_ = tq_kv::KvPageSoaLayout{
         opts_.kv_mode, kGemma4KvPageTokens, arch_.num_key_value_heads, arch_.head_dim};
     full_page_layout_ = tq_kv::KvPageSoaLayout{
-        opts_.kv_mode, kGemma4KvPageTokens, arch_.num_key_value_heads, arch_.global_head_dim};
+        opts_.kv_mode, kGemma4KvPageTokens, arch_.full_kv_heads(), arch_.global_head_dim};
 
     const size_t n_slide_pages =
         static_cast<size_t>((slot_ring_tokens_ + kGemma4KvPageTokens - 1) / kGemma4KvPageTokens);
@@ -695,7 +712,8 @@ class Gemma4Engine {
     const int32_t max_m = opts_.prefill_chunk_size;
     const int32_t h = arch_.hidden_size;
     const int32_t max_q_dim = arch_.num_attention_heads * std::max(arch_.head_dim, arch_.global_head_dim);
-    const int32_t max_kv_dim = arch_.num_key_value_heads * std::max(arch_.head_dim, arch_.global_head_dim);
+    const int32_t max_kv_dim = std::max(arch_.num_key_value_heads * arch_.head_dim,
+                                        arch_.full_kv_heads() * arch_.global_head_dim);
     const int32_t max_ffn = arch_.use_double_wide_mlp ? (arch_.intermediate_size * 2) : arch_.intermediate_size;
     const size_t ple_padded_d =
         (arch_.ple_dim > 0) ? (((static_cast<size_t>(arch_.ple_dim) + 63u) / 64u) * 64u) : 0u;
@@ -719,7 +737,7 @@ class Gemma4Engine {
             static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
         const size_t vk_full_half_bytes =
             static_cast<size_t>(opts_.max_full_ctx) *
-            static_cast<size_t>(arch_.num_key_value_heads) *
+            static_cast<size_t>(arch_.full_kv_heads()) *
             static_cast<size_t>(arch_.global_head_dim) * sizeof(uint16_t);
         sl.vk_slide_k.resize(sliding_producers_.size());
         sl.vk_slide_v.resize(sliding_producers_.size());
@@ -1398,6 +1416,7 @@ class Gemma4Engine {
   struct LayerWeights {
     bool is_full = false;
     bool is_kv_shared = false;
+    bool k_eq_v = false;
     int32_t head_dim = 256;
     int32_t producer_layer = -1;
     Buffer input_ln;
@@ -1500,7 +1519,7 @@ class Gemma4Engine {
 #if ANNUL_HAS_GEMMA4_GPU_RT
       if (is_gpu_rt()) {
         std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
-        const size_t plane = rows * arch_.num_key_value_heads * arch_.global_head_dim * sizeof(uint16_t);
+        const size_t plane = rows * arch_.full_kv_heads() * arch_.global_head_dim * sizeof(uint16_t);
         std::vector<Buffer> k(producers), v(producers);
         auto make = [&](Buffer& dst, const std::vector<Buffer>& old, size_t i) {
           auto buf = std::shared_ptr<gemma4_vulkan::VulkanBuffer>(new gemma4_vulkan::VulkanBuffer{},
@@ -2068,7 +2087,7 @@ class Gemma4Engine {
     const auto& lw = layers_[static_cast<size_t>(layer_idx)];
     const int32_t h = arch_.hidden_size;
     const int32_t n_q = arch_.num_attention_heads;
-    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t n_kv = arch_.kv_heads_for_layer(layer_idx);
     const int32_t hd = lw.head_dim;
     const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
     const float eps = arch_.rms_norm_eps;
@@ -2113,7 +2132,7 @@ class Gemma4Engine {
             hd,
             rope_cs + static_cast<size_t>(pos_start + m) * hd);
       }
-      cpu_linear(sl.sc.norm, lw.v_proj, sl.sc.v, M);
+      cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, M);
       detail::rmsnorm_f32_host(
           sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), M * n_kv, hd, eps);
       cpu_kv_write(kv_pool, layout, sl.sc.k.f32(), sl.sc.v.f32(), M, pos_start, ring);
@@ -2434,7 +2453,7 @@ class Gemma4Engine {
     const auto& lw = layers_[static_cast<size_t>(layer_idx)];
     const int32_t h = arch_.hidden_size;
     const int32_t n_q = arch_.num_attention_heads;
-    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t n_kv = arch_.kv_heads_for_layer(layer_idx);
     const int32_t hd = lw.head_dim;
     const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
     const float eps = arch_.rms_norm_eps;
@@ -2473,7 +2492,7 @@ class Gemma4Engine {
             sl.sc.k.f32_mut() + static_cast<size_t>(m) * n_kv * hd,
             n_kv, hd, rope_cs + static_cast<size_t>(abs_pos_start + m) * hd);
       }
-      cpu_linear(sl.sc.norm, lw.v_proj, sl.sc.v, M);
+      cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, M);
       detail::rmsnorm_f32_host(
           sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), M * n_kv, hd, eps);
       cpu_kv_write(tail_pool, layout, sl.sc.k.f32(), sl.sc.v.f32(), M, tail_local_start, 0);
@@ -2814,7 +2833,7 @@ class Gemma4Engine {
     const auto& lw = layers_[static_cast<size_t>(layer_idx)];
     const int32_t h = arch_.hidden_size;
     const int32_t n_q = arch_.num_attention_heads;
-    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t n_kv = arch_.kv_heads_for_layer(layer_idx);
     const int32_t hd = lw.head_dim;
     const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
     const float eps = arch_.rms_norm_eps;
@@ -3158,7 +3177,7 @@ class Gemma4Engine {
     const auto& lw = layers_[static_cast<size_t>(layer_idx)];
     const int32_t h = arch_.hidden_size;
     const int32_t n_q = arch_.num_attention_heads;
-    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t n_kv = arch_.kv_heads_for_layer(layer_idx);
     const int32_t hd = lw.head_dim;
     const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
     const float eps = arch_.rms_norm_eps;
@@ -3228,7 +3247,7 @@ class Gemma4Engine {
           !gpu_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, pos_buf, um,
                                      static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd),
                                      rot_dim, rope_mode, theta, err) ||
-          !vk_linear(sl.sc.norm.vk_buf, lw.v_proj, sl.sc.v.vk_buf, M, err) ||
+          !vk_linear(sl.sc.norm.vk_buf, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v.vk_buf, M, err) ||
           !gpu_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf,
                                         um * static_cast<uint32_t>(n_kv),
                                         static_cast<uint32_t>(hd), RmsNormMode::Unscaled, eps,
@@ -3341,7 +3360,7 @@ class Gemma4Engine {
     const int32_t n_l = arch_.num_hidden_layers;
     const int32_t first_shared = arch_.first_kv_shared_layer();
     const int32_t ple_d = arch_.ple_dim;
-    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t n_kv_full = arch_.full_kv_heads();
     const float eps = arch_.rms_norm_eps;
     const int32_t chunk_max = std::max(1, opts_.prefill_chunk_size);
     const size_t u_tok = static_cast<size_t>(n_tokens);
@@ -3491,19 +3510,19 @@ class Gemma4Engine {
                 !vk_linear(sl.sc.norm.vk_buf, lw.k_proj, sl.sc.k.vk_buf, cur_m, err) ||
                 !gpu_rt_->dispatch_rmsnorm(sl.sc.k.vk_buf, &lw.k_norm.vk_buf,
                                            sl.sc.k_norm.vk_buf,
-                                           um * static_cast<uint32_t>(n_kv),
+                                           um * static_cast<uint32_t>(n_kv_full),
                                            static_cast<uint32_t>(hd), RmsNormMode::ScaledBF16, eps,
                                            err) ||
                 !gpu_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, sl.sc.vk_pos_buf.vk_buf, um,
-                                        static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd),
+                                        static_cast<uint32_t>(n_kv_full), static_cast<uint32_t>(hd),
                                         rot_dim, RopeMode::Proportional, theta, err) ||
-                !vk_linear(sl.sc.norm.vk_buf, lw.v_proj, sl.sc.v.vk_buf, cur_m, err) ||
+                !vk_linear(sl.sc.norm.vk_buf, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v.vk_buf, cur_m, err) ||
                 !gpu_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf,
-                                           um * static_cast<uint32_t>(n_kv),
+                                           um * static_cast<uint32_t>(n_kv_full),
                                            static_cast<uint32_t>(hd), RmsNormMode::Unscaled, eps,
                                            err) ||
                 !gpu_rt_->dispatch_kv_write_fp16(sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf,
-                                                 kv_k, kv_v, um, static_cast<uint32_t>(n_kv),
+                                                 kv_k, kv_v, um, static_cast<uint32_t>(n_kv_full),
                                                  static_cast<uint32_t>(hd),
                                                  static_cast<uint32_t>(c), 0u, err) ||
                 !gpu_rt_->end_and_submit(err)) {
@@ -3616,14 +3635,14 @@ class Gemma4Engine {
                                    cur_m, h, eps);
           cpu_linear(sl.sc.norm, lw.k_proj, sl.sc.k, cur_m);
           detail::rmsnorm_f32_host(sl.sc.k.f32(), lw.k_norm.bf16(), sl.sc.k.f32_mut(),
-                                   cur_m * n_kv, hd, eps);
+                                   cur_m * n_kv_full, hd, eps);
           for (int32_t m = 0; m < cur_m; ++m) {
             detail::apply_rope_split_half_host(
-                sl.sc.k.f32_mut() + static_cast<size_t>(m) * n_kv * hd, n_kv, hd,
+                sl.sc.k.f32_mut() + static_cast<size_t>(m) * n_kv_full * hd, n_kv_full, hd,
                 rope_cs + static_cast<size_t>(c + m) * hd);
           }
-          cpu_linear(sl.sc.norm, lw.v_proj, sl.sc.v, cur_m);
-          detail::rmsnorm_f32_host(sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), cur_m * n_kv, hd,
+          cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, cur_m);
+          detail::rmsnorm_f32_host(sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), cur_m * n_kv_full, hd,
                                    eps);
           cpu_kv_write(kv_pool, full_page_layout_, sl.sc.k.f32(), sl.sc.v.f32(), cur_m, c, 0);
         }
@@ -4234,7 +4253,7 @@ class Gemma4Engine {
           static_cast<size_t>(ws.kv_cap) * static_cast<size_t>(arch_.num_key_value_heads) *
           static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
       const size_t full_bytes =
-          static_cast<size_t>(ws.kv_cap) * static_cast<size_t>(arch_.num_key_value_heads) *
+          static_cast<size_t>(ws.kv_cap) * static_cast<size_t>(arch_.full_kv_heads()) *
           static_cast<size_t>(arch_.global_head_dim) * sizeof(uint16_t);
       ws.tail_slide_k.resize(sliding_producers_.size());
       ws.tail_slide_v.resize(sliding_producers_.size());
@@ -4282,7 +4301,7 @@ class Gemma4Engine {
     const auto& lw = layers_[static_cast<size_t>(layer_idx)];
     const int32_t h = arch_.hidden_size;
     const int32_t n_q = arch_.num_attention_heads;
-    const int32_t n_kv = arch_.num_key_value_heads;
+    const int32_t n_kv = arch_.kv_heads_for_layer(layer_idx);
     const int32_t hd = lw.head_dim;
     const int32_t ffn = arch_.mlp_dim_for_layer(layer_idx);
     const float eps = arch_.rms_norm_eps;
@@ -4332,7 +4351,7 @@ class Gemma4Engine {
                                      RmsNormMode::ScaledBF16, eps, err) ||
           !gpu_rt_->dispatch_rope(ws.k_norm, pos_buf, um, static_cast<uint32_t>(n_kv),
                                   static_cast<uint32_t>(hd), rot_dim, rope_mode, theta, err) ||
-          !vk_linear(ws.norm, lw.v_proj, ws.v, M, err) ||
+          !vk_linear(ws.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, ws.v, M, err) ||
           !gpu_rt_->dispatch_rmsnorm(ws.v, nullptr, ws.v_norm,
                                      um * static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd),
                                      RmsNormMode::Unscaled, eps, err) ||

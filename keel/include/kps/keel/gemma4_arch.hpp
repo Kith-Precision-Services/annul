@@ -134,6 +134,7 @@ struct Gemma4ArchConfig {
   int32_t num_key_value_heads = 1;
   int32_t head_dim = 256;
   int32_t global_head_dim = 512;
+  int32_t num_global_key_value_heads = 0;  // 0 => same as num_key_value_heads (e.g., 4 on Gemma-4-31B)
   int32_t intermediate_size = 6144;
   int32_t ple_dim = 256;
   int32_t sliding_window = kGemma4DefaultSlidingWindow;
@@ -173,6 +174,14 @@ struct Gemma4ArchConfig {
   [[nodiscard]] bool is_full_layer(int32_t layer) const noexcept {
     if (layer < 0 || static_cast<size_t>(layer) >= layer_types.size()) return false;
     return layer_types[static_cast<size_t>(layer)] == Gemma4LayerType::FullAttention;
+  }
+
+  [[nodiscard]] int32_t full_kv_heads() const noexcept {
+    return (num_global_key_value_heads > 0) ? num_global_key_value_heads : num_key_value_heads;
+  }
+
+  [[nodiscard]] int32_t kv_heads_for_layer(int32_t layer) const noexcept {
+    return is_full_layer(layer) ? full_kv_heads() : num_key_value_heads;
   }
 
   [[nodiscard]] int32_t head_dim_for_layer(int32_t layer) const noexcept {

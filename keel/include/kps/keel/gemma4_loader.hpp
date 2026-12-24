@@ -1451,6 +1451,9 @@ class Gemma4ModelArchive {
     if (const auto v = tc.get_i64("num_hidden_layers")) arch_.num_hidden_layers = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("num_attention_heads")) arch_.num_attention_heads = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("num_key_value_heads")) arch_.num_key_value_heads = static_cast<int32_t>(*v);
+    if (const auto v = tc.get_i64("num_global_key_value_heads")) {
+      arch_.num_global_key_value_heads = static_cast<int32_t>(*v);
+    }
     if (const auto v = tc.get_i64("head_dim")) arch_.head_dim = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("global_head_dim")) arch_.global_head_dim = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("intermediate_size")) arch_.intermediate_size = static_cast<int32_t>(*v);
