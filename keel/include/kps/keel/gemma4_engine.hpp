@@ -3399,7 +3399,7 @@ class Gemma4Engine {
   }
 
   bool vk_ensure_batch(bool& in_batch, uint32_t& batch_ops, uint32_t needed, std::string& err) const {
-    const uint32_t limit = gpu_rt_.is_vulkan() ? 3500u : 420u;
+    const uint32_t limit = gpu_rt_.is_vulkan() ? (arch_.hidden_size > 3072 ? 120u : 3500u) : 420u;
     if (in_batch && batch_ops + needed > limit) {
       if (!gpu_rt_->end_and_submit(err)) return false;
       in_batch = false;
