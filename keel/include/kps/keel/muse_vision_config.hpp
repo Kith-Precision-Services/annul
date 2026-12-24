@@ -19,7 +19,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -587,9 +590,15 @@ namespace detail {
   bool in_open = true;
   bool out_open = true;
   bool overflow = false;
+  bool timed_out = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
   out_ppm.clear();
   uint8_t buf[16384];
   while (in_open || out_open) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timed_out = true;
+      break;
+    }
     bool progressed = false;
     if (in_open) {
       if (woff >= in_bytes.size()) {
@@ -631,9 +640,12 @@ namespace detail {
     }
     if (!progressed) ::usleep(200);
   }
+  if (in_open) ::close(in_pipe[1]);
+  if (out_open) ::close(out_pipe[0]);
+  if (overflow || timed_out) ::kill(pid, SIGKILL);
   int status = 0;
   ::waitpid(pid, &status, 0);
-  return !overflow && WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out_ppm.empty();
+  return !overflow && !timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out_ppm.empty();
 }
 #endif
 
@@ -654,7 +666,7 @@ namespace detail {
   constexpr size_t kMaxPpmBytes = 64ull << 20;
   const char* const pil_argv[] = {
       "python3", "-c",
-      "import io,sys; from PIL import Image; "
+      "import io,sys; from PIL import Image; Image.MAX_IMAGE_PIXELS=40_000_000; "
       "im=Image.open(io.BytesIO(sys.stdin.buffer.read())).convert('RGB'); "
       "b=im.tobytes(); sys.stdout.buffer.write(f'P6\\n{im.width} {im.height}\\n255\\n'.encode()+b)",
       nullptr};

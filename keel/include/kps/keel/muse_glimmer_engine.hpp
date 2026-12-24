@@ -26384,7 +26384,7 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: GPU module missing Muse vision kernels (k_muse_vis_*)";
       return false;
     }
-    vis_max_image_tokens_ = std::clamp<int32_t>(max_image_tokens, 64, 4096);
+    const int32_t eff_max_tokens = std::clamp<int32_t>(max_image_tokens, 64, 4096);
     muse_vision::VisionWeightsLayout next{};
     GpuBuf next_slab{};
     const bool ok = muse_vision::load_vision_weights_to_slab(
@@ -26402,7 +26402,12 @@ class MuseGlimmerEngine {
       gpu_free(next_slab);
       return false;
     }
-    const int32_t cap_patches = std::max<int32_t>(1024, vis_max_image_tokens_ * 4);
+    if (next.cfg.head_dim <= 0 || next.cfg.head_dim > 96) {
+      gpu_free(next_slab);
+      err = "MuseGlimmerEngine: vision head_dim must be in [1, 96]";
+      return false;
+    }
+    const int32_t cap_patches = std::max<int32_t>(1024, eff_max_tokens * 4);
     const auto sc_layout = muse_vision::VisionScratchLayout::Build(cap_patches, next.cfg);
     GpuBuf next_scratch{};
     if (!gpu_alloc_device(sc_layout.total_bytes, 4096u, next_scratch, err)) {
@@ -26415,6 +26420,7 @@ class MuseGlimmerEngine {
     vis_scratch_slab_ = std::move(next_scratch);
     vis_weights_ = std::move(next);
     vis_scratch_layout_ = sc_layout;
+    vis_max_image_tokens_ = eff_max_tokens;
     vis_loaded_ = true;
     // Re-size elastic KV pool cap now that vision weights + scratch are resident.
     update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
@@ -26660,13 +26666,11 @@ class MuseGlimmerEngine {
     size_t vis_cursor = 0;
     std::vector<int32_t> argmax;
     std::vector<int32_t> chunk_rows;
-    std::vector<float> chunk_embeds;
     while (off < N) {
       const int32_t chunk = std::min(opts_.max_batch, N - off);
       const bool is_last = (off + chunk == N);
       auto sub = tokens.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk));
       chunk_rows.clear();
-      chunk_embeds.clear();
       for (int32_t r = 0; r < chunk; ++r) {
         if (sub[static_cast<size_t>(r)] == muse_vision::kImageTokenId) {
           chunk_rows.push_back(r);
@@ -26702,7 +26706,7 @@ class MuseGlimmerEngine {
       }
       off += chunk;
     }
-    out_next_tok = argmax[0];
+    if (!argmax.empty()) out_next_tok = argmax[0];
     s.cached_tokens.assign(tokens.begin(), tokens.end());
     touch_slot_state(s);
     return true;
@@ -26713,6 +26717,31 @@ class MuseGlimmerEngine {
   [[nodiscard]] bool has_vision() const noexcept { return false; }
   [[nodiscard]] size_t vision_weights_bytes() const noexcept { return 0u; }
   [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return 0; }
+  bool load_vision_model(const std::filesystem::path& /*path*/, int32_t /*max_image_tokens*/, std::string& err) {
+    err = "vision requires GPU backend";
+    return false;
+  }
+  bool encode_vision_images(
+      std::span<const muse_vision::PreprocessedMuseImage> /*images*/,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
+      std::string& err) {
+    out_embeds_f32.clear();
+    out_encode_ms = 0.0;
+    err = "vision requires GPU backend";
+    return false;
+  }
+  bool prefill_slot_multimodal(
+      int32_t /*slot_id*/,
+      std::span<const int32_t> /*tokens*/,
+      std::span<const float> /*vision_embeds_f32*/,
+      uint64_t /*vision_sig*/,
+      int32_t& /*out_next_tok*/,
+      std::vector<float>* /*out_last_logits*/,
+      std::string& err) {
+    err = "vision requires GPU backend";
+    return false;
+  }
  private:
 #endif
 };

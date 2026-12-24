@@ -3303,6 +3303,7 @@ std::string extract_message_content(std::string_view val) {
 void append_user_content_with_images(
     std::string_view val,
     const CliOptions& opts,
+    bool allow_images,
     kps::serve::RenderedPrompt& conv,
     ParsedChatRequest& req) {
   if (val == "null" || val.empty()) return;
@@ -3320,6 +3321,9 @@ void append_user_content_with_images(
       ptype = kps::serve::native_json_wire::string(it->second);
     }
     if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+      if (!allow_images) {
+        throw std::runtime_error("vision model is not loaded on this server");
+      }
       std::string url;
       if (auto it = pobj.find("image_url"); it != pobj.end() && it->second != "null") {
         if (it->second.front() == '"') {
@@ -3371,7 +3375,10 @@ void append_user_content_with_images(
   }
 }
 
-ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const CliOptions& opts) {
+ParsedChatRequest parse_openai_chat_request(
+    const std::string& json_body,
+    const CliOptions& opts,
+    bool allow_images = false) {
   ParsedChatRequest req{};
   req.effort = opts.reasoning_effort;
   req.frame = opts.frame;
@@ -3605,7 +3612,7 @@ ParsedChatRequest parse_openai_chat_request(const std::string& json_body, const 
     } else if (role == "user") {
       conv.tmpl("<|start|>user<|message|>");
       if (auto cit = mobj.find("content"); cit != mobj.end()) {
-        append_user_content_with_images(cit->second, opts, conv, req);
+        append_user_content_with_images(cit->second, opts, allow_images, conv, req);
       }
       conv.tmpl("<|eot|>");
     } else if (role == "assistant") {
@@ -4972,6 +4979,12 @@ class MuseScheduler {
           ok = engine_.prefill_slot_multimodal(
               sid, job->ptoks, vis_embeds, job->req.vision_sig,
               first_tok, job->need_logits ? &logits : nullptr, gerr);
+          while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
+            gerr.clear();
+            ok = engine_.prefill_slot_multimodal(
+                sid, job->ptoks, vis_embeds, job->req.vision_sig,
+                first_tok, job->need_logits ? &logits : nullptr, gerr);
+          }
         }
       } else {
         ok = engine_.prefill_with_reuse(
@@ -9211,7 +9224,7 @@ int main(int argc, char** argv) {
       ParsedChatRequest req{};
       try {
         const std::string json_body(http_req.body_view());
-        req = parse_openai_chat_request(json_body, opts);
+        req = parse_openai_chat_request(json_body, opts, engine.has_vision());
       } catch (const std::exception& ex) {
         res.http_status = 400;
         res.is_error = true;
