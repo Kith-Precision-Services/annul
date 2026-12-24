@@ -478,6 +478,8 @@ if(ANNUL_BUILD_TESTS)
   # Catalyst-AQL clean-room KFD UAPI, ELF64/MsgPack loader, and pre-baked ring tests
   annul_add_vellum_test(annul_catalyst_aql_runtime_test
     "keel/tests/catalyst_aql_runtime_test.cpp")
+  annul_add_vellum_test(annul_catalyst_cuda_wsl2_test
+    "keel/tests/catalyst_cuda_wsl2_test.cpp")
   annul_add_vellum_test(annul_catalyst_ze_runtime_test
     "keel/tests/catalyst_ze_runtime_test.cpp")
   target_link_libraries(annul_catalyst_ze_runtime_test PRIVATE ${CMAKE_DL_LIBS})

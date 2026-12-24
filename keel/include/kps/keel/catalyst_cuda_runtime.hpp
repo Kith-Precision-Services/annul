@@ -13,12 +13,19 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -233,6 +240,500 @@ namespace detail {
   return !out_symbols.empty();
 }
 
+struct CubinElfInfo {
+  bool is_elf64_cuda = false;
+  uint8_t os_abi = 0;
+  uint8_t abi_version = 0;
+  uint16_t sm_arch = 0;
+  int cuinfo_cuda_version = 0;  // cuDriverGetVersion() units: major * 1000 + minor * 10
+  int tkinfo_cuda_version = 0;  // cuDriverGetVersion() units: major * 1000 + minor * 10
+  std::string tkinfo_version_str;
+};
+
+[[nodiscard]] inline std::string format_cuda_version(int driver_ver) {
+  if (driver_ver <= 0) return "unknown";
+  const int major = driver_ver / 1000;
+  const int minor = (driver_ver % 1000) / 10;
+  return std::to_string(major) + "." + std::to_string(minor);
+}
+
+// Parse ELF64 EM_CUDA header (EI_ABIVERSION) and NVIDIA SHT_NOTE metadata
+// (.note.nv.cuinfo n_type=0x3e8 and .note.nv.tkinfo n_type=0x7d0) without libelf.
+inline void inspect_cubin_elf(const std::vector<uint8_t>& bytes, CubinElfInfo& out) {
+  out = {};
+  if (bytes.size() < 64u ||
+      bytes[0] != 0x7fu || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' ||
+      bytes[4] != 2u /* ELFCLASS64 */ || bytes[5] != 1u /* ELFDATA2LSB */) {
+    return;
+  }
+  auto rd16 = [&](size_t off) -> uint16_t {
+    uint16_t v = 0;
+    std::memcpy(&v, bytes.data() + off, 2u);
+    return v;
+  };
+  auto rd32 = [&](size_t off) -> uint32_t {
+    uint32_t v = 0;
+    std::memcpy(&v, bytes.data() + off, 4u);
+    return v;
+  };
+  auto rd64 = [&](size_t off) -> uint64_t {
+    uint64_t v = 0;
+    std::memcpy(&v, bytes.data() + off, 8u);
+    return v;
+  };
+
+  constexpr uint16_t kEmCuda = 190u;
+  if (rd16(18u) != kEmCuda) return;
+
+  out.is_elf64_cuda = true;
+  out.os_abi = bytes[7];
+  out.abi_version = bytes[8];
+
+  const uint64_t shoff = rd64(40u);
+  const uint16_t shentsize = rd16(58u);
+  const uint16_t shnum = rd16(60u);
+  if (shoff == 0u || shentsize < 64u || shnum == 0u ||
+      shoff > bytes.size() ||
+      static_cast<uint64_t>(shentsize) * static_cast<uint64_t>(shnum) > bytes.size() - shoff) {
+    return;
+  }
+
+  auto parse_dec_pair = [](std::string_view sv, size_t pos, int& maj, int& min, size_t& end_pos) -> bool {
+    size_t p = pos;
+    int m0 = 0;
+    size_t d0 = 0;
+    while (p < sv.size() && sv[p] >= '0' && sv[p] <= '9' && d0 < 4u) {
+      m0 = m0 * 10 + (sv[p] - '0');
+      ++p;
+      ++d0;
+    }
+    if (d0 == 0u || p >= sv.size() || sv[p] != '.') return false;
+    ++p;
+    int m1 = 0;
+    size_t d1 = 0;
+    while (p < sv.size() && sv[p] >= '0' && sv[p] <= '9' && d1 < 4u) {
+      m1 = m1 * 10 + (sv[p] - '0');
+      ++p;
+      ++d1;
+    }
+    if (d1 == 0u || m0 <= 0 || m0 > 99 || m1 < 0 || m1 > 99) return false;
+    maj = m0;
+    min = m1;
+    end_pos = p;
+    return true;
+  };
+
+  for (uint16_t si = 0; si < shnum; ++si) {
+    const size_t sh = static_cast<size_t>(shoff + static_cast<uint64_t>(si) * shentsize);
+    const uint32_t sh_type = rd32(sh + 4u);
+    if (sh_type != 7u /* SHT_NOTE */) continue;
+    const uint64_t sec_off = rd64(sh + 24u);
+    const uint64_t sec_sz = rd64(sh + 32u);
+    if (sec_off > bytes.size() || sec_sz > bytes.size() - sec_off) continue;
+
+    size_t cur = static_cast<size_t>(sec_off);
+    const size_t sec_end = static_cast<size_t>(sec_off + sec_sz);
+    while (cur + 12u <= sec_end) {
+      const uint32_t namesz = rd32(cur + 0u);
+      const uint32_t descsz = rd32(cur + 4u);
+      const uint32_t ntype = rd32(cur + 8u);
+      cur += 12u;
+      const size_t aligned_name = (static_cast<size_t>(namesz) + 3u) & ~size_t{3u};
+      const size_t aligned_desc = (static_cast<size_t>(descsz) + 3u) & ~size_t{3u};
+      if (aligned_name < namesz || aligned_desc < descsz ||
+          aligned_name > sec_end - cur ||
+          aligned_desc > sec_end - cur - aligned_name) {
+        break;
+      }
+      const size_t name_off = cur;
+      const size_t desc_off = cur + aligned_name;
+      cur = desc_off + aligned_desc;
+
+      std::string_view owner(reinterpret_cast<const char*>(bytes.data() + name_off), namesz);
+      while (!owner.empty() && owner.back() == '\0') owner.remove_suffix(1u);
+      if (owner != "NVIDIA Corp") continue;
+
+      if (ntype == 0x03e8u /* .note.nv.cuinfo */ && descsz >= 6u) {
+        // Payload layout: uint16_t[4] = { version, sm_arch (e.g. 86/121), toolkit_x10 (e.g. 126/130), pad }.
+        const uint16_t sm_val = rd16(desc_off + 2u);
+        const uint16_t tk_x10 = rd16(desc_off + 4u);
+        if (sm_val > 0u) out.sm_arch = sm_val;
+        if (tk_x10 >= 10u) {
+          const int maj = static_cast<int>(tk_x10 / 10u);
+          const int min = static_cast<int>(tk_x10 % 10u);
+          out.cuinfo_cuda_version = maj * 1000 + min * 10;
+        }
+      } else if (ntype == 0x07d0u /* .note.nv.tkinfo */ && descsz > 0u) {
+        const std::string_view desc(reinterpret_cast<const char*>(bytes.data() + desc_off), descsz);
+        // Look for "V<major>.<minor>[.<patch>]" token (e.g. "V13.0.88") and/or "release <major>.<minor>".
+        for (size_t i = 0; i < desc.size(); ++i) {
+          if (desc[i] == 'V' &&
+              (i == 0u || desc[i - 1u] == ' ' || desc[i - 1u] == ',' || desc[i - 1u] == '\0')) {
+            int maj = 0, min = 0;
+            size_t ep = 0;
+            if (parse_dec_pair(desc, i + 1u, maj, min, ep)) {
+              const int v = maj * 1000 + min * 10;
+              if (v > out.tkinfo_cuda_version) out.tkinfo_cuda_version = v;
+              size_t str_end = ep;
+              if (str_end < desc.size() && desc[str_end] == '.') {
+                ++str_end;
+                while (str_end < desc.size() && desc[str_end] >= '0' && desc[str_end] <= '9') {
+                  ++str_end;
+                }
+              }
+              out.tkinfo_version_str.assign(desc.data() + i, str_end - i);
+            }
+          }
+        }
+        constexpr std::string_view kRel = "release ";
+        size_t rpos = desc.find(kRel);
+        if (rpos != std::string_view::npos) {
+          int maj = 0, min = 0;
+          size_t ep = 0;
+          if (parse_dec_pair(desc, rpos + kRel.size(), maj, min, ep)) {
+            const int v = maj * 1000 + min * 10;
+            if (v > out.tkinfo_cuda_version) out.tkinfo_cuda_version = v;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Pre-flight ELF64 EM_CUDA ABI / toolkit compatibility check before cuModuleLoadData.
+// Prevents driver SIGSEGV when loading a newer-ABI cubin (e.g. CUDA 13.0 ABI v8)
+// on an older NVIDIA driver (e.g. CUDA 12.6 / cuDriverGetVersion() == 12060).
+[[nodiscard]] inline bool validate_cubin_driver_compat(
+    const std::vector<uint8_t>& bytes,
+    int driver_version,
+    std::string_view label,
+    std::string& err) {
+  if (driver_version <= 0) return true;
+  CubinElfInfo info{};
+  inspect_cubin_elf(bytes, info);
+  if (!info.is_elf64_cuda) return true;
+
+  int req_ver = std::max(info.cuinfo_cuda_version, info.tkinfo_cuda_version);
+  if (info.abi_version >= 8u && req_ver < 13000) {
+    req_ver = 13000;
+  }
+
+  const bool abi_too_new = (info.abi_version >= 8u && driver_version < 13000);
+  const bool toolkit_too_new = (req_ver > 0 && req_ver > driver_version);
+  if (!abi_too_new && !toolkit_too_new) return true;
+
+  const std::string drv_str = format_cuda_version(driver_version);
+  const std::string req_str = format_cuda_version(req_ver > 0 ? req_ver : 13000);
+  err = "Catalyst-CUDA: cubin '" + std::string(label) + "' requires CUDA " + req_str +
+        " (ELF ABI v" + std::to_string(info.abi_version);
+  if (info.sm_arch > 0u) {
+    err += ", sm_" + std::to_string(info.sm_arch);
+  }
+  if (!info.tkinfo_version_str.empty()) {
+    err += ", " + info.tkinfo_version_str;
+  }
+  err += "), which is newer than the installed NVIDIA driver CUDA " + drv_str +
+         " (cuDriverGetVersion=" + std::to_string(driver_version) +
+         "); aborting before cuModuleLoadData to avoid a driver crash. "
+         "Rebuild the .cubin with nvcc <= CUDA " + drv_str +
+         " or update your NVIDIA driver to >= CUDA " + req_str + ".";
+  return false;
+}
+
+[[nodiscard]] inline bool alloc_aligned_host_pageable(
+    size_t bytes, CudaHostBuffer& out, std::string& err) {
+  out = {};
+  const size_t alloc_sz = std::max<size_t>(bytes, 256u);
+  void* p = nullptr;
+#if defined(_WIN32)
+  p = ::_aligned_malloc(alloc_sz, 4096u);
+  if (!p) {
+    err = "Catalyst-CUDA: _aligned_malloc(" + std::to_string(alloc_sz) + " B) failed";
+    return false;
+  }
+#else
+  if (const int rc = ::posix_memalign(&p, 4096u, alloc_sz); rc != 0 || !p) {
+    err = "Catalyst-CUDA: posix_memalign(" + std::to_string(alloc_sz) +
+          " B) failed rc=" + std::to_string(rc);
+    return false;
+  }
+#endif
+  out.ptr = p;
+  out.size = alloc_sz;
+  return true;
+}
+
+inline void free_aligned_host_pageable(CudaHostBuffer& buf) noexcept {
+  if (buf.ptr) {
+#if defined(_WIN32)
+    ::_aligned_free(buf.ptr);
+#else
+    std::free(buf.ptr);
+#endif
+  }
+  buf = {};
+}
+
+// Pure-CPU background staging thread for pinned host bounce buffers.
+// Never invokes CUDA APIs (zero CUcontext contention): only executes FIFO memcpy
+// from pageable host layer slabs into pinned bounce slots so the main thread can
+// overlap CPU staging with async PCIe H2D DMA and GPU compute.
+class OffloadBounceStager {
+ public:
+  struct CopyTask {
+    int32_t bounce_idx = -1;
+    void* dst = nullptr;
+    const void* src = nullptr;
+    size_t bytes = 0u;
+  };
+
+  OffloadBounceStager() = default;
+  ~OffloadBounceStager() { stop(); }
+
+  OffloadBounceStager(const OffloadBounceStager&) = delete;
+  OffloadBounceStager& operator=(const OffloadBounceStager&) = delete;
+
+  void start(int32_t num_slots) {
+    stop();
+    if (num_slots <= 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    slot_copying_.assign(static_cast<size_t>(num_slots), 0u);
+    slot_copied_.assign(static_cast<size_t>(num_slots), 0u);
+    copied_count_.store(0u, std::memory_order_release);
+    stop_ = false;
+    worker_ = std::thread([this]() { run_loop(); });
+  }
+
+  void stop() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+      queue_.clear();
+    }
+    cv_work_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    std::lock_guard<std::mutex> lk(mu_);
+    slot_copying_.clear();
+    slot_copied_.clear();
+    copied_count_.store(0u, std::memory_order_release);
+  }
+
+  [[nodiscard]] bool running() const noexcept { return worker_.joinable(); }
+
+  void submit(int32_t bounce_idx, void* dst, const void* src, size_t bytes) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      const size_t bi = static_cast<size_t>(bounce_idx);
+      slot_copying_[bi] = 1u;
+      slot_copied_[bi] = 0u;
+      queue_.push_back(CopyTask{bounce_idx, dst, src, bytes});
+    }
+    cv_work_.notify_one();
+  }
+
+  [[nodiscard]] uint32_t copied_count() const noexcept {
+    return copied_count_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] bool try_consume_copied(int32_t bounce_idx) noexcept {
+    if (copied_count_.load(std::memory_order_acquire) == 0u) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t bi = static_cast<size_t>(bounce_idx);
+    if (bi >= slot_copied_.size() || !slot_copied_[bi]) return false;
+    slot_copied_[bi] = 0u;
+    copied_count_.fetch_sub(1u, std::memory_order_acq_rel);
+    return true;
+  }
+
+  void wait_copied(int32_t bounce_idx) noexcept {
+    std::unique_lock<std::mutex> lk(mu_);
+    const size_t bi = static_cast<size_t>(bounce_idx);
+    cv_done_.wait(lk, [&]() {
+      return bi >= slot_copied_.size() || slot_copied_[bi] != 0u || stop_;
+    });
+  }
+
+  void wait_all_idle() noexcept {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&]() {
+      if (!queue_.empty()) return false;
+      for (uint8_t c : slot_copying_) {
+        if (c != 0u) return false;
+      }
+      return true;
+    });
+  }
+
+  void reset_copied_flags() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::fill(slot_copied_.begin(), slot_copied_.end(), 0u);
+    copied_count_.store(0u, std::memory_order_release);
+  }
+
+ private:
+  void run_loop() {
+    for (;;) {
+      CopyTask task{};
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_work_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+        if (stop_ && queue_.empty()) return;
+        task = queue_.front();
+        queue_.pop_front();
+      }
+      if (task.bytes > 0u && task.dst && task.src) {
+        std::memcpy(task.dst, task.src, task.bytes);
+      }
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t bi = static_cast<size_t>(task.bounce_idx);
+        if (bi < slot_copying_.size()) {
+          slot_copying_[bi] = 0u;
+          if (!stop_) {
+            slot_copied_[bi] = 1u;
+            copied_count_.fetch_add(1u, std::memory_order_acq_rel);
+          }
+        }
+      }
+      cv_done_.notify_all();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_work_;
+  std::condition_variable cv_done_;
+  std::deque<CopyTask> queue_;
+  std::vector<uint8_t> slot_copying_;
+  std::vector<uint8_t> slot_copied_;
+  std::atomic<uint32_t> copied_count_{0u};
+  bool stop_ = false;
+  std::thread worker_;
+};
+
+// Reusable pinned-bounce pipeline coordinator shared between MuseGlimmerEngine
+// and GPU-less unit tests. All GPU/DMA callbacks run strictly on the caller thread;
+// OffloadBounceStager executes pure-CPU memcpy in parallel on its worker thread.
+enum class BounceSlotState : uint8_t { Idle = 0, Copying = 1, DmaInFlight = 2 };
+
+struct BouncePendingJob {
+  int32_t visit_p = 0;
+  int32_t ring_slot = 0;
+  int32_t layer = 0;
+  int32_t bounce_slot = 0;
+};
+
+template <int32_t kMaxBounceSlots>
+class OffloadBounceCoordinator {
+ public:
+  void init(int32_t bounce_slots) {
+    shutdown();
+    bounce_slots_ = std::clamp<int32_t>(bounce_slots, 0, kMaxBounceSlots);
+    states_.fill(BounceSlotState::Idle);
+    pending_.clear();
+    if (bounce_slots_ > 0) {
+      stager_.start(bounce_slots_);
+    }
+  }
+
+  void shutdown() noexcept {
+    stager_.stop();
+    pending_.clear();
+    states_.fill(BounceSlotState::Idle);
+    bounce_slots_ = 0;
+  }
+
+  [[nodiscard]] int32_t bounce_slots() const noexcept { return bounce_slots_; }
+  [[nodiscard]] bool has_pending() const noexcept { return !pending_.empty(); }
+
+  // Drain any completed CPU bounce copies into async H2D DMAs in strict FIFO order.
+  // issue_dma(ring_slot, layer, bounce_slot, err) must enqueue H2D + record h2d_done[bounce_slot] + ready[ring_slot].
+  template <typename IssueDmaFn>
+  [[nodiscard]] bool pump_ready(
+      IssueDmaFn&& issue_dma, std::vector<uint8_t>& dma_enqueued, std::string& err) {
+    if (bounce_slots_ <= 0 || pending_.empty()) return true;
+    while (!pending_.empty()) {
+      const BouncePendingJob job = pending_.front();
+      if (!stager_.try_consume_copied(job.bounce_slot)) break;
+      pending_.pop_front();
+      if (!issue_dma(job.ring_slot, job.layer, job.bounce_slot, err)) {
+        return false;
+      }
+      states_[static_cast<size_t>(job.bounce_slot)] = BounceSlotState::DmaInFlight;
+      if (job.visit_p >= 0 && static_cast<size_t>(job.visit_p) < dma_enqueued.size()) {
+        dma_enqueued[static_cast<size_t>(job.visit_p)] = 1u;
+      }
+    }
+    return true;
+  }
+
+  // Schedule a pageable layer copy into bounce_slot = visit_p % B, overlapping with in-flight DMAs.
+  // wait_h2d_done(bounce_slot, err) waits only for the prior DMA reading from bounce_slot to finish.
+  template <typename IssueDmaFn, typename WaitH2dDoneFn>
+  [[nodiscard]] bool schedule_copy(
+      int32_t visit_p,
+      int32_t ring_slot,
+      int32_t layer,
+      void* bounce_dst,
+      const void* pageable_src,
+      size_t bytes,
+      IssueDmaFn&& issue_dma,
+      WaitH2dDoneFn&& wait_h2d_done,
+      std::vector<uint8_t>& dma_enqueued,
+      std::string& err) {
+    if (bounce_slots_ <= 0) return false;
+    const int32_t b = visit_p % bounce_slots_;
+    const size_t bi = static_cast<size_t>(b);
+    if (!pump_ready(issue_dma, dma_enqueued, err)) return false;
+
+    while (states_[bi] == BounceSlotState::Copying) {
+      if (pending_.empty()) break;
+      stager_.wait_copied(pending_.front().bounce_slot);
+      if (!pump_ready(issue_dma, dma_enqueued, err)) return false;
+    }
+    if (states_[bi] == BounceSlotState::DmaInFlight) {
+      if (!wait_h2d_done(b, err)) return false;
+      states_[bi] = BounceSlotState::Idle;
+    }
+    states_[bi] = BounceSlotState::Copying;
+    pending_.push_back(BouncePendingJob{visit_p, ring_slot, layer, b});
+    stager_.submit(b, bounce_dst, pageable_src, bytes);
+    return true;
+  }
+
+  // Ensure visit_p's DMA has been submitted to copy_stream_ before compute_stream_ waits on ready_ev.
+  template <typename IssueDmaFn>
+  [[nodiscard]] bool ensure_enqueued(
+      int32_t visit_p, IssueDmaFn&& issue_dma, std::vector<uint8_t>& dma_enqueued, std::string& err) {
+    if (bounce_slots_ <= 0) return true;
+    const size_t pi = static_cast<size_t>(visit_p);
+    while (pi < dma_enqueued.size() && !dma_enqueued[pi]) {
+      if (!pump_ready(issue_dma, dma_enqueued, err)) return false;
+      if (dma_enqueued[pi]) break;
+      if (pending_.empty()) {
+        err = "Catalyst-CUDA: internal bounce coordinator missing pending DMA for visit";
+        return false;
+      }
+      stager_.wait_copied(pending_.front().bounce_slot);
+    }
+    return true;
+  }
+
+  // Called on abnormal abort after synchronizing GPU streams to restore clean Idle state.
+  void reset_after_abort() noexcept {
+    if (bounce_slots_ <= 0) return;
+    stager_.wait_all_idle();
+    stager_.reset_copied_flags();
+    pending_.clear();
+    states_.fill(BounceSlotState::Idle);
+  }
+
+ private:
+  int32_t bounce_slots_ = 0;
+  std::array<BounceSlotState, kMaxBounceSlots> states_{};
+  std::deque<BouncePendingJob> pending_;
+  OffloadBounceStager stager_;
+};
+
 }  // namespace detail
 
 class CudaRuntime {
@@ -285,6 +786,7 @@ class CudaRuntime {
         !sym(cuEventCreate_, "cuEventCreate") ||
         !sym(cuEventDestroy_, "cuEventDestroy_v2") ||
         !sym(cuEventRecord_, "cuEventRecord") ||
+        !sym(cuEventSynchronize_, "cuEventSynchronize") ||
         !sym(cuStreamWaitEvent_, "cuStreamWaitEvent") ||
         !sym(cuModuleLoadData_, "cuModuleLoadData") ||
         !sym(cuModuleUnload_, "cuModuleUnload") ||
@@ -305,6 +807,7 @@ class CudaRuntime {
     auto opt_sym = [&](auto& fn, const char* name) {
       fn = reinterpret_cast<std::decay_t<decltype(fn)>>(::dlsym(dl_, name));
     };
+    opt_sym(cuDriverGetVersion_, "cuDriverGetVersion");
     opt_sym(cuLaunchKernelEx_, "cuLaunchKernelEx");
     opt_sym(cuMemGetAllocationGranularity_, "cuMemGetAllocationGranularity");
     opt_sym(cuMemAddressReserve_, "cuMemAddressReserve");
@@ -319,6 +822,10 @@ class CudaRuntime {
       err = "Catalyst-CUDA: cuInit failed rc=" + std::to_string(rc);
       shutdown();
       return false;
+    }
+    driver_version_ = 0;
+    if (cuDriverGetVersion_) {
+      (void)cuDriverGetVersion_(&driver_version_);
     }
     int count = 0;
     if (const CUresult rc = cuDeviceGetCount_(&count); rc != kCudaSuccess || count <= 0) {
@@ -401,6 +908,7 @@ class CudaRuntime {
   [[nodiscard]] int sm_count() const noexcept { return sm_count_; }
   [[nodiscard]] int cc_major() const noexcept { return cc_major_; }
   [[nodiscard]] int cc_minor() const noexcept { return cc_minor_; }
+  [[nodiscard]] int driver_version() const noexcept { return driver_version_; }
   [[nodiscard]] int warp_size() const noexcept { return warp_size_; }
   [[nodiscard]] bool is_unified_memory() const noexcept { return integrated_ != 0; }
   [[nodiscard]] size_t total_vram_bytes() const noexcept { return total_vram_bytes_; }
@@ -507,6 +1015,9 @@ class CudaRuntime {
       return false;
     }
 
+    if (!detail::validate_cubin_driver_compat(bytes, driver_version_, path, err)) {
+      return false;
+    }
     std::vector<std::string> syms;
     if (!detail::parse_cubin_kernel_symbols(bytes, syms, err)) {
       return false;
@@ -691,6 +1202,19 @@ class CudaRuntime {
     }
     if (const CUresult rc = cuEventRecord_(ev, s); rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuEventRecord failed rc=" + std::to_string(rc);
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool synchronize_event(CUevent ev, std::string& err) {
+    if (!ev) return true;
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    if (const CUresult rc = cuEventSynchronize_(ev); rc != kCudaSuccess) {
+      err = "Catalyst-CUDA: cuEventSynchronize failed rc=" + std::to_string(rc);
       return false;
     }
     return true;
@@ -909,6 +1433,7 @@ class CudaRuntime {
   int integrated_ = 0;
   int cc_major_ = 0;
   int cc_minor_ = 0;
+  int driver_version_ = 0;
   int max_optin_smem_ = 0;
   size_t total_vram_bytes_ = 0;
   size_t free_vram_bytes_ = 0;
@@ -919,6 +1444,7 @@ class CudaRuntime {
   bool pdl_disabled_ = false;
 
   CUresult (*cuInit_)(unsigned int) = nullptr;
+  CUresult (*cuDriverGetVersion_)(int*) = nullptr;
   CUresult (*cuDeviceGetCount_)(int*) = nullptr;
   CUresult (*cuDeviceGet_)(CUdevice*, int) = nullptr;
   CUresult (*cuDeviceGetName_)(char*, int, CUdevice) = nullptr;
@@ -941,6 +1467,7 @@ class CudaRuntime {
   CUresult (*cuEventCreate_)(CUevent*, unsigned int) = nullptr;
   CUresult (*cuEventDestroy_)(CUevent) = nullptr;
   CUresult (*cuEventRecord_)(CUevent, CUstream) = nullptr;
+  CUresult (*cuEventSynchronize_)(CUevent) = nullptr;
   CUresult (*cuStreamWaitEvent_)(CUstream, CUevent, unsigned int) = nullptr;
   CUresult (*cuModuleLoadData_)(CUmodule*, const void*) = nullptr;
   CUresult (*cuModuleUnload_)(CUmodule) = nullptr;
