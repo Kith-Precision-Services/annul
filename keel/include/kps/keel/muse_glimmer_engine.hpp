@@ -26818,7 +26818,11 @@ class MuseGlimmerEngine {
         const int32_t max_seg = is_full ? S : sched.max_win_seg_len;
         if (!burst.emit(
                 k_.vis_attn_f32,
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                static_cast<uint32_t>((max_seg + 31) / 32),
+#else
                 static_cast<uint32_t>((max_seg + 3) / 4),
+#endif
                 static_cast<uint32_t>(H),
                 static_cast<uint32_t>(n_segs),
                 128u, 1u, 1u,

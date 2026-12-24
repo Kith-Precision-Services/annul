@@ -7467,6 +7467,441 @@ void run_metal_fitq2_sg_tg_parity_test(const char* hsaco_env) {
 #endif
 }
 
+void run_metal_vision_parity_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+  else assert(mod.load_default_directory(dev, err));
+
+  auto must_resolve = [&](const char* name) -> const catalyst_metal::MetalKernelInfo* {
+    const catalyst_metal::MetalKernelInfo* k = nullptr;
+    assert(mod.resolve(name, k, err));
+    return k;
+  };
+  const auto* k_gemm = must_resolve("k_muse_vis_bf16_wmma64");
+  const auto* k_pos_ln = must_resolve("k_muse_vis_pos_ln_gather_bf16");
+  const auto* k_ln = must_resolve("k_muse_vis_layernorm_bf16");
+  const auto* k_rope = must_resolve("k_muse_vis_rope2d_f32");
+  const auto* k_attn = must_resolve("k_muse_vis_attn_f32");
+  const auto* k_unperm = must_resolve("k_muse_vis_unperm_ln_shuffle_bf16");
+  const auto* k_rms = must_resolve("k_muse_vis_rmsnorm_f32");
+  const auto* k_scatter = must_resolve("k_muse_scatter_rows_f32");
+
+  auto bf16_to_f32 = [](uint16_t h) -> float {
+    const uint32_t u = static_cast<uint32_t>(h) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4u);
+    return f;
+  };
+  auto f32_to_bf16 = [](float v) -> uint16_t { return muse_vision::f32_to_bf16_rn(v); };
+  auto gelu_ref = [](float x) -> float {
+    if (x > 10.0f) return x;
+    if (x < -10.0f) return 0.0f;
+    return 0.5f * x * (1.0f + std::erff(x * 0.70710678118654752440f));
+  };
+  auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki, const void* arg, size_t sz,
+                   uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx_t) {
+    catalyst_metal::MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    assert(mb.push(*ki, gx, gy, gz, bx_t, 1, 1, arg, sz, true, err));
+    assert(mb.submit_and_wait(err));
+  };
+  auto alloc_copy = [&](const void* src, size_t bytes) -> catalyst_metal::MetalUmaAlloc {
+    catalyst_metal::MetalUmaAlloc b{};
+    assert(dev.alloc_shared(bytes, b, err));
+    if (src != nullptr && bytes > 0u) std::memcpy(b.host_ptr, src, bytes);
+    return b;
+  };
+  auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+    assert(a.size() == b.size());
+    float d = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs(a[i] - b[i]));
+    return d;
+  };
+
+  DetRng rng(20261224ull);
+  auto rand_f = [&](float lo, float hi) -> float {
+    const float u = static_cast<float>(rng.next_u64() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+    return lo + (hi - lo) * u;
+  };
+
+  // 1. k_muse_vis_bf16_wmma64 (aligned, tail M/N, odd unaligned K, bias, GELU, residual, BF16 out, BF16 range > FP16 max)
+  {
+    struct GemmArgs {
+      uint64_t x, w, bias, out_f32, out_bf16;
+      int32_t M, N, K, add_res, act_gelu;
+    };
+    struct Case { int32_t M, N, K, use_bias, out_f32, out_bf16, add_res, act_gelu; float scale; };
+    const Case cases[] = {
+        {128, 128, 128, 0, 1, 0, 0, 0, 0.5f},
+        {71,  77,  96,  1, 1, 1, 1, 1, 1.0f},
+        {19,  23,  37,  1, 0, 1, 0, 1, 1.5f},
+        {9,   13,  16,  0, 1, 0, 0, 0, 2500.0f},  // products ~ 1e7 >> FP16 max (65504)
+        {17,  11,  64,  0, 1, 1, 0, 1, 1e-4f},    // tiny values << FP16 min normal (6e-5)
+    };
+    for (const auto& tc : cases) {
+      std::vector<uint16_t> x(static_cast<size_t>(tc.M) * tc.K);
+      std::vector<uint16_t> w(static_cast<size_t>(tc.N) * tc.K);
+      std::vector<uint16_t> b(static_cast<size_t>(tc.N), 0u);
+      std::vector<float> init_res(static_cast<size_t>(tc.M) * tc.N, 0.0f);
+      for (auto& v : x) v = f32_to_bf16(rand_f(-tc.scale, tc.scale));
+      for (auto& v : w) v = f32_to_bf16(rand_f(-tc.scale, tc.scale));
+      if (tc.use_bias) for (auto& v : b) v = f32_to_bf16(rand_f(-2.0f, 2.0f));
+      if (tc.add_res) for (auto& v : init_res) v = rand_f(-3.0f, 3.0f);
+      // Force exact GELU boundary coverage on case 1.
+      if (tc.M == 71) {
+        const float edges[] = {-12.0f, -10.01f, -5.0f, -1.0f, 0.0f, 1.0f, 5.0f, 10.01f, 12.0f};
+        for (int32_t i = 0; i < 9; ++i) b[i] = f32_to_bf16(edges[i]);
+      }
+
+      std::vector<float> ref_f32(static_cast<size_t>(tc.M) * tc.N, 0.0f);
+      std::vector<float> ref_bf_f(static_cast<size_t>(tc.M) * tc.N, 0.0f);
+      for (int32_t m = 0; m < tc.M; ++m) {
+        for (int32_t n = 0; n < tc.N; ++n) {
+          float acc = 0.0f;
+          for (int32_t k = 0; k < tc.K; ++k) {
+            acc = std::fma(bf16_to_f32(x[m * tc.K + k]), bf16_to_f32(w[n * tc.K + k]), acc);
+          }
+          float v = acc + (tc.use_bias ? bf16_to_f32(b[n]) : 0.0f);
+          if (tc.act_gelu) v = gelu_ref(v);
+          const float res = (tc.out_f32 && tc.add_res) ? (init_res[m * tc.N + n] + v) : v;
+          ref_f32[m * tc.N + n] = res;
+          ref_bf_f[m * tc.N + n] = bf16_to_f32(f32_to_bf16(res));
+        }
+      }
+
+      auto bx = alloc_copy(x.data(), x.size() * 2u);
+      auto bw = alloc_copy(w.data(), w.size() * 2u);
+      auto bb = tc.use_bias ? alloc_copy(b.data(), b.size() * 2u) : catalyst_metal::MetalUmaAlloc{};
+      auto bof = tc.out_f32 ? alloc_copy(init_res.data(), init_res.size() * 4u) : catalyst_metal::MetalUmaAlloc{};
+      auto bob = tc.out_bf16 ? alloc_copy(nullptr, ref_bf_f.size() * 2u) : catalyst_metal::MetalUmaAlloc{};
+      if (tc.out_bf16) std::memset(bob.host_ptr, 0, bob.size);
+
+      GemmArgs ga{bx.gpu_addr, bw.gpu_addr, bb.gpu_addr, bof.gpu_addr, bob.gpu_addr,
+                  tc.M, tc.N, tc.K, tc.add_res, tc.act_gelu};
+      run_k(k_gemm, &ga, sizeof(ga), static_cast<uint32_t>((tc.N + 63) / 64),
+            static_cast<uint32_t>((tc.M + 63) / 64), 1u, 128u);
+
+      if (tc.out_f32) {
+        std::vector<float> got(ref_f32.size());
+        std::memcpy(got.data(), bof.host_ptr, got.size() * 4u);
+        assert(vec_cosine_f32(got, ref_f32) > 0.999999);
+        const float rel_tol = (tc.scale > 10.0f) ? (tc.scale * tc.scale * 1e-4f) : 1e-3f;
+        assert(max_abs_diff(got, ref_f32) < rel_tol);
+      }
+      if (tc.out_bf16) {
+        const auto* bp = static_cast<const uint16_t*>(bob.host_ptr);
+        std::vector<float> got_bf(ref_bf_f.size());
+        for (size_t i = 0; i < got_bf.size(); ++i) got_bf[i] = bf16_to_f32(bp[i]);
+        assert(vec_cosine_f32(got_bf, ref_bf_f) > 0.99995);
+      }
+      dev.free_shared(bx);
+      dev.free_shared(bw);
+      if (tc.use_bias) dev.free_shared(bb);
+      if (tc.out_f32) dev.free_shared(bof);
+      if (tc.out_bf16) dev.free_shared(bob);
+    }
+  }
+
+  // 2. k_muse_vis_pos_ln_gather_bf16 (non-multiple D=313, non-identity window gather, 4-tap bilinear)
+  {
+    struct Args {
+      uint64_t patch, pos_tbl, pos_idx, pos_w, win_idx, ln_w, ln_b, out_h, out_n;
+      int32_t S, D;
+      float eps;
+    };
+    const int32_t S = 19, D = 313, P_ROWS = 64;
+    const float eps = 1e-5f;
+    std::vector<float> patch(static_cast<size_t>(S) * D);
+    std::vector<uint16_t> pos_tbl(static_cast<size_t>(P_ROWS) * D);
+    std::vector<int32_t> pos_idx(static_cast<size_t>(S) * 4u);
+    std::vector<float> pos_w(static_cast<size_t>(S) * 4u);
+    std::vector<int32_t> win_idx(static_cast<size_t>(S));
+    std::vector<uint16_t> ln_w(static_cast<size_t>(D)), ln_b(static_cast<size_t>(D));
+    for (auto& v : patch) v = rand_f(-2.0f, 2.0f);
+    for (auto& v : pos_tbl) v = f32_to_bf16(rand_f(-0.5f, 0.5f));
+    for (int32_t s = 0; s < S; ++s) {
+      win_idx[s] = (s * 7 + 3) % S;
+      for (int32_t t = 0; t < 4; ++t) {
+        pos_idx[s * 4 + t] = static_cast<int32_t>(rng.next_u64() % P_ROWS);
+        pos_w[s * 4 + t] = (t == 3 && (s & 1)) ? 0.0f : rand_f(0.0f, 0.5f);
+      }
+    }
+    for (int32_t c = 0; c < D; ++c) {
+      ln_w[c] = f32_to_bf16(rand_f(0.5f, 1.5f));
+      ln_b[c] = f32_to_bf16(rand_f(-0.3f, 0.3f));
+    }
+    std::vector<float> ref_h(static_cast<size_t>(S) * D), ref_n(static_cast<size_t>(S) * D);
+    for (int32_t dst = 0; dst < S; ++dst) {
+      const int32_t orig = win_idx[dst];
+      double sum = 0.0, sq = 0.0;
+      for (int32_t c = 0; c < D; ++c) {
+        float pe = 0.0f;
+        for (int32_t t = 0; t < 4; ++t) {
+          pe += pos_w[orig * 4 + t] * bf16_to_f32(pos_tbl[pos_idx[orig * 4 + t] * D + c]);
+        }
+        const float x = patch[orig * D + c] + pe;
+        ref_h[dst * D + c] = x;
+        sum += x;
+        sq += static_cast<double>(x) * x;
+      }
+      const float mean = static_cast<float>(sum / D);
+      const float inv = 1.0f / std::sqrt(std::max(0.0f, static_cast<float>(sq / D) - mean * mean) + eps);
+      for (int32_t c = 0; c < D; ++c) {
+        const float y = (ref_h[dst * D + c] - mean) * inv * bf16_to_f32(ln_w[c]) + bf16_to_f32(ln_b[c]);
+        ref_n[dst * D + c] = bf16_to_f32(f32_to_bf16(y));
+      }
+    }
+    auto bp = alloc_copy(patch.data(), patch.size() * 4u);
+    auto bpt = alloc_copy(pos_tbl.data(), pos_tbl.size() * 2u);
+    auto bpi = alloc_copy(pos_idx.data(), pos_idx.size() * 4u);
+    auto bpw = alloc_copy(pos_w.data(), pos_w.size() * 4u);
+    auto bwi = alloc_copy(win_idx.data(), win_idx.size() * 4u);
+    auto blw = alloc_copy(ln_w.data(), ln_w.size() * 2u);
+    auto blb = alloc_copy(ln_b.data(), ln_b.size() * 2u);
+    auto boh = alloc_copy(nullptr, ref_h.size() * 4u);
+    auto bon = alloc_copy(nullptr, ref_n.size() * 2u);
+    Args ga{bp.gpu_addr, bpt.gpu_addr, bpi.gpu_addr, bpw.gpu_addr, bwi.gpu_addr,
+            blw.gpu_addr, blb.gpu_addr, boh.gpu_addr, bon.gpu_addr, S, D, eps};
+    run_k(k_pos_ln, &ga, sizeof(ga), static_cast<uint32_t>(S), 1u, 1u, 256u);
+    std::vector<float> got_h(ref_h.size()), got_n(ref_n.size());
+    std::memcpy(got_h.data(), boh.host_ptr, got_h.size() * 4u);
+    const auto* np = static_cast<const uint16_t*>(bon.host_ptr);
+    for (size_t i = 0; i < got_n.size(); ++i) got_n[i] = bf16_to_f32(np[i]);
+    assert(max_abs_diff(got_h, ref_h) < 1e-5f);
+    assert(vec_cosine_f32(got_n, ref_n) > 0.99999);
+    for (auto* b : {&bp, &bpt, &bpi, &bpw, &bwi, &blw, &blb, &boh, &bon}) dev.free_shared(*b);
+  }
+
+  // 3. k_muse_vis_layernorm_bf16 (D=1536 and odd D=263)
+  for (int32_t D : {1536, 263}) {
+    struct Args { uint64_t in, lw, lb, out; int32_t S, D; float eps; };
+    const int32_t S = 17;
+    const float eps = 1e-5f;
+    std::vector<float> in(static_cast<size_t>(S) * D), ref(static_cast<size_t>(S) * D);
+    std::vector<uint16_t> lw(static_cast<size_t>(D)), lb(static_cast<size_t>(D));
+    for (auto& v : in) v = rand_f(-3.0f, 3.0f);
+    for (int32_t c = 0; c < D; ++c) { lw[c] = f32_to_bf16(rand_f(0.2f, 1.8f)); lb[c] = f32_to_bf16(rand_f(-0.4f, 0.4f)); }
+    for (int32_t r = 0; r < S; ++r) {
+      double sum = 0.0, sq = 0.0;
+      for (int32_t c = 0; c < D; ++c) { const float x = in[r * D + c]; sum += x; sq += static_cast<double>(x) * x; }
+      const float mean = static_cast<float>(sum / D);
+      const float inv = 1.0f / std::sqrt(std::max(0.0f, static_cast<float>(sq / D) - mean * mean) + eps);
+      for (int32_t c = 0; c < D; ++c) {
+        ref[r * D + c] = bf16_to_f32(f32_to_bf16((in[r * D + c] - mean) * inv * bf16_to_f32(lw[c]) + bf16_to_f32(lb[c])));
+      }
+    }
+    auto bi = alloc_copy(in.data(), in.size() * 4u);
+    auto blw = alloc_copy(lw.data(), lw.size() * 2u);
+    auto blb = alloc_copy(lb.data(), lb.size() * 2u);
+    auto bo = alloc_copy(nullptr, ref.size() * 2u);
+    Args ga{bi.gpu_addr, blw.gpu_addr, blb.gpu_addr, bo.gpu_addr, S, D, eps};
+    run_k(k_ln, &ga, sizeof(ga), static_cast<uint32_t>(S), 1u, 1u, 256u);
+    std::vector<float> got(ref.size());
+    const auto* op = static_cast<const uint16_t*>(bo.host_ptr);
+    for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(op[i]);
+    assert(vec_cosine_f32(got, ref) > 0.99999);
+    for (auto* b : {&bi, &blw, &blb, &bo}) dev.free_shared(*b);
+  }
+
+  // 4. k_muse_vis_rope2d_f32 using real build_muse_vision_schedule 2D axial tables
+  {
+    struct Args { uint64_t q, k, cos_t, sin_t; int32_t S, H, hd; };
+    auto vcfg = muse_vision::MuseVisionConfig::DefaultGlimmer15();
+    const int32_t gh = 4, gw = 4, S = gh * gw, H = vcfg.num_heads, hd = vcfg.head_dim;
+    const auto sched = muse_vision::build_muse_vision_schedule(gh, gw, vcfg);
+    std::vector<float> q(static_cast<size_t>(S) * H * hd), k(static_cast<size_t>(S) * H * hd);
+    for (auto& v : q) v = rand_f(-1.5f, 1.5f);
+    for (auto& v : k) v = rand_f(-1.5f, 1.5f);
+    std::vector<float> q_ref = q, k_ref = k;
+    const int32_t half_hd = hd / 2;
+    for (int32_t s = 0; s < S; ++s) {
+      for (int32_t h = 0; h < H; ++h) {
+        const size_t base = (static_cast<size_t>(s) * H + h) * hd;
+        const size_t cb = static_cast<size_t>(s) * hd;
+        for (int32_t d = 0; d < half_hd; ++d) {
+          const float c0 = sched.rope_cos[cb + d], s0 = sched.rope_sin[cb + d];
+          const float c1 = sched.rope_cos[cb + d + half_hd], s1 = sched.rope_sin[cb + d + half_hd];
+          const float q0 = q_ref[base + d], q1 = q_ref[base + d + half_hd];
+          q_ref[base + d] = q0 * c0 - q1 * s0;
+          q_ref[base + d + half_hd] = q1 * c1 + q0 * s1;
+          const float k0 = k_ref[base + d], k1 = k_ref[base + d + half_hd];
+          k_ref[base + d] = k0 * c0 - k1 * s0;
+          k_ref[base + d + half_hd] = k1 * c1 + k0 * s1;
+        }
+      }
+    }
+    auto bq = alloc_copy(q.data(), q.size() * 4u);
+    auto bk = alloc_copy(k.data(), k.size() * 4u);
+    auto bc = alloc_copy(sched.rope_cos.data(), sched.rope_cos.size() * 4u);
+    auto bs = alloc_copy(sched.rope_sin.data(), sched.rope_sin.size() * 4u);
+    Args ga{bq.gpu_addr, bk.gpu_addr, bc.gpu_addr, bs.gpu_addr, S, H, hd};
+    run_k(k_rope, &ga, sizeof(ga), static_cast<uint32_t>(S), static_cast<uint32_t>(H), 1u, 64u);
+    std::memcpy(q.data(), bq.host_ptr, q.size() * 4u);
+    std::memcpy(k.data(), bk.host_ptr, k.size() * 4u);
+    assert(max_abs_diff(q, q_ref) < 1e-5f);
+    assert(max_abs_diff(k, k_ref) < 1e-5f);
+    for (auto* b : {&bq, &bk, &bc, &bs}) dev.free_shared(*b);
+  }
+
+  // 5. k_muse_vis_attn_f32 (multi-segment variable lengths spanning BC=32 + length-1 seg, hd=96 and hd=64)
+  for (int32_t hd : {96, 64}) {
+    struct Args { uint64_t q, k, v, cu, out; int32_t H, hd, n_segs; float scale; };
+    const int32_t H = 4;
+    const std::vector<int32_t> cu = {0, 5, 42, 43, 81};
+    const int32_t n_segs = static_cast<int32_t>(cu.size()) - 1;
+    const int32_t S = cu.back();
+    int32_t max_seg = 0;
+    for (int32_t i = 0; i < n_segs; ++i) max_seg = std::max(max_seg, cu[i + 1] - cu[i]);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> q(static_cast<size_t>(S) * H * hd);
+    std::vector<float> k(static_cast<size_t>(S) * H * hd);
+    std::vector<float> v(static_cast<size_t>(S) * H * hd);
+    std::vector<float> ref(static_cast<size_t>(S) * H * hd, 0.0f);
+    for (auto& x : q) x = rand_f(-1.0f, 1.0f);
+    for (auto& x : k) x = rand_f(-1.0f, 1.0f);
+    for (auto& x : v) x = rand_f(-1.0f, 1.0f);
+    for (int32_t seg = 0; seg < n_segs; ++seg) {
+      const int32_t s0 = cu[seg], s1 = cu[seg + 1], slen = s1 - s0;
+      for (int32_t h = 0; h < H; ++h) {
+        for (int32_t qi = s0; qi < s1; ++qi) {
+          std::vector<float> sc(static_cast<size_t>(slen));
+          float mx = -1e30f;
+          for (int32_t r = 0; r < slen; ++r) {
+            const int32_t ki = s0 + r;
+            float dot = 0.0f;
+            for (int32_t d = 0; d < hd; ++d) {
+              dot += q[(static_cast<size_t>(qi) * H + h) * hd + d] *
+                     k[(static_cast<size_t>(ki) * H + h) * hd + d];
+            }
+            sc[r] = dot * scale;
+            mx = std::max(mx, sc[r]);
+          }
+          float l = 0.0f;
+          for (auto& x : sc) { x = std::exp(x - mx); l += x; }
+          for (int32_t d = 0; d < hd; ++d) {
+            float o = 0.0f;
+            for (int32_t r = 0; r < slen; ++r) {
+              o += sc[r] * v[(static_cast<size_t>(s0 + r) * H + h) * hd + d];
+            }
+            ref[(static_cast<size_t>(qi) * H + h) * hd + d] = bf16_to_f32(f32_to_bf16(o / l));
+          }
+        }
+      }
+    }
+    auto bq = alloc_copy(q.data(), q.size() * 4u);
+    auto bk = alloc_copy(k.data(), k.size() * 4u);
+    auto bv = alloc_copy(v.data(), v.size() * 4u);
+    auto bcu = alloc_copy(cu.data(), cu.size() * 4u);
+    auto bo = alloc_copy(nullptr, ref.size() * 2u);
+    Args ga{bq.gpu_addr, bk.gpu_addr, bv.gpu_addr, bcu.gpu_addr, bo.gpu_addr, H, hd, n_segs, scale};
+    run_k(k_attn, &ga, sizeof(ga), static_cast<uint32_t>((max_seg + 31) / 32),
+          static_cast<uint32_t>(H), static_cast<uint32_t>(n_segs), 128u);
+    std::vector<float> got(ref.size());
+    const auto* op = static_cast<const uint16_t*>(bo.host_ptr);
+    for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(op[i]);
+    assert(vec_cosine_f32(got, ref) > 0.99998);
+    for (auto* b : {&bq, &bk, &bv, &bcu, &bo}) dev.free_shared(*b);
+  }
+
+  // 6. k_muse_vis_unperm_ln_shuffle_bf16 (real merged_src_indices, D=259)
+  {
+    struct Args { uint64_t hw, midx, lw, lb, out; int32_t N_m, D; float eps; };
+    auto vcfg = muse_vision::MuseVisionConfig::DefaultGlimmer15();
+    const int32_t gh = 6, gw = 8, S = gh * gw, D = 259;
+    const auto sched = muse_vision::build_muse_vision_schedule(gh, gw, vcfg);
+    const int32_t N_m = sched.num_merged;
+    const float eps = 1e-5f;
+    std::vector<float> hw(static_cast<size_t>(S) * D);
+    std::vector<uint16_t> lw(static_cast<size_t>(D)), lb(static_cast<size_t>(D));
+    std::vector<float> ref(static_cast<size_t>(N_m) * D * 4u, 0.0f);
+    for (auto& v : hw) v = rand_f(-2.5f, 2.5f);
+    for (int32_t c = 0; c < D; ++c) { lw[c] = f32_to_bf16(rand_f(0.4f, 1.6f)); lb[c] = f32_to_bf16(rand_f(-0.2f, 0.2f)); }
+    for (int32_t m = 0; m < N_m; ++m) {
+      for (int32_t k = 0; k < 4; ++k) {
+        const int32_t sr = sched.merged_src_indices[m * 4 + k];
+        double sum = 0.0, sq = 0.0;
+        for (int32_t c = 0; c < D; ++c) { const float x = hw[sr * D + c]; sum += x; sq += static_cast<double>(x) * x; }
+        const float mean = static_cast<float>(sum / D);
+        const float inv = 1.0f / std::sqrt(std::max(0.0f, static_cast<float>(sq / D) - mean * mean) + eps);
+        for (int32_t c = 0; c < D; ++c) {
+          const float y = (hw[sr * D + c] - mean) * inv * bf16_to_f32(lw[c]) + bf16_to_f32(lb[c]);
+          ref[static_cast<size_t>(m) * D * 4 + c * 4 + k] = bf16_to_f32(f32_to_bf16(y));
+        }
+      }
+    }
+    auto bhw = alloc_copy(hw.data(), hw.size() * 4u);
+    auto bms = alloc_copy(sched.merged_src_indices.data(), sched.merged_src_indices.size() * 4u);
+    auto blw = alloc_copy(lw.data(), lw.size() * 2u);
+    auto blb = alloc_copy(lb.data(), lb.size() * 2u);
+    auto bo = alloc_copy(nullptr, ref.size() * 2u);
+    Args ga{bhw.gpu_addr, bms.gpu_addr, blw.gpu_addr, blb.gpu_addr, bo.gpu_addr, N_m, D, eps};
+    run_k(k_unperm, &ga, sizeof(ga), static_cast<uint32_t>(N_m), 4u, 1u, 256u);
+    std::vector<float> got(ref.size());
+    const auto* op = static_cast<const uint16_t*>(bo.host_ptr);
+    for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(op[i]);
+    assert(vec_cosine_f32(got, ref) > 0.99999);
+    for (auto* b : {&bhw, &bms, &blw, &blb, &bo}) dev.free_shared(*b);
+  }
+
+  // 7. k_muse_vis_rmsnorm_f32 (D=6656 and odd D=257)
+  for (int32_t D : {6656, 257}) {
+    struct Args { uint64_t x; int32_t rows, D; float eps; };
+    const int32_t rows = 11;
+    const float eps = 1e-5f;
+    std::vector<float> x(static_cast<size_t>(rows) * D);
+    for (auto& v : x) v = rand_f(-3.0f, 3.0f);
+    std::vector<float> ref = x;
+    for (int32_t r = 0; r < rows; ++r) {
+      double ss = 0.0;
+      for (int32_t c = 0; c < D; ++c) ss += static_cast<double>(ref[r * D + c]) * ref[r * D + c];
+      const float inv = 1.0f / std::sqrt(static_cast<float>(ss / D) + eps);
+      for (int32_t c = 0; c < D; ++c) ref[r * D + c] *= inv;
+    }
+    auto bx = alloc_copy(x.data(), x.size() * 4u);
+    Args ga{bx.gpu_addr, rows, D, eps};
+    run_k(k_rms, &ga, sizeof(ga), static_cast<uint32_t>(rows), 1u, 1u, 256u);
+    std::memcpy(x.data(), bx.host_ptr, x.size() * 4u);
+    assert(max_abs_diff(x, ref) < 1e-5f);
+    dev.free_shared(bx);
+  }
+
+  // 8. k_muse_scatter_rows_f32 (unsorted non-contiguous rows, sentinel preservation)
+  {
+    struct Args { uint64_t src, dst_rows, out_h; int32_t n_rows, D; };
+    const int32_t M = 37, D = 300;
+    const std::vector<int32_t> dst_rows = {31, 0, 17, 5, 36, 12, 2, 29, 8};
+    const int32_t n_rows = static_cast<int32_t>(dst_rows.size());
+    std::vector<float> src(static_cast<size_t>(n_rows) * D);
+    std::vector<float> ref(static_cast<size_t>(M) * D, -77.5f);
+    std::vector<float> init_h = ref;
+    for (auto& v : src) v = rand_f(-10.0f, 10.0f);
+    for (int32_t i = 0; i < n_rows; ++i) {
+      std::memcpy(ref.data() + static_cast<size_t>(dst_rows[i]) * D,
+                  src.data() + static_cast<size_t>(i) * D, static_cast<size_t>(D) * 4u);
+    }
+    auto bs = alloc_copy(src.data(), src.size() * 4u);
+    auto bd = alloc_copy(dst_rows.data(), dst_rows.size() * 4u);
+    auto bh = alloc_copy(init_h.data(), init_h.size() * 4u);
+    Args ga{bs.gpu_addr, bd.gpu_addr, bh.gpu_addr, n_rows, D};
+    run_k(k_scatter, &ga, sizeof(ga), static_cast<uint32_t>(n_rows), 1u, 1u, 256u);
+    std::vector<float> got(ref.size());
+    std::memcpy(got.data(), bh.host_ptr, got.size() * 4u);
+    assert(max_abs_diff(got, ref) == 0.0f);
+    for (auto* b : {&bs, &bd, &bh}) dev.free_shared(*b);
+  }
+
+  mod.unload();
+  dev.shutdown();
+  std::printf("[Metal-Vision-Parity] PASS: all 8 k_muse_vis_* / scatter kernels (BF16 range, odd tails, 2D RoPE, multi-seg attn, pixel shuffle, RMSNorm, scatter)\n");
+#else
+  (void)hsaco_env;
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -7499,6 +7934,7 @@ int main() {
   run_tap_attn_tiled_bf16_test(hsaco_env);
   run_dflash2_tq4_swa_kv_test(hsaco_env);
   run_metal_fitq2_sg_tg_parity_test(hsaco_env);
+  run_metal_vision_parity_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
