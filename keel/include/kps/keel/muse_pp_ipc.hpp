@@ -218,6 +218,14 @@ inline bool resolve_pci_bdf_to_ze_ordinal(
     if (!got_v) continue;
     const unsigned long vendor = std::strtoul(vbuf, nullptr, 16);
     if (vendor != 0x8086ul) continue;
+    // Skip dropped/wedged PCI functions whose config header reads all-ones (0xFFFF).
+    const std::string cfg_path = base + "/device/config";
+    if (FILE* cf = std::fopen(cfg_path.c_str(), "rb")) {
+      uint8_t id[2]{};
+      const size_t nr = std::fread(id, 1, 2, cf);
+      std::fclose(cf);
+      if (nr == 2u && id[0] == 0xFFu && id[1] == 0xFFu) continue;
+    }
     char linkbuf[512]{};
     const std::string dev_link = base + "/device";
     const ssize_t n = ::readlink(dev_link.c_str(), linkbuf, sizeof(linkbuf) - 1u);

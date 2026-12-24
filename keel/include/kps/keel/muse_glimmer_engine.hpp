@@ -6317,8 +6317,18 @@ class MuseGlimmerEngine {
         (k_.copy_cols_f32 != nullptr);
     (void)try_find_sub("k_muse_loop_rel_delta", k_.loop_rel_delta);
     (void)try_find_sub("k_muse_loop_copy_kv_rows", k_.loop_copy_kv_rows);
+    mxfp4_ze_kernels_ready_ =
+        (k_.centered_rmsnorm_q8 != nullptr) &&
+        (k_.quant_x_q8_1 != nullptr) &&
+        (k_.swiglu_q8 != nullptr) &&
+        try_find_sub("k_muse_mxfp4_gemv_m1_q8", k_.mxfp4_gemv_m1_q8) &&
+        try_find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1_q8", k_.mxfp4_mlp_gu_swiglu_m1_q8) &&
+        try_find_sub("k_muse_mxfp4_wmma16_int8", k_.mxfp4_wmma16_int8) &&
+        try_find_sub("k_muse_mxfp4_wmma32_int8", k_.mxfp4_wmma32_int8) &&
+        try_find_sub("k_muse_mxfp4_wmma64_int8", k_.mxfp4_wmma64_int8) &&
+        try_find_sub("k_muse_mxfp4_wmma128x64_int8", k_.mxfp4_wmma128x64_int8);
     err.clear();
-    return fitq2_kernels_ready_;
+    return fitq2_kernels_ready_ || mxfp4_ze_kernels_ready_;
 #else
     (void)find_sub("k_muse_lora_down_f32", k_.lora_down_f32);
     (void)find_sub("k_muse_lora_up_add_f32", k_.lora_up_add_f32);
@@ -8345,6 +8355,114 @@ class MuseGlimmerEngine {
       }
     } else
 #endif
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    const bool pp_slice_ze =
+        (opts_.pp_layer_end >= 0 || !opts_.pp_has_embed || !opts_.pp_has_lm_head);
+    if (pp_slice_ze) {
+      const int32_t pp_ls = std::max<int32_t>(0, opts_.pp_layer_start);
+      const int32_t pp_le = (opts_.pp_layer_end >= 0) ? opts_.pp_layer_end : arch.n_layers;
+      if (pp_ls >= pp_le || pp_le > arch.n_layers) {
+        err = "amuse: invalid PP layer range [" + std::to_string(pp_ls) + ", " +
+              std::to_string(pp_le) + ")";
+        return false;
+      }
+      auto owns_item = [&](size_t iidx) -> bool {
+        if (iidx == 0u) return opts_.pp_has_embed;
+        if (iidx == 1u || iidx == 2u) return opts_.pp_has_lm_head;
+        const int32_t owner_l = static_cast<int32_t>((iidx - 3u) / 8u);
+        return (owner_l >= pp_ls && owner_l < pp_le);
+      };
+      constexpr size_t kSlabCap = 2ull << 30;
+      std::vector<std::vector<size_t>> items_in_slab(slab_sizes.size());
+      for (size_t idx = 0; idx < metas.size(); ++idx) {
+        if (owns_item(idx)) items_in_slab[metas[idx].slab_idx].push_back(idx);
+      }
+      std::vector<uint64_t> item_vas(metas.size(), 0ull);
+      std::vector<uint8_t> res_stage;
+      std::vector<std::pair<size_t, size_t>> res_pending;
+      auto flush_res_stage = [&]() -> bool {
+        if (res_stage.empty()) return true;
+        const size_t alloc_sz = std::max<size_t>(4096u, align_up(res_stage.size(), 4096u));
+        res_stage.resize(alloc_sz, 0u);
+        GpuBuf slab{};
+        if (!gpu_alloc_device(alloc_sz, 2ull << 20, slab, err)) return false;
+        if (!gpu_h2d(slab, 0, res_stage.data(), alloc_sz, err)) {
+          gpu_free(slab);
+          return false;
+        }
+        for (const auto& [iidx, soff] : res_pending) {
+          item_vas[iidx] = slab.va + soff;
+        }
+        weight_slabs_.push_back(slab);
+        res_stage.clear();
+        res_pending.clear();
+        return true;
+      };
+      for (size_t sidx = 0; sidx < slab_sizes.size(); ++sidx) {
+        const size_t file_slab_sz = static_cast<size_t>(slab_sizes[sidx]);
+        if (items_in_slab[sidx].empty()) {
+          ifs.seekg(static_cast<std::streamoff>(file_slab_sz), std::ios::cur);
+          if (!ifs) { err = "amuse: seek failed skipping slab"; return false; }
+          continue;
+        }
+        std::vector<uint8_t> file_slab(file_slab_sz);
+        ifs.read(reinterpret_cast<char*>(file_slab.data()), static_cast<std::streamsize>(file_slab_sz));
+        if (!ifs) { err = "amuse: truncated slab data"; return false; }
+        for (size_t iidx : items_in_slab[sidx]) {
+          const auto& m = metas[iidx];
+          if (iidx == 2u && m.kind == static_cast<uint32_t>(PackKind::MatrixQ8)) {
+            if (!init_lm_head_shortlist_from_q8_host(
+                    file_slab.data() + m.slab_off, static_cast<size_t>(m.sc_off),
+                    m.rows, m.cols, m.sc_stride, err)) {
+              return false;
+            }
+          }
+          const size_t next_off = align_up(res_stage.size(), 256u);
+          if (!res_stage.empty() && next_off + static_cast<size_t>(m.bytes) > kSlabCap) {
+            if (!flush_res_stage()) return false;
+          }
+          const size_t soff = align_up(res_stage.size(), 256u);
+          res_stage.resize(soff + static_cast<size_t>(m.bytes), 0u);
+          std::memcpy(res_stage.data() + soff, file_slab.data() + m.slab_off, static_cast<size_t>(m.bytes));
+          res_pending.emplace_back(iidx, soff);
+        }
+      }
+      if (!flush_res_stage()) return false;
+      auto bind_item_va = [&](size_t idx, DevMatrix& dm) {
+        if (!owns_item(idx)) { dm = DevMatrix{}; return; }
+        const auto& m = metas[idx];
+        dm.kind = (m.kind == static_cast<uint32_t>(PackKind::MatrixMxfp4))       ? DevMatKind::Mxfp4Soa
+                : (m.kind == static_cast<uint32_t>(PackKind::MatrixQ8))          ? DevMatKind::Q8Soa
+                : (m.kind == static_cast<uint32_t>(PackKind::MatrixHad128S4H75)) ? DevMatKind::Had128S4H75
+                : DevMatKind::Bf16;
+        dm.rows = m.rows;
+        dm.cols = m.cols;
+        dm.sc_stride = m.sc_stride;
+        dm.va = item_vas[idx];
+        dm.sc_va = (dm.kind == DevMatKind::Bf16) ? 0ull : (dm.va + m.sc_off);
+      };
+      size_t k = 0;
+      bind_item_va(k++, dev_embed_);
+      dev_final_norm_ = opts_.pp_has_lm_head ? item_vas[k] : 0ull; ++k;
+      bind_item_va(k++, dev_lm_head_);
+      dev_layers_.assign(static_cast<size_t>(arch.n_layers), DevLayer{});
+      for (int32_t i = 0; i < arch.n_layers; ++i) {
+        auto& dl = dev_layers_[static_cast<size_t>(i)];
+        if (i >= pp_ls && i < pp_le) {
+          dl.input_ln = item_vas[k++];
+          dl.post_attn_ln = item_vas[k++];
+          dl.pre_ffn_ln = item_vas[k++];
+          dl.post_ffn_ln = item_vas[k++];
+          bind_item_va(k++, dl.qkvg);
+          bind_item_va(k++, dl.o_proj);
+          bind_item_va(k++, dl.mlp_gu);
+          bind_item_va(k++, dl.mlp_down);
+        } else {
+          k += 8u;
+        }
+      }
+    } else
+#endif
     {
       std::vector<uint64_t> slab_vas;
       if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err, &metas[2], &metas)) return false;
@@ -9553,8 +9671,12 @@ class MuseGlimmerEngine {
           static_cast<double>(total_kept_bytes) / (1024.0 * 1024.0), skipped_count);
     }
 
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    const bool has_mxfp4_kernels = mxfp4_ze_kernels_ready_;
+#else
     const bool has_mxfp4_kernels =
         (k_.mxfp4_gemv_m1 != nullptr && k_.mxfp4_wmma16 != nullptr && k_.mxfp4_wmma64 != nullptr);
+#endif
     auto bind_non_skipped_mat = [&](size_t idx, DevMatrix& dst) -> bool {
       if (skip_item[idx]) return true;
       bind_amuse_mat(metas[idx], slab_vas, dst);
@@ -10357,7 +10479,11 @@ class MuseGlimmerEngine {
     carve(B * D * sizeof(float), df_sc_.norm_f32_off);
     carve(B * std::max({D, H, qdim}) * sizeof(uint16_t), df_sc_.act_f16_off);
     carve(B * std::max({D, H, qdim}) * sizeof(uint16_t), df_sc_.act_bf16_off);
-    const size_t q8_max_elems = std::max(B * std::max({D, H, qdim}), max_m * D);
+    const size_t fc_q8_elems =
+        (df_fc_.kind == DevMatKind::Mxfp4Soa)
+            ? (max_m * static_cast<size_t>(std::max<int32_t>(D, df_fc_.cols)))
+            : 0u;
+    const size_t q8_max_elems = std::max({B * std::max({D, H, qdim}), max_m * D, fc_q8_elems});
     carve(q8_max_elems * sizeof(int8_t), df_sc_.x_qs_off);
     carve((q8_max_elems / 32u) * sizeof(float), df_sc_.x_qd_off);
     carve(B * D * sizeof(float), df_sc_.conv_f32_off);
@@ -13471,7 +13597,12 @@ class MuseGlimmerEngine {
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
       if (x_qs_va != 0ull && x_qd_va != 0ull) {
         if (M == 1) {
-          return emit_one(k_.mxfp4_gemv_m1_q8, static_cast<uint32_t>((N + 3) / 4), 1, 1, 128, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+          const uint32_t gx_m1q = static_cast<uint32_t>((N + 15) / 16);
+#else
+          const uint32_t gx_m1q = static_cast<uint32_t>((N + 3) / 4);
+#endif
+          return emit_one(k_.mxfp4_gemv_m1_q8, gx_m1q, 1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                    kp.push<int32_t>(mat.sc_stride, err) &&
@@ -13481,7 +13612,12 @@ class MuseGlimmerEngine {
                           });
         }
         if (M <= 16) {
-          return emit_one(k_.mxfp4_wmma16_int8, static_cast<uint32_t>((N + 63) / 64), 1, 1, 128, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+          const uint32_t gx_w16 = static_cast<uint32_t>((N + 15) / 16);
+#else
+          const uint32_t gx_w16 = static_cast<uint32_t>((N + 63) / 64);
+#endif
+          return emit_one(k_.mxfp4_wmma16_int8, gx_w16, 1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                    kp.push<int32_t>(mat.sc_stride, err) &&
@@ -13494,6 +13630,9 @@ class MuseGlimmerEngine {
         if (M <= 32 && k_.mxfp4_wmma32_int8 != nullptr) {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           const uint32_t gx_w32 = static_cast<uint32_t>((N + 31) / 32);
+          const uint16_t bx_w32 = 128;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+          const uint32_t gx_w32 = static_cast<uint32_t>((N + 15) / 16);
           const uint16_t bx_w32 = 128;
 #else
           const uint32_t gx_w32 = static_cast<uint32_t>((N + 63) / 64);
@@ -15358,11 +15497,14 @@ class MuseGlimmerEngine {
       const MuseGlimmerArchConfig& arch,
       std::string& err) {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    if (opts_.weight_mode != MuseWeightMode::MixA && opts_.mixa_gguf_path.empty()) {
-      err = "MuseGlimmerEngine: PP currently requires Mix-A / FITQ2 GGUF (--mixa-gguf)";
+    const bool is_mxfp4_amuse =
+        (opts_.weight_mode == MuseWeightMode::Mxfp4 && opts_.mixa_gguf_path.empty() &&
+         std::filesystem::is_regular_file(model_dir / "muse_target.amuse"));
+    if (!is_mxfp4_amuse && opts_.weight_mode != MuseWeightMode::MixA && opts_.mixa_gguf_path.empty()) {
+      err = "MuseGlimmerEngine: PP requires either Mix-A/FITQ2 GGUF (--mixa-gguf) or MXFP4 muse_target.amuse";
       return false;
     }
-    opts_.weight_mode = MuseWeightMode::MixA;
+    if (!is_mxfp4_amuse) opts_.weight_mode = MuseWeightMode::MixA;
     if (!muse_pp::build_pp_stage_specs(
             opts_.pp_devices, opts_.pp_layers, arch.n_layers, {}, false, pp_specs_, err)) {
       return false;
@@ -16375,6 +16517,13 @@ class MuseGlimmerEngine {
                 std::string_view(reinterpret_cast<const char*>(cfg_mf.data()), cfg_mf.size()),
                 arch, op_err)) {
           ok = false;
+        } else if (opts_.weight_mode == MuseWeightMode::Mxfp4 && opts_.mixa_gguf_path.empty()) {
+          if (!mxfp4_ze_kernels_ready_) {
+            op_err = "MuseGlimmerEngine: GPU module missing Catalyst-ZE MXFP4 kernels";
+            ok = false;
+          } else {
+            ok = load_target_amuse_aql(mdir / "muse_target.amuse", arch, op_err);
+          }
         } else {
           opts_.weight_mode = MuseWeightMode::MixA;
           if (!exl3_kernels_ready_ && !exl3i8_kernels_ready_ &&
@@ -17295,7 +17444,8 @@ class MuseGlimmerEngine {
             : 0ull;
     const uint64_t dev_nsplits_va = use_graph_meta ? gm_va(offsetof(GraphMetaHost, n_splits)) : 0ull;
 
-#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     const bool want_mxfp4_q8 = true;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     const bool want_mxfp4_q8 = (M > 16);
@@ -22142,9 +22292,14 @@ class MuseGlimmerEngine {
     const bool use_q8 = df_use_q8_int8();
     const uint64_t ctx_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
     const uint64_t ctx_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
+    const bool fc_needs_q8 = (use_q8 && df_fc_.kind == DevMatKind::Mxfp4Soa);
+    if (fc_needs_q8 && !emit_df_q8_quant(burst, tap_va(tap_f32_src_off), n_commit, df_fc_.cols, err)) {
+      return false;
+    }
     if (!emit_linear_aql(burst, df_fc_,
                          tap_va(tap_f32_src_off), tap_va(tap_f16_src_off), tap_va(df_sc_.tap_bf16_off),
-                         0ull, 0ull, df_va(df_sc_.ctx_proj_off), n_commit, 0, err) ||
+                         fc_needs_q8 ? ctx_qs : 0ull, fc_needs_q8 ? ctx_qd : 0ull,
+                         df_va(df_sc_.ctx_proj_off), n_commit, 0, err) ||
         !emit(k_.rmsnorm, static_cast<uint32_t>(n_commit), 1, 1, 256, 1, 1,
               [&](GpuArgPacker& kp) {
                 return kp.push_ptr(df_va(df_sc_.ctx_proj_off), err) &&
@@ -24080,8 +24235,13 @@ class MuseGlimmerEngine {
     const bool use_q8 = df_use_q8_int8();
     const uint64_t ctx_qs = use_q8 ? df_va(df_sc_.x_qs_off) : 0ull;
     const uint64_t ctx_qd = use_q8 ? df_va(df_sc_.x_qd_off) : 0ull;
+    const bool fc_needs_q8 = (use_q8 && df_fc_.kind == DevMatKind::Mxfp4Soa);
+    if (fc_needs_q8 && !emit_df_q8_quant(burst, tap_f32_va, sum_keep, df_fc_.cols, err)) {
+      return false;
+    }
     if (!emit_linear_aql(burst, df_fc_, tap_f32_va, tap_f16_va, tap_bf16_va,
-                         0ull, 0ull, df_va(df_sc_.ctx_proj_off), sum_keep, 0, err) ||
+                         fc_needs_q8 ? ctx_qs : 0ull, fc_needs_q8 ? ctx_qd : 0ull,
+                         df_va(df_sc_.ctx_proj_off), sum_keep, 0, err) ||
         !emit(k_.rmsnorm, static_cast<uint32_t>(sum_keep), 1, 1, 256, 1, 1,
               [&](GpuArgPacker& kp) {
                 return kp.push_ptr(df_va(df_sc_.ctx_proj_off), err) &&
@@ -24439,6 +24599,7 @@ class MuseGlimmerEngine {
   bool exl3i8_kernels_ready_ = false;
   bool exl3_cb12i8_kernels_ready_ = false;
   bool fitq2_kernels_ready_ = false;
+  bool mxfp4_ze_kernels_ready_ = false;
   GpuBuf exl3_cb_buf_{}, exl3_scratch_buf_{}, vram_stage_buf_{};
   size_t exl3_x_rot_f32_off_ = 0;
   size_t exl3_x_rot_f32_1_off_ = 0;
@@ -26089,9 +26250,11 @@ class MuseGlimmerEngine {
   MuseDFlash2Config pp_df_cfg_{};
   std::vector<uint8_t> pp_slot_df_synced_;
   std::vector<int32_t> pp_slot_df_ctx_pos_;
+#if ANNUL_MUSE_HAS_GPU
   std::vector<PpPrefixSnapshotMeta> pp_prefix_snaps_;
   uint64_t pp_prefix_snap_next_id_ = 1u;
   bool pp_worker_mode_ = false;
+#endif
   MuseGlimmerArchConfig arch_{};
   MuseDFlash2Config df_cfg_{};
   std::vector<int32_t> swa_map_, full_map_;
