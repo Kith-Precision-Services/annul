@@ -5973,6 +5973,12 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fitq2_mpp_i8_tg_m32 = nullptr;
     const GpuKernelInfo* fitq2_mpp_i8_tg_m64 = nullptr;
     const GpuKernelInfo* fitq2_mpp_i8_tg_m128x64 = nullptr;
+    const GpuKernelInfo* fitq2_sg_tg_m8 = nullptr;
+    const GpuKernelInfo* fitq2_sg_tg_m16 = nullptr;
+    const GpuKernelInfo* fitq2_sg_tg_m32 = nullptr;
+    const GpuKernelInfo* fitq2_sg_tg_m64 = nullptr;
+    const GpuKernelInfo* fitq2_sg_tg_m128x64 = nullptr;
+    const GpuKernelInfo* q8_wmma32 = nullptr;
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     const GpuKernelInfo* fitq2_swiglu_prep_x_s4 = nullptr;
@@ -6151,6 +6157,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp", k_.gqa16_prefill_fa2_mpp);
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp_tq4", k_.gqa16_prefill_fa2_mpp_tq4);
     (void)try_find_sub("k_muse_q8_0_wmma_1sg_n16_m16", k_.q8_wmma_1sg_n16_m16);
+    (void)try_find_sub("k_muse_q8_0_wmma32", k_.q8_wmma32);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m8", k_.lm_head_2b_score_batch_1sg_m8);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m16", k_.lm_head_2b_score_batch_1sg_m16);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_m32", k_.lm_head_2b_score_batch_m32);
@@ -6239,6 +6246,11 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_mpp_i8_tg_m32", k_.fitq2_mpp_i8_tg_m32);
     (void)try_find_sub("k_muse_fitq2_mpp_i8_tg_m64", k_.fitq2_mpp_i8_tg_m64);
     (void)try_find_sub("k_muse_fitq2_mpp_i8_tg_m128x64", k_.fitq2_mpp_i8_tg_m128x64);
+    (void)try_find_sub("k_muse_fitq2_sg_tg_m8", k_.fitq2_sg_tg_m8);
+    (void)try_find_sub("k_muse_fitq2_sg_tg_m16", k_.fitq2_sg_tg_m16);
+    (void)try_find_sub("k_muse_fitq2_sg_tg_m32", k_.fitq2_sg_tg_m32);
+    (void)try_find_sub("k_muse_fitq2_sg_tg_m64", k_.fitq2_sg_tg_m64);
+    (void)try_find_sub("k_muse_fitq2_sg_tg_m128x64", k_.fitq2_sg_tg_m128x64);
     err.clear();
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
@@ -12545,11 +12557,13 @@ class MuseGlimmerEngine {
     }
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    // Zero-DRAM Metal 4.1 MPP INT8 (int8_t x int8_t -> int32_t) for all M >= 2 when available.
+    // Priority 1 (Apple10+): Zero-DRAM Metal 4.1 MPP INT8 (int8_t x int8_t -> int32_t).
+    // Priority 2 (Apple7-9): Zero-DRAM Metal 3.1+ simdgroup_half8x8 -> float8x8 tiled GEMM + Split-K.
     if ((K_pad & 127) == 0 && (N & 15) == 0) {
       const GpuKernelInfo* tgk = nullptr;
       int32_t mt = 64;
       uint16_t tbx = 128u;
+      bool sg_splitk_ok = false;
       if (M <= 8 && k_.fitq2_mpp_i8_tg_m8 != nullptr) {
         tgk = k_.fitq2_mpp_i8_tg_m8; mt = 8; tbx = 128u;
       } else if (M <= 16 && k_.fitq2_mpp_i8_tg_m16 != nullptr) {
@@ -12560,23 +12574,65 @@ class MuseGlimmerEngine {
         tgk = k_.fitq2_mpp_i8_tg_m128x64; mt = 128; tbx = 256u;
       } else if (k_.fitq2_mpp_i8_tg_m64 != nullptr) {
         tgk = k_.fitq2_mpp_i8_tg_m64; mt = 64; tbx = 128u;
+      } else if (M <= 8 && k_.fitq2_sg_tg_m8 != nullptr) {
+        tgk = k_.fitq2_sg_tg_m8; mt = 8; tbx = 128u; sg_splitk_ok = true;
+      } else if (M <= 16 && k_.fitq2_sg_tg_m16 != nullptr) {
+        tgk = k_.fitq2_sg_tg_m16; mt = 16; tbx = 128u; sg_splitk_ok = true;
+      } else if (M <= 32 && k_.fitq2_sg_tg_m32 != nullptr) {
+        tgk = k_.fitq2_sg_tg_m32; mt = 32; tbx = 128u; sg_splitk_ok = true;
+      } else if (k_.fitq2_sg_tg_m64 != nullptr) {
+        tgk = k_.fitq2_sg_tg_m64; mt = 64; tbx = 128u; sg_splitk_ok = true;
+      } else if (k_.fitq2_sg_tg_m128x64 != nullptr) {
+        tgk = k_.fitq2_sg_tg_m128x64; mt = 128; tbx = 256u; sg_splitk_ok = true;
       }
       if (tgk != nullptr) {
-        return burst.emit(tgk,
-                          static_cast<uint32_t>((logical_N + 63) / 64),
-                          static_cast<uint32_t>((M + mt - 1) / mt), 1, tbx, 1, 1,
-                          [&](GpuArgPacker& kp) {
-                            return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push_ptr(x_q8_va, err) && kp.push_ptr(x_ds_va, err) &&
-                                   kp.push_ptr(y_va, err) &&
-                                   kp.push<int32_t>(M, err) &&
-                                   kp.push<int32_t>(logical_N, err) &&
-                                   kp.push<int32_t>(K_pad, err) &&
-                                   kp.push<int32_t>(dst_col_off, err) &&
-                                   kp.push<int32_t>(dst_stride, err) &&
-                                   kp.push<int32_t>(cid, err) &&
-                                   kp.push<int32_t>(add_res, err);
-                          }, err);
+        const uint32_t gx_tg = static_cast<uint32_t>((logical_N + 63) / 64);
+        const uint32_t gy_tg = static_cast<uint32_t>((M + mt - 1) / mt);
+        int32_t ks_tg = 1;
+        if (sg_splitk_ok && k_.fitq2_reduce_splitk != nullptr && gy_tg == 1u && gx_tg <= 128u &&
+            split_tmp_va == (exl3_scratch_buf_.va + exl3_y_rot_f32_off_)) {
+          const int32_t n_ksup = K_pad >> 7;
+          ks_tg = (n_ksup >= 96) ? 3 : ((n_ksup >= 32) ? 2 : 1);
+          const size_t avail = (exl3_scratch_buf_.size > exl3_y_rot_f32_off_)
+                                   ? (exl3_scratch_buf_.size - exl3_y_rot_f32_off_)
+                                   : 0u;
+          const size_t slice_b =
+              static_cast<size_t>(M) * static_cast<size_t>(logical_N) * sizeof(float);
+          while (ks_tg > 1 && static_cast<size_t>(ks_tg) * slice_b > avail) --ks_tg;
+        }
+        const uint64_t dst_va_tg = (ks_tg > 1) ? split_tmp_va : y_va;
+        if (!burst.emit(tgk, gx_tg, gy_tg, static_cast<uint32_t>(ks_tg), tbx, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                 kp.push_ptr(x_q8_va, err) && kp.push_ptr(x_ds_va, err) &&
+                                 kp.push_ptr(dst_va_tg, err) &&
+                                 kp.push<int32_t>(M, err) &&
+                                 kp.push<int32_t>(logical_N, err) &&
+                                 kp.push<int32_t>(K_pad, err) &&
+                                 kp.push<int32_t>(dst_col_off, err) &&
+                                 kp.push<int32_t>(dst_stride, err) &&
+                                 kp.push<int32_t>(cid, err) &&
+                                 kp.push<int32_t>(add_res, err);
+                        }, err)) {
+          return false;
+        }
+        if (ks_tg > 1) {
+          return burst.emit(k_.fitq2_reduce_splitk,
+                            static_cast<uint32_t>((logical_N + 255) / 256),
+                            static_cast<uint32_t>(M), 1, 256, 1, 1,
+                            [&](GpuArgPacker& kp) {
+                              return kp.push_ptr(split_tmp_va, err) &&
+                                     kp.push_ptr(mat.sc_va, err) &&
+                                     kp.push_ptr(y_va, err) &&
+                                     kp.push<int32_t>(M, err) &&
+                                     kp.push<int32_t>(logical_N, err) &&
+                                     kp.push<int32_t>(dst_col_off, err) &&
+                                     kp.push<int32_t>(dst_stride, err) &&
+                                     kp.push<int32_t>(ks_tg, err) &&
+                                     kp.push<int32_t>(add_res, err);
+                            }, err);
+        }
+        return true;
       }
     }
 #endif
@@ -12958,7 +13014,11 @@ class MuseGlimmerEngine {
       if (M > 1 && !use_s4_pair && !(M >= 64 && k_.fitq2_wmma128_prefill != nullptr)) {
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       const bool metal_mpp_fitq2 = (k_.fitq2_mpp_i8_tg_m8 != nullptr || k_.fitq2_mpp_i8_tg_m16 != nullptr);
-      if (M > 1 && !use_s4_pair && !metal_mpp_fitq2 && !(M >= 128 && k_.fitq2_wmma128_prefill != nullptr)) {
+      const bool metal_sg_bypass_pair =
+          (M <= 8 && k_.fitq2_sg_tg_m8 != nullptr) ||
+          (M > 16 && (k_.fitq2_sg_tg_m32 != nullptr || k_.fitq2_sg_tg_m64 != nullptr));
+      if (M > 1 && !use_s4_pair && !metal_mpp_fitq2 && !metal_sg_bypass_pair &&
+          !(M >= 128 && k_.fitq2_wmma128_prefill != nullptr)) {
 #else
       if (M > 1 && !use_s4_pair && !(M >= 128 && k_.fitq2_wmma128_prefill != nullptr)) {
 #endif
@@ -13845,6 +13905,19 @@ class MuseGlimmerEngine {
                                    kp.push<int32_t>(add_res, err);
                           });
         }
+      }
+#endif
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      if (M <= 32 && k_.q8_wmma32 != nullptr) {
+        return emit_one(k_.q8_wmma32, static_cast<uint32_t>((N + 63) / 64),
+                        1, 1, 128u, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                 kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
+                                 kp.push_ptr(x_bf16_va, err) && kp.push_ptr(y_va, err) &&
+                                 kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                 kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                        });
       }
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
@@ -20361,7 +20434,8 @@ class MuseGlimmerEngine {
           if (((M == 1 && k_.fitq2_t3_mlp_gu_swiglu_m1 != nullptr) ||
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
                (M > 1 && M <= 16 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16 != nullptr &&
-                k_.fitq2_mpp_i8_tg_m8 == nullptr && k_.fitq2_mpp_i8_tg_m16 == nullptr)
+                k_.fitq2_mpp_i8_tg_m8 == nullptr && k_.fitq2_mpp_i8_tg_m16 == nullptr &&
+                !(M <= 8 && k_.fitq2_sg_tg_m8 != nullptr))
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
                (M > 1 && M <= 64 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16 != nullptr)
 #else
