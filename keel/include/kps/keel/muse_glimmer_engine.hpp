@@ -1798,9 +1798,8 @@ class MuseGlimmerEngine {
     const std::filesystem::path df_amuse_path = assistant_dir / "muse_dflash2.amuse";
     if ((opts_.weight_mode == MuseWeightMode::Mxfp4 || opts_.weight_mode == MuseWeightMode::Had128S4 ||
          opts_.weight_mode == MuseWeightMode::MixA) &&
-        opts_.assistant_fitq2_gguf_path.empty() &&
         std::filesystem::is_regular_file(df_amuse_path)) {
-      if (!load_dflash2_amuse_aql(df_amuse_path, dcfg, err)) return false;
+      if (!load_dflash2_amuse_aql(df_amuse_path, dcfg, err, opts_.assistant_fitq2_gguf_path)) return false;
       return true;
     }
 #endif
@@ -9375,7 +9374,11 @@ class MuseGlimmerEngine {
     return true;
   }
 
-  bool load_dflash2_amuse_aql(const std::filesystem::path& amuse_path, const MuseDFlash2Config& dcfg, std::string& err) {
+  bool load_dflash2_amuse_aql(
+      const std::filesystem::path& amuse_path,
+      const MuseDFlash2Config& dcfg,
+      std::string& err,
+      const std::string& fitq2_overlay_path = {}) {
     std::ifstream ifs(amuse_path, std::ios::binary);
     if (!ifs) { err = "cannot open " + amuse_path.string(); return false; }
     AmuseDFlash2Header hdr{};
@@ -9397,20 +9400,176 @@ class MuseGlimmerEngine {
     if (hdr.succ_bytes) ifs.read(reinterpret_cast<char*>(df_sel_succ_bf16_.data()), static_cast<std::streamsize>(hdr.succ_bytes));
     if (!ifs) { err = "muse_dflash2.amuse truncated metadata"; return false; }
 
-    std::vector<uint64_t> slab_vas;
-    if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err, &metas[2], &metas)) return false;
-
-    size_t k = 0;
-    bind_amuse_mat(metas[k++], slab_vas, df_fc_);
-    const bool has_mxfp4_kernels =
-        (k_.mxfp4_gemv_m1 != nullptr && k_.mxfp4_wmma16 != nullptr && k_.mxfp4_wmma64 != nullptr);
-    if (df_fc_.kind == DevMatKind::Mxfp4Soa && !has_mxfp4_kernels) {
-      err = "muse_dflash2.amuse uses MXFP4 weights, which this backend does not support; load from safetensors instead";
+    // Validate expected item count before indexing metas[].
+    size_t expected_items = 3u;  // df_fc_, df_hidden_norm_, df_final_norm_
+    for (int32_t i = 0; i < dcfg.n_layers; ++i) {
+      const uint32_t fl = lflags[static_cast<size_t>(i)];
+      expected_items += 10u;  // 4 norms + q/k/v/o + mlp_gu/mlp_down
+      if (fl & 1u) ++expected_items;
+      if (fl & 2u) ++expected_items;
+      if (fl & 4u) ++expected_items;
+      if (fl & 8u) ++expected_items;
+    }
+    if (hdr.has_selector != 0) ++expected_items;
+    if (metas.size() < expected_items) {
+      err = "muse_dflash2.amuse item table smaller than expected";
       return false;
     }
+
+    // When a companion --assistant-fitq2-gguf overlay is provided, skip reading/allocating
+    // overlaid 2D matrices from muse_dflash2.amuse so only the tiny 1D norms/conv bases and
+    // selector hidden_projection (~3.8 MiB) are loaded before pouring the FITQ2 GGUF slab.
+    std::vector<uint8_t> skip_item(metas.size(), 0u);
+    size_t skipped_count = 0u;
+    const bool has_fq2_overlay = !fitq2_overlay_path.empty();
+    if (has_fq2_overlay) {
+      muse_exl3::MixAGgufFile ov_gf;
+      if (!ov_gf.open(fitq2_overlay_path, err)) return false;
+      auto is_ov = [&](const std::string& a, const std::string& b) -> bool {
+        return is_ftq2_tensor(find_df_gguf_tensor(ov_gf, a, b));
+      };
+      auto mark_skip = [&](size_t idx, bool do_skip) {
+        if (do_skip) {
+          skip_item[idx] = 1u;
+          ++skipped_count;
+        }
+      };
+      size_t mk = 0u;
+      mark_skip(mk++, is_ov("fc.weight", "df.fc.weight"));
+      mk += 2u;  // df_hidden_norm_, df_final_norm_
+      for (int32_t i = 0; i < dcfg.n_layers; ++i) {
+        const std::string hf = "layers." + std::to_string(i) + ".";
+        const std::string gg = "blk." + std::to_string(i) + ".";
+        const uint32_t fl = lflags[static_cast<size_t>(i)];
+        mk += 4u;  // input_ln, post_attn_ln, q_norm, k_norm
+        if (fl & 1u) ++mk;  // attn_conv_base
+        if (fl & 2u) ++mk;  // mlp_conv_base
+        if (fl & 4u) mark_skip(mk++, is_ov(hf + "attention_conv.kernel_projection.weight", gg + "attn_conv_proj.weight"));
+        if (fl & 8u) mark_skip(mk++, is_ov(hf + "mlp_conv.kernel_projection.weight", gg + "mlp_conv_proj.weight"));
+        mark_skip(mk++, is_ov(hf + "self_attn.q_proj.weight", gg + "attn_q.weight"));
+        mark_skip(mk++, is_ov(hf + "self_attn.k_proj.weight", gg + "attn_k.weight"));
+        mark_skip(mk++, is_ov(hf + "self_attn.v_proj.weight", gg + "attn_v.weight"));
+        mark_skip(mk++, is_ov(hf + "self_attn.o_proj.weight", gg + "attn_output.weight"));
+        const bool ov_gu = is_ov(hf + "mlp.gate_up_proj.weight", gg + "ffn_gate_up.weight") ||
+                           (is_ov(hf + "mlp.gate_proj.weight", gg + "ffn_gate.weight") &&
+                            is_ov(hf + "mlp.up_proj.weight", gg + "ffn_up.weight"));
+        mark_skip(mk++, ov_gu);
+        mark_skip(mk++, is_ov(hf + "mlp.down_proj.weight", gg + "ffn_down.weight"));
+      }
+    }
+
+    std::vector<uint64_t> slab_vas;
+    if (skipped_count == 0u) {
+      if (!read_amuse_slabs_into_gpu(ifs, slab_sizes, slab_vas, err, &metas[2], &metas)) return false;
+    } else {
+      const std::streampos slabs_pos = ifs.tellg();
+      if (slabs_pos < 0) {
+        err = "muse_dflash2.amuse failed to query slab file offset";
+        return false;
+      }
+      std::vector<uint64_t> slab_file_off(slab_sizes.size(), 0u);
+      uint64_t cur_file_off = static_cast<uint64_t>(slabs_pos);
+      for (size_t s = 0; s < slab_sizes.size(); ++s) {
+        slab_file_off[s] = cur_file_off;
+        cur_file_off += slab_sizes[s];
+      }
+      constexpr size_t kSlabCap = 2ull << 30;
+      constexpr size_t kAlign = 256u;
+      std::vector<size_t> kept_indices;
+      kept_indices.reserve(expected_items);
+      for (size_t i = 0; i < expected_items; ++i) {
+        if (!skip_item[i]) {
+          const auto& m = metas[i];
+          if (m.slab_idx >= slab_sizes.size() || m.slab_off > slab_sizes[m.slab_idx] ||
+              m.bytes > slab_sizes[m.slab_idx] - m.slab_off) {
+            err = "muse_dflash2.amuse out-of-bounds item slice";
+            return false;
+          }
+          kept_indices.push_back(i);
+        }
+      }
+      size_t pos = 0u;
+      size_t total_kept_bytes = 0u;
+      while (pos < kept_indices.size()) {
+        size_t chunk_sz = 0u;
+        size_t end = pos;
+        while (end < kept_indices.size()) {
+          const size_t ib = static_cast<size_t>(metas[kept_indices[end]].bytes);
+          const size_t nxt = align_up(chunk_sz, kAlign) + ib;
+          if (end > pos && nxt > kSlabCap) break;
+          chunk_sz = nxt;
+          ++end;
+        }
+        const size_t alloc_sz = std::max<size_t>(4096u, align_up(chunk_sz, 4096u));
+        GpuBuf slab{};
+        if (!gpu_alloc_device(alloc_sz, 2ull << 20, slab, err)) return false;
+#if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+        const bool stage_host = true;
+#elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        const bool stage_host = (slab.cpu_ptr == nullptr) || (kfd_ != nullptr && kfd_->is_discrete_vram());
+#else
+        const bool stage_host = (slab.cpu_ptr == nullptr);
+#endif
+        std::vector<uint8_t> host_buf(stage_host ? alloc_sz : 0u, 0u);
+        if (!stage_host) std::memset(slab.cpu_bytes(), 0, alloc_sz);
+        uint8_t* dst_base = stage_host ? host_buf.data() : slab.cpu_bytes();
+
+        const uint32_t new_sidx = static_cast<uint32_t>(slab_vas.size());
+        size_t off = 0u;
+        for (size_t j = pos; j < end; ++j) {
+          auto& m = metas[kept_indices[j]];
+          off = align_up(off, kAlign);
+          const uint64_t foff = slab_file_off[m.slab_idx] + m.slab_off;
+          if (m.bytes > 0u) {
+            ifs.seekg(static_cast<std::streamoff>(foff), std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(dst_base + off), static_cast<std::streamsize>(m.bytes));
+            if (!ifs) {
+              gpu_free(slab);
+              err = "muse_dflash2.amuse truncated item data during selective FITQ2 overlay load";
+              return false;
+            }
+          }
+          m.slab_idx = new_sidx;
+          m.slab_off = off;
+          off += static_cast<size_t>(m.bytes);
+        }
+        if (stage_host) {
+          if (!gpu_h2d(slab, 0, host_buf.data(), alloc_sz, err)) {
+            gpu_free(slab);
+            return false;
+          }
+        } else {
+          std::atomic_thread_fence(std::memory_order_release);
+        }
+        slab_vas.push_back(slab.va);
+        weight_slabs_.push_back(slab);
+        total_kept_bytes += alloc_sz;
+        pos = end;
+      }
+      std::fprintf(stderr,
+          "[annul_muse] DFlash-2 .amuse selective load for FITQ2 overlay: kept %zu/%zu items (%.2f MiB, skipped %zu overlaid matrices)\n",
+          kept_indices.size(), expected_items,
+          static_cast<double>(total_kept_bytes) / (1024.0 * 1024.0), skipped_count);
+    }
+
+    const bool has_mxfp4_kernels =
+        (k_.mxfp4_gemv_m1 != nullptr && k_.mxfp4_wmma16 != nullptr && k_.mxfp4_wmma64 != nullptr);
+    auto bind_non_skipped_mat = [&](size_t idx, DevMatrix& dst) -> bool {
+      if (skip_item[idx]) return true;
+      bind_amuse_mat(metas[idx], slab_vas, dst);
+      if (dst.kind == DevMatKind::Mxfp4Soa && !has_mxfp4_kernels) {
+        err = "muse_dflash2.amuse uses MXFP4 weights, which this backend does not support; load from safetensors instead";
+        return false;
+      }
+      return true;
+    };
+
+    size_t k = 0;
+    if (!bind_non_skipped_mat(k++, df_fc_)) return false;
     df_hidden_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
     df_final_norm_ = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
-    df_layers_.resize(static_cast<size_t>(dcfg.n_layers));
+    df_layers_.assign(static_cast<size_t>(dcfg.n_layers), DevDFlash2Layer{});
     for (int32_t i = 0; i < dcfg.n_layers; ++i) {
       auto& dl = df_layers_[static_cast<size_t>(i)];
       const uint32_t fl = lflags[static_cast<size_t>(i)];
@@ -9420,18 +9579,18 @@ class MuseGlimmerEngine {
       dl.k_norm = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k;
       if (fl & 1u) { dl.attn_conv_base = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k; }
       if (fl & 2u) { dl.mlp_conv_base = slab_vas[metas[k].slab_idx] + metas[k].slab_off; ++k; }
-      if (fl & 4u) bind_amuse_mat(metas[k++], slab_vas, dl.attn_conv_proj);
-      if (fl & 8u) bind_amuse_mat(metas[k++], slab_vas, dl.mlp_conv_proj);
-      bind_amuse_mat(metas[k++], slab_vas, dl.q_proj);
-      bind_amuse_mat(metas[k++], slab_vas, dl.k_proj);
-      bind_amuse_mat(metas[k++], slab_vas, dl.v_proj);
-      bind_amuse_mat(metas[k++], slab_vas, dl.o_proj);
-      bind_amuse_mat(metas[k++], slab_vas, dl.mlp_gu);
-      bind_amuse_mat(metas[k++], slab_vas, dl.mlp_down);
+      if ((fl & 4u) && !bind_non_skipped_mat(k++, dl.attn_conv_proj)) return false;
+      if ((fl & 8u) && !bind_non_skipped_mat(k++, dl.mlp_conv_proj)) return false;
+      if (!bind_non_skipped_mat(k++, dl.q_proj)) return false;
+      if (!bind_non_skipped_mat(k++, dl.k_proj)) return false;
+      if (!bind_non_skipped_mat(k++, dl.v_proj)) return false;
+      if (!bind_non_skipped_mat(k++, dl.o_proj)) return false;
+      if (!bind_non_skipped_mat(k++, dl.mlp_gu)) return false;
+      if (!bind_non_skipped_mat(k++, dl.mlp_down)) return false;
     }
     df_has_selector_ = (hdr.has_selector != 0);
     if (df_has_selector_) {
-      bind_amuse_mat(metas[k++], slab_vas, df_sel_hproj_dev_);
+      if (!bind_non_skipped_mat(k++, df_sel_hproj_dev_)) return false;
       if (!upload_dflash2_selector_codebooks_gpu(err)) return false;
     }
     df_cfg_ = dcfg;
@@ -9439,6 +9598,9 @@ class MuseGlimmerEngine {
     for (size_t i = 0; i < df_cfg_.target_layer_ids.size(); ++i) {
       const int32_t lid = df_cfg_.target_layer_ids[i];
       if (lid >= 0 && lid < arch_.n_layers) df_tap_index_[static_cast<size_t>(lid)] = static_cast<int32_t>(i);
+    }
+    if (has_fq2_overlay && !overlay_dflash2_fitq2_gguf_aql(fitq2_overlay_path, err)) {
+      return false;
     }
     if (!alloc_dflash2_scratch_aql(err)) return false;
     dflash2_loaded_ = true;
