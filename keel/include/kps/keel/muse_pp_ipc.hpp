@@ -81,6 +81,7 @@ inline constexpr uint32_t kHasTreePlan = 1u << 6;
 inline constexpr uint32_t kWantTaps = 1u << 7;
 inline constexpr uint32_t kPrepopulatedTreeMeta = 1u << 8;
 inline constexpr uint32_t kPriorHasTaps = 1u << 9;
+inline constexpr uint32_t kHasBatchRowPos = 1u << 10;
 }  // namespace pp_flag
 
 inline constexpr int32_t kMaxPpTreeStreams = 8;
@@ -371,6 +372,7 @@ struct alignas(64) PpWorkerControl {
 
   size_t tokens_off = 0;
   size_t batch_slots_off = 0;
+  size_t batch_row_pos_off = 0;
   size_t accepted_path_off = 0;
   size_t tree_plan_off = 0;
   size_t argmax_off = 0;
@@ -583,6 +585,7 @@ class PpIpcCoordinator {
       };
       carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.tokens_off);
       carve(static_cast<size_t>(std::max(max_batch, max_slots)) * sizeof(int32_t), c.batch_slots_off);
+      carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.batch_row_pos_off);
       carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.accepted_path_off);
       carve(tree_plan_bytes, c.tree_plan_off);
       c.tree_meta_bytes = tree_meta_bytes;
@@ -636,6 +639,7 @@ class PpIpcCoordinator {
       std::memcpy(dst->pci_bdf, src.pci_bdf, sizeof(dst->pci_bdf));
       dst->tokens_off = src.tokens_off;
       dst->batch_slots_off = src.batch_slots_off;
+      dst->batch_row_pos_off = src.batch_row_pos_off;
       dst->accepted_path_off = src.accepted_path_off;
       dst->tree_plan_off = src.tree_plan_off;
       dst->argmax_off = src.argmax_off;

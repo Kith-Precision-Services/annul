@@ -197,6 +197,10 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
           const auto* tap_in = reinterpret_cast<const uint16_t*>(w.edge_tap16(stage_idx - 1, buf_idx));
           c->meta.df_num_taps = static_cast<int32_t>(tap_in[0] ^ tap_in[1]);
           c->meta.slot_df_ctx_pos = static_cast<int32_t>(c->taps_mode);
+          if (c->flags & pp_flag::kHasBatchRowPos) {
+            const auto* rpos = reinterpret_cast<const int32_t*>(w.slice_base() + c->batch_row_pos_off);
+            c->meta.tree_n_streams = rpos[0] + rpos[static_cast<size_t>(c->n_batch_slots - 1u)];
+          }
         }
       }
       w.finish_cmd(seq, true);
@@ -363,6 +367,30 @@ void test_three_stage_shm_handoff() {
         assert(am_rs[0] == 51 + 10 + 20 && am_rs[1] == 52 + 10 + 20);
         assert(c2_rs->meta.df_num_taps == (0x1234 ^ 0x5678));
         assert(c2_rs->meta.slot_df_ctx_pos == 2);
+      }
+      // Verify batched LinearVerify batch_row_pos wire round-trip (kHasBatchRowPos).
+      {
+        const int32_t lv_toks[4] = {10, 11, 20, 21};
+        const int32_t lv_slots[4] = {7, 7, 8, 8};
+        const int32_t lv_rpos[4] = {3021, 3022, 3021, 3022};
+        for (int32_t si : all_stages) {
+          auto* ci = coord.ctrl(si);
+          ci->slot_id = -1;
+          ci->n_tokens = 4u;
+          ci->n_batch_slots = 4u;
+          ci->int_arg2 = 0;
+          ci->mode = 3u;  // ForwardMode::LinearVerify
+          ci->taps_mode = 0u;
+          ci->flags = pp_flag::kWantTaps | pp_flag::kHasBatchRowPos;
+          std::memcpy(coord.slice_base(si) + ci->tokens_off, lv_toks, sizeof(lv_toks));
+          std::memcpy(coord.slice_base(si) + ci->batch_slots_off, lv_slots, sizeof(lv_slots));
+          std::memcpy(coord.slice_base(si) + ci->batch_row_pos_off, lv_rpos, sizeof(lv_rpos));
+          assert(coord.call(si, PpIpcOpcode::RunForward, 5000u, err));
+        }
+        const auto* c2_lv = coord.ctrl(2);
+        const auto* am_lv = reinterpret_cast<const int32_t*>(coord.slice_base(2) + c2_lv->argmax_off);
+        assert(am_lv[0] == 10 + 30 && am_lv[3] == 21 + 30);
+        assert(c2_lv->meta.tree_n_streams == 3021 + 3022);
       }
 
       // Partial snapshot failure (stage 1 OOM on snap_id=99) reports error and waits all peers.

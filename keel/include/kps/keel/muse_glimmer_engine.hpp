@@ -2362,6 +2362,10 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: model not loaded";
       return false;
     }
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: capture_solospec_teacher_row is unsupported in PP mode";
+      return false;
+    }
     if (opts_.kv_quant != tq_kv::VellumKvQuantMode::FP16) {
       err = "MuseGlimmerEngine: teacher cache capture requires kv_quant=FP16";
       return false;
@@ -3699,6 +3703,10 @@ class MuseGlimmerEngine {
       std::string& err) {
     out_summary = muse_tree::MuseTreeVerifySummary{};
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: forward_tree_verify64_and_compact_coupled is unsupported in PP mode";
+      return false;
+    }
     if (!has_tree64_gpu_kernels()) {
       err = "MuseGlimmerEngine: 64-node GPU tree verify kernels unavailable";
       return false;
@@ -3900,6 +3908,10 @@ class MuseGlimmerEngine {
       std::string& err) {
     out_summary = SparseVerifySummary{};
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: forward_tree_verify_and_compact_sparse is unsupported in PP mode";
+      return false;
+    }
     if (!gpu_fused_verify_available()) {
       err = "MuseGlimmerEngine: GPU fused sparse verify unavailable";
       return false;
@@ -4060,6 +4072,10 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: model and SoloSpec adapter must be loaded";
       return false;
     }
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: forward_solospec_draft is unsupported in PP mode";
+      return false;
+    }
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
       err = "MuseGlimmerEngine: invalid slot_id";
       return false;
@@ -4091,6 +4107,10 @@ class MuseGlimmerEngine {
       std::string& err) {
     if (!model_loaded_) {
       err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: forward_tree_verify is unsupported in PP mode";
       return false;
     }
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
@@ -4376,6 +4396,10 @@ class MuseGlimmerEngine {
     out_used_sparse = false;
     if (!model_loaded_ || !solospec_loaded_) {
       err = "MuseGlimmerEngine: model and SoloSpec adapter must be loaded";
+      return false;
+    }
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: forward_solospec_draft_batch is unsupported in PP mode";
       return false;
     }
     if (reqs.empty()) {
@@ -10713,6 +10737,10 @@ class MuseGlimmerEngine {
 
   bool ensure_slot_backed(int32_t slot_id, int32_t needed_tokens, std::string& err,
                           muse_kv::Hold hold = {}) {
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: ensure_slot_backed cannot run on PP coordinator";
+      return false;
+    }
     auto& s = slots_[static_cast<size_t>(slot_id)];
     // Allocate the assistant before advancing the target. A failed allocation
     // must never leave an accepted target prefix with a missing assistant ring.
@@ -13635,6 +13663,7 @@ class MuseGlimmerEngine {
     std::span<const int32_t> tokens{};
     int32_t single_slot_id = -1;
     std::span<const int32_t> batch_slots{};
+    std::span<const int32_t> batch_row_pos{};
     int32_t n_logit_rows = 0;
     ForwardMode mode = ForwardMode::Standard;
     const solospec::VellumTreePlan* tree_plan = nullptr;
@@ -14164,8 +14193,13 @@ class MuseGlimmerEngine {
                             job.mode == ForwardMode::LinearVerify);
 
     if (job.tokens.size() > static_cast<size_t>(opts_.max_batch) ||
-        job.batch_slots.size() > static_cast<size_t>(opts_.max_batch)) {
+        job.batch_slots.size() > static_cast<size_t>(opts_.max_batch) ||
+        job.batch_row_pos.size() > static_cast<size_t>(opts_.max_batch)) {
       err = "MuseGlimmerEngine: PP job exceeds max_batch";
+      return false;
+    }
+    if (!job.batch_row_pos.empty() && job.batch_row_pos.size() != job.batch_slots.size()) {
+      err = "MuseGlimmerEngine: PP job batch_row_pos/batch_slots size mismatch";
       return false;
     }
     c->slot_id = job.single_slot_id;
@@ -14184,6 +14218,7 @@ class MuseGlimmerEngine {
     if (stage_i + 1 == n_stages && job.out_sparse) flags |= muse_pp::pp_flag::kWantSparse;
     if (force_exact_lm_head_depth_ > 0) flags |= muse_pp::pp_flag::kExactLmHead;
     if (job.tree_plan) flags |= muse_pp::pp_flag::kHasTreePlan;
+    if (!job.batch_row_pos.empty()) flags |= muse_pp::pp_flag::kHasBatchRowPos;
     if (want_taps) {
       flags |= muse_pp::pp_flag::kWantTaps;
       for (int32_t p = 0; p < stage_i; ++p) {
@@ -14201,6 +14236,10 @@ class MuseGlimmerEngine {
     if (!job.batch_slots.empty()) {
       std::memcpy(base + c->batch_slots_off, job.batch_slots.data(),
                   job.batch_slots.size() * sizeof(int32_t));
+    }
+    if (!job.batch_row_pos.empty()) {
+      std::memcpy(base + c->batch_row_pos_off, job.batch_row_pos.data(),
+                  job.batch_row_pos.size() * sizeof(int32_t));
     }
     if (job.tree_plan) {
       std::memcpy(base + c->tree_plan_off, job.tree_plan, sizeof(solospec::VellumTreePlan));
@@ -15105,6 +15144,7 @@ class MuseGlimmerEngine {
         const bool want_logits = (c->flags & muse_pp::pp_flag::kWantLogits) != 0u;
         const bool want_sparse = (c->flags & muse_pp::pp_flag::kWantSparse) != 0u;
         const bool has_tp = (c->flags & muse_pp::pp_flag::kHasTreePlan) != 0u;
+        const bool has_batch_row_pos = (c->flags & muse_pp::pp_flag::kHasBatchRowPos) != 0u;
         const bool prepop_tree = (c->flags & muse_pp::pp_flag::kPrepopulatedTreeMeta) != 0u;
         const bool commit_df = (c->flags & muse_pp::pp_flag::kCommitDfTaps) != 0u;
         const bool discard_taps = (c->flags & muse_pp::pp_flag::kDiscardTaps) != 0u;
@@ -15159,11 +15199,22 @@ class MuseGlimmerEngine {
           }
         }
 
+        if (ok && (c->n_tokens > static_cast<uint32_t>(h->max_batch) ||
+                   c->n_batch_slots > static_cast<uint32_t>(h->max_batch) ||
+                   (has_batch_row_pos && c->n_batch_slots != c->n_tokens))) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: PP RunForward row count exceeds max_batch or mismatches batch_row_pos";
+        }
         if (ok) {
           std::span<const int32_t> toks(
               reinterpret_cast<const int32_t*>(base + c->tokens_off), c->n_tokens);
           std::span<const int32_t> bslots(
               reinterpret_cast<const int32_t*>(base + c->batch_slots_off), c->n_batch_slots);
+          std::span<const int32_t> brow_pos;
+          if (has_batch_row_pos) {
+            brow_pos = std::span<const int32_t>(
+                reinterpret_cast<const int32_t*>(base + c->batch_row_pos_off), c->n_batch_slots);
+          }
           solospec::VellumTreePlan tp_local{};
           const solospec::VellumTreePlan* tp_ptr = nullptr;
           if (has_tp) {
@@ -15233,7 +15284,7 @@ class MuseGlimmerEngine {
                 toks, c->slot_id, bslots, c->int_arg0, am_out,
                 want_logits ? &lg_out : nullptr, op_err,
                 static_cast<ForwardMode>(c->mode), tp_ptr, nullptr, nullptr, false,
-                want_sparse ? &sp_out : nullptr, nullptr, {}, {}, nullptr, false, 0, 0, false,
+                want_sparse ? &sp_out : nullptr, nullptr, brow_pos, {}, nullptr, false, 0, 0, false,
                 static_cast<DFlashTaps>(c->taps_mode), false, &io);
           }
 
@@ -15486,15 +15537,23 @@ class MuseGlimmerEngine {
         const int32_t n_written = c->int_arg1;
         const int32_t tap_off = c->int_arg2;
         const int32_t keep = static_cast<int32_t>(c->n_accepted);
-        auto& s = slots_[static_cast<size_t>(c->slot_id)];
-        if (stage_idx + 1 == n_stages && dflash2_loaded_ && s.df_ctx_pos == base_pos) {
-          ok = commit_dflash2_taps_aql(c->slot_id, keep, op_err, /*skipped=*/0, tap_off);
-        }
-        if (ok) {
-          s.last_lv_tap_row_off = -1;
-          s.pos = base_pos + keep;
-          s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
-          touch_slot_state(s);
+        if (c->slot_id < 0 || static_cast<size_t>(c->slot_id) >= slots_.size() ||
+            keep <= 0 || n_written < keep || base_pos < 0 ||
+            base_pos + n_written > opts_.max_ctx ||
+            tap_off < 0 || tap_off + keep > opts_.max_batch) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: CommitLinearVerify arguments out of range";
+        } else {
+          auto& s = slots_[static_cast<size_t>(c->slot_id)];
+          if (stage_idx + 1 == n_stages && dflash2_loaded_ && s.df_ctx_pos == base_pos) {
+            ok = commit_dflash2_taps_aql(c->slot_id, keep, op_err, /*skipped=*/0, tap_off);
+          }
+          if (ok) {
+            s.last_lv_tap_row_off = -1;
+            s.pos = base_pos + keep;
+            s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
+            touch_slot_state(s);
+          }
         }
       } else {
         ok = false;
@@ -15547,6 +15606,10 @@ class MuseGlimmerEngine {
       DFlashTaps taps = DFlashTaps::Default,
       bool async_stage1 = false,
       StageIo* stage_io = nullptr) {
+    if (pp_active()) {
+      err = "MuseGlimmerEngine: run_forward_aql cannot run on PP coordinator";
+      return false;
+    }
     if (!opts_.pp_has_lm_head) n_logit_rows = 0;
     const bool capture_df = dflash2_loaded_ && taps != DFlashTaps::DiscardOverwritten &&
                             (mode == ForwardMode::Standard ||
@@ -20216,12 +20279,24 @@ class MuseGlimmerEngine {
     }
     std::vector<int32_t> argmax_local;
     auto* dst_am = out_argmax ? out_argmax : &argmax_local;
-    if (!run_forward_aql(flat_toks, -1, batch_slots, total_m, *dst_am, out_logits, err,
-                         ForwardMode::LinearVerify, nullptr, nullptr, nullptr, false,
-                         out_sparse, nullptr, batch_row_pos, {})) {
+    if (pp_active()) {
+      PpPipelineJob job{};
+      job.tokens = flat_toks;
+      job.single_slot_id = -1;
+      job.batch_slots = batch_slots;
+      job.batch_row_pos = batch_row_pos;
+      job.n_logit_rows = total_m;
+      job.mode = ForwardMode::LinearVerify;
+      job.out_argmax = dst_am;
+      job.out_logits = out_logits;
+      job.out_sparse = out_sparse;
+      if (!run_pp_single_job(job, err)) return false;
+    } else if (!run_forward_aql(flat_toks, -1, batch_slots, total_m, *dst_am, out_logits, err,
+                                ForwardMode::LinearVerify, nullptr, nullptr, nullptr, false,
+                                out_sparse, nullptr, batch_row_pos, {})) {
       return false;
     }
-    if (solospec_tail_fusion_loaded_ || dflash2_loaded_) {
+    if (solospec_tail_fusion_loaded_ || has_dflash2()) {
       int32_t tap_off = 0;
       for (const auto& r : reqs) {
         slots_[static_cast<size_t>(r.slot_id)].last_lv_tap_row_off = tap_off;
