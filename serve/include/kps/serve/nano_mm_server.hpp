@@ -874,6 +874,8 @@ class NanoMmServer {
     out += ",\"mem_available_bytes\":" + std::to_string(read_host_mem_available_bytes());
     out += ",\"max_body_bytes\":" + std::to_string(cfg_.max_body_bytes);
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
+    out += ",\"choice_span\":" + std::string(engine_.has_choice_span() ? "true" : "false");
+    out += ",\"xval_num\":" + std::string(engine_.has_xval_num() ? "true" : "false");
     out += ",\"bidirectional_full\":" +
            std::string(engine_.arch().bidirectional_full ? "true" : "false");
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
@@ -2240,7 +2242,8 @@ class NanoMmServer {
     out_ns = std::string(root.get_str("scope_key").value_or("default"));
     out_scope.caller_id = http_req.caller_request_id.empty() ? out_ns : http_req.caller_request_id;
     out_allow_shared_cache = false;
-    const bool allow_cache_arch = !engine_.arch().bidirectional_full;
+    const bool allow_cache_arch =
+        !engine_.arch().bidirectional_full && !engine_.has_xval_num();
 
 #if defined(ANNUL_WIDE_SIGNED_SCOPE) && ANNUL_WIDE_SIGNED_SCOPE
     if (cfg_.hop_verifier && !http_req.vellum_hop_envelope.empty()) {
@@ -2686,7 +2689,9 @@ class NanoMmServer {
       kps::keel::gemma4::Gemma4ForwardResult& out_fwd,
       uint32_t& out_cached_tokens,
       int& out_status,
-      std::string& out_err) {
+      std::string& out_err,
+      const kps::keel::gemma4::Gemma4ChoiceSpan* choice_spans = nullptr,
+      size_t n_choice_spans = 0u) {
     out_cached_tokens = 0u;
     out_slot = -1;
     out_lease.reset();
@@ -2928,7 +2933,9 @@ class NanoMmServer {
             out_fwd,
             out_err,
             nullptr,
-            transport_cancelled)) {
+            transport_cancelled,
+            choice_spans,
+            n_choice_spans)) {
       const bool cancelled =
           (transport_cancelled && transport_cancelled()) ||
           (out_err.find("cancelled") != std::string::npos);
@@ -3354,12 +3361,28 @@ class NanoMmServer {
 
     kps::keel::gemma4::Gemma4ForwardResult fwd;
     const bool use_choice_lm = engine_.has_choice_lm();
+    std::vector<kps::keel::gemma4::Gemma4ChoiceSpan> span_vec;
+    if (engine_.has_choice_span() && archive_.has_tokenizer()) {
+      std::vector<const float*> mm_mask(qseq.token_ids.size(), nullptr);
+      float dummy_mm = 0.0f;
+      for (const auto& sp : qseq.media_spans) {
+        const size_t end = std::min<size_t>(
+            qseq.token_ids.size(),
+            static_cast<size_t>(sp.soft_start) + static_cast<size_t>(sp.soft_len));
+        for (size_t p = sp.soft_start; p < end; ++p) mm_mask[p] = &dummy_mm;
+      }
+      span_vec = kps::keel::gemma4::find_lm_choice_option_token_spans(
+          archive_.tokenizer(), qseq.token_ids.data(), qseq.token_ids.size(),
+          options.size(), mm_mask.data());
+    }
     int32_t q_slot = -1;
     std::optional<SlotLease> q_lease;
     const bool think_active = (think_tokens > 0 && use_choice_lm);
-    const size_t hoisted_len = (allow_shared_cache && media.payloads.empty())
-                                   ? find_hoisted_prefix_tokens(prompt, qseq)
-                                   : 0u;
+    const size_t hoisted_len =
+        (allow_shared_cache && media.payloads.empty() && !engine_.has_choice_span() &&
+         !engine_.has_xval_num())
+            ? find_hoisted_prefix_tokens(prompt, qseq)
+            : 0u;
     if (hoisted_len > 0u) {
       // Cache and park slot at the hoisted few-shot prefix so subsequent items
       // on the same task reuse the entire worked-example KV cache.
@@ -3420,7 +3443,9 @@ class NanoMmServer {
       if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
                                         loop_passes, !use_choice_lm, use_choice_lm,
                                         transport_cancelled, q_slot, q_lease,
-                                        fwd, out.cached_tokens, out_status, out_err)) {
+                                        fwd, out.cached_tokens, out_status, out_err,
+                                        span_vec.empty() ? nullptr : span_vec.data(),
+                                        span_vec.size())) {
         return false;
       }
       if (think_active) {
@@ -3569,7 +3594,8 @@ class NanoMmServer {
     clamp_spans(qseqs[0].media_spans);
 
     // Degenerate zero-prefix fallback: score each rotation independently.
-    if (shared_len == 0u || engine_.arch().bidirectional_full) {
+    if (shared_len == 0u || engine_.arch().bidirectional_full ||
+        engine_.has_choice_span() || engine_.has_xval_num()) {
       out_perms.reserve(shifts.size());
       for (size_t p = 0; p < shifts.size(); ++p) {
         const auto rot_opts = rotate_options_cyclic(options, shifts[p]);
@@ -3850,7 +3876,8 @@ class NanoMmServer {
     const bool use_choice_lm = engine_.has_choice_lm();
 
     for (const auto& grp : groups) {
-      if (grp.size() == 1u || engine_.arch().bidirectional_full) {
+      if (grp.size() == 1u || engine_.arch().bidirectional_full ||
+          engine_.has_choice_span() || engine_.has_xval_num()) {
         for (size_t idx : grp) {
           if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, items[idx].state,
                                   items[idx].ask, items[idx].options, media, loop_passes,

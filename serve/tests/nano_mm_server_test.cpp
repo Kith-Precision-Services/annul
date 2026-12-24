@@ -3718,6 +3718,212 @@ void test_bidirectional_full_differs_from_causal_and_chunk_invariance() {
   std::printf("[PASS] test_bidirectional_full_differs_from_causal_and_chunk_invariance (causal_diff=%.4f chunk_diff=%.2e)\n",
               max_causal_diff, max_chunk_diff);
 }
+
+void test_choice_span_and_xval_num_parity() {
+  using kps::keel::gemma4::compute_numeric_span_features;
+  using kps::keel::gemma4::extract_xval_num_features_from_pieces;
+  using kps::keel::gemma4::scan_numeric_spans;
+
+  // 1. Exact numeric feature extraction parity with Rust `wave2.rs`.
+  const auto spans = scan_numeric_spans("v3.2 p99 gpt-4 1.2.3 foo_12 x=-3.2 $14.50 0.029, 0.030 99.9%");
+  assert(spans.size() == 5u);
+  assert(std::abs(spans[0].value - (-3.2)) < 1e-12);
+  assert(std::abs(spans[1].value - 14.5) < 1e-12);
+  assert(std::abs(spans[2].value - 0.029) < 1e-12);
+  assert(std::abs(spans[3].value - 0.030) < 1e-12);
+  assert(std::abs(spans[4].value - 99.9) < 1e-12);
+
+  const auto f_pair = compute_numeric_span_features({0.029, 0.030});
+  assert(f_pair[0][0] == 1.0 && f_pair[1][0] == 1.0);
+  assert(std::abs(f_pair[0][1] - std::log1p(0.029) / 10.0) < 1e-12);
+  assert(std::abs(f_pair[1][1] - std::log1p(0.030) / 10.0) < 1e-12);
+  assert(std::abs(f_pair[0][2] - (-1.0)) < 1e-12);
+  assert(std::abs(f_pair[1][2] - 1.0) < 1e-12);
+  assert(std::abs(f_pair[0][3] + f_pair[1][3]) < 1e-12);
+  assert(f_pair[0][3] < 0.0 && f_pair[1][3] > 0.0);
+
+  const auto f_ties = compute_numeric_span_features({1.0, 2.0, 2.0, 5.0});
+  assert(std::abs(f_ties[0][2] - (-1.0)) < 1e-12);
+  assert(std::abs(f_ties[1][2] - 0.0) < 1e-12);
+  assert(std::abs(f_ties[2][2] - 0.0) < 1e-12);
+  assert(std::abs(f_ties[3][2] - 1.0) < 1e-12);
+
+  const std::vector<std::pair<bool, std::string>> p_sp = {
+      {false, "\xe2\x96\x81""a"}, {false, "\xe2\x96\x81""0."}, {false, "029"},
+      {false, "\xe2\x96\x81""0."}, {false, "030"},
+  };
+  const std::vector<std::pair<bool, std::string>> p_gp = {
+      {false, "\xc4\xa0""a"}, {false, "\xc4\xa0""0."}, {false, "029"},
+      {false, "\xc4\xa0""0."}, {false, "030"},
+  };
+  const auto x_sp = extract_xval_num_features_from_pieces(p_sp);
+  const auto x_gp = extract_xval_num_features_from_pieces(p_gp);
+  assert(x_sp == x_gp);
+  assert(std::abs(x_sp[1 * 4 + 2] - (-1.0f)) < 1e-6f);
+  assert(std::abs(x_sp[2 * 4 + 2] - (-1.0f)) < 1e-6f);
+  assert(std::abs(x_sp[3 * 4 + 2] - 1.0f) < 1e-6f);
+  assert(std::abs(x_sp[4 * 4 + 2] - 1.0f) < 1e-6f);
+
+  // 2. Birth identity + active delta + chunk invariance under bidirectional_full.
+  auto cfg = make_synth_mm_arch();
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+  const uint64_t h = static_cast<uint64_t>(cfg.hidden_size);
+  const uint64_t r = 16u;
+
+  std::mt19937 rng(20261224);
+  std::normal_distribution<float> dist(0.0f, 0.25f);
+  std::vector<float> wu(static_cast<size_t>(r * h));
+  std::vector<float> wv(static_cast<size_t>(r * h));
+  std::vector<float> wun_zero(static_cast<size_t>(h), 0.0f);
+  std::vector<float> wun_act(static_cast<size_t>(h));
+  std::vector<float> xw_zero(static_cast<size_t>(4u * h), 0.0f);
+  std::vector<float> xw_act(static_cast<size_t>(4u * h));
+  for (float& v : wu) v = dist(rng);
+  for (float& v : wv) v = dist(rng);
+  for (float& v : wun_act) v = dist(rng);
+  for (float& v : xw_act) v = dist(rng) * 0.5f;
+
+  auto enable_bidir = [](const std::filesystem::path& dir) {
+    std::ifstream ifs(dir / "config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string needle = "\"use_double_wide_mlp\": true,";
+    const size_t pos = txt.find(needle);
+    assert(pos != std::string::npos);
+    txt.replace(pos, needle.size(), "\"use_double_wide_mlp\": true,\n    \"bidirectional_full\": true,");
+    std::ofstream ofs(dir / "config.json");
+    ofs << txt;
+  };
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto run_req = [&](const std::filesystem::path& dir, int32_t prefill_chunk,
+                     const std::string& body, bool* out_cs = nullptr, bool* out_xn = nullptr) {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.model_alias = "kith-nano-wave2-synth";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.prefill_chunk = prefill_chunk;
+    scfg.default_loop_passes = 1;
+    NanoMmServer server(scfg);
+    std::string err;
+    assert(server.init(err));
+    const auto hj = parse_or_die(server.health_json());
+    if (out_cs) *out_cs = hj.get_bool("choice_span").value_or(false);
+    if (out_xn) *out_xn = hj.get_bool("xval_num").value_or(false);
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body;
+    const auto resp = server.handle_decide_request(std::move(req));
+    assert(resp.http_status == 200);
+    return parse_or_die(resp.body);
+  };
+
+  const auto base_dir = std::filesystem::temp_directory_path() / "annul_w2_base_test";
+  const auto zero_dir = std::filesystem::temp_directory_path() / "annul_w2_zero_test";
+  const auto span_dir = std::filesystem::temp_directory_path() / "annul_w2_span_test";
+  const auto xval_dir = std::filesystem::temp_directory_path() / "annul_w2_xval_test";
+  const auto both_dir = std::filesystem::temp_directory_path() / "annul_w2_both_test";
+
+  write_synth_mm_bundle(base_dir, cfg);
+  write_synth_mm_bundle(zero_dir, cfg, {
+      {"choice_span_on", {1u}, true, {1.0f}},
+      {"choice_span.w_u", {r, h}, true, wu},
+      {"choice_span.w_v", {r, h}, true, wv},
+      {"choice_span.w_unary", {1u, h}, true, wun_zero},
+      {"choice_span.g_span", {1u}, true, {0.0f}},
+      {"xval_num_on", {1u}, true, {1.0f}},
+      {"xval_num.w_proj", {4u, h}, true, xw_zero},
+  });
+  write_synth_mm_bundle(span_dir, cfg, {
+      {"choice_span_on", {1u}, true, {1.0f}},
+      {"choice_span.w_u", {r, h}, true, wu},
+      {"choice_span.w_v", {r, h}, true, wv},
+      {"choice_span.w_unary", {1u, h}, true, wun_act},
+      {"choice_span.g_span", {1u}, true, {0.75f}},
+  });
+  write_synth_mm_bundle(xval_dir, cfg, {
+      {"xval_num_on", {1u}, true, {1.0f}},
+      {"xval_num.w_proj", {4u, h}, true, xw_act},
+  });
+  write_synth_mm_bundle(both_dir, cfg, {
+      {"choice_span_on", {1u}, true, {1.0f}},
+      {"choice_span.w_u", {r, h}, true, wu},
+      {"choice_span.w_v", {r, h}, true, wv},
+      {"choice_span.w_unary", {1u, h}, true, wun_act},
+      {"choice_span.g_span", {1u}, true, {0.75f}},
+      {"xval_num_on", {1u}, true, {1.0f}},
+      {"xval_num.w_proj", {4u, h}, true, xw_act},
+  });
+  for (const auto& d : {base_dir, zero_dir, span_dir, xval_dir, both_dir}) enable_bidir(d);
+
+  const std::string body =
+      R"({"state":"Canary latency 0.029 vs budget 0.030 across 4 zones.","questions":{"q1":{"type":"choice","criteria":["hold","promote","rollback"]}}})";
+
+  bool b_cs = true, b_xn = true, z_cs = false, z_xn = false;
+  const auto j_base = run_req(base_dir, 512, body, &b_cs, &b_xn);
+  const auto j_zero = run_req(zero_dir, 512, body, &z_cs, &z_xn);
+  assert(!b_cs && !b_xn && z_cs && z_xn);
+
+  const auto j_span = run_req(span_dir, 512, body);
+  const auto j_xval = run_req(xval_dir, 512, body);
+  const auto j_both_big = run_req(both_dir, 512, body);
+  const auto j_both_c8 = run_req(both_dir, 8, body);
+
+  const auto* pb = j_base.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* pz = j_zero.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* psp = j_span.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* pxv = j_xval.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* pbb = j_both_big.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* pb8 = j_both_c8.get("answers")->get("q1")->get("probabilities")->as_object();
+  assert(pb && pz && psp && pxv && pbb && pb8 && pb->size() == 3u);
+
+  double zero_diff = 0.0, span_diff = 0.0, xval_diff = 0.0, chunk_diff = 0.0;
+  for (const auto& [k, vb] : *pb) {
+    zero_diff = std::max(zero_diff, std::abs(*vb.as_number() - *pz->at(k).as_number()));
+    span_diff = std::max(span_diff, std::abs(*vb.as_number() - *psp->at(k).as_number()));
+    xval_diff = std::max(xval_diff, std::abs(*vb.as_number() - *pxv->at(k).as_number()));
+    chunk_diff = std::max(chunk_diff, std::abs(*pbb->at(k).as_number() - *pb8->at(k).as_number()));
+  }
+  assert(zero_diff < 1e-6);
+  assert(span_diff > 1e-4);
+  assert(xval_diff > 1e-4);
+  assert(chunk_diff < 1e-5);
+
+  // Also test xval_num + causal chunk invariance.
+  const auto xval_causal_dir = std::filesystem::temp_directory_path() / "annul_w2_xval_causal_test";
+  write_synth_mm_bundle(xval_causal_dir, cfg, {
+      {"xval_num_on", {1u}, true, {1.0f}},
+      {"xval_num.w_proj", {4u, h}, true, xw_act},
+  });
+  const auto j_xc64 = run_req(xval_causal_dir, 64, body);
+  const auto j_xc8 = run_req(xval_causal_dir, 8, body);
+  double causal_chunk_diff = 0.0;
+  const auto* p64 = j_xc64.get("answers")->get("q1")->get("probabilities")->as_object();
+  const auto* p8 = j_xc8.get("answers")->get("q1")->get("probabilities")->as_object();
+  for (const auto& [k, v64] : *p64) {
+    causal_chunk_diff = std::max(causal_chunk_diff, std::abs(*v64.as_number() - *p8->at(k).as_number()));
+  }
+  assert(causal_chunk_diff < 1e-5);
+
+  for (const auto& d : {base_dir, zero_dir, span_dir, xval_dir, both_dir, xval_causal_dir}) {
+    std::filesystem::remove_all(d);
+  }
+  std::printf(
+      "[PASS] test_choice_span_and_xval_num_parity (zero_diff=%.2e span_diff=%.4f xval_diff=%.4f chunk_diff=%.2e causal_chunk=%.2e)\n",
+      zero_diff, span_diff, xval_diff, chunk_diff, causal_chunk_diff);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3745,6 +3951,7 @@ int main(int argc, char** argv) {
   run("engram_v1_birth_identity_and_active_delta", test_engram_v1_birth_identity_and_active_delta);
   run("bidirectional_full_differs_from_causal_and_chunk_invariance",
       test_bidirectional_full_differs_from_causal_and_chunk_invariance);
+  run("choice_span_and_xval_num_parity", test_choice_span_and_xval_num_parity);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
