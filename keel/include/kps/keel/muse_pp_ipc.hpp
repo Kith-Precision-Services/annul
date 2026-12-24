@@ -837,6 +837,19 @@ class PpIpcCoordinator {
       err = "PP IPC: call_parallel exceeds max stages (32)";
       return false;
     }
+    uint32_t seen_mask = 0u;
+    for (int32_t si : stages) {
+      if (si < 0 || si >= n_stages_ || si >= 32) {
+        err = "PP IPC: call_parallel stage index out of range";
+        return false;
+      }
+      const uint32_t bit = 1u << static_cast<uint32_t>(si);
+      if ((seen_mask & bit) != 0u) {
+        err = "PP IPC: call_parallel duplicate stage index";
+        return false;
+      }
+      seen_mask |= bit;
+    }
     bool all_ok = true;
     std::string first_err;
     for (size_t i = 0u; i < stages.size(); ++i) {

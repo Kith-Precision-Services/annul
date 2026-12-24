@@ -9567,6 +9567,37 @@ class MuseGlimmerEngine {
     return best;
   }
 
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+  bool emit_kv_clone_2d(
+      GpuBurst& burst, uint64_t d_va, uint64_t s_va, uint64_t d_st, uint64_t s_st,
+      int32_t rb, int32_t nl, int32_t nr, std::string& err) {
+    if (nl <= 0 || nr <= 0) return true;
+    return burst.emit(k_.kv_clone_2d, static_cast<uint32_t>((nr + 15) / 16), static_cast<uint32_t>(nl), 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(d_va, err) && kp.push_ptr(s_va, err) &&
+                               kp.push<uint64_t>(d_st, err) && kp.push<uint64_t>(s_st, err) &&
+                               kp.push<int32_t>(rb, err) && kp.push<int32_t>(nl, err) &&
+                               kp.push<int32_t>(nr, err);
+                      }, err);
+  }
+
+  bool emit_kv_clone_ring(
+      GpuBurst& burst, uint64_t d_va, uint64_t s_va, uint64_t d_st, uint64_t s_st,
+      int32_t rb, int32_t nl, int32_t p0, int32_t nr, int32_t d_cap, int32_t s_cap, std::string& err) {
+    if (nl <= 0 || nr <= 0) return true;
+    return burst.emit(k_.kv_clone_ring, static_cast<uint32_t>((nr + 15) / 16), static_cast<uint32_t>(nl), 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(d_va, err) && kp.push_ptr(s_va, err) &&
+                               kp.push<uint64_t>(d_st, err) && kp.push<uint64_t>(s_st, err) &&
+                               kp.push<int32_t>(rb, err) && kp.push<int32_t>(nl, err) &&
+                               kp.push<int32_t>(p0, err) && kp.push<int32_t>(nr, err) &&
+                               kp.push<int32_t>(d_cap, err) && kp.push<int32_t>(s_cap, err);
+                      }, err);
+  }
+#endif
+
   bool clone_kv_prefix_to_slot(
       int32_t dst_slot,
       int32_t donor_slot,
@@ -9598,29 +9629,6 @@ class MuseGlimmerEngine {
     const int32_t df_row_b = static_cast<int32_t>(df_cfg_.n_kv_heads) * df_cfg_.head_dim * static_cast<int32_t>(sizeof(uint16_t));
 
     GpuBurst burst(this, 8u);
-    auto emit_2d = [&](uint64_t d_va, uint64_t s_va, uint64_t d_st, uint64_t s_st,
-                       int32_t rb, int32_t nl, int32_t nr) -> bool {
-      if (nl <= 0 || nr <= 0) return true;
-      return burst.emit(k_.kv_clone_2d, static_cast<uint32_t>((nr + 15) / 16), static_cast<uint32_t>(nl), 1, 256, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(d_va, err) && kp.push_ptr(s_va, err) &&
-                                 kp.push<uint64_t>(d_st, err) && kp.push<uint64_t>(s_st, err) &&
-                                 kp.push<int32_t>(rb, err) && kp.push<int32_t>(nl, err) &&
-                                 kp.push<int32_t>(nr, err);
-                        }, err);
-    };
-    auto emit_ring = [&](uint64_t d_va, uint64_t s_va, uint64_t d_st, uint64_t s_st,
-                         int32_t rb, int32_t nl, int32_t p0, int32_t nr, int32_t d_cap, int32_t s_cap) -> bool {
-      if (nl <= 0 || nr <= 0) return true;
-      return burst.emit(k_.kv_clone_ring, static_cast<uint32_t>((nr + 15) / 16), static_cast<uint32_t>(nl), 1, 256, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(d_va, err) && kp.push_ptr(s_va, err) &&
-                                 kp.push<uint64_t>(d_st, err) && kp.push<uint64_t>(s_st, err) &&
-                                 kp.push<int32_t>(rb, err) && kp.push<int32_t>(nl, err) &&
-                                 kp.push<int32_t>(p0, err) && kp.push<int32_t>(nr, err) &&
-                                 kp.push<int32_t>(d_cap, err) && kp.push<int32_t>(s_cap, err);
-                        }, err);
-    };
 
     if (from_snap) {
       auto& ps = prefix_pool_[static_cast<size_t>(snap_idx)];
@@ -9629,51 +9637,51 @@ class MuseGlimmerEngine {
       const uint64_t ps_full_hi_st = static_cast<uint64_t>(ps.full_tokens) * full_hi_geom_.row_bytes;
       const uint64_t ps_swa_st = static_cast<uint64_t>(ps.swa_count) * swa_kv_row_bytes_;
       const uint64_t ps_swa_off = static_cast<uint64_t>(swa_start - ps.swa_start) * swa_kv_row_bytes_;
-      if (!emit_2d(dst.full_lo.k_buf.va, ps.full_k.va, full_lo_geom_.layer_bytes, ps_full_st,
-                   static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok) ||
-          !emit_2d(dst.full_lo.v_buf.va, ps.full_v.va, full_lo_geom_.layer_bytes, ps_full_st,
-                   static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok) ||
-          !emit_2d(dst.full_hi.k_buf.va, ps.full_hi_k.va, full_hi_geom_.layer_bytes, ps_full_hi_st,
-                   static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok) ||
-          !emit_2d(dst.full_hi.v_buf.va, ps.full_hi_v.va, full_hi_geom_.layer_bytes, ps_full_hi_st,
-                   static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok) ||
-          !emit_ring(dst.swa_k_buf.va, ps.swa_k.va + ps_swa_off, swa_kv_layer_bytes_, ps_swa_st,
-                     static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, 0) ||
-          !emit_ring(dst.swa_v_buf.va, ps.swa_v.va + ps_swa_off, swa_kv_layer_bytes_, ps_swa_st,
-                     static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, 0)) {
+      if (!emit_kv_clone_2d(burst, dst.full_lo.k_buf.va, ps.full_k.va, full_lo_geom_.layer_bytes, ps_full_st,
+                            static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_2d(burst, dst.full_lo.v_buf.va, ps.full_v.va, full_lo_geom_.layer_bytes, ps_full_st,
+                            static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_2d(burst, dst.full_hi.k_buf.va, ps.full_hi_k.va, full_hi_geom_.layer_bytes, ps_full_hi_st,
+                            static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_2d(burst, dst.full_hi.v_buf.va, ps.full_hi_v.va, full_hi_geom_.layer_bytes, ps_full_hi_st,
+                            static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_ring(burst, dst.swa_k_buf.va, ps.swa_k.va + ps_swa_off, swa_kv_layer_bytes_, ps_swa_st,
+                              static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, 0, err) ||
+          !emit_kv_clone_ring(burst, dst.swa_v_buf.va, ps.swa_v.va + ps_swa_off, swa_kv_layer_bytes_, ps_swa_st,
+                              static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, 0, err)) {
         return false;
       }
       if (eff_need_df && df_count > 0) {
         const uint64_t ps_df_st = static_cast<uint64_t>(ps.df_count) * static_cast<uint64_t>(df_row_b);
         const uint64_t ps_df_off = static_cast<uint64_t>(df_start - ps.df_start) * static_cast<uint64_t>(df_row_b);
-        if (!emit_ring(dst.df_ctx_k_buf.va, ps.df_k.va + ps_df_off, df_kv_layer_bytes_, ps_df_st,
-                       df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, 0) ||
-            !emit_ring(dst.df_ctx_v_buf.va, ps.df_v.va + ps_df_off, df_kv_layer_bytes_, ps_df_st,
-                       df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, 0)) {
+        if (!emit_kv_clone_ring(burst, dst.df_ctx_k_buf.va, ps.df_k.va + ps_df_off, df_kv_layer_bytes_, ps_df_st,
+                                df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, 0, err) ||
+            !emit_kv_clone_ring(burst, dst.df_ctx_v_buf.va, ps.df_v.va + ps_df_off, df_kv_layer_bytes_, ps_df_st,
+                                df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, 0, err)) {
           return false;
         }
       }
     } else {
       const auto& src = slots_[static_cast<size_t>(donor_slot)];
-      if (!emit_2d(dst.full_lo.k_buf.va, src.full_lo.k_buf.va, full_lo_geom_.layer_bytes, full_lo_geom_.layer_bytes,
-                   static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok) ||
-          !emit_2d(dst.full_lo.v_buf.va, src.full_lo.v_buf.va, full_lo_geom_.layer_bytes, full_lo_geom_.layer_bytes,
-                   static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok) ||
-          !emit_2d(dst.full_hi.k_buf.va, src.full_hi.k_buf.va, full_hi_geom_.layer_bytes, full_hi_geom_.layer_bytes,
-                   static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok) ||
-          !emit_2d(dst.full_hi.v_buf.va, src.full_hi.v_buf.va, full_hi_geom_.layer_bytes, full_hi_geom_.layer_bytes,
-                   static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok) ||
-          !emit_ring(dst.swa_k_buf.va, src.swa_k_buf.va, swa_kv_layer_bytes_, swa_kv_layer_bytes_,
-                     static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, swa_ring_cap_) ||
-          !emit_ring(dst.swa_v_buf.va, src.swa_v_buf.va, swa_kv_layer_bytes_, swa_kv_layer_bytes_,
-                     static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, swa_ring_cap_)) {
+      if (!emit_kv_clone_2d(burst, dst.full_lo.k_buf.va, src.full_lo.k_buf.va, full_lo_geom_.layer_bytes, full_lo_geom_.layer_bytes,
+                            static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_2d(burst, dst.full_lo.v_buf.va, src.full_lo.v_buf.va, full_lo_geom_.layer_bytes, full_lo_geom_.layer_bytes,
+                            static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_2d(burst, dst.full_hi.k_buf.va, src.full_hi.k_buf.va, full_hi_geom_.layer_bytes, full_hi_geom_.layer_bytes,
+                            static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_2d(burst, dst.full_hi.v_buf.va, src.full_hi.v_buf.va, full_hi_geom_.layer_bytes, full_hi_geom_.layer_bytes,
+                            static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok, err) ||
+          !emit_kv_clone_ring(burst, dst.swa_k_buf.va, src.swa_k_buf.va, swa_kv_layer_bytes_, swa_kv_layer_bytes_,
+                              static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, swa_ring_cap_, err) ||
+          !emit_kv_clone_ring(burst, dst.swa_v_buf.va, src.swa_v_buf.va, swa_kv_layer_bytes_, swa_kv_layer_bytes_,
+                              static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, swa_ring_cap_, swa_ring_cap_, err)) {
         return false;
       }
       if (eff_need_df && df_count > 0) {
-        if (!emit_ring(dst.df_ctx_k_buf.va, src.df_ctx_k_buf.va, df_kv_layer_bytes_, df_kv_layer_bytes_,
-                       df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, df_swa_ring_cap_) ||
-            !emit_ring(dst.df_ctx_v_buf.va, src.df_ctx_v_buf.va, df_kv_layer_bytes_, df_kv_layer_bytes_,
-                       df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, df_swa_ring_cap_)) {
+        if (!emit_kv_clone_ring(burst, dst.df_ctx_k_buf.va, src.df_ctx_k_buf.va, df_kv_layer_bytes_, df_kv_layer_bytes_,
+                                df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, df_swa_ring_cap_, err) ||
+            !emit_kv_clone_ring(burst, dst.df_ctx_v_buf.va, src.df_ctx_v_buf.va, df_kv_layer_bytes_, df_kv_layer_bytes_,
+                                df_row_b, df_cfg_.n_layers, df_start, df_count, df_swa_ring_cap_, df_swa_ring_cap_, err)) {
           return false;
         }
       }
@@ -9810,46 +9818,23 @@ class MuseGlimmerEngine {
     }
 
     GpuBurst burst(this, 10u);
-    auto emit_2d = [&](uint64_t d_va, uint64_t s_va, uint64_t d_st, uint64_t s_st,
-                       int32_t rb, int32_t nl, int32_t nr) -> bool {
-      if (nl <= 0 || nr <= 0) return true;
-      return burst.emit(k_.kv_clone_2d, static_cast<uint32_t>((nr + 15) / 16), static_cast<uint32_t>(nl), 1, 256, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(d_va, err) && kp.push_ptr(s_va, err) &&
-                                 kp.push<uint64_t>(d_st, err) && kp.push<uint64_t>(s_st, err) &&
-                                 kp.push<int32_t>(rb, err) && kp.push<int32_t>(nl, err) &&
-                                 kp.push<int32_t>(nr, err);
-                        }, err);
-    };
-    auto emit_ring = [&](uint64_t d_va, uint64_t s_va, uint64_t d_st, uint64_t s_st,
-                         int32_t rb, int32_t nl, int32_t p0, int32_t nr, int32_t d_cap, int32_t s_cap) -> bool {
-      if (nl <= 0 || nr <= 0) return true;
-      return burst.emit(k_.kv_clone_ring, static_cast<uint32_t>((nr + 15) / 16), static_cast<uint32_t>(nl), 1, 256, 1, 1,
-                        [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(d_va, err) && kp.push_ptr(s_va, err) &&
-                                 kp.push<uint64_t>(d_st, err) && kp.push<uint64_t>(s_st, err) &&
-                                 kp.push<int32_t>(rb, err) && kp.push<int32_t>(nl, err) &&
-                                 kp.push<int32_t>(p0, err) && kp.push<int32_t>(nr, err) &&
-                                 kp.push<int32_t>(d_cap, err) && kp.push<int32_t>(s_cap, err);
-                        }, err);
-    };
-    ok = emit_2d(ps.full_k.va, src.full_lo.k_buf.va, full_layer_b, full_lo_geom_.layer_bytes,
-                 static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok) &&
-         emit_2d(ps.full_v.va, src.full_lo.v_buf.va, full_layer_b, full_lo_geom_.layer_bytes,
-                 static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok) &&
-         emit_2d(ps.full_hi_k.va, src.full_hi.k_buf.va, full_hi_layer_b, full_hi_geom_.layer_bytes,
-                 static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok) &&
-         emit_2d(ps.full_hi_v.va, src.full_hi.v_buf.va, full_hi_layer_b, full_hi_geom_.layer_bytes,
-                 static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok) &&
-         emit_ring(ps.swa_k.va, src.swa_k_buf.va, swa_layer_b, swa_kv_layer_bytes_,
-                   static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, 0, swa_ring_cap_) &&
-         emit_ring(ps.swa_v.va, src.swa_v_buf.va, swa_layer_b, swa_kv_layer_bytes_,
-                   static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, 0, swa_ring_cap_);
+    ok = emit_kv_clone_2d(burst, ps.full_k.va, src.full_lo.k_buf.va, full_layer_b, full_lo_geom_.layer_bytes,
+                          static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok, err) &&
+         emit_kv_clone_2d(burst, ps.full_v.va, src.full_lo.v_buf.va, full_layer_b, full_lo_geom_.layer_bytes,
+                          static_cast<int32_t>(full_lo_geom_.row_bytes), full_lo_geom_.n_layers, n_tok, err) &&
+         emit_kv_clone_2d(burst, ps.full_hi_k.va, src.full_hi.k_buf.va, full_hi_layer_b, full_hi_geom_.layer_bytes,
+                          static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok, err) &&
+         emit_kv_clone_2d(burst, ps.full_hi_v.va, src.full_hi.v_buf.va, full_hi_layer_b, full_hi_geom_.layer_bytes,
+                          static_cast<int32_t>(full_hi_geom_.row_bytes), full_hi_geom_.n_layers, n_tok, err) &&
+         emit_kv_clone_ring(burst, ps.swa_k.va, src.swa_k_buf.va, swa_layer_b, swa_kv_layer_bytes_,
+                            static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, 0, swa_ring_cap_, err) &&
+         emit_kv_clone_ring(burst, ps.swa_v.va, src.swa_v_buf.va, swa_layer_b, swa_kv_layer_bytes_,
+                            static_cast<int32_t>(swa_kv_row_bytes_), n_swa_layers_, swa_start, swa_count, 0, swa_ring_cap_, err);
     if (ok && has_df && df_count > 0) {
-      ok = emit_ring(ps.df_k.va, src.df_ctx_k_buf.va, df_layer_b, df_kv_layer_bytes_,
-                     df_row_b, df_cfg_.n_layers, df_start, df_count, 0, df_swa_ring_cap_) &&
-           emit_ring(ps.df_v.va, src.df_ctx_v_buf.va, df_layer_b, df_kv_layer_bytes_,
-                     df_row_b, df_cfg_.n_layers, df_start, df_count, 0, df_swa_ring_cap_);
+      ok = emit_kv_clone_ring(burst, ps.df_k.va, src.df_ctx_k_buf.va, df_layer_b, df_kv_layer_bytes_,
+                              df_row_b, df_cfg_.n_layers, df_start, df_count, 0, df_swa_ring_cap_, err) &&
+           emit_kv_clone_ring(burst, ps.df_v.va, src.df_ctx_v_buf.va, df_layer_b, df_kv_layer_bytes_,
+                              df_row_b, df_cfg_.n_layers, df_start, df_count, 0, df_swa_ring_cap_, err);
     }
     if (!ok || !burst.flush(err)) {
       free_prefix_snapshot(ps);
@@ -11466,6 +11451,24 @@ class MuseGlimmerEngine {
                       }, err);
   }
 
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+  static bool ze_use_dpas48() noexcept {
+    static const bool kEnabled = []() {
+      const char* e = std::getenv("ANNUL_ZE_DPAS48");
+      return !(e != nullptr && e[0] == '0');
+    }();
+    return kEnabled;
+  }
+
+  static bool ze_use_t3p5_m48() noexcept {
+    static const bool kEnabled = []() {
+      const char* e = std::getenv("ANNUL_ZE_T3P5_M48");
+      return (e != nullptr && e[0] != '\0' && e[0] != '0');
+    }();
+    return kEnabled;
+  }
+#endif
+
   bool emit_fitq2_linear_prepared_strided(
       GpuBurst& burst,
       const DevMatrix& mat,
@@ -11577,16 +11580,8 @@ class MuseGlimmerEngine {
     const bool use_m128 = (M >= 128 && k_.fitq2_wmma128_prefill != nullptr);
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    static const bool kZeUseDpas48 = []() {
-      const char* e = std::getenv("ANNUL_ZE_DPAS48");
-      return !(e != nullptr && e[0] == '0');
-    }();
-    static const bool kZeUseT3p5M48 = []() {
-      const char* e = std::getenv("ANNUL_ZE_T3P5_M48");
-      return (e != nullptr && e[0] != '\0' && e[0] != '0');
-    }();
     const bool use_m48 =
-        kZeUseDpas48 && (M > 32 && M <= 48) && (cid == 2 || kZeUseT3p5M48) &&
+        ze_use_dpas48() && (M > 32 && M <= 48) && (cid == 2 || ze_use_t3p5_m48()) &&
         ((cid == 2 && k_.fitq2_t3_dpas48_ks != nullptr) ||
          (cid == 3 && k_.fitq2_t3p5_dpas48_ks != nullptr) ||
          (cid != 2 && cid != 3 && k_.fitq2_dpas48_ks != nullptr));
@@ -11917,16 +11912,8 @@ class MuseGlimmerEngine {
         const bool both_t3 = (cid0 == 2 && cid1 == 2);
         const GpuKernelInfo* pk = nullptr;
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-        static const bool kZeUsePairDpas48 = []() {
-          const char* e = std::getenv("ANNUL_ZE_DPAS48");
-          return !(e != nullptr && e[0] == '0');
-        }();
-        static const bool kZeUsePairT3p5M48 = []() {
-          const char* e = std::getenv("ANNUL_ZE_T3P5_M48");
-          return (e != nullptr && e[0] != '\0' && e[0] != '0');
-        }();
         const bool ze_pair_m48 =
-            kZeUsePairDpas48 && (M > 32 && M <= 48) && (both_t3 || kZeUsePairT3p5M48) &&
+            ze_use_dpas48() && (M > 32 && M <= 48) && (both_t3 || ze_use_t3p5_m48()) &&
             ((both_t3 && k_.fitq2_t3_dpas48_pair != nullptr) ||
              (!both_t3 && k_.fitq2_dpas48_pair != nullptr));
         const bool ze_pair_m16 = !ze_pair_m48 && ((M <= 16) || (!both_t3 && M <= 64));
@@ -13691,9 +13678,7 @@ class MuseGlimmerEngine {
   struct PpBounceSlot {
     PpPinnedBuf tx_h{};
     PpPinnedBuf rx_h{};
-    PpPinnedBuf tx_tap_f16{};
     PpPinnedBuf rx_tap_f16{};
-    PpPinnedBuf tx_tap_f32{};
     PpPinnedBuf rx_tap_f32{};
   };
 
@@ -13916,22 +13901,38 @@ class MuseGlimmerEngine {
     while (pp_prefix_snaps_.size() >= static_cast<size_t>(opts_.prefix_snapshots)) {
       if (!evict_one_pp_prefix_snapshot()) return;
     }
-    const uint64_t snap_id = pp_prefix_snap_next_id_++;
     const int32_t n_stages = pp_ipc_->n_stages();
     std::vector<int32_t> all_stages(static_cast<size_t>(n_stages));
-    for (int32_t si = 0; si < n_stages; ++si) {
-      all_stages[static_cast<size_t>(si)] = si;
-      auto* c = pp_ipc_->ctrl(si);
-      c->slot_id = src_slot;
-      c->int_arg0 = n_tok;
-      c->u64_arg0 = snap_id;
-    }
+    for (int32_t si = 0; si < n_stages; ++si) all_stages[static_cast<size_t>(si)] = si;
+    auto is_retryable_snap_err = [](const std::string& e) {
+      return e.find("prefix snapshot pool full") != std::string::npos ||
+             e.find("kv pool limit") != std::string::npos ||
+             muse_kv::is_oom_error(e);
+    };
+    const size_t max_evicts = pp_prefix_snaps_.size();
+    uint64_t snap_id = 0u;
+    bool saved = false;
     std::string err;
-    if (!pp_ipc_call_parallel_and_sync(all_stages, muse_pp::PpIpcOpcode::SavePrefixSnapshot, err)) {
+    for (size_t attempt = 0u; attempt <= max_evicts; ++attempt) {
+      snap_id = pp_prefix_snap_next_id_++;
+      for (int32_t si = 0; si < n_stages; ++si) {
+        auto* c = pp_ipc_->ctrl(si);
+        c->slot_id = src_slot;
+        c->int_arg0 = n_tok;
+        c->u64_arg0 = snap_id;
+      }
+      err.clear();
+      if (pp_ipc_call_parallel_and_sync(all_stages, muse_pp::PpIpcOpcode::SavePrefixSnapshot, err)) {
+        saved = true;
+        break;
+      }
       std::string rerr;
       (void)pp_ipc_evict_prefix_snapshot_id(snap_id, rerr);
-      return;
+      if (attempt >= max_evicts || !is_retryable_snap_err(err) || !evict_one_pp_prefix_snapshot()) {
+        return;
+      }
     }
+    if (!saved) return;
     const int32_t swa_w = (arch_.sliding_window > 0) ? arch_.sliding_window : 0;
     const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
     const int32_t df_w = (has_df && pp_df_cfg_.sliding_window > 0) ? pp_df_cfg_.sliding_window : 0;
@@ -14205,6 +14206,7 @@ class MuseGlimmerEngine {
     auto* c = pp_ipc_->ctrl(stage_i);
     uint8_t* base = pp_ipc_->slice_base(stage_i);
     const bool need_df_taps = (job.single_slot_id >= 0) || job.commit_df_taps ||
+                              job.taps_mode == DFlashTaps::ResumeSampled ||
                               job.mode == ForwardMode::TreeVerify ||
                               job.mode == ForwardMode::LinearVerify;
     const bool want_taps = has_dflash2() && !job.discard_taps && need_df_taps &&
@@ -14341,7 +14343,9 @@ class MuseGlimmerEngine {
     const size_t n_stages = static_cast<size_t>(pp_ipc_->n_stages());
     const auto mbs = muse_pp::compute_pp_micro_batches(B, static_cast<int32_t>(n_stages));
     const size_t K = mbs.size();
-    const DFlashTaps taps = resume_sampled ? DFlashTaps::ResumeSampled : DFlashTaps::Default;
+    const bool discard_taps = !resume_sampled;
+    const DFlashTaps taps_mode =
+        resume_sampled ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
 
     struct PpTicket {
       size_t ci = 0u;
@@ -14436,8 +14440,8 @@ class MuseGlimmerEngine {
           jb.batch_slots = cohorts[ci].slot_ids;
           jb.n_logit_rows = 0;
           jb.mode = ForwardMode::Standard;
-          jb.discard_taps = true;
-          jb.taps_mode = DFlashTaps::DiscardOverwritten;
+          jb.discard_taps = discard_taps;
+          jb.taps_mode = taps_mode;
           if (!run_pp_stage_step(0u, tk.slot_idx, jb, stage_errs[0])) {
             stage_ok[0] = false;
             abort_all();
@@ -14492,8 +14496,8 @@ class MuseGlimmerEngine {
         jb.out_argmax = is_tail ? &res.argmax : nullptr;
         jb.out_logits = (is_tail && want_logits) ? &res.logits : nullptr;
         jb.out_sparse = (is_tail && want_sparse) ? &res.sparse : nullptr;
-        jb.discard_taps = true;
-        jb.taps_mode = DFlashTaps::DiscardOverwritten;
+        jb.discard_taps = discard_taps;
+        jb.taps_mode = taps_mode;
         const bool ok = run_pp_stage_step(si, tk.slot_idx, jb, stage_errs[si]);
         if (!ok) {
           stage_ok[si] = false;
@@ -14719,7 +14723,9 @@ class MuseGlimmerEngine {
       std::string& err) {
     const int32_t B = static_cast<int32_t>(slot_ids.size());
     const auto mbs = muse_pp::compute_pp_micro_batches(B, pp_stage_count());
-    (void)resume_sampled;
+    const bool discard_taps = !resume_sampled;
+    const DFlashTaps taps_mode =
+        resume_sampled ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
     if (mbs.size() <= 1u) {
       PpPipelineJob jb{};
       jb.tokens = tokens;
@@ -14730,8 +14736,8 @@ class MuseGlimmerEngine {
       jb.out_argmax = &out_argmax;
       jb.out_logits = out_all_logits;
       jb.out_sparse = out_sparse;
-      jb.discard_taps = true;
-      jb.taps_mode = DFlashTaps::DiscardOverwritten;
+      jb.discard_taps = discard_taps;
+      jb.taps_mode = taps_mode;
       if (!run_pp_single_job(jb, err)) return false;
       const auto now = std::chrono::steady_clock::now();
       for (int32_t b = 0; b < B; ++b) {
@@ -14760,8 +14766,8 @@ class MuseGlimmerEngine {
       jb.out_argmax = &mb_am[i];
       jb.out_logits = out_all_logits ? &mb_lg[i] : nullptr;
       jb.out_sparse = out_sparse ? &mb_sp[i] : nullptr;
-      jb.discard_taps = true;
-      jb.taps_mode = DFlashTaps::DiscardOverwritten;
+      jb.discard_taps = discard_taps;
+      jb.taps_mode = taps_mode;
     }
     if (!run_pp_pipeline_jobs(jobs, err)) return false;
 
@@ -15040,9 +15046,7 @@ class MuseGlimmerEngine {
       for (auto& sl : bounce) {
         pp_free_pinned_on(this, sl.tx_h);
         pp_free_pinned_on(this, sl.rx_h);
-        pp_free_pinned_on(this, sl.tx_tap_f16);
         pp_free_pinned_on(this, sl.rx_tap_f16);
-        pp_free_pinned_on(this, sl.tx_tap_f32);
         pp_free_pinned_on(this, sl.rx_tap_f32);
       }
     };
@@ -15365,35 +15369,55 @@ class MuseGlimmerEngine {
           touch_slot_state(s);
         }
       } else if (op == muse_pp::PpIpcOpcode::ReadEmbed) {
-        const uint32_t count = (c->n_tokens > 0u) ? c->n_tokens : 1u;
-        const size_t need_b = static_cast<size_t>(count) * static_cast<size_t>(arch_.dim) * sizeof(float);
-        if (need_b > c->embed_f32_cap_bytes) {
+        const bool has_batch_tids = (c->n_tokens > 0u);
+        const uint32_t count = has_batch_tids ? c->n_tokens : 1u;
+        if (has_batch_tids && count > static_cast<uint32_t>(std::max<int32_t>(0, h->max_batch))) {
           ok = false;
-          op_err = "MuseGlimmerEngine: batched ReadEmbed exceeds IPC buffer";
+          op_err = "MuseGlimmerEngine: batched ReadEmbed exceeds max_batch";
         } else {
-          float* dst = reinterpret_cast<float*>(base + c->embed_f32_off);
-          const int32_t* tids = reinterpret_cast<const int32_t*>(base + c->tokens_off);
-          for (uint32_t i = 0u; i < count && ok; ++i) {
-            const int32_t tid = (c->n_tokens > 0u) ? tids[i] : c->int_arg0;
-            ok = read_token_embedding_f32(
-                tid, std::span<float>(dst + static_cast<size_t>(i) * static_cast<size_t>(arch_.dim),
-                                     static_cast<size_t>(arch_.dim)));
+          const size_t need_b = static_cast<size_t>(count) * static_cast<size_t>(arch_.dim) * sizeof(float);
+          if (need_b > c->embed_f32_cap_bytes) {
+            ok = false;
+            op_err = "MuseGlimmerEngine: batched ReadEmbed exceeds IPC buffer";
+          } else {
+            float* dst = reinterpret_cast<float*>(base + c->embed_f32_off);
+            const int32_t* tids = reinterpret_cast<const int32_t*>(base + c->tokens_off);
+            for (uint32_t i = 0u; i < count && ok; ++i) {
+              const int32_t tid = has_batch_tids ? tids[i] : c->int_arg0;
+              ok = read_token_embedding_f32(
+                  tid, std::span<float>(dst + static_cast<size_t>(i) * static_cast<size_t>(arch_.dim),
+                                       static_cast<size_t>(arch_.dim)));
+            }
+            if (!ok) op_err = "MuseGlimmerEngine: failed to read embedding row on PP stage 0";
           }
-          if (!ok) op_err = "MuseGlimmerEngine: failed to read embedding row on PP stage 0";
         }
       } else if (op == muse_pp::PpIpcOpcode::CloneSlot) {
         const bool from_snap = (c->flags & 1u) != 0u;
         const bool need_df = (c->int_arg2 != 0);
-        const int32_t snap_idx = from_snap ? find_prefix_snapshot_idx_by_id(c->u64_arg0) : -1;
-        if (from_snap && snap_idx < 0) {
+        const int32_t dst_slot = c->slot_id;
+        const int32_t donor_slot = c->int_arg0;
+        const int32_t n_tok = c->int_arg1;
+        if (dst_slot < 0 || static_cast<size_t>(dst_slot) >= slots_.size()) {
           ok = false;
-          op_err = "MuseGlimmerEngine: CloneSlot snapshot ID not found on PP worker";
-        } else if (k_.kv_clone_2d == nullptr || k_.kv_clone_ring == nullptr) {
+          op_err = "MuseGlimmerEngine: CloneSlot dst_slot out of range on PP worker";
+        } else if (!from_snap && (donor_slot < 0 || static_cast<size_t>(donor_slot) >= slots_.size())) {
           ok = false;
-          op_err = "MuseGlimmerEngine: kv_clone kernels missing on PP worker";
+          op_err = "MuseGlimmerEngine: CloneSlot donor_slot out of range on PP worker";
+        } else if (n_tok <= 0 || n_tok > opts_.max_ctx) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: CloneSlot token count out of range on PP worker";
         } else {
-          ok = clone_kv_prefix_to_slot(
-              c->slot_id, from_snap ? -1 : c->int_arg0, snap_idx, need_df, {}, op_err, c->int_arg1);
+          const int32_t snap_idx = from_snap ? find_prefix_snapshot_idx_by_id(c->u64_arg0) : -1;
+          if (from_snap && snap_idx < 0) {
+            ok = false;
+            op_err = "MuseGlimmerEngine: CloneSlot snapshot ID not found on PP worker";
+          } else if (k_.kv_clone_2d == nullptr || k_.kv_clone_ring == nullptr) {
+            ok = false;
+            op_err = "MuseGlimmerEngine: kv_clone kernels missing on PP worker";
+          } else {
+            ok = clone_kv_prefix_to_slot(
+                dst_slot, from_snap ? -1 : donor_slot, snap_idx, need_df, {}, op_err, n_tok);
+          }
         }
       } else if (op == muse_pp::PpIpcOpcode::SavePrefixSnapshot) {
         ok = save_prefix_snapshot_impl(

@@ -448,6 +448,18 @@ void test_three_stage_shm_handoff() {
     c2->int_arg0 = 99;
     assert(!coord.call(2, PpIpcOpcode::RewindSlot, 5000u, err));
   }
+  // Verify call_parallel rejects duplicate or out-of-range stage IDs before dispatch.
+  {
+    const int32_t dup_stages[2] = {0, 0};
+    assert(!coord.call_parallel(dup_stages, PpIpcOpcode::CompactTreeKv, 5000u, err));
+    assert(err.find("duplicate") != std::string::npos);
+    const int32_t neg_stages[2] = {-1, 1};
+    assert(!coord.call_parallel(neg_stages, PpIpcOpcode::CompactTreeKv, 5000u, err));
+    assert(err.find("out of range") != std::string::npos);
+    const int32_t oob_stages[2] = {0, 3};
+    assert(!coord.call_parallel(oob_stages, PpIpcOpcode::CompactTreeKv, 5000u, err));
+    assert(err.find("out of range") != std::string::npos);
+  }
   coord.shutdown();
   assert(!coord.active());
 }
