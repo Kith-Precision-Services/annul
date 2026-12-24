@@ -68,6 +68,31 @@ enum class PpIpcOpcode : uint32_t {
   CloneSlot = 16,
   SavePrefixSnapshot = 17,
   EvictPrefixSnapshot = 18,
+  LoadVision = 19,
+  EncodeVision = 20,
+  SetVisScatter = 21,
+};
+
+inline constexpr uint32_t kPpVisionMagic = 0x414E5653u;  // "ANVS"
+
+struct PpVisionIpcHeader {
+  uint32_t magic = 0;
+  uint32_t n_images = 0;
+  uint32_t total_merged = 0;
+  uint32_t text_dim = 0;
+  uint32_t embeds_off = 0;
+  uint32_t reserved0 = 0;
+  double encode_ms = 0.0;
+};
+
+struct PpVisionImageDesc {
+  int32_t grid_h = 0;
+  int32_t grid_w = 0;
+  int32_t num_patches = 0;
+  int32_t num_merged_tokens = 0;
+  uint64_t content_hash = 0;
+  uint64_t pixel_off = 0;
+  uint64_t pixel_count = 0;
 };
 
 namespace pp_flag {
@@ -304,6 +329,10 @@ struct PpWorkerMeta {
   int32_t df_num_taps = 0;
   int32_t df_need_f32_taps = 0;
   int32_t df_kv_tq4 = 0;
+  int32_t df_has_fitq2 = 0;
+  int32_t vis_loaded = 0;
+  int32_t vis_max_image_tokens = 0;
+  uint64_t vis_weights_bytes = 0;
   int32_t df_tap_layers[kMaxPpDFlashTaps]{};
   double draft_ms = 0.0;
   double tree_draft_ms = 0.0;
