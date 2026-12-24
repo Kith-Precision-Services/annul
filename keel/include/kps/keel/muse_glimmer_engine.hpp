@@ -23,6 +23,7 @@
 #include "kps/keel/muse_glimmer_loader.hpp"
 #include "kps/keel/muse_kv_pressure.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
+#include "kps/keel/muse_pp_ipc.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
 #include "kps/keel/muse_tree_spec.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
@@ -359,6 +360,9 @@ struct MuseInitOptions {
   int32_t pp_total_taps = 0;            // Total DFlash-2 taps across all stages
   void* ze_shared_context = nullptr;    // Optional non-owning shared ze_context_handle_t
   bool ze_use_dedicated_copy_queue = false;
+  std::string pp_worker_shm;            // Internal: POSIX shm name for an isolated PP worker process
+  int32_t pp_worker_stage = -1;         // Internal: stage index [0..N-1] for an isolated PP worker
+  std::vector<std::string> pp_worker_argv;  // Base argv used by coordinator to exec isolated workers
 };
 
 struct MuseLoopStats {
@@ -581,22 +585,23 @@ class MuseGlimmerEngine {
     }
   };
 
-  [[nodiscard]] bool pp_active() const noexcept { return !pp_stages_.empty(); }
+  [[nodiscard]] bool pp_active() const noexcept {
+    return pp_ipc_ != nullptr && pp_ipc_->active();
+  }
   [[nodiscard]] int32_t pp_stage_count() const noexcept {
-    return pp_active() ? static_cast<int32_t>(1u + pp_stages_.size()) : 1;
+    return pp_active() ? pp_ipc_->n_stages() : 1;
   }
   [[nodiscard]] const std::vector<muse_pp::MusePpStageSpec>& pp_stage_specs() const noexcept {
     return pp_specs_;
   }
-  [[nodiscard]] const MuseGlimmerEngine& pp_tail() const noexcept {
-    return pp_active() ? *pp_stages_.back() : *this;
-  }
-  [[nodiscard]] MuseGlimmerEngine& pp_tail() noexcept {
-    return pp_active() ? *pp_stages_.back() : *this;
-  }
 
-  [[nodiscard]] bool lm_head_shortlist_active() const noexcept { return pp_tail().sl_ready_; }
-  [[nodiscard]] int32_t lm_head_shortlist_k() const noexcept { return pp_tail().sl_k2_; }
+  [[nodiscard]] bool lm_head_shortlist_active() const noexcept {
+    return pp_active() ? (!pp_worker_meta_.empty() && pp_worker_meta_.back().sl_ready != 0)
+                       : sl_ready_;
+  }
+  [[nodiscard]] int32_t lm_head_shortlist_k() const noexcept {
+    return pp_active() ? (pp_worker_meta_.empty() ? 0 : pp_worker_meta_.back().sl_k2) : sl_k2_;
+  }
   [[nodiscard]] int32_t max_batch() const noexcept { return opts_.max_batch; }
   [[nodiscard]] static int32_t resolve_auto_max_batch(
       int32_t requested_max_batch,
@@ -610,28 +615,33 @@ class MuseGlimmerEngine {
   }
   [[nodiscard]] int32_t max_logit_rows() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
-    return static_cast<int32_t>(pp_tail().logit_cap_);
+    return pp_active() ? (pp_worker_meta_.empty() ? opts_.max_batch : pp_worker_meta_.back().logit_cap)
+                       : static_cast<int32_t>(logit_cap_);
 #else
     return opts_.max_batch;
 #endif
   }
   [[nodiscard]] int32_t lm_head_shortlist_max_sparse_rows() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
-    return static_cast<int32_t>(pp_tail().sl_max_out_rows_);
+    return pp_active() ? (pp_worker_meta_.empty() ? 0 : pp_worker_meta_.back().sl_max_out_rows)
+                       : static_cast<int32_t>(sl_max_out_rows_);
 #else
     return 0;
 #endif
   }
   [[nodiscard]] size_t lm_head_shortlist_bytes() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
-    const auto& tail = pp_tail();
-    return tail.sl_weights_buf_.size + tail.sl_scratch_buf_.size;
+    return pp_active()
+               ? (pp_worker_meta_.empty() ? 0u : static_cast<size_t>(pp_worker_meta_.back().sl_bytes))
+               : (sl_weights_buf_.size + sl_scratch_buf_.size);
 #else
     return 0u;
 #endif
   }
   [[nodiscard]] bool last_lm_head_fell_back() const noexcept {
-    return pp_tail().last_lm_head_fell_back_;
+    return pp_active()
+               ? (!pp_worker_meta_.empty() && pp_worker_meta_.back().last_lm_head_fell_back != 0)
+               : last_lm_head_fell_back_;
   }
 
   // Reads a single dequantized FP32 token embedding row for LiteTree bilinear rescoring.
@@ -779,22 +789,26 @@ class MuseGlimmerEngine {
   };
 
   [[nodiscard]] MuseMemoryStats memory_stats() const noexcept {
-    MuseMemoryStats st = memory_stats_local();
     if (pp_active()) {
-      for (const auto& sp : pp_stages_) {
-        const auto cst = sp->memory_stats_local();
-        st.weight_bytes += cst.weight_bytes;
-        st.kv_reserved_bytes += cst.kv_reserved_bytes;
-        st.kv_full_resident_bytes += cst.kv_full_resident_bytes;
-        st.kv_swa_resident_bytes += cst.kv_swa_resident_bytes;
-        st.kv_dflash_resident_bytes += cst.kv_dflash_resident_bytes;
-        st.kv_pool_used_bytes += cst.kv_pool_used_bytes;
-        st.kv_pool_limit_bytes += cst.kv_pool_limit_bytes;
-        st.gpu_layers_resident += cst.gpu_layers_resident;
+      MuseMemoryStats st{};
+      st.total_slots = static_cast<int32_t>(slots_.size());
+      for (const auto& s : slots_) {
+        if (s.pos > 0) ++st.active_slots;
+      }
+      for (const auto& wm : pp_worker_meta_) {
+        st.weight_bytes += static_cast<size_t>(wm.weight_bytes);
+        st.kv_reserved_bytes += static_cast<size_t>(wm.kv_reserved_bytes);
+        st.kv_full_resident_bytes += static_cast<size_t>(wm.kv_full_resident_bytes);
+        st.kv_swa_resident_bytes += static_cast<size_t>(wm.kv_swa_resident_bytes);
+        st.kv_dflash_resident_bytes += static_cast<size_t>(wm.kv_dflash_resident_bytes);
+        st.kv_pool_used_bytes += static_cast<size_t>(wm.kv_pool_used_bytes);
+        st.kv_pool_limit_bytes += static_cast<size_t>(wm.kv_pool_limit_bytes);
+        st.gpu_layers_resident += wm.gpu_layers_resident;
       }
       st.kv_pool_tokens = pp_bottleneck_kv_tokens();
+      return st;
     }
-    return st;
+    return memory_stats_local();
   }
 
   [[nodiscard]] MuseMemoryStats memory_stats_local() const noexcept {
@@ -841,24 +855,21 @@ class MuseGlimmerEngine {
   [[nodiscard]] int64_t pp_bottleneck_kv_tokens() const noexcept {
     if (!pp_active()) return kv_pool_tokens_local();
     std::vector<size_t> lims, fixed, per_tok;
-    auto push_one = [&](const MuseGlimmerEngine& e) {
-      lims.push_back(e.kv_pool_limit_bytes_);
-#if ANNUL_MUSE_HAS_GPU
-      fixed.push_back(e.per_slot_fixed_kv_bytes());
-#else
-      fixed.push_back(0u);
-#endif
-      per_tok.push_back(e.full_kv_bytes_per_token());
-    };
-    push_one(*this);
-    for (const auto& sp : pp_stages_) push_one(*sp);
+    lims.reserve(pp_worker_meta_.size());
+    fixed.reserve(pp_worker_meta_.size());
+    per_tok.reserve(pp_worker_meta_.size());
+    for (const auto& wm : pp_worker_meta_) {
+      lims.push_back(static_cast<size_t>(wm.kv_pool_limit_bytes));
+      fixed.push_back(static_cast<size_t>(wm.kv_fixed_per_slot_bytes));
+      per_tok.push_back(static_cast<size_t>(wm.full_kv_per_tok_bytes));
+    }
     return muse_pp::compute_pp_bottleneck_kv_tokens(lims, fixed, per_tok, opts_.max_slots);
   }
 
   [[nodiscard]] size_t kv_pool_limit_bytes() const noexcept {
     if (!pp_active()) return kv_pool_limit_bytes_;
-    size_t tot = kv_pool_limit_bytes_;
-    for (const auto& sp : pp_stages_) tot += sp->kv_pool_limit_bytes_;
+    size_t tot = 0;
+    for (const auto& wm : pp_worker_meta_) tot += static_cast<size_t>(wm.kv_pool_limit_bytes);
     return tot;
   }
   [[nodiscard]] size_t kv_pool_bytes() const noexcept { return kv_pool_limit_bytes(); }
@@ -903,12 +914,10 @@ class MuseGlimmerEngine {
     const int32_t need = std::min<int32_t>(
         opts_.max_ctx, slots_[static_cast<size_t>(slot_id)].pos + std::max(1, extra_tokens));
 #if ANNUL_MUSE_HAS_GPU
-    if (!ensure_slot_backed(slot_id, need, err, {.peers = peers})) return false;
     if (pp_active()) {
-      for (const auto& sp : pp_stages_) {
-        if (!sp->reserve_slot_kv_for_step(slot_id, extra_tokens, peers, err)) return false;
-      }
+      return pp_ipc_reserve_slot_kv(slot_id, extra_tokens, peers, err);
     }
+    if (!ensure_slot_backed(slot_id, need, err, {.peers = peers})) return false;
     return true;
 #else
     (void)peers;
@@ -918,11 +927,13 @@ class MuseGlimmerEngine {
   }
   [[nodiscard]] size_t kv_resident_bytes() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      size_t tot = 0;
+      for (const auto& wm : pp_worker_meta_) tot += static_cast<size_t>(wm.kv_resident_bytes);
+      return tot;
+    }
     size_t tot = prefix_pool_bytes_;
     for (const auto& s : slots_) tot += slot_total_kv_resident_bytes(s);
-    if (pp_active()) {
-      for (const auto& sp : pp_stages_) tot += sp->kv_resident_bytes();
-    }
     return tot;
 #else
     return 0;
@@ -1092,13 +1103,28 @@ class MuseGlimmerEngine {
     return out;
   }
 
+  bool run_pp_worker_loop(
+      const MuseInitOptions& base_opts,
+      const std::string& shm_name,
+      int32_t stage_idx,
+      const std::filesystem::path& model_dir,
+      std::string& err) {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return run_pp_worker_loop_gpu(base_opts, shm_name, stage_idx, model_dir, err);
+#else
+    (void)base_opts; (void)shm_name; (void)stage_idx; (void)model_dir;
+    err = "MuseGlimmerEngine: PP worker requires Catalyst-ZE backend";
+    return false;
+#endif
+  }
+
   bool init(const MuseInitOptions& opts, std::string& err) {
     shutdown();
     opts_ = opts;
     if (opts_.max_slots < 1) opts_.max_slots = 1;
     if (opts_.max_batch < 1) opts_.max_batch = 1;
     if (opts_.max_ctx < 64) opts_.max_ctx = 64;
-    if (!opts_.pp_devices.empty()) {
+    if (!opts_.pp_devices.empty() && opts_.pp_worker_shm.empty()) {
       if (opts_.pp_devices.size() < 2u || opts_.pp_devices.size() != opts_.pp_layers.size()) {
         err = "MuseGlimmerEngine: --pp-devices and --pp-layers must have matching length >= 2";
         return false;
@@ -1108,10 +1134,13 @@ class MuseGlimmerEngine {
         return false;
       }
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-      opts_.ze_pci_bdf = opts_.pp_devices[0];
-      opts_.ze_use_dedicated_copy_queue = true;
-      opts_.pp_has_embed = true;
-      opts_.pp_has_lm_head = false;
+      // Coordinator never loads libze or calls zeInit; each stage runs in its own
+      // ZE_AFFINITY_MASK-isolated child process spawned during load_model_dir_pp().
+      bool dummy_swa = false;
+      std::vector<uint8_t> dummy_hi;
+      if (!parse_muse_kv_blendq_spec(opts_.kv_blendq, -1, dummy_swa, dummy_hi, err)) return false;
+      initialized_ = true;
+      return true;
 #else
       err = "MuseGlimmerEngine: pipeline parallelism currently requires Catalyst-ZE backend";
       return false;
@@ -1347,7 +1376,10 @@ class MuseGlimmerEngine {
     return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
   }
 
-  [[nodiscard]] bool has_dflash2() const noexcept { return pp_tail().dflash2_loaded_; }
+  [[nodiscard]] bool has_dflash2() const noexcept {
+    return pp_active() ? (!pp_worker_meta_.empty() && pp_worker_meta_.back().dflash2_loaded != 0)
+                       : dflash2_loaded_;
+  }
   [[nodiscard]] bool has_mlp_sparse() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
     return mlp_sparse_ready_;
@@ -1456,7 +1488,7 @@ class MuseGlimmerEngine {
 #endif
   }
   [[nodiscard]] const MuseDFlash2Config& dflash2_config() const noexcept {
-    return pp_tail().df_cfg_;
+    return pp_active() ? pp_df_cfg_ : df_cfg_;
   }
 
   static constexpr size_t kMaxLoopTelemetryPasses = 16u;
@@ -1652,8 +1684,13 @@ class MuseGlimmerEngine {
       return false;
     }
     if (pp_active()) {
-      if (!pp_tail().load_dflash2_dir(assistant_dir, err)) return false;
-      return configure_pp_dflash2_taps(err);
+#if ANNUL_MUSE_HAS_GPU
+      return load_dflash2_dir_pp_ipc(assistant_dir, err);
+#else
+      (void)assistant_dir;
+      err = "MuseGlimmerEngine: PP DFlash-2 requires Catalyst-ZE backend";
+      return false;
+#endif
     }
     gemma4::Gemma4MappedFile cfg_mf;
     if (!cfg_mf.open((assistant_dir / "config.json").string(), err)) return false;
@@ -1741,7 +1778,10 @@ class MuseGlimmerEngine {
   [[nodiscard]] bool slot_dflash2_synced(int32_t slot_id) const noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
 #if ANNUL_MUSE_HAS_GPU
-    if (pp_active()) return pp_tail().slot_dflash2_synced(slot_id);
+    if (pp_active()) {
+      return static_cast<size_t>(slot_id) < pp_slot_df_synced_.size() &&
+             pp_slot_df_synced_[static_cast<size_t>(slot_id)] != 0u;
+    }
     const auto& s = slots_[static_cast<size_t>(slot_id)];
     return dflash2_loaded_ && s.df_ctx_pos == s.pos && dflash2_window_whole(s, s.pos);
 #else
@@ -1751,9 +1791,15 @@ class MuseGlimmerEngine {
 
   void reset_slot(int32_t slot_id = 0) {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
+#if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
-      for (auto& sp : pp_stages_) sp->reset_slot(slot_id);
+      pp_ipc_reset_slot(slot_id);
+      if (static_cast<size_t>(slot_id) < pp_slot_df_synced_.size()) {
+        pp_slot_df_synced_[static_cast<size_t>(slot_id)] = 0u;
+        pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)] = 0;
+      }
     }
+#endif
     auto& s = slots_[static_cast<size_t>(slot_id)];
     s.pos = 0;
     s.max_written_pos = 0;
@@ -1902,11 +1948,11 @@ class MuseGlimmerEngine {
   // far fewer rows than a ring holds past its window. False when the page does not hold them: it is out of step.
   [[nodiscard]] bool rewind_slot(int32_t slot_id, int32_t n) noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
+#if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
-      for (auto& sp : pp_stages_) {
-        if (!sp->rewind_slot(slot_id, n)) return false;
-      }
+      if (!pp_ipc_rewind_slot(slot_id, n)) return false;
     }
+#endif
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (n < 0 || n > s.pos || static_cast<size_t>(s.pos) != s.cached_tokens.size()) return false;
     s.pos -= n;
@@ -2526,7 +2572,7 @@ class MuseGlimmerEngine {
       std::string& err) {
     out_sparse.clear();
     out_used_sparse = false;
-    if (!pp_tail().sl_ready_ || force_exact_lm_head_depth_ > 0 ||
+    if (!lm_head_shortlist_active() || force_exact_lm_head_depth_ > 0 ||
         opts_.lm_head_shortlist_mode == MuseLmHeadShortlistMode::Off) {
       return prefill_slot(slot_id, tokens, out_next_tok, out_fallback_logits, err);
     }
@@ -2563,7 +2609,7 @@ class MuseGlimmerEngine {
       out_argmax = {nt};
       return true;
     }
-    if (!pp_tail().sl_ready_ || force_exact_lm_head_depth_ > 0 ||
+    if (!lm_head_shortlist_active() || force_exact_lm_head_depth_ > 0 ||
         opts_.lm_head_shortlist_mode == MuseLmHeadShortlistMode::Off) {
       return decode_slots_batch(slot_ids, tokens, out_argmax, out_fallback_logits, err, resume_sampled);
     }
@@ -3963,13 +4009,19 @@ class MuseGlimmerEngine {
         return false;
       }
     }
+#if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
-      for (auto& sp : pp_stages_) {
-        if (!sp->compact_tree_kv_impl(slot_id, base_pos, n_nodes, accepted_path, accepted_tokens, err)) {
-          return false;
-        }
+      if (!pp_ipc_compact_tree_kv(slot_id, base_pos, n_nodes, accepted_path, accepted_tokens, err)) {
+        return false;
       }
+      auto& s = slots_[static_cast<size_t>(slot_id)];
+      s.pos = base_pos + static_cast<int32_t>(accepted_path.size());
+      s.max_written_pos = std::max(s.max_written_pos, base_pos + n_nodes);
+      s.cached_tokens.insert(s.cached_tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
+      touch_slot_state(s);
+      return true;
     }
+#endif
     return compact_tree_kv_impl(slot_id, base_pos, n_nodes, accepted_path, accepted_tokens, err);
   }
 
@@ -4063,19 +4115,15 @@ class MuseGlimmerEngine {
     const int32_t tap_off = (s.last_lv_tap_row_off >= 0) ? s.last_lv_tap_row_off : 0;
 #if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
-      auto& tail = pp_tail();
-      auto& ts = tail.slots_[static_cast<size_t>(slot_id)];
-      if (tail.dflash2_loaded_ && ts.df_ctx_pos == base_pos) {
-        if (!tail.commit_dflash2_taps_aql(slot_id, keep, err, /*skipped=*/0, tap_off)) return false;
+      if (!pp_ipc_commit_linear_verify(slot_id, base_pos, n_written, keep, tap_off, err)) {
+        return false;
       }
-      for (auto& sp : pp_stages_) {
-        auto& ps = sp->slots_[static_cast<size_t>(slot_id)];
-        ps.last_lv_tap_row_off = -1;
-        ps.pos = base_pos + keep;
-        ps.max_written_pos = std::max(ps.max_written_pos, base_pos + n_written);
-        ps.cached_tokens.insert(ps.cached_tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
-        sp->touch_slot_state(ps);
-      }
+      s.last_lv_tap_row_off = -1;
+      s.pos = base_pos + keep;
+      s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
+      s.cached_tokens.insert(s.cached_tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
+      touch_slot_state(s);
+      return true;
     } else if (dflash2_loaded_ && s.df_ctx_pos == base_pos) {
       if (!commit_dflash2_taps_aql(slot_id, keep, err, /*skipped=*/0, tap_off)) {
         return false;
@@ -4442,9 +4490,6 @@ class MuseGlimmerEngine {
       job.out_logits = out_logits;
       job.out_sparse = out_sparse;
       if (!run_pp_single_job(job, err)) return false;
-      for (auto& sp : pp_stages_) {
-        sp->slots_[static_cast<size_t>(slot_id)].last_lv_tap_row_off = 0;
-      }
       slots_[static_cast<size_t>(slot_id)].last_lv_tap_row_off = 0;
       return true;
     }
@@ -13317,27 +13362,141 @@ class MuseGlimmerEngine {
   }
 
   void free_pp_resources_gpu() noexcept {
-    // Each stage owns an independent ze_context_handle_t; free each tx/rx buffer
-    // strictly on its owning stage's context (ZeRuntime::free_buffer skips faulted devices).
-    for (size_t e = 0u; e < pp_bounce_.size(); ++e) {
-      MuseGlimmerEngine* tx_owner = pp_stage_ptr(e);
-      MuseGlimmerEngine* rx_owner = (e < pp_stages_.size()) ? pp_stages_[e].get() : nullptr;
-      for (auto& sl : pp_bounce_[e]) {
-        pp_free_pinned_on(tx_owner, sl.tx_h);
-        pp_free_pinned_on(rx_owner, sl.rx_h);
-        pp_free_pinned_on(tx_owner, sl.tx_tap_f16);
-        pp_free_pinned_on(rx_owner, sl.rx_tap_f16);
-        pp_free_pinned_on(tx_owner, sl.tx_tap_f32);
-        pp_free_pinned_on(rx_owner, sl.rx_tap_f32);
-      }
+    if (pp_ipc_) {
+      pp_ipc_->shutdown();
+      pp_ipc_.reset();
     }
-    pp_bounce_.clear();
-    pp_stages_.clear();
+    pp_worker_meta_.clear();
     pp_specs_.clear();
+    pp_slot_df_synced_.clear();
+    pp_slot_df_ctx_pos_.clear();
+    pp_df_cfg_ = MuseDFlash2Config{};
     pp_mask_embed_f32_.clear();
     pp_mask_embed_id_ = -1;
     pp_total_taps_ = 0;
     pp_need_f32_taps_ = false;
+  }
+
+  void pp_update_slot_df_from_tail(int32_t slot_id) noexcept {
+    if (slot_id < 0 || pp_worker_meta_.empty()) return;
+    const auto& wm = pp_worker_meta_.back();
+    if (static_cast<size_t>(slot_id) < pp_slot_df_synced_.size()) {
+      pp_slot_df_synced_[static_cast<size_t>(slot_id)] = wm.slot_df_synced ? 1u : 0u;
+      pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)] = wm.slot_df_ctx_pos;
+    }
+  }
+
+  bool pp_ipc_call_and_sync(int32_t si, muse_pp::PpIpcOpcode op, std::string& err) {
+    if (!pp_ipc_->call(si, op, muse_pp::kPpDefaultRpcTimeoutMs, err)) return false;
+    auto* c = pp_ipc_->ctrl(si);
+    pp_worker_meta_[static_cast<size_t>(si)] = c->meta;
+    if (si + 1 == pp_ipc_->n_stages()) pp_update_slot_df_from_tail(c->slot_id);
+    return true;
+  }
+
+  void pp_ipc_reset_slot(int32_t slot_id) noexcept {
+    if (!pp_active()) return;
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      c->slot_id = slot_id;
+      std::string err;
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::ResetSlot, err)) {
+        std::fprintf(stderr, "[annul_muse] PP reset_slot(%d) stage %d warning: %s\n",
+                     slot_id, si, err.c_str());
+      }
+    }
+  }
+
+  bool pp_ipc_rewind_slot(int32_t slot_id, int32_t n) noexcept {
+    if (!pp_active()) return false;
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      c->slot_id = slot_id;
+      c->int_arg0 = n;
+      std::string err;
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::RewindSlot, err)) return false;
+    }
+    return true;
+  }
+
+  bool pp_ipc_reserve_slot_kv(
+      int32_t slot_id, int32_t extra_tokens, std::span<const int32_t> peers, std::string& err) {
+    if (!pp_active()) return false;
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      c->slot_id = slot_id;
+      c->int_arg0 = extra_tokens;
+      const size_t np = std::min(peers.size(), static_cast<size_t>(std::max(opts_.max_batch, opts_.max_slots)));
+      c->n_batch_slots = static_cast<uint32_t>(np);
+      if (np > 0u) {
+        std::memcpy(pp_ipc_->slice_base(si) + c->batch_slots_off, peers.data(), np * sizeof(int32_t));
+      }
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::ReserveSlotKv, err)) return false;
+    }
+    return true;
+  }
+
+  bool pp_ipc_compact_tree_kv(
+      int32_t slot_id,
+      int32_t base_pos,
+      int32_t n_nodes,
+      std::span<const int32_t> accepted_path,
+      std::span<const int32_t> accepted_tokens,
+      std::string& err) {
+    if (!pp_active()) return false;
+    if (accepted_path.size() > static_cast<size_t>(opts_.max_batch) ||
+        accepted_tokens.size() > static_cast<size_t>(opts_.max_batch)) {
+      err = "MuseGlimmerEngine: PP compact_tree_kv exceeds max_batch";
+      return false;
+    }
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      uint8_t* base = pp_ipc_->slice_base(si);
+      c->slot_id = slot_id;
+      c->int_arg0 = base_pos;
+      c->int_arg1 = n_nodes;
+      c->n_accepted = static_cast<uint32_t>(accepted_path.size());
+      c->n_tokens = static_cast<uint32_t>(accepted_tokens.size());
+      if (!accepted_path.empty()) {
+        std::memcpy(base + c->accepted_path_off, accepted_path.data(),
+                    accepted_path.size() * sizeof(int32_t));
+      }
+      if (!accepted_tokens.empty()) {
+        std::memcpy(base + c->tokens_off, accepted_tokens.data(),
+                    accepted_tokens.size() * sizeof(int32_t));
+      }
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::CompactTreeKv, err)) return false;
+    }
+    return true;
+  }
+
+  bool pp_ipc_commit_linear_verify(
+      int32_t slot_id, int32_t base_pos, int32_t n_written, int32_t keep, int32_t tap_off,
+      std::string& err) {
+    if (!pp_active()) return false;
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      c->slot_id = slot_id;
+      c->int_arg0 = base_pos;
+      c->int_arg1 = n_written;
+      c->int_arg2 = tap_off;
+      c->n_accepted = static_cast<uint32_t>(keep);
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::CommitLinearVerify, err)) return false;
+    }
+    return true;
+  }
+
+  bool pp_ipc_read_embed(int32_t token_id, std::span<float> dst, std::string& err) {
+    if (!pp_active() || static_cast<int32_t>(dst.size()) < arch_.dim) {
+      err = "MuseGlimmerEngine: PP read_embed invalid state";
+      return false;
+    }
+    auto* c = pp_ipc_->ctrl(0);
+    c->int_arg0 = token_id;
+    if (!pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::ReadEmbed, err)) return false;
+    std::memcpy(dst.data(), pp_ipc_->slice_base(0) + c->embed_f32_off,
+                static_cast<size_t>(arch_.dim) * sizeof(float));
+    return true;
   }
 
   bool load_model_dir_pp(
@@ -13350,78 +13509,51 @@ class MuseGlimmerEngine {
       return false;
     }
     opts_.weight_mode = MuseWeightMode::MixA;
-    if (!exl3_kernels_ready_ && !exl3i8_kernels_ready_ && !exl3_cb12i8_kernels_ready_ &&
-        !fitq2_kernels_ready_) {
-      err = "MuseGlimmerEngine: GPU module missing Mix-A/FITQ2 kernels";
-      return false;
-    }
     if (!muse_pp::build_pp_stage_specs(
             opts_.pp_devices, opts_.pp_layers, arch.n_layers, {}, false, pp_specs_, err)) {
       return false;
     }
+    arch_ = arch;
+    if (!configure_kv_layer_maps(err)) return false;
 
-    // Configure stage 0 (this engine, independent ze_context_handle_t).
-    opts_.pp_layer_start = pp_specs_[0].layer_start;
-    opts_.pp_layer_end = pp_specs_[0].layer_end;
-    opts_.pp_has_embed = pp_specs_[0].has_embed;
-    opts_.pp_has_lm_head = pp_specs_[0].has_lm_head;
-
-    const size_t n_stages = pp_specs_.size();
-    pp_stages_.clear();
-    pp_stages_.reserve(n_stages - 1u);
-    for (size_t si = 1u; si < n_stages; ++si) {
-      auto child = std::make_unique<MuseGlimmerEngine>();
-      MuseInitOptions copts = opts_;
-      copts.pp_devices.clear();
-      copts.pp_layers.clear();
-      copts.ze_pci_bdf = pp_specs_[si].pci_bdf;
-      // Independent context per GPU avoids cross-device driver P2P/residency faults.
-      copts.ze_shared_context = nullptr;
-      copts.ze_use_dedicated_copy_queue = true;
-      copts.pp_layer_start = pp_specs_[si].layer_start;
-      copts.pp_layer_end = pp_specs_[si].layer_end;
-      copts.pp_has_embed = pp_specs_[si].has_embed;
-      copts.pp_has_lm_head = pp_specs_[si].has_lm_head;
-      copts.pp_tap_layers.clear();
-      copts.pp_tap_global_indices.clear();
-      copts.pp_total_taps = 0;
-      if (!child->init(copts, err)) {
-        free_pp_resources_gpu();
-        return false;
-      }
-      pp_stages_.push_back(std::move(child));
+    pp_ipc_ = std::make_unique<muse_pp::PpIpcCoordinator>();
+    const int32_t eff_logit_rows = std::max<int32_t>(64, opts_.max_logit_rows);
+    if (!pp_ipc_->init_shm(
+            pp_specs_, arch.dim, opts_.max_batch, eff_logit_rows, arch.vocab_size,
+            opts_.max_slots, sizeof(solospec::VellumTreePlan), 64, err)) {
+      free_pp_resources_gpu();
+      return false;
+    }
+    if (!pp_ipc_->spawn_exec_workers(pp_specs_, opts_.pp_worker_argv, err)) {
+      free_pp_resources_gpu();
+      return false;
     }
 
-    const std::filesystem::path gguf_path = opts_.mixa_gguf_path.empty()
-        ? (model_dir / "model.mixa.gguf")
-        : std::filesystem::path(opts_.mixa_gguf_path);
-
+    const int32_t n_stages = pp_ipc_->n_stages();
+    pp_worker_meta_.assign(static_cast<size_t>(n_stages), muse_pp::PpWorkerMeta{});
+    const std::string model_dir_s = model_dir.string();
     // Load stages sequentially to avoid concurrent multi-GiB H2D paging spikes.
-    for (size_t si = 0u; si < n_stages; ++si) {
-      MuseGlimmerEngine* eng = pp_stage_ptr(si);
-      std::string serr;
-      if (!eng->load_mixa_gguf_aql(gguf_path, arch, serr)) {
-        err = "PP stage " + std::to_string(si) + " (" + pp_specs_[si].pci_bdf + "): " + serr;
+    for (int32_t si = 0; si < n_stages; ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), model_dir_s);
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::LoadModel, err)) {
+        err = "PP stage " + std::to_string(si) + " (" + pp_specs_[static_cast<size_t>(si)].pci_bdf +
+              "): " + err;
+        free_pp_resources_gpu();
+        return false;
+      }
+      if (c->meta.max_batch > 0 && c->meta.max_batch != opts_.max_batch) {
+        err = "PP stage " + std::to_string(si) + " max_batch mismatch";
         free_pp_resources_gpu();
         return false;
       }
     }
 
-    // Allocate per-stage pinned-host USM tx/rx activation bounce slots between adjacent stages.
-    const size_t h_bytes =
-        static_cast<size_t>(opts_.max_batch) * static_cast<size_t>(arch_.dim) * sizeof(float);
-    pp_bounce_.resize(n_stages - 1u);
-    for (size_t e = 0u; e + 1u < n_stages; ++e) {
-      MuseGlimmerEngine* tx_owner = pp_stage_ptr(e);
-      MuseGlimmerEngine* rx_owner = pp_stage_ptr(e + 1u);
-      for (int bi = 0; bi < 2; ++bi) {
-        if (!pp_alloc_pinned_on(tx_owner, h_bytes, pp_bounce_[e][bi].tx_h, err) ||
-            !pp_alloc_pinned_on(rx_owner, h_bytes, pp_bounce_[e][bi].rx_h, err)) {
-          free_pp_resources_gpu();
-          return false;
-        }
-      }
-    }
+    slots_.clear();
+    slots_.resize(static_cast<size_t>(opts_.max_slots));
+    pp_slot_df_synced_.assign(static_cast<size_t>(opts_.max_slots), 0u);
+    pp_slot_df_ctx_pos_.assign(static_cast<size_t>(opts_.max_slots), 0);
+    model_loaded_ = true;
     return true;
 #else
     (void)model_dir; (void)arch;
@@ -13430,151 +13562,154 @@ class MuseGlimmerEngine {
 #endif
   }
 
-  bool configure_pp_dflash2_taps_gpu(std::string& err) {
-    auto& tail = pp_tail();
-    const auto& tids = tail.df_cfg_.target_layer_ids;
-    if (!muse_pp::assign_pp_dflash2_taps(pp_specs_, tids, arch_.n_layers, err)) return false;
-    pp_total_taps_ = static_cast<int32_t>(tids.size());
-    pp_need_f32_taps_ = (tail.df_fc_.kind != DevMatKind::Mxfp4Soa);
+  bool load_dflash2_dir_pp_ipc(const std::filesystem::path& assistant_dir, std::string& err) {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    const int32_t tail_si = pp_ipc_->n_stages() - 1;
+    auto* tc = pp_ipc_->ctrl(tail_si);
+    muse_pp::pp_copy_cstr(tc->path_arg, sizeof(tc->path_arg), assistant_dir.string());
+    if (!pp_ipc_call_and_sync(tail_si, muse_pp::PpIpcOpcode::LoadDFlash2, err)) return false;
 
-    const size_t n_stages = pp_specs_.size();
-    const int32_t D = arch_.dim;
-    const size_t max_m = static_cast<size_t>(std::max<int32_t>({opts_.max_batch, tail.df_cfg_.block_size, 128}));
-    for (size_t si = 0u; si + 1u < n_stages; ++si) {
-      MuseGlimmerEngine* eng = (si == 0u) ? this : pp_stages_[si - 1u].get();
-      eng->opts_.pp_tap_layers = pp_specs_[si].tap_layers;
-      eng->opts_.pp_tap_global_indices = pp_specs_[si].tap_global_indices;
-      eng->opts_.pp_total_taps = pp_total_taps_;
-      eng->pp_tap_index_.assign(static_cast<size_t>(arch_.n_layers), -1);
-      for (size_t li = 0u; li < eng->opts_.pp_tap_layers.size(); ++li) {
-        const int32_t gl = eng->opts_.pp_tap_layers[li];
-        if (gl >= 0 && gl < arch_.n_layers) eng->pp_tap_index_[static_cast<size_t>(gl)] = static_cast<int32_t>(li);
-      }
-      eng->gpu_free(eng->pp_tap_buf_);
-      if (!eng->opts_.pp_tap_layers.empty()) {
-        const size_t k_loc = eng->opts_.pp_tap_layers.size();
-        size_t off = 0u;
-        eng->pp_tap_f32_off_ = off;
-        off = align_up(off + max_m * k_loc * static_cast<size_t>(D) * sizeof(float), 256u);
-        eng->pp_tap_f16_off_ = off;
-        off = align_up(off + max_m * k_loc * static_cast<size_t>(D) * sizeof(uint16_t), 4096u);
-        if (!eng->gpu_alloc_device(off, 2ull << 20, eng->pp_tap_buf_, err)) return false;
-      }
+    const auto& wm = pp_worker_meta_.back();
+    MuseDFlash2Config dcfg{};
+    dcfg.loaded = (wm.dflash2_loaded != 0);
+    dcfg.dim = wm.df_dim;
+    dcfg.intermediate_size = wm.df_intermediate_size;
+    dcfg.n_layers = wm.df_n_layers;
+    dcfg.n_heads = wm.df_n_heads;
+    dcfg.n_kv_heads = wm.df_n_kv_heads;
+    dcfg.head_dim = wm.df_head_dim;
+    dcfg.vocab_size = wm.df_vocab_size;
+    dcfg.sliding_window = wm.df_sliding_window;
+    dcfg.block_size = wm.df_block_size;
+    dcfg.mask_token_id = wm.df_mask_token_id;
+    dcfg.target_layer_ids.clear();
+    if (wm.df_num_taps < 0 || wm.df_num_taps > muse_pp::kMaxPpDFlashTaps) {
+      err = "MuseGlimmerEngine: PP DFlash-2 tap count exceeds IPC limit";
+      return false;
     }
+    for (int32_t ti = 0; ti < wm.df_num_taps; ++ti) {
+      dcfg.target_layer_ids.push_back(wm.df_tap_layers[ti]);
+    }
+    if (!muse_pp::assign_pp_dflash2_taps(pp_specs_, dcfg.target_layer_ids, arch_.n_layers, err)) {
+      return false;
+    }
+    pp_df_cfg_ = std::move(dcfg);
+    pp_total_taps_ = static_cast<int32_t>(pp_df_cfg_.target_layer_ids.size());
+    pp_need_f32_taps_ = (wm.df_need_f32_taps != 0);
 
-    const size_t tap16_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(uint16_t);
-    const size_t tap32_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(float);
-    for (size_t e = 0u; e < pp_bounce_.size(); ++e) {
-      MuseGlimmerEngine* tx_owner = pp_stage_ptr(e);
-      MuseGlimmerEngine* rx_owner = pp_stage_ptr(e + 1u);
-      for (int bi = 0; bi < 2; ++bi) {
-        if (!pp_alloc_pinned_on(tx_owner, tap16_b, pp_bounce_[e][bi].tx_tap_f16, err) ||
-            !pp_alloc_pinned_on(rx_owner, tap16_b, pp_bounce_[e][bi].rx_tap_f16, err)) {
-          return false;
-        }
-        if (pp_need_f32_taps_) {
-          if (!pp_alloc_pinned_on(tx_owner, tap32_b, pp_bounce_[e][bi].tx_tap_f32, err) ||
-              !pp_alloc_pinned_on(rx_owner, tap32_b, pp_bounce_[e][bi].rx_tap_f32, err)) {
-            return false;
-          }
-        }
+    if (!pp_ipc_->alloc_tap_shm(static_cast<uint32_t>(pp_total_taps_), pp_need_f32_taps_, err)) {
+      return false;
+    }
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      const auto& sp = pp_specs_[static_cast<size_t>(si)];
+      c->total_taps = static_cast<uint32_t>(pp_total_taps_);
+      c->need_f32_taps = pp_need_f32_taps_ ? 1u : 0u;
+      c->n_tap_layers = static_cast<uint32_t>(sp.tap_layers.size());
+      for (size_t li = 0u; li < sp.tap_layers.size(); ++li) {
+        c->tap_layers[li] = sp.tap_layers[li];
+        c->tap_global_indices[li] = sp.tap_global_indices[li];
       }
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::ConfigureTaps, err)) return false;
     }
     pp_mask_embed_f32_.clear();
     pp_mask_embed_id_ = -1;
     return true;
-  }
-
-  MuseGlimmerEngine* pp_stage_ptr(size_t si) noexcept {
-    return (si == 0u) ? this : pp_stages_[si - 1u].get();
+#else
+    (void)assistant_dir;
+    err = "MuseGlimmerEngine: PP DFlash-2 requires Catalyst-ZE backend";
+    return false;
+#endif
   }
 
   bool run_pp_stage_step(size_t si, int slot_idx, PpPipelineJob& job, std::string& err) {
-    const size_t n_stages = 1u + pp_stages_.size();
-    MuseGlimmerEngine* eng = pp_stage_ptr(si);
-    StageIo io{};
+    const int32_t n_stages = pp_ipc_->n_stages();
+    const int32_t stage_i = static_cast<int32_t>(si);
+    auto* c = pp_ipc_->ctrl(stage_i);
+    uint8_t* base = pp_ipc_->slice_base(stage_i);
     const bool want_taps = has_dflash2() && !job.discard_taps &&
                            (job.mode == ForwardMode::Standard ||
                             job.mode == ForwardMode::TreeVerify ||
                             job.mode == ForwardMode::LinearVerify);
-    if (si > 0u) {
-      io.h_in_pinned = pp_bounce_[si - 1u][slot_idx].rx_h.ptr;
-      if (want_taps) {
-        io.ext_taps_f16_pinned = pp_bounce_[si - 1u][slot_idx].rx_tap_f16.ptr;
-        if (pp_need_f32_taps_) io.ext_taps_f32_pinned = pp_bounce_[si - 1u][slot_idx].rx_tap_f32.ptr;
-      }
-    }
-    if (si + 1u < n_stages) {
-      io.h_out_pinned = pp_bounce_[si][slot_idx].tx_h.ptr;
-      if (want_taps && si > 0u && pp_bounce_[si - 1u][slot_idx].rx_tap_f16.ptr &&
-          pp_bounce_[si][slot_idx].tx_tap_f16.ptr) {
-        const size_t rows = job.tokens.size();
-        const size_t bytes16 = rows * static_cast<size_t>(pp_total_taps_) *
-                               static_cast<size_t>(arch_.dim) * sizeof(uint16_t);
-        std::memcpy(pp_bounce_[si][slot_idx].tx_tap_f16.ptr,
-                    pp_bounce_[si - 1u][slot_idx].rx_tap_f16.ptr, bytes16);
-        if (pp_need_f32_taps_) {
-          const size_t bytes32 = rows * static_cast<size_t>(pp_total_taps_) *
-                                 static_cast<size_t>(arch_.dim) * sizeof(float);
-          std::memcpy(pp_bounce_[si][slot_idx].tx_tap_f32.ptr,
-                      pp_bounce_[si - 1u][slot_idx].rx_tap_f32.ptr, bytes32);
-        }
-      }
-      if (want_taps && !eng->opts_.pp_tap_layers.empty()) {
-        io.taps_f16_out_pinned = pp_bounce_[si][slot_idx].tx_tap_f16.ptr;
-        if (pp_need_f32_taps_) io.taps_f32_out_pinned = pp_bounce_[si][slot_idx].tx_tap_f32.ptr;
-      }
-    }
 
-    std::vector<int32_t> dummy_am;
-    std::vector<int32_t>* am_ptr = (si + 1u == n_stages && job.out_argmax) ? job.out_argmax : &dummy_am;
-    std::vector<float>* lg_ptr = (si + 1u == n_stages) ? job.out_logits : nullptr;
-    SparseLogitsBatch* sp_ptr = (si + 1u == n_stages) ? job.out_sparse : nullptr;
-    const int32_t lr = (si + 1u == n_stages) ? job.n_logit_rows : 0;
-    if (!eng->run_forward_aql(
-            job.tokens, job.single_slot_id, job.batch_slots, lr, *am_ptr, lg_ptr, err,
-            job.mode, job.tree_plan, nullptr, nullptr, false, sp_ptr, nullptr,
-            {}, {}, nullptr, false, 0, 0, false, job.taps_mode, false, &io)) {
+    if (job.tokens.size() > static_cast<size_t>(opts_.max_batch) ||
+        job.batch_slots.size() > static_cast<size_t>(opts_.max_batch)) {
+      err = "MuseGlimmerEngine: PP job exceeds max_batch";
       return false;
     }
+    c->slot_id = job.single_slot_id;
+    c->int_arg0 = (stage_i + 1 == n_stages) ? job.n_logit_rows : 0;
+    c->int_arg1 = job.skipped;
+    c->int_arg2 = slot_idx;
+    c->mode = static_cast<uint32_t>(job.mode);
+    c->taps_mode = static_cast<uint32_t>(job.taps_mode);
+    c->n_tokens = static_cast<uint32_t>(job.tokens.size());
+    c->n_batch_slots = static_cast<uint32_t>(job.batch_slots.size());
 
-    // Host-side copy between independent per-stage pinned USM contexts (~0.4 us for M=1).
-    if (si + 1u < n_stages) {
-      auto& edge = pp_bounce_[si][slot_idx];
-      const size_t rows = job.tokens.size();
-      const size_t h_bytes = rows * static_cast<size_t>(arch_.dim) * sizeof(float);
-      std::memcpy(edge.rx_h.ptr, edge.tx_h.ptr, h_bytes);
-      if (want_taps && edge.tx_tap_f16.ptr && edge.rx_tap_f16.ptr) {
-        const size_t bytes16 = rows * static_cast<size_t>(pp_total_taps_) *
-                               static_cast<size_t>(arch_.dim) * sizeof(uint16_t);
-        std::memcpy(edge.rx_tap_f16.ptr, edge.tx_tap_f16.ptr, bytes16);
-        if (pp_need_f32_taps_ && edge.tx_tap_f32.ptr && edge.rx_tap_f32.ptr) {
-          const size_t bytes32 = rows * static_cast<size_t>(pp_total_taps_) *
-                                 static_cast<size_t>(arch_.dim) * sizeof(float);
-          std::memcpy(edge.rx_tap_f32.ptr, edge.tx_tap_f32.ptr, bytes32);
-        }
-      }
+    uint32_t flags = 0u;
+    if (job.discard_taps) flags |= muse_pp::pp_flag::kDiscardTaps;
+    if (job.commit_df_taps && stage_i + 1 == n_stages) flags |= muse_pp::pp_flag::kCommitDfTaps;
+    if (stage_i + 1 == n_stages && job.out_logits) flags |= muse_pp::pp_flag::kWantLogits;
+    if (stage_i + 1 == n_stages && job.out_sparse) flags |= muse_pp::pp_flag::kWantSparse;
+    if (force_exact_lm_head_depth_ > 0) flags |= muse_pp::pp_flag::kExactLmHead;
+    if (job.tree_plan) flags |= muse_pp::pp_flag::kHasTreePlan;
+    if (want_taps) flags |= muse_pp::pp_flag::kWantTaps;
+    c->flags = flags;
+
+    if (!job.tokens.empty()) {
+      std::memcpy(base + c->tokens_off, job.tokens.data(), job.tokens.size() * sizeof(int32_t));
+    }
+    if (!job.batch_slots.empty()) {
+      std::memcpy(base + c->batch_slots_off, job.batch_slots.data(),
+                  job.batch_slots.size() * sizeof(int32_t));
+    }
+    if (job.tree_plan) {
+      std::memcpy(base + c->tree_plan_off, job.tree_plan, sizeof(solospec::VellumTreePlan));
     }
 
-    if (si + 1u == n_stages && job.commit_df_taps && eng->dflash2_loaded_ && !job.discard_taps &&
-        job.single_slot_id >= 0) {
-      auto& ts = eng->slots_[static_cast<size_t>(job.single_slot_id)];
-      const int32_t n = static_cast<int32_t>(job.tokens.size());
-      if (ts.df_ctx_pos + job.skipped != ts.pos - n) {
-        if (job.skipped) {
-          err = "MuseGlimmerEngine: DFlash prefix changed during PP prefill";
-          return false;
+    if (!pp_ipc_call_and_sync(stage_i, muse_pp::PpIpcOpcode::RunForward, err)) return false;
+
+    if (stage_i + 1 == n_stages) {
+      const auto& wm = c->meta;
+      if (job.out_argmax) {
+        job.out_argmax->resize(wm.n_out_argmax);
+        if (wm.n_out_argmax > 0u) {
+          std::memcpy(job.out_argmax->data(), base + c->argmax_off,
+                      static_cast<size_t>(wm.n_out_argmax) * sizeof(int32_t));
         }
-        if (eng->dflash2_in_reach(ts)) return true;
-        ts.df_ctx_pos = ts.df_from = ts.pos - n;
       }
-      return eng->commit_dflash2_taps_aql(job.single_slot_id, n, err, job.skipped);
+      if (job.out_logits) {
+        job.out_logits->resize(wm.n_out_logits);
+        if (wm.n_out_logits > 0u) {
+          std::memcpy(job.out_logits->data(), base + c->logits_off,
+                      static_cast<size_t>(wm.n_out_logits) * sizeof(float));
+        }
+      }
+      if (job.out_sparse) {
+        job.out_sparse->clear();
+        if (wm.sparse_n_rows > 0u && wm.sparse_stride > 0u) {
+          const size_t n_rows = wm.sparse_n_rows;
+          const size_t stride = wm.sparse_stride;
+          const size_t elems = n_rows * stride;
+          job.out_sparse->n_rows = static_cast<int32_t>(n_rows);
+          job.out_sparse->id_stride = static_cast<int32_t>(stride);
+          job.out_sparse->ids.resize(elems);
+          job.out_sparse->logits.resize(elems);
+          job.out_sparse->counts.resize(n_rows);
+          std::memcpy(job.out_sparse->ids.data(), base + c->sparse_ids_off,
+                      elems * sizeof(int32_t));
+          std::memcpy(job.out_sparse->logits.data(), base + c->sparse_logits_off,
+                      elems * sizeof(float));
+          std::memcpy(job.out_sparse->counts.data(), base + c->sparse_counts_off,
+                      n_rows * sizeof(int32_t));
+        }
+      }
     }
     return true;
   }
 
   bool run_pp_single_job(PpPipelineJob& job, std::string& err) {
-    const size_t n_stages = 1u + pp_stages_.size();
+    const size_t n_stages = static_cast<size_t>(pp_ipc_->n_stages());
     for (size_t si = 0u; si < n_stages; ++si) {
       if (!run_pp_stage_step(si, 0, job, err)) return false;
     }
@@ -13585,7 +13720,7 @@ class MuseGlimmerEngine {
     if (jobs.empty()) return true;
     if (jobs.size() == 1u) return run_pp_single_job(jobs[0], err);
 
-    const size_t n_stages = 1u + pp_stages_.size();
+    const size_t n_stages = static_cast<size_t>(pp_ipc_->n_stages());
     struct PpEdge {
       std::mutex mu;
       std::condition_variable cv;
@@ -13671,12 +13806,15 @@ class MuseGlimmerEngine {
       SparseLogitsBatch* sparse,
       std::string& err) {
     const int32_t N = static_cast<int32_t>(tokens.size());
-    auto& tail = pp_tail();
-    auto& ts = tail.slots_[static_cast<size_t>(slot_id)];
+    const auto& s_coord = slots_[static_cast<size_t>(slot_id)];
+    const int32_t df_ring_cap = pp_worker_meta_.back().df_swa_ring_cap;
+    const int32_t df_ctx_pos = (static_cast<size_t>(slot_id) < pp_slot_df_ctx_pos_.size())
+                                   ? pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)]
+                                   : 0;
     const int32_t discard = muse_dflash_discard_rows(
-        N, opts_.max_batch, tail.df_swa_ring_cap_,
-        opts_.dflash_live_tail && tail.dflash2_loaded_ && tail.df_cfg_.sliding_window > 0 &&
-            !tail.solospec_tail_fusion_loaded_ && ts.df_ctx_pos == ts.pos);
+        N, opts_.max_batch, df_ring_cap,
+        opts_.dflash_live_tail && has_dflash2() && pp_df_cfg_.sliding_window > 0 &&
+            df_ctx_pos == s_coord.pos);
 
     std::vector<PpPipelineJob> jobs;
     std::vector<int32_t> last_argmax;
@@ -13709,12 +13847,11 @@ class MuseGlimmerEngine {
     }
     out_next_tok = last_argmax[0];
     const auto now = std::chrono::steady_clock::now();
-    for (size_t si = 0u; si < 1u + pp_stages_.size(); ++si) {
-      MuseGlimmerEngine* eng = pp_stage_ptr(si);
-      auto& s = eng->slots_[static_cast<size_t>(slot_id)];
-      s.cached_tokens.insert(s.cached_tokens.end(), tokens.begin(), tokens.end());
-      eng->touch_slot_state(s, /*set_touched=*/true, now);
-    }
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    s.pos += N;
+    s.max_written_pos = std::max(s.max_written_pos, s.pos);
+    s.cached_tokens.insert(s.cached_tokens.end(), tokens.begin(), tokens.end());
+    touch_slot_state(s, /*set_touched=*/true, now);
     return true;
   }
 
@@ -13740,7 +13877,16 @@ class MuseGlimmerEngine {
       jb.out_logits = out_all_logits;
       jb.out_sparse = out_sparse;
       jb.taps_mode = taps;
-      return run_pp_single_job(jb, err);
+      if (!run_pp_single_job(jb, err)) return false;
+      const auto now = std::chrono::steady_clock::now();
+      for (int32_t b = 0; b < B; ++b) {
+        auto& s = slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])];
+        ++s.pos;
+        s.max_written_pos = std::max(s.max_written_pos, s.pos);
+        s.cached_tokens.push_back(tokens[static_cast<size_t>(b)]);
+        touch_slot_state(s, /*set_touched=*/true, now);
+      }
+      return true;
     }
 
     const size_t n_mb = mbs.size();
@@ -13804,6 +13950,14 @@ class MuseGlimmerEngine {
         }
       }
     }
+    const auto now = std::chrono::steady_clock::now();
+    for (int32_t b = 0; b < B; ++b) {
+      auto& s = slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])];
+      ++s.pos;
+      s.max_written_pos = std::max(s.max_written_pos, s.pos);
+      s.cached_tokens.push_back(tokens[static_cast<size_t>(b)]);
+      touch_slot_state(s, /*set_touched=*/true, now);
+    }
     return true;
   }
 
@@ -13814,20 +13968,19 @@ class MuseGlimmerEngine {
       DFlash2StepResult& out,
       std::string& err) {
     out = DFlash2StepResult{};
-    auto& tail = pp_tail();
-    if (!tail.dflash2_loaded_) {
+    if (!has_dflash2()) {
       err = "MuseGlimmerEngine: DFlash-2 assistant not loaded";
       return false;
     }
-    if (!tail.dflash2_may_draft(slot_id, err)) return false;
-    const int32_t max_draft = std::max(1, tail.df_cfg_.block_size - 1);
+    if (!dflash2_may_draft(slot_id, err)) return false;
+    const int32_t max_draft = std::max(1, pp_df_cfg_.block_size - 1);
     const int32_t n_draft = (n_draft_override > 0 && n_draft_override <= max_draft)
                                 ? n_draft_override
                                 : max_draft;
     const int32_t B_blk = n_draft + 1;
     const int32_t D = arch_.dim;
-    auto& ts = tail.slots_[static_cast<size_t>(slot_id)];
-    if (ts.pos + B_blk > opts_.max_ctx) {
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.pos + B_blk > opts_.max_ctx) {
       int32_t nt = 0;
       const int32_t one[1] = {anchor_tok};
       if (!prefill_slot(slot_id, one, nt, nullptr, err)) return false;
@@ -13837,36 +13990,42 @@ class MuseGlimmerEngine {
     }
 
     // Look up unnormed draft embeddings on Stage 0 (zero embed_tokens duplication!).
-    if (pp_mask_embed_id_ != tail.df_cfg_.mask_token_id ||
+    if (pp_mask_embed_id_ != pp_df_cfg_.mask_token_id ||
         static_cast<int32_t>(pp_mask_embed_f32_.size()) != D) {
       pp_mask_embed_f32_.assign(static_cast<size_t>(D), 0.0f);
-      if (!read_token_embedding_f32(tail.df_cfg_.mask_token_id, pp_mask_embed_f32_)) {
-        err = "MuseGlimmerEngine: failed to read DFlash-2 mask embedding on PP stage 0";
-        return false;
-      }
-      pp_mask_embed_id_ = tail.df_cfg_.mask_token_id;
+      if (!pp_ipc_read_embed(pp_df_cfg_.mask_token_id, pp_mask_embed_f32_, err)) return false;
+      pp_mask_embed_id_ = pp_df_cfg_.mask_token_id;
     }
-    std::vector<float> draft_emb(static_cast<size_t>(B_blk) * static_cast<size_t>(D), 0.0f);
-    if (!read_token_embedding_f32(anchor_tok, std::span<float>(draft_emb.data(), static_cast<size_t>(D)))) {
-      err = "MuseGlimmerEngine: failed to read anchor embedding on PP stage 0";
+    const int32_t tail_si = pp_ipc_->n_stages() - 1;
+    auto* tc = pp_ipc_->ctrl(tail_si);
+    const size_t emb_bytes = static_cast<size_t>(B_blk) * static_cast<size_t>(D) * sizeof(float);
+    if (emb_bytes > tc->draft_emb_cap_bytes) {
+      err = "MuseGlimmerEngine: PP DFlash-2 draft_emb exceeds IPC buffer";
+      return false;
+    }
+    float* draft_emb = reinterpret_cast<float*>(pp_ipc_->slice_base(tail_si) + tc->draft_emb_off);
+    if (!pp_ipc_read_embed(anchor_tok, std::span<float>(draft_emb, static_cast<size_t>(D)), err)) {
       return false;
     }
     for (int32_t r = 1; r < B_blk; ++r) {
       std::copy_n(pp_mask_embed_f32_.data(), static_cast<size_t>(D),
-                  draft_emb.data() + static_cast<size_t>(r) * static_cast<size_t>(D));
+                  draft_emb + static_cast<size_t>(r) * static_cast<size_t>(D));
     }
-
+    tc->slot_id = slot_id;
+    tc->int_arg0 = anchor_tok;
+    tc->int_arg1 = n_draft_override;
+    tc->n_draft_emb_rows = static_cast<uint32_t>(B_blk);
+    if (!pp_ipc_call_and_sync(tail_si, muse_pp::PpIpcOpcode::DFlash2Draft, err)) return false;
+    out.draft_ms = tc->meta.draft_ms;
     std::vector<int32_t> verify_block(static_cast<size_t>(B_blk), 0);
+    std::memcpy(verify_block.data(), pp_ipc_->slice_base(tail_si) + tc->verify_block_off,
+                static_cast<size_t>(B_blk) * sizeof(int32_t));
     verify_block[0] = anchor_tok;
-    if (!tail.dflash2_draft_block_aql(
-            slot_id, anchor_tok, n_draft_override, verify_block, out.draft_ms, err,
-            draft_emb.data())) {
-      return false;
-    }
+
     const auto td1 = std::chrono::steady_clock::now();
     out.n_drafted = n_draft;
 
-    const int32_t pos_start = ts.pos;
+    const int32_t pos_start = s.pos;
     std::vector<int32_t> target_argmax;
     PpPipelineJob jb{};
     jb.tokens = verify_block;
@@ -13885,21 +14044,24 @@ class MuseGlimmerEngine {
     const int32_t bonus_tok = target_argmax[static_cast<size_t>(accepted)];
     const int32_t n_commit = accepted + 1;
 
-    if (!tail.commit_dflash2_taps_aql(slot_id, n_commit, err)) {
-      reset_slot(slot_id);
-      return false;
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      c->slot_id = slot_id;
+      c->int_arg0 = pos_start;
+      c->int_arg1 = B_blk;
+      c->n_accepted = static_cast<uint32_t>(n_commit);
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::CommitDFlash2Step, err)) {
+        reset_slot(slot_id);
+        return false;
+      }
     }
     const auto now = std::chrono::steady_clock::now();
-    for (size_t si = 0u; si < 1u + pp_stages_.size(); ++si) {
-      MuseGlimmerEngine* eng = pp_stage_ptr(si);
-      auto& s = eng->slots_[static_cast<size_t>(slot_id)];
-      s.pos = pos_start + n_commit;
-      s.max_written_pos = std::max(s.max_written_pos, pos_start + B_blk);
-      for (int32_t i = 0; i < n_commit; ++i) {
-        s.cached_tokens.push_back(verify_block[static_cast<size_t>(i)]);
-      }
-      eng->touch_slot_state(s, /*set_touched=*/true, now);
+    s.pos = pos_start + n_commit;
+    s.max_written_pos = std::max(s.max_written_pos, pos_start + B_blk);
+    for (int32_t i = 0; i < n_commit; ++i) {
+      s.cached_tokens.push_back(verify_block[static_cast<size_t>(i)]);
     }
+    touch_slot_state(s, /*set_touched=*/true, now);
     out.verify_ms = std::chrono::duration<double, std::milli>(now - td1).count();
     out.n_accepted = accepted;
     out.committed_tokens.reserve(static_cast<size_t>(n_commit));
@@ -13910,6 +14072,408 @@ class MuseGlimmerEngine {
     out.next_anchor = bonus_tok;
     return true;
   }
+
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+  void fill_pp_worker_meta(int32_t slot_id, muse_pp::PpWorkerMeta& m) const noexcept {
+    const MuseMemoryStats st = memory_stats_local();
+    m.weight_bytes = static_cast<uint64_t>(st.weight_bytes);
+    m.kv_pool_limit_bytes = static_cast<uint64_t>(st.kv_pool_limit_bytes);
+    m.kv_fixed_per_slot_bytes = static_cast<uint64_t>(per_slot_fixed_kv_bytes());
+    m.full_kv_per_tok_bytes = static_cast<uint64_t>(full_kv_bytes_per_token());
+    m.kv_reserved_bytes = static_cast<uint64_t>(st.kv_reserved_bytes);
+    m.kv_full_resident_bytes = static_cast<uint64_t>(st.kv_full_resident_bytes);
+    m.kv_swa_resident_bytes = static_cast<uint64_t>(st.kv_swa_resident_bytes);
+    m.kv_dflash_resident_bytes = static_cast<uint64_t>(st.kv_dflash_resident_bytes);
+    m.kv_pool_used_bytes = static_cast<uint64_t>(st.kv_pool_used_bytes);
+    m.kv_resident_bytes = static_cast<uint64_t>(kv_resident_bytes());
+    m.sl_bytes = static_cast<uint64_t>(sl_weights_buf_.size + sl_scratch_buf_.size);
+    m.gpu_layers_resident = st.gpu_layers_resident;
+    m.sl_ready = sl_ready_ ? 1 : 0;
+    m.sl_k2 = sl_k2_;
+    m.logit_cap = static_cast<int32_t>(logit_cap_);
+    m.sl_max_out_rows = static_cast<int32_t>(sl_max_out_rows_);
+    m.last_lm_head_fell_back = last_lm_head_fell_back_ ? 1 : 0;
+    m.dflash2_loaded = dflash2_loaded_ ? 1 : 0;
+    m.max_batch = opts_.max_batch;
+    if (dflash2_loaded_) {
+      m.df_dim = df_cfg_.dim;
+      m.df_intermediate_size = df_cfg_.intermediate_size;
+      m.df_n_layers = df_cfg_.n_layers;
+      m.df_n_heads = df_cfg_.n_heads;
+      m.df_n_kv_heads = df_cfg_.n_kv_heads;
+      m.df_head_dim = df_cfg_.head_dim;
+      m.df_vocab_size = df_cfg_.vocab_size;
+      m.df_sliding_window = df_cfg_.sliding_window;
+      m.df_block_size = df_cfg_.block_size;
+      m.df_mask_token_id = df_cfg_.mask_token_id;
+      m.df_swa_ring_cap = df_swa_ring_cap_;
+      m.df_need_f32_taps = (df_fc_.kind != DevMatKind::Mxfp4Soa) ? 1 : 0;
+      const int32_t nt = std::min<int32_t>(
+          static_cast<int32_t>(df_cfg_.target_layer_ids.size()), muse_pp::kMaxPpDFlashTaps);
+      m.df_num_taps = nt;
+      for (int32_t ti = 0; ti < nt; ++ti) m.df_tap_layers[ti] = df_cfg_.target_layer_ids[ti];
+    }
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < slots_.size()) {
+      const auto& s = slots_[static_cast<size_t>(slot_id)];
+      m.slot_df_synced = slot_dflash2_synced(slot_id) ? 1 : 0;
+      m.slot_df_ctx_pos = s.df_ctx_pos;
+    }
+  }
+
+  bool run_pp_worker_loop_gpu(
+      const MuseInitOptions& base_opts,
+      const std::string& shm_name,
+      int32_t stage_idx,
+      const std::filesystem::path& model_dir,
+      std::string& err) {
+    muse_pp::PpIpcWorker w;
+    if (!w.open(shm_name, stage_idx, err)) return false;
+    auto* c = w.ctrl();
+    const auto* h = w.header();
+    const int32_t n_stages = h->n_stages;
+
+    MuseInitOptions wopts = base_opts;
+    wopts.pp_devices.clear();
+    wopts.pp_layers.clear();
+    wopts.pp_worker_shm.clear();
+    wopts.pp_worker_argv.clear();
+    wopts.ze_pci_bdf = c->pci_bdf;
+    wopts.ze_shared_context = nullptr;
+    wopts.ze_use_dedicated_copy_queue = true;
+    wopts.pp_layer_start = c->layer_start;
+    wopts.pp_layer_end = c->layer_end;
+    wopts.pp_has_embed = (c->has_embed != 0);
+    wopts.pp_has_lm_head = (c->has_lm_head != 0);
+    wopts.pp_tap_layers.clear();
+    wopts.pp_tap_global_indices.clear();
+    wopts.pp_total_taps = 0;
+    if (!init(wopts, err)) {
+      w.mark_ready(false, err);
+      return false;
+    }
+    if (!catalyst_ze::detail::pci_bdf_matches(ze_->device_info().pci_bdf, c->pci_bdf)) {
+      err = "PP worker stage " + std::to_string(stage_idx) + " expected PCI BDF '" +
+            std::string(c->pci_bdf) + "' but ZE_AFFINITY_MASK exposed '" +
+            ze_->device_info().pci_bdf + "'";
+      w.mark_ready(false, err);
+      shutdown();
+      return false;
+    }
+
+    std::array<PpBounceSlot, 2> bounce{};
+    auto free_worker_bounce = [&]() noexcept {
+      for (auto& sl : bounce) {
+        pp_free_pinned_on(this, sl.tx_h);
+        pp_free_pinned_on(this, sl.rx_h);
+        pp_free_pinned_on(this, sl.tx_tap_f16);
+        pp_free_pinned_on(this, sl.rx_tap_f16);
+        pp_free_pinned_on(this, sl.tx_tap_f32);
+        pp_free_pinned_on(this, sl.rx_tap_f32);
+      }
+    };
+
+    w.mark_ready(true);
+    while (true) {
+      uint32_t seq = 0u;
+      if (!w.wait_cmd(seq)) break;
+      const auto op = static_cast<muse_pp::PpIpcOpcode>(c->opcode);
+      std::string op_err;
+      bool ok = true;
+      uint8_t* base = w.slice_base();
+      if (op == muse_pp::PpIpcOpcode::Shutdown) {
+        free_worker_bounce();
+        gpu_free(pp_tap_buf_);
+        w.finish_cmd(seq, true);
+        if (ze_ && ze_->device_faulted()) ::_exit(0);
+        shutdown();
+        return true;
+      } else if (op == muse_pp::PpIpcOpcode::LoadModel) {
+        const std::filesystem::path mdir = (c->path_arg[0] != '\0') ? std::filesystem::path(c->path_arg) : model_dir;
+        gemma4::Gemma4MappedFile cfg_mf;
+        MuseGlimmerArchConfig arch{};
+        if (!cfg_mf.open((mdir / "config.json").string(), op_err) ||
+            !parse_muse_glimmer_config_json(
+                std::string_view(reinterpret_cast<const char*>(cfg_mf.data()), cfg_mf.size()),
+                arch, op_err)) {
+          ok = false;
+        } else {
+          opts_.weight_mode = MuseWeightMode::MixA;
+          if (!exl3_kernels_ready_ && !exl3i8_kernels_ready_ &&
+              !exl3_cb12i8_kernels_ready_ && !fitq2_kernels_ready_) {
+            op_err = "MuseGlimmerEngine: GPU module missing Mix-A/FITQ2 kernels";
+            ok = false;
+          } else {
+            const std::filesystem::path gguf_path = opts_.mixa_gguf_path.empty()
+                ? (mdir / "model.mixa.gguf")
+                : std::filesystem::path(opts_.mixa_gguf_path);
+            ok = load_mixa_gguf_aql(gguf_path, arch, op_err);
+          }
+        }
+        if (ok) {
+          const size_t h_bytes =
+              static_cast<size_t>(opts_.max_batch) * static_cast<size_t>(arch_.dim) * sizeof(float);
+          for (int bi = 0; bi < 2 && ok; ++bi) {
+            if (stage_idx > 0) ok = pp_alloc_pinned_on(this, h_bytes, bounce[bi].rx_h, op_err);
+            if (ok && stage_idx + 1 < n_stages) {
+              ok = pp_alloc_pinned_on(this, h_bytes, bounce[bi].tx_h, op_err);
+            }
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::LoadDFlash2) {
+        ok = load_dflash2_dir(std::filesystem::path(c->path_arg), op_err);
+      } else if (op == muse_pp::PpIpcOpcode::ConfigureTaps) {
+        ok = w.ensure_tap_shm(op_err);
+        if (ok) {
+          opts_.pp_total_taps = static_cast<int32_t>(c->total_taps);
+          opts_.pp_tap_layers.clear();
+          opts_.pp_tap_global_indices.clear();
+          for (uint32_t li = 0u; li < c->n_tap_layers; ++li) {
+            opts_.pp_tap_layers.push_back(c->tap_layers[li]);
+            opts_.pp_tap_global_indices.push_back(c->tap_global_indices[li]);
+          }
+          pp_total_taps_ = opts_.pp_total_taps;
+          pp_need_f32_taps_ = (c->need_f32_taps != 0u);
+          pp_tap_index_.assign(static_cast<size_t>(arch_.n_layers), -1);
+          for (size_t li = 0u; li < opts_.pp_tap_layers.size(); ++li) {
+            const int32_t gl = opts_.pp_tap_layers[li];
+            if (gl >= 0 && gl < arch_.n_layers) pp_tap_index_[static_cast<size_t>(gl)] = static_cast<int32_t>(li);
+          }
+          gpu_free(pp_tap_buf_);
+          const int32_t D = arch_.dim;
+          const size_t max_m = static_cast<size_t>(h->max_batch);
+          if (stage_idx + 1 < n_stages && !opts_.pp_tap_layers.empty()) {
+            const size_t k_loc = opts_.pp_tap_layers.size();
+            size_t off = 0u;
+            pp_tap_f32_off_ = off;
+            off = align_up(off + max_m * k_loc * static_cast<size_t>(D) * sizeof(float), 256u);
+            pp_tap_f16_off_ = off;
+            off = align_up(off + max_m * k_loc * static_cast<size_t>(D) * sizeof(uint16_t), 4096u);
+            ok = gpu_alloc_device(off, 2ull << 20, pp_tap_buf_, op_err);
+          }
+          const size_t tap16_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(uint16_t);
+          const size_t tap32_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(float);
+          for (int bi = 0; bi < 2 && ok; ++bi) {
+            if (stage_idx > 0 && stage_idx + 1 == n_stages) {
+              ok = pp_alloc_pinned_on(this, tap16_b, bounce[bi].rx_tap_f16, op_err);
+              if (ok && pp_need_f32_taps_) ok = pp_alloc_pinned_on(this, tap32_b, bounce[bi].rx_tap_f32, op_err);
+            }
+            if (ok && stage_idx + 1 < n_stages && !opts_.pp_tap_layers.empty()) {
+              ok = pp_alloc_pinned_on(this, tap16_b, bounce[bi].tx_tap_f16, op_err);
+              if (ok && pp_need_f32_taps_) ok = pp_alloc_pinned_on(this, tap32_b, bounce[bi].tx_tap_f32, op_err);
+            }
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::RunForward) {
+        const int slot_idx = c->int_arg2 & 1;
+        const bool want_taps = (c->flags & muse_pp::pp_flag::kWantTaps) != 0u;
+        const bool want_logits = (c->flags & muse_pp::pp_flag::kWantLogits) != 0u;
+        const bool want_sparse = (c->flags & muse_pp::pp_flag::kWantSparse) != 0u;
+        const bool has_tp = (c->flags & muse_pp::pp_flag::kHasTreePlan) != 0u;
+        const bool commit_df = (c->flags & muse_pp::pp_flag::kCommitDfTaps) != 0u;
+        const bool discard_taps = (c->flags & muse_pp::pp_flag::kDiscardTaps) != 0u;
+        const size_t rows = c->n_tokens;
+        const size_t h_bytes = rows * static_cast<size_t>(arch_.dim) * sizeof(float);
+        const size_t tap16_b =
+            want_taps ? rows * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(arch_.dim) * sizeof(uint16_t)
+                      : 0u;
+        const size_t tap32_b =
+            (want_taps && pp_need_f32_taps_)
+                ? rows * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(arch_.dim) * sizeof(float)
+                : 0u;
+        if (want_taps) ok = w.ensure_tap_shm(op_err);
+
+        StageIo io{};
+        if (ok && stage_idx > 0) {
+          std::memcpy(bounce[slot_idx].rx_h.ptr, w.edge_h(stage_idx - 1, slot_idx), h_bytes);
+          io.h_in_pinned = bounce[slot_idx].rx_h.ptr;
+          if (want_taps && stage_idx + 1 == n_stages) {
+            std::memcpy(bounce[slot_idx].rx_tap_f16.ptr, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
+            io.ext_taps_f16_pinned = bounce[slot_idx].rx_tap_f16.ptr;
+            if (pp_need_f32_taps_) {
+              std::memcpy(bounce[slot_idx].rx_tap_f32.ptr, w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
+              io.ext_taps_f32_pinned = bounce[slot_idx].rx_tap_f32.ptr;
+            }
+          }
+        }
+        if (ok && stage_idx + 1 < n_stages) {
+          io.h_out_pinned = bounce[slot_idx].tx_h.ptr;
+          if (want_taps && !opts_.pp_tap_layers.empty()) {
+            if (stage_idx > 0) {
+              std::memcpy(bounce[slot_idx].tx_tap_f16.ptr, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
+              if (pp_need_f32_taps_) {
+                std::memcpy(bounce[slot_idx].tx_tap_f32.ptr, w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
+              }
+            }
+            io.taps_f16_out_pinned = bounce[slot_idx].tx_tap_f16.ptr;
+            if (pp_need_f32_taps_) io.taps_f32_out_pinned = bounce[slot_idx].tx_tap_f32.ptr;
+          }
+        }
+
+        if (ok) {
+          std::span<const int32_t> toks(
+              reinterpret_cast<const int32_t*>(base + c->tokens_off), c->n_tokens);
+          std::span<const int32_t> bslots(
+              reinterpret_cast<const int32_t*>(base + c->batch_slots_off), c->n_batch_slots);
+          solospec::VellumTreePlan tp_local{};
+          const solospec::VellumTreePlan* tp_ptr = nullptr;
+          if (has_tp) {
+            std::memcpy(&tp_local, base + c->tree_plan_off, sizeof(tp_local));
+            tp_ptr = &tp_local;
+          }
+          std::vector<int32_t> am_out;
+          std::vector<float> lg_out;
+          SparseLogitsBatch sp_out;
+          ScopedExactLmHead exact_guard(*this, (c->flags & muse_pp::pp_flag::kExactLmHead) != 0u);
+          ok = run_forward_aql(
+              toks, c->slot_id, bslots, c->int_arg0, am_out,
+              want_logits ? &lg_out : nullptr, op_err,
+              static_cast<ForwardMode>(c->mode), tp_ptr, nullptr, nullptr, false,
+              want_sparse ? &sp_out : nullptr, nullptr, {}, {}, nullptr, false, 0, 0, false,
+              static_cast<DFlashTaps>(c->taps_mode), false, &io);
+
+          if (ok && stage_idx + 1 < n_stages) {
+            std::memcpy(w.edge_h(stage_idx, slot_idx), bounce[slot_idx].tx_h.ptr, h_bytes);
+            if (want_taps) {
+              if (!opts_.pp_tap_layers.empty()) {
+                std::memcpy(w.edge_tap16(stage_idx, slot_idx), bounce[slot_idx].tx_tap_f16.ptr, tap16_b);
+                if (pp_need_f32_taps_) {
+                  std::memcpy(w.edge_tap32(stage_idx, slot_idx), bounce[slot_idx].tx_tap_f32.ptr, tap32_b);
+                }
+              } else if (stage_idx > 0) {
+                std::memcpy(w.edge_tap16(stage_idx, slot_idx), w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
+                if (pp_need_f32_taps_) {
+                  std::memcpy(w.edge_tap32(stage_idx, slot_idx), w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
+                }
+              }
+            }
+          }
+          if (ok && stage_idx + 1 == n_stages) {
+            c->meta.n_out_argmax = static_cast<uint32_t>(am_out.size());
+            if (!am_out.empty()) {
+              std::memcpy(base + c->argmax_off, am_out.data(), am_out.size() * sizeof(int32_t));
+            }
+            c->meta.n_out_logits = 0u;
+            if (want_logits && !lg_out.empty()) {
+              const size_t lb = lg_out.size() * sizeof(float);
+              if (lb > c->logits_cap_bytes) {
+                op_err = "MuseGlimmerEngine: PP logits output exceeds IPC buffer";
+                ok = false;
+              } else {
+                std::memcpy(base + c->logits_off, lg_out.data(), lb);
+                c->meta.n_out_logits = static_cast<uint32_t>(lg_out.size());
+              }
+            }
+            c->meta.sparse_n_rows = 0u;
+            c->meta.sparse_stride = 0u;
+            if (ok && want_sparse && sp_out.valid()) {
+              if (sp_out.id_stride > muse_pp::kMaxPpSparseStride) {
+                op_err = "MuseGlimmerEngine: PP sparse stride exceeds IPC limit";
+                ok = false;
+              } else {
+                const size_t nr = static_cast<size_t>(sp_out.n_rows);
+                const size_t elems = nr * static_cast<size_t>(sp_out.id_stride);
+                std::memcpy(base + c->sparse_ids_off, sp_out.ids.data(), elems * sizeof(int32_t));
+                std::memcpy(base + c->sparse_logits_off, sp_out.logits.data(), elems * sizeof(float));
+                std::memcpy(base + c->sparse_counts_off, sp_out.counts.data(), nr * sizeof(int32_t));
+                c->meta.sparse_n_rows = static_cast<uint32_t>(sp_out.n_rows);
+                c->meta.sparse_stride = static_cast<uint32_t>(sp_out.id_stride);
+              }
+            }
+            if (ok && commit_df && dflash2_loaded_ && !discard_taps && c->slot_id >= 0) {
+              auto& ts = slots_[static_cast<size_t>(c->slot_id)];
+              const int32_t n = static_cast<int32_t>(rows);
+              const int32_t skipped = c->int_arg1;
+              if (ts.df_ctx_pos + skipped != ts.pos - n) {
+                if (skipped) {
+                  op_err = "MuseGlimmerEngine: DFlash prefix changed during PP prefill";
+                  ok = false;
+                } else if (!dflash2_in_reach(ts)) {
+                  ts.df_ctx_pos = ts.df_from = ts.pos - n;
+                  ok = commit_dflash2_taps_aql(c->slot_id, n, op_err, skipped);
+                }
+              } else {
+                ok = commit_dflash2_taps_aql(c->slot_id, n, op_err, skipped);
+              }
+            }
+          }
+          if (ok && static_cast<ForwardMode>(c->mode) == ForwardMode::LinearVerify && c->slot_id >= 0) {
+            slots_[static_cast<size_t>(c->slot_id)].last_lv_tap_row_off = 0;
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::DFlash2Draft) {
+        const int32_t B_blk = static_cast<int32_t>(c->n_draft_emb_rows);
+        std::vector<int32_t> verify_block(static_cast<size_t>(B_blk), 0);
+        verify_block[0] = c->int_arg0;
+        const float* emb = reinterpret_cast<const float*>(base + c->draft_emb_off);
+        ok = dflash2_draft_block_aql(
+            c->slot_id, c->int_arg0, c->int_arg1, verify_block, c->meta.draft_ms, op_err, emb);
+        if (ok) {
+          std::memcpy(base + c->verify_block_off, verify_block.data(),
+                      static_cast<size_t>(B_blk) * sizeof(int32_t));
+          c->meta.n_verify_block = static_cast<uint32_t>(B_blk);
+        }
+      } else if (op == muse_pp::PpIpcOpcode::CommitDFlash2Step) {
+        const int32_t pos_start = c->int_arg0;
+        const int32_t B_blk = c->int_arg1;
+        const int32_t n_commit = static_cast<int32_t>(c->n_accepted);
+        if (stage_idx + 1 == n_stages && dflash2_loaded_) {
+          ok = commit_dflash2_taps_aql(c->slot_id, n_commit, op_err);
+        }
+        if (ok && c->slot_id >= 0 && static_cast<size_t>(c->slot_id) < slots_.size()) {
+          auto& s = slots_[static_cast<size_t>(c->slot_id)];
+          s.pos = pos_start + n_commit;
+          s.max_written_pos = std::max(s.max_written_pos, pos_start + B_blk);
+          touch_slot_state(s);
+        }
+      } else if (op == muse_pp::PpIpcOpcode::ReadEmbed) {
+        float* dst = reinterpret_cast<float*>(base + c->embed_f32_off);
+        ok = read_token_embedding_f32(c->int_arg0, std::span<float>(dst, static_cast<size_t>(arch_.dim)));
+        if (!ok) op_err = "MuseGlimmerEngine: failed to read embedding row on PP stage 0";
+      } else if (op == muse_pp::PpIpcOpcode::ResetSlot) {
+        reset_slot(c->slot_id);
+      } else if (op == muse_pp::PpIpcOpcode::RewindSlot) {
+        ok = rewind_slot(c->slot_id, c->int_arg0);
+        if (!ok) op_err = "MuseGlimmerEngine: rewind_slot failed on PP worker";
+      } else if (op == muse_pp::PpIpcOpcode::ReserveSlotKv) {
+        std::span<const int32_t> peers(
+            reinterpret_cast<const int32_t*>(base + c->batch_slots_off), c->n_batch_slots);
+        ok = reserve_slot_kv_for_step(c->slot_id, c->int_arg0, peers, op_err);
+      } else if (op == muse_pp::PpIpcOpcode::CompactTreeKv) {
+        std::span<const int32_t> path(
+            reinterpret_cast<const int32_t*>(base + c->accepted_path_off), c->n_accepted);
+        std::span<const int32_t> toks(
+            reinterpret_cast<const int32_t*>(base + c->tokens_off), c->n_tokens);
+        ok = compact_tree_kv_impl(c->slot_id, c->int_arg0, c->int_arg1, path, toks, op_err);
+      } else if (op == muse_pp::PpIpcOpcode::CommitLinearVerify) {
+        const int32_t base_pos = c->int_arg0;
+        const int32_t n_written = c->int_arg1;
+        const int32_t tap_off = c->int_arg2;
+        const int32_t keep = static_cast<int32_t>(c->n_accepted);
+        auto& s = slots_[static_cast<size_t>(c->slot_id)];
+        if (stage_idx + 1 == n_stages && dflash2_loaded_ && s.df_ctx_pos == base_pos) {
+          ok = commit_dflash2_taps_aql(c->slot_id, keep, op_err, /*skipped=*/0, tap_off);
+        }
+        if (ok) {
+          s.last_lv_tap_row_off = -1;
+          s.pos = base_pos + keep;
+          s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
+          touch_slot_state(s);
+        }
+      } else {
+        ok = false;
+        op_err = "MuseGlimmerEngine: unknown PP IPC opcode";
+      }
+
+      fill_pp_worker_meta(c->slot_id, c->meta);
+      w.finish_cmd(seq, ok, op_err);
+    }
+    free_worker_bounce();
+    gpu_free(pp_tap_buf_);
+    if (ze_ && ze_->device_faulted()) ::_exit(0);
+    shutdown();
+    return true;
+  }
+#endif
 
   struct StageIo {
     void* h_in_pinned = nullptr;
@@ -20843,7 +21407,6 @@ class MuseGlimmerEngine {
   std::vector<int32_t> pp_tap_index_;
   std::vector<uint16_t> pp_tap_tmp_f16_;
   std::vector<float> pp_tap_tmp_f32_;
-  std::vector<std::array<PpBounceSlot, 2>> pp_bounce_;
   std::vector<float> pp_mask_embed_f32_;
   int32_t pp_mask_embed_id_ = -1;
   int32_t pp_total_taps_ = 0;
@@ -22431,23 +22994,21 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     free_pp_resources_gpu();
 #else
-    pp_stages_.clear();
+    pp_ipc_.reset();
+    pp_worker_meta_.clear();
     pp_specs_.clear();
-#endif
-  }
-
-  bool configure_pp_dflash2_taps(std::string& err) {
-#if ANNUL_MUSE_HAS_GPU
-    return configure_pp_dflash2_taps_gpu(err);
-#else
-    err = "MuseGlimmerEngine: PP DFlash-2 requires Catalyst-ZE backend";
-    return false;
+    pp_slot_df_synced_.clear();
+    pp_slot_df_ctx_pos_.clear();
 #endif
   }
 
   MuseInitOptions opts_{};
-  std::vector<std::unique_ptr<MuseGlimmerEngine>> pp_stages_;
+  std::unique_ptr<muse_pp::PpIpcCoordinator> pp_ipc_;
+  std::vector<muse_pp::PpWorkerMeta> pp_worker_meta_;
   std::vector<muse_pp::MusePpStageSpec> pp_specs_;
+  MuseDFlash2Config pp_df_cfg_{};
+  std::vector<uint8_t> pp_slot_df_synced_;
+  std::vector<int32_t> pp_slot_df_ctx_pos_;
   MuseGlimmerArchConfig arch_{};
   MuseDFlash2Config df_cfg_{};
   std::vector<int32_t> swa_map_, full_map_;

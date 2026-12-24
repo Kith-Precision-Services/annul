@@ -115,6 +115,8 @@ struct CliOptions {
   std::string ze_pci_bdf;
   std::vector<std::string> pp_devices;
   std::vector<int32_t> pp_layers;
+  std::string pp_worker_shm;
+  int32_t pp_worker_stage{-1};
   bool elastic_kv{true};
   kps::keel::MuseWeightMode weight_mode{kps::keel::MuseWeightMode::Mxfp4};
   std::string mixa_gguf_path;
@@ -434,6 +436,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!kps::keel::muse_pp::parse_pp_devices(need_val(arg), opts.pp_devices, err)) return false;
     } else if (arg == "--pp-layers") {
       if (!kps::keel::muse_pp::parse_pp_layers(need_val(arg), opts.pp_layers, err)) return false;
+    } else if (arg == "--pp-worker-shm") {
+      opts.pp_worker_shm = std::string(need_val(arg));
+    } else if (arg == "--pp-worker-stage") {
+      int64_t s = -1;
+      if (!parse_i64(need_val(arg), s) || s < 0 || s >= 32) {
+        err = "invalid --pp-worker-stage";
+        return false;
+      }
+      opts.pp_worker_stage = static_cast<int32_t>(s);
     }
     else if (arg == "--host") opts.host = std::string(need_val(arg));
     else if (arg == "--alias") opts.alias = std::string(need_val(arg));
@@ -8298,6 +8309,12 @@ int main(int argc, char** argv) {
   init_opts.ze_pci_bdf = opts.ze_pci_bdf;
   init_opts.pp_devices = opts.pp_devices;
   init_opts.pp_layers = opts.pp_layers;
+  init_opts.pp_worker_shm = opts.pp_worker_shm;
+  init_opts.pp_worker_stage = opts.pp_worker_stage;
+  if (opts.pp_worker_shm.empty() && !opts.pp_devices.empty()) {
+    init_opts.pp_worker_argv.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) init_opts.pp_worker_argv.emplace_back(argv[i]);
+  }
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -8350,6 +8367,15 @@ int main(int argc, char** argv) {
   init_opts.loop_min_passes = opts.loop_min_passes;
   init_opts.gpu_layers = opts.gpu_layers;
   init_opts.prefetch_layers = opts.prefetch_layers;
+  if (!opts.pp_worker_shm.empty()) {
+    if (!engine.run_pp_worker_loop(
+            init_opts, opts.pp_worker_shm, opts.pp_worker_stage, opts.model_dir, err)) {
+      std::cerr << "[annul_muse] pp worker stage " << opts.pp_worker_stage
+                << " failed: " << err << "\n";
+      return 1;
+    }
+    return 0;
+  }
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_muse] init failed: " << err << "\n";
     return 1;

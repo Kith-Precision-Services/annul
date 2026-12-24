@@ -525,6 +525,8 @@ if(ANNUL_BUILD_TESTS)
     "keel/tests/muse_fitq2_test.cpp")
   annul_add_vellum_test(annul_muse_pp_plan_test
     "keel/tests/muse_pp_plan_test.cpp")
+  annul_add_vellum_test(annul_muse_pp_ipc_test
+    "keel/tests/muse_pp_ipc_test.cpp")
   annul_add_vellum_test(annul_muse_drafter_lag_test
     "keel/tests/muse_drafter_lag_test.cpp")
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_drafter_lag_test)

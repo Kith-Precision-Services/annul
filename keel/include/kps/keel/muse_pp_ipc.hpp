@@ -1,0 +1,924 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Pure-POSIX multi-process pipeline-parallel (PP) IPC transport over /dev/shm.
+// Isolates each GPU stage in its own OS process (with ZE_AFFINITY_MASK set before
+// driver init) so the coordinator never loads libze and sibling stages cannot
+// trigger cross-device driver probing or teardown hangs on a faulted GPU.
+
+#pragma once
+
+#include "kps/keel/muse_pp_plan.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+
+namespace kps::keel::muse_pp {
+
+inline constexpr uint32_t kPpIpcMagic = 0x414E5050u;  // "ANPP"
+inline constexpr uint32_t kPpIpcVersion = 1u;
+inline constexpr int32_t kMaxPpDFlashTaps = 16;
+inline constexpr int32_t kMaxPpSparseStride = 2048;
+inline constexpr uint32_t kPpDefaultRpcTimeoutMs = 180000u;
+inline constexpr uint32_t kPpShutdownGraceMs = 2000u;
+
+enum class PpIpcOpcode : uint32_t {
+  Shutdown = 0,
+  LoadModel = 1,
+  LoadDFlash2 = 2,
+  ConfigureTaps = 3,
+  RunForward = 4,
+  CommitDFlash2Taps = 5,
+  DFlash2Draft = 6,
+  CommitDFlash2Step = 7,
+  ReadEmbed = 8,
+  ResetSlot = 9,
+  RewindSlot = 10,
+  ReserveSlotKv = 11,
+  CompactTreeKv = 12,
+  CommitLinearVerify = 13,
+};
+
+namespace pp_flag {
+inline constexpr uint32_t kDiscardTaps = 1u << 0;
+inline constexpr uint32_t kCommitDfTaps = 1u << 1;
+inline constexpr uint32_t kWantLogits = 1u << 2;
+inline constexpr uint32_t kWantSparse = 1u << 3;
+inline constexpr uint32_t kResumeSampled = 1u << 4;
+inline constexpr uint32_t kExactLmHead = 1u << 5;
+inline constexpr uint32_t kHasTreePlan = 1u << 6;
+inline constexpr uint32_t kWantTaps = 1u << 7;
+}  // namespace pp_flag
+
+[[nodiscard]] inline constexpr size_t pp_align_up(size_t v, size_t a) noexcept {
+  return (v + (a - 1u)) & ~(a - 1u);
+}
+
+inline void pp_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#endif
+}
+
+inline void pp_futex_wake_one(std::atomic<uint32_t>* addr) noexcept {
+#if defined(__linux__)
+  ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE, 1, nullptr, nullptr, 0);
+#else
+  (void)addr;
+#endif
+}
+
+inline void pp_futex_wait_ne(
+    std::atomic<uint32_t>* addr, uint32_t expected, int32_t timeout_ms) noexcept {
+#if defined(__linux__)
+  struct timespec ts{};
+  ts.tv_sec = timeout_ms / 1000;
+  ts.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1000000L;
+  ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT, expected, &ts, nullptr, 0);
+#else
+  (void)addr;
+  (void)expected;
+  const int32_t us = std::clamp<int32_t>(timeout_ms * 1000, 20, 200);
+  struct timespec ts{0, static_cast<long>(us) * 1000L};
+  ::nanosleep(&ts, nullptr);
+#endif
+}
+
+inline void pp_copy_cstr(char* dst, size_t dst_cap, std::string_view src) noexcept {
+  if (!dst || dst_cap == 0u) return;
+  const size_t n = std::min(src.size(), dst_cap - 1u);
+  if (n > 0u) std::memcpy(dst, src.data(), n);
+  dst[n] = '\0';
+}
+
+inline bool parse_pci_bdf_tuple(std::string_view s, uint32_t out[4]) noexcept {
+  s = trim_ascii(s);
+  // Accept "0000:05:00.0" or shorthand "05:00.0".
+  auto parse_hex = [](std::string_view sv, uint32_t& val) noexcept -> bool {
+    if (sv.empty() || sv.size() > 8u) return false;
+    uint32_t acc = 0;
+    for (char c : sv) {
+      uint32_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+      else return false;
+      acc = (acc << 4) | d;
+    }
+    val = acc;
+    return true;
+  };
+  const size_t dot = s.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  if (!parse_hex(s.substr(dot + 1u), out[3])) return false;
+  const std::string_view head = s.substr(0u, dot);
+  const size_t c1 = head.rfind(':');
+  if (c1 == std::string_view::npos) return false;
+  if (!parse_hex(head.substr(c1 + 1u), out[2])) return false;
+  const std::string_view head2 = head.substr(0u, c1);
+  const size_t c0 = head2.rfind(':');
+  if (c0 == std::string_view::npos) {
+    out[0] = 0u;
+    return parse_hex(head2, out[1]);
+  }
+  return parse_hex(head2.substr(0u, c0), out[0]) &&
+         parse_hex(head2.substr(c0 + 1u), out[1]);
+}
+
+[[nodiscard]] inline bool pp_bdf_equal(std::string_view a, std::string_view b) noexcept {
+  uint32_t ta[4]{}, tb[4]{};
+  if (parse_pci_bdf_tuple(a, ta) && parse_pci_bdf_tuple(b, tb)) {
+    return ta[0] == tb[0] && ta[1] == tb[1] && ta[2] == tb[2] && ta[3] == tb[3];
+  }
+  return trim_ascii(a) == trim_ascii(b);
+}
+
+// Enumerates Intel DRM render nodes in ascending PCI BDF order (matching
+// ZE_ENABLE_PCI_ID_DEVICE_ORDER=1) without initializing libze in the coordinator.
+inline bool resolve_pci_bdf_to_ze_ordinal(
+    std::string_view req_bdf, int32_t& out_ordinal, std::string& err) {
+  out_ordinal = -1;
+#if defined(__linux__)
+  struct Node {
+    uint32_t key[4];
+    std::string bdf;
+  };
+  std::vector<Node> nodes;
+  DIR* dir = ::opendir("/sys/class/drm");
+  if (!dir) {
+    err = "PP IPC: failed to open /sys/class/drm";
+    return false;
+  }
+  while (struct dirent* ent = ::readdir(dir)) {
+    const std::string_view name(ent->d_name);
+    if (!name.starts_with("renderD")) continue;
+    const std::string base = "/sys/class/drm/" + std::string(name);
+    const std::string vendor_path = base + "/device/vendor";
+    FILE* vf = std::fopen(vendor_path.c_str(), "r");
+    if (!vf) continue;
+    char vbuf[32]{};
+    const bool got_v = (std::fgets(vbuf, sizeof(vbuf), vf) != nullptr);
+    std::fclose(vf);
+    if (!got_v) continue;
+    const unsigned long vendor = std::strtoul(vbuf, nullptr, 16);
+    if (vendor != 0x8086ul) continue;
+    char linkbuf[512]{};
+    const std::string dev_link = base + "/device";
+    const ssize_t n = ::readlink(dev_link.c_str(), linkbuf, sizeof(linkbuf) - 1u);
+    if (n <= 0) continue;
+    linkbuf[n] = '\0';
+    std::string_view target(linkbuf, static_cast<size_t>(n));
+    const size_t slash = target.rfind('/');
+    const std::string_view bdf = (slash == std::string_view::npos) ? target : target.substr(slash + 1u);
+    Node nd{};
+    if (!parse_pci_bdf_tuple(bdf, nd.key)) continue;
+    nd.bdf = std::string(bdf);
+    bool dup = false;
+    for (const auto& ex : nodes) {
+      if (std::memcmp(ex.key, nd.key, sizeof(nd.key)) == 0) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) nodes.push_back(std::move(nd));
+  }
+  ::closedir(dir);
+  std::sort(nodes.begin(), nodes.end(), [](const Node& a, const Node& b) {
+    return std::lexicographical_compare(a.key, a.key + 4, b.key, b.key + 4);
+  });
+  for (size_t i = 0u; i < nodes.size(); ++i) {
+    if (pp_bdf_equal(nodes[i].bdf, req_bdf)) {
+      out_ordinal = static_cast<int32_t>(i);
+      return true;
+    }
+  }
+  err = "PP IPC: PCI BDF '" + std::string(req_bdf) + "' not found among " +
+        std::to_string(nodes.size()) + " Intel render nodes";
+  return false;
+#else
+  (void)req_bdf;
+  err = "PP IPC: PCI BDF ordinal discovery requires Linux sysfs";
+  return false;
+#endif
+}
+
+struct PpWorkerMeta {
+  uint64_t weight_bytes = 0;
+  uint64_t kv_pool_limit_bytes = 0;
+  uint64_t kv_fixed_per_slot_bytes = 0;
+  uint64_t full_kv_per_tok_bytes = 0;
+  uint64_t kv_reserved_bytes = 0;
+  uint64_t kv_full_resident_bytes = 0;
+  uint64_t kv_swa_resident_bytes = 0;
+  uint64_t kv_dflash_resident_bytes = 0;
+  uint64_t kv_pool_used_bytes = 0;
+  uint64_t kv_resident_bytes = 0;
+  uint64_t sl_bytes = 0;
+  int32_t gpu_layers_resident = 0;
+  int32_t sl_ready = 0;
+  int32_t sl_k2 = 0;
+  int32_t logit_cap = 0;
+  int32_t sl_max_out_rows = 0;
+  int32_t last_lm_head_fell_back = 0;
+  int32_t dflash2_loaded = 0;
+  int32_t slot_df_synced = 0;
+  int32_t slot_df_ctx_pos = 0;
+  int32_t max_batch = 0;
+  int32_t df_dim = 0;
+  int32_t df_intermediate_size = 0;
+  int32_t df_n_layers = 0;
+  int32_t df_n_heads = 0;
+  int32_t df_n_kv_heads = 0;
+  int32_t df_head_dim = 0;
+  int32_t df_vocab_size = 0;
+  int32_t df_sliding_window = 0;
+  int32_t df_block_size = 0;
+  int32_t df_mask_token_id = 0;
+  int32_t df_swa_ring_cap = 0;
+  int32_t df_num_taps = 0;
+  int32_t df_need_f32_taps = 0;
+  int32_t df_tap_layers[kMaxPpDFlashTaps]{};
+  double draft_ms = 0.0;
+  uint32_t n_out_argmax = 0;
+  uint32_t n_out_logits = 0;
+  uint32_t sparse_n_rows = 0;
+  uint32_t sparse_stride = 0;
+  uint32_t n_verify_block = 0;
+};
+
+struct alignas(64) PpShmHeader {
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  int32_t coord_pid = 0;
+  int32_t n_stages = 0;
+  int32_t dim = 0;
+  int32_t max_batch = 0;
+  int32_t max_logit_rows = 0;
+  int32_t vocab_size = 0;
+  int32_t max_slots = 0;
+  int32_t reserved0 = 0;
+  size_t h_edge_bytes = 0;
+  size_t worker_base_off = 0;
+  size_t worker_offs[32]{};
+  size_t edge_base_off = 0;
+  size_t edge_slot_stride = 0;
+  size_t total_bytes = 0;
+  char tap_shm_name[128]{};
+  uint32_t tap_total_taps = 0;
+  uint32_t tap_need_f32 = 0;
+  size_t tap_f16_bytes = 0;
+  size_t tap_f32_bytes = 0;
+  size_t tap_edge_slot_stride = 0;
+};
+
+struct alignas(64) PpWorkerControl {
+  std::atomic<uint32_t> cmd_seq{0};
+  std::atomic<uint32_t> ack_seq{0};
+  std::atomic<uint32_t> ready{0};  // 0=starting, 1=ready, 2=failed
+  std::atomic<int32_t> worker_pid{0};
+  int32_t layer_start = 0;
+  int32_t layer_end = 0;
+  int32_t has_embed = 0;
+  int32_t has_lm_head = 0;
+  char pci_bdf[32]{};
+  uint32_t opcode = 0;
+  uint32_t flags = 0;
+  uint32_t taps_mode = 0;
+  uint32_t mode = 0;
+  int32_t ok = 0;
+  int32_t slot_id = -1;
+  int32_t int_arg0 = 0;
+  int32_t int_arg1 = 0;
+  int32_t int_arg2 = 0;
+  uint32_t n_tokens = 0;
+  uint32_t n_batch_slots = 0;
+  uint32_t n_accepted = 0;
+  uint32_t n_tap_layers = 0;
+  int32_t tap_layers[kMaxPpDFlashTaps]{};
+  int32_t tap_global_indices[kMaxPpDFlashTaps]{};
+  uint32_t total_taps = 0;
+  uint32_t need_f32_taps = 0;
+  uint32_t n_draft_emb_rows = 0;
+  uint32_t reserved1 = 0;
+  char path_arg[512]{};
+  char err_msg[512]{};
+  PpWorkerMeta meta{};
+
+  size_t tokens_off = 0;
+  size_t batch_slots_off = 0;
+  size_t accepted_path_off = 0;
+  size_t tree_plan_off = 0;
+  size_t argmax_off = 0;
+  size_t embed_f32_off = 0;
+  size_t logits_off = 0;
+  size_t logits_cap_bytes = 0;
+  size_t sparse_ids_off = 0;
+  size_t sparse_logits_off = 0;
+  size_t sparse_counts_off = 0;
+  size_t draft_emb_off = 0;
+  size_t draft_emb_cap_bytes = 0;
+  size_t verify_block_off = 0;
+  size_t slice_bytes = 0;
+};
+
+class PpShmRegion {
+ public:
+  PpShmRegion() = default;
+  ~PpShmRegion() { close(); }
+  PpShmRegion(const PpShmRegion&) = delete;
+  PpShmRegion& operator=(const PpShmRegion&) = delete;
+
+  bool create(const std::string& name, size_t bytes, std::string& err) {
+    close();
+    if (name.empty() || bytes == 0u) {
+      err = "PP IPC: invalid shm create arguments";
+      return false;
+    }
+    ::shm_unlink(name.c_str());
+    const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
+      err = "PP IPC: shm_open(create " + name + ") failed: " + std::strerror(errno);
+      return false;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+      err = "PP IPC: ftruncate(" + name + ") failed: " + std::strerror(errno);
+      ::close(fd);
+      ::shm_unlink(name.c_str());
+      return false;
+    }
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) {
+      err = "PP IPC: mmap(" + name + ") failed: " + std::strerror(errno);
+      ::shm_unlink(name.c_str());
+      return false;
+    }
+    name_ = name;
+    ptr_ = static_cast<uint8_t*>(p);
+    bytes_ = bytes;
+    owner_ = true;
+    return true;
+  }
+
+  bool open_existing(const std::string& name, std::string& err) {
+    close();
+    const int fd = ::shm_open(name.c_str(), O_RDWR, 0);
+    if (fd < 0) {
+      err = "PP IPC: shm_open(open " + name + ") failed: " + std::strerror(errno);
+      return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+      err = "PP IPC: fstat(" + name + ") failed: " + std::strerror(errno);
+      ::close(fd);
+      return false;
+    }
+    const size_t bytes = static_cast<size_t>(st.st_size);
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) {
+      err = "PP IPC: mmap(" + name + ") failed: " + std::strerror(errno);
+      return false;
+    }
+    name_ = name;
+    ptr_ = static_cast<uint8_t*>(p);
+    bytes_ = bytes;
+    owner_ = false;
+    return true;
+  }
+
+  void close() noexcept {
+    if (ptr_ && bytes_ > 0u) ::munmap(ptr_, bytes_);
+    if (owner_ && !name_.empty()) ::shm_unlink(name_.c_str());
+    ptr_ = nullptr;
+    bytes_ = 0u;
+    owner_ = false;
+    name_.clear();
+  }
+
+  [[nodiscard]] bool valid() const noexcept { return ptr_ != nullptr; }
+  [[nodiscard]] uint8_t* data() const noexcept { return ptr_; }
+  [[nodiscard]] size_t size() const noexcept { return bytes_; }
+  [[nodiscard]] const std::string& name() const noexcept { return name_; }
+
+ private:
+  std::string name_;
+  uint8_t* ptr_ = nullptr;
+  size_t bytes_ = 0u;
+  bool owner_ = false;
+};
+
+[[nodiscard]] inline uint8_t* pp_edge_h_ptr(
+    uint8_t* base, const PpShmHeader& hdr, int32_t edge_idx, int32_t buf_idx) noexcept {
+  const size_t off = hdr.edge_base_off +
+                     static_cast<size_t>(edge_idx * 2 + buf_idx) * hdr.edge_slot_stride;
+  return base + off;
+}
+
+[[nodiscard]] inline uint8_t* pp_edge_tap16_ptr(
+    uint8_t* tap_base, const PpShmHeader& hdr, int32_t edge_idx, int32_t buf_idx) noexcept {
+  if (!tap_base || hdr.tap_f16_bytes == 0u) return nullptr;
+  const size_t off = static_cast<size_t>(edge_idx * 2 + buf_idx) * hdr.tap_edge_slot_stride;
+  return tap_base + off;
+}
+
+[[nodiscard]] inline uint8_t* pp_edge_tap32_ptr(
+    uint8_t* tap_base, const PpShmHeader& hdr, int32_t edge_idx, int32_t buf_idx) noexcept {
+  if (!tap_base || hdr.tap_f32_bytes == 0u) return nullptr;
+  const size_t off = static_cast<size_t>(edge_idx * 2 + buf_idx) * hdr.tap_edge_slot_stride +
+                     pp_align_up(hdr.tap_f16_bytes, 4096u);
+  return tap_base + off;
+}
+
+[[nodiscard]] inline PpWorkerControl* pp_worker_ctrl(
+    uint8_t* base, const PpShmHeader& hdr, int32_t si) noexcept {
+  return reinterpret_cast<PpWorkerControl*>(base + hdr.worker_offs[si]);
+}
+
+[[nodiscard]] inline std::string pp_describe_wait_status(int status) {
+  if (WIFEXITED(status)) return "exit code " + std::to_string(WEXITSTATUS(status));
+  if (WIFSIGNALED(status)) return "signal " + std::to_string(WTERMSIG(status));
+  return "status " + std::to_string(status);
+}
+
+class PpIpcCoordinator {
+ public:
+  PpIpcCoordinator() = default;
+  ~PpIpcCoordinator() { shutdown(); }
+  PpIpcCoordinator(const PpIpcCoordinator&) = delete;
+  PpIpcCoordinator& operator=(const PpIpcCoordinator&) = delete;
+
+  // Initializes the shared-memory layout before spawning workers.
+  bool init_shm(
+      const std::vector<MusePpStageSpec>& specs,
+      int32_t dim,
+      int32_t max_batch,
+      int32_t max_logit_rows,
+      int32_t vocab_size,
+      int32_t max_slots,
+      size_t tree_plan_bytes,
+      int32_t max_draft_rows,
+      std::string& err) {
+    shutdown();
+    const int32_t n_stages = static_cast<int32_t>(specs.size());
+    if (n_stages < 2 || n_stages > 32 || dim <= 0 || max_batch <= 0 || vocab_size <= 0) {
+      err = "PP IPC: invalid geometry";
+      return false;
+    }
+    static std::atomic<uint32_t> s_nonce{0};
+    const uint32_t nonce = s_nonce.fetch_add(1u, std::memory_order_relaxed);
+    const std::string shm_name = "/annul_pp_" + std::to_string(static_cast<long>(::getpid())) +
+                                 "_" + std::to_string(nonce);
+
+    const int32_t eff_logit_rows = std::max<int32_t>(64, max_logit_rows);
+    const int32_t eff_draft_rows = std::max<int32_t>(64, max_draft_rows);
+    size_t cursor = pp_align_up(sizeof(PpShmHeader), 4096u);
+    PpShmHeader hdr{};
+    hdr.magic = kPpIpcMagic;
+    hdr.version = kPpIpcVersion;
+    hdr.coord_pid = static_cast<int32_t>(::getpid());
+    hdr.n_stages = n_stages;
+    hdr.dim = dim;
+    hdr.max_batch = max_batch;
+    hdr.max_logit_rows = eff_logit_rows;
+    hdr.vocab_size = vocab_size;
+    hdr.max_slots = max_slots;
+    hdr.h_edge_bytes = static_cast<size_t>(max_batch) * static_cast<size_t>(dim) * sizeof(float);
+    hdr.worker_base_off = cursor;
+
+    struct SlicePlan {
+      PpWorkerControl proto{};
+    };
+    std::vector<SlicePlan> plans(static_cast<size_t>(n_stages));
+    for (int32_t si = 0; si < n_stages; ++si) {
+      auto& c = plans[static_cast<size_t>(si)].proto;
+      const auto& sp = specs[static_cast<size_t>(si)];
+      c.layer_start = sp.layer_start;
+      c.layer_end = sp.layer_end;
+      c.has_embed = sp.has_embed ? 1 : 0;
+      c.has_lm_head = sp.has_lm_head ? 1 : 0;
+      pp_copy_cstr(c.pci_bdf, sizeof(c.pci_bdf), sp.pci_bdf);
+
+      size_t off = pp_align_up(sizeof(PpWorkerControl), 64u);
+      auto carve = [&](size_t bytes, size_t& out_off) {
+        out_off = off;
+        if (bytes > 0u) off = pp_align_up(off + bytes, 64u);
+      };
+      carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.tokens_off);
+      carve(static_cast<size_t>(std::max(max_batch, max_slots)) * sizeof(int32_t), c.batch_slots_off);
+      carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.accepted_path_off);
+      carve(tree_plan_bytes, c.tree_plan_off);
+      if (sp.has_lm_head) {
+        carve(static_cast<size_t>(max_batch) * sizeof(int32_t), c.argmax_off);
+        c.logits_cap_bytes =
+            static_cast<size_t>(eff_logit_rows) * static_cast<size_t>(vocab_size) * sizeof(float);
+        carve(c.logits_cap_bytes, c.logits_off);
+        const size_t sp_elems =
+            static_cast<size_t>(eff_logit_rows) * static_cast<size_t>(kMaxPpSparseStride);
+        carve(sp_elems * sizeof(int32_t), c.sparse_ids_off);
+        carve(sp_elems * sizeof(float), c.sparse_logits_off);
+        carve(static_cast<size_t>(eff_logit_rows) * sizeof(int32_t), c.sparse_counts_off);
+        c.draft_emb_cap_bytes =
+            static_cast<size_t>(eff_draft_rows) * static_cast<size_t>(dim) * sizeof(float);
+        carve(c.draft_emb_cap_bytes, c.draft_emb_off);
+        carve(static_cast<size_t>(eff_draft_rows) * sizeof(int32_t), c.verify_block_off);
+      }
+      if (sp.has_embed) {
+        carve(static_cast<size_t>(dim) * sizeof(float), c.embed_f32_off);
+      }
+      c.slice_bytes = pp_align_up(off, 4096u);
+      hdr.worker_offs[si] = cursor;
+      cursor += c.slice_bytes;
+    }
+
+    hdr.edge_base_off = cursor;
+    hdr.edge_slot_stride = pp_align_up(hdr.h_edge_bytes, 4096u);
+    const size_t edge_total = static_cast<size_t>((n_stages - 1) * 2) * hdr.edge_slot_stride;
+    hdr.total_bytes = cursor + edge_total;
+
+    if (!shm_.create(shm_name, hdr.total_bytes, err)) return false;
+    std::memcpy(shm_.data(), &hdr, sizeof(hdr));
+    for (int32_t si = 0; si < n_stages; ++si) {
+      auto* dst = new (shm_.data() + hdr.worker_offs[si]) PpWorkerControl{};
+      const auto& src = plans[static_cast<size_t>(si)].proto;
+      dst->layer_start = src.layer_start;
+      dst->layer_end = src.layer_end;
+      dst->has_embed = src.has_embed;
+      dst->has_lm_head = src.has_lm_head;
+      std::memcpy(dst->pci_bdf, src.pci_bdf, sizeof(dst->pci_bdf));
+      dst->tokens_off = src.tokens_off;
+      dst->batch_slots_off = src.batch_slots_off;
+      dst->accepted_path_off = src.accepted_path_off;
+      dst->tree_plan_off = src.tree_plan_off;
+      dst->argmax_off = src.argmax_off;
+      dst->embed_f32_off = src.embed_f32_off;
+      dst->logits_off = src.logits_off;
+      dst->logits_cap_bytes = src.logits_cap_bytes;
+      dst->sparse_ids_off = src.sparse_ids_off;
+      dst->sparse_logits_off = src.sparse_logits_off;
+      dst->sparse_counts_off = src.sparse_counts_off;
+      dst->draft_emb_off = src.draft_emb_off;
+      dst->draft_emb_cap_bytes = src.draft_emb_cap_bytes;
+      dst->verify_block_off = src.verify_block_off;
+      dst->slice_bytes = src.slice_bytes;
+    }
+    pids_.assign(static_cast<size_t>(n_stages), -1);
+    last_cmd_seq_.assign(static_cast<size_t>(n_stages), 0u);
+    n_stages_ = n_stages;
+    return true;
+  }
+
+  // Spawns all N workers via fork()+execv() with isolated ZE_AFFINITY_MASK ordinals.
+  bool spawn_exec_workers(
+      const std::vector<MusePpStageSpec>& specs,
+      const std::vector<std::string>& base_argv,
+      std::string& err) {
+    if (!shm_.valid() || static_cast<int32_t>(specs.size()) != n_stages_) {
+      err = "PP IPC: init_shm must be called before spawn_exec_workers";
+      return false;
+    }
+    std::vector<int32_t> ordinals(static_cast<size_t>(n_stages_), -1);
+    for (int32_t si = 0; si < n_stages_; ++si) {
+      if (!resolve_pci_bdf_to_ze_ordinal(specs[static_cast<size_t>(si)].pci_bdf, ordinals[si], err)) {
+        return false;
+      }
+    }
+    std::vector<std::string> exec_args = base_argv;
+    if (exec_args.empty()) exec_args.emplace_back("annul_muse_serve");
+    for (int32_t si = 0; si < n_stages_; ++si) {
+      std::vector<std::string> wargs = exec_args;
+      wargs.emplace_back("--pp-worker-shm");
+      wargs.push_back(shm_.name());
+      wargs.emplace_back("--pp-worker-stage");
+      wargs.push_back(std::to_string(si));
+      std::vector<char*> cargv;
+      cargv.reserve(wargs.size() + 1u);
+      for (auto& s : wargs) cargv.push_back(s.data());
+      cargv.push_back(nullptr);
+      const std::string ord_str = std::to_string(ordinals[static_cast<size_t>(si)]);
+
+      const pid_t pid = ::fork();
+      if (pid < 0) {
+        err = std::string("PP IPC: fork() failed: ") + std::strerror(errno);
+        shutdown();
+        return false;
+      }
+      if (pid == 0) {
+        ::setenv("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1", 1);
+        ::setenv("ZE_AFFINITY_MASK", ord_str.c_str(), 1);
+        ::execv("/proc/self/exe", cargv.data());
+        ::dprintf(STDERR_FILENO, "PP IPC: execv(/proc/self/exe) failed: %s\n", std::strerror(errno));
+        ::_exit(127);
+      }
+      pids_[static_cast<size_t>(si)] = pid;
+      ctrl(si)->worker_pid.store(static_cast<int32_t>(pid), std::memory_order_release);
+    }
+    return wait_all_ready(kPpDefaultRpcTimeoutMs, err);
+  }
+
+  // Registers an already-forked child PID (used by portable POSIX unit tests).
+  void adopt_worker_pid(int32_t si, pid_t pid) noexcept {
+    if (si >= 0 && si < n_stages_) {
+      pids_[static_cast<size_t>(si)] = pid;
+      ctrl(si)->worker_pid.store(static_cast<int32_t>(pid), std::memory_order_release);
+    }
+  }
+
+  bool wait_all_ready(uint32_t timeout_ms, std::string& err) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (int32_t si = 0; si < n_stages_; ++si) {
+      PpWorkerControl* c = ctrl(si);
+      while (true) {
+        const uint32_t st = c->ready.load(std::memory_order_acquire);
+        if (st == 1u) break;
+        if (st == 2u) {
+          err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf + ") init failed: " +
+                std::string(c->err_msg);
+          return false;
+        }
+        if (check_dead(si, err)) return false;
+        if (std::chrono::steady_clock::now() >= deadline) {
+          err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf + ") init timed out";
+          return false;
+        }
+        pp_futex_wait_ne(&c->ready, 0u, 100);
+      }
+    }
+    return true;
+  }
+
+  bool alloc_tap_shm(uint32_t total_taps, bool need_f32, std::string& err) {
+    tap_shm_.close();
+    PpShmHeader* h = header();
+    if (!h || total_taps == 0u) {
+      if (h) {
+        h->tap_shm_name[0] = '\0';
+        h->tap_total_taps = 0u;
+        h->tap_need_f32 = 0u;
+        h->tap_f16_bytes = 0u;
+        h->tap_f32_bytes = 0u;
+        h->tap_edge_slot_stride = 0u;
+      }
+      return true;
+    }
+    const size_t f16_b = static_cast<size_t>(h->max_batch) * static_cast<size_t>(total_taps) *
+                         static_cast<size_t>(h->dim) * sizeof(uint16_t);
+    const size_t f32_b = need_f32
+                             ? static_cast<size_t>(h->max_batch) * static_cast<size_t>(total_taps) *
+                                   static_cast<size_t>(h->dim) * sizeof(float)
+                             : 0u;
+    const size_t stride = pp_align_up(f16_b, 4096u) + (need_f32 ? pp_align_up(f32_b, 4096u) : 0u);
+    const size_t total = static_cast<size_t>((n_stages_ - 1) * 2) * stride;
+    const std::string tname = shm_.name() + "_taps";
+    if (!tap_shm_.create(tname, total, err)) return false;
+    pp_copy_cstr(h->tap_shm_name, sizeof(h->tap_shm_name), tname);
+    h->tap_total_taps = total_taps;
+    h->tap_need_f32 = need_f32 ? 1u : 0u;
+    h->tap_f16_bytes = f16_b;
+    h->tap_f32_bytes = f32_b;
+    h->tap_edge_slot_stride = stride;
+    return true;
+  }
+
+  bool call(int32_t si, PpIpcOpcode op, uint32_t timeout_ms, std::string& err) {
+    if (!shm_.valid() || si < 0 || si >= n_stages_) {
+      err = "PP IPC: invalid worker stage";
+      return false;
+    }
+    PpWorkerControl* c = ctrl(si);
+    c->opcode = static_cast<uint32_t>(op);
+    c->ok = 0;
+    c->err_msg[0] = '\0';
+    const uint32_t seq = ++last_cmd_seq_[static_cast<size_t>(si)];
+    c->cmd_seq.store(seq, std::memory_order_release);
+    pp_futex_wake_one(&c->cmd_seq);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (int spin = 0; spin < 512; ++spin) {
+      if (c->ack_seq.load(std::memory_order_acquire) == seq) goto done;
+      pp_cpu_relax();
+    }
+    while (c->ack_seq.load(std::memory_order_acquire) != seq) {
+      if (check_dead(si, err)) return false;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf + ") RPC timed out";
+        return false;
+      }
+      pp_futex_wait_ne(&c->ack_seq, seq - 1u, 100);
+    }
+  done:
+    if (!c->ok) {
+      err = (c->err_msg[0] != '\0') ? std::string(c->err_msg)
+                                    : ("PP worker stage " + std::to_string(si) + " command failed");
+      return false;
+    }
+    return true;
+  }
+
+  void shutdown() noexcept {
+    if (shm_.valid() && !pids_.empty()) {
+      for (int32_t si = 0; si < n_stages_; ++si) {
+        const pid_t pid = pids_[static_cast<size_t>(si)];
+        if (pid <= 0) continue;
+        PpWorkerControl* c = ctrl(si);
+        c->opcode = static_cast<uint32_t>(PpIpcOpcode::Shutdown);
+        const uint32_t seq = ++last_cmd_seq_[static_cast<size_t>(si)];
+        c->cmd_seq.store(seq, std::memory_order_release);
+        pp_futex_wake_one(&c->cmd_seq);
+      }
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(kPpShutdownGraceMs);
+      for (int32_t si = 0; si < n_stages_; ++si) {
+        const pid_t pid = pids_[static_cast<size_t>(si)];
+        if (pid <= 0) continue;
+        int st = 0;
+        bool reaped = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+          const pid_t r = ::waitpid(pid, &st, WNOHANG);
+          if (r == pid || (r < 0 && errno == ECHILD)) {
+            reaped = true;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!reaped) {
+          ::kill(pid, SIGKILL);
+          ::waitpid(pid, &st, 0);
+        }
+        pids_[static_cast<size_t>(si)] = -1;
+      }
+    }
+    pids_.clear();
+    last_cmd_seq_.clear();
+    tap_shm_.close();
+    shm_.close();
+    n_stages_ = 0;
+  }
+
+  [[nodiscard]] bool active() const noexcept { return shm_.valid() && n_stages_ >= 2; }
+  [[nodiscard]] int32_t n_stages() const noexcept { return n_stages_; }
+  [[nodiscard]] const std::string& shm_name() const noexcept { return shm_.name(); }
+  [[nodiscard]] PpShmHeader* header() const noexcept {
+    return shm_.valid() ? reinterpret_cast<PpShmHeader*>(shm_.data()) : nullptr;
+  }
+  [[nodiscard]] PpWorkerControl* ctrl(int32_t si) const noexcept {
+    return pp_worker_ctrl(shm_.data(), *header(), si);
+  }
+  [[nodiscard]] uint8_t* slice_base(int32_t si) const noexcept {
+    return shm_.data() + header()->worker_offs[si];
+  }
+  [[nodiscard]] uint8_t* edge_h(int32_t edge_idx, int32_t buf_idx) const noexcept {
+    return pp_edge_h_ptr(shm_.data(), *header(), edge_idx, buf_idx);
+  }
+  [[nodiscard]] uint8_t* edge_tap16(int32_t edge_idx, int32_t buf_idx) const noexcept {
+    return pp_edge_tap16_ptr(tap_shm_.data(), *header(), edge_idx, buf_idx);
+  }
+  [[nodiscard]] uint8_t* edge_tap32(int32_t edge_idx, int32_t buf_idx) const noexcept {
+    return pp_edge_tap32_ptr(tap_shm_.data(), *header(), edge_idx, buf_idx);
+  }
+
+ private:
+  bool check_dead(int32_t si, std::string& err) {
+    const pid_t pid = pids_[static_cast<size_t>(si)];
+    if (pid <= 0) return false;
+    int st = 0;
+    const pid_t r = ::waitpid(pid, &st, WNOHANG);
+    if (r == pid) {
+      pids_[static_cast<size_t>(si)] = -1;
+      PpWorkerControl* c = ctrl(si);
+      err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf +
+            ") exited unexpectedly (" + pp_describe_wait_status(st) + ")";
+      if (c->err_msg[0] != '\0') err += ": " + std::string(c->err_msg);
+      return true;
+    }
+    return false;
+  }
+
+  PpShmRegion shm_;
+  PpShmRegion tap_shm_;
+  std::vector<pid_t> pids_;
+  std::vector<uint32_t> last_cmd_seq_;
+  int32_t n_stages_ = 0;
+};
+
+class PpIpcWorker {
+ public:
+  bool open(const std::string& shm_name, int32_t stage_idx, std::string& err) {
+    if (!shm_.open_existing(shm_name, err)) return false;
+    PpShmHeader* h = header();
+    if (!h || h->magic != kPpIpcMagic || h->version != kPpIpcVersion ||
+        stage_idx < 0 || stage_idx >= h->n_stages) {
+      err = "PP worker: invalid shm header or stage index";
+      return false;
+    }
+    stage_idx_ = stage_idx;
+    coord_pid_ = static_cast<pid_t>(h->coord_pid);
+#if defined(__linux__)
+    ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (::getppid() != coord_pid_) {
+      err = "PP worker: coordinator already exited before worker start";
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  bool ensure_tap_shm(std::string& err) {
+    PpShmHeader* h = header();
+    if (!h || h->tap_shm_name[0] == '\0') return true;
+    if (tap_shm_.valid() && tap_shm_.name() == h->tap_shm_name) return true;
+    return tap_shm_.open_existing(h->tap_shm_name, err);
+  }
+
+  void mark_ready(bool ok, std::string_view err_msg = {}) noexcept {
+    PpWorkerControl* c = ctrl();
+    if (!ok) pp_copy_cstr(c->err_msg, sizeof(c->err_msg), err_msg);
+    c->ready.store(ok ? 1u : 2u, std::memory_order_release);
+    pp_futex_wake_one(&c->ready);
+  }
+
+  // Returns false if coordinator disappeared before the next command.
+  bool wait_cmd(uint32_t& out_seq) noexcept {
+    PpWorkerControl* c = ctrl();
+    const uint32_t expect = last_seen_seq_ + 1u;
+    for (int spin = 0; spin < 512; ++spin) {
+      if (c->cmd_seq.load(std::memory_order_acquire) >= expect) {
+        out_seq = c->cmd_seq.load(std::memory_order_acquire);
+        last_seen_seq_ = out_seq;
+        return true;
+      }
+      pp_cpu_relax();
+    }
+    while (c->cmd_seq.load(std::memory_order_acquire) < expect) {
+      if (coord_pid_ > 0 && ::getppid() != coord_pid_) return false;
+      pp_futex_wait_ne(&c->cmd_seq, expect - 1u, 100);
+    }
+    out_seq = c->cmd_seq.load(std::memory_order_acquire);
+    last_seen_seq_ = out_seq;
+    return true;
+  }
+
+  void finish_cmd(uint32_t seq, bool ok, std::string_view err_msg = {}) noexcept {
+    PpWorkerControl* c = ctrl();
+    c->ok = ok ? 1 : 0;
+    if (!ok) pp_copy_cstr(c->err_msg, sizeof(c->err_msg), err_msg);
+    c->ack_seq.store(seq, std::memory_order_release);
+    pp_futex_wake_one(&c->ack_seq);
+  }
+
+  [[nodiscard]] int32_t stage_idx() const noexcept { return stage_idx_; }
+  [[nodiscard]] PpShmHeader* header() const noexcept {
+    return reinterpret_cast<PpShmHeader*>(shm_.data());
+  }
+  [[nodiscard]] PpWorkerControl* ctrl() const noexcept {
+    return pp_worker_ctrl(shm_.data(), *header(), stage_idx_);
+  }
+  [[nodiscard]] uint8_t* slice_base() const noexcept {
+    return shm_.data() + header()->worker_offs[stage_idx_];
+  }
+  [[nodiscard]] uint8_t* edge_h(int32_t edge_idx, int32_t buf_idx) const noexcept {
+    return pp_edge_h_ptr(shm_.data(), *header(), edge_idx, buf_idx);
+  }
+  [[nodiscard]] uint8_t* edge_tap16(int32_t edge_idx, int32_t buf_idx) const noexcept {
+    return pp_edge_tap16_ptr(tap_shm_.data(), *header(), edge_idx, buf_idx);
+  }
+  [[nodiscard]] uint8_t* edge_tap32(int32_t edge_idx, int32_t buf_idx) const noexcept {
+    return pp_edge_tap32_ptr(tap_shm_.data(), *header(), edge_idx, buf_idx);
+  }
+
+ private:
+  PpShmRegion shm_;
+  PpShmRegion tap_shm_;
+  int32_t stage_idx_ = -1;
+  pid_t coord_pid_ = -1;
+  uint32_t last_seen_seq_ = 0u;
+};
+
+}  // namespace kps::keel::muse_pp
