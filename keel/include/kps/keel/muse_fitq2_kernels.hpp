@@ -4975,6 +4975,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_prefill_body_cuda(
 
     // Wait for n_sub=1 weights in sW_raw[1], immediately prefetch ks+1 n_sub=0 into sW_raw[0].
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     if (has_next) {
       issue_w_half(0, false, ks + 1, has_row0);
       muse_fitq2_cp_async_commit();
@@ -5439,6 +5440,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_cuda(
 
     // 2. up_n0 (prefetch gate_n1 into buf 0)
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     issue_w(0, tpg1);
     muse_fitq2_cp_async_commit();
     decode_half(1);
@@ -5448,6 +5450,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_cuda(
 
     // 3. gate_n1 (prefetch up_n1 into buf 1)
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     issue_w(1, tpu1);
     muse_fitq2_cp_async_commit();
     decode_half(0);
@@ -5457,6 +5460,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_cuda(
 
     // 4. up_n1 (prefetch ks+1 gate_n0 into buf 0)
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     if (has_next) {
       tpg0 += static_cast<size_t>(8) * kTW;
       tpu0 += static_cast<size_t>(8) * kTW;
@@ -5934,6 +5938,7 @@ __device__ __forceinline__ void muse_fitq2_wmma128_iu4_body_cuda(
     __syncthreads();
 
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     if (has_next) {
       issue_w_half(0, false, ks + 1, has_row0);
       muse_fitq2_cp_async_commit();
@@ -6235,6 +6240,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4_cuda(
 
     // 2. up_n0 (prefetch gate_n1 into buf 0)
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     issue_w(0, tpg0 + stride4_u32);
     muse_fitq2_cp_async_commit();
     decode_half(1);
@@ -6245,6 +6251,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4_cuda(
 
     // 3. gate_n1 (prefetch up_n1 into buf 1)
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     issue_w(1, tpu0 + stride4_u32);
     muse_fitq2_cp_async_commit();
     decode_half(0);
@@ -6255,6 +6262,7 @@ __device__ __forceinline__ void muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4_cuda(
 
     // 4. up_n1 (prefetch ks+1 gate_n0 into buf 0)
     muse_fitq2_cp_async_wait<0>();
+    __syncwarp();
     if (has_next) {
       tpg0 += static_cast<size_t>(8) * kTW;
       tpu0 += static_cast<size_t>(8) * kTW;

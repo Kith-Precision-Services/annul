@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -807,6 +810,41 @@ void test_swizzle_grid_bijective() {
   }
 }
 
+void test_cuda_cp_async_wait_warp_barrier() {
+  // Partial-warp cp.async (lane < kTW, where kTW < 32) only synchronizes issuing lanes
+  // at cp.async.wait_group; sibling lanes reading sW_raw require __syncwarp() or __syncthreads().
+  const auto header =
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "include/kps/keel/muse_fitq2_kernels.hpp";
+  std::ifstream in(header);
+  assert(in.is_open());
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(in, line)) lines.push_back(std::move(line));
+  auto trim = [](const std::string& s) -> std::string {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1u);
+  };
+  size_t checked = 0u;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const std::string t = trim(lines[i]);
+    if (t.find("muse_fitq2_cp_async_wait<") != 0u) continue;
+    size_t j = i + 1u;
+    while (j < lines.size()) {
+      const std::string nxt = trim(lines[j]);
+      if (nxt.empty() || nxt.rfind("//", 0u) == 0u) {
+        ++j;
+        continue;
+      }
+      assert(nxt == "__syncwarp();" || nxt == "__syncthreads();");
+      ++checked;
+      break;
+    }
+  }
+  assert(checked == 17u);
+}
+
 }  // namespace
 
 int main() {
@@ -817,5 +855,6 @@ int main() {
   test_iu4_zero_upscale_s4_exact_and_sqnr();
   test_iu4_zero_upscale_math_and_packing();
   test_swizzle_grid_bijective();
+  test_cuda_cp_async_wait_warp_barrier();
   return 0;
 }
