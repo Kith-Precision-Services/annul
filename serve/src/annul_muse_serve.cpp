@@ -4503,8 +4503,12 @@ class MuseScheduler {
     auto job = slots_[static_cast<size_t>(sid)].job;
     release_slot(sid);
     snap_dirty_.store(true, std::memory_order_release);
-    if (!job) return;
-    fail_job_detached(*job, status, msg);
+    if (job) fail_job_detached(*job, status, msg);
+    if (engine_.ze_device_faulted()) {
+      std::fprintf(stderr, "[annul_muse] fatal Catalyst-ZE device fault; exiting immediately for clean restart\n");
+      std::fflush(nullptr);
+      ::_exit(1);
+    }
   }
 
   // Emits one newly generated token for `sid`. Returns true if the job finished and released its slot.
@@ -6835,9 +6839,10 @@ int run_benchmark(
               << (1000.0 * n_gen / ms) << " tok/s  (" << ms << " ms, " << (ms / n_gen) << " ms/tok)\n";
   }
 
-  // 3. Multi-slot batched decode (B=2, 4, 8, 16, 28, 32 up to opts.slots)
-  for (int32_t B : {2, 4, 8, 16, 28, 32}) {
+  // 3. Multi-slot batched decode (B=2, 4, 8, 16, 28, 32, 48, 64 up to opts.slots)
+  for (int32_t B : {2, 4, 8, 16, 28, 32, 48, 64}) {
     if (B > opts.slots) continue;
+    engine.ze_kprof_reset();
     engine.reset_all_slots();
     std::vector<int32_t> sids(static_cast<size_t>(B));
     std::vector<int32_t> toks(static_cast<size_t>(B));
@@ -6866,9 +6871,13 @@ int run_benchmark(
       }
       if (!ok) {
         std::cerr << "batch decode B=" << B << " failed: " << err << "\n";
+        if (engine.ze_device_faulted()) { std::fflush(nullptr); ::_exit(1); }
         return 1;
       }
       toks = out_am;
+    }
+    if (B == 16 || B == 32 || B == 48 || B == 64) {
+      engine.ze_kprof_dump("tg32 B=" + std::to_string(B));
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const double agg = (ms > 0.0) ? (1000.0 * (steps * B) / ms) : 0.0;
