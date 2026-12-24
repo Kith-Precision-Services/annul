@@ -3618,7 +3618,10 @@ class NanoScheduler {
                 bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
               }
             }
-            bool can_bat_mtp = (bat_mtp_d > 0);
+            bool can_bat_mtp =
+                (bat_mtp_d > 0) &&
+                (static_cast<int64_t>(run_sids.size()) * static_cast<int64_t>(bat_mtp_d + 1) <=
+                 static_cast<int64_t>(opts_.max_batch));
             if (can_bat_mtp) {
               for (int32_t sid : run_sids) {
                 const auto& s = slots_[static_cast<size_t>(sid)];

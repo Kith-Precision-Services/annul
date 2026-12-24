@@ -2893,6 +2893,10 @@ class NemoChonkAqlEngine {
       err = "forward_verify_slots exceeds max_slots";
       return false;
     }
+    if (static_cast<int64_t>(B) * static_cast<int64_t>(W) > static_cast<int64_t>(opts_.max_batch)) {
+      err = "forward_verify_slots B*W exceeds max_batch";
+      return false;
+    }
     if (out_minp_rows) {
       if (!k_.logits_minp_extract || !minp_deltas ||
           static_cast<int32_t>(minp_deltas->size()) != B * W) {
