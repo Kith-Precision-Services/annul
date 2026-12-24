@@ -15,3 +15,5 @@
 #include "muse_q8_bf16_ze.cl"
 #include "muse_attn_ze.cl"
 #include "muse_extras_ze.cl"
+#include "muse_dflash_tq4_ze.cl"
+#include "muse_vision_ze.cl"

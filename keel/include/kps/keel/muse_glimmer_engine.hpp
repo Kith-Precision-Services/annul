@@ -1555,6 +1555,7 @@ class MuseGlimmerEngine {
   }
   [[nodiscard]] bool dflash2_has_fitq2_weights() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.back().df_has_fitq2 != 0;
     return df_has_fitq2_;
 #else
     return false;
@@ -16530,11 +16531,15 @@ class MuseGlimmerEngine {
       m.df_swa_ring_cap = df_swa_ring_cap_;
       m.df_need_f32_taps = df_taps_need_f32() ? 1 : 0;
       m.df_kv_tq4 = df_kv_tq4_ ? 1 : 0;
+      m.df_has_fitq2 = df_has_fitq2_ ? 1 : 0;
       const int32_t nt = std::min<int32_t>(
           static_cast<int32_t>(df_cfg_.target_layer_ids.size()), muse_pp::kMaxPpDFlashTaps);
       m.df_num_taps = nt;
       for (int32_t ti = 0; ti < nt; ++ti) m.df_tap_layers[ti] = df_cfg_.target_layer_ids[ti];
     }
+    m.vis_loaded = vis_loaded_ ? 1 : 0;
+    m.vis_max_image_tokens = vis_max_image_tokens_;
+    m.vis_weights_bytes = vis_loaded_ ? vis_weights_.total_bytes : 0u;
     if (slot_id >= 0 && static_cast<size_t>(slot_id) < slots_.size()) {
       const auto& s = slots_[static_cast<size_t>(slot_id)];
       m.slot_df_synced = slot_dflash2_synced(slot_id) ? 1 : 0;
@@ -16845,6 +16850,7 @@ class MuseGlimmerEngine {
                 want_sparse ? &sp_out : nullptr, nullptr, brow_pos, {}, nullptr, false, 0, 0, false,
                 static_cast<DFlashTaps>(c->taps_mode), false, &io);
           }
+          vis_scatter_n_ = 0;
 
           if (ok && stage_idx + 1 < n_stages) {
             if (!direct_shm) {
@@ -17111,6 +17117,106 @@ class MuseGlimmerEngine {
             s.pos = base_pos + keep;
             s.max_written_pos = std::max(s.max_written_pos, base_pos + n_written);
             touch_slot_state(s);
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::LoadVision) {
+        if (stage_idx != 0) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: LoadVision is only valid on PP stage 0";
+        } else {
+          ok = load_vision_model(std::filesystem::path(c->path_arg), c->int_arg0, op_err);
+        }
+      } else if (op == muse_pp::PpIpcOpcode::EncodeVision) {
+        if (stage_idx != 0 || !vis_loaded_) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: EncodeVision requires loaded vision model on PP stage 0";
+        } else {
+          muse_pp::PpShmRegion vshm;
+          ok = vshm.open_existing(std::string(c->path_arg), op_err);
+          if (ok) {
+            if (vshm.size() < sizeof(muse_pp::PpVisionIpcHeader)) {
+              ok = false;
+              op_err = "MuseGlimmerEngine: EncodeVision SHM too small";
+            } else {
+              auto* vh = reinterpret_cast<muse_pp::PpVisionIpcHeader*>(vshm.data());
+              const size_t desc_bytes =
+                  static_cast<size_t>(vh->n_images) * sizeof(muse_pp::PpVisionImageDesc);
+              if (vh->magic != muse_pp::kPpVisionMagic ||
+                  sizeof(muse_pp::PpVisionIpcHeader) + desc_bytes > vshm.size()) {
+                ok = false;
+                op_err = "MuseGlimmerEngine: invalid EncodeVision SHM header";
+              } else {
+                const auto* descs = reinterpret_cast<const muse_pp::PpVisionImageDesc*>(
+                    vshm.data() + sizeof(muse_pp::PpVisionIpcHeader));
+                std::vector<muse_vision::PreprocessedMuseImage> imgs(vh->n_images);
+                for (uint32_t ii = 0u; ii < vh->n_images && ok; ++ii) {
+                  const auto& d = descs[ii];
+                  const size_t pbytes = static_cast<size_t>(d.pixel_count) * sizeof(uint16_t);
+                  if (d.pixel_off + pbytes > vshm.size()) {
+                    ok = false;
+                    op_err = "MuseGlimmerEngine: EncodeVision pixel slice out of bounds";
+                    break;
+                  }
+                  imgs[ii].grid_h = d.grid_h;
+                  imgs[ii].grid_w = d.grid_w;
+                  imgs[ii].num_patches = d.num_patches;
+                  imgs[ii].num_merged_tokens = d.num_merged_tokens;
+                  imgs[ii].content_hash = d.content_hash;
+                  imgs[ii].pixel_values_bf16.resize(static_cast<size_t>(d.pixel_count));
+                  if (pbytes > 0u) {
+                    std::memcpy(imgs[ii].pixel_values_bf16.data(), vshm.data() + d.pixel_off, pbytes);
+                  }
+                }
+                std::vector<float> embeds;
+                double enc_ms = 0.0;
+                if (ok) ok = encode_vision_images(imgs, embeds, enc_ms, op_err);
+                if (ok) {
+                  const size_t ebytes = embeds.size() * sizeof(float);
+                  if (static_cast<size_t>(vh->embeds_off) + ebytes > vshm.size()) {
+                    ok = false;
+                    op_err = "MuseGlimmerEngine: EncodeVision embeds buffer overflow";
+                  } else {
+                    if (ebytes > 0u) std::memcpy(vshm.data() + vh->embeds_off, embeds.data(), ebytes);
+                    vh->encode_ms = enc_ms;
+                  }
+                }
+              }
+            }
+            vshm.close();
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::SetVisScatter) {
+        const int32_t cn = c->int_arg0;
+        if (stage_idx != 0) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: SetVisScatter is only valid on PP stage 0";
+        } else if (cn <= 0) {
+          vis_scatter_n_ = 0;
+        } else {
+          muse_pp::PpShmRegion sshm;
+          ok = sshm.open_existing(std::string(c->path_arg), op_err);
+          if (ok) {
+            const size_t rb = static_cast<size_t>(cn) * sizeof(int32_t);
+            const size_t eb = static_cast<size_t>(cn) * static_cast<size_t>(arch_.dim) * sizeof(float);
+            if (rb + eb > sshm.size()) {
+              ok = false;
+              op_err = "MuseGlimmerEngine: SetVisScatter SHM bounds mismatch";
+            } else {
+              if (vis_scatter_rows_buf_.size < rb) {
+                gpu_free(vis_scatter_rows_buf_);
+                ok = gpu_alloc_device(rb, 256u, vis_scatter_rows_buf_, op_err);
+              }
+              if (ok && vis_scatter_buf_.size < eb) {
+                gpu_free(vis_scatter_buf_);
+                ok = gpu_alloc_device(eb, 256u, vis_scatter_buf_, op_err);
+              }
+              if (ok) {
+                ok = gpu_h2d(vis_scatter_rows_buf_, 0u, sshm.data(), rb, op_err) &&
+                     gpu_h2d(vis_scatter_buf_, 0u, sshm.data() + rb, eb, op_err);
+              }
+              if (ok) vis_scatter_n_ = cn;
+            }
+            sshm.close();
           }
         }
       } else {
@@ -26435,13 +26541,23 @@ class MuseGlimmerEngine {
   GpuBuf vis_scatter_buf_{};
   GpuBuf vis_scatter_rows_buf_{};
   int32_t vis_scatter_n_ = 0;
+  std::atomic<uint64_t> pp_vis_shm_seq_{0};
 
  public:
-  [[nodiscard]] bool has_vision() const noexcept { return vis_loaded_; }
+  [[nodiscard]] bool has_vision() const noexcept {
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_loaded != 0;
+    return vis_loaded_;
+  }
   [[nodiscard]] size_t vision_weights_bytes() const noexcept {
+    if (pp_active() && !pp_worker_meta_.empty()) {
+      return static_cast<size_t>(pp_worker_meta_.front().vis_weights_bytes);
+    }
     return vis_loaded_ ? vis_weights_.total_bytes : 0u;
   }
-  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return vis_max_image_tokens_; }
+  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept {
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_max_image_tokens;
+    return vis_max_image_tokens_;
+  }
 
   bool load_vision_model(const std::filesystem::path& path, int32_t max_image_tokens, std::string& err) {
     if (!model_loaded_) {
@@ -26449,8 +26565,15 @@ class MuseGlimmerEngine {
       return false;
     }
     if (pp_active()) {
-      err = "MuseGlimmerEngine: vision is not supported in PP mode yet";
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      auto* c = pp_ipc_->ctrl(0);
+      muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), path.string());
+      c->int_arg0 = max_image_tokens;
+      return pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::LoadVision, err);
+#else
+      err = "MuseGlimmerEngine: PP vision requires Catalyst-ZE backend";
       return false;
+#endif
     }
     if (!k_.vis_bf16_wmma64 || !k_.vis_pos_ln_gather_bf16 || !k_.vis_layernorm_bf16 ||
         !k_.vis_rope2d_f32 || !k_.vis_attn_f32 || !k_.vis_unperm_ln_shuffle_bf16 ||
@@ -26508,6 +26631,65 @@ class MuseGlimmerEngine {
       std::string& err) {
     out_embeds_f32.clear();
     out_encode_ms = 0.0;
+    if (pp_active()) {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      if (!has_vision()) {
+        err = "MuseGlimmerEngine: vision model not loaded";
+        return false;
+      }
+      if (images.empty()) return true;
+      const uint32_t td = static_cast<uint32_t>(arch_.dim);
+      size_t off = sizeof(muse_pp::PpVisionIpcHeader) +
+                   images.size() * sizeof(muse_pp::PpVisionImageDesc);
+      std::vector<muse_pp::PpVisionImageDesc> descs(images.size());
+      size_t total_merged = 0;
+      for (size_t i = 0; i < images.size(); ++i) {
+        off = muse_pp::pp_align_up(off, 64u);
+        descs[i].grid_h = images[i].grid_h;
+        descs[i].grid_w = images[i].grid_w;
+        descs[i].num_patches = images[i].num_patches;
+        descs[i].num_merged_tokens = images[i].num_merged_tokens;
+        descs[i].content_hash = images[i].content_hash;
+        descs[i].pixel_off = off;
+        descs[i].pixel_count = images[i].pixel_values_bf16.size();
+        off += images[i].pixel_values_bf16.size() * sizeof(uint16_t);
+        total_merged += static_cast<size_t>(images[i].num_merged_tokens);
+      }
+      off = muse_pp::pp_align_up(off, 64u);
+      const size_t embeds_off = off;
+      const size_t embeds_bytes = total_merged * static_cast<size_t>(td) * sizeof(float);
+      const size_t total_bytes = embeds_off + embeds_bytes;
+      const uint64_t seq = pp_vis_shm_seq_.fetch_add(1u, std::memory_order_relaxed);
+      const std::string sname = "/annul_pp_vis_" + std::to_string(::getpid()) + "_" + std::to_string(seq);
+      muse_pp::PpShmRegion vshm;
+      if (!vshm.create(sname, total_bytes, err)) return false;
+      muse_pp::PpVisionIpcHeader vh{};
+      vh.magic = muse_pp::kPpVisionMagic;
+      vh.n_images = static_cast<uint32_t>(images.size());
+      vh.total_merged = static_cast<uint32_t>(total_merged);
+      vh.text_dim = td;
+      vh.embeds_off = static_cast<uint32_t>(embeds_off);
+      std::memcpy(vshm.data(), &vh, sizeof(vh));
+      std::memcpy(vshm.data() + sizeof(vh), descs.data(), descs.size() * sizeof(descs[0]));
+      for (size_t i = 0; i < images.size(); ++i) {
+        const size_t pbytes = images[i].pixel_values_bf16.size() * sizeof(uint16_t);
+        if (pbytes > 0u) {
+          std::memcpy(vshm.data() + descs[i].pixel_off, images[i].pixel_values_bf16.data(), pbytes);
+        }
+      }
+      auto* c = pp_ipc_->ctrl(0);
+      muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), vshm.name());
+      if (!pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::EncodeVision, err)) return false;
+      std::memcpy(&vh, vshm.data(), sizeof(vh));
+      out_encode_ms = vh.encode_ms;
+      out_embeds_f32.resize(total_merged * static_cast<size_t>(td));
+      if (embeds_bytes > 0u) std::memcpy(out_embeds_f32.data(), vshm.data() + embeds_off, embeds_bytes);
+      return true;
+#else
+      err = "MuseGlimmerEngine: PP vision requires Catalyst-ZE backend";
+      return false;
+#endif
+    }
     if (!vis_loaded_) {
       err = "MuseGlimmerEngine: vision model not loaded";
       return false;
@@ -26570,7 +26752,11 @@ class MuseGlimmerEngine {
             k_.vis_bf16_wmma64,
             static_cast<uint32_t>((No + 63) / 64),
             static_cast<uint32_t>((M + 63) / 64),
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+            1u, 256u, 1u, 1u,
+#else
             1u, 128u, 1u, 1u,
+#endif
             [&](GpuArgPacker& kp) {
               return kp.push_ptr(x_va, err) && kp.push_ptr(w_va, err) && kp.push_ptr(b_va, err) &&
                      kp.push_ptr(o_f32, err) && kp.push_ptr(o_bf16, err) &&
@@ -26726,7 +26912,7 @@ class MuseGlimmerEngine {
       int32_t cached = 0;
       return prefill_with_reuse(slot_id, tokens, out_next_tok, cached, out_last_logits, err);
     }
-    if (!vis_loaded_ || vision_embeds_f32.size() != n_vis_toks * static_cast<size_t>(D)) {
+    if (!has_vision() || vision_embeds_f32.size() != n_vis_toks * static_cast<size_t>(D)) {
       err = "MuseGlimmerEngine: vision embedding count mismatch";
       return false;
     }
@@ -26749,6 +26935,52 @@ class MuseGlimmerEngine {
         if (sub[static_cast<size_t>(r)] == muse_vision::kImageTokenId) {
           chunk_rows.push_back(r);
         }
+      }
+      if (pp_active()) {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+        muse_pp::PpShmRegion sshm;
+        if (!chunk_rows.empty()) {
+          const size_t cn = chunk_rows.size();
+          const size_t rb = cn * sizeof(int32_t);
+          const size_t eb = cn * static_cast<size_t>(D) * sizeof(float);
+          const uint64_t seq = pp_vis_shm_seq_.fetch_add(1u, std::memory_order_relaxed);
+          const std::string sname = "/annul_pp_vsc_" + std::to_string(::getpid()) + "_" + std::to_string(seq);
+          if (!sshm.create(sname, rb + eb, err)) {
+            reset_slot(slot_id);
+            return false;
+          }
+          std::memcpy(sshm.data(), chunk_rows.data(), rb);
+          std::memcpy(sshm.data() + rb,
+                      vision_embeds_f32.data() + vis_cursor * static_cast<size_t>(D), eb);
+          auto* c = pp_ipc_->ctrl(0);
+          muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), sshm.name());
+          c->int_arg0 = static_cast<int32_t>(cn);
+          if (!pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::SetVisScatter, err)) {
+            reset_slot(slot_id);
+            return false;
+          }
+          vis_cursor += cn;
+        }
+        PpPipelineJob jb{};
+        jb.tokens = sub;
+        jb.single_slot_id = slot_id;
+        jb.n_logit_rows = is_last ? 1 : 0;
+        jb.mode = ForwardMode::Standard;
+        jb.out_argmax = is_last ? &argmax : nullptr;
+        jb.out_logits = is_last ? out_last_logits : nullptr;
+        jb.commit_df_taps = has_dflash2();
+        jb.taps_mode = DFlashTaps::Default;
+        const bool ok = run_pp_single_job(jb, err);
+        if (!ok) {
+          reset_slot(slot_id);
+          return false;
+        }
+        off += chunk;
+        continue;
+#else
+        err = "MuseGlimmerEngine: PP multimodal prefill requires Catalyst-ZE backend";
+        return false;
+#endif
       }
       vis_scatter_n_ = 0;
       if (!chunk_rows.empty()) {
@@ -26781,8 +27013,12 @@ class MuseGlimmerEngine {
       off += chunk;
     }
     if (!argmax.empty()) out_next_tok = argmax[0];
+    if (pp_active()) {
+      s.pos += N;
+      s.max_written_pos = std::max(s.max_written_pos, s.pos);
+    }
     s.cached_tokens.assign(tokens.begin(), tokens.end());
-    touch_slot_state(s);
+    touch_slot_state(s, /*set_touched=*/true);
     return true;
   }
  private:
