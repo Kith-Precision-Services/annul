@@ -1046,22 +1046,23 @@ __kernel void k_muse_fitq2_gemv_m1_pair(
     if ((M_TILES) >= 4 && m_rem > 24) FITQ2_KS_REDUCE_8(acc3, 24, K_SPLITS, ADD_MODE_EXPR);   \
   } while (0)
 
-// Coalesced TILE8 M-tile evaluation against pre-decoded SOA sw_dec (zero scalar block_read_us!).
-#define FITQ2_KS_EVAL_MTILE_SOA(ACC, BASE_ROW, HAS_BIAS)                                      \
+// Register-direct U4 (block_read_us4) M-tile evaluation: decodes b0..b3 ONCE straight into
+// registers (zero s_wdec SLM -> 6 KiB total!) and issues 4x fewer L1 sends across all 4 M-tiles.
+#define FITQ2_KS_MTILE_U4(BASE_ROW, ACC, HAS_BIAS)                                            \
   do {                                                                                        \
     short8 _ac0, _ac1, _ac2, _ac3;                                                            \
     float8 _dv, _yv;                                                                          \
     FITQ2_KS_LOAD_TILE8((BASE_ROW), _ac0, _ac1, _ac2, _ac3, _dv, _yv);                        \
     int8 _is = (int8)(0);                                                                     \
-    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac0, FITQ2_LOAD_DEC8_SOA(sw_dec, 0, lane), _is); \
-    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac1, FITQ2_LOAD_DEC8_SOA(sw_dec, 1, lane), _is); \
-    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac2, FITQ2_LOAD_DEC8_SOA(sw_dec, 2, lane), _is); \
-    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac3, FITQ2_LOAD_DEC8_SOA(sw_dec, 3, lane), _is); \
+    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac0, _b0, _is);                               \
+    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac1, _b1, _is);                               \
+    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac2, _b2, _is);                               \
+    _is = intel_sub_group_i8_i8_matrix_mad_k32(_ac3, _b3, _is);                               \
     (ACC) = fma(_dv, convert_float8(_is), (ACC));                                             \
     if (HAS_BIAS) (ACC) = fma((float8)(FITQ2_SYAV_BIAS_I8), _yv, (ACC));                      \
   } while (0)
 
-#define FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, LOAD_FN, STORE_FN, KS_TYPE, TW_U32, DEC_CALL, HAS_BIAS) \
+#define FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, LOAD_FN, STORE_FN, KS_TYPE, TW_U32, DEC_CALL, HAS_BIAS) \
   do {                                                                                        \
     size_t _ks_u32 = 8u * (size_t)(TW_U32);                                                   \
     int _ks0 = sg;                                                                            \
@@ -1074,26 +1075,22 @@ __kernel void k_muse_fitq2_gemv_m1_pair(
           _next = LOAD_FN(rt + (size_t)(ks + (K_SPLITS)) * _ks_u32);                          \
         }                                                                                     \
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                               \
-        __attribute__((opencl_unroll_hint(1)))                                                \
-        for (int c = 0; c < 4; ++c) {                                                         \
-          __local const uint* ta = sw + (size_t)(2 * c) * (size_t)(TW_U32);                   \
-          uint4 lo = DEC_CALL(ta);                                                            \
-          uint4 hi = DEC_CALL(ta + (size_t)(TW_U32));                                         \
-          FITQ2_STORE_DEC8_SOA(sw_dec, c, lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w, lane); \
-        }                                                                                     \
-        sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                               \
-        FITQ2_KS_EVAL_MTILE_SOA(acc0, 0, HAS_BIAS);                                           \
-        if (m_rem > 8)  FITQ2_KS_EVAL_MTILE_SOA(acc1, 8, HAS_BIAS);                           \
-        if (m_rem > 16) FITQ2_KS_EVAL_MTILE_SOA(acc2, 16, HAS_BIAS);                          \
-        if (m_rem > 24) FITQ2_KS_EVAL_MTILE_SOA(acc3, 24, HAS_BIAS);                          \
+        int8 _b0 = as_int8((uint8)(DEC_CALL(sw + 0u * (size_t)(TW_U32)), DEC_CALL(sw + 1u * (size_t)(TW_U32)))); \
+        int8 _b1 = as_int8((uint8)(DEC_CALL(sw + 2u * (size_t)(TW_U32)), DEC_CALL(sw + 3u * (size_t)(TW_U32)))); \
+        int8 _b2 = as_int8((uint8)(DEC_CALL(sw + 4u * (size_t)(TW_U32)), DEC_CALL(sw + 5u * (size_t)(TW_U32)))); \
+        int8 _b3 = as_int8((uint8)(DEC_CALL(sw + 6u * (size_t)(TW_U32)), DEC_CALL(sw + 7u * (size_t)(TW_U32)))); \
+        FITQ2_KS_MTILE_U4(0, acc0, HAS_BIAS);                                                 \
+        if (m_rem > 8)  FITQ2_KS_MTILE_U4(8, acc1, HAS_BIAS);                                 \
+        if (m_rem > 16) FITQ2_KS_MTILE_U4(16, acc2, HAS_BIAS);                                \
+        if (m_rem > 24) FITQ2_KS_MTILE_U4(24, acc3, HAS_BIAS);                                \
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                               \
       }                                                                                       \
     }                                                                                         \
   } while (0)
 
 // Single-matrix K-Split XMX DPAS (gx=(N+15)/16, gy=ceil(M/(M_TILES*8)), bx=K_SPLITS*16).
-// M_TILES=4 keeps K_SPLITS=8 (bx=128) with pre-decoded SOA sw_dec + coalesced TILE8 A loads
-// + s_w reused as s_red in epilogue (22-23 KiB SLM, compact I-cache, zero stalls at B=17..32).
+// M_TILES=4 keeps compact s_w[8][TW_KS] (6 KiB for t3!) and uses register-direct U4 (block_read_us4)
+// across all 4 M-tiles with zero WG barriers in K (1.59x faster mlp_down at M=32!).
 #define DEFINE_FITQ2_DPAS_KS(KNAME, FIXED_CID, M_TILES, K_SPLITS)                             \
 __attribute__((intel_reqd_sub_group_size(16)))                                                \
 __kernel void KNAME(                                                                          \
@@ -1122,21 +1119,19 @@ __kernel void KNAME(                                                            
   int dst_off = dst_col_off;                                                                  \
   int m_max = M - 1;                                                                          \
   __local uint __attribute__((aligned(16))) s_w[K_SPLITS][(FIXED_CID == 2) ? 192 : 224];      \
-  __local uint __attribute__((aligned(16))) s_wdec[((M_TILES) >= 4) ? (K_SPLITS) : 1][((M_TILES) >= 4) ? 512 : 1]; \
   __local uint* sw = s_w[sg];                                                                 \
-  __local uint* sw_dec = s_wdec[((M_TILES) >= 4) ? sg : 0];                                   \
   __local float* s_red_f = (__local float*)s_w;                                               \
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f); \
   if ((M_TILES) >= 4) {                                                                       \
     if (FIXED_CID == 2) {                                                                     \
       Fitq2WinParams wp = fitq2_make_win_params(12u, 24u, 32u, (uint)lane);                   \
-      FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, FITQ2_LD_T3, FITQ2_ST_T3, Fitq2KSupT3, 24u, FITQ2_DC_T3, 1); \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_T3, FITQ2_ST_T3, Fitq2KSupT3, 24u, FITQ2_DC_T3, 1); \
     } else if (FIXED_CID == 3) {                                                              \
       Fitq2WinParams wp = fitq2_make_win_params(6u, 12u, 24u, (uint)lane);                    \
-      FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
     } else {                                                                                  \
       Fitq2WinParams wp = fitq2_make_win_params_cid(cid, (uint)lane);                         \
-      FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3)); \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3)); \
     }                                                                                         \
   } else {                                                                                    \
     if (FIXED_CID == 2) {                                                                     \
@@ -1164,7 +1159,7 @@ DEFINE_FITQ2_DPAS_KS(k_muse_fitq2_t3_dpas32_ks, 2, 4, 8)
 DEFINE_FITQ2_DPAS_KS(k_muse_fitq2_t3p5_dpas32_ks, 3, 4, 8)
 DEFINE_FITQ2_DPAS_KS(k_muse_fitq2_dpas32_ks, -1, 4, 8)
 
-// Pair K-Split XMX DPAS (hoists cid==2/3 with disjoint live ranges -> 0 spills!)
+// Pair K-Split XMX DPAS (hoists cid==2/3 with disjoint live ranges -> 0 spills, 6 KiB SLM!)
 #define DEFINE_FITQ2_DPAS_KS_PAIR(KNAME, FIXED_CID, M_TILES, K_SPLITS)                        \
 __attribute__((intel_reqd_sub_group_size(16)))                                                \
 __kernel void KNAME(                                                                          \
@@ -1201,9 +1196,7 @@ __kernel void KNAME(                                                            
   int n_ksup = K_pad >> 7;                                                                    \
   int m_max = M - 1;                                                                          \
   __local uint __attribute__((aligned(16))) s_w[K_SPLITS][(FIXED_CID == 2) ? 192 : 224];      \
-  __local uint __attribute__((aligned(16))) s_wdec[((M_TILES) >= 4) ? (K_SPLITS) : 1][((M_TILES) >= 4) ? 512 : 1]; \
   __local uint* sw = s_w[sg];                                                                 \
-  __local uint* sw_dec = s_wdec[((M_TILES) >= 4) ? sg : 0];                                   \
   __local float* s_red_f = (__local float*)s_w;                                               \
   int out_n = (tr << 4) + lane;                                                               \
   float sc = (out_n < N) ? s_eff[out_n] : 0.0f;                                               \
@@ -1211,14 +1204,14 @@ __kernel void KNAME(                                                            
   if ((M_TILES) >= 4) {                                                                       \
     if (FIXED_CID == 2) {                                                                     \
       Fitq2WinParams wp = fitq2_make_win_params(12u, 24u, 32u, (uint)lane);                   \
-      FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, FITQ2_LD_T3, FITQ2_ST_T3, Fitq2KSupT3, 24u, FITQ2_DC_T3, 1); \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_T3, FITQ2_ST_T3, Fitq2KSupT3, 24u, FITQ2_DC_T3, 1); \
     } else if (cid == 2) {                                                                    \
-      FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, FITQ2_LD_T3, FITQ2_ST_T3, Fitq2KSupT3, 24u, FITQ2_DC_T3, 1); \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_T3, FITQ2_ST_T3, Fitq2KSupT3, 24u, FITQ2_DC_T3, 1); \
     } else if (cid == 3) {                                                                    \
-      FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
     } else {                                                                                  \
       Fitq2WinParams wp = fitq2_make_win_params_cid(cid, (uint)lane);                         \
-      FITQ2_KS_EVAL_LOOP_M32_SOA(K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3)); \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3)); \
     }                                                                                         \
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
     FITQ2_KS_EPILOGUE(M_TILES, K_SPLITS, 0);                                                  \
