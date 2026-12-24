@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <math.h>
 
@@ -36,8 +37,10 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define MUSE_TREE_HD __host__ __device__ __forceinline__
+#define MUSE_TREE_ISFINITE(x) isfinite(x)
 #else
 #define MUSE_TREE_HD inline
+#define MUSE_TREE_ISFINITE(x) std::isfinite(x)
 #endif
 
 namespace kps::keel::muse_tree {
@@ -158,6 +161,30 @@ MUSE_TREE_HD uint32_t muse_tree_nucleus_keep_mask(
     mask |= (1u << static_cast<uint32_t>(ord_buf[i]));
   }
   return mask;
+}
+
+MUSE_TREE_HD float muse_tree_effective_lt_tau(float lt_tau) noexcept {
+  return (lt_tau > 0.0f && MUSE_TREE_ISFINITE(lt_tau)) ? lt_tau : 1.0f;
+}
+
+MUSE_TREE_HD int32_t muse_tree_initial_spine_rem(
+    bool use_spine,
+    int32_t max_nodes,
+    int32_t max_depth,
+    int32_t spine_max_depth) noexcept {
+  if (!use_spine || spine_max_depth < 0 || max_nodes <= 1 || max_depth <= 0) return 0;
+  int32_t sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
+  if (spine_max_depth > 0 && spine_max_depth < sp_want) sp_want = spine_max_depth;
+  return (sp_want < max_nodes - 1) ? sp_want : (max_nodes - 1);
+}
+
+MUSE_TREE_HD bool muse_tree_spine_gate_stops(
+    float base_cum,
+    float best_edge_lp,
+    int32_t best_edge_idx,
+    float spine_min_cum_logp) noexcept {
+  return (spine_min_cum_logp > -1e20f) &&
+         (best_edge_idx < 0 || (base_cum + best_edge_lp) < spine_min_cum_logp);
 }
 
 // ---------------------------------------------------------------------------
@@ -297,9 +324,14 @@ struct MuseDFlash2TreeBuildArgs {
   float    top_p;            // nucleus cutoff when coupled (<= 0 or >= 0.9999 disables)
   float    min_p;            // min_p relative to p_max when coupled (<= 0 disables)
   int32_t  verify_n_splits;  // value written to *out_gm_n_splits when non-null
-  int32_t  _pad0;
+  float    lt_tau = 1.0f;    // LiteTree log_q temperature scale (<= 0 defaults to 1.0f)
+  int32_t  spine_max_depth = 0;        // 0 = default heuristic, > 0 = cap sp_want, < 0 = disable spine
+  float    spine_min_cum_logp = -1e30f; // <= -1e20f = disabled; else stop spine if base_cum + best_edge_lp < thresh
 };
-static_assert(sizeof(MuseDFlash2TreeBuildArgs) == 232u, "MuseDFlash2TreeBuildArgs ABI mismatch");
+static_assert(sizeof(MuseDFlash2TreeBuildArgs) == 240u, "MuseDFlash2TreeBuildArgs ABI mismatch");
+static_assert(offsetof(MuseDFlash2TreeBuildArgs, lt_tau) == 228u, "lt_tau offset mismatch");
+static_assert(offsetof(MuseDFlash2TreeBuildArgs, spine_max_depth) == 232u, "spine_max_depth offset mismatch");
+static_assert(offsetof(MuseDFlash2TreeBuildArgs, spine_min_cum_logp) == 236u, "spine_min_cum_logp offset mismatch");
 
 // ---------------------------------------------------------------------------
 // 4. Host 64-Node Tree Plan, Best-First Builder & Lossless Verifier
@@ -421,6 +453,9 @@ struct MuseTreeBuildParams {
   float top_p = 1.0f;
   float min_p = 0.0f;
   uint64_t gumbel_seed = 0;
+  bool reserve_spine = false;
+  int32_t spine_max_depth = 0;
+  float spine_min_cum_logp = -1e30f;
 };
 
 // Shared best-first 64-node tree builder (host reference matching k_muse_dflash2_build_tree).
@@ -471,8 +506,13 @@ template <typename EdgeLogitFn>
 
   std::vector<int32_t> uniq_toks;
   std::vector<float> uniq_base, cond_scores, edge_lps;
+  int32_t spine_rem = muse_tree_initial_spine_rem(
+      params.reserve_spine, params.max_nodes, max_depth, params.spine_max_depth);
+  bool has_spine_cand = false;
+  ExpansionCand spine_cand{};
 
   const auto expand_node = [&](int32_t parent_u) {
+    has_spine_cand = false;
     const int32_t d = out_plan.depth[static_cast<size_t>(parent_u)];
     if (d >= max_depth) return;
     const auto& dc = depth_candidates[static_cast<size_t>(d)];
@@ -562,21 +602,61 @@ template <typename EdgeLogitFn>
     }
 
     const double base_sc = node_cum[static_cast<size_t>(parent_u)];
+    const float base_cum_f = static_cast<float>(base_sc);
+    int32_t best_edge_i = -1;
+    float best_edge_lp = -std::numeric_limits<float>::infinity();
+    int32_t best_edge_tok = 0;
+    if (spine_rem > 0) {
+      for (size_t i = 0; i < U; ++i) {
+        if (!keep[i]) continue;
+        const float lp = edge_lps[i];
+        const int32_t tok = uniq_toks[i];
+        if (best_edge_i < 0 || lp > best_edge_lp ||
+            (lp == best_edge_lp && tok < best_edge_tok)) {
+          best_edge_i = static_cast<int32_t>(i);
+          best_edge_lp = lp;
+          best_edge_tok = tok;
+        }
+      }
+      if (muse_tree_spine_gate_stops(
+              base_cum_f, best_edge_lp, best_edge_i, params.spine_min_cum_logp)) {
+        spine_rem = 0;
+        best_edge_i = -1;
+      }
+    }
     for (size_t i = 0; i < U; ++i) {
       if (!keep[i]) continue;
-      pq.push(ExpansionCand{
+      ExpansionCand ec{
           base_sc + static_cast<double>(edge_lps[i]),
           parent_u,
           d + 1,
           uniq_toks[i],
-      });
+      };
+      if (spine_rem > 0 && static_cast<int32_t>(i) == best_edge_i) {
+        spine_cand = ec;
+        has_spine_cand = true;
+      } else {
+        pq.push(ec);
+      }
     }
   };
 
   expand_node(0);
-  while (out_plan.n_nodes < params.max_nodes && !pq.empty()) {
-    const auto top = pq.top();
-    pq.pop();
+  while (out_plan.n_nodes < params.max_nodes) {
+    ExpansionCand top{};
+    if (spine_rem > 0 && has_spine_cand) {
+      top = spine_cand;
+      --spine_rem;
+      has_spine_cand = false;
+    } else {
+      if (spine_rem > 0) {
+        spine_rem = 0;
+        has_spine_cand = false;
+      }
+      if (pq.empty()) break;
+      top = pq.top();
+      pq.pop();
+    }
     const int32_t u = out_plan.n_nodes++;
     out_plan.token_ids[static_cast<size_t>(u)] = top.token_id;
     out_plan.parent_idx[static_cast<size_t>(u)] = top.parent_node;

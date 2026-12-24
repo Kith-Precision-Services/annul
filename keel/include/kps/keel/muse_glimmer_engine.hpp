@@ -324,6 +324,8 @@ struct MuseInitOptions {
   int32_t solospec_refine_passes = 0;  // In-block soft-embedding refine passes (0 = 1-pass, 1 = 2-pass)
   int32_t solospec_refine_carry_k = 16; // Top-K tokens carried into soft embeddings per refine pass (1..32)
   int32_t solospec_tree_carry = -1;    // GPU tree cross-tick carry: -1=branch-guarded auto, 0=off, 1=always on
+  int32_t tree_spine_depth = 0;        // GPU tree spine cap: 0=default heuristic, -1=off (pure best-first), 1..15=cap
+  float tree_spine_min_prob = 0.0f;    // GPU tree spine cum-prob gate: 0=off, (0,1]=stop spine when cum prob < p
   std::vector<MuseRuntimeLoraSpec> runtime_loras;  // Optional zero-repack FP32 runtime LoRA overlays
   MuseWeightMode weight_mode = MuseWeightMode::Mxfp4;
   tq_kv::VellumKvQuantMode kv_quant = tq_kv::VellumKvQuantMode::FP16;
@@ -1161,6 +1163,15 @@ class MuseGlimmerEngine {
     }
     if (opts_.solospec_refine_carry_k < 1 || opts_.solospec_refine_carry_k > solospec::kMaxCarryTopK) {
       err = "MuseGlimmerEngine: solospec_refine_carry_k must be in [1, 32]";
+      return false;
+    }
+    if (opts_.tree_spine_depth < -1 || opts_.tree_spine_depth > muse_tree::kMuseMaxDFlashDraftSteps) {
+      err = "MuseGlimmerEngine: tree_spine_depth must be in [-1, 15]";
+      return false;
+    }
+    if (!std::isfinite(opts_.tree_spine_min_prob) || opts_.tree_spine_min_prob < 0.0f ||
+        opts_.tree_spine_min_prob > 1.0f) {
+      err = "MuseGlimmerEngine: tree_spine_min_prob must be finite and in [0, 1]";
       return false;
     }
     if (!std::isfinite(opts_.loop_exit_eps) || opts_.loop_exit_eps < 0.0f) {
@@ -3275,7 +3286,7 @@ class MuseGlimmerEngine {
     const int32_t V = arch_.vocab_size;
     const int32_t D = arch_.dim;
     const int32_t R = head.proj_dim;
-    const float inv_tau = 1.0f / std::max(0.1f, head.tau);
+    const float lt_tau = std::isfinite(head.tau) ? std::max(0.1f, head.tau) : 1.0f;
     const int32_t emb_fmt = (dev_embed_.kind == DevMatKind::Q8Soa) ? 0 : 1;
 
     // Upload temporary w_parent/b_parent/w_child/b_child and build [V, R] BF16 codebooks on GPU (~20ms).
@@ -3317,7 +3328,7 @@ class MuseGlimmerEngine {
                         }, err) &&
              burst.flush(err);
     };
-    if (!build_one_cb(head.w_parent, head.b_parent, ss_lt_pred_cb_, inv_tau) ||
+    if (!build_one_cb(head.w_parent, head.b_parent, ss_lt_pred_cb_, 1.0f) ||
         !build_one_cb(head.w_child, head.b_child, ss_lt_succ_cb_, 1.0f)) {
       return fail_lt();
     }
@@ -3337,7 +3348,7 @@ class MuseGlimmerEngine {
       if (!gpu_h2d(ss_lt_b_ctx_, 0, bc.data(), b_bytes, err)) return fail_lt();
     }
     ss_lt_rank_ = R;
-    ss_lt_inv_tau_ = inv_tau;
+    ss_lt_tau_ = lt_tau;
     ss_lt_multiplicative_ = head.multiplicative;
     ss_lt_ready_ = true;
     return true;
@@ -21598,6 +21609,9 @@ class MuseGlimmerEngine {
       ba.write_scalars = ((C == 1 && b == 0) ? 1 : 0) | 2;
       ba.top_p = use_coupled ? sampling.top_p : 1.0f;
       ba.min_p = use_coupled ? ((sampling.min_p > 0.0f) ? sampling.min_p : 0.01f) : 0.0f;
+      ba.lt_tau = 1.0f;
+      ba.spine_max_depth = opts_.tree_spine_depth;
+      ba.spine_min_cum_logp = (opts_.tree_spine_min_prob > 0.0f) ? std::log(opts_.tree_spine_min_prob) : -1e30f;
     }
     // Compute runtime_n_splits identically to run_forward_aql and upload BEFORE Stage 1.
     const int32_t min_toks_per_split = (total_M <= 4) ? 64 : ((total_M > 32) ? 256 : 128);
@@ -22244,6 +22258,9 @@ class MuseGlimmerEngine {
       ba.top_p = use_coupled ? sampling.top_p : 1.0f;
       ba.min_p = use_coupled ? ((sampling.min_p > 0.0f) ? sampling.min_p : 0.01f) : 0.0f;
       ba.verify_n_splits = st1_n_splits;
+      ba.lt_tau = ss_lt_ready_ ? ss_lt_tau_ : 1.0f;
+      ba.spine_max_depth = opts_.tree_spine_depth;
+      ba.spine_min_cum_logp = (opts_.tree_spine_min_prob > 0.0f) ? std::log(opts_.tree_spine_min_prob) : -1e30f;
     }
     if (!gpu_h2d(graph_meta_buf_, df_tree_build_args_off_, build_args.data(),
                  build_args.size() * sizeof(muse_tree::MuseDFlash2TreeBuildArgs), err)) {
@@ -22328,7 +22345,7 @@ class MuseGlimmerEngine {
                                kp.push<int32_t>(M_ss, err) &&
                                kp.push<int32_t>(ss_lt_rank_, err) &&
                                kp.push<int32_t>(arch_.dim, err) &&
-                               kp.push<float>(ss_lt_multiplicative_ ? 1.0f : ss_lt_inv_tau_, err);
+                               kp.push<float>(1.0f, err);
                       }, err)) {
         return false;
       }
@@ -22865,7 +22882,7 @@ class MuseGlimmerEngine {
     ss_lt_ready_ = false;
     ss_lt_has_ctx_ = false;
     ss_lt_rank_ = 0;
-    ss_lt_inv_tau_ = 1.0f;
+    ss_lt_tau_ = 1.0f;
     ss_lt_multiplicative_ = false;
   }
 
@@ -22877,7 +22894,7 @@ class MuseGlimmerEngine {
   bool ss_lt_ready_ = false;
   bool ss_lt_has_ctx_ = false;
   int32_t ss_lt_rank_ = 0;
-  float ss_lt_inv_tau_ = 1.0f;
+  float ss_lt_tau_ = 1.0f;
   bool ss_lt_multiplicative_ = false;
 
   size_t sl_ss_topk_vals_off_ = 0, sl_ss_topk_ids_off_ = 0;

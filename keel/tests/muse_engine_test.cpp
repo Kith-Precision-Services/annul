@@ -5109,6 +5109,426 @@ void run_litetree_multiplicative_test(const char* hsaco_env) {
 #endif
 }
 
+bool tree_plans_equal(const muse_tree::MuseTreePlan& a, const muse_tree::MuseTreePlan& b) {
+  if (a.n_nodes != b.n_nodes) return false;
+  for (int32_t u = 0; u < a.n_nodes; ++u) {
+    if (a.token_ids[u] != b.token_ids[u] || a.parent_idx[u] != b.parent_idx[u] ||
+        a.logical_pos[u] != b.logical_pos[u]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int32_t tree_plan_max_depth(const muse_tree::MuseTreePlan& p) {
+  int32_t md = 0;
+  for (int32_t u = 0; u < p.n_nodes; ++u) md = std::max(md, p.depth[u]);
+  return md;
+}
+
+int32_t tree_plan_count_depth_le(const muse_tree::MuseTreePlan& p, int32_t d_max) {
+  int32_t cnt = 0;
+  for (int32_t u = 1; u < p.n_nodes; ++u) {
+    if (p.depth[u] <= d_max) ++cnt;
+  }
+  return cnt;
+}
+
+void run_litetree_tau_test(const char* hsaco_env) {
+  constexpr float kTau = 0.8425f;
+  constexpr float kInvTau = 1.0f / kTau;
+  constexpr int32_t kV = 64;
+  constexpr int32_t kR = 4;
+  constexpr int32_t kE = 4;
+  constexpr int32_t kH = 4;
+  constexpr int32_t kDraft = 4;
+  constexpr int32_t kTop = 4;
+  constexpr int32_t kMaxNodes = 24;
+  constexpr int32_t kAnchor = 2;
+  constexpr int32_t kBasePos = 10;
+  constexpr uint64_t kSeed = 0x51a71e5eedull;
+
+  std::vector<solospec::DraftDepthCandidates> dcs(kDraft);
+  std::vector<float> flat_vals(static_cast<size_t>(kDraft * kTop), 0.0f);
+  std::vector<int32_t> flat_ids(static_cast<size_t>(kDraft * kTop), 0);
+  // Distinct per-depth flatness so scaling logits by 1/tau (legacy bug) shifts tree budget.
+  const float base_sc[kDraft][kTop] = {
+      {-0.10f, -1.35f, -2.50f, -3.50f},
+      {-0.10f, -0.80f, -1.45f, -2.10f},
+      {-0.15f, -0.95f, -1.65f, -2.40f},
+      {-0.20f, -0.90f, -1.60f, -2.35f},
+  };
+  for (int32_t d = 0; d < kDraft; ++d) {
+    dcs[d].token_ids.resize(kTop);
+    dcs[d].log_probs.resize(kTop);
+    for (int32_t k = 0; k < kTop; ++k) {
+      const int32_t tid = 8 + d * 8 + k;
+      dcs[d].token_ids[k] = tid;
+      dcs[d].log_probs[k] = base_sc[d][k];
+      flat_ids[static_cast<size_t>(d * kTop + k)] = tid;
+      flat_vals[static_cast<size_t>(d * kTop + k)] = base_sc[d][k];
+    }
+  }
+
+  // Exact BF16 values (scale=1.0, NO inv_tau baked into codebooks or hproj).
+  std::vector<uint16_t> pred_cb_bf16(static_cast<size_t>(kV * kR), 0u);
+  std::vector<uint16_t> succ_cb_bf16(static_cast<size_t>(kV * kR), 0u);
+  std::vector<float> hproj_mult(static_cast<size_t>(kDraft * kR), 0.0f);
+  std::vector<float> hproj_add(static_cast<size_t>(kDraft * kR), 0.0f);
+  auto set_bf16 = [](std::vector<uint16_t>& cb, int32_t tok, int32_t r, float v) {
+    cb[static_cast<size_t>(tok * kR + r)] = quant::f32_to_bf16(v);
+  };
+  for (int32_t p = 8; p < 32; ++p) {
+    set_bf16(pred_cb_bf16, p, 0, (p % 2 == 0) ? 1.5f : -1.0f);
+    set_bf16(pred_cb_bf16, p, 1, 0.5f);
+  }
+  for (int32_t d = 1; d < kDraft; ++d) {
+    for (int32_t k = 0; k < kTop; ++k) {
+      const int32_t tok = 8 + d * 8 + k;
+      set_bf16(succ_cb_bf16, tok, 0, (k == 1) ? 0.5f : ((k == 2) ? 0.25f : -0.25f));
+      set_bf16(succ_cb_bf16, tok, 1, (k == 0) ? 0.5f : -0.25f);
+    }
+  }
+  for (int32_t d = 0; d < kDraft; ++d) {
+    hproj_mult[static_cast<size_t>(d * kR + 0)] = 1.0f;
+    hproj_mult[static_cast<size_t>(d * kR + 1)] = -0.5f;
+    hproj_add[static_cast<size_t>(d * kR + 0)] = 0.5f;
+    hproj_add[static_cast<size_t>(d * kR + 1)] = 1.0f;
+  }
+
+  // Verify SoloSpecLiteTreeHead::score_candidates matches tau * log_q + bmatch (up to log_mass).
+  {
+    solospec::SoloSpecLiteTreeHead head{};
+    head.init_zero(kH, kE, kR, 0);
+    head.tau = kTau;
+    head.multiplicative = true;
+    std::vector<float> emb(static_cast<size_t>(kV * kE), 0.0f);
+    for (int32_t t = 0; t < kV; ++t) emb[static_cast<size_t>(t * kE + (t % kE))] = 1.0f;
+    head.w_parent[0 * kE + 0] = 1.5f;
+    head.w_ctx[0 * kH + 0] = 1.0f;
+    head.w_child[0 * kE + 1] = 0.5f;
+    const std::vector<float> h_j = {1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<int32_t> cands = {16, 17, 18, 19};
+    const std::vector<float> lq = {base_sc[1][0], base_sc[1][1], base_sc[1][2], base_sc[1][3]};
+    std::vector<float> got_sc(kTop, 0.0f);
+    assert(head.score_candidates(8, 1, cands, lq, emb.data(), kV, h_j.data(), got_sc));
+    double max_z = -1e300;
+    std::vector<double> z_ref(kTop, 0.0);
+    for (int32_t k = 0; k < kTop; ++k) {
+      const double bm = (cands[k] % kE == 1) ? (1.5 * 1.0 * 0.5) : 0.0;
+      z_ref[k] = static_cast<double>(kTau) * lq[k] + bm;
+      max_z = std::max(max_z, z_ref[k]);
+    }
+    double se = 0.0;
+    for (int32_t k = 0; k < kTop; ++k) se += std::exp(z_ref[k] - max_z);
+    const double lse = max_z + std::log(se);
+    for (int32_t k = 0; k < kTop; ++k) {
+      // Shift cancels between any two candidates: log P(k) - log P(0) matches exact tau*lq + bm.
+      const double got_diff = static_cast<double>(got_sc[k]) - static_cast<double>(got_sc[0]);
+      const double ref_diff = (z_ref[k] - lse) - (z_ref[0] - lse);
+      assert(std::fabs(got_diff - ref_diff) < 1e-5);
+    }
+  }
+
+  auto make_sel_fn = [&](bool additive, const std::vector<float>& hp_buf, float tau_scale, float bmatch_scale) {
+    return [&, additive, tau_scale, bmatch_scale](
+               int32_t d, int32_t parent_tok, const std::vector<int32_t>& ct,
+               const std::vector<float>& base, std::vector<float>& out) {
+      out = base;
+      if (d == 0) return;  // lt_skip_d0
+      for (size_t k = 0; k < ct.size(); ++k) {
+        float acc = 0.0f;
+        for (int32_t r = 0; r < kR; ++r) {
+          const float hp = hp_buf[static_cast<size_t>(d * kR + r)];
+          const float prf = quant::bf16_to_f32(pred_cb_bf16[static_cast<size_t>(parent_tok * kR + r)]);
+          const float sc = quant::bf16_to_f32(succ_cb_bf16[static_cast<size_t>(ct[k] * kR + r)]);
+          const float g = additive ? (hp + prf) : (hp * prf);
+          acc = std::fmaf(g, sc, acc);
+        }
+        out[k] = tau_scale * base[k] + bmatch_scale * acc;
+      }
+    };
+  };
+
+  const muse_tree::MuseTreeBuildParams p_g{kMaxNodes, true, false, 1.0f, 1.0f, 1.0f, 0.0f, 0ull};
+  const muse_tree::MuseTreeBuildParams p_c{kMaxNodes, false, true, 0.7f, 1.0f, 1.0f, 0.0f, kSeed};
+  muse_tree::MuseTreePlan h_m_g{}, h_a_g{}, h_m_c{}, h_a_c{}, h_m_legacy{}, h_m_buggy{}, h_a_buggy{};
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_g, make_sel_fn(false, hproj_mult, kTau, 1.0f), h_m_g));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_g, make_sel_fn(true, hproj_add, kTau, 1.0f), h_a_g));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_c, make_sel_fn(false, hproj_mult, kTau, 1.0f), h_m_c));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_c, make_sel_fn(true, hproj_add, kTau, 1.0f), h_a_c));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_g, make_sel_fn(false, hproj_mult, 1.0f, 1.0f), h_m_legacy));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_g, make_sel_fn(false, hproj_mult, 1.0f, kInvTau), h_m_buggy));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs, p_g, make_sel_fn(true, hproj_add, 1.0f, kInvTau), h_a_buggy));
+  // Ensure the test actually catches the 1/tau over-sharpening bug on global tree allocation.
+  assert(!tree_plans_equal(h_m_g, h_m_buggy));
+  assert(!tree_plans_equal(h_a_g, h_a_buggy));
+  assert(!tree_plans_equal(h_m_g, h_m_legacy));
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  {
+    catalyst_metal::MetalDevice dev;
+    catalyst_metal::MetalModule mod;
+    std::string err;
+    assert(dev.init(0, err));
+    if (hsaco_env && hsaco_env[0] != '\0') {
+      assert(mod.load_metallib_file(dev, hsaco_env, err));
+    } else {
+      assert(mod.load_default_directory(dev, err));
+    }
+    const catalyst_metal::MetalKernelInfo* k_build = nullptr;
+    assert(mod.resolve("k_muse_dflash2_build_tree", k_build, err));
+
+    catalyst_metal::MetalUmaAlloc b_vals{}, b_ids{}, b_pred{}, b_succ{}, b_hp{}, b_args{}, b_vp{}, b_tok{}, b_rope{}, b_kv{}, b_mask{};
+    assert(dev.alloc_shared(flat_vals.size() * sizeof(float), b_vals, err));
+    assert(dev.alloc_shared(flat_ids.size() * sizeof(int32_t), b_ids, err));
+    assert(dev.alloc_shared(pred_cb_bf16.size() * sizeof(uint16_t), b_pred, err));
+    assert(dev.alloc_shared(succ_cb_bf16.size() * sizeof(uint16_t), b_succ, err));
+    assert(dev.alloc_shared(hproj_mult.size() * sizeof(float), b_hp, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseDFlash2TreeBuildArgs), b_args, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseTreeVerifyPlanDev), b_vp, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_tok, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_rope, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_kv, err));
+    assert(dev.alloc_shared(64u * sizeof(uint64_t), b_mask, err));
+    std::memcpy(b_vals.host_ptr, flat_vals.data(), flat_vals.size() * sizeof(float));
+    std::memcpy(b_ids.host_ptr, flat_ids.data(), flat_ids.size() * sizeof(int32_t));
+    std::memcpy(b_pred.host_ptr, pred_cb_bf16.data(), pred_cb_bf16.size() * sizeof(uint16_t));
+    std::memcpy(b_succ.host_ptr, succ_cb_bf16.data(), succ_cb_bf16.size() * sizeof(uint16_t));
+
+    auto run_gpu = [&](int32_t ws, const muse_tree::MuseTreeBuildParams& bp,
+                       const std::vector<float>& hp_buf, float tau_arg,
+                       const muse_tree::MuseTreePlan& expected) {
+      std::memcpy(b_hp.host_ptr, hp_buf.data(), hp_buf.size() * sizeof(float));
+      std::memset(b_vp.host_ptr, 0, sizeof(muse_tree::MuseTreeVerifyPlanDev));
+      muse_tree::MuseDFlash2TreeBuildArgs a{};
+      a.topk_vals = b_vals.gpu_addr;
+      a.topk_ids = b_ids.gpu_addr;
+      a.hproj = b_hp.gpu_addr;
+      a.pred_cb_bf16 = b_pred.gpu_addr;
+      a.succ_cb_bf16 = b_succ.gpu_addr;
+      a.out_tok_ids = b_tok.gpu_addr;
+      a.out_rope_pos = b_rope.gpu_addr;
+      a.out_kv_write_pos = b_kv.gpu_addr;
+      a.out_ancestry = b_mask.gpu_addr;
+      a.out_verify_plan = b_vp.gpu_addr;
+      a.gumbel_seed = bp.gumbel_seed;
+      a.anchor_tok = kAnchor;
+      a.base_pos = kBasePos;
+      a.n_draft = kDraft;
+      a.k_top = kTop;
+      a.sel_rank = kR;
+      a.vocab_size = kV;
+      a.max_nodes = kMaxNodes;
+      a.slot_rows = kMaxNodes;
+      a.greedy = bp.greedy ? 1 : 0;
+      a.coupled_gumbel = bp.coupled_gumbel ? 1 : 0;
+      a.temperature = bp.temperature;
+      a.edge_sigma = bp.edge_sigma;
+      a.max_depth = kDraft;
+      a.write_scalars = ws;
+      a.top_p = bp.top_p;
+      a.min_p = bp.min_p;
+      a.lt_tau = tau_arg;
+      std::memcpy(b_args.host_ptr, &a, sizeof(a));
+
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push_args(*k_build, 1, 1, 1, 256, 1, 1, false, err, b_args.gpu_addr));
+      assert(mb.submit_and_wait(err));
+
+      const auto* vp = reinterpret_cast<const muse_tree::MuseTreeVerifyPlanDev*>(b_vp.host_ptr);
+      assert(vp->n_nodes == expected.n_nodes);
+      for (int32_t u = 0; u < expected.n_nodes; ++u) {
+        assert(vp->token_ids[u] == expected.token_ids[u]);
+        assert(vp->parent[u] == expected.parent_idx[u]);
+        assert(vp->logical_pos[u] == expected.logical_pos[u]);
+      }
+    };
+
+    run_gpu(8, p_g, hproj_mult, kTau, h_m_g);
+    run_gpu(4 | 8, p_g, hproj_add, kTau, h_a_g);
+    run_gpu(8, p_c, hproj_mult, kTau, h_m_c);
+    run_gpu(4 | 8, p_c, hproj_add, kTau, h_a_c);
+    run_gpu(8, p_g, hproj_mult, 1.0f, h_m_legacy);
+    run_gpu(8, p_g, hproj_mult, 0.0f, h_m_legacy);  // <= 0 guards to 1.0f
+
+    dev.free_shared(b_vals); dev.free_shared(b_ids); dev.free_shared(b_pred); dev.free_shared(b_succ);
+    dev.free_shared(b_hp); dev.free_shared(b_args); dev.free_shared(b_vp); dev.free_shared(b_tok);
+    dev.free_shared(b_rope); dev.free_shared(b_kv); dev.free_shared(b_mask);
+    mod.unload();
+    dev.shutdown();
+    std::printf("[LiteTreeTau] PASS: tau=0.8425 host + Metal GPU parity (mult/add, T=0/T=0.7, tau=1/0 guard, diverges from 1/tau bug)\n");
+  }
+#else
+  (void)hsaco_env;
+  std::printf("[LiteTreeTau] PASS: tau=0.8425 host parity (mult/add, T=0/T=0.7, diverges from 1/tau bug)\n");
+#endif
+}
+
+void run_tree_adaptive_spine_test(const char* hsaco_env) {
+  static_assert(sizeof(muse_tree::MuseDFlash2TreeBuildArgs) == 240u, "ABI size mismatch");
+  static_assert(offsetof(muse_tree::MuseDFlash2TreeBuildArgs, lt_tau) == 228u, "lt_tau offset");
+  static_assert(offsetof(muse_tree::MuseDFlash2TreeBuildArgs, spine_max_depth) == 232u, "spine_max_depth offset");
+  static_assert(offsetof(muse_tree::MuseDFlash2TreeBuildArgs, spine_min_cum_logp) == 236u, "spine_min_cum_logp offset");
+
+  constexpr int32_t kDraft = 12;
+  constexpr int32_t kTop = 4;
+  constexpr int32_t kMaxNodes = 32;
+  constexpr int32_t kAnchor = 5;
+  constexpr int32_t kBasePos = 20;
+  constexpr int32_t kVocab = 128;
+
+  auto build_cands = [&](bool confident) {
+    std::vector<solospec::DraftDepthCandidates> dcs(kDraft);
+    std::vector<float> flat_vals(static_cast<size_t>(kDraft * kTop), 0.0f);
+    std::vector<int32_t> flat_ids(static_cast<size_t>(kDraft * kTop), 0);
+    for (int32_t d = 0; d < kDraft; ++d) {
+      dcs[d].token_ids.resize(kTop);
+      dcs[d].log_probs.resize(kTop);
+      const bool sharp = confident || (d < 3);
+      // Per-depth step gap prevents exact (a+b)==(b+a) float32/float64 ties in parity checks.
+      const float gd = 0.08f + 0.019f * static_cast<float>(d);
+      const std::array<float, kTop> sc = sharp
+          ? (confident ? std::array<float, kTop>{-0.02f, -4.50f - 0.5f * gd, -5.00f - gd, -5.50f - 1.6f * gd}
+                       : std::array<float, kTop>{-0.10f, -1.60f - 0.5f * gd, -2.00f - gd, -2.40f - 1.6f * gd})
+          : std::array<float, kTop>{-1.30f, -1.30f - gd, -1.30f - 2.1f * gd, -1.30f - 3.3f * gd};
+      for (int32_t k = 0; k < kTop; ++k) {
+        const int32_t tid = 10 + d * 8 + k;
+        dcs[d].token_ids[k] = tid;
+        dcs[d].log_probs[k] = sc[k];
+        flat_ids[static_cast<size_t>(d * kTop + k)] = tid;
+        flat_vals[static_cast<size_t>(d * kTop + k)] = sc[k];
+      }
+    }
+    return std::tuple{dcs, flat_vals, flat_ids};
+  };
+
+  auto no_sel = [](int32_t, int32_t, const std::vector<int32_t>&,
+                   const std::vector<float>&, std::vector<float>&) {};
+  const float gate_lp = std::log(0.05f);
+  const auto [dcs_u, fv_u, fi_u] = build_cands(false);
+  const auto [dcs_c, fv_c, fi_c] = build_cands(true);
+
+  muse_tree::MuseTreeBuildParams p_legacy{kMaxNodes, true, false, 1.0f, 1.0f, 1.0f, 0.0f, 0ull, true, 0, -1e30f};
+  muse_tree::MuseTreeBuildParams p_cap3{kMaxNodes, true, false, 1.0f, 1.0f, 1.0f, 0.0f, 0ull, true, 3, -1e30f};
+  muse_tree::MuseTreeBuildParams p_off{kMaxNodes, true, false, 1.0f, 1.0f, 1.0f, 0.0f, 0ull, true, -1, -1e30f};
+  muse_tree::MuseTreeBuildParams p_no_sp{kMaxNodes, true, false, 1.0f, 1.0f, 1.0f, 0.0f, 0ull, false, 0, -1e30f};
+  muse_tree::MuseTreeBuildParams p_gate{kMaxNodes, true, false, 1.0f, 1.0f, 1.0f, 0.0f, 0ull, true, 0, gate_lp};
+
+  muse_tree::MuseTreePlan h_leg{}, h_cap3{}, h_off{}, h_no_sp{}, h_gate{}, h_conf_leg{}, h_conf_gate{};
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs_u, p_legacy, no_sel, h_leg));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs_u, p_cap3, no_sel, h_cap3));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs_u, p_off, no_sel, h_off));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs_u, p_no_sp, no_sel, h_no_sp));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs_u, p_gate, no_sel, h_gate));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs_c, p_legacy, no_sel, h_conf_leg));
+  assert(muse_tree::build_muse_tree_host(kAnchor, kBasePos, dcs_c, p_gate, no_sel, h_conf_gate));
+
+  assert(tree_plan_max_depth(h_leg) == kDraft);
+  assert(tree_plans_equal(h_off, h_no_sp));
+  assert(!tree_plans_equal(h_cap3, h_leg));
+  assert(tree_plan_max_depth(h_cap3) < tree_plan_max_depth(h_leg));
+  assert(tree_plan_count_depth_le(h_cap3, 4) > tree_plan_count_depth_le(h_leg, 4));
+  assert(tree_plan_max_depth(h_gate) < tree_plan_max_depth(h_leg));
+  assert(tree_plan_count_depth_le(h_gate, 4) > tree_plan_count_depth_le(h_leg, 4));
+  assert(tree_plan_max_depth(h_conf_leg) == kDraft);
+  assert(tree_plans_equal(h_conf_leg, h_conf_gate));
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  {
+    catalyst_metal::MetalDevice dev;
+    catalyst_metal::MetalModule mod;
+    std::string err;
+    assert(dev.init(0, err));
+    if (hsaco_env && hsaco_env[0] != '\0') {
+      assert(mod.load_metallib_file(dev, hsaco_env, err));
+    } else {
+      assert(mod.load_default_directory(dev, err));
+    }
+    const catalyst_metal::MetalKernelInfo* k_build = nullptr;
+    assert(mod.resolve("k_muse_dflash2_build_tree", k_build, err));
+
+    catalyst_metal::MetalUmaAlloc b_vals{}, b_ids{}, b_args{}, b_vp{}, b_tok{}, b_rope{}, b_kv{}, b_mask{};
+    assert(dev.alloc_shared(fv_u.size() * sizeof(float), b_vals, err));
+    assert(dev.alloc_shared(fi_u.size() * sizeof(int32_t), b_ids, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseDFlash2TreeBuildArgs), b_args, err));
+    assert(dev.alloc_shared(sizeof(muse_tree::MuseTreeVerifyPlanDev), b_vp, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_tok, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_rope, err));
+    assert(dev.alloc_shared(64u * sizeof(int32_t), b_kv, err));
+    assert(dev.alloc_shared(64u * sizeof(uint64_t), b_mask, err));
+
+    auto run_gpu = [&](const std::vector<float>& fv, const std::vector<int32_t>& fi,
+                       const muse_tree::MuseTreeBuildParams& bp,
+                       const muse_tree::MuseTreePlan& expected) {
+      std::memcpy(b_vals.host_ptr, fv.data(), fv.size() * sizeof(float));
+      std::memcpy(b_ids.host_ptr, fi.data(), fi.size() * sizeof(int32_t));
+      std::memset(b_vp.host_ptr, 0, sizeof(muse_tree::MuseTreeVerifyPlanDev));
+      muse_tree::MuseDFlash2TreeBuildArgs a{};
+      a.topk_vals = b_vals.gpu_addr;
+      a.topk_ids = b_ids.gpu_addr;
+      a.out_tok_ids = b_tok.gpu_addr;
+      a.out_rope_pos = b_rope.gpu_addr;
+      a.out_kv_write_pos = b_kv.gpu_addr;
+      a.out_ancestry = b_mask.gpu_addr;
+      a.out_verify_plan = b_vp.gpu_addr;
+      a.anchor_tok = kAnchor;
+      a.base_pos = kBasePos;
+      a.n_draft = kDraft;
+      a.k_top = kTop;
+      a.vocab_size = kVocab;
+      a.max_nodes = kMaxNodes;
+      a.slot_rows = kMaxNodes;
+      a.greedy = 1;
+      a.coupled_gumbel = 0;
+      a.temperature = 1.0f;
+      a.edge_sigma = 1.0f;
+      a.max_depth = kDraft;
+      a.write_scalars = bp.reserve_spine ? 2 : 0;
+      a.top_p = 1.0f;
+      a.min_p = 0.0f;
+      a.spine_max_depth = bp.spine_max_depth;
+      a.spine_min_cum_logp = bp.spine_min_cum_logp;
+      std::memcpy(b_args.host_ptr, &a, sizeof(a));
+
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(err));
+      assert(mb.push_args(*k_build, 1, 1, 1, 256, 1, 1, false, err, b_args.gpu_addr));
+      assert(mb.submit_and_wait(err));
+
+      const auto* vp = reinterpret_cast<const muse_tree::MuseTreeVerifyPlanDev*>(b_vp.host_ptr);
+      assert(vp->n_nodes == expected.n_nodes);
+      for (int32_t u = 0; u < expected.n_nodes; ++u) {
+        assert(vp->token_ids[u] == expected.token_ids[u]);
+        assert(vp->parent[u] == expected.parent_idx[u]);
+        assert(vp->logical_pos[u] == expected.logical_pos[u]);
+      }
+    };
+
+    run_gpu(fv_u, fi_u, p_legacy, h_leg);
+    run_gpu(fv_u, fi_u, p_cap3, h_cap3);
+    run_gpu(fv_u, fi_u, p_off, h_no_sp);
+    run_gpu(fv_u, fi_u, p_gate, h_gate);
+    run_gpu(fv_c, fi_c, p_legacy, h_conf_leg);
+    run_gpu(fv_c, fi_c, p_gate, h_conf_gate);
+
+    dev.free_shared(b_vals); dev.free_shared(b_ids); dev.free_shared(b_args); dev.free_shared(b_vp);
+    dev.free_shared(b_tok); dev.free_shared(b_rope); dev.free_shared(b_kv); dev.free_shared(b_mask);
+    mod.unload();
+    dev.shutdown();
+    std::printf("[AdaptiveSpine] PASS: host + Metal GPU parity (legacy max_d=%d, cap3 max_d=%d, off==best-first, gate(0.05) max_d=%d, confident max_d=%d)\n",
+                tree_plan_max_depth(h_leg), tree_plan_max_depth(h_cap3),
+                tree_plan_max_depth(h_gate), tree_plan_max_depth(h_conf_gate));
+  }
+#else
+  (void)hsaco_env;
+  std::printf("[AdaptiveSpine] PASS: host parity (legacy max_d=%d, cap3 max_d=%d, off==best-first, gate(0.05) max_d=%d, confident max_d=%d)\n",
+              tree_plan_max_depth(h_leg), tree_plan_max_depth(h_cap3),
+              tree_plan_max_depth(h_gate), tree_plan_max_depth(h_conf_gate));
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -5138,6 +5558,8 @@ int main() {
   const bool run_tq4 = (!mode_env || std::strcmp(mode_env, "tq4") == 0 || std::strcmp(mode_env, "all") == 0);
   run_tree_nucleus_filter_test(hsaco_env);
   run_litetree_multiplicative_test(hsaco_env);
+  run_litetree_tau_test(hsaco_env);
+  run_tree_adaptive_spine_test(hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });
