@@ -2310,6 +2310,188 @@ class NemoChonkAqlEngine {
 #endif
   }
 
+  struct MtpTeacherRowCapture {
+    int32_t p0 = 0;
+    int32_t n_pos = 0;
+    int32_t kv_start = 0;
+    int32_t kv_rows = 0;
+    int32_t top_k = 64;
+    double mean_topk_mass = 0.0;
+    std::vector<uint16_t> trunk_h_bf16;   // [n_pos, D]
+    std::vector<uint16_t> k_bf16;         // [kv_rows, kv_dim]
+    std::vector<uint16_t> v_bf16;         // [kv_rows, kv_dim]
+    std::vector<uint32_t> topk_ids;       // [n_pos, top_k]
+    std::vector<float> topk_probs;        // [n_pos, top_k] (exact softmax prob at temp=1.0)
+  };
+
+  // Capture exact served trunk_last_h (post-output_norm), blk.40 base K/V, and top-K softmax
+  // target distributions for on-policy blk.40 MTP alignment (requires FP16 KV mode).
+  bool capture_mtp_teacher_row(
+      std::span<const int32_t> ids,
+      int32_t p0,
+      int32_t n_pos,
+      int32_t top_k,
+      int32_t kv_pre_window,
+      MtpTeacherRowCapture& out,
+      std::string& err) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (!model_loaded_ || !has_mtp()) {
+      err = "capture_mtp_teacher_row requires loaded NemoChonk model with MTP";
+      return false;
+    }
+    if (use_tq4_kv()) {
+      err = "capture_mtp_teacher_row requires --kv-quant fp16 for exact blk.40 KV readback";
+      return false;
+    }
+    if (p0 < 1 || n_pos < 1 || top_k < 1 ||
+        static_cast<size_t>(p0) + static_cast<size_t>(n_pos) + 1u > ids.size()) {
+      err = "capture_mtp_teacher_row invalid p0/n_pos/top_k bounds";
+      return false;
+    }
+    const int32_t D = arch_.dim;
+    const int32_t V = arch_.vocab_size;
+    const int32_t K = std::min(top_k, V);
+    const int32_t kv_dim = arch_.n_kv_heads * arch_.head_dim;
+    const int32_t cap_sup_end = p0 + n_pos;
+    const int32_t kv_start = (kv_pre_window >= 0) ? std::max(0, p0 - kv_pre_window) : 0;
+    const int32_t kv_end = cap_sup_end - 1;  // m_pos in [kv_start .. kv_end)
+    const int32_t kv_rows = std::max(0, kv_end - kv_start);
+
+    reset_slot(0);
+    select_slot(0);
+
+    std::vector<float> all_h(static_cast<size_t>(cap_sup_end) * static_cast<size_t>(D), 0.0f);
+    std::vector<int32_t> am;
+    std::vector<float> chunk_h;
+    // 1. Prompt prefix [0..p0) without logits
+    for (int32_t off = 0; off < p0; ) {
+      const int32_t chunk = std::min(opts_.max_batch, p0 - off);
+      if (!forward_trunk_impl(ids.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk)),
+                              0, am, nullptr, &chunk_h, err)) {
+        return false;
+      }
+      std::memcpy(all_h.data() + static_cast<size_t>(off) * static_cast<size_t>(D),
+                  chunk_h.data(), static_cast<size_t>(chunk) * static_cast<size_t>(D) * sizeof(float));
+      off += chunk;
+    }
+
+    // 2. Supervised positions [p0..p0+n_pos) with full-vocab logits in bounded chunks
+    out = {};
+    out.p0 = p0;
+    out.n_pos = n_pos;
+    out.kv_start = kv_start;
+    out.kv_rows = kv_rows;
+    out.top_k = K;
+    out.trunk_h_bf16.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(D));
+    out.topk_ids.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(K));
+    out.topk_probs.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(K));
+    out.k_bf16.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(kv_dim));
+    out.v_bf16.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(kv_dim));
+
+    auto f32_to_bf16_rne = [](float x) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &x, 4);
+      const uint32_t lsb = (u >> 16) & 1u;
+      u += 0x7fffu + lsb;
+      return static_cast<uint16_t>(u >> 16);
+    };
+
+    const int32_t logit_chunk = std::max(1, std::min(64, opts_.max_batch));
+    std::vector<std::vector<float>> chunk_logits;
+    std::vector<int32_t> idx_order(static_cast<size_t>(V));
+    double mass_sum = 0.0;
+    for (int32_t off = 0; off < n_pos; ) {
+      const int32_t chunk = std::min(logit_chunk, n_pos - off);
+      if (!forward_trunk_impl(ids.subspan(static_cast<size_t>(p0 + off), static_cast<size_t>(chunk)),
+                              chunk, am, nullptr, &chunk_h, err, &chunk_logits)) {
+        return false;
+      }
+      std::memcpy(all_h.data() + static_cast<size_t>(p0 + off) * static_cast<size_t>(D),
+                  chunk_h.data(), static_cast<size_t>(chunk) * static_cast<size_t>(D) * sizeof(float));
+      for (int32_t j = 0; j < chunk; ++j) {
+        const int32_t local = off + j;
+        const auto& lg = chunk_logits[static_cast<size_t>(j)];
+        double max_z = -1e300;
+        for (int32_t v = 0; v < V; ++v) {
+          idx_order[static_cast<size_t>(v)] = v;
+          if (static_cast<double>(lg[static_cast<size_t>(v)]) > max_z) {
+            max_z = static_cast<double>(lg[static_cast<size_t>(v)]);
+          }
+        }
+        double sum_e = 0.0;
+        for (int32_t v = 0; v < V; ++v) {
+          sum_e += std::exp(static_cast<double>(lg[static_cast<size_t>(v)]) - max_z);
+        }
+        const double inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+        std::partial_sort(
+            idx_order.begin(), idx_order.begin() + K, idx_order.end(),
+            [&](int32_t a, int32_t b) {
+              return lg[static_cast<size_t>(a)] > lg[static_cast<size_t>(b)];
+            });
+        double row_mass = 0.0;
+        const size_t base = static_cast<size_t>(local) * static_cast<size_t>(K);
+        for (int32_t k = 0; k < K; ++k) {
+          const int32_t tid = idx_order[static_cast<size_t>(k)];
+          const double prob = std::exp(static_cast<double>(lg[static_cast<size_t>(tid)]) - max_z) * inv_s;
+          out.topk_ids[base + static_cast<size_t>(k)] = static_cast<uint32_t>(tid);
+          out.topk_probs[base + static_cast<size_t>(k)] = static_cast<float>(prob);
+          row_mass += prob;
+        }
+        mass_sum += row_mass;
+      }
+      off += chunk;
+    }
+    out.mean_topk_mass = (n_pos > 0) ? (mass_sum / static_cast<double>(n_pos)) : 0.0;
+
+    // 3. Store trunk_h[local] = all_h[p0 + local - 1] (exact h_in paired with ids[p0 + local] at m_pos = p0 + local - 1).
+    for (int32_t local = 0; local < n_pos; ++local) {
+      const float* src = all_h.data() + static_cast<size_t>(p0 + local - 1) * static_cast<size_t>(D);
+      uint16_t* dst = out.trunk_h_bf16.data() + static_cast<size_t>(local) * static_cast<size_t>(D);
+      for (int32_t c = 0; c < D; ++c) dst[c] = f32_to_bf16_rne(src[c]);
+    }
+
+    // 4. Populate blk.40 base K/V rows for m_pos in [kv_start .. kv_end) and read back as BF16.
+    if (kv_rows > 0) {
+      set_active_mtp_valid_start(kv_start);
+      for (int32_t m_pos = kv_start; m_pos < kv_end; ++m_pos) {
+        int32_t dummy_tok = 0;
+        if (!forward_mtp_one_ext(ids[static_cast<size_t>(m_pos + 1)], m_pos,
+                                 all_h.data() + static_cast<size_t>(m_pos) * static_cast<size_t>(D),
+                                 /*compute_logits=*/false, dummy_tok, err)) {
+          return false;
+        }
+      }
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const auto& sl = slots_[0];
+      const auto& db = dev_blocks_[static_cast<size_t>(arch_.n_blocks)];
+      const size_t kv_rb = kv_row_bytes();
+      const uint8_t* k_base = sl.dsa_k_buf.cpu_bytes() + static_cast<size_t>(db.dsa_idx) * dsa_kv_layer_bytes_;
+      const uint8_t* v_base = sl.dsa_v_buf.cpu_bytes() + static_cast<size_t>(db.dsa_idx) * dsa_kv_layer_bytes_;
+      for (int32_t r = 0; r < kv_rows; ++r) {
+        const int32_t m_pos = kv_start + r;
+        const uint16_t* kr = reinterpret_cast<const uint16_t*>(k_base + static_cast<size_t>(m_pos) * kv_rb);
+        const uint16_t* vr = reinterpret_cast<const uint16_t*>(v_base + static_cast<size_t>(m_pos) * kv_rb);
+        uint16_t* kd = out.k_bf16.data() + static_cast<size_t>(r) * static_cast<size_t>(kv_dim);
+        uint16_t* vd = out.v_bf16.data() + static_cast<size_t>(r) * static_cast<size_t>(kv_dim);
+        for (int32_t c = 0; c < kv_dim; ++c) {
+          kd[c] = f32_to_bf16_rne(f16_to_f32_host(kr[c]));
+          vd[c] = f32_to_bf16_rne(f16_to_f32_host(vr[c]));
+        }
+      }
+    }
+    return true;
+#else
+    (void)ids;
+    (void)p0;
+    (void)n_pos;
+    (void)top_k;
+    (void)kv_pre_window;
+    (void)out;
+    err = "capture_mtp_teacher_row requires ANNUL_HAS_CATALYST_AQL";
+    return false;
+#endif
+  }
+
  private:
   enum class MatKind : int32_t { None = 0, Q8Soa = 1, BF16 = 2, F16 = 3, F32 = 4, Q4Soa = 5 };
 
