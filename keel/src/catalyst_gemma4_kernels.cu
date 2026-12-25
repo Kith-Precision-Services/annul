@@ -293,11 +293,13 @@ __global__ void gemma4_attn_fp16_f32(const float* __restrict__ q,
   float m_run = -1.0e30f;
   float l_run = 0.0f;
 
+  const bool bidir = (sliding_win == 0xFFFFFFFFu);
   uint32_t k_start = 0u;
-  if (sliding_win > 0u && abs_q_pos + 1u > sliding_win) {
+  if (!bidir && sliding_win > 0u && abs_q_pos + 1u > sliding_win) {
     k_start = abs_q_pos + 1u - sliding_win;
   }
-  const uint32_t k_end = (kv_len < abs_q_pos + 1u) ? kv_len : (abs_q_pos + 1u);
+  const uint32_t k_end = bidir ? kv_len
+                               : ((kv_len < abs_q_pos + 1u) ? kv_len : (abs_q_pos + 1u));
 
   __shared__ float s_score;
   for (uint32_t t = k_start; t < k_end; ++t) {
