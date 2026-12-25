@@ -66,8 +66,8 @@ inline void muse_unpack_mxfp4_u32_h4(uint b4, thread half4& w0, thread half4& w1
 inline float muse_dot_mxfp4_u32_f16x8(uint b4, half4 x0, half4 x1) {
   half4 w0, w1;
   muse_unpack_mxfp4_u32_h4(b4, w0, w1);
-  const half4 p = fma(w1, x1, w0 * x0);
-  return float(p.x) + float(p.y) + float(p.z) + float(p.w);
+  const float4 p = fma(float4(w1), float4(x1), float4(w0) * float4(x0));
+  return (p.x + p.y) + (p.z + p.w);
 }
 
 inline void muse_unpack_mxfp4_u32_to_half(uint b4, threadgroup half* dst) {
@@ -5340,6 +5340,7 @@ struct MuseGqaFlashSplitTreeArgs {
   device const int*    rope_pos;
   device const uint*   ancestry_mask;
   device const int*    dev_base_pos;
+  device const int*    dev_n_splits;
   device float*        o_part;
   device float*        m_part;
   device float*        l_part;
@@ -5364,6 +5365,7 @@ struct MuseGqaFlashSplitTreeTq4Args {
   device const int*    rope_pos;
   device const uint*   ancestry_mask;
   device const int*    dev_base_pos;
+  device const int*    dev_n_splits;
   device float*        o_part;
   device float*        m_part;
   device float*        l_part;
@@ -5389,6 +5391,7 @@ inline void muse_gqa16_tree_attn_core(
     device const int*    rope_pos,
     device const uint*   ancestry_mask,
     device const int*    dev_base_pos,
+    device const int*    dev_n_splits,
     device float*        out_f32,
     device ushort*       out_f16,
     device ushort*       out_bf16,
@@ -5429,7 +5432,17 @@ inline void muse_gqa16_tree_attn_core(
   int s_lo = 0;
   int range_len = total_k;
   if (kIsSplit) {
-    const int chunk = (total_k + n_splits - 1) / n_splits;
+    const int active_splits = clamp((dev_n_splits != nullptr) ? dev_n_splits[0] : n_splits, 1, n_splits);
+    if (split_id >= active_splits) {
+      if (int(tid) < G) {
+        const ulong ml_idx =
+            (ulong(m) * ulong(n_heads) + ulong(q_base + int(tid))) * ulong(n_splits) + ulong(split_id);
+        m_part[ml_idx] = -1e30f;
+        l_part[ml_idx] = 0.0f;
+      }
+      return;
+    }
+    const int chunk = (total_k + active_splits - 1) / active_splits;
     s_lo = split_id * chunk;
     const int s_hi = min(total_k, s_lo + chunk);
     range_len = s_hi - s_lo;
@@ -5631,7 +5644,7 @@ kernel void k_muse_gqa16_tree_attn_gate(
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
   muse_gqa16_tree_attn_core<false, false>(
-      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos, nullptr,
       a.out_f32, a.out_f16, a.out_bf16, nullptr, nullptr, nullptr,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, 0, 1, a.full_page_toks, a.bidir_block,
@@ -5658,7 +5671,7 @@ kernel void k_muse_gqa16_tree_attn_gate_tq4(
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
   muse_gqa16_tree_attn_core<true, false, false>(
-      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos, nullptr,
       a.out_f32, a.out_f16, a.out_bf16, nullptr, nullptr, nullptr,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, 1, a.full_page_toks, a.bidir_block,
@@ -5685,7 +5698,7 @@ kernel void k_muse_gqa16_tree_attn_gate_tq8k(
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
   muse_gqa16_tree_attn_core<true, false, true>(
-      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos, nullptr,
       a.out_f32, a.out_f16, a.out_bf16, nullptr, nullptr, nullptr,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, 1, a.full_page_toks, a.bidir_block,
@@ -5693,7 +5706,7 @@ kernel void k_muse_gqa16_tree_attn_gate_tq8k(
       sK, sV, kvh, m, 0, tid, lane, sg, a.salt_layer);
 }
 
-// Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate!
+// Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate[_meta]!
 kernel void k_muse_gqa16_flash_split_tree(
     constant MuseGqaFlashSplitTreeArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -5713,7 +5726,7 @@ kernel void k_muse_gqa16_flash_split_tree(
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
   muse_gqa16_tree_attn_core<false, true>(
-      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos, a.dev_n_splits,
       nullptr, nullptr, nullptr, a.o_part, a.m_part, a.l_part,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, 0, a.n_splits, a.full_page_toks, a.bidir_block,
@@ -5721,7 +5734,7 @@ kernel void k_muse_gqa16_flash_split_tree(
       sK, sV, kvh, m, split_id, tid, lane, sg);
 }
 
-// Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate!
+// Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate[_meta]!
 kernel void k_muse_gqa16_flash_split_tree_tq4(
     constant MuseGqaFlashSplitTreeTq4Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -5741,7 +5754,7 @@ kernel void k_muse_gqa16_flash_split_tree_tq4(
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
   muse_gqa16_tree_attn_core<true, true, false>(
-      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos, a.dev_n_splits,
       nullptr, nullptr, nullptr, a.o_part, a.m_part, a.l_part,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.n_splits, a.full_page_toks, a.bidir_block,
@@ -5749,7 +5762,7 @@ kernel void k_muse_gqa16_flash_split_tree_tq4(
       sK, sV, kvh, m, split_id, tid, lane, sg, a.salt_layer);
 }
 
-// Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate!
+// Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate[_meta]!
 kernel void k_muse_gqa16_flash_split_tree_tq8k(
     constant MuseGqaFlashSplitTreeTq4Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -5769,7 +5782,7 @@ kernel void k_muse_gqa16_flash_split_tree_tq8k(
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
   muse_gqa16_tree_attn_core<true, true, true>(
-      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos, a.dev_n_splits,
       nullptr, nullptr, nullptr, a.o_part, a.m_part, a.l_part,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.n_splits, a.full_page_toks, a.bidir_block,

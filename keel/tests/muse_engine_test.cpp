@@ -8930,6 +8930,128 @@ void run_metal_solospec_wmma_litetree_parity_test(const char* hsaco_env) {
 #endif
 }
 
+void run_metal_mxfp4_gemv_precision_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+  else assert(mod.load_default_directory(dev, err));
+
+  auto must_resolve = [&](const char* name) -> const catalyst_metal::MetalKernelInfo* {
+    const catalyst_metal::MetalKernelInfo* k = nullptr;
+    assert(mod.resolve(name, k, err));
+    return k;
+  };
+  const auto* k_m1 = must_resolve("k_muse_mxfp4_gemv_m1");
+  const auto* k_m4 = must_resolve("k_muse_mxfp4_gemv_m4");
+  const auto* k_w8 = must_resolve("k_muse_mxfp4_wmma_1sg_n16_m8");
+  const auto* k_w16 = must_resolve("k_muse_mxfp4_wmma_1sg_n16_m16");
+
+  struct GemvM1Args { uint64_t w_qs, w_sc; int32_t sc_stride; uint64_t x_f16, y; int32_t N, K, add_res; };
+  struct GemmArgs   { uint64_t w_qs, w_sc; int32_t sc_stride; uint64_t x_f16, y; int32_t M, N, K, add_res; };
+
+  constexpr int32_t M = 14, N = 128, K = 1024;
+  constexpr int32_t nblk = K / 32;
+  DetRng rng(2026122501ull);
+  std::vector<uint8_t> w_qs(static_cast<size_t>(N) * (K / 2));
+  std::vector<uint8_t> w_sc(static_cast<size_t>(N) * nblk);
+  for (auto& b : w_qs) b = static_cast<uint8_t>(rng.next_u64() & 0xffu);
+  for (auto& s : w_sc) s = static_cast<uint8_t>(120u + (rng.next_u64() % 8u));
+  std::vector<uint16_t> x_f16(static_cast<size_t>(M) * K);
+  std::vector<float> x_f32(static_cast<size_t>(M) * K);
+  for (size_t i = 0; i < x_f16.size(); ++i) {
+    const float u = static_cast<float>(rng.next_u64() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+    x_f16[i] = quant::f32_to_f16((u * 2.0f - 1.0f) * 3.0f);
+    x_f32[i] = quant::f16_to_f32(x_f16[i]);
+  }
+
+  static constexpr double kLut[16] = {
+      0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+      0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0};
+  std::vector<double> ref(static_cast<size_t>(M) * N, 0.0);
+  for (int32_t m = 0; m < M; ++m) {
+    for (int32_t r = 0; r < N; ++r) {
+      double acc = 0.0;
+      for (int32_t b = 0; b < nblk; ++b) {
+        const uint8_t e = w_sc[static_cast<size_t>(r) * nblk + b];
+        const double hs = (e == 0u) ? 0.0 : std::ldexp(1.0, static_cast<int>(e) - 128);
+        const uint8_t* qp = w_qs.data() + static_cast<size_t>(r) * (K / 2) + b * 16;
+        double bs = 0.0;
+        for (int32_t j = 0; j < 16; ++j) {
+          bs += kLut[qp[j] & 0xfu] * static_cast<double>(x_f32[static_cast<size_t>(m) * K + b * 32 + 2 * j]);
+          bs += kLut[qp[j] >> 4u]  * static_cast<double>(x_f32[static_cast<size_t>(m) * K + b * 32 + 2 * j + 1]);
+        }
+        acc += hs * bs;
+      }
+      ref[static_cast<size_t>(m) * N + r] = acc;
+    }
+  }
+
+  catalyst_metal::MetalUmaAlloc b_qs{}, b_sc{}, b_x{}, b_y{};
+  assert(dev.alloc_shared(w_qs.size(), b_qs, err));
+  assert(dev.alloc_shared(w_sc.size(), b_sc, err));
+  assert(dev.alloc_shared(x_f16.size() * 2u, b_x, err));
+  assert(dev.alloc_shared(static_cast<size_t>(M) * N * 4u, b_y, err));
+  std::memcpy(b_qs.host_ptr, w_qs.data(), w_qs.size());
+  std::memcpy(b_sc.host_ptr, w_sc.data(), w_sc.size());
+  std::memcpy(b_x.host_ptr, x_f16.data(), x_f16.size() * 2u);
+
+  auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki, const void* arg, size_t sz,
+                   uint32_t gx, uint32_t bx_t) {
+    catalyst_metal::MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    assert(mb.push(*ki, gx, 1u, 1u, bx_t, 1u, 1u, arg, sz, true, err));
+    assert(mb.submit_and_wait(err));
+  };
+  auto check_err = [&](int32_t rows, const float* got, double max_tol, double rms_tol,
+                       double& out_md, double& out_rms) {
+    out_md = 0.0;
+    double sq = 0.0;
+    for (int32_t m = 0; m < rows; ++m) {
+      for (int32_t r = 0; r < N; ++r) {
+        const double d = std::fabs(static_cast<double>(got[static_cast<size_t>(m) * N + r]) -
+                                   ref[static_cast<size_t>(m) * N + r]);
+        out_md = std::max(out_md, d);
+        sq += d * d;
+      }
+    }
+    out_rms = std::sqrt(sq / static_cast<double>(rows * N));
+    assert(out_md < max_tol);
+    assert(out_rms < rms_tol);
+  };
+
+  double md1 = 0, rms1 = 0, md4 = 0, rms4 = 0, md8 = 0, rms8 = 0, md16 = 0, rms16 = 0;
+  {
+    GemvM1Args a{b_qs.gpu_addr, b_sc.gpu_addr, nblk, b_x.gpu_addr, b_y.gpu_addr, N, K, 0};
+    run_k(k_m1, &a, sizeof(a), static_cast<uint32_t>((N + 7) / 8), 128u);
+    check_err(1, static_cast<const float*>(b_y.host_ptr), 2e-4, 2e-5, md1, rms1);
+  }
+  {
+    GemmArgs a{b_qs.gpu_addr, b_sc.gpu_addr, nblk, b_x.gpu_addr, b_y.gpu_addr, 4, N, K, 0};
+    run_k(k_m4, &a, sizeof(a), static_cast<uint32_t>((N + 7) / 8), 128u);
+    check_err(4, static_cast<const float*>(b_y.host_ptr), 2e-4, 2e-5, md4, rms4);
+  }
+  {
+    GemmArgs a{b_qs.gpu_addr, b_sc.gpu_addr, nblk, b_x.gpu_addr, b_y.gpu_addr, 6, N, K, 0};
+    run_k(k_w8, &a, sizeof(a), static_cast<uint32_t>((N + 15) / 16), 32u);
+    check_err(6, static_cast<const float*>(b_y.host_ptr), 5e-4, 5e-5, md8, rms8);
+  }
+  {
+    GemmArgs a{b_qs.gpu_addr, b_sc.gpu_addr, nblk, b_x.gpu_addr, b_y.gpu_addr, M, N, K, 0};
+    run_k(k_w16, &a, sizeof(a), static_cast<uint32_t>((N + 15) / 16), 32u);
+    check_err(M, static_cast<const float*>(b_y.host_ptr), 5e-4, 5e-5, md16, rms16);
+  }
+  for (auto* b : {&b_qs, &b_sc, &b_x, &b_y}) dev.free_shared(*b);
+  mod.unload();
+  dev.shutdown();
+  std::printf("[Metal-MXFP4-Precision] PASS: m1(rms=%.2e) m4(rms=%.2e) w8_m6(rms=%.2e) w16_m14(rms=%.2e) vs FP64\n",
+              rms1, rms4, rms8, rms16);
+#else
+  (void)hsaco_env;
+#endif
+}
 
 int main() {
   MuseGlimmerArchConfig arch{};
@@ -8968,6 +9090,7 @@ int main() {
   run_metal_lora_parity_test(hsaco_env);
   run_metal_fitq2_solospec_parity_test(hsaco_env);
   run_metal_solospec_wmma_litetree_parity_test(hsaco_env);
+  run_metal_mxfp4_gemv_precision_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
