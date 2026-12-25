@@ -9232,6 +9232,7 @@ int main(int argc, char** argv) {
   init_opts.ze_pci_bdf = opts.ze_pci_bdf;
   init_opts.pp_devices = opts.pp_devices;
   init_opts.pp_layers = opts.pp_layers;
+  init_opts.pp_expect_dflash2 = !opts.assistant_dir.empty();
   init_opts.pp_worker_shm = opts.pp_worker_shm;
   init_opts.pp_worker_stage = opts.pp_worker_stage;
   if (opts.pp_worker_shm.empty() && !opts.pp_devices.empty()) {

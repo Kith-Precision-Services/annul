@@ -390,10 +390,11 @@ enum class PpLoopOwnership : uint8_t {
 
 // Computes an optimal contiguous non-straddling PP stage layer split for
 // `total_layers` across `n_stages` devices, weighting each layer in
-// `[loop_start, loop_end)` by `loop_passes` (and treating the loop span as an
-// indivisible block so classify_pp_loop_span() is guaranteed Owned, never
-// Straddling). Minimizes the maximum per-stage visit count (breaking ties by
-// minimizing max stage layer count and variance of stage visits).
+// `[loop_start, loop_end)` by `loop_passes` plus loop-controller overhead,
+// and accounting for final-stage tail work (LM head + optional DFlash-2 draft
+// + verify) while treating the loop span as an indivisible block so
+// classify_pp_loop_span() is guaranteed Owned, never Straddling. Minimizes the
+// maximum per-stage weighted cost (breaking ties by variance).
 [[nodiscard]] inline bool compute_visit_weighted_pp_layers(
     int32_t total_layers,
     int32_t n_stages,
@@ -401,7 +402,8 @@ enum class PpLoopOwnership : uint8_t {
     int32_t loop_end,
     int32_t loop_passes,
     std::vector<int32_t>& out_layers,
-    std::string& err) {
+    std::string& err,
+    bool has_dflash2 = false) {
   out_layers.clear();
   if (total_layers <= 0) {
     err = "PP auto-split: total_layers must be > 0";
@@ -423,10 +425,19 @@ enum class PpLoopOwnership : uint8_t {
     return false;
   }
 
-  // Prefix sum of visits[0..L).
+  // Fixed-point tenths (10 == 1 standard layer visit):
+  // - Loop layers cost `loop_passes * 10 + (loop_passes - 1) * 2` (extra ~0.2
+  //   visit/transition for loop controller down/apply + message prep).
+  // - Final stage adds `tail_extra` (2.0 visits when DFlash-2 + LM head live
+  //   on Stage N-1; 0.5 visit for LM head when loop is active without DFlash-2).
+  const int32_t loop_layer_weight =
+      has_loop ? (loop_passes * 10 + (loop_passes - 1) * 2) : 10;
+  const int32_t tail_extra = has_dflash2 ? 20 : (has_loop ? 5 : 0);
+
+  // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
   for (int32_t l = 0; l < total_layers; ++l) {
-    const int32_t w = (has_loop && l >= loop_start && l < loop_end) ? loop_passes : 1;
+    const int32_t w = (has_loop && l >= loop_start && l < loop_end) ? loop_layer_weight : 10;
     pref[static_cast<size_t>(l + 1)] = pref[static_cast<size_t>(l)] + w;
   }
   // Cut point `c` in (0, total_layers) is forbidden if it falls strictly inside (loop_start, loop_end).
@@ -446,6 +457,7 @@ enum class PpLoopOwnership : uint8_t {
   dp[0][0] = State{0, 0, -1};
 
   for (int32_t s = 1; s <= n_stages; ++s) {
+    const int32_t stage_extra = (s == n_stages) ? tail_extra : 0;
     for (int32_t e = s; e <= L; ++e) {
       if (e < L && !cut_valid(e)) continue;
       State best{};
@@ -453,7 +465,7 @@ enum class PpLoopOwnership : uint8_t {
         if (p > 0 && !cut_valid(p)) continue;
         const State& prev = dp[static_cast<size_t>(s - 1)][static_cast<size_t>(p)];
         if (prev.max_visits == std::numeric_limits<int32_t>::max()) continue;
-        const int32_t v = pref[static_cast<size_t>(e)] - pref[static_cast<size_t>(p)];
+        const int32_t v = (pref[static_cast<size_t>(e)] - pref[static_cast<size_t>(p)]) + stage_extra;
         const int32_t mv = std::max(prev.max_visits, v);
         const int64_t sq = prev.sum_sq_visits + static_cast<int64_t>(v) * static_cast<int64_t>(v);
         if (mv < best.max_visits || (mv == best.max_visits && sq < best.sum_sq_visits)) {

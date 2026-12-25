@@ -374,6 +374,7 @@ struct MuseInitOptions {
   // Optional asymmetric pipeline-parallel (PP) stage settings (empty pp_devices = single-GPU).
   std::vector<std::string> pp_devices;  // Ordered PCI BDFs for stages [0 .. N-1]
   std::vector<int32_t> pp_layers;       // Layer counts per stage summing to arch.n_layers
+  bool pp_expect_dflash2 = false;       // Hint for auto PP split when DFlash-2 assistant loads after init()
   int32_t pp_layer_start = 0;           // Internal stage slice start (inclusive)
   int32_t pp_layer_end = -1;            // Internal stage slice end (exclusive; <0 = arch.n_layers)
   bool pp_has_embed = true;             // False on non-initial PP stages
@@ -6734,8 +6735,10 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16);
     (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_m1", k_.fitq2_t3p5_mlp_gu_swiglu_m1);
     (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m16);
-    k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32 = nullptr;
-    k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64 = nullptr;
+    (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m32", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32);
+    (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m64", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m32", k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m32);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m64", k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m64);
     (void)try_find_sub("k_muse_kv_clone_2d", k_.kv_clone_2d);
     (void)try_find_sub("k_muse_kv_clone_ring", k_.kv_clone_ring);
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_tq4_w8", k_.gqa16_prefill_fa2_tq4_w8);
@@ -6777,6 +6780,14 @@ class MuseGlimmerEngine {
                        k_.fitq2_t3_t3p5_mlp_gu_swiglu_prep_x_m64_iu4);
     (void)try_find_sub("k_muse_fitq2_t3p5_t3_mlp_gu_swiglu_prep_x_m64_iu4",
                        k_.fitq2_t3p5_t3_mlp_gu_swiglu_prep_x_m64_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4",
+                       k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m128_iu4",
+                       k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m128_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3_t3p5_mlp_gu_swiglu_prep_x_m128_iu4",
+                       k_.fitq2_t3_t3p5_mlp_gu_swiglu_prep_x_m128_iu4);
+    (void)try_find_sub("k_muse_fitq2_t3p5_t3_mlp_gu_swiglu_prep_x_m128_iu4",
+                       k_.fitq2_t3p5_t3_mlp_gu_swiglu_prep_x_m128_iu4);
     loop_kernels_ready_ =
         try_find_sub("k_muse_loop_copy_rms", k_.loop_copy_rms) &&
         try_find_sub("k_muse_loop_messages", k_.loop_messages) &&
@@ -13530,7 +13541,7 @@ class MuseGlimmerEngine {
     const bool use_m128 = (M >= 128 && k_.fitq2_wmma128_prefill != nullptr);
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    const bool ze_m16_override = (M > 16 && M <= 64 && cid != 2 && k_.fitq2_wmma16 != nullptr);
+    const bool ze_m16_override = (M > 16 && M <= 64 && cid != 2 && cid != 3 && k_.fitq2_wmma16 != nullptr);
     const bool use_m32 = (!ze_m16_override && M > 16 && M <= 32 && k_.fitq2_wmma32_regb != nullptr);
     const bool use_m16 = (M <= 16 || ze_m16_override);
 #else
@@ -16561,7 +16572,7 @@ class MuseGlimmerEngine {
       }
       if (!muse_pp::compute_visit_weighted_pp_layers(
               arch.n_layers, static_cast<int32_t>(opts_.pp_devices.size()),
-              ls, le, lp, resolved_pp_layers, err)) {
+              ls, le, lp, resolved_pp_layers, err, opts_.pp_expect_dflash2)) {
         return false;
       }
       opts_.pp_layers = resolved_pp_layers;
@@ -18552,7 +18563,7 @@ class MuseGlimmerEngine {
     }
     const bool ze_tree_split =
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-        use_shared_tree64 && M <= 32;
+        use_shared_tree64 && M <= 64;
 #else
         false;
 #endif
@@ -18565,8 +18576,10 @@ class MuseGlimmerEngine {
         64;
 #endif
     int32_t runtime_n_splits = 1;
-    if (use_wmma_attn && (M <= 64 || use_shared_tree64) && max_possible_seq >= 2 * min_toks_per_split) {
-      const int32_t cap_splits = std::min<int32_t>(use_shared_tree64 ? tree_split_cap : max_non_tree_splits, kFlashSplitSlots / M);
+    if (use_wmma_attn && use_shared_tree64) {
+      runtime_n_splits = compute_tree_verify_n_splits(M, max_possible_seq);
+    } else if (use_wmma_attn && M <= 64 && max_possible_seq >= 2 * min_toks_per_split) {
+      const int32_t cap_splits = std::min<int32_t>(max_non_tree_splits, kFlashSplitSlots / M);
       const int32_t by_len = (max_possible_seq + min_toks_per_split - 1) / min_toks_per_split;
       runtime_n_splits = std::min(cap_splits, by_len);
       if (runtime_n_splits < 2) runtime_n_splits = 1;
@@ -19856,7 +19869,11 @@ class MuseGlimmerEngine {
                                                 : static_cast<uint32_t>((D + 3) / 4);
         const uint32_t apply_gy = use_apply_m32 ? static_cast<uint32_t>((M + 31) / 32)
                                                 : static_cast<uint32_t>(M);
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+        const uint16_t apply_bx = 128u;
+#else
         const uint16_t apply_bx = use_apply_m32 ? 256u : 128u;
+#endif
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
         const bool use_fused_r64 =
             (M >= 4) && (loop_rank_ > 0 && loop_rank_ <= 64) && ((D & 3) == 0) &&
@@ -19922,11 +19939,19 @@ class MuseGlimmerEngine {
 #endif
         const bool use_down_m32 = (M >= 4 && k_.loop_ctrl_down_m32 != nullptr);
         const GpuKernelInfo* k_down = use_down_m32 ? k_.loop_ctrl_down_m32 : k_.loop_ctrl_down;
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+        const uint32_t down_gx = use_down_m32 ? static_cast<uint32_t>((loop_rank_ + 15) / 16)
+                                              : static_cast<uint32_t>(loop_rank_);
+        const uint32_t down_gy = use_down_m32 ? static_cast<uint32_t>((M + 31) / 32)
+                                              : static_cast<uint32_t>(M);
+        const uint16_t down_bx = use_down_m32 ? 64u : 128u;
+#else
         const uint32_t down_gx = use_down_m32 ? static_cast<uint32_t>((loop_rank_ + 7) / 8)
                                               : static_cast<uint32_t>(loop_rank_);
         const uint32_t down_gy = use_down_m32 ? static_cast<uint32_t>((M + 31) / 32)
                                               : static_cast<uint32_t>(M);
         const uint16_t down_bx = use_down_m32 ? 256u : 128u;
+#endif
         int32_t down_k_splits = 1;
         if (use_down_m32 && M <= 64 &&
             k_.loop_ctrl_down_m32_splitk != nullptr && k_.loop_ctrl_down_reduce != nullptr) {
@@ -22289,12 +22314,17 @@ class MuseGlimmerEngine {
           } else
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-          if (const GpuKernelInfo* ze_mlp_m64_k = select_fitq2_mlp_iu4_k(mlp_cid_g, mlp_cid_u, false);
+          if (const GpuKernelInfo* ze_mlp_m128_k = select_fitq2_mlp_iu4_k(mlp_cid_g, mlp_cid_u, true),
+                                 * ze_mlp_m64_k = select_fitq2_mlp_iu4_k(mlp_cid_g, mlp_cid_u, false);
               fitq2_ze_cur_iu4_ && M >= 128 &&
               k_.fitq2_prep_x_s4 != nullptr &&
-              (ze_mlp_m64_k != nullptr ||
+              (ze_mlp_m128_k != nullptr || ze_mlp_m64_k != nullptr ||
                (mlp_cid_g == 2 && mlp_cid_u == 2 && k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4 != nullptr)) &&
               mlp_fitq2_shape_ok) {
+            static const bool kForceZeFitq2MlpM64 = []() {
+              const char* e = std::getenv("ANNUL_FITQ2_MLP_M64");
+              return (e != nullptr && e[0] != '\0' && e[0] != '0');
+            }();
             const GpuKernelInfo* ze_mlp_m32_k =
                 (mlp_cid_g == 2 && mlp_cid_u == 2) ? k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32_iu4 : nullptr;
             const int32_t K_pad = dl.mixa_ffn_gate.cols;
@@ -22306,10 +22336,12 @@ class MuseGlimmerEngine {
             const uint64_t x_ds_dn = x_q4_dn +
                 ((((static_cast<size_t>(M) * static_cast<size_t>(mlp_H_pad)) >> 1) + 255u) & ~size_t{255u});
             const uint32_t prep_gx = static_cast<uint32_t>(((K_pad >> 7) + 7) / 8);
-            const bool use_ze_mlp_m64 = (ze_mlp_m64_k != nullptr);
-            const GpuKernelInfo* ze_mlp_k = use_ze_mlp_m64 ? ze_mlp_m64_k : ze_mlp_m32_k;
-            const int32_t ze_mlp_mt = use_ze_mlp_m64 ? 64 : 32;
-            const uint16_t ze_mlp_bx = use_ze_mlp_m64 ? 256u : 128u;
+            const bool use_ze_mlp_m128 = (!kForceZeFitq2MlpM64 && ze_mlp_m128_k != nullptr);
+            const bool use_ze_mlp_m64 = (!use_ze_mlp_m128 && ze_mlp_m64_k != nullptr);
+            const GpuKernelInfo* ze_mlp_k =
+                use_ze_mlp_m128 ? ze_mlp_m128_k : (use_ze_mlp_m64 ? ze_mlp_m64_k : ze_mlp_m32_k);
+            const int32_t ze_mlp_mt = use_ze_mlp_m128 ? 128 : (use_ze_mlp_m64 ? 64 : 32);
+            const uint16_t ze_mlp_bx = use_ze_mlp_m128 ? 512u : (use_ze_mlp_m64 ? 256u : 128u);
             if (!emit(k_.fitq2_prep_x_s4, prep_gx, static_cast<uint32_t>(M), 1, 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
@@ -22356,7 +22388,7 @@ class MuseGlimmerEngine {
                  k_.fitq2_mpp_i8_tg_m8 == nullptr && k_.fitq2_mpp_i8_tg_m16 == nullptr &&
                  !(M <= 8 && k_.fitq2_sg_tg_m8 != nullptr))
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-                (M > 1 && M <= 64 && mlp_m16_k != nullptr)
+                (M > 1 && mlp_m16_k != nullptr)
 #else
                 (M > 1 && mlp_m16_k != nullptr)
 #endif
@@ -22404,7 +22436,7 @@ class MuseGlimmerEngine {
             }
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
             const uint16_t fused_prep_bx = 128u;
-            const uint16_t fused_mlp_bx = 128u;
+            const uint16_t fused_mlp_bx = (fm_tile >= 32) ? 256u : 128u;
 #else
             const uint16_t fused_prep_bx = 256u;
             const uint16_t fused_mlp_bx = f_bx;
@@ -25452,14 +25484,14 @@ class MuseGlimmerEngine {
             pt.draft_ms, 0.0, outs, err)) {
       return false;
     }
+    static_assert(muse_pp::kMaxPpTreeNodes == muse_tree::kMuseMaxTreeNodes);
+    static_assert(sizeof(std::array<int32_t, muse_pp::kMaxPpTreeNodes>) ==
+                  static_cast<size_t>(muse_tree::kMuseMaxTreeNodes) * sizeof(int32_t));
     pt.paths.assign(static_cast<size_t>(C), {});
-    for (int32_t b = 0; b < C; ++b) {
-      if (!gpu_d2h(pt.paths[static_cast<size_t>(b)].data(), graph_meta_buf_,
-                   offsetof(GraphMetaHost, batch_path) +
-                       static_cast<size_t>(b) * static_cast<size_t>(muse_tree::kMuseMaxTreeNodes) * sizeof(int32_t),
-                   static_cast<size_t>(muse_pp::kMaxPpTreeNodes) * sizeof(int32_t), err)) {
-        return false;
-      }
+    if (!gpu_d2h(pt.paths.data(), graph_meta_buf_,
+                 offsetof(GraphMetaHost, batch_path),
+                 static_cast<size_t>(C) * sizeof(pt.paths[0]), err)) {
+      return false;
     }
     pt.verify_ms = std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now() - pt.t_draft1)
@@ -25661,14 +25693,7 @@ class MuseGlimmerEngine {
       ba.spine_min_cum_logp = (opts_.tree_spine_min_prob > 0.0f) ? std::log(opts_.tree_spine_min_prob) : -1e30f;
     }
     // Compute runtime_n_splits identically to run_forward_aql and upload BEFORE Stage 1.
-    const int32_t min_toks_per_split = (total_M <= 4) ? 64 : ((total_M > 32) ? 256 : 128);
-    int32_t st1_n_splits = 1;
-    if (max_seq_len >= 2 * min_toks_per_split) {
-      const int32_t cap_splits = std::min<int32_t>(4, kFlashSplitSlots / total_M);
-      const int32_t by_len = (max_seq_len + min_toks_per_split - 1) / min_toks_per_split;
-      st1_n_splits = std::max(1, std::min(cap_splits, by_len));
-      if (st1_n_splits < 2) st1_n_splits = 1;
-    }
+    const int32_t st1_n_splits = compute_tree_verify_n_splits(total_M, max_seq_len);
     for (auto& ba : build_args) ba.verify_n_splits = st1_n_splits;
     if (!gpu_h2d(graph_meta_buf_, offsetof(GraphMetaHost, n_splits), &st1_n_splits, sizeof(int32_t), err) ||
         !gpu_h2d(graph_meta_buf_, df_tree_build_args_off_, build_args.data(),
@@ -26205,14 +26230,7 @@ class MuseGlimmerEngine {
 
     if (!upload_compact_batch_tables(compact_sids, err)) return false;
 
-    const int32_t min_toks_per_split = (total_M <= 4) ? 64 : ((total_M > 32) ? 256 : 128);
-    int32_t st1_n_splits = 1;
-    if (max_seq_len >= 2 * min_toks_per_split) {
-      const int32_t cap_splits = std::min<int32_t>(4, kFlashSplitSlots / total_M);
-      const int32_t by_len = (max_seq_len + min_toks_per_split - 1) / min_toks_per_split;
-      st1_n_splits = std::max(1, std::min(cap_splits, by_len));
-      if (st1_n_splits < 2) st1_n_splits = 1;
-    }
+    const int32_t st1_n_splits = compute_tree_verify_n_splits(total_M, max_seq_len);
 
     std::vector<muse_tree::MuseDFlash2TreeBuildArgs> build_args(static_cast<size_t>(C));
     for (int32_t b = 0; b < C; ++b) {
@@ -26724,6 +26742,22 @@ class MuseGlimmerEngine {
   }
 
   static constexpr int32_t kFlashSplitSlots = 512;
+  static constexpr int32_t compute_tree_verify_n_splits(int32_t total_M, int32_t max_seq) noexcept {
+    if (total_M <= 0) return 1;
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    const bool ze_tree_split = (total_M <= 64);
+#else
+    const bool ze_tree_split = false;
+#endif
+    const int32_t min_toks_per_split =
+        ze_tree_split ? 32 : ((total_M <= 4) ? 64 : ((total_M > 32) ? 256 : 128));
+    const int32_t tree_split_cap = ze_tree_split ? 16 : 4;
+    if (max_seq < 2 * min_toks_per_split) return 1;
+    const int32_t cap_splits = std::min<int32_t>(tree_split_cap, kFlashSplitSlots / total_M);
+    const int32_t by_len = (max_seq + min_toks_per_split - 1) / min_toks_per_split;
+    const int32_t ns = std::max<int32_t>(1, std::min<int32_t>(cap_splits, by_len));
+    return (ns < 2) ? 1 : ns;
+  }
   #if ((defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
        (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)) && \
       defined(ANNUL_MUSE_VERIFY_KV_SPLITS)
