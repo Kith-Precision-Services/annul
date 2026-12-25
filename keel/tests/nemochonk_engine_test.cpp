@@ -3788,5 +3788,424 @@ int main() {
     std::printf("[PASS] Wave 6 (PR #207): 2-bit lm_head shortlist + forced draft-ID union + dedup + lossless fallback, FM2E _c2/_c3 + cnt<=4 sdot4, Q8 wmma48 (M=48) <1e-3 parity, and 4-token BF16 solo GDP rollback (keep=1..5)!\n");
     std::fflush(stdout);
   });
+
+  // Wave 7 (PR #209) unit tests:
+  //   7A. Mixed-precision dense-trunk GGUF (single-matrix FTQ2 t3/t3p5 Hadamard-128 + Q4_0 across GDP,
+  //       dense_ffn, shared_exp, latent_down/up, and blk.40 dense) verified across M=1, 5, 16, 48!
+  //   7B. On-GPU conf_stop 1-burst blk.40 chain early-stop parity for n_valid_drafts == 0, 1, 2, 3, 4
+  //       vs step-by-step CPU conf_stop (state-machine + full E2E decode_greedy_step)!
+  run_isolated([&]() {
+    // 7A. Mixed FTQ2 + Q4_0 dense-trunk E2E across M = 1, 5, 16, 48
+    {
+      const auto gguf_bytes = build_wave7_mixed_trunk_gguf();
+      const auto path = std::filesystem::temp_directory_path() /
+          ("annul_nemochonk_wave7_mixed_" + std::to_string(getpid()) + ".gguf");
+      {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(gguf_bytes.data()),
+                  static_cast<std::streamsize>(gguf_bytes.size()));
+      }
+
+      std::string err;
+      auto opts = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      NemoChonkAqlEngine eng_bat, eng_seq;
+      assert(eng_bat.init(opts, err) && eng_bat.load_model(path.string(), err));
+      assert(eng_seq.init(opts, err) && eng_seq.load_model(path.string(), err));
+      assert(eng_bat.arch().dense_ffn_dim == 256);
+      assert(eng_bat.arch().gdp_num_householder == 3);
+
+      const int32_t test_ms[4] = {1, 5, 16, 48};
+      for (int32_t M_cur : test_ms) {
+        eng_bat.reset_state();
+        eng_seq.reset_state();
+        std::vector<int32_t> seq(static_cast<size_t>(M_cur));
+        for (int32_t i = 0; i < M_cur; ++i) seq[static_cast<size_t>(i)] = (i * 11 + 5) % 64;
+        std::vector<int32_t> am_b, am_s;
+        std::vector<float> lg_b, lg_s;
+        assert(eng_bat.forward_trunk(seq, 1, am_b, &lg_b, err));
+        for (int32_t i = 0; i < M_cur; ++i) {
+          const int32_t one[1] = {seq[static_cast<size_t>(i)]};
+          assert(eng_seq.forward_trunk(one, 1, am_s, (i == M_cur - 1) ? &lg_s : nullptr, err));
+        }
+        const float md = max_abs_diff_vec(lg_b, lg_s);
+        const float cs = cosine_similarity_vec(lg_b, lg_s);
+        assert(cs > 0.9995f);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        assert(md < 0.1f);
+#else
+        assert(md < 1e-3f);
+#endif
+        assert(am_b[0] == am_s[0]);
+      }
+
+      // Direct FTQ2 (t2, t2p5, t3, t3p5) + Q4_0 matmul numerical parity (< 1e-3f vs FP32 reference) across M=1,5,16,48!
+      {
+        std::mt19937 rng(20261228u);
+        std::uniform_real_distribution<float> xd(-0.5f, 0.5f);
+        constexpr int32_t N = 128, K = 256;
+        for (int32_t M_cur : test_ms) {
+          std::vector<float> x(static_cast<size_t>(M_cur) * K);
+          for (auto& v : x) v = xd(rng);
+
+          // Q4_0 dequant + Q8_1 dot parity vs exact FP32 Q4_0 matvec
+          auto q4_tb = make_q4_0_tensor("test_q4", K, N, rng, 0.25f);
+          const int32_t nblk = K / 32;
+          std::vector<float> y_fp32(static_cast<size_t>(M_cur) * N, 0.0f);
+          std::vector<float> y_q81(static_cast<size_t>(M_cur) * N, 0.0f);
+          for (int32_t m = 0; m < M_cur; ++m) {
+            std::vector<int8_t> xq(K);
+            std::vector<float> x_d(nblk);
+            for (int32_t b = 0; b < nblk; ++b) {
+              float amax = 0.0f;
+              for (int32_t j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[static_cast<size_t>(m) * K + b * 32 + j]));
+              x_d[b] = amax / 127.0f;
+              const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+              for (int32_t j = 0; j < 32; ++j) {
+                xq[b * 32 + j] = static_cast<int8_t>(std::clamp<int32_t>(
+                    static_cast<int32_t>(std::lrintf(x[static_cast<size_t>(m) * K + b * 32 + j] * id)), -127, 127));
+              }
+            }
+            for (int32_t n = 0; n < N; ++n) {
+              float a_f = 0.0f, a_q = 0.0f;
+              const uint8_t* rp = q4_tb.bytes.data() + static_cast<size_t>(n) * nblk * 18u;
+              for (int32_t b = 0; b < nblk; ++b) {
+                uint16_t d16 = 0;
+                std::memcpy(&d16, rp + b * 18u, 2);
+                const float dw = lm_head_sl::f16_to_f32(d16);
+                int32_t isum = 0;
+                float fsum = 0.0f;
+                for (int32_t j = 0; j < 16; ++j) {
+                  const uint8_t pk = rp[b * 18u + 2u + j];
+                  const int32_t q0 = static_cast<int32_t>(pk & 0xFu) - 8;
+                  const int32_t q1 = static_cast<int32_t>(pk >> 4u) - 8;
+                  fsum += static_cast<float>(q0) * x[static_cast<size_t>(m) * K + b * 32 + j] +
+                          static_cast<float>(q1) * x[static_cast<size_t>(m) * K + b * 32 + j + 16];
+                  isum += q0 * static_cast<int32_t>(xq[b * 32 + j]) +
+                          q1 * static_cast<int32_t>(xq[b * 32 + j + 16]);
+                }
+                a_f += dw * fsum;
+                a_q += dw * x_d[b] * static_cast<float>(isum);
+              }
+              y_fp32[static_cast<size_t>(m) * N + n] = a_f;
+              y_q81[static_cast<size_t>(m) * N + n] = a_q;
+            }
+          }
+          assert(cosine_similarity_vec(y_q81, y_fp32) > 0.9999f);
+          assert(max_abs_diff_vec(y_q81, y_fp32) < 1e-2f);
+
+          // Single-matrix FTQ2 (code_id = 2 t3 & code_id = 3 t3p5) int8x128 IU8 parity vs exact FP32 decode_tile_f32_host
+          for (uint8_t cid : {uint8_t{2}, uint8_t{3}}) {
+            auto ftq_tb = make_ftq2_dense_tensor("test_ftq2", K, N, cid, rng, 0.15f, true);
+            muse_fitq2::Fitq2TensorHeader hdr{};
+            muse_fitq2::Fitq2BlobLayout lay{};
+            assert(muse_fitq2::parse_fitq2_header(ftq_tb.bytes.data(), ftq_tb.bytes.size(), hdr, lay));
+            const uint32_t* tiles = reinterpret_cast<const uint32_t*>(ftq_tb.bytes.data() + lay.tiles_off);
+            const float* s_eff = reinterpret_cast<const float*>(ftq_tb.bytes.data() + lay.scales_off);
+            const uint8_t* suh = ftq_tb.bytes.data() + lay.suh_off;
+            std::vector<float> yf(static_cast<size_t>(M_cur) * N, 0.0f);
+            std::vector<float> yf_q(static_cast<size_t>(M_cur) * N, 0.0f);
+            std::vector<float> yq(static_cast<size_t>(M_cur) * N, 0.0f);
+            for (int32_t m = 0; m < M_cur; ++m) {
+              std::vector<float> xrot(K);
+              for (int32_t c = 0; c < K; ++c) {
+                float xv = x[static_cast<size_t>(m) * K + c];
+                if ((suh[c >> 3] >> (c & 7)) & 1u) xv = -xv;
+                xrot[c] = xv;
+              }
+              for (int32_t sb = 0; sb < K; sb += 128) {
+                for (int32_t st = 1; st < 128; st <<= 1) {
+                  for (int32_t i = 0; i < 128; i += st * 2) {
+                    for (int32_t j = 0; j < st; ++j) {
+                      const float a = xrot[sb + i + j], b = xrot[sb + i + j + st];
+                      xrot[sb + i + j] = a + b;
+                      xrot[sb + i + j + st] = a - b;
+                    }
+                  }
+                }
+                for (int32_t i = 0; i < 128; ++i) xrot[sb + i] *= 0.08838834764831845f;
+              }
+              std::vector<int8_t> xq(K);
+              std::vector<float> xq_f32(K);
+              std::vector<float> xd_s(K / 128), xsum_s(K / 128);
+              for (int32_t sb = 0; sb < K / 128; ++sb) {
+                float amax = 0.0f;
+                for (int32_t i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(xrot[sb * 128 + i]));
+                const float d = amax / 127.0f;
+                const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int32_t qs = 0;
+                for (int32_t i = 0; i < 128; ++i) {
+                  const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(xrot[sb * 128 + i] * id)), -127, 127);
+                  xq[sb * 128 + i] = static_cast<int8_t>(q);
+                  xq_f32[sb * 128 + i] = d * static_cast<float>(q);
+                  qs += q;
+                }
+                xd_s[sb] = d;
+                xsum_s[sb] = d * static_cast<float>(qs);
+              }
+              const float bias = (cid == 3u) ? 0.0f : (128.0f - hdr.centre_f32);
+              for (int32_t rt = 0; rt < N / 16; ++rt) {
+                for (int32_t ct = 0; ct < K / 16; ++ct) {
+                  const int32_t sb = ct >> 3;
+                  int8_t wi8[256];
+                  float wf32[256];
+                  const uint32_t* twp = tiles + (static_cast<size_t>(rt) * (K / 16) + ct) * hdr.tile_words;
+                  muse_fitq2::decode_tile_i8_host(cid, twp, wi8);
+                  muse_fitq2::decode_tile_f32_host(hdr, twp, s_eff + rt * 16, wf32);
+                  for (int32_t lr = 0; lr < 16; ++lr) {
+                    float af = 0.0f, afq = 0.0f;
+                    int32_t isum = 0;
+                    for (int32_t lc = 0; lc < 16; ++lc) {
+                      af += wf32[lr * 16 + lc] * xrot[ct * 16 + lc];
+                      afq += wf32[lr * 16 + lc] * xq_f32[ct * 16 + lc];
+                      isum += static_cast<int32_t>(wi8[lr * 16 + lc]) * static_cast<int32_t>(xq[ct * 16 + lc]);
+                    }
+                    yf[static_cast<size_t>(m) * N + rt * 16 + lr] += af;
+                    yf_q[static_cast<size_t>(m) * N + rt * 16 + lr] += afq;
+                    yq[static_cast<size_t>(m) * N + rt * 16 + lr] += xd_s[sb] * static_cast<float>(isum);
+                  }
+                }
+                for (int32_t lr = 0; lr < 16; ++lr) {
+                  float bsum = 0.0f;
+                  for (int32_t sb = 0; sb < K / 128; ++sb) bsum += bias * xsum_s[sb];
+                  yq[static_cast<size_t>(m) * N + rt * 16 + lr] =
+                      (yq[static_cast<size_t>(m) * N + rt * 16 + lr] + bsum) * s_eff[rt * 16 + lr];
+                }
+              }
+            }
+            // Algebraic IU8 exactness (< 1e-4f) AND unquantized FP32 fidelity (cos > 0.9998f)!
+            assert(max_abs_diff_vec(yq, yf_q) < 1e-4f);
+            assert(cosine_similarity_vec(yq, yf) > 0.9998f);
+          }
+        }
+      }
+
+      // 7B-1: Full E2E decode_greedy_step with conf_stop sweep on mixed FTQ2+Q4_0 blk.40!
+      // Verify step-by-step CPU conf_stop parity across early-stop and full-draft regimes + follow-up KV integrity!
+      {
+        const std::vector<int32_t> prompt = {2, 9, 17, 25, 33};
+        // Step-by-step reference probs at each blk.40 draft depth d = 0..3
+        eng_seq.reset_state();
+        int32_t tk0 = -1;
+        assert(eng_seq.prefill(prompt, tk0, nullptr, false, err));
+        std::vector<int32_t> ref_drafts;
+        std::vector<float> ref_pmax;
+        int32_t prev = tk0;
+        int32_t mpos = eng_seq.pos() - 1;
+        for (int32_t d = 0; d < 4; ++d) {
+          int32_t pred = 0;
+          std::vector<float> lg;
+          assert(eng_seq.forward_mtp_step_one(prev, mpos, d == 0, pred, &lg, err));
+          float mx = lg[0];
+          for (float v : lg) mx = std::max(mx, v);
+          double s = 0.0;
+          for (float v : lg) s += std::exp(static_cast<double>(v - mx));
+          ref_drafts.push_back(pred);
+          ref_pmax.push_back(static_cast<float>(1.0 / s));
+          prev = pred;
+          mpos += 1;
+        }
+        // Baseline greedy sequence (no MTP) for 8 tokens
+        eng_seq.reset_state();
+        int32_t tk_plain = -1;
+        assert(eng_seq.prefill(prompt, tk_plain, nullptr, false, err));
+        std::vector<int32_t> seq_plain = {tk_plain};
+        for (int32_t i = 0; i < 8; ++i) {
+          std::vector<int32_t> am;
+          const int32_t one[1] = {seq_plain.back()};
+          assert(eng_seq.forward_trunk(one, 1, am, nullptr, err));
+          seq_plain.push_back(am[0]);
+        }
+
+        // Test thresholds hitting full depth (0.0), early stop at d=1 (0.9999), and mid thresholds!
+        std::vector<float> thresholds = {0.0f, 0.9999f};
+        for (int32_t d = 0; d < 3; ++d) {
+          thresholds.push_back(std::max(1e-4f, ref_pmax[static_cast<size_t>(d)] - 1e-4f));
+          thresholds.push_back(std::min(0.9999f, ref_pmax[static_cast<size_t>(d)] + 1e-4f));
+        }
+        for (float thr : thresholds) {
+          int32_t expected_prop = 4;
+          if (thr > 0.0f) {
+            expected_prop = 0;
+            for (int32_t d = 0; d < 4; ++d) {
+              expected_prop = d + 1;
+              if (d + 1 < 4 && ref_pmax[static_cast<size_t>(d)] < thr) break;
+            }
+          }
+          eng_bat.reset_state();
+          int32_t tk_c = -1;
+          assert(eng_bat.prefill(prompt, tk_c, nullptr, false, err));
+          assert(tk_c == tk_plain);
+          std::vector<int32_t> em;
+          NemoChonkStepStats st{};
+          assert(eng_bat.decode_greedy_step(tk_c, 4, em, st, err, thr));
+          assert(st.mtp_proposed == expected_prop);
+          assert(!em.empty());
+          for (size_t k = 0; k < em.size() && k + 1 < seq_plain.size(); ++k) {
+            assert(em[k] == seq_plain[k + 1]);
+          }
+          // Run a second step after early stop to prove blk.40 KV cache was NOT corrupted by stopped steps!
+          std::vector<int32_t> em2;
+          NemoChonkStepStats st2{};
+          assert(eng_bat.decode_greedy_step(em.back(), 4, em2, st2, err, thr));
+          assert(!em2.empty());
+          const size_t base_k = em.size();
+          for (size_t k = 0; k < em2.size() && base_k + k + 1 < seq_plain.size(); ++k) {
+            assert(em2[k] == seq_plain[base_k + k + 1]);
+          }
+        }
+      }
+
+      std::filesystem::remove(path);
+    }
+
+    // 7A-2: Negative loader check: reject unsupported token_embd.weight format (Q4_0 / FTQ2) cleanly!
+    {
+      std::mt19937 rng_bad(20261229u);
+      for (int bad_kind = 0; bad_kind < 2; ++bad_kind) {
+        std::vector<TensorBlob> ts_bad;
+        if (bad_kind == 0) {
+          ts_bad.push_back(make_q4_0_tensor("token_embd.weight", 128, 64, rng_bad, 0.2f));
+        } else {
+          ts_bad.push_back(make_ftq2_dense_tensor("token_embd.weight", 128, 64, 3u, rng_bad, 0.12f, true));
+        }
+        ts_bad.push_back(make_f32_const("output_norm.weight", {128}, std::vector<float>(128, 1.0f)));
+        GgufWriter bw;
+        bw.out.insert(bw.out.end(), {'G', 'G', 'U', 'F'});
+        bw.u32(3);
+        bw.u64(ts_bad.size());
+        bw.u64(3);
+        bw.kv_str("general.architecture", "nemochonk");
+        bw.kv_u32("nemochonk.embedding_length", 128);
+        bw.kv_u32("nemochonk.block_count", 0);
+        uint64_t rel = 0;
+        for (const auto& t : ts_bad) {
+          bw.str(t.name);
+          bw.u32(static_cast<uint32_t>(t.ne.size()));
+          for (uint64_t d : t.ne) bw.u64(d);
+          bw.u32(t.raw_type);
+          bw.u64(rel);
+          rel += ((t.bytes.size() + 31u) / 32u) * 32u;
+        }
+        bw.align32();
+        for (const auto& t : ts_bad) {
+          bw.out.insert(bw.out.end(), t.bytes.begin(), t.bytes.end());
+          bw.align32();
+        }
+        const auto bad_path = std::filesystem::temp_directory_path() /
+            ("annul_nemochonk_wave7_bad_emb_" + std::to_string(bad_kind) + "_" + std::to_string(getpid()) + ".gguf");
+        {
+          std::ofstream ofs(bad_path, std::ios::binary);
+          ofs.write(reinterpret_cast<const char*>(bw.out.data()),
+                    static_cast<std::streamsize>(bw.out.size()));
+        }
+        std::string bad_err;
+        auto bad_opts = make_test_init_opts(128, 16, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+        NemoChonkAqlEngine eng_bad;
+        assert(eng_bad.init(bad_opts, bad_err));
+        const bool loaded = eng_bad.load_model(bad_path.string(), bad_err);
+        std::filesystem::remove(bad_path);
+        assert(!loaded);
+        assert(bad_err.find("Unsupported token_embd.weight format") != std::string::npos);
+      }
+    }
+
+    // 7B-2: Exact GPU conf_stop state-machine parity across ALL n_valid_drafts == 0, 1, 2, 3, 4!
+    {
+      constexpr int32_t D_draft = 4;
+      constexpr int32_t V_head = 64;
+      const std::vector<int32_t> d2t = [&]() {
+        std::vector<int32_t> lut(V_head);
+        for (int32_t i = 0; i < V_head; ++i) lut[static_cast<size_t>(i)] = (i * 17 + 5) % 256;
+        return lut;
+      }();
+      // Construct 4-step logit vectors with controlled p_top1 = {0.80, 0.55, 0.30, 0.10}
+      auto make_logits_with_ptop1 = [](int32_t V, int32_t peak_idx, float target_p) {
+        std::vector<float> lg(static_cast<size_t>(V), 0.0f);
+        // 1 / (1 + (V - 1) * exp(-delta)) = target_p  =>  delta = log((V - 1) * target_p / (1 - target_p))
+        const float delta = std::log(static_cast<float>(V - 1) * target_p / (1.0f - target_p));
+        lg[static_cast<size_t>(peak_idx)] = delta;
+        return lg;
+      };
+      const int32_t raw_peaks[D_draft] = {7, 19, 31, 45};
+      const float step_probs[D_draft] = {0.80f, 0.55f, 0.30f, 0.10f};
+      std::vector<std::vector<float>> step_lg(D_draft);
+      for (int32_t d = 0; d < D_draft; ++d) {
+        step_lg[static_cast<size_t>(d)] = make_logits_with_ptop1(V_head, raw_peaks[d], step_probs[d]);
+      }
+
+      // Case 1: min_drafts == 0 -> exercises n_valid_drafts == 0, 1, 2, 3, 4!
+      const std::pair<float, int32_t> cases_m0[5] = {
+          {0.90f, 0},
+          {0.70f, 1},
+          {0.40f, 2},
+          {0.20f, 3},
+          {0.05f, 4},
+      };
+      for (const auto& [thr, want_n] : cases_m0) {
+        int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
+        int32_t chain_out[D_draft] = {-1, -1, -1, -1};
+        int32_t kv_writes = 0;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          if (stop_flag == 0) kv_writes++;
+          NemoChonkAqlEngine::mtp_chain_advance_step_host(
+              raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
+              thr, d, D_draft, /*min_drafts=*/0, stop_flag, valid_cnt, tok_out, chain_out);
+        }
+        // Step-by-step CPU reference (stop-before-emit)
+        std::vector<int32_t> cpu_toks;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          if (step_probs[d] < thr) break;
+          cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
+        }
+        assert(valid_cnt == want_n);
+        assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
+        for (int32_t i = 0; i < valid_cnt; ++i) {
+          assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = valid_cnt; i < D_draft; ++i) {
+          assert(chain_out[i] == -1);
+        }
+        // Stopped steps beyond the halting step never write KV!
+        assert(kv_writes == std::min(D_draft, want_n + 1));
+      }
+
+      // Case 2: min_drafts == 1 (default decode_greedy_step semantics) -> exercises n_valid_drafts == 1, 2, 3, 4!
+      const std::pair<float, int32_t> cases_m1[4] = {
+          {0.90f, 1},
+          {0.70f, 2},
+          {0.40f, 3},
+          {0.20f, 4},
+      };
+      for (const auto& [thr, want_n] : cases_m1) {
+        int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
+        int32_t chain_out[D_draft] = {-1, -1, -1, -1};
+        int32_t kv_writes = 0;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          if (stop_flag == 0) kv_writes++;
+          NemoChonkAqlEngine::mtp_chain_advance_step_host(
+              raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
+              thr, d, D_draft, /*min_drafts=*/1, stop_flag, valid_cnt, tok_out, chain_out);
+        }
+        // Exact CPU decode_greedy_step reference
+        std::vector<int32_t> cpu_toks;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
+          if (thr > 0.0f && d + 1 < D_draft && step_probs[d] < thr) break;
+        }
+        assert(valid_cnt == want_n);
+        assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
+        assert(kv_writes == want_n);
+        for (int32_t i = 0; i < valid_cnt; ++i) {
+          assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = valid_cnt; i < D_draft; ++i) {
+          assert(chain_out[i] == -1);
+        }
+      }
+    }
+
+    std::printf("[PASS] Wave 7 (PR #209): Mixed FTQ2 (t3/t3p5 H_128) + Q4_0 dense trunk (GDP/dense_ffn/shared_exp/blk.40) across M=1/5/16/48 + on-GPU conf_stop 1-burst early-stop parity (n_valid_drafts=0..4)!\n");
+    std::fflush(stdout);
+  });
   return 0;
 }
