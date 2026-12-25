@@ -44,6 +44,10 @@ struct MockZeState {
   int fill_calls = 0;
   int exec_calls = 0;
   int fence_sync_calls = 0;
+  int indirect_access_calls = 0;
+  ze_kernel_indirect_access_flags_t last_indirect_flags = 0u;
+  ze_result_t force_indirect_rc = ZE_RESULT_SUCCESS;
+  bool reject_shared_indirect = false;
   uint32_t last_arg_count = 0;
   ze_group_count_t last_group_count{};
   bool fail_next_alloc = false;
@@ -258,6 +262,15 @@ ze_result_t mock_zeKernelSetArgumentValue(
   ++g_mock->last_arg_count;
   return ZE_RESULT_SUCCESS;
 }
+ze_result_t mock_zeKernelSetIndirectAccess(
+    ze_kernel_handle_t, ze_kernel_indirect_access_flags_t flags) {
+  ++g_mock->indirect_access_calls;
+  g_mock->last_indirect_flags = flags;
+  if (g_mock->reject_shared_indirect && (flags & ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED) != 0u) {
+    return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
+  return g_mock->force_indirect_rc;
+}
 ze_result_t mock_zeFenceCreate(
     ze_command_queue_handle_t, const ze_fence_desc_t*, ze_fence_handle_t* out) {
   *out = kMockFence;
@@ -303,6 +316,7 @@ ZeApiTable make_mock_api() {
   t.zeKernelDestroy = mock_zeKernelDestroy;
   t.zeKernelSetGroupSize = mock_zeKernelSetGroupSize;
   t.zeKernelSetArgumentValue = mock_zeKernelSetArgumentValue;
+  t.zeKernelSetIndirectAccess = mock_zeKernelSetIndirectAccess;
   t.zeFenceCreate = mock_zeFenceCreate;
   t.zeFenceDestroy = mock_zeFenceDestroy;
   t.zeFenceHostSynchronize = mock_zeFenceHostSynchronize;
@@ -363,11 +377,41 @@ void test_mock_pci_bdf_and_lifecycle() {
     assert(!rt.alloc_device_private(64u, fail_buf, err));
     assert(err.find("0x70000001") != std::string::npos);
 
-    // 5. Module load (.zebin native) + kernel discovery + pre-baked burst replay
+    // 5. Module load (.zebin native) + kernel discovery + indirect USM residency + pre-baked burst replay
     ZeModule mod{};
     std::vector<uint8_t> fake_zebin = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
     assert(rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod, err));
     assert(st.last_mod_format == ZE_MODULE_FORMAT_NATIVE);
+    assert(st.indirect_access_calls == 2);
+    assert(st.last_indirect_flags ==
+           (ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED));
+    // Verify hard error propagation, HOST|DEVICE fallback when SHARED is unsupported, and graceful ignore.
+    {
+      ZeModule mod_err{};
+      st.force_indirect_rc = ZE_RESULT_ERROR_INVALID_ARGUMENT;
+      assert(!rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod_err, err));
+      assert(err.find("zeKernelSetIndirectAccess") != std::string::npos);
+      assert(!mod_err.valid());
+
+      st.force_indirect_rc = ZE_RESULT_SUCCESS;
+      st.reject_shared_indirect = true;
+      const int calls_before = st.indirect_access_calls;
+      assert(rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod_err, err));
+      assert(mod_err.valid());
+      assert(st.indirect_access_calls == calls_before + 4);  // 2 kernels x (try full -> fallback HOST|DEVICE)
+      assert(st.last_indirect_flags ==
+             (ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE));
+      rt.destroy_module(mod_err);
+      st.reject_shared_indirect = false;
+
+      st.force_indirect_rc = ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+      assert(rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod_err, err));
+      assert(mod_err.valid());
+      rt.destroy_module(mod_err);
+      st.force_indirect_rc = ZE_RESULT_SUCCESS;
+    }
     const ZeKernelInfo* k0 = mod.find_kernel("k_muse_fitq2_prep_x");
     const ZeKernelInfo* k1 = mod.find_kernel("k_muse_fitq2_t3_dpas32");
     assert(k0 != nullptr && k1 != nullptr);

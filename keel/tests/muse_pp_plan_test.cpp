@@ -108,6 +108,92 @@ int main() {
   assert(!pp_cohort_wants_resume_taps(false, true, cohort_all, synced_012));
   assert(!pp_cohort_wants_resume_taps(true, true, cohort_empty, synced_012));
 
+  // 8. PP=3 ([0,18), [18,36), [36,52)) + recurrent loop sidecar [24,28) passes=4.
+  {
+    std::string lerr;
+    assert(classify_pp_loop_span(0, 18, 24, 28, 4, &lerr) == PpLoopOwnership::None);
+    assert(classify_pp_loop_span(18, 36, 24, 28, 4, &lerr) == PpLoopOwnership::Owned);
+    assert(classify_pp_loop_span(36, 52, 24, 28, 4, &lerr) == PpLoopOwnership::None);
+    // Exact boundary ownership succeeds.
+    assert(classify_pp_loop_span(18, 36, 18, 22, 4, &lerr) == PpLoopOwnership::Owned);
+    assert(classify_pp_loop_span(18, 36, 32, 36, 4, &lerr) == PpLoopOwnership::Owned);
+    // Straddling boundaries fail loudly with diagnostic.
+    lerr.clear();
+    assert(classify_pp_loop_span(0, 18, 16, 20, 4, &lerr) == PpLoopOwnership::Straddling);
+    assert(lerr.find("straddles PP stage layer range") != std::string::npos);
+    lerr.clear();
+    assert(classify_pp_loop_span(18, 36, 34, 38, 4, &lerr) == PpLoopOwnership::Straddling);
+    assert(lerr.find("straddles PP stage layer range") != std::string::npos);
+
+    // Stage 0 [0,18): 18 local visits 0..17, out-of-stage returns -1.
+    assert(compute_stage_loop_visit_idx(0, 18, false, 24, 28, 1, 0, 0) == 0);
+    assert(compute_stage_loop_visit_idx(0, 18, false, 24, 28, 1, 17, 0) == 17);
+    assert(compute_stage_loop_visit_idx(0, 18, false, 24, 28, 1, 18, 0) == -1);
+
+    // Stage 1 [18,36) owning loop [24,28) passes=4: 18 + 3*4 = 30 local visits.
+    // Pre-loop 18..23 -> 0..5, loop 24..27 x 4 -> 6..21, post-loop 28..35 -> 22..29.
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 18, 0) == 0);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 23, 0) == 5);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 24, 1) == 6);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 27, 1) == 9);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 24, 2) == 10);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 27, 4) == 21);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 28, 0) == 22);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 35, 0) == 29);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 17, 0) == -1);
+    assert(compute_stage_loop_visit_idx(18, 36, true, 24, 28, 4, 36, 0) == -1);
+    assert(compute_stage_first_post_loop_vi(18, true, 24, 28, 4) == 22);
+
+    // Stage 2 [36,52): 16 local visits 0..15.
+    assert(compute_stage_loop_visit_idx(36, 52, false, 24, 28, 1, 36, 0) == 0);
+    assert(compute_stage_loop_visit_idx(36, 52, false, 24, 28, 1, 51, 0) == 15);
+    assert(compute_stage_loop_visit_idx(36, 52, false, 24, 28, 1, 35, 0) == -1);
+  }
+
+  // 9. DFlash-2 --dflash-live-tail prefill commit plan (Drafter::Starts after PP clone/rewind).
+  {
+    // Exact continuation with live-tail discard: advances df_from to chunk_start and commits with skipped.
+    const auto p_sync = resolve_dflash_prefill_commit(
+        /*df_ctx_pos=*/1000, /*df_from=*/0, /*slot_pos=*/2512, /*chunk_n=*/512, /*skipped=*/1000, /*in_reach=*/true);
+    assert(p_sync.action == DFlashPrefillCommitAction::Commit);
+    assert(p_sync.next_df_ctx_pos == 1000 && p_sync.next_df_from == 2000 && p_sync.commit_skipped == 1000);
+
+    // Drafter::Starts after pp_ipc_clone_slot(..., need_df=false): Stage 2 has df_ctx_pos=0, skipped>0.
+    // Must start a clean fresh window at chunk_start = slot_pos - chunk_n with commit_skipped=0 (no 503!).
+    const auto p_clone = resolve_dflash_prefill_commit(
+        /*df_ctx_pos=*/0, /*df_from=*/0, /*slot_pos=*/3512, /*chunk_n=*/512, /*skipped=*/2000, /*in_reach=*/false);
+    assert(p_clone.action == DFlashPrefillCommitAction::Commit);
+    assert(p_clone.next_df_ctx_pos == 3000 && p_clone.next_df_from == 3000 && p_clone.commit_skipped == 0);
+
+    // Unsynced rewind (df_ctx_pos < reuse) with live-tail discard (skipped > 0) even if in_reach=true.
+    const auto p_rewind = resolve_dflash_prefill_commit(
+        /*df_ctx_pos=*/400, /*df_from=*/0, /*slot_pos=*/2512, /*chunk_n=*/512, /*skipped=*/1000, /*in_reach=*/true);
+    assert(p_rewind.action == DFlashPrefillCommitAction::Commit);
+    assert(p_rewind.next_df_ctx_pos == 2000 && p_rewind.next_df_from == 2000 && p_rewind.commit_skipped == 0);
+
+    // Unsynced without discard (skipped == 0) while old window still in reach -> skip commit cleanly.
+    const auto p_skip = resolve_dflash_prefill_commit(
+        /*df_ctx_pos=*/400, /*df_from=*/0, /*slot_pos=*/900, /*chunk_n=*/100, /*skipped=*/0, /*in_reach=*/true);
+    assert(p_skip.action == DFlashPrefillCommitAction::Skip);
+
+    // Overshoot invariant violation (df_ctx_pos + skipped > chunk_start) -> hard Error.
+    const auto p_err = resolve_dflash_prefill_commit(
+        /*df_ctx_pos=*/1500, /*df_from=*/0, /*slot_pos=*/2512, /*chunk_n=*/512, /*skipped=*/1000, /*in_reach=*/true);
+    assert(p_err.action == DFlashPrefillCommitAction::Error);
+  }
+
+  // 10. PP stage failure attribution prefers real root-cause error over peer abort cascade.
+  {
+    const std::vector<bool> ok3 = {true, false, false};
+    const std::vector<std::string> errs3 = {"", "", "DFlash prefix changed during PP prefill"};
+    const std::string msg = format_pp_stage_failure("PP stage", ok3, errs3);
+    assert(msg == "PP stage 2: DFlash prefix changed during PP prefill");
+
+    const std::vector<std::string> empty_errs = {"", "", ""};
+    assert(format_pp_stage_failure("PP stage", ok3, empty_errs) == "PP stage 1: aborted by peer stage");
+    assert(format_pp_stage_failure("PP stage", {true, true, true}, empty_errs).empty());
+  }
+
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;
