@@ -4732,9 +4732,21 @@ class MuseScheduler {
     return false;
   }
 
+  struct DeferredDraftRewind {
+    int32_t sid = -1;
+    int32_t n = 0;
+    bool finished = false;
+  };
+
   // Hands a request the words its draft wrote, up to its end or to the first its tool rule refuses, and takes the rest
   // of the `rows` it wrote back off the page. A page then holds every word given but the last. Returns how many it took.
-  int32_t accept_drafted(int32_t sid, std::span<const int32_t> toks, int32_t rows) {
+  // When `deferred_rewinds` is non-null (e.g. inside an active PP cohort ring callback while peer stages still hold
+  // in-flight RPCs / pending KvTreeCompact64), non-zero rewinds are recorded for replay after the ring joins.
+  int32_t accept_drafted(
+      int32_t sid,
+      std::span<const int32_t> toks,
+      int32_t rows,
+      std::vector<DeferredDraftRewind>* deferred_rewinds = nullptr) {
     const auto job = slots_[static_cast<size_t>(sid)].job;
     int32_t taken = 0;
     bool finished = false;
@@ -4744,9 +4756,14 @@ class MuseScheduler {
       finished = accept_generated_token(sid, t);
       if (finished) break;
     }
-    if (!engine_.rewind_slot(sid, rows - taken) && !finished) {
-      engine_.reset_slot(sid);
-      fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+    const int32_t rewind_n = rows - taken;
+    if (rewind_n != 0) {
+      if (deferred_rewinds != nullptr) {
+        deferred_rewinds->push_back(DeferredDraftRewind{sid, rewind_n, finished});
+      } else if (!engine_.rewind_slot(sid, rewind_n) && !finished) {
+        engine_.reset_slot(sid);
+        fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+      }
     }
     return taken;
   }
@@ -6146,6 +6163,7 @@ class MuseScheduler {
               const int32_t df_ring_rounds =
                   (n_prefill_df > 0) ? (has_warm_prefilling_job() ? 1 : 4) : 8;
               int64_t ring_toks = 0;
+              std::vector<DeferredDraftRewind> deferred_rewinds;
               const auto df_ring_cb =
                   [&](size_t,
                       std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> creqs,
@@ -6162,9 +6180,16 @@ class MuseScheduler {
                       static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                   total_draft_accepted_.fetch_add(
                       static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                  total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count);
+                  const size_t prev_deferred = deferred_rewinds.size();
+                  total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count, &deferred_rewinds);
+                  if (deferred_rewinds.size() > prev_deferred) {
+                    cohort_alive = false;
+                  }
                   if (cancel_slot_job_if_requested(sid)) {
                     cohort_alive = false;
+                    continue;
+                  }
+                  if (deferred_rewinds.size() > prev_deferred) {
                     continue;
                   }
                   auto& sl = slots_[static_cast<size_t>(sid)];
@@ -6196,6 +6221,16 @@ class MuseScheduler {
               };
               ok = engine_.run_pp_dflash2_cohort_ring(
                   tree_reqs, sv, df_ring_rounds, tgt_bucket, df_ring_cb, ring_toks, gerr);
+              // Replay any non-zero draft rewinds ONLY after all PP worker threads have joined and
+              // all non-tail KvTreeCompact64 RPCs have completed so stage positions stay coherent.
+              if (ok) {
+                for (const auto& dr : deferred_rewinds) {
+                  if (!engine_.rewind_slot(dr.sid, dr.n) && !dr.finished) {
+                    engine_.reset_slot(dr.sid);
+                    fail_slot_job(dr.sid, 503, "a draft left the page out of step with its words");
+                  }
+                }
+              }
               if (ok && ring_toks > 0 && n_prefill_df > 0) {
                 decode_steps_since_prefill_ = kColdPrefillDecodeStride;
               }

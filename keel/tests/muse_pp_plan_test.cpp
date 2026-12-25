@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Annul Contributors
 
+#include "kps/keel/muse_pp_ipc.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 int main() {
@@ -421,6 +424,84 @@ int main() {
         assert(sum_s1.emitted_tokens[i] == sum_s2.emitted_tokens[i]);
       }
     }
+  }
+
+  // 10. PpIpcCoordinator per-stage mutex serialization under concurrent call() + call_parallel()
+  //     (regression for concurrent RewindSlot / RunForward race causing ack_seq != seq timeout).
+  {
+    std::vector<MusePpStageSpec> ipc_stages;
+    std::string ipc_err;
+    assert(build_pp_stage_specs(
+        {"05:00.0", "09:00.0", "86:00.0"}, {24, 14, 14}, 52, df_taps, /*has_dflash2=*/true, ipc_stages, ipc_err));
+    PpIpcCoordinator coord;
+    assert(coord.init_shm(ipc_stages, /*dim=*/64, /*max_batch=*/32, /*max_logit_rows=*/16,
+                          /*vocab_size=*/128, /*max_slots=*/8, /*tree_plan_bytes=*/128,
+                          /*max_draft_rows=*/16, ipc_err));
+    std::atomic<bool> stop_workers{false};
+    std::atomic<uint64_t> total_handled{0};
+    std::vector<std::thread> mock_workers;
+    for (int32_t si = 0; si < 3; ++si) {
+      mock_workers.emplace_back([&, si]() {
+        PpWorkerControl* c = coord.ctrl(si);
+        uint32_t last = 0u;
+        while (!stop_workers.load(std::memory_order_acquire)) {
+          const uint32_t seq = c->cmd_seq.load(std::memory_order_acquire);
+          if (seq != last) {
+            assert(seq == last + 1u);
+            c->ok = 1;
+            last = seq;
+            c->ack_seq.store(seq, std::memory_order_release);
+            pp_futex_wake_one(&c->ack_seq);
+            total_handled.fetch_add(1u, std::memory_order_relaxed);
+          } else {
+            pp_cpu_relax();
+          }
+        }
+      });
+    }
+
+    std::atomic<bool> any_fail{false};
+    constexpr int kRounds = 120;
+    std::vector<std::thread> callers;
+    // 3 per-stage threads firing RunForward + 1 concurrent thread firing RewindSlot call_parallel(0,1,2)
+    // plus 1 concurrent thread firing reverse-order call_parallel(2,1,0) to prove zero ABBA deadlock!
+    for (int32_t si = 0; si < 3; ++si) {
+      callers.emplace_back([&, si]() {
+        std::string cerr;
+        for (int r = 0; r < kRounds; ++r) {
+          if (!coord.call(si, PpIpcOpcode::RunForward, 2000u, cerr)) {
+            any_fail.store(true, std::memory_order_release);
+            break;
+          }
+        }
+      });
+    }
+    callers.emplace_back([&]() {
+      const int32_t fwd[3] = {0, 1, 2};
+      std::string cerr;
+      for (int r = 0; r < kRounds; ++r) {
+        if (!coord.call_parallel(fwd, PpIpcOpcode::RewindSlot, 2000u, cerr)) {
+          any_fail.store(true, std::memory_order_release);
+          break;
+        }
+      }
+    });
+    callers.emplace_back([&]() {
+      const int32_t rev[3] = {2, 1, 0};
+      std::string cerr;
+      for (int r = 0; r < kRounds; ++r) {
+        if (!coord.call_parallel(rev, PpIpcOpcode::KvTreeCompact64, 2000u, cerr)) {
+          any_fail.store(true, std::memory_order_release);
+          break;
+        }
+      }
+    });
+    for (auto& t : callers) t.join();
+    stop_workers.store(true, std::memory_order_release);
+    for (auto& w : mock_workers) w.join();
+    assert(!any_fail.load(std::memory_order_acquire));
+    assert(total_handled.load(std::memory_order_acquire) == static_cast<uint64_t>(3 * kRounds + 3 * kRounds + 3 * kRounds));
+    coord.shutdown();
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
