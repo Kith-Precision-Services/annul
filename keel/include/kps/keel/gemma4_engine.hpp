@@ -105,7 +105,7 @@ struct Gemma4TailItem {
 struct Gemma4ForwardResult {
   std::vector<float> last_hidden;     // [hidden_size] post-final_norm hidden state
   std::vector<float> logits;          // [vocab_size] softcapped logits (if compute_logits)
-  std::array<float, 26> choice_logits{};
+  std::array<float, kMaxChoiceOptions> choice_logits{};
   float choice_tau = 1.0f;
   int32_t argmax_token = -1;
   int32_t loop_passes_used = 1;
@@ -575,14 +575,16 @@ class Gemma4Engine {
 #endif
     }
 
-    // Load optional choice_lm head.
+    // Load optional choice_lm head (legacy [26, H] or extended [26..=64, H]).
     if (const auto* e_tv = archive.find_tensor("choice_lm.e_letters")) {
-      if (e_tv->shape.size() != 2u || e_tv->shape[0] != 26u ||
+      if (e_tv->shape.size() != 2u || e_tv->shape[0] < kLegacyChoiceOptions ||
+          e_tv->shape[0] > kMaxChoiceOptions ||
           e_tv->shape[1] != static_cast<uint64_t>(arch_.hidden_size)) {
         err = "choice_lm.e_letters shape mismatch";
         return false;
       }
       if (!e_tv->read_f32(choice_e_letters_, err)) return false;
+      choice_e_letters_rows_ = static_cast<size_t>(e_tv->shape[0]);
       has_choice_lm_ = true;
       vram_.device_choice_bytes += choice_e_letters_.size() * sizeof(float);
       if (const auto* tau_tv = archive.find_tensor("choice_lm.log_tau")) {
@@ -1008,6 +1010,7 @@ class Gemma4Engine {
   }
   [[nodiscard]] Gemma4BackendKind active_backend() const noexcept { return active_backend_; }
   [[nodiscard]] bool has_choice_lm() const noexcept { return has_choice_lm_; }
+  [[nodiscard]] size_t choice_e_letters_rows() const noexcept { return choice_e_letters_rows_; }
   [[nodiscard]] bool has_choice_span() const noexcept { return choice_span_.active; }
   [[nodiscard]] bool has_xval_num() const noexcept { return xval_num_.active; }
   [[nodiscard]] bool has_compare_facts() const noexcept { return compare_facts_on_; }
@@ -1152,7 +1155,7 @@ class Gemma4Engine {
 
   bool score_choice_letters(
       const float* hidden_f32,
-      std::array<float, 26>& out_logits,
+      std::array<float, kMaxChoiceOptions>& out_logits,
       float& out_tau,
       std::string& err,
       const float* h_tail = nullptr,
@@ -1167,7 +1170,8 @@ class Gemma4Engine {
     const int32_t h = arch_.hidden_size;
     const float cap = arch_.final_logit_softcapping;
     out_tau = choice_tau_;
-    std::array<float, 26> s_raw{};
+    out_logits.fill(0.0f);
+    std::array<float, kMaxChoiceOptions> s_raw{};
     const bool use_span =
         (choice_span_.active && h_tail != nullptr && tail_k > 0u &&
          opt_spans != nullptr && n_opt_spans > 0u);
@@ -1176,9 +1180,17 @@ class Gemma4Engine {
                                    options_start, s_raw, err)) {
         return false;
       }
+      // Pure-span fallback when option count exceeds legacy [26, H] e_letters rows.
+      if (n_opt_spans > choice_e_letters_rows_) {
+        for (size_t c = 0u; c < n_opt_spans; ++c) {
+          out_logits[c] = s_raw[c] / choice_tau_;
+        }
+        return true;
+      }
     }
-    for (int32_t c = 0; c < 26; ++c) {
-      const float* er = choice_e_letters_.data() + static_cast<size_t>(c) * static_cast<size_t>(h);
+    const size_t n_lm = std::min(choice_e_letters_rows_, kMaxChoiceOptions);
+    for (size_t c = 0u; c < n_lm; ++c) {
+      const float* er = choice_e_letters_.data() + c * static_cast<size_t>(h);
       double acc = 0.0;
       for (int32_t d = 0; d < h; ++d) {
         acc += static_cast<double>(hidden_f32[d]) * static_cast<double>(er[d]);
@@ -1187,10 +1199,10 @@ class Gemma4Engine {
       if (cap > 0.0f) {
         z = cap * std::tanh(z / cap);
       }
-      if (use_span && static_cast<size_t>(c) < n_opt_spans) {
-        z += choice_span_.g_span * s_raw[static_cast<size_t>(c)];
+      if (use_span && c < n_opt_spans) {
+        z += choice_span_.g_span * s_raw[c];
       }
-      out_logits[static_cast<size_t>(c)] = z / choice_tau_;
+      out_logits[c] = z / choice_tau_;
     }
     return true;
   }
@@ -1260,8 +1272,8 @@ class Gemma4Engine {
         (choice_span_.active && compute_choice && choice_spans != nullptr && n_choice_spans > 0u);
     size_t options_start = n_tokens;
     if (use_span) {
-      if (n_choice_spans > 26u) {
-        err = "Gemma4Engine: choice_spans count exceeds 26";
+      if (n_choice_spans > kMaxChoiceOptions) {
+        err = "Gemma4Engine: choice_spans count exceeds " + std::to_string(kMaxChoiceOptions);
         return false;
       }
       for (size_t k = 0u; k < n_choice_spans; ++k) {
@@ -5567,6 +5579,7 @@ class Gemma4Engine {
   int32_t upper_loop_g_res_len_ = 0;
 
   bool has_choice_lm_ = false;
+  size_t choice_e_letters_rows_ = 0u;
   std::vector<float> choice_e_letters_;
   float choice_tau_ = 1.0f;
   ChoiceSpanWeights choice_span_{};

@@ -32,6 +32,14 @@ namespace kps::keel::gemma4 {
 inline constexpr int32_t kChoiceSpanRank = 256;
 inline constexpr int32_t kXvalNumFeats = 4;
 inline constexpr char kXvalSpecialSentinel = '\x01';
+inline constexpr size_t kLegacyChoiceOptions = 26u;
+inline constexpr size_t kMaxChoiceOptions = 64u;
+inline constexpr std::string_view kChoiceOptionLabels =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@#";
+
+[[nodiscard]] inline char choice_option_label(size_t idx) noexcept {
+  return kChoiceOptionLabels[idx];
+}
 
 struct Gemma4ChoiceSpan {
   uint32_t start = 0u;
@@ -127,6 +135,72 @@ struct NumericSpan {
   double value = 0.0;
 };
 
+// Return true if `low` is a clean attached unit suffix allowed right after a numeric literal
+// in `scan_numeric_spans` (`212ms`, `48h`, `14d`, `10k`, `2.5x`, `50MB`, `1.5GB`, etc.).
+inline bool is_clean_attached_unit_suffix(std::string_view low) noexcept {
+  static constexpr std::string_view kSuffixes[] = {
+      "ms", "msec", "msecs", "s",  "sec", "secs", "min", "mins", "h",   "hr",
+      "hrs", "d",   "day",   "days", "w", "wk",   "wks", "mo",   "yr",  "yrs",
+      "b",  "kb",   "kib",   "mb", "mib", "gb",   "gib", "tb",   "tib", "k",
+      "m",  "x",    "pp",    "bps", "pct",
+  };
+  for (const auto s : kSuffixes) {
+    if (low == s) return true;
+  }
+  return false;
+}
+
+// Scan an integer digit run starting at `d0`, consuming strict thousands separators (`,DDD`
+// not followed by another digit, only when the leading group has 1..=3 digits).
+inline std::pair<size_t, bool> scan_digits_with_commas(std::string_view s, size_t d0) noexcept {
+  const size_t n = s.size();
+  size_t j = d0;
+  while (j < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j]))) {
+    ++j;
+  }
+  const size_t first_len = j - d0;
+  bool has_comma = false;
+  if (first_len >= 1u && first_len <= 3u) {
+    while (j + 4u <= n && s[j] == ',' &&
+           wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 1u])) &&
+           wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 2u])) &&
+           wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 3u])) &&
+           (j + 4u >= n ||
+            !wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 4u])))) {
+      has_comma = true;
+      j += 4u;
+    }
+  }
+  return {j, has_comma};
+}
+
+inline bool parse_f64_strip_commas(std::string_view slice, bool has_comma, double& out) {
+  std::string buf;
+  if (!has_comma) {
+    buf.assign(slice);
+  } else {
+    buf.reserve(slice.size());
+    for (char c : slice) {
+      if (c != ',') buf.push_back(c);
+    }
+  }
+  char* parse_end = nullptr;
+  const double v = std::strtod(buf.c_str(), &parse_end);
+  if (parse_end != buf.c_str() + buf.size() || !std::isfinite(v)) return false;
+  out = v;
+  return true;
+}
+
+inline std::string ascii_lower_w2(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                         : static_cast<char>(c));
+  }
+  return out;
+}
+
 // Pure ASCII deterministic numeric scanner matching Rust `wave2.rs::scan_numeric_spans`.
 [[nodiscard]] inline std::vector<NumericSpan> scan_numeric_spans(std::string_view text) {
   const size_t n = text.size();
@@ -171,10 +245,7 @@ struct NumericSpan {
       continue;
     }
 
-    size_t j = d0;
-    while (j < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(text[j]))) {
-      ++j;
-    }
+    auto [j, has_comma] = scan_digits_with_commas(text, d0);
     if (j < n && text[j] == '.' && j + 1u < n &&
         wave2_detail::is_ascii_digit(static_cast<unsigned char>(text[j + 1u]))) {
       ++j;
@@ -185,25 +256,41 @@ struct NumericSpan {
     const size_t end = j;
 
     bool ok_right = true;
+    size_t advance_to = end;
     if (end < n) {
       const unsigned char nxt = static_cast<unsigned char>(text[end]);
-      if (wave2_detail::is_ascii_alnum_or_underscore(nxt)) {
+      if (nxt == '_') {
         ok_right = false;
       } else if (nxt == '.' && end + 1u < n &&
                  wave2_detail::is_ascii_digit(static_cast<unsigned char>(text[end + 1u]))) {
         ok_right = false;
+      } else if ((nxt >= 'A' && nxt <= 'Z') || (nxt >= 'a' && nxt <= 'z')) {
+        size_t u_end = end;
+        while (u_end < n) {
+          const unsigned char uc = static_cast<unsigned char>(text[u_end]);
+          if ((uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z')) ++u_end;
+          else break;
+        }
+        const std::string u_low = ascii_lower_w2(text.substr(end, u_end - end));
+        const bool boundary_ok =
+            u_end >= n ||
+            !wave2_detail::is_ascii_alnum_or_underscore(static_cast<unsigned char>(text[u_end]));
+        if (boundary_ok && is_clean_attached_unit_suffix(u_low)) {
+          advance_to = u_end;
+        } else {
+          ok_right = false;
+          advance_to = u_end;
+        }
       }
     }
     if (ok_right && end > start && (end - start) <= 64u) {
-      std::string buf(text.substr(start, end - start));
-      char* parse_end = nullptr;
-      const double v = std::strtod(buf.c_str(), &parse_end);
-      if (parse_end == buf.c_str() + buf.size() && std::isfinite(v)) {
+      double v = 0.0;
+      if (parse_f64_strip_commas(text.substr(start, end - start), has_comma, v)) {
         out.push_back({start, end, (v == 0.0) ? 0.0 : v});
       }
-      i = end;
+      i = advance_to;
     } else {
-      i = std::max(end, start + 1u);
+      i = std::max(advance_to, start + 1u);
     }
   }
   return out;
@@ -383,7 +470,7 @@ struct NumericSpan {
     size_t n_tokens,
     size_t n_options,
     const float* const* mm_embeds = nullptr) {
-  if (n_tokens == 0u || n_options == 0u || n_options > 26u) return {};
+  if (n_tokens == 0u || n_options == 0u || n_options > kMaxChoiceOptions) return {};
   const auto pieces = token_ids_to_pieces(tok, token_ids, n_tokens, mm_embeds);
   std::string concat;
   std::vector<std::pair<size_t, size_t>> tok_ranges;
@@ -396,7 +483,7 @@ struct NumericSpan {
   std::vector<std::pair<size_t, size_t>> byte_spans;
   byte_spans.reserve(n_options);
   for (size_t k = 0u; k < n_options; ++k) {
-    const std::string marker = std::string("\n") + static_cast<char>('A' + k) + ") ";
+    const std::string marker = std::string("\n") + choice_option_label(k) + ") ";
     const size_t mpos = concat.find(marker, cursor);
     if (mpos == std::string::npos) return {};
     const size_t opt_start = mpos + 1u;  // start at `A) ...`
@@ -445,12 +532,12 @@ inline void apply_xval_num_host(
     const Gemma4ChoiceSpan* opt_spans,
     size_t n_opts,
     size_t options_start,
-    std::array<float, 26>& out_s_raw,
+    std::array<float, kMaxChoiceOptions>& out_s_raw,
     std::string& err) {
   out_s_raw.fill(0.0f);
   if (!cs.active || n_opts == 0u) return true;
-  if (n_opts > 26u) {
-    err = "choice_span: option count exceeds 26";
+  if (n_opts > kMaxChoiceOptions) {
+    err = "choice_span: option count exceeds " + std::to_string(kMaxChoiceOptions);
     return false;
   }
   if (!h_tail || tail_k == 0u || hidden_size <= 0 || !opt_spans) {
@@ -718,14 +805,14 @@ inline bool parse_num_and_unit(std::string_view s, size_t start, bool allow_lead
   const size_t num_start = i;
   if (i < n && s[i] == '-') ++i;
   const size_t d0 = i;
-  while (i < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[i]))) ++i;
-  if (i == d0) return false;
-  if (i < n && s[i] == '.' && i + 1u < n &&
-      wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[i + 1u]))) {
-    ++i;
-    while (i < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[i]))) ++i;
+  auto [j, has_comma] = scan_digits_with_commas(s, d0);
+  if (j == d0) return false;
+  if (j < n && s[j] == '.' && j + 1u < n &&
+      wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 1u]))) {
+    ++j;
+    while (j < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j]))) ++j;
   }
-  const size_t num_end = i;
+  const size_t num_end = j;
   if (num_end < n) {
     const unsigned char nxt = static_cast<unsigned char>(s[num_end]);
     if (nxt == '.' && num_end + 1u < n &&
@@ -739,10 +826,9 @@ inline bool parse_num_and_unit(std::string_view s, size_t start, bool allow_lead
     if (nxt == '_') return false;
   }
   if (num_end <= num_start || (num_end - num_start) > 64u) return false;
-  std::string buf(s.substr(num_start, num_end - num_start));
-  char* parse_end = nullptr;
-  const double val = std::strtod(buf.c_str(), &parse_end);
-  if (parse_end != buf.c_str() + buf.size() || !std::isfinite(val) || std::fabs(val) >= 1e15) {
+  double val = 0.0;
+  if (!parse_f64_strip_commas(s.substr(num_start, num_end - num_start), has_comma, val) ||
+      std::fabs(val) >= 1e15) {
     return false;
   }
   out_val = (val == 0.0) ? 0.0 : val;
@@ -813,7 +899,8 @@ inline std::pair<std::string, std::vector<std::string>> extract_preceding_key(
   while (clause_start > 0u) {
     const char c = s[clause_start - 1u];
     if (c == '\n' || c == '\r' || c == ',' || c == ';' || c == '?' || c == '!' ||
-        c == '|' || c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == '"') {
+        c == '|' || c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == '"' ||
+        c == ')' || c == '=') {
       break;
     }
     if (c == '.' && clause_start < s.size() &&
@@ -867,9 +954,25 @@ inline std::pair<std::string, std::vector<std::string>> extract_preceding_key(
   return {normalize_display_key(phrase), key_tokens(phrase, is_threshold)};
 }
 
+inline bool is_unlabeled_calendar_year(const std::vector<std::string>& tokens, double value,
+                                       Unit unit) noexcept {
+  if (unit.family != UnitFamily::None) return false;
+  if (value < 2020.0 || value > 2035.0 || std::floor(value) != value) return false;
+  for (const auto& t : tokens) {
+    if (t == "year" || t == "years" || t == "yr" || t == "yrs" ||
+        t == "date" || t == "dates" || t == "fy") {
+      return false;
+    }
+  }
+  return true;
+}
+
 inline void push_measurement(std::vector<Measurement>& out, std::string norm_key,
                              std::vector<std::string> tokens, double value, Unit unit) {
-  if (out.size() >= 64u || norm_key.empty() || tokens.empty()) return;
+  if (out.size() >= 64u || norm_key.empty() || tokens.empty() ||
+      is_unlabeled_calendar_year(tokens, value, unit)) {
+    return;
+  }
   out.push_back({std::move(norm_key), std::move(tokens), value, unit});
 }
 
@@ -1124,7 +1227,9 @@ inline void extract_thresholds_from_text(std::string_view text, std::vector<Thre
         Unit u{};
         size_t end = 0u;
         if (parse_num_and_unit(line, after, true, v, u, end)) {
-          out.push_back({std::move(norm_key), std::move(tokens), op, v, u});
+          if (!is_unlabeled_calendar_year(tokens, v, u)) {
+            out.push_back({std::move(norm_key), std::move(tokens), op, v, u});
+          }
           p = end;
           continue;
         }
@@ -1387,10 +1492,270 @@ inline std::string strip_option_examples(std::string_view desc) {
   return out;
 }
 
+inline std::string format_fixed(double v, int dp) {
+  const double val = (std::fabs(v) < 1e-12) ? 0.0 : v;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.*f", dp, val);
+  std::string s(buf);
+  if (!s.empty() && s[0] == '-') {
+    bool all_zero = true;
+    for (size_t i = 1u; i < s.size(); ++i) {
+      if (s[i] != '0' && s[i] != '.') {
+        all_zero = false;
+        break;
+      }
+    }
+    if (all_zero) return s.substr(1u);
+  }
+  return s;
+}
+
+inline std::string format_signed_1dp_pct(double v) {
+  if (std::fabs(v) < 0.05) return "0.0%";
+  const std::string s = format_fixed(std::fabs(v), 1);
+  return (v > 0.0) ? ("+" + s + "%") : ("-" + s + "%");
+}
+
+inline std::string format_signed_trim_dp(double v, int dp) {
+  if (std::fabs(v) < 1e-9) return "0";
+  std::string s = format_fixed(std::fabs(v), dp);
+  if (s.find('.') != std::string::npos) {
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+  }
+  if (s == "0") return s;
+  return (v > 0.0) ? ("+" + s) : ("-" + s);
+}
+
+enum class CohortSide : uint8_t { Base = 0, Cand = 1 };
+
+inline bool role_side(std::string_view tok, CohortSide& out) noexcept {
+  if (tok == "baseline" || tok == "control" || tok == "prior" || tok == "previous") {
+    out = CohortSide::Base;
+    return true;
+  }
+  if (tok == "canary" || tok == "current" || tok == "treatment" || tok == "new") {
+    out = CohortSide::Cand;
+    return true;
+  }
+  return false;
+}
+
+inline bool classify_cohort_role(const std::vector<std::string>& tokens, CohortSide& out_side,
+                                 std::string& out_role, std::string& out_metric_key) {
+  bool found = false;
+  size_t r_idx = 0u;
+  CohortSide side = CohortSide::Base;
+  for (size_t i = 0u; i < tokens.size(); ++i) {
+    CohortSide s{};
+    if (role_side(tokens[i], s)) {
+      if (found) return false;
+      found = true;
+      r_idx = i;
+      side = s;
+    }
+  }
+  if (!found) return false;
+  std::string key;
+  for (size_t i = 0u; i < tokens.size(); ++i) {
+    if (i == r_idx) continue;
+    if (!key.empty()) key.push_back('_');
+    key.append(tokens[i]);
+  }
+  if (key.empty()) return false;
+  out_side = side;
+  out_role = tokens[r_idx];
+  out_metric_key = std::move(key);
+  return true;
+}
+
+inline bool convert_pair_units(const Measurement& base, const Measurement& cand, double& out_base_v,
+                               double& out_cand_v, Unit& out_unit) noexcept {
+  if (base.unit.family == cand.unit.family) {
+    out_base_v = base.value;
+    out_cand_v = cand.value * (cand.unit.scale / base.unit.scale);
+    out_unit = base.unit;
+    return true;
+  }
+  const Unit pct_u{UnitFamily::Pct, 0.01, "%"};
+  if (base.unit.family == UnitFamily::Pct && cand.unit.family == UnitFamily::None &&
+      cand.value >= 0.0 && cand.value <= 1.0) {
+    out_base_v = base.value;
+    out_cand_v = cand.value * 100.0;
+    out_unit = pct_u;
+    return true;
+  }
+  if (base.unit.family == UnitFamily::None && cand.unit.family == UnitFamily::Pct &&
+      base.value >= 0.0 && base.value <= 1.0) {
+    out_base_v = base.value * 100.0;
+    out_cand_v = cand.value;
+    out_unit = pct_u;
+    return true;
+  }
+  return false;
+}
+
+inline void emit_pair_delta(const std::string& metric_key, const std::string& base_role,
+                            double base_v, const std::string& cand_role, double cand_v,
+                            Unit eff_unit, bool fixed_4dp, std::set<std::string>& facts) {
+  const double diff = cand_v - base_v;
+  const char* delta_unit = (eff_unit.family == UnitFamily::Pct) ? "pp" : eff_unit.label;
+  const std::string cand_s = fixed_4dp ? format_fixed(cand_v, 4) : format_num(cand_v);
+  const std::string base_s = fixed_4dp ? format_fixed(base_v, 4) : format_num(base_v);
+  const std::string diff_s = fixed_4dp ? format_signed_trim_dp(diff, 4) : format_signed(diff);
+  std::string rel_suffix;
+  if (std::fabs(base_v) > 1e-12) {
+    const double rel_pct = (diff / std::fabs(base_v)) * 100.0;
+    rel_suffix = ", " + format_signed_1dp_pct(rel_pct);
+  }
+  facts.insert("[DELTA] " + metric_key + ": " + cand_role + " " + cand_s + eff_unit.label +
+               " vs " + base_role + " " + base_s + eff_unit.label + " (delta " + diff_s +
+               delta_unit + rel_suffix + ")");
+}
+
+inline bool is_count_rate_disqualifier(std::string_view t) noexcept {
+  return t == "rate" || t == "pct" || t == "percent" || t == "percentage" || t == "ratio" ||
+         t == "budget" || t == "limit" || t == "threshold";
+}
+
+inline void extract_delta_facts(const std::vector<Measurement>& measurements,
+                                std::set<std::string>& facts) {
+  struct PairedEntry {
+    bool has_base = false;
+    std::string base_role;
+    const Measurement* base_m = nullptr;
+    bool has_cand = false;
+    std::string cand_role;
+    const Measurement* cand_m = nullptr;
+  };
+  struct CountEntry {
+    bool has_num = false;
+    double num = 0.0;
+    bool has_den = false;
+    double den = 0.0;
+    bool has_side = false;
+    CohortSide side = CohortSide::Base;
+  };
+
+  std::map<std::string, PairedEntry> paired;
+  std::map<std::string, CountEntry> counts;
+
+  for (const auto& m : measurements) {
+    CohortSide side{};
+    std::string role_name;
+    std::string metric_key;
+    if (classify_cohort_role(m.tokens, side, role_name, metric_key)) {
+      auto& entry = paired[metric_key];
+      if (side == CohortSide::Base) {
+        entry.has_base = true;
+        entry.base_role = role_name;
+        entry.base_m = &m;
+      } else {
+        entry.has_cand = true;
+        entry.cand_role = role_name;
+        entry.cand_m = &m;
+      }
+    }
+
+    if (m.unit.family == UnitFamily::None && m.value >= 0.0 && m.value <= 1e12 &&
+        std::floor(m.value) == m.value) {
+      bool disq = false;
+      bool is_num = false;
+      bool has_sample = false;
+      bool has_size = false;
+      bool has_den_word = false;
+      bool has_den_disq = false;
+      for (const auto& t : m.tokens) {
+        if (is_count_rate_disqualifier(t)) {
+          disq = true;
+          break;
+        }
+        if (t == "errors" || t == "error" || t == "failed" || t == "failures") is_num = true;
+        if (t == "sample") has_sample = true;
+        if (t == "size") has_size = true;
+        if (t == "requests" || t == "total" || t == "samples") has_den_word = true;
+        if (t == "cost" || t == "time" || t == "ms") has_den_disq = true;
+      }
+      if (!disq) {
+        const bool is_den = !is_num && !has_den_disq && (has_den_word || (has_sample && has_size));
+        if (is_num || is_den) {
+          std::string scope;
+          bool has_side = false;
+          CohortSide c_side = CohortSide::Base;
+          size_t role_cnt = 0u;
+          for (const auto& t : m.tokens) {
+            CohortSide s{};
+            if (role_side(t, s)) {
+              ++role_cnt;
+              scope = t;
+              has_side = true;
+              c_side = s;
+            }
+          }
+          if (role_cnt <= 1u) {
+            auto& ce = counts[scope];
+            if (has_side) {
+              ce.has_side = true;
+              ce.side = c_side;
+            }
+            if (is_num) {
+              ce.has_num = true;
+              ce.num = m.value;
+            } else if (m.value > 0.0) {
+              ce.has_den = true;
+              ce.den = m.value;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const auto& [metric_key, e] : paired) {
+    if (!e.has_base || !e.has_cand) continue;
+    double base_v = 0.0;
+    double cand_v = 0.0;
+    Unit eff_u{};
+    if (!convert_pair_units(*e.base_m, *e.cand_m, base_v, cand_v, eff_u)) continue;
+    emit_pair_delta(metric_key, e.base_role, base_v, e.cand_role, cand_v, eff_u, false, facts);
+  }
+
+  bool has_base_rate = false;
+  std::string base_rate_role;
+  double base_rate_val = 0.0;
+  bool has_cand_rate = false;
+  std::string cand_rate_role;
+  double cand_rate_val = 0.0;
+  for (const auto& [scope, ce] : counts) {
+    if (!ce.has_num || !ce.has_den || ce.den <= 0.0 || ce.num > ce.den) continue;
+    const double rate_pct = (ce.num / ce.den) * 100.0;
+    const std::string label =
+        scope.empty() ? std::string("computed_rate") : (scope + "_computed_rate");
+    facts.insert("[DELTA] " + label + ": " + format_num(ce.num) + "/" + format_num(ce.den) +
+                 " = " + format_fixed(rate_pct, 4) + "%");
+    if (ce.has_side) {
+      if (ce.side == CohortSide::Base) {
+        has_base_rate = true;
+        base_rate_role = scope;
+        base_rate_val = rate_pct;
+      } else {
+        has_cand_rate = true;
+        cand_rate_role = scope;
+        cand_rate_val = rate_pct;
+      }
+    }
+  }
+  if (has_base_rate && has_cand_rate) {
+    const Unit pct_u{UnitFamily::Pct, 0.01, "%"};
+    emit_pair_delta("computed_rate", base_rate_role, base_rate_val, cand_rate_role, cand_rate_val,
+                    pct_u, true, facts);
+  }
+}
+
 }  // namespace compare_detail
 
-// Extract up to 12 deterministic, sorted, domain-agnostic `[COMPARE]` numeric-comparison facts
-// matching Rust `wave2.rs::extract_compare_facts` byte-for-byte.
+// Extract up to 12 deterministic, sorted, domain-agnostic `[COMPARE]` numeric-comparison and
+// `[DELTA]` paired telemetry facts matching Rust `wave2.rs::extract_compare_facts` byte-for-byte.
 [[nodiscard]] inline std::string extract_compare_facts(
     std::string_view state,
     std::string_view ask,
@@ -1399,6 +1764,7 @@ inline std::string strip_option_examples(std::string_view desc) {
   const auto measurements = compare_detail::extract_state_measurements(target_state);
   if (measurements.empty()) return {};
 
+  std::set<std::string> facts;
   std::vector<compare_detail::Threshold> thresholds;
   const std::string_view clean_ask = compare_detail::strip_ask_examples(ask);
   compare_detail::extract_thresholds_from_text(clean_ask, thresholds);
@@ -1411,7 +1777,6 @@ inline std::string strip_option_examples(std::string_view desc) {
       }
     }
   }
-  if (thresholds.empty()) return {};
 
   struct MatchScore {
     uint8_t exact{0};
@@ -1435,7 +1800,6 @@ inline std::string strip_option_examples(std::string_view desc) {
     }
   };
 
-  std::set<std::string> facts;
   for (const auto& th : thresholds) {
     bool has_best = false;
     MatchScore best_score{};
@@ -1508,6 +1872,7 @@ inline std::string strip_option_examples(std::string_view desc) {
                        "; " + (pass ? "PASS" : "FAIL") + ")";
     facts.insert(std::move(line));
   }
+  compare_detail::extract_delta_facts(measurements, facts);
   if (facts.empty()) return {};
   std::string out;
   size_t count = 0u;

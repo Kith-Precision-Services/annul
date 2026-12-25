@@ -946,8 +946,8 @@ void test_server_organs_mm_cache_cancel_and_http() {
     for (size_t i = 0; i < ra.logits.size(); ++i) {
       max_vocab_err = std::max(max_vocab_err, std::fabs(ra.logits[i] - rb.logits[i]));
     }
-    std::vector<float> ca(ra.choice_logits.begin(), ra.choice_logits.end());
-    std::vector<float> cb(rb.choice_logits.begin(), rb.choice_logits.end());
+    std::vector<float> ca(ra.choice_logits.begin(), ra.choice_logits.begin() + 26u);
+    std::vector<float> cb(rb.choice_logits.begin(), rb.choice_logits.begin() + 26u);
     float max_choice_err = 0.0f;
     for (size_t i = 0; i < 26u; ++i) {
       max_choice_err = std::max(max_choice_err, std::fabs(ca[i] - cb[i]));
@@ -4399,6 +4399,195 @@ void test_compare_facts_parity_and_inference_debias_rev_margin() {
   std::filesystem::remove_all(plain_dir);
   std::printf("[PASS] test_compare_facts_parity_and_inference_debias_rev_margin\n");
 }
+
+void test_wave2_commas_units_years_delta_and_k40() {
+  using kps::keel::gemma4::choice_option_label;
+  using kps::keel::gemma4::extract_compare_facts;
+  using kps::keel::gemma4::find_lm_choice_option_token_spans;
+  using kps::keel::gemma4::scan_numeric_spans;
+
+  // 1. Thousands-comma parsing + strict rejection of non-thousands commas.
+  const auto comma_spans =
+      scan_numeric_spans("12,400 $2,500 1,234,567.89 | 1, 2, 3 | 12,34 | 1,2345 | 1234,567");
+  const std::vector<double> expected_commas = {
+      12400.0, 2500.0, 1234567.89, 1.0, 2.0, 3.0, 12.0, 34.0, 1.0, 2345.0, 1234.0, 567.0};
+  assert(comma_spans.size() == expected_commas.size());
+  for (size_t i = 0u; i < expected_commas.size(); ++i) {
+    assert(std::abs(comma_spans[i].value - expected_commas[i]) < 1e-9);
+  }
+
+  // 2. Unit-attached numbers in `scan_numeric_spans` (`xval_num.v1`).
+  const auto unit_spans =
+      scan_numeric_spans("212ms 48h 14d 10k 2.5x 3.2% 50MB 1.5GB 99.95% $2,500 12abc 10ms_foo 3rd 0xFF");
+  const std::vector<double> expected_units = {
+      212.0, 48.0, 14.0, 10.0, 2.5, 3.2, 50.0, 1.5, 99.95, 2500.0};
+  assert(unit_spans.size() == expected_units.size());
+  for (size_t i = 0u; i < expected_units.size(); ++i) {
+    assert(std::abs(unit_spans[i].value - expected_units[i]) < 1e-9);
+  }
+
+  // 3. Exact byte-for-byte parity with Rust `wave2_commas_units_years_and_delta_parity`.
+  assert(extract_compare_facts(
+             "revenue: $2,500\nbudget: 12,400",
+             "revenue <= $2,000 and budget <= 10,000", {}) ==
+         "[COMPARE] budget: 12400 vs <= 10000 => GREATER (+2400; FAIL)\n"
+         "[COMPARE] revenue: 2500USD vs <= 2000USD => GREATER (+500USD; FAIL)");
+  assert(extract_compare_facts("ok=1 (note) latency: 180 ms", "latency <= 200 ms", {}) ==
+         "[COMPARE] latency: 180ms vs <= 200ms => LESS (-20ms; PASS)");
+  assert(extract_compare_facts("release: 2025", "release <= 2024", {}).empty());
+  assert(extract_compare_facts("release_year: 2025", "release_year <= 2024", {}) ==
+         "[COMPARE] release_year: 2025 vs <= 2024 => GREATER (+1; FAIL)");
+  assert(extract_compare_facts("effective_date: 2026", "effective_date >= 2025", {}) ==
+         "[COMPARE] effective_date: 2026 vs >= 2025 => GREATER (+1; PASS)");
+
+  // 4. `[DELTA]` paired telemetry arithmetic + computed rate + multi-example isolation.
+  assert(extract_compare_facts(
+             "baseline_error_rate: 0.42%\ncanary_error_rate: 0.59%", "Decide rollout", {}) ==
+         "[DELTA] error_rate: canary 0.59% vs baseline 0.42% (delta +0.17pp, +40.5%)");
+  assert(extract_compare_facts(
+             "control_latency: 150ms\ntreatment_latency: 120ms\nprior_cost: $1,000\n"
+             "current_cost: $1,250\nprevious_mem: 50MB\nnew_mem: 100MB",
+             "Evaluate", {}) ==
+         "[DELTA] cost: current 1250USD vs prior 1000USD (delta +250USD, +25.0%)\n"
+         "[DELTA] latency: treatment 120ms vs control 150ms (delta -30ms, -20.0%)\n"
+         "[DELTA] mem: new 100MB vs previous 50MB (delta +50MB, +100.0%)");
+  assert(extract_compare_facts("errors: 19\nrequests: 3400", "Assess error rate", {}) ==
+         "[DELTA] computed_rate: 19/3400 = 0.5588%");
+  assert(extract_compare_facts(
+             "baseline_errors: 14\nbaseline_requests: 3300\ncanary_errors: 19\ncanary_requests: 3200",
+             "Assess canary", {}) ==
+         "[DELTA] baseline_computed_rate: 14/3300 = 0.4242%\n"
+         "[DELTA] canary_computed_rate: 19/3200 = 0.5938%\n"
+         "[DELTA] computed_rate: canary 0.5938% vs baseline 0.4242% (delta +0.1695pp, +40.0%)\n"
+         "[DELTA] errors: canary 19 vs baseline 14 (delta +5, +35.7%)\n"
+         "[DELTA] requests: canary 3200 vs baseline 3300 (delta -100, -3.0%)");
+  assert(extract_compare_facts(
+             "Example 1.\nInput: baseline_error_rate: 0.10%\ncanary_error_rate: 0.90%\nAnswer: rollback\n\n"
+             "Now decide this input:\nerrors: 19\nrequests: 3400",
+             "Assess", {}) ==
+         "[DELTA] computed_rate: 19/3400 = 0.5588%");
+
+  // 5. K=40 end-to-end: legacy [26, H] e_letters + choice_span pure-span fallback (HTTP 200),
+  //    legacy [26, H] without choice_span (HTTP 400), and K=65 (HTTP 400).
+  assert(choice_option_label(0u) == 'A');
+  assert(choice_option_label(25u) == 'Z');
+  assert(choice_option_label(26u) == 'a');
+  assert(choice_option_label(39u) == 'n');
+  assert(choice_option_label(63u) == '#');
+
+  auto cfg = make_synth_mm_arch();
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+  const uint64_t h = static_cast<uint64_t>(cfg.hidden_size);
+  const uint64_t r = 16u;
+  std::mt19937 rng(20261225);
+  std::normal_distribution<float> dist(0.0f, 0.25f);
+  std::vector<float> wu(static_cast<size_t>(r * h));
+  std::vector<float> wv(static_cast<size_t>(r * h));
+  std::vector<float> wun(static_cast<size_t>(h));
+  for (float& v : wu) v = dist(rng);
+  for (float& v : wv) v = dist(rng);
+  for (float& v : wun) v = dist(rng);
+
+  auto make_crit_body = [](size_t k) {
+    std::string b = "{\"state\":\"s\",\"questions\":{\"act\":{\"type\":\"choice\",\"ask\":\"pick\",\"criteria\":{";
+    for (size_t i = 0u; i < k; ++i) {
+      if (i > 0u) b += ",";
+      char kbuf[16];
+      std::snprintf(kbuf, sizeof(kbuf), "opt_%02zu", i);
+      b += "\"" + std::string(kbuf) + "\":\"d" + std::to_string(i) + "\"";
+    }
+    b += "}}}}";
+    return b;
+  };
+  auto run_k_req = [&](const std::filesystem::path& dir, size_t k, int& out_status,
+                       std::string& out_body) {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.model_alias = "kith-nano-k40-synth";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 1024;
+    scfg.prefill_chunk = 512;
+    scfg.default_loop_passes = 1;
+    NanoMmServer server(scfg);
+    std::string err;
+    assert(server.init(err));
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = make_crit_body(k);
+    auto resp = server.handle_decide_request(std::move(req));
+    out_status = resp.http_status;
+    out_body = resp.body;
+  };
+
+  const auto k40_span_dir = std::filesystem::temp_directory_path() / "annul_wave2_k40_span";
+  const auto k40_plain_dir = std::filesystem::temp_directory_path() / "annul_wave2_k40_plain";
+  write_synth_mm_bundle(
+      k40_span_dir, cfg,
+      {
+          {"choice_span_on", {1u}, true, {1.0f}},
+          {"choice_span.w_u", {r, h}, true, wu},
+          {"choice_span.w_v", {r, h}, true, wv},
+          {"choice_span.w_unary", {1u, h}, true, wun},
+          {"choice_span.g_span", {1u}, true, {0.5f}},
+      });
+  write_synth_mm_bundle(k40_plain_dir, cfg);
+
+  // Verify find_lm_choice_option_token_spans finds all 40 option spans (`A)` .. `n)`).
+  {
+    Gemma4ModelArchive arc;
+    std::string aerr;
+    assert(arc.open(k40_span_dir.string(), aerr));
+    std::vector<std::pair<std::string, std::string>> opts40;
+    for (size_t i = 0u; i < 40u; ++i) {
+      char kbuf[16];
+      std::snprintf(kbuf, sizeof(kbuf), "opt_%02zu", i);
+      opts40.emplace_back(kbuf, "d" + std::to_string(i));
+    }
+    const std::string p40 =
+        build_lm_choice_prompt_text("gemma4-chat", "s", "pick", opts40, 1024u, false, {}, false);
+    assert(p40.find("\nn) opt_39: d39") != std::string::npos);
+    assert(p40.find("(A-n)") != std::string::npos);
+    std::vector<uint32_t> ids40;
+    assert(arc.tokenize(p40, ids40, true, true, aerr));
+    const auto spans40 = find_lm_choice_option_token_spans(
+        arc.tokenizer(), ids40.data(), ids40.size(), 40u);
+    assert(spans40.size() == 40u);
+  }
+
+  int st = 0;
+  std::string body;
+  run_k_req(k40_span_dir, 40u, st, body);
+  assert(st == 200);
+  kps::keel::gemma4::JsonValue j40;
+  std::string jerr;
+  assert(kps::keel::gemma4::parse_json(body, j40, jerr));
+  const auto* probs40 = j40.get("answers")->get("act")->get("probabilities")->as_object();
+  assert(probs40 && probs40->size() == 40u);
+  double psum = 0.0;
+  for (const auto& [k, v] : *probs40) {
+    (void)k;
+    assert(v.as_number() != nullptr && std::isfinite(*v.as_number()));
+    psum += *v.as_number();
+  }
+  assert(std::abs(psum - 1.0) < 1e-3);
+
+  run_k_req(k40_plain_dir, 40u, st, body);
+  assert(st == 400);
+  run_k_req(k40_span_dir, 65u, st, body);
+  assert(st == 400);
+
+  std::filesystem::remove_all(k40_span_dir);
+  std::filesystem::remove_all(k40_plain_dir);
+  std::printf("[PASS] test_wave2_commas_units_years_delta_and_k40\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4430,6 +4619,8 @@ int main(int argc, char** argv) {
   run("upper_loop_bidir_and_choice_span_parity", test_upper_loop_bidir_and_choice_span_parity);
   run("compare_facts_parity_and_inference_debias_rev_margin",
       test_compare_facts_parity_and_inference_debias_rev_margin);
+  run("wave2_commas_units_years_delta_and_k40",
+      test_wave2_commas_units_years_delta_and_k40);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

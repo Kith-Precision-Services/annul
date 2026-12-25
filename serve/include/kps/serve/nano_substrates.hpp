@@ -15,6 +15,7 @@
 
 #include "kps/keel/gemma4_loader.hpp"
 #include "kps/keel/gemma4_media_ingest.hpp"
+#include "kps/keel/gemma4_wave2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2046,9 +2047,9 @@ inline std::string format_lm_choice_body(
   std::string out = "Question: ";
   out.append(ask);
   out.append("\n\nOptions:");
-  for (size_t i = 0; i < options.size() && i < 26u; ++i) {
+  for (size_t i = 0; i < options.size() && i < kps::keel::gemma4::kMaxChoiceOptions; ++i) {
     out.push_back('\n');
-    out.push_back(static_cast<char>('A' + i));
+    out.push_back(kps::keel::gemma4::choice_option_label(i));
     out.append(") ");
     out.append(options[i].first);
     out.append(": ");
@@ -2216,8 +2217,8 @@ inline std::string build_lm_choice_prompt_text(
     bool has_media,
     const std::function<std::optional<size_t>(std::string_view)>& token_len_fn,
     bool sandwich_ask = false) {
-  const size_t n_opts = std::min<size_t>(options.size(), 26u);
-  const char last_letter = static_cast<char>('A' + (n_opts > 0 ? n_opts - 1 : 0));
+  const size_t n_opts = std::min<size_t>(options.size(), kps::keel::gemma4::kMaxChoiceOptions);
+  const char last_letter = kps::keel::gemma4::choice_option_label(n_opts > 0 ? n_opts - 1 : 0);
   const bool is_chat = (prompt_style == "gemma4-chat");
 
   const std::string_view prefix = is_chat

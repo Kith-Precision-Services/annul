@@ -3290,7 +3290,7 @@ class NanoMmServer {
         }
         out.raw_logits[i] = raw;
       } else {
-        const char letter_str[2] = {static_cast<char>('A' + i), '\0'};
+        const char letter_str[2] = {kps::keel::gemma4::choice_option_label(i), '\0'};
         std::vector<uint32_t> ltok;
         std::string dummy;
         bool ok_tok = false;
@@ -3486,10 +3486,11 @@ class NanoMmServer {
       out_err = "choice_lm requires at least 1 option";
       return false;
     }
-    if (options.size() > 26u) {
+    if (options.size() > kps::keel::gemma4::kMaxChoiceOptions) {
       out_status = 400;
       out_err = "choice criteria count (" + std::to_string(options.size()) +
-                ") exceeds choice_lm limit of 26 options";
+                ") exceeds choice_lm limit of " +
+                std::to_string(kps::keel::gemma4::kMaxChoiceOptions) + " options";
       return false;
     }
 
@@ -3547,6 +3548,15 @@ class NanoMmServer {
       span_vec = kps::keel::gemma4::find_lm_choice_option_token_spans(
           archive_.tokenizer(), qseq.token_ids.data(), qseq.token_ids.size(),
           options.size(), mm_mask.data());
+    }
+    if (use_choice_lm && options.size() > engine_.choice_e_letters_rows() &&
+        (!engine_.has_choice_span() || span_vec.size() != options.size())) {
+      out_status = 400;
+      out_err = "choice criteria count (" + std::to_string(options.size()) +
+                ") exceeds bundle choice_lm limit (" +
+                std::to_string(engine_.choice_e_letters_rows()) +
+                ") without active choice_span fallback";
+      return false;
     }
     int32_t q_slot = -1;
     std::optional<SlotLease> q_lease;
@@ -3672,10 +3682,20 @@ class NanoMmServer {
       out_err = "choice_lm requires at least 1 option and 1 permutation";
       return false;
     }
-    if (options.size() > 26u) {
+    if (options.size() > kps::keel::gemma4::kMaxChoiceOptions) {
       out_status = 400;
       out_err = "choice criteria count (" + std::to_string(options.size()) +
-                ") exceeds choice_lm limit of 26 options";
+                ") exceeds choice_lm limit of " +
+                std::to_string(kps::keel::gemma4::kMaxChoiceOptions) + " options";
+      return false;
+    }
+    if (engine_.has_choice_lm() && options.size() > engine_.choice_e_letters_rows() &&
+        !engine_.has_choice_span()) {
+      out_status = 400;
+      out_err = "choice criteria count (" + std::to_string(options.size()) +
+                ") exceeds bundle choice_lm limit (" +
+                std::to_string(engine_.choice_e_letters_rows()) +
+                ") without active choice_span fallback";
       return false;
     }
 
@@ -3978,10 +3998,20 @@ class NanoMmServer {
         out_err = "choice_lm requires at least 1 option";
         return false;
       }
-      if (it.options.size() > 26u) {
+      if (it.options.size() > kps::keel::gemma4::kMaxChoiceOptions) {
         out_status = 400;
         out_err = "choice criteria count (" + std::to_string(it.options.size()) +
-                  ") exceeds choice_lm limit of 26 options";
+                  ") exceeds choice_lm limit of " +
+                  std::to_string(kps::keel::gemma4::kMaxChoiceOptions) + " options";
+        return false;
+      }
+      if (engine_.has_choice_lm() && it.options.size() > engine_.choice_e_letters_rows() &&
+          !engine_.has_choice_span()) {
+        out_status = 400;
+        out_err = "choice criteria count (" + std::to_string(it.options.size()) +
+                  ") exceeds bundle choice_lm limit (" +
+                  std::to_string(engine_.choice_e_letters_rows()) +
+                  ") without active choice_span fallback";
         return false;
       }
     }
