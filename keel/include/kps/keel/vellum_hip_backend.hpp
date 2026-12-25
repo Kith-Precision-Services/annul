@@ -71,6 +71,7 @@ inline constexpr int32_t kVellumMaxDSparkTaps = 8;
 enum class VellumQuantFormat : uint32_t {
   F32 = 0,
   F16 = 1,
+  Q4_0 = 2,
   Q8_0 = 8,
   IQ2_XXS = 16,
   IQ3_S = 21,
@@ -90,6 +91,7 @@ enum class VellumQuantFormat : uint32_t {
     case VellumQuantFormat::F16:
     case VellumQuantFormat::BF16:
       return 1;
+    case VellumQuantFormat::Q4_0:
     case VellumQuantFormat::Q8_0:
     case VellumQuantFormat::MXFP4:
       return 32;
@@ -108,6 +110,8 @@ enum class VellumQuantFormat : uint32_t {
     case VellumQuantFormat::F16:
     case VellumQuantFormat::BF16:
       return 2;
+    case VellumQuantFormat::Q4_0:
+      return 18;
     case VellumQuantFormat::Q8_0:
       return 34;
     case VellumQuantFormat::MXFP4:

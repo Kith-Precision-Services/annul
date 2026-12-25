@@ -119,6 +119,7 @@ struct GgufTensorView {
   switch (raw_type) {
     case 0: return VellumQuantFormat::F32;
     case 1: return VellumQuantFormat::F16;
+    case 2: return VellumQuantFormat::Q4_0;
     case 8: return VellumQuantFormat::Q8_0;
     case 16: return VellumQuantFormat::IQ2_XXS;
     case 21: return VellumQuantFormat::IQ3_S;
@@ -130,6 +131,8 @@ struct GgufTensorView {
 }
 
 // Sanity checks tying VellumQuantFormat block sizes to e8_lattice_quant constants.
+static_assert(quant_block_elements(VellumQuantFormat::Q4_0) == 32u);
+static_assert(quant_block_bytes(VellumQuantFormat::Q4_0) == 18u);
 static_assert(quant_block_elements(VellumQuantFormat::Q8_0) == quant::kQ8_0BlockElems);
 static_assert(quant_block_bytes(VellumQuantFormat::Q8_0) == quant::kQ8_0BlockBytes);
 static_assert(quant_block_elements(VellumQuantFormat::IQ2_XXS) == quant::kIq2XxsBlockElems);

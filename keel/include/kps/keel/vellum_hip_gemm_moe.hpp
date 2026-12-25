@@ -424,6 +424,8 @@ inline bool host_decode_quant_row(
       return dequant_mxfp4_row(row_src, dst, stored_cols);
     case VellumQuantFormat::Q8_0:
       return quant::dequant_q8_0_row(row_src, dst, stored_cols);
+    case VellumQuantFormat::Q4_0:
+      return false;
     case VellumQuantFormat::BF16:
       quant::dequant_bf16_row(row_src, dst, stored_cols);
       return true;

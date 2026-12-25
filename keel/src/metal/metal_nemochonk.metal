@@ -6650,3 +6650,168 @@ kernel void k_pixtral_rope2d_interleaved_f32(
   a.k_f32[base] = k0 * c - k1 * sn;
   a.k_f32[base + 1] = k0 * sn + k1 * c;
 }
+
+// ---------------------------------------------------------------------------
+// 14. Dense-Trunk Q4Soa & Single-Matrix FITQ2 ("FTQ2") Metal Kernels (Wave 7)
+//     Composes existing ncm_fitq2_had128_sg and ncm_fitq2_decode_* helpers!
+// ---------------------------------------------------------------------------
+
+struct NcmQ4GemvArgs {
+  device const uchar*  W_q4;
+  device const ushort* W_d;
+  int                  d_row_stride;
+  device const char*   X_qs;
+  device const float*  X_d;
+  device float*        Y;
+  int                  M;
+  int                  N;
+  int                  K;
+  int                  add_residual;
+};
+
+// Grid: (ceil(N / 4), M, 1), Block: 128 (4 simdgroups = 4 rows/TG).
+kernel void k_ncm_q4_gemv_any(
+    constant NcmQ4GemvArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  const int m = int(tgid.y);
+  if (n >= a.N || m >= a.M) return;
+
+  const int nblk = a.K >> 5;
+  device const uchar* wq = a.W_q4 + ulong(n) * ulong(nblk) * 16ul;
+  device const ushort* wd = a.W_d + ulong(n) * ulong(a.d_row_stride);
+  device const char* xq = a.X_qs + ulong(m) * ulong(a.K);
+  device const float* xd = a.X_d + ulong(m) * ulong(nblk);
+
+  float acc = 0.0f;
+  for (int b = int(lane); b < nblk; b += 32) {
+    const float sc = f16_to_f32(wd[b]) * xd[b];
+    device const uchar* bp = wq + ulong(b) * 16ul;
+    device const char* xp = xq + ulong(b) * 32ul;
+    int isum = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const uchar pk = bp[j];
+      const int q0 = int(pk & 0xFu) - 8;
+      const int q1 = int(pk >> 4u) - 8;
+      isum += q0 * int(xp[j]) + q1 * int(xp[j + 16]);
+    }
+    acc = fma(sc, float(isum), acc);
+  }
+  const float sum = simd_sum(acc);
+  if (lane == 0u) {
+    const ulong idx = ulong(m) * ulong(a.N) + ulong(n);
+    a.Y[idx] = (a.add_residual != 0) ? (a.Y[idx] + sum) : sum;
+  }
+}
+
+struct NcmFitq2DensePrepArgs {
+  device const float* X_f32;
+  device const uchar* suh_bits;  // optional
+  device half*        X_rot_out; // [M, K]
+  device float*       X_sum_out; // [M]
+  int                 M;
+  int                 K;
+};
+
+// Grid: (M, 1, 1), Block: 256 (8 simdgroups).
+kernel void k_ncm_fitq2_dense_prep_x(
+    constant NcmFitq2DensePrepArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M) return;
+
+  const uint n_sb = uint(a.K >> 7);
+  device const float* xf = a.X_f32 + ulong(m) * ulong(a.K);
+  device half* dst = a.X_rot_out + ulong(m) * ulong(a.K);
+  const bool has_suh = (a.suh_bits != nullptr);
+
+  float sg_sum = 0.0f;
+  for (uint sb = sg; sb < n_sb; sb += 8u) {
+    const uint c0 = sb * 128u + lane * 4u;
+    float4 v = *((device const float4*)(xf + c0));
+    if (has_suh) {
+      const uint bits = (uint(a.suh_bits[c0 >> 3u]) >> (c0 & 7u)) & 0xFu;
+      if (bits & 1u) v.x = -v.x;
+      if (bits & 2u) v.y = -v.y;
+      if (bits & 4u) v.z = -v.z;
+      if (bits & 8u) v.w = -v.w;
+      ncm_fitq2_had128_sg(v, lane);
+    }
+    *((device half4*)(dst + c0)) = half4(v);
+    sg_sum += simd_sum((v.x + v.y) + (v.z + v.w));
+  }
+
+  threadgroup float s_sums[8];
+  if (lane == 0u) s_sums[sg] = sg_sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    a.X_sum_out[m] =
+        ((s_sums[0] + s_sums[1]) + (s_sums[2] + s_sums[3])) +
+        ((s_sums[4] + s_sums[5]) + (s_sums[6] + s_sums[7]));
+  }
+}
+
+struct NcmFitq2DenseGemmArgs {
+  device const uint*  tiles;
+  device const float* s_eff;
+  device const half*  X_rot;
+  device const float* X_sum;
+  device float*       Y;
+  int                 M;
+  int                 N;
+  int                 K;
+  int                 code_id;
+  int                 add_residual;
+};
+
+// Grid: (ceil(N / 4), M, 1), Block: 128 (4 simdgroups = 4 output rows/TG).
+kernel void k_ncm_fitq2_dense_gemm(
+    constant NcmFitq2DenseGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  const int m = int(tgid.y);
+  if (n >= a.N || m >= a.M) return;
+
+  const uint cid = uint(a.code_id);
+  const uint tw = ncm_fitq2_expected_tw(cid);
+  const uint tc = uint(a.K >> 4);
+  const uint rt = uint(n >> 4);
+  const uint lr = uint(n & 15);
+  device const uint* row_tiles = a.tiles + ulong(rt) * ulong(tc) * ulong(tw);
+  device const half* xr = a.X_rot + ulong(m) * ulong(a.K);
+
+  float acc = 0.0f;
+  for (uint ct = lane; ct < tc; ct += 32u) {
+    device const uint* twp = row_tiles + ulong(ct) * ulong(tw);
+    char4 w0, w1, w2, w3;
+    if (cid == 3u) {
+      ncm_fitq2_decode_row_t3p5(twp, lr, w0, w1, w2, w3);
+    } else if (cid == 2u) {
+      ncm_fitq2_decode_row_t3(twp, lr, w0, w1, w2, w3);
+    } else {
+      w0 = ncm_fitq2_decode_step_i8x4(twp, lr, 0u, cid);
+      w1 = ncm_fitq2_decode_step_i8x4(twp, lr, 1u, cid);
+      w2 = ncm_fitq2_decode_step_i8x4(twp, lr, 2u, cid);
+      w3 = ncm_fitq2_decode_step_i8x4(twp, lr, 3u, cid);
+    }
+    device const half4* xp = (device const half4*)(xr + ulong(ct) * 16ul);
+    acc += ncm_fitq2_dot16_h4(w0, w1, w2, w3, xp[0], xp[1], xp[2], xp[3]);
+  }
+  float sum = simd_sum(acc);
+  if (lane == 0u) {
+    if (cid != 3u) {
+      sum = fma(128.0f - (32347.0f / 256.0f), a.X_sum[m], sum);
+    }
+    const float v = sum * a.s_eff[n];
+    const ulong idx = ulong(m) * ulong(a.N) + ulong(n);
+    a.Y[idx] = (a.add_residual != 0) ? (a.Y[idx] + v) : v;
+  }
+}
