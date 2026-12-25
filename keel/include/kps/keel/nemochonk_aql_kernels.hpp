@@ -8488,6 +8488,78 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_nc_bf16_multi_proj(
   }
 }
 
+// 35B. Fused Multi-Projection BF16 GEMV for M=1..8 (1 row/wave = 4 rows/WG, 128-bit uint4 loads).
+// Eliminates 1-wave bf16_wmma16 CU starvation on small-N projections (ssm_alpha+beta N=96 -> 96 waves,
+// ffn_gate_inp N=512 -> 512 waves across 80 SIMDs) and works for any N >= 1 with (K & 7) == 0.
+// Grid: (ceil(total_N / 4), 1, 1), Block: 128 (4 waves x 1 row = 4 rows/WG).
+extern "C" __global__ void __launch_bounds__(128) k_nc_bf16_multi_proj_m8(
+    const uint16_t* __restrict__ W0, float* __restrict__ Y0, int32_t N0,
+    const uint16_t* __restrict__ W1, float* __restrict__ Y1, int32_t N1,
+    const uint16_t* __restrict__ W2, float* __restrict__ Y2, int32_t N2,
+    const uint16_t* __restrict__ W3, float* __restrict__ Y3, int32_t N3,
+    const uint16_t* __restrict__ W4, float* __restrict__ Y4, int32_t N4,
+    const uint16_t* __restrict__ W5, float* __restrict__ Y5, int32_t N5,
+    const float* __restrict__ X,
+    int32_t M,
+    int32_t K) {
+  const int32_t wave = __builtin_amdgcn_readfirstlane(static_cast<int32_t>(threadIdx.x) >> 5);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t g_row = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+
+  const uint16_t* W = nullptr;
+  float* Y = nullptr;
+  int32_t n0 = 0;
+  int32_t N_out = 0;
+
+  int32_t off = 0;
+  if (g_row < off + N0) { W = W0; Y = Y0; n0 = g_row - off; N_out = N0; }
+  else if (off += N0, g_row < off + N1) { W = W1; Y = Y1; n0 = g_row - off; N_out = N1; }
+  else if (off += N1, g_row < off + N2) { W = W2; Y = Y2; n0 = g_row - off; N_out = N2; }
+  else if (off += N2, g_row < off + N3) { W = W3; Y = Y3; n0 = g_row - off; N_out = N3; }
+  else if (off += N3, g_row < off + N4) { W = W4; Y = Y4; n0 = g_row - off; N_out = N4; }
+  else if (off += N4, g_row < off + N5) { W = W5; Y = Y5; n0 = g_row - off; N_out = N5; }
+  else { return; }
+
+  const uint16_t* wrow = W + static_cast<size_t>(n0) * static_cast<size_t>(K);
+  const int32_t n256 = K >> 8;
+  const int32_t c_start = ((K & 255) == 0 && n256 >= 8) ? ((g_row & 7) << 8)
+                        : ((K & 255) == 0 && n256 >= 4) ? ((g_row & 3) << 8) : 0;
+
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+  for (int32_t s = 0; s + lane * 8 < K; s += 256) {
+    int32_t col = c_start + s + lane * 8;
+    if (col >= K) col -= K;
+    const uint4 p = *reinterpret_cast<const uint4*>(wrow + col);
+    const float f0 = dev_bf16_to_f32(static_cast<uint16_t>(p.x & 0xffffu));
+    const float f1 = dev_bf16_to_f32(static_cast<uint16_t>(p.x >> 16u));
+    const float f2 = dev_bf16_to_f32(static_cast<uint16_t>(p.y & 0xffffu));
+    const float f3 = dev_bf16_to_f32(static_cast<uint16_t>(p.y >> 16u));
+    const float f4 = dev_bf16_to_f32(static_cast<uint16_t>(p.z & 0xffffu));
+    const float f5 = dev_bf16_to_f32(static_cast<uint16_t>(p.z >> 16u));
+    const float f6 = dev_bf16_to_f32(static_cast<uint16_t>(p.w & 0xffffu));
+    const float f7 = dev_bf16_to_f32(static_cast<uint16_t>(p.w >> 16u));
+#pragma unroll
+    for (int32_t m = 0; m < 8; ++m) {
+      if (m < M) {
+        const float* xm = X + static_cast<size_t>(m) * static_cast<size_t>(K) + col;
+        const float4 xv0 = *reinterpret_cast<const float4*>(xm);
+        const float4 xv1 = *reinterpret_cast<const float4*>(xm + 4);
+        float d = fmaf(f0, xv0.x, fmaf(f1, xv0.y, fmaf(f2, xv0.z, f3 * xv0.w)));
+        d = fmaf(f4, xv1.x, fmaf(f5, xv1.y, fmaf(f6, xv1.z, fmaf(f7, xv1.w, d))));
+        acc[m] += d;
+      }
+    }
+  }
+#pragma unroll
+  for (int32_t m = 0; m < 8; ++m) {
+    if (m < M) {
+      const float sm = nc_wave_sum(acc[m]);
+      if (lane == 0) Y[static_cast<size_t>(m) * static_cast<size_t>(N_out) + n0] = sm;
+    }
+  }
+}
+
 __device__ __forceinline__ kps::keel::gpu_compat::bf16_vec16_t nc_ld_bf16_swizzled16_k64(
     const uint4 (&row)[8],
     int32_t row_sw,
@@ -10513,6 +10585,26 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_logits_minp_extract(
     out_cnt[r] = (c < max_cands) ? c : max_cands;
     out_ovf[r] = (s_ovf != 0 || c > max_cands) ? 1 : 0;
   }
+}
+
+// 37. On-GPU MTP Draft Chain Token Advance (1-burst D-step blk.40 chaining, zero host sync!).
+// Reads raw argmax token from argmax_in[0], remaps through optional d2t_lut[raw] if d2t_size > 0,
+// writes remapped token into tok_out[0] (for next blk.40 step) and draft_chain_out[step_idx].
+// Grid: (1, 1, 1), Block: 32.
+extern "C" __global__ void __launch_bounds__(32) k_nc_mtp_step_advance(
+    const int32_t* __restrict__ argmax_in,
+    const int32_t* __restrict__ d2t_lut,
+    int32_t* __restrict__ tok_out,
+    int32_t* __restrict__ draft_chain_out,
+    int32_t d2t_size,
+    int32_t step_idx) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  int32_t tok = argmax_in[0];
+  if (d2t_lut != nullptr && d2t_size > 0) {
+    tok = (tok >= 0 && tok < d2t_size) ? d2t_lut[tok] : d2t_lut[0];
+  }
+  if (tok_out) tok_out[0] = tok;
+  if (draft_chain_out) draft_chain_out[step_idx] = tok;
 }
 
 #endif  // __HIP_PLATFORM_AMD__ || __HIPCC__ || __CUDACC__

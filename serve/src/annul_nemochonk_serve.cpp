@@ -3816,7 +3816,15 @@ class NanoScheduler {
       return true;
     }
 
+    const int32_t V = engine_.arch().vocab_size;
     const bool use_d2t = engine_.mtp_draft_vocab_active();
+    const bool use_gpu_minp =
+        engine_.supports_minp_extract() &&
+        s.req->sp.temperature > 0.0 && s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0 &&
+        !s.req->sp.needs_tool_enforcement();
+    const float minp_delta =
+        use_gpu_minp ? static_cast<float>(s.req->sp.temperature * std::log(s.req->sp.min_p) - 1e-4) : 1.0f;
+
     std::vector<int32_t> draft_toks;
     draft_toks.reserve(static_cast<size_t>(D_draft + 1));
     draft_toks.push_back(s.next_tok);
@@ -3826,13 +3834,23 @@ class NanoScheduler {
     bool use_trunk_h = true;
     for (int32_t d = 0; d < D_draft; ++d) {
       int32_t dummy_am = 0;
-      if (!engine_.forward_mtp_step_one(prev_tok, m_pos, use_trunk_h, dummy_am, &mtp_draft_logits_, err)) {
-        return false;
-      }
       int32_t best_q = 0;
-      build_filtered_probs(s.req->sp, mtp_draft_logits_, draft_qs[static_cast<size_t>(d)], best_q);
-      if (use_d2t) {
-        remap_sparse_probs_d2t(draft_qs[static_cast<size_t>(d)], best_q, engine_.mtp_draft_vocab_ids());
+      if (use_gpu_minp) {
+        kps::keel::NemoChonkAqlEngine::MinpRowData d_minp{};
+        if (!engine_.forward_mtp_step_one_minp(prev_tok, m_pos, use_trunk_h, minp_delta, dummy_am, d_minp, err)) {
+          return false;
+        }
+        build_filtered_probs_from_minp(
+            s.req->sp, d_minp, V, draft_qs[static_cast<size_t>(d)], best_q,
+            use_d2t ? &engine_.mtp_draft_vocab_ids() : nullptr);
+      } else {
+        if (!engine_.forward_mtp_step_one(prev_tok, m_pos, use_trunk_h, dummy_am, &mtp_draft_logits_, err)) {
+          return false;
+        }
+        build_filtered_probs(s.req->sp, mtp_draft_logits_, draft_qs[static_cast<size_t>(d)], best_q);
+        if (use_d2t) {
+          remap_sparse_probs_d2t(draft_qs[static_cast<size_t>(d)], best_q, engine_.mtp_draft_vocab_ids());
+        }
       }
       const int32_t dtok = sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng);
       draft_toks.push_back(dtok);
@@ -3850,16 +3868,32 @@ class NanoScheduler {
 
     std::vector<int32_t> v_am;
     std::vector<std::vector<float>> v_logits;
-    if (!engine_.verify_mtp_chain(draft_toks, v_am, &v_logits, err)) return false;
+    std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> v_minp;
+    if (use_gpu_minp) {
+      std::vector<float> v_deltas(draft_toks.size(), minp_delta);
+      if (!engine_.verify_mtp_chain_minp(draft_toks, v_deltas, v_am, v_minp, err)) return false;
+    } else {
+      if (!engine_.verify_mtp_chain(draft_toks, v_am, &v_logits, err)) return false;
+    }
 
     int32_t n_acc = 0;
     bool hit_eog = false;
     for (int32_t d = 0; d < eff_draft; ++d) {
       int32_t out_tok = 0;
-      const bool acc = spec_verify_step_exact(
-          s.req->sp, v_logits[static_cast<size_t>(d)],
-          draft_toks[static_cast<size_t>(d + 1)], draft_qs[static_cast<size_t>(d)],
-          s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+      bool acc = false;
+      if (use_gpu_minp) {
+        int32_t best_p = 0;
+        build_filtered_probs_from_minp(s.req->sp, v_minp[static_cast<size_t>(d)], V, mtp_scratch_p_, best_p);
+        acc = spec_verify_probs_exact(
+            s.req->sp, mtp_scratch_p_, best_p,
+            draft_toks[static_cast<size_t>(d + 1)], draft_qs[static_cast<size_t>(d)],
+            s.rng, out_tok, mtp_scratch_diff_);
+      } else {
+        acc = spec_verify_step_exact(
+            s.req->sp, v_logits[static_cast<size_t>(d)],
+            draft_toks[static_cast<size_t>(d + 1)], draft_qs[static_cast<size_t>(d)],
+            s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+      }
       emitted.push_back(out_tok);
       if (acc) {
         n_acc++;
@@ -3873,7 +3907,11 @@ class NanoScheduler {
     }
     if (n_acc == eff_draft && !hit_eog) {
       int32_t best_b = 0;
-      build_filtered_probs(s.req->sp, v_logits[static_cast<size_t>(eff_draft)], mtp_scratch_p_, best_b);
+      if (use_gpu_minp) {
+        build_filtered_probs_from_minp(s.req->sp, v_minp[static_cast<size_t>(eff_draft)], V, mtp_scratch_p_, best_b);
+      } else {
+        build_filtered_probs(s.req->sp, v_logits[static_cast<size_t>(eff_draft)], mtp_scratch_p_, best_b);
+      }
       emitted.push_back(sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng));
     }
     const int32_t n_keep = 1 + n_acc;
@@ -5106,7 +5144,128 @@ int run_self_test() {
                "pixtral smart_resize alignment and caps")) return 1;
   }
 
-  std::cout << "[annul_nemochonk_serve] --self-test PASSED (CLI, --kv-quant, #66777, SoloSpec tree/trie/B4, #67230, Pixtral vision)\n";
+  // Wave 5: GPU minp_extract + non-identity d2t + order.size()==1 + overflow + conf_stop + spec_verify_probs_exact parity
+  {
+    constexpr int32_t kFullV = 64;
+    // Strictly non-identity d2t LUT: every index i maps to a distinct target token != i
+    const std::vector<int32_t> d2t = {17, 29, 41, 53, 61, 11, 23, 37};
+    SamplingParams sp{};
+    sp.temperature = 1.0;
+    sp.min_p = 0.05;
+    sp.top_p = 0.95;
+
+    auto simulate_gpu_minp = [&](const std::vector<float>& row_logits, bool is_draft, bool force_ovf,
+                                 std::vector<int32_t>& out_ids, std::vector<float>& out_vals) {
+      const int32_t V = static_cast<int32_t>(row_logits.size());
+      float mx = row_logits[0];
+      int32_t best_i = 0;
+      for (int32_t i = 1; i < V; ++i) {
+        if (row_logits[static_cast<size_t>(i)] > mx) {
+          mx = row_logits[static_cast<size_t>(i)];
+          best_i = i;
+        }
+      }
+      const double delta = sp.temperature * std::log(sp.min_p) - 1e-4;
+      const double floor_l = static_cast<double>(mx) + delta;
+      out_ids.clear();
+      out_vals.clear();
+      for (int32_t i = 0; i < V; ++i) {
+        if (static_cast<double>(row_logits[static_cast<size_t>(i)]) >= floor_l) {
+          out_ids.push_back(i);
+          out_vals.push_back(row_logits[static_cast<size_t>(i)]);
+        }
+      }
+      kps::keel::NemoChonkAqlEngine::MinpRowData r{};
+      r.count = static_cast<int32_t>(out_ids.size());
+      r.overflow = force_ovf ? 1 : 0;
+      r.best_id = best_i;
+      r.max_logit = mx;
+      r.ids = out_ids;
+      r.logits = out_vals;
+      r.raw_full_row = force_ovf ? row_logits.data() : nullptr;
+      r.vocab_size = V;
+      r.is_draft_vocab = is_draft;
+      return r;
+    };
+
+    // Case A: order.size() == 1 early-return MUST still remap through d2t!
+    {
+      const std::vector<float> sharp_draft = {-20.f, -20.f, -20.f, 12.0f, -20.f, -20.f, -20.f, -20.f};
+      std::vector<int32_t> ids;
+      std::vector<float> vals;
+      auto minp_r = simulate_gpu_minp(sharp_draft, /*is_draft=*/true, /*force_ovf=*/false, ids, vals);
+      std::vector<SparseProbEntry> p_dense, p_minp;
+      int32_t best_dense = -1, best_minp = -1;
+      build_filtered_probs(sp, sharp_draft, p_dense, best_dense);
+      remap_sparse_probs_d2t(p_dense, best_dense, d2t);
+      build_filtered_probs_from_minp(sp, minp_r, kFullV, p_minp, best_minp, &d2t);
+      if (!check(best_minp == 53 && p_minp.size() == 1u && p_minp[0].id == 53 &&
+                 best_dense == best_minp && p_dense.size() == p_minp.size() &&
+                 p_dense[0].id == p_minp[0].id,
+                 "Wave 5 minp_extract order.size()==1 non-identity d2t remap")) return 1;
+    }
+
+    // Case B: multi-candidate + overflow + conf_stop + spec_verify_probs_exact bit-exact parity!
+    {
+      const std::vector<float> draft_lg = {1.0f, 3.2f, 2.9f, -5.0f, 2.5f, -4.0f, 0.1f, -3.0f};
+      std::vector<float> target_lg(static_cast<size_t>(kFullV), -8.0f);
+      target_lg[29] = 3.1f;  // d2t[1]
+      target_lg[41] = 3.4f;  // d2t[2]
+      target_lg[61] = 2.6f;  // d2t[4]
+      target_lg[5] = 2.8f;   // non-draft vocab token
+
+      for (bool force_ovf : {false, true}) {
+        std::vector<int32_t> d_ids, t_ids;
+        std::vector<float> d_vals, t_vals;
+        auto d_minp = simulate_gpu_minp(draft_lg, /*is_draft=*/true, force_ovf, d_ids, d_vals);
+        auto t_minp = simulate_gpu_minp(target_lg, /*is_draft=*/false, force_ovf, t_ids, t_vals);
+
+        std::vector<SparseProbEntry> q_dense, q_minp, p_dense, p_minp;
+        int32_t bq_dense = -1, bq_minp = -1, bp_dense = -1, bp_minp = -1;
+        build_filtered_probs(sp, draft_lg, q_dense, bq_dense);
+        remap_sparse_probs_d2t(q_dense, bq_dense, d2t);
+        build_filtered_probs_from_minp(sp, d_minp, kFullV, q_minp, bq_minp, &d2t);
+
+        build_filtered_probs(sp, target_lg, p_dense, bp_dense);
+        build_filtered_probs_from_minp(sp, t_minp, kFullV, p_minp, bp_minp);
+
+        if (!check(bq_dense == bq_minp && bq_minp == 29 && q_dense.size() == q_minp.size(),
+                   "Wave 5 draft minp vs dense count/best parity")) return 1;
+        if (!check(bp_dense == bp_minp && bp_minp == 41 && p_dense.size() == p_minp.size(),
+                   "Wave 5 target minp vs dense count/best parity")) return 1;
+
+        double max_q_dense = 0.0, max_q_minp = 0.0;
+        for (size_t i = 0; i < q_dense.size(); ++i) {
+          max_q_dense = std::max(max_q_dense, q_dense[i].p);
+          max_q_minp = std::max(max_q_minp, q_minp[i].p);
+          if (!check(q_dense[i].id == q_minp[i].id && std::fabs(q_dense[i].p - q_minp[i].p) < 1e-12,
+                     "Wave 5 draft minp vs dense prob parity")) return 1;
+        }
+        // Verify conf_stop decision parity
+        const double conf_thresh = 0.50;
+        if (!check((max_q_dense < conf_thresh) == (max_q_minp < conf_thresh),
+                   "Wave 5 conf_stop threshold parity")) return 1;
+
+        // Verify exact speculative rejection sampling parity across 64 draws
+        std::mt19937_64 rng_dense(20261225ull), rng_minp(20261225ull);
+        std::mt19937_64 drng_dense(20261226ull), drng_minp(20261226ull);
+        std::vector<SparseProbEntry> scratch_p1, scratch_d1, scratch_d2;
+        for (int trial = 0; trial < 64; ++trial) {
+          const int32_t dtok_dense = sample_from_sparse_probs(q_dense, bq_dense, drng_dense);
+          const int32_t dtok_minp = sample_from_sparse_probs(q_minp, bq_minp, drng_minp);
+          int32_t out_dense = -1, out_minp = -1;
+          const bool acc_dense = spec_verify_step_exact(
+              sp, target_lg, dtok_dense, q_dense, rng_dense, out_dense, scratch_p1, scratch_d1);
+          const bool acc_minp = spec_verify_probs_exact(
+              sp, p_minp, bp_minp, dtok_minp, q_minp, rng_minp, out_minp, scratch_d2);
+          if (!check(dtok_dense == dtok_minp && acc_dense == acc_minp && out_dense == out_minp,
+                     "Wave 5 spec_verify_probs_exact minp vs dense exact parity")) return 1;
+        }
+      }
+    }
+  }
+
+  std::cout << "[annul_nemochonk_serve] --self-test PASSED (CLI, --kv-quant, #66777, SoloSpec tree/trie/B4, #67230, Pixtral vision, Wave5 minp+d2t)\n";
   return 0;
 }
 

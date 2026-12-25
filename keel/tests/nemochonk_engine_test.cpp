@@ -3059,5 +3059,291 @@ int main() {
     std::printf("[PASS] PR #201 lifts: d2t 128/256 (bin+safetensors) exact mtp=4 greedy 12/12 parity, conf_stop early halt, and Q8Soa override check!\n");
     std::fflush(stdout);
   });
+
+  // Wave 5 (PR #206) unit tests:
+  //   1. Non-identity d2t remap in forward_mtp_step_one on step 1 (record) AND baked step 2+ (replay) + 1-burst chain.
+  //   2. pos >= dsa_topk sparse DSA baked verify + blk.40 sliding-window + minp_extract parity.
+  //   3. bf16_multi_proj_m8 (N=24, 72, 512; M=1..8) parity vs FP64 reference (<1e-3).
+  run_isolated([&]() {
+    const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
+    std::vector<std::span<const uint8_t>> v256_shards = {
+        std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())};
+    // Strictly non-identity d2t LUT: d2t[i] != i for EVERY i in [0, 128) (maps 0..127 -> 128..255!)
+    std::vector<int32_t> d2t(128);
+    for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = 128 + ((i * 7 + 3) % 128);
+    for (int32_t i = 0; i < 128; ++i) assert(d2t[static_cast<size_t>(i)] != i);
+
+    std::string werr;
+    NemoChonkAqlEngine eng_plain, eng_d2t;
+    auto opts_p = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    auto opts_d = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    opts_d.mtp_draft_vocab_ids = d2t;
+    assert(eng_plain.init(opts_p, werr) && eng_plain.load_model_from_memory(v256_shards, werr));
+    assert(eng_d2t.init(opts_d, werr) && eng_d2t.load_model_from_memory(v256_shards, werr));
+    assert(eng_d2t.mtp_draft_vocab_active() && eng_d2t.mtp_draft_vocab_size() == 128);
+
+    // 1. Test non-identity d2t on step 1 (record), step 2 (baked replay), step 3 (baked replay),
+    //    AND second from_trunk_h=true call (baked mtp_slot=1 replay)!
+    const std::vector<int32_t> prompt_long = {
+        4, 17, 88, 2, 199, 6, 42, 12, 55, 73, 101, 211};
+    int32_t tok_p = -1, tok_d = -1;
+    assert(eng_plain.prefill(prompt_long, tok_p, nullptr, false, werr));
+    assert(eng_d2t.prefill(prompt_long, tok_d, nullptr, false, werr));
+    assert(tok_p == tok_d);
+
+    auto check_mtp_d2t_step = [&](int32_t in_tok, int32_t m_pos, bool from_trunk_h) -> int32_t {
+      int32_t out_tok = -1;
+      std::vector<float> lg;
+      assert(eng_d2t.forward_mtp_step_one(in_tok, m_pos, from_trunk_h, out_tok, &lg, werr));
+      assert(lg.size() == 128u);
+      int32_t best_sub = 0;
+      for (int32_t i = 1; i < 128; ++i) {
+        if (lg[static_cast<size_t>(i)] > lg[static_cast<size_t>(best_sub)]) best_sub = i;
+      }
+      assert(out_tok == d2t[static_cast<size_t>(best_sub)]);
+      assert(out_tok != best_sub);
+      if (eng_d2t.supports_minp_extract()) {
+        int32_t minp_tok = -1;
+        NemoChonkAqlEngine::MinpRowData mrow{};
+        const float delta = static_cast<float>(std::log(0.05) - 1e-4);
+        assert(eng_d2t.forward_mtp_step_one_minp(in_tok, m_pos, from_trunk_h, delta, minp_tok, mrow, werr));
+        assert(minp_tok == out_tok);
+        assert(mrow.is_draft_vocab && mrow.vocab_size == 128);
+        assert(d2t[static_cast<size_t>(mrow.best_id)] == out_tok);
+      }
+      return out_tok;
+    };
+
+    // Pass A: records baked_mtp_plans[1] on d=0 and [0] on d=1, replays [0] on d=2,3!
+    int32_t cur_dt = tok_d;
+    for (int32_t d = 0; d < 4; ++d) {
+      cur_dt = check_mtp_d2t_step(cur_dt, 11 + d, d == 0);
+    }
+    // Pass B: replays baked_mtp_plans[1] on d=0 AND baked_mtp_plans[0] on d=1..3!
+    cur_dt = tok_d;
+    for (int32_t d = 0; d < 4; ++d) {
+      cur_dt = check_mtp_d2t_step(cur_dt, 15 + d, d == 0);
+    }
+
+    // 2a. 1-burst blk.40 chain + verify parity with non-identity d2t
+    std::vector<int32_t> seq_p = {tok_p}, seq_d = {tok_d};
+    int32_t cp = tok_p, cd = tok_d;
+    while (seq_p.size() < 16u) {
+      std::vector<int32_t> am;
+      assert(eng_plain.forward_trunk(std::span<const int32_t>(&cp, 1), 1, am, nullptr, werr));
+      cp = am[0];
+      seq_p.push_back(cp);
+    }
+    while (seq_d.size() < 16u) {
+      std::vector<int32_t> em;
+      NemoChonkStepStats st{};
+      assert(eng_d2t.decode_greedy_step(cd, 4, em, st, werr));
+      assert(st.mtp_proposed == 4);
+      for (int32_t tk : em) {
+        if (seq_d.size() < 16u) seq_d.push_back(tk);
+      }
+      cd = em.back();
+    }
+    assert(seq_p == seq_d);
+
+    // 2b. pos >= dsa_topk sparse DSA baked verify + shortcut overlap + blk.40 sliding window parity!
+    {
+      const auto sparse_gguf = build_sparse_dsa_nemochonk_gguf(/*idx_topk=*/8u);
+      std::vector<std::span<const uint8_t>> sparse_shards = {
+          std::span<const uint8_t>(sparse_gguf.data(), sparse_gguf.size())};
+      NemoChonkAqlEngine sp_ref, sp_baked;
+      assert(sp_ref.init(make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env), werr) &&
+             sp_ref.load_model_from_memory(sparse_shards, werr));
+      assert(sp_baked.init(make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env), werr) &&
+             sp_baked.load_model_from_memory(sparse_shards, werr));
+
+      const std::vector<int32_t> sp_prompt = {1, 5, 11, 17, 23, 29, 31, 37, 41, 43, 47, 53};  // 12 > idx_topk=8!
+      int32_t tr = -1, tb = -1;
+      assert(sp_ref.prefill(sp_prompt, tr, nullptr, false, werr));
+      assert(sp_baked.prefill(sp_prompt, tb, nullptr, false, werr));
+      assert(tr == tb);
+
+      // Verify multiple steps past dsa_topk=8 (records sparse baked_plans[M][2] on step 1, replays on steps 2..4!)
+      std::vector<int32_t> sp_seq_ref = {tr}, sp_seq_mtp = {tb};
+      int32_t cr = tr, cb = tb;
+      while (sp_seq_ref.size() < 16u) {
+        std::vector<int32_t> am;
+        assert(sp_ref.forward_trunk(std::span<const int32_t>(&cr, 1), 1, am, nullptr, werr));
+        cr = am[0];
+        sp_seq_ref.push_back(cr);
+      }
+      while (sp_seq_mtp.size() < 16u) {
+        std::vector<int32_t> em;
+        NemoChonkStepStats st{};
+        assert(sp_baked.decode_greedy_step(cb, 3, em, st, werr));
+        for (int32_t tk : em) {
+          if (sp_seq_mtp.size() < 16u) sp_seq_mtp.push_back(tk);
+        }
+        cb = em.back();
+      }
+      assert(sp_seq_ref == sp_seq_mtp);
+
+      // Verify verify_mtp_chain_minp at pos >= dsa_topk across 2 consecutive calls (record + baked replay!)
+      if (sp_baked.supports_minp_extract()) {
+        sp_ref.reset_state();
+        sp_baked.reset_state();
+        int32_t sr0 = -1, sb0 = -1;
+        assert(sp_ref.prefill(sp_prompt, sr0, nullptr, false, werr));
+        assert(sp_baked.prefill(sp_prompt, sb0, nullptr, false, werr));
+        const std::vector<int32_t> vtoks = {sb0, 3, 7, 11, 15};
+        const std::vector<float> vdeltas(vtoks.size(), static_cast<float>(std::log(0.05) - 1e-4));
+        for (int iter = 0; iter < 2; ++iter) {
+          std::vector<int32_t> am_dense, am_minp;
+          std::vector<std::vector<float>> lg_dense;
+          std::vector<NemoChonkAqlEngine::MinpRowData> rows_minp;
+          assert(sp_ref.verify_mtp_chain(vtoks, am_dense, &lg_dense, werr));
+          assert(sp_baked.verify_mtp_chain_minp(vtoks, vdeltas, am_minp, rows_minp, werr));
+          assert(am_dense == am_minp && rows_minp.size() == vtoks.size());
+          for (size_t r = 0; r < vtoks.size(); ++r) {
+            assert(rows_minp[r].best_id == am_dense[r]);
+            assert(rows_minp[r].count >= 1 || rows_minp[r].overflow != 0);
+          }
+        }
+      }
+    }
+
+    // 3. bf16_multi_proj_m8 (N=24, 72, 512; M=1..8) parity vs FP64 reference (<1e-3)
+    {
+      auto f32_to_bf16_rn = [](float x) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+      };
+      auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+      };
+      constexpr int32_t K = 256;
+      const int32_t ns[3] = {24, 72, 512};
+      std::mt19937 rng(20261225u);
+      std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+      std::vector<uint16_t> w0(static_cast<size_t>(ns[0]) * K);
+      std::vector<uint16_t> w1(static_cast<size_t>(ns[1]) * K);
+      std::vector<uint16_t> w2(static_cast<size_t>(ns[2]) * K);
+      for (auto& v : w0) v = f32_to_bf16_rn(dist(rng));
+      for (auto& v : w1) v = f32_to_bf16_rn(dist(rng));
+      for (auto& v : w2) v = f32_to_bf16_rn(dist(rng));
+      std::vector<float> x_all(8u * K);
+      for (auto& v : x_all) v = dist(rng);
+
+      auto ref_fp64 = [&](const std::vector<uint16_t>& w, int32_t N, int32_t M) {
+        std::vector<float> y(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < K; ++k) {
+              acc += static_cast<double>(bf16_to_f32(w[static_cast<size_t>(n) * K + k])) *
+                     static_cast<double>(x_all[static_cast<size_t>(m) * K + k]);
+            }
+            y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+          }
+        }
+        return y;
+      };
+
+      // Host FMA simulation of k_nc_bf16_multi_proj_m8 (always verified on CPU/Metal/AQL!)
+      for (int32_t M = 1; M <= 8; ++M) {
+        const std::vector<uint16_t>* ws[3] = {&w0, &w1, &w2};
+        for (int p = 0; p < 3; ++p) {
+          const int32_t N = ns[p];
+          const auto y_ref = ref_fp64(*ws[p], N, M);
+          std::vector<float> y_sim(static_cast<size_t>(M) * N, 0.0f);
+          for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+              float lane_acc[32] = {};
+              for (int32_t lane = 0; lane < 32; ++lane) {
+                for (int32_t s = 0; s + lane * 8 < K; s += 256) {
+                  const int32_t col = s + lane * 8;
+                  float d = 0.0f;
+                  for (int32_t j = 0; j < 8; ++j) {
+                    d = std::fma(bf16_to_f32((*ws[p])[static_cast<size_t>(n) * K + col + j]),
+                                 x_all[static_cast<size_t>(m) * K + col + j], d);
+                  }
+                  lane_acc[lane] += d;
+                }
+              }
+              float tot = 0.0f;
+              for (int32_t lane = 0; lane < 32; ++lane) tot += lane_acc[lane];
+              y_sim[static_cast<size_t>(m) * N + n] = tot;
+            }
+          }
+          assert(max_abs_diff_vec(y_sim, y_ref) < 1e-3f);
+        }
+      }
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      {
+        catalyst::KfdRuntime kfd;
+        catalyst::HsacoModule mod{};
+        std::string kerr;
+        assert(kfd.init(kerr));
+        const std::string hp = hsaco_env ? std::string(hsaco_env) : std::string("nemochonk_gfx1151.hsaco");
+        assert(kfd.load_hsaco_file(hp, mod, kerr));
+        const catalyst::AqlKernelInfo* km8 = nullptr;
+        for (const auto& ki : mod.parsed.kernels) {
+          if (ki.name == "k_nc_bf16_multi_proj_m8" ||
+              (ki.name.size() > 23u && ki.name.compare(0, 23u, "k_nc_bf16_multi_proj_m8") == 0 && ki.name[23] == '.')) {
+            km8 = &ki;
+            break;
+          }
+        }
+        assert(km8 != nullptr && "missing k_nc_bf16_multi_proj_m8 in HSACO");
+        catalyst::KfdBuffer bw0{}, bw1{}, bw2{}, bx{}, by0{}, by1{}, by2{}, bka{};
+        auto au = [&](size_t bytes, catalyst::KfdBuffer& b) {
+          assert(kfd.alloc_coherent_uma(std::max<size_t>(4096u, bytes), 4096u, b, kerr));
+        };
+        au(w0.size() * 2u, bw0); au(w1.size() * 2u, bw1); au(w2.size() * 2u, bw2);
+        au(x_all.size() * 4u, bx);
+        au(8u * ns[0] * 4u, by0); au(8u * ns[1] * 4u, by1); au(8u * ns[2] * 4u, by2);
+        au(4096u, bka);
+        std::memcpy(bw0.cpu_ptr, w0.data(), w0.size() * 2u);
+        std::memcpy(bw1.cpu_ptr, w1.data(), w1.size() * 2u);
+        std::memcpy(bw2.cpu_ptr, w2.data(), w2.size() * 2u);
+        std::memcpy(bx.cpu_ptr, x_all.data(), x_all.size() * 4u);
+        const auto hctx = kfd.hidden_kernarg_context();
+        for (int32_t M = 1; M <= 8; ++M) {
+          const uint32_t gx = static_cast<uint32_t>((ns[0] + ns[1] + ns[2] + 3) / 4);
+          catalyst::KernargPacker kp(*km8, std::span<uint8_t>(bka.cpu_bytes(), km8->kernarg_segment_size));
+          assert(kp.push_ptr(bw0.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(ns[0], kerr) &&
+                 kp.push_ptr(bw1.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(ns[1], kerr) &&
+                 kp.push_ptr(bw2.va, kerr) && kp.push_ptr(by2.va, kerr) && kp.push<int32_t>(ns[2], kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(bx.va, kerr) && kp.push<int32_t>(M, kerr) && kp.push<int32_t>(K, kerr) &&
+                 kp.finalize(gx, 1, 1, 128, 1, 1, kerr, hctx));
+          catalyst::AqlKernelDispatchPacket pkt{};
+          assert(kfd.make_dispatch_packet(mod, *km8, bka.va, gx, 1, 1, 128, 1, 1, pkt, kerr));
+          std::atomic_thread_fence(std::memory_order_release);
+          assert(kfd.submit_raw_burst(std::span<catalyst::AqlKernelDispatchPacket>(&pkt, 1), true, kerr));
+          std::atomic_thread_fence(std::memory_order_acquire);
+          auto chk = [&](const catalyst::KfdBuffer& by, const std::vector<uint16_t>& w, int32_t N) {
+            std::vector<float> got(static_cast<size_t>(M) * N);
+            std::memcpy(got.data(), by.cpu_ptr, got.size() * 4u);
+            const auto ref = ref_fp64(w, N, M);
+            assert(max_abs_diff_vec(got, ref) < 1e-3f);
+          };
+          chk(by0, w0, ns[0]); chk(by1, w1, ns[1]); chk(by2, w2, ns[2]);
+        }
+        kfd.free_buffer(bw0); kfd.free_buffer(bw1); kfd.free_buffer(bw2);
+        kfd.free_buffer(bx); kfd.free_buffer(by0); kfd.free_buffer(by1); kfd.free_buffer(by2);
+        kfd.free_buffer(bka);
+        kfd.unload_hsaco(mod);
+        kfd.shutdown();
+      }
+#endif
+    }
+
+    std::printf("[PASS] Wave 5 (PR #206): non-identity d2t baked step1/step2+ remap, pos>=dsa_topk sparse baked + 1-burst chain + minp_extract, and bf16_multi_proj_m8 (N=24,72,512; M=1..8) <1e-3 parity!\n");
+    std::fflush(stdout);
+  });
   return 0;
 }
