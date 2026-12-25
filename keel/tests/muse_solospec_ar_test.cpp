@@ -912,6 +912,30 @@ void test_end_to_end_64_parity() {
   std::printf("[SoloSpecAR] PASS: end-to-end 64/64 exact parity (greedy & Coupled Gumbel-Max T=1.0, partial d2t)\n");
 }
 
+void test_fuser_last_tap_skip_and_nope() {
+  const auto arch = make_tiny_arch();
+  auto m = make_tiny_model(arch, 12, false, 707u);
+  m.cfg.rope_theta = 0.0f;
+  std::string err;
+  assert(m.cfg.validate(arch.n_layers, arch.dim, arch.vocab_size, err));
+  std::fill(m.fuser_up.begin(), m.fuser_up.end(), 0.0f);
+
+  const int32_t D = m.cfg.hidden_size;
+  const int32_t nt = m.cfg.num_taps();
+  const int32_t f_in = m.cfg.fuser_in_dim();
+  std::mt19937 rng(708u);
+  const auto taps = rand_vec(rng, static_cast<size_t>(2) * f_in, -3.0f, 3.0f);
+  std::vector<float> h_ctx(static_cast<size_t>(2) * D, -999.0f);
+  ssar_fuser_fwd(m, taps.data(), 2, h_ctx.data());
+  for (int32_t r = 0; r < 2; ++r) {
+    const size_t last_off = (static_cast<size_t>(r) * nt + (nt - 1)) * D;
+    for (int32_t c = 0; c < D; ++c) {
+      assert(std::fabs(h_ctx[static_cast<size_t>(r) * D + c] - taps[last_off + c]) < 1e-6f);
+    }
+  }
+  std::printf("[SoloSpecAR] PASS: fuser last-tap residual skip + NoPE (rope_theta=0)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -920,6 +944,7 @@ int main() {
   test_prefix_kv_alignment_and_swa_window();
   test_schedules_expand_gumbel_and_early_stop();
   test_end_to_end_64_parity();
+  test_fuser_last_tap_skip_and_nope();
   std::printf("[SoloSpecAR] ALL TESTS PASSED\n");
   return 0;
 }

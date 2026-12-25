@@ -25703,7 +25703,7 @@ class MuseGlimmerEngine {
                       256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(raw_taps_va, err) && kp.push_ptr(ssar_fuser_tap_norm_, err) &&
-                               kp.push_ptr(sv(ssar_sc_.tap_norm_off), err) &&
+                               kp.push_ptr(sv(ssar_sc_.tap_norm_off), err) && kp.push_ptr(out_h_ctx_va, err) &&
                                kp.push<int32_t>(M, err) && kp.push<int32_t>(nt, err) &&
                                kp.push<int32_t>(D, err) && kp.push<float>(ssar_cfg_.rms_norm_eps, err);
                       }, err) &&
@@ -25712,7 +25712,7 @@ class MuseGlimmerEngine {
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(sv(ssar_sc_.fuser_hid_off), err) && kp.push<int32_t>(M * r_f, err);
                       }, err) &&
-           emit_ssar_linear(burst, ssar_fuser_up_, sv(ssar_sc_.fuser_hid_off), out_h_ctx_va, M, 0, err);
+           emit_ssar_linear(burst, ssar_fuser_up_, sv(ssar_sc_.fuser_hid_off), out_h_ctx_va, M, 1, err);
   }
 
   bool emit_ssar_fc_in(

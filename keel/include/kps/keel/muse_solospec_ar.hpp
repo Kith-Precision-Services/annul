@@ -183,7 +183,7 @@ struct SoloSpecArConfig {
       err = "SoloSpec-AR: invalid draft_vocab_size " + std::to_string(draft_vocab_size);
       return false;
     }
-    if (!std::isfinite(rope_theta) || rope_theta <= 0.0f ||
+    if (!std::isfinite(rope_theta) || rope_theta < 0.0f ||
         !std::isfinite(qk_scale_factor) || qk_scale_factor <= 0.0f ||
         !std::isfinite(rms_norm_eps) || rms_norm_eps <= 0.0f ||
         !std::isfinite(post_norm_eps) || post_norm_eps <= 0.0f ||
@@ -662,11 +662,14 @@ inline void ssar_fuser_fwd(
       ssar_rmsnorm(raw_taps + off, m.fuser_tap_norm.data() + static_cast<size_t>(ti) * static_cast<size_t>(D),
                    /*centered=*/true, m.cfg.rms_norm_eps, 1, D, normed.data() + off);
     }
+    const size_t last_off = (static_cast<size_t>(r) * static_cast<size_t>(nt) + static_cast<size_t>(nt - 1)) *
+                            static_cast<size_t>(D);
+    std::copy_n(raw_taps + last_off, D, out_h_ctx + static_cast<size_t>(r) * static_cast<size_t>(D));
   }
   std::vector<float> hid(static_cast<size_t>(rows) * static_cast<size_t>(r_f));
   ssar_linear_t(normed.data(), m.fuser_down.data(), rows, f_in, r_f, false, hid.data());
   ssar_silu_inplace(hid.data(), hid.size());
-  ssar_linear_t(hid.data(), m.fuser_up.data(), rows, r_f, D, false, out_h_ctx);
+  ssar_linear_t(hid.data(), m.fuser_up.data(), rows, r_f, D, /*add_res=*/true, out_h_ctx);
 }
 
 inline void ssar_fc_in_fwd(

@@ -16580,6 +16580,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_tap_norm_centered(
     const float* __restrict__ x,
     const float* __restrict__ w,
     float* __restrict__ out,
+    float* __restrict__ skip_out,
     int32_t M,
     int32_t K,
     int32_t D,
@@ -16610,8 +16611,12 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_tap_norm_centered(
   if (tid == 0) s_wave[0] = rsqrtf(tot / static_cast<float>(D) + eps);
   __syncthreads();
   const float inv = s_wave[0];
+  const bool emit_skip = (skip_out != nullptr) && (k == K - 1);
+  float* sk = emit_skip ? (skip_out + static_cast<size_t>(m) * static_cast<size_t>(D)) : nullptr;
   for (int32_t c = tid; c < D; c += 256) {
-    ok[c] = xk[c] * inv * (1.0f + wk[c]);
+    const float v = xk[c];
+    ok[c] = v * inv * (1.0f + wk[c]);
+    if (emit_skip) sk[c] = v;
   }
 }
 
