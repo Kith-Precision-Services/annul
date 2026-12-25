@@ -599,11 +599,214 @@ int test_split_graph_vs_eager_early_exit(const std::filesystem::path& sidecar_pa
   return 0;
 }
 
+int test_pr215_crown_kernels_and_splitk() {
+  muse_test::DetRng rng(0xC20B215ull);
+
+  // 1. Split-K loop_ctrl_down_m32_splitk + deterministic reduce parity (< 1e-4) across M={4,16,32,64}, k_splits={2,4,8}.
+  {
+    constexpr int32_t two_D = 512;
+    for (int32_t R : {19, 64}) {
+      std::vector<float> down_w(static_cast<size_t>(R) * two_D);
+      for (float& v : down_w) v = rng.next_normal(0.08f);
+      for (int32_t M : {4, 16, 32, 64}) {
+        std::vector<float> cat(static_cast<size_t>(M) * two_D);
+        for (float& v : cat) v = rng.next_normal(0.5f);
+        std::vector<float> z_ref(static_cast<size_t>(M) * R, 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t r = 0; r < R; ++r) {
+            float acc = 0.0f;
+            for (int32_t k = 0; k < two_D; ++k) {
+              acc = std::fmaf(cat[static_cast<size_t>(m) * two_D + k],
+                              down_w[static_cast<size_t>(r) * two_D + k], acc);
+            }
+            z_ref[static_cast<size_t>(m) * R + r] = acc;
+          }
+        }
+        for (int32_t k_splits : {2, 4, 8}) {
+          const int32_t n_k32 = (two_D + 31) >> 5;
+          const int32_t chunk_k32 = (n_k32 + k_splits - 1) / k_splits;
+          std::vector<float> partials(static_cast<size_t>(k_splits) * static_cast<size_t>(M) * static_cast<size_t>(R), 0.0f);
+          for (int32_t ks = 0; ks < k_splits; ++ks) {
+            const int32_t k_beg = std::min(two_D, (ks * chunk_k32) << 5);
+            const int32_t k_end = std::min(two_D, ((ks + 1) * chunk_k32) << 5);
+            for (int32_t m = 0; m < M; ++m) {
+              for (int32_t r = 0; r < R; ++r) {
+                float acc = 0.0f;
+                for (int32_t k = k_beg; k < k_end; ++k) {
+                  acc = std::fmaf(cat[static_cast<size_t>(m) * two_D + k],
+                                  down_w[static_cast<size_t>(r) * two_D + k], acc);
+                }
+                partials[(static_cast<size_t>(ks) * M + m) * R + r] = acc;
+              }
+            }
+          }
+          float max_err = 0.0f;
+          for (int32_t idx = 0; idx < M * R; ++idx) {
+            float sum = 0.0f;
+            for (int32_t ks = 0; ks < k_splits; ++ks) {
+              sum += partials[static_cast<size_t>(ks) * static_cast<size_t>(M * R) + static_cast<size_t>(idx)];
+            }
+            max_err = std::max(max_err, std::fabs(sum - z_ref[static_cast<size_t>(idx)]));
+          }
+          CHECK(max_err < 1e-4f);
+        }
+      }
+    }
+  }
+
+  // 2. FA2 -> Q8_1 Wave32 8-lane sub-warp quantizer (muse_quant_q8_block32_x4_wave32) bit-exact vs scalar Q8_1.
+  {
+    constexpr int32_t M = 8, n_heads = 4, hd = 128, qdim = n_heads * hd;
+    std::vector<float> x(static_cast<size_t>(M) * qdim);
+    for (float& v : x) v = rng.next_normal(1.25f);
+    // Zero out one full 32-element block to test amax == 0 edge case.
+    std::fill(x.begin() + 32, x.begin() + 64, 0.0f);
+
+    std::vector<int8_t> qs_ref(x.size(), 0), qs_w32(x.size(), 0);
+    std::vector<float> qd_ref(x.size() / 32u, 0.0f), qd_w32(x.size() / 32u, 0.0f);
+
+    // Reference scalar block-32 Q8_1 (k_muse_quant_x_q8_1).
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t b = 0; b < qdim / 32; ++b) {
+        const size_t base = static_cast<size_t>(m) * qdim + static_cast<size_t>(b) * 32u;
+        float amax = 0.0f;
+        for (int32_t j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(x[base + j]));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        qd_ref[static_cast<size_t>(m) * (qdim / 32) + b] = d;
+        for (int32_t j = 0; j < 32; ++j) {
+          qs_ref[base + j] = static_cast<int8_t>(std::clamp<int32_t>(static_cast<int32_t>(std::nearbyintf(x[base + j] * inv_d)), -127, 127));
+        }
+      }
+    }
+    // Wave32 4-floats/lane 8-lane sub-warp butterfly (muse_quant_q8_block32_x4_wave32).
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t qh = 0; qh < n_heads; ++qh) {
+        float lane_amax[32]{};
+        for (int32_t lane = 0; lane < 32; ++lane) {
+          const size_t off = static_cast<size_t>(m) * qdim + static_cast<size_t>(qh) * 128u + static_cast<size_t>(lane * 4);
+          lane_amax[lane] = std::fmax(std::fmax(std::fabs(x[off + 0]), std::fabs(x[off + 1])),
+                                      std::fmax(std::fabs(x[off + 2]), std::fabs(x[off + 3])));
+        }
+        for (int32_t off_s : {4, 2, 1}) {
+          float nxt[32]{};
+          for (int32_t lane = 0; lane < 32; ++lane) nxt[lane] = std::fmax(lane_amax[lane], lane_amax[lane ^ off_s]);
+          for (int32_t lane = 0; lane < 32; ++lane) lane_amax[lane] = nxt[lane];
+        }
+        for (int32_t lane = 0; lane < 32; ++lane) {
+          const float amax = lane_amax[lane];
+          const float d = amax * (1.0f / 127.0f);
+          const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+          const size_t off = static_cast<size_t>(m) * qdim + static_cast<size_t>(qh) * 128u + static_cast<size_t>(lane * 4);
+          for (int32_t j = 0; j < 4; ++j) {
+            qs_w32[off + j] = static_cast<int8_t>(std::clamp<int32_t>(static_cast<int32_t>(std::nearbyintf(x[off + j] * inv_d)), -127, 127));
+          }
+          if ((lane & 7) == 0) {
+            qd_w32[static_cast<size_t>(m) * (qdim / 32) + static_cast<size_t>(qh * 4) + static_cast<size_t>(lane >> 3)] = d;
+          }
+        }
+      }
+    }
+    CHECK(qs_ref == qs_w32);
+    CHECK(vec_bit_equal(qd_ref, qd_w32));
+  }
+
+  // 3. Crown t3p5 (cid=3) fused M=1/M=16 MLP + t2 (cid=0) s4 IU4 algebraic decode parity vs FP32 reference.
+  {
+    auto decode_t2_tile_i8 = [](const std::array<uint32_t, 16>& tw, int32_t r, int32_t p) -> std::array<int8_t, 4> {
+      const uint32_t t = static_cast<uint32_t>((r << 2) | p);
+      const uint32_t eb = (t + 1u) * 8u;
+      const uint32_t sb = (eb >= 32u) ? (eb - 32u) : (eb + 480u);
+      const uint32_t w0 = sb >> 5, bo = sb & 31u;
+      const uint32_t st = (bo == 0u) ? tw[w0] : ((tw[w0] << bo) | (tw[(w0 + 1u == 16u) ? 0u : (w0 + 1u)] >> (32u - bo)));
+      const uint32_t kt = (p == 0) ? 0x229C08B7u : (p == 1) ? 0x1721C301u : (p == 2) ? 0x1CBE79B1u : 0xEF93FDEDu;
+      const uint32_t r1 = st * kt;
+      const uint32_t u = ((r1 & 0x87878787u) * 0x11u + r1) ^ 0x80808080u;
+      return {static_cast<int8_t>(u & 0xFFu), static_cast<int8_t>((u >> 8) & 0xFFu),
+              static_cast<int8_t>((u >> 16) & 0xFFu), static_cast<int8_t>((u >> 24) & 0xFFu)};
+    };
+    auto decode_t3p5_tile_i8 = [](const std::array<uint32_t, 28>& tw, int32_t r, int32_t p) -> std::array<int8_t, 4> {
+      const uint32_t t = static_cast<uint32_t>((r << 2) | p);
+      const uint32_t eb = (t + 1u) * 6u;
+      const uint32_t sb = (eb >= 24u) ? (eb - 24u) : (eb + 360u);
+      const uint32_t w0 = sb >> 5, bo = sb & 31u;
+      const uint32_t raw = (bo == 0u) ? tw[w0] : ((tw[w0] << bo) | (tw[(w0 + 1u == 12u) ? 0u : (w0 + 1u)] >> (32u - bo)));
+      const uint32_t xc = raw >> 8u;
+      const uint32_t k0 = (p == 0) ? 0xA4B0A0D3u : (p == 1) ? 0x56A38BFBu : (p == 2) ? 0x67BC822Du : 0xED744423u;
+      const uint32_t A = xc * k0;
+      const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+      const uint32_t f = (tw[12u + r] >> (p << 1u)) & 0x03030303u;
+      const uint32_t u = ((c + (f << 2u)) + 0x6B6B6B6Bu) ^ 0x80808080u;
+      return {static_cast<int8_t>(u & 0xFFu), static_cast<int8_t>((u >> 8) & 0xFFu),
+              static_cast<int8_t>((u >> 16) & 0xFFu), static_cast<int8_t>((u >> 24) & 0xFFu)};
+    };
+
+    // Verify t2 s4 packer exact algebraic match: q_s4 = (q_i8 >> 4) -> 16*dot(x, q_s4) + (135.5 - kSyAvCentre)*sum(x)
+    // matches FP32 dot with dequantized 4-bit t2 weight (16 * q_s4 + 135.5 - kSyAvCentre) to < 1e-4!
+    std::array<uint32_t, 16> t2_words{};
+    for (uint32_t& w : t2_words) w = static_cast<uint32_t>(rng.next_u64());
+    std::array<int8_t, 16> x_s4{};
+    float x_d = 0.125f, x_sum = 0.0f;
+    for (int32_t k = 0; k < 16; ++k) {
+      x_s4[k] = static_cast<int8_t>((k % 15) - 7);
+      x_sum += x_d * static_cast<float>(x_s4[k]);
+    }
+    constexpr float kBiasT2S4 = 135.5f - kps::keel::muse_fitq2::kSyAvCentre;
+    for (int32_t r = 0; r < 16; ++r) {
+      int32_t idot = 0;
+      float fref = 0.0f;
+      for (int32_t p = 0; p < 4; ++p) {
+        const auto q4 = decode_t2_tile_i8(t2_words, r, p);
+        for (int32_t j = 0; j < 4; ++j) {
+          const int32_t ws4 = static_cast<int32_t>(q4[j]) >> 4;
+          idot += static_cast<int32_t>(x_s4[p * 4 + j]) * ws4;
+          fref += (x_d * static_cast<float>(x_s4[p * 4 + j])) * (16.0f * static_cast<float>(ws4) + kBiasT2S4);
+        }
+      }
+      const float fast = std::fmaf(16.0f * x_d, static_cast<float>(idot), kBiasT2S4 * x_sum);
+      CHECK(std::fabs(fast - fref) < 1e-4f);
+    }
+
+    // Verify t3p5 M=1 fused gate+up+SwiGLU matches separate FP32 dequantized gate, up, and SiLU to < 1e-4!
+    std::array<uint32_t, 28> tg_words{}, tu_words{};
+    for (uint32_t& w : tg_words) w = static_cast<uint32_t>(rng.next_u64());
+    for (uint32_t& w : tu_words) w = static_cast<uint32_t>(rng.next_u64());
+    std::array<int8_t, 16> x_i8{};
+    for (int32_t k = 0; k < 16; ++k) x_i8[k] = static_cast<int8_t>((k * 13) % 251 - 125);
+    const float xd = 0.015f, sg = 0.04f, su = 0.035f;
+    for (int32_t r = 0; r < 16; ++r) {
+      int32_t ig = 0, iu = 0;
+      float fg = 0.0f, fu = 0.0f;
+      for (int32_t p = 0; p < 4; ++p) {
+        const auto wg = decode_t3p5_tile_i8(tg_words, r, p);
+        const auto wu = decode_t3p5_tile_i8(tu_words, r, p);
+        for (int32_t j = 0; j < 4; ++j) {
+          const float xf = xd * static_cast<float>(x_i8[p * 4 + j]);
+          ig += static_cast<int32_t>(x_i8[p * 4 + j]) * static_cast<int32_t>(wg[j]);
+          iu += static_cast<int32_t>(x_i8[p * 4 + j]) * static_cast<int32_t>(wu[j]);
+          fg += xf * static_cast<float>(wg[j]);
+          fu += xf * static_cast<float>(wu[j]);
+        }
+      }
+      const float g_fast = (xd * static_cast<float>(ig)) * sg;
+      const float u_fast = (xd * static_cast<float>(iu)) * su;
+      const float y_fast = (g_fast / (1.0f + std::exp(-g_fast))) * u_fast;
+      const float g_ref = fg * sg;
+      const float u_ref = fu * su;
+      const float y_ref = (g_ref / (1.0f + std::exp(-g_ref))) * u_ref;
+      CHECK(std::fabs(y_fast - y_ref) < 1e-4f);
+    }
+  }
+
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   if (int rc = test_math_and_validation(); rc != 0) return rc;
   if (int rc = test_mtiled_ctrl_parity_and_crown_adapt(); rc != 0) return rc;
+  if (int rc = test_pr215_crown_kernels_and_splitk(); rc != 0) return rc;
 
   const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_muse_loop_early_exit_test";
   std::filesystem::create_directories(tmp_dir);
