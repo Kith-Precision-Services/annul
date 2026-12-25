@@ -69,13 +69,16 @@ __device__ __forceinline__ int32_t muse_sv_shfl_down_i32(int32_t v, int off) noe
 }
 
 __device__ __forceinline__ double muse_sv_shfl_down_f64(double v, int off) noexcept {
-  const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(v));
+  uint64_t bits = 0ull;
+  __builtin_memcpy(&bits, &v, sizeof(bits));
   const int32_t lo = static_cast<int32_t>(bits & 0xffffffffull);
   const int32_t hi = static_cast<int32_t>(bits >> 32u);
   const uint32_t olo = static_cast<uint32_t>(muse_sv_shfl_down_i32(lo, off));
   const uint32_t ohi = static_cast<uint32_t>(muse_sv_shfl_down_i32(hi, off));
-  return __longlong_as_double(
-      static_cast<long long>((static_cast<uint64_t>(ohi) << 32u) | static_cast<uint64_t>(olo)));
+  const uint64_t nbits = (static_cast<uint64_t>(ohi) << 32u) | static_cast<uint64_t>(olo);
+  double out = 0.0;
+  __builtin_memcpy(&out, &nbits, sizeof(out));
+  return out;
 }
 
 __device__ __forceinline__ bool muse_sv_better(
