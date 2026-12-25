@@ -140,7 +140,23 @@ inline TensorBlob make_mxfp4_exps(const std::string& name, uint64_t K, uint64_t 
   return tb;
 }
 
-inline std::vector<uint8_t> build_synthetic_nemochonk_gguf() {
+inline TensorBlob make_bf16_tensor(const std::string& name, std::vector<uint64_t> ne,
+                                  std::mt19937& rng, float scale) {
+  size_t n = 1;
+  for (uint64_t d : ne) n *= static_cast<size_t>(d);
+  std::uniform_real_distribution<float> dist(-scale, scale);
+  TensorBlob tb{name, 30u, std::move(ne), std::vector<uint8_t>(n * 2)};
+  uint16_t* p = reinterpret_cast<uint16_t*>(tb.bytes.data());
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t u = 0;
+    const float v = dist(rng);
+    std::memcpy(&u, &v, 4);
+    p[i] = static_cast<uint16_t>(u >> 16);
+  }
+  return tb;
+}
+
+inline std::vector<uint8_t> build_synthetic_nemochonk_gguf(bool tightq8_gdp = false) {
   // Exact NemoChonk head dims (HD=256, GDP_DK=128, GDP_DV=64, GDP_HH=3) so BOTH the
   // C++20 host reference AND live gfx1151 Catalyst-AQL HSACO kernels execute bit-identically!
   constexpr uint32_t D = 128;
@@ -191,8 +207,10 @@ inline std::vector<uint8_t> build_synthetic_nemochonk_gguf() {
     ts.push_back(make_f32_tensor(p + "ssm_conv1d.weight", {4, qd + kd + vd}, rng, 0.2f));
     ts.push_back(make_f32_const(p + "ssm_a", {GDP_H}, {-0.5f, -0.8f}));
     ts.push_back(make_f32_const(p + "ssm_dt.bias", {GDP_H}, {0.1f, -0.1f}));
-    ts.push_back(make_f32_tensor(p + "ssm_alpha.weight", {D, GDP_H}, rng, 0.1f));
-    ts.push_back(make_f32_tensor(p + "ssm_beta.weight", {D, GDP_HH * GDP_H}, rng, 0.1f));
+    ts.push_back(tightq8_gdp ? make_bf16_tensor(p + "ssm_alpha.weight", {D, GDP_H}, rng, 0.1f)
+                             : make_f32_tensor(p + "ssm_alpha.weight", {D, GDP_H}, rng, 0.1f));
+    ts.push_back(tightq8_gdp ? make_bf16_tensor(p + "ssm_beta.weight", {D, GDP_HH * GDP_H}, rng, 0.1f)
+                             : make_f32_tensor(p + "ssm_beta.weight", {D, GDP_HH * GDP_H}, rng, 0.1f));
     ts.push_back(make_q8_0_tensor(p + "attn_gate.weight", D, GDP_H * GDP_DV, rng, 0.15f));
     ts.push_back(make_f32_const(p + "ssm_norm.weight", {GDP_H * GDP_DV},
                                 std::vector<float>(GDP_H * GDP_DV, 1.0f)));

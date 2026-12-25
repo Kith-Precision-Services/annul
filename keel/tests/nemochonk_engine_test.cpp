@@ -2843,5 +2843,71 @@ int main() {
   });
 #endif
 #endif
+
+  // TightQ8 mixed GDP fusion (4 Q8Soa + 2 BF16) across M=1,4,8,16,32,64 + Q8_0 -> Q4_0 draft shadow check.
+  run_isolated([&]() {
+    const auto tq8_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true);
+    std::vector<std::span<const uint8_t>> tq8_shards = {
+        std::span<const uint8_t>(tq8_gguf.data(), tq8_gguf.size())};
+    NemoChonkAqlEngine eng;
+    NemoChonkInitOptions opts = make_test_init_opts(128, 64, 4, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    std::string terr;
+    assert(eng.init(opts, terr));
+    assert(eng.load_model_from_memory(tq8_shards, terr));
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    const char* dh_env = std::getenv("ANNUL_NEMOCHONK_DRAFT_HEAD");
+    if (!dh_env || (std::string_view(dh_env) != "bf16" && std::string_view(dh_env) != "q8")) {
+      assert(eng.draft_head_shadow_is_q4());
+    }
+#endif
+    // Compare M=4, 8, 16, 32, 64 prefill logits vs sequential M=1 decode (exercises every fused Q8+BF16 bucket).
+    std::vector<int32_t> prompt64(64);
+    for (int32_t i = 0; i < 64; ++i) prompt64[static_cast<size_t>(i)] = (i * 7 + 3) % 64;
+    auto run_seq = [&](int32_t m_len, int32_t& out_tok, std::vector<float>& out_lg) {
+      eng.reset_state();
+      std::vector<int32_t> am;
+      for (int32_t i = 0; i < m_len; ++i) {
+        const int32_t tk = prompt64[static_cast<size_t>(i)];
+        assert(eng.forward_trunk(std::span<const int32_t>(&tk, 1), (i + 1 == m_len) ? 1 : 0, am,
+                                 (i + 1 == m_len) ? &out_lg : nullptr, terr));
+      }
+      out_tok = am[0];
+    };
+    float worst_md = 0.0f;
+    for (int32_t m_len : {1, 4, 8, 16, 32, 64}) {
+      int32_t t_seq = -1, t_bat = -1;
+      std::vector<float> l_seq, l_bat;
+      run_seq(m_len, t_seq, l_seq);
+      eng.reset_state();
+      std::vector<int32_t> am;
+      assert(eng.forward_trunk(std::span<const int32_t>(prompt64.data(), static_cast<size_t>(m_len)),
+                               1, am, &l_bat, terr));
+      t_bat = am[0];
+      const float md = max_abs_diff_vec(l_bat, l_seq);
+      worst_md = std::max(worst_md, md);
+      const float cs = cosine_similarity_vec(l_bat, l_seq);
+      assert(cs > 0.9999f);
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
+      assert(md < 1e-3f && t_bat == t_seq);
+#else
+      // Metal AMX switch at M>=5 can nudge a near-tied MoE router on synthetic weights; keep tight cos + check M<=4 exact.
+      if (m_len <= 4) {
+        assert(md < 1e-3f && t_bat == t_seq);
+      }
+#endif
+    }
+    // Exercise MTP depth-3 draft with Q8_0 output.weight (uses Q4_0 draft shadow on AQL).
+    std::vector<int32_t> drafts;
+    std::vector<std::vector<float>> draft_lgs;
+    assert(eng.draft_mtp_logits(prompt64.back(), 64, 3, drafts, draft_lgs, terr));
+    assert(drafts.size() == 3u && draft_lgs.size() == 3u);
+    for (const auto& dlg : draft_lgs) {
+      assert(!dlg.empty());
+      for (float v : dlg) assert(std::isfinite(v));
+    }
+    std::printf("[PASS] TightQ8 mixed GDP fusion (4 Q8Soa + 2 BF16) M=1,4,8,16,32,64 (worst_md=%.2e) + Q8_0->Q4_0 MTP draft shadow!\n",
+                worst_md);
+    std::fflush(stdout);
+  });
   return 0;
 }
