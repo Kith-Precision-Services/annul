@@ -464,24 +464,48 @@ __kernel void k_muse_loop_messages(
 
   int d4 = D >> 2;
   float scale = rsqrt((float)D);
-  __local float s16[16];
+  __local float s16[4][16];
   __local float sW[4][32];
+
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  __global const float4* q4_0 = (__global const float4*)(query + (size_t)0 * (size_t)D);
+  __global const float4* q4_1 = (__global const float4*)(query + (size_t)1 * (size_t)D);
+  __global const float4* q4_2 = (__global const float4*)(query + (size_t)2 * (size_t)D);
+  __global const float4* q4_3 = (__global const float4*)(query + (size_t)3 * (size_t)D);
 
   for (int s = 0; s < S; ++s) {
     __global const float4* st4 = (__global const float4*)(
         states + ((size_t)s * (size_t)M + (size_t)m) * (size_t)D);
-    for (int c = 0; c < 4; ++c) {
-      __global const float4* q4 = (__global const float4*)(query + (size_t)c * (size_t)D);
-      float dot = 0.0f;
-      for (int i = tid; i < d4; i += 256) {
-        float4 sv = st4[i];
-        float4 qv = q4[i];
-        dot = fma(sv.x, qv.x, fma(sv.y, qv.y, fma(sv.z, qv.z, fma(sv.w, qv.w, dot))));
-      }
-      float tot = ze_wg256_sum(dot, s16, tid);
-      if (tid == 0) sW[c][s] = tot * scale;
-      barrier(CLK_LOCAL_MEM_FENCE);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int i = tid; i < d4; i += 256) {
+      float4 sv = st4[i];
+      float4 q0 = q4_0[i];
+      float4 q1 = q4_1[i];
+      float4 q2 = q4_2[i];
+      float4 q3 = q4_3[i];
+      d0 = fma(sv.x, q0.x, fma(sv.y, q0.y, fma(sv.z, q0.z, fma(sv.w, q0.w, d0))));
+      d1 = fma(sv.x, q1.x, fma(sv.y, q1.y, fma(sv.z, q1.z, fma(sv.w, q1.w, d1))));
+      d2 = fma(sv.x, q2.x, fma(sv.y, q2.y, fma(sv.z, q2.z, fma(sv.w, q2.w, d2))));
+      d3 = fma(sv.x, q3.x, fma(sv.y, q3.y, fma(sv.z, q3.z, fma(sv.w, q3.w, d3))));
     }
+    d0 = sub_group_reduce_add(d0);
+    d1 = sub_group_reduce_add(d1);
+    d2 = sub_group_reduce_add(d2);
+    d3 = sub_group_reduce_add(d3);
+    if (lane == 0) {
+      s16[0][sg] = d0;
+      s16[1][sg] = d1;
+      s16[2][sg] = d2;
+      s16[3][sg] = d3;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < 4) {
+      float tot = 0.0f;
+      for (int w = 0; w < 16; ++w) tot += s16[tid][w];
+      sW[tid][s] = tot * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
   }
 
   if (tid < 4) {
@@ -644,6 +668,149 @@ __kernel void k_muse_loop_ctrl_apply(
     float xv = x[idx];
     float mv = msg[idx];
     out[idx] = xv - f * xv + g * mv;
+  }
+}
+
+// M-tiled bottleneck projection z[M, R] = cat[M, 2D] @ down_w^T[R, 2D] (M >= 8).
+// Grid: ((R + 7) / 8, (M + 31) / 32, 1), Local: 256 (5.28 KiB SLM, 0 spills @ GRF=128).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_ctrl_down_m32(
+    __global const float* cat,
+    __global const float* down_w,
+    __global float* out_z,
+    int M,
+    int R,
+    int two_D) {
+  int r_base = (int)get_group_id(0) * 8;
+  int m_base = (int)get_group_id(1) * 32;
+  if (r_base >= R || m_base >= M) return;
+
+  int tid = (int)get_local_id(0);
+  int out_mr = tid >> 3;
+  int out_rr = tid & 7;
+  int w_rr = tid >> 5;
+  int w_kk = tid & 31;
+  int c_mr = tid >> 3;
+  int c_k4 = tid & 7;
+
+  __local float sCat[32][33];
+  __local float sW[8][33];
+
+  int c_gm = m_base + c_mr;
+  int w_gr = r_base + w_rr;
+  int c_valid_m = (c_gm < M);
+  int w_valid_r = (w_gr < R);
+  __global const float* cat_row = c_valid_m ? (cat + (size_t)c_gm * (size_t)two_D) : 0;
+  __global const float* w_row = w_valid_r ? (down_w + (size_t)w_gr * (size_t)two_D) : 0;
+
+  float acc = 0.0f;
+  __attribute__((opencl_unroll_hint(1)))
+  for (int k0 = 0; k0 < two_D; k0 += 32) {
+    int kc = k0 + (c_k4 << 2);
+    if (c_valid_m && (kc + 3 < two_D)) {
+      float4 v = vload4(0, cat_row + kc);
+      sCat[c_mr][(c_k4 << 2) + 0] = v.x;
+      sCat[c_mr][(c_k4 << 2) + 1] = v.y;
+      sCat[c_mr][(c_k4 << 2) + 2] = v.z;
+      sCat[c_mr][(c_k4 << 2) + 3] = v.w;
+    } else {
+      for (int j = 0; j < 4; ++j) {
+        sCat[c_mr][(c_k4 << 2) + j] = (c_valid_m && (kc + j < two_D)) ? cat_row[kc + j] : 0.0f;
+      }
+    }
+    int kw = k0 + w_kk;
+    sW[w_rr][w_kk] = (w_valid_r && (kw < two_D)) ? w_row[kw] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    #pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+      acc = fma(sCat[out_mr][k], sW[out_rr][k], acc);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  int gm = m_base + out_mr;
+  int gr = r_base + out_rr;
+  if (gm < M && gr < R) {
+    out_z[(size_t)gm * (size_t)R + (size_t)gr] = acc;
+  }
+}
+
+// M-tiled gain & forget gate apply (M >= 8).
+// Grid: ((D + 31) / 32, (M + 31) / 32, 1), Local: 256 (12.67 KiB SLM, 0 spills @ GRF=128).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_ctrl_apply_m32(
+    __global const float* x,
+    __global const float* msg,
+    __global const float* z,
+    __global const float* gain_w,
+    __global const float* forget_w,
+    __global float* out,
+    int M,
+    int D,
+    int R) {
+  int d_base = (int)get_group_id(0) * 32;
+  int m_base = (int)get_group_id(1) * 32;
+  if (d_base >= D || m_base >= M) return;
+
+  int tid = (int)get_local_id(0);
+  int mr0 = tid >> 5;
+  int dc = tid & 31;
+  int gd = d_base + dc;
+
+  __local float sZ[32][33];
+  __local float sG[32][33];
+  __local float sF[32][33];
+
+  float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+  float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int r0 = 0; r0 < R; r0 += 32) {
+    int rc = r0 + dc;
+    int r_ok = (rc < R);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int loc = mr0 + j * 8;
+      int gm = m_base + loc;
+      int d_ld = d_base + loc;
+      sZ[loc][dc] = (gm < M && r_ok) ? z[(size_t)gm * (size_t)R + (size_t)rc] : 0.0f;
+      sG[loc][dc] = (d_ld < D && r_ok) ? gain_w[(size_t)d_ld * (size_t)R + (size_t)rc] : 0.0f;
+      sF[loc][dc] = (d_ld < D && r_ok) ? forget_w[(size_t)d_ld * (size_t)R + (size_t)rc] : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int r_lim = min(32, R - r0);
+    for (int r = 0; r < r_lim; ++r) {
+      float gw = sG[dc][r];
+      float fw = sF[dc][r];
+      float z0 = sZ[mr0 + 0][r];
+      float z1 = sZ[mr0 + 8][r];
+      float z2 = sZ[mr0 + 16][r];
+      float z3 = sZ[mr0 + 24][r];
+      g0 = fma(z0, gw, g0); f0 = fma(z0, fw, f0);
+      g1 = fma(z1, gw, g1); f1 = fma(z1, fw, f1);
+      g2 = fma(z2, gw, g2); f2 = fma(z2, fw, f2);
+      g3 = fma(z3, gw, g3); f3 = fma(z3, fw, f3);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if (gd < D) {
+    float gv[4] = {g0, g1, g2, g3};
+    float fv[4] = {f0, f1, f2, f3};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int gm = m_base + mr0 + j * 8;
+      if (gm < M) {
+        size_t idx = (size_t)gm * (size_t)D + (size_t)gd;
+        float xv = x[idx];
+        float mv = msg[idx];
+        float g = tanh(gv[j]);
+        float f = tanh(fv[j]);
+        out[idx] = xv - f * xv + g * mv;
+      }
+    }
   }
 }
 

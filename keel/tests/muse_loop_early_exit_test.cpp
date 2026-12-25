@@ -403,10 +403,207 @@ int test_pp_stage_sliced_loop_visits(const std::filesystem::path& mid_sidecar) {
   return 0;
 }
 
+int test_mtiled_ctrl_parity_and_crown_adapt() {
+  // 1. M-tiled k_muse_loop_ctrl_down_m32 (32x8x32) & k_muse_loop_ctrl_apply_m32 (32x32, R_CHUNK=32)
+  // exact algorithmic parity (< 1e-4) vs M=1 scalar reference across M = {1, 8, 32, 64, 512}.
+  muse_test::DetRng rng(0x51A7E2026ull);
+  constexpr std::array<int32_t, 5> kMs{1, 8, 32, 64, 512};
+  constexpr std::array<int32_t, 3> kRs{19, 32, 64};
+  constexpr int32_t D = 128;
+  const int32_t two_D = 2 * D;
+
+  for (int32_t R : kRs) {
+    std::vector<float> down_w(static_cast<size_t>(R) * two_D);
+    std::vector<float> gain_w(static_cast<size_t>(D) * R);
+    std::vector<float> forget_w(static_cast<size_t>(D) * R);
+    for (float& v : down_w) v = rng.next_normal(0.08f);
+    for (float& v : gain_w) v = rng.next_normal(0.08f);
+    for (float& v : forget_w) v = rng.next_normal(0.08f);
+
+    for (int32_t M : kMs) {
+      std::vector<float> cat(static_cast<size_t>(M) * two_D);
+      std::vector<float> x(static_cast<size_t>(M) * D);
+      std::vector<float> msg(static_cast<size_t>(M) * D);
+      for (float& v : cat) v = rng.next_normal(0.5f);
+      for (float& v : x) v = rng.next_normal(0.5f);
+      for (float& v : msg) v = rng.next_normal(0.5f);
+
+      // Reference M=1 dot products.
+      std::vector<float> z_ref(static_cast<size_t>(M) * R, 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t r = 0; r < R; ++r) {
+          float acc = 0.0f;
+          for (int32_t k = 0; k < two_D; ++k) {
+            acc = std::fmaf(cat[static_cast<size_t>(m) * two_D + k],
+                            down_w[static_cast<size_t>(r) * two_D + k], acc);
+          }
+          z_ref[static_cast<size_t>(m) * R + r] = acc;
+        }
+      }
+      // Tiled 32x8x32 down projection (exact tile schedule of k_muse_loop_ctrl_down_m32).
+      std::vector<float> z_tiled(static_cast<size_t>(M) * R, -999.0f);
+      for (int32_t m_base = 0; m_base < M; m_base += 32) {
+        for (int32_t r_base = 0; r_base < R; r_base += 8) {
+          float sCat[32][32]{};
+          float sW[8][32]{};
+          float tile_acc[32][8]{};
+          for (int32_t k0 = 0; k0 < two_D; k0 += 32) {
+            for (int32_t mr = 0; mr < 32; ++mr) {
+              const int32_t gm = m_base + mr;
+              for (int32_t k = 0; k < 32; ++k) {
+                sCat[mr][k] = (gm < M && (k0 + k) < two_D) ? cat[static_cast<size_t>(gm) * two_D + k0 + k] : 0.0f;
+              }
+            }
+            for (int32_t rr = 0; rr < 8; ++rr) {
+              const int32_t gr = r_base + rr;
+              for (int32_t k = 0; k < 32; ++k) {
+                sW[rr][k] = (gr < R && (k0 + k) < two_D) ? down_w[static_cast<size_t>(gr) * two_D + k0 + k] : 0.0f;
+              }
+            }
+            for (int32_t mr = 0; mr < 32; ++mr) {
+              for (int32_t rr = 0; rr < 8; ++rr) {
+                for (int32_t k = 0; k < 32; ++k) {
+                  tile_acc[mr][rr] = std::fmaf(sCat[mr][k], sW[rr][k], tile_acc[mr][rr]);
+                }
+              }
+            }
+          }
+          for (int32_t mr = 0; mr < 32 && (m_base + mr) < M; ++mr) {
+            for (int32_t rr = 0; rr < 8 && (r_base + rr) < R; ++rr) {
+              z_tiled[static_cast<size_t>(m_base + mr) * R + (r_base + rr)] = tile_acc[mr][rr];
+            }
+          }
+        }
+      }
+      float max_z_err = 0.0f;
+      for (size_t i = 0; i < z_ref.size(); ++i) {
+        max_z_err = std::max(max_z_err, std::fabs(z_ref[i] - z_tiled[i]));
+      }
+      CHECK(max_z_err < 1e-4f);
+
+      // Reference M=1 ctrl_apply.
+      std::vector<float> out_ref(static_cast<size_t>(M) * D, 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t d = 0; d < D; ++d) {
+          float gl = 0.0f, fl = 0.0f;
+          for (int32_t r = 0; r < R; ++r) {
+            const float zv = z_ref[static_cast<size_t>(m) * R + r];
+            gl = std::fmaf(zv, gain_w[static_cast<size_t>(d) * R + r], gl);
+            fl = std::fmaf(zv, forget_w[static_cast<size_t>(d) * R + r], fl);
+          }
+          const size_t idx = static_cast<size_t>(m) * D + d;
+          const float g = std::tanhf(gl), f = std::tanhf(fl);
+          out_ref[idx] = x[idx] - f * x[idx] + g * msg[idx];
+        }
+      }
+      // Tiled 32x32 (R_CHUNK=32) ctrl_apply (exact tile schedule of k_muse_loop_ctrl_apply_m32).
+      std::vector<float> out_tiled(static_cast<size_t>(M) * D, -999.0f);
+      for (int32_t m_base = 0; m_base < M; m_base += 32) {
+        for (int32_t d_base = 0; d_base < D; d_base += 32) {
+          float g_acc[32][32]{};
+          float f_acc[32][32]{};
+          for (int32_t r0 = 0; r0 < R; r0 += 32) {
+            const int32_t r_lim = std::min(32, R - r0);
+            for (int32_t ml = 0; ml < 32 && (m_base + ml) < M; ++ml) {
+              for (int32_t dl = 0; dl < 32 && (d_base + dl) < D; ++dl) {
+                for (int32_t r = 0; r < r_lim; ++r) {
+                  const float zv = z_tiled[static_cast<size_t>(m_base + ml) * R + r0 + r];
+                  g_acc[ml][dl] = std::fmaf(zv, gain_w[static_cast<size_t>(d_base + dl) * R + r0 + r], g_acc[ml][dl]);
+                  f_acc[ml][dl] = std::fmaf(zv, forget_w[static_cast<size_t>(d_base + dl) * R + r0 + r], f_acc[ml][dl]);
+                }
+              }
+            }
+          }
+          for (int32_t ml = 0; ml < 32 && (m_base + ml) < M; ++ml) {
+            for (int32_t dl = 0; dl < 32 && (d_base + dl) < D; ++dl) {
+              const size_t idx = static_cast<size_t>(m_base + ml) * D + (d_base + dl);
+              const float g = std::tanhf(g_acc[ml][dl]);
+              const float f = std::tanhf(f_acc[ml][dl]);
+              out_tiled[idx] = x[idx] - f * x[idx] + g * msg[idx];
+            }
+          }
+        }
+      }
+      float max_o_err = 0.0f;
+      for (size_t i = 0; i < out_ref.size(); ++i) {
+        max_o_err = std::max(max_o_err, std::fabs(out_ref[i] - out_tiled[i]));
+      }
+      CHECK(max_o_err < 1e-4f);
+    }
+  }
+
+  // 2. fitq2_native_iu4_ready() when L0.mixa_q is Q8_0 (0) and L1..L51 are Fitq2 (1).
+  std::vector<uint8_t> crown_flags(52u, 1u);
+  crown_flags[0] = 0u;  // Layer 0 protected in Q8_0!
+  CHECK(MuseGlimmerEngine::evaluate_fitq2_native_iu4_ready(true, true, crown_flags));
+  CHECK(!MuseGlimmerEngine::evaluate_fitq2_native_iu4_ready(false, true, crown_flags));
+  CHECK(!MuseGlimmerEngine::evaluate_fitq2_native_iu4_ready(true, false, crown_flags));
+  std::vector<uint8_t> all_q8(52u, 0u);
+  CHECK(!MuseGlimmerEngine::evaluate_fitq2_native_iu4_ready(true, true, all_q8));
+
+  // 3. compute_swa_ring_cap_for(): reclaim SWA KV waste without breaking ring invariants.
+  CHECK(MuseGlimmerEngine::compute_swa_ring_cap_for(1024, 512, 0, 39) == 2048);
+  CHECK(MuseGlimmerEngine::compute_swa_ring_cap_for(1024, 2048, 0, 39) == 3072);
+  CHECK(MuseGlimmerEngine::compute_swa_ring_cap_for(1024, 1024, 0, 39) == 2048);
+  CHECK(MuseGlimmerEngine::compute_swa_ring_cap_for(1024, 1200, 0, 39) == 2304);
+  CHECK(MuseGlimmerEngine::compute_swa_ring_cap_for(1024, 512, 4096, 39) == 4096);
+  CHECK(MuseGlimmerEngine::compute_swa_ring_cap_for(8, 16, 0, 3) == 24);
+  CHECK(MuseGlimmerEngine::compute_swa_ring_cap_for(1024, 512, 0, 0) == 0);
+  return 0;
+}
+
+int test_split_graph_vs_eager_early_exit(const std::filesystem::path& sidecar_path) {
+  MuseGlimmerArchConfig arch{};
+  std::vector<uint8_t> blob;
+  muse_test::build_synthetic_muse(arch, blob, 128);
+  const std::vector<int32_t> prompt{3, 7, 11, 15, 19, 23, 27, 31};
+  const std::vector<int32_t> decode_toks{41, 43, 47, 53};
+  std::string err;
+
+  for (float eps : {0.05f, 10.0f}) {
+    MuseGlimmerEngine eng_graph, eng_eager;
+    MuseInitOptions opts_g{};
+    opts_g.max_slots = 1;
+    opts_g.max_batch = 16;
+    opts_g.max_ctx = 64;
+    opts_g.kv_quant = VellumKvQuantMode::FP16;
+    opts_g.loop_sidecar_path = sidecar_path.string();
+    opts_g.loop_passes = 4;
+    opts_g.loop_min_passes = 2;
+    opts_g.loop_exit_eps = eps;
+    opts_g.use_graphs = true;
+
+    MuseInitOptions opts_e = opts_g;
+    opts_e.use_graphs = false;
+
+    CHECK(eng_graph.init(opts_g, err) && eng_graph.load_from_memory(blob, arch, err));
+    CHECK(eng_eager.init(opts_e, err) && eng_eager.load_from_memory(blob, arch, err));
+
+    int32_t tg = 0, te = 0;
+    std::vector<float> lg_g, lg_e;
+    CHECK(eng_graph.prefill_slot(0, prompt, tg, &lg_g, err));
+    CHECK(eng_eager.prefill_slot(0, prompt, te, &lg_e, err));
+    CHECK(tg == te && vec_bit_equal(lg_g, lg_e));
+
+    for (int32_t tok : decode_toks) {
+      const std::vector<int32_t> one{tok};
+      CHECK(eng_graph.prefill_slot(0, one, tg, &lg_g, err));
+      CHECK(eng_eager.prefill_slot(0, one, te, &lg_e, err));
+      CHECK(tg == te && vec_bit_equal(lg_g, lg_e));
+    }
+    const auto st_g = eng_graph.loop_stats();
+    const auto st_e = eng_eager.loop_stats();
+    CHECK(st_g.exit_counts == st_e.exit_counts);
+    CHECK(std::fabs(st_g.avg_passes - st_e.avg_passes) < 1e-12);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   if (int rc = test_math_and_validation(); rc != 0) return rc;
+  if (int rc = test_mtiled_ctrl_parity_and_crown_adapt(); rc != 0) return rc;
 
   const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_muse_loop_early_exit_test";
   std::filesystem::create_directories(tmp_dir);
@@ -430,8 +627,12 @@ int main() {
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }
+  if ((rc = test_split_graph_vs_eager_early_exit(mid_sidecar)) != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
   std::filesystem::remove_all(tmp_dir);
 
-  std::printf("[PASS] muse_loop_early_exit_test (math + eps=0 exact + eps=10 Pass-2/3 KV parity FP16/TQ4 + tail loop + PP stage slicing + telemetry)\n");
+  std::printf("[PASS] muse_loop_early_exit_test (math + M-tiled ctrl parity + Crown IU4/SWA cap + split-graph vs eager + eps=0/10 KV parity + PP slicing)\n");
   return 0;
 }

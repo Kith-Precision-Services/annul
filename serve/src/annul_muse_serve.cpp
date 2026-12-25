@@ -476,7 +476,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--pp-devices") {
       if (!kps::keel::muse_pp::parse_pp_devices(need_val(arg), opts.pp_devices, err)) return false;
     } else if (arg == "--pp-layers") {
-      if (!kps::keel::muse_pp::parse_pp_layers(need_val(arg), opts.pp_layers, err)) return false;
+      const auto v = need_val(arg);
+      if (v == "auto") {
+        opts.pp_layers.clear();
+      } else if (!kps::keel::muse_pp::parse_pp_layers(v, opts.pp_layers, err)) {
+        return false;
+      }
     } else if (arg == "--pp-worker-shm") {
       opts.pp_worker_shm = std::string(need_val(arg));
     } else if (arg == "--pp-worker-stage") {
