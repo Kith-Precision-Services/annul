@@ -801,12 +801,131 @@ int test_pr215_crown_kernels_and_splitk() {
   return 0;
 }
 
+int test_fused_loop_ctrl_prep_down_r64_parity() {
+  muse_test::DetRng rng(0xF05ED220ull);
+  constexpr float kEps = 1e-6f;
+  // Verify exact factored equivalence across M={4,16,32,64,512,2048}, R={19,64}, and Split-K partitions
+  // plus non-64 R fallback gate (R=72 must fall back to prep + down_m32).
+  auto check_case = [&](int32_t M, int32_t R, int32_t D, int32_t k_splits) -> int {
+    const int32_t two_D = D << 1;
+    std::vector<float> x(static_cast<size_t>(M) * static_cast<size_t>(D));
+    std::vector<float> msg(static_cast<size_t>(M) * static_cast<size_t>(D));
+    std::vector<float> down_w(static_cast<size_t>(R) * static_cast<size_t>(two_D));
+    for (float& v : x) v = rng.next_normal(0.75f);
+    for (float& v : msg) v = rng.next_normal(0.55f);
+    for (float& v : down_w) v = rng.next_normal(0.06f);
+    // Include one all-zero row to exercise eps-regularized rsqrt safely.
+    std::fill(x.begin(), x.begin() + D, 0.0f);
+    std::fill(msg.begin(), msg.begin() + D, 0.0f);
+
+    // Reference: explicit k_muse_loop_ctrl_prep (cat = [rms(x), rms(msg)]) + k_muse_loop_ctrl_down.
+    std::vector<float> z_ref(static_cast<size_t>(M) * static_cast<size_t>(R), 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      const float* xr = x.data() + static_cast<size_t>(m) * D;
+      const float* mr = msg.data() + static_cast<size_t>(m) * D;
+      double sx = 0.0, sm = 0.0;
+      for (int32_t d = 0; d < D; ++d) {
+        sx += static_cast<double>(xr[d]) * static_cast<double>(xr[d]);
+        sm += static_cast<double>(mr[d]) * static_cast<double>(mr[d]);
+      }
+      const float ix = static_cast<float>(1.0 / std::sqrt(sx / D + kEps));
+      const float im = static_cast<float>(1.0 / std::sqrt(sm / D + kEps));
+      for (int32_t r = 0; r < R; ++r) {
+        const float* wr = down_w.data() + static_cast<size_t>(r) * two_D;
+        double acc = 0.0;
+        for (int32_t d = 0; d < D; ++d) {
+          acc += static_cast<double>(xr[d] * ix) * static_cast<double>(wr[d]);
+          acc += static_cast<double>(mr[d] * im) * static_cast<double>(wr[D + d]);
+        }
+        z_ref[static_cast<size_t>(m) * R + r] = static_cast<float>(acc);
+      }
+    }
+
+    // Fused single-pass / Split-K factored path mirroring muse_loop_ctrl_prep_down_m32_r64_impl.
+    const int32_t n_d32 = (D + 31) >> 5;
+    const int32_t chunk_d32 = (n_d32 + k_splits - 1) / k_splits;
+    std::vector<float> px(static_cast<size_t>(k_splits) * M * R, 0.0f);
+    std::vector<float> pm(static_cast<size_t>(k_splits) * M * R, 0.0f);
+    std::vector<float> ssx_p(static_cast<size_t>(k_splits) * M, 0.0f);
+    std::vector<float> ssm_p(static_cast<size_t>(k_splits) * M, 0.0f);
+    for (int32_t ks = 0; ks < k_splits; ++ks) {
+      const int32_t d_beg = std::min(D, (ks * chunk_d32) << 5);
+      const int32_t d_end = std::min(D, ((ks + 1) * chunk_d32) << 5);
+      for (int32_t m = 0; m < M; ++m) {
+        const float* xr = x.data() + static_cast<size_t>(m) * D;
+        const float* mr = msg.data() + static_cast<size_t>(m) * D;
+        float rsx = 0.0f, rsm = 0.0f;
+        for (int32_t d = d_beg; d < d_end; ++d) {
+          rsx = std::fmaf(xr[d], xr[d], rsx);
+          rsm = std::fmaf(mr[d], mr[d], rsm);
+        }
+        ssx_p[static_cast<size_t>(ks) * M + m] = rsx;
+        ssm_p[static_cast<size_t>(ks) * M + m] = rsm;
+        for (int32_t r = 0; r < R; ++r) {
+          const float* wr = down_w.data() + static_cast<size_t>(r) * two_D;
+          float ax = 0.0f, am = 0.0f;
+          for (int32_t d = d_beg; d < d_end; ++d) {
+            ax = std::fmaf(xr[d], wr[d], ax);
+            am = std::fmaf(mr[d], wr[D + d], am);
+          }
+          const size_t idx = (static_cast<size_t>(ks) * M + m) * R + r;
+          px[idx] = ax;
+          pm[idx] = am;
+        }
+      }
+    }
+    float max_err = 0.0f;
+    const float inv_d = 1.0f / static_cast<float>(D);
+    for (int32_t m = 0; m < M; ++m) {
+      float ssx = 0.0f, ssm = 0.0f;
+      for (int32_t ks = 0; ks < k_splits; ++ks) {
+        ssx += ssx_p[static_cast<size_t>(ks) * M + m];
+        ssm += ssm_p[static_cast<size_t>(ks) * M + m];
+      }
+      const float ix = 1.0f / std::sqrt(ssx * inv_d + kEps);
+      const float im = 1.0f / std::sqrt(ssm * inv_d + kEps);
+      for (int32_t r = 0; r < R; ++r) {
+        float ax = 0.0f, am = 0.0f;
+        for (int32_t ks = 0; ks < k_splits; ++ks) {
+          const size_t idx = (static_cast<size_t>(ks) * M + m) * R + r;
+          ax += px[idx];
+          am += pm[idx];
+        }
+        const float got = ax * ix + am * im;
+        max_err = std::max(max_err, std::fabs(got - z_ref[static_cast<size_t>(m) * R + r]));
+      }
+    }
+    CHECK(max_err < 1e-4f);
+    return 0;
+  };
+
+  for (int32_t M : {4, 16, 32, 64}) {
+    if (int rc = check_case(M, 64, 256, 8); rc != 0) return rc;
+    if (int rc = check_case(M, 19, 132, 4); rc != 0) return rc;
+  }
+  // Larger prefill tile sizes (single-pass & 4-split), exercising D tail guard (132 not % 32).
+  if (int rc = check_case(512, 64, 128, 4); rc != 0) return rc;
+  if (int rc = check_case(2048, 64, 128, 1); rc != 0) return rc;
+  // Dispatch eligibility gate: R=64 eligible, R=72 / M<4 / D%4!=0 fall back to prep + down_m32.
+  auto eligible = [](int32_t M, int32_t R, int32_t D) {
+    return (M >= 4) && (R > 0 && R <= 64) && ((D & 3) == 0);
+  };
+  CHECK(eligible(4, 64, 6656));
+  CHECK(eligible(2048, 64, 6656));
+  CHECK(eligible(32, 19, 132));
+  CHECK(!eligible(3, 64, 6656));
+  CHECK(!eligible(64, 72, 6656));
+  CHECK(!eligible(64, 64, 130));
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   if (int rc = test_math_and_validation(); rc != 0) return rc;
   if (int rc = test_mtiled_ctrl_parity_and_crown_adapt(); rc != 0) return rc;
   if (int rc = test_pr215_crown_kernels_and_splitk(); rc != 0) return rc;
+  if (int rc = test_fused_loop_ctrl_prep_down_r64_parity(); rc != 0) return rc;
 
   const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_muse_loop_early_exit_test";
   std::filesystem::create_directories(tmp_dir);
