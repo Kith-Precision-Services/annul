@@ -2509,7 +2509,7 @@ kernel void k_ncm_q_fwht256(
   if (h >= a.n_heads || m >= a.M) return;
   const ulong off = (ulong(m) * ulong(a.n_heads) + ulong(h)) * 256ul + ulong(sg) * 128ul + ulong(lane) * 4ul;
   float4 v = *((device const float4*)(a.Q_in + off));
-  tq_fwht128_simd32(v, lane, a.inverse != 0);
+  tq_fwht128_simd32(v, lane, a.inverse != 0, sg ? kTqFwhtSb1Salt : 0u);
   *((device float4*)(a.Q_out + off)) = v;
 }
 
@@ -2635,7 +2635,7 @@ kernel void k_ncm_mqa256_kv_write_tq4(
   const int t = a.pos_start + m;
   device const float* src = (is_k ? a.K_in : a.V_in) + ulong(m) * 256ul + ulong(sb) * 128ul + ulong(lane) * 4ul;
   float4 u = *((device const float4*)src);
-  tq_fwht128_simd32(u, lane, false);
+  tq_fwht128_simd32(u, lane, false, sb ? kTqFwhtSb1Salt : 0u);
   ushort pk = 0u, sc = 0u;
   ncm_quant_tq4_simd32(u, is_k, pk, sc);
   device uchar* dst = is_k
@@ -2688,7 +2688,7 @@ kernel void k_ncm_mqa256_kv_write_slots_tq4(
   const int t = a.pos_arr[b];
   device const float* src = (is_k ? a.K_in : a.V_in) + ulong(b) * 256ul + ulong(sb) * 128ul + ulong(lane) * 4ul;
   float4 u = *((device const float4*)src);
-  tq_fwht128_simd32(u, lane, false);
+  tq_fwht128_simd32(u, lane, false, sb ? kTqFwhtSb1Salt : 0u);
   ushort pk = 0u, sc = 0u;
   ncm_quant_tq4_simd32(u, is_k, pk, sc);
   device uchar* dst = is_k
@@ -3517,7 +3517,7 @@ inline void ncm_mqa256_attn_body(
           const int off = h * 256 + sb * 128 + int(lane) * 4;
           float4 o4 = float4(sO_raw[off + 0], sO_raw[off + 1],
                              sO_raw[off + 2], sO_raw[off + 3]) * inv;
-          tq_fwht128_simd32(o4, lane, true);
+          tq_fwht128_simd32(o4, lane, true, sb ? kTqFwhtSb1Salt : 0u);
           *((device float4*)(out_row + off)) = o4;
         }
       }
@@ -3793,7 +3793,7 @@ kernel void k_ncm_mqa256_flash_combine(
 
   const float inv = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
   o4 *= inv;
-  if (a.is_tq4 != 0) tq_fwht128_simd32(o4, lane, true);
+  if (a.is_tq4 != 0) tq_fwht128_simd32(o4, lane, true, sb ? kTqFwhtSb1Salt : 0u);
   *((device float4*)(a.out + (ulong(m) * ulong(a.n_heads) + ulong(h)) * 256ul + d_off)) = o4;
 }
 
@@ -3984,7 +3984,7 @@ inline void ncm_mqa256_prefill_fa2_body(
         const int off = r * 256 + sb * 128 + int(lane) * 4;
         float4 o4 = float4(sO_raw[off + 0], sO_raw[off + 1],
                            sO_raw[off + 2], sO_raw[off + 3]) * inv;
-        if (kTq4) tq_fwht128_simd32(o4, lane, true);
+        if (kTq4) tq_fwht128_simd32(o4, lane, true, sb ? kTqFwhtSb1Salt : 0u);
         *((device float4*)(dst + sb * 128 + int(lane) * 4)) = o4;
       }
     }
@@ -4226,7 +4226,7 @@ kernel void k_ncm_mqa256_draft_bidir_tq4(
   for (int b = 0; b < a.B; ++b) {
     const ulong d_off = ulong(b) * 256ul + ulong(sb) * 128ul + ulong(lane) * 4ul;
     float4 kv = *((device const float4*)(a.K_draft + d_off));
-    tq_fwht128_simd32(kv, lane, false);
+    tq_fwht128_simd32(kv, lane, false, sb ? kTqFwhtSb1Salt : 0u);
     const float wd = simd_sum(dot(qv, kv));
     if (lane == 0u) s_dot[sb] = wd;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4235,7 +4235,7 @@ kernel void k_ncm_mqa256_draft_bidir_tq4(
     const float al = exp(run_max - nm);
     const float p = exp(sc - nm);
     float4 vv = *((device const float4*)(a.V_draft + d_off));
-    tq_fwht128_simd32(vv, lane, false);
+    tq_fwht128_simd32(vv, lane, false, sb ? kTqFwhtSb1Salt : 0u);
     acc_o = fma(float4(p), vv, acc_o * al);
     run_sum = fma(run_sum, al, p);
     run_max = nm;
@@ -4244,7 +4244,7 @@ kernel void k_ncm_mqa256_draft_bidir_tq4(
 
   const float inv_sum = (run_sum > 0.0f) ? (1.0f / run_sum) : 0.0f;
   acc_o *= inv_sum;
-  tq_fwht128_simd32(acc_o, lane, true);
+  tq_fwht128_simd32(acc_o, lane, true, sb ? kTqFwhtSb1Salt : 0u);
   *((device float4*)(a.out + q_off)) = acc_o;
 }
 

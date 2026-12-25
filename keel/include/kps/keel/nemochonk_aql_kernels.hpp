@@ -187,8 +187,9 @@ __device__ __forceinline__ void nc_tq4_quantize_128_wave(
     int32_t lane,
     bool is_key,
     uint16_t* dst_lane_nibbles,
-    uint16_t* dst_alpha) noexcept {
-  kps::keel::tq_kv::dev_fwht128_wave32_contig(u, lane, /*inverse=*/false);
+    uint16_t* dst_alpha,
+    uint32_t fwht_salt = 0u) noexcept {
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(u, lane, /*inverse=*/false, fwht_salt);
   const float uu = u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
   const float uu_tot = nc_wave_sum(uu);
   const float rms = sqrtf(uu_tot * (1.0f / 128.0f));
@@ -4618,7 +4619,8 @@ extern "C" __global__ void __launch_bounds__(64) k_nc_q_fwht256(
   const int32_t lane = tid & 31; // 0..31 -> 4 elems
   const size_t off = (static_cast<size_t>(m) * n_heads + h) * 256u + sb * 128u + lane * 4u;
   float4 v = *reinterpret_cast<const float4*>(Q_in + off);
-  kps::keel::tq_kv::dev_fwht128_wave32_contig(v, lane, inverse != 0);
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(
+      v, lane, inverse != 0, sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
   *reinterpret_cast<float4*>(Q_out + off) = v;
 }
 
@@ -4662,7 +4664,8 @@ extern "C" __global__ void __launch_bounds__(128) k_nc_mqa256_kv_write_tq4(
   nc_tq4_quantize_128_wave(
       u, lane, is_key,
       reinterpret_cast<uint16_t*>(dst + sb * 64) + lane,
-      reinterpret_cast<uint16_t*>(dst + 128) + sb);
+      reinterpret_cast<uint16_t*>(dst + 128) + sb,
+      sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
 }
 
 // 32D. Multi-slot MQA-256 K/V -> TQ4 cache write. Grid: (B, 1, 1), Block: 128.
@@ -4687,7 +4690,8 @@ extern "C" __global__ void __launch_bounds__(128) k_nc_mqa256_kv_write_slots_tq4
   nc_tq4_quantize_128_wave(
       u, lane, is_key,
       reinterpret_cast<uint16_t*>(dst + sb * 64) + lane,
-      reinterpret_cast<uint16_t*>(dst + 128) + sb);
+      reinterpret_cast<uint16_t*>(dst + 128) + sb,
+      sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
 }
 
 // 32E. Fused DSA indexer K LayerNorm (dim=128) + FWHT-128 TQ4 write (80 B/row). Grid: (M, 1, 1), Block: 32.
@@ -5005,7 +5009,8 @@ extern "C" __global__ void __launch_bounds__(64) k_nc_sparse_mqa256_attn_tq4(
   acc_o.y *= inv_sum;
   acc_o.z *= inv_sum;
   acc_o.w *= inv_sum;
-  kps::keel::tq_kv::dev_fwht128_wave32_contig(acc_o, lane, /*inverse=*/true);
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(
+      acc_o, lane, /*inverse=*/true, sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
   *reinterpret_cast<float4*>(out + q_off) = acc_o;
 }
 
@@ -5218,7 +5223,8 @@ __device__ __forceinline__ void nc_mqa256_wmma_finalize_128(
   __syncthreads();
   for (int32_t h = wave; h < n_heads; h += 4) {
     float4 o4 = *reinterpret_cast<const float4*>(&sO_sb[h][lane * 4]);
-    kps::keel::tq_kv::dev_fwht128_wave32_contig(o4, lane, /*inverse=*/true);
+    kps::keel::tq_kv::dev_fwht128_wave32_contig(
+        o4, lane, /*inverse=*/true, kps::keel::tq_kv::kFwhtSb1Salt);
     *reinterpret_cast<float4*>(out_row_ptr + static_cast<size_t>(h) * 256u + 128u + lane * 4u) = o4;
   }
 }
@@ -6013,7 +6019,8 @@ extern "C" __global__ void __launch_bounds__(64) k_nc_mqa256_draft_bidir_tq4(
   for (int32_t b = 0; b < B; ++b) {
     const size_t d_off = static_cast<size_t>(b) * 256u + sb * 128u + lane * 4u;
     float4 kv = *reinterpret_cast<const float4*>(K_draft + d_off);
-    kps::keel::tq_kv::dev_fwht128_wave32_contig(kv, lane, /*inverse=*/false);
+    kps::keel::tq_kv::dev_fwht128_wave32_contig(
+        kv, lane, /*inverse=*/false, sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
     const float wd = nc_wave_sum(fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))));
     if (lane == 0) s_dot[sb] = wd;
     __syncthreads();
@@ -6022,7 +6029,8 @@ extern "C" __global__ void __launch_bounds__(64) k_nc_mqa256_draft_bidir_tq4(
     const float al = expf(run_max - nm);
     const float p = expf(sc - nm);
     float4 vv = *reinterpret_cast<const float4*>(V_draft + d_off);
-    kps::keel::tq_kv::dev_fwht128_wave32_contig(vv, lane, /*inverse=*/false);
+    kps::keel::tq_kv::dev_fwht128_wave32_contig(
+        vv, lane, /*inverse=*/false, sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
     acc_o.x = fmaf(p, vv.x, acc_o.x * al);
     acc_o.y = fmaf(p, vv.y, acc_o.y * al);
     acc_o.z = fmaf(p, vv.z, acc_o.z * al);
@@ -6037,7 +6045,8 @@ extern "C" __global__ void __launch_bounds__(64) k_nc_mqa256_draft_bidir_tq4(
   acc_o.y *= inv_sum;
   acc_o.z *= inv_sum;
   acc_o.w *= inv_sum;
-  kps::keel::tq_kv::dev_fwht128_wave32_contig(acc_o, lane, /*inverse=*/true);
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(
+      acc_o, lane, /*inverse=*/true, sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
   *reinterpret_cast<float4*>(out + q_off) = acc_o;
 }
 
@@ -7319,7 +7328,8 @@ __device__ __forceinline__ void nc_mqa256_prefill_fa2_impl(
         __syncthreads();
         for (int32_t h = wave; h < n_heads; h += 8) {
           float4 o4 = *reinterpret_cast<const float4*>(&smem.sO_sb[h][lane * 4]);
-          kps::keel::tq_kv::dev_fwht128_wave32_contig(o4, lane, /*inverse=*/true);
+          kps::keel::tq_kv::dev_fwht128_wave32_contig(
+              o4, lane, /*inverse=*/true, kps::keel::tq_kv::kFwhtSb1Salt);
           *reinterpret_cast<float4*>(out_row + static_cast<size_t>(h) * 256u + 128u + lane * 4u) = o4;
         }
         __syncthreads();
@@ -7576,7 +7586,8 @@ extern "C" __global__ void __launch_bounds__(128) k_nc_mqa256_prefill_wmma_tq4(
   __syncthreads();
   for (int32_t h = wave; h < n_heads; h += 4) {
     float4 o4 = *reinterpret_cast<const float4*>(&smem.sO_sb[h][lane * 4]);
-    kps::keel::tq_kv::dev_fwht128_wave32_contig(o4, lane, /*inverse=*/true);
+    kps::keel::tq_kv::dev_fwht128_wave32_contig(
+        o4, lane, /*inverse=*/true, kps::keel::tq_kv::kFwhtSb1Salt);
     *reinterpret_cast<float4*>(out_row + static_cast<size_t>(h) * 256u + 128u + lane * 4u) = o4;
   }
 }
@@ -7968,7 +7979,8 @@ extern "C" __global__ void __launch_bounds__(64) k_nc_mqa256_flash_combine(
   acc_o.z *= inv_l;
   acc_o.w *= inv_l;
   if (apply_inv_fwht != 0) {
-    kps::keel::tq_kv::dev_fwht128_wave32_contig(acc_o, lane, /*inverse=*/true);
+    kps::keel::tq_kv::dev_fwht128_wave32_contig(
+        acc_o, lane, /*inverse=*/true, sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
   }
   *reinterpret_cast<float4*>(
       out + (static_cast<size_t>(m) * n_heads + h) * 256u + d_in_head) = acc_o;

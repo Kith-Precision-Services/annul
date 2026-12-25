@@ -436,6 +436,160 @@ inline std::vector<uint8_t> build_sparse_dsa_nemochonk_gguf(
   return w.out;
 }
 
+// Build a synthetic multi-DSA NemoChonk GGUF (1 GDP + n_trunk_dsa sparse DSA w/ indexer + 1 MTP)
+// for testing selective mixed-precision KV (BlendQ) across trunk layers, indexer, MTP, tree compact, and slots.
+inline std::vector<uint8_t> build_blendq_dsa_nemochonk_gguf(
+    uint32_t n_trunk_dsa = 4u,
+    uint32_t idx_topk = 8u) {
+  constexpr uint32_t D = 128;
+  constexpr uint32_t S = 3;
+  constexpr uint32_t V = 64;
+  constexpr uint32_t NH = 4;
+  constexpr uint32_t HD = 256;
+  constexpr uint32_t IDX_H = 4;
+  constexpr uint32_t IDX_HD = 128;
+  constexpr uint32_t GDP_H = 2;
+  constexpr uint32_t GDP_DK = 128;
+  constexpr uint32_t GDP_DV = 64;
+  constexpr uint32_t GDP_HH = 3;
+  constexpr uint32_t DENSE_H = 128;
+  constexpr uint32_t N_EXP = 8;
+  constexpr uint32_t TOP_K = 2;
+  constexpr uint32_t LAT = 128;
+  constexpr uint32_t EXP_H = 128;
+
+  std::mt19937 rng(20261225u);
+  std::vector<TensorBlob> ts;
+  ts.push_back(make_q8_0_tensor("token_embd.weight", D, V, rng, 0.25f));
+  ts.push_back(make_f32_const("hc_head_read.weight", {S}, {0.35f, 0.35f, 0.30f}));
+  ts.push_back(make_f32_const("output_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+  ts.push_back(make_q8_0_tensor("output.weight", D, V, rng, 0.2f));
+
+  auto add_hc = [&](const std::string& p, const std::string& kind) {
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_read.weight", {S}, {0.4f, 0.3f, 0.3f}));
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_write.weight", {S}, {0.5f, 0.4f, 0.3f}));
+    ts.push_back(make_f32_const(p + "hc_" + kind + "_mix.weight", {S, S},
+                                {0.98f, 0.0f, 0.0f, 0.0f, 0.97f, 0.0f, 0.0f, 0.0f, 0.99f}));
+  };
+  auto add_common_mqa_moe = [&](const std::string& p) {
+    ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_pre_exp_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "attn_q.weight", D, NH * HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_k.weight", D, HD, rng, 0.25f));
+    ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, HD, rng, 0.25f));
+    ts.push_back(make_q8_0_tensor(p + "attn_output.weight", NH * HD, D, rng, 0.15f));
+    ts.push_back(make_f32_tensor(p + "ffn_gate_inp.weight", {D, N_EXP}, rng, 0.2f));
+    ts.push_back(make_f32_tensor(p + "ffn_exp_probs_b.bias", {N_EXP}, rng, 0.05f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_down.weight", D, LAT, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "ffn_routed_norm.weight", {LAT}, std::vector<float>(LAT, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "ffn_latent_up.weight", LAT, D, rng, 0.15f));
+    ts.push_back(make_mxfp4_exps(p + "ffn_up_exps.weight", LAT, EXP_H, N_EXP, rng));
+    ts.push_back(make_mxfp4_exps(p + "ffn_down_exps.weight", EXP_H, LAT, N_EXP, rng));
+    ts.push_back(make_q8_0_tensor(p + "ffn_up_shexp.weight", D, EXP_H, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_down_shexp.weight", EXP_H, D, rng, 0.15f));
+  };
+
+  // blk.0: GDP + Dense FFN
+  {
+    const std::string p = "blk.0.";
+    add_hc(p, "attn");
+    add_hc(p, "ffn");
+    ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    const uint32_t qd = GDP_H * GDP_DK;
+    const uint32_t kd = GDP_HH * GDP_H * GDP_DK;
+    const uint32_t vd = GDP_HH * GDP_H * GDP_DV;
+    ts.push_back(make_q8_0_tensor(p + "attn_q.weight", D, qd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_k.weight", D, kd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, vd, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ssm_out.weight", GDP_H * GDP_DV, D, rng, 0.15f));
+    ts.push_back(make_f32_tensor(p + "ssm_conv1d.weight", {4, qd + kd + vd}, rng, 0.2f));
+    ts.push_back(make_f32_const(p + "ssm_a", {GDP_H}, {-0.5f, -0.8f}));
+    ts.push_back(make_f32_const(p + "ssm_dt.bias", {GDP_H}, {0.1f, -0.1f}));
+    ts.push_back(make_f32_tensor(p + "ssm_alpha.weight", {D, GDP_H}, rng, 0.1f));
+    ts.push_back(make_f32_tensor(p + "ssm_beta.weight", {D, GDP_HH * GDP_H}, rng, 0.1f));
+    ts.push_back(make_q8_0_tensor(p + "attn_gate.weight", D, GDP_H * GDP_DV, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "ssm_norm.weight", {GDP_H * GDP_DV},
+                                std::vector<float>(GDP_H * GDP_DV, 1.0f)));
+    ts.push_back(make_q8_0_tensor(p + "ffn_up.weight", D, DENSE_H, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "ffn_down.weight", DENSE_H, D, rng, 0.15f));
+  }
+
+  // blk.1 .. blk.n_trunk_dsa: sparse DSA MQA-256 + 4-head Lightning Indexer + Latent MXFP4 MoE
+  for (uint32_t i = 0; i < n_trunk_dsa; ++i) {
+    const std::string p = "blk." + std::to_string(1u + i) + ".";
+    add_hc(p, "attn");
+    add_hc(p, "ffn");
+    ts.push_back(make_f32_const(p + "hc_moe_read.weight", {S}, {0.3f, 0.4f, 0.3f}));
+    add_common_mqa_moe(p);
+    ts.push_back(make_f32_const(p + "indexer.q_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "indexer.q_norm.bias", {D}, std::vector<float>(D, 0.0f)));
+    ts.push_back(make_q8_0_tensor(p + "indexer.attn_q_b.weight", D, IDX_H * IDX_HD, rng, 0.15f));
+    ts.push_back(make_q8_0_tensor(p + "indexer.attn_k.weight", D, IDX_HD, rng, 0.25f));
+    ts.push_back(make_f32_const(p + "indexer.k_norm.weight", {IDX_HD}, std::vector<float>(IDX_HD, 1.0f)));
+    ts.push_back(make_f32_const(p + "indexer.k_norm.bias", {IDX_HD}, std::vector<float>(IDX_HD, 0.0f)));
+    ts.push_back(make_f32_tensor(p + "indexer.proj.weight", {D, IDX_H}, rng, 0.15f));
+  }
+
+  // Final block: Built-in MTP (no indexer)
+  {
+    const std::string p = "blk." + std::to_string(1u + n_trunk_dsa) + ".";
+    ts.push_back(make_f32_tensor(p + "nextn.eh_proj.weight", {2 * D, D}, rng, 0.15f));
+    ts.push_back(make_f32_const(p + "nextn.enorm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "nextn.hnorm.weight", {D}, std::vector<float>(D, 1.0f)));
+    ts.push_back(make_f32_const(p + "nextn.shared_head_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    add_common_mqa_moe(p);
+  }
+
+  GgufWriter w;
+  w.out.insert(w.out.end(), {'G', 'G', 'U', 'F'});
+  w.u32(3);
+  w.u64(ts.size());
+  w.u64(25);
+  w.kv_str("general.architecture", "nemochonk");
+  w.kv_str("nemochonk.router_bias_space", "score");
+  w.kv_u32("nemochonk.embedding_length", D);
+  w.kv_u32("nemochonk.block_count", 2u + n_trunk_dsa);
+  w.kv_u32("nemochonk.nextn_predict_layers", 1);
+  w.kv_u32("nemochonk.attention.head_count", NH);
+  w.kv_u32("nemochonk.attention.head_count_kv", 1);
+  w.kv_u32("nemochonk.attention.key_length", HD);
+  w.kv_u32("nemochonk.context_length", 256);
+  w.kv_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+  w.kv_u32("nemochonk.hyper_connection_count", S);
+  w.kv_u32("nemochonk.ssm.group_count", GDP_H);
+  w.kv_u32("nemochonk.ssm.state_size", GDP_DK);
+  w.kv_u32("nemochonk.ssm.time_step_rank", GDP_H);
+  w.kv_u32("nemochonk.ssm.inner_size", GDP_H * GDP_DV);
+  w.kv_u32("nemochonk.ssm.conv_kernel", 4);
+  w.kv_u32("nemochonk.indexer.head_count", IDX_H);
+  w.kv_u32("nemochonk.indexer.key_length", IDX_HD);
+  w.kv_u32("nemochonk.indexer.top_k", idx_topk);
+  w.kv_u32("nemochonk.expert_count", N_EXP);
+  w.kv_u32("nemochonk.expert_used_count", TOP_K);
+  w.kv_u32("nemochonk.expert_shared_count", 1);
+  w.kv_u32("nemochonk.moe_latent_size", LAT);
+  w.kv_f32("nemochonk.expert_weights_scale", 3.16f);
+  w.kv_f32("nemochonk.ffn_activation_clamp", 16.0f);
+
+  uint64_t rel = 0;
+  for (const auto& t : ts) {
+    w.str(t.name);
+    w.u32(static_cast<uint32_t>(t.ne.size()));
+    for (uint64_t d : t.ne) w.u64(d);
+    w.u32(t.raw_type);
+    w.u64(rel);
+    rel += ((t.bytes.size() + 31u) / 32u) * 32u;
+  }
+  w.align32();
+  for (const auto& t : ts) {
+    w.out.insert(w.out.end(), t.bytes.begin(), t.bytes.end());
+    w.align32();
+  }
+  return w.out;
+}
+
 // Build a valid canonical "FTQ2" blob for a single [rows, cols] matrix with random valid trellis words.
 inline std::vector<uint8_t> make_ftq2_blob(
     uint8_t code_id, uint32_t rows, uint32_t cols, std::mt19937& rng, float scale, bool with_suh = true) {

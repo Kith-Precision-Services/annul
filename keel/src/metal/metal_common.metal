@@ -303,6 +303,7 @@ constant uint  kTqFwhtSignMask0 = 0x9e3779b9u;
 constant uint  kTqFwhtSignMask1 = 0x7f4a7c15u;
 constant uint  kTqFwhtSignMask2 = 0xf39cc060u;
 constant uint  kTqFwhtSignMask3 = 0x4b9ace1du;
+constant uint  kTqFwhtSb1Salt   = 0x5bd1e995u;
 constant float kTqInvSqrt128    = 0.08838834764831844f;
 constant float kTqInvSqrt64     = 0.125f;
 
@@ -320,11 +321,11 @@ constant float kTq4Thresholds[15] = {
      1.4371388f,  1.8435318f,  2.4008034f,
 };
 
-inline float tq_fwht_sign(int d) {
-  const uint word = (d < 32) ? kTqFwhtSignMask0
-                  : (d < 64) ? kTqFwhtSignMask1
-                  : (d < 96) ? kTqFwhtSignMask2
-                             : kTqFwhtSignMask3;
+inline float tq_fwht_sign(int d, uint salt = 0u) {
+  const uint word = ((d < 32) ? kTqFwhtSignMask0
+                   : (d < 64) ? kTqFwhtSignMask1
+                   : (d < 96) ? kTqFwhtSignMask2
+                              : kTqFwhtSignMask3) ^ salt;
   return ((word >> uint(d & 31)) & 1u) ? 1.0f : -1.0f;
 }
 
@@ -353,13 +354,13 @@ inline uint tq_tq4_quantize(float xn) {
 }
 
 // 32-lane simdgroup 128-dim signed FWHT for contiguous float4 layout (d = lane*4 + 0..3).
-inline void tq_fwht128_simd32(thread float4& v, uint lane, bool inverse) {
+inline void tq_fwht128_simd32(thread float4& v, uint lane, bool inverse, uint salt = 0u) {
   const int d4 = int(lane << 2u);
   if (!inverse) {
-    v.x *= tq_fwht_sign(d4 + 0);
-    v.y *= tq_fwht_sign(d4 + 1);
-    v.z *= tq_fwht_sign(d4 + 2);
-    v.w *= tq_fwht_sign(d4 + 3);
+    v.x *= tq_fwht_sign(d4 + 0, salt);
+    v.y *= tq_fwht_sign(d4 + 1, salt);
+    v.z *= tq_fwht_sign(d4 + 2, salt);
+    v.w *= tq_fwht_sign(d4 + 3, salt);
   }
   {
     const float a0 = v.x + v.y, b0 = v.x - v.y;
@@ -382,10 +383,10 @@ inline void tq_fwht128_simd32(thread float4& v, uint lane, bool inverse) {
   }
   v *= kTqInvSqrt128;
   if (inverse) {
-    v.x *= tq_fwht_sign(d4 + 0);
-    v.y *= tq_fwht_sign(d4 + 1);
-    v.z *= tq_fwht_sign(d4 + 2);
-    v.w *= tq_fwht_sign(d4 + 3);
+    v.x *= tq_fwht_sign(d4 + 0, salt);
+    v.y *= tq_fwht_sign(d4 + 1, salt);
+    v.z *= tq_fwht_sign(d4 + 2, salt);
+    v.w *= tq_fwht_sign(d4 + 3, salt);
   }
 }
 
