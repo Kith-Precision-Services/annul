@@ -974,9 +974,9 @@ void run_shortlist_child(const std::filesystem::path& out_dir, const char* metal
       assert(!used_sp && tvc_exact_fb.size() == 8u * static_cast<size_t>(arch.vocab_size));
     }
   }
-  // Linear verify sparse: L=16, 48, 64, 96, 128.
+  // Linear verify sparse: L=16, 48, 64, 96, 128 (all <= min(max_batch=160, 256) sparse shortlist cap!).
   assert(eng.max_logit_rows() == 128);
-  assert(eng.lm_head_shortlist_max_sparse_rows() == 64);
+  assert(eng.lm_head_shortlist_max_sparse_rows() == 160);
   for (int32_t L : {16, 48, 64, 96, 128}) {
     eng.reset_all_slots();
     assert(eng.prefill_slot(0, prompt, t, &l, err));
@@ -986,7 +986,7 @@ void run_shortlist_child(const std::filesystem::path& out_dir, const char* metal
     std::vector<float> lv_fb;
     std::vector<int32_t> am_sl, am_greedy;
     assert(eng.forward_linear_verify_sparse(0, lin, sp, &lv_fb, &am_sl, used_sp, err));
-    if (L <= 64) {
+    if (L <= eng.lm_head_shortlist_max_sparse_rows()) {
       assert(used_sp && sp.valid() && sp.n_rows == L);
       assert(lv_fb.empty());
       assert_sparse_matches_dense(sp, lv_full, L, arch.vocab_size, 64, 2e-2f, true);

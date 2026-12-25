@@ -1670,8 +1670,8 @@ __kernel void k_muse_lm_head_topk_radix(
   __local uint s_hist[1024];
   __local float s_min[16];
   __local float s_max[16];
-  __local int s_force[32];
-  __local uint s_seen_force[32];
+  __local int s_force[256];
+  __local uint s_seen_force[256];
   __local float s_lo, s_hi, s_gmax;
   __local uint s_rem, s_gt, s_eq;
   __local int s_done, s_n_force;
@@ -1681,16 +1681,14 @@ __kernel void k_muse_lm_head_topk_radix(
 
   if (tid == 0) {
     int nf = (force_ids != 0) ? ((dev_n_force != 0) ? (*dev_n_force) : n_force_scalar) : 0;
-    s_n_force = max(0, min(32, nf));
+    s_n_force = max(0, min(256, nf));
     s_rem = (uint)max(0, min(K, N_in));
     s_gt = 0u; s_eq = 0u; s_done = 0;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   int nf = s_n_force;
-  if (tid < 32) {
-    s_force[tid] = (tid < nf) ? force_ids[tid] : -1;
-    s_seen_force[tid] = 0u;
-  }
+  s_force[tid] = (tid < nf) ? force_ids[tid] : -1;
+  s_seen_force[tid] = 0u;
   barrier(CLK_LOCAL_MEM_FENCE);
 
   if (N_in <= K) {

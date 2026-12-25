@@ -45,6 +45,7 @@ inline constexpr int32_t kLmHeadDefaultShortlistK = 1024;
 inline constexpr int32_t kLmHeadDefaultShortlistK1 = 8192;
 inline constexpr int32_t kLmHeadDefaultMinVocab = 32768;
 inline constexpr int32_t kLmHeadMaxForceIds = 32;
+inline constexpr int32_t kMuseLmHeadMaxForceIds = 256;
 inline constexpr int32_t kLmHeadBatchChunkRows = 16;
 
 namespace lm_head_sl {

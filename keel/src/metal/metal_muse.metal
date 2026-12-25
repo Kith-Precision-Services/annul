@@ -7241,8 +7241,8 @@ kernel void k_muse_lm_head_topk_radix(
   threadgroup atomic_uint s_hist[1024];
   threadgroup float       s_min[8];
   threadgroup float       s_max[8];
-  threadgroup int         s_force[32];
-  threadgroup uint        s_seen_force[32];
+  threadgroup int         s_force[256];
+  threadgroup uint        s_seen_force[256];
   threadgroup float       s_lo;
   threadgroup float       s_hi;
   threadgroup float       s_gmax;
@@ -7257,7 +7257,7 @@ kernel void k_muse_lm_head_topk_radix(
 
   if (tid == 0u) {
     int nf = (a.force_ids != nullptr) ? ((a.dev_n_force != nullptr) ? (*a.dev_n_force) : a.n_force_scalar) : 0;
-    s_n_force = clamp(nf, 0, 32);
+    s_n_force = clamp(nf, 0, 256);
     s_rem = uint(max(0, min(a.K, a.N_in)));
     atomic_store_explicit(&s_gt, 0u, memory_order_relaxed);
     atomic_store_explicit(&s_eq, 0u, memory_order_relaxed);
@@ -7265,10 +7265,8 @@ kernel void k_muse_lm_head_topk_radix(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const int nf = s_n_force;
-  if (tid < 32u) {
-    s_force[tid] = (int(tid) < nf) ? a.force_ids[tid] : -1;
-    s_seen_force[tid] = 0u;
-  }
+  s_force[tid] = (int(tid) < nf) ? a.force_ids[tid] : -1;
+  s_seen_force[tid] = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (a.N_in <= a.K) {
@@ -12005,19 +12003,24 @@ inline void muse_gqa16_tree_shared_core(
     int                 full_page_toks,
     threadgroup half    (&sK)[16][128],
     threadgroup half    (&sV)[16][128],
-    uint3 tgid, uint tid, uint lane, uint sg,
+    uint3 tgid, uint3 ntg, uint tid, uint lane, uint sg,
     int                 salt_layer = -1) {
   if (head_dim != 128 || M <= 0) return;
   const int G = n_heads / n_kv;
   if (G > 16) return;
   const int kvh = int(tgid.x);
-  const int wg_m = int(tgid.y) * 8;
+  const int gy_tot = int(ntg.y);
+  const int wg_stride =
+      (slot_k_ptrs != nullptr && gy_tot > 0 && (M % gy_tot) == 0 && (M / gy_tot) > 0 && (M / gy_tot) < 8)
+          ? (M / gy_tot)
+          : 8;
+  const int wg_m = int(tgid.y) * wg_stride;
   const int split_id = int(tgid.z);
   const int active_splits = (dev_n_splits_ptr != nullptr) ? dev_n_splits_ptr[0] : n_splits;
   if (kvh >= n_kv || wg_m >= M || split_id >= n_splits) return;
 
   const int m_row = wg_m + int(sg);
-  const int q_cnt = min(8, M - wg_m);
+  const int q_cnt = min(wg_stride, M - wg_m);
   const int q_base = kvh * G;
   const bool active_wave = (int(sg) < q_cnt);
   const bool use_split_out = (o_part != nullptr && m_part != nullptr && l_part != nullptr && n_splits > 1);
@@ -12254,6 +12257,7 @@ struct MuseGqaTreeSharedArgs {
 kernel void k_muse_gqa16_tree_shared(
     constant MuseGqaTreeSharedArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg  [[threadgroups_per_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
@@ -12265,12 +12269,13 @@ kernel void k_muse_gqa16_tree_shared(
       a.dev_row_base_pos, a.dev_row_tail_off, a.dev_row_tail_len, a.dev_n_splits_ptr,
       a.out_f32, a.out_f16, a.out_bf16, a.o_part, a.m_part, a.l_part,
       a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim, a.swa_window, a.swa_ring_cap,
-      0, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, tid, lane, sg);
+      0, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, ntg, tid, lane, sg);
 }
 
 kernel void k_muse_gqa16_tree_shared_tq4(
     constant MuseGqaTreeSharedTq4Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg  [[threadgroups_per_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
@@ -12282,13 +12287,14 @@ kernel void k_muse_gqa16_tree_shared_tq4(
       a.dev_row_base_pos, a.dev_row_tail_off, a.dev_row_tail_len, a.dev_n_splits_ptr,
       a.out_f32, a.out_f16, a.out_bf16, a.o_part, a.m_part, a.l_part,
       a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim, a.swa_window, a.swa_ring_cap,
-      a.tq4_row_bytes, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, tid, lane, sg,
+      a.tq4_row_bytes, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, ntg, tid, lane, sg,
       a.salt_layer);
 }
 
 kernel void k_muse_gqa16_tree_shared_tq8k(
     constant MuseGqaTreeSharedTq4Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg  [[threadgroups_per_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
@@ -12300,7 +12306,7 @@ kernel void k_muse_gqa16_tree_shared_tq8k(
       a.dev_row_base_pos, a.dev_row_tail_off, a.dev_row_tail_len, a.dev_n_splits_ptr,
       a.out_f32, a.out_f16, a.out_bf16, a.o_part, a.m_part, a.l_part,
       a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim, a.swa_window, a.swa_ring_cap,
-      a.tq4_row_bytes, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, tid, lane, sg,
+      a.tq4_row_bytes, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, ntg, tid, lane, sg,
       a.salt_layer);
 }
 

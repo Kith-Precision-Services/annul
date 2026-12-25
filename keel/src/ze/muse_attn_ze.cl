@@ -3019,7 +3019,10 @@ inline void ze_gqa16_tree_shared_impl(
   int G = n_heads / n_kv;
   if (G > 16) return;
   int kvh = (int)get_group_id(0);
-  int wg_m = (int)get_group_id(1) * 8;
+  int gy_tot = (int)get_num_groups(1);
+  int wg_stride = (slot_k_ptrs != 0 && gy_tot > 0 && (M % gy_tot) == 0 && (M / gy_tot) > 0 && (M / gy_tot) < 8)
+      ? (M / gy_tot) : 8;
+  int wg_m = (int)get_group_id(1) * wg_stride;
   int split_id = (int)get_group_id(2);
   int active_splits = dev_n_splits_ptr ? min(n_splits, max(1, *dev_n_splits_ptr)) : n_splits;
   if (kvh >= n_kv || wg_m >= M || split_id >= n_splits) return;
@@ -3029,7 +3032,7 @@ inline void ze_gqa16_tree_shared_impl(
   int row_loc = sg >> 1;
   int h_half = sg & 1;
   int m_row = wg_m + row_loc;
-  int q_cnt = min(8, M - wg_m);
+  int q_cnt = min(wg_stride, M - wg_m);
   int valid_row = (row_loc < q_cnt);
   int q_base = kvh * G;
   int use_split_out = (o_part != 0 && m_part != 0 && l_part != 0 && n_splits > 1);

@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "kps/keel/muse_tree_spec.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -617,6 +619,42 @@ struct PrefixSnapshotReusePlan {
   const int32_t window_back = std::min<int32_t>(common, std::max<int32_t>(0, prompt_len - df_w));
   if (window_back <= 0 || !swa_ok(window_back)) return {};
   return PrefixSnapshotReusePlan{window_back, /*rides_df=*/false};
+}
+
+struct MusePpDFlash2CohortPlan {
+  std::vector<MusePpMicroBatch> cohorts;
+  int32_t max_cohort_streams = 0;
+  int32_t per_stream_nodes = 0;
+  int32_t max_cohort_rows = 0;
+};
+
+// Splits `n_streams` active DFlash-2 slots into K = min(n_streams, n_stages) balanced
+// pipeline cohorts and selects a uniform per-stream tree width V_b (>= 2) so every cohort
+// fits inside `verify_bucket` and circulates through all PP stages without bubble.
+[[nodiscard]] inline MusePpDFlash2CohortPlan plan_pp_dflash2_cohorts(
+    int32_t n_streams,
+    int32_t n_stages,
+    int32_t max_nodes_per_stream,
+    int32_t verify_bucket,
+    int32_t max_cohort_streams = 32) noexcept {
+  MusePpDFlash2CohortPlan out{};
+  if (n_streams <= 0 || n_stages <= 0 || max_nodes_per_stream <= 0 || max_cohort_streams <= 0) {
+    return out;
+  }
+  const int32_t eff_stages = std::min<int32_t>(n_stages, 4);
+  const auto mbs = compute_pp_micro_batches(n_streams, eff_stages);
+  if (mbs.empty()) return out;
+  int32_t max_c = 0;
+  for (const auto& mb : mbs) max_c = std::max(max_c, mb.count);
+  if (max_c <= 0 || max_c > max_cohort_streams) return out;
+  const int32_t tgt_bucket = (verify_bucket > 0) ? verify_bucket : 64;
+  const auto layout = muse_tree::plan_batched_tree_layout(max_c, max_nodes_per_stream, tgt_bucket);
+  if (layout.per_stream_nodes < 2) return out;
+  out.cohorts = mbs;
+  out.max_cohort_streams = max_c;
+  out.per_stream_nodes = layout.per_stream_nodes;
+  out.max_cohort_rows = max_c * layout.per_stream_nodes;
+  return out;
 }
 
 }  // namespace kps::keel::muse_pp
