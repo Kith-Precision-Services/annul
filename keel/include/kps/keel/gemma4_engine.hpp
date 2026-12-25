@@ -120,18 +120,23 @@ struct Gemma4SlotCheckpoint {
   std::vector<uint32_t> token_history;
 };
 
-// Deterministic `engram.v1` host-RAM multi-head bigram/trigram hashing matching
+// Deterministic `engram.v1`/`engram.v2` host-RAM multi-head bigram/trigram hashing matching
 // `incubator/src/nano/engram.rs` byte-for-byte.
 struct EngramTriple {
   uint32_t prev2 = 0u;
   uint32_t prev1 = 0u;
   uint32_t cur = 0u;
   int32_t abs_pos = 0;
+  uint32_t c_prev2 = 0u;
+  uint32_t c_prev1 = 0u;
+  uint32_t c_cur = 0u;
+  uint32_t c_seen = 0u;
 };
 
 static constexpr int32_t kEngramHeads = 4;
 static constexpr int32_t kEngramHeadDim = 64;
 static constexpr int32_t kEngramDim = kEngramHeads * kEngramHeadDim;  // 256
+static constexpr int32_t kEngramBridgeSkip = -1;
 static constexpr uint64_t kEngramSeeds[4] = {
     0x1111222233334444ULL, 0x5555666677778888ULL,
     0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL};
@@ -153,6 +158,88 @@ static constexpr uint64_t kEngramMix = 0x94D049BB133111EBULL;
       ((uint64_t(a) * kEngramM1) ^ (uint64_t(b) * kEngramM2) ^
        (uint64_t(c) * kEngramM3) ^ seed) * kEngramMix;
   return static_cast<size_t>(x >> 32) % buckets;
+}
+
+[[nodiscard]] inline uint32_t engram_canon_or_raw(
+    const std::vector<int32_t>& canon, uint32_t tok) noexcept {
+  const size_t idx = static_cast<size_t>(tok);
+  if (idx < canon.size() && canon[idx] >= 0) {
+    return static_cast<uint32_t>(canon[idx]);
+  }
+  return tok;
+}
+
+struct EngramCanonState {
+  uint32_t c_prev2 = 0u;
+  uint32_t c_prev1 = 0u;
+  uint32_t c_cur = 0u;
+  uint32_t c_seen = 0u;
+
+  void advance(const std::vector<int32_t>& canon, uint32_t tok) noexcept {
+    if (canon.empty()) return;
+    const size_t idx = static_cast<size_t>(tok);
+    const int32_t cid = (idx < canon.size()) ? canon[idx] : static_cast<int32_t>(tok);
+    if (cid >= 0) {
+      c_prev2 = c_prev1;
+      c_prev1 = c_cur;
+      c_cur = static_cast<uint32_t>(cid);
+      if (c_seen != UINT32_MAX) ++c_seen;
+    }
+  }
+
+  [[nodiscard]] EngramTriple to_triple(
+      uint32_t prev2, uint32_t prev1, uint32_t cur, int32_t abs_pos) const noexcept {
+    return {prev2, prev1, cur, abs_pos, c_prev2, c_prev1, c_cur, c_seen};
+  }
+};
+
+inline void engram_bucket_ids(
+    const EngramTriple& tr,
+    const std::vector<int32_t>& canon,
+    size_t buckets,
+    uint32_t out[kEngramHeads]) noexcept {
+  size_t b0, b1, b2, b3;
+  if (!canon.empty()) {
+    b0 = (tr.c_seen >= 2u) ? engram_hash2(tr.c_prev1, tr.c_cur, kEngramSeeds[0], buckets)
+                           : engram_hash2(tr.prev1, tr.cur, kEngramSeeds[0], buckets);
+    b1 = engram_hash2(tr.prev1, tr.cur, kEngramSeeds[1], buckets);
+    b2 = engram_hash3(tr.c_prev2, tr.c_prev1, tr.c_cur, kEngramSeeds[2], buckets);
+    b3 = engram_hash3(
+        engram_canon_or_raw(canon, tr.prev2),
+        engram_canon_or_raw(canon, tr.prev1),
+        engram_canon_or_raw(canon, tr.cur),
+        kEngramSeeds[3],
+        buckets);
+  } else {
+    b0 = engram_hash2(tr.prev1, tr.cur, kEngramSeeds[0], buckets);
+    b1 = engram_hash2(tr.prev1, tr.cur, kEngramSeeds[1], buckets);
+    b2 = engram_hash3(tr.prev2, tr.prev1, tr.cur, kEngramSeeds[2], buckets);
+    b3 = engram_hash3(tr.prev2, tr.prev1, tr.cur, kEngramSeeds[3], buckets);
+  }
+  out[0] = static_cast<uint32_t>(b0);
+  out[1] = static_cast<uint32_t>(buckets + b1);
+  out[2] = static_cast<uint32_t>(2u * buckets + b2);
+  out[3] = static_cast<uint32_t>(3u * buckets + b3);
+}
+
+[[nodiscard]] inline std::vector<uint32_t> compute_engram_buckets(
+    const std::vector<uint32_t>& ids,
+    const std::vector<int32_t>& canon,
+    size_t buckets) {
+  std::vector<uint32_t> row_ids(ids.size() * static_cast<size_t>(kEngramHeads));
+  EngramCanonState cst;
+  for (size_t pos = 0; pos < ids.size(); ++pos) {
+    const uint32_t cur = ids[pos];
+    const uint32_t prev1 = (pos >= 1u) ? ids[pos - 1u] : 0u;
+    const uint32_t prev2 = (pos >= 2u) ? ids[pos - 2u] : 0u;
+    cst.advance(canon, cur);
+    engram_bucket_ids(
+        cst.to_triple(prev2, prev1, cur, static_cast<int32_t>(pos)),
+        canon,
+        buckets,
+        row_ids.data() + pos * static_cast<size_t>(kEngramHeads));
+  }
+  return row_ids;
 }
 
 // Build split-half RoPE table [max_seq, hd] packed as [cos(0..hd/2-1), sin(0..hd/2-1)].
@@ -724,7 +811,7 @@ class Gemma4Engine {
         lw.layer_scalar = 1.0f;
       }
 
-      // Optional `engram.v1` conditional memory hook (host-RAM mmap table, 0 GPU VRAM).
+      // Optional `engram.v1`/`engram.v2` conditional memory hook (host-RAM mmap table, 0 GPU VRAM).
       const std::string epfx = "engram.l" + std::to_string(i) + ".";
       if (const auto* tbl_tv = archive.find_tensor(epfx + "table")) {
         const auto* wk_tv = archive.find_tensor(epfx + "w_k");
@@ -759,6 +846,25 @@ class Gemma4Engine {
           vram_.host_mapped_bytes += tbl_tv->n_bytes;
         }
       }
+    }
+
+    // Optional `engram.canon_id` (I32 [vocab_size]) enabling `engram.v2` skip-gram indexing.
+    engram_canon_id_.clear();
+    if (const auto* canon_tv = archive.find_tensor("engram.canon_id")) {
+      if (canon_tv->shape.size() != 1u || canon_tv->shape[0] == 0u) {
+        err = "Gemma4Engine: invalid engram.canon_id shape (expected 1D non-empty)";
+        return false;
+      }
+      if (!canon_tv->read_i32(engram_canon_id_, err)) {
+        return false;
+      }
+      for (size_t idx = 0; idx < engram_canon_id_.size(); ++idx) {
+        if (engram_canon_id_[idx] < kEngramBridgeSkip) {
+          err = "Gemma4Engine: invalid engram.canon_id value < -1 at index " + std::to_string(idx);
+          return false;
+        }
+      }
+      vram_.host_mapped_bytes += canon_tv->n_bytes;
     }
 
     // Build & upload RoPE tables up to max_full_ctx (capped to max_position_embeddings).
@@ -2251,15 +2357,11 @@ class Gemma4Engine {
     const size_t buckets = eg.buckets;
     std::vector<uint32_t> row_ids(um * static_cast<size_t>(kEngramHeads));
     for (size_t m = 0; m < um; ++m) {
-      const auto& tr = triples[m];
-      const size_t b0 = engram_hash2(tr.prev1, tr.cur, kEngramSeeds[0], buckets);
-      const size_t b1 = engram_hash2(tr.prev1, tr.cur, kEngramSeeds[1], buckets);
-      const size_t b2 = engram_hash3(tr.prev2, tr.prev1, tr.cur, kEngramSeeds[2], buckets);
-      const size_t b3 = engram_hash3(tr.prev2, tr.prev1, tr.cur, kEngramSeeds[3], buckets);
-      row_ids[m * 4u + 0u] = static_cast<uint32_t>(b0);
-      row_ids[m * 4u + 1u] = static_cast<uint32_t>(buckets + b1);
-      row_ids[m * 4u + 2u] = static_cast<uint32_t>(2u * buckets + b2);
-      row_ids[m * 4u + 3u] = static_cast<uint32_t>(3u * buckets + b3);
+      engram_bucket_ids(
+          triples[m],
+          engram_canon_id_,
+          buckets,
+          row_ids.data() + m * static_cast<size_t>(kEngramHeads));
     }
     std::vector<float> e_all(um * static_cast<size_t>(kEngramDim));
     if (!eg.table_tv->gather_rows_f32(
@@ -2309,18 +2411,38 @@ class Gemma4Engine {
     return true;
   }
 
-  static void build_slot_engram_triples(
+  template <typename TokFn>
+  EngramTriple make_engram_triple_at(int32_t p, TokFn&& tok_at) const noexcept {
+    EngramCanonState cst;
+    if (!engram_canon_id_.empty()) {
+      for (int32_t q = 0; q <= p; ++q) {
+        cst.advance(engram_canon_id_, tok_at(q));
+      }
+    }
+    return cst.to_triple(tok_at(p - 2), tok_at(p - 1), tok_at(p), p);
+  }
+
+  void build_slot_engram_triples(
       const std::vector<uint32_t>& history,
       int32_t pos_start,
       int32_t M,
-      std::vector<EngramTriple>& out) {
+      std::vector<EngramTriple>& out) const {
     out.resize(static_cast<size_t>(M));
+    EngramCanonState cst;
+    if (!engram_canon_id_.empty()) {
+      const int32_t limit =
+          std::min(pos_start, static_cast<int32_t>(history.size()));
+      for (int32_t q = 0; q < limit; ++q) {
+        cst.advance(engram_canon_id_, history[static_cast<size_t>(q)]);
+      }
+    }
     for (int32_t m = 0; m < M; ++m) {
       const int32_t p = pos_start + m;
       const uint32_t cur = (p >= 0 && static_cast<size_t>(p) < history.size()) ? history[static_cast<size_t>(p)] : 0u;
       const uint32_t p1 = (p >= 1 && static_cast<size_t>(p - 1) < history.size()) ? history[static_cast<size_t>(p - 1)] : 0u;
       const uint32_t p2 = (p >= 2 && static_cast<size_t>(p - 2) < history.size()) ? history[static_cast<size_t>(p - 2)] : 0u;
-      out[static_cast<size_t>(m)] = {p2, p1, cur, p};
+      cst.advance(engram_canon_id_, cur);
+      out[static_cast<size_t>(m)] = cst.to_triple(p2, p1, cur, p);
     }
   }
 
@@ -2914,7 +3036,7 @@ class Gemma4Engine {
                 const size_t li = static_cast<size_t>(ap - prefix_len);
                 return (li < t.n_tokens) ? t.token_ids[li] : 0u;
               };
-              triples[static_cast<size_t>(m)] = {tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+              triples[static_cast<size_t>(m)] = make_engram_triple_at(p, tok_at);
             }
             if (!apply_engram_triples_host(sl.sc.h.f32_mut(), triples.data(), M,
                                            layers_[static_cast<size_t>(i)].engram, h,
@@ -2947,7 +3069,7 @@ class Gemma4Engine {
               const size_t li = static_cast<size_t>(ap - prefix_len);
               return (li < t.n_tokens) ? t.token_ids[li] : 0u;
             };
-            const EngramTriple tr{tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+            const EngramTriple tr = make_engram_triple_at(p, tok_at);
             return apply_engram_triples_host(sl.sc.h.f32_mut(), &tr, 1,
                                              layers_[static_cast<size_t>(layer_i)].engram, h,
                                              arch_.rms_norm_eps, err);
@@ -5240,7 +5362,7 @@ class Gemma4Engine {
                   const uint32_t li = static_cast<uint32_t>(ap - prefix_len);
                   return (li < tlen) ? packed_ids[tbase + li] : 0u;
                 };
-                triples[m] = {tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+                triples[m] = make_engram_triple_at(p, tok_at);
               }
               if (!apply_engram_triples_host(ws.host_h.data(), triples.data(), M,
                                              layers_[static_cast<size_t>(i)].engram, h,
@@ -5323,7 +5445,7 @@ class Gemma4Engine {
               const uint32_t li = static_cast<uint32_t>(ap - prefix_len);
               return (li < tlen) ? packed_ids[tbase + li] : 0u;
             };
-            triples[gq] = {tok_at(p - 2), tok_at(p - 1), tok_at(p), p};
+            triples[gq] = make_engram_triple_at(p, tok_at);
           }
           return apply_engram_triples_host(ws.host_h.data(), triples.data(), mq,
                                            layers_[static_cast<size_t>(layer_i)].engram, h,
@@ -5585,6 +5707,7 @@ class Gemma4Engine {
   ChoiceSpanWeights choice_span_{};
   XvalNumWeights xval_num_{};
   bool compare_facts_on_ = false;
+  std::vector<int32_t> engram_canon_id_;
 
   std::vector<LayerWeights> layers_;
   Buffer rope_slide_buf_;

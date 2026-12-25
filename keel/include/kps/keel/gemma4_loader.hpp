@@ -771,6 +771,27 @@ struct Gemma4TensorView {
     }
   }
 
+  [[nodiscard]] bool read_i32(std::vector<int32_t>& out, std::string& err) const {
+    if (!valid()) {
+      err = "Gemma4TensorView::read_i32 on invalid tensor " + name;
+      return false;
+    }
+    if (dtype != Gemma4TensorDtype::I32) {
+      err = "expected I32 dtype on " + name;
+      return false;
+    }
+    const uint64_t n = num_elements();
+    if (n_bytes != static_cast<size_t>(n) * 4u) {
+      err = "I32 byte size mismatch on " + name;
+      return false;
+    }
+    out.resize(static_cast<size_t>(n));
+    if (n_bytes > 0u) {
+      std::memcpy(out.data(), data, n_bytes);
+    }
+    return true;
+  }
+
   [[nodiscard]] bool read_bf16(std::vector<uint16_t>& out, std::string& err) const {
     if (!valid()) {
       err = "Gemma4TensorView::read_bf16 on invalid tensor " + name;

@@ -167,6 +167,8 @@ struct SynthTensor {
   std::vector<uint64_t> shape;
   bool is_f32{false};
   std::vector<float> data;
+  bool is_i32{false};
+  std::vector<int32_t> i32_data;
 };
 
 Gemma4ArchConfig make_synth_mm_arch() {
@@ -478,7 +480,9 @@ void write_synth_mm_bundle(const std::filesystem::path& dir, const Gemma4ArchCon
         << "    \"num_kv_shared_layers\": " << cfg.num_kv_shared_layers << ",\n"
         << "    \"use_double_wide_mlp\": true,\n"
         << "    \"final_logit_softcapping\": " << cfg.final_logit_softcapping << ",\n"
-        << "    \"upper_loop\": {\"start_layer\": 2, \"end_layer\": 4, \"default_passes\": 1, \"max_passes\": 4, \"damping_alpha\": 0.25},\n"
+        << "    \"upper_loop\": {\"start_layer\": " << cfg.upper_loop.start_layer
+        << ", \"end_layer\": " << cfg.upper_loop.end_layer
+        << ", \"default_passes\": 1, \"max_passes\": 4, \"damping_alpha\": 0.25},\n"
         << "    \"layer_types\": [";
     for (size_t li = 0; li < cfg.layer_types.size(); ++li) {
       if (li > 0) ofs << ", ";
@@ -552,17 +556,22 @@ void write_synth_mm_bundle(const std::filesystem::path& dir, const Gemma4ArchCon
   std::vector<uint8_t> payload;
   for (size_t idx = 0; idx < ts.size(); ++idx) {
     const auto& t = ts[idx];
-    const size_t elem_b = t.is_f32 ? 4u : 2u;
-    const uint64_t n_bytes = static_cast<uint64_t>(t.data.size()) * elem_b;
+    const size_t elem_b = (t.is_f32 || t.is_i32) ? 4u : 2u;
+    const size_t n_elems = t.is_i32 ? t.i32_data.size() : t.data.size();
+    const uint64_t n_bytes = static_cast<uint64_t>(n_elems) * elem_b;
+    const char* dt_str = t.is_i32 ? "I32" : (t.is_f32 ? "F32" : "BF16");
     if (idx > 0) hdr += ",";
-    hdr += "\"" + t.name + "\":{\"dtype\":\"" + (t.is_f32 ? "F32" : "BF16") + "\",\"shape\":[";
+    hdr += "\"" + t.name + "\":{\"dtype\":\"" + dt_str + "\",\"shape\":[";
     for (size_t s = 0; s < t.shape.size(); ++s) {
       if (s > 0) hdr += ",";
       hdr += std::to_string(t.shape[s]);
     }
     hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + n_bytes) + "]}";
     offset += n_bytes;
-    if (t.is_f32) {
+    if (t.is_i32) {
+      const auto* p = reinterpret_cast<const uint8_t*>(t.i32_data.data());
+      payload.insert(payload.end(), p, p + n_bytes);
+    } else if (t.is_f32) {
       const auto* p = reinterpret_cast<const uint8_t*>(t.data.data());
       payload.insert(payload.end(), p, p + n_bytes);
     } else {
@@ -3637,6 +3646,195 @@ void test_engram_v1_birth_identity_and_active_delta() {
   std::printf("[PASS] test_engram_v1_birth_identity_and_active_delta (max_shift=%.4f)\n", max_shift);
 }
 
+void test_engram_v2_dynamic_sites_canon_skipgram_parity() {
+  using kps::keel::gemma4::compute_engram_buckets;
+  using kps::keel::gemma4::engram_hash2;
+  using kps::keel::gemma4::engram_hash3;
+  using kps::keel::gemma4::kEngramBridgeSkip;
+  using kps::keel::gemma4::kEngramSeeds;
+
+  // 1. Cross-language bucket-index parity for engram.canon_id skip-gram & v1 fallback.
+  const size_t buckets = 64u;
+  std::vector<int32_t> canon(256u);
+  for (size_t i = 0; i < canon.size(); ++i) canon[i] = static_cast<int32_t>(i);
+  for (size_t b_tok : {11u, 45u, 58u, 61u, 95u}) canon[b_tok] = kEngramBridgeSkip;
+  for (size_t n_tok : {48u, 49u, 50u}) canon[n_tok] = 100;
+
+  const std::vector<uint32_t> seq_eq = {10u, 61u, 12u};
+  const std::vector<uint32_t> seq_col = {10u, 58u, 12u};
+  const auto b_eq = compute_engram_buckets(seq_eq, canon, buckets);
+  const auto b_col = compute_engram_buckets(seq_col, canon, buckets);
+  assert(b_eq[8] == static_cast<uint32_t>(engram_hash2(10u, 12u, kEngramSeeds[0], buckets)));
+  assert(b_eq[8] == b_col[8]);
+  assert(b_eq[9] != b_col[9]);
+  assert(b_eq[10] == static_cast<uint32_t>(2u * buckets + engram_hash3(0u, 10u, 12u, kEngramSeeds[2], buckets)));
+  assert(b_eq[10] == b_col[10]);
+  assert(b_eq[11] == static_cast<uint32_t>(3u * buckets + engram_hash3(10u, 61u, 12u, kEngramSeeds[3], buckets)));
+
+  const std::vector<int32_t> empty_canon;
+  const auto b_v1 = compute_engram_buckets(seq_eq, empty_canon, buckets);
+  assert(b_v1[8] == static_cast<uint32_t>(engram_hash2(61u, 12u, kEngramSeeds[0], buckets)));
+  assert(b_v1[9] == static_cast<uint32_t>(buckets + engram_hash2(61u, 12u, kEngramSeeds[1], buckets)));
+  assert(b_v1[10] == static_cast<uint32_t>(2u * buckets + engram_hash3(10u, 61u, 12u, kEngramSeeds[2], buckets)));
+  assert(b_v1[11] == static_cast<uint32_t>(3u * buckets + engram_hash3(10u, 61u, 12u, kEngramSeeds[3], buckets)));
+
+  // Assert exact 0-mismatch equality against Rust `compute_engram_buckets` golden vectors.
+  const std::vector<uint32_t> seq_long = {5u, 10u, 61u, 12u, 11u, 48u, 95u, 50u, 14u};
+  const auto b_long = compute_engram_buckets(seq_long, canon, buckets);
+  const auto b_long_v1 = compute_engram_buckets(seq_long, empty_canon, buckets);
+  const std::vector<uint32_t> kRustCanonBuckets = {
+      15u, 91u, 156u, 236u, 60u, 74u, 158u, 249u, 60u, 115u, 158u, 224u,
+      36u, 69u, 168u, 247u, 36u, 120u, 168u, 215u, 2u, 125u, 160u, 213u,
+      2u, 95u, 160u, 210u, 61u, 104u, 157u, 255u, 12u, 123u, 166u, 248u};
+  const std::vector<uint32_t> kRustV1Buckets = {
+      15u, 91u, 156u, 236u, 60u, 74u, 158u, 249u, 58u, 115u, 191u, 224u,
+      45u, 69u, 155u, 247u, 31u, 120u, 190u, 215u, 8u, 125u, 179u, 234u,
+      10u, 95u, 172u, 213u, 33u, 104u, 148u, 221u, 57u, 123u, 143u, 194u};
+  assert(b_long == kRustCanonBuckets);
+  assert(b_long_v1 == kRustV1Buckets);
+
+  // 2. 16-layer synthetic bundle with dynamic [3, 8, 12] 3-site Engram + engram.canon_id.
+  auto cfg = make_synth_mm_arch();
+  cfg.num_hidden_layers = 16;
+  cfg.num_kv_shared_layers = 2;  // lower layers 0..14 -> [3, 8, 12] all active!
+  cfg.layer_types.clear();
+  for (int32_t i = 0; i < 16; ++i) {
+    if (i == 13 || i == 15) {
+      cfg.layer_types.push_back(Gemma4LayerType::FullAttention);
+    } else if ((i % 2) == 1 && i != 12) {
+      cfg.layer_types.push_back(Gemma4LayerType::FullAttention);
+    } else {
+      cfg.layer_types.push_back(Gemma4LayerType::SlidingAttention);
+    }
+  }
+  cfg.upper_loop.start_layer = 14;
+  cfg.upper_loop.end_layer = 16;
+  cfg.recompute_kv_producer_and_head_dims();
+
+  const uint64_t h = static_cast<uint64_t>(cfg.hidden_size);
+  const uint64_t d_e = 256u;
+  std::mt19937 rng(20261225);
+  std::normal_distribution<float> dist(0.0f, 0.25f);
+  std::vector<float> table(static_cast<size_t>(buckets * 4u * 64u));
+  for (float& x : table) x = dist(rng);
+  std::vector<float> wk(static_cast<size_t>(h * d_e));
+  for (float& x : wk) x = dist(rng);
+  std::vector<float> wv_zero(static_cast<size_t>(h * d_e), 0.0f);
+  std::vector<float> wv_active(static_cast<size_t>(h * d_e));
+  for (float& x : wv_active) x = dist(rng) * 0.5f;
+  std::vector<float> ones_h(static_cast<size_t>(h), 1.0f);
+
+  auto make_v2_tensors = [&](const std::vector<float>& wv, bool with_canon, bool bad_canon = false) {
+    std::vector<SynthTensor> out;
+    for (int site : {3, 8, 12}) {
+      const std::string p = "engram.l" + std::to_string(site) + ".";
+      out.push_back({p + "table", {buckets * 4u, 64u}, false, table, false, {}});
+      out.push_back({p + "w_k", {h, d_e}, true, wk, false, {}});
+      out.push_back({p + "w_v", {h, d_e}, true, wv, false, {}});
+      out.push_back({p + "q_norm", {h}, true, ones_h, false, {}});
+      out.push_back({p + "k_norm", {h}, true, ones_h, false, {}});
+    }
+    if (with_canon) {
+      std::vector<int32_t> c = canon;
+      if (bad_canon) c[11] = -2;
+      out.push_back({"engram.canon_id", {c.size()}, false, {}, true, c});
+    }
+    return out;
+  };
+
+  const auto base_dir = std::filesystem::temp_directory_path() / "annul_engram_v2_base_test";
+  const auto zero_dir = std::filesystem::temp_directory_path() / "annul_engram_v2_zero_test";
+  const auto act_v1_dir = std::filesystem::temp_directory_path() / "annul_engram_v2_actv1_test";
+  const auto act_v2_dir = std::filesystem::temp_directory_path() / "annul_engram_v2_actv2_test";
+  const auto bad_dir = std::filesystem::temp_directory_path() / "annul_engram_v2_bad_test";
+  write_synth_mm_bundle(base_dir, cfg);
+  write_synth_mm_bundle(zero_dir, cfg, make_v2_tensors(wv_zero, true));
+  write_synth_mm_bundle(act_v1_dir, cfg, make_v2_tensors(wv_active, false));
+  write_synth_mm_bundle(act_v2_dir, cfg, make_v2_tensors(wv_active, true));
+  write_synth_mm_bundle(bad_dir, cfg, make_v2_tensors(wv_zero, true, true));
+
+  // Corrupt canon_id (< -1) must fail closed on init.
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = bad_dir.string();
+    scfg.model_alias = "kith-nano-engram-v2-bad";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 1;
+    scfg.max_ctx = 512;
+    NanoMmServer server(scfg);
+    std::string err;
+    assert(!server.init(err));
+  }
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto run_decide = [&](const std::filesystem::path& dir, const std::string& body) {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.model_alias = "kith-nano-engram-v2-synth";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.default_loop_passes = 1;
+    NanoMmServer server(scfg);
+    std::string err;
+    assert(server.init(err));
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body;
+    const auto resp = server.handle_decide_request(std::move(req));
+    assert(resp.http_status == 200);
+    return parse_or_die(resp.body);
+  };
+
+  const std::string q_body =
+      R"({"state":"dry_run=false prod_cut=1:hold-0","questions":{"q1":{"type":"choice","criteria":["hold","promote","rollback"]},"q2":{"type":"choice","criteria":["page","log"]}}})";
+  const std::string q1_only =
+      R"({"state":"dry_run=false prod_cut=1:hold-0","questions":{"q1":{"type":"choice","criteria":["hold","promote","rollback"]}}})";
+  const auto j_base = run_decide(base_dir, q_body);
+  const auto j_zero = run_decide(zero_dir, q_body);
+  const auto j_act_v1 = run_decide(act_v1_dir, q_body);
+  const auto j_act_v2 = run_decide(act_v2_dir, q_body);
+  const auto j_act_v2_q1 = run_decide(act_v2_dir, q1_only);
+
+  // Birth identity (w_v == 0).
+  for (const char* qk : {"q1", "q2"}) {
+    const auto* pb = j_base.get("answers")->get(qk)->get("probabilities")->as_object();
+    const auto* pz = j_zero.get("answers")->get(qk)->get("probabilities")->as_object();
+    assert(pb && pz && pb->size() == pz->size());
+    for (const auto& [k, vb] : *pb) {
+      assert(std::abs(*vb.as_number() - *pz->at(k).as_number()) < 1e-6);
+    }
+  }
+  // Active delta vs base AND canon_id shifts probabilities relative to v1!
+  double max_shift = 0.0;
+  double max_v2_vs_v1 = 0.0;
+  for (const auto& [k, vb] : *j_base.get("answers")->get("q1")->get("probabilities")->as_object()) {
+    const double v1 = *j_act_v1.get("answers")->get("q1")->get("probabilities")->get(k)->as_number();
+    const double v2 = *j_act_v2.get("answers")->get("q1")->get("probabilities")->get(k)->as_number();
+    max_shift = std::max(max_shift, std::abs(*vb.as_number() - v2));
+    max_v2_vs_v1 = std::max(max_v2_vs_v1, std::abs(v2 - v1));
+    const double v2_s = *j_act_v2_q1.get("answers")->get("q1")->get("probabilities")->get(k)->as_number();
+    assert(std::abs(v2 - v2_s) < 1e-4);
+  }
+  assert(max_shift > 1e-4);
+  assert(max_v2_vs_v1 > 1e-5);
+
+  std::filesystem::remove_all(base_dir);
+  std::filesystem::remove_all(zero_dir);
+  std::filesystem::remove_all(act_v1_dir);
+  std::filesystem::remove_all(act_v2_dir);
+  std::filesystem::remove_all(bad_dir);
+  std::printf(
+      "[PASS] test_engram_v2_dynamic_sites_canon_skipgram_parity (max_shift=%.4f v2_vs_v1=%.5f)\n",
+      max_shift, max_v2_vs_v1);
+}
+
 void test_bidirectional_full_differs_from_causal_and_chunk_invariance() {
   auto cfg = make_synth_mm_arch();
   // Put full_attention at L0 so L1 (sliding) consumes L0's bidirectional earlier-token states!
@@ -4613,6 +4811,8 @@ int main(int argc, char** argv) {
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
   run("system15_short_thought_and_chat_generation", test_system15_short_thought_and_chat_generation);
   run("engram_v1_birth_identity_and_active_delta", test_engram_v1_birth_identity_and_active_delta);
+  run("engram_v2_dynamic_sites_canon_skipgram_parity",
+      test_engram_v2_dynamic_sites_canon_skipgram_parity);
   run("bidirectional_full_differs_from_causal_and_chunk_invariance",
       test_bidirectional_full_differs_from_causal_and_chunk_invariance);
   run("choice_span_and_xval_num_parity", test_choice_span_and_xval_num_parity);
