@@ -315,6 +315,9 @@ __kernel void k_muse_q8_0_dpas32_int8(
   }
 }
 
+// Coalesced SLM-staged Q8_0 x Q8_1 XMX DPAS.8x8 (64 M x 64 N, Local 128).
+// Loads 2 K-blocks (64 B = 1 full cacheline per N-row) via 100% coalesced uint4 bursts
+// into bank-conflict-free sW[2][8][64] (zero 4 KiB-strided gathers, zero duplicate loads).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_q8_0_dpas64_int8(
     __global const uchar* W_qs,
@@ -332,54 +335,225 @@ __kernel void k_muse_q8_0_dpas64_int8(
   int lane = tid & 15;
   int n_grp = sg & 3;
   int m_grp = sg >> 2;
-  int gn = wg_n + n_grp * 16 + lane;
+  int n_loc = (n_grp << 4) + lane;
+  int gn = wg_n + n_loc;
   int active = (gn < N);
   int m_base = m_tile + m_grp * 32;
   int m_rem = max(0, min(32, M - m_base));
   int m_tile_rem = min(64, M - m_tile);
   int nblk = K >> 5;
-  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
-  __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
-  __local short __attribute__((aligned(4))) sX[64][16];
-  __local float sXd[64];
+  __local short __attribute__((aligned(16))) sX[2][64][16];
+  __local float sXd[2][64];
+  __local uint __attribute__((aligned(16))) sW[2][8][64];
+  __local float sWd[2][64];
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
-  for (int b = 0; b < nblk; ++b) {
+  for (int b0 = 0; b0 < nblk; b0 += 2) {
+    int has_b1 = (b0 + 1 < nblk);
+    // Cooperative coalesced W_qs load: 64 rows x 4 uint4s = 256 uint4s -> 2 uint4s/thr.
     #pragma unroll
-    for (int step = 0; step < 4; ++step) {
+    for (int step = 0; step < 2; ++step) {
       int idx = tid + step * 128;
-      int mr = idx >> 3;
-      int col = idx & 7;
-      ((__local uint*)sX[mr])[col] = (mr < m_tile_rem)
-          ? x_u32[(size_t)(m_tile + mr) * (size_t)row_u32 + (b << 3) + col] : 0u;
+      int rw = idx >> 2;
+      int u4 = idx & 3;
+      int kb = u4 >> 1;
+      int u0 = (u4 & 1) << 2;
+      int rn = wg_n + rw;
+      uint4 v = (rn < N && (kb == 0 || has_b1))
+          ? ((__global const uint4*)(W_qs + (size_t)rn * (size_t)K + (size_t)((b0 + kb) << 5)))[u4 & 1]
+          : (uint4)(0u);
+      sW[kb][u0 + 0][rw] = v.x;
+      sW[kb][u0 + 1][rw] = v.y;
+      sW[kb][u0 + 2][rw] = v.z;
+      sW[kb][u0 + 3][rw] = v.w;
     }
-    if (tid < 64) sXd[tid] = (tid < m_tile_rem)
-        ? X_d[(size_t)(m_tile + tid) * (size_t)nblk + (size_t)b] : 0.0f;
+    // Cooperative W_d load: 64 rows x 2 blocks = 128 halves -> 1/thr.
+    {
+      int rw = tid >> 1;
+      int kb = tid & 1;
+      int rn = wg_n + rw;
+      sWd[kb][rw] = (rn < N && (kb == 0 || has_b1))
+          ? ze_f16_to_f32(W_d[(size_t)rn * (size_t)d_stride + (size_t)(b0 + kb)])
+          : 0.0f;
+    }
+    // Cooperative coalesced X_qs load: 64 rows x 4 uint4s = 256 uint4s -> 2 uint4s/thr.
+    #pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      int idx = tid + step * 128;
+      int mr = idx >> 2;
+      int u4 = idx & 3;
+      int kb = u4 >> 1;
+      int half_u = u4 & 1;
+      uint4 xv = (mr < m_tile_rem && (kb == 0 || has_b1))
+          ? *((__global const uint4*)(x_u32 + (size_t)(m_tile + mr) * (size_t)row_u32 + (size_t)((b0 + kb) << 3) + (size_t)(half_u << 2)))
+          : (uint4)(0u);
+      ((__local uint4*)sX[kb][mr])[half_u] = xv;
+    }
+    {
+      int mr = tid >> 1;
+      int kb = tid & 1;
+      sXd[kb][mr] = (mr < m_tile_rem && (kb == 0 || has_b1))
+          ? X_d[(size_t)(m_tile + mr) * (size_t)nblk + (size_t)(b0 + kb)]
+          : 0.0f;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
-      uint4 lo = wq4[(b << 1) + 0];
-      uint4 hi = wq4[(b << 1) + 1];
-      int8 wv = as_int8((uint8)(lo, hi));
-      float d_w = ze_f16_to_f32(wd[b]);
       int mb = m_grp * 32;
-      #define _Q8_STEP(ACC, OFF)                                                               \
-        do {                                                                                   \
-          short8 _a = (short8)(sX[mb+(OFF)+0][lane], sX[mb+(OFF)+1][lane], sX[mb+(OFF)+2][lane], sX[mb+(OFF)+3][lane], \
-                               sX[mb+(OFF)+4][lane], sX[mb+(OFF)+5][lane], sX[mb+(OFF)+6][lane], sX[mb+(OFF)+7][lane]); \
-          int8 _is = intel_sub_group_i8_i8_matrix_mad_k32(_a, wv, (int8)(0));                  \
-          float8 _dv = (float8)(sXd[mb+(OFF)+0], sXd[mb+(OFF)+1], sXd[mb+(OFF)+2], sXd[mb+(OFF)+3], \
-                                sXd[mb+(OFF)+4], sXd[mb+(OFF)+5], sXd[mb+(OFF)+6], sXd[mb+(OFF)+7]); \
-          (ACC) = fma(_dv * d_w, convert_float8(_is), (ACC));                                  \
-        } while (0)
-      _Q8_STEP(acc0, 0);
-      if (m_rem > 8) _Q8_STEP(acc1, 8);
-      if (m_rem > 16) _Q8_STEP(acc2, 16);
-      if (m_rem > 24) _Q8_STEP(acc3, 24);
-      #undef _Q8_STEP
+      int kb_lim = has_b1 ? 2 : 1;
+      __attribute__((opencl_unroll_hint(1)))
+      for (int kb = 0; kb < kb_lim; ++kb) {
+        int8 wv = as_int8((uint8)(
+            sW[kb][0][n_loc], sW[kb][1][n_loc], sW[kb][2][n_loc], sW[kb][3][n_loc],
+            sW[kb][4][n_loc], sW[kb][5][n_loc], sW[kb][6][n_loc], sW[kb][7][n_loc]));
+        float d_w = sWd[kb][n_loc];
+        #define _Q8_STEP64(ACC, OFF)                                                             \
+          do {                                                                                   \
+            short8 _a = (short8)(sX[kb][mb+(OFF)+0][lane], sX[kb][mb+(OFF)+1][lane],             \
+                                 sX[kb][mb+(OFF)+2][lane], sX[kb][mb+(OFF)+3][lane],             \
+                                 sX[kb][mb+(OFF)+4][lane], sX[kb][mb+(OFF)+5][lane],             \
+                                 sX[kb][mb+(OFF)+6][lane], sX[kb][mb+(OFF)+7][lane]);            \
+            int8 _is = intel_sub_group_i8_i8_matrix_mad_k32(_a, wv, (int8)(0));                  \
+            float8 _dv = (float8)(sXd[kb][mb+(OFF)+0], sXd[kb][mb+(OFF)+1],                      \
+                                  sXd[kb][mb+(OFF)+2], sXd[kb][mb+(OFF)+3],                      \
+                                  sXd[kb][mb+(OFF)+4], sXd[kb][mb+(OFF)+5],                      \
+                                  sXd[kb][mb+(OFF)+6], sXd[kb][mb+(OFF)+7]);                     \
+            (ACC) = fma(_dv * d_w, convert_float8(_is), (ACC));                                  \
+          } while (0)
+        _Q8_STEP64(acc0, 0);
+        if (m_rem > 8) _Q8_STEP64(acc1, 8);
+        if (m_rem > 16) _Q8_STEP64(acc2, 16);
+        if (m_rem > 24) _Q8_STEP64(acc3, 24);
+        #undef _Q8_STEP64
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (active && m_rem > 0) {
+    ZE_Q8_DPAS_STORE8(acc0, 0);
+    if (m_rem > 8) ZE_Q8_DPAS_STORE8(acc1, 8);
+    if (m_rem > 16) ZE_Q8_DPAS_STORE8(acc2, 16);
+    if (m_rem > 24) ZE_Q8_DPAS_STORE8(acc3, 24);
+  }
+}
+
+// Coalesced SLM-staged Q8_0 x Q8_1 XMX DPAS.8x8 (128 M x 64 N, Local 256).
+// 16 subgroups = 4 M-groups (32 rows each) x 4 N-groups (16 cols each).
+// Shares 1 coalesced 64B-cacheline weight tile across 4 M-groups (4x weight reuse,
+// 13.5 KiB SLM, 2x fewer WG barriers, 0 spills @ GRF=128).
+// Grid: (ceil(N/64), ceil(M/128), 1), Local: 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_q8_0_dpas128_int8(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K, int add_res) {
+  int wg_n = (int)get_group_id(0) * 64;
+  int m_tile = (int)get_group_id(1) * 128;
+  if (wg_n >= N || m_tile >= M) return;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int n_grp = sg & 3;
+  int m_grp = sg >> 2;
+  int n_loc = (n_grp << 4) + lane;
+  int gn = wg_n + n_loc;
+  int active = (gn < N);
+  int m_base = m_tile + m_grp * 32;
+  int m_rem = max(0, min(32, M - m_base));
+  int m_tile_rem = min(128, M - m_tile);
+  int nblk = K >> 5;
+  __global const uint* x_u32 = (__global const uint*)X_qs;
+  int row_u32 = K >> 2;
+
+  __local short __attribute__((aligned(16))) sX[2][128][16];
+  __local float sXd[2][128];
+  __local uint __attribute__((aligned(16))) sW[2][8][64];
+  __local float sWd[2][64];
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int b0 = 0; b0 < nblk; b0 += 2) {
+    int has_b1 = (b0 + 1 < nblk);
+    // 64 N-rows x 4 uint4s = 256 uint4s -> 1 coalesced uint4/thr (1 full 64B cacheline/row).
+    {
+      int rw = tid >> 2;
+      int u4 = tid & 3;
+      int kb = u4 >> 1;
+      int u0 = (u4 & 1) << 2;
+      int rn = wg_n + rw;
+      uint4 v = (rn < N && (kb == 0 || has_b1))
+          ? ((__global const uint4*)(W_qs + (size_t)rn * (size_t)K + (size_t)((b0 + kb) << 5)))[u4 & 1]
+          : (uint4)(0u);
+      sW[kb][u0 + 0][rw] = v.x;
+      sW[kb][u0 + 1][rw] = v.y;
+      sW[kb][u0 + 2][rw] = v.z;
+      sW[kb][u0 + 3][rw] = v.w;
+    }
+    if (tid < 128) {
+      int rw = tid >> 1;
+      int kb = tid & 1;
+      int rn = wg_n + rw;
+      sWd[kb][rw] = (rn < N && (kb == 0 || has_b1))
+          ? ze_f16_to_f32(W_d[(size_t)rn * (size_t)d_stride + (size_t)(b0 + kb)])
+          : 0.0f;
+    }
+    // 128 M-rows x 4 uint4s = 512 uint4s -> 2 coalesced uint4s/thr.
+    #pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      int idx = tid + step * 256;
+      int mr = idx >> 2;
+      int u4 = idx & 3;
+      int kb = u4 >> 1;
+      int half_u = u4 & 1;
+      uint4 xv = (mr < m_tile_rem && (kb == 0 || has_b1))
+          ? *((__global const uint4*)(x_u32 + (size_t)(m_tile + mr) * (size_t)row_u32 + (size_t)((b0 + kb) << 3) + (size_t)(half_u << 2)))
+          : (uint4)(0u);
+      ((__local uint4*)sX[kb][mr])[half_u] = xv;
+    }
+    {
+      int mr = tid >> 1;
+      int kb = tid & 1;
+      sXd[kb][mr] = (mr < m_tile_rem && (kb == 0 || has_b1))
+          ? X_d[(size_t)(m_tile + mr) * (size_t)nblk + (size_t)(b0 + kb)]
+          : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (active && m_rem > 0) {
+      int mb = m_grp * 32;
+      int kb_lim = has_b1 ? 2 : 1;
+      #pragma unroll
+      for (int kb = 0; kb < 2; ++kb) {
+        if (kb >= kb_lim) break;
+        int8 wv = as_int8((uint8)(
+            sW[kb][0][n_loc], sW[kb][1][n_loc], sW[kb][2][n_loc], sW[kb][3][n_loc],
+            sW[kb][4][n_loc], sW[kb][5][n_loc], sW[kb][6][n_loc], sW[kb][7][n_loc]));
+        float d_w = sWd[kb][n_loc];
+        #define _Q8_STEP128(ACC, OFF)                                                            \
+          do {                                                                                   \
+            short8 _a = (short8)(sX[kb][mb+(OFF)+0][lane], sX[kb][mb+(OFF)+1][lane],             \
+                                 sX[kb][mb+(OFF)+2][lane], sX[kb][mb+(OFF)+3][lane],             \
+                                 sX[kb][mb+(OFF)+4][lane], sX[kb][mb+(OFF)+5][lane],             \
+                                 sX[kb][mb+(OFF)+6][lane], sX[kb][mb+(OFF)+7][lane]);            \
+            int8 _is = intel_sub_group_i8_i8_matrix_mad_k32(_a, wv, (int8)(0));                  \
+            float8 _dv = (float8)(sXd[kb][mb+(OFF)+0], sXd[kb][mb+(OFF)+1],                      \
+                                  sXd[kb][mb+(OFF)+2], sXd[kb][mb+(OFF)+3],                      \
+                                  sXd[kb][mb+(OFF)+4], sXd[kb][mb+(OFF)+5],                      \
+                                  sXd[kb][mb+(OFF)+6], sXd[kb][mb+(OFF)+7]);                     \
+            (ACC) = fma(_dv * d_w, convert_float8(_is), (ACC));                                  \
+          } while (0)
+        _Q8_STEP128(acc0, 0);
+        if (m_rem > 8) _Q8_STEP128(acc1, 8);
+        if (m_rem > 16) _Q8_STEP128(acc2, 16);
+        if (m_rem > 24) _Q8_STEP128(acc3, 24);
+        #undef _Q8_STEP128
+      }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }

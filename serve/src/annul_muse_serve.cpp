@@ -4914,8 +4914,30 @@ class MuseScheduler {
     }
   }
 
-  static constexpr int32_t kWarmShortPrefillTokens = 1024;
-  static constexpr int32_t kColdPrefillDecodeStride = 2;
+  static constexpr int32_t kWarmShortPrefillTokens = 2048;
+  static constexpr int32_t kColdPrefillDecodeStride = 16;
+
+  bool has_warm_or_short_pending_locked() const noexcept {
+    if (stop_) return true;
+    for (const auto& pj : pending_) {
+      if (pj && !pj->is_cancelled() &&
+          estimate_pending_remaining(*pj) <= kWarmShortPrefillTokens) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool has_warm_prefilling_job() const noexcept {
+    for (const auto& sl : slots_) {
+      if (sl.job != nullptr && sl.job->prefilling && !sl.job->is_cancelled()) {
+        if ((sl.job->prefill_st.total_new - sl.job->prefill_st.off) <= kWarmShortPrefillTokens) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   // Binds admittable pending jobs to idle slots with Warm/Short SJF priority (<=1024 remaining
   // tokens jump ahead of cold prompts) and prepares their KV prefix reuse without blocking on
@@ -5130,13 +5152,43 @@ class MuseScheduler {
     bool done = false;
     bool ok = true;
 
-    // Warm/short jobs (<=1024 remaining tokens) finish immediately in 1-2 chunks (~120-250ms)
-    // checking cancellation before each chunk; cold jobs run 1 interleaved chunk when decoding
-    // is active (or 1 full PP pipeline wave when no decode slots are active).
-    const int32_t chunk_budget =
-        (!has_active_decode && engine_.pp_active())
-            ? (opts_.max_batch * engine_.pp_stage_count())
-            : opts_.max_batch;
+    // Prefill wave & microbatch sizing:
+    //  - Solo PP=N (no active decode): stream deep preemptible waves (up to 16 * max_batch)
+    //    so all N stages stay saturated (~95% overlap instead of 60% K=3 fill-and-drain),
+    //    and sub-chunk medium prompts (512 < rem <= 2048) into 256-tok PP microbatches.
+    //  - Interleaved PP=N (active decode > 0): feed N microbatches per quantum (zero 67% PP
+    //    bubble) spaced every kColdPrefillDecodeStride=16 decode steps so active decode holds
+    //    10-15+ tok/s while prefill sustains full N-stage speed.
+    //  - Non-PP: use full engine_.max_batch() when solo, or cap at 512 when interleaving.
+    const int32_t stages = engine_.pp_active() ? engine_.pp_stage_count() : 1;
+    const int32_t alloc_mb = std::max<int32_t>(64, engine_.max_batch());
+    int32_t eff_mb = alloc_mb;
+    int32_t chunk_budget = alloc_mb;
+    if (engine_.pp_active()) {
+      if (!has_active_decode) {
+        if (best_rem > 512 && best_rem <= kWarmShortPrefillTokens) {
+          eff_mb = std::min<int32_t>(alloc_mb, 256);
+          chunk_budget = best_rem;
+        } else {
+          eff_mb = alloc_mb;
+          chunk_budget = std::min<int32_t>(best_rem, 16 * eff_mb);
+        }
+      } else {
+        eff_mb = std::min<int32_t>(alloc_mb, is_warm_or_short ? 256 : 512);
+        chunk_budget = std::min<int32_t>(best_rem, eff_mb * stages);
+      }
+    } else if (has_active_decode) {
+      eff_mb = std::min<int32_t>(alloc_mb, 512);
+      chunk_budget = eff_mb;
+    }
+    const auto should_yield = [&]() -> bool {
+      if (job->is_cancelled()) return true;
+      if (!has_active_decode && !is_warm_or_short) {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        return has_warm_or_short_pending_locked();
+      }
+      return false;
+    };
     const int32_t max_steps_here = is_warm_or_short ? 4 : 1;
     for (int32_t iter = 0; iter < max_steps_here && !done; ++iter) {
       if (iter > 0 && cancel_slot_job_if_requested(best_sid)) {
@@ -5149,7 +5201,8 @@ class MuseScheduler {
       const bool final_chunk = (step_budget >= rem_now);
       ok = engine_.step_prefill_chunk(
           job->prefill_st, job->ptoks, step_budget, first_tok,
-          (final_chunk && job->need_logits) ? &logits : nullptr, done, gerr);
+          (final_chunk && job->need_logits) ? &logits : nullptr, done, gerr,
+          /*sparse=*/nullptr, eff_mb, should_yield);
       while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(best_sid)) {
         gerr.clear();
         if (!job->prefill_st.prepared) {
@@ -5162,7 +5215,8 @@ class MuseScheduler {
         const int32_t b2 = std::min<int32_t>(chunk_budget, r2);
         ok = engine_.step_prefill_chunk(
             job->prefill_st, job->ptoks, b2, first_tok,
-            (b2 >= r2 && job->need_logits) ? &logits : nullptr, done, gerr);
+            (b2 >= r2 && job->need_logits) ? &logits : nullptr, done, gerr,
+            /*sparse=*/nullptr, eff_mb, should_yield);
       }
       if (!ok) break;
     }
@@ -6283,7 +6337,7 @@ class MuseScheduler {
             if (any_logits && nr >= 4u) sampler_pool_.parallel_for(nr, sample_one);
             else for (size_t b = 0; b < nr; ++b) sample_one(b);
           };
-          int32_t ring_max_rounds = (prefilling_job_count() > 0) ? 4 : 16;
+          int32_t ring_max_rounds = has_warm_prefilling_job() ? 4 : 16;
           if (engine_.pp_active() && !mixed_tree && B >= static_cast<size_t>(engine_.pp_stage_count())) {
             for (int32_t sid : active_sids) {
               ring_max_rounds = std::min(ring_max_rounds, opts_.ctx - engine_.slot_pos(sid));
@@ -8882,6 +8936,13 @@ int main(int argc, char** argv) {
   // discrete 32 GiB VRAM GPUs (e.g. R9700 in 256 GiB hosts) keep max_batch=512
   // and preserve ~3.4 GiB of GDDR6 for elastic KV.
   init_opts.auto_max_batch_uma = !opts.max_batch_set;
+#endif
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+  // Multi-GPU PP Catalyst-ZE: promote default max_batch 512 -> 1024 so solo prefills stream
+  // weights 2x fewer times while interleaved prefill dynamically caps chunks at 512.
+  if (!opts.max_batch_set && opts.pp_devices.size() >= 2u && init_opts.max_batch < 1024) {
+    init_opts.max_batch = 1024;
+  }
 #endif
   const int32_t want_linear_rows = std::max(
       opts.ink_prompt_reuse ? opts.ink_prompt_max_verify : 0,

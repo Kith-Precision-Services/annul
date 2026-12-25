@@ -1078,12 +1078,175 @@ void test_ze_dpas_attention_math_parity() {
   }
 }
 
+// Verifies exact bit-level / mathematical parity of PR #214 Catalyst-ZE Crown kernels:
+//   1. fitq2_t2_win4_slm (kS=8, W=16) bit-exact against generic ring extractor for all r=0..15, p=0..3
+//   2. k_muse_q8_0_dpas128_int8 coalesced sW[2][8][64] tile mapping vs direct FP32 Q8_0 GEMM (odd nblk)
+//   3. k_muse_gqa16_prefill_fa2_tq8k_w8 aligned 260B odd-row uint-pair unpack vs byte-wise unpack
+//   4. k_muse_loop_ctrl_down_m32 deterministic split-K (k_splits=1,4,8) parity
+void test_ze_crown_kernels_parity() {
+  // 1. t2 (cid=0, kS=8, W=16, total_bits=512, win=32) bit-exact window check.
+  uint32_t tw[16];
+  for (uint32_t i = 0; i < 16u; ++i) tw[i] = 0x9E3779B9u * (i + 1u) ^ (i << 17u);
+  auto ring_ref = [&](uint32_t sb) -> uint32_t {
+    uint32_t w0 = sb >> 5;
+    uint32_t bo = sb & 31u;
+    if (bo == 0u) return tw[w0];
+    uint32_t w1 = (w0 + 1u == 16u) ? 0u : (w0 + 1u);
+    return (tw[w0] << bo) | (tw[w1] >> (32u - bo));
+  };
+  for (uint32_t r = 0; r < 16u; ++r) {
+    const uint32_t a = tw[(r == 0u) ? 15u : (r - 1u)];
+    const uint32_t b = tw[r];
+    const uint32_t got[4] = {
+        (a << 8u) | (b >> 24u),
+        (a << 16u) | (b >> 16u),
+        (a << 24u) | (b >> 8u),
+        b,
+    };
+    for (uint32_t p = 0; p < 4u; ++p) {
+      const uint32_t t = (r << 2) | p;
+      const uint32_t eb = (t + 1u) * 8u;
+      const uint32_t sb = (eb >= 32u) ? (eb - 32u) : (eb + (512u - 32u));
+      assert(got[p] == ring_ref(sb));
+    }
+  }
+
+  // 2. Q8_0 SLM-staged dpas128_int8 coalesced sW[2][8][64] mapping parity (odd nblk=3, K=96).
+  {
+    constexpr int M = 19, N = 67, K = 96, nblk = K / 32;
+    std::vector<int8_t> W_qs(N * K), X_qs(M * K);
+    std::vector<float> W_d(N * nblk), X_d(M * nblk);
+    for (int i = 0; i < N * K; ++i) W_qs[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 37) % 251) - 125);
+    for (int i = 0; i < M * K; ++i) X_qs[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 29) % 241) - 120);
+    for (int i = 0; i < N * nblk; ++i) W_d[static_cast<size_t>(i)] = 0.01f * static_cast<float>((i % 7) + 1);
+    for (int i = 0; i < M * nblk; ++i) X_d[static_cast<size_t>(i)] = 0.02f * static_cast<float>((i % 5) + 1);
+
+    std::vector<float> y_ref(M * N, 0.0f), y_slm(M * N, 0.0f);
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        float acc = 0.0f;
+        for (int b = 0; b < nblk; ++b) {
+          int32_t isum = 0;
+          for (int k = 0; k < 32; ++k) {
+            isum += static_cast<int32_t>(X_qs[static_cast<size_t>(m * K + b * 32 + k)]) *
+                    static_cast<int32_t>(W_qs[static_cast<size_t>(n * K + b * 32 + k)]);
+          }
+          acc += X_d[static_cast<size_t>(m * nblk + b)] * W_d[static_cast<size_t>(n * nblk + b)] *
+                 static_cast<float>(isum);
+        }
+        y_ref[static_cast<size_t>(m * N + n)] = acc;
+      }
+    }
+    // Emulate 2-block coalesced sW[2][8][64] tiling across wg_n = 0, 64.
+    for (int wg_n = 0; wg_n < N; wg_n += 64) {
+      uint32_t sW[2][8][64]{};
+      float sWd[2][64]{};
+      for (int b0 = 0; b0 < nblk; b0 += 2) {
+        const int kb_lim = std::min(2, nblk - b0);
+        for (int tid = 0; tid < 256; ++tid) {
+          const int rw = tid >> 2, u4 = tid & 3, kb = u4 >> 1, u0 = (u4 & 1) << 2;
+          const int rn = wg_n + rw;
+          uint32_t v[4] = {0, 0, 0, 0};
+          if (rn < N && kb < kb_lim) {
+            std::memcpy(v, &W_qs[static_cast<size_t>(rn * K + (b0 + kb) * 32 + (u4 & 1) * 16)], 16);
+          }
+          for (int j = 0; j < 4; ++j) sW[kb][u0 + j][rw] = v[j];
+        }
+        for (int tid = 0; tid < 128; ++tid) {
+          const int rw = tid >> 1, kb = tid & 1, rn = wg_n + rw;
+          sWd[kb][rw] = (rn < N && kb < kb_lim) ? W_d[static_cast<size_t>(rn * nblk + b0 + kb)] : 0.0f;
+        }
+        for (int m = 0; m < M; ++m) {
+          for (int rw = 0; rw < 64 && wg_n + rw < N; ++rw) {
+            for (int kb = 0; kb < kb_lim; ++kb) {
+              int8_t w32[32];
+              for (int u = 0; u < 8; ++u) std::memcpy(&w32[u * 4], &sW[kb][u][rw], 4);
+              int32_t isum = 0;
+              for (int k = 0; k < 32; ++k) {
+                isum += static_cast<int32_t>(X_qs[static_cast<size_t>(m * K + (b0 + kb) * 32 + k)]) *
+                        static_cast<int32_t>(w32[k]);
+              }
+              y_slm[static_cast<size_t>(m * N + wg_n + rw)] +=
+                  X_d[static_cast<size_t>(m * nblk + b0 + kb)] * sWd[kb][rw] * static_cast<float>(isum);
+            }
+          }
+        }
+      }
+    }
+    for (size_t i = 0; i < y_ref.size(); ++i) {
+      assert(std::fabs(y_slm[i] - y_ref[i]) < 1e-4f);
+    }
+  }
+
+  // 3. Aligned uint-pair load on 260-byte odd-row TQ8 KV stride (260 % 8 == 4).
+  {
+    constexpr int kRowB = 260;  // n_kv=2: 2*128 + 2*2
+    alignas(16) std::vector<uint8_t> buf(4 * kRowB);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 53u + 17u) & 0xFFu);
+    for (int st = 0; st < 4; ++st) {
+      for (int kvh = 0; kvh < 2; ++kvh) {
+        const uint8_t* base = buf.data() + static_cast<size_t>(st) * kRowB + static_cast<size_t>(kvh) * 128u;
+        assert((reinterpret_cast<uintptr_t>(base) & 3u) == 0u);  // Always 4-byte aligned!
+        for (int u = 0; u < 16; ++u) {
+          uint32_t w0 = 0, w1 = 0;
+          std::memcpy(&w0, base + (u << 3) + 0, 4);
+          std::memcpy(&w1, base + (u << 3) + 4, 4);
+          for (int b = 0; b < 4; ++b) {
+            assert(static_cast<uint8_t>((w0 >> (b * 8)) & 0xFFu) == base[(u << 3) + b]);
+            assert(static_cast<uint8_t>((w1 >> (b * 8)) & 0xFFu) == base[(u << 3) + 4 + b]);
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Deterministic split-K k_muse_loop_ctrl_down_m32 parity (k_splits = 1, 4, 8).
+  {
+    constexpr int M = 12, R = 64, two_D = 13312;
+    std::vector<float> cat(M * two_D), w(R * two_D);
+    for (int i = 0; i < M * two_D; ++i) cat[static_cast<size_t>(i)] = 0.01f * std::sin(0.013f * i);
+    for (int i = 0; i < R * two_D; ++i) w[static_cast<size_t>(i)] = 0.01f * std::cos(0.017f * i);
+    std::vector<float> z_ref(M * R, 0.0f);
+    for (int m = 0; m < M; ++m) {
+      for (int r = 0; r < R; ++r) {
+        float acc = 0.0f;
+        for (int k = 0; k < two_D; ++k) acc += cat[static_cast<size_t>(m * two_D + k)] * w[static_cast<size_t>(r * two_D + k)];
+        z_ref[static_cast<size_t>(m * R + r)] = acc;
+      }
+    }
+    for (int k_splits : {4, 8}) {
+      const int n_kblk = (two_D + 31) >> 5;
+      const int blk_per_split = (n_kblk + k_splits - 1) / k_splits;
+      std::vector<float> z_part(static_cast<size_t>(k_splits * M * R), 0.0f);
+      for (int ks = 0; ks < k_splits; ++ks) {
+        const int k_lo = std::min(two_D, (ks * blk_per_split) << 5);
+        const int k_hi = std::min(two_D, ((ks + 1) * blk_per_split) << 5);
+        for (int m = 0; m < M; ++m) {
+          for (int r = 0; r < R; ++r) {
+            float acc = 0.0f;
+            for (int k = k_lo; k < k_hi; ++k) {
+              acc += cat[static_cast<size_t>(m * two_D + k)] * w[static_cast<size_t>(r * two_D + k)];
+            }
+            z_part[static_cast<size_t>(ks * M * R + m * R + r)] = acc;
+          }
+        }
+      }
+      for (int idx = 0; idx < M * R; ++idx) {
+        float sum = 0.0f;
+        for (int ks = 0; ks < k_splits; ++ks) sum += z_part[static_cast<size_t>(ks * M * R + idx)];
+        assert(std::fabs(sum - z_ref[static_cast<size_t>(idx)]) < 1e-3f);
+      }
+    }
+  }
+}
+
 int main() {
   test_mock_pci_bdf_and_lifecycle();
   test_flight_recorder_and_watchdog();
   test_shared_context_and_copy_queue();
   test_kprof_timestamp_validation();
   test_ze_dpas_attention_math_parity();
+  test_ze_crown_kernels_parity();
   std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
   const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
   const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");

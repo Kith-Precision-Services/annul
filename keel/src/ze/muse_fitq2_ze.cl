@@ -323,6 +323,27 @@ inline uint4 fitq2_dec16_t3_slm(__local const uint* tw, uint r) {
   return fitq2_syav_from_win4(fitq2_t3_win4_slm(tw, r));
 }
 
+// Fast specialized t2 (kS=8, W=16, total_bits=512, win=32) window extractor:
+// 2 SLM words, constant byte shifts (8, 16, 24, 0), zero Fitq2WinParams!
+inline uint4 fitq2_t2_win4_slm(__local const uint* tw, uint r) {
+  uint a = tw[(r == 0u) ? 15u : (r - 1u)];
+  uint b = tw[r];
+  return (uint4)(
+      (a << 8u)  | (b >> 24u),
+      (a << 16u) | (b >> 16u),
+      (a << 24u) | (b >> 8u),
+      b);
+}
+
+inline uint4 fitq2_dec16_t2_slm(__local const uint* tw, uint r) {
+  return fitq2_syav_from_win4(fitq2_t2_win4_slm(tw, r));
+}
+
+inline uint2 fitq2_dec16_t2_s4_slm(__local const uint* tw, uint r) {
+  uint4 u = fitq2_dec16_t2_slm(tw, r);
+  return (uint2)(fitq2_pack_i8x8_to_s4(u.x, u.y), fitq2_pack_i8x8_to_s4(u.z, u.w));
+}
+
 // Fast specialized t3p5 (kS=6, W=12, total_bits=384, win=24) window extractor:
 // at most 3 SLM words (2.67x fewer send.slm), zero Fitq2WinParams (-16 GRFs/thr).
 inline uint4 fitq2_t3p5_win4_slm(__local const uint* tw, uint r) {
@@ -439,6 +460,24 @@ typedef struct {
   uint4 v0, v1, v2;
   uint2 tail;
 } Fitq2KSupT3p5;
+
+typedef struct {
+  uint4 v0, v1;
+} Fitq2KSupT2;
+
+inline Fitq2KSupT2 fitq2_load_ksup_t2(__global const uint* p, int lane) {
+  __global const uint4* p4 = (__global const uint4*)p;
+  Fitq2KSupT2 k;
+  k.v0 = p4[lane];
+  k.v1 = p4[16 + lane];
+  return k;
+}
+
+inline void fitq2_store_ksup_t2(__local uint* sw, Fitq2KSupT2 k, int lane) {
+  __local uint4* s4 = (__local uint4*)sw;
+  s4[lane] = k.v0;
+  s4[16 + lane] = k.v1;
+}
 
 typedef struct {
   uint4 v0, v1, v2;
@@ -722,6 +761,9 @@ __kernel void k_muse_fitq2_prep_x(
     }                                                                                         \
   } while (0)
 
+#define FITQ2_LD_T2(P) fitq2_load_ksup_t2((P), lane)
+#define FITQ2_ST_T2(S, K) fitq2_store_ksup_t2((S), (K), lane)
+#define FITQ2_DC_T2(T) fitq2_dec16_t2_slm((T), (uint)lane)
 #define FITQ2_LD_T3(P) fitq2_load_ksup_t3((P), lane)
 #define FITQ2_ST_T3(S, K) fitq2_store_ksup_t3((S), (K), lane)
 #define FITQ2_DC_T3(T) fitq2_dec16_t3_slm((T), (uint)lane)
@@ -863,6 +905,69 @@ __kernel void k_muse_fitq2_gemv_m1_pair(
       #undef _ST
       #undef _DC
     }
+  }
+  __local float s_red[2][8][16];
+  s_red[0][sg][lane] = acc0;
+  s_red[1][sg][lane] = acc1;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0) {
+    float sum0 = s_red[0][0][lane] + s_red[0][1][lane] + s_red[0][2][lane] + s_red[0][3][lane]
+               + s_red[0][4][lane] + s_red[0][5][lane] + s_red[0][6][lane] + s_red[0][7][lane];
+    int n0 = (tr0 << 4) + lane;
+    if (n0 < N) y_out[dst_off + n0] = sum0 * s_eff[n0];
+  } else if (sg == 1 && has_t1) {
+    float sum1 = s_red[1][0][lane] + s_red[1][1][lane] + s_red[1][2][lane] + s_red[1][3][lane]
+               + s_red[1][4][lane] + s_red[1][5][lane] + s_red[1][6][lane] + s_red[1][7][lane];
+    int n1 = (tr1 << 4) + lane;
+    if (n1 < N) y_out[dst_off + n1] = sum1 * s_eff[n1];
+  }
+}
+
+// Specialized (t3p5, t2) M=1 pair GEMV for Crown Q(cid=3) + Gate(cid=0):
+// Both halves run double-buffered zero-WinParams specialized loops!
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_fitq2_t3p5_t2_gemv_m1_pair(
+    __global const uint* tiles0, __global const float* s_eff0,
+    __global const uint* tiles1, __global const float* s_eff1,
+    __global const char* x_q8, __global const float2* x_ds,
+    __global float* y_out,
+    int N0, int N1, int K_pad,
+    int dst_col_off0, int dst_col_off1,
+    int code_id0, int code_id1) {
+  (void)code_id0; (void)code_id1;
+  int wg_x = (int)get_group_id(0);
+  int tr_tot0 = (N0 + 15) >> 4;
+  int tr_tot1 = (N1 + 15) >> 4;
+  int n_wg0 = (tr_tot0 + 1) >> 1;
+  int is_m0 = (wg_x < n_wg0);
+  int lwg = is_m0 ? wg_x : (wg_x - n_wg0);
+  int tiles_r = is_m0 ? tr_tot0 : tr_tot1;
+  int tr0 = lwg << 1;
+  if (tr0 >= tiles_r) return;
+  int tr1 = tr0 + 1;
+  int has_t1 = (tr1 < tiles_r);
+  int N = is_m0 ? N0 : N1;
+  int dst_off = is_m0 ? dst_col_off0 : dst_col_off1;
+  __global const uint* tiles = is_m0 ? tiles0 : tiles1;
+  __global const float* s_eff = is_m0 ? s_eff0 : s_eff1;
+
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  uint tw_u32 = is_m0 ? 28u : 16u;
+  size_t row_stride = (size_t)(K_pad >> 4) * (size_t)tw_u32;
+  __global const uint* rt0 = tiles + (size_t)tr0 * row_stride;
+  __global const uint* rt1 = has_t1 ? (tiles + (size_t)tr1 * row_stride) : 0;
+  __global const ushort* x_u16 = (__global const ushort*)x_q8;
+  int n_ksup = K_pad >> 7;
+  __local uint __attribute__((aligned(16))) s_w[2][8][224];
+  __local uint* sw0 = s_w[0][sg];
+  __local uint* sw1 = s_w[1][sg];
+  float acc0 = 0.0f, acc1 = 0.0f, bias_sum = 0.0f;
+  if (is_m0) {
+    FITQ2_M1_LOOP_BODY(FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0);
+  } else {
+    FITQ2_M1_LOOP_BODY(FITQ2_LD_T2, FITQ2_ST_T2, Fitq2KSupT2, 16u, FITQ2_DC_T2, 1);
   }
   __local float s_red[2][8][16];
   s_red[0][sg][lane] = acc0;
@@ -1250,6 +1355,68 @@ DEFINE_FITQ2_DPAS_KS_PAIR(k_muse_fitq2_t3_dpas16_pair, 2, 2, 8)
 DEFINE_FITQ2_DPAS_KS_PAIR(k_muse_fitq2_dpas32_pair, -1, 4, 8)
 DEFINE_FITQ2_DPAS_KS_PAIR(k_muse_fitq2_t3_dpas32_pair, 2, 4, 8)
 
+// Specialized (t3p5, t2) K-Split XMX DPAS pair (full USE_TILE8=1 on both halves, 0 spills!)
+#define DEFINE_FITQ2_T3P5_T2_DPAS_KS_PAIR(KNAME, M_TILES, K_SPLITS)                           \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const uint* tiles0, __global const float* s_eff0,                                \
+    __global const uint* tiles1, __global const float* s_eff1,                                \
+    __global const char* x_q8, __global const float2* x_ds,                                   \
+    __global float* y_out,                                                                    \
+    int M, int N0, int N1, int K_pad,                                                         \
+    int dst_col_off0, int dst_col_off1, int dst_stride,                                       \
+    int code_id0, int code_id1) {                                                             \
+  (void)code_id0; (void)code_id1;                                                             \
+  const int kMRows = (M_TILES) * 8;                                                           \
+  int wg_x = (int)get_group_id(0);                                                            \
+  int m_base = (int)get_group_id(1) * kMRows;                                                 \
+  int tr0_tot = (N0 + 15) >> 4;                                                               \
+  int tr1_tot = (N1 + 15) >> 4;                                                               \
+  int is_m0 = (wg_x < tr0_tot);                                                               \
+  int tr = is_m0 ? wg_x : (wg_x - tr0_tot);                                                   \
+  int tiles_r = is_m0 ? tr0_tot : tr1_tot;                                                    \
+  if (tr >= tiles_r || m_base >= M) return;                                                   \
+  int N = is_m0 ? N0 : N1;                                                                    \
+  int dst_off = is_m0 ? dst_col_off0 : dst_col_off1;                                          \
+  __global const uint* tiles = is_m0 ? tiles0 : tiles1;                                       \
+  __global const float* s_eff = is_m0 ? s_eff0 : s_eff1;                                      \
+  int m_rem = min(kMRows, M - m_base);                                                        \
+  int lid = (int)get_local_id(0);                                                             \
+  int sg = lid >> 4;                                                                          \
+  int lane = lid & 15;                                                                        \
+  uint tw_u32 = is_m0 ? 28u : 16u;                                                            \
+  size_t row_stride = (size_t)(K_pad >> 4) * (size_t)tw_u32;                                  \
+  __global const uint* rt = tiles + (size_t)tr * row_stride;                                  \
+  __global const ushort* x_u16 = (__global const ushort*)x_q8;                                \
+  size_t row_i16 = (size_t)(K_pad >> 1);                                                      \
+  int n_ksup = K_pad >> 7;                                                                    \
+  int m_max = M - 1;                                                                          \
+  __local uint __attribute__((aligned(16))) s_w[K_SPLITS][224];                               \
+  __local uint* sw = s_w[sg];                                                                 \
+  __local float* s_red_f = (__local float*)s_w;                                               \
+  int out_n = (tr << 4) + lane;                                                               \
+  float sc = (out_n < N) ? s_eff[out_n] : 0.0f;                                               \
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f); \
+  if ((M_TILES) >= 4) {                                                                       \
+    if (is_m0) {                                                                              \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
+    } else {                                                                                  \
+      FITQ2_KS_EVAL_LOOP_M32_U4(K_SPLITS, FITQ2_LD_T2, FITQ2_ST_T2, Fitq2KSupT2, 16u, FITQ2_DC_T2, 1); \
+    }                                                                                         \
+  } else {                                                                                    \
+    if (is_m0) {                                                                              \
+      FITQ2_KS_EVAL_LOOP(M_TILES, K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
+    } else {                                                                                  \
+      FITQ2_KS_EVAL_LOOP(M_TILES, K_SPLITS, FITQ2_LD_T2, FITQ2_ST_T2, Fitq2KSupT2, 16u, FITQ2_DC_T2, 1); \
+    }                                                                                         \
+  }                                                                                           \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+  FITQ2_KS_EPILOGUE(M_TILES, K_SPLITS, 0);                                                    \
+}
+
+DEFINE_FITQ2_T3P5_T2_DPAS_KS_PAIR(k_muse_fitq2_t3p5_t2_dpas16_pair, 2, 8)
+DEFINE_FITQ2_T3P5_T2_DPAS_KS_PAIR(k_muse_fitq2_t3p5_t2_dpas32_pair, 4, 8)
+
 // ---------------------------------------------------------------------------
 // 4. Legacy Shared-SLM XMX DPAS16/32 + NEW 128x64 Prefill XMX DPAS.8x8
 //    128x64 prefill: bx=256 (16 subgroups = 4 M-groups x 4 N-tiles).
@@ -1545,176 +1712,189 @@ __kernel void k_muse_fitq2_swiglu_prep_x(
 //    - m32: local=256 (16 sg = 2 M-halves x 8 N-tiles), Grid: (H/128, ceil(M/32), 1)
 // ---------------------------------------------------------------------------
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_fitq2_t3_mlp_gu_swiglu_m1(
-    __global const uint* tiles_g, __global const float* s_eff_g,
-    __global const uint* tiles_u, __global const float* s_eff_u,
-    __global const char* x_q8, __global const float2* x_ds,
-    __global const uchar* suh_bits_dn,
-    __global char* x_q8_dn, __global float2* x_ds_dn,
-    int M, int H, int K_pad) {
-  (void)M;
-  int blk = (int)get_group_id(0);
-  if ((blk << 7) >= H) return;
-  int lid = (int)get_local_id(0);
-  int sg = lid >> 4;
-  int lane = lid & 15;
-  int tr = (blk << 3) + sg;
-  int n_ksup = K_pad >> 7;
-  size_t row_stride = (size_t)(K_pad >> 4) * 24u;
-  __global const uint* tg = tiles_g + (size_t)tr * row_stride;
-  __global const uint* tu = tiles_u + (size_t)tr * row_stride;
-  __global const ushort* x_u16 = (__global const ushort*)x_q8;
-  __local uint __attribute__((aligned(16))) s_w[2][8][192];
-  __local uint* sw0 = s_w[0][sg];
-  __local uint* sw1 = s_w[1][sg];
-
-  float accG = 0.0f, accU = 0.0f, bias_sum = 0.0f;
-  if (n_ksup > 0) {
-    Fitq2KSupT3 next_g = fitq2_load_ksup_t3(tg, lane);
-    Fitq2KSupT3 next_u = fitq2_load_ksup_t3(tu, lane);
-    __attribute__((opencl_unroll_hint(1)))
-    for (int ks = 0; ks < n_ksup; ++ks) {
-      fitq2_store_ksup_t3(sw0, next_g, lane);
-      fitq2_store_ksup_t3(sw1, next_u, lane);
-      float2 ds = x_ds[ks];
-      short4 ax = as_short4(intel_sub_group_block_read_us4(x_u16 + (ks << 6)));
-      if (ks + 1 < n_ksup) {
-        next_g = fitq2_load_ksup_t3(tg + (size_t)(ks + 1) * 192u, lane);
-        next_u = fitq2_load_ksup_t3(tu + (size_t)(ks + 1) * 192u, lane);
-      }
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-      int ig = 0, iu = 0;
-      FITQ2_M1_EVAL_SLM(sw0, 24u, ax, FITQ2_DC_T3, ig);
-      accG = fma(ds.x, (float)ig, accG);
-      FITQ2_M1_EVAL_SLM(sw1, 24u, ax, FITQ2_DC_T3, iu);
-      accU = fma(ds.x, (float)iu, accU);
-      bias_sum += ds.y;
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    accG = fma(FITQ2_SYAV_BIAS_I8, bias_sum, accG);
-    accU = fma(FITQ2_SYAV_BIAS_I8, bias_sum, accU);
-  }
-
-  int out_c = (blk << 7) + (sg << 4) + lane;
-  float g = accG * s_eff_g[out_c];
-  float u = accU * s_eff_u[out_c];
-  float val = (g / (1.0f + native_exp(-g))) * u;
-  if (suh_bits_dn != 0) val *= fitq2_sign_at(suh_bits_dn, out_c);
-
-  __local float sH[128];
-  sH[(sg << 4) + lane] = val;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg == 0) {
-    float v[8];
-    int c0 = lane << 3;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] = sH[c0 + i];
-    fitq2_fwht128_quant_store_sg16(v, suh_bits_dn != 0, x_q8_dn, x_ds_dn, 0, blk, H, lane);
-  }
+#define DEFINE_FITQ2_MLP_GU_SWIGLU_M1(KNAME, TW_U32, KSUP_WORDS, KSUP_T, LD_FN, ST_FN, DEC_FN, HAS_BIAS) \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const uint* tiles_g, __global const float* s_eff_g,                              \
+    __global const uint* tiles_u, __global const float* s_eff_u,                              \
+    __global const char* x_q8, __global const float2* x_ds,                                   \
+    __global const uchar* suh_bits_dn,                                                        \
+    __global char* x_q8_dn, __global float2* x_ds_dn,                                         \
+    int M, int H, int K_pad) {                                                                \
+  (void)M;                                                                                    \
+  int blk = (int)get_group_id(0);                                                             \
+  if ((blk << 7) >= H) return;                                                                \
+  int lid = (int)get_local_id(0);                                                             \
+  int sg = lid >> 4;                                                                          \
+  int lane = lid & 15;                                                                        \
+  int tr = (blk << 3) + sg;                                                                   \
+  int n_ksup = K_pad >> 7;                                                                    \
+  size_t row_stride = (size_t)(K_pad >> 4) * (size_t)(TW_U32);                                \
+  __global const uint* tg = tiles_g + (size_t)tr * row_stride;                                \
+  __global const uint* tu = tiles_u + (size_t)tr * row_stride;                                \
+  __global const ushort* x_u16 = (__global const ushort*)x_q8;                                \
+  __local uint __attribute__((aligned(16))) s_w[8][KSUP_WORDS];                               \
+  __local uint* sw = s_w[sg];                                                                 \
+                                                                                              \
+  float accG = 0.0f, accU = 0.0f, bias_sum = 0.0f;                                            \
+  if (n_ksup > 0) {                                                                           \
+    KSUP_T next_g = LD_FN(tg, lane);                                                          \
+    __attribute__((opencl_unroll_hint(1)))                                                    \
+    for (int ks = 0; ks < n_ksup; ++ks) {                                                     \
+      ST_FN(sw, next_g, lane);                                                                \
+      KSUP_T pf_u = LD_FN(tu + (size_t)ks * (size_t)(KSUP_WORDS), lane);                      \
+      float2 ds = x_ds[ks];                                                                   \
+      short4 ax = as_short4(intel_sub_group_block_read_us4(x_u16 + (ks << 6)));               \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      int ig = 0;                                                                             \
+      FITQ2_M1_EVAL_SLM(sw, TW_U32, ax, DEC_FN, ig);                                          \
+      accG = fma(ds.x, (float)ig, accG);                                                      \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      ST_FN(sw, pf_u, lane);                                                                  \
+      if (ks + 1 < n_ksup) next_g = LD_FN(tg + (size_t)(ks + 1) * (size_t)(KSUP_WORDS), lane);\
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      int iu = 0;                                                                             \
+      FITQ2_M1_EVAL_SLM(sw, TW_U32, ax, DEC_FN, iu);                                          \
+      accU = fma(ds.x, (float)iu, accU);                                                      \
+      if (HAS_BIAS) bias_sum += ds.y;                                                         \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+    }                                                                                         \
+    if (HAS_BIAS) {                                                                           \
+      accG = fma(FITQ2_SYAV_BIAS_I8, bias_sum, accG);                                         \
+      accU = fma(FITQ2_SYAV_BIAS_I8, bias_sum, accU);                                         \
+    }                                                                                         \
+  }                                                                                           \
+                                                                                              \
+  int out_c = (blk << 7) + (sg << 4) + lane;                                                  \
+  float g = accG * s_eff_g[out_c];                                                            \
+  float u = accU * s_eff_u[out_c];                                                            \
+  float val = (g / (1.0f + native_exp(-g))) * u;                                              \
+  if (suh_bits_dn != 0) val *= fitq2_sign_at(suh_bits_dn, out_c);                             \
+                                                                                              \
+  __local float sH[128];                                                                      \
+  sH[(sg << 4) + lane] = val;                                                                 \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+  if (sg == 0) {                                                                              \
+    float v[8];                                                                               \
+    int c0 = lane << 3;                                                                       \
+    _Pragma("unroll")                                                                         \
+    for (int i = 0; i < 8; ++i) v[i] = sH[c0 + i];                                            \
+    fitq2_fwht128_quant_store_sg16(v, suh_bits_dn != 0, x_q8_dn, x_ds_dn, 0, blk, H, lane);   \
+  }                                                                                           \
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m16(
-    __global const uint* tiles_g, __global const float* s_eff_g,
-    __global const uint* tiles_u, __global const float* s_eff_u,
-    __global const char* x_q8, __global const float2* x_ds,
-    __global const uchar* suh_bits_dn,
-    __global char* x_q8_dn, __global float2* x_ds_dn,
-    int M, int H, int K_pad) {
-  int blk = (int)get_group_id(0);
-  int m_base = (int)get_group_id(1) * 16;
-  if (m_base >= M || (blk << 7) >= H) return;
-  int m_rem = min(16, M - m_base);
-  int m_max = M - 1;
-  int lid = (int)get_local_id(0);
-  int sg = lid >> 4;
-  int lane = lid & 15;
-  int tr = (blk << 3) + sg;
-  int n_ksup = K_pad >> 7;
-  size_t row_stride = (size_t)(K_pad >> 4) * 24u;
-  size_t row_i16 = (size_t)(K_pad >> 1);
-  __global const uint* tg = tiles_g + (size_t)tr * row_stride;
-  __global const uint* tu = tiles_u + (size_t)tr * row_stride;
-  __global const ushort* x_u16 = (__global const ushort*)x_q8;
+DEFINE_FITQ2_MLP_GU_SWIGLU_M1(k_muse_fitq2_t3_mlp_gu_swiglu_m1,
+    24u, 192, Fitq2KSupT3, fitq2_load_ksup_t3, fitq2_store_ksup_t3, FITQ2_DC_T3, 1)
+DEFINE_FITQ2_MLP_GU_SWIGLU_M1(k_muse_fitq2_t3p5_mlp_gu_swiglu_m1,
+    28u, 224, Fitq2KSupT3p5, fitq2_load_ksup_t3p5, fitq2_store_ksup_t3p5, FITQ2_DC_T3P5, 0)
 
-  __local uint __attribute__((aligned(16))) s_w[8][192];
-  __local float sH[16][128];
-  __local uint* sw = s_w[sg];
-
-  float8 accG0 = (float8)(0.0f), accG1 = (float8)(0.0f);
-  float8 accU0 = (float8)(0.0f), accU1 = (float8)(0.0f);
-  if (n_ksup > 0) {
-    Fitq2KSupT3 next_g = fitq2_load_ksup_t3(tg, lane);
-    __attribute__((opencl_unroll_hint(1)))
-    for (int ks = 0; ks < n_ksup; ++ks) {
-      fitq2_store_ksup_t3(sw, next_g, lane);
-      Fitq2KSupT3 pf_u = fitq2_load_ksup_t3(tu + (size_t)ks * 192u, lane);
-      short8 a0c0, a0c1, a0c2, a0c3;
-      FITQ2_KS_LOAD_A_TILE8(0, a0c0, a0c1, a0c2, a0c3);
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-      int8 ig0 = (int8)(0), ig1 = (int8)(0);
-      __attribute__((opencl_unroll_hint(1)))
-      for (int c = 0; c < 4; ++c) {
-        __local const uint* ta = sw + (size_t)(2 * c) * 24u;
-        int8 b = as_int8((uint8)(fitq2_dec16_t3_slm(ta, (uint)lane), fitq2_dec16_t3_slm(ta + 24u, (uint)lane)));
-        short8 a0 = (c == 0) ? a0c0 : ((c == 1) ? a0c1 : ((c == 2) ? a0c2 : a0c3));
-        ig0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, b, ig0);
-        if (m_rem > 8) ig1 = intel_sub_group_i8_i8_matrix_mad_k32(FITQ2_KS_LOAD_A_ROW8(8, c), b, ig1);
-      }
-      FITQ2_DPAS_KS_SCALE_ACC(accG0, ig0, 0, 1);
-      if (m_rem > 8) FITQ2_DPAS_KS_SCALE_ACC(accG1, ig1, 8, 1);
-
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-      fitq2_store_ksup_t3(sw, pf_u, lane);
-      if (ks + 1 < n_ksup) next_g = fitq2_load_ksup_t3(tg + (size_t)(ks + 1) * 192u, lane);
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-      int8 iu0 = (int8)(0), iu1 = (int8)(0);
-      __attribute__((opencl_unroll_hint(1)))
-      for (int c = 0; c < 4; ++c) {
-        __local const uint* ta = sw + (size_t)(2 * c) * 24u;
-        int8 b = as_int8((uint8)(fitq2_dec16_t3_slm(ta, (uint)lane), fitq2_dec16_t3_slm(ta + 24u, (uint)lane)));
-        short8 a0 = (c == 0) ? a0c0 : ((c == 1) ? a0c1 : ((c == 2) ? a0c2 : a0c3));
-        iu0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, b, iu0);
-        if (m_rem > 8) iu1 = intel_sub_group_i8_i8_matrix_mad_k32(FITQ2_KS_LOAD_A_ROW8(8, c), b, iu1);
-      }
-      FITQ2_DPAS_KS_SCALE_ACC(accU0, iu0, 0, 1);
-      if (m_rem > 8) FITQ2_DPAS_KS_SCALE_ACC(accU1, iu1, 8, 1);
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    }
-  }
-
-  int out_c = (blk << 7) + (sg << 4) + lane;
-  float sg_sc = s_eff_g[out_c];
-  float su_sc = s_eff_u[out_c];
-  float sgn = (suh_bits_dn != 0) ? fitq2_sign_at(suh_bits_dn, out_c) : 1.0f;
-  float ag0[8] = {accG0.s0,accG0.s1,accG0.s2,accG0.s3,accG0.s4,accG0.s5,accG0.s6,accG0.s7};
-  float au0[8] = {accU0.s0,accU0.s1,accU0.s2,accU0.s3,accU0.s4,accU0.s5,accU0.s6,accU0.s7};
-  int loc_c = (sg << 4) + lane;
-  for (int i = 0; i < 8 && i < m_rem; ++i) {
-    float g = ag0[i] * sg_sc;
-    sH[i][loc_c] = (g / (1.0f + native_exp(-g))) * (au0[i] * su_sc) * sgn;
-  }
-  if (m_rem > 8) {
-    float ag1[8] = {accG1.s0,accG1.s1,accG1.s2,accG1.s3,accG1.s4,accG1.s5,accG1.s6,accG1.s7};
-    float au1[8] = {accU1.s0,accU1.s1,accU1.s2,accU1.s3,accU1.s4,accU1.s5,accU1.s6,accU1.s7};
-    for (int i = 0; i < 8 && (8 + i) < m_rem; ++i) {
-      float g = ag1[i] * sg_sc;
-      sH[8 + i][loc_c] = (g / (1.0f + native_exp(-g))) * (au1[i] * su_sc) * sgn;
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (int pass = 0; pass < 2; ++pass) {
-    int r = sg + pass * 8;
-    if (r < m_rem) {
-      float v[8];
-      int c0 = lane << 3;
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) v[i] = sH[r][c0 + i];
-      fitq2_fwht128_quant_store_sg16(v, suh_bits_dn != 0, x_q8_dn, x_ds_dn, m_base + r, blk, H, lane);
-    }
-  }
+#define DEFINE_FITQ2_MLP_GU_SWIGLU_PREP_X_M16(KNAME, TW_U32, KSUP_WORDS, KSUP_T, LD_FN, ST_FN, DEC_FN, HAS_BIAS) \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const uint* tiles_g, __global const float* s_eff_g,                              \
+    __global const uint* tiles_u, __global const float* s_eff_u,                              \
+    __global const char* x_q8, __global const float2* x_ds,                                   \
+    __global const uchar* suh_bits_dn,                                                        \
+    __global char* x_q8_dn, __global float2* x_ds_dn,                                         \
+    int M, int H, int K_pad) {                                                                \
+  int blk = (int)get_group_id(0);                                                             \
+  int m_base = (int)get_group_id(1) * 16;                                                     \
+  if (m_base >= M || (blk << 7) >= H) return;                                                 \
+  int m_rem = min(16, M - m_base);                                                            \
+  int m_max = M - 1;                                                                          \
+  int lid = (int)get_local_id(0);                                                             \
+  int sg = lid >> 4;                                                                          \
+  int lane = lid & 15;                                                                        \
+  int tr = (blk << 3) + sg;                                                                   \
+  int n_ksup = K_pad >> 7;                                                                    \
+  size_t row_stride = (size_t)(K_pad >> 4) * (size_t)(TW_U32);                                \
+  size_t row_i16 = (size_t)(K_pad >> 1);                                                      \
+  __global const uint* tg = tiles_g + (size_t)tr * row_stride;                                \
+  __global const uint* tu = tiles_u + (size_t)tr * row_stride;                                \
+  __global const ushort* x_u16 = (__global const ushort*)x_q8;                                \
+                                                                                              \
+  __local uint __attribute__((aligned(16))) s_w[8][KSUP_WORDS];                               \
+  __local float sH[16][128];                                                                  \
+  __local uint* sw = s_w[sg];                                                                 \
+                                                                                              \
+  float8 accG0 = (float8)(0.0f), accG1 = (float8)(0.0f);                                      \
+  float8 accU0 = (float8)(0.0f), accU1 = (float8)(0.0f);                                      \
+  if (n_ksup > 0) {                                                                           \
+    KSUP_T next_g = LD_FN(tg, lane);                                                          \
+    __attribute__((opencl_unroll_hint(1)))                                                    \
+    for (int ks = 0; ks < n_ksup; ++ks) {                                                     \
+      ST_FN(sw, next_g, lane);                                                                \
+      KSUP_T pf_u = LD_FN(tu + (size_t)ks * (size_t)(KSUP_WORDS), lane);                      \
+      short8 a0c0, a0c1, a0c2, a0c3;                                                          \
+      FITQ2_KS_LOAD_A_TILE8(0, a0c0, a0c1, a0c2, a0c3);                                       \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      int8 ig0 = (int8)(0), ig1 = (int8)(0);                                                  \
+      __attribute__((opencl_unroll_hint(1)))                                                  \
+      for (int c = 0; c < 4; ++c) {                                                           \
+        __local const uint* ta = sw + (size_t)(2 * c) * (size_t)(TW_U32);                     \
+        int8 b = as_int8((uint8)(DEC_FN(ta), DEC_FN(ta + (TW_U32))));                         \
+        short8 a0 = (c == 0) ? a0c0 : ((c == 1) ? a0c1 : ((c == 2) ? a0c2 : a0c3));           \
+        ig0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, b, ig0);                               \
+        if (m_rem > 8) ig1 = intel_sub_group_i8_i8_matrix_mad_k32(FITQ2_KS_LOAD_A_ROW8(8, c), b, ig1); \
+      }                                                                                       \
+      FITQ2_DPAS_KS_SCALE_ACC(accG0, ig0, 0, HAS_BIAS);                                       \
+      if (m_rem > 8) FITQ2_DPAS_KS_SCALE_ACC(accG1, ig1, 8, HAS_BIAS);                        \
+                                                                                              \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      ST_FN(sw, pf_u, lane);                                                                  \
+      if (ks + 1 < n_ksup) next_g = LD_FN(tg + (size_t)(ks + 1) * (size_t)(KSUP_WORDS), lane);\
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      int8 iu0 = (int8)(0), iu1 = (int8)(0);                                                  \
+      __attribute__((opencl_unroll_hint(1)))                                                  \
+      for (int c = 0; c < 4; ++c) {                                                           \
+        __local const uint* ta = sw + (size_t)(2 * c) * (size_t)(TW_U32);                     \
+        int8 b = as_int8((uint8)(DEC_FN(ta), DEC_FN(ta + (TW_U32))));                         \
+        short8 a0 = (c == 0) ? a0c0 : ((c == 1) ? a0c1 : ((c == 2) ? a0c2 : a0c3));           \
+        iu0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, b, iu0);                               \
+        if (m_rem > 8) iu1 = intel_sub_group_i8_i8_matrix_mad_k32(FITQ2_KS_LOAD_A_ROW8(8, c), b, iu1); \
+      }                                                                                       \
+      FITQ2_DPAS_KS_SCALE_ACC(accU0, iu0, 0, HAS_BIAS);                                       \
+      if (m_rem > 8) FITQ2_DPAS_KS_SCALE_ACC(accU1, iu1, 8, HAS_BIAS);                        \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+    }                                                                                         \
+  }                                                                                           \
+                                                                                              \
+  int out_c = (blk << 7) + (sg << 4) + lane;                                                  \
+  float sg_sc = s_eff_g[out_c];                                                               \
+  float su_sc = s_eff_u[out_c];                                                               \
+  float sgn = (suh_bits_dn != 0) ? fitq2_sign_at(suh_bits_dn, out_c) : 1.0f;                  \
+  float ag0[8] = {accG0.s0,accG0.s1,accG0.s2,accG0.s3,accG0.s4,accG0.s5,accG0.s6,accG0.s7};   \
+  float au0[8] = {accU0.s0,accU0.s1,accU0.s2,accU0.s3,accU0.s4,accU0.s5,accU0.s6,accU0.s7};   \
+  int loc_c = (sg << 4) + lane;                                                               \
+  for (int i = 0; i < 8 && i < m_rem; ++i) {                                                  \
+    float g = ag0[i] * sg_sc;                                                                 \
+    sH[i][loc_c] = (g / (1.0f + native_exp(-g))) * (au0[i] * su_sc) * sgn;                    \
+  }                                                                                           \
+  if (m_rem > 8) {                                                                            \
+    float ag1[8] = {accG1.s0,accG1.s1,accG1.s2,accG1.s3,accG1.s4,accG1.s5,accG1.s6,accG1.s7}; \
+    float au1[8] = {accU1.s0,accU1.s1,accU1.s2,accU1.s3,accU1.s4,accU1.s5,accU1.s6,accU1.s7}; \
+    for (int i = 0; i < 8 && (8 + i) < m_rem; ++i) {                                          \
+      float g = ag1[i] * sg_sc;                                                               \
+      sH[8 + i][loc_c] = (g / (1.0f + native_exp(-g))) * (au1[i] * su_sc) * sgn;              \
+    }                                                                                         \
+  }                                                                                           \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+  for (int pass = 0; pass < 2; ++pass) {                                                      \
+    int r = sg + pass * 8;                                                                    \
+    if (r < m_rem) {                                                                          \
+      float v[8];                                                                             \
+      int c0 = lane << 3;                                                                     \
+      _Pragma("unroll")                                                                       \
+      for (int i = 0; i < 8; ++i) v[i] = sH[r][c0 + i];                                       \
+      fitq2_fwht128_quant_store_sg16(v, suh_bits_dn != 0, x_q8_dn, x_ds_dn, m_base + r, blk, H, lane); \
+    }                                                                                         \
+  }                                                                                           \
 }
+
+DEFINE_FITQ2_MLP_GU_SWIGLU_PREP_X_M16(k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m16,
+    24u, 192, Fitq2KSupT3, fitq2_load_ksup_t3, fitq2_store_ksup_t3, FITQ2_DC_T3, 1)
+DEFINE_FITQ2_MLP_GU_SWIGLU_PREP_X_M16(k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m16,
+    28u, 224, Fitq2KSupT3p5, fitq2_load_ksup_t3p5, fitq2_store_ksup_t3p5, FITQ2_DC_T3P5, 0)
 
 // M=32 fused t3 MLP: local=256 (16 sg = 2 M-halves x 8 N-tiles).
 // Pre-decodes gate & up ONCE into swg_dec/swu_dec (2 WG barriers/ks vs 4, half the decodes),
@@ -2484,6 +2664,9 @@ __kernel void KNAME(                                                            
   }                                                                                           \
 }
 
+DEFINE_FITQ2_DPAS128X128_IU4(k_muse_fitq2_t2_dpas128x128_iu4,
+    16u, 128, Fitq2KSupT2, fitq2_load_ksup_t2, fitq2_store_ksup_t2, fitq2_dec16_t2_s4_slm,
+    FITQ2_SYAV_SCALE_S4, FITQ2_SYAV_BIAS_S4_UNIT)
 DEFINE_FITQ2_DPAS128X128_IU4(k_muse_fitq2_t3_dpas128x128_iu4,
     24u, 192, Fitq2KSupT3, fitq2_load_ksup_t3, fitq2_store_ksup_t3, fitq2_dec16_t3_s4_slm,
     FITQ2_SYAV_SCALE_S4, FITQ2_SYAV_BIAS_S4_UNIT)
