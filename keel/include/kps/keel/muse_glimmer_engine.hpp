@@ -2261,6 +2261,7 @@ class MuseGlimmerEngine {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return false;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (n < 0 || n > s.pos || static_cast<size_t>(s.pos) != s.cached_tokens.size()) return false;
+    if (n == 0) return true;
 #if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
       if (!pp_ipc_rewind_slot(slot_id, n)) {

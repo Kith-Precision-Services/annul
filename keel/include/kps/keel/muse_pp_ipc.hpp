@@ -11,6 +11,7 @@
 #include "kps/keel/muse_pp_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -832,50 +834,15 @@ class PpIpcCoordinator {
     return true;
   }
 
-  bool submit_stage_cmd(int32_t si, PpIpcOpcode op, uint32_t& out_seq, std::string& err) {
-    out_seq = 0u;
-    if (!shm_.valid() || si < 0 || si >= n_stages_) {
+  bool call(int32_t si, PpIpcOpcode op, uint32_t timeout_ms, std::string& err) {
+    if (!shm_.valid() || si < 0 || si >= n_stages_ || si >= 32) {
       err = "PP IPC: invalid worker stage";
       return false;
     }
-    PpWorkerControl* c = ctrl(si);
-    c->opcode = static_cast<uint32_t>(op);
-    c->ok = 0;
-    c->err_msg[0] = '\0';
-    out_seq = ++last_cmd_seq_[static_cast<size_t>(si)];
-    c->cmd_seq.store(out_seq, std::memory_order_release);
-    pp_futex_wake_one(&c->cmd_seq);
-    return true;
-  }
-
-  bool wait_stage_ack(int32_t si, uint32_t seq, uint32_t timeout_ms, std::string& err) {
-    PpWorkerControl* c = ctrl(si);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    for (int spin = 0; spin < 512; ++spin) {
-      if (c->ack_seq.load(std::memory_order_acquire) == seq) goto done;
-      pp_cpu_relax();
-    }
-    while (c->ack_seq.load(std::memory_order_acquire) != seq) {
-      if (check_dead(si, err)) return false;
-      if (std::chrono::steady_clock::now() >= deadline) {
-        err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf + ") RPC timed out";
-        return false;
-      }
-      pp_futex_wait_ne(&c->ack_seq, seq - 1u, 100);
-    }
-  done:
-    if (!c->ok) {
-      err = (c->err_msg[0] != '\0') ? std::string(c->err_msg)
-                                    : ("PP worker stage " + std::to_string(si) + " command failed");
-      return false;
-    }
-    return true;
-  }
-
-  bool call(int32_t si, PpIpcOpcode op, uint32_t timeout_ms, std::string& err) {
+    std::lock_guard<std::mutex> lk(stage_mu_[static_cast<size_t>(si)]);
     uint32_t seq = 0u;
-    if (!submit_stage_cmd(si, op, seq, err)) return false;
-    return wait_stage_ack(si, seq, timeout_ms, err);
+    if (!submit_stage_cmd_locked(si, op, seq, err)) return false;
+    return wait_stage_ack_locked(si, seq, timeout_ms, err);
   }
 
   // Dispatches `op` to every stage in `stages` before waiting on all of them so
@@ -893,7 +860,9 @@ class PpIpcCoordinator {
       return false;
     }
     uint32_t seen_mask = 0u;
-    for (int32_t si : stages) {
+    int32_t sorted_stages[32]{};
+    for (size_t i = 0u; i < stages.size(); ++i) {
+      const int32_t si = stages[i];
       if (si < 0 || si >= n_stages_ || si >= 32) {
         err = "PP IPC: call_parallel stage index out of range";
         return false;
@@ -904,12 +873,20 @@ class PpIpcCoordinator {
         return false;
       }
       seen_mask |= bit;
+      sorted_stages[i] = si;
+    }
+    // Acquire per-stage mutexes in canonical ascending order to prevent ABBA deadlock.
+    std::sort(sorted_stages, sorted_stages + stages.size());
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(stages.size());
+    for (size_t i = 0u; i < stages.size(); ++i) {
+      locks.emplace_back(stage_mu_[static_cast<size_t>(sorted_stages[i])]);
     }
     bool all_ok = true;
     std::string first_err;
     for (size_t i = 0u; i < stages.size(); ++i) {
       std::string serr;
-      if (submit_stage_cmd(stages[i], op, seqs[i], serr)) {
+      if (submit_stage_cmd_locked(stages[i], op, seqs[i], serr)) {
         submitted[i] = true;
       } else if (all_ok) {
         all_ok = false;
@@ -919,7 +896,7 @@ class PpIpcCoordinator {
     for (size_t i = 0u; i < stages.size(); ++i) {
       if (!submitted[i]) continue;
       std::string werr;
-      if (!wait_stage_ack(stages[i], seqs[i], timeout_ms, werr) && all_ok) {
+      if (!wait_stage_ack_locked(stages[i], seqs[i], timeout_ms, werr) && all_ok) {
         all_ok = false;
         first_err = std::move(werr);
       }
@@ -933,6 +910,7 @@ class PpIpcCoordinator {
       for (int32_t si = 0; si < n_stages_; ++si) {
         const pid_t pid = pids_[static_cast<size_t>(si)];
         if (pid <= 0) continue;
+        std::lock_guard<std::mutex> lk(stage_mu_[static_cast<size_t>(si)]);
         PpWorkerControl* c = ctrl(si);
         c->opcode = static_cast<uint32_t>(PpIpcOpcode::Shutdown);
         const uint32_t seq = ++last_cmd_seq_[static_cast<size_t>(si)];
@@ -991,6 +969,46 @@ class PpIpcCoordinator {
   }
 
  private:
+  bool submit_stage_cmd_locked(int32_t si, PpIpcOpcode op, uint32_t& out_seq, std::string& err) {
+    out_seq = 0u;
+    if (!shm_.valid() || si < 0 || si >= n_stages_) {
+      err = "PP IPC: invalid worker stage";
+      return false;
+    }
+    PpWorkerControl* c = ctrl(si);
+    c->opcode = static_cast<uint32_t>(op);
+    c->ok = 0;
+    c->err_msg[0] = '\0';
+    out_seq = ++last_cmd_seq_[static_cast<size_t>(si)];
+    c->cmd_seq.store(out_seq, std::memory_order_release);
+    pp_futex_wake_one(&c->cmd_seq);
+    return true;
+  }
+
+  bool wait_stage_ack_locked(int32_t si, uint32_t seq, uint32_t timeout_ms, std::string& err) {
+    PpWorkerControl* c = ctrl(si);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (int spin = 0; spin < 512; ++spin) {
+      if (c->ack_seq.load(std::memory_order_acquire) == seq) goto done;
+      pp_cpu_relax();
+    }
+    while (c->ack_seq.load(std::memory_order_acquire) != seq) {
+      if (check_dead(si, err)) return false;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf + ") RPC timed out";
+        return false;
+      }
+      pp_futex_wait_ne(&c->ack_seq, seq - 1u, 100);
+    }
+  done:
+    if (!c->ok) {
+      err = (c->err_msg[0] != '\0') ? std::string(c->err_msg)
+                                    : ("PP worker stage " + std::to_string(si) + " command failed");
+      return false;
+    }
+    return true;
+  }
+
   bool check_dead(int32_t si, std::string& err) {
     const pid_t pid = pids_[static_cast<size_t>(si)];
     if (pid <= 0) return false;
@@ -1011,6 +1029,7 @@ class PpIpcCoordinator {
   PpShmRegion tap_shm_;
   std::vector<pid_t> pids_;
   std::vector<uint32_t> last_cmd_seq_;
+  std::array<std::mutex, 32> stage_mu_;
   int32_t n_stages_ = 0;
 };
 

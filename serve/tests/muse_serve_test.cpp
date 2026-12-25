@@ -289,9 +289,18 @@ void test_chunked_prefill_interleaves_sjf_cancel_and_short_page(
           /*sparse=*/nullptr, /*max_microbatch_override=*/256));
       assert(done);
       assert(yst.off == yst.total_new);
+      // 6. rewind_slot(0, 0) is a validated no-op; negative/over-range rewinds fail cleanly.
+      const int32_t pos_before = engine.slot_pos(0);
+      assert(pos_before > 0);
+      assert(engine.rewind_slot(0, 0));
+      assert(engine.slot_pos(0) == pos_before);
+      assert(!engine.rewind_slot(0, -1));
+      assert(!engine.rewind_slot(0, pos_before + 1));
+      assert(engine.rewind_slot(0, 2));
+      assert(engine.slot_pos(0) == pos_before - 2);
       engine.reset_slot(0);
     }
-    std::printf("[PASS] chunked prefill interleaving + warm/short SJF + mid-prefill cancel + short_page=2048 + mid-wave yield\n");
+    std::printf("[PASS] chunked prefill interleaving + warm/short SJF + mid-prefill cancel + short_page=2048 + mid-wave yield + rewind_slot(0)\n");
   });
 }
 
