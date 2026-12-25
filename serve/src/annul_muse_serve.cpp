@@ -8829,7 +8829,8 @@ int main(int argc, char** argv) {
       return 1;
     }
     const auto& ac = engine.solospec_ar_config();
-    std::cerr << "[annul_muse] SoloSpec-AR v2 loaded (taps=" << ac.num_taps()
+    std::cerr << "[annul_muse] SoloSpec-AR v2 loaded (layers=" << ac.num_layers
+              << " taps=" << ac.num_taps()
               << " fusion_dim=" << ac.fusion_dim
               << " fc_in_dim=" << ac.fc_in_dim
               << " mlp_hidden=" << ac.mlp_hidden

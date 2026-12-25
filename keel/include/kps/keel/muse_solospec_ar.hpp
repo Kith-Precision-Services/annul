@@ -8,8 +8,8 @@
 //   - Inverted-bell multi-tap fuser with centered per-tap RMSNorm (`eps = rms_norm_eps`)
 //   - Zero-init residualized `fc_in` combiner with separate centered `hnorm_0` (prefix/d=0),
 //     `hnorm_ar` (d>=1), and `enorm` on raw unscaled token embeddings
-//   - Single unfrozen slim Muse layer (initialized from L50, RoPE theta=500000, SWA-512),
-//     centered `input_ln`/`pre_ffn_ln` (`rms_norm_eps`), centered `post_attn_ln`/`post_ffn_ln`
+//   - 1..4 unfrozen slim Muse layers (e.g. 1-layer L50 RoPE=500000 or 2-layer [L50 RoPE=500000, L51 NoPE=0],
+//     SWA-512), centered `input_ln`/`pre_ffn_ln` (`rms_norm_eps`), centered `post_attn_ln`/`post_ffn_ln`
 //     (`post_norm_eps = 1e-8`), weightless QK RMSNorm (`q * qk_scale_factor`, `k * 1.0`)
 //   - Unshifted `final_norm` (`w * rms_norm(x)`, NEVER `1.0 + w`!)
 //   - Hot-vocab `d2t` draft head (`V_d > 0`) with `output_multiplier` + softcap,
@@ -38,9 +38,13 @@ namespace kps::keel::solospec_ar {
 
 inline constexpr std::string_view kSoloSpecArArch = "muse_glimmer_solospec_ar";
 inline constexpr uint32_t kSoloSpecArVersion = 1u;
+inline constexpr int32_t kMaxSoloSpecArLayers = 4;
 
 inline constexpr std::string_view kKvArch = "general.architecture";
 inline constexpr std::string_view kKvVersion = "solospec_ar.version";
+inline constexpr std::string_view kKvNumLayers = "solospec_ar.num_layers";
+inline constexpr std::string_view kKvInitLayers = "solospec_ar.init_layers";
+inline constexpr std::string_view kKvLayerRopeTheta = "solospec_ar.layer_rope_theta";
 inline constexpr std::string_view kKvTapLayers = "solospec_ar.tap_layers";
 inline constexpr std::string_view kKvFusionDim = "solospec_ar.fusion_dim";
 inline constexpr std::string_view kKvFcInDim = "solospec_ar.fc_in_dim";
@@ -85,6 +89,13 @@ inline constexpr std::string_view kTDraftHeadW = "ssar.draft_head.weight";
 inline constexpr int32_t kDefaultDraftDepth = 5;
 inline constexpr float kDefaultEarlyStop = 0.08f;
 
+[[nodiscard]] inline std::string ssar_blk_tensor_name(int32_t layer_idx, std::string_view suffix) {
+  if (layer_idx == 0) {
+    return std::string("ssar.blk.") + std::string(suffix);
+  }
+  return "ssar.blk." + std::to_string(layer_idx) + "." + std::string(suffix);
+}
+
 [[nodiscard]] inline float bf16_to_f32(uint16_t b) noexcept {
   uint32_t u = static_cast<uint32_t>(b) << 16u;
   float f = 0.0f;
@@ -104,6 +115,7 @@ inline constexpr float kDefaultEarlyStop = 0.08f;
 
 struct SoloSpecArConfig {
   uint32_t version = kSoloSpecArVersion;
+  int32_t num_layers = 1;
   int32_t hidden_size = 0;
   int32_t mlp_hidden = 0;
   int32_t num_attention_heads = 32;
@@ -113,7 +125,9 @@ struct SoloSpecArConfig {
   int32_t fusion_dim = 1024;
   int32_t fc_in_dim = 2048;
   int32_t init_layer = 50;
+  std::vector<int32_t> init_layers;
   float rope_theta = 500000.0f;
+  std::vector<float> layer_rope_theta;
   int32_t swa_window = 512;
   float qk_scale_factor = 3.87f;
   float rms_norm_eps = 1e-5f;
@@ -124,6 +138,14 @@ struct SoloSpecArConfig {
 
   [[nodiscard]] int32_t num_taps() const noexcept {
     return static_cast<int32_t>(tap_layers.size());
+  }
+  [[nodiscard]] int32_t init_layer_for(int32_t l) const noexcept {
+    return (l >= 0 && static_cast<size_t>(l) < init_layers.size())
+        ? init_layers[static_cast<size_t>(l)] : init_layer;
+  }
+  [[nodiscard]] float rope_theta_for(int32_t l) const noexcept {
+    return (l >= 0 && static_cast<size_t>(l) < layer_rope_theta.size())
+        ? layer_rope_theta[static_cast<size_t>(l)] : rope_theta;
   }
   [[nodiscard]] int32_t q_dim() const noexcept { return num_attention_heads * head_dim; }
   [[nodiscard]] int32_t kv_dim() const noexcept { return num_key_value_heads * head_dim; }
@@ -138,6 +160,11 @@ struct SoloSpecArConfig {
       std::string& err) const {
     if (version != kSoloSpecArVersion) {
       err = "SoloSpec-AR: unsupported version " + std::to_string(version);
+      return false;
+    }
+    if (num_layers < 1 || num_layers > kMaxSoloSpecArLayers) {
+      err = "SoloSpec-AR: num_layers (" + std::to_string(num_layers) + ") must be in 1.." +
+            std::to_string(kMaxSoloSpecArLayers);
       return false;
     }
     if (hidden_size <= 0 || mlp_hidden <= 0 || fusion_dim <= 0 || fc_in_dim <= 0) {
@@ -155,6 +182,36 @@ struct SoloSpecArConfig {
     }
     if (init_layer < 0 || (arch_n_layers > 0 && init_layer >= arch_n_layers)) {
       err = "SoloSpec-AR: init_layer " + std::to_string(init_layer) + " out of range";
+      return false;
+    }
+    if (!init_layers.empty()) {
+      if (static_cast<int32_t>(init_layers.size()) != num_layers) {
+        err = "SoloSpec-AR: init_layers length != num_layers";
+        return false;
+      }
+      for (int32_t il : init_layers) {
+        if (il < 0 || (arch_n_layers > 0 && il >= arch_n_layers)) {
+          err = "SoloSpec-AR: init_layers entry " + std::to_string(il) + " out of range";
+          return false;
+        }
+      }
+    } else if (num_layers > 1) {
+      err = "SoloSpec-AR: init_layers required when num_layers > 1";
+      return false;
+    }
+    if (!layer_rope_theta.empty()) {
+      if (static_cast<int32_t>(layer_rope_theta.size()) != num_layers) {
+        err = "SoloSpec-AR: layer_rope_theta length != num_layers";
+        return false;
+      }
+      for (float th : layer_rope_theta) {
+        if (!std::isfinite(th) || th < 0.0f) {
+          err = "SoloSpec-AR: layer_rope_theta entry must be finite and >= 0";
+          return false;
+        }
+      }
+    } else if (num_layers > 1) {
+      err = "SoloSpec-AR: layer_rope_theta required when num_layers > 1";
       return false;
     }
     for (size_t i = 0; i < tap_layers.size(); ++i) {
@@ -205,16 +262,27 @@ struct RawMatrixView {
   muse_fitq2::Fitq2BlobLayout fq_lay{};
 };
 
+struct SoloSpecArLayerViews {
+  const muse_exl3::MixAGgufTensor* input_ln = nullptr;
+  const muse_exl3::MixAGgufTensor* post_attn_ln = nullptr;
+  const muse_exl3::MixAGgufTensor* pre_ffn_ln = nullptr;
+  const muse_exl3::MixAGgufTensor* post_ffn_ln = nullptr;
+  RawMatrixView q{};
+  RawMatrixView gate{};
+  RawMatrixView k{};
+  RawMatrixView v{};
+  RawMatrixView o{};
+  RawMatrixView mlp_gate{};
+  RawMatrixView mlp_up{};
+  RawMatrixView mlp_down{};
+};
+
 struct SoloSpecArGgufViews {
   SoloSpecArConfig cfg;
   const muse_exl3::MixAGgufTensor* fuser_tap_norm = nullptr;
   const muse_exl3::MixAGgufTensor* fc_in_hnorm_0 = nullptr;
   const muse_exl3::MixAGgufTensor* fc_in_hnorm_ar = nullptr;
   const muse_exl3::MixAGgufTensor* fc_in_enorm = nullptr;
-  const muse_exl3::MixAGgufTensor* blk_input_ln = nullptr;
-  const muse_exl3::MixAGgufTensor* blk_post_attn_ln = nullptr;
-  const muse_exl3::MixAGgufTensor* blk_pre_ffn_ln = nullptr;
-  const muse_exl3::MixAGgufTensor* blk_post_ffn_ln = nullptr;
   const muse_exl3::MixAGgufTensor* final_norm = nullptr;
   const muse_exl3::MixAGgufTensor* draft_head_d2t = nullptr;
 
@@ -222,14 +290,7 @@ struct SoloSpecArGgufViews {
   RawMatrixView fuser_up{};
   RawMatrixView fc_in_down{};
   RawMatrixView fc_in_up{};
-  RawMatrixView blk_q{};
-  RawMatrixView blk_gate{};
-  RawMatrixView blk_k{};
-  RawMatrixView blk_v{};
-  RawMatrixView blk_o{};
-  RawMatrixView blk_mlp_gate{};
-  RawMatrixView blk_mlp_up{};
-  RawMatrixView blk_mlp_down{};
+  std::vector<SoloSpecArLayerViews> layers;
   RawMatrixView draft_head{};
 };
 
@@ -304,8 +365,9 @@ struct SoloSpecArGgufViews {
     return false;
   }
   auto req_u32 = [&](std::string_view k, uint32_t& dst) -> bool {
+    const auto vt = gf.kv_vtype(k);
     const auto v = gf.kv_u64(k);
-    if (!v || *v > std::numeric_limits<uint32_t>::max()) {
+    if (!vt || (*vt != 4u && *vt != 10u) || !v || *v > std::numeric_limits<uint32_t>::max()) {
       err = "SoloSpec-AR: missing or invalid u32 KV " + std::string(k);
       return false;
     }
@@ -321,6 +383,20 @@ struct SoloSpecArGgufViews {
     dst = *v;
     return true;
   };
+  auto opt_u32_i32 = [&](std::string_view k, int32_t& dst) -> bool {
+    if (!gf.has_kv(k)) return true;
+    uint32_t tmp = 0u;
+    if (!req_u32(k, tmp) || tmp > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+      err = "SoloSpec-AR: invalid optional u32 KV " + std::string(k);
+      return false;
+    }
+    dst = static_cast<int32_t>(tmp);
+    return true;
+  };
+  auto opt_f32 = [&](std::string_view k, float& dst) -> bool {
+    if (!gf.has_kv(k)) return true;
+    return req_f32(k, dst);
+  };
 
   SoloSpecArConfig& c = out.cfg;
   c.num_attention_heads = arch.n_heads;
@@ -329,13 +405,11 @@ struct SoloSpecArGgufViews {
   c.output_multiplier = arch.output_multiplier;
   c.final_logit_softcapping = arch.final_logit_softcapping;
 
-  uint32_t fusion_u = 0, fc_in_u = 0, mlp_u = 0, init_u = 0, swa_u = 0, dv_u = 0;
+  uint32_t fusion_u = 0, fc_in_u = 0, mlp_u = 0, swa_u = 0, dv_u = 0;
   if (!req_u32(kKvVersion, c.version) ||
       !req_u32(kKvFusionDim, fusion_u) ||
       !req_u32(kKvFcInDim, fc_in_u) ||
       !req_u32(kKvMlpHidden, mlp_u) ||
-      !req_u32(kKvInitLayer, init_u) ||
-      !req_f32(kKvRopeTheta, c.rope_theta) ||
       !req_u32(kKvSwaWindow, swa_u) ||
       !req_f32(kKvQkScale, c.qk_scale_factor) ||
       !req_f32(kKvRmsNormEps, c.rms_norm_eps) ||
@@ -346,15 +420,86 @@ struct SoloSpecArGgufViews {
   c.fusion_dim = static_cast<int32_t>(fusion_u);
   c.fc_in_dim = static_cast<int32_t>(fc_in_u);
   c.mlp_hidden = static_cast<int32_t>(mlp_u);
-  c.init_layer = static_cast<int32_t>(init_u);
   c.swa_window = static_cast<int32_t>(swa_u);
   c.draft_vocab_size = static_cast<int32_t>(dv_u);
 
-  if (auto v = gf.kv_u64(kKvNumHeads)) c.num_attention_heads = static_cast<int32_t>(*v);
-  if (auto v = gf.kv_u64(kKvNumKvHeads)) c.num_key_value_heads = static_cast<int32_t>(*v);
-  if (auto v = gf.kv_u64(kKvHeadDim)) c.head_dim = static_cast<int32_t>(*v);
-  if (auto v = gf.kv_f32(kKvOutputMult)) c.output_multiplier = *v;
-  if (auto v = gf.kv_f32(kKvSoftcap)) c.final_logit_softcapping = *v;
+  if (gf.has_kv(kKvNumLayers)) {
+    uint32_t nl = 0u;
+    if (!req_u32(kKvNumLayers, nl) || nl < 1u || nl > static_cast<uint32_t>(kMaxSoloSpecArLayers)) {
+      err = "SoloSpec-AR: invalid solospec_ar.num_layers";
+      return false;
+    }
+    c.num_layers = static_cast<int32_t>(nl);
+  } else {
+    c.num_layers = 1;
+  }
+
+  uint32_t init_u_val = 0u;
+  const bool has_init_u = gf.has_kv(kKvInitLayer);
+  if (has_init_u && (!req_u32(kKvInitLayer, init_u_val) ||
+                     init_u_val > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))) {
+    err = "SoloSpec-AR: invalid solospec_ar.init_layer";
+    return false;
+  }
+  const auto* init_arr = gf.kv_u32_array(kKvInitLayers);
+  if (gf.has_kv(kKvInitLayers) && init_arr == nullptr) {
+    err = "SoloSpec-AR: solospec_ar.init_layers must be U32Array";
+    return false;
+  }
+  if (init_arr != nullptr) {
+    if (static_cast<int32_t>(init_arr->size()) != c.num_layers) {
+      err = "SoloSpec-AR: solospec_ar.init_layers length != num_layers";
+      return false;
+    }
+    c.init_layers.reserve(init_arr->size());
+    for (uint32_t il : *init_arr) {
+      if (il > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        err = "SoloSpec-AR: solospec_ar.init_layers entry overflows i32";
+        return false;
+      }
+      c.init_layers.push_back(static_cast<int32_t>(il));
+    }
+    c.init_layer = has_init_u ? static_cast<int32_t>(init_u_val) : c.init_layers[0];
+  } else if (c.num_layers == 1 && has_init_u) {
+    c.init_layer = static_cast<int32_t>(init_u_val);
+    c.init_layers = {c.init_layer};
+  } else {
+    err = "SoloSpec-AR: missing solospec_ar.init_layers (or solospec_ar.init_layer for 1-layer)";
+    return false;
+  }
+
+  float rope_val = 0.0f;
+  const bool has_rope_f = gf.has_kv(kKvRopeTheta);
+  if (has_rope_f && !req_f32(kKvRopeTheta, rope_val)) {
+    return false;
+  }
+  const auto* rope_arr = gf.kv_f32_array(kKvLayerRopeTheta);
+  if (gf.has_kv(kKvLayerRopeTheta) && rope_arr == nullptr) {
+    err = "SoloSpec-AR: solospec_ar.layer_rope_theta must be F32Array";
+    return false;
+  }
+  if (rope_arr != nullptr) {
+    if (static_cast<int32_t>(rope_arr->size()) != c.num_layers) {
+      err = "SoloSpec-AR: solospec_ar.layer_rope_theta length != num_layers";
+      return false;
+    }
+    c.layer_rope_theta = *rope_arr;
+    c.rope_theta = has_rope_f ? rope_val : c.layer_rope_theta[0];
+  } else if (c.num_layers == 1 && has_rope_f) {
+    c.rope_theta = rope_val;
+    c.layer_rope_theta = {c.rope_theta};
+  } else {
+    err = "SoloSpec-AR: missing solospec_ar.layer_rope_theta (or solospec_ar.rope_theta for 1-layer)";
+    return false;
+  }
+
+  if (!opt_u32_i32(kKvNumHeads, c.num_attention_heads) ||
+      !opt_u32_i32(kKvNumKvHeads, c.num_key_value_heads) ||
+      !opt_u32_i32(kKvHeadDim, c.head_dim) ||
+      !opt_f32(kKvOutputMult, c.output_multiplier) ||
+      !opt_f32(kKvSoftcap, c.final_logit_softcapping)) {
+    return false;
+  }
 
   const auto* taps = gf.kv_u32_array(kKvTapLayers);
   if (!taps || taps->empty()) {
@@ -439,10 +584,6 @@ struct SoloSpecArGgufViews {
       !req_norm(kTFcInHnorm0, static_cast<uint64_t>(D), 0u, out.fc_in_hnorm_0) ||
       !req_norm(kTFcInHnormAr, static_cast<uint64_t>(D), 0u, out.fc_in_hnorm_ar) ||
       !req_norm(kTFcInEnorm, static_cast<uint64_t>(D), 0u, out.fc_in_enorm) ||
-      !req_norm(kTBlkInputLn, static_cast<uint64_t>(D), 0u, out.blk_input_ln) ||
-      !req_norm(kTBlkPostAttnLn, static_cast<uint64_t>(D), 0u, out.blk_post_attn_ln) ||
-      !req_norm(kTBlkPreFfnLn, static_cast<uint64_t>(D), 0u, out.blk_pre_ffn_ln) ||
-      !req_norm(kTBlkPostFfnLn, static_cast<uint64_t>(D), 0u, out.blk_post_ffn_ln) ||
       !req_norm(kTFinalNorm, static_cast<uint64_t>(D), 0u, out.final_norm)) {
     return false;
   }
@@ -450,16 +591,27 @@ struct SoloSpecArGgufViews {
   if (!req_mat(kTFuserDown, c.fusion_dim, c.fuser_in_dim(), out.fuser_down) ||
       !req_mat(kTFuserUp, D, c.fusion_dim, out.fuser_up) ||
       !req_mat(kTFcInDown, c.fc_in_dim, c.fc_in_width(), out.fc_in_down) ||
-      !req_mat(kTFcInUp, D, c.fc_in_dim, out.fc_in_up) ||
-      !req_mat(kTBlkQ, qd, D, out.blk_q) ||
-      !req_mat(kTBlkGate, qd, D, out.blk_gate) ||
-      !req_mat(kTBlkK, kvd, D, out.blk_k) ||
-      !req_mat(kTBlkV, kvd, D, out.blk_v) ||
-      !req_mat(kTBlkO, D, qd, out.blk_o) ||
-      !req_mat(kTBlkMlpGate, hs, D, out.blk_mlp_gate) ||
-      !req_mat(kTBlkMlpUp, hs, D, out.blk_mlp_up) ||
-      !req_mat(kTBlkMlpDown, D, hs, out.blk_mlp_down)) {
+      !req_mat(kTFcInUp, D, c.fc_in_dim, out.fc_in_up)) {
     return false;
+  }
+
+  out.layers.resize(static_cast<size_t>(c.num_layers));
+  for (int32_t l = 0; l < c.num_layers; ++l) {
+    auto& lv = out.layers[static_cast<size_t>(l)];
+    if (!req_norm(ssar_blk_tensor_name(l, "input_ln.weight"), static_cast<uint64_t>(D), 0u, lv.input_ln) ||
+        !req_norm(ssar_blk_tensor_name(l, "post_attn_ln.weight"), static_cast<uint64_t>(D), 0u, lv.post_attn_ln) ||
+        !req_norm(ssar_blk_tensor_name(l, "pre_ffn_ln.weight"), static_cast<uint64_t>(D), 0u, lv.pre_ffn_ln) ||
+        !req_norm(ssar_blk_tensor_name(l, "post_ffn_ln.weight"), static_cast<uint64_t>(D), 0u, lv.post_ffn_ln) ||
+        !req_mat(ssar_blk_tensor_name(l, "q_proj.weight"), qd, D, lv.q) ||
+        !req_mat(ssar_blk_tensor_name(l, "gate_proj.weight"), qd, D, lv.gate) ||
+        !req_mat(ssar_blk_tensor_name(l, "k_proj.weight"), kvd, D, lv.k) ||
+        !req_mat(ssar_blk_tensor_name(l, "v_proj.weight"), kvd, D, lv.v) ||
+        !req_mat(ssar_blk_tensor_name(l, "o_proj.weight"), D, qd, lv.o) ||
+        !req_mat(ssar_blk_tensor_name(l, "mlp_gate.weight"), hs, D, lv.mlp_gate) ||
+        !req_mat(ssar_blk_tensor_name(l, "mlp_up.weight"), hs, D, lv.mlp_up) ||
+        !req_mat(ssar_blk_tensor_name(l, "mlp_down.weight"), D, hs, lv.mlp_down)) {
+      return false;
+    }
   }
 
   if (c.draft_vocab_size > 0) {
@@ -492,6 +644,18 @@ struct SoloSpecArGgufViews {
 // Host Reference Model, Math Primitives & AR Tree Expansion Mirror
 // ---------------------------------------------------------------------------
 
+struct SoloSpecArHostLayer {
+  std::vector<float> input_ln;     // [D], centered, rms_norm_eps
+  std::vector<float> post_attn_ln; // [D], centered, post_norm_eps
+  std::vector<float> pre_ffn_ln;   // [D], centered, rms_norm_eps
+  std::vector<float> post_ffn_ln;  // [D], centered, post_norm_eps
+  std::vector<float> qkvg;         // [2*q_dim + 2*kv_dim, D]
+  std::vector<float> o;            // [D, q_dim]
+  std::vector<float> mlp_gate;     // [mlp_hidden, D]
+  std::vector<float> mlp_up;       // [mlp_hidden, D]
+  std::vector<float> mlp_down;     // [D, mlp_hidden]
+};
+
 struct SoloSpecArHostModel {
   SoloSpecArConfig cfg;
   std::vector<float> fuser_tap_norm;  // [num_taps * D], centered
@@ -502,15 +666,7 @@ struct SoloSpecArHostModel {
   std::vector<float> fc_in_enorm;     // [D], centered
   std::vector<float> fc_in_down;      // [fc_in_dim, 2 * D]
   std::vector<float> fc_in_up;        // [D, fc_in_dim]
-  std::vector<float> blk_input_ln;    // [D], centered, rms_norm_eps
-  std::vector<float> blk_post_attn_ln;// [D], centered, post_norm_eps
-  std::vector<float> blk_pre_ffn_ln;  // [D], centered, rms_norm_eps
-  std::vector<float> blk_post_ffn_ln; // [D], centered, post_norm_eps
-  std::vector<float> blk_qkvg;        // [2*q_dim + 2*kv_dim, D]
-  std::vector<float> blk_o;           // [D, q_dim]
-  std::vector<float> blk_mlp_gate;    // [mlp_hidden, D]
-  std::vector<float> blk_mlp_up;      // [mlp_hidden, D]
-  std::vector<float> blk_mlp_down;    // [D, mlp_hidden]
+  std::vector<SoloSpecArHostLayer> layers;
   std::vector<float> final_norm;      // [D], UNSHIFTED, rms_norm_eps
   std::vector<int32_t> d2t;           // [draft_vocab_size]
   std::vector<float> draft_head;      // [draft_vocab_size, D]
@@ -534,33 +690,40 @@ struct SoloSpecArHostModel {
       !read_norm_tensor_f32(v.fc_in_hnorm_0, D, out.fc_in_hnorm_0, err) ||
       !read_norm_tensor_f32(v.fc_in_hnorm_ar, D, out.fc_in_hnorm_ar, err) ||
       !read_norm_tensor_f32(v.fc_in_enorm, D, out.fc_in_enorm, err) ||
-      !read_norm_tensor_f32(v.blk_input_ln, D, out.blk_input_ln, err) ||
-      !read_norm_tensor_f32(v.blk_post_attn_ln, D, out.blk_post_attn_ln, err) ||
-      !read_norm_tensor_f32(v.blk_pre_ffn_ln, D, out.blk_pre_ffn_ln, err) ||
-      !read_norm_tensor_f32(v.blk_post_ffn_ln, D, out.blk_post_ffn_ln, err) ||
       !read_norm_tensor_f32(v.final_norm, D, out.final_norm, err)) {
     return false;
   }
-  std::vector<float> q, g, k, vv;
   if (!read_matrix_bf16_as_f32(v.fuser_down, out.fuser_down, err) ||
       !read_matrix_bf16_as_f32(v.fuser_up, out.fuser_up, err) ||
       !read_matrix_bf16_as_f32(v.fc_in_down, out.fc_in_down, err) ||
-      !read_matrix_bf16_as_f32(v.fc_in_up, out.fc_in_up, err) ||
-      !read_matrix_bf16_as_f32(v.blk_q, q, err) ||
-      !read_matrix_bf16_as_f32(v.blk_gate, g, err) ||
-      !read_matrix_bf16_as_f32(v.blk_k, k, err) ||
-      !read_matrix_bf16_as_f32(v.blk_v, vv, err) ||
-      !read_matrix_bf16_as_f32(v.blk_o, out.blk_o, err) ||
-      !read_matrix_bf16_as_f32(v.blk_mlp_gate, out.blk_mlp_gate, err) ||
-      !read_matrix_bf16_as_f32(v.blk_mlp_up, out.blk_mlp_up, err) ||
-      !read_matrix_bf16_as_f32(v.blk_mlp_down, out.blk_mlp_down, err)) {
+      !read_matrix_bf16_as_f32(v.fc_in_up, out.fc_in_up, err)) {
     return false;
   }
-  out.blk_qkvg.reserve(q.size() + g.size() + k.size() + vv.size());
-  out.blk_qkvg.insert(out.blk_qkvg.end(), q.begin(), q.end());
-  out.blk_qkvg.insert(out.blk_qkvg.end(), g.begin(), g.end());
-  out.blk_qkvg.insert(out.blk_qkvg.end(), k.begin(), k.end());
-  out.blk_qkvg.insert(out.blk_qkvg.end(), vv.begin(), vv.end());
+  out.layers.resize(static_cast<size_t>(v.cfg.num_layers));
+  for (int32_t l = 0; l < v.cfg.num_layers; ++l) {
+    const auto& lv = v.layers[static_cast<size_t>(l)];
+    auto& hl = out.layers[static_cast<size_t>(l)];
+    std::vector<float> q, g, k, vv;
+    if (!read_norm_tensor_f32(lv.input_ln, D, hl.input_ln, err) ||
+        !read_norm_tensor_f32(lv.post_attn_ln, D, hl.post_attn_ln, err) ||
+        !read_norm_tensor_f32(lv.pre_ffn_ln, D, hl.pre_ffn_ln, err) ||
+        !read_norm_tensor_f32(lv.post_ffn_ln, D, hl.post_ffn_ln, err) ||
+        !read_matrix_bf16_as_f32(lv.q, q, err) ||
+        !read_matrix_bf16_as_f32(lv.gate, g, err) ||
+        !read_matrix_bf16_as_f32(lv.k, k, err) ||
+        !read_matrix_bf16_as_f32(lv.v, vv, err) ||
+        !read_matrix_bf16_as_f32(lv.o, hl.o, err) ||
+        !read_matrix_bf16_as_f32(lv.mlp_gate, hl.mlp_gate, err) ||
+        !read_matrix_bf16_as_f32(lv.mlp_up, hl.mlp_up, err) ||
+        !read_matrix_bf16_as_f32(lv.mlp_down, hl.mlp_down, err)) {
+      return false;
+    }
+    hl.qkvg.reserve(q.size() + g.size() + k.size() + vv.size());
+    hl.qkvg.insert(hl.qkvg.end(), q.begin(), q.end());
+    hl.qkvg.insert(hl.qkvg.end(), g.begin(), g.end());
+    hl.qkvg.insert(hl.qkvg.end(), k.begin(), k.end());
+    hl.qkvg.insert(hl.qkvg.end(), vv.begin(), vv.end());
+  }
 
   if (v.cfg.draft_vocab_size > 0) {
     out.d2t.resize(static_cast<size_t>(v.cfg.draft_vocab_size));
@@ -729,37 +892,11 @@ struct HostKvRing {
   }
 };
 
-// Commits prefix position q >= 1 using taps[q-1] and raw embed[ids[q]] at RoPE(q) into ring slot (q - 1).
-inline void ssar_prefix_commit_host(
-    const SoloSpecArHostModel& m,
-    const float* tap_prev,
-    const float* raw_emb_q,
-    int32_t q_pos,
-    HostKvRing& kv) {
-  const int32_t D = m.cfg.hidden_size;
-  const int32_t qd = m.cfg.q_dim();
-  const int32_t kvd = m.cfg.kv_dim();
-  const int32_t stride = m.cfg.qkvg_dim();
-  std::vector<float> h_ctx(static_cast<size_t>(D));
-  std::vector<float> r_0(static_cast<size_t>(D));
-  std::vector<float> inp(static_cast<size_t>(D));
-  std::vector<float> qkvg(static_cast<size_t>(stride));
-  ssar_fuser_fwd(m, tap_prev, 1, h_ctx.data());
-  ssar_fc_in_fwd(m, h_ctx.data(), raw_emb_q, /*use_hnorm_0=*/true, 1, r_0.data());
-  ssar_rmsnorm(r_0.data(), m.blk_input_ln.data(), true, m.cfg.rms_norm_eps, 1, D, inp.data());
-  ssar_linear_t(inp.data(), m.blk_qkvg.data(), 1, D, stride, false, qkvg.data());
-
-  float* k_ptr = qkvg.data() + 2 * qd;
-  const float* v_ptr = k_ptr + kvd;
-  // Weightless K RMSNorm with NO qk_scale_factor (3.87 is Q-only!).
-  ssar_rmsnorm(k_ptr, nullptr, false, m.cfg.rms_norm_eps, m.cfg.num_key_value_heads, m.cfg.head_dim, k_ptr);
-  ssar_rope_rotate_half(k_ptr, m.cfg.num_key_value_heads, m.cfg.head_dim, q_pos, m.cfg.rope_theta);
-  kv.write_slot(q_pos - 1, k_ptr, v_ptr);
-}
-
-inline void ssar_block_step_fwd_host(
-    const SoloSpecArHostModel& m,
-    const float* r_0,
+inline void ssar_layer_step_fwd_host(
+    const SoloSpecArConfig& cfg,
+    const SoloSpecArHostLayer& ly,
+    float rope_theta,
+    const float* h_in,
     int32_t rope_pos,
     int32_t kv_base_pos,    // = base_pos - 1 (shifted ring where q>=1 lives at slot q-1)
     int32_t kv_write_pos,   // = kv_base_pos + node_idx
@@ -767,43 +904,47 @@ inline void ssar_block_step_fwd_host(
     uint64_t ancestry_mask,
     const int32_t* tail_rope_pos,
     HostKvRing& kv,
-    float* out_h_draft) {
-  const int32_t D = m.cfg.hidden_size;
-  const int32_t qd = m.cfg.q_dim();
-  const int32_t kvd = m.cfg.kv_dim();
-  const int32_t hs = m.cfg.mlp_hidden;
-  const int32_t stride = m.cfg.qkvg_dim();
-  const int32_t n_h = m.cfg.num_attention_heads;
-  const int32_t n_kv = m.cfg.num_key_value_heads;
-  const int32_t hd = m.cfg.head_dim;
+    bool kv_only,
+    float* out_h) {
+  const int32_t D = cfg.hidden_size;
+  const int32_t qd = cfg.q_dim();
+  const int32_t kvd = cfg.kv_dim();
+  const int32_t hs = cfg.mlp_hidden;
+  const int32_t stride = cfg.qkvg_dim();
+  const int32_t n_h = cfg.num_attention_heads;
+  const int32_t n_kv = cfg.num_key_value_heads;
+  const int32_t hd = cfg.head_dim;
   const int32_t group = n_h / n_kv;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
   std::vector<float> inp(static_cast<size_t>(D));
   std::vector<float> qkvg(static_cast<size_t>(stride));
-  ssar_rmsnorm(r_0, m.blk_input_ln.data(), true, m.cfg.rms_norm_eps, 1, D, inp.data());
-  ssar_linear_t(inp.data(), m.blk_qkvg.data(), 1, D, stride, false, qkvg.data());
+  ssar_rmsnorm(h_in, ly.input_ln.data(), true, cfg.rms_norm_eps, 1, D, inp.data());
+  ssar_linear_t(inp.data(), ly.qkvg.data(), 1, D, stride, false, qkvg.data());
 
   float* q_ptr = qkvg.data();
   const float* g_ptr = qkvg.data() + qd;
   float* k_ptr = qkvg.data() + 2 * qd;
   const float* v_ptr = k_ptr + kvd;
-  ssar_rmsnorm(q_ptr, nullptr, false, m.cfg.rms_norm_eps, n_h, hd, q_ptr);
-  for (int32_t i = 0; i < qd; ++i) q_ptr[i] *= m.cfg.qk_scale_factor;
-  ssar_rmsnorm(k_ptr, nullptr, false, m.cfg.rms_norm_eps, n_kv, hd, k_ptr);
-  ssar_rope_rotate_half(q_ptr, n_h, hd, rope_pos, m.cfg.rope_theta);
-  ssar_rope_rotate_half(k_ptr, n_kv, hd, rope_pos, m.cfg.rope_theta);
+  // Weightless K RMSNorm with NO qk_scale_factor (3.87 is Q-only!).
+  ssar_rmsnorm(k_ptr, nullptr, false, cfg.rms_norm_eps, n_kv, hd, k_ptr);
+  ssar_rope_rotate_half(k_ptr, n_kv, hd, rope_pos, rope_theta);
   kv.write_slot(kv_write_pos, k_ptr, v_ptr);
+  if (kv_only) return;
+
+  ssar_rmsnorm(q_ptr, nullptr, false, cfg.rms_norm_eps, n_h, hd, q_ptr);
+  for (int32_t i = 0; i < qd; ++i) q_ptr[i] *= cfg.qk_scale_factor;
+  ssar_rope_rotate_half(q_ptr, n_h, hd, rope_pos, rope_theta);
 
   // Shifted ring SWA window: prefix slot kp maps to logical pos kp + 1, so
   // (rope_pos - (kp + 1)) < swa_window <=> kp >= rope_pos - swa_window.
-  const int32_t t_start = std::max(0, std::min(kv_base_pos, rope_pos - m.cfg.swa_window));
+  const int32_t t_start = std::max(0, std::min(kv_base_pos, rope_pos - cfg.swa_window));
   std::vector<int32_t> vis_slots;
   for (int32_t kp = t_start; kp < kv_base_pos; ++kp) vis_slots.push_back(kp);
   for (int32_t j = 0; j < tail_len; ++j) {
     if (((ancestry_mask >> static_cast<uint32_t>(j)) & 1ull) == 0ull) continue;
     const int32_t k_rope = tail_rope_pos ? tail_rope_pos[j] : (kv_base_pos + 1 + j);
-    if ((rope_pos - k_rope) < m.cfg.swa_window) vis_slots.push_back(kv_base_pos + j);
+    if ((rope_pos - k_rope) < cfg.swa_window) vis_slots.push_back(kv_base_pos + j);
   }
 
   std::vector<float> gated(static_cast<size_t>(qd), 0.0f);
@@ -837,23 +978,115 @@ inline void ssar_block_step_fwd_host(
   std::vector<float> o_raw(static_cast<size_t>(D));
   std::vector<float> o_norm(static_cast<size_t>(D));
   std::vector<float> h_mid(static_cast<size_t>(D));
-  ssar_linear_t(gated.data(), m.blk_o.data(), 1, qd, D, false, o_raw.data());
-  ssar_rmsnorm(o_raw.data(), m.blk_post_attn_ln.data(), true, m.cfg.post_norm_eps, 1, D, o_norm.data());
-  for (int32_t c = 0; c < D; ++c) h_mid[static_cast<size_t>(c)] = r_0[c] + o_norm[static_cast<size_t>(c)];
+  ssar_linear_t(gated.data(), ly.o.data(), 1, qd, D, false, o_raw.data());
+  ssar_rmsnorm(o_raw.data(), ly.post_attn_ln.data(), true, cfg.post_norm_eps, 1, D, o_norm.data());
+  for (int32_t c = 0; c < D; ++c) h_mid[static_cast<size_t>(c)] = h_in[c] + o_norm[static_cast<size_t>(c)];
 
   std::vector<float> ffn_inp(static_cast<size_t>(D));
   std::vector<float> mg(static_cast<size_t>(hs));
   std::vector<float> mu(static_cast<size_t>(hs));
   std::vector<float> md(static_cast<size_t>(D));
   std::vector<float> md_norm(static_cast<size_t>(D));
-  ssar_rmsnorm(h_mid.data(), m.blk_pre_ffn_ln.data(), true, m.cfg.rms_norm_eps, 1, D, ffn_inp.data());
-  ssar_linear_t(ffn_inp.data(), m.blk_mlp_gate.data(), 1, D, hs, false, mg.data());
-  ssar_linear_t(ffn_inp.data(), m.blk_mlp_up.data(), 1, D, hs, false, mu.data());
+  ssar_rmsnorm(h_mid.data(), ly.pre_ffn_ln.data(), true, cfg.rms_norm_eps, 1, D, ffn_inp.data());
+  ssar_linear_t(ffn_inp.data(), ly.mlp_gate.data(), 1, D, hs, false, mg.data());
+  ssar_linear_t(ffn_inp.data(), ly.mlp_up.data(), 1, D, hs, false, mu.data());
   ssar_silu_inplace(mg.data(), mg.size());
   for (int32_t c = 0; c < hs; ++c) mg[static_cast<size_t>(c)] *= mu[static_cast<size_t>(c)];
-  ssar_linear_t(mg.data(), m.blk_mlp_down.data(), 1, hs, D, false, md.data());
-  ssar_rmsnorm(md.data(), m.blk_post_ffn_ln.data(), true, m.cfg.post_norm_eps, 1, D, md_norm.data());
-  for (int32_t c = 0; c < D; ++c) out_h_draft[c] = h_mid[static_cast<size_t>(c)] + md_norm[static_cast<size_t>(c)];
+  ssar_linear_t(mg.data(), ly.mlp_down.data(), 1, hs, D, false, md.data());
+  ssar_rmsnorm(md.data(), ly.post_ffn_ln.data(), true, cfg.post_norm_eps, 1, D, md_norm.data());
+  for (int32_t c = 0; c < D; ++c) out_h[c] = h_mid[static_cast<size_t>(c)] + md_norm[static_cast<size_t>(c)];
+}
+
+// Commits prefix position q >= 1 using taps[q-1] and raw embed[ids[q]] into per-layer ring slot (q - 1).
+// For l < num_layers - 1, runs full causal SWA attention + MLP to feed h_{l+1} into layer l + 1;
+// for the last layer l == num_layers - 1, commits K/V only.
+inline void ssar_prefix_commit_host(
+    const SoloSpecArHostModel& m,
+    const float* tap_prev,
+    const float* raw_emb_q,
+    int32_t q_pos,
+    std::vector<HostKvRing>& kvs) {
+  const int32_t D = m.cfg.hidden_size;
+  std::vector<float> h_ctx(static_cast<size_t>(D));
+  std::vector<float> h_cur(static_cast<size_t>(D));
+  std::vector<float> h_next(static_cast<size_t>(D));
+  ssar_fuser_fwd(m, tap_prev, 1, h_ctx.data());
+  ssar_fc_in_fwd(m, h_ctx.data(), raw_emb_q, /*use_hnorm_0=*/true, 1, h_cur.data());
+  for (int32_t l = 0; l < m.cfg.num_layers; ++l) {
+    const bool is_last = (l + 1 == m.cfg.num_layers);
+    ssar_layer_step_fwd_host(
+        m.cfg, m.layers[static_cast<size_t>(l)], m.cfg.rope_theta_for(l),
+        h_cur.data(), q_pos, q_pos - 1, q_pos - 1, 1, 1ull, &q_pos,
+        kvs[static_cast<size_t>(l)], /*kv_only=*/is_last,
+        is_last ? nullptr : h_next.data());
+    if (!is_last) h_cur.swap(h_next);
+  }
+}
+
+// 1-layer convenience overload for backwards compatibility.
+inline void ssar_prefix_commit_host(
+    const SoloSpecArHostModel& m,
+    const float* tap_prev,
+    const float* raw_emb_q,
+    int32_t q_pos,
+    HostKvRing& kv) {
+  const int32_t D = m.cfg.hidden_size;
+  std::vector<float> h_ctx(static_cast<size_t>(D));
+  std::vector<float> r_0(static_cast<size_t>(D));
+  ssar_fuser_fwd(m, tap_prev, 1, h_ctx.data());
+  ssar_fc_in_fwd(m, h_ctx.data(), raw_emb_q, /*use_hnorm_0=*/true, 1, r_0.data());
+  ssar_layer_step_fwd_host(
+      m.cfg, m.layers[0], m.cfg.rope_theta_for(0),
+      r_0.data(), q_pos, q_pos - 1, q_pos - 1, 1, 1ull, &q_pos,
+      kv, /*kv_only=*/true, nullptr);
+}
+
+inline void ssar_block_step_fwd_host(
+    const SoloSpecArHostModel& m,
+    const float* r_0,
+    int32_t rope_pos,
+    int32_t kv_base_pos,    // = base_pos - 1 (shifted ring where q>=1 lives at slot q-1)
+    int32_t kv_write_pos,   // = kv_base_pos + node_idx
+    int32_t tail_len,
+    uint64_t ancestry_mask,
+    const int32_t* tail_rope_pos,
+    std::vector<HostKvRing>& kvs,
+    float* out_h_draft) {
+  const int32_t D = m.cfg.hidden_size;
+  std::vector<float> h_cur;
+  std::vector<float> h_next;
+  if (m.cfg.num_layers > 1) {
+    h_cur.resize(static_cast<size_t>(D));
+    h_next.resize(static_cast<size_t>(D));
+  }
+  for (int32_t l = 0; l < m.cfg.num_layers; ++l) {
+    const bool is_last = (l + 1 == m.cfg.num_layers);
+    const float* in_ptr = (l == 0) ? r_0 : h_cur.data();
+    float* out_ptr = is_last ? out_h_draft : h_next.data();
+    ssar_layer_step_fwd_host(
+        m.cfg, m.layers[static_cast<size_t>(l)], m.cfg.rope_theta_for(l),
+        in_ptr, rope_pos, kv_base_pos, kv_write_pos, tail_len, ancestry_mask,
+        tail_rope_pos, kvs[static_cast<size_t>(l)], /*kv_only=*/false, out_ptr);
+    if (!is_last) h_cur.swap(h_next);
+  }
+}
+
+// 1-layer convenience overload for backwards compatibility.
+inline void ssar_block_step_fwd_host(
+    const SoloSpecArHostModel& m,
+    const float* r_0,
+    int32_t rope_pos,
+    int32_t kv_base_pos,
+    int32_t kv_write_pos,
+    int32_t tail_len,
+    uint64_t ancestry_mask,
+    const int32_t* tail_rope_pos,
+    HostKvRing& kv,
+    float* out_h_draft) {
+  ssar_layer_step_fwd_host(
+      m.cfg, m.layers[0], m.cfg.rope_theta_for(0),
+      r_0, rope_pos, kv_base_pos, kv_write_pos, tail_len, ancestry_mask,
+      tail_rope_pos, kv, /*kv_only=*/false, out_h_draft);
 }
 
 // Applies UNSHIFTED final_norm (w * rms_norm(x)), draft_head, output_multiplier, and softcap.
@@ -937,6 +1170,21 @@ inline void ssar_ar_expand_step_host(
   using muse_tree::kMuseArMaxWidthPerStream;
   using muse_tree::kMuseMaxSelectorTopK;
   using muse_tree::kMuseMaxTreeNodes;
+  auto pad_inactive_next = [&](int32_t j_from) {
+    const int32_t rope_p = a.base_pos + a.depth + 1;
+    const int32_t dummy_kv = a.base_pos + a.kv_pos_bias + a.max_nodes;
+    for (int32_t j = j_from; j < a.n_expand; ++j) {
+      if (out_next_tokens) out_next_tokens[a.next_row_off + j] = a.anchor_tok;
+      if (out_next_rope_pos) out_next_rope_pos[a.next_row_off + j] = rope_p;
+      if (out_next_kv_pos) out_next_kv_pos[a.next_row_off + j] = dummy_kv;
+      if (out_next_ancestry) out_next_ancestry[a.next_row_off + j] = 1ull;
+      if (out_next_h_ctx && a.hidden_dim > 0) {
+        std::fill_n(out_next_h_ctx + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(a.hidden_dim),
+                    a.hidden_dim, 0.0f);
+      }
+    }
+  };
+
   if (a.depth == 0) {
     state->n_nodes = 1;
     state->early_stopped = 0;
@@ -951,6 +1199,7 @@ inline void ssar_ar_expand_step_host(
     state->node_mask[0] = 1ull;
     if (out_early_stop_v16) *out_early_stop_v16 = 0;
   } else if (state->early_stopped != 0) {
+    pad_inactive_next(0);
     return;
   }
 
@@ -1100,6 +1349,7 @@ inline void ssar_ar_expand_step_host(
                   out_next_h_ctx + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(a.hidden_dim));
     }
   }
+  pad_inactive_next(eff_expand);
   state->n_nodes = new_n;
   for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) state->row_tail_len[r] = new_n;
 

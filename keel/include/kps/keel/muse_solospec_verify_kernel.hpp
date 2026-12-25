@@ -1564,6 +1564,19 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
       }
     } else if (st->early_stopped != 0) {
       s_skip = 1;
+      s_eff_expand = 0;
+      const int32_t next_rope = a.base_pos + a.depth + 1;
+      const int32_t dummy_kv = a.base_pos + a.kv_pos_bias + a.max_nodes;
+      int32_t* __restrict__ next_toks = reinterpret_cast<int32_t*>(a.out_next_tokens);
+      int32_t* __restrict__ next_rope_p = reinterpret_cast<int32_t*>(a.out_next_rope_pos);
+      int32_t* __restrict__ next_kv_p = reinterpret_cast<int32_t*>(a.out_next_kv_pos);
+      uint64_t* __restrict__ next_mask_p = reinterpret_cast<uint64_t*>(a.out_next_ancestry);
+      for (int32_t j = 0; j < a.n_expand; ++j) {
+        if (next_toks) next_toks[a.next_row_off + j] = a.anchor_tok;
+        if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
+        if (next_kv_p) next_kv_p[a.next_row_off + j] = dummy_kv;
+        if (next_mask_p) next_mask_p[a.next_row_off + j] = 1ull;
+      }
     }
     if (s_skip == 0) {
       const int32_t cur_n = st->n_nodes;
@@ -1727,6 +1740,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
         if (next_kv_p) next_kv_p[a.next_row_off + j] = a.base_pos + a.kv_pos_bias + u;
         if (next_mask_p) next_mask_p[a.next_row_off + j] = mask;
       }
+      const int32_t dummy_kv = a.base_pos + a.kv_pos_bias + a.max_nodes;
+      for (int32_t j = eff_expand; j < a.n_expand; ++j) {
+        if (next_toks) next_toks[a.next_row_off + j] = a.anchor_tok;
+        if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
+        if (next_kv_p) next_kv_p[a.next_row_off + j] = dummy_kv;
+        if (next_mask_p) next_mask_p[a.next_row_off + j] = 1ull;
+      }
       const int32_t new_n = (s_early != 0 && cur_n + eff_expand > 16) ? 16 : (cur_n + eff_expand);
       if (s_early != 0 && a.out_early_stop_v16 != 0ull) {
         *reinterpret_cast<int32_t*>(a.out_early_stop_v16) = new_n;
@@ -1739,18 +1759,36 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
     }
   }
   __syncthreads();
-  if (s_skip != 0) return;
-
-  // Cooperatively gather winning parent h_draft rows for depth d+1 across all 256 threads.
-  const float* __restrict__ in_h = reinterpret_cast<const float*>(a.in_h_draft);
   float* __restrict__ out_h = reinterpret_cast<float*>(a.out_next_h_ctx);
-  if (in_h != nullptr && out_h != nullptr && a.hidden_dim > 0) {
+  if (s_skip != 0) {
+    if (out_h != nullptr && a.hidden_dim > 0) {
+      const int32_t D = a.hidden_dim;
+      for (int32_t j = 0; j < a.n_expand; ++j) {
+        float* dst = out_h + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(D);
+        for (int32_t c = static_cast<int32_t>(tid); c < D; c += 256) dst[c] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  // Cooperatively gather winning parent h_draft rows for depth d+1 across all 256 threads,
+  // and zero-fill any padded inactive rows [s_eff_expand .. a.n_expand) when nucleus pruning shrinks pool.
+  const float* __restrict__ in_h = reinterpret_cast<const float*>(a.in_h_draft);
+  if (out_h != nullptr && a.hidden_dim > 0) {
     const int32_t D = a.hidden_dim;
-    for (int32_t j = 0; j < s_eff_expand; ++j) {
-      const float* src = in_h + static_cast<size_t>(a.in_row_off + s_win_ps[j]) * static_cast<size_t>(D);
+    if (in_h != nullptr) {
+      for (int32_t j = 0; j < s_eff_expand; ++j) {
+        const float* src = in_h + static_cast<size_t>(a.in_row_off + s_win_ps[j]) * static_cast<size_t>(D);
+        float* dst = out_h + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(D);
+        for (int32_t c = static_cast<int32_t>(tid); c < D; c += 256) {
+          dst[c] = src[c];
+        }
+      }
+    }
+    for (int32_t j = (in_h != nullptr ? s_eff_expand : 0); j < a.n_expand; ++j) {
       float* dst = out_h + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(D);
       for (int32_t c = static_cast<int32_t>(tid); c < D; c += 256) {
-        dst[c] = src[c];
+        dst[c] = 0.0f;
       }
     }
   }

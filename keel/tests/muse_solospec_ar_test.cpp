@@ -70,12 +70,26 @@ struct TestGgufBuilder {
     push_val<float>(kv_buf, v);
     ++n_kv;
   }
+  void add_i32(const std::string& k, int32_t v) {
+    push_str(kv_buf, k);
+    push_val<uint32_t>(kv_buf, 5u);
+    push_val<int32_t>(kv_buf, v);
+    ++n_kv;
+  }
   void add_u32_array(const std::string& k, const std::vector<uint32_t>& vs) {
     push_str(kv_buf, k);
     push_val<uint32_t>(kv_buf, 9u);
     push_val<uint32_t>(kv_buf, 4u);
     push_val<uint64_t>(kv_buf, static_cast<uint64_t>(vs.size()));
     for (uint32_t v : vs) push_val<uint32_t>(kv_buf, v);
+    ++n_kv;
+  }
+  void add_f32_array(const std::string& k, const std::vector<float>& vs) {
+    push_str(kv_buf, k);
+    push_val<uint32_t>(kv_buf, 9u);
+    push_val<uint32_t>(kv_buf, 6u);
+    push_val<uint64_t>(kv_buf, static_cast<uint64_t>(vs.size()));
+    for (float v : vs) push_val<float>(kv_buf, v);
     ++n_kv;
   }
   void add_f32_tensor(const std::string& name, std::vector<uint64_t> ne, const std::vector<float>& vals) {
@@ -178,11 +192,15 @@ SoloSpecArHostModel make_tiny_model(
     const MuseGlimmerArchConfig& arch,
     int32_t draft_vocab,
     bool zero_fc_in_up,
-    uint32_t seed) {
+    uint32_t seed,
+    int32_t num_layers = 1,
+    std::vector<int32_t> init_layers = {},
+    std::vector<float> layer_rope_theta = {}) {
   std::mt19937 rng(seed);
   SoloSpecArHostModel m{};
   auto& c = m.cfg;
   c.version = kSoloSpecArVersion;
+  c.num_layers = num_layers;
   c.hidden_size = arch.dim;
   c.mlp_hidden = 16;
   c.num_attention_heads = arch.n_heads;
@@ -191,8 +209,12 @@ SoloSpecArHostModel make_tiny_model(
   c.tap_layers = {20, 27, 34, 51};
   c.fusion_dim = 8;
   c.fc_in_dim = 10;
-  c.init_layer = 50;
-  c.rope_theta = 500000.0f;
+  c.init_layer = init_layers.empty() ? 50 : init_layers[0];
+  c.init_layers = init_layers.empty() ? std::vector<int32_t>(static_cast<size_t>(num_layers), 50) : std::move(init_layers);
+  c.rope_theta = layer_rope_theta.empty() ? 500000.0f : layer_rope_theta[0];
+  c.layer_rope_theta = layer_rope_theta.empty()
+      ? std::vector<float>(static_cast<size_t>(num_layers), 500000.0f)
+      : std::move(layer_rope_theta);
   c.swa_window = arch.sliding_window;
   c.qk_scale_factor = arch.qk_scale_factor;
   c.rms_norm_eps = arch.rms_norm_eps;
@@ -211,15 +233,19 @@ SoloSpecArHostModel make_tiny_model(
   m.fc_in_down = rand_vec(rng, static_cast<size_t>(c.fc_in_dim) * c.fc_in_width(), -0.15f, 0.15f);
   m.fc_in_up = zero_fc_in_up ? std::vector<float>(D * c.fc_in_dim, 0.0f)
                              : rand_vec(rng, D * c.fc_in_dim, -0.15f, 0.15f);
-  m.blk_input_ln = rand_vec(rng, D, -0.2f, 0.2f);
-  m.blk_post_attn_ln = rand_vec(rng, D, -0.2f, 0.2f);
-  m.blk_pre_ffn_ln = rand_vec(rng, D, -0.2f, 0.2f);
-  m.blk_post_ffn_ln = rand_vec(rng, D, -0.2f, 0.2f);
-  m.blk_qkvg = rand_vec(rng, static_cast<size_t>(c.qkvg_dim()) * D, -0.2f, 0.2f);
-  m.blk_o = rand_vec(rng, D * c.q_dim(), -0.2f, 0.2f);
-  m.blk_mlp_gate = rand_vec(rng, static_cast<size_t>(c.mlp_hidden) * D, -0.2f, 0.2f);
-  m.blk_mlp_up = rand_vec(rng, static_cast<size_t>(c.mlp_hidden) * D, -0.2f, 0.2f);
-  m.blk_mlp_down = rand_vec(rng, D * c.mlp_hidden, -0.2f, 0.2f);
+  m.layers.resize(static_cast<size_t>(num_layers));
+  for (int32_t l = 0; l < num_layers; ++l) {
+    auto& ly = m.layers[static_cast<size_t>(l)];
+    ly.input_ln = rand_vec(rng, D, -0.2f, 0.2f);
+    ly.post_attn_ln = rand_vec(rng, D, -0.2f, 0.2f);
+    ly.pre_ffn_ln = rand_vec(rng, D, -0.2f, 0.2f);
+    ly.post_ffn_ln = rand_vec(rng, D, -0.2f, 0.2f);
+    ly.qkvg = rand_vec(rng, static_cast<size_t>(c.qkvg_dim()) * D, -0.2f, 0.2f);
+    ly.o = rand_vec(rng, D * c.q_dim(), -0.2f, 0.2f);
+    ly.mlp_gate = rand_vec(rng, static_cast<size_t>(c.mlp_hidden) * D, -0.2f, 0.2f);
+    ly.mlp_up = rand_vec(rng, static_cast<size_t>(c.mlp_hidden) * D, -0.2f, 0.2f);
+    ly.mlp_down = rand_vec(rng, D * c.mlp_hidden, -0.2f, 0.2f);
+  }
   // UNSHIFTED final_norm around 1.0 (NOT centered around 0.0!).
   m.final_norm = rand_vec(rng, D, 0.7f, 1.3f);
   if (draft_vocab > 0) {
@@ -230,11 +256,27 @@ SoloSpecArHostModel make_tiny_model(
   return m;
 }
 
-void write_model_gguf(const SoloSpecArHostModel& m, const std::filesystem::path& path, bool use_ftq2_blk = false) {
+void write_model_gguf(
+    const SoloSpecArHostModel& m,
+    const std::filesystem::path& path,
+    bool use_ftq2_blk = false,
+    bool emit_multi_layer_meta = false) {
   const auto& c = m.cfg;
   TestGgufBuilder b;
   b.add_str(std::string(kKvArch), std::string(kSoloSpecArArch));
   b.add_u32(std::string(kKvVersion), kSoloSpecArVersion);
+  const bool write_ml = emit_multi_layer_meta || (c.num_layers > 1);
+  if (write_ml) {
+    b.add_u32(std::string(kKvNumLayers), static_cast<uint32_t>(c.num_layers));
+    if (!c.init_layers.empty()) {
+      std::vector<uint32_t> ils;
+      for (int32_t il : c.init_layers) ils.push_back(static_cast<uint32_t>(il));
+      b.add_u32_array(std::string(kKvInitLayers), ils);
+    }
+    if (!c.layer_rope_theta.empty()) {
+      b.add_f32_array(std::string(kKvLayerRopeTheta), c.layer_rope_theta);
+    }
+  }
   std::vector<uint32_t> taps;
   for (int32_t l : c.tap_layers) taps.push_back(static_cast<uint32_t>(l));
   b.add_u32_array(std::string(kKvTapLayers), taps);
@@ -263,10 +305,6 @@ void write_model_gguf(const SoloSpecArHostModel& m, const std::filesystem::path&
   b.add_f32_tensor(std::string(kTFcInHnorm0), {D}, m.fc_in_hnorm_0);
   b.add_f32_tensor(std::string(kTFcInHnormAr), {D}, m.fc_in_hnorm_ar);
   b.add_f32_tensor(std::string(kTFcInEnorm), {D}, m.fc_in_enorm);
-  b.add_f32_tensor(std::string(kTBlkInputLn), {D}, m.blk_input_ln);
-  b.add_f32_tensor(std::string(kTBlkPostAttnLn), {D}, m.blk_post_attn_ln);
-  b.add_f32_tensor(std::string(kTBlkPreFfnLn), {D}, m.blk_pre_ffn_ln);
-  b.add_f32_tensor(std::string(kTBlkPostFfnLn), {D}, m.blk_post_ffn_ln);
   b.add_f32_tensor(std::string(kTFinalNorm), {D}, m.final_norm);
 
   b.add_bf16_tensor(std::string(kTFuserDown), {static_cast<uint64_t>(c.fuser_in_dim()), static_cast<uint64_t>(c.fusion_dim)}, m.fuser_down);
@@ -274,27 +312,34 @@ void write_model_gguf(const SoloSpecArHostModel& m, const std::filesystem::path&
   b.add_bf16_tensor(std::string(kTFcInDown), {static_cast<uint64_t>(c.fc_in_width()), static_cast<uint64_t>(c.fc_in_dim)}, m.fc_in_down);
   b.add_bf16_tensor(std::string(kTFcInUp), {static_cast<uint64_t>(c.fc_in_dim), D}, m.fc_in_up);
 
-  if (use_ftq2_blk) {
-    b.add_ftq2_tensor(std::string(kTBlkQ), static_cast<uint32_t>(qd), 128u);
-    b.add_ftq2_tensor(std::string(kTBlkGate), static_cast<uint32_t>(qd), 128u);
-    b.add_ftq2_tensor(std::string(kTBlkK), static_cast<uint32_t>(kvd), 128u);
-    b.add_ftq2_tensor(std::string(kTBlkV), static_cast<uint32_t>(kvd), 128u);
-    b.add_ftq2_tensor(std::string(kTBlkO), 128u, static_cast<uint32_t>(qd));
-    b.add_ftq2_tensor(std::string(kTBlkMlpGate), static_cast<uint32_t>(hs), 128u);
-    b.add_ftq2_tensor(std::string(kTBlkMlpUp), static_cast<uint32_t>(hs), 128u);
-    b.add_ftq2_tensor(std::string(kTBlkMlpDown), 128u, static_cast<uint32_t>(hs));
-  } else {
-    const auto q_end = static_cast<ptrdiff_t>(qd * D);
-    const auto g_end = q_end + static_cast<ptrdiff_t>(qd * D);
-    const auto k_end = g_end + static_cast<ptrdiff_t>(kvd * D);
-    b.add_bf16_tensor(std::string(kTBlkQ), {D, qd}, {m.blk_qkvg.begin(), m.blk_qkvg.begin() + q_end});
-    b.add_bf16_tensor(std::string(kTBlkGate), {D, qd}, {m.blk_qkvg.begin() + q_end, m.blk_qkvg.begin() + g_end});
-    b.add_bf16_tensor(std::string(kTBlkK), {D, kvd}, {m.blk_qkvg.begin() + g_end, m.blk_qkvg.begin() + k_end});
-    b.add_bf16_tensor(std::string(kTBlkV), {D, kvd}, {m.blk_qkvg.begin() + k_end, m.blk_qkvg.end()});
-    b.add_bf16_tensor(std::string(kTBlkO), {qd, D}, m.blk_o);
-    b.add_bf16_tensor(std::string(kTBlkMlpGate), {D, hs}, m.blk_mlp_gate);
-    b.add_bf16_tensor(std::string(kTBlkMlpUp), {D, hs}, m.blk_mlp_up);
-    b.add_bf16_tensor(std::string(kTBlkMlpDown), {hs, D}, m.blk_mlp_down);
+  for (int32_t l = 0; l < static_cast<int32_t>(m.layers.size()); ++l) {
+    const auto& ly = m.layers[static_cast<size_t>(l)];
+    b.add_f32_tensor(ssar_blk_tensor_name(l, "input_ln.weight"), {D}, ly.input_ln);
+    b.add_f32_tensor(ssar_blk_tensor_name(l, "post_attn_ln.weight"), {D}, ly.post_attn_ln);
+    b.add_f32_tensor(ssar_blk_tensor_name(l, "pre_ffn_ln.weight"), {D}, ly.pre_ffn_ln);
+    b.add_f32_tensor(ssar_blk_tensor_name(l, "post_ffn_ln.weight"), {D}, ly.post_ffn_ln);
+    if (use_ftq2_blk) {
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "q_proj.weight"), static_cast<uint32_t>(qd), 128u);
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "gate_proj.weight"), static_cast<uint32_t>(qd), 128u);
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "k_proj.weight"), static_cast<uint32_t>(kvd), 128u);
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "v_proj.weight"), static_cast<uint32_t>(kvd), 128u);
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "o_proj.weight"), 128u, static_cast<uint32_t>(qd));
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "mlp_gate.weight"), static_cast<uint32_t>(hs), 128u);
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "mlp_up.weight"), static_cast<uint32_t>(hs), 128u);
+      b.add_ftq2_tensor(ssar_blk_tensor_name(l, "mlp_down.weight"), 128u, static_cast<uint32_t>(hs));
+    } else {
+      const auto q_end = static_cast<ptrdiff_t>(qd * D);
+      const auto g_end = q_end + static_cast<ptrdiff_t>(qd * D);
+      const auto k_end = g_end + static_cast<ptrdiff_t>(kvd * D);
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "q_proj.weight"), {D, qd}, {ly.qkvg.begin(), ly.qkvg.begin() + q_end});
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "gate_proj.weight"), {D, qd}, {ly.qkvg.begin() + q_end, ly.qkvg.begin() + g_end});
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "k_proj.weight"), {D, kvd}, {ly.qkvg.begin() + g_end, ly.qkvg.begin() + k_end});
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "v_proj.weight"), {D, kvd}, {ly.qkvg.begin() + k_end, ly.qkvg.end()});
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "o_proj.weight"), {qd, D}, ly.o);
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "mlp_gate.weight"), {D, hs}, ly.mlp_gate);
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "mlp_up.weight"), {D, hs}, ly.mlp_up);
+      b.add_bf16_tensor(ssar_blk_tensor_name(l, "mlp_down.weight"), {hs, D}, ly.mlp_down);
+    }
   }
   if (c.draft_vocab_size > 0) {
     b.add_i32_tensor(std::string(kTDraftHeadD2t), {static_cast<uint64_t>(c.draft_vocab_size)}, m.d2t);
@@ -315,6 +360,9 @@ void test_gguf_wire_contract() {
   std::string err;
   assert(load_solospec_ar_host_gguf(tmp.string(), arch, loaded, err));
   assert(loaded.cfg.version == 1u);
+  assert(loaded.cfg.num_layers == 1);
+  assert(loaded.cfg.init_layers == (std::vector<int32_t>{50}));
+  assert(loaded.cfg.layer_rope_theta.size() == 1u && std::fabs(loaded.cfg.layer_rope_theta[0] - 500000.0f) < 1e-3f);
   assert(loaded.cfg.tap_layers == (std::vector<int32_t>{20, 27, 34, 51}));
   assert(loaded.cfg.init_layer == 50);
   assert(std::fabs(loaded.cfg.rope_theta - 500000.0f) < 1e-3f);
@@ -322,14 +370,15 @@ void test_gguf_wire_contract() {
   assert(std::fabs(loaded.cfg.rms_norm_eps - 1e-5f) < 1e-9f);
   assert(std::fabs(loaded.cfg.post_norm_eps - 1e-8f) < 1e-12f);
   assert(loaded.d2t == m.d2t);
+  assert(loaded.layers.size() == 1u);
   // Norms must load verbatim (no 1.0 subtraction!).
   for (size_t i = 0; i < m.final_norm.size(); ++i) {
     assert(loaded.final_norm[i] == m.final_norm[i]);
-    assert(loaded.blk_input_ln[i] == m.blk_input_ln[i]);
+    assert(loaded.layers[0].input_ln[i] == m.layers[0].input_ln[i]);
   }
   // BF16 weights match round-trip bf16_to_f32(f32_to_bf16_rn(x)).
-  for (size_t i = 0; i < m.blk_qkvg.size(); ++i) {
-    assert(loaded.blk_qkvg[i] == bf16_to_f32(f32_to_bf16_rn(m.blk_qkvg[i])));
+  for (size_t i = 0; i < m.layers[0].qkvg.size(); ++i) {
+    assert(loaded.layers[0].qkvg[i] == bf16_to_f32(f32_to_bf16_rn(m.layers[0].qkvg[i])));
   }
 
   // draft_vocab_size == 0 fallback GGUF loads cleanly without d2t/draft_head.
@@ -356,7 +405,8 @@ void test_gguf_wire_contract() {
       std::fprintf(stderr, "FTQ2 parse err: %s\n", err.c_str());
       assert(false);
     }
-    assert(views.blk_q.is_fitq2 && views.blk_mlp_gate.is_fitq2 && views.blk_mlp_down.is_fitq2);
+    assert(views.layers.size() == 1u);
+    assert(views.layers[0].q.is_fitq2 && views.layers[0].mlp_gate.is_fitq2 && views.layers[0].mlp_down.is_fitq2);
   }
 
   // Out-of-range d2t, duplicate d2t, duplicate tap_layers, and out-of-range init_layer must be rejected.
@@ -720,14 +770,14 @@ void test_schedules_expand_gumbel_and_early_stop() {
     std::mt19937 rng(400u);
     const auto x_norm = rand_vec(rng, static_cast<size_t>(M_d * Dm), -1.0f, 1.0f);
     std::vector<float> w_gu(static_cast<size_t>(2 * Hm * Dm));
-    std::copy(m.blk_mlp_gate.begin(), m.blk_mlp_gate.end(), w_gu.begin());
-    std::copy(m.blk_mlp_up.begin(), m.blk_mlp_up.end(), w_gu.begin() + static_cast<ptrdiff_t>(Hm * Dm));
+    std::copy(m.layers[0].mlp_gate.begin(), m.layers[0].mlp_gate.end(), w_gu.begin());
+    std::copy(m.layers[0].mlp_up.begin(), m.layers[0].mlp_up.end(), w_gu.begin() + static_cast<ptrdiff_t>(Hm * Dm));
     std::vector<float> gu_interleaved(static_cast<size_t>(M_d * 2 * Hm));
     ssar_linear_t(x_norm.data(), w_gu.data(), M_d, Dm, 2 * Hm, false, gu_interleaved.data());
     for (int32_t r = 0; r < M_d; ++r) {
       std::vector<float> g_ref(static_cast<size_t>(Hm)), u_ref(static_cast<size_t>(Hm));
-      ssar_linear_t(x_norm.data() + r * Dm, m.blk_mlp_gate.data(), 1, Dm, Hm, false, g_ref.data());
-      ssar_linear_t(x_norm.data() + r * Dm, m.blk_mlp_up.data(), 1, Dm, Hm, false, u_ref.data());
+      ssar_linear_t(x_norm.data() + r * Dm, m.layers[0].mlp_gate.data(), 1, Dm, Hm, false, g_ref.data());
+      ssar_linear_t(x_norm.data() + r * Dm, m.layers[0].mlp_up.data(), 1, Dm, Hm, false, u_ref.data());
       const float* row_gu = gu_interleaved.data() + static_cast<size_t>(r * 2 * Hm);
       auto silu_f = [](float x) { return x / (1.0f + std::exp(-x)); };
       for (int32_t c = 0; c < Hm; ++c) {
@@ -916,6 +966,7 @@ void test_fuser_last_tap_skip_and_nope() {
   const auto arch = make_tiny_arch();
   auto m = make_tiny_model(arch, 12, false, 707u);
   m.cfg.rope_theta = 0.0f;
+  m.cfg.layer_rope_theta = {0.0f};
   std::string err;
   assert(m.cfg.validate(arch.n_layers, arch.dim, arch.vocab_size, err));
   std::fill(m.fuser_up.begin(), m.fuser_up.end(), 0.0f);
@@ -936,6 +987,456 @@ void test_fuser_last_tap_skip_and_nope() {
   std::printf("[SoloSpecAR] PASS: fuser last-tap residual skip + NoPE (rope_theta=0)\n");
 }
 
+void test_two_layer_rope_nope_wire_and_64_parity() {
+  const auto arch = make_tiny_arch();
+  const auto tmp_bf16 = std::filesystem::temp_directory_path() / "annul_ssar_test_2l_bf16.gguf";
+  const auto tmp_fq = std::filesystem::temp_directory_path() / "annul_ssar_test_2l_ftq2.gguf";
+  const auto tmp_bad = std::filesystem::temp_directory_path() / "annul_ssar_test_2l_bad.gguf";
+
+  // 1. 2-layer [L50 (RoPE=500000), L51 (NoPE=0)] GGUF BF16 wire round-trip.
+  const auto m_orig = make_tiny_model(arch, 12, false, 808u, 2, {50, 51}, {500000.0f, 0.0f});
+  write_model_gguf(m_orig, tmp_bf16, false, true);
+
+  SoloSpecArHostModel m{};
+  std::string err;
+  if (!load_solospec_ar_host_gguf(tmp_bf16.string(), arch, m, err)) {
+    std::fprintf(stderr, "2-layer BF16 load failed: %s\n", err.c_str());
+    assert(false);
+  }
+  assert(m.cfg.num_layers == 2);
+  assert(m.cfg.init_layers == (std::vector<int32_t>{50, 51}));
+  assert(m.cfg.layer_rope_theta.size() == 2u);
+  assert(std::fabs(m.cfg.rope_theta_for(0) - 500000.0f) < 1e-3f);
+  assert(m.cfg.rope_theta_for(1) == 0.0f);
+  assert(m.layers.size() == 2u);
+  for (int32_t l = 0; l < 2; ++l) {
+    for (size_t i = 0; i < m_orig.layers[l].input_ln.size(); ++i) {
+      assert(m.layers[l].input_ln[i] == m_orig.layers[l].input_ln[i]);
+      assert(m.layers[l].post_ffn_ln[i] == m_orig.layers[l].post_ffn_ln[i]);
+    }
+    for (size_t i = 0; i < m_orig.layers[l].qkvg.size(); ++i) {
+      assert(m.layers[l].qkvg[i] == bf16_to_f32(f32_to_bf16_rn(m_orig.layers[l].qkvg[i])));
+    }
+  }
+
+  // 2. 2-layer FTQ2-t3 wire validation (both ssar.blk.* and ssar.blk.1.*).
+  {
+    auto arch_fq = arch;
+    arch_fq.dim = 128;
+    arch_fq.n_heads = 8;
+    arch_fq.n_kv_heads = 1;
+    arch_fq.head_dim = 16;
+    auto m_fq = make_tiny_model(arch_fq, 12, false, 809u, 2, {50, 51}, {500000.0f, 0.0f});
+    m_fq.cfg.mlp_hidden = 128;
+    write_model_gguf(m_fq, tmp_fq, true, true);
+    muse_exl3::MixAGgufFile gf;
+    assert(gf.open(tmp_fq.string(), err));
+    SoloSpecArGgufViews views{};
+    if (!parse_solospec_ar_gguf_views(gf, arch_fq, views, err)) {
+      std::fprintf(stderr, "2-layer FTQ2 parse failed: %s\n", err.c_str());
+      assert(false);
+    }
+    assert(views.cfg.num_layers == 2 && views.layers.size() == 2u);
+    for (int32_t l = 0; l < 2; ++l) {
+      assert(views.layers[l].q.is_fitq2 && views.layers[l].o.is_fitq2 &&
+             views.layers[l].mlp_gate.is_fitq2 && views.layers[l].mlp_down.is_fitq2);
+    }
+  }
+
+  // 3. Reject invalid multi-layer metadata (num_layers > 4, mismatched array lengths, negative rope_theta).
+  {
+    SoloSpecArHostModel bad_loaded{};
+    auto bad_nl = m_orig;
+    bad_nl.cfg.num_layers = kMaxSoloSpecArLayers + 1;
+    write_model_gguf(bad_nl, tmp_bad, false, true);
+    assert(!load_solospec_ar_host_gguf(tmp_bad.string(), arch, bad_loaded, err));
+
+    auto bad_rope_len = m_orig;
+    bad_rope_len.cfg.layer_rope_theta = {500000.0f};
+    write_model_gguf(bad_rope_len, tmp_bad, false, true);
+    assert(!load_solospec_ar_host_gguf(tmp_bad.string(), arch, bad_loaded, err));
+
+    auto bad_neg_rope = m_orig;
+    bad_neg_rope.cfg.layer_rope_theta = {500000.0f, -1.0f};
+    write_model_gguf(bad_neg_rope, tmp_bad, false, true);
+    assert(!load_solospec_ar_host_gguf(tmp_bad.string(), arch, bad_loaded, err));
+
+    auto bad_init_oob = m_orig;
+    bad_init_oob.cfg.init_layers = {50, arch.n_layers};
+    write_model_gguf(bad_init_oob, tmp_bad, false, true);
+    assert(!load_solospec_ar_host_gguf(tmp_bad.string(), arch, bad_loaded, err));
+  }
+
+  // 4. Shifted-ring SWA-6 boundary across BOTH layers' KV rings + layer-0 -> layer-1 prefix dependency.
+  const int32_t D = m.cfg.hidden_size;
+  const int32_t f_in = m.cfg.fuser_in_dim();
+  const int32_t V = arch.vocab_size;
+  std::mt19937 rng(810u);
+  const int32_t L = 9;
+  const auto taps = rand_vec(rng, static_cast<size_t>(L) * f_in, -1.0f, 1.0f);
+  const auto embs = rand_vec(rng, static_cast<size_t>(V) * D, -1.0f, 1.0f);
+  const std::vector<int32_t> ids = {2, 5, 7, 1, 9, 11, 3, 4, 8, 13};
+
+  std::vector<HostKvRing> kvs_clean(2), kvs_poison(2);
+  for (int32_t l = 0; l < 2; ++l) {
+    kvs_clean[l].init(m.cfg.swa_window + 4, m.cfg.kv_dim());
+    kvs_poison[l].init(m.cfg.swa_window + 4, m.cfg.kv_dim());
+    std::fill(kvs_poison[l].k.begin(), kvs_poison[l].k.end(), 1e6f);
+    std::fill(kvs_poison[l].v.begin(), kvs_poison[l].v.end(), -1e6f);
+  }
+  for (int32_t q = 1; q < L; ++q) {
+    ssar_prefix_commit_host(m, taps.data() + static_cast<size_t>(q - 1) * f_in,
+                            embs.data() + static_cast<size_t>(ids[q]) * D, q, kvs_clean);
+    ssar_prefix_commit_host(m, taps.data() + static_cast<size_t>(q - 1) * f_in,
+                            embs.data() + static_cast<size_t>(ids[q]) * D, q, kvs_poison);
+  }
+
+  std::vector<float> h_ctx(D), r0(D), hd_ref(D), hd_cmp(D);
+  ssar_fuser_fwd(m, taps.data() + static_cast<size_t>(L - 1) * f_in, 1, h_ctx.data());
+  ssar_fc_in_fwd(m, h_ctx.data(), embs.data() + static_cast<size_t>(ids[L]) * D, true, 1, r0.data());
+  ssar_block_step_fwd_host(m, r0.data(), L, L - 1, L - 1, 1, 1ull, &L, kvs_clean, hd_ref.data());
+  ssar_block_step_fwd_host(m, r0.data(), L, L - 1, L - 1, 1, 1ull, &L, kvs_poison, hd_cmp.data());
+  for (int32_t c = 0; c < D; ++c) assert(std::fabs(hd_ref[c] - hd_cmp[c]) < 1e-5f);
+
+  // Verify SWA-6 boundary independently on BOTH layer 0 and layer 1 KV rings.
+  for (int32_t l = 0; l < 2; ++l) {
+    auto kvs_out = kvs_clean;
+    for (int32_t c = 0; c < m.cfg.kv_dim(); ++c) {
+      kvs_out[l].k[static_cast<size_t>((2 % kvs_out[l].ring_cap) * m.cfg.kv_dim() + c)] += 777.0f;
+      kvs_out[l].v[static_cast<size_t>((2 % kvs_out[l].ring_cap) * m.cfg.kv_dim() + c)] -= 777.0f;
+    }
+    ssar_block_step_fwd_host(m, r0.data(), L, L - 1, L - 1, 1, 1ull, &L, kvs_out, hd_cmp.data());
+    for (int32_t c = 0; c < D; ++c) assert(std::fabs(hd_ref[c] - hd_cmp[c]) < 1e-6f);
+
+    auto kvs_in = kvs_clean;
+    for (int32_t c = 0; c < m.cfg.kv_dim(); ++c) {
+      kvs_in[l].v[static_cast<size_t>((3 % kvs_in[l].ring_cap) * m.cfg.kv_dim() + c)] += 25.0f;
+    }
+    ssar_block_step_fwd_host(m, r0.data(), L, L - 1, L - 1, 1, 1ull, &L, kvs_in, hd_cmp.data());
+    float diff = 0.0f;
+    for (int32_t c = 0; c < D; ++c) diff += std::fabs(hd_ref[c] - hd_cmp[c]);
+    assert(diff > 1e-3f);
+  }
+
+  // Verify prefix commit layer 0 computes full h_1 feeding layer 1's K/V ring:
+  // perturbing layer 0's KV at q=7 before committing q=8 MUST change layer 1's KV at slot 7!
+  {
+    auto kvs_a = kvs_clean;
+    auto kvs_b = kvs_clean;
+    for (int32_t c = 0; c < m.cfg.kv_dim(); ++c) {
+      kvs_b[0].v[static_cast<size_t>((6 % kvs_b[0].ring_cap) * m.cfg.kv_dim() + c)] += 10.0f;
+    }
+    ssar_prefix_commit_host(m, taps.data() + static_cast<size_t>(L - 1) * f_in,
+                            embs.data() + static_cast<size_t>(ids[L]) * D, L, kvs_a);
+    ssar_prefix_commit_host(m, taps.data() + static_cast<size_t>(L - 1) * f_in,
+                            embs.data() + static_cast<size_t>(ids[L]) * D, L, kvs_b);
+    float l1_kv_diff = 0.0f;
+    const float* k1a = kvs_a[1].read_k(L - 1);
+    const float* k1b = kvs_b[1].read_k(L - 1);
+    for (int32_t c = 0; c < m.cfg.kv_dim(); ++c) l1_kv_diff += std::fabs(k1a[c] - k1b[c]);
+    assert(l1_kv_diff > 1e-3f);
+  }
+
+  // 5. End-to-end 64/64 exact parity (greedy T=0.0 AND Coupled Gumbel-Max T=1.0, partial d2t).
+  auto oracle_logits = [&](int32_t pos, int32_t tok, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(V));
+    for (int32_t v = 0; v < V; ++v) {
+      out[static_cast<size_t>(v)] = std::sin(0.41f * (pos + 1) + 1.07f * (tok + 1) + 0.67f * v) * 3.0f;
+    }
+  };
+  auto oracle_tap = [&](int32_t pos, int32_t tok, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(f_in));
+    for (int32_t i = 0; i < f_in; ++i) {
+      out[static_cast<size_t>(i)] = std::cos(0.23f * (pos + 1) + 0.59f * (tok + 1) + 0.13f * i);
+    }
+  };
+
+  auto run_mode = [&](bool greedy, uint64_t seed) {
+    const std::vector<int32_t> prompt = {1, 3, 5, 7};
+    std::vector<int32_t> base_seq;
+    int32_t cur = prompt.back();
+    int32_t pos = static_cast<int32_t>(prompt.size());
+    std::vector<float> lg;
+    for (int32_t step = 0; step < 64; ++step) {
+      oracle_logits(pos - 1, cur, lg);
+      int32_t next_tok = 0;
+      if (greedy) {
+        next_tok = static_cast<int32_t>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      } else {
+        const float max_l = *std::max_element(lg.begin(), lg.end());
+        double best_z = -1e300;
+        for (int32_t v = 0; v < V; ++v) {
+          const double z = static_cast<double>(lg[v] - max_l) + muse_keyed_gumbel_noise_f64(seed, pos, v);
+          if (z > best_z || (z == best_z && v < next_tok)) { best_z = z; next_tok = v; }
+        }
+      }
+      base_seq.push_back(next_tok);
+      cur = next_tok;
+      ++pos;
+    }
+
+    std::vector<HostKvRing> kvs(2);
+    for (int32_t l = 0; l < 2; ++l) kvs[l].init(m.cfg.swa_window + 64, m.cfg.kv_dim());
+    std::vector<float> tap_prev, tap_cur;
+    oracle_tap(0, prompt[0], tap_prev);
+    for (int32_t q = 1; q < static_cast<int32_t>(prompt.size()); ++q) {
+      ssar_prefix_commit_host(m, tap_prev.data(), embs.data() + static_cast<size_t>(prompt[q]) * D, q, kvs);
+      oracle_tap(q, prompt[q], tap_cur);
+      tap_prev = tap_cur;
+    }
+
+    const auto sched = plan_ar_tree_schedule(1, 32, 5);
+    std::vector<int32_t> tree_seq;
+    cur = base_seq[0];
+    tree_seq.push_back(cur);
+    pos = static_cast<int32_t>(prompt.size()) + 1;
+
+    while (tree_seq.size() < 64u) {
+      const int32_t base_pos = pos - 1;
+      const int32_t kv_base = base_pos - 1;
+      MuseArTreeStateDev st{};
+      MuseTreeVerifyPlanDev vp{};
+      int32_t es_flag = 0;
+      std::vector<float> hc(D), next_h(16 * D);
+      ssar_fuser_fwd(m, tap_prev.data(), 1, hc.data());
+      std::vector<int32_t> cur_toks = {cur}, cur_ropes = {base_pos}, cur_kvs = {kv_base};
+      std::vector<uint64_t> cur_masks = {1ull};
+      std::vector<int32_t> all_ropes(32, base_pos);
+      std::vector<int32_t> tok_out(32, 0), rope_out(32, 0), kv_out(32, 0);
+      std::vector<uint64_t> mask_out(32, 0ull);
+
+      for (int32_t d = 0; d < sched.n_depths; ++d) {
+        const int32_t m_in = sched.input_width[d];
+        std::vector<float> h_draft(static_cast<size_t>(m_in * D));
+        std::vector<float> lq(static_cast<size_t>(m_in * 8));
+        std::vector<int32_t> d_ids(static_cast<size_t>(m_in * 8));
+        for (int32_t ps = 0; ps < m_in; ++ps) {
+          std::vector<float> r_in(D), d_lg(static_cast<size_t>(m.cfg.draft_vocab_size));
+          ssar_fc_in_fwd(m, hc.data() + ps * D, embs.data() + static_cast<size_t>(cur_toks[ps]) * D, d == 0, 1, r_in.data());
+          const int32_t tail_len = (d == 0) ? 1 : st.n_nodes;
+          ssar_block_step_fwd_host(m, r_in.data(), cur_ropes[ps], kv_base, cur_kvs[ps],
+                                   tail_len, cur_masks[ps], all_ropes.data(), kvs, h_draft.data() + ps * D);
+          ssar_draft_logits_fwd_host(m, h_draft.data() + ps * D, 1, d_lg.data());
+          ssar_topk_d2t_host(d_lg.data(), m.d2t.data(), m.cfg.draft_vocab_size, 8,
+                             lq.data() + ps * 8, d_ids.data() + ps * 8);
+        }
+        std::vector<int32_t> nt(16, 0), nr(16, 0), nk(16, 0);
+        std::vector<uint64_t> nm(16, 0ull);
+        MuseArTreeExpandArgs a{};
+        a.anchor_tok = cur; a.base_pos = base_pos; a.kv_pos_bias = -1; a.depth = d;
+        a.m_in = m_in; a.k_top = 8; a.n_expand = sched.expand_count[d];
+        a.max_nodes = 32; a.slot_rows = 32; a.hidden_dim = D; a.vocab_size = V;
+        a.greedy = greedy ? 1 : 0; a.coupled_gumbel = greedy ? 0 : 1;
+        a.early_stop_depth = -1; a.write_verify_meta = (d + 1 == sched.n_depths) ? 1 : 0;
+        a.temperature = 1.0f; a.edge_sigma = 1.0f; a.top_p = 1.0f; a.gumbel_seed = seed;
+        ssar_ar_expand_step_host(a, &st, lq.data(), d_ids.data(), h_draft.data(), next_h.data(),
+                                 nt.data(), nr.data(), nk.data(), nm.data(),
+                                 tok_out.data(), rope_out.data(), kv_out.data(), mask_out.data(), &vp, &es_flag);
+        const int32_t ex = sched.expand_count[d];
+        hc.assign(next_h.begin(), next_h.begin() + static_cast<ptrdiff_t>(ex * D));
+        cur_toks.assign(nt.begin(), nt.begin() + ex);
+        cur_ropes.assign(nr.begin(), nr.begin() + ex);
+        cur_kvs.assign(nk.begin(), nk.begin() + ex);
+        cur_masks.assign(nm.begin(), nm.begin() + ex);
+        for (int32_t u = 0; u < st.n_nodes; ++u) all_ropes[u] = base_pos + st.node_depth[u];
+      }
+
+      MuseTreePlan plan{};
+      plan.n_nodes = vp.n_nodes;
+      plan.base_pos = base_pos;
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        plan.token_ids[u] = vp.token_ids[u];
+        plan.parent_idx[u] = vp.parent[u];
+      }
+      assert(plan.rebuild_metadata() && plan.validate());
+
+      std::vector<int32_t> sp_ids(static_cast<size_t>(plan.n_nodes * V));
+      std::vector<float> sp_lg(static_cast<size_t>(plan.n_nodes * V));
+      std::vector<int32_t> sp_cnt(static_cast<size_t>(plan.n_nodes), V);
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        oracle_logits(plan.logical_pos[u], plan.token_ids[u], lg);
+        for (int32_t v = 0; v < V; ++v) {
+          sp_ids[static_cast<size_t>(u * V + v)] = v;
+          sp_lg[static_cast<size_t>(u * V + v)] = lg[static_cast<size_t>(v)];
+        }
+      }
+      MuseTreeVerifySampling sv{};
+      sv.eos_token_id = arch.eos_token_id;
+      sv.eot_token_id = arch.eot_token_id;
+      sv.max_accept = static_cast<int32_t>(64u - tree_seq.size());
+      sv.temperature = greedy ? 0.0f : 1.0f;
+      sv.top_p = 1.0f;
+      sv.top_k = V;
+      sv.greedy = greedy;
+      sv.coupled_gumbel = !greedy;
+      sv.gumbel_seed = seed;
+      MuseTreeVerifySummary sum{};
+      assert(verify_muse_tree_sparse_host(plan, sp_ids.data(), sp_lg.data(), sp_cnt.data(), V, sv, sum));
+
+      for (int32_t i = 0; i < sum.keep_count; ++i) {
+        const int32_t q = base_pos + i;
+        const int32_t tok_q = (i == 0) ? cur : sum.emitted_tokens[i - 1];
+        ssar_prefix_commit_host(m, tap_prev.data(), embs.data() + static_cast<size_t>(tok_q) * D, q, kvs);
+        oracle_tap(q, tok_q, tap_cur);
+        tap_prev = tap_cur;
+      }
+      for (int32_t i = 0; i < sum.n_sampled && tree_seq.size() < 64u; ++i) {
+        tree_seq.push_back(sum.emitted_tokens[i]);
+      }
+      cur = tree_seq.back();
+      pos = base_pos + sum.keep_count + 1;
+    }
+    assert(tree_seq.size() == 64u);
+    for (size_t i = 0; i < 64u; ++i) assert(tree_seq[i] == base_seq[i]);
+  };
+
+  run_mode(true, 42ull);
+  run_mode(false, 20261225ull);
+
+  std::filesystem::remove(tmp_bf16);
+  std::filesystem::remove(tmp_fq);
+  std::filesystem::remove(tmp_bad);
+  std::printf("[SoloSpecAR] PASS: 2-layer [RoPE=500000, NoPE=0] wire (BF16+FTQ2), dual-ring SWA-6 boundary, 64/64 exact parity (greedy & Coupled Gumbel-Max T=1.0)\n");
+}
+
+void test_wire_vtype_and_expand_nucleus_padding() {
+  const auto arch = make_tiny_arch();
+  const auto m1 = make_tiny_model(arch, 12, false, 909u, 1, {50}, {500000.0f});
+  const auto tmp_ok = std::filesystem::temp_directory_path() / "annul_ssar_test_vtype_ok.gguf";
+  const auto tmp_mut = std::filesystem::temp_directory_path() / "annul_ssar_test_vtype_mut.gguf";
+  write_model_gguf(m1, tmp_ok, false, false);
+
+  auto make_base_builder = [&]() {
+    TestGgufBuilder b;
+    const auto& c = m1.cfg;
+    b.add_str(std::string(kKvArch), std::string(kSoloSpecArArch));
+    b.add_u32(std::string(kKvVersion), kSoloSpecArVersion);
+    std::vector<uint32_t> taps;
+    for (int32_t l : c.tap_layers) taps.push_back(static_cast<uint32_t>(l));
+    b.add_u32_array(std::string(kKvTapLayers), taps);
+    b.add_u32(std::string(kKvFusionDim), static_cast<uint32_t>(c.fusion_dim));
+    b.add_u32(std::string(kKvFcInDim), static_cast<uint32_t>(c.fc_in_dim));
+    b.add_u32(std::string(kKvMlpHidden), static_cast<uint32_t>(c.mlp_hidden));
+    b.add_u32(std::string(kKvInitLayer), static_cast<uint32_t>(c.init_layer));
+    b.add_f32(std::string(kKvRopeTheta), c.rope_theta);
+    b.add_u32(std::string(kKvSwaWindow), static_cast<uint32_t>(c.swa_window));
+    b.add_f32(std::string(kKvQkScale), c.qk_scale_factor);
+    b.add_f32(std::string(kKvRmsNormEps), c.rms_norm_eps);
+    b.add_f32(std::string(kKvPostNormEps), c.post_norm_eps);
+    b.add_u32(std::string(kKvDraftVocab), static_cast<uint32_t>(c.draft_vocab_size));
+    b.add_u32(std::string(kKvNumHeads), static_cast<uint32_t>(c.num_attention_heads));
+    b.add_u32(std::string(kKvNumKvHeads), static_cast<uint32_t>(c.num_key_value_heads));
+    b.add_u32(std::string(kKvHeadDim), static_cast<uint32_t>(c.head_dim));
+    b.add_f32(std::string(kKvOutputMult), c.output_multiplier);
+    b.add_f32(std::string(kKvSoftcap), c.final_logit_softcapping);
+    return b;
+  };
+
+  std::string err;
+  SoloSpecArHostModel bad_m{};
+
+  // 1a. Empty U32Array `solospec_ar.init_layers` MUST be rejected even when scalar `init_layer` exists.
+  {
+    auto b = make_base_builder();
+    b.add_u32_array(std::string(kKvInitLayers), {});
+    b.write_to(tmp_mut);
+    assert(!load_solospec_ar_host_gguf(tmp_mut.string(), arch, bad_m, err));
+  }
+  // 1b. Empty F32Array `solospec_ar.layer_rope_theta` MUST be rejected even when scalar `rope_theta` exists.
+  {
+    auto b = make_base_builder();
+    b.add_f32_array(std::string(kKvLayerRopeTheta), {});
+    b.write_to(tmp_mut);
+    assert(!load_solospec_ar_host_gguf(tmp_mut.string(), arch, bad_m, err));
+  }
+  // 1c. Wrong vtype (I32 instead of U32/U64) on optional `solospec_ar.num_layers` MUST NOT silently default to 1.
+  {
+    auto b = make_base_builder();
+    b.add_i32(std::string(kKvNumLayers), 2);
+    b.write_to(tmp_mut);
+    assert(!load_solospec_ar_host_gguf(tmp_mut.string(), arch, bad_m, err));
+  }
+  // 1d. Wrong array element vtype (F32Array on `init_layers` or U32Array on `layer_rope_theta`) MUST be rejected.
+  {
+    auto b = make_base_builder();
+    b.add_f32_array(std::string(kKvInitLayers), {50.0f});
+    b.write_to(tmp_mut);
+    assert(!load_solospec_ar_host_gguf(tmp_mut.string(), arch, bad_m, err));
+
+    auto b2 = make_base_builder();
+    b2.add_u32_array(std::string(kKvLayerRopeTheta), {500000u});
+    b2.write_to(tmp_mut);
+    assert(!load_solospec_ar_host_gguf(tmp_mut.string(), arch, bad_m, err));
+  }
+
+  std::filesystem::remove(tmp_ok);
+  std::filesystem::remove(tmp_mut);
+
+  // 2. Nucleus pruning (`eff_expand < n_expand` under Coupled Gumbel `min_p = 0.01f`) must safely pad
+  //    inactive next-depth rows `[eff_expand .. n_expand)` into spare ring slot `base_pos + kv_pos_bias + max_nodes`.
+  {
+    constexpr int32_t D = 16;
+    constexpr int32_t kTop = 8;
+    constexpr int32_t nExpand = 4;
+    constexpr int32_t maxNodes = 32;
+    constexpr int32_t basePos = 10;
+    constexpr int32_t kvBias = -1;
+    constexpr int32_t anchorTok = 7;
+
+    MuseArTreeStateDev st{};
+    MuseArTreeExpandArgs a{};
+    a.anchor_tok = anchorTok;
+    a.base_pos = basePos;
+    a.kv_pos_bias = kvBias;
+    a.depth = 0;
+    a.m_in = 1;
+    a.k_top = kTop;
+    a.n_expand = nExpand;
+    a.max_nodes = maxNodes;
+    a.slot_rows = maxNodes;
+    a.hidden_dim = D;
+    a.vocab_size = 32;
+    a.greedy = 0;
+    a.coupled_gumbel = 1;
+    a.early_stop_depth = -1;
+    a.write_verify_meta = 0;
+    a.temperature = 1.0f;
+    a.edge_sigma = 1.0f;
+    a.top_p = 1.0f;
+    a.min_p = 0.01f;
+    a.gumbel_seed = 12345ull;
+
+    // Only 1 candidate survives `min_p = 0.01` (`exp(-20) << 0.01 * exp(-0.0001)`), so `eff_expand == 1 < 4`.
+    std::vector<float> lq(kTop, -20.0f);
+    lq[0] = -0.0001f;
+    std::vector<int32_t> ids = {5, 6, 8, 9, 10, 11, 12, 13};
+    std::vector<float> h_in(D, 1.25f);
+    std::vector<float> next_h(static_cast<size_t>(nExpand * D), std::numeric_limits<float>::quiet_NaN());
+    std::vector<int32_t> nt(nExpand, -999), nr(nExpand, -999), nk(nExpand, 0);
+    std::vector<uint64_t> nm(nExpand, 0xdeadbeefull);
+
+    ssar_ar_expand_step_host(a, &st, lq.data(), ids.data(), h_in.data(), next_h.data(),
+                             nt.data(), nr.data(), nk.data(), nm.data(),
+                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    assert(st.n_nodes == 2);
+    assert(nt[0] == 5 && nr[0] == basePos + 1 && nk[0] == basePos + kvBias + 1 && nm[0] == 3ull);
+    for (int32_t c = 0; c < D; ++c) assert(next_h[static_cast<size_t>(c)] == 1.25f);
+
+    const int32_t expected_pad_kv = basePos + kvBias + maxNodes;  // 41, disjoint from prefix [4..8] & tree [9..40]
+    for (int32_t j = 1; j < nExpand; ++j) {
+      assert(nt[static_cast<size_t>(j)] == anchorTok);
+      assert(nr[static_cast<size_t>(j)] == basePos + 1);
+      assert(nk[static_cast<size_t>(j)] == expected_pad_kv);
+      assert(nm[static_cast<size_t>(j)] == 1ull);
+      for (int32_t c = 0; c < D; ++c) {
+        const float v = next_h[static_cast<size_t>(j * D + c)];
+        assert(!std::isnan(v) && v == 0.0f);
+      }
+    }
+  }
+  std::printf("[SoloSpecAR] PASS: empty-array/wrong-vtype GGUF rejection & nucleus-pruned AR expand padding\n");
+}
+
 }  // namespace
 
 int main() {
@@ -945,6 +1446,8 @@ int main() {
   test_schedules_expand_gumbel_and_early_stop();
   test_end_to_end_64_parity();
   test_fuser_last_tap_skip_and_nope();
+  test_two_layer_rope_nope_wire_and_64_parity();
+  test_wire_vtype_and_expand_nucleus_padding();
   std::printf("[SoloSpecAR] ALL TESTS PASSED\n");
   return 0;
 }
