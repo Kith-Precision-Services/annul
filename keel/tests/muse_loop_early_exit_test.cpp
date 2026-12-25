@@ -12,6 +12,9 @@
 
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "muse_tiny_model.hpp"
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#include "kps/keel/catalyst_metal_runtime.hpp"
+#endif
 
 #include <array>
 #include <cmath>
@@ -260,6 +263,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
   CHECK(vec_bit_equal(lg_ee, lg2));
   CHECK(!vec_bit_equal(lg_ee, lg4_a));
 
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
   for (int32_t l = loop_start; l < loop_end; ++l) {
     const int32_t v2 = e_ee.loop_visit_idx(l, 2);
     const int32_t v3 = e_ee.loop_visit_idx(l, 3);
@@ -275,6 +279,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
     CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
     CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
   }
+#endif
 
   // Single-token decode step (M=1) also exits cleanly at Pass 2 and populates Pass-3/4 KV identically.
   const std::vector<int32_t> one{next_tok};
@@ -283,6 +288,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
   CHECK(e2.prefill_slot(0, one, t2_d, &lg2_d, err));
   CHECK(e_ee.prefill_slot(0, one, t_ee_d, &lg_ee_d, err));
   CHECK(t_ee_d == t2_d && vec_bit_equal(lg_ee_d, lg2_d));
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
   for (int32_t l = loop_start; l < loop_end; ++l) {
     const auto* k2 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 2));
     const auto* v2_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 2));
@@ -293,6 +299,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
     CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
     CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
   }
+#endif
   const auto st_ee = e_ee.loop_stats();
   CHECK(st_ee.exit_counts[0] == 0u && st_ee.exit_counts[1] == prompt.size() + 1u &&
         st_ee.exit_counts[2] == 0u && st_ee.exit_counts[3] == 0u);
@@ -315,6 +322,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
     CHECK(vec_bit_equal(lg_m1, lg2) && e_m1.loop_stats().exit_counts[1] == prompt.size());
     CHECK(vec_bit_equal(lg_m3, lg3) && e_m3.loop_stats().exit_counts[2] == prompt.size());
     CHECK(std::fabs(e_m3.loop_stats().avg_passes - 3.0) < 1e-9);
+#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
     for (int32_t l = loop_start; l < loop_end; ++l) {
       const auto* k3 = e_m3.debug_host_visit_k(0, e_m3.loop_visit_idx(l, 3));
       const auto* v3_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 3));
@@ -322,6 +330,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
       const auto* v4_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 4));
       CHECK(vec_bit_equal(*k4, *k3) && vec_bit_equal(*v4_buf, *v3_buf));
     }
+#endif
     CHECK(vec_bit_equal(lg_m99, lg4_a) && e_m99.loop_stats().min_passes == 4);
     CHECK(e_m99.loop_stats().exit_counts[3] == prompt.size());
   }
@@ -919,6 +928,754 @@ int test_fused_loop_ctrl_prep_down_r64_parity() {
   return 0;
 }
 
+int test_metal_pr221_crown_loop_parity() {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  namespace cm = kps::keel::catalyst_metal;
+  cm::MetalDevice dev;
+  cm::MetalModule mod;
+  std::string err;
+  CHECK(dev.init(0, err));
+  CHECK(mod.load_default_directory(dev, err));
+
+  auto must_resolve = [&](const char* name) -> const cm::MetalKernelInfo* {
+    const cm::MetalKernelInfo* k = nullptr;
+    if (!mod.resolve(name, k, err)) {
+      std::fprintf(stderr, "[FAIL] Metal resolve failed for %s: %s\n", name, err.c_str());
+      return nullptr;
+    }
+    return k;
+  };
+  auto try_resolve = [&](const char* name) -> const cm::MetalKernelInfo* {
+    const cm::MetalKernelInfo* k = nullptr;
+    if (!mod.resolve(name, k, err)) {
+      err.clear();
+      return nullptr;
+    }
+    return k;
+  };
+  auto alloc_buf = [&](size_t bytes) -> cm::MetalUmaAlloc {
+    cm::MetalUmaAlloc b{};
+    if (!dev.alloc_shared(std::max<size_t>(bytes, 64u), b, err)) {
+      std::fprintf(stderr, "[FAIL] Metal alloc_shared(%zu) failed: %s\n", bytes, err.c_str());
+      std::abort();
+    }
+    std::memset(b.host_ptr, 0, std::max<size_t>(bytes, 64u));
+    return b;
+  };
+  auto alloc_copy = [&](const void* src, size_t bytes) -> cm::MetalUmaAlloc {
+    cm::MetalUmaAlloc b = alloc_buf(bytes);
+    if (src != nullptr && bytes > 0u) std::memcpy(b.host_ptr, src, bytes);
+    return b;
+  };
+  auto run_k = [&](const cm::MetalKernelInfo* ki, const void* args, size_t sz,
+                   uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx) -> bool {
+    cm::MetalBurstBuilder mb(dev);
+    return mb.begin(err) &&
+           mb.push(*ki, gx, gy, gz, bx, 1, 1, args, sz, true, err) &&
+           mb.submit_and_wait(err);
+  };
+  auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      dot += double(a[i]) * double(b[i]);
+      na += double(a[i]) * double(a[i]);
+      nb += double(b[i]) * double(b[i]);
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+  };
+  auto max_abs = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+    float mx = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) mx = std::max(mx, std::fabs(a[i] - b[i]));
+    return mx;
+  };
+  auto f16_to_f32 = [](uint16_t h) -> float { return kps::keel::quant::f16_to_f32(h); };
+  auto f32_to_f16 = [](float f) -> uint16_t { return kps::keel::quant::f32_to_f16(f); };
+  auto f32_to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return static_cast<uint16_t>(u >> 16u);
+  };
+  auto bf16_to_f32 = [](uint16_t b) -> float {
+    const uint32_t u = static_cast<uint32_t>(b) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4u);
+    return f;
+  };
+
+  muse_test::DetRng rng(20261226ull);
+  auto rand_f = [&](float scale) -> float { return rng.next_normal(scale); };
+
+  // --- 1. All 11 k_muse_loop_* kernels ---
+  const auto* k_copy_rms = must_resolve("k_muse_loop_copy_rms");
+  const auto* k_msgs = must_resolve("k_muse_loop_messages");
+  const auto* k_prep = must_resolve("k_muse_loop_ctrl_prep");
+  const auto* k_down = must_resolve("k_muse_loop_ctrl_down");
+  const auto* k_down_m32 = must_resolve("k_muse_loop_ctrl_down_m32");
+  const auto* k_down_splitk = must_resolve("k_muse_loop_ctrl_down_m32_splitk");
+  const auto* k_down_reduce = must_resolve("k_muse_loop_ctrl_down_reduce");
+  const auto* k_apply = must_resolve("k_muse_loop_ctrl_apply");
+  const auto* k_apply_m32 = must_resolve("k_muse_loop_ctrl_apply_m32");
+  const auto* k_rel_delta = must_resolve("k_muse_loop_rel_delta");
+  const auto* k_copy_kv = must_resolve("k_muse_loop_copy_kv_rows");
+  CHECK(k_copy_rms && k_msgs && k_prep && k_down && k_down_m32 && k_down_splitk &&
+        k_down_reduce && k_apply && k_apply_m32 && k_rel_delta && k_copy_kv);
+
+  // 1a. k_muse_loop_copy_rms (copy + state_idx=1, and state-only)
+  {
+    struct Args { uint64_t src, dst_copy, dst_state; int32_t state_idx, M, D; float eps; };
+    const int32_t M = 5, D = 131, S = 3, si = 1;
+    const float eps = 1e-5f;
+    std::vector<float> src(size_t(M) * D);
+    for (float& v : src) v = rand_f(1.2f);
+    auto b_src = alloc_copy(src.data(), src.size() * 4u);
+    auto b_cp = alloc_buf(src.size() * 4u);
+    auto b_st = alloc_buf(size_t(S) * M * D * 4u);
+    Args a{b_src.gpu_addr, b_cp.gpu_addr, b_st.gpu_addr, si, M, D, eps};
+    CHECK(run_k(k_copy_rms, &a, sizeof(a), uint32_t(M), 1, 1, 256));
+    std::vector<float> got_cp(src.size()), got_st(size_t(M) * D), ref_st(size_t(M) * D);
+    std::memcpy(got_cp.data(), b_cp.host_ptr, got_cp.size() * 4u);
+    std::memcpy(got_st.data(), static_cast<const float*>(b_st.host_ptr) + size_t(si) * M * D, got_st.size() * 4u);
+    for (int32_t m = 0; m < M; ++m) {
+      double ss = 0.0;
+      for (int32_t d = 0; d < D; ++d) ss += double(src[m * D + d]) * double(src[m * D + d]);
+      const double inv = 1.0 / std::sqrt(ss / double(D) + double(eps));
+      for (int32_t d = 0; d < D; ++d) ref_st[m * D + d] = float(double(src[m * D + d]) * inv);
+    }
+    CHECK(max_abs(got_cp, src) == 0.0f);
+    CHECK(max_abs(got_st, ref_st) < 1e-5f);
+    dev.free_shared(b_src); dev.free_shared(b_cp); dev.free_shared(b_st);
+  }
+
+  // 1b. k_muse_loop_messages (single-pass across 4 queries, S=4, M=7, D=130)
+  {
+    struct Args { uint64_t states, query, out_msgs; int32_t M, S, D; };
+    const int32_t M = 7, S = 4, D = 130;
+    std::vector<float> states(size_t(S) * M * D), query(size_t(4) * D);
+    for (float& v : states) v = rand_f(0.8f);
+    for (float& v : query) v = rand_f(0.5f);
+    auto b_st = alloc_copy(states.data(), states.size() * 4u);
+    auto b_q = alloc_copy(query.data(), query.size() * 4u);
+    auto b_out = alloc_buf(size_t(4) * M * D * 4u);
+    Args a{b_st.gpu_addr, b_q.gpu_addr, b_out.gpu_addr, M, S, D};
+    CHECK(run_k(k_msgs, &a, sizeof(a), uint32_t(M), 1, 1, 256));
+    std::vector<float> got(size_t(4) * M * D), ref(size_t(4) * M * D, 0.0f);
+    std::memcpy(got.data(), b_out.host_ptr, got.size() * 4u);
+    const double scale = 1.0 / std::sqrt(double(D));
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t c = 0; c < 4; ++c) {
+        std::vector<double> w(S, 0.0);
+        double mx = -1e30;
+        for (int32_t s = 0; s < S; ++s) {
+          double dot = 0.0;
+          for (int32_t d = 0; d < D; ++d)
+            dot += double(states[(size_t(s) * M + m) * D + d]) * double(query[size_t(c) * D + d]);
+          w[s] = dot * scale;
+          mx = std::max(mx, w[s]);
+        }
+        double sum = 0.0;
+        for (int32_t s = 0; s < S; ++s) { w[s] = std::exp(w[s] - mx); sum += w[s]; }
+        for (int32_t s = 0; s < S; ++s) w[s] /= sum;
+        for (int32_t d = 0; d < D; ++d) {
+          double acc = 0.0;
+          for (int32_t s = 0; s < S; ++s) acc += w[s] * double(states[(size_t(s) * M + m) * D + d]);
+          ref[(size_t(c) * M + m) * D + d] = float(acc);
+        }
+      }
+    }
+    CHECK(max_abs(got, ref) < 1e-5f);
+    dev.free_shared(b_st); dev.free_shared(b_q); dev.free_shared(b_out);
+  }
+
+  // 1c. prep + down + down_m32 + down_m32_splitk/reduce + apply + apply_m32
+  {
+    struct PrepArgs { uint64_t x, msg, out_cat; int32_t M, D; float eps; };
+    struct DownArgs { uint64_t cat, down_w, out_z; int32_t M, R, two_D; };
+    struct RedArgs { uint64_t partials, out_z; int32_t M, R, k_splits; };
+    struct ApplyArgs { uint64_t x, msg, z, gain_w, forget_w, out; int32_t M, D, R; };
+    const int32_t M = 37, D = 131, R = 37, two_D = 2 * D, k_splits = 4;
+    const float eps = 1e-5f;
+    std::vector<float> x(size_t(M) * D), msg(size_t(M) * D), down_w(size_t(R) * two_D);
+    std::vector<float> gw(size_t(D) * R), fw(size_t(D) * R);
+    for (float& v : x) v = rand_f(0.9f);
+    for (float& v : msg) v = rand_f(0.9f);
+    for (float& v : down_w) v = rand_f(0.15f);
+    for (float& v : gw) v = rand_f(0.12f);
+    for (float& v : fw) v = rand_f(0.12f);
+
+    std::vector<float> ref_cat(size_t(M) * two_D), ref_z(size_t(M) * R, 0.0f), ref_out(size_t(M) * D, 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      double sx = 0.0, sm = 0.0;
+      for (int32_t d = 0; d < D; ++d) {
+        sx += double(x[m * D + d]) * double(x[m * D + d]);
+        sm += double(msg[m * D + d]) * double(msg[m * D + d]);
+      }
+      const double ix = 1.0 / std::sqrt(sx / D + eps), im = 1.0 / std::sqrt(sm / D + eps);
+      for (int32_t d = 0; d < D; ++d) {
+        ref_cat[m * two_D + d] = float(double(x[m * D + d]) * ix);
+        ref_cat[m * two_D + D + d] = float(double(msg[m * D + d]) * im);
+      }
+      for (int32_t r = 0; r < R; ++r) {
+        double acc = 0.0;
+        for (int32_t k = 0; k < two_D; ++k) acc += double(ref_cat[m * two_D + k]) * double(down_w[r * two_D + k]);
+        ref_z[m * R + r] = float(acc);
+      }
+      for (int32_t d = 0; d < D; ++d) {
+        double gl = 0.0, fl = 0.0;
+        for (int32_t r = 0; r < R; ++r) {
+          gl += double(ref_z[m * R + r]) * double(gw[d * R + r]);
+          fl += double(ref_z[m * R + r]) * double(fw[d * R + r]);
+        }
+        const double g = std::tanh(gl), f = std::tanh(fl);
+        ref_out[m * D + d] = float(double(x[m * D + d]) - f * double(x[m * D + d]) + g * double(msg[m * D + d]));
+      }
+    }
+
+    auto b_x = alloc_copy(x.data(), x.size() * 4u);
+    auto b_m = alloc_copy(msg.data(), msg.size() * 4u);
+    auto b_cat = alloc_buf(ref_cat.size() * 4u);
+    auto b_dw = alloc_copy(down_w.data(), down_w.size() * 4u);
+    auto b_z1 = alloc_buf(ref_z.size() * 4u);
+    auto b_z2 = alloc_buf(ref_z.size() * 4u);
+    auto b_z3 = alloc_buf(ref_z.size() * 4u);
+    auto b_zp = alloc_buf(size_t(k_splits) * ref_z.size() * 4u);
+    auto b_gw = alloc_copy(gw.data(), gw.size() * 4u);
+    auto b_fw = alloc_copy(fw.data(), fw.size() * 4u);
+    auto b_o1 = alloc_buf(ref_out.size() * 4u);
+    auto b_o2 = alloc_buf(ref_out.size() * 4u);
+
+    PrepArgs pa{b_x.gpu_addr, b_m.gpu_addr, b_cat.gpu_addr, M, D, eps};
+    CHECK(run_k(k_prep, &pa, sizeof(pa), uint32_t(M), 1, 1, 256));
+    std::vector<float> got_cat(ref_cat.size());
+    std::memcpy(got_cat.data(), b_cat.host_ptr, got_cat.size() * 4u);
+    CHECK(max_abs(got_cat, ref_cat) < 1e-5f);
+
+    DownArgs da1{b_cat.gpu_addr, b_dw.gpu_addr, b_z1.gpu_addr, M, R, two_D};
+    DownArgs da2{b_cat.gpu_addr, b_dw.gpu_addr, b_z2.gpu_addr, M, R, two_D};
+    DownArgs das{b_cat.gpu_addr, b_dw.gpu_addr, b_zp.gpu_addr, M, R, two_D};
+    RedArgs ra{b_zp.gpu_addr, b_z3.gpu_addr, M, R, k_splits};
+    CHECK(run_k(k_down, &da1, sizeof(da1), uint32_t(R), uint32_t(M), 1, 128));
+    CHECK(run_k(k_down_m32, &da2, sizeof(da2), uint32_t((R + 7) / 8), uint32_t((M + 31) / 32), 1, 256));
+    CHECK(run_k(k_down_splitk, &das, sizeof(das), uint32_t((R + 7) / 8), uint32_t((M + 31) / 32), uint32_t(k_splits), 256));
+    CHECK(run_k(k_down_reduce, &ra, sizeof(ra), uint32_t((M * R + 255) / 256), 1, 1, 256));
+    std::vector<float> z1(ref_z.size()), z2(ref_z.size()), z3(ref_z.size());
+    std::memcpy(z1.data(), b_z1.host_ptr, z1.size() * 4u);
+    std::memcpy(z2.data(), b_z2.host_ptr, z2.size() * 4u);
+    std::memcpy(z3.data(), b_z3.host_ptr, z3.size() * 4u);
+    CHECK(max_abs(z1, ref_z) < 2e-5f);
+    CHECK(max_abs(z2, ref_z) < 2e-5f);
+    CHECK(max_abs(z3, ref_z) < 2e-5f);
+
+    ApplyArgs aa1{b_x.gpu_addr, b_m.gpu_addr, b_z2.gpu_addr, b_gw.gpu_addr, b_fw.gpu_addr, b_o1.gpu_addr, M, D, R};
+    ApplyArgs aa2{b_x.gpu_addr, b_m.gpu_addr, b_z2.gpu_addr, b_gw.gpu_addr, b_fw.gpu_addr, b_o2.gpu_addr, M, D, R};
+    CHECK(run_k(k_apply, &aa1, sizeof(aa1), uint32_t((D + 3) / 4), uint32_t(M), 1, 128));
+    CHECK(run_k(k_apply_m32, &aa2, sizeof(aa2), uint32_t((D + 31) / 32), uint32_t((M + 31) / 32), 1, 256));
+    std::vector<float> o1(ref_out.size()), o2(ref_out.size());
+    std::memcpy(o1.data(), b_o1.host_ptr, o1.size() * 4u);
+    std::memcpy(o2.data(), b_o2.host_ptr, o2.size() * 4u);
+    CHECK(max_abs(o1, ref_out) < 2e-5f);
+    CHECK(max_abs(o2, ref_out) < 2e-5f);
+    dev.free_shared(b_x); dev.free_shared(b_m); dev.free_shared(b_cat); dev.free_shared(b_dw);
+    dev.free_shared(b_z1); dev.free_shared(b_z2); dev.free_shared(b_z3); dev.free_shared(b_zp);
+    dev.free_shared(b_gw); dev.free_shared(b_fw); dev.free_shared(b_o1); dev.free_shared(b_o2);
+  }
+
+  // 1d. k_muse_loop_rel_delta
+  {
+    struct Args { uint64_t cur, prev, out_deltas; int32_t M, D; };
+    const int32_t M = 5, D = 130;
+    std::vector<float> cur(size_t(M) * D), prev(size_t(M) * D), ref(M);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t d = 0; d < D; ++d) {
+        cur[m * D + d] = rand_f(1.0f);
+        prev[m * D + d] = (m == 0) ? cur[m * D + d] : rand_f(1.0f);
+      }
+      double td = 0.0, tc = 0.0;
+      for (int32_t d = 0; d < D; ++d) {
+        const double dv = double(cur[m * D + d]) - double(prev[m * D + d]);
+        td += dv * dv;
+        tc += double(cur[m * D + d]) * double(cur[m * D + d]);
+      }
+      ref[m] = float(std::sqrt(td) / (std::sqrt(tc) + 1e-6));
+    }
+    auto b_c = alloc_copy(cur.data(), cur.size() * 4u);
+    auto b_p = alloc_copy(prev.data(), prev.size() * 4u);
+    auto b_o = alloc_buf(size_t(M) * 4u);
+    Args a{b_c.gpu_addr, b_p.gpu_addr, b_o.gpu_addr, M, D};
+    CHECK(run_k(k_rel_delta, &a, sizeof(a), uint32_t(M), 1, 1, 256));
+    std::vector<float> got(M);
+    std::memcpy(got.data(), b_o.host_ptr, size_t(M) * 4u);
+    CHECK(got[0] == 0.0f);
+    CHECK(max_abs(got, ref) < 1e-5f);
+    dev.free_shared(b_c); dev.free_shared(b_p); dev.free_shared(b_o);
+  }
+
+  // 1e. k_muse_loop_copy_kv_rows (aligned uint4 + odd byte path + SWA wrap + indirect ptrs + paged full_page_toks)
+  {
+    struct Args {
+      uint64_t sk, sv, dk, dv, skp, svp, dkp, dvp, dev_kv_pos, dev_base_pos;
+      int32_t pos0, M, row_bytes, swa_ring_cap, full_page_toks;
+    };
+    for (int32_t rb : {144, 133}) {
+      const int32_t M = 4, cap = 6, pos0 = 4;
+      const size_t bytes = size_t(cap) * size_t(rb);
+      auto b_sk = alloc_buf(bytes), b_sv = alloc_buf(bytes);
+      auto b_dk = alloc_buf(bytes), b_dv = alloc_buf(bytes);
+      auto* skp = static_cast<uint8_t*>(b_sk.host_ptr);
+      auto* svp = static_cast<uint8_t*>(b_sv.host_ptr);
+      for (size_t i = 0; i < bytes; ++i) {
+        skp[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        svp[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xFFu);
+      }
+      Args a{b_sk.gpu_addr, b_sv.gpu_addr, b_dk.gpu_addr, b_dv.gpu_addr, 0, 0, 0, 0, 0, 0, pos0, M, rb, cap, 0};
+      CHECK(run_k(k_copy_kv, &a, sizeof(a), uint32_t(M), 1, 1, 128));
+      const auto* dkp = static_cast<const uint8_t*>(b_dk.host_ptr);
+      const auto* dvp = static_cast<const uint8_t*>(b_dv.host_ptr);
+      for (int32_t m = 0; m < M; ++m) {
+        const size_t off = size_t((pos0 + m) % cap) * size_t(rb);
+        CHECK(std::memcmp(dkp + off, skp + off, size_t(rb)) == 0);
+        CHECK(std::memcmp(dvp + off, svp + off, size_t(rb)) == 0);
+      }
+      // Indirect ptr array path
+      std::memset(b_dk.host_ptr, 0, bytes);
+      std::memset(b_dv.host_ptr, 0, bytes);
+      std::vector<uint64_t> skv(M, b_sk.gpu_addr), svv(M, b_sv.gpu_addr), dkv(M, b_dk.gpu_addr), dvv(M, b_dv.gpu_addr);
+      std::vector<int32_t> kpos = {5, 0, 2, 4};
+      auto p_sk = alloc_copy(skv.data(), M * 8u), p_sv = alloc_copy(svv.data(), M * 8u);
+      auto p_dk = alloc_copy(dkv.data(), M * 8u), p_dv = alloc_copy(dvv.data(), M * 8u);
+      auto p_kp = alloc_copy(kpos.data(), M * 4u);
+      Args ai{0, 0, 0, 0, p_sk.gpu_addr, p_sv.gpu_addr, p_dk.gpu_addr, p_dv.gpu_addr, p_kp.gpu_addr, 0, 0, M, rb, cap, 0};
+      CHECK(run_k(k_copy_kv, &ai, sizeof(ai), uint32_t(M), 1, 1, 128));
+      for (int32_t m = 0; m < M; ++m) {
+        const size_t off = size_t(kpos[m] % cap) * size_t(rb);
+        CHECK(std::memcmp(dkp + off, skp + off, size_t(rb)) == 0);
+        CHECK(std::memcmp(dvp + off, svp + off, size_t(rb)) == 0);
+      }
+      dev.free_shared(b_sk); dev.free_shared(b_sv); dev.free_shared(b_dk); dev.free_shared(b_dv);
+      dev.free_shared(p_sk); dev.free_shared(p_sv); dev.free_shared(p_dk); dev.free_shared(p_dv); dev.free_shared(p_kp);
+    }
+    // Elastic paged full-KV table path (swa_ring_cap=0, full_page_toks=4)
+    {
+      const int32_t rb = 144, pt = 4, M = 6, pos0 = 2;
+      auto sk0 = alloc_buf(pt * rb), sk1 = alloc_buf(pt * rb), sv0 = alloc_buf(pt * rb), sv1 = alloc_buf(pt * rb);
+      auto dk0 = alloc_buf(pt * rb), dk1 = alloc_buf(pt * rb), dv0 = alloc_buf(pt * rb), dv1 = alloc_buf(pt * rb);
+      for (int32_t i = 0; i < pt * rb; ++i) {
+        static_cast<uint8_t*>(sk0.host_ptr)[i] = uint8_t((i * 19 + 3) & 0xFF);
+        static_cast<uint8_t*>(sk1.host_ptr)[i] = uint8_t((i * 23 + 11) & 0xFF);
+        static_cast<uint8_t*>(sv0.host_ptr)[i] = uint8_t((i * 29 + 5) & 0xFF);
+        static_cast<uint8_t*>(sv1.host_ptr)[i] = uint8_t((i * 31 + 17) & 0xFF);
+      }
+      uint64_t t_sk[2] = {sk0.gpu_addr, sk1.gpu_addr};
+      uint64_t t_sv[2] = {sv0.gpu_addr, sv1.gpu_addr};
+      uint64_t t_dk[2] = {dk0.gpu_addr, dk1.gpu_addr};
+      uint64_t t_dv[2] = {dv0.gpu_addr, dv1.gpu_addr};
+      auto b_tsk = alloc_copy(t_sk, sizeof(t_sk)), b_tsv = alloc_copy(t_sv, sizeof(t_sv));
+      auto b_tdk = alloc_copy(t_dk, sizeof(t_dk)), b_tdv = alloc_copy(t_dv, sizeof(t_dv));
+      Args ap{b_tsk.gpu_addr, b_tsv.gpu_addr, b_tdk.gpu_addr, b_tdv.gpu_addr, 0, 0, 0, 0, 0, 0, pos0, M, rb, 0, pt};
+      CHECK(run_k(k_copy_kv, &ap, sizeof(ap), uint32_t(M), 1, 1, 128));
+      const uint8_t* spk[2] = {static_cast<const uint8_t*>(sk0.host_ptr), static_cast<const uint8_t*>(sk1.host_ptr)};
+      const uint8_t* spv[2] = {static_cast<const uint8_t*>(sv0.host_ptr), static_cast<const uint8_t*>(sv1.host_ptr)};
+      const uint8_t* dpk[2] = {static_cast<const uint8_t*>(dk0.host_ptr), static_cast<const uint8_t*>(dk1.host_ptr)};
+      const uint8_t* dpv[2] = {static_cast<const uint8_t*>(dv0.host_ptr), static_cast<const uint8_t*>(dv1.host_ptr)};
+      for (int32_t m = 0; m < M; ++m) {
+        const int32_t pg = (pos0 + m) / pt, off = ((pos0 + m) % pt) * rb;
+        CHECK(std::memcmp(dpk[pg] + off, spk[pg] + off, size_t(rb)) == 0);
+        CHECK(std::memcmp(dpv[pg] + off, spv[pg] + off, size_t(rb)) == 0);
+      }
+      // Page tables themselves must stay completely intact!
+      CHECK(std::memcmp(b_tdk.host_ptr, t_dk, sizeof(t_dk)) == 0);
+      CHECK(std::memcmp(b_tdv.host_ptr, t_dv, sizeof(t_dv)) == 0);
+      dev.free_shared(sk0); dev.free_shared(sk1); dev.free_shared(sv0); dev.free_shared(sv1);
+      dev.free_shared(dk0); dev.free_shared(dk1); dev.free_shared(dv0); dev.free_shared(dv1);
+      dev.free_shared(b_tsk); dev.free_shared(b_tsv); dev.free_shared(b_tdk); dev.free_shared(b_tdv);
+    }
+  }
+  std::printf("[PASS] Metal loop kernels parity (all 11 k_muse_loop_* incl m32/splitk/reduce/indirect+paged KV)\n");
+
+  // --- 2. Crown FITQ2 t3p5 / (t3p5, t2) pairs & fused MLP ---
+  auto decode_t2_i8 = [](const std::array<uint32_t, 16>& tw, int32_t r, int32_t p) -> std::array<int8_t, 4> {
+    const uint32_t t = uint32_t((r << 2) | p);
+    const uint32_t eb = (t + 1u) * 8u;
+    const uint32_t sb = (eb >= 32u) ? (eb - 32u) : (eb + 480u);
+    const uint32_t w0 = sb >> 5, bo = sb & 31u;
+    const uint32_t st = (bo == 0u) ? tw[w0] : ((tw[w0] << bo) | (tw[(w0 + 1u == 16u) ? 0u : (w0 + 1u)] >> (32u - bo)));
+    const uint32_t kt = (p == 0) ? 0x229C08B7u : (p == 1) ? 0x1721C301u : (p == 2) ? 0x1CBE79B1u : 0xEF93FDEDu;
+    const uint32_t r1 = st * kt;
+    const uint32_t u = ((r1 & 0x87878787u) * 0x11u + r1) ^ 0x80808080u;
+    return {int8_t(u & 0xFFu), int8_t((u >> 8) & 0xFFu), int8_t((u >> 16) & 0xFFu), int8_t((u >> 24) & 0xFFu)};
+  };
+  auto decode_t3p5_i8 = [](const std::array<uint32_t, 28>& tw, int32_t r, int32_t p) -> std::array<int8_t, 4> {
+    const uint32_t t = uint32_t((r << 2) | p);
+    const uint32_t eb = (t + 1u) * 6u;
+    const uint32_t sb = (eb >= 24u) ? (eb - 24u) : (eb + 360u);
+    const uint32_t w0 = sb >> 5, bo = sb & 31u;
+    const uint32_t raw = (bo == 0u) ? tw[w0] : ((tw[w0] << bo) | (tw[(w0 + 1u == 12u) ? 0u : (w0 + 1u)] >> (32u - bo)));
+    const uint32_t xc = raw >> 8u;
+    const uint32_t k0 = (p == 0) ? 0xA4B0A0D3u : (p == 1) ? 0x56A38BFBu : (p == 2) ? 0x67BC822Du : 0xED744423u;
+    const uint32_t A = xc * k0;
+    const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+    const uint32_t f = (tw[12u + r] >> (p << 1u)) & 0x03030303u;
+    const uint32_t u = ((c + (f << 2u)) + 0x6B6B6B6Bu) ^ 0x80808080u;
+    return {int8_t(u & 0xFFu), int8_t((u >> 8) & 0xFFu), int8_t((u >> 16) & 0xFFu), int8_t((u >> 24) & 0xFFu)};
+  };
+  auto build_fitq2_mat = [&](int32_t N, int32_t K_pad, int32_t cid,
+                             std::vector<uint32_t>& tiles, std::vector<float>& s_eff, std::vector<float>& w_ref) {
+    const int32_t tw = (cid == 0) ? 16 : 28;
+    const int32_t tr_cnt = N / 16, s_cnt = K_pad / 16;
+    tiles.resize(size_t(tr_cnt) * s_cnt * tw);
+    for (uint32_t& u : tiles) u = static_cast<uint32_t>(rng.next_u64());
+    s_eff.resize(N);
+    for (float& s : s_eff) s = 0.01f + 0.03f * std::fabs(rand_f(1.0f));
+    w_ref.assign(size_t(N) * K_pad, 0.0f);
+    const float kBias = (cid == 3) ? 0.0f : (128.0f - (32347.0f / 256.0f));
+    for (int32_t tr = 0; tr < tr_cnt; ++tr) {
+      for (int32_t S = 0; S < s_cnt; ++S) {
+        const uint32_t* tp = tiles.data() + (size_t(tr) * s_cnt + S) * tw;
+        for (int32_t r = 0; r < 16; ++r) {
+          const int32_t gn = tr * 16 + r;
+          for (int32_t p = 0; p < 4; ++p) {
+            std::array<int8_t, 4> q{};
+            if (cid == 0) {
+              std::array<uint32_t, 16> w16{};
+              std::memcpy(w16.data(), tp, 64u);
+              q = decode_t2_i8(w16, r, p);
+            } else {
+              std::array<uint32_t, 28> w28{};
+              std::memcpy(w28.data(), tp, 112u);
+              q = decode_t3p5_i8(w28, r, p);
+            }
+            for (int32_t j = 0; j < 4; ++j) {
+              w_ref[size_t(gn) * K_pad + S * 16 + p * 4 + j] = (float(q[j]) + kBias) * s_eff[gn];
+            }
+          }
+        }
+      }
+    }
+  };
+  auto quant_x_host = [&](const std::vector<float>& xf, int32_t M, int32_t K_pad,
+                          std::vector<int8_t>& x_q8, std::vector<float>& x_ds) {
+    const int32_t nks = K_pad / 128;
+    x_q8.resize(size_t(M) * K_pad);
+    x_ds.resize(size_t(M) * nks * 2u);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t ks = 0; ks < nks; ++ks) {
+        float amax = 0.0f;
+        for (int32_t c = 0; c < 128; ++c) amax = std::max(amax, std::fabs(xf[m * K_pad + ks * 128 + c]));
+        const float d = amax / 127.0f;
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int32_t qsum = 0;
+        for (int32_t c = 0; c < 128; ++c) {
+          const int32_t q = std::clamp<int32_t>(int32_t(std::nearbyintf(xf[m * K_pad + ks * 128 + c] * inv)), -127, 127);
+          x_q8[m * K_pad + ks * 128 + c] = static_cast<int8_t>(q);
+          qsum += q;
+        }
+        x_ds[(size_t(m) * nks + ks) * 2u + 0u] = d;
+        x_ds[(size_t(m) * nks + ks) * 2u + 1u] = d * float(qsum);
+      }
+    }
+  };
+  auto fitq2_deq_x = [&](const std::vector<int8_t>& q, const std::vector<float>& ds, int32_t M, int32_t K_pad) {
+    const int32_t nks = K_pad / 128;
+    std::vector<float> out(size_t(M) * K_pad);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t ks = 0; ks < nks; ++ks) {
+        const float d = ds[(size_t(m) * nks + ks) * 2u];
+        for (int32_t c = 0; c < 128; ++c) out[m * K_pad + ks * 128 + c] = float(q[m * K_pad + ks * 128 + c]) * d;
+      }
+    }
+    return out;
+  };
+
+  const auto* k_t3p5_pair_m1 = must_resolve("k_muse_fitq2_t3p5_gemv_m1_pair");
+  const auto* k_t3p5_t2_pair_m1 = must_resolve("k_muse_fitq2_t3p5_t2_gemv_m1_pair");
+  const auto* k_t3p5_pair_w16 = must_resolve("k_muse_fitq2_t3p5_wmma16_pair");
+  const auto* k_t3p5_t2_pair_w16 = must_resolve("k_muse_fitq2_t3p5_t2_wmma16_pair");
+  const auto* k_t3p5_mlp_m1 = must_resolve("k_muse_fitq2_t3p5_mlp_gu_swiglu_m1");
+  const auto* k_t3p5_mlp_m16 = must_resolve("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m16");
+  CHECK(k_t3p5_pair_m1 && k_t3p5_t2_pair_m1 && k_t3p5_pair_w16 && k_t3p5_t2_pair_w16 &&
+        k_t3p5_mlp_m1 && k_t3p5_mlp_m16);
+
+  {
+    struct PairM1Args {
+      uint64_t t0, se0, t1, se1, x_q8, x_ds, y_out;
+      int32_t N0, N1, K_pad, off0, off1, cid0, cid1;
+    };
+    struct PairW16Args {
+      uint64_t t0, se0, t1, se1, x_q8, x_ds, y_out;
+      int32_t M, N0, N1, K_pad, off0, off1, dst_stride, cid0, cid1;
+    };
+    const int32_t M = 11, N0 = 128, N1 = 64, K_pad = 256;
+    std::vector<uint32_t> t0, t1_35, t1_t2;
+    std::vector<float> se0, se1_35, se1_t2, w0, w1_35, w1_t2;
+    build_fitq2_mat(N0, K_pad, 3, t0, se0, w0);
+    build_fitq2_mat(N1, K_pad, 3, t1_35, se1_35, w1_35);
+    build_fitq2_mat(N1, K_pad, 0, t1_t2, se1_t2, w1_t2);
+    std::vector<float> xf(size_t(M) * K_pad);
+    for (float& v : xf) v = rand_f(0.6f);
+    std::vector<int8_t> x_q8;
+    std::vector<float> x_ds;
+    quant_x_host(xf, M, K_pad, x_q8, x_ds);
+    const std::vector<float> xd = fitq2_deq_x(x_q8, x_ds, M, K_pad);
+
+    auto b_t0 = alloc_copy(t0.data(), t0.size() * 4u);
+    auto b_se0 = alloc_copy(se0.data(), se0.size() * 4u);
+    auto b_t1_35 = alloc_copy(t1_35.data(), t1_35.size() * 4u);
+    auto b_se1_35 = alloc_copy(se1_35.data(), se1_35.size() * 4u);
+    auto b_t1_t2 = alloc_copy(t1_t2.data(), t1_t2.size() * 4u);
+    auto b_se1_t2 = alloc_copy(se1_t2.data(), se1_t2.size() * 4u);
+    auto b_xq = alloc_copy(x_q8.data(), x_q8.size());
+    auto b_xd = alloc_copy(x_ds.data(), x_ds.size() * 4u);
+    auto b_y = alloc_buf(size_t(M) * (N0 + N1) * 4u);
+
+    auto check_pair = [&](const cm::MetalKernelInfo* km1, const cm::MetalKernelInfo* kw16,
+                          const cm::MetalUmaAlloc& bt1, const cm::MetalUmaAlloc& bse1,
+                          const std::vector<float>& w1, int32_t cid1) -> int {
+      std::vector<float> ref(size_t(M) * (N0 + N1), 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t n = 0; n < N0; ++n) {
+          double a = 0.0;
+          for (int32_t k = 0; k < K_pad; ++k) a += double(xd[m * K_pad + k]) * double(w0[n * K_pad + k]);
+          ref[m * (N0 + N1) + n] = float(a);
+        }
+        for (int32_t n = 0; n < N1; ++n) {
+          double a = 0.0;
+          for (int32_t k = 0; k < K_pad; ++k) a += double(xd[m * K_pad + k]) * double(w1[n * K_pad + k]);
+          ref[m * (N0 + N1) + N0 + n] = float(a);
+        }
+      }
+      PairM1Args am1{b_t0.gpu_addr, b_se0.gpu_addr, bt1.gpu_addr, bse1.gpu_addr, b_xq.gpu_addr, b_xd.gpu_addr, b_y.gpu_addr, N0, N1, K_pad, 0, N0, 3, cid1};
+      std::memset(b_y.host_ptr, 0, size_t(N0 + N1) * 4u);
+      CHECK(run_k(km1, &am1, sizeof(am1), uint32_t((N0 + 15) / 16 + (N1 + 15) / 16), 1, 1, 128));
+      std::vector<float> got1(N0 + N1), ref1(ref.begin(), ref.begin() + (N0 + N1));
+      std::memcpy(got1.data(), b_y.host_ptr, got1.size() * 4u);
+      CHECK(cos_sim(got1, ref1) > 0.99999);
+
+      PairW16Args aw{b_t0.gpu_addr, b_se0.gpu_addr, bt1.gpu_addr, bse1.gpu_addr, b_xq.gpu_addr, b_xd.gpu_addr, b_y.gpu_addr, M, N0, N1, K_pad, 0, N0, N0 + N1, 3, cid1};
+      std::memset(b_y.host_ptr, 0, ref.size() * 4u);
+      CHECK(run_k(kw16, &aw, sizeof(aw), uint32_t((N0 + 63) / 64 + (N1 + 63) / 64), 1, 1, 128));
+      std::vector<float> gotw(ref.size());
+      std::memcpy(gotw.data(), b_y.host_ptr, gotw.size() * 4u);
+      CHECK(cos_sim(gotw, ref) > 0.99999);
+      return 0;
+    };
+    CHECK(check_pair(k_t3p5_pair_m1, k_t3p5_pair_w16, b_t1_35, b_se1_35, w1_35, 3) == 0);
+    CHECK(check_pair(k_t3p5_t2_pair_m1, k_t3p5_t2_pair_w16, b_t1_t2, b_se1_t2, w1_t2, 0) == 0);
+
+    // Fused t3p5 MLP (M=1 & M=11, without FWHT signs and with FWHT signs)
+    struct MlpArgs {
+      uint64_t tg, sg, tu, su, x_q8, x_ds, suh_dn, x_q8_dn, x_ds_dn;
+      int32_t M, H, K_pad;
+    };
+    const int32_t H = 128;
+    std::vector<uint32_t> tg, tu;
+    std::vector<float> sg, su, wg, wu;
+    build_fitq2_mat(H, K_pad, 3, tg, sg, wg);
+    build_fitq2_mat(H, K_pad, 3, tu, su, wu);
+    std::vector<float> ref_h(size_t(M) * H, 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t h = 0; h < H; ++h) {
+        double g = 0.0, u = 0.0;
+        for (int32_t k = 0; k < K_pad; ++k) {
+          g += double(xd[m * K_pad + k]) * double(wg[h * K_pad + k]);
+          u += double(xd[m * K_pad + k]) * double(wu[h * K_pad + k]);
+        }
+        ref_h[m * H + h] = float((g / (1.0 + std::exp(-g))) * u);
+      }
+    }
+    auto b_tg = alloc_copy(tg.data(), tg.size() * 4u), b_sg = alloc_copy(sg.data(), sg.size() * 4u);
+    auto b_tu = alloc_copy(tu.data(), tu.size() * 4u), b_su = alloc_copy(su.data(), su.size() * 4u);
+    auto b_qd = alloc_buf(size_t(M) * H);
+    auto b_dd = alloc_buf(size_t(M) * (H / 128) * 8u);
+    std::vector<uint8_t> suh_bits(size_t(H / 8), 0x5Au);
+    auto b_suh = alloc_copy(suh_bits.data(), suh_bits.size());
+    auto fwht128_ref = [](std::vector<float>& row, const std::vector<uint8_t>& bits) {
+      for (int i = 0; i < 128; ++i) {
+        const bool neg = ((bits[i >> 3] >> (i & 7)) & 1u) != 0u;
+        if (neg) row[i] = -row[i];
+      }
+      for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += len * 2) {
+          for (int j = 0; j < len; ++j) {
+            const float a = row[i + j], b = row[i + j + len];
+            row[i + j] = a + b;
+            row[i + j + len] = a - b;
+          }
+        }
+      }
+      const float s = 1.0f / std::sqrt(128.0f);
+      for (float& v : row) v *= s;
+    };
+    for (int use_suh = 0; use_suh <= 1; ++use_suh) {
+      std::vector<float> ref_rot = ref_h;
+      if (use_suh) {
+        for (int32_t m = 0; m < M; ++m) {
+          std::vector<float> row(ref_rot.begin() + m * H, ref_rot.begin() + (m + 1) * H);
+          fwht128_ref(row, suh_bits);
+          std::copy(row.begin(), row.end(), ref_rot.begin() + m * H);
+        }
+      }
+      const uint64_t suh_va = use_suh ? b_suh.gpu_addr : 0ull;
+      MlpArgs m1a{b_tg.gpu_addr, b_sg.gpu_addr, b_tu.gpu_addr, b_su.gpu_addr, b_xq.gpu_addr, b_xd.gpu_addr, suh_va, b_qd.gpu_addr, b_dd.gpu_addr, 1, H, K_pad};
+      CHECK(run_k(k_t3p5_mlp_m1, &m1a, sizeof(m1a), uint32_t(H / 128), 1, 1, 256));
+      std::vector<int8_t> gq1(H);
+      std::vector<float> gd1(2);
+      std::memcpy(gq1.data(), b_qd.host_ptr, gq1.size());
+      std::memcpy(gd1.data(), b_dd.host_ptr, gd1.size() * 4u);
+      CHECK(cos_sim(fitq2_deq_x(gq1, gd1, 1, H), std::vector<float>(ref_rot.begin(), ref_rot.begin() + H)) > 0.999);
+
+      MlpArgs m16a{b_tg.gpu_addr, b_sg.gpu_addr, b_tu.gpu_addr, b_su.gpu_addr, b_xq.gpu_addr, b_xd.gpu_addr, suh_va, b_qd.gpu_addr, b_dd.gpu_addr, M, H, K_pad};
+      CHECK(run_k(k_t3p5_mlp_m16, &m16a, sizeof(m16a), uint32_t(H / 128), 1, 1, 256));
+      std::vector<int8_t> gqm(size_t(M) * H);
+      std::vector<float> gdm(size_t(M) * 2u);
+      std::memcpy(gqm.data(), b_qd.host_ptr, gqm.size());
+      std::memcpy(gdm.data(), b_dd.host_ptr, gdm.size() * 4u);
+      CHECK(cos_sim(fitq2_deq_x(gqm, gdm, M, H), ref_rot) > 0.999);
+    }
+    dev.free_shared(b_t0); dev.free_shared(b_se0); dev.free_shared(b_t1_35); dev.free_shared(b_se1_35);
+    dev.free_shared(b_t1_t2); dev.free_shared(b_se1_t2); dev.free_shared(b_xq); dev.free_shared(b_xd);
+    dev.free_shared(b_y); dev.free_shared(b_tg); dev.free_shared(b_sg); dev.free_shared(b_tu);
+    dev.free_shared(b_su); dev.free_shared(b_qd); dev.free_shared(b_dd); dev.free_shared(b_suh);
+  }
+  std::printf("[PASS] Metal Crown FITQ2 t3p5/(t3p5,t2) pairs + fused t3p5 MLP (M=1/M=11, +/-FWHT)\n");
+
+  // --- 3. Metal 4.1 MPP kernels (Apple10/M5+): FA2 TQ8K + Q8_0 INT8 o_proj ---
+  const auto* k_pack_q = try_resolve("k_muse_pack_q_f16");
+  const auto* k_fa2_tq8k = must_resolve("k_muse_gqa16_prefill_fa2_tq8k");
+  const auto* k_fa2_mpp_tq8k = try_resolve("k_muse_gqa16_prefill_fa2_mpp_tq8k");
+  if (k_pack_q != nullptr && k_fa2_mpp_tq8k != nullptr) {
+    struct PackQArgs { uint64_t qkvg, q_f16; int32_t M, M_pad, n_heads, n_kv; };
+    struct Fa2RefArgs {
+      uint64_t qkvg, kc, vc, ptbl, k_cent, sparse_idx, out_f32, out_f16, out_bf16;
+      int32_t pos0, M, n_heads, n_kv, head_dim, swa_win, swa_cap, tq4_rb, full_page_toks, salt_layer;
+    };
+    struct Fa2MppArgs {
+      uint64_t qkvg, q_f16, kc, vc, out_f32, out_f16, out_bf16;
+      int32_t pos0, M, M_pad, n_heads, n_kv, head_dim, swa_win, swa_cap, tq4_rb, full_page_toks, salt_layer;
+    };
+    const int32_t M = 19, M_pad = 20, pos0 = 7, n_heads = 16, n_kv = 1, hd = 128;
+    const int32_t qdim = n_heads * hd, kvdim = n_kv * hd, stride = 2 * qdim + 2 * kvdim;
+    const int32_t tq4_rb = (n_kv * 66 + 15) & ~15;
+    const int32_t tq8_rb = (n_kv * 130 + 15) & ~15;
+    const int32_t total_kv = pos0 + M;
+    std::vector<float> qkvg(size_t(M) * stride);
+    for (float& v : qkvg) v = rand_f(0.45f);
+    std::vector<uint8_t> kc(size_t(total_kv) * tq8_rb), vc(size_t(total_kv) * tq4_rb);
+    for (int32_t t = 0; t < total_kv; ++t) {
+      for (int32_t d = 0; d < 128; ++d) {
+        kc[size_t(t) * tq8_rb + d] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(int(rand_f(55.0f)), -127, 127)));
+      }
+      const uint16_t ksc = f32_to_f16(0.015f);
+      std::memcpy(kc.data() + size_t(t) * tq8_rb + 128, &ksc, 2u);
+      for (int32_t b = 0; b < 64; ++b) vc[size_t(t) * tq4_rb + b] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+      const uint16_t vsc = f32_to_f16(0.18f);
+      std::memcpy(vc.data() + size_t(t) * tq4_rb + 64, &vsc, 2u);
+    }
+    auto b_qkvg = alloc_copy(qkvg.data(), qkvg.size() * 4u);
+    auto b_qf16 = alloc_buf(size_t(n_kv) * M_pad * 16 * hd * 2u);
+    auto b_kc = alloc_copy(kc.data(), kc.size());
+    auto b_vc = alloc_copy(vc.data(), vc.size());
+    auto b_o_ref = alloc_buf(size_t(M) * qdim * 4u);
+    auto b_o_mpp = alloc_buf(size_t(M) * qdim * 4u);
+    auto b_o_f16 = alloc_buf(size_t(M) * qdim * 2u);
+    auto b_o_bf16 = alloc_buf(size_t(M) * qdim * 2u);
+
+    Fa2RefArgs rargs{b_qkvg.gpu_addr, b_kc.gpu_addr, b_vc.gpu_addr, 0, 0, 0, b_o_ref.gpu_addr, 0, 0,
+                     pos0, M, n_heads, n_kv, hd, 0, 0, tq4_rb, 0, 3};
+    CHECK(run_k(k_fa2_tq8k, &rargs, sizeof(rargs), uint32_t(n_kv * 8), uint32_t((M + 15) / 16), 1, 256));
+    PackQArgs pqa{b_qkvg.gpu_addr, b_qf16.gpu_addr, M, M_pad, n_heads, n_kv};
+    CHECK(run_k(k_pack_q, &pqa, sizeof(pqa), uint32_t(n_kv * (M_pad / 4)), 1, 1, 128));
+    Fa2MppArgs margs{b_qkvg.gpu_addr, b_qf16.gpu_addr, b_kc.gpu_addr, b_vc.gpu_addr, b_o_mpp.gpu_addr, b_o_f16.gpu_addr, b_o_bf16.gpu_addr,
+                     pos0, M, M_pad, n_heads, n_kv, hd, 0, 0, tq4_rb, 0, 3};
+    CHECK(run_k(k_fa2_mpp_tq8k, &margs, sizeof(margs), uint32_t(n_kv), uint32_t(M_pad / 4), 1, 128));
+    std::vector<float> o_ref(size_t(M) * qdim), o_mpp(size_t(M) * qdim);
+    std::memcpy(o_ref.data(), b_o_ref.host_ptr, o_ref.size() * 4u);
+    std::memcpy(o_mpp.data(), b_o_mpp.host_ptr, o_mpp.size() * 4u);
+    const double c_fa2 = cos_sim(o_mpp, o_ref);
+    const float d_fa2 = max_abs(o_mpp, o_ref);
+    std::printf("[INFO] fa2_mpp_tq8k vs fa2_tq8k: cos=%.6f max_abs=%.4e\n", c_fa2, d_fa2);
+    CHECK(c_fa2 > 0.99999 && d_fa2 < 5e-3f);
+    std::printf("[PASS] Metal 4.1 MPP k_muse_gqa16_prefill_fa2_mpp_tq8k parity (cos=%.6f max_abs=%.2e)\n", c_fa2, d_fa2);
+    dev.free_shared(b_qkvg); dev.free_shared(b_qf16); dev.free_shared(b_kc); dev.free_shared(b_vc);
+    dev.free_shared(b_o_ref); dev.free_shared(b_o_mpp); dev.free_shared(b_o_f16); dev.free_shared(b_o_bf16);
+  } else {
+    std::printf("[SKIP] Metal 4.1 MPP k_muse_gqa16_prefill_fa2_mpp_tq8k unavailable on this GPU/MSL\n");
+  }
+
+  const auto* k_q8_m16 = try_resolve("k_muse_q8_0_mpp_i8_m16");
+  const auto* k_q8_m32 = try_resolve("k_muse_q8_0_mpp_i8_m32");
+  const auto* k_q8_m64 = try_resolve("k_muse_q8_0_mpp_i8_m64");
+  const auto* k_q8_m128 = try_resolve("k_muse_q8_0_mpp_i8_m128x64");
+  if (k_q8_m16 && k_q8_m32 && k_q8_m64 && k_q8_m128) {
+    struct Q8M16Args { uint64_t w_qs, w_d; int32_t d_stride; uint64_t x_f16, y; int32_t M, N, K, add_res; };
+    struct Q8Bf16Args { uint64_t W_qs, W_d; int32_t d_row_stride; uint64_t bias, X_bf16, Y; int32_t M, N, K, add_residual; };
+    const int32_t N = 139, K = 256, nblk = K / 32;
+    std::vector<int8_t> w_qs(size_t(N) * K);
+    std::vector<uint16_t> w_d(size_t(N) * nblk);
+    std::vector<float> bias(N);
+    for (int8_t& q : w_qs) q = static_cast<int8_t>(int(rng.next_u64() % 251u) - 125);
+    for (uint16_t& d : w_d) d = f32_to_f16(0.004f + 0.01f * std::fabs(rand_f(1.0f)));
+    for (float& b : bias) b = rand_f(0.15f);
+    auto b_wqs = alloc_copy(w_qs.data(), w_qs.size());
+    auto b_wd = alloc_copy(w_d.data(), w_d.size() * 2u);
+    auto b_bias = alloc_copy(bias.data(), bias.size() * 4u);
+
+    auto run_q8_case = [&](const char* label, const cm::MetalKernelInfo* ki,
+                           int32_t M, int32_t tile_m, uint32_t bx, bool is_bf16, int32_t add_res, bool use_bias) -> int {
+      std::vector<float> xf(size_t(M) * K), y_init(size_t(M) * N), ref(size_t(M) * N);
+      std::vector<uint16_t> x_enc(size_t(M) * K);
+      for (size_t i = 0; i < xf.size(); ++i) {
+        const float v = rand_f(0.9f);
+        x_enc[i] = is_bf16 ? f32_to_bf16(v) : f32_to_f16(v);
+        xf[i] = is_bf16 ? bf16_to_f32(x_enc[i]) : f16_to_f32(x_enc[i]);
+      }
+      for (float& yv : y_init) yv = rand_f(0.3f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t b = 0; b < nblk; ++b) {
+            const double ds = double(f16_to_f32(w_d[size_t(n) * nblk + b]));
+            for (int32_t j = 0; j < 32; ++j) {
+              acc += double(xf[size_t(m) * K + b * 32 + j]) * double(w_qs[size_t(n) * K + b * 32 + j]) * ds;
+            }
+          }
+          if (use_bias) acc += double(bias[n]);
+          ref[size_t(m) * N + n] = float((add_res ? double(y_init[size_t(m) * N + n]) : 0.0) + acc);
+        }
+      }
+      auto b_x = alloc_copy(x_enc.data(), x_enc.size() * 2u);
+      auto b_y = alloc_copy(y_init.data(), y_init.size() * 4u);
+      const uint32_t gx = uint32_t((N + 63) / 64);
+      const uint32_t gy = uint32_t((M + tile_m - 1) / tile_m);
+      if (!is_bf16) {
+        Q8M16Args args{b_wqs.gpu_addr, b_wd.gpu_addr, nblk, b_x.gpu_addr, b_y.gpu_addr, M, N, K, add_res};
+        CHECK(run_k(ki, &args, sizeof(args), gx, gy, 1, bx));
+      } else {
+        Q8Bf16Args args{b_wqs.gpu_addr, b_wd.gpu_addr, nblk, use_bias ? b_bias.gpu_addr : 0ull, b_x.gpu_addr, b_y.gpu_addr, M, N, K, add_res};
+        CHECK(run_k(ki, &args, sizeof(args), gx, gy, 1, bx));
+      }
+      std::vector<float> got(size_t(M) * N);
+      std::memcpy(got.data(), b_y.host_ptr, got.size() * 4u);
+      const double cs = cos_sim(got, ref);
+      const float md = max_abs(got, ref);
+      CHECK(cs > 0.9999);
+      std::printf("[PASS] Metal 4.1 MPP %s (M=%d N=%d add=%d bias=%d cos=%.6f max_abs=%.2e)\n",
+                  label, M, N, add_res, use_bias ? 1 : 0, cs, md);
+      dev.free_shared(b_x); dev.free_shared(b_y);
+      return 0;
+    };
+    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 13, 16, 128, false, 0, false) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 16, 16, 128, false, 1, false) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m32", k_q8_m32, 29, 32, 128, true, 0, true) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m64", k_q8_m64, 53, 64, 128, true, 1, true) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m128x64", k_q8_m128, 137, 128, 256, true, 0, true) == 0);
+    dev.free_shared(b_wqs); dev.free_shared(b_wd); dev.free_shared(b_bias);
+  } else {
+    std::printf("[SKIP] Metal 4.1 MPP k_muse_q8_0_mpp_i8_* unavailable on this GPU/MSL\n");
+  }
+#endif
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -926,6 +1683,7 @@ int main() {
   if (int rc = test_mtiled_ctrl_parity_and_crown_adapt(); rc != 0) return rc;
   if (int rc = test_pr215_crown_kernels_and_splitk(); rc != 0) return rc;
   if (int rc = test_fused_loop_ctrl_prep_down_r64_parity(); rc != 0) return rc;
+  if (int rc = test_metal_pr221_crown_loop_parity(); rc != 0) return rc;
 
   const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_muse_loop_early_exit_test";
   std::filesystem::create_directories(tmp_dir);

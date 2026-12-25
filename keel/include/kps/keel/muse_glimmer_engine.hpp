@@ -6112,6 +6112,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* pack_q_f16 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_mpp = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_mpp_tq4 = nullptr;
+    const GpuKernelInfo* gqa16_prefill_fa2_mpp_tq8k = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq4_w8 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq8k_w8 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq4_w8_hads4 = nullptr;
@@ -6381,6 +6382,10 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fitq2_sg_tg_m64 = nullptr;
     const GpuKernelInfo* fitq2_sg_tg_m128x64 = nullptr;
     const GpuKernelInfo* q8_wmma32 = nullptr;
+    const GpuKernelInfo* q8_mpp_i8_m16 = nullptr;
+    const GpuKernelInfo* q8_mpp_i8_m32 = nullptr;
+    const GpuKernelInfo* q8_mpp_i8_m64 = nullptr;
+    const GpuKernelInfo* q8_mpp_i8_m128x64 = nullptr;
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     const GpuKernelInfo* fitq2_swiglu_prep_x_s4 = nullptr;
@@ -6598,8 +6603,13 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_pack_q_f16", k_.pack_q_f16);
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp", k_.gqa16_prefill_fa2_mpp);
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp_tq4", k_.gqa16_prefill_fa2_mpp_tq4);
+    (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp_tq8k", k_.gqa16_prefill_fa2_mpp_tq8k);
     (void)try_find_sub("k_muse_q8_0_wmma_1sg_n16_m16", k_.q8_wmma_1sg_n16_m16);
     (void)try_find_sub("k_muse_q8_0_wmma32", k_.q8_wmma32);
+    (void)try_find_sub("k_muse_q8_0_mpp_i8_m16", k_.q8_mpp_i8_m16);
+    (void)try_find_sub("k_muse_q8_0_mpp_i8_m32", k_.q8_mpp_i8_m32);
+    (void)try_find_sub("k_muse_q8_0_mpp_i8_m64", k_.q8_mpp_i8_m64);
+    (void)try_find_sub("k_muse_q8_0_mpp_i8_m128x64", k_.q8_mpp_i8_m128x64);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m8", k_.lm_head_2b_score_batch_1sg_m8);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_1sg_m16", k_.lm_head_2b_score_batch_1sg_m16);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_m32", k_.lm_head_2b_score_batch_m32);
@@ -6664,10 +6674,14 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_t3_gemv_m1", k_.fitq2_t3_gemv_m1);
     (void)try_find_sub("k_muse_fitq2_t3p5_gemv_m1", k_.fitq2_t3p5_gemv_m1);
     (void)try_find_sub("k_muse_fitq2_gemv_m1_pair", k_.fitq2_gemv_m1_pair);
+    (void)try_find_sub("k_muse_fitq2_t3p5_gemv_m1_pair", k_.fitq2_t3p5_gemv_m1_pair);
+    (void)try_find_sub("k_muse_fitq2_t3p5_t2_gemv_m1_pair", k_.fitq2_t3p5_t2_gemv_m1_pair);
     (void)try_find_sub("k_muse_fitq2_t3_wmma16", k_.fitq2_t3_wmma16);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma16", k_.fitq2_t3p5_wmma16);
     (void)try_find_sub("k_muse_fitq2_wmma16_pair", k_.fitq2_wmma16_pair);
     (void)try_find_sub("k_muse_fitq2_t3_wmma16_pair", k_.fitq2_t3_wmma16_pair);
+    (void)try_find_sub("k_muse_fitq2_t3p5_wmma16_pair", k_.fitq2_t3p5_wmma16_pair);
+    (void)try_find_sub("k_muse_fitq2_t3p5_t2_wmma16_pair", k_.fitq2_t3p5_t2_wmma16_pair);
     (void)try_find_sub("k_muse_fitq2_wmma32_regb", k_.fitq2_wmma32_regb);
     (void)try_find_sub("k_muse_fitq2_t3_wmma32_regb", k_.fitq2_t3_wmma32_regb);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma32_regb", k_.fitq2_t3p5_wmma32_regb);
@@ -6678,7 +6692,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_wmma64_regb_pair", k_.fitq2_wmma64_regb_pair);
     (void)try_find_sub("k_muse_fitq2_t3_wmma64_regb_pair", k_.fitq2_t3_wmma64_regb_pair);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_m1", k_.fitq2_t3_mlp_gu_swiglu_m1);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_m1", k_.fitq2_t3p5_mlp_gu_swiglu_m1);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m16);
     k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32 = nullptr;
     k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64 = nullptr;
     (void)try_find_sub("k_muse_fitq2_reduce_splitk", k_.fitq2_reduce_splitk);
@@ -6693,6 +6709,19 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_sg_tg_m32", k_.fitq2_sg_tg_m32);
     (void)try_find_sub("k_muse_fitq2_sg_tg_m64", k_.fitq2_sg_tg_m64);
     (void)try_find_sub("k_muse_fitq2_sg_tg_m128x64", k_.fitq2_sg_tg_m128x64);
+    loop_kernels_ready_ =
+        try_find_sub("k_muse_loop_copy_rms", k_.loop_copy_rms) &&
+        try_find_sub("k_muse_loop_messages", k_.loop_messages) &&
+        try_find_sub("k_muse_loop_ctrl_prep", k_.loop_ctrl_prep) &&
+        try_find_sub("k_muse_loop_ctrl_down", k_.loop_ctrl_down) &&
+        try_find_sub("k_muse_loop_ctrl_apply", k_.loop_ctrl_apply) &&
+        (k_.copy_cols_f32 != nullptr);
+    (void)try_find_sub("k_muse_loop_ctrl_down_m32", k_.loop_ctrl_down_m32);
+    (void)try_find_sub("k_muse_loop_ctrl_down_m32_splitk", k_.loop_ctrl_down_m32_splitk);
+    (void)try_find_sub("k_muse_loop_ctrl_down_reduce", k_.loop_ctrl_down_reduce);
+    (void)try_find_sub("k_muse_loop_ctrl_apply_m32", k_.loop_ctrl_apply_m32);
+    (void)try_find_sub("k_muse_loop_rel_delta", k_.loop_rel_delta);
+    (void)try_find_sub("k_muse_loop_copy_kv_rows", k_.loop_copy_kv_rows);
     err.clear();
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
@@ -6732,7 +6761,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_t3p5_t2_dpas32_pair", k_.fitq2_t3p5_t2_wmma32_regb_pair);
     k_.fitq2_wmma64_regb_pair = nullptr;
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_m1", k_.fitq2_t3_mlp_gu_swiglu_m1);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_m1", k_.fitq2_t3p5_mlp_gu_swiglu_m1);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m16);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m16);
     (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_m1", k_.fitq2_t3p5_mlp_gu_swiglu_m1);
     (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m16", k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m16);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m32", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m32);
@@ -14692,6 +14723,17 @@ class MuseGlimmerEngine {
 #endif
       if (M <= 16) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        if (k_.q8_mpp_i8_m16 != nullptr && (K & 31) == 0) {
+          return emit_one(k_.q8_mpp_i8_m16, static_cast<uint32_t>((N + 63) / 64),
+                          1, 1, 128, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
+                                   kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                   kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                          });
+        }
         const bool q8_1sg = (k_.q8_wmma_1sg_n16_m16 != nullptr);
         return emit_one(q8_1sg ? k_.q8_wmma_1sg_n16_m16 : k_.q8_wmma16,
                         q8_1sg ? static_cast<uint32_t>((N + 15) / 16)
@@ -14822,6 +14864,41 @@ class MuseGlimmerEngine {
       }
 #endif
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      if ((K & 31) == 0) {
+        if (M <= 32 && k_.q8_mpp_i8_m32 != nullptr) {
+          return emit_one(k_.q8_mpp_i8_m32, static_cast<uint32_t>((N + 63) / 64),
+                          1, 1, 128u, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                   kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(x_bf16_va, err) && kp.push_ptr(y_va, err) &&
+                                   kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                   kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                          });
+        }
+        if (M >= 128 && k_.q8_mpp_i8_m128x64 != nullptr) {
+          return emit_one(k_.q8_mpp_i8_m128x64, static_cast<uint32_t>((N + 63) / 64),
+                          static_cast<uint32_t>((M + 127) / 128), 1, 256u, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                   kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(x_bf16_va, err) && kp.push_ptr(y_va, err) &&
+                                   kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                   kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                          });
+        }
+        if (M > 32 && k_.q8_mpp_i8_m64 != nullptr) {
+          return emit_one(k_.q8_mpp_i8_m64, static_cast<uint32_t>((N + 63) / 64),
+                          static_cast<uint32_t>((M + 63) / 64), 1, 128u, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                   kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(x_bf16_va, err) && kp.push_ptr(y_va, err) &&
+                                   kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                   kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
+                          });
+        }
+      }
       if (M <= 32 && k_.q8_wmma32 != nullptr) {
         return emit_one(k_.q8_wmma32, static_cast<uint32_t>((N + 63) / 64),
                         1, 1, 128u, 1, 1,
@@ -20220,6 +20297,14 @@ class MuseGlimmerEngine {
             const int32_t row_b = static_cast<int32_t>(il_tq4 ? tq4_kv_row_bytes_ : f16_kv_row_bytes_);
             const int32_t k_row_b = static_cast<int32_t>(il_k_tq8 ? tq8_kv_row_bytes_ : row_b);
             const int32_t il_swa_cap = il_swa ? swa_ring_cap_ : 0;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+            const int32_t il_full_page_toks =
+                (il_swa || !opts_.elastic_kv)
+                    ? 0
+                    : static_cast<int32_t>((full_is_hi_[static_cast<size_t>(il)] != 0u)
+                                               ? full_hi_geom_.page_tokens
+                                               : full_lo_geom_.page_tokens);
+#endif
             uint64_t sk_s = 0, sv_s = 0, dk_s = 0, dv_s = 0;
             uint64_t sk_p = 0, sv_p = 0, dk_p = 0, dv_p = 0;
             if (!is_batched) {
@@ -20243,7 +20328,11 @@ class MuseGlimmerEngine {
                                    kp.push_ptr(c_dkp, err) && kp.push_ptr(c_dvp, err) &&
                                    kp.push_ptr(dev_kv_va, err) && kp.push_ptr(dev_base_va, err) &&
                                    kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
-                                   kp.push<int32_t>(rb, err) && kp.push<int32_t>(il_swa_cap, err);
+                                   kp.push<int32_t>(rb, err) && kp.push<int32_t>(il_swa_cap, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                                   && kp.push<int32_t>(il_full_page_toks, err)
+#endif
+                                   ;
                           });
             };
             if (il_k_tq8) {
@@ -20717,11 +20806,13 @@ class MuseGlimmerEngine {
           if (is_prefill_fa2) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
             const int32_t G = arch_.n_heads / arch_.n_kv_heads;
-            const GpuKernelInfo* fa2_mpp = tq4 ? k_.gqa16_prefill_fa2_mpp_tq4 : k_.gqa16_prefill_fa2_mpp;
+            const GpuKernelInfo* fa2_mpp =
+                tq4 ? (k_tq8 ? k_.gqa16_prefill_fa2_mpp_tq8k : k_.gqa16_prefill_fa2_mpp_tq4)
+                    : k_.gqa16_prefill_fa2_mpp;
             const int32_t M_pad = (M + 3) & ~3;
             const size_t q_f16_bytes = static_cast<size_t>(M_pad) * static_cast<size_t>(arch_.n_heads) * 128u * 2u;
             const size_t delta_bytes = static_cast<size_t>(M) * static_cast<size_t>(arch_.dim) * sizeof(float);
-            if (!k_tq8 && fa2_mpp != nullptr && k_.pack_q_f16 != nullptr &&
+            if (fa2_mpp != nullptr && k_.pack_q_f16 != nullptr &&
                 G == 16 && arch_.head_dim == 128 && q_f16_bytes <= delta_bytes) {
               const uint64_t q_f16_va = sc_va(sc_.delta_off);
               const uint32_t q_blocks = static_cast<uint32_t>(M_pad >> 2);
