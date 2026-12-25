@@ -1272,7 +1272,9 @@ class Gemma4Engine {
       const std::function<bool()>& cancel_cb = {},
       const Gemma4ChoiceSpan* choice_spans = nullptr,
       size_t n_choice_spans = 0u,
-      bool capture_l14_mean = false) {
+      bool capture_l14_mean = false,
+      size_t l14_pool_start = 0u,
+      size_t l14_pool_end = 0u) {
     out.l14_mean_hidden.clear();
     if (!initialized_) {
       err = "Gemma4Engine: not initialized";
@@ -1354,6 +1356,17 @@ class Gemma4Engine {
     }
     const float* xval_ptr = xval_feats.empty() ? nullptr : xval_feats.data();
 
+    size_t eff_l14_start = 0u;
+    size_t eff_l14_end = n_tokens;
+    if (capture_l14_mean && l14_pool_end > l14_pool_start) {
+      if (l14_pool_end > n_tokens) {
+        err = "Gemma4Engine: l14_pool_end exceeds n_tokens";
+        return false;
+      }
+      eff_l14_start = l14_pool_start;
+      eff_l14_end = l14_pool_end;
+    }
+
     const size_t chunk_max = static_cast<size_t>(opts_.prefill_chunk_size);
     std::vector<float> h_span_tail;
     if (arch_.bidirectional_full && sl.seq_len == 0 && n_tokens > 1u) {
@@ -1363,7 +1376,8 @@ class Gemma4Engine {
               sl, token_ids, mm_ptr.data(), static_cast<int32_t>(n_tokens),
               eff_passes, out, err, cancel_flag, cancel_cb,
               xval_ptr, use_span ? static_cast<int32_t>(options_start) : -1,
-              use_span ? &h_span_tail : nullptr, capture_l14_mean)) {
+              use_span ? &h_span_tail : nullptr, capture_l14_mean,
+              eff_l14_start, eff_l14_end)) {
         sl.token_history.clear();
         return false;
       }
@@ -1422,6 +1436,11 @@ class Gemma4Engine {
                               token_ids + offset + cur_m);
 
       const bool capture_span_cpu = use_span && active_backend_ == Gemma4BackendKind::Cpu;
+      const size_t c_l14_lo = std::max(offset, eff_l14_start);
+      const size_t c_l14_hi = std::min(offset + cur_m, eff_l14_end);
+      const bool chunk_l14_active = capture_l14_mean && (c_l14_hi > c_l14_lo);
+      const size_t chunk_l14_rel_s = chunk_l14_active ? (c_l14_lo - offset) : 0u;
+      const size_t chunk_l14_rel_e = chunk_l14_active ? (c_l14_hi - offset) : 0u;
       if (!run_subchunk(
               sl,
               token_ids + offset,
@@ -1437,7 +1456,9 @@ class Gemma4Engine {
               capture_span_cpu ? static_cast<int32_t>(options_start) : -1,
               capture_span_cpu ? causal_h_mid.data() : nullptr,
               capture_span_cpu && ple_d > 0 ? causal_ple_mid.data() : nullptr,
-              capture_l14_mean ? l14_sum.data() : nullptr)) {
+              chunk_l14_active ? l14_sum.data() : nullptr,
+              chunk_l14_rel_s,
+              chunk_l14_rel_e)) {
         sl.token_history.resize(static_cast<size_t>(pos_start));
         return false;
       }
@@ -1445,7 +1466,7 @@ class Gemma4Engine {
       offset += cur_m;
     }
     if (capture_l14_mean) {
-      finalize_l14_mean(l14_sum.data(), n_tokens, h_sz, out.l14_mean_hidden);
+      finalize_l14_mean(l14_sum.data(), eff_l14_end - eff_l14_start, h_sz, out.l14_mean_hidden);
     }
 
     if (use_span && active_backend_ == Gemma4BackendKind::Cpu) {
@@ -2089,11 +2110,15 @@ class Gemma4Engine {
     return true;
   }
 
-  static void accumulate_l14_rows(
-      const float* src, int32_t count, int32_t h, double* sum_acc) noexcept {
+  static void accumulate_l14_rows_range(
+      const float* src, int32_t count, int32_t h, size_t rel_start, size_t rel_end,
+      double* sum_acc) noexcept {
     if (!src || !sum_acc || count <= 0 || h <= 0) return;
-    for (int32_t m = 0; m < count; ++m) {
-      const float* row = src + static_cast<size_t>(m) * static_cast<size_t>(h);
+    const size_t n_u = static_cast<size_t>(count);
+    const size_t lo = (rel_end > rel_start && rel_end <= n_u) ? rel_start : 0u;
+    const size_t hi = (rel_end > rel_start && rel_end <= n_u) ? rel_end : n_u;
+    for (size_t m = lo; m < hi; ++m) {
+      const float* row = src + m * static_cast<size_t>(h);
       for (int32_t d = 0; d < h; ++d) {
         sum_acc[d] += static_cast<double>(row[d]);
       }
@@ -2112,12 +2137,16 @@ class Gemma4Engine {
   }
 
   static void compute_l14_mean_from_seq(
-      const float* h_seq, int32_t n_tokens, int32_t h, std::vector<float>& out) {
+      const float* h_seq, int32_t n_tokens, int32_t h,
+      size_t pool_start, size_t pool_end, std::vector<float>& out) {
     out.clear();
     if (!h_seq || n_tokens <= 0 || h <= 0) return;
+    const size_t n_u = static_cast<size_t>(n_tokens);
+    const size_t lo = (pool_end > pool_start && pool_end <= n_u) ? pool_start : 0u;
+    const size_t hi = (pool_end > pool_start && pool_end <= n_u) ? pool_end : n_u;
     std::vector<double> acc(static_cast<size_t>(h), 0.0);
-    accumulate_l14_rows(h_seq, n_tokens, h, acc.data());
-    finalize_l14_mean(acc.data(), static_cast<size_t>(n_tokens), h, out);
+    accumulate_l14_rows_range(h_seq, n_tokens, h, lo, hi, acc.data());
+    finalize_l14_mean(acc.data(), hi - lo, h, out);
   }
 
   bool run_subchunk(
@@ -2135,23 +2164,28 @@ class Gemma4Engine {
       int32_t span_options_start = -1,
       float* span_h_mid = nullptr,
       float* span_ple_mid = nullptr,
-      double* l14_sum_acc = nullptr) {
+      double* l14_sum_acc = nullptr,
+      size_t l14_rel_start = 0u,
+      size_t l14_rel_end = 0u) {
     if (!gather_chunk_inputs(sl, token_ids, mm_embeds, M, err, xval_feats, xval_offset)) {
       return false;
     }
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (active_backend_ == Gemma4BackendKind::Metal) {
-      return run_subchunk_metal(sl, M, pos_start, is_last_chunk, loop_passes, out, err, l14_sum_acc);
+      return run_subchunk_metal(sl, M, pos_start, is_last_chunk, loop_passes, out, err,
+                                l14_sum_acc, l14_rel_start, l14_rel_end);
     }
 #endif
 #if ANNUL_HAS_GEMMA4_GPU_RT
     if (is_gpu_rt()) {
-      return run_subchunk_vulkan(sl, M, pos_start, is_last_chunk, loop_passes, out, err, l14_sum_acc);
+      return run_subchunk_vulkan(sl, M, pos_start, is_last_chunk, loop_passes, out, err,
+                                 l14_sum_acc, l14_rel_start, l14_rel_end);
     }
 #endif
     return run_subchunk_cpu(sl, M, pos_start, is_last_chunk, loop_passes, out, err,
-                            span_options_start, span_h_mid, span_ple_mid, l14_sum_acc);
+                            span_options_start, span_h_mid, span_ple_mid,
+                            l14_sum_acc, l14_rel_start, l14_rel_end);
   }
 
   // -------------------------------------------------------------------------
@@ -2560,7 +2594,9 @@ class Gemma4Engine {
       int32_t span_options_start = -1,
       float* span_h_mid = nullptr,
       float* span_ple_mid = nullptr,
-      double* l14_sum_acc = nullptr) {
+      double* l14_sum_acc = nullptr,
+      size_t l14_rel_start = 0u,
+      size_t l14_rel_end = 0u) {
     const int32_t h = arch_.hidden_size;
     const int32_t n_l = arch_.num_hidden_layers;
     const int32_t first_shared = arch_.first_kv_shared_layer();
@@ -2599,7 +2635,7 @@ class Gemma4Engine {
       cpu_run_layer(sl, i, M, pos_start, 0);
     }
     if (l14_sum_acc != nullptr) {
-      accumulate_l14_rows(sl.sc.h.f32(), M, h, l14_sum_acc);
+      accumulate_l14_rows_range(sl.sc.h.f32(), M, h, l14_rel_start, l14_rel_end, l14_sum_acc);
     }
 
     if (span_options_start >= 0 && span_h_mid != nullptr) {
@@ -3381,7 +3417,9 @@ class Gemma4Engine {
       int32_t loop_passes,
       Gemma4ForwardResult& out,
       std::string& err,
-      double* l14_sum_acc = nullptr) {
+      double* l14_sum_acc = nullptr,
+      size_t l14_rel_start = 0u,
+      size_t l14_rel_end = 0u) {
     const int32_t h = arch_.hidden_size;
     const int32_t n_l = arch_.num_hidden_layers;
     const int32_t first_shared = arch_.first_kv_shared_layer();
@@ -3414,7 +3452,7 @@ class Gemma4Engine {
     }
     if (l14_sum_acc != nullptr) {
       if (!bb.submit_and_wait(err)) return false;
-      accumulate_l14_rows(sl.sc.h.f32(), M, h, l14_sum_acc);
+      accumulate_l14_rows_range(sl.sc.h.f32(), M, h, l14_rel_start, l14_rel_end, l14_sum_acc);
       if (!is_last_chunk && !opts_.run_all_upper_tokens) {
         return true;
       }
@@ -3791,7 +3829,9 @@ class Gemma4Engine {
       const float* xval_feats = nullptr,
       int32_t span_options_start = -1,
       std::vector<float>* out_span_h_tail = nullptr,
-      bool capture_l14_mean = false) {
+      bool capture_l14_mean = false,
+      size_t l14_pool_start = 0u,
+      size_t l14_pool_end = 0u) {
     const int32_t h = arch_.hidden_size;
     const int32_t n_l = arch_.num_hidden_layers;
     const int32_t first_shared = arch_.first_kv_shared_layer();
@@ -4003,7 +4043,8 @@ class Gemma4Engine {
         }
       }
       if (capture_l14_mean) {
-        compute_l14_mean_from_seq(h_seq.data(), n_tokens, h, out.l14_mean_hidden);
+        compute_l14_mean_from_seq(
+            h_seq.data(), n_tokens, h, l14_pool_start, l14_pool_end, out.l14_mean_hidden);
       }
 
       // Upper KV-shared layers: tail `[span_options_start .. n_tokens)` for choice_span.v1,
@@ -4230,7 +4271,8 @@ class Gemma4Engine {
       }
     }
     if (capture_l14_mean) {
-      compute_l14_mean_from_seq(h_seq.data(), n_tokens, h, out.l14_mean_hidden);
+      compute_l14_mean_from_seq(
+          h_seq.data(), n_tokens, h, l14_pool_start, l14_pool_end, out.l14_mean_hidden);
     }
 
     if (span_options_start >= 0 && out_span_h_tail != nullptr) {
@@ -4331,7 +4373,9 @@ class Gemma4Engine {
       int32_t loop_passes,
       Gemma4ForwardResult& out,
       std::string& err,
-      double* l14_sum_acc = nullptr) {
+      double* l14_sum_acc = nullptr,
+      size_t l14_rel_start = 0u,
+      size_t l14_rel_end = 0u) {
     using kps::keel::gemma4_vulkan::ElementwiseMode;
     using kps::keel::gemma4_vulkan::GemmDtype;
     using kps::keel::gemma4_vulkan::RmsNormMode;
@@ -4512,7 +4556,8 @@ class Gemma4Engine {
                              static_cast<size_t>(M * h) * sizeof(float), 0u, err)) {
         return false;
       }
-      accumulate_l14_rows(sl.sc.vk_host_h.data(), M, h, l14_sum_acc);
+      accumulate_l14_rows_range(
+          sl.sc.vk_host_h.data(), M, h, l14_rel_start, l14_rel_end, l14_sum_acc);
     }
 
     if (!is_last_chunk && !opts_.run_all_upper_tokens) {

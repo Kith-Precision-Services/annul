@@ -5701,9 +5701,88 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
       }
       assert(std::sqrt(l14_norm2) > 1e-4);
       assert(max_chunk_diff < 1e-5);
+
+      // State-span-only L14 pooling: verify exact `[state_tok_start, state_tok_end)` bounds,
+      // chunk-invariance, and that changing `Options` prose while keeping `State` tokens fixed
+      // changes `l14_mean_hidden` by EXACT `0.00e+00` on causal and strictly less than full-seq
+      // pooling on bidir!
+      const std::string st_text = "database timeout on checkout service";
+      const std::string ask_text = "Classify the alert.";
+      const std::vector<std::pair<std::string, std::string>> opts_short = {
+          {"alpha", "aaa aaaa aaaaa"}, {"beta", "bbb bbbb bbbbb"}, {"gamma", "ccc cccc ccccc"},
+      };
+      const std::vector<std::pair<std::string, std::string>> opts_long = {
+          {"alpha", "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"},
+          {"beta", "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY"},
+          {"gamma", "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"},
+      };
+      std::pair<size_t, size_t> sbr_a{0u, 0u}, sbr_b{0u, 0u};
+      const std::string p_a = build_lm_choice_prompt_text(
+          "gemma4-chat", st_text, ask_text, opts_short, 512u, false, {}, false, &sbr_a);
+      const std::string p_b = build_lm_choice_prompt_text(
+          "gemma4-chat", st_text, ask_text, opts_long, 512u, false, {}, false, &sbr_b);
+      assert(sbr_a.second > sbr_a.first && p_a.substr(sbr_a.first, sbr_a.second - sbr_a.first) == st_text);
+      assert(sbr_b.second > sbr_b.first && p_b.substr(sbr_b.first, sbr_b.second - sbr_b.first) == st_text);
+
+      auto tok_prompt_and_span = [&](const std::string& p, std::pair<size_t, size_t> br) {
+        std::vector<uint32_t> ids, pfx, thr;
+        std::string terr;
+        assert(arch.tokenize(p, ids, true, true, terr));
+        assert(arch.tokenize(std::string_view(p.data(), br.first), pfx, true, true, terr));
+        assert(arch.tokenize(std::string_view(p.data(), br.second), thr, true, true, terr));
+        size_t s = 0u;
+        while (s < pfx.size() && s < ids.size() && pfx[s] == ids[s]) ++s;
+        size_t e = 0u;
+        while (e < thr.size() && e < ids.size() && thr[e] == ids[e]) ++e;
+        if (e < thr.size()) e = std::min(e + 1u, ids.size());
+        assert(s > 0u && e > s && e < ids.size());
+        return std::make_tuple(std::move(ids), s, e);
+      };
+      const auto [ids_a, s_a, e_a] = tok_prompt_and_span(p_a, sbr_a);
+      const auto [ids_b, s_b, e_b] = tok_prompt_and_span(p_b, sbr_b);
+      assert(s_a == s_b && e_a == e_b);
+
+      auto run_l14 = [&](const std::vector<uint32_t>& ids, int32_t chunk_sz, size_t ps, size_t pe) {
+        Gemma4EngineOptions eopts;
+        eopts.backend = Gemma4BackendKind::Cpu;
+        eopts.max_slots = 1;
+        eopts.max_full_ctx = 1024;
+        eopts.prefill_chunk_size = chunk_sz;
+        Gemma4Engine eng;
+        std::string eerr;
+        assert(eng.init(arch, eopts, eerr));
+        Gemma4ForwardResult fwd;
+        assert(eng.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0u, 1,
+                                    false, true, fwd, eerr, nullptr, {}, nullptr, 0u,
+                                    true, ps, pe));
+        return fwd.l14_mean_hidden;
+      };
+      auto l2_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        assert(a.size() == b.size());
+        double s = 0.0;
+        for (size_t i = 0u; i < a.size(); ++i) {
+          const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+          s += d * d;
+        }
+        return std::sqrt(s);
+      };
+      const auto full_a = run_l14(ids_a, 64, 0u, 0u);
+      const auto full_b = run_l14(ids_b, 64, 0u, 0u);
+      const auto span_a = run_l14(ids_a, 64, s_a, e_a);
+      const auto span_a_c2 = run_l14(ids_a, 2, s_a, e_a);
+      const auto span_b = run_l14(ids_b, 64, s_b, e_b);
+      assert(l2_diff(span_a, span_a_c2) < 1e-5);
+      const double d_full = l2_diff(full_a, full_b);
+      const double d_span = l2_diff(span_a, span_b);
+      if (dir == d_causal) {
+        assert(d_span == 0.0);
+        assert(d_full > 1e-4);
+      } else {
+        assert(d_span < d_full);
+      }
     }
 
-    // Feature concatenation helper check (`[L2_norm(h14 - mean14) ; L2_norm(h34 - mean34)]`).
+    // Feature concatenation helper check (`[L2_norm(h14 - mean14_task(M+1)) ; L2_norm(h34 - mean34_supp)]`).
     {
       const std::vector<std::vector<float>> s14 = {{10.0f, 0.0f}, {0.0f, 10.0f}};
       const std::vector<float> t14 = {9.0f, 1.0f};
@@ -5717,6 +5796,18 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
       const double n14 = std::hypot(c_tgt[0], c_tgt[1]);
       const double n34 = std::hypot(c_tgt[2], c_tgt[3]);
       assert(std::abs(n14 - 1.0) < 1e-3 && std::abs(n34 - 1.0) < 1e-3);
+      // Verify exact per-request M+1 task-mean centering on L14:
+      // mean14 = ((10+0+9)/3, (0+10+1)/3) = (19/3, 11/3); t14 - mean14 = (8/3, -8/3) -> (+1/sqrt2, -1/sqrt2).
+      const double inv_s2 = 1.0 / std::sqrt(2.0);
+      assert(std::abs(c_tgt[0] - inv_s2) < 1e-4 && std::abs(c_tgt[1] + inv_s2) < 1e-4);
+      // Constant task offset across all M+1 L14 vectors cancels out identically!
+      const std::vector<std::vector<float>> s14_shift = {{1010.0f, -500.0f}, {1000.0f, -490.0f}};
+      const std::vector<float> t14_shift = {1009.0f, -499.0f};
+      std::vector<std::vector<float>> c_supp2;
+      std::vector<float> c_tgt2;
+      assert(NanoMmServer::build_concat_l14_l34_ridge_features(
+          s14_shift, t14_shift, s34, t34, c_supp2, c_tgt2));
+      assert(std::abs(c_tgt2[0] - c_tgt[0]) < 1e-4 && std::abs(c_tgt2[1] - c_tgt[1]) < 1e-4);
     }
 
     // End-to-end server test: default false bit-identical, server flag true, per-request upgrade,

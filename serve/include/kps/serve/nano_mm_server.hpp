@@ -1966,8 +1966,9 @@ class NanoMmServer {
     return solve_kernel_ridge_targets(support_h, y_onehot, target_h, num_classes, mu);
   }
 
-  // Center each hidden block across the support set and L2-normalize each block independently,
-  // then concatenate `[L2_norm(h_l14 - mean_l14_supp) ; L2_norm(h_l34 - mean_l34_supp)]` into
+  // Center `l14_mean_hidden` by the per-request task mean across ALL `M` support examples + target
+  // (`M + 1` vectors), center `l34` across the support set, L2-normalize each block independently,
+  // then concatenate `[L2_norm(h_l14 - mean_l14_task) ; L2_norm(h_l34 - mean_l34_supp)]` into
   // `[M][2*H]` support vectors and `[2*H]` target vector for `solve_kernel_ridge_targets`.
   static bool build_concat_l14_l34_ridge_features(
       const std::vector<std::vector<float>>& support_l14,
@@ -2002,7 +2003,18 @@ class NanoMmServer {
       return false;
     }
 
-    auto compute_mean = [&](const std::vector<std::vector<float>>& supp, size_t dim) {
+    auto compute_task_mean = [&](const std::vector<std::vector<float>>& supp,
+                                 const std::vector<float>& tgt, size_t dim) {
+      std::vector<double> mean(dim, 0.0);
+      for (const auto& row : supp) {
+        for (size_t d = 0u; d < dim; ++d) mean[d] += static_cast<double>(row[d]);
+      }
+      for (size_t d = 0u; d < dim; ++d) mean[d] += static_cast<double>(tgt[d]);
+      const double inv_n = 1.0 / static_cast<double>(m_cnt + 1u);
+      for (double& v : mean) v *= inv_n;
+      return mean;
+    };
+    auto compute_supp_mean = [&](const std::vector<std::vector<float>>& supp, size_t dim) {
       std::vector<double> mean(dim, 0.0);
       for (const auto& row : supp) {
         for (size_t d = 0u; d < dim; ++d) mean[d] += static_cast<double>(row[d]);
@@ -2011,8 +2023,8 @@ class NanoMmServer {
       for (double& v : mean) v *= inv_m;
       return mean;
     };
-    const auto mean14 = compute_mean(support_l14, d14);
-    const auto mean34 = compute_mean(support_l34, d34);
+    const auto mean14 = compute_task_mean(support_l14, target_l14, d14);
+    const auto mean34 = compute_supp_mean(support_l34, d34);
 
     auto write_normed = [](const std::vector<float>& raw, const std::vector<double>& mean,
                            float* dst) {
@@ -2539,6 +2551,8 @@ class NanoMmServer {
     kps::keel::gemma4::Gemma4SlotCheckpoint checkpoint{};
     bool has_last_fwd{false};
     bool last_fwd_has_choice{false};
+    size_t last_fwd_l14_pool_start{0u};
+    size_t last_fwd_l14_pool_end{0u};
     kps::keel::gemma4::Gemma4ForwardResult last_fwd{};
   };
 
@@ -3306,7 +3320,9 @@ class NanoMmServer {
       std::string& out_err,
       const kps::keel::gemma4::Gemma4ChoiceSpan* choice_spans = nullptr,
       size_t n_choice_spans = 0u,
-      bool capture_l14_mean = false) {
+      bool capture_l14_mean = false,
+      size_t l14_pool_start = 0u,
+      size_t l14_pool_end = 0u) {
     out_cached_tokens = 0u;
     out_slot = -1;
     out_lease.reset();
@@ -3425,7 +3441,10 @@ class NanoMmServer {
           } else if (sb.checkpoint.seq_len == static_cast<int32_t>(reuse_len) && sb.has_last_fwd &&
                      (!compute_logits || !sb.last_fwd.logits.empty()) &&
                      (!compute_choice || sb.last_fwd_has_choice) &&
-                     (!capture_l14_mean || !sb.last_fwd.l14_mean_hidden.empty())) {
+                     (!capture_l14_mean ||
+                      (!sb.last_fwd.l14_mean_hidden.empty() &&
+                       sb.last_fwd_l14_pool_start == l14_pool_start &&
+                       sb.last_fwd_l14_pool_end == l14_pool_end))) {
             exact_full_hit = true;
             out_fwd = sb.last_fwd;
           } else if (!capture_l14_mean && reuse_len > 1u &&
@@ -3555,7 +3574,9 @@ class NanoMmServer {
             transport_cancelled,
             choice_spans,
             n_choice_spans,
-            capture_l14_mean)) {
+            capture_l14_mean,
+            l14_pool_start,
+            l14_pool_end)) {
       const bool cancelled =
           (transport_cancelled && transport_cancelled()) ||
           (out_err.find("cancelled") != std::string::npos);
@@ -3578,6 +3599,8 @@ class NanoMmServer {
         sb.seq_len = sealed_len;
         sb.last_fwd = out_fwd;
         sb.last_fwd_has_choice = compute_choice;
+        sb.last_fwd_l14_pool_start = capture_l14_mean ? l14_pool_start : 0u;
+        sb.last_fwd_l14_pool_end = capture_l14_mean ? l14_pool_end : 0u;
         sb.has_last_fwd = true;
       }
       std::string perr;
@@ -4438,14 +4461,65 @@ class NanoMmServer {
         compare_facts_active()
             ? kps::keel::gemma4::append_compare_facts_to_state(state, ask, *opts_ptr)
             : std::string(state);
+    std::pair<size_t, size_t> state_byte_range{0u, 0u};
     const std::string prompt = build_lm_choice_prompt_text(
         prompt_style_, eff_state, ask, *opts_ptr, static_cast<size_t>(cfg_.max_ctx),
-        !media.payloads.empty(), tok_len, sandwich_ask);
+        !media.payloads.empty(), tok_len, sandwich_ask, &state_byte_range);
 
     kps::keel::gemma4::MultimodalSequence qseq;
     std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
     if (!prepare_sequence(prompt, media, qseq, qitems, out_status, out_err)) {
       return false;
+    }
+
+    // Compute exact State-only token span `[state_tok_start, state_tok_end)` from exact UTF-8
+    // byte offsets whenever L14 mean capture is requested (`fewshot_ttt_ridge_l14`).
+    size_t l14_pool_start = 0u;
+    size_t l14_pool_end = 0u;
+    if (capture_l14_mean && state_byte_range.second > state_byte_range.first &&
+        state_byte_range.second <= prompt.size() && !qseq.token_ids.empty()) {
+      const size_t n_tok = qseq.token_ids.size();
+      std::vector<uint32_t> prefix_ids;
+      std::string terr;
+      const std::string_view prefix_sv(prompt.data(), state_byte_range.first);
+      if (archive_.tokenize(prefix_sv, prefix_ids, /*add_bos=*/true, /*parse_special=*/true, terr)) {
+        size_t lcp_s = 0u;
+        while (lcp_s < prefix_ids.size() && lcp_s < n_tok &&
+               prefix_ids[lcp_s] == qseq.token_ids[lcp_s]) {
+          ++lcp_s;
+        }
+        size_t tok_e = 0u;
+        if (qseq.media_spans.empty()) {
+          std::vector<uint32_t> through_ids;
+          const std::string_view through_sv(prompt.data(), state_byte_range.second);
+          if (archive_.tokenize(through_sv, through_ids, /*add_bos=*/true, /*parse_special=*/true,
+                                terr)) {
+            size_t lcp_e = 0u;
+            while (lcp_e < through_ids.size() && lcp_e < n_tok &&
+                   through_ids[lcp_e] == qseq.token_ids[lcp_e]) {
+              ++lcp_e;
+            }
+            tok_e = (lcp_e == through_ids.size()) ? lcp_e : std::min(lcp_e + 1u, n_tok);
+          }
+        } else {
+          std::vector<uint32_t> tail_ids;
+          const std::string_view tail_sv(prompt.data() + state_byte_range.second,
+                                         prompt.size() - state_byte_range.second);
+          if (archive_.tokenize(tail_sv, tail_ids, /*add_bos=*/false, /*parse_special=*/true,
+                                terr)) {
+            size_t lcs = 0u;
+            while (lcs < tail_ids.size() && lcs < n_tok &&
+                   tail_ids[tail_ids.size() - 1u - lcs] == qseq.token_ids[n_tok - 1u - lcs]) {
+              ++lcs;
+            }
+            tok_e = n_tok - lcs;
+          }
+        }
+        if (tok_e > lcp_s && tok_e <= n_tok) {
+          l14_pool_start = lcp_s;
+          l14_pool_end = tok_e;
+        }
+      }
     }
 
     kps::keel::gemma4::Gemma4ForwardResult fwd;
@@ -4543,7 +4617,8 @@ class NanoMmServer {
                                         transport_cancelled, q_slot, q_lease,
                                         fwd, out.cached_tokens, out_status, out_err,
                                         span_vec.empty() ? nullptr : span_vec.data(),
-                                        span_vec.size(), capture_l14_mean)) {
+                                        span_vec.size(), capture_l14_mean,
+                                        l14_pool_start, l14_pool_end)) {
         return false;
       }
       if (think_active) {

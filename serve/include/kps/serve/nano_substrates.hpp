@@ -2216,7 +2216,11 @@ inline std::string build_lm_choice_prompt_text(
     size_t max_seq,
     bool has_media,
     const std::function<std::optional<size_t>(std::string_view)>& token_len_fn,
-    bool sandwich_ask = false) {
+    bool sandwich_ask = false,
+    std::pair<size_t, size_t>* out_state_byte_range = nullptr) {
+  if (out_state_byte_range != nullptr) {
+    *out_state_byte_range = {0u, 0u};
+  }
   const size_t n_opts = std::min<size_t>(options.size(), kps::keel::gemma4::kMaxChoiceOptions);
   const char last_letter = kps::keel::gemma4::choice_option_label(n_opts > 0 ? n_opts - 1 : 0);
   const bool is_chat = (prompt_style == "gemma4-chat");
@@ -2238,7 +2242,8 @@ inline std::string build_lm_choice_prompt_text(
       : ("\n\nChoose the single best option letter (A-" + std::string(1, last_letter) +
          ").\nAnswer:\n");
 
-  auto assemble = [&](std::string_view st, std::string_view body) {
+  auto assemble = [&](std::string_view st, std::string_view body,
+                      std::pair<size_t, size_t>* byte_range) {
     std::string p;
     p.reserve(prefix.size() + sandwich_hdr.size() + state_hdr.size() + st.size() +
               body.size() + suffix.size() + 4);
@@ -2248,8 +2253,15 @@ inline std::string build_lm_choice_prompt_text(
     }
     if (!st.empty()) {
       p.append(state_hdr);
+      const size_t s_start = p.size();
       p.append(st);
+      const size_t s_end = p.size();
+      if (byte_range != nullptr) {
+        *byte_range = {s_start, s_end};
+      }
       p.append("\n\n");
+    } else if (byte_range != nullptr) {
+      *byte_range = {0u, 0u};
     }
     p.append(body);
     p.append(suffix);
@@ -2258,17 +2270,17 @@ inline std::string build_lm_choice_prompt_text(
 
   const std::string full_body = format_lm_choice_body(ask, options, std::nullopt);
   if (has_media || !token_len_fn || max_seq == 0) {
-    return assemble(state, full_body);
+    return assemble(state, full_body, out_state_byte_range);
   }
 
   const size_t cap = (max_seq > 4) ? (max_seq - 4) : max_seq;
   auto fits = [&](std::string_view st, std::string_view body, size_t limit) -> bool {
-    const std::string cand = assemble(st, body);
+    const std::string cand = assemble(st, body, nullptr);
     const auto n = token_len_fn(cand);
     return n.has_value() && *n <= limit;
   };
 
-  if (fits(state, full_body, cap)) return assemble(state, full_body);
+  if (fits(state, full_body, cap)) return assemble(state, full_body, out_state_byte_range);
   if (!state.empty() && fits("", full_body, cap)) {
     const size_t total_chars = utf8_char_offsets(state).size() - 1;
     size_t lo = 0, hi = total_chars;
@@ -2286,7 +2298,7 @@ inline std::string build_lm_choice_prompt_text(
         hi = mid - 1;
       }
     }
-    return assemble(best, full_body);
+    return assemble(best, full_body, out_state_byte_range);
   }
 
   size_t max_desc = 0;
@@ -2310,7 +2322,7 @@ inline std::string build_lm_choice_prompt_text(
         hi = mid - 1;
       }
     }
-    return assemble("", best_body);
+    return assemble("", best_body, out_state_byte_range);
   }
 
   const size_t ask_chars = utf8_char_offsets(ask).size() - 1;
@@ -2330,7 +2342,7 @@ inline std::string build_lm_choice_prompt_text(
       hi = mid - 1;
     }
   }
-  return assemble("", best_body);
+  return assemble("", best_body, out_state_byte_range);
 }
 
 }  // namespace kps::serve::nano_mm
