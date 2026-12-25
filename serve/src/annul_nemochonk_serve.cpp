@@ -102,6 +102,8 @@ struct CliOptions {
   std::string mtp_lora_path;
   std::string mtp_override_path;
   std::string mtp_draft_vocab_path;
+  kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
+  int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   int32_t solospec_block{0};
   int32_t solospec_verify{0};
   int32_t solospec_max_batch{32};
@@ -145,6 +147,8 @@ void print_usage(const char* argv0) {
       << "  --mtp-conf-stop <0..1>    Solo MTP confidence early-stop threshold after depth>=1 (default: 0.0 off)\n"
       << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
+      << "  --lm-head-shortlist <auto|1b2b|2b|off>  2-bit split bit-plane lm_head shortlist mode (default: auto)\n"
+      << "  --lm-head-shortlist-k <N> Shortlist stage-2 exact-gather candidate count (default: 1024)\n"
       << "  --warm-mtp-tokens <N>     Max trailing prompt tokens warmed into MTP KV (default: 32)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
       << "  --solospec-adapter <path|off>  Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
@@ -322,6 +326,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.mtp_lora_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--lm-head-shortlist") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (v == "auto") {
+        opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Auto;
+      } else if (v == "1b2b") {
+        opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::OneTwoBit;
+      } else if (v == "2b") {
+        opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::TwoBit;
+      } else if (v == "off") {
+        opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
+      } else {
+        err = "invalid --lm-head-shortlist (auto|1b2b|2b|off)";
+        return false;
+      }
+    } else if (arg == "--lm-head-shortlist-k") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 32 || n > 16384) {
+        err = "invalid --lm-head-shortlist-k (32..16384)";
+        return false;
+      }
+      opts.lm_head_shortlist_k = static_cast<int32_t>(n);
     } else if (arg == "--solospec-adapter") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -618,6 +644,15 @@ inline void build_filtered_probs(
   }
   const double inv_sum = 1.0 / sum;
   for (auto& e : out_probs) e.p *= inv_sum;
+}
+
+// Strict float32 superset min_p logit delta: rounds downward via nextafterf(-inf)
+// so GPU extraction never drops a boundary token even at extreme temperatures.
+inline float compute_safe_minp_delta(double temp, double min_p) noexcept {
+  const double d = temp * std::log(min_p) - 1e-4;
+  const float f = static_cast<float>(d);
+  if (!std::isfinite(f)) return f;
+  return std::nextafterf(f, -std::numeric_limits<float>::infinity());
 }
 
 // Builds exact same filtered probs from GPU-extracted sparse min_p candidates (falls back to full row on overflow).
@@ -3823,7 +3858,7 @@ class NanoScheduler {
         s.req->sp.temperature > 0.0 && s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0 &&
         !s.req->sp.needs_tool_enforcement();
     const float minp_delta =
-        use_gpu_minp ? static_cast<float>(s.req->sp.temperature * std::log(s.req->sp.min_p) - 1e-4) : 1.0f;
+        use_gpu_minp ? compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p) : 1.0f;
 
     std::vector<int32_t> draft_toks;
     draft_toks.reserve(static_cast<size_t>(D_draft + 1));
@@ -3947,7 +3982,7 @@ class NanoScheduler {
       if (s.req->sp.temperature > 0.0 && s.req->sp.min_p < 1.0) {
         any_sampled = true;
         if (s.req->sp.min_p > 0.0) {
-          const float delta = static_cast<float>(s.req->sp.temperature * std::log(s.req->sp.min_p) - 1e-4);
+          const float delta = compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p);
           draft_deltas[static_cast<size_t>(b)] = delta;
           for (int32_t w = 0; w < W; ++w) {
             verify_deltas[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(w)] = delta;
@@ -4932,6 +4967,29 @@ int run_self_test() {
       if (!check(!parse_cli(5, const_cast<char**>(argv_bad_sc), o_bad_sc, e_bad_sc),
                  "--solospec-spine-cap rejects -1")) return 1;
 
+      // Wave 6 shortlist CLI & strict float32 nextafterf minp_delta superset guarantee at extreme T
+      {
+        CliOptions o_sl{};
+        std::string e_sl;
+        const char* argv_sl[] = {"annul_nemochonk_serve", "--model", "m.gguf",
+                                 "--lm-head-shortlist", "2b", "--lm-head-shortlist-k", "2048"};
+        if (!check(parse_cli(7, const_cast<char**>(argv_sl), o_sl, e_sl) &&
+                       o_sl.lm_head_shortlist_mode == kps::keel::MuseLmHeadShortlistMode::TwoBit &&
+                       o_sl.lm_head_shortlist_k == 2048,
+                   "--lm-head-shortlist / --lm-head-shortlist-k parse cleanly")) return 1;
+        CliOptions o_sl_bad{};
+        const char* argv_sl_bad[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--lm-head-shortlist", "bogus"};
+        if (!check(!parse_cli(5, const_cast<char**>(argv_sl_bad), o_sl_bad, e_sl),
+                   "invalid --lm-head-shortlist rejected")) return 1;
+        for (double T : {1.0, 10.0, 100.0, 1e4}) {
+          const double mp = 0.005;
+          const float safe_d = compute_safe_minp_delta(T, mp);
+          const double exact_d = T * std::log(mp) - 1e-6;
+          if (!check(static_cast<double>(safe_d) < exact_d,
+                     "compute_safe_minp_delta strictly below double logit floor at extreme T")) return 1;
+        }
+      }
+
       SamplingParams sp_mc{};
       sp_mc.temperature = 1.0;
       sp_mc.top_p = 1.0;
@@ -5307,6 +5365,8 @@ int main(int argc, char** argv) {
   init_opts.enable_solospec = !opts.solospec_adapter_path.empty() || opts.ink_prompt_reuse;
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.mtp_draft_vocab_path = opts.mtp_draft_vocab_path;
+  init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
+  init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_nemochonk] init failed: " << err << "\n";
     return 1;
@@ -5411,6 +5471,11 @@ int main(int argc, char** argv) {
   }
   if (engine.has_mtp_override()) {
     std::cerr << " mtp_override_q8=" << (engine.mtp_override_is_q8() ? "on" : "off");
+  }
+  if (engine.lm_head_shortlist_active()) {
+    std::cerr << " lm_head_shortlist=" << engine.lm_head_shortlist_mode_name()
+              << "(k=" << engine.lm_head_shortlist_k() << ","
+              << (engine.lm_head_shortlist_bytes() >> 20) << "MiB)";
   }
   const int32_t eff_bat_d = (opts.mtp_batch_depth >= 0) ? opts.mtp_batch_depth : std::min(opts.mtp_depth, 1);
   if (engine.has_mtp() && opts.slots >= 2 && eff_bat_d > 0 &&

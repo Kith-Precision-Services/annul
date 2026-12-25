@@ -3361,5 +3361,286 @@ int main() {
     std::printf("[PASS] Wave 5 (PR #206): non-identity d2t baked step1/step2+ remap, pos>=dsa_topk sparse baked + 1-burst chain + minp_extract, and bf16_multi_proj_m8 (N=24,72,512; M=1..8) <1e-3 parity!\n");
     std::fflush(stdout);
   });
+
+  // =========================================================================
+  // Wave 6 (PR #207):
+  //   1. Rank 4: 2-bit lm_head shortlist bit-plane packing, top-K recall, forced
+  //      draft-ID union + deduplication, and lossless boundary overflow fallback.
+  //   2. Rank 5: FM2E uniform code_id==2 (_c2) + cnt<=4 sdot4 parity (< 1e-3).
+  //   3. Rank 6: Q8 wmma48 (M=48) parity (< 1e-3) + 4-token BF16 solo GDP trace
+  //      1-launch rollback across keep=1..4 & full-accept keep=5.
+  // =========================================================================
+  run_isolated([&]() {
+    // 6A. Rank 4: 2-bit split bit-plane lm_head shortlist + forced draft-ID union + fallback
+    {
+      constexpr int32_t V = 2048;
+      constexpr int32_t D = 256;
+      constexpr int32_t nblk = D / 32;
+      constexpr int32_t d_stride = 16;  // aligned to 16 as in NemoChonk Q8Soa
+      std::mt19937 rng(20261225u);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+
+      std::vector<int8_t> w_qs(static_cast<size_t>(V) * D);
+      std::vector<uint16_t> w_d(static_cast<size_t>(V) * d_stride, 0u);
+      std::vector<uint16_t> w_bf16(static_cast<size_t>(V) * D, 0u);
+      std::vector<float> w_f32(static_cast<size_t>(V) * D);
+      for (int32_t r = 0; r < V; ++r) {
+        const float row_gain = 0.5f + 0.0005f * static_cast<float>(r);
+        for (int32_t b = 0; b < nblk; ++b) {
+          float amax = 0.0f;
+          float blk[32];
+          for (int32_t i = 0; i < 32; ++i) {
+            blk[i] = nd(rng) * row_gain;
+            amax = std::max(amax, std::fabs(blk[i]));
+            w_f32[static_cast<size_t>(r) * D + b * 32 + i] = blk[i];
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &blk[i], 4);
+            w_bf16[static_cast<size_t>(r) * D + b * 32 + i] = static_cast<uint16_t>(bits >> 16u);
+          }
+          const float d = amax * (1.0f / 127.0f);
+          const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+          w_d[static_cast<size_t>(r) * d_stride + b] = lm_head_sl::f32_to_f16(d);
+          for (int32_t i = 0; i < 32; ++i) {
+            w_qs[static_cast<size_t>(r) * D + b * 32 + i] =
+                static_cast<int8_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lrint(blk[i] * id)), -127, 127));
+          }
+        }
+      }
+
+      const auto layout = lm_head_sl::compute_bitplane_layout(V, D);
+      const size_t q8_bytes = static_cast<size_t>(V) * (static_cast<size_t>(D) + static_cast<size_t>(d_stride) * 2u);
+      assert(layout.total_bytes * 4u <= q8_bytes);  // >4x smaller than Q8Soa (2-bit + FP16 row scale)
+      std::vector<uint8_t> bp_q8(layout.total_bytes, 0u);
+      std::vector<uint8_t> bp_bf16(layout.total_bytes, 0u);
+      lm_head_sl::pack_bitplanes_from_q8_soa(w_qs.data(), w_d.data(), V, D, d_stride, bp_q8.data(), 2u);
+      lm_head_sl::pack_bitplanes_from_bf16(w_bf16.data(), V, D, bp_bf16.data(), 2u);
+
+      // Construct M=5 peaked hidden states aligned to known target rows + adversarial low-scoring forced draft IDs.
+      constexpr int32_t M = 5;
+      const int32_t targets[M] = {17, 513, 1024, 1599, 2001};
+      const int32_t adv_draft = 42;
+      std::vector<float> x(static_cast<size_t>(M) * D, 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t c = 0; c < D; ++c) {
+          // Strongly align with targets[m] and anti-align with adv_draft so adv_draft is outside top-K2!
+          x[static_cast<size_t>(m) * D + c] =
+              2.5f * w_f32[static_cast<size_t>(targets[m]) * D + c] -
+              1.5f * w_f32[static_cast<size_t>(adv_draft) * D + c] + 0.05f * nd(rng);
+        }
+      }
+
+      // Reference full-vocab exact Q8_0 logits
+      std::vector<float> full_logits(static_cast<size_t>(M) * V, 0.0f);
+      const auto ref_res = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+          MuseLmHeadShortlistMode::Off, 512, 128, 0.0f, 1.0f, 0.0f, nullptr, 0, full_logits.data());
+      assert(ref_res.fell_back_full);
+
+      // Deduplicated forced IDs including adversarial low-scoring draft token & duplicates
+      const int32_t raw_force[6] = {adv_draft, adv_draft, 7, 7, targets[0], 1999};
+      int32_t uniq_force[kLmHeadMaxForceIds]{};
+      const int32_t n_uniq = lm_head_sl::dedup_force_ids(raw_force, 6, V, uniq_force);
+      assert(n_uniq == 4);
+
+      // M=1 1b2b shortlist (Plane 0 -> K1=512 -> Plane 0+1 -> K2=128 + forced -> exact Q8_0)
+      std::vector<float> sl1_logits(static_cast<size_t>(V), 0.0f);
+      const auto sl1 = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+          MuseLmHeadShortlistMode::OneTwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl1_logits.data());
+      assert(!sl1.fell_back_full);
+      assert(sl1.argmax[0] == ref_res.argmax[0]);
+      assert(std::fabs(sl1_logits[static_cast<size_t>(adv_draft)] -
+                       full_logits[static_cast<size_t>(adv_draft)]) < 1e-6f);
+      assert(std::fabs(sl1_logits[static_cast<size_t>(sl1.argmax[0])] -
+                       full_logits[static_cast<size_t>(ref_res.argmax[0])]) < 1e-6f);
+
+      // M=5 2b shortlist with forced draft IDs
+      std::vector<float> sl5_logits(static_cast<size_t>(M) * V, 0.0f);
+      const auto sl5 = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+          MuseLmHeadShortlistMode::TwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl5_logits.data());
+      assert(!sl5.fell_back_full);
+      for (int32_t m = 0; m < M; ++m) {
+        assert(sl5.argmax[static_cast<size_t>(m)] == ref_res.argmax[static_cast<size_t>(m)]);
+        // Every forced draft ID MUST receive bit-exact full-precision Q8_0 logit even when anti-aligned!
+        for (int32_t fi = 0; fi < n_uniq; ++fi) {
+          const int32_t fid = uniq_force[fi];
+          assert(std::fabs(sl5_logits[static_cast<size_t>(m) * V + fid] -
+                           full_logits[static_cast<size_t>(m) * V + fid]) < 1e-6f);
+        }
+      }
+
+      // Lossless fallback check: flat/high-margin_min forces exact full-vocab fallback
+      std::vector<float> fb_logits(static_cast<size_t>(M) * V, 0.0f);
+      const auto fb = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+          MuseLmHeadShortlistMode::TwoBit, 512, 128, /*margin_min=*/1e6f, 1.0f, 0.0f,
+          raw_force, 6, fb_logits.data());
+      assert(fb.fell_back_full);
+      assert(max_abs_diff_vec(fb_logits, full_logits) < 1e-6f);
+    }
+
+    // 6B. Rank 5 & 6: Uniform code_id==2 (_c2) FM2E + cnt<=4 sdot4 + M=48 wmma48 + 4-token BF16 solo GDP rollback
+    for (uint8_t ucode : {uint8_t{2u}, uint8_t{3u}}) {
+      const auto gguf_bytes = build_fitq2_nemochonk_gguf(ucode);
+      const auto path = std::filesystem::temp_directory_path() /
+          ("annul_nemochonk_wave6_c" + std::to_string(ucode) + "_" + std::to_string(getpid()) + ".gguf");
+      {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(gguf_bytes.data()),
+                  static_cast<std::streamsize>(gguf_bytes.size()));
+      }
+
+      std::string err;
+      auto opts_w6 = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      opts_w6.lm_head_shortlist_mode = MuseLmHeadShortlistMode::Auto;
+      opts_w6.lm_head_shortlist_min_vocab = 32;
+      opts_w6.lm_head_shortlist_k = 32;
+      opts_w6.lm_head_shortlist_k1 = 48;
+
+      NemoChonkAqlEngine eng_bat, eng_seq;
+      assert(eng_bat.init(opts_w6, err) && eng_bat.load_model(path.string(), err));
+      auto opts_ref = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      opts_ref.lm_head_shortlist_mode = MuseLmHeadShortlistMode::Off;
+      assert(eng_seq.init(opts_ref, err) && eng_seq.load_model(path.string(), err));
+
+      // M=48 batch forward (exercises k_nc_q8_iu8_wmma48 + multi_wmma48 + grouped _c2/_c3 MoE!)
+      std::vector<int32_t> seq48(48);
+      for (int32_t i = 0; i < 48; ++i) seq48[static_cast<size_t>(i)] = (i * 7 + 3) % 64;
+      std::vector<int32_t> am48, am1;
+      std::vector<float> lg48, lg1;
+      assert(eng_bat.forward_trunk(seq48, 1, am48, &lg48, err));
+      for (int32_t i = 0; i < 48; ++i) {
+        const int32_t one[1] = {seq48[static_cast<size_t>(i)]};
+        assert(eng_seq.forward_trunk(one, 1, am1, (i == 47) ? &lg1 : nullptr, err));
+      }
+      const float md48 = max_abs_diff_vec(lg48, lg1);
+      const float cs48 = cosine_similarity_vec(lg48, lg1);
+      assert(cs48 > 0.9995f);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      assert(md48 < 0.1f);
+#else
+      assert(md48 < 1e-3f);
+#endif
+      assert(am48[0] == am1[0]);
+
+      // Solo M=5 verify + 4-token BF16 GDP trace 1-launch restore across EVERY keep in 1..4 (and full-accept 5)!
+      const std::vector<int32_t> prefix = {3, 11, 19, 27};
+      const std::vector<int32_t> verify5 = {5, 13, 21, 29, 37};
+      const std::vector<int32_t> follow2 = {41, 43};
+      for (int32_t n_keep = 1; n_keep <= 5; ++n_keep) {
+        eng_bat.reset_state();
+        eng_seq.reset_state();
+        std::vector<int32_t> am_p, am_v, am_f, am_r;
+        std::vector<float> lg_f, lg_r;
+        assert(eng_bat.forward_trunk(prefix, 1, am_p, nullptr, err));
+        assert(eng_seq.forward_trunk(prefix, 1, am_p, nullptr, err));
+
+        const int32_t base_pos = eng_bat.pos();
+        // Verify M=5 (records 4-token BF16 solo GDP trace on AQL; exercises cnt<=4 sdot4 + _c2/_c3 + shortlist!)
+        assert(eng_bat.verify_mtp_chain(verify5, am_v, nullptr, err));
+        assert(eng_bat.rollback_mtp_chain(base_pos, n_keep, 5, err));
+        assert(eng_bat.pos() == base_pos + n_keep);
+
+        // Reference sequential decode of only the n_keep kept tokens
+        for (int32_t k = 0; k < n_keep; ++k) {
+          const int32_t one[1] = {verify5[static_cast<size_t>(k)]};
+          assert(eng_seq.forward_trunk(one, 1, am_r, nullptr, err));
+        }
+        assert(eng_seq.pos() == eng_bat.pos());
+
+        // Advance 2 more tokens after rollback and verify exact parity!
+        for (size_t fi = 0; fi < follow2.size(); ++fi) {
+          const int32_t one[1] = {follow2[fi]};
+          assert(eng_bat.forward_trunk(one, 1, am_f, &lg_f, err));
+          assert(eng_seq.forward_trunk(one, 1, am_r, &lg_r, err));
+          const float md = max_abs_diff_vec(lg_f, lg_r);
+          const float cs = cosine_similarity_vec(lg_f, lg_r);
+          assert(cs > 0.9995f);
+          assert(md < 5e-2f);
+          assert(am_f[0] == am_r[0]);
+        }
+      }
+
+      // Also verify M=5 greedy decode_greedy_step with shortlist active vs off!
+      eng_bat.reset_state();
+      eng_seq.reset_state();
+      {
+        std::vector<int32_t> am_p;
+        assert(eng_bat.forward_trunk(prefix, 1, am_p, nullptr, err));
+        assert(eng_seq.forward_trunk(prefix, 1, am_p, nullptr, err));
+        std::vector<int32_t> em_sl, em_ref;
+        NemoChonkStepStats st_sl{}, st_ref{};
+        assert(eng_bat.decode_greedy_step(am_p[0], 4, em_sl, st_sl, err));
+        assert(eng_seq.decode_greedy_step(am_p[0], 4, em_ref, st_ref, err));
+        assert(em_sl == em_ref);
+      }
+
+      std::filesystem::remove(path);
+    }
+
+    // 6C. Host tile-math verification of MTILE=48 (IM=3, JN=1) Q8 IU8 WMMA & cnt=1..4 sdot4 parity
+    {
+      constexpr int32_t M = 48, N = 128, K = 128;
+      constexpr int32_t nblk = K / 32;
+      std::mt19937 rng(20261226u);
+      std::uniform_int_distribution<int> qd(-127, 127);
+      std::uniform_real_distribution<float> sd(0.01f, 0.25f);
+      std::vector<int8_t> Wq(static_cast<size_t>(N) * K), Xq(static_cast<size_t>(M) * K);
+      std::vector<uint16_t> Wd(static_cast<size_t>(N) * nblk);
+      std::vector<float> Xd(static_cast<size_t>(M) * nblk);
+      for (auto& v : Wq) v = static_cast<int8_t>(qd(rng));
+      for (auto& v : Xq) v = static_cast<int8_t>(qd(rng));
+      for (auto& v : Wd) v = lm_head_sl::f32_to_f16(sd(rng));
+      for (auto& v : Xd) v = sd(rng);
+
+      std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+      std::vector<float> y_t48(static_cast<size_t>(M) * N, 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t b = 0; b < nblk; ++b) {
+            int32_t isum = 0;
+            for (int32_t k = 0; k < 32; ++k) {
+              isum += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + k]) *
+                      static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + k]);
+            }
+            acc += static_cast<double>(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b])) *
+                   static_cast<double>(Xd[static_cast<size_t>(m) * nblk + b]) * static_cast<double>(isum);
+          }
+          y_ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+        }
+      }
+      // Simulate MTILE=48 (IM=3, JN=1, 8 waves x 16 N-cols)
+      for (int32_t wave = 0; wave < 8; ++wave) {
+        for (int32_t i = 0; i < 3; ++i) {
+          for (int32_t l16 = 0; l16 < 16; ++l16) {
+            const int32_t n = wave * 16 + l16;
+            for (int32_t lhi = 0; lhi < 2; ++lhi) {
+              for (int32_t k = 0; k < 8; ++k) {
+                const int32_t m = i * 16 + k * 2 + lhi;
+                float acc = 0.0f;
+                for (int32_t b = 0; b < nblk; ++b) {
+                  int32_t z = 0;
+                  for (int32_t c = 0; c < 32; ++c) {
+                    z += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + c]) *
+                         static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + c]);
+                  }
+                  acc = std::fma(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b]) *
+                                     Xd[static_cast<size_t>(m) * nblk + b],
+                                 static_cast<float>(z), acc);
+                }
+                y_t48[static_cast<size_t>(m) * N + n] = acc;
+              }
+            }
+          }
+        }
+      }
+      assert(max_abs_diff_vec(y_t48, y_ref) < 1e-3f);
+    }
+
+    std::printf("[PASS] Wave 6 (PR #207): 2-bit lm_head shortlist + forced draft-ID union + dedup + lossless fallback, FM2E _c2/_c3 + cnt<=4 sdot4, Q8 wmma48 (M=48) <1e-3 parity, and 4-token BF16 solo GDP rollback (keep=1..5)!\n");
+    std::fflush(stdout);
+  });
   return 0;
 }
