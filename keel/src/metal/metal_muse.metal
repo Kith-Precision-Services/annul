@@ -4352,7 +4352,7 @@ kernel void k_muse_topk_f32(
 // (a) Fused LoRA Up/Down Add: y[M, y_stride] += ((x @ A^T) @ B^T) * lora_scale
 //     A is [rank, in_dim], B is [out_dim, rank], w_fmt: 0=F16, 1=BF16, 2=F32.
 //     If z_in != nullptr, skips x @ A^T and reads precomputed z_in[M, rank].
-//     Grid: ((out_dim + 255) / 256, 1, 1), Block: 256.
+//     Grid: ((out_dim + 7) / 8, (M + 15) / 16, 1), Block: 256 (8 simdgroups, 1 output row/sg).
 struct MuseLoraUpAddArgs {
   device const float* x;
   device const uchar* a_w;
@@ -4374,6 +4374,21 @@ inline float muse_lora_load_elem(device const uchar* base, ulong idx, int w_fmt)
   return ((device const float*)base)[idx];
 }
 
+template <int kFmt>
+inline float4 muse_lora_load_f4(device const uchar* base, ulong off_elems, int k4) {
+  if (kFmt == 2) {
+    return ((device const float4*)((device const float*)base + off_elems))[k4];
+  }
+  const uint2 pk = ((device const uint2*)((device const ushort*)base + off_elems))[k4];
+  if (kFmt == 0) {
+    return float4(as_type<half4>(pk));
+  }
+  return float4(bf16_to_f32(ushort(pk.x & 0xffffu)),
+                bf16_to_f32(ushort(pk.x >> 16u)),
+                bf16_to_f32(ushort(pk.y & 0xffffu)),
+                bf16_to_f32(ushort(pk.y >> 16u)));
+}
+
 struct MuseLoraDownArgs {
   device const float* x;
   device const uchar* a_w;
@@ -4384,62 +4399,138 @@ struct MuseLoraDownArgs {
   int                 w_fmt;
 };
 
+template <int kFmt>
+inline void muse_lora_down_vec4(
+    constant MuseLoraDownArgs& a,
+    int r,
+    int m0,
+    int m_cnt,
+    uint lane) {
+  const int in4 = a.in_dim >> 2;
+  const ulong a_off = ulong(r) * ulong(a.in_dim);
+  device const float4* xp0 = (device const float4*)(a.x + ulong(m0) * ulong(a.in_dim));
+  if (m_cnt == 1) {
+    float acc = 0.0f;
+    for (int k4 = int(lane); k4 < in4; k4 += 32) {
+      acc += dot(xp0[k4], muse_lora_load_f4<kFmt>(a.a_w, a_off, k4));
+    }
+    const float v = simd_sum(acc);
+    if (lane == 0u) a.z_out[ulong(m0) * ulong(a.rank) + ulong(r)] = v;
+    return;
+  }
+  if (m_cnt == 16) {
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+    float d8 = 0.0f, d9 = 0.0f, d10 = 0.0f, d11 = 0.0f;
+    float d12 = 0.0f, d13 = 0.0f, d14 = 0.0f, d15 = 0.0f;
+    const ulong s4 = ulong(in4);
+    for (int k4 = int(lane); k4 < in4; k4 += 32) {
+      const float4 av = muse_lora_load_f4<kFmt>(a.a_w, a_off, k4);
+      const ulong ko = ulong(k4);
+      d0  += dot(xp0[0ul  * s4 + ko], av);
+      d1  += dot(xp0[1ul  * s4 + ko], av);
+      d2  += dot(xp0[2ul  * s4 + ko], av);
+      d3  += dot(xp0[3ul  * s4 + ko], av);
+      d4  += dot(xp0[4ul  * s4 + ko], av);
+      d5  += dot(xp0[5ul  * s4 + ko], av);
+      d6  += dot(xp0[6ul  * s4 + ko], av);
+      d7  += dot(xp0[7ul  * s4 + ko], av);
+      d8  += dot(xp0[8ul  * s4 + ko], av);
+      d9  += dot(xp0[9ul  * s4 + ko], av);
+      d10 += dot(xp0[10ul * s4 + ko], av);
+      d11 += dot(xp0[11ul * s4 + ko], av);
+      d12 += dot(xp0[12ul * s4 + ko], av);
+      d13 += dot(xp0[13ul * s4 + ko], av);
+      d14 += dot(xp0[14ul * s4 + ko], av);
+      d15 += dot(xp0[15ul * s4 + ko], av);
+    }
+    const float vals[16] = {
+        d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15};
+#pragma unroll
+    for (int lm = 0; lm < 16; ++lm) {
+      const float v = simd_sum(vals[lm]);
+      if (lane == 0u) a.z_out[ulong(m0 + lm) * ulong(a.rank) + ulong(r)] = v;
+    }
+    return;
+  }
+  float dot_r[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k4 = int(lane); k4 < in4; k4 += 32) {
+    const float4 av = muse_lora_load_f4<kFmt>(a.a_w, a_off, k4);
+    for (int lm = 0; lm < m_cnt; ++lm) {
+      dot_r[lm] += dot(xp0[ulong(lm) * ulong(in4) + ulong(k4)], av);
+    }
+  }
+  for (int lm = 0; lm < m_cnt; ++lm) {
+    const float v = simd_sum(dot_r[lm]);
+    if (lane == 0u) a.z_out[ulong(m0 + lm) * ulong(a.rank) + ulong(r)] = v;
+  }
+}
+
 // Stage-1 LoRA down projection: z_out[M, rank] = x[M, in_dim] @ A[rank, in_dim]^T.
-// Reads A once per 8 rows (eliminating out_dim/256x redundant A reads inside k_muse_lora_up_add).
-// Grid: ((rank + 7) / 8, (M + 7) / 8, 1), Block: 256 (8 simdgroups, 1 rank row per simdgroup).
+// Reads A once per 16 rows (avoiding 2x A reads on M=16 SoloSpec bursts).
+// Grid: ((rank + 7) / 8, (M + 15) / 16, 1), Block: 256 (8 simdgroups, 1 rank row per simdgroup).
 kernel void k_muse_lora_down(
     constant MuseLoraDownArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int r = int(tgid.x) * 8 + int(sg);
-  const int m0 = int(tgid.y) * 8;
+  const int m0 = int(tgid.y) * 16;
   if (r >= a.rank || m0 >= a.M || a.in_dim <= 0) return;
-  const int m_cnt = min(8, a.M - m0);
-  const ulong a_off = ulong(r) * ulong(a.in_dim);
-  float dot_r[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  const int m_cnt = min(16, a.M - m0);
   if ((a.in_dim & 3) == 0) {
-    const int in4 = a.in_dim >> 2;
-    device const float4* xp0 = (device const float4*)(a.x + ulong(m0) * ulong(a.in_dim));
-    if (a.w_fmt == 2) {
-      device const float4* ap4 = (device const float4*)((device const float*)a.a_w + a_off);
-      for (int k4 = int(lane); k4 < in4; k4 += 32) {
-        const float4 av = ap4[k4];
-        for (int lm = 0; lm < m_cnt; ++lm) {
-          dot_r[lm] += dot(xp0[ulong(lm) * ulong(in4) + ulong(k4)], av);
-        }
-      }
-    } else {
-      device const uint2* ap2 = (device const uint2*)((device const ushort*)a.a_w + a_off);
-      for (int k4 = int(lane); k4 < in4; k4 += 32) {
-        const uint2 pk = ap2[k4];
-        const float4 av = (a.w_fmt == 0)
-            ? float4(as_type<half4>(pk))
-            : float4(bf16_to_f32(ushort(pk.x & 0xffffu)),
-                     bf16_to_f32(ushort(pk.x >> 16u)),
-                     bf16_to_f32(ushort(pk.y & 0xffffu)),
-                     bf16_to_f32(ushort(pk.y >> 16u)));
-        for (int lm = 0; lm < m_cnt; ++lm) {
-          dot_r[lm] += dot(xp0[ulong(lm) * ulong(in4) + ulong(k4)], av);
-        }
-      }
-    }
-  } else {
-    for (int k = int(lane); k < a.in_dim; k += 32) {
-      const float av = muse_lora_load_elem(a.a_w, a_off + ulong(k), a.w_fmt);
-      for (int lm = 0; lm < m_cnt; ++lm) {
-        dot_r[lm] = fma(a.x[ulong(m0 + lm) * ulong(a.in_dim) + ulong(k)], av, dot_r[lm]);
-      }
+    if (a.w_fmt == 2) muse_lora_down_vec4<2>(a, r, m0, m_cnt, lane);
+    else if (a.w_fmt == 0) muse_lora_down_vec4<0>(a, r, m0, m_cnt, lane);
+    else muse_lora_down_vec4<1>(a, r, m0, m_cnt, lane);
+    return;
+  }
+  const ulong a_off = ulong(r) * ulong(a.in_dim);
+  float dot_r[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k = int(lane); k < a.in_dim; k += 32) {
+    const float av = muse_lora_load_elem(a.a_w, a_off + ulong(k), a.w_fmt);
+    for (int lm = 0; lm < m_cnt; ++lm) {
+      dot_r[lm] = fma(a.x[ulong(m0 + lm) * ulong(a.in_dim) + ulong(k)], av, dot_r[lm]);
     }
   }
   for (int lm = 0; lm < m_cnt; ++lm) {
     const float v = simd_sum(dot_r[lm]);
-    if (lane == 0u) {
-      a.z_out[ulong(m0 + lm) * ulong(a.rank) + ulong(r)] = v;
-    }
+    if (lane == 0u) a.z_out[ulong(m0 + lm) * ulong(a.rank) + ulong(r)] = v;
   }
 }
 
+template <int kFmt>
+inline void muse_lora_up_b_vec4_step(
+    device const uchar* b_w,
+    ulong b_row_off,
+    threadgroup const float* sZ,
+    int m_cnt,
+    int r_cnt,
+    uint lane,
+    thread float (&acc)[16]) {
+  const int lr = int(lane) << 2;
+  if (lr >= r_cnt) return;
+  const float4 bv = muse_lora_load_f4<kFmt>(b_w, b_row_off, int(lane));
+  if (m_cnt == 1) {
+    acc[0] += dot(bv, *reinterpret_cast<threadgroup const float4*>(sZ + lr));
+    return;
+  }
+  if (m_cnt == 16) {
+#pragma unroll
+    for (int lm = 0; lm < 16; ++lm) {
+      acc[lm] += dot(bv, *reinterpret_cast<threadgroup const float4*>(sZ + lm * 128 + lr));
+    }
+    return;
+  }
+  for (int lm = 0; lm < m_cnt; ++lm) {
+    acc[lm] += dot(bv, *reinterpret_cast<threadgroup const float4*>(sZ + lm * 128 + lr));
+  }
+}
+
+// Stage-2 LoRA up-projection + residual add: 1 simdgroup per output row c so B[c, r] is
+// loaded 100% coalesced across all 32 lanes (uint2/float4), reading sZ[16][128] (8 KiB TG).
+// Grid: ((out_dim + 7) / 8, (M + 15) / 16, 1), Block: 256 (8 simdgroups).
 kernel void k_muse_lora_up_add(
     constant MuseLoraUpAddArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -4447,85 +4538,101 @@ kernel void k_muse_lora_up_add(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   if (a.M <= 0 || a.out_dim <= 0 || a.rank <= 0) return;
-  const int c = int(tgid.x) * 256 + int(tid);
+  const int c = int(tgid.x) * 8 + int(sg);
+  const int m0 = int(tgid.y) * 16;
+  if (m0 >= a.M) return;
+  const int m_cnt = min(16, a.M - m0);
   const int stride_y = (a.y_stride > 0) ? a.y_stride : a.out_dim;
-  threadgroup float sZ[16 * 64];
+  const bool vec4_r = ((a.rank & 3) == 0);
+  threadgroup float sZ[16 * 128];
 
-  for (int m0 = 0; m0 < a.M; m0 += 16) {
-    const int m_cnt = min(16, a.M - m0);
-    float acc[16];
-#pragma unroll
-    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+  float acc[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                   0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int r0 = 0; r0 < a.rank; r0 += 64) {
-      const int r_cnt = min(64, a.rank - r0);
-      if (a.z_in != nullptr) {
+  for (int r0 = 0; r0 < a.rank; r0 += 128) {
+    const int r_cnt = min(128, a.rank - r0);
+    if (a.z_in != nullptr) {
+      if (vec4_r) {
+        const int r_cnt4 = r_cnt >> 2;
+        const int tot4 = m_cnt * r_cnt4;
+        for (int i = int(tid); i < tot4; i += 256) {
+          const int lm = i / r_cnt4;
+          const int lr4 = i - lm * r_cnt4;
+          *reinterpret_cast<threadgroup float4*>(&sZ[lm * 128 + (lr4 << 2)]) =
+              *reinterpret_cast<device const float4*>(
+                  a.z_in + ulong(m0 + lm) * ulong(a.rank) + ulong(r0 + (lr4 << 2)));
+        }
+      } else {
         const int tot = m_cnt * r_cnt;
         for (int i = int(tid); i < tot; i += 256) {
           const int lm = i / r_cnt;
           const int lr = i - lm * r_cnt;
-          sZ[lm * 64 + lr] = a.z_in[ulong(m0 + lm) * ulong(a.rank) + ulong(r0 + lr)];
+          sZ[lm * 128 + lr] = a.z_in[ulong(m0 + lm) * ulong(a.rank) + ulong(r0 + lr)];
         }
-      } else if (a.x != nullptr && a.a_w != nullptr) {
-        for (int lr = int(sg); lr < r_cnt; lr += 8) {
-          const ulong a_row_off = ulong(r0 + lr) * ulong(a.in_dim);
-          for (int lm = 0; lm < m_cnt; ++lm) {
-            const ulong x_row_off = ulong(m0 + lm) * ulong(a.in_dim);
-            float dot_r = 0.0f;
-            if ((a.in_dim & 3) == 0) {
-              const int in4 = a.in_dim >> 2;
-              device const float4* xp4 = (device const float4*)(a.x + x_row_off);
-              if (a.w_fmt == 2) {
-                device const float4* ap4 = (device const float4*)((device const float*)a.a_w + a_row_off);
-                for (int k4 = int(lane); k4 < in4; k4 += 32) {
-                  dot_r += dot(xp4[k4], ap4[k4]);
-                }
-              } else {
-                device const uint2* ap2 = (device const uint2*)((device const ushort*)a.a_w + a_row_off);
-                for (int k4 = int(lane); k4 < in4; k4 += 32) {
-                  const float4 xv = xp4[k4];
-                  const uint2 pk = ap2[k4];
-                  float4 av;
-                  if (a.w_fmt == 0) {
-                    av = float4(as_type<half4>(pk));
-                  } else {
-                    av = float4(bf16_to_f32(ushort(pk.x & 0xffffu)),
-                                bf16_to_f32(ushort(pk.x >> 16u)),
-                                bf16_to_f32(ushort(pk.y & 0xffffu)),
-                                bf16_to_f32(ushort(pk.y >> 16u)));
-                  }
-                  dot_r += dot(xv, av);
-                }
+      }
+    } else if (a.x != nullptr && a.a_w != nullptr) {
+      for (int lr = int(sg); lr < r_cnt; lr += 8) {
+        const ulong a_row_off = ulong(r0 + lr) * ulong(a.in_dim);
+        for (int lm = 0; lm < m_cnt; ++lm) {
+          const ulong x_row_off = ulong(m0 + lm) * ulong(a.in_dim);
+          float dot_r = 0.0f;
+          if ((a.in_dim & 3) == 0) {
+            const int in4 = a.in_dim >> 2;
+            device const float4* xp4 = (device const float4*)(a.x + x_row_off);
+            if (a.w_fmt == 2) {
+              for (int k4 = int(lane); k4 < in4; k4 += 32) {
+                dot_r += dot(xp4[k4], muse_lora_load_f4<2>(a.a_w, a_row_off, k4));
+              }
+            } else if (a.w_fmt == 0) {
+              for (int k4 = int(lane); k4 < in4; k4 += 32) {
+                dot_r += dot(xp4[k4], muse_lora_load_f4<0>(a.a_w, a_row_off, k4));
               }
             } else {
-              for (int k = int(lane); k < a.in_dim; k += 32) {
-                dot_r = fma(a.x[x_row_off + ulong(k)],
-                            muse_lora_load_elem(a.a_w, a_row_off + ulong(k), a.w_fmt),
-                            dot_r);
+              for (int k4 = int(lane); k4 < in4; k4 += 32) {
+                dot_r += dot(xp4[k4], muse_lora_load_f4<1>(a.a_w, a_row_off, k4));
               }
             }
-            const float z_val = simd_sum(dot_r);
-            if (lane == 0u) sZ[lm * 64 + lr] = z_val;
+          } else {
+            for (int k = int(lane); k < a.in_dim; k += 32) {
+              dot_r = fma(a.x[x_row_off + ulong(k)],
+                          muse_lora_load_elem(a.a_w, a_row_off + ulong(k), a.w_fmt),
+                          dot_r);
+            }
           }
+          const float z_val = simd_sum(dot_r);
+          if (lane == 0u) sZ[lm * 128 + lr] = z_val;
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      if (c < a.out_dim && a.b_w != nullptr) {
-        const ulong b_row_off = ulong(c) * ulong(a.rank) + ulong(r0);
-        for (int lr = 0; lr < r_cnt; ++lr) {
+    if (c < a.out_dim && a.b_w != nullptr) {
+      const ulong b_row_off = ulong(c) * ulong(a.rank) + ulong(r0);
+      if (vec4_r) {
+        if (a.w_fmt == 2) {
+          muse_lora_up_b_vec4_step<2>(a.b_w, b_row_off, sZ, m_cnt, r_cnt, lane, acc);
+        } else if (a.w_fmt == 0) {
+          muse_lora_up_b_vec4_step<0>(a.b_w, b_row_off, sZ, m_cnt, r_cnt, lane, acc);
+        } else {
+          muse_lora_up_b_vec4_step<1>(a.b_w, b_row_off, sZ, m_cnt, r_cnt, lane, acc);
+        }
+      } else {
+        for (int lr = int(lane); lr < r_cnt; lr += 32) {
           const float bv = muse_lora_load_elem(a.b_w, b_row_off + ulong(lr), a.w_fmt);
           for (int lm = 0; lm < m_cnt; ++lm) {
-            acc[lm] = fma(bv, sZ[lm * 64 + lr], acc[lm]);
+            acc[lm] = fma(bv, sZ[lm * 128 + lr], acc[lm]);
           }
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
-    if (c < a.out_dim) {
-      for (int lm = 0; lm < m_cnt; ++lm) {
-        a.y[ulong(m0 + lm) * ulong(stride_y) + ulong(c)] += a.lora_scale * acc[lm];
+  if (c < a.out_dim) {
+    for (int lm = 0; lm < m_cnt; ++lm) {
+      const float v = simd_sum(acc[lm]);
+      if (lane == 0u) {
+        a.y[ulong(m0 + lm) * ulong(stride_y) + ulong(c)] += a.lora_scale * v;
       }
     }
   }

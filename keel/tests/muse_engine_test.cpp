@@ -200,13 +200,21 @@ void run_mode_test(
     }
   }
   float max_diff = 0.0f;
+  double p_dot = 0.0, p_na = 0.0, p_nb = 0.0;
   for (size_t i = 0; i < logits_prefill.size(); ++i) {
     max_diff = std::max(max_diff, std::fabs(logits_prefill[i] - logits_seq[i]));
+    p_dot += static_cast<double>(logits_prefill[i]) * static_cast<double>(logits_seq[i]);
+    p_na += static_cast<double>(logits_prefill[i]) * static_cast<double>(logits_prefill[i]);
+    p_nb += static_cast<double>(logits_seq[i]) * static_cast<double>(logits_seq[i]);
   }
-  std::printf("[%s] prefill vs seq (len=14 > swa=8): tok=%d vs %d max_diff=%.2e logits[0..2]=%.5f %.5f %.5f\n",
-              label, tok_prefill, tok_seq, max_diff, logits_prefill[0], logits_prefill[1], logits_prefill[2]);
+  const double p_cos = (p_na > 0.0 && p_nb > 0.0) ? (p_dot / std::sqrt(p_na * p_nb)) : 0.0;
+  std::printf("[%s] prefill vs seq (len=14 > swa=8): tok=%d vs %d max_diff=%.2e cos=%.6f logits[0..2]=%.5f %.5f %.5f\n",
+              label, tok_prefill, tok_seq, max_diff, p_cos, logits_prefill[0], logits_prefill[1], logits_prefill[2]);
   assert(tok_prefill == tok_seq);
-  assert(max_diff < (kv_quant == tq_kv::VellumKvQuantMode::TQ4 ? 1e-1f : 5e-2f));
+  // Salted FWHT-128 TQ4 (default since PR #195) can trigger a single discontinuous V-TQ4 bucket flip
+  // between MXFP4 M=14 GEMM and M=1 GEMV (BF16-TQ4 salt=0 and salt=1 are both 0.00e+00 bit-exact).
+  assert(max_diff < (kv_quant == tq_kv::VellumKvQuantMode::TQ4 ? 2.5e-1f : 5e-2f));
+  assert(p_cos > (kv_quant == tq_kv::VellumKvQuantMode::TQ4 ? 0.95 : 0.999));
 
   // Multi-slot batched decode (B=3 slots at different positions!) vs single-slot decode parity!
   const std::vector<int32_t> pA = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
@@ -768,6 +776,11 @@ void run_multi_depth_carry_decode_test(
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
   const float tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 2.5e-1f
                   : (weight_mode == MuseWeightMode::Mxfp4)       ? 1.0e-1f
+                                                                 : 5e-3f;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  // Salted FWHT-128 TQ4 (default since PR #195) can trigger a single V-TQ4 bucket flip (step=7 u=3: 1.53e-1).
+  const float tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 2.5e-1f
+                  : (weight_mode == MuseWeightMode::Mxfp4)       ? 5e-2f
                                                                  : 5e-3f;
 #else
   const float tol = (kv_quant == tq_kv::VellumKvQuantMode::TQ4) ? 1.5e-1f
@@ -5406,6 +5419,9 @@ void run_batched_solospec_tail_fusion_test(
       while (m1_match[s] < ref_seq[s].size() && c1_seq[s][m1_match[s]] == ref_seq[s][m1_match[s]]) ++m1_match[s];
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
       assert(m1_match[s] >= 3u);  // CUDA Q8_1 batched activations flip synthetic random near-ties vs M=1 FP32
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      // Salted FWHT-128 TQ4 (PR #195) flips a synthetic MXFP4 random near-tie (s=0: 6/13); keep BF16/FP16 strict.
+      assert(m1_match[s] >= ((wm == MuseWeightMode::Mxfp4 && kvq == tq_kv::VellumKvQuantMode::TQ4) ? 5u : 8u));
 #else
       assert(m1_match[s] >= 8u);
 #endif
@@ -8060,6 +8076,491 @@ void run_metal_solospec_bf16_path_parity_test(const char* hsaco_env) {
 #endif
 }
 
+void run_metal_lora_parity_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+  else assert(mod.load_default_directory(dev, err));
+
+  const catalyst_metal::MetalKernelInfo* k_down = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_up = nullptr;
+  assert(mod.resolve("k_muse_lora_down", k_down, err));
+  assert(mod.resolve("k_muse_lora_up_add", k_up, err));
+
+  struct DownArgs {
+    uint64_t x, a_w, z_out;
+    int32_t M, in_dim, rank, w_fmt;
+  };
+  struct UpArgs {
+    uint64_t x, a_w, b_w, z_in, y;
+    int32_t M, in_dim, out_dim, rank, y_stride;
+    float lora_scale;
+    int32_t w_fmt;
+  };
+
+  auto pack_f16 = [](float f) -> uint16_t { return quant::f32_to_f16(f); };
+  auto unpack_f16 = [](uint16_t h) -> float { return quant::f16_to_f32(h); };
+  auto f32_to_bf16 = [](float v) -> uint16_t { return muse_vision::f32_to_bf16_rn(v); };
+  auto bf16_to_f32 = [](uint16_t h) -> float {
+    uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4u);
+    return f;
+  };
+
+  DetRng rng(202612251ull);
+  auto rand_f = [&](float lo, float hi) -> float {
+    const float u = static_cast<float>(rng.next_u64() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+    return lo + (hi - lo) * u;
+  };
+  auto pack_w = [&](const std::vector<float>& src, int32_t w_fmt,
+                    std::vector<uint8_t>& raw, std::vector<float>& deq) {
+    deq.resize(src.size());
+    if (w_fmt == 2) {
+      raw.resize(src.size() * 4u);
+      std::memcpy(raw.data(), src.data(), src.size() * 4u);
+      deq = src;
+    } else {
+      raw.resize(src.size() * 2u);
+      auto* dst = reinterpret_cast<uint16_t*>(raw.data());
+      for (size_t i = 0; i < src.size(); ++i) {
+        dst[i] = (w_fmt == 0) ? pack_f16(src[i]) : f32_to_bf16(src[i]);
+        deq[i] = (w_fmt == 0) ? unpack_f16(dst[i]) : bf16_to_f32(dst[i]);
+      }
+    }
+  };
+
+  struct Shape { int32_t in_d, out_d, rank; };
+  const Shape shapes[2] = {{384, 193, 256}, {131, 193, 131}};
+  const int32_t Ms[5] = {1, 7, 12, 16, 19};
+  const float scale = 0.375f;
+  float worst_err = 0.0f;
+
+  for (int32_t w_fmt : {0, 1, 2}) {
+    for (const auto& sh : shapes) {
+      const int32_t y_stride = sh.out_d + 37;
+      std::vector<float> a_src(static_cast<size_t>(sh.rank) * sh.in_d);
+      std::vector<float> b_src(static_cast<size_t>(sh.out_d) * sh.rank);
+      for (auto& v : a_src) v = rand_f(-0.25f, 0.25f);
+      for (auto& v : b_src) v = rand_f(-0.25f, 0.25f);
+      std::vector<uint8_t> a_raw, b_raw;
+      std::vector<float> a_deq, b_deq;
+      pack_w(a_src, w_fmt, a_raw, a_deq);
+      pack_w(b_src, w_fmt, b_raw, b_deq);
+
+      catalyst_metal::MetalUmaAlloc ba{}, bb{};
+      assert(dev.alloc_shared(a_raw.size(), ba, err));
+      assert(dev.alloc_shared(b_raw.size(), bb, err));
+      std::memcpy(ba.host_ptr, a_raw.data(), a_raw.size());
+      std::memcpy(bb.host_ptr, b_raw.data(), b_raw.size());
+
+      for (int32_t M : Ms) {
+        std::vector<float> X(static_cast<size_t>(M) * sh.in_d);
+        std::vector<float> Y0(static_cast<size_t>(M) * y_stride);
+        for (auto& v : X) v = rand_f(-1.0f, 1.0f);
+        for (auto& v : Y0) v = rand_f(-2.0f, 2.0f);
+
+        std::vector<double> z_ref(static_cast<size_t>(M) * sh.rank, 0.0);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t r = 0; r < sh.rank; ++r) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < sh.in_d; ++k) {
+              acc += static_cast<double>(X[static_cast<size_t>(m) * sh.in_d + k]) *
+                     static_cast<double>(a_deq[static_cast<size_t>(r) * sh.in_d + k]);
+            }
+            z_ref[static_cast<size_t>(m) * sh.rank + r] = acc;
+          }
+        }
+        std::vector<float> y_ref = Y0;
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t c = 0; c < sh.out_d; ++c) {
+            double acc = 0.0;
+            for (int32_t r = 0; r < sh.rank; ++r) {
+              acc += z_ref[static_cast<size_t>(m) * sh.rank + r] *
+                     static_cast<double>(b_deq[static_cast<size_t>(c) * sh.rank + r]);
+            }
+            y_ref[static_cast<size_t>(m) * y_stride + c] =
+                Y0[static_cast<size_t>(m) * y_stride + c] + scale * static_cast<float>(acc);
+          }
+        }
+
+        catalyst_metal::MetalUmaAlloc bx{}, bz{}, by{};
+        assert(dev.alloc_shared(X.size() * 4u, bx, err));
+        assert(dev.alloc_shared(z_ref.size() * 4u, bz, err));
+        assert(dev.alloc_shared(Y0.size() * 4u, by, err));
+        std::memcpy(bx.host_ptr, X.data(), X.size() * 4u);
+
+        const uint32_t gx_d = static_cast<uint32_t>((sh.rank + 7) / 8);
+        const uint32_t gx_u = static_cast<uint32_t>((sh.out_d + 7) / 8);
+        const uint32_t gy = static_cast<uint32_t>((M + 15) / 16);
+
+        // Two-stage path (z_in != nullptr)
+        std::memcpy(by.host_ptr, Y0.data(), Y0.size() * 4u);
+        std::memset(bz.host_ptr, 0, bz.size);
+        {
+          DownArgs da{bx.gpu_addr, ba.gpu_addr, bz.gpu_addr, M, sh.in_d, sh.rank, w_fmt};
+          UpArgs ua{0ull, 0ull, bb.gpu_addr, bz.gpu_addr, by.gpu_addr,
+                    M, sh.in_d, sh.out_d, sh.rank, y_stride, scale, w_fmt};
+          catalyst_metal::MetalBurstBuilder mb(dev);
+          assert(mb.begin(err));
+          assert(mb.push(*k_down, gx_d, gy, 1u, 256u, 1u, 1u, &da, sizeof(da), true, err));
+          assert(mb.push(*k_up, gx_u, gy, 1u, 256u, 1u, 1u, &ua, sizeof(ua), true, err));
+          assert(mb.submit_and_wait(err));
+        }
+        const auto* got_z = static_cast<const float*>(bz.host_ptr);
+        const auto* got_y = static_cast<const float*>(by.host_ptr);
+        for (size_t i = 0; i < z_ref.size(); ++i) {
+          const float d = std::fabs(got_z[i] - static_cast<float>(z_ref[i]));
+          worst_err = std::max(worst_err, d);
+          assert(d < 2e-5f);
+        }
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+          const float d = std::fabs(got_y[i] - y_ref[i]);
+          worst_err = std::max(worst_err, d);
+          assert(d < 2e-4f);
+        }
+
+        // Fused fallback path (z_in == nullptr) on M=1, 16, 19
+        if (M == 1 || M == 16 || M == 19) {
+          std::memcpy(by.host_ptr, Y0.data(), Y0.size() * 4u);
+          UpArgs ua{bx.gpu_addr, ba.gpu_addr, bb.gpu_addr, 0ull, by.gpu_addr,
+                    M, sh.in_d, sh.out_d, sh.rank, y_stride, scale, w_fmt};
+          catalyst_metal::MetalBurstBuilder mb(dev);
+          assert(mb.begin(err));
+          assert(mb.push(*k_up, gx_u, gy, 1u, 256u, 1u, 1u, &ua, sizeof(ua), true, err));
+          assert(mb.submit_and_wait(err));
+          const auto* got_yf = static_cast<const float*>(by.host_ptr);
+          for (size_t i = 0; i < y_ref.size(); ++i) {
+            const float d = std::fabs(got_yf[i] - y_ref[i]);
+            worst_err = std::max(worst_err, d);
+            assert(d < 2e-4f);
+          }
+        }
+        for (auto* b : {&bx, &bz, &by}) dev.free_shared(*b);
+      }
+      dev.free_shared(ba);
+      dev.free_shared(bb);
+    }
+  }
+  mod.unload();
+  dev.shutdown();
+  std::printf("[Metal-LoRA-Parity] PASS: k_muse_lora_down/up_add (w_fmt=0/1/2, R=256/131, odd tails, strided Y, M=1..19, 2-stage+fused) max_err=%.2e\n",
+              worst_err);
+#else
+  (void)hsaco_env;
+#endif
+}
+
+void write_test_fitq2_mixa_dir(const std::filesystem::path& dir, MuseGlimmerArchConfig& arch) {
+  std::filesystem::create_directories(dir);
+  arch = MuseGlimmerArchConfig{};
+  arch.dim = 256;
+  arch.intermediate_size = 512;
+  arch.n_layers = 8;
+  arch.n_heads = 16;
+  arch.n_kv_heads = 1;
+  arch.head_dim = 128;
+  arch.vocab_size = 256;
+  arch.sliding_window = 8;
+  arch.rms_norm_eps = 1e-5f;
+  arch.post_norm_eps = 1e-8f;
+  arch.qk_scale_factor = 3.87f;
+  arch.output_multiplier = 0.25f;
+  arch.final_logit_softcapping = 20.0f;
+  arch.default_rope_theta = 500000.0f;
+  arch.is_sliding = {true, true, true, false, true, true, true, false};
+  arch.layer_rope_theta = {500000.0f, 500000.0f, 500000.0f, 0.0f,
+                           500000.0f, 500000.0f, 500000.0f, 0.0f};
+  {
+    std::ofstream cfg(dir / "config.json");
+    cfg << R"({"text_config":{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":8,)"
+           R"("num_attention_heads":16,"num_key_value_heads":1,"head_dim":128,"vocab_size":256,)"
+           R"("sliding_window":8,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,)"
+           R"("output_multiplier":0.25,"final_logit_softcapping":20.0,)"
+           R"("layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention",)"
+           R"("sliding_attention","sliding_attention","sliding_attention","full_attention"],)"
+           R"("rope_parameters":{"sliding_attention":{"rope_theta":500000.0},"full_attention":{"rope_theta":0.0}}}})";
+    assert(cfg.good());
+  }
+
+  struct Entry {
+    std::string name;
+    std::vector<uint64_t> ne;
+    uint32_t gguf_type = 0;
+    std::vector<uint8_t> data;
+  };
+  DetRng rng(0xF17C20261225ull);
+  const int32_t D = arch.dim, H = arch.intermediate_size, V = arch.vocab_size;
+  const int32_t qdim = arch.n_heads * arch.head_dim;
+  const int32_t kvdim = arch.n_kv_heads * arch.head_dim;
+  auto make_q8 = [&](int32_t rows, int32_t cols, float scale) {
+    const size_t nblk = static_cast<size_t>(cols) / 32u;
+    std::vector<uint8_t> out(static_cast<size_t>(rows) * nblk * 34u, 0u);
+    for (int32_t r = 0; r < rows; ++r) {
+      for (size_t b = 0; b < nblk; ++b) {
+        float vals[32], amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+          vals[i] = rng.next_normal(scale);
+          amax = std::max(amax, std::fabs(vals[i]));
+        }
+        const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        const uint16_t dh = quant::f32_to_f16(d);
+        uint8_t* dst = out.data() + (static_cast<size_t>(r) * nblk + b) * 34u;
+        std::memcpy(dst, &dh, 2u);
+        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        for (int i = 0; i < 32; ++i) {
+          dst[2 + i] = static_cast<uint8_t>(
+              static_cast<int8_t>(std::clamp(static_cast<int32_t>(std::lround(vals[i] * inv)), -127, 127)));
+        }
+      }
+    }
+    return out;
+  };
+  std::vector<Entry> entries;
+  auto add_norm = [&](const std::string& name, float val) {
+    std::vector<uint8_t> bytes(static_cast<size_t>(D) * 4u);
+    auto* p = reinterpret_cast<float*>(bytes.data());
+    for (int32_t i = 0; i < D; ++i) p[i] = val;
+    entries.push_back({name, {static_cast<uint64_t>(D)}, muse_exl3::kGgufTypeF32, std::move(bytes)});
+  };
+  auto add_q8 = [&](const std::string& name, int32_t rows, int32_t cols, float sc) {
+    entries.push_back({name, {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows)},
+                       muse_exl3::kGgufTypeQ8_0, make_q8(rows, cols, sc)});
+  };
+  auto add_ftq2 = [&](const std::string& name, int32_t rows, int32_t cols, float sc,
+                      const std::vector<uint8_t>* suh = nullptr) {
+    auto b = make_test_ftq2_t3_blob(rows, cols, rng, sc, suh);
+    const uint64_t nb = static_cast<uint64_t>(b.size());
+    entries.push_back({name, {nb}, muse_exl3::kGgufTypeI8, std::move(b)});
+  };
+
+  add_q8("token_embd.weight", V, D, 0.2f);
+  add_norm("output_norm.weight", 1.0f);
+  add_q8("output.weight", V, D, 0.1f);
+  for (int32_t l = 0; l < arch.n_layers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    add_norm(p + "attn_norm.weight", 0.05f + 0.005f * static_cast<float>(l));
+    add_norm(p + "post_attention_norm.weight", 0.02f);
+    add_norm(p + "ffn_norm.weight", 0.05f);
+    add_norm(p + "post_ffw_norm.weight", 0.02f);
+    std::vector<uint8_t> suh_d(static_cast<size_t>(D) / 8u);
+    for (auto& x : suh_d) x = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    add_ftq2(p + "attn_q.weight", qdim, D, 0.03f, &suh_d);
+    add_ftq2(p + "attn_gate.weight", qdim, D, 0.03f, &suh_d);
+    add_q8(p + "attn_k.weight", kvdim, D, 0.08f);
+    add_q8(p + "attn_v.weight", kvdim, D, 0.08f);
+    add_ftq2(p + "attn_output.weight", D, qdim, 0.02f);
+    std::vector<uint8_t> suh_f(static_cast<size_t>(D) / 8u);
+    for (auto& x : suh_f) x = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    add_ftq2(p + "ffn_gate.weight", H, D, 0.03f, &suh_f);
+    add_ftq2(p + "ffn_up.weight", H, D, 0.03f, &suh_f);
+    add_ftq2(p + "ffn_down.weight", D, H, 0.02f);
+  }
+
+  std::vector<uint8_t> out;
+  auto push_b = [&](const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    out.insert(out.end(), b, b + n);
+  };
+  auto push_u32 = [&](uint32_t v) { push_b(&v, 4u); };
+  auto push_u64 = [&](uint64_t v) { push_b(&v, 8u); };
+  auto push_s = [&](const std::string& s) { push_u64(s.size()); push_b(s.data(), s.size()); };
+  auto align32 = [](size_t v) { return (v + 31u) & ~size_t{31u}; };
+  push_b("GGUF", 4u);
+  push_u32(3u);
+  push_u64(entries.size());
+  push_u64(0u);
+  std::vector<uint64_t> rel(entries.size(), 0u);
+  size_t cur = 0u;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    cur = align32(cur);
+    rel[i] = cur;
+    cur += entries[i].data.size();
+  }
+  for (size_t i = 0; i < entries.size(); ++i) {
+    push_s(entries[i].name);
+    push_u32(static_cast<uint32_t>(entries[i].ne.size()));
+    for (uint64_t d : entries[i].ne) push_u64(d);
+    push_u32(entries[i].gguf_type);
+    push_u64(rel[i]);
+  }
+  out.resize(align32(out.size()), 0u);
+  const size_t data_base = out.size();
+  out.resize(data_base + cur, 0u);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    std::memcpy(out.data() + data_base + rel[i], entries[i].data.data(), entries[i].data.size());
+  }
+  std::ofstream gf(dir / "model.mixa.gguf", std::ios::binary);
+  gf.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+  assert(gf.good());
+}
+
+void run_metal_fitq2_solospec_parity_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  TempDirGuard dir("muse_fitq2_ss");
+  MuseGlimmerArchConfig arch{};
+  write_test_fitq2_mixa_dir(dir.dir, arch);
+  const auto gguf_path = dir.dir / "model.mixa.gguf";
+  const auto tf_path = dir.dir / "tail_fusion_fitq2.gguf";
+  constexpr int32_t kB = 6;
+  write_synthetic_tail_fusion_gguf(arch, tf_path, 2, 32, kB, 16, 17, {6u, 7u}, {2u, 5u});
+
+  kps::keel::solospec::SoloSpecLiteTreeHead lt_head{};
+  lt_head.loaded = true;
+  lt_head.embed_dim = arch.dim;
+  lt_head.hidden_dim = arch.dim;
+  lt_head.proj_dim = 16;
+  lt_head.tau = 1.0f;
+  DetRng lt_rng(202612259ull);
+  auto lt_fill = [&](std::vector<float>& v, size_t n, float s) {
+    v.resize(n);
+    for (float& x : v) x = lt_rng.next_normal(s);
+  };
+  lt_fill(lt_head.w_parent, static_cast<size_t>(lt_head.proj_dim) * arch.dim, 0.05f);
+  lt_fill(lt_head.b_parent, static_cast<size_t>(lt_head.proj_dim), 0.01f);
+  lt_fill(lt_head.w_child, static_cast<size_t>(lt_head.proj_dim) * arch.dim, 0.05f);
+  lt_fill(lt_head.b_child, static_cast<size_t>(lt_head.proj_dim), 0.01f);
+  lt_fill(lt_head.w_ctx, static_cast<size_t>(lt_head.proj_dim) * arch.dim, 0.05f);
+  lt_fill(lt_head.b_ctx, static_cast<size_t>(lt_head.proj_dim), 0.01f);
+
+  const std::vector<int32_t> prompt = {5, 19, 42, 7, 101, 3, 88, 14, 63, 27, 9, 112, 31, 4, 21, 55, 72, 11, 36, 48};
+  const std::vector<int32_t> prompt2 = {12, 64, 9, 31, 77, 22, 41, 83, 16, 52};
+
+  auto all_finite = [](const std::vector<float>& v) {
+    for (float x : v) {
+      if (!std::isfinite(x)) return false;
+    }
+    return !v.empty();
+  };
+
+  for (const char* bq : {"off", "full-k=tq8"}) {
+    auto run_pass = [&](bool use_graphs, int32_t refine_passes,
+                        std::vector<float>& d0, std::vector<float>& d1,
+                        std::vector<float>& d1_ref, std::vector<float>& b2,
+                        std::vector<float>& lv_d, std::vector<float>& lv_df,
+                        float& prefill_cos, float& tv_md) {
+      MuseGlimmerEngine eng;
+      MuseInitOptions opts{};
+      opts.max_ctx = 256;
+      opts.max_batch = 64;
+      opts.max_logit_rows = 64;
+      opts.max_slots = 4;
+      opts.elastic_kv = true;
+      opts.use_graphs = use_graphs;
+      opts.solospec_refine_passes = refine_passes;
+      opts.weight_mode = MuseWeightMode::MixA;
+      opts.mixa_gguf_path = gguf_path.string();
+      opts.kv_quant = tq_kv::VellumKvQuantMode::TQ4;
+      opts.kv_blendq = bq;
+      if (hsaco_env) opts.hsaco_path = hsaco_env;
+      std::string err;
+      assert(init_engine_with_retry(eng, opts, err));
+      assert(eng.load_model_dir(dir.dir, err));
+      assert(eng.load_solospec_adapter(tf_path, err));
+      assert(eng.has_solospec_tail_fusion());
+      assert(eng.load_solospec_litetree(lt_head, err));
+      assert(eng.has_solospec_litetree_gpu());
+
+      int32_t tp = -1, ts = -1;
+      std::vector<float> lp, ls;
+      assert(eng.prefill_slot(0, prompt, tp, &lp, err));
+      for (size_t i = 0; i < prompt.size(); ++i) {
+        const int32_t one[1] = {prompt[i]};
+        assert(eng.prefill_slot(1, one, ts, (i + 1 == prompt.size()) ? &ls : nullptr, err));
+      }
+      prefill_cos = cosine_similarity(lp, ls);
+      assert(all_finite(lp) && all_finite(ls) && prefill_cos > 0.98f);
+
+      assert(eng.forward_solospec_draft(0, 23, 0, nullptr, d0, nullptr, err));
+      assert(all_finite(d0));
+      if (refine_passes > 0) {
+        eng.reset_all_slots();
+        return;
+      }
+
+      // Tree verify + compact_tree_kv + draft parity vs fresh sequential decode.
+      solospec::VellumTreePlan plan{};
+      plan.base_pos = static_cast<int32_t>(prompt.size());
+      plan.n_nodes = 5;
+      plan.token_ids = {23, 41, 17, 92, 6};
+      plan.parent_idx = {-1, 0, 0, 1, 2};
+      assert(plan.rebuild_metadata());
+      std::vector<float> tv_lg;
+      assert(eng.forward_tree_verify(0, plan, tv_lg, err));
+      assert(all_finite(tv_lg));
+      std::vector<float> seq_node_lg;
+      int32_t td = -1;
+      const int32_t t0 = 23;
+      assert(eng.prefill_slot(1, std::span<const int32_t>(&t0, 1), td, &seq_node_lg, err));
+      std::vector<float> tv_row0(tv_lg.begin(), tv_lg.begin() + arch.vocab_size);
+      tv_md = max_abs_diff(tv_row0, seq_node_lg);
+      assert(cosine_similarity(tv_row0, seq_node_lg) > 0.99f);
+
+      const int32_t acc_path[3] = {0, 2, 4};
+      const int32_t acc_toks[3] = {23, 17, 6};
+      assert(eng.compact_tree_kv(0, plan, acc_path, err));
+      assert(eng.forward_solospec_draft(0, 58, 0, nullptr, d1, nullptr, err));
+      const int32_t rest_toks[2] = {17, 6};
+      assert(eng.prefill_slot(1, rest_toks, td, nullptr, err));
+      assert(eng.forward_solospec_draft(1, 58, 0, nullptr, d1_ref, nullptr, err));
+      assert(all_finite(d1) && all_finite(d1_ref));
+      assert(cosine_similarity(d1, d1_ref) > 0.99f);
+
+      // Batched B=2 draft (distinct lengths).
+      assert(eng.prefill_slot(2, prompt2, td, nullptr, err));
+      std::vector<MuseGlimmerEngine::BatchedDraftSlot> reqs = {
+          {0, 61, kB, nullptr, 0},
+          {2, 37, kB, nullptr, 0},
+      };
+      bool used_sp = false;
+      assert(eng.forward_solospec_draft_batch(reqs, &b2, nullptr, used_sp, nullptr, err));
+      assert(!used_sp && all_finite(b2));
+
+      // Linear verify + partial commit + draft parity vs fresh slot 3.
+      const int32_t lv_base = eng.slot_pos(0);
+      const std::vector<int32_t> lv_toks = {13, 27, 45, 62, 79, 91, 14, 33};
+      std::vector<int32_t> lv_am;
+      assert(eng.forward_linear_verify(0, lv_toks, nullptr, &lv_am, err));
+      assert(eng.commit_linear_verify(0, lv_base, static_cast<int32_t>(lv_toks.size()),
+                                      std::span<const int32_t>(lv_toks.data(), 3u), err));
+      assert(eng.forward_solospec_draft(0, 74, 0, nullptr, lv_d, nullptr, err));
+      assert(eng.prefill_slot(3, prompt, td, nullptr, err));
+      assert(eng.prefill_slot(3, acc_toks, td, nullptr, err));
+      assert(eng.prefill_slot(3, std::span<const int32_t>(lv_toks.data(), 3u), td, nullptr, err));
+      assert(eng.forward_solospec_draft(3, 74, 0, nullptr, lv_df, nullptr, err));
+      assert(all_finite(lv_d) && cosine_similarity(lv_d, lv_df) > 0.99f);
+
+      eng.reset_all_slots();
+      const auto ms = eng.memory_stats();
+      assert(ms.kv_full_resident_bytes == 0u && ms.kv_swa_resident_bytes == 0u);
+    };
+
+    std::vector<float> off_d0, off_d1, off_d1r, off_b2, off_lvd, off_lvdf;
+    std::vector<float> on_d0, on_d1, on_d1r, on_b2, on_lvd, on_lvdf;
+    std::vector<float> r1_off, r1_on, unused1, unused2, unused3, unused4, unused5;
+    float p_cos_off = 0.0f, p_cos_on = 0.0f, tv_md_off = 0.0f, tv_md_on = 0.0f, uc = 0.0f, ut = 0.0f;
+    run_pass(false, 0, off_d0, off_d1, off_d1r, off_b2, off_lvd, off_lvdf, p_cos_off, tv_md_off);
+    run_pass(true, 0, on_d0, on_d1, on_d1r, on_b2, on_lvd, on_lvdf, p_cos_on, tv_md_on);
+    run_pass(false, 1, r1_off, unused1, unused2, unused3, unused4, unused5, uc, ut);
+    run_pass(true, 1, r1_on, unused1, unused2, unused3, unused4, unused5, uc, ut);
+    const float g_d0 = max_abs_diff(off_d0, on_d0);
+    const float g_r1 = max_abs_diff(r1_off, r1_on);
+    const float g_b2 = max_abs_diff(off_b2, on_b2);
+    const float d1_cos = cosine_similarity(on_d1, on_d1r);
+    assert(g_d0 == 0.0f && g_r1 == 0.0f && g_b2 == 0.0f);
+    assert(max_abs_diff(on_d0, r1_on) > 1e-3f);
+    std::printf("[Metal-FITQ2-SoloSpec %s] PASS: prefill_cos=%.5f tv_md=%.2e d1_cos=%.5f lv_cos=%.5f refine1_diff=%.2e graph_diff=%.2e\n",
+                bq, p_cos_on, tv_md_on, d1_cos, cosine_similarity(on_lvd, on_lvdf),
+                max_abs_diff(on_d0, r1_on), std::max(g_d0, std::max(g_r1, g_b2)));
+  }
+#else
+  (void)hsaco_env;
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -8094,6 +8595,8 @@ int main() {
   run_metal_fitq2_sg_tg_parity_test(hsaco_env);
   run_metal_vision_parity_test(hsaco_env);
   run_metal_solospec_bf16_path_parity_test(hsaco_env);
+  run_metal_lora_parity_test(hsaco_env);
+  run_metal_fitq2_solospec_parity_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {

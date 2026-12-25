@@ -14931,11 +14931,13 @@ class MuseGlimmerEngine {
     if (!site.valid()) return true;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     (void)x_f16_va;
+    const uint32_t up_gx = static_cast<uint32_t>((site.out_dim + 7) / 8);
+    const uint32_t m_tiles16 = static_cast<uint32_t>((M + 15) / 16);
     if (k_.lora_down != nullptr && site.rank <= 256) {
       const uint64_t z_va = scratch_buf_.va + sc_.lora_z_off;
       return burst.emit(k_.lora_down,
                         static_cast<uint32_t>((site.rank + 7) / 8),
-                        static_cast<uint32_t>((M + 7) / 8), 1, 256, 1, 1,
+                        m_tiles16, 1, 256, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(x_f32_va, err) &&
                                  kp.push_ptr(site.a_va, err) &&
@@ -14946,7 +14948,7 @@ class MuseGlimmerEngine {
                                  kp.push<int32_t>(static_cast<int32_t>(site.w_fmt), err);
                         },
                         err) &&
-             burst.emit(k_.lora_up_add, static_cast<uint32_t>((site.out_dim + 255) / 256), 1, 1, 256, 1, 1,
+             burst.emit(k_.lora_up_add, up_gx, m_tiles16, 1, 256, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(0ull, err) &&
                                  kp.push_ptr(0ull, err) &&
@@ -14963,7 +14965,7 @@ class MuseGlimmerEngine {
                         },
                         err);
     }
-    return burst.emit(k_.lora_up_add, static_cast<uint32_t>((site.out_dim + 255) / 256), 1, 1, 256, 1, 1,
+    return burst.emit(k_.lora_up_add, up_gx, m_tiles16, 1, 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(x_f32_va, err) &&
                                kp.push_ptr(site.a_va, err) &&
