@@ -238,13 +238,15 @@ inline void pack_bitplanes_from_q8_soa(
       uint32_t* p1_row = p1 + static_cast<size_t>(r) * static_cast<size_t>(nblk);
       for (int32_t b = 0; b < nblk; ++b) {
         const float d = f16_to_f32(drow[b]);
-        const float q_tau = (d > 0.0f) ? (tau / d) : std::numeric_limits<float>::infinity();
+        const float abs_d = std::fabs(d);
+        const float q_tau = (abs_d > 0.0f) ? (tau / abs_d) : std::numeric_limits<float>::infinity();
+        const bool neg_d = (d < 0.0f);
         const int8_t* qb = qrow + static_cast<size_t>(b) * 32u;
         uint32_t s_word = 0u;
         uint32_t m_word = 0u;
         for (int32_t i = 0; i < 32; ++i) {
           const int32_t q = static_cast<int32_t>(qb[i]);
-          if (q >= 0) s_word |= (1u << static_cast<uint32_t>(i));
+          if (neg_d ? (q <= 0) : (q >= 0)) s_word |= (1u << static_cast<uint32_t>(i));
           if (static_cast<float>(std::abs(q)) >= q_tau) m_word |= (1u << static_cast<uint32_t>(i));
         }
         p0_row[b] = s_word;

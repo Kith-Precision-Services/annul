@@ -700,7 +700,7 @@ inline TensorBlob make_fm2e_exps(
   return TensorBlob{name, 24u, {static_cast<uint64_t>(buf.size())}, std::move(buf)};
 }
 
-inline std::vector<uint8_t> build_fitq2_nemochonk_gguf() {
+inline std::vector<uint8_t> build_fitq2_nemochonk_gguf(uint8_t uniform_code_id = 0u) {
   constexpr uint32_t D = 128;
   constexpr uint32_t S = 3;
   constexpr uint32_t V = 64;
@@ -715,10 +715,15 @@ inline std::vector<uint8_t> build_fitq2_nemochonk_gguf() {
   constexpr uint32_t TOP_K = 2;
   constexpr uint32_t LAT = 128;
   constexpr uint32_t EXP_H = 256;
-  // Mix all 3 codes (t2p5=1, t3=2, t3p5=3) + pruned live_dims (both full 256 and pruned 113 -> padded 128)!
+  // Mix all 3 codes (t2p5=1, t3=2, t3p5=3) + pruned live_dims (both full 256 and pruned 113 -> padded 128),
+  // or uniform code_id (2 or 3) to exercise specialized _c2 / _c3 grouped FITQ2 kernels.
   const std::vector<uint32_t> live_dims = {256, 113, 240, 128, 197, 96, 256, 113};
-  const std::vector<uint8_t> code_ids_w1 = {1, 2, 3, 2, 1, 3, 2, 3};
-  const std::vector<uint8_t> code_ids_w2 = {2, 3, 1, 3, 2, 2, 3, 1};
+  const std::vector<uint8_t> code_ids_w1 =
+      (uniform_code_id != 0u) ? std::vector<uint8_t>(N_EXP, uniform_code_id)
+                              : std::vector<uint8_t>{1, 2, 3, 2, 1, 3, 2, 3};
+  const std::vector<uint8_t> code_ids_w2 =
+      (uniform_code_id != 0u) ? std::vector<uint8_t>(N_EXP, uniform_code_id)
+                              : std::vector<uint8_t>{2, 3, 1, 3, 2, 2, 3, 1};
 
   std::mt19937 rng(20261223u);
   std::vector<TensorBlob> ts;
