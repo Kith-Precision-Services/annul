@@ -272,6 +272,18 @@ int main() {
     assert(auto_layers.size() == 3u && auto_layers[0] + auto_layers[1] + auto_layers[2] == 52);
     for (int32_t cnt : auto_layers) assert(cnt == 17 || cnt == 18);
 
+    // 52 layers, 3 stages, loop [24,28) passes=4 + DFlash-2 on Stage 2:
+    // balances Stage 0 (230) / Stage 1 (40 + 4*46 = 224) / Stage 2 (210 + 20 = 230) -> {23, 8, 21}.
+    assert(compute_visit_weighted_pp_layers(52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true));
+    assert((auto_layers == std::vector<int32_t>{23, 8, 21}));
+    assert(classify_pp_loop_span(0, 23, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+    assert(classify_pp_loop_span(23, 31, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+    assert(classify_pp_loop_span(31, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+
+    // 52 layers, 3 stages, no loop + DFlash-2 on Stage 2 -> {18, 18, 16} (180 / 180 / 180).
+    assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr, /*has_dflash2=*/true));
+    assert((auto_layers == std::vector<int32_t>{18, 18, 16}));
+
     // Invalid inputs fail cleanly.
     assert(!compute_visit_weighted_pp_layers(52, 1, 24, 28, 4, auto_layers, aerr));
     assert(!compute_visit_weighted_pp_layers(52, 3, 24, 60, 4, auto_layers, aerr));
