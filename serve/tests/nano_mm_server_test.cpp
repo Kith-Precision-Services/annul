@@ -4166,6 +4166,65 @@ void test_compare_facts_parity_and_inference_debias_rev_margin() {
   }
   assert(n_lines == kCompareFactsMax);
 
+  // Few-shot regression #1: `prefix` isolates target case at bottom + last-tie-break.
+  const std::string f_pref = extract_compare_facts(
+      "Here are labeled reference examples (do not decide these):\n\n"
+      "Example 1.\nInput: error_rate: 0.005\nlatency: 90 ms\nAnswer: approve\n\n"
+      "Now decide this input:\nerror_rate: 0.025\nlatency: 250 ms",
+      "Require error_rate <= 0.01 and latency <= 200 ms",
+      {});
+  assert(f_pref ==
+         "[COMPARE] error_rate: 0.025 vs <= 0.01 => GREATER (+0.015; FAIL)\n"
+         "[COMPARE] latency: 250ms vs <= 200ms => GREATER (+50ms; FAIL)");
+  const std::string f_pref_tier = extract_compare_facts(
+      "Example 1.\nInput: latency: 50 ms\nAnswer: ok\n\n"
+      "Current Case:\nlatency: 300 ms\nuser query: check timeout",
+      "Check latency <= 200 ms",
+      {});
+  assert(f_pref_tier == "[COMPARE] latency: 300ms vs <= 200ms => GREATER (+100ms; FAIL)");
+  const std::string f_pref_last = extract_compare_facts(
+      "latency: 50 ms\nlatency: 250 ms",
+      "Check latency <= 200 ms",
+      {});
+  assert(f_pref_last == "[COMPARE] latency: 250ms vs <= 200ms => GREATER (+50ms; FAIL)");
+
+  // Few-shot regression #2: `criteria_examples` strips option worked examples.
+  const std::string f_crit = extract_compare_facts(
+      "latency: 180 ms\nchlorine: 2.5",
+      "Pick the matching option.",
+      {
+          {"a", "Fast path (Example: chlorine <= 1.0 and latency <= 100 ms (peak))."},
+          {"b", "Slow path; Example 1: latency <= 50 ms"},
+          {"c", "Alt path (see note, e.g. latency >= 500 ms) and chlorine <= 1.0"},
+          {"d", "Trail path e.g. latency >= 900 ms"},
+          {"e", "Safe path: latency <= 200 ms"},
+      });
+  assert(f_crit ==
+         "[COMPARE] chlorine: 2.5 vs <= 1 => GREATER (+1.5; FAIL)\n"
+         "[COMPARE] latency: 180ms vs <= 200ms => LESS (-20ms; PASS)");
+
+  // Few-shot regression #3: `instructions_ask` strips trailing example blocks.
+  const std::string f_inst = extract_compare_facts(
+      "elapsed_days: 33 days",
+      "Decide policy for this return.\n\nExamples:\n"
+      "Example 1: elapsed_days <= 15 days -> refund\n"
+      "Example 2: elapsed_days <= 30 days -> partial",
+      {{"refund", "Allow if elapsed_days <= 30 days"}});
+  assert(f_inst == "[COMPARE] elapsed_days: 33d vs <= 30d => GREATER (+3d; FAIL)");
+  assert(extract_compare_facts(
+             "latency: 180 ms", "Pick one\n### Example\nlatency <= 100 ms", {})
+             .empty());
+  assert(extract_compare_facts(
+             "latency: 180 ms", "Pick one\nExample 1: latency <= 100 ms", {})
+             .empty());
+
+  // Few-shot regression #4: generic-token-only overlap produces 0 false matches.
+  assert(extract_compare_facts("latency_pct: 5.0%", "chlorine_pct <= 2.0%", {}).empty());
+  assert(extract_compare_facts("auth_ms: 300 ms", "p95_ms <= 200 ms", {}).empty());
+  assert(extract_compare_facts("error_rate_pct: 1.5%", "p99_rate_pct <= 1.0%", {}).empty());
+  assert(extract_compare_facts("canary_error_rate: 0.02", "error_rate <= 0.01", {}) ==
+         "[COMPARE] canary_error_rate: 0.02 vs <= 0.01 => GREATER (+0.01; FAIL)");
+
   // 2. Server /health flags + bundle `compare_facts_on` detection + selective rev + cached prior debias.
   auto cfg = make_synth_mm_arch();
   cfg.layer_types = {

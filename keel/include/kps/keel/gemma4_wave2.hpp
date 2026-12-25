@@ -1192,6 +1192,201 @@ inline std::string format_signed(double v) {
   return "-" + format_num(-v);
 }
 
+// Tokens too generic to establish a cross-key match on their own without an exact `norm_key`
+// match or at least one distinctive non-generic overlapping token.
+inline bool is_generic_token(std::string_view t) noexcept {
+  static constexpr std::string_view kGeneric[] = {
+      "pct",   "ms",      "sec",    "min",     "max",       "rate",     "lag",
+      "err",   "days",    "usd",    "qty",     "val",       "num",      "score",
+      "count", "total",   "size",   "time",    "level",     "ratio",    "limit",
+      "cap",   "avg",     "p50",    "p95",     "p99",       "id",       "status",
+      "state", "data",    "value",  "metric",  "threshold", "check",    "rule",
+      "item",  "case",    "unit",   "units",   "amount",    "percent",  "hours",
+      "seconds", "minutes",
+  };
+  for (const auto g : kGeneric) {
+    if (t == g) return true;
+  }
+  return false;
+}
+
+inline bool is_marker_left_boundary(std::string_view s, size_t pos) noexcept {
+  if (pos == 0u) return true;
+  const unsigned char prev = static_cast<unsigned char>(s[pos - 1u]);
+  return !is_word(prev) && prev != '-' && prev != '.';
+}
+
+inline bool match_numbered_example(std::string_view low, size_t pos) noexcept {
+  constexpr std::string_view kPrefix = "example ";
+  const size_t n = low.size();
+  if (pos + kPrefix.size() <= n && low.substr(pos, kPrefix.size()) == kPrefix) {
+    size_t j = pos + kPrefix.size();
+    const size_t d0 = j;
+    while (j < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(low[j]))) ++j;
+    if (j > d0 && j < n && (low[j] == ':' || low[j] == '.')) return true;
+  }
+  return false;
+}
+
+inline bool match_option_example_marker(std::string_view low, size_t pos) noexcept {
+  const size_t n = low.size();
+  if (pos + 9u <= n && low.substr(pos, 9u) == "examples:") return true;
+  if (pos + 8u <= n && low.substr(pos, 8u) == "example:") return true;
+  if (match_numbered_example(low, pos)) return true;
+  if (pos + 4u <= n && low.substr(pos, 4u) == "e.g." &&
+      (pos + 4u >= n || !is_alnum(static_cast<unsigned char>(low[pos + 4u])))) {
+    return true;
+  }
+  return false;
+}
+
+inline bool find_first_example_header(std::string_view low, size_t& out_pos) noexcept {
+  const size_t n = low.size();
+  for (size_t p = 0u; p < n; ++p) {
+    if (!is_marker_left_boundary(low, p)) continue;
+    if (p + 11u <= n && low.substr(p, 11u) == "### example") {
+      out_pos = p;
+      return true;
+    }
+    if (p + 9u <= n && low.substr(p, 9u) == "examples:") {
+      out_pos = p;
+      return true;
+    }
+    if (p + 9u <= n && low.substr(p, 9u) == "example 1" &&
+        (p + 9u >= n || !is_word(static_cast<unsigned char>(low[p + 9u])))) {
+      out_pos = p;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool find_last_delim_end(std::string_view low, size_t start,
+                                const std::string_view* delims, size_t n_delims,
+                                size_t& out_end) noexcept {
+  const size_t n = low.size();
+  bool found = false;
+  size_t best_pos = 0u;
+  size_t best_end = 0u;
+  for (size_t p = start; p < n; ++p) {
+    if (!is_marker_left_boundary(low, p)) continue;
+    for (size_t di = 0u; di < n_delims; ++di) {
+      const std::string_view d = delims[di];
+      if (p + d.size() <= n && low.substr(p, d.size()) == d) {
+        const size_t end = p + d.size();
+        if (!found || p > best_pos || (p == best_pos && end > best_end)) {
+          found = true;
+          best_pos = p;
+          best_end = end;
+        }
+      }
+    }
+  }
+  if (found) out_end = best_end;
+  return found;
+}
+
+// If `state` contains a few-shot example header, slice after the last target-case delimiter
+// following that header (Tier-1 unambiguous delimiters take priority over `query:`/`input:`).
+inline std::string_view isolate_target_state(std::string_view state) {
+  const std::string low = ascii_lower(state);
+  size_t hdr_pos = 0u;
+  if (!find_first_example_header(low, hdr_pos)) return state;
+  static constexpr std::string_view kTier1[] = {
+      "now decide this input:",
+      "current case:",
+      "target case:",
+      "new case:",
+      "actual case:",
+      "actual input:",
+      "test case:",
+      "test input:",
+  };
+  size_t end = 0u;
+  if (find_last_delim_end(low, hdr_pos, kTier1, sizeof(kTier1) / sizeof(kTier1[0]), end)) {
+    return state.substr(end);
+  }
+  static constexpr std::string_view kTier2[] = {"query:", "input:"};
+  if (find_last_delim_end(low, hdr_pos, kTier2, sizeof(kTier2) / sizeof(kTier2[0]), end)) {
+    return state.substr(end);
+  }
+  return state;
+}
+
+// Slice `ask` before the first trailing worked-example block.
+inline std::string_view strip_ask_examples(std::string_view ask) {
+  const std::string low = ascii_lower(ask);
+  const size_t n = low.size();
+  for (size_t p = 0u; p < n; ++p) {
+    if (!is_marker_left_boundary(low, p)) continue;
+    if (p + 11u <= n && low.substr(p, 11u) == "### example") return ask.substr(0u, p);
+    if (p + 9u <= n && low.substr(p, 9u) == "examples:") return ask.substr(0u, p);
+    if (p + 10u <= n && low.substr(p, 9u) == "example 1" &&
+        (low[p + 9u] == ':' || low[p + 9u] == '.')) {
+      return ask.substr(0u, p);
+    }
+  }
+  return ask;
+}
+
+// Strip parenthetical or trailing worked-example spans from an option description.
+inline std::string strip_option_examples(std::string_view desc) {
+  const std::string low = ascii_lower(desc);
+  const size_t n = desc.size();
+  std::string out;
+  out.reserve(n);
+  size_t i = 0u;
+  size_t paren_depth = 0u;
+  while (i < n) {
+    if (desc[i] == '(') {
+      size_t j = i + 1u;
+      while (j < n && (desc[j] == ' ' || desc[j] == '\t')) ++j;
+      if (match_option_example_marker(low, j)) {
+        size_t depth = 1u;
+        size_t k = i + 1u;
+        while (k < n && depth > 0u) {
+          if (desc[k] == '(') ++depth;
+          else if (desc[k] == ')') --depth;
+          ++k;
+        }
+        i = k;
+        continue;
+      }
+      ++paren_depth;
+      out.push_back(desc[i]);
+      ++i;
+      continue;
+    }
+    if (desc[i] == ')') {
+      if (paren_depth > 0u) --paren_depth;
+      out.push_back(desc[i]);
+      ++i;
+      continue;
+    }
+    if (is_marker_left_boundary(low, i) && match_option_example_marker(low, i)) {
+      if (paren_depth > 0u) {
+        size_t nested = 0u;
+        size_t k = i;
+        while (k < n) {
+          if (desc[k] == '(') {
+            ++nested;
+          } else if (desc[k] == ')') {
+            if (nested == 0u) break;
+            --nested;
+          }
+          ++k;
+        }
+        i = k;
+        continue;
+      }
+      break;
+    }
+    out.push_back(desc[i]);
+    ++i;
+  }
+  return out;
+}
+
 }  // namespace compare_detail
 
 // Extract up to 12 deterministic, sorted, domain-agnostic `[COMPARE]` numeric-comparison facts
@@ -1200,31 +1395,43 @@ inline std::string format_signed(double v) {
     std::string_view state,
     std::string_view ask,
     const std::vector<std::pair<std::string, std::string>>& options) {
-  const auto measurements = compare_detail::extract_state_measurements(state);
+  const std::string_view target_state = compare_detail::isolate_target_state(state);
+  const auto measurements = compare_detail::extract_state_measurements(target_state);
   if (measurements.empty()) return {};
 
   std::vector<compare_detail::Threshold> thresholds;
-  compare_detail::extract_thresholds_from_text(ask, thresholds);
+  const std::string_view clean_ask = compare_detail::strip_ask_examples(ask);
+  compare_detail::extract_thresholds_from_text(clean_ask, thresholds);
   for (const auto& [k, desc] : options) {
     (void)k;
-    if (!desc.empty()) compare_detail::extract_thresholds_from_text(desc, thresholds);
+    if (!desc.empty()) {
+      const std::string clean_desc = compare_detail::strip_option_examples(desc);
+      if (!clean_desc.empty()) {
+        compare_detail::extract_thresholds_from_text(clean_desc, thresholds);
+      }
+    }
   }
   if (thresholds.empty()) return {};
 
   struct MatchScore {
     uint8_t exact{0};
+    size_t dist_cnt{0};
+    size_t dist_len{0};
     size_t overlap_cnt{0};
     size_t overlap_len{0};
     int64_t neg_extra{0};
     bool operator>(const MatchScore& o) const noexcept {
       if (exact != o.exact) return exact > o.exact;
+      if (dist_cnt != o.dist_cnt) return dist_cnt > o.dist_cnt;
+      if (dist_len != o.dist_len) return dist_len > o.dist_len;
       if (overlap_cnt != o.overlap_cnt) return overlap_cnt > o.overlap_cnt;
       if (overlap_len != o.overlap_len) return overlap_len > o.overlap_len;
       return neg_extra > o.neg_extra;
     }
     bool operator==(const MatchScore& o) const noexcept {
-      return exact == o.exact && overlap_cnt == o.overlap_cnt &&
-             overlap_len == o.overlap_len && neg_extra == o.neg_extra;
+      return exact == o.exact && dist_cnt == o.dist_cnt && dist_len == o.dist_len &&
+             overlap_cnt == o.overlap_cnt && overlap_len == o.overlap_len &&
+             neg_extra == o.neg_extra;
     }
   };
 
@@ -1239,24 +1446,30 @@ inline std::string format_signed(double v) {
       double state_in_t = 0.0;
       if (!compare_detail::convert_state_to_thresh_unit(m, th, state_in_t)) continue;
       const uint8_t exact = (m.norm_key == th.norm_key) ? 1u : 0u;
+      size_t dist_cnt = 0u;
+      size_t dist_len = 0u;
       size_t overlap_cnt = 0u;
       size_t overlap_len = 0u;
       for (const auto& t : th.tokens) {
         if (std::find(m.tokens.begin(), m.tokens.end(), t) != m.tokens.end()) {
           ++overlap_cnt;
           overlap_len += t.size();
+          if (!compare_detail::is_generic_token(t)) {
+            ++dist_cnt;
+            dist_len += t.size();
+          }
         }
       }
-      if (exact == 0u && overlap_cnt == 0u) continue;
+      if (exact == 0u && dist_cnt == 0u) continue;
       const int64_t extra = (m.tokens.size() > overlap_cnt)
                                 ? static_cast<int64_t>(m.tokens.size() - overlap_cnt)
                                 : 0;
-      const MatchScore sc{exact, overlap_cnt, overlap_len, -extra};
+      const MatchScore sc{exact, dist_cnt, dist_len, overlap_cnt, overlap_len, -extra};
       const bool replace =
           !has_best || sc > best_score ||
           (sc == best_score &&
            (m.norm_key < measurements[best_mi].norm_key ||
-            (m.norm_key == measurements[best_mi].norm_key && mi < best_mi)));
+            (m.norm_key == measurements[best_mi].norm_key && mi > best_mi)));
       if (replace) {
         has_best = true;
         best_score = sc;
