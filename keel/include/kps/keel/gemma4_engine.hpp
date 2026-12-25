@@ -467,6 +467,8 @@ class Gemma4Engine {
           vk_ptr->set_max_vram_budget_bytes(80ULL * 1024ULL * 1024ULL * 1024ULL);
         } else if (arch_.hidden_size > 1536) {
           vk_ptr->set_max_vram_budget_bytes(16ULL * 1024ULL * 1024ULL * 1024ULL);
+        } else if (opts_.max_slots > 4) {
+          vk_ptr->set_max_vram_budget_bytes(32ULL * 1024ULL * 1024ULL * 1024ULL);
         }
       }
     }
