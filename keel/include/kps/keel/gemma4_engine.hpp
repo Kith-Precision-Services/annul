@@ -2403,7 +2403,7 @@ class Gemma4Engine {
     }
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    if (active_backend_ == Gemma4BackendKind::Metal) {
+    if (active_backend_ == Gemma4BackendKind::Metal && !kv_unshare_active_) {
       return run_subchunk_metal(sl, M, pos_start, is_last_chunk, loop_passes, out, err,
                                 l14_sum_acc, l14_rel_start, l14_rel_end);
     }
