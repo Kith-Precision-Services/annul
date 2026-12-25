@@ -4115,12 +4115,71 @@ void test_choice_span_and_xval_num_parity() {
   }
   assert(causal_chunk_diff < 1e-5);
 
+  // Verify xval_num is prompt-only (`sl.seq_len == 0`): continuation `decode_step` (`sl.seq_len > 0`)
+  // on numeric tokens adds exact 0.00e+00 delta (bit-for-bit parity with Rust prefix-only xval_num).
+  double decode_xval_diff = 0.0;
+  {
+    Gemma4ModelArchive arch_base, arch_xval;
+    std::string err;
+    assert(arch_base.open(base_dir.string(), err));
+    assert(arch_xval.open(xval_dir.string(), err));
+    assert(!arch_base.has_tokenizer() || arch_xval.has_tokenizer());
+    Gemma4EngineOptions eopts;
+    eopts.backend = Gemma4BackendKind::Cpu;
+    eopts.max_slots = 1;
+    eopts.max_full_ctx = 128;
+    Gemma4Engine eng_base, eng_xval;
+    assert(eng_base.init(arch_base, eopts, err));
+    assert(eng_xval.init(arch_xval, eopts, err));
+
+    // Non-numeric prompt: prefill KV state is bit-for-bit identical between base & xval engines.
+    std::vector<uint32_t> non_num_prompt;
+    assert(arch_xval.tokenize("alpha beta gamma", non_num_prompt, /*add_bos=*/true,
+                              /*parse_special=*/false, err));
+    assert(non_num_prompt.size() > 2u);
+    Gemma4ForwardResult p_base, p_xval;
+    assert(eng_base.prefill_and_eval(0, non_num_prompt.data(), non_num_prompt.size(),
+                                     nullptr, 0u, 1, false, true, p_base, err));
+    assert(eng_xval.prefill_and_eval(0, non_num_prompt.data(), non_num_prompt.size(),
+                                     nullptr, 0u, 1, false, true, p_xval, err));
+    for (size_t d = 0u; d < p_base.last_hidden.size(); ++d) {
+      assert(p_base.last_hidden[d] == p_xval.last_hidden[d]);
+    }
+
+    // Continuation decode_steps (`sl.seq_len > 0`) over numeric thought tokens ("999", "100", close 101):
+    // xval_num MUST be skipped so hidden states & choice logits match base with exact 0.00e+00 delta.
+    std::vector<uint32_t> num_thought;
+    assert(arch_xval.tokenize("999 100", num_thought, /*add_bos=*/false,
+                              /*parse_special=*/false, err));
+    assert(!num_thought.empty());
+    num_thought.push_back(101u);
+    Gemma4ForwardResult s_base, s_xval;
+    for (size_t i = 0u; i < num_thought.size(); ++i) {
+      const bool is_end = (i + 1u == num_thought.size());
+      assert(eng_base.decode_step(0, num_thought[i], 1, !is_end, is_end, s_base, err));
+      assert(eng_xval.decode_step(0, num_thought[i], 1, !is_end, is_end, s_xval, err));
+      for (size_t d = 0u; d < s_base.last_hidden.size(); ++d) {
+        decode_xval_diff = std::max(
+            decode_xval_diff,
+            std::abs(static_cast<double>(s_base.last_hidden[d] - s_xval.last_hidden[d])));
+      }
+      if (is_end) {
+        for (size_t c = 0u; c < 3u; ++c) {
+          decode_xval_diff = std::max(
+              decode_xval_diff,
+              std::abs(static_cast<double>(s_base.choice_logits[c] - s_xval.choice_logits[c])));
+        }
+      }
+    }
+    assert(decode_xval_diff == 0.0);
+  }
+
   for (const auto& d : {base_dir, zero_dir, span_dir, xval_dir, both_dir, xval_causal_dir}) {
     std::filesystem::remove_all(d);
   }
   std::printf(
-      "[PASS] test_choice_span_and_xval_num_parity (zero_diff=%.2e span_diff=%.4f xval_diff=%.4f chunk_diff=%.2e causal_chunk=%.2e)\n",
-      zero_diff, span_diff, xval_diff, chunk_diff, causal_chunk_diff);
+      "[PASS] test_choice_span_and_xval_num_parity (zero_diff=%.2e span_diff=%.4f xval_diff=%.4f chunk_diff=%.2e causal_chunk=%.2e decode_xval=%.2e)\n",
+      zero_diff, span_diff, xval_diff, chunk_diff, causal_chunk_diff, decode_xval_diff);
 }
 
 void test_upper_loop_bidir_and_choice_span_parity() {

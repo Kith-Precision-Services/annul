@@ -1344,9 +1344,11 @@ class Gemma4Engine {
       }
     }
 
-    // Precompute full-prompt `xval_num.v1` features once so rank/median stay chunk-invariant.
+    // Precompute full-prompt `xval_num.v1` features once on initial prompt prefill (`sl.seq_len == 0`)
+    // so rank/median stay chunk-invariant and continuation `decode_step`s (`sl.seq_len > 0`) inject
+    // exact 0.0 (zero future-thought numeric leakage, bit-for-bit parity with Rust training).
     std::vector<float> xval_feats;
-    if (xval_num_.active && archive_ && archive_->has_tokenizer()) {
+    if (xval_num_.active && sl.seq_len == 0 && archive_ && archive_->has_tokenizer()) {
       xval_feats = extract_xval_num_features_from_tokenizer(
           archive_->tokenizer(), token_ids, n_tokens, mm_ptr.data());
     }
