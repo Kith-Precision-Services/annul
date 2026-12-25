@@ -1968,7 +1968,31 @@ struct MuseQkNormRopeKvTq4Args {
   float                qk_eps;
   float                qk_scale_factor;
   int                  full_page_toks;
+  int                  salt_layer;
 };
+
+inline int muse_tq8_row_bytes(int n_kv) {
+  return ((n_kv * 130 + 15) & ~15);
+}
+
+inline void muse_quant_tq8_simd32(
+    float4 u, thread uint& out_pk4, thread ushort& out_sc) {
+  float amax = max(max(abs(u.x), abs(u.y)), max(abs(u.z), abs(u.w)));
+  amax = simd_max(amax);
+  if (!(amax > 1e-12f)) {
+    out_pk4 = 0u;
+    out_sc = 0u;
+    return;
+  }
+  const float sc = amax * (1.0f / 127.0f);
+  const float inv_sc = 127.0f / amax;
+  const uint q0 = uint(uchar(char(clamp(int(rint(u.x * inv_sc)), -127, 127))));
+  const uint q1 = uint(uchar(char(clamp(int(rint(u.y * inv_sc)), -127, 127))));
+  const uint q2 = uint(uchar(char(clamp(int(rint(u.z * inv_sc)), -127, 127))));
+  const uint q3 = uint(uchar(char(clamp(int(rint(u.w * inv_sc)), -127, 127))));
+  out_pk4 = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+  out_sc = f32_to_f16(sc);
+}
 
 inline void muse_quant_tq4_simd32(
     float4 u, bool is_key, thread ushort& out_pk, thread ushort& out_sc) {
@@ -1994,10 +2018,11 @@ inline void muse_quant_tq4_simd32(
   out_sc = f32_to_f16(alpha);
 }
 
-kernel void k_muse_qk_norm_rope_kv_write_tq4(
-    constant MuseQkNormRopeKvTq4Args& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  lane [[thread_index_in_simdgroup]]) {
+template <bool kIsKTq8>
+inline void muse_qk_norm_rope_kv_write_tq_core(
+    constant MuseQkNormRopeKvTq4Args& a,
+    uint3 tgid,
+    uint  lane) {
   const int h_idx = int(tgid.x);
   const int m = int(tgid.y);
   if (m >= a.M || h_idx >= a.n_heads + a.n_kv || a.head_dim != 128) return;
@@ -2011,6 +2036,8 @@ kernel void k_muse_qk_norm_rope_kv_write_tq4(
   const int pos = (a.slot_pos != nullptr) ? a.slot_pos[m] : (a.pos0 + m);
   const bool is_q = (h_idx < a.n_heads);
   const int kh = is_q ? h_idx : (h_idx - a.n_heads);
+  const int G = a.n_heads / a.n_kv;
+  const uint salt = tq_fwht_kv_salt(a.salt_layer, is_q ? (kh / G) : kh);
   device float* vec = is_q ? (row + ulong(kh) * 128ul)
                            : (row + ulong(2 * qdim) + ulong(kh) * 128ul);
 
@@ -2040,7 +2067,7 @@ kernel void k_muse_qk_norm_rope_kv_write_tq4(
   }
 
   // Forward FWHT-128: Q stays rotated in qkvg for zero-upcode attention invariance!
-  tq_fwht128_simd32(v, lane, false);
+  tq_fwht128_simd32(v, lane, false, salt);
   if (is_q) {
     vec[d4 + 0] = v.x; vec[d4 + 1] = v.y; vec[d4 + 2] = v.z; vec[d4 + 3] = v.w;
     return;
@@ -2048,11 +2075,7 @@ kernel void k_muse_qk_norm_rope_kv_write_tq4(
 
   device const float* vsrc = row + ulong(2 * qdim + kvdim) + ulong(kh) * 128ul;
   float4 vv = float4(vsrc[d4 + 0], vsrc[d4 + 1], vsrc[d4 + 2], vsrc[d4 + 3]);
-  tq_fwht128_simd32(vv, lane, false);
-
-  ushort k_pk = 0u, k_sc = 0u, v_pk = 0u, v_sc = 0u;
-  muse_quant_tq4_simd32(v, true, k_pk, k_sc);
-  muse_quant_tq4_simd32(vv, false, v_pk, v_sc);
+  tq_fwht128_simd32(vv, lane, false, salt);
 
   device uchar* kc = (a.slot_k_ptrs != nullptr)
                          ? (device uchar*)a.slot_k_ptrs[m]
@@ -2060,15 +2083,45 @@ kernel void k_muse_qk_norm_rope_kv_write_tq4(
   device uchar* vc = (a.slot_v_ptrs != nullptr)
                          ? (device uchar*)a.slot_v_ptrs[m]
                          : a.v_cache_single;
-  device uchar* krow = muse_kv_row_rw_bytes(kc, pos, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
+  const int k_rb = kIsKTq8 ? muse_tq8_row_bytes(a.n_kv) : a.tq4_row_bytes;
+  device uchar* krow = muse_kv_row_rw_bytes(kc, pos, k_rb, a.swa_ring_cap, a.full_page_toks);
   device uchar* vrow = muse_kv_row_rw_bytes(vc, pos, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
-  ((device ushort*)(krow + ulong(kh) * 64ul))[lane] = k_pk;
+  if (kIsKTq8) {
+    uint k_pk4 = 0u;
+    ushort k_sc = 0u;
+    muse_quant_tq8_simd32(v, k_pk4, k_sc);
+    ((device uint*)(krow + ulong(kh) * 128ul))[lane] = k_pk4;
+    if (lane == 0u) {
+      *((device ushort*)(krow + ulong(a.n_kv) * 128ul + ulong(kh) * 2ul)) = k_sc;
+    }
+  } else {
+    ushort k_pk = 0u, k_sc = 0u;
+    muse_quant_tq4_simd32(v, true, k_pk, k_sc);
+    ((device ushort*)(krow + ulong(kh) * 64ul))[lane] = k_pk;
+    if (lane == 0u) {
+      *((device ushort*)(krow + ulong(a.n_kv) * 64ul + ulong(kh) * 2ul)) = k_sc;
+    }
+  }
+  ushort v_pk = 0u, v_sc = 0u;
+  muse_quant_tq4_simd32(vv, false, v_pk, v_sc);
   ((device ushort*)(vrow + ulong(kh) * 64ul))[lane] = v_pk;
   if (lane == 0u) {
-    const ulong sc_off = ulong(a.n_kv) * 64ul + ulong(kh) * 2ul;
-    *((device ushort*)(krow + sc_off)) = k_sc;
-    *((device ushort*)(vrow + sc_off)) = v_sc;
+    *((device ushort*)(vrow + ulong(a.n_kv) * 64ul + ulong(kh) * 2ul)) = v_sc;
   }
+}
+
+kernel void k_muse_qk_norm_rope_kv_write_tq4(
+    constant MuseQkNormRopeKvTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  muse_qk_norm_rope_kv_write_tq_core<false>(a, tgid, lane);
+}
+
+kernel void k_muse_qk_norm_rope_kv_write_tq8k(
+    constant MuseQkNormRopeKvTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  muse_qk_norm_rope_kv_write_tq_core<true>(a, tgid, lane);
 }
 
 // ---------------------------------------------------------------------------
@@ -2388,6 +2441,7 @@ struct MuseGqaFlashReduceArgs {
   int                  head_dim;
   int                  n_splits;
   int                  is_tq4;
+  int                  salt_layer;
 };
 
 kernel void k_muse_gqa16_flash_reduce_gate(
@@ -2447,7 +2501,7 @@ kernel void k_muse_gqa16_flash_reduce_gate(
     if (d < 32) {
       const int d4 = d << 2;
       float4 ov = float4(s_o[d4 + 0], s_o[d4 + 1], s_o[d4 + 2], s_o[d4 + 3]);
-      tq_fwht128_simd32(ov, uint(d), true);
+      tq_fwht128_simd32(ov, uint(d), true, tq_fwht_kv_salt(a.salt_layer, qh / (a.n_heads / a.n_kv)));
       s_o[d4 + 0] = ov.x; s_o[d4 + 1] = ov.y; s_o[d4 + 2] = ov.z; s_o[d4 + 3] = ov.w;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2490,14 +2544,18 @@ struct MuseGqaAttnTq4Args {
   int                  swa_ring_cap;
   int                  tq4_row_bytes;
   int                  full_page_toks;
+  int                  salt_layer;
 };
 
-kernel void k_muse_gqa16_wmma_attn_gate_tq4(
-    constant MuseGqaAttnTq4Args& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+template <bool kIsKTq8>
+inline void muse_gqa16_wmma_attn_gate_tq_core(
+    constant MuseGqaAttnTq4Args& a,
+    threadgroup half (&sK)[16][128],
+    threadgroup half (&sV)[16][128],
+    uint3 tgid,
+    uint  tid,
+    uint  lane,
+    uint  sg) {
   const int kvh = int(tgid.x);
   const int m = int(tgid.y);
   if (kvh >= a.n_kv || m >= a.M || a.head_dim != 128) return;
@@ -2522,13 +2580,13 @@ kernel void k_muse_gqa16_wmma_attn_gate_tq4(
                                ? (device const uchar*)a.slot_v_ptrs[m]
                                : a.v_cache_single;
 
-  threadgroup half sK[16][128];
-  threadgroup half sV[16][128];
-
   const float scale = rsqrt(128.0f);
   const int d4 = int(lane) << 2;
   const int gh0 = int(sg) * 4;
   const ulong sc_off = ulong(a.n_kv) * 64ul + ulong(kvh) * 2ul;
+  const int k_rb = kIsKTq8 ? muse_tq8_row_bytes(a.n_kv) : a.tq4_row_bytes;
+  const ulong k_sc_off = ulong(a.n_kv) * 128ul + ulong(kvh) * 2ul;
+  const uint salt = tq_fwht_kv_salt(a.salt_layer, kvh);
 
   float4 qv[4];
   float4 ov[4];
@@ -2549,20 +2607,30 @@ kernel void k_muse_gqa16_wmma_attn_gate_tq4(
 
   for (int tb = 0; tb < seq_len; tb += 16) {
     const int t_cnt = min(16, seq_len - tb);
-    // 16 tokens * 16 uint32_t (8 nibbles each) = 256 words -> 2 coalesced loads/thread!
     for (int idx = int(tid); idx < t_cnt * 16; idx += 128) {
       const int ti = idx >> 4;
       const int w8 = idx & 15;
       const int d8 = w8 << 3;
       const int t_abs = t_start + tb + ti;
-      device const uchar* kr = muse_kv_row_ro_bytes(kc, t_abs, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
+      device const uchar* kr = muse_kv_row_ro_bytes(kc, t_abs, k_rb, a.swa_ring_cap, a.full_page_toks);
       device const uchar* vr = muse_kv_row_ro_bytes(vc, t_abs, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
-      const uint kpk = *((device const uint*)(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul));
+      if (kIsKTq8) {
+        const uint2 kpk = *reinterpret_cast<device const uint2*>(kr + ulong(kvh) * 128ul + ulong(w8) * 8ul);
+        const half ksc = as_type<half>(*reinterpret_cast<device const ushort*>(kr + k_sc_off));
+        const half4 kh0 = tq_tq8_unpack_h4(kpk.x, ksc);
+        const half4 kh1 = tq_tq8_unpack_h4(kpk.y, ksc);
+        *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 0]) = kh0;
+        *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 4]) = kh1;
+      } else {
+        const uint kpk = *((device const uint*)(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul));
+        const float ksc = f16_to_f32(*((device const ushort*)(kr + sc_off)));
+        for (int j = 0; j < 8; ++j) {
+          sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
+        }
+      }
       const uint vpk = *((device const uint*)(vr + ulong(kvh) * 64ul + ulong(w8) * 4ul));
-      const float ksc = f16_to_f32(*((device const ushort*)(kr + sc_off)));
       const float vsc = f16_to_f32(*((device const ushort*)(vr + sc_off)));
       for (int j = 0; j < 8; ++j) {
-        sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
         sV[ti][d8 + j] = half(tq_tq4_centroid((vpk >> uint(j * 4)) & 15u) * vsc);
       }
     }
@@ -2601,7 +2669,7 @@ kernel void k_muse_gqa16_wmma_attn_gate_tq4(
       const float inv_l = (run_sum[h] > 0.0f) ? (1.0f / run_sum[h]) : 0.0f;
       float4 res = ov[h] * inv_l;
       // In-register inverse FWHT-128 (0 TG memory!) before * sigmoid(gate)!
-      tq_fwht128_simd32(res, lane, true);
+      tq_fwht128_simd32(res, lane, true, salt);
       const ulong base_i = ulong(gh) * 128ul + ulong(d4);
       const float r0 = res.x * muse_sigmoid(g_ptr[base_i + 0]);
       const float r1 = res.y * muse_sigmoid(g_ptr[base_i + 1]);
@@ -2618,6 +2686,28 @@ kernel void k_muse_gqa16_wmma_attn_gate_tq4(
       }
     }
   }
+}
+
+kernel void k_muse_gqa16_wmma_attn_gate_tq4(
+    constant MuseGqaAttnTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_gqa16_wmma_attn_gate_tq_core<false>(a, sK, sV, tgid, tid, lane, sg);
+}
+
+kernel void k_muse_gqa16_wmma_attn_gate_tq8k(
+    constant MuseGqaAttnTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_gqa16_wmma_attn_gate_tq_core<true>(a, sK, sV, tgid, tid, lane, sg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2647,12 +2737,15 @@ struct MuseGqaFlashSplitTq4Args {
   int                  full_page_toks;
 };
 
-kernel void k_muse_gqa16_flash_split_tq4(
-    constant MuseGqaFlashSplitTq4Args& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+template <bool kIsKTq8>
+inline void muse_gqa16_flash_split_tq_core(
+    constant MuseGqaFlashSplitTq4Args& a,
+    threadgroup half (&sK)[16][128],
+    threadgroup half (&sV)[16][128],
+    uint3 tgid,
+    uint  tid,
+    uint  lane,
+    uint  sg) {
   const int kvh = int(tgid.x);
   const int m = int(tgid.y);
   const int split_id = int(tgid.z);
@@ -2690,13 +2783,12 @@ kernel void k_muse_gqa16_flash_split_tq4(
                                ? (device const uchar*)a.slot_v_ptrs[m]
                                : a.v_cache_single;
 
-  threadgroup half sK[16][128];
-  threadgroup half sV[16][128];
-
   const float scale = rsqrt(128.0f);
   const int d4 = int(lane) << 2;
   const int gh0 = int(sg) * 4;
   const ulong sc_off = ulong(a.n_kv) * 64ul + ulong(kvh) * 2ul;
+  const int k_rb = kIsKTq8 ? muse_tq8_row_bytes(a.n_kv) : a.tq4_row_bytes;
+  const ulong k_sc_off = ulong(a.n_kv) * 128ul + ulong(kvh) * 2ul;
 
   float4 qv[4];
   float4 ov[4];
@@ -2723,14 +2815,23 @@ kernel void k_muse_gqa16_flash_split_tq4(
       const int w8 = idx & 15;
       const int d8 = w8 << 3;
       const int t_abs = t_base + tb + ti;
-      device const uchar* kr = muse_kv_row_ro_bytes(kc, t_abs, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
+      device const uchar* kr = muse_kv_row_ro_bytes(kc, t_abs, k_rb, a.swa_ring_cap, a.full_page_toks);
       device const uchar* vr = muse_kv_row_ro_bytes(vc, t_abs, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
-      const uint kpk = *((device const uint*)(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul));
+      if (kIsKTq8) {
+        const uint2 kpk = *reinterpret_cast<device const uint2*>(kr + ulong(kvh) * 128ul + ulong(w8) * 8ul);
+        const half ksc = as_type<half>(*reinterpret_cast<device const ushort*>(kr + k_sc_off));
+        *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 0]) = tq_tq8_unpack_h4(kpk.x, ksc);
+        *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 4]) = tq_tq8_unpack_h4(kpk.y, ksc);
+      } else {
+        const uint kpk = *((device const uint*)(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul));
+        const float ksc = f16_to_f32(*((device const ushort*)(kr + sc_off)));
+        for (int j = 0; j < 8; ++j) {
+          sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
+        }
+      }
       const uint vpk = *((device const uint*)(vr + ulong(kvh) * 64ul + ulong(w8) * 4ul));
-      const float ksc = f16_to_f32(*((device const ushort*)(kr + sc_off)));
       const float vsc = f16_to_f32(*((device const ushort*)(vr + sc_off)));
       for (int j = 0; j < 8; ++j) {
-        sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
         sV[ti][d8 + j] = half(tq_tq4_centroid((vpk >> uint(j * 4)) & 15u) * vsc);
       }
     }
@@ -2773,6 +2874,28 @@ kernel void k_muse_gqa16_flash_split_tq4(
   }
 }
 
+kernel void k_muse_gqa16_flash_split_tq4(
+    constant MuseGqaFlashSplitTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_gqa16_flash_split_tq_core<false>(a, sK, sV, tgid, tid, lane, sg);
+}
+
+kernel void k_muse_gqa16_flash_split_tq8k(
+    constant MuseGqaFlashSplitTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_gqa16_flash_split_tq_core<true>(a, sK, sV, tgid, tid, lane, sg);
+}
+
 // ---------------------------------------------------------------------------
 // 7f. FlashAttention-2 Q-Block Prefill (k_muse_gqa16_prefill_fa2 & _tq4).
 // Tiles Q_block=16 x BH=2 heads (32 Q-rows/TG, 8 head-pairs per kvh) using
@@ -2800,7 +2923,7 @@ inline half4 muse_tq4_unpack_h4(ushort pk, half sc) {
                tq_tq4_centroid((pk >> 12u) & 15u) * fsc);
 }
 
-template <bool kIsTq4>
+template <bool kIsTq4, bool kIsKTq8 = false>
 inline void muse_gqa16_prefill_fa2_core(
     device const float*  qkvg,
     device const uchar*  kc_raw,
@@ -2818,6 +2941,7 @@ inline void muse_gqa16_prefill_fa2_core(
     int                  swa_ring_cap,
     int                  tq4_row_bytes,
     int                  full_page_toks,
+    int                  salt_layer,
     threadgroup MusePrefillFa2Smem& smem,
     uint3                tgid,
     uint                 tid,
@@ -2916,6 +3040,9 @@ inline void muse_gqa16_prefill_fa2_core(
   }
   bool has_o_accum = false;
   const ulong tq4_sc_off = ulong(n_kv) * 64ul + ulong(kvh) * 2ul;
+  const int k_rb = kIsKTq8 ? muse_tq8_row_bytes(n_kv) : tq4_row_bytes;
+  const ulong k_sc_off = ulong(n_kv) * 128ul + ulong(kvh) * 2ul;
+  const uint salt = tq_fwht_kv_salt(salt_layer, kvh);
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2934,6 +3061,12 @@ inline void muse_gqa16_prefill_fa2_core(
               muse_kv_row_ro((device const ushort*)kc_raw, kp, kvdim, swa_ring_cap, full_page_toks) +
               ulong(kvh) * 128ul + ulong(d4);
           kh = *reinterpret_cast<device const half4*>(kr);
+        } else if (kIsKTq8) {
+          device const uchar* kr =
+              muse_kv_row_ro_bytes(kc_raw, kp, k_rb, swa_ring_cap, full_page_toks);
+          const uint kpk = *reinterpret_cast<device const uint*>(kr + ulong(kvh) * 128ul + ulong(d4));
+          const half ksc = as_type<half>(*reinterpret_cast<device const ushort*>(kr + k_sc_off));
+          kh = tq_tq8_unpack_h4(kpk, ksc);
         } else {
           device const uchar* kr =
               muse_kv_row_ro_bytes(kc_raw, kp, tq4_row_bytes, swa_ring_cap, full_page_toks);
@@ -3102,7 +3235,7 @@ inline void muse_gqa16_prefill_fa2_core(
             sO[m_loc * 128 + int(lane) + 96] * inv_l,
         };
         if (kIsTq4) {
-          tq_fwht128_simd32_strided(row_o, lane, true);
+          tq_fwht128_simd32_strided(row_o, lane, true, salt);
         }
         const ulong g_base = ulong(m) * ulong(stride) + ulong(qdim) + ulong(qh_abs) * 128ul;
         const ulong o_base = ulong(m) * ulong(qdim) + ulong(qh_abs) * 128ul;
@@ -3131,7 +3264,7 @@ kernel void k_muse_gqa16_prefill_fa2(
       a.qkvg, (device const uchar*)a.k_cache_single, (device const uchar*)a.v_cache_single,
       a.slot_pos, a.out_f32, a.out_f16, a.out_bf16,
       a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim,
-      a.swa_window, a.swa_ring_cap, 0, a.full_page_toks,
+      a.swa_window, a.swa_ring_cap, 0, a.full_page_toks, -1,
       smem, tgid, tid, sg, lane);
 }
 
@@ -3142,11 +3275,26 @@ kernel void k_muse_gqa16_prefill_fa2_tq4(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   threadgroup MusePrefillFa2Smem smem;
-  muse_gqa16_prefill_fa2_core<true>(
+  muse_gqa16_prefill_fa2_core<true, false>(
       a.qkvg, a.k_cache_single, a.v_cache_single,
       a.slot_pos, a.out_f32, a.out_f16, a.out_bf16,
       a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim,
-      a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.full_page_toks,
+      a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.full_page_toks, a.salt_layer,
+      smem, tgid, tid, sg, lane);
+}
+
+kernel void k_muse_gqa16_prefill_fa2_tq8k(
+    constant MuseGqaAttnTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup MusePrefillFa2Smem smem;
+  muse_gqa16_prefill_fa2_core<true, true>(
+      a.qkvg, a.k_cache_single, a.v_cache_single,
+      a.slot_pos, a.out_f32, a.out_f16, a.out_bf16,
+      a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim,
+      a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.full_page_toks, a.salt_layer,
       smem, tgid, tid, sg, lane);
 }
 
@@ -3217,6 +3365,7 @@ struct MuseGqaPrefillFa2MppArgs {
   int                 swa_ring_cap;
   int                 tq4_row_bytes;
   int                 full_page_toks;
+  int                 salt_layer;
 };
 
 struct MusePrefillFa2MppSmem {
@@ -3470,7 +3619,7 @@ inline void muse_gqa16_prefill_fa2_mpp_core(
             sO[qr_loc * 128 + int(lane) + 96] * inv_l,
         };
         if (kIsTq4) {
-          tq_fwht128_simd32_strided(row_o, lane, true);
+          tq_fwht128_simd32_strided(row_o, lane, true, tq_fwht_kv_salt(a.salt_layer, kvh));
         }
         const ulong g_base = ulong(m) * ulong(stride) + ulong(qdim) + ulong(qh_abs) * 128ul;
         const ulong o_base = ulong(m) * ulong(qdim) + ulong(qh_abs) * 128ul;
@@ -4592,12 +4741,14 @@ struct MuseQkNormRopeKvTreeTq4Args {
   float                qk_eps;
   float                qk_scale_factor;
   int                  full_page_toks;
+  int                  salt_layer;
 };
 
-kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
-    constant MuseQkNormRopeKvTreeTq4Args& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  lane [[thread_index_in_simdgroup]]) {
+template <bool kIsKTq8>
+inline void muse_qk_norm_rope_kv_write_tree_tq_core(
+    constant MuseQkNormRopeKvTreeTq4Args& a,
+    uint3 tgid,
+    uint  lane) {
   const int h_idx = int(tgid.x);
   const int m = int(tgid.y);
   if (m >= a.M || h_idx >= a.n_heads + a.n_kv || a.head_dim != 128) return;
@@ -4614,6 +4765,8 @@ kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
 
   const bool is_q = (h_idx < a.n_heads);
   const int kh = is_q ? h_idx : (h_idx - a.n_heads);
+  const int G = a.n_heads / a.n_kv;
+  const uint salt = tq_fwht_kv_salt(a.salt_layer, is_q ? (kh / G) : kh);
   device float* vec = is_q ? (row + ulong(kh) * 128ul)
                            : (row + ulong(2 * qdim) + ulong(kh) * 128ul);
 
@@ -4641,7 +4794,7 @@ kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
     v = float4(r[0], r[1], r[2], r[3]);
   }
 
-  tq_fwht128_simd32(v, lane, false);
+  tq_fwht128_simd32(v, lane, false, salt);
   if (is_q) {
     vec[d4 + 0] = v.x; vec[d4 + 1] = v.y; vec[d4 + 2] = v.z; vec[d4 + 3] = v.w;
     return;
@@ -4649,11 +4802,7 @@ kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
 
   device const float* vsrc = row + ulong(2 * qdim + kvdim) + ulong(kh) * 128ul;
   float4 vv = float4(vsrc[d4 + 0], vsrc[d4 + 1], vsrc[d4 + 2], vsrc[d4 + 3]);
-  tq_fwht128_simd32(vv, lane, false);
-
-  ushort k_pk = 0u, k_sc = 0u, v_pk = 0u, v_sc = 0u;
-  muse_quant_tq4_simd32(v, true, k_pk, k_sc);
-  muse_quant_tq4_simd32(vv, false, v_pk, v_sc);
+  tq_fwht128_simd32(vv, lane, false, salt);
 
   device uchar* kc = (a.slot_k_ptrs != nullptr)
                          ? (device uchar*)a.slot_k_ptrs[m]
@@ -4661,15 +4810,45 @@ kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
   device uchar* vc = (a.slot_v_ptrs != nullptr)
                          ? (device uchar*)a.slot_v_ptrs[m]
                          : a.v_cache_single;
-  device uchar* krow = muse_kv_row_rw_bytes(kc, wpos, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
+  const int k_rb = kIsKTq8 ? muse_tq8_row_bytes(a.n_kv) : a.tq4_row_bytes;
+  device uchar* krow = muse_kv_row_rw_bytes(kc, wpos, k_rb, a.swa_ring_cap, a.full_page_toks);
   device uchar* vrow = muse_kv_row_rw_bytes(vc, wpos, a.tq4_row_bytes, a.swa_ring_cap, a.full_page_toks);
-  ((device ushort*)(krow + ulong(kh) * 64ul))[lane] = k_pk;
+  if (kIsKTq8) {
+    uint k_pk4 = 0u;
+    ushort k_sc = 0u;
+    muse_quant_tq8_simd32(v, k_pk4, k_sc);
+    ((device uint*)(krow + ulong(kh) * 128ul))[lane] = k_pk4;
+    if (lane == 0u) {
+      *((device ushort*)(krow + ulong(a.n_kv) * 128ul + ulong(kh) * 2ul)) = k_sc;
+    }
+  } else {
+    ushort k_pk = 0u, k_sc = 0u;
+    muse_quant_tq4_simd32(v, true, k_pk, k_sc);
+    ((device ushort*)(krow + ulong(kh) * 64ul))[lane] = k_pk;
+    if (lane == 0u) {
+      *((device ushort*)(krow + ulong(a.n_kv) * 64ul + ulong(kh) * 2ul)) = k_sc;
+    }
+  }
+  ushort v_pk = 0u, v_sc = 0u;
+  muse_quant_tq4_simd32(vv, false, v_pk, v_sc);
   ((device ushort*)(vrow + ulong(kh) * 64ul))[lane] = v_pk;
   if (lane == 0u) {
-    const ulong sc_off = ulong(a.n_kv) * 64ul + ulong(kh) * 2ul;
-    *((device ushort*)(krow + sc_off)) = k_sc;
-    *((device ushort*)(vrow + sc_off)) = v_sc;
+    *((device ushort*)(vrow + ulong(a.n_kv) * 64ul + ulong(kh) * 2ul)) = v_sc;
   }
+}
+
+kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
+    constant MuseQkNormRopeKvTreeTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  muse_qk_norm_rope_kv_write_tree_tq_core<false>(a, tgid, lane);
+}
+
+kernel void k_muse_qk_norm_rope_kv_write_tree_tq8k(
+    constant MuseQkNormRopeKvTreeTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  muse_qk_norm_rope_kv_write_tree_tq_core<true>(a, tgid, lane);
 }
 
 // (d) Tree-Masked & Bidirectional-Block 16:1 GQA Attention (Single-Pass & Split-K, FP16 & TQ4).
@@ -4721,6 +4900,7 @@ struct MuseGqaTreeAttnTq4Args {
   int                  tq4_row_bytes;
   int                  full_page_toks;
   int                  bidir_block;
+  int                  salt_layer;
 };
 
 struct MuseGqaFlashSplitTreeArgs {
@@ -4770,9 +4950,10 @@ struct MuseGqaFlashSplitTreeTq4Args {
   int                  n_splits;
   int                  full_page_toks;
   int                  bidir_block;
+  int                  salt_layer;
 };
 
-template <bool kIsTq4, bool kIsSplit>
+template <bool kIsTq4, bool kIsSplit, bool kIsKTq8 = false>
 inline void muse_gqa16_tree_attn_core(
     device const float*  qkvg,
     device const uchar*  kc_raw,
@@ -4805,7 +4986,8 @@ inline void muse_gqa16_tree_attn_core(
     int                  split_id,
     uint                 tid,
     uint                 lane,
-    uint                 sg) {
+    uint                 sg,
+    int                  salt_layer = -1) {
   const int G = n_heads / n_kv;
   const int q_base = kvh * G;
   const int base_pos = (dev_base_pos != nullptr) ? dev_base_pos[0] : base_pos_scalar;
@@ -4845,6 +5027,9 @@ inline void muse_gqa16_tree_attn_core(
   const int d4 = int(lane) << 2;
   const int gh0 = int(sg) * 4;
   const ulong sc_off = ulong(n_kv) * 64ul + ulong(kvh) * 2ul;
+  const int k_rb = kIsKTq8 ? muse_tq8_row_bytes(n_kv) : tq4_row_bytes;
+  const ulong k_sc_off = ulong(n_kv) * 128ul + ulong(kvh) * 2ul;
+  const uint salt = tq_fwht_kv_salt(salt_layer, kvh);
   const uint mask = (ancestry_mask != nullptr) ? ancestry_mask[m] : 0u;
 
   float4 qv[4];
@@ -4891,15 +5076,24 @@ inline void muse_gqa16_tree_attn_core(
         const int t_idx = s_lo + tb + ti;
         const int t_abs = (t_idx < n_prefix) ? (prefix_start + t_idx) : (base_pos + (t_idx - n_prefix));
         device const uchar* kr =
-            muse_kv_row_ro_bytes(kc_raw, t_abs, tq4_row_bytes, swa_ring_cap, full_page_toks);
+            muse_kv_row_ro_bytes(kc_raw, t_abs, k_rb, swa_ring_cap, full_page_toks);
         device const uchar* vr =
             muse_kv_row_ro_bytes(vc_raw, t_abs, tq4_row_bytes, swa_ring_cap, full_page_toks);
-        const uint kpk = *reinterpret_cast<device const uint*>(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul);
+        if (kIsKTq8) {
+          const uint2 kpk = *reinterpret_cast<device const uint2*>(kr + ulong(kvh) * 128ul + ulong(w8) * 8ul);
+          const half ksc = as_type<half>(*reinterpret_cast<device const ushort*>(kr + k_sc_off));
+          *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 0]) = tq_tq8_unpack_h4(kpk.x, ksc);
+          *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 4]) = tq_tq8_unpack_h4(kpk.y, ksc);
+        } else {
+          const uint kpk = *reinterpret_cast<device const uint*>(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul);
+          const float ksc = f16_to_f32(*reinterpret_cast<device const ushort*>(kr + sc_off));
+          for (int j = 0; j < 8; ++j) {
+            sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
+          }
+        }
         const uint vpk = *reinterpret_cast<device const uint*>(vr + ulong(kvh) * 64ul + ulong(w8) * 4ul);
-        const float ksc = f16_to_f32(*reinterpret_cast<device const ushort*>(kr + sc_off));
         const float vsc = f16_to_f32(*reinterpret_cast<device const ushort*>(vr + sc_off));
         for (int j = 0; j < 8; ++j) {
-          sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
           sV[ti][d8 + j] = half(tq_tq4_centroid((vpk >> uint(j * 4)) & 15u) * vsc);
         }
       }
@@ -4970,7 +5164,7 @@ inline void muse_gqa16_tree_attn_core(
       const float inv_l = (run_sum[h] > 0.0f) ? (1.0f / run_sum[h]) : 0.0f;
       float4 res = ov[h] * inv_l;
       if (kIsTq4) {
-        tq_fwht128_simd32(res, lane, true);
+        tq_fwht128_simd32(res, lane, true, salt);
       }
       const ulong base_i = ulong(gh) * 128ul + ulong(d4);
       const float r0 = res.x * muse_sigmoid(g_ptr[base_i + 0]);
@@ -5035,13 +5229,40 @@ kernel void k_muse_gqa16_tree_attn_gate_tq4(
                                : a.v_cache_single;
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
-  muse_gqa16_tree_attn_core<true, false>(
+  muse_gqa16_tree_attn_core<true, false, false>(
       a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
       a.out_f32, a.out_f16, a.out_bf16, nullptr, nullptr, nullptr,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, 1, a.full_page_toks, a.bidir_block,
       a.slot_k_ptrs != nullptr,
-      sK, sV, kvh, m, 0, tid, lane, sg);
+      sK, sV, kvh, m, 0, tid, lane, sg, a.salt_layer);
+}
+
+// Grid: (n_kv, M, 1), Block: 128.
+kernel void k_muse_gqa16_tree_attn_gate_tq8k(
+    constant MuseGqaTreeAttnTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int kvh = int(tgid.x);
+  const int m = int(tgid.y);
+  if (kvh >= a.n_kv || m >= a.M || a.head_dim != 128) return;
+  device const uchar* kc = (a.slot_k_ptrs != nullptr)
+                               ? (device const uchar*)a.slot_k_ptrs[m]
+                               : a.k_cache_single;
+  device const uchar* vc = (a.slot_v_ptrs != nullptr)
+                               ? (device const uchar*)a.slot_v_ptrs[m]
+                               : a.v_cache_single;
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_gqa16_tree_attn_core<true, false, true>(
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      a.out_f32, a.out_f16, a.out_bf16, nullptr, nullptr, nullptr,
+      a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
+      a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, 1, a.full_page_toks, a.bidir_block,
+      a.slot_k_ptrs != nullptr,
+      sK, sV, kvh, m, 0, tid, lane, sg, a.salt_layer);
 }
 
 // Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate!
@@ -5091,13 +5312,41 @@ kernel void k_muse_gqa16_flash_split_tree_tq4(
                                : a.v_cache_single;
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
-  muse_gqa16_tree_attn_core<true, true>(
+  muse_gqa16_tree_attn_core<true, true, false>(
       a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
       nullptr, nullptr, nullptr, a.o_part, a.m_part, a.l_part,
       a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
       a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.n_splits, a.full_page_toks, a.bidir_block,
       a.slot_k_ptrs != nullptr,
-      sK, sV, kvh, m, split_id, tid, lane, sg);
+      sK, sV, kvh, m, split_id, tid, lane, sg, a.salt_layer);
+}
+
+// Grid: (n_kv, M, n_splits), Block: 128. Feeds into k_muse_gqa16_flash_reduce_gate!
+kernel void k_muse_gqa16_flash_split_tree_tq8k(
+    constant MuseGqaFlashSplitTreeTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int kvh = int(tgid.x);
+  const int m = int(tgid.y);
+  const int split_id = int(tgid.z);
+  if (kvh >= a.n_kv || m >= a.M || split_id >= a.n_splits || a.head_dim != 128) return;
+  device const uchar* kc = (a.slot_k_ptrs != nullptr)
+                               ? (device const uchar*)a.slot_k_ptrs[m]
+                               : a.k_cache_single;
+  device const uchar* vc = (a.slot_v_ptrs != nullptr)
+                               ? (device const uchar*)a.slot_v_ptrs[m]
+                               : a.v_cache_single;
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_gqa16_tree_attn_core<true, true, true>(
+      a.qkvg, kc, vc, a.rope_pos, a.ancestry_mask, a.dev_base_pos,
+      nullptr, nullptr, nullptr, a.o_part, a.m_part, a.l_part,
+      a.base_pos, a.M, a.n_heads, a.n_kv, a.head_dim,
+      a.swa_window, a.swa_ring_cap, a.tq4_row_bytes, a.n_splits, a.full_page_toks, a.bidir_block,
+      a.slot_k_ptrs != nullptr,
+      sK, sV, kvh, m, split_id, tid, lane, sg, a.salt_layer);
 }
 
 // (e) WAR-Safe GPU KV Tree Compaction (FP16 & TQ4).
@@ -5222,6 +5471,63 @@ kernel void k_muse_kv_tree_compact_tq4(
     if (lane == 0u) {
       *reinterpret_cast<device ushort*>(kr + sc_off) = sK_sc[i];
       *reinterpret_cast<device ushort*>(vr + sc_off) = sV_sc[i];
+    }
+  }
+}
+
+// Grid: (n_kv, n_layers, 1), Block: 32 (max keep=32).
+kernel void k_muse_kv_tree_compact_tq8k(
+    constant MuseKvTreeCompactArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int kvh = int(tgid.x);
+  const int layer = int(tgid.y);
+  const int keep = (a.dev_keep != nullptr) ? a.dev_keep[0] : a.keep;
+  if (kvh >= a.n_kv || layer >= a.n_layers || keep <= 0 || keep > 32 || a.head_dim != 128) return;
+
+  const int base_pos = (a.dev_base_pos != nullptr) ? a.dev_base_pos[0] : a.base_pos;
+  const int swa_cap = (a.layer_swa_caps != nullptr) ? a.layer_swa_caps[layer] : a.swa_ring_cap;
+  const int page_toks = (swa_cap > 0) ? 0 : a.full_page_toks;
+  device uchar* kc = (a.layer_k_ptrs != nullptr) ? (device uchar*)a.layer_k_ptrs[layer] : (device uchar*)a.k_cache_single;
+  device uchar* vc = (a.layer_v_ptrs != nullptr) ? (device uchar*)a.layer_v_ptrs[layer] : (device uchar*)a.v_cache_single;
+  if (kc == nullptr || vc == nullptr) return;
+
+  threadgroup ushort sK_pk[32][64];
+  threadgroup ushort sV_pk[32][32];
+  threadgroup ushort sK_sc[32];
+  threadgroup ushort sV_sc[32];
+
+  const int k_rb = muse_tq8_row_bytes(a.n_kv);
+  const ulong k_pk_off = ulong(kvh) * 128ul;
+  const ulong k_sc_off = ulong(a.n_kv) * 128ul + ulong(kvh) * 2ul;
+  const ulong v_pk_off = ulong(kvh) * 64ul;
+  const ulong v_sc_off = ulong(a.n_kv) * 64ul + ulong(kvh) * 2ul;
+
+  for (int i = 0; i < keep; ++i) {
+    const int src_pos = base_pos + a.path_nodes[i];
+    device const uchar* kr = muse_kv_row_ro_bytes(kc, src_pos, k_rb, swa_cap, page_toks);
+    device const uchar* vr = muse_kv_row_ro_bytes(vc, src_pos, a.tq4_row_bytes, swa_cap, page_toks);
+    sK_pk[i][lane] = *reinterpret_cast<device const ushort*>(kr + k_pk_off + ulong(lane) * 2ul);
+    sK_pk[i][lane + 32u] = *reinterpret_cast<device const ushort*>(kr + k_pk_off + ulong(lane + 32u) * 2ul);
+    sV_pk[i][lane] = *reinterpret_cast<device const ushort*>(vr + v_pk_off + ulong(lane) * 2ul);
+    if (lane == 0u) {
+      sK_sc[i] = *reinterpret_cast<device const ushort*>(kr + k_sc_off);
+      sV_sc[i] = *reinterpret_cast<device const ushort*>(vr + v_sc_off);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int i = 0; i < keep; ++i) {
+    if (a.path_nodes[i] == i) continue;
+    const int dst_pos = base_pos + i;
+    device uchar* kr = muse_kv_row_rw_bytes(kc, dst_pos, k_rb, swa_cap, page_toks);
+    device uchar* vr = muse_kv_row_rw_bytes(vc, dst_pos, a.tq4_row_bytes, swa_cap, page_toks);
+    *reinterpret_cast<device ushort*>(kr + k_pk_off + ulong(lane) * 2ul) = sK_pk[i][lane];
+    *reinterpret_cast<device ushort*>(kr + k_pk_off + ulong(lane + 32u) * 2ul) = sK_pk[i][lane + 32u];
+    *reinterpret_cast<device ushort*>(vr + v_pk_off + ulong(lane) * 2ul) = sV_pk[i][lane];
+    if (lane == 0u) {
+      *reinterpret_cast<device ushort*>(kr + k_sc_off) = sK_sc[i];
+      *reinterpret_cast<device ushort*>(vr + v_sc_off) = sV_sc[i];
     }
   }
 }
@@ -10509,6 +10815,66 @@ kernel void k_muse_kv_tree_compact64_tq4(
   }
 }
 
+kernel void k_muse_kv_tree_compact64_tq8k(
+    constant MuseKvTreeCompactArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int kvh = int(tgid.x);
+  const int layer = int(tgid.y);
+  const int keep = min(64, (a.dev_keep != nullptr) ? a.dev_keep[0] : a.keep);
+  if (kvh >= a.n_kv || layer >= a.n_layers || keep <= 0 || a.head_dim != 128) return;
+
+  const int base_pos = (a.dev_base_pos != nullptr) ? a.dev_base_pos[0] : a.base_pos;
+  const int swa_cap = (a.layer_swa_caps != nullptr) ? a.layer_swa_caps[layer] : a.swa_ring_cap;
+  const int page_toks = (swa_cap > 0) ? 0 : a.full_page_toks;
+  device uchar* kc = (a.layer_k_ptrs != nullptr) ? (device uchar*)a.layer_k_ptrs[layer] : (device uchar*)a.k_cache_single;
+  device uchar* vc = (a.layer_v_ptrs != nullptr) ? (device uchar*)a.layer_v_ptrs[layer] : (device uchar*)a.v_cache_single;
+  if (kc == nullptr || vc == nullptr) return;
+
+  threadgroup ushort sK_pk[64][64];
+  threadgroup ushort sV_pk[64][32];
+  threadgroup ushort sK_sc[64];
+  threadgroup ushort sV_sc[64];
+
+  const int k_rb = muse_tq8_row_bytes(a.n_kv);
+  const ulong k_pk_off = ulong(kvh) * 128ul;
+  const ulong k_sc_off = ulong(a.n_kv) * 128ul + ulong(kvh) * 2ul;
+  const ulong v_pk_off = ulong(kvh) * 64ul;
+  const ulong v_sc_off = ulong(a.n_kv) * 64ul + ulong(kvh) * 2ul;
+
+  for (int i = 0; i < keep; ++i) {
+    const int src_pos = base_pos + a.path_nodes[i];
+    device const uchar* kr = muse_kv_row_ro_bytes(kc, src_pos, k_rb, swa_cap, page_toks);
+    device const uchar* vr = muse_kv_row_ro_bytes(vc, src_pos, a.tq4_row_bytes, swa_cap, page_toks);
+    if (tid < 64u) {
+      sK_pk[i][tid] = *reinterpret_cast<device const ushort*>(kr + k_pk_off + ulong(tid) * 2ul);
+    }
+    if (tid < 32u) {
+      sV_pk[i][tid] = *reinterpret_cast<device const ushort*>(vr + v_pk_off + ulong(tid) * 2ul);
+    } else if (tid == 32u) {
+      sK_sc[i] = *reinterpret_cast<device const ushort*>(kr + k_sc_off);
+      sV_sc[i] = *reinterpret_cast<device const ushort*>(vr + v_sc_off);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int i = 0; i < keep; ++i) {
+    if (a.path_nodes[i] == i) continue;
+    const int dst_pos = base_pos + i;
+    device uchar* kr = muse_kv_row_rw_bytes(kc, dst_pos, k_rb, swa_cap, page_toks);
+    device uchar* vr = muse_kv_row_rw_bytes(vc, dst_pos, a.tq4_row_bytes, swa_cap, page_toks);
+    if (tid < 64u) {
+      *reinterpret_cast<device ushort*>(kr + k_pk_off + ulong(tid) * 2ul) = sK_pk[i][tid];
+    }
+    if (tid < 32u) {
+      *reinterpret_cast<device ushort*>(vr + v_pk_off + ulong(tid) * 2ul) = sV_pk[i][tid];
+    } else if (tid == 32u) {
+      *reinterpret_cast<device ushort*>(kr + k_sc_off) = sK_sc[i];
+      *reinterpret_cast<device ushort*>(vr + v_sc_off) = sV_sc[i];
+    }
+  }
+}
+
 struct MuseDFlashConvBatchArgs {
   device const float* x;
   device const float* base_kernel;
@@ -10828,6 +11194,7 @@ struct MuseGqaFlashReduceMetaArgs {
   int                  head_dim;
   int                  n_splits_stride;
   int                  is_tq4;
+  int                  salt_layer;
 };
 
 kernel void k_muse_gqa16_flash_reduce_gate_meta(
@@ -10885,7 +11252,7 @@ kernel void k_muse_gqa16_flash_reduce_gate_meta(
     if (d < 32) {
       const int d4 = d << 2;
       float4 ov = float4(s_o[d4 + 0], s_o[d4 + 1], s_o[d4 + 2], s_o[d4 + 3]);
-      tq_fwht128_simd32(ov, uint(d), true);
+      tq_fwht128_simd32(ov, uint(d), true, tq_fwht_kv_salt(a.salt_layer, qh / (a.n_heads / a.n_kv)));
       s_o[d4 + 0] = ov.x; s_o[d4 + 1] = ov.y; s_o[d4 + 2] = ov.z; s_o[d4 + 3] = ov.w;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -10932,11 +11299,12 @@ struct MuseGqaTreeSharedTq4Args {
   int                 n_splits;
   int                 is_bidir;
   int                 full_page_toks;
+  int                 salt_layer;
 };
 
 // Shared-KV Tree Attention (8 rows x 16 Q heads per TG = 128x KV reuse!).
 // Grid: (n_kv, (M + 7) / 8, n_splits), Block: 256 (8 simdgroups).
-template <bool kIsTq4>
+template <bool kIsTq4, bool kIsKTq8 = false>
 inline void muse_gqa16_tree_shared_core(
     device const float* qkvg,
     device const uchar* k_cache_single,
@@ -10969,7 +11337,8 @@ inline void muse_gqa16_tree_shared_core(
     int                 full_page_toks,
     threadgroup half    (&sK)[16][128],
     threadgroup half    (&sV)[16][128],
-    uint3 tgid, uint tid, uint lane, uint sg) {
+    uint3 tgid, uint tid, uint lane, uint sg,
+    int                 salt_layer = -1) {
   if (head_dim != 128 || M <= 0) return;
   const int G = n_heads / n_kv;
   if (G > 16) return;
@@ -11032,6 +11401,9 @@ inline void muse_gqa16_tree_shared_core(
   const float scale = rsqrt(128.0f);
   const int page_toks = (swa_ring_cap > 0) ? 0 : full_page_toks;
   const ulong sc_off = ulong(n_kv) * 64ul + ulong(kvh) * 2ul;
+  const int k_rb = kIsKTq8 ? muse_tq8_row_bytes(n_kv) : tq4_row_bytes;
+  const ulong k_sc_off = ulong(n_kv) * 128ul + ulong(kvh) * 2ul;
+  const uint salt = tq_fwht_kv_salt(salt_layer, kvh);
 
   const int q_lpos = active_wave
                          ? ((dev_rope_pos != nullptr) ? dev_rope_pos[m_row] : (base_p + m_row))
@@ -11066,14 +11438,23 @@ inline void muse_gqa16_tree_shared_core(
       const int t_idx = tb + ti;
       const int t_abs = (t_idx < range_len) ? (wg_t_start + s_lo + t_idx) : (base_p + (t_idx - range_len));
       if (kIsTq4) {
-        device const uchar* kr = muse_kv_row_ro_bytes(kc, t_abs, tq4_row_bytes, swa_ring_cap, page_toks);
+        device const uchar* kr = muse_kv_row_ro_bytes(kc, t_abs, k_rb, swa_ring_cap, page_toks);
         device const uchar* vr = muse_kv_row_ro_bytes(vc, t_abs, tq4_row_bytes, swa_ring_cap, page_toks);
-        const uint kpk = *reinterpret_cast<device const uint*>(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul);
+        if (kIsKTq8) {
+          const uint2 kpk = *reinterpret_cast<device const uint2*>(kr + ulong(kvh) * 128ul + ulong(w8) * 8ul);
+          const half ksc = as_type<half>(*reinterpret_cast<device const ushort*>(kr + k_sc_off));
+          *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 0]) = tq_tq8_unpack_h4(kpk.x, ksc);
+          *reinterpret_cast<threadgroup half4*>(&sK[ti][d8 + 4]) = tq_tq8_unpack_h4(kpk.y, ksc);
+        } else {
+          const uint kpk = *reinterpret_cast<device const uint*>(kr + ulong(kvh) * 64ul + ulong(w8) * 4ul);
+          const float ksc = f16_to_f32(*reinterpret_cast<device const ushort*>(kr + sc_off));
+          for (int j = 0; j < 8; ++j) {
+            sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
+          }
+        }
         const uint vpk = *reinterpret_cast<device const uint*>(vr + ulong(kvh) * 64ul + ulong(w8) * 4ul);
-        const float ksc = f16_to_f32(*reinterpret_cast<device const ushort*>(kr + sc_off));
         const float vsc = f16_to_f32(*reinterpret_cast<device const ushort*>(vr + sc_off));
         for (int j = 0; j < 8; ++j) {
-          sK[ti][d8 + j] = half(tq_tq4_centroid((kpk >> uint(j * 4)) & 15u) * ksc);
           sV[ti][d8 + j] = half(tq_tq4_centroid((vpk >> uint(j * 4)) & 15u) * vsc);
         }
       } else {
@@ -11152,7 +11533,7 @@ inline void muse_gqa16_tree_shared_core(
     const float inv_l = (run_sum[h] > 0.0f) ? (1.0f / run_sum[h]) : 0.0f;
     float4 res = ov[h] * inv_l;
     if (kIsTq4) {
-      tq_fwht128_simd32(res, lane, true);
+      tq_fwht128_simd32(res, lane, true, salt);
     }
     const ulong base_i = ulong(h) * 128ul + ulong(d4);
     const float r0 = res.x * muse_sigmoid(g_ptr[base_i + 0]);
@@ -11227,13 +11608,32 @@ kernel void k_muse_gqa16_tree_shared_tq4(
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   threadgroup half sK[16][128];
   threadgroup half sV[16][128];
-  muse_gqa16_tree_shared_core<true>(
+  muse_gqa16_tree_shared_core<true, false>(
       a.qkvg, a.k_cache_single, a.v_cache_single, a.slot_k_ptrs, a.slot_v_ptrs,
       a.dev_rope_pos, a.dev_base_pos, a.dev_ancestry_mask,
       a.dev_row_base_pos, a.dev_row_tail_off, a.dev_row_tail_len, a.dev_n_splits_ptr,
       a.out_f32, a.out_f16, a.out_bf16, a.o_part, a.m_part, a.l_part,
       a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim, a.swa_window, a.swa_ring_cap,
-      a.tq4_row_bytes, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, tid, lane, sg);
+      a.tq4_row_bytes, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, tid, lane, sg,
+      a.salt_layer);
+}
+
+kernel void k_muse_gqa16_tree_shared_tq8k(
+    constant MuseGqaTreeSharedTq4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  muse_gqa16_tree_shared_core<true, true>(
+      a.qkvg, a.k_cache_single, a.v_cache_single, a.slot_k_ptrs, a.slot_v_ptrs,
+      a.dev_rope_pos, a.dev_base_pos, a.dev_ancestry_mask,
+      a.dev_row_base_pos, a.dev_row_tail_off, a.dev_row_tail_len, a.dev_n_splits_ptr,
+      a.out_f32, a.out_f16, a.out_bf16, a.o_part, a.m_part, a.l_part,
+      a.pos0, a.M, a.n_heads, a.n_kv, a.head_dim, a.swa_window, a.swa_ring_cap,
+      a.tq4_row_bytes, a.n_splits, a.is_bidir, a.full_page_toks, sK, sV, tgid, tid, lane, sg,
+      a.salt_layer);
 }
 
 // ===========================================================================
