@@ -2253,7 +2253,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_mqa256_prefill_tile4(
 // Grid: (ceil(N / 128), ceil(M / 64), 1), Block: 256 (2x4 waves, each 32x32).
 // ---------------------------------------------------------------------------
 template <int32_t MTILE, bool SUPERTILE>
-__device__ __forceinline__ void nc_q8_iu8_wmma_body(
+__device__ __forceinline__ void nc_q8_iu8_wmma_tile(
     const uint8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_d,
     int32_t d_row_stride,
@@ -2263,27 +2263,13 @@ __device__ __forceinline__ void nc_q8_iu8_wmma_body(
     int32_t M,
     int32_t N,
     int32_t K,
-    int32_t add_residual) noexcept {
+    int32_t add_residual,
+    int32_t bn,
+    int32_t bm) noexcept {
   using kps::keel::gpu_compat::i32_vec4_t;
   using kps::keel::gpu_compat::i32_vec8_t;
   using kps::keel::gpu_compat::f32_vec8_t;
 
-  int32_t bn = static_cast<int32_t>(blockIdx.x);
-  int32_t bm = static_cast<int32_t>(blockIdx.y);
-  if constexpr (SUPERTILE) {
-    constexpr int32_t kGroupN = 18;
-    const int32_t num_n_tiles = static_cast<int32_t>(gridDim.x);
-    const int32_t num_m_tiles = static_cast<int32_t>(gridDim.y);
-    if (num_m_tiles > 1) {
-      const int32_t linear_id = bm * num_n_tiles + bn;
-      const int32_t tiles_per_group = kGroupN * num_m_tiles;
-      const int32_t group_id = linear_id / tiles_per_group;
-      const int32_t in_group = linear_id - group_id * tiles_per_group;
-      const int32_t group_width = min(kGroupN, num_n_tiles - group_id * kGroupN);
-      bm = in_group / group_width;
-      bn = group_id * kGroupN + (in_group - bm * group_width);
-    }
-  }
   const int32_t tile_n = bn * 128;
   const int32_t tile_m = bm * MTILE;
   if (tile_n >= N || tile_m >= M) return;
@@ -2500,6 +2486,78 @@ __device__ __forceinline__ void nc_q8_iu8_wmma_body(
   }
 }
 
+template <int32_t MTILE, bool SUPERTILE>
+__device__ __forceinline__ void nc_q8_iu8_wmma_body(
+    const uint8_t* __restrict__ W_qs,
+    const uint16_t* __restrict__ W_d,
+    int32_t d_row_stride,
+    const int8_t* __restrict__ X_qs,
+    const float* __restrict__ X_d,
+    float* __restrict__ Y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_residual) noexcept {
+  int32_t bn = static_cast<int32_t>(blockIdx.x);
+  int32_t bm = static_cast<int32_t>(blockIdx.y);
+  if constexpr (SUPERTILE) {
+    constexpr int32_t kGroupN = 18;
+    const int32_t num_n_tiles = static_cast<int32_t>(gridDim.x);
+    const int32_t num_m_tiles = static_cast<int32_t>(gridDim.y);
+    if (num_m_tiles > 1) {
+      const int32_t linear_id = bm * num_n_tiles + bn;
+      const int32_t tiles_per_group = kGroupN * num_m_tiles;
+      const int32_t group_id = linear_id / tiles_per_group;
+      const int32_t in_group = linear_id - group_id * tiles_per_group;
+      const int32_t group_width = min(kGroupN, num_n_tiles - group_id * kGroupN);
+      bm = in_group / group_width;
+      bn = group_id * kGroupN + (in_group - bm * group_width);
+    }
+  }
+  nc_q8_iu8_wmma_tile<MTILE, SUPERTILE>(W_qs, W_d, d_row_stride, X_qs, X_d, Y, M, N, K, add_residual, bn, bm);
+}
+
+// Shared dispatcher for fused up-to-6-way Q8_0 IU8 WMMA (128 N-cols/WG, reads X_qs/X_d cleanly per WG).
+template <int32_t MTILE>
+__device__ __forceinline__ void nc_q8_iu8_multi_wmma_dispatch(
+    const uint8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_d, float* __restrict__ Y0, int32_t N0,
+    const uint8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_d, float* __restrict__ Y1, int32_t N1,
+    const uint8_t* __restrict__ W2_qs, const uint16_t* __restrict__ W2_d, float* __restrict__ Y2, int32_t N2,
+    const uint8_t* __restrict__ W3_qs, const uint16_t* __restrict__ W3_d, float* __restrict__ Y3, int32_t N3,
+    const uint8_t* __restrict__ W4_qs, const uint16_t* __restrict__ W4_d, float* __restrict__ Y4, int32_t N4,
+    const uint8_t* __restrict__ W5_qs, const uint16_t* __restrict__ W5_d, float* __restrict__ Y5, int32_t N5,
+    int32_t d_row_stride,
+    const int8_t* __restrict__ X_qs,
+    const float* __restrict__ X_d,
+    int32_t M,
+    int32_t K) noexcept {
+  if (M <= 0) return;
+  const int32_t bx = static_cast<int32_t>(blockIdx.x);
+  const int32_t bm = static_cast<int32_t>(blockIdx.y);
+  const int32_t g0 = (N0 + 127) >> 7;
+  const int32_t g1 = (N1 + 127) >> 7;
+  const int32_t g2 = (N2 + 127) >> 7;
+  const int32_t g3 = (N3 + 127) >> 7;
+  const int32_t g4 = (N4 + 127) >> 7;
+  const int32_t g5 = (N5 + 127) >> 7;
+
+  const uint8_t* Wq = nullptr;
+  const uint16_t* Wd = nullptr;
+  float* Y = nullptr;
+  int32_t N = 0;
+  int32_t bn = 0;
+  int32_t off = 0;
+  if (bx < off + g0) { Wq = W0_qs; Wd = W0_d; Y = Y0; N = N0; bn = bx - off; }
+  else if (off += g0, bx < off + g1) { Wq = W1_qs; Wd = W1_d; Y = Y1; N = N1; bn = bx - off; }
+  else if (off += g1, bx < off + g2) { Wq = W2_qs; Wd = W2_d; Y = Y2; N = N2; bn = bx - off; }
+  else if (off += g2, bx < off + g3) { Wq = W3_qs; Wd = W3_d; Y = Y3; N = N3; bn = bx - off; }
+  else if (off += g3, bx < off + g4) { Wq = W4_qs; Wd = W4_d; Y = Y4; N = N4; bn = bx - off; }
+  else if (off += g4, bx < off + g5) { Wq = W5_qs; Wd = W5_d; Y = Y5; N = N5; bn = bx - off; }
+  else { return; }
+
+  nc_q8_iu8_wmma_tile<MTILE, false>(Wq, Wd, d_row_stride, X_qs, X_d, Y, M, N, K, 0, bn, bm);
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2) k_nc_q8_iu8_wmma64(
     const uint8_t* __restrict__ W_qs,
     const uint16_t* __restrict__ W_d,
@@ -2527,6 +2585,51 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_q8_iu8_wmma32(
     int32_t add_residual) {
   if (M <= 0) return;
   nc_q8_iu8_wmma_body<32, false>(W_qs, W_d, d_row_stride, X_qs, X_d, Y, M, N, K, add_residual);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) k_nc_q8_iu8_multi_wmma16(
+    const uint8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_d, float* __restrict__ Y0, int32_t N0,
+    const uint8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_d, float* __restrict__ Y1, int32_t N1,
+    const uint8_t* __restrict__ W2_qs, const uint16_t* __restrict__ W2_d, float* __restrict__ Y2, int32_t N2,
+    const uint8_t* __restrict__ W3_qs, const uint16_t* __restrict__ W3_d, float* __restrict__ Y3, int32_t N3,
+    const uint8_t* __restrict__ W4_qs, const uint16_t* __restrict__ W4_d, float* __restrict__ Y4, int32_t N4,
+    const uint8_t* __restrict__ W5_qs, const uint16_t* __restrict__ W5_d, float* __restrict__ Y5, int32_t N5,
+    int32_t d_row_stride, const int8_t* __restrict__ X_qs, const float* __restrict__ X_d,
+    int32_t M, int32_t K) {
+  nc_q8_iu8_multi_wmma_dispatch<16>(
+      W0_qs, W0_d, Y0, N0, W1_qs, W1_d, Y1, N1, W2_qs, W2_d, Y2, N2,
+      W3_qs, W3_d, Y3, N3, W4_qs, W4_d, Y4, N4, W5_qs, W5_d, Y5, N5,
+      d_row_stride, X_qs, X_d, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) k_nc_q8_iu8_multi_wmma32(
+    const uint8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_d, float* __restrict__ Y0, int32_t N0,
+    const uint8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_d, float* __restrict__ Y1, int32_t N1,
+    const uint8_t* __restrict__ W2_qs, const uint16_t* __restrict__ W2_d, float* __restrict__ Y2, int32_t N2,
+    const uint8_t* __restrict__ W3_qs, const uint16_t* __restrict__ W3_d, float* __restrict__ Y3, int32_t N3,
+    const uint8_t* __restrict__ W4_qs, const uint16_t* __restrict__ W4_d, float* __restrict__ Y4, int32_t N4,
+    const uint8_t* __restrict__ W5_qs, const uint16_t* __restrict__ W5_d, float* __restrict__ Y5, int32_t N5,
+    int32_t d_row_stride, const int8_t* __restrict__ X_qs, const float* __restrict__ X_d,
+    int32_t M, int32_t K) {
+  nc_q8_iu8_multi_wmma_dispatch<32>(
+      W0_qs, W0_d, Y0, N0, W1_qs, W1_d, Y1, N1, W2_qs, W2_d, Y2, N2,
+      W3_qs, W3_d, Y3, N3, W4_qs, W4_d, Y4, N4, W5_qs, W5_d, Y5, N5,
+      d_row_stride, X_qs, X_d, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) k_nc_q8_iu8_multi_wmma64(
+    const uint8_t* __restrict__ W0_qs, const uint16_t* __restrict__ W0_d, float* __restrict__ Y0, int32_t N0,
+    const uint8_t* __restrict__ W1_qs, const uint16_t* __restrict__ W1_d, float* __restrict__ Y1, int32_t N1,
+    const uint8_t* __restrict__ W2_qs, const uint16_t* __restrict__ W2_d, float* __restrict__ Y2, int32_t N2,
+    const uint8_t* __restrict__ W3_qs, const uint16_t* __restrict__ W3_d, float* __restrict__ Y3, int32_t N3,
+    const uint8_t* __restrict__ W4_qs, const uint16_t* __restrict__ W4_d, float* __restrict__ Y4, int32_t N4,
+    const uint8_t* __restrict__ W5_qs, const uint16_t* __restrict__ W5_d, float* __restrict__ Y5, int32_t N5,
+    int32_t d_row_stride, const int8_t* __restrict__ X_qs, const float* __restrict__ X_d,
+    int32_t M, int32_t K) {
+  nc_q8_iu8_multi_wmma_dispatch<64>(
+      W0_qs, W0_d, Y0, N0, W1_qs, W1_d, Y1, N1, W2_qs, W2_d, Y2, N2,
+      W3_qs, W3_d, Y3, N3, W4_qs, W4_d, Y4, N4, W5_qs, W5_d, Y5, N5,
+      d_row_stride, X_qs, X_d, M, K);
 }
 
 // ---------------------------------------------------------------------------
