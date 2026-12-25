@@ -6405,6 +6405,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* loop_ctrl_down_m32 = nullptr;
     const GpuKernelInfo* loop_ctrl_down_m32_splitk = nullptr;
     const GpuKernelInfo* loop_ctrl_down_reduce = nullptr;
+    const GpuKernelInfo* loop_ctrl_prep_down_m32_r64 = nullptr;
+    const GpuKernelInfo* loop_ctrl_prep_down_m32_r64_splitk = nullptr;
+    const GpuKernelInfo* loop_ctrl_prep_down_r64_reduce = nullptr;
     const GpuKernelInfo* loop_ctrl_apply = nullptr;
     const GpuKernelInfo* loop_ctrl_apply_m32 = nullptr;
     const GpuKernelInfo* loop_rel_delta = nullptr;
@@ -7019,6 +7022,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_loop_ctrl_down_m32", k_.loop_ctrl_down_m32);
     (void)try_find_sub("k_muse_loop_ctrl_down_m32_splitk", k_.loop_ctrl_down_m32_splitk);
     (void)try_find_sub("k_muse_loop_ctrl_down_reduce", k_.loop_ctrl_down_reduce);
+    (void)try_find_sub("k_muse_loop_ctrl_prep_down_m32_r64", k_.loop_ctrl_prep_down_m32_r64);
+    (void)try_find_sub("k_muse_loop_ctrl_prep_down_m32_r64_splitk", k_.loop_ctrl_prep_down_m32_r64_splitk);
+    (void)try_find_sub("k_muse_loop_ctrl_prep_down_r64_reduce", k_.loop_ctrl_prep_down_r64_reduce);
     (void)try_find_sub("k_muse_loop_ctrl_apply_m32", k_.loop_ctrl_apply_m32);
     (void)try_find_sub("k_muse_loop_rel_delta", k_.loop_rel_delta);
     (void)try_find_sub("k_muse_loop_copy_kv_rows", k_.loop_copy_kv_rows);
@@ -12231,9 +12237,17 @@ class MuseGlimmerEngine {
       carve_l(ls * lm * D * sizeof(float), loop_state_a_off_);
       carve_l(ls * lm * D * sizeof(float), loop_state_b_off_);
       carve_l(4u * lm * D * sizeof(float), loop_msgs_off_);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      const bool fused_r64_cat =
+          (k_.loop_ctrl_prep_down_m32_r64 != nullptr) && (lr > 0u) && (lr <= 64u) && ((D & 3u) == 0u);
+      const size_t cat_rows = fused_r64_cat ? std::min<size_t>(lm, 4u) : lm;
+      carve_l(cat_rows * 2u * D * sizeof(float), loop_cat_off_);
+#else
       carve_l(lm * 2u * D * sizeof(float), loop_cat_off_);
+#endif
       carve_l(lm * lr * sizeof(float), loop_z_off_);
       carve_l(8u * lm * lr * sizeof(float), loop_z_part_off_);
+      carve_l(2u * std::max<size_t>(2048u, 8u * lm) * sizeof(float), loop_ss_part_off_);
       carve_l(lm * D * sizeof(float), loop_ctrl_x_off_);
       carve_l(lm * sizeof(float), loop_deltas_off_);
       if (!gpu_alloc_device(align_up(loff, 4096u), 2ull << 20, loop_scratch_buf_, err)) return false;
@@ -19828,6 +19842,7 @@ class MuseGlimmerEngine {
       const uint64_t loop_cat_va = loop_scratch_buf_.va + loop_cat_off_;
       const uint64_t loop_z_va = loop_scratch_buf_.va + loop_z_off_;
       const uint64_t loop_z_part_va = loop_scratch_buf_.va + loop_z_part_off_;
+      const uint64_t loop_ss_part_va = loop_scratch_buf_.va + loop_ss_part_off_;
       const uint64_t loop_ctrl_x_va = loop_scratch_buf_.va + loop_ctrl_x_off_;
       const uint64_t loop_deltas_va = loop_scratch_buf_.va + loop_deltas_off_;
       constexpr float kLoopCtrlEps = 1e-6f;
@@ -19835,8 +19850,77 @@ class MuseGlimmerEngine {
       auto emit_loop_ctrl_site = [&](const DevLoopLayer& lcl, uint64_t x_in_va, int32_t site_idx, uint64_t x_out_va) -> bool {
         const uint64_t msg_c_va =
             loop_msgs_va + static_cast<size_t>(site_idx) * static_cast<size_t>(M) * static_cast<size_t>(D) * sizeof(float);
-        const bool use_down_m32 = (M >= 4 && k_.loop_ctrl_down_m32 != nullptr);
         const bool use_apply_m32 = (M >= 4 && k_.loop_ctrl_apply_m32 != nullptr);
+        const GpuKernelInfo* k_apply = use_apply_m32 ? k_.loop_ctrl_apply_m32 : k_.loop_ctrl_apply;
+        const uint32_t apply_gx = use_apply_m32 ? static_cast<uint32_t>((D + 31) / 32)
+                                                : static_cast<uint32_t>((D + 3) / 4);
+        const uint32_t apply_gy = use_apply_m32 ? static_cast<uint32_t>((M + 31) / 32)
+                                                : static_cast<uint32_t>(M);
+        const uint16_t apply_bx = use_apply_m32 ? 256u : 128u;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        const bool use_fused_r64 =
+            (M >= 4) && (loop_rank_ > 0 && loop_rank_ <= 64) && ((D & 3) == 0) &&
+            (k_.loop_ctrl_prep_down_m32_r64 != nullptr);
+        if (use_fused_r64) {
+          const uint32_t f_gy = static_cast<uint32_t>((M + 31) / 32);
+          int32_t f_k_splits = 1;
+          if (M <= 512 && f_gy < 64u &&
+              k_.loop_ctrl_prep_down_m32_r64_splitk != nullptr &&
+              k_.loop_ctrl_prep_down_r64_reduce != nullptr) {
+            const int32_t n_d32 = (D + 31) >> 5;
+            const int32_t want = std::clamp<int32_t>(
+                (64 + static_cast<int32_t>(f_gy) - 1) / static_cast<int32_t>(f_gy), 2, 32);
+            const size_t z_cap = 8u * static_cast<size_t>(std::max<int32_t>(1, opts_.max_batch)) *
+                                 static_cast<size_t>(loop_rank_);
+            const size_t ss_cap = 2u * std::max<size_t>(2048u, 8u * static_cast<size_t>(std::max<int32_t>(1, opts_.max_batch)));
+            const size_t by_z = z_cap / (2u * static_cast<size_t>(M) * static_cast<size_t>(loop_rank_));
+            const size_t by_ss = ss_cap / (2u * static_cast<size_t>(M));
+            const int32_t cap = static_cast<int32_t>(std::min<size_t>(
+                static_cast<size_t>(std::min<int32_t>(want, n_d32)), std::min(by_z, by_ss)));
+            if (cap >= 2) f_k_splits = cap;
+          }
+          if (f_k_splits > 1) {
+            if (!emit(k_.loop_ctrl_prep_down_m32_r64_splitk, 1u, f_gy, static_cast<uint32_t>(f_k_splits),
+                      256u, 1u, 1u,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(x_in_va, err) && kp.push_ptr(msg_c_va, err) &&
+                               kp.push_ptr(lcl.down_va[static_cast<size_t>(site_idx)], err) &&
+                               kp.push_ptr(loop_z_part_va, err) && kp.push_ptr(loop_ss_part_va, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(loop_rank_, err) &&
+                               kp.push<int32_t>(D, err) && kp.push<float>(kLoopCtrlEps, err);
+                      }) ||
+                !emit(k_.loop_ctrl_prep_down_r64_reduce, static_cast<uint32_t>(M), 1u, 1u,
+                      64u, 1u, 1u,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(loop_z_part_va, err) && kp.push_ptr(loop_ss_part_va, err) &&
+                               kp.push_ptr(loop_z_va, err) && kp.push<int32_t>(M, err) &&
+                               kp.push<int32_t>(loop_rank_, err) && kp.push<int32_t>(D, err) &&
+                               kp.push<int32_t>(f_k_splits, err) && kp.push<float>(kLoopCtrlEps, err);
+                      })) {
+              return false;
+            }
+          } else if (!emit(k_.loop_ctrl_prep_down_m32_r64, 1u, f_gy, 1u, 256u, 1u, 1u,
+                           [&](GpuArgPacker& kp) {
+                             return kp.push_ptr(x_in_va, err) && kp.push_ptr(msg_c_va, err) &&
+                                    kp.push_ptr(lcl.down_va[static_cast<size_t>(site_idx)], err) &&
+                                    kp.push_ptr(loop_z_va, err) && kp.push<int32_t>(M, err) &&
+                                    kp.push<int32_t>(loop_rank_, err) && kp.push<int32_t>(D, err) &&
+                                    kp.push<float>(kLoopCtrlEps, err);
+                           })) {
+            return false;
+          }
+          return emit(k_apply, apply_gx, apply_gy, 1, apply_bx, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(x_in_va, err) && kp.push_ptr(msg_c_va, err) &&
+                               kp.push_ptr(loop_z_va, err) &&
+                               kp.push_ptr(lcl.gain_va[static_cast<size_t>(site_idx)], err) &&
+                               kp.push_ptr(lcl.forget_va[static_cast<size_t>(site_idx)], err) &&
+                               kp.push_ptr(x_out_va, err) && kp.push<int32_t>(M, err) &&
+                               kp.push<int32_t>(D, err) && kp.push<int32_t>(loop_rank_, err);
+                      });
+        }
+#endif
+        const bool use_down_m32 = (M >= 4 && k_.loop_ctrl_down_m32 != nullptr);
         const GpuKernelInfo* k_down = use_down_m32 ? k_.loop_ctrl_down_m32 : k_.loop_ctrl_down;
         const uint32_t down_gx = use_down_m32 ? static_cast<uint32_t>((loop_rank_ + 7) / 8)
                                               : static_cast<uint32_t>(loop_rank_);
@@ -19859,12 +19943,6 @@ class MuseGlimmerEngine {
 #else
         const uint32_t down_gz = 1u;
 #endif
-        const GpuKernelInfo* k_apply = use_apply_m32 ? k_.loop_ctrl_apply_m32 : k_.loop_ctrl_apply;
-        const uint32_t apply_gx = use_apply_m32 ? static_cast<uint32_t>((D + 31) / 32)
-                                                : static_cast<uint32_t>((D + 3) / 4);
-        const uint32_t apply_gy = use_apply_m32 ? static_cast<uint32_t>((M + 31) / 32)
-                                                : static_cast<uint32_t>(M);
-        const uint16_t apply_bx = use_apply_m32 ? 256u : 128u;
         if (!emit(k_.loop_ctrl_prep, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(x_in_va, err) && kp.push_ptr(msg_c_va, err) &&
@@ -26939,7 +27017,7 @@ class MuseGlimmerEngine {
   std::vector<DevLoopLayer> dev_loop_layers_;
   GpuBuf loop_weight_slab_{}, loop_scratch_buf_{};
   size_t loop_prelude_off_ = 0, loop_state_a_off_ = 0, loop_state_b_off_ = 0;
-  size_t loop_msgs_off_ = 0, loop_cat_off_ = 0, loop_z_off_ = 0, loop_z_part_off_ = 0, loop_ctrl_x_off_ = 0;
+  size_t loop_msgs_off_ = 0, loop_cat_off_ = 0, loop_z_off_ = 0, loop_z_part_off_ = 0, loop_ss_part_off_ = 0, loop_ctrl_x_off_ = 0;
   size_t loop_deltas_off_ = 0;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   std::vector<GpuBuf> split_graph_slab_pool_;
