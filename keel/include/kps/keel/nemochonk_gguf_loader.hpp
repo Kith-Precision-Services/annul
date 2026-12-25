@@ -63,6 +63,14 @@ inline bool parse_fm2e_dims(
         (ent.rows & 15u) != 0u || (ent.cols & 127u) != 0u || ent.live_dim > live_cap) {
       return false;
     }
+    const uint64_t tw = 16u + 4u * static_cast<uint64_t>(ent.code_id);
+    const uint64_t tiles_bytes =
+        static_cast<uint64_t>(ent.rows >> 4u) * static_cast<uint64_t>(ent.cols >> 4u) * tw * 4u;
+    const uint64_t scales_off = (32u + tiles_bytes + 31u) & ~static_cast<uint64_t>(31u);
+    const uint64_t min_len = scales_off + static_cast<uint64_t>(ent.rows) * 4u;
+    if (scales_off < 32u || min_len < scales_off || static_cast<uint64_t>(ent.byte_len) < min_len) {
+      return false;
+    }
     max_rows = std::max(max_rows, ent.rows);
     max_cols = std::max(max_cols, ent.cols);
   }
