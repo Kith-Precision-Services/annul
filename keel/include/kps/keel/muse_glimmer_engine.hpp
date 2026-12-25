@@ -1891,6 +1891,91 @@ class MuseGlimmerEngine {
     std::vector<float> topk_probs;
   };
 
+ public:
+  struct PrefillLayerTap {
+    std::vector<int32_t> tap_layers{};
+    // Invoked synchronously per chunk with row-major [chunk_len, n_taps, dim] F32 post-FFN states.
+    std::function<bool(int32_t pos0, int32_t chunk_len, int32_t n_taps, int32_t dim,
+                       const float* data, std::string& err)> on_chunk{};
+  };
+
+#if ANNUL_MUSE_HAS_GPU && defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  // Prefills `tokens` through slot 0 with n_logit_rows=0 (skipping the LM head) and streams
+  // F32 post-FFN residual hidden states at `tap.tap_layers` to `tap.on_chunk`. Zero overhead
+  // when unused (`tc_active_` remains null).
+  bool capture_prefill_layer_taps(
+      std::span<const int32_t> tokens,
+      const PrefillLayerTap& tap,
+      std::string& err) {
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (slots_.empty()) {
+      err = "MuseGlimmerEngine: no slots allocated";
+      return false;
+    }
+    if (tokens.empty() || static_cast<int32_t>(tokens.size()) > opts_.max_ctx) {
+      err = "MuseGlimmerEngine: invalid token length for capture_prefill_layer_taps";
+      return false;
+    }
+    if (tap.tap_layers.empty() || !tap.on_chunk) {
+      err = "MuseGlimmerEngine: capture_prefill_layer_taps requires non-empty tap_layers and on_chunk";
+      return false;
+    }
+    const int32_t D = arch_.dim;
+    const int32_t n_taps = static_cast<int32_t>(tap.tap_layers.size());
+    for (int32_t l : tap.tap_layers) {
+      if (l < 0 || l >= arch_.n_layers - 1) {
+        err = "MuseGlimmerEngine: tap_layer out of [0, n_layers - 2]";
+        return false;
+      }
+    }
+    const size_t need = static_cast<size_t>(opts_.max_batch) * static_cast<size_t>(n_taps) *
+                        static_cast<size_t>(D) * sizeof(float);
+    if (tc_tap_buf_.size < need) {
+      gpu_free(tc_tap_buf_);
+      if (!gpu_alloc_device(align_up(need, 4096u), 2ull << 20, tc_tap_buf_, err)) return false;
+    }
+    TeacherCaptureCtx ctx{};
+    ctx.tap_layers = tap.tap_layers;
+    ctx.tap_index.assign(static_cast<size_t>(arch_.n_layers), -1);
+    int32_t max_tap_layer = -1;
+    for (int32_t i = 0; i < n_taps; ++i) {
+      const int32_t l = tap.tap_layers[static_cast<size_t>(i)];
+      ctx.tap_index[static_cast<size_t>(l)] = i;
+      max_tap_layer = std::max(max_tap_layer, l);
+    }
+    // Safe early-exit after max_tap_layer when n_logit_rows=0 and callers never read upper layers.
+    ctx.stop_after_layer = max_tap_layer;
+    reset_slot(0);
+    tc_active_ = &ctx;
+    struct TcGuard {
+      const TeacherCaptureCtx** slot;
+      ~TcGuard() { *slot = nullptr; }
+    } tc_guard{&tc_active_};
+
+    const int32_t swa_lim = (swa_ring_cap_ > 0) ? swa_ring_cap_ : opts_.max_batch;
+    const int32_t max_chunk = std::max(1, std::min(opts_.max_batch, swa_lim));
+    const int32_t N = static_cast<int32_t>(tokens.size());
+    std::vector<float> tap_host;
+    std::vector<int32_t> argmax;
+    int32_t pos = 0;
+    while (pos < N) {
+      const int32_t chunk = std::min(max_chunk, N - pos);
+      auto sub = tokens.subspan(static_cast<size_t>(pos), static_cast<size_t>(chunk));
+      if (!run_forward_aql(sub, 0, {}, 0, argmax, nullptr, err)) return false;
+      const size_t n_floats = static_cast<size_t>(chunk) * static_cast<size_t>(n_taps) * static_cast<size_t>(D);
+      tap_host.resize(n_floats);
+      if (!gpu_d2h(tap_host.data(), tc_tap_buf_, 0, n_floats * sizeof(float), err)) return false;
+      if (!tap.on_chunk(pos, chunk, n_taps, D, tap_host.data(), err)) return false;
+      pos += chunk;
+    }
+    return true;
+  }
+#endif
+
+ private:
 #if ANNUL_MUSE_HAS_GPU && defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   bool capture_solospec_teacher_row(
       std::span<const int32_t> tokens,
@@ -15070,6 +15155,9 @@ class MuseGlimmerEngine {
           if (!burst.flush(err)) return false;
           prof_mlp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
         }
+        if (capture_tc_tap && tc_active_->stop_after_layer == l) {
+          break;
+        }
       }
 
       // 4. LM Head + output_multiplier + final_logit_softcapping + argmax (only for last n_logit_rows!)
@@ -17489,6 +17577,7 @@ class MuseGlimmerEngine {
   struct TeacherCaptureCtx {
     std::vector<int32_t> tap_layers{};
     std::vector<int32_t> tap_index{};
+    int32_t stop_after_layer = -1;
   };
   const TeacherCaptureCtx* tc_active_ = nullptr;
   GpuBuf tc_tap_buf_{};
