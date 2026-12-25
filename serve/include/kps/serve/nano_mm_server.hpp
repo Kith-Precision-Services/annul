@@ -513,6 +513,7 @@ struct NanoMmServerConfig {
   // System-1.5 short-thought defaults (opt-in; 0 = fast T=1 System-1 path only).
   int32_t default_think_tokens{0};
   double default_think_margin{0.0};
+  double default_think_logpool_w{0.0};
   // Wave-2 empowering unlocks (all default off -> exact bit-for-bit identity).
   bool compare_facts{false};
   double choice_rev_margin{0.0};
@@ -572,6 +573,11 @@ class NanoMmServer {
     if (!std::isfinite(cfg_.default_think_margin) || cfg_.default_think_margin < 0.0 ||
         cfg_.default_think_margin > 1.0) {
       err = "NanoMmServer: default_think_margin must be in [0.0, 1.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.default_think_logpool_w) || cfg_.default_think_logpool_w < 0.0 ||
+        cfg_.default_think_logpool_w > 1.0) {
+      err = "NanoMmServer: default_think_logpool_w must be in [0.0, 1.0]";
       return false;
     }
     if (!std::isfinite(cfg_.choice_rev_margin) || cfg_.choice_rev_margin < 0.0 ||
@@ -933,6 +939,7 @@ class NanoMmServer {
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
     out += ",\"think_tokens\":" + std::to_string(cfg_.default_think_tokens);
     out += ",\"think_margin\":" + json_double(cfg_.default_think_margin);
+    out += ",\"think_logpool_w\":" + json_double(cfg_.default_think_logpool_w);
     out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
     out += ",\"audio_event_sidecar\":" + json_quote(cfg_.audio_event_sidecar ? "on" : "off");
     out += ",\"audio_event_ready\":" + std::string(audio_event_ready_ ? "true" : "false");
@@ -3695,7 +3702,9 @@ class NanoMmServer {
                                                      std::string& out_err) const {
     int32_t fwd_think_tokens = cfg_.default_think_tokens;
     double fwd_think_margin = cfg_.default_think_margin;
-    if (!parse_think_params(root, fwd_think_tokens, fwd_think_margin, out_status, out_err)) {
+    double fwd_think_logpool_w = cfg_.default_think_logpool_w;
+    if (!parse_think_params(root, fwd_think_tokens, fwd_think_margin, fwd_think_logpool_w,
+                            out_status, out_err)) {
       return false;
     }
     Wave2ReadoutParams fwd_w2 = default_wave2_readout_params();
@@ -3704,6 +3713,7 @@ class NanoMmServer {
     }
     body += ",\"think_tokens\":" + std::to_string(fwd_think_tokens) +
             ",\"think_margin\":" + json_double(fwd_think_margin) +
+            ",\"think_logpool_w\":" + json_double(fwd_think_logpool_w) +
             ",\"choice_rev_margin\":" + json_double(fwd_w2.choice_rev_margin) +
             ",\"fewshot_debias_gamma\":" + json_double(fwd_w2.fewshot_debias_gamma) +
             ",\"fewshot_zs_fuse\":" + json_double(fwd_w2.fewshot_zs_fuse) +
@@ -4060,11 +4070,12 @@ class NanoMmServer {
     return true;
   }
 
-  // Per-request System-1.5 think overrides. Caller seeds out_tokens/out_margin from
-  // cfg_.default_*; a present, non-null field replaces them after fail-closed validation.
-  // think_tokens: integer in [0, 128]; think_margin: finite in [0.0, 1.0].
+  // Per-request System-1.5 think overrides. Caller seeds out_* from cfg_.default_*;
+  // a present, non-null field replaces them after fail-closed validation.
+  // think_tokens: integer in [0, 128]; think_margin & think_logpool_w: finite in [0.0, 1.0].
   [[nodiscard]] bool parse_think_params(const kps::keel::gemma4::JsonValue& root,
                                         int32_t& out_tokens, double& out_margin,
+                                        double& out_logpool_w,
                                         int& out_status, std::string& out_err) const {
     if (const auto* tv = root.get("think_tokens"); tv && !tv->is_null()) {
       double num = 0.0;
@@ -4086,6 +4097,16 @@ class NanoMmServer {
         return false;
       }
       out_margin = num;
+    }
+    if (const auto* lw = root.get("think_logpool_w"); lw && !lw->is_null()) {
+      double num = 0.0;
+      std::string terr;
+      if (!parse_finite_json_f64(*lw, "think_logpool_w", num, terr) || num < 0.0 || num > 1.0) {
+        out_status = 400;
+        out_err = "think_logpool_w must be in [0.0, 1.0]";
+        return false;
+      }
+      out_logpool_w = num;
     }
     out_status = 200;
     return true;
@@ -4129,6 +4150,10 @@ class NanoMmServer {
     int32_t thought_tokens_used{0};
     bool thought_applied{false};
     std::string thought_text;
+    // Fast T=1 readout preserved whenever thought_applied == true (for T=1/S1.5 log-pooling).
+    std::vector<double> fast_raw_logits;
+    double fast_seat_tau{1.0};
+    std::vector<float> fast_last_hidden;
   };
 
   [[nodiscard]] bool extract_choice_lm_out(
@@ -4275,6 +4300,9 @@ class NanoMmServer {
         return true;
       }
     }
+    std::vector<double> saved_fast_raw_logits = out.raw_logits;
+    const double saved_fast_seat_tau = out.seat_tau;
+    std::vector<float> saved_fast_last_hidden = out.last_hidden;
     std::vector<uint32_t> open_ids;
     open_ids.push_back(100u);  // '<|channel>'
     {
@@ -4340,6 +4368,9 @@ class NanoMmServer {
                                 out_err)) {
       return false;
     }
+    out.fast_raw_logits = std::move(saved_fast_raw_logits);
+    out.fast_seat_tau = saved_fast_seat_tau;
+    out.fast_last_hidden = std::move(saved_fast_last_hidden);
     std::vector<uint64_t> gen64(thought_ids.begin(), thought_ids.end());
     out.thought_tokens_used = static_cast<int32_t>(thought_ids.size());
     out.thought_applied = true;
@@ -5222,10 +5253,12 @@ class NanoMmServer {
     // think_tokens == 0 keeps the fast T=1 path bit-for-bit untouched.
     int32_t req_think_tokens = cfg_.default_think_tokens;
     double req_think_margin = cfg_.default_think_margin;
+    double req_think_logpool_w = cfg_.default_think_logpool_w;
     {
       int tk_status = 200;
       std::string tk_err;
-      if (!parse_think_params(root, req_think_tokens, req_think_margin, tk_status, tk_err)) {
+      if (!parse_think_params(root, req_think_tokens, req_think_margin, req_think_logpool_w,
+                              tk_status, tk_err)) {
         return error_result(tk_status, tk_err, "invalid_request_error");
       }
     }
@@ -5757,6 +5790,7 @@ class NanoMmServer {
         double perm_agree_rate = 1.0;
         bool rev_avg_applied = false;
         bool fewshot_debias_applied = false;
+        bool think_logpool_applied = false;
         TttSupportBranch ttt_branch;
 
         if (pq.kind == PrepKind::ChoiceProfileRoute) {
@@ -5805,17 +5839,26 @@ class NanoMmServer {
           const auto& c_out = batch_outs[pq.batch_start];
           const auto& orig_item = batch_items[pq.batch_start];
           total_cached += c_out.cached_tokens;
-          const double t_seat = choice_lm_seat_temp(c_out.seat_tau, "choice");
+          const bool do_think_logpool =
+              (c_out.thought_applied && req_think_logpool_w > 0.0 &&
+               c_out.fast_raw_logits.size() == pq.keys.size());
+          const std::vector<double>& base_raw_logits =
+              do_think_logpool ? c_out.fast_raw_logits : c_out.raw_logits;
+          const double base_seat_tau =
+              do_think_logpool ? c_out.fast_seat_tau : c_out.seat_tau;
+          const std::vector<float>& base_last_hidden =
+              do_think_logpool ? c_out.fast_last_hidden : c_out.last_hidden;
+          const double t_seat = choice_lm_seat_temp(base_seat_tau, "choice");
           const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
           reported_t = t_eff;
-          std::vector<double> raw_comb = c_out.raw_logits;
+          std::vector<double> raw_comb = base_raw_logits;
           std::vector<double> logits;
           logits.reserve(pq.keys.size());
           for (size_t i = 0; i < pq.keys.size(); ++i) {
             double z = raw_comb[i] / t_eff;
             if (pq.legacy_route) {
               if (const auto bonus = route_profile_.score_entry_legacy(
-                      route_profile_.resolve_option_legacy(pq.keys[i]), c_out.last_hidden)) {
+                      route_profile_.resolve_option_legacy(pq.keys[i]), base_last_hidden)) {
                 z += *bonus / t_eff;
               }
             }
@@ -5843,11 +5886,11 @@ class NanoMmServer {
             total_cached += rev_out.cached_tokens;
             const size_t k = pq.keys.size();
             for (size_t i = 0u; i < k; ++i) {
-              raw_comb[i] = 0.5 * (c_out.raw_logits[i] + rev_out.raw_logits[k - 1u - i]);
+              raw_comb[i] = 0.5 * (base_raw_logits[i] + rev_out.raw_logits[k - 1u - i]);
               double z = raw_comb[i] / t_eff;
               if (pq.legacy_route) {
                 if (const auto bonus = route_profile_.score_entry_legacy(
-                        route_profile_.resolve_option_legacy(pq.keys[i]), c_out.last_hidden)) {
+                        route_profile_.resolve_option_legacy(pq.keys[i]), base_last_hidden)) {
                   z += *bonus / t_eff;
                 }
               }
@@ -5901,7 +5944,34 @@ class NanoMmServer {
             }
           }
 
-          if (rev_avg_applied || fewshot_debias_applied || ttt_branch.applied) {
+          // Rung-3 T=1 / System-1.5 log-pool: combine centered log-probs of the T=1 (or TTT-Support)
+          // readout z_t1 and the post-thought S1.5 readout z_s15.
+          if (do_think_logpool) {
+            const double t_seat_s15 = choice_lm_seat_temp(c_out.seat_tau, "choice");
+            const double t_eff_s15 = std::max(pq.t_call.value_or(t_seat_s15), 1e-3);
+            std::vector<double> s15_logits;
+            s15_logits.reserve(pq.keys.size());
+            for (size_t i = 0u; i < pq.keys.size(); ++i) {
+              double z = c_out.raw_logits[i] / t_eff_s15;
+              if (pq.legacy_route) {
+                if (const auto bonus = route_profile_.score_entry_legacy(
+                        route_profile_.resolve_option_legacy(pq.keys[i]), c_out.last_hidden)) {
+                  z += *bonus / t_eff_s15;
+                }
+              }
+              s15_logits.push_back(z);
+            }
+            const auto z_t1 = center_f64(log_softmax_f64(logits));
+            const auto z_s15 = center_f64(log_softmax_f64(s15_logits));
+            const double w = req_think_logpool_w;
+            for (size_t i = 0u; i < logits.size(); ++i) {
+              logits[i] = (1.0 - w) * z_t1[i] + w * z_s15[i];
+            }
+            think_logpool_applied = true;
+          }
+
+          if (rev_avg_applied || fewshot_debias_applied || ttt_branch.applied ||
+              think_logpool_applied) {
             probs = softmax_f64(logits);
           }
           for (size_t i = 1; i < probs.size(); ++i) {
@@ -6016,6 +6086,9 @@ class NanoMmServer {
           if (ttt_branch.ridge_applied) {
             answers_json += ",\"fewshot_ttt_ridge_applied\":true";
           }
+        }
+        if (think_logpool_applied) {
+          answers_json += ",\"think_logpool_applied\":true";
         }
         if (profile_route) {
           answers_json += ",\"profile_route\":true,\"profile_attr\":" +

@@ -5785,6 +5785,332 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
 
   std::printf("[PASS] test_rung2_choice_span_xopt_and_l14_ridge\n");
 }
+
+void test_rung3_think_logpool_and_prefix_bidir_parity() {
+  using namespace kps::keel::gemma4;
+
+  auto parse_or_die = [](const std::string& body) {
+    JsonValue j;
+    std::string jerr;
+    assert(parse_json(body, j, jerr));
+    return j;
+  };
+  auto enable_bidir = [](const std::filesystem::path& dir) {
+    std::ifstream ifs(dir / "config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string needle = "\"use_double_wide_mlp\": true,";
+    const size_t pos = txt.find(needle);
+    assert(pos != std::string::npos);
+    txt.replace(pos, needle.size(),
+                "\"use_double_wide_mlp\": true,\n    \"bidirectional_full\": true,");
+    std::ofstream ofs(dir / "config.json");
+    ofs << txt;
+  };
+
+  auto cfg = make_synth_mm_arch();
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+  const auto d_causal = std::filesystem::temp_directory_path() / "annul_r3_causal";
+  const auto d_bidir = std::filesystem::temp_directory_path() / "annul_r3_bidir";
+  std::filesystem::remove_all(d_causal);
+  std::filesystem::remove_all(d_bidir);
+  write_synth_mm_bundle(d_causal, cfg);
+  write_synth_mm_bundle(d_bidir, cfg);
+  enable_bidir(d_bidir);
+
+  // 1. Engine-level PrefixBidir parity on bidirectional_full:
+  //    - Prefill [0..prefix_len) is genuinely bidirectional (differs from causal).
+  //    - Decoded thought steps [prefix_len..T) via decode_step are strictly causal:
+  //      hidden states & logits at step `prefix_len + 1` do not depend on future tokens,
+  //      and match a fresh slot running the same prefix + thought sequence.
+  {
+    Gemma4ModelArchive arch_c, arch_b;
+    std::string err;
+    assert(arch_c.open(d_causal.string(), err));
+    assert(arch_b.open(d_bidir.string(), err));
+    assert(!arch_c.arch().bidirectional_full && arch_b.arch().bidirectional_full);
+
+    Gemma4EngineOptions eopts;
+    eopts.backend = Gemma4BackendKind::Cpu;
+    eopts.max_slots = 2;
+    eopts.max_full_ctx = 128;
+    Gemma4Engine eng_c, eng_b;
+    assert(eng_c.init(arch_c, eopts, err));
+    assert(eng_b.init(arch_b, eopts, err));
+
+    const std::vector<uint32_t> prefix = {2u, 10u, 11u, 12u, 13u, 14u};
+    const std::vector<uint32_t> thought_a = {100u, 20u, 21u, 101u};
+    const std::vector<uint32_t> thought_b = {100u, 20u, 35u, 101u};
+
+    Gemma4ForwardResult pfx_c, pfx_b0, pfx_b1;
+    assert(eng_c.prefill_and_eval(0, prefix.data(), prefix.size(), nullptr, 0u, 1,
+                                  /*compute_logits=*/true, /*compute_choice=*/true, pfx_c, err));
+    assert(eng_b.prefill_and_eval(0, prefix.data(), prefix.size(), nullptr, 0u, 1,
+                                  /*compute_logits=*/true, /*compute_choice=*/true, pfx_b0, err));
+    assert(eng_b.prefill_and_eval(1, prefix.data(), prefix.size(), nullptr, 0u, 1,
+                                  /*compute_logits=*/true, /*compute_choice=*/true, pfx_b1, err));
+    // Bidirectional prefill differs from causal prefill on global full-attention layers.
+    double bidir_vs_causal = 0.0;
+    for (size_t d = 0u; d < pfx_c.last_hidden.size(); ++d) {
+      bidir_vs_causal = std::max(
+          bidir_vs_causal,
+          std::abs(static_cast<double>(pfx_c.last_hidden[d] - pfx_b0.last_hidden[d])));
+    }
+    assert(bidir_vs_causal > 1e-5);
+
+    // Step 0 (token 100) and step 1 (token 20) are identical across slots 0 & 1 (causal decode),
+    // while step 2 diverges when slot 0 decodes 21 vs slot 1 decodes 35.
+    Gemma4ForwardResult s0_a, s0_b, s1_a, s1_b, s2_a, s2_b, end_a, end_b;
+    assert(eng_b.decode_step(0, thought_a[0], 1, true, false, s0_a, err));
+    assert(eng_b.decode_step(1, thought_b[0], 1, true, false, s0_b, err));
+    assert(eng_b.decode_step(0, thought_a[1], 1, true, false, s1_a, err));
+    assert(eng_b.decode_step(1, thought_b[1], 1, true, false, s1_b, err));
+    for (size_t d = 0u; d < s1_a.last_hidden.size(); ++d) {
+      assert(std::abs(s0_a.last_hidden[d] - s0_b.last_hidden[d]) < 1e-6f);
+      assert(std::abs(s1_a.last_hidden[d] - s1_b.last_hidden[d]) < 1e-6f);
+    }
+    assert(eng_b.decode_step(0, thought_a[2], 1, true, false, s2_a, err));
+    assert(eng_b.decode_step(1, thought_b[2], 1, true, false, s2_b, err));
+    assert(eng_b.decode_step(0, thought_a[3], 1, false, true, end_a, err));
+    assert(eng_b.decode_step(1, thought_b[3], 1, false, true, end_b, err));
+    double div_diff = 0.0;
+    for (size_t c = 0u; c < 3u; ++c) {
+      div_diff = std::max(
+          div_diff,
+          std::abs(static_cast<double>(end_a.choice_logits[c] - end_b.choice_logits[c])));
+    }
+    assert(div_diff > 1e-5);
+  }
+
+  // 2. Server-level T=1 / S1.5 log-pool exactness across /v1/decide, /v1/systemone, /v1/decisions,
+  //    think_logpool_w == 0.0 bit-identity, TTT-Support composition, /health, and 400 validation.
+  auto expected_logpool = [](const std::vector<double>& p_t1,
+                             const std::vector<double>& p_s15,
+                             double w) {
+    assert(p_t1.size() == p_s15.size());
+    auto center_log = [](const std::vector<double>& p) {
+      std::vector<double> z(p.size(), 0.0);
+      double mean = 0.0;
+      for (size_t i = 0u; i < p.size(); ++i) {
+        z[i] = std::log(std::max(p[i], 1e-300));
+        mean += z[i];
+      }
+      mean /= static_cast<double>(p.size());
+      for (double& v : z) v -= mean;
+      return z;
+    };
+    const auto z1 = center_log(p_t1);
+    const auto z2 = center_log(p_s15);
+    std::vector<double> comb(p_t1.size(), 0.0);
+    double mx = -std::numeric_limits<double>::infinity();
+    for (size_t i = 0u; i < comb.size(); ++i) {
+      comb[i] = (1.0 - w) * z1[i] + w * z2[i];
+      mx = std::max(mx, comb[i]);
+    }
+    double sum_e = 0.0;
+    for (double& v : comb) {
+      v = std::exp(v - mx);
+      sum_e += v;
+    }
+    for (double& v : comb) v /= sum_e;
+    return comb;
+  };
+
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = d_bidir.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+    const auto hj = parse_or_die(srv.health_json());
+    assert(hj.get_bool("bidirectional_full").value_or(false));
+    assert(hj.get_f64("think_logpool_w").value_or(-1.0) == 0.0);
+
+    auto decide = [&](const std::string& body) {
+      HttpRequest req;
+      req.method = "POST";
+      req.target = "/v1/decide";
+      req.body = body;
+      return srv.handle_decide_request(std::move(req));
+    };
+    auto extract_probs_map = [&](const JsonValue& probs_obj,
+                                 const std::vector<std::string>& keys) {
+      const auto* obj = probs_obj.as_object();
+      assert(obj != nullptr);
+      std::vector<double> out;
+      out.reserve(keys.size());
+      for (const auto& k : keys) {
+        assert(obj->count(k) && obj->at(k).as_number());
+        out.push_back(*obj->at(k).as_number());
+      }
+      return out;
+    };
+    const std::vector<std::string> keys = {"alpha", "beta", "gamma"};
+
+    // (a) Fast T=1 baseline (think_tokens=0).
+    const auto r_t1 = decide(
+        R"({"state":"Check policy threshold carefully.","questions":{"q1":{"type":"choice","ask":"Pick best.","criteria":{"alpha":"opt a","beta":"opt b","gamma":"opt c"}}},"think_tokens":0})");
+    assert(r_t1.http_status == 200);
+    const auto j_t1 = parse_or_die(r_t1.body);
+    const auto p_t1 =
+        extract_probs_map(*j_t1.get("answers")->get("q1")->get("probabilities"), keys);
+
+    // (b) S1.5 baseline with default think_logpool_w (omitted) vs explicit 0.0: bit-for-bit identical!
+    const auto r_s15_def = decide(
+        R"({"state":"Check policy threshold carefully.","questions":{"q1":{"type":"choice","ask":"Pick best.","criteria":{"alpha":"opt a","beta":"opt b","gamma":"opt c"}}},"think_tokens":4,"think_margin":1.0})");
+    const auto r_s15_zero = decide(
+        R"({"state":"Check policy threshold carefully.","questions":{"q1":{"type":"choice","ask":"Pick best.","criteria":{"alpha":"opt a","beta":"opt b","gamma":"opt c"}}},"think_tokens":4,"think_margin":1.0,"think_logpool_w":0.0})");
+    assert(r_s15_def.http_status == 200 && r_s15_zero.http_status == 200);
+    const auto j_s15_def = parse_or_die(r_s15_def.body);
+    const auto j_s15_zero = parse_or_die(r_s15_zero.body);
+    assert(j_s15_def.get("answers")->get("q1")->get("think_logpool_applied") == nullptr);
+    assert(j_s15_zero.get("answers")->get("q1")->get("think_logpool_applied") == nullptr);
+    const auto p_s15_def =
+        extract_probs_map(*j_s15_def.get("answers")->get("q1")->get("probabilities"), keys);
+    const auto p_s15_zero =
+        extract_probs_map(*j_s15_zero.get("answers")->get("q1")->get("probabilities"), keys);
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      assert(p_s15_def[i] == p_s15_zero[i]);
+    }
+
+    // (c) Log-pool w=0.65 exactness: softmax(0.35 * z_t1 + 0.65 * z_s15) across /v1/decide,
+    //     /v1/systemone, and /v1/decisions!
+    const auto exp_p = expected_logpool(p_t1, p_s15_def, 0.65);
+
+    const auto r_lp_dec = decide(
+        R"({"state":"Check policy threshold carefully.","questions":{"q1":{"type":"choice","ask":"Pick best.","criteria":{"alpha":"opt a","beta":"opt b","gamma":"opt c"}}},"think_tokens":4,"think_margin":1.0,"think_logpool_w":0.65})");
+    assert(r_lp_dec.http_status == 200);
+    const auto j_lp_dec = parse_or_die(r_lp_dec.body);
+    assert(j_lp_dec.get("answers")->get("q1")->get_bool("think_logpool_applied").value_or(false));
+    const auto p_lp_dec =
+        extract_probs_map(*j_lp_dec.get("answers")->get("q1")->get("probabilities"), keys);
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      assert(std::abs(p_lp_dec[i] - exp_p[i]) < 1e-6);
+    }
+
+    // /v1/systemone forwarding
+    {
+      HttpRequest req;
+      req.method = "POST";
+      req.target = "/v1/systemone";
+      req.body =
+          R"({"state":"Check policy threshold carefully.","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.65,"questions":{"q1":{"type":"choice","instructions":"Pick best.","criteria":{"alpha":"opt a","beta":"opt b","gamma":"opt c"}}}})";
+      const auto resp = srv.handle_systemone_request(std::move(req));
+      assert(resp.http_status == 200);
+      const auto j = parse_or_die(resp.body);
+      const auto p = extract_probs_map(*j.get("answers")->get("q1")->get("probabilities"), keys);
+      for (size_t i = 0u; i < keys.size(); ++i) {
+        assert(std::abs(p[i] - exp_p[i]) < 1e-6);
+      }
+    }
+
+    // /v1/decisions forwarding
+    {
+      HttpRequest req;
+      req.method = "POST";
+      req.target = "/v1/decisions";
+      req.body =
+          R"({"input":"Check policy threshold carefully.","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.65,"questions":[{"type":"choice","name":"q1","instructions":"Pick best.","choices":[{"value":"alpha","description":"opt a"},{"value":"beta","description":"opt b"},{"value":"gamma","description":"opt c"}]}]})";
+      const auto resp = srv.handle_decisions_request(std::move(req));
+      assert(resp.http_status == 200);
+      const auto j = parse_or_die(resp.body);
+      const auto* arr = j.get("answers")->as_array();
+      assert(arr && arr->size() == 1u);
+      const auto* parr = (*arr)[0].get("probabilities")->as_array();
+      assert(parr && parr->size() == 3u);
+      std::map<std::string, double> pmap;
+      for (const auto& entry : *parr) {
+        pmap[std::string(entry.get_str("value").value_or(""))] =
+            entry.get_f64("probability").value_or(-1.0);
+      }
+      for (size_t i = 0u; i < keys.size(); ++i) {
+        assert(pmap.count(keys[i]));
+        assert(std::abs(pmap.at(keys[i]) - exp_p[i]) < 1e-6);
+      }
+    }
+
+    // (d) Fail-closed 400 validation for invalid think_logpool_w (< 0 or > 1) across all 3 endpoints.
+    for (const char* bad_val : {"-0.01", "1.01", "\"bad\""}) {
+      const std::string bv(bad_val);
+      assert(decide(R"({"state":"x","think_logpool_w":)" + bv +
+                    R"(,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+                 .http_status == 400);
+      {
+        HttpRequest req;
+        req.method = "POST";
+        req.target = "/v1/systemone";
+        req.body = R"({"state":"x","think_logpool_w":)" + bv +
+                   R"(,"questions":{"q":{"type":"choice","instructions":"p","criteria":{"a":"","b":""}}}})";
+        assert(srv.handle_systemone_request(std::move(req)).http_status == 400);
+      }
+      {
+        HttpRequest req;
+        req.method = "POST";
+        req.target = "/v1/decisions";
+        req.body = R"({"input":"x","think_logpool_w":)" + bv +
+                   R"(,"questions":[{"type":"choice","name":"q","choices":[{"value":"a"},{"value":"b"}]}]})";
+        assert(srv.handle_decisions_request(std::move(req)).http_status == 400);
+      }
+    }
+  }
+
+  // (e) Config init fail-closed + server default think_logpool_w exposed in /health + TTT-Support composition.
+  {
+    NanoMmServerConfig bad_cfg;
+    bad_cfg.model_path = d_bidir.string();
+    bad_cfg.device = RequestedDevice::Cpu;
+    bad_cfg.default_think_logpool_w = -0.1;
+    NanoMmServer bad_srv(bad_cfg);
+    std::string err;
+    assert(!bad_srv.init(err));
+
+    bad_cfg.default_think_logpool_w = 1.5;
+    NanoMmServer bad_srv2(bad_cfg);
+    assert(!bad_srv2.init(err));
+
+    NanoMmServerConfig ok_cfg;
+    ok_cfg.model_path = d_bidir.string();
+    ok_cfg.device = RequestedDevice::Cpu;
+    ok_cfg.max_slots = 2;
+    ok_cfg.max_ctx = 512;
+    ok_cfg.default_think_tokens = 4;
+    ok_cfg.default_think_margin = 1.0;
+    ok_cfg.default_think_logpool_w = 0.65;
+    ok_cfg.fewshot_zs_fuse = 0.5;
+    ok_cfg.fewshot_ttt_lam = 0.15;
+    NanoMmServer ok_srv(ok_cfg);
+    assert(ok_srv.init(err));
+    const auto hj = parse_or_die(ok_srv.health_json());
+    assert(std::abs(hj.get_f64("think_logpool_w").value_or(-1.0) - 0.65) < 1e-9);
+
+    const std::string ex_block =
+        "Classify the alert.\\n"
+        "Example 1:\\nInput: database timeout on checkout\\nAnswer: alpha\\n\\n"
+        "Example 2:\\nInput: stripe invoice duplicate\\nAnswer: beta";
+    HttpRequest r_ttt_lp;
+    r_ttt_lp.method = "POST";
+    r_ttt_lp.target = "/v1/decide";
+    r_ttt_lp.body = R"({"state":"database timeout on login","questions":{"q1":{"type":"choice","ask":")" +
+                    ex_block + R"(","criteria":["alpha","beta"]}}})";
+    const auto resp_ttt_lp = ok_srv.handle_decide_request(std::move(r_ttt_lp));
+    assert(resp_ttt_lp.http_status == 200);
+    const auto j_ttt_lp = parse_or_die(resp_ttt_lp.body);
+    assert(j_ttt_lp.get("answers")->get("q1")->get_bool("fewshot_zs_fuse_applied").value_or(false));
+    assert(j_ttt_lp.get("answers")->get("q1")->get_bool("think_logpool_applied").value_or(false));
+  }
+
+  std::filesystem::remove_all(d_causal);
+  std::filesystem::remove_all(d_bidir);
+  std::printf("[PASS] test_rung3_think_logpool_and_prefix_bidir_parity\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5826,6 +6152,8 @@ int main(int argc, char** argv) {
       test_glowup_residual_ridge_debias_hoist_and_compare_v2);
   run("rung2_choice_span_xopt_and_l14_ridge",
       test_rung2_choice_span_xopt_and_l14_ridge);
+  run("rung3_think_logpool_and_prefix_bidir_parity",
+      test_rung3_think_logpool_and_prefix_bidir_parity);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
