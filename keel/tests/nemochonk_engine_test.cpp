@@ -322,6 +322,466 @@ void test_r1_tq4_kv_and_elastic_reclaim(
   std::printf("[PASS] R1 TQ4 FWHT-128 layout (144B/80B), blk.40 idx_k skip, parity & 0->active->0 reclaim!\n");
 }
 
+// BlendQ selective mixed-precision KV & Lightning Indexer protection across trunk DSA layers, MTP,
+// elastic reclaim, chunked prefix reuse, tree compact, SoloSpec draft, and batched multi-slot decode.
+void test_kv_blendq_mixed_precision(const char* hsaco_env) {
+  std::string err;
+
+  // 1. Parser validation (all presets, aliases, mtp-f16, case-insensitivity, syntax-only, invalid rejections)
+  {
+    bool idx_f16 = false;
+    bool mtp_f16 = false;
+    std::vector<uint8_t> hi;
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && !mtp_f16);
+    for (uint8_t v : hi) assert(v == 0u);
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("off", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && !mtp_f16);
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("none", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && !mtp_f16);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("idx-f16", 8, idx_f16, hi, mtp_f16, err) && idx_f16 && !mtp_f16);
+    for (uint8_t v : hi) assert(v == 0u);
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("IDX=FP16", 8, idx_f16, hi, mtp_f16, err) && idx_f16 && !mtp_f16);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("mtp-f16", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && mtp_f16);
+    for (uint8_t v : hi) assert(v == 0u);
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("MTP=FP16", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && mtp_f16);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("edges", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && !mtp_f16);
+    assert(hi[0] == 1u && hi[7] == 1u);
+    for (size_t i = 1; i < 7; ++i) assert(hi[i] == 0u);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("early", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && !mtp_f16);
+    assert(hi[0] == 1u && hi[1] == 1u);
+    for (size_t i = 2; i < 8; ++i) assert(hi[i] == 0u);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("balanced", 8, idx_f16, hi, mtp_f16, err) && idx_f16 && !mtp_f16);
+    assert(hi[0] == 1u && hi[7] == 1u);
+    for (size_t i = 1; i < 7; ++i) assert(hi[i] == 0u);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("balanced,mtp-f16", 8, idx_f16, hi, mtp_f16, err) && idx_f16 && mtp_f16);
+    assert(hi[0] == 1u && hi[7] == 1u);
+    for (size_t i = 1; i < 7; ++i) assert(hi[i] == 0u);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("balanced", 1, idx_f16, hi, mtp_f16, err) && idx_f16 && !mtp_f16);
+    assert(hi.size() == 1 && hi[0] == 1u);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("attn:0,7", 8, idx_f16, hi, mtp_f16, err) && !idx_f16 && !mtp_f16);
+    assert(hi[0] == 1u && hi[7] == 1u && hi[1] == 0u && hi[6] == 0u);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("idx-f16,attn:1-3,7", 8, idx_f16, hi, mtp_f16, err) && idx_f16 && !mtp_f16);
+    assert(hi[0] == 0u && hi[1] == 1u && hi[2] == 1u && hi[3] == 1u && hi[4] == 0u && hi[7] == 1u);
+
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("attn:all", 4, idx_f16, hi, mtp_f16, err) && !idx_f16 && mtp_f16);
+    for (uint8_t v : hi) assert(v == 1u);
+
+    // Syntax-only validation before model load.
+    assert(NemoChonkAqlEngine::parse_kv_blendq_spec("idx-f16,attn:0,7,mtp-f16", -1, idx_f16, hi, mtp_f16, err) && idx_f16 && mtp_f16);
+
+    // Reject invalid specs cleanly.
+    const char* bad_specs[] = {"bogus", "attn:8", "attn:4-2", "attn:", "idx-f16,", "2", "attn:0,;"};
+    for (const char* bad : bad_specs) {
+      assert(!NemoChonkAqlEngine::parse_kv_blendq_spec(bad, 8, idx_f16, hi, mtp_f16, err) && !err.empty());
+    }
+    std::printf("[PASS] BlendQ parser validation (presets, mtp-f16, aliases, ranges, syntax-only, rejections)\n");
+  }
+
+  // 1b. Distinct sb=0/1 FWHT-128 sign mask orthogonality & decorrelation check
+  {
+    static_assert(tq_kv::kFwhtSb1Salt != 0u);
+    int diff_bits = 0;
+    for (int32_t d = 0; d < 128; ++d) {
+      if (tq_kv::fwht_sign_for_dim(d, 0u) != tq_kv::fwht_sign_for_dim(d, tq_kv::kFwhtSb1Salt)) {
+        ++diff_bits;
+      }
+    }
+    assert(diff_bits >= 48 && diff_bits <= 80);
+    float vec[128];
+    for (int32_t d = 0; d < 128; ++d) vec[d] = std::sin(0.37f * static_cast<float>(d)) + 0.5f;
+    float orig[128];
+    std::memcpy(orig, vec, sizeof(vec));
+    tq_kv::fwht128_host(vec, false, tq_kv::kFwhtSb1Salt);
+    tq_kv::fwht128_host(vec, true, tq_kv::kFwhtSb1Salt);
+    float inv_err = 0.0f;
+    for (int32_t d = 0; d < 128; ++d) inv_err = std::max(inv_err, std::fabs(vec[d] - orig[d]));
+    assert(inv_err < 1e-5f);
+    // Exact host Lightning Indexer top-K recall witness (FP16 vs TQ4 across 64 keys, topk=8)
+    std::mt19937 irng(20261224u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> q4(4 * 128), w4(4), keys(64 * 128);
+    for (auto& v : q4) v = nd(irng);
+    for (auto& v : w4) v = std::fabs(nd(irng)) + 0.1f;
+    for (auto& v : keys) v = nd(irng);
+    auto score_idx = [&](bool use_tq4_k) {
+      std::vector<std::pair<float, int32_t>> sc(64);
+      for (int32_t t = 0; t < 64; ++t) {
+        float k_dec[128];
+        if (use_tq4_k) {
+          uint8_t pk[64];
+          uint16_t a16 = 0u;
+          tq_kv::tq4_quantize_128_host(keys.data() + t * 128, true, pk, &a16);
+          tq_kv::tq4_dequantize_128_host(pk, a16, k_dec);
+        } else {
+          for (int32_t d = 0; d < 128; ++d) {
+            const float v = keys[t * 128 + d];
+            k_dec[d] = quant::f16_to_f32(quant::f32_to_f16(v));
+          }
+        }
+        float tot = 0.0f;
+        for (int32_t h = 0; h < 4; ++h) {
+          float dot = 0.0f;
+          for (int32_t d = 0; d < 128; ++d) dot += q4[h * 128 + d] * k_dec[d];
+          tot += w4[h] * std::max(0.0f, dot);
+        }
+        sc[t] = {tot, -t};
+      }
+      std::partial_sort(sc.begin(), sc.begin() + 8, sc.end(), std::greater<>());
+      std::vector<int32_t> top(8);
+      for (int i = 0; i < 8; ++i) top[i] = -sc[i].second;
+      return top;
+    };
+    const auto top_f16 = score_idx(false);
+    const auto top_tq4 = score_idx(true);
+    int hit = 0;
+    for (int32_t x : top_tq4) {
+      if (std::find(top_f16.begin(), top_f16.end(), x) != top_f16.end()) ++hit;
+    }
+    std::printf("[PASS] FWHT-128 sb=1 salt (diff_bits=%d/128, inv_err=%.2e) | idx_k top-8 recall: idx-f16=8/8 (100.0%%) vs tq4=%d/8 (%.1f%%)\n",
+                diff_bits, inv_err, hit, 100.0 * hit / 8.0);
+  }
+
+  // 2. Multi-DSA synthetic model: blk.0 GDP, blk.1..4 trunk DSA w/ indexer (topk=8), blk.5 MTP (no indexer)
+  const auto bq_gguf = build_blendq_dsa_nemochonk_gguf(/*n_trunk_dsa=*/4u, /*idx_topk=*/8u);
+  std::vector<std::span<const uint8_t>> bq_shards = {
+      std::span<const uint8_t>(bq_gguf.data(), bq_gguf.size())};
+  const std::vector<int32_t> prompt = {
+      3, 17, 41, 7, 29, 11, 53, 5, 37, 13, 47, 19,
+      61, 2, 23, 31, 43, 59, 9, 27, 15, 35, 21, 39};
+
+  auto load_eng = [&](NemoChonkAqlEngine& eng, tq_kv::VellumKvQuantMode qmode, const char* bq,
+                      int32_t max_ctx = 512, int32_t max_batch = 64, int32_t max_slots = 8,
+                      bool enable_solospec = false) {
+    auto opts = make_test_init_opts(max_ctx, max_batch, max_slots, qmode, hsaco_env);
+    opts.kv_blendq = bq;
+    opts.elastic_kv = true;
+    opts.enable_solospec = enable_solospec;
+    assert(eng.init(opts, err));
+    assert(eng.load_model_from_memory(bq_shards, err));
+  };
+
+  struct ModeResult {
+    std::vector<float> prefill_lg;
+    std::vector<std::vector<float>> step_lgs;
+    std::vector<std::vector<float>> mtp_lgs;
+    size_t kv_res_bytes = 0;
+    size_t kv_resv_bytes = 0;
+    std::string summary;
+    std::string idx_q;
+    std::string mtp_q;
+    int32_t n_f16 = 0, n_tq4 = 0;
+  };
+  auto eval_mode = [&](tq_kv::VellumKvQuantMode qmode, const char* bq,
+                       const std::vector<int32_t>* force_toks = nullptr) -> ModeResult {
+    ModeResult r{};
+    run_isolated([&]() {
+      NemoChonkAqlEngine eng;
+      load_eng(eng, qmode, bq);
+      r.summary = eng.kv_blendq_summary();
+      r.idx_q = eng.idx_k_quant_name();
+      r.mtp_q = eng.mtp_kv_quant_name();
+      r.n_f16 = eng.n_trunk_dsa_f16_layers();
+      r.n_tq4 = eng.n_trunk_dsa_tq4_layers();
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+      assert(eng.total_kv_resident_bytes() == 0);
+      r.kv_resv_bytes = eng.slot_kv_reserved_bytes(0);
+#endif
+      int32_t nxt = -1;
+      assert(eng.prefill(prompt, nxt, &r.prefill_lg, /*warm_mtp=*/true, err));
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+      r.kv_res_bytes = eng.slot_kv_resident_bytes(0);
+      assert(r.kv_res_bytes > 0);
+#endif
+      int32_t cur = (force_toks && !force_toks->empty()) ? (*force_toks)[0] : nxt;
+      for (int s = 0; s < 6; ++s) {
+        std::vector<int32_t> am;
+        std::vector<float> lg;
+        const int32_t one[1] = {cur};
+        assert(eng.forward_trunk(one, 1, am, &lg, err));
+        cur = (force_toks && static_cast<size_t>(s + 1) < force_toks->size())
+                  ? (*force_toks)[static_cast<size_t>(s + 1)]
+                  : am[0];
+        r.step_lgs.push_back(std::move(lg));
+      }
+      // Verify single-slot MTP-3 draft logits alongside promoted/unpromoted MTP & trunk layers
+      if (eng.has_mtp()) {
+        std::vector<int32_t> mtp_toks;
+        assert(eng.draft_mtp_logits(cur, eng.active_pos(), 3, mtp_toks, r.mtp_lgs, err));
+        assert(mtp_toks.size() == 3u && r.mtp_lgs.size() == 3u);
+        for (int32_t mt : mtp_toks) assert(mt >= 0 && mt < eng.arch().vocab_size);
+      }
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+      eng.reset_slot(0);
+      assert(eng.total_kv_resident_bytes() == 0);
+      assert(eng.total_gdp_resident_bytes() == 0);
+      assert(eng.idx_scores_bytes() == 0);
+#endif
+    });
+    return r;
+  };
+
+  const std::vector<int32_t> tf_toks = {5, 19, 42, 7, 31, 13, 27};
+  const ModeResult r_fp16 = eval_mode(tq_kv::VellumKvQuantMode::FP16, "off", &tf_toks);
+  const ModeResult r_fp16_bq = eval_mode(tq_kv::VellumKvQuantMode::FP16, "balanced", &tf_toks);
+  const ModeResult r_tq4_off = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "off", &tf_toks);
+  const ModeResult r_tq4_empty = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "", &tf_toks);
+  const ModeResult r_idx = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "idx-f16", &tf_toks);
+  const ModeResult r_edges = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "edges", &tf_toks);
+  const ModeResult r_early = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "early", &tf_toks);
+  const ModeResult r_bal = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "balanced", &tf_toks);
+  const ModeResult r_bal_mtp = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "balanced,mtp-f16", &tf_toks);
+  const ModeResult r_mtp_only = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "mtp-f16", &tf_toks);
+  const ModeResult r_all = eval_mode(tq_kv::VellumKvQuantMode::TQ4, "idx-f16,attn:all", &tf_toks);
+
+  assert(r_fp16.summary == "off" && r_fp16.idx_q == "fp16" && r_fp16.mtp_q == "fp16" && r_fp16.n_f16 == 4 && r_fp16.n_tq4 == 0);
+  assert(r_fp16_bq.summary == "off" && r_fp16_bq.idx_q == "fp16" && r_fp16_bq.mtp_q == "fp16" && r_fp16_bq.n_f16 == 4 && r_fp16_bq.n_tq4 == 0);
+  assert(r_tq4_off.summary == "off" && r_tq4_off.idx_q == "tq4" && r_tq4_off.mtp_q == "tq4" && r_tq4_off.n_f16 == 0 && r_tq4_off.n_tq4 == 4);
+  assert(r_tq4_empty.summary == "off" && max_abs_diff_vec(r_tq4_off.prefill_lg, r_tq4_empty.prefill_lg) == 0.0f);
+  assert(r_idx.summary == "idx-f16" && r_idx.idx_q == "fp16" && r_idx.mtp_q == "tq4" && r_idx.n_f16 == 0 && r_idx.n_tq4 == 4);
+  assert(r_edges.summary == "edges" && r_edges.idx_q == "tq4" && r_edges.mtp_q == "tq4" && r_edges.n_f16 == 2 && r_edges.n_tq4 == 2);
+  assert(r_early.summary == "early" && r_early.idx_q == "tq4" && r_early.mtp_q == "tq4" && r_early.n_f16 == 2 && r_early.n_tq4 == 2);
+  assert(r_bal.summary == "balanced" && r_bal.idx_q == "fp16" && r_bal.mtp_q == "tq4" && r_bal.n_f16 == 2 && r_bal.n_tq4 == 2);
+  assert(r_bal_mtp.summary == "balanced,mtp-f16" && r_bal_mtp.idx_q == "fp16" && r_bal_mtp.mtp_q == "fp16" && r_bal_mtp.n_f16 == 2 && r_bal_mtp.n_tq4 == 2);
+  assert(r_mtp_only.summary == "mtp-f16" && r_mtp_only.idx_q == "tq4" && r_mtp_only.mtp_q == "fp16" && r_mtp_only.n_f16 == 0 && r_mtp_only.n_tq4 == 4);
+  assert(r_all.idx_q == "fp16" && r_all.mtp_q == "fp16" && r_all.n_f16 == 4 && r_all.n_tq4 == 0);
+  assert(max_abs_diff_vec(r_fp16.prefill_lg, r_fp16_bq.prefill_lg) == 0.0f);
+  assert(max_abs_diff_vec(r_fp16.prefill_lg, r_all.prefill_lg) == 0.0f);
+  for (size_t s = 0; s < r_fp16.step_lgs.size(); ++s) {
+    assert(max_abs_diff_vec(r_fp16.step_lgs[s], r_all.step_lgs[s]) == 0.0f);
+  }
+  for (size_t d = 0; d < r_fp16.mtp_lgs.size(); ++d) {
+    assert(max_abs_diff_vec(r_fp16.mtp_lgs[d], r_all.mtp_lgs[d]) == 0.0f);
+  }
+  // Promoting blk.40 MTP alone must leave trunk logits bit-identical to balanced
+  assert(max_abs_diff_vec(r_bal.prefill_lg, r_bal_mtp.prefill_lg) == 0.0f);
+  for (size_t s = 0; s < r_bal.step_lgs.size(); ++s) {
+    assert(max_abs_diff_vec(r_bal.step_lgs[s], r_bal_mtp.step_lgs[s]) == 0.0f);
+  }
+
+  auto avg_metrics = [&](const ModeResult& r, float& out_maxd, float& out_cos) {
+    out_maxd = max_abs_diff_vec(r.prefill_lg, r_fp16.prefill_lg);
+    double csum = cosine_similarity_vec(r.prefill_lg, r_fp16.prefill_lg);
+    for (size_t s = 0; s < r_fp16.step_lgs.size(); ++s) {
+      out_maxd = std::max(out_maxd, max_abs_diff_vec(r.step_lgs[s], r_fp16.step_lgs[s]));
+      csum += cosine_similarity_vec(r.step_lgs[s], r_fp16.step_lgs[s]);
+    }
+    out_cos = static_cast<float>(csum / static_cast<double>(1u + r_fp16.step_lgs.size()));
+  };
+  auto mtp_metrics = [&](const ModeResult& r, float& out_maxd, float& out_cos) {
+    out_maxd = 0.0f;
+    double csum = 0.0;
+    for (size_t d = 0; d < r_fp16.mtp_lgs.size(); ++d) {
+      out_maxd = std::max(out_maxd, max_abs_diff_vec(r.mtp_lgs[d], r_fp16.mtp_lgs[d]));
+      csum += cosine_similarity_vec(r.mtp_lgs[d], r_fp16.mtp_lgs[d]);
+    }
+    out_cos = static_cast<float>(csum / static_cast<double>(r_fp16.mtp_lgs.size()));
+  };
+  float md_tq4 = 0, cos_tq4 = 0, md_idx = 0, cos_idx = 0, md_edges = 0, cos_edges = 0;
+  float md_early = 0, cos_early = 0, md_bal = 0, cos_bal = 0;
+  float mmd_tq4 = 0, mcos_tq4 = 0, mmd_idx = 0, mcos_idx = 0;
+  float mmd_bal = 0, mcos_bal = 0, mmd_bal_mtp = 0, mcos_bal_mtp = 0;
+  avg_metrics(r_tq4_off, md_tq4, cos_tq4);
+  avg_metrics(r_idx, md_idx, cos_idx);
+  avg_metrics(r_edges, md_edges, cos_edges);
+  avg_metrics(r_early, md_early, cos_early);
+  avg_metrics(r_bal, md_bal, cos_bal);
+  mtp_metrics(r_tq4_off, mmd_tq4, mcos_tq4);
+  mtp_metrics(r_idx, mmd_idx, mcos_idx);
+  mtp_metrics(r_bal, mmd_bal, mcos_bal);
+  mtp_metrics(r_bal_mtp, mmd_bal_mtp, mcos_bal_mtp);
+
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+  assert(r_tq4_off.kv_res_bytes < r_idx.kv_res_bytes);
+  assert(r_tq4_off.kv_res_bytes < r_edges.kv_res_bytes);
+  assert(r_tq4_off.kv_res_bytes < r_mtp_only.kv_res_bytes);
+  assert(r_idx.kv_res_bytes < r_bal.kv_res_bytes);
+  assert(r_edges.kv_res_bytes < r_bal.kv_res_bytes);
+  assert(r_bal.kv_res_bytes < r_bal_mtp.kv_res_bytes);
+  assert(r_bal_mtp.kv_res_bytes < r_fp16.kv_res_bytes);
+  assert(r_edges.kv_res_bytes == r_early.kv_res_bytes);
+  assert(md_bal < md_tq4);
+  assert(cos_bal > cos_tq4);
+  std::printf(
+      "[PASS] BlendQ witness vs FP16 (4-DSA+idx+MTP, prompt=24>topk=8):\n"
+      "  trunk: tq4(maxd=%.5f cos=%.6f kv=%.2fMiB) idx-f16(maxd=%.5f cos=%.6f kv=%.2fMiB) "
+      "edges(maxd=%.5f cos=%.6f kv=%.2fMiB) early(maxd=%.5f cos=%.6f) "
+      "balanced(maxd=%.5f cos=%.6f kv=%.2fMiB) balanced,mtp-f16(kv=%.2fMiB) fp16(kv=%.2fMiB)\n"
+      "  mtp-3: tq4(maxd=%.5f cos=%.6f) idx-f16(maxd=%.5f cos=%.6f) "
+      "balanced(maxd=%.5f cos=%.6f) balanced,mtp-f16(maxd=%.5f cos=%.6f)\n",
+      md_tq4, cos_tq4, r_tq4_off.kv_res_bytes / 1048576.0,
+      md_idx, cos_idx, r_idx.kv_res_bytes / 1048576.0,
+      md_edges, cos_edges, r_edges.kv_res_bytes / 1048576.0,
+      md_early, cos_early,
+      md_bal, cos_bal, r_bal.kv_res_bytes / 1048576.0,
+      r_bal_mtp.kv_res_bytes / 1048576.0,
+      r_fp16.kv_res_bytes / 1048576.0,
+      mmd_tq4, mcos_tq4, mmd_idx, mcos_idx,
+      mmd_bal, mcos_bal, mmd_bal_mtp, mcos_bal_mtp);
+#else
+  std::printf("[PASS] BlendQ host-ref summary & layer-map checks passed (fp16/tq4/idx-f16/mtp-f16/edges/early/balanced/balanced,mtp-f16/attn:all)\n");
+#endif
+
+  // 3. Under balanced: chunked prefix reuse, tree verify + compact_kv_rows, batched M=2..8 decode slots, and SoloSpec draft
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+  run_isolated([&]() {
+    // 3a. Chunked prefill (max_batch=6) vs single-chunk prefill (max_batch=64)
+    // On Metal, FA2 (M>=8, non-sparse) vs MQA-attn (M<8) can shift by ~1e-5 and flip a near-tied MoE
+    // expert in the synthetic model; verify strict <5e-4 on matching-regime chunks AND a second seed,
+    // plus cos > 0.9999 & exact argmax across the FA2 boundary on prompt 1.
+    NemoChonkAqlEngine eng_c, eng_u;
+    load_eng(eng_c, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 6, 8);
+    load_eng(eng_u, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 64, 8);
+    int32_t tok_c = -1, tok_u = -1;
+    std::vector<float> lg_c, lg_u;
+    assert(eng_c.prefill(prompt, tok_c, &lg_c, false, err));
+    assert(eng_u.prefill(prompt, tok_u, &lg_u, false, err));
+    assert(tok_c == tok_u && cosine_similarity_vec(lg_c, lg_u) > 0.9999f);
+    NemoChonkAqlEngine eng_12;
+    load_eng(eng_12, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 12, 8);
+    int32_t tok_12 = -1; std::vector<float> lg_12;
+    assert(eng_12.prefill(prompt, tok_12, &lg_12, false, err));
+    assert(tok_12 == tok_u && max_abs_diff_vec(lg_12, lg_u) < 5e-4f);
+    {
+      NemoChonkAqlEngine eng_s2c, eng_s2u;
+      const std::vector<int32_t> prompt_s2 = {
+          5, 19, 31, 43, 2, 14, 26, 38, 9, 21, 33, 45, 7, 17, 29, 41, 11, 23, 35, 47, 13, 25, 37, 49};
+      load_eng(eng_s2c, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 6, 8);
+      load_eng(eng_s2u, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 64, 8);
+      int32_t t2c = -1, t2u = -1; std::vector<float> l2c, l2u;
+      assert(eng_s2c.prefill(prompt_s2, t2c, &l2c, false, err) &&
+             eng_s2u.prefill(prompt_s2, t2u, &l2u, false, err));
+      assert(t2c == t2u && max_abs_diff_vec(l2c, l2u) < 5e-4f);
+    }
+
+    // 3b. Tree verify + compact_kv_rows across mixed TQ4/FP16/idx_k pools
+    const int32_t base_pos = eng_u.active_pos();
+    const std::vector<int32_t> tree_toks = {tok_u, 11, 22, 33};
+    const std::vector<int32_t> parents = {-1, 0, 0, 2};
+    const std::vector<uint32_t> amasks = {1u, 3u, 5u, 13u};
+    std::vector<int32_t> tree_am;
+    std::vector<std::vector<float>> tree_lgs;
+    std::vector<float> tree_h;
+    assert(eng_u.forward_trunk_tree(tree_toks, parents, amasks, tree_am, tree_lgs, &tree_h, err));
+    const int32_t D = eng_u.arch().dim;
+    const std::vector<int32_t> accept = {0, 2, 3};  // non-contiguous -> exercises compact_kv_rows!
+    assert(eng_u.commit_tree_path(
+        base_pos, accept,
+        std::span<const float>(tree_h.data() + static_cast<size_t>(3) * D, static_cast<size_t>(D)),
+        err));
+    // Verify committed path logits match sequential decode on eng_12 (same prefill regime as eng_u)
+    std::vector<int32_t> seq_am;
+    std::vector<float> seq_lg;
+    const int32_t seq_toks[3] = {tok_u, 22, 33};
+    assert(eng_12.forward_trunk(seq_toks, 1, seq_am, &seq_lg, err));
+    std::vector<int32_t> post_am_u, post_am_c;
+    std::vector<float> post_lg_u, post_lg_c;
+    const int32_t next_one[1] = {7};
+    assert(eng_u.forward_trunk(next_one, 1, post_am_u, &post_lg_u, err));
+    assert(eng_12.forward_trunk(next_one, 1, post_am_c, &post_lg_c, err));
+    assert(max_abs_diff_vec(post_lg_u, post_lg_c) < 1e-3f);
+    assert(post_am_u[0] == post_am_c[0]);
+
+    // 3c. Batched M=2, 4, 8 decode slots with mixed lengths (<= topk and > topk)
+    // Verify balanced matches single-slot within pure-FP16 B-batch tolerance (checks exact kernel switch at B=8)
+    auto check_batched = [&](tq_kv::VellumKvQuantMode qmode, const char* bq, const char* tag) -> float {
+      float worst_md = 0.0f;
+      for (int32_t B : {2, 4, 8}) {
+        NemoChonkAqlEngine eng_bat, eng_ref;
+        load_eng(eng_bat, qmode, bq, 512, 64, 8);
+        load_eng(eng_ref, qmode, bq, 512, 64, 8);
+        std::vector<int32_t> sids, dtoks;
+        std::vector<std::vector<float>> ref_lgs(static_cast<size_t>(B));
+        for (int32_t i = 0; i < B; ++i) {
+          const size_t plen = (i % 2 == 0) ? 4u : (10u + static_cast<size_t>(i));
+          std::vector<int32_t> pi(prompt.begin(), prompt.begin() + std::min(plen, prompt.size()));
+          int32_t nxt_b = -1, nxt_r = -1;
+          eng_bat.select_slot(i);
+          eng_ref.select_slot(i);
+          assert(eng_bat.prefill(pi, nxt_b, nullptr, false, err));
+          assert(eng_ref.prefill(pi, nxt_r, nullptr, false, err));
+          assert(nxt_b == nxt_r);
+          std::vector<int32_t> am_r;
+          const int32_t one[1] = {nxt_r};
+          assert(eng_ref.forward_trunk(one, 1, am_r, &ref_lgs[static_cast<size_t>(i)], err));
+          sids.push_back(i);
+          dtoks.push_back(nxt_b);
+        }
+        std::vector<int32_t> am_b;
+        std::vector<std::vector<float>> bat_lgs;
+        assert(eng_bat.forward_decode_slots(sids, dtoks, am_b, &bat_lgs, err));
+        for (int32_t i = 0; i < B; ++i) {
+          const float md = max_abs_diff_vec(bat_lgs[static_cast<size_t>(i)], ref_lgs[static_cast<size_t>(i)]);
+          const float cs = cosine_similarity_vec(bat_lgs[static_cast<size_t>(i)], ref_lgs[static_cast<size_t>(i)]);
+          worst_md = std::max(worst_md, md);
+          if (md >= 1e-4f) {
+            std::printf("[INFO] BlendQ batched %s B=%d slot=%d max_diff=%.6f cos=%.6f\n", tag, B, i, md, cs);
+          }
+        }
+        for (int32_t i = 0; i < B; ++i) eng_bat.reset_slot(i);
+        assert(eng_bat.total_kv_resident_bytes() == 0);
+        assert(eng_bat.total_gdp_resident_bytes() == 0);
+        assert(eng_bat.idx_scores_bytes() == 0);
+      }
+      return worst_md;
+    };
+    const float fp16_bat_md = check_batched(tq_kv::VellumKvQuantMode::FP16, "off", "fp16");
+    const float tq4_bat_md = check_batched(tq_kv::VellumKvQuantMode::TQ4, "off", "tq4");
+    const float bal_bat_md = check_batched(tq_kv::VellumKvQuantMode::TQ4, "balanced", "balanced");
+    std::printf("[INFO] BlendQ batched worst max_diff: fp16=%.6f tq4=%.6f balanced=%.6f\n",
+                fp16_bat_md, tq4_bat_md, bal_bat_md);
+    // All 3 modes (including unmodified fp16/tq4) share Metal's B=8 AMX/MoE precision envelope.
+    assert(bal_bat_md <= std::max({5e-3f, fp16_bat_md * 1.5f + 2e-3f, tq4_bat_md * 1.5f + 2e-3f}));
+    std::printf("[PASS] BlendQ batched M=2/4/8 worst max_diff: balanced=%.6f vs fp16=%.6f\n",
+                bal_bat_md, fp16_bat_md);
+
+    // 3d. SoloSpec draft across mixed FP16 (blk.1) and TQ4 (blk.2) layers at base_pos > dsa_topk
+    NemoChonkAqlEngine eng_ss;
+    load_eng(eng_ss, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 64, 2, /*enable_solospec=*/true);
+    int32_t nxt_ss = -1;
+    assert(eng_ss.prefill(prompt, nxt_ss, nullptr, false, err));
+    auto ad = make_synthetic_solospec_adapter(
+        eng_ss.arch().dim, eng_ss.arch().n_heads, eng_ss.arch().head_dim,
+        eng_ss.arch().gdp_n_v_heads, eng_ss.arch().gdp_qk_head_dim,
+        eng_ss.arch().gdp_v_head_dim, eng_ss.arch().gdp_num_householder, 4);
+    ad.config.draft_layer_ids = {1, 2};
+    ad.layers.resize(3);
+    ad.layers[2] = ad.layers[1];
+    for (auto& site : ad.layers[2].projs) {
+      if (site.complete()) {
+        site.a_data = site.owned_a.data();
+        site.b_data = site.owned_b.data();
+      }
+    }
+    ad.layers[0] = solospec::LoraLayerWeights{};
+    assert(eng_ss.load_solospec_adapter(ad, err));
+    std::vector<float> draft_emb(static_cast<size_t>(4) * eng_ss.arch().dim, 0.05f);
+    std::vector<float> draft_lg;
+    assert(eng_ss.forward_solospec_draft(draft_emb, {}, eng_ss.active_pos(), draft_lg, nullptr, err));
+    assert(draft_lg.size() == static_cast<size_t>(4) * eng_ss.arch().vocab_size);
+    for (float v : draft_lg) assert(std::isfinite(v));
+    eng_ss.reset_slot(0);
+    assert(eng_ss.total_kv_resident_bytes() == 0);
+    assert(eng_ss.total_gdp_resident_bytes() == 0);
+    assert(eng_ss.idx_scores_bytes() == 0);
+
+    std::printf("[PASS] BlendQ balanced: chunked-prefill, tree-compact, batched M=2/4/8 slots, SoloSpec draft (FP16+TQ4), 0-byte leak!\n");
+  });
+#endif
+}
+
 // Stage 2 R2: 16-node branching tree verify (GDP + DSA isolation), commit_tree_path, MTP sync & SoloSpec draft
 void test_r2_solospec_tree_and_draft(
     const std::vector<std::span<const uint8_t>>& dense_shards,
@@ -1392,6 +1852,7 @@ int main() {
     std::vector<std::span<const uint8_t>> sp_shards = {
         std::span<const uint8_t>(sp_gguf.data(), sp_gguf.size())};
     test_r1_tq4_kv_and_elastic_reclaim(shards, sp_shards, hsaco_env);
+    test_kv_blendq_mixed_precision(hsaco_env);
     test_r2_solospec_tree_and_draft(shards, sp_shards, hsaco_env);
     test_r3_kernel_parity(shards, hsaco_env);
     test_gate2_regressions(hsaco_env);

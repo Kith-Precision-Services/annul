@@ -94,6 +94,7 @@ struct CliOptions {
   bool elastic_kv{true};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
   bool kv_quant_set{false};
+  std::string kv_blendq{"off"};
   std::string solospec_adapter_path;
   std::string solospec_litetree_path;
   std::string mtp_lora_path;
@@ -134,6 +135,7 @@ void print_usage(const char* argv0) {
       << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
       << "  --kv-quant <tq4|fp16>     KV cache quantization mode (default: tq4)\n"
+      << "  --kv-blendq <spec>        Mixed-precision KV & indexer protection: off|idx-f16|mtp-f16|edges|early|balanced|attn:<list> (default: off)\n"
       << "  --mtp-depth <0..3>        Built-in MTP draft depth for single-slot greedy (default: 3; 0 disables)\n"
       << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
@@ -271,6 +273,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.kv_quant_set = true;
+    } else if (arg == "--kv-blendq") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      bool dummy_idx = false;
+      std::vector<uint8_t> dummy_hi;
+      if (!kps::keel::NemoChonkAqlEngine::parse_kv_blendq_spec(v, -1, dummy_idx, dummy_hi, err)) {
+        return false;
+      }
+      opts.kv_blendq = std::string(v);
     } else if (arg == "--mtp-depth") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 3) { err = "invalid --mtp-depth (0..3)"; return false; }
@@ -2401,6 +2412,11 @@ class NanoScheduler {
     oss << "{\"status\":\"ok\",\"model\":\"" << json_escape(opts_.alias)
         << "\",\"backend\":\"" << engine_.backend_name() << "\""
         << ",\"kv_quant\":\"" << engine_.kv_quant_name() << "\""
+        << ",\"kv_blendq\":\"" << json_escape(engine_.kv_blendq_summary()) << "\""
+        << ",\"kv_blendq_attn_fp16\":" << engine_.n_trunk_dsa_f16_layers()
+        << ",\"kv_blendq_attn_tq4\":" << engine_.n_trunk_dsa_tq4_layers()
+        << ",\"idx_k_quant\":\"" << engine_.idx_k_quant_name() << "\""
+        << ",\"mtp_kv_quant\":\"" << engine_.mtp_kv_quant_name() << "\""
         << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
         << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
         << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
@@ -2477,6 +2493,11 @@ class NanoScheduler {
     oss << "{\"model_alias\":\"" << json_escape(opts_.alias)
         << "\",\"total_slots\":" << engine_.max_slots()
         << ",\"kv_quant\":\"" << engine_.kv_quant_name() << "\""
+        << ",\"kv_blendq\":\"" << json_escape(engine_.kv_blendq_summary()) << "\""
+        << ",\"kv_blendq_attn_fp16\":" << engine_.n_trunk_dsa_f16_layers()
+        << ",\"kv_blendq_attn_tq4\":" << engine_.n_trunk_dsa_tq4_layers()
+        << ",\"idx_k_quant\":\"" << engine_.idx_k_quant_name() << "\""
+        << ",\"mtp_kv_quant\":\"" << engine_.mtp_kv_quant_name() << "\""
         << ",\"solospec\":" << (engine_.has_solospec_adapter() ? "true" : "false")
         << ",\"solospec_block\":" << (engine_.has_solospec_adapter() ? eff_solospec_block(1) : 0)
         << ",\"solospec_verify\":" << (engine_.has_solospec_adapter() ? eff_solospec_verify(1) : 0)
@@ -4048,6 +4069,9 @@ int run_benchmark(kps::keel::NemoChonkAqlEngine& engine, const CliOptions& opts)
   std::cout << "\n=== Annul NemoChonk Benchmark ===\n";
   std::cout << "arch: backend=" << engine.backend_name()
             << " kv_quant=" << engine.kv_quant_name()
+            << " kv_blendq=" << engine.kv_blendq_summary()
+            << " idx_k=" << engine.idx_k_quant_name()
+            << " mtp_kv=" << engine.mtp_kv_quant_name()
             << " dim=" << engine.arch().dim << " blocks=" << engine.arch().n_blocks
             << " mtp=" << engine.arch().n_mtp_blocks
             << " experts=" << engine.arch().n_experts << "x" << engine.arch().top_k
@@ -4311,6 +4335,7 @@ int run_self_test() {
     const char* argv_def[] = {"annul_nemochonk_serve", "--model", "m.gguf"};
     if (!check(parse_cli(3, const_cast<char**>(argv_def), o, e), "default cli parse")) return 1;
     if (!check(o.kv_quant == kps::keel::tq_kv::VellumKvQuantMode::TQ4, "default kv_quant == TQ4")) return 1;
+    if (!check(o.kv_blendq == "off", "default kv_blendq == off")) return 1;
 
     const char* tq_cases[] = {"tq4", "TQ4", "turboquant4", "TurboQuant4"};
     for (const char* v : tq_cases) {
@@ -4332,6 +4357,25 @@ int run_self_test() {
     const char* argv_bad[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--kv-quant", "bogus"};
     if (!check(!parse_cli(5, const_cast<char**>(argv_bad), o_bad, e_bad) && !e_bad.empty(),
                "cli --kv-quant bogus fails")) return 1;
+
+    const char* bq_ok[] = {
+        "off", "idx-f16", "mtp-f16", "idx-f16,mtp-f16", "edges", "early",
+        "balanced", "balanced,mtp-f16", "attn:0,7", "idx-f16,attn:0-1,7", "attn:all"};
+    for (const char* v : bq_ok) {
+      CliOptions o_bq{};
+      std::string e_bq;
+      const char* argv_bq[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--kv-blendq", v};
+      if (!check(parse_cli(5, const_cast<char**>(argv_bq), o_bq, e_bq) && o_bq.kv_blendq == v,
+                 "cli --kv-blendq valid spec")) return 1;
+    }
+    const char* bq_bad[] = {"bogus", "attn:", "attn:4-2", "idx-f16,", "2"};
+    for (const char* v : bq_bad) {
+      CliOptions o_bq{};
+      std::string e_bq;
+      const char* argv_bq[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--kv-blendq", v};
+      if (!check(!parse_cli(5, const_cast<char**>(argv_bq), o_bq, e_bq) && !e_bq.empty(),
+                 "cli --kv-blendq invalid spec rejected")) return 1;
+    }
 
     CliOptions o_ss{};
     std::string e_ss;
@@ -4930,6 +4974,7 @@ int main(int argc, char** argv) {
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
   init_opts.elastic_kv = opts.elastic_kv;
   init_opts.kv_quant = opts.kv_quant;
+  init_opts.kv_blendq = opts.kv_blendq;
   init_opts.enable_solospec = !opts.solospec_adapter_path.empty() || opts.ink_prompt_reuse;
   init_opts.hsaco_path = opts.hsaco_path;
   if (!engine.init(init_opts, err)) {
@@ -5020,6 +5065,9 @@ int main(int argc, char** argv) {
   std::cerr << "[annul_nemochonk] loaded in " << std::fixed << std::setprecision(2) << load_s
             << "s (backend=" << engine.backend_name()
             << " kv_quant=" << engine.kv_quant_name()
+            << " kv_blendq=" << engine.kv_blendq_summary()
+            << " idx_k=" << engine.idx_k_quant_name()
+            << " mtp_kv=" << engine.mtp_kv_quant_name()
             << " blocks=" << engine.arch().n_blocks << " mtp=" << engine.arch().n_mtp_blocks
             << " vocab=" << engine.arch().vocab_size << " ctx=" << opts.ctx
             << " slots=" << engine.max_slots();

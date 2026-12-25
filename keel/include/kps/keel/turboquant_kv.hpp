@@ -100,6 +100,8 @@ inline constexpr uint32_t kFwhtSignMask0 = 0x9e3779b9u;
 inline constexpr uint32_t kFwhtSignMask1 = 0x7f4a7c15u;
 inline constexpr uint32_t kFwhtSignMask2 = 0xf39cc060u;
 inline constexpr uint32_t kFwhtSignMask3 = 0x4b9ace1du;
+// Distinct sub-block salt for MQA-256 (sb=1 uses kFwhtSignMask* ^ kFwhtSb1Salt; sb=0 / hd=128 stay 0u).
+inline constexpr uint32_t kFwhtSb1Salt   = 0x5bd1e995u;
 
 inline constexpr float kInvSqrt128 = 0.08838834764831844f;
 inline constexpr float kInvSqrt64 = 0.125f;  // Exact 1 / sqrt(64) = 1 / 8.
@@ -121,11 +123,11 @@ inline constexpr std::array<float, 15> kTq4Thresholds = {
      1.4371388f,  1.8435318f,  2.4008034f,
 };
 
-[[nodiscard]] constexpr float fwht_sign_for_dim(int32_t d) noexcept {
-  const uint32_t word = (d < 32)   ? kFwhtSignMask0
-                        : (d < 64) ? kFwhtSignMask1
-                        : (d < 96) ? kFwhtSignMask2
-                                   : kFwhtSignMask3;
+[[nodiscard]] constexpr float fwht_sign_for_dim(int32_t d, uint32_t salt = 0u) noexcept {
+  const uint32_t word = ((d < 32)   ? kFwhtSignMask0
+                         : (d < 64) ? kFwhtSignMask1
+                         : (d < 96) ? kFwhtSignMask2
+                                    : kFwhtSignMask3) ^ salt;
   return ((word >> static_cast<uint32_t>(d & 31)) & 1u) ? 1.0f : -1.0f;
 }
 
@@ -156,9 +158,9 @@ inline constexpr std::array<float, 15> kTq4Thresholds = {
 // Host Reference Implementation (128-dim FWHT, TQ4, TQ8)
 // ---------------------------------------------------------------------------
 
-inline void fwht128_host(float* x, bool inverse) noexcept {
+inline void fwht128_host(float* x, bool inverse, uint32_t salt = 0u) noexcept {
   if (!inverse) {
-    for (int32_t d = 0; d < 128; ++d) x[d] *= fwht_sign_for_dim(d);
+    for (int32_t d = 0; d < 128; ++d) x[d] *= fwht_sign_for_dim(d, salt);
   }
   for (int32_t h = 1; h < 128; h <<= 1) {
     for (int32_t i = 0; i < 128; i += (h << 1)) {
@@ -172,7 +174,7 @@ inline void fwht128_host(float* x, bool inverse) noexcept {
   }
   for (int32_t d = 0; d < 128; ++d) {
     x[d] *= kInvSqrt128;
-    if (inverse) x[d] *= fwht_sign_for_dim(d);
+    if (inverse) x[d] *= fwht_sign_for_dim(d, salt);
   }
 }
 
@@ -502,11 +504,11 @@ inline void tq8_dequantize_64_host(
 // ---------------------------------------------------------------------------
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
-__device__ __forceinline__ float dev_fwht_sign(int32_t d) noexcept {
-  const uint32_t word = (d < 32)   ? kFwhtSignMask0
-                        : (d < 64) ? kFwhtSignMask1
-                        : (d < 96) ? kFwhtSignMask2
-                                   : kFwhtSignMask3;
+__device__ __forceinline__ float dev_fwht_sign(int32_t d, uint32_t salt = 0u) noexcept {
+  const uint32_t word = ((d < 32)   ? kFwhtSignMask0
+                         : (d < 64) ? kFwhtSignMask1
+                         : (d < 96) ? kFwhtSignMask2
+                                    : kFwhtSignMask3) ^ salt;
   return ((word >> static_cast<uint32_t>(d & 31)) & 1u) ? 1.0f : -1.0f;
 }
 
@@ -542,13 +544,13 @@ __device__ __forceinline__ uint32_t dev_tq4_quantize(float xn) noexcept {
 
 // In-place Wave32 128-dim FWHT for contiguous float4 layout (lane holds d = lane*4 + {0,1,2,3}).
 __device__ __forceinline__ void dev_fwht128_wave32_contig(
-    float4& v, int32_t lane, bool inverse) noexcept {
+    float4& v, int32_t lane, bool inverse, uint32_t salt = 0u) noexcept {
   const int32_t d4 = lane << 2;
   if (!inverse) {
-    v.x *= dev_fwht_sign(d4 + 0);
-    v.y *= dev_fwht_sign(d4 + 1);
-    v.z *= dev_fwht_sign(d4 + 2);
-    v.w *= dev_fwht_sign(d4 + 3);
+    v.x *= dev_fwht_sign(d4 + 0, salt);
+    v.y *= dev_fwht_sign(d4 + 1, salt);
+    v.z *= dev_fwht_sign(d4 + 2, salt);
+    v.w *= dev_fwht_sign(d4 + 3, salt);
   }
   // Stage 0 (stride 1) & Stage 1 (stride 2): pure in-register, zero shuffles.
   {
@@ -579,10 +581,10 @@ __device__ __forceinline__ void dev_fwht128_wave32_contig(
   v.z *= kInvSqrt128;
   v.w *= kInvSqrt128;
   if (inverse) {
-    v.x *= dev_fwht_sign(d4 + 0);
-    v.y *= dev_fwht_sign(d4 + 1);
-    v.z *= dev_fwht_sign(d4 + 2);
-    v.w *= dev_fwht_sign(d4 + 3);
+    v.x *= dev_fwht_sign(d4 + 0, salt);
+    v.y *= dev_fwht_sign(d4 + 1, salt);
+    v.z *= dev_fwht_sign(d4 + 2, salt);
+    v.w *= dev_fwht_sign(d4 + 3, salt);
   }
 }
 
