@@ -5177,6 +5177,192 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
   std::filesystem::remove_all(dir);
   std::printf("[PASS] test_fewshot_ttt_support_and_kernel_ridge\n");
 }
+
+void test_glowup_residual_ridge_debias_hoist_and_compare_v2() {
+  using kps::keel::gemma4::extract_compare_facts;
+
+  // 1A. Residual Kernel Ridge (`Y_onehot - P_cal_zs`): zero penalty on unseen classes when M < K
+  //     and zero distortion when support examples are already solved.
+  {
+    constexpr size_t kDim = 8u;
+    constexpr size_t kCls = 5u;  // M = 2 seen classes {0, 1}, 3 unseen classes {2, 3, 4}
+    auto mk = [](size_t ax, float v) {
+      std::vector<float> h(kDim, 0.0f);
+      h[0] = 500.0f;
+      h[ax] = v;
+      return h;
+    };
+    const std::vector<std::vector<float>> h_supp = {mk(1u, 1.0f), mk(1u, 0.9f), mk(2u, 1.0f)};
+    const std::vector<size_t> y_supp = {0u, 0u, 1u};
+    // Suppose support is confused ONLY between seen classes 0 and 1 (unseen classes 2,3,4 have p_cal = 0).
+    // Every residual row sums to 0 with 0.0 on unseen classes {2, 3, 4}.
+    const std::vector<double> R_res = {
+        0.5, -0.5, 0.0, 0.0, 0.0,
+        0.4, -0.4, 0.0, 0.0, 0.0,
+        -0.5, 0.5, 0.0, 0.0, 0.0,
+    };
+    const auto tgt = mk(1u, 1.0f);
+    const auto s_res = NanoMmServer::solve_kernel_ridge_targets(h_supp, R_res, tgt, kCls, 0.25);
+    assert(s_res.size() == kCls);
+    // Unseen classes 2, 3, 4 receive EXACT 0.0 (zero penalty!) while class 0 > 0 > class 1.
+    assert(std::abs(s_res[2]) < 1e-12 && std::abs(s_res[3]) < 1e-12 && std::abs(s_res[4]) < 1e-12);
+    assert(s_res[0] > 0.2 && s_res[1] < -0.2 && std::abs(s_res[0] + s_res[1]) < 1e-12);
+
+    // Contrast against old Y_onehot, which actively penalized unseen classes {2, 3, 4} < 0!
+    const auto s_oh = NanoMmServer::solve_kernel_ridge_prototype(h_supp, y_supp, tgt, kCls, 0.25);
+    assert(s_oh[2] < -0.05);
+
+    // Already-solved support (`R == 0`): zero distortion on all classes.
+    const std::vector<double> R_zero(3u * kCls, 0.0);
+    const auto s_zero = NanoMmServer::solve_kernel_ridge_targets(h_supp, R_zero, tgt, kCls, 0.25);
+    for (double v : s_zero) assert(std::abs(v) < 1e-12);
+  }
+
+  // 1D. `find_target_split_marker` supports `"current case:"` (case-insensitive) and
+  //     `kHoistHeaders` supports `"Solved examples of this decision"` prefix variants.
+  {
+    const auto c_cur = NanoMmServer::extract_fewshot_context(
+        "Solved examples of this decision:\n\nExample 1.\nInput: ok\nAnswer: alpha\n\n"
+        "Example 2.\nInput: bad\nAnswer: beta\n\nCurrent Case:\nLIVE_TARGET",
+        "Classify.");
+    assert(c_cur.found && c_cur.bare_ask == "Classify." && c_cur.target_state == "LIVE_TARGET");
+    assert(c_cur.examples.size() == 2u);
+
+    std::string st = "TARGET_X";
+    std::string ask =
+        "Route.\n\nSolved examples of this decision\n\n"
+        "Example 1.\nInput: first\nAnswer: beta\n\n"
+        "Example 2.\nInput: second\nAnswer: alpha";
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st, ask));
+    assert(ask == "Route.");
+    assert(st.find("Now decide this input:\nTARGET_X") != std::string::npos);
+  }
+
+  // 1B & 1C. Server checks:
+  //   - When `fewshot_zs_fuse > 0.0`, `fewshot_debias_gamma` is bypassed (0 prior cache entries).
+  //   - When `fewshot_debias_gamma > 0.0` and `fewshot_zs_fuse == 0.0`, prior pass receives
+  //     PRE-hoist `ask` with examples intact (differs from bare_ask prior!).
+  //   - Under `bidirectional_full=true`, hoisted prefix KV split is disabled cleanly.
+  {
+    auto cfg = make_synth_mm_arch();
+    cfg.layer_types = {
+        Gemma4LayerType::FullAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::FullAttention,
+    };
+    cfg.recompute_kv_producer_and_head_dims();
+    const auto dir = std::filesystem::temp_directory_path() / "annul_glowup_v6";
+    write_synth_mm_bundle(dir, cfg, {{"bidirectional_full_on", {1u}, true, {1.0f}}});
+
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+
+    auto parse_or_die = [](const std::string& body) {
+      kps::keel::gemma4::JsonValue j;
+      std::string jerr;
+      assert(kps::keel::gemma4::parse_json(body, j, jerr));
+      return j;
+    };
+
+    const std::string ex_ask =
+        R"(Classify.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: low severity\nAnswer: alpha\n\nExample 2.\nInput: critical outage\nAnswer: beta)";
+
+    // (1B-a) With `fewshot_zs_fuse > 0.0`, `fewshot_debias_gamma > 0.0` MUST be bypassed.
+    HttpRequest r_both;
+    r_both.method = "POST";
+    r_both.target = "/v1/decide";
+    r_both.body =
+        R"({"state":"db down","fewshot_zs_fuse":0.5,"fewshot_ttt_lam":0.15,"fewshot_ttt_ridge":1.0,"fewshot_debias_gamma":0.5,"questions":{"q1":{"type":"choice","ask":")" +
+        ex_ask + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp_both = srv.handle_decide_request(std::move(r_both));
+    assert(resp_both.http_status == 200);
+    const auto j_both = parse_or_die(resp_both.body);
+    assert(j_both.get("answers")->get("q1")->get_bool("fewshot_zs_fuse_applied").value_or(false));
+    assert(!j_both.get("answers")->get("q1")->get("fewshot_debias_applied"));
+    assert(srv.prior_cache_size() == 0u);  // prior pass completely skipped!
+
+    // (1B-b) With `fewshot_zs_fuse == 0.0` and `fewshot_debias_gamma > 0.0`, prior pass receives
+    //        PRE-hoist `ask` (distinct cache entry from a different example block with same bare_ask!).
+    HttpRequest r_deb1;
+    r_deb1.method = "POST";
+    r_deb1.target = "/v1/decide";
+    r_deb1.body =
+        R"({"state":"db down","fewshot_zs_fuse":0.0,"fewshot_debias_gamma":0.5,"questions":{"q1":{"type":"choice","ask":")" +
+        ex_ask + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp_deb1 = srv.handle_decide_request(std::move(r_deb1));
+    assert(resp_deb1.http_status == 200);
+    assert(parse_or_die(resp_deb1.body)
+               .get("answers")
+               ->get("q1")
+               ->get_bool("fewshot_debias_applied")
+               .value_or(false));
+    assert(srv.prior_cache_size() == 1u);
+
+    const std::string ex_ask_alt =
+        R"(Classify.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: different example text\nAnswer: gamma\n\nExample 2.\nInput: another example text\nAnswer: alpha)";
+    HttpRequest r_deb2;
+    r_deb2.method = "POST";
+    r_deb2.target = "/v1/decide";
+    r_deb2.body =
+        R"({"state":"db down","fewshot_zs_fuse":0.0,"fewshot_debias_gamma":0.5,"questions":{"q1":{"type":"choice","ask":")" +
+        ex_ask_alt + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp_deb2 = srv.handle_decide_request(std::move(r_deb2));
+    assert(resp_deb2.http_status == 200);
+    // If stripped bare_ask ("Classify.") had been used, cache size would stay 1! With pre-hoist
+    // `ask`, the two different example sets MUST produce 2 distinct prior cache entries.
+    assert(srv.prior_cache_size() == 2u);
+
+    std::filesystem::remove_all(dir);
+  }
+
+  // 2. `[COMPARE]` Arrow (`A -> B`), Ratio=Pct (`X / Y = Z%`), and Delta-Only Thresholds parity!
+  {
+    // Arrow: post-arrow `225ms` binds as primary (`<= 210ms` => FAIL, NOT PASS on 180ms!) + [DELTA].
+    assert(extract_compare_facts("p99: 180ms -> 225ms", "p99 <= 210ms", {}) ==
+           "[COMPARE] p99: 225ms vs <= 210ms => GREATER (+15ms; FAIL)\n"
+           "[DELTA] p99: canary 225ms vs baseline 180ms (delta +45ms, +25.0%)");
+
+    // Ratio=Pct: `19 / 3,400 = 0.56%` binds `0.56%` (`<= 0.50%` => FAIL!).
+    assert(extract_compare_facts("enterprise_err: 19 / 3,400 = 0.56%",
+                                 "enterprise_err <= 0.50%", {}) ==
+           "[COMPARE] enterprise_err: 0.56% vs <= 0.5% => GREATER (+0.06%; FAIL)");
+
+    // Delta-only: `"latency p99 increases by no more than 25ms"` against `p99: 180ms -> 200ms`
+    // MUST emit PASS on `+20ms`, NOT FAIL on `180ms`!
+    assert(extract_compare_facts("p99: 180ms -> 200ms",
+                                 "latency p99 increases by no more than 25ms", {}) ==
+           "[COMPARE] p99_delta: +20ms vs <= 25ms => LESS (-5ms; PASS)\n"
+           "[DELTA] p99: canary 200ms vs baseline 180ms (delta +20ms, +11.1%)");
+
+    // Delta-only against absolute-only state (`p99: 180ms`): MUST NOT false-match!
+    assert(extract_compare_facts("p99: 180ms",
+                                 "latency p99 increases by no more than 25ms", {})
+               .empty());
+
+    // Delta-only `"rise <= 0.15%"` against percentage arrow `err: 0.42% -> 0.65%` (+0.23% => FAIL).
+    assert(extract_compare_facts("err: 0.42% -> 0.65%", "rise <= 0.15%", {}) ==
+           "[COMPARE] err_delta: +0.23% vs <= 0.15% => GREATER (+0.08%; FAIL)\n"
+           "[DELTA] err: canary 0.65% vs baseline 0.42% (delta +0.23pp, +54.8%)");
+
+    // Delta-only relative percentage `"delta <= 10%"` against `p99: 180ms -> 198ms` (+10% => PASS)
+    // and `p99: 180ms -> 207ms` (+15% => FAIL).
+    assert(extract_compare_facts("p99: 180ms -> 198ms", "delta <= 10%", {}) ==
+           "[COMPARE] p99_delta: +10% vs <= 10% => EQUAL (0%; PASS)\n"
+           "[DELTA] p99: canary 198ms vs baseline 180ms (delta +18ms, +10.0%)");
+    assert(extract_compare_facts("p99: 180ms -> 207ms", "delta <= 10%", {}) ==
+           "[COMPARE] p99_delta: +15% vs <= 10% => GREATER (+5%; FAIL)\n"
+           "[DELTA] p99: canary 207ms vs baseline 180ms (delta +27ms, +15.0%)");
+  }
+
+  std::printf("[PASS] test_glowup_residual_ridge_debias_hoist_and_compare_v2\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5214,6 +5400,8 @@ int main(int argc, char** argv) {
       test_wave2_commas_units_years_delta_and_k40);
   run("fewshot_ttt_support_and_kernel_ridge",
       test_fewshot_ttt_support_and_kernel_ridge);
+  run("glowup_residual_ridge_debias_hoist_and_compare_v2",
+      test_glowup_residual_ridge_debias_hoist_and_compare_v2);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

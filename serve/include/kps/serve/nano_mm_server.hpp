@@ -1554,6 +1554,7 @@ class NanoMmServer {
     static constexpr std::string_view kHoistHeaders[] = {
         "Solved examples of this decision (the inputs below are not the input to decide):",
         "Solved examples of this decision, for reference (not the input to decide):",
+        "Solved examples of this decision",
     };
     static constexpr std::string_view kCompactHeaders[] = {
         "Worked examples:",
@@ -1601,6 +1602,7 @@ class NanoMmServer {
                                        size_t& out_pos, size_t& out_end) noexcept {
     static constexpr std::string_view kMarkers[] = {
         "now decide this input:",
+        "current case:",
         "now decide:",
         "now evaluate:",
         "now classify:",
@@ -1803,16 +1805,17 @@ class NanoMmServer {
 
   static constexpr size_t kKernelRidgeMaxSupport = 64u;
 
-  // Closed-form centered/L2-normalized Kernel Ridge Prototype over final decision-token hidden
-  // states (M <= 64, Gaussian elimination with partial pivoting; zero-centered output logits).
-  static std::vector<double> solve_kernel_ridge_prototype(
+  // Closed-form centered/L2-normalized Kernel Ridge over final decision-token hidden states
+  // with arbitrary [M, K] target matrix (e.g., zero-sum calibrated residuals Y_onehot - P_cal_zs
+  // or one-hot labels). M <= 64, Gaussian elimination with partial pivoting; zero-centered output.
+  static std::vector<double> solve_kernel_ridge_targets(
       const std::vector<std::vector<float>>& support_h,
-      const std::vector<size_t>& support_y,
+      const std::vector<double>& target_matrix,
       const std::vector<float>& target_h,
       size_t num_classes,
       double mu = 0.25) {
     if (num_classes == 0u || support_h.empty() || support_h.size() > kKernelRidgeMaxSupport ||
-        support_h.size() != support_y.size() || target_h.empty() ||
+        target_matrix.size() != support_h.size() * num_classes || target_h.empty() ||
         !std::isfinite(mu) || mu <= 0.0) {
       return std::vector<double>(num_classes, 0.0);
     }
@@ -1821,8 +1824,11 @@ class NanoMmServer {
     for (float v : target_h) {
       if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
     }
+    for (double v : target_matrix) {
+      if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+    }
     for (size_t m = 0u; m < m_cnt; ++m) {
-      if (support_h[m].size() != h_dim || support_y[m] >= num_classes) {
+      if (support_h[m].size() != h_dim) {
         return std::vector<double>(num_classes, 0.0);
       }
       for (float v : support_h[m]) {
@@ -1855,11 +1861,10 @@ class NanoMmServer {
     std::vector<double> h_tgt;
     center_norm(target_h, h_tgt);
 
-    // 2. Build (G + mu * I) and Y_onehot.
+    // 2. Build (G + mu * I) and copy [M, K] target RHS.
     std::vector<double> mat(m_cnt * m_cnt, 0.0);
-    std::vector<double> rhs(m_cnt * num_classes, 0.0);
+    std::vector<double> rhs = target_matrix;
     for (size_t i = 0u; i < m_cnt; ++i) {
-      rhs[i * num_classes + support_y[i]] = 1.0;
       for (size_t j = i; j < m_cnt; ++j) {
         double dot = 0.0;
         for (size_t d = 0u; d < h_dim; ++d) dot += h_supp[i][d] * h_supp[j][d];
@@ -1931,6 +1936,24 @@ class NanoMmServer {
       if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
     }
     return scores;
+  }
+
+  // Convenience wrapper for one-hot prototype targets (`solve_kernel_ridge_targets`).
+  static std::vector<double> solve_kernel_ridge_prototype(
+      const std::vector<std::vector<float>>& support_h,
+      const std::vector<size_t>& support_y,
+      const std::vector<float>& target_h,
+      size_t num_classes,
+      double mu = 0.25) {
+    if (num_classes == 0u || support_h.size() != support_y.size()) {
+      return std::vector<double>(num_classes, 0.0);
+    }
+    std::vector<double> y_onehot(support_h.size() * num_classes, 0.0);
+    for (size_t m = 0u; m < support_y.size(); ++m) {
+      if (support_y[m] >= num_classes) return std::vector<double>(num_classes, 0.0);
+      y_onehot[m * num_classes + support_y[m]] = 1.0;
+    }
+    return solve_kernel_ridge_targets(support_h, y_onehot, target_h, num_classes, mu);
   }
 
   static bool hoist_fewshot_examples_to_prefix(std::string& state, std::string& ask) {
@@ -3835,8 +3858,20 @@ class NanoMmServer {
         }
         out_branch.support_n = matched.size();
         if (h_dims_ok) {
-          const auto s_ridge = solve_kernel_ridge_prototype(
-              h_supp, y_supp, zs_out.last_hidden, options.size(), 0.25);
+          const size_t k_cls = options.size();
+          std::vector<double> residual_targets(matched.size() * k_cls, 0.0);
+          std::vector<double> z_cal_m(k_cls, 0.0);
+          for (size_t m = 0u; m < matched.size(); ++m) {
+            for (size_t c = 0u; c < k_cls; ++c) {
+              z_cal_m[c] = z_supp[m][c] + w2.fewshot_ttt_alpha * b_star[c];
+            }
+            const auto p_cal_m = softmax_f64(z_cal_m);
+            for (size_t c = 0u; c < k_cls; ++c) {
+              residual_targets[m * k_cls + c] = (c == y_supp[m] ? 1.0 : 0.0) - p_cal_m[c];
+            }
+          }
+          const auto s_ridge = solve_kernel_ridge_targets(
+              h_supp, residual_targets, zs_out.last_hidden, k_cls, 0.25);
           for (size_t i = 0u; i < out_branch.z_branch.size() && i < s_ridge.size(); ++i) {
             out_branch.z_branch[i] += w2.fewshot_ttt_ridge * s_ridge[i];
           }
@@ -4279,8 +4314,8 @@ class NanoMmServer {
     std::optional<SlotLease> q_lease;
     const bool think_active = (think_tokens > 0 && use_choice_lm);
     const size_t hoisted_len =
-        (allow_shared_cache && media.payloads.empty() && !engine_.has_choice_span() &&
-         !engine_.has_xval_num())
+        (allow_shared_cache && media.payloads.empty() && !engine_.arch().bidirectional_full &&
+         !engine_.has_choice_span() && !engine_.has_xval_num())
             ? find_hoisted_prefix_tokens(prompt, qseq)
             : 0u;
     if (hoisted_len > 0u) {
@@ -5398,7 +5433,7 @@ class NanoMmServer {
           const bool eff_sandwich = should_sandwich_ask(
               cfg_.sandwich_ask, req_sandwich_ask, eff_state, !parsed_media.payloads.empty());
           pq.eff_perms = resolve_effective_choice_perms(req_choice_perms, pq.keys.size());
-          if (req_w2.fewshot_debias_gamma > 0.0 ||
+          if ((req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0) ||
               (req_w2.fewshot_zs_fuse > 0.0 && pq.fs_split.found)) {
             pq.pairs_orig = pairs;
           }
@@ -5689,14 +5724,14 @@ class NanoMmServer {
             rev_avg_applied = true;
           }
 
-          // Cached contextual calibration for few-shot prompts.
-          if (req_w2.fewshot_debias_gamma > 0.0 &&
-              (has_fewshot_markers(orig_item.state) || has_fewshot_markers(orig_item.ask))) {
+          // Cached contextual calibration for few-shot prompts (bypassed when TTT-Support ZS-fuse is active).
+          if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
+              (has_fewshot_markers(orig_item.state) || has_fewshot_markers(pq.ask))) {
             std::vector<double> z_prior;
             int pr_st = 200;
             std::string pr_err;
             const auto& prior_opts = pq.pairs_orig.empty() ? orig_item.options : pq.pairs_orig;
-            if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, orig_item.ask,
+            if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, pq.ask,
                                            prior_opts, loop_passes, orig_item.sandwich_ask,
                                            http_req.transport_cancelled, z_prior, pr_st, pr_err)) {
               if (pr_st == 503) return busy_result();
@@ -5747,13 +5782,13 @@ class NanoMmServer {
           const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
           reported_t = t_eff;
           std::vector<double> log_p_prior;
-          if (req_w2.fewshot_debias_gamma > 0.0 &&
-              (has_fewshot_markers(orig_item.state) || has_fewshot_markers(orig_item.ask))) {
+          if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
+              (has_fewshot_markers(orig_item.state) || has_fewshot_markers(pq.ask))) {
             std::vector<double> z_prior;
             int pr_st = 200;
             std::string pr_err;
             const auto& prior_opts = pq.pairs_orig.empty() ? orig_item.options : pq.pairs_orig;
-            if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, orig_item.ask,
+            if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, pq.ask,
                                            prior_opts, loop_passes, orig_item.sandwich_ask,
                                            http_req.transport_cancelled, z_prior, pr_st, pr_err)) {
               if (pr_st == 503) return busy_result();

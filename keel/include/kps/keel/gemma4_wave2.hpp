@@ -641,6 +641,18 @@ struct Measurement {
   std::vector<std::string> tokens;
   double value{0.0};
   Unit unit{};
+  bool has_pre_arrow{false};
+  double pre_value{0.0};
+  Unit pre_unit{};
+};
+
+struct DeltaCandidate {
+  std::string norm_key;
+  std::vector<std::string> tokens;
+  double base_v{0.0};
+  double cand_v{0.0};
+  double diff{0.0};
+  Unit unit{};
 };
 
 struct Threshold {
@@ -649,6 +661,7 @@ struct Threshold {
   CmpOp op{CmpOp::Le};
   double value{0.0};
   Unit unit{};
+  bool is_delta_only{false};
 };
 
 inline bool is_alnum(unsigned char c) noexcept {
@@ -731,6 +744,12 @@ inline bool lookup_unit(std::string_view tok_low, Unit& out) noexcept {
 inline bool is_clause_stop_word(std::string_view w) noexcept {
   return w == "if" || w == "when" || w == "while" || w == "where" ||
          w == "whether" || w == "unless" || w == "then";
+}
+
+inline bool is_delta_context_word(std::string_view w) noexcept {
+  return w == "increase" || w == "increases" || w == "increased" || w == "delta" ||
+         w == "shift" || w == "rise" || w == "rises" || w == "jump" ||
+         w == "growth" || w == "degradation";
 }
 
 inline bool is_glue_word(std::string_view w) noexcept {
@@ -883,16 +902,117 @@ inline std::string_view trim_ascii(std::string_view sv) noexcept {
   return sv;
 }
 
-inline bool parse_strict_measurement(std::string_view cell, double& out_v, Unit& out_u) {
+inline bool parse_single_value_or_ratio(std::string_view s, size_t start,
+                                        bool allow_leading_dollar, double& out_val,
+                                        Unit& out_unit, size_t& out_end) {
+  double v1 = 0.0;
+  Unit u1{};
+  size_t end1 = 0u;
+  if (!parse_num_and_unit(s, start, allow_leading_dollar, v1, u1, end1)) return false;
+
+  // Check for `X / Y = Z [unit]` (e.g. `19 / 3,400 = 0.56%`): bind the resolved right-hand `Z [unit]`.
+  const size_t n = s.size();
+  size_t q = end1;
+  while (q < n && (s[q] == ' ' || s[q] == '\t')) ++q;
+  if (q < n && s[q] == '/') {
+    double v_den = 0.0;
+    Unit u_den{};
+    size_t end_den = 0u;
+    if (parse_num_and_unit(s, q + 1u, false, v_den, u_den, end_den)) {
+      size_t r = end_den;
+      while (r < n && (s[r] == ' ' || s[r] == '\t')) ++r;
+      if (r < n && s[r] == '=' && (r + 1u >= n || s[r + 1u] != '=')) {
+        double v_res = 0.0;
+        Unit u_res{};
+        size_t end_res = 0u;
+        if (parse_num_and_unit(s, r + 1u, true, v_res, u_res, end_res)) {
+          if (end_res >= n || !is_word(static_cast<unsigned char>(s[end_res]))) {
+            out_val = v_res;
+            out_unit = u_res;
+            out_end = end_res;
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  out_val = v1;
+  out_unit = u1;
+  out_end = end1;
+  return true;
+}
+
+inline bool parse_measurement_expr(std::string_view s, size_t start, bool allow_leading_dollar,
+                                   double& out_val, Unit& out_unit, bool& out_has_pre,
+                                   double& out_pre_val, Unit& out_pre_unit, size_t& out_end) {
+  double v1 = 0.0;
+  Unit u1{};
+  size_t end1 = 0u;
+  if (!parse_single_value_or_ratio(s, start, allow_leading_dollar, v1, u1, end1)) return false;
+
+  out_val = v1;
+  out_unit = u1;
+  out_has_pre = false;
+  out_pre_val = 0.0;
+  out_pre_unit = {};
+  out_end = end1;
+
+  // Check for arrow transition `A -> B` (or UTF-8 `A → B`): bind POST-arrow `B` as primary
+  // and keep pre-arrow `A` for `[DELTA]` emission.
+  const size_t n = s.size();
+  size_t q = end1;
+  while (q < n && (s[q] == ' ' || s[q] == '\t')) ++q;
+  size_t after_arrow = 0u;
+  if (q + 2u <= n && s[q] == '-' && s[q + 1u] == '>') {
+    after_arrow = q + 2u;
+  } else if (q + 3u <= n && static_cast<unsigned char>(s[q]) == 0xE2u &&
+             static_cast<unsigned char>(s[q + 1u]) == 0x86u &&
+             static_cast<unsigned char>(s[q + 2u]) == 0x92u) {
+    after_arrow = q + 3u;
+  }
+  if (after_arrow > 0u) {
+    double v2 = 0.0;
+    Unit u2{};
+    size_t end2 = 0u;
+    if (parse_single_value_or_ratio(s, after_arrow, allow_leading_dollar, v2, u2, end2)) {
+      if (end2 >= n || !is_word(static_cast<unsigned char>(s[end2]))) {
+        if (u1.family == UnitFamily::None && u2.family != UnitFamily::None) u1 = u2;
+        if (u2.family == UnitFamily::None && u1.family != UnitFamily::None) u2 = u1;
+        out_val = v2;
+        out_unit = u2;
+        out_has_pre = true;
+        out_pre_val = v1;
+        out_pre_unit = u1;
+        out_end = end2;
+      }
+    }
+  }
+  return true;
+}
+
+inline bool parse_strict_measurement(std::string_view cell, double& out_v, Unit& out_u,
+                                     bool* out_has_pre = nullptr, double* out_pre_v = nullptr,
+                                     Unit* out_pre_u = nullptr) {
   const auto tr = trim_ascii(cell);
   if (tr.empty()) return false;
+  bool has_pre = false;
+  double pre_v = 0.0;
+  Unit pre_u{};
   size_t end = 0u;
-  if (!parse_num_and_unit(tr, 0u, true, out_v, out_u, end)) return false;
-  return trim_ascii(tr.substr(end)).empty();
+  if (!parse_measurement_expr(tr, 0u, true, out_v, out_u, has_pre, pre_v, pre_u, end)) {
+    return false;
+  }
+  if (!trim_ascii(tr.substr(end)).empty()) return false;
+  if (out_has_pre) *out_has_pre = has_pre;
+  if (out_pre_v) *out_pre_v = pre_v;
+  if (out_pre_u) *out_pre_u = pre_u;
+  return true;
 }
 
 inline std::pair<std::string, std::vector<std::string>> extract_preceding_key(
-    std::string_view s, size_t end_pos, bool is_threshold) {
+    std::string_view s, size_t end_pos, bool is_threshold, bool* out_is_delta_only = nullptr) {
+  if (out_is_delta_only) *out_is_delta_only = false;
   size_t i = std::min(end_pos, s.size());
   while (i > 0u && is_space(static_cast<unsigned char>(s[i - 1u]))) --i;
   size_t clause_start = i;
@@ -926,11 +1046,16 @@ inline std::pair<std::string, std::vector<std::string>> extract_preceding_key(
     }
     if (p > ws) raw_words.push_back(slice.substr(ws, p - ws));
   }
-  std::vector<std::string_view> kept_rev;
+  std::vector<std::string> kept_rev;
+  bool is_delta = false;
   for (size_t ri = raw_words.size(); ri > 0u; --ri) {
     const std::string_view w = raw_words[ri - 1u];
     const std::string low = ascii_lower(w);
     if (is_threshold && is_clause_stop_word(low)) break;
+    if (is_threshold && is_delta_context_word(low)) {
+      is_delta = true;
+      continue;
+    }
     if (is_pure_number_word(low)) continue;
     if (is_threshold && is_glue_word(low)) continue;
     bool has_alnum = false;
@@ -941,10 +1066,32 @@ inline std::pair<std::string, std::vector<std::string>> extract_preceding_key(
       }
     }
     if (!has_alnum) continue;
+    if (is_threshold) {
+      const auto sub_all = key_tokens(w, false);
+      bool has_delta_sub = false;
+      std::string cleaned_w;
+      for (const auto& st : sub_all) {
+        if (is_delta_context_word(st)) {
+          has_delta_sub = true;
+          is_delta = true;
+        } else if (!is_glue_word(st)) {
+          if (!cleaned_w.empty()) cleaned_w.push_back(' ');
+          cleaned_w.append(st);
+        }
+      }
+      if (has_delta_sub) {
+        if (!cleaned_w.empty()) {
+          kept_rev.push_back(std::move(cleaned_w));
+          if (kept_rev.size() >= 4u) break;
+        }
+        continue;
+      }
+    }
     if (key_tokens(w, is_threshold).empty()) continue;
-    kept_rev.push_back(w);
+    kept_rev.emplace_back(w);
     if (kept_rev.size() >= 4u) break;
   }
+  if (out_is_delta_only) *out_is_delta_only = is_delta;
   if (kept_rev.empty()) return {{}, {}};
   std::string phrase;
   for (size_t ri = kept_rev.size(); ri > 0u; --ri) {
@@ -968,12 +1115,15 @@ inline bool is_unlabeled_calendar_year(const std::vector<std::string>& tokens, d
 }
 
 inline void push_measurement(std::vector<Measurement>& out, std::string norm_key,
-                             std::vector<std::string> tokens, double value, Unit unit) {
+                             std::vector<std::string> tokens, double value, Unit unit,
+                             bool has_pre_arrow = false, double pre_value = 0.0,
+                             Unit pre_unit = {}) {
   if (out.size() >= 64u || norm_key.empty() || tokens.empty() ||
       is_unlabeled_calendar_year(tokens, value, unit)) {
     return;
   }
-  out.push_back({std::move(norm_key), std::move(tokens), value, unit});
+  out.push_back({std::move(norm_key), std::move(tokens), value, unit, has_pre_arrow,
+                 pre_value, pre_unit});
 }
 
 inline std::vector<std::string_view> split_lines(std::string_view s) {
@@ -1020,8 +1170,13 @@ inline std::vector<Measurement> extract_state_measurements(std::string_view stat
             if (ve < n && state[ve] == '"') {
               double v = 0.0;
               Unit u{};
-              if (parse_strict_measurement(state.substr(vs, ve - vs), v, u)) {
-                push_measurement(out, std::move(norm_key), std::move(tokens), v, u);
+              bool has_pre = false;
+              double pre_v = 0.0;
+              Unit pre_u{};
+              if (parse_strict_measurement(state.substr(vs, ve - vs), v, u, &has_pre, &pre_v,
+                                           &pre_u)) {
+                push_measurement(out, std::move(norm_key), std::move(tokens), v, u, has_pre,
+                                 pre_v, pre_u);
               }
               i = ve + 1u;
               continue;
@@ -1081,8 +1236,12 @@ inline std::vector<Measurement> extract_state_measurements(std::string_view stat
       if (parse_strict_measurement(cells[ci], dummy_v, dummy_u)) continue;
       double v = 0.0;
       Unit u{};
-      if (parse_strict_measurement(cells[ci + 1u], v, u)) {
-        push_measurement(out, normalize_display_key(cells[ci]), key_tokens(cells[ci], false), v, u);
+      bool has_pre = false;
+      double pre_v = 0.0;
+      Unit pre_u{};
+      if (parse_strict_measurement(cells[ci + 1u], v, u, &has_pre, &pre_v, &pre_u)) {
+        push_measurement(out, normalize_display_key(cells[ci]), key_tokens(cells[ci], false), v, u,
+                         has_pre, pre_v, pre_u);
       }
     }
   }
@@ -1110,11 +1269,15 @@ inline std::vector<Measurement> extract_state_measurements(std::string_view stat
         }
         double v = 0.0;
         Unit u{};
+        bool has_pre = false;
+        double pre_v = 0.0;
+        Unit pre_u{};
         size_t end = 0u;
-        if (parse_num_and_unit(line, p + 1u, true, v, u, end)) {
+        if (parse_measurement_expr(line, p + 1u, true, v, u, has_pre, pre_v, pre_u, end)) {
           if (end >= ln || !is_word(static_cast<unsigned char>(line[end]))) {
             auto [norm_key, tokens] = extract_preceding_key(line, p, false);
-            push_measurement(out, std::move(norm_key), std::move(tokens), v, u);
+            push_measurement(out, std::move(norm_key), std::move(tokens), v, u, has_pre, pre_v,
+                             pre_u);
             p = end;
             continue;
           }
@@ -1217,8 +1380,9 @@ inline void extract_thresholds_from_text(std::string_view text, std::vector<Thre
       size_t after = p + op_len;
       while (after < ln && (low[after] == ' ' || low[after] == '\t')) ++after;
       if (after < ln && (low[after] == ':' || low[after] == '=')) ++after;
-      auto [norm_key, tokens] = extract_preceding_key(line, p, true);
-      if (norm_key.empty() || tokens.empty()) {
+      bool is_delta_only = false;
+      auto [norm_key, tokens] = extract_preceding_key(line, p, true, &is_delta_only);
+      if ((norm_key.empty() || tokens.empty()) && !is_delta_only) {
         p += op_len;
         continue;
       }
@@ -1228,7 +1392,7 @@ inline void extract_thresholds_from_text(std::string_view text, std::vector<Thre
         size_t end = 0u;
         if (parse_num_and_unit(line, after, true, v, u, end)) {
           if (!is_unlabeled_calendar_year(tokens, v, u)) {
-            out.push_back({std::move(norm_key), std::move(tokens), op, v, u});
+            out.push_back({std::move(norm_key), std::move(tokens), op, v, u, is_delta_only});
           }
           p = end;
           continue;
@@ -1247,8 +1411,8 @@ inline void extract_thresholds_from_text(std::string_view text, std::vector<Thre
             size_t end = 0u;
             if (parse_num_and_unit(line, q + 3u, true, v2, u2, end)) {
               if (u1.family == UnitFamily::None && u2.family != UnitFamily::None) u1 = u2;
-              out.push_back({norm_key, tokens, CmpOp::Ge, v1, u1});
-              out.push_back({std::move(norm_key), std::move(tokens), CmpOp::Le, v2, u2});
+              out.push_back({norm_key, tokens, CmpOp::Ge, v1, u1, is_delta_only});
+              out.push_back({std::move(norm_key), std::move(tokens), CmpOp::Le, v2, u2, is_delta_only});
               p = end;
               continue;
             }
@@ -1279,6 +1443,40 @@ inline bool convert_state_to_thresh_unit(const Measurement& m, const Threshold& 
   return false;
 }
 
+inline bool convert_delta_to_thresh_unit(const DeltaCandidate& d, const Threshold& th,
+                                         double& out_val, double& out_disp_val,
+                                         Unit& out_disp_unit) noexcept {
+  if (d.unit.family == th.unit.family) {
+    out_val = d.diff * (d.unit.scale / th.unit.scale);
+    out_disp_val = d.diff;
+    out_disp_unit = d.unit;
+    return true;
+  }
+  if (d.unit.family == UnitFamily::None && th.unit.family == UnitFamily::Pct &&
+      d.base_v >= 0.0 && d.base_v <= 1.0 && d.cand_v >= 0.0 && d.cand_v <= 1.0) {
+    out_val = d.diff * 100.0;
+    out_disp_val = out_val;
+    out_disp_unit = {UnitFamily::Pct, 0.01, "%"};
+    return true;
+  }
+  if (d.unit.family == UnitFamily::Pct && th.unit.family == UnitFamily::None &&
+      th.value >= 0.0 && th.value <= 1.0) {
+    out_val = d.diff * 0.01;
+    out_disp_val = d.diff;
+    out_disp_unit = d.unit;
+    return true;
+  }
+  if (th.unit.family == UnitFamily::Pct && d.unit.family != UnitFamily::Pct &&
+      std::fabs(d.base_v) > 1e-12) {
+    const double rel_pct = (d.diff / std::fabs(d.base_v)) * 100.0;
+    out_val = rel_pct;
+    out_disp_val = rel_pct;
+    out_disp_unit = {UnitFamily::Pct, 0.01, "%"};
+    return true;
+  }
+  return false;
+}
+
 inline std::string format_num(double v) {
   const double val = (std::fabs(v) < 1e-12) ? 0.0 : v;
   char buf[64];
@@ -1304,7 +1502,7 @@ inline bool is_generic_token(std::string_view t) noexcept {
       "pct",   "ms",      "sec",    "min",     "max",       "rate",     "lag",
       "err",   "days",    "usd",    "qty",     "val",       "num",      "score",
       "count", "total",   "size",   "time",    "level",     "ratio",    "limit",
-      "cap",   "avg",     "p50",    "p95",     "p99",       "id",       "status",
+      "cap",   "avg",     "id",     "status",
       "state", "data",    "value",  "metric",  "threshold", "check",    "rule",
       "item",  "case",    "unit",   "units",   "amount",    "percent",  "hours",
       "seconds", "minutes",
@@ -1619,7 +1817,8 @@ inline bool is_count_rate_disqualifier(std::string_view t) noexcept {
 }
 
 inline void extract_delta_facts(const std::vector<Measurement>& measurements,
-                                std::set<std::string>& facts) {
+                                std::set<std::string>& facts,
+                                std::vector<DeltaCandidate>& out_deltas) {
   struct PairedEntry {
     bool has_base = false;
     std::string base_role;
@@ -1641,6 +1840,17 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
   std::map<std::string, CountEntry> counts;
 
   for (const auto& m : measurements) {
+    if (m.has_pre_arrow) {
+      Measurement pre_m{m.norm_key, m.tokens, m.pre_value, m.pre_unit, false, 0.0, {}};
+      double base_v = 0.0;
+      double cand_v = 0.0;
+      Unit eff_u{};
+      if (convert_pair_units(pre_m, m, base_v, cand_v, eff_u)) {
+        emit_pair_delta(m.norm_key, "baseline", base_v, "canary", cand_v, eff_u, false, facts);
+        out_deltas.push_back({m.norm_key, m.tokens, base_v, cand_v, cand_v - base_v, eff_u});
+      }
+    }
+
     CohortSide side{};
     std::string role_name;
     std::string metric_key;
@@ -1718,6 +1928,8 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
     Unit eff_u{};
     if (!convert_pair_units(*e.base_m, *e.cand_m, base_v, cand_v, eff_u)) continue;
     emit_pair_delta(metric_key, e.base_role, base_v, e.cand_role, cand_v, eff_u, false, facts);
+    out_deltas.push_back({metric_key, key_tokens(metric_key, false), base_v, cand_v,
+                          cand_v - base_v, eff_u});
   }
 
   bool has_base_rate = false;
@@ -1749,6 +1961,8 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
     const Unit pct_u{UnitFamily::Pct, 0.01, "%"};
     emit_pair_delta("computed_rate", base_rate_role, base_rate_val, cand_rate_role, cand_rate_val,
                     pct_u, true, facts);
+    out_deltas.push_back({"computed_rate", {"computed", "rate"}, base_rate_val, cand_rate_val,
+                          cand_rate_val - base_rate_val, pct_u});
   }
 }
 
@@ -1765,6 +1979,9 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
   if (measurements.empty()) return {};
 
   std::set<std::string> facts;
+  std::vector<compare_detail::DeltaCandidate> deltas;
+  compare_detail::extract_delta_facts(measurements, facts, deltas);
+
   std::vector<compare_detail::Threshold> thresholds;
   const std::string_view clean_ask = compare_detail::strip_ask_examples(ask);
   compare_detail::extract_thresholds_from_text(clean_ask, thresholds);
@@ -1800,51 +2017,11 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
     }
   };
 
-  for (const auto& th : thresholds) {
-    bool has_best = false;
-    MatchScore best_score{};
-    size_t best_mi = 0u;
-    double best_state_in_t = 0.0;
-    for (size_t mi = 0u; mi < measurements.size(); ++mi) {
-      const auto& m = measurements[mi];
-      double state_in_t = 0.0;
-      if (!compare_detail::convert_state_to_thresh_unit(m, th, state_in_t)) continue;
-      const uint8_t exact = (m.norm_key == th.norm_key) ? 1u : 0u;
-      size_t dist_cnt = 0u;
-      size_t dist_len = 0u;
-      size_t overlap_cnt = 0u;
-      size_t overlap_len = 0u;
-      for (const auto& t : th.tokens) {
-        if (std::find(m.tokens.begin(), m.tokens.end(), t) != m.tokens.end()) {
-          ++overlap_cnt;
-          overlap_len += t.size();
-          if (!compare_detail::is_generic_token(t)) {
-            ++dist_cnt;
-            dist_len += t.size();
-          }
-        }
-      }
-      if (exact == 0u && dist_cnt == 0u) continue;
-      const int64_t extra = (m.tokens.size() > overlap_cnt)
-                                ? static_cast<int64_t>(m.tokens.size() - overlap_cnt)
-                                : 0;
-      const MatchScore sc{exact, dist_cnt, dist_len, overlap_cnt, overlap_len, -extra};
-      const bool replace =
-          !has_best || sc > best_score ||
-          (sc == best_score &&
-           (m.norm_key < measurements[best_mi].norm_key ||
-            (m.norm_key == measurements[best_mi].norm_key && mi > best_mi)));
-      if (replace) {
-        has_best = true;
-        best_score = sc;
-        best_mi = mi;
-        best_state_in_t = state_in_t;
-      }
-    }
-    if (!has_best) continue;
-    const auto& m = measurements[best_mi];
-    const double raw_diff = best_state_in_t - th.value;
-    const double eps = 1e-9 * std::max({std::fabs(best_state_in_t), std::fabs(th.value), 1.0});
+  auto emit_compare_line = [&](const std::string& label, const std::string& disp_val,
+                               const char* disp_unit, const compare_detail::Threshold& th,
+                               double val_in_t) {
+    const double raw_diff = val_in_t - th.value;
+    const double eps = 1e-9 * std::max({std::fabs(val_in_t), std::fabs(th.value), 1.0});
     const char* rel = "EQUAL";
     double diff = 0.0;
     if (std::fabs(raw_diff) <= eps) {
@@ -1864,15 +2041,118 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
       case compare_detail::CmpOp::Gt: pass = (raw_diff > eps); break;
       case compare_detail::CmpOp::Ge: pass = (raw_diff >= -eps); break;
     }
-    std::string line = "[COMPARE] " + m.norm_key + ": " +
-                       compare_detail::format_num(m.value) + m.unit.label + " vs " +
+    std::string line = "[COMPARE] " + label + ": " + disp_val + disp_unit + " vs " +
                        compare_detail::op_str(th.op) + " " +
                        compare_detail::format_num(th.value) + th.unit.label + " => " +
                        rel + " (" + compare_detail::format_signed(diff) + th.unit.label +
                        "; " + (pass ? "PASS" : "FAIL") + ")";
     facts.insert(std::move(line));
+  };
+
+  auto score_key_overlap = [](const std::string& cand_key,
+                              const std::vector<std::string>& cand_tokens,
+                              const compare_detail::Threshold& th,
+                              MatchScore& out_sc) -> bool {
+    const uint8_t exact = (cand_key == th.norm_key) ? 1u : 0u;
+    size_t dist_cnt = 0u, dist_len = 0u, overlap_cnt = 0u, overlap_len = 0u;
+    for (const auto& t : th.tokens) {
+      if (std::find(cand_tokens.begin(), cand_tokens.end(), t) != cand_tokens.end()) {
+        ++overlap_cnt;
+        overlap_len += t.size();
+        if (!compare_detail::is_generic_token(t)) {
+          ++dist_cnt;
+          dist_len += t.size();
+        }
+      }
+    }
+    if (exact == 0u && dist_cnt == 0u) return false;
+    const int64_t extra = (cand_tokens.size() > overlap_cnt)
+                              ? static_cast<int64_t>(cand_tokens.size() - overlap_cnt)
+                              : 0;
+    out_sc = {exact, dist_cnt, dist_len, overlap_cnt, overlap_len, -extra};
+    return true;
+  };
+
+  for (const auto& th : thresholds) {
+    if (th.is_delta_only) {
+      if (deltas.empty()) continue;
+      bool has_best = false;
+      MatchScore best_score{};
+      size_t best_di = 0u;
+      double best_in_t = 0.0;
+      double best_disp_v = 0.0;
+      compare_detail::Unit best_disp_u{};
+      if (th.tokens.empty()) {
+        size_t compat_cnt = 0u;
+        for (size_t di = 0u; di < deltas.size(); ++di) {
+          double in_t = 0.0, disp_v = 0.0;
+          compare_detail::Unit disp_u{};
+          if (compare_detail::convert_delta_to_thresh_unit(deltas[di], th, in_t, disp_v, disp_u)) {
+            ++compat_cnt;
+            best_di = di;
+            best_in_t = in_t;
+            best_disp_v = disp_v;
+            best_disp_u = disp_u;
+          }
+        }
+        has_best = (compat_cnt == 1u);
+      } else {
+        for (size_t di = 0u; di < deltas.size(); ++di) {
+          const auto& d = deltas[di];
+          double in_t = 0.0, disp_v = 0.0;
+          compare_detail::Unit disp_u{};
+          if (!compare_detail::convert_delta_to_thresh_unit(d, th, in_t, disp_v, disp_u)) continue;
+          MatchScore sc{};
+          if (!score_key_overlap(d.norm_key, d.tokens, th, sc)) continue;
+          const bool replace =
+              !has_best || sc > best_score ||
+              (sc == best_score &&
+               (d.norm_key < deltas[best_di].norm_key ||
+                (d.norm_key == deltas[best_di].norm_key && di > best_di)));
+          if (replace) {
+            has_best = true;
+            best_score = sc;
+            best_di = di;
+            best_in_t = in_t;
+            best_disp_v = disp_v;
+            best_disp_u = disp_u;
+          }
+        }
+      }
+      if (!has_best) continue;
+      emit_compare_line(deltas[best_di].norm_key + "_delta",
+                        compare_detail::format_signed(best_disp_v), best_disp_u.label, th,
+                        best_in_t);
+      continue;
+    }
+
+    bool has_best = false;
+    MatchScore best_score{};
+    size_t best_mi = 0u;
+    double best_state_in_t = 0.0;
+    for (size_t mi = 0u; mi < measurements.size(); ++mi) {
+      const auto& m = measurements[mi];
+      double state_in_t = 0.0;
+      if (!compare_detail::convert_state_to_thresh_unit(m, th, state_in_t)) continue;
+      MatchScore sc{};
+      if (!score_key_overlap(m.norm_key, m.tokens, th, sc)) continue;
+      const bool replace =
+          !has_best || sc > best_score ||
+          (sc == best_score &&
+           (m.norm_key < measurements[best_mi].norm_key ||
+            (m.norm_key == measurements[best_mi].norm_key && mi > best_mi)));
+      if (replace) {
+        has_best = true;
+        best_score = sc;
+        best_mi = mi;
+        best_state_in_t = state_in_t;
+      }
+    }
+    if (!has_best) continue;
+    const auto& m = measurements[best_mi];
+    emit_compare_line(m.norm_key, compare_detail::format_num(m.value), m.unit.label, th,
+                      best_state_in_t);
   }
-  compare_detail::extract_delta_facts(measurements, facts);
   if (facts.empty()) return {};
   std::string out;
   size_t count = 0u;
