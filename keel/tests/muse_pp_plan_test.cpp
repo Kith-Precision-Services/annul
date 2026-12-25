@@ -274,6 +274,155 @@ int main() {
     assert(!compute_visit_weighted_pp_layers(52, 3, 24, 60, 4, auto_layers, aerr));
   }
 
+  // 13. Uncapped batched DFlash-2 mini-tree layout (C=1..64, vb=32..256) + PP cohort ring planner (C=2..96)
+  //     + host mini-tree build & Coupled Gumbel-Max / greedy verify exactness (V_b=2,3,4,8).
+  {
+    using namespace kps::keel::muse_tree;
+
+    // Single-GPU layouts up to C=64 and verify_bucket=256 (never shuts off while V_b >= 2).
+    const auto l12_64 = plan_batched_tree_layout(12, 64, 64);
+    assert(l12_64.per_stream_nodes == 4 && l12_64.total_rows == 48 && l12_64.bucket == 64);
+    const auto l16_64 = plan_batched_tree_layout(16, 64, 64);
+    assert(l16_64.per_stream_nodes == 4 && l16_64.total_rows == 64 && l16_64.bucket == 64);
+    const auto l32_64 = plan_batched_tree_layout(32, 64, 64);
+    assert(l32_64.per_stream_nodes == 2 && l32_64.total_rows == 64 && l32_64.bucket == 64);
+    const auto l32_128 = plan_batched_tree_layout(32, 64, 128);
+    assert(l32_128.per_stream_nodes == 4 && l32_128.total_rows == 128 && l32_128.bucket == 128);
+    const auto l48_256 = plan_batched_tree_layout(48, 64, 256);
+    assert(l48_256.per_stream_nodes == 4 && l48_256.total_rows == 192 && l48_256.bucket == 256);
+    const auto l64_256 = plan_batched_tree_layout(64, 64, 256);
+    assert(l64_256.per_stream_nodes == 4 && l64_256.total_rows == 256 && l64_256.bucket == 256);
+    const auto l12_256 = plan_batched_tree_layout(12, 64, 256);
+    assert(l12_256.per_stream_nodes == 16 && l12_256.total_rows == 192 && l12_256.bucket == 256);
+    const auto l32_256 = plan_batched_tree_layout(32, 64, 256);
+    assert(l32_256.per_stream_nodes == 8 && l32_256.total_rows == 256 && l32_256.bucket == 256);
+    const auto l65_256 = plan_batched_tree_layout(65, 64, 256);
+    assert(l65_256.per_stream_nodes == 0);
+
+    // [P1-1] Verify verify_bucket clamping against max_batch and rejection of V_b < 2 when C > 1.
+    assert(clamp_verify_bucket_to_batch(256, 64) == 64);
+    assert(clamp_verify_bucket_to_batch(256, 128) == 128);
+    assert(clamp_verify_bucket_to_batch(0, 32) == 32);
+    assert(clamp_verify_bucket_to_batch(0, 512) == 64);
+    const auto l48_clamped = plan_batched_tree_layout(48, 64, clamp_verify_bucket_to_batch(256, 64));
+    assert(l48_clamped.per_stream_nodes == 1);  // engine C>1 gate rejects < 2!
+    const auto pp_clamped = plan_pp_dflash2_cohorts(
+        96, 3, 64, clamp_verify_bucket_to_batch(256, 32), 32);
+    assert(pp_clamped.cohorts.empty());  // 32 slots/cohort cannot fit V_b>=2 in max_batch=32
+
+    // PP=3 per-cohort DFlash-2 ring planner from C=2 all the way to C=96 (3 cohorts x 32 slots).
+    const auto pp2 = plan_pp_dflash2_cohorts(2, 3, 64, 32, 32);
+    assert(pp2.cohorts.size() == 2u && pp2.max_cohort_streams == 1 && pp2.per_stream_nodes == 32);
+    const auto pp12_32 = plan_pp_dflash2_cohorts(12, 3, 64, 32, 32);
+    assert(pp12_32.cohorts.size() == 3u && pp12_32.max_cohort_streams == 4 &&
+           pp12_32.per_stream_nodes == 8 && pp12_32.max_cohort_rows == 32);
+    const auto pp12_64 = plan_pp_dflash2_cohorts(12, 3, 64, 64, 32);
+    assert(pp12_64.cohorts.size() == 3u && pp12_64.max_cohort_streams == 4 &&
+           pp12_64.per_stream_nodes == 16 && pp12_64.max_cohort_rows == 64);
+    const auto pp32_128 = plan_pp_dflash2_cohorts(32, 3, 64, 128, 32);
+    assert(pp32_128.cohorts.size() == 3u && pp32_128.max_cohort_streams == 11 &&
+           pp32_128.per_stream_nodes == 8 && pp32_128.max_cohort_rows == 88);
+    const auto pp96_128 = plan_pp_dflash2_cohorts(96, 3, 64, 128, 32);
+    assert(pp96_128.cohorts.size() == 3u && pp96_128.max_cohort_streams == 32 &&
+           pp96_128.per_stream_nodes == 4 && pp96_128.max_cohort_rows == 128);
+    const auto pp97_128 = plan_pp_dflash2_cohorts(97, 3, 64, 128, 32);
+    assert(pp97_128.cohorts.empty());
+
+    // Compact mini-tree build + greedy and Coupled Gumbel-Max verification parity for V_b = 2, 3, 4, 8.
+    constexpr int32_t kTop = 4;
+    constexpr int32_t kDraft = 7;
+    std::vector<kps::keel::solospec::DraftDepthCandidates> cands(static_cast<size_t>(kDraft));
+    for (int32_t d = 0; d < kDraft; ++d) {
+      cands[static_cast<size_t>(d)].token_ids.resize(static_cast<size_t>(kTop));
+      cands[static_cast<size_t>(d)].log_probs.resize(static_cast<size_t>(kTop));
+      for (int32_t k = 0; k < kTop; ++k) {
+        cands[static_cast<size_t>(d)].token_ids[static_cast<size_t>(k)] = 100 + d * 10 + k;
+        cands[static_cast<size_t>(d)].log_probs[static_cast<size_t>(k)] = 8.0f - static_cast<float>(k) * 1.5f;
+      }
+    }
+    auto identity_edge = [](int32_t, int32_t, std::span<const int32_t>,
+                            std::span<const float> base, std::vector<float>& out) {
+      out.assign(base.begin(), base.end());
+    };
+    for (int32_t max_n : {2, 3, 4, 8}) {
+      MuseTreeBuildParams bp{};
+      bp.max_nodes = max_n;
+      bp.greedy = true;
+      bp.coupled_gumbel = false;
+      bp.reserve_spine = true;
+      MuseTreePlan plan{};
+      assert(build_muse_tree_host(
+          /*anchor_tok=*/42, /*base_pos=*/10,
+          std::span<const kps::keel::solospec::DraftDepthCandidates>(cands).first(static_cast<size_t>(max_n - 1)),
+          bp, identity_edge, plan));
+      assert(plan.n_nodes == max_n);
+      assert(plan.token_ids[0] == 42 && plan.parent_idx[0] == -1 && plan.ancestry_mask[0] == 1ull);
+      for (int32_t u = 1; u < plan.n_nodes; ++u) {
+        const int32_t p = plan.parent_idx[static_cast<size_t>(u)];
+        assert(p >= 0 && p < u);
+        assert((plan.ancestry_mask[static_cast<size_t>(u)] & (1ull << static_cast<uint32_t>(u))) != 0ull);
+        assert((plan.ancestry_mask[static_cast<size_t>(u)] & plan.ancestry_mask[static_cast<size_t>(p)]) ==
+               plan.ancestry_mask[static_cast<size_t>(p)]);
+      }
+
+      // Build matching sparse target logits where every node prefers its first child -> full spine accept!
+      constexpr int32_t kStride = 4;
+      std::vector<int32_t> sp_ids(static_cast<size_t>(plan.n_nodes * kStride), 0);
+      std::vector<float> sp_lg(static_cast<size_t>(plan.n_nodes * kStride), -5.0f);
+      std::vector<int32_t> sp_cnt(static_cast<size_t>(plan.n_nodes), kStride);
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        int32_t pref = 900 + u;
+        for (int32_t v = u + 1; v < plan.n_nodes; ++v) {
+          if (plan.parent_idx[static_cast<size_t>(v)] == u) {
+            pref = plan.token_ids[static_cast<size_t>(v)];
+            break;
+          }
+        }
+        sp_ids[static_cast<size_t>(u * kStride + 0)] = pref;
+        sp_lg[static_cast<size_t>(u * kStride + 0)] = 12.0f;
+        for (int32_t k = 1; k < kStride; ++k) {
+          sp_ids[static_cast<size_t>(u * kStride + k)] = 500 + k;
+          sp_lg[static_cast<size_t>(u * kStride + k)] = 0.0f;
+        }
+      }
+      // Greedy verify must accept the entire spine + 1 bonus token.
+      MuseTreeVerifySampling sv_g{};
+      sv_g.eos_token_id = 2;
+      sv_g.eot_token_id = 3;
+      sv_g.max_accept = max_n;
+      sv_g.greedy = true;
+      sv_g.coupled_gumbel = false;
+      MuseTreeVerifySummary sum_g{};
+      assert(verify_muse_tree_sparse_host(
+          plan, sp_ids.data(), sp_lg.data(), sp_cnt.data(), kStride, sv_g, sum_g));
+      assert(sum_g.keep_count >= 2 && sum_g.n_accepted >= 1 && sum_g.n_sampled == sum_g.keep_count);
+
+      // Coupled Gumbel-Max verify (temp=1.0, top_p=0.95) must be deterministic and accept valid path.
+      MuseTreeVerifySampling sv_s{};
+      sv_s.eos_token_id = 2;
+      sv_s.eot_token_id = 3;
+      sv_s.max_accept = max_n;
+      sv_s.temperature = 1.0f;
+      sv_s.top_p = 0.95f;
+      sv_s.min_p = 0.05f;
+      sv_s.top_k = 64;
+      sv_s.greedy = false;
+      sv_s.coupled_gumbel = true;
+      sv_s.gumbel_seed = 0x123456789ABCDEF0ull + static_cast<uint64_t>(max_n);
+      MuseTreeVerifySummary sum_s1{}, sum_s2{};
+      assert(verify_muse_tree_sparse_host(
+          plan, sp_ids.data(), sp_lg.data(), sp_cnt.data(), kStride, sv_s, sum_s1));
+      assert(verify_muse_tree_sparse_host(
+          plan, sp_ids.data(), sp_lg.data(), sp_cnt.data(), kStride, sv_s, sum_s2));
+      assert(sum_s1.keep_count == sum_s2.keep_count && sum_s1.n_accepted == sum_s2.n_accepted);
+      assert(sum_s1.keep_count >= 1 && sum_s1.keep_count <= max_n);
+      for (int32_t i = 0; i < sum_s1.keep_count; ++i) {
+        assert(sum_s1.accepted_path[i] == sum_s2.accepted_path[i]);
+        assert(sum_s1.emitted_tokens[i] == sum_s2.emitted_tokens[i]);
+      }
+    }
+  }
+
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;

@@ -45,8 +45,10 @@
 
 namespace kps::keel::muse_tree {
 
-inline constexpr int32_t kMuseMaxTreeNodes = 64;        // root + up to 63 draft nodes (M=64 tile)
+inline constexpr int32_t kMuseMaxTreeNodes = 64;        // root + up to 63 draft nodes per stream
 inline constexpr int32_t kMuseDefaultTreeNodes = 64;    // 63 draft nodes + 1 root
+inline constexpr int32_t kMuseMaxTreeStreams = 64;      // max single-GPU batched tree streams
+inline constexpr int32_t kMuseMaxVerifyRows = 256;      // max total verify rows (e.g., 64x4 or 32x8)
 inline constexpr int32_t kMuseTreeCarryTopK = 16;
 inline constexpr int32_t kMuseMaxDFlashDraftSteps = 15; // block_size(16) - 1
 inline constexpr int32_t kMuseMaxSelectorTopK = 32;
@@ -195,34 +197,47 @@ inline constexpr int32_t verify_bucket_for_nodes(int32_t n) noexcept {
   if (n <= 1) return 1;
   if (n <= 16) return 16;
   if (n <= 32) return 32;
-  return 64;
+  if (n <= 64) return 64;
+  if (n <= 128) return 128;
+  return 256;
+}
+
+inline constexpr int32_t clamp_verify_bucket_to_batch(
+    int32_t verify_bucket, int32_t max_batch) noexcept {
+  const int32_t raw = (verify_bucket > 0) ? verify_bucket : kMuseMaxTreeNodes;
+  if (max_batch <= 0) return raw;
+  return (raw < max_batch) ? raw : max_batch;
 }
 
 struct BatchedTreeLayout {
-  int32_t per_stream_nodes = 0;  // V_b per stream (multiple of 8 when C >= 2 and budget permits)
-  int32_t total_rows = 0;        // M = C * per_stream_nodes (<= target_bucket <= 64)
-  int32_t bucket = 0;            // 16 / 32 / 64
+  int32_t per_stream_nodes = 0;  // V_b per stream (multiple of 8 when >=8, 4 when 4..7, or 2..3)
+  int32_t total_rows = 0;        // M = C * per_stream_nodes (<= target_bucket <= kMuseMaxVerifyRows)
+  int32_t bucket = 0;            // 16 / 32 / 64 / 128 / 256
 };
 
-// Plans uniform aligned per-stream tree budgets so every 8-row shared-KV attention WG
-// stays strictly inside one stream:
-//   C=1 -> V=64 (M=64)  [or smaller if max_nodes_per_stream < 64]
-//   C=2 -> V=32 (M=64)  [or V=16 (M=32)]
-//   C=4 -> V=16 (M=64)  [or V=8  (M=32)]
-//   C=8 -> V=8  (M=64)
+// Plans uniform aligned per-stream tree budgets so every shared-KV attention WG
+// stays strictly inside one stream (wg_stride = 8 when V_b % 8 == 0, else V_b in 2..7):
+//   bucket=64:  C=1->64, C=2->32, C=4->16, C=8->8, C=9..16->4, C=17..32->2
+//   bucket=128: C=1..2->64, C=4->32, C=8->16, C=9..16->8, C=17..32->4, C=33..64->2
+//   bucket=256: C=1..4->64, C=8->32, C=9..16->16, C=17..32->8, C=33..64->4
 inline constexpr BatchedTreeLayout plan_batched_tree_layout(
     int32_t n_streams,
     int32_t max_nodes_per_stream,
     int32_t target_bucket = 64) noexcept {
   BatchedTreeLayout out{};
-  if (n_streams <= 0 || n_streams > 8 || max_nodes_per_stream <= 0) return out;
-  const int32_t cap = (target_bucket > 0 && target_bucket <= kMuseMaxTreeNodes)
+  if (n_streams <= 0 || n_streams > kMuseMaxTreeStreams || max_nodes_per_stream <= 0) return out;
+  const int32_t cap = (target_bucket > 0 && target_bucket <= kMuseMaxVerifyRows)
                           ? target_bucket
                           : kMuseMaxTreeNodes;
   int32_t v = cap / n_streams;
-  if (v > max_nodes_per_stream) v = max_nodes_per_stream;
+  const int32_t stream_cap = (max_nodes_per_stream < kMuseMaxTreeNodes)
+                                 ? max_nodes_per_stream
+                                 : kMuseMaxTreeNodes;
+  if (v > stream_cap) v = stream_cap;
   if (n_streams >= 2 && v >= 8) {
     v = (v / 8) * 8;
+  } else if (n_streams >= 2 && v >= 4) {
+    v = 4;
   } else if (n_streams == 1 && v >= 16 && target_bucket <= 0) {
     v = (v >= 64) ? 64 : ((v >= 32) ? 32 : 16);
   }

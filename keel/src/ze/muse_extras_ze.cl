@@ -671,8 +671,10 @@ __kernel void k_muse_loop_ctrl_apply(
   }
 }
 
-// M-tiled bottleneck projection z[M, R] = cat[M, 2D] @ down_w^T[R, 2D] (M >= 8).
-// Grid: ((R + 7) / 8, (M + 31) / 32, 1), Local: 256 (5.28 KiB SLM, 0 spills @ GRF=128).
+// M-tiled bottleneck projection z[M, R] = cat[M, 2D] @ down_w^T[R, 2D] (M >= 4).
+// Supports deterministic split-K via gz = k_splits (k_splits == 1 writes out_z directly;
+// k_splits > 1 writes slice ks into out_z[ks * M * R] for k_muse_loop_ctrl_down_reduce).
+// Grid: ((R + 7) / 8, (M + 31) / 32, k_splits), Local: 256 (5.28 KiB SLM, 0 spills @ GRF=128).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_loop_ctrl_down_m32(
     __global const float* cat,
@@ -683,7 +685,9 @@ __kernel void k_muse_loop_ctrl_down_m32(
     int two_D) {
   int r_base = (int)get_group_id(0) * 8;
   int m_base = (int)get_group_id(1) * 32;
-  if (r_base >= R || m_base >= M) return;
+  int ks = (int)get_group_id(2);
+  int k_splits = max(1, (int)get_num_groups(2));
+  if (r_base >= R || m_base >= M || ks >= k_splits) return;
 
   int tid = (int)get_local_id(0);
   int out_mr = tid >> 3;
@@ -703,11 +707,17 @@ __kernel void k_muse_loop_ctrl_down_m32(
   __global const float* cat_row = c_valid_m ? (cat + (size_t)c_gm * (size_t)two_D) : 0;
   __global const float* w_row = w_valid_r ? (down_w + (size_t)w_gr * (size_t)two_D) : 0;
 
+  // Partition two_D across k_splits in 32-element aligned chunks.
+  int n_kblk = (two_D + 31) >> 5;
+  int blk_per_split = (n_kblk + k_splits - 1) / k_splits;
+  int k_lo = min(two_D, (ks * blk_per_split) << 5);
+  int k_hi = min(two_D, ((ks + 1) * blk_per_split) << 5);
+
   float acc = 0.0f;
   __attribute__((opencl_unroll_hint(1)))
-  for (int k0 = 0; k0 < two_D; k0 += 32) {
+  for (int k0 = k_lo; k0 < k_hi; k0 += 32) {
     int kc = k0 + (c_k4 << 2);
-    if (c_valid_m && (kc + 3 < two_D)) {
+    if (c_valid_m && (kc + 3 < k_hi)) {
       float4 v = vload4(0, cat_row + kc);
       sCat[c_mr][(c_k4 << 2) + 0] = v.x;
       sCat[c_mr][(c_k4 << 2) + 1] = v.y;
@@ -715,11 +725,11 @@ __kernel void k_muse_loop_ctrl_down_m32(
       sCat[c_mr][(c_k4 << 2) + 3] = v.w;
     } else {
       for (int j = 0; j < 4; ++j) {
-        sCat[c_mr][(c_k4 << 2) + j] = (c_valid_m && (kc + j < two_D)) ? cat_row[kc + j] : 0.0f;
+        sCat[c_mr][(c_k4 << 2) + j] = (c_valid_m && (kc + j < k_hi)) ? cat_row[kc + j] : 0.0f;
       }
     }
     int kw = k0 + w_kk;
-    sW[w_rr][w_kk] = (w_valid_r && (kw < two_D)) ? w_row[kw] : 0.0f;
+    sW[w_rr][w_kk] = (w_valid_r && (kw < k_hi)) ? w_row[kw] : 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     #pragma unroll 4
@@ -732,8 +742,27 @@ __kernel void k_muse_loop_ctrl_down_m32(
   int gm = m_base + out_mr;
   int gr = r_base + out_rr;
   if (gm < M && gr < R) {
-    out_z[(size_t)gm * (size_t)R + (size_t)gr] = acc;
+    size_t slice_off = (k_splits > 1) ? ((size_t)ks * (size_t)M * (size_t)R) : 0u;
+    out_z[slice_off + (size_t)gm * (size_t)R + (size_t)gr] = acc;
   }
+}
+
+// Deterministic Split-K reduce for k_muse_loop_ctrl_down_m32 when k_splits > 1.
+// Grid: ((M * R + 255) / 256, 1, 1), Local: 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_ctrl_down_reduce(
+    __global const float* z_part,
+    __global float* out_z,
+    int total_elems,
+    int k_splits) {
+  int idx = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+  if (idx >= total_elems) return;
+  float sum = 0.0f;
+  size_t stride = (size_t)total_elems;
+  for (int ks = 0; ks < k_splits; ++ks) {
+    sum += z_part[(size_t)ks * stride + (size_t)idx];
+  }
+  out_z[(size_t)idx] = sum;
 }
 
 // M-tiled gain & forget gate apply (M >= 8).

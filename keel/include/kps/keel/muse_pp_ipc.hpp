@@ -107,10 +107,12 @@ inline constexpr uint32_t kWantTaps = 1u << 7;
 inline constexpr uint32_t kPrepopulatedTreeMeta = 1u << 8;
 inline constexpr uint32_t kPriorHasTaps = 1u << 9;
 inline constexpr uint32_t kHasBatchRowPos = 1u << 10;
+inline constexpr uint32_t kSaveCohortMeta = 1u << 11;
 }  // namespace pp_flag
 
-inline constexpr int32_t kMaxPpTreeStreams = 8;
-inline constexpr int32_t kMaxPpTreeNodes = 64;
+inline constexpr int32_t kMaxPpTreeStreams = 32;
+inline constexpr int32_t kMaxPpTreeNodes = muse_tree::kMuseMaxTreeNodes;
+inline constexpr int32_t kMaxPpTreeCohorts = 4;
 
 struct PpTreeBatchReqWire {
   int32_t slot_id = 0;
@@ -413,6 +415,8 @@ struct alignas(64) PpWorkerControl {
   uint32_t need_f32_taps = 0;
   uint32_t n_draft_emb_rows = 0;
   uint32_t n_tree_reqs = 0;
+  int32_t tree_cohort_idx = 0;
+  int32_t tree_cohort_pad = 0;
   char path_arg[512]{};
   char err_msg[512]{};
   PpWorkerMeta meta{};
@@ -597,7 +601,7 @@ class PpIpcCoordinator {
                                  "_" + std::to_string(nonce);
 
     const int32_t eff_logit_rows = std::max<int32_t>(64, max_logit_rows);
-    const int32_t eff_draft_rows = std::max<int32_t>(64, max_draft_rows);
+    const int32_t eff_draft_rows = std::max<int32_t>(std::max<int32_t>(64, kMaxPpTreeStreams + 1), max_draft_rows);
     size_t cursor = pp_align_up(sizeof(PpShmHeader), 4096u);
     PpShmHeader hdr{};
     hdr.magic = kPpIpcMagic;
