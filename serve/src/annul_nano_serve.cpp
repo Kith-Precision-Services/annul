@@ -102,6 +102,7 @@ void print_usage(const char* argv0) {
       << "  --think-chains <N>             KV-forked S1.5 self-consistency chains 1..8 (default: 1, bit-exact v11)\n"
       << "  --think-temp <f64>             Sampling temperature in [0.0, 2.0] for stochastic S1.5 chains (default: 0.55)\n"
       << "  --compare-facts                Append deterministic [COMPARE] numeric-comparison facts to state\n"
+      << "  --compare-facts-tail           Append deterministic [COMPARE] facts after Options: / before Answer:\n"
       << "  --choice-rev-margin <f64>      Run reversed-option T=1 pass & average logits when top1-top2 < margin (default: 0.0)\n"
       << "  --duel-top2-margin <f64>       Symmetric AB+BA pruned top-2 duel when K>=3 and top1-top2 < margin, in [0.0, 1.0] (default: 0.0)\n"
       << "  --fewshot-debias-gamma <f64>   Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
@@ -397,6 +398,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.default_think_temp = d;
     } else if (arg == "--compare-facts") {
       opts.srv.compare_facts = true;
+    } else if (arg == "--compare-facts-tail") {
+      opts.srv.compare_facts_tail = true;
     } else if (arg == "--choice-rev-margin") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;

@@ -548,7 +548,17 @@ void write_synth_mm_bundle(const std::filesystem::path& dir, const Gemma4ArchCon
     ofs << "{\"entries\": [{\"id\": \"nano\", \"aliases\": [\"fast\"], \"attr_weights\": [0.5, -0.2], \"cost_bias\": 0.1}, {\"id\": \"hearth\", \"aliases\": [\"deep\"], \"attr_weights\": [-0.3, 0.4], \"cost_bias\": -0.1}], \"substitutes\": {\"legacy_fast\": \"nano\"}}\n";
   }
 
-  for (const auto& et : extra_tensors) ts.push_back(et);
+  for (const auto& et : extra_tensors) {
+    bool replaced = false;
+    for (auto& existing : ts) {
+      if (existing.name == et.name) {
+        existing = et;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) ts.push_back(et);
+  }
 
   // model.safetensors
   std::string hdr = "{";
@@ -6871,6 +6881,543 @@ void test_rung4_multichain_s15_and_symmetric_top2_duel() {
   std::filesystem::remove_all(d_bidir);
   std::printf("[PASS] test_rung4_multichain_s15_and_symmetric_top2_duel\n");
 }
+
+void test_carbon4_choice_span_v3_kv_unshare_and_compare_tail() {
+  using kps::keel::gemma4::ChoiceSpanWeights;
+  using kps::keel::gemma4::Gemma4ChoiceSpan;
+  using kps::keel::gemma4::Gemma4Engine;
+  using kps::keel::gemma4::Gemma4EngineOptions;
+  using kps::keel::gemma4::Gemma4ForwardResult;
+  using kps::keel::gemma4::Gemma4LayerType;
+  using kps::keel::gemma4::kMaxChoiceOptions;
+  using kps::keel::gemma4::score_choice_span_s15;
+  using kps::keel::gemma4::extract_compare_facts;
+  using kps::serve::nano_mm::build_lm_choice_prompt_text;
+
+  // 1. choice_span.v3 pure math: birth identity (0.00e+00), T_th==0 skip, permutation equivariance (<1e-6).
+  {
+    ChoiceSpanWeights cs{};
+    cs.active = true;
+    cs.s15_active = true;
+    cs.rank = 16;
+    const int32_t h = 32;
+    const int32_t r = cs.rank;
+    std::mt19937 rng(20261225);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    auto rv = [&](size_t n) {
+      std::vector<float> v(n);
+      for (float& x : v) x = dist(rng);
+      return v;
+    };
+    cs.w_u = rv(static_cast<size_t>(r * h));
+    cs.w_v_s15 = rv(static_cast<size_t>(r * h));
+    cs.s15_qkv = rv(static_cast<size_t>(3 * r * r));
+    cs.s15_out = rv(static_cast<size_t>(r * r));
+    cs.s15_score = rv(static_cast<size_t>(r));
+    cs.g_s15_span = 0.0f;
+
+    const size_t k = 3u;
+    const size_t t_th = 4u;
+    const std::vector<float> h_opts = rv(k * static_cast<size_t>(h));
+    const std::vector<float> h_th = rv(t_th * static_cast<size_t>(h));
+
+    std::array<float, kMaxChoiceOptions> s_zero{};
+    std::string err;
+    assert(score_choice_span_s15(cs, h_opts.data(), k, h_th.data(), 0u, h, s_zero, err));
+    for (size_t i = 0u; i < k; ++i) assert(s_zero[i] == 0.0f);
+
+    cs.g_s15_span = 0.75f;
+    std::array<float, kMaxChoiceOptions> s_a{};
+    assert(score_choice_span_s15(cs, h_opts.data(), k, h_th.data(), t_th, h, s_a, err));
+    const size_t perm[3] = {2u, 0u, 1u};
+    std::vector<float> h_opts_p(k * static_cast<size_t>(h));
+    for (size_t ni = 0u; ni < k; ++ni) {
+      std::memcpy(h_opts_p.data() + ni * static_cast<size_t>(h),
+                  h_opts.data() + perm[ni] * static_cast<size_t>(h),
+                  static_cast<size_t>(h) * sizeof(float));
+    }
+    std::array<float, kMaxChoiceOptions> s_b{};
+    assert(score_choice_span_s15(cs, h_opts_p.data(), k, h_th.data(), t_th, h, s_b, err));
+    double max_eq = 0.0;
+    for (size_t ni = 0u; ni < k; ++ni) {
+      max_eq = std::max(max_eq, std::abs(static_cast<double>(s_b[ni]) - static_cast<double>(s_a[perm[ni]])));
+    }
+    assert(max_eq < 1e-6);
+  }
+
+  // 2. 6-layer Gemma-4 arch: lower=[0(S), 1(F)], upper=[2(S), 3(F), 4(S), 5(F)] ->
+  //    last_full_producer_layer() == 1, upper_full_layers() == {3, 5}.
+  auto cfg = make_synth_mm_arch();
+  cfg.num_hidden_layers = 6;
+  cfg.num_kv_shared_layers = 4;
+  cfg.layer_types = {
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.bidirectional_full = true;
+  cfg.recompute_kv_producer_and_head_dims();
+  cfg.upper_loop.start_layer = cfg.first_kv_shared_layer();
+  cfg.upper_loop.end_layer = cfg.num_hidden_layers;
+  assert(cfg.last_full_producer_layer() == 1);
+  const auto ufull = cfg.upper_full_layers();
+  assert(ufull.size() == 2u && ufull[0] == 3 && ufull[1] == 5);
+
+  const uint64_t h = static_cast<uint64_t>(cfg.hidden_size);
+  const uint64_t kv_dim =
+      static_cast<uint64_t>(cfg.full_kv_heads()) * static_cast<uint64_t>(cfg.global_head_dim);
+  const uint64_t kvu_r = 4u;
+  const uint64_t cs_r = 256u;
+  std::mt19937 rng(20261226);
+  std::normal_distribution<float> dist(0.0f, 0.2f);
+  auto rv = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  const std::vector<float> zeros_kv(static_cast<size_t>(kv_dim * kvu_r), 0.0f);
+
+  const auto ka3 = rv(static_cast<size_t>(kvu_r * h));
+  const auto kb3 = rv(static_cast<size_t>(kv_dim * kvu_r));
+  const auto va3 = rv(static_cast<size_t>(kvu_r * h));
+  const auto vb3 = rv(static_cast<size_t>(kv_dim * kvu_r));
+  const auto ka5 = rv(static_cast<size_t>(kvu_r * h));
+  const auto kb5 = rv(static_cast<size_t>(kv_dim * kvu_r));
+  const auto va5 = rv(static_cast<size_t>(kvu_r * h));
+  const auto vb5 = rv(static_cast<size_t>(kv_dim * kvu_r));
+
+  auto rv_std = [&](size_t n, float sd) {
+    std::normal_distribution<float> d(0.0f, sd);
+    std::vector<float> v(n);
+    for (float& x : v) x = d(rng);
+    return v;
+  };
+  const float cs_std = 1.0f / std::sqrt(static_cast<float>(cs_r));
+  const auto wu = rv_std(static_cast<size_t>(cs_r * h), 1.0f / std::sqrt(static_cast<float>(h)));
+  const auto wv = rv_std(static_cast<size_t>(cs_r * h), 1.0f / std::sqrt(static_cast<float>(h)));
+  const auto wun = rv_std(static_cast<size_t>(h), 0.05f);
+  const auto wv_s15 = rv_std(static_cast<size_t>(cs_r * h), 1.0f / std::sqrt(static_cast<float>(h)));
+  const auto s15_qkv = rv_std(static_cast<size_t>(3u * cs_r * cs_r), cs_std);
+  const auto s15_out = rv_std(static_cast<size_t>(cs_r * cs_r), cs_std);
+  const auto s15_score = rv_std(static_cast<size_t>(cs_r), 0.05f);
+
+  const auto d_base = std::filesystem::temp_directory_path() / "annul_c4_base";
+  const auto d_birth = std::filesystem::temp_directory_path() / "annul_c4_birth";
+  const auto d_active = std::filesystem::temp_directory_path() / "annul_c4_active";
+  write_synth_mm_bundle(
+      d_base, cfg,
+      {
+          {"bidirectional_full_on", {1u}, true, {1.0f}},
+          {"choice_span_on", {1u}, true, {1.0f}},
+          {"choice_span.w_u", {cs_r, h}, true, wu},
+          {"choice_span.w_v", {cs_r, h}, true, wv},
+          {"choice_span.w_unary", {1u, h}, true, wun},
+          {"choice_span.g_span", {1u}, true, {0.35f}},
+      });
+  write_synth_mm_bundle(
+      d_birth, cfg,
+      {
+          {"bidirectional_full_on", {1u}, true, {1.0f}},
+          {"choice_span_on", {1u}, true, {1.0f}},
+          {"choice_span.w_u", {cs_r, h}, true, wu},
+          {"choice_span.w_v", {cs_r, h}, true, wv},
+          {"choice_span.w_unary", {1u, h}, true, wun},
+          {"choice_span.g_span", {1u}, true, {0.35f}},
+          {"choice_span.w_v_s15", {cs_r, h}, true, wv_s15},
+          {"choice_span.s15_qkv", {3u * cs_r, cs_r}, true, s15_qkv},
+          {"choice_span.s15_out", {cs_r, cs_r}, true, s15_out},
+          {"choice_span.s15_score", {1u, cs_r}, true, s15_score},
+          {"choice_span.g_s15_span", {1u}, true, {0.0f}},
+          {"kv_unshare_upper_on", {1u}, true, {1.0f}},
+          {"kv_unshare.l3.k_a", {kvu_r, h}, true, ka3},
+          {"kv_unshare.l3.k_b", {kv_dim, kvu_r}, true, zeros_kv},
+          {"kv_unshare.l3.v_a", {kvu_r, h}, true, va3},
+          {"kv_unshare.l3.v_b", {kv_dim, kvu_r}, true, zeros_kv},
+          {"kv_unshare.l5.k_a", {kvu_r, h}, true, ka5},
+          {"kv_unshare.l5.k_b", {kv_dim, kvu_r}, true, zeros_kv},
+          {"kv_unshare.l5.v_a", {kvu_r, h}, true, va5},
+          {"kv_unshare.l5.v_b", {kv_dim, kvu_r}, true, zeros_kv},
+      });
+  write_synth_mm_bundle(
+      d_active, cfg,
+      {
+          {"bidirectional_full_on", {1u}, true, {1.0f}},
+          {"choice_span_on", {1u}, true, {1.0f}},
+          {"choice_span.w_u", {cs_r, h}, true, wu},
+          {"choice_span.w_v", {cs_r, h}, true, wv},
+          {"choice_span.w_unary", {1u, h}, true, wun},
+          {"choice_span.g_span", {1u}, true, {0.35f}},
+          {"choice_span.w_v_s15", {cs_r, h}, true, wv_s15},
+          {"choice_span.s15_qkv", {3u * cs_r, cs_r}, true, s15_qkv},
+          {"choice_span.s15_out", {cs_r, cs_r}, true, s15_out},
+          {"choice_span.s15_score", {1u, cs_r}, true, s15_score},
+          {"choice_span.g_s15_span", {1u}, true, {0.65f}},
+          {"kv_unshare_upper_on", {1u}, true, {1.0f}},
+          {"kv_unshare.l3.k_a", {kvu_r, h}, true, ka3},
+          {"kv_unshare.l3.k_b", {kv_dim, kvu_r}, true, kb3},
+          {"kv_unshare.l3.v_a", {kvu_r, h}, true, va3},
+          {"kv_unshare.l3.v_b", {kv_dim, kvu_r}, true, vb3},
+          {"kv_unshare.l5.k_a", {kvu_r, h}, true, ka5},
+          {"kv_unshare.l5.k_b", {kv_dim, kvu_r}, true, kb5},
+          {"kv_unshare.l5.v_a", {kvu_r, h}, true, va5},
+          {"kv_unshare.l5.v_b", {kv_dim, kvu_r}, true, vb5},
+          {"compare_facts_tail_on", {1u}, true, {1.0f}},
+      });
+  auto enable_bidir_cfg = [](const std::filesystem::path& dir) {
+    std::ifstream ifs(dir / "config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string needle = "\"use_double_wide_mlp\": true,";
+    const size_t p = txt.find(needle);
+    assert(p != std::string::npos);
+    txt.replace(p, needle.size(), "\"use_double_wide_mlp\": true,\n    \"bidirectional_full\": true,");
+    std::ofstream ofs(dir / "config.json");
+    ofs << txt;
+  };
+  enable_bidir_cfg(d_base);
+  enable_bidir_cfg(d_birth);
+  enable_bidir_cfg(d_active);
+  // Also test causal (non-bidir) choice_span.v3 + kv_unshare + multi-chain (exercises shared-prefix span guard!).
+  const auto d_causal_active = std::filesystem::temp_directory_path() / "annul_c4_causal_active";
+  write_synth_mm_bundle(
+      d_causal_active, cfg,
+      {
+          {"choice_span_on", {1u}, true, {1.0f}},
+          {"choice_span.w_u", {cs_r, h}, true, wu},
+          {"choice_span.w_v", {cs_r, h}, true, wv},
+          {"choice_span.w_unary", {1u, h}, true, wun},
+          {"choice_span.g_span", {1u}, true, {0.35f}},
+          {"choice_span.w_v_s15", {cs_r, h}, true, wv_s15},
+          {"choice_span.s15_qkv", {3u * cs_r, cs_r}, true, s15_qkv},
+          {"choice_span.s15_out", {cs_r, cs_r}, true, s15_out},
+          {"choice_span.s15_score", {1u, cs_r}, true, s15_score},
+          {"choice_span.g_s15_span", {1u}, true, {0.65f}},
+          {"kv_unshare_upper_on", {1u}, true, {1.0f}},
+          {"kv_unshare.l3.k_a", {kvu_r, h}, true, ka3},
+          {"kv_unshare.l3.k_b", {kv_dim, kvu_r}, true, kb3},
+          {"kv_unshare.l3.v_a", {kvu_r, h}, true, va3},
+          {"kv_unshare.l3.v_b", {kv_dim, kvu_r}, true, vb3},
+          {"kv_unshare.l5.k_a", {kvu_r, h}, true, ka5},
+          {"kv_unshare.l5.k_b", {kv_dim, kvu_r}, true, kb5},
+          {"kv_unshare.l5.v_a", {kvu_r, h}, true, va5},
+          {"kv_unshare.l5.v_b", {kv_dim, kvu_r}, true, vb5},
+      });
+
+  // 3. Exact 0.00e+00 birth identity on BOTH T=1 and S1.5 through NanoMmServer + active divergence.
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto run_decide = [&](const std::filesystem::path& dir, const std::string& body,
+                        bool compare_tail_flag, std::string& out_health) {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.prefill_chunk = 256;
+    scfg.compare_facts_tail = compare_tail_flag;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+    out_health = srv.health_json();
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body;
+    auto resp = srv.handle_decide_request(std::move(req));
+    assert(resp.http_status == 200);
+    return parse_or_die(resp.body);
+  };
+
+  const std::string t1_body =
+      R"({"state":"latency: 210ms. budget: 150ms.","questions":{"q1":{"type":"choice","ask":"Pick action.","criteria":{"allow":"allow when latency <= 150ms","block":"block when latency > 150ms","hold":"hold for review"}}}})";
+  const std::string s15_body =
+      R"({"state":"latency: 210ms. budget: 150ms.","think_tokens":4,"think_margin":1.0,"questions":{"q1":{"type":"choice","ask":"Pick action.","criteria":{"allow":"allow when latency <= 150ms","block":"block when latency > 150ms","hold":"hold for review"}}}})";
+  const std::string s15_mc_body =
+      R"({"state":"latency: 210ms. budget: 150ms.","think_tokens":4,"think_margin":1.0,"think_chains":4,"questions":{"q1":{"type":"choice","ask":"Pick action.","criteria":{"allow":"allow when latency <= 150ms","block":"block when latency > 150ms","hold":"hold for review"}}}})";
+
+  std::string h_base, h_birth, h_active;
+  const auto j_t1_base = run_decide(d_base, t1_body, false, h_base);
+  const auto j_t1_birth = run_decide(d_birth, t1_body, false, h_birth);
+  const auto j_s15_base = run_decide(d_base, s15_body, false, h_base);
+  const auto j_s15_birth = run_decide(d_birth, s15_body, false, h_birth);
+  const auto j_s15_active = run_decide(d_active, s15_body, false, h_active);
+  const auto j_s15_mc = run_decide(d_active, s15_mc_body, false, h_active);
+  std::string h_causal;
+  const auto j_s15_causal_mc = run_decide(d_causal_active, s15_mc_body, false, h_causal);
+  assert(j_s15_causal_mc.get("usage")->get_i64("thought_tokens").value_or(0) > 0);
+
+  assert(h_base.find("\"choice_span_s15\":false") != std::string::npos);
+  assert(h_base.find("\"kv_unshare_upper\":false") != std::string::npos);
+  assert(h_birth.find("\"choice_span_s15\":true") != std::string::npos);
+  assert(h_birth.find("\"kv_unshare_upper\":true") != std::string::npos);
+  assert(h_birth.find("\"kv_unshare_rank\":4") != std::string::npos);
+  assert(h_active.find("\"compare_facts_tail\":true") != std::string::npos);
+
+  auto max_prob_diff = [](const kps::keel::gemma4::JsonValue& a,
+                          const kps::keel::gemma4::JsonValue& b) {
+    const auto* pa = a.get("answers")->get("q1")->get("probabilities")->as_object();
+    const auto* pb = b.get("answers")->get("q1")->get("probabilities")->as_object();
+    double d = 0.0;
+    for (const auto& [k, va] : *pa) {
+      d = std::max(d, std::abs(*va.as_number() - *pb->at(k).as_number()));
+    }
+    return d;
+  };
+  assert(max_prob_diff(j_t1_base, j_t1_birth) == 0.0);
+  assert(max_prob_diff(j_s15_base, j_s15_birth) == 0.0);
+  assert(max_prob_diff(j_s15_base, j_s15_active) > 1e-4);
+  assert(j_s15_mc.get("usage")->get_i64("thought_tokens").value_or(0) > 0);
+
+  // 4. --compare-facts-tail prompt placement (right after Options:, right before Answer:, leaving state untouched).
+  {
+    const std::string st = "latency=210ms. budget=150ms.";
+    const std::string ask = "Choose action.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"allow", "allow when latency <= 150ms"},
+        {"block", "block when latency > 150ms"},
+    };
+    const std::string facts = extract_compare_facts(st, ask, opts);
+    assert(!facts.empty());
+    auto tok_len = [](std::string_view s) -> std::optional<size_t> { return s.size(); };
+    for (const std::string_view style : {"gemma4-chat", "base"}) {
+      const std::string p = build_lm_choice_prompt_text(
+          style, st, ask, opts, 2048u, false, tok_len, false, nullptr, facts);
+      const size_t opts_pos = p.find("\n\nOptions:\n");
+      const size_t last_opt_pos = p.find("\nB) block: ");
+      const size_t cmp_pos = p.find(facts);
+      const std::string ans_marker =
+          (style == "gemma4-chat") ? "\n\nAnswer with the single letter"
+                                   : "\n\nChoose the single best option letter";
+      const size_t ans_pos = p.find(ans_marker);
+      assert(opts_pos != std::string::npos && last_opt_pos != std::string::npos &&
+             cmp_pos != std::string::npos && ans_pos != std::string::npos);
+      assert(opts_pos < last_opt_pos && last_opt_pos < cmp_pos && cmp_pos < ans_pos);
+      assert(p.substr(cmp_pos - 2u, 2u) == "\n\n");
+      assert(cmp_pos + facts.size() == ans_pos);
+    }
+  }
+
+  // 5. Optional cross-engine Rust <-> C++20 parity dump (`NANO_PARITY_DUMP_DIR`).
+  //    Uses realistic trained-scale q_norm/k_norm (0.1f, keeping dot(q,k) in O(1) instead of ±78)
+  //    with strongly active non-zero kv_unshare_upper (L3, L5) and choice_span.v3 (g_s15_span=0.65).
+  if (const char* dump_env = std::getenv("NANO_PARITY_DUMP_DIR"); dump_env && dump_env[0] != '\0') {
+    const std::filesystem::path dump_dir(dump_env);
+    std::vector<SynthTensor> par_extra = {
+        {"bidirectional_full_on", {1u}, true, {1.0f}},
+        {"choice_span_on", {1u}, true, {1.0f}},
+        {"choice_span.w_u", {cs_r, h}, true, wu},
+        {"choice_span.w_v", {cs_r, h}, true, wv},
+        {"choice_span.w_unary", {1u, h}, true, wun},
+        {"choice_span.g_span", {1u}, true, {0.35f}},
+        {"choice_span.w_v_s15", {cs_r, h}, true, wv_s15},
+        {"choice_span.s15_qkv", {3u * cs_r, cs_r}, true, s15_qkv},
+        {"choice_span.s15_out", {cs_r, cs_r}, true, s15_out},
+        {"choice_span.s15_score", {1u, cs_r}, true, s15_score},
+        {"choice_span.g_s15_span", {1u}, true, {0.65f}},
+        {"kv_unshare_upper_on", {1u}, true, {1.0f}},
+        {"kv_unshare.l3.k_a", {kvu_r, h}, true, ka3},
+        {"kv_unshare.l3.k_b", {kv_dim, kvu_r}, true, kb3},
+        {"kv_unshare.l3.v_a", {kvu_r, h}, true, va3},
+        {"kv_unshare.l3.v_b", {kv_dim, kvu_r}, true, vb3},
+        {"kv_unshare.l5.k_a", {kvu_r, h}, true, ka5},
+        {"kv_unshare.l5.k_b", {kv_dim, kvu_r}, true, kb5},
+        {"kv_unshare.l5.v_a", {kvu_r, h}, true, va5},
+        {"kv_unshare.l5.v_b", {kv_dim, kvu_r}, true, vb5},
+        {"compare_facts_tail_on", {1u}, true, {1.0f}},
+    };
+    for (int32_t li = 0; li < cfg.num_hidden_layers; ++li) {
+      const uint64_t lhd = static_cast<uint64_t>(cfg.head_dim_for_layer(li));
+      const std::string lp = "model.language_model.layers." + std::to_string(li) + ".";
+      par_extra.push_back({lp + "self_attn.q_norm.weight", {lhd}, false, std::vector<float>(lhd, 0.1f)});
+      if (!cfg.is_kv_shared(li)) {
+        par_extra.push_back({lp + "self_attn.k_norm.weight", {lhd}, false, std::vector<float>(lhd, 0.1f)});
+      }
+    }
+    write_synth_mm_bundle(dump_dir, cfg, par_extra);
+    enable_bidir_cfg(dump_dir);
+    std::filesystem::create_directories(dump_dir / "tokenizers" / "trunk");
+    {
+      // Minimal HuggingFace WordLevel tokenizer.json for Rust `NanoBundle::open` (test passes raw token IDs).
+      std::ofstream tfs(dump_dir / "tokenizers" / "trunk" / "tokenizer.json");
+      tfs << R"({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<pad>":0,"<eos>":1,"<bos>":2,"<unk>":3},"unk_token":"<unk>"}})"
+          << "\n";
+    }
+    // Write unified config.json readable by BOTH Rust NanoBundle::open and C++20 Gemma4Engine!
+    {
+      std::ifstream ifs(dump_dir / "config.json");
+      std::string orig_cfg((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      const size_t pos = orig_cfg.rfind('}');
+      assert(pos != std::string::npos);
+      std::ostringstream extra;
+      extra << ",\n  \"format\": \"nano-v3-gemma4-safetensors\",\n"
+            << "  \"model_name\": \"carbon4-parity-synth\",\n"
+            << "  \"format_version\": 1,\n"
+            << "  \"active_heads\": [\"choice_lm\"],\n"
+            << "  \"weights\": {\"model\": \"model.safetensors\", \"ns_enc\": null},\n"
+            << "  \"tokenizers\": {\"trunk\": \"tokenizers/trunk\", \"ns_enc\": null},\n"
+            << "  \"trunk\": {\"vocab_size\": " << cfg.vocab_size
+            << ", \"hidden_size\": " << cfg.hidden_size
+            << ", \"n_layers\": " << cfg.num_hidden_layers
+            << ", \"n_heads\": " << cfg.num_attention_heads
+            << ", \"n_kv_heads\": " << cfg.num_key_value_heads
+            << ", \"head_dim\": " << cfg.head_dim
+            << ", \"intermediate_size\": " << cfg.intermediate_size
+            << ", \"rms_eps\": " << cfg.rms_norm_eps
+            << ", \"max_seq\": 256, \"rope_theta\": 10000.0, \"dtype\": \"bfloat16\", \"qk_norm\": true},\n"
+            << "  \"gemma4\": {\"vocab_size\": " << cfg.vocab_size
+            << ", \"hidden_size\": " << cfg.hidden_size
+            << ", \"num_hidden_layers\": " << cfg.num_hidden_layers
+            << ", \"num_attention_heads\": " << cfg.num_attention_heads
+            << ", \"num_key_value_heads\": " << cfg.num_key_value_heads
+            << ", \"head_dim\": " << cfg.head_dim
+            << ", \"global_head_dim\": " << cfg.global_head_dim
+            << ", \"intermediate_size\": " << cfg.intermediate_size
+            << ", \"hidden_size_per_layer_input\": " << cfg.ple_dim
+            << ", \"vocab_size_per_layer_input\": " << cfg.vocab_size_per_layer_input
+            << ", \"num_kv_shared_layers\": " << cfg.num_kv_shared_layers
+            << ", \"use_double_wide_mlp\": true"
+            << ", \"sliding_window\": " << cfg.sliding_window
+            << ", \"rms_norm_eps\": " << cfg.rms_norm_eps
+            << ", \"final_logit_softcapping\": " << cfg.final_logit_softcapping
+            << ", \"sliding_rope_theta\": " << cfg.sliding_rope.theta
+            << ", \"full_rope_theta\": " << cfg.full_rope.theta
+            << ", \"full_partial_rotary_factor\": " << cfg.full_rope.partial_rotary_factor
+            << ", \"max_seq\": 256, \"bos_token_id\": 2"
+            << ", \"bidirectional_full\": true"
+            << ", \"choice_span_s15\": true"
+            << ", \"kv_unshare_upper\": true"
+            << ", \"kv_unshare_rank\": " << kvu_r
+            << ", \"layer_types\": [\"sliding_attention\",\"full_attention\",\"sliding_attention\",\"full_attention\",\"sliding_attention\",\"full_attention\"]"
+            << ", \"prompt_style\": \"gemma4-chat\"}\n}\n";
+      std::ofstream ofs(dump_dir / "config.json");
+      ofs << orig_cfg.substr(0u, pos) << extra.str();
+    }
+
+    // Run C++20 Gemma4Engine on exact prompt + open + 3 thought tokens + 101 + apply_choice_span_s15.
+    Gemma4ModelArchive par_arch;
+    std::string perr;
+    assert(par_arch.open(dump_dir.string(), perr));
+    Gemma4EngineOptions eopts;
+    eopts.backend = Gemma4BackendKind::Cpu;
+    eopts.max_slots = 1;
+    eopts.max_full_ctx = 128;
+    eopts.prefill_chunk_size = 64;
+    Gemma4Engine eng;
+    assert(eng.init(par_arch, eopts, perr));
+
+    const std::vector<uint32_t> prompt_ids = {2u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u};
+    const std::vector<Gemma4ChoiceSpan> spans = {{3u, 5u}, {5u, 8u}, {8u, 10u}};
+    const std::vector<uint32_t> open_ids = {100u, 20u};
+    const std::vector<uint32_t> thought_ids = {21u, 22u, 23u};
+
+    Gemma4ForwardResult pre_fwd;
+    assert(eng.prefill_and_eval(0, prompt_ids.data(), prompt_ids.size(), nullptr, 0u, 1,
+                                false, true, pre_fwd, perr, nullptr, nullptr,
+                                spans.data(), spans.size()));
+    assert(pre_fwd.choice_span_h_opts.size() == spans.size() * static_cast<size_t>(cfg.hidden_size));
+
+    Gemma4ForwardResult step_fwd;
+    for (uint32_t tid : open_ids) {
+      assert(eng.decode_step(0, tid, 1, false, false, step_fwd, perr));
+    }
+    std::vector<float> h_thought;
+    for (uint32_t tid : thought_ids) {
+      assert(eng.decode_step(0, tid, 1, false, false, step_fwd, perr));
+      assert(step_fwd.last_hidden.size() == static_cast<size_t>(cfg.hidden_size));
+      h_thought.insert(h_thought.end(), step_fwd.last_hidden.begin(), step_fwd.last_hidden.end());
+    }
+    Gemma4ForwardResult fin_fwd;
+    assert(eng.decode_step(0, 101u, 1, false, true, fin_fwd, perr));
+    std::vector<double> z_lm(spans.size());
+    for (size_t i = 0u; i < spans.size(); ++i) {
+      z_lm[i] = static_cast<double>(fin_fwd.choice_logits[i]) * static_cast<double>(fin_fwd.choice_tau);
+    }
+    assert(eng.apply_choice_span_s15(pre_fwd.choice_span_h_opts, spans.size(),
+                                     h_thought, thought_ids.size(),
+                                     fin_fwd.choice_logits, perr));
+    std::vector<double> z_s15(spans.size());
+    for (size_t i = 0u; i < spans.size(); ++i) {
+      z_s15[i] = static_cast<double>(fin_fwd.choice_logits[i]) * static_cast<double>(fin_fwd.choice_tau);
+    }
+
+    // Also evaluate matching birth bundle (k_b = v_b = 0) to prove strong non-zero kv_unshare shift!
+    const auto par_birth_dir = std::filesystem::temp_directory_path() / "annul_c4_par_birth";
+    std::vector<SynthTensor> par_birth_extra = par_extra;
+    for (auto& t : par_birth_extra) {
+      if (t.name.find(".k_b") != std::string::npos || t.name.find(".v_b") != std::string::npos) {
+        std::fill(t.data.begin(), t.data.end(), 0.0f);
+      }
+    }
+    write_synth_mm_bundle(par_birth_dir, cfg, par_birth_extra);
+    enable_bidir_cfg(par_birth_dir);
+    Gemma4ModelArchive birth_arch;
+    assert(birth_arch.open(par_birth_dir.string(), perr));
+    Gemma4Engine birth_eng;
+    assert(birth_eng.init(birth_arch, eopts, perr));
+    Gemma4ForwardResult b_pre, b_step, b_fin;
+    assert(birth_eng.prefill_and_eval(0, prompt_ids.data(), prompt_ids.size(), nullptr, 0u, 1,
+                                      false, true, b_pre, perr, nullptr, nullptr,
+                                      spans.data(), spans.size()));
+    for (uint32_t tid : open_ids) assert(birth_eng.decode_step(0, tid, 1, false, false, b_step, perr));
+    for (uint32_t tid : thought_ids) assert(birth_eng.decode_step(0, tid, 1, false, false, b_step, perr));
+    assert(birth_eng.decode_step(0, 101u, 1, false, true, b_fin, perr));
+    std::vector<double> z_lm_birth(spans.size());
+    for (size_t i = 0u; i < spans.size(); ++i) {
+      z_lm_birth[i] = static_cast<double>(b_fin.choice_logits[i]) * static_cast<double>(b_fin.choice_tau);
+    }
+    std::filesystem::remove_all(par_birth_dir);
+
+    auto write_u32_arr = [](std::ostream& os, const std::vector<uint32_t>& v) {
+      os << "[";
+      for (size_t i = 0u; i < v.size(); ++i) os << (i ? "," : "") << v[i];
+      os << "]";
+    };
+    auto write_f64_arr = [](std::ostream& os, const std::vector<double>& v) {
+      os << "[";
+      for (size_t i = 0u; i < v.size(); ++i) {
+        char b[64];
+        std::snprintf(b, sizeof(b), "%.12g", v[i]);
+        os << (i ? "," : "") << b;
+      }
+      os << "]";
+    };
+    std::ofstream rfs(dump_dir / "cpp_ref.json");
+    rfs << "{\"prompt_ids\":";
+    write_u32_arr(rfs, prompt_ids);
+    rfs << ",\"open_ids\":";
+    write_u32_arr(rfs, open_ids);
+    rfs << ",\"thought_ids\":";
+    write_u32_arr(rfs, thought_ids);
+    rfs << ",\"opt_spans\":[[3,5],[5,8],[8,10]],\"z_lm\":";
+    write_f64_arr(rfs, z_lm);
+    rfs << ",\"z_s15\":";
+    write_f64_arr(rfs, z_s15);
+    rfs << ",\"z_lm_birth\":";
+    write_f64_arr(rfs, z_lm_birth);
+    std::vector<double> h_opts_d(pre_fwd.choice_span_h_opts.begin(), pre_fwd.choice_span_h_opts.end());
+    std::vector<double> h_th_d(h_thought.begin(), h_thought.end());
+    std::vector<double> h_101_d(fin_fwd.last_hidden.begin(), fin_fwd.last_hidden.end());
+    rfs << ",\"h_opts\":";
+    write_f64_arr(rfs, h_opts_d);
+    rfs << ",\"h_thought\":";
+    write_f64_arr(rfs, h_th_d);
+    rfs << ",\"h_101\":";
+    write_f64_arr(rfs, h_101_d);
+    rfs << "}\n";
+  }
+
+  std::filesystem::remove_all(d_base);
+  std::filesystem::remove_all(d_birth);
+  std::filesystem::remove_all(d_active);
+  std::filesystem::remove_all(d_causal_active);
+  std::printf("[PASS] test_carbon4_choice_span_v3_kv_unshare_and_compare_tail\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6918,6 +7465,8 @@ int main(int argc, char** argv) {
       test_s15_think_calc_50_vector_parity_and_serve_injection);
   run("rung4_multichain_s15_and_symmetric_top2_duel",
       test_rung4_multichain_s15_and_symmetric_top2_duel);
+  run("carbon4_choice_span_v3_kv_unshare_and_compare_tail",
+      test_carbon4_choice_span_v3_kv_unshare_and_compare_tail);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

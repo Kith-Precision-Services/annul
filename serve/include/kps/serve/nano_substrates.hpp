@@ -2217,7 +2217,8 @@ inline std::string build_lm_choice_prompt_text(
     bool has_media,
     const std::function<std::optional<size_t>(std::string_view)>& token_len_fn,
     bool sandwich_ask = false,
-    std::pair<size_t, size_t>* out_state_byte_range = nullptr) {
+    std::pair<size_t, size_t>* out_state_byte_range = nullptr,
+    std::string_view tail_compare_facts = {}) {
   if (out_state_byte_range != nullptr) {
     *out_state_byte_range = {0u, 0u};
   }
@@ -2246,7 +2247,7 @@ inline std::string build_lm_choice_prompt_text(
                       std::pair<size_t, size_t>* byte_range) {
     std::string p;
     p.reserve(prefix.size() + sandwich_hdr.size() + state_hdr.size() + st.size() +
-              body.size() + suffix.size() + 4);
+              body.size() + tail_compare_facts.size() + suffix.size() + 6);
     p.append(prefix);
     if (!sandwich_hdr.empty() && (!st.empty() || has_media)) {
       p.append(sandwich_hdr);
@@ -2264,6 +2265,10 @@ inline std::string build_lm_choice_prompt_text(
       *byte_range = {0u, 0u};
     }
     p.append(body);
+    if (!tail_compare_facts.empty()) {
+      p.append("\n\n");
+      p.append(tail_compare_facts);
+    }
     p.append(suffix);
     return p;
   };

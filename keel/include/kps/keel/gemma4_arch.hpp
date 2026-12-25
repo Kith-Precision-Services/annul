@@ -224,6 +224,23 @@ struct Gemma4ArchConfig {
     return out;
   }
 
+  [[nodiscard]] int32_t last_full_producer_layer() const noexcept {
+    const int32_t first_shared = first_kv_shared_layer();
+    for (int32_t i = first_shared - 1; i >= 0; --i) {
+      if (is_full_layer(i)) return i;
+    }
+    return -1;
+  }
+
+  [[nodiscard]] std::vector<int32_t> upper_full_layers() const {
+    std::vector<int32_t> out;
+    const int32_t first_shared = first_kv_shared_layer();
+    for (int32_t i = first_shared; i < num_hidden_layers; ++i) {
+      if (is_full_layer(i)) out.push_back(i);
+    }
+    return out;
+  }
+
   [[nodiscard]] float embed_scale() const noexcept {
     const float exact = std::sqrt(static_cast<float>(hidden_size));
     return source_bf16 ? quant::bf16_to_f32(quant::f32_to_bf16(exact)) : exact;

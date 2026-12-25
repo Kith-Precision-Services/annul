@@ -33,6 +33,8 @@ namespace kps::keel::gemma4 {
 inline constexpr int32_t kChoiceSpanRank = 256;
 inline constexpr int32_t kChoiceSpanXoptHeads = 4;
 inline constexpr double kChoiceSpanXoptRmsEps = 1e-6;
+inline constexpr size_t kChoiceSpanS15MaxThoughtTokens = 128u;
+inline constexpr int32_t kKvUnshareDefaultRank = 64;
 inline constexpr int32_t kXvalNumFeats = 4;
 inline constexpr char kXvalSpecialSentinel = '\x01';
 inline constexpr size_t kLegacyChoiceOptions = 26u;
@@ -64,6 +66,13 @@ struct ChoiceSpanWeights {
   std::vector<float> xopt_wo;   // [rank, rank]
   std::vector<float> xopt_out;  // [rank]
   float g_xopt = 0.0f;          // zero at birth -> exact 0.00e+00 identity
+  // Optional `choice_span.v3` joint equivariant `[Options + S1.5 Thought Clauses]` cross-attention.
+  bool s15_active = false;
+  std::vector<float> w_v_s15;    // [rank, hidden_size]
+  std::vector<float> s15_qkv;    // [3 * rank, rank] (rows 0..R = Q, R..2R = K, 2R..3R = V)
+  std::vector<float> s15_out;    // [rank, rank]
+  std::vector<float> s15_score;  // [rank]
+  float g_s15_span = 0.0f;       // zero at birth -> exact 0.00e+00 identity
 };
 
 struct XvalNumWeights {
@@ -535,6 +544,8 @@ inline void apply_xval_num_host(
 }
 
 // Compute `s_raw[k]` for each option span from final-norm `h_tail [tail_k, H]`.
+// When `out_h_opts != nullptr`, also writes the `[n_opts * hidden_size]` mean-pooled option
+// embeddings so S1.5 `choice_span.v3` can reuse prompt-only `H_opts` with zero re-prefill.
 [[nodiscard]] inline bool score_choice_span_s_raw(
     const ChoiceSpanWeights& cs,
     const float* h_tail,
@@ -544,8 +555,10 @@ inline void apply_xval_num_host(
     size_t n_opts,
     size_t options_start,
     std::array<float, kMaxChoiceOptions>& out_s_raw,
-    std::string& err) {
+    std::string& err,
+    std::vector<float>* out_h_opts = nullptr) {
   out_s_raw.fill(0.0f);
+  if (out_h_opts != nullptr) out_h_opts->clear();
   if (!cs.active || n_opts == 0u) return true;
   if (n_opts > kMaxChoiceOptions) {
     err = "choice_span: option count exceeds " + std::to_string(kMaxChoiceOptions);
@@ -558,6 +571,9 @@ inline void apply_xval_num_host(
   const int32_t h = hidden_size;
   const int32_t r = cs.rank;
   const float inv_sqrt_r = 1.0f / std::sqrt(static_cast<float>(r));
+  if (out_h_opts != nullptr) {
+    out_h_opts->resize(n_opts * static_cast<size_t>(h), 0.0f);
+  }
 
   // v = h_last @ w_v^T  [R]
   const float* h_last = h_tail + (tail_k - 1u) * static_cast<size_t>(h);
@@ -608,6 +624,10 @@ inline void apply_xval_num_host(
     for (int32_t d = 0; d < h; ++d) {
       h_opt[static_cast<size_t>(d)] =
           static_cast<float>(static_cast<double>(h_opt[static_cast<size_t>(d)]) * inv_len);
+    }
+    if (out_h_opts != nullptr) {
+      std::memcpy(out_h_opts->data() + k * static_cast<size_t>(h),
+                  h_opt.data(), static_cast<size_t>(h) * sizeof(float));
     }
 
     double dot = 0.0;
@@ -717,6 +737,153 @@ inline void apply_xval_num_host(
       out_s_raw[k] = static_cast<float>(
           static_cast<double>(out_s_raw[k]) + static_cast<double>(cs.g_xopt) * s_xopt);
     }
+  }
+  return true;
+}
+
+// Compute `choice_span.v3` joint equivariant `[Options + S1.5 Thought Clauses]` score `s_s15[k]`
+// matching Rust `wave2.rs::ChoiceSpanS15Block::forward_s_s15` bit-for-bit.
+// When `n_thought == 0` or `!cs.s15_active`, returns true with `out_s_s15` zero-filled.
+[[nodiscard]] inline bool score_choice_span_s15(
+    const ChoiceSpanWeights& cs,
+    const float* h_opts,
+    size_t n_opts,
+    const float* h_thought,
+    size_t n_thought,
+    int32_t hidden_size,
+    std::array<float, kMaxChoiceOptions>& out_s_s15,
+    std::string& err) {
+  out_s_s15.fill(0.0f);
+  if (!cs.active || !cs.s15_active || n_opts == 0u || n_thought == 0u) return true;
+  if (n_opts > kMaxChoiceOptions) {
+    err = "choice_span.s15: option count exceeds " + std::to_string(kMaxChoiceOptions);
+    return false;
+  }
+  if (!h_opts || !h_thought || hidden_size <= 0) {
+    err = "choice_span.s15: invalid h_opts or h_thought pointer";
+    return false;
+  }
+  const int32_t h = hidden_size;
+  const int32_t r = cs.rank;
+  if (r <= 0 || (r % kChoiceSpanXoptHeads) != 0) {
+    err = "choice_span.s15: rank must be positive and divisible by 4";
+    return false;
+  }
+  const size_t hu = static_cast<size_t>(h);
+  const size_t ru = static_cast<size_t>(r);
+  const size_t rr = ru * ru;
+  if (cs.w_u.size() != ru * hu || cs.w_v_s15.size() != ru * hu ||
+      cs.s15_qkv.size() != 3u * rr || cs.s15_out.size() != rr ||
+      cs.s15_score.size() != ru) {
+    err = "choice_span.s15: weight shape mismatch";
+    return false;
+  }
+
+  // Cap to last `kChoiceSpanS15MaxThoughtTokens` (128) thought tokens identically to Rust.
+  const size_t eff_th = std::min(n_thought, kChoiceSpanS15MaxThoughtTokens);
+  const float* h_th_ptr = h_thought + (n_thought - eff_th) * hu;
+
+  const size_t n_tok = n_opts + eff_th;
+  const size_t nh = static_cast<size_t>(kChoiceSpanXoptHeads);
+  const size_t dh = ru / nh;
+  const double inv_sqrt_dh = 1.0 / std::sqrt(static_cast<double>(dh));
+
+  auto rmsnorm_row = [&](const double* src, double* dst) {
+    double ms = 0.0;
+    for (size_t d = 0u; d < ru; ++d) ms += src[d] * src[d];
+    const double inv = 1.0 / std::sqrt(ms / static_cast<double>(ru) + kChoiceSpanXoptRmsEps);
+    for (size_t d = 0u; d < ru; ++d) dst[d] = src[d] * inv;
+  };
+
+  // X = [U; V_th] where U = RMSNorm(H_opts @ w_u^T), V_th = RMSNorm(H_thought @ w_v_s15^T).
+  std::vector<double> x_mat(n_tok * ru, 0.0);
+  std::vector<double> tmp_row(ru, 0.0);
+  for (size_t k = 0u; k < n_opts; ++k) {
+    const float* hk = h_opts + k * hu;
+    for (size_t ri = 0u; ri < ru; ++ri) {
+      const float* wr = cs.w_u.data() + ri * hu;
+      double acc = 0.0;
+      for (size_t d = 0u; d < hu; ++d) acc += static_cast<double>(hk[d]) * static_cast<double>(wr[d]);
+      tmp_row[ri] = acc;
+    }
+    rmsnorm_row(tmp_row.data(), x_mat.data() + k * ru);
+  }
+  for (size_t t = 0u; t < eff_th; ++t) {
+    const float* ht = h_th_ptr + t * hu;
+    for (size_t ri = 0u; ri < ru; ++ri) {
+      const float* wr = cs.w_v_s15.data() + ri * hu;
+      double acc = 0.0;
+      for (size_t d = 0u; d < hu; ++d) acc += static_cast<double>(ht[d]) * static_cast<double>(wr[d]);
+      tmp_row[ri] = acc;
+    }
+    rmsnorm_row(tmp_row.data(), x_mat.data() + (n_opts + t) * ru);
+  }
+
+  auto matmul_nt_slice = [&](const std::vector<double>& x, const float* w_base,
+                             std::vector<double>& y) {
+    y.assign(n_tok * ru, 0.0);
+    for (size_t t = 0u; t < n_tok; ++t) {
+      const double* xr = x.data() + t * ru;
+      double* yr = y.data() + t * ru;
+      for (size_t o = 0u; o < ru; ++o) {
+        const float* wr = w_base + o * ru;
+        double acc = 0.0;
+        for (size_t d = 0u; d < ru; ++d) acc += xr[d] * static_cast<double>(wr[d]);
+        yr[o] = acc;
+      }
+    }
+  };
+
+  std::vector<double> q_mat, k_mat, v_mat;
+  matmul_nt_slice(x_mat, cs.s15_qkv.data(), q_mat);
+  matmul_nt_slice(x_mat, cs.s15_qkv.data() + rr, k_mat);
+  matmul_nt_slice(x_mat, cs.s15_qkv.data() + 2u * rr, v_mat);
+
+  // 4-head full bidirectional attention over [0..K + T_th) -> ctx [K + T_th, R].
+  // Only option rows `0..K` are read after `s15_out`, so compute ctx for `i < n_opts`!
+  std::vector<double> ctx_opts(n_opts * ru, 0.0);
+  std::vector<double> scores(n_tok, 0.0);
+  for (size_t hi = 0u; hi < nh; ++hi) {
+    const size_t h_off = hi * dh;
+    for (size_t i = 0u; i < n_opts; ++i) {
+      const double* qi = q_mat.data() + i * ru + h_off;
+      double mx = -std::numeric_limits<double>::infinity();
+      for (size_t j = 0u; j < n_tok; ++j) {
+        const double* kj = k_mat.data() + j * ru + h_off;
+        double s = 0.0;
+        for (size_t d = 0u; d < dh; ++d) s += qi[d] * kj[d];
+        s *= inv_sqrt_dh;
+        scores[j] = s;
+        if (s > mx) mx = s;
+      }
+      double denom = 0.0;
+      for (size_t j = 0u; j < n_tok; ++j) {
+        scores[j] = std::exp(scores[j] - mx);
+        denom += scores[j];
+      }
+      const double inv_denom = 1.0 / denom;
+      double* ci = ctx_opts.data() + i * ru + h_off;
+      for (size_t j = 0u; j < n_tok; ++j) {
+        const double wj = scores[j] * inv_denom;
+        const double* vj = v_mat.data() + j * ru + h_off;
+        for (size_t d = 0u; d < dh; ++d) ci[d] += wj * vj[d];
+      }
+    }
+  }
+
+  // Residual Z[k] = U[k] + (ctx_opts[k] @ s15_out^T), score s_s15[k] = dot(Z[k], s15_score).
+  for (size_t k = 0u; k < n_opts; ++k) {
+    const double* uk = x_mat.data() + k * ru;
+    const double* ck = ctx_opts.data() + k * ru;
+    double s_val = 0.0;
+    for (size_t o = 0u; o < ru; ++o) {
+      const float* wor = cs.s15_out.data() + o * ru;
+      double yo = 0.0;
+      for (size_t d = 0u; d < ru; ++d) yo += ck[d] * static_cast<double>(wor[d]);
+      const double z_ko = uk[o] + yo;
+      s_val += z_ko * static_cast<double>(cs.s15_score[o]);
+    }
+    out_s_s15[k] = static_cast<float>(s_val);
   }
   return true;
 }

@@ -519,6 +519,7 @@ struct NanoMmServerConfig {
   double default_think_temp{0.55};
   // Wave-2 empowering unlocks (all default off -> exact bit-for-bit identity).
   bool compare_facts{false};
+  bool compare_facts_tail{false};
   double choice_rev_margin{0.0};
   double duel_top2_margin{0.0};
   double fewshot_debias_gamma{0.0};
@@ -943,8 +944,12 @@ class NanoMmServer {
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
     out += ",\"choice_span\":" + std::string(engine_.has_choice_span() ? "true" : "false");
     out += ",\"choice_span_xopt\":" + std::string(engine_.has_choice_span_xopt() ? "true" : "false");
+    out += ",\"choice_span_s15\":" + std::string(engine_.has_choice_span_s15() ? "true" : "false");
+    out += ",\"kv_unshare_upper\":" + std::string(engine_.has_kv_unshare_upper() ? "true" : "false");
+    out += ",\"kv_unshare_rank\":" + std::to_string(engine_.kv_unshare_rank());
     out += ",\"xval_num\":" + std::string(engine_.has_xval_num() ? "true" : "false");
     out += ",\"compare_facts\":" + std::string(compare_facts_active() ? "true" : "false");
+    out += ",\"compare_facts_tail\":" + std::string(compare_facts_tail_active() ? "true" : "false");
     out += ",\"choice_rev_margin\":" + json_double(cfg_.choice_rev_margin);
     out += ",\"duel_top2_margin\":" + json_double(cfg_.duel_top2_margin);
     out += ",\"fewshot_debias_gamma\":" + json_double(cfg_.fewshot_debias_gamma);
@@ -3622,9 +3627,23 @@ class NanoMmServer {
           } else {
             reuse_len = 0u;
           }
-        } else if (capture_l14_mean) {
-          // Capturing full-sequence L14 mean requires running lower layers over all sequence tokens.
+        } else if (capture_l14_mean || engine_.arch().bidirectional_full) {
+          // Capturing full-sequence L14 mean or running bidirectional_full requires full prefill.
           reuse_len = 0u;
+        } else if (choice_spans != nullptr && n_choice_spans > 0u) {
+          size_t min_span_start = seq.token_ids.size();
+          for (size_t k = 0u; k < n_choice_spans; ++k) {
+            min_span_start = std::min<size_t>(min_span_start, choice_spans[k].start);
+          }
+          if (reuse_len > min_span_start) {
+            if (min_span_start >= 16u &&
+                engine_.can_truncate_slot_seq_len(sb.checkpoint.seq_len,
+                                                  static_cast<int32_t>(min_span_start))) {
+              reuse_len = static_cast<uint32_t>(min_span_start);
+            } else {
+              reuse_len = 0u;
+            }
+          }
         }
       }
     }
@@ -3820,8 +3839,30 @@ class NanoMmServer {
     return fallback;
   }
 
+  [[nodiscard]] bool compare_facts_tail_active() const noexcept {
+    return cfg_.compare_facts_tail || engine_.has_compare_facts_tail();
+  }
+
   [[nodiscard]] bool compare_facts_active() const noexcept {
     return cfg_.compare_facts || engine_.has_compare_facts();
+  }
+
+  void resolve_compare_facts_placement(
+      std::string_view state,
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& opts,
+      std::string& out_eff_state,
+      std::string& out_tail_compare) const {
+    if (compare_facts_tail_active()) {
+      out_eff_state.assign(state);
+      out_tail_compare = kps::keel::gemma4::extract_compare_facts(state, ask, opts);
+    } else if (compare_facts_active()) {
+      out_eff_state = kps::keel::gemma4::append_compare_facts_to_state(state, ask, opts);
+      out_tail_compare.clear();
+    } else {
+      out_eff_state.assign(state);
+      out_tail_compare.clear();
+    }
   }
 
   struct ThinkParams {
@@ -4027,6 +4068,7 @@ class NanoMmServer {
     raw += std::to_string(loop_passes);
     raw.push_back(sandwich_ask ? '1' : '0');
     raw.push_back(compare_facts_active() ? '1' : '0');
+    raw.push_back(compare_facts_tail_active() ? '1' : '0');
     raw.push_back('\x1f');
     raw.append(ex_state);
     raw.push_back('\x1c');
@@ -4517,19 +4559,36 @@ class NanoMmServer {
   }
   // Single-chain System-1.5 thought decode starting from a slot parked right after `open_ids`.
   // When `sample_temp <= 1e-6`, runs exact greedy decode bit-for-bit identical to v11.
+  // When `choice_span.v3` is active and `choice_span_h_opts` is provided, collects the
+  // post-final-norm hidden states of decoded thought tokens and adds `g_s15_span * s_s15`
+  // onto `final_fwd.choice_logits` (exact 0.00e+00 delta at birth / when `T_th == 0`).
   [[nodiscard]] bool decode_one_thought_chain(
       int32_t slot, int32_t loop_passes, size_t n_options, int32_t think_tokens,
       bool think_calc, uint32_t eot_id, uint32_t eos_id,
       const kps::keel::gemma4::Gemma4ForwardResult& open_step_out,
       double sample_temp, uint64_t sample_seed,
       const std::function<bool()>& transport_cancelled,
-      ChoiceLmRawOut& chain_out, int& out_status, std::string& out_err) {
+      ChoiceLmRawOut& chain_out, int& out_status, std::string& out_err,
+      const std::vector<float>* choice_span_h_opts = nullptr) {
     static constexpr double kThinkTopP = 0.90;
     DeterministicRng rng(sample_seed);
     auto pick_tok = [&](const kps::keel::gemma4::Gemma4ForwardResult& fwd_step) -> int32_t {
       if (sample_temp <= 1e-6) return fwd_step.argmax_token;
       return sample_token_temp_top_p(
           fwd_step.logits, fwd_step.argmax_token, sample_temp, kThinkTopP, rng);
+    };
+
+    const bool collect_s15_thought =
+        engine_.has_choice_span_s15() && choice_span_h_opts != nullptr &&
+        !choice_span_h_opts->empty();
+    const size_t h_dim = static_cast<size_t>(engine_.arch().hidden_size);
+    std::vector<float> h_thought_acc;
+    size_t n_thought_states = 0u;
+    auto push_thought_hidden = [&](const kps::keel::gemma4::Gemma4ForwardResult& step_res) {
+      if (!collect_s15_thought || step_res.last_hidden.size() != h_dim) return;
+      h_thought_acc.insert(h_thought_acc.end(), step_res.last_hidden.begin(),
+                           step_res.last_hidden.end());
+      ++n_thought_states;
     };
 
     int32_t next_tok = pick_tok(open_step_out);
@@ -4576,6 +4635,7 @@ class NanoMmServer {
                 out_status = 500;
                 return false;
               }
+              push_thought_hidden(tok_out);
               const bool want_next_logits = (step + 1 < think_tokens);
               for (size_t ii = 0u; ii < inj_ids.size(); ++ii) {
                 const bool is_last = (ii + 1u == inj_ids.size());
@@ -4586,6 +4646,7 @@ class NanoMmServer {
                   out_status = 500;
                   return false;
                 }
+                push_thought_hidden(inj_out);
                 thought_ids.push_back(inj_ids[ii]);
                 thought_text_acc += clean_sentencepiece_spaces(kps::keel::token_to_piece(
                     archive_.tokenizer(), inj_ids[ii], /*special=*/true));
@@ -4608,6 +4669,7 @@ class NanoMmServer {
           out_status = 500;
           return false;
         }
+        push_thought_hidden(step_out);
         next_tok = pick_tok(step_out);
       }
     }
@@ -4616,6 +4678,14 @@ class NanoMmServer {
                              /*compute_choice=*/true, final_fwd, out_err)) {
       out_status = 500;
       return false;
+    }
+    if (collect_s15_thought && n_thought_states > 0u) {
+      if (!engine_.apply_choice_span_s15(
+              *choice_span_h_opts, n_options, h_thought_acc, n_thought_states,
+              final_fwd.choice_logits, out_err)) {
+        out_status = 500;
+        return false;
+      }
     }
     if (!extract_choice_lm_out(n_options, /*use_choice_lm=*/true, final_fwd, chain_out,
                                out_status, out_err)) {
@@ -4708,6 +4778,8 @@ class NanoMmServer {
       }
     }
 
+    const std::vector<float>* h_opts_ptr =
+        fast_fwd.choice_span_h_opts.empty() ? nullptr : &fast_fwd.choice_span_h_opts;
     const int32_t m_canon = std::max(1, canon_chains);
     if (m_canon == 1) {
       const double eff_temp = force_sample_temp.value_or(0.0);
@@ -4717,7 +4789,7 @@ class NanoMmServer {
       ChoiceLmRawOut ch0;
       if (!decode_one_thought_chain(slot, loop_passes, n_options, think_tokens, think_calc,
                                     eot_id, eos_id, open_step_out, eff_temp, eff_seed,
-                                    transport_cancelled, ch0, out_status, out_err)) {
+                                    transport_cancelled, ch0, out_status, out_err, h_opts_ptr)) {
         return false;
       }
       out.raw_logits = std::move(ch0.raw_logits);
@@ -4776,7 +4848,7 @@ class NanoMmServer {
       ChoiceLmRawOut ch_out;
       if (!decode_one_thought_chain(slot, loop_passes, n_options, think_tokens, think_calc,
                                     eot_id, eos_id, open_step_out, ch_temp, ch_seed,
-                                    transport_cancelled, ch_out, out_status, out_err)) {
+                                    transport_cancelled, ch_out, out_status, out_err, h_opts_ptr)) {
         return false;
       }
       const double pen = compute_thought_commit_penalty(ch_out.thought_text);
@@ -4856,14 +4928,13 @@ class NanoMmServer {
       }
       opts_ptr = &safe_options;
     }
-    const std::string eff_state =
-        compare_facts_active()
-            ? kps::keel::gemma4::append_compare_facts_to_state(state, ask, *opts_ptr)
-            : std::string(state);
+    std::string eff_state;
+    std::string tail_compare;
+    resolve_compare_facts_placement(state, ask, *opts_ptr, eff_state, tail_compare);
     std::pair<size_t, size_t> state_byte_range{0u, 0u};
     const std::string prompt = build_lm_choice_prompt_text(
         prompt_style_, eff_state, ask, *opts_ptr, static_cast<size_t>(cfg_.max_ctx),
-        !media.payloads.empty(), tok_len, sandwich_ask, &state_byte_range);
+        !media.payloads.empty(), tok_len, sandwich_ask, &state_byte_range, tail_compare);
 
     kps::keel::gemma4::MultimodalSequence qseq;
     std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
@@ -5170,13 +5241,12 @@ class NanoMmServer {
     size_t min_seq_len = std::numeric_limits<size_t>::max();
     for (size_t p = 0; p < shifts.size(); ++p) {
       const auto rot_opts = rotate_options_cyclic(*opts_ptr, shifts[p]);
-      const std::string eff_state =
-          compare_facts_active()
-              ? kps::keel::gemma4::append_compare_facts_to_state(state, ask, rot_opts)
-              : std::string(state);
+      std::string eff_state;
+      std::string tail_compare;
+      resolve_compare_facts_placement(state, ask, rot_opts, eff_state, tail_compare);
       const std::string prompt = build_lm_choice_prompt_text(
           prompt_style_, eff_state, ask, rot_opts, static_cast<size_t>(cfg_.max_ctx),
-          !media.payloads.empty(), tok_len, sandwich_ask);
+          !media.payloads.empty(), tok_len, sandwich_ask, nullptr, tail_compare);
       if (p == 0u) prompt0 = prompt;
       if (!tokenize_sequence_with_items(prompt, media, qitems, qseqs[p], out_status, out_err)) {
         return false;
@@ -5495,15 +5565,13 @@ class NanoMmServer {
         }
         opts_ptr = &safe_options;
       }
-      eff_states[i] =
-          compare_facts_active()
-              ? kps::keel::gemma4::append_compare_facts_to_state(
-                    items[i].state, items[i].ask, *opts_ptr)
-              : items[i].state;
+      std::string tail_compare;
+      resolve_compare_facts_placement(items[i].state, items[i].ask, *opts_ptr,
+                                      eff_states[i], tail_compare);
       prompts[i] = build_lm_choice_prompt_text(
           prompt_style_, eff_states[i], items[i].ask, *opts_ptr,
           static_cast<size_t>(cfg_.max_ctx), !media.payloads.empty(), tok_len,
-          items[i].sandwich_ask);
+          items[i].sandwich_ask, nullptr, tail_compare);
       if (!tokenize_sequence_with_items(prompts[i], media, qitems, qseqs[i], out_status, out_err)) {
         return false;
       }

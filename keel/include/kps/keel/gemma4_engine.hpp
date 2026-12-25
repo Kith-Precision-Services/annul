@@ -106,6 +106,7 @@ struct Gemma4TailItem {
 struct Gemma4ForwardResult {
   std::vector<float> last_hidden;      // [hidden_size] post-final_norm hidden state
   std::vector<float> l14_mean_hidden;  // [hidden_size] mean-pooled post-L(first_shared-1) hidden state (when capture_l14_mean=true)
+  std::vector<float> choice_span_h_opts;  // [K * hidden_size] prompt-only mean-pooled option spans (when choice_span.v3 active)
   std::vector<float> logits;           // [vocab_size] softcapped logits (if compute_logits)
   std::array<float, kMaxChoiceOptions> choice_logits{};
   float choice_tau = 1.0f;
@@ -666,6 +667,64 @@ class Gemma4Engine {
                choice_span_.xopt_out.size()) *
               sizeof(float);
         }
+
+        // Auto-load optional `choice_span.v3` joint equivariant [Options + S1.5 Thought] block.
+        const auto* wvs15_tv = archive.find_tensor("choice_span.w_v_s15");
+        const auto* s15qkv_tv = archive.find_tensor("choice_span.s15_qkv");
+        const auto* s15out_tv = archive.find_tensor("choice_span.s15_out");
+        const auto* s15sc_tv = archive.find_tensor("choice_span.s15_score");
+        const auto* gs15_tv = archive.find_tensor("choice_span.g_s15_span");
+        const bool any_s15 = (wvs15_tv || s15qkv_tv || s15out_tv || s15sc_tv || gs15_tv);
+        if (any_s15) {
+          if (!wvs15_tv || !s15qkv_tv || !s15out_tv || !s15sc_tv || !gs15_tv) {
+            err = "Gemma4Engine: partial choice_span.s15 tensors (expected w_v_s15,s15_qkv,s15_out,s15_score,g_s15_span)";
+            return false;
+          }
+          if (choice_span_.rank <= 0 || (choice_span_.rank % kChoiceSpanXoptHeads) != 0) {
+            err = "Gemma4Engine: choice_span.s15 requires rank divisible by 4";
+            return false;
+          }
+          const uint64_t r_u64 = static_cast<uint64_t>(choice_span_.rank);
+          if (wvs15_tv->shape.size() != 2u || wvs15_tv->shape[0] != r_u64 ||
+              wvs15_tv->shape[1] != h_u64 ||
+              s15qkv_tv->shape.size() != 2u || s15qkv_tv->shape[0] != 3u * r_u64 ||
+              s15qkv_tv->shape[1] != r_u64 ||
+              s15out_tv->shape.size() != 2u || s15out_tv->shape[0] != r_u64 ||
+              s15out_tv->shape[1] != r_u64) {
+            err = "Gemma4Engine: choice_span.s15 weight shape mismatch";
+            return false;
+          }
+          if (!wvs15_tv->read_f32(choice_span_.w_v_s15, err) ||
+              !s15qkv_tv->read_f32(choice_span_.s15_qkv, err) ||
+              !s15out_tv->read_f32(choice_span_.s15_out, err) ||
+              !s15sc_tv->read_f32(choice_span_.s15_score, err) ||
+              !gs15_tv->read_scalar_f32(choice_span_.g_s15_span, err)) {
+            return false;
+          }
+          if (choice_span_.s15_score.size() != static_cast<size_t>(r_u64)) {
+            err = "Gemma4Engine: choice_span.s15_score size != choice_span rank";
+            return false;
+          }
+          auto all_finite_s15 = [](const std::vector<float>& v) {
+            for (float x : v) {
+              if (!std::isfinite(x)) return false;
+            }
+            return true;
+          };
+          if (!std::isfinite(choice_span_.g_s15_span) ||
+              !all_finite_s15(choice_span_.w_v_s15) ||
+              !all_finite_s15(choice_span_.s15_qkv) ||
+              !all_finite_s15(choice_span_.s15_out) ||
+              !all_finite_s15(choice_span_.s15_score)) {
+            err = "Gemma4Engine: choice_span.s15 weights contain non-finite values";
+            return false;
+          }
+          choice_span_.s15_active = true;
+          vram_.device_choice_bytes +=
+              (choice_span_.w_v_s15.size() + choice_span_.s15_qkv.size() +
+               choice_span_.s15_out.size() + choice_span_.s15_score.size()) *
+              sizeof(float);
+        }
       }
     }
 
@@ -695,12 +754,18 @@ class Gemma4Engine {
       }
     }
 
-    // Load optional Wave-2 deterministic `[COMPARE]` numeric-comparison substrate flag.
+    // Load optional Wave-2 deterministic `[COMPARE]` numeric-comparison substrate flags.
     compare_facts_on_ = false;
     if (const auto* cf_on = archive.find_tensor("compare_facts_on")) {
       float flag = 0.0f;
       if (!cf_on->read_scalar_f32(flag, err)) return false;
       compare_facts_on_ = std::isfinite(flag) && flag >= 0.5f;
+    }
+    compare_facts_tail_on_ = false;
+    if (const auto* cft_on = archive.find_tensor("compare_facts_tail_on")) {
+      float flag = 0.0f;
+      if (!cft_on->read_scalar_f32(flag, err)) return false;
+      compare_facts_tail_on_ = std::isfinite(flag) && flag >= 0.5f;
     }
 
     // Load 35 decoder layers.
@@ -817,9 +882,103 @@ class Gemma4Engine {
     if (!alloc_and_upload_f32(slide_cs, rope_slide_buf_, err)) return false;
     if (!alloc_and_upload_f32(full_cs, rope_full_buf_, err)) return false;
 
+    // Load optional low-rank upper-global KV-unsharing (`kv_unshare.l{l}.{k_a,k_b,v_a,v_b}`).
+    kv_unshare_active_ = false;
+    kv_unshare_rank_ = 0;
+    last_full_src_ = arch_.last_full_producer_layer();
+    kv_unshare_layers_.clear();
+    {
+      const auto upper_full = arch_.upper_full_layers();
+      bool flag_on = false;
+      if (const auto* kvu_on = archive.find_tensor("kv_unshare_upper_on")) {
+        float flag = 0.0f;
+        if (!kvu_on->read_scalar_f32(flag, err)) return false;
+        flag_on = std::isfinite(flag) && flag >= 0.5f;
+      }
+      bool any_kvu = false;
+      for (int32_t ul : upper_full) {
+        const std::string pfx = "kv_unshare.l" + std::to_string(ul) + ".";
+        if (archive.find_tensor(pfx + "k_a") || archive.find_tensor(pfx + "k_b") ||
+            archive.find_tensor(pfx + "v_a") || archive.find_tensor(pfx + "v_b")) {
+          any_kvu = true;
+          break;
+        }
+      }
+      if (flag_on || any_kvu) {
+        if (upper_full.empty() || last_full_src_ < 0) {
+          err = "Gemma4Engine: kv_unshare_upper requires >= 1 lower and >= 1 upper full_attention layer";
+          return false;
+        }
+        const uint64_t h_u64 = static_cast<uint64_t>(arch_.hidden_size);
+        const uint64_t kv_u64 =
+            static_cast<uint64_t>(arch_.full_kv_heads()) * static_cast<uint64_t>(arch_.global_head_dim);
+        for (int32_t ul : upper_full) {
+          const std::string pfx = "kv_unshare.l" + std::to_string(ul) + ".";
+          const auto* ka_tv = archive.find_tensor(pfx + "k_a");
+          const auto* kb_tv = archive.find_tensor(pfx + "k_b");
+          const auto* va_tv = archive.find_tensor(pfx + "v_a");
+          const auto* vb_tv = archive.find_tensor(pfx + "v_b");
+          if (!ka_tv || !kb_tv || !va_tv || !vb_tv) {
+            err = "Gemma4Engine: missing kv_unshare tensors for layer " + std::to_string(ul);
+            return false;
+          }
+          if (ka_tv->shape.size() != 2u || ka_tv->shape[0] == 0u || ka_tv->shape[1] != h_u64) {
+            err = "Gemma4Engine: " + pfx + "k_a shape mismatch";
+            return false;
+          }
+          const int32_t r = static_cast<int32_t>(ka_tv->shape[0]);
+          if (kv_unshare_rank_ == 0) kv_unshare_rank_ = r;
+          if (r != kv_unshare_rank_) {
+            err = "Gemma4Engine: inconsistent kv_unshare rank across upper full layers";
+            return false;
+          }
+          const uint64_t r_u64 = static_cast<uint64_t>(r);
+          if (kb_tv->shape.size() != 2u || kb_tv->shape[0] != kv_u64 || kb_tv->shape[1] != r_u64 ||
+              va_tv->shape.size() != 2u || va_tv->shape[0] != r_u64 || va_tv->shape[1] != h_u64 ||
+              vb_tv->shape.size() != 2u || vb_tv->shape[0] != kv_u64 || vb_tv->shape[1] != r_u64) {
+            err = "Gemma4Engine: " + pfx + "{k_b,v_a,v_b} shape mismatch";
+            return false;
+          }
+          std::vector<float> ka_v, kb_v, va_v, vb_v;
+          if (!ka_tv->read_f32(ka_v, err) || !kb_tv->read_f32(kb_v, err) ||
+              !va_tv->read_f32(va_v, err) || !vb_tv->read_f32(vb_v, err)) {
+            return false;
+          }
+          auto all_fin = [](const std::vector<float>& v) {
+            for (float x : v) {
+              if (!std::isfinite(x)) return false;
+            }
+            return true;
+          };
+          if (!all_fin(ka_v) || !all_fin(kb_v) || !all_fin(va_v) || !all_fin(vb_v)) {
+            err = "Gemma4Engine: " + pfx + "* contains non-finite values";
+            return false;
+          }
+          KvUnshareLayerWeights ulw{};
+          ulw.layer = ul;
+          if (!alloc_and_upload_f32(ka_v, ulw.k_a, err) ||
+              !alloc_and_upload_f32(kb_v, ulw.k_b, err) ||
+              !alloc_and_upload_f32(va_v, ulw.v_a, err) ||
+              !alloc_and_upload_f32(vb_v, ulw.v_b, err)) {
+            return false;
+          }
+          vram_.device_choice_bytes +=
+              (ka_v.size() + kb_v.size() + va_v.size() + vb_v.size()) * sizeof(float);
+          layers_[static_cast<size_t>(ul)].has_kv_unshare = true;
+          kv_unshare_layers_.push_back(std::move(ulw));
+        }
+        kv_unshare_active_ = true;
+      }
+    }
+
     // Allocate KV caches & per-slot scratch for C = max_slots.
     sliding_producers_ = arch_.sliding_producer_layers();
     full_producers_ = arch_.full_producer_layers();
+    if (kv_unshare_active_) {
+      for (const auto& u : kv_unshare_layers_) {
+        full_producers_.push_back(u.layer);
+      }
+    }
     layer_to_kv_idx_.assign(static_cast<size_t>(arch_.num_hidden_layers), -1);
     for (size_t k = 0; k < sliding_producers_.size(); ++k) {
       layer_to_kv_idx_[static_cast<size_t>(sliding_producers_[k])] = static_cast<int32_t>(k);
@@ -924,6 +1083,14 @@ class Gemma4Engine {
           !alloc_scratch_f32(static_cast<size_t>(h), sl.sc.loop_base, err) ||
           !alloc_scratch_f32(static_cast<size_t>(h), sl.sc.loop_in, err)) {
         return false;
+      }
+      if (kv_unshare_active_) {
+        if (!alloc_scratch_f32(static_cast<size_t>(max_m) * static_cast<size_t>(kv_unshare_rank_),
+                               sl.sc.kv_unshare_mid, err) ||
+            !alloc_scratch_f32(2u * static_cast<size_t>(max_m) * static_cast<size_t>(max_kv_dim),
+                               sl.sc.kv_unshare_tmp, err)) {
+          return false;
+        }
       }
 
       if (arch_.ple_dim > 0) {
@@ -1062,8 +1229,14 @@ class Gemma4Engine {
   [[nodiscard]] bool has_choice_span_xopt() const noexcept {
     return choice_span_.active && choice_span_.xopt_active;
   }
+  [[nodiscard]] bool has_choice_span_s15() const noexcept {
+    return choice_span_.active && choice_span_.s15_active;
+  }
+  [[nodiscard]] bool has_kv_unshare_upper() const noexcept { return kv_unshare_active_; }
+  [[nodiscard]] int32_t kv_unshare_rank() const noexcept { return kv_unshare_rank_; }
   [[nodiscard]] bool has_xval_num() const noexcept { return xval_num_.active; }
   [[nodiscard]] bool has_compare_facts() const noexcept { return compare_facts_on_; }
+  [[nodiscard]] bool has_compare_facts_tail() const noexcept { return compare_facts_tail_on_; }
   [[nodiscard]] const ChoiceSpanWeights& choice_span_weights() const noexcept {
     return choice_span_;
   }
@@ -1212,7 +1385,8 @@ class Gemma4Engine {
       size_t tail_k = 0u,
       const Gemma4ChoiceSpan* opt_spans = nullptr,
       size_t n_opt_spans = 0u,
-      size_t options_start = 0u) const {
+      size_t options_start = 0u,
+      std::vector<float>* out_h_opts = nullptr) const {
     if (!has_choice_lm_) {
       err = "Gemma4Engine::score_choice_letters: choice_lm.e_letters not present";
       return false;
@@ -1221,13 +1395,15 @@ class Gemma4Engine {
     const float cap = arch_.final_logit_softcapping;
     out_tau = choice_tau_;
     out_logits.fill(0.0f);
+    if (out_h_opts != nullptr) out_h_opts->clear();
     std::array<float, kMaxChoiceOptions> s_raw{};
     const bool use_span =
         (choice_span_.active && h_tail != nullptr && tail_k > 0u &&
          opt_spans != nullptr && n_opt_spans > 0u);
     if (use_span) {
       if (!score_choice_span_s_raw(choice_span_, h_tail, tail_k, h, opt_spans, n_opt_spans,
-                                   options_start, s_raw, err)) {
+                                   options_start, s_raw, err,
+                                   choice_span_.s15_active ? out_h_opts : nullptr)) {
         return false;
       }
       // Pure-span fallback when option count exceeds legacy [26, H] e_letters rows.
@@ -1257,6 +1433,44 @@ class Gemma4Engine {
     return true;
   }
 
+  // Apply `choice_span.v3` `[Options + S1.5 Thought Clauses]` cross-attention delta to
+  // `io_choice_logits` (which are stored divided by `choice_tau_`, matching `score_choice_letters`).
+  // Exact 0.00e+00 birth identity when `g_s15_span == 0.0f` or `n_thought == 0`.
+  [[nodiscard]] bool apply_choice_span_s15(
+      const std::vector<float>& h_opts,
+      size_t n_opts,
+      const std::vector<float>& h_thought,
+      size_t n_thought,
+      std::array<float, kMaxChoiceOptions>& io_choice_logits,
+      std::string& err) const {
+    if (!choice_span_.active || !choice_span_.s15_active || n_opts == 0u || n_thought == 0u) {
+      return true;
+    }
+    const size_t h = static_cast<size_t>(arch_.hidden_size);
+    if (h_opts.size() < n_opts * h || h_thought.size() < n_thought * h) {
+      err = "Gemma4Engine::apply_choice_span_s15: h_opts/h_thought buffer too small";
+      return false;
+    }
+    if (choice_span_.g_s15_span == 0.0f && n_opts <= choice_e_letters_rows_) {
+      return true;
+    }
+    std::array<float, kMaxChoiceOptions> s_s15{};
+    if (!score_choice_span_s15(choice_span_, h_opts.data(), n_opts, h_thought.data(),
+                               n_thought, arch_.hidden_size, s_s15, err)) {
+      return false;
+    }
+    if (n_opts > choice_e_letters_rows_) {
+      for (size_t c = 0u; c < n_opts; ++c) {
+        io_choice_logits[c] = s_s15[c] / choice_tau_;
+      }
+    } else {
+      for (size_t c = 0u; c < n_opts; ++c) {
+        io_choice_logits[c] += (choice_span_.g_s15_span * s_s15[c]) / choice_tau_;
+      }
+    }
+    return true;
+  }
+
   bool prefill_and_eval(
       int32_t slot,
       const uint32_t* token_ids,
@@ -1276,6 +1490,7 @@ class Gemma4Engine {
       size_t l14_pool_start = 0u,
       size_t l14_pool_end = 0u) {
     out.l14_mean_hidden.clear();
+    out.choice_span_h_opts.clear();
     if (!initialized_) {
       err = "Gemma4Engine: not initialized";
       return false;
@@ -1324,21 +1539,24 @@ class Gemma4Engine {
     // Validate optional `choice_span.v1` option spans and compute `options_start`.
     const bool use_span =
         (choice_span_.active && compute_choice && choice_spans != nullptr && n_choice_spans > 0u);
-    size_t options_start = n_tokens;
+    const size_t base_pos = static_cast<size_t>(sl.seq_len);
+    const size_t total_seq = base_pos + n_tokens;
+    size_t options_start = total_seq;
     if (use_span) {
       if (n_choice_spans > kMaxChoiceOptions) {
         err = "Gemma4Engine: choice_spans count exceeds " + std::to_string(kMaxChoiceOptions);
         return false;
       }
       for (size_t k = 0u; k < n_choice_spans; ++k) {
-        if (choice_spans[k].end <= choice_spans[k].start ||
-            choice_spans[k].end > n_tokens) {
+        if (choice_spans[k].start < base_pos ||
+            choice_spans[k].end <= choice_spans[k].start ||
+            choice_spans[k].end > total_seq) {
           err = "Gemma4Engine: invalid choice_span bounds";
           return false;
         }
         options_start = std::min<size_t>(options_start, choice_spans[k].start);
       }
-      const size_t tail_k = n_tokens - options_start;
+      const size_t tail_k = total_seq - options_start;
       const int32_t max_ring_tail = slot_ring_tokens_ - arch_.sliding_window + 1;
       if (max_ring_tail <= 0 || tail_k > static_cast<size_t>(max_ring_tail)) {
         err = "Gemma4Engine: choice_span tail_k exceeds sliding-window ring retention";
@@ -1389,7 +1607,8 @@ class Gemma4Engine {
                                   use_span ? h_span_tail.data() : nullptr, tk,
                                   use_span ? choice_spans : nullptr,
                                   use_span ? n_choice_spans : 0u,
-                                  use_span ? options_start : 0u)) {
+                                  use_span ? options_start : 0u,
+                                  use_span ? &out.choice_span_h_opts : nullptr)) {
           return false;
         }
       }
@@ -1406,7 +1625,7 @@ class Gemma4Engine {
     const int32_t h_sz = arch_.hidden_size;
     const int32_t n_l = arch_.num_hidden_layers;
     const int32_t ple_d = arch_.ple_dim;
-    const size_t tail_k_causal = use_span ? (n_tokens - options_start) : 0u;
+    const size_t tail_k_causal = use_span ? (total_seq - options_start) : 0u;
     std::vector<float> causal_h_mid;
     std::vector<float> causal_ple_mid;
     if (use_span && active_backend_ == Gemma4BackendKind::Cpu) {
@@ -1524,7 +1743,8 @@ class Gemma4Engine {
                                 have_span_tail ? tail_k_causal : 0u,
                                 have_span_tail ? choice_spans : nullptr,
                                 have_span_tail ? n_choice_spans : 0u,
-                                have_span_tail ? options_start : 0u)) {
+                                have_span_tail ? options_start : 0u,
+                                have_span_tail ? &out.choice_span_h_opts : nullptr)) {
         return false;
       }
     }
@@ -1729,9 +1949,18 @@ class Gemma4Engine {
     std::vector<float> k_norm;
   };
 
+  struct KvUnshareLayerWeights {
+    int32_t layer = -1;
+    Buffer k_a;  // [r, hidden_size] f32
+    Buffer k_b;  // [kv_dim, r] f32
+    Buffer v_a;  // [r, hidden_size] f32
+    Buffer v_b;  // [kv_dim, r] f32
+  };
+
   struct LayerWeights {
     bool is_full = false;
     bool is_kv_shared = false;
+    bool has_kv_unshare = false;
     bool k_eq_v = false;
     int32_t head_dim = 256;
     int32_t producer_layer = -1;
@@ -1771,6 +2000,8 @@ class Gemma4Engine {
     Buffer ple_gate;
     Buffer loop_base;
     Buffer loop_in;
+    Buffer kv_unshare_mid;
+    Buffer kv_unshare_tmp;
 #if ANNUL_HAS_GEMMA4_GPU_RT
     Buffer h2;
     Buffer q_norm;
@@ -2465,6 +2696,67 @@ class Gemma4Engine {
     }
   }
 
+  void cpu_write_kv_unshare_upper(
+      SlotState& sl,
+      std::vector<Buffer>& dst_full_pools,
+      int32_t M,
+      int32_t rope_pos_start,
+      int32_t kv_write_start) const {
+    if (!kv_unshare_active_ || kv_unshare_layers_.empty() || last_full_src_ < 0) return;
+    const auto& src_lw = layers_[static_cast<size_t>(last_full_src_)];
+    const int32_t h = arch_.hidden_size;
+    const int32_t n_kv = arch_.full_kv_heads();
+    const int32_t hd = src_lw.head_dim;
+    const int32_t kv_dim = n_kv * hd;
+    const int32_t r = kv_unshare_rank_;
+    const float eps = arch_.rms_norm_eps;
+    const float* x_ln = sl.sc.norm.f32();
+    const float* k_raw = sl.sc.k.f32();
+    const float* v_raw = sl.sc.v.f32();
+    const float* rope_cs = rope_full_buf_.f32();
+    float* mid = sl.sc.kv_unshare_mid.f32_mut();
+    float* k_out = sl.sc.kv_unshare_tmp.f32_mut();
+    float* v_out = k_out + static_cast<size_t>(M) * static_cast<size_t>(kv_dim);
+
+    auto f32_proj = [](const float* x, const float* w, float* y,
+                       int32_t rows, int32_t out_d, int32_t in_d) {
+      for (int32_t m = 0; m < rows; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(in_d);
+        float* yr = y + static_cast<size_t>(m) * static_cast<size_t>(out_d);
+        for (int32_t o = 0; o < out_d; ++o) {
+          const float* wr = w + static_cast<size_t>(o) * static_cast<size_t>(in_d);
+          double acc = 0.0;
+          for (int32_t i = 0; i < in_d; ++i) {
+            acc += static_cast<double>(xr[i]) * static_cast<double>(wr[i]);
+          }
+          yr[o] = static_cast<float>(acc);
+        }
+      }
+    };
+
+    const size_t n_kv_elems = static_cast<size_t>(M) * static_cast<size_t>(kv_dim);
+    for (const auto& u : kv_unshare_layers_) {
+      f32_proj(x_ln, u.k_a.f32(), mid, M, r, h);
+      f32_proj(mid, u.k_b.f32(), k_out, M, kv_dim, r);
+      for (size_t e = 0; e < n_kv_elems; ++e) k_out[e] += k_raw[e];
+      detail::rmsnorm_f32_host(k_out, src_lw.k_norm.bf16(), k_out, M * n_kv, hd, eps);
+      for (int32_t m = 0; m < M; ++m) {
+        detail::apply_rope_split_half_host(
+            k_out + static_cast<size_t>(m) * static_cast<size_t>(kv_dim),
+            n_kv, hd, rope_cs + static_cast<size_t>(rope_pos_start + m) * static_cast<size_t>(hd));
+      }
+
+      f32_proj(x_ln, u.v_a.f32(), mid, M, r, h);
+      f32_proj(mid, u.v_b.f32(), v_out, M, kv_dim, r);
+      for (size_t e = 0; e < n_kv_elems; ++e) v_out[e] += v_raw[e];
+      detail::rmsnorm_f32_host(v_out, nullptr, v_out, M * n_kv, hd, eps);
+
+      const int32_t u_kv_idx = layer_to_kv_idx_[static_cast<size_t>(u.layer)];
+      cpu_kv_write(dst_full_pools[static_cast<size_t>(u_kv_idx)], full_page_layout_,
+                   k_out, v_out, M, kv_write_start, /*ring=*/0);
+    }
+  }
+
   void cpu_run_layer(
       SlotState& sl,
       int32_t layer_idx,
@@ -2506,13 +2798,18 @@ class Gemma4Engine {
           rope_cs + static_cast<size_t>(pos_start + m) * hd);
     }
 
-    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t prod_layer =
+        (lw.is_kv_shared && !lw.has_kv_unshare) ? lw.producer_layer : layer_idx;
     const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
     Buffer& kv_pool = lw.is_full ? sl.full_pools[static_cast<size_t>(kv_idx)]
                                  : sl.slide_pools[static_cast<size_t>(kv_idx)];
 
     if (!lw.is_kv_shared && !skip_kv_write) {
       cpu_linear(sl.sc.norm, lw.k_proj, sl.sc.k, M);
+      cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, M);
+      if (kv_unshare_active_ && layer_idx == last_full_src_) {
+        cpu_write_kv_unshare_upper(sl, sl.full_pools, M, pos_start, pos_start);
+      }
       detail::rmsnorm_f32_host(
           sl.sc.k.f32(), lw.k_norm.bf16(), sl.sc.k.f32_mut(), M * n_kv, hd, eps);
       for (int32_t m = 0; m < M; ++m) {
@@ -2522,7 +2819,6 @@ class Gemma4Engine {
             hd,
             rope_cs + static_cast<size_t>(pos_start + m) * hd);
       }
-      cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, M);
       detail::rmsnorm_f32_host(
           sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), M * n_kv, hd, eps);
       cpu_kv_write(kv_pool, layout, sl.sc.k.f32(), sl.sc.v.f32(), M, pos_start, ring);
@@ -2892,7 +3188,8 @@ class Gemma4Engine {
           n_q, hd, rope_cs + static_cast<size_t>(abs_pos_start + m) * hd);
     }
 
-    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t prod_layer =
+        (lw.is_kv_shared && !lw.has_kv_unshare) ? lw.producer_layer : layer_idx;
     const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
     const Buffer* pfx_pool = nullptr;
     if (prefix_len > 0) {
@@ -2904,6 +3201,10 @@ class Gemma4Engine {
 
     if (!lw.is_kv_shared) {
       cpu_linear(sl.sc.norm, lw.k_proj, sl.sc.k, M);
+      cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, M);
+      if (kv_unshare_active_ && layer_idx == last_full_src_) {
+        cpu_write_kv_unshare_upper(sl, tail_full_pools, M, abs_pos_start, tail_local_start);
+      }
       detail::rmsnorm_f32_host(
           sl.sc.k.f32(), lw.k_norm.bf16(), sl.sc.k.f32_mut(), M * n_kv, hd, eps);
       for (int32_t m = 0; m < M; ++m) {
@@ -2911,7 +3212,6 @@ class Gemma4Engine {
             sl.sc.k.f32_mut() + static_cast<size_t>(m) * n_kv * hd,
             n_kv, hd, rope_cs + static_cast<size_t>(abs_pos_start + m) * hd);
       }
-      cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, M);
       detail::rmsnorm_f32_host(
           sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), M * n_kv, hd, eps);
       cpu_kv_write(tail_pool, layout, sl.sc.k.f32(), sl.sc.v.f32(), M, tail_local_start, 0);
@@ -3279,7 +3579,8 @@ class Gemma4Engine {
       return false;
     }
 
-    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t prod_layer =
+        (lw.is_kv_shared && !lw.has_kv_unshare) ? lw.producer_layer : layer_idx;
     const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
     const Buffer& kv_pool = lw.is_full ? sl.full_pools[static_cast<size_t>(kv_idx)]
                                        : sl.slide_pools[static_cast<size_t>(kv_idx)];
@@ -3584,6 +3885,78 @@ class Gemma4Engine {
     return true;
   }
 
+  bool vk_write_kv_unshare_upper(
+      const kps::keel::gemma4_vulkan::VulkanBuffer& x_ln_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& k_raw_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& v_raw_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& mid_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& tmp_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& k_norm_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& v_norm_buf,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& pos_buf,
+      const std::function<const kps::keel::gemma4_vulkan::VulkanBuffer&(int32_t)>& get_dst_k,
+      const std::function<const kps::keel::gemma4_vulkan::VulkanBuffer&(int32_t)>& get_dst_v,
+      int32_t M,
+      uint32_t kv_write_start,
+      bool& in_batch,
+      uint32_t& batch_ops,
+      std::string& err) const {
+    if (!kv_unshare_active_ || kv_unshare_layers_.empty() || last_full_src_ < 0) return true;
+    using kps::keel::gemma4_vulkan::ElementwiseMode;
+    using kps::keel::gemma4_vulkan::GemmDtype;
+    using kps::keel::gemma4_vulkan::RmsNormMode;
+    using kps::keel::gemma4_vulkan::RopeMode;
+
+    const auto& src_lw = layers_[static_cast<size_t>(last_full_src_)];
+    const uint32_t um = static_cast<uint32_t>(M);
+    const uint32_t uh = static_cast<uint32_t>(arch_.hidden_size);
+    const uint32_t ur = static_cast<uint32_t>(kv_unshare_rank_);
+    const uint32_t n_kv = static_cast<uint32_t>(arch_.full_kv_heads());
+    const uint32_t hd = static_cast<uint32_t>(src_lw.head_dim);
+    const uint32_t kv_dim = n_kv * hd;
+    const uint32_t mkv = um * kv_dim;
+    const float eps = arch_.rms_norm_eps;
+    const float theta = arch_.full_rope.theta;
+    const float p_rot = arch_.full_rope.partial_rotary_factor;
+    const uint32_t rot_dim =
+        static_cast<uint32_t>(std::max(2, static_cast<int32_t>(std::lround(src_lw.head_dim * p_rot))));
+
+    if (!vk_ensure_batch(in_batch, batch_ops,
+                         static_cast<uint32_t>(kv_unshare_layers_.size() * 12u), err)) {
+      return false;
+    }
+    for (const auto& u : kv_unshare_layers_) {
+      const int32_t u_kv_idx = layer_to_kv_idx_[static_cast<size_t>(u.layer)];
+      const auto& dst_k = get_dst_k(u_kv_idx);
+      const auto& dst_v = get_dst_v(u_kv_idx);
+      // K^(u) = RoPE(RMSNorm(K_raw + (x_ln @ k_a^T) @ k_b^T, w_k_norm^(src))) -> tmp_buf
+      if (!gpu_rt_->dispatch_gemm(u.k_a.vk_buf, x_ln_buf, nullptr, mid_buf, ur, uh, um,
+                                  GemmDtype::F32, ur, err) ||
+          !gpu_rt_->dispatch_gemm(u.k_b.vk_buf, mid_buf, nullptr, tmp_buf, kv_dim, ur, um,
+                                  GemmDtype::F32, kv_dim, err) ||
+          !gpu_rt_->dispatch_elementwise(k_raw_buf, &tmp_buf, k_norm_buf, mkv,
+                                         ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err) ||
+          !gpu_rt_->dispatch_rmsnorm(k_norm_buf, &src_lw.k_norm.vk_buf, tmp_buf, um * n_kv, hd,
+                                     RmsNormMode::ScaledBF16, eps, err) ||
+          !gpu_rt_->dispatch_rope(tmp_buf, pos_buf, um, n_kv, hd, rot_dim, RopeMode::Proportional,
+                                  theta, err) ||
+          // V^(u) = RMSNorm(V_raw + (x_ln @ v_a^T) @ v_b^T) -> k_norm_buf
+          !gpu_rt_->dispatch_gemm(u.v_a.vk_buf, x_ln_buf, nullptr, mid_buf, ur, uh, um,
+                                  GemmDtype::F32, ur, err) ||
+          !gpu_rt_->dispatch_gemm(u.v_b.vk_buf, mid_buf, nullptr, k_norm_buf, kv_dim, ur, um,
+                                  GemmDtype::F32, kv_dim, err) ||
+          !gpu_rt_->dispatch_elementwise(v_raw_buf, &k_norm_buf, v_norm_buf, mkv,
+                                         ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err) ||
+          !gpu_rt_->dispatch_rmsnorm(v_norm_buf, nullptr, k_norm_buf, um * n_kv, hd,
+                                     RmsNormMode::Unscaled, eps, err) ||
+          !gpu_rt_->dispatch_kv_write_fp16(tmp_buf, k_norm_buf, dst_k, dst_v, um, n_kv, hd,
+                                           kv_write_start, 0u, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool vk_run_layer(
       SlotState& sl,
       int32_t layer_idx,
@@ -3660,7 +4033,8 @@ class Gemma4Engine {
       return false;
     }
 
-    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t prod_layer =
+        (lw.is_kv_shared && !lw.has_kv_unshare) ? lw.producer_layer : layer_idx;
     const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
     const auto& kv_k = lw.is_full ? sl.vk_full_k[static_cast<size_t>(kv_idx)].vk_buf
                                   : sl.vk_slide_k[static_cast<size_t>(kv_idx)].vk_buf;
@@ -3687,6 +4061,17 @@ class Gemma4Engine {
                                               static_cast<uint32_t>(hd),
                                               static_cast<uint32_t>(pos_start), ring, err)) {
         return false;
+      }
+      if (kv_unshare_active_ && layer_idx == last_full_src_) {
+        if (!vk_write_kv_unshare_upper(
+                sl.sc.norm.vk_buf, sl.sc.k.vk_buf, sl.sc.v.vk_buf,
+                sl.sc.kv_unshare_mid.vk_buf, sl.sc.kv_unshare_tmp.vk_buf,
+                sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf, pos_buf,
+                [&](int32_t kvi) -> const auto& { return sl.vk_full_k[static_cast<size_t>(kvi)].vk_buf; },
+                [&](int32_t kvi) -> const auto& { return sl.vk_full_v[static_cast<size_t>(kvi)].vk_buf; },
+                M, static_cast<uint32_t>(pos_start), in_batch, batch_ops, err)) {
+          return false;
+        }
       }
     }
 
@@ -4003,8 +4388,21 @@ class Gemma4Engine {
                 !gpu_rt_->dispatch_kv_write_fp16(sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf,
                                                  kv_k, kv_v, um, static_cast<uint32_t>(n_kv_full),
                                                  static_cast<uint32_t>(hd),
-                                                 static_cast<uint32_t>(c), 0u, err) ||
-                !gpu_rt_->end_and_submit(err)) {
+                                                 static_cast<uint32_t>(c), 0u, err)) {
+              return false;
+            }
+            if (kv_unshare_active_ && i == last_full_src_) {
+              if (!vk_write_kv_unshare_upper(
+                      sl.sc.norm.vk_buf, sl.sc.k.vk_buf, sl.sc.v.vk_buf,
+                      sl.sc.kv_unshare_mid.vk_buf, sl.sc.kv_unshare_tmp.vk_buf,
+                      sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf, sl.sc.vk_pos_buf.vk_buf,
+                      [&](int32_t kvi) -> const auto& { return sl.vk_full_k[static_cast<size_t>(kvi)].vk_buf; },
+                      [&](int32_t kvi) -> const auto& { return sl.vk_full_v[static_cast<size_t>(kvi)].vk_buf; },
+                      cur_m, static_cast<uint32_t>(c), in_b, b_ops, err)) {
+                return false;
+              }
+            }
+            if (in_b && !gpu_rt_->end_and_submit(err)) {
               return false;
             }
           }
@@ -4239,6 +4637,10 @@ class Gemma4Engine {
           detail::rmsnorm_f32_host(sl.sc.h.f32(), lw.input_ln.bf16(), sl.sc.norm.f32_mut(),
                                    cur_m, h, eps);
           cpu_linear(sl.sc.norm, lw.k_proj, sl.sc.k, cur_m);
+          cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, cur_m);
+          if (kv_unshare_active_ && i == last_full_src_) {
+            cpu_write_kv_unshare_upper(sl, sl.full_pools, cur_m, c, c);
+          }
           detail::rmsnorm_f32_host(sl.sc.k.f32(), lw.k_norm.bf16(), sl.sc.k.f32_mut(),
                                    cur_m * n_kv_full, hd, eps);
           for (int32_t m = 0; m < cur_m; ++m) {
@@ -4246,7 +4648,6 @@ class Gemma4Engine {
                 sl.sc.k.f32_mut() + static_cast<size_t>(m) * n_kv_full * hd, n_kv_full, hd,
                 rope_cs + static_cast<size_t>(c + m) * hd);
           }
-          cpu_linear(sl.sc.norm, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v, cur_m);
           detail::rmsnorm_f32_host(sl.sc.v.f32(), nullptr, sl.sc.v.f32_mut(), cur_m * n_kv_full, hd,
                                    eps);
           cpu_kv_write(kv_pool, full_page_layout_, sl.sc.k.f32(), sl.sc.v.f32(), cur_m, c, 0);
@@ -4747,6 +5148,8 @@ class Gemma4Engine {
     kps::keel::gemma4_vulkan::VulkanBuffer gate_act;
     kps::keel::gemma4_vulkan::VulkanBuffer proj;
     kps::keel::gemma4_vulkan::VulkanBuffer proj_norm;
+    kps::keel::gemma4_vulkan::VulkanBuffer kv_unshare_mid;
+    kps::keel::gemma4_vulkan::VulkanBuffer kv_unshare_tmp;
     kps::keel::gemma4_vulkan::VulkanBuffer ple_ctx;
     kps::keel::gemma4_vulkan::VulkanBuffer ple_tok;
     kps::keel::gemma4_vulkan::VulkanBuffer ple_tmp;
@@ -4792,6 +5195,8 @@ class Gemma4Engine {
       fb(vk_tail_ws_.gate_act);
       fb(vk_tail_ws_.proj);
       fb(vk_tail_ws_.proj_norm);
+      fb(vk_tail_ws_.kv_unshare_mid);
+      fb(vk_tail_ws_.kv_unshare_tmp);
       fb(vk_tail_ws_.ple_ctx);
       fb(vk_tail_ws_.ple_tok);
       fb(vk_tail_ws_.ple_tmp);
@@ -4864,6 +5269,10 @@ class Gemma4Engine {
       ws.gate_act = sc.gate_act.vk_buf;
       ws.proj = sc.proj.vk_buf;
       ws.proj_norm = sc.proj_norm.vk_buf;
+      if (kv_unshare_active_) {
+        ws.kv_unshare_mid = sc.kv_unshare_mid.vk_buf;
+        ws.kv_unshare_tmp = sc.kv_unshare_tmp.vk_buf;
+      }
       ws.zero_buf = scratch_zero_.vk_buf;
       if (ple_d > 0) {
         ws.ple_ctx = sc.ple_ctx.vk_buf;
@@ -4907,6 +5316,13 @@ class Gemma4Engine {
            alloc_hv(static_cast<size_t>(cm) * sizeof(TailAttnMeta), ws.meta_buf) &&
            alloc_hv(static_cast<size_t>(um) * sizeof(uint32_t), ws.fin_idx_buf) &&
            alloc_hv(static_cast<size_t>(um) * sizeof(uint32_t), ws.seq_idx_buf);
+
+      if (ok && kv_unshare_active_) {
+        ok = alloc_dev(static_cast<size_t>(cm) * static_cast<size_t>(kv_unshare_rank_) * sizeof(float),
+                       ws.kv_unshare_mid) &&
+             alloc_dev(static_cast<size_t>(cm) * static_cast<size_t>(max_kv) * sizeof(float),
+                       ws.kv_unshare_tmp);
+      }
 
       size_t zero_elems = static_cast<size_t>(cm) * static_cast<size_t>(h);
       if (ok && ple_d > 0) {
@@ -5022,7 +5438,8 @@ class Gemma4Engine {
       return false;
     }
 
-    const int32_t prod_layer = lw.is_kv_shared ? lw.producer_layer : layer_idx;
+    const int32_t prod_layer =
+        (lw.is_kv_shared && !lw.has_kv_unshare) ? lw.producer_layer : layer_idx;
     const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
     const auto& tail_k = lw.is_full ? ws.tail_full_k[static_cast<size_t>(kv_idx)]
                                     : ws.tail_slide_k[static_cast<size_t>(kv_idx)];
@@ -5054,6 +5471,16 @@ class Gemma4Engine {
                                            static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd),
                                            tail_kv_write_start, 0u, err)) {
         return false;
+      }
+      if (kv_unshare_active_ && layer_idx == last_full_src_) {
+        if (!vk_write_kv_unshare_upper(
+                ws.norm, ws.k, ws.v, ws.kv_unshare_mid, ws.kv_unshare_tmp,
+                ws.k_norm, ws.v_norm, pos_buf,
+                [&](int32_t kvi) -> const auto& { return ws.tail_full_k[static_cast<size_t>(kvi)]; },
+                [&](int32_t kvi) -> const auto& { return ws.tail_full_v[static_cast<size_t>(kvi)]; },
+                M, tail_kv_write_start, in_batch, batch_ops, err)) {
+          return false;
+        }
       }
     }
 
@@ -5770,6 +6197,11 @@ class Gemma4Engine {
   ChoiceSpanWeights choice_span_{};
   XvalNumWeights xval_num_{};
   bool compare_facts_on_ = false;
+  bool compare_facts_tail_on_ = false;
+  bool kv_unshare_active_ = false;
+  int32_t kv_unshare_rank_ = 0;
+  int32_t last_full_src_ = -1;
+  std::vector<KvUnshareLayerWeights> kv_unshare_layers_;
   std::vector<int32_t> engram_canon_id_;
 
   std::vector<LayerWeights> layers_;
