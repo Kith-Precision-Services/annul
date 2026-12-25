@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -297,6 +298,24 @@ inline void scatter_pp_taps_rows(
                   dr + static_cast<size_t>(gi) * row_d);
     }
   }
+}
+
+// Returns true iff a batched PP decode cohort needs cross-stage DFlash-2 tap
+// transport. Stage N-1 only commits ResumeSampled taps when every slot in the
+// microbatch is DFlash-2 synced, so skipping tap capture and /dev/shm bounces
+// whenever any peer is unsynced (or DFlash-2 / resume_sampled is off) is
+// lossless and avoids per-step D2H/H2D stalls on plain high-concurrency waves.
+template <typename SyncedFn>
+[[nodiscard]] inline bool pp_cohort_wants_resume_taps(
+    bool has_dflash2,
+    bool resume_sampled,
+    std::span<const int32_t> cohort_sids,
+    SyncedFn&& is_slot_synced) noexcept {
+  if (!has_dflash2 || !resume_sampled || cohort_sids.empty()) return false;
+  for (int32_t sid : cohort_sids) {
+    if (!is_slot_synced(sid)) return false;
+  }
+  return true;
 }
 
 }  // namespace kps::keel::muse_pp
