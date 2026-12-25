@@ -6193,3 +6193,460 @@ kernel void k_ncm_fitq2_moe_grouped(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// ---------------------------------------------------------------------------
+// 13. Pixtral BF16 Vision Tower Kernels (NemoChonk-Nano 30L ViT + 2x2 Merge)
+//     Clean-room Apache-2.0 Metal port matching pixtral_vision_kernels.hpp ABI.
+//     Reuses k_muse_vis_bf16_wmma64 from metal_muse.metal for all linear ops.
+// ---------------------------------------------------------------------------
+
+constant float kPixAttnLog2E = 1.4426950408889634074f;
+
+inline float pix_gelu_tanh(float x) {
+  if (x > 10.0f) return x;
+  if (x < -10.0f) return 0.0f;
+  const float x3 = x * x * x;
+  return 0.5f * x * (1.0f + precise::tanh(0.79788456080286535588f * (x + 0.044715f * x3)));
+}
+
+inline float pix_rmsnorm_inv256(
+    float local_sq,
+    int D,
+    float eps,
+    threadgroup float* s_sq,
+    uint lane,
+    uint sg) {
+  const float total_sq = metal_tg_sum256(local_sq, s_sq, lane, sg);
+  return rsqrt(total_sq / float(D) + eps);
+}
+
+inline float pix_half_simd_max(float v) {
+  v = max(v, simd_shuffle_xor(v, 8u));
+  v = max(v, simd_shuffle_xor(v, 4u));
+  v = max(v, simd_shuffle_xor(v, 2u));
+  v = max(v, simd_shuffle_xor(v, 1u));
+  return v;
+}
+
+inline float pix_half_simd_sum(float v) {
+  v += simd_shuffle_xor(v, 8u);
+  v += simd_shuffle_xor(v, 4u);
+  v += simd_shuffle_xor(v, 2u);
+  v += simd_shuffle_xor(v, 1u);
+  return v;
+}
+
+struct PixtralRmsnormBf16Args {
+  device float*        in_f32;
+  device const float*  add_f32;
+  device const ushort* norm_w;
+  device ushort*       out_bf16;
+  int                  S;
+  int                  D;
+  float                eps;
+  int                  write_in_f32;
+};
+
+// 1. Row-wise RMSNorm (BF16 weight, no bias) with optional residual add and
+//    optional in-place FP32 scaled writeback. Grid: (S, 1, 1), Block: (256, 1, 1).
+kernel void k_pixtral_rmsnorm_bf16(
+    constant PixtralRmsnormBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r = int(tgid.x);
+  if (r >= a.S) return;
+
+  device float* xrow = a.in_f32 + ulong(r) * ulong(a.D);
+  device const float* arow =
+      (a.add_f32 != nullptr) ? (a.add_f32 + ulong(r) * ulong(a.D)) : nullptr;
+  device ushort* yrow =
+      (a.out_bf16 != nullptr) ? (a.out_bf16 + ulong(r) * ulong(a.D)) : nullptr;
+
+  threadgroup float s_sq[8];
+  float local_sq = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    float x = xrow[c];
+    if (arow != nullptr) {
+      x += arow[c];
+      xrow[c] = x;
+    }
+    local_sq = fma(x, x, local_sq);
+  }
+  const float inv_rms = pix_rmsnorm_inv256(local_sq, a.D, a.eps, s_sq, lane, sg);
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float y = xrow[c] * inv_rms * bf16_to_f32(a.norm_w[c]);
+    if (a.write_in_f32 != 0) xrow[c] = y;
+    if (yrow != nullptr) yrow[c] = f32_to_bf16(y);
+  }
+}
+
+struct PixtralAttnHd128Args {
+  device const float* q_f32;
+  device const float* k_f32;
+  device const float* v_f32;
+  device ushort*      out_bf16;
+  int                 S;
+  int                 H;
+  float               scale;
+};
+
+// 2. Bidirectional Full FlashAttention for head_dim = 128 (BR=32, BC=16).
+//    Under __HAVE_BFLOAT__ (MSL 3.1+, Apple7-10), uses simdgroup_bfloat8x8 ->
+//    simdgroup_float8x8 with exact FP32 online-softmax accumulation in sO[32][128]
+//    (31,744 bytes TG SRAM <= 32 KiB). Falls back to blocked FP32 scalar attention
+//    when __HAVE_BFLOAT__ is unavailable.
+//    Grid: (ceil(S / 32), H, 1), Block: (128, 1, 1).
+kernel void k_pixtral_attn_hd128_f32(
+    constant PixtralAttnHd128Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  constexpr int kHd = 128;
+  constexpr int kBr = 32;
+  constexpr int kBc = 16;
+
+  const int h = int(tgid.y);
+  const int q_base = int(tgid.x) * kBr;
+  if (h >= a.H || q_base >= a.S) return;
+
+  const int row_stride = a.H * kHd;
+  const int h_off = h * kHd;
+  const int q_cnt = min(kBr, a.S - q_base);
+
+#if defined(__HAVE_BFLOAT__)
+  // Total TG SRAM: 8192 + 4096 + 2048 + 1024 + 16384 = 31,744 bytes.
+  alignas(16) threadgroup bfloat sQ[kBr][kHd];
+  alignas(16) threadgroup bfloat sKV[kBc][kHd];
+  alignas(16) threadgroup float  sP[kBr][kBc];
+  alignas(16) threadgroup bfloat sPb[kBr][kBc];
+  alignas(16) threadgroup float  sO[kBr][kHd];
+
+  const bfloat bf_zero = as_type<bfloat>(ushort(0u));
+  const int sg_q_off = int(sg) * 8;
+  const int q_elems = kBr * kHd;    // 4096 -> 32 elems/thread
+  const int kv_elems = kBc * kHd;   // 2048 -> 16 elems/thread
+
+  for (int idx = int(tid); idx < q_elems; idx += 128) {
+    const int r = idx >> 7;
+    const int d = idx & 127;
+    sO[r][d] = 0.0f;
+    if (r < q_cnt) {
+      const ulong goff = ulong(q_base + r) * ulong(row_stride) + ulong(h_off + d);
+      sQ[r][d] = bfloat(a.q_f32[goff] * a.scale);
+    } else {
+      sQ[r][d] = bf_zero;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Half-simd row pairing: lane>>4 picks even/odd row, lane&15 covers all 16 K cols.
+  const int row_hi = int(lane >> 4u);
+  const int c_loc = int(lane & 15u);
+  float m_run[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+  float l_run[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int k0 = 0; k0 < a.S; k0 += kBc) {
+    const int k_cnt = min(kBc, a.S - k0);
+    // 1. Load K tile [16, 128] into sKV.
+    for (int idx = int(tid); idx < kv_elems; idx += 128) {
+      const int r = idx >> 7;
+      const int d = idx & 127;
+      if (r < k_cnt) {
+        const ulong goff = ulong(k0 + r) * ulong(row_stride) + ulong(h_off + d);
+        sKV[r][d] = bfloat(a.k_f32[goff]);
+      } else {
+        sKV[r][d] = bf_zero;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. S[8, 16] = Q[sg_q_off..+7, :] @ K^T via simdgroup_bfloat8x8 -> float8x8.
+    simdgroup_float8x8 sc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 sc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int hb = 0; hb < 16; ++hb) {
+      simdgroup_bfloat8x8 fq, fk0, fk1;
+      simdgroup_load(fq, &sQ[sg_q_off][hb * 8], kHd, ulong2(0, 0), false);
+      simdgroup_load(fk0, &sKV[0][hb * 8], kHd, ulong2(0, 0), true);
+      simdgroup_load(fk1, &sKV[8][hb * 8], kHd, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(sc0, fq, fk0, sc0);
+      simdgroup_multiply_accumulate(sc1, fq, fk1, sc1);
+    }
+    simdgroup_store(sc0, &sP[sg_q_off][0], kBc, ulong2(0, 0), false);
+    simdgroup_store(sc1, &sP[sg_q_off][8], kBc, ulong2(0, 0), false);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Per-row online softmax (4 pairs x 2 rows per simdgroup).
+#pragma unroll
+    for (int rp = 0; rp < 4; ++rp) {
+      const int r_loc = rp * 2 + row_hi;
+      const float sc_val = (c_loc < k_cnt) ? sP[sg_q_off + r_loc][c_loc] : -1e30f;
+      const float m_tile = pix_half_simd_max(sc_val);
+      const float m_new = max(m_run[rp], m_tile);
+      const float alpha = exp2((m_run[rp] - m_new) * kPixAttnLog2E);
+      const float p = (c_loc < k_cnt) ? exp2((sc_val - m_new) * kPixAttnLog2E) : 0.0f;
+      l_run[rp] = l_run[rp] * alpha + pix_half_simd_sum(p);
+      m_run[rp] = m_new;
+      sPb[sg_q_off + r_loc][c_loc] = bfloat(p);
+      if (alpha != 1.0f) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          sO[sg_q_off + r_loc][c_loc + j * 16] *= alpha;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Load V tile [16, 128] into sKV.
+    for (int idx = int(tid); idx < kv_elems; idx += 128) {
+      const int r = idx >> 7;
+      const int d = idx & 127;
+      if (r < k_cnt) {
+        const ulong goff = ulong(k0 + r) * ulong(row_stride) + ulong(h_off + d);
+        sKV[r][d] = bfloat(a.v_f32[goff]);
+      } else {
+        sKV[r][d] = bf_zero;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 5. O[sg_q_off..+7, :] += P[sg_q_off..+7, 0..15] @ V[0..15, :].
+    simdgroup_bfloat8x8 fp0, fp1;
+    simdgroup_load(fp0, &sPb[sg_q_off][0], kBc, ulong2(0, 0), false);
+    simdgroup_load(fp1, &sPb[sg_q_off][8], kBc, ulong2(0, 0), false);
+    for (int hb = 0; hb < 16; ++hb) {
+      simdgroup_float8x8 o_tile;
+      simdgroup_bfloat8x8 fv0, fv1;
+      simdgroup_load(o_tile, &sO[sg_q_off][hb * 8], kHd, ulong2(0, 0), false);
+      simdgroup_load(fv0, &sKV[0][hb * 8], kHd, ulong2(0, 0), false);
+      simdgroup_load(fv1, &sKV[8][hb * 8], kHd, ulong2(0, 0), false);
+      simdgroup_multiply_accumulate(o_tile, fp0, fv0, o_tile);
+      simdgroup_multiply_accumulate(o_tile, fp1, fv1, o_tile);
+      simdgroup_store(o_tile, &sO[sg_q_off][hb * 8], kHd, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // 6. Normalize sO by l_run and write BF16 output.
+#pragma unroll
+  for (int rp = 0; rp < 4; ++rp) {
+    const int r_loc = rp * 2 + row_hi;
+    const int q_idx = q_base + sg_q_off + r_loc;
+    if (q_idx >= a.S) continue;
+    const float inv_l = (l_run[rp] > 0.0f) ? (1.0f / l_run[rp]) : 0.0f;
+    device ushort* op = a.out_bf16 + ulong(q_idx) * ulong(row_stride) + ulong(h_off);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int d = c_loc + j * 16;
+      op[d] = f32_to_bf16(sO[sg_q_off + r_loc][d] * inv_l);
+    }
+  }
+#else
+  // Fallback when __HAVE_BFLOAT__ is unavailable: process 32 Q rows in 8x4 passes.
+  threadgroup float sK[kBc][kHd + 4];
+  threadgroup float sV[kBc][kHd + 4];
+
+  for (int grp = 0; grp < kBr; grp += 4) {
+    if (q_base + grp >= a.S) break;
+    const int q_idx = q_base + grp + int(sg);
+    const bool q_valid = (q_idx < a.S);
+
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (q_valid) {
+      device const float* qp = a.q_f32 + ulong(q_idx) * ulong(row_stride) + ulong(h_off);
+      for (int j = 0; j < 4; ++j) q_reg[j] = qp[int(lane) + j * 32] * a.scale;
+    }
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    for (int k0 = 0; k0 < a.S; k0 += kBc) {
+      const int k_cnt = min(kBc, a.S - k0);
+      for (int idx = int(tid); idx < kBc * kHd; idx += 128) {
+        const int r = idx >> 7;
+        const int d = idx & 127;
+        if (r < k_cnt) {
+          const ulong goff = ulong(k0 + r) * ulong(row_stride) + ulong(h_off + d);
+          sK[r][d] = a.k_f32[goff];
+          sV[r][d] = a.v_f32[goff];
+        } else {
+          sK[r][d] = 0.0f;
+          sV[r][d] = 0.0f;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (q_valid) {
+        float scores[kBc];
+        float m_tile = -1e30f;
+        for (int r = 0; r < k_cnt; ++r) {
+          float dot = 0.0f;
+          for (int j = 0; j < 4; ++j) dot = fma(q_reg[j], sK[r][int(lane) + j * 32], dot);
+          const float sc = simd_sum(dot);
+          scores[r] = sc;
+          m_tile = max(m_tile, sc);
+        }
+        const float m_new = max(m_run, m_tile);
+        const float alpha = exp2((m_run - m_new) * kPixAttnLog2E);
+        l_run *= alpha;
+        for (int j = 0; j < 4; ++j) o_acc[j] *= alpha;
+        m_run = m_new;
+        float p_sum = 0.0f;
+        for (int rr = 0; rr < k_cnt; ++rr) {
+          const float p = exp2((scores[rr] - m_new) * kPixAttnLog2E);
+          p_sum += p;
+          for (int j = 0; j < 4; ++j) o_acc[j] = fma(p, sV[rr][int(lane) + j * 32], o_acc[j]);
+        }
+        l_run += p_sum;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (q_valid) {
+      const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+      device ushort* op = a.out_bf16 + ulong(q_idx) * ulong(row_stride) + ulong(h_off);
+      for (int j = 0; j < 4; ++j) op[int(lane) + j * 32] = f32_to_bf16(o_acc[j] * inv_l);
+    }
+  }
+#endif
+}
+
+struct PixtralSwigluBf16Args {
+  device const float* gate_f32;
+  device const float* up_f32;
+  device ushort*      out_bf16;
+  int                 n_elems;
+};
+
+// 3. Fused SwiGLU -> BF16. Grid: (ceil(n / 256), 1, 1), Block: (256, 1, 1).
+kernel void k_pixtral_swiglu_bf16(
+    constant PixtralSwigluBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x) * 256 + int(tid);
+  if (i >= a.n_elems) return;
+  a.out_bf16[i] = f32_to_bf16(ncm_silu(a.gate_f32[i]) * a.up_f32[i]);
+}
+
+struct PixtralGeluTanhBf16Args {
+  device const float* in_f32;
+  device ushort*      out_bf16;
+  int                 n_elems;
+};
+
+// 4. GELU(tanh) -> BF16 for Pixtral projector MLP.
+//    Grid: (ceil(n / 256), 1, 1), Block: (256, 1, 1).
+kernel void k_pixtral_gelu_tanh_bf16(
+    constant PixtralGeluTanhBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x) * 256 + int(tid);
+  if (i >= a.n_elems) return;
+  a.out_bf16[i] = f32_to_bf16(pix_gelu_tanh(a.in_f32[i]));
+}
+
+struct PixtralPatchMergeBf16Args {
+  device const float*  hidden_f32;
+  device const int*    src_idx;
+  device const ushort* norm_w;
+  device ushort*       out_merged_bf16;
+  int                  N_merged;
+  int                  D;
+  float                eps;
+};
+
+// 5. Fused pre_mm_projector_norm (RMSNorm) + 2x2 Spatial Patch Merge (F.unfold).
+//    Grid: (N_merged, 4, 1), Block: (256, 1, 1).
+kernel void k_pixtral_patch_merge_bf16(
+    constant PixtralPatchMergeBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  const int k = int(tgid.y);
+  if (m >= a.N_merged || k >= 4) return;
+  const int src_row = a.src_idx[m * 4 + k];
+
+  device const float* xrow = a.hidden_f32 + ulong(src_row) * ulong(a.D);
+  device ushort* yrow = a.out_merged_bf16 + ulong(m) * ulong(a.D * 4);
+
+  threadgroup float s_sq[8];
+  float local_sq = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float x = xrow[c];
+    local_sq = fma(x, x, local_sq);
+  }
+  const float inv_rms = pix_rmsnorm_inv256(local_sq, a.D, a.eps, s_sq, lane, sg);
+  for (int c = int(tid); c < a.D; c += 256) {
+    yrow[c * 4 + k] = f32_to_bf16(xrow[c] * inv_rms * bf16_to_f32(a.norm_w[c]));
+  }
+}
+
+struct NcScatterEmbedsStreamsF32Args {
+  device const float* src_embeds;
+  device const int*   dst_rows;
+  device float*       streams;
+  int                 n_rows;
+  int                 D;
+  int                 num_streams;
+};
+
+// 6. Scatter projected vision embeddings into all wide-residual streams [M, S, D].
+//    Grid: (n_rows, 1, 1), Block: (256, 1, 1).
+kernel void k_nc_scatter_embeds_streams_f32(
+    constant NcScatterEmbedsStreamsF32Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x);
+  if (i >= a.n_rows) return;
+  const int dst = a.dst_rows[i];
+  device const float* sp = a.src_embeds + ulong(i) * ulong(a.D);
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float val = sp[c];
+    for (int s = 0; s < a.num_streams; ++s) {
+      a.streams[(ulong(dst) * ulong(a.num_streams) + ulong(s)) * ulong(a.D) + ulong(c)] = val;
+    }
+  }
+}
+
+struct PixtralRope2dInterleavedArgs {
+  device float*       q_f32;
+  device float*       k_f32;
+  device const float* cos_tbl;
+  device const float* sin_tbl;
+  int                 S;
+  int                 H;
+  int                 head_dim;
+};
+
+// 7. In-place interleaved 2D axial RoPE matching native Mistral Pixtral.
+//    Grid: (S, H, 1), Block: (64, 1, 1).
+kernel void k_pixtral_rope2d_interleaved_f32(
+    constant PixtralRope2dInterleavedArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int s = int(tgid.x);
+  const int h = int(tgid.y);
+  const int i = int(tid);
+  const int half_hd = a.head_dim >> 1;
+  if (s >= a.S || h >= a.H || i >= half_hd) return;
+
+  const ulong base =
+      (ulong(s) * ulong(a.H) + ulong(h)) * ulong(a.head_dim) + ulong(i << 1);
+  const ulong cb = ulong(s) * ulong(half_hd) + ulong(i);
+  const float c = a.cos_tbl[cb];
+  const float sn = a.sin_tbl[cb];
+
+  const float q0 = a.q_f32[base];
+  const float q1 = a.q_f32[base + 1];
+  a.q_f32[base] = q0 * c - q1 * sn;
+  a.q_f32[base + 1] = q0 * sn + q1 * c;
+
+  const float k0 = a.k_f32[base];
+  const float k1 = a.k_f32[base + 1];
+  a.k_f32[base] = k0 * c - k1 * sn;
+  a.k_f32[base + 1] = k0 * sn + k1 * c;
+}
