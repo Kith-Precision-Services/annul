@@ -682,8 +682,6 @@ class NemoChonkAqlEngine {
       metal_dev_.free_shared(m_gdp_ssm_trace_buf_);
       metal_dev_.free_shared(m_gdp_conv_trace_buf_);
       metal_dev_.free_shared(m_solospec_lora_slab_);
-      metal_dev_.free_shared(m_mtp_lora_slab_);
-      m_mtp_lora_layer_ = {};
       mtp_lora_loaded_ = false;
       m_lora_layers_.clear();
       m_host_token_embd_ = nullptr;
@@ -984,13 +982,12 @@ class NemoChonkAqlEngine {
     if (!upload_single_lora_layer_aql(adapter.layers[mtp_phys], mtp_lora_slab_, mtp_lora_layer_, err)) {
       return false;
     }
-#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    if (!upload_single_lora_layer_metal(adapter.layers[mtp_phys], m_mtp_lora_slab_, m_mtp_lora_layer_, err)) {
-      return false;
-    }
-#endif
     mtp_lora_loaded_ = true;
     return true;
+#else
+    err = "load_mtp_lora currently requires Catalyst-AQL";
+    return false;
+#endif
   }
 
   void clear_mtp_lora() noexcept {
@@ -998,9 +995,6 @@ class NemoChonkAqlEngine {
     for (auto& sl : slots_) invalidate_slot_baked_plans(sl);
     if (kfd_) kfd_->free_buffer(mtp_lora_slab_);
     mtp_lora_layer_ = {};
-#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    metal_dev_.free_shared(m_mtp_lora_slab_);
-    m_mtp_lora_layer_ = {};
 #endif
     mtp_lora_loaded_ = false;
   }
@@ -1018,8 +1012,9 @@ class NemoChonkAqlEngine {
     solospec::SafetensorsView st{};
     if (!solospec::SafetensorsView::open(path, st, err)) return false;
     const auto& meta = st.metadata();
-    if (auto it = meta.find("format"); it != meta.end() && it->second != "blk_mtp_override_v1") {
-      err = "unexpected MTP override metadata.format: '" + it->second + "' (expected blk_mtp_override_v1)";
+    if (auto it = meta.find("format"); it == meta.end() || it->second != "blk_mtp_override_v1") {
+      const std::string got = (it == meta.end()) ? "<missing>" : it->second;
+      err = "unexpected MTP override metadata.format: '" + got + "' (expected blk_mtp_override_v1)";
       return false;
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -1150,12 +1145,12 @@ class NemoChonkAqlEngine {
       vb.off = total_bytes;
       total_bytes += static_cast<size_t>(vb.len) * sizeof(float);
     }
-    if (kfd_) kfd_->free_buffer(mtp_override_slab_);
-    if (!kfd_->alloc_coherent_uma(align_up(total_bytes, 4096u), 2ull << 20, mtp_override_slab_, err)) {
+    catalyst::KfdBuffer next_slab{};
+    if (!kfd_->alloc_coherent_uma(align_up(total_bytes, 4096u), 2ull << 20, next_slab, err)) {
       return false;
     }
-    uint8_t* slab_cpu = mtp_override_slab_.cpu_bytes();
-    const uint64_t slab_va = mtp_override_slab_.va;
+    uint8_t* slab_cpu = next_slab.cpu_bytes();
+    const uint64_t slab_va = next_slab.va;
     std::vector<float> row_f32;
     for (auto& mb : mats) {
       const auto dt = *solospec::safetensors_to_lora_dtype(mb.tv->dtype);
@@ -1165,13 +1160,13 @@ class NemoChonkAqlEngine {
       for (int32_t r = 0; r < mb.rows; ++r) {
         if (!solospec::decode_lora_row_f32(
                 mb.tv->data, mb.tv->n_bytes(), dt, r, mb.cols, row_f32.data())) {
-          kfd_->free_buffer(mtp_override_slab_);
+          kfd_->free_buffer(next_slab);
           err = "failed decoding MTP override matrix row for '" + mb.tv->name + "'";
           return false;
         }
         for (int32_t c = 0; c < mb.cols; ++c) {
           if (!std::isfinite(row_f32[static_cast<size_t>(c)])) {
-            kfd_->free_buffer(mtp_override_slab_);
+            kfd_->free_buffer(next_slab);
             err = "non-finite value in MTP override matrix '" + mb.tv->name + "'";
             return false;
           }
@@ -1215,13 +1210,13 @@ class NemoChonkAqlEngine {
       const auto dt = *solospec::safetensors_to_lora_dtype(vb.tv->dtype);
       auto* dst_f = reinterpret_cast<float*>(slab_cpu + vb.off);
       if (!solospec::decode_lora_row_f32(vb.tv->data, vb.tv->n_bytes(), dt, 0, vb.len, dst_f)) {
-        kfd_->free_buffer(mtp_override_slab_);
+        kfd_->free_buffer(next_slab);
         err = "failed decoding MTP override vector '" + vb.tv->name + "'";
         return false;
       }
       for (int32_t i = 0; i < vb.len; ++i) {
         if (!std::isfinite(dst_f[i])) {
-          kfd_->free_buffer(mtp_override_slab_);
+          kfd_->free_buffer(next_slab);
           err = "non-finite value in MTP override vector '" + vb.tv->name + "'";
           return false;
         }
@@ -1231,6 +1226,8 @@ class NemoChonkAqlEngine {
     std::atomic_thread_fence(std::memory_order_release);
     dev_blocks_[mtp_idx] = next_db;
     for (auto& sl : slots_) invalidate_slot_baked_plans(sl);
+    if (kfd_) kfd_->free_buffer(mtp_override_slab_);
+    mtp_override_slab_ = std::move(next_slab);
     mtp_override_loaded_ = true;
     return true;
 #else
@@ -2951,7 +2948,7 @@ class NemoChonkAqlEngine {
 
   bool upload_solospec_lora_aql(const solospec::SoloSpecAdapter& adapter, std::string& err) {
     if (kfd_) kfd_->free_buffer(solospec_lora_slab_);
-    const size_t n_total = static_cast<size_t>(arch_.n_blocks + arch_.n_mtp_blocks);
+    const size_t n_total = static_cast<size_t>(arch_.n_blocks);
     dev_lora_layers_.assign(n_total, DevLoraLayer{});
     size_t total_bytes = 0;
     const size_t limit_layers = std::min(adapter.layers.size(), n_total);
@@ -9122,31 +9119,9 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  bool upload_single_lora_layer_metal(
-      const solospec::LoraLayerWeights& layer,
-      catalyst_metal::MetalUmaAlloc& slab,
-      DevLoraLayer& dst_layer,
-      std::string& err) {
-    metal_dev_.free_shared(slab);
-    dst_layer = {};
-    const size_t total_bytes = lora_layer_bytes(layer);
-    if (total_bytes == 0u) return true;
-    if (!metal_dev_.alloc_shared(align_up(total_bytes, 4096u), slab, err)) {
-      return false;
-    }
-    size_t off = 0;
-    if (!write_lora_layer_to_slab(layer, slab.host_bytes(), slab.gpu_addr, off, dst_layer, err)) {
-      metal_dev_.free_shared(slab);
-      dst_layer = {};
-      return false;
-    }
-    std::atomic_thread_fence(std::memory_order_release);
-    return true;
-  }
-
   bool upload_solospec_lora_metal(const solospec::SoloSpecAdapter& adapter, std::string& err) {
     metal_dev_.free_shared(m_solospec_lora_slab_);
-    const size_t n_total = static_cast<size_t>(arch_.n_blocks + arch_.n_mtp_blocks);
+    const size_t n_total = static_cast<size_t>(arch_.n_blocks);
     m_lora_layers_.assign(n_total, DevLoraLayer{});
     size_t total_bytes = 0;
     const size_t limit_layers = std::min(adapter.layers.size(), n_total);
@@ -11146,8 +11121,6 @@ class NemoChonkAqlEngine {
   std::deque<MetalSlotState> mslots_;
   catalyst_metal::MetalUmaAlloc m_gdp_ssm_trace_buf_{}, m_gdp_conv_trace_buf_{};
   catalyst_metal::MetalUmaAlloc m_solospec_lora_slab_{};
-  catalyst_metal::MetalUmaAlloc m_mtp_lora_slab_{};
-  DevLoraLayer m_mtp_lora_layer_{};
   std::vector<DevLoraLayer> m_lora_layers_;
   catalyst_metal::MetalUmaAlloc m_idx_scores_buf_{};
   bool metal_elastic_kv_active_ = false;

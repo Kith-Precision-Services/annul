@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <span>
 #include <string>
@@ -1954,24 +1955,26 @@ int main() {
       qs.a_dtype = solospec::LoraWeightDtype::F32; qs.b_dtype = solospec::LoraWeightDtype::F32;
       qs.a_data = reinterpret_cast<const uint8_t*>(la.data()); qs.a_bytes = la.size() * sizeof(float);
       qs.b_data = reinterpret_cast<const uint8_t*>(lb.data()); qs.b_bytes = lb.size() * sizeof(float);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       assert(fq_eng.load_mtp_lora(mtp_ad, err));
       assert(fq_eng.has_mtp_lora() && !fq_eng.has_solospec_adapter());
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       std::vector<float> lora_mtp_lg;
       int32_t lora_mtp_tok = 0;
       assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &lora_mtp_lg, err));
       assert(max_abs_diff_vec(base_mtp_lg, lora_mtp_lg) > 1e-4f);
-#endif
       fq_eng.clear_mtp_lora();
       assert(!fq_eng.has_mtp_lora());
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       std::vector<float> restored_lg;
       assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &restored_lg, err));
       assert(max_abs_diff_vec(base_mtp_lg, restored_lg) < 1e-5f);
+#else
+      err.clear();
+      assert(!fq_eng.load_mtp_lora(mtp_ad, err));
+      assert(!fq_eng.has_mtp_lora() && !err.empty());
 #endif
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      // 9c. Zero-overhead blk_mtp_override_v1 safetensors loader (AQL): shifts logits, rejects bad format/shape, restores exact
+      // 9c. Zero-overhead blk_mtp_override_v1 safetensors loader (AQL): shifts logits, rejects bad/missing format & shape, preserves live on failed reload, restores exact
       auto write_st = [](const std::string& path, const std::string& meta_fmt,
                          const std::string& tname, const std::vector<int64_t>& shape,
                          const std::vector<float>& data) {
@@ -1982,7 +1985,10 @@ int main() {
         }
         sh += "]";
         const size_t nbytes = data.size() * sizeof(float);
-        std::string hdr = "{\"__metadata__\":{\"format\":\"" + meta_fmt + "\"},\"" + tname +
+        const std::string meta = meta_fmt.empty()
+                                     ? std::string()
+                                     : "\"__metadata__\":{\"format\":\"" + meta_fmt + "\"},";
+        std::string hdr = "{" + meta + "\"" + tname +
                           "\":{\"dtype\":\"F32\",\"shape\":" + sh + ",\"data_offsets\":[0," +
                           std::to_string(nbytes) + "]}}";
         const uint64_t hlen = hdr.size();
@@ -1991,27 +1997,36 @@ int main() {
         ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
         ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(nbytes));
       };
-      const std::string ov_path = "/tmp/annul_nc_mtp_ov_test.safetensors";
-      const std::string bad_path = "/tmp/annul_nc_mtp_ov_bad.safetensors";
-      const std::string bad_shape = "/tmp/annul_nc_mtp_ov_shape.safetensors";
+      const std::string pid = std::to_string(getpid());
+      const std::string ov_path = "/tmp/annul_nc_mtp_ov_test_" + pid + ".safetensors";
+      const std::string bad_path = "/tmp/annul_nc_mtp_ov_bad_" + pid + ".safetensors";
+      const std::string nofmt_path = "/tmp/annul_nc_mtp_ov_nofmt_" + pid + ".safetensors";
+      const std::string bad_shape = "/tmp/annul_nc_mtp_ov_shape_" + pid + ".safetensors";
+      const std::string nan_path = "/tmp/annul_nc_mtp_ov_nan_" + pid + ".safetensors";
       std::vector<float> ov_norm(static_cast<size_t>(D), 2.5f);
       std::vector<float> bad_norm(static_cast<size_t>(D + 1), 1.0f);
-      write_st(ov_path, "blk_mtp_override_v1",
-               "blk." + std::to_string(fq_eng.arch().n_blocks) + ".nextn.shared_head_norm.weight",
-               {D}, ov_norm);
-      write_st(bad_path, "wrong_fmt",
-               "blk." + std::to_string(fq_eng.arch().n_blocks) + ".nextn.shared_head_norm.weight",
-               {D}, ov_norm);
-      write_st(bad_shape, "blk_mtp_override_v1",
-               "blk." + std::to_string(fq_eng.arch().n_blocks) + ".nextn.shared_head_norm.weight",
-               {D + 1}, bad_norm);
+      std::vector<float> nan_norm(static_cast<size_t>(D), std::numeric_limits<float>::quiet_NaN());
+      const std::string norm_key =
+          "blk." + std::to_string(fq_eng.arch().n_blocks) + ".nextn.shared_head_norm.weight";
+      write_st(ov_path, "blk_mtp_override_v1", norm_key, {D}, ov_norm);
+      write_st(bad_path, "wrong_fmt", norm_key, {D}, ov_norm);
+      write_st(nofmt_path, "", norm_key, {D}, ov_norm);
+      write_st(bad_shape, "blk_mtp_override_v1", norm_key, {D + 1}, bad_norm);
+      write_st(nan_path, "blk_mtp_override_v1", norm_key, {D}, nan_norm);
       assert(!fq_eng.load_mtp_override_safetensors(bad_path, err));
+      assert(!fq_eng.load_mtp_override_safetensors(nofmt_path, err));
       assert(!fq_eng.load_mtp_override_safetensors(bad_shape, err));
       assert(fq_eng.load_mtp_override_safetensors(ov_path, err));
       assert(fq_eng.has_mtp_override());
       std::vector<float> ov_lg;
       assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &ov_lg, err));
       assert(max_abs_diff_vec(base_mtp_lg, ov_lg) > 1e-4f);
+      // Failed reload (NaN) must leave the live override intact.
+      assert(!fq_eng.load_mtp_override_safetensors(nan_path, err));
+      assert(fq_eng.has_mtp_override());
+      std::vector<float> ov_still_lg;
+      assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &ov_still_lg, err));
+      assert(max_abs_diff_vec(ov_lg, ov_still_lg) < 1e-6f);
       fq_eng.clear_mtp_override();
       assert(!fq_eng.has_mtp_override());
       std::vector<float> ov_restored_lg;
@@ -2020,7 +2035,9 @@ int main() {
       std::error_code ec;
       std::filesystem::remove(ov_path, ec);
       std::filesystem::remove(bad_path, ec);
+      std::filesystem::remove(nofmt_path, ec);
       std::filesystem::remove(bad_shape, ec);
+      std::filesystem::remove(nan_path, ec);
 #endif
       std::printf("[PASS] Wave 3 hooks: FM2E uniform_code_id, blk.N MTP LoRA (non-SoloSpec), and blk_mtp_override_v1 verified!\n");
     }

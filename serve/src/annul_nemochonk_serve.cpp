@@ -101,7 +101,7 @@ struct CliOptions {
   int32_t solospec_block{0};
   int32_t solospec_verify{0};
   int32_t solospec_max_batch{32};
-  int32_t solospec_spine_cap{0};  // 0=auto/unbounded, -1=off, 1..15=max tree depth
+  int32_t solospec_spine_cap{0};  // 0=unbounded, 1..15=max tree depth
   int32_t solospec_tree_override{-1};  // -1 = auto, 0 = chain, 1 = tree
   bool ink_prompt_reuse{false};
   bool adaptive_b4{false};
@@ -144,7 +144,7 @@ void print_usage(const char* argv0) {
       << "  --solospec-block <2..16>       SoloSpec draft block width (default: 0 = adapter config)\n"
       << "  --solospec-verify <2..16>      SoloSpec verify tree/chain width (default: 0 = adapter config)\n"
       << "  --solospec-max-batch <1..64>   Max concurrent decode lanes using SoloSpec (default: 32)\n"
-      << "  --solospec-spine-cap <N>       Tree depth cap -1..15 (0=unbounded, -1=off; alias: --tree-spine-depth)\n"
+      << "  --solospec-spine-cap <N>       Tree depth cap 0..15 (0=unbounded; alias: --tree-spine-depth)\n"
       << "  --solospec-chain               Force linear chain verification\n"
       << "  --solospec-tree                Force best-first tree verification\n"
       << "  --ink-prompt-reuse             Verify matched prompt spans before neural drafting\n"
@@ -303,8 +303,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.solospec_litetree_path = std::string(v);
     } else if (arg == "--solospec-spine-cap" || arg == "--tree-spine-depth") {
       int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < -1 || n > 15) {
-        err = "invalid --solospec-spine-cap (-1..15)";
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 15) {
+        err = "invalid --solospec-spine-cap (0..15)";
         return false;
       }
       opts.solospec_spine_cap = static_cast<int32_t>(n);
@@ -4776,6 +4776,11 @@ int run_self_test() {
                      o_mb.solospec_litetree_path == "/tmp/mlt.safetensors" &&
                      o_mb.solospec_spine_cap == 4,
                  "--mtp-batch-depth / --mtp-override / --mtp-lora / --mtp-litetree / --solospec-spine-cap parse cleanly")) return 1;
+      CliOptions o_bad_sc{};
+      std::string e_bad_sc;
+      const char* argv_bad_sc[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--solospec-spine-cap", "-1"};
+      if (!check(!parse_cli(5, const_cast<char**>(argv_bad_sc), o_bad_sc, e_bad_sc),
+                 "--solospec-spine-cap rejects -1")) return 1;
 
       SamplingParams sp_mc{};
       sp_mc.temperature = 1.0;
